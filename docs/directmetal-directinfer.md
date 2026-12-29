@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 # DirectMetal and DirectInfer
 
-Each pack ships as `<name>-<version>-arm64e.tar.zst` beside `<name>.manifest.json`. The manifest records the target architecture,
+Each pack ships as `<name>-<version>-arm64e.tar.gz` beside `<name>.manifest.json`. The manifest records the target architecture,
 required kernel interface, archive SHA-256 and each file's relative path, size and SHA-256. Both use sources in this checkout.
 
 * **DirectMetal** carries the signed NativeAdrenoMetal bundle for Metal 3/4, its Direct library, the out-of-process compiler
@@ -12,7 +12,7 @@ required kernel interface, archive SHA-256 and each file's relative path, size a
 
 ## Build on the host
 
-Use Python 3.11+ and the `zstd` command. Supply either input, or both as shown. Omit `--version` to use `VERSION`.
+Use Python 3.11+. Supply either input, or both as shown. Omit `--version` to use `VERSION`.
 Use the signed bundle from the Metal build. These commands build DirectInfer's required inputs on a Mac with Hexagon LLVM and LLD.
 
 ```sh
@@ -29,7 +29,10 @@ and/or `infer/{piano-ane,fastrpc,...}`. CI checks the input digest, runs the pac
 
 ## Install in macOS on the tablet
 
-Use a userland with the pack-aware `piano-update`, Python 3.9+ (macOS's own is enough) and either Python's Zstandard support (3.14+) or `zstd`, for example from Homebrew.
+The pack-aware `piano-update` uses stock macOS tools, including `/usr/bin/tar`. No Python installation is needed.
+New manifests specify `"archive_format": "tar.gz"`. Legacy manifests without that key describe `.tar.zst` packs.
+Those require `zstd` on the tablet and can still be built with `--compression zstd` on a host with `zstd` installed.
+
 Copy the selected archive and manifest into one local directory. These manifests are unsigned. Take the manifest digest from
 a trusted release's `SHA256SUMS`, especially when the files reside on Shared. Set the variables below to the respective digests.
 

@@ -96,7 +96,7 @@ if [ -n "${ENHANCEMENT_INPUTS:-}" ]; then
   [ ! -d "$ENHANCEMENT_INPUTS/infer" ] || inputs+=(--infer "$ENHANCEMENT_INPUTS/infer")
   [ "${#inputs[@]}" -gt 0 ] || die "no enhancement pack inputs"
   python3 -B "$(dirname "$0")/../release/pack-enhancement-packs.py" --dist "$stage" "${inputs[@]}"
-  for f in "$stage"/direct*.tar.zst "$stage"/direct*.manifest.json; do packs+=("${f##*/}"); done
+  for f in "$stage"/direct*.tar.gz "$stage"/direct*.manifest.json; do packs+=("${f##*/}"); done
 fi
 # Take recipes and the skill from the release commit so local files and edits stay out of the archives.
 git archive --format=tar.gz -o "$stage/piano-recipes.tar.gz" HEAD -- \

@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Exercise the real release commands with synthetic programs and the in-tree shaders."""
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -59,10 +58,10 @@ class Packs(unittest.TestCase):
     def members(self, name, abi):
         meta = json.loads((self.dist / f'{name}.manifest.json').read_text())
         self.assertEqual((meta['name'], meta['version'], meta['arch'], meta['abi_requirements']), (name, '2.1', 'arm64e', abi))
-        archive = self.dist / f'{name}-2.1-arm64e.tar.zst'
+        archive = self.dist / f'{name}-2.1-arm64e.tar.gz'
         self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), meta['pack_sha256'])
-        data = subprocess.check_output(['zstd', '-dc', archive])
-        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        self.assertEqual(meta['archive_format'], 'tar.gz')
+        with tarfile.open(archive, 'r:gz') as tar:
             files = {entry.name: tar.extractfile(entry).read() for entry in tar}
         self.assertEqual(meta['files'], [dict(path=p, size=len(b), sha256=hashlib.sha256(b).hexdigest()) for p, b in sorted(files.items())])
         return files
@@ -106,8 +105,11 @@ class Packs(unittest.TestCase):
         compiler.unlink()
         self.pack('--metal', self.metal, error=compiler.name)
 
-    def test_missing_zstd(self):
-        self.pack('--infer', self.infer, env={**os.environ, 'PATH': ''}, error='zstd is required')
+    def test_only_legacy_build_needs_zstd(self):
+        env = {**os.environ, 'PATH': ''}
+        self.pack('--infer', self.infer, '--compression', 'zstd', env=env, error='zstd is required')
+        self.pack('--infer', self.infer, env=env)
+        self.members('directinfer', {'piano_ane_control': 2})
 
     def test_build_overrides_one_shader(self):
         built = self.root / 'shaders'
@@ -136,7 +138,7 @@ class Packs(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         version = (REPO / 'VERSION').read_text().strip()
         case.assert_packaged({'FD-SHA256.txt', 'install-piano-macos-skill.tar.gz',
-                              *(f'{n}{s}' for n in ('directmetal', 'directinfer') for s in ('.manifest.json', f'-{version}-arm64e.tar.zst'))})
+                              *(f'{n}{s}' for n in ('directmetal', 'directinfer') for s in ('.manifest.json', f'-{version}-arm64e.tar.gz'))})
 
     def test_maintenance_setup_opt_in(self):
         built = self.root / 'built'

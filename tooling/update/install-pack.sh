@@ -1,0 +1,369 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Local macOS packs only. Keep in sync with package.check_pack and enhancement.py.
+set -eu
+umask 022
+export LC_ALL=C COPYFILE_DISABLE=1
+R=${PIANO_USERLAND_ROOT:-}
+stage=/private/var/piano/userland
+state=/private/var/db/piano-userland
+tab=$(printf '\t')
+
+die() { echo "piano-update: $*" >&2; exit 1; }
+
+name='' place='' pin='' dry=0
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --pack|--from|--manifest-sha256)
+            [ "$#" -gt 1 ] || die "$1 requires a value"
+            option=$1 value=$2
+            shift ;;
+        --pack=*|--from=*|--manifest-sha256=*) option=${1%%=*} value=${1#*=} ;;
+        --dry-run) dry=1; shift; continue ;;
+        *) die 'unknown pack argument' ;;
+    esac
+    [ -n "$value" ] || die "$option requires a value"
+    case $option in
+        --pack) name=$value ;;
+        --from) place=$value ;;
+        --manifest-sha256) pin=$value ;;
+    esac
+    shift
+done
+case $name in
+    directmetal) key=a830_user_client ;;
+    directinfer) key=piano_ane_control ;;
+    *) die 'expected --pack directmetal or directinfer' ;;
+esac
+[ -n "$place" ] || die '--pack requires --from DIR, ARCHIVE or MANIFEST'
+case $place in /*) ;; *) place=./$place ;; esac
+selected=
+if [ -d "$place" ]; then
+    place=$place/$name.manifest.json
+else
+    case $place in
+        *.tar.gz|*.tar.zst) selected=${place##*/}; place=${place%/*}/$name.manifest.json ;;
+    esac
+fi
+
+# Only private snapshots are parsed or extracted, even on a writable shared volume.
+sha() {
+    sum=$(/usr/bin/openssl dgst -sha256 -r < "$1") || return 1
+    printf '%s\n' "${sum%% *}"
+}
+
+field() {
+    # Preserve trailing newlines through command substitution so they fail validation.
+    raw=$(plutil -extract "$1" raw -expect "${2:-string}" -n -o - "$manifest" 2>/dev/null && printf .) ||
+        die "malformed pack manifest at $1"
+    case $raw in *'
+'*|*"$tab"*) die "unsafe or duplicate file path or malformed $1" ;; esac
+    printf '%s\n' "${raw%.}"
+}
+
+check_abi() {
+    if [ "$name" = directmetal ]; then
+        ioreg -r -k MetalPluginName -d 1 -l -w 0 > "$tmp/driver" || die 'cannot determine running kernel ABI'
+        sed -nE 's/.*"MetalPluginName"[[:space:]]*=[[:space:]]*"NativeAdrenoMetal([0-9]+)".*/\1/p' "$tmp/driver" > "$tmp/abi"
+    else
+        sysctl -n machdep.piano_ane_state > "$tmp/driver" || die 'cannot determine running kernel ABI'
+        sed -nE 's/^version=([0-9]+)$/\1/p' "$tmp/driver" > "$tmp/abi"
+    fi
+    running=$(sort -u "$tmp/abi")
+    case $running in ''|*[!0-9]*) die 'cannot determine running kernel ABI' ;; esac
+    [ "$abi" -gt 0 ] && [ "$abi" -eq "$running" ] || die "kernel ABI mismatch for $key"
+}
+
+# Also constrain retired rows before using an old destination for removal.
+allowed() {
+    case /$1/ in *[!A-Za-z0-9._+@/-]*|*//*|*/./*|*/../*) return 1 ;; esac
+    case $name/$1 in
+        directmetal/"$bundle"/Contents/*|directmetal/metallib/*|\
+        directinfer/piano-ane/piano-aned-helper|directinfer/piano-ane/piano-ane-cpu|\
+        directinfer/piano-ane/piano-ane-dsp|directinfer/piano-ane/libpiano_npu_skel.so|\
+        directinfer/fastrpc/*|directinfer/qwen4-infer/*|directinfer/mlx/*|directinfer/llama.cpp/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+check_manifest() {
+    actual=$(field name)
+    [ "$actual" = "$name" ] || die "expected a $name manifest"
+    [ "$(field arch)" = arm64e ] || die 'architecture mismatch, expected arm64e'
+    version=$(field version)
+    case $version in *[!A-Za-z0-9._-]*) die 'bad pack version' ;; *[!.]*) ;; *) die 'bad pack version' ;; esac
+    abi=$(field "abi_requirements.$key" integer)
+    check_abi
+    bundle=NativeAdrenoMetal.bundle
+    if [ "$abi" -gt 5 ]; then bundle=NativeAdrenoMetal$abi.bundle; fi
+    format=tar.zst
+    if plutil -type archive_format "$manifest" >/dev/null 2>&1; then format=$(field archive_format); fi
+    case $format in tar.gz|tar.zst) ;; *) die 'bad pack archive format' ;; esac
+    filename=$name-$version-arm64e.$format
+    [ -z "$selected" ] || [ "$selected" = "$filename" ] || die 'manifest describes a different archive'
+    archive_sha=$(field pack_sha256)
+    [ "${#archive_sha}" = 64 ] || die 'invalid pack SHA-256'
+    case $archive_sha in *[!0-9a-f]*) die 'invalid pack SHA-256' ;; esac
+    count=$(field files array)
+    i=0
+    while [ "$i" -lt "$count" ]; do
+        path=$(field "files.$i.path")
+        allowed "$path" || die 'unsafe or duplicate file path'
+        size=$(field "files.$i.size" integer)
+        digest=$(field "files.$i.sha256")
+        printf '%s\t%s\t%s\n' "$path" "$size" "$digest"
+        i=$((i + 1))
+    done > "$tmp/files"
+    awk -F '\t' -v pack="$name" -v prefix="$bundle/Contents/" '
+        function fail(msg) { print "piano-update: " msg > "/dev/stderr"; bad=1; exit 1 }
+        seen[tolower($1)]++ { fail("unsafe or duplicate file path") }
+        $2 !~ /^[0-9]+$/ || length($3)!=64 || $3 ~ /[^0-9a-f]/ { fail("invalid size or SHA-256") }
+        { have[$1]=1 }
+        tolower($1) ~ /^metallib\/.*\.metallib$/ { shader=1 }
+        END {
+            if (bad) exit 1
+            if (pack=="directmetal") {
+                if (!shader) fail("missing shaders")
+                n=split("Info.plist MacOS/NativeAdrenoMetal MacOS/libpiano_a830_direct.dylib MacOS/libpiano_a830_compiler.dylib", req, " ")
+            } else {
+                prefix=""
+                n=split("piano-ane/piano-aned-helper piano-ane/piano-ane-cpu piano-ane/piano-ane-dsp piano-ane/libpiano_npu_skel.so fastrpc/libcdsprpc.dylib fastrpc/piano-fastrpc-hello", req, " ")
+            }
+            for (i=1;i<=n;i++) if (!(prefix req[i] in have)) fail("missing " prefix req[i])
+        }' "$tmp/files"
+}
+
+unpack() {
+    archive=$tmp/$filename
+    [ -f "${place%/*}/$filename" ] || die 'missing pack archive'
+    cat "${place%/*}/$filename" > "$archive"
+    [ "$(sha "$archive")" = "$archive_sha" ] || die 'archive SHA-256 mismatch'
+    if [ "$format" = tar.zst ]; then
+        command -v zstd >/dev/null || die 'legacy .tar.zst requires zstd; use a gzip pack'
+    fi
+    # bsdtar escapes control characters. Match the complete names and require only regular
+    # files before extraction. Numeric owners keep the size and mode columns unambiguous.
+    /usr/bin/tar -tf "$archive" > "$tmp/names"
+    /usr/bin/tar --numeric-owner -tvf "$archive" > "$tmp/list"
+    awk -v names="$tmp/names" '
+        NR==FNR { size[$1]=$2; next }
+        {
+            if ((getline p < names)!=1 || !(p in size) || $1 !~ /^-/ || $5 != size[p]) exit 1
+            delete size[p]
+            print p, ($1 ~ /[xst]/ ? "0755" : "0644")
+        }
+        END { for (p in size) exit 1; if ((getline p < names)!=0) exit 1 }
+    ' "$tmp/files" "$tmp/list" > "$tmp/modes" || die 'unexpected, duplicate or damaged pack member'
+    mkdir "$tmp/payload"
+    /usr/bin/tar -xkf "$archive" -C "$tmp/payload" --no-mac-metadata --no-same-owner \
+        --no-same-permissions --no-xattrs --no-acls --no-fflags
+    while read -r path mode; do
+        file=$tmp/payload/$path
+        [ -f "$file" ] && [ ! -L "$file" ] || die 'invalid pack member'
+        chmod "$mode" "$file"
+    done < "$tmp/modes"
+    while read -r path size digest; do
+        file=$tmp/payload/$path
+        [ "$(stat -f %z "$file")" = "$size" ] && [ "$(sha "$file")" = "$digest" ] || die 'file SHA-256 mismatch'
+    done < "$tmp/files"
+}
+
+directory() {
+    # Walk from the Data root. mkdir -p alone would follow an existing parent link.
+    here=$R rest=${1#/}
+    while [ -n "$rest" ]; do
+        here=$here/${rest%%/*}
+        [ ! -L "$here" ] || die 'symbolic link in pack destination'
+        [ -d "$here" ] || mkdir "$here"
+        case $rest in */*) rest=${rest#*/} ;; *) break ;; esac
+    done
+}
+
+destinations() {
+    group=${1%%/*} inside=${1#*/}
+    case $name/$group in
+        directmetal/metallib) echo "/usr/local/share/directmetal/$1" ;;
+        directmetal/*)
+            if [ -d "$R/Library/GPUBundles/$group" ]; then
+                echo "/Library/GPUBundles/$1"
+            else
+                echo "/private/var/ngpu/app-library/Frameworks/$1"
+                case $inside in
+                    Contents/_CodeSignature/*) ;;
+                    *) echo "/private/var/ngpu/addons/$1" ;;
+                esac
+            fi ;;
+        directinfer/piano-ane)
+            case $inside in
+                libpiano_npu_skel.so) echo "/private/var/piano/npu-dsp/$inside" ;;
+                *) echo "/usr/local/libexec/$inside" ;;
+            esac ;;
+        directinfer/fastrpc) echo "/usr/local/libexec/piano-fastrpc/$inside" ;;
+        directinfer/*) echo "/usr/local/libexec/directinfer/$1" ;;
+    esac
+}
+
+prepare() {
+    prepared=$work/$name
+    mkdir "$prepared"
+    cp "$manifest" "$prepared/manifest.json"
+    n=0
+    while read -r path size digest; do
+        mode=0644
+        if [ -x "$tmp/payload/$path" ]; then mode=0755; fi
+        mkdir -p "$prepared/${path%/*}"
+        cp "$tmp/payload/$path" "$prepared/$path"
+        [ "$(sha "$prepared/$path")" = "$digest" ] || die 'staged SHA-256 mismatch'
+        destinations "$path" > "$work/dests"
+        while read -r dest; do
+            n=$((n + 1))
+            kind=file rel=$path want=$digest
+            case $dest in
+                /private/var/ngpu/addons/*/Contents/MacOS/*)
+                    kind=link rel=links/$path mode=0755
+                    link=/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/$path
+                    mkdir -p "$prepared/${rel%/*}"
+                    printf %s "$link" > "$prepared/$rel"
+                    want=$(sha "$prepared/$rel")
+                    ln -s "$link" "$work/new-$n" ;;
+                *)
+                    cp "$prepared/$path" "$work/new-$n"
+                    [ "$(sha "$work/new-$n")" = "$digest" ] || die 'installed copy SHA-256 mismatch' ;;
+            esac
+            printf '%s\t%s\t1\t%s\troot\twheel\t%s\tfiles/%s/%s\t%s\t-\n' \
+                "$name" "$kind" "$mode" "$want" "$name" "$rel" "$dest"
+        done < "$work/dests"
+    done < "$tmp/files" > "$work/rows"
+}
+
+merge() {
+    # Keep the OS and peer pack entries. Only the effective manifest controls retirements.
+    [ ! -L "$1" ] || die 'symbolic link in installed file list'
+    previous=$1
+    [ -e "$previous" ] || previous=/dev/null
+    awk -F '\t' -v pack="$name" -v retired="$2" '
+        NR==FNR { replacing[tolower($9)]=1; next }
+        /^#/ || /^$/ { print; next }
+        NF<9 { exit 1 }
+        tolower($9) in replacing { next }
+        $1==pack { print $7, $8, $9 > retired; next }
+        { print }
+    ' "$work/rows" "$previous" || die 'cannot read installed file list'
+    cat "$work/rows"
+}
+
+# All replacements are on the same volume. Back up each old inode before its rename,
+# recording the destination first so an interrupt can unwind the changes in reverse.
+publish() {
+    directory "${1%/*}"
+    target=$R$1
+    next=$((saved + 1))
+    backup=$work/old-$next
+    printf '%s\n' "$1" > "$work/dest-$next"
+    if [ -L "$target" ] || [ -f "$target" ]; then
+        ln -P "$target" "$backup"
+    elif [ -e "$target" ]; then
+        [ "$1" = "$stage/files/$name" ] && [ -d "$target" ] || die 'occupied pack destination'
+        saved=$next
+        mv "$target" "$backup"
+    else
+        : > "$work/absent-$next"
+    fi
+    saved=$next
+    if [ -n "$2" ]; then mv -fh "$2" "$target"; else rm -f "$target"; fi
+}
+
+restore() {
+    IFS= read -r dest < "$work/dest-$saved" || return 1
+    target=$R$dest backup=$work/old-$saved
+    if [ -d "$target" ] && [ ! -L "$target" ] && [ "$dest" = "$stage/files/$name" ]; then
+        # A failed initial directory rename leaves the original in place.
+        [ -e "$backup" ] || [ -L "$backup" ] || [ -f "$work/absent-$saved" ] || return 0
+        mv "$target" "$work/discard" || return 1
+    fi
+    if [ -f "$work/absent-$saved" ]; then
+        rm -f "$target"
+    else
+        mv -fh "$backup" "$target"
+    fi
+}
+
+cleanup() {
+    trap '' HUP INT TERM
+    failed=0
+    while [ "$saved" -gt 0 ]; do
+        restore || failed=1
+        saved=$((saved - 1))
+    done
+    rm -rf "$tmp"
+    [ "$failed" = 0 ] || die "rollback incomplete; backups retained in $work"
+    if [ -n "$work" ]; then rm -rf "$work"; fi
+}
+
+retire() {
+    while read -r digest source dest; do
+        rel=${source#files/"$name"/}
+        rel=${rel#links/}
+        allowed "$rel" || die 'invalid previous pack entry'
+        destinations "$rel" > "$work/dests"
+        grep -Fxq -e "$dest" "$work/dests" || die 'invalid previous pack destination'
+        directory "${dest%/*}"
+        if [ -L "$R$dest" ]; then
+            readlink -n "$R$dest" > "$work/link"
+            have=$(sha "$work/link")
+        elif [ -f "$R$dest" ]; then
+            have=$(sha "$R$dest")
+        else
+            continue
+        fi
+        if [ "$have" = "$digest" ]; then publish "$dest" ''; fi
+    done < "$work/retired"
+}
+
+activate() {
+    directory "$state"
+    [ ! -L "$R$state/install.lock" ] || die 'symbolic link in installer lock'
+    exec 9>> "$R$state/install.lock"
+    /usr/bin/lockf 9
+    directory "$stage/files"
+    work=$(mktemp -d "$R$stage/.pack-XXXXXXXX")
+    prepare
+    effective=$stage/manifest.packs.tsv
+    previous=$R$effective
+    [ -e "$previous" ] || previous=$R$stage/manifest.tsv
+    : > "$work/retired"
+    merge "$previous" "$work/retired" > "$work/manifest.tsv"
+    receipt=$state/receipt.tsv
+    if [ -f "$R$receipt" ]; then merge "$R$receipt" /dev/null > "$work/receipt.tsv"; fi
+
+    n=0
+    while IFS="$tab" read -r _ _ _ _ _ _ _ _ dest _; do
+        n=$((n + 1))
+        publish "$dest" "$work/new-$n"
+    done < "$work/rows"
+    retire
+    if [ -f "$work/receipt.tsv" ]; then publish "$receipt" "$work/receipt.tsv"; fi
+    publish "$stage/files/$name" "$prepared"
+    # Publish the boot list last. manifest.tsv and SHA256SUMS still identify the OS stage.
+    publish "$effective" "$work/manifest.tsv"
+    saved=0
+}
+
+saved=0 work=''
+tmp=$(mktemp -d)
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+manifest=$tmp/manifest.json
+[ -f "$place" ] || die 'missing pack manifest'
+cat "$place" > "$manifest"
+if [ -n "$pin" ]; then
+    [ "$(sha "$manifest")" = "$pin" ] || die 'manifest SHA-256 mismatch'
+fi
+check_manifest
+unpack
+if [ "$dry" = 1 ]; then
+    echo "$name $version: verified"
+else
+    activate
+    echo "$name $version: installed"
+fi

@@ -119,8 +119,7 @@ request() {     # request ACTION [--no-restart] [--from PLACE]
     case "$option" in --pack|--pack=*)
       [ "$action" = install ] || die '--pack requires install'
       # These run in macOS. Never create a maintenance request or set the boot flag for a pack.
-      umask 022
-      exec python3 -I -B "$R/usr/local/libexec/piano-update/updater.py" install "$@" ;;
+      exec /bin/sh "$R/usr/local/libexec/piano-update/install-pack.sh" "$@" ;;
     esac
   done
   from='' now=1

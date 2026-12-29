@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Build either or both standalone arm64e userland packs. See docs/directmetal-directinfer.md."""
 import argparse
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -72,8 +73,9 @@ def infer_files(root):
             yield f'{name}/{name}', path
 
 
-def build(dist, name, version, abi, files):
-    archive = package.pack_filename(name, version)
+def build(dist, name, version, abi, files, compression):
+    archive_format = 'tar.gz' if compression == 'gzip' else 'tar.zst'
+    archive = package.pack_filename(name, version, archive_format)
     manifest = f'{name}.manifest.json'
     gate = maint['guard'].Guard()
     items, rows = [], []
@@ -101,9 +103,19 @@ def build(dist, name, version, abi, files):
             executable = source.stat().st_mode & 0o111 or '/MacOS/' in relative or source.name in package.ANE_PROGRAMS
             items.append((relative, clean, 0o755 if executable else 0o644))
             rows.append(dict(path=relative, size=len(data), sha256=hashlib.sha256(data).hexdigest()))
-        maint['prebuilt']._pack_tar_zst(items, work / archive)
+        if compression == 'gzip':
+            plain = work / 'pack.tar'
+            maint['prebuilt']._write_deterministic_tar(plain, items)
+            with plain.open('rb') as src, (work / archive).open('wb') as dst:
+                with gzip.GzipFile(filename='', mode='wb', fileobj=dst, mtime=0) as stream:
+                    shutil.copyfileobj(src, stream)
+        else:
+            maint['prebuilt']._pack_tar_zst(items, work / archive)
         meta = dict(name=name, version=version, arch='arm64e', abi_requirements={package.PACK_ABI[name]: abi},
                     files=rows, pack_sha256=package.file_sha(work / archive))
+        # Original manifests implicitly name a .tar.zst archive.
+        if compression == 'gzip':
+            meta['archive_format'] = archive_format
         package.check_pack(meta, name)
         body = (json.dumps(meta, indent=2, sort_keys=True) + '\n').encode()
         if issues := gate.member(manifest, body):
@@ -121,10 +133,11 @@ def main():
     parser.add_argument('--metal', type=Path, help='signed NativeAdrenoMetal*.bundle')
     parser.add_argument('--shaders', type=Path, help='built .metallib overrides')
     parser.add_argument('--infer', type=Path, help='directory with piano-ane/, fastrpc/ and optional inference tools')
+    parser.add_argument('--compression', choices=('gzip', 'zstd'), default='gzip', help='stock macOS tar reads gzip')
     args = parser.parse_args()
     if not (args.metal or args.infer):
         parser.error('supply --metal, --infer or both')
-    if not shutil.which('zstd'):
+    if args.compression == 'zstd' and not shutil.which('zstd'):
         parser.error('zstd is required to build .tar.zst packs')
     args.dist.mkdir(parents=True, exist_ok=True)
     if args.metal:
@@ -132,13 +145,13 @@ def main():
         abi, selector, _, _ = plugin['definition'](REPO / 'package/PianoA830/adreno830/NativeAdrenoABI.h')
         if args.metal.name != selector + '.bundle':
             parser.error(f'A830 ABI {abi} needs {selector}.bundle')
-        build(args.dist, 'directmetal', args.version, abi, metal_files(args.metal, args.shaders))
+        build(args.dist, 'directmetal', args.version, abi, metal_files(args.metal, args.shaders), args.compression)
     if args.infer:
         header = (REPO / 'package/PianoAne/PianoAneControl.h').read_text()
         abi = re.search(r'^#define\s+kPianoAneControlVersion\s+(\d+)', header, re.M)
         if not abi:
             parser.error('cannot determine PianoAne control ABI')
-        build(args.dist, 'directinfer', args.version, int(abi[1]), infer_files(args.infer))
+        build(args.dist, 'directinfer', args.version, int(abi[1]), infer_files(args.infer), args.compression)
 
 
 if __name__ == '__main__':

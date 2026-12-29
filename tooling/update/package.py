@@ -128,10 +128,12 @@ def metal_bundle(abi):
     return f'NativeAdrenoMetal{abi if abi > 5 else ""}.bundle'
 
 
-def pack_filename(name, version):
+def pack_filename(name, version, archive_format='tar.zst'):
     if name not in PACK_ABI or not isinstance(version, str) or not NAME.fullmatch(version) or not version.strip('.'):
         raise Bad('bad pack name or version')
-    return f'{name}-{version}-arm64e.tar.zst'
+    if archive_format not in ('tar.gz', 'tar.zst'):
+        raise Bad('bad pack archive format')
+    return f'{name}-{version}-arm64e.{archive_format}'
 
 
 def check_pack(manifest, name, running=None):
@@ -140,7 +142,7 @@ def check_pack(manifest, name, running=None):
         raise Bad(f'expected a {name} manifest')
     if manifest.get('arch') != 'arm64e':
         raise Bad(f'{name}: architecture mismatch, expected arm64e')
-    filename = pack_filename(name, manifest.get('version'))
+    filename = pack_filename(name, manifest.get('version'), manifest.get('archive_format', 'tar.zst'))
     key = PACK_ABI[name]
     requirements = manifest.get('abi_requirements')
     abi = requirements.get(key) if isinstance(requirements, dict) else None

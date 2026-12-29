@@ -32,8 +32,8 @@ def running_abi(name):
 
 def unpack(archive, manifest, payload):
     """Copy only verified regular files into a private empty tree. Never interpret a tar link or extract metadata."""
-    mode = 'r:zst'
-    if sys.version_info < (3, 14):
+    mode = 'r:gz' if manifest.get('archive_format') == 'tar.gz' else 'r:zst'
+    if mode == 'r:zst' and sys.version_info < (3, 14):
         # sudo's PATH has no Homebrew folder.
         zstd = shutil.which('zstd', path=os.environ.get('PATH', os.defpath) + ':/usr/local/bin:/opt/homebrew/bin')
         if not zstd:

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Real standalone packer -> macOS CLI and boot installer on a synthetic Data volume."""
+import gzip
 import hashlib
 import io
 import json
@@ -52,12 +53,14 @@ class Standalone(unittest.TestCase):
         shutil.copytree(self.base / 'v1', self.dist)
         helpers = self.root / 'usr/local/libexec/piano-update'
         helpers.mkdir(parents=True)
-        for name in ('updater.py', 'package.py', 'enhancement.py'):
-            shutil.copyfile(UPDATE / name, helpers / name)
+        shutil.copyfile(UPDATE / 'install-pack.sh', helpers / 'install-pack.sh')
         fake = self.root / 'commands'
         fake.mkdir()
-        for name, command in {'id': 'echo 0', 'logger': 'exit 0', 'launchctl': 'exit 1',
-                              'sysctl': '[ "$*" = "-n machdep.piano_ane_state" ] && printf "version=2\\nready=1\\n"',
+        unavailable = 'touch "$PIANO_USERLAND_ROOT/nonstock"; exit 127'
+        for name, command in {'python3': unavailable, 'zstd': unavailable,
+                              'id': 'echo 0', 'logger': 'exit 0', 'launchctl': 'exit 1',
+                              'sysctl': 'case "$*" in *bootflag*) touch "$PIANO_USERLAND_ROOT/bootflag"; exit 1;; esac\n'
+                                        '[ "$*" = "-n machdep.piano_ane_state" ] && printf "version=2\\nready=1\\n"',
                               'ioreg': """echo '"MetalPluginName" = "NativeAdrenoMetal6"'""",
                               'shutdown': 'touch "$PIANO_USERLAND_ROOT/reboot"',
                               'diskutil': 'touch "$PIANO_USERLAND_ROOT/disk" ; exit 1'}.items():
@@ -65,7 +68,7 @@ class Standalone(unittest.TestCase):
             script.write_text('#!/bin/sh\n' + command + '\n')
             script.chmod(0o755)
         self.env = dict(os.environ, PIANO_USERLAND_ROOT=str(self.root), PIANO_USERLAND_NOCHOWN='1',
-                        PATH=str(fake) + os.pathsep + os.environ['PATH'])
+                        PATH=f'{fake}:/usr/bin:/bin:/usr/sbin:/sbin', PIANO_TEST_NO_REAL_DEVICE='1')
 
     def install(self, name, *extra, source=None, error=None):
         result = subprocess.run(['sh', UPDATE / 'piano-update.sh', 'install', '--pack', name, '--from', source or self.dist, *extra],
@@ -76,8 +79,9 @@ class Standalone(unittest.TestCase):
             self.assertNotIn('Traceback', result.stderr)
         else:
             self.assertEqual(result.returncode, 0, result.stderr)
-        for forbidden in ('reboot', 'disk', 'Volumes/Shared', 'EFI'):
+        for forbidden in ('nonstock', 'bootflag', 'reboot', 'disk', 'Volumes/Shared/piano-update/request.json', 'EFI', 'boot_a'):
             self.assertFalse((self.root / forbidden).exists())
+        self.assertFalse(list(self.stage.glob('.pack-*')))
         self.assertEqual((self.stage / 'SHA256SUMS').read_text(), 'OS identity')
         self.assertEqual((self.stage / 'manifest.tsv').read_text(), '# original stage\n')
 
@@ -110,7 +114,7 @@ class Standalone(unittest.TestCase):
         self.assertEqual((self.root / INFER).read_text(), 'v1')
 
     def test_archive_selection_retirement_and_receipt(self):
-        self.install('directinfer', source=self.dist / 'directinfer-v1-arm64e.tar.zst')
+        self.install('directinfer', source=self.dist / 'directinfer-v1-arm64e.tar.gz')
         tool = self.root / 'usr/local/libexec/directinfer/mlx/settings.json'
         self.assertTrue(tool.exists())
         receipt = self.root / 'private/var/db/piano-userland/receipt.tsv'
@@ -129,6 +133,8 @@ class Standalone(unittest.TestCase):
         self.assertFalse((self.root / INFER).exists())
 
     def test_dry_run_never_opens_maintenance_volumes(self):
+        self.install('directinfer', '--dry-run')
+        self.assertFalse((self.root / 'private/var/db/piano-userland').exists())
         with mock.patch.dict(os.environ, self.env), mock.patch.object(updater, 'open_tablet', side_effect=AssertionError), \
                 mock.patch.object(sys, 'argv', ['updater.py', 'install', '--pack', 'directinfer', '--from', str(self.dist), '--dry-run']):
             updater.main()
@@ -157,7 +163,7 @@ class Standalone(unittest.TestCase):
         manifest['files'][0]['sha256'] = 'a' * 64
         file.write_text(json.dumps(manifest))
         self.install('directinfer', error='file SHA-256 mismatch')
-        (self.dist / 'directinfer-v1-arm64e.tar.zst').write_bytes(b'damaged')
+        (self.dist / 'directinfer-v1-arm64e.tar.gz').write_bytes(b'damaged')
         self.install('directinfer', error='archive SHA-256 mismatch')
         self.assertEqual((self.root / INFER).read_text(), 'v2')
         self.assertEqual((self.stage / 'files/directinfer/piano-ane/piano-aned-helper').read_text(), 'v2')
@@ -165,7 +171,7 @@ class Standalone(unittest.TestCase):
     def test_archive_links_duplicates_and_unlisted_files(self):
         file = self.dist / 'directinfer.manifest.json'
         manifest = json.loads(file.read_text())
-        path = self.dist / 'directinfer-v1-arm64e.tar.zst'
+        path = self.dist / 'directinfer-v1-arm64e.tar.gz'
         first = manifest['files'][0]
         for kind in ('link', 'duplicate', 'unlisted'):
             data = io.BytesIO()
@@ -177,7 +183,7 @@ class Standalone(unittest.TestCase):
                     entry.size = first['size']
                     tar.addfile(entry, io.BytesIO(first['path'].encode()))
                 tar.addfile(entry, io.BytesIO(first['path'].encode()))
-            path.write_bytes(subprocess.check_output(['zstd', '-qc'], input=data.getvalue()))
+            path.write_bytes(gzip.compress(data.getvalue()))
             manifest['pack_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
             file.write_text(json.dumps(manifest))
             self.install('directinfer', error='pack member')
