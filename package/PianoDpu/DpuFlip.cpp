@@ -450,6 +450,18 @@ class KernelHw {
     *cookie = c;
     return true;
   }
+  // A direct window's producer lease, replaced (nullptr: released) while the mapping stays. A cached window holds none: only
+  // the shown and pending frames do (NativeAdrenoVm keeps two display leases).
+  void surfaceLease(void *cookie, void *lease)
+  {
+    Cookie *c = static_cast<Cookie *>(cookie);
+    if (!c) return;
+    OSObject *next = static_cast<OSObject *>(lease);
+    if (c->producerLease == next) return;
+    if (c->producerLease) c->producerLease->release();
+    c->producerLease = next;
+    if (c->producerLease) c->producerLease->retain();
+  }
   uint32_t surfaceCacheMode(void *cookie)
   {
 #if PIANO_DPU_IOSURFACE_CACHE_MODE

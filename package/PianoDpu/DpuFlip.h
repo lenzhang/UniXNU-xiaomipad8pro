@@ -20,6 +20,7 @@
 //   bool surfaceBackingCurrent(const PianoDpuFlipRequest &)                    the surface still uses this descriptor
 //   bool surfaceMap(const PianoDpuFlipRequest &, uint64_t *pages, unsigned max, unsigned *count, void **cookie, const char **why)
 //                                                prepared (wired), listed as 4 KiB pages
+//   void surfaceLease(void *cookie, void *lease)                                  set or release (nullptr) the window's producer lease
 //   uint32_t surfaceCacheMode(void *cookie)                                      IOSurface allocation mode (0 if unknown)
 //   uint64_t surfaceWimgGeneration(void *cookie)                                 the kernel's generation of the pages' attributes (0: none)
 //   CleanPages surfaceAttributes(const uint64_t *pages, unsigned count)           physical attributes of a page list or PTEs
@@ -603,6 +604,17 @@ class Flipper {
   flipring::Ring ring;        // One record per latched new surface (DpuFlipRing.h); off without slots
   CleanEpoch cleanEpochs[smmu::kSlots];
   uint64_t backingBytes[smmu::kSlots] = {};
+  // A direct window's mapping identity: the retained (surface, memory) keys plus what was listed and programmed, so a changed
+  // backing (new pages, length, dimensions, format or modifier) is unmapped before that window is used again.
+  struct DirectStamp {
+    bool valid = false;
+    uint64_t offset = 0, rowBytes = 0, width = 0, height = 0, length = 0;
+    uint64_t modifier = 0, metaOffset = 0, metaStride = 0, metaBytes = 0, dataBytes = 0;
+    uint64_t generation = 0;
+    uint32_t format = 0, planes = 0;
+    bool operator==(const DirectStamp &) const = default;
+  };
+  DirectStamp directStamp[smmu::kSlots];
   bool directShown = false, directUncertain = false, directFailed = false;
   bool directShadowLatched = false;  // retry TLB cleanup without staging another shadow flush
   bool directCounterVerified = false;
@@ -1463,6 +1475,8 @@ class Flipper {
     slots.clear(s);
     submitted[s] = {};
     cleanEpochs[s] = {};
+    backingBytes[s] = 0;
+    directStamp[s] = {};
     ++st.evictions;
   }
   uint32_t refuse(PianoDpuFlipRequest &r, uint32_t why)
@@ -1611,6 +1625,7 @@ class Flipper {
         hw.surfaceRelease(cookie);
         return refuse(r, kPianoDpuFlipSize);
       }
+      directStamp[unsigned(s)] = {};
       slots.take(unsigned(s), r.surface, r.memory, cookie, count);
       if (!mapPages(unsigned(s), count, &why)) {
         hw.note("flip: a %llux%llu surface not mapped into window %d: %s", (unsigned long long)r.width, (unsigned long long)r.height, s, why);
@@ -2621,6 +2636,37 @@ class Flipper {
     return r.result = kPianoDpuFlipShown;
   }
 
+  static DirectStamp directStampOf(const PianoDpuDirectRequest &request, const UbwcFrame *ubwc, uint64_t length)
+  {
+    const auto &r = request.flip;
+    DirectStamp d;
+    d.valid = true;
+    d.offset = r.offset;
+    d.rowBytes = r.rowBytes;
+    d.width = r.width;
+    d.height = r.height;
+    d.length = length;
+    d.format = r.format;
+    d.planes = r.planes;
+    if (ubwc) {
+      d.modifier = ubwc->modifier;
+      d.metaOffset = ubwc->metaOffset;
+      d.metaStride = ubwc->metaStride;
+      d.metaBytes = ubwc->metaBytes;
+      d.dataBytes = ubwc->dataBytes;
+    }
+    return d;
+  }
+  // A retained window of the same backing and layout. A slot last mapped by the ordinary flip path carries no stamp: it was
+  // listed from the same descriptor, so the first direct frame adopts it without another map.
+  bool directCacheHit(unsigned i, DirectStamp &stamp, uint64_t length)
+  {
+    const smmu::Slot &slot = slots.slot[i];
+    if (!slot.key || !slot.cookie || !slot.pages || uint64_t(slot.pages) * 4096 < length || backingBytes[i] != length) return false;
+    stamp.generation = hw.surfaceWimgGeneration(slot.cookie);
+    return !directStamp[i].valid || directStamp[i] == stamp;
+  }
+
   uint32_t requestDirect(PianoDpuDirectRequest &request, PianoDpuCursorRequest *cursor = nullptr, bool keepCursor = false)
   {
     auto &r = request.flip;
@@ -2653,8 +2699,35 @@ class Flipper {
     const int old = slots.shown;
     if (old >= 0 && (slots.slot[old].key == r.surface || slots.slot[old].key2 == r.memory))
       return r.result = kPianoDpuFlipStale;
-    const int s = slots.victim(rec.held);
-    if (s < 0) return r.result = kPianoDpuFlipSlots;
+    // The swapchain's other frames stay mapped: a window of the same backing and layout is shown again as it is, and the frame
+    // on the panel is kept (its lease dropped) for the next frame instead of being unmapped after every latch.
+    const DirectStamp stamp = directStampOf(request, ubwc, length);
+    int hit = slots.find(r.surface, r.memory);
+    bool cached = false;
+    if (hit >= 0) {
+      DirectStamp wanted = stamp;
+      cached = directCacheHit(unsigned(hit), wanted, length);
+      if (cached) {
+        directStamp[hit] = wanted;
+      } else if (int(hit) != slots.shown && int(hit) != slots.pending && !(rec.held & (1u << unsigned(hit)))) {
+        if (!evict(unsigned(hit))) return holdDirect(r);
+        hit = -1;
+      } else {
+        hit = -1;   // a flush that did not latch can still reach it: the victim rule leaves it alone
+      }
+    }
+    int s = hit;
+    if (!cached) {
+      // A retained mapping of the same surface for another backing (new pages after a resize) is let go before the new one is
+      // mapped, with its TLB invalidation acknowledged.
+      for (unsigned i = 0; i < smmu::kSlots; ++i) {
+        if (!slots.slot[i].key || slots.slot[i].key != r.surface) continue;
+        if (int(i) == slots.shown || int(i) == slots.pending || (rec.held & (1u << i))) continue;
+        if (!evict(i)) return holdDirect(r);
+      }
+      s = slots.victim(rec.held);
+      if (s < 0) return r.result = kPianoDpuFlipSlots;
+    }
     overlay::CursorTarget nextCursor;
     if (hasCursor) {
       resetCursorOutcome(*cursor);
@@ -2664,23 +2737,35 @@ class Flipper {
     const auto index = unsigned(s);
     directFlush = overlay::transition({}, base).flush;
     directStage = base.baseStage;
-    if (slots.slot[index].key && !evict(index)) return holdDirect(r);
-    unsigned count = 0;
-    void *cookie = nullptr;
-    const char *why = nullptr;
-    if (!hw.surfaceMap(r, pages, smmu::kSlotPages - smmu::kGuardPages, &count, &cookie, &why, request.lease))
-      return r.result = kPianoDpuFlipMemory;
-    if (uint64_t(count) * 4096 < length) {
-      hw.surfaceRelease(cookie);
-      return r.result = kPianoDpuFlipSize;
+    if (cached) {
+      hw.surfaceLease(slots.slot[index].cookie, request.lease);
+    } else {
+      if (slots.slot[index].key && !evict(index)) return holdDirect(r);
+      directStamp[index] = {};
+      unsigned count = 0;
+      void *cookie = nullptr;
+      const char *why = nullptr;
+      if (!hw.surfaceMap(r, pages, smmu::kSlotPages - smmu::kGuardPages, &count, &cookie, &why, request.lease))
+        return r.result = kPianoDpuFlipMemory;
+      if (uint64_t(count) * 4096 < length) {
+        hw.surfaceRelease(cookie);
+        return r.result = kPianoDpuFlipSize;
+      }
+      slots.take(index, r.surface, r.memory, cookie, count);
+      if (!mapPages(index, count, &why)) {
+        if (slots.slot[index].quarantined) return holdDirect(r);
+        releaseSlot(index);
+        return r.result = kPianoDpuFlipMemory;
+      }
+      backingBytes[index] = length;
+      cleanEpochs[index] = {};
+      DirectStamp made = directStampOf(request, ubwc, length);
+      made.generation = hw.surfaceWimgGeneration(cookie);
+      directStamp[index] = made;
+      st.mapUs += hw.nowUs() - t0;
+      ++st.maps;
     }
-    slots.take(index, r.surface, r.memory, cookie, count);
-    if (!mapPages(index, count, &why)) {
-      if (slots.slot[index].quarantined) return holdDirect(r);
-      releaseSlot(index);
-      return r.result = kPianoDpuFlipMemory;
-    }
-    backingBytes[index] = length;
+    const unsigned count = slots.slot[index].pages;
     if (!hw.surfaceDirectClean(tables.slotL3(index), count, length))
       return rejectDirect(r, index, kPianoDpuFlipClean);
     if (!hw.surfaceDirectProducer(request))
@@ -2707,7 +2792,9 @@ class Flipper {
     slots.shown = s;
     slots.pending = -1;
     directShown = true;
-    if (old >= 0 && !evict(unsigned(old))) return holdDirect(r);
+    // The previous frame stays mapped for the swapchain's next frame; its producer lease ends with this latch (NativeAdrenoVm
+    // keeps two display lease slots: the frame shown and the one being staged).
+    if (old >= 0 && old != s && slots.slot[old].cookie) hw.surfaceLease(slots.slot[old].cookie, nullptr);
     if (hasCursor) {
       cursor->flushed = cursorMask != 0;
       cursor->moved = moved;
