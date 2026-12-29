@@ -140,6 +140,15 @@ thread_local std::optional<Specialization> specialization;
 
 } // namespace
 
+extern "C" const void* piano_target_carrier(size_t* bytes)
+{
+    alignas(4) static constexpr unsigned char library[] = {
+#include "piano_direct_carrier_metallib.h"
+    };
+    *bytes = sizeof library;
+    return library;
+}
+
 extern "C" void piano_target_connect(piano_target_transport transport, void* context)
 {
     // A connection is never freed: a compile on another thread may be using the one it replaces.

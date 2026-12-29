@@ -17,13 +17,14 @@
 // read-write sandbox extension for its temporary directory, which holds the module cache (-fmodules-cache-path) and the
 // dynamic-library inputs the source compiler's linker reads. Without the module cache each request costs ~150 ms more.
 //
-// The client never loads MTLCompiler on this path: the reply cache keys on the LC_UUID that dyld's shared cache records for
-// the version's MTLCompiler, read without loading it (the same UUID the in-process path reads from the loaded image).
+// The client never loads MTLCompiler: the reply cache keys on the LC_UUID that dyld's shared cache records for the version's
+// MTLCompiler, read without loading it.
 //
 // Failure handling: a request waits at most directCompileWaitLimit. A service that dies during a request (crash, kill) is
 // replaced and the request sent once more; a timeout cancels the connection (the service instance ends with it) and fails
-// the request with a message. When the service cannot be reached at all, or never answered one request in this process,
-// requests compile in process as before (codeGenRequestInProcess), so a system without the service keeps working.
+// the request with a message. Nothing compiles in the client: without the service a request fails and says so.
+//
+// The second half of this file sends the Direct compiler's own requests (AIR and SPIR-V to A830 code) to the same service.
 #include <xpc/xpc.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
@@ -117,7 +118,7 @@ static bool directFileUuid(const char* path, unsigned char uuid[16])
     return false;
 }
 
-// Which compiler the in-process path would load, without loading it: the top-level MTLCompiler is the Versions/Current
+// Which compiler the service is to load, found without loading it: the top-level MTLCompiler is the Versions/Current
 // link's target; then the first version Metal.framework itself names among its C strings; then the highest version
 // directory. Then that version's LC_UUID from the shared cache (or the file).
 static DirectCompilerIdentity directCompilerIdentity()
@@ -194,9 +195,7 @@ enum class DirectServiceOutcome { answered, interrupted, invalid, timedOut };
 struct DirectCompilerService {
     std::timed_mutex lock;                  // one request at a time, as in process
     xpc_connection_t connection = nullptr;  // guarded by lock
-    std::atomic<bool> unavailable{false};   // the service cannot serve this process: compile in process
-    std::atomic<bool> answered{false};      // the service answered at least one request in this process
-    std::atomic<uint64_t> requests{0}, replaced{0}, fallbacks{0};
+    std::atomic<uint64_t> requests{0}, replaced{0};
 };
 static DirectCompilerService& directCompilerService()
 {
@@ -252,13 +251,8 @@ static DirectServiceOutcome directCompilerConnect(DirectCompilerService& service
     return outcome;
 }
 
-static NSData* codeGenRequest(uint32_t type, const std::vector<uint8_t>& request, NSString** warnings, NSString** failure)
+static const DirectCompilerIdentity& directCompiler()
 {
-    DirectCompilerService& service = directCompilerService();
-    if (service.unavailable.load(std::memory_order_acquire)) {
-        service.fallbacks.fetch_add(1, std::memory_order_relaxed);
-        return codeGenRequestInProcess(type, request, warnings, failure);
-    }
     static DirectCompilerIdentity identity;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -266,10 +260,18 @@ static NSData* codeGenRequest(uint32_t type, const std::vector<uint8_t>& request
         os_log(OS_LOG_DEFAULT, "native-metal: compiler service %{public}s llvmVersion=%llu uuid=%{public}s",
                DIRECT_COMPILER_SERVICE_NAME, (unsigned long long)identity.version, identity.haveUuid ? "yes" : "no");
     });
+    return identity;
+}
+
+static NSData* codeGenRequest(uint32_t type, const std::vector<uint8_t>& request, NSString** warnings, NSString** failure)
+{
+    DirectCompilerService& service = directCompilerService();
+    const DirectCompilerIdentity& identity = directCompiler();
     if (!identity.version) {
-        // No compiler version to name: the service would refuse every request. In process finds none either and says so.
-        service.unavailable.store(true, std::memory_order_release);
-        return codeGenRequestInProcess(type, request, warnings, failure);
+        // No compiler version to name: the service would refuse every request.
+        *warnings = nil;
+        *failure = @"the system's Metal compiler (MTLCompiler.framework) is not available";
+        return nil;
     }
     NSString* cached = identity.haveUuid ? shaderCachePath(identity.uuid, type, request) : nil;
     NSData* kept = nil;
@@ -320,20 +322,11 @@ static NSData* codeGenRequest(uint32_t type, const std::vector<uint8_t>& request
         return nil;
     }
     if (outcome != DirectServiceOutcome::answered) {
-        if (!service.answered.load(std::memory_order_acquire)) {
-            // Never reached in this process: the service is missing or does not speak this protocol. Compile in process.
-            service.unavailable.store(true, std::memory_order_release);
-            os_log_error(OS_LOG_DEFAULT, "native-metal: compiler service %{public}s unavailable (%{public}s); compiling in process",
-                         DIRECT_COMPILER_SERVICE_NAME, outcome == DirectServiceOutcome::invalid ? "invalid" : "interrupted");
-            guard.unlock();
-            service.fallbacks.fetch_add(1, std::memory_order_relaxed);
-            return codeGenRequestInProcess(type, request, warnings, failure);
-        }
         *warnings = nil;
-        *failure = @"the Metal compiler service stopped while compiling";
+        *failure = outcome == DirectServiceOutcome::invalid ? @"the Metal compiler service cannot be reached"
+                                                            : @"the Metal compiler service stopped while compiling";
         return nil;
     }
-    service.answered.store(true, std::memory_order_release);
     const uint64_t status = xpc_dictionary_get_uint64(reply, "error");
     size_t length = 0;
     const uint8_t* bytes = static_cast<const uint8_t*>(xpc_dictionary_get_data(reply, "reply", &length));
@@ -356,4 +349,158 @@ static NSData* codeGenRequest(uint32_t type, const std::vector<uint8_t>& request
     *failure = nil;
     shaderCacheWrite(cached, metallib, warned);
     return metallib;
+}
+
+// ---- the Direct compiler
+//
+// AIR and SPIR-V become A830 code in the same service, in libpiano_a830_compiler.dylib beside the driver library. Metal does
+// everything between the two: its MTLCompiler starts the service, hands the plugin's path over, keeps every reply in its
+// cache in memory and on disk, and replaces a service that died.
+//
+// Metal caches a driver's compute function under the compiler's identity, the function and the driver's key for it, and
+// gives all of them to the plugin. The function here is always the same empty one (service/DirectTargetCarrier.metal) and
+// the key is the whole request, so equal requests of equal builds are one entry and nothing else can be. Metal asks for
+// the key on the thread that makes the pipeline, so the request waits in that thread's directTargetRequest. The reply comes
+// back as the pipeline's code, and the pipeline has no other use.
+struct DirectTargetRequest {
+    const void* bytes = nullptr;
+    size_t size = 0;
+};
+static thread_local DirectTargetRequest directTargetRequest;
+static id directTargetDriver;       // the Direct device, for what Metal asks and its device class does not answer
+static char directTargetReply;      // the association a variant and its pipeline have their reply under
+
+// What the service hands the plugin: serialized bitcode (bit 8), with stage-in fetches written out (bits 3 and 4), of which
+// the empty function has none. The values are those of onepluspad-2pro-macos 8ba1bacd, userland/metal/shader_abi.h, and the
+// feature profile, under which Metal's device class has a Mac GPU's limits, is that of its driver/Capabilities.mm.
+static constexpr NSUInteger directTargetFlags = 1u << 3 | 1u << 4 | 1u << 8;
+static constexpr NSUInteger directTargetProfile = 10001;
+
+// objc_msgSend as the initializer SELECTOR of a new object of CLS. The classes are Metal's and have no public headers.
+template<class... Arguments>
+static id directTargetMake(const char* cls, const char* selector, Arguments... arguments)
+{
+    typedef id (*Init)(id __attribute__((ns_consumed)), SEL, Arguments...) __attribute__((ns_returns_retained));
+    return reinterpret_cast<Init>(objc_msgSend)([objc_getClass(cls) alloc], sel_registerName(selector), arguments...);
+}
+
+static id directMakeTargetCompiler(id device)
+{
+    Dl_info driver{};
+    if (!dladdr(reinterpret_cast<const void*>(piano_target_connect), &driver) || !driver.dli_fname)
+        return nil;
+    NSString* plugin = [[@(driver.dli_fname) stringByDeletingLastPathComponent]
+        stringByAppendingPathComponent:@"libpiano_a830_compiler.dylib"];
+    uint8_t identity[32];
+    piano_target_identity(identity);
+    dispatch_data_t target = dispatch_data_create(identity, sizeof identity, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    return directTargetMake("MTLCompiler", "initWithTargetData:cacheUUID:pluginPath:device:compilerFlags:", target,
+                            static_cast<const uint8_t*>(identity), plugin, device, directTargetFlags);
+}
+
+// A device of Metal's class that only compiles. The driver's own device is not it: what that one answers is what apps see,
+// and it has its own libraries and pipelines where these are Metal's.
+static Class directTargetDeviceClass()
+{
+    Class base = objc_getClass("_MTLDevice");
+    Class cls = base ? objc_allocateClassPair(base, "NAMDirectCompilerDevice", 0) : Nil;
+    if (!cls)
+        return Nil;
+    const auto add = [cls](const char* name, const char* types, auto method) {
+        class_addMethod(cls, sel_registerName(name), reinterpret_cast<IMP>(method), types);
+    };
+    add("compiler", "@@:", +[](id self, SEL) -> id {
+        static id compiler;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ compiler = directMakeTargetCompiler(self); });
+        return compiler;
+    });
+    add("llvmVersion", "i@:", +[](id, SEL) -> int { return int(directCompiler().version); });
+    add("featureProfile", "Q@:", +[](id, SEL) -> NSUInteger { return directTargetProfile; });
+    add("targetDeviceArchitecture", "@@:", +[](id, SEL selector) -> id {
+        return reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(directTargetDriver, selector);
+    });
+    add("forwardingTargetForSelector:", "@@::", +[](id, SEL, SEL) -> id { return directTargetDriver; });
+    add("computeFunctionKeyWithComputePipelineDescriptor:options:keySize:", "^v@:@Q^Q",
+        +[](id, SEL, MTLComputePipelineDescriptor*, NSUInteger, NSUInteger* size) -> void* {
+            void* key = malloc(std::max<size_t>(directTargetRequest.size, 1));
+            *size = key ? directTargetRequest.size : 0;
+            if (*size)
+                memcpy(key, directTargetRequest.bytes, *size);
+            return key;
+        });
+    add("freeComputeFunctionKey:keySize:", "v@:^vQ", +[](id, SEL, void* key, NSUInteger) { free(key); });
+    typedef id (*Variant)(id, SEL, id, id) __attribute__((ns_returns_retained));
+    const Variant variant = [](id, SEL, id output, id) __attribute__((ns_returns_retained)) -> id {
+        id made = directTargetMake("MTLFunctionVariant", "initWithCompilerOutput:", output);
+        objc_setAssociatedObject(made, &directTargetReply, output, OBJC_ASSOCIATION_RETAIN);
+        return made;
+    };
+    add("newComputeVariantWithCompilerOutput:pipelineStatisticsOutput:", "@@:@@", variant);
+    typedef id (*Pipeline)(id, SEL, id, id, NSString**) __attribute__((ns_returns_retained));
+    const Pipeline pipeline = [](id self, SEL, id descriptor, id code, NSString**) __attribute__((ns_returns_retained)) -> id {
+        id made = directTargetMake("_MTLComputePipelineState", "initWithDevice:pipelineStateDescriptor:", self, descriptor);
+        objc_setAssociatedObject(made, &directTargetReply, objc_getAssociatedObject(code, &directTargetReply),
+                                 OBJC_ASSOCIATION_RETAIN);
+        return made;
+    };
+    add("newComputePipelineWithDescriptor:variant:errorMessage:", "@@:@@^@", pipeline);
+    objc_registerClassPair(cls);
+    return cls;
+}
+
+struct DirectTarget {
+    id<MTLDevice> device;
+    id<MTLFunction> carrier;
+    NSError* failure;
+};
+static const DirectTarget& directTarget()
+{
+    [[clang::no_destroy]] static const DirectTarget target = [] {
+        DirectTarget made{[[directTargetDeviceClass() alloc] init], nil, nil};
+        size_t size = 0;
+        const void* bytes = piano_target_carrier(&size);
+        dispatch_data_t data = dispatch_data_create(bytes, size, nil, ^{}); // the driver library's own constant
+        NSError* __autoreleasing failure = nil;
+        made.carrier = [[made.device newLibraryWithData:data error:&failure] newFunctionWithName:@"piano_direct_compiler"];
+        made.failure = failure;
+        return made;
+    }();
+    return target;
+}
+
+static bool directTargetSend(void*, const void* request, size_t bytes, piano_target_receiver receive, void* receiver,
+                             char* error, size_t capacity)
+{
+    @autoreleasepool {
+        const DirectTarget& target = directTarget();
+        NSError* __autoreleasing failure = target.failure;
+        id<MTLComputePipelineState> made = nil;
+        if (target.carrier) {
+            MTLComputePipelineDescriptor* descriptor = [MTLComputePipelineDescriptor new];
+            descriptor.computeFunction = target.carrier;
+            directTargetRequest = {request, bytes};
+            made = [target.device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil
+                                                                  error:&failure];
+            directTargetRequest = {};
+        }
+        dispatch_data_t reply = made ? objc_getAssociatedObject(made, &directTargetReply) : nil;
+        if (!reply) {
+            snprintf(error, capacity, "%s", failure ? failure.localizedDescription.UTF8String
+                                                    : "the Metal compiler service did not answer the Direct driver");
+            return false;
+        }
+        const void* first = nullptr;
+        size_t size = 0;
+        __attribute__((objc_precise_lifetime)) dispatch_data_t mapped = dispatch_data_create_map(reply, &first, &size);
+        receive(receiver, first, size);
+        return true;
+    }
+}
+
+// From here on the driver's compiles go through Metal. DRIVER is the process's one Direct device and is never freed.
+static void directConnectTarget(id driver)
+{
+    directTargetDriver = driver;
+    piano_target_connect(directTargetSend, nullptr);
 }

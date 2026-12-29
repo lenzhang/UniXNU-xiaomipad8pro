@@ -58,6 +58,9 @@ void piano_target_device(uint32_t chip_id, uint64_t uche_trap);
 /* The service's identity for the framework's cache: PIANO_DIRECT_BUILD_TAG as 32 bytes. */
 void piano_target_identity(uint8_t identity[32]);
 
+/* The metallib of piano_direct_compiler, the function every request travels with. Never freed. */
+const void *piano_target_carrier(size_t *bytes);
+
 #ifdef __cplusplus
 }
 #endif
