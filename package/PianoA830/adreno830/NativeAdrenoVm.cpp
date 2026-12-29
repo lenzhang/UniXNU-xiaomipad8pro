@@ -1019,6 +1019,7 @@ IOReturn NativeAdrenoVm::finishUnmap(Mapping &record,size_t spans)
     } else if(trackPhysicalMappings())unindexMapping(record);
     if(!paged_ && (record.memory->imported() || record.memory->scanout()))
         import_spans_[aliasClass(record.permissions,record.writeback,record.shareability)&15]-=spans;
+    if(record.memory->sparse())unbindAll(*record.memory);
     const size_t slot=size_t(&record-mappings_);if(slot<free_hint_)free_hint_=slot;
     __atomic_store_n(&bytes_,bytes_-record.memory->bytes(),__ATOMIC_RELAXED);
     record=Mapping{};__atomic_store_n(&objects_,objects_-1,__ATOMIC_RELAXED);
@@ -1804,6 +1805,13 @@ IOReturn NativeAdrenoVm::fillNull(const NativeAdrenoMemory &page)
     pg_->null_page=physical;pg_->null_bytes=bytes;
     return kIOReturnSuccess;
 }
+bool NativeAdrenoVm::aliasRoom(const NativeAdrenoMemory &memory)
+{
+    growLockTake(grow_lock_);
+    const bool ready=pg_->aliases.prepare(memory);
+    growLockDrop(grow_lock_);
+    return ready;
+}
 IOReturn NativeAdrenoVm::mapPaged(NativeAdrenoMemory *memory,uint64_t iova,unsigned permissions,unsigned writeback,unsigned shareability,
     uint64_t *handle,NativeAdrenoVmRefusal *refusal)
 {
@@ -1833,10 +1841,7 @@ IOReturn NativeAdrenoVm::mapPaged(NativeAdrenoMemory *memory,uint64_t iova,unsig
         }
         // No device hold or leaf write yet. Grow outside the VM lock, then
         // repeat all validation under that lock before committing.
-        growLockTake(grow_lock_);
-        const bool ready=pg_->aliases.prepare(*memory);
-        growLockDrop(grow_lock_);
-        if(!ready) {
+        if(!aliasRoom(*memory)) {
             VM_LOCKED;
             const IOReturn status=VM_REFUSE(Tables,kIOReturnNoMemory,0,pg_->free_pages,pg_->config.table_cap_pages,memory);
 #ifdef ADRENO830_MACOS
@@ -2050,3 +2055,4 @@ IOReturn NativeAdrenoVm::releasePaged()
     if(grow_lock_) {growLockFree(grow_lock_);grow_lock_=nullptr;}
     return kIOReturnSuccess;
 }
+#include "NativeAdrenoVmSparse.inc"

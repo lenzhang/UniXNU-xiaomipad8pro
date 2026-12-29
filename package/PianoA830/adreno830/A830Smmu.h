@@ -210,6 +210,7 @@ private:
     uint32_t sgfsr_seen_=0;           /* annibale: the sGFSR last recorded (it is never written back, so it stays) */
     uint64_t sgfar_=0;uint32_t sgfsynr_[3]{};
     int64_t aperture_x0_=0;uint32_t aperture_state_=0;   /* 0 not run, 1 granted, 2 refused (record only) */
+    uint64_t discarded_=0;                             /* the page discardPage() set, or 0 */
     bool initialized_=false,surveyed_=false;
     bool annibale_=false;             /* adreno830_annibale() when init() ran */
     int read32(uint32_t offset,uint32_t *value) const;
@@ -335,6 +336,9 @@ public:
      * replays the take-over from the recorded images (claim, program, route, LPAC, aperture) over the unchanged tables. */
     bool routesIntact();
     IOReturn restore();
+    /* What the GPU bank's leaves send to this page is read from it and never written (partially resident regions): the two address registers,
+     * then the bit in ACTLR, as Linux's qcom_adreno_smmu_set_prr_addr() and _bit(). restore() repeats it. kIOReturnUnsupported: the bit reads 0. */
+    IOReturn discardPage(uint64_t physical);
     /* The injected programmer of NativeAdrenoSmmuContext; streams map to A830SmmuStream {slot, bank, sid}. */
     const NativeAdrenoSmmuProgrammer *programmer();
     /* The TLB I/O the VM gives the kit (programmer()->io). Annibale: the kit's TLBIVA/TLBIVAA/TLBIVAL/TLBIVAAL (including the

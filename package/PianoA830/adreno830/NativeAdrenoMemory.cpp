@@ -824,6 +824,20 @@ IOReturn NativeAdrenoMemory::setPurgeable(uint32_t state,uint32_t *previous)
     return kIOReturnSuccess;
 }
 
+IOReturn NativeAdrenoMemory::allocateSparse(size_t bytes,uint64_t zeros)
+{
+    if(backed() || spans_ || quarantined_)return kIOReturnBusy;
+    if(!bytes || (bytes&4095) || bytes>NativeAdrenoMemoryMaxBytes || !zeros || (zeros&4095))return kIOReturnBadArgument;
+    const size_t pages=bytes/4096;
+    NativeAdrenoPhysicalSpan *spans=NativeAdrenoNewMeta(NativeAdrenoPhysicalSpan,pages);
+    if(!spans)return kIOReturnNoMemory;
+    /* Pointers do not go in a data heap. */
+    NativeAdrenoMemory **sources=IONew(NativeAdrenoMemory *,pages);
+    if(!sources) {NativeAdrenoDeleteMeta(spans,NativeAdrenoPhysicalSpan,pages);return kIOReturnNoMemory;}
+    for(size_t i=0;i<pages;++i) {spans[i]={uint64_t(i)*4096,zeros,4096};sources[i]=nullptr;}
+    spans_=spans;span_count_=span_capacity_=pages;bytes_=bytes;sources_=sources;prepared_=true;
+    return kIOReturnSuccess;
+}
 IOReturn NativeAdrenoMemory::release()
 {
     __atomic_store_n(&native_adreno_trace_stage,30,__ATOMIC_RELAXED);
@@ -842,6 +856,7 @@ IOReturn NativeAdrenoMemory::release()
         }
         imported_->release();imported_=nullptr;persistent_import_=false;
     }
+    if(sources_) {IODelete(sources_,NativeAdrenoMemory *,span_count_);sources_=nullptr;prepared_=false;}
     /* The presenter's descriptor of a device import was never retained or wired: only the spans go. */
     if(device_) {device_=false;prepared_=false;}
     if(live_import_) {live_import_=false;__atomic_fetch_sub(&liveImports,1u,__ATOMIC_RELAXED);__atomic_fetch_sub(&importBytes,bytes_,__ATOMIC_RELAXED);}
@@ -915,7 +930,7 @@ IOReturn NativeAdrenoMemory::publishForDevice(size_t offset,size_t bytes,bool wr
 {
     if(!backed() || !prepared_ || quarantined_)return kIOReturnNotReady;
     if(!bytes || ((offset|bytes)&4095) || offset>bytes_ || bytes>bytes_-offset)return kIOReturnBadArgument;
-    if(device_)return kIOReturnSuccess;   /* Device views are uncached. */
+    if(device_ || sources_)return kIOReturnSuccess;   /* Device views are uncached; a sparse object's pages are maintained as they are bound. */
     if(imported_ || (unmapped_ && !write_combined_))return maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
     if(write_combined_)   /* no CPU mapping should cache these pages; if one does, reach its lines through the physical pages */
         return include_write_combined?maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean):kIOReturnSuccess;
@@ -926,7 +941,7 @@ IOReturn NativeAdrenoMemory::acquireDeviceWrites(size_t offset,size_t bytes)
 {
     if(!backed() || !prepared_ || quarantined_)return kIOReturnNotReady;
     if(!bytes || ((offset|bytes)&4095) || offset>bytes_ || bytes>bytes_-offset)return kIOReturnBadArgument;
-    if(device_)return kIOReturnSuccess;
+    if(device_ || sources_)return kIOReturnSuccess;
     /* Imported pages may hold the owner's unrelated dirty lines next to the GPU's writes: clean as well as invalidate. */
     if(imported_)return maintainImported(offset,bytes,NativeAdrenoCleanInvalidate);
     if(unmapped_ && !write_combined_)return maintainImported(offset,bytes,NativeAdrenoInvalidate);

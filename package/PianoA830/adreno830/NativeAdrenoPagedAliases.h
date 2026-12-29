@@ -77,6 +77,10 @@ public:
         }
         return true;
     }
+    bool compatiblePage(uint64_t pfn,unsigned cls) const {
+        const Entry word=lookup(pfn)->page[pfn&511];   // prepared
+        return !word || (word&7)==cls;
+    }
     bool findPage(uint64_t pfn,uint32_t &owner) const {
         if(pfn>>36)return false; // external display descriptor
         auto *b=lookup(pfn);
@@ -85,16 +89,17 @@ public:
         owner=((e&refsMask)>>3)==1?uint32_t(e>>ownerShift):UINT32_MAX;
         return e!=0;
     }
+    void changePage(uint64_t pfn,uint32_t slot,unsigned cls,bool add) {
+        Entry &e=lookup(pfn)->page[pfn&511];
+        e^=uint64_t(slot)<<ownerShift;
+        if(add)e=(e+8)|cls;
+        else e=((e&refsMask)>>3)==1?0:e-8;
+    }
     void change(const NativeAdrenoMemory &mem,uint32_t slot,unsigned cls,bool add) {
         for(size_t i=0;i<mem.spanCount();++i) {
             const auto &s=mem.spans()[i];
             const uint64_t end=(s.physical+s.bytes)>>12;
-            for(uint64_t p=s.physical>>12;p<end;++p) {
-                Entry &e=lookup(p)->page[p&511];
-                e^=uint64_t(slot)<<ownerShift;
-                if(add)e=(e+8)|cls;
-                else e=((e&refsMask)>>3)==1?0:e-8;
-            }
+            for(uint64_t p=s.physical>>12;p<end;++p)changePage(p,slot,cls,add);
         }
     }
     void release() {

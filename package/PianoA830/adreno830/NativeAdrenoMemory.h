@@ -183,6 +183,7 @@ class NativeAdrenoMemory final {
     IOReturn allocateChunks(size_t bytes,uint64_t limit,bool wc,const uint32_t *cancel);
     IOReturn wireChunks(uint64_t limit,bool wc,const uint32_t *cancel);
     void releaseChunks();
+    NativeAdrenoMemory **sources_=nullptr;   /* a sparse object: whose page each of its pages is; null: the page of zeros */
 public:
     NativeAdrenoMemory()=default;
     ~NativeAdrenoMemory()=default;
@@ -205,6 +206,15 @@ public:
     /* A single CPU view of mixed wired segments. A failed attempt unwinds through release(),
      * and the client can retry its ordinary backing unless completion required quarantine. */
     IOReturn allocateChunked(size_t bytes,unsigned bits,size_t budget,bool write_combined,const uint32_t *cancel=nullptr);
+    /* A sparse object: addresses alone. Each 4 KiB page is a span of its own, at first the caller's page of zeros. The VM changes them once
+     * the object is mapped (NativeAdrenoVm::bindPages) and makes them zeros again when it unmaps it. A page bound here is a device
+     * reference of the object it belongs to, which therefore neither parks nor goes. There is nothing to maintain, wire or map here. */
+    IOReturn allocateSparse(size_t bytes,uint64_t zeros);
+    bool sparse() const {return sources_!=nullptr;}
+    NativeAdrenoMemory *sourceOf(size_t page) const {return sources_[page];}
+    void setPage(size_t page,uint64_t physical,NativeAdrenoMemory *source) {spans_[page].physical=physical;sources_[page]=source;}
+    /* What a sparse object takes of the budget: its span, source and table entry of every page. */
+    static uint64_t sparseBytes(uint64_t bytes) {return ((bytes>>12)*(sizeof(NativeAdrenoPhysicalSpan)+2*sizeof(void *))+4095)&~UINT64_C(4095);}
     bool chunked() const {return chunked_;}
     uint32_t chunkCount() const {return chunk_count_;}
     static void setChunkedUser(bool enabled);
@@ -257,7 +267,7 @@ public:
     IOReturn reassertWriteCombined(uint32_t *reset) const
     {return write_combined_ && span_count_ && !display_lease_.held()?
         NativeAdrenoReassertWriteCombined(spans_,span_count_,reset):kIOReturnSuccess;}
-    bool backed() const {return descriptor_ || parts_ || chunks_ || imported_ || device_;}
+    bool backed() const {return descriptor_ || parts_ || chunks_ || imported_ || device_ || sources_;}
     /* UniXNU-piano (GPU-PAGED P1b): named entries the BO is made of (1 for one descriptor, 0 for other backings). */
     size_t partCount() const {return parts_?part_count_:descriptor_?1:0;}
     const IOMultiMemoryDescriptor *partsView() const {return multi_;}

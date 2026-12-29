@@ -793,6 +793,7 @@ static void readbackCases()
     A830SmmuReadback rb;
     CHECK(smmu.programContext(0,image,0x303,0,&rb)==kIOReturnSuccess && rb.actlr==actlr && actlr!=0x303);
     CHECK(smmu.bankState(0)->actlr_read==actlr && smmu.bankState(0)->enabled && smmu.bankState(0)->actlr_written);
+    CHECK((actlr&0x20) || smmu.discardPage(0x9A400000)==kIOReturnUnsupported);
     /* Route before the bank is programmed is refused; the S2CR keeps FAULT. */
     A830Smmu early;
     model.boot(62);
@@ -834,6 +835,10 @@ static void restoreCases()
     CHECK(smmu.routeStream(smmu.gmuStream())==0);
     CHECK(smmu.claimStream(smmu.gpuStream())==0 && smmu.programContext(0,gpuImage,0x303,uint64_t(1)<<48|0x9A300000,&rb)==0);
     CHECK(smmu.routeStream(smmu.gpuStream())==0 && smmu.attachLpac(3,1,0)==0 && smmu.grantAperture(0)==0);
+    /* The page whose writes are lost (sparse objects): its address, then the bit beside what the bank's ACTLR has. */
+    CHECK(smmu.discardPage(0x9A400800)==kIOReturnBadArgument && smmu.discardPage(0)==kIOReturnBadArgument);
+    CHECK(smmu.discardPage(0x89A400000)==kIOReturnSuccess);
+    CHECK(model.at64(0x6008)==0x89A400000 && model.at(A830SmmuModel::cb(0)+4)==0x323 && !(model.at(A830SmmuModel::cb(2)+4)&0x20));
     CHECK(smmu.routesIntact());
     const uint32_t cb0=A830SmmuModel::cb(0),cb2=A830SmmuModel::cb(2);
     const uint64_t ttbr1=annibale()?0:uint64_t(1)<<48|0x9A300000;
@@ -847,7 +852,7 @@ static void restoreCases()
     CHECK(model.at(0xC00)==0x300 && model.at(0xC00+4)==0x302 && model.at(0xC00+12)==0x300 && model.at(0x800+12)==0x80000001);
     CHECK(model.at(cb0+0x30)==tcrOf(0) && model.at64(cb0+0x20)==gpuImage.ttbr0 && model.at(cb0)==sctlrRead(0));
     CHECK(model.at64(cb0+0x28)==ttbr1 && model.at(cb2+0x30)==tcrOf(2) && model.at(cb2)==sctlrRead(2) && model.at(cb2+0x38)==mair0());
-    CHECK(model.at(cb2+4)==(annibale()?cb2Actlr:0x303u) && model.at(cb0+4)==0x303);
+    CHECK(model.at(cb2+4)==(annibale()?cb2Actlr:0x303u) && model.at(cb0+4)==0x323 && model.at64(0x6008)==0x89A400000);
     CHECK(model.at64(cb2+0x20)==gmuImage.ttbr0 && model.aborts==0 && model.violations==0);
     /* Releasing one stream: FAULT and its bank off, its TLB invalidated (design TLBIALL, annibale TLBIASID 3). */
     CHECK(smmu.release(smmu.gmuStream())==kIOReturnSuccess && model.at(0xC00+4)==0x20300 && !model.at(cb2));

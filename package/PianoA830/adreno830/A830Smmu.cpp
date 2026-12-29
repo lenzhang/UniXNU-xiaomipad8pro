@@ -940,6 +940,17 @@ bool A830Smmu::routesIntact()
     }
     return true;
 }
+IOReturn A830Smmu::discardPage(uint64_t physical)
+{
+    if(!surveyed_ || !banks_[config_.cb_gpu].programmed || !physical || (physical&~kPhysMask))return kIOReturnBadArgument;
+    const uint32_t reg=cbOffset(config_.cb_gpu)+A830_SMMU_CB_ACTLR;
+    uint32_t actlr=0;
+    if(write32(A830_SMMU_PRR_CFG_LADDR,lo32(physical)) || write32(A830_SMMU_PRR_CFG_UADDR,hi32(physical)) || barrier() ||
+        read32(reg,&actlr) || write32(reg,actlr|A830_SMMU_ACTLR_PRR) || barrier() || read32(reg,&actlr))return kIOReturnIOError;
+    if(!(actlr&A830_SMMU_ACTLR_PRR))return kIOReturnUnsupported;
+    discarded_=physical;
+    return kIOReturnSuccess;
+}
 IOReturn A830Smmu::restore()
 {
     if(!surveyed_)return kIOReturnNotReady;
@@ -972,7 +983,7 @@ IOReturn A830Smmu::restore()
             return status;
         }
     }
-    return kIOReturnSuccess;
+    return discarded_?discardPage(discarded_):kIOReturnSuccess;
 }
 
 void A830Smmu::fillStatus(Adreno830Status *status) const

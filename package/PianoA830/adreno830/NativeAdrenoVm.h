@@ -106,6 +106,9 @@ struct NativeAdrenoVmPower {
     bool (*begin)()=nullptr;
     void (*end)()=nullptr;
     bool (*still)()=nullptr;
+    /* From now on the SMMU drops what the GPU writes to this page. Null: it cannot, so there are no sparse objects. It may wake the GPU,
+     * so no lock of the VM is held. */
+    IOReturn (*discard)(uint64_t physical)=nullptr;
 };
 /* machdep.piano_gpu_pt and the `gpu pt:` line (a copy under the VM lock). */
 struct NativeAdrenoVmPagedStats {
@@ -275,6 +278,13 @@ class NativeAdrenoVm final {
         NativeAdrenoVmRefusal *refusal);
     IOReturn unmapPagedTables(const Mapping &,size_t at,bool sync=true);
     IOReturn finishUnmap(Mapping &,size_t spans);
+    bool aliasRoom(const NativeAdrenoMemory &);
+    bool discarding_=false;   /* the null page is NativeAdrenoVmPower::discard's */
+    void unbindAll(NativeAdrenoMemory &);
+    IOReturn bindable(const Mapping &,const NativeAdrenoMemory *source,const NativeAdrenoAbiBindRange *,size_t,uint64_t *pages,uint64_t *end) const;
+    IOReturn holdSource(NativeAdrenoMemory *,uint64_t pages);
+    void rebind(const Mapping &,NativeAdrenoMemory *source,const NativeAdrenoAbiBindRange *,size_t);
+    ArmSmmu4KStatus sparseLeaves(const Mapping &,const NativeAdrenoAbiBindRange *,size_t,bool valid);
     void noteTrim(uint64_t iova,uint64_t bytes);
 public:
     NativeAdrenoVm()=default;
@@ -299,6 +309,13 @@ public:
     /* One page all over the reserved window at 0, read-only, for the VM's life (paged tables only): a shader that reads a buffer nobody
      * bound has address 0 and gets the page's zeros, as on Apple's GPUs. A write there still faults. */
     IOReturn fillNull(const NativeAdrenoMemory &page);
+    /* Sparse objects (NativeAdrenoVmSparse.inc). sparse(): there can be some. sparsePage(): the page NativeAdrenoMemory::allocateSparse()
+     * starts from. bindPages(): the ranges of a mapped sparse object get pages of source (null: that page of zeros again); the leaves go,
+     * the TLB is told, the new ones come, and only then does the memory they had lose its reference. All or nothing; kIOReturnBusy as
+     * unmap(). The caller keeps source in memory (NativeAdrenoMemory::resume). */
+    bool sparse() const {return paged_ && attached_ && pg_->null_page && power_.discard;}
+    IOReturn sparsePage(uint64_t *physical);
+    IOReturn bindPages(uint64_t handle,NativeAdrenoMemory *source,const NativeAdrenoAbiBindRange *ranges,size_t count);
     IOReturn findAddress(unsigned upper,size_t bytes,uint64_t alignment,uint64_t *iova) const;
     /* A mapping with exactly these attributes (kernel buffers: privileged ring/memptrs, firmware, GMU memory). */
     IOReturn map(NativeAdrenoMemory *,unsigned upper,uint64_t iova,

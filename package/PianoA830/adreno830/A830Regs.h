@@ -768,6 +768,8 @@
 #define A830_SMMU_GLOBAL_PAGES(idr1)    (2u << (((uint32_t)(idr1) >> 28) & 7u))
 #define A830_SMMU_CB_OFF(global_pages, n) (((uint32_t)(global_pages) + (uint32_t)(n)) * A830_SMMU_PAGE_BYTES)
 #define A830_SMMU_CB_SCTLR              0x000u
+#define A830_SMMU_PRR_CFG_LADDR         0x6008u        /* ARM_SMMU_GFX_PRR_CFG_LADDR（Linux arm-smmu.h）：写入被丢弃的那一页的物理地址 */
+#define A830_SMMU_PRR_CFG_UADDR         0x600Cu
 #define A830_SMMU_CB_ACTLR              0x004u
 #define A830_SMMU_CB_RESUME             0x008u
 #define A830_SMMU_CB_TCR2               0x010u
@@ -903,6 +905,7 @@
 #define A830_SMMU_TLBIVA_VALUE(iova, asid) ((((uint64_t)(iova) >> 12) & 0x00000FFFFFFFFFFFull) | \
                                             (((uint64_t)(asid) & 0xFFFFull) << 48))
 #define A830_SMMU_ACTLR_DEFAULT         0x00000303u    /* [SOC] 可写回；pagani-gpu-actlr 可改 */
+#define A830_SMMU_ACTLR_PRR             (1u << 5)      /* GFX_ACTLR_PRR（Linux arm-smmu-qcom.c） */
 #define A830_SMMU_ACTLR_DT              0x0000032Bu    /* DT qcom,actlr；作者写它并要求原样读回而失败 */
 #define A830_SMMU_APERTURE_ARG(cb)      (0xFFFF0000u | ((uint32_t)(cb) & 0xFFFFu))   /* CP_SMMU_APERTURE 的 x2；x3..x5 = 0xFFFFFFFF */
 /* 流与 bank（板级输入的期望值，ARCH 1.3 第 1、3 条）：ASID = CB 号 + 1 */

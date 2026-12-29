@@ -16,5 +16,6 @@ code went into MIT files here.
 | `6b597dda59d1e8caa67d33fba2a33ab60e009820` | `drivers/soc/gpu/Sm8750Gpu/core/GpuDevice.h` (MIT; the reserve) | `adreno830/NativeAdrenoGpuBudget.h` | the reserve only |
 | `7fd66320b63c6c791483ddff833c9c91682cc322` | `drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h` (MIT) | `adreno830/{NativeAdrenoABI.h,NativeAdrenoUserClient.cpp}` | the flag is 8: 4 is ray tracing here |
 | `db69c362e384bb86f4601ae1a2bf1684be668bc6` | `drivers/soc/gpu/fault-report.patch` (MIT) | `adreno830/NativeAdrenoPublish.cpp` | the line about a mapping a multiple of 4 GiB away |
+| `4df2e7c06655c3395c4740fcb4d63a0afdc14453` | `drivers/soc/gpu/Sm8750Gpu/{core/GpuResidency.cpp,core/GpuDevice.cpp,core/GpuSpace.cpp,adreno830/A830Smmu.*,adreno830/A830Regs.h,gpu_abi.h}` (MIT) | `adreno830/{NativeAdrenoVmSparse.inc,A830Smmu.*,A830Regs.h,NativeAdrenoABI.h,NativeAdrenoVm.*,NativeAdrenoMemory.*,NativeAdrenoUserClient.*,NativeAdrenoPublish.cpp,Adreno830Start.cpp}` | sparse objects written again for this VM, whose mappings are described by their spans; a call of its own (method 25, outside the ABI version) and not a job of a queue, so user space orders it; the page is the null page; an SMMU without the region refuses the object |
 
-`adreno830/tests/test_gpuvm.cpp` and `board/PianoA830.cpp`'s memory figures are this repository's own.
+`adreno830/tests/test_gpuvm.cpp`, `adreno830/tests/test_sparse.cpp` and `board/PianoA830.cpp`'s memory figures are this repository's own.
