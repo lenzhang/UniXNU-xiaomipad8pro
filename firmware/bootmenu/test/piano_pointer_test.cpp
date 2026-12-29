@@ -149,12 +149,12 @@ static void protocol_test()
     auto &p = panel.protocol;
     EFI_ABSOLUTE_POINTER_STATE s;
     assert(p.GetState(&p, &s) == EFI_NOT_READY);
-    panel.announce({20, 29, 35});
+    panel.announce({20, 29, 4});
     assert(p.GetState(&p, &s) == EFI_SUCCESS && s.ActiveButtons == EFI_ABSP_TouchActive);
     assert(s.CurrentX < 8000 && s.CurrentY > 31000 && s.CurrentY < 33000);
-    panel.announce({30, 29, 35});
+    panel.announce({30, 29, 4});
     assert(p.GetState(&p, &s) == EFI_NOT_READY);
-    panel.announce({40, 29, 34});
+    panel.announce({40, 29, 5});
     auto down = s;
     assert(p.GetState(&p, &s) == EFI_SUCCESS && s.ActiveButtons && s.CurrentX > down.CurrentX);
     auto moved = s;
@@ -278,37 +278,39 @@ static void menu_tests()
     services.CheckEvent = check_event;
     services.Stall = stall;
 
-    const std::initializer_list<Frame> tap = {{20, 5, 18}, {100}};
+    const std::initializer_list<Frame> tap = {{20, 5, 21}, {100}};
     panel.start(kPanelBoe, 0);
     pick(tap, PICKER_BOOT_ANDROID, 200, 0, 200, Input::absent);
     panel.start(kPanelBoe, 0);
     pick(tap, PICKER_BOOT_MACOS, 100, 2);
     // Independent electrode locations for the first card in each orientation.
     panel.start(kPanelBoe, 90);
-    pick({{20, 29, 35}, {100}}, PICKER_BOOT_MACOS, 100, 2);
+    pick({{20, 29, 4}, {100}}, PICKER_BOOT_MACOS, 100, 2);
     panel.start(kPanelBoe, 180);
-    pick({{20, 54, 21}, {100}}, PICKER_BOOT_MACOS, 100, 2);
+    pick({{20, 54, 18}, {100}}, PICKER_BOOT_MACOS, 100, 2);
     panel.start(kPanelBoe, 270);
-    pick({{20, 30, 4}, {100}}, PICKER_BOOT_MACOS, 100, 2);
+    pick({{20, 30, 35}, {100}}, PICKER_BOOT_MACOS, 100, 2);
     panel.start(kPanelCsot, 90);
     pick({{20, 29, 4}, {100}}, PICKER_BOOT_MACOS, 100, 2);
+    panel.start(kPanelBoe, 90, 0);
+    pick({{20, 29, 35}, {100}}, PICKER_BOOT_MACOS, 100, 2);
     panel.start(kPanelBoe, 90, 1);
     pick({{20, 29, 4}, {100}}, PICKER_BOOT_MACOS, 100, 2);
 
     panel.start(kPanelBoe, 0);
-    pick({{20, 5, 18}, {40, 8, 18}, {60, 11, 18}, {80, 8, 18}, {100, 5, 18}, {150}},
+    pick({{20, 5, 21}, {40, 8, 21}, {60, 11, 21}, {80, 8, 21}, {100, 5, 21}, {150}},
          PICKER_BOOT_ANDROID, 200, 6); // drag out and return before lift
     panel.start(kPanelBoe, 0);
-    pick({{20, 5, 18}}, PICKER_BOOT_ANDROID, 200, 1); // silence is not a lift
+    pick({{20, 5, 21}}, PICKER_BOOT_ANDROID, 200, 1); // silence is not a lift
     panel.start(kPanelBoe, 0);
     pick(tap, PICKER_BOOT_ANDROID, 100, 2, 100); // deadline beats lift
     panel.start(kPanelBoe, 0);
     pick(tap, PICKER_BOOT_UBUNTU, 130, 2, 100, Input::key_on_lift); // key beats both
     panel.start(kPanelBoe, 0);
-    pick({{20, 5, 18}, {100, 5, 18, true}}, PICKER_BOOT_ANDROID, 200, 1);
+    pick({{20, 5, 21}, {100, 5, 21, true}}, PICKER_BOOT_ANDROID, 200, 1);
     assert(run.errors == 1 && panel.matrix.pointCount == 2);
     panel.start(kPanelBoe, 0);
-    pick({{20, 5, 18}, {100, -1, -1, false, true}}, PICKER_BOOT_ANDROID, 200, 1);
+    pick({{20, 5, 21}, {100, -1, -1, false, true}}, PICKER_BOOT_ANDROID, 200, 1);
     assert(run.errors == 1 && panel.matrix.badChecksum == 1);
 }
 

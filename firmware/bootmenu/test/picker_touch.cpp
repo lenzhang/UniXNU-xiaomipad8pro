@@ -73,16 +73,16 @@ static void announce()
 {
     if (!scanning || pins[kIrq][3]) return;
     int step = int(announced);
-    if (scenario == watchdog && step < 11) {
+    if (scenario == watchdog && step < 4) { // TouchPace.h kWatchdogRun
         chip.produce(3, [](int, int){ return 0; }, false, 0xfe);
     } else {
-        if (scenario == watchdog) step -= 11;
+        if (scenario == watchdog) step -= 4;
         // Eight clean startup frames. Only a latched packet can move the tip.
         if (step > 16 || (scenario == silent && step > 8)) return;
         int x = 5, y = 18;
         if (scenario == portrait || scenario == invert || scenario == csot) {
             x = 29;
-            y = scenario == portrait ? 35 : 4;
+            y = scenario == invert ? 35 : 4;
         }
         if (scenario == drag && step >= 9 && step <= 11) x = 11;
         if (scenario == edge) x = y = 0;
@@ -191,7 +191,7 @@ static bool replay(Scenario which)
     bus.transfer = transfer;
     bus.boe = {boeImage.data(), which == badImage ? 0u : unsigned(boeImage.size())};
     bus.csot = {csotImage.data(), unsigned(csotImage.size())};
-    bus.invertY = which == invert ? 1 : -1;
+    bus.invertY = which == invert ? 0 : -1;
     gST->ConIn = which == noKeyboard ? nullptr : &input;
     services.RaiseTPL = mock_raise_tpl;
     services.RestoreTPL = mock_restore_tpl;
@@ -234,7 +234,7 @@ static bool replay(Scenario which)
         return true;
     }
     const bool error = which == stalled || which == keyError;
-    const bool selects = which <= invert || which == slow || which == watchdog || which == noKeyboard || which == insideEdge;
+    const bool selects = which <= invert || which == corrupt || which == slow || which == watchdog || which == noKeyboard || which == insideEdge;
     const auto expected = error ? PICKER_NO_ACTION : selects ? PICKER_BOOT_MACOS :
                           which == simultaneous ? PICKER_BOOT_UBUNTU : PICKER_BOOT_ANDROID;
     bool ok = opens == 1 && closes == (which != noEvent) && !memcmp(saved, pins, sizeof pins) &&

@@ -494,10 +494,10 @@ inline bool matrixSettle(Matrix &m, uint32_t minFrames = kQuietFrames)
 }
 
 // ----------------------------------------------------------------------------------------------------------- orientation
-// piano-touch-flip: 0..3 explicit (bit 0 X, bit 1 Y); anything else is auto. Auto follows the panel (piano-thp orientation.hpp:
-// BOE as processor Y, CSOT reversed, X never flipped) or the calibration's invert_y. The panel for orientation is the calibration's
-// (project_vendor_id 26 BOE, 4 CSOT), else the gpio100 one, else CSOT (piano-thp's assumption without a panel report); the
-// firmware image always follows gpio100. mismatch: gpio100 and the calibration name different panels.
+// piano-touch-flip: 0..3 explicit (bit 0 X, bit 1 Y); anything else is auto. Auto reverses Y on both BOE and CSOT panels (verified on
+// both the owner's BOE unit in attend1 and retail BOE + CSOT units; X never flipped), unless overridden by build-time PIANO_TOUCH_INVERT_Y
+// or the calibration's invert_y. The panel for orientation is the calibration's (project_vendor_id 26 BOE, 4 CSOT), else the gpio100
+// one, else CSOT; the firmware image always follows gpio100. mismatch: gpio100 and the calibration name different panels.
 enum : int { kPanelUnknown = -1, kPanelCsot = 0, kPanelBoe = 1 };
 struct Orientation {
   bool flipX = false, flipY = false, mismatch = false;
@@ -506,8 +506,7 @@ struct Orientation {
 };
 inline const char *panelName(int panel) { return panel == kPanelBoe ? "BOE" : panel == kPanelCsot ? "CSOT" : "unknown"; }
 // invertY: this unit's Y orientation from the build (gen-touch-calibration.py, PIANO_TOUCH_INVERT_Y; -1 none), taken before the
-// calibration's invert_y and the panel: piano's Ubuntu needed a per-device invert_y on a BOE unit, and this BOE unit's Y ran
-// reversed with the panel's default (2026-11-11, level 2 on the tablet).
+// calibration's invert_y and the panel default.
 inline Orientation chooseOrientation(int gpioPanel, const Calibration *cal, uint32_t flipArg, int32_t invertY = -1)
 {
   Orientation o;
@@ -526,8 +525,8 @@ inline Orientation chooseOrientation(int gpioPanel, const Calibration *cal, uint
     o.flipY = cal->invertY != 0;
     o.why = "the calibration's invert_y";
   } else {
-    o.flipY = o.panel != kPanelBoe;
-    o.why = o.panel == kPanelBoe ? "BOE panel: as processor Y" : "CSOT panel: Y reversed";
+    o.flipY = true;
+    o.why = o.panel == kPanelBoe ? "BOE panel: Y reversed" : "CSOT panel: Y reversed";
   }
   return o;
 }

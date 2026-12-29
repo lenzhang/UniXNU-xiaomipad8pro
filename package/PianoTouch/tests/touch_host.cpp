@@ -827,45 +827,50 @@ void testCalibration()
 void testOrientation()
 {
   const Calibration boe = synthetic();
-  Calibration csot = boe, invert = boe, unknown = boe, broken = boe;
+  Calibration csot = boe, invert = boe, noInvert = boe, unknown = boe, broken = boe;
   csot.projectVendorId = kVendorCsot;
   invert.invertY = 1;
+  noInvert.invertY = 0;
   unknown.projectVendorId = -1;
   broken.edgeBase = 0;
   constexpr uint32_t kAuto = 4;
   Orientation o = chooseOrientation(kPanelBoe, nullptr, kAuto);
-  CHECK(!o.flipX && !o.flipY && o.panel == kPanelBoe && !o.mismatch);
+  CHECK(!o.flipX && o.flipY && o.panel == kPanelBoe && !o.mismatch && std::strcmp(o.why, "BOE panel: Y reversed") == 0);
   o = chooseOrientation(kPanelCsot, nullptr, kAuto);
-  CHECK(!o.flipX && o.flipY && o.panel == kPanelCsot);
+  CHECK(!o.flipX && o.flipY && o.panel == kPanelCsot && std::strcmp(o.why, "CSOT panel: Y reversed") == 0);
   o = chooseOrientation(kPanelBoe, &boe, kAuto);
-  CHECK(!o.flipY && !o.mismatch && o.calibrationPanel == kPanelBoe);
+  CHECK(o.flipY && !o.mismatch && o.calibrationPanel == kPanelBoe);
   o = chooseOrientation(kPanelBoe, &csot, kAuto);   // they disagree: the calibration decides the orientation
   CHECK(o.mismatch && o.panel == kPanelCsot && o.flipY);
   o = chooseOrientation(kPanelCsot, &boe, kAuto);
-  CHECK(o.mismatch && o.panel == kPanelBoe && !o.flipY);
+  CHECK(o.mismatch && o.panel == kPanelBoe && o.flipY);
   o = chooseOrientation(kPanelUnknown, &boe, kAuto);
-  CHECK(!o.mismatch && o.panel == kPanelBoe && !o.flipY);
-  o = chooseOrientation(kPanelUnknown, nullptr, kAuto);   // nothing known: CSOT, as piano-thp without a panel report
+  CHECK(!o.mismatch && o.panel == kPanelBoe && o.flipY);
+  o = chooseOrientation(kPanelUnknown, nullptr, kAuto);   // nothing known: CSOT, Y reversed
   CHECK(o.panel == kPanelCsot && o.flipY);
   o = chooseOrientation(kPanelBoe, &invert, kAuto);
-  CHECK(o.flipY && !o.flipX);
+  CHECK(o.flipY && !o.flipX && std::strcmp(o.why, "the calibration's invert_y") == 0);
+  o = chooseOrientation(kPanelBoe, &noInvert, kAuto);     // explicit "invert_y": false in calibration still overrides to false
+  CHECK(!o.flipY && !o.flipX && std::strcmp(o.why, "the calibration's invert_y") == 0);
   o = chooseOrientation(kPanelCsot, &unknown, kAuto);
   CHECK(!o.mismatch && o.panel == kPanelCsot && o.flipY);
   o = chooseOrientation(kPanelBoe, &broken, kAuto);   // an invalid calibration counts as none
-  CHECK(o.calibrationPanel == kPanelUnknown && !o.flipY);
+  CHECK(o.calibrationPanel == kPanelUnknown && o.flipY);
   // This unit's Y from the build (PIANO_TOUCH_INVERT_Y): before the calibration's invert_y and the panel, after piano-touch-flip.
-  o = chooseOrientation(kPanelBoe, &boe, kAuto, 1);   // this BOE unit: Y reversed although the panel says as processor Y
+  o = chooseOrientation(kPanelBoe, &noInvert, kAuto, 1);
   CHECK(o.flipY && !o.flipX && std::strstr(o.why, "PIANO_TOUCH_INVERT_Y=1"));
+  o = chooseOrientation(kPanelBoe, &boe, kAuto, 0);
+  CHECK(!o.flipY && !o.flipX && std::strstr(o.why, "PIANO_TOUCH_INVERT_Y=0"));
   o = chooseOrientation(kPanelUnknown, nullptr, kAuto, 1);   // without a calibration too
   CHECK(o.flipY);
   o = chooseOrientation(kPanelCsot, &invert, kAuto, 0);      // before the file's invert_y and the CSOT default
   CHECK(!o.flipY);
   o = chooseOrientation(kPanelBoe, &boe, 0, 1);              // an explicit piano-touch-flip=0 still wins
   CHECK(!o.flipY && !o.flipX);
-  o = chooseOrientation(kPanelBoe, &boe, 2, 0);              // and piano-touch-flip=2
+  o = chooseOrientation(kPanelBoe, &noInvert, 2, 0);         // and piano-touch-flip=2
   CHECK(o.flipY);
-  o = chooseOrientation(kPanelBoe, &boe, kAuto, -1);         // no override: as before
-  CHECK(!o.flipY);
+  o = chooseOrientation(kPanelBoe, &boe, kAuto, -1);         // no override: panel default (Y reversed)
+  CHECK(o.flipY);
 #ifdef PIANO_TOUCH_UNIT_HEADER
   CHECK(kUnitInvertYOverride >= -1 && kUnitInvertYOverride <= 1);
 #endif
