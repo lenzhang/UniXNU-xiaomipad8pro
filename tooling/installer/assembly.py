@@ -102,7 +102,9 @@ def collection(output, kernelcache, reader, known):
     """The kernel collection of the prebuilt kernel and drivers with Apple's, the vendor images its drivers embed filled in."""
     support = tool('tooling/build/support/collection.py')
     base, inputs = output / 'base-kernelcache.bin', output / 'inputs'
-    subprocess.run([sys.executable, REPO / 'tooling/k273/decompress-kernelcache.py', kernelcache, base], check=True, stdout=subprocess.DEVNULL)
+    pin = json.loads(macos_release.PINS.read_text())['kernelcache']['sha256']
+    subprocess.run([sys.executable, REPO / 'tooling/k273/decompress-kernelcache.py', kernelcache, base, '--sha256', pin], check=True,
+                   stdout=subprocess.DEVNULL)
     groups = support['BOARD']['GROUPS']
     names = [row['file'] for group in groups.values() for row in group.get('firmware', [])]
     for name, data in stock_firmware.collect(reader, known, names).items():
