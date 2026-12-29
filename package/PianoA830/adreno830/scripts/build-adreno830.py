@@ -90,6 +90,7 @@ WEAK = ['_native_gop_handoff_call', '_native_gop_handoff_memory', '_native_gop_h
         # PaganiArmCpu exports (ARCHITECTURE 4.12.1), PaganiInput's touch counter (M11) and the DRV-2 owner word (M1)
         '_armcpu_spi_attach', '_armcpu_spi_count',
         '_pagani_input_touch_events', '_sm8750_rpmh_drv2_owner', '_piano_rpmh_record_active_locked', '_piano_rpmh_active_word_locked',
+        '_piano_rpmh_retain_active_locked',
         # PaganiPanel's display power word, read by the screen rule (pagani-screenoff bit 1, A830PowerState), 2026-10-30
         '_pagani_screen_state']
 FORBIDDEN = re.compile(r'ShengGmu|NativeAdrenoGpuService|NativeAdrenoGmuService|NativeAdrenoSmmuService|NativeAdrenoCpInit'

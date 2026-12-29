@@ -17,6 +17,14 @@ __attribute__((weak)) void piano_rpmh_record_active_locked(const struct piano_rp
     (void)count;
 }
 
+void piano_rpmh_retain_active_locked(uint32_t tcs, const struct piano_rpmh_cmd *cmds, uint32_t count);
+__attribute__((weak)) void piano_rpmh_retain_active_locked(uint32_t tcs, const struct piano_rpmh_cmd *cmds, uint32_t count)
+{
+    (void)tcs;
+    (void)cmds;
+    (void)count;
+}
+
 /* Piano's kernel and direct TCS writers share the same proxy votes under the DRV-2 lock. */
 uint32_t piano_rpmh_active_word_locked(uint32_t addr, uint32_t own);
 __attribute__((weak)) uint32_t piano_rpmh_active_word_locked(uint32_t addr, uint32_t own)
@@ -559,13 +567,16 @@ static int clean_tcs(Ctx *c, Layout l, uint32_t base, uint32_t bit, uint32_t ori
     return wr_checked(c, RscIrqEnable, (current & ~bit) | (original_irq & bit));
 }
 
-/* Words the resources accepted: told to the kernel once, where the completion is seen, under the DRV-2 lock. */
-static void record(const Sm8750RpmhCmd *cmds, unsigned n)
+/* Hand off the original words before dropping DRV-2. Only a confirmed completion updates the wake set. */
+static void record(const Sm8750RpmhCmd *cmds, unsigned n, uint32_t tcs, int completed)
 {
     struct piano_rpmh_cmd told[Sm8750RpmhMaxCommands];
     for (unsigned i = 0; i < n; i++)
         told[i] = (struct piano_rpmh_cmd){cmds[i].addr, cmds[i].data, 1};
-    piano_rpmh_record_active_locked(told, n);
+    if (completed)
+        piano_rpmh_record_active_locked(told, n);
+    else
+        piano_rpmh_retain_active_locked(tcs, told, n);
 }
 
 static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait_mask, uint32_t *response,
@@ -637,7 +648,7 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
             if (tcs_complete(c, l, base, bit, n, c->irq_only)) {
                 c->completed = 1;
                 if (!response)
-                    record(cmds, n);
+                    record(cmds, n, slot, 1);
                 rc = Sm8750RpmhOk;
                 break;
             }
@@ -645,8 +656,13 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
         /* A TCS still owned by the hardware stays triggered with its IRQ armed (a late completion
          * would set its IRQ_STATUS bit, which every user clears before its own trigger);
          * resetting or reusing it would need hardware qualification first. */
-        if (rc)
+        if (rc) {
+            if (response)
+                piano_rpmh_retain_active_locked(slot, NULL, n); /* a late read has no vote */
+            else
+                record(cmds, n, slot, 0);
             return rc;
+        }
     }
 
     /* CMD_RESP_DATA follows CMD_STATUS for both RSC layouts. Copy it while
@@ -656,8 +672,11 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
     /* Only an untriggered or a completed TCS goes back to the pool. */
     const uint32_t failed_step = r->step;
     r->step = Sm8750RpmhStepCleanup;
-    if (clean_tcs(c, l, base, bit, irq))
+    if (clean_tcs(c, l, base, bit, irq)) {
+        if (c->completed)
+            piano_rpmh_retain_active_locked(slot, NULL, n); /* already recorded, even if the IRQ remains */
         return Sm8750RpmhIoError;
+    }
     r->step = rc ? failed_step : (uint32_t)Sm8750RpmhStepDone;
     if (!rc && response)
         *response = reply;
@@ -728,7 +747,8 @@ static int reap_icc(Ctx *c)
         return Sm8750RpmhBusy;
 
     if (!IccPending.read)
-        record(IccPending.cmds, IccPending.count);
+        record(IccPending.cmds, IccPending.count, transfer.tcs, 1);
+    piano_rpmh_retain_active_locked(transfer.tcs, NULL, 0);
     Icc = IccPending.next;
     IccPending.count = 0;
     return clean_tcs(c, l, base, bit, transfer.irq_enable);
