@@ -1199,25 +1199,9 @@ class Backlight {
 };
 
 // ------------------------------------------------------------------------------------------------------------ the poll plan
-// The serving loop has no interrupt: it sleeps, then looks at gpio97's latched rising edge (TLMM keeps it while the loop sleeps,
-// so a sleep only delays a frame, never loses it). How long it sleeps (battery): `activeMs` (piano-keyboard-poll, 4) while reports
-// flow, i.e. for `holdMs` (2 s) after the last frame with reports or edge; `idleMs` (piano-keyboard-idle-poll, 30: the first
-// keystroke after a pause waits at most that) while the cover is attached and open; `slowMs` (piano-keyboard-slow-poll, 200) while
-// it is detached or the hall sensor says closed. The read the loop makes without an edge (insurance against a lost one) follows the
-// mode too: every 1, 5 or 10 s. The hall sensor is sampled every `hallMs` (500). Wakeups are counted per minute for the log.
-// With piano-keyboard-irq=1 and the TLMM summary interrupt live (package/common/PianoIrq.h) the loop waits for the edge itself:
-// waitMs() below.
-// How an interrupt wait ended: woken with the edge latched (the interrupt), woken by an LED request (a kick), timed out with the
-// edge latched (a miss: the interrupt did not come), or none of these (a plain timeout, or the line went away).
-enum class WaitEnd : uint8_t { timeout, irq, kick, miss };
-inline WaitEnd waitEnd(bool woke, bool edge, bool kicked)
-{
-  if (woke && edge) return WaitEnd::irq;
-  if (woke && kicked) return WaitEnd::kick;
-  if (!woke && edge) return WaitEnd::miss;
-  return WaitEnd::timeout;
-}
-
+// Without a data IRQ, check the latch every activeMs while reports
+// flow, idleMs when attached and open, slowMs otherwise. Only a missing
+// interrupt or an outstanding read failure needs a periodic frame read.
 enum class PollMode : uint8_t { active, idle, slow };
 inline const char *pollModeName(PollMode m) { return m == PollMode::active ? "active" : m == PollMode::idle ? "idle" : "slow"; }
 struct PollConfig {
@@ -1243,36 +1227,6 @@ class PollPlan {
   }
   uint32_t sleepMs(PollMode m) const { return m == PollMode::active ? cfg_.activeMs : m == PollMode::idle ? cfg_.idleMs : cfg_.slowMs; }
   uint32_t readEveryMs(PollMode m) const { return m == PollMode::active ? 1000 : m == PollMode::idle ? 5000 : 10000; }
-  // How long the loop waits for gpio97 (docs/power-irq.md §6). Polled: the mode's sleep. With the interrupt live the wait ends
-  // early on the edge, so its timeout only bounds the bookkeeping: the read-every interval, at most the hall sensor's period
-  // (500 ms), in every mode; a burst (a frame with reports just read) never waits; after 50 read errors in a row 1 s.
-  uint32_t waitMs(PollMode m, bool irqLive, bool burst, bool erroring) const
-  {
-    if (burst) return 0;
-    if (erroring) return 1000;
-    if (!irqLive) return sleepMs(m);
-    const uint32_t every = readEveryMs(m);
-    return every < cfg_.hallMs ? every : cfg_.hallMs;
-  }
-  // With both GPIOs armed, the periodic guard only bounds a lost latch.
-  // Bookkeeping and recovery retain their own absolute deadlines.
-  static constexpr uint32_t kLostEdgeMs = 2000;
-  static uint32_t until(uint64_t now, uint64_t due, uint32_t limit)
-  {
-    if (!due) return limit;
-    if (due <= now) return 0;
-    return due - now < limit ? uint32_t(due - now) : limit;
-  }
-  uint32_t deadlineWait(uint64_t now, PollMode mode, uint64_t lastRead, bool burst, bool erroring,
-                        uint64_t display, uint64_t keepalive, uint64_t cover, uint64_t light) const
-  {
-    if (burst) return 0;
-    uint32_t ms = erroring ? 1000 : until(now, lastRead + readEveryMs(mode), kLostEdgeMs);
-    ms = until(now, display, ms);
-    ms = until(now, keepalive, ms);
-    ms = until(now, cover, ms);
-    return until(now, light, ms);
-  }
   // One wakeup of the loop in mode m. Every 60 s (from the first wakeup) a minute's summary is ready for takeMinute().
   void wake(uint64_t now, PollMode m)
   {

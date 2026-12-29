@@ -262,10 +262,12 @@ static void testCoverBounceHallAndSleep()
   CoverFixture cover({}, true);
   expectCoverProperties(cover, 0, -1);
   cover.sampleHall(1, false, 0);
-  cover.sampleHall(1, false, 1);
+  cover.sampleHall(1, false, HallDebounce::kConfirmMs - 1);
+  expectCoverProperties(cover, 0, -1);
+  cover.sampleHall(1, false, HallDebounce::kConfirmMs);
   expectCoverProperties(cover, 0, 1);
   for (unsigned bounce = 0; bounce < 4; ++bounce) {
-    const uint64_t t = 10 + 10 * bounce;
+    const uint64_t t = HallDebounce::kConfirmMs + 10 + 10 * bounce;
     CHECK(cover.i2cRead(attach, t));
     expectCoverProperties(cover, 1, 1);
     CHECK(cover.i2cRead(held, t + 1));

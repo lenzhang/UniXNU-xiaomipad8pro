@@ -2,12 +2,18 @@ PianoKeyboard: the Xiaomi Pad 8 Pro keyboard cover (Nanosic WN8030 over I2C on g
 macOS 27, and the folio's hall sensor. The default `piano-keyboard=2` publishes native HID devices with bounded status
 counters and diagnostics. `piano-keyboard=0` disables the driver. See [the driver guide](../../docs/drivers/keyboard.md).
 
-GPIO97 signals WN8030 frames on a rising edge. Both GPIO80 edges wake the lid
-worker through the shared TLMM summary. A lid transition gets a 5 ms settle
-and a 20 ms confirmation deadline. The two-second guard catches a missed
-latch. A changed level gets a second reading after 20 ms. Display, retries,
-keepalive, backlight and frame deadlines can end the wait earlier.
+GPIO97 signals WN8030 frames on a rising edge. Both edges of GPIO80
+(lid) and GPIO95 (status) share the same TLMM wait with data. A lid
+transition gets a read after 5 ms and confirmation at 20 ms from the last
+edge. The worker checks latches and levels again after arming.
 
-Both awake IRQs are masked before parking. GPIO95 remains the separate
-policy-controlled latch for keyboard wake during system sleep. Hardware
-qualification requires a working pogo connection and attended lid cycles.
+With live interrupts and display messages, the detached worker waits
+indefinitely. LED, display and sleep requests wake that wait. The running
+cover keeps the 12 s keyboard power command and any configured backlight
+deadline. Link recovery, early wake and failed reads keep their own
+deadlines. A pin without interrupt service retains its latch checks.
+
+The worker masks all three awake interrupts before parking. Only the
+policy-controlled GPIO95 rising latch serves keyboard wake during sleep.
+Hardware qualification requires a working pogo connection and attended
+lid cycles.
