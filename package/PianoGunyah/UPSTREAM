@@ -1,0 +1,25 @@
+Origin: yzddmr6/onepluspad-2pro-macos 490580ff615646c17072fccf57d9bae7520f336d (pull request 858)
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Terms in LICENSE.
+
+drivers/soc/virt/ to package/PianoGunyah/ (added by 44485a37)
+GunyahAbi.h, GunyahRm.h, GunyahRm.cpp, GunyahMachine.h, GunyahMachine.cpp -> the same names.
+Sm8750Gunyah.cpp, Sm8750GunyahClient.h -> PianoGunyah.cpp, PianoGunyahClient.h.
+tests/abi_host.cpp -> tests/abi_host.cpp.
+Sm8750Gunyah.json -> tooling/k27/kext/PianoGunyah.json (Piano's own form of it).
+drivers/common/include/Sm8750CpuQos.h (cd56768a, 33c17db6) -> CpuQos.h, its tests in
+drivers/soc/ufs/tests/async_queue.cpp -> tests/cpu_qos_host.cpp.
+
+Piano's changes:
+The names. Piano's interrupt and power headers and ArmCpu's calls.
+start() does not wait for the resource manager: its first answer comes on a thread, and until then there is no service. Without the
+firmware's description nothing is attached.
+A request that was never sent is told from one that was refused, so a machine that cannot be stopped does not hold its process for ever.
+Memory whose handle is unknown is not asked back with a guess. The device tree's place is checked against the guest's memory.
+Not taken: Rm::follow(), which moves a vCPU's interrupt to the CPU its thread waits on. It needs armcpu_spi_distribute, which Piano's
+ArmCpu does not have; every interrupt goes to the boot CPU. It is an optimisation.
+tests/host_kernel.h, tests/gunyah_host.cpp and tests/run.sh are Piano's own.
+
+Specification only, no code taken: linux-sm8750 e870203, drivers/virt/gunyah, arch/arm64/gunyah and include/linux/gunyah.h
+(GPL-2.0-only), as the origin's sources name them.
