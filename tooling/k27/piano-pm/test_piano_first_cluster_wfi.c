@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Runs piano_idle_cpu_setup and piano_idle_pick as the patches leave them. See test-piano-first-cluster-wfi.py.
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "piano_pm_policy.h"
+#include "piano_s2idle_policy.h"
+#include "piano_prime_idle.h"
+
+#define MAX_CPUS 8
+#define PIANO_IDLE_LEVELS PIANO_PM_LEVELS
+#define NSEC_PER_USEC 1000
+#define os_atomic_load(p, order) (*(p))
+#define os_atomic_store(p, v, order) (*(p) = (v))
+#define os_atomic_or_orig(p, v, order) __atomic_fetch_or(p, v, __ATOMIC_ACQ_REL)
+#define nanoseconds_to_absolutetime(ns, p) (*(p) = (ns))
+#define ml_get_topology_info() (&topology)
+
+typedef struct { int cpu_id, cluster_id; } core_t;
+typedef struct { unsigned num_cpus; core_t cpus[MAX_CPUS]; } ml_topology_info_t;
+typedef struct { int cpu_cluster_id; uint32_t cpu_phys_id; } cpu_data_t;
+
+static ml_topology_info_t topology;
+static bool piano_idle_ready = true, piano_llcc_live;
+static int piano_llcc_island = 1, piano_llcc_override;
+static uint32_t piano_latency_us = UINT32_MAX, piano_all_mask = 0xff, piano_idle_mask;
+static uint64_t piano_idle_until[MAX_CPUS];
+static uint64_t piano_counter(void) { return 1; }
+static bool piano_llcc_island_cb(void *ctx) { (void)ctx; return true; }
+static volatile uint32_t redistributor[8];
+static volatile uint32_t *piano_gicr_of(uint32_t affinity) { (void)affinity; return redistributor; }   // 0209: always found
+#include "staged.inc"
+
+int
+main(void)
+{
+	static struct piano_idle_cpu idle[MAX_CPUS];
+	unsigned checks = 0, failures = 0;
+	topology.num_cpus = MAX_CPUS;
+	for (int i = 0; i < MAX_CPUS; i++) {
+		topology.cpus[i] = (core_t){i, i >= 6};
+	}
+	for (int i = 0; i < MAX_CPUS; i++) {
+		cpu_data_t cdp = {i >= 6, i < 6 ? (uint32_t)i << 8 : 0x10000u + ((uint32_t)(i - 6) << 8)};
+		piano_idle_cpu_setup(&cdp, &idle[i]);
+	}
+	/* the park (no deadline) and the poll and idle loops (100 ms), for every level a boot argument can ask for */
+	const uint64_t until[] = {UINT64_MAX, 100000000};
+	for (int max = 0; max <= 3; max++) {
+		for (int u = 0; u < 2; u++) {
+			piano_idle_mask = 0;
+			for (int i = 0; i < MAX_CPUS; i++) {
+				uint32_t param = 0;
+				const int level = piano_idle_pick(&idle[i], i, max, 0, until[u], &param);
+				const bool ok = i < 6 ? level == 0 && param == 0 && (piano_idle_mask & (1u << i)) == 0 :
+				    max == 0 ? level == 0 : level >= 1 && level <= 2 && param != 0;
+				checks++;
+				if (!ok) {
+					failures++;
+					printf("FAIL cpu%d max %d until %d: level %d param %#x\n", i, max, u, level, param);
+				}
+			}
+		}
+	}
+	printf("0196 + 0214: %u checks, %u failures\n", checks, failures);
+	return failures != 0;
+}

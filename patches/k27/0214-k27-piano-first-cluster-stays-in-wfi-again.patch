@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Mon, 28 Dec 2026 06:30:00 +0800
+Subject: [PATCH] k27 0214: the first cluster stays in WFI, with the GIC steps too
+
+SPDX-License-Identifier: APSL-2.0
+
+0209 let cpu0-5 use ret again, on the condition that it passes on a tablet.
+pad1, 2026-12-28, first system sleep that reached the suspend on this kernel:
+the timer woke cpu0, cpu3 answered neither the release nor the panic IPI, and
+the kernel panicked "CPUs 0x8 did not come back from the park after suspend 1".
+It is the fault of 0196 (cpu3, cpu5), so the GIC steps do not cure it.
+
+Take cpu0-5 out of CPU_SUSPEND again, as 0196 did. cpu6-7 keep ret with 0209's
+steps; none of them was ever lost. Contained, cause not proven.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -1226,9 +1226,11 @@ piano_idle_cpu_setup(cpu_data_t *cdp, struct piano_idl
+ static void
+ piano_idle_cpu_setup(cpu_data_t *cdp, struct piano_idle_cpu *pc)
+ {
+-	pc->table = piano_is_prime_affinity(cdp->cpu_phys_id) ? piano_pm_states_p : piano_pm_states_e;
++	const bool prime = piano_is_prime_affinity(cdp->cpu_phys_id);
++	pc->table = prime ? piano_pm_states_p : piano_pm_states_e;
+ 	pc->gicr = piano_gicr_of(cdp->cpu_phys_id);
+-	pc->disabled[1] = pc->gicr == NULL;   /* k27 0209 */
++	/* k27 0214: with 0209's GIC steps too CPU_SUSPEND lost cpu3 in a system sleep: the first cluster only does WFI (0196) */
++	pc->disabled[1] = !prime || pc->gicr == NULL;
+ 	for (int l = 0; l < PIANO_IDLE_LEVELS; l++) {
+ 		nanoseconds_to_absolutetime((uint64_t)pc->table[l].residency_us * NSEC_PER_USEC, &pc->residency_abs[l]);
+ 	}
