@@ -35,12 +35,15 @@ def tree(folder):
 def metal_files(bundle, shaders):
     yield from tree(bundle)
     # Keep these separate from the signed bundle. A build can replace individual checked-in shaders.
-    files = {p.name: p for p in SHADERS.glob('*.metallib')}
+    checked = json.loads((SHADERS.parent / 'manifest.json').read_text())['members']
+    files = {Path(p).name: SHADERS.parent / p for p in checked if p.startswith('metallib/') and p.endswith('.metallib')}
     if shaders:
         if not shaders.is_dir():
             raise ValueError(f'no shader directory {shaders}')
         files.update({p.name: p for p in shaders.glob('*.metallib')})
     for name, path in sorted(files.items()):
+        if path.parent == SHADERS and package.file_sha(path) != checked[f'metallib/{name}']['sha256']:
+            raise ValueError(f'{name}: prebuilt shader SHA-256 mismatch')
         yield f'metallib/{name}', path
 
 
@@ -49,12 +52,18 @@ def infer_files(root):
     for name in (*package.ANE_PROGRAMS, package.SKELETON):
         yield f'piano-ane/{name}', root / 'piano-ane' / name
     rpc = root / 'fastrpc'
+    if (root / 'piano-ane').is_symlink() or rpc.is_symlink():
+        raise ValueError('expected local piano-ane and fastrpc products')
     for name in package.RPC_FILES:
         yield f'fastrpc/{name}', rpc / name
     for name in ('piano-fastrpc-dspqueue', 'libcalculator_skel.so', 'arm64e/piano-fastrpc-hello', 'arm64e/libcdsprpc.dylib',
                  'llama-hexagon/libggml-hexagon.dylib', 'llama-hexagon/libggml-base.0.dylib'):
         if (rpc / name).is_file():
             yield f'fastrpc/{name}', rpc / name
+    # build-llama-hexagon.sh provides these loader names as links. Ship copies of the two known products.
+    if (rpc / 'llama-hexagon/libggml-hexagon.dylib').is_file():
+        yield 'fastrpc/llama-hexagon/libggml-htp.dylib', rpc / 'llama-hexagon/libggml-hexagon.dylib'
+        yield 'fastrpc/llama-hexagon/libcdsprpc.so', rpc / 'libcdsprpc.dylib'
     for name in package.INFER_TOOLS:
         path = root / name
         if path.is_dir():
@@ -73,11 +82,15 @@ def build(dist, name, version, abi, files):
         for relative, source in sorted(files):
             if source.is_symlink() or not source.is_file():
                 raise ValueError(f'{relative}: expected a regular build product')
+            if source.name.startswith('fastrpc_shell_') or source.name in ('libc++.so.1', 'libc++abi.so.1'):
+                raise ValueError(f'{relative}: vendor DSP runtime must stay on the tablet')
+            if source.suffix.lower() in ('.gguf', '.safetensors'):
+                raise ValueError(f'{relative}: keep model weights outside the tools directory')
             original = source.read_bytes()
             data = maint['neutral'](original)
             if issues := gate.member(relative, data):
                 raise ValueError('compliance gate failed: ' + ', '.join(issues))
-            if data != original and any(maint['guard'].slices(original)):
+            if data != original and (any(maint['guard'].slices(original)) or '/Contents/' in relative):
                 raise ValueError(f'{relative}: remove home paths before signing the Mach-O')
             if name == 'directmetal' and '/MacOS/' in relative:
                 markers = re.findall(rb'piano-a830-uc-abi=(\d+)', data)

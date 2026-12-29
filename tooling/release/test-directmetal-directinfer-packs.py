@@ -109,6 +109,23 @@ class Packs(unittest.TestCase):
     def test_missing_zstd(self):
         self.pack('--infer', self.infer, env={**os.environ, 'PATH': ''}, error='zstd is required')
 
+    def test_build_overrides_one_shader(self):
+        built = self.root / 'shaders'
+        built.mkdir()
+        (built / 'vector_add.metallib').write_bytes(b'latest')
+        self.pack('--metal', self.metal, '--shaders', built)
+        metal = self.members('directmetal', {'a830_user_client': 6})
+        self.assertEqual(metal['metallib/vector_add.metallib'], b'latest')
+        self.assertIn('metallib/gpu_bvh.metallib', metal)
+
+    def test_do_not_take_dsp_runtime_or_links_in_optional_tools(self):
+        stray = self.infer / 'mlx/fastrpc_shell_unsigned_3'
+        stray.write_bytes(b'vendor')
+        self.pack('--infer', self.infer, error='vendor DSP runtime')
+        stray.unlink()
+        stray.symlink_to('../qwen4-infer')
+        self.pack('--infer', self.infer, error='symlink')
+
     def test_release_assets_include_the_guarded_pair(self):
         assets = runpy.run_path(str(REPO / 'tooling/ci/test-release-assets.py'))
         case = assets['ReleaseAssets']()
@@ -120,6 +137,17 @@ class Packs(unittest.TestCase):
         version = (REPO / 'VERSION').read_text().strip()
         case.assert_packaged({'FD-SHA256.txt', 'install-piano-macos-skill.tar.gz',
                               *(f'{n}{s}' for n in ('directmetal', 'directinfer') for s in ('.manifest.json', f'-{version}-arm64e.tar.zst'))})
+
+    def test_maintenance_setup_opt_in(self):
+        built = self.root / 'built'
+        runpy.run_path(str(HERE / 'test-pack-maint-release.py'))['Built'](built)
+        result = subprocess.run([sys.executable, '-B', HERE / 'pack-maint-release.py', 'setup', '--dist', self.dist,
+                                 '--selector', built / 'selector.bin', '--adt', built / 'kernel.adt', '--live', built / 'live',
+                                 '--uefi', built / 'uefi.img', '--uefi-sources', built / 'sources', '--metal', self.metal,
+                                 '--enhancement-packs', '--infer', self.infer], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({p.name for p in self.dist.glob('*.manifest.json')}, {'directmetal.manifest.json', 'directinfer.manifest.json'})
+        self.assertEqual({p.name for p in self.dist.glob('piano-*')}, {'piano-prebuilt-setup.tar.zst', 'piano-prebuilt-userland.tar.zst'})
 
 
 if __name__ == '__main__':

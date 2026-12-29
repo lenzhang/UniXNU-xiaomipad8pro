@@ -33,6 +33,8 @@ class Standalone(unittest.TestCase):
         cls.base = Path(tmp.name)
         metal, infer = RELEASE['products'](cls.base / 'inputs')
         for version in ('v1', 'v2'):
+            if version == 'v2':
+                (infer / 'mlx/settings.json').unlink()
             for path in (metal / 'Contents/MacOS/NativeAdrenoMetal', infer / 'piano-ane/piano-aned-helper'):
                 path.write_text(version)
             subprocess.run([sys.executable, '-B', RELEASE['PACK'], '--dist', cls.base / version, '--version', version,
@@ -106,6 +108,25 @@ class Standalone(unittest.TestCase):
                                 env=dict(self.env, PIANO_USERLAND_STAGE=str(self.stage)))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.root / INFER).read_text(), 'v1')
+
+    def test_archive_selection_retirement_and_receipt(self):
+        self.install('directinfer', source=self.dist / 'directinfer-v1-arm64e.tar.zst')
+        tool = self.root / 'usr/local/libexec/directinfer/mlx/settings.json'
+        self.assertTrue(tool.exists())
+        receipt = self.root / 'private/var/db/piano-userland/receipt.tsv'
+        shutil.copyfile(self.stage / 'manifest.packs.tsv', receipt)
+        self.install('directinfer', source=self.base / 'v2')
+        self.assertFalse(tool.exists())
+        self.assertEqual(receipt.read_bytes(), (self.stage / 'manifest.packs.tsv').read_bytes())
+        self.assertNotIn('mlx/settings.json', receipt.read_text())
+
+    def test_missing_driver_or_symlink_in_live_path(self):
+        (self.root / 'commands/ioreg').write_text('#!/bin/sh\nexit 1\n')
+        self.install('directmetal', error='cannot determine running kernel ABI')
+        (self.root / 'usr/local/libexec/piano-fastrpc').symlink_to(self.dist)
+        self.install('directinfer', error='symbolic link')
+        self.assertFalse((self.dist / 'libcdsprpc.dylib').exists())
+        self.assertFalse((self.root / INFER).exists())
 
     def test_dry_run_never_opens_maintenance_volumes(self):
         with mock.patch.dict(os.environ, self.env), mock.patch.object(updater, 'open_tablet', side_effect=AssertionError), \

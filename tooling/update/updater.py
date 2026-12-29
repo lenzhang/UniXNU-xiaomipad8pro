@@ -521,13 +521,19 @@ def install_pack(name, place, *, dry=False, manifest_sha256=None):
     """Local, explicitly selected macOS pack. No tablet, maintenance state or boot devices are opened."""
     import enhancement
     source = Path(place)
+    selected = None
     if source.is_dir():
         source /= f'{name}.manifest.json'
+    elif source.name.endswith('.tar.zst'):
+        selected = source.name
+        source = source.with_name(f'{name}.manifest.json')
     raw = source.read_bytes()
-    if manifest_sha256 and hashlib.sha256(raw).hexdigest() != manifest_sha256:
+    if manifest_sha256 is not None and hashlib.sha256(raw).hexdigest() != manifest_sha256:
         raise Bad(f'{name}: manifest SHA-256 mismatch')
     manifest = json.loads(raw)
     filename = package.check_pack(manifest, name, enhancement.running_abi(name))
+    if selected and filename != selected:
+        raise Bad(f'{source.name} describes {filename}, not {selected}')
     root = Path(os.environ.get('PIANO_USERLAND_ROOT') or '/')
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -758,14 +764,14 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('action', choices=('run', 'install', 'previous'))
     p.add_argument('--from', dest='place', help='a package file, or the server\'s address')
-    p.add_argument('--pack', choices=package.PACK_ABI, help='install only this userland pack from a local directory or manifest')
+    p.add_argument('--pack', choices=package.PACK_ABI, help='install this userland pack from a local directory, archive or manifest')
     p.add_argument('--manifest-sha256', help='trusted digest of the standalone manifest')
     p.add_argument('--dry-run', action='store_true', help='print every step, write nothing')
     p.add_argument('--key', default=str(Path(__file__).with_name('update-key.pub')), help='the owner\'s public key')
     args = p.parse_args()
     if args.pack:
         if args.action != 'install' or not args.place:
-            p.error('--pack requires install --from DIR or --from MANIFEST')
+            p.error('--pack requires install --from DIR, ARCHIVE or MANIFEST')
         try:
             return install_pack(args.pack, args.place, dry=args.dry_run, manifest_sha256=args.manifest_sha256)
         except (Bad, OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:

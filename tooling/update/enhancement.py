@@ -18,7 +18,7 @@ from package import Bad
 def running_abi(name):
     """Read what the running drivers advertise, independently of the release or installed programs."""
     if name == 'directmetal':
-        command = ['ioreg', '-r', '-k', 'MetalPluginName', '-d', '1', '-l']
+        command = ['ioreg', '-r', '-k', 'MetalPluginName', '-d', '1', '-l', '-w', '0']
         pattern = r'"MetalPluginName"\s*=\s*"NativeAdrenoMetal(\d+)"'
     else:
         command = ['sysctl', '-n', 'machdep.piano_ane_state']
@@ -90,6 +90,27 @@ def directory(root, path):
     return here
 
 
+def merge_rows(previous, name, rows):
+    """Keep the OS and peer pack entries. Identify files which have left this pack since its last install."""
+    keep, retired = [], []
+    replacing = {r[8].casefold() for r in rows}
+    if previous.exists():
+        for line in previous.read_text().splitlines():
+            if not line or line.startswith('#'):
+                keep.append(line)
+                continue
+            parts = line.split('\t')
+            if len(parts) < 9:
+                raise Bad(f'cannot read the installed file list {previous.name}')
+            if parts[8].casefold() in replacing:
+                continue
+            if parts[0] == name:
+                retired.append(parts)
+            else:
+                keep.append(line)
+    return ''.join(line + '\n' for line in keep + ['\t'.join(row) for row in rows]), retired
+
+
 def activate(root, payload, manifest, raw):
     """Stage under the OS installer lock. Publish the boot installer's merged list last, leaving the base stage ID alone."""
     name = manifest['name']
@@ -125,21 +146,35 @@ def activate(root, payload, manifest, raw):
                     else:
                         shutil.copyfile(source, new)
                         new.chmod(int(mode, 8))
+                        if package.file_sha(new) != digest:
+                            raise Bad(f'{path}: installed copy SHA-256 mismatch')
                     changes.append((root / dest.lstrip('/'), new))
 
-            # The base user's SHA256SUMS still identifies the exact OS release for boot confirmation and rollback.
+            # Leave SHA256SUMS untouched: its digest identifies the OS stage for boot confirmation and rollback.
             effective = stage / 'manifest.packs.tsv'
             previous = effective if effective.exists() else stage / 'manifest.tsv'
-            keep, replacing = [], {r[8].casefold() for r in rows}
-            if previous.exists():
-                for line in previous.read_text().splitlines():
-                    parts = line.split('\t')
-                    if not line or line.startswith('#'):
-                        keep.append(line)
-                    elif parts[0] != name and parts[8].casefold() not in replacing:
-                        keep.append(line)
+            text, retired = merge_rows(previous, name, rows)
+            for old in retired:
+                # Remove only an unchanged former pack file. Never use a free-form destination for a removal.
+                relative = old[7].removeprefix(f'files/{name}/').removeprefix('links/')
+                if '/' not in relative or '..' in Path(relative).parts or old[8] not in {d for d, _ in destinations(root, name, relative)}:
+                    raise Bad(f'invalid previous {name} entry')
+                dest = root / old[8].lstrip('/')
+                directory(root, dest.parent)
+                if dest.is_symlink():
+                    digest = hashlib.sha256(os.readlink(dest).encode()).hexdigest()
+                elif dest.is_file():
+                    digest = package.file_sha(dest)
+                else:
+                    continue
+                if digest == old[6]:
+                    changes.append((dest, None))
+            receipt = state / 'receipt.tsv'
+            if receipt.exists():
+                (work / 'receipt.tsv').write_text(merge_rows(receipt, name, rows)[0])
+                changes.append((receipt, work / 'receipt.tsv'))
             merged = work / 'manifest.tsv'
-            merged.write_text(''.join(line + '\n' for line in keep + ['\t'.join(row) for row in rows]))
+            merged.write_text(text)
             changes.extend([(files / name, prepared), (effective, merged)])
             publish(root, work, changes)
 
@@ -154,13 +189,16 @@ def publish(root, work, changes):
             if dest.is_symlink() or dest.is_file():
                 os.link(dest, backup, follow_symlinks=False)
             elif dest.exists():
-                if not new.is_dir():
+                if new is None or not new.is_dir():
                     raise Bad(f'a directory occupies {dest}')
                 dest.rename(backup)
             else:
                 backup = None
             saved.append((dest, backup))
-            os.replace(new, dest)
+            if new is None:
+                dest.unlink()
+            else:
+                os.replace(new, dest)
     except BaseException:
         for dest, backup in reversed(saved):
             if dest.is_dir() and not dest.is_symlink():

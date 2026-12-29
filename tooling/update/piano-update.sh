@@ -123,7 +123,7 @@ request() {     # request ACTION [--no-restart] [--from PLACE]
       exec python3 -I -B "$R/usr/local/libexec/piano-update/updater.py" install "$@" ;;
     esac
   done
-  from= now=1
+  from='' now=1
   while [ $# -gt 0 ]; do
     case $1 in --no-restart) now=0 ;; --from) from=${2:-}; [ -n "$from" ] || die '--from needs a file or an address'; shift ;;
       *) die "unknown argument $1" ;; esac
