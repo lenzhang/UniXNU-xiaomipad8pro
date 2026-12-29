@@ -23,12 +23,11 @@ class ToolingLocalPathCheckTests(unittest.TestCase):
         ]
         self.assertEqual(CHECK.find_offenders(files), ["tooling/new/install.py", "tooling/new/install.sh"])
 
-    def test_tests_and_the_explicit_historic_allow_list_are_exempt(self):
-        allowed = next(iter(CHECK.ALLOW_LIST))
+    def test_tests_are_exempt_and_allow_list_is_empty(self):
+        self.assertEqual(CHECK.ALLOW_LIST, frozenset())
         files = [
             ("tooling/new/tests/install.py", b"<local path>"),
             ("tooling/new/test_install.py", b"<local path>"),
-            (allowed, b"<local path>"),
             ("scripts/new/install.py", b"<local path>"),
             ("tooling/new/install.py", b"no placeholder"),
         ]

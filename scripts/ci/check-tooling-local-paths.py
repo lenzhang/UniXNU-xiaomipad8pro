@@ -7,15 +7,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 PLACEHOLDER = b"<local path>"
-# Historic release snapshots are retained as evidence, not maintained tooling.
-ALLOW_LIST = frozenset({
-    "tooling/w49-ultimate-r5u/release.py",
-    "tooling/w49-ultimate-r5u7b/release.py",
-    "tooling/w49-ultimate-r5u8/release.py",
-    "tooling/w49-ultimate-r5u9/release.py",
-    "tooling/w49-ultimate-r5u9b/release.py",
-    "tooling/w49-ultimate-r5u9c/release.py",
-})
+# Historic release snapshots were removed; executable tooling must carry no placeholders.
+ALLOW_LIST = frozenset()
 
 
 def is_test_path(relative):
