@@ -2598,7 +2598,8 @@ class Flipper {
     if (sameTarget(next, current)) {
       for (unsigned side = 0; side < 2; ++side) {
         const uint64_t pipe = kMdp + kPipes[side].base;
-        if (hw.rd(pipe + scaler::kMode) != scaler::kRgbBilinear8 ||
+        constexpr uint32_t kModeMask = (3u << 16) | scaler::kEnabled;
+        if ((hw.rd(pipe + scaler::kMode) & kModeMask) != (scaler::kRgbBilinear8 & kModeMask) ||
             hw.rd(pipe + kSrcSize) != overlay::baseRect(side, size).srcSize() || hw.rd(pipe + kSrc0Addr) != kSplash) {
           revert("the active RGB scaler state was lost");
           return r.result = scalerStaged ? kPianoDpuFlipIndeterminate : kPianoDpuFlipPlan;
@@ -2635,7 +2636,20 @@ class Flipper {
     ++st.toBoot;
     for (unsigned side = 0; side < 2; ++side) {
       const auto got = scaler::read(hw, side);
-      if (!(got == scaler::rgb(overlay::baseRect(side, size), path.pipe[side].opMode))) {
+      const auto want = scaler::rgb(overlay::baseRect(side, size), path.pipe[side].opMode);
+      unsigned badIdx = 0;
+      if (!scaler::rgbMatches(got, want, &badIdx)) {
+        hw.note("RGB scaler VIG%u readback reg %#x got %08x want %08x", side, scaler::kRegisters[badIdx],
+                got.value[badIdx], want.value[badIdx]);
+        // Only disable the scaler for this boot and restore inherited 1:1 pipe state so direct desktop UBWC flips stay active;
+        // escalate to revert only if restoring the hardware state fails to latch cleanly.
+        if (scalerSaved) {
+          const Latch restore = flushTo(Target{}, base.flush);
+          if (restore.ok && !scalerStaged && settleFault("at the RGB scaler restore")) {
+            cfg.scaler = false;
+            return reject("the RGB scaler register readback differed");
+          }
+        }
         revert("the RGB scaler register readback differed");
         return r.result = scalerStaged ? kPianoDpuFlipIndeterminate : kPianoDpuFlipPlan;
       }

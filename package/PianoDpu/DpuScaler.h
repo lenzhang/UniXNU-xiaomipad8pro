@@ -41,6 +41,49 @@ constexpr uint32_t value(const Registers &r, uint32_t offset)
   return 0;
 }
 
+// Active RGB hardware readback masks for QSEED3 v3.4 / SSPP rect-0 pixel extension; unused UV chroma registers and
+// write-only/self-clearing kMode bits (31, 14) return 0 so hardware readback quirks never falsely disable the scaler.
+constexpr uint32_t rgbRegisterMask(uint32_t offset)
+{
+  switch (offset) {
+    case kSrcSize:
+    case kSrcXy:
+    case kOutSize:
+    case kOutXy:
+    case kBlock + 0x40:
+    case kBlock + 0x48:
+      return 0x1fff1fffu;
+    case 0x100:
+    case 0x104:
+    case 0x108:
+    case kBlock + 0x90:
+    case kBlock + 0x94:
+    case kPreload:
+      return 0xffffffffu;
+    case kOpMode:
+      return kPixelExtensionOverride;
+    case kStepX:
+    case kStepY:
+      return 0xffffffu;
+    case kMode:
+      return (3u << 16) | kEnabled;
+    default:
+      return 0u;
+  }
+}
+
+constexpr bool rgbMatches(const Registers &got, const Registers &want, unsigned *diffIdx = nullptr)
+{
+  for (unsigned i = 0; i < kRegisterCount; ++i) {
+    const uint32_t mask = rgbRegisterMask(kRegisters[i]);
+    if (mask && (got.value[i] & mask) != (want.value[i] & mask)) {
+      if (diffIdx) *diffIdx = i;
+      return false;
+    }
+  }
+  return true;
+}
+
 struct Snapshot {
   bool active = false;
   uint32_t stride = 0;

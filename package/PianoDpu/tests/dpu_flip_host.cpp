@@ -2717,6 +2717,73 @@ static void testRgbScaler()
   badNative.dpu.regs[kMdp + kPipes[1].base + kYStride0] = uint32_t(packed.rowBytes);
   CHECK(!badNative.f.finishNativeCopy() && badNative.f.quarantined());
   CHECK(badNative.dpu.active[source0] == overlay::kNoSource && badNative.dpu.active[source1] == overlay::kNoSource);
+
+  // Readback masks: unused UV chroma words, write-only/self-clearing kMode bits (31, 14), and unrelated OP_MODE/step upper bits
+  // pass rgbMatches without tripping a false refusal.
+  {
+    const auto rect = overlay::baseRect(0, {2700, 1800});
+    const auto want = scaler::rgb(rect, 0);
+    auto got = want;
+    unsigned diffIdx = 0;
+    CHECK(scaler::rgbMatches(got, want, &diffIdx));
+    for (unsigned i = 0; i < scaler::kRegisterCount; ++i) {
+      const uint32_t off = scaler::kRegisters[i];
+      if ((off >= 0x110 && off <= 0x128) || off == scaler::kBlock + 0x98 || off == scaler::kBlock + 0x9c ||
+          off == scaler::kBlock + 0x18 || off == scaler::kBlock + 0x1c || off == scaler::kBlock + 0x44)
+        got.value[i] ^= 0xdeadbeefu;
+      if (off == scaler::kMode) got.value[i] &= ~((1u << 31) | (1u << 14));
+      if (off == kOpMode) got.value[i] ^= 0x00000010u;
+      if (off == scaler::kStepX || off == scaler::kStepY) got.value[i] |= 0xff000000u;
+      if (off == kSrcSize || off == kSrcXy || off == kOutSize || off == kOutXy ||
+          off == scaler::kBlock + 0x40 || off == scaler::kBlock + 0x48)
+        got.value[i] |= 0xe000e000u;
+    }
+    CHECK(scaler::rgbMatches(got, want, &diffIdx));
+    // Active RGB step mismatch must fail and report its exact index.
+    auto badStep = want;
+    for (unsigned i = 0; i < scaler::kRegisterCount; ++i)
+      if (scaler::kRegisters[i] == scaler::kStepX) badStep.value[i] ^= 1u;
+    CHECK(!scaler::rgbMatches(badStep, want, &diffIdx) && scaler::kRegisters[diffIdx] == scaler::kStepX);
+
+    // Repeated requestScale with kMode bits 31/14 cleared must stay Shown without reverting.
+    Rig mask;
+    directCrossbar(mask);
+    CHECK(mask.ready());
+    mask.f.cfg.scaler = true;
+    auto q = request({2700, 1800});
+    CHECK(mask.f.requestScale(q, false) == kPianoDpuFlipShown);
+    mask.dpu.regs[kMdp + kPipes[0].base + scaler::kMode] &= ~((1u << 31) | (1u << 14));
+    mask.dpu.regs[kMdp + kPipes[1].base + scaler::kMode] &= ~((1u << 31) | (1u << 14));
+    CHECK(mask.f.requestScale(q, false) == kPianoDpuFlipShown && mask.f.state == State::ready && !mask.f.quarantined());
+
+    // Real active RGB readback mismatch: disable only requestScale, restore inherited 1:1 pipe state, keep 3200x2136 direct UBWC alive.
+    Rig mismatch;
+    directCrossbar(mismatch);
+    CHECK(mismatch.ready());
+    mismatch.f.cfg.scaler = true;
+    mismatch.f.cfg.directScanout = true;
+    mismatch.dpu.regs[kMdp + kPipes[0].base + scaler::kStepX] = scaler::kUnityStep;
+    mismatch.dpu.regs[kMdp + kPipes[1].base + scaler::kStepX] = scaler::kUnityStep;
+    mismatch.hw.observeRead = [&](uint64_t reg, uint32_t val) {
+      if (reg == kMdp + kPipes[0].base + scaler::kStepX && (mismatch.dpu.act(0, scaler::kMode) & scaler::kEnabled))
+        return val ^ 0x10u;
+      return val;
+    };
+    auto mreq = request({2700, 1800});
+    CHECK(mismatch.f.requestScale(mreq, false) == kPianoDpuFlipPlan);
+    CHECK(!mismatch.f.cfg.scaler && !mismatch.f.scalerStaged && mismatch.f.state == State::ready && !mismatch.f.quarantined());
+    CHECK(mismatch.hw.said("RGB scaler VIG0 readback reg 0xa10"));
+    CHECK(mismatch.f.requestScale(mreq, false) == kPianoDpuFlipOff);
+    mismatch.hw.observeRead = nullptr;
+    const uint64_t metaBytes = 256ull * 544, dataBytes = 12800ull * 2144;
+    FakeSurface ubwcBuf(0x8e1000000ull, metaBytes + dataBytes);
+    PianoDpuDirectRequest direct = directRequest(mismatch, &ubwcBuf);
+    direct.flip.format = kFourccBgra;
+    direct.flip.planes = 2;
+    direct.flip.offset = metaBytes;
+    direct.plane = {0, 256, kQcomCompressed, metaBytes, dataBytes, ubwcBuf.seed};
+    CHECK(mismatch.f.requestDirect(direct) == kPianoDpuFlipShown && mismatch.f.current.ubwc && !mismatch.f.quarantined());
+  }
   std::puts("PianoDpu scaler P1: two short-deadline and two idle watchdog cases passed");
   std::puts("PianoDpu RGB scaler: native trace, three scaled geometries, restoration, underrun, DMA refusal and latch quarantine");
 }
