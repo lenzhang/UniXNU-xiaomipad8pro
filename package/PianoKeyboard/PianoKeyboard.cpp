@@ -569,7 +569,7 @@ class PianoKeyboard : public IOService {
   uint8_t fFrame[kFrameBytes];
   uint8_t fWire[kDataWire];
   // serving state (the thread's own)
-  bool fAttached = false, fTouchSeen = false, fEdgeSeen = false, fReadAgain = false, fCaps = false, fStatusLevel = false;
+  bool fAttachKnown = false, fAttached = false, fTouchSeen = false, fEdgeSeen = false, fReadAgain = false, fCaps = false, fStatusLevel = false;
   uint8_t fAttachByte = 0;
   bool fAndroidAttachTrace = false;
   uint64_t fStartMs = 0, fLastReadMs = 0, fKeepaliveMs = 0;
@@ -1221,8 +1221,7 @@ void PianoKeyboard::armIrq()
   char why[160] = {};
   if (!fIrq.open(fIrq.data, 97, pinVa(kIrq), pianoirq::tlmm::Trigger::rising, why, sizeof why))
     note("serving: gpio97 interrupt unavailable (%s), checking the latch", why);
-  setProperty("piano-keyboard-attached", 0ull, 32);
-  setProperty("piano-keyboard-link", linkName(fCover.link()));
+  // Leave attachment unknown until the first WN8030 verdict. The login window waits for it.
   setProperty("piano-keyboard-retry-count", 0ull, 32);
 }
 
@@ -1502,7 +1501,8 @@ void PianoKeyboard::coverAttached(uint8_t state)
   // A failed verdict ends the held set, but bit 0 still owns physical
   // presence. Keep accepting the same valid WN8030 input as Linux.
   if (fGate.attach(on) || (changed && fCover.link() == KeyboardLink::failed)) releaseAll();
-  if (changed) {
+  if (changed || !fAttachKnown) {
+    fAttachKnown = true;
     const KeyboardLink next = fCover.link();
     setProperty("piano-keyboard-link", linkName(next));
     setProperty("piano-keyboard-attached", uint64_t(next == KeyboardLink::ok), 32);

@@ -94,6 +94,11 @@ using IOBufferMemoryDescriptor = IOMemoryDescriptor;
 struct IOService {
   static OSDictionary *serviceMatching(const char *) { return nullptr; }
   template<class... A> static IONotifier *addMatchingNotification(A...) { return nullptr; }
+  int attached = -1;
+  unsigned verdicts = 0;
+  void setProperty(const char *key, uint64_t value, int) {
+    if (std::string_view(key) == "piano-keyboard-attached") { attached = int(value); ++verdicts; }
+  }
   template<class... A> void setProperty(A...) {}
 };
 static int failChild;
@@ -281,6 +286,14 @@ int main() {
     input(d,{coverState(0x23)});
     return d.fCommandErrors == 1 && count(d,kCmdKeyboardPower,1) == 2 &&
            count(d,kCmdTouchpad,1) == 2 && !d.fCover.retryPending();
+  });
+  runCase("first detached report is a verdict, repeated reports are silent", [](auto &d) {
+    CHECK(d.publish());
+    CHECK(d.attached == -1);
+    input(d,{coverState(0),coverState(0)});
+    CHECK(d.attached == 0 && d.verdicts == 1);
+    input(d,{coverState(0x23)});
+    return d.attached == 1 && d.verdicts == 2;
   });
   runCase("wake drain attaches once", [](auto &d) {
     CHECK(d.publish());
