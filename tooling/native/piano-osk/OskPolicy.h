@@ -149,13 +149,47 @@ static inline bool osk_wake_on_mt_report(OskWake *wake,
     return active && osk_wake_try(wake, displayOff || loginOrLocked, nowNs);
 }
 
-// First check whether an IOHIDDevice could be an external keyboard. The tablet's own HID services publish Built-In: the cover's keyboard
-// (tracked through PianoKeyboard's piano-keyboard-attached instead), the buttons, the touch screen, the USB debug keyboard and the
-// touch keyboard. Software keyboards must not hide the on-screen keyboard, and composite HID devices (BLE styluses, mice, gamepads,
-// consumer remotes) must not only because they expose a secondary keyboard collection in DeviceUsagePairs.
-static inline bool osk_is_external_keyboard(bool builtIn, const char *transport, uint32_t primaryUsagePage, uint32_t primaryUsage) {
+// First check whether an IOHIDDevice could be an external keyboard. The tablet's own HID services are never external keyboards:
+// the cover's keyboard (tracked through PianoKeyboard's piano-keyboard-attached instead, because its IOHIDDevice stays published
+// while detached), the buttons, the touch screen, PianoDwc3's USB debug keyboard ("Piano USB Keyboard", VID 0x1AF4 / PID 0x5055,
+// whose USB transport omits Built-In unless re-asserted in publishProperties), and PianoTouchKeyboard / virtual HID devices.
+// Software keyboards must not hide the on-screen keyboard, and composite HID devices (BLE styluses, mice, gamepads, consumer
+// remotes) must not only because they expose a secondary keyboard collection in DeviceUsagePairs.
+#define OSK_PIANO_HID_VENDOR_ID 0x1af4u
+#define OSK_PIANO_BUTTONS_PRODUCT_ID 0x5042u    // 'PB' (20546): PianoInput buttons
+#define OSK_PIANO_COVER_PRODUCT_ID 0x504bu      // 'PK' (20555): PianoKeyboardHID (attachment comes from piano-keyboard-attached)
+#define OSK_PIANO_TOUCH_PRODUCT_ID 0x5054u      // 'PT' (20564): PianoInput / PianoTouch digitizer
+#define OSK_PIANO_USB_DEBUG_PRODUCT_ID 0x5055u  // 'PU' (20565): PianoDwc3 PianoUsbHID debug keyboard/pointer
+
+#define OSK_USB_DEBUG_KEYBOARD_PRODUCT "Piano USB Keyboard"
+#define OSK_COVER_KEYBOARD_PRODUCT "Piano Keyboard Cover"
+#define OSK_TOUCH_KEYBOARD_PRODUCT "PianoTouchKeyboard"
+
+static inline bool osk_is_internal_keyboard_device(const char *product, uint32_t vendorId, uint32_t productId) {
+    if (vendorId == OSK_PIANO_HID_VENDOR_ID &&
+        (productId == OSK_PIANO_USB_DEBUG_PRODUCT_ID ||
+         productId == OSK_PIANO_COVER_PRODUCT_ID ||
+         productId == OSK_PIANO_TOUCH_PRODUCT_ID ||
+         productId == OSK_PIANO_BUTTONS_PRODUCT_ID))
+        return true;
+    if (!product) return false;
+    return strcmp(product, OSK_USB_DEBUG_KEYBOARD_PRODUCT) == 0 ||
+           strcmp(product, OSK_COVER_KEYBOARD_PRODUCT) == 0 ||
+           strcmp(product, OSK_TOUCH_KEYBOARD_PRODUCT) == 0 ||
+           strncmp(product, "Piano Virtual", 13) == 0 ||
+           strncmp(product, "Piano Touch", 11) == 0;
+}
+
+static inline bool osk_is_external_keyboard(bool builtIn,
+                                            const char *transport,
+                                            const char *product,
+                                            uint32_t vendorId,
+                                            uint32_t productId,
+                                            uint32_t primaryUsagePage,
+                                            uint32_t primaryUsage) {
     return !builtIn && primaryUsagePage == OSK_HID_PAGE_GENERIC_DESKTOP && primaryUsage == OSK_HID_USAGE_GD_KEYBOARD &&
-           !(transport && strcmp(transport, "Virtual") == 0);
+           !(transport && strcmp(transport, "Virtual") == 0) &&
+           !osk_is_internal_keyboard_device(product, vendorId, productId);
 }
 
 // A pen can itself be a keyboard with just a function key. Look for an input for Keyboard A (page 7, usage 4) in an

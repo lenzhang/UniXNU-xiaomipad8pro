@@ -2977,6 +2977,12 @@ public:
   // A pointer report macOS took was the user's doing: hidSend tickles IOHIDSystem through this (PianoHidActivity.h).
   pianohid::SystemUserActivity fActivity;
 
+  bool publishProperties(IOService *provider) override
+  {
+    // IOHIDDevice::publishProperties clears Built-In on a USB-transport IOHIDDevice whose provider lacks Built-In.
+    // Re-assert Built-In before start() creates IOHIDInterface / IOHIDEventDriver and registers the service.
+    return IOHIDDevice::publishProperties(provider) && setProperty(kIOHIDBuiltInKey, true);
+  }
   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override
   {
     *descriptor = IOBufferMemoryDescriptor::withBytes(hidShape(fKind).descriptor, hidShape(fKind).descriptorBytes, kIODirectionNone);

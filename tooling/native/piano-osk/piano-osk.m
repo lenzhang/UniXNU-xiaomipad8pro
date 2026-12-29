@@ -314,7 +314,8 @@ static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool 
     hidInspectUsages(service, &info->primaryUsagePage, &info->primaryUsage, hasUsage);
     bool builtIn = false;
     readBoolProperty(service, CFSTR(kIOHIDBuiltInKey), &builtIn);
-    *isExternal = osk_is_external_keyboard(builtIn, info->transport, info->primaryUsagePage, info->primaryUsage);
+    *isExternal = osk_is_external_keyboard(builtIn, info->transport, info->product, info->vendorId, info->productId,
+                                           info->primaryUsagePage, info->primaryUsage);
     if (!*isExternal) return;
     // Origin: onepluspad-2pro-macos 5a77dded, userland/osk/erhai-osk.m (NOTICE).
     CFTypeRef descriptor = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDReportDescriptorKey), kCFAllocatorDefault, 0);

@@ -765,6 +765,16 @@ static void testAccessories(void) {
     NSMutableDictionary *accessory = bluetoothKeyboard().mutableCopy;
     [accessory removeObjectForKey:@kIOHIDReportDescriptorKey];
     deviceComes(203, accessory);
+    // Live pad2 ioreg regression: PianoDwc3's USB debug keyboard bridge ("Piano USB Keyboard", Transport="USB",
+    // PrimaryUsagePage=1, PrimaryUsage=6, ProductID=20565, full typing ReportDescriptor, and NO "Built-In" key)
+    // must keep both desktop PianoTouchKeyboard and lock-screen Accessibility Keyboard enabled while USB-C is plugged in.
+    NSDictionary *usbDebugKeyboard = @{@kIOHIDProductKey: @"Piano USB Keyboard",
+                                       @kIOHIDTransportKey: @"USB",
+                                       @kIOHIDPrimaryUsagePageKey: @1,
+                                       @kIOHIDPrimaryUsageKey: @6,
+                                       @kIOHIDProductIDKey: @20565,
+                                       @kIOHIDReportDescriptorKey: bluetoothKeyboard()[@kIOHIDReportDescriptorKey]};
+    deviceComes(204, usbDebugKeyboard);
     setCover(false);  // service present, cover detached
     assert(!gExternalCount && touchKeyboard() && !later.count);
     setCover(true), pump(0.15);

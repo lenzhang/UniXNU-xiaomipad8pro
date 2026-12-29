@@ -51,17 +51,34 @@ static void testLetters() {
 
 static void testDeviceClassification() {
     // The tablet's own services: the cover's keyboard, the buttons, the USB debug keyboard, the touch keyboard.
-    for (const char *transport : {"I2C", "SPMI", "USB", "Virtual", ""}) assert(!osk_is_external_keyboard(true, transport, 1, 6));
+    for (const char *transport : {"I2C", "SPMI", "USB", "Virtual", ""})
+        assert(!osk_is_external_keyboard(true, transport, "Keyboard", 0, 0, 1, 6));
+    // Live pad2 regression (piano-usb=2 plugged into Mac): IOHIDEventDriver / IOHIDDevice publishes
+    // Product="Piano USB Keyboard", Transport="USB", PrimaryUsagePage=1, PrimaryUsage=6, ProductID=20565 (0x5055),
+    // and NO "Built-In" key. Must never be classified as an external physical keyboard.
+    assert(!osk_is_external_keyboard(false, "USB", "Piano USB Keyboard", 0, 20565, 1, 6));
+    assert(!osk_is_external_keyboard(false, "USB", "Piano USB Keyboard", 6900, 20565, 1, 6));
+    assert(!osk_is_external_keyboard(false, "USB", "", 0x1af4, 0x5055, 1, 6));
+    // Cover IOHIDDevice stays published when detached (attachment is tracked via piano-keyboard-attached), and our own
+    // virtual / touch HID devices must never hide the on-screen keyboard even if Built-In or Virtual transport is omitted.
+    assert(!osk_is_external_keyboard(false, "I2C", "Piano Keyboard Cover", 0x1af4, 0x504b, 1, 6));
+    assert(!osk_is_external_keyboard(false, "I2C", "Piano Keyboard Cover", 0, 0, 1, 6));
+    assert(!osk_is_external_keyboard(false, "", "PianoTouchKeyboard", 0, 0, 1, 6));
+    assert(!osk_is_external_keyboard(false, "USB", "Piano Virtual Keyboard", 0, 0, 1, 6));
+    assert(!osk_is_external_keyboard(false, "SPI", "Piano Touch Screen (native)", 0, 0, 1, 6));
     // Even a complete typing descriptor must not let our own or a virtual HID suppress touch typing.
     assert(osk_types_letters(kTouchDescriptor, sizeof(kTouchDescriptor)));
-    assert(!osk_is_external_keyboard(false, "Virtual", 1, 6));
+    assert(!osk_is_external_keyboard(false, "Virtual", "Keyboard", 0, 0, 1, 6));
     // Composite devices with a keyboard collection beside their own usage.
-    assert(!osk_is_external_keyboard(false, "Bluetooth Low Energy", 13, 2));  // stylus
-    assert(!osk_is_external_keyboard(false, "USB", 1, 2));                    // mouse
-    assert(!osk_is_external_keyboard(false, "Bluetooth", 1, 5));              // gamepad
-    assert(!osk_is_external_keyboard(false, "Bluetooth Low Energy", 12, 1));  // remote
-    for (const char *transport : {"USB", "Bluetooth", "BluetoothLowEnergy", ""}) assert(osk_is_external_keyboard(false, transport, 1, 6));
-    assert(osk_is_external_keyboard(false, nullptr, 1, 6));
+    assert(!osk_is_external_keyboard(false, "Bluetooth Low Energy", "Stylus", 0, 0, 13, 2));  // stylus
+    assert(!osk_is_external_keyboard(false, "USB", "Mouse", 0, 0, 1, 2));                     // mouse
+    assert(!osk_is_external_keyboard(false, "Bluetooth", "Gamepad", 0, 0, 1, 5));             // gamepad
+    assert(!osk_is_external_keyboard(false, "Bluetooth Low Energy", "Remote", 0, 0, 12, 1));  // remote
+    // Real external USB and Bluetooth physical keyboards (including an unrelated vendor that happens to reuse PID 20565) still match.
+    for (const char *transport : {"USB", "Bluetooth", "BluetoothLowEnergy", ""})
+        assert(osk_is_external_keyboard(false, transport, "Magic Keyboard", 0x05ac, 0x029c, 1, 6));
+    assert(osk_is_external_keyboard(false, "USB", "External USB Keyboard", 0x046d, 20565, 1, 6));
+    assert(osk_is_external_keyboard(false, nullptr, nullptr, 0, 0, 1, 6));
 }
 
 constexpr OskTouch kStates[] = {OSK_TOUCH_ABSENT, OSK_TOUCH_STARTING, OSK_TOUCH_THERE, OSK_TOUCH_STOPPING, OSK_TOUCH_FAILED};
@@ -213,7 +230,7 @@ static void testFocus() {
 
 // With only the pen connected, the field keeps focus through a lock and a change of orientation.
 static void testPenFocus() {
-    const bool pen = osk_is_external_keyboard(false, "Bluetooth Low Energy", 1, 6) && osk_types_letters(kPen, sizeof(kPen));
+    const bool pen = osk_is_external_keyboard(false, "Bluetooth Low Energy", "Pen", 0, 0, 1, 6) && osk_types_letters(kPen, sizeof(kPen));
     OskFacts now = {false, pen, false, false, OSK_TOUCH_THERE};
     assert(osk_target(now).touch == OSK_ON && osk_target(now).system == OSK_OFF);
     int field = 0, next = 0;
