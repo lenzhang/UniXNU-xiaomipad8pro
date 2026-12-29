@@ -81,7 +81,15 @@ class Tools(unittest.TestCase):
                 self.assertEqual((struct.unpack_from('<I', made, 8)[0], made[12:]), (after, (self.top / 'made').read_bytes()[12:]))
         for subtype, kind in ((0, 1), (2, 1), (0x80000002, 2)):
             self.compile(subtype, *kernel, '-c', 'a.c', '-o', 'x.o', kind=kind, ok=False)
-        self.compile(0x80000002, *kernel, '-c', 'a.c', ok=False)
+        # XNU's own rules name no output: a.o in the current folder
+        self.program(self.top / 'llvm/clang', f'cp {self.top}/made a.o')
+        for sources, rc, mark in ((['/src/a.c'], 0, 0xc0000002), (['/src/a.s'], 0, 0xc0000002), (['/src/a.c', '/src/b.c'], 1, None)):
+            (self.top / 'a.o').unlink(missing_ok=True)
+            (self.top / 'made').write_bytes(struct.pack('<8I', 0xfeedfacf, 0x0100000c, 0x80000002, 1, 0, 0, 0, 0))
+            done = subprocess.run([self.bin / 'clang', *kernel, '-c', '-MF', 'a.d', *sources], env=self.env, cwd=self.top, capture_output=True, text=True)
+            self.assertEqual((done.returncode, 'without -o' in done.stderr), (rc, rc != 0), done.stderr)
+            if mark:
+                self.assertEqual(struct.unpack_from('<I', (self.top / 'a.o').read_bytes(), 8)[0], mark)
         self.program(self.top / 'llvm/clang', 'exit 3')
         self.assertEqual(subprocess.run([self.bin / 'clang', *kernel, '-c', 'a.c', '-o', 'x.o'], env=self.env, cwd=self.top).returncode, 3)
 

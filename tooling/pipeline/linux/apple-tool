@@ -111,6 +111,16 @@ def clang_arguments(args, name='clang'):
     return out
 
 
+def object_written(command):
+    """The file a -c call writes. XNU's own rules give no -o: clang then uses the source's name, in the current folder."""
+    if '-o' in command:
+        return command[command.index('-o') + 1]
+    sources = [v for v in command if v.endswith((*SOURCE, '.s', '.S')) and not v.startswith('-')]
+    if len(sources) != 1:
+        raise Unsupported(f'a kernel object without -o, from {len(sources)} sources')
+    return Path(sources[0]).stem + '.o'
+
+
 def mark_kernel_object(path):
     """Give the object at PATH the pointer signing ABI Apple's driver gives it."""
     with open(path, 'r+b') as file:
@@ -134,12 +144,10 @@ def compile_or_link(name, args):
     target = next((v.partition('=')[2] if '=' in v else command[i + 1] for i, v in enumerate(command) if v.startswith(('-target', '--target'))), '')
     if '-c' not in command or '-emit-llvm' in command or not for_the_kernel(target, command):
         run(LLVM / name, command)
-    if '-o' not in command:
-        raise Unsupported('a kernel object without -o')
+    output = object_written(command)
     done = subprocess.run([LLVM / name, *command])
     if done.returncode:
         sys.exit(done.returncode if done.returncode > 0 else 128 - done.returncode)
-    output = command[command.index('-o') + 1]
     if output != '/dev/null':
         mark_kernel_object(output)
     if '-MJ' in command:
