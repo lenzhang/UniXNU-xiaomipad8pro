@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """The bootloader's partition commands done on the tablet, over a scratch tree in the shape of sysfs and /dev."""
+import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -19,11 +21,23 @@ class Shell(local.LocalSerial):
     def __init__(self, root):
         super().__init__(root)
         self.commands = []
+        self.esp_tree = None
+        self.mount_fails = False
 
     def run(self, command, timeout=600, quiet=False):
         self.commands.append(command)
         if command.startswith('sgdisk -i '):
             return 'Partition GUID code: 0\nAttribute flags: ' + self.slots[int(command.split()[2])]
+        if 'mount -t vfat -o ro /dev/sda35 /run/piano/esp-ro' in command:
+            if self.mount_fails:
+                raise RuntimeError('mount failed')
+            target = self.path('/run/piano/esp-ro')
+            target.mkdir(parents=True, exist_ok=True)
+            if self.esp_tree and self.esp_tree.is_dir():
+                shutil.copytree(self.esp_tree, target, dirs_exist_ok=True)
+        elif command == 'umount /run/piano/esp-ro':
+            shutil.rmtree(self.path('/run/piano/esp-ro'), ignore_errors=True)
+            self.path('/run/piano/esp-ro').mkdir(parents=True, exist_ok=True)
         return ''
 
 
@@ -49,6 +63,64 @@ class Partitions(unittest.TestCase):
         self.assertEqual([self.fastboot.variable(n) for n in ('current-slot', 'serialno', 'partition-size:boot_a')], ['a', '0a1b2c', '0x2000'])
         with self.assertRaisesRegex(RuntimeError, 'battery-voltage'):
             self.fastboot.variable('battery-voltage')
+
+    def test_serialno_recovers_when_uefi_starts_without_abl_bootargs(self):
+        esp = self.root / 'esp-media'
+        self.shell.esp_tree = esp
+        for cmdline in ('', 'rdinit=/init piano.installer=1\n', 'androidboot.serialno=\n', None):
+            path = self.root / 'run/piano/abl-cmdline'
+            if cmdline is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(cmdline)
+
+            # 1. ESP backup.json (mounted read-only and cleanly unmounted before connect() checks mounts).
+            shutil.rmtree(esp, ignore_errors=True)
+            backup = esp / 'EFI/UniXNU/Installer/backup/backup.json'
+            state = esp / 'EFI/UniXNU/Installer/state.json'
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            backup.write_text(json.dumps({'serial': 'deadbeef'}))
+            state.write_text(json.dumps({'serial': 'cafebabe'}))
+            self.shell.commands.clear()
+            self.assertEqual(self.fastboot.variable('serialno'), 'deadbeef')
+            self.assertEqual(self.shell.commands, [
+                'mkdir -p /run/piano/esp-ro && mount -t vfat -o ro /dev/sda35 /run/piano/esp-ro',
+                'umount /run/piano/esp-ro',
+            ])
+            self.assertFalse((self.root / 'run/piano/esp-ro').exists())
+
+            # 2. ESP state.json when backup.json is absent or unreadable.
+            backup.write_text('{broken json')
+            self.assertEqual(self.fastboot.variable('serialno'), 'cafebabe')
+
+        # 3. Direct ESP files in a scratch root (e.g. already mounted at /run/setup-esp or root tree).
+        shutil.rmtree(esp, ignore_errors=True)
+        mounted_state = self.root / 'run/setup-esp/EFI/UniXNU/Installer/state.json'
+        mounted_state.parent.mkdir(parents=True, exist_ok=True)
+        mounted_state.write_text(json.dumps({'serial': '11223344'}))
+        self.shell.commands.clear()
+        self.assertEqual(self.fastboot.variable('serialno'), '11223344')
+        self.assertEqual(self.shell.commands, [])
+        shutil.rmtree(self.root / 'run/setup-esp')
+
+        # 4. Uninitialized or unmountable ESP falls back to /proc/device-tree/serial-number, then /sys/devices/soc0/serial_number.
+        self.shell.mount_fails = True
+        dt = self.root / 'proc/device-tree/serial-number'
+        dt.parent.mkdir(parents=True, exist_ok=True)
+        dt.write_bytes(b'aabbccdd\x00')
+        self.assertEqual(self.fastboot.variable('serialno'), 'aabbccdd')
+        dt.unlink()
+
+        soc = self.root / 'sys/devices/soc0/serial_number'
+        soc.parent.mkdir(parents=True, exist_ok=True)
+        soc.write_text('42\n')
+        self.assertEqual(self.fastboot.variable('serialno'), '0000002a')
+        soc.write_text('0x0a1b2c3d\n')
+        self.assertEqual(self.fastboot.variable('serialno'), '0a1b2c3d')
+        soc.unlink()
+
+        with self.assertRaisesRegex(RuntimeError, 'Missing fastboot variable serialno'):
+            self.fastboot.variable('serialno')
 
     def test_a_table_that_names_no_slot_or_both_is_refused(self):
         for slots in ({12: '0' * 16, 48: '0' * 16}, {12: SLOTS[12], 48: SLOTS[12]}):

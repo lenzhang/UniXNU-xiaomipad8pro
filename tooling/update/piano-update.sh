@@ -184,27 +184,42 @@ go_back() {     # the stage before this one (docs/userland.md 7.4 step 4)
     mv "$P/userland" "$P/userland.bad" && mv "$P/userland.prev" "$P/userland" && mv "$P/userland.bad" "$P/userland.prev"
 }
 
-change() {      # change VERSION STAGE: make STAGE the installed userland, then restart once (a plugin is seen from the next start on)
-  if [ "$(stage "$P/userland.prev")" = "$2" ]; then go_back; else apply "$1"; fi
-  lockf -k "$STATE/install.lock" true       # the installer runs on by itself and holds this
-  if [ "$(stage "$P/userland")" = "$2" ]; then
-    log "the userland of $1 is in place: restarting"
-    shutdown -r now
-  else
-    log "the userland of $1 could not be installed"
-    result "the programs of $1 could not be installed: $STATE/live.log"
-  fi
+reboot_sums() { # lines of SHA256SUMS whose files take effect only from the next start on (Metal bundles and @startup jobs)
+  grep -E '  files/(gpu-nativeadrenometal[^/]*/|piano-helper/|piano-usb-shell/com\.unixnu\.pianousb-shell\.plist$|piano-boot-switch/org\.unixnu\.piano\.boot-healthy\.plist$)' "$1" 2>/dev/null || :
 }
 
-boot() {
-  # The desktop is there when launchd starts the agents of the login window or of a session: onepluspad-2pro-macos's own mark
-  # (8ba1bacd, image/org.erhai.boot-healthy.plist). Until then a restart counts against this version (docs/boot-guard.md).
-  until pgrep -f 'PianoHelper session' >/dev/null; do sleep 1; done
+live_ready() {  # both stages are full manifests, startup layout did not ask for a reboot, and no reboot-only file changed
+  [ -f "$P/userland.prev/SHA256SUMS" ] && [ -f "$P/userland/SHA256SUMS" ] &&
+    grep -q '  manifest\.tsv$' "$P/userland.prev/SHA256SUMS" && grep -q '  manifest\.tsv$' "$P/userland/SHA256SUMS" || return 1
+  if [ -f "$STATE/startup-reboot-pending" ]; then
+    boot_uuid=$(sysctl -n kern.bootsessionuuid 2>/dev/null || :)
+    [ -z "$boot_uuid" ] || [ "$(cat "$STATE/startup-reboot-pending" 2>/dev/null)" != "$boot_uuid" ] || return 1
+  fi
+  [ "$(reboot_sums "$P/userland.prev/SHA256SUMS")" = "$(reboot_sums "$P/userland/SHA256SUMS")" ]
+}
+
+change() {      # change VERSION STAGE [LIVE_OK]: make STAGE the installed userland; restart only when a reboot-only file changed
+  trap '' TERM HUP                        # install.sh --live may refresh this task via SIGUSR1 before releasing install.lock
+  if [ "$(stage "$P/userland.prev")" = "$2" ]; then go_back; else apply "$1"; fi
+  lockf -k "$STATE/install.lock" true     # the installer runs on by itself and holds this
+  if [ "$(stage "$P/userland")" != "$2" ]; then
+    log "the userland of $1 could not be installed"
+    result "the programs of $1 could not be installed: $STATE/live.log"
+    return 1
+  fi
+  if [ "${3:-0}" = 1 ] && live_ready; then
+    log "the userland of $1 is in place (applied live without restart)"
+    return 0
+  fi
   sysctl -w machdep.piano_bootguard_clear=1 >/dev/null 2>&1
-  tries=30      # Shared is checked and mounted while the desktop comes up: an update's programs wait on it
-  until shared; do tries=$((tries - 1)); [ $tries -gt 0 ] || exit 0; sleep 2; done
+  log "the userland of $1 is in place: restarting"
+  shutdown -r now
+  return 2
+}
+
+reconcile_boot() { # reconcile_boot: check state.json and apply any pending userland stage; sets applied_live=1 or returns 2 on restart
   version=$(running) have=$(stage "$P/userland")
-  if [ -z "$version" ]; then echo "- $have" > "$U/healthy"; exit 0; fi
+  [ -n "$version" ] || return 0
   default=$(get "$U/state.json" default.version)
   if [ "$version" = "$default" ]; then want=$(get "$U/state.json" default.stage); else want=$(get "$U/state.json" rollback.stage); fi
   if [ "$version" != "$default" ] && [ "$(cut -d' ' -f1 "$U/healthy" 2>/dev/null)" != "$default" ]; then
@@ -214,12 +229,48 @@ boot() {
     log "$default did not start: the next restart makes $version the default"
   fi
   if [ -n "$want" ] && [ "$have" != "$want" ]; then
-    set -m                                  # its own process group: the installer may restart the job that runs this
-    nohup sh "$0" change "$version" "$want" >/dev/null 2>&1 &
-  elif [ "$version" = "$default" ]; then
+    live_ok=0
+    [ "$version" = "$default" ] && live_ok=1
+    change "$version" "$want" "$live_ok"
+    rc=$?
+    [ "$rc" = 2 ] && return 2
+    [ "$rc" = 0 ] && applied_live=1
+  fi
+  return 0
+}
+
+boot() {
+  # Mount Shared and apply any pending userland update early during system startup, before the user logs into the desktop:
+  # unpacking and running install.sh --live after login lags the session, and a restart (when needed) must not interrupt it.
+  applied_live=0 checked_early=0
+  tries=30      # Shared may still be checked and mounted while the system starts
+  until shared || [ -d "$R/Volumes/Shared" ]; do tries=$((tries - 1)); [ $tries -gt 0 ] || break; sleep 2; done
+  if [ -d "$U" ]; then
+    checked_early=1
+    reconcile_boot
+    [ $? = 2 ] && return 0
+  fi
+  # The desktop is there when launchd starts the agents of the login window or of a session: onepluspad-2pro-macos's own mark
+  # (8ba1bacd, image/org.erhai.boot-healthy.plist). Until then a restart counts against this version (docs/boot-guard.md).
+  until pgrep -f 'PianoHelper session' >/dev/null; do sleep 1; done
+  sysctl -w machdep.piano_bootguard_clear=1 >/dev/null 2>&1
+  [ -d "$U" ] || shared || exit 0
+  if [ "$checked_early" = 0 ]; then
+    reconcile_boot
+    [ $? = 2 ] && return 0
+  fi
+  version=$(running) have=$(stage "$P/userland")
+  if [ -z "$version" ]; then echo "- $have" > "$U/healthy"; exit 0; fi
+  default=$(get "$U/state.json" default.version)
+  if [ "$version" = "$default" ]; then want=$(get "$U/state.json" default.stage); else want=$(get "$U/state.json" rollback.stage); fi
+  if [ "$version" = "$default" ] && { [ -z "$want" ] || [ "$have" = "$want" ]; }; then
     echo "$version $have" > "$U/healthy"
     rm -rf "${U:?}/$version" "$U/package.tar"
-    log "$version is healthy"
+    if [ "$applied_live" = 1 ]; then
+      log "$version is healthy (applied live without restart)"
+    else
+      log "$version is healthy"
+    fi
   fi
 }
 
@@ -227,6 +278,6 @@ case ${1:-} in
   check|status|boot) "$1" ;;
   install|previous) request "$@" ;;
   setup) shift; setup "$@" ;;
-  change) root change; change "$2" "$3" ;;
+  change) root change; change "$2" "$3"; [ $? != 1 ] ;;
   *) sed -n '6,18s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

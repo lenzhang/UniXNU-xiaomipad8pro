@@ -5,6 +5,7 @@
 # Changed: a file of its own; whole raw partition images instead of sparse ones; this board's bootloader arguments and disks.
 """The installer's own shell and the bootloader's partition commands, for the installer that runs on the tablet."""
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,8 @@ import stat
 import subprocess
 
 ABL_CMDLINE = '/run/piano/abl-cmdline'   # init keeps it: this kernel's own, or the copy the boot menu puts in the device tree
+ESP_RO = '/run/piano/esp-ro'
+ESP_SERIAL_RELS = ('EFI/UniXNU/Installer/backup/backup.json', 'EFI/UniXNU/Installer/state.json')
 CHUNK = 4 << 20
 BLKFLSBUF = 0x1261
 
@@ -95,10 +98,70 @@ class LocalFastboot:
         if name == 'current-slot':
             return self.active_slot()
         if name == 'serialno':
-            return cmdline_words(self.shell.path(ABL_CMDLINE).read_text())['androidboot.serialno']
+            return self.serialno()
         if name.startswith('partition-size:'):
             return hex(int(self.sysfs(name.split(':', 1)[1]).joinpath('size').read_text()) * 512)
         raise RuntimeError('Missing fastboot variable ' + name)
+
+    def _esp_serial(self, root):
+        for rel in ESP_SERIAL_RELS:
+            path = root / rel
+            if not path.is_file():
+                continue
+            try:
+                serial = json.loads(path.read_text()).get('serial')
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+            if isinstance(serial, str) and serial.strip() and not any(c.isspace() for c in serial.strip()):
+                return serial.strip()
+        return None
+
+    def serialno(self):
+        """The tablet's bootloader serial number: from ABL's arguments when present, else from the ESP's saved installer
+        records, the device tree, or Qualcomm socinfo (when UEFI started the resident environment directly)."""
+        cmdline = self.shell.path(ABL_CMDLINE)
+        if cmdline.is_file():
+            serial = cmdline_words(cmdline.read_text()).get('androidboot.serialno', '').strip()
+            if serial:
+                return serial
+        for place in ('/run/setup-esp', '/'):
+            if place == '/' and self.shell.root == Path('/'):
+                continue
+            serial = self._esp_serial(self.shell.path(place))
+            if serial:
+                return serial
+        try:
+            device = self.device('esp')
+        except ValueError:
+            device = None
+        if device:
+            mounted = False
+            try:
+                self.shell.run(f'mkdir -p {ESP_RO} && mount -t vfat -o ro {quote(device)} {ESP_RO}', quiet=True)
+                mounted = True
+                serial = self._esp_serial(self.shell.path(ESP_RO))
+                if serial:
+                    return serial
+            except RuntimeError:
+                pass
+            finally:
+                if mounted:
+                    self.shell.run(f'umount {ESP_RO}', quiet=True)
+                try:
+                    self.shell.path(ESP_RO).rmdir()
+                except OSError:
+                    pass
+        dt_serial = self.shell.path('/proc/device-tree/serial-number')
+        if dt_serial.is_file():
+            serial = dt_serial.read_text(errors='ignore').replace('\x00', '').strip()
+            if serial and not any(c.isspace() for c in serial):
+                return serial
+        soc_serial = self.shell.path('/sys/devices/soc0/serial_number')
+        if soc_serial.is_file():
+            raw = soc_serial.read_text().strip()
+            if raw:
+                return format(int(raw, 0), '08x')
+        raise RuntimeError('Missing fastboot variable serialno')
 
     def active_slot(self):
         """The slot whose boot partition has the A/B active attribute (bit 50) in its GPT entry: the one ABL boots. The

@@ -94,8 +94,8 @@ class Round(unittest.TestCase):
         done = subprocess.run(['sh', TOOL, *map(str, args)], input=input, env=env, capture_output=True, text=True)
         return done.returncode, done.stdout + done.stderr
 
-    def publish(self, version):
-        data = f'stage {version}'.encode()
+    def publish(self, version, sums_text=None):
+        data = (sums_text if sums_text is not None else f'stage {version}').encode()
         old = make_package(self.store, version, self.key)
         blobs = {sha(d): d for d in (data, APPLY.encode())}
         for name, d in blobs.items():
@@ -242,11 +242,58 @@ class Round(unittest.TestCase):
         self.assertEqual(self.tool('install', '--no-restart')[0], 0)
         self.assertEqual(self.restarts(), 0)
 
+    def test_early_boot_apply_skips_second_restart_unless_metal_bundle_changed(self):
+        pgrep = self.root / 'bin/pgrep'
+        pgrep.write_text(
+            f'#!/bin/sh\n[ "$2" = "{SESSION}" ] || kill $PPID\n'
+            'cp "$PIANO_USERLAND_ROOT/private/var/piano/userland/SHA256SUMS" "$PAD/stage-at-session"\n'
+        )
+        pgrep.chmod(0o755)
+
+        def sums(metal_tag, app_tag):
+            return (
+                f'{sha(app_tag.encode())}  manifest.tsv\n'
+                f'{sha(metal_tag.encode())}  files/gpu-nativeadrenometal6/NativeAdrenoMetal\n'
+                f'{sha(b"helper-v1")}  files/piano-helper/PianoHelper\n'
+                f'{sha(app_tag.encode())}  files/piano-monitor/PianoMonitor\n'
+            )
+
+        stage_a = sums('metal-v1', 'apps-v1')
+        stage_b = sums('metal-v1', 'apps-v2')
+        stage_c = sums('metal-v2', 'apps-v3')
+        self.stage(stage_a)
+        self.assertFalse(self.macos())
+
+        # Case B: Metal bundle and @startup jobs unchanged -> applied BEFORE PianoHelper session, NO second restart!
+        self.publish('B', sums_text=stage_b)
+        self.assertEqual(self.tool('install')[0], 0)
+        self.linux()
+        (self.root / 'stage-at-session').unlink(missing_ok=True)
+        self.assertFalse(self.macos())
+        self.assertEqual(self.installed(), stage_b)
+        self.assertEqual((self.root / 'stage-at-session').read_text(), stage_b)
+        self.assertTrue((self.home / 'healthy').read_text().startswith('B '))
+        self.assertFalse((self.home / 'B').exists())
+        self.assertEqual(self.tool('status')[1], 'running: B\nlast update: done\n')
+
+        # Case A: Metal bundle changed -> applied early BEFORE PianoHelper session, restarts once before marking healthy.
+        self.publish('C', sums_text=stage_c)
+        self.assertEqual(self.tool('install')[0], 0)
+        self.linux()
+        (self.root / 'stage-at-session').unlink(missing_ok=True)
+        self.assertTrue(self.macos())
+        self.assertEqual(self.installed(), stage_c)
+        self.assertFalse((self.root / 'stage-at-session').exists())
+        self.assertFalse((self.home / 'healthy').read_text().startswith('C '))
+        self.assertFalse(self.macos())
+        self.assertTrue((self.home / 'healthy').read_text().startswith('C '))
+
 
 class Serve(Round):
     test_update_confirm_and_back = test_a_version_that_hangs = test_a_version_that_hangs_after_its_userland = None
     test_a_userland_changed_on_shared_is_not_installed = test_nothing_to_do_and_no_way_to_ask = None
     test_the_programs_of_a_release_the_installer_put_in_place = None
+    test_early_boot_apply_skips_second_restart_unless_metal_bundle_changed = None
 
     def get(self, path):
         with socket.create_connection(self.server.server_address) as s:

@@ -47,7 +47,10 @@ done
 if grep -q 'androidboot\.' /proc/cmdline; then
     cat /proc/cmdline >/run/piano/abl-cmdline
 else
-    tr -d '\000' </proc/device-tree/chosen/piano,abl-bootargs >/run/piano/abl-cmdline 2>/dev/null || :
+    : >/run/piano/abl-cmdline
+    if [ -r /proc/device-tree/chosen/piano,abl-bootargs ]; then
+        tr -d '\000' </proc/device-tree/chosen/piano,abl-bootargs >/run/piano/abl-cmdline 2>/dev/null || :
+    fi
 fi
 # The kernel's drivers that are modules, each after what it needs (build-environment): first those that read Android's partitions.
 while read -r module; do insmod "$module"; done </etc/piano-modules-storage
@@ -79,6 +82,39 @@ stage-firmware >/run/piano/firmware.log 2>&1 || cat /run/piano/firmware.log
 # The Wi-Fi board file of a tablet sold outside China, chosen before the driver loads.
 piano-wlan-region /run/piano/abl-cmdline
 while read -r module; do insmod "$module"; done </etc/piano-modules
+# UEFI starts of the resident environment on the ESP pass piano.dtb directly, without ABL's androidboot.serialno.
+if ! tr ' ' '\n' </run/piano/abl-cmdline 2>/dev/null | grep -q '^androidboot\.serialno=..*'; then
+    serial=
+    if [ -e /dev/disk/by-partlabel/esp ]; then
+        mkdir -p /run/piano/esp-ro
+        if mount -t vfat -o ro /dev/disk/by-partlabel/esp /run/piano/esp-ro 2>/dev/null; then
+            serial=$(python3 -c '
+import json, pathlib
+for p in ("/run/piano/esp-ro/EFI/UniXNU/Installer/backup/backup.json",
+          "/run/piano/esp-ro/EFI/UniXNU/Installer/state.json"):
+    try:
+        s = json.loads(pathlib.Path(p).read_text()).get("serial")
+    except Exception:
+        s = None
+    if isinstance(s, str) and s.strip() and not any(c.isspace() for c in s.strip()):
+        print(s.strip())
+        break
+' 2>/dev/null || :)
+            umount /run/piano/esp-ro 2>/dev/null || :
+        fi
+        rmdir /run/piano/esp-ro 2>/dev/null || :
+    fi
+    if [ -z "$serial" ] && [ -r /proc/device-tree/serial-number ]; then
+        serial=$(tr -d '\000\r\n\t ' </proc/device-tree/serial-number 2>/dev/null || :)
+    fi
+    if [ -z "$serial" ] && [ -r /sys/devices/soc0/serial_number ]; then
+        serial=$(python3 -c "import pathlib; s=pathlib.Path('/sys/devices/soc0/serial_number').read_text().strip(); print(format(int(s, 0), '08x'))" 2>/dev/null || :)
+    fi
+    if [ -n "$serial" ]; then
+        existing=$(cat /run/piano/abl-cmdline 2>/dev/null || :)
+        printf '%s\n' "${existing:+$existing }androidboot.serialno=$serial" >/run/piano/abl-cmdline
+    fi
+fi
 # Use steady 9 V PD buck charging during maintenance: charge-pump probing (SC8541) and MiPPS auth suspend
 # buck input current to 0 mA and cycle back to 5 V when a non-Xiaomi adapter or low battery refuses CP start.
 for p in mipps_auth cp_charge; do
