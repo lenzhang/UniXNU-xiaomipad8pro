@@ -198,6 +198,22 @@ struct RowSource {
   uint32_t width = 0, height = 0, format = 0;
 };
 
+// The swap describes a source crop and a destination starting at x1,y1.
+// A missing or malformed rectangle defaults independently to the natural size.
+struct CursorGeometry {
+  Rect source{};
+  int32_t width = 0, height = 0;
+  bool operator==(const CursorGeometry &other) const {
+    return source == other.source && width == other.width && height == other.height;
+  }
+  bool transformed() const { return width > 0 && height > 0; }
+};
+inline CursorGeometry cursorGeometry(Rect src, Rect dst, uint32_t w, uint32_t h)
+{
+  if (src.empty() || src.x < 0 || src.y < 0 || src.right() > w || src.bottom() > h) src = panelRect(w, h);
+  if (dst.empty() || dst.w > 65536 || dst.h > 65536) { dst.w = src.w; dst.h = src.h; }
+  return {src, dst.w, dst.h};
+}
 // The overlay: layer 1, WindowServer's cursor.
 struct Overlay {
   bool visible = false;        // layer 1 has a surface
@@ -205,7 +221,28 @@ struct Overlay {
   Rect glyph;                  // the part of the surface drawn (surface coordinates)
   int32_t hotX = 0, hotY = 0;  // its hot spot (surface coordinates, inside the glyph): logged; drawing the glyph at its place puts it
                                // where WindowServer wants it
+  CursorGeometry geometry{};   // nonempty only for a sampled cursor
 };
+
+// Map the visible portion, including the half-source-pixel bilinear fringe.
+inline void placeCursor(Overlay &o, const CursorGeometry &g)
+{
+  if (!o.visible || !g.transformed() || g.source.empty()) return;
+  const Rect in = intersect(o.glyph, g.source);
+  if (in.empty()) { o.glyph = {}; return; }
+  if (!g.source.x && !g.source.y && g.width == g.source.w && g.height == g.source.h) {
+    o.glyph = in;
+    return;
+  }
+  auto edge = [](int64_t x, int32_t from, int32_t to, bool end) {
+    const int64_t fringe = from == to ? 0 : (int64_t(to) + 2 * from - 1) / (2 * from);
+    return (x * to + (end ? from - 1 : 0)) / from + (end ? fringe : -fringe);
+  };
+  o.geometry = g;
+  o.glyph = intersect(panelRect(uint32_t(g.width), uint32_t(g.height)),
+      makeRect(edge(in.x - g.source.x, g.source.w, g.width, false), edge(in.y - g.source.y, g.source.h, g.height, false),
+               edge(in.right() - g.source.x, g.source.w, g.width, true), edge(in.bottom() - g.source.y, g.source.h, g.height, true)));
+}
 // IOSurface::getImageOriginAndExtents's six words, as AppleParavirtDisplay::program_hardware_cursor_gated uses them: the glyph's
 // rectangle in the surface (x, y, width, height), then the hot spot (x, y) inside it. A missing or empty rectangle, one that starts
 // outside the surface, or a hot spot outside it (AppleParavirtDisplay refuses such a cursor): the whole surface; one that runs past the
@@ -240,6 +277,18 @@ inline Overlay overlayOnSource(Overlay o, uint32_t panelWidth, uint32_t panelHei
   o.x = int32_t((int64_t(o.x) + o.hotX) * width / panelWidth - o.hotX);
   o.y = int32_t((int64_t(o.y) + o.hotY) * height / panelHeight - o.hotY);
   return o;
+}
+// The DPU stretches this backing to the panel. Map both the destination
+// corner and its size back to that raster before sampling the cursor once.
+inline void cursorOnDesktop(Overlay &o, CursorGeometry g, uint32_t pw, uint32_t ph, uint32_t w, uint32_t h)
+{
+  if (!pw || !ph || !o.visible) return;
+  if (!g.transformed()) { o = overlayOnSource(o, pw, ph, w, h); return; }
+  o.x = int32_t(int64_t(o.x) * w / pw);
+  o.y = int32_t(int64_t(o.y) * h / ph);
+  g.width = int32_t(max64(1, (int64_t(g.width) * w + pw / 2) / pw));
+  g.height = int32_t(max64(1, (int64_t(g.height) * h + ph / 2) / ph));
+  placeCursor(o, g);
 }
 // Where row y of the panel meets the overlay within [x0, x1): the panel span [from, to) and the surface pixel (sx, sy) at from.
 struct Span {
@@ -399,11 +448,13 @@ struct SwapLayers {
   // Per-slot destination rectangles from the swap (+81 + 16*i), used when CA puts the cursor somewhere other than slot 1.
   Rect destination[kLayers] = {};
   uint32_t geometryMask = 0;
+  CursorGeometry cursor{};
 };
 struct LayerState {   // what each layer shows
   const void *surface[kLayers] = {};
   int32_t x1 = 0, y1 = 0;
   uint32_t scaledWidth = 0, scaledHeight = 0;
+  CursorGeometry cursor{};
 };
 struct LayerChange {
   bool base = false;        // layer 0 has a new frame (a surface, possibly the same one again)
@@ -429,6 +480,7 @@ inline LayerChange applySwap(LayerState &state, const SwapLayers &swap)
       state.scaledWidth = next ? swap.scaledWidth : 0;
       state.scaledHeight = next ? swap.scaledHeight : 0;
     } else if (i == 1) {
+      state.cursor = next ? swap.cursor : CursorGeometry{};
       c.overlay = next || previous;   // hidden -> hidden changes nothing
       if (next) {
         state.x1 = swap.x1;
@@ -480,6 +532,7 @@ struct Job {
   bool gpuRepair = false; // rebuild the firmware framebuffer after an expired writer retires
   bool cursorPositionOnly = false;   // the overlay change only moves an already mapped DMA4 image
   uint64_t cursorSerial = 0;   // the cursor change, even when merged into a later desktop
+  CursorGeometry cursor{};
   bool ordered = false;   // a cursor handover must stay with its frame
   ScanoutSource scanout[2];  // both supported layers, including unchanged layers
   uint32_t scaledWidth = 0, scaledHeight = 0;
@@ -665,6 +718,7 @@ inline bool acceptCursor(Slot &slot, Busy &busy, Job &frame, Job &move, Job &rem
   move.overlay = old;
   frame.x1 = move.x1;
   frame.y1 = move.y1;
+  frame.cursor = move.cursor;
   frame.scanout[1] = move.scanout[1];
   frame.overlayChanged = frame.cursorPositionOnly = false;
   if (!slot.busy || slot.job.cursorSerial != move.serial) return false;
@@ -898,6 +952,7 @@ struct Pipeline {
     job.overlay = layers.surface[1];
     job.x1 = layers.x1;
     job.y1 = layers.y1;
+    job.cursor = layers.cursor;
     job.scaledWidth = layers.scaledWidth;
     job.scaledHeight = layers.scaledHeight;
     job.video = videoSlot < kLayers && layers.surface[videoSlot];

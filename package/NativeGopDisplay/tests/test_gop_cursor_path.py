@@ -12,7 +12,7 @@ driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
 methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLinear(',
            'static bool ioSurfaceUbwcInitialized(', 'static gopdirect::Surface ioSurfacePackedRgb(',
            'static PackedRows __attribute__((noinline)) readPackedRows(', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip(',
-           'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph(', 'void NativeGopDisplay::recordCursor(', 'void NativeGopDisplay::recordLatch(',
+           'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph(', 'bool __attribute__((noinline)) NativeGopDisplay::scaleCursor(', 'void NativeGopDisplay::recordCursor(', 'void NativeGopDisplay::recordLatch(',
            'void NativeGopDisplay::traceFence(',
            'void __attribute__((noinline)) NativeGopDisplay::traceShown(',
            'void NativeGopDisplay::invalidateCursorHoldImage(',
@@ -793,8 +793,53 @@ static void shadowFallbackInvalidatesHeldCursor()
   }
 }
 
+static void scaledArrow()
+{
+  NativeGopDisplay d;
+  IOLock lock;
+  d.fCopyLock = &lock;
+  d.fPanel.flipped = true;
+  // The transparent blue next to an opaque red must not leak into the edge.
+  uint32_t pixels[] = {0, 0xffff0000, 0x000000ff, 0};
+  IOSurface arrow{.width = 4, .height = 1, .rowBytes = 16,
+                  .memory = {sizeof pixels, reinterpret_cast<const uint8_t *>(pixels)}};
+  Job j;
+  j.kind = Job::kCursor;
+  j.flip = j.overlayChanged = true;
+  j.overlay = &arrow;
+  j.x1 = 100;
+  j.y1 = 20;
+  j.cursor = {{1, 0, 2, 1}, 3, 5};
+  Overlay o;
+  bool flipped = false;
+  auto draw = [&] {
+    assert(d.overlayOf(&arrow, j.x1, j.y1, &o, j.cursor));
+    return d.runCursorJob(j, nullptr, &arrow, o, overlayOnPanel(o, 3200, 2136), true, flipped);
+  };
+  assert(draw() && !flipped && d.tiles.size() == 1 && d.dpu.surface == &d.tiles.front());
+  assert(d.scratch.cursorHoldImage.surface == &arrow && d.scratch.cursorHoldImage.geometry == j.cursor);
+  const auto &tile = d.tiles.front();
+  assert(tile.width == 3 && tile.height == 5 && tile.rowBytes == 64);
+  auto sample = [&](unsigned y) { return reinterpret_cast<const uint32_t *>(tile.memory.bytes + y * tile.rowBytes); };
+  assert(sample(0)[0] == 0xffff0000 && sample(3)[1] == 0x80ff0000 && sample(4)[2] == 0);
+  j.x1 = 150;
+  j.cursorPositionOnly = true;
+  assert(d.runCursorPosition(j) && d.tiles.size() == 1 && d.dpu.x == 150);
+  ++arrow.seed;
+  pixels[1] = 0xff00ff00;
+  assert(!d.runCursorPosition(j) && d.tiles.size() == 1);
+  j.cursorPositionOnly = false;
+  d.dpu.refuseNext = true;
+  assert(!draw() && d.tiles.size() == 2 && sample(0)[0] == 0xffff0000);
+  assert(draw() && sample(0)[0] == 0xffff0000 && d.dpu.surface == &d.tiles.back());
+  j.cursor.width = 513;
+  assert(!draw() && d.tiles.size() == 3);
+  std::puts("DMA4 scaled pointer crop, alpha, reuse, changed seed, retained old tile and software fallback passed");
+}
+
 int main()
 {
+  scaledArrow();
   deferredOrdinaryAcquire();
   deferredCapture();
   retiredDesktopAfterGpuLoss();

@@ -28,12 +28,15 @@ assert 'ioSurfaceCopyPortNameForSurfaceInTask(root, target, surface, port)' in g
 # After the first real swap the boot surface is never recreated.
 assert getter.index('state.bootHandoff.started || fModeClosing') < getter.index('createBootSurface()')
 
-create = method('IOSurface *NativeGopDisplay::createBootSurface()')
+boot = method('IOSurface *NativeGopDisplay::createBootSurface()')
+assert 'createBgraSurface(fVideo.v_width, fVideo.v_height, fVideo.v_width * 4)' in boot
+create = method('IOSurface *NativeGopDisplay::createBgraSurface(')
+assert 'kIOMFBDefaultSurface' not in create
 for key in ('"IOSurfaceWidth"', '"IOSurfaceHeight"', '"IOSurfaceBytesPerElement"', '"IOSurfaceBytesPerRow"',
             '"IOSurfaceAllocSize"', '"IOSurfacePixelFormat"'):
     assert key in create
 assert 'gopcompose::kFormatBGRA' in create
-assert 'at<IOSurface *>(this, kIOMFBDefaultSurface) = surface;' in create
+assert 'at<IOSurface *>(this, kIOMFBDefaultSurface) = surface;' in boot
 
 copy = method('bool NativeGopDisplay::copyBootFramebufferToSurface(IOSurface *surface)')
 assert 'width != fVideo.v_width || height != fVideo.v_height' in copy

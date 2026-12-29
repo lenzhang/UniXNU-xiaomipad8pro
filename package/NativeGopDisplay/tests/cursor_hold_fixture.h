@@ -53,6 +53,7 @@ struct IOMFBSwapIORequest {
   uint64_t submittedAt = 0;
   IOSurface *surface[kLayers] = {};
   Rect destination[kLayers] = {};
+  Rect source[kLayers] = {};
   IOMFBSwapIORequest *next = nullptr, **prev = nullptr;
 };
 using IOMFBSwapIORequestHeadName = IOMFBSwapIORequest *;
@@ -62,6 +63,7 @@ constexpr auto kSwapDropReasons = offsetof(IOMFBSwapIORequest, drops);
 constexpr auto kSwapFenceReady = offsetof(IOMFBSwapIORequest, ready);
 constexpr auto kSwapSubmittedAt = offsetof(IOMFBSwapIORequest, submittedAt);
 constexpr auto kSwapMainSurface = offsetof(IOMFBSwapIORequest, surface);
+constexpr auto kSwapLayerSourceRect = offsetof(IOMFBSwapIORequest, source);
 constexpr auto kSwapLayerDestRect = offsetof(IOMFBSwapIORequest, destination);
 constexpr auto kSwapNext = offsetof(IOMFBSwapIORequest, next);
 constexpr auto kSwapPrev = offsetof(IOMFBSwapIORequest, prev);
@@ -186,7 +188,7 @@ struct NativeGopDisplay {
     reply.retired = readyGlyph ? 5 : 4;
     return NativeAdrenoSurfaceFenceAnswerReply;
   }
-  bool overlayOf(IOSurface *, int x, int y, Overlay *o) { *o = {true, x, y, {0,0,64,64}}; return true; }
+  bool overlayOf(IOSurface *, int x, int y, Overlay *o, const CursorGeometry &g = {}) { *o = {true, x, y, {0,0,64,64}}; placeCursor(*o, g); return true; }
   unsigned presented = 0;
   bool runCursorJob(const Job &move, IOSurface *base, IOSurface *, const Overlay &, Rect, bool, bool &, bool) {
     assert(!base && !move.base && !lock.held && fCapture.active && move.kind == Job::kCursor);
@@ -256,6 +258,11 @@ inline void NativeGopDisplay::program_hardware_gated(bool cursorPositionOnly)
       kinds[i] = slotKind(i, ioSurfacePixelFormat(s), s->width, s->height, fVideo.v_width, fVideo.v_height);
   }
   auto layers = fMaxLayers > 1 ? fRoles.resolve(raw, kinds, &fPipe.layers) : raw;
+  if (layers.surface[1] && (layers.mask & 2)) {
+    const unsigned slot = fRoles.cursorSlot();
+    const auto *s = current->surface[slot];
+    layers.cursor = cursorGeometry(current->source[slot], current->destination[slot], s->width, s->height);
+  }
   auto scanout = layers;
   dropStaleCursorMove(layers, scanout, fPipe.layers, current->id, state.lastCursorSwapID, state.hasCursorSwapID);
   LayerChange change;

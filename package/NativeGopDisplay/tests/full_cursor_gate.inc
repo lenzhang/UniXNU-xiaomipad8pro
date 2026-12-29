@@ -112,7 +112,7 @@ static void heldAndLate()
 
 static void orderedCases()
 {
-  for (unsigned test = 0; test < 9; ++test) {
+  for (unsigned test = 0; test < 11; ++test) {
     Scene s;
     IOSurface otherGlyph{64, 64};
     now = {1000, 1000};
@@ -137,6 +137,8 @@ static void orderedCases()
       assert(s.d.fSlot.busy);
       break;
     case 8: s.glyph.extents = {{0, 0, 24, 24}}; break;
+    case 9: swap.destination[3].w = 83; break;
+    case 10: swap.source[3] = {1, 2, 60, 60}; break;
     }
     now = {2000, 2000};
     s.d.submit(swap, test != 4);
@@ -154,6 +156,8 @@ static void orderedCases()
     assert(!s.d.drainSwaps_gated(0).waitingForHold);
     auto work = takeBatch(s.d);
     assert(work.fenced && !work.cursorPositionOnly && work.fence == s.d.producerFence);
+    if (test == 9) assert(work.cursor.width == 83);
+    if (test == 10) assert(work.cursor.source == swap.source[3]);
     assert(!s.d.state.hold.cursorBypasses && s.d.state.hold.deferredSwaps == 1);
     finishBatch(s.d, 300);
     assert(s.d.completeInFlight());
@@ -230,5 +234,5 @@ int main()
   joined();
   heldAndLate();
   orderedCases();
-  std::puts("N41: 34 early pointer latches, 720 joined triple-buffer frames, wrap, priority, two readers, miss, full ring, shutdown, nine hold cases");
+  std::puts("N41: 34 early pointer latches, 720 joined triple-buffer frames, wrap, priority, two readers, miss, full ring, shutdown, eleven hold cases");
 }

@@ -211,10 +211,11 @@ struct NativeGopDisplay {
     bool coverBootSwap(const Job &, IOSurface *, bool) { return false; }
     bool directLeaseCurrent() { return true; }
     bool dpuFlip(IOSurface *, PianoDpuFlipRequest *, bool = false, bool * = nullptr) { return true; }
-    bool overlayOf(IOSurface *glyph, int32_t x, int32_t y, gopcompose::Overlay *overlay)
+    bool overlayOf(IOSurface *glyph, int32_t x, int32_t y, gopcompose::Overlay *overlay, const gopcompose::CursorGeometry &geometry = {})
     {
         if (!glyph || !glyph->readable) return false;
         *overlay = {.visible = true, .x = x, .y = y, .glyph = {0, 0, 2, 2}};
+        gopcompose::placeCursor(*overlay, geometry);
         return true;
     }
     bool openSource(IOSurface *surface, gopcompose::RowSource *source, Mapped *mapped, bool base)

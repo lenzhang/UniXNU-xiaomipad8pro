@@ -209,6 +209,7 @@ struct CursorHoldImage {
   const void *surface = nullptr, *memory = nullptr;
   uint32_t seed = 0;
   Rect glyph;
+  CursorGeometry geometry{};
 
   bool permitsMove(const void *image, const void *backing, uint32_t unlockSeed, int32_t x, int32_t y, uint32_t width,
                    uint32_t height) const

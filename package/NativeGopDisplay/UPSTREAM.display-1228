@@ -11,3 +11,9 @@ GopCompose.h, NativeGopDisplay.cpp, tests/gop_host.cpp -> GopCompose.h, GopInFli
 NativeGopDisplay.cpp, tests/full_cursor_gate.inc and fixtures. Use the existing
 Piano fence watch and targeted deadline sleep. Snapshot the cursor separately
 and transfer its reference only on success, preserving reader and lease checks.
+f14ff140891ac902e75bf6ac203ef7c8e254f6e5 drivers/soc/display/NativeGopDisplay/
+{GopCompose.h,GopScale.h,NativeGopDisplay.cpp,tests/gop_host.cpp} and
+drivers/soc/display/tests/scale-policy.cpp -> GopCompose.h, GopScale.h,
+GopLayerRoles.h, NativeGopDisplay.cpp and tests. Preserve Piano's straight
+alpha, sample into immutable IOSurfaces on DMA4, and sample clipped rows
+directly on the CPU, including non-native desktop backings.

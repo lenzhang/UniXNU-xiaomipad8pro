@@ -81,6 +81,24 @@ static void run(NativeGopDisplay &d, const gopcompose::Job &job)
 int main()
 {
     Pointer pointer;
+    // An off-centre crop stretches independently of the backing resolution.
+    for (bool hardware : {true, false}) {
+        Desktop desktop(2400, 1602);
+        NativeGopDisplay d;
+        d.scalerTakes = hardware;
+        auto j = job(desktop, &pointer, {210, 212});
+        j.cursor = {{6, 8, 10, 10}, 40, 30};
+        run(d, j);
+        CHECK(d.screen(225, 218) == 0xffffffu && d.screen(207, 207) == 0xffffffu,
+              "missing scaled cursor, scaler %d", hardware);
+        CHECK(d.screen(235, 218) != 0xffffffu && d.screen(218, 227) != 0xffffffu,
+              "oversized cursor, scaler %d", hardware);
+        j.kind = gopcompose::Job::kCursor;
+        j.x1 = -10;
+        run(d, j);
+        CHECK(d.screen(0, 218) == 0xffffffu && d.screen(225, 218) != 0xffffffu,
+              "clipped move or old glyph, scaler %d", hardware);
+    }
     // Exercise the four non-native eighths as well as existing arbitrary desktop sizes.
     for (const auto &size : {pianodpu::overlay::BaseSize{4266, 2848}, {3658, 2442}, {2844, 1898}, {2560, 1708},
                              {3600, 2403}, {2800, 1869}, {2400, 1602}, {2000, 1335}}) {

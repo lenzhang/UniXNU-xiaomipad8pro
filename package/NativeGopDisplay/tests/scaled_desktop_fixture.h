@@ -207,10 +207,11 @@ struct NativeGopDisplay {
     gopgpu::Frame gpuCopySource(IOSurface *surface) { return {surface}; }
     bool runCursorJob(const Job &, IOSurface *, IOSurface *, const gopcompose::Overlay &, const Rect &, bool, bool &, bool = false,
                       bool * = nullptr) { return false; }
-    bool overlayOf(IOSurface *glyph, int32_t x, int32_t y, gopcompose::Overlay *overlay)
+    bool overlayOf(IOSurface *glyph, int32_t x, int32_t y, gopcompose::Overlay *overlay, const gopcompose::CursorGeometry &geometry = {})
     {
         if (!glyph) return false;
         *overlay = {.visible = true, .x = x, .y = y, .glyph = {0, 0, int32_t(glyph->width), int32_t(glyph->height)}, .hotX = 10, .hotY = 12};
+        gopcompose::placeCursor(*overlay, geometry);
         return true;
     }
     bool openSource(IOSurface *surface, gopcompose::RowSource *source, Mapped *mapped, bool)
