@@ -380,6 +380,19 @@ class Release(Scratch):
         self.assertEqual(text.count('gpu: one thing'), 1)
 
 
+class KitOptions(unittest.TestCase):
+    """The kit's [kit] recognizeme_dir reaches the release stager only when configured and its path exists."""
+    def test_recognizeme_dir_is_forwarded_when_configured_and_present(self):
+        kits = tool('kits.py')
+        with tempfile.TemporaryDirectory(prefix='kit-addon-') as directory:
+            addon = Path(directory) / 'RecognizeMe'
+            addon.mkdir()
+            self.assertEqual(kits.recognizeme_options({'recognizeme_dir': str(addon)}),
+                             ['--recognizeme-dir', str(addon)])
+            self.assertEqual(kits.recognizeme_options({'recognizeme_dir': str(Path(directory) / 'missing')}), [])
+        self.assertEqual(kits.recognizeme_options({}), [], 'no [kit] recognizeme_dir: nothing forwarded')
+
+
 class Install(unittest.TestCase):
     """What install does with each answer of its tablet scripts, and with the tablet's lock."""
     def setUp(self):

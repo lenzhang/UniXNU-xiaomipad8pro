@@ -90,6 +90,67 @@ class BundleLayers(unittest.TestCase):
         self.assertEqual((fourth['mesa'], fourth['shader'], fourth['direct']), (fifth['mesa'], fifth['shader'], fifth['direct']))
 
 
+class FeatureGateKey(unittest.TestCase):
+    """The per-kext compile keys ignore tooling/kc/step36p6-fileset-features.json while collection_key includes it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='feature-gate-key-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        self.git('init', '-q', '-b', 'main')
+        self.write({
+            'tooling/pipeline/kext-cache.py': (HERE / 'kext-cache.py').read_text(),
+            'tooling/pipeline/pipelib.py': (HERE / 'pipelib.py').read_text(),
+            'tooling/k27/build-native-one.sh': '#!/bin/bash\ntrue\n',
+            'tooling/k27/build-native-image.sh': 'case $k in\n  PianoOne) b=one ;;\nesac\n',
+            'tooling/k27/kext/PianoOne.json': '{}\n',
+            'package/PianoOne/driver.c': 'int one;\n',
+            'tooling/kc/step36p6-fileset-features.json': '{"FastRPC": {"entry": "com.unixnu.driver.PianoFastrpc"}}\n',
+            'tooling/kc/kc_layout.py': 'layout = 1\n',
+        })
+        for args in (['add', '-A'], ['commit', '-qm', 'start']):
+            self.git(*args)
+        import pipelib
+        self.pipelib, self.builds = pipelib, tool('builds.py')
+        self.site_path = self.root / 'site.toml'
+        self.site_path.write_text(f'repo = "{self.repo}"\nwork = "{self.root}/work"\n')
+        self.site = pipelib.Site(self.site_path)
+
+    def write(self, files):
+        for name, text in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def git(self, *args):
+        return subprocess.run(['git', '-C', str(self.repo), *args], check=True, capture_output=True, text=True, env=ENV).stdout.strip()
+
+    def commit(self, files, message):
+        self.write(files)
+        self.git('add', '-A')
+        self.git('commit', '-qm', message)
+
+    def kext_key(self):
+        done = subprocess.run([sys.executable, '-B', 'tooling/pipeline/kext-cache.py', 'key', 'PianoOne', 'one'],
+                              cwd=self.repo, capture_output=True, text=True, env=ENV, check=True)
+        return done.stdout.splitlines()[0]
+
+    def collection_key(self):
+        return self.builds.collection_key(self.repo, self.git('rev-parse', 'HEAD'), {'sha256': 'kernel'}, self.site)
+
+    def test_editing_the_feature_manifest_moves_the_collection_key_and_no_kext_key(self):
+        kext_before, collection_before = self.kext_key(), self.collection_key()
+        self.commit({'tooling/kc/step36p6-fileset-features.json':
+                     '{"FastRPC": {"entry": "com.unixnu.driver.PianoFastrpc", "symbols": ["retireRangeSince"]}}\n'},
+                    'feature gate')
+        self.assertEqual(self.kext_key(), kext_before, 'the feature-gate manifest is not a kext compile input')
+        self.assertNotEqual(self.collection_key(), collection_before, 'the collection gate reads the manifest')
+        self.commit({'tooling/kc/kc_layout.py': 'layout = 2\n'}, 'layout')
+        self.assertNotEqual(self.kext_key(), kext_before, 'other tooling/kc inputs still key every kext')
+
+
 class UnitCache(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='unit-cache-')

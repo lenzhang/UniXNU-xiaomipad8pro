@@ -65,6 +65,8 @@ def kernel_key(repo, commit, site=None):
 
 
 def collection_key(src, commit, record, site):
+    """The collection's key: every kext input (the feature-gate manifests included: they are checked against the linked KC),
+    the kernel's digest and the site's collection inputs."""
     paths = [p.rstrip('/') for p in KEXT_INPUTS]
     return digest_of(*tree_ids(src, commit, paths), record['sha256'], *collection_inputs(site))[:24]
 

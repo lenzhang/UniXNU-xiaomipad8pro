@@ -89,10 +89,16 @@ def reached(kext, script):
     return whole | seen, set(re.findall(r'out/native-kexts/(\w+)', script.read_text()))
 
 
+# The KC gate's feature manifests are read when the collection is linked and checked (builds.py collection_key),
+# never by a kext builder: editing one must not invalidate the compile key of every kext.
+NOT_KEXT_INPUTS = frozenset(('tooling/kc/step36p6-fileset-features.json',))
+
+
 def shared():
-    """tooling/k27 and tooling/kc without the tests, the other builders and the other descriptors."""
+    """tooling/k27 and tooling/kc without the tests, the other builders, the other descriptors and the KC feature manifests."""
     names = git(ROOT, 'ls-files', '-z', '--', 'tooling/k27', 'tooling/kc', strip=False).split('\0')
-    return {n for n in names if n and not re.search(r'/(test[-_]|build-native-(?!kext\.py)|check-native|tests?/|kext/)|\.md$', n)}
+    return {n for n in names if n and n not in NOT_KEXT_INPUTS
+            and not re.search(r'/(test[-_]|build-native-(?!kext\.py)|check-native|tests?/|kext/)|\.md$', n)}
 
 
 def listing(folder):

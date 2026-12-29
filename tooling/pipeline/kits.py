@@ -89,6 +89,13 @@ def unit_options(tree, installed):
     return options, did, built
 
 
+def recognizeme_options(common):
+    """[--recognizeme-dir, DIR] when the site's [kit] names a local RecognizeMe-piano build whose path exists; nothing
+    otherwise, so a site without the add-on stages exactly what it staged before."""
+    directory = common.get('recognizeme_dir')
+    return ['--recognizeme-dir', directory] if directory and Path(directory).exists() else []
+
+
 def seal(kit, manifest):
     write_json(kit / 'manifest.json', manifest)
     files = sorted(p for p in kit.rglob('*') if p.is_file() and not p.is_symlink() and p != kit / 'SHA256SUMS'
@@ -111,7 +118,7 @@ def make_kit(site, ready, pad, logs):
     say(f"{pad}: over {installed.parents[2].name if installed.is_relative_to(site.ready) else installed.name}: "
         + ', '.join(f"{len(v)} {k}" for k, v in units.items()))
     run_logged(['python3', '-B', 'tooling/release/stage-step36p16.py', '--step', STEP, '--installed-kit', installed,
-                '--fastrpc-stage', common['fastrpc_stage'], '--userland-tip', head, *options,
+                '--fastrpc-stage', common['fastrpc_stage'], '--userland-tip', head, *recognizeme_options(common), *options,
                 common['base_kit'], bundle, bundle / 'piano-direct-metal', kit], logs / 'stage.log', tree, env, f'{pad} userland')
     run_logged(['python3', '-B', 'tooling/release/check-kit-trunk-userland.py', kit, '--tip', head, '--repo', tree, '--source-head', head,
                 '--strict'], logs / 'userland-check.log', tree, env, f'{pad} userland check')
