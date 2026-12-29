@@ -335,28 +335,6 @@ class Files(unittest.TestCase):
                 patch.object(tools, 'empty_volume', empty), patch.object(tools.grow, 'grow_container'):
             layout = sd.assemble(os_path, self.target, size, build.UUID, 'unused')
         self.assertEqual(build.boot_properties(layout)['boot-uuid'], build.UUID['Data'])
-
-    def test_daily_boot_arguments_and_fit(self):
-        args = boot.arguments(inst.Window('macos_data', 0, 33816576, 90472434))
-        names = {boot_args.name_of(w) for w in args}
-        for absent in ('-v', 'piano-reset-after', 'piano-reset-to', 'union-hide-lower', 'droidvm-utc',
-                       'vm_compression_limit', 'native-ufs-root-part'):
-            self.assertNotIn(absent, names)
-        for present in ('-apfs_shared_datavolume', 'offline-apfs-load=1', 'owner-staged-apps=1', 'acm_fastsim=1',
-                        'piano-cpuidle=1', 'piano-cpuidle-pd=0', 'native-ufs-pool-only=1', 'data-persist=2',
-                        'data-store-part=macos_data', 'data-store-lba=90472434', 'sheng-smp=1', 'smp=1'):
-            self.assertIn(present, args)
-        version = 'piano-version=1.0.0-rc-deadbeef'
-        userland = 'piano-userland=' + 'a' * 64
-        line, tail = boot_args.fit([version, userland, *args], 'macos')
-        line_text = ' '.join(line)
-        tail_text = ' '.join(tail)
-        self.assertLessEqual(len(line_text.encode()), 999)
-        self.assertLess(len(line_text.encode()) + 1 + len(tail_text.encode()), 4095)
-        self.assertIn(version, line)
-        self.assertIn(userland, line)
-        self.assertNotIn(version, tail)
-        self.assertNotIn(userland, tail)
         self.assertEqual([v['role'] for v in layout['main']['volumes']], [tools.ROLES[r] for r in 'SDBV'])
         with self.target.open('rb') as src:
             for offset, data in sd.gpt(size):
@@ -416,11 +394,16 @@ class Files(unittest.TestCase):
     def test_daily_boot_arguments_and_fit(self):
         args = boot.arguments(inst.Window('macos_data', 0, 33816576, 90472434))
         names = {boot_args.name_of(w) for w in args}
-        for absent in ('-v', 'piano-reset-after', 'piano-reset-to', 'union-hide-lower', 'droidvm-utc',
-                       'vm_compression_limit', 'native-ufs-root-part'):
+        for absent in ('-v', '-apfs_shared_datavolume', 'piano-reset-after', 'piano-reset-to',
+                       'union-hide-lower', 'droidvm-utc', 'sheng-gpu-addon'):
             self.assertNotIn(absent, names)
-        for present in ('-apfs_shared_datavolume', 'offline-apfs-load=1', 'owner-staged-apps=1', 'acm_fastsim=1',
-                        'piano-cpuidle=1', 'piano-cpuidle-pd=0', 'native-ufs-pool-only=1', 'data-persist=2',
+        self.assertNotIn('piano-cpuidle=1', args)
+        for present in ('validation_disables=0x800', 'amfi_unrestrict_task_for_pid=1',
+                        'panic_on_crash_disabled=1', 'acm_fastsim=1', 'cs-native4k-skip=1',
+                        'piano-boot-guard=180', 'piano-cpuidle=0', 'piano-cpuidle-period=0',
+                        'piano-rtc=1', 'piano-gpu-daily=1', 'piano-gpu-dcvs-max=1100',
+                        'piano-sleep=1', 'piano-sleep-state=3', 'piano-cdsp=1', 'piano-fastrpc=1',
+                        'native-ufs-pool-only=1', 'data-persist=2',
                         'data-store-part=macos_data', 'data-store-lba=90472434', 'sheng-smp=1', 'smp=1'):
             self.assertIn(present, args)
         version = 'piano-version=1.0.0-rc-deadbeef'
@@ -432,6 +415,8 @@ class Files(unittest.TestCase):
         self.assertLess(len(line_text.encode()) + 1 + len(tail_text.encode()), 4095)
         self.assertIn(version, line)
         self.assertIn(userland, line)
+        self.assertIn('validation_disables=0x800', line)
+        self.assertIn('amfi_unrestrict_task_for_pid=1', line)
         self.assertNotIn(version, tail)
         self.assertNotIn(userland, tail)
 

@@ -48,7 +48,7 @@ class System:
         args = [WEBKIT_EXEC_ENV if word == OLD_WEBKIT_EXEC_ENV else word
                 for word in text.split() if boot_args.name_of(word) not in OF_A_VERSION]
         names = {boot_args.name_of(word) for word in args}
-        for key, value in (('piano-cpuidle', '1'), ('piano-cpuidle-pd', '0')):
+        for key, value in (('piano-cpuidle', '0'), ('piano-cpuidle-pd', '0')):
             if key not in names:
                 args.append(f'{key}={value}')
         return args

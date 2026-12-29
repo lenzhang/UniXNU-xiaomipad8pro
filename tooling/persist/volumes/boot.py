@@ -35,11 +35,29 @@ def bind(adt, record):
 
 
 def arguments(window):
-    # Same persistent defaults as build-esp.py. No verbose console, reset, lab replacement or SystemOS union on this entry.
-    dropped = ('-v', 'piano-reset-after', 'piano-reset-to', 'data-persist', 'droidvm-utc', 'vm_compression_limit',
-               'native-ufs-root-part', 'union-hide-lower')
-    args = [word for word in common.ram_images().K27_ARGS if boot_args.name_of(word) not in dropped]
-    args += ['native-ufs-pool-only=1', 'data-persist=2', 'amfi_unrestrict_task_for_pid=1', 'data-store-part=' + window.partition]
+    # Governed daily installed profile (m2-sleep-args.py + K27_ARGS 3-process WebKit exec-env + acm_fastsim).
+    # No verbose framebuffer console, timed reset, RAM GpuAddon or legacy SystemOS union on the installed entry.
+    dropped = {
+        '-v', '-apfs_shared_datavolume', 'piano-reset-after', 'piano-reset-to',
+        'data-persist', 'data-store-part', 'data-store-lba', 'native-ufs-pool-only',
+        'native-ufs-shared-part', 'droidvm-utc', 'droidvm-tz', 'vm_compression_limit',
+        'native-ufs-root-part', 'union-hide-lower', 'sheng-gpu-addon',
+        'piano-boot-args', 'sheng-smp', 'smp', 'exec-env', 'acm_fastsim',
+        'validation_disables', 'amfi_unrestrict_task_for_pid',
+        'piano-cpuidle', 'piano-cpuidle-period',
+    }
+    m2 = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'k273/m2-sleep-args.py'))
+    m2_words = m2['build']()[0].split()
+    exec_env = next(w for w in common.ram_images().K27_ARGS if boot_args.name_of(w) == 'exec-env')
+    args = ['validation_disables=0x800', 'amfi_unrestrict_task_for_pid=1']
+    for word in m2_words:
+        name = boot_args.name_of(word)
+        if name == 'exec-env':
+            args.append(exec_env)
+        elif name not in dropped:
+            args.append(word)
+    args += ['acm_fastsim=1', 'piano-cpuidle=0', 'piano-cpuidle-period=0',
+             'native-ufs-pool-only=1', 'data-persist=2', 'data-store-part=' + window.partition]
     if window.bound_lba:
         args.append(f'data-store-lba={window.bound_lba}')
     return args + list(boot_args.SMP_ARGS)
