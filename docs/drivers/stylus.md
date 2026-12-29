@@ -35,7 +35,7 @@ Three findings set the limits of the analysis:
    an M80p BLE Report Map. Pressure, tilt, hover and side-button ownership must
    be established from source or attended captures; they cannot be assigned to
    BLE merely because the pen pairs. [PianoBluetooth.cpp:publishRadio, pump][b-driver];
-   [HciH4.h:LeReadyAssist][b-h4]; [Linux THP transport][k-thp-core].
+   [HciH4.h][b-h4]; [Linux THP transport][k-thp-core].
 3. **Magnetic charging has a concrete Linux reference.** The board describes
    Southchip SC96231, its Hall inputs and a charger-managed 6.5 V boost supply.
    Linux also reads pen battery state and a Bluetooth address over this charging
@@ -265,31 +265,26 @@ contract. They are separate from the pen-charging boost supply.
 `H4Decoder` frames controller events and ACL packets. `pump` carries the
 bidirectional byte stream and handles backpressure; Apple's host stack owns
 L2CAP, ATT/GATT, SMP pairing, key persistence and HOGP interpretation on the
-selected path. The small `LeReadyAssist::onHostAcl` inspection of ATT/SMP
-opcodes is a progress detector, not an ATT client or a security implementation.
+selected path. The driver does not look into ATT or SMP.
 There is no M80p GATT parser or pen-specific `IOHIDDevice` in PianoBluetooth.
-[HciH4.h:H4Decoder, LeReadyAssist::onHostAcl][b-h4];
+[HciH4.h:H4Decoder][b-h4];
 [PianoBluetooth.cpp:pump][b-driver]; [Bluetooth architecture/status](bluetooth.md).
 
 ### Event masks are a prerequisite, not pairing evidence
 
-`H4LeMaskPatcher` recognizes LE Set Event Mask (`0x2001`) across split writes
-and ORs in bit 6, Data Length Change, and bit 11, PHY Update Complete, when
-Connection Complete is enabled. At level 5 `piano-bt-lemask` defaults to 1;
-the documented runtime mask `0x101f` becomes `0x185f`. Linux enables the same
-events when controller features support them. [HciH4.h:H4LeMaskPatcher][b-h4];
-[PianoBluetooth.cpp:start][b-driver];
+`StockH4` rewrites every LE Set Event Mask (`0x2001`) that enables Connection
+Complete: bit 6, Data Length Change, and bit 11, PHY Update Complete, for what
+the controller's features support. The documented mask `0x101f` becomes
+`0x185f`. Linux enables the same events. [HciH4.h:leEventMask][b-h4];
+[PianoBluetooth.cpp:pump][b-driver];
 [hci_sync.c:hci_le_set_event_mask_sync][k-bt-mask].
 
-The optional `piano-bt-lerdy` assist defaults to 0. After successful connection
-and remote-feature observation, it can supply synthetic no-change length/PHY
-events at 750/1500/2250 ms if the relevant real event and host ATT/SMP start are
-absent. Real events cancel their corresponding assistance; observed host start
-ends it for that link. Captures must distinguish injected events from controller
-events. `hostStarted` means an observed ATT client request or SMP Pairing
-Request, not successful encryption, bonding or HOGP initialization.
-[HciH4.h:LeReadyAssist::onEvent, onHostAcl, due][b-h4];
-[PianoBluetooth.cpp:start, pump][b-driver].
+For a peer that starts neither procedure, the driver adds the two events
+directly after the link's remote features, with the values such a link has
+(27 octets, 328 us, LE 1M), unless the controller reported them. Captures must
+distinguish added events (`piano-bt-h4-le-ready-synth`) from the controller's
+(`-le-length-changes`, `-le-phy-updates`). Neither shows successful encryption,
+bonding or HOGP initialization. [Bluetooth 8.5](bluetooth.md).
 
 `linkEvent` counts connection-complete events, length/PHY changes and disconnects
 and logs status/handle/reason. A connection-event count alone does not prove a
@@ -515,10 +510,10 @@ subject to the gates in the next section.
 | Finger palm rejection and cancellation | ours-OK | `palmPoint`, `palmZone`, `trackerUpdate`, native `cancelAll`. [Tracker][t-track], [native router][t-native]. | Confirm unchanged finger behavior with pen absent. |
 | Pen-aware palm policy and touch/pen handoff | ours-missing | Native router inputs contain fingers and palm flags, no pen range state. [Native router][t-native]. | Balanced cancellation, one pointer owner and safe re-entry after hover/loss. |
 | WCN7860 UART/H4 transport to macOS host | ours-OK | `PianoBluetooth.cpp:publishRadio, pump`; `H4Decoder`; daily preflight. [Driver][b-driver], [H4][b-h4], [status](bluetooth.md#daily-status-2026-11-27). | Goal 11 actual HID pairing/input/reconnect remains prerequisite. |
-| LE event-mask correction and connection observation | ours-OK | `H4LeMaskPatcher`, `linkEvent`; Linux `hci_le_set_event_mask_sync`. [H4][b-h4], [driver][b-driver], [Linux][k-bt-mask]. | Status-aware timeline through real/assisted events and ATT/SMP start. |
+| LE event-mask correction and connection observation | ours-OK | `leEventMask`, `StockH4`, `linkEvent`; Linux `hci_le_set_event_mask_sync`. [H4][b-h4], [driver][b-driver], [Linux][k-bt-mask]. | Status-aware timeline through real/added events and ATT/SMP start. |
 | M80p GATT services, Report Map and report subscriptions | unknown | H4 transport has no pen GATT inventory; HOGP describes only the candidate profile. [H4][b-h4], [HOGP][hogp]. | Discover the actual services after the pairing gate; record field layout and successful notifications. |
 | Pressure and side-button transport ownership | unknown | Neither `MatrixPoint` nor existing HID reports contains a real pen force/button source. [Matrix][t-matrix], [screen][t-screen]. | Establish SPI/BLE/vendor origin for each field; do not synthesize force from matrix delta. |
-| M80p encryption, bonding and persistent reconnect | unknown | Host route exists; owner HID checks pending; assist only detects protocol start. [BT status](bluetooth.md), [LeReadyAssist][b-h4]. | Successful security, input and reconnect, then a separate persistence check without publishing keys. |
+| M80p encryption, bonding and persistent reconnect | unknown | Host route exists; owner HID checks pending. [BT status](bluetooth.md). | Successful security, input and reconnect, then a separate persistence check without publishing keys. |
 | Stylus HID descriptor/report and cross-stream state owner | ours-missing | Touch Screen/Finger is the panel's current output. [Screen][t-screen]. | Digitizer/Pen + Stylus fields and coherent timestamps with no duplicate cursor. |
 | 27.3 tablet/AppKit and Pencil-specific behavior | unknown | Current source documents finger publication; Apple defines tablet APIs and Pencil change-mode separately. [Driver][t-driver], [tablet API][apple-tablets], [Pencil API][apple-pencil]. | Observe range, tip, real pressure, tilt and supported buttons in an AppKit event probe and drawing app. |
 | Magnetic transmitter and Hall wiring in reference | ours, host-tested | `PenCharger/PianoPenCharger.cpp`, `PenChargerSession.h`, `PenBoard.h`. [DTS][k-dock-dt], [binding][k-dock-binding]. | First seat on a tablet: pins, chip handshake, firmware version. |
