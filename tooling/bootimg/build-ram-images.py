@@ -110,7 +110,7 @@ K27_ARGS = ['-v', 'debug=0x14e', 'kt_fixed_zones=120', '-no_slto_panic', 'tlto_u
             'mac-amfi-launch-permissive=1', 'union-hide-lower=1', 'malloc-ranges-off=1', 'arm64_maxoffset=0x7FFFFE000000',
             # 0042: userspace sees 24 MHz over the architected counter (19.2 MHz on SM8750 as in the VM).
             'droidvm-timebase-hz=24000000',
-            'exec-env=com.apple.WebKit.WebContent:GIGACAGE_ENABLED=no',
+            'exec-env=com.apple.WebKit.WebContent:GIGACAGE_ENABLED=no;com.apple.WebKit.WebContent.EnhancedSecurity:GIGACAGE_ENABLED=no;com.apple.WebKit.WebContent.CaptivePortal:GIGACAGE_ENABLED=no',
             # No vm_compression_limit since the on-demand memory line (IMPL-WP8): k27 0137 sizes the compressor pool from the memory
             # the kernel manages when the argument is absent, so one line serves every capacity. A PIANO_EXTRA_ARGS token still pins it.
             'rootauth=0',

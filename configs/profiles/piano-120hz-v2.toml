@@ -19,7 +19,7 @@ args = [
   "malloc-ranges-off=1" ,
   "arm64_maxoffset=0x7FFFFE000000" ,
   "droidvm-timebase-hz=24000000" ,
-  "exec-env=com.apple.WebKit.WebContent:GIGACAGE_ENABLED=no" ,
+  "exec-env=com.apple.WebKit.WebContent:GIGACAGE_ENABLED=no;com.apple.WebKit.WebContent.EnhancedSecurity:GIGACAGE_ENABLED=no;com.apple.WebKit.WebContent.CaptivePortal:GIGACAGE_ENABLED=no" ,
   "rootauth=0" ,
   "vm_compression_limit=1572864" ,
   "vm_compressor=2" ,

@@ -229,7 +229,8 @@ class Transactions(Case):
             text = (esp / tablet.MENU).read_text()
             entry = menu_config.parse(text)['macos']
             words, tail = entry['args'].split(), 'piano-sleep=1 native-late=1'
-            words = [w for w in words if w.split('=')[0] not in ('piano-version', 'piano-userland', 'piano-boot-args')]
+            words = [w for w in words if w.split('=')[0] not in ('piano-version', 'piano-userland', 'piano-boot-args', 'exec-env')]
+            words.append('exec-env=com.apple.WebKit.WebContent:GIGACAGE_ENABLED=no')
             (esp / 'EFI/UniXNU/Payloads/k273').mkdir()
             old, new = esp / menu_config.macos_folder(text), esp / 'EFI/UniXNU/Payloads/k273'
             for name in ('kernel.macho', 'kernel.macho.adt', 'scratch-data.img'):
@@ -254,7 +255,10 @@ class Transactions(Case):
             self.assertTrue(folder.startswith('EFI/UniXNU/Payloads/v-0.3.0-'))
             self.assertNotIn('macos-27.3', menu_config.parse(esp[tablet.MENU].decode()))
             line, _ = boot_args.merged(entry['args'], esp[folder + '/kernel.macho.adt'])
-            for word in ('piano-sleep=1', 'native-late=1', 'piano-version=0.3.0-'):
+            for word in ('piano-sleep=1', 'native-late=1', 'piano-version=0.3.0-',
+                         'exec-env=com.apple.WebKit.WebContent:GIGACAGE_ENABLED=no;'
+                         'com.apple.WebKit.WebContent.EnhancedSecurity:GIGACAGE_ENABLED=no;'
+                         'com.apple.WebKit.WebContent.CaptivePortal:GIGACAGE_ENABLED=no'):
                 self.assertIn(word, line)
             self.assertEqual(line.split().count('piano-sleep=1'), 1)
             self.assertEqual(esp[folder + '/scratch-data.img'], b'the seed of its store')

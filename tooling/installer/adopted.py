@@ -20,6 +20,10 @@ import trust_gate  # noqa: E402
 
 MODULES = 40    # the kernel loads no more trust caches than this
 OF_A_VERSION = ('piano-version', 'piano-userland', boot_args.PROP)    # arguments the new version sets
+OLD_WEBKIT_EXEC_ENV = 'exec-env=com.apple.WebKit.WebContent:GIGACAGE_ENABLED=no'
+WEBKIT_EXEC_ENV = ('exec-env=com.apple.WebKit.WebContent:GIGACAGE_ENABLED=no;'
+                   'com.apple.WebKit.WebContent.EnhancedSecurity:GIGACAGE_ENABLED=no;'
+                   'com.apple.WebKit.WebContent.CaptivePortal:GIGACAGE_ENABLED=no')
 
 
 @dataclass
@@ -41,7 +45,8 @@ class System:
         text, status = boot_args.merged(self.line, self.adt)
         if status not in ('appended', 'none'):
             raise ValueError(f'the installed device tree has no arguments for the boot menu\'s entry ({status})')
-        return [word for word in text.split() if boot_args.name_of(word) not in OF_A_VERSION]
+        return [WEBKIT_EXEC_ENV if word == OLD_WEBKIT_EXEC_ENV else word
+                for word in text.split() if boot_args.name_of(word) not in OF_A_VERSION]
 
     @property
     def added(self):
