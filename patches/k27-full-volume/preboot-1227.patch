@@ -77,11 +77,11 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	native_owner_cache_stage = 5;
 +	if (native_owner_preboot) {
 +		const char *cache = "DYLD_SHARED_CACHE_DIR=/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld";
-+		user64_addr_t vector[2] = {scratch + 0x400, USER_ADDR_NULL};
++		user64_addr_t vector[2] = {scratch + 0xc00, USER_ADDR_NULL};
 +		vfs_setmntsystem(cache_mount);
 +		if ((error = copyout(cache, vector[0], strlen(cache) + 1)) != 0 ||
-+		    (error = copyout(vector, scratch + 0x500, sizeof(vector))) != 0) goto done;
-+		*envp = scratch + 0x500;
++		    (error = copyout(vector, scratch + 0xd00, sizeof(vector))) != 0) goto done;
++		*envp = scratch + 0xd00;
 +	} else {
  #if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
  	if ((error = copyout(environment, environment_vector[0], strlen(environment) + 1)) != 0 ||
