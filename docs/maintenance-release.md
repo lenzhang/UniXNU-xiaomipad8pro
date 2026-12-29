@@ -11,8 +11,8 @@ Since `4672e98a3` on `main`, the kernel mounts the APFS group's Preboot volume b
 [DirectMetal and DirectInfer](directmetal-directinfer.md) pack tools are also on `main`. Switching packs on a running tablet
 still needs verification.
 
-Fresh installs use `lp-sip0 = 3` (`csr_config = 0x803`) so `sysextd` accepts the [ad-hoc PianoCamera extension](drivers/camera.md#zero-team-id-ad-hoc-extension-2026-12-28)
-without a Team ID or manual SIP change. This enables `CSR_ALLOW_UNTRUSTED_KEXTS` system-wide, relaxing the signature
+Fresh 27.3.1 (`26C91`) installs use `lp-sip0 = 0x13` (`csr_config = 0x813`, with `internal-use-only-unit = 1` and `amfi_unrestrict_task_for_pid=1`) so `launchd` keeps `DYLD_SHARED_CACHE_DIR` on the unpacked `Preboot` volume and `sysextd` accepts the [ad-hoc PianoCamera extension](drivers/camera.md#zero-team-id-ad-hoc-extension-2026-12-28)
+without a Team ID or manual SIP change. This enables `CSR_ALLOW_UNTRUSTED_KEXTS` and `CSR_ALLOW_APPLE_INTERNAL` system-wide, relaxing the signature
 requirement for other system extensions too. The [December 20 FairPlay playback failure](results-20261220.md)
 predates this change. No additional breakage has been verified.
 
@@ -21,7 +21,7 @@ predates this change. No additional breakage has been verified.
 | File | Contents |
 | --- | --- |
 | `piano-prebuilt-kernel.tar.zst` | `kernel/K.macho` and its build record |
-| `piano-prebuilt-kexts.tar.zst` | `native-kexts/NAME/`: the objects of the 32 drivers and their link order, `objects.json` |
+| `piano-prebuilt-kexts.tar.zst` | `native-kexts/NAME/`: the objects of the 33 drivers and their link order, `objects.json` |
 | `piano-prebuilt-userland.tar.zst` | `userland/`: the Metal driver bundle, `userland-update.tar` and `apply-update.sh` |
 | `piano-prebuilt-setup.tar.zst` | `setup/`: `selector.bin`, the UEFI's recipe, `kernel.adt` without any tablet's values, `userland-update.tar`, `apply-update.sh` |
 | `prebuilt-manifest.json`, `PREBUILT-SHA256SUMS` | the version, the commit and the digests of all of these files |
