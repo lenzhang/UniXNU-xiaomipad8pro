@@ -92,7 +92,8 @@ void formats()
   piano_video_enc_10bit = 1;
   for (const bool ten : {false, true})
     for (const uint32_t layout : layouts) {
-      const bool offered = ten ? enc::isP010(layout) : layout == enc::k420v || layout == enc::k420f || layout == enc::kf420 || layout == enc::kBgra;
+      const bool offered = enc::isP010(layout) || layout == enc::k420v || layout == enc::k420f ||
+                           (!ten && (layout == enc::kf420 || layout == enc::kBgra));
       const bool known = enc::isP010(layout) || layout == enc::k420v || layout == enc::k420f || layout == enc::kf420 || layout == enc::kBgra;
       const EncoderSurfaceFixture pixels(geometry.width, geometry.height, known ? layout : enc::k420v, 64);
       Shown shown(pixels);
@@ -119,17 +120,17 @@ void formats()
     }
   iris.probeSets = nullptr;
   piano_video_enc_10bit = 0;
-  assert(accepted == 6 && refused == 10);
+  assert(accepted == 10 && refused == 6);
   printf("airplay formats PASS: %u encoded, %u refused\n", accepted, refused);
 }
 
-// A buffer the sender kept from before a change: from the 8-bit pool after Main10, of the last picture size, and one
+// A buffer the sender kept from before a change: from the packed pool after Main10, of the last picture size, and one
 // whose layout moves between its lookup and its lock.
 void staleExport()
 {
   iris.args = HevcEnabled;
   piano_video_enc_10bit = 1;
-  const EncoderSurfaceFixture eight(geometry.width, geometry.height, enc::k420v, 128), ten(geometry.width, geometry.height, enc::kX420, 256),
+  const EncoderSurfaceFixture packed(geometry.width, geometry.height, enc::kBgra, 128), ten(geometry.width, geometry.height, enc::kX420, 256),
     small(1280, 720, enc::kX420, 256);
   Harness h;
   h.anyFragments = true;
@@ -138,7 +139,7 @@ void staleExport()
   h.expectAttributes(geometry.width, geometry.height, true);
   h.expect(cc("eset"), 0);
   const auto submits = iris.submits.load(), mapped = maps.load();
-  for (const auto *old : {&eight, &small}) {
+  for (const auto *old : {&packed, &small}) {
     Shown shown(*old);
     assert(!h.send(h.frame(), SurfaceID));
     h.expect(cc("efrm"), vtencode::Parameter);
@@ -311,6 +312,9 @@ void overlap()
   assert(!h.send(start));
   const auto attributes = h.receive();
   assert(m.read(attributes) && m.h.type == cc("Epba") && m.uuid == NextID);
+  auto ack = messageBytes(cc("Epba"), FlagGuestReply, NextID, m.h.request);
+  word(ack, cc(",err"), cc("=s32"), 0);
+  assert(!h.send(ack));
   h.expect(cc("esta"), 0);
   picture(SessionID);
 

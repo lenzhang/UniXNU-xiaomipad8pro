@@ -774,12 +774,29 @@ inline bool parseSurfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surfac
 inline bool surfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v, uint32_t width = 320, uint32_t height = 240, uint32_t format = enc::k420v) {
   return parseSurfaceResult(b,n,id,v) && surface(v,width,height,format);
 }
+// Padded encoder planes adapted from Sm8750VideoVTContract.h, BSD-2-Clause-Patent.
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // An encoder source record, from a lookup's bytes (encoderSurfaceResult) or from the surface object itself
 // (piano-video-vt-borrow=3). Validate the complete active layout before mapping pixels.
 inline bool encoderSurface(const Surface &v, uint32_t id, uint32_t width, uint32_t height, bool tenBit) {
   if (v.id != id || !mappedSurfaceBounds(v)) return false;
   const auto &y = v.plane[0];
-  if (y.width != width || y.height != height || y.nonlinear) return false;
+  if (y.nonlinear) return false;
+  if (enc::isP010(v.format) || v.format == enc::k420v || v.format == enc::k420f) {
+    // ExtendedPixelsRight/Bottom are storage, not part of the picture. Check
+    // every active byte with the source depth, even for a depth conversion.
+    const bool p010 = enc::isP010(v.format);
+    const auto &uv = v.plane[1];
+    const uint64_t maxPlaneW = uint64_t(width) + 128, maxPlaneH = (uint64_t(height) + 95) & ~31ull;
+    const bool padded = y.width != width || y.height != height;
+    return v.planes == 2 && !uv.nonlinear &&
+      y.width >= width && y.width <= maxPlaneW && y.height >= height && y.height <= maxPlaneH &&
+      (!padded || !((y.width | y.height) & 1)) &&
+      uv.width == (y.width + 1) / 2 && uv.height == (y.height + 1) / 2 &&
+      (!p010 || !((y.offset | y.stride | uv.offset | uv.stride) & 1)) &&
+      enc::biPlanarInputFits({y.offset, y.stride}, {uv.offset, uv.stride}, width, height, p010 ? 2 : 1, v.size);
+  }
+  if (y.width != width || y.height != height) return false;
   if (!tenBit && v.format == enc::kBgra)
     return v.planes <= 1 && enc::bgraInputFits({y.offset, y.stride}, width, height, v.size);
 
@@ -794,13 +811,7 @@ inline bool encoderSurface(const Surface &v, uint32_t id, uint32_t width, uint32
     }
     return enc::planarInputFits(planes, width, height, v.size);
   }
-  if (tenBit ? !enc::isP010(v.format) || !enc::valid420Dimensions(width, height)
-             : v.format != enc::k420v && v.format != enc::k420f) return false;
-  const auto &uv = v.plane[1];
-  return v.planes == 2 && !uv.nonlinear &&
-    uv.width == enc::chromaSamples(width) && uv.height == enc::chromaSamples(height) &&
-    (!tenBit || !((y.offset | y.stride | uv.offset | uv.stride) & 1)) &&
-    enc::biPlanarInputFits({y.offset, y.stride}, {uv.offset, uv.stride}, width, height, tenBit ? 2 : 1, v.size);
+  return false;
 }
 inline bool encoderSurfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v,
                                  uint32_t width, uint32_t height, bool tenBit) {

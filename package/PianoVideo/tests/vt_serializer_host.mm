@@ -50,14 +50,14 @@ static void encoderPixelBufferPool()
     }
     const bool tenBit = expected == pianovideo::enc::kX420;
     if (tenBit || expected == pianovideo::enc::k420v) {
-      pianovideo::enc::Geometry g;
-      assert(g.configure(320, 240, tenBit ? pianovideo::enc::CodecEncodeHevc : pianovideo::enc::CodecEncodeAvc,
-                         pianovideo::enc::RcVbrCfr, tenBit));
+      const auto yPitch = CVPixelBufferGetBytesPerRowOfPlane(pixel, 0);
+      const auto uvPitch = CVPixelBufferGetBytesPerRowOfPlane(pixel, 1);
+      const size_t bytes = tenBit ? 640 : 320;
+      assert(yPitch >= bytes && uvPitch >= bytes && !((yPitch | uvPitch) & 15));
       assert(CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess);
       const auto y = uintptr_t(CVPixelBufferGetBaseAddressOfPlane(pixel, 0));
       const auto uv = uintptr_t(CVPixelBufferGetBaseAddressOfPlane(pixel, 1));
-      assert(y && !(y & 4095) && uv - y == g.uvOffset);
-      assert(CVPixelBufferGetBytesPerRowOfPlane(pixel, 0) == g.stride && CVPixelBufferGetBytesPerRowOfPlane(pixel, 1) == g.stride);
+      assert(y && uv && (uv >= y + 239 * yPitch + bytes || y >= uv + 119 * uvPitch + bytes));
       assert(CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess);
     }
     CFRelease(pixel);
@@ -90,7 +90,7 @@ static void encoderPixelBufferPool()
   checkPool(static_cast<CFDictionaryRef>(main10Attrs), pianovideo::enc::kX420);
   CFRelease(main10Attrs);
   CFRelease(main10Data);
-  std::puts("VT Epba CoreVideo pool PASS: VPU geometry for 420v and x420, resolved 420f, f420 and BGRA IOSurfaces");
+  std::puts("VT Epba CoreVideo pool PASS: linear rows for 420v and x420, resolved 420f, f420 and BGRA IOSurfaces");
 }
 
 static void checkEncodeFormat(uint32_t codec, CFStringRef configKey, const uint8_t *config, uint32_t configBytes,

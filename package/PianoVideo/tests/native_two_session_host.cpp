@@ -190,6 +190,10 @@ struct DualPeer {
     CHECK(hfi::write(mem, hfi::kCmdq, tx, bytes, [] {}) == 0);
     uint32_t data[hfi::kBufferWords], size = 0;
     CHECK(hfi::read(mem, hfi::kCmdq, data, sizeof data, &size, [] {}) == 0);
+    if (data[7] == 2 && data[9] == 0x0300000a) {
+      CHECK(!data[1] && size == 104 && !data[16] && data[18] == 0x0300000b && data[25] == 0xb);
+      return 0;
+    }
     CHECK(size == bytes && data[7] == 1 && data[0] == bytes);
     const uint32_t *p = data + 8;
     const uint32_t type = p[1], flags = p[2], port = p[4], payload = p[3];

@@ -1399,7 +1399,7 @@ void publicationAndProperties() {
   auto broken = bitrateValue;
   broken[broken.size() - 7] = 0xff; // Malformed offset-table location.
   expectStatus(e, copyOrSet(cc("eset"), 9, "AverageBitRate", broken), kParameter);
-  expectStatus(e, multi(10, "ExpectedFrameRate", 61), kParameter);
+  expectStatus(e, multi(10, "ExpectedFrameRate", 121), kParameter);
   expectStatus(e, multi(11, "MultiPassStorage", 30), kUnsupported);
   expectStatus(e, multi(12, "AverageBitRate", 30), kParameter);
   expectStatus(e, multi(13, "AllowFrameReordering", 1), kReadOnly);
@@ -1423,7 +1423,7 @@ void publicationAndProperties() {
   assert(supported.string(supported.key(rate, "PropertyType").value()) == "Number");
   assert(supported.string(supported.key(rate, "ReadWriteStatus").value()) == "ReadWrite");
   assert(supported.integer(supported.key(rate, "SupportedValueMinimum").value()) == 1);
-  assert(supported.integer(supported.key(rate, "SupportedValueMaximum").value()) == 60);
+  assert(supported.integer(supported.key(rate, "SupportedValueMaximum").value()) == 120);
   const auto reorder = supported.key(supported.top, "AllowFrameReordering").value();
   assert(supported.string(supported.key(reorder, "ReadWriteStatus").value()) == "ReadOnly");
   assert(!supported.key(supported.top, "MultiPassStorage") && !supported.key(supported.top, "RealTime"));
@@ -1908,7 +1908,7 @@ void convertedInputContract() {
     for (size_t row = 0; row < (p ? height / 2 : height); ++row)
       for (size_t x = 0; x < width; ++x) nv12[full[p].offset + row * full[p].stride + x] = uint8_t(x + row);
   input = {nv12.data(), nv12.size(), enc::k420f, g.width, g.height, full, 2};
-  assert(!enc::validEncoderInput(input, true));
+  assert(enc::validEncoderInput(input, true));   // NV12 can be widened into P010
   assert(enc::copyEncoderInput(input, dst, g.rawBytes, g, false));
   for (size_t row = 0; row < height; ++row)
     for (size_t x = 0; x < width; ++x)
@@ -2045,7 +2045,7 @@ void iosurfaceGeometryContract() {
     v = sound;
     v.plane[1].offset = v.plane[0].offset;
     refuses(v);   // the planes overlap
-    refuses(sound, true);   // an 8-bit record on a 10-bit session
+    refuses(sound, true);   // planar f420 on a bi-planar Main10 session
   }
   std::printf("VT IOSurface geometry PASS: %u staged records, %u rejected records\n", accepted, rejected);
 }

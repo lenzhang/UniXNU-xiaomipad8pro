@@ -138,6 +138,9 @@ struct EncoderSurfaceFixture {
       for (size_t row = 0; row < rows(p); ++row) {
         for (size_t x = 0; x < activeBytes; ++x) {
           uint8_t expected = uint8_t(17 * p + 11 * row + 3 * x);
+          if (planeCount == 2 && pianovideo::enc::isP010(format) != g.tenBit)
+            expected = g.tenBit ? (x % 2 ? uint8_t(17 * p + 11 * row + 3 * (x / 2)) : 0)
+                                : uint8_t(17 * p + 11 * row + 3 * (2 * x + 1));
           if (planeCount == 3 && p) expected = uint8_t(17 * (1 + x % 2) + 11 * row + 3 * (x / 2));
           if (format == pianovideo::enc::kBgra) {
             const auto &c = color(p ? 2 * row : row, x);
