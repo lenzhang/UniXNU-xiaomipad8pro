@@ -42,6 +42,8 @@ Each RM request has a five-second deadline covering both the transmit queue and 
 the same limit. If the RM refuses a stop, the machine may already be exiting, so the driver still waits for its exit notification.
 After a timeout the driver returns an error and sends no further requests for that machine. Any region whose return was unconfirmed
 stays wired, including a lend or share that timed out before the RM supplied a handle.
+If a vCPU is still inside the hypervisor five seconds after the driver wakes it, close returns a timeout and the last vCPU to leave
+performs local cleanup. The client stays alive until then.
 
 ## Sleep and idle
 

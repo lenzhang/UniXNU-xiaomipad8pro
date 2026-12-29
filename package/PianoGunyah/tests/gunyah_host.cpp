@@ -121,6 +121,7 @@ struct FakeRm {
   uint32_t failed = 0;
   bool idle = false, guestExits = false, reject = false;
   uint32_t skipReply = 0, skipNotice = 0, stallTx = 0;
+  std::atomic<bool> stallCpu{false}, cpuWaiting{false};
   std::function<void(std::vector<uint8_t> &)> secondResources;
   std::vector<uint32_t> seen;
 
@@ -373,6 +374,10 @@ struct FakeRm {
       c.inside = true;
       virq = c.virq;
       step = c.step;
+    }
+    if (stallCpu) {
+      cpuWaiting = true;
+      while (stallCpu) std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
     std::this_thread::yield();
     std::lock_guard<std::recursive_mutex> held(lock);
@@ -631,6 +636,27 @@ static void timeout(uint32_t missing, bool stall = false)
   CHECK(pagesOf(Owner::shared) == (shared ? int64_t(PIANO_GUNYAH_SHARED >> page_shift) : 0));
   uint32_t id = 0;
   CHECK(rm.transact(kVmGetVmid, nullptr, 0, &id, sizeof id) == 0 && id == 3);
+}
+
+static void stalledVcpu()
+{
+  boot();
+  const Books books;
+  Process p;
+  CHECK(p.open() == 0 && p.begin() == 0);
+  gRm.stallCpu = true;
+  std::thread cpu([&] { CHECK(p.call(kPianoGunyahRun, {0, 0}, 4) == 0); });
+  eventually([] { return gRm.cpuWaiting.load(); });
+  CHECK(p.client->clientClose() == kIOReturnTimeout);
+  CHECK(p.client->getRetainCount() == 2 && rm.machines);
+  p.client->release();   // only the deferred cleanup keeps it alive
+  gRm.stallCpu = false;
+  cpu.join();
+  p.client = nullptr;
+  CHECK(!rm.machines && gObjects == books.objects && gHeap == books.heap && enabledLines() == books.lines);
+  CHECK(gRm.seen.back() == kVmStart && reservedBytes == 6 * MiB + PIANO_GUNYAH_SHARED);
+  CHECK(pagesOf(Owner::lent) == int64_t(6 * MiB >> page_shift) && pagesOf(Owner::shared) == int64_t(PIANO_GUNYAH_SHARED >> page_shift));
+  CHECK(keptShared->getRetainCount() == 2);
 }
 
 static void twentyCycles(bool killed)
@@ -895,6 +921,7 @@ int main(int argc, char **argv)
       {"silent-start", [] { timeout(kVmStart); }}, {"silent-stop", [] { timeout(kVmStop); }},
       {"missing-exit", [] { timeout(kNotifyVmExited); }}, {"missing-reset", [] { timeout(kNotifyVmStatus); }},
       {"silent-reclaim", [] { timeout(kMemReclaim); }}, {"stalled-tx", [] { timeout(kMemLend, true); }},
+      {"stalled-vcpu", stalledVcpu},
       {"20-kills", [] { twentyCycles(true); }}, {"allocations", brokenAllocations}, {"bounds", bounds}, {"fragmented", fragmented},
       {"malformed-resources", malformedResources}, {"sleep", sleepAndWake}, {"still-mapped", stillMapped}, {"two", twoAtOnce},
       {"guest-exits", guestLeaves}};

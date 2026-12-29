@@ -31,7 +31,7 @@ class PianoGunyahClient final : public IOUserClient {
   Machine machine;
   IOLock *lock;       // the machine's life cycle
   uint32_t running;   // vCPUs inside run()
-  bool stopping, down;
+  bool stopping, down, deferred;
 
   IOReturn create(uint64_t bytes, uint64_t sharedBytes);
   IOReturn load(uint64_t offset, IOExternalMethodArguments *args);
@@ -172,7 +172,7 @@ IOReturn PianoGunyahClient::begin(uint64_t dtbOffset, uint64_t dtbBytes, uint64_
 IOReturn PianoGunyahClient::run(uint64_t index, uint64_t value, uint64_t *out)
 {
   IOLockLock(lock);
-  if (index >= machine.vcpuCount || (running & 1u << index)) {
+  if (stopping || index >= machine.vcpuCount || (running & 1u << index)) {
     const bool over = stopping || down;
     IOLockUnlock(lock);
     out[0] = kPianoGunyahEventExit;
@@ -244,8 +244,15 @@ IOReturn PianoGunyahClient::run(uint64_t index, uint64_t value, uint64_t *out)
   IOLockLock(lock);
   if (out[0] == kPianoGunyahEventNone) out[3] = resume;
   running &= ~(1u << index);
+  const bool finish = !running && deferred;
+  if (finish) {
+    machine.takeDown(true);   // the last vCPU can now detach locally, without reclaiming any memory
+    down = true;
+    deferred = false;
+  }
   if (!running) IOLockWakeup(lock, &running, false);
   IOLockUnlock(lock);
+  if (finish) release();
   return rc;
 }
 
@@ -261,7 +268,19 @@ IOReturn PianoGunyahClient::halt()
   IOLockLock(lock);
   __atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
   for (unsigned i = 0; i < machine.vcpuCount; ++i) machine.vcpus[i].line->kick();
-  while (running) IOLockSleep(lock, &running, THREAD_UNINT);
+  const uint64_t deadline = rmDeadline();
+  while (running && !deferred && mach_absolute_time() < deadline)
+    if (IOLockSleepDeadline(lock, &running, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+  if (running) {
+    // A vCPU can still refer to the machine and its lines. Leave the last caller of run() a reference for cleanup.
+    if (!deferred) {
+      retain();
+      deferred = true;
+      IOLog("PianoGunyah: timeout draining vCPUs for VM %u\n", machine.vmid);
+    }
+    IOLockUnlock(lock);
+    return kIOReturnTimeout;
+  }
   const IOReturn rc = down ? kIOReturnSuccess : machine.takeDown();
   down = true;
   IOLockUnlock(lock);
