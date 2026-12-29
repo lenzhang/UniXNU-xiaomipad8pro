@@ -8,6 +8,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -170,6 +171,30 @@ class MenuConfigTests(unittest.TestCase):
         before_others = {e["id"]: e for e in parse_unixnu_toml(indented)["entries"] if e["id"] != "installer"}
         after_others = {e["id"]: e for e in parse_unixnu_toml(moved_indented)["entries"] if e["id"] != "installer"}
         self.assertEqual(after_others, before_others)
+
+    def test_failed_update_preserves_menu_and_removes_temp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "unixnu.toml"
+            self.assertEqual(cli_main(["generate", "--layout", "android-macos", "-o", str(cfg)]), 0)
+            original = cfg.read_bytes()
+            real_temp = tempfile.NamedTemporaryFile
+
+            def full_disk(*args, **kwargs):
+                file = real_temp(*args, **kwargs)
+                file.write("partial")
+                file.write = mock.Mock(side_effect=OSError("disk full"))
+                return file
+
+            for error, failure in (
+                ("disk full", mock.patch.object(tempfile, "NamedTemporaryFile", side_effect=full_disk)),
+                ("rename failed", mock.patch.object(Path, "replace", side_effect=OSError("rename failed"))),
+            ):
+                with self.subTest(error=error), failure:
+                    with self.assertRaisesRegex(OSError, error):
+                        cli_main(["default", str(cfg), "android"])
+                    self.assertEqual(cfg.read_bytes(), original)
+                    self.assertEqual(list(root.iterdir()), [cfg])
 
     def test_cli_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
