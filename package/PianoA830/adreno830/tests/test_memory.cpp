@@ -377,7 +377,8 @@ static unsigned chunkedBacking()
     NativeAdrenoMemory fallen;
     CHECK(fallen.allocateChunked(2*chunk,36,2*chunk,false)==kIOReturnNoMemory);
     CHECK(!std::strcmp(fallen.lastFailure().stage,"chunks") && !fallen.backed() && !fallen.chunked() && !fallen.quarantined());
-    CHECK(!fixture.created && fixture.live.empty() && fixture.metadata.empty() && fixture.released==fixture.created);
+    CHECK(fixture.completed==fixture.created && fixture.live.empty() && fixture.metadata.empty() && fixture.released==fixture.created);
+    reset();fixture.mode=Scattered;
     CHECK(fallen.allocateUser(2*chunk,36,2*chunk,false)==kIOReturnSuccess && !fallen.chunked() && fallen.spanCount()==32);
     CHECK(fallen.release()==kIOReturnSuccess && fixture.completed==1 && fixture.released==1);
     ++controls;
@@ -411,7 +412,7 @@ static unsigned chunkedBacking()
         const char *stages[]={"chunks","prepare","span-metadata","physical-spans"};
         CHECK(!std::strcmp(failure.stage,stages[fail]) && failure.status==status);
         CHECK(!memory.quarantined() && !memory.backed() && fixture.released==fixture.created);
-        CHECK(fixture.completed==(fail==0?0:fail==1?1:2) && fixture.metadata.empty());
+        CHECK(fixture.completed==(fail<2?0:2) && fixture.metadata.empty());
         fixture.allocation_hook=nullptr;
         ++controls;
     }
@@ -430,8 +431,7 @@ static unsigned chunkedBacking()
     reset();
     const uint64_t live=native_adreno_chunk_live;   /* the quarantined BO above left its chunks wired and counted */
     const uint64_t turned=native_adreno_chunk_stats[4];
-    CHECK(NativeAdrenoChunkBudgetBytes==size_t(256)<<20 && NativeAdrenoChunkMaxBoBytes==size_t(32)<<20 &&
-          NativeAdrenoChunkMaxBoBytes<NativeAdrenoChunkBudgetBytes);
+    CHECK(NativeAdrenoChunkBudgetBytes>=size_t(1)<<30);
     NativeAdrenoMemory held;
     CHECK(held.allocateChunked(2*chunk,36,2*chunk,false)==kIOReturnSuccess);
     CHECK(native_adreno_chunk_live==live+2*chunk);
@@ -440,29 +440,21 @@ static unsigned chunkedBacking()
     CHECK(again.allocateChunked(2*chunk,36,2*chunk,false)==kIOReturnSuccess && native_adreno_chunk_live==live+2*chunk);
     CHECK(again.release()==kIOReturnSuccess && native_adreno_chunk_live==live);
     controls+=2;
-    /* The per-BO ceiling: a BO above 32 MiB would ask for one contiguous allocation per 64 KiB (16,384 of them for a 1 GiB BO), so
-     * the bound turns it away before any chunk is taken and the page list takes it. */
+    /* A mixed-size BO beyond the old 32 MiB cutoff. No padding is exposed in the CPU view. */
     reset();
+    constexpr size_t largeBytes=17*NativeAdrenoBlockBytes+chunk+4096;
     NativeAdrenoMemory large;
-    CHECK(large.allocateChunked(NativeAdrenoChunkMaxBoBytes+chunk,36,NativeAdrenoChunkMaxBoBytes+chunk,false)==kIOReturnNoMemory);
-    CHECK(native_adreno_chunk_stats[4]==turned+1 && !std::strcmp(large.lastFailure().stage,"chunks") &&
-          large.lastFailure().status==kIOReturnNoMemory);
-    CHECK(!large.backed() && !large.chunked() && !large.quarantined() && !fixture.created && fixture.live.empty());
-    CHECK(large.allocateUser(NativeAdrenoChunkMaxBoBytes+chunk,36,NativeAdrenoChunkMaxBoBytes+chunk,false)==kIOReturnSuccess &&
-          !large.chunked() && native_adreno_chunk_live==live);   /* the fallback is not counted against the budget */
-    CHECK(large.release()==kIOReturnSuccess && fixture.completed==1 && fixture.released==1);
-    /* Exactly at the ceiling still chunks. */
-    NativeAdrenoMemory edge;
-    CHECK(edge.allocateChunked(NativeAdrenoChunkMaxBoBytes,36,NativeAdrenoChunkMaxBoBytes,false)==kIOReturnSuccess &&
-          edge.chunkCount()==512 && native_adreno_chunk_live==live+NativeAdrenoChunkMaxBoBytes);
-    CHECK(edge.release()==kIOReturnSuccess && native_adreno_chunk_live==live);
-    controls+=3;
+    CHECK(!large.allocateChunked(largeBytes,36,largeBytes,false));
+    CHECK(large.chunkCount()==19 && large.partsView()->getLength()==largeBytes &&
+          large.partsView()->parts.back()->getLength()==4096 && native_adreno_chunk_live==live+largeBytes);
+    CHECK(!large.release() && native_adreno_chunk_live==live && fixture.completed==19 && fixture.released==19);
+    ++controls;
     /* The system-wide budget: once the live total reaches it the next BO goes to the page list, counted as the bound turning it
      * away; the counter itself is untouched by the page list. */
     reset();
     native_adreno_chunk_live=NativeAdrenoChunkBudgetBytes;
     NativeAdrenoMemory late;
-    CHECK(late.allocateChunked(chunk,36,chunk,false)==kIOReturnNoMemory && native_adreno_chunk_stats[4]==turned+2);
+    CHECK(late.allocateChunked(chunk,36,chunk,false)==kIOReturnNoMemory && native_adreno_chunk_stats[4]==turned+1);
     CHECK(!late.backed() && !fixture.created && !std::strcmp(late.lastFailure().stage,"chunks"));
     CHECK(late.allocateUser(chunk,36,chunk,false)==kIOReturnSuccess && !late.chunked() &&
           native_adreno_chunk_live==NativeAdrenoChunkBudgetBytes);
@@ -470,13 +462,13 @@ static unsigned chunkedBacking()
     native_adreno_chunk_live=live;
     /* The bound counts live bytes, not BOs: a second BO fits while the budget has room, and the last 64 KiB is taken at equality. */
     NativeAdrenoMemory fill;
-    CHECK(fill.allocateChunked(NativeAdrenoChunkMaxBoBytes,36,NativeAdrenoChunkMaxBoBytes,false)==kIOReturnSuccess &&
-          native_adreno_chunk_live==live+NativeAdrenoChunkMaxBoBytes);
+    CHECK(fill.allocateChunked(largeBytes,36,largeBytes,false)==kIOReturnSuccess &&
+          native_adreno_chunk_live==live+largeBytes);
     CHECK(fill.allocateChunked(chunk,36,chunk,false)==kIOReturnBusy);   /* the same object cannot take a second backing */
     NativeAdrenoMemory second;
     CHECK(second.allocateChunked(chunk,36,chunk,false)==kIOReturnSuccess &&
-          native_adreno_chunk_live==live+NativeAdrenoChunkMaxBoBytes+chunk);   /* still inside the budget */
-    CHECK(second.release()==kIOReturnSuccess && native_adreno_chunk_live==live+NativeAdrenoChunkMaxBoBytes);
+          native_adreno_chunk_live==live+largeBytes+chunk);   /* still inside the budget */
+    CHECK(second.release()==kIOReturnSuccess && native_adreno_chunk_live==live+largeBytes);
     CHECK(fill.release()==kIOReturnSuccess && native_adreno_chunk_live==live);
     /* The edge of the budget: the last 64 KiB is taken at equality, the next chunk is the bound turning it away. */
     reset();
@@ -486,7 +478,7 @@ static unsigned chunkedBacking()
           native_adreno_chunk_live==NativeAdrenoChunkBudgetBytes);   /* the budget is exactly full */
     const unsigned created=fixture.created;   /* the chunk full took above is the only object so far */
     NativeAdrenoMemory noRoom;
-    CHECK(noRoom.allocateChunked(chunk,36,chunk,false)==kIOReturnNoMemory && native_adreno_chunk_stats[4]==turned+3);
+    CHECK(noRoom.allocateChunked(chunk,36,chunk,false)==kIOReturnNoMemory && native_adreno_chunk_stats[4]==turned+2);
     CHECK(!noRoom.backed() && fixture.created==created && !std::strcmp(noRoom.lastFailure().stage,"chunks"));
     CHECK(full.release()==kIOReturnSuccess && native_adreno_chunk_live==NativeAdrenoChunkBudgetBytes-chunk);
     native_adreno_chunk_live=live;
@@ -511,7 +503,7 @@ static unsigned chunkedBacking()
     std::printf("PASS: chunked 64 KiB backing: %u controls (one span per chunk and the adjacent merge, the chunks' CPU view and "
         "zero fill, physical-span maintenance, no charge, no park or purge, the counts row, unaligned chunks counted, the silent "
         "fallback to the page list, argument refusals below 64 KiB, four failure stages, the quarantine, the live-byte bound and "
-        "its two limits falling back to the charged page list, the two no-op purgeable states on a chunked BO)\n",controls);
+        "its fallback to the charged page list, the two no-op purgeable states on a chunked BO)\n",controls);
     return controls;
 }
 
@@ -578,7 +570,7 @@ static unsigned chunkedBudgetReservation()
         case 2: fixture.allocation_fail=true;   /* the first chunk could not be had */
             status=memory.allocateChunked(2*chunk,36,2*chunk,false);
             CHECK(status==kIOReturnNoMemory);break;
-        case 3: fixture.prepare_fail=true;   /* a wired chunk refused prepare; complete rolled it back */
+        case 3: fixture.prepare_fail=true;   /* failed prepare takes no complete */
             status=memory.allocateChunked(2*chunk,36,2*chunk,false);
             CHECK(status==kIOReturnIOError);break;
         default: fixture.allocation_hook=seeChunkMetadata;   /* the chunks are wired, the span array is what cannot be had */

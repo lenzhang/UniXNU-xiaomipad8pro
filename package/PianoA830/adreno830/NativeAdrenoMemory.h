@@ -25,22 +25,13 @@ extern "C" volatile uint32_t native_adreno_wire_priority;
 /* [0] BOs split, [1] their parts, [2] BOs over the split size wired whole (no workers), [3] split BOs a part's prepare failed,
  * [4] worker threads started, [5] parts a worker (not the caller) wired. */
 extern "C" volatile uint64_t native_adreno_wire_stats[6];
-/* UniXNU-piano (perf lane B2b, TLB reach for Direct buffers): the chunked backing of a large user BO - each chunk a kernel-wired,
- * physically contiguous 64 KiB block, so a run of 16 pages is adjacent in PA and the page table can hint it (ArmSmmu4KContiguous).
- * [0] BOs backed by chunks, [1] their chunks, [2] chunks whose physical start is not 64 KiB aligned (the leaf run stays unhinted:
- * a fallback, never a refusal), [3] chunked BOs that fell back to the page list, [4] chunked BOs the bound below turned away (also
- * a fallback to the page list, never a refusal to the client). Row 4 of machdep.piano_gpu_pt prints them with the live bytes.
- * The bound (review P1): these bytes cannot be charged to the client's task. Memory policy A1 charges a named entry through
- * IOMemoryDescriptor::setOwnership, which needs the descriptor's _memRef - and an IOBufferMemoryDescriptor never gets one (XNU
- * creates it only for a kIOMemoryPersistent descriptor, IOMemoryDescriptor.cpp), so the call returns kIOReturnNotReady here before
- * it tries; even with a memRef mach_memory_entry_ownership refuses, because a kernel_map range's VM object has no task owner
- * (vm_memory_entry.c, is_fully_owned). The budget is therefore the only bound on bytes the graphics ledger, the footprint and
- * jetsam cannot see: NativeAdrenoChunkBudgetBytes caps the live total, NativeAdrenoChunkMaxBoBytes the per-BO total (a 1 GiB BO
- * would otherwise take 16,384 serial contiguous allocations, a 3 GiB BO 49,152). Either limit falls back to the page list, which
- * memory policy A1 does charge. The kext's own pressure signal (NativeAdrenoPublish.cpp's pressureLevel, the memorystatus level
- * its reclaim pass reads) has internal linkage there, so this module cannot read it; the budget is the bound today. */
-enum : size_t {NativeAdrenoChunkBytes=size_t(64)<<10,NativeAdrenoChunkBudgetBytes=size_t(256)<<20,
-               NativeAdrenoChunkMaxBoBytes=size_t(32)<<20};
+/* The paged SMMU can map an aligned 2 MiB block or hint a group of sixteen 4 KiB leaves.
+ * Kernel-wired descriptors have no task-owned named entry for setOwnership. Bound their aggregate
+ * (including scattered pieces and quarantines) even when several connections allocate concurrently.
+ * Leave room for a 1 GiB weight buffer alongside other BOs. Above the budget use charged named entries.
+ * chunk_stats: BOs, descriptors, misaligned runs, whole-BO fallbacks, budget fallbacks. */
+enum : size_t {NativeAdrenoChunkBytes=size_t(64)<<10,NativeAdrenoBlockBytes=size_t(2)<<20,
+               NativeAdrenoChunkBudgetBytes=size_t(2)<<30};
 extern "C" volatile uint64_t native_adreno_chunk_stats[5];
 /* Live bytes of chunked backing counted against the budget: RESERVED with a compare/exchange at admission, before the first chunk
  * is taken (allocateChunks), so concurrent BoAlloc calls cannot all pass one read of the total and overshoot the budget; taken back
@@ -180,7 +171,7 @@ class NativeAdrenoMemory final {
     IOReturn completeUser();
     IOReturn allocateParts(size_t bytes,uint64_t limit,unsigned parts,bool wc,const uint32_t *cancel,void *client);
     void releaseParts();
-    /* UniXNU-piano (perf lane B2b): the contiguous 64 KiB chunks of a Direct BO (null: no chunked backing) and their CPU view. */
+    /* Only successfully prepared descriptors enter this prefix. multi_ retains the same prefix in BO order. */
     IOBufferMemoryDescriptor **chunks_=nullptr;
     uint32_t chunk_count_=0;
     bool chunked_=false;
@@ -189,7 +180,8 @@ class NativeAdrenoMemory final {
      * the final release, and a quarantined BO keeps them (its chunks stay wired). The reservation is what a successful BO keeps
      * instead of adding again, so the budget cannot double-count or double-release a BO. */
     size_t chunk_counted_bytes_=0;
-    IOReturn allocateChunks(size_t bytes,uint64_t limit,unsigned count,bool wc,const uint32_t *cancel);
+    IOReturn allocateChunks(size_t bytes,uint64_t limit,bool wc,const uint32_t *cancel);
+    IOReturn wireChunks(uint64_t limit,bool wc,const uint32_t *cancel);
     void releaseChunks();
 public:
     NativeAdrenoMemory()=default;
@@ -210,14 +202,8 @@ public:
     IOReturn allocateUser(size_t bytes,unsigned bits,size_t budget,bool write_combined,const uint32_t *cancel=nullptr,
         void *client=nullptr)
     {return allocateBacking(bytes,bits,false,budget,true,write_combined,cancel,client);}
-    /* A Direct BO of at least one 64 KiB chunk, backed by physically contiguous 64 KiB blocks instead of a page list: every 4 KiB
-     * page of a chunk is adjacent in PA, so the paged VM can write a 16-leaf run with the contiguous hint and the TLB holds the
-     * block as one entry. Kernel-wired (no named entry, so memory policy A1 charges nothing, as the mapped path), no kernel KVA of
-     * its own: the client gets the cacheable CPU view of the chunks and cache maintenance goes by physical spans. Not parkable,
-     * not purgeable: complete() of a contiguous buffer unmaps it without giving its pages back. Refuses with kIOReturnBadArgument
-     * for a BO below 64 KiB or over the byte_budget argument; a BO over NativeAdrenoChunkMaxBoBytes or over the live-byte budget
-     * above is kIOReturnNoMemory, counted as the bound turning it away; a chunk the system cannot give is kIOReturnNoMemory and
-     * every chunk already taken goes back. Every one of these is the fallback to allocateUser (no new refusal branch). */
+    /* A single CPU view of mixed wired segments. A failed attempt unwinds through release(),
+     * and the client can retry its ordinary backing unless completion required quarantine. */
     IOReturn allocateChunked(size_t bytes,unsigned bits,size_t budget,bool write_combined,const uint32_t *cancel=nullptr);
     bool chunked() const {return chunked_;}
     uint32_t chunkCount() const {return chunk_count_;}
@@ -230,7 +216,7 @@ public:
     bool unmapped() const {return unmapped_;}
     /* A persistent task import retains its VM object across complete()/prepare(). A fallback import stays wired because a new
      * prepare() would resolve the current task VA. Only own unmapped BOs and persistent task imports park; a chunked BO never
-     * parks (its backing is the wired contiguous 64 KiB chunks, not a pageable VM object - smmu-64k B2b). */
+     * parks (its backing is the wired chunks, not a pageable VM object - smmu-64k B2b). */
     bool parkable() const {return (unmapped_ || persistent_import_) && prepared_ && !chunked_ && !quarantined_ && !display_lease_.held();}
     /* Whether this BO can take the Volatile or Empty state (review P1): a chunked BO's pages are wired by the kernel and cannot be
      * given back, so it is not purgeable however the connection advertises it (NativeAdrenoParamsPurgeable is the connection's

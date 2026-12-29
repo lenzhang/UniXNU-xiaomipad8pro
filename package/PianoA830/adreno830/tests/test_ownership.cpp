@@ -267,6 +267,7 @@ int main()
     const size_t calls0=calls();
     Path p;CHECK(exposed(p)==kIOReturnSuccess && calls()==calls0);
     NativeAdrenoMemory::setUnmappedUser(true);      /* to the named entry (piano-gpu-user-vm=1, the daily line) */
+    NativeAdrenoMemory::setChunkedUser(false);   /* exercise ownership on the named-entry path */
     const NativeAdrenoAbiBoAlloc alloc{uint64_t(1)<<20,12,0};
     NativeAdrenoAbiBoAllocReply nobody{};
     CHECK(p.client.allocBo(&alloc,&nobody)==kIOReturnSuccess && calls()==calls0);   /* a connection that names no task */
@@ -297,6 +298,7 @@ int main()
     CHECK(p.client.freeBo(&b)==kIOReturnSuccess && fixture.task_deallocates==gives0+1);   /* never charged: no reference to give back */
     CHECK(other.freeBo(&c)==kIOReturnSuccess && fixture.task_deallocates==gives0+2);
     CHECK(p.client.freeBo(&d)==kIOReturnSuccess && !own(0) && fixture.task_deallocates==gives0+3 && fixture.task_references==refs0+3);
+    NativeAdrenoMemory::setChunkedUser(true);
     /* review P1: the bound is never a refusal to the client. A BO it turns away (here, the live-byte budget being full) goes on the
      * page list, which memory policy A1 does charge, and the page list is not counted against the budget. */
     const uint64_t live0=native_adreno_chunk_live;
@@ -317,6 +319,7 @@ int main()
           fixture.task_deallocates==gives0+4 && fixture.task_references==refs0+4);
     /* mapped control (no user VM): a client BO outside the named entries takes the physical-mask path of allocate(), a kernel-wired
      * buffer no task is charged for: no call, no refusal counted, nothing to give back */
+    NativeAdrenoMemory::setChunkedUser(false);
     NativeAdrenoMemory::setUnmappedUser(false);
     NativeAdrenoAbiBoAllocReply mapped{};
     CHECK(p.client.allocBo(&alloc,&mapped)==kIOReturnSuccess && !p.client.memoryOf(mapped.handle)->unmapped());

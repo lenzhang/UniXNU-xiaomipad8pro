@@ -1050,23 +1050,9 @@ IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned 
     return kIOReturnSuccess;
 }
 
-/* ---- UniXNU-piano (perf lane B2b): a Direct BO of contiguous 64 KiB chunks ----------------------------------------------- */
-/* The backing a hinted 16-leaf run needs: each chunk is a kernel-wired, physically contiguous block (XNU honors
- * kIOMemoryPhysicallyContiguous only on the non-pageable factory, so a named entry could never be one) - every 4 KiB page of a chunk
- * is adjacent in PA, which is what ArmSmmu4KHintLeaf asks of a run. The physical mask is what makes a chunk start 64 KiB aligned:
- * inTaskWithPhysicalMask's mask names the bits that MAY be set in the physical address (the mapped path's (limit-1)&~4095 says
- * "page aligned, below the output limit"), so clearing bits [15:0] from it asks for a 64 KiB aligned start. A chunk the system
- * cannot give that way is taken again asking only
- * for page alignment: still contiguous, so the span is still one 64 KiB run, but the block cannot be hinted - counted as a
- * fallback (native_adreno_chunk_stats[2]), never a refusal. The last chunk takes the tail below 64 KiB, which is never hinted.
- *
- * The BO has no kernel mapping of its own (mapping_ null, as the named-entry path): the client's CPU view is the chunks'
- * IOMultiMemoryDescriptor and cache maintenance goes by physical spans, so a cacheable client alias works as for a named entry.
- * Memory policy A1 charges nothing (it charges only a named entry; this is kernel memory, like the mapped path) and complete() of a
- * contiguous buffer unmaps it without giving its pages back, so such a BO is neither parkable nor purgeable. Any failure gives
- * every chunk back: the caller falls back to allocateUser (the page list) with no new refusal branch. The budget and the per-BO
- * ceiling in NativeAdrenoMemory.h are what bound these bytes: XNU cannot charge a kernel-wired buffer to a task at all, so no
- * ledger, footprint or jetsam can see them (see the same header for the two calls that refuse). */
+/* XNU requires matching kIOMemoryBufferPageable flags across a multi-descriptor. Even the
+ * scattered pieces of a mixed BO use the wired factory. A wholly scattered BO can instead
+ * use the ordinary page list with task ownership and reclaim. */
 static IOMultiMemoryDescriptor *makeChunksView(IOBufferMemoryDescriptor **chunks,unsigned count)
 {
 #ifdef ADRENO830_HOST_TEST
@@ -1084,7 +1070,10 @@ void NativeAdrenoMemory::releaseChunks()
 {
     if(multi_) {multi_->release();multi_=nullptr;}
     for(uint32_t i=0;i<chunk_count_;++i)if(chunks_[i])chunks_[i]->release();
-    if(chunks_)IODelete(chunks_,IOBufferMemoryDescriptor *,chunk_count_);
+    if(chunks_) {
+        [[maybe_unused]] const size_t capacity=(chunk_counted_bytes_+NativeAdrenoChunkBytes-1)/NativeAdrenoChunkBytes;
+        IODelete(chunks_,IOBufferMemoryDescriptor *,capacity);
+    }
     /* the budget's bookkeeping (review P1): the reservation made at admission leaves the live total exactly once here - whether
      * the BO failed before its wiring succeeded (every failure path calls this) or wired and is now being released. A BO
      * quarantined in release() does not reach this path: its chunks stay wired and stay counted, so no path decrements twice
@@ -1102,110 +1091,122 @@ IOReturn NativeAdrenoMemory::allocateChunked(size_t bytes,unsigned bits,size_t b
     if(!bytes || (bytes&4095) || !outputWidth(bits) || !budget || budget>NativeAdrenoMemoryMaxBytes)
         return kIOReturnBadArgument;
     if(bytes>budget || bytes<NativeAdrenoChunkBytes)return kIOReturnBadArgument;
-    /* The bound (review P1): the ceiling keeps a BO from asking for one contiguous allocation per 64 KiB (16,384 of them for a
-     * 1 GiB BO), the budget from letting kernel-wired bytes that no ledger, footprint or jetsam can see grow without limit.
-     * Both are the fallback to the page list, never a refusal: the user client retries with allocateUser, which memory policy A1
-     * charges. The per-BO ceiling is a plain check; the shared budget is RESERVED with a compare/exchange inside allocateChunks
-     * before the first chunk is taken, so concurrent BoAlloc calls (NativeAdrenoPublish.cpp serializes per connection only, with
-     * no global allocation lock) cannot all pass one read of the live total and leave far more wired backing than the budget. */
-    if(bytes>NativeAdrenoChunkMaxBoBytes) {
-        __atomic_fetch_add(&native_adreno_chunk_stats[4],1u,__ATOMIC_RELAXED);   /* the per-BO ceiling turned it away */
-        failure_={"chunks",kIOReturnNoMemory};
-        return kIOReturnNoMemory;
+    const IOReturn status=allocateChunks(bytes,UINT64_C(1)<<bits,wc,cancel);
+    if(status) {
+        failure_.status=status;
+        (void)release();   /* complete only the prepared prefix, or retain the entire quarantine */
     }
-    const unsigned count=unsigned((bytes+NativeAdrenoChunkBytes-1)/NativeAdrenoChunkBytes);
-    return allocateChunks(bytes,UINT64_C(1)<<bits,count,wc,cancel);
+    return status;
 }
-IOReturn NativeAdrenoMemory::allocateChunks(size_t bytes,uint64_t limit,unsigned count,bool wc,const uint32_t *cancel)
+
+/* Try a block only at a block boundary. After a miss, try each aligned 64 KiB group
+ * independently. Two consecutive group misses amortize a free-list scan over the rest
+ * of that block. The next block always gets a fresh attempt. */
+IOReturn NativeAdrenoMemory::wireChunks(uint64_t limit,bool wc,const uint32_t *cancel)
 {
-    const uint64_t p0bClock=NativeAdrenoP0bNow();
-    failure_={"chunks",kIOReturnNoMemory};
-    if(!bytes || (bytes&4095) || !count || bytes>count*NativeAdrenoChunkBytes)return kIOReturnBadArgument;
-    /* Reserve the bytes against the shared budget before the first chunk (and before the chunk-pointer array): a
-     * compare/exchange loop, so concurrent admissions cannot all pass one read of the live total and overshoot the budget.
-     * The reservation is recorded in the BO (chunk_counted_bytes_); every failure or cancellation below that returns the backing
-     * unwinds it exactly once (releaseChunks), a quarantined BO keeps it (its chunks stay wired), and a successful BO keeps it
-     * instead of adding again - release() subtracts it once. A request that cannot reserve is the bound turning it away: the
-     * page-list fallback, never a refusal. */
-    uint64_t live=__atomic_load_n(&native_adreno_chunk_live,__ATOMIC_RELAXED);
-    bool reserved=false;
-    while(!reserved) {
-        if(bytes+live>NativeAdrenoChunkBudgetBytes)break;   /* no room: the budget turned it away */
-        reserved=__atomic_compare_exchange_n(&native_adreno_chunk_live,&live,live+bytes,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
-    }
-    if(!reserved) {
-        __atomic_fetch_add(&native_adreno_chunk_stats[4],1u,__ATOMIC_RELAXED);
-        failure_={"chunks",kIOReturnNoMemory};
-        return kIOReturnNoMemory;
-    }
-    chunk_counted_bytes_=bytes;   /* reserved against the budget; unwound exactly once below, or kept to release() */
-    chunks_=IONew(IOBufferMemoryDescriptor *,count);
-    /* the chunk-pointer array could not be had: no chunk was taken, so give the reservation straight back */
-    if(!chunks_) {releaseChunks();return kIOReturnNoMemory;}
-    for(unsigned i=0;i<count;++i)chunks_[i]=nullptr;
-    chunk_count_=count;chunked_=true;
-    IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone)|
-        kIOMemoryPhysicallyContiguous;
+    IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone);
     if(wc)options|=kIOMapWriteCombineCache;
-    const uint64_t pageMask=(limit-1)&~UINT64_C(4095),alignMask=(limit-1)&~(uint64_t)(NativeAdrenoChunkBytes-1);
-    for(unsigned i=0;i<count;++i) {
-        if(wireCancelled(cancel)) {failure_={"prepare",kIOReturnAborted};releaseChunks();return kIOReturnAborted;}
-        const size_t size=i+1<count?NativeAdrenoChunkBytes:bytes-(count-1)*NativeAdrenoChunkBytes;
-        chunks_[i]=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,options,size,alignMask);
-        if(!chunks_[i])chunks_[i]=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,options,size,pageMask);
-        if(!chunks_[i]) {releaseChunks();return kIOReturnNoMemory;}
-        const IOReturn status=chunks_[i]->prepare();
-        if(status!=kIOReturnSuccess) {
-            /* the chunks wired so far are completed before they go; a failing complete leaves them mapped */
-            failure_={"prepare",status};
-            for(unsigned j=0;j<=i;++j)if(chunks_[j] && chunks_[j]->complete()!=kIOReturnSuccess)quarantined_=true;
-            if(quarantined_)return status;   /* the chunks stay retained (release() refuses a quarantined object) */
-            releaseChunks();return status;
+    const auto take=[&](size_t bytes,size_t alignment) {
+        return IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+            options|(alignment>4096?kIOMemoryPhysicallyContiguous:0),bytes,(limit-1)&~uint64_t(alignment-1));
+    };
+    bool anyRun=false;
+    for(size_t base=0;base<bytes_;) {
+        const size_t left=bytes_-base;
+        size_t remaining=left<NativeAdrenoBlockBytes?left:NativeAdrenoBlockBytes;
+        bool missed=false;
+        while(remaining) {
+            if(wireCancelled(cancel))return kIOReturnAborted;
+            size_t size=NativeAdrenoBlockBytes;
+            auto *d=remaining==size?take(size,size):nullptr;
+            if(!d && remaining>=NativeAdrenoChunkBytes) {
+                size=NativeAdrenoChunkBytes;
+                d=take(size,size);
+            }
+            const bool run=d!=nullptr;
+            if(!run) {
+                size=missed || remaining<NativeAdrenoChunkBytes?remaining:NativeAdrenoChunkBytes;
+                d=take(size,4096);
+                if(!d)return kIOReturnNoMemory;
+            }
+            missed=!run;
+            anyRun|=run;
+            if(d->getLength()!=size) {d->release();return kIOReturnUnsupported;}
+            const IOReturn status=d->prepare();
+            if(status) {d->release();failure_.stage="prepare";return status;}
+            chunks_[chunk_count_++]=d;
+            span_capacity_+=run?1:size/4096;
+            remaining-=size;
+            base+=size;
         }
     }
+    return anyRun?kIOReturnSuccess:kIOReturnNoMemory;
+}
+IOReturn NativeAdrenoMemory::allocateChunks(size_t bytes,uint64_t limit,bool wc,const uint32_t *cancel)
+{
+    const uint64_t p0bClock=NativeAdrenoP0bNow();
+    failure_.stage="chunks";
+    uint64_t live=__atomic_load_n(&native_adreno_chunk_live,__ATOMIC_RELAXED);
+    do {
+        if(live>NativeAdrenoChunkBudgetBytes || bytes>NativeAdrenoChunkBudgetBytes-live) {
+            __atomic_fetch_add(&native_adreno_chunk_stats[4],1u,__ATOMIC_RELAXED);
+            return kIOReturnNoMemory;
+        }
+    } while(!__atomic_compare_exchange_n(&native_adreno_chunk_live,&live,live+bytes,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED));
+    chunk_counted_bytes_=bytes;
+    NativeAdrenoCpuState cpu{};
+    IOReturn status=NativeAdrenoQueryCpu4K(&cpu);
+    if(status) {failure_.stage="cpu-abi";releaseChunks();return status;}
+    /* At most one slot per 64 KiB, including a final partial group. The array is heap
+     * allocated and only chunk_count_ slots need initialization or completion. */
+    const size_t capacity=(bytes+NativeAdrenoChunkBytes-1)/NativeAdrenoChunkBytes;
+    chunks_=IONew(IOBufferMemoryDescriptor *,capacity);
+    if(!chunks_) {releaseChunks();return kIOReturnNoMemory;}
+    bytes_=bytes;
+    prepared_=chunked_=unmapped_=true;
+    write_combined_=wc;
+    status=wireChunks(limit,wc,cancel);
+    if(status)return status;
     if(p0bClock)NativeAdrenoP0bTime(native_adreno_p0b_wire_us[0],NativeAdrenoP0bNow()-p0bClock);
     const uint64_t walkClock=NativeAdrenoP0bNow();
-    unmapped_=true;write_combined_=wc;
-    accountBacking(bytes,true);accounted_=true;
-    prepared_=true;bytes_=bytes;mapping_=nullptr;
     failure_.stage="span-metadata";
-    span_capacity_=bytes/4096;
     spans_=NativeAdrenoNewMeta(NativeAdrenoPhysicalSpan,span_capacity_);
-    IOReturn status=kIOReturnNoMemory;
-    if(!spans_) {failure_.status=status;(void)release();return status;}
+    if(!spans_)return kIOReturnNoMemory;
     failure_.stage="physical-spans";
     size_t base=0;
-    for(unsigned i=0;i<count;++i) {
+    for(unsigned i=0;i<chunk_count_;++i) {
+        if(wireCancelled(cancel))return kIOReturnAborted;
         const size_t size=chunks_[i]->getLength();
-        IOByteCount first=0;
-        const addr64_t start=chunks_[i]->getPhysicalSegment(0,&first,kIOMemoryMapperNone);
-        if(!start || (start&4095) || !first) {status=kIOReturnUnsupported;failure_.status=status;(void)release();return status;}
-        if((start&(NativeAdrenoChunkBytes-1)) && size==NativeAdrenoChunkBytes)
-            __atomic_fetch_add(&native_adreno_chunk_stats[2],1u,__ATOMIC_RELAXED);   /* contiguous but not hintable */
+        if(!size || (size&4095) || size>bytes-base)return kIOReturnUnsupported;
         for(size_t offset=0;offset<size;offset+=4096) {
             IOByteCount length=0;
             const addr64_t physical=chunks_[i]->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
-            if(!physical || (physical&4095) || length<4096 || physical>=limit || 4096>limit-physical ||
-                physical!=start+offset) {status=kIOReturnUnsupported;failure_.status=status;(void)release();return status;}
+            if(!physical || (physical&4095) || length<4096 || physical>=limit || 4096>limit-physical)
+                return kIOReturnUnsupported;
+            if(!offset && (size==NativeAdrenoBlockBytes || size==NativeAdrenoChunkBytes) && (physical&(size-1)))
+                __atomic_fetch_add(&native_adreno_chunk_stats[2],1u,__ATOMIC_RELAXED);
             if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
                 spans_[span_count_-1].bytes+=4096;
-            else spans_[span_count_++]={base+offset,physical,4096};
+            else {
+                if(span_count_==span_capacity_)return kIOReturnUnsupported;
+                spans_[span_count_++]={base+offset,physical,4096};
+            }
         }
         base+=size;
     }
-    if(base!=bytes) {status=kIOReturnUnsupported;failure_.status=status;(void)release();return status;}
+    if(base!=bytes)return kIOReturnUnsupported;
     NativeAdrenoP0bAdd(&native_adreno_p0b_lookup[0][1],bytes/4096);
     NativeAdrenoP0bAdd(&native_adreno_p0b_lookup[0][2],span_count_);
     if(walkClock)NativeAdrenoP0bAdd(&native_adreno_p0b_lookup[0][0],NativeAdrenoP0bNow()-walkClock);
     failure_.stage="cpu-view";
-    multi_=makeChunksView(chunks_,count);
-    if(!multi_) {status=kIOReturnNoMemory;failure_.status=status;(void)release();return status;}
+    multi_=makeChunksView(chunks_,chunk_count_);
+    if(!multi_)return kIOReturnNoMemory;
+    if(multi_->getLength()!=bytes)return kIOReturnUnsupported;
     failure_.stage="zero-cache";
-    /* The kernel view of each chunk is what zeroes it (the pages come from the VM, not a zero-fill entry); the physical clean
-     * reaches those lines for the client's alias, as for a named entry. */
-    for(unsigned i=0;i<count;++i) {
+    for(unsigned i=0;i<chunk_count_;++i) {
+        if(wireCancelled(cancel))return kIOReturnAborted;
         void *view=chunks_[i]->getBytesNoCopy();
-        if(!view) {status=kIOReturnUnsupported;failure_.status=status;(void)release();return status;}
+        if(!view || (uintptr_t(view)&4095))return kIOReturnUnsupported;
         bzero(view,chunks_[i]->getLength());
     }
     status=wc?kIOReturnSuccess:maintainImported(0,bytes,NativeAdrenoClean);
@@ -1214,12 +1215,10 @@ IOReturn NativeAdrenoMemory::allocateChunks(size_t bytes,uint64_t limit,unsigned
 #else
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
-    if(status) {failure_.status=status;(void)release();return status;}
+    if(status)return status;
+    accountBacking(bytes,true);accounted_=true;
     failure_={};
-    /* the budget's bookkeeping (review P1): the bytes were reserved against the live total before the first chunk was taken
-     * (above), so a BO that wired successfully keeps that reservation and adds nothing here - only releaseChunks() ever takes
-     * them back, exactly once, and a BO that failed or was quarantined before this point has already unwound or keeps them. */
     __atomic_fetch_add(&native_adreno_chunk_stats[0],1u,__ATOMIC_RELAXED);
-    __atomic_fetch_add(&native_adreno_chunk_stats[1],count,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&native_adreno_chunk_stats[1],chunk_count_,__ATOMIC_RELAXED);
     return kIOReturnSuccess;
 }
