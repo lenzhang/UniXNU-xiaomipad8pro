@@ -146,9 +146,7 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
         for(unsigned i=0;!status && i<GpuBufferCount;++i)
             status=vm_.map(&buffers_[i],0,layoutOf(i).iova,layoutOf(i).permissions,0,2,&handles_[i]);
         report->spans=uint32_t(vm_.spanCount());
-        if(paged_)report->table_pages=[](NativeAdrenoVm &vm) __attribute__((noinline)) {
-            NativeAdrenoVmPagedStats ps;vm.pagedStats(&ps);return uint32_t(ps.table_pages);
-        }(vm_);
+        if(paged_)report->table_pages=uint32_t(vm_.tablePages());
     }
     if(!status) {
         step(Ready);

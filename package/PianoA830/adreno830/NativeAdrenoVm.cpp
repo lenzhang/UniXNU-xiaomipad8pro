@@ -2000,6 +2000,12 @@ void NativeAdrenoVm::pagedStats(NativeAdrenoVmPagedStats *out) const
     out->chunk_over_budget=__atomic_load_n(&native_adreno_chunk_stats[4],__ATOMIC_RELAXED);
     out->chunk_live=__atomic_load_n(&native_adreno_chunk_live,__ATOMIC_RELAXED);
 }
+uint64_t NativeAdrenoVm::tablePages() const
+{
+    if(!paged_ || !lock_)return 0;
+    VM_LOCKED;
+    return pg_->space.counters.table_pages;
+}
 uint64_t NativeAdrenoVm::pagedLeaf(uint64_t iova) const
 {
     if(!paged_ || !lock_)return 0;

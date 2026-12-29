@@ -416,6 +416,7 @@ public:
     /* The whole tree against the records and each mapped BO's spans (ArmSmmu4KPagedAudit, read-only, under the lock). */
     IOReturn auditTables(ArmSmmu4KPagedAuditResult *out=nullptr);
     void pagedStats(NativeAdrenoVmPagedStats *out) const;
+    uint64_t tablePages() const;   /* pagedStats' table_pages alone */
     /* After detach (no mapping left) and once no walker can reach the space (the bank disabled): every table and chunk back. */
     IOReturn releasePaged();
     /* The leaf the tables hold for iova (0: none), for tests and the fault detail. */
@@ -426,6 +427,7 @@ public:
     /* UniXNU-piano: the last refused map's reason (BoMap's console detail), the table's range capacity. */
     NativeAdrenoVmRefusal lastRefusal() const {return refusal_;}
     size_t spanCapacity() const {return capacity_;}
+    size_t tableCapacity() const {return paged_?pg_->config.table_cap_pages:0;}   /* set once by the paged init */
     /* UniXNU-piano (2026-11-21): the mapping over iova (*over) and the one with the highest end at or below iova (*below), either null;
      * handle 0 where there is none. One walk over the mappings under the VM's lock (a fault's detail, never a hot path). */
     IOReturn locate(uint64_t iova,NativeAdrenoVmPlace *over,NativeAdrenoVmPlace *below) const;
