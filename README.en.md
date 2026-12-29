@@ -5,7 +5,7 @@
 **Native macOS 27.3 on Xiaomi Pad 8 Pro · Snapdragon 8 Elite (SM8750)**<br>
 [Project repository](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [UniXNU](https://github.com/UniXNU/UniXNU) · [简体中文](README.md) · English
 
-[![v1.0.0-rc](https://img.shields.io/badge/UniXNU--piano-v1.0.0--rc-0071e3)](docs/release-notes/draft-20261228.en.md)
+[![v1.0.0](https://img.shields.io/badge/UniXNU--piano-v1.0.0-0071e3)](docs/release-notes/v1.0.0.en.md)
 ![macOS 27.3](https://img.shields.io/badge/macOS-27.3-24292f)
 ![SM8750](https://img.shields.io/badge/Snapdragon-SM8750-b91c1c)
 [![GPL-2.0-or-later / BSD-2-Clause-Patent](https://img.shields.io/badge/license-GPL--2.0--or--later%20%2F%20BSD--2--Clause--Patent-16734c)](NOTICE.md)
@@ -25,13 +25,8 @@ Maps panning reached **42.5–43.9 fps** across six runs. Animated blur reached 
 <p align="center"><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></p>
 
 > [!IMPORTANT]
-> **v1.0.0-rc · December 28, 2026 · Developer release candidate**<br>
-> One computer command, `fastboot boot installer.img`, starts Maintenance Linux. The tablet installs and updates
-> macOS over Wi-Fi, generates its own unique identity and keeps it across updates. Choose a layout with Android
-> to keep HyperOS in the **3-second boot picker**. Use `--pack` to update DirectMetal or DirectInfer independently while macOS runs.<br>
-> **Batch G hardware qualification is ongoing.** Packaging checks passed and update assembly ran on an arm64 host.
-> A complete tablet install, first boot, update and live pack switches still need end-to-end testing.
-> [Release notes and test evidence](docs/release-notes/draft-20261228.en.md)
+> **v1.0.0 · December 29, 2026 · Official release**<br>
+> Targeting **macOS 27.3.1 (26C91)**. Run `./install.sh` (or `fastboot boot installer.img`) once to start Maintenance Linux; the tablet assembles, installs and updates macOS over Wi-Fi while generating and preserving its own unique identity. Tablets on `v1.0.0-rc` can upgrade wirelessly without a PC via **`Piano Monitor → 安装与更新`** (`v0.2.x` users: back up and choose **Reinstall macOS** once). Includes 4-OS multi-boot preservation (macOS / HyperOS / Ubuntu / Windows) with five original boot logos, USB-C DisplayPort DSC 1.2a (`4K@120Hz` / `5K@60Hz`), instant keyboard/trackpad/power-key display wake, and live `--pack` updates for DirectMetal and DirectInfer. [v1.0.0 release notes](docs/release-notes/v1.0.0.en.md)
 
 ## Quick install
 
@@ -99,8 +94,8 @@ without rebooting. System processes still need trusted code. Reapply compatible 
 ✅ Verified on a tablet in the stated test · 🟡 Partial, host-tested or awaiting hardware checks · ❌ Failed or unsupported
 
 Results below come from different builds. The [December 6 baseline](docs/release-notes/v0.2.0-dp2.en.md),
-[December 20 app tests](docs/results-20261220.md), [December 25 measurements](docs/results-20261225.md)
-and [December 27–28 tests](docs/release-notes/draft-20261228.en.md) document the scope of each run.
+[December 20 app tests](docs/results-20261220.md), [December 25 measurements](docs/results-20261225.md), [December 27–28 tests](docs/release-notes/draft-20261228.en.md)
+and [v1.0.0 release notes](docs/release-notes/v1.0.0.en.md) document the scope of each run.
 
 ### System and storage
 

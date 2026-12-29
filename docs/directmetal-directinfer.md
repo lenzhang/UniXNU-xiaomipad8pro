@@ -4,7 +4,7 @@
 The main build consumes verified prebuilt userland from [DirectMetal](https://github.com/lenzhang/DirectMetal) and [DirectInfer](https://github.com/lenzhang/DirectInfer).
 Kernel extensions and ABI headers remain under `package/`. A KC build needs neither an enhancement pack nor a source submodule.
 
-[feeds.toml](../feeds.toml) pins the public v1.0.0-rc releases, both SHA-256 digests for each pack and the kernel interfaces.
+[feeds.toml](../feeds.toml) pins the public v1.0.0 releases, both SHA-256 digests for each pack and the kernel interfaces.
 
 * **DirectMetal** requires A830 user-client ABI 6. It supplies the signed `NativeAdrenoMetal6.bundle`, its Direct and
   compiler libraries and 15 Metal shader libraries.

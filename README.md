@@ -5,7 +5,7 @@
 **在小米平板 8 Pro 上原生运行 macOS 27.3 · 骁龙 8 至尊版（SM8750）**<br>
 [项目仓库](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [UniXNU](https://github.com/UniXNU/UniXNU) · 简体中文 · [English](README.en.md)
 
-[![v1.0.0-rc](https://img.shields.io/badge/UniXNU--piano-v1.0.0--rc-0071e3)](docs/release-notes/draft-20261228.md)
+[![v1.0.0](https://img.shields.io/badge/UniXNU--piano-v1.0.0-0071e3)](docs/release-notes/v1.0.0.md)
 ![macOS 27.3](https://img.shields.io/badge/macOS-27.3-24292f)
 ![SM8750](https://img.shields.io/badge/Snapdragon-SM8750-b91c1c)
 [![GPL-2.0-or-later / BSD-2-Clause-Patent](https://img.shields.io/badge/license-GPL--2.0--or--later%20%2F%20BSD--2--Clause--Patent-16734c)](NOTICE.md)
@@ -24,12 +24,8 @@ XNU 内核直接在平板的 EL1 运行，Gunyah 保留在 EL2。12 月 25 日�
 <p align="center"><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></p>
 
 > [!IMPORTANT]
-> **v1.0.0-rc · 2026 年 12 月 28 日 · 开发者候选版**<br>
-> 电脑只需一条 `fastboot boot installer.img` 命令启动 Maintenance Linux。平板通过 Wi-Fi 自行安装和更新 macOS，
-> 首次安装时自动生成本机独有的身份，更新时沿用。选择含 Android 的布局，开机即可在 **3 秒倒计时**内选择 macOS 或 HyperOS（澎湃 OS）。
-> 在 macOS 运行期间可用 `--pack` 单独热更新 DirectMetal 或 DirectInfer。<br>
-> **Batch G 真机验收仍在进行。** 打包检查已通过，更新所需的组装步骤已在 arm64 主机跑通。
-> 平板端从全新安装、首次启动到后续更新的完整流程，以及两个增强包的在线切换，仍待真机验证。[发布说明与实测记录](docs/release-notes/draft-20261228.md)
+> **v1.0.0 · 2026 年 12 月 29 日 · 正式版**<br>
+> 基于 **macOS 27.3.1 (26C91)**。电脑只需运行 `./install.sh`（或 `fastboot boot installer.img`）启动一次维护环境，平板即可通过 Wi-Fi 自行组装、安装与无线升级 macOS，自动生成并跨版本保留本机独立身份；已安装 `v1.0.0-rc` 的平板可直接点菜单栏 **`Piano Monitor → 安装与更新`** 免电脑无线升级（`v0.2.x` 用户请先备份并选「重装 macOS」）。支持最多四系统（macOS / HyperOS / Ubuntu / Windows）保留与五枚原版启动图标、USB-C DisplayPort DSC 1.2a（4K120 / 5K60）、磁吸键盘/触控板/电源键息屏即时唤醒，以及 `--pack` 免重启切换 DirectMetal 与 DirectInfer。[v1.0.0 正式版发布说明](docs/release-notes/v1.0.0.md)
 
 ## 快速安装
 
@@ -90,7 +86,7 @@ sudo piano-update install --pack directinfer --from ./packs --manifest-sha256 "$
 ✅ 在所列场景通过真机测试 · 🟡 部分可用、仅主机测试或待真机验收 · ❌ 测试失败或不支持
 
 各项数据来自不同构建。测试范围见 [12 月 6 日基线](docs/release-notes/v0.2.0-dp2.md)、[12 月 20 日应用测试](docs/results-20261220.md)、
-[12 月 25 日实测](docs/results-20261225.md)及 [12 月 27–28 日专项测试](docs/release-notes/draft-20261228.md)。
+[12 月 25 日实测](docs/results-20261225.md)、[12 月 27–28 日专项测试](docs/release-notes/draft-20261228.md)及 [v1.0.0 发布说明](docs/release-notes/v1.0.0.md)。
 
 ### 系统与存储
 

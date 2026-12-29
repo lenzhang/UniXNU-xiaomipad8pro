@@ -6,20 +6,20 @@ commit = "feaa135df4763e3c19a155402e6b17b124a12e13"
 
 [[pack]]
 name = "directmetal"
-version = "1.0.0-rc"
-archive_url = "https://github.com/lenzhang/DirectMetal/releases/download/v1.0.0-rc/directmetal-1.0.0-rc-arm64e.tar.gz"
-manifest_url = "https://github.com/lenzhang/DirectMetal/releases/download/v1.0.0-rc/directmetal.manifest.json"
+version = "1.0.0"
+archive_url = "https://github.com/lenzhang/DirectMetal/releases/download/v1.0.0/directmetal-1.0.0-arm64e.tar.gz"
+manifest_url = "https://github.com/lenzhang/DirectMetal/releases/download/v1.0.0/directmetal.manifest.json"
 pack_sha256 = "c786163da5f546a058804f0efbc1e45da368dff5a26c2e34fcc24772a0134842"
-manifest_sha256 = "0e1739ef93655b7c27c4dc442ee044e78658ea55fb072bcfa1311e88f3a80bc7"
+manifest_sha256 = "edb01346536dc0ca42cb80b6d6bda7a827d55c5968489c1e8b2ee10ac8db9113"
 abi_key = "a830_user_client"
 abi_version = 6
 
 [[pack]]
 name = "directinfer"
-version = "1.0.0-rc"
-archive_url = "https://github.com/lenzhang/DirectInfer/releases/download/v1.0.0-rc/directinfer-1.0.0-rc-arm64e.tar.gz"
-manifest_url = "https://github.com/lenzhang/DirectInfer/releases/download/v1.0.0-rc/directinfer.manifest.json"
-pack_sha256 = "dae68d0be8b5a6cabf6546d34d3b450686bce931cbf8445dc353d054ec412798"
-manifest_sha256 = "228d3ad131fe1e4f3d20b952857aadd4f2114a4f855377f8bbc39266ad6585d0"
+version = "1.0.0"
+archive_url = "https://github.com/lenzhang/DirectInfer/releases/download/v1.0.0/directinfer-1.0.0-arm64e.tar.gz"
+manifest_url = "https://github.com/lenzhang/DirectInfer/releases/download/v1.0.0/directinfer.manifest.json"
+pack_sha256 = "3d168b18dd25d8688acbfe7f99f71203b5caeda66490fe4ca05dda650b98e55c"
+manifest_sha256 = "62630322e2ad24a94607aa5f1ba12bb1c08f26a41e52db5ab7f30c7740c5fc09"
 abi_key = "piano_ane_control"
 abi_version = 2
