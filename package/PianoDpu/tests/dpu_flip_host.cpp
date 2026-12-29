@@ -3142,7 +3142,8 @@ static void testDirectMappingCache()
 }
 
 // A direct cache hit on a window still pending or held by an ordinary flip's unanswered flush: any refusal keeps the window
-// mapped and pinned (no eviction, no unmap, no lease drop) and the shadow retires it after its latch.
+// mapped and pinned (no eviction, no unmap) and its lease through the shadow's latch; the pending window retires with the shadow,
+// the held-only window stays cached without its lease.
 static void testDirectCacheHeldRejection()
 {
   const uint64_t bytes = kSplashStride * kPanelHeight;
@@ -3190,7 +3191,8 @@ static void testDirectCacheHeldRejection()
     r.f.revert("model done");
     CHECK(!a.refs && !b.refs && !r.hw.liveCookies);
   }
-  {   // A window only held (the pending slot is another): the refusal keeps it mapped and pinned, and its cached lease goes back.
+  {   // A window only held (the pending slot is another): the refusal keeps it mapped and pinned, its cached lease stays while the
+      // older flush can still latch, then comes off after the shadow latches, leaving the idle window cached.
     Rig r;
     CHECK(r.ready());
     directCrossbar(r);
@@ -3218,12 +3220,16 @@ static void testDirectCacheHeldRejection()
     CHECK(sm::lookup(r.f.tables, iova).pa == b.pages[0]);
     CHECK(a.refs == 1 && b.refs == 1 && c.refs == 1 && r.hw.liveCookies == 3);
     CHECK(r.f.st.evictions == evictions && r.f.st.maps == maps && r.hw.leafInvalidations == invalidations);
-    CHECK(b.lease.references == 0 && b.lease.drops == 1);
+    CHECK(b.lease.references == 1 && b.lease.drops == 0);
     r.hw.failCleanBytes = 0;
+    bool leaseAtShadowLatch = false;
+    r.hw.beforeFrame = [&] { leaseAtShadowLatch |= b.lease.references == 1; };
     auto shadow = directRequest(r, nullptr);
     CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy());
+    r.hw.beforeFrame = {};
+    CHECK(leaseAtShadowLatch);
     CHECK(r.f.rec.held == 0 && r.f.slots.pending == -1 && r.f.slots.shown == -1);
-    CHECK(a.refs == 0 && c.refs == 0 && b.refs == 1 && r.hw.liveCookies == 1 && b.lease.references == 0);
+    CHECK(a.refs == 0 && c.refs == 0 && b.refs == 1 && r.hw.liveCookies == 1 && b.lease.references == 0 && b.lease.drops == 1);
     CHECK(sm::lookup(r.f.tables, iova).pa == b.pages[0]);
     r.f.revert("model done");
     CHECK(!a.refs && !b.refs && !c.refs && !r.hw.liveCookies);

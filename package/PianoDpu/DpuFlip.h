@@ -617,6 +617,7 @@ class Flipper {
   DirectStamp directStamp[smmu::kSlots];
   bool directShown = false, directUncertain = false, directFailed = false;
   bool directShadowLatched = false;  // retry TLB cleanup without staging another shadow flush
+  int directHeldLease = -1;         // a held-only cached window whose lease stays until the shadow latches
   bool directCounterVerified = false;
   uint32_t directFlush = 0;
   unsigned directStage = 0;
@@ -2332,6 +2333,13 @@ class Flipper {
         return holdDirect(r);
       directShadowLatched = true;
     }
+    // The shadow latched: nothing the older flush could reach stays staged, so a held-only window's lease can end while the
+    // cached window stays mapped and pinned.
+    if (directHeldLease >= 0) {
+      const unsigned held = unsigned(directHeldLease);
+      directHeldLease = -1;
+      if (slots.slot[held].cookie) hw.surfaceLease(slots.slot[held].cookie, nullptr);
+    }
     const int shown = slots.shown, pending = slots.pending;
     for (unsigned i = 0; i < smmu::kSlots; ++i) {
       if (!slots.slot[i].key || (int(i) != shown && int(i) != pending && !slots.slot[i].quarantined)) continue;
@@ -2356,13 +2364,15 @@ class Flipper {
   }
 
   // A cached window that is shown, pending or held by an unanswered flush is not reject-evictable: its PTEs may still be fetched.
-  // Retain it with its pin and mapping and take the shadow path; a pending window keeps the request's lease until it retires, and a
-  // window only held stays cached, which holds no display lease.
+  // Retain it with its pin and mapping and take the shadow path. A pending window keeps the request's lease until it retires with the
+  // shadow; a window only held keeps it through the shadow's latch too (its older flush can still latch and fetch it after the
+  // caller drops its own lease reference), then its lease is detached and the idle window stays cached and pinned.
   uint32_t rejectDirect(PianoDpuFlipRequest &r, unsigned slot, uint32_t reason)
   {
     if (int(slot) == slots.shown) return holdDirect(r);
-    if (int(slot) == slots.pending || (rec.held & (1u << slot))) {
-      if (int(slot) != slots.pending && slots.slot[slot].cookie) hw.surfaceLease(slots.slot[slot].cookie, nullptr);
+    if (int(slot) == slots.pending) return holdDirect(r);
+    if (rec.held & (1u << slot)) {
+      if (slots.slot[slot].cookie) directHeldLease = int(slot);
       return holdDirect(r);
     }
     return evict(slot) ? r.result = reason : holdDirect(r);
@@ -3164,6 +3174,7 @@ class Flipper {
     slots.shown = slots.pending = -1;
     rec.held = 0;
     rec.cursorHeld = -1;
+    directHeldLease = -1;
     for (unsigned i = 0; i < smmu::kSlots; ++i)
       if (slots.slot[i].key) evict(i);
     for (unsigned i = smmu::kSlots; i < smmu::kSlots + smmu::kCursorSlots; ++i) evictCursor(i);
@@ -3209,6 +3220,7 @@ class Flipper {
     slots.shown = slots.pending = -1;
     rec.held = 0;
     rec.cursorHeld = -1;
+    directHeldLease = -1;
     const bool restored = smmuStop("revert");
     for (unsigned i = 0; i < smmu::kSlots; ++i) {
       if (!slots.slot[i].key) continue;
