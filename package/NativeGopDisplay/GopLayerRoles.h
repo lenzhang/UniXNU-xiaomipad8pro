@@ -11,6 +11,7 @@
 #pragma once
 #include <stdint.h>
 #include "GopCompose.h"
+#include "../PianoDpu/PianoDpuFlipClient.h"
 
 namespace gopcompose {
 
@@ -23,7 +24,7 @@ inline SlotKind slotKind(unsigned slot, uint32_t format, uint64_t width, uint64_
   const bool rgb = baseFormat(format) || format == kFormatBGRALossless;
   if (rgb && width == panelWidth && height == panelHeight) return SlotKind::base;
   if (format == kFormatBGRA && width && height &&
-      ((width <= 128 && height <= 128) || (slot == 1 && width <= 16384 && height <= 16384)))
+      ((width <= kPianoDpuCursorMaxDim && height <= kPianoDpuCursorMaxDim) || (slot == 1 && width <= 16384 && height <= 16384)))
     return SlotKind::cursor;
   return SlotKind::other;
 }

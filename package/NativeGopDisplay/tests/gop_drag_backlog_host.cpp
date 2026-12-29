@@ -20,6 +20,7 @@
 //      pauses) and drain at 120.0 Hz for 4.0 s after drag input stops.
 
 #include "GopCompose.h"
+#include "GopInFlight.h"
 #include "SwapChainTimeline.h"
 
 #include <algorithm>
@@ -238,8 +239,8 @@ DragPipelineResult runDragPipelineModel(uint32_t baseHz, bool cursorOnly, uint32
         int surface;
     };
     std::deque<Pending> queue;
-    bool hasCurrent = false;
-    Pending current{};
+    gopcompose::InFlight<Pending> flight;
+    std::deque<Pending> programmed;
     uint32_t nextSwapID = 100;
     uint32_t lastCursorSwapID = 0;
     bool hasCursorSwapID = false;
@@ -248,12 +249,9 @@ DragPipelineResult runDragPipelineModel(uint32_t baseHz, bool cursorOnly, uint32
 
     auto completeSwap = [&](const Pending &s, uint64_t tsNs) {
         if (s.cursorOnly)
-            tl.noteCursorComplete(s.id, tsNs);
+            tl.noteFinished(s.id, tsNs);
         else
             tl.noteComplete(s.id, tsNs);
-        // Apple's IOMobileFramebufferLegacy::swap_complete_gated writes kLastCompletedSwap = s.id on every
-        // swap (cursor or base). syncCompleted must ignore cursor IDs so older queued base swaps stay in flight.
-        tl.syncCompleted(s.id);
     };
 
     // Initial base + cursor show (synchronous steady-state before drag begins).
@@ -296,14 +294,14 @@ DragPipelineResult runDragPipelineModel(uint32_t baseHz, bool cursorOnly, uint32
                 const int surf = nextSurface;
                 const uint32_t prevOnSurf = surfaceSwapID[surf];
                 bool canReuse = true;
-                const bool active = hasCurrent || !queue.empty();
+                const bool active = !flight.empty() || !queue.empty();
                 if (prevOnSurf != 0) {
                     const auto d = tl.evaluate(prevOnSurf, kSwapWaitBufferReleased | kSwapWaitNonBlocking,
                                                0, tl.vblankCount, active);
                     canReuse = d.verdict == WaitVerdict::CompleteNow;
                     if (canReuse) {
                         const bool stillLive =
-                            (hasCurrent && current.id == prevOnSurf) ||
+                            std::any_of(programmed.begin(), programmed.end(), [&](const Pending &p) { return p.id == prevOnSurf; }) ||
                             std::any_of(queue.begin(), queue.end(), [&](const Pending &p) { return p.id == prevOnSurf; });
                         if (stillLive)
                             ++prematureCompletes;
@@ -338,10 +336,10 @@ DragPipelineResult runDragPipelineModel(uint32_t baseHz, bool cursorOnly, uint32
         }
 
         // NativeGopDisplay::swap_begin_gated while (clean_queue_gated()) loop.
-        while (!hasCurrent && !queue.empty()) {
-            current = queue.front();
+        while (!flight.full() && !queue.empty()) {
+            programmed.push_back(queue.front());
+            auto &current = programmed.back();
             queue.pop_front();
-            hasCurrent = true;
             if (current.cursorOnly)
                 tl.markCursorSwap(current.id);
             gopcompose::dropStaleCursorMove(current.layers, current.layers, pipe.layers, current.id,
@@ -349,17 +347,12 @@ DragPipelineResult runDragPipelineModel(uint32_t baseHz, bool cursorOnly, uint32
             gopcompose::LayerChange ch{};
             const auto job = pipe.swapJob(current.layers, false, 0, true, &ch);
             const auto ad = gopcompose::admitSwap(slot, busy, job, ch, gopcompose::kDeferAlways);
-            if (ad.waitSerial && doneSerial < ad.waitSerial) {
-                pipe.pending = true;
-                pipe.waitSerial = ad.waitSerial;
-            } else {
-                const Pending done = current;
-                hasCurrent = false;
-                completeSwap(done, nowNs);
-            }
+            flight.push(&current, current.id, ad.waitSerial, nowNs, current.cursorOnly, {}, doneSerial);
         }
 
-        uint32_t baseDepth = (hasCurrent && !current.cursorOnly) ? 1u : 0u;
+        uint32_t baseDepth = 0;
+        for (const auto &p : programmed)
+            baseDepth += !p.cursorOnly;
         for (const auto &p : queue)
             baseDepth += !p.cursorOnly;
         maxBaseDepth = std::max(maxBaseDepth, baseDepth);
@@ -378,14 +371,14 @@ DragPipelineResult runDragPipelineModel(uint32_t baseHz, bool cursorOnly, uint32
                 if (inDrag)
                     ++cursorLatchesDrag;
             }
-            const bool wakes = gopcompose::finishJob(busy, &doneSerial, pipe.waitSerial);
-            if (wakes && pipe.pending) {
-                pipe.pending = false;
-                pipe.waitSerial = 0;
-                const Pending done = current;
-                hasCurrent = false;
-                completeSwap(done, nowNs);
-            }
+            gopcompose::finishJob(busy, &doneSerial, 0);
+            flight.finish(doneSerial, {true, nowNs, nowNs, 0});
+        }
+        decltype(flight)::Entry done;
+        while (flight.popDone(done)) {
+            CHECK(done.swap == &programmed.front() && done.result.shown);
+            completeSwap(*done.swap, done.result.time);
+            programmed.pop_front();
         }
         if (inDrag && latchedX == expectedX && latchedY == expectedY)
             ++cursorMatches;
@@ -427,7 +420,7 @@ void testAdmitSwapCursorCoalescing()
     CHECK(gopcompose::takeJob(slot, busy, &running));
     gopcompose::finishJob(busy, &done, a0.waitSerial);
 
-    // Pure same-glyph cursor move: no surface taken or released -> coalesces immediately (waitSerial == 0).
+    // Pure same-glyph cursor move: no surface taken or released -> coalesces but waits for the covering latch.
     gopcompose::SwapLayers move1{};
     move1.mask = 2u;
     move1.surface[1] = &glyphSurf[0];
@@ -435,7 +428,7 @@ void testAdmitSwapCursorCoalescing()
     move1.y1 = 400;
     auto j1 = pipe.swapJob(move1, false, 0, true, &ch);
     auto a1 = gopcompose::admitSwap(slot, busy, j1, ch, gopcompose::kDeferAlways);
-    CHECK(a1.hadJob && a1.waitSerial == 0);
+    CHECK(a1.hadJob && a1.waitSerial == j1.serial);
 
     // Ready base swap merges with the queued cursor move in Slot, carrying newest cursor (300, 400).
     gopcompose::SwapLayers base1{};
@@ -477,8 +470,7 @@ void testSwapWaitAndCancelWithCursorCompletions()
     tl.noteSubmit(101);   // queued base swap
     tl.noteSubmit(102);   // head-inserted cursor swap
     tl.markCursorSwap(102);
-    tl.noteCursorComplete(102, 2000ULL);
-    tl.syncCompleted(102);   // kLastCompletedSwap written by IOMobileFramebufferLegacy
+    tl.noteFinished(102, 2000ULL);
 
     // Cursor swap 102 completed, but queued base swap 101 must still block!
     CHECK(tl.completedSwapID == 100);
@@ -497,7 +489,7 @@ void testSwapWaitAndCancelWithCursorCompletions()
     tl.noteSubmit(104);
     tl.markCursorSwap(104);
     CHECK(tl.evaluate(103, kSwapWaitCompleted, 0, 0, /*queueActive=*/true).verdict == WaitVerdict::CompleteNow);
-    tl.noteCursorComplete(104, 16666ULL);
+    tl.noteFinished(104, 16666ULL);
     CHECK(tl.evaluate(104, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, false).verdict == WaitVerdict::CompleteNow);
 }
 

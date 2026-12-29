@@ -504,6 +504,9 @@ struct HostHw {
   bool irq = true, deliver = true, irqDead = false;
   unsigned misses = 0, handled = 0, strays = 0;
   uint32_t gen = 0, armed = 0, sticky = 0;
+  uint64_t vsyncAbs = 0, vsyncSeq = 0;
+  uint64_t lastVsyncAbs() const { return vsyncAbs; }
+  uint64_t lastVsyncSeq() const { return vsyncSeq; }
   std::vector<std::string> notes;
   bool allocFails = false;
   FakeSurface testGlyph{testram::kTopPage, 65536};        // the 24 GB top fixture page: managed
@@ -557,6 +560,7 @@ struct HostHw {
     if (irqLive() && deliver && (dpu.rd(kMdss + kMdssIntrStatus) & kMdssIntrMdp)) {
       const uint32_t bits = serviceIrq([&](uint64_t pa) { return dpu.rd(pa); }, [&](uint64_t pa, uint32_t v) { dpu.wr(pa, v); });
       if (bits) {
+        if (bits & kVsyncIntf1) { vsyncAbs = now; ++vsyncSeq; }
         sticky |= bits;
         ++handled;
         ++gen;
@@ -849,7 +853,7 @@ static void testTables()
     sm::unmapSlot(t, sm::kSlots, [&](const void *p, size_t n) { ram.clean(p, n); });
     CHECK(!sm::lookup(t, sm::windowIova(sm::kSlots)).ok && sm::lookup(t, sm::windowIova(sm::kSlots + 1)).ok);
   }
-  CHECK(sm::kTablePages == 67 && sm::slotIova(3) == 0x16000000u && sm::kSlotPages == 8192);
+  CHECK(sm::kTablePages == 82 && sm::slotIova(3) == 0x16000000u && sm::kSlotPages == 8192);
   CHECK(sm::kTcrS1 == 0x00800020u && sm::tcr2S1(5) == 0x00038005u && sm::tcrS2(5) == 0x00050060u);
 }
 
@@ -3230,7 +3234,7 @@ static void testDirectCursor()
 
   auto move = cursorReq(&glyph, 1701, 101);
   expectFlush(overlay::kCursorFlush, [&] { CHECK(r.f.requestCursor(move) == R::shown && move.moved); });
-  CHECK(r.dpu.pendingFlush == overlay::kCursorFlush && r.dpu.rd(overlay::kCursorSspp + kOutXy) == move.y * 65536u + move.x);
+  CHECK(!r.dpu.pendingFlush && r.dpu.act(overlay::kCursorPipe, kOutXy) == move.y * 65536u + move.x);
   r.hw.advance(r.hw.frameUs);
   CHECK(r.dpu.act(0, kSrc0Addr) == aIova && r.dpu.act(1, kSrc0Addr) == aIova && a.lease.references == 1);
   CHECK(r.dpu.act(overlay::kCursorPipe, kOutXy) == move.y * 65536u + move.x);
@@ -3261,7 +3265,7 @@ static void testDirectCursor()
   scaled.rowBytes = 6400;
   CHECK(r.f.requestScale(scaled, true) == kPianoDpuFlipPlan);
   auto oversized = move;
-  oversized.glyph.width = 129;
+  oversized.glyph.width = 513;
   CHECK(r.f.requestDirect(qb, &oversized) == kPianoDpuFlipCursorRefused && oversized.result == R::size);
   CHECK(r.dpu.flushWrites == flushes && !b.refs && !b.lease.references && a.lease.references == 1);
   checkCursorStage(r, true);
@@ -3333,11 +3337,7 @@ static void testCursorGeometry()
     auto move = cursorReq(&glyph, p.x, p.y);
     r.dpu.writes.clear();
     CHECK(r.f.requestCursor(move) == R::shown && move.flushed && move.moved == (i != 0) && move.newSurface == (i == 0));
-    if (i) {
-      CHECK(r.dpu.pendingFlush == overlay::kCursorFlush);
-      r.hw.advance(r.hw.frameUs);
-      CHECK(r.dpu.pendingFlush == 0);
-    }
+    CHECK(!r.dpu.pendingFlush);
     checkCursorStage(r, true);
     CHECK(r.dpu.act(8, kSrcSize) == pack(p.src.h, p.src.w) && r.dpu.act(8, kSrcXy) == pack(p.src.y, p.src.x));
     CHECK(r.dpu.act(8, kOutSize) == pack(p.dst.h, p.dst.w) && r.dpu.act(8, kOutXy) == pack(p.dst.y, p.dst.x));
@@ -3365,7 +3365,7 @@ static void testCursorGeometry()
     }
   }
   for (unsigned side = 0; side < 2; ++side) {
-    CHECK(r.dpu.rd(cursorStagePa(side) + kLmBlendOp) == 0x40000600);
+    CHECK(r.dpu.rd(cursorStagePa(side) + kLmBlendOp) == 0x40000602);
     CHECK(r.dpu.rd(cursorStagePa(side) + kLmConstAlpha) == 0x03ff0000);
   }
   CHECK(r.dpu.act(8, kSrcFormat) == 0x237ff && r.dpu.rd(overlay::kCursorSspp + kUnpack) == 0x03020001);
@@ -3408,9 +3408,10 @@ static void testCursorPositionOnly()
   r.dpu.writes.clear();
   const auto start = r.hw.nowUs();
   CHECK(r.f.requestCursor(move, true) == R::shown && move.moved && move.flushed);
-  CHECK(r.hw.nowUs() == start && glyph.refs == 1 && !other.refs);
-  CHECK(r.dpu.writes.size() == 2 && r.dpu.writes[0].first == overlay::kCursorSspp + kOutXy &&
-        r.dpu.writes[1].first == DpuModel::kFlush && r.dpu.writes[1].second == overlay::kCursorFlush);
+  CHECK(r.hw.nowUs() > start && !r.dpu.pendingFlush && glyph.refs == 1 && !other.refs);
+  for (auto [reg, value] : r.dpu.writes)
+    CHECK(reg == overlay::kCursorSspp + kOutXy || (reg == DpuModel::kFlush && value == overlay::kCursorFlush) ||
+          reg == kMdp + kTopIntrEn || reg == kMdp + kTopIntrClear);
   CHECK(std::find(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "clean") == r.hw.cleanEvents.end());
 
   const auto refuse = [&](PianoDpuCursorRequest request, R expected) {
@@ -3429,7 +3430,8 @@ static void testCursorPositionOnly()
 
   r.dpu.latchNever = true;
   r.hw.advance(r.f.latchLimitUs());
-  refuse(cursorReq(&glyph, 195, 195), R::latch);
+  auto late = cursorReq(&glyph, 195, 195);
+  CHECK(r.f.requestCursor(late, true) == R::latch);
   r.dpu.latchNever = false;
   CHECK(r.f.clearCursor());   // the mode worker removes DMA4 before changing timing
   refuse(move, R::mapping);
@@ -3510,7 +3512,7 @@ static void testCursorRefusals()
     switch (reason) {
       case R::off: r.f.state = State::off; break;
       case R::format: next.glyph.format = 1; break;
-      case R::size: next.glyph.width = 129; break;
+      case R::size: next.glyph.width = 513; break;
       case R::mapping: alt.mapFails = true; break;
       case R::clean: r.hw.failCleanBytes = alt.length; break;
       case R::route:
@@ -3632,9 +3634,8 @@ static void testRecoveryCursor()
     CHECK(r.f.requestCursor(show) == R::shown && r.f.window(sm::kSlots).key == &glyph);
     r.f.rec.cursorHeld = int(sm::kSlots) + 1;   // as a show that did not latch leaves it
     auto next = cursorReq(&alt, 1701);
-    CHECK(r.f.requestCursor(next) == R::mapping && !alt.refs && glyph.refs == 1);
-    r.f.rec.cursorHeld = -1;
-    CHECK(r.f.requestCursor(next) == R::shown && alt.refs == 1 && r.f.window(sm::kSlots + 1).key == &alt);
+    CHECK(r.f.requestCursor(next) == R::shown && alt.refs == 1 && glyph.refs == 1);
+    CHECK(!r.f.window(sm::kSlots + 1).key && r.f.window(sm::kSlots + 2).key == &alt);
     r.f.revert("model done");
     CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
   }
@@ -3679,7 +3680,6 @@ static void testRecoveryCursor()
     r.dpu.underrunNext = true;
     move = cursorReq(&glyph, 1701);
     CHECK(r.f.requestCursor(move) == R::shown && r.f.suspended() && r.f.rec.probes == 0);
-    r.hw.advance(r.hw.frameUs);   // the async cursor move latches and raises the underrun
     move = cursorReq(&glyph, 1705);
     CHECK(r.f.requestCursor(move) == R::shown && r.f.suspended() && r.f.rec.probes == 0 && r.f.st.underrunFrames == 1);
     r.hw.advance(r.hw.frameUs);
@@ -4109,7 +4109,7 @@ static void testCursorReads()
   }
   std::printf("PianoDpu DMA4: register reads: first request %u, a move %u, a position-only move %u, a move with a flip %u\n", first, move,
               position, flip);
-  CHECK(first > 100 && move <= 15 && position <= 15 && flip <= 24);
+  CHECK(first > 100 && move <= 18 && position <= 18 && flip <= 24);
   r.f.revert("model done");
   CHECK(!glyph.refs && !a.refs && !b.refs && !r.hw.liveCookies);
 }
@@ -4272,174 +4272,44 @@ static void testCursorUnconfirmedRetirement()
   CHECK(!glyph.refs && !r.hw.liveCookies);
 }
 
-// Async cursor-only update contract (FIX-cursor-starvation.md):
-// same-slot cursor moves flush CTL_FLUSH bit 13 (0x2000) without waiting for VBlank, coalesce within
-// one VBlank (newest wins), never steal a VBlank from 60/120 Hz base flips over a 6 s drag, still
-// latch every VBlank during cursor-only motion, preserve synchronous barriers for clear/slot-switch,
-// and fall back to synchronous waitLatch if VBlank hangs.
-static void testCursorAsyncNoVblankStarvation()
+// Ready desktop and pointer changes consume a single latch, at each Piano rate.
+static void testCursorJoinedDrag()
 {
-  using R = PianoDpuCursorResult;
-  const auto pack = [](int32_t high, int32_t low) { return (uint32_t(high) << 16) | uint32_t(low); };
-  {
+  for (unsigned hz : {60, 90, 120, 144}) {
     Rig r;
-    CHECK(readyCursor(r));
-    FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536), alt(testram::kWindowStretch + 0x7000000, 65536);
-    auto show = cursorReq(&glyph, 100, 100);
-    CHECK(r.f.requestCursor(show) == R::shown && show.flushed);
-    checkCursorStage(r, true);
-
-    // 1. Same-slot move must NOT wait for VBlank; shadow + CTL_FLUSH=0x2000 update immediately.
-    const uint32_t f0 = r.dpu.frameCount;
-    const uint64_t t0 = r.hw.nowUs();
-    auto move1 = cursorReq(&glyph, 1701, 101);
-    CHECK(r.f.requestCursor(move1) == R::shown && move1.flushed && move1.moved);
-    CHECK(r.dpu.frameCount == f0 && r.hw.nowUs() == t0);
-    CHECK(r.dpu.pendingFlush == overlay::kCursorFlush);
-    CHECK(r.dpu.rd(overlay::kCursorSspp + kOutXy) == pack(101, 1701));
-    CHECK(r.dpu.act(8, kOutXy) == pack(100, 100));
-
-    // 2. Second move in the same VBlank coalesces (0 VBlanks waited); next VBlank latches newest.
-    auto move2 = cursorReq(&glyph, 1820, 220);
-    CHECK(r.f.requestCursor(move2) == R::shown && move2.flushed && move2.moved);
-    CHECK(r.dpu.frameCount == f0 && r.hw.nowUs() == t0);
-    CHECK(r.dpu.pendingFlush == overlay::kCursorFlush);
-    r.hw.advance(r.hw.frameUs);
-    CHECK(r.dpu.frameCount == f0 + 1 && r.dpu.pendingFlush == 0);
-    CHECK(r.dpu.act(8, kOutXy) == pack(220, 1820));
-
-    // 3. Slot switch after a pending async move stays synchronous and drains CTL_FLUSH==0.
-    auto move3 = cursorReq(&glyph, 1900, 260);
-    CHECK(r.f.requestCursor(move3) == R::shown && r.dpu.pendingFlush == overlay::kCursorFlush);
-    auto switchGlyph = cursorReq(&alt, 1910, 270);
-    CHECK(r.f.requestCursor(switchGlyph) == R::shown && r.dpu.pendingFlush == 0);
-    CHECK(r.dpu.act(8, kOutXy) == pack(270, 1910));
-
-    // 4. clearCursor after a pending async move stays synchronous and clears CTL_FLUSH==0 + stage.
-    auto move4 = cursorReq(&alt, 1950, 290);
-    CHECK(r.f.requestCursor(move4) == R::shown && r.dpu.pendingFlush == overlay::kCursorFlush);
-    CHECK(r.f.clearCursor() && r.dpu.pendingFlush == 0);
-    checkCursorStage(r, false);
-
-    // 5. Stuck VBlank: async cursor moves fall back to sync waitLatch after latchLimitUs() and detect hang.
-    CHECK(r.f.requestCursor(show) == R::shown);
-    r.dpu.latchNever = true;
-    auto stuck1 = cursorReq(&glyph, 200, 200);
-    CHECK(r.f.requestCursor(stuck1) == R::shown && r.dpu.pendingFlush == overlay::kCursorFlush);
-    r.hw.advance(r.f.latchLimitUs());
-    auto stuck2 = cursorReq(&glyph, 210, 210);
-    CHECK(r.f.requestCursor(stuck2) == R::latch && r.f.st.cursorDrops >= 1);
-    r.dpu.latchNever = false;
-    r.f.revert("model done");
-    CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
-  }
-
-  // 6. A VBlank between SRC_SIZE and SRC_XY must never latch a clipped mix that fetches past the glyph + guard pages.
-  {
-    Rig r;
+    r.hw.frameUs = 1000000 / hz;
     CHECK(readyCursor(r));
     FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
-    auto show = cursorReq(&glyph, -110, -110);
-    CHECK(r.f.requestCursor(show) == R::shown);
-    auto pending = cursorReq(&glyph, -100, -100);
-    CHECK(r.f.requestCursor(pending) == R::shown && r.dpu.pendingFlush == overlay::kCursorFlush);
-    r.dpu.latchAtWrite = 1;   // new SRC_SIZE (108x108), old SRC_XY (100,100): last byte 106815, beyond 81920 mapped bytes
-    auto clipped = cursorReq(&glyph, -20, -20);
-    CHECK(r.f.requestCursor(clipped) == R::shown);
-    r.dpu.fetch();            // the frame start that latched the mix also fetches it
-    CHECK(!r.f.fsr());
-    const uint32_t size = r.dpu.act(overlay::kCursorPipe, kSrcSize), xy = r.dpu.act(overlay::kCursorPipe, kSrcXy);
-    CHECK((xy & 0xffffu) + (size & 0xffffu) <= 128 && (xy >> 16) + (size >> 16) <= 128);
-    r.f.revert("model done");
-    CHECK(!glyph.refs && !r.hw.liveCookies);
-  }
-
-  // 7. Six seconds of drag at native cadence or half-rate base. At +700 us the
-  //    cursor can arm without blocking; a base arriving at +1100 us can
-  //    still add VIG0/VIG1 to pending DMA4 for the very next edge.
-  for (unsigned baseHz : {60u, 90u, 120u, 144u}) {
-    Rig r;
-    CHECK(readyCursor(r));
-    const unsigned panelHz = baseHz == 60 ? 120 : baseHz;
-    const auto &mode = *modes::modeByHz(panelHz);
-    const unsigned htotal = 459 + mode.hfp / 2; // per-link sync, back porch and DSC payload, then HFP
-    for (unsigned link : {1u, 2u}) {
-      const auto b = kMdp + kIntfBase + kIntfStride * link;
-      r.dpu.regs[b + kIntfHsyncCtl] = htotal << 16 | 16;
-      r.dpu.regs[b + kIntfVsyncPeriod] = modeVtotal(mode) * htotal;
+    FakeSurface a(0x8d0000000ull, kPanelHeight * kSplashStride), b(0x8e0000000ull, kPanelHeight * kSplashStride);
+    for (unsigned i = 0; i < hz; ++i) {
+      const unsigned x = (i & 1 ? 1601 : 1471) + i % 128;
+      auto move = cursorReq(&glyph, x);
+      move.frame = req(i & 1 ? &b : &a);
+      move.flipFrame = move.producerComplete = true;
+      const auto before = r.dpu.flushWrites;
+      const auto edge = r.hw.nextFrame, seq = r.hw.vsyncSeq;
+      CHECK(r.f.requestCursor(move) == PianoDpuCursorResult::shown);
+      CHECK(move.frame.latchTimeAbs == edge && move.frame.latchSeq == seq + 1);
+      CHECK(r.dpu.flushWrites == before + 1 && !r.dpu.pendingFlush);
+      CHECK(r.dpu.act(8, kOutXy) == (100u << 16 | x) && r.dpu.lastFetch.front() == (i & 1 ? b : a).pages[0]);
     }
-    r.hw.frameUs = 1000000 / panelHz;
-    r.hw.nextFrame = r.hw.nowUs() + r.hw.frameUs;
-    FakeSurface s0(0x8c3000000ull, kSplashStride * kPanelHeight),
-                s1(0x8d3000000ull, kSplashStride * kPanelHeight),
-                s2(0x8e3000000ull, kSplashStride * kPanelHeight);
-    FakeSurface *ring[3] = {&s0, &s1, &s2};
-    FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
-    auto initBase = req(&s0);
-    CHECK(r.f.request(initBase) == kPianoDpuFlipShown);
-    auto show = cursorReq(&glyph, 100, 100);
-    CHECK(r.f.requestCursor(show) == R::shown);
-
-    const unsigned kTicks = 6 * panelHz;
-    const uint64_t flipsBefore = r.f.st.flips;
-    const uint32_t framesBefore = r.dpu.frameCount;
-    unsigned submitted = 0, cursorMatched = 0;
-    for (unsigned tick = 0; tick < kTicks; ++tick) {
-      const uint64_t nextEdge = r.hw.nextFrame;
-      const uint32_t frame = r.dpu.frameCount;
-      const uint64_t cursorAt = nextEdge - r.hw.frameUs + 700;
-      CHECK(r.hw.nowUs() <= cursorAt);
-      if (r.hw.nowUs() > cursorAt) break;
-      r.hw.advance(cursorAt - r.hw.nowUs());
-      const int32_t cx = 100 + int32_t(tick % 1000);
-      const int32_t cy = 200 + int32_t(tick % 800);
-      auto mv = cursorReq(&glyph, cx, cy);
-      CHECK(r.f.requestCursor(mv, true) == R::shown && r.dpu.pendingFlush == overlay::kCursorFlush);
-      CHECK(r.dpu.frameCount == frame);
-      const bool doBase = baseHz == panelHz || tick % 2u == 0u;
-      if (doBase) {
-        ++submitted;
-        r.hw.advance(400);
-        auto q = req(ring[(tick + 1) % 3]);
-        CHECK(r.f.request(q) == kPianoDpuFlipShown);
-        CHECK(!r.dpu.lastFetch.empty() && r.dpu.lastFetch.front() == ring[(tick + 1) % 3]->pages[0]);
-      } else {
-        r.hw.advance(nextEdge - r.hw.nowUs());
-      }
-      CHECK(r.dpu.frameCount == frame + 1 && r.dpu.pendingFlush == 0);
-      if (r.dpu.act(8, kOutXy) == pack(cy, cx)) ++cursorMatched;
-    }
-    const uint64_t baseLatched = r.f.st.flips - flipsBefore;
-    const uint32_t elapsedFrames = r.dpu.frameCount - framesBefore;
-    CHECK(baseLatched == submitted && submitted == 6 * baseHz && elapsedFrames == kTicks);
-    CHECK(cursorMatched == kTicks);
     r.f.revert("model done");
-    CHECK(!s0.refs && !s1.refs && !s2.refs && !glyph.refs && !r.hw.liveCookies);
+    CHECK(!r.hw.liveCookies);
   }
-
-  // 8. 6 s cursor-only motion (no base flips): latches every VBlank (720/720).
-  {
-    Rig r;
-    CHECK(readyCursor(r));
-    FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
-    auto show = cursorReq(&glyph, 100, 100);
-    CHECK(r.f.requestCursor(show) == R::shown);
-    constexpr unsigned kTicks = 720;
-    const uint32_t framesBefore = r.dpu.frameCount;
-    unsigned latched = 0;
-    for (unsigned tick = 0; tick < kTicks; ++tick) {
-      const int32_t cx = 300 + int32_t(tick);
-      const int32_t cy = 400 + int32_t(tick);
-      auto mv = cursorReq(&glyph, cx, cy);
-      CHECK(r.f.requestCursor(mv) == R::shown);
-      r.hw.advance(r.hw.frameUs);
-      if (r.dpu.act(8, kOutXy) == pack(cy, cx) && r.dpu.pendingFlush == 0) ++latched;
-    }
-    CHECK(r.dpu.frameCount - framesBefore == kTicks && latched == kTicks);
-    r.f.revert("model done");
-    CHECK(!glyph.refs && !r.hw.liveCookies);
-  }
-  std::puts("PianoDpu DMA4 async cursor: 0-VBlank cursor move, coalescing, 6 s 60/90/120/144 Hz drag, cursor-only 120 Hz, stuck fallback");
+  Rig r;
+  CHECK(readyCursor(r));
+  FakeSurface a(testram::kWindowStretch + 0x6000000, 65536), b(testram::kWindowStretch + 0x8000000, 65536);
+  auto move = cursorReq(&a);
+  CHECK(r.f.requestCursor(move) == PianoDpuCursorResult::shown);
+  const auto edge = r.hw.nextFrame;
+  move = cursorReq(&b);
+  CHECK(r.f.requestCursor(move) == PianoDpuCursorResult::shown);
+  CHECK(move.frame.latchTimeAbs == edge && move.frame.latchSeq + 1 == r.hw.vsyncSeq);
+  r.hw.irqDead = true;
+  ++move.x;
+  CHECK(r.f.requestCursor(move) == PianoDpuCursorResult::shown && !move.frame.latchTimeAbs && !move.frame.latchSeq);
+  r.f.revert("model done");
+  std::puts("DMA4 combined drag: 414 frames at 60/90/120/144 Hz, accepting IRQ, bonded drain and poll");
 }
 
 // A fullscreen video on the base pair (YUV base plane, increment 1): the route compares against the staged YUV program.
@@ -4629,7 +4499,7 @@ static void testUbwcAdmission()
   Rig off, on;
   testLinearDirect(off);
   CHECK(on.ready());
-  CHECK(bgraSessionHash() == 0xa37b3ef99b3795faull);
+  CHECK(bgraSessionHash() == 0xceb728b35b77be43ull);   // linear DMA4 setup, coverage, wait through OUT_XY
 
   FakeSurface surface(0x8d0000000ull, kUbwcBytes);
   const auto valid = ubwcRequest(&surface);
@@ -4939,7 +4809,7 @@ static void testCursorRouteHealth()
     CHECK(r.f.requestCursor(c, position) == R::shown);
     r.f.revert("model done");
   }
-  {   // a position-only move finds the flush before it still pending past the latch limit: refused, and the route is not proven any more
+  {   // a position-only move misses its own latch: refused, and the route is not proven any more
     Rig r;
     CHECK(readyCursor(r));
     auto c = cursorReq(&glyph, 200);
@@ -4947,13 +4817,10 @@ static void testCursorRouteHealth()
     r.hw.advance(9000);
     r.dpu.latchNever = true;
     c = cursorReq(&glyph, 201);
-    CHECK(r.f.requestCursor(c, true) == R::shown && r.dpu.pendingFlush == overlay::kCursorFlush);
-    r.hw.advance(r.f.latchLimitUs());
-    c = cursorReq(&glyph, 202);
     CHECK(r.f.requestCursor(c, true) == R::latch);
     r.dpu.latchNever = false;
     r.hw.advance(9000);
-    CHECK(!r.dpu.pendingFlush);
+    CHECK(r.f.clearCursor() && !r.dpu.pendingFlush);
     // so a crossbar that is not the plan's is seen by the next request
     const uint64_t fetch1 = kMdp + kCtlBase + kCtlStride + kCtlFetchActive;
     r.dpu.regs[fetch1] = overlay::kCursorFetch;
@@ -4961,7 +4828,7 @@ static void testCursorRouteHealth()
     CHECK(r.f.requestCursor(c, true) == R::route && c.routeReason == pianoDpuRouteReason(C::ctlFetch, 1));
     r.dpu.regs[fetch1] = 0;
     c = cursorReq(&glyph, 204);
-    CHECK(r.f.requestCursor(c, true) == R::shown);
+    CHECK(r.f.requestCursor(c) == R::shown);
     r.f.revert("model done");
   }
   for (const uint32_t reg : {kSrc2Addr, kYStride1}) {   // the metadata plane a compressed flip wrote is not what the pipe holds
@@ -5466,7 +5333,7 @@ int main(int argc, char **argv)
   testCursorDpLease();
   testCursorLifecycle();
   testCursorUnconfirmedRetirement();
-  testCursorAsyncNoVblankStarvation();
+  testCursorJoinedDrag();
   if (failures) {
     std::printf("%d failures\n", failures);
     return 1;

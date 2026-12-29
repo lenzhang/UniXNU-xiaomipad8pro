@@ -88,6 +88,7 @@ constexpr uint32_t kPianoDpuCursorMoveVersion = 2;
 constexpr uintptr_t kPianoDpuFlipVideo = 6;
 constexpr uint32_t kPianoDpuVideoVersion = 4;   // in flip.version (the direct request's is 2, the scale request's 3)
 constexpr uint32_t kPianoDpuCursorVersion = 1;
+constexpr uint32_t kPianoDpuCursorMaxDim = 512;  // SM8750 DMA cursor (DpuCursor.h)
 constexpr char kPianoDpuCursorSwitch[] = "native-gop-display-cursor-plane";
 constexpr uint32_t kPianoDpuScaleVersion = 3;
 constexpr bool pianoDpuScalerEnabled(uint32_t arg) { return arg == 1; }
@@ -169,8 +170,10 @@ struct PianoDpuFlipRequest {
   uint32_t latchUs;           // flush to latch
   uint32_t workUs;            // the CPU time of the flip itself (map, clean, program)
   uint32_t flushMask;         // the CTL_FLUSH bits this request wrote (0: nothing went out; a refused request: its last flush)
-  uint32_t latchFrame;        // INTF1's FRAME_COUNT when the latch was observed (0: no flush went out). Both: the flip trace
-};                              // (docs/drivers/native-gop-display.md, "flip trace"). The request grew on 2026-12-14: both kexts of one kit.
+  uint32_t latchFrame;        // INTF1's FRAME_COUNT when the latch was observed (0: no flush went out)
+  uint64_t latchTimeAbs;      // absolute time of the INTF1 interrupt at CTL acceptance, zero without that IRQ
+  uint64_t latchSeq;          // panel IRQ sequence, independent of unrelated MDSS sources
+};
 // Selector 7 is kernel-only. V5 carries the modifier and the producer-owned
 // extent of each plane. V1 did not establish either property.
 namespace pianodpu::flip {

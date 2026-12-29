@@ -4,7 +4,7 @@
 // the references and the lock, and calls these pieces (docs/drivers/native-gop-display.md §5a).
 //
 //   - Geometry: rectangles, clipping at the panel's edges, the damage of a cursor change (its old and new rectangles).
-//   - Pixels: the base formats ('BGRA', 'RGhA' half float, 'b3a8' extended range) into the panel's 0xAARRGGBB, premultiplied 'BGRA'
+//   - Pixels: the base formats ('BGRA', 'RGhA' half float, 'b3a8' extended range) into the panel's 0xAARRGGBB, straight-alpha 'BGRA'
 //     over an opaque pixel, one composed row (the base, black where it has no pixel, the overlay blended over it).
 //   - Layers: what a swap does to each of the family's four layers (bit set with a surface: shown; bit set without: off; bit clear:
 //     unchanged) and which surfaces it takes off the screen.
@@ -25,6 +25,7 @@
 #pragma once
 #include "../include/PianoDisplayProducer.h"
 #include <stdint.h>
+#include "GopCursorPixels.h"
 #include <string.h>
 
 namespace gopcompose {
@@ -108,10 +109,10 @@ inline uint32_t mul255(uint32_t a, uint32_t b)
   const uint32_t t = a * b + 128;
   return (t + (t >> 8)) >> 8;
 }
-// A premultiplied 'BGRA' pixel (the little-endian word 0xAARRGGBB, what WindowServer's cursor surfaces hold) over an opaque panel pixel:
+// A premultiplied 'BGRA' pixel (the little-endian word 0xAARRGGBB, desktop over video) over an opaque panel pixel:
 // each channel src + dst * (255 - alpha) / 255, saturated (a non-premultiplied pixel brighter than its alpha cannot wrap); the result
 // is opaque. Fully transparent (all zero): dst as it is.
-inline uint32_t blendOver(uint32_t dst, uint32_t src)
+inline uint32_t blendDesktopOver(uint32_t dst, uint32_t src)
 {
   const uint32_t alpha = src >> 24;
   if (alpha == 255) return src;
@@ -589,12 +590,6 @@ inline bool dropStaleCursorMove(SwapLayers &composedJob, SwapLayers &composed, c
   composed.mask &= ~2u;
   return true;
 }
-// A pure same-glyph cursor move releases no surface and introduces no new glyph surface, so it can coalesce
-// into the waiting slot and complete immediately without holding kCurrentSwap across a VBlank.
-inline bool coalesceableCursorMove(const Job &job, const LayerChange &change)
-{
-  return job.kind == Job::kCursor && !change.taken[1] && !hasReleased(change);
-}
 // A swap's job into the slot and its completion rule in one step under the caller's lock, so the copy thread cannot take a waiting
 // job (that may read a surface this swap releases) between the check and the offer: the offer merges it into this swap's job, whose
 // snapshot holds only the surfaces on screen after the swap.
@@ -606,7 +601,7 @@ inline void admitSwapInto(Admission &a, Slot &slot, const Busy &busy, const Job 
     a.offer = offer(slot, job, &a.displaced);
   }
   if (defer == kDeferNever) return;
-  if (defer == kDeferAlways && a.hadJob && !coalesceableCursorMove(job, change)) a.waitSerial = job.serial;
+  if (defer == kDeferAlways && a.hadJob) a.waitSerial = job.serial;
   if (readsReleased(busy, change) && busy.serial > a.waitSerial) a.waitSerial = busy.serial;
   a.abortBusy = busy.refresh && a.waitSerial && a.waitSerial >= busy.serial;
 }

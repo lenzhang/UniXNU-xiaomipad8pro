@@ -292,6 +292,23 @@ static void testAbortOrder()
 
 int main()
 {
+    // A later desktop crossing wrap cannot retire a different queued
+    // desktop, even when the family exposes the newer last-completed ID.
+    {
+        NativeGopDisplay display;
+        IOMFBSwapIORequest early{0xfffffffeu};
+        display.queue = &early;
+        display.timeline.noteSubmit(early.id);
+        display.timeline.noteSubmit(0xffffffffu);
+        display.timeline.noteSubmit(1);
+        display.timeline.noteComplete(1);
+        display.lastCompleted = 1;
+        for (unsigned flags : {0u, 1u, 2u, 8u, 9u, 0x40u})
+            assert(display.swap_wait(nullptr, early.id, gopswap::kSwapWaitNonBlocking | flags, 0) == kIOReturnBusy);
+        for (unsigned id = 2; id <= 70; ++id)
+            display.timeline.noteSubmit(id);
+        assert(display.swap_wait(nullptr, early.id, gopswap::kSwapWaitNonBlocking, 0) == kIOReturnBusy);
+    }
     testAbortOrder();
     testFailedHoldUsesFamilyTimestamp();
     testFailedHoldDropsBothQueues();
@@ -303,7 +320,7 @@ int main()
     constexpr uint32_t highBit = 0x80000000u;
     const struct {
         uint32_t lastCompleted, swapID, options;
-        bool directMayFetch;
+        bool heldByReader;
         IOReturn expected;
     } cases[] = {
         {10, 10, 0, false, kIOReturnSuccess},
@@ -317,7 +334,7 @@ int main()
         {10, 11, highBit, false, kIOReturnBusy},
         {0xfffffffeu, 1, highBit, false, kIOReturnBusy}, // still pending across wrap
         { 0,  0, highBit | 2u, false, kIOReturnBusy},          // no completed swap
-        {10,  9, 0, true, kIOReturnBusy},           // the panel may still fetch directly
+        {10,  9, highBit, true, kIOReturnBusy},     // a reader holds the completed job
     };
 
     for (const auto &test : cases) {
@@ -326,11 +343,22 @@ int main()
         display.queue=&queued;
         display.timeline.noteSubmit(test.swapID);
         display.lastCompleted = test.lastCompleted;
-        display.fDirectMayFetch = test.directMayFetch;
+        if (test.heldByReader) {
+            display.queue = nullptr;
+            auto &flight = display.timeline.flight;
+            ++flight.readers;
+            flight.push(&queued, test.swapID, 1, 0, false, {}, 0);
+            flight.finish(1, {true, 20, 20, 0});
+            decltype(display.timeline.flight)::Entry entry;
+            assert(!flight.popDone(entry));
+        } else if (test.lastCompleted && gopswap::seqAtLeast(test.lastCompleted, test.swapID)) {
+            display.queue = nullptr;
+            display.timeline.noteFinished(test.swapID);
+        }
         const IOReturn result = display.swap_wait(nullptr, test.swapID, test.options, 0);
         if (result != test.expected) {
-            std::fprintf(stderr, "swap_wait: last=%u swap=%u options=%#x direct=%d returned %d, expected %d\n",
-                         test.lastCompleted, test.swapID, test.options, test.directMayFetch, result, test.expected);
+            std::fprintf(stderr, "swap_wait: last=%u swap=%u options=%#x reader=%d returned %d, expected %d\n",
+                         test.lastCompleted, test.swapID, test.options, test.heldByReader, result, test.expected);
             return 1;
         }
         assert(display.fWaitReleased == (test.expected == kIOReturnSuccess ? 1u : 0u));
@@ -338,12 +366,13 @@ int main()
     NativeGopDisplay d;
     IOMFBSwapIORequest fence{11};
     d.lastCompleted=10;
+    d.timeline.noteComplete(10);
     d.fence=&fence;
     d.timeline.noteSubmit(11);
     assert(d.swap_wait(nullptr,11,highBit|8,0)==kIOReturnBusy && !d.gate.sleeps);
     d.gate.onSleep=[](OSObject *o){static_cast<NativeGopDisplay *>(o)->swapEdge_gated(nowAbs);};
     nowAbs=0;
-    assert(d.swap_wait(nullptr,11,1,999)==kIOReturnTimeout && d.gate.sleeps==25);
+    assert(d.swap_wait(nullptr,11,1,999)==kIOReturnTimeout && d.gate.sleeps==999);
     assert(d.timeline.completedSwapID==10);
     d.gate.sleeps=0;
     assert(d.swap_wait(nullptr,11,1,2)==kIOReturnTimeout && d.gate.sleeps==2);
@@ -438,6 +467,7 @@ int main()
         c.queue = &base31;
         c.current = &cursor32;
         c.timeline.markCursorSwap(32);
+        c.timeline.completingCursor = true;
         // Simulate Apple's IOMobileFramebufferLegacy::swap_complete_gated advancing kLastCompletedSwap to 32.
         c.lastCompleted = 32;
         assert(!c.swap_complete_gated());
@@ -465,6 +495,7 @@ int main()
                 static IOMFBSwapIORequest b31{31};
                 g.queue = nullptr;
                 g.current = &b31;
+                g.timeline.completingCursor = false;
                 g.lastCompleted = 31;
                 assert(!g.swap_complete_gated());
                 g.current = nullptr;

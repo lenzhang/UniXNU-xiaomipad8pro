@@ -203,7 +203,6 @@ struct Model {
         if (pending.empty())
             return false;
         const uint32_t id = pending.front().id;
-        tl.syncCompleted(lastCompleted);
         const auto d = tl.evaluate(id, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, queueActive());
         if (d.verdict != WaitVerdict::CompleteNow) {
             busyPolls++;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Frame info for CoreAnimation's heartbeat (native-gop-display-frame-info=1|2, default 0: off; docs/drivers/native-gop-display.md).
+// Frame info for CoreAnimation's heartbeat (native-gop-display-frame-info=1|2, default 1; docs/drivers/native-gop-display.md).
 //
 // Decoded on 27.3 (QuartzCore 1223.20.4): WindowServer's heartbeat on this display is two CADisplayTimers (IOMFBServer's timer
 // branch). Each tick calls IOMFBDisplay::timing_reference and CADisplayTimerAlignPhase, then renders. The reference is fed by one
@@ -14,15 +14,17 @@
 //   phase > 0:  latch + phase - one period (the same point of the grid, one period back: a time in the future is refused).
 // The heartbeat then sits `phase` after every latch, where the swap's completion is already visible to can_update_.
 // A swap that was not flipped (copied, re-shown, undrawn) reports nothing, as before: no time is made up.
-// The daily schema is Presentation_time and Presentation_delta (mask 3). gop-relbufinfo=1 adds Requested_presentation;
-// both schemas use classic async notifications on the same verified display path (see NOTICE).
+// Five-key classic transport adapted from yzddmr6/onepluspad-2pro-macos
+// drivers/soc/display/NativeGopDisplay/GopFrameInfo.h (BSD-2-Clause-Patent).
 #pragma once
 #include <stdint.h>
 
 namespace gopframeinfo {
 
-constexpr uint32_t kCount = 2, kExtendedCount = 3, kSplit = 0x80000000u;
-inline constexpr const char *kNames[kExtendedCount] = {"Presentation_time", "Presentation_delta", "Requested_presentation"};
+constexpr uint32_t kCount = 5, kSplit = 0x80000000u;
+inline constexpr const char *kNames[kCount] = {
+    "Presentation_time", "Presentation_delta", "Requested_presentation", "Flags", "CA_mode",
+};
 enum : uint32_t { kOff = 0, kContinuous = 1, kAbsolute = 2 };   // the clock of the reported time
 constexpr int32_t kPhaseDefaultUs = 500, kPhaseMinUs = -4000, kPhaseMaxUs = 4000;
 
@@ -43,16 +45,14 @@ constexpr bool enabled(uint32_t mode, unsigned abi, bool internal, uint32_t mode
     return mode != kOff && validMode(mode) && abi == 2 && internal && modeHz == 120 && publishedHz == 120 && contract && flip &&
            deferred && !hardwarePair;
 }
-constexpr unsigned keyCount(bool extended) { return extended ? kExtendedCount : kCount; }
-constexpr uint32_t tags(bool extended) { return (1u << keyCount(extended)) - 1; }
-constexpr bool validMask(uint32_t mask, bool extended = false) { return !(mask & ~(tags(extended) | kSplit)); }
+constexpr uint32_t kTags = (1u << kCount) - 1;
 
 // Selector 74 (supported_frame_info): the count, and the name at index.
-inline bool enumerate(unsigned index, unsigned *count, char *name, unsigned *flags, bool extended = false)
+inline bool enumerate(unsigned index, unsigned *count, char *name, unsigned *flags)
 {
     if (!count || !name || !flags)
         return false;
-    *count = keyCount(extended);
+    *count = kCount;
     *flags = 0;
     for (unsigned i = 0; i < 64; ++i)
         name[i] = 0;
@@ -82,44 +82,33 @@ constexpr uint64_t reported(bool send, uint64_t latch, uint64_t period, int64_t 
 }
 
 struct Packet {
-    uint64_t args[2 + 2 * kExtendedCount] = {};
+    uint64_t args[2 + 2 * kCount] = {};
     unsigned count = 0;
 };
-// The type-3 async result: mask with the split bit, swap ID, then low/high words of each selected tag. No packet for a time that
-// does not advance (the consumer counts periods between times).
-inline Packet pack(uint32_t mask, uint32_t swap, uint64_t time, uint64_t previous, bool extended = false, uint64_t requested = 0)
+// Classic type-3 async result. Echo optional mask bits and serialize the
+// requested known words only. Bit 31 requests low and high halves.
+inline Packet pack(uint32_t mask, uint32_t swap, uint64_t time, uint64_t previous,
+                   uint64_t requested = 0, uint64_t flags = 0, uint64_t caMode = 0)
 {
     Packet p;
-    const uint32_t selected = mask & tags(extended);
-    if (!validMask(mask, extended) || !selected || !time || (previous && time <= previous))
-        return p;
-    p.args[0] = selected | kSplit;
+    p.args[0] = mask;
     p.args[1] = swap;
     p.count = 2;
-    const uint64_t times[] = {time, previous ? time - previous : 0, requested};
-    for (unsigned bit = 0; bit < keyCount(extended); ++bit) {
-        if (!(selected & (1u << bit)))
+    const uint64_t words[] = {time, previous && time >= previous ? time - previous : 0, requested, flags, caMode};
+    for (unsigned bit = 0; bit < kCount; ++bit) {
+        if (!(mask & (1u << bit)))
             continue;
-        const uint64_t value = times[bit];
-        p.args[p.count++] = uint32_t(value);
-        p.args[p.count++] = uint32_t(value >> 32);
+        const uint64_t value = words[bit];
+        if (mask & kSplit) {
+            p.args[p.count++] = uint32_t(value);
+            p.args[p.count++] = uint32_t(value >> 32);
+        } else {
+            p.args[p.count++] = value;
+        }
     }
     return p;
 }
 
-// Worker -> work loop (under the copy lock): the time of the job with this serial. Taken once, only by the swap that waited for it.
-struct Completion {
-    uint64_t serial = 0, time = 0, absoluteLatch = 0;
-    uint64_t take(uint64_t expected, uint64_t *latch = nullptr)
-    {
-        const bool matches = expected && serial == expected;
-        const uint64_t result = matches ? time : 0;
-        if (latch)
-            *latch = matches ? absoluteLatch : 0;
-        serial = time = absoluteLatch = 0;
-        return result;
-    }
-};
 // Work loop: the completing swap's time until notify_swap_done_gated asks for it. Swap ID 0 is a valid ID.
 struct Pending {
     uint32_t swap = 0;

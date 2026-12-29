@@ -62,7 +62,7 @@ struct Image {
             const auto sx = sample(x, destination.x, destination.w, source.x, source.w);
             const auto at = sx & ~1ull;
             const auto color = pixel(luma[sx], chroma[at], chroma[at + 1]);
-            line[x] = desktop ? gopcompose::blendOver(color, line[x]) : color;
+            line[x] = desktop ? gopcompose::blendDesktopOver(color, line[x]) : color;
         }
     }
 };

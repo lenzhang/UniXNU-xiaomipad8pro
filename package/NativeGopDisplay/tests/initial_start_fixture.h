@@ -113,7 +113,21 @@ struct IOService {
   void registerService(unsigned) { ++rematches; }
 };
 class OSObject {};
+struct OSNumber : OSObject {
+  unsigned value;
+  static OSNumber *withNumber(unsigned value, unsigned bits) {
+    static OSNumber number[2];
+    static unsigned index;
+    assert(bits == 32);
+    auto &item = number[index++ % 2];
+    item.value = value;
+    return &item;
+  }
+};
+static unsigned cursorLimits;
+struct OSArray;
 struct OSDictionary : OSObject {
+  bool setObject(const char *, OSArray *);
   uint64_t maxLayers = 0;
   unsigned maxLayersBits = 0;
   static OSDictionary *withCapacity(unsigned)
@@ -128,11 +142,17 @@ struct OSArray : OSObject {
   unsigned count = 0;
   static OSArray *withCapacity(unsigned)
   {
-    static OSArray arrays[3];
+    static OSArray arrays[5];
     static unsigned next;
-    auto &array = arrays[next++ % 3];
+    auto &array = arrays[next++ % 5];
     array.count = 0;
     return &array;
+  }
+  unsigned sizes[4] = {};
+  bool setObject(OSNumber *n) {
+    assert(count < 4);
+    sizes[count++] = n->value;
+    return true;
   }
   bool setObject(OSObject *)
   {
@@ -142,6 +162,15 @@ struct OSArray : OSObject {
   unsigned getCount() const { return count; }
   OSObject *getObject(unsigned) { static OSObject object; return &object; }
 };
+inline bool OSDictionary::setObject(const char *key, OSArray *values)
+{
+  if (!strcmp(key, "MaxSrcRectWidthForPipe") || !strcmp(key, "MaxSrcRectHeightForPipe")) {
+    assert(values->count == 4 && values->sizes[0] >= 3200 && values->sizes[1] == 512);
+    assert(!values->sizes[2] && !values->sizes[3]);
+    ++cursorLimits;
+  }
+  return true;
+}
 OSDictionary *point(unsigned, unsigned) { return OSDictionary::withCapacity(2); }
 bool appendNumber(OSDictionary *dictionary, const char *key, uint64_t value, unsigned bits = 32)
 {
@@ -172,7 +201,7 @@ bool appendTiming(OSArray *array, OSArray *, unsigned id, unsigned width, unsign
                   const pianodpu::Mode *mode, const pianodp::DpExternalTiming *)
 {
   elements.push_back({width, height, hz, id, mode ? mode->hfp : 0});
-  return array->setObject(nullptr);
+  return array->setObject(static_cast<OSObject *>(nullptr));
 }
 enum { vblFired, vblankIrqFired, jobDoneAction, holdKickAction, plugFired, dpHeadChanged, gPowerStates };
 constexpr unsigned kMillisecondScale = 1000000;
@@ -338,6 +367,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
       uint64_t taken = 0, idle = 0, lt2 = 0;
       unsigned left = 0;
     } completionVbl;
+    bool completingCursor = false;
     uint32_t activeCursorSwapID = 0;
     bool isMarkedCursorSwap(uint32_t id) const { return id && activeCursorSwapID == id; }
     struct Hold {
@@ -592,15 +622,15 @@ void testFrameInfoNotifications()
   assert(at<io_user_reference_t>(&subscriber, kNotifyAsyncReference) == 0x1001);
   assert(at<io_user_reference_t>(&subscriber, kNotifyAsyncCallback) == 0x2000);
   assert(at<io_user_reference_t>(&subscriber, kNotifyAsyncRefcon) == 0x3000);
-  assert(d.supported_frame_info(2, &count, &key, &flags) == kIOReturnBadArgument && count == 2);
-  assert(d.set_notify_tag_mask_gated(3, &subscriber, 7) == kIOReturnBadArgument);
+  assert(d.supported_frame_info(4, &count, &key, &flags) == kIOReturnSuccess && count == 5 && !std::strcmp(key, "CA_mode"));
+  assert(d.set_notify_tag_mask_gated(3, &subscriber, 0x4000001f) == kIOReturnSuccess);
   assert(d.set_notify_tag_mask_gated(3, &subscriber, 3) == kIOReturnSuccess);
   assert(d.set_frame_info_notification_state_gated(&subscriber, false) == kIOReturnSuccess);
   assert(at<uint32_t>(&subscriber, kNotifyMask) == 3);
   d.fFrameInfoPending = {7, 100, 120};
   d.completeDisplaySwap_gated(&request);
   assert(d.completed == kIOReturnSuccess && relbufCalls == 0);
-  assert((relbufPacket.empty() && frameInfoPacket == std::vector<uint64_t>{0x80000003, 7, 100, 0, 0, 0}));
+  assert((relbufPacket.empty() && frameInfoPacket == std::vector<uint64_t>{3, 7, 100, 0}));
   assert(d.fFrameInfoStats.packets == 1 && d.fFrameInfoStats.sendErrors == 0);
 
   // The kernel accepts a reference with no port without sending. The driver must not call that a delivered packet.
@@ -616,15 +646,16 @@ void testFrameInfoNotifications()
   assert(!d.finfo_support_io_shared_queue());
   modelFrameInfoAddNotification(&d);
   assert(at<io_user_reference_t>(&subscriber, kNotifyAsyncReference) == 0x1001);
-  assert(d.supported_frame_info(2, &count, &key, &flags) == kIOReturnSuccess && count == 3 && !flags);
+  assert(d.supported_frame_info(2, &count, &key, &flags) == kIOReturnSuccess && count == 5 && !flags);
   assert(!std::strcmp(key, "Requested_presentation"));
-  assert(d.set_notify_tag_mask_gated(3, &subscriber, 7) == kIOReturnSuccess);
+  assert(d.set_notify_tag_mask_gated(3, &subscriber, 0x8000001fu) == kIOReturnSuccess);
   assert(d.set_frame_info_notification_state_gated(&subscriber, true) == kIOReturnSuccess);
-  assert(at<uint32_t>(&subscriber, kNotifyMask) == 7 && at<uint64_t>(&subscriber, kNotifyLastTime) == 0);
+  assert(at<uint32_t>(&subscriber, kNotifyMask) == 0x8000001fu && at<uint64_t>(&subscriber, kNotifyLastTime) == 0);
+  at<uint32_t>(&request, kSwapInfoB) = 42;
   d.fFrameInfoPending = {7, 200, 220};
   d.completeDisplaySwap_gated(&request);
   assert((d.completed == kIOReturnSuccess && relbufCalls == 1 && relbufPacket == std::vector<uint64_t>{7, 220, 220}));
-  assert((frameInfoPacket == std::vector<uint64_t>{0x80000007, 7, 200, 0, 0, 0, 0x23456789, 1}));
+  assert((frameInfoPacket == std::vector<uint64_t>{0x8000001f, 7, 200, 0, 0, 0, 0x23456789, 1, 42, 0, 0, 0}));
   assert(d.notify_swap_done_gated(7, nullptr, nullptr, 0) == kIOReturnNotReady);
   assert(relbufCalls == 1);
   at<uint32_t>(&request, kSwapID) = 8;
@@ -651,7 +682,9 @@ void testFrameInfoNotifications()
   assert(at<uint32_t>(&subscriber, kNotifyMask) == 0 && at<uint64_t>(&subscriber, kNotifyLastTime) == 0);
   assert(d.fFrameInfoStats.packets == 3 && d.fFrameInfoStats.noPort == 1 && d.fFrameInfoStats.sendErrors == 0);
   d.fFrameInfoMode = gopframeinfo::kOff;
-  assert(d.finfo_support_io_shared_queue());  // no frame-info client: the family's answer is unchanged
+  assert(!d.finfo_support_io_shared_queue());
+  d.fExternal = true;
+  assert(d.finfo_support_io_shared_queue());
 }
 
 void testCursorLayerPolicy()
@@ -810,6 +843,7 @@ void testCursorLayerPolicy()
 // policy, once, before registration, never on a single composed plane, and taken back by the start that falls back to one.
 void testGpliteFollowsLayers()
 {
+  cursorLimits = 0;
   IOService nub;
   NativeGopDisplay panel;
   panel.status = kIOReturnSuccess;
@@ -817,6 +851,7 @@ void testGpliteFollowsLayers()
   assert(panel.start(&nub) && panel.registered && panel.connected);
   // start_hardware creates the hold's kick source and registers it on the work loop (GopDisplayHold.h, 2026-12-14).
   assert(panel.fSwapTimeline->hold.kick && panel.fSwapTimeline->hold.queue.registered);
+  assert(cursorLimits == 2);
   assert(panel.fMaxLayers == 2 && panel.maxLayers == 2 && panel.gplite && panel.gplitePublications == 1 && panel.gpliteRemovals == 0);
   assert(!panel.sclCursor);
   // Every display that keeps one composed plane registers without the key: external, physical DP, the cursor off, no DMA4 cursor
@@ -1087,7 +1122,7 @@ void testInternalDisplayOpen()
   d.fPowerPublished = d.fPowerPublishedOn = true;
   assert((d.fModeIDs = OSArray::withCapacity(gopmodes::kMaxTimings)) != nullptr);
   for (unsigned i = 0; i < gopmodes::kMaxTimings; ++i)
-    assert(d.fModeIDs->setObject(nullptr));
+    assert(d.fModeIDs->setObject(static_cast<OSObject *>(nullptr)));
   d.fModeGate = Event::commandGate(&d);
   for (int status : {kIOReturnBusy, kIOReturnNotReady}) {
     d.status = status;
@@ -1174,7 +1209,7 @@ int main()
     rejectJobDone = i == 8;
     assert(d.start(&nub) && d.registered);
     // A lease-capable display can also present ordinary flips and advertise their release callbacks.
-    assert(d.relbufProperty == (i == 1 || i == 5) && d.fRelbufInfo == d.relbufProperty);
+    assert(d.relbufProperty == (i == 1 || i == 3 || i == 4 || i == 5) && d.fRelbufInfo == d.relbufProperty);
   }
   for (bool builtin : {false, true}) {
     IOService nub;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "../GopInFlight.h"
 
 #include "../GopCompose.h"
 #include "../GopModes.h"
@@ -132,7 +133,9 @@ struct IOMFBSwapIORequest {
     uint32_t layers = 1, fenceReady = 1, dropReasons = 0, id = 1;
     uint64_t requested = 0;
     IOSurface *surface;
+    IOMFBSwapIORequest *next = nullptr;
 };
+constexpr size_t kSwapNext = offsetof(IOMFBSwapIORequest, next);
 constexpr size_t kSwapLayers = offsetof(IOMFBSwapIORequest, layers);
 constexpr size_t kSwapFenceReady = offsetof(IOMFBSwapIORequest, fenceReady);
 constexpr size_t kSwapDropReasons = offsetof(IOMFBSwapIORequest, dropReasons);
@@ -184,6 +187,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
             uint64_t taken = 0, idle = 0, lt2 = 0;
             unsigned left = 0;
         } completionVbl;
+        gopcompose::InFlight<IOMFBSwapIORequest> flight;
+        bool completingCursor = false;
         unsigned submitting = 0;
         uint64_t timeouts = 0;
     } swapState, *fSwapTimeline = &swapState;
@@ -193,18 +198,18 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     goptimed::VblankPhase fTimedPhase;
     gopmodes::PresentationPace fPresentationPace;
     gopsubmit::SubmitTimes fSubmitTimes;
-    struct { unsigned refreshLeft = 0; } fPipe;
+    struct { unsigned refreshLeft = 0; bool pending = false; } fPipe;
 
     IOMFBSwapIORequest *queued = nullptr, *current = nullptr, *fence = nullptr;
     uint32_t lastCompleted = 0, powered = 1;
     uint8_t started = 1;
-    bool fDirectMayFetch = false;
     uint64_t fWaitReleased = 0;
     uint64_t fTicks = 0, fReportStart = 0, fReportNext = 0, fReported = 0, fSubmitted = 0, fDropped = 0, fStalled = 0;
     // A sleeping waiter lets the timer run: its next callback, or the wait's own deadline when nothing is armed before it.
     struct ModeGate {
         NativeGopDisplay *display;
         unsigned sleeps = 0;
+        int commandSleep(void *event, int how) { return commandSleep(event, UINT64_MAX, how); }
         int commandSleep(void *, uint64_t deadline, int)
         {
             ++sleeps;
@@ -295,7 +300,6 @@ template<class T> T &at(NativeGopDisplay *display, T NativeGopDisplay::*field) {
 constexpr auto kSwapQueueFirst = &NativeGopDisplay::queued;
 constexpr auto kCurrentSwap = &NativeGopDisplay::current;
 constexpr auto kFenceQueueFirst = &NativeGopDisplay::fence;
-constexpr auto kLastCompletedSwap = &NativeGopDisplay::lastCompleted;
 constexpr auto kHardwarePowered = &NativeGopDisplay::powered;
 constexpr auto kHardwareStarted = &NativeGopDisplay::started;
 
@@ -314,7 +318,9 @@ inline IOReturn IOMobileFramebufferLegacy::swap_complete_gated()
 static void completeCurrent(NativeGopDisplay &display, IOMFBSwapIORequest &swap)
 {
     display.current = &swap;
+    display.fSwapTimeline->noteSubmit(swap.id);
     display.completeDisplaySwap_gated(&swap);
+    display.fSwapTimeline->completingCursor = false;
 }
 
 static void testHardwareTimedPresent(IOInterruptEventSource &irq)
@@ -602,7 +608,7 @@ static void testCompletionVblanks(IOInterruptEventSource &irq)
         assert(display.fVblankArmed);
         IOMFBSwapIORequest swap{};
         display.fPipe.refreshLeft = 0;
-        display.fWaitingSwap = &swap;
+        display.fPipe.pending = true;
         display.swap_begin_gated();
         uint64_t edge = start + period;
         const uint64_t completion = start + latencyUs * 1000;
@@ -613,7 +619,7 @@ static void testCompletionVblanks(IOInterruptEventSource &irq)
         }
         now = completion;
         assert(!display.fVblIdle);       // a waiting swap keeps the tick live at every latency
-        display.fWaitingSwap = nullptr;
+        display.fPipe.pending = false;
         completeCurrent(display, swap);
         display.swap_begin_gated();       // jobDoneAction's completion tail
         assert(display.familyCompletions == 1);
@@ -698,7 +704,7 @@ static void testCompletionSoftwareTimer()
     display.swap_begin_gated();
     IOMFBSwapIORequest swap{};
     display.fPipe.refreshLeft = 0;
-    display.fWaitingSwap = &swap;
+    display.fPipe.pending = true;
     display.swap_begin_gated();
     const uint64_t completion = now + 20000;
     while (display.timer.due && display.timer.due <= completion) {
@@ -707,7 +713,7 @@ static void testCompletionSoftwareTimer()
     }
     now = completion;
     assert(!display.fVblIdle);
-    display.fWaitingSwap = nullptr;
+    display.fPipe.pending = false;
     completeCurrent(display, swap);
     display.swap_begin_gated();
     const uint64_t before = display.vsyncs;
@@ -739,9 +745,9 @@ static void beginCompletionGrace(NativeGopDisplay &display, IOInterruptEventSour
     display.fPipe.refreshLeft = 1;
     assert(display.swap_begin_gated() == kIOReturnSuccess && display.fVblankArmed);
     display.fPipe.refreshLeft = 0;
-    display.fWaitingSwap = &swap;
+    display.fPipe.pending = true;
     display.swap_begin_gated();
-    display.fWaitingSwap = nullptr;
+    display.fPipe.pending = false;
     completeCurrent(display, swap);
     display.swap_begin_gated();       // jobDoneAction's completion tail
     assert(display.familyCompletions == 1 && display.fSwapTimeline->completionVbl.left == 2);
@@ -824,12 +830,12 @@ static void testWaitingSwapPowersOff(IOInterruptEventSource &irq)
     display.swap_begin_gated();
     IOMFBSwapIORequest swap{};
     display.fPipe.refreshLeft = 0;
-    display.fWaitingSwap = &swap;
+    display.fPipe.pending = true;
     display.swap_begin_gated();
     assert(!display.fVblIdle && display.fVblankArmed);
 
     display.publishDisplayPower(false);                   // active waiting swap: the old gate missed this
-    display.fWaitingSwap = nullptr;
+    display.fPipe.pending = false;
     completeCurrent(display, swap);             // queued jobDoneAction completion while dark
     display.swap_begin_gated();
     const uint64_t before = display.vsyncs;
@@ -872,9 +878,9 @@ static void testCompletionResult()
         assert(display.swapState.completedSwapID == 11 && display.vsyncs == 1);   // noteComplete, and the waiters are woken
 
         cursor.id = 12;
-        display.fSwapTimeline->markCursorSwap(12);
+        display.fSwapTimeline->completingCursor = true;
         completeCurrent(display, cursor);
-        assert(display.swapState.isCursorCompleted(12) && display.swapState.completedSwapID == 11 && completion.taken == 1);
+        assert(display.swapState.retired(12) && display.swapState.completedSwapID == 11 && completion.taken == 1);
 
         reason.id = 13;
         reason.dropReasons = 8;                           // the driver programs it; the family does not record its ID
@@ -895,7 +901,7 @@ static void testCursorCompletionIdleStops(IOInterruptEventSource &irq)
     IOMFBSwapIORequest cursor{};
     for (uint32_t id = 1; id <= 119; ++id) {              // one second of coalesced pointer moves at 120 Hz
         cursor.id = id;
-        display.fSwapTimeline->markCursorSwap(id);
+        display.fSwapTimeline->completingCursor = true;
         completeCurrent(display, cursor);
         display.swap_begin_gated();
     }
@@ -969,7 +975,7 @@ static void testCompletionCounter()
     for (uint32_t id = 1; id <= 3; ++id)
         complete(id);
     assert(completion.taken == 3);
-    display.fSwapTimeline->markCursorSwap(4);
+    display.fSwapTimeline->completingCursor = true;
     complete(4);                                          // cursor-only
     display.familyRetires = false;
     complete(5);                                          // failed

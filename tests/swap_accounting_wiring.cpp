@@ -2,6 +2,7 @@
 // Run the composer's actual gate hooks against synchronous family doubles.
 #include "GopSwapAccounting.h"
 #include "GopFrameInfo.h"
+#include "SwapChainTimeline.h"
 #include <cassert>
 #include <cstdio>
 #include <string>
@@ -14,6 +15,7 @@ struct IOMFBSwapIORequest {
 };
 struct IOMFBSwapIORequestHeadName {};
 using IOMFBSwapCompletionState = unsigned;
+constexpr auto kSwapNext = &IOMFBSwapIORequest::next;
 constexpr auto kSwapID = &IOMFBSwapIORequest::id;
 static int threadToken;
 static const void *current_thread() { return &threadToken; }
@@ -69,7 +71,7 @@ struct IOMobileFramebufferLegacy {
 #include "swap_accounting_aliases.inc"
 
 struct NativeGopDisplay : IOMobileFramebufferLegacy {
-    struct State { gopaccount::Accounting accounting; } state, *fSwapTimeline = &state;
+    struct State : gopswap::SwapChainTimeline { gopaccount::Accounting accounting; } state, *fSwapTimeline = &state;
     uint64_t fSubmitted = 0;
     int fCopyLock = 0;
     gopframeinfo::Stats fFrameInfoStats;
@@ -107,12 +109,12 @@ int main()
     assert(d.swap_cancel(0) == -7 && d.swap_cancel(5) == 0);
     assert(!d.abort_swap_gated(d.head, nullptr, 6));
     assert(d.swap_cancel_all(100) == 21);
-    assert(d.releases == 9 && d.wakes == 7 && d.boolCalls == 2);
+    assert(d.releases == 9 && d.wakes == 9 && d.boolCalls == 2);
     assert(!a.pending() && a.accounted() == d.fSubmitted && a.queue.family.total() == 9);
     d.report();
     assert(logLines.find("driver=0 family=9") != std::string::npos);
     assert(logLines.find("obsolete=2 noop=1 marked=1 dummy=1 clear=0") != std::string::npos);
     assert(logLines.find("cancel=3 abort=0 expiry=1 reject=0 cancel_calls=3") != std::string::npos);
     assert(!locked && a.delivery.start == 10);
-    std::puts("wiring: 9 verified, 9 released, 7 wakes, 2 direct bool drops, 0 outstanding");
+    std::puts("wiring: 9 verified, 9 released, 9 wakes, 2 direct bool drops, 0 outstanding");
 }

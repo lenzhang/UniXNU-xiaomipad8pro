@@ -381,6 +381,14 @@ struct Latch {
   uint32_t us = 0, irqs = 0, slices = 0, flush = 0;
   uint32_t mask = 0;       // the CTL_FLUSH bits this flush wrote (the base plan's, the cursor's, or both)
   uint32_t frame = 0;      // INTF1's FRAME_COUNT at the latch as observed (0: no flush went out)
+  uint64_t latchTimeAbs = 0, latchSeq = 0;
+
+  void publish(PianoDpuFlipRequest &request) const
+  {
+    request.latchFrame = frame;
+    request.latchTimeAbs = ok ? latchTimeAbs : 0;
+    request.latchSeq = ok ? latchSeq : 0;
+  }
 };
 static_assert(kPianoDpuCursorPipeFlush == overlay::kCursorFlush, "the client's cursor pipe flush bit is DMA4's (DpuHw.h kPipes)");
 
@@ -509,9 +517,7 @@ class Flipper {
   uint64_t latchAnchorUs = 0;
   uint32_t latchAnchorClocks = 0;
   uint64_t latchCoarseSleeps = 0, latchFineSleeps = 0, latchCoarseOvershoots = 0;
-  bool cursorDisplayOn = true, cursorStaged = false, cursorAsyncPending = false;
-  uint64_t cursorAsyncSinceUs = 0;
-  uint32_t cursorAsyncFrame = 0;
+  bool cursorDisplayOn = true, cursorStaged = false;
   overlay::CursorTarget cursorShown;
   Latch lastLatch;             // the flush present() answered last: a clear or display op reports its mask and frame (the flip trace)
   overlay::Plan cursorBase, cursorBaseBgra;
@@ -521,6 +527,7 @@ class Flipper {
     scaler::YuvProgram pipe[2];
   } yuvBase;
   smmu::Slot cursorSlots[smmu::kCursorSlots];
+  uint64_t cursorClock = 0, cursorBackingBytes[smmu::kCursorSlots]{};
   struct MixerBlank {
     uint64_t source, border;
     uint32_t selector, color0, color1;
@@ -939,7 +946,17 @@ class Flipper {
     const uint64_t configured = uint64_t(cfg.latchMs) * 1000, frames = 2ull * framePeriodUs + 2000;
     return framePeriodUs && frames > configured ? frames : configured;
   }
-  Latch waitLatch(uint32_t flush)
+  // A bonded drain can span another edge. Keep the interrupt of CTL
+  // acceptance, and never reuse a previous frame's timestamp on a poll.
+  void captureEdge(Latch &l, uint64_t beforeSeq)
+  {
+    const uint64_t seq = hw.lastVsyncSeq();
+    if (seq != beforeSeq) {
+      l.latchTimeAbs = hw.lastVsyncAbs();
+      l.latchSeq = seq;
+    }
+  }
+  Latch waitLatch(uint32_t flush, uint64_t beforeSeq = 0)
   {
     Latch l;
     const uint64_t t0 = hw.nowUs(), limit = latchLimitUs();
@@ -951,6 +968,7 @@ class Flipper {
       l.us = uint32_t(dt);
       if (!(l.flush & flush)) {
         if (poll.clocks && l.slices) finishLatchPoll(poll, t0 + dt, dt >= limit);
+        captureEdge(l, beforeSeq);
         l.ok = true;
         return l;
       }
@@ -971,7 +989,7 @@ class Flipper {
     const uint64_t configured = latchLimitUs();
     return frames > configured ? frames : configured;
   }
-  Latch waitDirectLatch(uint64_t limit)
+  Latch waitDirectLatch(uint64_t limit, uint64_t beforeSeq = 0)
   {
     Latch l;
     const uint64_t start = hw.nowUs();
@@ -998,6 +1016,7 @@ class Flipper {
           left = a;
           right = b;
           accepted = true;
+          captureEdge(l, beforeSeq);
           l.frame = a;   // the acceptance edge, including counter wrap through zero
           l.acceptedFrame = true;
         }
@@ -1082,22 +1101,10 @@ class Flipper {
     return l;
   }
 
-  void refreshCursorAsync()
-  {
-    if (!cursorAsyncPending) return;
-    if (!(hw.rd(path.flushPa()) & overlay::kCursorFlush)) {
-      cursorAsyncPending = false;
-      cursorAsyncSinceUs = 0;
-      rec.cursorHeld = -1;
-    }
-  }
-
-  enum class CursorUpdate { sync, async, position };
   Latch present(const Target *frame, uint32_t flush, bool requireFrame, const overlay::CursorTarget *cursor,
-                PianoDpuCursorResult *result, bool flushCursor = false, CursorUpdate update = CursorUpdate::sync)
+                PianoDpuCursorResult *result, bool flushCursor = false)
   {
     using Result = PianoDpuCursorResult;
-    refreshCursorAsync();
     const uint32_t cursorMask = cursor ? (cursorStaged ? overlay::kCursorStageFlush :
                                         overlay::cursorFlush(cursorShown, *cursor, flushCursor)) : 0;
     // Every answer passes done(): a request's flushMask and latchFrame (the flip trace) are read from it.
@@ -1112,38 +1119,10 @@ class Flipper {
     const bool retire = cursorMask && (cursorStaged || (cursorShown.visible() && cursorShown.slot != cursor->slot));
     const uint64_t ctl = path.flushPa() - kCtlFlush;
     const bool stages = cursorMask == overlay::kCursorStageFlush;   // the mixer stage is written: a show, a hide, a repair
-    const bool asyncStuck = cursorAsyncPending && (hw.nowUs() - cursorAsyncSinceUs >= latchLimitUs());
-    // Same-slot visible cursor-only update: write the cursor SSPP shadow registers and set CTL_FLUSH bit 13
-    // asynchronously without waiting for VBlank (matching drm/msm legacy cursor plane updates). Show, hide,
-    // glyph-slot switch, base flips, and a stuck prior async flush stay synchronous.
-    const bool doAsync = update != CursorUpdate::sync && !frame && !flush && !requireFrame && !retire && !cursorStaged &&
-                         cursorMask == overlay::kCursorFlush && cursor && cursor->visible() && !asyncStuck;
-    if (update == CursorUpdate::position && !doAsync) {
-      if (asyncStuck) routeChanged();   // what the pipe holds of the pending words is not known
-      if (result) *result = Result::latch;
-      return {.ok = false};
-    }
-    // A pending flush can latch between any two shadow writes. Drain it before replacing a source word: a clipped mix of
-    // old SRC_XY and new SRC_SIZE (or a new address/stride) can fetch beyond the glyph and its four guard pages.
-    const bool rewritesCursorSource = cursorMask && cursor->visible() &&
-                                      (!cursorShown.visible() || cursorShown.addr != cursor->addr ||
-                                       cursorShown.stride != cursor->stride || cursorShown.rect.src != cursor->rect.src);
-    if (cursorAsyncPending && rewritesCursorSource) {
-      vsyncOn();
-      Latch prior = waitLatch(overlay::kCursorFlush);
-      vsyncOff();
-      if (!prior.ok) {
-        if (result) *result = Result::latch;
-        return done(prior);
-      }
-      cursorAsyncPending = false;
-      cursorAsyncSinceUs = 0;
-      rec.cursorHeld = -1;
-    }
     if (cursorMask) {
       // A failed readback can leave partially staged shadow registers.
       // Remember the write before touching either mixer.
-      if (!doAsync) cursorStaged = true;
+      cursorStaged = true;
       if (cursor->visible() && !overlay::cursorPipe(hw, cursorShown, *cursor)) {
         cursorStaged = true;
         if (result) *result = Result::readback;
@@ -1157,29 +1136,21 @@ class Flipper {
         return done({.ok = false, .readback = true});
       }
     }
-    if (doAsync) {
-      hw.wr(path.flushPa(), cursorMask);
-      hw.barrier();
-      cursorShown = *cursor;
-      if (!cursorAsyncPending) {
-        cursorAsyncPending = true;
-        cursorAsyncSinceUs = hw.nowUs();
-      }
-      cursorAsyncFrame = frames();
-      return done({.ok = true, .frame = cursorAsyncFrame});
-    }
-    const uint32_t waitMask = flush | cursorMask | (cursorAsyncPending ? overlay::kCursorFlush : 0u);
+    // Submission stays nonblocking on the work loop. The worker owns this
+    // transaction through CTL_FLUSH clearing, including a pure OUT_XY move.
+    const uint32_t waitMask = flush | cursorMask;
     vsyncOn();
     if (frame) programFrame(*frame);
     hw.barrier();
     const bool sample = presentTiming.pending && frame && frame->surface && flush;
     const uint32_t frameBefore = sample ? frames() : 0;
     const uint64_t flushUs = sample ? hw.nowUs() : 0;
+    const uint64_t beforeSeq = hw.lastVsyncSeq();
     hw.wr(path.flushPa(), flush | cursorMask);
     hw.barrier();
     // A second edge drains a replaced glyph before its IOVA can be recycled.
-    Latch l = requireFrame || retire ? waitDirectLatch(scalerStaged ? scalerLatchLimitUs() : latchLimitUs())
-                                    : waitLatch(waitMask);
+    Latch l = requireFrame || retire ? waitDirectLatch(scalerStaged ? scalerLatchLimitUs() : latchLimitUs(), beforeSeq)
+                                    : waitLatch(waitMask, beforeSeq);
     if (sample) {
       presentTiming.flush(flushUs);
       if (l.ok && !l.acceptedFrame) {
@@ -1189,11 +1160,6 @@ class Flipper {
       presentTiming.latch(l, frameBefore);
     }
     vsyncOff();
-    if (l.ok && cursorAsyncPending && ((waitMask & overlay::kCursorFlush) || !(l.flush & overlay::kCursorFlush))) {
-      cursorAsyncPending = false;
-      cursorAsyncSinceUs = 0;
-      rec.cursorHeld = -1;
-    }
     if (cursorMask) {
       if (l.ok && stages && !overlay::cursorStageReads(hw, ctl, cursor->visible())) {
         l.ok = false;
@@ -1499,6 +1465,7 @@ class Flipper {
                        const UbwcFrame *ubwc = nullptr)
   {
     const uint64_t t0 = hw.nowUs();
+    r.latchTimeAbs = r.latchSeq = 0;
     r.latchUs = r.workUs = 0;
     if (state != State::ready) return refuse(r, kPianoDpuFlipOff);
     // A suspended engine (giveUp) serves nothing until its quiet time passed; the request that comes then is the re-arm flip.
@@ -1599,9 +1566,9 @@ class Flipper {
     if (s == slots.shown && !bootPending && current.video.scaled() == t.video.scaled() && current.ubwc == t.ubwc &&
         sameTarget(current, t)) {
       Latch c{};
-      if (cursor) c = present(nullptr, 0, false, cursor, cursorResult, false, CursorUpdate::async);
+      if (cursor) c = present(nullptr, 0, false, cursor, cursorResult);
       r.flushMask = c.mask;   // a reshow flushes the cursor's bits alone (none without a cursor update)
-      r.latchFrame = c.frame;
+      c.publish(r);
       if (cursor && !c.ok) {
         // A word that did not read back leaves the stage unknown: the memory safety's revert. A latch that did not come drops
         // this cursor update alone (the frame under it is unchanged and stays shown).
@@ -1631,7 +1598,7 @@ class Flipper {
       return r.result;
     }
     const bool isolated = producerComplete && !cursor && !video && !ubwc && !rearm && !rec.held &&
-                          !bootPending && slots.pending < 0 && !cursorShown.visible() && !cursorAsyncPending &&
+                          !bootPending && slots.pending < 0 && !cursorShown.visible() &&
                           !cursorStaged && !videoStaged && !scalerStaged && !ubwcStaged && !panelRecoveryUsed &&
                           !(hw.smmuRd(plan.cb + smmu::kFsr) & smmu::kFsrFaults);
     submitted[s] = t;
@@ -1646,7 +1613,7 @@ class Flipper {
     const Latch l = flushTo(t, transitionFlush(t), cursor, cursorResult);
     r.latchUs = l.us;
     r.flushMask = l.mask;
-    r.latchFrame = l.frame;
+    l.publish(r);
     if (!l.ok) {
       if (fsr() & smmu::kFsrFaults) {
         revert("SMMU fault without a confirmed latch");
@@ -1717,6 +1684,7 @@ class Flipper {
   uint32_t toBoot(PianoDpuFlipRequest &r, bool keepCursor = false)
   {
     r.result = kPianoDpuFlipShown;
+    r.latchTimeAbs = r.latchSeq = 0;
     r.latchUs = r.workUs = 0;
     if (directBusy()) return r.result = kPianoDpuFlipPaused;
     const bool yieldCursor = cursorShown.visible() && cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe);
@@ -1736,7 +1704,7 @@ class Flipper {
       late = l.ok;
     }
     r.flushMask = l.mask;
-    r.latchFrame = l.frame;
+    l.publish(r);
     if (late) {
       // Flips off for the boot or suspended with the boot framebuffer on the panel: the request stands either way.
       if (!troubled("the flip back to the boot framebuffer was late", "it latched at its second flush", true))
@@ -1759,6 +1727,7 @@ class Flipper {
   {
     if (r.size < sizeof(PianoDpuFlipRequest) || r.version != kPianoDpuFlipVersion) return r.result = kPianoDpuFlipVersionMismatch;
     if (quarantined()) {
+      r.latchTimeAbs = r.latchSeq = 0;
       r.latchUs = r.workUs = 0;
       return r.result = kPianoDpuFlipIndeterminate;
     }
@@ -1770,6 +1739,7 @@ class Flipper {
   uint32_t requestUbwc(UbwcRequest &u, PianoDpuCursorRequest *cursor = nullptr)
   {
     auto &r = u.flip;
+    r.latchTimeAbs = r.latchSeq = 0;
     r.latchUs = r.workUs = 0;
     if (r.size < sizeof(u) || r.version != kUbwcVersion) return r.result = kPianoDpuFlipVersionMismatch;
     if (r.surface && !r.memory) return r.result = kPianoDpuFlipMemory;
@@ -1792,11 +1762,9 @@ class Flipper {
 
   bool clearCursor()
   {
-    refreshCursorAsync();
-    if (!cursorShown.visible() && !cursorStaged && !cursorAsyncPending) return true;
+    if (!cursorShown.visible() && !cursorStaged) return true;
     if (quarantined() || directUncertain) return false;
     const overlay::CursorTarget hidden;
-    if (!cursorShown.visible() && !cursorStaged && cursorAsyncPending) cursorStaged = true;
     Latch l = present(nullptr, 0, false, &hidden, nullptr);
     if (l.ok) return true;   // the cursor's own latch: no word for the streaks (latchClean)
     if (directShown) {
@@ -1967,9 +1935,8 @@ class Flipper {
                                              : p.format[0] & ~(current.surface && path.alpha ? kFormatAlphaEnable : 0u);
       if (format != wanted) return fail(C::pipeFormat, side, format, wanted);
     }
-    refreshCursorAsync();
     return overlay::matchesSingleBase(base, unsigned(path.ctl), [&](uint64_t pa) { return hw.rd(pa); },
-                                      cursorAsyncPending ? overlay::kCursorFlush : 0u, overlay::kCursorFetch, why, true);
+                                      0u, overlay::kCursorFetch, why, true);
   }
 
   // The route check of a cursor request. Reading the route back is about a hundred register reads, so it is done when the route can
@@ -2012,11 +1979,12 @@ class Flipper {
 
   CursorResult mapCursor(PianoDpuCursorRequest &r, overlay::CursorTarget &next, bool positionOnly = false)
   {
+    constexpr unsigned kCursorAlign = 16;   // SM8750 linear cursor stride and start, DpuFlip::checkCursor
     auto &g = r.glyph;
     if (g.format != kFourccBgra || g.planes > 1) return CursorResult::format;
     const overlay::Rect glyph{r.glyphX, r.glyphY, r.glyphW, r.glyphH};
-    if (!g.width || !g.height || g.width > 128 || g.height > 128 ||
-        g.rowBytes < g.width * 4 || g.rowBytes > 0xffff || g.rowBytes % kRowAlign || g.offset % kRowAlign ||
+    if (!g.width || !g.height || g.width > kPianoDpuCursorMaxDim || g.height > kPianoDpuCursorMaxDim ||
+        g.rowBytes < g.width * 4 || g.rowBytes > 0xffff || g.rowBytes % kCursorAlign || g.offset % kCursorAlign ||
         !overlay::inside(glyph, uint32_t(g.width), uint32_t(g.height))) return CursorResult::size;
     next.rect = overlay::cursorRect(glyph, r.x, r.y);
     if (!next.visible()) return positionOnly ? CursorResult::size : CursorResult::shown;
@@ -2030,6 +1998,7 @@ class Flipper {
     for (unsigned i = first; i < end; ++i) {
       const auto &w = window(i);
       if (!w.quarantined && w.key == g.surface && w.key2 == g.memory) {
+        if (cursorBackingBytes[i - first] != length) return CursorResult::size;
         s = i;
         break;
       }
@@ -2038,8 +2007,11 @@ class Flipper {
       if (positionOnly) return CursorResult::mapping;
       for (unsigned i = first; i < end; ++i)
         if (!window(i).quarantined && int(i) != cursorShown.slot && int(i) != rec.cursorHeld) {
-          s = i;
-          if (!window(i).key) break;
+          if (!window(i).key) {
+            s = i;
+            break;
+          }
+          if (s == end || cursorClock - window(i).used > cursorClock - window(s).used) s = i;
         }
       if (s == end) return CursorResult::mapping;
       auto &w = window(s);
@@ -2063,6 +2035,8 @@ class Flipper {
         return CursorResult::mapping;
       }
     }
+    cursorBackingBytes[s - first] = length;
+    window(s).used = ++cursorClock;
     const auto &w = window(s);
     if (g.offset + bytes > uint64_t(w.pages) * 4096) return CursorResult::size;
     next.addr = smmu::windowIova(s) + uint32_t(g.offset);
@@ -2080,7 +2054,9 @@ class Flipper {
     }
     next.pixelsChanged = r.imageChanged || cursorShown.slot != next.slot || cursorShown.addr != next.addr ||
                          cursorShown.stride != next.stride || cursorShown.seed != next.seed;
-    if (next.pixelsChanged && !hw.surfaceDirectClean(tables.windowL3(s), w.pages, bytes, g.offset)) return CursorResult::clean;
+    const uint64_t start = g.offset + uint64_t(glyph.y) * g.rowBytes;
+    const uint64_t span = uint64_t(glyph.h - 1) * g.rowBytes + uint64_t(glyph.x + glyph.w) * 4;
+    if (next.pixelsChanged && !hw.surfaceDirectClean(tables.windowL3(s), w.pages, span, start)) return CursorResult::clean;
     if (!hw.surfaceDirectCurrent(g, r.glyphSeed)) return CursorResult::mapping;
     const bool sameSurface = cursorShown.visible() && window(unsigned(cursorShown.slot)).key == g.surface;
     r.newSurface = !sameSurface;
@@ -2091,6 +2067,7 @@ class Flipper {
 
   static void resetCursorOutcome(PianoDpuCursorRequest &r)
   {
+    r.frame.latchTimeAbs = r.frame.latchSeq = 0;
     r.flushed = r.moved = r.newSurface = r.newSeed = false;
     r.cacheMode = r.routeReason = 0;
   }
@@ -2136,7 +2113,7 @@ class Flipper {
     if (r.op != PianoDpuCursorOp::update) {
       const bool ok = r.op == PianoDpuCursorOp::clear ? clearCursor() : cursorDisplay(r.op == PianoDpuCursorOp::displayOn);
       r.frame.flushMask = lastLatch.mask;   // the removal's flush (a display op without a visible cursor: none)
-      r.frame.latchFrame = lastLatch.frame;
+      lastLatch.publish(r.frame);
       return r.result = ok ? R::shown : R::readback;
     }
     if ((cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe)) ||
@@ -2159,12 +2136,10 @@ class Flipper {
         return refuseCursor(reason);
       }
     } else {
-      const Latch l = present(nullptr, 0, false, &next, &r.result, false,
-                              positionOnly ? CursorUpdate::position : CursorUpdate::async);
+      const Latch l = present(nullptr, 0, false, &next, &r.result);
       r.frame.flushMask = l.mask;   // the cursor's own flush: its pipe's bit, or the mixer stage's with a show or a hide
-      r.frame.latchFrame = l.frame;
+      l.publish(r.frame);
       if (!l.ok) {
-        if (positionOnly && !l.mask) return r.result;
         if (leased) directUncertain = directFailed = true;
         else if (!l.readback) {
           // A latch that did not come: this update is dropped (refused; the plane goes off below and the caller composes the
@@ -2266,7 +2241,7 @@ class Flipper {
       const Latch l = flushTo(Target{}, directFlush, preserve ? nullptr : &hidden);
       r.latchUs = l.us;
       r.flushMask = l.mask;
-      r.latchFrame = l.frame;
+      l.publish(r);
       if (!l.ok || (fsr() & smmu::kFsrFaults) || underruns())
         return holdDirect(r);
       directShadowLatched = true;
@@ -2296,8 +2271,6 @@ class Flipper {
   overlay::Plan directBasePlan(uint32_t allowedPending = 0)
   {
     if (!directCounterVerified || !path.ok || path.ctl < 0 || path.count != 2 || cfg.flush || !bondedDirect()) return {};
-    refreshCursorAsync();
-    if (cursorAsyncPending) allowedPending |= overlay::kCursorFlush;
     const bool pendingCursor = (allowedPending & ~overlay::kCursorFlush) && cursorStaged;
     const uint64_t ctl = path.flushPa() - kCtlFlush;
     const auto read = [&](uint64_t pa) {
@@ -2401,6 +2374,7 @@ class Flipper {
   {
     auto &r = v.flip;
     v.routeReason = 0;
+    r.latchTimeAbs = r.latchSeq = 0;
     r.latchUs = r.workUs = 0;
     if (r.size < sizeof(v) || r.version != kPianoDpuVideoVersion) return r.result = kPianoDpuFlipVersionMismatch;
     if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
@@ -2456,6 +2430,7 @@ class Flipper {
 
   uint32_t requestScale(PianoDpuFlipRequest &r, bool prepare)
   {
+    r.latchTimeAbs = r.latchSeq = 0;
     r.latchUs = r.workUs = 0;
     if (r.size < sizeof(r) || r.version != kPianoDpuScaleVersion)
       return r.result = kPianoDpuFlipVersionMismatch;
@@ -2508,7 +2483,7 @@ class Flipper {
     const Latch l = flushTo(next, base.flush);
     r.latchUs = l.us;
     r.flushMask = l.mask;
-    r.latchFrame = l.frame;
+    l.publish(r);
     if (!l.ok || (fsr() & smmu::kFsrFaults) || (cfg.underrun && underruns())) {
       revert("the RGB scaler flip did not latch cleanly");
       return r.result = scalerStaged ? kPianoDpuFlipIndeterminate : kPianoDpuFlipLatch;
@@ -2534,6 +2509,7 @@ class Flipper {
   uint32_t requestDirect(PianoDpuDirectRequest &request, PianoDpuCursorRequest *cursor = nullptr, bool keepCursor = false)
   {
     auto &r = request.flip;
+    r.latchTimeAbs = r.latchSeq = 0;
     r.latchUs = r.workUs = 0;
     if (r.size < sizeof(request) || r.version != kPianoDpuDirectVersion) return r.result = kPianoDpuFlipVersionMismatch;
     if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
@@ -2610,7 +2586,7 @@ class Flipper {
                            &nextCursor, hasCursor ? &cursor->result : nullptr, hasCursor);
     r.latchUs = l.us;
     r.flushMask = l.mask;
-    r.latchFrame = l.frame;
+    l.publish(r);
     if (!l.ok || (fsr() & smmu::kFsrFaults) || underruns() || !hw.surfaceDirectProducer(request))
       return holdDirect(r);
 
@@ -2817,9 +2793,8 @@ class Flipper {
   // word of it did not read back (or the UBWC decoder did not confirm off): the registers are not what software shows.
   Latch settle(bool frame)
   {
-    refreshCursorAsync();
     const uint64_t ctl = path.flushPa() - kCtlFlush;
-    if (cursorStaged || cursorAsyncPending || rec.cursorHeld >= 0) {
+    if (cursorStaged || rec.cursorHeld >= 0) {
       cursorStaged = true;   // the stage words go with this flush, whatever cursorFlush says of an unchanged cursor
       // Every word of the cursor shown, read back here: present sees no change in it and reads none.
       if (cursorShown.visible() && !overlay::cursorPipe(hw, overlay::CursorTarget{}, cursorShown)) return {.ok = false, .readback = true};
@@ -2960,7 +2935,7 @@ class Flipper {
     ++rec.gaveUp;
     ++st.gaveUps;
     hw.note("recovery: gave up flips (%u): %s (%u in a row): the pipes back to the boot framebuffer", rec.gaveUp, what, streak);
-    const bool hasCursor = cursorShown.visible() || cursorStaged || cursorAsyncPending;
+    const bool hasCursor = cursorShown.visible() || cursorStaged;
     const overlay::CursorTarget hidden;
     const Latch l = flushTo(Target{}, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0, hasCursor ? &hidden : nullptr);
     if (!l.ok) {
@@ -3015,7 +2990,7 @@ class Flipper {
   {
     hw.note("revert: %s: the pipes back to the boot framebuffer", why);
     fail(why);
-    const bool hasCursor = cursorShown.visible() || cursorStaged || cursorAsyncPending;
+    const bool hasCursor = cursorShown.visible() || cursorStaged;
     const overlay::CursorTarget hidden;
     const bool fault = smmuOn && (hw.smmuRd(plan.cb + smmu::kFsr) & smmu::kFsrFaults);
     const uint32_t mask = scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : fault ? path.flushMask : 0;

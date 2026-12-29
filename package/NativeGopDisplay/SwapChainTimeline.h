@@ -18,8 +18,9 @@ constexpr uint32_t kSwapWaitPowerOn = 3u;
 constexpr uint32_t kSwapWaitPowerOff = 4u;
 constexpr uint32_t kSwapWaitForVblank = 1u << 3;
 
-// Linux drivers/gpu/drm/panel/panel-novatek-nt36536.c csot_xn242_modes: 120 Hz VBlank = 8.33 ms (3 VBlanks = 25 ms).
-constexpr uint64_t kMaxInFlightWaitNs = 25000000ULL;
+// The caller's timeout is in ms and 0 sets no deadline: IOMobileFramebufferLegacy::swap_wait_gated (27.3, 0xfffffe000ac27bb4),
+// clock_interval_to_deadline(timeout, kMillisecondScale).
+constexpr uint64_t kNsPerMs = 1000000ULL;
 
 constexpr bool isPowerWaitOption(uint32_t options)
 {
@@ -43,238 +44,166 @@ enum class WaitVerdict : uint8_t {
     NonBlockingBusy,
     BlockForRetirement,
     DelegatePowerState,
+    TimedOut,   // the caller's deadline passed before the swap retired or the VBlank came: kIOReturnTimeout
 };
 
 struct WaitDecision {
     WaitVerdict verdict = WaitVerdict::CompleteNow;
-    uint64_t waitBudgetNs = 0;
+    uint64_t waitBudgetNs = 0;   // BlockForRetirement: the caller's timeout; 0 waits without a deadline
     uint64_t vblankCount = 0;
     uint64_t vblankTimestampNs = 0;
 };
 
+// A swap is complete once the family completed, dropped or aborted that swap itself. Completions come out of submission order (the
+// family puts priority swaps at the head of its queue, and a swap with no render fence passes one that waits for its renderer), so no
+// single "last completed" number can stand for the swaps before it.
 struct SwapChainTimeline {
+    static constexpr unsigned kOutstanding = 64;   // the family keeps far fewer swaps queued and in flight
     uint32_t submittedSwapID = 0;
-    uint32_t completedSwapID = 0;
+    uint32_t outstanding[kOutstanding]{};   // submitted and not finished; 0: a free entry
+    unsigned outstandingCount = 0;
+    uint64_t evicted = 0;      // outstanding swaps forgotten to make room
+    uint64_t reconciled = 0;   // outstanding swaps an idle pipeline finished without their own completion
     uint64_t vblankCount = 0;
     uint64_t lastVblankTimestampNs = 0;
-    // The last swaps the family aborted (dropObsoleteSwaps_gated, swap_cancel*): diagnostics only. An aborted swap was never shown,
-    // so it never retires by itself: its wait ends once a later swap latched (completedSwapID passes it), once the queue is idle, or
-    // at the wait's budget (evaluate). It used to retire at the abort; with the display hold (2026-12-14) that answered WindowServer
-    // "shown" for a held swap the family dropped before it was ever programmed (ANALYSIS-display-hold-fix-1214).
-    uint32_t abortedIDs[4]{};
-    uint8_t abortedWrite = 0;
-    // Cursor-only swaps head-insert ahead of queued base swaps in IOMobileFramebufferLegacy's kSwapQueueFirst.
-    // Completing a cursor-only swap records its ID here without advancing completedSwapID (the base-swap high-water
-    // mark), so swap_wait() on an older queued base swap still blocks and backpressure holds.
-    uint32_t completedCursorIDs[32]{};
-    uint8_t cursorWrite = 0;
-    uint32_t activeCursorSwapID = 0;
-    uint32_t pendingSwaps[16]{};
-    uint8_t pendingCount = 0;
-    bool pendingOverflow = false;
     bool hasSubmitted = false;
+
+    // Piano's display holds: a dropped base can leave its predecessor on
+    // scanout. Its release wait follows the replacing base or an idle queue.
+    // A live request always depends on its own ID, even across this latch.
+    uint32_t completedSwapID = 0;
     bool hasCompleted = false;
-    // Waits whose target the family had aborted, and how each ended (waitForSwap_gated): latched (a later swap was shown), idle
-    // (nothing left in flight), timedOut (the budget). Diagnostics for the periodic queue line.
+    uint32_t abortedIDs[kOutstanding]{};
+    unsigned abortedWrite = 0;
+    bool cursor[kOutstanding]{};
     struct DroppedWaits {
         uint64_t waits = 0, latched = 0, idle = 0, timedOut = 0;
     } droppedWaits;
+
+    constexpr bool isAborted(uint32_t id) const
+    {
+        for (auto aborted : abortedIDs)
+            if (id && id == aborted) return true;
+        return false;
+    }
+
+    constexpr void markCursorSwap(uint32_t id)
+    {
+        for (unsigned i = 0; i < kOutstanding; ++i)
+            if (id && outstanding[i] == id) cursor[i] = true;
+    }
+
+    constexpr bool hasPendingBase() const
+    {
+        for (unsigned i = 0; i < kOutstanding; ++i)
+            if (outstanding[i] && !cursor[i]) return true;
+        return false;
+    }
+
+    constexpr void onAbortSwap(uint32_t id)
+    {
+        noteFinished(id);
+        if (id && !isAborted(id))
+            abortedIDs[abortedWrite++ % kOutstanding] = id;
+    }
+
+    constexpr void noteComplete(uint32_t id, uint64_t stamp = 0)
+    {
+        noteFinished(id, stamp);
+        if (!id) return;
+        if (!hasCompleted || seqAfter(id, completedSwapID)) {
+            completedSwapID = id;
+            hasCompleted = true;
+        }
+        for (auto &aborted : abortedIDs)
+            if (aborted && seqAtLeast(id, aborted)) aborted = 0;
+    }
 
     constexpr void reset()
     {
         *this = SwapChainTimeline{};
     }
 
-    constexpr bool isAborted(uint32_t swapID) const
+    constexpr bool isOutstanding(uint32_t swapID) const
     {
         if (!swapID)
             return false;
-        for (uint32_t id : abortedIDs) {
+        for (uint32_t id : outstanding) {
             if (id == swapID)
                 return true;
         }
         return false;
-    }
-
-    constexpr bool isCursorCompleted(uint32_t swapID) const
-    {
-        if (!swapID)
-            return false;
-        for (uint32_t id : completedCursorIDs) {
-            if (id == swapID)
-                return true;
-        }
-        return false;
-    }
-
-    constexpr void clearCursorCompleted(uint32_t swapID)
-    {
-        if (!swapID)
-            return;
-        for (uint32_t &id : completedCursorIDs) {
-            if (id == swapID)
-                id = 0;
-        }
-    }
-
-    constexpr void addPending(uint32_t swapID)
-    {
-        if (!swapID)
-            return;
-        if ((hasCompleted && seqAtLeast(completedSwapID, swapID)) || isCursorCompleted(swapID))
-            return;
-        for (uint8_t i = 0; i < pendingCount; ++i) {
-            if (pendingSwaps[i] == swapID)
-                return;
-        }
-        if (pendingCount < 16u)
-            pendingSwaps[pendingCount++] = swapID;
-        else
-            pendingOverflow = true;
-    }
-
-    constexpr void removePending(uint32_t swapID)
-    {
-        if (!swapID)
-            return;
-        for (uint8_t i = 0; i < pendingCount; ++i) {
-            if (pendingSwaps[i] == swapID) {
-                pendingSwaps[i] = pendingSwaps[--pendingCount];
-                pendingSwaps[pendingCount] = 0;
-                return;
-            }
-        }
-    }
-
-    constexpr void prunePendingAtOrBefore(uint32_t completedID)
-    {
-        uint8_t write = 0;
-        for (uint8_t i = 0; i < pendingCount; ++i) {
-            if (!seqAtLeast(completedID, pendingSwaps[i]))
-                pendingSwaps[write++] = pendingSwaps[i];
-        }
-        for (uint8_t i = write; i < pendingCount; ++i)
-            pendingSwaps[i] = 0;
-        pendingCount = write;
-        if (pendingCount == 0 && (!hasSubmitted || seqAtLeast(completedID, submittedSwapID)))
-            pendingOverflow = false;
-    }
-
-    constexpr bool hasPendingBase() const
-    {
-        return pendingCount > 0 || pendingOverflow;
-    }
-
-    constexpr bool isMarkedCursorSwap(uint32_t swapID) const
-    {
-        return swapID != 0 && activeCursorSwapID == swapID;
-    }
-
-    constexpr void markCursorSwap(uint32_t swapID)
-    {
-        if (!swapID)
-            return;
-        activeCursorSwapID = swapID;
-        removePending(swapID);
     }
 
     constexpr void noteSubmit(uint32_t swapID)
     {
         if (!swapID)
             return;
-        for (uint32_t &id : abortedIDs) {
-            if (id == swapID)
-                id = 0;
-        }
-        clearCursorCompleted(swapID);
-        addPending(swapID);
+        // A fresh queue cannot inherit a previous queue's release debt.
+        for (auto &aborted : abortedIDs)
+            if (!outstandingCount || aborted == swapID) aborted = 0;
         if (!hasSubmitted || seqAfter(swapID, submittedSwapID)) {
             submittedSwapID = swapID;
             hasSubmitted = true;
+        }
+        if (isOutstanding(swapID))
+            return;
+        if (outstandingCount == kOutstanding) {
+            unsigned oldest = 0;
+            for (unsigned i = 1; i < kOutstanding; ++i) {
+                if (seqAfter(outstanding[oldest], outstanding[i]))
+                    oldest = i;
+            }
+            outstanding[oldest] = 0;
+            --outstandingCount;
+            ++evicted;
+        }
+        for (uint32_t &id : outstanding) {
+            if (!id) {
+                cursor[&id - outstanding] = false;
+                id = swapID;
+                ++outstandingCount;
+                return;
+            }
         }
     }
 
     constexpr void rollbackSubmit(uint32_t failedSwapID, uint32_t prevSubmitted, bool prevHadSubmitted)
     {
-        removePending(failedSwapID);
+        noteFinished(failedSwapID);
         if (failedSwapID && hasSubmitted && submittedSwapID == failedSwapID) {
             submittedSwapID = prevSubmitted;
             hasSubmitted = prevHadSubmitted;
         }
     }
 
-    constexpr void advanceBaseCompleted(uint32_t swapID)
-    {
-        if (!swapID)
-            return;
-        clearCursorCompleted(swapID);
-        if (activeCursorSwapID == swapID)
-            activeCursorSwapID = 0;
-        if (!hasCompleted || seqAfter(swapID, completedSwapID)) {
-            completedSwapID = swapID;
-            hasCompleted = true;
-        }
-        if (!hasSubmitted || seqAfter(completedSwapID, submittedSwapID)) {
-            submittedSwapID = completedSwapID;
-            hasSubmitted = true;
-        }
-        prunePendingAtOrBefore(completedSwapID);
-        for (uint32_t &id : abortedIDs) {
-            if (id && seqAtLeast(completedSwapID, id))
-                id = 0;
-        }
-    }
-
-    constexpr void syncCompleted(uint32_t familyLastCompleted)
-    {
-        if (!familyLastCompleted)
-            return;
-        // IOMobileFramebufferLegacy writes kLastCompletedSwap on cursor-only swaps too; ignore it so a
-        // head-inserted cursor completion never retires older queued base swaps.
-        if (isCursorCompleted(familyLastCompleted) || familyLastCompleted == activeCursorSwapID)
-            return;
-        advanceBaseCompleted(familyLastCompleted);
-    }
-
-    // swap_cancel / swap_cancel_all / abort_swap_gated removals from kSwapQueueFirst or kFenceQueueFirst do not invoke
-    // swap_complete_gated or advance kLastCompletedSwap, and they retire nothing here either: completedSwapID moves only with a real
-    // completion (the latch), so a swap retires as shown only once it, or a later swap, was shown. The abort is only remembered.
-    constexpr void onAbortSwap(uint32_t abortedID)
-    {
-        removePending(abortedID);
-        if (activeCursorSwapID == abortedID)
-            activeCursorSwapID = 0;
-        if (abortedID && !isAborted(abortedID) && !isCursorCompleted(abortedID) &&
-            !(hasCompleted && seqAtLeast(completedSwapID, abortedID)))
-            abortedIDs[abortedWrite++ & 3u] = abortedID;
-    }
-
-    constexpr void noteComplete(uint32_t swapID, uint64_t latchTimestampNs = 0)
-    {
-        if (latchTimestampNs > lastVblankTimestampNs)
-            lastVblankTimestampNs = latchTimestampNs;
-        advanceBaseCompleted(swapID);
-    }
-
-    constexpr void noteCursorComplete(uint32_t swapID, uint64_t latchTimestampNs = 0)
+    constexpr void noteFinished(uint32_t swapID, uint64_t latchTimestampNs = 0)
     {
         if (latchTimestampNs > lastVblankTimestampNs)
             lastVblankTimestampNs = latchTimestampNs;
         if (!swapID)
             return;
-        if (!isCursorCompleted(swapID))
-            completedCursorIDs[cursorWrite++ & 31u] = swapID;
-        removePending(swapID);
-        for (uint32_t &id : abortedIDs) {
-            if (id == swapID)
+        for (uint32_t &id : outstanding) {
+            if (id == swapID) {
                 id = 0;
+                --outstandingCount;
+                return;
+            }
         }
-        if (activeCursorSwapID == swapID)
-            activeCursorSwapID = 0;
-        if (!hasSubmitted || seqAfter(swapID, submittedSwapID)) {
-            submittedSwapID = swapID;
-            hasSubmitted = true;
-        }
+    }
+
+    // Nothing queued, in flight or being submitted: whatever is still outstanding finished unseen.
+    constexpr void reconcileIdleQueue()
+    {
+        reconciled += outstandingCount;
+        for (uint32_t &id : outstanding)
+            id = 0;
+        outstandingCount = 0;
+    }
+
+    constexpr bool retired(uint32_t swapID) const
+    {
+        return hasSubmitted && seqAtLeast(submittedSwapID, swapID) && !isOutstanding(swapID);
     }
 
     constexpr void noteVblank(uint64_t hwSeq, uint64_t edgeTimestampNs)
@@ -287,17 +216,20 @@ struct SwapChainTimeline {
             lastVblankTimestampNs = edgeTimestampNs;
     }
 
-    // Linux drivers/gpu/drm/panel/panel-novatek-nt36536.c csot_xn242_modes: cap in-flight wait to 25 ms (3 VBlanks at 120 Hz).
-    static constexpr uint64_t computeWaitBudgetNs(uint32_t timeoutMs)
-    {
-        if (timeoutMs == 0)
-            return kMaxInFlightWaitNs;
-        const uint64_t requestedNs = static_cast<uint64_t>(timeoutMs) * 1000000ULL;
-        return requestedNs < kMaxInFlightWaitNs ? requestedNs : kMaxInFlightWaitNs;
-    }
+    static constexpr uint64_t computeWaitBudgetNs(uint32_t timeoutMs) { return uint64_t(timeoutMs) * kNsPerMs; }
 
     constexpr WaitDecision evaluate(uint32_t targetSwapID, uint32_t options, uint32_t timeoutMs,
-                                    uint64_t entryVblankCount, bool queueActive) const
+                                    uint64_t entryVblankCount, bool queueActive, bool deadlinePassed = false) const
+    {
+        WaitDecision out = decide(targetSwapID, options, timeoutMs, entryVblankCount, queueActive);
+        if (out.verdict == WaitVerdict::BlockForRetirement && deadlinePassed)
+            out.verdict = WaitVerdict::TimedOut;
+        return out;
+    }
+
+private:
+    constexpr WaitDecision decide(uint32_t targetSwapID, uint32_t options, uint32_t timeoutMs,
+                                  uint64_t entryVblankCount, bool queueActive) const
     {
         WaitDecision out{};
         out.vblankCount = vblankCount;
@@ -312,20 +244,14 @@ struct SwapChainTimeline {
         const uint32_t mode = options & kSwapWaitModeMask;
 
         if (targetSwapID != 0) {
-            // A retired swapID (it or a later base swap was shown, or this exact cursor-only swap completed) succeeds
-            // at once across all SkyLight option modes and flag bits. An aborted swap stays in flight while any base
-            // swap remains pending, and retires once a later base swap latches or no base swap remains in flight.
-            if (hasCompleted && seqAtLeast(completedSwapID, targetSwapID)) {
+            // A finished swapID succeeds at once across all SkyLight option modes and flag bits.
+            const bool held = queueActive && isAborted(targetSwapID) && hasPendingBase();
+            if (!held && retired(targetSwapID)) {
                 out.verdict = WaitVerdict::CompleteNow;
                 return out;
             }
-            if (isCursorCompleted(targetSwapID)) {
-                out.verdict = WaitVerdict::CompleteNow;
-                return out;
-            }
-            const bool activeForTarget = !hasSubmitted ? queueActive
-                                                       : (isAborted(targetSwapID) ? (queueActive && hasPendingBase()) : queueActive);
-            const bool inFlight = activeForTarget && (!hasSubmitted || seqAtLeast(submittedSwapID, targetSwapID));
+            const bool inFlight = isOutstanding(targetSwapID) ||
+                                  (queueActive && (!hasSubmitted || seqAtLeast(submittedSwapID, targetSwapID)));
             if (inFlight) {
                 if (nonBlocking) {
                     out.verdict = WaitVerdict::NonBlockingBusy;
@@ -339,7 +265,7 @@ struct SwapChainTimeline {
             return out;
         }
 
-        const bool pipelineIdle = !queueActive;
+        const bool pipelineIdle = !queueActive && !outstandingCount;
         if (mode == kSwapWaitAllCompleted) {
             if (pipelineIdle) {
                 out.verdict = WaitVerdict::CompleteNow;

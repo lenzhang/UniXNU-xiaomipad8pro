@@ -227,6 +227,9 @@ class KernelHw {
   pianoirq::MissGuard miss = pianoirq::missGuard(3);
   volatile uint32_t sticky = 0;
   uint32_t seen = 0;
+  uint64_t vsyncAbs = 0, vsyncSeq = 0;
+  uint64_t lastVsyncAbs() const { return __atomic_load_n(&vsyncAbs, __ATOMIC_ACQUIRE); }
+  uint64_t lastVsyncSeq() const { return __atomic_load_n(&vsyncSeq, __ATOMIC_ACQUIRE); }
   bool attached = false;
   volatile uint64_t gated = 0;   // SPI entries that found the display clocks off (machdep.piano_dpu_panel_state irq115_gated)
 
@@ -302,6 +305,10 @@ class KernelHw {
                                            });
     dsb();
     if (bits) {
+      if (bits & flip::kVsyncIntf1) {
+        __atomic_store_n(&h->vsyncAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+        __atomic_add_fetch(&h->vsyncSeq, 1ull, __ATOMIC_RELEASE);
+      }
       __atomic_fetch_or(&h->sticky, bits, __ATOMIC_RELEASE);
       h->waiter.kick();
       // K11 #6: an armed client's vsync bit triggers its source (its action runs on its work loop). Review 2026-12-02 F3: the
@@ -993,6 +1000,7 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
       return true;
     }
     auto &cursor = *static_cast<PianoDpuCursorRequest *>(request);
+    cursor.frame.latchTimeAbs = cursor.frame.latchSeq = 0;
     IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
     IOLockLock(lock);
     const bool before = gFlipper.watching();
@@ -1025,6 +1033,7 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
     *result = kIOReturnBadArgument;
     return true;
   }
+  r->latchTimeAbs = r->latchSeq = 0;
   const auto quarantined = [&] {
     r->result = kPianoDpuFlipIndeterminate;
     r->latchUs = r->workUs = 0;

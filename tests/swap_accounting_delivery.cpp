@@ -10,7 +10,7 @@ using io_user_reference_t = uint64_t;
 constexpr int kIOReturnOffline = -1, kIOReturnSuccess = 0;
 constexpr int kIOUserNotifyOptionCanDrop = 1;
 struct IOMFBNotifyRequest {
-    uint32_t mask = 3;
+    uint32_t mask = 3 | gopframeinfo::kSplit;
     uint64_t lastTime = 0, reference = 8;
 };
 constexpr auto kNotifyMask = &IOMFBNotifyRequest::mask;
@@ -21,7 +21,6 @@ struct SwapInfoBlob { uint32_t swapID; uint64_t words[5]; };
 static uint64_t now;
 [[maybe_unused]] static uint64_t mach_absolute_time() { return now; }
 [[maybe_unused]] static void absolutetime_to_nanoseconds(uint64_t elapsed, uint64_t *ns) { *ns = elapsed; }
-static void IOLog(const char *, ...) { assert(false); }
 
 struct NativeGopDisplay {
     using SwapInfo = SwapInfoBlob;

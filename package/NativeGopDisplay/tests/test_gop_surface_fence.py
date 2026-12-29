@@ -23,7 +23,6 @@ def main():
                             'uint32_t NativeGopDisplay::querySurfaceFence',
                             'uint64_t NativeGopDisplay::pickSurfaceFence',
                             'bool NativeGopDisplay::checkSurfaceFence',
-                            'gopfence::Acquire NativeGopDisplay::waitProducerFence',
                             'gopfence::Acquire NativeGopDisplay::waitJobFence'], args.revision))
     source_text = (subprocess.check_output(['git', 'show', f'{args.revision}:package/NativeGopDisplay/NativeGopDisplay.cpp'],
                                            cwd=ROOT, text=True)
@@ -34,7 +33,7 @@ def main():
         'checkSurfaceFence(job, gFlipTraceJob.swapID, picked, state.acquiredFence)',
         'waitJobFence(job, route == gopfence::Route::ordinary, acquireStarted)',
         'const auto acquire = waitDirectFallback(job)',
-        'if (fFrameInfoMode && fJobDone)',
+        'if (fJobDone)\n                fRelbufInfo = setProperty("SupportRelbufInfoCb", 1ULL, 32);',
     ):
         assert needle in source_text, f'NativeGopDisplay.cpp missing expected wiring: {needle}'
     # W-220: the admitted job's layers, after the roles and the cursor switch and while the layers hold them; never a swap's raw slots.

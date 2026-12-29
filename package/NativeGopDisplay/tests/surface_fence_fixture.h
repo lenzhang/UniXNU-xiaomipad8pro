@@ -84,26 +84,9 @@ struct NativeGopDisplay {
     uint64_t pickSurfaceFence(const Job &);
     bool checkSurfaceFence(const Job &, uint32_t, uint64_t, uint64_t &);
     gopfence::Acquire waitJobFence(const Job &, bool, uint64_t started = mach_absolute_time());
-    gopfence::Acquire waitProducerFence(const Job &, bool, uint64_t started);
-    // One cursor lane spans every wait of an acquire, and closes on its verdict.
-    unsigned lanesOpened = 0, lanesClosed = 0;
-    bool laneOpen = false, laneRetired = false;
-    void openFenceCursor(const Job &)
-    {
-        if (laneOpen) std::abort();
-        laneOpen = true;
-        ++lanesOpened;
-    }
-    void closeFenceCursor(bool retired)
-    {
-        if (!laneOpen) std::abort();
-        laneOpen = false;
-        laneRetired = retired;
-        ++lanesClosed;
-    }
     bool waitGpuFence(uint64_t fence, bool *answered, uint64_t acquireStarted, bool exact)
     {
-        if (!laneOpen || (fence > UINT32_MAX && !exact)) std::abort();
+        if ((fence > UINT32_MAX && !exact)) std::abort();
         waits.push_back(fence);
         starts.push_back(acquireStarted);
         *answered = fGpu != nullptr;
@@ -249,7 +232,6 @@ int main()
     d.retireByGuard = 901;
     CHECK(!canLatch(d.waitJobFence(job, true)) && (d.waits == std::vector<uint64_t>{901, 1000}));
     CHECK((d.starts == std::vector<uint64_t>{0, 0}));
-    CHECK(d.lanesOpened == 1 && d.lanesClosed == 1 && !d.laneRetired);   // both waits served the same cursor lane
     CHECK(state.acquireFallbacks == 1 && state.surfFenceCheck.early == 1 && state.surfFenceCheck.maxDist == 9);
     CHECK(state.surfFenceCheck.earlySwap == 41 && state.surfFenceCheck.earlyWriter == 910);
 
@@ -274,7 +256,7 @@ int main()
     // A missing provider cannot satisfy an already known ordinary acquire.
     reset();
     d.fGpu = nullptr;
-    CHECK(!d.waitJobFence(job, true).retired && state.acquireFallbacks == 1 && d.lanesClosed == 1 && !d.laneRetired);
+    CHECK(!d.waitJobFence(job, true).retired && state.acquireFallbacks == 1);
     job.fenced = job.surfaceAcquire = false;
     CHECK(d.waitJobFence(job, false).retired && state.acquireSource == S::none && d.waits.size() == 1);
 

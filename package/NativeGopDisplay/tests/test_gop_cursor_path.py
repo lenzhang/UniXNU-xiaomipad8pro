@@ -11,7 +11,7 @@ tests = Path(__file__).resolve().parent
 driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
 methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLinear(',
            'static gopdirect::Surface ioSurfacePackedRgb(', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip(',
-           'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph(', 'void NativeGopDisplay::recordCursor(',
+           'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph(', 'void NativeGopDisplay::recordCursor(', 'void NativeGopDisplay::recordLatch(',
            'void NativeGopDisplay::invalidateCursorHoldImage(',
            'bool __attribute__((noinline)) NativeGopDisplay::runCursorPosition(',
            'void __attribute__((noinline)) NativeGopDisplay::prepareCursorRetry(',
@@ -296,7 +296,7 @@ static void windowServerLosslessDesktop()
     bool flipped = false;
     const auto before = desktop.lease.refs;
     assert(d.runDirectJob(job, true, false, flipped, nullptr, true));
-    assert(flipped && d.conversions == 1 && d.fDirectNeedsShadow == !product && d.fDirectMayFetch == !product);
+    assert(flipped && d.conversions == 1 && d.fDirectNeedsShadow == !product);
     assert(d.dpu.directFrames == unsigned(!product) && (desktop.lease.refs == before) == product);
     assert(d.restoreDirect() && desktop.lease.refs == before);
   }
@@ -374,7 +374,9 @@ static void directDesktopWithCursor()
   ScanoutSource source[2]{};
   IOSurface a{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
   IOSurface b = a;
-  IOSurface arrow{.memory = {65536}}, oversized{.width = 160, .rowBytes = 640, .memory = {81920}};
+  d.fRelbufInfo = true;
+  IOSurface arrow{.width = 512, .height = 512, .rowBytes = 2048, .memory = {1048576}};
+  IOSurface oversized{.width = 513, .rowBytes = 2064, .memory = {264192}};
   Job job;
   const auto swap = [&](uint8_t mask, IOSurface *base, IOSurface *cursor, int32_t x) {
     const SwapLayers input{.mask = mask, .surface = {base, cursor}, .x1 = x, .y1 = 100, .dirty = {}};
@@ -404,9 +406,11 @@ static void directDesktopWithCursor()
   };
   const auto cursorReason = unsigned(gopdirect::Reason::cursor);
   assert(swap(3, &a, &arrow, 1577) && active == 3);
+  assert(d.fRelbufInfoLatch == clockUs - 100 && d.fFrameInfoFlipTime == clockUs + 400);
   assert(d.fDirectHits == 1 && d.dpu.directFrames == 1 && !d.fDirectRefused[cursorReason] && !d.fDirectFallbacks);
   assert(d.dpu.base == &a && d.dpu.visible && d.dpu.surface == &arrow && a.lease.refs == 2);
   assert(!swap(2, nullptr, &arrow, 1701) && active == 3);
+  assert(d.fRelbufInfoLatch == clockUs - 50 && d.fFrameInfoFlipTime == clockUs + 400);
   assert(d.fPlaneMoves == 1 && d.dpu.x == 1701 && d.dpu.base == &a && a.lease.refs == 2);
   assert(!swap(2, nullptr, nullptr, 1701) && active == 1 && !d.dpu.visible);
   assert(d.dpu.base == &a && a.lease.refs == 2 && d.fDirectHits == 1 && !d.fDirectFallbacks);
@@ -426,7 +430,7 @@ static void directDesktopWithCursor()
   d.fDirectClosedThrough = job.serial;  // the GPU's detach closes this producer's swap stream
   bool flipped = false;
   assert(d.runDirectJob(job, true, true, flipped, nullptr));
-  assert(d.dpu.shadowFrames == 3 && !d.dpu.base && !d.dpu.visible && !a.refs && !a.lease.refs && !d.fDirectMayFetch);
+  assert(d.dpu.shadowFrames == 3 && !d.dpu.base && !d.dpu.visible && !a.refs && !a.lease.refs && !d.fDirectNeedsShadow);
   std::puts("NativeGopDisplay direct cursor: 4 leased desktop hits, cursor=0 for valid glyphs, move/hide and both lease owners retired");
 }
 
@@ -626,10 +630,9 @@ static void refusedFinalMove()
   std::puts("NativeGopDisplay cursor path: refused final move replayed at the pipe position");
 }
 
-// A combined job's position is owed to DMA4 until a present takes it. A base
-// dropped as stale after its lease was deferred presents nothing: the worker
-// (test_gop_cursor_holds.py) then arms the position by itself.
-static void droppedBaseOwesItsPosition()
+// An invalidated combined job publishes neither the stale base nor its
+// position. A subsequent valid move may still use the held image.
+static void stalePairDoesNotMove()
 {
   for (bool stale : {false, true}) {
     NativeGopDisplay d;
@@ -655,10 +658,9 @@ static void droppedBaseOwesItsPosition()
     job.scanout[0] = {d.producer, ioSurfaceMemory(&base), base.seed};
     job.scanout[1] = {d.producer, ioSurfaceMemory(&arrow), arrow.seed};
     if (stale) ++base.seed;
-    d.scratch.activeCursor.owed = true;
     bool flipped = false;
     assert(d.runDirectJob(job, true, false, flipped, nullptr, true));
-    assert(flipped == !stale && d.scratch.activeCursor.owed == stale && !d.ordinaryAcquires);
+    assert(flipped == !stale && !d.ordinaryAcquires);
     if (stale) {
       assert(!d.dpu.directFrames && d.dpu.calls.empty() && d.scratch.cursorHoldImage.surface == &arrow);
       job.kind = Job::kCursor;
@@ -666,7 +668,7 @@ static void droppedBaseOwesItsPosition()
     } else {
       assert(d.dpu.directFrames == 1);
     }
-    assert(d.dpu.x == 44 && d.dpu.y == 55 && !d.scratch.activeCursor.owed);
+    assert(d.dpu.x == 44 && d.dpu.y == 55);
     if (stale) drawnByRetry(d, job);
     assert(stale || d.restoreDirect());
   }
@@ -681,10 +683,9 @@ static void shadowFallbackInvalidatesHeldCursor()
     d.fCopyLock = &lock;
     d.fCursorPlaneShown = d.dpu.visible = true;
     d.scratch.cursorHoldImage = {&arrow, &arrow.memory, arrow.seed, {0, 0, 64, 64}};
-    d.scratch.pendingCursor = {100, 200};
     d.fDirectNeedsShadow = direct;
     assert(direct ? d.restoreDirect() : d.runDpCursorShadow(Job{}, true, true));
-    assert(!d.fCursorPlaneShown && !d.scratch.cursorHoldImage.surface && !d.scratch.pendingCursor.deadline);
+    assert(!d.fCursorPlaneShown && !d.scratch.cursorHoldImage.surface);
   }
 }
 
@@ -696,7 +697,7 @@ int main()
   directLeaseDiagnostics();
   uncoveredCombinedFrame();
   refusedFinalMove();
-  droppedBaseOwesItsPosition();
+  stalePairDoesNotMove();
   shadowFallbackInvalidatesHeldCursor();
   directDesktopWithCursor();
   directBootCover();

@@ -12,29 +12,12 @@ driver = (tests.parent / "NativeGopDisplay.cpp").read_text()
 methods = (
     "bool __attribute__((noinline)) NativeGopDisplay::cursorHoldIndependent(",
     "IOMFBSwapIORequest *NativeGopDisplay::unlinkQueuedSwap_gated(",
-    "void __attribute__((noinline)) NativeGopDisplay::drainFenceCursor_gated(",
-    "void NativeGopDisplay::observeVblankStamp_gated(",
-    "bool NativeGopDisplay::hasQueuedBase(",
-    "uint64_t __attribute__((noinline)) NativeGopDisplay::cursorCommitDeadline(",
     "gophold::Verdict NativeGopDisplay::holdDefers(",
     "NativeGopDisplay::SwapDrain __attribute__((noinline)) NativeGopDisplay::drainSwaps_gated(",
-    "void NativeGopDisplay::invalidateCursorHoldImage(",
-    "bool NativeGopDisplay::cursorCanOutliveBase(",
-    "void NativeGopDisplay::openFenceCursor(",
-    "uint64_t __attribute__((noinline)) NativeGopDisplay::serviceFenceCursor(",
-    "void NativeGopDisplay::closeFenceCursor(",
-    "void NativeGopDisplay::takeFenceCursor(",
-    "void __attribute__((noinline)) NativeGopDisplay::releaseHeldCursor(",
-    "uint64_t NativeGopDisplay::nextFenceCursorCutoff(",
-    "bool NativeGopDisplay::waitGpuFence(",
-    "bool NativeGopDisplay::readGpuFenceSequence(",
-    "uint32_t NativeGopDisplay::querySurfaceFence(",
-    "uint64_t NativeGopDisplay::pickSurfaceFence(",
-    "bool NativeGopDisplay::checkSurfaceFence(",
-    "gopfence::Acquire NativeGopDisplay::waitDirectFallback(",
-    "gopfence::Acquire NativeGopDisplay::waitJobFence(",
-    "gopfence::Acquire NativeGopDisplay::waitProducerFence(",
-    "gopfence::WorkerAcquire __attribute__((noinline)) NativeGopDisplay::acquireWorkerFence(",
+    "void NativeGopDisplay::admitProgrammed(",
+    "bool NativeGopDisplay::completeInFlight(",
+    "void NativeGopDisplay::discardInFlight(",
+    "void NativeGopDisplay::finishRequest(",
 )
 bodies = []
 for method in methods:
@@ -50,10 +33,6 @@ power = driver.split("void NativeGopDisplay::publishDisplayPower(", 1)[1].split(
 assert power.index("invalidateCursorHoldImage()") < power.index("sendCursor(dpu, cursor)")
 worker = driver.split("void NativeGopDisplay::copyLoop()", 1)[1].split("\n}", 1)[0]
 assert worker.index("traceBegin(job.serial)") < worker.index("acquireWorkerFence(job, fenceRoute)")
-# A base dropped without a fence wait still gives its position to DMA4, while the job holds the glyph and outside a capture write.
-dropped = worker.index("releaseHeldCursor()")
-assert worker.rindex("fCapture.finishWrite()", 0, dropped) < worker.index("finishJob(fBusy, &done") < dropped < worker.index("releaseJob(job);", dropped)
-
 with tempfile.TemporaryDirectory(prefix="gop-cursor-holds-") as temp:
     source = Path(temp) / "cursor_holds.cpp"
     source.write_text('#include "cursor_hold_fixture.h"\n' + "\n".join(bodies))

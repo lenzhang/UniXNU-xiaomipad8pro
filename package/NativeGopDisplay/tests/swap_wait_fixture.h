@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "../GopInFlight.h"
 #include "../GopSwapAccounting.h"
 
 #include "../GopDisplayHold.h"
@@ -55,6 +56,7 @@ struct Gate {
     bool interrupt=false;
     uint64_t deadline=0;
     template<class F> int runAction(F f,void *a,void *b,void *c){return f(owner,a,b,c,nullptr);}
+    int commandSleep(void *event, int how) { return commandSleep(event, UINT64_MAX, how); }
     int commandSleep(void *,uint64_t until,int) {
         if(sleeps++)assert(deadline==until);
         deadline=until;
@@ -84,10 +86,11 @@ struct IOMobileFramebufferLegacy : OSObject {
 
 struct NativeGopDisplay : IOMobileFramebufferLegacy {
     uint32_t lastCompleted = 0;
-    bool fDirectMayFetch = false;
     bool online = true;
     struct SwapState : gopswap::SwapChainTimeline {
         gopaccount::Accounting accounting;
+        gopcompose::InFlight<IOMFBSwapIORequest> flight;
+        bool completingCursor = false;
         unsigned submitting = 0;
         uint64_t timeouts = 0;
         struct {
@@ -163,7 +166,6 @@ constexpr auto kSwapInfoA = &IOMFBSwapIORequest::requested;
 constexpr auto kSwapInfoTime = &NativeGopDisplay::familyTime;
 constexpr auto kSwapInfoB = &IOMFBSwapIORequest::sequence;
 template<class T> T &at(IOMFBSwapIORequest *s,T IOMFBSwapIORequest::*field){return s->*field;}
-static constexpr auto kLastCompletedSwap = &NativeGopDisplay::lastCompleted;
 
 template <typename T>
 T &at(NativeGopDisplay *display, T NativeGopDisplay::*field)
