@@ -29,9 +29,11 @@ K27_PATCHES = tuple(next(p.relative_to(ROOT) for p in (ROOT / 'patches/k27').glo
                     for tag in ('0075', '0076', '0077'))
 K273_PATCHES = tuple(Path('patches/k273') / name for name in (
     '0001-darwin26-syscalls.patch', '0002-k273-pipe2-retval-abi.patch', '0003-k273-pipe2-clofork.patch',
+    '0005-bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch',
 ))
 PIPE_SOURCE = Path('bsd/kern/sys_pipe.c')
 DESCRIP_SOURCE = Path('bsd/kern/kern_descrip.c')
+VFS_SOURCE = Path('bsd/vfs/vfs_syscalls.c')
 PMAP = 'osfmk/arm/pmap/pmap.c'
 SYSCTL = 'bsd/kern/kern_sysctl.c'
 UVA47_MARKER = 'piano-uva47: user VA 47 bits'
@@ -263,7 +265,7 @@ print("layout checked")
         self.assertIn('requires a separate clone', result.stderr)
 
     def test_prepare_pipe2_abi_and_clofork(self):
-        imported, abi_fix, clofork_fix = K273_PATCHES
+        imported, abi_fix, clofork_fix, at_fix = K273_PATCHES
         env = self.build_fixture((PREPARE, Path('tooling/k27/k27-tree.sh'), imported))
         env.update(GIT_AUTHOR_NAME='Fixture', GIT_COMMITTER_NAME='Fixture',
                    GIT_AUTHOR_EMAIL='fixture@example.test', GIT_COMMITTER_EMAIL='fixture@example.test')
@@ -275,12 +277,15 @@ print("layout checked")
         relative_xnu = Path('out/k27/xnu')
         xnu = source / relative_xnu
         preimages = defaultdict(dict)
-        for patch in (imported, clofork_fix):
-            for path, number, line in patch_context(ROOT / patch):
-                self.assertEqual(preimages[path].setdefault(number, line), line)
+        for patch, postimage in ((imported, False), (clofork_fix, True), (at_fix, False)):
+            for path, number, line in patch_context(ROOT / patch, postimage=postimage):
+                # 0005's context in vfs_syscalls.c is text 0001 adds.
+                if patch != at_fix or path != str(VFS_SOURCE):
+                    self.assertEqual(preimages[path].setdefault(number, line), line)
         for path, lines in preimages.items():
             self.write(xnu / path, ''.join(lines.get(number, '// fixture') + '\n'
                                            for number in range(1, max(lines) + 1)))
+        self.git(xnu, 'apply', '--reverse', str(ROOT / clofork_fix))
         snapshot = self.root / 'snapshot'
         shutil.copytree(source, snapshot)
         self.git(xnu, 'init', '-q')
@@ -311,7 +316,7 @@ print("layout checked")
             with self.subTest(tree=name):
                 prepared, log = prepare(name, base)
                 if name == 'fresh':
-                    order = [log.index(f'applied {patch.stem}') for patch in K273_PATCHES]
+                    order = [log.index(f'applied {patch.stem}') for patch in K273_PATCHES[:3]]
                     self.assertEqual(order, sorted(order))
                 self.assertIn(f'applied {clofork_fix.stem}', log)
                 self.assertTrue(log.rstrip().endswith('-s0003-native.macho'))
@@ -331,6 +336,18 @@ print("layout checked")
 		*retval = ((fp->fp_flags & FP_CLOEXEC) ? FD_CLOEXEC : 0) |
 		    ((fp->fp_flags & FP_CLOFORK) ? FD_CLOFORK : 0);
 		error = 0;''', (prepared / DESCRIP_SOURCE).read_text())
+                _, retry_log = prepare(name, base)
+                self.assertNotIn('applied 000', retry_log)
+
+        self.write(at_fix, (ROOT / at_fix).read_text())
+        for name, base in (('fresh', source), ('complete', source), ('snapshot-complete', snapshot), *upgrades):
+            with self.subTest(tree=name, patch=at_fix.stem):
+                prepared, log = prepare(name, base)
+                self.assertIn(f'applied {at_fix.stem}', log)
+                self.assertTrue(log.rstrip().endswith('-s0005-native.macho'))
+                self.assertIn('k27_fd_apply_setfd_clofork(', (prepared / DESCRIP_SOURCE).read_text())
+                self.assertIn('options & FSOPT_RESOLVE_BENEATH', (prepared / VFS_SOURCE).read_text())
+                # 0005 rewrites lines 0001 adds, and a snapshot has no commits to recognise 0001 by.
                 _, retry_log = prepare(name, base)
                 self.assertNotIn('applied 000', retry_log)
 

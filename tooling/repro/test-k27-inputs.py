@@ -102,13 +102,14 @@ class InputTests(unittest.TestCase):
         paths = [entry['path'] for entry in record['patches']]
         splice = next(i for i, name in enumerate(paths) if name.startswith('k273/'))
         self.assertTrue(paths[splice - 1].startswith('k27/0066-'))
-        self.assertEqual(paths[splice:splice + 4], [
+        self.assertEqual(paths[splice:splice + 5], [
             'k273/0001-darwin26-syscalls.patch',
             'k273/0002-k273-pipe2-retval-abi.patch',
             'k273/0003-k273-pipe2-clofork.patch',
             'k273/0004-amfi-launch-constraint-data.patch',
+            'k273/0005-bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch',
         ])
-        self.assertTrue(paths[splice + 4].startswith('k27/0067-'))
+        self.assertTrue(paths[splice + 5].startswith('k27/0067-'))
         wc = next(i for i, name in enumerate(paths) if name.startswith('k27/0077-'))
         self.assertTrue(paths[wc + 1].startswith('k27/0078-'))
         self.assertTrue(paths[-1].startswith('armdtplatform/0001-'))

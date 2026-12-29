@@ -75,7 +75,9 @@ class KernelTests(unittest.TestCase):
                             self.assertEqual(paths[relink + 1], 'k273/0002-k273-pipe2-retval-abi.patch')
                             self.assertEqual(paths[relink + 2], 'k273/0003-k273-pipe2-clofork.patch')
                             self.assertEqual(paths[relink + 3], 'k273/0004-amfi-launch-constraint-data.patch')
-                            self.assertTrue(paths[relink + 4].startswith('k27/0067-'))
+                            self.assertEqual(paths[relink + 4],
+                                             'k273/0005-bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch')
+                            self.assertTrue(paths[relink + 5].startswith('k27/0067-'))
                         self.assertFalse(root.exists())
 
     def test_the_held_patches_are_part_of_both_plans_and_come_out_unless_opted_in(self):

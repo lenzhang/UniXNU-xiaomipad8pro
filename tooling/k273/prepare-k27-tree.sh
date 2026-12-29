@@ -9,12 +9,12 @@
 #
 # The kernel is the k27 tree's source (xnu-12377 + 0001-0052 + patches/k27 0053-...) with patches/k273 on top (the 27.3 line's
 # kernel series: patches/k273/README.md), linked at the 27.3 collection's addresses; the kernel file is named after the k27 tag and
-# the k273 series' last patch (kernel-k273-0065-s0002-native.macho). The clone's first build recompiles everything once (its objects'
+# the k273 series' last patch (kernel-k273-0065-s0005-native.macho). The clone's first build recompiles everything once (its objects'
 # recipes name the other tree's paths), a few minutes. patches/k27 patches past the configured tree's series (K27_TREE_TOP, 0066)
-# are applied to the clone too, after patches/k273, and then name the kernel (0067: kernel-k273-0067-s0002-native.macho).
+# are applied to the clone too, after patches/k273, and then name the kernel (0067: kernel-k273-0067-s0005-native.macho).
 # PIANO_K27_GPU_TIER_WC=1 opts into k27 0077 and uses a separate clone by default.
 # PIANO_K27_ARMDT_OPTIONS=1 opts into the BH-2 platform patch, a separate clone and an -opt kernel.
-# Together they use k27-tree-gpu-tier-wc-armdt-options and kernel-k273-0077-opt-s0002-native.macho.
+# Together they use k27-tree-gpu-tier-wc-armdt-options and kernel-k273-0077-opt-s0005-native.macho.
 #   K273_KC provides an explicit path to the pinned mac17j collection.
 #   K273_INPUT_PLAN records the finished relink against a standalone input plan (docs/ci.md).
 set -euo pipefail
@@ -106,21 +106,29 @@ for l in "$T"/sources/*; do
     rm "$l"; ln -s "$target" "$l"
   fi
 done
-# For overlapping hunks, reverse the later patch in a scratch copy before
-# checking the earlier patch. Check its other files in the source tree.
+# For overlapping hunks, reverse the later patches (newest first) in a scratch
+# copy of the files this patch changes before checking it there. A tree that
+# stops short of a later patch has nothing of it to reverse.
 has_patch_under_overlay() (
-  local dir=$1 file=$2 patch=$3 overlay=$4 scratch
+  dir=$1 patch=$2
+  shift 2
   scratch=$(mktemp -d) || return 1
   trap 'rm -rf "$scratch"' EXIT
-  mkdir -p "$scratch/${file%/*}" && cp "$dir/$file" "$scratch/$file" &&
-    git -C "$scratch" --git-dir=/dev/null apply --reverse --include="$file" "$overlay" &&
-    git -C "$scratch" --git-dir=/dev/null apply --reverse --check --include="$file" "$patch" &&
-    git -C "$dir" --git-dir=/dev/null apply --reverse --check --exclude="$file" "$patch"
+  include=()
+  while IFS=$'\t' read -r _ _ file; do
+    mkdir -p "$scratch/$(dirname "$file")" && cp "$dir/$file" "$scratch/$file" || return 1
+    include+=("--include=$file")
+  done < <(git -C "$scratch" --git-dir=/dev/null apply --numstat "$patch")
+  for overlay in "$@"; do
+    git -C "$scratch" --git-dir=/dev/null apply --reverse "${include[@]}" "$overlay" || true
+  done
+  git -C "$scratch" --git-dir=/dev/null apply --reverse --check "$patch"
 )
 
 # patches/k273 on the clone's xnu source, each committed there so a rerun sees it applied
 XNU=$T/out/k27/xnu
 PIPE2_PATCH=$D/patches/k273/0002-k273-pipe2-retval-abi.patch
+AT_PATCH=$D/patches/k273/0005-bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch
 SERIES=
 for p in "$D"/patches/k273/*.patch; do
   [ -e "$p" ] || continue
@@ -129,8 +137,8 @@ for p in "$D"/patches/k273/*.patch; do
   if [ -d "$XNU/.git" ] && git -C "$XNU" log --format=%s | grep -xF "k273 $n" > /dev/null; then
     echo "$n: applied already"
   elif [ "$n" = 0001-darwin26-syscalls ] &&
-    has_patch_under_overlay "$XNU" bsd/kern/sys_pipe.c "$p" "$PIPE2_PATCH" 2>/dev/null; then
-    echo "$n: in the source already (under 0002)"
+    has_patch_under_overlay "$XNU" "$p" "$AT_PATCH" "$PIPE2_PATCH" 2>/dev/null; then
+    echo "$n: in the source already (under a later patch)"
   elif [ ! -d "$XNU/.git" ]; then apply_clone_patch "$XNU" "$p"
   elif git -C "$XNU" apply --reverse --check "$p" 2> /dev/null; then echo "$n: in the source already (not committed)"
   else git -C "$XNU" apply "$p" || { echo "$n does not apply to $XNU" >&2; exit 1; }
@@ -139,7 +147,7 @@ for p in "$D"/patches/k273/*.patch; do
 done
 # patches/k27 newer than the configured k27 tree carries (K27_TREE_TOP, default 0066: its series ends there), each committed in the
 # clone as "k27 NAME" (a source that already has it, committed or not, is left as it is): a new patches/k27 patch reaches the 27.3
-# kernel without the configured tree being changed. The kernel is then named after the newest (kernel-k273-0067-s0002-native.macho);
+# kernel without the configured tree being changed. The kernel is then named after the newest (kernel-k273-0067-s0005-native.macho);
 # the layout below still measures the k27 kernel of TAG.
 WC_PATCH=$D/patches/k27/0077-k27-gpu-tier-normal-write-combining.patch
 
@@ -152,7 +160,7 @@ for p in "$D"/patches/k27/0*.patch; do
   if [ -d "$XNU/.git" ] && git -C "$XNU" log --format=%s | grep -xF "k27 $n" > /dev/null; then
     echo "$num: applied already"
   elif [ "$num" = 0075 ] && [ -f "$T/$WC_HEADER" ] &&
-    has_patch_under_overlay "$XNU" osfmk/arm/pmap/pmap.c "$p" "$WC_PATCH" 2>/dev/null; then
+    has_patch_under_overlay "$XNU" "$p" "$WC_PATCH" 2>/dev/null; then
     echo "$num: in the source already (under 0077)"
   elif [ ! -d "$XNU/.git" ]; then apply_clone_patch "$XNU" "$p"
   elif git -C "$XNU" apply --reverse --check "$p" 2> /dev/null; then echo "$num: in the source already (not committed)"
