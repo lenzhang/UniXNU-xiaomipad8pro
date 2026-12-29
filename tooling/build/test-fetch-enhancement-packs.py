@@ -79,6 +79,21 @@ class Packs(unittest.TestCase):
         self.fixture(self.local / 'directinfer')
         self.assertTrue((self.fetch() / 'piano-ane/piano-aned-helper').stat().st_mode & 0o111)
 
+    def test_shared_tree_stays_put_but_damage_is_repaired(self):
+        self.fixture()
+        member = 'piano-ane/piano-aned-helper'
+        path = self.fetch() / member
+        with path.open('rb') as reader:
+            self.assertTrue(os.path.samestat(os.fstat(reader.fileno()), (self.fetch() / member).stat()))
+        path.write_bytes(b'broken')
+        self.assertEqual((self.fetch() / member).read_bytes(), self.files[member])
+        outside = self.root / 'outside'
+        outside.write_bytes(self.files[member])
+        path.unlink()
+        path.symlink_to(outside)
+        self.assertFalse((self.fetch() / member).is_symlink())
+        self.assertEqual(outside.read_bytes(), self.files[member])
+
     def test_repairs_cache_and_exports_original_bytes(self):
         self.fixture(self.cache)
         archive = next(self.cache.glob('*.gz'))
@@ -111,6 +126,16 @@ class Packs(unittest.TestCase):
     def test_tampered_member(self):
         self.fixture(tamper=True)
         with self.assertRaisesRegex(ValueError, 'SHA-256'):
+            self.fetch()
+
+    def test_member_size(self):
+        self.fixture()
+        meta = self.local / 'directinfer.manifest.json'
+        manifest = json.loads(meta.read_bytes())
+        manifest['files'][0]['size'] += 1
+        meta.write_text(json.dumps(manifest))
+        self.pin['manifest_sha256'] = sha(meta.read_bytes())
+        with self.assertRaisesRegex(ValueError, 'size mismatch'):
             self.fetch()
 
     def test_abi(self):

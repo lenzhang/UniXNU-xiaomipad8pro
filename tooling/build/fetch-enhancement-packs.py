@@ -48,11 +48,11 @@ def obtain(url, digest, target, local):
         shutil.copyfileobj(response, stream)
 
 
-def verify_file(path, digest, gate):
+def verify_file(path, digest, gate, member=None):
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f'{path.name}: SHA-256 mismatch')
-    if issues := gate.member(path.name, data):
+    if issues := gate.member(member or path.name, data):
         raise ValueError(', '.join(issues))
     return data
 
@@ -71,10 +71,28 @@ def unpack(archive, manifest, dest, gate):
             path.parent.mkdir(parents=True, exist_ok=True)
             with tar.extractfile(member) as src, path.open('xb') as stream:
                 shutil.copyfileobj(src, stream)
-            verify_file(path, row['sha256'], gate)
+            verify_file(path, row['sha256'], gate, member.name)
             path.chmod(0o755 if member.mode & 0o111 else 0o644)
     if remaining:
         raise ValueError(f'missing member {next(iter(remaining))}')
+
+
+def same_tree(current, verified):
+    """Leave a clean cache in place for readers staging the same pack concurrently."""
+    if current.is_symlink() or not current.is_dir():
+        return False
+    if {p.name for p in current.iterdir()} != {p.name for p in verified.iterdir()}:
+        return False
+    for source in verified.iterdir():
+        target = current / source.name
+        if target.lstat().st_mode != source.stat().st_mode:
+            return False
+        if source.is_dir():
+            if not same_tree(target, source):
+                return False
+        elif package.file_sha(target) != package.file_sha(source):
+            return False
+    return True
 
 
 def fetch(pin, cache, dist=None):
@@ -106,11 +124,16 @@ def fetch(pin, cache, dist=None):
         unpack(archive, manifest, work / 'verified', gate)
         if dist is not None:
             dist.mkdir(parents=True, exist_ok=True)
-            for product in (archive, meta):
-                shutil.copyfile(product, dist / product.name)
+            with tempfile.TemporaryDirectory(dir=dist) as export:
+                for product in (archive, meta):
+                    copy = Path(export) / product.name
+                    shutil.copyfile(product, copy)
+                    copy.replace(dist / product.name)
         meta.replace(folder / meta.name)
         archive.replace(folder / filename)
         dest = folder / 'verified'
+        if same_tree(dest, work / 'verified'):
+            return dest
         if dest.exists() or dest.is_symlink():
             dest.rename(work / 'old')
         (work / 'verified').rename(dest)
