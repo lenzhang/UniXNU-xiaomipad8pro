@@ -82,6 +82,9 @@ allowed() {
         directinfer/piano-ane/piano-aned-helper|directinfer/piano-ane/piano-ane-cpu|\
         directinfer/piano-ane/piano-ane-dsp|directinfer/piano-ane/libpiano_npu_skel.so|\
         directinfer/fastrpc/*|directinfer/qwen4-infer/*|directinfer/mlx/*|directinfer/llama.cpp/*) return 0 ;;
+        directmetal/NativeAdrenoMetal*.bundle/Contents/*)
+            # A previous pack may belong to an older ABI.
+            [ "${2:-}" = retired ] && printf '%s\n' "${1%%/*}" | grep -Eq '^NativeAdrenoMetal[0-9]*[.]bundle$' ;;
         *) return 1 ;;
     esac
 }
@@ -138,34 +141,39 @@ unpack() {
     [ -f "${place%/*}/$filename" ] || die 'missing pack archive'
     cat "${place%/*}/$filename" > "$archive"
     [ "$(sha "$archive")" = "$archive_sha" ] || die 'archive SHA-256 mismatch'
-    if [ "$format" = tar.zst ]; then
-        command -v zstd >/dev/null || die 'legacy .tar.zst requires zstd; use a gzip pack'
-    fi
+    # bsdtar auto-detects several other archive filters. Only accept the declared one.
+    magic=$(od -An -tx1 -N4 "$archive" | tr -d ' ')
+    case $format/$magic in
+        tar.gz/1f8b08*) ;;
+        tar.zst/28b52ffd) command -v zstd >/dev/null || die 'legacy .tar.zst requires zstd; use a gzip pack' ;;
+        *) die 'pack archive format mismatch' ;;
+    esac
     # bsdtar escapes control characters. Match the complete names and require only regular
     # files before extraction. Numeric owners keep the size and mode columns unambiguous.
     /usr/bin/tar -tf "$archive" > "$tmp/names"
     /usr/bin/tar --numeric-owner -tvf "$archive" > "$tmp/list"
     awk -v names="$tmp/names" '
-        NR==FNR { size[$1]=$2; next }
+        NR==FNR { size[$1]=$2; row[NR]=$0; order[$1]=NR; next }
         {
             if ((getline p < names)!=1 || !(p in size) || $1 !~ /^-/ || $5 != size[p]) exit 1
             delete size[p]
-            print p, ($1 ~ /[xst]/ ? "0755" : "0644")
+            mode[order[p]]=($1 ~ /[xst]/ ? "0755" : "0644")
         }
-        END { for (p in size) exit 1; if ((getline p < names)!=0) exit 1 }
-    ' "$tmp/files" "$tmp/list" > "$tmp/modes" || die 'unexpected, duplicate or damaged pack member'
+        END {
+            for (p in size) exit 1
+            if ((getline p < names)!=0) exit 1
+            for (i=1;i<=FNR;i++) print row[i], mode[i]
+        }
+    ' "$tmp/files" "$tmp/list" > "$tmp/verified" || die 'unexpected, duplicate or damaged pack member'
     mkdir "$tmp/payload"
     /usr/bin/tar -xkf "$archive" -C "$tmp/payload" --no-mac-metadata --no-same-owner \
         --no-same-permissions --no-xattrs --no-acls --no-fflags
-    while read -r path mode; do
+    while read -r path size digest mode; do
         file=$tmp/payload/$path
         [ -f "$file" ] && [ ! -L "$file" ] || die 'invalid pack member'
         chmod "$mode" "$file"
-    done < "$tmp/modes"
-    while read -r path size digest; do
-        file=$tmp/payload/$path
         [ "$(stat -f %z "$file")" = "$size" ] && [ "$(sha "$file")" = "$digest" ] || die 'file SHA-256 mismatch'
-    done < "$tmp/files"
+    done < "$tmp/verified"
 }
 
 directory() {
@@ -208,9 +216,7 @@ prepare() {
     mkdir "$prepared"
     cp "$manifest" "$prepared/manifest.json"
     n=0
-    while read -r path size digest; do
-        mode=0644
-        if [ -x "$tmp/payload/$path" ]; then mode=0755; fi
+    while read -r path size digest mode; do
         mkdir -p "$prepared/${path%/*}"
         cp "$tmp/payload/$path" "$prepared/$path"
         [ "$(sha "$prepared/$path")" = "$digest" ] || die 'staged SHA-256 mismatch'
@@ -233,7 +239,7 @@ prepare() {
             printf '%s\t%s\t1\t%s\troot\twheel\t%s\tfiles/%s/%s\t%s\t-\n' \
                 "$name" "$kind" "$mode" "$want" "$name" "$rel" "$dest"
         done < "$work/dests"
-    done < "$tmp/files" > "$work/rows"
+    done < "$tmp/verified" > "$work/rows"
 }
 
 merge() {
@@ -304,7 +310,7 @@ retire() {
     while read -r digest source dest; do
         rel=${source#files/"$name"/}
         rel=${rel#links/}
-        allowed "$rel" || die 'invalid previous pack entry'
+        allowed "$rel" retired || die 'invalid previous pack entry'
         destinations "$rel" > "$work/dests"
         grep -Fxq -e "$dest" "$work/dests" || die 'invalid previous pack destination'
         directory "${dest%/*}"

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Real standalone packer -> macOS CLI and boot installer on a synthetic Data volume."""
-import gzip
 import hashlib
 import io
 import json
@@ -71,6 +70,8 @@ class Standalone(unittest.TestCase):
                         PATH=f'{fake}:/usr/bin:/bin:/usr/sbin:/sbin', PIANO_TEST_NO_REAL_DEVICE='1')
 
     def install(self, name, *extra, source=None, error=None):
+        request = self.root / 'Volumes/Shared/piano-update/request.json'
+        previous = request.stat() if request.exists() else None
         result = subprocess.run(['sh', UPDATE / 'piano-update.sh', 'install', '--pack', name, '--from', source or self.dist, *extra],
                                 env=self.env, capture_output=True, text=True)
         if error:
@@ -79,7 +80,12 @@ class Standalone(unittest.TestCase):
             self.assertNotIn('Traceback', result.stderr)
         else:
             self.assertEqual(result.returncode, 0, result.stderr)
-        for forbidden in ('nonstock', 'bootflag', 'reboot', 'disk', 'Volumes/Shared/piano-update/request.json', 'EFI', 'boot_a'):
+        if previous:
+            self.assertEqual(request.stat().st_ino, previous.st_ino)
+            self.assertEqual(request.stat().st_mtime_ns, previous.st_mtime_ns)
+        else:
+            self.assertFalse(request.exists())
+        for forbidden in ('nonstock', 'bootflag', 'reboot', 'disk', 'EFI', 'boot_a'):
             self.assertFalse((self.root / forbidden).exists())
         self.assertFalse(list(self.stage.glob('.pack-*')))
         self.assertEqual((self.stage / 'SHA256SUMS').read_text(), 'OS identity')
@@ -172,18 +178,24 @@ class Standalone(unittest.TestCase):
         file = self.dist / 'directinfer.manifest.json'
         manifest = json.loads(file.read_text())
         path = self.dist / 'directinfer-v1-arm64e.tar.gz'
-        first = manifest['files'][0]
-        for kind in ('link', 'duplicate', 'unlisted'):
-            data = io.BytesIO()
-            with tarfile.open(fileobj=data, mode='w') as tar:
-                entry = tarfile.TarInfo(first['path'] if kind != 'unlisted' else '../outside')
-                if kind == 'link':
-                    entry.type, entry.linkname = tarfile.SYMTYPE, '/outside'
-                elif kind == 'duplicate':
-                    entry.size = first['size']
-                    tar.addfile(entry, io.BytesIO(first['path'].encode()))
-                tar.addfile(entry, io.BytesIO(first['path'].encode()))
-            path.write_bytes(gzip.compress(data.getvalue()))
+        original = path.read_bytes()
+        # Keep the rest of the real pack intact, with a matching archive digest.
+        for kind in ('symlink', 'hardlink', 'duplicate', '../outside', '/outside', 'mlx/extra'):
+            with tarfile.open(fileobj=io.BytesIO(original)) as source, tarfile.open(path, 'w:gz') as tar:
+                first, *others = source.getmembers()
+                for member in others:
+                    tar.addfile(member, source.extractfile(member))
+                if kind in ('symlink', 'hardlink'):
+                    link = tarfile.TarInfo(first.name)
+                    link.type = tarfile.SYMTYPE if kind == 'symlink' else tarfile.LNKTYPE
+                    link.linkname = '../outside' if kind == 'symlink' else others[0].name
+                    tar.addfile(link)
+                else:
+                    tar.addfile(first, source.extractfile(first))
+                    if kind == 'duplicate':
+                        tar.addfile(first, source.extractfile(first))
+                    else:
+                        tar.addfile(tarfile.TarInfo(kind))
             manifest['pack_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
             file.write_text(json.dumps(manifest))
             self.install('directinfer', error='pack member')
@@ -198,6 +210,89 @@ class Standalone(unittest.TestCase):
             file.write_text(json.dumps(manifest))
             self.install('directmetal', error='unsafe or duplicate')
         self.assertFalse((self.stage / 'files').exists())
+
+    def test_shell_failed_final_switch_restores_live_files_retirements_receipt_and_stage(self):
+        request = self.root / 'Volumes/Shared/piano-update/request.json'
+        request.parent.mkdir(parents=True)
+        request.write_text('{"action":"previous"}')
+        self.install('directinfer')
+        merged = self.stage / 'manifest.packs.tsv'
+        receipt = self.root / 'private/var/db/piano-userland/receipt.tsv'
+        shutil.copyfile(merged, receipt)
+        live = self.root / INFER
+        retired = self.root / 'usr/local/libexec/directinfer/mlx/settings.json'
+        staged = self.stage / 'files/directinfer/piano-ane/piano-aned-helper'
+        files = (live, retired, merged, receipt, staged, self.stage / 'files/directinfer/manifest.json')
+        before = [(p.stat().st_ino, p.read_bytes()) for p in files]
+        # Fail only after the new stage and receipt are visible and the old tool is retired.
+        move = self.root / 'commands/mv'
+        move.write_text(r"""#!/bin/sh
+case "$*" in
+    */manifest.tsv\ */manifest.packs.tsv)
+        root=$PIANO_USERLAND_ROOT
+        test "$(cat "$root/usr/local/libexec/piano-aned-helper")" = v2 &&
+        test "$(cat "$root/private/var/piano/userland/files/directinfer/piano-ane/piano-aned-helper")" = v2 &&
+        test ! -e "$root/usr/local/libexec/directinfer/mlx/settings.json" &&
+        ! grep -q mlx/settings.json "$root/private/var/db/piano-userland/receipt.tsv" &&
+        echo 'injected final rename failure' >&2
+        exit 1 ;;
+esac
+exec /bin/mv "$@"
+""")
+        move.chmod(0o755)
+        self.install('directinfer', source=self.base / 'v2', error='injected final rename failure')
+        self.assertEqual([(p.stat().st_ino, p.read_bytes()) for p in files], before)
+
+    def test_partial_first_install_leaves_no_new_files(self):
+        occupied = self.root / INFER
+        occupied.mkdir()
+        self.install('directinfer', error='occupied pack destination')
+        self.assertTrue(occupied.is_dir())
+        self.assertFalse((self.root / 'usr/local/libexec/piano-fastrpc/libcdsprpc.dylib').exists())
+        self.assertFalse((self.stage / 'files/directinfer').exists())
+        self.assertFalse((self.stage / 'manifest.packs.tsv').exists())
+
+    def test_shell_schema_and_selection(self):
+        self.install('other', error='expected --pack')
+        self.install('directinfer', source=self.dist / 'other.tar.gz', error='different archive')
+        file = self.dist / 'directinfer.manifest.json'
+        original = json.loads(file.read_bytes())
+        for key, value, error in (
+                ('version', '..', 'bad pack version'), ('version', 1, 'malformed'),
+                ('arch', 'arm64', 'architecture mismatch'), ('archive_format', '../tar.gz', 'archive format'),
+                ('abi_requirements', {'piano_ane_control': '2'}, 'malformed'),
+                ('files', {}, 'malformed'), ('files', original['files'][1:], 'missing'),
+                ('files', [dict(original['files'][0], size=True)], 'malformed'),
+                ('files', [dict(original['files'][0], path='mlx/settings.json\n')], 'unsafe'),
+                ('files', [*original['files'], dict(original['files'][0], path='mlx/Settings.JSON')], 'duplicate')):
+            with self.subTest(key=key, error=error):
+                file.write_text(json.dumps({**original, key: value}))
+                self.install('directinfer', error=error)
+        self.assertFalse((self.stage / 'files').exists())
+
+    def test_legacy_zstd_requires_decoder(self):
+        subprocess.run([sys.executable, '-B', RELEASE['PACK'], '--dist', self.dist, '--version', 'legacy',
+                        '--infer', self.base / 'inputs/infer', '--compression', 'zstd'], check=True, stdout=subprocess.DEVNULL)
+        decoder = self.root / 'commands/zstd'
+        decoder.unlink()
+        self.install('directinfer', error='requires zstd')
+        decoder.symlink_to(shutil.which('zstd'))
+        self.install('directinfer', source=self.dist / 'directinfer-legacy-arm64e.tar.zst')
+        self.assertEqual((self.root / INFER).read_text(), 'v2')
+
+    def test_shell_matches_python_boot_list_and_preserves_local_edits(self):
+        reference = self.root / 'reference'
+        stage = reference / 'private/var/piano/userland'
+        shutil.copytree(self.stage, stage)
+        for name in ('directmetal', 'directinfer'):
+            with mock.patch.dict(os.environ, self.env, PIANO_USERLAND_ROOT=str(reference)):
+                updater.install_pack(name, self.dist)
+            self.install(name)
+            self.assertEqual((stage / 'manifest.packs.tsv').read_bytes(), (self.stage / 'manifest.packs.tsv').read_bytes())
+        tool = self.root / 'usr/local/libexec/directinfer/mlx/settings.json'
+        tool.write_text('local change')
+        self.install('directinfer', source=self.base / 'v2')
+        self.assertEqual(tool.read_text(), 'local change')
 
     def test_failed_switch_rolls_back_live_and_staged_files(self):
         self.install('directmetal')
