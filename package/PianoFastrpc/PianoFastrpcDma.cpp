@@ -145,16 +145,15 @@ void returnBudget(uint64_t bytes, bool failed) {
 }
 
 // One try to take a free context bank and route the CB's streams to it: nullptr, else what failed, with the SMMU as it
-// was found. claimed holds the groups of the banks installed before this one; on success the bank joins it.
+// was found. Banks below index are already installed.
 __attribute__((noinline)) const char *takeBank(unsigned index, uint64_t rootPa, const uint16_t *streams, unsigned nstreams,
-                                               uint64_t claimed[2], uint32_t *sctlr, uint32_t *actlr) {
+                                               uint32_t *sctlr, uint32_t *actlr) {
     SmmuIo io;
     IOLockLock(gLock);
-    fastrpcsmmu::Bank p = fastrpcsmmu::plan(io, kSmmuBytes, pianoram::gate().top, streams, nstreams, claimed);
+    fastrpcsmmu::Bank p = fastrpcsmmu::plan(io, kSmmuBytes, pianoram::gate().top, streams, nstreams, gBanks, index);
     gBanks[index] = p;                      // for the failure log's bank number; replaced below on success
     const char *error = fastrpcsmmu::install(p, rootPa, io);
     if (!error) {
-        for (unsigned k = 0; k < p.nstreams; ++k) fastrpcsmmu::mark(claimed, p.group[k]);
         *sctlr = io.rd(p.cb() + fastrpcsmmu::kSctlr);
         *actlr = io.rd(p.cb() + fastrpcsmmu::kActlr);
     } else if (!p.error) fastrpcsmmu::withdraw(p, rootPa, io);
@@ -197,7 +196,6 @@ int pf_dma_start() {
         for (unsigned b = 0; b < PF_CLIENTS; ++b) {gRootMem[b]->release(); gRootMem[b] = nullptr;}
         return -12;
     }
-    uint64_t claimed[2] = {};
     unsigned installed = 0;
     int failed = 0;
     for (unsigned b = 0; b < PF_CLIENTS && !failed; ++b) {
@@ -209,7 +207,7 @@ int pf_dma_start() {
         // Several kexts program this SMMU in the same second and share no lock: a lost race is planned again.
         for (unsigned attempt = 0; attempt < 5; ++attempt) {
             if (attempt) IOSleep(50);
-            error = takeBank(b, gRootPa[b], streams, nstreams, claimed, &sctlr, &actlr);
+            error = takeBank(b, gRootPa[b], streams, nstreams, &sctlr, &actlr);
             if (!error) break;
             IOLog("PianoFastrpc: SMMU: cb %u bank %d: %s\n", cb->reg, (int)gBanks[b].bank, error);
         }

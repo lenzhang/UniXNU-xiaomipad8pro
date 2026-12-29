@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The CDSP's compute-cb@1 streams through one stage-1 context bank of the apps SMMU: the bank, its stream matches and the
+// Each CDSP compute-cb's streams through one stage-1 context bank of the apps SMMU: the bank, its stream matches and the
 // 32-bit table that gives every DSP buffer one contiguous address over scattered pages, as Linux's per-bank IOMMU domain does
 // (sm8750.dtsi compute-cb@1, drivers/misc/fastrpc.c). Portable: the host tests run it against a register model and walk the
 // table as the SMMU would.
@@ -8,7 +8,7 @@
 // top, the check of everything found right before the first write, translation off while the bank is programmed, every S2CR
 // before any SMR, the bank off again when it is given up, and TLB maintenance with non-zero values (Gunyah traps this MMIO).
 // What differs here:
-//   - four stream matches, and an entry that already covers only our streams is retargeted in place;
+//   - per-CB stream matches, and an entry that already covers only our streams is retargeted in place;
 //   - ACTLR = 0x303, Linux's prefetch setting for qcom,fastrpc-compute-cb (arm-smmu-qcom.c);
 //   - HUPCF, and a fault is cleared when it is read: one stray access must not stop the bank for every client;
 //   - the table grows by whole 2 MiB blocks. A buffer owns the level-3 tables of its blocks, so mapping and unmapping write
@@ -100,7 +100,6 @@ struct Bank {
     uint32_t smr[kMaxStreams] = {}, s2cr[kMaxStreams] = {}; // the group's words as plan() found them
     uint32_t words[kFoundWords] = {};                       // the bank's
     uint8_t existing[kMaxStreams] = {};
-    uint64_t claimed[2] = {};                               // stream-match groups of the earlier fastrpc banks
     const char *error = nullptr;
     uint32_t cb() const {return (pages + bank) * 4096;}
     uint32_t foundWord(unsigned i) const
@@ -157,18 +156,19 @@ void activeBanks(const Bank &p, Io &io, uint64_t *active, uint64_t *asid)
     }
 }
 
-// streams: the expanded stream IDs of the compute-cb this bank serves (pf_compute_cb_streams). claimed: the
-// stream-match groups already owned by earlier fastrpc banks (their SMRs stay; a stream shared by two compute-cbs in
-// the DT, 0x0c2e of cb13/cb14, gets its own exact group for the later bank rather than retargeting the earlier one).
+// Never retarget a stream already installed for another client, even when its SMR is an exact match.
+// Scan every valid SMR below, including those of earlier banks.
 template <class Io>
 __attribute__((noinline)) Bank plan(Io &io, uint64_t window, uint64_t dramTop, const uint16_t *streams,
-          unsigned nstreams, const uint64_t *claimed = nullptr)
+          unsigned nstreams, const Bank *installed = nullptr, unsigned count = 0)
 {
     Bank p;
     if (!streams || !nstreams || nstreams > kMaxStreams) {p.error = "no compute streams for the bank"; return p;}
     for (unsigned k = 0; k < nstreams; ++k) p.stream[k] = streams[k];
     p.nstreams = nstreams;
-    if (claimed) p.claimed[0] = claimed[0], p.claimed[1] = claimed[1];
+    for (unsigned b = 0; b < count; ++b)
+        for (unsigned k = 0; k < nstreams; ++k)
+            if (installed[b].inStreams(streams[k])) {p.error = "compute stream already assigned"; return p;}
     const uint32_t idr0 = io.rd(kIdr0), idr1 = io.rd(kIdr1), idr2 = io.rd(kIdr2);
     if (!(idr0 & 1u << 30) || !(idr2 & 1u << 12)) {p.error = "no stage 1 with 4 KiB AArch64 tables"; return p;}
     p.groups = idr0 & 0xffu;
@@ -191,7 +191,6 @@ __attribute__((noinline)) Bank plan(Io &io, uint64_t window, uint64_t dramTop, c
         if (!(smr & kValid)) continue;
         const uint32_t s2cr = io.rd(s2crOffset(g));
         if (!((s2cr >> 16) & 3u)) mark(taken, s2cr & 0xffu);
-        if (marked(p.claimed, g)) continue;
         for (unsigned k = 0; k < nstreams; ++k) {
             if (!covers(smr, p.stream[k])) continue;
             if (seen[k]++) {p.error = "a compute stream matches several stream-match groups"; return p;}
@@ -206,7 +205,6 @@ __attribute__((noinline)) Bank plan(Io &io, uint64_t window, uint64_t dramTop, c
     for (unsigned k = 0; k < nstreams; ++k) {
         if (p.existing[k]) continue;
         for (; next < p.groups; ++next) {
-            if (marked(p.claimed, next)) continue;
             if (!((p.smr[k] = io.rd(smrOffset(next))) & kValid)) break;
         }
         if (next == p.groups) {p.error = "no free stream-match group"; return p;}
@@ -245,15 +243,21 @@ bool globalSync(Io &io)
 // group that plan() found free. Three checks make a lost race a new plan: the groups and the bank right before each is first
 // written, and all of it once more when our words are in.
 template <class Io>
-const char *groupsChanged(const Bank &p, Io &io)
+const char *foreignConflict(const Bank &p, Io &io)
 {
     for (unsigned g = 0; g < p.groups; ++g) {
         const uint32_t smr = io.rd(smrOffset(g));
-        if (!(smr & kValid) || p.ours(g) || marked(p.claimed, g)) continue;
+        if (!(smr & kValid) || p.ours(g)) continue;
         for (unsigned k = 0; k < p.nstreams; ++k)
             if (covers(smr, p.stream[k])) return "another driver routed a compute stream";
         if ((io.rd(s2crOffset(g)) & kS2crRoute) == p.bank) return "another driver's stream uses the bank";
     }
+    return nullptr;
+}
+template <class Io>
+const char *groupsChanged(const Bank &p, Io &io)
+{
+    if (const char *lost = foreignConflict(p, io)) return lost;
     for (unsigned k = 0; k < p.nstreams; ++k)
         if (io.rd(smrOffset(p.group[k])) != p.smr[k] || io.rd(s2crOffset(p.group[k])) != p.s2cr[k])
             return "another driver took a stream-match group";
@@ -292,7 +296,7 @@ const char *owned(const Bank &p, uint64_t rootPa, Io &io)
     if (!bankOurs(p, rootPa, io) || !(io.rd(p.cb() + kSctlr) & kSctlrM)) return "another driver took the bank";
     for (unsigned k = 0; k < p.nstreams; ++k)
         if (!routeOurs(p, k, io)) return "another driver took a stream-match group";
-    return foreignRoute(p, io) ? "another driver's stream uses the bank" : nullptr;
+    return foreignConflict(p, io);
 }
 
 // Give back what is ours after a failed install(): the routes as found, then the bank off. A bank that a foreign stream uses

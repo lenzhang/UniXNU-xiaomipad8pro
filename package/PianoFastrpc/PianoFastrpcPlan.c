@@ -3,7 +3,7 @@
 #include "PianoFastrpcPlan.h"
 #include <string.h>
 
-/* The eleven CDSP compute-cb nodes of sm8750.dtsi (remoteproc@32300000/glink-edge/fastrpc), in DT order. */
+/* The disjoint CDSP compute-cb nodes of sm8750.dtsi (remoteproc@32300000/glink-edge/fastrpc), in DT order. */
 static const PfComputeCb kComputeCbs[PF_CLIENTS] = {
     {1, 3, {{0x19c1, 0}, {0x0c21, 0}, {0x0c01, 0x40}}},
     {2, 4, {{0x1962, 0}, {0x0c02, 0x20}, {0x0c42, 0}, {0x19c2, 0}}},
@@ -15,7 +15,6 @@ static const PfComputeCb kComputeCbs[PF_CLIENTS] = {
     {8, 4, {{0x1968, 0}, {0x0c08, 0x20}, {0x0c48, 0}, {0x19c8, 0}}},
     {12, 4, {{0x196c, 0}, {0x0c2c, 0x20}, {0x0c0c, 0x40}, {0x19cc, 0}}},
     {13, 5, {{0x196d, 0}, {0x0c0d, 0x20}, {0x0c2e, 0}, {0x0c4d, 0}, {0x19cd, 0}}},
-    {14, 3, {{0x196e, 0}, {0x0c0e, 0x20}, {0x19ce, 0}}},
 };
 
 const PfComputeCb *pf_compute_cb(unsigned index) {
