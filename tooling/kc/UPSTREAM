@@ -64,6 +64,11 @@ patch history are in patches/k27-tree/README.md.
 UPSTREAM.accessories-full-extras-1227 has the revisions of the accessory
 drivers in kc-keep.txt and of that rule.
 
+yzddmr6/onepluspad-2pro-macos at 659ea9ea07cb460f2a73f3bb89e0bca153d982f4
+(BSD-2-Clause-Patent) added com.apple.driver.FairPlayIOKit, the local kernel
+interface of adid, fairplayd and fairplaydeviceidentityd, to
+kernel/config/desktop-kc-keep.txt. kc-keep.txt takes it.
+
 Format and ABI references
 
 Apple's Mach-O load commands and dyld's format-8 chained pointer definitions:

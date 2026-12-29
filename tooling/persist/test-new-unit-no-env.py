@@ -180,7 +180,7 @@ class NewUnitWithoutOurEnv(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout.strip(), r.stderr), (0, f'wrote {identity}', ''))
         self.assertEqual(stat.S_IMODE(identity.stat().st_mode), 0o600)
         values = re.findall(r'^\S+ = "([^"]+)"$', identity.read_text(), re.M)
-        self.assertEqual(len(values), 4)
+        self.assertEqual(len(values), 5)
         r = self.run_py('-c', f'import sys; sys.path.insert(0, {str(D / "tooling/identity")!r}); import unit_identity; '
                               f'unit_identity.load({str(identity)!r}); print("loaded")')
         self.assertEqual(r.stdout.strip(), 'loaded', r.stderr)

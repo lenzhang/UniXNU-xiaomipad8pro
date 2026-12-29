@@ -9,9 +9,10 @@ open items from the December 19/20 tablet work. A host test or targeted pre-pack
 
 - **RELEASE BLOCKER — per-unit identity is not enforced.** `gen-unit-identity.py` privately generates a serial, MLB, ROM and
   UUID, and the ADT/NVRAM path can install the serial/MLB/ROM. But generation is manual, the build and compose tools accept a
-  missing file, and omission retains the legacy shared serial. `IOPlatformUUID` also remains shared without a separate per-unit
-  `UNIQUE_CHIP_ID` decision. Do not claim the owner's per-unit identity requirement is met until the release path refuses a
-  missing/mismatched identity and the UUID decision is resolved. No identity values belong in the repository.
+  missing file, and omission retains the legacy shared serial. A new unit's file also carries its own `unique-chip-id`,
+  hence its own `IOPlatformUUID` and UDID; the two reference tablets still share theirs until the owner decides, because a change
+  makes their keychain items unreadable. Do not claim the owner's per-unit identity requirement is met until the release path
+  refuses a missing/mismatched identity and the UUID decision is resolved. No identity values belong in the repository.
 - **Apps grid and Weather still run hot; Step 79 measurements are now received.** Unit 1's 60-second grid row measured 168
   render-server jobs/s (down from 1,038 in the comparable Step 78 row), but GPU median stayed 1,100 MHz and CPU peaked at
   105.4 °C. Weather measured 181.1 % CPU and WindowServer 36.0 %, with CPU median 104.8 °C / peak 107.3 °C (versus 66.8 % in

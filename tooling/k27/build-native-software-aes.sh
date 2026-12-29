@@ -8,7 +8,13 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 T=$D/out/native-kexts/SoftwareAES/host-tests
 mkdir -p "$T"
 flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
-"${CXX:-c++}" -std=c++20 "${flags[@]}" "$D/package/SoftwareAES/tests/aes_request_host.cpp" -o "$T/aes_request_host"
-"$T/aes_request_host"
+# native_aes_host includes NativeAES.cpp: the kernel headers it names are empty here, and the test has the stand-ins.
+for h in $(sed -n 's/^#include <\(.*\)>$/\1/p' "$D/package/SoftwareAES/NativeAES.cpp" "$D/package/SoftwareAES/OriginalAESABI.h"); do
+  mkdir -p "$T/include/$(dirname "$h")"; : > "$T/include/$h"
+done
+for t in aes_request_host fairplay_diag_host native_aes_host; do
+  "${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$T/include" -I "$D/package/SoftwareAES" "$D/package/SoftwareAES/tests/$t.cpp" -o "$T/$t"
+  "$T/$t"
+done
 python3 "$D/tooling/k27/build-native-kext.py" SoftwareAES "$D/package/SoftwareAES/NativeAES.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   --obj "${K27_OBJ:-k27-native-obj}"

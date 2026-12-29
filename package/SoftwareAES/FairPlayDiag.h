@@ -12,36 +12,49 @@ enum : uint32_t {
   kNonceEntangleSelector = 0x8a4u,   // 2212
 };
 
-inline constexpr char kFairPlayKeyLabel[] = "UniXNU software AES key 0x899";
-inline constexpr char kNonceKeyLabel[] = "UniXNU software AES key 0x8a4";
 constexpr size_t kFairPlayDiagCapacity = 256;
 
 enum class KeyKind : uint8_t {
   Raw = 0,
   Nonce0x8a4 = 1,
-  FairPlay0x899 = 2,
+  FairPlay = 2,
   Unsupported = 3,
 };
+
+// The selectors that descend from the per-device UID1 on Apple hardware, each with the label its software key is derived under.
+// A label's length counts the NUL. A label never changes: it is what the state wrapped with the key was written under.
+struct DerivedSelector {
+  uint32_t selector;
+  const char *label;
+  size_t labelBytes;
+  KeyKind kind;
+};
+inline constexpr DerivedSelector kDerivedSelectors[] = {
+  {0x899u, "UniXNU software AES key 0x899", sizeof("UniXNU software AES key 0x899"), KeyKind::FairPlay},
+  {0x89cu, "UniXNU software AES key 0x89c", sizeof("UniXNU software AES key 0x89c"), KeyKind::FairPlay},
+  {0x89du, "UniXNU software AES key 0x89d", sizeof("UniXNU software AES key 0x89d"), KeyKind::FairPlay},
+  {0x8a4u, "UniXNU software AES key 0x8a4", sizeof("UniXNU software AES key 0x8a4"), KeyKind::Nonce0x8a4},
+};
+
+constexpr const DerivedSelector *findDerivedSelector(uint32_t selector)
+{
+  for (const DerivedSelector &entry : kDerivedSelectors)
+    if (entry.selector == selector) return &entry;
+  return nullptr;
+}
 
 constexpr KeyKind classifySelector(uint32_t selector, uint32_t bits, bool hasChipId)
 {
   if (selector == 0u) {
     return (bits == 128u || bits == 192u || bits == 256u) ? KeyKind::Raw : KeyKind::Unsupported;
   }
-  if (selector == kNonceEntangleSelector) {
-    return (bits == 128u && hasChipId) ? KeyKind::Nonce0x8a4 : KeyKind::Unsupported;
-  }
-  if (selector == kFairPlayLocalKeySelector) {
-    return (bits == 128u && hasChipId) ? KeyKind::FairPlay0x899 : KeyKind::Unsupported;
-  }
-  return KeyKind::Unsupported;
+  const DerivedSelector *entry = findDerivedSelector(selector);
+  return entry && bits == 128u && hasChipId ? entry->kind : KeyKind::Unsupported;
 }
 
 constexpr bool isSelectorSupported(uint32_t selector, bool hasChipId)
 {
-  if (selector == 0u) return true;
-  if (selector == kFairPlayLocalKeySelector || selector == kNonceEntangleSelector) return hasChipId;
-  return false;
+  return selector == 0u || (findDerivedSelector(selector) && hasChipId);
 }
 
 namespace detail {
@@ -84,7 +97,7 @@ inline void appendHex(char *out, size_t limit, size_t *at, uint32_t value)
 }  // namespace detail
 
 inline size_t formatFairPlayDiag(uint32_t registered,
-                                 uint32_t fairplay0x899Uses,
+                                 uint32_t fairplayUses,
                                  uint32_t nonce0x8a4Uses,
                                  uint32_t unsupportedUses,
                                  uint32_t lastUnsupportedSelector,
@@ -101,8 +114,8 @@ inline size_t formatFairPlayDiag(uint32_t registered,
   size_t at = 0u;
   detail::appendStr(out, limit, &at, "aes_registered=");
   detail::appendDec(out, limit, &at, registered);
-  detail::appendStr(out, limit, &at, " fairplay_0x899_uses=");
-  detail::appendDec(out, limit, &at, fairplay0x899Uses);
+  detail::appendStr(out, limit, &at, " fairplay_uses=");
+  detail::appendDec(out, limit, &at, fairplayUses);
   detail::appendStr(out, limit, &at, " nonce_0x8a4_uses=");
   detail::appendDec(out, limit, &at, nonce0x8a4Uses);
   detail::appendStr(out, limit, &at, " unsupported_uses=");

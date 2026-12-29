@@ -58,6 +58,7 @@ NEW = {   # tasks no earlier layout had
     'com.unixnu.piano-screen-sharing',
     'com.unixnu.piano-state',
     'com.unixnu.piano-thermald',
+    'com.unixnu.piano-airdrop-defaults',
     'com.unixnu.piano-setup-pages',
     'com.unixnu.piano-securetoken',
     'com.unixnu.piano-account-agents',

@@ -93,6 +93,9 @@
 # watchdogd: the desk images carry panic_on_crash_disabled=1 and leave watchdogd out).
 "vmm-present" = 0
 "kern.maxvnodes" = 131456
+# No effaceable storage and no SEP: APFS then wraps its container keybag with its built-in key instead of asking a service that is not
+# there, so a SecureToken unlock record can be stored. From yzddmr6/onepluspad-2pro-macos 415a4f98576a34b8e16cdd1112bb4985370c48de.
+"no-effaceable-storage" = 1
 
 ["adt"."product"."string"]
 "model" = "xiaomi,piano"
@@ -116,6 +119,10 @@
 "artwork-scale-factor" = 2
 "has-virtualization" = 1
 "thin-bezel" = 1
+# libMobileGestalt computes the UDID (UniqueDeviceID, IDS's ProvisioningUDID) by the scheme this names: 2 is the CHIPID-ECID form of
+# Apple silicon, from /chosen chip-id and unique-chip-id. Without it the UDID is NULL and an Apple Account cannot sign in
+# (docs/identity.md section 9: "missing value for property udid-version"). From yzddmr6/onepluspad-2pro-macos c3d687288f97e9f73a32fac44943769deac59976.
+"udid-version" = 2
 
 ["adt"."buttons"."string"]
 "compatible" = "buttons"

@@ -53,7 +53,7 @@ NOTIFY_DIR=''
 
 # ---------------------------------------------------------------------------
 # Managed job lists (verified non-force-enabled on macOS 27.x; the 2026-12-01
-# additions fairplayd and mediaanalysisd are checked with --dry-run/--status on the
+# addition mediaanalysisd is checked with --dry-run/--status on the
 # tablet: a force-enabled label shows as DRIFT loaded and moves to the bootout list)
 #
 # Audit note (2026-12-02, Gates 5/6 of the Apple-ecosystem REA): none of the safe
@@ -72,15 +72,10 @@ NOTIFY_DIR=''
 # Bucket 1 (system domain): jobs with a demonstrated respawn loop because a kernel side is missing. Missing hardware alone is
 # no reason: nfcd and accessoryupdaterd had no loop, a stock Mac without the hardware runs both, and they left on 2026-12-27
 # (R2_SYS). keep_reason() below says why each label of the lists is still on one.
-# com.apple.fairplayd (2026-12-01): no FairPlay kernel side on piano (FairPlayIOKit is
-# not in the KC, no AvpFairPlay VirtIO device, no FairPlay keystore, mobileactivationd
-# exec-denied), so it exits at start and launchd re-demands it every 10 s for a client
-# message nobody receives (360 spawns/h). Disabled, its Mach services are not advertised
-# and clients fail at once. FairPlay works neither before nor after.
+# com.apple.fairplayd and com.apple.lskdd left on 2026-12-27 too: the collection keeps FairPlayIOKit, which both open, and
+# SoftwareAES answers its key selectors. Off, the App Store cannot fetch what an app needs to open.
 SYS_BROKEN='
 com.apple.prngseedd
-com.apple.lskdd
-com.apple.fairplayd
 '
 
 # Tier 2A (system domain): telemetry. The owner decides; nothing here depends on a driver.
@@ -121,8 +116,6 @@ com.apple.parsec-fbf
 keep_reason() {
   case "$1" in
     com.apple.prngseedd) echo 'no Secure Enclave driver: exits and is started again every 10 s' ;;
-    com.apple.fairplayd) echo 'no FairPlay kernel side: exits and is started again every 10 s' ;;
-    com.apple.lskdd) echo 'exit 92 every 10 s when last read (2026-11-28); one start decides' ;;
     com.apple.mobileactivationd) echo 'our kernel refuses its exec: started again every 10 s' ;;
     com.apple.mediaanalysisd) echo 'waits for right Vision answers on a tablet (W-223)' ;;
     com.apple.SubmitDiagInfo|com.apple.powerdatad) echo "telemetry: the owner's decision" ;;
@@ -174,12 +167,14 @@ com.apple.speech.speechdatainstallerd
 # in r2-restore.tsv: a label is given back once, and a choice the owner makes afterwards stands. A label is taken back
 # into the policy by moving its line to a list above (then the regress row and the test name it too).
 # nfcd and accessoryupdaterd (2026-12-27): the old seed had system jobs off before this policy first ran (the R1 note above),
-# so a recorded `true` is not a person's choice for these two either.
+# so a recorded `true` is not a person's choice for these either. fairplayd and lskdd: this policy's own, see SYS_BROKEN.
 # The SMB RPC services (2026-12-27): the VM-era seed had them off too (docs/boot-time.md section 4). They need no hardware, and
 # the collection keeps smbfs now. com.apple.msrpc.echosvc is not here: Apple's own job file has it disabled on every Mac.
 R2_SYS='
 com.apple.nfcd
 com.apple.accessoryupdaterd
+com.apple.fairplayd
+com.apple.lskdd
 com.apple.msrpc.lsarpc
 com.apple.msrpc.mdssvc
 com.apple.msrpc.netlogon

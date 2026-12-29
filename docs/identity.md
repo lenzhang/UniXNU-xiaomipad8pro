@@ -292,6 +292,11 @@ key `WMac`; then `Could not get wifi address`. A Mac answers at the first step (
 default (PianoNullEthernet's; a join profile's `mac=` can give en0 another, and MobileGestalt then still answers this one: only
 MobileGestalt and libZhuGeArmory read the property, and the identity keys only need it stable).
 
+**The UDID's form (2026-12-27):** `configs/k273-adt.toml` `/product udid-version` = 2 answers the property that line misses. An
+Apple-silicon Mac's UDID is version 2, `chip-id` in 8 hex digits, a dash and `unique-chip-id` in 16, so it no longer needs the serial
+or the Wi-Fi address (the donor, `c3d687288f97e9f73a32fac44943769deac59976`). A release that carries an installed
+ADT forward gets the same property.
+
 **The sandboxed daemons (2026-11-22, the second boot):** 6 waits were left, in two kinds of process. studentd and symptomsd-diag run
 under sandboxes that deny IOKit property reads except a short list, so they can read neither `/chosen` property; on a Mac their syscfg
 wait still ends at once, because MobileGestalt's match for `AppleDiagnosticDataAccessReadOnly` finds the existing service (the matched
@@ -338,6 +343,7 @@ writes it once from the system's random source and prints only `wrote OUT`:
 | `mlb-serial-number` | 17 uppercase letters and digits | root string `mlb-serial-number`: the device-tree root property a static read of 27.3's libMobileGestalt names for `MLBSerialNumber` (inferred: not yet seen on a boot) |
 | `platform-uuid` | a version 4 UUID | not placed (below) |
 | `rom` | 6 bytes as 12 hex digits, unicast and not locally administered | `/chosen` string `piano-unit-rom`; ARMPlatformStandIn copies it into NVRAM as `4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM` at every boot (section 11) |
+| `unique-chip-id` | the ECID: 8 bytes as 16 hex digits, not zero; absent from a file made with `--installed` or before 2026-12-27 | `/chosen unique-chip-id` (below) |
 
 The formats are in `tooling/identity/unit_identity.py`, shared by the generator, the ADT tool and the host test
 `tooling/adt/test-adt-unit-identity.py`. A malformed value is refused without being echoed.
@@ -347,16 +353,18 @@ The formats are in `tooling/identity/unit_identity.py`, shared by the generator,
 per-unit `--serial-number` (`PIANO_MACOS_SERIAL`) takes 10 or 11 characters too, and two serials are refused: a unit whose env
 still carries `PIANO_MACOS_SERIAL` drops it when it adopts the file.
 
-**IOPlatformUUID is beyond the file's reach** (verified in the k27 XNU source). `IOStartIOKit.cpp` creates the root nub and calls
+**`unique-chip-id` decides IOPlatformUUID** (verified in the k27 XNU source) **and, in its version 2 form, the UDID** (section 9).
+`IOStartIOKit.cpp` creates the root nub and calls
 `IOPlatformExpertDevice::configureDefaults()`, which publishes the serial string and calls `generatePlatformUUID()`
 (`iokit/Kernel/IOPlatformExpert.cpp`): on arm64 it hashes a fixed namespace with `/chosen unique-chip-id` (8 bytes) and `chip-id`
 (4 bytes) and forces the version and variant bits (the x86_64 branch takes `/efi/platform system-id`). No ADT property carries a
-platform UUID, so the file's `platform-uuid` is checked and left aside. The only input is `unique-chip-id`
-(`make-piano-adt.py --unique-chip-id`, `UNIQUE_CHIP_ID`), the build's default on every unit today: all units have the same
-IOPlatformUUID. A per-unit one needs a per-unit `UNIQUE_CHIP_ID`, and that value also keys the AppleKeyStoreState wrapping
-(`package/AppleKeyStoreState`: another identity makes every keychain item wrapped before it unreadable), the NativeAES device
-keys, PianoBluetooth's fallback address and the ECID `pexpert/arm/pe_init.c` reports: an owner decision for a unit, to take
-before its store has keychain items, not part of the identity file.
+platform UUID, so the file's `platform-uuid` is checked and left aside. The only input is `unique-chip-id`:
+the file's, else the build's default (`make-piano-adt.py --unique-chip-id`, `UNIQUE_CHIP_ID`). The value also keys the
+AppleKeyStoreState wrapping (`package/AppleKeyStoreState`: another one makes every keychain item wrapped before it unreadable), the
+NativeAES device keys, PianoBluetooth's fallback address and the ECID `pexpert/arm/pe_init.c` reports. So it is set once, before the
+unit's first macOS boot: a new unit's file has its own. For a unit that runs macOS already and has no file, make it with
+`gen-unit-identity.py --installed`, which leaves the line out. The two reference tablets were installed before this and still share
+the default, so they still have one IOPlatformUUID and one UDID between them; giving one of them its own means a new keychain there.
 
 **Check on a unit built with the file** (the values stay unprinted): `ioreg -p IODeviceTree -r -d 1 | grep -c mlb-serial-number`
 and `ioreg -p IODeviceTree -n chosen -r -d 1 | grep -c piano-unit-rom` (expect 1 each; 0 today). Whether MobileGestalt and AuthKit

@@ -44,9 +44,10 @@ probes and replaces them on a new FD, so only a new ADT on an old FD uses them, 
   and digits: Apple's randomized serials have 10; --serial-number has the same rule and must agree when both are given), the root
   string mlb-serial-number its 17 (what libMobileGestalt reads for MLBSerialNumber), and /chosen string piano-unit-rom its 6
   bytes as 12 hex digits (a later userland step writes the NVRAM ROM from it). A malformed value is refused without being echoed.
-  The file's platform-uuid is checked but not placed: IOPlatformUUID is no ADT property here. The kernel derives it from /chosen
-  unique-chip-id and chip-id (IOPlatformExpertDevice::generatePlatformUUID), and unique-chip-id also keys the key store's
-  wrapping and the NativeAES device keys, so it does not change. Without the flag the ADT is byte for byte what it was.
+  The file's unique-chip-id, when it has one, wins over --unique-chip-id: the kernel derives IOPlatformUUID from it and chip-id
+  (IOPlatformExpertDevice::generatePlatformUUID), MobileGestalt the UDID, and it keys the key store's wrapping and the NativeAES
+  device keys. A file without it belongs to a unit whose store was made under the build's. The file's platform-uuid is checked but
+  not placed: IOPlatformUUID is no ADT property here. Without the flag the ADT is byte for byte what it was.
 Environment: UNIXNU_RESEARCH (default ~/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research).
 """
 import argparse
@@ -267,6 +268,7 @@ def main():
         config['adt']['root']['string']['serial-number'] = unit['serial-number']
         config['adt']['root']['string']['mlb-serial-number'] = unit['mlb-serial-number']
         config['adt']['chosen']['string']['piano-unit-rom'] = unit['rom']
+        a.unique_chip_id = unit.get(unit_identity.CHIP, a.unique_chip_id)
     if a.hw_serial is not None:
         a.hw_serial = a.hw_serial.strip().lower()
         if a.hw_serial:
@@ -320,7 +322,7 @@ def main():
           f'{", with universal memory-plan placeholders"}'
           f'{", with /chosen piano-extra-ram" if a.extra_ram else ""}'
           f'{f", with /chosen piano-hw-serial {a.hw_serial}" if a.hw_serial else ""}'
-          f'{", with the unit Mac identity (serial-number, mlb-serial-number, /chosen piano-unit-rom)" if unit else ""}'
+          f'{", with the unit Mac identity (serial-number, mlb-serial-number, /chosen piano-unit-rom" + (", unique-chip-id)" if unit_identity.CHIP in unit else ")") if unit else ""}'
           f'{f", with the RTC-invalid clock floor {a.clock_floor}" if a.clock_floor is not None else ""}')
     if profile.run != DTS_RUN:
         # 16g is the DTS's own geometry: its line stays as it always was; another SKU (or the universal ADT's old-FD fallback)

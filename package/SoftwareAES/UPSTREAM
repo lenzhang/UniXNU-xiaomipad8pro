@@ -6,11 +6,16 @@ with its known-answer tests and domain-separated SHA-256 device keys derived fro
 their metaclass constructors pass).
 
 Changed here (marked "UniXNU-piano"):
-- console registration line ("SoftwareAES: NativeAES registered as the IOAESAccelerator ...") and first-use lines for 0x8a4/0x899;
+- console registration line ("SoftwareAES: NativeAES registered as the IOAESAccelerator ...") and first-use lines, one for 0x8a4 and
+  one for the FairPlay selectors;
+- selectors 0x89c and 0x89d and the table of the four derived selectors (FairPlayDiag.h kDerivedSelectors), from
+  yzddmr6/onepluspad-2pro-macos 2418cbc160feb2b2a9df3b52c9016a3532eaaa5b drivers/common/crypto/fairplay-uid-selectors.patch
+  (BSD-2-Clause-Patent; in its drivers/common/crypto/NativeAES.cpp at 8ba1bacd308cd8c9f370867ffa0f331450a854c4). The labels are
+  its labels byte for byte; the counter pointer is a KeyKind here;
 - FairPlayDiag.h and the read-only runtime sysctl machdep.piano_fairplay_diag (selector counters and last unsupported selector)
   using runtime sysctl_register_oid() (no static SYSCTL_* node macros).
 
 Why piano needs it (docs/identity.md section 8): AppleImage4::start finalizes its expert by waiting, without a timeout, for a
 registered IOAESAccelerator (serviceMatching("IOAESAccelerator") then waitForMatchingService(..., UINT64_MAX), the same in 27.0.1
-and 27.3). Supporting selector 0x899 additionally lets FairPlayIOKit wrap /private/var/db/{adi,fpsd} local state when
-PIANO_FAIRPLAY_STACK=1 keeps FairPlayIOKit in the 27.3 kernel collection.
+and 27.3). The three FairPlay selectors let FairPlayIOKit, which tooling/kc/kc-keep.txt keeps in the 27.3 kernel collection, wrap the
+local state of adid and fairplayd (/private/var/db/{adi,fpsd}). The keys are software keys of this tablet, no hardware trust.

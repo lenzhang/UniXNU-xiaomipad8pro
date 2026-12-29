@@ -154,18 +154,8 @@ class ImageBuildTests(unittest.TestCase):
                     self.assertEqual(json.loads((output / 'PianoPower.json').read_text())['objects'],
                                      str(repo.resolve() / 'out/native-kexts/objects.json'))
 
-            shutil.copyfile(HERE / 'kext/PianoFairPlayStack.json', kexts / 'PianoFairPlayStack.json')
-            for flag in ('0', '1'):
-                with self.subTest(fairplay_stack=flag):
-                    result = subprocess.run(cmd, cwd=temp, env=dict(env, PIANO_FAIRPLAY_STACK=flag), capture_output=True,
-                                            text=True, timeout=30)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    output = repo / 'out/k27/kext'
-                    expected = [str(output / f'{name}.json') for name in names]
-                    if flag == '1':
-                        expected.append(str(output / 'PianoFairPlayStack.json'))
-                    got = json.loads((repo / 'descriptors').read_text())
-                    self.assertEqual(got, expected)
+            # adid and fairplayd talk to FairPlayIOKit in every image: it is a root of the collection, not a build's choice.
+            self.assertIn('com.apple.driver.FairPlayIOKit', (HERE.parent / 'kc/kc-keep.txt').read_text().split())
 
             # The default path uses the owned layout and linker with a
             # drifted legacy builder present. An explicit override preflights it.

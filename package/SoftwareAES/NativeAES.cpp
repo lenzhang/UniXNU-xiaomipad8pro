@@ -32,11 +32,12 @@ volatile uint32_t native_aes_fairplay_key_uses = 0;
 volatile uint64_t native_aes_bytes = 0, native_aes_ticks = 0;
 }
 
-// Per-device UID-parented selectors (0x8a4: AppleImage4 boot nonce entangling in _darwin_el2_entangle_nonce; 0x899: FairPlayIOKit
-// local state wrapping for adi and fpsd). On Apple hardware both descend from per-device UID1 (parent 2000), unknown to Apple
-// servers; this board has no hardware UID key, so domain-separated SHA-256 keys are derived from /chosen/unique-chip-id
-// (NativeAESSoftwareKeysOnly = true). Shared GID selectors (such as 0x8a1, parent 1001) and raw hardware keys stay unsupported
-// and record native_aes_last_unsupported_selector.
+// Per-device UID-parented selectors (0x8a4: AppleImage4 boot nonce entangling in _darwin_el2_entangle_nonce; 0x899, 0x89c, 0x89d:
+// FairPlayIOKit local UID1-derived state wrapping, for adi and fpsd). On Apple hardware all four descend from per-device UID1
+// (parent 2000), unknown to Apple servers; this board has no hardware UID key, so domain-separated SHA-256 keys are derived from
+// /chosen/unique-chip-id (NativeAESSoftwareKeysOnly = true; the table is FairPlayDiag.h's). Shared GID selectors (0x8a1, parent
+// 1001), DKEY (0xbb8), wrapped-key bit 0x80000000, extended selectors (0xc1c/0xc1e) and operation != encrypt/decrypt stay
+// unsupported and record native_aes_last_unsupported_selector.
 static bool readUniqueChipId(uint64_t *chipOut)
 {
   uint64_t chip = 0;
@@ -98,7 +99,7 @@ static void registerFairPlayDiagSysctl()
   gFairPlayDiagOid.oid_name = "piano_fairplay_diag";
   gFairPlayDiagOid.oid_handler = fairplayDiagSysctl;
   gFairPlayDiagOid.oid_fmt = "A";
-  gFairPlayDiagOid.oid_descr = "SoftwareAES selector counters (0x899 FairPlay, 0x8a4 nonce, unsupported)";
+  gFairPlayDiagOid.oid_descr = "SoftwareAES selector counters (0x899/0x89c/0x89d FairPlay, 0x8a4 nonce, unsupported)";
   gFairPlayDiagOid.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&gFairPlayDiagOid);
 }
@@ -245,8 +246,7 @@ bool NativeAES::start(IOService *provider)
   registerService();
   // UniXNU-piano: the boot's evidence that AppleImage4's finalization (it waits for an IOAESAccelerator) can complete.
   IOLog("SoftwareAES: NativeAES registered as the IOAESAccelerator (AES-CBC in software, known answers passed; "
-        "selectors 0x%x/0x%x software-derived from unique-chip-id)\n",
-        softwareaes::kNonceEntangleSelector, softwareaes::kFairPlayLocalKeySelector);
+        "selectors 0x8a4 and 0x899/0x89c/0x89d software-derived from unique-chip-id)\n");
   return true;
 }
 
@@ -261,23 +261,19 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
     IOAESKeyData *data;
     ~DerivedKeyScrubber() { cc_clear(sizeof(*data), data); }
   } derivedScrubber{&derived};
-  const softwareaes::KeyKind kind = softwareaes::classifySelector(key->selector, key->bits, readUniqueChipId(nullptr));
-  if (kind == softwareaes::KeyKind::Nonce0x8a4 &&
-      derivedDeviceKey(softwareaes::kNonceKeyLabel, sizeof(softwareaes::kNonceKeyLabel), &derived)) {
-    static volatile uint32_t toldNonce = 0;
-    if (__atomic_exchange_n(&toldNonce, 1, __ATOMIC_RELAXED) == 0)
-      IOLog("SoftwareAES: device key 0x%x (%u) asked for (AppleImage4's nonce entanglement)\n",
-            softwareaes::kNonceEntangleSelector, softwareaes::kNonceEntangleSelector);
-    __atomic_fetch_add(&native_aes_nonce_key_uses, 1, __ATOMIC_RELAXED);
-    key = &derived;
-  } else if (kind == softwareaes::KeyKind::FairPlay0x899 &&
-             derivedDeviceKey(softwareaes::kFairPlayKeyLabel, sizeof(softwareaes::kFairPlayKeyLabel), &derived)) {
-    static volatile uint32_t toldFairPlay = 0;
-    if (__atomic_exchange_n(&toldFairPlay, 1, __ATOMIC_RELAXED) == 0)
-      IOLog("SoftwareAES: FairPlay local key 0x%x asked for (FairPlayIOKit local state wrapping)\n",
-            softwareaes::kFairPlayLocalKeySelector);
-    __atomic_fetch_add(&native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);
-    key = &derived;
+  const softwareaes::KeyKind kind = operation == IOAESEncrypt || operation == IOAESDecrypt
+      ? softwareaes::classifySelector(key->selector, key->bits, readUniqueChipId(nullptr)) : softwareaes::KeyKind::Unsupported;
+  if (kind == softwareaes::KeyKind::Nonce0x8a4 || kind == softwareaes::KeyKind::FairPlay) {
+    const softwareaes::DerivedSelector *entry = softwareaes::findDerivedSelector(key->selector);
+    if (derivedDeviceKey(entry->label, entry->labelBytes, &derived)) {
+      const bool nonce = kind == softwareaes::KeyKind::Nonce0x8a4;
+      static volatile uint32_t told[2] = {};
+      if (__atomic_exchange_n(&told[nonce], 1, __ATOMIC_RELAXED) == 0)
+        IOLog("SoftwareAES: device key 0x%x asked for (%s)\n", entry->selector,
+              nonce ? "AppleImage4's nonce entanglement" : "FairPlayIOKit local state wrapping");
+      __atomic_fetch_add(nonce ? &native_aes_nonce_key_uses : &native_aes_fairplay_key_uses, 1, __ATOMIC_RELAXED);
+      key = &derived;
+    }
   }
   if (key->selector || (operation != IOAESEncrypt && operation != IOAESDecrypt)) {
     if (key->selector) __atomic_store_n(&native_aes_last_unsupported_selector, key->selector, __ATOMIC_RELAXED);

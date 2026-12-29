@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Host test of a unit's Mac identity (docs/identity.md section 10): tooling/identity/gen-unit-identity.py's file (its four
+"""Host test of a unit's Mac identity (docs/identity.md section 10): tooling/identity/gen-unit-identity.py's file (its
 values' formats, mode 0600, an existing file never overwritten, "wrote OUT" and nothing else), make-piano-adt.py
---unit-identity (the root serial-number and mlb-serial-number, /chosen piano-unit-rom; 10- and 11-character serials; a
+--unit-identity (the root serial-number and mlb-serial-number, /chosen piano-unit-rom and unique-chip-id; 10- and 11-character serials; a
 malformed value refused without it), no flag (no new property, and the same bytes as the script before the feature), and
 the daily build's plumbing (tooling/k27/build-native-image.sh unit_identity_file). The ADT builds need the research tree
 (dtc, the UniXNU generator), like test-adt-hw-serial.py; the rest runs without it. Every value here is an obvious fake, and
@@ -36,6 +36,7 @@ failures = []
 
 FAKE = {'serial-number': 'TESTSERIAL0', 'mlb-serial-number': 'TESTMLB000000000A',
         'platform-uuid': '00000000-0000-4000-8000-000000000001', 'rom': '0c0d0e0f1000'}
+FAKE_CHIP = '0123456789abcdef'
 # A value that breaks one rule per key.
 BAD = {'serial-number': ('TESTSERIA', 'TESTSERIAL01', 'TESTSERIA-L', 'TESTSERIAé'),
        'mlb-serial-number': ('TESTMLB000000', 'TESTMLB000000000', 'TESTMLB000000000AB', 'TESTMLB-000000000A'),
@@ -62,8 +63,8 @@ def research_ready():
 
 
 def text_of(**changes):
-    """An identity file's text: FAKE with CHANGES (a non-string value too)."""
-    return ''.join(f'{key} = "{changes.get(key, value)}"\n' for key, value in FAKE.items())
+    """An identity file's text: FAKE with CHANGES (a non-string value too; unique-chip-id only when it is one)."""
+    return ''.join(f'{key} = "{value}"\n' for key, value in {**FAKE, **changes}.items())
 
 
 def refused(message, what, *values):
@@ -77,7 +78,19 @@ def formats():
         loaded = unit_identity.parse(text_of(), 'identity.toml')
     except ValueError:
         loaded = None
-    check(loaded == FAKE, 'the four values of a well-formed file load unchanged')
+    check(loaded == FAKE, 'a file from before unique-chip-id loads unchanged: its unit keeps the build\'s')
+    try:
+        loaded = unit_identity.parse(text_of(**{'unique-chip-id': FAKE_CHIP}), 'identity.toml')
+    except ValueError:
+        loaded = None
+    check(loaded == {**FAKE, 'unique-chip-id': FAKE_CHIP}, 'the five values of a new unit\'s file load unchanged')
+    for value in ('0' * 16, FAKE_CHIP[:-1], FAKE_CHIP + '0', FAKE_CHIP[:-1] + 'g'):
+        try:
+            unit_identity.parse(text_of(**{'unique-chip-id': value}), 'identity.toml')
+        except ValueError as error:
+            refused(str(error), 'unique-chip-id', value)
+            continue
+        check(False, 'refused: unique-chip-id')
     check(unit_identity.serial_ok('testserial0') and unit_identity.serial_ok('TESTSERIAL'), 'a serial is 10 or 11 letters and digits, either case')
     # make-piano-adt.py repeats the serial rule so that a tree may stage it alone: the two must agree.
     rule = re.search(r"^SERIAL_NUMBER = re\.compile\(r?'(.+?)'\)", (TOOLS / 'make-piano-adt.py').read_text(), re.M)
@@ -110,10 +123,10 @@ def generator():
     print('== tooling/identity/gen-unit-identity.py')
     with tempfile.TemporaryDirectory(prefix='unit-identity-') as directory:
         home = Path(directory)
-        first, second = (home / f'.config/piano/{serial}/mac-identity.toml' for serial in (HW_SERIAL, 'a1b2c3d5'))
+        first, second, installed = (home / f'.config/piano/{serial}/mac-identity.toml' for serial in (HW_SERIAL, 'a1b2c3d5', 'a1b2c3d6'))
 
-        def write(path, umask):
-            return subprocess.run([sys.executable, str(IDENTITY / 'gen-unit-identity.py'), str(path)],
+        def write(path, umask, *options):
+            return subprocess.run([sys.executable, str(IDENTITY / 'gen-unit-identity.py'), *options, str(path)],
                                   capture_output=True, text=True, umask=umask, env=clean_env())
 
         r = write(first, 0o400)   # a umask that would take the file's owner-read bit (the directory stays writable)
@@ -127,9 +140,9 @@ def generator():
         if values is None:
             return
         listed = [line.split(' =', 1)[0] for line in first.read_text().splitlines() if line and not line.startswith('#')]
-        check(listed == list(unit_identity.KEYS) and tuple(values) == unit_identity.KEYS, 'the file holds the four keys, in order, as strings')
+        check(listed == list(unit_identity.KEYS) and tuple(values) == unit_identity.KEYS, 'the file holds the five keys, in order, as strings')
         letters = set(string.ascii_uppercase + string.digits)
-        serial, mlb, uuid, rom = (values[key] for key in unit_identity.KEYS)
+        serial, mlb, uuid, rom, chip = (values[key] for key in unit_identity.KEYS)
         check(len(serial) == 10 and set(serial) <= letters and not set(serial) & set('AEIOU'),
               'serial-number: 10 uppercase letters and digits with no vowel')
         check(len(unit_identity.SERIAL_ALPHABET) == 31 and set(unit_identity.SERIAL_ALPHABET) <= letters
@@ -139,6 +152,7 @@ def generator():
         check(len(unit_identity.MLB_ALPHABET) == 36 and set(unit_identity.MLB_ALPHABET) == letters, 'the MLB alphabet is the 26 letters and 10 digits')
         check(uuid == uuid.upper() and uuid[14] == '4' and uuid[19] in '89AB', 'platform-uuid: an uppercase version 4 UUID')
         check(rom == rom.lower() and int(rom[:2], 16) & 3 == 0, 'rom: 12 lowercase hex digits, unicast and not locally administered')
+        check(len(chip) == 16 and int(chip, 16) not in (0, int(CHIP[1], 16)), 'unique-chip-id: 16 hex digits, not the build\'s shared one')
         check(not any(value in r.stdout + r.stderr for value in values.values()), 'the values are not printed')
         before = first.read_bytes()
         again = write(first, 0o022)
@@ -148,7 +162,11 @@ def generator():
         r = write(second, 0o000)
         check(r.returncode == 0 and stat.S_IMODE(second.stat().st_mode) == 0o600, 'a second file is mode 0600 under a 000 umask')
         other = unit_identity.load(second)
-        check(all(values[key] != other[key] for key in unit_identity.KEYS), 'two files are two identities (all four values differ)')
+        check(all(values[key] != other[key] for key in unit_identity.KEYS), 'two files are two identities (all five values differ)')
+        r = write(installed, 0o022, '--installed')
+        check(r.returncode == 0 and 'unique-chip-id' not in installed.read_text()
+              and tuple(unit_identity.load(installed)) == unit_identity.KEYS[:-1],
+              '--installed: a unit with a macOS store keeps the chip identity its keychain items are wrapped under')
 
 
 def make_adt(out, extra, env, tree=DEVICE):
@@ -228,6 +246,12 @@ def adt(directory, env):
         check(rest == list(root[0]) and [(n, v) for n, v in chosen[0] if n != 'piano-unit-rom'] == list(plain_chosen[0])
               and [c for c in with_unit[1] if c is not chosen] == [c for c in root[1] if c is not plain_chosen],
               f'{line}: with the flag nothing else differs from the no-flag ADT')
+        new = directory / 'new-unit.toml'
+        new.write_text(text_of(**{'unique-chip-id': FAKE_CHIP}))
+        r = make_adt(unit, (*extra, '--unit-identity', str(new)), env)
+        check(r.returncode == 0 and FAKE_CHIP not in r.stdout + r.stderr
+              and named(child(parse_tree(unit.read_bytes())[1], 'chosen'), 'unique-chip-id') == bytes.fromhex(FAKE_CHIP)[::-1],
+              f'{line}: a new unit\'s unique-chip-id wins over the build\'s and is not printed')
     table = ('--identity', 'configs/k273-adt.toml')
     out = directory / 'serial.adt'
 
