@@ -3,7 +3,6 @@
 #define CHECK(x) do { ++gChecks; if (!(x)) { std::fprintf(stderr, "FAIL frame_clock_scenes.inc:%d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 
 void A830Irq::kickRetire() {}
-bool A830Irq::probe(uint32_t *, uint64_t *, uint32_t *, A830BvProgress *) { return false; }
 void A830Irq::escalate(A830FaultKind, uint16_t, uint64_t) {}
 void A830Irq::fenceMissed(uint32_t, uint64_t, bool) {}
 

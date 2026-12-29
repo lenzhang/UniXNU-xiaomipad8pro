@@ -48,7 +48,7 @@ k27_graphics_headers
 INHERITED="NativeAdrenoPublish NativeAdrenoUserClient NativeAdrenoSurfaceSync NativeAdrenoSubmit NativeAdrenoRing NativeAdrenoVm NativeAdrenoMemory NativeAdrenoCpu
   NativeAdrenoSmmuMemory NativeAdrenoSmmuContext NativeAdrenoGmuContext NativeAdrenoGpuContext NativeAdrenoGmuMemory NativeAdrenoTimer
   NativeAdrenoPwrup NativeAdrenoFirmware NativeAdrenoFirmwareDefaults NativeAdrenoSha256 NativeAdrenoKernelTime"
-GEN8="Adreno830Status Adreno830Start A830Smmu A830GmuFirmware A830Gmu A830Votes A830Hfi A830Cp A830Zap A830Irq A830Fence A830SelfTest
+GEN8="Adreno830Status Adreno830Start A830Smmu A830GmuFirmware A830Gmu A830Votes A830Hfi A830Cp A830Rings A830Zap A830Irq A830Fence A830SelfTest
   A830PowerState A830Recovery A830Dcvs A830Perfctr"
 SRC=()
 for s in $INHERITED $GEN8; do SRC+=("$A/$s.cpp"); done

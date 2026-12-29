@@ -169,6 +169,7 @@ struct FakeOps {
     std::map<std::string,IOReturn> fail;          /* op name -> result to return (once per entry, unless sticky) */
     std::map<std::string,bool> sticky;
     uint32_t lastSubmitted=0,retired=0;
+    uint32_t seqnosAhead=0;   /* the power machine's numbers (the rings' sums) less the fences */
     std::map<uint32_t,std::pair<uint64_t,uint64_t>> runs;   /* ran: fence -> since, done (A830Fence::ran) */
     uint32_t panelHz=120;
     uint32_t warnings=0;                          /* cxPowerOff */
@@ -252,8 +253,8 @@ static void opIrq(void *,uint32_t lines,bool enable)
     char name[32];std::snprintf(name,sizeof name,"irq:%02x:%s",lines,enable?"on":"off");
     gOps.hit(name);
 }
-static uint32_t opLastSubmitted(void *) {return gOps.lastSubmitted;}
-static uint32_t opRetired(void *) {return gOps.retired;}
+static uint32_t opLastSubmitted(void *) {return gOps.lastSubmitted+gOps.seqnosAhead;}
+static uint32_t opRetired(void *) {return gOps.retired+gOps.seqnosAhead;}
 static IOReturn opReadIfpcEntries(void *,uint64_t *entries)
 {
     const uint64_t lo=gHw.read(A830PowerWinGmu,M(A8XX_GMUCX_POWER_COUNTER_XOCLK_L_4));
@@ -315,6 +316,12 @@ static bool opRan(void *,uint32_t fence,uint64_t *since,uint64_t *done)
     *since=run->second.first;*done=run->second.second;
     return true;
 }
+/* The ABI's fence line: a number of its own, not the sum of the rings' numbers the power machine counts with. */
+static bool opFence(void *,uint32_t fence,bool *issued)
+{
+    *issued=fence && int32_t(gOps.lastSubmitted-fence)>=0;
+    return *issued && int32_t(gOps.retired-fence)>=0;
+}
 static uint32_t opPanelHz(void *) {return gOps.panelHz;}
 static const A830DcvsOps gDcvsOps=[] {
 #ifdef ADRENO830_MACOS
@@ -322,7 +329,7 @@ static const A830DcvsOps gDcvsOps=[] {
 #else
     A830DcvsOps ops={nullptr,opVote,opHostDdr,opPoll,opMemory,opQueue};
 #endif
-    ops.ran=opRan;ops.panelHz=opPanelHz;
+    ops.ran=opRan;ops.panelHz=opPanelHz;ops.fence=opFence;
     return ops;
 }();
 

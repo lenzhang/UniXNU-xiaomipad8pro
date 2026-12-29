@@ -50,10 +50,10 @@
     "section": ["__TEXT", "__cstring"],
     "strings": ["piano_video_vt_state", "piano-video-vt-guest-gate"]
   },
-  "NativeRamBlock 1024 KiB split staging": {
+  "NativeRamBlock shared staging pool": {
     "entry": "com.unixnu.driver.NativeRamBlock",
     "section": ["__TEXT", "__cstring"],
-    "strings": ["Data stages: %u at 4096 KiB, %u at 1024 KiB, %u at 512 KiB, %u at 128 KiB"]
+    "strings": ["Data staging memory: %u KiB for %u admitted requests"]
   },
   "PianoMonitor CPU telemetry": {
     "entry": "com.unixnu.driver.PianoThermal",

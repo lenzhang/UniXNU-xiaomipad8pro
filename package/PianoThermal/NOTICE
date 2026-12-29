@@ -12,7 +12,10 @@ The runnable-wait and UTIL_EST changes in the same two files adapt
 Copyright (c) 2026, Leo Zhang. All rights reserved.
 BSD-2-Clause-Patent, reproduced in LICENSES/BSD-2-Clause-Patent.txt.
 
-The stepped thermal plant replay is in tests/junction_host.cpp.
+ProportionalJunction.h adapts DomainEnvelope::update, lerpDownPermille,
+rawStagePermille and packageCoupledPermille of drivers/soc/thermal/
+ThermalEnvelope.h from onepluspad-2pro-macos e96b233, with its own stage table,
+time-based dynamics and Governor.h integration; tests/junction_host.cpp is new.
 Copyright (c) 2026, Leo Zhang. All rights reserved.
 BSD-2-Clause-Patent, reproduced in LICENSES/BSD-2-Clause-Patent.txt.
 

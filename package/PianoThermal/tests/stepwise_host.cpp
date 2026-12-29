@@ -332,7 +332,7 @@ static int32_t noise1(uint32_t &state)
 }
 
 // 3e. Invalid reading and cut -> level 0 at once; valid falling applies rows 6/8; counters count each step.
-// Also verifies resetCooling() preserves the limit and tripped state.
+// Also verifies resetCooling() preserves limit/tripped and setProportionalJunction(false) handoff.
 [[gnu::noinline]] static void testInvalidAndCut()
 {
   auto gStorage = std::make_unique<Governor>();
@@ -366,6 +366,23 @@ static int32_t noise1(uint32_t &state)
   CHECK(g.thermal(reading(945), 47) && g.limit() == 1 && g.ladderUp() == 3);
   // Falling under release -> clears to top.
   CHECK(g.thermal(reading(860), 50) && g.limit() == kTop && !g.ladderTripped() && g.ladderClears() == 2);
+
+  // setProportionalJunction(false) handoff: tripped = (limit < top) and unknown previous reading.
+  initPrime(g);
+  g.setProportionalJunction(true);
+  g.thermal(reading(1020), 0);  // proportional cuts below top
+  const unsigned propLim = g.limit();
+  CHECK(propLim < kTop);
+  g.setProportionalJunction(false);
+  CHECK(g.ladderTripped() && g.limit() == propLim);
+  CHECK(!g.thermal(reading(900), 5) && g.limit() == propLim);  // unknown trend in band -> hold
+  CHECK(g.thermal(reading(895), 10) && g.limit() == propLim + 1);  // falling -> up 1
+  g.setProportionalJunction(true);
+  g.thermal(reading(700), 5000);  // fresh proportional reset -> top
+  CHECK(g.limit() == kTop);
+  g.setProportionalJunction(false);
+  CHECK(!g.ladderTripped() && g.limit() == kTop);
+  CHECK(g.thermal(reading(950), 5005) && g.limit() == kTop - 1 && g.ladderTripped());
 }
 
 // 3f. Stable at/over the trip holds; backstop at >= trip + 5 C overrides stable.

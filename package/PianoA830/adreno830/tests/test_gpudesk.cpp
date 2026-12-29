@@ -25,6 +25,7 @@ struct GovernedDesk {
     explicit GovernedDesk(const A830PowerConfig &pc=A830PowerConfig{},A830DcvsConfig c=A830DcvsConfig{})
     {
         resetAll();
+        gOps.seqnosAhead=70000;
         gTemperature=450;
         c.acd=true;c.maxGiven=true;c.maxMhz=1100;c.initialLevel=1;
         CHECK(power.init(pc,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);

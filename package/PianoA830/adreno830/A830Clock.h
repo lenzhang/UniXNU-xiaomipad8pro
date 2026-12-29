@@ -2,7 +2,7 @@
 /* Origin: yzddmr6/onepluspad-2pro-macos drivers/soc/gpu/Sm8750Gpu/adreno830/A830Clock.h (df90230892db03ea80a399a65ea51ae228a9e2ca,
  * f4a63e25a1f74c6737e35157927f9704c860f547, 2fadf2172ed4e25fd434c6df49229d4e129ddb00), as of 8ba1bacd308cd8c9f370867ffa0f331450a854c4;
  * tooling/benchmarks/FRAME-TRACE.UPSTREAM. For UniXNU-piano: the stamp packet is A830CpTiming.h's, the packets end on both threads as
- * this ring's framed submissions do (it has no second ring to yield to), and A830GpuClock keeps what the donor's shared page holds. */
+ * a ring's framed submissions do (the caller lets the CP leave the ring afterwards), and A830GpuClock keeps what the donor's shared page holds. */
 #ifndef A830_CLOCK_H
 #define A830_CLOCK_H
 #include "A830CpTiming.h"

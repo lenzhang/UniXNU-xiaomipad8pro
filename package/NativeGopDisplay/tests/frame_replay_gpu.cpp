@@ -5,17 +5,12 @@
 #include "A830Fence.h"
 #include "A830FrameTrace.h"
 #include "A830Irq.h"
-#if __has_include("NativeAdrenoFenceLine.h")   // one line of fences over several GPU rings: here all on the first
-#include "NativeAdrenoFenceLine.h"
-#define FENCE_LINE 1
-#endif
+#include "NativeAdrenoFenceLine.h"   // one line of fences over the GPU's rings: here all on the first
 #define EXPORT extern "C" __attribute__((visibility("default")))
 static struct {
     FakeGpu gpu;
     uint32_t memptrs[1024]{};
-#if FENCE_LINE
     NativeAdrenoFenceLine line;
-#endif
     A830Fence fence;
     A830Irq irq;
 } gpu;
@@ -27,10 +22,8 @@ EXPORT void replayGpuStart(uint32_t lastFence,void (*sink)(uint32_t,uint32_t,uin
     gpu.memptrs[1]=lastFence;
     A830FenceConfig fence{};
     fence.memptrs=gpu.memptrs;fence.irq=&gpu.irq;
-#if FENCE_LINE
     gpu.line.bind(0,&gpu.memptrs[1]);gpu.line.seed(lastFence);
     fence.line=&gpu.line;
-#endif
     CHECK(gpu.fence.start(fence)==kIOReturnSuccess);
     gpu.fence.stopWatchdog();
     A830IrqConfig irq{};
@@ -40,10 +33,9 @@ EXPORT void replayGpuStart(uint32_t lastFence,void (*sink)(uint32_t,uint32_t,uin
 }
 EXPORT void replayGpuSubmit(uint32_t seq)
 {
-#if FENCE_LINE
-    CHECK(gpu.line.issue()==seq);
-    gpu.line.placed(seq,0,seq);
-#endif
+    const uint64_t sequence=gpu.line.issue();   /* the fence is its low word */
+    CHECK(uint32_t(sequence)==seq);
+    gpu.line.placed(sequence,0,seq);
     A830Fence::ringStamp(&gpu.fence,seq,0);
 }
 EXPORT void replayGpuRetire(uint32_t seq)

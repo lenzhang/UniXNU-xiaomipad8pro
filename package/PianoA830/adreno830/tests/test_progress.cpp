@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Exact completion per queue: the progress page a client maps read-only (NativeAdrenoAbiProgress), written by the real submit
  * object at its own retirement and discard points. The real ring, VM, submit object and user-client core run over register peers.
- * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp Adreno830Status.cpp */
+ * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp A830Rings.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoUserClient.h"
 #define task_t mach_host_task_t   /* the fixture has its own */
@@ -32,10 +32,7 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t,size_t,NativeAdrenoCacheOper
 extern "C" int proc_selfpid(void);
 int proc_selfpid(void) {return 100;}
 
-/* The ring's 64-bit issue count, to start a case just before the 32-bit fence wraps (four billion submissions away). */
-static uint64_t &issuedOf(NativeAdrenoRing &);
-template<uint64_t NativeAdrenoRing::*Member> struct Reach {friend uint64_t &issuedOf(NativeAdrenoRing &ring) {return ring.*Member;}};
-template struct Reach<&NativeAdrenoRing::issued_>;
+#include "JobsDone.h"
 
 static uint32_t mmio[SMMU_BYTES/4];
 static int cookie;
@@ -44,18 +41,10 @@ static int mread64(void *,size_t at,uint64_t *v) {std::memcpy(v,mmio+at/4,8);ret
 static int mwrite32(void *,size_t at,uint32_t v) {mmio[at/4]=v;return 0;}
 static int mwrite64(void *,size_t at,uint64_t v) {std::memcpy(mmio+at/4,&v,8);return 0;}
 static int mbarrier(void *) {return 0;}
-static uint32_t cpregs[0x10000];
 static uint64_t clock_us;
-static int cwrite(void *,uint32_t reg,uint32_t v) {cpregs[reg]=v;return 0;}
-static int cread(void *,uint32_t reg,uint32_t *v) {*v=cpregs[reg];return 0;}
-static int cbarrier(void *) {return 0;}
-static int cpublish(void *,const volatile uint32_t *,size_t) {return 0;}
-static int cacquire(void *,volatile uint32_t *,size_t) {return 0;}
 static uint64_t cnow(void *) {return clock_us;}
 static int cidle(void *) {clock_us+=1000;return 0;}
-static uint32_t ringmem[8192],fencemem[1024],store[NativeAdrenoSubmitReplayStoreWords];
-static NativeAdrenoRingIo ringio{&cookie,cwrite,cread,cbarrier,nullptr,nullptr,nullptr};
-static NativeAdrenoRingCache ringcache{&cookie,cpublish,cacquire};
+static uint32_t store[NativeAdrenoSubmitReplayStoreWords];
 static NativeAdrenoRingClock ringclock{&cookie,cnow,cidle};
 enum : uint64_t {Base=0x800000,ArenaBytes=0x10000,Window=0x8000};
 
@@ -107,12 +96,12 @@ struct Rig {
     ArmSmmu4KLiveState state{};
     ArmSmmu4KLiveVisibility visibility;
     NativeAdrenoVm vm;
-    NativeAdrenoRing ring;
+    FakeCp gpu;
     NativeAdrenoSubmit submit;
     Client a,b;   /* the render server's range, and an external client's */
     explicit Rig(uint64_t issued=0)
     {
-        std::memset(mmio,0,sizeof mmio);std::memset(cpregs,0,sizeof cpregs);std::memset(fencemem,0,sizeof fencemem);clock_us=0;
+        std::memset(mmio,0,sizeof mmio);clock_us=0;
         mmio[0x20/4]=(1u<<30)|(1u<<27)|(4u<<9)|8;mmio[0x24/4]=0x40000010;mmio[0x28/4]=0x1433;mmio[0]=0x436;
         for(unsigned i=0;i<8;++i)mmio[(0xc00+4*i)/4]=0x20000;
         mmio[0x800/4]=1u<<31|9;mmio[0xc00/4]=3;
@@ -128,16 +117,15 @@ struct Rig {
         CHECK(!ArmSmmu4KAttachStreams(&io,&streams,routes,2,2,&context,&routed));
         NativeAdrenoVmRegion lower={&tables,&arena,&state};
         CHECK(!vm.attach(&io,&context,&streams,&lower,nullptr,1024,1000));
-        vm.setFenceSource(&fencemem[1]);
-        CHECK(!ring.attach(&ringio,&ringcache,ringmem,sizeof ringmem,0x100000,fencemem,sizeof fencemem,0x108000));
-        if(issued) {issuedOf(ring)=issued;fencemem[1]=fencemem[3]=uint32_t(issued);}
-        CHECK(!submit.attach(&vm,&ring) && !submit.attachReplayStore(store,NativeAdrenoSubmitReplayStoreWords));
+        vm.setFenceSource(&submit.line());
+        CHECK(!submit.attachReplayStore(store,NativeAdrenoSubmitReplayStoreWords) && !submit.attach(&vm,&gpu.rings));
+        if(issued)submit.line().seed(issued);   /* just before the 32-bit fence wraps, four billion submissions away */
         open(a,0);open(b,1);
     }
     void open(Client &c,uint32_t place)
     {
         c.iova=Base+place*Window;
-        CHECK(!c.core.open(NativeAdrenoAbiVersion,&vm,&submit,&ring,32,36));
+        CHECK(!c.core.open(NativeAdrenoAbiVersion,&vm,&submit,32,36));
         CHECK(!c.core.setScope(place*NativeAdrenoAbiMaxQueues,c.iova,Window) && !c.core.attachStatus(&c.status));
         const NativeAdrenoAbiBoAlloc alloc{4096,12,0};NativeAdrenoAbiBoAllocReply allocated{};
         CHECK(!c.core.allocBo(&alloc,&allocated));c.code=allocated.handle;
@@ -145,22 +133,24 @@ struct Rig {
         CHECK(!c.core.mapBo(&map,&mapped));
         c.map();
     }
-    /* The CP passed everything up to fence and consumed the ring. */
-    void complete(uint32_t fence) {fencemem[1]=fencemem[3]=fence;fencemem[0]=cpregs[0x0807];}
-    /* The CP stands after done; charge: its next job hung. The recovery discards what it must and replays the rest. */
-    NativeAdrenoSubmitPlan recover(bool charge)
+    /* The CP passed everything up to fence, on whichever rings it is. */
+    void complete(uint32_t fence) {CHECK(jobsDone(gpu,submit,fence));}
+    /* The CP stands in the first job that did not pass; charge: it hung there. The recovery discards what it must, the rest runs again. */
+    NativeAdrenoSubmitRewind recover(bool charge)
     {
-        NativeAdrenoSubmitPlan plan{};
-        uint32_t last=0;
-        CHECK(!submit.halt(nullptr) && !submit.plan(charge,&plan) && !ring.recover(&last,&plan.restart));
-        CHECK(!submit.replay(nullptr));
+        NativeAdrenoSubmitRewind out{};
+        CHECK(!submit.halt());
+        gpu.rings.wipe();
+        CHECK(!submit.rewind(charge,&out));
+        gpu.hang_at=0;
+        gpu.recover();
         for(Client *c:{&a,&b})c->status.revive();   /* native_adreno_recovery_end */
         submit.resume();
-        return plan;
+        return out;
     }
     ~Rig()
     {
-        complete(ring.lastSubmitted());
+        complete(submit.lastSubmitted());
         for(Client *c:{&a,&b})if(c->core.capacity())CHECK(!c->core.releaseAll(&ringclock,1000));
         CHECK(!submit.outstanding() && !tables.retireAfterQuiescence() && !tables.release());
     }
@@ -185,7 +175,7 @@ static void completion()
           !NativeAdrenoAbiFenceSucceeded(nullptr,0,f1));
     r.complete(other);
     /* The waiter that gets there before the retire worker publishes for its older jobs as well. */
-    CHECK(r.a.ask(f3)==kIOReturnSuccess && r.a.succeeded(f3) && r.b.succeeded(other));
+    CHECK(r.a.ask(f3)==kIOReturnSuccess && r.a.succeeded(f3) && !r.submit.retireCompleted() && r.b.succeeded(other));
 }
 /* Draining n finished jobs, as Direct's retire_prefix does it: the newest fence first, then every older one, whose outcome a
  * recovery can make its own. Before the page each of them was a call. */
@@ -219,8 +209,8 @@ static void overtaken()
     CHECK(!r.a.core.createQueue(&queue) && queue.queue==1);
     const uint32_t before=r.a.submit(),hung=r.a.submit(),sibling=r.a.submit(1),behind=r.a.submit(),last=r.a.submit(1),client=r.b.submit();
     r.complete(before);
-    const NativeAdrenoSubmitPlan plan=r.recover(true);
-    CHECK(plan.mode==NativeAdrenoSubmitPlanReplay && plan.culprit_fence==hung && plan.replay_jobs==3);
+    const NativeAdrenoSubmitRewind left=r.recover(true);
+    CHECK(left.culprit_fence==hung && left.skipped==2 && left.siblings==1 && left.others==1);   /* last was still in line */
     r.complete(client);
     CHECK(!r.submit.retireCompleted());
     CHECK(r.a.succeeded(sibling,1) && r.a.succeeded(last,1) && r.b.succeeded(client));
@@ -242,16 +232,14 @@ static void replayed()
     Rig r;
     const uint32_t done=r.a.submit(),stood=r.a.submit(),next=r.a.submit();
     r.complete(done);
-    const NativeAdrenoSubmitPlan plan=r.recover(false);
-    CHECK(plan.replay_jobs==2 && !plan.failed && r.a.succeeded(done));   /* the plan saw it pass */
+    const NativeAdrenoSubmitRewind left=r.recover(false);
+    CHECK(left.others==2 && !left.culprit_fence && r.a.succeeded(done));   /* the recovery saw it pass */
     CHECK(!r.a.succeeded(stood) && r.a.wait(stood)==kIOReturnTimeout);
     r.complete(next);
     CHECK(r.a.wait(next)==kIOReturnSuccess && r.a.succeeded(stood) && !r.a.page->queues[0].discarded);
-    /* Final loss, then a revive: every job in flight is discarded, and nothing of it reads as done. */
+    /* Its queue is given up with the job that hung: nothing of it reads as done. */
     const uint32_t lost=r.a.submit(),lost2=r.a.submit();
-    uint32_t last=0;
-    CHECK(!r.submit.halt(nullptr) && !r.ring.recover(&last) && last==lost2 && !r.submit.recover(nullptr));
-    r.submit.resume();
+    CHECK(r.recover(true).culprit_fence==lost);
     CHECK(!r.submit.retireCompleted());
     CHECK(!r.a.succeeded(lost) && !r.a.succeeded(lost2) && r.a.wait(lost)==NativeAdrenoAbiFenceDiscarded &&
           r.a.wait(lost2)==NativeAdrenoAbiFenceDiscarded);
@@ -462,7 +450,7 @@ static void lateMap()
     NativeAdrenoStatus status;
     NativeAdrenoProgressPage memory;
     CHECK(!r.b.core.releaseAll(&ringclock,0));
-    CHECK(!plain.open(NativeAdrenoAbiVersion,&r.vm,&r.submit,&r.ring,32,36) &&
+    CHECK(!plain.open(NativeAdrenoAbiVersion,&r.vm,&r.submit,32,36) &&
           !plain.setScope(NativeAdrenoAbiMaxQueues,r.b.iova,Window) && !plain.attachStatus(&status));
     const NativeAdrenoAbiBoAlloc alloc{4096,12,0};NativeAdrenoAbiBoAllocReply bo{};
     CHECK(!plain.allocBo(&alloc,&bo));
@@ -638,6 +626,9 @@ static void freesLost()
     const Bo bo=mappedBo(r.a,1),other=mappedBo(r.b,1),last=mappedBo(r.b,2);
     const uint32_t hung=r.a.submit(),client=r.b.submit();
     CHECK(give(r.a,bo.handle)==1 && give(r.b,other.handle)==1);
+    r.gpu.hang_at=uint32_t(r.a.iova>>8);
+    r.gpu.run();
+    CHECK(r.submit.standing()==hung);
     CHECK(r.recover(true).culprit_fence==hung);
     for(Client *c:{&r.a,&r.b})c->core.reclaimRetired();
     CHECK(r.a.page->reclaimed==1 && !r.b.page->reclaimed);   /* the replayed job still reaches its object */
@@ -655,7 +646,7 @@ int main()
     completion();trips();overtaken();replayed();wrap();longOutstanding();sameNumber();idleQueue();publication();retiredOnce();protection();closedClient();lateMap();
     acceptedFree();freeTrips();freesHeld();freesLost();
     std::puts("PASS: progress page: completion per queue and connection, a sibling past a failed fence, exact errors kept, replay, "
-              "revive, fence wrap, publication order, one claim per job, read-only mapping, closed client, late map; accepted frees: handle gone, address after the page says so, order, lease, "
+              "fence wrap, publication order, one claim per job, read-only mapping, closed client, late map; accepted frees: handle gone, address after the page says so, order, lease, "
               "display use, submit in progress, recovery, close");
     return 0;
 }

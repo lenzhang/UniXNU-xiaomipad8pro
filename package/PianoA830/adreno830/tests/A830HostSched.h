@@ -22,6 +22,8 @@ void a830HostManualCalls(bool manual);
 /* Those allocated so far stay manual, whatever the mode is later. */
 void a830HostKeepManual(void);
 unsigned a830HostRunCalls(bool ignore_deadline);
+/* Runs what is due and waits for what runs, on whatever thread, until no call is left. */
+void a830HostDrainCalls(void);
 /* Pending/started state and run count of one call. */
 bool a830HostCallPending(A830Call *call);
 uint64_t a830HostCallRuns(A830Call *call);

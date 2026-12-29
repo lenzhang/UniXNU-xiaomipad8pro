@@ -77,13 +77,15 @@ NativeAdrenoClientRecord *clientRecord(const char *name)
 bool lost() {return g.gate.deviceLost();}
 bool recovering() {return g.gate.closed();}
 uint64_t nowUs() {return gEnv.now/1000;}
-unsigned reaps;
+unsigned reaps,gPageAnswers;
 unsigned reapOrphans() {++reaps;return 0;}
 NativeAdrenoSurfaceFenceTable native_adreno_surface_fence_table;
 void IOLog(const char *,...) {}
 }
 volatile uint32_t native_adreno_fault_stats[8],native_adreno_hang_culprits[5];
 extern "C" void boot_progress_gpu_event(const char *) {}
+NativeAdrenoAbiFencePage gFencePage;                   /* what the clients map */
+void syncFencePageState() {if(A830Fence *fence=A830Fence::instance())fence->syncFencePage();}
 #include "recovery_methods.inc"
 #include "display_methods.inc"
 
@@ -121,6 +123,8 @@ struct World {
         A830FenceConfig config{};
         config.line=&rig.submit->line();config.memptrs=rig.cp.memptrs(0);
         CHECK(!fence->start(config));
+        gFencePage={};
+        fence->setFencePage(&gFencePage,&g.gate.lost,&g.gate.recovering);
 
         A830PowerOps ops=gPowerOps;
         ops.context=this;
@@ -180,14 +184,23 @@ struct World {
         gPower.start(4,3);
         shading(true);
     }
-    ~World() {fence->stopWatchdog();}
+    ~World() {fence->setFencePage(nullptr);fence->stopWatchdog();}
     static World &self(void *c) {return *static_cast<World *>(c);}
     static void shading(bool on) {gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=on?A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP:0;}
     NativeAdrenoStatus &status(uint32_t c) {return client[c].own.status;}
     uint32_t job(uint32_t c,uint32_t queue,uint32_t n) {return rig.job(c,queue,n,&status(c));}
     IOReturn refused(uint32_t c,uint32_t n) {uint32_t fence=0;return rig.trySubmit(c,0,n,&fence,&status(c));}
     /* What WaitFence tells this client. */
-    IOReturn answer(uint32_t c,uint32_t fence) {return rig.submit->wait(fence,nullptr,0,&status(c));}
+    /* The page says nothing else than the call it saves the client. */
+    IOReturn answer(uint32_t c,uint32_t fence)
+    {
+        this->fence->syncFencePage();                  /* as each fence interrupt does */
+        const int page=NativeAdrenoAbiFencePoll(&gFencePage,fence);
+        const IOReturn result=rig.submit->wait(fence,nullptr,0,&status(c));
+        CHECK(page<0 || (page?result!=kIOReturnTimeout && result!=NativeAdrenoAbiFenceDiscarded:result!=kIOReturnSuccess));
+        gPageAnswers+=page>=0;
+        return result;
+    }
     /* The look of the service thread, every period, until it reports. */
     bool found(unsigned looks=8)
     {
@@ -475,7 +488,7 @@ void sharedPages()
         const NativeAdrenoSubmit::Pins pins={&pin,1,none};
         uint32_t fence=0;
         CHECK(!w.rig.submit->submit(&ib,1,c*NativeAdrenoSubmitRangeQueues,&fence,nullptr,100+c,NativeAdrenoRingSourceExternal,nullptr,
-            &w.status(c),{},nullptr,&pins));
+            &w.status(c),nullptr,&pins));
         return fence;
     };
     w.rig.cp.hang_at=uint32_t(writerVa>>8);

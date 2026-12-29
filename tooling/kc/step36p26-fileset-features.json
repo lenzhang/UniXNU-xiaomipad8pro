@@ -102,10 +102,10 @@
     "section": ["__TEXT", "__cstring"],
     "strings": ["piano-cpufreq-schedutil", "piano_cpufreq_schedutil", "piano_cpufreq_state"]
   },
-  "PianoThermal step-wise junction ceiling and telemetry": {
+  "PianoThermal proportional junction ceiling switch and telemetry": {
     "entry": "com.unixnu.driver.PianoThermal",
     "section": ["__TEXT", "__cstring"],
-    "strings": ["piano_cpufreq_hot", "junction_trip_dC=", "lad_dn=%u lad_up=%u lad_clr=%u lad_trip=%u"]
+    "strings": ["piano-cpufreq-prop-junction", "piano_cpufreq_prop_junction", " prop_junction=%u"]
   },
   "PianoThermal PerfMax top retry with backoff": {
     "entry": "com.unixnu.driver.PianoThermal",

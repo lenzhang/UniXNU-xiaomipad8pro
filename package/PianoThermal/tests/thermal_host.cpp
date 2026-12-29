@@ -1699,18 +1699,21 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
           uint8_t(perf::GpuPowerState::lowCap) == 2);
     for (bool strong : {false, true}) {
       for (Profile q : {Profile::saver, Profile::bySource, Profile::balanced, Profile::performance}) {
-        const bool high = q == Profile::performance;
+        // PianoThermal's highNow (AndroidCpuSelection.highPower, not armed: High Power)
+        const bool high = androidCpuSelection(AndroidCpuInput{false, false, false, false, false, false, p, q, -1}).highPower;
+        const bool gpuHigh = q == Profile::performance;
+        CHECK(high == gpuHigh);
         const perf::PowerState st = perf::powerState(p == PowerSource::external, p == PowerSource::battery, strong,
                                                      q == Profile::saver, high);
         const perf::GpuPowerState want =
             q == Profile::saver ? perf::GpuPowerState::lowCap                                                     // low-power, any source
-            : p == PowerSource::external ? (strong || high ? perf::GpuPowerState::floor : perf::GpuPowerState::governor)
+            : p == PowerSource::external ? (strong || gpuHigh ? perf::GpuPowerState::floor : perf::GpuPowerState::governor)
             : p == PowerSource::battery && q == Profile::performance ? perf::GpuPowerState::floor               // battery-high
                                                                      : perf::GpuPowerState::governor;           // battery-auto, unknown
-        CHECK(perf::gpuPowerState(st, high) == want);
+        CHECK(perf::gpuPowerState(st, gpuHigh) == want);
         // the CPU's battery-low maps to the ceiling (PianoThermal sends the state underneath it: PianoA830 has its own rule)
         if (p == PowerSource::battery)
-          CHECK(perf::gpuPowerState(perf::powerState(false, true, strong, q == Profile::saver, high, true), high) ==
+          CHECK(perf::gpuPowerState(perf::powerState(false, true, strong, q == Profile::saver, high, true), gpuHigh) ==
                 perf::GpuPowerState::lowCap);
       }
     }
@@ -1959,16 +1962,135 @@ static void printMap()
     }
 }
 
-[[gnu::noinline]] static void testScmiCapTransition()
+[[gnu::noinline]] static void testAndroidCpuStep()
 {
   const uint32_t little[] = {384000, 1785600, 2400000, 2745600, 3532800};
   const uint32_t prime[] = {1017600, 1958400, 2438400, 2649600, 4089600, 4320000};
-  const uint32_t base[] = {little[2], prime[2]}, next[] = {little[3], prime[3]};
+  CHECK(!androidCpuArmed(CpuMode::fixed, 2400, 2438));
+  CHECK(!androidCpuArmed(CpuMode::govern, 2300, 2438));
+  CHECK(androidCpuArmed(CpuMode::govern, 2400, 2438));
+  CHECK(androidCpuRequestValid(0) && androidCpuRequestValid(1) && !androidCpuRequestValid(2) && !androidCpuRequestValid(-1));
+  CHECK(androidCpuLpmValue(32, 0) == 0 && androidCpuLpmValue(32, 1) == 1);
+  CHECK(androidCpuLpmValue(0, 0) < 0 && androidCpuLpmValue(64, 1) < 0 && androidCpuLpmValue(32, 2) < 0);
+
   GovernorConfig config{};
+  config.capKhz = capKhz(2400);
   config.batteryKhz = 1785999;
   config.externalKhz = 3532999;
   auto gStorage = std::make_unique<Governor>();
   auto &g = *gStorage;
+  g.init(CpuMode::govern, config, little, 5, 4, 2);
+  AndroidCpuInput in{true, false, true, true, false, false, PowerSource::external, Profile::bySource, 0};
+  auto selection = [&] {
+    const auto s = androidCpuSelection(in);  // Profile 0 with PianoPolicy's independently published LPM input.
+    g.selectAndroidCap(s.enabled ? kAndroidNextKhz[0] : 0);
+    return s;
+  };
+  CHECK(!selection().enabled && g.ceiling(PowerSource::external) == 2);
+  in.requested = true;
+  CHECK(selection().enabled && g.tick(tick(1000, PowerSource::external)) == 3);
+  in.lpm = 1;
+  auto selected = selection();
+  CHECK(!selected.enabled && g.enforce(selected.power) == 1);
+  in.lpm = 0;
+  CHECK(selection().enabled);
+  for (unsigned t = 0; t < 3; ++t) g.tick(tick(1000, PowerSource::external));
+  CHECK(g.level() == 3);
+  in.requested = false;
+  CHECK(!selection().enabled && g.enforce(PowerSource::external) == 2);
+  in.requested = true;
+  in.lpm = -1;
+  CHECK(!selection().enabled);
+  in.lpm = 0;
+  in.source = PowerSource::battery;
+  in.profile = Profile::balanced;
+  selected = selection();
+  CHECK(!selected.enabled && selected.power == PowerSource::battery);
+  in.armed = false;
+  CHECK(selection().power == PowerSource::external);  // unchanged legacy profile behavior
+  in.armed = true;
+  in.source = PowerSource::external;
+  in.boost = true;
+  CHECK(!selection().enabled);
+  in.boost = false;
+  in.sleeping = true;
+  CHECK(!selection().enabled);
+  in.sleeping = false;
+  in.valid = false;
+  CHECK(!selection().enabled);
+  in.valid = true;
+  in.domains = false;
+  CHECK(!selection().enabled);
+  in.domains = true;
+  in.profile = Profile::saver;
+  selected = selection();
+  CHECK(!selected.enabled && selected.power == PowerSource::battery);
+  in.profile = Profile::bySource;
+  g.thermal(cut(), 1000);
+  CHECK(selection().enabled && g.ceiling(PowerSource::external) == 0 && g.limit() == 0);
+  config.capKhz = capKhz(2438);
+  config.externalKhz = 2438999;
+  g.init(CpuMode::govern, config, prime, 6, 4, 2);
+  g.selectAndroidCap(kAndroidNextKhz[1]);
+  CHECK(g.khz(g.ceiling(PowerSource::external)) == 2438400);   // explicit source cap wins
+  config.externalKhz = 0;
+  g.init(CpuMode::govern, config, prime, 6, 2, 2);
+  g.selectAndroidCap(kAndroidNextKhz[1]);
+  CHECK(g.khz(g.ceiling(PowerSource::external)) == 2438400);   // firmware sustained cap wins
+  g.init(CpuMode::govern, config, prime, 6, 4, 2);
+  g.selectAndroidCap(kAndroidNextKhz[1]);
+  CHECK(g.khz(g.tick(tick(1000, PowerSource::external))) == 2649600);
+
+  // Performance profiles cannot override the measured-power and LPM gates of the armed experiment.
+  for (unsigned d = 0; d < 2; ++d) {
+    const uint32_t *levels = d ? prime : little;
+    config.capKhz = kAndroidBaseKhz[d];
+    config.batteryKhz = levels[1];
+    g.init(CpuMode::govern, config, levels, d ? 6 : 5, 4, 4);
+    g.setRuntimeCaps(false, 0, levels[4], true);
+    for (Profile profile : {Profile::balanced, Profile::performance}) {
+      in = {true, true, true, true, false, false, PowerSource::external, profile, 0};
+      auto apply = [&] {
+        const auto state = androidCpuSelection(in, true);
+        g.selectAndroidCap(state.enabled ? kAndroidNextKhz[d] : kAndroidBaseKhz[d]);
+        return g.khz(g.ceiling(state.power));
+      };
+      CHECK(apply() == kAndroidNextKhz[d]);
+      in.requested = false;
+      CHECK(apply() == kAndroidBaseKhz[d]);
+      g.setRuntimeCaps(true, levels[4], 0);
+      CHECK(apply() == kAndroidBaseKhz[d]);                          // a higher legacy cap cannot replace the base pair
+      g.setRuntimeCaps(true, levels[1], 0);
+      CHECK(apply() == levels[1]);                                   // keep a stricter legacy cap
+      g.setRuntimeCaps(false, 0, levels[4], true);
+      in.requested = true;
+      in.lpm = 1;
+      CHECK(apply() == levels[1]);
+      CHECK(!androidCpuSelection(in, true).highPower);
+      in.lpm = -1;
+      CHECK(apply() == levels[1] && !androidCpuSelection(in, true).highPower);
+      in.source = PowerSource::battery;
+      in.lpm = 0;
+      CHECK(apply() == levels[1]);
+      in.source = PowerSource::unknown;
+      CHECK(apply() == levels[1]);
+      in.armed = false;
+      CHECK(androidCpuSelection(in, true).power == PowerSource::external);
+      CHECK(androidCpuSelection(in, false).power == PowerSource::unknown);
+      in.armed = true;
+      in.source = PowerSource::external;
+      CHECK(androidCpuSelection(in, true).highPower == (profile == Profile::performance));
+      perf::SocLimit soc;
+      CHECK(soc.update(1) == 2);
+      g.setRuntimeCaps(false, 0, perf::fullCapKhz(levels[4], soc.khz(d)));
+      CHECK(apply() <= soc.khz(d));
+      g.setRuntimeCaps(false, 0, levels[4], true);
+      CHECK(apply() == kAndroidNextKhz[d]);
+    }
+    g.thermal(cut(), 1000);
+    CHECK(g.ceiling(PowerSource::external) == 0);
+  }
+
   auto firmwareStorage = std::make_unique<Cpucp>();
   auto &firmware = *firmwareStorage;
   firmware.khz[0].assign(little, little + 5);
@@ -1985,9 +2107,9 @@ static void printMap()
     for (unsigned i = 0; i < domain.count; ++i) frequencies[i] = domain.levels[i].khz;
     config.capKhz = capKhz(d ? 2438 : 2400);
     g.init(CpuMode::govern, config, frequencies.get(), domain.count, domain.sustained, firmware.current[d]);
-    g.setRuntimeCaps(true, next[d], 0);
+    g.selectAndroidCap(kAndroidNextKhz[d]);
     const unsigned want = g.tick(tick(1000, PowerSource::external));
-    CHECK(frequencies[want] == next[d] && domain.levels[want].key == 3);
+    CHECK(frequencies[want] == kAndroidNextKhz[d] && domain.levels[want].key == 3);
     firmware.setStatus = -3;
     CHECK(scmi::levelSet(channel, domain, d, want) == -3);
     int actual = -1;
@@ -1995,14 +2117,14 @@ static void printMap()
     firmware.setStatus = 0;
     CHECK(!scmi::levelSet(channel, domain, d, want));
     CHECK(!scmi::levelGet(channel, domain, d, actual) && actual == int(want));
-    g.setRuntimeCaps(false, 0, 0);
+    g.selectAndroidCap(0);
     CHECK(!scmi::levelSet(channel, domain, d, g.enforce(PowerSource::external)));
-    CHECK(!scmi::levelGet(channel, domain, d, actual) && frequencies[actual] == base[d]);
+    CHECK(!scmi::levelGet(channel, domain, d, actual) && frequencies[actual] == kAndroidBaseKhz[d]);
   }
 }
 
 // The stock-level policy (Perf.h, 2026-11-22): the virtual skin, the step tables with hysteresis, the onset burst, and the
-// Governor's runtime caps (machdep.piano_cpufreq_perf 1 uses the profile and performance cap).
+// Governor's runtime caps (machdep.piano_cpufreq_perf 0 = the v13.1x caps, 1 = profile + perf cap).
 [[gnu::noinline]] static void testPerf()
 {
   using namespace pianothermal::perf;
@@ -2062,7 +2184,7 @@ static void printMap()
   CHECK(perfCapKhz(3072000, false, 4089999) == 3072000 && perfCapKhz(3072000, true, 4089999) == 4089999);
   CHECK(perfCapKhz(0, true, 4089999) == 0 && perfCapKhz(1017600, true, 4089999) == 4089999);
   CHECK(downTicksFor(100, 20) == 5 && downTicksFor(300, 100) == 3 && downTicksFor(0, 20) == 1 && downTicksFor(110, 20) == 6);
-  // The governor applies profile and runtime caps together on NCC1's table.
+  // the Governor's runtime caps on NCC1's table: v13.1x = hard 2438.4 on power; perf = profile caps + the perf cap
   const uint32_t ncc1[] = {1017600, 1209600, 1401600, 1689600, 1958400, 2246400, 2438400, 2649600, 2841600, 3072000, 3283200,
                            3513600, 3801600, 4089600, 4204800, 4320000};
   GovernorConfig gc;
@@ -2072,6 +2194,8 @@ static void printMap()
   auto gStorage = std::make_unique<Governor>();
   auto &g = *gStorage;
   g.init(CpuMode::govern, gc, ncc1, 16, 13, 0);
+  g.setRuntimeCaps(true, capKhz(2438), 0);
+  CHECK(g.khz(g.ceiling(PowerSource::external)) == 2438400 && g.khz(g.ceiling(PowerSource::battery)) == 1958400);
   g.setRuntimeCaps(false, 0, perfCapKhz(3072000, false, capKhz(4089)));
   CHECK(g.khz(g.ceiling(PowerSource::external)) == 3072000);
   g.setRuntimeCaps(false, 0, perfCapKhz(3072000, true, capKhz(4089)));
@@ -2154,6 +2278,7 @@ static void printMap()
   CHECK(isAppLaunchPath("/System/Applications/Calculator.app/Contents/MacOS/Calculator"));
   CHECK(isAppLaunchPath("/Applications/Safari.app/Contents/MacOS/Safari"));
   CHECK(isAppLaunchPath("/Applications/Bench.app/Contents/Resources/bin/compute"));
+  CHECK(isAppLaunchPath("/Applications/Bench.app/Contents/Resources/compute", false));
   CHECK(!isAppLaunchPath("/Applications/Bench.app/Contents/Resources/XPCServices/X.xpc/compute"));
   CHECK(!isAppLaunchPath("/Applications/Bench.app/Contents/Resources/X.framework/compute"));
   CHECK(!isAppLaunchPath("/usr/bin/open"));
@@ -2163,7 +2288,10 @@ static void printMap()
   // 2026-11-29 (w7): System Settings panes are ExtensionKit .appex launches; a framework's or an XPC service's stay out; appex=false: .app only
   CHECK(isAppLaunchPath("/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings"));
   CHECK(isAppLaunchPath("/Applications/X.app/Contents/PlugIns/Share.appex/Contents/MacOS/Share"));
+  CHECK(!isAppLaunchPath("/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings", false));
+  CHECK(isAppLaunchPath("/System/Applications/Calculator.app/Contents/MacOS/Calculator", false));
   CHECK(!isAppLaunchPath("/System/Library/PrivateFrameworks/X.framework/PlugIns/Y.appex/Contents/MacOS/Y"));
+  CHECK(!isAppLaunchPath("/Applications/X.app/Contents/XPCServices/Y.xpc/Contents/MacOS/Y", true));
   CHECK(!isAppLaunchPath("/tmp/x.appexe/Contents/MacOS/y"));
   char n[40];
   appName("/System/Applications/Utilities/Activity Monitor.app/Contents/MacOS/Activity Monitor", n, sizeof n);
@@ -2359,6 +2487,7 @@ struct Opt {
   Heat heat = Heat::none;
   int32_t skinMilli = 40500;   // the c5 band: c1 step 1401.6 (normal scene)
   const char *path = "/System/Applications/Calculator.app/Contents/MacOS/Calculator";
+  bool appex = true;
   uint32_t busy = 1000, acFloorMhz = 0, socKhz = 0;
   bool acCode = true;          // false: the power states' floor and cap skipped (the branch before 2026-11-29)
   // the power states (Perf.h PowerState): the measured source is external above; the battery-balance verdict (BalanceGate, unit-
@@ -2421,7 +2550,7 @@ struct Run {
     const bool strict = strictGate.update(!o.external, o.socAt ? o.socAt(ms) : o.soc, o.strictPct);
     const PowerState ps = powerState(o.external, !o.external, strong, o.lowPower, o.highPower, strict);
     if (ms == kT0) r.stateAtT0 = ps;
-    const uint64_t launchNs = ms >= kT0 && isAppLaunchPath(o.path) ? kT0 * 1000000ull : 0;
+    const uint64_t launchNs = ms >= kT0 && isAppLaunchPath(o.path, o.appex) ? kT0 * 1000000ull : 0;
     const BoostKind bk = boostsAllowed ? boostAt(nowNs, launchNs, 1500, 0, 200) : BoostKind::none;
     const bool gateOk = g.limit() >= g.count() - 1u;
     uint32_t boostFloor = 0, boostCap = 0;
@@ -2640,11 +2769,13 @@ inline bool sameTrace(const Run &a, const Run &b)
     CHECK(a.at(kT0 + 1050) == 4089600 && a.at(kT0 + 1490) == 4089600 && a.windowMsAt[0] == 0 && !a.aboveLimit);
     CHECK(a.pinLimitedMs == 440 && a.cancels == 0);
     CHECK(b.at(kT0 + 500) == 1401600 && b.cancels == 1 && b.windowMsAt[0] >= 400 && b.pinLimitedMs == 0);
-    // a System Settings extension gets the app launch trace; an XPC service stays at the skin step
+    // the .appex launch (a System Settings pane) the same; appex off or an XPC service: no launch, the skin step
     auto xStorage = std::make_unique<Opt>(on);
     auto &x = *xStorage;
     x.path = "/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings";
     CHECK(launchsim::sameTrace(run(x), a));
+    x.appex = false;
+    CHECK(run(x).at(kT0 + 100) == 1401600);
     x = on;
     x.path = "/Applications/X.app/Contents/XPCServices/Y.xpc/Contents/MacOS/Y";
     CHECK(run(x).at(kT0 + 100) == 1401600);
@@ -3401,7 +3532,7 @@ int main(int argc, char **argv)
   testScmiRetry();
   testThermalBoostHandoffs();
   testWakeLoadHistory();
-  testScmiCapTransition();
+  testAndroidCpuStep();
   testBoost();
   testProfileAndSleep();
   testCluster();

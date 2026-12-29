@@ -298,12 +298,11 @@ struct ColdHarness {
 
         A830RecoveryOps rops{};
         rops.context = this;
-        rops.failInflight = [](void *) -> uint32_t { return 0; };
-        rops.fenceSignal = [](void *) {};
         rops.gate = [](void *c, uint8_t g, uint8_t) {
             static_cast<ColdHarness *>(c)->gates.push_back(g);
         };
         rops.irqRestore = [](void *) {};
+        rops.plan = [](void *, bool, uint32_t *replayed) -> uint32_t { *replayed = 0; return 0; };
         rops.cxAccessible = [](void *c) -> bool { return static_cast<ColdHarness *>(c)->cxAccessibleVal; };
 
         pops.gxSupply = [](void *c, bool on) -> IOReturn {

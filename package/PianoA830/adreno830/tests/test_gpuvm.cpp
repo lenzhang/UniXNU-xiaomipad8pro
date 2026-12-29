@@ -8,11 +8,12 @@
  *  - churn: apps and the render server make, share, use and free synthetic surfaces and buffers at reused addresses in random order,
  *    while the GPU sleeps and wakes, the fence sequence wraps, apps die with jobs in the CP and memory runs out. After every step the
  *    budget is what an independent count says; at every job no TLB entry differs from the tables; at the end nothing is left.
- * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoSmmuContext.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp Adreno830Status.cpp */
+ * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoSmmuContext.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp A830Rings.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
 #include "XnuMemoryFixture.h"
 #include "../A830Emergency.h"
 #include "../Adreno830Status.h"
 #include "A830SmmuModel.h"
+#include "JobsDone.h"
 #include "NativeAdrenoPlaces.h"
 #include "NativeAdrenoSmmuContext.h"
 #include "NativeAdrenoUserClient.h"
@@ -40,9 +41,7 @@ static void IOLockUnlock(IOLock *lock) {lock->mutex.unlock();}
 static void IOLog(const char *,...) {}
 #include "../NativeAdrenoSurfaceSync.cpp"
 #include "HostIOSurface.h"
-/* The shared events of a surface, which have their own test. */
-A830Call *a830CallAllocate(void (*)(void *,void *),void *) {static int call;return reinterpret_cast<A830Call *>(&call);}
-bool a830CallEnter(A830Call *) {std::abort();}
+#undef CHECK   /* A830FakeCp.h's */
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 
 #ifndef ADRENO830_MACOS
@@ -60,14 +59,12 @@ struct Gpu {
     NativeAdrenoSmmuProgrammer programmer;
     NativeAdrenoSmmuContext smmu;
     NativeAdrenoVm vm;
-    NativeAdrenoRing ring;
     NativeAdrenoSubmit submit;
     Budget budget;
     const NativeAdrenoPlaceMap places{UINT64_C(1)<<InputBits};
-    std::vector<uint32_t> regs=std::vector<uint32_t>(0x10000);
-    uint32_t words[8192]{},fences[1024]{};
-    struct Job {uint32_t fence,end;};
-    std::deque<Job> jobs;   /* in the CP */
+    FakeCp cp;   /* its rings; complete() says how far it got */
+    std::vector<uint32_t> packets=std::vector<uint32_t>(NativeAdrenoSubmitReplayStoreWords);
+    std::deque<uint32_t> jobs;   /* the fences of those in the CP */
     /* The TLB: what the GPU translated and nothing invalidated since. */
     std::map<uint64_t,uint64_t> tlb;
     unsigned asids=0;
@@ -95,13 +92,13 @@ struct Gpu {
     void complete(size_t count)
     {
         if(!count)return;
-        const Job last=jobs[count-1];
+        const uint32_t last=jobs[count-1];
         jobs.erase(jobs.begin(),jobs.begin()+long(count));
-        __atomic_store_n(&fences[0],last.end,__ATOMIC_RELEASE);
-        __atomic_store_n(&fences[1],last.fence,__ATOMIC_RELEASE);
+        /* one that was given up while it waited for a ring is over with a retirement */
+        if(!jobsDone(cp,submit,last))CHECK(!submit.retireCompleted() && jobsDone(cp,submit,last));
     }
-    void sleep() {if(phase==Phase::Awake && jobs.empty()) {phase=Phase::Asleep;model.powered=false;}}   /* the model exits on an access now */
-    void wake() {model.powered=true;phase=Phase::Awake;}
+    void sleep() {if(phase==Phase::Awake && jobs.empty()) {phase=Phase::Asleep;model.powered=false;cp.asleep=true;}}   /* the model exits on an access now */
+    void wake() {model.powered=true;cp.asleep=false;phase=Phase::Awake;}
 };
 Gpu *gpu;
 uint64_t clockUs;
@@ -128,15 +125,8 @@ void boot()
     CHECK(!g.smmu.preparePaged(root,config.aperture,NativeAdrenoSmmuContext::MaxLeaves,0,1,4000,36,InputBits));
     const NativeAdrenoSmmuBinding binding{&g.programmer,g.smmu.configHandle(),0,A830SmmuModel::cb(0),routes,2};
     CHECK(!g.vm.attachPaged(binding,262144));
-    static NativeAdrenoRingIo io;
-    io={g.regs.data(),[](void *regs,uint32_t reg,uint32_t value) {static_cast<uint32_t *>(regs)[reg]=value;return 0;},
-        [](void *regs,uint32_t reg,uint32_t *value) {*value=static_cast<uint32_t *>(regs)[reg];return 0;},
-        [](void *) {return 0;},nullptr,nullptr,nullptr};
-    static const NativeAdrenoRingCache cache{nullptr,[](void *,const volatile uint32_t *,size_t) {return 0;},
-        [](void *,volatile uint32_t *,size_t) {return 0;}};
-    CHECK(!g.ring.attach(&io,&cache,g.words,sizeof g.words,0x100000,g.fences,sizeof g.fences,0x108000));
-    g.vm.setFenceSource(&g.fences[1]);
-    CHECK(!g.submit.attach(&g.vm,&g.ring));
+    g.vm.setFenceSource(&g.submit.line());
+    CHECK(!g.submit.attachReplayStore(g.packets.data(),g.packets.size()) && !g.submit.attach(&g.vm,&g.cp.rings));
     g.vm.setPower({[] {return phase==Phase::Awake;},[] {},[] {return phase==Phase::Asleep;}});
     static NativeAdrenoSurfaceWaiter waiter{};
     CHECK(!NativeAdrenoSurfaceSyncStart(&accelerator,[]() -> IOSurfaceRoot * {return hostSurfaces.asRoot();},&waiter));
@@ -155,7 +145,7 @@ struct Process {
 
     explicit Process(unsigned at):place(at),server(!at),window(gpu->places.window(at))
     {
-        CHECK(!client.open(NativeAdrenoAbiVersion,&gpu->vm,&gpu->submit,&gpu->ring,InputBits,36));
+        CHECK(!client.open(NativeAdrenoAbiVersion,&gpu->vm,&gpu->submit,InputBits,36));
         CHECK(!client.setScope(place*NativeAdrenoAbiMaxQueues,window.start,window.bytes));
         client.setRenderServer(server);client.setSurfaceOps(&native_adreno_surface_ops);
         client.setGpuBudget(&gpu->budget,server);
@@ -206,7 +196,7 @@ struct Process {
             for(auto &bo:bos)bo.parked=client.memoryOf(bo.handle)->parked();
             return status;
         }
-        gpu->jobs.push_back({uint32_t(reply.fence),gpu->ring.writeIndex()});
+        gpu->jobs.push_back(uint32_t(reply.fence));
         std::vector<uint64_t> all;
         for(auto &bo:bos) {bo.parked=false;for(unsigned i=0;i<bo.pages;++i)all.push_back(bo.iova+i*Page);}
         gpu->run(all);
@@ -313,8 +303,8 @@ unsigned churn(unsigned steps)
     uint32_t id=100;
     unsigned made=0,freed=0,deaths=0,sleeps=0,wraps=0,reclaims=0,jobs=0,busy=0;
     CHECK(!g.submit.outstanding());
-    g.ring.seedFence(UINT32_MAX-steps/16);
-    uint32_t last=g.ring.lastSubmitted();
+    g.submit.line().seed(UINT32_MAX-steps/16);
+    uint32_t last=g.submit.line().lastSubmitted();
     const auto complete=[&](size_t count) {g.complete(count);CHECK(!g.submit.retireCompleted());};
     const auto make=[&](Process &p,unsigned pages,uint32_t surface) {
         IOReturn status=p.make(pages,surface);
@@ -356,7 +346,7 @@ unsigned churn(unsigned steps)
             const IOReturn status=p.work();
             if(status==NativeAdrenoSubmitRetry || status==kIOReturnBusy) {complete(g.jobs.size());break;}
             CHECK(!status);++jobs;
-            const uint32_t now=g.ring.lastSubmitted();
+            const uint32_t now=g.submit.line().lastSubmitted();
             if(now<last)++wraps;
             last=now;
             break;
@@ -369,10 +359,11 @@ unsigned churn(unsigned steps)
             const unsigned place=p.place;
             if(!p.bos.empty())(void)p.work();
             if(p.client.releaseAll(&ringClock,0)) {
-                CHECK(p.client.cancelJobs());
+                /* What still waited for a ring is over at once, what is on one when the GPU has passed it. */
+                const bool running=p.client.cancelJobs();
                 orphans.push_back(std::move(all[place]));
                 CHECK(counted(all)<=g.budget.inUse());
-                complete(g.jobs.size());
+                if(running) {CHECK(orphans.back()->client.releaseAll(&ringClock,0));complete(g.jobs.size());}
                 CHECK(!orphans.back()->client.releaseAll(&ringClock,0));
                 orphans.clear();
             }

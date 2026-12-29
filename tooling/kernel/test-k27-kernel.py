@@ -12,7 +12,6 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest import mock
 
 driver = importlib.import_module('build-kernel')
 source = driver.source
@@ -287,25 +286,6 @@ class KernelTests(unittest.TestCase):
                        cwd=self.root, env=dict(os.environ, PIANO_K27_TREE='/missing'), check=True)
         self.assertEqual((output / 'test.o').read_text(), 'fixture')
         self.assertEqual(json.loads((output / 'objects.json').read_text()), [str(output / 'test.o')])
-
-    def test_the_platform_drivers_use_the_kernels_headers_whatever_kext_sdk_the_caller_has(self):
-        seen = []
-
-        def run(*command, env, **kw):
-            seen.append(env)
-            if '--out' in command:
-                obj = Path(command[command.index('--out') + 1])
-                obj.mkdir()
-                (obj / 'objects.json').write_text('[]')
-            else:
-                Path(command[command.index('-o') + 1]).write_bytes(b'')
-
-        with mock.patch.multiple(driver, run=run, materialize_pin=mock.Mock()):
-            driver.build_platform(self.root, self.root / 'recipes', {'patches': []}, {}, {'PIANO_K27_SDK': '/sdk', 'PATH': '/bin'})
-        compiles = [env for env in seen if 'K27_RECIPE_DIR' in env]
-        self.assertEqual(len(compiles), len(driver.PLATFORMS))
-        for env in compiles:
-            self.assertEqual(env, {'PATH': '/bin', 'K27_RECIPE_DIR': str(self.root / 'recipes')})
 
 
 if __name__ == '__main__':

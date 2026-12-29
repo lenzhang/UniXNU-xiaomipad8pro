@@ -54,9 +54,8 @@ lose a notification; retained PAN is not independently timestamped. A received/A
 [UsbcRelay.c](../../package/PianoPower/UsbcRelay.c) `usbc_relay_request_ok` permits only well-framed UCSI reads/writes, with a
 four-entry queue and generation invalidation. [PianoUsbcRelay.cpp](../../package/PianoPower/PianoUsbcRelay.cpp) supplies locking,
 delivery and copied observations. This framing filter does not authorize arbitrary UCSI command semantics. In the qualification
-profile, charging policy exclusively owns the mailbox: `PianoUsbHost::portManager` takes **read-only shared snapshots**, never
-attaches a second command client, and disables its SET_UOR test switch. The legacy
-[UcsiClient.h](../../package/PianoUsbHost/UcsiClient.h) `Client` path is for operation without that policy owner.
+profile, charging policy exclusively owns the mailbox: `PianoUsbHost::portManager` takes **read-only shared snapshots** and has no
+command client of its own.
 
 [UsbcObservation.h](../../package/PianoPower/UsbcObservation.h) `piano_usbc_observe` publishes committed connector status, not
 an ACK's MessageIn. [PianoUsbcContract.h](../../package/include/PianoUsbcContract.h) `piano_usbc_observation_fresh` requires owned,

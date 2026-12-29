@@ -13,7 +13,6 @@ native-ufs-fast
 piano-audio
 piano-audio-ceiling
 piano-audio-gain
-piano-audio-idle
 piano-audio-miplay
 piano-audio-sleep
 piano-audio-spk

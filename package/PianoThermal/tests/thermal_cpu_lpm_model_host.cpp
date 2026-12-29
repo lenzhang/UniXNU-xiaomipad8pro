@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fsanitize=float-cast-overflow -fno-sanitize-recover=all -I../../include -I../../PianoA830/adreno830/platform/sm8750 thermal_cpu_lpm_model_host.cpp -o /tmp/thermal_cpu_lpm_model_host && /tmp/thermal_cpu_lpm_model_host
-// Offline B13 coverage of Energy Mode, skin envelopes and CPU sensor faults.
+// Offline B13 coverage. The Android qualification session adds a cool dwell, paired rollback, and
+// LPM restoration around the real selector and governor. Those session rules are test-only.
+// The capped fixture uses the explicit cap pair from docs/drivers/android-reference-controls.md.
 // Hardware qualification of any unverified high-OPP thermal profile remains HOLD.
 
 #include "../BoardTemps.h"
 #include "../Cluster.h"
+#include "../Scmi.h"
 #include "../../PianoA830/adreno830/A830R3bThermal.h"
 #include "../../PianoPolicy/Policy.h"
 #include "../../include/PianoDarkIdle.h"
@@ -15,6 +18,7 @@
 #include <cstdlib>
 #include <iterator>
 #include <limits>
+#include <optional>
 
 using namespace pianothermal;
 
@@ -25,7 +29,7 @@ using namespace pianothermal;
 
 using Frequencies = std::array<uint32_t, 2>;
 using DieReadings = std::array<ThermalInput, 2>;
-constexpr Frequencies kNext{2745600, 2649600};
+constexpr Frequencies kBase{2400000, 2438400}, kNext{2745600, 2649600};
 constexpr Frequencies kSaver{1785600, 1958400}, kSkinFault{748800, 1017600}, kMinimum{384000, 1017600};
 constexpr uint32_t kLevels[2][16] = {
     {384000, 556800, 748800, 960000, 1152000, 1363200, 1555200, 1785600, 1996800, 2227200, 2400000, 2745600,
@@ -133,10 +137,11 @@ struct CpuLadder {
   perf::Scene scene = perf::Scene::normal;
   Frequencies skinKhz{};
 
-  CpuLadder()
+  explicit CpuLadder(bool baseCaps = false)
   {
     for (unsigned d = 0; d < 2; ++d) {
       GovernorConfig config;
+      if (baseCaps) config.capKhz = capKhz(d ? 2438 : 2400);
       config.batteryKhz = capKhz(d ? 1958 : 1785);
       config.externalKhz = capKhz(d ? 4320 : 3532);
       governor[d].init(CpuMode::govern, config, kLevels[d], std::size(kLevels[d]), kSustained[d], 0);
@@ -380,11 +385,255 @@ struct CpuLadder {
 }
 
 // A two-domain SCMI endpoint. Keys deliberately differ from sorted ladder offsets.
+struct ScmiFirmware {
+  uint32_t words[scmi::kShmemBytes / 4]{};
+  scmi::Domain domains[2]{};
+  uint32_t actualKey[2]{}, deniedKey[2]{}, successfulSets[2]{};
+  uint64_t now = 0;
+  scmi::Channel channel;
+
+  ScmiFirmware()
+  {
+    words[scmi::kChanStatus / 4] = scmi::kStatusFree;
+    for (unsigned d = 0; d < 2; ++d) {
+      auto &dom = domains[d];
+      dom.indexing = dom.canSet = true;
+      dom.sustained = kSustained[d];
+      for (unsigned i = 0; i < std::size(kLevels[d]); ++i)
+        scmi::addLevel(dom, {100 * (d + 1) + 2 * i, 0, kLevels[d][i], 0, 0});
+      actualKey[d] = dom.levels[scmi::fastestAtMost(dom, kBase[d])].key;
+    }
+    channel.io = {
+        this,
+        [](void *ctx, uint32_t reg) { return static_cast<ScmiFirmware *>(ctx)->words[reg / 4]; },
+        [](void *ctx, uint32_t reg, uint32_t val) { static_cast<ScmiFirmware *>(ctx)->words[reg / 4] = val; },
+        [](void *ctx) { static_cast<ScmiFirmware *>(ctx)->reply(); },
+        [](void *ctx) { return static_cast<ScmiFirmware *>(ctx)->now; },
+        [](void *ctx, uint32_t us) { static_cast<ScmiFirmware *>(ctx)->now += us; },
+    };
+  }
+
+  void reply()
+  {
+    const auto header = scmi::decodeHeader(words[scmi::kHeader / 4]);
+    const unsigned d = words[scmi::kPayload / 4];
+    CHECK(d < 2 && header.protocol == scmi::kProtocolPerf);
+    auto &value = words[scmi::kPayload / 4 + 1];
+    auto &length = words[scmi::kLength / 4];
+    uint32_t status = 0;
+    if (header.message == scmi::kLevelGet) {
+      CHECK(length == 8);
+      value = actualKey[d];
+      length = 12;
+    } else {
+      CHECK(header.message == scmi::kLevelSet && length == 12);
+      CHECK(scmi::indexOfKey(domains[d], value) >= 0);
+      if (value == deniedKey[d]) status = uint32_t(-3);
+      else {
+        actualKey[d] = value;
+        ++successfulSets[d];
+      }
+      length = 8;
+    }
+    words[scmi::kPayload / 4] = status;
+    words[scmi::kChanStatus / 4] = scmi::kStatusFree;
+  }
+
+  unsigned actual(unsigned d)
+  {
+    int index = -1;
+    CHECK(scmi::levelGet(channel, domains[d], d, index) == 0 && index >= 0);
+    return unsigned(index);
+  }
+
+  Frequencies frequencies() { return {domains[0].levels[actual(0)].khz, domains[1].levels[actual(1)].khz}; }
+};
+
+struct AndroidSession {
+  static constexpr uint64_t kCoolDwellMs = 1000;
+  CpuLadder cpu{true};
+  ScmiFirmware fw;
+  EnergyRoute route;
+  bool requested = false, active = false;
+  unsigned savedMode = 0;
+  int32_t refusal = 0;
+  std::optional<uint64_t> coolSince;
+
+  explicit AndroidSession(unsigned mode)
+  {
+    route.powermode(mode);
+    for (unsigned d = 0; d < 2; ++d) cpu.governor[d].setLevel(fw.actual(d));
+  }
+
+  void begin()
+  {
+    savedMode = route.inputs.lpm ? 1 : route.inputs.hpm ? 2 : 0;
+    route.powermode(0);  // A host qualification session temporarily leaves Saver to exercise the opt-in.
+    requested = true;
+  }
+
+  int32_t apply(unsigned d, unsigned want)
+  {
+    auto &g = cpu.governor[d];
+    const unsigned last = fw.actual(d);
+    if (want == last) return 0;
+    const int32_t status = scmi::levelSet(fw.channel, fw.domains[d], d, want);
+    g.setLevel(status ? last : want);
+    return status;
+  }
+
+  void stop()
+  {
+    requested = active = false;
+    coolSince.reset();
+    route.powermode(savedMode);
+    const auto power = profilePower(kAc, route.profile);
+    for (unsigned d = 0; d < 2; ++d) {
+      auto &g = cpu.governor[d];
+      g.selectAndroidCap(0);
+      // A refused upward vote leaves the downward path available in this fixture.
+      CHECK(apply(d, g.enforce(power)) == 0);
+    }
+  }
+
+  void poll(uint64_t now, const DieReadings &die, const piano_skin_temps &skin, bool bootBoost = false)
+  {
+    cpu.skin(route.profile, skin);
+    cpu.thermal(die, now);
+    const bool usable = die[0].valid && die[1].valid && !die[0].cut && !die[1].cut;
+    bool domains = true;
+    for (unsigned d = 0; d < 2; ++d) {
+      const auto &dom = fw.domains[d];
+      domains &= dom.canSet && dom.levels[scmi::fastestAtMost(dom, kBase[d])].khz == kBase[d] &&
+                 dom.levels[scmi::fastestAtMost(dom, kNext[d])].khz == kNext[d];
+    }
+    const AndroidCpuInput input{androidCpuArmed(CpuMode::govern, 2400, 2438), requested, domains, usable,
+                                bootBoost, false, kAc, route.profile, androidCpuLpmValue(32, route.inputs.lpm)};
+    const auto selection = androidCpuSelection(input);
+    const bool eligible = selection.enabled && skin.virtual_valid;
+    const bool skinAllowsNext = (!cpu.skinKhz[0] || cpu.skinKhz[0] >= kNext[0]) &&
+                                (!cpu.skinKhz[1] || cpu.skinKhz[1] >= kNext[1]);
+    const bool cool = eligible && die[0].releaseExcessDeci < 0 && die[1].releaseExcessDeci < 0 &&
+                      skinAllowsNext;
+    if (!cool) coolSince.reset();
+    else if (!coolSince) coolSince = now;
+    active = cool && now - *coolSince >= kCoolDwellMs;
+    for (unsigned d = 0; d < 2; ++d) {
+      auto &g = cpu.governor[d];
+      g.selectAndroidCap(active ? kAndroidNextKhz[d] : 0);
+      const unsigned want = g.tick({1000, selection.power, 4320000});
+      if (const int32_t status = apply(d, want)) {
+        refusal = status;
+        stop();
+        break;
+      }
+    }
+  }
+};
+
+[[gnu::noinline]] static void androidSafety()
+{
+  auto dieStorage = std::make_unique<DieRegisters>();
+  auto &die = *dieStorage;
+  const auto coolStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps(boardSkin(boardSnapshot())));
+  const auto &cool = *coolStorage;
+  const auto warmStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps(boardSkin(boardSnapshot(40000))));
+  const auto &warm = *warmStorage;
+  auto sessionStorage = std::make_unique<AndroidSession>(0);
+  auto &session = *sessionStorage;
+  CHECK(kAndroidBaseKhz[0] == kBase[0] && kAndroidBaseKhz[1] == kBase[1]);
+  CHECK(kAndroidNextKhz[0] == kNext[0] && kAndroidNextKhz[1] == kNext[1]);
+  for (uint64_t now : {0, 1000, 2000}) {
+    session.poll(now, die.poll(), cool);
+    CHECK(!session.active && session.cpu.ceilings(kAc) == kBase && session.fw.frequencies() == kBase);
+  }
+  session.begin();
+  session.fw.domains[1].canSet = false;
+  session.poll(2100, die.poll(), cool);
+  session.poll(3100, die.poll(), cool);
+  CHECK(!session.active && session.fw.frequencies() == kBase);
+  session.fw.domains[1].canSet = true;
+  session.poll(3200, die.poll(), cool, true);
+  CHECK(!session.active && session.fw.frequencies() == kBase);
+  session.poll(3990, die.poll(), warm);
+  CHECK(!session.active && !session.coolSince);
+  session.poll(4000, die.poll(), cool);
+  die.all(850);  // A sample at the release point interrupts the cool dwell.
+  session.poll(4999, die.poll(), cool);
+  CHECK(!session.active && session.fw.frequencies() == kBase);
+  die.all(600);
+  session.poll(5000, die.poll(), cool);
+  session.poll(5999, die.poll(), cool);
+  CHECK(!session.active && session.fw.frequencies() == kBase);
+  session.poll(6000, die.poll(), cool);
+  CHECK(session.active && session.fw.frequencies() == kNext);
+  session.poll(6010, die.poll(), warm);
+  CHECK(session.requested && !session.active && session.fw.frequencies() == Frequencies{1996800, 1958400});
+  session.poll(6020, die.poll(), cool);
+  CHECK(!session.active && session.fw.frequencies() == kBase);
+  session.poll(7020, die.poll(), cool);
+  CHECK(session.active && session.fw.frequencies() == kNext);
+
+  for (unsigned step = 1; step <= 9; ++step) {
+    const uint64_t now = 7030 + (step - 1) * kMinPassiveStepMs;
+    die.all(900 + int32_t(step - 1));  // rising at/over trip steps down one level; stable holds at now + 9
+    session.poll(now, die.poll(), cool);
+    for (const auto &g : session.cpu.governor) CHECK(g.limit() == 15 - step);
+    session.poll(now + 9, die.poll(), cool);
+    for (const auto &g : session.cpu.governor) CHECK(g.limit() == 15 - step);
+  }
+  CHECK(session.requested && !session.active && session.fw.frequencies() == Frequencies{1555200, 2438400});
+  session.stop();
+  CHECK(!session.active && !session.route.inputs.lpm && session.fw.frequencies() == Frequencies{1555200, 2438400});
+
+  die.all(600);
+  auto normalStorage = std::make_unique<AndroidSession>(0);
+  auto &normal = *normalStorage;
+  normal.begin();
+  normal.poll(100, die.poll(), cool);
+  normal.poll(1100, die.poll(), cool);
+  CHECK(normal.fw.frequencies() == kNext);
+  normal.stop();
+  CHECK(!normal.requested && !normal.route.inputs.lpm && normal.fw.frequencies() == kBase);
+
+  normal.begin();
+  normal.poll(2000, die.poll(), cool);
+  normal.poll(3000, die.poll(), cool);
+  CHECK(normal.active && normal.fw.frequencies() == kNext);
+  die.words[0][kMap[0].cpuFirst] = 0;
+  normal.poll(3010, die.poll(), cool);
+  CHECK(!normal.active && normal.fw.frequencies() == Frequencies{kMinimum[0], kBase[1]});
+  die.all(600);
+
+  for (bool deny : {false, true}) {
+    auto saverStorage = std::make_unique<AndroidSession>(1);
+    auto &saver = *saverStorage;
+    CHECK(saver.route.inputs.lpm);
+    saver.begin();
+    CHECK(!saver.route.inputs.lpm);
+    if (deny) saver.fw.deniedKey[1] = saver.fw.domains[1].levels[saver.cpu.governor[1].fastestAtMost(kNext[1])].key;
+    saver.poll(100, die.poll(), cool);
+    saver.poll(1100, die.poll(), cool);
+    if (deny) {
+      CHECK(saver.refusal == -3 && saver.fw.channel.lastError == 0 && saver.fw.channel.failures == 1);
+      CHECK(saver.fw.successfulSets[0] == 2 && saver.fw.successfulSets[1] == 1);  // first cluster rose, then rolled back
+    } else {
+      CHECK(saver.fw.frequencies() == kNext);
+      saver.stop();
+    }
+    CHECK(!saver.requested && !saver.active && saver.route.inputs.lpm && saver.route.profile == Profile::saver);
+    CHECK(saver.cpu.ceilings(kAc) == kBase && saver.fw.frequencies() == kSaver);
+    saver.poll(1110, die.poll(), cool);
+    CHECK(saver.fw.frequencies() == kSaver);
+  }
+}
+
 int main()
 {
   energyModes();
   skinBands();
   dieFaults(boardSkin(boardSnapshot()));
   skinFaults();
+  androidSafety();
   std::puts("thermal_cpu_lpm_model_host: all passed (unverified high-OPP profiles HOLD)");
 }

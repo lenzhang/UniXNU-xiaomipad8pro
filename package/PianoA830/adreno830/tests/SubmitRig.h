@@ -113,7 +113,7 @@ struct SubmitRig {
 #ifdef ADRENO830_MACOS
             nullptr,
 #endif
-            owner,{},nullptr,&pins);
+            owner,nullptr,&pins);
     }
     uint32_t job(uint32_t context,uint32_t queue,uint32_t n,const NativeAdrenoStatus *owner=nullptr,std::vector<uint32_t> after={})
     {

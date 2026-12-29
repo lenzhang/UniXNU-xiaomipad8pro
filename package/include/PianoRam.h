@@ -67,8 +67,7 @@ extern "C" {
  * inside a class, the order of registration. Who belongs where:
  *   CACHE         what a client may lose without noticing: a video session's decayed arena backing (PianoVideo), the GPU's
  *                 Volatile BOs (PianoA830).
- *   BACKGROUND    what a background client holds while it waits: hidden GPU connections' parked-eligible BOs (PianoA830), the
- *                 camera's idle frame backing (PianoCamera); the wallpaper decode parks on its still by itself.
+ *   BACKGROUND    what a background client holds while it waits: hidden GPU connections' parked-eligible BOs (PianoA830); the wallpaper decode parks on its still by itself.
  *   FOREGROUND    a live client's own caches only: nothing a working client is using. The class register(fn, ref) means.
  *   RENDER_SERVER WindowServer's GPU connection, after every other handler whatever its activity (PianoA830).
  * A handler runs with no VM lock held and no lock of the kernel's table: on the kernel's pressure thread, or on the thread of a driver
