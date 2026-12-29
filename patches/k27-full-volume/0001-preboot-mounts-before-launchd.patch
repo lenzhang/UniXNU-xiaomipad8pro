@@ -66,7 +66,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	    !native_verified_block_volume_device(volume, &selected, device_path,
  	    sizeof(device_path))) goto done;
  	strlcpy(native_owner_cache_device_path, device_path, sizeof(native_owner_cache_device_path));
-@@ -107,10 +124,18 @@
+@@ -107,10 +124,31 @@
  	cache_authorized = readonly && actual == selected &&
  	    !strcmp(vfs_statfs(cache_mount)->f_fstypename, "apfs") && native_verified_block_root_authorized(actual);
  #if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
@@ -78,7 +78,20 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	if (native_owner_preboot) {
 +		const char *cache = "DYLD_SHARED_CACHE_DIR=/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld";
 +		user64_addr_t vector[2] = {scratch + 0xc00, USER_ADDR_NULL};
++		struct open_nocancel_args null_open = {.path = scratch + 0x100, .flags = O_RDONLY, .mode = 0};
 +		vfs_setmntsystem(cache_mount);
++		/*
++		 * 26C91's CacheFinder opens DYLD_SHARED_CACHE_DIR before calling libignition's ignite(),
++		 * which in PID 1 dup2s /dev/console onto fds 0..2 and closes 0..2 on return. Reserve
++		 * 0..2 on /dev/null so the cache directory gets fd >= 3; ignite() closes 0..2 and
++		 * ~CacheFinder closes the cache directory fd before launchd's main() runs.
++		 */
++		if ((error = copyout("/dev/null", null_open.path, sizeof("/dev/null"))) != 0) goto done;
++		for (int want = 0; want < 3; want++) {
++			int32_t opened = -1;
++			if ((error = open_nocancel(p, &null_open, &opened)) != 0) goto done;
++			if (opened >= 2) break;
++		}
 +		if ((error = copyout(cache, vector[0], strlen(cache) + 1)) != 0 ||
 +		    (error = copyout(vector, scratch + 0xd00, sizeof(vector))) != 0) goto done;
 +		*envp = scratch + 0xd00;
@@ -86,7 +99,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
  	if ((error = copyout(environment, environment_vector[0], strlen(environment) + 1)) != 0 ||
  	    (error = copyout(environment_vector, scratch + 0x500, sizeof(environment_vector))) != 0) goto done;
-@@ -121,6 +146,7 @@
+@@ -121,6 +159,7 @@
  #else
  	*envp = USER_ADDR_NULL;
  #endif
@@ -94,7 +107,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	native_owner_cache_stage = 6;
  done:
  	if (mounted_root) vnode_put(mounted_root);
-@@ -134,7 +160,7 @@
+@@ -134,7 +173,7 @@
  	    !native_owner_publish_boot_manifest(root_device, root_uuid, selected, volume))) error = EAUTH;
  #endif
  #if defined(XNU_OWNER_CACHE_STARTUP) && XNU_OWNER_CACHE_STARTUP
@@ -103,7 +116,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		/* Original dyld bit 3 selects no ignition; the owner chain and actual
  		 * readonly mounts above supply image authentication in this mode. */
  		dyld_flags |= UINT64_C(8);
-@@ -193,7 +219,9 @@
+@@ -193,7 +232,9 @@
  	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
  	if (!error) native_owner_data_stage = 4;
  	if (!error) {

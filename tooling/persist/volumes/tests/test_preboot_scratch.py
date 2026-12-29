@@ -17,6 +17,10 @@ class Scratch(unittest.TestCase):
         self.assertEqual(vector, int(re.search(r'\*envp = scratch \+ (0x\w+)', text[text.index('+	if (native_owner_preboot) {'):])[1], 16))
         ours = set(range(string, string + len(cache) + 1)) | set(range(vector, vector + 16))
         self.assertEqual(len(ours), len(cache) + 17)
+        null_off = int(re.search(r'null_open = \{\.path = scratch \+ (0x\w+)', block)[1], 16)
+        self.assertFalse(ours & set(range(null_off, null_off + len('/dev/null') + 1)))
+        self.assertIn('open_nocancel(p, &null_open, &opened)', block)
+        self.assertIn('if (opened >= 2) break;', block)
         # native_gpu_addon_mount writes the type at +0, the path at +0x20 and the source at +0x100. The extensions view
         # at 0x400 is in the owner source, the later ones in 0074's text.
         addon, = (ROOT / 'patches/k27').glob('0074-*.patch')
