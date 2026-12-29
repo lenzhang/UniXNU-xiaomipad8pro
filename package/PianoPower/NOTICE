@@ -7,3 +7,8 @@ linux-sm8750-piano, commit 51d28211803b96101b444a762da201166cac8187
 arch/arm64/boot/dts/qcom/sm8750.dtsi and drivers/interconnect/qcom/sm8750.c
 supply the SM8750 CPU path topology, peak bandwidth OPPs, and BCM fields.
 No Linux driver code is included.
+
+Battery reserve and emergency delivery, including host fixtures
+Copyright (c) 2026 yzddmr6 and contributors
+Copyright (c) 2026 Leo Zhang
+BSD-2-Clause-Patent. See NOTICE-full-critical-1227.md and LICENSE.

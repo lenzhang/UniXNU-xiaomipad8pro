@@ -8,9 +8,9 @@
 // InstantAmperage mA (negative while discharging); Temperature in hundredths of a degree Celsius; CycleCount; TimeRemaining,
 // AvgTimeToEmpty and AvgTimeToFull in minutes, 65535 when there is nothing to compute (no current, or not discharging/charging).
 //
-// The low-battery levels are never set from here (AtWarnLevel/AtCriticalLevel stay false): macOS's own warnings follow the
-// percentage. piano-power-ps-floor=N keeps the percentage shown away from N and below while on battery (0, the default: the true
-// value). See docs/drivers/charging.md §5d for what macOS does at low charge on this tablet.
+// PianoBattery applies reserve after the charging decision. Keep a discharging
+// gauge's time to empty available even on a weak port. The UI floor does not
+// change the low-battery decision.
 #ifndef PIANO_POWER_BATTERY_MAP_H
 #define PIANO_POWER_BATTERY_MAP_H
 #include <stdint.h>
@@ -189,7 +189,7 @@ inline void mapGaugeBatteryFields(BatteryValues &v, const GaugeReading (&packs)[
   v.gaugeStatusValid = a.status != 0xffff && b.status != 0xffff;
   v.gaugeFullyDischarged = v.gaugeStatusValid && ((a.status | b.status) & kGaugeFd);
 
-  if (!v.external && a.timeToEmpty != kTimeUnknown && b.timeToEmpty != kTimeUnknown)
+  if ((!v.external || (!v.charging && v.instantMa < 0)) && a.timeToEmpty != kTimeUnknown && b.timeToEmpty != kTimeUnknown)
     v.timeToEmpty = a.timeToEmpty < b.timeToEmpty ? a.timeToEmpty : b.timeToEmpty;
   if (v.external && v.charging && !v.full && a.timeToFull != kTimeUnknown && b.timeToFull != kTimeUnknown)
     v.timeToFull = a.timeToFull > b.timeToFull ? a.timeToFull : b.timeToFull;

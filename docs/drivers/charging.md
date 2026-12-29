@@ -403,27 +403,28 @@ port shows (its `ChargerData` dictionary, its root-domain AC sync and its AC deb
 has no class of that name (checked: its strings name only `IOPMPowerSource` and `IOPMPowerSourceList`). The service is published
 only after the first gauge reading, with its values already in the registry, so macOS never sees an empty battery at boot.
 
-**Low charge.** Nothing here sets the warning or critical levels; macOS's warnings follow the percentage. The kernel's own
-low-battery sleep starts from `kIOPMPowerEmergency`, which only Apple's battery manager sends, and every system sleep request
-passes `checkSystemSleepEnabled()`, which refuses it while the ADT's `/defaults sleep-disabled` is 1 (`configs/k27-adt.toml`; it
-is 1 in every native image). So a low battery gives macOS's notices but no sleep attempt; sleep stays untested natively.
-`piano-power-ps-floor=N` (at most 50) shows at least N % while on battery, for a session where even the notices are unwanted;
-the console line marks a clamped value `(floor)`. The tablet itself still cuts off at the real empty point: watch the
-`battery:` line, not the menu bar, in long sessions.
+**Low charge.** PianoBattery warns at 10% and reports critical at 2% on battery. On an attached source
+a negative pack current with no charging must persist for 30 seconds first. At or below 10% it then publishes
+`ExternalConnected=false` until charging or disconnection. `AppleRawExternalConnected` still shows the port.
+The optional display floor does not change the reserve decision. Gauge errors mark telemetry stale.
 
-**Critical battery (2026-11-29, `piano-power-crit`; host-tested, not run on the tablet).** An orderly shutdown instead of the cut
-off (`CriticalBattery.h`, `tests/critical_host.cpp`; needs `piano-power-ps=1` for its readings). On battery, the raw charge at or
-below `piano-power-crit-pct` (3 %) or the lower pack's voltage at or below `piano-power-crit-mv` (3350 mV, the stock firmware's
-`qcom,shutdown-voltage`; its own cut-off is 3250 mV) for 60 s and at least three readings, the last one below, asks IOPMrootDomain
-for the shutdown (k27 0088 `"piano-critical-shutdown"`: powerd's shutdown first, the kernel's orderly halt
-`piano-power-crit-grace` = 60 s later). A reading in the band just above a limit (+2 %, +100 mV) neither counts nor resets; one
-clearly above, a missing or implausible reading, or external power resets; external power after the request cancels it while the
-kernel's halt is still in its grace. Never on external power. While a confirmation runs a CPU assertion holds the system awake, so
-the dark wake of the battery check (every `piano-power-crit-period` = 1800 s while asleep on battery, k27 0088 with
-`piano-sleep-sched=1`) does not sleep again before it decides. `piano-power-crit=0` off (default), `1` everything but the request
-(logged `WOULD ask`), `2` act. Live (root): `machdep.piano_power_crit`, `_pct` (0..20), `_mv` (0 or 3000..3700); read:
-`machdep.piano_power_crit_state`. RAM tests only, with `piano-power-crit-test=1`: `machdep.piano_power_crit_sim_pct` / `_sim_mv`
-(-1 off) replace the reading's values and `_sim_battery=1` takes external power as battery. Lines `crit: ...`.
+**Emergency sleep and shutdown.** With the daily sleep profile and `piano-power-crit=2` (default), the worker
+arms 0088's 60 second battery check at critical and signals the root domain. Patch 0187 requests emergency sleep
+once per loss of supply. A new plug during entry can cancel it. A wake below reserve keeps the original shutdown
+watch running. Sleep requires an armed check. A failed or cancelled sleep does not restart confirmation.
+
+The confirmed trip takes priority. Raw charge at or below 3% or the lower pack at or below 3350 mV for 60 seconds
+and at least three readings requests 0088 orderly shutdown. At 3% this can happen before the 2% sleep threshold.
+The existing hysteresis, CPU hold, live limits, normal 1800 second check on battery, powerd request and 60 second
+kernel grace remain. A missing sample resets confirmation. After delivery it preserves cancellation on supply
+recovery during grace. A shutdown already started by powerd remains its own. Host checks cannot establish
+remaining energy or successful suspend and resume on the tablet.
+
+The existing live controls are unchanged. `machdep.piano_power_crit` selects off (0), observation (1) or action (2).
+The `_pct` and `_mv` limits allow 0 to disable the corresponding criterion. Their other ranges remain 1–20%
+and 3000–3700 mV. `machdep.piano_power_crit_state` reports phase, readings and schedule. The stock firmware's
+shutdown voltage is 3350 mV and its cut-off is 3250 mV. A sample in the +2% or +100 mV band neither counts
+nor resets confirmation. The existing RAM-only simulation controls do not change the reserve inputs.
 
 **powerd's percentage anchor (2026-11-15, CHGUI).** On one installed boot `pmset` showed 12 % for the whole boot while this node
 tracked 95 → 90 % and powerd's own charging flag, adapter fields and time estimate followed it; the next boot showed the correct

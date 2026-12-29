@@ -180,3 +180,8 @@ Piano work, BSD-2-Clause-Patent. Piano stock buckchg and quick_charge parameters
 and linux-sm8750-piano d9d5ae101a165f681bc870ee54938ac351a16634
 drivers/power/supply/{xiaomi_mca,sc8541_charger}.c supplied behavior only.
 No Linux implementation text or OnePlus charging material incorporated.
+
+Emergency battery reserve (BSD-2-Clause-Patent)
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+drivers/soc/power/PowerValues.h, PowerSourceMap.h, PowerSource.cpp, ErhaiPower.cpp
+and tests. See NOTICE-full-critical-1227.md for exact revisions and adaptations.
