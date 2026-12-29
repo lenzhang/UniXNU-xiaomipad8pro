@@ -240,3 +240,11 @@ drivers/soc/power/{ChargeSupply.h,ChargeModel.h,tests/charge.cpp} ->
 ChargePolicy.c, ChargePolicy.h and tests/{policy_host,fastcharge_host}.cpp.
 BSD-2-Clause-Patent, see LICENSE.full-history-1227. Adapted to the existing 60 s wait,
 immediate-ask mode and the case where VBUS drops before the connector changes.
+
+onepluspad-2pro-macos 34fcef158ed23570b7c8761306ffc762e99ab07e (#979)
+drivers/board/erhai/pump/ErhaiPump.cpp, drivers/soc/power/{ErhaiPower.cpp,PumpLink.h,tests/charge.cpp} ->
+PianoPower.cpp, ChargePolicy.c and tests/policy_host.cpp.
+BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors.
+End any active pump or raised PD/PPS/QC charge session before shutdown or restart, honouring the pump session's
+0 mA buck barrier while SC8541 stops and waiting up to 10 s for the 5 V withdrawal and VBUS < 6 V readback.
+No donor board, SUPERVOOC or battery values.

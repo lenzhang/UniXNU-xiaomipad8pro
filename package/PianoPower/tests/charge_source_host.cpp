@@ -469,6 +469,7 @@ struct Bench {
     PianoPower &w = p;
     auto &fCycleDue = w.fCycleDue; auto &fRequestDue = w.fRequestDue; auto &fPanDue = w.fPanDue; [[maybe_unused]] auto &fRouteDue = w.fRouteDue;
     auto &fMca = w.fMca; auto &fLink = w.fLink; auto &fDarkOn = w.fDarkOn; auto &fPolicyOn = w.fPolicyOn;
+    auto &fHandover = w.fHandover; auto &fShutdownSeen = w.fShutdownSeen; auto &fPolicyEnded = w.fPolicyEnded;
     [[maybe_unused]] auto &fPanRetry = w.fPanRetry; (void)fMca;
     if (w.fChannel && w.fWasUp) {
 #include "portcharge_next.inc"

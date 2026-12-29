@@ -184,7 +184,7 @@ class PianoPower {
   McaRing ring{}, *fRing = &ring;
   unsigned fRingHead = 0, fRingCount = 0;
   uint32_t fDropped = 0, fLinkUp = 0, fLinkChanged = 0, fDarkOn = 0;
-  bool fPanLost = false, fSpmi = false, fPolicyOn = true, fShutdownSeen = false;
+  bool fPanLost = false, fSpmi = false, fPolicyOn = true, fShutdownSeen = false, fPolicyEnded = false;
   uint32_t fPanEpoch = 0, fPanDrained = 0, fPanSleep = 0;
   uint32_t fPanSeq[PIANO_MCA_PAN_PORTS]{}, fPanSentSeq = 0;
   uint64_t fPanAt[PIANO_MCA_PAN_PORTS]{}, fPanSentAt = 0, fRouteDue = 0, fPanRetry = 0;
@@ -284,6 +284,7 @@ struct Bench {
     PianoPower &w = p;
     auto &fCycleDue = w.fCycleDue; auto &fRequestDue = w.fRequestDue; auto &fPanDue = w.fPanDue; [[maybe_unused]] auto &fRouteDue = w.fRouteDue;
     auto &fMca = w.fMca; auto &fLink = w.fLink; auto &fDarkOn = w.fDarkOn; auto &fPolicyOn = w.fPolicyOn;
+    auto &fHandover = w.fHandover; auto &fShutdownSeen = w.fShutdownSeen; auto &fPolicyEnded = w.fPolicyEnded;
     [[maybe_unused]] auto &fPanRetry = w.fPanRetry; (void)fMca;
     if (w.fChannel && w.fWasUp) {
 #include "portcharge_next.inc"

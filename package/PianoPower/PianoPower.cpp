@@ -1737,13 +1737,13 @@ IOReturn PianoPower::callPlatformFunction(const OSSymbol *name, bool wait, void 
   return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
 
-// Shutdown or restart: hand the source back at 5 V and preserve charging protection, for at most 2 s.
+// Shutdown or restart: end any pump or 9 V session, hand the source back at 5 V and preserve charging protection, for at most 10 s.
 void PianoPower::systemWillShutdown(IOOptionBits specifier)
 {
   if (fPolicyOn) {
     __atomic_store_n(&fShutdownAsk, 1u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)this);
-    for (unsigned waited = 0; waited < 2500 && !__atomic_load_n(&fShutdownDone, __ATOMIC_ACQUIRE); waited += 10) IOSleep(10);
+    for (unsigned waited = 0; waited < 10500 && !__atomic_load_n(&fShutdownDone, __ATOMIC_ACQUIRE); waited += 10) IOSleep(10);
   }
   IOService::systemWillShutdown(specifier);
 }
@@ -2324,7 +2324,8 @@ void PianoPower::serviceCp(uint64_t now)
   if (!gCpHook || gSourcePower.gate.ownsHardware()) return;
   pianopower::Sc8541 &fCp = *gCpHook;
   const bool mustStop = fCp.switching() && (fHandover.active() || fShutdownSeen);
-  const bool sessionDue = gCpSess && fPolicyOn && fLink.cfg.strict_contract && !fHandover.acked() && now >= gCpSess->nextMs;
+  const bool sessionDue = gCpSess && fPolicyOn && fLink.cfg.strict_contract && !fHandover.acked() &&
+                          !(fShutdownSeen && fPolicyEnded) && now >= gCpSess->nextMs;
   if (!mustStop && !fCp.kickDue(now) && !fCp.guardDue(now) && !sessionDue) return;
   if (fHandover.acked() && !mustStop) return;   // the gauges' I2C idle while asleep (docs/power.md 4)
   GaugeBus &b = gBuses[0];
@@ -4862,6 +4863,7 @@ void PianoPower::stepPolicy(uint64_t now)
       // A wake resync makes ChargePolicy and the connector plan report the still-attached source as a fresh attach.
       // Remember the physical attachment instead; only a real detach below makes a later attach a plug again.
       fWopAttachedBeforeSleep = fLink.st.attached != 0 || fWopPlanConsumer;
+      if (gCpSess) gCpSess->nextMs = now;
       note("policy: system sleep: handing the charger over (the class's 5 V limits%s), at most 2 s",
            fLink.cfg.limit ? ", charging stopped for the sleep below the limit" : "");
     } else {
@@ -4873,8 +4875,9 @@ void PianoPower::stepPolicy(uint64_t now)
   }
   if (downAsk && !fShutdownSeen) {
     fShutdownSeen = true;
-    fShutdownUntil = now + 2000;
-    note("policy: shutdown or restart: handing the source back at 5 V with charge protection, at most 2 s");
+    fShutdownUntil = now + 10000;
+    if (gCpSess) gCpSess->nextMs = now;
+    note("policy: shutdown or restart: handing the source back at 5 V with charge protection, at most 10 s");
   }
   const bool reachable = fChannel && fWasUp;
   LinkView v;
@@ -4939,12 +4942,14 @@ void PianoPower::stepPolicy(uint64_t now)
       port = readPort(gIo, fCharger);
       v.port = &port;
     }
-    if (!fHandover.active() && !fShutdownSeen) sampleSafety(now);
-    v.safetyFresh = fSafetyMs && now >= fSafetyMs && now - fSafetyMs <= 10000;
-    // During handover the worker skips general safety sampling. A fresh
-    // post-guard CTRL2 observation can replace the earlier on-state sample.
+    if ((!fHandover.active() && !fShutdownSeen) ||
+        (!fHandover.acked() && (!fSafetyMs || now - fSafetyMs > 8000)))
+      sampleSafety(now);
+    // During handover the worker skips general safety sampling until the cached read approaches its 10 s expiry.
+    // A fresh post-guard CTRL2 observation also counts as fresh pump-off evidence.
     const bool cpProvedOff = gCpSess && gCpSess->drv.stop_proven && gCpSess->drv.ctrl2_valid &&
                              !gCpSess->drv.switching && now >= gCpSess->sys.now_ms && now - gCpSess->sys.now_ms <= 1500;
+    v.safetyFresh = (fSafetyMs && now >= fSafetyMs && now - fSafetyMs <= 10000) || cpProvedOff;
     v.cpOff = (cpProvedOff || (((fSafetyValid & 1) || fCpCtrlHeld) && !(fCpCtrl & PIANO_CP_CHG_EN))) &&
               !(gCpSess && (gCpSess->plan.owns_volt || gCpSess->plan.handback)) &&
               !(gCpHook && gCpHook->stopPending());
@@ -5006,9 +5011,10 @@ void PianoPower::stepPolicy(uint64_t now)
       note("SC8541 reverse VBUS: sleep cancellation refused while isolation is unverified");
   }
   if (gMippsActive || piano_mipps_cleanup_pending(&gMipps)) o.handoverReady = false;   // MiPPS runs or owes its 0x21002 = 0
-  if (fLink.cfg.writes && fLink.cfg.hv_caps && fHandover.active() && !fHandover.acked() && !o.handoverReady) {
+  if (fLink.cfg.writes && ((fHandover.active() && !fHandover.acked()) || (fShutdownSeen && !fPolicyEnded)) && !o.handoverReady) {
     if (!fMca.queued && !fMca.in_flight && fCycleDue > now + 200) fCycleDue = now + 200;
-    if (gSourcePower.gate.safeForSleep() && now >= fHandover.deadline() &&
+    if (fLink.cfg.hv_caps && fHandover.active() && !fHandover.acked() &&
+        gSourcePower.gate.safeForSleep() && now >= fHandover.deadline() &&
         pianopower::cancelSystemSleep("PianoPower", "charge handover unverified") != kIOReturnSuccess)
       note("policy: sleep cancellation refused while charge handover is unverified");
   }
@@ -5022,7 +5028,7 @@ void PianoPower::stepPolicy(uint64_t now)
     note("policy: sleep handover %s: acknowledged", o.handoverReady ? "done" : "not complete after 2 s");
   }
   if (fShutdownSeen && (o.handoverReady || now >= fShutdownUntil)) {
-    note("policy: shutdown handover %s; the policy stops", o.handoverReady ? "done" : "not complete after 2 s");
+    note("policy: shutdown handover %s; the policy stops", o.handoverReady ? "done" : "not complete after 10 s");
     setHold(false);
     if (fHoldId) {
       if (IOPMrootDomain *root = getPMRootDomain()) root->releasePMAssertion(fHoldId);
@@ -5168,8 +5174,9 @@ void PianoPower::run()
       if (fRequestDue && fRequestDue < next) next = fRequestDue;
       if (fPanDue && fPanDue < next) next = fPanDue;
       if (const uint64_t wedge = fLink.wedgeDeadline(); wedge > now && wedge < next) next = wedge;
-      // the policy's floor: 200 ms; piano-dark-idle bit 3: 1 s while the display is dark
-      const uint32_t floorMs = pianodark::chargerFloorMs(200, __atomic_load_n(&fDarkOn, __ATOMIC_ACQUIRE) != 0);
+      // the policy's floor: 200 ms; piano-dark-idle bit 3: 1 s while the display is dark (200 ms during sleep/shutdown handover)
+      const bool handoverActive = (fHandover.active() && !fHandover.acked()) || (fShutdownSeen && !fPolicyEnded);
+      const uint32_t floorMs = pianodark::chargerFloorMs(200, !handoverActive && __atomic_load_n(&fDarkOn, __ATOMIC_ACQUIRE) != 0);
       if (fPolicyOn && now + floorMs < next) next = now + floorMs;
     }
     if (const uint64_t penDue = pianopen::penPowerDue(fWasUp); penDue && penDue < next) next = penDue;

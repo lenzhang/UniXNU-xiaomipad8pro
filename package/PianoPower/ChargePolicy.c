@@ -3045,13 +3045,18 @@ void piano_charge_shutdown(const PianoChargeConfig *c, const PianoChargeInput *i
         if (c->strict_contract) {
             s->contract_transition = 1;
             s->transition_ma = board_cap(s, p, strict_contract(in) ? umin(500, in->contract_ma) : PIANO_CHG_ICL_DEFAULT);
-            p->icl_ma = s->transition_ma;
-            p->fcc_ma = PIANO_CHG_FCC_DEFAULT;
+            p->icl_ma = cp_buck_owns(in) ? umin(s->transition_ma, in->cp_buck_icl_ma) : s->transition_ma;
+            p->fcc_ma = in->cp_buck_fcc_ma ? umin(PIANO_CHG_FCC_DEFAULT, in->cp_buck_fcc_ma) : PIANO_CHG_FCC_DEFAULT;
             plan_fcc(c, s, p, now, p->fcc_ma, p->fcc_ma);
             plan_icl(c, in, s, p, now, p->icl_ma);
             want_volt(s, withdraw_prop(s), 5000);
         } else want_5v(s);
         if (strict_voltage_ready(c, in, s)) plan_volt(c, s, p, now);
+    } else if (!p->own_bus && cp_buck_owns(in)) {
+        p->icl_ma = board_cap(s, p, umin(500, in->cp_buck_icl_ma));
+        p->fcc_ma = in->cp_buck_fcc_ma ? umin(PIANO_CHG_FCC_DEFAULT, in->cp_buck_fcc_ma) : PIANO_CHG_FCC_DEFAULT;
+        plan_fcc(c, s, p, now, p->fcc_ma, p->fcc_ma);
+        plan_icl(c, in, s, p, now, p->icl_ma);
     } else if (!p->own_bus && c->strict_contract && !cp_buck_owns(in) &&
                (strict_contract(in) || is_pd(piano_charge_class(s->type))) &&
                (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= ONLINE_MV) {
@@ -3069,7 +3074,7 @@ void piano_charge_shutdown(const PianoChargeConfig *c, const PianoChargeInput *i
     }
     if (warm_float(c) || (s->touched & (1u << PIANO_CHG_S_FV)))
         plan_fv(c, in, s, p, now, &t);
-    p->sleep_ready = p->writes == 0 && s->pending == 0 && !s->handover_fault;
+    p->sleep_ready = p->writes == 0 && s->pending == 0 && !s->handover_fault && !cp_buck_owns(in);
     if (c->strict_contract && p->sleep_ready && s->attached)
         p->sleep_ready = (in->valid & PIANO_CHG_IN_ENABLE) && in->enable == p->charge &&
                          (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv < HV_5V_MAX_MV;

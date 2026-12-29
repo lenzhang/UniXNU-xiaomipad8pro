@@ -13,6 +13,7 @@
 #include <cstring>
 #include <vector>
 #include "ChargePolicy.h"
+#include "ChargePumpSession.h"
 #include "PianoMca.h"
 
 static int gFailures = 0;
@@ -3337,8 +3338,126 @@ static void testOwnBus()
   }
 }
 
+// #979 / 34fcef15: shutdown or restart while fast-charging (SC8541 pump with parallel buck, PD 9 V, PPS 9 V, QC 9 V)
+// lowers current behind the barrier (0 mA while the pump owns the buck so filterCpWrites never drops ICL), withdraws
+// the raised bus to 5 V only after CP off is proven, and holds sleep_ready=0 until all writes ACK and VBUS < 6000 mV.
+static void testShutdownFastChargeTeardown()
+{
+  auto shutdownStep = [](StrictSim &s, bool cpOwns = false, uint16_t cpIcl = 0, uint16_t cpFcc = 0,
+                         bool applyVolt = true) {
+    s.now += 200;
+    s.fill();
+    if (s.contractValid) s.in.valid |= PIANO_CHG_IN_CONTRACT;
+    if (s.sourceValid) s.in.valid |= PIANO_CHG_IN_SOURCE;
+    s.in.contract_generation = s.contractGen;
+    s.in.contract_link_generation = s.contractLink;
+    s.in.contract_mv = s.contractMv;
+    s.in.contract_ma = s.contractMa;
+    s.in.fixed9_ma = s.fixed9;
+    s.in.pps9_ma = s.pps9;
+    s.in.contract_protocol = s.protocol;
+    s.in.safety = s.safe;
+    s.in.faults = s.faults;
+    s.in.cp_buck_owned = cpOwns ? 1 : 0;
+    s.in.cp_buck_icl_ma = cpIcl;
+    s.in.cp_buck_fcc_ma = cpFcc;
+    piano_charge_shutdown(&s.cfg, &s.in, &s.st, &s.plan);
+    s.check();
+    for (unsigned i = 0; i < s.plan.writes; ++i) {
+      const auto &w = s.plan.write[i];
+      const int savedBus = s.busMv;
+      s.apply(w);
+      if (!applyVolt && (w.property == PIANO_CHG_PD_FIXED || w.property == PIANO_CHG_QC_VOLT)) s.busMv = savedBus;
+      if (s.contractFollows && w.property == PIANO_CHG_PD_FIXED) { s.protocol = 1; s.contractMv = s.busMv; }
+    }
+  };
+
+  // 1. Active SC8541 charge pump (VBUS ~8.4 V, parallel buck at 2000/3500 mA) stopping for shutdown:
+  //    Pass 1 (PIANO_CPS_STOPPING: cp_buck_owned=1, cp_buck_icl_ma=0, cp_buck_fcc_ma=500, CP not yet proven off):
+  //    ICL must be planned as 0 mA (never 500 mA, which filterCpWrites drops!), voltage untouched, sleep_ready=0.
+  {
+    StrictSim s;
+    s.cfg.hv_caps = 1;
+    s.cfg.pump = 1;
+    s.step();
+    CHECK(s.st.attached);
+    s.busMv = 8400;
+    s.contractMv = 8400;
+    s.protocol = 2;
+    s.icl = 2000; s.st.icl_set = 2000; s.st.touched |= (1u << PIANO_CHG_S_ICL);
+    s.fcc = 3500; s.st.fcc_set = 3500; s.st.touched |= (1u << PIANO_CHG_S_FCC);
+    s.safe &= ~PIANO_CHG_SAFE_CP_OFF;
+
+    shutdownStep(s, true, 0, 500);
+    CHECK(s.plan.icl_ma == 0 && s.wrote(PIANO_CHG_ICL, 0) && s.wrote(PIANO_CHG_FCC, 500));
+    CHECK(!s.wrote(PIANO_CHG_PD_FIXED) && !s.wrote(PIANO_CHG_PPS) && !s.plan.sleep_ready);
+
+    // Pump stops and hands back its PPS word to the buck barrier: first pass restores the 500 mA buck barrier,
+    // next pass sends 0x21018 = 5000 while VBUS is still bleeding down, final pass sees VBUS < 6000 mV.
+    piano_charge_cp_handback(&s.st, (8400u / 20u) << 16 | (5000u / 50u), s.now);
+    s.safe |= PIANO_CHG_SAFE_CP_OFF;
+    s.contractFollows = false;
+    s.busMv = 8400;
+    shutdownStep(s, false, 0, 0, false);
+    CHECK(s.wrote(PIANO_CHG_ICL, 500) && !s.wrote(PIANO_CHG_PD_FIXED) && !s.plan.sleep_ready);
+    s.busMv = 7200;
+    shutdownStep(s, false, 0, 0, false);
+    CHECK(s.wrote(PIANO_CHG_PD_FIXED, 5000) && !s.plan.sleep_ready);
+    shutdownStep(s, false, 0, 0, false);
+    CHECK(s.plan.writes == 0 && !s.plan.sleep_ready); // still 7.2 V: waits for physical VBUS < 6 V
+    s.busMv = 5050;
+    shutdownStep(s, false);
+    CHECK(s.plan.writes == 0 && s.plan.sleep_ready);
+  }
+
+  // 2. PD 9 V fixed and PPS 9 V buck sessions: barrier first, then 0x21018 = 5000, then VBUS < 6000 mV readback.
+  for (const uint8_t hvMode : {uint8_t(1), uint8_t(2)}) {
+    StrictSim s;
+    s.cfg.hv = hvMode;
+    s.cfg.hv_caps = 1;
+    s.run(20);
+    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON);
+    for (unsigned pass = 0; pass < 6 && !s.plan.sleep_ready; ++pass) shutdownStep(s);
+    CHECK(s.busMv == 5000 && s.icl <= 500 && s.plan.sleep_ready);
+  }
+
+  // 3. QC 9 V session: barrier first, then 0x2011 = 5000 (PIANO_CHG_QC_VOLT), then VBUS < 6000 mV readback.
+  {
+    StrictSim s;
+    s.cfg.hv = 1;
+    s.cfg.hv_caps = 1;
+    s.cfg.qc = 1;
+    s.contractValid = s.sourceValid = false;
+    s.pdos.clear();
+    s.fixed9 = s.pps9 = 0;
+    s.nonpd = true;
+    s.type = PIANO_CHG_T_HVDCP3;
+    s.rpMa = 1500;
+    for (int i = 0; i < 20; ++i) s.step(5000);
+    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.st.hv_qc);
+    bool sawQc5v = false;
+    for (unsigned pass = 0; pass < 6 && !s.plan.sleep_ready; ++pass) {
+      shutdownStep(s);
+      if (s.wrote(PIANO_CHG_QC_VOLT, 5000)) sawQc5v = true;
+    }
+    CHECK(sawQc5v && s.busMv == 5000 && s.plan.sleep_ready);
+  }
+
+  // 4. 55 C pack overheat protection stays enforced across shutdown teardown (0x2003 = 0, VBUS withdrawn to 5 V).
+  {
+    StrictSim s;
+    s.cfg.hv_caps = 1;
+    s.run(20);
+    CHECK(s.busMv == 9000 && s.enable == 1);
+    s.temp(56);
+    for (unsigned pass = 0; pass < 6 && !s.plan.sleep_ready; ++pass) shutdownStep(s);
+    CHECK(s.enable == 0 && !s.plan.charge && s.busMv == 5000 && s.plan.sleep_ready);
+  }
+}
+
 int main()
 {
+  testShutdownFastChargeTeardown();
   pd_stale_reads_keep_rp();
   pd_stale_reads_relink_wedge();
   usb_fallback_rp();
