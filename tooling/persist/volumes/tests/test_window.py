@@ -1,0 +1,219 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Use actual checkpoints, allocation maps and relocation with a synthetic storage backend."""
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zlib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from tooling.persist.volumes import apfs_vm, build_volumes as build, direct, installation as inst, system_disk as sd
+from tooling.persist.volumes.tests.checkpoint import container, tools, P
+
+
+def record(main):
+    result = []
+    for i in range(4):
+        apsb = main[40 + i*8]
+        result.append(dict(index=i, role=struct.unpack_from('<H', apsb, 964)[0],
+                           uuid=str(tools.uuid.UUID(bytes=apsb[240:256])).upper(),
+                           group=str(tools.uuid.UUID(bytes=apsb[1008:1024])).upper()))
+    return dict(main=dict(volumes=result))
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.esp = self.root/'esp'
+        self.esp.mkdir()
+        self.target = self.root/'partition'
+        self.boot = self.root/'payload'
+        self.boot.write_bytes(b'27.3.1')
+        (self.esp/'boot').write_bytes(b'27.3')
+        self.files = {'boot': self.boot}
+        self.window = inst.Window('macos_data', 2*P, (24 << 30)//P, 12345)
+        self.base = 1 + sd.bitmap_blocks(self.window.pages)
+        self.main = sd.main_window()
+        self.start = self.main + self.base
+        self.marker = self.esp/inst.SCAN
+        self.data = container('27.3')
+        self.new = container('27.3.1')
+        self.isc = container('isc', 'XHB')
+
+    def populate(self):
+        self.fd = os.open(self.target, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, self.fd)
+        os.pwrite(self.fd, b'before', 0)
+        os.pwrite(self.fd, b'after', self.window.offset+self.window.size)
+        present = set()
+        for off, pages in [(self.main, self.data), (sd.MIB//P, self.isc)]:
+            for b, data in pages.items():
+                self.window.write(self.fd, self.base+off+b, data)
+                present.add(off+b)
+        direct.store_commit(self.window, self.fd, 0, present)
+        self.marker.parent.mkdir(parents=True)
+        self.marker.write_text(json.dumps(record(self.data)))
+
+    def bundle(self, data):
+        root = self.root / record(data)['main']['volumes'][0]['uuid']
+        root.mkdir()
+        image = sd.SparseWriter(root/'store.sparse', self.window.size//P)
+        for b, page in sorted(data.items()):
+            image.put(self.start+b, page)
+        image.close()
+        (root/'disk.json').write_text(json.dumps(dict(record(data), store=vars(self.window))))
+        return root
+
+    def state(self):
+        installed = self.window.installed(self.fd)
+        txn = tools.Transaction(installed.live)
+        payloads = []
+        for index, _, b, apsb in txn.volumes():
+            volume = tools.Volume(txn.source, b, apsb, files=True)
+            (first, count), = volume.file_extents()
+            self.assertEqual(count, 1)
+            payloads.append(hashlib.sha256(txn.source.read([first])[first]).digest())
+        return installed, payloads
+
+    def test_checkpoint_and_reverse(self):
+        self.populate()
+        old, hashes = self.state()
+        self.assertEqual(old.free_runs(), [(self.start+128, 384)])
+        self.assertEqual(old.set_aside([80*P, 90*P]), [(self.start+432, 80), (self.start+342, 90)])
+        self.assertIsNone(old.set_aside([385*P]))
+        plan = self.window.update(self.target, self.bundle(self.new), self.esp, self.files, 'unused')
+        self.assertEqual(plan['xid'], (1, 2))
+        self.assertEqual(plan['data_blocks'], 2)
+        self.assertEqual(self.state()[1], [hashlib.sha256(self.new[46]).digest(), hashes[1],
+                                           hashlib.sha256(self.new[62]).digest(), hashes[3]])
+        self.boot.write_bytes(b'27.3')
+        self.window.update(self.target, self.bundle(self.data), self.esp, self.files, 'unused')
+        self.assertEqual(self.state()[1], hashes)
+        self.assertEqual(os.pread(self.fd, 6, 0), b'before')
+        self.assertEqual(os.pread(self.fd, 5, self.window.offset+self.window.size), b'after')
+
+    def test_cut(self):
+        self.populate()
+        old, hashes = self.state()
+        real = inst.Window.write
+        def stop(w, fd, block, data):
+            if block == self.start + self.cut:
+                raise InterruptedError
+            real(w, fd, block, data)
+        with patch.object(inst.Window, 'write', stop), self.assertRaises(InterruptedError):
+            self.window.update(self.target, self.bundle(self.new), self.esp, self.files, 'unused')
+        now, actual = self.state()
+        self.assertEqual(actual[1::2], hashes[1::2])
+        self.assertEqual(inst.resume(self.esp, now), self.cut == 0)
+        self.assertEqual(now.xid, 2 if self.cut == 0 else 1)
+        self.assertEqual((self.esp/'boot').read_bytes(), b'27.3.1' if self.cut == 0 else b'27.3')
+        self.assertEqual(actual[0] == hashes[0], self.cut != 0)
+        self.assertEqual(actual[2] == hashes[2], self.cut != 0)
+
+    cut = 4  # synthetic NXSB at descriptor block 4
+
+    def test_cut_after_commit(self):
+        self.cut = 0
+        self.test_cut()
+
+    def test_inconsistent_space_and_shortage(self):
+        self.data[22] = bytes(P)
+        self.populate()
+        with self.assertRaisesRegex(ValueError, 'bitmap'):
+            self.window.installed(self.fd).free_runs()
+        self.assertEqual(self.window.installed(self.fd).xid, 1)
+
+    def test_metadata_readback(self):
+        self.populate()
+        real = inst.Window.write
+        def damaged(w, fd, block, data):
+            real(w, fd, block, bytes(P) if block == self.start+128 else data)
+        with patch.object(inst.Window, 'write', damaged), self.assertRaisesRegex(OSError, 'readback'):
+            self.window.update(self.target, self.bundle(self.new), self.esp, self.files, 'unused')
+        self.assertEqual(self.window.installed(self.fd).xid, 1)
+
+    def test_complete_isc(self):
+        self.isc = container('isc', 'XH')
+        self.populate()
+        source = container('temporary', 'B')
+        class Read:
+            def read(self, nums):
+                return {n: source.get(n, bytes(P)) for n in nums}
+            def data(self, start, count):
+                return b''.join(self.read(range(start, start+count)).values())
+        volume = tools.Volume(Read(), 40, source[40], files=True)
+        with patch.object(sd, 'volume_tools', return_value=tools), patch.object(tools, 'empty_volume', return_value=volume):
+            update = self.window.installed(self.fd).complete_isc(None, build.UUID)
+            self.window.publish(self.fd, update)
+            self.assertIsNone(self.window.installed(self.fd).complete_isc(None, build.UUID))
+        txn = tools.Transaction(self.window.installed(self.fd).store.window(sd.MIB//P))
+        self.assertEqual({r for r, u in sd.volumes_of(txn, tools).values()}, {0x100, 0x140, 0x10})
+
+    def test_sparse_read_ahead_and_bound_header_last(self):
+        w = inst.Window('macos_data', P, 256, 98765)
+        disk = self.root/'bytes'
+        with disk.open('wb') as f:
+            f.write(bytes(P) + b'a'*P)
+            f.seek(12*P)
+            f.write(b'b'*P)
+            f.truncate(256*P)
+        with disk.open('rb', buffering=128*1024) as f:
+            f.read(1)
+            pos = os.lseek(f.fileno(), 0, os.SEEK_CUR)
+            list(sd.data_ranges(f, 256*P))
+            self.assertEqual(os.lseek(f.fileno(), 0, os.SEEK_CUR), pos)
+        pages, present, _ = sd.store_image(disk, self.root/'store.sparse', w.size, w.bound_lba)
+        sd.store_header_image(self.root/'header.sparse', w.size, pages, present, w.bound_lba)
+        image = sd.StoreImage(self.root/'store.sparse', pages)
+        self.addCleanup(image.handle.close)
+        self.assertEqual(image.pages(0, 256), disk.read_bytes())
+        (self.root/'disk.json').write_text(json.dumps(dict(store=vars(w))))
+        self.target.write_bytes(b'K'*(w.size+2*P))
+        with self.target.open('r+b') as f:
+            w.install(f.fileno(), self.root)
+            store = sd.Store(lambda blocks: w.read(f.fileno(), blocks), pages)
+            self.assertEqual(store.bound_lba, w.bound_lba)
+            self.assertEqual(b''.join(store.window(0).read(range(256)).values()), disk.read_bytes())
+        self.assertEqual(self.target.read_bytes()[-P:], b'K'*P)
+
+    def test_pair_gpt(self):
+        size = 24 << 30
+        parts = dict(sd.gpt(size))
+        table = parts[2*512]
+        self.assertEqual(table, parts[size-33*512])
+        for at in [512, size-512]:
+            header = bytearray(parts[at])
+            crc, = struct.unpack_from('<I', header, 16)
+            struct.pack_into('<I', header, 16, 0)
+            self.assertEqual(zlib.crc32(header[:92]), crc)
+            self.assertEqual(struct.unpack_from('<I', header, 88)[0], zlib.crc32(table))
+            self.assertEqual(struct.unpack_from('<QQ', header, 24), (at//512, (size-at)//512))
+        self.assertEqual(sd.gpt_pages(size, size-sd.MIB)[size//P-1][-512:], parts[size-512])
+
+    def test_placement_and_boot(self):
+        backend = apfs_vm.Local(self.root, 'module', self.root)
+        jobs = []
+        def collect(tools, name, script, disks, log, **kw):
+            jobs.append((name, script, disks, kw))
+        layout = record(self.new)
+        with patch.object(apfs_vm, 'job', collect), patch.object(sd, 'assemble', return_value={'main': dict(offset=5, size=30)}):
+            build.system(backend, self.target, 24 << 30, lambda c: None if c=='OS' else c, {}, grown=25)
+        self.assertIn('readwrite,vol=2', jobs[0][1])
+        self.assertIn('Cryptexes/App', jobs[0][1])
+        self.assertIn('Cryptexes/OS', jobs[0][1])
+        self.assertIn('readwrite,vol=1', jobs[1][1])
+        self.assertIn('ro,vol=0', jobs[1][1])
+        self.assertEqual(jobs[0][3]['ranges'], {0: (5, 25)})
+        self.assertEqual(build.boot_properties(layout)['boot-uuid'], build.UUID['Data'])
+
+
+if __name__ == '__main__':
+    unittest.main()
