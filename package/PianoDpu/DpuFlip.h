@@ -2355,8 +2355,16 @@ class Flipper {
     return r.result = kPianoDpuFlipIndeterminate;
   }
 
+  // A cached window that is shown, pending or held by an unanswered flush is not reject-evictable: its PTEs may still be fetched.
+  // Retain it with its pin and mapping and take the shadow path; a pending window keeps the request's lease until it retires, and a
+  // window only held stays cached, which holds no display lease.
   uint32_t rejectDirect(PianoDpuFlipRequest &r, unsigned slot, uint32_t reason)
   {
+    if (int(slot) == slots.shown) return holdDirect(r);
+    if (int(slot) == slots.pending || (rec.held & (1u << slot))) {
+      if (int(slot) != slots.pending && slots.slot[slot].cookie) hw.surfaceLease(slots.slot[slot].cookie, nullptr);
+      return holdDirect(r);
+    }
     return evict(slot) ? r.result = reason : holdDirect(r);
   }
 
@@ -2700,7 +2708,8 @@ class Flipper {
     if (old >= 0 && (slots.slot[old].key == r.surface || slots.slot[old].key2 == r.memory))
       return r.result = kPianoDpuFlipStale;
     // The swapchain's other frames stay mapped: a window of the same backing and layout is shown again as it is, and the frame
-    // on the panel is kept (its lease dropped) for the next frame instead of being unmapped after every latch.
+    // on the panel is kept (its lease dropped) for the next frame instead of being unmapped after every latch. A window still
+    // pending or held by an unanswered flush is reused as it is too; rejectDirect keeps it mapped and pinned on a refusal.
     const DirectStamp stamp = directStampOf(request, ubwc, length);
     int hit = slots.find(r.surface, r.memory);
     bool cached = false;

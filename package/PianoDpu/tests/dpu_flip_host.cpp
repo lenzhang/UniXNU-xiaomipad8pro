@@ -731,8 +731,10 @@ struct HostHw {
     barrier();
     return failCleanBytes != bytes && failCleanBytes != UINT64_MAX;
   }
+  std::function<void()> duringDirectClean{};
   bool surfaceDirectClean(const uint64_t *ptes, unsigned, uint64_t bytes, uint64_t offset = 0)
   {
+    if (duringDirectClean) duringDirectClean();
     return surfaceCleanPhysical(ptes, offset, bytes);
   }
   bool surfaceDirectProducer(const PianoDpuDirectRequest &r)
@@ -3136,6 +3138,120 @@ static void testDirectMappingCache()
     CHECK(!c.lease.references && !d.lease.references && !e.lease.references && !f.lease.references);
     r.f.revert("model done");
     CHECK(!a.refs && !b.refs && !c.refs && !d.refs && !e.refs && !f.refs && !r.hw.liveCookies);
+  }
+}
+
+// A direct cache hit on a window still pending or held by an ordinary flip's unanswered flush: any refusal keeps the window
+// mapped and pinned (no eviction, no unmap, no lease drop) and the shadow retires it after its latch.
+static void testDirectCacheHeldRejection()
+{
+  const uint64_t bytes = kSplashStride * kPanelHeight;
+  enum class Refusal { clean, fence, stale };
+  for (Refusal refusal : {Refusal::clean, Refusal::fence, Refusal::stale}) {
+    Rig r;
+    CHECK(r.ready());
+    directCrossbar(r);
+    r.f.cfg.directScanout = true;
+    r.f.sharedContext = r.hw.sharedSmmu = true;
+    FakeSurface a(0x8d0000000ull, bytes), b(0x8e0000000ull, bytes);
+    PianoDpuFlipRequest qa = req(&a), qb = req(&b);
+    CHECK(r.f.request(qa) == kPianoDpuFlipShown && a.refs == 1);
+    r.dpu.latchNever = true;
+    CHECK(r.f.request(qb) == kPianoDpuFlipLatch);
+    CHECK(r.f.rec.held == 2 && r.f.slots.pending == 1 && r.f.slots.shown == 0);
+    const int slot = r.f.slots.find(&b, qb.memory);
+    CHECK(slot == 1 && a.refs == 1 && b.refs == 1 && b.lease.references == 0);
+    r.dpu.latchNever = false;
+    r.hw.advance(9000);   // frames flow: the settle's program latches, software still holds the slot until a request sees it
+    CHECK(r.dpu.pendingFlush == 0 && r.f.rec.held == 2 && r.f.slots.pending == 1 && b.refs == 1);
+    const uint32_t iova = sm::slotIova(unsigned(slot));
+    const unsigned invalidations = r.hw.leafInvalidations;
+    const uint64_t evictions = r.f.st.evictions, maps = r.f.st.maps;
+    if (refusal == Refusal::clean) r.hw.failCleanBytes = UINT64_MAX;
+    if (refusal == Refusal::fence) r.hw.duringDirectClean = [&] { b.lease.effective = false; };
+    if (refusal == Refusal::stale) r.hw.duringDirectClean = [&] { b.seed += 1; };
+    auto direct = directRequest(r, &b);
+    CHECK(r.f.requestDirect(direct) == kPianoDpuFlipIndeterminate);
+    CHECK(r.f.slots.slot[slot].key == &b && r.f.slots.slot[slot].key2 == qb.memory && !r.f.slots.slot[slot].quarantined);
+    CHECK(r.f.rec.held == 2 && r.f.slots.pending == 1 && r.f.directBusy() && r.f.directUncertain);
+    CHECK(sm::lookup(r.f.tables, iova).pa == b.pages[0]);
+    CHECK(a.refs == 1 && b.refs == 1 && r.hw.liveCookies == 2);
+    CHECK(r.f.st.evictions == evictions && r.f.st.maps == maps && r.hw.leafInvalidations == invalidations);
+    CHECK(b.lease.references == 1 && b.lease.drops == 0);
+    r.hw.duringDirectClean = {};
+    r.hw.failCleanBytes = 0;
+    b.lease.effective = true;
+    b.seed = 1;
+    auto shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+    CHECK(!r.f.directBusy() && r.f.rec.held == 0 && r.f.slots.pending == -1 && r.f.slots.shown == -1);
+    CHECK(!sm::lookup(r.f.tables, iova).ok);
+    CHECK(b.lease.references == 0 && b.lease.drops == 1);
+    r.f.revert("model done");
+    CHECK(!a.refs && !b.refs && !r.hw.liveCookies);
+  }
+  {   // A window only held (the pending slot is another): the refusal keeps it mapped and pinned, and its cached lease goes back.
+    Rig r;
+    CHECK(r.ready());
+    directCrossbar(r);
+    r.f.cfg.directScanout = true;
+    r.f.sharedContext = r.hw.sharedSmmu = true;
+    FakeSurface a(0x8d0000000ull, bytes), b(0x8e0000000ull, bytes), c(0x8f0000000ull, bytes);
+    PianoDpuFlipRequest qa = req(&a), qb = req(&b), qc = req(&c);
+    CHECK(r.f.request(qa) == kPianoDpuFlipShown);
+    r.dpu.latchNever = true;
+    CHECK(r.f.request(qb) == kPianoDpuFlipLatch && r.f.request(qc) == kPianoDpuFlipLatch);
+    CHECK(r.f.rec.held == 6 && r.f.slots.pending == 2 && r.f.slots.shown == 0);
+    r.dpu.latchNever = false;
+    r.hw.advance(9000);
+    CHECK(r.dpu.pendingFlush == 0 && r.f.rec.held == 6 && r.f.slots.pending == 2);
+    const int slot = r.f.slots.find(&b, qb.memory);
+    CHECK(slot == 1 && a.refs == 1 && b.refs == 1 && c.refs == 1 && b.lease.references == 0);
+    const uint32_t iova = sm::slotIova(unsigned(slot));
+    const unsigned invalidations = r.hw.leafInvalidations;
+    const uint64_t evictions = r.f.st.evictions, maps = r.f.st.maps;
+    r.hw.failCleanBytes = UINT64_MAX;
+    auto direct = directRequest(r, &b);
+    CHECK(r.f.requestDirect(direct) == kPianoDpuFlipIndeterminate);
+    CHECK(r.f.slots.slot[slot].key == &b && r.f.slots.slot[slot].key2 == qb.memory && !r.f.slots.slot[slot].quarantined);
+    CHECK(r.f.rec.held == 6 && r.f.slots.pending == 2 && r.f.directBusy() && r.f.directUncertain);
+    CHECK(sm::lookup(r.f.tables, iova).pa == b.pages[0]);
+    CHECK(a.refs == 1 && b.refs == 1 && c.refs == 1 && r.hw.liveCookies == 3);
+    CHECK(r.f.st.evictions == evictions && r.f.st.maps == maps && r.hw.leafInvalidations == invalidations);
+    CHECK(b.lease.references == 0 && b.lease.drops == 1);
+    r.hw.failCleanBytes = 0;
+    auto shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy());
+    CHECK(r.f.rec.held == 0 && r.f.slots.pending == -1 && r.f.slots.shown == -1);
+    CHECK(a.refs == 0 && c.refs == 0 && b.refs == 1 && r.hw.liveCookies == 1 && b.lease.references == 0);
+    CHECK(sm::lookup(r.f.tables, iova).pa == b.pages[0]);
+    r.f.revert("model done");
+    CHECK(!a.refs && !b.refs && !c.refs && !r.hw.liveCookies);
+  }
+  {   // Without a refusal the held window is shown as it is: no map, no eviction, one lease, retired by shadow.
+    Rig r;
+    CHECK(r.ready());
+    directCrossbar(r);
+    r.f.cfg.directScanout = true;
+    r.f.sharedContext = r.hw.sharedSmmu = true;
+    FakeSurface a(0x8d0000000ull, bytes), b(0x8e0000000ull, bytes);
+    PianoDpuFlipRequest qa = req(&a), qb = req(&b);
+    CHECK(r.f.request(qa) == kPianoDpuFlipShown);
+    r.dpu.latchNever = true;
+    CHECK(r.f.request(qb) == kPianoDpuFlipLatch && r.f.rec.held == 2 && r.f.slots.pending == 1);
+    const uint64_t maps = r.f.st.maps, evictions = r.f.st.evictions;
+    r.dpu.latchNever = false;
+    r.hw.advance(9000);
+    CHECK(r.dpu.pendingFlush == 0 && r.f.rec.held == 2 && r.f.slots.pending == 1);
+    auto direct = directRequest(r, &b);
+    CHECK(r.f.requestDirect(direct) == kPianoDpuFlipShown);
+    CHECK(r.f.st.maps == maps && r.f.st.evictions == evictions && r.f.slots.shown == 1 && r.f.slots.pending == -1);
+    CHECK(r.f.rec.held == 0 && b.lease.references == 1 && b.lease.drops == 0 && a.refs == 1 && b.refs == 1);
+    auto shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy());
+    CHECK(!b.lease.references && b.lease.drops == 1 && a.lease.references == 0);
+    r.f.revert("model done");
+    CHECK(!a.refs && !b.refs && !r.hw.liveCookies);
   }
 }
 
@@ -5905,6 +6021,7 @@ int main(int argc, char **argv)
   testDirectLeaseHandoff();
   testDirectTimeoutAndReset();
   testDirectMappingCache();
+  testDirectCacheHeldRejection();
   testModeQuarantineHoldsScanout();
   testFaultCostsItsFrame();
   testCursorFault();
