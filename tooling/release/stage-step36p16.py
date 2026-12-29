@@ -198,7 +198,7 @@ def main():
                              'untrusted': untrusted, 'untrusted_as_installed': len(untrusted),
                              'trust': {'path': 'kernel.macho.trustcache', 'sha256': stage.sha(trust),
                                        'predecessor_count': len(prior_hashes), 'count': len(installed),
-                                       'overlay_count': len(overlay), 'added_cdhashes': added}}})
+                                       'overlay_count': len(overlay), 'added_cdhashes': added}})
     print(f'PASS {len(installed_rows)} install rows, {len(overlay)} overlay CDHashes, '
           f'{len(prior_hashes)} retained + {len(added)} added, untrusted_as_installed == {len(untrusted)}')
 
