@@ -104,7 +104,7 @@ def definition(ident):
 
 def source_paths(repo):
     for root in repo.iterdir():
-        if root.name in ('.git', 'out'):
+        if root.name in ('.git', '.claude', 'out'):
             continue
         yield root
         if root.is_dir():

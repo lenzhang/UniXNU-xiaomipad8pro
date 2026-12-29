@@ -176,6 +176,9 @@ RETIRED = {
     # The compressor pool's 6 GiB pin: k27 0137 sizes the pool from the memory the kernel manages when no such argument is
     # present (6144/13308 of it, at least 2 GiB), so one line serves every capacity. The governed file has no row for it.
     'vm_compression_limit',
+    # PianoWifiMediaDefaultV1 + PianoAwdl: without piano-wifi-sheng=0, PianoWifi80211 and PianoWifiEthernet select the 802.11
+    # medium (kShengBootDefault = 1) so wifip2pd adopts en0, acknowledges system sleep, and creates awdl0 for AirDrop.
+    'piano-wifi-sheng',
 }
 
 # The runtime pins the prune never drops (see the module docstring); piano-sleep-state is here so the

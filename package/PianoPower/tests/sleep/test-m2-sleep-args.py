@@ -15,7 +15,7 @@ DROPPED = ('piano-sensors-rotate', 'piano-sensors-accel-cover', 'piano-sensors-e
            'piano-sleep-cancel', 'piano-sleep-rpmh', 'piano-gpu-sleep-ddr', 'piano-sleep-usb', 'piano-rsc-irq',
            'native-ufs-suspend', 'native-ufs-suspend-cancel', 'piano-gpu-suspend-cancel',
            # left to the drivers' defaults on the trunk before that
-           'piano-policy-lid-sleep-ac', 'piano-wifi-en0', 'piano-gpu-hang-ms',
+           'piano-policy-lid-sleep-ac', 'piano-wifi-en0', 'piano-wifi-sheng', 'piano-gpu-hang-ms',
            'piano-dpu-clean-skip', 'piano-dpu-clean-threads', 'piano-touch-native', 'piano-touch-pinch',
            'piano-wifi-tx-reserve', 'piano-audio-idle', 'piano-video-resumes', 'piano-video-unload')
 
