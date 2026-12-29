@@ -49,7 +49,12 @@ power = path.with_name("PianoPower.cpp")
 emit(power, power.read_text(), 'extern "C" uint32_t piano_power_offer_poll(', "}")
 print("namespace {")
 
+# Exercise the production PAS failure and D3 exits, including the point where ownership changes.
+emit(path, source, "constexpr uint32_t kSoccpD3 =", "Image gSoccpImage;")
+emit(path, source, "const char *soccpDstateName(", "}")
+print("void startSoccp(bool serviceDsp) { Image image; int rc, part = 0;")
+emit(path, source, "    (void)soccpProxy(true);", "}")
+
 # Run the DSP thread from the SoCCP startup call through its real waits.
 print("void runSoccpThread(bool dsp) {")
-first = source.index("    startSoccp(dsp);")
-print(source[first:source.index("\n}", first) + 2])
+emit(path, source, "    startSoccp(dsp);", "}")

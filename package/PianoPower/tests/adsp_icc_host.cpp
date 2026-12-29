@@ -156,7 +156,7 @@ struct Foldback {
     std::mutex drv2;
     std::binary_semaphore locked{0}, retryDue{0}, contended{0}, hold{0};
     std::thread gpu;
-    Clock::time_point folded, sent;
+    Clock::time_point folded, sent, unlocked;
     bool waited = false;
 };
 Foldback *fold;
@@ -194,13 +194,14 @@ void IOSleep(unsigned ms)
         assert(fold->retryDue.try_acquire_for(std::chrono::seconds(5)));
     }
 }
+// The pre-fix transport can be run against this same fixture without the worker adapters.
 using thread_t = std::thread *;
 using wait_result_t = int;
 constexpr int KERN_SUCCESS = 0;
-std::thread::id current_thread() { return std::this_thread::get_id(); }
-void thread_set_thread_name(std::thread::id, const char *) {}
-void thread_deallocate(thread_t thread) { assert(thread == &worker); }
-int kernel_thread_start(void (*entry)(void *, wait_result_t), void *arg, thread_t *out)
+[[maybe_unused]] std::thread::id current_thread() { return std::this_thread::get_id(); }
+[[maybe_unused]] void thread_set_thread_name(std::thread::id, const char *) {}
+[[maybe_unused]] void thread_deallocate(thread_t thread) { assert(thread == &worker); }
+[[maybe_unused]] int kernel_thread_start(void (*entry)(void *, wait_result_t), void *arg, thread_t *out)
 {
     if (launchFailures) {
         --launchFailures;
@@ -215,7 +216,13 @@ int kernel_thread_start(void (*entry)(void *, wait_result_t), void *arg, thread_
     return KERN_SUCCESS;
 }
 uint64_t nowMs() { return elapsed; }
-void startSoccp(bool);
+constexpr uint32_t kPasSoccp = 51, kFatal = 1;
+uint32_t gSoccpBits;
+bool gSoccpWatch;
+int startImage(Image &, const char *, uint32_t, uint64_t, uint64_t, int) { return host->failPas ? -1 : 0; }
+void release(Image &) {}
+uint32_t piano_soccp_dstate() { return 8; } // D3
+uint32_t serviceSoccpSmp2p(int) { return 0; }
 uint32_t gSliceMs;
 constexpr uint32_t kSteadySliceMs = 20, kItemGlinkRx = 480;
 namespace pianodark { constexpr unsigned kSlotAdsp = 0; }
@@ -309,11 +316,6 @@ int smc(void *, uint64_t regs[8])
 
 #include "AdspPasSource.inc"
 
-void startSoccp(bool)
-{
-    (void)soccpProxy(true);
-}
-
 uint32_t waitEvents(uint32_t ms)
 {
     if (gPending) return __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
@@ -325,6 +327,7 @@ uint32_t waitEvents(uint32_t ms)
             fold->locked.release();
             assert(fold->hold.try_acquire_for(std::chrono::seconds(5)));
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            fold->unlocked = Clock::now();
         });
         fold->locked.acquire();
         // A 9 V / 3 A request no longer fits the source's 2.95 A APDO.
@@ -337,10 +340,10 @@ uint32_t waitEvents(uint32_t ms)
         put(reply + 24, 5000, 4);
         put(reply + 28, 11000, 4);
         put(reply + 32, 2950, 4);
-        fold->retryDue.release();
-        if (worker.joinable()) assert(fold->contended.try_acquire_for(std::chrono::seconds(5)));
         fold->folded = Clock::now();
         assert(piano_mca_watch_receive(&gOffer, reply, sizeof reply) && gOffer.folded);
+        fold->retryDue.release();
+        if (worker.joinable()) assert(fold->contended.try_acquire_for(std::chrono::seconds(5)));
         gWatching = 1;
         return kEvGlink;
     }
@@ -407,7 +410,13 @@ void testFoldback()
     std::fprintf(stderr, "Foldback to GLINK TX_DATA (0 mA), DRV-2 held 500 ms: %.3f ms\n",
                  std::chrono::duration<double, std::milli>(latency).count());
     assert(run.sent >= run.folded && latency < std::chrono::milliseconds(200));
+    assert(run.sent < run.unlocked);
     fold = nullptr;
+    gGlink = {};
+    gGlinkStarted = false;
+    gWatching = gClientCount = 0;
+    gOffer = {};
+    gClients[0] = {};
 }
 
 void testSoccpRelease()
@@ -417,6 +426,8 @@ void testSoccpRelease()
             Fixture state;
             host = &state;
             setupRails(state);
+            state.failPas = addr == mxAddr;
+            gSoccpWatch = false;
             busyRail = addr;
             installResult[0] = addr ? 0 : KERN_RESOURCE_SHORTAGE;
             installResult[1] = addr ? 0 : KERN_OPERATION_TIMED_OUT;
@@ -426,6 +437,7 @@ void testSoccpRelease()
             try { runSoccpThread(dsp); } catch (SteadyWait &) { assert(dsp); }
             assert(worker.joinable() == dsp && !launchFailures);
             if (dsp) worker.join();
+            assert(gSoccpWatch == !state.failPas);
             if (shortage) assert(elapsed == 1000);
             assert(!held[0] && !held[1] && !gCx.address && !gMx.address);
             if (addr) {
@@ -510,8 +522,8 @@ void testPas(const char *test, int bootArg, int stop, bool dtb, int voteError, b
 
 int main()
 {
-    testSoccpRelease();
     testFoldback();
+    testSoccpRelease();
     testVoteWords();
     testPas("default on", -1, 0, false, 0);
     testPas("explicit on", 1, 0, false, 0);
