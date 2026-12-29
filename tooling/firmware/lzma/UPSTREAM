@@ -1,0 +1,8 @@
+The LZMA encoder of a release's UEFI (tooling/firmware/uefi_recipe.py).
+
+7zTypes.h Compiler.h CpuArch.h LzFind.c LzFind.h LzHash.h LzmaEnc.c LzmaEnc.h Precomp.h
+    LZMA SDK 19.00, Igor Pavlov, placed in the public domain (each file says so in its first line), as EDK II carries it in
+    https://github.com/tianocore/edk2 BaseTools/Source/C/LzmaCompress/Sdk/C. Unchanged, with their line ends. Another version of the encoder
+    makes other bytes from the same input, and the UEFI put together on the tablet has to be the build's.
+lzma-encode.c
+    This project's own. SPDX-License-Identifier: BSD-2-Clause-Patent
