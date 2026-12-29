@@ -403,12 +403,19 @@ static void protection()
     d->release();
     const IOOptionBits asked=0;   /* a client that asks for no read-only mapping */
     CHECK(((options&~kIOMapUserOptionsMask)|(asked&kIOMapUserOptionsMask))&kIOMapReadOnly);
+    /* Whatever cache mode the client asks for (the Direct plugin: copyback), the mapping is made and the entry left alone. */
+    for(unsigned mode=0;mode<=kIOMapCacheMask>>kIOMapCacheShift;++mode) {
+        IOVirtualAddress where=0;
+        const IOOptionBits flags=(options&~kIOMapUserOptionsMask)|kIOMapAnywhere|(mode<<kIOMapCacheShift);
+        CHECK(d->doMap(nullptr,&where,flags)==kIOReturnSuccess && !d->null_handle_stores);
+    }
+    CHECK(!d->entryWritable());
     auto *kernel=static_cast<NativeAdrenoAbiProgress *>(d->getBytesNoCopy());
     for(size_t i=8;i<PAGE_SIZE;++i)CHECK(!reinterpret_cast<const unsigned char *>(kernel)[i]);   /* no kernel byte leaks */
     memory_object_size_t bytes=PAGE_SIZE;
     mach_port_t entry=MACH_PORT_NULL;
     CHECK(uintptr_t(kernel)%PAGE_SIZE==0);
-    const vm_prot_t grants=VM_PROT_READ|(d->direction==kIODirectionOut?0:VM_PROT_WRITE);
+    const vm_prot_t grants=VM_PROT_READ|(d->entryWritable()?VM_PROT_WRITE:0);
     CHECK(mach_make_memory_entry_64(mach_task_self(),&bytes,memory_object_offset_t(uintptr_t(kernel)),grants,&entry,MACH_PORT_NULL)==KERN_SUCCESS);
     mach_vm_address_t at=0;
     CHECK(mach_vm_map(mach_task_self(),&at,PAGE_SIZE,0,VM_FLAGS_ANYWHERE,entry,0,FALSE,VM_PROT_READ|VM_PROT_WRITE,VM_PROT_ALL,

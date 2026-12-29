@@ -31,11 +31,18 @@ constexpr IOReturn kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnBusy=2,
 using IODirection=unsigned;
 constexpr unsigned kIODirectionOut=2,kIODirectionInOut=3,kIOMemoryMapperNone=0x800,kIOMemoryPhysicallyContiguous=0x10,kIOMemoryPersistent=0x10000;
 constexpr unsigned kIOMemoryPageable=0x100000,kIOMapWriteCombineCache=0x200000,kIOMemoryKernelUserShared=0x400000;
-constexpr unsigned kIOMapAnywhere=1,kIOMapUserOptionsMask=0xfff,kIOMapReadOnly=0x1000;   /* IOTypes.h's values */
+constexpr unsigned kIOMapAnywhere=1,kIOMapUserOptionsMask=0xfff,kIOMapReadOnly=0x1000,kIOMapCacheMask=0xf00,kIOMapCacheShift=8;   /* IOTypes.h's values */
 constexpr unsigned kIOMemoryPurgeable=0x40,kIOMemoryPurgeableKeepCurrent=1,
  kIOMemoryPurgeableNonVolatile=2,kIOMemoryPurgeableVolatile=3,kIOMemoryPurgeableEmpty=4;
 inline void *kernel_task=reinterpret_cast<void *>(1);
 using task_t=void *;
+using IOVirtualAddress=uintptr_t;
+struct _vm_map;   /* the kernel's vm_map_t points to it; the host's is a port */
+/* libkern's class macros, as far as a subclass of a double needs them. */
+#ifndef OSDeclareDefaultStructors
+#define OSDeclareDefaultStructors(name)
+#endif
+#define OSTypeAlloc(type) (new type)
 /* UniXNU-piano (2026-12-08, memory policy A1): the two constants the driver's setOwnership call names, with their xnu values
  * (IOKit/IOMemoryDescriptor.h, mach/vm_statistics.h), and kern's answer to a named entry that is not fully owned. */
 constexpr int kIOMemoryLedgerTagGraphics=4;
@@ -134,15 +141,35 @@ public:
         d->bytes=bytes;d->mask=mask;d->physical_base=fixture.next_physical;d->contiguous=options&kIOMemoryPhysicallyContiguous;
         fixture.next_physical+=2*bytes+0x10000;
         const size_t stored=fixture.sparse_pageable && (options&kIOMemoryPageable)?4096:bytes+4096;
-        if(posix_memalign(&d->raw,options&kIOMemoryKernelUserShared?bytes:4096,stored))std::abort();   /* shared memory is whole pages of this host too */
+        if(posix_memalign(&d->raw,4096,stored))std::abort();
         std::memset(d->raw,0xa5,stored);++fixture.created;fixture.live.push_back(d);return d;
     }
+    IOBufferMemoryDescriptor()=default;
+    virtual ~IOBufferMemoryDescriptor()=default;
+    /* Kernel pages shared with clients. A descriptor whose init failed is still released by its maker. */
+    bool initWithPhysicalMask(void *task,unsigned options,uint64_t capacity,uint64_t alignment,uint64_t physical_mask) {
+        if(task!=kernel_task || !(options&kIOMemoryKernelUserShared) || !alignment || !capacity || capacity%alignment || physical_mask)std::abort();
+        std::lock_guard<std::recursive_mutex> guard(fixtureLock());
+        ++fixture.created;fixture.live.push_back(this);
+        if(fixture.allocation_fail)return false;
+        bytes=capacity;direction=options&kIODirectionInOut;cache_mode=(options&kIOMapCacheMask)>>kIOMapCacheShift;
+        if(posix_memalign(&raw,bytes,bytes+4096))std::abort();   /* shared memory is whole pages of this host too */
+        std::memset(raw,0xa5,bytes+4096);
+        return true;
+    }
+    unsigned cache_mode=0;   /* kIODefaultCache */
+    /* What the memory entry grants (memoryReferenceProt): a direction-Out descriptor is read-only unless it names a cache mode. */
+    bool entryWritable() const {return direction!=kIODirectionOut || cache_mode;}
+    unsigned null_handle_stores=0;   /* each one a kernel panic on the tablet */
+    /* xnu's IOGeneralMemoryDescriptor::memoryReferenceMap: a cache mode other than the default one goes to mach_make_memory_entry
+     * (MAP_MEM_ONLY) with a null object handle; an entry of another mode and without write refuses it, and the cleanup of the
+     * refusal stores through the handle. */
+    virtual IOReturn doMap(struct _vm_map *,IOVirtualAddress *,IOOptionBits options,IOByteCount=0,IOByteCount=0) {
+        const unsigned asked=(options&kIOMapCacheMask)>>kIOMapCacheShift;
+        if(asked && asked!=cache_mode && !entryWritable()) {++null_handle_stores;return kIOReturnNotPermitted;}
+        return kIOReturnSuccess;
+    }
     static IOBufferMemoryDescriptor *inTaskWithOptions(void *task,unsigned options,size_t bytes,size_t alignment) {
-        if(task==kernel_task && (options&kIOMemoryKernelUserShared) && alignment && bytes%alignment==0) {
-            auto *d=inTaskWithPhysicalMask(kernel_task,options|kIOMemoryMapperNone,bytes,UINT64_C(0xFFFFFFFFFFFFF000));
-            if(d)d->direction=options&kIODirectionInOut;
-            return d;
-        }
         if(task || !(options&kIOMemoryPageable) || alignment!=4096)std::abort();
         auto *d=inTaskWithPhysicalMask(kernel_task,options,bytes,UINT64_C(0xFFFFFFFFFFFFF000));
         if(d) {d->vm_object=true;d->write_combined=options&kIOMapWriteCombineCache;
