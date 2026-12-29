@@ -7,6 +7,7 @@ separately — GamePolicyAgent is a gui LaunchAgent, not a system daemon, and Wi
 """
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -217,17 +218,92 @@ def run_tests():
             assert set(h.db()["loaded"]["gui/501"]) == {label for label, _ in GUI} - {"com.apple.chronod"}, h.db()["loaded"]
         assert "com.apple.chronod disabled (gui/501)" in h.run("--status").stdout
 
-        # 8. The kill switch changes nothing.
+        # 8. The kill switch changes nothing (including clean-desktop seeding when local users are present).
+        users_dir = h.root / "private/var/db/dslocal/nodes/Default/users"
+        users_dir.mkdir(parents=True, exist_ok=True)
+        home501 = h.root / "var/homes/first"
+        byhost501 = home501 / "Library/Preferences/ByHost"
+        byhost501.mkdir(parents=True, exist_ok=True)
+        home502 = h.root / "var/homes/second"
+        home502.mkdir(parents=True, exist_ok=True)
+        (users_dir / "root.plist").write_bytes(plistlib.dumps({"uid": ["0"], "gid": ["0"], "home": ["/var/root"]}))
+        (users_dir / "_daemon.plist").write_bytes(plistlib.dumps({"uid": ["248"], "gid": ["248"], "home": ["/var/empty"]}))
+        (users_dir / "empty503.plist").write_bytes(plistlib.dumps({"uid": ["503"], "gid": ["20"], "home": ["/var/empty"]}))
+        (users_dir / "owner.plist").write_bytes(plistlib.dumps({"uid": ["501"], "gid": ["20"], "home": ["/var/homes/first"]}))
+        (users_dir / "second.plist").write_bytes(plistlib.dumps({"uid": ["502"], "gid": ["20"], "home": ["/var/homes/second"]}))
+
+        lw501 = home501 / "Library/Preferences/com.apple.loginwindow.plist"
+        gp501 = home501 / "Library/Preferences/.GlobalPreferences.plist"
+        bh_relaunch = byhost501 / "com.apple.loginwindow.11111111-2222-3333-4444-555555555555.plist"
+        bh_clean = byhost501 / "com.apple.loginwindow.AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE.plist"
+        lw501.write_bytes(plistlib.dumps({
+            "TALLogoutSavesState": True,
+            "LoginwindowLaunchesRelaunchApps": True,
+            "KeptKey": "preserved",
+        }, fmt=plistlib.FMT_BINARY))
+        gp501.write_bytes(plistlib.dumps({
+            "NSQuitAlwaysKeepsWindows": True,
+            "AppleLanguages": ["zh-Hans-CN"],
+        }, fmt=plistlib.FMT_BINARY))
+        bh_relaunch.write_bytes(plistlib.dumps({
+            "TALAppsToRelaunchAtLogin": [{"BundleID": "com.kingsoft.wpsoffice.mac"}, {"BundleID": "com.apple.Safari"}],
+            "ByHostKept": 42,
+        }, fmt=plistlib.FMT_BINARY))
+        bh_clean.write_bytes(plistlib.dumps({"Unrelated": "intact"}, fmt=plistlib.FMT_BINARY))
+
         state = h.root / "private/var/db/piano-userland/desktop-ux"
         state.mkdir(parents=True, exist_ok=True)
+        receipt = state / "clean-desktop-v100"
         (state / "off").touch()
         h.reset_db()
         r8 = h.run()
         assert r8.returncode == 0, r8.stdout + r8.stderr
         assert h.calls() == [], h.calls()
         assert "kill switch" in (state / "log").read_text()
+        assert not receipt.exists()
+        assert plistlib.loads(lw501.read_bytes())["TALLogoutSavesState"] is True
+        assert "TALAppsToRelaunchAtLogin" in plistlib.loads(bh_relaunch.read_bytes())
 
-    print("ALL 8 HOST UNIT TESTS PASSED (piano-desktop-ux.sh)")
+        # 9. Clean empty desktop one-time upgrade seeding: once kill switch is removed, every local user (uid >= 501)
+        #    gets TALLogoutSavesState=false, LoginwindowLaunchesRelaunchApps=false, NSQuitAlwaysKeepsWindows=false,
+        #    and ByHost TALAppsToRelaunchAtLogin cleared, preserving other keys and writing the receipt.
+        (state / "off").unlink()
+        h.reset_db()
+        r9 = h.run()
+        assert r9.returncode == 0, r9.stdout + r9.stderr
+        assert receipt.is_file()
+        assert plistlib.loads(lw501.read_bytes()) == {
+            "TALLogoutSavesState": False,
+            "LoginwindowLaunchesRelaunchApps": False,
+            "KeptKey": "preserved",
+        }
+        assert plistlib.loads(gp501.read_bytes()) == {
+            "NSQuitAlwaysKeepsWindows": False,
+            "AppleLanguages": ["zh-Hans-CN"],
+        }
+        assert plistlib.loads(bh_relaunch.read_bytes()) == {"ByHostKept": 42}
+        assert plistlib.loads(bh_clean.read_bytes()) == {"Unrelated": "intact"}
+        # uid 502 (which started with no ~/Library/Preferences) also got both clean-desktop plists created.
+        lw502 = home502 / "Library/Preferences/com.apple.loginwindow.plist"
+        gp502 = home502 / "Library/Preferences/.GlobalPreferences.plist"
+        assert plistlib.loads(lw502.read_bytes()) == {
+            "TALLogoutSavesState": False,
+            "LoginwindowLaunchesRelaunchApps": False,
+        }
+        assert plistlib.loads(gp502.read_bytes()) == {"NSQuitAlwaysKeepsWindows": False}
+        assert not (h.root / "var/root/Library").exists() and not (h.root / "var/empty/Library").exists()
+
+        # 10. Idempotent one-time receipt: if a user later turns Resume back on, subsequent boots keep their choice.
+        lw501.write_bytes(plistlib.dumps({"TALLogoutSavesState": True, "LoginwindowLaunchesRelaunchApps": True}))
+        gp501.write_bytes(plistlib.dumps({"NSQuitAlwaysKeepsWindows": True}))
+        bh_relaunch.write_bytes(plistlib.dumps({"TALAppsToRelaunchAtLogin": [{"BundleID": "com.apple.TextEdit"}]}))
+        r10 = h.run()
+        assert r10.returncode == 0, r10.stdout + r10.stderr
+        assert plistlib.loads(lw501.read_bytes())["TALLogoutSavesState"] is True
+        assert plistlib.loads(gp501.read_bytes())["NSQuitAlwaysKeepsWindows"] is True
+        assert len(plistlib.loads(bh_relaunch.read_bytes())["TALAppsToRelaunchAtLogin"]) == 1
+
+    print("ALL 10 HOST UNIT TESTS PASSED (piano-desktop-ux.sh)")
 
 
 if __name__ == "__main__":

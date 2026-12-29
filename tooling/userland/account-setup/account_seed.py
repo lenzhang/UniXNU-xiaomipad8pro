@@ -35,6 +35,8 @@ GLOBAL = 'Library/Preferences/.GlobalPreferences.plist'
 HITOOLBOX = 'Library/Preferences/com.apple.HIToolbox.plist'
 TEMPLATE = 'Library/User Template'
 DONE = 'private/var/db/.AppleSetupDone'
+# Shipped releases open into an empty desktop instead of relaunching previous sessions' windows via loginwindow TAL / Resume.
+CLEAN_DESKTOP_LOGIN = {'TALLogoutSavesState': False, 'LoginwindowLaunchesRelaunchApps': False}
 
 # With Setup Assistant skipped, the recipe's language goes where the assistant writes it: AppleLanguages and
 # AppleLocale in the system-wide domain (read by the login window) and in the account's.
@@ -130,6 +132,8 @@ def files(settings, originals):
     if not name:
         if settings.get('auto_login'):
             raise ValueError('auto_login requires a user')
+        if skips_setup(settings):
+            yield updated(LOGIN, CLEAN_DESKTOP_LOGIN)
         return
     fault = account_fault(name, settings.get('password', ''))
     if fault:
@@ -161,6 +165,7 @@ def files(settings, originals):
                 if member not in members.setdefault(key, []):
                     members[key].append(member)
             yield updated(group, members, 0o600)
+    system_login = {}
     if skips_setup(settings):
         yield home + '/.skipbuddy', b'', 0o600, uid, 20
         languages, locale, templates = localization(settings)
@@ -168,18 +173,26 @@ def files(settings, originals):
         copied = next((originals[p] for p in (f'{TEMPLATE}/{t}/{GLOBAL}' for t in templates + ['English.lproj'])
                        if p in originals), None)
         values = plistlib.loads(copied) if copied else {}
-        values.update(AppleLanguages=languages, AppleLocale=locale)
+        values.update(AppleLanguages=languages, AppleLocale=locale, NSQuitAlwaysKeepsWindows=False)
         yield f'{home}/{GLOBAL}', plistlib.dumps(values, fmt=plistlib.FMT_BINARY), 0o600, uid, 20
+        copied_login = next((originals[p] for p in (f'{TEMPLATE}/{t}/{LOGIN}' for t in templates + ['English.lproj'])
+                             if p in originals), None)
+        login_values = plistlib.loads(copied_login) if copied_login else {}
+        login_values.update(CLEAN_DESKTOP_LOGIN)
+        yield f'{home}/{LOGIN}', plistlib.dumps(login_values, fmt=plistlib.FMT_BINARY), 0o600, uid, 20
         sources = input_sources(settings.get('language', LANGUAGE))
         if sources:
             yield f'{home}/{HITOOLBOX}', plistlib.dumps(sources, fmt=plistlib.FMT_BINARY), 0o600, uid, 20
+        system_login.update(CLEAN_DESKTOP_LOGIN)
     if settings.get('auto_login'):
         key = bytes.fromhex('7d895223d2bcddeaa3b91f')
         padded = password + b'\0'
         padded += bytes(-len(padded) % 12)
         encoded = bytes(b ^ key[i % len(key)] for i, b in enumerate(padded))
         yield 'private/etc/kcpassword', encoded, 0o600, 0, 0
-        yield updated(LOGIN, {'autoLoginUser': name})
+        system_login['autoLoginUser'] = name
+    if system_login:
+        yield updated(LOGIN, system_login)
 
 
 def load(path):

@@ -34,6 +34,9 @@
 set -u
 R=${PIANO_USERLAND_ROOT:-}
 D=$R/private/var/db/piano-userland/desktop-ux
+CLEAN_STAMP=$D/clean-desktop-v100
+NOCHOWN=${PIANO_USERLAND_NOCHOWN:-0}
+[ -z "$R" ] || NOCHOWN=1
 # label:plist-stem, one entry a line; the plist is $R/System/Library/LaunchDaemons/<stem>.plist (system) resp.
 # $R/System/Library/LaunchAgents/<stem>.plist (gui)
 SYSENTRIES='com.apple.GameController.gamecontrollerd:com.apple.GameController.gamecontrollerd'
@@ -47,6 +50,88 @@ say() {
   logger -t piano-desktop-ux "$*" 2>/dev/null
   [ -d "$D" ] && printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$D/log" 2>/dev/null
   return 0
+}
+
+own_file() {   # path, uid, gid, mode
+  chmod "$4" "$1" || return 1
+  [ "$NOCHOWN" = 1 ] || chown "$2:$3" "$1" || return 1
+}
+
+ensure_dir() {   # dir, uid, gid, mode
+  [ -d "$1" ] && return 0
+  if [ "$NOCHOWN" = 1 ]; then install -d -m "$4" "$1"
+  else install -d -o "$2" -g "$3" -m "$4" "$1"; fi
+}
+
+seed_clean_desktop_user() {   # uid, gid, home (relative to $R)
+  prefs="$R$3/Library/Preferences"
+  ensure_dir "$R$3/Library" "$1" "$2" 700 || return 1
+  ensure_dir "$prefs" "$1" "$2" 700 || return 1
+
+  lw="$prefs/com.apple.loginwindow.plist"
+  tmp="$lw.piano-new"
+  rm -f "$tmp"
+  if [ -f "$lw" ]; then cp -p "$lw" "$tmp" || return 1
+  else /usr/bin/plutil -create binary1 "$tmp" || return 1; fi
+  /usr/bin/plutil -replace TALLogoutSavesState -bool NO "$tmp" &&
+    /usr/bin/plutil -replace LoginwindowLaunchesRelaunchApps -bool NO "$tmp" &&
+    own_file "$tmp" "$1" "$2" 600 && mv -f "$tmp" "$lw" || { rm -f "$tmp"; return 1; }
+
+  gp="$prefs/.GlobalPreferences.plist"
+  tmp="$gp.piano-new"
+  rm -f "$tmp"
+  if [ -f "$gp" ]; then cp -p "$gp" "$tmp" || return 1
+  else /usr/bin/plutil -create binary1 "$tmp" || return 1; fi
+  /usr/bin/plutil -replace NSQuitAlwaysKeepsWindows -bool NO "$tmp" &&
+    own_file "$tmp" "$1" "$2" 600 && mv -f "$tmp" "$gp" || { rm -f "$tmp"; return 1; }
+
+  for bh in "$prefs"/ByHost/com.apple.loginwindow.*.plist; do
+    [ -f "$bh" ] || continue
+    case $bh in *.piano-new) continue ;; esac
+    if /usr/bin/plutil -type TALAppsToRelaunchAtLogin "$bh" > /dev/null 2>&1; then
+      tmp="$bh.piano-new"
+      rm -f "$tmp"
+      cp -p "$bh" "$tmp" &&
+        /usr/bin/plutil -remove TALAppsToRelaunchAtLogin "$tmp" &&
+        own_file "$tmp" "$1" "$2" 600 && mv -f "$tmp" "$bh" || { rm -f "$tmp"; return 1; }
+    fi
+  done
+
+  if [ -z "$R" ] && launchctl print "gui/$1" > /dev/null 2>&1; then
+    /usr/bin/sudo -u "#$1" /usr/bin/defaults write com.apple.loginwindow TALLogoutSavesState -bool false > /dev/null 2>&1 || true
+    /usr/bin/sudo -u "#$1" /usr/bin/defaults write com.apple.loginwindow LoginwindowLaunchesRelaunchApps -bool false > /dev/null 2>&1 || true
+    /usr/bin/sudo -u "#$1" /usr/bin/defaults write -g NSQuitAlwaysKeepsWindows -bool false > /dev/null 2>&1 || true
+    /usr/bin/sudo -u "#$1" /usr/bin/defaults -currentHost delete com.apple.loginwindow TALAppsToRelaunchAtLogin > /dev/null 2>&1 || true
+  fi
+  say "uid $1: clean empty desktop defaults seeded (Resume/TAL off, relaunch list cleared)"
+}
+
+# One-time v1.0.0 clean-desktop seeding for installed/upgraded systems: turn off loginwindow TAL / Resume and clear queued
+# relaunch apps once per install so upgrades open an empty desktop, while keeping any later choice the user makes.
+seed_clean_desktop() {
+  [ -e "$CLEAN_STAMP" ] && return 0
+  users_dir="$R/private/var/db/dslocal/nodes/Default/users"
+  [ -d "$users_dir" ] || return 0
+  seeded=0
+  failed=0
+  for f in "$users_dir"/*.plist; do
+    [ -f "$f" ] || continue
+    u=$(/usr/bin/plutil -extract uid.0 raw -o - "$f" 2>/dev/null) || continue
+    [ "$u" -ge 501 ] 2>/dev/null || continue
+    h=$(/usr/bin/plutil -extract home.0 raw -o - "$f" 2>/dev/null) || continue
+    case $h in ''|/var/empty|/private/var/empty) continue ;; esac
+    [ -d "$R$h" ] || continue
+    gid=$(/usr/bin/plutil -extract gid.0 raw -o - "$f" 2>/dev/null) || gid=20
+    if seed_clean_desktop_user "$u" "$gid" "$h"; then
+      seeded=$((seeded + 1))
+    else
+      say "uid $u: clean desktop seeding failed"
+      failed=1
+    fi
+  done
+  if [ "$seeded" -gt 0 ] && [ "$failed" -eq 0 ]; then
+    : > "$CLEAN_STAMP"
+  fi
 }
 
 disabled() {   # domain, label. No answer counts as no: launchd itself refuses to bootstrap a disabled job
@@ -106,5 +191,6 @@ if [ -e "$D/off" ]; then
   exit 0
 fi
 mkdir -p "$D" 2>/dev/null || { echo "piano-desktop-ux: cannot create $D" >&2; exit 1; }
+seed_clean_desktop
 apply
 say "done (pid $$): the desktop UX daemons and agents looked after (Game Mode, gamepads, Stage Manager, Notification Center, Focus)"

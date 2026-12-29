@@ -15,7 +15,8 @@ tooling/k27/still-wallpaper.sh installs at boot, written here once, the same byt
   picture on the system volume): the wallpaper agent compares it with the account's choice at login and exports again when they differ.
   No Apple picture or property list is stored in this repository or staged; the stock picture is read on the tablet at run time.
 - Index.plist: the account's wallpaper store (~/Library/Application Support/com.apple.wallpaper/Store/Index.plist) with the same choice
-  for every space and display, for the desktop after the login; written where the account has none or the existing choice is ours.
+  for every space and display and for SystemDefault, for the desktop and idle/lock screen after login; written where the account has
+  none, the existing choice is ours, or (once on upgrade to v1.0.0) the store still points at Provider 'default' or Aerials.
 The formats are those of macOS 26's own files (binary property lists); macOS 27.3's stock picture path was read on the tablet.
 """
 import datetime
@@ -53,17 +54,16 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     choice = {'Configuration': binary({'type': 'imageFile', 'url': {'relative': PICTURE}}), 'Files': [{'relative': PICTURE}],
               'Provider': 'com.apple.wallpaper.choice.image'}
+    linked = {'Linked': {'Content': {'Choices': [choice], 'EncodedOptionValues': '$null', 'Shuffle': '$null'},
+                         'LastSet': WHEN, 'LastUse': WHEN}, 'Type': 'linked'}
     files = {
         'still.png': png(WIDTH, HEIGHT, COLOR),
         'Metadata.plist': binary({'Content': {'Choices': [choice], 'OptionValues': '$null', 'Shuffle': '$null',
                                               'UseAsDesktopWallpaperAndScreenSaverWallpaper': False}}),
         'Index.plist': binary({
-            'AllSpacesAndDisplays': {'Linked': {'Content': {'Choices': [choice], 'EncodedOptionValues': '$null', 'Shuffle': '$null'},
-                                                'LastSet': WHEN, 'LastUse': WHEN}, 'Type': 'linked'},
+            'AllSpacesAndDisplays': linked,
             'Displays': {}, 'Spaces': {},
-            'SystemDefault': {'Linked': {'Content': {'Choices': [{'Configuration': b'', 'Files': [], 'Provider': 'default'}],
-                                                     'EncodedOptionValues': '$null', 'Shuffle': '$null'},
-                                         'LastSet': WHEN, 'LastUse': WHEN}, 'Type': 'linked'}}),
+            'SystemDefault': linked}),
     }
     for name, data in files.items():
         path = out / name

@@ -43,6 +43,8 @@ def main():
         check(metadata['Content']['Choices'][0])
         index = plistlib.loads((stage / 'Index.plist').read_bytes())
         check(index['AllSpacesAndDisplays']['Linked']['Content']['Choices'][0])
+        check(index['SystemDefault']['Linked']['Content']['Choices'][0])
+        assert "'Provider': 'default'" not in repr(index) and "'Provider': 'default'" not in repr(metadata)
         assert not any('UniXNU Still' in str(value) for value in (metadata, index))
 
         fake_bin = tmp / 'bin'
@@ -62,6 +64,7 @@ done
         stock = tmp / 'stock Default.heic'
         stock.write_bytes(b'synthetic stock picture')
         database = tmp / 'Wallpapers'
+        stamp = tmp / 'piano-userland/still-wallpaper-v100-static'
         users = tmp / 'dslocal-users'
         users.mkdir()
         home = tmp / 'home'
@@ -79,6 +82,7 @@ done
             'PIANO_WALLPAPER_DB': str(database),
             'PIANO_WALLPAPER_STOCK': str(stock),
             'PIANO_WALLPAPER_DSLOCAL': str(users),
+            'PIANO_WALLPAPER_STAMP': str(stamp),
             'PIANO_WALLPAPER_NOCHOWN': '1',
         }
         account = database / GUID.upper()
@@ -90,6 +94,7 @@ done
 
         out = boot()
         assert 'uid 501: login picture written, store written' in out
+        assert stamp.is_file()
         assert (account / 'Wallpaper.png').read_bytes() == stock.read_bytes()
         assert not (database / 'Wallpaper.png').exists()
         assert not (database / 'MISSING-UUID').exists()
@@ -146,11 +151,15 @@ done
         assert not list(database.glob('.piano-still-wallpaper.*.png'))
         del env['FAKE_SIPS_FAIL']
 
-        # The user's Aerial, at the login window and on the desktop, in a binary or an XML store: kept byte for byte from the first boot
-        # of an install on (until 2026-12-27 that boot replaced it).
+        # One-time v1.0.0 migration (when the stamp is absent): pre-v1.0.0 Provider 'default' and WallpaperAerials /
+        # com.apple.wallpaper.choice.aerials stores (binary and XML) are replaced once with the static stock choice; a user's
+        # custom static image (even with "default" in its filename) is untouched; once stamped, a manual Aerial choice afterwards
+        # is kept byte for byte across boots.
         aerial_choice = {'Configuration': plistlib.dumps({'assetID': '4C108785-A7BA-422E-9C79-B0129F1D5550'}, fmt=plistlib.FMT_BINARY),
                          'Files': [], 'Provider': 'com.apple.wallpaper.choice.aerials'}
-        image_choice = {'Configuration': b'user image', 'Files': [{'relative': 'file:///Library/Desktop%20Pictures/mine.jpg'}],
+        ext_aerial_choice = {'Configuration': b'ext', 'Files': [], 'Provider': 'com.apple.WallpaperAerialsExtension'}
+        default_choice = {'Configuration': b'', 'Files': [], 'Provider': 'default'}
+        image_choice = {'Configuration': b'user image', 'Files': [{'relative': 'file:///Library/Desktop%20Pictures/my-default.jpg'}],
                         'Provider': 'com.apple.wallpaper.choice.image'}
 
         def linked(choice):
@@ -158,13 +167,43 @@ done
 
         aerial_metadata = plistlib.dumps({'Content': {'Choices': [aerial_choice], 'Shuffle': '$null'}, 'IsSystemDefault': False},
                                          fmt=plistlib.FMT_BINARY)
+        ext_aerial_metadata = plistlib.dumps({'Content': {'Choices': [ext_aerial_choice], 'Shuffle': '$null'}}, fmt=plistlib.FMT_XML)
+        default_index = plistlib.dumps({'AllSpacesAndDisplays': linked(image_choice), 'Displays': {}, 'Spaces': {},
+                                        'SystemDefault': linked(default_choice)}, fmt=plistlib.FMT_BINARY)
         aerial_index = plistlib.dumps({'AllSpacesAndDisplays': linked(aerial_choice), 'Displays': {}, 'Spaces': {},
                                        'SystemDefault': linked(aerial_choice)}, fmt=plistlib.FMT_BINARY)
         image_index = plistlib.dumps({'AllSpacesAndDisplays': linked(image_choice), 'Displays': {}, 'Spaces': {},
                                       'SystemDefault': linked(aerial_choice)}, fmt=plistlib.FMT_BINARY)
         aerial_xml_index = plistlib.dumps({'AllSpacesAndDisplays': linked(image_choice),
                                            'Displays': {'display-1': linked(aerial_choice)}, 'Spaces': {}})
+        pure_user_image_metadata = plistlib.dumps({'Content': {'Choices': [image_choice], 'Shuffle': '$null'}}, fmt=plistlib.FMT_BINARY)
+        pure_user_image_index = plistlib.dumps({'AllSpacesAndDisplays': linked(image_choice), 'Displays': {}, 'Spaces': {},
+                                                'SystemDefault': linked(image_choice)}, fmt=plistlib.FMT_BINARY)
 
+        for old_meta, old_idx in ((aerial_metadata, default_index), (aerial_metadata, aerial_index),
+                                  (ext_aerial_metadata, aerial_xml_index)):
+            stamp.unlink(missing_ok=True)
+            (account / 'Metadata.plist').write_bytes(old_meta)
+            (account / 'Wallpaper.png').write_bytes(b'aerial export')
+            store.write_bytes(old_idx)
+            out = boot()
+            assert 'uid 501: login picture replaced ours, store replaced ours' in out, out
+            assert stamp.is_file()
+            assert (account / 'Metadata.plist').read_bytes() == (stage / 'Metadata.plist').read_bytes()
+            assert (account / 'Wallpaper.png').read_bytes() == stock.read_bytes()
+            assert store.read_bytes() == (stage / 'Index.plist').read_bytes()
+
+        # Even before the stamp exists, a user's custom static image (including 'default' in the file URL) is kept, and stamps.
+        stamp.unlink(missing_ok=True)
+        (account / 'Metadata.plist').write_bytes(pure_user_image_metadata)
+        (account / 'Wallpaper.png').write_bytes(b'custom static picture')
+        store.write_bytes(pure_user_image_index)
+        out = boot()
+        assert "uid 501: login picture kept the user's, store kept the user's" in out, out
+        assert stamp.is_file()
+        assert store.read_bytes() == pure_user_image_index
+
+        # Once stamped, a user who manually selects an Aerial in System Settings keeps it byte for byte across boots.
         (account / 'Metadata.plist').write_bytes(aerial_metadata)
         (account / 'Wallpaper.png').write_bytes(b'aerial export')
         for index in (aerial_index, aerial_xml_index, image_index):
@@ -179,8 +218,8 @@ done
         out = boot()
         assert "uid 501: login picture kept the user's, store unavailable" in out, out
 
-    print('PASS: generated stock choice; stock conversion; written/replaced/kept rules; the user\'s Aerial kept; '
-          'both fallbacks; temporary-file cleanup')
+    print('PASS: generated stock choice (AllSpacesAndDisplays + SystemDefault); stock conversion; one-time v1.0.0 Aerial/default '
+          'migration; subsequent manual Aerial kept; both fallbacks; temporary-file cleanup')
 
 
 if __name__ == '__main__':

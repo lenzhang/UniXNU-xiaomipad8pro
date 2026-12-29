@@ -90,9 +90,10 @@ class Account(unittest.TestCase):
 
     def test_automatic_login_is_a_choice(self):
         entries = seeded()
-        self.assertFalse({'private/etc/kcpassword', seed.LOGIN} & set(entries))
+        self.assertNotIn('private/etc/kcpassword', entries)
+        self.assertEqual(entries[seed.LOGIN], (seed.CLEAN_DESKTOP_LOGIN, 0o644, 0, 0))
         entries = seeded({seed.LOGIN: plistlib.dumps({'kept': 1})}, auto_login=True)
-        self.assertEqual(entries[seed.LOGIN], ({'kept': 1, 'autoLoginUser': 'local'}, 0o644, 0, 0))
+        self.assertEqual(entries[seed.LOGIN], ({'kept': 1, **seed.CLEAN_DESKTOP_LOGIN, 'autoLoginUser': 'local'}, 0o644, 0, 0))
         encoded, *owner = entries['private/etc/kcpassword']
         self.assertEqual(owner, [0o600, 0, 0])
         key = bytes.fromhex('7d895223d2bcddeaa3b91f')
@@ -104,8 +105,14 @@ class Account(unittest.TestCase):
         for auto in (True, False):
             entries = seeded(ORIGINALS, auto_login=auto)
             self.assertFalse([p for p in entries if '/dslocal/nodes/Default/computers/' in p or p.endswith('screensaver.plist')])
-            self.assertLessEqual(set(entries.get(seed.LOGIN, ({},))[0]), {'autoLoginUser'})
+            self.assertLessEqual(set(entries.get(seed.LOGIN, ({},))[0]), {'autoLoginUser', *seed.CLEAN_DESKTOP_LOGIN})
             self.assertFalse([p for p, (v, *_) in entries.items() if isinstance(v, dict) and {'mcx_settings', 'mcx_flags'} & set(v)])
+
+    def test_clean_empty_desktop_defaults_disable_window_relaunch(self):
+        entries = seeded(ORIGINALS)
+        self.assertEqual(entries[seed.LOGIN], (seed.CLEAN_DESKTOP_LOGIN, 0o644, 0, 0))
+        self.assertEqual(entries[f'{HOME}/{seed.LOGIN}'], (seed.CLEAN_DESKTOP_LOGIN, 0o600, 501, 20))
+        self.assertIs(entries[USER_GLOBAL][0]['NSQuitAlwaysKeepsWindows'], False)
 
     def test_the_tablets_keyboards_are_known_before_the_first_login_window(self):
         keyboards, *owner = seeded()['Library/Preferences/com.apple.keyboardtype.plist']
@@ -124,9 +131,9 @@ class Language(unittest.TestCase):
         self.assertEqual(system, {'AppleLanguages': ['zh-Hans-CN', 'en-CN'], 'AppleLocale': 'zh_CN'})
         account, *owner = entries[USER_GLOBAL]
         self.assertEqual(owner, [0o600, 501, 20])
-        # The template's own values stay; the language and region are the seed's.
+        # The template's own values stay; the language, region and clean-desktop window-quit setting are the seed's.
         self.assertEqual(account, {'AppleAntiAliasingThreshold': 4, 'AppleLanguages': ['zh-Hans-CN', 'en-CN'],
-                                   'AppleLocale': 'zh_CN'})
+                                   'AppleLocale': 'zh_CN', 'NSQuitAlwaysKeepsWindows': False})
         sources, *owner = entries[HITOOLBOX]
         self.assertEqual(owner, [0o600, 501, 20])
         self.assertEqual(sources, {
@@ -149,7 +156,8 @@ class Language(unittest.TestCase):
                 entries = seeded(ORIGINALS, **settings)
                 expected = {'AppleLanguages': languages, 'AppleLocale': locale}
                 self.assertEqual(entries[SYSTEM_GLOBAL][0], expected)
-                self.assertEqual(entries[USER_GLOBAL][0], {'AppleAntiAliasingThreshold': 4, **expected})
+                self.assertEqual(entries[USER_GLOBAL][0], {'AppleAntiAliasingThreshold': 4, **expected,
+                                                           'NSQuitAlwaysKeepsWindows': False})
                 self.assertNotIn(HITOOLBOX, entries)
                 self.assertNotIn('private/etc/localtime', entries)
                 self.assertIn(template, seed.user_templates({'user': 'local', **settings}))
