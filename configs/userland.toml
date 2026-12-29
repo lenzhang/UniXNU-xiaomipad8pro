@@ -728,6 +728,16 @@ default_on = true
 source = "tooling/userland/account-setup/piano-setup-pages.sh"
 build = "copy"
 dest = "/usr/local/libexec/piano-setup-pages"
+
+[[unit]]
+name = "piano-securetoken"
+about = "an account (UID 501) that an earlier installer kept out of SecureToken may have one once the running kernel's keystore makes them: removes the ';DisabledTags;SecureToken' mark from its AuthenticationAuthority, once a boot, nothing else"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/piano-securetoken.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-securetoken"
 mode = "0755"
 
 [[unit]]
