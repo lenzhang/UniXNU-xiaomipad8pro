@@ -24,9 +24,15 @@
     "section": ["__TEXT", "__literal16"],
     "hex": ["00006082000000000000100000000000"]
   },
-  "PianoFastrpc compute streams 0x19c1, 0xc21, 0xc01 and 0xc41 as instruction constants": {
+  "PianoFastrpc compute-cb@1 stream matches 0x19c1, 0xc21 and 0xc01 with mask 0x40 covering 0xc41": {
+    "entry": "com.unixnu.driver.PianoFastrpc",
+    "section": ["__TEXT", "__const"],
+    "hex": ["0100000003??c1190000210c0000010c4000"]
+  },
+  "PianoFastrpc DMA startup looks up each compute bank and expands its stream masks": {
     "entry": "com.unixnu.driver.PianoFastrpc",
     "section": ["__TEXT_EXEC", "__text"],
-    "hex": ["??388352", "??848152", "??808152", "??888152"]
+    "function": "__Z12pf_dma_startv",
+    "branches": ["_pf_compute_cb", "_pf_compute_cb_streams"]
   }
 }

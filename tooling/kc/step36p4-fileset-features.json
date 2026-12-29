@@ -17,7 +17,7 @@
   "FastRPC buffers through the SMMU": {
     "entry": "com.unixnu.driver.PianoFastrpc",
     "section": ["__TEXT", "__cstring"],
-    "strings": ["translate through bank %u (groups %u %u %u %u", "a compute stream matches several stream-match groups"]
+    "strings": ["cb %u streams %u translate through bank %u", "a compute stream matches several stream-match groups"]
   },
   "NVRAM Path B early-slot and commit receipts": {
     "entry": "com.unixnu.driver.NativeUfs",
