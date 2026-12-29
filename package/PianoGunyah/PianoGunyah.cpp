@@ -164,7 +164,7 @@ IOReturn PianoGunyahClient::begin(uint64_t dtbOffset, uint64_t dtbBytes, uint64_
   *vcpus = machine.vcpuCount;
   if (rc != kIOReturnSuccess) {
     down = true;
-    machine.takeDown();
+    machine.takeDown(rc == kIOReturnTimeout);
   }
   return rc;
 }
@@ -189,7 +189,7 @@ IOReturn PianoGunyahClient::run(uint64_t index, uint64_t value, uint64_t *out)
   for (;;) {
     // Taken before the hypercall: an interrupt that comes on its way out ends the wait below at once.
     const uint32_t seen = vcpu.line->now();
-    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || machine.status != kRunning) {
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || machine.currentStatus() != kRunning) {
       out[0] = kPianoGunyahEventExit;
       break;
     }
@@ -201,10 +201,10 @@ IOReturn PianoGunyahClient::run(uint64_t index, uint64_t value, uint64_t *out)
       uint64_t deadline;
       clock_interval_to_deadline(500, kMillisecondScale, &deadline);
       bool aborted = false;
-      for (uint32_t last = seen; !aborted && machine.status == kRunning && mach_absolute_time() < deadline; last = vcpu.line->now())
+      for (uint32_t last = seen; !aborted && machine.currentStatus() == kRunning && mach_absolute_time() < deadline; last = vcpu.line->now())
         aborted = !vcpu.line->wait(last, deadline);
       if (aborted) break;
-      if (machine.status == kRunning) {
+      if (machine.currentStatus() == kRunning) {
         IOLog("PianoGunyah: vCPU %llu: %lld\n", index, int64_t(r.x[0]));
         rc = kIOReturnDeviceError;
         break;
@@ -262,17 +262,17 @@ IOReturn PianoGunyahClient::halt()
   __atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
   for (unsigned i = 0; i < machine.vcpuCount; ++i) machine.vcpus[i].line->kick();
   while (running) IOLockSleep(lock, &running, THREAD_UNINT);
-  const bool back = down || machine.takeDown();
+  const IOReturn rc = down ? kIOReturnSuccess : machine.takeDown();
   down = true;
   IOLockUnlock(lock);
-  return back ? kIOReturnSuccess : kIOReturnError;
+  return rc;
 }
 
 IOReturn PianoGunyahClient::clientClose()
 {
-  halt();
+  const IOReturn rc = halt();
   terminate();
-  return kIOReturnSuccess;
+  return rc;
 }
 
 // A mapping holds the descriptor, so the pages outlive the machine for as long as a process still sees them.

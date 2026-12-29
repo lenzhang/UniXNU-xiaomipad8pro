@@ -39,7 +39,7 @@ bool Rm::prepare(const uint8_t *property, size_t bytes)
   return true;
 }
 
-// Waits for the RM's first answer, without a limit like every request.
+// The first answer is subject to the same deadline as every request.
 bool Rm::connect()
 {
   uint32_t vmid = 0;
@@ -110,7 +110,7 @@ void Rm::abandoned(uint64_t bytes)
   IOLockUnlock(state);
 }
 
-bool Rm::send(uint32_t message, const void *payload, size_t bytes)
+IOReturn Rm::send(uint32_t message, const void *payload, size_t bytes, uint64_t deadline)
 {
   Fragmenter fragments(message, seq, payload, bytes);
   bool last = false;
@@ -120,31 +120,42 @@ bool Rm::send(uint32_t message, const void *payload, size_t bytes)
     const Registers sent = hvc(kMsgqSend, queues.tx, n, uint64_t(out), last ? kMsgqPush : 0);
     if (sent.x[0] != kOk) {
       IOLog("PianoGunyah: send 0x%x: %llu\n", message, sent.x[0]);
-      return false;
+      return kIOReturnNotResponding;
     }
-    // Not ready: full until the queue's interrupt. The wait may not end early, or the next fragment would be lost.
-    if (!sent.x[1])
-      while (tx.now() == seen) tx.wait(seen, 0, THREAD_UNINT);
+    // The fragment was accepted even if the queue is now full. A lost interrupt leaves the outcome unknown.
+    if (!sent.x[1]) {
+      while (tx.now() == seen) {
+        if (mach_absolute_time() >= deadline) return kIOReturnTimeout;
+        tx.wait(seen, deadline, THREAD_UNINT);
+      }
+    }
   }
-  return true;
+  return kIOReturnSuccess;
 }
 
-// Like Linux, without a time limit: what the RM did with the request must be known before anything else may be decided.
-// kIOReturnIOError: refused. kIOReturnNotResponding: never sent. kIOReturnIPCError: the reply was lost, the outcome is unknown.
+// kIOReturnIOError: refused. kIOReturnNotResponding: not sent. IPC errors and timeouts leave the outcome unknown.
 IOReturn Rm::transact(uint32_t message, const void *payload, size_t bytes, void *answer, size_t answerBytes, size_t *receivedBytes)
 {
   if (bytes > kMaxRequest) return kIOReturnMessageTooLarge;
   IOLockLock(call);
+  const uint64_t deadline = rmDeadline();
   IOLockLock(state);
   ++seq;
   pending = message;
   replied = lost = false;
   IOLockUnlock(state);
-  IOReturn rc = kIOReturnNotResponding;
-  if (send(message, payload, bytes)) {
-    IOLockLock(state);
-    while (!replied) IOLockSleep(state, &replied, THREAD_UNINT);
-    IOLockUnlock(state);
+  IOReturn rc = send(message, payload, bytes, deadline);
+  IOLockLock(state);
+  if (rc == kIOReturnSuccess) {
+    while (!replied && mach_absolute_time() < deadline)
+      if (IOLockSleepDeadline(state, &replied, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+    if (!replied) rc = kIOReturnTimeout;
+  }
+  pending = 0;   // retire this sequence under the receiver's lock, including on send failure or timeout
+  IOLockUnlock(state);
+  if (rc == kIOReturnTimeout) {
+    IOLog("PianoGunyah: RM timeout on 0x%x\n", message);
+  } else if (rc == kIOReturnSuccess) {
     if (!lost && error) {
       IOLog("PianoGunyah: RM refused 0x%x: %u\n", message, error);
       rc = kIOReturnIOError;
@@ -152,10 +163,9 @@ IOReturn Rm::transact(uint32_t message, const void *payload, size_t bytes, void 
       IOLog("PianoGunyah: no usable reply to 0x%x\n", message);
       rc = kIOReturnIPCError;
     } else {
-      rc = kIOReturnSuccess;
       if (receivedBytes) *receivedBytes = replyBytes;
+      if (answer) memcpy(answer, reply, answerBytes);
     }
-    if (rc == kIOReturnSuccess && answer) memcpy(answer, reply, answerBytes);
   }
   IOLockUnlock(call);
   return rc;

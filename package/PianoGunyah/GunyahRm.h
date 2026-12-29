@@ -89,6 +89,15 @@ extern GunyahCpuQos idle;
 
 struct Machine;
 
+// One absolute deadline per RPC (including queue backpressure), and the same budget for a VM notification.
+constexpr uint32_t kRmTimeoutMs = 5000;
+inline uint64_t rmDeadline()
+{
+  uint64_t deadline;
+  clock_interval_to_deadline(kRmTimeoutMs, kMillisecondScale, &deadline);
+  return deadline;
+}
+
 // The connection to the RM: one request at a time; a thread takes in what the RM sends.
 struct Rm {
   Queues queues;
@@ -111,7 +120,7 @@ struct Rm {
 
   bool prepare(const uint8_t *property, size_t bytes);
   bool connect();
-  bool send(uint32_t message, const void *payload, size_t bytes);
+  IOReturn send(uint32_t message, const void *payload, size_t bytes, uint64_t deadline);
   IOReturn transact(uint32_t message, const void *payload, size_t bytes, void *answer = nullptr, size_t answerBytes = 0,
                     size_t *receivedBytes = nullptr);
   void received();

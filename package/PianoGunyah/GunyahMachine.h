@@ -35,7 +35,7 @@ struct Runs {
 struct Machine {
   static constexpr unsigned kVcpus = 8, kBells = 8;   // as many vCPUs as the SM8750 has CPUs; a bell for each device
   Machine *next;
-  volatile uint8_t status;
+  uint8_t status;
   uint16_t vmid;
   struct vm_page **blocks;
   uint32_t blockCount;
@@ -54,9 +54,11 @@ struct Machine {
   IOReturn give(unsigned which);
   IOReturn boot(uint64_t dtbOffset, uint64_t dtbBytes);
   IOReturn resources();
+  uint8_t currentStatus() const { return __atomic_load_n(&status, __ATOMIC_ACQUIRE); }
   void setStatus(uint8_t value);
-  uint8_t waitWhile(uint8_t value);
-  bool takeDown();
+  IOReturn waitFor(uint8_t value);
+  IOReturn reclaim();
+  IOReturn takeDown(bool timedOut = false);
 };
 
 // Kept from the driver's start on: see GunyahMachine.cpp.

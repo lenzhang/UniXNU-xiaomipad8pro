@@ -99,7 +99,7 @@ IOReturn Machine::give(unsigned which)
                               which ? &host : nullptr, list, n, n != count);
   IOReturn rc = rm.transact(which ? kMemShare : kMemLend, request, bytes, &handles[which], sizeof handles[which]);
   named[which] = rc == kIOReturnSuccess;
-  handed[which] = named[which] || rc == kIOReturnIPCError;   // the outcome is unknown: treat it as gone
+  handed[which] = named[which] || rc == kIOReturnIPCError || rc == kIOReturnTimeout;   // unknown: treat it as gone
   while (rc == kIOReturnSuccess && n < count) {
     const uint32_t more = count - n < kMaxMemEntries ? count - n : kMaxMemEntries;
     bytes = encodeAppend(request, handles[which], list + n, more, n + more == count);
@@ -183,30 +183,53 @@ IOReturn Machine::boot(uint64_t dtbOffset, uint64_t dtbBytes)
 
 void Machine::setStatus(uint8_t value)
 {
-  status = value;
-  thread_wakeup((event_t)(uintptr_t)&status);
+  __atomic_store_n(&status, value, __ATOMIC_RELEASE);
+  thread_wakeup((event_t)&status);
   for (unsigned i = 0; i < vcpuCount; ++i) vcpus[i].line->kick();
 }
 
-uint8_t Machine::waitWhile(uint8_t value)
+IOReturn Machine::waitFor(uint8_t value)
 {
+  const uint64_t deadline = rmDeadline();
   IOLockLock(rm.state);
-  while (status == value) IOLockSleep(rm.state, (void *)(uintptr_t)&status, THREAD_UNINT);
-  value = status;
+  while (currentStatus() != value && currentStatus() != kResetFailed && mach_absolute_time() < deadline)
+    if (IOLockSleepDeadline(rm.state, &status, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+  const uint8_t now = currentStatus();
   IOLockUnlock(rm.state);
-  return value;
+  if (now == value) return kIOReturnSuccess;
+  if (now == kResetFailed) return kIOReturnIOError;
+  IOLog("PianoGunyah: timeout waiting for VM %u status %u\n", vmid, value);
+  return kIOReturnTimeout;
 }
 
-// The order of _gunyah_vm_put. False: the RM did not give everything back, and what it may still own is kept wired for good.
-bool Machine::takeDown()
+IOReturn Machine::reclaim()
 {
-  bool back = true;
+  IOReturn result = kIOReturnSuccess;
+  for (unsigned i = 0; i < 2; ++i) {
+    if (!handed[i]) continue;
+    struct __attribute__((packed)) {
+      uint32_t handle, flags;
+    } const request = {handles[i], 0};
+    // Without its handle nothing can be asked back: 0 would be a guess, and perhaps another machine's.
+    const IOReturn rc = named[i] ? rm.transact(kMemReclaim, &request, sizeof request) : kIOReturnIPCError;
+    if (rc == kIOReturnTimeout) return rc;
+    if (rc == kIOReturnSuccess) handed[i] = false;
+    else result = rc;
+  }
+  const IOReturn rc = vmCall(kVmDeallocVmid, vmid);
+  return rc == kIOReturnSuccess ? result : rc;
+}
+
+// After a timeout stop issuing requests for this VM. Unlink it locally, keeping every unconfirmed region wired and charged.
+IOReturn Machine::takeDown(bool timedOut)
+{
+  IOReturn rc = timedOut ? kIOReturnTimeout : kIOReturnSuccess;
   if (vmid) {
-    if (status == kRunning) {
+    if (!timedOut && currentStatus() == kRunning) {
       const StopRequest stop = {vmid, kStopForce, 0, kStopReasonForce};
-      // A refusal means the machine is already on its way out; its notification ends the wait. One that was never sent ends nothing:
-      // the machine runs on, and keeps its memory below.
-      if (rm.transact(kVmStop, &stop, sizeof stop) != kIOReturnNotResponding) waitWhile(kRunning);
+      // A refusal can mean that the machine is already on its way out. Its exit notification still confirms that.
+      rc = rm.transact(kVmStop, &stop, sizeof stop);
+      if (rc != kIOReturnNotResponding && rc != kIOReturnTimeout) rc = waitFor(kExited);
     }
     IOLockLock(rm.state);
     for (unsigned i = 0; i < vcpuCount; ++i) {
@@ -215,22 +238,12 @@ bool Machine::takeDown()
     }
     vcpuCount = 0;
     IOLockUnlock(rm.state);
-    const uint8_t before = status;
-    if (before == kExited || before == kVmReady || before == kInitFailed) {
-      if (vmCall(kVmReset, vmid) == kIOReturnSuccess)
-        for (uint8_t now = before; now != kReset && now != kResetFailed;) now = waitWhile(now);
-      else back = false;
+    const uint8_t before = currentStatus();
+    if (rc == kIOReturnSuccess && (before == kExited || before == kVmReady || before == kInitFailed)) {
+      rc = vmCall(kVmReset, vmid);
+      if (rc == kIOReturnSuccess) rc = waitFor(kReset);
     }
-    for (unsigned i = 0; i < 2; ++i) {
-      if (!handed[i]) continue;
-      struct __attribute__((packed)) {
-        uint32_t handle, flags;
-      } const reclaim = {handles[i], 0};
-      // Without its handle nothing can be asked back: 0 would be a guess, and perhaps another machine's.
-      if (named[i] && rm.transact(kMemReclaim, &reclaim, sizeof reclaim) == kIOReturnSuccess) handed[i] = false;
-      else back = false;
-    }
-    if (vmCall(kVmDeallocVmid, vmid) != kIOReturnSuccess) back = false;
+    if (rc == kIOReturnSuccess) rc = reclaim();
     IOLockLock(rm.state);
     for (Machine **m = &rm.machines; *m; m = &(*m)->next)
       if (*m == this) {
@@ -253,9 +266,9 @@ bool Machine::takeDown()
     if (r.list) IODelete(r.list, MemEntry, r.room);
   for (unsigned i = 0; i < 2; ++i)
     if (!handed[i]) __atomic_sub_fetch(&reservedBytes, reserved[i], __ATOMIC_RELAXED);
-  if (!back) IOLog("PianoGunyah: the RM kept memory: guest %u, shared %u\n", handed[0], handed[1]);
+  if (handed[0] || handed[1]) IOLog("PianoGunyah: the RM kept memory: guest %u, shared %u\n", handed[0], handed[1]);
   bzero(this, sizeof *this);
-  return back;
+  return rc;
 }
 
 }  // namespace gunyah

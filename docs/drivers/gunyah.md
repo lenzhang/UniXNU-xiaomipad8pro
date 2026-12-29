@@ -38,8 +38,10 @@ When the connection closes, also because the process was killed, the driver
 5. frees the pages of each region **only if the RM returned it**. What it did not return, or may still hold because a reply was lost,
    stays wired and counted for good, with a line in the log.
 
-A machine whose stop could not even be sent is left as it is, with its memory. A stop that the RM refuses means that the machine is already
-ending; as in Linux, the driver then waits for the notification without a limit.
+Each RM request has a five-second deadline covering both the transmit queue and the reply. The exit and reset notifications each have
+the same limit. If the RM refuses a stop, the machine may already be exiting, so the driver still waits for its exit notification.
+After a timeout the driver returns an error and sends no further requests for that machine. Any region whose return was unconfirmed
+stays wired, including a lend or share that timed out before the RM supplied a handle.
 
 ## Sleep and idle
 
@@ -54,7 +56,8 @@ ArmCpu sends every external interrupt to the boot CPU. The origin also moves a v
 - `tooling/k27/build-native-piano-gunyah.sh`: the driver's own sources against a model of the hypervisor and the RM in which every physical
   page has an owner. A page that is freed or written while the guest owns it ends the test. 20 machines run and stopped, 20 killed with
   their vCPUs inside, each request of a machine's life refused, lost and unsent, each allocation failed, sleep, fragmentation, a region
-  that is still mapped. `package/PianoGunyah/tests/run.sh OUT NAME` runs one.
+  that is still mapped, malformed resource replies, a stalled transmit queue, silent requests and missing exit or reset notifications.
+  `package/PianoGunyah/tests/run.sh OUT NAME` runs one.
 - `tooling/native/piano-vm/tests/run.sh OUT`: the devices against a hostile guest.
 - `tests/bootram/test_dynamic_memory.py`: the queues' way into `/chosen`.
 

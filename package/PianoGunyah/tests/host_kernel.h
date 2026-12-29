@@ -36,7 +36,8 @@ struct IOAddressRange {
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnError = 0x2bc, kIOReturnNoMemory = 0x2bd, kIOReturnNoResources = 0x2be,
                    kIOReturnIPCError = 0x2bf, kIOReturnNotPrivileged = 0x2c1, kIOReturnBadArgument = 0x2c2,
                    kIOReturnExclusiveAccess = 0x2c5, kIOReturnUnsupported = 0x2c7, kIOReturnVMError = 0x2c8,
-                   kIOReturnIOError = 0x2ca, kIOReturnBusy = 0x2d5, kIOReturnNotReady = 0x2d8, kIOReturnNoInterrupt = 0x2df,
+                   kIOReturnIOError = 0x2ca, kIOReturnBusy = 0x2d5, kIOReturnTimeout = 0x2d6, kIOReturnNotReady = 0x2d8,
+                   kIOReturnNoInterrupt = 0x2df,
                    kIOReturnMessageTooLarge = 0x2e1, kIOReturnDeviceError = 0x2e9, kIOReturnOverrun = 0x2e8,
                    kIOReturnNotResponding = 0x2ed, kIOReturnNotFound = 0x2f0;
 constexpr int KERN_SUCCESS = 0, KERN_NO_SPACE = 3, KERN_FAILURE = 5;
@@ -153,13 +154,17 @@ inline IOSimpleLock *IOSimpleLockAlloc() { return new IOLock; }
 inline void IOSimpleLockFree(IOSimpleLock *l) { delete l; }
 inline void IOSimpleLockLock(IOSimpleLock *l) { l->m.lock(); }
 inline void IOSimpleLockUnlock(IOSimpleLock *l) { l->m.unlock(); }
-inline int IOLockSleep(IOLock *l, void *event, wait_interrupt_t interruptible)
+inline int IOLockSleepDeadline(IOLock *l, void *event, uint64_t deadline, wait_interrupt_t interruptible)
 {
-  assert_wait_deadline(event, interruptible, 0);
+  assert_wait_deadline(event, interruptible, deadline);
   l->m.unlock();
   const int r = thread_block(nullptr);
   l->m.lock();
   return r;
+}
+inline int IOLockSleep(IOLock *l, void *event, wait_interrupt_t interruptible)
+{
+  return IOLockSleepDeadline(l, event, 0, interruptible);
 }
 inline void IOLockWakeup(IOLock *, void *event, bool) { thread_wakeup(event); }
 

@@ -119,7 +119,8 @@ struct FakeRm {
   unsigned vcpus = 4, sends = 0, requests = 0, failAt = ~0u, bells = 0, longest = 0;
   Fail how = Fail::none;
   uint32_t failed = 0;
-  bool silent = false, idle = false, guestExits = false, reject = false;
+  bool idle = false, guestExits = false, reject = false;
+  uint32_t skipReply = 0, skipNotice = 0, stallTx = 0;
   std::function<void(std::vector<uint8_t> &)> secondResources;
   std::vector<uint32_t> seen;
 
@@ -151,6 +152,11 @@ struct FakeRm {
   }
   void notify(uint32_t message, uint16_t vm, uint8_t status)
   {
+    if (message == skipNotice) {
+      // The RM completed the operation and would accept a reclaim, but the driver has no confirmation.
+      if (status == kReset) vms[vm].state = State::reset;
+      return;
+    }
     std::thread([=, this] {
       std::this_thread::sleep_for(std::chrono::microseconds(rand() % 200));
       {
@@ -301,7 +307,7 @@ struct FakeRm {
   }
   Registers send(uint64_t bytes, const uint8_t *from, bool push)
   {
-    bool full, answer = false;
+    bool full, stalled, answer = false;
     {
       std::lock_guard<std::recursive_mutex> held(lock);
       uint32_t message;
@@ -319,7 +325,8 @@ struct FakeRm {
         request.insert(request.end(), from + 8, from + bytes);
       }
       CHECK(bytes <= 240 && (push || bytes == 240));
-      full = ++sends % 3 == 0;
+      stalled = message == stallTx;
+      full = ++sends % 3 == 0 || stalled;
       if (push) {
         uint16_t seq;
         memcpy(&seq, from + 2, 2);
@@ -333,14 +340,14 @@ struct FakeRm {
           post(2, seq, message, reply);
           queue.pop_back();
           post(3, 0, kNotifyVmStatus, {0, 0, 0, 0, 0});
-        } else if (!silent) {
+        } else if (message != skipReply) {
           post(2, seq, message, reply);
         }
         request.clear();
         answer = true;
       }
     }
-    if (full) std::thread([] { fireSpi(992); }).detach();
+    if (full && !stalled) std::thread([] { fireSpi(992); }).detach();
     if (answer) fireSpi(993);
     return {{kOk, !full, 0, 0, 0}};
   }
@@ -521,13 +528,14 @@ struct Process {
     for (std::thread &t : threads) t.join();
     threads.clear();
   }
-  void close()
+  IOReturn close()
   {
-    if (!client) return;
-    client->clientClose();
+    if (!client) return kIOReturnSuccess;
+    const IOReturn rc = client->clientClose();
     join();
     client->release();
     client = nullptr;
+    return rc;
   }
   // SIGKILL: every thread is aborted wherever it is, and the kernel closes the connection while some are still inside.
   void kill()
@@ -579,14 +587,50 @@ static void notDescribed()
 
 static void neverAnswered()
 {
-  gRm.silent = true;
+  gRm.skipReply = kVmGetVmid;
   gProperty = describe();
   gService = new PianoGunyah;
   CHECK(gService->start(nullptr));   // returns, whatever the RM does
-  eventually([] { return gRm.seen.size() == 1; });
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  eventually([] { return gService->getRetainCount() == 1; });   // the connect thread finished
+  CHECK(gRm.seen.size() == 1 && !rm.pending);
   Process p;
   CHECK(!gService->registered && p.open() == kIOReturnNotReady && !p.client);
+}
+
+// Use the driver's real deadline. The process alarm also catches a regression to an indefinite wait.
+static void timeout(uint32_t missing, bool stall = false)
+{
+  boot();
+  const Books books;
+  if (stall) gRm.stallTx = missing;
+  else if (missing == kNotifyVmExited || missing == kNotifyVmStatus) gRm.skipNotice = missing;
+  else gRm.skipReply = missing;
+  Process p;
+  CHECK(p.open() == 0);
+  const uint64_t start = mach_absolute_time();
+  if (missing == kMemLend || missing == kMemShare || missing == kVmStart) {
+    CHECK(p.begin() == kIOReturnTimeout);
+  } else {
+    CHECK(p.begin() == 0);
+    if (missing == kVmStop) CHECK(p.close() == kIOReturnTimeout);
+    else CHECK(p.call(kPianoGunyahStop, {}) == kIOReturnTimeout);
+  }
+  const uint64_t elapsed = mach_absolute_time() - start;
+  const uint64_t budget = uint64_t(kRmTimeoutMs) * kMillisecondScale;
+  CHECK(elapsed >= budget && elapsed < 2 * budget);
+  p.close();   // no second attempt to reclaim, even after a failed stop
+  const uint32_t last = missing == kNotifyVmExited ? kVmStop : missing == kNotifyVmStatus ? kVmReset : missing;
+  CHECK(gRm.seen.back() == last && !rm.pending && !rm.machines);
+  CHECK(gHeap == books.heap && enabledLines() == books.lines);
+  const bool shared = missing != kMemLend;
+  CHECK(reservedBytes == 6 * MiB + (shared ? PIANO_GUNYAH_SHARED : 0));
+  CHECK(keptShared->getRetainCount() == (shared ? 2 : 1));
+  CHECK(wiredPages() == books.pages + int64_t(6 * MiB >> page_shift));
+  // Even if the RM acted on a reclaim, the missing reply means the host cannot free those pages.
+  CHECK(pagesOf(Owner::lent) == (missing == kMemReclaim ? 0 : int64_t(6 * MiB >> page_shift)));
+  CHECK(pagesOf(Owner::shared) == (shared ? int64_t(PIANO_GUNYAH_SHARED >> page_shift) : 0));
+  uint32_t id = 0;
+  CHECK(rm.transact(kVmGetVmid, nullptr, 0, &id, sizeof id) == 0 && id == 3);
 }
 
 static void twentyCycles(bool killed)
@@ -847,6 +891,10 @@ int main(int argc, char **argv)
   gTalk = argc > 2;
   std::vector<std::pair<std::string, std::function<void()>>> all = {
       {"not-described", notDescribed}, {"never-answered", neverAnswered}, {"20-cycles", [] { twentyCycles(false); }},
+      {"silent-lend", [] { timeout(kMemLend); }}, {"silent-share", [] { timeout(kMemShare); }},
+      {"silent-start", [] { timeout(kVmStart); }}, {"silent-stop", [] { timeout(kVmStop); }},
+      {"missing-exit", [] { timeout(kNotifyVmExited); }}, {"missing-reset", [] { timeout(kNotifyVmStatus); }},
+      {"silent-reclaim", [] { timeout(kMemReclaim); }}, {"stalled-tx", [] { timeout(kMemLend, true); }},
       {"20-kills", [] { twentyCycles(true); }}, {"allocations", brokenAllocations}, {"bounds", bounds}, {"fragmented", fragmented},
       {"malformed-resources", malformedResources}, {"sleep", sleepAndWake}, {"still-mapped", stillMapped}, {"two", twoAtOnce},
       {"guest-exits", guestLeaves}};
