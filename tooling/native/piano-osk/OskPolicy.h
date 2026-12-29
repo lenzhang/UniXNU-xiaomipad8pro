@@ -17,6 +17,21 @@ extern "C" {
 #define OSK_HID_PAGE_GENERIC_DESKTOP 0x01u
 #define OSK_HID_USAGE_GD_KEYBOARD 0x06u
 
+// One cooldown for all fingers, including failed attempts. Subtract unsigned monotonic
+// samples so the one-second interval still works across wrap and at time zero.
+typedef struct {
+    uint64_t lastNs;
+    bool attempted;
+} OskWake;
+
+static inline bool osk_wake_on_tip(OskWake *wake, bool loginOrLocked, bool wasDown, bool down, uint64_t nowNs) {
+    if (!loginOrLocked || wasDown || !down) return false;
+    if (wake->attempted && nowNs - wake->lastNs < UINT64_C(1000000000)) return false;
+    wake->attempted = true;
+    wake->lastNs = nowNs;
+    return true;
+}
+
 // First check whether an IOHIDDevice could be an external keyboard. The tablet's own HID services publish Built-In: the cover's keyboard
 // (tracked through PianoKeyboard's piano-keyboard-attached instead), the buttons, the touch screen, the USB debug keyboard and the
 // touch keyboard. Software keyboards must not hide the on-screen keyboard, and composite HID devices (BLE styluses, mice, gamepads,

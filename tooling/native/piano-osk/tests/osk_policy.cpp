@@ -257,7 +257,22 @@ static void testPenFocus() {
     assert(osk_target(now).system == OSK_ON);
 }
 
+static void testTouchWake() {
+    constexpr uint64_t ms = 1000000;
+    OskWake wake = {};
+    assert(!osk_wake_on_tip(&wake, false, false, true, 0));  // desktop
+    assert(osk_wake_on_tip(&wake, true, false, true, 0));
+    assert(!osk_wake_on_tip(&wake, true, false, true, 1000 * ms - 1));
+    assert(!osk_wake_on_tip(&wake, true, true, true, 1000 * ms));  // held
+    assert(!osk_wake_on_tip(&wake, true, true, false, 1000 * ms)); // lifted
+    assert(osk_wake_on_tip(&wake, true, false, true, 1000 * ms));
+    assert(osk_wake_on_tip(&wake, true, false, true, UINT64_MAX - 500 * ms));
+    assert(!osk_wake_on_tip(&wake, true, false, true, 500 * ms - 2));
+    assert(osk_wake_on_tip(&wake, true, false, true, 500 * ms - 1));
+}
+
 int main() {
+    testTouchWake();
     testLetters();
     testDeviceClassification();
     testRules();
