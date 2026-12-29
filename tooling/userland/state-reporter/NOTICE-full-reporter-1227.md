@@ -11,3 +11,7 @@
   `b3cc783050adddcb01551703459627564d32957f`. The foreground watcher uses
   PianoHelper's startup and completion records and Piano's read-only reset
   evidence. The host fixtures exercise that task with synthetic reports.
+
+- Deferred crash reporting in the same scanner and tests follows
+  `onepluspad-2pro-macos` at `469beef79fdf819c4d27d479ba54c1f25a0948cd`.
+  BSD-2-Clause-Patent, see `UPSTREAM` and `LICENSE`.

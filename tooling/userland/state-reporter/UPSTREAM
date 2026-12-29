@@ -21,3 +21,5 @@ layouts and isolate a malformed report from the other users' reports.
 The paired kernel topic and tests are attributed in NOTICE-full-reporter-1227.md.
 The upstream patch sidecar and licence travel with that topic. The existing
 Piano CVP storage and PMIC halt trail remain the only persistent writers.
+469beef79fdf819c4d27d479ba54c1f25a0948cd  defer reserve-blocked reports in piano-state.pl.
+The local storm test checks parser visits, budget and single emission across polls.

@@ -39,7 +39,7 @@ if ($tail =~ /\A(== PANIC of [^\r\n]+ ==)/) {
 }
 
 my @services = qw(WindowServer loginwindow Dock Finder SystemUIServer opendirectoryd fskitd logd cryptexd apsd);
-my (%read_file, %incomplete, %reported);
+my (%read_file, %incomplete, %reported, %deferred);
 my $last_window_pid = 0;
 my $window_exits = 0;
 my $budget = 6144;
@@ -182,14 +182,25 @@ sub new_reports {
         # Malformed nested fields in one user report must not end the boot scan.
         my $summary = eval { crash_summary($body, $name) };
         next unless defined $summary;
+        my $reserve = ($name eq 'WindowServer' || $reported{WindowServer}) ? 0 : $window_reserve;
+        my $available = $budget - $reserve;
+        my @lines = split /(?<=\n)/, $summary;
+        if (length($lines[0]) > $available) {
+            # Keep the path marked read until WindowServer releases its share.
+            $deferred{$path} = 1 if $reserve && length($lines[0]) <= $budget;
+            next;
+        }
         $reported{$name} = 1;
-        my $available = $budget - (($name eq 'WindowServer' || $reported{WindowServer}) ? 0 : $window_reserve);
-        for my $line (split /(?<=\n)/, $summary) {
+        for my $line (@lines) {
             last if length($line) > $available;
             print $line;
             $available -= length($line);
             $budget -= length($line);
             $emitted = 1;
+        }
+        if ($name eq 'WindowServer' && %deferred) {
+            delete $read_file{$_} for keys %deferred;
+            %deferred = ();
         }
     }
     %incomplete = %next_incomplete;

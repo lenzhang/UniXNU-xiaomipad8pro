@@ -446,21 +446,33 @@ fi
                 write_with_mtime(root / f'db/{name}.ips', make_crash_ips(name), BOOT_TIME + i)
             late = root / 'db/WindowServer-2.ips'
             ps = f'''
-if [ -e "$STUB_ROOT/attempted" ]; then
+if [ -e "$STUB_ROOT/second" ]; then
     cat <<'CRASH' > "{late}"
 {make_crash_ips('WindowServer')}CRASH
+elif [ -e "$STUB_ROOT/attempted" ]; then
+    touch "$STUB_ROOT/second"
 else
     touch "$STUB_ROOT/attempted"
 fi
 {HEALTHY_PS}
 '''
-            rc, err, out = run_reporter(root, ps)
+            rc, err, out = run_reporter(root, ps, max_passes=7)
             self.assertEqual(rc, 0, err)
             self.assertEqual(out.count('PIANO-CRASH process=WindowServer'), 1)
             self.assertIn('00 WindowServer+0x10 main+4', out)
             crash = ''.join(line for line in out.splitlines(True) if line.startswith(('PIANO-CRASH', '  ')))
             self.assertLessEqual(len(crash), 6144)
-            self.assertEqual(out.count('PIANO-STATE uptime_s='), 4)
+            # Pass 2 is unrelated. A deferred file is parsed once before the reserve is
+            # released and once after. No worker is emitted twice or read on every poll.
+            before, after = out.split('PIANO-CRASH process=WindowServer')
+            workers = re.findall(r'PIANO-CRASH process=(Worker\d+)', after)
+            self.assertTrue(workers)
+            opens = [Path(path).stem for path in (root / 'opens').read_text().splitlines()]
+            for name in workers:
+                self.assertNotIn(f'PIANO-CRASH process={name} ', before)
+                self.assertEqual(workers.count(name), 1)
+                self.assertEqual(opens.count(name), 2)
+            self.assertEqual(out.count('PIANO-STATE uptime_s='), 6)
             self.assertTrue(out.endswith('PIANO-STATE settled\n'))
 
     def test_orderly_shutdown_is_not_a_crash_or_a_guard_vote(self):
