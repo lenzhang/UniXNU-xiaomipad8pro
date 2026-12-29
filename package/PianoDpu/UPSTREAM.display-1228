@@ -1,0 +1,5 @@
+Origin: yzddmr6/onepluspad-2pro-macos, drivers/soc/display/
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Terms and original copyright in LICENSE.display-1228. Existing local headers remain in place.
+e811cd70ecafd5bc9ebdade7ded7dadfff2ab4d1 Sm8750Dpu/DpuCold.h and tests/cold-path.cpp
+    -> package/PianoDpu/DpuCold.h and tests/cold-path.cpp (VBIF halt unwind).
