@@ -1,0 +1,151 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -629,6 +629,19 @@
+   return ExtraRamDeviceMapped (Page);
+ }
+ 
++// A page the MMU maps as Device or as Normal non-cacheable memory (MAIR 0x44, what the firmware's UNCACHED_UNBUFFERED rows use,
++// SMEM among them): read without a side effect, and never a cacheable mapping, whose lines the DSP does not keep coherent. This
++// only asks the MMU (AT S1E1R); nothing is mapped, so it is the same before and after ExitBootServices.
++STATIC
++BOOLEAN
++ExtraRamNonCachedPage (UINT64 Page)
++{
++  UINT64 Par, Attr;
++  __asm__ volatile ("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1" : "=r" (Par) : "r" (Page) : "memory");
++  Attr = (Par >> 56) & 0xFF;
++  return ((Par & 1) == 0) && (((Attr & 0xF0) == 0) || (Attr == 0x44));
++}
++
+ STATIC UINT32 ExtraRamMmio (UINT64 Address) { return *(volatile UINT32 *)(UINTN)Address; }
+ STATIC VOID ExtraRamMmioWrite (UINT64 Address, UINT32 Value)
+ {
+@@ -648,6 +661,7 @@
+ }
+ 
+ #include "InheritedDma.h"
++#include "AdspState.h"
+ 
+ STATIC_ASSERT (MEMORY_ADT_WHY_BYTES == 4 * EXTRA_WHY_WORDS, "piano-inherited-dma-why is EXTRA_WHY_WORDS u32");
+ 
+@@ -1021,11 +1035,18 @@
+   INTN                            ExtraDmaCount;
+   INTN                            ExtraDmaBefore;
+   INT32                           QuiesceStatus;
+-  INT32                           Finalized;
++  INT32                           PilStatus;
++  UINT32                          AdspVerdictBefore;
+   EXTRA_DMA_WHY                   DmaWhyBefore;
+   EXTRA_DMA_WHY                   DmaWhyFinal;
+   EXTRA_QUIESCE_WHY               QuiesceWhy;
+   UINT32                          DmaWhyWords[EXTRA_WHY_WORDS];
++  ADSP_STATE                      AdspBefore;
++  ADSP_STATE                      AdspFinal;
++  UINT32                          AdspVerdict;
++  ADSP_STATE                      MpssBefore;
++  ADSP_STATE                      MpssFinal;
++  UINT32                          MpssVerdict;
+   UINT64                          PolicyAddress;
+   DARWIN_BOOT_ARGS                *Args;
+   EFI_MEMORY_DESCRIPTOR           *Map;
+@@ -1073,6 +1094,12 @@
+   ExtraDmaCount = 0;
+   ExtraDmaBefore = 0;
+   ZeroMem (&DmaWhyBefore, sizeof (DmaWhyBefore));
++  AdspVerdict = MEMORY_PLAN_ADSP_UNKNOWN;
++  ZeroMem (&AdspBefore, sizeof (AdspBefore));
++  ZeroMem (&AdspFinal, sizeof (AdspFinal));
++  MpssVerdict = MEMORY_PLAN_ADSP_UNKNOWN;
++  ZeroMem (&MpssBefore, sizeof (MpssBefore));
++  ZeroMem (&MpssFinal, sizeof (MpssFinal));
+   Fdt = NULL;
+   FdtAddress = FdtBytes = 0;
+   Address = 0;
+@@ -1339,6 +1366,31 @@
+     DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan inherited DMA %d ranges before ExitBootServices\n", (INT32)ExtraDmaCount));
+     DEBUG ((DEBUG_ERROR, "DARWINBOOT: inherited DMA before ExitBootServices %d why %a %a 0x%x 0x%x\n", (INT32)ExtraDmaCount,
+             ExtraRamWhyName (DmaWhyBefore.reason), ExtraRamCtrlName (DmaWhyBefore.controller), DmaWhyBefore.a, DmaWhyBefore.b));
++    // The PIL spans (the modem span and the pil-tail, EfiReserved in the firmware's map) enter the VM only when three gates agree.
++    // Each outcome is in the log BEFORE anything is adopted, and every remote-processor read is announced before it is made.
++    DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan pil gate (a) mpss node %a route %a (%u row(s), held-skip %a)\n",
++            Plan.pil_mpss_count ? Plan.pil_mpss_node : "none",
++            Plan.pil_mpss_count ? (Plan.pil_mpss_unproven ? "stock-name+survey" : "disabled") : "none",
++            Plan.pil_mpss_count, Plan.pil_mpss_count ? "on" : "off, mpss stays held"));
++    if (Plan.pil_mpss_unproven) {
++      DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan pil gate (a) reading the MPSS state (reads only: SMEM APPS/MPSS partition, AOSS, RSC)\n"));
++      MpssVerdict = ExtraRamMpssState (TRUE, &MpssBefore);
++      DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan pil gate (a) MPSS %a why %u reads %u partition %d items 0x%x slave %d aoss 0x%x rsc 0x%x\n",
++              MpssVerdict == MEMORY_PLAN_ADSP_STOPPED ? "stopped" : MpssVerdict == MEMORY_PLAN_ADSP_RUNNING ? "running" : "unknown",
++              MpssBefore.why, MpssBefore.reads, MpssBefore.partition, MpssBefore.items, MpssBefore.slave, MpssBefore.aoss,
++              MpssBefore.rsc_id));
++    }
++    DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan pil gate (b) reading the ADSP state (reads only: SMEM APPS/ADSP partition, AOSS, RSC)\n"));
++    AdspVerdict = ExtraRamAdspState (TRUE, &AdspBefore);
++    DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan pil gate (b) ADSP %a why %u reads %u partition %d items 0x%x slave %d aoss 0x%x rsc 0x%x\n",
++            AdspVerdict == MEMORY_PLAN_ADSP_STOPPED ? "stopped" : AdspVerdict == MEMORY_PLAN_ADSP_RUNNING ? "running" : "unknown",
++            AdspBefore.why, AdspBefore.reads, AdspBefore.partition, AdspBefore.items, AdspBefore.slave, AdspBefore.aoss, AdspBefore.rsc_id));
++    DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan pil gate (c) inherited DMA known: %a\n", (ExtraDmaCount >= 0) ? "yes" : "no"));
++    DEBUG ((DEBUG_INFO, "DARWINBOOT: memory-plan pil spans 0x%lx..0x%lx and 0x%lx..0x%lx: %a before ExitBootServices (the final reads decide)\n",
++            (UINT64)MEMORY_PLAN_PIL_MODEM_BASE, (UINT64)MEMORY_PLAN_PIL_MODEM_END, (UINT64)MEMORY_PLAN_PIL_TAIL_BASE,
++            (UINT64)MEMORY_PLAN_PIL_TAIL_END,
++            (Plan.pil_mpss_count && (!Plan.pil_mpss_unproven || MpssVerdict == MEMORY_PLAN_ADSP_STOPPED) &&
++             (AdspVerdict == MEMORY_PLAN_ADSP_STOPPED) && (ExtraDmaCount >= 0)) ? "candidate" : "refused"));
+   }
+   // The rest of the L0 window (minus the firmware-owned holes and the [Address, Address + Used) DarwinEnter* cleans) is cleaned
+   // to PoC with the MMU on after ExitBootServices; the runs are computed here, from the plan alone, so the line below can name them.
+@@ -1414,11 +1466,32 @@
+         // The stop's verdicts and the Final read's reason are recorded (/chosen/piano-inherited-dma-why); they decide nothing.
+         QuiesceStatus = ExtraRamQuiesceWhy (FALSE, &QuiesceWhy);
+         ExtraDmaCount = ExtraRamInheritedDmaWhy (ExtraDma, ExtraDmaCount, FALSE, TRUE, &DmaWhyFinal);
++        AdspVerdictBefore = AdspVerdict;
++        // Gate (b) again at the hand-off, reads only (no boot service, no Print): both reads must say stopped, a running one
++        // wins, anything else is unknown. The pages are adopted by MemoryPlanFinalizePil only when (a), (b) and (c) all hold.
++        if (ExtraRamAdspState (FALSE, &AdspFinal) == MEMORY_PLAN_ADSP_STOPPED && AdspVerdict == MEMORY_PLAN_ADSP_STOPPED) {
++          AdspVerdict = MEMORY_PLAN_ADSP_STOPPED;
++        } else if (AdspFinal.state == MEMORY_PLAN_ADSP_RUNNING || AdspVerdict == MEMORY_PLAN_ADSP_RUNNING) {
++          AdspVerdict = MEMORY_PLAN_ADSP_RUNNING;
++        } else {
++          AdspVerdict = MEMORY_PLAN_ADSP_UNKNOWN;
++        }
++        if (Plan.pil_mpss_unproven) {
++          // Gate (a)'s stock-name route also reads again here. The log precedes the read; no boot service or console is used.
++          DEBUG ((DEBUG_ERROR, "DARWINBOOT: memory-plan pil gate (a) reading the MPSS state at hand-off (reads only)\n"));
++          if (ExtraRamMpssState (FALSE, &MpssFinal) == MEMORY_PLAN_ADSP_STOPPED && MpssVerdict == MEMORY_PLAN_ADSP_STOPPED) {
++            MpssVerdict = MEMORY_PLAN_ADSP_STOPPED;
++          } else if (MpssFinal.state == MEMORY_PLAN_ADSP_RUNNING || MpssVerdict == MEMORY_PLAN_ADSP_RUNNING) {
++            MpssVerdict = MEMORY_PLAN_ADSP_RUNNING;
++          } else {
++            MpssVerdict = MEMORY_PLAN_ADSP_UNKNOWN;
++          }
++        }
+         UefiCount = MemoryPlanMap (Map, MapSize, Stride, Uefi);
+-        Finalized = MemoryPlanFinalize (&Plan, Uefi, (unsigned int)UefiCount, (CONST MEMORY_PLAN_RANGE *)ExtraDma,
+-                                        (int)ExtraDmaCount);
++        PilStatus = MemoryPlanFinalizePilMpss (&Plan, Uefi, (unsigned int)UefiCount, (CONST MEMORY_PLAN_RANGE *)ExtraDma,
++                                               (int)ExtraDmaCount, AdspVerdict, MpssVerdict);
+         // The optional placeholder opts this image into a dedicated pool.
+-        if (Finalized && (Memory.FastrpcDma < MAX_UINTN - 1)) {
++        if (PilStatus && (Memory.FastrpcDma < MAX_UINTN - 1)) {
+           FastrpcDma = MemoryPlanReserveFastrpc (&Plan, (int)ExtraDmaCount);
+           UINT8 *DmaRecord = (UINT8 *)(UINTN)TreeAddress + Memory.FastrpcDma;
+           MemoryPlanEncodeRanges (&FastrpcDma, 1, 1, DmaRecord);
+@@ -1426,7 +1499,8 @@
+         MemoryPlanAdtFinalize ((UINT8 *)(UINTN)TreeAddress, &Memory, &Plan, (INT32)ExtraDmaCount);
+         MemoryPlanAdtHeld ((UINT8 *)(UINTN)TreeAddress, &Memory, &Plan, Uefi, UefiCount);
+         ExtraRamWhyEncode (DmaWhyWords, (int)ExtraDmaBefore, &DmaWhyBefore, (int)ExtraDmaCount, &DmaWhyFinal, QuiesceStatus, &QuiesceWhy,
+-                           ExtraRamWhyPil (MEMORY_PLAN_ADSP_UNKNOWN, MEMORY_PLAN_ADSP_UNKNOWN, 0, 0, Finalized, 0));
++                           ExtraRamWhyPilMpss (AdspVerdictBefore, AdspFinal.state, AdspFinal.why, AdspBefore.why, PilStatus,
++                                               Plan.pil_gate, Plan.pil_mpss_unproven, MpssVerdict));
+         MemoryPlanAdtWhy ((UINT8 *)(UINTN)TreeAddress, &Memory, DmaWhyWords);
+         // Piano_Log only (the DEBUG serial port is the RAM ring: no boot service). The console line is k27 0144's.
+         DEBUG ((DEBUG_ERROR, "DARWINBOOT: inherited DMA stop %d ufs %a (%u) usb %a (%u); final %d why %a %a 0x%x 0x%x; pil 0x%x\n",
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -16,6 +16,7 @@
+   Entry.S
+   MemoryPlan.h
+   InheritedDma.h
++  AdspState.h
+   PianoMemoryFdt.c
+   PianoMemoryFdt.h
+   PianoBoard.h

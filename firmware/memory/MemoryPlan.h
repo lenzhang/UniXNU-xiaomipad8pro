@@ -27,7 +27,23 @@
 
 #include "PianoMemoryFdt.h"
 
-// InheritedDma.h retains the original diagnostic word format.
+// The two spans of the FD's PIL_Reserved row (0x89e00000, 0x19700000: EfiReservedMemoryType, UEFI never allocates there) that
+// are dead after ExitBootServices when the modem is disabled or twice surveyed stopped and the ADSP is stopped: the modem span
+// and the pil-tail. The node zone between them (every DT carve node: firmware homes) and the 1 MiB below the row's end stay out.
+// The three gates (a) disabled mpss rows / stock rows + two stopped MPSS surveys, (b) ADSP stopped, (c) inherited DMA known; the
+// spans are adopted only when all three hold (DarwinBoot 0006).
+#define MEMORY_PLAN_PIL_MODEM_BASE      0x89e00000ULL
+#define MEMORY_PLAN_PIL_MODEM_END       0x9b000000ULL
+#define MEMORY_PLAN_PIL_TAIL_BASE       0x9ee00000ULL
+#define MEMORY_PLAN_PIL_TAIL_END        0xa3400000ULL
+#define MEMORY_PLAN_MAX_MPSS            2u
+#define MEMORY_PLAN_PIL_MPSS            1u
+#define MEMORY_PLAN_PIL_ADSP            2u
+#define MEMORY_PLAN_PIL_DMA             4u
+#define MEMORY_PLAN_PIL_ADOPTED         8u
+#define MEMORY_PLAN_PIL_GATES           (MEMORY_PLAN_PIL_MPSS | MEMORY_PLAN_PIL_ADSP | MEMORY_PLAN_PIL_DMA)
+
+// InheritedDma.h retains the original diagnostic word format; the ADSP-state read (AdspState.h) answers these verdicts.
 #define MEMORY_PLAN_ADSP_STOPPED        0u
 #define MEMORY_PLAN_ADSP_RUNNING        1u
 #define MEMORY_PLAN_ADSP_UNKNOWN        2u
@@ -85,6 +101,14 @@ typedef struct {
   MEMORY_PLAN_RANGE outside[MEMORY_PLAN_MAX_OUTSIDE];   // phase-B final-map and inherited-DMA result
   MEMORY_PLAN_RANGE kept[MEMORY_PLAN_MAX_KEPT];         // inherited DMA inside a candidate run
   MEMORY_PLAN_RANGE high[MEMORY_PLAN_MAX_HIGH];         // allocatable runs inside the window
+  // The PIL adoption (MemoryPlanFinalizePilMpss): the FDT mpss/mpss_region route rows, held by the board table and adopted as
+  // the non-runtime type-0 PIL_Reserved pages inside the two spans only when the three gates pass.
+  MEMORY_PLAN_RANGE pil_mpss[MEMORY_PLAN_MAX_MPSS];
+  unsigned int pil_mpss_count;
+  unsigned int pil_mpss_unproven;
+  unsigned int pil_gate;
+  MEMORY_PLAN_U64 pil_pages;
+  char pil_mpss_node[32];
 } MEMORY_PLAN;
 
 static inline unsigned long long mp_min(unsigned long long a, unsigned long long b) { return a < b ? a : b; }
@@ -356,6 +380,12 @@ static inline void MemoryPlanPlace(MEMORY_PLAN *plan, const struct em_memory_lay
                      &window, 1, plan->high, plan->high_count)) { reason = MEMORY_PLAN_REASON_CAPACITY; goto refuse; }
   }
   plan->usable = plan->window_size - mp_sum(plan->excluded, plan->excluded_count);
+  plan->pil_mpss_count = layout->mpss_count > MEMORY_PLAN_MAX_MPSS ? MEMORY_PLAN_MAX_MPSS : layout->mpss_count;
+  plan->pil_mpss_unproven = layout->mpss_unproven;
+  for (unsigned int i = 0; i < plan->pil_mpss_count; ++i) {
+    plan->pil_mpss[i] = mp_run(layout->mpss[i]);
+  }
+  mp_copy(plan->pil_mpss_node, layout->mpss_node, sizeof(plan->pil_mpss_node));
   if (plan->usable < MEMORY_PLAN_MIN_WINDOW) { reason = MEMORY_PLAN_REASON_PLACEMENT; goto refuse; }
   return;
 
@@ -385,17 +415,92 @@ static inline void MemoryPlanBuild(MEMORY_PLAN *plan, const unsigned char *fdt, 
   MemoryPlanPlace(plan, &layout, map, map_count, used);
 }
 
+// The non-runtime EfiReservedMemoryType fragments inside the two PIL spans, bounded to the plan's candidate runs (the low runs
+// and, when route (a) holds, the released mpss rows). Every descriptor over a piece must be non-runtime type 0: an overlapping
+// reclaimable owner stays an ordinary outside run, a runtime or foreign owner stays held (0006's conflicting-owner rule).
+static inline int mp_pil_runs(const MEMORY_PLAN_RANGE *cand, unsigned int cand_count,
+                              const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
+                              MEMORY_PLAN_RANGE *out, unsigned int *n, unsigned int cap) {
+  static const MEMORY_PLAN_RANGE spans[2] = {
+    {MEMORY_PLAN_PIL_MODEM_BASE, MEMORY_PLAN_PIL_MODEM_END - MEMORY_PLAN_PIL_MODEM_BASE},
+    {MEMORY_PLAN_PIL_TAIL_BASE, MEMORY_PLAN_PIL_TAIL_END - MEMORY_PLAN_PIL_TAIL_BASE},
+  };
+  *n = 0;
+  for (unsigned int i = 0; i < cand_count; ++i) {
+    for (unsigned int s = 0; s < 2; ++s) {
+      MEMORY_PLAN_U64 b = mp_max(cand[i].base, spans[s].base);
+      MEMORY_PLAN_U64 e = mp_min(cand[i].base + cand[i].size, spans[s].base + spans[s].size);
+      if (b >= e) { continue; }
+      MEMORY_PLAN_U64 cursor = b;
+      while (cursor < e) {
+        MEMORY_PLAN_U64 next = e;
+        int present = 0, zero = 1;
+        for (unsigned int j = 0; j < map_count; ++j) {
+          MEMORY_PLAN_U64 mb = map[j].base, me = map[j].base + map[j].size;
+          if (me <= cursor) { continue; }
+          if (mb > cursor) { next = mp_min(next, mb); continue; }
+          present = 1;
+          if (map[j].type != 0u || (map[j].attribute & MEMORY_PLAN_EFI_RUNTIME)) { zero = 0; }
+          next = mp_min(next, me);
+        }
+        if (next <= cursor) { return 0; }
+        if (present && zero) {
+          if (*n && out[*n - 1].base + out[*n - 1].size == cursor) {
+            out[*n - 1].size += next - cursor;
+          } else if (!mp_add(out, n, cap, cursor, next - cursor)) { return 0; }
+        }
+        cursor = next;
+      }
+    }
+  }
+  return 1;
+}
+
 // Phase B: only final-map non-runtime Conventional/BootServices/Loader pages, never inherited DMA.
 // A malformed map, an unknown DMA list in the DXE heap, or more than 128/16 output runs fails closed (outside empty).
-static inline int MemoryPlanFinalize(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
-                                     const MEMORY_PLAN_RANGE *dma, int dma_count) {
+//
+// The PIL adoption (MemoryPlanFinalizePilMpss): the FD's PIL_Reserved row is EfiReservedMemoryType, which no list above keeps,
+// so the modem span and the pil-tail are refused by default. They enter the outside runs, as the non-runtime type-0 pages the
+// final map really shows inside those two spans, only when ALL THREE gates hold: (a) the FDT's mpss node says status =
+// "disabled" (plan->pil_mpss), or its stock mpss_region node is absent/"okay" and the combined before/hand-off MPSS survey is
+// stopped, (b) the ADSP-state read (AdspState.h) shows the ADSP stopped, (c) the inherited-DMA list is known (dma_count >= 0).
+// Any other state - a remote processor running, unknown or timed out, the mpss node enabled or absent, the DMA list unknown -
+// leaves the plan's result exactly: the type-0 pages stay out and the board-held mpss rows stay held. The node zone, the 1 MiB
+// at the row's end, ramoops and Display_Demura are not in the two spans and are never adopted.
+static inline int MemoryPlanFinalizePilMpss(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
+                                            const MEMORY_PLAN_RANGE *dma, int dma_count,
+                                            unsigned int adsp, unsigned int mpss_state) {
   plan->outside_count = plan->kept_count = 0; plan->outside_bytes = 0;
+  plan->pil_gate = 0; plan->pil_pages = 0;
   if (plan->level != MEMORY_PLAN_LEVEL_L0 || !mp_map_valid(map, map_count, 0) || dma_count > (int)MEMORY_PLAN_MAX_KEPT) { return 0; }
   if (dma_count < 0) { dma_count = -1; }
-  MEMORY_PLAN_RANGE eligible[MEMORY_PLAN_MAX_EFI], holes[MEMORY_PLAN_MAX_KEPT + 1];
-  unsigned int eligible_count = 0, hole_count = 0;
+  MEMORY_PLAN_RANGE eligible[MEMORY_PLAN_MAX_EFI], holes[MEMORY_PLAN_MAX_KEPT + 1], pil[64];
+  unsigned int eligible_count = 0, hole_count = 0, pil_count = 0;
+  if (plan->pil_mpss_count && (!plan->pil_mpss_unproven || mpss_state == MEMORY_PLAN_ADSP_STOPPED)) {
+    plan->pil_gate |= MEMORY_PLAN_PIL_MPSS;
+  }
+  if (adsp == MEMORY_PLAN_ADSP_STOPPED) { plan->pil_gate |= MEMORY_PLAN_PIL_ADSP; }
+  if (dma_count >= 0) { plan->pil_gate |= MEMORY_PLAN_PIL_DMA; }
+  int adopt = (plan->pil_gate & MEMORY_PLAN_PIL_GATES) == MEMORY_PLAN_PIL_GATES;
   if (!mp_efi_runs(plan->low, plan->low_count, map, map_count, 0,
                    eligible, &eligible_count, MEMORY_PLAN_MAX_EFI)) { goto fail; }
+  if (adopt && plan->pil_mpss_count) {
+    MEMORY_PLAN_RANGE cand[MEMORY_PLAN_MAX_OUTSIDE + MEMORY_PLAN_MAX_MPSS];
+    unsigned int cand_count = 0;
+    if (plan->low_count > MEMORY_PLAN_MAX_OUTSIDE || plan->pil_mpss_count > MEMORY_PLAN_MAX_MPSS) { goto fail; }
+    mp_copy(cand, plan->low, plan->low_count * sizeof(cand[0]));
+    cand_count = plan->low_count;
+    for (unsigned int i = 0; i < plan->pil_mpss_count; ++i) {
+      // A misaligned route row is held outward, so its whole pages are the candidates it proves.
+      MEMORY_PLAN_U64 base = plan->pil_mpss[i].base & ~(MEMORY_PLAN_PAGE - 1);
+      MEMORY_PLAN_U64 end = plan->pil_mpss[i].base + plan->pil_mpss[i].size;
+      if (end > ~0ULL - (MEMORY_PLAN_PAGE - 1)) { goto fail; }
+      end = (end + (MEMORY_PLAN_PAGE - 1)) & ~(MEMORY_PLAN_PAGE - 1);
+      cand[cand_count++] = (MEMORY_PLAN_RANGE){base, end - base};
+    }
+    if (!mp_normalize(cand, &cand_count) ||
+        !mp_pil_runs(cand, cand_count, map, map_count, pil, &pil_count, 64)) { goto fail; }
+  }
   if (dma_count < 0) {
     // 0005's fail-closed heap rule: without readable controller state no DXE-heap page is published.
     if (!mp_add(holes, &hole_count, MEMORY_PLAN_MAX_KEPT + 1, 0xbd930000ULL, 0x1a6d0000ULL)) { goto fail; }
@@ -418,12 +523,43 @@ static inline int MemoryPlanFinalize(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RA
   }
   if (!mp_subtract(plan->outside, &plan->outside_count, MEMORY_PLAN_MAX_OUTSIDE,
                    eligible, eligible_count, holes, hole_count)) { goto fail; }
+  if (adopt && pil_count) {
+    // The adopted spans are runs of their own, never merged into a neighbour: the kernel's per-run line names each span and
+    // its refusals. plan->pil_pages counts them; merged into the sorted outside list.
+    MEMORY_PLAN_RANGE pil_out[64], merged[MEMORY_PLAN_MAX_OUTSIDE];
+    unsigned int pil_out_count = 0, n = 0, i = 0, j = 0;
+    if (!mp_subtract(pil_out, &pil_out_count, 64, pil, pil_count, holes, hole_count)) { goto fail; }
+    plan->pil_pages = mp_sum(pil_out, pil_out_count) / MEMORY_PLAN_PAGE;
+    while (i < plan->outside_count || j < pil_out_count) {
+      if (n >= MEMORY_PLAN_MAX_OUTSIDE) { goto fail; }
+      if (j >= pil_out_count || (i < plan->outside_count && plan->outside[i].base < pil_out[j].base)) {
+        merged[n++] = plan->outside[i++];
+      } else {
+        merged[n++] = pil_out[j++];
+      }
+    }
+    mp_copy(plan->outside, merged, n * sizeof(merged[0])); plan->outside_count = n;
+  }
   plan->outside_bytes = mp_sum(plan->outside, plan->outside_count);
+  if (adopt && plan->pil_pages) { plan->pil_gate |= MEMORY_PLAN_PIL_ADOPTED; }
   return 1;
 fail:
-  plan->outside_count = plan->kept_count = 0; plan->outside_bytes = 0;
+  plan->outside_count = plan->kept_count = 0; plan->outside_bytes = 0; plan->pil_pages = 0;
+  plan->pil_gate &= ~MEMORY_PLAN_PIL_ADOPTED;
   mp_zero(plan->outside, sizeof(plan->outside)); mp_zero(plan->kept, sizeof(plan->kept));
   return 0;
+}
+
+// Without an MPSS survey (the disabled node route needs none); stock-name rows through this wrapper fail closed.
+static inline int MemoryPlanFinalizePil(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
+                                        const MEMORY_PLAN_RANGE *dma, int dma_count, unsigned int adsp) {
+  return MemoryPlanFinalizePilMpss(plan, map, map_count, dma, dma_count, adsp, MEMORY_PLAN_ADSP_UNKNOWN);
+}
+
+// Without an ADSP read (the caller has none): the PIL spans stay out, as before the adoption existed.
+static inline int MemoryPlanFinalize(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
+                                     const MEMORY_PLAN_RANGE *dma, int dma_count) {
+  return MemoryPlanFinalizePilMpss(plan, map, map_count, dma, dma_count, MEMORY_PLAN_ADSP_UNKNOWN, MEMORY_PLAN_ADSP_UNKNOWN);
 }
 
 // Carve FastRPC's DMA arena from the finalized, DMA-safe low runs. Keep
@@ -440,6 +576,9 @@ static inline MEMORY_PLAN_RANGE MemoryPlanReserveFastrpc(MEMORY_PLAN *plan, int 
     const MEMORY_PLAN_RANGE *candidate = &plan->outside[i];
     const MEMORY_PLAN_U64 end = candidate->base + candidate->size;
     if (candidate->size < MEMORY_PLAN_FASTRPC_DMA_SIZE || end > 0x100000000ULL) { continue; }
+    // Leave conditionally adopted PIL ranges and their accounting intact (DarwinBoot 0009).
+    if ((candidate->base < MEMORY_PLAN_PIL_MODEM_END && end > MEMORY_PLAN_PIL_MODEM_BASE) ||
+        (candidate->base < MEMORY_PLAN_PIL_TAIL_END && end > MEMORY_PLAN_PIL_TAIL_BASE)) { continue; }
     if (best == plan->outside_count || candidate->size > plan->outside[best].size) { best = i; }
   }
   if (best == plan->outside_count) { return range; }

@@ -32,7 +32,9 @@ class Plan(ctypes.Structure):
                [(name, ctypes.c_uint) for name in
                 ('level', 'reason', 'bank_count', 'excluded_count', 'low_count', 'outside_count', 'kept_count', 'high_count')] + \
                [('banks', Range * 16), ('excluded', Range * 16), ('low', Range * 128), ('outside', Range * 128),
-                ('kept', Range * 16), ('high', Range * 17)]
+                ('kept', Range * 16), ('high', Range * 17), ('pil_mpss', Range * 2)] + \
+               [('pil_mpss_count', ctypes.c_uint), ('pil_mpss_unproven', ctypes.c_uint), ('pil_gate', ctypes.c_uint)] + \
+               [('pil_pages', ctypes.c_uint64), ('pil_mpss_node', ctypes.c_char * 32)]
 
 
 class Held(ctypes.Structure):
@@ -48,6 +50,8 @@ TAKE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64, ctypes.c
 GIVE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64)
 TAKEN_AS_BUILT, TAKEN_NOT = 0, 2
 OUT_OF_RESOURCES = 0x8000000000000002
+ADSP_STOPPED, ADSP_RUNNING, ADSP_UNKNOWN = 0, 1, 2
+PIL_MPSS, PIL_ADSP, PIL_DMA, PIL_ADOPTED, PIL_GATES = 1, 2, 4, 8, 7
 
 
 class Alloc(ctypes.Structure):
@@ -101,6 +105,17 @@ void mp_build(MEMORY_PLAN *plan, const unsigned char *fdt, MEMORY_PLAN_U64 fdt_b
 int mp_finalize(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count,
                 const MEMORY_PLAN_RANGE *dma, int dma_count) {
   return MemoryPlanFinalize(plan, map, count, dma, dma_count);
+}
+int mp_finalize_pil(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count,
+                    const MEMORY_PLAN_RANGE *dma, int dma_count, unsigned int adsp) {
+  return MemoryPlanFinalizePil(plan, map, count, dma, dma_count, adsp);
+}
+int mp_finalize_pil_mpss(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count,
+                         const MEMORY_PLAN_RANGE *dma, int dma_count, unsigned int adsp, unsigned int mpss) {
+  return MemoryPlanFinalizePilMpss(plan, map, count, dma, dma_count, adsp, mpss);
+}
+void mp_reserve_fastrpc(MEMORY_PLAN *plan, int dma_count, MEMORY_PLAN_RANGE *out) {
+  *out = MemoryPlanReserveFastrpc(plan, dma_count);
 }
 int mp_preflight(MEMORY_PLAN *plan, const unsigned char *fdt, size_t bytes, MEMORY_PLAN_U64 used) {
   struct em_memory_layout layout;
@@ -160,6 +175,13 @@ void mp_encode_held(const MEMORY_PLAN_HELD *rows, unsigned int count, unsigned c
         self.lib.mp_finalize.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint,
                                          ctypes.POINTER(Range), ctypes.c_int]
         self.lib.mp_finalize.restype = ctypes.c_int
+        self.lib.mp_finalize_pil.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint,
+                                             ctypes.POINTER(Range), ctypes.c_int, ctypes.c_uint]
+        self.lib.mp_finalize_pil.restype = ctypes.c_int
+        self.lib.mp_finalize_pil_mpss.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint,
+                                                  ctypes.POINTER(Range), ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+        self.lib.mp_finalize_pil_mpss.restype = ctypes.c_int
+        self.lib.mp_reserve_fastrpc.argtypes = [ctypes.POINTER(Plan), ctypes.c_int, ctypes.POINTER(Range)]
         self.lib.mp_preflight.argtypes = [ctypes.POINTER(Plan), ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64]
         self.lib.mp_preflight.restype = ctypes.c_int
         self.lib.mp_take.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint, ctypes.c_uint64,
@@ -217,6 +239,25 @@ void mp_encode_held(const MEMORY_PLAN_HELD *rows, unsigned int count, unsigned c
             records = (Range * len(dma))(*(Range(base, size) for base, size in dma))
             count = len(dma)
         return self.lib.mp_finalize(ctypes.byref(plan), descriptors, len(descriptors), records, count)
+
+    def finalize_pil(self, plan, efi, dma=None, adsp=ADSP_STOPPED, mpss=None):
+        """Publish the outside runs with the PIL gates (MemoryPlanFinalizePilMpss): `adsp` is the ADSP-state verdict and `mpss`
+        the MPSS survey verdict; an `mpss` of None calls MemoryPlanFinalizePil (stock-name rows fail closed)."""
+        descriptors = self.efi(efi)
+        if dma is None:
+            records, count = None, -1
+        else:
+            records = (Range * len(dma))(*(Range(base, size) for base, size in dma))
+            count = len(dma)
+        if mpss is None:
+            return self.lib.mp_finalize_pil(ctypes.byref(plan), descriptors, len(descriptors), records, count, adsp)
+        return self.lib.mp_finalize_pil_mpss(ctypes.byref(plan), descriptors, len(descriptors), records, count, adsp, mpss)
+
+    def reserve_fastrpc(self, plan, dma_count=0):
+        """Carve the FastRPC low-DMA arena from the finalized outside runs; returns (base, size) or (0, 0)."""
+        out = Range()
+        self.lib.mp_reserve_fastrpc(ctypes.byref(plan), dma_count, ctypes.byref(out))
+        return out.base, out.size
 
     def take(self, plan, efi, refuse=(), kernel_offset=0):
         """Phase A through a firmware that refuses every run whose base is in `refuse` (EFI_OUT_OF_RESOURCES).

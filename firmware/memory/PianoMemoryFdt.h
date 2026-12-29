@@ -15,6 +15,7 @@ _Static_assert(sizeof(em_u8) == 1 && sizeof(em_u32) == 4 && sizeof(em_u64) == 8,
 #define EM_MAX_MAIN     64U
 #define EM_MAX_EXCLUDED 64U
 #define EM_MAX_OUTSIDE  128U
+#define EM_MAX_MPSS     2U
 #define EM_MAX_FD_ROWS  128U
 #define EM_MAX_FDT_SIZE (16U * 1024U * 1024U)
 
@@ -45,6 +46,13 @@ struct em_memory_layout {
     em_u64 main_usable;
     em_u32 fdt_total_size;
     em_u32 piano_compatible;
+    // The reserved-memory mpss/mpss@ or stock mpss_region@<hex> child: the PIL gate (a) route (DarwinBoot 0006). The rows are
+    // kept only when exactly one route candidate lies inside PIL_MODEM; stock rows without "disabled" are unproven and need the
+    // before-EBS and hand-off MPSS surveys.
+    struct em_range mpss[EM_MAX_MPSS];
+    em_u32 mpss_count;
+    em_u32 mpss_unproven;
+    char mpss_node[32];
 };
 
 enum em_base_kind {

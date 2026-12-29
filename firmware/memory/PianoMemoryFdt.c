@@ -67,6 +67,47 @@ static int em_is_memory_device_type(const em_u8 *data, em_u32 len)
            data[3] == 'o' && data[4] == 'r' && data[5] == 'y' && data[6] == '\0';
 }
 
+// The reserved-memory "mpss" / "mpss@<address>" (the modem's own load area, UniXNU tree) and ABL's stock
+// "mpss_region@<hex>" (one to sixteen hex digits). Same names as DarwinBoot 0006's mp_mpss_name/mp_mpss_stock_name.
+static int em_mpss_name(const char *p)
+{
+    return p[0] == 'm' && p[1] == 'p' && p[2] == 's' && p[3] == 's' && (p[4] == '\0' || p[4] == '@');
+}
+
+static int em_mpss_stock_name(const char *p)
+{
+    static const char prefix[] = "mpss_region@";
+    em_u32 i = 0U;
+    for (; prefix[i] != '\0'; ++i) {
+        if (p[i] != prefix[i]) return 0;
+    }
+    em_u32 digits = 0U;
+    for (;; ++i) {
+        char c = p[i];
+        int hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!hex) break;
+        if (++digits > 16U) return 0;
+    }
+    return digits != 0U && p[i] == '\0';
+}
+
+// An exact NUL-terminated FDT string (0006's mp_value_string): "okay" and "disabled" status spellings.
+static int em_value_string(const em_u8 *data, em_u32 len, const char *s)
+{
+    em_u32 i = 0U;
+    for (; s[i] != '\0'; ++i) {
+        if (i >= len || data[i] != (em_u8)s[i]) return 0;
+    }
+    return i + 1U == len && data[i] == '\0';
+}
+
+static void em_mpss_copy_name(char out[32], const char *name)
+{
+    em_u32 i = 0U;
+    while (i < 31U && name[i] != '\0') { out[i] = name[i]; ++i; }
+    out[i] = '\0';
+}
+
 static void em_sort_ranges(struct em_range *arr, em_u32 n)
 {
     for (em_u32 i = 1U; i < n; ++i) {
@@ -196,13 +237,58 @@ struct em_node_frame {
     em_u32 role;
     em_u32 reg_off;
     em_u32 reg_len;
+    const char *name;
     em_u8  has_reg;
     em_u8  status_ok;
+    em_u8  have_status;
+    em_u8  status_disabled;
+    em_u8  status_okay;
     em_u8  modem;
     em_u8  is_memory;
     em_u8  addr_cells_ok;
     em_u8  size_cells_ok;
 };
+
+// PIL_MODEM span of the PIL adoption (MemoryPlan.h MEMORY_PLAN_PIL_MODEM_BASE/END): the FDT parser is also compiled alone.
+#define EM_PIL_MODEM_BASE 0x89e00000ULL
+#define EM_PIL_MODEM_END  0x9b000000ULL
+
+// The reserved-memory child's PIL gate (a) route (DarwinBoot 0006): a plain mpss/mpss@ or stock mpss_region@ node that says
+// "disabled", or a stock mpss_region@ node with no status or "okay" ("ok" is not takeable). Only the first route candidate with
+// one or two rows inside PIL_MODEM is released into layout.mpss; a second candidate or rows outside the span clear it.
+static void em_mpss_route(const struct em_node_frame *f, const em_u8 *blob, em_u32 *candidates,
+                          struct em_memory_layout *out)
+{
+    int plain = em_mpss_name(f->name);
+    int stock = em_mpss_stock_name(f->name);
+    int route = f->status_disabled ? (plain || stock) : (stock && (!f->have_status || f->status_okay));
+    if (!route) return;
+    ++(*candidates);
+    if (*candidates > 1U) {
+        out->mpss_count = 0U;
+        out->mpss_unproven = 0U;
+        out->mpss_node[0] = '\0';
+        return;
+    }
+    if (f->reg_len == 0U || f->reg_len > 16U * EM_MAX_MPSS || (f->reg_len & 15U) != 0U) return;
+    struct em_range rows[EM_MAX_MPSS];
+    em_u32 rows_count = 0U;
+    for (em_u32 off = 0U; off < f->reg_len; off += 16U) {
+        em_u64 base = em_be64(blob + f->reg_off + off);
+        em_u64 size = em_be64(blob + f->reg_off + off + 8U);
+        if (size == 0U) continue;
+        if (rows_count >= EM_MAX_MPSS || base < EM_PIL_MODEM_BASE || base > EM_PIL_MODEM_END ||
+            size > EM_PIL_MODEM_END - base) return;
+        rows[rows_count].start = base;
+        rows[rows_count].end = base + size;
+        ++rows_count;
+    }
+    if (rows_count == 0U) return;
+    for (em_u32 i = 0U; i < rows_count; ++i) out->mpss[i] = rows[i];
+    out->mpss_count = rows_count;
+    out->mpss_unproven = f->status_disabled ? 0U : 1U;
+    em_mpss_copy_name(out->mpss_node, f->name);
+}
 
 struct em_fdt {
     const em_u8 *blob;
@@ -342,6 +428,7 @@ int em_parse_fdt(
     struct em_node_frame stack[EM_MAX_DEPTH];
     struct em_fdt_token t;
     int seen_root = 0, seen_ddr = 0, seen_resv = 0;
+    em_u32 mpss_candidates = 0U;
 
     for (;;) {
         if (!em_fdt_next(&h, &t)) return 0;
@@ -351,6 +438,7 @@ int em_parse_fdt(
 
         if (t.tag == EM_FDT_BEGIN) {
             em_zero_bytes(f, sizeof(*f));
+            f->name = t.name;
             f->status_ok = 1U;
             if (t.depth == 0U) {
                 if (t.name[0] != '\0') return 0;
@@ -387,6 +475,7 @@ int em_parse_fdt(
             } else if (f->role == EM_NODE_RESV_CHILD && (f->status_ok || f->modem) && f->has_reg) {
                 if (!em_append_pairs(blob + f->reg_off, f->reg_len, retained, &ret_n, EM_MAX_TEMP))
                     return 0;
+                em_mpss_route(f, blob, &mpss_candidates, out);
             }
         } else {
             const char *key = t.name;
@@ -409,6 +498,9 @@ int em_parse_fdt(
             } else if (f->role == EM_NODE_TOP_CHILD || f->role == EM_NODE_RESV_CHILD) {
                 if (em_streq(key, "status")) {
                     f->status_ok = (em_u8)em_status_is_okay(t.data, plen);
+                    f->have_status = 1U;
+                    f->status_disabled = (em_u8)em_value_string(t.data, plen, "disabled");
+                    f->status_okay = (em_u8)em_value_string(t.data, plen, "okay");
                 } else if (em_streq(key, "device_type")) {
                     f->is_memory = (em_u8)em_is_memory_device_type(t.data, plen);
                 } else if (em_streq(key, "reg")) {
