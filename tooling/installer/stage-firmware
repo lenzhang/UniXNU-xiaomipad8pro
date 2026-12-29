@@ -9,6 +9,7 @@ be read is named in /run/piano/firmware.log: the environment then runs without t
 import argparse
 from pathlib import Path
 import shutil
+import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -25,9 +26,69 @@ FILES = (
     ('modem_a', 'image/peach', f'piano-region-gl/{WIFI}', {'bd_p81gl.elf': 'board.bin'}),   # a tablet sold outside China
     ('odm_a', 'firmware', 'novatek/piano', {name: name for name in (
         'novatek_nt36532_piano_fw_boe.bin', 'novatek_nt36532_piano_fw_csot.bin')}),
+    ('odm_a', 'firmware', 'nanosic/piano', {'MCU_Upgrade.bin': 'MCU_Upgrade.bin'}),
     ('modem_a', 'image', 'qcom/sm8750/piano', 'adsp[._]*'),
 )
+DEVAUTH_TARGET = '/usr/lib/piano-keyboard-auth/devauth.mbn'
 OPTIONAL = ('bd_p81gl.elf',)
+
+
+def squash_mdt(source, stem):
+    """Join a split Qualcomm ELF image (STEM.mdt + STEM.b00..bNN) into one MBN image."""
+    mdt = (source / f'{stem}.mdt').read_bytes()
+    if len(mdt) < 52 or mdt[:4] != b'\x7fELF':
+        raise ValueError(f'{stem}.mdt is not an ELF header')
+    elf_class = mdt[4]
+    if elf_class == 2 and len(mdt) >= 64:
+        e_phoff, = struct.unpack_from('<Q', mdt, 32)
+        e_phentsize, e_phnum = struct.unpack_from('<HH', mdt, 54)
+        if e_phentsize != 56 or e_phnum == 0 or e_phoff > len(mdt) or e_phnum * e_phentsize > len(mdt) - e_phoff:
+            raise ValueError(f'{stem}.mdt has invalid ELF64 program headers')
+        phdrs = [struct.unpack_from('<II6Q', mdt, e_phoff + i * e_phentsize) for i in range(e_phnum)]
+        segs = [(p[0], p[2], p[5]) for p in phdrs]
+    elif elf_class == 1:
+        e_phoff, = struct.unpack_from('<I', mdt, 28)
+        e_phentsize, e_phnum = struct.unpack_from('<HH', mdt, 42)
+        if e_phentsize != 32 or e_phnum == 0 or e_phoff > len(mdt) or e_phnum * e_phentsize > len(mdt) - e_phoff:
+            raise ValueError(f'{stem}.mdt has invalid ELF32 program headers')
+        phdrs = [struct.unpack_from('<8I', mdt, e_phoff + i * e_phentsize) for i in range(e_phnum)]
+        segs = [(p[0], p[1], p[4]) for p in phdrs]
+    else:
+        raise ValueError(f'{stem}.mdt has unsupported ELF class {elf_class}')
+    total = max((off + sz for _, off, sz in segs), default=0)
+    if not (0 < total <= 16 * 1024 * 1024):
+        raise ValueError(f'{stem}.mdt has invalid image size {total}')
+    out = bytearray(total)
+    head_end = e_phoff + e_phnum * e_phentsize
+    out[:head_end] = mdt[:head_end]
+    for i, (p_type, off, sz) in enumerate(segs):
+        if sz == 0:
+            continue
+        seg = source / f'{stem}.b{i:02d}'
+        if seg.is_file():
+            data = seg.read_bytes()
+            if len(data) > sz or (p_type == 1 and len(data) != sz):
+                raise ValueError(f'{seg.name} is {len(data)} bytes, expected {sz}')
+            out[off:off + len(data)] = data
+        elif p_type == 1:   # PT_LOAD
+            raise FileNotFoundError(f'{stem}.b{i:02d}')
+    return bytes(out)
+
+
+def stage_devauth(shell, reader):
+    """Build /usr/lib/piano-keyboard-auth/devauth.mbn from this tablet's modem_a split devauth TA."""
+    target = shell.path(DEVAUTH_TARGET)
+    if target.is_file():
+        return None
+    try:
+        data = squash_mdt(reader.root('modem_a') / 'image', 'devauth')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = target.with_name(target.name + '.part')
+        part.write_bytes(data)
+        part.replace(target)
+        return None
+    except (OSError, ValueError, RuntimeError, struct.error, OverflowError) as error:
+        return f'modem_a:image/devauth ({error})'
 
 
 def stage(shell, reader):
@@ -53,6 +114,9 @@ def stage(shell, reader):
                 part.replace(place / own)
         except (OSError, ValueError, RuntimeError) as error:
             missing.append(f'{partition}:{folder} ({error})')
+    devauth_missing = stage_devauth(shell, reader)
+    if devauth_missing:
+        missing.append(devauth_missing)
     return missing
 
 

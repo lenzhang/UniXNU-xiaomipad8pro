@@ -41,6 +41,8 @@ static int ptr_down;
 static uint32_t key_q[512];
 static int key_head, key_tail, key_pressed;
 static uint32_t key_cur;
+static int headless_key_held;
+static uint32_t headless_held_code;
 static lv_indev_t *headless_kbd;
 
 static uint32_t tick_ms(void)
@@ -115,6 +117,27 @@ static void flush_keys(void)
     advance(40);
 }
 
+static uint32_t parse_keycode(const cJSON *v)
+{
+    if (cJSON_IsNumber(v))
+        return (uint32_t)v->valueint;
+    if (!cJSON_IsString(v))
+        return 0;
+    if (!strcmp(v->valuestring, "enter"))
+        return LV_KEY_ENTER;
+    if (!strcmp(v->valuestring, "backspace"))
+        return LV_KEY_BACKSPACE;
+    if (!strcmp(v->valuestring, "tab") || !strcmp(v->valuestring, "down") || !strcmp(v->valuestring, "next"))
+        return LV_KEY_NEXT;
+    if (!strcmp(v->valuestring, "shift_tab") || !strcmp(v->valuestring, "up") || !strcmp(v->valuestring, "prev"))
+        return LV_KEY_PREV;
+    if (!strcmp(v->valuestring, "esc"))
+        return LV_KEY_ESC;
+    if (!strcmp(v->valuestring, "space"))
+        return ' ';
+    return 0;
+}
+
 static int test_line(cJSON *j)
 {
     cJSON *v;
@@ -154,19 +177,20 @@ static int test_line(cJSON *j)
         }
         flush_keys();
     } else if ((v = cJSON_GetObjectItem(j, "keycode"))) {
-        if (cJSON_IsNumber(v))
-            push_key((uint32_t)v->valueint);
-        else if (cJSON_IsString(v)) {
-            if (!strcmp(v->valuestring, "enter"))
-                push_key(LV_KEY_ENTER);
-            else if (!strcmp(v->valuestring, "backspace"))
-                push_key(LV_KEY_BACKSPACE);
-            else if (!strcmp(v->valuestring, "tab"))
-                push_key(LV_KEY_NEXT);
-            else if (!strcmp(v->valuestring, "esc"))
-                push_key(LV_KEY_ESC);
-        }
+        uint32_t k = parse_keycode(v);
+        if (k)
+            push_key(k);
         flush_keys();
+    } else if ((v = cJSON_GetObjectItem(j, "key_down"))) {
+        uint32_t k = parse_keycode(v);
+        if (k) {
+            headless_held_code = k;
+            headless_key_held = 1;
+            advance(40);
+        }
+    } else if (cJSON_GetObjectItem(j, "key_up")) {
+        headless_key_held = 0;
+        advance(40);
     } else if ((v = cJSON_GetObjectItem(j, "wait"))) {
         advance((uint32_t)v->valueint);
     } else if ((v = cJSON_GetObjectItem(j, "shot"))) {
@@ -220,6 +244,10 @@ static void headless_key_read(lv_indev_t *indev, lv_indev_data_t *data)
         data->key = key_cur;
         data->state = LV_INDEV_STATE_PRESSED;
         key_pressed = 1;
+    } else if (headless_key_held) {
+        key_cur = headless_held_code;
+        data->key = headless_held_code;
+        data->state = LV_INDEV_STATE_PRESSED;
     } else {
         data->key = key_cur;
         data->state = LV_INDEV_STATE_RELEASED;
@@ -231,23 +259,24 @@ static void headless_key_read(lv_indev_t *indev, lv_indev_data_t *data)
  * panel's scan frame; the shipped kernel already reports in the scan frame. */
 static void touch_setup(lv_indev_t *indev, const struct input_absinfo *ax, const struct input_absinfo *ay)
 {
-    const char *t = getenv("PIANO_UI_TOUCH");
-    if (!t)
-        return;
     int x0 = ax->minimum, x1 = ax->maximum, y0 = ay->minimum, y1 = ay->maximum;
-    if (strstr(t, "swap")) {
-        lv_evdev_set_swap_axes(indev, true);
-        int a = x0, b = x1;
-        x0 = y0, x1 = y1, y0 = a, y1 = b;
+    const char *t = getenv("PIANO_UI_TOUCH");
+    if (t) {
+        if (strstr(t, "swap")) {
+            lv_evdev_set_swap_axes(indev, true);
+            int a = x0, b = x1;
+            x0 = y0, x1 = y1, y0 = a, y1 = b;
+        }
+        if (strstr(t, "flipx")) {
+            int a = x0;
+            x0 = x1, x1 = a;
+        }
+        if (strstr(t, "flipy")) {
+            int a = y0;
+            y0 = y1, y1 = a;
+        }
     }
-    if (strstr(t, "flipx")) {
-        int a = x0;
-        x0 = x1, x1 = a;
-    }
-    if (strstr(t, "flipy")) {
-        int a = y0;
-        y0 = y1, y1 = a;
-    }
+    /* piano-thp-live publishes ABS_MT_POSITION_X/Y without ABS_X/Y, so lv_evdev starts at 0..0. */
     lv_evdev_set_calibration(indev, x0, y0, x1, y1);
 }
 
@@ -292,6 +321,9 @@ typedef struct {
     uint32_t q[64];
     int q_head, q_tail;
     uint8_t pressed;
+    uint8_t enter_held;
+    uint8_t enter_seen;
+    uint8_t enter_release;
     uint32_t cur;
 } kbd_dev_t;
 
@@ -306,8 +338,10 @@ static uint32_t kbd_map_key(kbd_dev_t *d, uint16_t code)
     case KEY_DELETE: return LV_KEY_DEL;
     case KEY_ENTER:
     case KEY_KPENTER: return LV_KEY_ENTER;
-    case KEY_TAB: return LV_KEY_NEXT;
+    case KEY_TAB: return shift ? LV_KEY_PREV : LV_KEY_NEXT;
     case KEY_ESC: return LV_KEY_ESC;
+    case KEY_UP: return LV_KEY_PREV;
+    case KEY_DOWN: return LV_KEY_NEXT;
     case KEY_LEFT: return LV_KEY_LEFT;
     case KEY_RIGHT: return LV_KEY_RIGHT;
     case KEY_HOME: return LV_KEY_HOME;
@@ -377,7 +411,7 @@ static void kbd_drop(kbd_dev_t *d)
         d->fd = -1;
     }
     d->ino = 0;
-    d->shift = d->caps = d->pressed = 0;
+    d->shift = d->caps = d->pressed = d->enter_held = d->enter_seen = d->enter_release = 0;
     d->q_head = d->q_tail = 0;
 }
 
@@ -405,6 +439,26 @@ static void kbd_read(lv_indev_t *indev, lv_indev_data_t *data)
             d->caps ^= 1;
             continue;
         }
+        if (ev.code == KEY_ENTER || ev.code == KEY_KPENTER) {
+            if (ev.value == 1) {
+                d->enter_held = 1;
+                d->enter_seen = 0;
+                d->enter_release = 0;
+            } else if (ev.value == 0) {
+                if (d->enter_seen) {
+                    d->enter_release = 1;
+                } else {
+                    int next = (d->q_tail + 1) % cap;
+                    if (next != d->q_head) {
+                        d->q[d->q_tail] = LV_KEY_ENTER;
+                        d->q_tail = next;
+                    }
+                }
+                d->enter_held = 0;
+                d->enter_seen = 0;
+            }
+            continue;
+        }
         if (ev.value == 1 || ev.value == 2) {
             uint32_t k = kbd_map_key(d, ev.code);
             int next = (d->q_tail + 1) % cap;
@@ -414,7 +468,13 @@ static void kbd_read(lv_indev_t *indev, lv_indev_data_t *data)
             }
         }
     }
-    if (d->pressed) {
+    if (d->enter_release) {
+        d->cur = LV_KEY_ENTER;
+        data->key = LV_KEY_ENTER;
+        data->state = LV_INDEV_STATE_RELEASED;
+        d->enter_release = 0;
+        d->pressed = 0;
+    } else if (d->pressed) {
         data->key = d->cur;
         data->state = LV_INDEV_STATE_RELEASED;
         d->pressed = 0;
@@ -424,11 +484,16 @@ static void kbd_read(lv_indev_t *indev, lv_indev_data_t *data)
         data->key = d->cur;
         data->state = LV_INDEV_STATE_PRESSED;
         d->pressed = 1;
+    } else if (d->enter_held) {
+        d->enter_seen = 1;
+        d->cur = LV_KEY_ENTER;
+        data->key = LV_KEY_ENTER;
+        data->state = LV_INDEV_STATE_PRESSED;
     } else {
         data->key = d->cur;
         data->state = LV_INDEV_STATE_RELEASED;
     }
-    if (d->pressed || d->q_head != d->q_tail)
+    if (d->enter_release || d->pressed || d->q_head != d->q_tail)
         data->continue_reading = true;
 }
 

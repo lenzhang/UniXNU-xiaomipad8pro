@@ -79,11 +79,24 @@ stage-firmware >/run/piano/firmware.log 2>&1 || cat /run/piano/firmware.log
 # The Wi-Fi board file of a tablet sold outside China, chosen before the driver loads.
 piano-wlan-region /run/piano/abl-cmdline
 while read -r module; do insmod "$module"; done </etc/piano-modules
-# Charging policy from xiaomipad-8pro-mainline piano-charging.service (MIT): enable PD/PPS/MiPPS/charge-pump charging.
-for p in hv_charge charge_current full_charge mipps_auth cp_charge charge_policy; do
+# Use steady 9 V PD buck charging during maintenance: charge-pump probing (SC8541) and MiPPS auth suspend
+# buck input current to 0 mA and cycle back to 5 V when a non-Xiaomi adapter or low battery refuses CP start.
+for p in mipps_auth cp_charge; do
+    [ -w "/sys/module/xiaomi_mca/parameters/$p" ] && echo 0 >"/sys/module/xiaomi_mca/parameters/$p" || :
+done
+for p in hv_charge charge_current full_charge charge_policy; do
     [ -w "/sys/module/xiaomi_mca/parameters/$p" ] && echo 1 >"/sys/module/xiaomi_mca/parameters/$p" || :
 done
 [ -w /sys/module/pmic_glink_altmode/parameters/pan_ack ] && echo 1 >/sys/module/pmic_glink_altmode/parameters/pan_ack || :
+(
+    i=0
+    until { [ -c /dev/nanosic_auth ] && [ -c /dev/tee0 ]; } || [ "$i" -ge 30 ]; do
+        i=$((i+1)); sleep 1
+    done
+    if [ -c /dev/nanosic_auth ] && [ -c /dev/tee0 ] && [ -f /usr/lib/piano-keyboard-auth/devauth.mbn ]; then
+        while :; do piano-keyboard-auth </dev/null >>/run/piano/keyboard-auth.log 2>&1; sleep 2; done
+    fi
+) &
 i=0
 until [ -e /sys/class/udc/* ]; do
     i=$((i+1)); [ "$i" -lt 60 ] || break

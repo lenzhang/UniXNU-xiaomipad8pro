@@ -56,12 +56,14 @@ ADDRESSES = (0x8000, 0x1000000, 0x100, 0x1f00000)
 STORAGE = ('dm-mod', 'erofs')   # Android's partitions, which hold the firmware the others load
 MODULES = ('hfsplus', 'exfat', 'nvmem_qcom-spmi-sdam', 'nvmem-reboot-mode', 'rtc-pm8xxx', 'socinfo', 'qcom_glink_smem',
            'qcom-spmi-adc5-gen3', 'fsa4480', 'qcom-cpucp-mbox', 'qrtr-smd', 'qcom_pd_mapper', 'pmic_glink', 'qcom_battmgr', 'ucsi_glink', 'pmic_glink_altmode', 'qcom_q6v5_pas', 'xiaomi_mca',
+           'qcomtee', 'hid-nanosic-wn8030',
            'phy-qcom-qmp-pcie', 'pci-pwrctrl-pwrseq', 'qrtr-mhi', 'ccm', 'gcm', 'ath12k_wifi7')
 # The firmware those drivers and the touch controller's load, under usr/lib/firmware of the firmware package. It is the vendor's, and the
 # tablet's own Android has it: stage-firmware copies it from there. Only --vendor-firmware puts it in, for an image that is not published.
-FIRMWARE = ('ath12k/WCN7860', 'piano-region-gl', 'novatek/piano', 'qcom/sm8750/piano/adsp*')
+FIRMWARE = ('ath12k/WCN7860', 'piano-region-gl', 'novatek/piano', 'nanosic/piano', 'qcom/sm8750/piano/adsp*')
 # The Linux port's own programs for this tablet, from its device support package.
-SUPPORT = {'usr/libexec/piano/piano-thp-live': 'bin/piano-thp-live', 'usr/libexec/piano/piano-wlan-region': 'bin/piano-wlan-region'}
+SUPPORT = {'usr/libexec/piano/piano-thp-live': 'bin/piano-thp-live', 'usr/libexec/piano/piano-wlan-region': 'bin/piano-wlan-region',
+           'usr/libexec/piano-keyboard-auth': 'bin/piano-keyboard-auth'}
 # Python stdlib parts an installer never imports.
 STDLIB_DROP = ('test', 'idlelib', 'tkinter', 'turtledemo', 'ensurepip', 'lib2to3', 'pydoc_data', 'unittest',
                'config-3.12-aarch64-linux-gnu', 'venv', 'distutils')
@@ -103,6 +105,7 @@ PROBES = {
     'piano-installer-ui': (['--help'], 'usage: piano-installer-ui'),
     'openssl': (['version'], 'OpenSSL 3.'), 'bash': (['--version'], 'GNU bash'), 'dmsetup': (['--help'], 'Usage'), 'mkfs.hfsplus': ([], 'usage'),
     'fsck.hfsplus': ([], 'usage'), 'piano-thp-live': ([], 'Usage'),
+    'piano-keyboard-auth': None,   # opens /dev/nanosic_auth and /dev/tee0 immediately
     'reboot-bootloader': None,   # it only restarts the machine it runs on
 }
 # What the backend loads before its first write, as Python on the tablet starts it: the server, the installation, the assembly with

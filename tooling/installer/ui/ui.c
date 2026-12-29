@@ -354,6 +354,26 @@ static lv_obj_t *text(lv_obj_t *p, const char *s, int f, uint32_t color, int wid
     return l;
 }
 
+static lv_group_t *input_group;
+
+static void focus_style(lv_obj_t *o)
+{
+    static const lv_state_t STATES[] = { LV_STATE_FOCUSED, LV_STATE_FOCUS_KEY };
+    for (size_t i = 0; i < sizeof STATES / sizeof STATES[0]; i++) {
+        lv_obj_set_style_outline_color(o, lv_color_hex(C_BDR_SEL), STATES[i]);
+        lv_obj_set_style_outline_width(o, PX(3), STATES[i]);
+        lv_obj_set_style_outline_pad(o, PX(4), STATES[i]);
+        lv_obj_set_style_outline_opa(o, LV_OPA_COVER, STATES[i]);
+    }
+}
+
+static void focusable(lv_obj_t *o)
+{
+    focus_style(o);
+    if (input_group)
+        lv_group_add_obj(input_group, o);
+}
+
 static lv_obj_t *button(lv_obj_t *p, int w, int h, const char *s, int primary, lv_event_cb_t cb, void *ud)
 {
     lv_obj_t *b = box(p, 0, 0, w, h, primary ? C_FG : C_IDLE, primary ? -1 : C_BDR, 2, 24);
@@ -361,8 +381,10 @@ static lv_obj_t *button(lv_obj_t *p, int w, int h, const char *s, int primary, l
     lv_obj_set_style_bg_color(b, lv_color_hex(primary ? C_PRESSED : C_SEL), LV_STATE_PRESSED);
     lv_obj_t *l = text(b, s, F52, primary ? C_BG : C_FG, 0);
     lv_obj_center(l);
-    if (cb)
+    if (cb) {
         lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
+        focusable(b);
+    }
     return b;
 }
 
@@ -373,8 +395,10 @@ static lv_obj_t *amber_button(lv_obj_t *p, int w, int h, const char *s, lv_event
     lv_obj_set_style_bg_color(b, lv_color_hex(0x3B2A1A), LV_STATE_PRESSED);
     lv_obj_t *l = text(b, s, F52, C_AMBER, 0);
     lv_obj_center(l);
-    if (cb)
+    if (cb) {
         lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
+        focusable(b);
+    }
     return b;
 }
 
@@ -467,13 +491,13 @@ static size_t size_ta_prev_len;
 #define FIELD_MAX 128
 static char sel_ssid[128], tried_ssid[128], psk[FIELD_MAX], proxy[FIELD_MAX];
 static int psk_shown, kb_mode, typing_proxy;
-static lv_group_t *input_group;
 static lv_obj_t *ta, *proxy_ta, *kb, *focused_field, *size_ta;
 static lv_obj_t *username, *password, *repeat_password;
 static int countdown;
 static lv_timer_t *done_timer;
 static uint32_t hold_start;
 static int hold_fired;
+static lv_indev_t *hold_indev;
 static lv_obj_t *hold_fill, *hold_label;
 
 static void redraw(void);
@@ -646,6 +670,7 @@ static void build_welcome(const cJSON *m)
             lv_obj_set_style_bg_color(card, lv_color_hex(C_SEL), LV_STATE_PRESSED);
             lv_obj_set_style_border_color(card, lv_color_hex(C_BDR_SEL), LV_STATE_PRESSED);
             lv_obj_add_event_cb(card, on_mode, LV_EVENT_CLICKED, it->valuestring);
+            focusable(card);
             snprintf(a, sizeof a, name_of(MODE_NAMES, it->valuestring), version);
             lv_obj_t *l = text(card, a, F64, C_FG, 0);
             lv_obj_set_pos(l, 56, 22);
@@ -1111,7 +1136,7 @@ static void build_sizes(void)
                 lv_group_add_obj(input_group, size_ta);
             lv_obj_add_state(size_ta, LV_STATE_FOCUSED);
         } else if (i < shares - 1 && input_group) {
-            lv_group_add_obj(input_group, card);
+            focusable(card);
             lv_obj_add_event_cb(card, on_size_card_focused, LV_EVENT_FOCUSED, (void *)(intptr_t)i);
         }
     }
@@ -1195,6 +1220,7 @@ static void build_layouts(const cJSON *m)
             if (allowed) {
                 lv_obj_set_clickable(card, true);
                 lv_obj_add_event_cb(card, on_layout_toggle, LV_EVENT_CLICKED, (void *)cards[i].id);
+                focusable(card);
             }
             lv_obj_t *mark = box(card, 44, 48, 56, 56, on ? (int32_t)part_color(cards[i].id) : C_WELL,
                                  on ? -1 : C_BDR, 2, 28);
@@ -1245,6 +1271,7 @@ static void build_layouts(const cJSON *m)
         lv_obj_set_style_pad_hor(chip, 52, 0);
         lv_obj_set_clickable(chip, true);
         lv_obj_add_event_cb(chip, on_region, LV_EVENT_CLICKED, r->valuestring);
+        focusable(chip);
         lv_obj_center(text(chip, name_of(REGION_NAMES, r->valuestring), F44, sel ? C_FG : C_MUTED, 0));
     }
 
@@ -1525,6 +1552,7 @@ static void build_wifi(const cJSON *m)
         lv_obj_set_style_bg_color(row, lv_color_hex(C_SEL), LV_STATE_PRESSED);
         lv_obj_set_style_bg_opa(row, LV_OPA_COVER, LV_STATE_PRESSED);
         lv_obj_add_event_cb(row, on_ssid, LV_EVENT_CLICKED, (void *)ssid);
+        focusable(row);
         signal_bars(row, (int)jnum(n, "signal", 0));
         l = text(row, ssid, F52, C_FG, 0);
         lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
@@ -1568,8 +1596,11 @@ static void build_wifi(const cJSON *m)
 
     lv_obj_t *go = button(root, rw, 150, T(S_CONNECT), 1, on_connect, NULL);
     lv_obj_set_pos(go, rx, go_y);
-    if (!sel_ssid[0] || connecting)
+    if (!sel_ssid[0] || connecting) {
         lv_obj_set_style_bg_opa(go, LV_OPA_40, 0);
+        if (input_group)
+            lv_group_remove_obj(go);
+    }
     if (connecting)
         snprintf(a, sizeof a, T(S_CONNECTING), connecting);
     else if (error && !strcmp(sel_ssid, tried_ssid))
@@ -1583,6 +1614,10 @@ static void build_wifi(const cJSON *m)
 
     if (!is_open || typing_proxy)
         keyboard();
+    if (input_group && focused_field && lv_obj_get_group(focused_field) == input_group)
+        lv_group_focus_obj(focused_field);
+    else if (input_group && is_open && sel_ssid[0] && !connecting)
+        lv_group_focus_obj(go);
 }
 
 static lv_obj_t *keys(const char *const *map, const lv_buttonmatrix_ctrl_t *ctrl, int x, int y, int w, int h, lv_event_cb_t cb)
@@ -1659,11 +1694,25 @@ static void build_account(const cJSON *m)
 
 /* ---- confirm ---- */
 
+static int indev_alive(lv_indev_t *target)
+{
+    for (lv_indev_t *in = lv_indev_get_next(NULL); in; in = lv_indev_get_next(in))
+        if (in == target)
+            return 1;
+    return 0;
+}
+
 static void hold_tick(lv_timer_t *t)
 {
     (void)t;
     if (!hold_fill || hold_fired || !hold_start)
         return;
+    if (!hold_indev || !indev_alive(hold_indev)) {
+        hold_start = 0;
+        hold_indev = NULL;
+        lv_obj_set_width(hold_fill, 0);
+        return;
+    }
     uint32_t e = lv_tick_elaps(hold_start);
     int32_t full = UNITS(lv_obj_get_width(lv_obj_get_parent(hold_fill)));
     lv_obj_set_width(hold_fill, (int32_t)((int64_t)full * (e > 2000 ? 2000 : e) / 2000));
@@ -1680,11 +1729,13 @@ static void on_hold(lv_event_t *e)
     if (hold_fired)
         return;
     if (c == LV_EVENT_PRESSED) {
+        hold_indev = lv_indev_active();
         hold_start = lv_tick_get();
         if (!hold_start)
             hold_start = 1;
     } else {
         hold_start = 0;
+        hold_indev = NULL;
         lv_obj_set_width(hold_fill, 0);
     }
 }
@@ -1778,6 +1829,9 @@ static void build_confirm(const cJSON *m)
     lv_obj_add_event_cb(hold, on_hold, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(hold, on_hold, LV_EVENT_RELEASED, NULL);
     lv_obj_add_event_cb(hold, on_hold, LV_EVENT_PRESS_LOST, NULL);
+    focusable(hold);
+    if (input_group)
+        lv_group_focus_obj(hold);
 }
 
 /* ---- progress ---- */
@@ -1801,7 +1855,12 @@ static const char *progress_text(const cJSON *m, const char *key)
 static void on_change_network(lv_event_t *e)
 {
     (void)e;
+    if (!pg_network || !lv_obj_has_flag(pg_network, LV_OBJ_FLAG_CLICKABLE) ||
+        lv_obj_has_flag(pg_network, LV_OBJ_FLAG_HIDDEN))
+        return;
     lv_obj_set_clickable(pg_network, false);
+    if (input_group)
+        lv_group_remove_obj(pg_network);
     lv_label_set_text(lv_obj_get_child(pg_network, 0), T(S_STOPPING_DOWNLOAD));
     send_action("change_network", NULL, NULL, NULL, NULL);
 }
@@ -1825,6 +1884,7 @@ static void step_icon(lv_obj_t *row, const char *state)
 
 static void fill_steps(const cJSON *m)
 {
+    int show_net = 0;
     lv_obj_clean(pg_steps);
     lv_obj_set_hidden(pg_network, true);
     const cJSON *s;
@@ -1832,7 +1892,7 @@ static void fill_steps(const cJSON *m)
         const char *state = jstr(s, "state") ? jstr(s, "state") : "pending";
         lv_obj_t *row = box(pg_steps, 0, 0, 1132, 156, -1, -1, 0, 0);
         if (!strcmp(state, "active") && jstr(s, "id") && !strcmp(jstr(s, "id"), "download"))
-            lv_obj_set_hidden(pg_network, false);
+            show_net = 1;
         step_icon(row, state);
         int pending = strcmp(state, "done") && strcmp(state, "active");
         lv_obj_t *l = text(row, name_of(STEP_NAMES, jstr(s, "id")), F52, pending ? C_MUTED : C_FG, 0);
@@ -1852,6 +1912,13 @@ static void fill_steps(const cJSON *m)
         } else {
             lv_obj_align(l, LV_ALIGN_LEFT_MID, 120, 0);
         }
+    }
+    lv_obj_set_hidden(pg_network, !show_net);
+    if (input_group) {
+        if (show_net && lv_obj_has_flag(pg_network, LV_OBJ_FLAG_CLICKABLE))
+            lv_group_add_obj(input_group, pg_network);
+        else
+            lv_group_remove_obj(pg_network);
     }
 }
 
@@ -2042,6 +2109,13 @@ static void draw(const cJSON *m, int entering)
         return;
     }
     drawing = 1;
+    hold_start = 0;
+    hold_indev = NULL;
+    if (entering) {
+        for (lv_indev_t *in = lv_indev_get_next(NULL); in; in = lv_indev_get_next(in))
+            if (lv_indev_get_state(in) == LV_INDEV_STATE_PRESSED)
+                lv_indev_wait_release(in);
+    }
     if (input_group)
         lv_group_remove_all_objs(input_group);
     lv_obj_clean(root);

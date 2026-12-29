@@ -150,6 +150,16 @@ class Android(unittest.TestCase):
                 if name not in (*tool.OPTIONAL, 'aux_ucode20.elf'):
                     self.put(f'{place}/{name}', name.encode())
         self.put('modem_a/image/cdsp.mdt', b'other')
+        import struct
+        mdt = bytearray(64 + 56 * 2)
+        mdt[:6] = b'\x7fELF\x02\x01'
+        struct.pack_into('<Q', mdt, 32, 64)
+        struct.pack_into('<HH', mdt, 54, 56, 2)
+        struct.pack_into('<II6Q', mdt, 64, 0, 0, 0, 0, 0, 0x100, 0x100, 0x1000)
+        struct.pack_into('<II6Q', mdt, 64 + 56, 1, 0, 0x1000, 0, 0, 4, 4, 0x1000)
+        self.put('modem_a/image/devauth.mdt', bytes(mdt))
+        self.put('modem_a/image/devauth.b00', bytes(mdt))
+        self.put('modem_a/image/devauth.b01', b'auth')
         kept = self.shell.path(tool.PLACE) / tool.WIFI / 'board.bin'
         kept.parent.mkdir(parents=True)
         kept.write_bytes(b'built in')
@@ -159,8 +169,11 @@ class Android(unittest.TestCase):
         found = {path.relative_to(place).as_posix(): path.read_bytes() for path in place.rglob('*') if path.is_file()}
         self.assertEqual(found.pop(tool.WIFI + '/board.bin'), b'built in')
         self.assertEqual(found.pop(tool.WIFI + '/amss.bin'), b'amss20.bin')
+        self.assertEqual(found.pop('nanosic/piano/MCU_Upgrade.bin'), b'MCU_Upgrade.bin')
         self.assertEqual({name.rsplit('/', 1)[1] for name in found if name.startswith('qcom/')}, {'adsp.mdt', 'adsp.b01', 'adsp_dtb.mbn'})
         self.assertEqual(len([name for name in found if name.startswith('novatek/')]), 2)
+        mbn = self.shell.path(tool.DEVAUTH_TARGET).read_bytes()
+        self.assertEqual(mbn[0x1000:0x1004], b'auth')
 
     def test_an_android_without_the_partition_says_so(self):
         with stock_firmware.stock(self.shell) as reader, self.assertRaisesRegex(ValueError, 'odm_b is not on this tablet'):

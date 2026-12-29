@@ -210,6 +210,37 @@ def main():
     proxy_got = [json.loads(line) for line in proxy_check.stdout.splitlines()]
     if proxy_check.returncode or proxy_got != [{'action': 'wifi_connect', 'ssid': '咖啡馆 Wi‑Fi', 'psk': '', 'proxy': '127.0.0.1:7890'}]:
         sys.exit(f'open Wi-Fi proxy keyboard check failed: exit {proxy_check.returncode}\n{proxy_check.stderr}\n{proxy_got}')
+    # Full keyboard-only navigation across welcome, layouts, account, wifi, confirm (2 s Enter hold), done and error.
+    kbd_feed = [
+        first['welcome'], {'keycode': 'enter'},
+        welcome_installed, {'keycode': 'down'}, {'keycode': 'enter'},
+        first['layouts'], {'keycode': 'enter'}, {'keycode': 'up'}, {'keycode': 'enter'},
+        first['confirm'], {'key_down': 'enter'}, {'wait': 2200},
+        progress, {'key_up': 'enter'},
+        {'screen': 'confirm', 'mode': 'update', 'erase': [], 'keep': ['macos_data'], 'minutes': 5},
+        {'keycode': 'up'}, {'keycode': 'enter'},
+        {'screen': 'done', 'reboot_in': 0}, {'keycode': 'enter'},
+        errors[0], {'keycode': 'enter'},
+        errors[0], {'keycode': 'down'}, {'keycode': 'enter'},
+        dict(wifi, error=None), {'keycode': 'tab'}, {'keycode': 'tab'}, {'keycode': 'tab'}, {'keycode': 'tab'},
+        {'keycode': 'enter'}, {'key': 'secret\n'},
+    ]
+    kbd_run = subprocess.run(command, input='\n'.join(json.dumps(x, ensure_ascii=False) for x in kbd_feed) + '\n',
+                             text=True, capture_output=True)
+    kbd_got = [json.loads(line) for line in kbd_run.stdout.splitlines()]
+    kbd_want = [
+        {'action': 'mode', 'value': 'install'},
+        {'action': 'mode', 'value': 'reinstall-macos'},
+        {'action': 'layout', 'id': 'macos', 'region': 'zh_CN', 'sizes': {'shared': 4}},
+        {'action': 'confirm'},
+        {'action': 'back'},
+        {'action': 'reboot'},
+        {'action': 'back'},
+        {'action': 'poweroff'},
+        {'action': 'wifi_connect', 'ssid': 'Home-5G', 'psk': 'secret', 'proxy': ''},
+    ]
+    if kbd_run.returncode or kbd_got != kbd_want:
+        sys.exit(f'keyboard walkthrough failed: exit {kbd_run.returncode}\n{kbd_run.stderr}\ngot  {kbd_got}\nwant {kbd_want}')
     for label in ('重试', '关机', '重启'):   # nothing there may end what the computer does
         check = subprocess.run(command, input=f'{json.dumps(host_busy)}\n{json.dumps({"tap": label})}\n', text=True,
                                capture_output=True)
