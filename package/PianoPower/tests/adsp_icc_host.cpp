@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "../AdspIcc.h"
+#include "../AdspHealth.h"
+#include "../AdspTrace.h"
+#include "../PianoMca.h"
+#include "../QcomGlink.h"
+#include <chrono>
+#include <mutex>
+#include <semaphore>
+#include <thread>
 #include "../PianoAdsp.h"
 #include "../QcomMdt.h"
 #include "../QcomRpmh.h"
@@ -134,6 +142,19 @@ constexpr uint32_t cxAddr = 0x30000, mxAddr = 0x30010;
 uint32_t busyRail, releases[2], elapsed;
 int installResult[2];
 bool held[2];
+
+// The GPU owns DRV-2 for 500 ms beginning at the one-second retry deadline.
+// Synchronize on contention so the test cannot pass by running the retry late.
+using Clock = std::chrono::steady_clock;
+struct Foldback {
+    std::mutex drv2;
+    std::binary_semaphore locked{0}, contended{0};
+    std::thread gpu;
+    Clock::time_point folded, sent;
+    bool waited = false;
+};
+Foldback *fold;
+
 int piano_rpmh_proxy_arc(uint32_t addr, uint32_t level)
 {
     assert(addr == cxAddr || addr == mxAddr);
@@ -146,6 +167,12 @@ int piano_rpmh_proxy_arc(uint32_t addr, uint32_t level)
     ++releases[i];
     assert(held[i] && releases[i] <= 2);
     if (addr == busyRail && !elapsed) return KERN_RESOURCE_SHORTAGE;
+    if (fold && addr == busyRail) {
+        assert(elapsed == 1000 && !fold->drv2.try_lock());
+        fold->contended.release();
+        std::lock_guard guard(fold->drv2);
+        fold->waited = true;
+    }
     held[i] = false;
     return 0;
 }
@@ -153,23 +180,38 @@ int piano_rpmh_proxy_arc(uint32_t addr, uint32_t level)
 void IOSleep(unsigned ms) { elapsed += ms; assert(elapsed <= 5000); }
 uint64_t nowMs() { return elapsed; }
 void startSoccp(bool);
-uint32_t gSliceMs, gClientCount;
-constexpr uint32_t kSteadySliceMs = 20, kEvSend = 1;
+uint32_t gSliceMs;
+constexpr uint32_t kSteadySliceMs = 20, kItemGlinkRx = 480;
 namespace pianodark { constexpr unsigned kSlotAdsp = 0; }
 void adspDarkChanged() {}
 struct { void start(unsigned, void (*)(), void *) {} } gDarkAdsp;
-bool gGlinkStarted;
-struct { bool retry_pending; } gGlink;
-struct { unsigned count; } gClients[1];
-uint32_t piano_power_offer_poll() { return 0; }
-void service(uint32_t) {}
+
+using IOLock = std::mutex;
+IOLock clientMutex, offerMutex, *gOfferLock = &offerMutex;
+IOLock *clientLock() { return &clientMutex; }
+void IOLockLock(IOLock *lock) { lock->lock(); }
+void IOLockUnlock(IOLock *lock) { lock->unlock(); }
+using event_t = void *;
+void thread_wakeup(event_t) {}
+uint32_t gPending, gWatching;
+PianoMcaOfferWatch gOffer;
+PianoAdspChannel *gOfferChannel;
+struct { uint64_t offerAt, zeroAt; } gTimes;
+bool gGlinkStarted, gTraceEnabled;
+QcomGlink gGlink;
+AdspLinkTrack gLinkTrack;
+char gText[96];
+struct ObserveWrite { ~ObserveWrite() {} };
+void serviceSmp2p() {}
+void watchSoccp() {}
+void applyClients() {}
+void linkChanged() {}
+void note(const char *, const char *) {}
+void piano_qrtr_poll() {}
+void replySent(PianoAdspChannel *, const uint8_t *, uint32_t) {}
+volatile uint8_t *item(uint32_t, uint32_t *) { return nullptr; }
 struct SteadyWait {};
-uint32_t waitEvents(uint32_t ms)
-{
-    if (ms > 5000) throw SteadyWait{};
-    IOSleep(ms);
-    return 0;
-}
+uint32_t waitEvents(uint32_t ms);
 void IODelay(unsigned) {}
 uint64_t nowUs(void *) { return 0; }
 void probeCarveout(const char *, uint64_t) {}
@@ -237,25 +279,105 @@ void startSoccp(bool)
     (void)soccpProxy(false);
 }
 
+uint32_t waitEvents(uint32_t ms)
+{
+    if (gPending) return __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
+    if (fold && !elapsed) {
+        assert(ms >= 1000);
+        IOSleep(1000);
+        fold->gpu = std::thread([] {
+            std::lock_guard guard(fold->drv2);
+            fold->locked.release();
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        });
+        fold->locked.acquire();
+        // A 9 V / 3 A request no longer fits the source's 2.95 A APDO.
+        piano_mca_watch_set(&gOffer, (9000u / 20) << 16 | 3000u / 50);
+        uint8_t request[PIANO_MCA_REQUEST_BYTES], reply[PIANO_MCA_RESPONSE_BYTES]{};
+        assert(piano_mca_watch_next(&gOffer, elapsed, request) == sizeof request);
+        assert(atr32(request + 12) == PIANO_MCA_PDOS);
+        std::memcpy(reply, request, 16);
+        std::memcpy(reply + 20, request + 16, 4);
+        put(reply + 24, 5000, 4);
+        put(reply + 28, 11000, 4);
+        put(reply + 32, 2950, 4);
+        fold->folded = Clock::now();
+        assert(piano_mca_watch_receive(&gOffer, reply, sizeof reply) && gOffer.folded);
+        gWatching = 1;
+        return kEvGlink;
+    }
+    if (ms > 5000 || fold) throw SteadyWait{};
+    IOSleep(ms);
+    return 0;
+}
+
+void setupRails(Fixture &state)
+{
+    // Two ARC resources, each with levels 0 and 1.
+    auto *db = state.db->snapshot;
+    put(db + 8, Sm8750CmdDbSlaveArc, 2);
+    put(db + 12, 48, 2);
+    put(db + 14, 2, 2);
+    for (unsigned i = 0; i < 2; ++i) {
+        auto *entry = db + Sm8750CmdDbDataOffset + i * 24;
+        std::memcpy(entry, i ? "mx.lvl" : "cx.lvl", 7);
+        put(entry + 16, i ? mxAddr : cxAddr, 4);
+        put(entry + 20, 4, 2);
+        put(entry + 22, 4 * i, 2);
+        put(db + Sm8750CmdDbDataOffset + 48 + 4 * i, 0x10000, 4);
+    }
+}
+
+void testFoldback()
+{
+    Fixture state;
+    host = &state;
+    setupRails(state);
+    PianoMca mcaState;
+    piano_mca_init(&mcaState, 1, 1);
+    Foldback run;
+    fold = &run;
+    busyRail = cxAddr;
+    elapsed = releases[0] = releases[1] = 0;
+    installResult[0] = installResult[1] = 0;
+    static Message queue[kQueue];
+    uint8_t fifo[1024]{};
+    uint32_t head = 0, tail = 0, rxHead = 0, rxTail = 0;
+    qcom_glink_init(&gGlink, {&head, &tail, fifo, sizeof fifo}, {&rxHead, &rxTail, nullptr, 0}, [](void *) {
+        fold->sent = Clock::now();
+    }, nullptr);
+    gGlinkStarted = gGlink.version_sent = gGlink.version_agreed = true;
+    auto &remote = gGlink.channel[0];
+    remote.up = remote.lcid = 1;
+    remote.remote[0] = {7, PIANO_MCA_REQUEST_BYTES, 1, 0};
+    gClientLock = clientLock();
+    gClientCount = 1;
+    gOfferChannel = &gClients[0];
+    gOfferChannel->glink = &remote;
+    gOfferChannel->queue = queue;
+    try { runSoccpThread(true); } catch (SteadyWait &) {}
+    run.gpu.join();
+    assert(run.waited && releases[0] == 2 && releases[1] == 1 && !held[0] && !held[1]);
+    assert(head == ((16 + PIANO_MCA_REQUEST_BYTES + 7) & ~7u) && !gOfferChannel->count);
+    assert(atr16(fifo) == QCOM_GLINK_TX_DATA && atr16(fifo + 2) == 1 && atr32(fifo + 4) == 7);
+    assert(atr32(fifo + 8) == PIANO_MCA_REQUEST_BYTES && !atr32(fifo + 12));
+    const uint8_t *mca = fifo + 16;
+    assert(atr32(mca) == PIANO_MCA_OWNER && atr32(mca + 8) == PIANO_MCA_OP_WRITE);
+    assert(atr32(mca + 12) == PIANO_MCA_ICL && atr32(mca + 16) == gOffer.pending && !atr32(mca + 20));
+    const auto latency = run.sent - run.folded;
+    std::fprintf(stderr, "Foldback to GLINK TX_DATA (0 mA), DRV-2 held 500 ms: %.3f ms\n",
+                 std::chrono::duration<double, std::milli>(latency).count());
+    assert(run.sent >= run.folded && latency < std::chrono::milliseconds(200));
+    fold = nullptr;
+}
+
 void testSoccpRelease()
 {
     for (bool dsp : {false, true}) {
         for (uint32_t addr : {cxAddr, mxAddr, 0u}) {
             Fixture state;
             host = &state;
-            // Two ARC resources, each with levels 0 and 1.
-            auto *db = state.db->snapshot;
-            put(db + 8, Sm8750CmdDbSlaveArc, 2);
-            put(db + 12, 48, 2);
-            put(db + 14, 2, 2);
-            for (unsigned i = 0; i < 2; ++i) {
-                auto *entry = db + Sm8750CmdDbDataOffset + i * 24;
-                std::memcpy(entry, i ? "mx.lvl" : "cx.lvl", 7);
-                put(entry + 16, i ? mxAddr : cxAddr, 4);
-                put(entry + 20, 4, 2);
-                put(entry + 22, 4 * i, 2);
-                put(db + Sm8750CmdDbDataOffset + 48 + 4 * i, 0x10000, 4);
-            }
+            setupRails(state);
             busyRail = addr;
             installResult[0] = addr ? 0 : KERN_RESOURCE_SHORTAGE;
             installResult[1] = addr ? 0 : KERN_OPERATION_TIMED_OUT;
@@ -345,6 +467,7 @@ void testPas(const char *test, int bootArg, int stop, bool dtb, int voteError, b
 int main()
 {
     testSoccpRelease();
+    testFoldback();
     testVoteWords();
     testPas("default on", -1, 0, false, 0);
     testPas("explicit on", 1, 0, false, 0);

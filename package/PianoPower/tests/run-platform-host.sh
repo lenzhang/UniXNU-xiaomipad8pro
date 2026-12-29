@@ -42,7 +42,7 @@ run() {
 # Compile the kext's real image/reset path and console formatter against the
 # host fixture's firmware, MMIO, boot-argument and SMC adapters.
 python3 "$P/tests/adsp_pas_source.py" "$P/PianoAdsp.cpp" > "$T/AdspPasSource.inc"
-run adsp_icc_host.cpp QcomMdt QcomRpmh Sm8750Rpmh Sm8750Scm
+run adsp_icc_host.cpp QcomMdt QcomRpmh Sm8750Rpmh Sm8750Scm QcomGlink PianoMca PianoFwSets
 run battery_host.cpp
 run contract_host.cpp
 run contract_init_host.cpp
