@@ -42,6 +42,10 @@ python3 tooling/metal/check-bundle-paths.py "$B" --checkout "$D"
 
 # The host desktop run of the built bundle: every variant without an error, and no missing selector but the GPU time ones.
 CA=$O/ca-desktop; rm -rf "$CA"
+if [ -n "${PIANO_LAYER_MESA_BUILD:-}" ]; then
+  # The layers' build directory is the one just built; the test takes the Mesa source beside this path and the mock driver in it.
+  rm -rf "$O/direct-a830/arm64e"; ln -s "$PIANO_LAYER_MESA_BUILD" "$O/direct-a830/arm64e"
+fi
 bash tooling/metal/c179/direct/test-ca-desktop-host.sh "$B" "$O/direct-a830/arm64e" "$CA" base surf noblur selectors > "$CA.log" 2>&1 || true
 TIME='(GPUStartTime|GPUEndTime|kernelStartTime|kernelEndTime)'
 for v in base surf noblur; do
