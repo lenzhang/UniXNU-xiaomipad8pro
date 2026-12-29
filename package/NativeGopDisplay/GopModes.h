@@ -4,6 +4,11 @@
 
 namespace gopmodes {
 
+// Backing pixels, in the order of the display override. Piano's eighth is
+// 400 x 267. Rounding to integral points first loses a row at odd eighths.
+constexpr unsigned kPanelEighths[] = {9, 8, 7, 6, 5};
+constexpr unsigned kPanelSizeCount = sizeof kPanelEighths / sizeof kPanelEighths[0];
+
 constexpr unsigned kColorID = 100, kTimingID = 1000;
 constexpr bool wantsPair(uint32_t option, unsigned abi, bool external, unsigned bootHz, bool builtin, bool direct)
 {

@@ -97,6 +97,17 @@ struct IOService {
   void registerService(unsigned) { ++rematches; }
 };
 class OSObject {};
+struct OSData : OSObject {
+  static OSData *withBytes(const void *bytes, size_t size) {
+    static OSData data;
+    static unsigned index;
+    constexpr unsigned widths[] = {3600, 3200, 2800, 2400, 2000};
+    const auto *pair = static_cast<const uint32_t *>(bytes);
+    const uint32_t w = __builtin_bswap32(pair[0]), h = __builtin_bswap32(pair[1]);
+    assert(size == 8 && w == widths[index++ % 5] && w * 2136 == h * 3200);
+    return &data;
+  }
+};
 struct OSNumber : OSObject {
   unsigned value;
   static OSNumber *withNumber(unsigned value, unsigned bits) {
@@ -131,12 +142,13 @@ struct OSArray : OSObject {
   unsigned count = 0;
   static OSArray *withCapacity(unsigned)
   {
-    static OSArray arrays[5];
+    static OSArray arrays[8];
     static unsigned next;
-    auto &array = arrays[next++ % 5];
+    auto &array = arrays[next++ % 8];
     array.count = 0;
     return &array;
   }
+  void release() {}
   unsigned sizes[4] = {};
   bool setObject(OSNumber *n) {
     assert(count < 4);
@@ -415,6 +427,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   void nightShiftCall(const char *) {}
   bool setProperty(const char *key, OSArray *array)
   {
+    if (!strcmp(key, "scale-resolutions")) assert(!fExternal && !fPhysical && array->getCount() == 5);
     if (!strcmp(key, "TimingElements"))
       timingCount = array->getCount();
     return true;

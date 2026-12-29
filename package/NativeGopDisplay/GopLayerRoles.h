@@ -43,6 +43,12 @@ inline SlotKind slotKind(unsigned slot, uint32_t format, uint64_t width, uint64_
                          bool yuv, const Rect &destination)
 {
   const SlotKind kind = slotKind(slot, format, width, height, panelWidth, panelHeight);
+  // The internal desktop can be rendered larger or smaller than the panel.
+  // Keep cursor-sized BGRA surfaces in their role even with stale rectangles.
+  if (yuv && slot == 0 && coversPanel(destination, panelWidth, panelHeight) &&
+      (width > kPianoDpuCursorMaxDim || height > kPianoDpuCursorMaxDim) &&
+      (baseFormat(format) || format == kFormatBGRALossless))
+    return SlotKind::base;
   if (yuv && kind == SlotKind::other && (format == kFormat420v || format == kFormat420f) &&
       slot >= kFirstPassThroughSlot && !destination.empty())
     return SlotKind::video;

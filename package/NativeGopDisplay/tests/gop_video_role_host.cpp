@@ -50,6 +50,8 @@ static void testCapability()
   constexpr YuvCapability main{false, true, true};
   static_assert(yuvCapability(false) == main);
   static_assert(yuvCapability(true) == kOn);
+  CHECK(slotKind(0, kFormatBGRA, 3600, 2403, kW, kH, true, whole) == SlotKind::base);
+  CHECK(slotKind(0, kFormatBGRALossless, 2000, 1335, kW, kH, true, whole) == SlotKind::base);
   CHECK(slotKind(2, kFormat420v, 1920, 1080, kW, kH, true, {640, 528, 1920, 1080}) == SlotKind::video);
 }
 

@@ -1,0 +1,8 @@
+Origin: yzddmr6/onepluspad-2pro-macos
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Terms and original copyrights in full-cursor-1227/{LICENSE,NativeGopDisplay.LICENSE}.
+fbd7265a94c114f9c3bafbba8a6f2bcbe7cc2f2f boards/erhai/board.toml, tools/build-support/desktop.py,
+drivers/soc/display/dpu/board-header.py and display size tests -> GopModes.h,
+NativeGopDisplay.cpp, GopLayerRoles.h and tests. Generate the five big-endian
+backing sizes on the internal display. Keep Piano's existing larger buffer
+limits. The driver publishes the list directly on the framebuffer service.
