@@ -5,7 +5,16 @@
 Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are `MAJOR.MINOR.PATCH`. Each entry says where it was checked: **verified on the tablet** (unit and date), **host / out-of-process only**, or
 **pending tablet verification**. Full notes in `docs/release-notes/`.
 
-## [v1.1.0] — 2026-12-30
+## [v1.2.0] — 2026-12-30
+
+Official release folding in all `v1.1.0` compatibility fixes plus offline per-OS `.zip` bundles, single-flow hidden-`ESP` OTA, smart `Shared` reclamation, `DirectMetal v1.2.0`, 40 GiB GPU aperture, GPU compute hold, and built-in NPU/FastRPC userland (details: [docs/release-notes/v1.2.0.en.md](docs/release-notes/v1.2.0.en.md)):
+
+- **Per-OS offline `.zip` bundles & single-flow hidden-`ESP` OTA**: Ships `UniXNU-piano-1.2.0-{windows,macos,linux}.zip` containing the OS launcher, `installer.img`, all 4 prebuilt `.tar.zst` archives, pinned UEFI modules and `DirectMetal v1.2.0`, pushed over USB into tablet RAM in seconds with zero GitHub requests or proxy setup; `NativeUfs` exposes the 2 GiB `ESP` inside a virtual `EFI System Partition` GPT wrapper so `piano-update stage-system` and `Piano Monitor` pre-stage packages with `-o nobrowse`, update the resident ESP installer in place, arm a one-shot `auto-update.json` intent, complete the upgrade offline in a single reboot, and delete temporary archives automatically (verified on host and virtual rehearsal sandbox; final tablet pass running).
+- **Intent-aware `Shared` reclamation & special-layout preservation**: Fresh installs create no `Shared` partition by default and upgrades never create partitions; during updates, empty `<= 8 GB` `v1.0.0` `Shared` partitions default to non-destructive GPT merge into OS storage with online APFS container growth, while custom `> 8 GB` `Shared` volumes or volumes containing user files default to Kept untouched (verified on host and virtual sandbox).
+- **Zero-proxy release discovery & virtual release rehearsal harness**: Domestic mirror tag discovery fallback when `api.github.com` is unreachable, 5 s direct probe before mirror switch, `/etc/piano-installer.json` drift verification in `guard.py`, and 7-gate + 6-scenario virtual rehearsal via `tooling/release/rehearse-release.py` (verified on host).
+- **`DirectMetal v1.2.0`, 40 GiB GPU window, compute hold leases & built-in NPU / FastRPC**: `DirectMetal v1.2.0` (`CompactResidentTable` + `EARLY_Z`/LRZ for Weather heavy-cloud, VS/FS 32-bit storage-image atomics for Blender 4.2–5.3, Mesh/Object partial threadgroups & visible function tables); 40 GiB per-connection GPU VA aperture and 19,456 MiB 24 GB budget (verified on unit 2 with full `-ngl 99` Qwen4-35B-A3B offload); per-connection GPU compute hold selector 26 (`W-396`, 94/94 host tests, pending tablet verification); built-in `/usr/local/lib/libcdsprpc.{dylib,so}` and `piano-aned-helper` in base userland (`W-390`).
+
+## [v1.1.0] — 2026-12-30 (withdrawn, folded into v1.2.0)
 
 Retail compatibility, installer resilience, desktop UX, and power efficiency release:
 

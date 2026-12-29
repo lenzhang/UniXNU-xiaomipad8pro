@@ -5,7 +5,16 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号为 `主.次.修订`。
 每条注明验证状态：**已在平板验证**（设备与日期）、**仅主机/进程外**、**待平板验证**。完整说明见 `docs/release-notes/`。
 
-## [v1.1.0] — 2026-12-30
+## [v1.2.0] — 2026-12-30
+
+合并原 `v1.1.0` 全部兼容性修复并重构离线整包与单流程升级体验的正式版本（详见 [docs/release-notes/v1.2.0.md](docs/release-notes/v1.2.0.md)）：
+
+- **分系统离线依赖整包 `.zip` 与单流程隐藏 `ESP` 升级**：发布 `UniXNU-piano-1.2.0-{windows,macos,linux}.zip`，内置启动脚本、`installer.img` 及全部 GitHub 预编译包/UEFI 模块/`DirectMetal v1.2.0`，电脑连线数秒内经 USB 导入平板内存，平板全程零 GitHub 请求、零代理；`NativeUfs` 为本机 2 GiB `ESP` 提供隐藏虚拟 `EFI System Partition` GPT 块设备，`piano-update stage-system` 与 `Piano Monitor` 支持在 macOS 内预下载暂存、原地更新 ESP 维护环境并写入单次 `auto-update.json` 续跑意图，仅重启一次离线走完升级并自动清理暂存包（已在主机与虚拟沙盒验证，真机待最终回归）。
+- **智能消除/无损合并 `Shared` 分区并兼容自定义布局**：全新安装默认不再创建 `Shared` 分区，升级绝不新建分区；更新时对早期自动创建的 `≤ 8 GB` 空 `Shared` 默认无损删除并合并回系统盘（零数据搬移 + 在线扩容 APFS），对 `> 8 GB` 自定义大容量 `Shared` 或含个人文件的 `Shared` 默认完整保留不动 GPT（已在主机与虚拟沙盒验证）。
+- **国内零代理更新探测与发版全流程虚拟预演门禁**：新增 `api.github.com` 不可达时的国内镜像版本探测回退与 5 秒快速切源；`guard.py` 与 `tooling/release/rehearse-release.py` 解包校验 `/etc/piano-installer.json` 版本一致性并预演 6 类刷机/OTA/断网场景，杜绝维护镜像版本漂移与 96 MiB 重复下载（已在主机验证）。
+- **`DirectMetal v1.2.0`、40 GiB GPU 大模型窗口、计算保持租约与系统内置 NPU / FastRPC**：`DirectMetal v1.2.0` 修复《天气》厚云层掉帧并补齐 Blender 32 位纹理原子操作与 Mesh/Object 可见函数表；单连接 GPU 地址窗口扩至 40 GiB（24 GB 机型默认预算 19,456 MiB，已在设备二实测 Qwen4-35B-A3B `-ngl 99` 全量卸载通过）；新增按连接 GPU 计算保持方法 26（`W-396`，主机 94 项单测通过，待平板验证）；`libcdsprpc.dylib`/`.so` 与 `piano-aned-helper` 正式内置入系统用户态（`W-390`）。
+
+## [v1.1.0] — 2026-12-30（撤回并入 v1.2.0）
 
 面向零售用户的稳定性、安装兼容性与桌面体验正式更新：
 
