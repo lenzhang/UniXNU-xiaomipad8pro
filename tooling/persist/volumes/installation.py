@@ -34,6 +34,7 @@ class Window:
     @classmethod
     def layout(cls, table):
         # layout_pad2.triple_os, the older linux_data pool, or a dedicated macos.
+        table = table.get('layout', table)
         parts = [p for p in table['entries'] if p['name'] in ('macos', 'macos_data', 'linux_data')]
         if 'data_store_lba' in table:
             parts = [p for p in parts if p['first'] <= table['data_store_lba'] <= p['last']]
@@ -94,6 +95,8 @@ class Window:
         record = json.loads((bundle / 'disk.json').read_text())
         if record['store'] != vars(self):
             raise ValueError('bundle and destination store windows differ')
+        self.write(fd, 0, bytes(PAGE))
+        os.fsync(fd)
         for name in ('store.sparse', 'header.sparse'):
             with (bundle / name).open('rb') as src:
                 magic, _, _, _, _, block, total, count, _ = struct.unpack('<IHHHHIIII', src.read(28))
@@ -108,6 +111,12 @@ class Window:
                             data = src.read(length)
                             if len(data) != length:
                                 raise OSError('short sparse chunk')
+                            if name == 'header.sparse':
+                                # Check the bitmap on the target while the store still has no valid header.
+                                blocks = self.read(fd, range(1, 1 + sd.bitmap_blocks(self.pages)))
+                                digest = hashlib.sha256(data + b''.join(blocks.values())).hexdigest()
+                                if digest != record['header_bitmap_sha256']:
+                                    raise OSError('header and bitmap readback failed before install')
                             self.write(fd, cursor + at, data)
                     elif kind != sd.DONT_CARE:
                         raise ValueError(f'unexpected sparse chunk {kind:#x}')
@@ -143,6 +152,7 @@ class Window:
         _, main = sd.geometry(self.pages * PAGE)
         installed = dict(record, store=vars(self), main=dict(offset=main[0], size=main[1],
                          volumes=[keep[k] for k in sorted(keep)]))
+        installed.pop('header_bitmap_sha256', None)
         stage(esp, installed, files)
         self.publish(fd, update, progress)
         resume(esp, self.installed(fd))
@@ -158,7 +168,7 @@ def _sync_dir(path):
 
 
 def stage(esp, record, files):
-    """Stage the boot owner's files first, scan marker last. Never use paths from an installed marker to write."""
+    """Stage boot files first. Publish a complete recovery record before switching checkpoints."""
     esp = Path(esp)
     marker = esp / (str(SCAN) + '.NEW')
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -166,16 +176,20 @@ def stage(esp, record, files):
     _sync_dir(marker.parent)
     for rel, source in files.items():
         dest = esp / (str(rel) + '.NEW')
+        if not dest.resolve().is_relative_to(esp.resolve()):
+            raise ValueError('staged file outside the ESP')
         dest.parent.mkdir(parents=True, exist_ok=True)
         with open(source, 'rb') as src, dest.open('wb') as out:
             shutil.copyfileobj(src, out)
             out.flush()
             os.fsync(out.fileno())
         _sync_dir(dest.parent)
-    with marker.open('w') as out:
+    temp = marker.with_suffix('.tmp')
+    with temp.open('w') as out:
         json.dump(dict(record, staged=list(map(str, files))), out)
         out.flush()
         os.fsync(out.fileno())
+    temp.replace(marker)
     _sync_dir(marker.parent)
 
 

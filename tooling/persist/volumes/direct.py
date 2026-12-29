@@ -113,7 +113,8 @@ def make_system(disk, size, grown, directory, tools, members, recipe):
     """members writes verified OS directly at the main offset, returning paths of both plain cryptexes."""
     _, main = system_disk.geometry(size)
     images = members(directory, disk, main[0], grown or main[1])
-    return build_volumes.system(tools, Path(disk), size, images.get, recipe, tmp=directory, grown=grown)
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        return build_volumes.system(tools, Path(disk), size, images.get, recipe, tmp=Path(tmp), grown=grown)
 
 
 def assemble(device, window, downloads, build, module, programs, members, recipe, prepare):
@@ -122,8 +123,7 @@ def assemble(device, window, downloads, build, module, programs, members, recipe
     first, workspace = workspace_of(window.size, window.pages)
     _, main = system_disk.geometry(logical)
     grown = (workspace * PAGE - main[0]) // CHUNK * CHUNK
-    if grown < system_disk.geometry(BESIDE)[1][1]:
-        raise ValueError('insufficient workspace for direct assembly and downloads')
+    system_disk.geometry(workspace * PAGE)  # the installed size can fit while downloads leave too little room
     tail = window.size - (first + workspace) * PAGE
     start = window.offset + first * PAGE
     with open(device, 'r+b', buffering=0) as dest:

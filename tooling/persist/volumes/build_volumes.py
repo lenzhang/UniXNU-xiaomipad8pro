@@ -6,7 +6,7 @@ import re
 import tempfile
 
 from . import system_disk
-from .apfs_vm import HERE, job, q, volume_job
+from .apfs_vm import HERE, Local, job, q, volume_job
 
 UUID = {'Data': '8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6', 'Preboot': '0BAB6062-B9B4-4F63-BA6D-B774C1509568',
         'VM': '94D9A681-30FD-4E05-A25B-CCC880E223F4', 'xART': 'BEAD0774-B5B1-4340-AA3E-281CFF2E0EF1',
@@ -28,7 +28,12 @@ def stage_data(tools, container, os_image, tmp, recipe):
     if recipe.get('overlay'):
         inputs['overlay'] = recipe['overlay'], 'file'
     env = {'SEED_USER': recipe.get('user', ''), 'SEED_TEMPLATES': ' '.join(recipe.get('templates', []))}
-    volume_job(tools, 'Data', container, VOLUME['Data'], ARCHIVE_OPTIONS + (HERE / 'data-template.sh').read_text(),
+    script = ARCHIVE_OPTIONS + (HERE / 'data-template.sh').read_text()
+    for path, source in (('usr/local/libexec/piano-data-template', 'follow-template.sh'),
+                         ('Library/LaunchDaemons/org.unixnu.piano.data-template.plist', 'data-template.plist')):
+        script += f"mkdir -p {Path(path).parent}\ncat > {path} <<'PIANO_EOF'\n{(HERE/source).read_text()}PIANO_EOF\n"
+    script += 'chmod 755 usr/local/libexec/piano-data-template\n'
+    volume_job(tools, 'Data', container, VOLUME['Data'], script,
                work/'Data.log', inputs=inputs, env=env)
     verify = '''if test -n "${overlay:-}"; then /usr/bin/tar -df "$overlay"; fi
 test -d private/var/db/dslocal/nodes/Default/users
@@ -119,6 +124,8 @@ mount -t apfs -o ro,vol=1 /dev/vda /image/Data
 /macho_inventory /image/SystemOS /image/OS /image/Data > /dev/vdb
 sync
 """
+    if isinstance(tools, Local):
+        script = script.replace('/macho_inventory', q(Path(scanner).resolve()))
     with open(stream, 'wb') as out:
         out.truncate(256 * system_disk.MIB)  # tooling/linux-build/apfs_vm.py plan_inventory
     return job(tools, 'inventory', script, [(disk, False), (stream, True)], tools.work.parent/'inventory.log',

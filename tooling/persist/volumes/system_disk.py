@@ -123,19 +123,29 @@ def volume_tools(mkapfs=None):
     return module
 
 
+@contextmanager
+def mapped(tools, *args):
+    image = tools.Image(*args)
+    try:
+        yield image
+    finally:
+        image.map.close()
+        image.handle.close()
+
+
 def isc_container(tools, mkapfs, path, uuids):
     """The iBoot system container. mkapfs makes the first volume; its role is set in place."""
     with open(path, 'xb') as handle:
         handle.truncate(ISC_BYTES)
     tools.subprocess.run(['unshare', '-r', str(mkapfs), '-L', 'xART', '-u', uuids['xART'], str(path)], check=True,
                          stdout=tools.subprocess.DEVNULL)
-    image = tools.Image(path)
-    (_, _, block, apsb), = tools.Container(image).volumes()
-    struct.pack_into('<H', apsb, tools.APSB_ROLE, tools.ROLES['X'])
-    image.put(block, apsb)
-    txn = tools.Transaction(tools.Blocks(image))
-    complete_isc(tools, txn, uuids)
-    txn.apply(image)
+    with mapped(tools, path) as image:
+        (_, _, block, apsb), = tools.Container(image).volumes()
+        struct.pack_into('<H', apsb, tools.APSB_ROLE, tools.ROLES['X'])
+        image.put(block, apsb)
+        txn = tools.Transaction(tools.Blocks(image))
+        complete_isc(tools, txn, uuids)
+        txn.apply(image)
 
 
 def complete_isc(tools, txn, uuids):
@@ -172,12 +182,11 @@ def assemble(os_image, disk, logical, uuids, mkapfs, container=None, scratch=Non
         copy_into(isc_path, disk, isc[0])
     if os_image:
         copy_into(os_image, disk, main[0])
-    image = tools.Image(disk, main[0], container or main[1])
-    tools.add_volumes(image, [('Data', tools.ROLES['D'], False, uuids['Data']),
-                              ('Preboot', tools.ROLES['B'], False, uuids['Preboot']),
-                              ('VM', tools.ROLES['V'], False, uuids['VM'])], grow_to=container or main[1], group_with=0)
-    image.map.flush()
-    image.handle.close()
+    with mapped(tools, disk, main[0], container or main[1]) as image:
+        tools.add_volumes(image, [('Data', tools.ROLES['D'], False, uuids['Data']),
+                                  ('Preboot', tools.ROLES['B'], False, uuids['Preboot']),
+                                  ('VM', tools.ROLES['V'], False, uuids['VM'])], grow_to=container or main[1], group_with=0)
+        image.map.flush()
     return volumes(disk, mkapfs)
 
 
@@ -197,10 +206,9 @@ def finish(disk, mkapfs):
     logical = size_of(disk)
     _, main = geometry(logical)
     tools = volume_tools(mkapfs)
-    image = tools.Image(disk, main[0], main[1])
-    tools.grow.grow_container(image, main[1] // PAGE)
-    image.map.flush()
-    image.handle.close()
+    with mapped(tools, disk, main[0], main[1]) as image:
+        tools.grow.grow_container(image, main[1] // PAGE)
+        image.map.flush()
     written = {main[0] // PAGE + block for block in image.changed}
     pages = gpt_pages(logical, main[0] + main[1])
     with open(disk, 'r+b') as handle:
@@ -217,16 +225,15 @@ def volumes(disk, mkapfs):
     logical = size_of(disk)
     result = {}
     for name, (offset, size) in zip(('isc', 'main'), geometry(logical)):
-        image = tools.Image(disk, offset, size)
-        entries = []
-        for index, _, _, apsb in tools.Container(image).volumes():
-            role, = struct.unpack_from('<H', apsb, tools.APSB_ROLE)
-            entries.append(dict(
-                index=index, name=bytes(apsb[tools.APSB_NAME:tools.APSB_NAME + 256]).split(b'\0')[0].decode(), role=role,
-                uuid=str(uuid.UUID(bytes=bytes(apsb[tools.APSB_UUID:tools.APSB_UUID + 16]))).upper(),
-                group=str(uuid.UUID(bytes=bytes(apsb[tools.APSB_GROUP:tools.APSB_GROUP + 16]))).upper(),
-                features=tools.u64(apsb, tools.APSB_FEATURES)))
-        image.handle.close()
+        with mapped(tools, disk, offset, size) as image:
+            entries = []
+            for index, _, _, apsb in tools.Container(image).volumes():
+                role, = struct.unpack_from('<H', apsb, tools.APSB_ROLE)
+                entries.append(dict(
+                    index=index, name=bytes(apsb[tools.APSB_NAME:tools.APSB_NAME + 256]).split(b'\0')[0].decode(), role=role,
+                    uuid=str(uuid.UUID(bytes=bytes(apsb[tools.APSB_UUID:tools.APSB_UUID + 16]))).upper(),
+                    group=str(uuid.UUID(bytes=bytes(apsb[tools.APSB_GROUP:tools.APSB_GROUP + 16]))).upper(),
+                    features=tools.u64(apsb, tools.APSB_FEATURES)))
         result[name] = dict(offset=offset, size=size, volumes=entries)
     return result
 
@@ -362,6 +369,7 @@ class Store:
         magic, version, size, stored = struct.unpack_from('<8sIIQ', header)
         flags, = struct.unpack_from('<I', header, 72)
         if (magic, version, size) != (b'SHNGDATA', 1, 64) or header[64:72] != b'SHNGEXT1' or \
+                struct.unpack_from('<I', header, 60)[0] != _crc(header[:60]) or \
                 struct.unpack_from('<I', header, 124)[0] != _crc(header[:60] + header[64:124]):
             raise ValueError('the macos partition holds no installed system disk')
         if stored != pages or flags & (SELF_CONTAINED | SYSTEM) != SELF_CONTAINED | SYSTEM:
