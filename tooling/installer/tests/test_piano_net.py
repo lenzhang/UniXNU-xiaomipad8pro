@@ -33,6 +33,27 @@ def load():
 
 
 class ControlSocket(unittest.TestCase):
+    def test_events_arriving_during_requests_are_delivered_in_order(self):
+        net = load()
+        with mock.patch.object(net.socket, 'socket') as sock, mock.patch.object(Path, 'exists', return_value=True):
+            sock.return_value.recv.side_effect = [
+                b'<3>CTRL-EVENT-SSID-TEMP-DISABLED reason=WRONG_KEY', b'wpa_state=SCANNING',
+                b'<3>CTRL-EVENT-SCAN-RESULTS', b'OK', TimeoutError()]
+            wpa = net.Supplicant('wlan0')
+            self.assertEqual(wpa.status(), {'wpa_state': 'SCANNING'})
+            self.assertEqual(wpa.request('SCAN'), 'OK')
+            self.assertIn('reason=WRONG_KEY', wpa.event())
+            self.assertEqual(wpa.event(), 'CTRL-EVENT-SCAN-RESULTS')
+            self.assertIsNone(wpa.event())
+
+    def test_hyphen_prefixed_wifi_credentials_are_positional(self):
+        net = load()
+        with mock.patch.object(net, 'interface', return_value='wlan0'), mock.patch.object(net, 'Supplicant') as wpa, \
+                mock.patch.object(net, 'connect') as connect, mock.patch.object(sys, 'argv', ['piano-net', 'connect', '--',
+                                                                                              '-Home', '-example01']):
+            net.main()
+            connect.assert_called_once_with(wpa.return_value, '-Home', '-example01')
+
     @unittest.skipUnless(sys.platform == 'linux', 'needs abstract socket names')
     def test_requests_get_their_replies(self):
         net = load()

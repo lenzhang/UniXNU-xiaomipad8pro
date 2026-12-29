@@ -130,7 +130,7 @@ class SessionProxy(unittest.TestCase):
         self.addCleanup(subprocess.run, ['rm', '-rf', str(self.dir)])
         self.calls = self.dir / 'calls'
         net = self.dir / 'piano-net'
-        net.write_text(f'#!/bin/sh\necho "$@" >>{self.calls}\n[ "$2" = no-dns ] && {{ echo dns; exit 1; }}\nexit 0\n')
+        net.write_text(f'#!/bin/sh\necho "$@" >>{self.calls}\n[ "$3" = no-dns ] && {{ echo dns; exit 1; }}\nexit 0\n')
         net.chmod(0o755)
         self.sent = []
         self.server = Session(self.sent.append, str(net))
@@ -177,7 +177,11 @@ class SessionProxy(unittest.TestCase):
         port = closed.getsockname()[1]
         closed.close()
         self.assertEqual(self.join(f'127.0.0.1:{port}'), 'proxy')
-        self.assertEqual(self.calls.read_text().split(), ['connect', 'home', 'secret'])
+        self.assertEqual(self.calls.read_text().split(), ['connect', '--', 'home', 'secret'])
+
+    def test_hyphens_in_wifi_credentials(self):
+        self.server.connect('-Home', '-example01', '')
+        self.assertEqual(self.calls.read_text().split(), ['connect', '--', '-Home', '-example01'])
 
     def test_a_network_without_dns_is_reported(self):
         self.assertEqual(self.join('', ssid='no-dns'), 'dns')

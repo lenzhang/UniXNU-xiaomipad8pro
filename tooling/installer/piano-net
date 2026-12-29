@@ -16,6 +16,7 @@
 The radio keeps the firmware's own regulatory domain, as Ubuntu leaves it: on this WCN7860, setting CN cut 5 GHz
 traffic on channel 149 after the join, while the firmware's domain carried it at 80 MHz HE."""
 import argparse
+from collections import deque
 import email.utils
 import http.client
 import ipaddress
@@ -79,16 +80,21 @@ class Supplicant:
         self.sock.bind(f'\0piano-net-{os.getpid()}')
         self.sock.connect(str(CTRL / ifname))
         self.sock.settimeout(10)
+        self.events = deque()
 
     def request(self, command):
         self.sock.send(command.encode())
         while True:
             reply = self.sock.recv(65536).decode(errors='replace')
-            if not reply.startswith('<'):
+            if reply.startswith('<'):
+                self.events.append(reply.partition('>')[2])
+            else:
                 return reply.strip()
 
     def event(self):
         """The next unsolicited message after ATTACH, or None when none arrives within the socket timeout."""
+        if self.events:
+            return self.events.popleft()
         try:
             while True:
                 reply = self.sock.recv(65536).decode(errors='replace')

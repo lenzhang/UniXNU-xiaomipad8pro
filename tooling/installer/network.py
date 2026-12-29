@@ -101,7 +101,7 @@ class Network:
                 if line.strip():
                     item = json.loads(line)
                     networks.append(dict(ssid=item['ssid'], signal=item.get('signal', 0), secure=item.get('secure', True)))
-        except (RuntimeError, ValueError, KeyError) as error:
+        except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
             self.report(f'Wi-Fi scan failed: {error}')
         return networks
 
@@ -113,7 +113,7 @@ class Network:
         self.use_proxy(f'http://{proxy[1]}:{int(proxy[2])}' if typed else None)
         self.send(self.wifi(connecting=ssid))
         try:
-            self.piano_net('connect', ssid, psk)
+            self.piano_net('connect', '--', ssid, psk)
         except RuntimeError as error:
             reason = str(error).split()[0] if str(error).split() else 'timeout'
             self.send(self.wifi(error=reason if reason in ('auth', 'dhcp', 'dns', 'timeout') else 'timeout'))
