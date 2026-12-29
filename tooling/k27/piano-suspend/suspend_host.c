@@ -496,6 +496,7 @@ static uint32_t rsc[0x4000 / 4];
 #define BCM_SN0         0x50020u
 #define VRM_LDO         0x40100u
 static uint32_t aop_cx_active;           /* what the AOP last took from us */
+static uint32_t aop_mx_active;
 static unsigned active_sent;
 static bool defer_active;
 static uint32_t *stats;
@@ -517,6 +518,8 @@ rsc_complete(uint32_t t)
 			active_sent++;
 			if (rsc[CMD(t, c, 0x38)] == ARC_CX) {
 				aop_cx_active = rsc[CMD(t, c, 0x3c)];
+			} else if (rsc[CMD(t, c, 0x38)] == ARC_MX) {
+				aop_mx_active = rsc[CMD(t, c, 0x3c)];
 			}
 		}
 	}
@@ -2011,6 +2014,33 @@ proxy_timeout(bool direct)
 
 static void s_proxy_late_kernel(void) { proxy_timeout(false); }
 static void s_proxy_late_direct(void) { proxy_timeout(true); }
+
+static void
+s_proxy_late_overlap(void)
+{
+	boot();
+	votes();
+	check(!piano_rpmh_proxy_arc(ARC_CX, 10) && !piano_rpmh_proxy_arc(ARC_MX, 9), "two proxy floors");
+	defer_active = true;
+	check(piano_rpmh_write(0, ARC_CX, 3) == KERN_OPERATION_TIMED_OUT, "CX pending on TCS 0");
+	check(piano_rpmh_write(0, ARC_MX, 2) == KERN_OPERATION_TIMED_OUT, "MX pending on TCS 1");
+	defer_active = false;
+	check(rsc[CMD(0, 0, 0x3c)] == 10 && rsc[CMD(1, 0, 0x3c)] == 9, "each TCS carries its own floor");
+	rsc_complete(1);
+	check(!piano_rpmh_proxy_arc(ARC_MX, UINT32_MAX) && aop_mx_active == 2, "MX releases while CX is busy");
+	check(!piano_rpmh_write(0, ARC_CX, 4) && aop_cx_active == 10, "a newer CX vote shares the same wire word");
+	rsc_complete(0);
+	proxy_sleep(4);
+	check(!piano_rpmh_proxy_arc(ARC_CX, UINT32_MAX) && aop_cx_active == 4, "old completion cannot undo the newer vote");
+
+	defer_active = true;
+	check(piano_rpmh_proxy_arc(ARC_CX, 11) == KERN_OPERATION_TIMED_OUT, "proxy update timed out on the reused TCS");
+	defer_active = false;
+	rsc_complete(0);
+	check(aop_cx_active == 11, "the hardware accepted the failed proxy update late");
+	proxy_sleep(4);
+	check(!piano_rpmh_proxy_arc(ARC_CX, UINT32_MAX) && aop_cx_active == 4, "a proxy-only IRQ never becomes a driver vote");
+}
 #endif
 
 static void
@@ -2076,6 +2106,7 @@ static const struct { const char *name; void (*fn)(void); } scenarios[] = {
 	{ "late-reap", s_late_reap }, { "late-irq", s_late_irq }, { "disarm-ss3", s_disarm_ss3 },
 #ifndef PIANO_NO_RPMH
 	{ "proxy-late-kernel", s_proxy_late_kernel }, { "proxy-late-direct", s_proxy_late_direct },
+	{ "proxy-late-overlap", s_proxy_late_overlap },
 #endif
 	{ "pdc-open-fail", s_pdc_open_fail },
 };
