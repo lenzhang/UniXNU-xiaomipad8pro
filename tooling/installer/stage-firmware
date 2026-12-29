@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""The firmware this environment's Linux drivers ask for (Wi-Fi, the touch controller, the DSP with the battery and USB-C), copied at each
+start from the tablet's own Android partitions into /usr/lib/firmware. installer.img carries none: a release holds no vendor file.
+
+The Linux port packages the same files under the names its drivers use; FILES says which is which. init runs this with the storage up
+and before it loads those drivers. A file that is there already stays (an environment built with --vendor-firmware), and one that cannot
+be read is named in /run/piano/firmware.log: the environment then runs without that device, over the cable if need be."""
+import argparse
+from pathlib import Path
+import shutil
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from local import LocalSerial  # noqa: E402
+import stock_firmware  # noqa: E402
+
+PLACE = '/usr/lib/firmware'
+WIFI = 'ath12k/WCN7860/hw2.0'
+# (Android's partition, its folder there or a file name pattern): the driver's folder, {Android's name: the driver's}.
+FILES = (
+    ('modem_a', 'image/peach', WIFI, {
+        'amss20.bin': 'amss.bin', 'phy_ucode20.elf': 'm3.bin', 'aux_ucode20.elf': 'aux_ucode.bin', 'bd_p81.elf': 'board.bin',
+        'regdb_xiaomi.bin': 'regdb.bin', 'qdss_trace_config_v2.cfg': 'qdss.cfg'}),
+    ('modem_a', 'image/peach', f'piano-region-gl/{WIFI}', {'bd_p81gl.elf': 'board.bin'}),   # a tablet sold outside China
+    ('odm_a', 'firmware', 'novatek/piano', {name: name for name in (
+        'novatek_nt36532_piano_fw_boe.bin', 'novatek_nt36532_piano_fw_csot.bin')}),
+    ('modem_a', 'image', 'qcom/sm8750/piano', 'adsp[._]*'),
+)
+OPTIONAL = ('bd_p81gl.elf',)
+
+
+def stage(shell, reader):
+    """Copy FILES. Returns what was missing."""
+    missing = []
+    for partition, folder, target, names in FILES:
+        place = shell.path(PLACE) / target
+        try:
+            source = reader.root(partition) / folder
+            wanted = {path.name: path.name for path in source.glob(names)} if isinstance(names, str) else names
+            if not wanted:
+                missing.append(f'{partition}:{folder}/{names}')
+            for name, own in wanted.items():
+                if (place / own).is_file():
+                    continue
+                if not (source / name).is_file():
+                    if name not in OPTIONAL:
+                        missing.append(f'{partition}:{folder}/{name}')
+                    continue
+                place.mkdir(parents=True, exist_ok=True)
+                part = place / (own + '.part')
+                shutil.copyfile(source / name, part)
+                part.replace(place / own)
+        except (OSError, ValueError, RuntimeError) as error:
+            missing.append(f'{partition}:{folder} ({error})')
+    return missing
+
+
+def main():
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
+    shell = LocalSerial()
+    with stock_firmware.stock(shell) as reader:
+        missing = stage(shell, reader)
+    if missing:
+        sys.exit('not on this tablet: ' + ', '.join(missing))
+
+
+if __name__ == '__main__':
+    main()

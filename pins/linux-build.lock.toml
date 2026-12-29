@@ -8,7 +8,7 @@
 [container]
 # The local tag of tooling/linux-build/Dockerfile. The suffix is the first 16 hex digits of the file's
 # SHA-256, so a changed recipe builds a new image. The installer is built in it (tooling/installer/build_inputs.py).
-image = "unixnu-piano-appleclang:0f61d2b0a3a4d40c"
+image = "unixnu-piano-appleclang:94959cd9f077c2a3"
 
 [apfsprogs]
 # mkapfs/apfsck run on the host (they only write/read a file); the commit the proven 27.3 line pins.

@@ -5,9 +5,11 @@
 # Changed: names; the unit's address, a join and the clock's refusals.
 """piano-net against a stand-in for wpa_supplicant's control socket, which answers each request at its sender's address,
 and its check that names resolve after the lease."""
+import contextlib
 import email.message
 import importlib.machinery
 import importlib.util
+import io
 import os
 from pathlib import Path
 import socket
@@ -124,6 +126,18 @@ class Address(unittest.TestCase):
         self.assertIsNone(self.address('wlan0=02AABB\n')[0])
         self.assertIsNone(self.address(None)[0])
         self.assertEqual(self.address('', mounts=False), (None, [['mount', '-t', 'ext4', '-o', 'ro,noload', '/dev/disk/by-partlabel/persist']]))
+
+    def test_the_installer_asks_for_it_before_the_radio_is_used(self):
+        net = load()
+        for address, printed in ((bytes(range(2, 8)).hex(':'), '020304050607\n'), (None, '')):
+            with mock.patch.object(net, 'unit_address', lambda: address), mock.patch.object(net.sys, 'argv', ['piano-net', 'address']), \
+                    mock.patch.object(net, 'Supplicant', side_effect=AssertionError), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                if address:
+                    net.main()
+                else:
+                    self.assertRaises(SystemExit, net.main)
+            self.assertEqual(out.getvalue(), printed)
 
     def test_the_radio_gets_it_before_it_comes_up(self):
         for address, first in ((bytes(range(2, 8)).hex(':'), 'address'), (None, 'up')):

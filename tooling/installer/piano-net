@@ -12,6 +12,7 @@
                                            environment; otherwise print the reason (auth, dhcp, dns or timeout)
                                            and exit 1
   piano-net status                         one JSON object: state, ssid, ip
+  piano-net address                        the tablet's factory address as 12 hex digits; exit 1 without one
 The radio keeps the firmware's own regulatory domain, as Ubuntu leaves it: on this WCN7860, setting CN cut 5 GHz
 traffic on channel 149 after the join, while the firmware's domain carried it at 80 MHz HE."""
 import argparse
@@ -203,7 +204,14 @@ def main():
     c.add_argument('ssid')
     c.add_argument('psk', nargs='?', default='')
     sub.add_parser('status')
+    sub.add_parser('address')
     args = p.parse_args()
+    if args.command == 'address':
+        address = unit_address()
+        if not address:
+            sys.exit(1)
+        print(address.replace(':', '').lower())
+        return
     wpa = Supplicant(interface())
     if args.command == 'scan':
         scan(wpa)

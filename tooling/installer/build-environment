@@ -33,9 +33,10 @@ import macos_release  # noqa: E402
 import product_cache  # noqa: E402
 
 # This repository's files the environment runs or reads, at their paths under /opt/piano/src.
-SOURCES = ('VERSION', 'LICENSE', 'NOTICE.md', 'board.toml', 'pins', 'boards', 'configs', 'data/usb-xhci',
-           'package/PianoA830/adreno830/NativeAdrenoABI.h',
-           'package/PianoSensors/tools', 'tooling/adt', 'tooling/build', 'tooling/firmware', 'tooling/identity', 'tooling/installer',
+SOURCES = ('VERSION', 'LICENSE', 'NOTICE.md', 'board.toml', 'pins', 'boards', 'configs', 'data/usb-xhci', 'firmware/known-sets',
+           'package/PianoA830/adreno830/NativeAdrenoABI.h', 'package/PianoSensors/tools', 'tooling/adt',
+           'tooling/bootimg/build-ram-images.py', 'tooling/bootmenu/picker_assets.py', 'tooling/build', 'tooling/firmware', 'tooling/identity',
+           'tooling/installer',
            'tooling/k27', 'tooling/k273', 'tooling/kc', 'tooling/linux-build', 'tooling/persist', 'tooling/repro', 'tooling/switch',
            'tooling/userland/account-setup')
 # The owner's updater, which macOS's Restart and Update starts: in an environment built with --update-key.
@@ -49,12 +50,13 @@ ESP_FILES = ('Image', 'initramfs.img', 'piano.dtb', 'cmdline')   # environment.p
 # Where the bootloader puts a v2 image's kernel, ramdisk, tags and DTB: those of the RAM images it has started
 # (tooling/bootimg/build-ram-images.py V2).
 ADDRESSES = (0x8000, 0x1000000, 0x100, 0x1f00000)
-# The kernel's drivers this environment needs that are modules, in the order init loads them, each after what it depends on: Android's
-# partitions, the volume Shared and a USB stick with an update; the reboot reason and the clock; the DSP, which has the battery and USB-C; Wi-Fi.
-MODULES = ('dm-mod', 'erofs', 'hfsplus', 'exfat', 'nvmem_qcom-spmi-sdam', 'nvmem-reboot-mode', 'rtc-pm8xxx', 'socinfo', 'qcom_glink_smem',
+# The kernel's drivers this environment needs that are modules, in the order init loads them, each after what it depends on: the volume Shared and a USB stick with an update; the reboot reason and the clock; the DSP, which has the battery and USB-C; Wi-Fi.
+STORAGE = ('dm-mod', 'erofs')   # Android's partitions, which hold the firmware the others load
+MODULES = ('hfsplus', 'exfat', 'nvmem_qcom-spmi-sdam', 'nvmem-reboot-mode', 'rtc-pm8xxx', 'socinfo', 'qcom_glink_smem',
            'qrtr-smd', 'qcom_pd_mapper', 'pmic_glink', 'qcom_battmgr', 'ucsi_glink', 'pmic_glink_altmode', 'qcom_q6v5_pas',
            'phy-qcom-qmp-pcie', 'pci-pwrctrl-pwrseq', 'qrtr-mhi', 'ccm', 'gcm', 'ath12k_wifi7')
-# The firmware those drivers and the touch controller's load, under usr/lib/firmware of the firmware package.
+# The firmware those drivers and the touch controller's load, under usr/lib/firmware of the firmware package. It is the vendor's, and the
+# tablet's own Android has it: stage-firmware copies it from there. Only --vendor-firmware puts it in, for an image that is not published.
 FIRMWARE = ('ath12k/WCN7860', 'piano-region-gl', 'novatek/piano', 'qcom/sm8750/piano/adsp*')
 # The Linux port's own programs for this tablet, from its device support package.
 SUPPORT = {'usr/libexec/piano/piano-thp-live': 'bin/piano-thp-live', 'usr/libexec/piano/piano-wlan-region': 'bin/piano-wlan-region'}
@@ -95,7 +97,8 @@ PROBES = {
     'zstd': (['--version'], 'Zstandard'), 'cpio': (['--version'], 'GNU cpio'),
     'wpa_supplicant': (['-v'], 'wpa_supplicant v2'),
     'tar': (['--version'], 'GNU tar'), 'mkapfs': (['-v'], 'mkapfs '), 'apfsck': (['-v'], 'apfsck '),
-    'macho-inventory': (['/tmp'], 'inventory: 0 files'), 'piano-installer-ui': (['--help'], 'usage: piano-installer-ui'),
+    'macho-inventory': (['/tmp'], 'inventory: 0 files'), 'lzma-encode': ([], 'usage: lzma-encode'),
+    'piano-installer-ui': (['--help'], 'usage: piano-installer-ui'),
     'openssl': (['version'], 'OpenSSL 3.'), 'bash': (['--version'], 'GNU bash'), 'dmsetup': (['--help'], 'Usage'), 'mkfs.hfsplus': ([], 'usage'),
     'fsck.hfsplus': ([], 'usage'), 'piano-thp-live': ([], 'Usage'),
     'reboot-bootloader': None,   # it only restarts the machine it runs on
@@ -109,6 +112,11 @@ import setup_server, tablet, assembly
 for name in ('tooling/build/support/collection.py', 'tooling/build/support/firmware.py', 'tooling/build/support/prebuilt.py'):
     assembly.tool(name)
 assembly.imported('make_trust', 'tooling/k273/make-trust.py')
+assembly.tool('tooling/installer/stage-firmware')
+# What is read or loaded only when an installation gets there.
+assembly.tool('tooling/installer/boot-hook.py')
+assert assembly.stock_firmware.sets()
+assembly.boot.arguments(assembly.Window('macos', 0, 1, 1))
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 AESGCM(bytes(32)).encrypt(bytes(12), b'', b'')
 '''
@@ -351,7 +359,7 @@ def modules(work):
 
 def programs(work):
     """What is compiled for the environment, static arm64, in WORK/programs: mkapfs, apfsck (the pinned apfsprogs with apfs_vm.py's
-    patches) and macho-inventory for the assembly, and reboot-bootloader."""
+    patches), macho-inventory and lzma-encode for the assembly, and reboot-bootloader."""
     sysroot = work / 'build-sysroot'
     flags = f'--sysroot={sysroot} -O2'
     out = work / 'programs'
@@ -363,6 +371,9 @@ def programs(work):
         shutil.copy2(work / 'apfsprogs' / tool / tool, out / tool)
     subprocess.run(['aarch64-linux-gnu-gcc', *flags.split(), '-static', REPO / 'tooling/linux-build/macho_inventory.c', '-o',
                     out / 'macho-inventory'], check=True)
+    encoder = REPO / 'tooling/firmware/lzma'
+    subprocess.run(['aarch64-linux-gnu-gcc', *flags.split(), '-static', '-D_7ZIP_ST', *sorted(encoder.glob('*.c')), '-o', out / 'lzma-encode'],
+                   check=True)
     for program in out.iterdir():
         subprocess.run(['aarch64-linux-gnu-strip', program], check=True)
     subprocess.run(['clang', '--target=aarch64-linux-gnu', '-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-s',
@@ -427,17 +438,20 @@ def tree(work):
     (root / 'lib/firmware').symlink_to('/usr/lib/firmware')
     packages = work / 'linux-packages'
     firmware = packages / 'usr/lib/firmware'
-    for pattern in FIRMWARE:
+    (root / 'usr/lib/firmware').mkdir()
+    for pattern in FIRMWARE if options['vendor_firmware'] else ():
         for path in sorted(firmware.glob(pattern)):
             target = root / 'usr/lib/firmware' / path.relative_to(firmware)
             target.parent.mkdir(parents=True, exist_ok=True)
             (shutil.copytree if path.is_dir() else shutil.copyfile)(path, target)
     for source, target in SUPPORT.items():
         shutil.copy2(packages / source, root / target)
-    order = module_order(linux(work)[2], MODULES)
-    for ko in (*order, work / 'modules/apfs.ko'):
+    first = module_order(linux(work)[2], STORAGE)
+    order = [ko for ko in module_order(linux(work)[2], MODULES) if ko not in first]
+    for ko in (*first, *order, work / 'modules/apfs.ko'):
         shutil.copyfile(ko, root / 'lib/modules' / ko.name)
-    (root / 'etc/piano-modules').write_text(''.join(f'/lib/modules/{ko.name}\n' for ko in order))
+    for name, files in (('piano-modules-storage', first), ('piano-modules', order)):
+        (root / 'etc' / name).write_text(''.join(f'/lib/modules/{ko.name}\n' for ko in files))
     # Retain distribution copyright/license notices in the resulting RAM image.
     for notice in sorted((*sysroot.glob('usr/share/doc/*/copyright'), *packages.glob('usr/share/doc/*/copyright'),
                           *packages.glob('usr/share/doc/*/NOTICE'))):
@@ -461,7 +475,7 @@ def tree(work):
         place.mkdir(parents=True)
         for source in (*(REPO / 'tooling/update' / name for name in UPDATER), work / 'update-key.pub'):
             shutil.copyfile(source, place / source.name)
-    for name in ('mkapfs', 'apfsck', 'macho-inventory'):
+    for name in ('mkapfs', 'apfsck', 'macho-inventory', 'lzma-encode'):
         shutil.copy2(work / 'programs' / name, root / 'opt/piano/bin' / name)
     shutil.copy2(work / 'programs/reboot-bootloader', root / 'bin/reboot-bootloader')
     # The interface finds its face beside itself.
@@ -474,6 +488,7 @@ def tree(work):
                            ('piano-net', 'bin/piano-net'), ('piano-self-image', 'bin/piano-self-image'),
                            ('installer-mark', 'bin/installer-mark'), ('udhcpc.script', 'etc/udhcpc.script')]:
         shutil.copy2(HERE / source, root / target)
+    (root / 'bin/stage-firmware').symlink_to('../opt/piano/src/tooling/installer/stage-firmware')
     # tooling/kc writes its digests with macOS's program.
     (root / 'bin/shasum').write_text('#!/bin/sh\n[ "$1" = -a ] && shift 2\nexec sha256sum "$@"\n')
     (root / 'bin/shasum').chmod(0o755)
@@ -525,6 +540,7 @@ def pack(work):
     output = dict(kernel_sha256=hashlib.sha256(kernel).hexdigest(), kernel_gz_bytes=len(kernel_gz),
                   dtb_bytes=len(dtb), initramfs_bytes=len(initramfs), initramfs_sha256=initramfs_sha,
                   payload_bytes=len(payload), payload_sha256=hashlib.sha256(payload).hexdigest(),
+                  vendor_firmware=json.loads((work / 'options.json').read_text())['vendor_firmware'],
                   image_bytes=sealed.stat().st_size, boot_bytes_free=board.BOOT_BYTES - len(payload), cmdline=cmdline.decode())
     (work / 'build.json').write_text(json.dumps(output, indent=2) + '\n')
     print(json.dumps(output, indent=2))
@@ -554,7 +570,7 @@ def source_files():
     return sorted(set(files))
 
 
-def installer_version(session_seconds, prebuilt_sums=None, release_base=None, update_key=None):
+def installer_version(session_seconds, prebuilt_sums=None, release_base=None, update_key=None, vendor_firmware=False):
     """Content key covering every pin and file that shapes installer.img. The commit the image records is left out: the files
     it is built from are hashed, so a documentation-only commit keeps a release's installer."""
     meta = {
@@ -564,6 +580,7 @@ def installer_version(session_seconds, prebuilt_sums=None, release_base=None, up
         'apfs': [VOLUMES['linux-apfs-rw'], VOLUMES['apfsprogs']],
         'prebuilt': hashlib.sha256(Path(prebuilt_sums).read_bytes()).hexdigest() if prebuilt_sums else None,
         'release_base': release_base,
+        'vendor_firmware': vendor_firmware,
         'update_key': hashlib.sha256(update_key.read_bytes()).hexdigest() if update_key else None,
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
@@ -594,7 +611,7 @@ def stage(work, inputs, args):
     if args.update_key:
         shutil.copyfile(args.update_key, work / 'update-key.pub')
     (work / 'options.json').write_text(json.dumps(dict(
-        session_seconds=args.session_seconds, jobs=int(build_inputs.jobs()),
+        session_seconds=args.session_seconds, vendor_firmware=args.vendor_firmware, jobs=int(build_inputs.jobs()),
         revision=subprocess.check_output(['git', '-C', REPO, 'rev-parse', 'HEAD'], text=True).strip(),
         sources=[path.relative_to(REPO).as_posix() for path in source_files()],
         release_base=args.release_base or
@@ -613,6 +630,8 @@ def main():
                    '(URL/vVERSION/NAME) instead of the GitHub release, to try an unpublished version')
     p.add_argument('--update-key', type=Path, metavar='PUBLIC.pem', help='the public half of the owner\'s publishing key: the '
                    'environment then carries tooling/update/updater.py and does what macOS\'s Restart and Update asks for')
+    p.add_argument('--vendor-firmware', action='store_true', help='put the Linux port\'s copies of the vendor\'s firmware in the image, for a '
+                   'tablet whose Android is gone. Such an image is for its owner alone: the release gate refuses it')
     args = p.parse_args()
     if args.update_key and b'PRIVATE' in args.update_key.read_bytes():
         p.error(f'{args.update_key} is a private key: give its public half')
@@ -621,7 +640,7 @@ def main():
     work = args.output.resolve()
     work.mkdir(parents=True, exist_ok=True)
     inputs = args.inputs.resolve()
-    key = installer_version(args.session_seconds, args.prebuilt_sums, args.release_base, args.update_key)
+    key = installer_version(args.session_seconds, args.prebuilt_sums, args.release_base, args.update_key, args.vendor_firmware)
     stamp = work / '.installer-version'
     sealed = work / 'installer.img'
     if stamp.is_file() and stamp.read_text() == key and sealed.is_file():

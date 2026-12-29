@@ -6,11 +6,15 @@
 # lld-21 and gcc-13 from a fixed Ubuntu archive snapshot, as macOS-DroidVM's configs/env.lock.json has
 # them. Its local tag is unixnu-piano-appleclang:<first 16 hex digits of this file's SHA-256>
 # (tooling/linux-build/preflight.py enforces that contract once this file exists).
+# The first step takes ca-certificates, and with it libraries, from the archive of the day, and the snapshot is older: the pin
+# brings every package back to the snapshot's version, or libssl-dev finds a newer libssl than its own.
 FROM ubuntu@sha256:c098726dd9b9733f3e885f8de0ef375206a311b0a317eadc40d347b1115fb944
 ARG SNAPSHOT=20261119T000000Z
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null \
  && sed -i "s#http://archive.ubuntu.com/ubuntu/#https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT}/#; s#http://security.ubuntu.com/ubuntu/#https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT}/#" /etc/apt/sources.list.d/ubuntu.sources \
+ && printf 'Package: *\nPin: release o=Ubuntu\nPin-Priority: 1001\n' > /etc/apt/preferences.d/snapshot \
  && rm -rf /var/lib/apt/lists/* && apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y -qq --allow-downgrades --no-install-recommends >/dev/null \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends --reinstall ca-certificates >/dev/null \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
     build-essential autoconf automake libtool pkg-config git python3 python3-mako python3-yaml python3-packaging \

@@ -48,17 +48,15 @@ if grep -q 'androidboot\.' /proc/cmdline; then
 else
     tr -d '\000' </proc/device-tree/chosen/piano,abl-bootargs >/run/piano/abl-cmdline 2>/dev/null || :
 fi
-# The Wi-Fi board file of a tablet sold outside China, chosen before the driver loads; then this kernel's drivers that are
-# modules, each after what it needs (build-environment).
-piano-wlan-region /run/piano/abl-cmdline
-while read -r module; do insmod "$module"; done </etc/piano-modules
+# The kernel's drivers that are modules, each after what it needs (build-environment): first those that read Android's partitions.
+while read -r module; do insmod "$module"; done </etc/piano-modules-storage
 # Storage and the USB controller probe asynchronously. There is no installed
 # root, filesystem repair, swap activation or automatic storage mount.
 has_partitions() {
     for name; do grep -qsx "PARTNAME=$name" /sys/class/block/*/uevent || return 1; done
 }
 i=0
-until has_partitions super persist boot_a init_boot_a vendor_boot_a && [ -e /sys/class/udc/* ]; do
+until has_partitions super modem_a persist boot_a init_boot_a vendor_boot_a; do
     i=$((i+1)); [ "$i" -lt 60 ] || break
     sleep 1
 done
@@ -75,6 +73,16 @@ for n in '' $(seq 128); do ln -s "$disk$n" "$DISK$n"; done
 # Only an explicit write transaction (host apply, or the on-screen installer after the user confirms) lifts the
 # disk's read-only bit.
 blockdev --setro "$DISK"
+# This image has no vendor firmware: Wi-Fi's, the touch controller's and the DSP's come from this tablet's Android, before their drivers.
+stage-firmware >/run/piano/firmware.log 2>&1 || cat /run/piano/firmware.log
+# The Wi-Fi board file of a tablet sold outside China, chosen before the driver loads.
+piano-wlan-region /run/piano/abl-cmdline
+while read -r module; do insmod "$module"; done </etc/piano-modules
+i=0
+until [ -e /sys/class/udc/* ]; do
+    i=$((i+1)); [ "$i" -lt 60 ] || break
+    sleep 1
+done
 python3 /opt/piano/src/tooling/installer/touch.py </dev/null >/run/piano/touch.log 2>&1 &
 # The on-screen installer: it starts the interface and drives Wi-Fi, download and the disk.
 python3 /opt/piano/src/tooling/installer/piano-setup </dev/null >/run/piano/setup.log 2>&1 &
