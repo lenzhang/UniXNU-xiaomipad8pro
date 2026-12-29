@@ -101,6 +101,7 @@ print(f"info in-process compile with the weak LLVM image: rc={informational.retu
       f"{' (called the fake LLVM: the failing shape)' if 'FAKE-LLVM-CALLED' in informational.stderr else ''}")
 run("faults", [harness, "faults"])
 run("decimal", [harness, "decimal"])
+run("plugin-path", [harness, "plugin-path"])
 run("llvm-version", [harness, "llvm-version"])
 run("unavailable", [absent, "unavailable", shader])
 print("PASS compiler-service-host" if not failed else f"FAIL compiler-service-host ({failed})")

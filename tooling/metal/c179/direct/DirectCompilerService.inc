@@ -28,6 +28,7 @@
 #include <xpc/xpc.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
+#include <sys/stat.h>
 #include <uuid/uuid.h>
 
 extern "C" char* sandbox_extension_issue_file(const char* extension_class, const char* path, uint32_t flags);
@@ -388,13 +389,30 @@ static id directTargetMake(const char* cls, const char* selector, Arguments... a
     return reinterpret_cast<Init>(objc_msgSend)([objc_getClass(cls) alloc], sel_registerName(selector), arguments...);
 }
 
+// The path the service is given for the compiler beside DRIVER. MTLCompilerPluginInterface::init loads a plugin only from
+// a path that starts with /System/Library/Extensions/, /System/Library/PrivateFrameworks/ or /Library/GPUBundles/, and
+// aborts the service on any other ("Compiler plugin %s is not registered with the MTLCompilerObject"). An installed driver
+// is in the App cryptex, and dyld names it by that path; its bundle in /System/Library/Extensions has a link to each file.
+// EXTENSIONS is that folder, a parameter for the test.
+static NSString* directTargetPluginPath(NSString* driver, NSString* extensions = @"/System/Library/Extensions")
+{
+    NSString* const name = @"libpiano_a830_compiler.dylib";
+    NSString* folder = [driver stringByDeletingLastPathComponent];
+    NSString* beside = [folder stringByAppendingPathComponent:name];
+    NSString* bundle = [[folder stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+    NSString* listed = [NSString stringWithFormat:@"%@/%@/Contents/MacOS/%@", extensions, bundle.lastPathComponent, name];
+    struct stat a, b;
+    const bool same = !stat(beside.fileSystemRepresentation, &a) && !stat(listed.fileSystemRepresentation, &b) &&
+                      a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    return same ? listed : beside;
+}
+
 static id directMakeTargetCompiler(id device)
 {
     Dl_info driver{};
     if (!dladdr(reinterpret_cast<const void*>(piano_target_connect), &driver) || !driver.dli_fname)
         return nil;
-    NSString* plugin = [[@(driver.dli_fname) stringByDeletingLastPathComponent]
-        stringByAppendingPathComponent:@"libpiano_a830_compiler.dylib"];
+    NSString* plugin = directTargetPluginPath(@(driver.dli_fname));
     uint8_t identity[32];
     piano_target_identity(identity);
     dispatch_data_t target = dispatch_data_create(identity, sizeof identity, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);

@@ -375,6 +375,31 @@ static void llvmVersionContract()
         printf("     llvm-version: %s\n", failure.UTF8String ?: "no error");
 }
 
+// plugin-path: the service refuses a compiler named by its path in the App cryptex, where dyld finds an installed driver.
+static void pluginPath()
+{
+    NSFileManager* files = NSFileManager.defaultManager;
+    NSString* top = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSString* inside = @"NativeAdrenoMetal6.bundle/Contents/MacOS";
+    NSString* cryptex = [[top stringByAppendingPathComponent:@"cryptex"] stringByAppendingPathComponent:inside];
+    NSString* extensions = [top stringByAppendingPathComponent:@"Extensions"];
+    NSString* links = [extensions stringByAppendingPathComponent:inside];
+    NSString* name = @"libpiano_a830_compiler.dylib";
+    for (NSString* folder in @[ cryptex, links ])
+        [files createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString* beside = [cryptex stringByAppendingPathComponent:name];
+    NSString* listed = [links stringByAppendingPathComponent:name];
+    NSString* driver = [cryptex stringByAppendingPathComponent:@"libpiano_a830_direct.dylib"];
+    [NSData.data writeToFile:beside atomically:NO];
+    check([directTargetPluginPath(driver, extensions) isEqual:beside], "plugin-path: no link, the driver's neighbour");
+    [files createSymbolicLinkAtPath:listed withDestinationPath:beside error:nil];
+    check([directTargetPluginPath(driver, extensions) isEqual:listed], "plugin-path: an installed driver, the link the service accepts");
+    [files removeItemAtPath:listed error:nil];
+    [NSData.data writeToFile:listed atomically:NO];
+    check([directTargetPluginPath(driver, extensions) isEqual:beside], "plugin-path: another build's compiler is not taken");
+    [files removeItemAtPath:top error:nil];
+}
+
 int main(int argc, char** argv)
 {
     @autoreleasepool {
@@ -395,6 +420,8 @@ int main(int argc, char** argv)
             versionDecimal();
         else if (mode == "llvm-version")
             llvmVersionContract();
+        else if (mode == "plugin-path")
+            pluginPath();
         else if (mode == "unavailable" && argc == 3)
             unavailable(argv[2]);
         else
