@@ -276,6 +276,28 @@ class OwnedKCTests(unittest.TestCase):
                         self.assertEqual(chains[data_address + 0xd0], (base + 0xe0000, False, 0))
                         self.assertEqual(chains[data_address + 180], (segs['__TEXT_EXEC']['va'], True, 0xe4fe))
 
+    def test_native_placement_tries_a_larger_gap_when_best_fit_runs_out(self):
+        placement = runpy.run_path(str(HERE / 'kc-build.py'))['NativePlacement']
+        segments = '__TEXT', '__TEXT_EXEC', '__DATA_CONST', '__DATA'
+
+        def plan(sizes, *gaps):
+            """The offsets of SIZES in GAPS (their sizes), one 0x1000 above another."""
+            regions = {name: (at * 0x100000, (at + 1) * 0x100000) for at, name in enumerate(segments)}
+            low = regions['__DATA'][0]
+            occupied, at = [], low
+            for gap in gaps:
+                occupied.append((at + gap, at + 0x1000))
+                at += 0x1000
+            occupied.append((at, regions['__DATA'][1]))
+            kexts = [({'bundle': f'kext{i}'}, SimpleNamespace(sizes={**dict.fromkeys(segments, 0x10), '__DATA': size}))
+                     for i, size in enumerate(sizes)]
+            return [row['__DATA'] - BASE - low for row in placement(regions, occupied, 'best-fit').plan(kexts)]
+        self.assertEqual(plan([0x80, 0x50], 0x200, 0x90), [0x1000, 0])          # each in its smallest gap
+        # 0x60 in the gap of 0x70 leaves no room for the second 0x30.
+        self.assertEqual(plan([0x60, 0x40, 0x30, 0x30], 0x70, 0x90), [0x1000, 0, 0x40, 0x1060])
+        with self.assertRaisesRegex(LinkError, r'kext1: no room for its 0x50-byte native __DATA \(largest gap 0x40'):
+            plan([0x50, 0x50], 0x90)
+
     def test_kext_uuid_tracks_log_string_changes(self):
         self.base.write_bytes(collection())
         bundle = 'com.unixnu.driver.Small'

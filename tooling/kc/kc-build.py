@@ -167,6 +167,8 @@ class StockBindings:
 
 
 class NativePlacement:
+    STEPS = 20000   # of pack()'s search
+
     def __init__(self, regions, occupied, placement):
         self.regions = regions
         self.occupied = list(occupied)
@@ -215,12 +217,49 @@ class NativePlacement:
         self.occupied.append((address, address + size))
         return address + kc_layout.BASE
 
+    def pack(self, segment, sizes):
+        """Addresses for SIZES, largest first: each in the smallest gap that holds it and, when that leaves a later one without room,
+        in the next larger. Where every first choice fits, this is reserve()'s best fit. None: no order of the gaps found holds them."""
+        order = sorted(range(len(sizes)), key=lambda i: -sizes[i])
+        free = [(align(low, NativeKext.ALIGNMENT), high) for low, high in self.gaps(segment)]
+        placed, dead, steps = {}, set(), 0
+
+        def fill(depth, free):
+            nonlocal steps
+            if depth == len(order):
+                return True
+            steps += 1
+            size = sizes[order[depth]]
+            state = depth, tuple(sorted(high - low for low, high in free))
+            if state in dead or steps > self.STEPS:
+                return False
+            tried = set()
+            for room, low, high in sorted((high - low, low, high) for low, high in free):
+                if room < size or room in tried:
+                    continue
+                tried.add(room)
+                rest = [gap for gap in free if gap != (low, high)]
+                if (end := align(low + size, NativeKext.ALIGNMENT)) < high:
+                    rest.append((end, high))
+                placed[order[depth]] = low
+                if fill(depth + 1, rest):
+                    return True
+            dead.add(state)
+            return False
+
+        return [placed[i] for i in range(len(sizes))] if fill(0, free) else None
+
     def plan(self, kexts):
         result = [{} for _ in kexts]
         if self.placement == 'best-fit':
             for segment in SEGMENTS:
-                order = sorted(range(len(kexts)), key=lambda i: -kexts[i][1].sizes[segment])
-                for index in order:
+                sizes = [kext.sizes[segment] for _, kext in kexts]
+                if found := self.pack(segment, sizes):
+                    for index, address in enumerate(found):
+                        self.occupied.append((address, address + sizes[index]))
+                        result[index][segment] = address + kc_layout.BASE
+                    continue
+                for index in sorted(range(len(kexts)), key=lambda i: -sizes[i]):   # names the segment without room
                     spec, kext = kexts[index]
                     result[index][segment] = self.reserve(segment, kext.sizes[segment], spec['bundle'])
         else:

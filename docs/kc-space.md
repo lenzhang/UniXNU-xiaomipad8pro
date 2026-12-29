@@ -110,7 +110,9 @@ places it) exactly as the builds then did.
 The owned linker incorporates both policies from the historical [KC builder patches](../patches/k27-kc/README.md).
 
 - `KC_NATIVE_PLACEMENT=best-fit` measures each native object link's four segments, then places each kind largest first in the
-  smallest suitable gap. The wrapper selects this mode by default. `first-fit` places kexts in link order. The link log
+  smallest suitable gap. When that leaves a later segment without room it goes back and tries the next larger gap, so a link fails
+  only when the search finds no arrangement (Batch G, 2026-12-28: `__DATA` had 211 KiB left in 77 gaps, 8 bytes too few in the
+  largest for PianoCdsp; it links with 140 KiB free). The wrapper selects this mode by default. `first-fit` places kexts in link order. The link log
   reports headroom for each region. The default USB-host profile includes PianoTouch with best-fit enabled.
 - `KC_NATIVE_CONST_TO_TEXT=1` moves `__DATA,__const` and `__DATA_CONST,__const` input sections without relocations into the
   native kext's `__TEXT,__const`. The flag is off by default.
