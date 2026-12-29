@@ -1,27 +1,27 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // piano-osk decides which on-screen keyboard there is, by the rules of OskPolicy.h: manual opening beside a physical keyboard,
-// else PianoTouchKeyboard, and the system's Accessibility Keyboard at the login window, on the lock screen and when
-// PianoTouchKeyboard does not start or dies. The system starts an input method when a text first has the focus, so the daemon starts
-// it. From onepluspad-2pro-macos 99d7077f, userland/osk/erhai-osk.m (NOTICE).
+// else PianoTouchKeyboard (automatic on the desktop, always at the top of the screen at the login window and on the lock screen),
+// and the system's Accessibility Keyboard when PianoTouchKeyboard is not there or does not show within 5 s.
+// From onepluspad-2pro-macos 99d7077f, fe3b8042 and 99d2b9a1, userland/osk/erhai-osk.m (NOTICE).
 //
-// A task of PianoHelper in the desktop session and at the login window (docs/startup-jobs.md). Event driven:
+// A task of PianoHelper in the desktop session and at the login window (docs/startup-jobs.md), beside PianoTouchKeyboard. Event driven:
 //   - PianoKeyboard's "piano-keyboard-attached" property (kIOMessageServicePropertyChange)
 //   - IOHIDDevice arrival/termination: external typing keyboards and PianoTouchKeyboard's
+//   - PianoTouchKeyboard's word that its window shows above the login window or lock screen
 //   - Local user activity while dark, at the login window, or locked: native screen Tip Switches, magnetic cover /
 //     external keyboard keys, touchpad / pointer motion and buttons, and (when dark) power/wake buttons and root-domain
 //     user-active requests
+//   - Power and the volume key beside it: at the login window and on the lock screen they ask for the system's keyboard,
+//     and once more for PianoTouchKeyboard
 //   - Universal Access's Assistive Control settings change, also posted when the user closes the keyboard
 //   - The screen locking and unlocking
 //   - At the login window alone, for its first 30 s, a look every 2 s (settle)
 //   - Waking, and the session's turn after another user's
 //   - While the system keyboard's switch is not as it should be, tries 2 s apart, later 5 s (tryAgain); none once it is
 //
-// It writes the system keyboard's own switch and its own input source, and no other setting.
-//
 // Diagnostics:
 //   piano-osk --probe | --stderr
 #import <AppKit/AppKit.h>
-#import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #include <IOKit/IOKitLib.h>
@@ -35,6 +35,7 @@
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <notify.h>
 #include <os/log.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -45,6 +46,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "OskPolicy.h"
+#import "ScreenshotKeys.h"
 
 _Static_assert(OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &&
                    OSK_HID_USAGE_GD_POINTER == kHIDUsage_GD_Pointer &&
@@ -80,14 +82,12 @@ _Static_assert(OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &&
 #define ROOT_DOMAIN_SERVICE "IOPMrootDomain"
 #define PM_REQUEST_USER_ACTIVE iokit_family_msg(sub_iokit_powermanagement, 0x460)
 #define OWN_DOMAIN CFSTR("com.unixnu.piano")
+#define ASSISTIVE_DOMAIN CFSTR("com.apple.AssistiveControl")
+#define LOGINWINDOW_DOMAIN CFSTR("com.apple.loginwindow")
 // Posted to the distributed center by UAVirtualKeyboardSetEnabled (UniversalAccessCore) after it writes the setting,
 // with the poster's pid in userInfo (libUAPreferences UAPreferencesSendNotification).
 #define UA_DOMAIN CFSTR("com.apple.universalaccess")
 #define UA_CHANGED CFSTR("UniversalAccessDomainAssistiveControlSettingsDidChangeNotification")
-
-// Exported by HIToolbox. TISEnableInputSource asks the user for an input method that is not the system's; option 2 enables it
-// directly (macOS 27.3, TSMEnableInputSourceWithOptions).
-extern OSStatus TISEnableInputSourceWithOptions(TISInputSourceRef source, uint32_t options);
 
 typedef Boolean (*UABoolGetFn)(void);
 typedef void (*UAVirtualKeyboardSetFn)(Boolean enabled,
@@ -100,6 +100,7 @@ typedef struct {
     bool ready;
     const char *library;
     UABoolGetFn isEnabled;
+    UABoolGetFn isRunning;
     UAVirtualKeyboardSetFn setEnabled;
     UABoolGetFn switchControlEnabled;
     MKBGetDeviceLockStateFn deviceLockState;
@@ -151,8 +152,11 @@ static io_iterator_t gHidTermIter = 0;
 enum { kMaxExternalKeyboards = 32, kMaxWakeDevices = 64, kWakeReportBytes = 128 };
 static ExternalKeyboard gExternals[kMaxExternalKeyboards];
 static unsigned gExternalCount = 0;
-static enum OskTouch gTouchKeyboard = OSK_TOUCH_ABSENT;
-static uint64_t gTouchDevice = 0;  // registry ID of its HID device
+static uint64_t gTouchDevice = 0;  // registry ID of PianoTouchKeyboard's HID device
+static int gModeToken = NOTIFY_TOKEN_INVALID, gSeenToken = NOTIFY_TOKEN_INVALID;
+static uint64_t gMode = 0, gSeen = 0;
+static bool gWaiting = false, gSystemAsked = false;
+static unsigned gWaitTurn = 0;
 static bool gLocked = false;
 static bool gKeybagLocked = true;
 static IOHIDDeviceRef gScreen;
@@ -195,10 +199,12 @@ static bool loadUaBackend(void) {
         if (!handle) continue;
         UABoolGetFn isEn = (UABoolGetFn)dlsym(handle, "UAVirtualKeyboardIsEnabled");
         UAVirtualKeyboardSetFn setEn = (UAVirtualKeyboardSetFn)dlsym(handle, "UAVirtualKeyboardSetEnabled");
+        UABoolGetFn isRun = (UABoolGetFn)dlsym(handle, "_UniversalAccessAssistiveControlIsRunning");
         if (!isEn || !setEn) continue;
         gUa.ready = true;
         gUa.library = kLibs[i];
         gUa.isEnabled = isEn;
+        gUa.isRunning = isRun ? isRun : isEn;
         gUa.setEnabled = setEn;
         gUa.switchControlEnabled = (UABoolGetFn)dlsym(handle, "UASwitchControlIsEnabled");
         void *mkb = dlopen("/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag", RTLD_LAZY | RTLD_LOCAL);
@@ -389,7 +395,10 @@ static OskFacts facts(void) {
         .loginOrLocked = gLocked || atLoginWindow(),
         .displayOff = gDisplayOff,
         .lockNeedsInput = atLoginWindow() || gKeybagLocked,
-        .touchKeyboard = gTouchKeyboard,
+        .touchDevice = gTouchDevice != 0,
+        .touchSeen = gMode != 0 && gSeen == gMode,
+        .waiting = gWaiting,
+        .systemAsked = gSystemAsked,
     };
 }
 
@@ -397,66 +406,57 @@ static const char *stateName(enum OskState state) {
     return state == OSK_ON ? "on" : state == OSK_OFF ? "off" : "leave";
 }
 
+static const char *modeName(enum OskMode mode) {
+    return mode == OSK_ALWAYS ? "always" : mode == OSK_AUTO ? "auto" : "manual";
+}
+
 static void reconcile(const char *trigger);
 
-static dispatch_source_t gExit;  // of the touch keyboard's process, while there is one
-static pid_t gExitPid;
-
-static void watchExit(pid_t pid) {
-    if (gExit && gExitPid == pid) return;
-    if (gExit) dispatch_source_cancel(gExit);
-    gExitPid = pid;
-    dispatch_source_t source = gExit =
-        dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT, dispatch_get_main_queue());
-    dispatch_source_set_event_handler(source, ^{
-        dispatch_source_cancel(source);
-        if (gExit != source) return;
-        gExit = nil;
-        osk_touch_exited(&gTouchKeyboard);
-        reconcile("touch-exited");
+// 5 s, for PianoTouchKeyboard to start or to show, and for PianoKeyboard to report whether the cover is there.
+// While dark, wait until display-on so the window is not timed behind a dark panel.
+static void waitForAnswers(void) {
+    const unsigned mine = ++gWaitTurn;
+    if (gDisplayOff) {
+        gWaiting = false;
+        return;
+    }
+    gWaiting = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (mine != gWaitTurn) return;
+        gWaiting = false;
+        if (!gCoverKnown) {
+            refreshCoverAttached();
+            gCoverKnown = true;
+        }
+        if (gRunning) reconcile("waited");
     });
-    dispatch_activate(source);
 }
 
-static void startTouchKeyboard(void) {
-    NSWorkspaceOpenConfiguration *how = [NSWorkspaceOpenConfiguration configuration];
-    how.activates = how.addsToRecentItems = NO;
-    [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:@TOUCH_KEYBOARD_APP] configuration:how
-        completionHandler:^(NSRunningApplication *app, NSError *error) {
-            if (error) note("starting %s: %s", TOUCH_KEYBOARD_APP, error.description.UTF8String);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!error) return watchExit(app.processIdentifier);
-                gTouchKeyboard = OSK_TOUCH_FAILED;
-                reconcile("not-started");
-            });
-        }];
-}
-
-static void stopTouchKeyboard(void) {
-    NSArray<NSRunningApplication *> *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@TOUCH_KEYBOARD_ID];
-    // One that ends is no longer among them before its process is gone.
-    if (!apps.count && !gExit) gTouchKeyboard = OSK_TOUCH_ABSENT;
-    for (NSRunningApplication *app in apps) {
-        watchExit(app.processIdentifier);
-        [app terminate];
+static void clearWaitIfAnswered(enum OskMode mode) {
+    if (!gWaiting) return;
+    const OskFacts now = facts();
+    if (!now.coverUnknown &&
+        (now.keyboard || (now.touchDevice && (mode != OSK_ALWAYS || now.touchSeen)))) {
+        gWaiting = false;
+        ++gWaitTurn;
     }
 }
 
-static void setTouchKeyboard(bool on) {
-    NSDictionary *ours = @{(__bridge id)kTISPropertyBundleID: @TOUCH_KEYBOARD_ID};
-    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)ours, true));
-    if (!sources.count && on) {
-        const OSStatus error = TISRegisterInputSource((__bridge CFURLRef)[NSURL fileURLWithPath:@TOUCH_KEYBOARD_APP]);
-        if (error) note("registering %s: %d", TOUCH_KEYBOARD_APP, (int)error);
-        sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)ours, true));
+static void setMode(enum OskMode mode) {
+    if (gMode && (gMode & OSK_MODE_BITS) == mode) {
+        clearWaitIfAnswered(mode);
+        return;
     }
-    TISInputSourceRef source = (__bridge TISInputSourceRef)sources.firstObject;
-    if (!source && on) gTouchKeyboard = OSK_TOUCH_FAILED;
-    if (!source || CFBooleanGetValue(TISGetInputSourceProperty(source, kTISPropertyInputSourceIsSelected)) == on) return;
-    OSStatus error = on ? TISEnableInputSourceWithOptions(source, 2) : TISDeselectInputSource(source);
-    if (on && !error) error = TISSelectInputSource(source);
-    note("touch keyboard %s: %d", on ? "on" : "off", (int)error);
-    if (on && error) gTouchKeyboard = OSK_TOUCH_FAILED;
+    uint64_t stamp = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) & ~(uint64_t)OSK_MODE_BITS;
+    if (!stamp || stamp <= (gMode & ~(uint64_t)OSK_MODE_BITS)) stamp = (gMode & ~(uint64_t)OSK_MODE_BITS) + 4;
+    gMode = stamp | mode;
+    char name[64];
+    snprintf(name, sizeof(name), OSK_MODE_FORMAT, getuid());
+    notify_set_state(gModeToken, gMode);
+    notify_post(name);
+    note("touch keyboard %s", modeName(mode));
+    if (mode == OSK_ALWAYS && gTouchDevice) waitForAnswers();
+    else clearWaitIfAnswered(mode);
 }
 
 // The user's own choice of clicking by resting the pointer.
@@ -469,10 +469,11 @@ static bool dwellEnabled(void) {
 // switch is read afterwards.
 static void setSystemKeyboard(bool on) { gUa.setEnabled(on, dwellEnabled(), true, true); }
 
-// The switch as it is, not as this process remembers it. False: the preferences' server did not answer.
-static bool readSystemKeyboard(bool *on) {
+// The switch and Assistive Control's process as they are, not as this process remembers them. False: the preferences' server did not answer.
+static bool readSystemKeyboard(bool *on, bool *running) {
     const bool known = CFPreferencesAppSynchronize(UA_DOMAIN);
     *on = gUa.isEnabled();
+    *running = gUa.isRunning ? gUa.isRunning() : *on;
     return known;
 }
 
@@ -480,18 +481,20 @@ static bool readSystemKeyboard(bool *on) {
 static bool fitSystemKeyboard(const char *trigger) {
     const OskFacts now = facts();
     const enum OskState wanted = osk_target(now).system;
-    bool before, after;
-    bool known = readSystemKeyboard(&before);
-    if (osk_applied(&gSystem, wanted, known, before)) return true;
+    bool before, beforeRunning, after, afterRunning;
+    bool known = readSystemKeyboard(&before, &beforeRunning);
+    if (osk_applied(&gSystem, wanted, known, before, beforeRunning)) return true;
     after = before;
-    if (before != (wanted == OSK_ON)) {
+    afterRunning = beforeRunning;
+    const bool needWrite = (wanted == OSK_ON) ? !(before && beforeRunning) : (before || beforeRunning);
+    if (needWrite) {
         setSystemKeyboard(wanted == OSK_ON);
-        known = readSystemKeyboard(&after);
+        known = readSystemKeyboard(&after, &afterRunning);
     }
-    const bool applied = osk_applied(&gSystem, wanted, known, after);
-    note("trigger=%s keyboard=%d login-or-locked=%d display-off=%d lock-input=%d touch-keyboard=%d -> system keyboard %s, enabled=%d->%d%s",
-         trigger, now.keyboard, now.loginOrLocked, now.displayOff, now.lockNeedsInput, now.touchKeyboard == OSK_TOUCH_THERE,
-         stateName(wanted), before, after, applied ? "" : known ? ", not applied" : ", not known");
+    const bool applied = osk_applied(&gSystem, wanted, known, after, afterRunning);
+    note("trigger=%s keyboard=%d login-or-locked=%d display-off=%d lock-input=%d touch-keyboard=%d seen=%d waiting=%d asked=%d -> system keyboard %s, enabled=%d->%d running=%d->%d%s",
+         trigger, now.keyboard, now.loginOrLocked, now.displayOff, now.lockNeedsInput, now.touchDevice, now.touchSeen, now.waiting, now.systemAsked,
+         stateName(wanted), before, after, beforeRunning, afterRunning, applied ? "" : known ? ", not applied" : ", not known");
     return applied;
 }
 
@@ -509,34 +512,20 @@ static void tryAgain(void) {
 }
 
 static void reconcile(const char *trigger) {
+    if (gActive) setMode(osk_target(facts()).touch);
     if (!gUa.ready || !gActive) return;
-    const OskFacts before = facts();
-    const enum OskState touch = osk_target(before).touch;
-    if (touch != OSK_LEAVE) setTouchKeyboard(touch == OSK_ON);
-    // Preserve the retry on detach after a failed launch, without looping on launch errors.
-    const bool retryOnDetach = touch == OSK_OFF && gTouchKeyboard == OSK_TOUCH_FAILED;
-    const enum OskState app = osk_wants_touch_app(before) && !retryOnDetach ? OSK_ON : touch;
-    switch (osk_touch_step(&gTouchKeyboard, app)) {
-        case OSK_START: startTouchKeyboard(); break;
-        case OSK_STOP: stopTouchKeyboard(); break;
-        case OSK_NO_STEP: break;
-    }
-
     gTries = kTries;
     gUnconfirmed = !fitSystemKeyboard(trigger);
     tryAgain();
 }
 
 static void startPolicy(void) {
+    const OskFacts initial = facts();
+    if (!initial.displayOff && !initial.switchControl && !initial.keyboard &&
+        (initial.coverUnknown || !initial.touchDevice)) {
+        waitForAnswers();
+    }
     reconcile("startup");
-    if (gCoverKnown) return;
-    // A missing driver or silent MCU must not leave the login window without a way to type.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (gCoverKnown) return;
-        refreshCoverAttached();
-        gCoverKnown = true;
-        reconcile("cover-timeout");
-    });
 }
 
 // universalaccessd clears the keyboard's switch about 8 s after the login window starts, or WindowServer does again, and does not
@@ -564,6 +553,20 @@ static void removeOldMarks(void) {
         any = true;
     }
     if (any) CFPreferencesAppSynchronize(OWN_DOMAIN);
+    if (atLoginWindow()) {
+        CFPropertyListRef enabled = CFPreferencesCopyAppValue(CFSTR("AccessibilityEnabled"), ASSISTIVE_DOMAIN);
+        if (enabled) {
+            CFRelease(enabled);
+            CFPreferencesSetAppValue(CFSTR("AccessibilityEnabled"), NULL, ASSISTIVE_DOMAIN);
+            CFPreferencesAppSynchronize(ASSISTIVE_DOMAIN);
+        }
+        CFPropertyListRef login = CFPreferencesCopyAppValue(CFSTR("accessibilitySettings"), LOGINWINDOW_DOMAIN);
+        if (login) {
+            CFRelease(login);
+            CFPreferencesSetAppValue(CFSTR("accessibilitySettings"), NULL, LOGINWINDOW_DOMAIN);
+            CFPreferencesAppSynchronize(LOGINWINDOW_DOMAIN);
+        }
+    }
 }
 
 static void coverInterestCallback(void *ctx, io_service_t service, natural_t messageType, void *argument) {
@@ -620,9 +623,18 @@ static void lockCallback(CFNotificationCenterRef center, void *observer, CFNotif
     (void)object;
     (void)userInfo;
     gLocked = CFEqual(name, SCREEN_LOCKED);
+    gSystemAsked = false;
     refreshKeybagLocked();
     syncWakeDevices();
     reconcile(gLocked ? "locked" : "unlocked");
+}
+
+static void screenshotKeysPressed(void) {
+    if (!gRunning || !gActive || gDisplayOff) return;
+    const OskFacts now = facts();
+    if (!now.loginOrLocked || !now.lockNeedsInput) return;
+    gSystemAsked = !gSystemAsked;
+    reconcile("screenshot-keys");
 }
 
 static void keybagCallback(CFNotificationCenterRef center, void *observer, CFNotificationName name, const void *object,
@@ -673,9 +685,24 @@ static void declareUserActivity(void) {
 static void setDisplayOff(bool off) {
     if (gDisplayOff == off) return;
     gDisplayOff = off;
+    if (off) {
+        gSystemAsked = false;
+        if (gWaiting) {
+            gWaiting = false;
+            ++gWaitTurn;
+        }
+    }
     refreshKeybagLocked();
     syncWakeDevices();
-    if (gRunning) reconcile(off ? "display-off" : "display-on");
+    if (gRunning) {
+        if (!off) {
+            const OskFacts now = facts();
+            if (!now.switchControl && !now.keyboard && (now.coverUnknown || !now.touchDevice)) {
+                waitForAnswers();
+            }
+        }
+        reconcile(off ? "display-off" : "display-on");
+    }
 }
 
 static void refreshDisplayOff(void) {
@@ -972,7 +999,7 @@ static void drainHidMatched(io_iterator_t iterator, bool notifyReconcile) {
         IOObjectRelease(s);
         if (isTouchKeyboard(&info)) {
             gTouchDevice = info.regId;
-            gTouchKeyboard = OSK_TOUCH_THERE;
+            if (gWaiting && (gLocked || atLoginWindow())) waitForAnswers();
             changed = true;
         }
         if (isExternal && addExternalKeyboard(&info)) {
@@ -997,7 +1024,9 @@ static void drainHidTerminated(io_iterator_t iterator, bool notifyReconcile) {
         removeWakeDevice(regId);
         if (regId == gTouchDevice) {
             gTouchDevice = 0;
-            osk_touch_gone(&gTouchKeyboard);
+            gWaiting = false;
+            ++gWaitTurn;
+            gMode = 0;  // the next one is asked anew
             changed = true;
         }
         ExternalKeyboard removed;
@@ -1048,7 +1077,8 @@ static void sessionActive(bool active) {
 
 static void probe(void) {
     gCoverKnown = true;  // one-shot snapshot
-    gTouchKeyboard = OSK_TOUCH_FAILED;
+    notify_get_state(gModeToken, &gMode);
+    notify_get_state(gSeenToken, &gSeen);
     readLocked();
     refreshKeybagLocked();
     refreshDisplayOff();
@@ -1059,7 +1089,8 @@ static void probe(void) {
     printf("  session: %s\n", atLoginWindow() ? "loginwindow" : "aqua");
     printf("  backend: %s\n", gUa.ready ? gUa.library : gUa.error);
     if (gUa.ready)
-        printf("  system keyboard: enabled=%d switch-control=%d dwell=%d\n", gUa.isEnabled(),
+        printf("  system keyboard: enabled=%d running=%d switch-control=%d dwell=%d\n", gUa.isEnabled(),
+               gUa.isRunning ? gUa.isRunning() : gUa.isEnabled(),
                gUa.switchControlEnabled && gUa.switchControlEnabled(), dwellEnabled());
     printf("  cover: %s %s=%d\n", cover ? "found" : "absent", COVER_ATTACH_KEY, gCoverAttached);
     if (cover) IOObjectRelease(cover);
@@ -1073,7 +1104,7 @@ static void probe(void) {
             inspectHidDevice(s, &info, &hasUsage, &isExternal);
             IOObjectRelease(s);
             if (isExternal) addExternalKeyboard(&info);
-            if (isTouchKeyboard(&info)) gTouchKeyboard = OSK_TOUCH_THERE;
+            if (isTouchKeyboard(&info)) gTouchDevice = info.regId;
             if (!hasUsage) continue;
             printf("    reg=%#llx class=%s vid=%#06x pid=%#06x primary=%u/%u transport=%s product=\"%s\" external=%s\n",
                    (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId, info.primaryUsagePage, info.primaryUsage,
@@ -1084,9 +1115,9 @@ static void probe(void) {
     const OskFacts now = facts();
     const OskTarget target = osk_target(now);
     printf("  external-keyboards: %u\n", gExternalCount);
-    printf("  login-or-locked=%d display-off=%d lock-needs-input=%d touch-keyboard=%d\n",
-           now.loginOrLocked, now.displayOff, now.lockNeedsInput, now.touchKeyboard == OSK_TOUCH_THERE);
-    printf("  target: touch=%s system=%s\n", stateName(target.touch), stateName(target.system));
+    printf("  login-or-locked=%d display-off=%d lock-needs-input=%d touch-keyboard=%d seen=%d\n",
+           now.loginOrLocked, now.displayOff, now.lockNeedsInput, now.touchDevice, now.touchSeen);
+    printf("  target: touch=%s system=%s\n", modeName(target.touch), stateName(target.system));
 }
 
 int main(int argc, char **argv) {
@@ -1103,16 +1134,22 @@ int main(int argc, char **argv) {
 
         gLog = os_log_create("com.unixnu.piano", "osk");
         loadUaBackend();
+        // Held for good: the state of a notification is gone with its last listener.
+        char name[64];
+        snprintf(name, sizeof(name), OSK_MODE_FORMAT, getuid());
+        notify_register_check(name, &gModeToken);
+        snprintf(name, sizeof(name), OSK_SEEN_FORMAT, getuid());
+        notify_register_dispatch(name, &gSeenToken, dispatch_get_main_queue(), ^(int token) {
+            notify_get_state(token, &gSeen);
+            if (gRunning) reconcile("touch-keyboard-seen");
+        });
 
         if (doProbe) {
             probe();
             return gUa.ready ? 0 : 1;
         }
 
-        if (!gUa.ready) {
-            note("%s; exiting cleanly", gUa.error);
-            return 0;
-        }
+        if (!gUa.ready) note("%s: PianoTouchKeyboard has no substitute", gUa.error);
 
         gPort = IONotificationPortCreate(kIOMainPortDefault);
         if (!gPort) {
@@ -1175,11 +1212,13 @@ int main(int argc, char **argv) {
         refreshKeybagLocked();
         refreshDisplayOff();
 
+        watchScreenshotKeys(^{ screenshotKeysPressed(); });
+
         removeOldMarks();
         gRunning = true;
         syncWakeDevices();
         note("started (session=%s cover=%s ext=%u touch-keyboard=%d locked=%d system-keyboard=%d)",
-             atLoginWindow() ? "loginwindow" : "aqua", !gCoverKnown ? "unknown" : gCoverAttached ? "attached" : "away", gExternalCount, gTouchKeyboard == OSK_TOUCH_THERE, gLocked, gUa.isEnabled());
+             atLoginWindow() ? "loginwindow" : "aqua", !gCoverKnown ? "unknown" : gCoverAttached ? "attached" : "away", gExternalCount, gTouchDevice != 0, gLocked, gUa.ready && gUa.isEnabled());
         startPolicy();
         if (atLoginWindow()) settle(15);
         // The distributed center delivers on the main run loop, which also drains the main queue.

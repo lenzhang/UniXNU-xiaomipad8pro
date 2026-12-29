@@ -232,77 +232,75 @@ static inline bool osk_types_letters(const uint8_t *d, size_t length) {
     return letters && (!mouse || lights);
 }
 
-// PianoTouchKeyboard's application, as far as it has been heard of.
-enum OskTouch {
-    OSK_TOUCH_ABSENT,    // the system starts it only when a text first has the focus, so the daemon does
-    OSK_TOUCH_STARTING,
-    OSK_TOUCH_THERE,     // its HID device is
-    OSK_TOUCH_STOPPING,  // it was told to end: a physical keyboard is there
-    OSK_TOUCH_FAILED,    // until its device is there after all, or a physical keyboard was
-};
-
-typedef struct {
-    bool switchControl;  // it draws a keyboard of its own
-    bool keyboard;       // the cover's or an external one
-    bool coverUnknown;   // waiting for the first WN8030 report
-    bool loginOrLocked;  // no input method runs there, the system's keyboard does
-    bool displayOff;     // never launch or keep Assistive Control behind a dark panel
-    bool lockNeedsInput; // at loginwindow, or keybag is locked so a password prompt will stand
-    enum OskTouch touchKeyboard;
-} OskFacts;
-
 enum OskState { OSK_LEAVE, OSK_ON, OSK_OFF };
 
+// What raises PianoTouchKeyboard: its menu bar icon alone, a finger in a text too, or nothing has to, where there is no focus to
+// follow. Two bits.
+enum OskMode { OSK_MANUAL, OSK_AUTO, OSK_ALWAYS };
+enum { OSK_MODE_BITS = 3 };
+
+// The two notifications between piano-osk and PianoTouchKeyboard, of one login session. The state of the first is the mode in the
+// low bits of the time it was set at. PianoTouchKeyboard makes the same number the state of the second once its window shows in
+// that mode.
+#define OSK_MODE_FORMAT "user.uid.%u.com.unixnu.piano.osk.mode"
+#define OSK_SEEN_FORMAT "user.uid.%u.com.unixnu.piano.osk.seen"
+
 typedef struct {
-    enum OskState touch;   // PianoTouchKeyboard
-    enum OskState system;  // the Accessibility Keyboard
+    bool switchControl;   // it draws a keyboard of its own
+    bool keyboard;        // the cover's or an external one
+    bool coverUnknown;    // waiting for the first WN8030 report
+    bool loginOrLocked;   // no input method runs there
+    bool displayOff;      // never raise a keyboard behind a dark panel
+    bool lockNeedsInput;  // at loginwindow, or keybag is locked so a password prompt will stand
+    bool touchDevice;     // PianoTouchKeyboard's HID device is there
+    bool touchSeen;       // it answered the present mode
+    bool waiting;         // it still has time to
+    bool systemAsked;     // the screenshot keys were pressed at the login or lock screen
+} OskFacts;
+
+typedef struct {
+    enum OskMode touch;     // PianoTouchKeyboard
+    enum OskState system;   // the Accessibility Keyboard
 } OskTarget;
 
 static inline OskTarget osk_target(OskFacts now) {
-    OskTarget target = {OSK_LEAVE, OSK_LEAVE};
-    if (now.switchControl || (now.coverUnknown && !now.keyboard)) return target;
-    if (now.keyboard) {
-        target.touch = target.system = OSK_OFF;
-    } else {
-        if (!now.loginOrLocked) target.touch = OSK_ON;
-        const bool lockSystem = now.loginOrLocked && now.lockNeedsInput;
-        // Not while ours is starting, nor while dark or in a grace-period dim without a password prompt.
-        target.system = !now.displayOff && (lockSystem || (!now.loginOrLocked && now.touchKeyboard == OSK_TOUCH_FAILED))
-            ? OSK_ON
-            : OSK_OFF;
-    }
-    return target;
+    if (now.switchControl) return (OskTarget){OSK_MANUAL, OSK_LEAVE};
+    if (now.displayOff || (now.loginOrLocked && !now.lockNeedsInput)) return (OskTarget){OSK_MANUAL, OSK_OFF};
+    if (now.systemAsked && now.loginOrLocked) return (OskTarget){OSK_MANUAL, OSK_ON};
+    if (now.keyboard || now.coverUnknown) return (OskTarget){OSK_MANUAL, OSK_OFF};
+    const enum OskMode touch = now.loginOrLocked ? OSK_ALWAYS : OSK_AUTO;
+    // Without a keyboard a locked tablet stays locked: there only a window that shows will do.
+    const bool works = now.touchDevice && (now.touchSeen || !now.loginOrLocked);
+    return (OskTarget){touch, (works || now.waiting) ? OSK_OFF : OSK_ON};
 }
 
-// The menu bar belongs to the application. Input source selection controls automatic raising separately.
-static inline bool osk_wants_touch_app(OskFacts now) {
-    return !now.switchControl && !now.loginOrLocked;
+// When PianoTouchKeyboard is up: a finger raises it, the focus only says where the text goes.
+typedef struct {
+    enum OskMode mode;
+    bool up;
+    bool text;     // the focus is where text can go
+    bool pointer;  // the last press was a mouse's, not a finger's or the pen's
+} OskRise;
+
+static inline void osk_set_mode(OskRise *k, enum OskMode mode) {
+    if (mode != k->mode) k->up = mode == OSK_ALWAYS || (mode == OSK_AUTO && k->text);
+    k->mode = mode;
 }
 
-enum OskTouchStep { OSK_NO_STEP, OSK_START, OSK_STOP };
-
-// On the lock screen with a physical keyboard, keep the existing orderly shutdown and wait for process exit.
-static inline enum OskTouchStep osk_touch_step(enum OskTouch *touch, enum OskState wanted) {
-    if (wanted == OSK_ON && *touch == OSK_TOUCH_ABSENT) {
-        *touch = OSK_TOUCH_STARTING;
-        return OSK_START;
-    }
-    if (wanted == OSK_OFF && (*touch == OSK_TOUCH_THERE || *touch == OSK_TOUCH_STOPPING)) {
-        *touch = OSK_TOUCH_STOPPING;
-        return OSK_STOP;
-    }
-    if (wanted == OSK_OFF && *touch == OSK_TOUCH_FAILED) *touch = OSK_TOUCH_ABSENT;
-    return OSK_NO_STEP;
+static inline void osk_pressed(OskRise *k, bool pointer) {
+    k->pointer = pointer;
+    if (!pointer && k->mode == OSK_ALWAYS) k->up = true;
 }
 
-// Its HID device has gone. One that was told to end is over only with its process: until then the system would hand out the old one.
-static inline void osk_touch_gone(enum OskTouch *touch) {
-    if (*touch == OSK_TOUCH_THERE) *touch = OSK_TOUCH_FAILED;
+static inline void osk_focused(OskRise *k, bool text) {
+    k->text = text;
+    if (k->mode == OSK_AUTO) k->up = text && (k->up || !k->pointer);
 }
 
-static inline void osk_touch_exited(enum OskTouch *touch) {
-    if (*touch == OSK_TOUCH_STOPPING) *touch = OSK_TOUCH_ABSENT;
-    else if (*touch == OSK_TOUCH_STARTING) *touch = OSK_TOUCH_FAILED;
+// The focus is where it was before a finger came down: a tap in the text puts the caret somewhere or finds an empty field, a
+// scroll does neither, and a selection is made to be copied.
+static inline void osk_looked(OskRise *k, bool selection, bool moved, bool blank) {
+    if (k->mode == OSK_AUTO && k->text && !selection && (moved || blank)) k->up = true;
 }
 
 // The system's keyboard: what was wanted of it last, and whether that has been seen since.
@@ -312,10 +310,12 @@ typedef struct {
 } OskSystem;
 
 // With what is wanted now and the switch as it reads, before a write and after it: false, it is not as it should be. KNOWN: the
-// preferences' server gave the reading; without that nothing is confirmed. Where it is
-// the only way to type it comes back whenever it is closed; otherwise it is closed once and is then the user's to open.
-static inline bool osk_applied(OskSystem *system, enum OskState wanted, bool known, bool enabled) {
-    if (wanted == OSK_LEAVE || (known && enabled == (wanted == OSK_ON))) system->applied = true;
+// preferences' server gave the reading; without that nothing is confirmed. ENABLED is the setting, RUNNING its process: one can be
+// there without the other. Where it is the only way to type it comes back whenever it is closed; otherwise it is closed once and is
+// then the user's to open.
+static inline bool osk_applied(OskSystem *system, enum OskState wanted, bool known, bool enabled, bool running) {
+    const bool matches = wanted == OSK_ON ? (enabled && running) : (!enabled && !running);
+    if (wanted == OSK_LEAVE || (known && matches)) system->applied = true;
     else if (wanted == OSK_ON || wanted != system->wanted) system->applied = false;
     system->wanted = wanted;
     return system->applied;

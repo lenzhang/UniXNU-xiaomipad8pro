@@ -251,27 +251,62 @@ def run_tests():
         }, fmt=plistlib.FMT_BINARY))
         bh_clean.write_bytes(plistlib.dumps({"Unrelated": "intact"}, fmt=plistlib.FMT_BINARY))
 
+        sys_lw = h.root / "Library/Preferences/com.apple.loginwindow.plist"
+        sys_lw.parent.mkdir(parents=True, exist_ok=True)
+        sys_lw.write_bytes(plistlib.dumps({
+            "autoLoginUser": "owner",
+            "accessibilitySettings": {"virtualKeyboardOnOff": True, "AssistiveControlType": 2},
+        }, fmt=plistlib.FMT_BINARY))
+        root_prefs = h.root / "private/var/root/Library/Preferences"
+        root_prefs.mkdir(parents=True, exist_ok=True)
+        root_ua = root_prefs / "com.apple.universalaccess.plist"
+        root_ac = root_prefs / "com.apple.AssistiveControl.plist"
+        root_ua.write_bytes(plistlib.dumps({
+            "virtualKeyboardOnOff": True,
+            "virtualKeyboardEnabledByAccessibility": True,
+            "reduceTransparency": True,
+        }, fmt=plistlib.FMT_BINARY))
+        root_ac.write_bytes(plistlib.dumps({"AccessibilityEnabled": True, "PanelFrame": "kept"}, fmt=plistlib.FMT_BINARY))
+        ua501 = home501 / "Library/Preferences/com.apple.universalaccess.plist"
+        ac501 = home501 / "Library/Preferences/com.apple.AssistiveControl.plist"
+        ua501.write_bytes(plistlib.dumps({
+            "virtualKeyboardOnOff": True,
+            "virtualKeyboardEnabledByAccessibility": True,
+            "dwellEnabled": True,
+        }, fmt=plistlib.FMT_BINARY))
+        ac501.write_bytes(plistlib.dumps({"AccessibilityEnabled": True, "CustomPanel": 1}, fmt=plistlib.FMT_BINARY))
+
         state = h.root / "private/var/db/piano-userland/desktop-ux"
         state.mkdir(parents=True, exist_ok=True)
         receipt = state / "clean-desktop-v100"
+        osk_receipt = state / "clean-osk-v110"
         (state / "off").touch()
         h.reset_db()
         r8 = h.run()
         assert r8.returncode == 0, r8.stdout + r8.stderr
         assert h.calls() == [], h.calls()
         assert "kill switch" in (state / "log").read_text()
-        assert not receipt.exists()
+        assert not receipt.exists() and not osk_receipt.exists()
         assert plistlib.loads(lw501.read_bytes())["TALLogoutSavesState"] is True
         assert "TALAppsToRelaunchAtLogin" in plistlib.loads(bh_relaunch.read_bytes())
+        assert "accessibilitySettings" in plistlib.loads(sys_lw.read_bytes())
+        assert plistlib.loads(ua501.read_bytes())["virtualKeyboardOnOff"] is True
 
-        # 9. Clean empty desktop one-time upgrade seeding: once kill switch is removed, every local user (uid >= 501)
-        #    gets TALLogoutSavesState=false, LoginwindowLaunchesRelaunchApps=false, NSQuitAlwaysKeepsWindows=false,
-        #    and ByHost TALAppsToRelaunchAtLogin cleared, preserving other keys and writing the receipt.
+        # 9. Clean empty desktop + v1.1.0 OSK retirement one-time upgrade seeding: once kill switch is removed, every
+        #    local user (uid >= 501) gets TALLogoutSavesState=false, LoginwindowLaunchesRelaunchApps=false,
+        #    NSQuitAlwaysKeepsWindows=false, ByHost TALAppsToRelaunchAtLogin cleared, and lingering v1.0.0 Accessibility
+        #    Keyboard flags removed while preserving dwellEnabled / reduceTransparency / autoLoginUser.
         (state / "off").unlink()
         h.reset_db()
         r9 = h.run()
         assert r9.returncode == 0, r9.stdout + r9.stderr
-        assert receipt.is_file()
+        assert receipt.is_file() and osk_receipt.is_file()
+        assert plistlib.loads(sys_lw.read_bytes()) == {"autoLoginUser": "owner"}
+        assert plistlib.loads(root_ua.read_bytes()) == {"reduceTransparency": True}
+        assert plistlib.loads(root_ac.read_bytes()) == {"PanelFrame": "kept"}
+        assert plistlib.loads(ua501.read_bytes()) == {"dwellEnabled": True}
+        assert plistlib.loads(ac501.read_bytes()) == {"CustomPanel": 1}
+        assert not (home502 / "Library/Preferences/com.apple.universalaccess.plist").exists()
         assert plistlib.loads(lw501.read_bytes()) == {
             "TALLogoutSavesState": False,
             "LoginwindowLaunchesRelaunchApps": False,

@@ -837,7 +837,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-osk"
-about = "the on-screen keyboard (docs/on-screen-keyboard.md; from the sister tablet port, tooling/native/piano-osk/NOTICE): without the cover's or an external keyboard PianoTouchKeyboard, an input method of the palette kind, rises when a text field takes the focus and types as a HID keyboard; at the login window and on the lock screen it is the system's Accessibility Keyboard. piano-osk, a task of PianoHelper in both sessions, decides which"
+about = "the on-screen keyboard (docs/on-screen-keyboard.md; from the sister tablet port, tooling/native/piano-osk/NOTICE): without the cover's or an external keyboard PianoTouchKeyboard serves the desktop (as a palette input method raised by a finger or pen in a text field), the login window and the lock screen (in a SkyLight space above loginwindow), with landscape split thumb halves and Power+Volume-Down screenshot/fallback support; piano-osk sets its mode and falls back to the system's Accessibility Keyboard if ours does not start or show within 5 s"
 default_on = true
 
 [[unit.file]]

@@ -35,6 +35,7 @@ set -u
 R=${PIANO_USERLAND_ROOT:-}
 D=$R/private/var/db/piano-userland/desktop-ux
 CLEAN_STAMP=$D/clean-desktop-v100
+OSK_STAMP=$D/clean-osk-v110
 NOCHOWN=${PIANO_USERLAND_NOCHOWN:-0}
 [ -z "$R" ] || NOCHOWN=1
 # label:plist-stem, one entry a line; the plist is $R/System/Library/LaunchDaemons/<stem>.plist (system) resp.
@@ -144,6 +145,71 @@ seed_clean_desktop() {
   fi
 }
 
+remove_plist_keys() {   # plist, uid, gid, mode, keys...
+  p=$1; u=$2; g=$3; m=$4; shift 4
+  [ -f "$p" ] || return 0
+  changed=0
+  for k; do
+    if /usr/bin/plutil -type "$k" "$p" > /dev/null 2>&1; then changed=1; break; fi
+  done
+  [ "$changed" = 1 ] || return 0
+  tmp="$p.piano-new"
+  rm -f "$tmp"
+  cp -p "$p" "$tmp" || return 1
+  for k; do
+    if /usr/bin/plutil -type "$k" "$tmp" > /dev/null 2>&1; then
+      /usr/bin/plutil -remove "$k" "$tmp" || { rm -f "$tmp"; return 1; }
+    fi
+  done
+  own_file "$tmp" "$u" "$g" "$m" && mv -f "$tmp" "$p" || { rm -f "$tmp"; return 1; }
+}
+
+# One-time v1.1.0 upgrade cleanup: v1.0.0 used macOS's black Accessibility Keyboard at loginwindow and lock screen;
+# PianoTouchKeyboard now serves all three. Clear lingering virtualKeyboardOnOff / AssistiveControl AccessibilityEnabled
+# and loginwindow accessibilitySettings once so upgraded tablets never flash the old black keyboard, while preserving
+# dwellEnabled, reduceTransparency and any later choice the user makes.
+retire_legacy_osk() {
+  [ -e "$OSK_STAMP" ] && return 0
+  users_dir="$R/private/var/db/dslocal/nodes/Default/users"
+  [ -d "$users_dir" ] || return 0
+  seeded=0
+  failed=0
+  remove_plist_keys "$R/Library/Preferences/com.apple.loginwindow.plist" 0 0 644 accessibilitySettings || failed=1
+  remove_plist_keys "$R/private/var/root/Library/Preferences/com.apple.universalaccess.plist" 0 0 600 \
+    virtualKeyboardOnOff virtualKeyboardEnabledByAccessibility || failed=1
+  remove_plist_keys "$R/private/var/root/Library/Preferences/com.apple.AssistiveControl.plist" 0 0 600 \
+    AccessibilityEnabled || failed=1
+  for f in "$users_dir"/*.plist; do
+    [ -f "$f" ] || continue
+    u=$(/usr/bin/plutil -extract uid.0 raw -o - "$f" 2>/dev/null) || continue
+    [ "$u" -ge 501 ] 2>/dev/null || continue
+    h=$(/usr/bin/plutil -extract home.0 raw -o - "$f" 2>/dev/null) || continue
+    case $h in ''|/var/empty|/private/var/empty) continue ;; esac
+    [ -d "$R$h" ] || continue
+    gid=$(/usr/bin/plutil -extract gid.0 raw -o - "$f" 2>/dev/null) || gid=20
+    seeded=$((seeded + 1))
+    remove_plist_keys "$R$h/Library/Preferences/com.apple.universalaccess.plist" "$u" "$gid" 600 \
+      virtualKeyboardOnOff virtualKeyboardEnabledByAccessibility || failed=1
+    remove_plist_keys "$R$h/Library/Preferences/com.apple.AssistiveControl.plist" "$u" "$gid" 600 \
+      AccessibilityEnabled || failed=1
+    if [ -z "$R" ] && launchctl print "gui/$u" > /dev/null 2>&1; then
+      /usr/bin/sudo -u "#$u" /usr/bin/defaults delete com.apple.universalaccess virtualKeyboardOnOff > /dev/null 2>&1 || true
+      /usr/bin/sudo -u "#$u" /usr/bin/defaults delete com.apple.universalaccess virtualKeyboardEnabledByAccessibility > /dev/null 2>&1 || true
+      /usr/bin/sudo -u "#$u" /usr/bin/defaults delete com.apple.AssistiveControl AccessibilityEnabled > /dev/null 2>&1 || true
+    fi
+  done
+  if [ -z "$R" ] && [ "$seeded" -gt 0 ]; then
+    /usr/bin/defaults delete /Library/Preferences/com.apple.loginwindow accessibilitySettings > /dev/null 2>&1 || true
+    /usr/bin/defaults delete com.apple.universalaccess virtualKeyboardOnOff > /dev/null 2>&1 || true
+    /usr/bin/defaults delete com.apple.universalaccess virtualKeyboardEnabledByAccessibility > /dev/null 2>&1 || true
+    /usr/bin/defaults delete com.apple.AssistiveControl AccessibilityEnabled > /dev/null 2>&1 || true
+  fi
+  if [ "$seeded" -gt 0 ] && [ "$failed" -eq 0 ]; then
+    : > "$OSK_STAMP"
+    say "retired lingering v1.0.0 Accessibility Keyboard defaults (PianoTouchKeyboard serves login, lock and desktop)"
+  fi
+}
+
 disabled() {   # domain, label. No answer counts as no: launchd itself refuses to bootstrap a disabled job
   launchctl print-disabled "$1" 2>/dev/null | grep -Fq "\"$2\" => disabled"
 }
@@ -202,5 +268,6 @@ if [ -e "$D/off" ]; then
 fi
 mkdir -p "$D" 2>/dev/null || { echo "piano-desktop-ux: cannot create $D" >&2; exit 1; }
 seed_clean_desktop
+retire_legacy_osk
 apply
 say "done (pid $$): the desktop UX daemons and agents looked after (Game Mode, gamepads, Stage Manager, Notification Center, Focus)"

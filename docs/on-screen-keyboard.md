@@ -1,28 +1,36 @@
 # The on-screen keyboard
 
-Without the keyboard cover and without an external keyboard, a tap into a text field raises a keyboard across the bottom of the
-screen; a tap elsewhere, or a keyboard, sends it away. The code is `tooling/native/piano-osk`, taken from the sister tablet port
-(`NOTICE` there: repository, commit, what was changed).
+Without the keyboard cover and without an external keyboard, `PianoTouchKeyboard` serves the desktop, the login window and the lock
+screen: on the desktop a finger or the pen in a text field raises it across the bottom of the screen (a mouse click alone does not);
+at the login window and on the password lock screen it stands at the top of the screen in a SkyLight space above `loginwindow`'s. The
+code is `tooling/native/piano-osk`, taken from the sister tablet port (`NOTICE` there: repository, commits, what was changed).
 
 | Where | Keyboard |
 | --- | --- |
-| the cover attached, or a USB or Bluetooth keyboard | menu bar toggle on the desktop, no automatic keyboard |
-| desktop | `PianoTouchKeyboard`, in `/Library/Input Methods` |
-| login window, lit password lock screen | the system's Accessibility Keyboard: no input method runs there |
-| display off, or display-dim grace shield (keybag unlocked) | none: Accessibility Keyboard stays off while dark and when no password is asked |
-| desktop, when `PianoTouchKeyboard` does not start or dies | the system's Accessibility Keyboard, until ours is back |
+| the cover attached, or a USB or Bluetooth keyboard | manual mode (`OSK_MANUAL`): menu bar toggle on the desktop, no automatic keyboard |
+| desktop, no physical keyboard | `PianoTouchKeyboard` (`OSK_AUTO`), in `/Library/Input Methods`, raised by a finger or the pen in a text field |
+| login window, lit password lock screen | `PianoTouchKeyboard` (`OSK_ALWAYS`), at the top of the screen in a space above `loginwindow` |
+| display off, or display-dim grace shield (keybag unlocked) | none: neither keyboard rises behind a dark screen or when no password is asked |
+| `PianoTouchKeyboard` does not start or show within 5 s | the system's Accessibility Keyboard, until ours is back |
+| Power + Volume Down pressed at login window or lock screen | toggles to the system's Accessibility Keyboard, and back on the next press |
 | Switch Control on | left alone: it draws its own |
 
-**`PianoTouchKeyboard.app`** is an input method of the palette kind: it works beside the user's own input method (Pinyin composes as
-with a real keyboard), and the text system tells it when the focus enters or leaves a text. It types as a HID keyboard made with
-`IOHIDUserDevice`, one bit for each key, so several fingers count at once, a held key repeats as the system does it, and a tapped
-shift holds for the next key. When the text would be under it, it stands at the top. Its key at the lower right sends it away until
-the focus changes; the keyboard symbol in the menu bar raises it or sends it away. A tap into the field that already has the focus
-does not raise it again: the menu bar does.
+**`PianoTouchKeyboard.app`** is started by `PianoHelper session` in both `LoginWindow` and `Aqua` sessions (`tasks.h`). On the desktop
+it is an input method of the palette kind as well: it works beside the user's own input method (Pinyin composes as with a real
+keyboard), and the text system tells it when the focus enters or leaves a text. It types as a HID keyboard made with
+`IOHIDUserDevice`, one bit for each key, so several fingers count at once, a held key repeats as the system does it, a tapped
+modifier holds for the next key, and a modifier tapped twice sends a release before its second press (so double-Control shortcuts such
+as Dictation work). When the text would be under it — and always at the login window and on the lock screen — it stands at the top.
+Tapping its hide key at the lower right lowers it; in landscape, **holding** the hide key splits the keyboard at `6|7`, `T|Y`, `G|H`
+and `B|N` into two thumb halves at the screen edges with square keys (remembered across sessions), and holding it again joins them;
+portrait always shows the whole keyboard. On the desktop, tapping inside an already-focused field (when it moves the caret or taps an
+empty field, not when scrolling or selecting text) raises a lowered keyboard again, and the keyboard symbol in the menu bar raises or
+lowers it at any time. When unlocked on the desktop, pressing **Power + Volume Down** (`PianoInput`'s `"piano-input-screenshots"`)
+types `⇧⌘3` through `PianoTouchKeyboard`'s HID device so the system's screenshot shortcut stays the user's to customize.
 
-**The look** is that of a large iPad's keyboard (`TouchBoard.m`): the full width of the screen, light or dark with the system, caps
-over one blurred backdrop, a sign and its shifted one on the same key. A Mac needs more keys: esc, control, option, command, arrows.
-There is one command key, on the left. At 1600 x 1068 points a letter key is 15 x 12.6 mm, in portrait 10 x 10 mm.
+**The look** is that of a large iPad's keyboard (`TouchBoard.m`): light or dark with the system, caps over a frosted blurred backdrop,
+a sign and its shifted one on the same key. A Mac needs more keys: esc, control, option, command, arrows. There is one command key, on
+the left. At 1600 x 1068 points a letter key is 15 x 12.6 mm whole, or 10.2 x 10.2 mm in landscape split mode and portrait.
 
 - A letter held shows its accented forms above it; slide to one and lift. Only forms the current layout can type are there (ABC:
   those of Western Europe; ABC Extended: the rest too), because they go out as its own keystrokes. With an input method such as
@@ -34,17 +42,13 @@ There is one command key, on the left. At 1600 x 1068 points a letter key is 15 
 Every cap and legend is a picture that is drawn once for a size and an appearance; a key press swaps one. At rest nothing runs. The
 window server blurs what is behind the keyboard again when that changes.
 
-**`piano-osk`** decides which keyboard there is. It is a task of PianoHelper in the desktop session and at the login window
-([startup-jobs.md](startup-jobs.md)); its rules are `OskPolicy.h`. It waits for events: the cover driver's
-`piano-keyboard-attached`, keyboards that come and go, the screen's lock, Universal Access's change notice. A mouse with programmable keys and no lock LED outputs
-leaves automatic keyboard display enabled. With a physical keyboard the desktop keeps the menu bar app running and deselects its input source.
-At startup the daemon waits for the first cover report before enabling a keyboard automatically. After five seconds without a report
-it proceeds as if the cover were absent. At the login window it also looks at the switch every 2 s for the first 30 s, because
-`universalaccessd` clears it there about 8 s after the start. After each write of the switch it reads it back from the preferences'
-server. One that did not take, or that the server did not confirm, is tried again four times, 2 s apart; after that a keyboard that
-should go waits for the next event, and one that is the only way to type is tried every 5 s until it is there. Once it is, no timer
-runs. On waking, and when a session gets the screen back from another user's, it looks at the lock, the cover and the keyboards again;
-a session behind another one switches nothing.
+**`piano-osk`** decides which mode `PianoTouchKeyboard` runs in (`OSK_MANUAL`, `OSK_AUTO`, `OSK_ALWAYS` via Darwin notification state
+`user.uid.<uid>.com.unixnu.piano.osk.mode`) and whether the fallback system Accessibility Keyboard is needed. It is a task of
+PianoHelper in the desktop session and at the login window ([startup-jobs.md](startup-jobs.md)); its rules are `OskPolicy.h`. At the
+login window and on the lock screen `PianoTouchKeyboard` confirms via `user.uid.<uid>.com.unixnu.piano.osk.seen` once its window stands
+in front of `loginwindow`; if its HID device or that confirmation does not arrive within 5 s, `piano-osk` turns on the system's
+Accessibility Keyboard (`UAVirtualKeyboardIsEnabled` and `_UniversalAccessAssistiveControlIsRunning`). Pressing **Power + Volume Down**
+at the login window or on the lock screen also toggles to the system's Accessibility Keyboard immediately, and back on a second press.
 
 **Settings.** It writes the system keyboard's switch (`com.apple.universalaccess` `virtualKeyboardOnOff`, through Apple's
 `UAVirtualKeyboardSetEnabled`), only where the table says that keyboard is needed or was, and its own input source. It

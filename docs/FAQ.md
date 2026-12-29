@@ -47,6 +47,14 @@ macOS 丢失后先恢复能启动的 Piano 系统及匹配的启动链，再尝�
 
 [PianoKeyboard](../package/PianoKeyboard/PianoKeyboard.cpp) 通过触点提供 I2C 键盘（[HID 标识](../package/PianoKeyboard/HidDescriptors.h) `0x1af4:0x504b`，页 1，用途 6）。[Wn8030Piano.h](../package/PianoKeyboard/Wn8030Piano.h) 透传修饰位，可选右 Control 功能键行。此盖拆下后通过蓝牙工作的能力尚未验证。独立蓝牙键盘有自己的映射。固件阶段操作见[切换系统](INSTALL.md#切换系统)。
 
+## 没有键盘怎么打字、怎么截图
+
+手指或手写笔点进文本框，屏幕键盘 `PianoTouchKeyboard` 就升起；锁屏和登录页上它一直在屏幕顶部。用鼠标点文本框不会升起，菜单栏的键盘图标随时可以打开或收起它。横屏时长按右下角的收起键，键盘分成左右两半（方形按键，适合双手拇指），再长按一次合回整条。
+
+同时短按电源键和旁边的音量减键，截取全屏，等于按 ⇧⌘3。
+
+锁屏和登录页上的键盘如果没有出现或按不动，同时短按电源键和音量减键，换成系统自带的辅助功能键盘，再按一次换回 `PianoTouchKeyboard`。
+
 ---
 
 <!-- Original Piano FAQ excerpts below retain GPL-2.0-or-later. -->

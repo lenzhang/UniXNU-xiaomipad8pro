@@ -81,88 +81,112 @@ static void testDeviceClassification() {
     assert(osk_is_external_keyboard(false, nullptr, nullptr, 0, 0, 1, 6));
 }
 
-constexpr OskTouch kStates[] = {OSK_TOUCH_ABSENT, OSK_TOUCH_STARTING, OSK_TOUCH_THERE, OSK_TOUCH_STOPPING, OSK_TOUCH_FAILED};
-
 static void testRules() {
     // Every row of the rules, with each of the facts a row does not look at both ways.
-    for (unsigned bits = 0; bits < 64; ++bits) {
-        for (const OskTouch touch : kStates) {
-            const bool switchControl = bits & 1, keyboard = bits & 2, loginOrLocked = bits & 4, unknown = bits & 8;
-            const bool displayOff = bits & 16, lockNeedsInput = bits & 32;
-            OskTarget want;
-            if (switchControl || (unknown && !keyboard)) want = {OSK_LEAVE, OSK_LEAVE};
-            else if (keyboard) want = {OSK_OFF, OSK_OFF};
-            else if (loginOrLocked) want = {OSK_LEAVE, (!displayOff && lockNeedsInput) ? OSK_ON : OSK_OFF};
-            else if (touch == OSK_TOUCH_FAILED) want = {OSK_ON, displayOff ? OSK_OFF : OSK_ON};
-            else want = {OSK_ON, OSK_OFF};
-            const OskFacts facts = {switchControl, keyboard, unknown, loginOrLocked, displayOff, lockNeedsInput, touch};
-            assert(osk_wants_touch_app(facts) == (!switchControl && !loginOrLocked));
-            const OskTarget target = osk_target(facts);
-            assert(target.touch == want.touch && target.system == want.system);
-        }
+    for (unsigned bits = 0; bits < 1024; ++bits) {
+        const OskFacts now = {bool(bits & 1),   bool(bits & 2),   bool(bits & 4),   bool(bits & 8),  bool(bits & 16),
+                              bool(bits & 32),  bool(bits & 64),  bool(bits & 128), bool(bits & 256), bool(bits & 512)};
+        OskTarget want = {now.loginOrLocked ? OSK_ALWAYS : OSK_AUTO, OSK_ON};
+        if (now.switchControl) want = {OSK_MANUAL, OSK_LEAVE};
+        else if (now.displayOff || (now.loginOrLocked && !now.lockNeedsInput)) want = {OSK_MANUAL, OSK_OFF};
+        else if (now.systemAsked && now.loginOrLocked) want = {OSK_MANUAL, OSK_ON};
+        else if (now.keyboard || now.coverUnknown) want = {OSK_MANUAL, OSK_OFF};
+        else if (now.waiting || (now.touchDevice && (now.touchSeen || !now.loginOrLocked))) want.system = OSK_OFF;
+        const OskTarget target = osk_target(now);
+        assert(target.touch == want.touch && target.system == want.system);
     }
 }
 
-static void testTouchLife() {
-    // At the login window and on the lock screen it is left as it is.
-    for (const OskTouch state : kStates) {
-        OskTouch touch = state;
-        assert(osk_touch_step(&touch, OSK_LEAVE) == OSK_NO_STEP && touch == state);
-    }
-    // It is started once; after a failure the system's keyboard is there.
-    OskTouch touch = OSK_TOUCH_ABSENT;
-    assert(osk_touch_step(&touch, OSK_ON) == OSK_START && touch == OSK_TOUCH_STARTING);
-    for (const OskTouch state : {OSK_TOUCH_STARTING, OSK_TOUCH_THERE, OSK_TOUCH_STOPPING, OSK_TOUCH_FAILED}) {
-        touch = state;
-        assert(osk_touch_step(&touch, OSK_ON) == OSK_NO_STEP && touch == state);
-    }
-    // Locked beside a physical keyboard it ends, and is over with its process, not with its device.
-    touch = OSK_TOUCH_THERE;
-    assert(osk_touch_step(&touch, OSK_OFF) == OSK_STOP && touch == OSK_TOUCH_STOPPING);
-    osk_touch_gone(&touch);
-    assert(touch == OSK_TOUCH_STOPPING && osk_touch_step(&touch, OSK_ON) == OSK_NO_STEP);
-    osk_touch_exited(&touch);
-    assert(touch == OSK_TOUCH_ABSENT && osk_touch_step(&touch, OSK_ON) == OSK_START);
-    // A keyboard that comes while it starts waits for its device.
-    assert(osk_touch_step(&touch, OSK_OFF) == OSK_NO_STEP && touch == OSK_TOUCH_STARTING);
-    // One that ends before its device, or dies.
-    osk_touch_exited(&touch);
-    assert(touch == OSK_TOUCH_FAILED);
-    touch = OSK_TOUCH_THERE;
-    osk_touch_gone(&touch);
-    assert(touch == OSK_TOUCH_FAILED);
-    // A physical keyboard's visit gives it another chance.
-    assert(osk_touch_step(&touch, OSK_OFF) == OSK_NO_STEP && touch == OSK_TOUCH_ABSENT);
+static void testRise() {
+    OskRise k = {};
+    // By the icon alone beside a real keyboard: neither the focus nor a finger does anything.
+    osk_focused(&k, true);
+    osk_pressed(&k, false);
+    osk_looked(&k, false, true, true);
+    assert(!k.up);
+    k.up = true;
+    osk_focused(&k, false);
+    assert(k.up);
+    // The cover comes off with the focus out of a text, and in one.
+    osk_set_mode(&k, OSK_AUTO);
+    assert(!k.up);
+    osk_set_mode(&k, OSK_MANUAL);
+    osk_focused(&k, true);
+    osk_set_mode(&k, OSK_AUTO);
+    assert(k.up);
+    // From field to field, by a mouse as well once it is up, but a mouse alone does not raise it.
+    osk_pressed(&k, true);
+    osk_focused(&k, true);
+    assert(k.up);
+    osk_focused(&k, false);
+    assert(!k.up);
+    osk_focused(&k, true);
+    assert(!k.up);
+    osk_pressed(&k, false);
+    osk_focused(&k, true);
+    assert(k.up);
+    // Hidden, then in the same text: a scroll, a selection, a tap elsewhere in it, a tap in an empty field.
+    k.up = false;
+    osk_looked(&k, false, false, false);
+    osk_looked(&k, true, true, false);
+    assert(!k.up);
+    osk_looked(&k, false, true, false);
+    assert(k.up);
+    k.up = false;
+    osk_looked(&k, false, false, true);
+    assert(k.up);
+    // A look that comes after the focus has gone.
+    osk_focused(&k, false);
+    osk_looked(&k, false, true, true);
+    assert(!k.up);
+    // Locked or at loginwindow: up whatever the focus, until hidden; then a finger brings it back, a mouse does not.
+    osk_set_mode(&k, OSK_ALWAYS);
+    osk_focused(&k, false);
+    assert(k.up);
+    k.up = false;
+    osk_set_mode(&k, OSK_ALWAYS);
+    osk_pressed(&k, true);
+    assert(!k.up);
+    osk_pressed(&k, false);
+    assert(k.up);
+    osk_set_mode(&k, OSK_AUTO);
+    assert(!k.up);
 }
 
-// The system's keyboard through SEQUENCE: what is wanted, whether the keyboard is on, whether that is as it should be.
+// The system's keyboard through SEQUENCE: what is wanted, whether the preference and Assistive Control are on, and whether that is as it should be.
 static void testSystemKeyboard() {
-    const struct { OskState wanted; bool enabled, applied; } sequence[] = {
-        {OSK_OFF, true, false},    // at startup with a keyboard attached, still on from the last session
-        {OSK_OFF, true, false},    // the write did not take
-        {OSK_OFF, false, true},    // it did
-        {OSK_OFF, true, true},     // the user opened it
-        {OSK_OFF, false, true},    // and closed it
-        {OSK_ON, false, false},    // the only way to type
-        {OSK_ON, false, false},    // the write did not take
-        {OSK_ON, true, true},
-        {OSK_ON, false, false},    // the user closed it: it comes back
-        {OSK_ON, true, true},
-        {OSK_OFF, true, false},    // the touch keyboard or a real one is there
-        {OSK_LEAVE, true, true},   // Switch Control is on
-        {OSK_LEAVE, false, true},
-        {OSK_ON, false, false},
-        {OSK_OFF, false, true},    // no longer wanted before it was there
-        {OSK_ON, false, false},
+    const struct { OskState wanted; bool enabled, running, applied; } sequence[] = {
+        {OSK_OFF, true, true, false},     // at startup with a keyboard attached or cover unknown, still on from last session
+        {OSK_OFF, true, false, false},    // preference still true while process exited
+        {OSK_OFF, false, true, false},    // preference cleared while Assistive Control still lingers
+        {OSK_OFF, false, false, true},    // both off
+        {OSK_OFF, true, true, true},      // the user opened it
+        {OSK_OFF, false, false, true},    // and closed it
+        {OSK_ON, false, false, false},    // the only way to type
+        {OSK_ON, true, false, false},     // virtualKeyboardOnOff is true (seeded or process exited), Assistive Control not running
+        {OSK_ON, false, true, false},     // preference cleared while process still lingers
+        {OSK_ON, true, true, true},       // both preference and Assistive Control are now on
+        {OSK_ON, false, false, false},    // the user closed it: it comes back
+        {OSK_ON, true, true, true},
+        {OSK_OFF, true, false, false},    // touch or physical keyboard arrives while preference is true and process not running
+        {OSK_OFF, false, false, true},
+        {OSK_ON, true, true, true},       // back to system keyboard already running
+        {OSK_OFF, false, true, false},    // touch or physical keyboard arrives while process lingers with preference already false
+        {OSK_LEAVE, true, true, true},    // Switch Control is on
+        {OSK_LEAVE, false, false, true},
+        {OSK_ON, false, false, false},
+        {OSK_OFF, false, false, true},    // no longer wanted before it was there
+        {OSK_ON, false, false, false},
     };
     OskSystem system = {OSK_LEAVE, true};
-    for (const auto &step : sequence) assert(osk_applied(&system, step.wanted, true, step.enabled) == step.applied);
+    for (const auto &step : sequence)
+        assert(osk_applied(&system, step.wanted, true, step.enabled, step.running) == step.applied);
 
     // A reading the preferences' server did not give confirms nothing, and does not take back what the user may do.
     system = {OSK_LEAVE, true};
-    assert(!osk_applied(&system, OSK_ON, false, true) && osk_applied(&system, OSK_ON, true, true));
-    assert(!osk_applied(&system, OSK_OFF, false, false) && osk_applied(&system, OSK_OFF, true, false));
-    assert(osk_applied(&system, OSK_OFF, false, true) && !osk_applied(&system, OSK_ON, false, true));
+    assert(!osk_applied(&system, OSK_ON, false, true, true) && osk_applied(&system, OSK_ON, true, true, true));
+    assert(!osk_applied(&system, OSK_OFF, false, false, false) && osk_applied(&system, OSK_OFF, true, false, false));
+    assert(osk_applied(&system, OSK_OFF, false, true, true) && !osk_applied(&system, OSK_ON, false, true, true));
 }
 
 static void testFocus() {
@@ -232,8 +256,8 @@ static void testFocus() {
 // With only the pen connected, the field keeps focus through a lock and a change of orientation.
 static void testPenFocus() {
     const bool pen = osk_is_external_keyboard(false, "Bluetooth Low Energy", "Pen", 0, 0, 1, 6) && osk_types_letters(kPen, sizeof(kPen));
-    OskFacts now = {false, pen, false, false, false, true, OSK_TOUCH_THERE};
-    assert(osk_target(now).touch == OSK_ON && osk_target(now).system == OSK_OFF);
+    OskFacts now = {false, pen, false, false, false, true, true, true, false, false};
+    assert(osk_target(now).touch == OSK_AUTO && osk_target(now).system == OSK_OFF);
     int field = 0, next = 0;
     TouchFocus f = {};
     touch_enter(&f, &field);
@@ -253,15 +277,17 @@ static void testPenFocus() {
         assert(down.count == 1 && down.report[0].keys[0] == (1u << 4));
 
         now.loginOrLocked = true;
-        f.away = TOUCH_LOCKED | TOUCH_ASLEEP;
+        f.away = TOUCH_ASLEEP;
         const TouchQueue up = touch_let_go(&hands);
         assert(up.count == 1 && !memcmp(&up.report[0], &empty, sizeof(empty)));
         f.away &= ~unsigned(TOUCH_ASLEEP);
-        assert(!touch_is_up(&f) && osk_target(now).system == OSK_ON && osk_target(now).touch == OSK_LEAVE);
+        assert(osk_target(now).system == OSK_OFF && osk_target(now).touch == OSK_ALWAYS);
+        now.systemAsked = true;
+        assert(osk_target(now).system == OSK_ON && osk_target(now).touch == OSK_MANUAL);
+        now.systemAsked = false;
         assert(!touch_held(&hands, 5).count && hands.kind == TOUCH_NO_HOLD);
         now.loginOrLocked = false;
-        f.away = 0;
-        assert(f.client == &field && touch_is_up(&f) && osk_target(now).system == OSK_OFF);
+        assert(f.client == &field && touch_is_up(&f) && osk_target(now).system == OSK_OFF && osk_target(now).touch == OSK_AUTO);
         assert(!touch_lift(&hands, a, true, nullptr, 0).count);
     }
     f.choice = TOUCH_LOWER;
@@ -271,7 +297,7 @@ static void testPenFocus() {
     assert(!touch_is_up(&f));
     touch_enter(&f, &next);
     assert(!touch_leave(&f, &field) && touch_learn(&f, &next, true) && touch_is_up(&f));
-    now.touchKeyboard = OSK_TOUCH_FAILED;
+    now.touchDevice = false;
     assert(osk_target(now).system == OSK_ON);
 }
 
@@ -343,7 +369,7 @@ int main() {
     testLetters();
     testDeviceClassification();
     testRules();
-    testTouchLife();
+    testRise();
     testSystemKeyboard();
     testFocus();
     testPenFocus();

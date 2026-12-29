@@ -108,11 +108,13 @@ with seconds between starts where fixed. Desktop one-shots run once per Aqua ses
 | usbnet-address | S failure 30 | the USB network's fixed address |
 | wifi-controls | S failure 10 | hands Wi-Fi to the system after the desktop is up |
 | wifi-supplicant | S failure 10 | the Wi-Fi association helper |
-| osk-watch-loginwindow | L failure adaptive | the on-screen keyboard at the login window |
+| osk-watch-loginwindow | L failure adaptive | decides the on-screen keyboard mode and fallback at the login window |
+| touchkeyboard-loginwindow | L always adaptive | `PianoTouchKeyboard` above the login window |
 | rotated-loginwindow | L failure adaptive | rotation at the login window |
 | camera-default | D load | front camera as default |
 | icloud | D failure 60 | one line on whether what iCloud needs is ready ([README](../tooling/userland/icloud/README.md)) |
-| osk-watch | D failure adaptive | the on-screen keyboard of the desktop ([on-screen-keyboard.md](on-screen-keyboard.md)) |
+| osk-watch | D failure adaptive | decides the on-screen keyboard mode and fallback on the desktop and lock screen ([on-screen-keyboard.md](on-screen-keyboard.md)) |
+| touchkeyboard | D always adaptive | `PianoTouchKeyboard` on the desktop and lock screen |
 | panel-rate | D failure adaptive | the panel starts at 120 Hz, or at the rate it had, in each combination of displays macOS has no choice for; it touches each once |
 | passd-policy | D load | the Wallet daemon (uid 501): stock where the keystore and nfcd are there, held where one is absent; records what it reads in `passd-policy/status` |
 | pen | D failure adaptive | the Focus Pen: no pen scan while it charges, and the cursor on the panel ([README](../tooling/native/piano-pen/README.md)) |

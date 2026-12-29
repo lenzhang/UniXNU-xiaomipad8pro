@@ -8,21 +8,30 @@ The typing check in OskPolicy.h and piano-osk.m and the descriptor examples in
 tests/osk_policy.cpp also follow 5a77dded from the same project and licence
 (see UPSTREAM). Piano keeps its own cover attachment signal.
 
-  TouchKeys.h, tests/touch_keys.cpp   the rows in an iPad's arrangement; keys typed for the
-                                      user (touch_type); the tests of TouchHands.h
-  TouchKeyboard.m                     names; when it rises and lowers is TouchFocus.h;
-                                      the main screen where none is built in; the keys
-                                      are let go before it ends; held keys; its window
-                                      and view are TouchBoard.m
+Updates ported from yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, Copyright (c) 2026
+yzddMr6 and contributors):
+  292fbeccce2211fc42d32bde9c6d43f68ad249a2  double-tapped latched modifier sends release before second press
+  fe3b8042a2db45cd47290db3f3e84b2ada8d09dd  one on-screen keyboard for desktop, login window and lock screen
+                                            (SkyLight space level 400, OskMode/OskRise, 5 s fallback to AssistiveControl)
+  ca2a842a7e95b34d5a38b721ca2fb94912dadadf  landscape split thumb mode (6|7, T|Y, G|H, B|N) on hold of hide key,
+                                            adapted to Piano's 62-quarter frosted TouchBoard.m and accented forms
+  99d2b9a1c38a434be5ad628b9edae93be050b299  ScreenshotKeys.h, touch_shortcut (⇧⌘3 unlocked) and login/lock fallback toggle
+
+  TouchKeys.h, tests/touch_keys.cpp   the rows in an iPad's arrangement; split thumb halves;
+                                      keys typed for the user (touch_type, touch_shortcut);
+                                      the tests of TouchHands.h
+  TouchKeyboard.m                     names; OskRise + TouchFocus.h; two frosted TouchBoard
+                                      windows in SkyLight space 400; screenshot shortcut
   TouchBoard.h, TouchBoard.m          the way of the fingers to the keys (KeyTouches,
                                       touches:) and the window's level and behaviour are
-                                      from TouchKeyboard.m; the look is this project's
-  OskPolicy.h, tests/osk_policy.cpp   from OskPolicy.h and tests/osk_policy.cpp: the
-                                      touch keyboard ends beside a physical keyboard
-  piano-osk.m                         from erhai-osk.m: this tablet's cover driver, the
-                                      user's own click-by-resting setting passed on,
-                                      the settle check at the login window and the
-                                      earlier watcher's marks
+                                      from TouchKeyboard.m; the frosted look is this project's
+  ScreenshotKeys.h                    watches PianoInput's screenshot chord notification
+  OskPolicy.h, tests/osk_policy.cpp   from OskPolicy.h and tests/osk_policy.cpp, with Piano's
+                                      display-off, keybag grace-shield, USB debug keyboard
+                                      exclusion and hardware wake policies preserved
+  piano-osk.m                         from erhai-osk.m: this tablet's cover driver, hardware
+                                      wake listeners, dwellEnabled preservation, settle check
+                                      at the login window and legacy mark retirement
 
 TouchFocus.h, TouchHands.h, TouchLayout.h, build.sh and the other tests are this
 project's. The look follows an iPad's keyboard as anyone sees it; no artwork, picture

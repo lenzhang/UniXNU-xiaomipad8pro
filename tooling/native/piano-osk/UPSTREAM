@@ -6,5 +6,11 @@ Licence text in LICENSES/BSD-2-Clause-Patent.txt at the repository root.
 99d7077fe9ae0889d7c428395dc91a27b5b6fb83 is the original port described in NOTICE.
 5a77dded7b4e46f513cb38a2421d0766660eded7 adds the typing test from OskPolicy.h,
 erhai-osk.m and tests/osk_policy.cpp, checked through 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
+292fbeccce2211fc42d32bde9c6d43f68ad249a2 adds the release before re-pressing a double-tapped latched modifier.
+fe3b8042a2db45cd47290db3f3e84b2ada8d09dd unifies loginwindow, lock screen and desktop under TouchKeyboard
+in SkyLight space level 400 with OskMode / OskRise and 5 s AssistiveControl fallback.
+ca2a842a7e95b34d5a38b721ca2fb94912dadadf adds two-window landscape split thumb mode on hold of kTouchHide,
+adapted to Piano's 62-quarter rows, frosted TouchBoard.m and TouchHands.h accented forms.
+99d2b9a1c38a434be5ad628b9edae93be050b299 adds ScreenshotKeys.h, touch_shortcut (⇧⌘3) and login/lock system-keyboard toggle.
 Piano skips long items, honours page-qualified usages and ignores constant padding.
 PianoKeyboard still supplies piano-keyboard-attached. No Erhai identifiers or driver code.

@@ -15,16 +15,15 @@ xcrun clang "${flags[@]}" -fobjc-arc touch_layout.m -framework Carbon -framework
 "$out/touch_layout"
 xcrun clang "${flags[@]}" -fobjc-arc -DTOUCH_KEYBOARD_ID='"none"' -DTOUCH_KEYBOARD_PRODUCT='"none"' touch_keyboard.m ../TouchBoard.m \
   -framework AppKit -framework Carbon -framework InputMethodKit -framework IOKit -framework QuartzCore -o "$out/touch_keyboard"
-if nm -u "$out/touch_keyboard" | grep -E '_IOHIDUserDevice|OBJC_CLASS_\$_(NSStatusBar|IMKServer|NSUserDefaults)$'; then
+if nm -u "$out/touch_keyboard" | grep -E '_IOHIDUserDevice|_SLS|_(TIS(Enable|Select|Register))|_notify_(post|set_state)|OBJC_CLASS_\$_(NSStatusBar|IMKServer|NSUserDefaults)$'; then
   echo 'FAIL: the keyboard test reaches the real system' >&2; exit 1
 fi
-"$out/touch_keyboard" &
-keyboard=$!
+"$out/touch_keyboard"
 xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc touch_look.m ../TouchBoard.m -framework AppKit -framework Carbon -framework CoreImage \
   -framework Metal -framework QuartzCore -o "$out/touch_look"
 looks=()
 for part in 0 1 2 3; do "$out/touch_look" "$part" ${PICTURES:+"$PICTURES"} & looks+=($!); done
-for part in "$keyboard" "${looks[@]}"; do wait "$part"; done
+for part in "${looks[@]}"; do wait "$part"; done
 
 daemon() {   # daemon DIRECTORY-OF-SOURCES OUTPUT [FLAG...]
   xcrun clang "${flags[@]}" -fobjc-arc -fblocks -I "$1" -DPROGRAM="\"$1/piano-osk.m\"" "${@:3}" osk_daemon_host.m \
@@ -32,7 +31,7 @@ daemon() {   # daemon DIRECTORY-OF-SOURCES OUTPUT [FLAG...]
 }
 daemon "$(cd .. && pwd)" "$out/daemon"
 # The stand-ins are all there is: the harness has none of the calls that would change this Mac.
-if nm -u "$out/daemon" | grep -E '_(TIS(Enable|Disable|Select|Deselect|Register|Create)|CFPreferences(Set|Copy|Get|App)|UAVirtual|IOHID(Device|Element|CheckAccess|RequestAccess)|IOPMAssertion|CGDisplayIsAsleep)|OBJC_CLASS_\$_NS(Workspace|RunningApplication)$'; then
+if nm -u "$out/daemon" | grep -E '_(TIS(Enable|Disable|Select|Deselect|Register|Create)|CFPreferences(Set|Copy|Get|App)|UAVirtual|_notify_(post|set_state|register)|IOHID(Device|Element|CheckAccess|RequestAccess)|IOPMAssertion|CGDisplayIsAsleep)|OBJC_CLASS_\$_NS(Workspace|RunningApplication)$'; then
   echo 'FAIL: the harness reaches the real system' >&2; exit 1
 fi
 "$out/daemon"
@@ -44,7 +43,7 @@ find_fault() {
   cp ../*.[hm] "$dir"
   FROM=$3 TO=$4 perl -0pi -e 'BEGIN { ($f, $t) = @ENV{"FROM", "TO"} } $n = s/\Q$f\E/$t/; END { exit !$n }' "$dir/$2" || { echo "FAIL: $1: nothing to change" >&2; exit 1; }
   if [ "$2" = TouchHands.h ] || [ "$2" = TouchKeys.h ]; then xcrun clang++ -std=c++17 -w -O1 -I "$dir" -DHANDS="\"$dir/TouchHands.h\"" touch_keys.cpp -o "$dir/faulty"
-  elif [[ $2 = Touch*.m ]]; then xcrun clang "${flags[@]}" -w -fobjc-arc -DTOUCH_KEYBOARD_ID='"none"' -DTOUCH_KEYBOARD_PRODUCT='"none"' -DPROGRAM="\"$dir/TouchKeyboard.m\"" \
+  elif [[ $2 = Touch*.m || $3 = *'k->'* ]]; then xcrun clang "${flags[@]}" -w -fobjc-arc -DTOUCH_KEYBOARD_ID='"none"' -DTOUCH_KEYBOARD_PRODUCT='"none"' -DPROGRAM="\"$dir/TouchKeyboard.m\"" \
     touch_keyboard.m "$dir/TouchBoard.m" -framework AppKit -framework Carbon -framework InputMethodKit -framework IOKit -framework QuartzCore -o "$dir/faulty"
   else daemon "$dir" "$dir/faulty" -w; fi
   if "$dir/faulty" > /dev/null 2> "$dir/found"; then echo "FAIL: not found: $1" >&2; exit 1; fi
@@ -60,7 +59,7 @@ finish() {
 fault() {
   count=$((count + 1))
   # The AppKit tests drive real hold timers. Concurrent windows can miss a hold before reaching the fault.
-  if [[ $2 = Touch*.m ]]; then
+  if [[ $2 = Touch*.m || $3 = *'k->'* ]]; then
     finish
     find_fault "$@" "$count"
     return
@@ -84,13 +83,16 @@ fault "another user's touch keyboard taken for this session's" piano-osk.m '&& s
 fault 'a stylus taken for a keyboard' OskPolicy.h 'primaryUsagePage == OSK_HID_PAGE_GENERIC_DESKTOP && primaryUsage == OSK_HID_USAGE_GD_KEYBOARD &&' ''
 fault "the tablet's own keyboards taken for external ones" OskPolicy.h 'return !builtIn &&' 'return'
 fault "PianoDwc3's USB debug keyboard without Built-In taken for an external one" OskPolicy.h '!osk_is_internal_keyboard_device(product, vendorId, productId)' 'true'
-fault 'desktop menu missing with a keyboard' OskPolicy.h 'return !now.switchControl && !now.loginOrLocked;' 'return !now.switchControl && !now.loginOrLocked && !now.keyboard;'
-fault 'the login keyboard opens before the cover reports' OskPolicy.h 'now.coverUnknown && !now.keyboard' 'false'
-fault 'the touch keyboard stays beside a physical one while locked' OskPolicy.h 'return OSK_STOP;' 'return OSK_NO_STEP;'
-fault 'started before the old process has ended' OskPolicy.h 'if (*touch == OSK_TOUCH_THERE) *touch = OSK_TOUCH_FAILED;' '*touch = *touch == OSK_TOUCH_STOPPING ? OSK_TOUCH_ABSENT : OSK_TOUCH_FAILED;'
+fault 'physical keyboard does not put touch keyboard in manual mode' OskPolicy.h 'if (now.keyboard || now.coverUnknown)' 'if (now.coverUnknown)'
+fault 'the login keyboard opens before the cover reports' OskPolicy.h 'if (now.keyboard || now.coverUnknown)' 'if (now.keyboard)'
+fault 'the touch keyboard stays up beside a physical one while locked' OskPolicy.h 'now.loginOrLocked ? OSK_ALWAYS : OSK_AUTO' 'OSK_ALWAYS'
+fault 'system keyboard opens before PianoTouchKeyboard has 5 s to show' OskPolicy.h '(works || now.waiting)' 'works'
+fault 'locked screen without a visible touch keyboard gets no fallback' OskPolicy.h 'now.touchSeen || !now.loginOrLocked' 'true'
+fault 'screenshot keys at login do not switch to the system keyboard' OskPolicy.h 'if (now.systemAsked && now.loginOrLocked)' 'if (false)'
+fault 'a mouse click raises the desktop touch keyboard' OskPolicy.h 'k->up || !k->pointer' 'true'
 fault 'closed on the lock screen it does not come back' OskPolicy.h 'else if (wanted == OSK_ON || wanted' 'else if (wanted'
-fault 'the black system keyboard pre-spawns behind a dark panel' OskPolicy.h '!now.displayOff &&' ''
-fault 'the black system keyboard spawns during the display-dim grace period' OskPolicy.h '&& now.lockNeedsInput' ''
+fault 'the black system keyboard pre-spawns behind a dark panel' OskPolicy.h 'now.displayOff ||' ''
+fault 'the black system keyboard spawns during the display-dim grace period' OskPolicy.h '&& !now.lockNeedsInput' '&& false'
 fault 'a space that comes after the next letter' TouchHands.h 'touch_flush(h, &q);
     h->kind = holds' 'h->kind = holds'
 fault 'the space before the trackpad stays in the text' TouchHands.h 'if (!touch_space_waits(h)) touch_add(&q, touch_down(&h->state, key));' 'touch_add(&q, touch_down(&h->state, key));'
@@ -115,11 +117,13 @@ fault 'wake HID devices stay open on the lit unlocked desktop' piano-osk.m 'retu
 fault 'a touch leaves a power assertion behind' piano-osk.m 'IOPMAssertionRelease(assertion);' '(void)assertion;'
 fault 'the cover not looked at on waking' piano-osk.m 'refreshCoverAttached();
     drainHid' 'drainHid'
-fault 'touches taken while the lock screen comes' TouchKeyboard.m 'for (TouchBoard *board in boards) board.deaf = YES;' ''
-fault 'the keyboard slides away over the lock screen' TouchKeyboard.m 'for (TouchBoard *board in boards) board.deaf = YES;
+fault 'touches taken while asleep or in another session' TouchKeyboard.m 'for (TouchBoard *board in boards) board.deaf = YES;' ''
+fault 'the keyboard slides away over another session' TouchKeyboard.m 'for (TouchBoard *board in boards) board.deaf = YES;
     [self takeAway];' 'for (TouchBoard *board in boards) board.deaf = YES; [self letGo]; [self settleAfter:0];'
-fault 'up on waking, before the word of the lock' TouchKeyboard.m 'why != TOUCH_LOCKED && screenIsLocked()' 'false'
+fault 'up on waking onto a locked screen in manual mode' TouchKeyboard.m 'if (screenIsLocked() && rise.mode != OSK_ALWAYS) rise.up = false;' ''
 fault 'holding the hide key does not split the keyboard' TouchKeyboard.m 'split = !split;' ''
+fault 'mouse click not recorded as pointer before focus entry' TouchKeyboard.m 'else if (!self->looks) osk_pressed(&self->rise, true);' ''
+fault 'screenshot keys type shortcut while screen is locked' TouchKeyboard.m 'if (focus.away || screenIsLocked()) return;' ''
 finish
 echo "$count of $count found"
 
@@ -140,12 +144,12 @@ if { nm -u "$app/Contents/MacOS/PianoTouchKeyboard"; strings -a "$app/Contents/M
 fi
 codesign --verify --strict "$app"
 codesign -d --entitlements - --xml "$app" 2> /dev/null | grep -q com.apple.developer.hid.virtual.device
+codesign -d --entitlements - --xml "$app" 2> /dev/null | grep -q com.apple.private.SkyLight.accessibility.ui
 codesign -d --entitlements - --xml "$out/built/piano-osk" 2> /dev/null | grep -q com.apple.private.accessibility.visuals
 codesign -d --entitlements - --xml "$out/built/piano-osk" 2> /dev/null | grep -q kTCCServiceListenEvent
 for language in en zh-Hans; do plutil -lint -s "$app/Contents/Resources/$language.lproj/InfoPlist.strings"; done
 # The names the build gives the programs and those the system reads are the same.
-for name in "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" "$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")"; do
-  strings -a "$out/built/piano-osk" | grep -qx "$name"
-done
+strings -a "$out/built/piano-osk" | grep -qx "$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")"
+strings -a "$app/Contents/MacOS/PianoTouchKeyboard" | grep -qx "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")"
 strings -a "$app/Contents/MacOS/PianoTouchKeyboard" | grep -q '_Connection'
 echo 'osk host suite passed'

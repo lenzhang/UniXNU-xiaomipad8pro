@@ -46,3 +46,11 @@ On the desktop use **Command+C** and **Command+V**. With the attached Xiaomi cov
 To swap Command and Option, open System Settings → Keyboard → Keyboard Shortcuts → Modifier Keys. Select the attached cover, record the original assignments, change those two and test. To undo, restore the recorded assignments on that same keyboard. If it is absent, reseat the open cover and use the [on-screen keyboard](on-screen-keyboard.md) while checking it. Avoid changing every keyboard.
 
 [PianoKeyboard](../package/PianoKeyboard/PianoKeyboard.cpp) exposes an I2C keyboard over the contacts ([HID IDs](../package/PianoKeyboard/HidDescriptors.h) `0x1af4:0x504b`, page 1, usage 6). [Wn8030Piano.h](../package/PianoKeyboard/Wn8030Piano.h) passes modifier bits through, with an optional right-Control function row. Detached Bluetooth operation of this cover is unverified. A separately paired Bluetooth keyboard has its own mappings. For firmware controls see [Switch systems](INSTALL.en.md#switch-systems).
+
+## How do I type and take a screenshot without a keyboard
+
+Tap a text field with a finger or the pen and the on-screen keyboard (`PianoTouchKeyboard`) rises; on the lock screen and at the login window it is always there, at the top of the screen. A click with a mouse does not raise it, and the keyboard icon in the menu bar opens or hides it at any time. In landscape, hold the hide key at the bottom right to split the keyboard into two thumb halves, and hold it again to join them.
+
+Press the power key and the volume-down key beside it together, briefly, for a picture of the whole screen, as ⇧⌘3 does.
+
+If the keyboard on the lock screen or at the login window does not show or does not respond, press the same two keys to get the system's own Accessibility Keyboard instead, and once more to switch back to `PianoTouchKeyboard`.

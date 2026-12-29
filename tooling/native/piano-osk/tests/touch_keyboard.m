@@ -7,6 +7,8 @@
 #import <IOKit/hid/IOHIDKeys.h>
 #import <IOKit/hidsystem/IOHIDUserDevice.h>
 #import <objc/runtime.h>
+#include <notify.h>
+#define TOUCH_KEYBOARD_APP "/Library/Input Methods/PianoTouchKeyboard.app"
 #undef assert
 #define assert(e) ((e) ? (void)0 : (fprintf(stderr, "touch_keyboard.m:%d: %s\n", __LINE__, #e), exit(1)))
 
@@ -53,11 +55,81 @@ static NSMutableDictionary<NSString *, NSNumber *> *hostDefaults;
 @end
 static BOOL hostLocked;
 static CFDictionaryRef copySession(void) { return CFBridgingRetain(@{@"CGSSessionScreenIsLocked": @(hostLocked)}); }
+static int skyLightLevel;
+static NSUInteger skyLightWindowCount;
+static int hostSLSMainConnectionID(void) { return 7; }
+static uint64_t hostSLSSpaceCreate(int c, int one, int zero) { assert(c == 7 && one == 1 && zero == 0); return 42; }
+static CGError hostSLSSpaceSetAbsoluteLevel(int c, uint64_t s, int level) { assert(c == 7 && s == 42); skyLightLevel = level; return kCGErrorSuccess; }
+static CGError hostSLSShowSpaces(int c, CFArrayRef spaces) { assert(c == 7 && CFArrayGetCount(spaces) == 1); return kCGErrorSuccess; }
+static CGError hostSLSSpaceAddWindows(int c, uint64_t s, CFArrayRef windows, int kinds) {
+    assert(c == 7 && s == 42 && kinds == 7);
+    NSArray<NSNumber *> *nums = (__bridge NSArray *)windows;
+    skyLightWindowCount = nums.count;
+    for (NSNumber *n in nums) assert(n.integerValue > 0);
+    return kCGErrorSuccess;
+}
+static CFArrayRef hostCreateInputSources(CFDictionaryRef filter, Boolean all) {
+    NSDictionary *want = (__bridge NSDictionary *)filter;
+    if (want[(__bridge id)kTISPropertyBundleID]) return CFBridgingRetain(@[@"mock-touch-im"]);
+    return TISCreateInputSourceList(filter, all);
+}
+static OSStatus hostRegisterInputSource(CFURLRef url) { (void)url; return noErr; }
+static OSStatus hostEnableInputSourceWithOptions(TISInputSourceRef s, uint32_t opt) { (void)s; assert(opt == 2); return noErr; }
+static OSStatus hostSelectInputSource(TISInputSourceRef s) { (void)s; return noErr; }
+static void (^hostTouchMonitor)(void);
+static void (^hostMouseMonitor)(NSEvent *);
+static void (^hostScreenshotMonitor)(void);
+static void hostWatchScreenshotKeys(void (^block)(void)) { hostScreenshotMonitor = [block copy]; }
+static uint64_t hostModeState, hostSeenState;
+static unsigned hostSeenPosts;
+static void (^hostModeBlock)(int);
+static uint32_t hostNotifyCheck(const char *name, int *token) { (void)name; *token = 1; return 0; }
+static uint32_t hostNotifyDispatch(const char *name, int *token, dispatch_queue_t q, notify_handler_t block) {
+    (void)name, (void)q;
+    *token = 2;
+    hostModeBlock = [block copy];
+    return 0;
+}
+static uint32_t hostNotifyGetState(int token, uint64_t *state) { *state = (token == 2) ? hostModeState : hostSeenState; return 0; }
+static uint32_t hostNotifySetState(int token, uint64_t state) { assert(token == 1); hostSeenState = state; return 0; }
+static uint32_t hostNotifyPost(const char *name) { (void)name; ++hostSeenPosts; return 0; }
+static NSArray *hostWindows;
+static CFArrayRef hostCopyWindowInfo(CGWindowListOption option, CGWindowID relativeTo) {
+    (void)option, (void)relativeTo;
+    return CFBridgingRetain(hostWindows ?: @[]);
+}
+
+@interface NSEvent (NoMonitor)
++ (id)noMonitorWithHandler:(void (^)(void))handler;
++ (id)noMouseMonitorForMask:(NSEventMask)mask handler:(void (^)(NSEvent *))handler;
+@end
+@interface NSAppleEventDescriptor (NoSend)
+- (NSAppleEventDescriptor *)noSendWithOptions:(NSAppleEventSendOptions)options timeout:(NSTimeInterval)timeout error:(NSError **)error;
+@end
+
 #define CGSessionCopyCurrentDictionary copySession
+#define SLSMainConnectionID hostSLSMainConnectionID
+#define SLSSpaceCreate hostSLSSpaceCreate
+#define SLSSpaceSetAbsoluteLevel hostSLSSpaceSetAbsoluteLevel
+#define SLSShowSpaces hostSLSShowSpaces
+#define SLSSpaceAddWindowsAndRemoveFromSpaces hostSLSSpaceAddWindows
+#define TISCreateInputSourceList hostCreateInputSources
+#define TISRegisterInputSource hostRegisterInputSource
+#define TISEnableInputSourceWithOptions hostEnableInputSourceWithOptions
+#define TISSelectInputSource hostSelectInputSource
+#define watchScreenshotKeys hostWatchScreenshotKeys
+#define notify_register_check hostNotifyCheck
+#define notify_register_dispatch hostNotifyDispatch
+#define notify_get_state hostNotifyGetState
+#define notify_set_state hostNotifySetState
+#define notify_post hostNotifyPost
+#define CGWindowListCopyWindowInfo hostCopyWindowInfo
 #define NSStatusBar NoBar
 #define IMKServer NoServer
 #define NSUserDefaults NoDefaults
 #define addBackgroundTouchMonitorWithHandler noMonitorWithHandler
+#define addGlobalMonitorForEventsMatchingMask noMouseMonitorForMask
+#define sendEventWithOptions noSendWithOptions
 #define main keyboardMain
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wreturn-type"  // its main is one no more
@@ -67,9 +139,22 @@ static CFDictionaryRef copySession(void) { return CFBridgingRetain(@{@"CGSSessio
 #import PROGRAM
 #pragma clang diagnostic pop
 #undef main
+#undef TISCreateInputSourceList
 
 @implementation NSEvent (NoMonitor)
-+ (id)noMonitorWithHandler:(void (^)(void))handler { (void)handler; return nil; }
++ (id)noMonitorWithHandler:(void (^)(void))handler { hostTouchMonitor = [handler copy]; return nil; }
++ (id)noMouseMonitorForMask:(NSEventMask)mask handler:(void (^)(NSEvent *))handler {
+    (void)mask;
+    hostMouseMonitor = [handler copy];
+    return nil;
+}
+@end
+@implementation NSAppleEventDescriptor (NoSend)
+- (NSAppleEventDescriptor *)noSendWithOptions:(NSAppleEventSendOptions)options timeout:(NSTimeInterval)timeout error:(NSError **)error {
+    (void)options, (void)timeout;
+    if (error) *error = nil;
+    return nil;
+}
 @end
 
 static BOOL onScreen, rightOnScreen;
@@ -103,6 +188,8 @@ static NSPanel *rightPanelRef;
 - (TouchBoard *)board;
 - (NSArray<TouchBoard *> *)allBoards;
 - (BOOL)isSplit;
+- (BOOL)isAtTop;
+- (BOOL)isShown;
 @end
 @implementation Keyboard (Test)
 - (void)useLayout:(NSData *)now composes:(BOOL)does { layout = now, composes = does, strokes = nil; [self relabel]; }
@@ -113,7 +200,62 @@ static NSPanel *rightPanelRef;
 - (TouchBoard *)board { return boards[0]; }
 - (NSArray<TouchBoard *> *)allBoards { return boards; }
 - (BOOL)isSplit { return split; }
+- (BOOL)isAtTop { return atTop; }
+- (BOOL)isShown { return shown; }
 @end
+
+@interface FakeTextClient : NSObject <IMKTextInput>
+@property NSInteger textLength;
+@end
+@implementation FakeTextClient
+- (NSInteger)length { return self.textLength; }
+- (NSArray<NSString *> *)validAttributesForMarkedText { return @[]; }
+- (NSDictionary *)attributesForCharacterIndex:(NSUInteger)index lineHeightRectangle:(NSRect *)lineRect {
+    (void)index;
+    *lineRect = NSMakeRect(100, 600, 10, 20);
+    return @{};
+}
+- (NSRange)selectedRange { return NSMakeRange(0, 0); }
+- (void)insertText:(id)string replacementRange:(NSRange)replacementRange { (void)string, (void)replacementRange; }
+- (void)setMarkedText:(id)string selectionRange:(NSRange)selectionRange replacementRange:(NSRange)replacementRange {
+    (void)string, (void)selectionRange, (void)replacementRange;
+}
+- (NSRange)markedRange { return NSMakeRange(NSNotFound, 0); }
+- (NSAttributedString *)attributedSubstringFromRange:(NSRange)range { (void)range; return nil; }
+- (CGWindowLevel)windowLevel { return 0; }
+- (NSRect)firstRectForCharacterRange:(NSRange)aRange actualRange:(NSRangePointer)actualRange {
+    (void)aRange, (void)actualRange;
+    return NSZeroRect;
+}
+- (NSUInteger)characterIndexForPoint:(NSPoint)aPoint { (void)aPoint; return 0; }
+- (NSInteger)characterIndexForPoint:(NSPoint)point
+                           tracking:(IMKLocationToOffsetMappingMode)mappingMode
+                      inMarkedRange:(BOOL *)inMarkedRange {
+    (void)point, (void)mappingMode;
+    if (inMarkedRange) *inMarkedRange = NO;
+    return 0;
+}
+- (NSString *)bundleIdentifier { return @"com.test.fake"; }
+- (NSString *)stringFromRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    (void)range;
+    if (actualRange) *actualRange = NSMakeRange(0, 0);
+    return @"";
+}
+- (void)overrideKeyboardWithKeyboardNamed:(NSString *)keyboardUniqueName { (void)keyboardUniqueName; }
+- (void)selectInputMode:(NSString *)modeIdentifier { (void)modeIdentifier; }
+- (BOOL)supportsUnicode { return YES; }
+- (TISInputSourceRef)bundleId { return NULL; }
+- (NSString *)uniqueClientIdentifierString { return @"fake"; }
+- (BOOL)supportsProperty:(TSMDocumentPropertyTag)property { (void)property; return NO; }
+- (int)validEvents { return 0; }
+@end
+
+static void sendMode(enum OskMode mode) {
+    static uint64_t stamp = 100;
+    stamp += 4;
+    hostModeState = stamp | mode;
+    if (hostModeBlock) hostModeBlock(2);
+}
 
 static unsigned keyOf(unsigned usage) {
     unsigned key = 0;
@@ -153,6 +295,10 @@ static void touchOn(TouchBoard *board, NSString *finger, unsigned key) {
 static void touch(Keyboard *k, NSString *finger, unsigned key) { touchOn(k.board, finger, key); }
 static BOOL idle(Keyboard *k) { return !memcmp(&k.handsNow->state.now, &(TouchReport){0}, sizeof(TouchReport)); }
 static BOOL slides(Keyboard *k) { return [k.board.superview.layer animationForKey:@"slide"] != nil; }
+static void finishSlide(Keyboard *k) {
+    CAAnimation *slide = [k.board.superview.layer animationForKey:@"slide"];
+    if (slide) [k animationDidStop:slide finished:YES];
+}
 
 // Clearing the local state alone would leave the last key repeating at the receiver.
 static void checkRelease(Keyboard *k) {
@@ -161,17 +307,18 @@ static void checkRelease(Keyboard *k) {
     assert(idle(k) && k.handsNow->kind == TOUCH_NO_HOLD && !k.formsNow);
 }
 
-// A lock, sleep and another session, each while the window slides and a finger is on a key.
+// A lock (beside a physical keyboard in OSK_MANUAL), sleep and another session, each while the window slides and a finger is on a key.
 static void testAway(Keyboard *k, NSData *abc) {
     const unsigned a = keyOf(0x04), b = keyOf(0x05);
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
     void (^const tell)(NSNotificationName) = ^(NSNotificationName name) { [workspace postNotificationName:name object:NSWorkspace.sharedWorkspace]; };
-    void (^const go[])(void) = {^{ [k lock]; }, ^{ tell(NSWorkspaceWillSleepNotification); }, ^{ tell(NSWorkspaceSessionDidResignActiveNotification); }};
-    void (^const back[])(void) = {^{ [k unlock]; }, ^{ tell(NSWorkspaceDidWakeNotification); }, ^{ tell(NSWorkspaceSessionDidBecomeActiveNotification); }};
+    void (^const go[])(void) = {^{ tell(NSWorkspaceWillSleepNotification); }, ^{ tell(NSWorkspaceSessionDidResignActiveNotification); }};
+    void (^const back[])(void) = {^{ tell(NSWorkspaceDidWakeNotification); }, ^{ tell(NSWorkspaceSessionDidBecomeActiveNotification); }};
     rightPanelRef = k.allWindows[1];
     for (NSPanel *p in k.allWindows) object_setClass(p, NotedPanel.class);
+    sendMode(OSK_MANUAL);
     [k toggle];
-    for (int way = 0; way < 3; ++way) {
+    for (int way = 0; way < 2; ++way) {
         for (int down = 0; down < 2; ++down) {
             assert(onScreen && slides(k));
             pass(0.05);
@@ -193,25 +340,26 @@ static void testAway(Keyboard *k, NSData *abc) {
             if (down) [k toggle];
         }
     }
-    // Asleep, locked and awake again, the word of the lock before the waking or after it: up with the unlock.
-    for (int late = 0; late < 2; ++late) {
-        assert(onScreen);
-        go[1]();
-        if (!late) go[0]();
-        hostLocked = late;
-        back[1]();
-        assert(!onScreen);
-        touch(k, @"one", a), [k.board lift:@"one" at:21];
-        assert(!sent.count);
-        if (late) go[0]();
-        hostLocked = NO;
-        back[0]();
-        assert(onScreen);
-    }
+    // In OSK_MANUAL (physical keyboard attached), locking or waking onto a locked screen drops a manually-raised keyboard immediately.
+    assert(onScreen);
+    [k lock];
+    assert(!onScreen && !slides(k));
+    [k unlock];
+    [k toggle];
+    assert(onScreen);
+    go[0]();
+    hostLocked = YES;
+    back[0]();
+    assert(!onScreen);
+    hostLocked = NO;
+    [k unlock];
+    [k toggle];
+    assert(onScreen);
+
     touch(k, @"one", a), [k.board lift:@"one" at:22];
     assert([typed(abc) isEqual:@"a"]);
 
-    // Rotation and the daemon ending the app on lock must also release a held chord. Late lifts do nothing.
+    // Rotation and letGo must also release a held chord. Late lifts do nothing.
     void (^const interrupt[])(void) = {^{ [k screenChanged]; }, ^{ [k letGo]; }};
     for (int i = 0; i < 2; ++i) {
         touch(k, @"shift", keyOf(0xe1)), touch(k, @"letter", a);
@@ -222,6 +370,73 @@ static void testAway(Keyboard *k, NSData *abc) {
         [k.board lift:@"letter" at:22], [k.board lift:@"shift" at:22];
         assert(!sent.count);
     }
+}
+
+static void testModesFocusAndScreenshot(Keyboard *k, NSData *abc) {
+    // SkyLight space level 400 (> loginwindow lock screen 300) was configured for both panels at startup.
+    assert(skyLightLevel == 400 && skyLightWindowCount == 2);
+
+    // 1. OSK_ALWAYS (login window / lock screen): rises automatically at the TOP of the screen, and confirms via OSK_SEEN_FORMAT
+    //    only when panels[0] stands in front of "loginwindow".
+    hostWindows = @[@{(__bridge id)kCGWindowOwnerName: @"loginwindow", (__bridge id)kCGWindowNumber: @999999},
+                    @{(__bridge id)kCGWindowOwnerName: @"PianoTouchKeyboard", (__bridge id)kCGWindowNumber: @(k.window.windowNumber)}];
+    hostSeenPosts = 0;
+    sendMode(OSK_ALWAYS);
+    assert(onScreen && k.isAtTop);
+    [k tellSeen];
+    assert(hostSeenPosts == 0);  // behind loginwindow: does NOT claim to be seen
+    hostWindows = @[@{(__bridge id)kCGWindowOwnerName: @"PianoTouchKeyboard", (__bridge id)kCGWindowNumber: @(k.window.windowNumber)},
+                    @{(__bridge id)kCGWindowOwnerName: @"loginwindow", (__bridge id)kCGWindowNumber: @999999}];
+    [k tellSeen];
+    assert(hostSeenPosts == 1 && hostSeenState == hostModeState);
+
+    // 2. OSK_AUTO (desktop): a mouse click on a text field does NOT raise the keyboard, a finger tap DOES.
+    sendMode(OSK_AUTO);
+    assert(!k.isShown && slides(k));
+    finishSlide(k);
+    assert(!onScreen && !slides(k));
+    NSEvent *mouseClick = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSZeroPoint modifierFlags:0
+                                            timestamp:30 windowNumber:0 context:nil eventNumber:1 clickCount:1 pressure:1];
+    assert(hostMouseMonitor != nil && hostTouchMonitor != nil);
+    hostMouseMonitor(mouseClick);
+    NSObject *controller = [NSObject new];
+    FakeTextClient *field = [FakeTextClient new];
+    field.textLength = 12;
+    [k enter:controller client:field];
+    pass(0.05);
+    assert(!onScreen && !k.isShown);  // mouse focus entry alone kept it down
+    [k leave:controller];
+
+    hostTouchMonitor();  // finger tap before focus enters
+    [k enter:controller client:field];
+    pass(0.05);
+    assert(onScreen && k.isShown && !k.isAtTop);
+    finishSlide(k);
+    assert(onScreen);  // finishing an upward slide leaves the window on screen
+    [k leave:controller];
+    assert(!k.isShown && slides(k));
+    finishSlide(k);
+    assert(!onScreen && !slides(k));
+    pass(NSEvent.doubleClickInterval + 0.15);
+
+    // 3. Power + Volume-Down screenshot keys: unlocked types Shift+Command+3 (4 reports), locked types nothing.
+    assert(hostScreenshotMonitor != nil);
+    [sent removeAllObjects];
+    hostLocked = YES;
+    hostScreenshotMonitor();
+    assert(sent.count == 0);
+    hostLocked = NO;
+    hostScreenshotMonitor();
+    assert(sent.count == 4);
+    const TouchReport *r0 = sent[0].bytes, *r1 = sent[1].bytes, *r2 = sent[2].bytes, *r3 = sent[3].bytes;
+    assert(r0->modifiers == 0x0a && r1->modifiers == 0x0a && (r1->keys[0x20 / 8] & (1u << (0x20 % 8))) && r2->modifiers == 0x0a && r3->modifiers == 0);
+    [sent removeAllObjects];
+    (void)abc;
+
+    // Leave the keyboard raised in OSK_MANUAL for testSplit.
+    sendMode(OSK_MANUAL);
+    [k toggle];
+    assert(onScreen);
 }
 
 static void testSplit(Keyboard *k, NSData *abc) {
@@ -300,6 +515,7 @@ int main(void) {
         [k lift:e at:11];
         assert(!sent.count && !k.window.visible);
         testAway(k, abc);
+        testModesFocusAndScreenshot(k, abc);
         testSplit(k, abc);
         puts("touch keyboard PASS");
     }
