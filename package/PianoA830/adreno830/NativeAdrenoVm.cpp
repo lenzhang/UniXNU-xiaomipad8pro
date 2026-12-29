@@ -324,24 +324,33 @@ IOReturn NativeAdrenoVm::findAddress(unsigned upper,size_t bytes,uint64_t alignm
     const Aperture aperture=paged_?Aperture{0,pg_->config.aperture}:Aperture{regions_[upper].arena->iova,regions_[upper].arena->bytes};
     const Aperture *a=&aperture;
     const size_t end=upper?spanCount():lower_count_;
-    size_t i=upper?lower_count_:0;
-    uint64_t offset=0;   /* relative to the aperture: native addresses of the upper region may end at 2^64 */
-    for(;;) {
-        const uint64_t rem=(a->iova+offset)&(alignment-1),padding=rem?alignment-rem:0;
-        if(padding>a->bytes-offset)return kIOReturnNoResources;
-        offset+=padding;
-        if(bytes>a->bytes-offset)return kIOReturnNoResources;
-        bool moved=false;
-        for(size_t w=0;w<window_count_;++w) {
-            if(windows_[w].upper!=upper)continue;
-            const uint64_t ws=windows_[w].iova-a->iova,we=ws+windows_[w].bytes;
-            if(offset<we && ws<offset+bytes) {offset=we;moved=true;}
+    const auto find=[&](uint64_t align) -> IOReturn {
+        size_t i=upper?lower_count_:0;
+        uint64_t offset=0;   /* relative to the aperture: native addresses of the upper region may end at 2^64 */
+        for(;;) {
+            const uint64_t rem=(a->iova+offset)&(align-1),padding=rem?align-rem:0;
+            if(padding>a->bytes-offset)return kIOReturnNoResources;
+            offset+=padding;
+            if(bytes>a->bytes-offset)return kIOReturnNoResources;
+            bool moved=false;
+            for(size_t w=0;w<window_count_;++w) {
+                if(windows_[w].upper!=upper)continue;
+                const uint64_t ws=windows_[w].iova-a->iova,we=ws+windows_[w].bytes;
+                if(offset<we && ws<offset+bytes) {offset=we;moved=true;}
+            }
+            if(moved)continue;
+            while(i<end && ranges_[i].iova-a->iova+ranges_[i].bytes<=offset)++i;
+            if(i==end || ranges_[i].iova-a->iova>=offset+bytes) {*out=a->iova+offset;return kIOReturnSuccess;}
+            offset=ranges_[i].iova-a->iova+ranges_[i].bytes;
         }
-        if(moved)continue;
-        while(i<end && ranges_[i].iova-a->iova+ranges_[i].bytes<=offset)++i;
-        if(i==end || ranges_[i].iova-a->iova>=offset+bytes) {*out=a->iova+offset;return kIOReturnSuccess;}
-        offset=ranges_[i].iova-a->iova+ranges_[i].bytes;
+    };
+    /* Prefer block and leaf-group boundaries without losing a usable hole. Fixed
+     * client addresses bypass this search and always stay at the requested IOVA. */
+    if(paged_) {
+        if(bytes>=ArmSmmu4KBlockBytes && alignment<ArmSmmu4KBlockBytes && !find(ArmSmmu4KBlockBytes))return kIOReturnSuccess;
+        if(bytes>=ArmSmmu4KHintBytes && alignment<ArmSmmu4KHintBytes && !find(ArmSmmu4KHintBytes))return kIOReturnSuccess;
     }
+    return find(alignment);
 }
 IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upper,uint64_t iova,
     unsigned permissions,unsigned writeback,unsigned shareability,bool exclusive) const

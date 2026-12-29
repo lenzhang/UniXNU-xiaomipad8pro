@@ -139,7 +139,12 @@ public:
         if(fixture.contiguous_limit && (options&kIOMemoryPhysicallyContiguous) && bytes>fixture.contiguous_limit)return nullptr;
         auto *d=new IOBufferMemoryDescriptor;
         d->bytes=bytes;d->mask=mask;d->physical_base=fixture.next_physical;d->contiguous=options&kIOMemoryPhysicallyContiguous;
-        fixture.next_physical+=2*bytes+0x10000;
+        if(fixture.mode==ScatterUnlessContiguous && d->contiguous && mask) {
+            // The low set bit of the physical mask requests the start alignment.
+            const uint64_t alignment=mask&-mask;
+            d->physical_base=(d->physical_base+alignment-1)&~(alignment-1);
+        }
+        fixture.next_physical=d->physical_base+2*bytes+0x10000;
         const size_t stored=fixture.sparse_pageable && (options&kIOMemoryPageable)?4096:bytes+4096;
         if(posix_memalign(&d->raw,4096,stored))std::abort();
         std::memset(d->raw,0xa5,stored);++fixture.created;fixture.live.push_back(d);return d;
