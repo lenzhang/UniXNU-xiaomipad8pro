@@ -70,7 +70,7 @@ static NativeAdrenoGpuContext *gpu;
 static void leaves()
 {
     const NativeAdrenoPlaceMap places(gpu->apertureBytes());
-    CHECK(places.count()==26208);
+    CHECK(places.count()==6552);
     NativeAdrenoVm *vm=gpu->vm();
     NativeAdrenoMemory bo;
     constexpr uint64_t bytes=0x4000;
@@ -79,7 +79,7 @@ static void leaves()
     CHECK(!vm->auditTables());
     std::vector<uint64_t> handles;
     std::vector<uint64_t> addresses;
-    for(unsigned place:{0u,1u,44u,45u,46u,places.count()-1})
+    for(unsigned place:{0u,1u,NativeAdrenoPlaceMap::LowPlaces,NativeAdrenoPlaceMap::LowPlaces+1,NativeAdrenoPlaceMap::LowPlaces+2,places.count()-1})
         for(bool top:{false,true}) {
             const NativeAdrenoClientWindow w=places.window(place);
             const uint64_t at=top?w.start+w.bytes-bytes:w.start;

@@ -278,8 +278,8 @@ static void windowEdges()
     OK(!bo.allocateUser(2*page,36,2*page,true) && bo.spanCount()==1);
     const ArmSmmu4KPagedAttrs attrs{ArmSmmu4KRead|ArmSmmu4KWrite,0,2};
     const uint64_t physical=bo.spans()[0].physical;
-    const NativeAdrenoClientWindow server=places.window(0),wide=places.window(45),last=places.window(places.count()-1);
-    OK(wide.start==UINT64_C(1)<<39 && last.start+last.bytes==places.windowsEnd() && places.windowsEnd()>(UINT64_C(1)<<48)-10*gib);
+    const NativeAdrenoClientWindow server=places.window(0),wide=places.window(12),last=places.window(places.count()-1);
+    OK(wide.start==UINT64_C(1)<<39 && last.start+last.bytes==places.windowsEnd() && places.windowsEnd()>(UINT64_C(1)<<48)-40*gib);
     const uint64_t addresses[]={server.start,504*gib-page,server.start+server.bytes-2*page,wide.start,wide.start+wide.bytes-2*page,
         last.start,last.start+last.bytes-2*page};
     for(uint64_t address:addresses) {
@@ -1425,7 +1425,7 @@ static void wideClientCapacity()
        q.client.lastAllocRefusal().why==NativeAdrenoAllocWhyObjects);
     CHECK(!q.client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
     down(q.p);
-    std::puts("PASS: the 256 TiB paged VM maps 16,384 BOs in the last place's 10 GiB window alongside a peer above 2^39");
+    std::puts("PASS: the 256 TiB paged VM maps 16,384 BOs in the last place's 40 GiB window alongside a peer above 2^39");
 }
 #endif
 

@@ -5,7 +5,7 @@
 #include <stdint.h>
 /* UniXNU-piano (2026-12-23, W-091 review P1): the kernel memory the GPU driver wires for its own bookkeeping of connections: every
  * connection's object table, handle index and CPU view table, its core, and the registry of places with the tables that follow it.
- * All of them grow with use, and the GPU address space has room for 26208 connections, so without a bound one process could wire the
+ * All of them grow with use, and the GPU address space has room for 6552 connections, so without a bound one process could wire the
  * kernel's memory away (a connection's tables alone reach about 5 MiB). One budget covers them all: a share of the memory XNU manages,
  * derived as PianoFastrpc derives its DMA budget (pf_dma_budget_init): 1/64, so 256 MiB with 16 GiB. A table asks before it
  * allocates (charge) and gives back what it frees (give); a refusal changes nothing, and its caller answers kIOReturnNoResources.

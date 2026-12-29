@@ -13,17 +13,20 @@ enum : unsigned {NativeAdrenoNoPlace=UINT32_MAX};
  * number of ours that ends them: they end with the aperture, which is the SMMU's whole input size (48 bits on SM8750, IDR2.UBS).
  *  - Place 0 is WindowServer's (its first connection's): 63.5 GiB at 448 GiB. It imports every window of every app into its own space, so
  *    its window holds the memory budget (NativeAdrenoGpuBudget.h) at least twice: fragmentation cannot refuse an import before memory does.
- *  - Every other place is any process's, 10 GiB each (the owner's piano-gpu-mem-cap-mib=10240: the memory cap binds, not the window):
+ *  - Every other place is any process's, 40 GiB each, by the same rule: the window holds the memory budget at least twice (17.25 GiB
+ *    with 24 GB of memory), so that memory refuses an app, never the window. Until 2026-12-30 a window was 10 GiB, the size of the
+ *    per-process memory cap (piano-gpu-mem-cap-mib=10240) that IMPL-WP5 retired: after it the budget was larger than the window, and
+ *    a process that imported a 14.5 GiB model file in 4 GiB pieces ran out of addresses with 9 GiB mapped and the budget not half used.
  *    LowPlaces of them from 8 GiB up to 448 GiB, the rest from 512 GiB on.
- * The lowest free place is taken first, so a session of up to LowPlaces connections stays below 2^39, the input size of the 512 GiB
- * table before this one. There are no places kept back for a class of processes: until then a table of 64 windows kept some for the
+ * The lowest free place is taken first, so the first LowPlaces connections stay below 2^39, the input size of the 512 GiB table before
+ * this one; a session with more of them (38 at once were seen on the tablet) uses the places from 512 GiB on. There are no places kept back for a class of processes: until then a table of 64 windows kept some for the
  * listed ones and refused the apps (sweep 2026-12-23: 29 refusals in one walk through System Settings). */
 class NativeAdrenoPlaceMap final {
     unsigned count_=0;
 public:
     static constexpr uint64_t GiB=UINT64_C(1)<<30,RenderStart=448*GiB,RenderBytes=63*GiB+GiB/2,LowStart=8*GiB,HighStart=512*GiB,
-        PlaceBytes=10*GiB,TopGuard=8192;                  /* the guard is never mapped: below the aperture's end */
-    static constexpr unsigned LowPlaces=44;
+        PlaceBytes=40*GiB,TopGuard=8192;                  /* the guard is never mapped: below the aperture's end */
+    static constexpr unsigned LowPlaces=11;
     constexpr NativeAdrenoPlaceMap()=default;
     /* aperture_end: DeviceInfo's va_start + va_size. No place at all below 512 GiB. */
     constexpr explicit NativeAdrenoPlaceMap(uint64_t aperture_end):
@@ -67,7 +70,7 @@ public:
 };
 static_assert(NativeAdrenoPlaceMap::LowStart+NativeAdrenoPlaceMap::LowPlaces*NativeAdrenoPlaceMap::PlaceBytes<=NativeAdrenoPlaceMap::RenderStart &&
               NativeAdrenoPlaceMap::RenderStart+NativeAdrenoPlaceMap::RenderBytes<=NativeAdrenoPlaceMap::HighStart-NativeAdrenoPlaceMap::TopGuard &&
-              NativeAdrenoPlaceMap(UINT64_C(1)<<48).count()==26208 && NativeAdrenoPlaceMap(UINT64_C(1)<<39).count()==45 &&
+              NativeAdrenoPlaceMap(UINT64_C(1)<<48).count()==6552 && NativeAdrenoPlaceMap(UINT64_C(1)<<39).count()==12 &&
               NativeAdrenoPlaceMap(UINT64_C(1)<<48).windowsEnd()<=(UINT64_C(1)<<48)-NativeAdrenoPlaceMap::TopGuard,"the places' windows");
 #endif
 #endif

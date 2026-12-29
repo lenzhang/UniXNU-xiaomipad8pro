@@ -906,15 +906,15 @@ int main(int argc,char **argv)
         }
         macosChecks+=4;
         {
-            /* W-091: a place's 10 GiB window of the 48-bit input, the first one above 2^39 and the last there is. The per-object limit is
+            /* W-091: a place's 40 GiB window of the 48-bit input, the first one above 2^39 and the last there is. The per-object limit is
              * NativeAdrenoMemoryMaxBytes (Query's max_bo_bytes), and a larger BO is refused with that
              * limit and the window in the reason; the connection's DeviceInfo is its window. */
-            for(const unsigned place:{45u,places.count()-1}) {
+            for(const unsigned place:{12u,places.count()-1}) {
                 const NativeAdrenoClientWindow window=places.window(place);
                 NativeAdrenoUserClient wide;
                 CHECK(wide.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,48,36)==kIOReturnSuccess);
                 CHECK(wide.setScope(place*NativeAdrenoAbiMaxQueues,window.start,window.bytes)==kIOReturnSuccess &&
-                      wide.windowBytes()==UINT64_C(10)<<30 && wide.queueBase()==place*NativeAdrenoAbiMaxQueues);
+                      wide.windowBytes()==UINT64_C(40)<<30 && wide.queueBase()==place*NativeAdrenoAbiMaxQueues);
                 NativeAdrenoAbiParams wp{};
                 CHECK(wide.query(&wp)==kIOReturnSuccess && wp.input_bits==48 && wp.max_bo_bytes==NativeAdrenoMemoryMaxBytes);
                 NativeAdrenoAbiDeviceInfo info{};

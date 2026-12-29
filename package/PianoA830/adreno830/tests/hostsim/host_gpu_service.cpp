@@ -252,7 +252,7 @@ int host_gpu_open() {
 #endif
     /* HOSTSIM_SLOT=<n> (a830 only): the connection is mounted as NativeAdrenoPublish.cpp mounts a client in place n, with that place's
      * window: of the 4 GiB table, 4 is an app's 124 MiB small window, 1 a large client's 352 MiB (AdrenoMetal
-     * bridge/texture_atlas_host.mm); with ADRENO830_MACOS every place but 0 is 10 GiB. Unset or 0: the render server's slot 0, as before. */
+     * bridge/texture_atlas_host.mm); with ADRENO830_MACOS every place but 0 is 40 GiB. Unset or 0: the render server's slot 0, as before. */
     unsigned slot=[] {const char *s=std::getenv("HOSTSIM_SLOT");return s?unsigned(std::strtoul(s,nullptr,0)):0u;}();
     /* UniXNU-piano: HOSTSIM_SLOT_REOPEN=<n>: every open after the first is mounted in slot n instead, as when a process's device
      * connection lands in another slot than its enumeration probe's did (run attend4: BoMap BadArgument outside the window). */

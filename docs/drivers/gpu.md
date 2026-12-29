@@ -259,10 +259,12 @@ own submit range. Until 2026-12-23 the driver had a table of 64 of them, some ke
 and a walk through System Settings was refused 29 times (W-091). Now (`NativeAdrenoPlaces.h`, `NativeAdrenoPlaceRegistry.h`):
 
 - **The limit is the hardware's**: the stage-1 input size of the GPU's SMMU, 48 bits on SM8750 (IDR2.UBS; the TCR's T0SZ follows it).
-  That is 26208 places: WindowServer's 63.5 GiB at 448 GiB, and 26207 windows of 10 GiB for everyone else. Place *n* follows from *n*,
-  so no table of windows exists. The first 45 lie below 512 GiB, where a normal session stays. WindowServer imports every window of every
-  app into its own space, so its window is several times what the memory budget lets it hold: memory runs out before addresses do, and
-  fragmentation cannot refuse an import. An object may be as large as its window, 4 GiB less a page at most.
+  That is 6552 places: WindowServer's 63.5 GiB at 448 GiB, and 6551 windows of 40 GiB for everyone else. Place *n* follows from *n*,
+  so no table of windows exists. The first 12 lie below 512 GiB; a session with more connections uses the places above it. WindowServer
+  imports every window of every app into its own space, so its window is several times what the memory budget lets it hold: memory runs
+  out before addresses do, and fragmentation cannot refuse an import. An app's window follows the same rule since 2026-12-30: it holds
+  the memory budget at least twice (17.25 GiB with 24 GB). Before, it was 10 GiB, the size of the retired per-process memory cap, and a
+  process that imported a 14.5 GiB model file in 4 GiB pieces was refused for addresses with the budget not half used. An object may be as large as its window, 4 GiB less a page at most.
 - **The lowest free place is taken first**, and no process has a reserve. The registry grows by 64 places when they are all taken, and
   a connection's object tables grow with its objects (16384 at most, as before; they were allocated whole at every open).
 - **Jobs in flight belong to the ring**, not to a place. A connection's first job takes any free slot of a pool (one of them is
@@ -275,12 +277,15 @@ and a walk through System Settings was refused 29 times (W-091). Now (`NativeAdr
   and per-name tables. The budget is 1/64 of `max_mem`, 256 MiB with 16 GiB. A refusal answers `kIOReturnNoResources` (an open: mount
   failure 5; a BO: the `Objects` refusal), counts in `tables-refused`, and logs `tables: <process>[pid] refused <n> bytes: <used> of
   <limit> KiB in use, <count> refusals` (the first, then at most one every 10 s). A full connection (16384 objects) holds about 5.9 MB,
-  one with up to 256 objects about 98 KB, an empty one 9.5 KB; all 26208 places' own tables 40 MB. So with 16 GiB the budget ends
+  one with up to 256 objects about 98 KB, an empty one 9.5 KB; all 6552 places' own tables 10 MB. So with 16 GiB the budget ends
   before the places do: about 2,700 connections with objects, or 45 full ones. A BoAlloc or BoImport that fails takes no table entry:
   its entry goes back where it came from (before, each failed import took a new one, up to the whole 5 MB table).
 - **The memory has a budget** (`NativeAdrenoGpuBudget.h`): what connections hold for the GPU, their own buffers and the IOSurfaces they
-  import, is charged before it is wired. The limit is 75 % of the RAM, never less than 2 GiB below it (so 12 GiB of 16), at least 4 GiB;
-  the last 1.5 GiB of it are the render server's, so that apps cannot take what the desktop needs to show them. An IOSurface is charged
+  import, is charged before it is wired. The limit is 75 % of the RAM, never less than 2 GiB below it (so 12 GiB of 16), at least 4 GiB,
+  and with more than 16 GiB all of it but 4 GiB (19 GiB of 24: what the rest of the system needs does not grow with the memory, and a
+  quarter of 24 GB kept a 14.5 GiB model from fitting beside the desktop, W-393). Root may set another limit until the next boot:
+  `sysctl machdep.piano_gpu_memory_limit_mib=<MiB>`, from 4096 up to 2 GiB below the memory; a limit below what is held takes nothing
+  back and refuses the next charges. The last 1.5 GiB of the limit are the render server's, so that apps cannot take what the desktop needs to show them. An IOSurface is charged
   once, however many connections import it. A refusal answers `kIOReturnNoResources`, which Turnip treats as it does an exhausted pool; before
   the caller hears it, the driver parks idle connections' memory and tries once more, for a BoAlloc and for a BoImport. Parked memory is
   not charged; it is charged again when its owner's next job or map takes it back, past the limit if need be, because the owner was

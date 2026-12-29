@@ -1242,6 +1242,18 @@ extern "C" void native_adreno_places_now(NativeAdrenoPlacesNow *out)
     IOLockUnlock(g.lock);
 }
 
+extern "C" void native_adreno_memory_limit(NativeAdrenoMemoryLimit *out)
+{
+    if(!out)return;
+    *out={};
+    const uint64_t managed=gMemory.managedBytes();
+    if(!managed)return;
+    *out={uint32_t(gMemory.most()>>20),uint32_t(NativeAdrenoGpuBudget::lowest()>>20),uint32_t(NativeAdrenoGpuBudget::highest(managed)>>20),
+          uint32_t(gMemory.inUse()>>20)};
+}
+
+extern "C" bool native_adreno_set_memory_limit(uint32_t mib) {return gMemory.set(uint64_t(mib)<<20);}
+
 void nativeAdrenoMailboxPoller(void *,wait_result_t)
 {
     thread_set_thread_name(current_thread(),"adreno830-mailbox");

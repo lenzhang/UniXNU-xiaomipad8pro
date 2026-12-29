@@ -44,7 +44,7 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
 {CHECK(physical && bytes && !((physical|bytes)&4095) && op<=NativeAdrenoInvalidate);return kIOReturnSuccess;}
 
 #ifdef ADRENO830_MACOS
-constexpr unsigned InputBits=48,Crowd=500;     /* 26208 places */
+constexpr unsigned InputBits=48,Crowd=500;     /* 6552 places */
 constexpr char Process[]="System Settings",Server[]="WindowServer";
 #else
 constexpr unsigned InputBits=34,Crowd=31;      /* the 16 GiB table: 31 for a listed process, slot 0 the render server's */

@@ -18,6 +18,7 @@
 #include "NativeAdrenoSmmuContext.h"
 #include "NativeAdrenoUserClient.h"
 #include "../../../include/PianoDisplayProducer.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -251,6 +252,36 @@ void sleeping()
     CHECK(!g.budget.inUse() && !g.vm.objectCount() && !g.vm.auditTables());
 }
 
+/* W-393: the limit an administrator sets (machdep.piano_gpu_memory_limit_mib). */
+void limits()
+{
+    constexpr uint64_t MiB=Budget::MiB,tablet=UINT64_C(23598)<<20;
+    Budget b{};
+    CHECK(!b.set(8192*MiB) && !b.most());                                       /* nothing before init */
+    b.init(tablet);
+    CHECK(b.managedBytes()==tablet && b.most()==19456*MiB && Budget::lowest()==4096*MiB && Budget::highest(tablet)==21550*MiB);
+    CHECK(!b.set(4095*MiB) && !b.set(21551*MiB) && !b.set(8192*MiB+4096) && !b.set(0) && !b.set(UINT64_MAX) && b.most()==19456*MiB);
+    CHECK(b.set(21550*MiB) && b.most()==21550*MiB && b.set(4096*MiB) && b.most()==4096*MiB);
+    /* a limit below what is held takes nothing back and refuses the next charge; the old limit takes it again */
+    CHECK(b.set(8192*MiB) && b.charge(6000*MiB,Budget::For::App) && b.set(4096*MiB) && b.inUse()==6000*MiB);
+    CHECK(!b.charge(MiB,Budget::For::App) && !b.charge(MiB,Budget::For::Render) && b.refusals()==2);
+    CHECK(b.set(8192*MiB) && b.charge(MiB,Budget::For::App));
+    b.give(6001*MiB,Budget::For::App);
+    CHECK(!b.inUse());
+    /* the render server's reserve stays inside a set limit */
+    CHECK(b.set(4096*MiB) && !b.charge(4096*MiB-Budget::ReserveBytes+MiB,Budget::For::App) &&
+          b.charge(4096*MiB-Budget::ReserveBytes,Budget::For::App) && b.charge(Budget::ReserveBytes,Budget::For::RenderOwn));
+    /* the default: three quarters up to 16 GiB, all but 4 GiB above, never a step down as the memory grows */
+    uint64_t before=0;
+    for(uint64_t mib=1024;mib<=65536;mib+=64) {
+        const uint64_t share=Budget::share(mib*MiB);
+        CHECK(share>=before && share>=4096*MiB && share%(256*MiB)==0 && (mib<6144 || share<=(mib-2048)*MiB));
+        CHECK(mib<=16384?share==(std::max<uint64_t>(std::min(mib*3/4,mib>2048?mib-2048:0)/256*256,4096))*MiB:share==(mib-4096)/256*256*MiB);
+        CHECK(Budget::highest(mib*MiB)>=Budget::lowest() && (mib<6144 || (Budget::highest(mib*MiB)==(mib-2048)*MiB && share<=Budget::highest(mib*MiB))));
+        before=share;
+    }
+}
+
 void budget()
 {
     Gpu &g=*gpu;
@@ -405,10 +436,11 @@ int main()
 {
     boot();
     sleeping();
+    limits();
     budget();
     const unsigned operations=churn(20000);
     CHECK(operations>5000);
     std::printf("PASS: GPU memory under many windows: unmaps of a sleeping GPU settled by its next job, one budget with the render server's "
-        "reserve and each surface once, %u operations with sleeps, a fence wrap, dying apps and refusals leave nothing\n",operations);
+        "reserve and each surface once, its default and an administrator's limit, %u operations with sleeps, a fence wrap, dying apps and refusals leave nothing\n",operations);
 }
 #endif

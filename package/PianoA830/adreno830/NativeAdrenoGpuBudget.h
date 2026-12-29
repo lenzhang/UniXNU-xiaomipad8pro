@@ -6,8 +6,11 @@
 #include <stdint.h>
 /* The memory all clients' buffers and imports hold wired, against one limit. The GPU's pages cannot be paged out, so without a limit the
  * apps together wire what XNU needs, and what fails then is whoever asks next: the kernel, or WindowServer, whose failed import ends the
- * session. The limit is 75 % of the memory XNU manages, at least 2 GiB below it; the last ReserveBytes of it go to the render server alone,
- * less what its own buffers hold already.
+ * session. The limit is 75 % of the memory XNU manages, at least 2 GiB below it, and with more than 16 GiB all of it but 4 GiB: what
+ * XNU and the memory that is not the GPU's need does not grow with the memory, and a quarter of 24 GB kept 14.5 GiB of model weights
+ * from fitting beside the desktop (W-393). The last ReserveBytes of it go to the render server alone, less what its own buffers hold
+ * already. An administrator may set another limit while the system runs (set(): machdep.piano_gpu_memory_limit_mib), from 4 GiB up to
+ * 2 GiB below the memory; a lower limit than what is held refuses the next charges and takes nothing back.
  * A buffer is charged before its pages are wired and given back when they are not wired any more (freed, parked). An IOSurface is charged
  * once however many connections import it (NativeAdrenoSurfaceSync.cpp). The driver's own memory and the scanout are not charged.
  * Lock free: connections charge under their own locks. */
@@ -17,15 +20,35 @@ struct NativeAdrenoGpuBudget {
         App,Render,
         RenderOwn,   /* the render server's own buffer: it uses up the reserve, and an import does not */
     };
-    uint64_t limit=0,used=0,render_own=0,high_water=0,refused=0;
+    uint64_t limit=0,used=0,render_own=0,high_water=0,refused=0,memory=0;
     static constexpr uint64_t share(uint64_t managed)
     {
-        const uint64_t have=managed/MiB,most=have*3/4,spare=have>2048?have-2048:0;
-        const uint64_t mib=(most<spare?most:spare)/256*256;
+        const uint64_t have=managed/MiB,most=have*3/4,spare=have>2048?have-2048:0,large=have>4096?have-4096:0;
+        const uint64_t rule=most<spare?most:spare,mib=(rule>large?rule:large)/256*256;
         return (mib<4096?4096:mib)*MiB;
     }
+    /* The limits set() takes: whole MiB from lowest() to highest(managed). */
+    static constexpr uint64_t lowest() {return 4096*MiB;}
+    static constexpr uint64_t highest(uint64_t managed)
+    {
+        const uint64_t have=managed/MiB;
+        return (have>2048+4096?have-2048:4096)*MiB;
+    }
     /* Before any charge. */
-    void init(uint64_t managed) {__atomic_store_n(&limit,share(managed),__ATOMIC_RELAXED);}
+    void init(uint64_t managed)
+    {
+        __atomic_store_n(&memory,managed,__ATOMIC_RELAXED);
+        __atomic_store_n(&limit,share(managed),__ATOMIC_RELAXED);
+    }
+    /* The administrator's limit. False, and nothing changed, before init and outside the range. */
+    bool set(uint64_t bytes)
+    {
+        const uint64_t managed=__atomic_load_n(&memory,__ATOMIC_RELAXED);
+        if(!managed || bytes%MiB || bytes<lowest() || bytes>highest(managed))return false;
+        __atomic_store_n(&limit,bytes,__ATOMIC_RELAXED);
+        return true;
+    }
+    uint64_t managedBytes() const {return __atomic_load_n(&memory,__ATOMIC_RELAXED);}
     /* What the render server has yet to take of its reserve. */
     uint64_t kept() const
     {
@@ -67,4 +90,10 @@ static_assert(NativeAdrenoGpuBudget::share(UINT64_C(6)<<30)==4096*NativeAdrenoGp
               NativeAdrenoGpuBudget::share(UINT64_C(12)<<30)==9216*NativeAdrenoGpuBudget::MiB &&
               NativeAdrenoGpuBudget::share(UINT64_C(15144)<<20)==11264*NativeAdrenoGpuBudget::MiB &&
               NativeAdrenoGpuBudget::share(UINT64_C(16)<<30)==12288*NativeAdrenoGpuBudget::MiB,"three quarters of the memory, 2 GiB left");
+static_assert(NativeAdrenoGpuBudget::share(UINT64_C(23598)<<20)==19456*NativeAdrenoGpuBudget::MiB &&      /* the tablet with 24 GB */
+              NativeAdrenoGpuBudget::share(UINT64_C(32)<<30)==28672*NativeAdrenoGpuBudget::MiB &&
+              NativeAdrenoGpuBudget::share((UINT64_C(16)<<30)+(UINT64_C(256)<<20))==12544*NativeAdrenoGpuBudget::MiB &&
+              NativeAdrenoGpuBudget::highest(UINT64_C(23598)<<20)==21550*NativeAdrenoGpuBudget::MiB &&
+              NativeAdrenoGpuBudget::highest(UINT64_C(6)<<30)==4096*NativeAdrenoGpuBudget::MiB &&
+              NativeAdrenoGpuBudget::highest(UINT64_C(4)<<30)==NativeAdrenoGpuBudget::lowest(),"all but 4 GiB above 16 GiB; a set limit leaves 2 GiB");
 #endif

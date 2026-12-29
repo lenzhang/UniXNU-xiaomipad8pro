@@ -1801,6 +1801,32 @@ void registerGpuPerfctr()
   oid.oid_descr="GPU performance counters programmed for clients: groups, connections, references, select writes, re-applications";
   oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
 }
+// machdep.piano_gpu_memory_limit_mib (W-393; anyone reads, root writes): the limit of the memory the connections' buffers and imports
+// may hold wired together (NativeAdrenoGpuBudget.h; "memory-limit-MiB" of machdep.piano_gpu_places). The default follows from the memory.
+// A write takes whole MiB from 4096 up to 2 GiB below the memory and answers EINVAL outside that; it lasts until the next boot. The
+// render server's reserve stays inside the limit. A limit below what is held takes nothing back: the next charges are refused.
+int sysctlGpuMemoryLimit(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
+{
+  NativeAdrenoMemoryLimit limit;
+  native_adreno_memory_limit(&limit);
+  int value=int(limit.now_mib);
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if(err || !req->newptr)return err;
+  if(!limit.now_mib)return ENXIO;   // before the GPU service is published
+  if(value<int(limit.least_mib) || value>int(limit.most_mib) || !native_adreno_set_memory_limit(uint32_t(value)))return EINVAL;
+  gpuLine("memory limit %d MiB, was %u (machdep.piano_gpu_memory_limit_mib; %u MiB held, %u to %u allowed)",value,limit.now_mib,
+          limit.used_mib,limit.least_mib,limit.most_mib);
+  return 0;
+}
+void registerGpuMemoryLimit()
+{
+  static struct sysctl_oid oid;
+  oid.oid_parent=&sysctl__machdep_children;oid.oid_number=OID_AUTO;
+  oid.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  oid.oid_name="piano_gpu_memory_limit_mib";oid.oid_handler=sysctlGpuMemoryLimit;oid.oid_fmt="I";
+  oid.oid_descr="Limit of the memory GPU clients hold wired, in MiB (root writes 4096 up to 2 GiB below the memory)";
+  oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
+}
 void registerGpuPlaces()
 {
   static struct sysctl_oid oid;
@@ -2813,6 +2839,7 @@ bool PianoA830::start(IOService *provider)
   gService = this;
   registerGpuRefusals();
   registerGpuPlaces();
+  registerGpuMemoryLimit();
   registerGpuBoost();
   {
     uint32_t lowCap = bootArg("piano-gpu-lpm-cap", pianogpu::kLowCapDefaultMhz);

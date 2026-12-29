@@ -62,29 +62,30 @@ static void places()
     constexpr uint64_t gib=UINT64_C(1)<<30,page=4096;
     using Map=NativeAdrenoPlaceMap;
     const Map wide(UINT64_C(1)<<48),narrow(UINT64_C(1)<<39);
-    CHECK(wide.count()==26208 && narrow.count()==45 && !Map().count() && !Map(0).count() && !Map(256*gib).count() && !Map((UINT64_C(1)<<39)-1).count());
+    CHECK(wide.count()==6552 && narrow.count()==12 && !Map().count() && !Map(0).count() && !Map(256*gib).count() && !Map((UINT64_C(1)<<39)-1).count());
     /* what each input size of the SMMU gives (IDR2.UBS: 40, 42, 44 bits) */
-    CHECK(Map(UINT64_C(1)<<40).count()==96 && Map(UINT64_C(1)<<42).count()==403 && Map(UINT64_C(1)<<44).count()==1632);
+    CHECK(Map(UINT64_C(1)<<40).count()==24 && Map(UINT64_C(1)<<42).count()==101 && Map(UINT64_C(1)<<44).count()==408);
     /* DeviceInfo's aperture is va_start + va_size: the whole input */
-    CHECK(Map(0x20000000ull+((UINT64_C(1)<<48)-0x20000000ull)).count()==26208);
+    CHECK(Map(0x20000000ull+((UINT64_C(1)<<48)-0x20000000ull)).count()==6552);
     CHECK(wide.window(0).start==448*gib && wide.window(0).bytes==63*gib+gib/2);
-    CHECK(wide.window(1).start==8*gib && wide.window(44).start+wide.window(44).bytes==448*gib && wide.window(45).start==512*gib);
-    CHECK(!wide.window(26208).bytes && !wide.window(NativeAdrenoNoPlace).bytes && !narrow.window(45).bytes);
-    CHECK(wide.windowsEnd()==wide.window(26207).start+10*gib && wide.windowsEnd()<=(UINT64_C(1)<<48)-Map::TopGuard &&
-          (UINT64_C(1)<<48)-Map::TopGuard-wide.windowsEnd()<10*gib && narrow.windowsEnd()==511*gib+gib/2);
+    CHECK(Map::LowPlaces==11 && Map::PlaceBytes==40*gib);
+    CHECK(wide.window(1).start==8*gib && wide.window(11).start+wide.window(11).bytes==448*gib && wide.window(12).start==512*gib);
+    CHECK(!wide.window(6552).bytes && !wide.window(NativeAdrenoNoPlace).bytes && !narrow.window(12).bytes);
+    CHECK(wide.windowsEnd()==wide.window(6551).start+40*gib && wide.windowsEnd()<=(UINT64_C(1)<<48)-Map::TopGuard &&
+          (UINT64_C(1)<<48)-Map::TopGuard-wide.windowsEnd()<40*gib && narrow.windowsEnd()==511*gib+gib/2);
     /* a place keeps its window whatever the input size */
     for(unsigned p=0;p<narrow.count();++p)CHECK(narrow.window(p).start==wide.window(p).start && narrow.window(p).bytes==wide.window(p).bytes);
     /* every window: page aligned, inside the client range, disjoint from its neighbours, and its edges name it and nobody else */
     uint64_t total=0,end=0;
     for(unsigned p=1;p<wide.count();++p) {
         const NativeAdrenoClientWindow w=wide.window(p);
-        CHECK(w.bytes==10*gib && !(w.start&(page-1)) && w.start>=0x20000000ull && w.start>=end);
+        CHECK(w.bytes==40*gib && !(w.start&(page-1)) && w.start>=0x20000000ull && w.start>=end);
         CHECK(w.start+w.bytes<=448*gib || w.start>=512*gib);   /* never WindowServer's */
         CHECK(wide.at(w.start)==p && wide.at(w.start+w.bytes-1)==p);
         CHECK(wide.at(w.start-1)==(w.start==end && p>1?p-1:unsigned(NativeAdrenoNoPlace)));
         end=w.start+w.bytes;total+=w.bytes;
     }
-    CHECK(total==26207*(10*gib) && total/1024/gib==255);   /* 255.9 of the 256 TiB */
+    CHECK(total==6551*(40*gib) && total/1024/gib==255);   /* 255.9 of the 256 TiB */
     for(const uint64_t nobody:{uint64_t(0),uint64_t(0x1fffffff),8*gib-1,511*gib+gib/2,512*gib-1,wide.windowsEnd(),
                                (UINT64_C(1)<<48)-1,UINT64_C(1)<<48,UINT64_MAX})
         CHECK(wide.at(nobody)==NativeAdrenoNoPlace && Map().at(nobody)==NativeAdrenoNoPlace);
@@ -279,8 +280,8 @@ int main()
     accounting();
     sizeLines();
     eventCounts();
-    std::printf("PASS: macOS GPU address space: the places of the 48-bit input (26208: WindowServer 63.5 GiB, every other connection 10 GiB; "
-                "45 at 39 bits), every window disjoint and its edges its own, the lowest free place taken, none past the end, "
+    std::printf("PASS: macOS GPU address space: the places of the 48-bit input (6552: WindowServer 63.5 GiB, every other connection 40 GiB; "
+                "12 at 39 bits), every window disjoint and its edges its own, the lowest free place taken, none past the end, "
                 "BoMap, BoAlloc, BoImport and Submit refusal lines for every reason within the ring's line, the address-space totals and "
                 "per-connection lines, the objects by size, failure counts per process (%u checks)\n",checks);
 #else

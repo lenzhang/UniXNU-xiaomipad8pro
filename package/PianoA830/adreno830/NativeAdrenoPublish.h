@@ -586,6 +586,11 @@ int native_adreno_failure_line(unsigned entry,unsigned row,char *line,size_t siz
 struct NativeAdrenoPlacesNow {uint32_t live,orphans,peak,refused,places,backed,input_bits,table_kib,window_mib,table_limit_kib,table_peak_kib,table_refused,
     memory_mib,memory_limit_mib,memory_peak_mib,memory_refused;};
 void native_adreno_places_now(NativeAdrenoPlacesNow *out);
+/* The memory budget's limit (NativeAdrenoGpuBudget.h), for the board's machdep.piano_gpu_memory_limit_mib: what it is now and the range
+ * a new one may have, in MiB (all zero before S9); and a new one, false outside that range or before S9. Lock free. */
+struct NativeAdrenoMemoryLimit {uint32_t now_mib,least_mib,most_mib,used_mib;};
+void native_adreno_memory_limit(NativeAdrenoMemoryLimit *out);
+bool native_adreno_set_memory_limit(uint32_t mib);
 /* Active/orphan connection or the last completed connection in each place (below NativeAdrenoPlacesNow::backed). Byte counts are in bytes, including the VM hole. */
 enum : unsigned {NativeAdrenoResidencyLineBytes=384};
 int native_adreno_residency_line(unsigned slot,bool closed,char *line,size_t size);
