@@ -44,7 +44,28 @@ int main()
     CHECK(!args.idleRefusal() && args.idleRefusal(true));
   }
   CHECK(!startup({{"piano-dpu-panel", 0}}).panel);
-  CHECK(!startup({{"piano-dpu-dyn-refresh", 0}, {"piano-dpu-direct-scanout", 1}}).idleRefusal());
+  {
+    const auto fixedPanel = startup({{"piano-dpu-dyn-refresh", 0}, {"piano-dpu-direct-scanout", 1}});
+    CHECK(fixedPanel.panel && !fixedPanel.panelEngines && !fixedPanel.presentationRefresh && !fixedPanel.idleRefusal());
+    CHECK(fixedPanel.idle.darkIdleUsesConfiguredRate);
+    idle::Controller c;
+    c.configure(fixedPanel.idle);
+    c.arm(100);
+    c.display(false, 200);
+    c.setDarkIdle(true);
+    const unsigned darkHz = c.decide(201).hz;
+    CHECK(darkHz == 30 && !panel::panelSleepDecline(fixedPanel.panelMode, 1, darkHz));
+  }
+  {
+    const auto noPanel = startup({{"piano-dpu-panel", 0}, {"piano-dpu-dyn-refresh", 0}});
+    CHECK(!noPanel.panel && !noPanel.presentationRefresh && !noPanel.idle.darkIdleUsesConfiguredRate);
+    idle::Controller c;
+    c.configure(noPanel.idle);
+    c.arm(100);
+    c.display(false, 200);
+    c.setDarkIdle(true);
+    CHECK(c.decide(201).hz == idle::kDarkIdleHz);
+  }
   CHECK(!startup({{"native-gop-display-builtin", 0}, {"piano-dpu-dyn-refresh", 1}}).idleRefusal());
   CHECK(startup({{"piano-dpu-refresh-db", 0}}).idleRefusal());
   for (unsigned hz : {30u, 48u, 50u, 60u, 90u, 144u}) {

@@ -136,7 +136,7 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   args.idle.bits = argNumber("piano-dpu-idle-refresh", idleDefault, 0, UINT32_MAX) & idle::kBitsAll;
   args.still = argNumber("piano-dpu-still", 0, 0, 1);
   args.cold = argNumber("piano-dpu-cold", 0, 0, 1);
-  args.idle.darkIdleUsesConfiguredRate = args.presentationRefresh;
+  args.idle.darkIdleUsesConfiguredRate = args.presentationRefresh || args.panel;
   const unsigned darkHz = argNumber("piano-dpu-idle-dark-hz", args.idle.darkHz, 0, UINT32_MAX);
   if (idle::validRate(darkHz)) args.idle.darkHz = darkHz;
   args.idle.idleMs = argNumber("piano-dpu-idle-ms", args.idle.idleMs, idle::kMinIdleMs, idle::kMaxIdleMs);

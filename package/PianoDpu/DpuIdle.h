@@ -33,7 +33,7 @@ struct Settings {
   unsigned bits = 0;
   unsigned darkHz = 30;      // the display-off target (stock's lowest listed rate)
   uint32_t idleMs = 1100;    // existing wake-key hold while dark (Android debug.sf.set_idle_timer_ms)
-  bool darkIdleUsesConfiguredRate = false;   // the built-in presentation pair uses darkHz in the coordinated dark state
+  bool darkIdleUsesConfiguredRate = false;   // panel sleep and the built-in presentation pair use darkHz in the coordinated dark state
 };
 constexpr bool validRate(unsigned hz) { return modes::vfpRate(hz); }
 constexpr bool validIdleMs(uint32_t ms) { return ms >= kMinIdleMs && ms <= kMaxIdleMs; }
