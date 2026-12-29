@@ -65,6 +65,7 @@ inline void IOFree(void *p,size_t){std::free(p);}
 // kernel log points ioLogCapture at its own vector; only the thread that set it captures, and the worker threads do not.
 inline thread_local std::vector<std::string> *ioLogCapture=nullptr;
 inline thread_local std::vector<std::string> *workerLogCapture=nullptr;
+#define PIANO_LOG_HAVE_IOLOG 1
 inline void IOLog(const char *fmt,...){
   if(!ioLogCapture)return;
   char line[1024];va_list ap;va_start(ap,fmt);std::vsnprintf(line,sizeof line,fmt,ap);va_end(ap);

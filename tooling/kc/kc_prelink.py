@@ -5,7 +5,6 @@
 import hashlib
 import json
 import plistlib
-from struct import pack
 import uuid
 
 import kc_emit
@@ -50,15 +49,6 @@ def native_uuid(bundle, segs, sites):
     # Pointer targets live outside the segment bytes until chains are encoded.
     digest.update(json.dumps(sites, separators=(',', ':')).encode())
     return uuid.uuid5(uuid.NAMESPACE_URL, f'{bundle}:{digest.hexdigest()}').bytes
-
-
-def bundle_uuid(identifier, text):
-    # Unified logging caches kext format strings by UUID and __TEXT-relative offset.
-    # A new string table must not share the UUID of a previously logged layout.
-    digest = hashlib.sha256(text['data'])
-    for name, address, size, flags in text['sections']:
-        digest.update(pack('<16sQQI', name.encode(), address - text['va'], size, flags))
-    return uuid.uuid5(uuid.NAMESPACE_URL, f'{identifier}:{digest.hexdigest()}').bytes
 
 
 def descriptor_metadata(spec, segments=None, image_uuid=None):

@@ -35,12 +35,12 @@ IMPORT, SHIFT, REPLACEMENT = '_fixture_import', '_PAGE_SHIFT_CONST', '_k27_amfi_
 # kc-build.py links the collection at the base of the kernel it is given (its __TEXT less a page): a kernel linked at the
 # -64 GiB base of before k27 0142 still gives the collections of before, byte for byte; one at LINK_BASE gives these.
 EXPECTED_SHA256 = {
-    (LEGACY_LINK_BASE, 'first-fit', '0'): '60924c781a8c50e7a1163a5a52060c06608298f588ea77d073ea47ff596b39c3',
-    (LEGACY_LINK_BASE, 'best-fit', '0'): 'd96bf10a1751f3e08477ece5c49ba1c8d4243441b157b9519337c8698d1556df',
-    (LEGACY_LINK_BASE, 'best-fit', '1'): '5c4a56930c3afe97dd4c91b922ddf903826a4327192bc664a702d0c05e6457cd',
-    (LINK_BASE, 'first-fit', '0'): 'c7048928bd6df71377dbac56db3432978e9c3de528e228cd166c4f1c11da2139',
-    (LINK_BASE, 'best-fit', '0'): '6271308f07e471065ab8de3ac80d49ebfd27fa89e0aac809423ae067faa41cd5',
-    (LINK_BASE, 'best-fit', '1'): '5ded1f0c13fdb1fbf9d52e497b495e323cef15a822b6c4f9210a6dadb200c9ac',
+    (LEGACY_LINK_BASE, 'first-fit', '0'): 'f6da013e22a40dbea99127fccc3b61a226e7f1401aec765aca5fa6e822ffe4ee',
+    (LEGACY_LINK_BASE, 'best-fit', '0'): '02fb939e0ee0f620efa4bb06ba307466453405d9e699f1d7a11ddec0339dea94',
+    (LEGACY_LINK_BASE, 'best-fit', '1'): 'b7d8fe263a0fad9f6744da687146a967960b4467fad4e83ebe407c4b383d4d0a',
+    (LINK_BASE, 'first-fit', '0'): '67007a125e3e6e2ee84ca9f418edac2aded284bad1db4604199608de442f7f9a',
+    (LINK_BASE, 'best-fit', '0'): '4cf201287c103dd3032b751ef2744b709a8c14c3c718321a3cc3800af8a5b450',
+    (LINK_BASE, 'best-fit', '1'): 'a22aa4e826ef1d73defe0054332b2c455eab9c9ae342392fdddbb89fcaa38840',
 }
 
 

@@ -20,7 +20,7 @@ from fileset_kc import Kernelcache, MACH_HEADER, SYMBOL, load_commands
 import kc_layout
 from kc_layout import PAGE, dependency_closure, kernel_segments, prelink_info, round_page
 from kc_native import NativeKext, SEGMENTS, LinkError, align, branch, signed
-from kc_prelink import bundle_uuid, normalize_bluetooth, rebuild
+from kc_prelink import native_uuid, normalize_bluetooth, rebuild
 
 AMFI = 'com.apple.driver.AppleMobileFileIntegrity'
 PAGE_SHIFT = '_PAGE_SHIFT_CONST'
@@ -386,17 +386,16 @@ class CollectionLink:
             except LinkError as error:
                 raise LinkError(f'{name}: {error}') from None
             text, data = segments['__TEXT'], segments['__DATA']
+            # Darwin's packed kmod_info_t prefix ends at the start and stop pointers.
+            kmod = pack('<QiI64s64si4Q', 0, 1, 0xffffffff, name.encode(), spec.get('version', '1.0.0').encode(),
+                        -1, 0, text['va'], len(text['data']), 0)
+            data['data'][:len(kmod)] = kmod
             for segment in segments.values():
                 at = segment['va'] - kc_layout.BASE
                 length = len(segment['data'])
                 self.image[at:at + length] = segment['data']
                 if length:
                     self.occupied.append((at, at + length, name))
-            # Darwin's packed kmod_info_t prefix ends at the start and stop pointers.
-            kmod = pack('<QiI64s64si4Q', 0, 1, 0xffffffff, name.encode(), spec.get('version', '1.0.0').encode(),
-                        -1, 0, text['va'], len(text['data']), 0)
-            at = data['va'] - kc_layout.BASE
-            self.image[at:at + len(kmod)] = kmod
             for offset, fn in ((180, spec['start']), (188, spec['stop'])):
                 pointers.append((data['va'] + offset, definitions[fn], True, 0xe4fe, False, 0))
             vtables = [spec['vtable']] if spec.get('vtable') else []
@@ -405,7 +404,7 @@ class CollectionLink:
             for symbol, value in definitions.items():
                 self.native_exports[symbol].append(value)
             definitions_by_bundle[name] = definitions
-            linked.append((spec, segments, bundle_uuid(name, text)))
+            linked.append((spec, segments, native_uuid(name, segments, pointers)))
             sites.extend(pointers)
             print(f'{name}: linked, header at {text["va"]:#x}, {len(pointers)} pointers')
         for segment in SEGMENTS:

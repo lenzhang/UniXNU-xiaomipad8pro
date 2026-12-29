@@ -94,3 +94,7 @@ POSSIBILITY OF SUCH DAMAGE.
 - 0172 Fast EL0 Mach time traps. Adapted from snwct's [yzddmr6/onepluspad-2pro-macos `397ba248`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/397ba248a5d08c67629e6df9cad98dafbc975bf2), `kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch` (APSL-2.0).
   The corresponding host model in `tooling/k27/timebase-fasttrap-host.c` is from the same commit (BSD-2-Clause-Patent).
 - 0179 One second for a core to stop for a stackshot. The case is yzddmr6/onepluspad-2pro-macos `a494f515` (boot argument `ml-timeout-debug-ack=0`); the changed default is our own.
+
+yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+
+* `9b2322938c7506d9e78bb9fc5c4ef1160293f4bc` and `0956dd10b5876157e260d8e8125748e267a17bc2` — `kernel/patches/xnu-12377.121.6/local/arm64-keep-the-panic-string-and-the-console-before-it-across.patch` and its `.license` → `patches/k27/0187-k27-n63-panic-calls.patch` and its `.license` (APSL-2.0, Copyright 2026 yzddmr6). Keep the checked frame walk and unslid addresses in Piano's existing BEGIN slot. `tests/kernel/test_panic_record.c` → `tooling/k27/piano-panic-record/test_full_log_calls.py` (BSD-2-Clause-Patent). Exercise the caller and truncation cases at Piano's record size.

@@ -151,7 +151,7 @@ public:
   {
     r.stage = s;
     o.hw.stage(80 + int(s), streaming ? "VT encode session" : "E1 encode session");
-    o.hw.note("%s phase %u", streaming ? "VT encode" : "E1", unsigned(s));
+    if (!streaming) o.hw.note("%s phase %u", streaming ? "VT encode" : "E1", unsigned(s));
   }
   int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0)
   {
@@ -462,10 +462,10 @@ public:
   int startSession()
   {
     if (!g.width || !admitted(set) || (!streaming && set.codec != CodecEncodeAvc)) return fail(kErrArgument);
-    o.hw.note("E1 encode %ux%u stride %u scanlines %u uv %u raw %u bitstream %u coded %ux%u fps %u bitrate %u gop %u frames %u profile %u "
+    if (!streaming) o.hw.note("E1 encode %ux%u stride %u scanlines %u uv %u raw %u bitstream %u coded %ux%u fps %u bitrate %u gop %u frames %u profile %u "
               "level %u arena %u entries %u", g.width, g.height, g.stride, g.scanlines, g.uvOffset, g.rawBytes, g.bitstreamBytes,
               g.codedWidth, g.codedHeight, set.fps, set.bitrate, set.gop, set.frames, set.profile, set.level, layout.bytes, layout.used);
-    o.hw.note("E1 internal BIN %u COMV %u NON_COMV %u LINE %u DPB %u VPSS %u (iris_vpu33_buf_size at the pin)", g.internal.bin,
+    if (!streaming) o.hw.note("E1 internal BIN %u COMV %u NON_COMV %u LINE %u DPB %u VPSS %u (iris_vpu33_buf_size at the pin)", g.internal.bin,
               g.internal.comv, g.internal.nonComv, g.internal.line, g.internal.dpb, g.internal.vpss);
     deadline = o.hw.nowUs() + 10000000;
     stage(Opening);
@@ -671,7 +671,7 @@ public:
       for (unsigned i = 0; i < layout.used; ++i) layout.buf[i].queued = false;
     unsigned queued = 0;
     for (unsigned i = 0; i < layout.used; ++i) queued += layout.buf[i].queued;
-    o.hw.note("E1 session end closed %u close-error %d stop %u/%u queued-at-close %u arena-retained 1 unknown-props %u last-prop %08x",
+    if (!streaming || !r.closed || r.close) o.hw.note("E1 session end closed %u close-error %d stop %u/%u queued-at-close %u arena-retained 1 unknown-props %u last-prop %08x",
               unsigned(r.closed), r.close, unsigned(r.stopBitstream), unsigned(r.stopRaw), queued, unknownProps, lastFirmwareProp);
     stage(Finished);
     return rc;

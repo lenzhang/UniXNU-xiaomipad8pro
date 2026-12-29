@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
 // Scripted firmware peer for the real persistent HFI state machine. These are
 // ownership/protocol checks, not evidence that any frame decoded on hardware.
@@ -27,7 +28,8 @@ struct Hardware {
   void barrier() {}
   void cleanToPoc(const void *, uint64_t) {}
   void invalidateFromPoc(const void *, uint64_t) {}
-  void stage(int,const char *) {}
+  int stageWord=0;
+  void stage(int n,const char *what) {stageWord=n;if(n<0)note("FAILED at stage %d: %s",-n,what);}
   void sleepMs(unsigned n) {clock+=uint64_t(n)*1000;}
   uint64_t nowUs() const {return clock;}
   void note(const char *fmt,...) {
@@ -406,8 +408,8 @@ static std::vector<Words> stageCadence(unsigned stage, bool quiet)
   }
   f.drain(); f.close();
   CHECK((f.peer.hw.log.find("V6 EBD session") == std::string::npos) == quiet);
-  CHECK(f.peer.hw.log.find("persistent OPEN ready") != std::string::npos);
-  CHECK(f.peer.hw.log.find("session end closed 1") != std::string::npos);
+  CHECK(f.peer.hw.stageWord == 60 + int(Finished));
+  if (quiet) CHECK(f.peer.hw.log.empty());
   std::printf("STAGE %u quiet %u: modeled cadence %u ms, ordered FBD and EBD 24/24\n",stage,quiet,interval);
   decodeQuiet = 1;
   return f.peer.wire;
@@ -503,8 +505,19 @@ static void productionWorkTests() {
   }
   CHECK(pristine);
   CHECK(history.commands.total==f.peer.headers.size());
-  CHECK(f.peer.hw.log.find("V4 TX stage 5 ")!=std::string::npos);
-  CHECK(f.peer.hw.log.find("V4 TX stage 6 ")!=std::string::npos);
+  // The post-PSC property (0x03000184) is sent, and the output port's START after it: read from every packet the peer
+  // received, since the command history keeps only the last 40.
+  {
+    int property=-1,start=-1;
+    for(size_t i=0;i<f.peer.wire.size();++i) {
+      const auto &w=f.peer.wire[i];if(w.size()<14)continue;
+      const uint32_t *p=w.data()+8;   // the first packet of the message
+      if(p[1]==0x03000184&&property<0)property=int(i);
+      if(p[1]==Start&&p[4]==2&&property>=0&&start<0)start=int(i);
+    }
+    CHECK(property>=0);   // was: the log holds "V4 TX stage 5"
+    CHECK(start>property);   // was: the log holds "V4 TX stage 6"
+  }
   CHECK(f.peer.hw.log.find("V4 property ")==std::string::npos);
   // FBD ownership, retained TX/RX evidence, publication loan and STOP/CLOSE
   // must remain real after removing the unrelated diagnostic writes/text.

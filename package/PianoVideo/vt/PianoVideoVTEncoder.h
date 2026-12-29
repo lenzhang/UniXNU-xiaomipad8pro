@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
 // Copyright (c) 2026 Leo Zhang.
 // Included by VTHost after the transport and IOSurface helpers. The worker is
 // the only encoder HFI caller. The session lock covers dispatch, queue writes
@@ -116,7 +117,7 @@ struct EncoderSession {
       w.firstPts = pts;
       const auto c = [&](unsigned shift) { const int v = int(w.format >> shift & 255); return v >= 32 && v < 127 ? v : '?'; };
       // Every parameter set the framers admit is chroma_format_idc 1.
-      IOLog("PianoVideoVT encoder stream %08x pid %d first picture after %llu ms: %s 4:2:0 %u-bit %s range %ux%u from %c%c%c%c, "
+      piano_log::logf("PianoVideoVT encoder ", "stream %08x pid %d first picture after %llu ms: %s 4:2:0 %u-bit %s range %ux%u from %c%c%c%c, "
             "fps %u bitrate %u gop %u\n", w.sid, client->pid, (unsigned long long)(now - w.openedMs), isHevc() ? "HEVC" : "H.264",
             settings.tenBit ? 10u : 8u, streamFullRange ? "full" : "video", geometry.width, geometry.height,
             c(24), c(16), c(8), c(0), settings.fps, settings.bitrate, settings.gop);
@@ -128,7 +129,7 @@ struct EncoderSession {
   void reportEnd() {
     const auto &w = witness;
     if (!w.accepted) return;
-    IOLog("PianoVideoVT encoder stream %08x pid %d end: accepted %llu delivered %llu failed %llu longest gap %llu ms "
+    piano_log::logf("PianoVideoVT encoder ", "stream %08x pid %d end: accepted %llu delivered %llu failed %llu longest gap %llu ms "
           "pts span %lld ms wall span %llu ms input changes %u\n", w.sid, client->pid, w.accepted, w.delivered, w.failed,
           (unsigned long long)w.gapMs, (long long)(w.lastPts - w.firstPts), (unsigned long long)(w.lastMs - w.firstMs), w.formats);
   }

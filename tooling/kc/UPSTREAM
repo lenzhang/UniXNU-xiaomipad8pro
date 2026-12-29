@@ -56,3 +56,9 @@ https://github.com/llvm/llvm-project/blob/main/llvm/lib/Support/SipHash.cpp
 
 The fixture comparisons use Apple binaries supplied by path. See
 tooling/repro/pins.json for their SHA-256 pins and docs/ci.md for test commands.
+
+yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2-Clause-Patent)
+  fca7e164875409a0481907bffda6436acebf2af5
+  tools/build-support/kc/kc-build.py and tests/collection/test_native_uuid.py
+  Native UUID generation in kc_prelink.py, installed by kc-build.py after kmod placement.
+  Tests in tests/test_native_uuid.py use synthetic Piano Mach-O inputs.

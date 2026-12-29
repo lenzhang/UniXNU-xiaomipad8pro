@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
 // Native V5a bounded transport adapted from the approved UniXNU frontend (UPSTREAM).
 // Apple's 27.3 PV support opens this exact service/type0. Selectors:0 shared
@@ -271,7 +272,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, vo
     if (entitled) entitled->release();
     if (webKit && pianoVtGrant()) {
         const bool allowed = identity.qualifiesForGrant();
-        IOLog("PianoVideoVT G1: %s pid %d name %s (WebKit GPU identity and entitlement %d)\n",
+        if (!allowed || frameLogging()) IOLog("PianoVideoVT G1: %s pid %d name %s (WebKit GPU identity and entitlement %d)\n",
               allowed ? "admitted" : "refused", ownerPid, ownerName, allowed);
         if (!allowed) return false;
     }
@@ -285,8 +286,6 @@ bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, vo
 bool AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider) {
     if (!super::start(provider)) return false;
     droidvm_vtpv_opens = droidvm_vtpv_opens + 1;
-    IOLog("PianoVideo: vt user client opened by pid %d (count %u)\n", ownerPid, droidvm_vtpv_opens);
-    IOLog("PianoVideoVT V9c: owner pid %d name %s source owning-task\n",ownerPid,ownerName);
     host = droidvm_vthost_client_open(this, sendToGuest, owner, ownerPid, identity);
     return host != nullptr;
 }
@@ -353,7 +352,6 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     out[0] = capacity;
     out[1] = sendMap->getAddress();
     out[2] = queueMap->getAddress();
-    IOLog("PianoVideoVT V5a: selector0 pid %d capacity %llu shared-send-and-queue 1\n", ownerPid, capacity);
     return kIOReturnSuccess;
 }
 
@@ -522,7 +520,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
     }
     IOLockUnlock(lock);
     droidvm_vtpv_notify_result = uint32_t(result);
-    IOLog("PianoVideoVT V5a: notification type %u pid %d status %08x\n", type, ownerPid, result);
+    if (result || frameLogging()) IOLog("PianoVideoVT V5a: notification type %u pid %d status %08x\n", type, ownerPid, result);
     return result;
 }
 

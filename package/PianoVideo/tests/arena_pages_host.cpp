@@ -1058,6 +1058,7 @@ void sessionViews()
 
 int main()
 {
+  decodeQuiet = 0;  // Check every allocation and map stage.
   testram::bind();
   accounting();
   refusals();

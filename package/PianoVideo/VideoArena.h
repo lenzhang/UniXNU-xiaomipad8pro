@@ -385,7 +385,7 @@ struct PageArena {
   // list link is the queue link, REA-arena-pagelist-link-assert), published on the PA list and cleaned to the Point of
   // Coherence, then described. A parked one is zeroed and cleaned again through its pages, as the
   // whole-arena bzero was. Either way the SMMU finds no page that is not zeroed and clean. False, holding nothing, when the
-  // pages or the descriptor were refused. A fresh backing ends each of its steps with a stage note (arenaStage); the first
+  // pages or the descriptor were refused. Under frame logging a fresh backing ends each of its steps with a stage note (arenaStage); the first
   // of them, printed before the grab, also carries the free pool's counts (arenaStagePool).
   bool attach(uint64_t *pageList, uint32_t bytes)
   {
@@ -400,7 +400,7 @@ struct PageArena {
     }
     pas = pageList;
     count = bytes / 4096;
-    arenaStagePool<Notes>(0, count);
+    if (frameLogging()) arenaStagePool<Notes>(0, count);
     uint64_t began = Notes::nowUs();
     handles = api.handles(count);   // before the grab: a refusal here holds no page
     if (!handles) {
@@ -411,11 +411,11 @@ struct PageArena {
     for (unsigned i = 0; i < count; ++i) handles[i] = nullptr;
     Page *chain = api.pages(count);   // linked through vmp_snext: no page of it is wired while it is on the chain
     if (chain) {
-      arenaStage<Notes>(1, "pages allocated count %llu", count, 0, Notes::nowUs() - began);
+      if (frameLogging()) arenaStage<Notes>(1, "pages allocated count %llu", count, 0, Notes::nowUs() - began);
     } else {
       unsigned pauses = 0;
       chain = chunkedChain(pauses);
-      arenaStage<Notes>(1, chain ? "pages allocated count %llu in chunks after %llu pauses" : "pages refused count %llu after %llu pauses",
+      if (!chain || frameLogging()) arenaStage<Notes>(1, chain ? "pages allocated count %llu in chunks after %llu pauses" : "pages refused count %llu after %llu pauses",
                         count, pauses, Notes::nowUs() - began);
       if (!chain) {
         release();
@@ -441,24 +441,24 @@ struct PageArena {
       }
       handles[wired++] = p;
       api.wire(p);
-      if (wired % kStageStride == 0) arenaStage<Notes>(2, "wired %llu of %llu", wired, count, Notes::nowUs() - began);
+      if (wired % kStageStride == 0 && frameLogging()) arenaStage<Notes>(2, "wired %llu of %llu", wired, count, Notes::nowUs() - began);
     }
-    arenaStage<Notes>(2, "wired done count %llu", wired, 0, Notes::nowUs() - began);
+    if (frameLogging()) arenaStage<Notes>(2, "wired done count %llu", wired, 0, Notes::nowUs() - began);
     began = Notes::nowUs();
     for (unsigned i = 0; i < wired; ++i) {
       pas[i] = api.pa(handles[i]);
       api.clean(pas[i]);
     }
-    arenaStage<Notes>(3, "cleaned count %llu", wired, 0, Notes::nowUs() - began);
+    if (frameLogging()) arenaStage<Notes>(3, "cleaned count %llu", wired, 0, Notes::nowUs() - began);
     began = Notes::nowUs();
     described = !surplus && wired == count && api.describe(pas, count);
-    arenaStage<Notes>(5, described ? "described count %llu" : "describe refused count %llu", count, 0, Notes::nowUs() - began);
+    if (!described || frameLogging()) arenaStage<Notes>(5, described ? "described count %llu" : "describe refused count %llu", count, 0, Notes::nowUs() - began);
     if (!described) release();
     return described;
   }
   // The kernel view of one CPU-touched buffer, taken when first asked for and kept with the arena. Null for any other buffer
   // (nothing else is ever mapped), and when the kernel map has no room for it. A parked arena's next session may have placed
-  // this slot elsewhere: such a view is dropped and taken again. Every mapping taken prints a stage note before it and one
+  // this slot elsewhere: such a view is dropped and taken again. Under frame logging every mapping prints a stage note before it and one
   // after: done, or refused.
   volatile uint8_t *view(const Buffer &b)
   {
@@ -473,7 +473,7 @@ struct PageArena {
     if (viewCount == kViews) return nullptr;
     const unsigned index = viewCount;
     const uint64_t pages = viewLength(b) / 4096;
-    arenaStage<Notes>(6, "view %llu begin pages %llu", index, pages);
+    if (frameLogging()) arenaStage<Notes>(6, "view %llu begin pages %llu", index, pages);
     const uint64_t began = Notes::nowUs();
     Map *map = api.map(b.off, viewLength(b));
     if (!map) {
@@ -492,7 +492,7 @@ struct PageArena {
       arenaStage<Notes>(6, "view %llu refused pages %llu", index, pages, Notes::nowUs() - began);
       return nullptr;
     }
-    arenaStage<Notes>(6, "view %llu done pages %llu", index, pages, Notes::nowUs() - began);
+    if (frameLogging()) arenaStage<Notes>(6, "view %llu done pages %llu", index, pages, Notes::nowUs() - began);
     return v.va;
   }
   void dropView(uint32_t type, unsigned index)
