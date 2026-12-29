@@ -26,8 +26,7 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoDp "$P/PianoDp.cpp" "$P/DpAux
   "$P/DpSm8750.cpp" "$P/DpSm8750Kernel.cpp" "$D/tooling/k27/NativeKextGlue.cpp" "${INC[@]}" -I "$O" \
   --obj "${K27_OBJ:-k27-native-obj}"
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
-  --library-prefix _piano_port_ --library-prefix _piano_adsp_ --library-prefix _piano_usbc_dp_observation \
-  --library-prefix _piano_usbc_combo_lease --library-prefix _piano_usbc_plan --library-prefix _piano_usbc_policy \
-  --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_spmi_words --library-prefix _piano_mm_votes \
+  --library-prefix _piano_port_ --library-prefix _piano_adsp_ --library-prefix _piano_usbc_plan --library-prefix _piano_usbc_policy \
+  --library-prefix _piano_mm_votes \
   --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbArc --library-prefix _Sm8750RpmhArcLevel \
   --library-prefix _Sm8750RpmhReadActive --library-prefix _Sm8750RpmhWriteActive | cut -c1-200 >&2

@@ -1,29 +1,17 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (c) 2026 Leo Zhang. */
-/* The USB-C connector arbiter (stage C0 of the dock concurrency plan): PianoPower, the sole UCSI owner and the receiver of every port
- * notification (PAN, owner 0x800c), publishes ONE connector plan per connector epoch, and the run-time switches of the port
- * (machdep.piano_usbc.*). The two functions that can share the port at once take their part of the board's one lease word
- * (PianoUsbComboLease.h) from it at run time:
- *   USB2HOST  PianoUsbHost's host loan on the DWC3 with UTMI as PIPE. It locks the QSCRATCH PIPE selection at UTMI and never touches
- *             the QMP or the DIO4485, so it coexists with 4-lane DP (pin C/E) and with a 2-lane DP route. It excludes a USB3 route
- *             (a SuperSpeed PIPE from the QMP).
- *   DP        PianoDp's DP4 (C/E, DP only on the QMP) or DP2 (D/F) lease. It writes DP_COM and the DIO4485 and only READS QSCRATCH.
- * The real exclusions stay hard and are not switches: device vs host on the one controller (ControllerLoan), USB3 vs DP4 on the QMP
- * (the lease word), sourcing vs sinking VBUS (the source permit).
+/* The USB-C connector's plan and live switches. PianoPower, the sole UCSI owner and the receiver of every port notification (PAN, owner
+ * 0x800c), publishes ONE connector plan per connector epoch for the log, and the run-time switches of the display
+ * (machdep.piano_usbc.*). Who uses the port is not decided here: PianoUsbHost owns the port, both controller roles and the combo PHY, on one
+ * thread (PianoUsbcPort.h), and PianoDp works on the display's lanes in its passes.
  *
- * Failure isolation: a holder's failure marks only its own function "held" in the plan's epoch; it never bumps the epoch, so the other
- * holder's admission is unchanged. Only an epoch change (a committed detach or partner change, a DSP/charger generation change, a
- * channel loss) ends both.
+ * Epochs: the epoch changes on a new owner generation, on readiness lost, and on a committed change of the connector identity
+ * (connected, power direction, partner type) while connected. A disconnected -> connected commit stays in the epoch (a PAN that arrived
+ * just before the first connected status keeps belonging to it). A PAN belongs to the epoch in which PianoPower's worker received it. A
+ * display route's failure marks it "held" in the plan's epoch.
  *
- * Epochs (the same model as the DP observation, UsbcObservation.h): the epoch changes on a new owner generation, on readiness lost,
- * and on a committed change of the connector identity (connected, power direction, partner type) while connected. A disconnected ->
- * connected commit stays in the epoch (a PAN that arrived just before the first connected status keeps belonging to it). A PAN belongs to
- * the epoch in which PianoPower's worker received it.
- *
- * Switches: each has a "set" bit. Unset = the consumer's boot-argument value, i.e. today's behaviour. -1 unsets. Writes and
- * machdep.piano_usbc.renew renew the dead-man timer; with lease_s > 0 and no renewal for lease_s seconds the FUNCTION switches (host,
- * sinkhost, source, drswap, dp) read 0 (off) and the safety switches fall back to their boot values; detach and a DFP partner already
- * force device mode on their own.
+ * Switches: each has a "set" bit. Unset = the consumer's boot-argument value. -1 unsets. Writes and machdep.piano_usbc.renew renew the
+ * dead-man timer; with lease_s > 0 and no renewal for lease_s seconds the dp switch reads 0 (off) and lanes its boot value.
  *
  * Portable: no I/O, no locks (the kernel glue in PianoPower's PianoUsbcRelay.cpp serializes it under the relay lock). Host tests:
  * package/PianoPower/tests/arbiter_host.cpp. */
@@ -35,27 +23,17 @@
 extern "C" {
 #endif
 
-#define PIANO_USBC_PLAN_VERSION 4u
-#define PIANO_USBC_POLICY_VERSION 1u
+#define PIANO_USBC_PLAN_VERSION 5u
+#define PIANO_USBC_POLICY_VERSION 2u
 
-/* functions (plan.admitted / plan.held bits) */
-#define PIANO_USBC_FN_USB2HOST 1u
+/* the function that shares the port (plan.admitted / plan.held bits) */
 #define PIANO_USBC_FN_DP 2u
 
 /* the live switches (machdep.piano_usbc.<name>) */
 enum {
-    PIANO_USBC_SW_HOST = 0,        /* 0 off, 1 bounded loan (host_deadline_s), 2 attach-scoped (until unplug/role/fault/release) */
-    PIANO_USBC_SW_HOST_DEADLINE_S, /* 1..3600: the bounded loan's budget (piano-usbhost-back) */
-    PIANO_USBC_SW_STRICT,          /* 0/1: the strict USB2 host gate (piano-usbhost-strict-gate) */
-    PIANO_USBC_SW_SINKHOST,        /* 0/1: host also while the partner powers the bus (piano-usbhost-sinkhost) */
-    PIANO_USBC_SW_REPEATER,        /* 0/1: eUSB2 repeater host clock force at loan entry (piano-usbhost-repeater) */
-    PIANO_USBC_SW_SOURCE,          /* 0/1: source lease requests (the firmware-VBUS permit; strict probed A2) */
-    PIANO_USBC_SW_DRSWAP,          /* 0/1: ask the PPM for the DFP data role when a powered dock reads DFP (broker: C1) */
-    PIANO_USBC_SW_DP,              /* 0 off, 1 AUX+DPCD+EDID, 2 + link training, 3 + stream/scan-out */
+    PIANO_USBC_SW_DP = 0,          /* 0 off, 1 AUX+DPCD+EDID, 2 + link training, 3 + stream/scan-out */
     PIANO_USBC_SW_LANES,           /* 0 any pin, 4 C/E only, 2 D/F only (an admission policy: the PPM picks the pin) */
-    PIANO_USBC_SW_DIO_USB,         /* 0/1: DIO4485 USB D+/D- switch kept ON in pin C/E (default 1) */
     PIANO_USBC_SW_LEASE_S,         /* 0 no dead-man timer, 1..3600 s */
-    PIANO_USBC_SW_NOPAN,           /* 0/1: the strict USB2 host gate admits a no-PAN OTG UFP on the plan's epoch (piano-usbhost-nopan) */
     PIANO_USBC_SW_COUNT
 };
 
@@ -68,7 +46,7 @@ typedef struct {
     uint64_t renewed_ms;           /* the last write or renew */
 } PianoUsbcPolicy;
 
-/* holder states reported into the plan (host_state / dp_state) */
+/* holder states reported into the plan (dp_state) */
 enum {
     PIANO_USBC_HOLDER_OFF = 0,     /* switched off (live or structural) */
     PIANO_USBC_HOLDER_WAITING,     /* enabled, nothing to do on this connector */
@@ -98,9 +76,8 @@ typedef struct {
     uint8_t hpd, irq_hpd, dp_svid;
     uint8_t admitted;              /* functions the connector plan admits (before the holders' own switches and witnesses) */
     uint8_t held;                  /* functions held in this epoch */
-    uint8_t host_state, host_level, dp_state, dp_level;
-    uint8_t reserved[3];
-    uint32_t lease;                /* the combo-lease word at publication */
+    uint8_t dp_state, dp_level;
+    uint8_t reserved[1];
     uint32_t policy_serial;
     uint32_t epochs, pans;         /* counters since boot */
 } PianoUsbcPlan;
@@ -117,26 +94,20 @@ void piano_usbc_plan_report(uint32_t function, uint64_t epoch, uint32_t state, u
 
 namespace pianousbc {
 
-constexpr unsigned kFunctionSwitches = (1u << PIANO_USBC_SW_HOST) | (1u << PIANO_USBC_SW_SINKHOST) | (1u << PIANO_USBC_SW_SOURCE) |
-                                       (1u << PIANO_USBC_SW_DRSWAP) | (1u << PIANO_USBC_SW_DP);
+constexpr unsigned kFunctionSwitches = 1u << PIANO_USBC_SW_DP;
 
 inline const char *switchName(unsigned sw)
 {
-    static const char *const names[PIANO_USBC_SW_COUNT] = {"host", "host_deadline_s", "strict", "sinkhost", "repeater", "source",
-                                                           "drswap", "dp", "lanes", "dio_usb", "lease_s", "nopan"};
+    static const char *const names[PIANO_USBC_SW_COUNT] = {"dp", "lanes", "lease_s"};
     return sw < PIANO_USBC_SW_COUNT ? names[sw] : "?";
 }
 
 inline bool switchValid(unsigned sw, int32_t v)
 {
     switch (sw) {
-        case PIANO_USBC_SW_HOST: return v >= 0 && v <= 2;
-        case PIANO_USBC_SW_HOST_DEADLINE_S: return v >= 1 && v <= 3600;
         case PIANO_USBC_SW_DP: return v >= 0 && v <= 3;
         case PIANO_USBC_SW_LANES: return v == 0 || v == 2 || v == 4;
         case PIANO_USBC_SW_LEASE_S: return v >= 0 && v <= 3600;
-        case PIANO_USBC_SW_STRICT: case PIANO_USBC_SW_SINKHOST: case PIANO_USBC_SW_REPEATER: case PIANO_USBC_SW_SOURCE:
-        case PIANO_USBC_SW_DRSWAP: case PIANO_USBC_SW_DIO_USB: case PIANO_USBC_SW_NOPAN: return v == 0 || v == 1;
         default: return false;
     }
 }
@@ -201,28 +172,19 @@ class PolicyStore {
     PianoUsbcPolicy p_{};
 };
 
-// The lease word's bits (PianoUsbComboLease.h): USB3 normal 1, reverse 2, DP 4, USB2HOST 8.
-constexpr uint32_t kLeaseUsb3 = 3, kLeaseDp = 4, kLeaseUsb2Host = 8;
-
 inline bool pinSupported(uint8_t pin) { return pin >= 3 && pin <= 6; }        // C, D, E, F
 inline unsigned pinLanes(uint8_t pin) { return pin == 3 || pin == 5 ? 4 : pin == 4 || pin == 6 ? 2 : 0; }
 inline bool lanesAllowed(int32_t lanes, uint8_t pin) { return !lanes || unsigned(lanes) == pinLanes(pin); }
 
-// The connector-level admission (before each holder's own switch, boot structure and witnesses).
+// The connector-level admission (before the display's own switch and boot structure): a DP PAN of this epoch with HPD, a supported pin that
+// matches its mux, the lanes policy.
 inline uint8_t admit(const PianoUsbcPlan &p, int32_t lanes)
 {
-    uint8_t a = 0;
     if (!p.valid || !p.connected) return 0;
-    // USB2 host on UTMI: a UFP partner with a known power direction; with a PAN of this epoch only mux USB3, DP4 or USB3+DP2
-    // (mux 2 removes only the SS lanes). Not while a USB3 route holds the PIPE.
-    const bool ufp = p.partner == 2 || p.partner == 4;
-    if (ufp && p.power && (!p.pan || (p.mux >= 1 && p.mux <= 3)) && !(p.lease & kLeaseUsb3)) a |= PIANO_USBC_FN_USB2HOST;
-    // DP: a DP PAN of this epoch with HPD, a supported pin that matches its mux, the lanes policy; DP4 never beside a USB3 route.
     const bool four = pinLanes(p.pin) == 4;
-    if (p.pan && p.dp_svid && p.hpd && p.orientation <= 1 && pinSupported(p.pin) && p.mux == (four ? 2 : 3) &&
-        lanesAllowed(lanes, p.pin) && !(four && (p.lease & kLeaseUsb3)))
-        a |= PIANO_USBC_FN_DP;
-    return uint8_t(a & ~p.held);
+    const bool dp = p.pan && p.dp_svid && p.hpd && p.orientation <= 1 && pinSupported(p.pin) && p.mux == (four ? 2 : 3) &&
+                    lanesAllowed(lanes, p.pin);
+    return dp ? uint8_t(PIANO_USBC_FN_DP & ~p.held) : 0;
 }
 
 // The arbiter core. One instance, serialized by its caller.
@@ -270,7 +232,7 @@ class Arbiter {
         if (d[14] == 0) {
             // Mux 0 (no connection) is the firmware's detach / safe-state notification (Linux pmic_glink_altmode: TYPEC_STATE_SAFE),
             // not a route: the plan is back to "no PAN". It can arrive after the detach's UCSI status opened the next epoch, where
-            // a kept mux-0 PAN would refuse the next plain (no-PAN) device its host admission until yet another epoch.
+            // a kept PAN would describe the next plain (no-PAN) device.
             n.pan = n.mux = n.pin = n.hpd = n.irq_hpd = n.dp_svid = 0;
             n.orientation = 2;
             n.pan_ms = now;
@@ -290,7 +252,7 @@ class Arbiter {
         return true;
     }
 
-    // Transport loss (channel down, ring overflow, charger generation restart): both functions end.
+    // Transport loss (channel down, charger generation restart).
     void revoke()
     {
         newEpoch();
@@ -306,9 +268,9 @@ class Arbiter {
         if (epoch != plan_.epoch && state != PIANO_USBC_HOLDER_OFF && state != PIANO_USBC_HOLDER_STRUCTURAL) return;
         PianoUsbcPlan n = plan_;
         const uint8_t s = uint8_t(state), l = uint8_t(level);
-        if (function == PIANO_USBC_FN_USB2HOST) { n.host_state = s; n.host_level = l; }
-        else if (function == PIANO_USBC_FN_DP) { n.dp_state = s; n.dp_level = l; }
-        else return;
+        if (function != PIANO_USBC_FN_DP) return;
+        n.dp_state = s;
+        n.dp_level = l;
         if (epoch == plan_.epoch) {
             if (state == PIANO_USBC_HOLDER_HELD) n.held = uint8_t(n.held | function);
             else if (state == PIANO_USBC_HOLDER_RUNNING || state == PIANO_USBC_HOLDER_OFF || state == PIANO_USBC_HOLDER_WAITING)
@@ -317,11 +279,10 @@ class Arbiter {
         commit(n);
     }
 
-    // The lease word and the policy change the admission without changing the epoch.
-    void refresh(uint32_t lease, const PianoUsbcPolicy &policy)
+    // The policy changes the admission without changing the epoch.
+    void refresh(const PianoUsbcPolicy &policy)
     {
         PianoUsbcPlan n = plan_;
-        n.lease = lease;
         n.policy_serial = policy.serial;
         lanes_ = policyGet(policy, PIANO_USBC_SW_LANES, 0);
         commit(n);
@@ -352,7 +313,7 @@ class Arbiter {
         ++plan_.epoch;
         ++plan_.epochs;
         ++plan_.seq;
-        // A new epoch forgets the PAN and every holder's held mark.
+        // A new epoch forgets the PAN and the display's held mark.
         plan_.pan = plan_.mux = plan_.pin = plan_.hpd = plan_.irq_hpd = plan_.dp_svid = 0;
         plan_.orientation = 2;
         plan_.held = 0;
@@ -388,8 +349,7 @@ inline void stateLine(const PianoUsbcPlan &p, const PianoUsbcPolicy &pol, uint64
     static const char *const mux[] = {"none", "usb3", "dp4", "usb3+dp2", "tunnel"};
     auto hs = [&](uint8_t s) { return s < 6 ? holder[s] : "?"; };
     print("plan v%u seq %u gen %u epoch %llu valid %u age-ms %llu | connected %u partner %u (%s) power %s data %s usb %u | "
-          "pan %u mux %u (%s) pin %c orientation %s hpd %u irq %u | admitted%s%s held%s%s | lease %#x%s%s%s | "
-          "host %s/%u dp %s/%u | epochs %u pans %u",
+          "pan %u mux %u (%s) pin %c orientation %s hpd %u irq %u | admitted%s held%s | dp %s/%u | epochs %u pans %u",
           p.version, p.seq, p.generation, (unsigned long long)p.epoch, p.valid,
           (unsigned long long)(p.valid && now >= p.updated_ms ? now - p.updated_ms : 0),
           p.connected, p.partner,
@@ -397,11 +357,7 @@ inline void stateLine(const PianoUsbcPlan &p, const PianoUsbcPolicy &pol, uint64
           p.power == 1 ? "source" : p.power == 2 ? "sink" : "-", p.data == 1 ? "host" : p.data == 2 ? "device" : "-", p.usb_partner,
           p.pan, p.mux, p.mux < 5 ? mux[p.mux] : "?", p.pin ? char('A' + p.pin - 1) : '-',
           p.orientation == 0 ? "normal" : p.orientation == 1 ? "reverse" : "none", p.hpd, p.irq_hpd,
-          p.admitted & PIANO_USBC_FN_USB2HOST ? " usb2host" : "", p.admitted & PIANO_USBC_FN_DP ? " dp" : "",
-          p.held & PIANO_USBC_FN_USB2HOST ? " usb2host" : "", p.held & PIANO_USBC_FN_DP ? " dp" : "",
-          p.lease, p.lease & kLeaseUsb2Host ? " usb2host" : "", p.lease & kLeaseDp ? ((p.lease & kLeaseUsb3) ? " dp2" : " dp4") : "",
-          (p.lease & kLeaseUsb3) ? " usb3" : "",
-          hs(p.host_state), p.host_level, hs(p.dp_state), p.dp_level, p.epochs, p.pans);
+          p.admitted ? " dp" : "", p.held ? " dp" : "", hs(p.dp_state), p.dp_level, p.epochs, p.pans);
     print(" | policy serial %u%s dead-man %llu ms |", pol.serial, pol.expired ? " EXPIRED" : "", (unsigned long long)remainingMs);
     for (unsigned sw = 0; sw != PIANO_USBC_SW_COUNT; ++sw) {
         if ((pol.set >> sw) & 1u) print(" %s=%d", switchName(sw), int(pol.value[sw]));

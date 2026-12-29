@@ -487,6 +487,11 @@ static void qcPath() {
   Bench c2(qc(PIANO_CHG_T_HVDCP), oc);
   CHECK(c2.untilOn()); c2.ticks(2);
   CHECK(c2.icl == 1200 && c2.fcc == 2600);  // 20261130 parity: the stock QC2 row 2600, not 2 x ICL
+  // a dock with its own supply (UCSI partner type 2): its USB devices are on D+/D-, so no QC request; it charges at 5 V
+  Bench dock(qc(PIANO_CHG_T_HVDCP3), oc);
+  dock.hub = true;
+  CHECK(!dock.untilOn(40) && dock.raises == 0 && !dock.wrote(PIANO_CHG_QC_VOLT, 9000) && dock.enable && dock.icl >= 500);
+  CHECK((dock.link.in.valid & PIANO_CHG_IN_NONPD) && (dock.link.in.valid & PIANO_CHG_IN_PERIPHERAL));
   // the source drops to 5 V by itself: 0x2011 = 5000, blocked until a detach
   auto start = b.writes.size();
   b.bus = 5000; b.ticks(4);

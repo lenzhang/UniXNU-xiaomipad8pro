@@ -3,7 +3,7 @@
 #pragma once
 #include "DpHotplug.h"
 #include "DpQmpPhy.h"
-#include "PortRole.h"
+#include "UsbHostHw.h"
 
 #include <algorithm>
 #include <array>
@@ -212,29 +212,15 @@ public:
     const PortEvent event = decodePortEvent(wire, length);
     if (!event.valid || event.port != 0) return;
 
-    witnesses.pan = pianoucsi::decodePort(wire, length);
-    witnesses.panSeen = true;
     const PortStep step = portStep(pins, event);
     const auto pin = pinInfo(pins.pin);
-    const auto view = portView();
-    if (!pins.hpd || !pin.supported || pins.mux != (pin.usb3 ? kMuxUsb3Dp : kMuxDp4) ||
-        !view.connected || !view.panO || !view.agree) {
+    if (!pins.hpd || !pin.supported || pins.mux != (pin.usb3 ? kMuxUsb3Dp : kMuxDp4) || pins.orientation > 1) {
       setRoute(std::nullopt);
       return;
     }
 
     setRoute(Route{pins.pin, pins.orientation});
     if ((step.changes & kChIrqHpd) && external.framebuffer && readyForAux()) irqPending = true;
-  }
-
-  void observe(const PianoUsbcObservation &snapshot)
-  {
-    // Only a new PAN event can arm a route. Losing the observed PPM owner,
-    // a generation change or a fresh contradiction revokes it.
-    const bool ownerChanged = observation.owned && (!snapshot.owned || observation.generation != snapshot.generation);
-    observation = snapshot;
-    const auto view = portView();
-    if (ownerChanged || !view.connected || !view.agree) setRoute(std::nullopt);
   }
 
   void advance(unsigned ms)
@@ -405,19 +391,11 @@ public:
 
 private:
   PortState pins;
-  pianousbhost::PortWitnesses witnesses;
-  PianoUsbcObservation observation{};
   std::optional<Route> route;
   unsigned nowMs = 0, sleepMask = 0, nextGeneration = 2;
   std::optional<unsigned> plugDue;
   bool irqPending = false, disconnectPending = false, ownsPath = false;
   size_t edidBytes = 0;
-
-  pianousbhost::PortView portView()
-  {
-    pianousbhost::observePort(witnesses, observation, nowMs);
-    return pianousbhost::portView(witnesses);
-  }
 
   void setRoute(std::optional<Route> next)
   {

@@ -29,7 +29,7 @@ LIST=${LIST//$'\n'/ }
 # line's; the 27.3 line's are made by tooling/k273/, docs/k273-line.md).
 BASE_SEED=${PIANO_BASE_SEED:-out/inputs/scratch-data.img}
 BASE_TRUST=${PIANO_BASE_TRUST:-out/inputs/kernel.macho.trustcache}
-# PIANO_USBHOST_STACK=1: Apple's USB host stack in the collection for PianoUsbHost level 6 (docs/drivers/usb-host.md H6, path A1):
+# PIANO_USBHOST_STACK=1: Apple's USB host stack in the collection for PianoUsbHost (docs/drivers/usb-host.md H6, path A1):
 # the codeless PianoUsbHostStack (its libraries keep AppleUSBXHCI,
 # IOUSBHostFamily, the hub, HID, mass storage and USB Ethernet; AppleUSBXHCI's personality on PianoUsbHostNub; the stack's IOResources
 # personalities behind the gate resource PianoUsbHostStack, published when the host nub starts). ARMPlatformStandIn already carries
@@ -40,12 +40,12 @@ BASE_TRUST=${PIANO_BASE_TRUST:-out/inputs/kernel.macho.trustcache}
 # PIANO_USBHOST_A2=1 (docs/drivers/usb-host.md §5.4, path A2) implies the stack and replaces A1's codeless personality with our own
 # subclass PianoXhciHost (four overrides of the collection's AppleUSBXHCI; it carries the stack's libraries and the gate, so the
 # codeless bundle loses its personality: PianoUsbHostStackA2). Exactly one automatic client on the nub either way
-# (check-usbhost-stack.py refuses two). The A2 subclass is matched by piano-usbhost=6 piano-usbhost-a2=1.
+# (check-usbhost-stack.py refuses two).
 # PIANO_KEXT_PROFILE=usbhost-a2 (U1, the first attended real-device USB host session; default: no profile, the list as it is): PIANO_USBHOST_A2=1
 # on the WHOLE list (nothing dropped: PianoTouch, PianoCamera and PianoDp stay), i.e. the list's kexts + PianoUsbHostStackA2 +
 # PianoXhciHost. The stack bundle's libraries bring Apple's hub (AppleUSBHub), composite, HID (IOUSBHostHIDDevice), mass-storage
 # (IOUSBMassStorageDriver + the SCSI/storage families) and USB-Ethernet class drivers, their boot personalities behind the gate resource
-# PianoUsbHostStack, published by level 6 or by PianoUsbHost's live handoff 6.
+# PianoUsbHostStack, which PianoUsbHost publishes with its first host session.
 case ${PIANO_KEXT_PROFILE:-} in
   '') ;;
   usbhost-a2) PIANO_USBHOST_A2=1; PIANO_USBHOST_STACK_DROP=; echo "PIANO_KEXT_PROFILE=usbhost-a2: the A2 USB host stack on the whole list" >&2 ;;

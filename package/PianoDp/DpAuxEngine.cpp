@@ -498,9 +498,7 @@ void DpAuxEngine::emitIrq(const DpObsContext &ctx, const DpIrqObs &obs, const ch
 
 DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &result)
 {
-  const bool routed = hpd(event);
-  if (event.routeDone) event.routeDone(event.panSequence, routed);
-  if (!routed) return DpDiscoveryStatus::RouteError;
+  if (!hpd(event)) return DpDiscoveryStatus::RouteError;
   result.generation = ticket_ ? ticket_->generation : 0;
   // Attempt D0 before reading caps. Some responsive sinks cannot report SET_POWER, so only repeat
   // an unverified wake if receiver caps also need a retry within the post-entry window.
@@ -751,7 +749,7 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
         emitIrq(irqCtx, sample, action.text);
         irqLogged = true;
       }
-      activeTicket_ = ticket;
+      activeTicket_ = ticket.route();
       ticket_ = nullptr;
       return DpDiscoveryStatus::Ignored;
     }
@@ -790,7 +788,7 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
   trained_ = status == DpDiscoveryStatus::Trained;
   if (trained_) {
     caps_ = result.caps;
-    activeTicket_ = ticket;
+    activeTicket_ = ticket.route();
     irqRetry_ = retryAfterTraining;
     testTrainingIssued_ = testIssuedAfterTraining;
   }

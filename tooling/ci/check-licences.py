@@ -46,6 +46,7 @@ ALLOWED_IDS = {
 # Per-file exceptions to ALLOWED_IDS (exact paths, each with its NOTICE.md entry):
 #   tooling/linux-build/apple_aea.py: GPL-2.0-only, kept as ported (owner decision 2026-12-05 23:35); origin
 #   yzddmr6/onepluspad-2pro-macos tools/apple_aea.py at d3fd1db2a4f42b64acdaab2bb072695a539c533d.
+#   package/PianoUsbHost/gpl-2.0-only/: the combo PHY USB 3 shares with the display, the same rule; the package's UPSTREAM and NOTICE.md
 #   package/PianoDp/gpl-2.0-only/: the DisplayPort stream arithmetic and sound registers (owner rule 2026-12-22: sister code copied with its
 #   header); origin yzddmr6/onepluspad-2pro-macos drivers/soc/dp/DpStreamMath.h at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
 #   package/PianoPower/gpl-2.0-only/PumpWalk.h: the PPS start walk (same owner rule); origin yzddmr6/onepluspad-2pro-macos
@@ -62,6 +63,8 @@ PATH_IDS = {
     'package/PianoKeyboard/tests/continuity_host.cpp': 'GPL-2.0-only',
     'package/PianoPower/gpl-2.0-only/PumpWalk.h': 'GPL-2.0-only',
     'tooling/installer/fetch-inputs.py': 'GPL-2.0-only',
+    'package/PianoUsbHost/gpl-2.0-only/ComboPhy.h': 'GPL-2.0-only',
+    'package/PianoUsbHost/tests/combo_phy_host.cpp': 'GPL-2.0-only',
     'tooling/linux-build/apple_aea.py': 'GPL-2.0-only',
     'tooling/installer/layout.py': 'GPL-2.0-only',
     'tooling/installer/sensors.py': 'GPL-2.0-only',

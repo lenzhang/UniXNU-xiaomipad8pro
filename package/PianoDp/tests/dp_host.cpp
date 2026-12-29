@@ -13,7 +13,6 @@
 #include "DpSurvey.h"
 #include "DpPort.h"
 #include "DpFake.h"
-#include "DpSleepGate.h"
 #include "DpuDpScanout.h"
 #include <cstdio>
 #include <cstring>
@@ -501,57 +500,6 @@ static void testFake()
   CHECK(std::strlen(kFakeUuid) == 36 && std::strcmp(kFakeUuid, "4E474F50-4449-5350-0000-000000008750") != 0);
 }
 
-void testSleepGate()
-{
-  using pianodp::SleepGate;
-  // Awake at rest: the live path is open and the freeze needs nothing.
-  SleepGate g;
-  CHECK(!g.blockLive() && g.mayFreeze());
-  // A suspend with no sink can acknowledge before the worker runs.
-  CHECK(!g.suspend() && !g.takeAck());
-  CHECK(g.blockLive() && g.mayFreeze() && !g.beginWork());
-  g.resume();
-  CHECK(!g.blockLive() && g.beginWork());
-  pianodp::DpTrainingTicket ticket;
-  ticket.armSleep(g);
-  CHECK(ticket.current());
-  // In-flight training observes suspend before its next operation. A cancelled sleep retains the outstanding work.
-  CHECK(g.suspend() && g.awaitingAck() && !g.takeAck());
-  CHECK(g.blockLive() && !g.mayFreeze() && !g.beginWork() && !ticket.current());
-  g.resume();
-  CHECK(!g.blockLive() && !g.mayFreeze() && !ticket.current());
-  CHECK(g.suspend() && !g.takeAck(false));  // PM cancellation was refused.
-  CHECK(g.blockLive() && !g.mayFreeze());
-  g.releaseWork();
-  CHECK(g.blockLive() && g.mayFreeze() && !g.beginWork());
-  CHECK(g.takeAck() && !g.takeAck() && !g.awaitingAck());
-  g.resume();
-  CHECK(!g.blockLive() && g.mayFreeze() && g.beginWork());
-  CHECK(g.suspend() && g.takeAck(true) && !g.takeAck(true) && !g.mayFreeze());
-  g.resume();
-  CHECK(g.suspend());
-  g.resume();
-  CHECK(!g.takeAck() && !g.awaitingAck());
-}
-
-void testSleepRule()
-{
-  using pianodp::sleepGateRefuses;
-  // No system sleep on the boot: nothing to refuse, whatever the join and the switches say.
-  for (unsigned bits = 0; bits != 16; ++bits) {
-    const bool joined = bits & 1, cancel = bits & 2, disabled = bits & 4;
-    CHECK(!sleepGateRefuses(false, joined, cancel, disabled));
-  }
-  // Sleep disabled at run time (pmset disablesleep 1): the 2026-11-28 rule admitted, and still does.
-  for (unsigned bits = 0; bits != 4; ++bits) CHECK(!sleepGateRefuses(true, bits & 1, bits & 2, true));
-  // A joined service with suspend cancel relies on X6 (the daily line: piano-sleep=1 piano-sleep-cancel=1).
-  CHECK(!sleepGateRefuses(true, true, true, false));
-  // Not joined, or a kernel/driver pair that cannot cancel: the route could be frozen mid-stream, so it is refused.
-  CHECK(sleepGateRefuses(true, false, true, false));
-  CHECK(sleepGateRefuses(true, true, false, false));
-  CHECK(sleepGateRefuses(true, false, false, false));
-}
-
 int main()
 {
   testGates();
@@ -561,8 +509,6 @@ int main()
   testPins();
   testStateMachine();
   testFake();
-  testSleepGate();
-  testSleepRule();
   // This binary links no PianoDpu objects, matching PianoDp's kext boundary.
   const pianodpu::dp::Connection connection{{}, kTest1080p60, {kDpHbr2Khz, 4}};
   CHECK(!pianodpu::dp::timingRefusal(connection));

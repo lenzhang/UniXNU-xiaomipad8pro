@@ -11,15 +11,17 @@ trap 'rm -f "$log" "$fake"' EXIT
 cat > "$fake" <<FAKE
 #!/bin/sh
 echo "\$*" >> "$log"
-case "\$1" in -n) echo "plan v4 (fake)";; esac
+case "\$1" in
+    -n) echo "plan v5 (fake)" ;;
+    -rd1) echo '    | |   "piano-usbhost-port" = "partner UFP, USB 3 + DP"'; echo '    "IOClass" = "PianoUsbHost"' ;;
+esac
 FAKE
 chmod +x "$fake"
-export PIANO_USBC_SYSCTL=$fake
-known="host host_deadline_s strict sinkhost repeater source drswap dp lanes dio_usb lease_s renew reset"
+export PIANO_USBC_SYSCTL=$fake PIANO_USBC_IOREG=$fake
+known="dp lanes lease_s renew reset"
 valid() {   # switch value
     case $1 in
-        host) [ "$2" -ge 0 ] && [ "$2" -le 2 ] ;;
-        host_deadline_s|lease_s) [ "$2" -ge 0 ] && [ "$2" -le 3600 ] ;;
+        lease_s) [ "$2" -ge 0 ] && [ "$2" -le 3600 ] ;;
         dp) [ "$2" -ge 0 ] && [ "$2" -le 3 ] ;;
         lanes) [ "$2" = 0 ] || [ "$2" = 2 ] || [ "$2" = 4 ] ;;
         *) [ "$2" = 0 ] || [ "$2" = 1 ] ;;
@@ -45,9 +47,10 @@ done
 : > "$log"
 "$tool" arm no-such-arm 2>/dev/null && { echo "FAIL: unknown arm accepted"; fail=1; }
 [ ! -s "$log" ] || { echo "FAIL: unknown arm wrote"; fail=1; }
-"$tool" off; grep -q 'host=0' "$log" && grep -q 'dp=0' "$log" && grep -q 'source=0' "$log" || { echo "FAIL: off"; fail=1; }
+"$tool" off; grep -q 'dp=0' "$log" || { echo "FAIL: off"; fail=1; }
 : > "$log"; "$tool" reset; [ "$(cat "$log")" = "-w machdep.piano_usbc.reset=1" ] || { echo "FAIL: reset"; fail=1; }
 : > "$log"; "$tool" set dp 2; [ "$(head -1 "$log")" = "-w machdep.piano_usbc.dp=2" ] || { echo "FAIL: set"; fail=1; }
-[ "$("$tool" state)" = "plan v4 (fake)" ] || { echo "FAIL: state"; fail=1; }
+[ "$("$tool" state)" = "plan v5 (fake)
+piano-usbhost-port: partner UFP, USB 3 + DP" ] || { echo "FAIL: state"; fail=1; }
 [ $fail = 0 ] && echo "piano-usbc: all arms pass"
 exit $fail

@@ -4,7 +4,7 @@
 HIDDEN-IMPLEMENTED-FEATURES-AUDIT.md, its Fix-image gate): six implemented-but-off boot arguments
 promoted onto the daily profile's boot-args line, with the fit and the A/B rollback kept explicit.
 
-  piano-usbhost=4                  read-only UCSI role observation (U1/U2/Phase-U Arm 1/2/U3b proven; +1 wake/s idle)
+  piano-usbhost=4                  the USB-C port's driver (its compiled default)
   piano-dp=2                       DP survey: DPCD + EDID read, one status line (proven, stays device)
   native-gop-display-frame-info=1  the CoreAnimation frame-info heartbeat (presentedTime, the 61.45 Hz pacing path)
   piano-keyboard-auth=1            the cover's authentication answered (the test-image recipes' proven run)
@@ -35,7 +35,7 @@ sys.path.insert(0, str(HERE.parent / 'adt'))
 import boot_args  # noqa: E402   fit(), line_max(), MERGED_MAX: the split and the budgets
 
 # The exact Fix-image gate set (the audit's tier 1 + the zero-risk set): nothing else moves here. Values are
-# the implemented levels the readers take (usbhost 4 = the decision-only observation; dp 2 = the survey).
+# the implemented levels the readers take (usbhost: any value but 0 is the port's driver; dp 2 = its default).
 CAT_A_FLAGS = ['piano-usbhost=4', 'piano-dp=2', 'native-gop-display-frame-info=1',
                'piano-keyboard-auth=1', 'piano-wifi-join-current=1', 'piano-wifi-avail-retry=1']
 # The A/B rollback tokens (the audit's gate names the first three; the wifi/auth pair is pure software and

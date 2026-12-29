@@ -93,3 +93,11 @@ The display's sound (2026-12-27), yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9
   and dp_reg.h. Copyright (c) 2016-2020, The Linux Foundation. All rights reserved. Copyright (c) 2026 hvp4cjj6yj.
   drivers/soc/dp/DpOutput.h: a design reference for DpSound.h (the states, the wait for the sound client before a stream stops); no
   source copied. Local difference: a client that does not answer keeps the link instead of losing it.
+
+The display's turn on the USB-C port (2026-12-27), yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent), as they stand at
+  8ba1bacd308cd8c9f370867ffa0f331450a854c4:
+  9ea54d6613a21ff669bedfc4d0d4cf89efffe2f5 "one owner and one thread for the USB-C port",
+  b75aa3d7aa7c0c4e107aec5092bbd64e5fe51c1f (the display's PHY goes down before USB takes the clocks),
+  387a5fbac7e0f191c4e71a40f6877f4610c178c8 "USB 3 on the USB-C port, on the PHY it shares with the display":
+    drivers/soc/dp/Sm8750Dp.cpp, drivers/common/include/Sm8750UsbcPort.h -> PianoDp.cpp, DpConnector.h, DpPort.h, DpComboPhy.cpp,
+    DpSm8750.cpp, DpSm8750Kernel.cpp. Piano's worker keeps the link and meets the port's thread in its pass (piano_port_display).

@@ -8,10 +8,9 @@ plus every Category B boot argument the 2026-12-02 audits call one-live-test-awa
   cat-b-wave2-args.py [--out DIR]     print the profile and its checks (with --out: also write files)
 
 Stacking (a plain function of the two lower profiles; nothing here re-decides their audits):
-  1. the M2 line: the installed c17 base, the governed-defaults prune and the nine stage-2 deep-sleep
+  1. the M2 line: the installed c17 base, the governed-defaults prune and the stage-2 deep-sleep
      tokens (piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1 piano-gpu-suspend=1
-     piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-sleep-usb=0 piano-dark-idle=15
-     piano-sleep-sched=1) - m2-sleep-args.py build();
+     piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-dark-idle=15 piano-sleep-sched=1) - m2-sleep-args.py build();
   2. the Category A flags (daily-cat-a-args.py CAT_A_FLAGS: piano-usbhost=4 piano-dp=2
      native-gop-display-frame-info=1 piano-keyboard-auth=1 piano-wifi-join-current=1
      piano-wifi-avail-retry=1), a name already present wins (the A/B override rule, unduplicated);
@@ -49,7 +48,7 @@ The Wave 2 Category B set (active readers and historical USB compatibility):
                                     intermittently left CPU 4 without interrupts at <=2 s uptime on both
                                     pads. Kept as a token rather than dropped so the A/B reads off the ESP
   native-ufs-suspend=1              UFS joins the power tree, Hibern8 at the sleep (NativeUfs.cpp:4285,
-                                    ==1; completes the M2 sleep stack with wcn-release/sleep-usb=0)
+                                    ==1; completes the M2 sleep stack with wcn-release)
   piano-sensors-persist=1           the sensor pack's read-only snapshot across attach
                                     (PianoSensors.cpp:118, ==1)
 

@@ -203,6 +203,7 @@ enum {
     PIANO_CHG_IN_PDO_UCSI = 1u << 26,  /* the active source list came directly from UCSI GET_PDOS */
     PIANO_CHG_IN_PD_STANDARD = 1u << 28, /* failed MiPPS exchange cleaned up on this attach; buck only */
     PIANO_CHG_IN_PD_AUTH = 1u << 27,   /* this attach's MiPPS exchange and charger readbacks agree */
+    PIANO_CHG_IN_PERIPHERAL = 1u << 29, /* UCSI: the partner is a device, a hub or a dock. D+/D- carry its USB devices: no QC */
 };
 enum {PIANO_CHG_SAFE_BOARD = 1u, PIANO_CHG_SAFE_CP_OFF = 2u, PIANO_CHG_SAFE_LPD_DRY = 4u,
       PIANO_CHG_SAFE_DTPT = 8u, PIANO_CHG_SAFE_ALL = 15u};

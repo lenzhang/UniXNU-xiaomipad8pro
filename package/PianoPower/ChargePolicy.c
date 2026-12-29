@@ -1692,7 +1692,7 @@ static uint32_t strict_qc(const PianoChargeConfig *c, const PianoChargeInput *in
     const int bus = (in->valid & PIANO_CHG_IN_BUS) != 0;
     const int at9 = bus && in->bus_mv >= HV_MIN_MV && in->bus_mv <= HV_MAX_MV;
     const int at5 = bus && in->bus_mv >= ONLINE_MV && in->bus_mv < HV_5V_MAX_MV;
-    const int qc = (in->valid & PIANO_CHG_IN_TYPE) && piano_charge_is_qc(in->type);
+    const int qc = (in->valid & PIANO_CHG_IN_TYPE) && piano_charge_is_qc(in->type) && !(in->valid & PIANO_CHG_IN_PERIPHERAL);
     const int nonpd = (in->valid & PIANO_CHG_IN_NONPD) && !(in->valid & PIANO_CHG_IN_CONTRACT);
     const int healthy = gauge_fresh(in, now) && t->valid && (in->safety & PIANO_CHG_SAFE_ALL) == PIANO_CHG_SAFE_ALL &&
                         !in->faults && t->cool >= 15 && t->warm <= 45 && !s->conn_hot && !s->chgr_hot &&
@@ -1768,7 +1768,7 @@ static uint32_t hv_step(const PianoChargeConfig *c, const PianoChargeInput *in, 
 {
     const int32_t bus = in->bus_mv;
     const int at_9v = bus >= HV_MIN_MV && bus <= HV_MAX_MV;
-    const int qc = c->qc3 && piano_charge_is_qc3(s->type);
+    const int qc = c->qc3 && piano_charge_is_qc3(s->type) && !(in->valid & PIANO_CHG_IN_PERIPHERAL);
     int pps = 0;
     uint32_t ma = 0;
     if (is_pd(cls) && (in->valid & PIANO_CHG_IN_PDOS)) ma = piano_charge_pdo_9v_ma(in->pdo, in->pdos, 0, &pps);

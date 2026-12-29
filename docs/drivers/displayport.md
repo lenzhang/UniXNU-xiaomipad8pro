@@ -1,5 +1,14 @@
 # USB-C DisplayPort Alt Mode (B8): design
 
+## Who owns the port (2026-12-27; host-tested, not yet run on the tablet)
+
+`PianoUsbHost` owns the USB-C port on one thread, and `PianoDp` gets its turn there: a pass function it registers with
+`piano_port_display()` ([PianoUsbcPort.h](../../package/include/PianoUsbcPort.h)). Each pass brings the lanes, the orientation, HPD, the
+plug count and the IRQ_HPD count of the last port notification, after the DIO4485 is set for them. `PianoDp` powers the shared PHY through
+`piano_port_phy()`, so USB 3 and a two-lane display share one lane map, and a display that needs all four lanes gets them after the USB 3
+session has ended. This replaces what the sections below say about the connector arbiter's combo lease, the PAN gate with its age limit,
+the sleep gate and the USB return of the display driver. [Pass order and observations](usb-host.md#the-ports-owner-2026-12-27-host-tested-not-yet-run-on-the-tablet)
+
 ## Status as of 2026-12-07
 
 **B8 ships on. The hold is lifted (owner 2026-12-07). No DP register has been written on the tablet yet: the wire side is one attended session.**

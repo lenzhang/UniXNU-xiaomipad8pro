@@ -82,7 +82,6 @@ void piano_usbc_status(PianoUsbcStatus *out);
  * requires before it grants a source lease (PianoPower/FirmwareSource.h). Published while the source lease is on. */
 #define PIANO_USBC_HOST_POWER_SETTLED 8u
 #define PIANO_USBC_HOST_STATUS_HELD 16u /* prior connector status, bounded while the indication resolves */
-#define PIANO_USBC_DP_RESAMPLE 32u      /* retain the PAN while DP waits for post-wake connector status */
 typedef struct {
     uint32_t version, owned, ready, valid, generation, seq;
     uint64_t updated_ms, expires_ms;
@@ -122,28 +121,7 @@ static inline int piano_usbc_source_valid(const PianoUsbcObservation *s, uint32_
            piano_usbc_observation_fresh(s, now_ms);
 }
 
-/* DP's read-only view. The epoch survives coalesced detach/re-attach and
- * changes immediately on transport loss. A PAN belongs to the epoch seen
- * during its delivery, and needs a committed connector sample in that epoch.
- * This view is published only in the opt-in live DP profile. */
-typedef struct {
-    PianoUsbcObservation ucsi;
-    uint64_t epoch, pending_epoch;
-    uint64_t status_request, committed_status_request;
-} PianoUsbcDpObservation;
-void piano_usbc_dp_observation(PianoUsbcDpObservation *out);
-
 #ifdef __cplusplus
-}
-
-namespace pianodp {
-// The live provider's boot structure (PianoPower publishes the DP observation on the same one). Stage C0 of the dock plan: the
-// USB, host-loan, UOR and sleep terms of this profile were bring-up caution and are now run-time admissions: the combo-lease word
-// (USB2HOST coexists with DP4; USB3 excludes it), PianoDp's live sleep gate and the connector plan (PianoUsbcArbiter.h).
-constexpr bool dpLiveProfile(unsigned level, unsigned train, unsigned live, bool fake)
-{
-    return level > 1 && train == 1 && live == 1 && !fake;
-}
 }
 #endif
 #endif

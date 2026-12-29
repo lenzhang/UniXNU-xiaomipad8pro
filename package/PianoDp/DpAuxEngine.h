@@ -8,6 +8,11 @@ namespace pianodp {
 enum class DpEdidRead : uint8_t { Ok, InvalidBuffer, AuxError, InvalidEdid };
 
 constexpr bool dpTrainingEnabled(unsigned level, unsigned flag) { return level > 1 && flag == 1; }
+// The boot structure of the live PHY provider.
+constexpr bool dpLiveProfile(unsigned level, unsigned train, unsigned live, bool fake)
+{
+  return dpTrainingEnabled(level, train) && live == 1 && !fake;
+}
 
 // The receiver-caps retry window after an alt-mode entry: a hub may re-attach its upstream link and leave AUX silent for a few
 // hundred milliseconds while HPD stays high (the reverse orientation on piano). The caps read is retried this often, this far
@@ -71,11 +76,6 @@ class DpAuxEngine {
   void forget()
   {
     if (!owns_) attempted_ = trained_ = false;
-  }
-  bool routeLost(uint32_t &generation) const
-  {
-    generation = activeTicket_.generation;
-    return auxOn_ && !closing_ && !connected();
   }
   DpAuxStatus auxRead(uint32_t address, uint8_t *bytes, size_t length);
   DpAuxStatus auxWrite(uint32_t address, const uint8_t *bytes, size_t length);

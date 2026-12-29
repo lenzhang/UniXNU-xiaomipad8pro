@@ -21,7 +21,7 @@ Exit 0 when the stack is gated, 1 otherwise. With none of the stack bundles in t
 Path A2 (PianoXhciHost, docs/drivers/usb-host.md §5.4) differs in one way that is printed, not refused: our own subclass names
 AppleUSBXHCI and IOUSBHostFamily as libraries, so those two kexts (and their own dependencies) are **loaded at boot** instead of
 on demand. They still match nothing: the generic AppleUSBXHCI has no personality of its own, the family's boot personalities stay
-behind the gate resource, and the subclass's only personality waits for PianoUsbHostNub, created by level 6 or live handoff 6.
+behind the gate resource, and the subclass's only personality waits for PianoUsbHostNub, which exists while the port has a host session.
 """
 import plistlib
 import sys

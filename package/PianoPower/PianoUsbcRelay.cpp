@@ -16,10 +16,8 @@ extern "C" {
 }
 #include "UsbcRelay.h"
 #include "UsbcObservation.h"
-#include "PianoUsbComboLease.h"
 #include "PianoUsbcArbiter.h"
 
-PianoUsbComboLease piano_usbc_combo_lease;
 SYSCTL_DECL(_machdep);
 
 namespace {
@@ -27,7 +25,6 @@ UsbcRelay gRelay;                 // zero: no client (usbc_relay_attach sets wha
 PianoUsbcObservation gObservation;
 void (*gHostWake)(void);          // boot-lifetime consumer, may register before the relay starts
 PianoUsbcSourceRequest gSource;
-UsbcDpObservation gDpObservation;
 pianousbc::Arbiter gArbiter;      // the connector plan (PianoUsbcArbiter.h), under gLock
 pianousbc::PolicyStore gPolicy;   // machdep.piano_usbc.* (unset = each consumer's boot value)
 IOSimpleLock *volatile gLock;
@@ -149,7 +146,7 @@ extern "C" void piano_usbc_relay_observe(const PianoUsbcObservation *snapshot)
     gObservation = *snapshot;
     usbc_source_observe(&gSource, &gObservation);
     gArbiter.ucsi(*snapshot, now);
-    gArbiter.refresh(piano_usbc_combo_lease.word(), gPolicy.snapshot(now));
+    gArbiter.refresh(gPolicy.snapshot(now));
   }
   if (wake) wake();
 }
@@ -171,33 +168,6 @@ extern "C" PianoUsbcSourceRequest piano_usbc_relay_source(void)
   return h.l ? gSource : PianoUsbcSourceRequest{};
 }
 
-extern "C" void piano_usbc_dp_observation(PianoUsbcDpObservation *out)
-{
-  if (!out) return;
-  Held h(false);
-  *out = h.l ? gDpObservation.get() : PianoUsbcDpObservation{};
-}
-
-extern "C" int piano_usbc_dp_init(void) { return lock() != nullptr; }
-
-extern "C" void piano_usbc_dp_publish(const PianoUsbcObservation *snapshot, uint64_t request, uint64_t committed)
-{
-  Held h(false);
-  if (h.l) gDpObservation.publish(*snapshot, request, committed);
-}
-
-extern "C" void piano_usbc_dp_revoke(void)
-{
-  Held h(false);
-  if (h.l) gDpObservation.revoke();
-}
-
-extern "C" void piano_usbc_dp_hold_for_sleep(void)
-{
-  Held h(false);
-  if (h.l) gDpObservation.holdForSleep();
-}
-
 // ---------------------------------------------------------------------------------------------------- the connector arbiter
 extern "C" void piano_usbc_plan(PianoUsbcPlan *out)
 {
@@ -208,7 +178,7 @@ extern "C" void piano_usbc_plan(PianoUsbcPlan *out)
     memset(out, 0, sizeof *out);
     return;
   }
-  gArbiter.refresh(piano_usbc_combo_lease.word(), gPolicy.snapshot(now));
+  gArbiter.refresh(gPolicy.snapshot(now));
   *out = gArbiter.plan();
 }
 
@@ -264,7 +234,7 @@ int switchSysctl(struct sysctl_oid *oidp, void *, int arg2, struct sysctl_req *r
     Held h;
     if (!h.l) return ENOMEM;
     if (gPolicy.write(sw, v, now)) return EINVAL;
-    gArbiter.refresh(piano_usbc_combo_lease.word(), gPolicy.snapshot(now));
+    gArbiter.refresh(gPolicy.snapshot(now));
     wake = __atomic_load_n(&gHostWake, __ATOMIC_ACQUIRE);
   }
   if (wake) wake();
@@ -285,7 +255,7 @@ int controlSysctl(struct sysctl_oid *oidp, void *, int arg2, struct sysctl_req *
     if (!h.l) return ENOMEM;
     if (arg2) gPolicy.reset(now);
     else gPolicy.renew(now);
-    gArbiter.refresh(piano_usbc_combo_lease.word(), gPolicy.snapshot(now));
+    gArbiter.refresh(gPolicy.snapshot(now));
     wake = __atomic_load_n(&gHostWake, __ATOMIC_ACQUIRE);
   }
   if (wake) wake();
@@ -306,7 +276,7 @@ struct LineBuffer {
   }
 };
 
-// machdep.piano_usbc.state: the connector plan, the leases and the switches, one line (read only).
+// machdep.piano_usbc.state: the connector plan and the switches, one line (read only).
 int stateSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
@@ -319,7 +289,7 @@ int stateSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
     if (!h.l) return ENOMEM;
     policy = gPolicy.snapshot(now);
     remaining = gPolicy.remaining(now);
-    gArbiter.refresh(piano_usbc_combo_lease.word(), policy);
+    gArbiter.refresh(policy);
     plan = gArbiter.plan();
   }
   char *text = static_cast<char *>(IOMalloc(1024));
@@ -365,7 +335,7 @@ extern "C" void piano_usbc_arbiter_start(void)
   gUsbcNode.oid_name = "piano_usbc";
   gUsbcNode.oid_handler = nullptr;
   gUsbcNode.oid_fmt = "N";
-  gUsbcNode.oid_descr = "PianoPower: the USB-C connector arbiter (plan, leases, live switches)";
+  gUsbcNode.oid_descr = "PianoPower: the USB-C connector arbiter (plan, live switches)";
   gUsbcNode.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&gUsbcNode);
   for (unsigned sw = 0; sw != PIANO_USBC_SW_COUNT; ++sw) {
@@ -378,7 +348,7 @@ extern "C" void piano_usbc_arbiter_start(void)
   fillOid(gUsbcOids[PIANO_USBC_SW_COUNT + 1], "reset", CTLTYPE_INT | CTLFLAG_RW, controlSysctl, 1, "I",
           "1: every USB-C switch back to its boot value");
   fillOid(gUsbcOids[PIANO_USBC_SW_COUNT + 2], "state", CTLTYPE_STRING | CTLFLAG_RD, stateSysctl, 0, "A",
-          "USB-C connector plan, leases and switches");
+          "USB-C connector plan and switches");
   for (unsigned i = PIANO_USBC_SW_COUNT; i != PIANO_USBC_SW_COUNT + 3; ++i) sysctl_register_oid(&gUsbcOids[i]);
 }
 

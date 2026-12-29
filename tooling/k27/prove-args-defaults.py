@@ -224,7 +224,6 @@ def resolve(args, table, derived, keys, preset_keys, swapinfo_hold=None):
     gpu = args.get('piano-gpu', defaults(table, 'piano-gpu') or '0')
     wifi = args.get('piano-wifi', defaults(table, 'piano-wifi') or '0')
     bt = args.get('piano-bt', defaults(table, 'piano-bt') or '0')
-    handoff = args.get('piano-usbhost-handoff', defaults(table, 'piano-usbhost-handoff') or '0')
     preset = int(gpu) >= 2 and args.get('piano-gpu-android-curve', '1') != '0' and not preset_keys & args.keys()
     for name in keys:
         rows = table.get(name, ())
@@ -245,8 +244,6 @@ def resolve(args, table, derived, keys, preset_keys, swapinfo_hold=None):
             value = '1' if int(bt) >= 2 else '0'
         elif name == 'piano-wifi-en0' and rows:
             value = '1' if int(wifi) >= 8 else '0'
-        elif name == 'piano-usbhost-back' and rows:
-            value = '3600' if int(handoff) == 6 else '0'
         elif any(cls in DROP_CLASSES for cls, _ in rows):
             value = defaults(table, name)
             refuse(value is None, f'no resolver for symbolic default {name}')

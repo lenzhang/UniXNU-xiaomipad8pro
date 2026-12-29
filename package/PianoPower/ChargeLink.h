@@ -318,6 +318,9 @@ class ChargeLink {
     // cfg.qc's evidence that the partner is no PD source: a fresh status of a connected sink in a non-PD operation mode
     if (held && v.contract->connected && v.contract->sink && !v.contract->pd)
       x.valid |= PIANO_CHG_IN_NONPD;
+    // UCSI's connector partner type: 2 a UFP, 4 a powered cable and a UFP.
+    if (held && v.contract->connected && ((v.contract->status_flags >> 29) == 2 || (v.contract->status_flags >> 29) == 4))
+      x.valid |= PIANO_CHG_IN_PERIPHERAL;
     // charge/mipps2: a fresh PD sink status whose RDO does not decode against the firmware's list (a verified MiPPS adapter's vendor
     // object). 0x21011 is the firmware's own list, not the source's objects by position: cp-first2 had RDO object 7 with a 4-entry
     // list whose first slot was no 5000/5000 object, cp-first1 object 7 with 2 entries. So no position test here: any RDO object

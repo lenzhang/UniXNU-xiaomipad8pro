@@ -21,14 +21,12 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
-#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/libkern.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <PianoAdspContract.h>
-#include <PianoPowerContract.h>
 #include <PianoUsbcArbiter.h>
 #include "DpSurvey.h"
 #include "DpPort.h"
@@ -37,7 +35,6 @@
 #include "DpExternalModes.h"
 #include "DpObserve.h"
 #include "DpConnector.h"
-#include "DpSleepGate.h"
 #include "DpSm8750.h"
 #include "DpSm8750Kernel.h"
 #include "DpSession.h"
@@ -111,38 +108,6 @@ uint64_t nowMs()
   uint64_t ns = 0;
   absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
   return ns / 1000000;
-}
-
-// The live sleep gate (DpSleepGate.h sleepGateRefuses): on a boot with system sleep (piano-sleep=1) a route is admitted only while
-// sleep is disabled at run time (pmset disablesleep 1 sets the root domain's SleepDisabled) — unless this service is in the power tree
-// with the X6 lane and the kernel lets a driver cancel a suspend (piano-sleep-cancel=1): then setPowerState(kOff) closes a live route
-// on the worker's own ladder before the freeze, and a route that did not close cancels the suspend. Without both, a live route could be
-// frozen mid-stream (the 2026-11-28 C0 rule, kept for a service that is not joined or cannot cancel).
-bool dpSleepBlocked(bool joined)
-{
-  const bool sleepBoot = bootArg("piano-sleep", 0) == 1;
-  const bool cancelBoot = bootArg("piano-sleep-cancel", 0) == 1;
-  if (!pianodp::sleepGateRefuses(sleepBoot, joined, cancelBoot, false)) return false;
-  IOService *root = IOService::getPMRootDomain();
-  OSObject *value = root ? root->copyProperty("SleepDisabled") : nullptr;
-  const bool disabled = value == kOSBooleanTrue;
-  if (value) value->release();
-  return !disabled;
-}
-
-bool liveWitness(uint64_t epoch, uint8_t orientation)
-{
-  const int gpio = dpBoardOrientation();
-  PianoUsbcDpObservation sample{};
-  piano_usbc_dp_observation(&sample);
-  return sample.epoch == epoch && dpWitness(sample, nowMs(), gpio, orientation);
-}
-
-bool waitingForWakeSample()
-{
-  PianoUsbcDpObservation sample{};
-  piano_usbc_dp_observation(&sample);
-  return sample.ucsi.host_flags & PIANO_USBC_DP_RESAMPLE;
 }
 
 // Explicit ldr, as PianoDpu does. This file has no store helper.
@@ -442,11 +407,14 @@ struct SoundLink {
 class PianoDp : public IOService {
   OSDeclareDefaultStructors(PianoDp)
 
-  // Port notifications from PianoPower's thread, drained by ours.
+  // Port notifications from PianoPower's thread, for the log, drained by ours.
   static constexpr unsigned kRing = 16;
   IOSimpleLock *fLock = nullptr;
   PianoPortEvent fRing[kRing];
+  // The port owner's pass (PianoUsbcPort.h): its thread waits while ours works on the route. Under the port lock.
   DpConnector fConnector;
+  PianoPortDisplay fPort{};
+  bool fPassWanted = false;
   bool fTrainingAvailable = false;
   pianodpd::Stream fStream = pianodpd::Stream::off;
   IOLock *fStreamLock = nullptr;
@@ -470,7 +438,7 @@ class PianoDp : public IOService {
   uint64_t fNextConnect = 0;
   unsigned fConnectTries = 0;
   uint32_t fResourceGeneration = 0;
-  unsigned fResourceSleepEpoch = 0, fResourceFailures = 0;
+  unsigned fResourceFailures = 0;
   bool fStreamOnline = false;
   uint32_t fFrame = 0;
   uint64_t fLastFrameMs = 0, fFrameReportDue = 0;
@@ -482,25 +450,18 @@ class PianoDp : public IOService {
   uint32_t fDropped = 0, fDroppedLogged = 0;
   PortState fPorts[kPorts];
   uint32_t fEvents = 0, fInvalid = 0;
-  bool fResurveyed = false;
-  // The live switches (machdep.piano_usbc.dp/lanes/dio_usb, PianoUsbcArbiter.h) and the last admitted route for a re-admission.
-  DpComboPhy *fCombo = nullptr;
-  pianodp::SleepGate fSleep;   // X6: the power-tree sleep gate (DpSleepGate.h); joined only when the live structure is armed
-  bool fPowerJoined = false;
-  PortEvent fLastRoute{};
-  DpTrainingTicket fLastTicket;
-  uint64_t fRouteRetryDue = 0, fIrqRetryDue = 0;
-  unsigned fRouteRetries = 0;
-  uint32_t fHostReturnsSeen = 0;
-  bool fWaitingForUsb3 = false;
-  static constexpr unsigned kRouteRetryMs = 250;
-  static unsigned routeRetries(uint8_t pin)
-  {
-    // USB may still be in a 25 s Apple start or one of its bounded retries.
-    return pinInfo(pin).usb3 ? 400 : 60;
-  }
-  bool fHaveLast = false, fKeepUsb2 = true, fRefused = false;
+  bool fResurveyed = false, fResurvey = false;   // the first plug's re-read, and that it waits for a pass
+  // The live switches (machdep.piano_usbc.dp/lanes, PianoUsbcArbiter.h).
+  bool fRoute = false, fRefused = false;   // the port has a display; the switches exclude it
+  // Work on the route that waits for a pass, asked for when it is due (ms since boot, 0: none).
+  uint64_t fRestoreDue = 0, fRouteRetryDue = 0, fIrqRetryDue = 0;
+  unsigned fRestoreRetries = 0, fRouteRetries = 0;
+  const char *fRestoreLogged = nullptr;
+  bool fLinkOver = false, fKicked = false;   // the stream ended without the port's doing; the pass is asked for
+  static constexpr unsigned kRouteRetryMs = 250, kRouteRetries = 60;   // PianoDpu may still bring the display subsystem up
+  static constexpr unsigned kRestoreRetries = 3, kRestoreRetryMs = 100;
   unsigned fAppliedLevel = 0;
+  uint32_t fRouteGeneration = 0;
   uint32_t fAppliedKey = ~0u;
   int32_t fLanes = 0;
   const char *fLevelWhy = "";
@@ -511,10 +472,15 @@ class PianoDp : public IOService {
   unsigned liveLevel();
   void reportPlan(const DpAuxEngine &aux, unsigned level);
   static void portEvent(void *context, const PianoPortEvent *event);
+  static void portPass(void *context, const PianoPortDisplay *port);
   void run();
   void runSurvey(bool full);
   void handle(const PianoPortEvent &e);
-  bool trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTicket &ticket);
+  void trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTicket &ticket);
+  bool closeRoute(DpAuxEngine &aux);
+  void passRoute(DpAuxEngine &aux);
+  bool routeDue(const DpAuxEngine &aux);
+  uint32_t policyKey(unsigned level) const { return level | uint32_t(fLanes) << 4; }
   void logRaw(const PianoPortEvent &e);
   void publishPort(unsigned port);
   void connectStream();
@@ -523,17 +489,11 @@ class PianoDp : public IOService {
   IOReturn switchStreamMode(pianodpd::Request &);
   bool drainStream(bool switchingMode = false);
   bool serviceStream();
-  bool lastRouteCurrent()
-  {
-    auto ticket = fLastTicket;
-    return fSleep.beginWork() && !fSleep.blockLive() && ticket.current();
-  }
   IOReturn scanout(pianodpd::Request &, const void *connection = nullptr, const void *data = nullptr);
 
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
-  IOReturn setPowerState(unsigned long state, IOService *device) override;   // X6 (DpSleepGate.h)
   using IOService::callPlatformFunction;
   IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) override;
 };
@@ -584,8 +544,6 @@ bool PianoDp::start(IOService *provider)
     return true;   // stays attached and does nothing more
   }
   thread_deallocate(t);
-  if (bootArg("piano-sleep", 0) == 1 && bootArg("piano-sleep-cancel", 0) == 1)
-    setProperty("IOPlatformSleepAction", 50000u, 32);
   if (fStream != pianodpd::Stream::off) registerService();
   return true;
 }
@@ -598,36 +556,11 @@ void PianoDp::thread(void *self, wait_result_t)
   service->release();
 }
 
-// kOff blocks admission and delegates the outstanding acknowledgement to the
-// worker. The IOKit deadline is a backstop for a stalled worker.
-IOReturn PianoDp::setPowerState(unsigned long state, IOService *)
-{
-  if (state == pianopower::kOff) {
-    const bool pending = fSleep.suspend();
-    thread_wakeup((event_t)this);
-    return pending ? 25 * 1000 * 1000 : pianopower::kAckNow;
-  }
-  fSleep.resume();
-  thread_wakeup((event_t)this);
-  return pianopower::kAckNow;
-}
-
 // PianoPower's thread: copy and wake ours (PianoAdspContract.h rule 2).
 void PianoDp::portEvent(void *context, const PianoPortEvent *event)
 {
   PianoDp *self = static_cast<PianoDp *>(context);
   IOSimpleLockLock(self->fLock);
-  if (self->fTrainingAvailable && (event->length < 13 || event->data[12] == 0)) {
-    PianoUsbcDpObservation sample{};
-    piano_usbc_dp_observation(&sample);
-    auto pan = decodeLivePortEvent(event->data, event->length);
-    if (!pan.irq && self->fConnector.changesRoute(pan) && !self->fSleep.blockLive()) {
-      pan.panSequence = event->sequence;
-      pan.routeDone = piano_port_route_done;
-      piano_port_route_claim(event->sequence);
-    }
-    self->fConnector.ingest(pan, sample, nowMs());
-  }
   if (self->fCount < kRing) {
     const unsigned slot = (self->fHead + self->fCount) % kRing;
     self->fRing[slot] = *event;
@@ -637,6 +570,27 @@ void PianoDp::portEvent(void *context, const PianoPortEvent *event)
   }
   IOSimpleLockUnlock(self->fLock);
   thread_wakeup((event_t)self);
+}
+
+// The port owner's thread. The route changes hands here: while this waits, ours may take the PHY, train, and give it back.
+void PianoDp::portPass(void *context, const PianoPortDisplay *port)
+{
+  PianoDp *self = static_cast<PianoDp *>(context);
+  IOSimpleLockLock(self->fLock);
+  self->fPort = *port;
+  self->fConnector.pass(*port);
+  self->fPassWanted = true;
+  IOSimpleLockUnlock(self->fLock);
+  thread_wakeup((event_t)self);
+  for (;;) {
+    assert_wait((event_t)&self->fPassWanted, THREAD_UNINT);
+    IOSimpleLockLock(self->fLock);
+    const bool wanted = self->fPassWanted;
+    IOSimpleLockUnlock(self->fLock);
+    if (!wanted) break;
+    thread_block(THREAD_CONTINUE_NULL);
+  }
+  clear_wait(current_thread(), THREAD_AWAKENED);
 }
 
 void PianoDp::runSurvey(bool full)
@@ -699,13 +653,6 @@ IOReturn PianoDp::scanout(pianodpd::Request &request, const void *connection, co
 IOReturn PianoDp::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
   using namespace pianodpd;
-  if (name && name->isEqualTo("IOPlatformSleepAction")) {
-    // The kernel checks its cancellation window again before freeze. This
-    // also covers a worker that missed the IOKit acknowledgement deadline.
-    if (!fSleep.mayFreeze())
-      return pianopower::cancelSystemSleep("PianoDp", "PreSleep reached before DP retirement");
-    return kIOReturnSuccess;
-  }
   if (name && name->isEqualTo(kSoundFunction)) {
     const auto *client = static_cast<const DpSoundClient *>(p1);
     auto *ops = static_cast<DpSoundOps *>(p2);
@@ -734,7 +681,7 @@ IOReturn PianoDp::callPlatformFunction(const OSSymbol *name, bool wait, void *p1
   IOReturn status = kIOReturnSuccess;
   if (r->action == pianodpd::Action::setMode)
     status = switchStreamMode(*r);
-  else if (!fSleep.blockLive() && fStreamOnline && fSession.current(r->generation))
+  else if (fStreamOnline && fSession.current(r->generation))
     status = scanout(*r, nullptr, p2);
   IOLockUnlock(fStreamLock);
   return status;
@@ -745,11 +692,9 @@ void PianoDp::connectStream()
   using namespace pianodpd;
   using namespace pianodpu::dp;
   fNextConnect = 0;
-  const unsigned sleepEpoch = fSleep.epoch();
   if (!fTicket.current()) return;
-  if (fResourceGeneration != fTicket.generation || fResourceSleepEpoch != sleepEpoch) {
+  if (fResourceGeneration != fTicket.generation) {
     fResourceGeneration = fTicket.generation;
-    fResourceSleepEpoch = sleepEpoch;
     fResourceFailures = 0;
   }
   // Only this worker changes fModes/fLink. While offline, submissions
@@ -765,7 +710,7 @@ void PianoDp::connectStream()
       fPlans[i] = planStream(fLink, t.pixelHz, h.active, h.total);
   }
   IOLockLock(fStreamLock);
-  if (!fTicket.current() || fSleep.blockLive()) return;
+  if (!fTicket.current()) return;
   if (!fDpu) {
     auto *dict = IOService::serviceMatching(kPianoDpuServiceClass);
     if (dict) {
@@ -994,7 +939,7 @@ IOReturn PianoDp::switchStreamMode(pianodpd::Request &selection)
   using namespace pianodpd;
   using pianodpu::dp::Connection;
   selection.head = {};
-  if (!fStreamOnline || fSleep.blockLive() || !fSession.current(selection.generation) || !fAux->trained())
+  if (!fStreamOnline || !fSession.current(selection.generation) || !fAux->trained())
     return kIOReturnOffline;
   const auto *target = fHeadModes.find(selection.timingId);
   const auto *previous = fHeadModes.find(fCurrentTimingId);
@@ -1065,11 +1010,11 @@ bool PianoDp::drainStream(bool switchingMode)
   return true;
 }
 
+// False: the link is of no use any more, and the route is to be closed.
 bool PianoDp::serviceStream()
 {
   using namespace pianodpd;
   if (fNextConnect && nowMs() >= fNextConnect) connectStream();
-  if (fAppliedLevel >= 3 && fAux->active() && !fAux->trained()) return fAux->close();
   if (!fSession.generation()) return true;
   if (fStreamOnline) {
     fSound.service(fSoundLink);
@@ -1103,35 +1048,39 @@ bool PianoDp::serviceStream()
       if (frameSampleMs - fLastFrameMs < 250) return true;
     }
   }
-  IOSimpleLockLock(fLock);
-  fConnector.invalidateIfCurrent(fTicket.generation);
-  IOSimpleLockUnlock(fLock);
-  return fAux->close();
+  return false;
 }
 
-bool PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTicket &routeTicket)
+// Gives the port owner's PHY back, or leaves a try for a later pass (the DPU can still hold the stream).
+bool PianoDp::closeRoute(DpAuxEngine &aux)
 {
-  DpTrainingTicket ticket = routeTicket;
-  if (activeDpRoute(e)) {
-    if (!fSleep.beginWork()) {
-      fAppliedKey = ~0u;
-      return aux.restorePending();
-    }
-    ticket.armSleep(fSleep);
-    if (pinInfo(e.pin).usb3) ticket.usb3 = &piano_usbc_combo_lease;
+  if (!aux.active() && !aux.restorePending()) {
+    aux.forget();
+    return true;
   }
-  const bool usb3WasChanging = ticket.usb3 && ticket.usb3->usb3Changing();
+  const bool pending = aux.restorePending();
+  if (aux.close()) {
+    aux.forget();
+    if (pending) note("D3: shared route restored on retry%s", fRestoreLogged ? " (the display's PHY is off again)" : "");
+    fRestoreDue = 0;
+    fRestoreRetries = 0;
+    fRestoreLogged = nullptr;
+    return true;
+  }
+  if (!pending) fRestoreRetries = kRestoreRetries;
+  else if (fRestoreRetries) --fRestoreRetries;
+  if (!fRestoreRetries && aux.restoreFailure() != fRestoreLogged) {
+    // Once per new checkpoint: the retry runs every second while the restore stays unverified.
+    fRestoreLogged = aux.restoreFailure();
+    note("D3: shared route restore still pending at: %s; retried every second", fRestoreLogged ? fRestoreLogged : "unknown");
+  }
+  fRestoreDue = nowMs() + (fRestoreRetries ? kRestoreRetryMs : 1000);
+  return false;
+}
+
+void PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTicket &ticket)
+{
   const auto status = aux.trainingEvent(gArgs.train, e, ticket, fDiscovery, nowMs());
-  fRouteRetryDue = 0;
-  // PAN can precede the USB driver's publication of a usable 2+2 route.
-  // Retry only route acquisition and only while the connector still agrees.
-  const bool routeBlocked = activeDpRoute(e) && !aux.active() && !fSleep.blockLive() &&
-      (status == DpDiscoveryStatus::RouteError || usb3WasChanging || (ticket.usb3 && ticket.usb3->usb3Changing())) && routeTicket.current();
-  fWaitingForUsb3 = ticket.usb3 && routeBlocked;
-  if (fRouteRetries && routeBlocked) {
-    --fRouteRetries;
-    fRouteRetryDue = nowMs() + kRouteRetryMs;
-  }
   const auto &result = fDiscovery;
   char caps[48] = "";
   if (result.capsRetries)
@@ -1143,7 +1092,7 @@ bool PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTi
          1u + result.edid.extensionCount, unsigned(fModes.count),
          dpSoundUsable(result.edidRaw, 1u + result.edid.extensionCount) ? "yes" : "no", caps);
     if (fStream != pianodpd::Stream::off && fModes.count && fAppliedLevel >= 3) {
-      fTicket = ticket;
+      fTicket = ticket.route();
       fLink = result.training.link;
       fSink = displaySink(result.edid);
       fSoundUsable = dpSoundUsable(result.edidRaw, 1u + result.edid.extensionCount);
@@ -1163,7 +1112,79 @@ bool PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTi
          unsigned(result.training.auxStatus), unsigned(result.capsRetries), refused ? "; route refused at: " : "", refused ? refused : "",
          result.restorePending ? ", shared route restore pending" : "", held ? " at: " : "", held ? held : "");
   }
-  return aux.restorePending();
+  // The route itself did not come up: once it does, nothing else would say so.
+  if (status == DpDiscoveryStatus::RouteError && !aux.restorePending() && ticket.current() && fRouteRetries) {
+    --fRouteRetries;
+    fRouteRetryDue = nowMs() + kRouteRetryMs;
+  }
+}
+
+// The route, in a pass of the port's owner: closed when the display is gone, the live switches exclude it or its stream is over; else
+// trained, unless it already runs.
+void PianoDp::passRoute(DpAuxEngine &aux)
+{
+  PortEvent event;
+  DpTrainingTicket ticket;
+  IOSimpleLockLock(fLock);
+  const bool have = fConnector.take(event, ticket);
+  const bool awake = fPort.awake;
+  IOSimpleLockUnlock(fLock);
+  if (!have) return;
+  fRoute = activeDpRoute(event) != 0;
+  if (ticket.generation != fRouteGeneration) {
+    fRouteGeneration = ticket.generation;
+    fRouteRetries = kRouteRetries;
+    fRouteRetryDue = 0;
+    fLinkOver = false;
+  }
+  const uint64_t now = nowMs();
+  const unsigned level = liveLevel();
+  const uint32_t key = policyKey(level);
+  const bool changed = key != fAppliedKey;
+  const bool refuse = fRoute && (!level || !pianousbc::lanesAllowed(fLanes, event.pin));
+  if (changed) note("D3: live dp level %u -> %u, lanes %d%s%s", fAppliedLevel, level, int(fLanes), level ? "" : ": ", level ? "" : fLevelWhy);
+  fAppliedLevel = level;
+  fAppliedKey = key;
+  aux.setStage(level);
+  if (refuse && !fRefused)
+    note("D3: pin %c refused by the live policy: %s", pinInfo(event.pin).letter, level ? "machdep.piano_usbc.lanes excludes it" : fLevelWhy);
+  fRefused = refuse;
+
+  if (fStreamLock) IOLockLock(fStreamLock);
+  const bool over = fLinkOver;
+  fLinkOver = false;
+  if ((changed || refuse || over || aux.restorePending()) && !closeRoute(aux)) {
+    // As the port's owner lets the system sleep after this pass, the DPU gets the time it needs to let go.
+    for (unsigned i = 0; !awake && i < kRestoreRetries; ++i) {
+      IOSleep(kRestoreRetryMs);
+      if (closeRoute(aux)) break;
+    }
+  } else if (!refuse && !over) {
+    if (fIrqRetryDue && now >= fIrqRetryDue) event.irq = fRoute;
+    if (fRouteRetryDue && now >= fRouteRetryDue) aux.forget();
+    fIrqRetryDue = fRouteRetryDue = 0;
+    trainLink(event, aux, ticket);
+    if (!aux.restorePending() && fRoute && !aux.trained() && piano_port_stale()) (void)closeRoute(aux);   // cut short: the next pass begins anew
+    if (aux.restorePending()) {
+      fRestoreRetries = kRestoreRetries;
+      fRestoreDue = nowMs() + kRestoreRetryMs;
+      for (unsigned i = 0; !awake && i < kRestoreRetries; ++i) {
+        IOSleep(kRestoreRetryMs);
+        if (closeRoute(aux)) break;
+      }
+    }
+  }
+  if (fStreamLock) IOLockUnlock(fStreamLock);
+}
+
+// Whether the route needs a pass. fIrqRetryDue and the others are kept until one comes.
+bool PianoDp::routeDue(const DpAuxEngine &aux)
+{
+  const uint64_t now = nowMs();
+  if (!aux.irqRetryPending()) fIrqRetryDue = 0;
+  else if (!fIrqRetryDue) fIrqRetryDue = now + 100;   // unavailable status samples: one more look per interval
+  return fLinkOver || (fRestoreDue && now >= fRestoreDue) || (fRouteRetryDue && now >= fRouteRetryDue) ||
+         (fIrqRetryDue && now >= fIrqRetryDue) || (fRoute && policyKey(liveLevel()) != fAppliedKey);
 }
 
 void PianoDp::handle(const PianoPortEvent &raw)
@@ -1209,10 +1230,7 @@ void PianoDp::handle(const PianoPortEvent &raw)
   if (ch & kChHpdUp) {
     if (fTrainingAvailable && e.port == 0) note("port %u: HPD high: a sink is there (plug %u)", e.port, s.plugs);
     else note("port %u: HPD high: a sink is there (plug %u); discovery disarmed", e.port, s.plugs);
-    if (!fResurveyed && gArgs.survey && fSleep.beginWork()) {
-      fResurveyed = true;
-      runSurvey(false);
-    }
+    if (!fResurveyed && gArgs.survey) fResurveyed = fResurvey = true;
   }
   if (ch & kChIrqHpd) note("port %u: IRQ_HPD: the sink asks for attention", e.port);
   if (ch & kChIrqLow) note("port %u: IRQ_HPD with HPD low (not a DP event: ignored)", e.port);
@@ -1223,7 +1241,7 @@ void PianoDp::handle(const PianoPortEvent &raw)
   publishPort(e.port);
 }
 
-// The effective live dp level: 0 off (switch, dead-man, structure or the sleep gate), 1 AUX+DPCD+EDID, 2 + training, 3 + stream.
+// The effective live dp level: 0 off (switch, dead-man or structure), 1 AUX+DPCD+EDID, 2 + training, 3 + stream.
 unsigned PianoDp::liveLevel()
 {
   fLevelWhy = "";
@@ -1231,28 +1249,14 @@ unsigned PianoDp::liveLevel()
     fLevelWhy = "boot structure missing (piano-dp=2 piano-dp-train=1 piano-dp-live=1)";
     return 0;
   }
-  if (fSleep.blockLive()) {   // X6: the power thread's kOff; closes a route with the ladder below, admits none until kOn
-    fLevelWhy = "asleep (system suspend)";
-    return 0;
-  }
-  if (waitingForWakeSample()) {
-    fLevelWhy = "awaiting connector status after resume";
-    return 0;
-  }
   PianoUsbcPolicy policy{};
   piano_usbc_policy(&policy);
   const int32_t boot = fStream != pianodpd::Stream::off ? 3 : 2;
   int32_t level = pianousbc::policyGet(policy, PIANO_USBC_SW_DP, boot);
   if (level >= 3 && fStream == pianodpd::Stream::off) level = 2;   // the stream needs its boot structure (piano-dp-stream)
-  fKeepUsb2 = pianousbc::policyGet(policy, PIANO_USBC_SW_DIO_USB, 1) != 0;
   fLanes = pianousbc::policyGet(policy, PIANO_USBC_SW_LANES, 0);
   if (level <= 0) {
     fLevelWhy = policy.expired ? "dead-man timer" : "machdep.piano_usbc.dp=0";
-    return 0;
-  }
-  if (dpSleepBlocked(fPowerJoined)) {
-    fLevelWhy = fPowerJoined ? "system sleep enabled without suspend cancel (piano-sleep=1, piano-sleep-cancel=0, no pmset disablesleep 1)"
-                             : "system sleep enabled without the power-tree join (piano-sleep=1, no pmset disablesleep 1)";
     return 0;
   }
   return unsigned(level);
@@ -1263,7 +1267,7 @@ void PianoDp::reportPlan(const DpAuxEngine &aux, unsigned level)
   PianoUsbcPlan plan{};
   piano_usbc_plan(&plan);
   const uint32_t state = !fTrainingAvailable ? PIANO_USBC_HOLDER_STRUCTURAL : aux.restorePending() ? PIANO_USBC_HOLDER_HELD :
-                         aux.active() ? PIANO_USBC_HOLDER_RUNNING : !level ? (fHaveLast ? PIANO_USBC_HOLDER_REFUSED : PIANO_USBC_HOLDER_OFF) :
+                         aux.active() ? PIANO_USBC_HOLDER_RUNNING : !level ? (fRoute ? PIANO_USBC_HOLDER_REFUSED : PIANO_USBC_HOLDER_OFF) :
                          fRefused ? PIANO_USBC_HOLDER_REFUSED : PIANO_USBC_HOLDER_WAITING;
   const uint32_t word = state << 8 | level;
   if (word == fReported && plan.epoch == fReportedEpoch) return;
@@ -1275,21 +1279,9 @@ void PianoDp::reportPlan(const DpAuxEngine &aux, unsigned level)
 
 void PianoDp::run()
 {
-  if (gArgs.survey || dpTrainingEnabled(gArgs.level, gArgs.train))
-    fPowerJoined = pianopower::join(this) == kIOReturnSuccess;
   if (gArgs.delay) {
     note("waiting %u s first (piano-dp-delay)", gArgs.delay);
     IOSleep(gArgs.delay * 1000);
-  }
-  if (gArgs.survey && fSleep.beginWork()) {
-    stage(1, gArgs.hwGatedAhb ? "D1 survey (read only; every block behind its clock gate; an enabled and hardware-gated GCC display AHB "
-                                "counts as on, PianoDpu's piano-dpu-ahb-vote=1 rule)"
-                             : "D1 survey (read only; every block behind its clock gate; strict: CLK_OFF must read clear)");
-    runSurvey(true);
-    fSleep.releaseWork();
-    if (fSleep.takeAck()) acknowledgeSetPowerState();
-  } else {
-    stage(1, "no survey (piano-dp-survey=0)");
   }
   DpComboPhy *combo = nullptr;
   if (dpTrainingEnabled(gArgs.level, gArgs.train)) {
@@ -1297,16 +1289,7 @@ void PianoDp::run()
     if (dpLiveProfile(gArgs.level, gArgs.train, bootArg("piano-dp-live", 1), fake))
       combo = &dpBoardCombo();
     fTrainingAvailable = combo != nullptr;
-    fCombo = combo;
-    note("D3: SM8750 combo-PHY provider %s", combo ? "armed, awaiting coherent PAN and UCSI status" : "disarmed by the boot profile");
-    if (fTrainingAvailable) {
-      const bool sleepBoot = bootArg("piano-sleep", 0) == 1, cancelBoot = bootArg("piano-sleep-cancel", 0) == 1;
-      note("D3: power tree %s", fPowerJoined ?
-             (!sleepBoot ? "joined (system sleep off this boot: piano-sleep=0)" :
-              cancelBoot ? "joined with suspend cancel: a suspend closes a live route on this worker first, an unclosed route cancels it" :
-                           "joined without suspend cancel (piano-sleep-cancel=0): a piano-sleep=1 boot still refuses the live path") :
-             "join failed: no PM path (the C0 sleep gate still rules the live admission)");
-    }
+    note("D3: SM8750 combo-PHY provider %s", combo ? "armed, on the port of PianoUsbHost" : "disarmed by the boot profile");
   }
   DpAuxEngine aux(gArgs.level, combo);
   aux.setObserver(observeLine, nullptr, [](void *) { return nowMs(); });
@@ -1316,226 +1299,74 @@ void PianoDp::run()
   }
   static const PianoPortClient client = {&PianoDp::portEvent};
   const int slot = piano_port_events(&client, this);
-  if (slot < 0) {
-    stage(-2, slot == -1 ? "port events: all of PianoPower's client slots are taken" : "port events: refused");
-    return;
-  }
-  note("port events: registered with PianoPower (slot %d); it has received %u port notifications so far (they come only with "
-       "piano-power=2, once its charger link is up and the port owner answered the enable)", slot, piano_port_seen());
-  stage(2, "D2 port events: waiting for the DSP's notifications (event-driven)");
+  if (slot < 0)   // the log of the raw notifications only: the route comes with the passes
+    note("port events: %s", slot == -1 ? "all of PianoPower's client slots are taken" : "refused");
+  else
+    note("port events: registered with PianoPower (slot %d); it has received %u port notifications so far (they come only with "
+         "piano-power=2, once its charger link is up and the port owner answered the enable)", slot, piano_port_seen());
+  // The passes begin here: the first one comes at once, or when the port's owner starts.
+  piano_port_display(&PianoDp::portPass, this);
+  bool surveyed = false;
   uint64_t statusDue = nowMs() + 180000;
-  constexpr unsigned kRestoreRetries = 3, kRestoreRetryMs = 100;
-  unsigned restoreRetries = 0;
-  uint64_t restoreDue = 0;
-  const char *restoreLogged = nullptr;
-  uint64_t cancelDue = 0;
-  unsigned sleepEpoch = fSleep.epoch();
   for (;;) {
-    const bool asleepAtStart = fSleep.blockLive();
-    const unsigned epoch = fSleep.epoch();
-    if (sleepEpoch != epoch) {
-      sleepEpoch = epoch;
-      fAppliedKey = ~0u;
+    IOSimpleLockLock(fLock);
+    const bool pass = fPassWanted, awake = fPort.awake;
+    const uint32_t dropped = fDropped;
+    IOSimpleLockUnlock(fLock);
+    // Read inside a pass of an awake system: the clocks cannot go away under it.
+    if (pass && awake && !surveyed) {
+      surveyed = true;
+      if (gArgs.survey) {
+        stage(1, gArgs.hwGatedAhb ? "D1 survey (read only; every block behind its clock gate; an enabled and hardware-gated GCC display AHB "
+                                    "counts as on, PianoDpu's piano-dpu-ahb-vote=1 rule)"
+                                  : "D1 survey (read only; every block behind its clock gate; strict: CLK_OFF must read clear)");
+        runSurvey(true);
+      } else {
+        stage(1, "no survey (piano-dp-survey=0)");
+      }
+      stage(2, "D2 port events: waiting for the port's passes (event-driven)");
     }
-    bool needSample = false;
+    if (pass) {
+      if (fTrainingAvailable) passRoute(aux);
+      fKicked = false;
+    }
+    if (dropped != fDroppedLogged) {
+      note("%u diagnostic port notifications dropped (the ring of %u was full)", dropped - fDroppedLogged, kRing);
+      fDroppedLogged = dropped;
+    }
+    // After the route's work: the log never holds the link back. The one re-read it asks for still belongs to a pass.
     for (unsigned drained = 0; drained < kRing; ++drained) {
       PianoPortEvent e;
-      PortEvent training;
-      bool have = false, haveTraining;
-      uint32_t dropped = 0;
-      DpTrainingTicket ticket;
-      int gpio = -1;
-      bool sampled = false;
-      if (fTrainingAvailable && (!aux.restorePending() || restoreDue)) {
-        IOSimpleLockLock(fLock);
-        needSample = fConnector.needsSample();
-        IOSimpleLockUnlock(fLock);
-        if (needSample && fSleep.beginWork() && !fSleep.blockLive()) {
-          sampled = true;
-          gpio = dpBoardOrientation();
-        }
-      }
       IOSimpleLockLock(fLock);
-      if (fCount) {
+      const bool have = fCount != 0;
+      if (have) {
         e = fRing[fHead];
         fHead = (fHead + 1) % kRing;
         fCount--;
-        have = true;
       }
-      if (sampled) {
-        PianoUsbcDpObservation sample{};
-        piano_usbc_dp_observation(&sample);
-        fConnector.poll(sample, nowMs(), gpio);
-      }
-      needSample = (!aux.restorePending() || restoreDue) && fConnector.needsSample();
-      haveTraining = !aux.restorePending() && fConnector.take(training, ticket, liveWitness);
-      dropped = fDropped;
       IOSimpleLockUnlock(fLock);
-      if (dropped != fDroppedLogged) {
-        note("%u diagnostic port notifications dropped (the ring of %u was full)", dropped - fDroppedLogged, kRing);
-        fDroppedLogged = dropped;
-      }
-      if (!have && !haveTraining) break;
-      if (haveTraining) {
-        // C0: the live admission (machdep.piano_usbc.dp/lanes/dio_usb, the sleep gate). A refused route is closed, never trained;
-        // the event is kept so a later switch change re-admits it without a new PAN.
-        const bool route = activeDpRoute(training) != 0;
-        fRouteRetryDue = 0;
-        fRouteRetries = route ? routeRetries(training.pin) : 0;
-        fWaitingForUsb3 = false;
-        fHaveLast = route;
-        if (route) {
-          fLastRoute = training;
-          fLastTicket = ticket;
-        }
-        const unsigned level = liveLevel();
-        const uint32_t key = level | uint32_t(fLanes) << 4 | uint32_t(fKeepUsb2) << 8;
-        const bool refuse = route && (!level || !pianousbc::lanesAllowed(fLanes, training.pin));
-        if (fCombo) fCombo->keepUsb2(fKeepUsb2);
-        aux.setStage(level);
-        if (fStreamLock) IOLockLock(fStreamLock);
-        if (key != fAppliedKey && aux.active()) {
-          restoreRetries = aux.close() ? 0 : kRestoreRetries;
-          aux.forget();
-        }
-        fAppliedLevel = level;
-        fAppliedKey = aux.restorePending() ? ~0u : key;
-        if (!aux.restorePending() && refuse) {
-          if (!fRefused) note("D3: pin %c refused by the live policy: %s", pinInfo(training.pin).letter,
-                              level ? "machdep.piano_usbc.lanes excludes it" : fLevelWhy);
-          fRefused = true;
-          restoreRetries = !aux.active() || aux.close() ? 0 : kRestoreRetries;
-          aux.forget();
-        } else if (!aux.restorePending()) {
-          fRefused = false;
-          restoreRetries = trainLink(training, aux, ticket) ? kRestoreRetries : 0;
-        }
-        if (fStreamLock) IOLockUnlock(fStreamLock);
-        restoreDue = restoreRetries ? nowMs() + kRestoreRetryMs : 0;
-      }
-      if (have) handle(e);
+      if (!have) break;
+      handle(e);
     }
-    // A live switch change (or the sleep gate) on an admitted route: a lower level closes the route first; a level above 0 re-admits
-    // the last route of the same ticket (no new PAN needed).
-    if (fTrainingAvailable && !aux.restorePending()) {
-      const unsigned level = liveLevel();
-      const uint32_t key = level | uint32_t(fLanes) << 4 | uint32_t(fKeepUsb2) << 8;
-      if (key != fAppliedKey) {
-        const unsigned before = fAppliedLevel;
-        const bool routeChange = (key ^ fAppliedKey) & ~0xfu;   // lanes or the DIO route: a new route is needed
-        fAppliedLevel = level;
-        fAppliedKey = key;
-        note("D3: live dp level %u -> %u, lanes %d, DIO4485 USB pair in C/E %s%s%s", before, level, int(fLanes), fKeepUsb2 ? "on" : "off",
-             level ? "" : ": ", level ? "" : fLevelWhy);
-        if (fCombo) fCombo->keepUsb2(fKeepUsb2);
-        aux.setStage(level);
-        if (fStreamLock) IOLockLock(fStreamLock);
-        if (aux.active() && (level != before || routeChange)) {
-          restoreRetries = aux.close() ? 0 : kRestoreRetries;
-          if (restoreRetries) fAppliedKey = ~0u;
-          restoreDue = restoreRetries ? nowMs() + kRestoreRetryMs : 0;
-        }
-        aux.forget();
-        if (level && !aux.active() && !aux.restorePending() && fHaveLast && pianousbc::lanesAllowed(fLanes, fLastRoute.pin) &&
-            lastRouteCurrent()) {
-          fRefused = false;
-          fRouteRetries = routeRetries(fLastRoute.pin);
-          restoreRetries = trainLink(fLastRoute, aux, fLastTicket) ? kRestoreRetries : 0;
-          restoreDue = restoreRetries ? nowMs() + kRestoreRetryMs : 0;
-        }
-        if (fStreamLock) IOLockUnlock(fStreamLock);
-      }
+    if (pass && awake && fResurvey) {
+      fResurvey = false;
+      runSurvey(false);
     }
     reportPlan(aux, fAppliedLevel);
     if (fStreamLock) IOLockLock(fStreamLock);
-    uint32_t lostGeneration;
-    if (!fSleep.blockLive() && aux.routeLost(lostGeneration)) {
-      if (fHaveLast && pinInfo(fLastRoute.pin).usb3 && piano_usbc_combo_lease.usb3Changing() && lastRouteCurrent()) {
-        fRouteRetries = routeRetries(fLastRoute.pin);
-        fRouteRetryDue = nowMs() + kRouteRetryMs;
-      } else if (!waitingForWakeSample()) {
-        IOSimpleLockLock(fLock);
-        fConnector.invalidateIfCurrent(lostGeneration);
-        IOSimpleLockUnlock(fLock);
-      }
-      restoreRetries = aux.close() ? 0 : kRestoreRetries;
-      restoreDue = restoreRetries ? nowMs() + kRestoreRetryMs : 0;
-    }
-    if (!aux.irqRetryPending() || !fHaveLast || fSleep.blockLive()) {
-      fIrqRetryDue = 0;
-    } else {
-      const uint64_t now = nowMs();
-      if (fIrqRetryDue && now >= fIrqRetryDue) {
-        fIrqRetryDue = 0;
-        if (lastRouteCurrent()) {
-          auto retry = fLastRoute;
-          retry.irq = true;
-          restoreRetries = trainLink(retry, aux, fLastTicket) ? kRestoreRetries : 0;
-          restoreDue = restoreRetries ? nowMs() + kRestoreRetryMs : 0;
-        }
-      }
-      // Coalesce unavailable status samples into one sleepable retry per interval.
-      if (!fIrqRetryDue && aux.irqRetryPending()) fIrqRetryDue = nowMs() + 100;
-    }
-    // A completed return can release the shared route after the retry budget has ended.
-    const uint32_t hostReturns = piano_usbc_combo_lease.hostReturns();
-    const bool hostReturned = hostReturns != fHostReturnsSeen && !fSleep.blockLive() && !aux.restorePending() &&
-                              (!fWaitingForUsb3 || !waitingForWakeSample());
-    if (hostReturned) fHostReturnsSeen = hostReturns;
-    const bool readmit = hostReturned && fWaitingForUsb3;
-    if ((readmit || (fRouteRetryDue && nowMs() >= fRouteRetryDue)) && !aux.active()) {
-      fRouteRetryDue = 0;
-      if (fAppliedLevel && fHaveLast && !fRefused && lastRouteCurrent()) {
-        if (readmit) fRouteRetries = routeRetries(fLastRoute.pin);
-        aux.forget();
-        restoreRetries = trainLink(fLastRoute, aux, fLastTicket) ? kRestoreRetries : 0;
-        restoreDue = restoreRetries ? nowMs() + kRestoreRetryMs : 0;
-      }
-    }
-    if (!fSleep.blockLive() && fStreamLock && !aux.restorePending() && !serviceStream()) {
-      restoreRetries = kRestoreRetries;
-      restoreDue = nowMs() + kRestoreRetryMs;
-    }
-    if (restoreDue && nowMs() >= restoreDue) {
-      const bool restored = aux.close();
-      if (restoreRetries) --restoreRetries;
-      if (restored) {
-        note("D3: shared route restored on retry%s", restoreLogged ? " (the combo claim and the USB 3 route are free again)" : "");
-        restoreLogged = nullptr;
-      } else if (!restoreRetries && aux.restoreFailure() != restoreLogged) {
-        // Once per new checkpoint: the retry runs every second while the restore stays unverified (the claim is held meanwhile).
-        restoreLogged = aux.restoreFailure();
-        note("D3: shared route restore still pending at: %s; retried every second, the combo claim held until it verifies",
-             restoreLogged ? restoreLogged : "unknown");
-      }
-      restoreDue = restored ? 0 : nowMs() + (restoreRetries ? kRestoreRetryMs : 1000);
-    }
-    // Sleep may arrive after ordinary restore retries were exhausted. Retry
-    // while PM is waiting, including after a transient cancellation refusal.
-    if (fSleep.awaitingAck() && !restoreDue && aux.restorePending() && !aux.close()) {
-      restoreRetries = kRestoreRetries;
-      restoreDue = nowMs() + kRestoreRetryMs;
-    }
-    if (!aux.active() && !aux.restorePending() && !fSession.generation() && !fNextConnect) fSleep.releaseWork();
+    if (fStreamLock && !aux.restorePending() && !fLinkOver && !serviceStream()) fLinkOver = true;
     const bool streamPolling = fStreamOnline;
     const uint64_t nextConnect = fNextConnect;
     if (fStreamLock) IOLockUnlock(fStreamLock);
-    if (fSleep.takeAck()) {
-      acknowledgeSetPowerState();
-      cancelDue = 0;
-    } else if (!fSleep.awaitingAck()) {
-      cancelDue = 0;
-    } else if (!cancelDue) {
-      cancelDue = nowMs() + 700;
-    } else if (nowMs() >= cancelDue) {
-      const IOReturn result = pianopower::cancelSystemSleep("PianoDp", "the DP route did not close for suspend");
-      if (result == kIOReturnSuccess) {
-        if (fSleep.takeAck(true)) acknowledgeSetPowerState();
-        note("DP suspend cancelled: the route is still being retired");
-      } else {
-        note("DP suspend cancellation refused (%#x), still awaiting route retirement", result);
-        cancelDue = nowMs() + 1000;
-      }
+    if (pass) {
+      IOSimpleLockLock(fLock);
+      fPassWanted = false;
+      IOSimpleLockUnlock(fLock);
+      thread_wakeup((event_t)&fPassWanted);
+    }
+    if (fTrainingAvailable && !fKicked && routeDue(aux)) {
+      fKicked = true;
+      piano_port_kick();
     }
     // One status line 3 minutes in when nothing came.
     if (statusDue && nowMs() >= statusDue) {
@@ -1547,19 +1378,18 @@ void PianoDp::run()
              "monitor or dock (D2), with piano-power=2", h.stage, h.dsp_up ? "up" : "not up", h.charger_pd, piano_port_seen());
       }
     }
-    uint64_t wakeDue = restoreDue && (!statusDue || restoreDue < statusDue) ? restoreDue : statusDue;
-    if (fRouteRetryDue && !aux.active() && (!wakeDue || fRouteRetryDue < wakeDue)) wakeDue = fRouteRetryDue;
-    if (fIrqRetryDue && (!wakeDue || fIrqRetryDue < wakeDue)) wakeDue = fIrqRetryDue;
-    if (nextConnect && (!wakeDue || nextConnect < wakeDue)) wakeDue = nextConnect;
-    if (fSleep.awaitingAck() && cancelDue && (!wakeDue || cancelDue < wakeDue)) wakeDue = cancelDue;
-    if ((needSample && !fSleep.blockLive()) || streamPolling) {
-      const uint64_t sampleDue = nowMs() + 50;
-      if (!wakeDue || sampleDue < wakeDue) wakeDue = sampleDue;
+    uint64_t wakeDue = statusDue;
+    const auto by = [&wakeDue](uint64_t due) {
+      if (due && (!wakeDue || due < wakeDue)) wakeDue = due;
+    };
+    if (!fKicked) {
+      by(fRestoreDue);
+      by(fRouteRetryDue);
+      by(fIrqRetryDue);
+      if (fRoute) by(nowMs() + 1000);   // the live switches
     }
-    if (fTrainingAvailable) {   // the live switches and the sleep gate are polled once a second
-      const uint64_t policyDue = nowMs() + 1000;
-      if (!wakeDue || policyDue < wakeDue) wakeDue = policyDue;
-    }
+    by(nextConnect);
+    if (streamPolling) by(nowMs() + 50);
     if (wakeDue) {
       const uint64_t now = nowMs();
       assert_wait_timeout((event_t)this, THREAD_UNINT, uint32_t(wakeDue > now ? wakeDue - now : 1), kMillisecondScale);
@@ -1567,8 +1397,7 @@ void PianoDp::run()
       assert_wait((event_t)this, THREAD_UNINT);
     }
     IOSimpleLockLock(fLock);
-    const bool pending = fSleep.blockLive() != asleepAtStart || fSleep.epoch() != sleepEpoch || fCount != 0 ||
-                         (!aux.restorePending() && fConnector.pending());
+    const bool pending = fCount != 0 || fPassWanted;
     IOSimpleLockUnlock(fLock);
     if (pending) clear_wait(current_thread(), THREAD_AWAKENED);
     else thread_block(THREAD_CONTINUE_NULL);

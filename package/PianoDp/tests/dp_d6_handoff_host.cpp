@@ -10,21 +10,6 @@ namespace {
 using namespace pianodp;
 using namespace pianodp::test;
 
-PianoUsbcObservation connector(uint16_t version, bool attached, bool reverse, unsigned generation = 1)
-{
-  PianoUsbcObservation observation{};
-  observation.version = PIANO_USBC_OBSERVATION_VERSION;
-  observation.owned = observation.ready = observation.valid = 1;
-  observation.generation = generation;
-  observation.expires_ms = 5000;
-  observation.ucsi_version = version;
-  observation.connector = 1;
-  observation.status_bytes = 11;
-  observation.status[2] = attached ? 0x49 : 0; // connected and partner's Alt Mode flag
-  observation.status[10] = reverse ? 0x40 : 0; // UCSI 2.x orientation bit
-  return observation;
-}
-
 void testPanHandoff()
 {
   Handoff h;
@@ -52,8 +37,6 @@ void testPanHandoff()
   for (uint8_t pin : {3, 4, 5}) {
     for (uint8_t orientation : {0, 1}) {
       const bool reverse = orientation == 1;
-      // 1.10 contributes attachment only. Its orientation byte is deliberately opposite.
-      h.observe(pin == 3 ? connector(pianoucsi::kV1_1, true, !reverse) : connector(pianoucsi::kV2_0, true, reverse));
       auto wire = panMessage(true, false, pin, orientation);
       deliver(wire);
       h.advance(Handoff::kDebounceMs);
@@ -85,7 +68,6 @@ void testPanHandoff()
 void testRouteInvalidation()
 {
   Handoff h;
-  h.observe(connector(pianoucsi::kV2_0, true, true));
   CHECK(h.panel.submit(1));
   const Flip panelFlip = h.panel.begin();
 
@@ -96,8 +78,7 @@ void testRouteInvalidation()
     h.advance(Handoff::kDebounceMs);
   }
   for (uint8_t pin : {0, 1, 2, 7}) h.signal(true, true, pin, 1);
-  h.signal(true, true, 3, 0); // UCSI and PAN disagree
-  h.signal(true, true, 3, 0xff); // UCSI cannot fill in an absent PAN orientation
+  h.signal(true, true, 3, 0xff); // no orientation
   h.advance(Handoff::kDebounceMs);
   parked(h);
   CHECK(!h.probes && !h.irqReads && h.notices.empty());
@@ -116,27 +97,7 @@ void testRouteInvalidation()
   h.run();
   CHECK(h.probes == 1 && !h.teardowns);
 
-  h.observe(connector(pianoucsi::kV2_0, true, false));
-  h.run();
-  parked(h);
-  h.observe(connector(pianoucsi::kV2_0, true, true));
-  h.advance(Handoff::kDebounceMs);
-  parked(h); // corroboration alone cannot replay the old PAN
-
-  h.signal(true, false, 3, 1);
-  h.advance(Handoff::kDebounceMs);
-  h.observe(connector(pianoucsi::kV2_0, true, true, 2));
-  h.run();
-  parked(h); // a new PPM generation needs its own PAN
-  h.observe(connector(pianoucsi::kV2_0, false, false, 2));
-  h.signal(true, true, 3, 1);
-  h.advance(Handoff::kDebounceMs);
-  parked(h); // a fresh disconnect vetoes stale HPD high
-  h.advance(5001); // the UCSI witness expired, even though its publisher is silent
-  h.signal(true, false, 3, 1);
-  h.advance(Handoff::kDebounceMs);
-  active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
-  CHECK(h.probes == 3 && h.panel.present(panelFlip));
+  CHECK(h.panel.present(panelFlip));
   auto replaced = panMessage(true, true, 3, 1);
   replaced[11] = 0; // header SVID changed, even though payload SVID and HPD stayed set
   h.receive(replaced.data(), replaced.size() - 1); // optional tail shortened
@@ -146,8 +107,7 @@ void testRouteInvalidation()
   h.signal(true, false, 3, 1);
   h.advance(Handoff::kDebounceMs);
   active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
-  h.observe({}); // the PPM owner went away before a replacement is observed
-  h.run();
+  unplug(h);
   parked(h);
 }
 
@@ -158,7 +118,6 @@ void testOrientationAndTrainingFallback()
   CHECK(h.external.submit(1) && h.panel.submit(1));
   const Flip stale = h.external.begin();
   const Flip panelFlip = h.panel.begin();
-  h.observe(connector(pianoucsi::kV1_1, true, false));
   h.signal(true, true); // queue IRQ on the old route
   h.signal(true, true, 3, 1); // same pin and high HPD, but the polarity changed
   CHECK(!h.vblank(stale));

@@ -6,9 +6,9 @@
 #include "DpAuxEngine.h"
 #include "DpConnector.h"
 #include "UsbcObservation.h"
-#include "ControllerLoan.h"
-#include "PortRole.h"
-#include "QmpPhy.h"
+#include "PianoUsbcArbiter.h"
+#include "PortNotification.h"
+#include "gpl-2.0-only/ComboPhy.h"
 #include "../../include/tests/PianoUsbcDockCapture.h"
 
 #include <algorithm>
@@ -26,7 +26,10 @@ using namespace pianodp;
 static unsigned checks;
 #define CHECK(expr) do { ++checks; if (!(expr)) { std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); std::abort(); } } while (0)
 #include "../../PianoPower/tests/ChargeBench.h"
-#include "../../PianoUsbHost/tests/QmpModel.h"
+#include "../../PianoUsbHost/tests/BoardModel.h"
+
+static bool portStale;   // the port owner's (PianoUsbHost.cpp)
+bool piano_port_stale() { return portStale; }
 
 namespace {
 
@@ -36,7 +39,6 @@ constexpr uint64_t kAux = 0xaf54200, kFifo = kAux + 0x34, kTrans = kAux + 0x38;
 constexpr uint64_t kLink = 0xaf55000, kMain = kLink, kState = kLink + 4, kConfig = kLink + 8, kLane = kLink + 0x38;
 constexpr uint64_t kQmp = 0x88e8000, kPll = kQmp + 0x3000, kPhy = kQmp + 0x3c00;
 constexpr uint64_t kTxA = kQmp + 0x3400, kTxB = kQmp + 0x3800;
-constexpr uint64_t kPipe = 0xa6f8808;
 constexpr uint32_t kDone = 0x8, kWrongAddr = 0x40, kTimeout = 0x200, kNackDefer = 0x1000;
 constexpr uint32_t kWrongCount = 0x8000, kI2cNack = 0x40000, kI2cDefer = 0x200000, kPhyErr = 0x8000000;
 constexpr uint32_t kI2c = 0x100, kGo = 0x200, kNoAddr = 0x400, kMot = 0x800;
@@ -60,7 +62,7 @@ struct Transfer {
 struct Fake {
   std::map<uint64_t, uint32_t> regs{
     {kQmp + 0, 0x101}, {kQmp + 0x10, 0x4}, {kQmp + 0x1c, 0x30},
-    {kPhy + 0x18, 2}, {kPipe, 0x4020}, {kAux + 0x30, 0x40},
+    {kPhy + 0x18, 2}, {kAux + 0x30, 0x40},
     {kAux + 0x3c, 0x31}, {kAux + 0x40, 0xa5}, {kAhbIrq, 0x1000005}, {kAhbLinkIrq, 0x5},
   };
   std::map<uint32_t, uint8_t> dpcd;
@@ -82,38 +84,35 @@ struct Fake {
   std::deque<std::array<uint8_t, 6>> trainingStatus;
   std::vector<Transfer> requests;
   std::vector<std::pair<uint64_t, uint32_t>> stores;
-  std::vector<std::pair<uint8_t, uint8_t>> dioStores;
   std::vector<DpResource> gets, puts;
   std::vector<std::pair<uint32_t, unsigned>> links;
-  std::vector<uint32_t> states, pipeWrites;
+  std::vector<uint32_t> states;
   std::array<unsigned, unsigned(DpResource::Count)> votes{};
-  std::array<unsigned, unsigned(DpResource::Count)> inherited{};
   std::array<uint64_t, unsigned(DpResource::Count)> readyAt{};
   DpResource failAcquire = DpResource::Count, failReady = DpResource::Count;
-  uint64_t failRegister = 0, us = 0, irqAt = 0, sbuOffAt = 0, sbuOnAt = 0, pipeAt = 0;
-  uint64_t pllAt = 0, phyAt = 0, glueDropsAt = UINT64_MAX;
+  uint64_t failRegister = 0, us = 0, irqAt = 0;
+  uint64_t pllAt = 0, phyAt = 0;
   uint32_t failRegisterValue = 0;
   unsigned claimAttempts = 0, claimCount = 0, unclaimCount = 0;
-  unsigned reads = 0, resets = 0, dioAttempts = 0, failDioAt = 0;
+  unsigned reads = 0, resets = 0;
   bool zeroCaps = false;
   unsigned statusReads = 0, dropHpdAt = 0, capsDelays = 0, dropCapsAt = 0;
   size_t storesAtDrop = 0, requestsAtDrop = 0;
   DpTrainingHpd *trainingHpd = nullptr;
-  PianoUsbComboLease *boardLease = nullptr;
+  // The port's owner: the real PHY arbitration, when the test has one.
+  pianousbhost::ComboPhy<boardmodel::Hal> *owner = nullptr;
   void (*replug)(Fake &) = nullptr;
   PortEvent unplug{};
-  bool claimed = false, allowClaim = true, failDio = false, failDioRead = false;
+  bool claimed = false, allowClaim = true, phyClocked = true, failRelease = false;
   bool txStarted = false, rxReading = false, ddcOpen = false, readingDdc = false;
   bool forceFallback = false, requireAdjust = false, phyIrqSampled = false;
   bool dropDuringPllWait = false;
   bool holdIdle = false, holdMainlink = false;
-  bool usb3Running = true;
   // SM8750's QMP window: 8-bit registers, a 32-bit load returns the byte in all four lanes (D1 survey: DP_COM mode 01010101,
   // pd_ctl 78787878), a store keeps the low byte.
   bool byteLanes = false;
   static bool qmpWindow(uint64_t reg) { return reg >= kQmp && reg < kQmp + 0x4000; }
   uint32_t qmpMask() const { return byteLanes ? 0xffu : ~0u; }
-  uint8_t dioEnable = 0x98, dioSelect = 0x18, originalDioEnable = 0x98, originalDioSelect = 0x18;
   uint8_t segment = 0, offset = 0;
   uint32_t pendingIrq = 0, statusWord = 0, activeHz = 0;
   unsigned irqClearStep = 0, rxPosition = 0;
@@ -146,21 +145,15 @@ struct Fake {
       {this, [](void *ctx, uint64_t reg) { return self(ctx).read(reg); },
              [](void *ctx, uint64_t reg, uint32_t value) { self(ctx).write(reg, value); },
              [](void *ctx, unsigned delay) { self(ctx).delay(delay); }},
-      [](void *ctx, DpComboMode mode, bool flip) { return self(ctx).claim(mode, flip); },
-      [](void *ctx) { self(ctx).unclaim(); },
+      [](void *ctx, bool on, uint8_t lanes, bool flip) { return self(ctx).phy(on, lanes, flip); },
+      [](void *ctx) { return self(ctx).claimed && self(ctx).phyClocked; },
       [](void *ctx, DpResource resource, uint32_t hz) { return self(ctx).acquire(resource, hz); },
       [](void *ctx, DpResource resource) { return self(ctx).ready(resource); },
       [](void *ctx, DpResource resource) {
+        if (self(ctx).failRelease) return false;
         if (self(ctx).votes[unsigned(resource)]) self(ctx).release(resource);
         return true;
       },
-      [](void *ctx, uint8_t address, uint8_t reg, uint8_t &value) {
-        CHECK(self(ctx).claimed && address == 0x42 && (reg == 4 || reg == 5));
-        if (self(ctx).failDioRead) return false;
-        value = reg == 4 ? self(ctx).dioEnable : self(ctx).dioSelect;
-        return true;
-      },
-      [](void *ctx, uint8_t address, uint8_t reg, uint8_t value) { return self(ctx).dio(address, reg, value); },
     };
   }
 
@@ -189,31 +182,27 @@ struct Fake {
     dropHpdAt = 0;
   }
 
-  bool claim(DpComboMode mode, bool flip)
+  // piano_port_phy: the owner has the supplies, domain, clocks and DP_COM ready, or says no; taking it back never fails.
+  bool phy(bool on, uint8_t lanes, bool flip)
   {
-    CHECK(!claimed);
+    if (!on) {
+      CHECK(claimed && regs[kPhy + 0x18] == 2);
+      CHECK(std::none_of(votes.begin(), votes.end(), [](unsigned v) { return v; }));
+      if (owner) owner->off(pianousbhost::kPhyDisplay);
+      claimed = false;
+      ++unclaimCount;
+      return true;
+    }
+    CHECK(!claimed && (lanes == 4 || lanes == 2));
     ++claimAttempts;
-    if (!allowClaim || (boardLease && !boardLease->claimDp(mode == DpComboMode::Usb3PlusDp2Lane, flip))) return false;
+    if (!allowClaim || (owner && !owner->on(pianousbhost::kPhyDisplay, lanes == 4, flip))) return false;
     ++claimCount;
     claimed = true;
-    if (mode == DpComboMode::Dp4LaneOnly) usb3Running = false;
+    regs[kQmp] = lanes == 4 ? 2 : 3;
+    regs[kQmp + 0x10] = flip ? 3 : 2;
     if (other) CHECK(!other->hpd(reenter));
     return true;
   }
-
-  void unclaim()
-  {
-    CHECK(claimed && (regs[kQmp] & qmpMask()) == (0x101 & qmpMask()) && regs[kQmp + 0x10] == 4 && regs[kQmp + 0x1c] == 0x30);
-    CHECK(regs[kPhy + 0x18] == 2 && dioEnable == originalDioEnable && dioSelect == originalDioSelect);
-    CHECK((regs[kPipe] & 0x109) == originalPipe);
-    CHECK(std::none_of(votes.begin(), votes.end(), [](unsigned v) { return v; }));
-    usb3Running = true;
-    claimed = false;
-    if (boardLease) boardLease->releaseDp();
-    ++unclaimCount;
-  }
-
-  uint32_t originalPipe = 0;
 
   bool acquire(DpResource resource, uint32_t hz)
   {
@@ -234,38 +223,20 @@ struct Fake {
   bool ready(DpResource resource) const
   {
     const auto i = unsigned(resource);
-    return resource != failReady && !(resource == DpResource::UsbGlue && us >= glueDropsAt) &&
-           (votes[i] || inherited[i]) && us >= readyAt[i];
+    return resource != failReady && votes[i] && us >= readyAt[i];
   }
 
   void release(DpResource resource)
   {
     const auto i = unsigned(resource);
     CHECK(claimed && votes[i]-- == 1);
-    if (resource == DpResource::AuxClocks || resource == DpResource::QmpClocks) {
+    if (resource == DpResource::AuxClocks) {
       CHECK(regs[kPhy + 0x18] == 2);
       CHECK(!(regs[kMain] & 1));
     }
     if (resource == DpResource::LinkClocks) CHECK(!(regs[kMain] & 1));
     if (resource == DpResource::AuxClocks) CHECK(regs[kAux + 0x30] == 0x40);
     puts.push_back(resource);
-  }
-
-  bool dio(uint8_t address, uint8_t reg, uint8_t value)
-  {
-    CHECK(claimed && address == 0x42);
-    ++dioAttempts;
-    if (failDio || dioAttempts == failDioAt) return false;
-    dioStores.emplace_back(reg, value);
-    if (reg == 4) {
-      if (!(value & 0x60)) sbuOffAt = us;
-      else sbuOnAt = us;
-      dioEnable = value;
-    } else {
-      CHECK(reg == 5 && !(dioEnable & 0x60) && us - sbuOffAt >= 35);
-      dioSelect = value;
-    }
-    return true;
   }
 
   void checkGate(uint64_t reg) const
@@ -276,10 +247,8 @@ struct Fake {
       CHECK(ready(DpResource::AuxClocks));
     else if (reg == kAhbLinkIrq || (reg >= kLink && reg < kLink + 0x1000))
       CHECK(ready(DpResource::LinkClocks));
-    else if (reg == kPipe)
-      CHECK(ready(DpResource::UsbGlue) && !usb3Running);
     else
-      CHECK(reg >= kQmp && reg < kQmp + 0x4000 && ready(DpResource::QmpClocks) && ready(DpResource::QmpDomain));
+      CHECK(reg >= kQmp + 0x3000 && reg < kQmp + 0x4000 && claimed && phyClocked);   // the display's half, and only while lent
   }
 
   uint32_t read(uint64_t reg)
@@ -363,17 +332,6 @@ struct Fake {
       CHECK(pllAt && us >= pllAt);
       phyAt = us + 500;
     }
-    if (reg == kQmp + 0) {
-      CHECK(regs[kQmp + 0x1c] & 1);
-      if ((value & 3) == 2) CHECK((regs[kPipe] & 0x109) == 9);
-      if ((value & 3) == 3) CHECK(usb3Running);
-    }
-    if (reg == kPipe) {
-      CHECK((value & ~0x109) == (regs[kPipe] & ~0x109));
-      if (!pipeWrites.empty()) CHECK(us - pipeAt >= 100 || (value & 0x100));
-      pipeAt = us;
-      pipeWrites.push_back(value & 0x109);
-    }
     if (reg == kState && value) {
       CHECK(regs[kMain] & 1);
       states.push_back(value);
@@ -381,7 +339,6 @@ struct Fake {
     }
     if (reg == kTrans && (value & kGo)) {
       CHECK(regs[kTrans] == 0 && irqClearStep == 3 && (regs[kAux + 0x30] & 1));
-      CHECK((dioEnable & 0x60) && us - sbuOnAt >= 15);
       irqClearStep = 0;
       complete(value);
     }
@@ -551,13 +508,12 @@ PortEvent event(unsigned pin, bool reversed, bool hpd = true)
 
 void checkUsbRestored(const Fake &f, const DpComboPhy &combo)
 {
-  CHECK(!f.claimed && f.usb3Running && combo.mode() == DpComboMode::UsbOnly);
+  CHECK(!f.claimed && combo.mode() == DpComboMode::UsbOnly);
   CHECK(f.claimCount == f.unclaimCount);
   CHECK(f.gets.size() == f.puts.size());
   CHECK(f.regs.at(kPhy + 0x18) == 0x02 && f.regs.at(kAux + 0x30) == 0x40);
   CHECK(f.regs.at(kAhbIrq) == 0x1000005 && f.regs.at(kAhbLinkIrq) == 5);
   CHECK(f.regs.at(kAux + 0x3c) == 0x31 && f.regs.at(kAux + 0x40) == 0xa5);
-  CHECK(f.dioEnable == f.originalDioEnable && f.dioSelect == f.originalDioSelect);
 }
 
 void testRoutes()
@@ -566,11 +522,6 @@ void testRoutes()
     for (bool reversed : {false, true}) {
       Fake f;
       const bool four = pin == 3 || pin == 5;
-      if (!four) {
-        f.inherited[unsigned(DpResource::QmpDomain)] = 1;
-        f.inherited[unsigned(DpResource::QmpClocks)] = 1;
-        f.inherited[unsigned(DpResource::UsbGlue)] = 1;
-      }
       f.requireAdjust = true;
       if (pin == 5) f.dpcd[3] = 0x80; // TPS4.
       if (pin == 6) f.dpcd[2] &= ~0x40; // TPS2.
@@ -580,15 +531,8 @@ void testRoutes()
       f.reenter = event(pin, reversed);
       CHECK(engine.hpd(f.reenter));
       CHECK(combo.mode() == (four ? DpComboMode::Dp4LaneOnly : DpComboMode::Usb3PlusDp2Lane));
-      CHECK(f.regs[kQmp] == (four ? 0x102 : 0x103));
-      CHECK(f.regs[kQmp + 0x10] == (reversed ? 7u : 6u));
-      CHECK(f.regs[kQmp + 0x1c] == (four ? 0x3c : 0x30));
+      CHECK(f.regs[kQmp] == (four ? 2u : 3u) && f.regs[kQmp + 0x10] == (reversed ? 3u : 2u));
       CHECK(f.regs[kPhy + 0x1c] == (reversed ? 0x4cu : 0x5cu));
-      CHECK(f.dioEnable == (four ? 0xe0 : 0xf8));
-      CHECK(f.dioSelect == ((four ? 0 : 0x18) | (reversed ? 0x60 : 0)));
-      CHECK(f.dioStores.front() == (std::pair<uint8_t, uint8_t>{4, 0x98}));
-      CHECK(f.regs[kPipe] == (four ? 0x4029u : 0x4020u));
-      CHECK(f.usb3Running == !four);
       const size_t stores = f.stores.size();
       CHECK(engine.hpd(f.reenter) && !second.hpd(f.reenter) && f.stores.size() == stores);
 
@@ -608,13 +552,8 @@ void testRoutes()
       }
 
       CHECK(engine.sendVideo() && f.regs[kState] == 0x80);
-      if (four) f.regs[kPipe] |= 0x8000; // Shared unrelated bit changes while the lease is held.
       CHECK(engine.hpd(event(pin, reversed, false)));
       CHECK(f.states.back() == 0x100 && f.regs[kState] == 0 && !(f.regs[kMain] & 1));
-      CHECK(f.regs[kPipe] == (four ? 0xc020u : 0x4020u));
-      CHECK(f.pipeWrites == (four ? std::vector<uint32_t>{0x100, 0x109, 9, 0x109, 0x100, 0} : std::vector<uint32_t>{}));
-      CHECK(f.dioStores[3] == (std::pair<uint8_t, uint8_t>{4, four ? 0x80u : 0x98u}));
-      CHECK(f.inherited[unsigned(DpResource::QmpClocks)] == unsigned(!four));
       checkUsbRestored(f, combo);
       const size_t after = f.stores.size();
       CHECK(engine.hpd(event(pin, reversed, false)) && f.stores.size() == after);
@@ -732,8 +671,7 @@ void testFallback()
 
 void testRollback()
 {
-  for (DpResource resource : {DpResource::QmpDomain, DpResource::QmpClocks, DpResource::UsbGlue,
-                              DpResource::DioBus, DpResource::AuxClocks, DpResource::LinkClocks}) {
+  for (DpResource resource : {DpResource::AuxClocks, DpResource::LinkClocks}) {
     for (bool noVote : {false, true}) {
       Fake f;
       (noVote ? f.failAcquire : f.failReady) = resource;
@@ -759,59 +697,28 @@ void testRollback()
     CHECK(engine.train().status == DpTrainStatus::PhyError);
     checkUsbRestored(f, combo);
   }
-  for (unsigned failAt : {1u, 2u, 3u}) {
-    Fake f;
-    f.failDioAt = failAt;
-    DpComboPhy combo(f.ops());
-    DpAuxEngine engine(2, combo);
-    CHECK(!engine.hpd(event(3, false)));
-    checkUsbRestored(f, combo);
-  }
   {
     Fake f;
-    f.failDioRead = true;
-    DpComboPhy combo(f.ops());
-    DpAuxEngine engine(2, combo);
-    CHECK(!engine.hpd(event(3, false)) && f.dioStores.empty());
-    checkUsbRestored(f, combo);
-  }
-  {
-    Fake f;
-    f.regs[kPipe] |= 9; // USB owner was using UTMI beforehand.
-    f.originalPipe = 9;
-    f.dioEnable = f.originalDioEnable = 0x80; // Data switch was parked by its owner.
-    f.dioSelect = f.originalDioSelect = 0x00;
     DpComboPhy combo(f.ops());
     DpAuxEngine engine(2, combo), next(2, combo);
     CHECK(engine.hpd(event(3, false)));
-    f.failDio = true;
+    f.failRelease = true;
     CHECK(!engine.close() && f.claimed && f.regs[kPhy + 0x18] == 2);
     CHECK(!next.hpd(event(4, true)));
-    f.failDio = false;
-    CHECK(engine.close() && f.pipeWrites.empty());
+    f.failRelease = false;
+    CHECK(engine.close());
     CHECK(next.hpd(event(4, true)) && next.hpd(event(3, true)) && next.close());
     checkUsbRestored(f, combo);
   }
   {
+    // The PHY's clocks went away under the link: nothing is written to it, and it is given back once they run again.
     Fake f;
     DpComboPhy combo(f.ops());
     DpAuxEngine engine(2, combo);
     CHECK(engine.hpd(event(3, false)));
-    f.glueDropsAt = f.us;
-    CHECK(!engine.close() && f.claimed && !f.usb3Running && f.regs[kPipe] == 0x4029);
-    f.glueDropsAt = UINT64_MAX;
-    CHECK(engine.close());
-    checkUsbRestored(f, combo);
-  }
-  {
-    Fake f;
-    // The PIPE switch starts after the five 500 us acquisitions.
-    f.glueDropsAt = 2550;
-    DpComboPhy combo(f.ops());
-    DpAuxEngine engine(2, combo);
-    CHECK(!engine.hpd(event(3, false)) && f.claimed && f.regs[kPipe] == 0x4120);
-    CHECK(f.dioStores.empty() && f.regs[kQmp] == 0x101);
-    f.glueDropsAt = UINT64_MAX;
+    f.phyClocked = false;
+    CHECK(!engine.close() && f.claimed && engine.restorePending());
+    f.phyClocked = true;
     CHECK(engine.close());
     checkUsbRestored(f, combo);
   }
@@ -834,7 +741,7 @@ void testDefaultOff()
     CHECK(engine.auxWrite(0, &value, 1) == DpAuxStatus::IoError);
     CHECK(engine.train().status == DpTrainStatus::AuxError && !engine.sendVideo() && !engine.pushIdle());
     CHECK(engine.close());
-    CHECK(f.stores.empty() && f.dioStores.empty() && f.gets.empty() && !f.reads && !f.claimCount);
+    CHECK(f.stores.empty() && f.gets.empty() && !f.reads && !f.claimCount);
     CHECK(f.claimAttempts == (level <= 1 ? 0u : 2u));
   }
 }
@@ -867,33 +774,6 @@ void prepareEdid(Fake &f, unsigned blocks)
     std::copy(std::begin(cta), std::end(cta), start);
     sealEdid(start);
   }
-}
-
-void testPanRoute()
-{
-  static Fake *active;
-  static unsigned completions;
-  for (bool fail : {true, false}) {
-    Fake f;
-    active = &f;
-    prepareEdid(f, 1);
-    f.failDioAt = fail ? 1 : 0;
-    auto plug = event(3, true);
-    plug.panSequence = 91;
-    plug.routeDone = [](uint32_t sequence, int routed) {
-      CHECK(sequence == 91 && active->dioAttempts && active->requests.empty());
-      CHECK(bool(routed) == !active->failDioAt);
-      ++completions;
-    };
-    DpComboPhy combo(f.ops());
-    DpAuxEngine engine(2, combo);
-    DpTrainingHpd hpd;
-    DpDiscovery result;
-    const auto status = engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result);
-    CHECK((status == DpDiscoveryStatus::RouteError) == fail);
-    CHECK(engine.close());
-  }
-  CHECK(completions == 2);
 }
 
 void testTrainingDiscovery()
@@ -1222,7 +1102,7 @@ void testTrainingMailbox()
   for (unsigned i = 0; i < 32; ++i) events.submit(other);
   CHECK(!stale.current());
   CHECK(run() == DpDiscoveryStatus::Trained && result.training.link.lanes == 2);
-  CHECK(f.claimCount == 2 && f.unclaimCount == 1 && f.regs[kPhy + 0x1c] == 0x4c && f.dioSelect == 0x78);
+  CHECK(f.claimCount == 2 && f.unclaimCount == 1 && f.regs[kPhy + 0x1c] == 0x4c);
   CHECK(std::count(f.states.begin(), f.states.end(), 0x100) == 1); // Park before changing the route.
   CHECK(engine.trainingEvent(1, four, stale, result) == DpDiscoveryStatus::Ignored && f.unclaimCount == 1);
 
@@ -1248,10 +1128,10 @@ void testTrainingMailbox()
   auto unplug = event(4, true, false);
   unplug.irq = true;
   events.submit(unplug);
-  f.failDio = true;
+  f.failRelease = true;
   CHECK(run() == DpDiscoveryStatus::RouteError && !work.irq);
   CHECK(result.restorePending && engine.restorePending() && !engine.sendVideo() && f.claimed);
-  f.failDio = false;
+  f.failRelease = false;
   CHECK(engine.close() && !engine.restorePending());
   checkUsbRestored(f, combo);
 }
@@ -1309,18 +1189,15 @@ void testDockPrefix()
 
 void testDockCancellation()
 {
-  for (unsigned cause : {0u, 1u, 2u, 3u}) {
+  for (unsigned cause : {1u, 2u, 3u}) {
     Fake f;
     prepareEdid(f, 2);
     DpComboPhy combo(f.ops());
     DpAuxEngine engine(2, combo);
     DpTrainingHpd hpd;
     DpDiscovery result;
-    SleepGate sleep;
-    CHECK(sleep.beginWork());
     auto plug = event(3, true);
-    DpTrainingTicket ticket{hpd, hpd.observe(plug)};
-    ticket.armSleep(sleep);
+    const DpTrainingTicket ticket{hpd, hpd.observe(plug), piano_port_stale};
     CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
     CHECK(engine.sendVideo());
     plug.irq = true;
@@ -1340,15 +1217,12 @@ void testDockCancellation()
       }
     } else {
       const auto requests = f.requests.size();
-      if (!cause) CHECK(sleep.suspend());
-      else hpd.observe(event(3, cause == 1, cause == 2));
-      uint32_t generation;
-      CHECK(!engine.irqRetryPending() && engine.routeLost(generation));
+      hpd.observe(event(3, cause == 1, cause == 2));
+      CHECK(!engine.irqRetryPending());
       CHECK(engine.trainingEvent(1, plug, ticket, result, 101) == DpDiscoveryStatus::Ignored);
       CHECK(f.requests.size() == requests);
     }
     CHECK(engine.close() && !engine.irqRetryPending());
-    sleep.releaseWork();
     checkUsbRestored(f, combo);
   }
 }
@@ -1402,86 +1276,58 @@ void testTrainingGate()
     DpDiscovery result;
     CHECK(engine.trainingEvent(args.second, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::Ignored);
     CHECK(engine.trainingEvent(args.second, unplug, {hpd, hpd.observe(unplug)}, result) == DpDiscoveryStatus::Ignored);
-    CHECK(!f.claimAttempts && f.stores.empty() && !f.reads && f.dioStores.empty() && f.gets.empty());
+    CHECK(!f.claimAttempts && f.stores.empty() && !f.reads && f.gets.empty());
   }
 }
 
-struct LiveConnector {
-  static constexpr uint64_t now = 1000;
-  UsbcDpObservation owner;
+// The port as its owner has it: the firmware's notification, PianoUsbHost's pins and switch order, then the display's pass.
+struct Port {
+  pianousbhost::PortPins pins;
   DpConnector connector;
-  uint32_t seq = 0, generation = 1;
-  uint64_t request = 0, committed = 0;
-  int gpio = 1;
 
-  void publish(bool attached = true, bool valid = true, uint8_t partner = 2, bool newRequest = true)
+  void notify(const uint8_t *frame)
   {
-    if (newRequest) ++request;
-    if (valid) committed = request;
-    PianoUsbcObservation s{};
-    s.version = PIANO_USBC_OBSERVATION_VERSION;
-    s.owned = s.ready = 1;
-    s.valid = valid;
-    s.updated_ms = now;
-    s.expires_ms = now + 100;
-    s.generation = generation;
-    s.seq = ++seq;
-    s.ucsi_version = 0x110;
-    s.connector = 1;
-    s.status_bytes = 9;
-    s.status[2] = attached ? 8 : 0;
-    s.status[3] = partner << 5;
-    owner.publish(s, request, committed);
+    pianousbhost::PortNotification n;
+    CHECK(pianousbhost::decodePort(frame, 32, n));
+    if (pins.take(n)) portStale = true;
   }
-  void startStatus()
+  void notify(unsigned pin, bool flip, bool hpd = true, bool irq = false)
   {
-    ++request;
-    owner.publish(owner.get().ucsi, request, committed);
+    uint8_t frame[32] = {0x0c, 0x80, 0, 0, 2, 0, 0, 0, 0x16, 0, 1, 0xff};
+    frame[13] = flip;
+    frame[14] = pin == 3 || pin == 5 ? 2 : 3;
+    frame[20] = uint8_t(pin | (hpd ? 0x40 : 0) | (irq ? 0x80 : 0));
+    notify(frame);
   }
-  void pan(const PortEvent &e) { connector.ingest(e, owner.get(), now); }
-  void poll() { connector.poll(owner.get(), now, gpio); }
+  bool pass(PortEvent &work, DpTrainingTicket &ticket, bool awake = true)
+  {
+    portStale = false;
+    connector.pass(pins.display(awake));
+    return connector.take(work, ticket);
+  }
 };
+Port *livePort;
 
-LiveConnector *witness;
-bool currentWitness(uint64_t epoch, uint8_t orientation)
+void testPortPasses()
 {
-  return epoch == witness->owner.get().epoch &&
-         dpWitness(witness->owner.get(), LiveConnector::now, witness->gpio, orientation);
-}
-
-void testLiveConnector()
-{
-  const auto plug = event(3, true), unplug = event(3, true, false);
-  const auto take = [](LiveConnector &c, PortEvent &e, DpTrainingTicket &ticket) {
-    c.poll();
-    return c.connector.take(e, ticket, currentWitness);
-  };
   for (bool duringPll : {false, true}) {
-    for (bool panEdge : {false, true}) {
-      LiveConnector c;
-      witness = &c;
-      c.publish(false);
-      c.pan(plug);
-      PortEvent work;
-      DpTrainingTicket old;
-      CHECK(!take(c, work, old)); // A cached connected sample cannot witness a new route.
-      c.publish();
-      CHECK(take(c, work, old) && old.current() && activeDpRoute(work) == activeDpRoute(plug));
-
+    for (bool gone : {false, true}) {
+      Port port;
+      livePort = &port;
       Fake f;
       prepareEdid(f, 1);
       f.requireAdjust = true;
-      f.unplug = panEdge ? unplug : PortEvent{};
+      PortEvent work;
+      DpTrainingTicket ticket;
+      CHECK(port.pass(work, ticket) && !activeDpRoute(work));
+      port.notify(3, true);
+      CHECK(port.pass(work, ticket) && ticket.current() && activeDpRoute(work) == activeDpRoute(event(3, true)));
+      // A change in the middle of the training ends it at once: another pass is coming.
+      static bool unplugged;
+      unplugged = gone;
       f.replug = [](Fake &fixture) {
-        auto &c = *witness;
-        if (fixture.unplug.valid) c.pan(fixture.unplug);
-        else {
-          ++c.generation;
-          c.publish(false);
-          c.publish(true); // Both UCSI edges can land before DP is scheduled.
-        }
-        c.pan(event(3, true));
-        c.publish(true);
+        livePort->notify(3, true, false);
+        if (!unplugged) livePort->notify(3, true);
         fixture.requestsAtDrop = fixture.requests.size();
       };
       if (duringPll) f.dropDuringPllWait = true;
@@ -1489,170 +1335,70 @@ void testLiveConnector()
       DpComboPhy combo(f.ops());
       DpAuxEngine engine(2, combo);
       DpDiscovery result;
+      const auto old = ticket;
       CHECK(engine.trainingEvent(1, work, old, result) == DpDiscoveryStatus::HpdLost);
       CHECK(!old.current() && f.requestsAtDrop == f.requests.size() && !engine.sendVideo());
       checkUsbRestored(f, combo);
-
-      DpTrainingTicket fresh;
-      CHECK(take(c, work, fresh) && fresh.current() && fresh.generation != old.generation);
-      CHECK(engine.trainingEvent(1, work, fresh, result) == DpDiscoveryStatus::Trained);
-      c.publish(false); // A committed detach revokes even without PAN or a UCSI generation change.
-      c.publish(true);
-      CHECK(!fresh.current() && !engine.sendVideo());
-      uint8_t resultByte = 0x55;
-      const auto requests = f.requests.size();
-      CHECK(engine.auxRead(0, &resultByte, 1) == DpAuxStatus::HpdLost &&
-            requests == f.requests.size() && resultByte == 0x55);
-      CHECK(take(c, work, fresh) && !activeDpRoute(work));
-      CHECK(engine.trainingEvent(1, work, fresh, result) == DpDiscoveryStatus::Disconnected);
-      CHECK(!take(c, work, fresh)); // An old PAN cannot latch onto the new connected sample.
+      CHECK(port.pass(work, ticket) && !old.current());
+      if (gone) {
+        CHECK(!activeDpRoute(work) && engine.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Ignored);
+        continue;
+      }
+      // Unplugged and plugged between two passes: another display on the same pins.
+      CHECK(ticket.generation != old.generation && engine.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Trained);
+      CHECK(engine.sendVideo());
+      // The same port again: nothing to do. An interrupt: one look at the sink.
+      const auto stream = ticket.route();
+      CHECK(port.pass(work, ticket) && ticket.generation == stream.generation);
+      auto requests = f.requests.size();
+      CHECK(engine.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Ignored && f.requests.size() == requests);
+      port.notify(3, true, true, true);
+      CHECK(!portStale && port.pass(work, ticket) && work.irq);
+      CHECK(engine.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Ignored && f.requests.size() > requests);
+      // A change that is not the display's leaves the stream alone until the next pass decides; a pass's own ticket is over.
+      portStale = true;
+      CHECK(stream.current() && !ticket.current() && engine.trained());
+      uint8_t byte = 0x55;
+      CHECK(engine.auxRead(0, &byte, 1) == DpAuxStatus::Ack);
+      // The system sleeps: the link goes down in that pass, and comes back in the first one after it, on the same plug.
+      CHECK(port.pass(work, ticket, false) && !activeDpRoute(work) && !stream.current());
+      CHECK(engine.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Disconnected);
+      checkUsbRestored(f, combo);
+      CHECK(port.pass(work, ticket) && engine.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Trained);
+      requests = f.requests.size();
+      port.notify(4, true);   // the dock moved it to two lanes
+      CHECK(port.pass(work, ticket) && work.pin == 4 && ticket.generation != stream.generation);
+      CHECK(!engine.sendVideo() && engine.auxRead(0, &byte, 1) == DpAuxStatus::HpdLost && f.requests.size() == requests);
+      CHECK(engine.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Trained && result.training.link.lanes == 2);
+      CHECK(engine.close());
       checkUsbRestored(f, combo);
     }
   }
-
-  LiveConnector c;
-  witness = &c;
-  c.publish();
-  c.pan(plug);
-  c.publish();
-  c.gpio = 0;
-  PortEvent work;
-  DpTrainingTicket ticket;
-  CHECK(!take(c, work, ticket)); // GPIO must agree with the firmware orientation.
-  c.gpio = 1;
-  CHECK(!take(c, work, ticket));
-  c.pan(plug);
-  c.publish();
-  CHECK(take(c, work, ticket) && ticket.current());
-  auto s = c.owner.get();
-  s.ucsi.ucsi_version = 0x200;
-  s.ucsi.status_bytes = 11;
-  CHECK(!dpWitness(s, LiveConnector::now, 1, 1)); // UCSI 2.x also reports orientation.
-  s.ucsi.status[10] = 0x40;
-  CHECK(dpWitness(s, LiveConnector::now, 1, 1));
-  CHECK(!dpWitness(s, s.ucsi.expires_ms + 1, 1, 1));
-
-  c.publish(true, true, 1); // Data role changed, even with the same owner generation.
-  CHECK(!ticket.current() && take(c, work, ticket) && !activeDpRoute(work));
-  c.pan(plug);
-  c.publish(true, true, 1);
-  CHECK(take(c, work, ticket) && ticket.current());
-  c.owner.revoke(); // Transport loss.
-  CHECK(!ticket.current() && take(c, work, ticket) && !activeDpRoute(work));
-
-  c.publish();
-  c.pan(plug);
-  c.connector.poll(c.owner.get(), LiveConnector::now + DpConnector::kPendingPanMs + 1, c.gpio);
-  CHECK(!c.connector.needsSample());
-
-  LiveConnector pending;
-  witness = &pending;
-  pending.publish(false);
-  pending.startStatus();
-  pending.pan(plug);
-  pending.publish(true, true, 2, false);
-  CHECK(!take(pending, work, ticket));
-  ++pending.generation;
-  pending.publish(true, false, 2, false);
-  CHECK(!take(pending, work, ticket));
-  pending.publish();
-  CHECK(!take(pending, work, ticket)); // the transport changed after the old status; its PAN was retired
-  pending.pan(plug);
-  pending.publish();
-  CHECK(take(pending, work, ticket) && ticket.current());
-
-  uint8_t pan[32]{0x0c, 0x80, 0, 0, 1, 0, 0, 0, 0x16, 0, 1, 0xff};
-  pan[13] = 1;
-  pan[14] = 2;
-  pan[20] = 0x43;
-  CHECK(activeDpRoute(decodeLivePortEvent(pan, sizeof pan)) == activeDpRoute(plug));
-  // The real dock frames (2026-12-13) carry pmic_glink type 2 (PMIC_GLINK_NOTIFY): testDockCapture below.
-  CHECK(decodeLivePortEvent(pianodock20261213::kPanAttach, 32).valid);
-  pan[4] = 3;
-  CHECK(!decodeLivePortEvent(pan, sizeof pan).valid);
-  pan[4] = 1;
-  UsbcDpPanGate gate;
-  bool changed = false;
-  const auto first = gate.receive(pan, sizeof pan, changed);
-  CHECK(changed && gate.pending());
-  pan[20] = 0x03;
-  const auto low = gate.receive(pan, sizeof pan, changed);
-  CHECK(changed && low != first);
-  pan[20] = 0x43;
-  const auto newest = gate.receive(pan, sizeof pan, changed);
-  CHECK(changed && newest != low && gate.pending());
-  gate.delivered(first);
-  gate.delivered(low);
-  CHECK(gate.pending());
-  pan[20] |= 0x80;
-  CHECK(gate.receive(pan, sizeof pan, changed) == newest && !changed);
-  gate.delivered(newest);
-  CHECK(!gate.pending());
-  CHECK(gate.receive(pan, 21, changed) == newest && !changed);
-  CHECK(decodeLivePortEvent(pan, 31).valid && !decodeLivePortEvent(pan, 20).valid);
-  pan[4] = 0xff;
-  CHECK(!decodeLivePortEvent(pan, sizeof pan).valid);
-  pan[4] = 1;
-  pan[14] = 3;
-  CHECK(!activeDpRoute(decodeLivePortEvent(pan, sizeof pan)));
+  portStale = false;
 }
 
-// The real dock session of 2026-12-13 (include/tests/PianoUsbcDockCapture.h) through PianoPower's PAN gate and the DP connector:
-// pin D beside USB 3, plug normal (gpio61 low), partner "powered cable + UFP".
+// The real dock session of 2026-12-13 (include/tests/PianoUsbcDockCapture.h) through the port owner's decoder and pins: pin D beside
+// USB 3, plug normal.
 void testDockCapture()
 {
   using namespace pianodock20261213;
-  LiveConnector c;
-  witness = &c;
-  c.gpio = 0;
-  c.publish(true, true, 4);
-  UsbcDpPanGate gate;
-  bool changed = true;
+  Port port;
   PortEvent work;
   DpTrainingTicket ticket;
-  const auto step = [&](const uint8_t *frame) {
-    const auto sequence = gate.receive(frame, 32, changed);
-    if (changed) c.owner.revoke();          // PianoPower::channelReceive
-    c.pan(decodeLivePortEvent(frame, 32));  // PianoDp::portEvent
-    gate.delivered(sequence);
-    c.publish(true, true, 4);               // the status read that follows every PAN
-    c.poll();
-  };
-  // PAN #1: alt mode entered, HPD low: decoded, no route yet.
-  const PortEvent attach = decodeLivePortEvent(kPanAttach, sizeof kPanAttach);
-  CHECK(attach.valid && attach.dp && attach.svid == 0xff01 && attach.vid == 0x2109 && attach.mux == kMuxUsb3Dp &&
-        attach.orientation == 0 && attach.pin == 4 && !attach.hpd && !attach.irq && !activeDpRoute(attach));
-  step(kPanAttach);
-  CHECK(!changed && !gate.pending() && !c.connector.take(work, ticket, currentWitness));
-  // The plan PianoDp logged for it: "DIO4485 enable 0xf8 select 0x18, QMP USB3 + DP (2 lanes), DP 2 lanes".
-  PortState port;
-  portStep(port, attach);
-  const PlugPlan plan = plugPlan(port);
+  // Alt mode entered, HPD low: two lanes are the display's, nobody is on them.
+  port.notify(kPanAttach);
+  CHECK(port.pins.display(true).lanes == 2 && port.pass(work, ticket) && !activeDpRoute(work));
+  // The plan PianoDp logs for it.
+  PortState state;
+  portStep(state, decodePortEvent(kPanAttach, sizeof kPanAttach));
+  const PlugPlan plan = plugPlan(state);
   CHECK(plan.drive && plan.dioEnable == 0xf8 && plan.dioSelect == 0x18 && plan.qmpMode == 3 && plan.lanes == 2 && plan.usb3);
-  // PAN #2: HPD high: a route edge at the gate (the witness is fenced until the next status), then one admitted training event
-  // whose ticket shares the USB 3 route.
-  const PortEvent high = decodeLivePortEvent(kPanHpdHigh, sizeof kPanHpdHigh);
-  CHECK(high.valid && high.hpd && high.pin == 4 && activeDpRoute(high) == ((4u << 1) | 0u) && pinInfo(high.pin).usb3 &&
-        pinInfo(high.pin).lanes == 2);
-  step(kPanHpdHigh);
-  CHECK(changed && !gate.pending());
-  CHECK(c.connector.take(work, ticket, currentWitness) && ticket.current() && activeDpRoute(work) == activeDpRoute(high));
-  // The wrong plug side would not pass: gpio61 must agree with the PAN's orientation.
-  CHECK(dpWitness(c.owner.get(), LiveConnector::now, 0, work.orientation) &&
-        !dpWitness(c.owner.get(), LiveConnector::now, 1, work.orientation));
-  // PAN #3: detach (mux 0): a route edge again; the admitted route is retired with a closing event.
-  const PortEvent gone = decodeLivePortEvent(kPanDetach, sizeof kPanDetach);
-  CHECK(gone.valid && gone.mux == kMuxNone && !gone.hpd && !activeDpRoute(gone));
-  step(kPanDetach);
-  CHECK(changed && !ticket.current());
-  CHECK(c.connector.take(work, ticket, currentWitness) && !activeDpRoute(work) && !c.connector.needsSample());
-  // A header type that is neither 1 nor 2 moves nothing.
-  uint8_t other[32];
-  std::copy(kPanHpdHigh, kPanHpdHigh + 32, other);
-  other[4] = 3;
-  UsbcDpPanGate fresh;
-  fresh.receive(other, 32, changed);
-  CHECK(!changed && !decodeLivePortEvent(other, 32).valid);
+  const PortEvent high = decodePortEvent(kPanHpdHigh, sizeof kPanHpdHigh);
+  CHECK(high.pin == 4 && high.orientation == 0 && activeDpRoute(high));
+  port.notify(kPanHpdHigh);
+  CHECK(portStale && port.pass(work, ticket) && ticket.current() && activeDpRoute(work) == activeDpRoute(high));
+  port.notify(kPanDetach);
+  CHECK(!ticket.current() && port.pass(work, ticket) && !activeDpRoute(work));
 }
 
 struct StreamFixture {
@@ -1802,8 +1548,10 @@ struct StreamFixture {
         f.regs[0x16000 + kCtlSwReset] = 0;
         if (f.detachOnLatch) {
           f.detachOnLatch = false;
-          witness->pan(event(3, true, false));
-          witness->publish(false);
+          PortEvent work;
+          DpTrainingTicket ticket;
+          livePort->notify(3, true, false);
+          livePort->pass(work, ticket);
         }
       },
       [](void *p, uint64_t generation, const Plan &plan) {
@@ -1944,9 +1692,8 @@ void testStreamLifecycle()
   for (const auto profile : {Stream::pattern, Stream::desktop}) {
     for (bool flip : {false, true}) {
       const bool wide = profile == Stream::desktop && flip;
-      LiveConnector connector;
-      connector.gpio = flip;
-      witness = &connector;
+      Port port;
+      livePort = &port;
       Fake link;
       prepareEdid(link, 1);
       if (wide) {
@@ -1978,11 +1725,8 @@ void testStreamLifecycle()
         PortEvent work;
         DpTrainingTicket ticket;
         DpDiscovery result;
-        connector.publish();
-        connector.pan(event(3, flip));
-        connector.publish();
-        connector.poll();
-        CHECK(connector.connector.take(work, ticket, currentWitness));
+        port.notify(3, flip);
+        CHECK(port.pass(work, ticket));
         CHECK(aux.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Trained);
         const auto modes = buildDpExternalModes(result.edid, result.training.link, DpPixelFormat::Rgb8);
         CHECK(modes.count == 1);
@@ -1999,7 +1743,7 @@ void testStreamLifecycle()
               sink.week == 19 && sink.year == 2022 && sink.widthMm == 600 && sink.heightMm == 340);
         CHECK(std::string_view(sink.name.text) == "DP Sink");
         CHECK(!f.scanout.head().generation);
-        f.session.begin(ticket);
+        f.session.begin(ticket.route());
         const auto generation = f.session.generation();
         CHECK(generation > previous);
         CHECK(f.scanout.connect(generation, {sink, mode, result.training.link}, f.backend()) == Result::ok);
@@ -2023,8 +1767,8 @@ void testStreamLifecycle()
           f.detachOnLatch = true;
           CHECK(f.scanout.present(generation, 1) == Result::held);
         } else {
-          connector.pan(event(3, flip, false));
-          connector.publish(false);
+          port.notify(3, flip, false);
+          port.pass(work, ticket);
         }
         CHECK(!f.scanout.head().generation);
         if (profile == Stream::desktop) CHECK(f.display.observe(f.scanout.head()).unplug);
@@ -2119,24 +1863,18 @@ void chargerSwaps()
   CHECK(charge.bus == 5000 && charge.raises == raises && !charge.link.st.volt_want_prop);
 }
 
+// The port's two users on one connector: the real PHY arbitration, the display's engine and scanout, and the charger beside them.
 struct PortBench {
-  inline static PortBench *live;
-  PianoUsbComboLease lease;
-  pianousbhost::QmpLoanLease usb;
-  pianousbhost::test::QmpModel usbPhy;
-  pianousbhost::test::Hal usbMmio{usbPhy};
-  pianousbhost::QmpUpResult usbSession;
-  pianousbhost::ControllerLoan loan;
-  SleepGate sleep;
-  DpConnector connector;
-  UsbcDpObservation published;
+  boardmodel::Board usbBoard;
+  boardmodel::Hal usbHal{usbBoard};
+  pianousbhost::ComboPhy<boardmodel::Hal> phy{usbHal};
+  Port port;
   Fake wire;
   DpComboPhy combo{wire.ops()};
   DpAuxEngine aux{2, combo};
   StreamFixture display;
   Bench charging;
   const bool flip;
-  uint64_t requested = 0;
   DpDiscovery discovery;
   DpTrainingTicket ticket;
   DpExternalTiming timing{};
@@ -2145,7 +1883,7 @@ struct PortBench {
       : display(aux, reversed), charging(pianopower::test::fixedOnly(), stockBuck()), flip(reversed)
   {
     using namespace pianodpu;
-    wire.boardLease = &lease;
+    wire.owner = &phy;
     prepareEdid(wire, 2);
     // A CTA-only monitor with a vendor-specific/empty manufacturer word.
     // 97 = UHD60, 95 = UHD30, 16 = FHD60.
@@ -2158,55 +1896,26 @@ struct PortBench {
     for (unsigned i : {1u, 2u}) display.regs[kIntfBase + kIntfStride * i + kIntfVsyncPeriod] = panelHz == 120 ? 11760000 : 9800000;
   }
 
-  PianoUsbcObservation sample()
+  PianoUsbcObservation sample() { return piano_usbc_observe(&charging.contract, true, true, charging.now); }
+
+  // The port owner's: USB 3 on the lanes the plug leaves it.
+  bool usb3(bool on)
   {
-    auto sample = piano_usbc_observe(&charging.contract, true, true, charging.now);
-    sample.host_flags |= PIANO_USBC_HOST_BOARD_ACKED | PIANO_USBC_HOST_OWN_BUS_GUARD;
-    return sample;
+    if (on) return phy.on(pianousbhost::kPhyUsb3, false, flip) && usbBoard.usb3Up();
+    phy.off(pianousbhost::kPhyUsb3);
+    return !usbBoard.usb3Up();
   }
 
-  void publishStatus()
+  DpDiscoveryStatus pass(bool awake = true)
   {
-    charging.observe();
-    ++requested;
-    published.publish(sample(), requested, requested);
-    connector.poll(published.get(), charging.now, flip);
+    PortEvent event;
+    CHECK(port.pass(event, ticket, awake));
+    return aux.trainingEvent(1, event, ticket, discovery, charging.now);
   }
-
-  void startUsb3()
+  DpDiscoveryStatus pan(unsigned pin, bool hpd = true, bool irq = false)
   {
-    CHECK(usb.claimUsb3(lease, flip));
-    usbSession = pianousbhost::qmpUp(usbMmio, flip);
-    CHECK(usbSession.ok && usbPhy.pipe && usbPhy.started);
-  }
-
-  void finishUsb3()
-  {
-    CHECK(lease.retireUsb3(flip) && pianousbhost::qmpDown(usbMmio, &usbSession).ok);
-    CHECK(!usbPhy.started && !usbPhy.phyGdsc && !usbPhy.aux && !usbPhy.comAux && !usbPhy.ref && !usbPhy.pipe);
-    CHECK(usb.releaseUsb3(lease));
-  }
-
-  static bool current(uint64_t epoch, uint8_t orientation)
-  {
-    return epoch == live->published.get().epoch &&
-           dpWitness(live->published.get(), live->charging.now, live->flip, orientation);
-  }
-
-  DpDiscoveryStatus pan(PortEvent event, bool newPan = true)
-  {
-    live = this;
-    if (newPan) connector.ingest(event, published.get(), charging.now);
-    publishStatus();
-    if (newPan && !connector.take(event, ticket, current)) return DpDiscoveryStatus::Ignored;
-    if (activeDpRoute(event)) {
-      CHECK(sleep.beginWork());
-      ticket.armSleep(sleep);
-      ticket.usb3 = pinInfo(event.pin).usb3 ? &lease : nullptr;
-    }
-    const auto status = aux.trainingEvent(1, event, ticket, discovery, charging.now);
-    if (!aux.active() && !display.session.generation()) sleep.releaseWork();
-    return status;
+    port.notify(pin, flip, hpd, irq);
+    return pass();
   }
 
   pianodpd::Result connectAttempt(uint32_t expectedHz, bool providerReady = true)
@@ -2217,7 +1926,7 @@ struct PortBench {
     CHECK(modes.count && modes.modes[0].pixelHz == expectedHz);
     timing = modes.modes[0];
     if (!providerReady) return Result::busy;
-    display.session.begin(ticket);
+    display.session.begin(ticket.route());
     const auto gen = display.session.generation();
     const auto result = display.scanout.connect(gen, {displaySink(discovery.edid), timing, link}, display.backend());
     if (result == Result::ok) CHECK(display.scanout.head().generation == gen);
@@ -2230,11 +1939,15 @@ struct PortBench {
 
   void connect(uint32_t expectedHz) { CHECK(connectAttempt(expectedHz) == pianodpd::Result::ok); }
 
+  void retired()
+  {
+    CHECK(!aux.active() && !display.scanout.ownsLease() && !display.session.generation());
+    checkUsbRestored(wire, combo);
+  }
   void retire()
   {
-    CHECK(aux.close() && !display.scanout.ownsLease() && !display.session.generation());
-    sleep.releaseWork();
-    checkUsbRestored(wire, combo);
+    CHECK(aux.close());
+    retired();
   }
 };
 
@@ -2242,173 +1955,108 @@ void directDp(unsigned pin, bool flip, unsigned panelHz)
 {
   PortBench port(flip, panelHz);
   const auto panel = port.display.regs;
-  const auto up = event(pin, flip);
-  const auto status = port.pan(up);
-  if (status != DpDiscoveryStatus::Trained)
-    std::fprintf(stderr, "direct pin=%u flip=%u: result=%u attempts=%u link=%u, UCSI %u/%u status=%u len=%u request=%llu epoch=%llu\n",
-                 pin, flip, unsigned(status), port.wire.claimAttempts, port.discovery.training.link.rateKhz,
-                 port.sample().ready, port.sample().valid, unsigned(port.sample().status[2]), unsigned(port.sample().status_bytes),
-                 (unsigned long long)port.requested, (unsigned long long)port.published.get().epoch);
-  CHECK(status == DpDiscoveryStatus::Trained && port.discovery.training.link.lanes == 4);
+  CHECK(port.pan(pin) == DpDiscoveryStatus::Trained && port.discovery.training.link.lanes == 4);
   CHECK(port.discovery.caps.maxRateKhz == kDpHbr3Khz && port.discovery.training.link.rateKhz == kDpHbr2Khz);
+  CHECK(!port.usb3(true));   // the display has all lanes; high speed needs none of them
   port.connect(594000000);
-  auto irq = up;
-  irq.irq = true;
   port.wire.dpcd[0x202] = port.wire.dpcd[0x203] = port.wire.dpcd[0x204] = 0;
   port.wire.trainingStatus.assign(5, {}); // Fail HBR2 clock recovery, then accept HBR at four lanes.
   port.wire.holdIdle = true;
-  CHECK(port.pan(irq) == DpDiscoveryStatus::Ignored && port.display.scanout.ownsLease());
+  CHECK(port.pan(pin, true, true) == DpDiscoveryStatus::Ignored && port.display.scanout.ownsLease());
   port.charging.now += 200;
-  CHECK(port.pan(irq) == DpDiscoveryStatus::Trained && port.discovery.training.link.rateKhz == kDpHbrKhz);
+  CHECK(port.pan(pin, true, true) == DpDiscoveryStatus::Trained && port.discovery.training.link.rateKhz == kDpHbrKhz);
   CHECK(port.discovery.training.attempts == 2 && !port.display.scanout.ownsLease());
   port.connect(297000000);
-  CHECK(port.pan(event(pin, flip, false)) == DpDiscoveryStatus::Disconnected && port.sleep.mayFreeze());
+  CHECK(port.pan(pin, false) == DpDiscoveryStatus::Disconnected);
+  port.retired();
 
   for (auto fault : {Fault::Nack, Fault::NoIrq}) {
     port.wire.statusFaults.assign(4, fault);
-    CHECK(port.pan(up) == DpDiscoveryStatus::TrainError && port.sleep.mayFreeze() && !port.aux.active());
-    CHECK(!port.sleep.suspend() && !port.sleep.takeAck());
-    port.sleep.resume();
-    CHECK(port.pan(event(pin, flip, false)) == DpDiscoveryStatus::Ignored);
+    CHECK(port.pan(pin) == DpDiscoveryStatus::TrainError && !port.aux.active());
+    CHECK(port.pass(false) == DpDiscoveryStatus::Ignored);   // the sleep finds nothing to close
+    CHECK(port.pan(pin, false) == DpDiscoveryStatus::Ignored);
   }
-  CHECK(!port.lease.word() && !port.display.scanout.ownsLease());
+  port.retired();
   for (auto [reg, value] : panel) CHECK(port.display.regs[reg] == value);
 }
 
 void hubSequence(unsigned pin, bool flip, bool unplugMonitorFirst)
 {
-  using namespace pianousbhost;
   PortBench port(flip, 120);
   const auto panel = port.display.regs;
   port.charging.hub = true;
   CHECK(port.charging.untilOn() && port.charging.bus == 9000);
-  PortWitnesses witnesses;
-  witnesses.gpioRead = true;
-  witnesses.gpioHigh = flip;
-  witnesses.panSeen = true;
-  witnesses.pan = {.ok = true, .full = true, .orientation = uint8_t(flip), .mux = pianoucsi::kMuxUsb3Dp};
-  CHECK(observePort(witnesses, port.sample(), port.charging.now));
-  const auto view = portView(witnesses);
-  CHECK(view.vbus == 0 && !hostGate(true, view, false) && hostGate(true, view, true));
-  CHECK(port.loan.begin(port.charging.now, 60000, false));
-  port.startUsb3();
-  const auto up = event(pin, flip);
-  CHECK(port.pan(up) == DpDiscoveryStatus::Ignored && !port.aux.active());
-  CHECK(port.lease.publishUsb3(flip));
-  port.loan.started();
-  CHECK(port.pan(up, false) == DpDiscoveryStatus::Trained && port.discovery.training.link.lanes == 2);
+  CHECK(port.usb3(true));
+  const unsigned resets = port.usbBoard.phyResets;
+  CHECK(port.pan(pin) == DpDiscoveryStatus::Trained && port.discovery.training.link.lanes == 2);
   port.connect(297000000);
-  const size_t ssStores = port.usbPhy.stores.size();
-  CHECK(port.loan.phase == LoanPhase::host && port.charging.bus == 9000);
+  CHECK(port.usbBoard.usb3Up() && port.usbBoard.phyResets == resets && port.charging.bus == 9000);   // the display joined a running link
   CHECK(port.charging.icl == 1600 && port.charging.fcc == 3000);
 
   if (unplugMonitorFirst) {
-    CHECK(port.pan(event(pin, flip, false)) == DpDiscoveryStatus::Disconnected);
-    CHECK(port.pan(up) == DpDiscoveryStatus::Trained);
+    CHECK(port.pan(pin, false) == DpDiscoveryStatus::Disconnected);
+    CHECK(port.pan(pin) == DpDiscoveryStatus::Trained);
     port.connect(297000000);
-    CHECK(port.pan(event(pin, flip, false)) == DpDiscoveryStatus::Disconnected);
-    CHECK(port.loan.phase == LoanPhase::host && (port.lease.word() & PianoUsbComboLease::kUsb3Mask));
+    CHECK(port.pan(pin, false) == DpDiscoveryStatus::Disconnected);
+    CHECK(port.usbBoard.usb3Up() && port.usbBoard.phyResets == resets);
     port.charging.ticks(2);
     CHECK(port.charging.bus == 9000 && port.charging.contract.valid);
   }
-  CHECK(port.sleep.suspend() == !unplugMonitorFirst);
-  CHECK(port.loan.end(port.charging.now, true, true, true, true, false, true, {}, LoanEnd::suspend) == LoanEnd::suspend);
-  CHECK(port.loan.returning());
-  CHECK(port.lease.retireUsb3(flip) == unplugMonitorFirst);
   port.charging.sleeping = true;
   port.charging.ticks(4);
   CHECK(port.charging.bus == 5000 && !port.charging.link.st.hold_awake);
-
-  if (!unplugMonitorFirst) {
-    // Faults outlast the first cancellation request. The worker still owns PM
-    // completion and cannot release the link or USB clocks while VBIF is gated.
-    CHECK(!port.sleep.takeAck(false));
+  if (unplugMonitorFirst) {
+    CHECK(port.pass(false) == DpDiscoveryStatus::Ignored);
+  } else {
+    // The DPU cannot let go while its clocks are gated: the link stays, and with it the PHY, until it can.
     for (bool dropMdss : {false, true}) {
       port.display.mdssOn = !dropMdss;
       port.display.mdpClock = dropMdss;
       port.display.vbifClock = false;
-      CHECK(!port.aux.close() && port.aux.restorePending() && port.display.mapped);
-      CHECK(!port.lease.retireUsb3(flip) && !port.sleep.takeAck(false));
+      if (dropMdss) CHECK(!port.aux.close());
+      else CHECK(port.pass(false) == DpDiscoveryStatus::RouteError);
+      CHECK(port.aux.restorePending() && port.display.mapped && port.wire.claimed);
     }
     port.display.mdssOn = port.display.mdpClock = port.display.vbifClock = true;
-    CHECK(port.display.gated >= 2);
+    CHECK(port.display.gated >= 2 && port.aux.close());
   }
-  if (!unplugMonitorFirst) {
-    setCable(port.charging, false);
-    port.published.revoke();
-  }
-  port.retire();
-  CHECK(port.sleep.takeAck() == !unplugMonitorFirst && !port.sleep.takeAck());
-  CHECK(port.usbPhy.started && port.usbPhy.stores.size() == ssStores);
-  port.finishUsb3();
-  port.loan.parked(true);
-  if (unplugMonitorFirst) {
-    port.usbPhy.glue = port.display.mdssOn = port.display.mdpClock = port.display.vbifClock = false;
-    const auto usbStores = port.usbPhy.stores.size();
-    const auto dpStores = port.wire.stores.size();
-    setCable(port.charging, false);
-    port.published.revoke();
-    CHECK(port.sleep.blockLive() && port.usbPhy.stores.size() == usbStores && port.wire.stores.size() == dpStores);
-    port.usbPhy.glue = port.display.mdssOn = port.display.mdpClock = port.display.vbifClock = true;
-  }
-  port.sleep.resume();
+  port.retired();
+  CHECK(port.usbBoard.usb3Up() && port.usb3(false));
+  setCable(port.charging, false);
   port.charging.sleeping = false;
   ++port.charging.wakes;
   port.charging.tick();
-  port.loan.returned(true, true, true);
-  port.loan.disconnected();
-  CHECK(port.loan.canBegin() && !port.lease.word() && !port.charging.contract.connected && port.sleep.mayFreeze());
-  CHECK(port.pan(event(pin, flip, false)) == DpDiscoveryStatus::Ignored);
+  CHECK(!port.charging.contract.connected && port.pan(pin, false) == DpDiscoveryStatus::Ignored);
   for (auto [reg, value] : panel) CHECK(port.display.regs[reg] == value);
 }
 
+// The dock's supply goes and comes back on the same cable: the power roles change, the pins do not.
 void hubPowerRoleSwap(bool flip)
 {
-  using namespace pianousbhost;
   using namespace pianopower::test;
   PortBench port(flip, 120);
-  const auto up = event(4, flip);
   port.charging.hub = true;
-  CHECK(port.charging.untilOn());
-  port.startUsb3();
-  CHECK(port.lease.publishUsb3(flip));
-  CHECK(port.loan.begin(port.charging.now, 60000, false));
-  port.loan.started();
-  CHECK(port.pan(up) == DpDiscoveryStatus::Trained);
+  CHECK(port.charging.untilOn() && port.usb3(true));
+  CHECK(port.pan(4) == DpDiscoveryStatus::Trained);
   port.connect(297000000);
-  const auto old = port.published.get().epoch;
-
-  // The dock remains attached, but becomes a sink while its external supply
-  // is absent. A stale 9V charge contract must lose authority immediately.
+  const auto scanout = port.display.session.generation();
+  const auto claims = port.wire.claimCount;
   port.charging.port.sourceSeen = false;
   port.charging.port.sinkSeen = port.charging.provider = true;
   port.charging.bus = 5000;
   port.charging.tick();
   CHECK(port.charging.link.plan.own_bus && !port.charging.link.plan.charge && !port.charging.contract.valid);
-  port.publishStatus();
-  CHECK(port.published.get().epoch != old && !port.ticket.current());
-  CHECK(port.loan.end(port.charging.now, true, true, false, true) == LoanEnd::role);
-  CHECK(port.loan.returning() && !port.lease.retireUsb3(flip));
-  port.retire();
-  port.finishUsb3();
-  port.loan.returned(true, true, true);
-  port.loan.retryAdmission();
-  CHECK(port.loan.canBegin());
+  CHECK(port.pass() == DpDiscoveryStatus::Ignored && port.ticket.current());
 
   auto wall = fixedOnly();
   wall.fw[1][2] = wall.fixed9RdoMa = 3000;
   setCable(port.charging, true, wall, true);
-  port.publishStatus();
   CHECK(port.charging.untilOn() && port.charging.bus == 9000);
-  port.startUsb3();
-  CHECK(port.lease.publishUsb3(flip));
-  CHECK(port.loan.begin(port.charging.now, 60000, false));
-  port.loan.started();
-  CHECK(port.pan(up) == DpDiscoveryStatus::Trained);
-  port.connect(297000000);
+  CHECK(port.pass() == DpDiscoveryStatus::Ignored && port.ticket.current());
+  CHECK(port.display.scanout.head().generation == scanout && port.wire.claimCount == claims && port.usbBoard.usb3Up());
   CHECK(port.charging.contract.valid && port.charging.link.st.hv == PIANO_CHG_HV_ON);
   port.retire();
-  port.finishUsb3();
+  CHECK(port.usb3(false));
 }
 
 void hubPdRamp(bool flip)
@@ -2416,11 +2064,7 @@ void hubPdRamp(bool flip)
   using namespace pianopower::test;
   PortBench port(flip, 120);
   setCable(port.charging, true, qc(PIANO_CHG_T_DCP), true);
-  port.startUsb3();
-  CHECK(port.lease.publishUsb3(flip));
-  CHECK(port.loan.begin(port.charging.now, 60000, false));
-  port.loan.started();
-  CHECK(port.pan(event(4, flip)) == DpDiscoveryStatus::Trained);
+  CHECK(port.usb3(true) && port.pan(4) == DpDiscoveryStatus::Trained);
   port.connect(297000000);
 
   pianousbc::Arbiter arbiter;
@@ -2431,58 +2075,49 @@ void hubPdRamp(bool flip)
   pan[20] = 0x44;
   CHECK(arbiter.pan(pan, sizeof pan, port.charging.now));
   const auto arbiterEpoch = arbiter.epoch();
-  const auto dpEpoch = port.published.get().epoch;
   const auto scanout = port.display.session.generation();
   const auto chargingGeneration = port.charging.contract.generation;
   port.charging.ch = fixedOnly();
   for (unsigned i = 0; i < 8 && port.charging.link.st.hv != PIANO_CHG_HV_ON; ++i) {
     port.charging.tick();
-    port.publishStatus();
     arbiter.ucsi(port.sample(), port.charging.now);
     CHECK(arbiter.epoch() == arbiterEpoch && arbiter.plan().pan && arbiter.plan().hpd);
-    CHECK(port.published.get().epoch == dpEpoch && port.ticket.current());
-    CHECK(port.display.scanout.head().generation == scanout && port.usbPhy.started);
+    CHECK(port.pass() == DpDiscoveryStatus::Ignored && port.ticket.current());
+    CHECK(port.display.scanout.head().generation == scanout && port.usbBoard.usb3Up());
   }
   CHECK(port.charging.contract.generation != chargingGeneration);
   CHECK(port.charging.bus == 9000 && port.charging.link.st.hv == PIANO_CHG_HV_ON);
   port.retire();
-  port.finishUsb3();
+  CHECK(port.usb3(false));
 }
 
+// The dock moves the display from two lanes to all four: not before the port's owner took USB 3 off them.
 void hotDp4(bool flip)
 {
   PortBench port(flip, 120);
   port.charging.hub = true;
-  CHECK(port.charging.untilOn());
-  port.startUsb3();
-  CHECK(port.lease.publishUsb3(flip));
-  CHECK(port.pan(event(4, flip)) == DpDiscoveryStatus::Trained);
+  CHECK(port.charging.untilOn() && port.usb3(true));
+  CHECK(port.pan(4) == DpDiscoveryStatus::Trained);
   port.connect(297000000);
-  const auto four = event(5, flip);
-  CHECK(port.pan(four) == DpDiscoveryStatus::RouteError && !port.display.scanout.ownsLease());
-  port.finishUsb3();
-  CHECK(port.usb.claimUsb2Host(port.lease));
+  CHECK(port.pan(5) == DpDiscoveryStatus::RouteError && !port.display.scanout.ownsLease() && port.usbBoard.usb3Up());
+  CHECK(port.usb3(false));
   port.aux.forget();
-  CHECK(port.pan(four, false) == DpDiscoveryStatus::Trained);
+  CHECK(port.pass() == DpDiscoveryStatus::Trained && port.discovery.training.link.lanes == 4);
   port.connect(594000000);
-  CHECK(port.usb.usb2 && port.charging.bus == 9000);
+  CHECK(port.charging.bus == 9000);
   port.retire();
-  port.usb.releaseUsb2Host(port.lease);
-  CHECK(!port.lease.word());
 }
 
-void earlyPlugAndSleepReplay()
+void earlyPlugAndSleep()
 {
   using namespace pianodpu;
   using pianodpd::Result;
   PortBench port(false, 144);
-  const auto up = event(3, false);
-  CHECK(port.pan(up) == DpDiscoveryStatus::Trained);
+  CHECK(port.pan(3) == DpDiscoveryStatus::Trained);
   const auto first = port.charging.now;
   while (port.charging.now - first < 65000) {
     CHECK(port.connectAttempt(594000000, false) == Result::busy && port.ticket.current());
     port.charging.now += 500;
-    port.publishStatus();
   }
   port.display.regs[kCtlBase + kCtlIntfActive] = 4;
   port.display.regs[kCtlBase + kCtlIntfMaster] = 0;
@@ -2492,165 +2127,77 @@ void earlyPlugAndSleepReplay()
   port.display.regs[kCtlBase + kCtlIntfMaster] = 2;
   port.connect(594000000);
   const auto gen = port.display.session.generation();
-  CHECK(port.sleep.suspend() && !port.sleep.takeAck(false));
-  CHECK(port.sleep.takeAck(true));
-  port.sleep.resume();
-  CHECK(!port.ticket.current() && !port.sleep.takeAck());
-  port.retire();
-  port.aux.forget();
-  CHECK(port.pan(up, false) == DpDiscoveryStatus::Trained);
+  CHECK(port.pass(false) == DpDiscoveryStatus::Disconnected);
+  port.retired();
+  CHECK(port.pass() == DpDiscoveryStatus::Trained);
   port.connect(594000000);
   CHECK(port.display.session.generation() > gen);
   port.retire();
 }
 
+// A display that stays plugged over the sleep, alone or behind a dock whose USB 3 session ends and begins again around it.
 void resumeAttached(bool hub)
 {
   PortBench port(hub, 120);
   port.charging.hub = hub;
-  if (hub) {
-    CHECK(port.charging.untilOn());
-    port.startUsb3();
-    CHECK(port.lease.publishUsb3(hub));
-  }
-  const auto up = event(hub ? 4 : 3, hub);
-  CHECK(port.pan(up) == DpDiscoveryStatus::Trained);
+  if (hub) CHECK(port.charging.untilOn() && port.usb3(true));
+  CHECK(port.pan(hub ? 4 : 3) == DpDiscoveryStatus::Trained);
   port.connect(hub ? 297000000 : 594000000);
   const auto old = port.display.session.generation();
-  const auto route = port.ticket;
-  const auto epoch = port.published.get().epoch;
-
-  DpResumeFence fence;
-  CHECK(port.sleep.suspend() && fence.transition(1, port.requested));
-  port.published.holdForSleep();
-  CHECK(!port.ticket.current());
-  if (hub) CHECK(!port.lease.retireUsb3(hub));
-  port.retire();
-  if (hub) port.finishUsb3();
-  CHECK(port.sleep.takeAck() && !port.sleep.takeAck() && fence.blocks(port.requested + 1));
-  CHECK(!port.sleep.beginWork());
-
-  port.sleep.resume();
-  CHECK(fence.transition(2, port.requested) && fence.blocks(port.requested));
-  port.connector.poll(port.published.get(), port.charging.now, hub);
-  PortEvent work;
-  DpTrainingTicket pending;
-  CHECK(!port.connector.take(work, pending, PortBench::current) && port.connector.needsSample());
-  CHECK(fence.blocks(port.requested) && !fence.blocks(port.requested + 1));
-  port.publishStatus();
-  CHECK(port.published.get().epoch == epoch);
-  if (hub) {
-    port.startUsb3();
-    CHECK(port.lease.publishUsb3(hub));
-  }
-  port.ticket = route;
-  port.aux.forget();
-  CHECK(port.pan(up, false) == DpDiscoveryStatus::Trained);
+  CHECK(port.pass(false) == DpDiscoveryStatus::Disconnected);
+  port.retired();
+  if (hub) CHECK(port.usb3(false));
+  CHECK(port.pass(false) == DpDiscoveryStatus::Ignored);
+  CHECK(port.pass() == DpDiscoveryStatus::Trained);
   port.connect(hub ? 297000000 : 594000000);
+  if (hub) CHECK(port.usb3(true) && port.display.scanout.head().generation);   // USB 3 joins the running display
   CHECK(port.display.session.generation() > old);
   port.retire();
-  if (hub) port.finishUsb3();
-}
-
-// A sleep while port 0's acknowledgement is in flight. The codec's port state is the observation's `ready`; without it the connector
-// drops an admitted route, and only a replug would bring the display back.
-void sleepKeepsPort()
-{
-  for (const bool forgotten : {false, true}) {
-    PianoMca m;
-    uint8_t out[PIANO_MCA_PAN_REQUEST_BYTES];
-    uint8_t pan[32] = {0x0c, 0x80, 0, 0, 2, 0, 0, 0, 0x16, 0, 1, 0xff, 0, 0, 2};
-    pan[20] = 0x43;
-    piano_mca_init(&m, 0, 0);
-    piano_mca_link(&m, 1);
-    CHECK(piano_mca_receive(&m, pan, sizeof pan) == McaPanNotified && m.pan_seen);
-    CHECK(piano_mca_pan_next(&m, out) && out[12] == PIANO_MCA_PAN_ACK);
-
-    LiveConnector c;
-    witness = &c;
-    c.publish(false);
-    c.pan(event(3, true));
-    c.publish();
-    c.poll();
-    PortEvent work;
-    DpTrainingTicket route;
-    CHECK(c.connector.take(work, route, currentWitness) && route.current());
-    const auto epoch = c.owner.get().epoch;
-
-    if (forgotten) piano_mca_pan_cancel(&m);
-    else piano_mca_pan_requeue(&m);
-    auto asleep = c.owner.get().ucsi;
-    asleep.ready = m.pan_seen;
-    asleep.valid = 0;
-    asleep.host_flags |= PIANO_USBC_DP_RESAMPLE;
-    c.owner.publish(asleep, c.request, c.committed);
-    c.poll();
-    c.publish();
-    c.poll();
-    CHECK(c.connector.needsSample() == !forgotten && route.current() == !forgotten);
-    CHECK((c.owner.get().epoch == epoch) == !forgotten);
-    CHECK((piano_mca_pan_next(&m, out) != 0) == !forgotten);
-  }
 }
 
 } // namespace
 
-// S36p28b (pad1, 2026-12-13): the VIA dock (pin D, USB 3 + DP 2 lanes) on a QMP window that returns each byte in all four lanes.
-// The full-word PD_CTL read-back refused the route ("D3: discovery 3 ... shared route restore pending") and the rollback's own
-// PD_CTL read-back refused the restore, so the DP claim stayed on the lease word (0x15) after the dock was gone and the USB host's
-// loan end was refused every pass. Replays the captured frames: attach, HPD high, USB retire while DP holds the route, the
-// mux-0 detach, a charger on the empty port, and the dock again.
+// S36p28b (pad1, 2026-12-13): the VIA dock (pin D, USB 3 + DP 2 lanes) on a QMP window that returns each byte in all four lanes. The
+// full-word PD_CTL read-back refused the route. Replays the captured frames: attach, HPD high, USB 3 ending first or last, the mux-0
+// detach, a charger on the empty port, and the dock again.
 void testByteLaneDock()
 {
   using namespace pianodock20261213;
+  boardmodel::Board board;
+  boardmodel::Hal hal{board};
+  pianousbhost::ComboPhy<boardmodel::Hal> phy(hal);
   Fake f;
   f.byteLanes = true;
-  f.regs[kQmp] = 0x01;   // USB 3 only, as the survey reads it (01010101)
-  f.inherited[unsigned(DpResource::QmpDomain)] = 1;
-  f.inherited[unsigned(DpResource::QmpClocks)] = 1;
-  f.inherited[unsigned(DpResource::UsbGlue)] = 1;
+  f.claimed = true;
+  CHECK(f.read(kPhy + 0x18) == 0x02020202u);
+  f.claimed = false;
+  f.owner = &phy;
   prepareEdid(f, 1);
-  PianoUsbComboLease lease;
-  CHECK(lease.claimUsb3(false) && lease.publishUsb3(false) && lease.word() == 1);   // the USB 3 loan's route (lease 0x11 -> 0x1)
-  f.boardLease = &lease;
-  CHECK(f.read(kQmp) == 0x01010101u && f.read(kPhy + 0x18) == 0x02020202u);
   DpComboPhy combo(f.ops());
   DpAuxEngine engine(2, combo);
-  DpTrainingHpd hpd;
-  const PortEvent attach = decodeLivePortEvent(kPanAttach, sizeof kPanAttach);
-  const PortEvent high = decodeLivePortEvent(kPanHpdHigh, sizeof kPanHpdHigh);
-  const PortEvent gone = decodeLivePortEvent(kPanDetach, sizeof kPanDetach);
-  CHECK(attach.valid && high.valid && gone.valid && high.pin == 4 && pinInfo(high.pin).usb3 && !activeDpRoute(attach));
+  Port port;
+  PortEvent work;
+  DpTrainingTicket ticket;
   DpDiscovery result;
-  for (unsigned cycle = 0; cycle < 2; ++cycle) {
-    hpd.observe(attach);
-    DpTrainingTicket ticket{hpd, hpd.observe(high)};
-    ticket.usb3 = &lease;   // PianoDp::trainLink: a pin with USB 3 shares the route
-    CHECK(engine.trainingEvent(1, high, ticket, result) == DpDiscoveryStatus::Trained);
+  for (bool usbFirst : {true, false}) {
+    CHECK(phy.on(pianousbhost::kPhyUsb3, false, false));
+    port.notify(kPanAttach);
+    CHECK(port.pass(work, ticket) && engine.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Ignored);
+    port.notify(kPanHpdHigh);
+    CHECK(port.pass(work, ticket) && engine.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Trained);
     CHECK(!result.restorePending && combo.failure() == nullptr && combo.mode() == DpComboMode::Usb3PlusDp2Lane);
-    CHECK(lease.word() == 5 && f.read(kQmp) == 0x03030303u && f.dioEnable == 0xf8 && f.dioSelect == 0x18);
-    CHECK(result.edid.modeCount == 1 && result.training.link.lanes == 2);
-    if (cycle == 0) {
-      // The USB host's loan ends first (its role/unplug pass): it marks the route changing and must wait for DP.
-      CHECK(!lease.retireUsb3(false) && lease.word() == 0x15);
-      uint32_t generation = 0;
-      CHECK(engine.routeLost(generation));
-      CHECK(engine.close() && !engine.restorePending() && combo.restoreFailure() == nullptr);
-      CHECK(lease.word() == 0x11 && lease.retireUsb3(false));   // the loan end goes through on the next pass
-      // Then the mux-0 PAN: nothing left to close.
-      CHECK(engine.trainingEvent(1, gone, {hpd, hpd.observe(gone)}, result) == DpDiscoveryStatus::Ignored);
-    } else {
-      // The mux-0 PAN first: the route closes, the claim and the DP bit go.
-      CHECK(engine.trainingEvent(1, gone, {hpd, hpd.observe(gone)}, result) == DpDiscoveryStatus::Disconnected);
-      CHECK(!result.restorePending && combo.restoreFailure() == nullptr && lease.word() == 1 && lease.retireUsb3(false));
+    CHECK(result.edid.modeCount == 1 && result.training.link.lanes == 2 && board.usb3Up());
+    if (usbFirst) {
+      phy.off(pianousbhost::kPhyUsb3);
+      CHECK(!board.usb3Up() && engine.trained() && !phy.fits(true, false));
     }
+    port.notify(kPanDetach);
+    CHECK(port.pass(work, ticket) && engine.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Disconnected);
+    CHECK(!result.restorePending && combo.restoreFailure() == nullptr && board.usb3Up() == !usbFirst);
     checkUsbRestored(f, combo);
-    CHECK(f.read(kPhy + 0x18) == 0x02020202u && f.read(kQmp) == 0x01010101u);   // the full words a 32-bit compare would have seen
-    CHECK(lease.releaseUsb3(false) && lease.word() == 0);
-    // A charger on the empty port: no DP, no USB 3 route; the next dock's loan may claim the route again.
-    CHECK(engine.trainingEvent(1, gone, {hpd, hpd.observe(gone)}, result) == DpDiscoveryStatus::Ignored && lease.word() == 0);
-    CHECK(lease.claimUsb3(false) && lease.publishUsb3(false) && lease.word() == 1);
-    engine.forget();
+    phy.off(pianousbhost::kPhyUsb3);
+    CHECK(phy.fits(true, true));
+    CHECK(port.pass(work, ticket) && engine.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Ignored);
   }
 }
 
@@ -3374,8 +2921,6 @@ int main()
   testFallback();
   testRollback();
   testDefaultOff();
-  testPanRoute();
-  sleepKeepsPort();
   testTrainingDiscovery();
   testTrainingFailures();
   testSinkCapsRetry();
@@ -3393,7 +2938,7 @@ int main()
   testObservationReadFailures();
   testIrqService();
   testObservationIrq();
-  testLiveConnector();
+  testPortPasses();
   testDockCapture();
   testByteLaneDock();
   const unsigned before = checks;
@@ -3410,7 +2955,7 @@ int main()
     hubPdRamp(flip);
     hotDp4(flip);
   }
-  earlyPlugAndSleepReplay();
+  earlyPlugAndSleep();
   resumeAttached(false);
   resumeAttached(true);
   std::printf("USB-C cable matrix: 26 sequences, %u checks, 0 failures\n", checks - matrix);

@@ -5,19 +5,14 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include "PianoMmVotes.h"
-#include "SpmiObserver.h"
-#include "UsbHostHw.h"
+#include "PianoUsbHw.h"
+#include "PianoUsbcPort.h"
 #include "../PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h"
 
 extern "C" {
-extern volatile uint32_t sm8750_gcc_vote_owner;
 extern volatile uint32_t piano_mm_votes_owner;
 extern volatile uint32_t piano_mm_votes[PIANO_MM_WORDS];
 }
-
-// This kext's one SPMI lock, on the shared words with its tag (PianoSpmi.h declares it: under -fapple-kext the header's `inline`
-// variable was a private copy in every translation unit, so the kext's counts would have been split between them).
-constinit PianoSpmiLock piano_spmi_kext_lock = piano_spmi_kext_lock_init();
 
 namespace pianodp {
 namespace {
@@ -83,53 +78,6 @@ void delay(void *, unsigned us)
 {
   if (us >= 1000) IOSleep(us / 1000);
   if (us % 1000) IODelay(us % 1000);
-}
-
-bool gccLock(void *)
-{
-  for (unsigned i = 0; i < 500; ++i) {
-    uint32_t expected = 0;
-    if (__atomic_compare_exchange_n(&sm8750_gcc_vote_owner, &expected, kTag, false,
-                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
-    IODelay(10);
-  }
-  return false;
-}
-
-void gccUnlock(void *) { __atomic_store_n(&sm8750_gcc_vote_owner, 0u, __ATOMIC_RELEASE); }
-
-uint64_t spmiAddress(pianopower::Window window, uint32_t offset)
-{
-  using namespace pianopower;
-  constexpr uint64_t bases[] = {kSpmiCore, kSpmiCnfg, kSpmiObsv};
-  return bases[unsigned(window)] + offset;
-}
-
-bool railsReady(void *)
-{
-  using namespace pianopower;
-  static const Io io{
-    nullptr,
-    [](void *, Window w, uint32_t off) { return read(nullptr, spmiAddress(w, off)); },
-    [](void *, Window w, uint32_t off, uint32_t val) { write(nullptr, spmiAddress(w, off), val); },
-    delay,
-  };
-  // Same shared LDOs as the native M31 and DSI PHYs. Observe through the
-  // common SPMI lock. The DP probe does not take over their regulator votes.
-  const auto arb = spmiArbiter(io);
-  if (!arb.v7) return false;
-
-  const auto ldoReady = [&](uint16_t ppid, unsigned low, unsigned high) {
-    const auto apid = spmiFindApid(io, arb, ppid).apid;
-    uint8_t type = 0, status = 0, setpoint[7]{};
-    if (spmiRead(io, apid, 4, &type, 1) != ReadResult::ok || type != 4 ||
-        spmiRead(io, apid, 8, &status, 1) != ReadResult::ok ||
-        spmiRead(io, apid, 0x40, setpoint, sizeof setpoint) != ReadResult::ok) return false;
-    const unsigned mv = setpoint[0] | unsigned(setpoint[1]) << 8;
-    return (status & setpoint[6] & 0x80) && mv >= low && mv <= high;
-  };
-  return (ldoReady(0x3c2, 880, 912) || ldoReady(0x341, 880, 912)) &&
-         (ldoReady(0x6c3, 1200, 1256) || ldoReady(0x642, 1200, 1256));
 }
 
 uint32_t rpmhLoad(void *base, uint32_t off) { return load(uintptr_t(base) + off); }
@@ -206,7 +154,9 @@ bool voteMmcx(void *, bool on)
   return ok;
 }
 
-DpSm8750 gBoard({{nullptr, read, write, delay}, railsReady, voteMmcx, gccLock, gccUnlock}, piano_usbc_combo_lease);
+bool phy(void *, bool on, uint8_t lanes, bool reversed) { return piano_port_phy(on, lanes, reversed); }
+
+DpSm8750 gBoard({{nullptr, read, write, delay}, voteMmcx, phy});
 DpComboPhy gCombo(gBoard.ops());
 
 } // namespace
@@ -214,23 +164,5 @@ DpComboPhy gCombo(gBoard.ops());
 DpSm8750 &dpBoard() { return gBoard; }
 
 DpComboPhy &dpBoardCombo() { return gCombo; }
-
-int dpBoardOrientation()
-{
-  using namespace pianousbhost;
-  // Resolve the GPIO page on the port worker before the first ticket is
-  // issued. Scanout queries on other threads only use this cached VA.
-  static uintptr_t gpioVa;
-  uintptr_t va = __atomic_load_n(&gpioVa, __ATOMIC_ACQUIRE);
-  if (!va) {
-    va = address(tlmmCfg(kGpioOrientation));
-    if (!va) return -1;
-    __atomic_store_n(&gpioVa, va, __ATOMIC_RELEASE);
-  }
-  const uint32_t cfg = load(va);
-  if (cfg == UINT32_MAX || (cfg & ((0xfu << 2) | (1u << 9)))) return -1;
-  const uint32_t value = load(va + 4);
-  return value == UINT32_MAX || load(va) != cfg ? -1 : int(value & 1);
-}
 
 } // namespace pianodp

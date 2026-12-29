@@ -11,21 +11,6 @@ static_assert(piano_dp_qmp_dp_com == 0 && piano_dp_qmp_serdes == kQmpDpSerdes &&
               piano_dp_qmp_dp_phy == kQmpDpPhy && piano_dp_qmp_vco_div == kDpPhyVcoDiv);
 constexpr uint64_t kPhy = kQmp + kQmpDpPhy;
 constexpr uint64_t kSerdes = kQmp + kQmpDpSerdes;
-constexpr uint64_t kMode = kQmp + pianousbhost::kDpComPhyMode;
-constexpr uint64_t kTypec = kQmp + pianousbhost::kDpComTypec;
-constexpr uint64_t kReset = kQmp + pianousbhost::kDpComResetOvrd;
-constexpr uint64_t kComPower = kQmp + pianousbhost::kDpComPowerDown;
-constexpr uint64_t kComReset = kQmp + pianousbhost::kDpComSwReset;
-constexpr uint64_t kSwi = kQmp + pianousbhost::kDpComSwi;
-constexpr uint32_t kModeMask = 7; // USB3, DP and USB4 mode bits.
-constexpr uint32_t kTypecMask = pianousbhost::kTypecPortSelectMux | pianousbhost::kTypecPortSelectVal;
-constexpr uint32_t kResetMask = kOvrdDpReset | kOvrdDpResetMux;
-constexpr uint32_t kUsbResetMask = kOvrdUsbReset | kOvrdUsbResetMux;
-constexpr uint64_t kPipeCfg = pianohw::kQscratch + pianohw::kQsGeneralCfg;
-constexpr uint32_t kPipeSelect = pianohw::kQsPipeUtmiClkSel | pianohw::kQsPipe3PhystatusSw;
-constexpr uint32_t kPipeDisable = pianohw::kQsPipeUtmiClkDis;
-constexpr uint32_t kPipeMask = kPipeSelect | kPipeDisable;
-constexpr uint8_t kDioEnableReg = 4, kDioSelectReg = 5;
 constexpr uint32_t kPhyAuxPower = kPdPwrdn | kPdAux | kPdPll | kPdClamp;
 // SM8750 uses the v8 serdes/TX layout with the v4 DP PHY programming model.
 constexpr uint32_t kSerdesBias = 0x0dc, kSerdesResetSm = 0x118;
@@ -38,8 +23,7 @@ constexpr uint32_t resourceBit(DpResource resource) { return 1u << unsigned(reso
 // The QMP block's registers are 8 bits wide, and on SM8750 a 32-bit load returns that byte in all four byte lanes (every D1
 // survey: DP_COM mode 01010101, typec 02020202, DP PHY pd_ctl 78787878; PianoUsbHost's bring-up: PCS_STATUS1 49494949). A store
 // keeps the low byte. Read-backs compare that byte only, as Linux's qmp-combo tests its QMP words through masks. A full-word
-// compare never matched on the tablet (S36p28b 2026-12-13: the PD_CTL check refused the route, the PD_CTL check of the rollback
-// refused its restore, and the DP claim on the shared USB 3 route was held from then on).
+// compare never matched on the tablet (S36p28b 2026-12-13: the PD_CTL check refused the route).
 constexpr bool qmpIs(uint32_t word, uint32_t value) { return word != UINT32_MAX && (word & 0xff) == (value & 0xff); }
 
 template <typename T>
@@ -72,120 +56,17 @@ bool DpComboPhy::release(DpResource resource)
   return true;
 }
 
-bool DpComboPhy::route(uint8_t enable, uint8_t select, const DpTrainingTicket *ticket)
-{
-  auto &io = ops_.mmio;
-  const uint8_t address = pianousbhost::kMuxAddress;
-  uint8_t previous = 0;
-  if (!ops_.readDio(io.context, address, kDioEnableReg, previous)) return false;
-  if (ticket && !ticket->current()) return false;
-  routeDirty_ = true;
-  const uint8_t disabled = uint8_t(previous & ~kDioSbu);
-  uint8_t actualEnable = 0, actualSelect = 0;
-  if (!ops_.writeDio(io.context, address, kDioEnableReg, disabled) ||
-      !ops_.readDio(io.context, address, kDioEnableReg, actualEnable) || actualEnable != disabled) return false;
-  io.delay(35);
-  if (ticket && !ticket->current()) return false;
-  if (!ops_.writeDio(io.context, address, kDioSelectReg, select) ||
-      !ops_.readDio(io.context, address, kDioSelectReg, actualSelect) || actualSelect != select ||
-      (ticket && !ticket->current()) ||
-      !ops_.writeDio(io.context, address, kDioEnableReg, enable)) return false;
-  if (enable & kDioSbu) io.delay(15);
-  return ops_.readDio(io.context, address, kDioEnableReg, actualEnable) && actualEnable == enable;
-}
-
-bool DpComboPhy::selectPipe(uint32_t bits, const DpTrainingTicket *ticket)
-{
-  auto &io = ops_.mmio;
-  const auto readCfg = [&] {
-    return ops_.ready(io.context, DpResource::UsbGlue) ? io.read(kPipeCfg) : UINT32_MAX;
-  };
-  uint32_t cfg = readCfg();
-  if (cfg == UINT32_MAX) return false;
-  if ((cfg & kPipeMask) == bits) return true;
-
-  pipeDirty_ = true;
-  io.write(kPipeCfg, cfg | kPipeDisable);
-  io.delay(100);
-  if (ticket && !ticket->current()) return false;
-  cfg = readCfg();
-  if (cfg == UINT32_MAX) return false;
-  io.write(kPipeCfg, (cfg & ~kPipeSelect) | (bits & kPipeSelect));
-  io.delay(100);
-  if (ticket && !ticket->current()) return false;
-  cfg = readCfg();
-  if (cfg == UINT32_MAX) return false;
-  io.write(kPipeCfg, (cfg & ~kPipeDisable) | (bits & kPipeDisable));
-  cfg = readCfg();
-  return cfg != UINT32_MAX && (cfg & kPipeMask) == bits;
-}
-
 // A lease covers begin through end, including rollback after a failed checkpoint.
 bool DpComboPhy::begin(unsigned level, const PinInfo &pin, bool reversed, const DpTrainingTicket *ticket)
 {
   auto &io = ops_.mmio;
-  if (level <= 1 || !pin.supported || (ticket && !ticket->current()) || !io.valid() || !ops_.claim || !ops_.unclaim ||
-      !ops_.acquire || !ops_.ready || !ops_.release || !ops_.readDio || !ops_.writeDio) return fail("route not usable (pin, ticket or provider)");
+  if (level <= 1 || !pin.supported || (ticket && !ticket->current()) || !io.valid() || !ops_.phy || !ops_.phyReady ||
+      !ops_.acquire || !ops_.ready || !ops_.release) return fail("route not usable (pin, ticket or provider)");
 
-  const auto mode = DpComboMode(pin.qmpMode);
-  if (!ops_.claim(io.context, mode, reversed)) return fail("combo claim refused (lease word or a running USB controller)");
-  claimed_ = true;
-  requestedMode_ = mode;
   reversed_ = reversed;
-  const bool four = mode == DpComboMode::Dp4LaneOnly;
-  if (four && !acquire(DpResource::UsbGlue, ticket)) return fail("USB glue (PIPE clock) not ready");
-  if (!acquire(DpResource::QmpDomain, ticket)) return fail("QMP power domain not ready");
-  if (!acquire(DpResource::QmpClocks, ticket)) return fail("QMP clocks or the shared USB 3 PHY not ready");
-  if (!acquire(DpResource::DioBus, ticket)) return fail("DIO4485 I2C bus (QUP1 SE3) not ready or the chip ID did not match");
-
-  savedMode_ = io.read(kMode);
-  savedTypec_ = io.read(kTypec);
-  savedReset_ = io.read(kReset);
-  // The provider must hand over a USB-only or idle block. Refuse USB4 and an
-  // existing DP route even if the provider granted the lease.
-  if (savedMode_ == UINT32_MAX || savedTypec_ == UINT32_MAX || savedReset_ == UINT32_MAX ||
-      (savedMode_ & kModeMask & ~pianousbhost::kPhyModeUsb3)) return fail("DP_COM not readable or not USB-only");
-  if (four) {
-    savedComPower_ = io.read(kComPower);
-    savedComReset_ = io.read(kComReset);
-    savedSwi_ = io.read(kSwi);
-    if (savedComPower_ == UINT32_MAX || savedComReset_ == UINT32_MAX || savedSwi_ == UINT32_MAX) return fail("DP_COM not readable");
-  }
-  const uint8_t address = pianousbhost::kMuxAddress;
-  if (!ops_.readDio(io.context, address, kDioEnableReg, savedDioEnable_) ||
-      !ops_.readDio(io.context, address, kDioSelectReg, savedDioSelect_)) return fail("DIO4485 enable/select read failed");
-
+  if (!ops_.phy(io.context, true, pin.lanes, reversed)) return fail("the port's owner has no PHY for the display");
+  shared_ = true;
   if (!acquire(DpResource::AuxClocks, ticket)) return fail("DP AUX clocks, MMCX vote or DP controller reset not ready");
-  if (ticket && !ticket->current()) return fail("the route went away");
-  if (four && (!ops_.pipePresent || ops_.pipePresent(io.context))) {
-    if (!ops_.ready(io.context, DpResource::UsbGlue)) return fail("USB glue not ready");
-    const uint32_t cfg = io.read(kPipeCfg);
-    if (cfg == UINT32_MAX) return fail("QSCRATCH not readable");
-    savedPipe_ = cfg & kPipeMask;
-    if (!selectPipe(kPipeSelect, ticket)) return fail("UTMI PIPE selection failed");
-  }
-
-  if (ticket && !ticket->current()) return fail("the route went away");
-  comDirty_ = true;
-  const uint32_t resetMask = kResetMask | (four ? kUsbResetMask : 0);
-  if (four) io.update(kComPower, 1, 1);
-  io.update(kReset, resetMask, resetMask);
-  io.update(kTypec, kTypecMask, pianousbhost::kTypecPortSelectMux |
-                               (reversed ? pianousbhost::kTypecPortSelectVal : 0));
-  io.update(kMode, kModeMask, pin.qmpMode);
-  io.update(kReset, kResetMask, 0);
-  if (four) {
-    io.update(kSwi, 3, 0);
-    io.update(kComReset, 1, 0);
-  }
-  if ((io.read(kMode) & kModeMask) != pin.qmpMode ||
-      (io.read(kTypec) & kTypecMask) != (pianousbhost::kTypecPortSelectMux | unsigned(reversed)) ||
-      (io.read(kReset) & resetMask) != (four ? kUsbResetMask : 0)) return fail("DP_COM mode/orientation/reset read-back");
-  if (four) {
-    const uint32_t power = io.read(kComPower);
-    if (power == UINT32_MAX || !(power & 1) || (io.read(kComReset) & 1) || (io.read(kSwi) & 3))
-      return fail("DP_COM power/reset read-back (4 lanes)");
-  }
   if (ticket && !ticket->current()) return fail("the route went away");
   io.write(kPhy + kDpPhyPdCtl, kPhyAuxPower | kPdPsr);
   phyOn_ = true;
@@ -194,10 +75,8 @@ bool DpComboPhy::begin(unsigned level, const PinInfo &pin, bool reversed, const 
   program(io, kPhy, piano_dp_qmp_aux_dp_phy);
   io.write(kPhy + kPhyIrqMask, 0x1f);
   if (!qmpIs(io.read(kPhy + kDpPhyPdCtl), kPhyAuxPower | kPdPsr)) return fail("DP PHY PD_CTL read-back");
-  if (!route(dioRoute(pin, keepUsb2_).dioEnable, dioSelect(dioRoute(pin, keepUsb2_), reversed), ticket))
-    return fail("DIO4485 route (SBU/USB switch) write or read-back");
 
-  __atomic_store_n(&mode_, uint8_t(mode), __ATOMIC_RELEASE);
+  __atomic_store_n(&mode_, pin.qmpMode, __ATOMIC_RELEASE);
   failure_ = nullptr;
   return true;
 }
@@ -205,7 +84,7 @@ bool DpComboPhy::begin(unsigned level, const PinInfo &pin, bool reversed, const 
 bool DpComboPhy::powerOff()
 {
   auto &io = ops_.mmio;
-  if (phyOn_ && !ops_.ready(io.context, DpResource::QmpClocks)) return failRestore("QMP clocks gone before the DP PHY power-off");
+  if (phyOn_ && !ops_.phyReady(io.context)) return failRestore("QMP clocks gone before the DP PHY power-off");
   if (link_.lanes) {
     for (uint64_t tx : kTxBanks) {
       io.write(tx + piano_dp_qmp_tx_swing, 0);
@@ -227,36 +106,9 @@ bool DpComboPhy::end()
   if (!release(DpResource::LinkClocks)) return failRestore("DP link clocks not released");
   if (!powerOff()) return false;
 
-  if (comDirty_) {
-    if (!ops_.ready(io.context, DpResource::QmpClocks)) return failRestore("QMP clocks gone before the DP_COM restore");
-    const bool four = requestedMode_ == DpComboMode::Dp4LaneOnly;
-    const uint32_t resetMask = kResetMask | (four ? kUsbResetMask : 0);
-    io.update(kReset, resetMask, resetMask);
-    io.update(kMode, kModeMask, savedMode_);
-    io.update(kTypec, kTypecMask, savedTypec_);
-    if (four) {
-      io.update(kSwi, 3, savedSwi_);
-      io.update(kComReset, 1, savedComReset_);
-      io.update(kComPower, 1, savedComPower_);
-    }
-    io.update(kReset, resetMask, savedReset_);
-    if (!qmpIs(io.read(kMode), savedMode_) || !qmpIs(io.read(kTypec), savedTypec_) || !qmpIs(io.read(kReset), savedReset_) ||
-        (four && (!qmpIs(io.read(kSwi), savedSwi_) || !qmpIs(io.read(kComReset), savedComReset_) ||
-                  !qmpIs(io.read(kComPower), savedComPower_)))) return failRestore("DP_COM read-back");
-    comDirty_ = false;
-  }
-  // Retain the claim and required clocks if a shared setting could not be restored.
-  if (routeDirty_ && !route(savedDioEnable_, savedDioSelect_)) return failRestore("DIO4485 route write or read-back");
-  routeDirty_ = false;
-  if (pipeDirty_ && !selectPipe(savedPipe_)) return failRestore("PIPE selection");
-  pipeDirty_ = false;
-
   if (!release(DpResource::AuxClocks)) return failRestore("DP AUX clocks or the MMCX vote not released");
-  if (!release(DpResource::DioBus)) return failRestore("DIO4485 I2C bus not released");
-  if (!release(DpResource::QmpClocks)) return failRestore("QMP clocks not released (shared USB 3 PHY not ready)");
-  if (!release(DpResource::QmpDomain) || !release(DpResource::UsbGlue)) return failRestore("QMP domain or USB glue not released");
-  if (claimed_) ops_.unclaim(io.context);
-  claimed_ = false;
+  if (shared_) ops_.phy(io.context, false, 0, false);
+  shared_ = false;
   __atomic_store_n(&mode_, uint8_t(DpComboMode::UsbOnly), __ATOMIC_RELEASE);
   __atomic_clear(&leased_, __ATOMIC_RELEASE);
   restoreFailure_ = nullptr;

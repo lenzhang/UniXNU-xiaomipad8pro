@@ -308,7 +308,7 @@ class Case(unittest.TestCase):
             executable(fixture.tools / 'grep', '#!/bin/sh\necho "grep: broken on purpose" >&2\nexit 2\n')
             return name, healthy, fixture.build()
         kexts = (('PianoBluetooth', 'piano-bluetooth'), ('PianoCamera', 'piano-camera'), ('PianoDp', 'piano-dp'),
-                 ('PianoIR', 'piano-ir'), ('PianoTorch', 'piano-torch'), ('PianoUsbHost', 'piano-usbhost'))
+                 ('PianoIR', 'piano-ir'), ('PianoTorch', 'piano-torch'))
         with concurrent.futures.ThreadPoolExecutor(3) as pool:
             for name, (healthy, command), broken in pool.map(lint, kexts):
                 with self.subTest(kext=name):

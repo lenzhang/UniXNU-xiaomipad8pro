@@ -6,10 +6,8 @@
 // notification is PianoPower's (PianoMca.c), and the switch, PHY and controller writes a plug would need are levels >= 2 (docs
 // section 6); the "plan" below only names them for the log. Facts: DpHw.h (glink, fsa, qmp, DT).
 #pragma once
-#include "DpSleepGate.h"
 #include <stdint.h>
 #include "DpHw.h"
-#include "../include/PianoUsbComboLease.h"
 
 namespace pianodp {
 
@@ -22,8 +20,6 @@ struct PortEvent {
   bool dp = false;             // SVID DisplayPort
   bool hpd = false, irq = false;
   uint8_t ext = 0;             // the extended data byte @20 as sent
-  uint32_t panSequence = 0;
-  void (*routeDone)(uint32_t, int) = nullptr;
 };
 inline uint32_t le32At(const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
 inline PortEvent decodePortEvent(const uint8_t *d, uint32_t length)
@@ -100,17 +96,6 @@ inline PinInfo pinInfo(uint8_t pin)
   }
 }
 inline uint8_t dioSelect(const PinInfo &p, bool reverse) { return uint8_t(p.dioSelect | (reverse ? kDioSelSbuReverse : 0)); }
-// Pin C/E with the USB 2 pair kept on (machdep.piano_usbc.dio_usb=1, the C0 default): ENABLE DEVICE|USB|SBU, SELECT USB (| SBU
-// reverse), as for D/F. Whether the board's D+/D- pass through the DIO4485 at all is unknown (the piano DT routes HS straight to
-// DWC3); the switch carries only D+/D- and SBU, never SS lanes, so keeping it on cannot disturb DP. 0 = Linux fsa4480's DP-only route.
-inline PinInfo dioRoute(PinInfo p, bool keepUsb2)
-{
-  if (p.supported && !p.usb3 && keepUsb2) {
-    p.dioEnable = uint8_t(p.dioEnable | kDioUsb);
-    p.dioSelect = uint8_t(p.dioSelect | kDioSelUsb);
-  }
-  return p;
-}
 // The USB-only state (fsa4480_set's USB mode): ENABLE DEVICE|USB, SELECT USB.
 constexpr uint8_t kDioUsbEnable = kDioDevice | kDioUsb, kDioUsbSelect = kDioSelUsb;
 
@@ -143,31 +128,23 @@ class DpTrainingHpd {
   uint32_t generation_ = 0;
 };
 
+// A route's right to go on: it is still the port's, and, inside the port owner's pass, the port did not change since that pass began.
 struct DpTrainingTicket {
-  using Witness = bool (*)(uint64_t epoch, uint8_t orientation);
+  using Stale = bool (*)();
   const DpTrainingHpd *hpd = nullptr;
   uint32_t generation = 0;
-  Witness witness = nullptr;
-  uint64_t epoch = 0;
-  uint8_t orientation = 0;
-  const PianoUsbComboLease *usb3 = nullptr;
+  Stale stale = nullptr;
 
   DpTrainingTicket() = default;
-  DpTrainingTicket(const DpTrainingHpd &source, uint32_t gen) : hpd(&source), generation(gen) {}
-  void armSleep(const SleepGate &gate) { sleep_ = &gate; sleepEpoch_ = gate.epoch(); }
-  bool current() const
+  DpTrainingTicket(const DpTrainingHpd &source, uint32_t gen, Stale changed = nullptr) : hpd(&source), generation(gen), stale(changed) {}
+  bool current() const { return !(stale && stale()) && (!hpd || hpd->current(generation)); }
+  // After the pass: a change that is not the display's leaves its link alone.
+  DpTrainingTicket route() const
   {
-    if ((sleep_ && !sleep_->current(sleepEpoch_)) || (usb3 && usb3->usb3Changing())) return false;
-    if (!revoked_)
-      revoked_ = (hpd && !hpd->current(generation)) || (witness && !witness(epoch, orientation)) ||
-                 (hpd && !hpd->current(generation));
-    return !revoked_;
+    DpTrainingTicket kept = *this;
+    kept.stale = nullptr;
+    return kept;
   }
-
- private:
-  const SleepGate *sleep_ = nullptr;
-  unsigned sleepEpoch_ = 0;
-  mutable bool revoked_ = false; // Only the serialized DP worker uses this ticket.
 };
 
 // The producer and worker hold the port lock for submission and drain.
@@ -196,7 +173,7 @@ class DpTrainingEvents {
   }
 
   bool pending() const { return pending_; }
-  DpTrainingTicket ticket(uint32_t generation) const { return {hpd_, generation}; }
+  DpTrainingTicket ticket(uint32_t generation, DpTrainingTicket::Stale stale = nullptr) const { return {hpd_, generation, stale}; }
 
  private:
   DpTrainingHpd hpd_;

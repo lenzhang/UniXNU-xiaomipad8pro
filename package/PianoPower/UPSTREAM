@@ -192,3 +192,10 @@ drivers/soc/power/{ChargeFacts.h,ChargeModel.h,ChargeSupply.h,ErhaiPower.cpp,tes
 BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 See LICENSE.full-history-1227 and NOTICE.full-history-1227.md for terms, revisions and changes.
 Piano uses the MCA packed PPS reply and SC8541 ADC under the existing policy worker.
+
+yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent), as they stand at 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (2026-12-27):
+  85505357a899834d96e0d67b8fab71c2ac33dfdf "acknowledge a port notification once its switches are set",
+    drivers/soc/power/UsbcPan.h -> PianoPower.cpp: a notification a driver has claimed waits for that driver's answer.
+  bd3bb736c66d36b762778b0e094ea8671dd58d09 "leave a dock's data lines alone while it charges the tablet",
+    drivers/soc/power/ChargeFacts.h, ErhaiPower.cpp, tests/charge.cpp -> ChargeLink.h (PIANO_CHG_IN_PERIPHERAL), ChargePolicy.c,
+    tests/fastcharge_host.cpp. Piano's charger firmware owns D+/D- detection; what is ours is the 9 V request (0x2011).
