@@ -27,6 +27,19 @@ def record(main):
     return dict(main=dict(volumes=result))
 
 
+class Layout(unittest.TestCase):
+    def test_store_fills_its_partition(self):
+        # layout_plan.py's 'sizes' policy: 64 GiB of partition, the pages that fit, seed_gib rounded down.
+        pages = 16513543
+        blocks = 1 + sd.bitmap_blocks(pages) + pages
+        table = dict(entries=[dict(name='macos_data', first=1000, last=1000 + blocks - 1)], data_store_lba=1000,
+                     seed_gib=pages // 262144, seed_pages=pages, window_blocks=blocks)
+        self.assertEqual(inst.Window.layout(table), inst.Window('macos_data', 0, pages, 1000))
+        whole = dict(table, seed_gib=24, window_blocks=1 + sd.bitmap_blocks(24 * 262144) + 24 * 262144)
+        del whole['seed_pages']    # layout_pad2.py's older tables have whole GiB only
+        self.assertEqual(inst.Window.layout(whole).pages, 24 * 262144)
+
+
 class Files(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

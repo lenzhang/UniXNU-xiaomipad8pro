@@ -54,7 +54,8 @@ class Window:
         if part['name'] == 'macos':
             return cls('macos', 0, sd.store_pages((hi + 1 - lo) * PAGE), 0)
         first = table['data_store_lba']
-        pages = table['seed_gib'] * (1 << 30) // PAGE
+        # The 'sizes' policy fills the partition: any number of pages, seed_gib only rounds it down.
+        pages = table.get('seed_pages', table['seed_gib'] * (1 << 30) // PAGE)
         result = cls(part['name'], (first - lo) * PAGE, pages, first)
         if result.size != table['window_blocks'] * PAGE or first + table['window_blocks'] > hi + 1:
             raise ValueError('store window does not fit its partition')
