@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "input_digest": "2ad99be686aa61593264e16984755bb94bf3d9631cb6f931ee8c189313bf486a",
+  "input_digest": "02b89e4dd23183806edcbc639b529f6adef4ee6b4e5416d2952e6ff9652620e7",
   "members": {
     "camera/com.unixnu.PianoCamera.Extension.systemextension/Contents/Info.plist": {
       "bytes": 1117,
@@ -91,7 +91,8 @@
         "tooling/camera/extension/PianoCameraExtension.m": "c96ef1347641d33ca6c61561350deabcfef20500ceb2e5a7309cda214e2c58f1",
         "tooling/camera/extension/PianoPreview.h": "5a19a129fe3a2f9ad860b070a08a1a03b580efa4f4d117cb272532aed59df888",
         "tooling/camera/extension/PianoPreview.m": "93b5f91488f78d63d793d86e7f7899e5534a8f385c14f1430697535244e89893",
-        "tooling/camera/extension/package-camera.py": "d81d73bb34130a85e961d9a76471a01be9cff33e3209d603202666c0c2bd5197"
+        "tooling/camera/extension/camera_icon.py": "4b2d8e519c12ba383eca66b886d91c133e9cdd794c35ea5263f81edbe2ab2b45",
+        "tooling/camera/extension/package-camera.py": "876c72dd80a3dfc949d7bb60d9af58f59e9c63843098afee33c4a73af439486c"
       }
     },
     "iig": {
@@ -99,15 +100,13 @@
     },
     "metallib": {
       "inputs": {
-        "feeds.toml": "cb0228e71132710265aceb2eb5a5f15494eae07f5e932aa7b230c7b052062805"
+        "feeds.toml": "8ad06995e60c274b2439bd5fdeff969021d13cf9ccbc547fce025209081d7dfa"
       }
     }
   },
   "tools": {
     "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
-    "llvm-as": "Homebrew LLVM version 23.1.6",
     "macosx-sdk": "27.3",
-    "metal": "Apple metal version 32023.928 (metalfe-32023.928.1)",
     "xcode": "Xcode 27.3 Build version 27C47"
   }
 }
