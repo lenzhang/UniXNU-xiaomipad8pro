@@ -20,7 +20,7 @@
 // 480 (the DSP's FIFO); AOSS message RAM 0xc300000 + 0x400; apps RSC drv-2 at 0x16520000, tcs-offset 0xd00, active TCSs 0-2
 // (tcs-config); cmd-db 0x81c60000 + 0x20000. PAS ids 1 and 36 (0x24) as Linux's SM8750 ADSP resource and sheng.
 //
-// Design (sheng's): one kernel thread owns every step and all protocol state. The thread waits on an event with a deadline for each
+// Design (sheng's): one kernel thread owns DSP bring-up and all protocol state. The thread waits on an event with a deadline for each
 // step (QMP 1 s per phase, RPMh 100 ms, DSP ready 5 s) and polls the doorbells every few milliseconds while it waits; afterwards it
 // sleeps between doorbells -- woken by the IPCC line when it is attached (above), else a 20 ms idle and 1 ms for a bounded command
 // reply wait -- and client sends. No lock is held across a wait. Clients (PianoAdsp.h) register
@@ -1403,6 +1403,25 @@ bool soccpProxy(bool on) {
     return !krc && !krm;
 }
 
+// A DRV-2 owner can hold off even the first restore for seconds. After startup the worker
+// owns gCx/gMx exclusively, including on PAS failure. Only failed rails survive each pass.
+constexpr uint32_t kSoccpRetryMs = 1000;
+void releaseSoccpProxies(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "piano-soccp-release");
+    if (soccpProxy(false)) return;
+    say("soccp: retrying proxy release for CX %#x MX %#x", gCx.address, gMx.address);
+    do {
+        IOSleep(kSoccpRetryMs);
+    } while (!soccpProxy(false));
+}
+
+bool launchSoccpRelease() {
+    thread_t worker = nullptr;
+    if (kernel_thread_start(releaseSoccpProxies, nullptr, &worker) != KERN_SUCCESS) return false;
+    thread_deallocate(worker);
+    return true;
+}
+
 // SMP2P with the SoCCP, polled (its doorbell is not taken): our item made before the start, as Linux's smp2p does at its probe;
 // returns the slave-kernel bits seen so far (fatal 0, ready 1, handover 2), 0 before the SoCCP has made its item.
 uint32_t serviceSoccpSmp2p(const QcomSmemPartition &part) {
@@ -1460,7 +1479,6 @@ void startSoccp(bool serviceDsp) {
     rc = startImage(image, "SoCCP", kPasSoccp, kSoccpBase, kSoccpSize, -1);
     release(image);
     if (rc) {
-        (void)soccpProxy(false);
         const uint32_t now = piano_soccp_dstate();
         say("soccp: result: PAS %u start FAILED (%d); the SoCCP is in %s (D-state %#x) and the kernel keeps its votes asleep",
             kPasSoccp, rc, soccpDstateName(now), now);
@@ -1478,7 +1496,6 @@ void startSoccp(bool serviceDsp) {
     const uint64_t took = nowMs() - started;
     gSoccpBits = bits;   // watchSoccp from here on
     gSoccpWatch = true;
-    (void)soccpProxy(false);
     if (now & kSoccpD3)
         say("soccp: result: started through PAS %u, in D3 %llu ms after auth_and_reset (D-state %#x, SMP2P slave-kernel %#x); the "
             "kernel withdraws its votes asleep from the next suspend", kPasSoccp, (unsigned long long)took, now, bits);
@@ -1504,36 +1521,31 @@ void adspThread(void *, wait_result_t) {
     }
     const bool dsp = start() && startGlink();
     startSoccp(dsp);   // whether or not the DSP came up: the SoCCP's image is its own
-    // Both PAS failure and normal handover try the release once. Do not depend on another doorbell
-    // (or a working DSP) to finish it. All waits are outside DRV-2, on the thread that owns gCx/gMx.
-    constexpr uint32_t retryMs = 1000;
-    bool releasing = gCx.address || gMx.address;
-    if (releasing) say("soccp: retrying proxy release for CX %#x MX %#x", gCx.address, gMx.address);
     if (!dsp) {
-        while (releasing) {
-            IOSleep(retryMs);
-            releasing = !soccpProxy(false);
-        }
+        // No transport to service. This thread can finish the restores itself.
+        releaseSoccpProxies(nullptr, 0);
         return;
     }
-    uint64_t retryAt = releasing ? nowMs() + retryMs : 0;
+    // Retry worker creation on resource shortage. Once launched, never inspect the rails here again.
+    bool needsWorker = gCx.address || gMx.address;
+    uint64_t launchAt = 0;
     gSliceMs = kSteadySliceMs;
     gDarkAdsp.start(pianodark::kSlotAdsp, adspDarkChanged, nullptr);   // piano-dark-idle bit 3 (machdep.piano_dark_idle)
     // From here on the thread only answers doorbells and client sends; while a send waits for an intent or FIFO room it looks again
     // every second.
     for (;;) {
+        if (needsWorker && nowMs() >= launchAt) {
+            needsWorker = !launchSoccpRelease();
+            if (needsWorker) launchAt = nowMs() + kSoccpRetryMs;
+        }
         bool pending = gGlinkStarted && gGlink.retry_pending;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
         const uint32_t check = piano_power_offer_poll();
         uint32_t wait = check ? check : pending ? 1000 : 3600u * 1000u;
-        if (releasing) {
-            uint64_t now = nowMs();
-            if (now >= retryAt) {
-                releasing = !soccpProxy(false);
-                now = nowMs();
-                retryAt = now + retryMs;
-            }
-            if (releasing && wait > retryAt - now) wait = (uint32_t)(retryAt - now);
+        if (needsWorker) {
+            const uint64_t now = nowMs();
+            if (now >= launchAt) wait = 0;
+            else if (wait > launchAt - now) wait = (uint32_t)(launchAt - now);
         }
         service(waitEvents(wait) | (pending ? kEvSend : 0));
     }

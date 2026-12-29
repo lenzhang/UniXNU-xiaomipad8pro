@@ -129,6 +129,8 @@ void IOLog(const char *format, ...)
     const int length = std::vsnprintf(line, sizeof line, format, args);
     va_end(args);
     assert(length >= 0 && static_cast<size_t>(length) < sizeof line);
+    static std::mutex logLock;
+    std::lock_guard guard(logLock);
     host->events.emplace_back(line);
 }
 
@@ -139,7 +141,11 @@ using kern_return_t = int;
 constexpr int KERN_OPERATION_TIMED_OUT = 49, KERN_RESOURCE_SHORTAGE = 6;
 QcomRpmhResource gCx, gMx;
 constexpr uint32_t cxAddr = 0x30000, mxAddr = 0x30010;
-uint32_t busyRail, releases[2], elapsed;
+uint32_t busyRail, releases[2];
+thread_local uint32_t elapsed;
+std::thread worker;
+unsigned launchFailures;
+uint32_t workerMs;
 int installResult[2];
 bool held[2];
 
@@ -148,7 +154,7 @@ bool held[2];
 using Clock = std::chrono::steady_clock;
 struct Foldback {
     std::mutex drv2;
-    std::binary_semaphore locked{0}, contended{0};
+    std::binary_semaphore locked{0}, retryDue{0}, contended{0}, hold{0};
     std::thread gpu;
     Clock::time_point folded, sent;
     bool waited = false;
@@ -169,6 +175,7 @@ int piano_rpmh_proxy_arc(uint32_t addr, uint32_t level)
     if (addr == busyRail && !elapsed) return KERN_RESOURCE_SHORTAGE;
     if (fold && addr == busyRail) {
         assert(elapsed == 1000 && !fold->drv2.try_lock());
+        fold->hold.release();
         fold->contended.release();
         std::lock_guard guard(fold->drv2);
         fold->waited = true;
@@ -177,7 +184,36 @@ int piano_rpmh_proxy_arc(uint32_t addr, uint32_t level)
     return 0;
 }
 
-void IOSleep(unsigned ms) { elapsed += ms; assert(elapsed <= 5000); }
+// Advance the independent thread clocks to the same deadline without a real one-second sleep.
+void IOSleep(unsigned ms)
+{
+    elapsed += ms;
+    assert(elapsed <= 5000);
+    if (fold) {
+        assert(ms == 1000);
+        assert(fold->retryDue.try_acquire_for(std::chrono::seconds(5)));
+    }
+}
+using thread_t = std::thread *;
+using wait_result_t = int;
+constexpr int KERN_SUCCESS = 0;
+std::thread::id current_thread() { return std::this_thread::get_id(); }
+void thread_set_thread_name(std::thread::id, const char *) {}
+void thread_deallocate(thread_t thread) { assert(thread == &worker); }
+int kernel_thread_start(void (*entry)(void *, wait_result_t), void *arg, thread_t *out)
+{
+    if (launchFailures) {
+        --launchFailures;
+        return KERN_RESOURCE_SHORTAGE;
+    }
+    assert(!worker.joinable());
+    *out = &worker;
+    worker = std::thread([=] {
+        entry(arg, 0);
+        workerMs = elapsed;
+    });
+    return KERN_SUCCESS;
+}
 uint64_t nowMs() { return elapsed; }
 void startSoccp(bool);
 uint32_t gSliceMs;
@@ -276,7 +312,6 @@ int smc(void *, uint64_t regs[8])
 void startSoccp(bool)
 {
     (void)soccpProxy(true);
-    (void)soccpProxy(false);
 }
 
 uint32_t waitEvents(uint32_t ms)
@@ -284,10 +319,11 @@ uint32_t waitEvents(uint32_t ms)
     if (gPending) return __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
     if (fold && !elapsed) {
         assert(ms >= 1000);
-        IOSleep(1000);
+        elapsed = 1000;
         fold->gpu = std::thread([] {
             std::lock_guard guard(fold->drv2);
             fold->locked.release();
+            assert(fold->hold.try_acquire_for(std::chrono::seconds(5)));
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         });
         fold->locked.acquire();
@@ -301,6 +337,8 @@ uint32_t waitEvents(uint32_t ms)
         put(reply + 24, 5000, 4);
         put(reply + 28, 11000, 4);
         put(reply + 32, 2950, 4);
+        fold->retryDue.release();
+        if (worker.joinable()) assert(fold->contended.try_acquire_for(std::chrono::seconds(5)));
         fold->folded = Clock::now();
         assert(piano_mca_watch_receive(&gOffer, reply, sizeof reply) && gOffer.folded);
         gWatching = 1;
@@ -356,6 +394,7 @@ void testFoldback()
     gOfferChannel->glink = &remote;
     gOfferChannel->queue = queue;
     try { runSoccpThread(true); } catch (SteadyWait &) {}
+    if (worker.joinable()) worker.join();
     run.gpu.join();
     assert(run.waited && releases[0] == 2 && releases[1] == 1 && !held[0] && !held[1]);
     assert(head == ((16 + PIANO_MCA_REQUEST_BYTES + 7) & ~7u) && !gOfferChannel->count);
@@ -382,13 +421,18 @@ void testSoccpRelease()
             installResult[0] = addr ? 0 : KERN_RESOURCE_SHORTAGE;
             installResult[1] = addr ? 0 : KERN_OPERATION_TIMED_OUT;
             elapsed = releases[0] = releases[1] = 0;
+            const bool shortage = dsp && addr == mxAddr;
+            launchFailures = shortage;
             try { runSoccpThread(dsp); } catch (SteadyWait &) { assert(dsp); }
+            assert(worker.joinable() == dsp && !launchFailures);
+            if (dsp) worker.join();
+            if (shortage) assert(elapsed == 1000);
             assert(!held[0] && !held[1] && !gCx.address && !gMx.address);
             if (addr) {
                 assert(releases[0] == 1u + (addr == cxAddr) && releases[1] == 1u + (addr == mxAddr));
-                assert(nowMs() != 0);
+                assert((dsp ? workerMs : elapsed) == 1000);
             } else {
-                assert(!releases[0] && releases[1] == 1 && !nowMs());
+                assert(!releases[0] && releases[1] == 1 && !(dsp ? workerMs : elapsed));
             }
         }
     }
