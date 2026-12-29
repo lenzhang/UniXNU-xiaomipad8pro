@@ -329,6 +329,104 @@ void run_filter(const Case& test, NSString* fragment, uint32_t across, uint32_t 
     require(worst <= (codec.ten_bit ? .006f : .012f), "filtering of " + name + " differs from Apple's device");
 }
 
+// Software decoders deliver a new CVPixelBuffer for every picture and release
+// their producer reference immediately. Exercise both the IOSurface video
+// texture and its R8/RG8 plane imports over several frames. The raw-plane draw
+// is the same YCbCr companion conversion Direct schedules; reading its actual
+// GPU output catches a missing plane, a dead surface and a silent black frame.
+void run_software_decoded_frames()
+{
+    const auto video = *tex::video_codec(*tex::metalKey(500));
+    for (const uint32_t fourcc : {uint32_t('420v'), uint32_t('420f'), uint32_t('BGRA')}) {
+        for (unsigned frame = 0; frame < 4; ++frame) {
+            CVPixelBufferRef pixels = nullptr;
+            require(CVPixelBufferCreate(nullptr, W, H, fourcc, (__bridge CFDictionaryRef)@{
+                (id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES}, &pixels) == 0,
+                    "software-decoded CVPixelBufferCreate");
+            IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixels);
+            require(surface && IOSurfaceGetAllocSize(surface), "software-decoded IOSurface");
+            require(!IOSurfaceLock(surface, 0, nullptr), "lock software-decoded planes");
+            const bool planar = IOSurfaceGetPlaneCount(surface) != 0;
+            if (fourcc == 'BGRA') {
+                auto* base = static_cast<uint8_t*>(planar ? IOSurfaceGetBaseAddressOfPlane(surface, 0)
+                                                          : IOSurfaceGetBaseAddress(surface));
+                const auto pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surface, 0) : IOSurfaceGetBytesPerRow(surface);
+                for (uint32_t y = 0; y < H; ++y)
+                    for (uint32_t x = 0; x < W; ++x) {
+                        auto* bgra = base + y * pitch + 4 * x;
+                        bgra[0] = uint8_t(48 + 9 * frame + x % 17);
+                        bgra[1] = uint8_t(96 + 7 * frame + y % 13);
+                        bgra[2] = uint8_t(144 + 5 * frame + (x + y) % 11);
+                        bgra[3] = 255;
+                    }
+            } else {
+                require(IOSurfaceGetPlaneCount(surface) == 2, "NV12 software decode has luma and chroma planes");
+                for (unsigned p = 0; p < 2; ++p) {
+                    auto* base = static_cast<uint8_t*>(IOSurfaceGetBaseAddressOfPlane(surface, p));
+                    const auto pitch = IOSurfaceGetBytesPerRowOfPlane(surface, p);
+                    const uint32_t width = video.elements(p, W), rows = video.rows(p, H);
+                    for (uint32_t y = 0; y < rows; ++y)
+                        for (uint32_t x = 0; x < width * (p ? 2u : 1u); ++x)
+                            base[y * pitch + x] = p ? uint8_t((x & 1 ? 150 : 100) + (x & 1 ? -5 : 5) * int(frame))
+                                                    : uint8_t(72 + 24 * frame + (x + y) % 19);
+                }
+            }
+            IOSurfaceUnlock(surface, 0, nullptr);
+
+            id<MTLTexture> native, planes[2];
+            auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fourcc == 'BGRA'
+                ? MTLPixelFormatBGRA8Unorm : MTLPixelFormat(500) width:W height:H mipmapped:NO];
+            desc.usage = MTLTextureUsageShaderRead;
+            desc.storageMode = MTLStorageModeShared;
+            native = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+            require(native, "software-decoded whole-frame texture import");
+            if (fourcc != 'BGRA') {
+                for (unsigned p = 0; p < 2; ++p) {
+                    desc.pixelFormat = p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm;
+                    desc.width = video.elements(p, W);
+                    desc.height = video.rows(p, H);
+                    planes[p] = [device newTextureWithDescriptor:desc iosurface:surface plane:p];
+                    require(planes[p], "software-decoded R8/RG8 plane import");
+                }
+            }
+
+            // The CVPixelBuffer owner goes away before either draw. The Metal
+            // imports must keep the surface and both plane mappings alive.
+            CVPixelBufferRelease(pixels);
+            pixels = nullptr;
+            auto sampled = image2d(tex::Format::rgba32_float, W, H);
+            const float size[4]{W, H, 0, 0};
+            draw(probes, @"fill_vs", @"nearest_fs", sampled, native, nil, size, sizeof size);
+            auto decoded = sampled;
+            if (fourcc != 'BGRA') {
+                decoded = image2d(tex::Format::rgba32_float, W, H);
+                const auto matrix = tex::video_matrix(tex::VideoStandard::bt601, tex::video_full_range(fourcc));
+                auto uniforms = tex::video_uniforms(video, matrix, tex::chroma_site(""), W, H);
+                draw(codecs, @"video_codec_vs", @"video_decode_fs", decoded, planes[0], planes[1], &uniforms, sizeof uniforms);
+            }
+            std::vector<float> a(W * H * 4), b(W * H * 4);
+            const auto region = MTLRegionMake2D(0, 0, W, H);
+            [sampled getBytes:a.data() bytesPerRow:W * 16 fromRegion:region mipmapLevel:0];
+            [decoded getBytes:b.data() bytesPerRow:W * 16 fromRegion:region mipmapLevel:0];
+            float worst = 0, chroma = 0;
+            for (size_t i = 0; i < a.size(); i += 4) {
+                const bool visible = a[i] > .01f && a[i + 1] > .01f && a[i + 2] > .01f && a[i + 3] > .99f &&
+                                     b[i] > .01f && b[i + 1] > .01f && b[i + 2] > .01f && b[i + 3] > .99f;
+                if (!visible)
+                    fprintf(stderr, "swdecode fourcc=%08x frame=%u pixel=%zu native=%g,%g,%g,%g decoded=%g,%g,%g,%g\n",
+                            fourcc, frame, i / 4, a[i], a[i + 1], a[i + 2], a[i + 3], b[i], b[i + 1], b[i + 2], b[i + 3]);
+                require(visible, "software-decoded frame read back black or transparent");
+                chroma = std::max(chroma, std::abs(b[i] - b[i + 1]));
+                for (unsigned c = 0; c < 4; ++c) worst = std::max(worst, std::abs(a[i + c] - b[i + c]));
+            }
+            if (fourcc != 'BGRA')
+                require(chroma > .02f && worst < .02f, "YCbCr companion ignored chroma or disagrees with the video texture");
+            char name[5]{char(fourcc >> 24), char(fourcc >> 16), char(fourcc >> 8), char(fourcc), 0};
+            printf("swdecode %-4s frame %u non-black, plane/native worst %.5f\n", name, frame, worst);
+        }
+    }
+}
+
 // A one-plane format without an IOSurface has no matrix: a heap's or an ordinary texture. Apple's GPU and the codec
 // read the same bytes, and leave the same bytes under the same clear, draw and blend.
 void run_plain(unsigned format)
@@ -564,6 +662,10 @@ int main(int argc, char** argv)
             for (const auto& test : cases) {
                 if (getenv("FORMAT") && atoi(getenv("FORMAT")) != int(test.format)) continue;
                 try { run(test); }
+                catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
+            }
+            if (!getenv("FORMAT")) {
+                try { run_software_decoded_frames(); }
                 catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
             }
             // Every plane layout with every range and matrix it can have, magnified, near its size and minified.

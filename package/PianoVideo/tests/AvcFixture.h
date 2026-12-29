@@ -19,7 +19,7 @@ struct Stream {
   int dpb;            // VUI max_dec_frame_buffering; < 0: no bitstream_restriction
   Bytes sps, pps, avcc;
   Stream(uint32_t w, uint32_t h, uint32_t lvl, uint32_t references = 4, int maxDpb = -1, uint32_t prof = 100, uint32_t coded = 0,
-         uint32_t scale = 60000, uint32_t tick = 1001, bool fixed = true)
+         uint32_t scale = 60000, uint32_t tick = 1001, bool fixed = true, bool fullRange = false, uint32_t reorder = UINT32_MAX)
       : width(w), height(h), codedWidth((w + 15) & ~15u), codedHeight(coded ? coded : (h + 15) & ~15u), profile(prof), level(lvl),
         refs(references), dpb(maxDpb) {
     hevcfixture::Writer s;
@@ -34,12 +34,12 @@ struct Stream {
     if (right || bottom) { s.ue(0); s.ue(right / 2); s.ue(0); s.ue(bottom / 2); }
     s.put(1, 1);              // VUI
     s.put(0, 1); s.put(0, 1); // aspect ratio, overscan
-    s.put(1, 1); s.put(5, 3); s.put(0, 1); s.put(1, 1); s.put(1, 8); s.put(1, 8); s.put(1, 8);  // BT.709 limited range
+    s.put(1, 1); s.put(5, 3); s.put(fullRange, 1); s.put(1, 1); s.put(1, 8); s.put(1, 8); s.put(1, 8);  // BT.709, declared range
     s.put(0, 1);              // chroma location
     s.put(1, 1); s.put(tick, 32); s.put(scale, 32); s.put(fixed, 1);  // timing
     s.put(0, 1); s.put(0, 1); s.put(0, 1);  // NAL HRD, VCL HRD, pic_struct
     s.put(dpb >= 0, 1);
-    if (dpb >= 0) { s.put(1, 1); s.ue(2); s.ue(1); s.ue(16); s.ue(16); s.ue(dpb < 2 ? uint32_t(dpb) : 2); s.ue(uint32_t(dpb)); }
+    if (dpb >= 0) { s.put(1, 1); s.ue(2); s.ue(1); s.ue(16); s.ue(16); s.ue(reorder == UINT32_MAX ? (dpb < 2 ? uint32_t(dpb) : 2) : reorder); s.ue(uint32_t(dpb)); }
     s.end(); sps = nal(0x67, s.data);
     hevcfixture::Writer p;
     p.ue(0); p.ue(0); p.put(profile != 66, 1); p.put(0, 1); p.ue(0); p.ue(0); p.ue(0); p.put(0, 1); p.put(0, 2);
