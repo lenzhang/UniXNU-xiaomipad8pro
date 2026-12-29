@@ -243,10 +243,18 @@ static void dm10(id<MTLDevice> device, char** argv)
     [(NSObject*)encoder forwardInvocation:call];
     require(failures() == beforeUnknown + 1 && !completed.error, "unclassified selector failed the recording");
     [encoder endEncoding];
-    require(![completed resourceStateCommandEncoder] && failures() == beforeUnknown + 2 && !completed.error,
-            "missing command factory must return nil and keep the recording");
-    finish(completed);
-    require(!completed.error, "a missing marker, unknown operation or optional encoder failed the command buffer");
+    require(![completed resourceStateCommandEncoder] && failures() == beforeUnknown + 2,
+            "missing command factory must return nil and count one refusal");
+    NSError* factoryError = completed.error;
+    require(factoryError && [factoryError.domain isEqualToString:MTLCommandBufferErrorDomain] &&
+            [factoryError.localizedDescription isEqualToString:@"Unsupported Direct command resourceStateCommandEncoder"],
+            "missing command factory fails the recording by name");
+    [completed commit];
+    [completed waitUntilCompleted];
+    require(completed.status == MTLCommandBufferStatusError && completed.error &&
+            [completed.error.domain isEqualToString:factoryError.domain] &&
+            [completed.error.localizedDescription isEqualToString:factoryError.localizedDescription],
+            "a missing marker, unknown operation or missing encoder failed the command buffer by name");
 
     require(![texture newSharedTextureHandle] && ![texture newSharedTextureHandle],
             "unsupported texture factory did not return nil");

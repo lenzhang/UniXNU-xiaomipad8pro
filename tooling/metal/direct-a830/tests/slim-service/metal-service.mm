@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Metal's compiler service without the service: loaded into a test process (linked, or DYLD_INSERT_LIBRARIES), it answers
-// both kinds of request the Direct driver makes, and the process can reach no real one.
+// both kinds of request the Direct driver makes; the driver reaches no real one, while Metal's own reference device can.
 //   - An MTLCompiler made for the Direct plugin (libpiano_a830_compiler.dylib) is a stand-in that calls the plugin here and
 //     keeps replies as Metal's cache does. With DIRECT_SERVICE_CACHE=DIRECTORY they outlive the process, as Metal's do; with
 //     DIRECT_SERVICE_DIES=1 every compile that is not in the cache fails.
-//   - A connection to com.apple.MTLCompilerService answers Metal source and stitched requests with the system's compiler
-//     library, called in this process.
+//   - The driver's connection to com.apple.MTLCompilerService answers its Metal source and stitched requests with the
+//     system's compiler library, called in this process. Other clients (Metal's own reference device) get a named
+//     connection too and reach the service.
 // DIRECT_SERVICE_LOG=FILE gets a line per request: its kind ("build", "hit" or Metal's request type), its size and digest,
 // and the reply's.
 #import <Metal/Metal.h>
@@ -187,8 +188,9 @@ static XPC_RETURNS_RETAINED xpc_connection_t connectionCreate(const char* name, 
 {
     if (!name || strcmp(name, "com.apple.MTLCompilerService"))
         return xpc_connection_create(name, queue);
-    // Never resumed as what it is not: an anonymous listener that no one can reach.
-    xpc_connection_t connection = xpc_connection_create(nullptr, queue);
+    // A named connection of the service: Metal's own client sets its instance on it (xpc_connection_set_instance traps on one
+    // made without a name), and its own requests go to the service. The driver's send, answered here, never reaches it.
+    xpc_connection_t connection = xpc_connection_create(name, queue);
     objc_setAssociatedObject(connection, &serviceKey, @YES, OBJC_ASSOCIATION_RETAIN);
     return connection;
 }
