@@ -1722,9 +1722,10 @@ void chargerSwaps()
   CHECK(charge.untilOn(30));
   for (auto &gauge : charge.packs) gauge.socPct = 80;
   charge.ticks(5);
-  CHECK(charge.bus == 5000 && charge.enable == 0 && charge.link.st.hold);
+  CHECK(charge.bus == 9000 && charge.enable == 0 && charge.link.st.hold);
   for (auto &gauge : charge.packs) gauge.socPct = 75;
-  CHECK(charge.untilOn(30) && charge.enable == 1);
+  charge.ticks(4);
+  CHECK(!charge.link.st.hold && charge.bus == 9000 && charge.enable == 1);
   setCable(charge, false);
   CHECK(!charge.contract.valid && !charge.link.st.attached);
   CHECK(!piano_charge_config_transaction(&charge.link.cfg, 1, 80, 75, 2, 0));
