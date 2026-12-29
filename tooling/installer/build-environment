@@ -498,7 +498,8 @@ def tree(work):
     (root / 'etc/resolv.conf').symlink_to('/run/resolv.conf')
     release = (REPO / 'VERSION').read_text().strip()
     (root / 'opt/piano/release.json').write_text(json.dumps(dict(
-        version=release, macos=macos_release.release(), assets=f'{options["release_base"]}/v{release}')) + '\n')
+        version=release, macos=macos_release.release(), archive_sizes=options['archive_sizes'],
+        assets=f'{options["release_base"]}/v{release}')) + '\n')
     if (work / 'prebuilt.sha256').is_file():
         shutil.copyfile(work / 'prebuilt.sha256', root / 'opt/piano/prebuilt.sha256')
     # The USB identity a host installer looks for: Linux's own gadget, with the product name in init.
@@ -570,6 +571,17 @@ def source_files():
     return sorted(set(files))
 
 
+def archive_sizes(sums):
+    """Release archives beside PREBUILT-SHA256SUMS. A standalone sums file may have no accompanying manifest."""
+    if sums:
+        try:
+            manifest = json.loads(Path(sums).with_name('prebuilt-manifest.json').read_text())
+            return {row['filename']: int(row['bytes']) for row in manifest['archives'].values()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return {}
+
+
 def installer_version(session_seconds, prebuilt_sums=None, release_base=None, update_key=None, vendor_firmware=False):
     """Content key covering every pin and file that shapes installer.img. The commit the image records is left out: the files
     it is built from are hashed, so a documentation-only commit keeps a release's installer."""
@@ -579,6 +591,7 @@ def installer_version(session_seconds, prebuilt_sums=None, release_base=None, up
         'environment': LOCK,
         'apfs': [VOLUMES['linux-apfs-rw'], VOLUMES['apfsprogs']],
         'prebuilt': hashlib.sha256(Path(prebuilt_sums).read_bytes()).hexdigest() if prebuilt_sums else None,
+        'archive_sizes': archive_sizes(prebuilt_sums),
         'release_base': release_base,
         'vendor_firmware': vendor_firmware,
         'update_key': hashlib.sha256(update_key.read_bytes()).hexdigest() if update_key else None,
@@ -612,6 +625,7 @@ def stage(work, inputs, args):
         shutil.copyfile(args.update_key, work / 'update-key.pub')
     (work / 'options.json').write_text(json.dumps(dict(
         session_seconds=args.session_seconds, vendor_firmware=args.vendor_firmware, jobs=int(build_inputs.jobs()),
+        archive_sizes=archive_sizes(args.prebuilt_sums),
         revision=subprocess.check_output(['git', '-C', REPO, 'rev-parse', 'HEAD'], text=True).strip(),
         sources=[path.relative_to(REPO).as_posix() for path in source_files()],
         release_base=args.release_base or

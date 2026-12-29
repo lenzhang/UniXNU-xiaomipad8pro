@@ -75,6 +75,7 @@ class Release:
     progress: object = None
     source: str = None     # the release's download URL, or a directory
     sums: Path = SUMS
+    archive_sizes: dict = None
     mirror: Path = None    # a directory of Apple's members, for a test
     published: str = None  # in place of https://raw.githubusercontent.com, for a test: where the UEFI's vendor modules are published
     module: Path = MODULE
@@ -254,7 +255,7 @@ class Making:
     def members(self, directory, disk, offset, room):
         """direct.py make_system: every file from the network, then Apple's system image decrypted straight into its place."""
         release = self.release
-        fetched = transfer.started(release.progress, self.pins.values(), release.source, release.names)
+        fetched = transfer.started(release.progress, self.pins.values(), release.source, release.names, release.archive_sizes)
         cache = directory / 'prebuilt'
         transfer.prebuilt(release.source, release.sums, cache, release.names, fetched)
         images, encrypted = transfer.apple_images(self.source, self.pins, directory / 'apple', fetched, release.mirror)
@@ -353,6 +354,13 @@ def program_records(esp, folder):
     return json.loads(path.read_text())['records'] if path.is_file() else []
 
 
+def update_bytes(archive_sizes=None):
+    """Same-system update, before the network is up. ZIP compression is known only once its directory arrives."""
+    _, members = transfer.apple_members(macos_release.build())
+    archives = tool(PREBUILT.relative_to(REPO))['ARCHIVE_NAMES']
+    return transfer.started(None, [members['KernelCache']], None, [archives[r] for r in ROLES], archive_sizes).total
+
+
 def update(esp, installed, downloads, release):
     """An update that keeps macOS: only Apple's kernel collection and the prebuilt archives are downloaded, into DOWNLOADS (memory); the
     trust cache is the installed system's scan with the new programs. The system disk is neither mounted nor read. ESP: the mounted
@@ -360,7 +368,7 @@ def update(esp, installed, downloads, release):
     esp, downloads = Path(esp), Path(downloads)
     source, members = transfer.apple_members(macos_release.build())
     kernelcache = members['KernelCache']
-    fetched = transfer.started(release.progress, [kernelcache], release.source, release.names)
+    fetched = transfer.started(release.progress, [kernelcache], release.source, release.names, release.archive_sizes)
     cache, work = downloads / 'prebuilt', downloads / 'work'
     transfer.prebuilt(release.source, release.sums, cache, release.names, fetched)
     archive = transfer.download_member(source, kernelcache, downloads, fetched, release.mirror)

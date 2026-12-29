@@ -71,11 +71,14 @@ class Environment:
     env_bytes = 0   # what fetch_env downloaded, for the step's count
     environment = None   # (directory, command line) of the environment the menu starts, for write_menu()
 
+    def own_env(self):
+        own = json.loads(self.path('/etc/piano-installer.json').read_text())
+        return own, env_directory(own['version'], self.path('/proc/cmdline').read_text())
+
     def fetch_env(self, table):
         """This release's installer environment on the ESP, started by the boot menu. It is fetched before the assembly, so that
         nothing after 13 GiB of downloads needs the network, and not when the ESP holds it."""
-        own = json.loads(self.path('/etc/piano-installer.json').read_text())
-        directory = env_directory(own['version'], self.path('/proc/cmdline').read_text())
+        own, directory = self.own_env()
         with self.esp(write=True, table=table) as root:
             if self.channel.run(f'if piano-self-image {shlex.quote(str(root / directory))}; then echo present; fi') == 'present':
                 self.start_env(root, directory)
@@ -89,7 +92,7 @@ class Environment:
 
         def arrived(name, done, total):
             self.env_bytes = done
-            self.events.transferred(name, done, None)   # its total comes with the assembly's
+            return self.events.transferred(name, done, None)   # its total comes with the assembly's
 
         def check(part):
             if sha256:
@@ -143,7 +146,8 @@ class Environment:
         self.check_power()
         self.events.step('download')
         module, release, sums = self.assembly(), self.target_release, self.work / 'PREBUILT-SHA256SUMS'
-        module['download'](release['sums_url'], sums, module['Progress'](None, 'download', 0), lambda part: None)
+        progress = module['Progress'](self.events.transferred, 'download', 0)
+        module['download'](release['sums_url'], sums, progress, lambda part: None)
         sha256 = module['parse_sha256sums'](sums.read_text()).get('installer.img')
         need(sha256, 'PREBUILT-SHA256SUMS lists no installer.img')
         with self.esp(write=True) as root:
@@ -154,4 +158,4 @@ class Environment:
     def transferred(self, name, done, total):
         """The assembly's progress, its download counted on from fetch_env's."""
         before = self.env_bytes if name == 'download' else 0
-        self.events.transferred(name, done + before, total + before)
+        return self.events.transferred(name, done + before, total + before)

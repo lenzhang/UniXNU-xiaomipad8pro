@@ -21,6 +21,13 @@ class Environment(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
 
+    def test_release_archive_sizes_travel_with_the_environment(self):
+        sums = self.folder / 'PREBUILT-SHA256SUMS'
+        self.assertEqual(BUILD['archive_sizes'](sums), {})
+        manifest = self.folder / 'prebuilt-manifest.json'
+        manifest.write_text('{"archives":{"kernel":{"filename":"kernel.tar.zst","bytes":123,"extra":true}}}')
+        self.assertEqual(BUILD['archive_sizes'](sums), {'kernel.tar.zst': 123})
+
     def test_a_module_comes_after_what_it_needs(self):
         needs = dict(wifi='cfg,mhi', cfg='', mhi='bus', bus='', usb='bus')
         modules = {}

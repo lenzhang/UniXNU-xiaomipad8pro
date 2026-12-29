@@ -258,11 +258,14 @@ class ReleaseCheck(unittest.TestCase):
 
     def test_what_a_step_downloads_is_said_before_it(self):
         self.check(lambda: None)
+        self.session.esp = dict(environment=True)
+        self.session.probe = mock.Mock()
+        self.session.probe.assembly.return_value = dict(update_bytes=lambda sizes: 45 << 20)
         sizes = {}
         for mode, change in (('install', None), ('update', None), ('update', dict(to='27.3')), ('update-installer', None)):
             self.session.mode, self.session.change = mode, change
-            sizes[mode, bool(change)] = self.session.wifi()['download_gib']
-        self.assertEqual(sizes, {('install', False): 13.0, ('update', False): 2.0, ('update', True): 13.0, ('update-installer', False): 0.1})
+            sizes[mode, bool(change)] = self.session.wifi()['download_mib']
+        self.assertEqual(sizes, {('install', False): 13312, ('update', False): 45, ('update', True): 13312, ('update-installer', False): 96})
 
 
 if __name__ == '__main__':

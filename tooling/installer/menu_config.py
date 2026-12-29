@@ -108,3 +108,21 @@ def carry_args(shipped, live, new):
     changed = {key: word for key, word in now.items() if was.get(key) != word}
     words = [changed.pop(name(w), w) for w in new.split() if name(w) in now or name(w) not in was]
     return ' '.join(words + list(changed.values()))
+
+
+def set_default_system(text, system):
+    """Change just [boot].default, retaining comments, line endings and every entry."""
+    if system not in parse(text):
+        raise ValueError('No such entry in unixnu.toml')
+    sections = re.split(r'(?m)^(?=[ \t]*\[)', text)
+    for index, section in enumerate(sections):
+        if re.match(r'[ \t]*\[[ \t]*boot[ \t]*\]', section):
+            sections[index] = re.sub(r"""(?m)^([ \t]*default[ \t]*=[ \t]*)(?:"[^"]*"|'[^']*')""",
+                                     lambda match: match[1] + quote(system, 'default'), section, count=1)
+            break
+    updated = ''.join(sections)
+    expected = tomllib.loads(text)
+    expected.setdefault('boot', {})['default'] = system
+    if tomllib.loads(updated) != expected:
+        raise ValueError('Could not change the default system in unixnu.toml')
+    return updated

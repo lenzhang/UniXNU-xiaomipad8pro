@@ -9,6 +9,7 @@ EFI/UniXNU/Installer/install.log once the ESP can be written."""
 import contextlib
 import io
 import json
+from pathlib import Path
 import subprocess
 import sys
 import threading
@@ -20,7 +21,7 @@ import account_recipe
 from network import Network
 from progress import NOMINAL_BYTES, STEPS, Progress, nominal_rate
 import tablet
-from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, need, plan, shares
+from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, plan, shares
 
 sys.path.insert(0, str(REPO / 'tooling/userland/account-setup'))
 import account_seed  # noqa: E402
@@ -72,6 +73,7 @@ class Server(tablet.Events, Network):
         self.account = {}
         self.lang = 'zh'
         self.worker = None
+        self.network_change = threading.Event()
         self.progress = None
         self.last_sent = 0.0
         self.esp_ready = False
@@ -100,9 +102,28 @@ class Server(tablet.Events, Network):
     def report(self, text):
         self.log.write(time.strftime('%H:%M:%S ') + text + '\n')
 
+    def host_present(self):
+        shell = self.options.get('shell')
+        return (shell.path(HOST) if shell else Path(HOST)).exists()
+
+    def yield_to_host(self):
+        """Leave a running local transaction and its completion screen in control of their own restart."""
+        if not self.host_present() or (self.worker and self.worker.is_alive()) or (self.current() or {}).get('screen') == 'done':
+            return False
+        self.checking = None
+        self.send(dict(screen='host_busy'), remember=False)
+        return True
+
+    def watch_host(self):
+        while not self.host_present():
+            time.sleep(1)
+        self.guarded(self.yield_to_host)
+
     # The tablet.
 
     def start(self):
+        if self.yield_to_host():
+            return
         with contextlib.redirect_stdout(self.log):
             try:
                 self.probe = self.make('install', **self.options)
@@ -115,7 +136,7 @@ class Server(tablet.Events, Network):
             except Exception as error:
                 self.fail('check', error)
 
-    def welcome(self):
+    def welcome(self, saved=False):
         probe = self.probe
         battery, charging = probe.power()
         layout = self.present_layout()
@@ -129,9 +150,14 @@ class Server(tablet.Events, Network):
         device = dict(model=probe.model['name'].upper(), ram_gb=round(ram / 1e9 / 4) * 4,
                       disk_gb=min((128, 256, 512, 1024), key=lambda size: abs(size * 1e9 - disk)), battery=battery,
                       charging=charging, systems=systems)
+        installed = dict(version=version, layout=layout, finished=not self.stopped) if layout else None
+        if installed and not self.stopped:
+            installed['boot'] = probe.boot_choices(self.esp, systems)
+            if saved and installed['boot']:
+                installed['boot']['saved'] = True
         return dict(screen='welcome', device=device, version=self.release.get('version'),
                     macos=self.release.get('macos'),
-                    installed=dict(version=version, layout=layout, finished=not self.stopped) if layout else None, modes=modes,
+                    installed=installed, modes=modes,
                     change=probe.macos_change(self.esp['version']) if 'update' in modes and
                     self.esp['version'].get('macos') != self.release.get('macos') else None,
                     update_check=None)
@@ -215,7 +241,8 @@ class Server(tablet.Events, Network):
         return Progress(STEPS['new-macos' if self.change else self.mode], totals)
 
     def show_progress(self):
-        self.send(dict(self.progress.message(), mode=self.mode))
+        battery, charging = self.probe.power()
+        self.send(dict(self.progress.message(), mode=self.mode, battery=battery, charging=charging))
 
     # Events from the transaction (tablet.Events).
 
@@ -227,6 +254,8 @@ class Server(tablet.Events, Network):
         self.show_progress()
 
     def transferred(self, name, done, total):
+        if name == 'download' and self.network_change.is_set():
+            return False
         if name == 'assemble' and total:
             # The assembly counts its stages, not bytes: weigh them as the step's nominal bytes.
             done, total = NOMINAL_BYTES['assemble'] * done // total, NOMINAL_BYTES['assemble']
@@ -256,16 +285,18 @@ class Server(tablet.Events, Network):
         finally:
             # A final log copy can run after TabletInstaller.run has restored the disk to read-only.
             if not in_transaction:
+                installer.esp_checked = False
                 installer.channel.run('blockdev --setro ' + tablet.CFG['disk'])
 
     # The transaction.
 
     def run(self):
-        self.progress = self.new_progress()
-        self.show_progress()
         try:
-            need(not self.probe.path(HOST).exists(), 'A computer is working on this tablet over USB. '
-                 'Finish there, or restart the tablet to install here')
+            if self.host_present():
+                self.send(dict(screen='host_busy'), remember=False)
+                return
+            self.progress = self.new_progress()
+            self.show_progress()
             with contextlib.redirect_stdout(self.log):
                 options = dict(self.options, events=self)
                 options['layout'] = self.layout
@@ -277,12 +308,23 @@ class Server(tablet.Events, Network):
                     options['target_release'] = self.target_release
                 self.installer = self.make(self.mode, **options)
                 self.installer.run()
+            self.flush_log()
+        except InterruptedError as error:
+            if not self.network_change.is_set():
+                self.fail(self.active_step(), error)
+                return
+            # The installer has released its mounts and restored read-only access. Require a new confirmation.
+            self.progress = None
+            self.history.pop()
+            if self.mode == 'update':
+                self.esp = self.probe.read_esp()
+            self.send(self.wifi(networks=self.scan()))
+            return
         except Exception as error:
             self.fail(self.active_step(), error)
             return
         self.progress.finish()
         self.show_progress()
-        self.flush_log()
         # The interface sends reboot when its countdown ends or the button is pressed; no countdown over a note to read.
         unmarked = self.installer.boot_unmarked
         self.send(dict(screen='done', mode=self.mode,
@@ -297,7 +339,11 @@ class Server(tablet.Events, Network):
 
     def fail(self, step, error):
         self.report('ERROR ' + ''.join(traceback.format_exception(error)))
-        self.flush_log()
+        try:
+            self.flush_log()
+        except Exception as cleanup:
+            self.report(f'Could not restore read-only access: {cleanup}')
+            error = cleanup
         detail = ' '.join(str(error).split())[:300] or type(error).__name__
         self.send(dict(screen='error', step=step, detail=detail, log=tablet.LOG if self.esp_ready else None))
 
@@ -318,15 +364,30 @@ class Server(tablet.Events, Network):
         self.mark()
         kind = action.get('action')
         self.report('ACTION ' + kind)
-        if self.worker and self.worker.is_alive() and kind not in ('lang',):
+        if self.worker and self.worker.is_alive() and kind != 'lang':
+            if kind == 'change_network' and self.active_step() == 'download':
+                self.network_change.set()
             return
         screen = (self.current() or {}).get('screen')
         if kind == 'lang':
             # The interface switches by itself; the language goes into the log only.
             self.lang = action.get('value', self.lang)
             return
+        if self.yield_to_host():
+            return
         self.checking = None   # any other action leaves the welcome screen, or asks anew
-        if kind == 'check_update':
+        if kind == 'default_system' and screen == 'welcome':
+            boot = (self.current()['installed'] or {}).get('boot')
+            target = action.get('value')
+            if boot and target in boot['systems'] and target != boot['default']:
+                self.history.clear()   # Retry must re-read the menu even if unmount failed after the rename.
+                with contextlib.redirect_stdout(self.log):
+                    self.probe.set_default_system(target)
+                    self.esp = self.probe.read_esp()
+                if self.esp.get('default') != target:
+                    raise RuntimeError('Could not verify the default system on the ESP')
+                self.send(self.welcome(saved=True))
+        elif kind == 'check_update':
             self.mode = 'check-update'
             self.change = self.target_release = None
             if self.online():
@@ -368,6 +429,7 @@ class Server(tablet.Events, Network):
         elif kind == 'wifi_connect':
             self.connect(action['ssid'], action.get('psk', ''), action.get('proxy', ''))
         elif kind == 'confirm' and screen == 'confirm':
+            self.network_change.clear()
             self.worker = threading.Thread(target=self.run, daemon=True)
             self.worker.start()
         elif kind in ('back', 'retry'):
@@ -375,7 +437,6 @@ class Server(tablet.Events, Network):
         elif kind in ('reboot', 'poweroff') and not self.stopping:
             # The countdown and the button may both send it: the first one counts.
             self.stopping = True
-            self.flush_log()
             self.reboot_command(kind)
 
     def back(self):
@@ -387,6 +448,7 @@ class Server(tablet.Events, Network):
             self.progress = None
             if self.mode == 'update':
                 self.change = self.probe.new_macos()   # none is left once the new system was committed
+                self.esp = self.probe.read_esp()
             if self.needs_network() and not self.online():
                 self.send(self.wifi(networks=self.scan()))
             else:
@@ -410,6 +472,7 @@ def main():
 
     server = Server(send, release=release)
     server.start()
+    threading.Thread(target=server.watch_host, daemon=True).start()
     for line in ui.stdout:
         try:
             action = json.loads(line)

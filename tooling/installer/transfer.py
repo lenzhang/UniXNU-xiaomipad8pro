@@ -301,10 +301,14 @@ def decryption_key(member, archive, mirror=None):
     return apple_aea.archive_key(values, pem)
 
 
-def started(callback, members, source, names=()):
+def started(callback, members, source, names=(), archive_sizes=None):
     """The Progress of a download of MEMBERS and of the archives NAMES from SOURCE."""
-    local = [Path(source) / name for name in names]
-    archives = sum(path.stat().st_size for path in local) if local and Path(str(source)).is_dir() else PREBUILT
+    if names and source and Path(source).is_dir():
+        archives = sum((Path(source) / name).stat().st_size for name in names)
+    elif names and archive_sizes and all(name in archive_sizes for name in names):
+        archives = sum(archive_sizes[name] for name in names)
+    else:
+        archives = PREBUILT
     return Progress(callback, 'download', archives + sum(m.get('compressed', m['bytes']) for m in members))
 
 

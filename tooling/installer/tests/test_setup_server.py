@@ -5,6 +5,8 @@
 """The installer's main process, from the interface's actions to the storage: every message checked against the format the interface
 reads."""
 import json
+import os
+import threading
 from unittest import mock
 
 from tablet_files import Case, Fastboot, Release, Shell, tablet
@@ -26,10 +28,11 @@ class Protocol(Case):
                     'change': (dict, NONE), 'update_check': (dict, NONE)},
         'layouts': {'disk_gb': int, 'options': list, 'selected': str, 'region': str, 'regions': list},
         'account': {'error': (str, NONE)},
-        'wifi': {'networks': list, 'connecting': (str, NONE), 'error': (str, NONE), 'download_gib': (int, float)},
+        'wifi': {'networks': list, 'connecting': (str, NONE), 'error': (str, NONE), 'download_mib': int},
         'confirm': {'mode': str, 'erase': list, 'keep': list, 'sizes': list, 'minutes': int, 'reserved': list,
                     'change': (dict, NONE), 'target_version': (str, NONE)},
-        'progress': {'mode': str, 'percent': int, 'eta_s': (int, NONE), 'steps': list},
+        'host_busy': {},
+        'progress': {'battery': (int, NONE), 'charging': bool, 'mode': str, 'percent': int, 'eta_s': (int, NONE), 'steps': list},
         'done': {'mode': str, 'reboot_in': int, 'reserved': list, 'unmarked': bool},
         'error': {'step': str, 'detail': str, 'log': (str, NONE)},
     }
@@ -245,10 +248,9 @@ class Protocol(Case):
         driven.touch()
         before = list(t.log)
         self.act(server, dict(action='confirm'))
-        self.assertEqual((self.check(sent[-1])['screen'], t.log), ('error', before))
-        self.assertIn('over USB', json.loads(sent[-1])['detail'])
+        self.assertEqual((self.check(sent[-1]), t.log), (dict(screen='host_busy'), before))
         driven.unlink()
-        self.act(server, dict(action='back'), dict(action='confirm'))
+        self.act(server, dict(action='confirm'))
         self.assertEqual(self.check(sent[-1]), dict(screen='done', mode='install', reboot_in=setup.REBOOT_SECONDS, reserved=[], unmarked=False))
         # The retry carried on: the table and the ESP were not made twice.
         self.assertEqual([entry[0] for entry in t.log if entry[0] in ('table', 'mkfs.fat')], ['table', 'mkfs.fat'])
@@ -262,6 +264,194 @@ class Protocol(Case):
         t.changes = 0
         self.act(server, dict(action='confirm'))
         self.assertEqual((self.check(sent[-1])['screen'], json.loads(sent[-1])['step'], t.changes), ('error', 'check', 0))
+
+
+    def test_progress_refreshes_battery_and_power(self):
+        t = self.tablet()
+        server, sent = self.server(t)
+        server.mode = 'install'
+        server.progress = server.new_progress()
+        for level, plugged in ((74, False), (75, True), (None, True), (0, False)):
+            t.power(level or 0, plugged)
+            if level is None:
+                (t.root / 'sys/class/power_supply/battery/capacity').unlink()
+            server.show_progress()
+            frame = self.check(sent[-1])
+            self.assertEqual((frame['battery'], frame['charging']), (level, plugged))
+
+    def test_host_takes_over_during_a_release_check(self):
+        waiting, reboots = threading.Event(), []
+
+        def latest():
+            waiting.wait(10)
+            return dict(version='9.0.0')
+        server, sent = self.server(self.tablet(), latest_release=latest, reboot=reboots.append)
+        server.online = lambda: True
+        watch = threading.Thread(target=server.watch_host, daemon=True)
+        watch.start()
+        self.act(server, dict(action='check_update'))
+        check = server.checking
+        server.probe.path(setup.HOST).touch()
+        watch.join(10)
+        self.assertEqual(self.check(sent[-1]), dict(screen='host_busy'))
+        shown = len(sent)
+        waiting.set()
+        check.join(10)
+        for kind in ('reboot', 'poweroff', 'confirm', 'back', 'wifi_scan', 'check_update'):
+            server.handle(dict(action=kind))
+        self.assertEqual({self.check(line)['screen'] for line in sent[shown:]}, {'host_busy'})
+        self.assertEqual(reboots, [])
+
+    def test_host_leaves_local_transaction_and_result_alone(self):
+        working, reboots = threading.Event(), []
+        server, sent = self.server(self.tablet(), reboot=reboots.append)
+        server.worker = threading.Thread(target=working.wait, daemon=True)
+        server.worker.start()
+        server.probe.path(setup.HOST).touch()
+        server.watch_host()
+        server.handle(dict(action='reboot'))
+        self.assertEqual((len(sent), reboots), (1, []))
+        working.set()
+        server.worker.join()
+        server.send(dict(screen='done'))
+        server.watch_host()
+        server.handle(dict(action='reboot'))
+        self.assertEqual((len(sent), reboots), (2, ['reboot']))
+
+    def interrupt_download(self, cleanup_error=False):
+        t = self.tablet()
+        release = Release(t)
+        assemble = release.assemble
+
+        def slow(**kwargs):
+            server.handle(dict(action='change_network'))
+            server.handle(dict(action='change_network'))
+            if cleanup_error:
+                run = server.probe.channel.run
+
+                def fail_restore(command, *args, **kwargs):
+                    if command.startswith('blockdev --setro'):
+                        raise RuntimeError('could not restore read-only')
+                    return run(command, *args, **kwargs)
+                server.probe.channel.run = fail_restore
+            if kwargs['release'].progress('download', 1, 2) is False:
+                raise InterruptedError('download interrupted')
+
+        def resume(**kwargs):
+            self.assertIsNone(kwargs['release'].progress('download', 1, 2))
+            server.step('assemble')
+            server.handle(dict(action='change_network'))
+            self.assertFalse(server.network_change.is_set())
+            return assemble(**kwargs)
+
+        release.assemble = slow
+        server, sent = self.server(t, release=release)
+        server.online = lambda: True
+        self.act(server, dict(action='mode', value='install'), dict(action='layout', id='macos', region='en_GB'),
+                 dict(action='default_account'), dict(action='confirm'))
+        server.options['assembly']['assemble'] = resume
+        return server, sent, t
+
+    def test_change_network_waits_for_cleanup_and_confirmation(self):
+        server, sent, t = self.interrupt_download()
+        self.assertEqual(self.check(sent[-1])['screen'], 'wifi')
+        self.assertFalse(server.probe.channel.writable)
+        self.assertFalse((server.installer.work / 'recipe.toml').exists())
+        before = list(t.log)
+        with mock.patch.dict(os.environ), mock.patch('socket.create_connection'):
+            self.act(server, dict(action='wifi_connect', ssid='other', proxy='proxy.example:8080'))
+            self.assertEqual(os.environ['https_proxy'], 'http://proxy.example:8080')
+            self.assertEqual((self.check(sent[-1])['screen'], t.log), ('confirm', before))
+            self.act(server, dict(action='confirm'))
+        self.assertEqual(self.check(sent[-1])['screen'], 'done')
+        self.assertTrue(server.installer.resumed)
+        self.assertFalse(any(e[0] in ('table', 'mkfs.fat') for e in t.log[len(before):]))
+        self.assertFalse(server.probe.channel.writable)
+
+    def test_change_network_does_not_hide_cleanup_failure(self):
+        _, sent, _ = self.interrupt_download(cleanup_error=True)
+        error = self.check(sent[-1])
+        self.assertEqual((error['screen'], error['detail']), ('error', 'could not restore read-only'))
+
+    def boot_tablet(self, mask):
+        t = self.installed()
+        menu = t.data('esp') / tablet.MENU
+        menu.write_text(menu.read_text().replace('default = "macos"', 'default = "macos" # keep') +
+                        '[[entry]]\nid = "linux"\ntype = "linux"\ntitle = "Ubuntu"\n[extra]\ndefault = "other"\n')
+        chosen = t.root / 'proc/device-tree/chosen'
+        chosen.mkdir(parents=True)
+        (chosen / 'piano,installed-os').write_bytes(mask.to_bytes(4, 'big'))
+        return t
+
+    def test_default_changes_only_the_menu_default(self):
+        for mask, target in ((6, 'android'), (14, 'linux')):
+            t, reboots = self.boot_tablet(mask), []
+            before = t.files()
+            server, sent = self.server(t, reboot=reboots.append)
+            self.act(server, dict(action='default_system', value='macos'))
+            self.assertFalse(server.probe.channel.checked)
+            self.act(server, dict(action='default_system', value=target))
+            boot = self.check(sent[-1])['installed']['boot']
+            self.assertEqual((boot['default'], boot['saved'], reboots), (target, True, []))
+            before[tablet.MENU] = before[tablet.MENU].replace(b'default = "macos"', f'default = "{target}"'.encode())
+            self.assertEqual(t.files(), before)
+            self.assertEqual(len(server.probe.channel.checked), 1)
+            self.assertFalse(server.probe.channel.writable)
+            self.act(server, dict(action='reboot'))
+            self.assertEqual(reboots, ['reboot'])
+
+    def test_default_choices_follow_boot_menu_inventory(self):
+        for mask in (4, 6):
+            t = self.boot_tablet(mask)
+            menu = t.data('esp') / tablet.MENU
+            menu.write_text(tablet.menu_config.set_default_system(menu.read_text(), 'linux'))
+            server, sent = self.server(t)
+            boot = self.check(sent[-1])['installed'].get('boot')
+            self.assertEqual(boot, None if mask == 4 else dict(systems=['macos', 'android'], default='macos'))
+            for value in ('linux', 'maint-linux', 'reset'):
+                self.act(server, dict(action='default_system', value=value))
+            self.assertFalse(server.probe.channel.checked)
+
+    def test_failed_default_write_keeps_the_live_menu(self):
+        for failure in ('power', 'fsync', 'readback'):
+            t = self.boot_tablet(6)
+            before = t.files()[tablet.MENU]
+            server, sent = self.server(t)
+            if failure == 'power':
+                t.power(1, False)
+            with mock.patch.object(os, 'fsync', side_effect=OSError('disk full') if failure == 'fsync' else None), \
+                    mock.patch.object(tablet, 'digest', side_effect=['expected', 'wrong'] if failure == 'readback' else tablet.digest):
+                self.act(server, dict(action='default_system', value='android'))
+            error = self.check(sent[-1])
+            self.assertEqual(error['screen'], 'error')
+            self.assertIn({'power': 'Battery', 'fsync': 'disk full', 'readback': 'reads back differently'}[failure], error['detail'])
+            self.assertEqual(t.files()[tablet.MENU], before)
+            self.assertFalse(server.probe.channel.writable)
+            self.act(server, dict(action='retry'))
+            self.assertEqual(self.check(sent[-1])['installed']['boot']['default'], 'macos')
+
+    def test_retry_reprobes_after_default_rename(self):
+        server, sent = self.server(self.boot_tablet(6))
+        with mock.patch.object(server.probe, 'read_esp', return_value={}):
+            self.act(server, dict(action='default_system', value='android'))
+            self.assertEqual(self.check(sent[-1])['screen'], 'error')
+        self.act(server, dict(action='retry'))
+        boot = self.check(sent[-1])['installed']['boot']
+        self.assertEqual(boot['default'], 'android')
+        self.assertNotIn('saved', boot)
+
+    def test_update_counts_only_needed_archives_and_missing_environment(self):
+        t = self.installed()
+        server, sent = self.server(t)
+        server.release['archive_sizes'] = {f'piano-prebuilt-{role}.tar.zst': mib << 20 for role, mib in
+                                           [('kernel', 8), ('kexts', 3), ('setup', 4), ('userland', 22)]}
+        kernel = tablet.fields(tablet.macos_release.PINS)['members']
+        size = next(m['size'] for m in kernel if m['component'] == 'KernelCache') + (15 << 20)
+        self.act(server, dict(action='mode', value='update'))
+        self.assertEqual(self.check(sent[-1])['download_mib'], size >> 20)
+        (t.data('esp') / server.probe.own_env()[1] / 'Image').unlink()
+        server.esp = server.probe.read_esp()
+        self.assertEqual(server.download_bytes(), size + tablet.board.BOOT_BYTES)
 
 
 if __name__ == '__main__':

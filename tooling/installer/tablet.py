@@ -30,6 +30,7 @@ import shutil
 import struct
 import tarfile
 import tempfile
+import tomllib
 
 import account_recipe
 import board
@@ -64,11 +65,6 @@ MIN_BATTERY = 30
 MODES = ('update', 'reinstall-macos', 'install', 'restore-android', 'update-installer')
 RELEASE = Path('/opt/piano/release.json')
 PAGE = 4096
-
-
-def assets():
-    """Where this version's release assets are, as the environment records it; None leaves the published release."""
-    return json.loads(RELEASE.read_text()).get('assets') if RELEASE.is_file() else None
 
 
 def digest(path):
@@ -241,18 +237,51 @@ class TabletInstaller(Environment):
                 try:
                     menu = (root / MENU).read_text()
                     found['menu'] = menu_config.parse(menu)
+                    found['default'] = tomllib.loads(menu).get('boot', {}).get('default')
                     folder = menu_config.macos_folder(menu)
                 except (OSError, ValueError):
                     folder = None   # none, or one edited into something the boot menu does not read either
                 if folder and (root / folder / 'VERSION').is_file():
                     found['version'] = fields(root / folder / 'VERSION') or None
                 found['identity'] = self.installed_identity(root, folder) is not None
+                _, directory = self.own_env()
+                found['environment'] = all((root / directory / name).is_file() for name in environment.ENV)
                 if 'backup' in found:
                     android = root / BACKUP / 'android'
                     found['android'] = all((android / (name + '.img')).is_file() for name in TRIPLET)
                 return found
         except RuntimeError:
             return {}
+
+    def boot_choices(self, esp, systems):
+        # The menu checks boot files too: a Linux partition alone can still be empty.
+        # firmware/bootmenu/guard/stage0_handoff.h: STAGE0_OS_* bits in a big-endian FDT cell.
+        bits = {'android': 1 << 1, 'macos': 1 << 2, 'linux': 1 << 3}
+        try:
+            raw = self.path('/proc/device-tree/chosen/piano,installed-os').read_bytes()
+        except OSError:
+            return None
+        if len(raw) != 4:
+            return None
+        mask = int.from_bytes(raw, 'big')
+        choices = [s for s in esp.get('menu', ()) if s in systems and mask & bits.get(s, 0)]
+        if len(choices) > 1:
+            # BootHandoff.h: boot_filter_installed_indices selects the first remaining entry.
+            return dict(systems=choices, default=esp['default'] if esp['default'] in choices else choices[0])
+
+    def set_default_system(self, system):
+        self.check_power()
+        try:
+            with self.esp(write=True) as root:
+                menu = root / MENU
+                updated = menu_config.set_default_system(menu.read_bytes().decode(), system)
+                # put_bytes verifies its destination. Keep the live menu until that check passes.
+                candidate = MENU + '.tmp'
+                self.put_bytes(root, candidate, updated.encode())
+                (root / candidate).replace(menu)
+        finally:
+            self.esp_checked = False
+            self.channel.run('blockdev --setro ' + CFG['disk'])
 
     @staticmethod
     def installed_identity(root, folder):
@@ -530,9 +559,10 @@ class TabletInstaller(Environment):
 
     def release(self, out, menu):
         """What the assembly makes the boot files for (assembly.Release)."""
+        metadata = fields(RELEASE)
         return self.assembly()['Release'](
             identity=identity.load(self.identity_file().read_bytes()), hw_serial=self.args.serial, menu=menu, shell=self.channel,
-            out=out, progress=self.transferred, source=assets())
+            out=out, progress=self.transferred, source=metadata.get('assets'), archive_sizes=metadata.get('archive_sizes'))
 
     def menu_for(self, text, shipped=''):
         """assembly.Release's MENU over TEXT, the menu there is. The user's changes of the macOS entry's arguments are carried: SHIPPED is

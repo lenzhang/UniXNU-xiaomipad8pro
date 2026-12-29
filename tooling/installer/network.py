@@ -73,12 +73,15 @@ class Network:
     def download_bytes(self):
         if self.mode in ('check-update', 'update-installer'):
             return progress.INSTALLER_DOWNLOAD_BYTES
-        return progress.UPDATE_DOWNLOAD_BYTES if self.mode == 'update' and not self.change else progress.NOMINAL_BYTES['download']
+        if self.mode == 'update' and not self.change:
+            archives = self.probe.assembly()['update_bytes'](self.release.get('archive_sizes'))
+            return archives + (0 if self.esp.get('environment') else progress.INSTALLER_DOWNLOAD_BYTES)
+        return progress.NOMINAL_BYTES['download']
 
     def wifi(self, networks=None, connecting=None, error=None):
         previous = self.current() if self.current() and self.current()['screen'] == 'wifi' else {}
         return dict(screen='wifi', networks=networks if networks is not None else previous.get('networks', []),
-                    connecting=connecting, error=error, download_gib=round(self.download_bytes() / progress.GIB, 1))
+                    connecting=connecting, error=error, download_mib=self.download_bytes() >> 20)
 
     def online(self):
         try:
