@@ -1,6 +1,6 @@
 SPDX-License-Identifier: APSL-2.0
 Origin: onepluspad-2pro-macos 8a3f9a214cbf8dd4692e874f22470cc2706f5090
 kernel/patches/xnu-12377.121.6/local/arm64-keep-a-rail-s-proxy-votes-when-the-HLOS-votes-again.patch
--> 0215-k27-rpmh-proxy-votes.patch (osfmk/arm64/piano_pm.c, piano_rpmh.h).
+-> 0224-k27-rpmh-proxy-votes.patch (osfmk/arm64/piano_pm.c, piano_rpmh.h).
 Terms in LICENSES/APSL-2.0.txt. The original notice is in the header created by 0205.
 The local tests exercise the API in the Piano suspend model and the GPU register model.

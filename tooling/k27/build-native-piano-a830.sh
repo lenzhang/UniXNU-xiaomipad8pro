@@ -65,7 +65,7 @@ rm -f "$O"/*.o
 # never attaches): externalize the two so kc-build.py resolve_native() takes the kernel's symbols. armcpu_spi_mask (the lines off
 # for the GPU's sleep) has no default in the driver at all; check-kext-imports.py below fails the build when the kernel lacks one of them.
 # The same rule applies to the display hand-off, which NativeGopDisplay exports, and to the DRV-2 owner word and the kernel RPMh helpers
-# for applying proxy votes and recording finished votes in the sleep and wake sets (k27 0205, 0215).
+# for applying proxy votes and recording finished votes in the sleep and wake sets (k27 0205, 0224).
 python3 "$D/tooling/k27/coalesce-weak.py" "$O/obj/objects.json" "$O" --externalize armcpu_spi_attach --externalize armcpu_spi_count \
   --externalize sm8750_rpmh_drv2_owner --externalize piano_rpmh_record_active_locked --externalize piano_rpmh_active_word_locked \
   --externalize piano_rpmh_retain_active_locked --externalize piano_rpmh_pending_active_locked \
