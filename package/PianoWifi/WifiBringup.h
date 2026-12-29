@@ -781,15 +781,19 @@ inline int linkUp(LinkState &l, PowerState &p, const Hw &hw, const Options &opt)
     if (hw.vote_lock) hw.vote_lock(hw.ctx, 0);
   }
   l.collapseAfter = rd(hw, kWinGcc, kGccCollapse);
+  // Both domains have POLL_CFG_GDSCR in Linux (gcc-sm8750.c): up is CFG_GDSCR's POWER_UP_COMPLETE, not the raw PWR_ON bit
+  // alone; accessing PARF/DBI before that handshake completes can abort.
   unsigned polls = 0;
-  const bool up = waitSet(hw, kWinGcc, kGccPcie0Gdsc, kGdscPwrOn, 100, 10, &polls) &&
-                  waitSet(hw, kWinGcc, kGccPcie0PhyGdsc, kGdscPwrOn, 100, 10, nullptr);
+  const bool up = waitSet(hw, kWinGcc, kGccPcie0Gdsc + kGdscCfgOff, kGdscPowerUpComplete, 1000, 10, &polls) &&
+                  waitSet(hw, kWinGcc, kGccPcie0PhyGdsc + kGdscCfgOff, kGdscPowerUpComplete, 1000, 10, nullptr);
   l.gdscPolls = polls;
   l.gdsc = rd(hw, kWinGcc, kGccPcie0Gdsc);
-  l.gdscCfg = rd(hw, kWinGcc, kGccPcie0Gdsc + 4);
+  l.gdscCfg = rd(hw, kWinGcc, kGccPcie0Gdsc + kGdscCfgOff);
   l.phyGdsc = rd(hw, kWinGcc, kGccPcie0PhyGdsc);
-  l.phyGdscCfg = rd(hw, kWinGcc, kGccPcie0PhyGdsc + 4);
-  if (!up || !gdscOn(l.gdsc) || !gdscOn(l.phyGdsc)) return failed(kStepGdsc, kErrGdsc);
+  l.phyGdscCfg = rd(hw, kWinGcc, kGccPcie0PhyGdsc + kGdscCfgOff);
+  if (!up || !gdscOn(l.gdsc) || !gdscOn(l.phyGdsc) || !(l.gdscCfg & kGdscPowerUpComplete) ||
+      !(l.phyGdscCfg & kGdscPowerUpComplete))
+    return failed(kStepGdsc, kErrGdsc);
   if (stop(kStepGdsc)) return kErrStopped;
 
   // Sources first (an RCG takes a new CFG when CMD bit 0 is set), the pipe mux parked on the TCXO until the PHY drives its pipe

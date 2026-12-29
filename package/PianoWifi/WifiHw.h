@@ -263,6 +263,7 @@ constexpr uint32_t kBar0BytesExpected = 0x200000;   // 2 MiB on WCN7850 (sheng);
 // warm-boot entry word cleared and the reset cause read (it clears on read), the SoC's global reset pulsed (bit 0 of BAR0 +
 // 0x3008, 10 ms each way; the window register is lost and written again), then MHICTRL's reset bit and 10 ms. Before 2026-11-12's
 // fourth round only the last four ran, and only with piano-wifi-socreset=1; now the whole recipe is the default (docs §10.23).
+constexpr uint32_t kChipSocWakePcieLocal = 0x3004, kChipForceWakeMs = 5;   // ath12k_pci_force_wake: UMAC awake handshake
 constexpr uint32_t kChipSocGlobalReset = 0x3008, kChipSocGlobalResetBit = 1u << 0, kChipSocResetMs = 10;
 constexpr uint32_t kChipPcieIntAllClear = 0x01e08228, kChipWlaonWarmSwEntry = 0x01f80504, kChipWlaonResetCause = 0x01f8060c;
 constexpr uint32_t kChipParfLtssm = 0x01e081b0, kChipParfLtssmValue = 0x111, kChipGccHotReset = 0x01e65304,

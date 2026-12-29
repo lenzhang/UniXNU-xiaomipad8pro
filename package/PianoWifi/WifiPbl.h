@@ -70,6 +70,57 @@ inline void chipSwReset(const ChipIo &io, Delay delayMs, ChipReset &r)
   r.mhiStatusAfter = rd(kMhiStatus);
 }
 
+// The endpoint quiesced at a power-down while AMSS/UMAC is alive, in ath12k_pci_power_down's order (behaviour only): force the
+// wake handshake (PCIE_SOC_WAKE_PCIE_LOCAL 0x3004 = 1, 5 ms), the owner's MSI off, stop MHI (MHI RESET, wait for the device to
+// clear it, BHI_INTVEC = 0, wait READY unless PBL; skipped in RDDM or a SYSERR, as mhi_power_down does), then chipSwReset.
+// Linux's MHI_POWER_ON calibration path runs the whole power-down, so the calibration restart needs it too.
+constexpr unsigned kChipMhiStopPolls = 25;   // 1 ms polls: 25 ms bound for the reset ack and READY, as Linux bounds them
+struct ChipQuiesce {
+  bool forceWoke = false, msiOff = false, mhiResetTried = false, mhiResetCleared = false, mhiStopped = false, done = false;
+  uint32_t mhiCtrlBefore = 0, mhiCtrlAfter = 0, mhiStatusBefore = 0, mhiStatusAfter = 0, ee = 0;
+  unsigned mhiPolls = 0;
+  ChipReset reset;
+};
+template <class Delay, class MsiOff>
+inline void chipQuiesceEndpoint(const ChipIo &io, Delay delayMs, uint32_t bhiOff, MsiOff msiOff, ChipQuiesce &q)
+{
+  auto rd = [&](uint32_t a) { return io.read(io.ctx, a); };
+  auto wr = [&](uint32_t a, uint32_t v) { io.write(io.ctx, a, v); };
+  renew(q);
+  wr(kChipSocWakePcieLocal, 1);
+  delayMs(kChipForceWakeMs);
+  q.forceWoke = true;
+  if (msiOff()) q.msiOff = true;
+  q.mhiStatusBefore = rd(kMhiStatus);
+  q.ee = bhiOff ? rd(bhiOff + kBhiExecEnv) : 0;
+  const uint32_t state = (q.mhiStatusBefore >> kMhiStateShift) & 0xffu;
+  const bool fatal = q.mhiStatusBefore == 0xffffffffu || (q.mhiStatusBefore & kMhiStatusSysErr) || state == 0xffu;
+  if (!fatal && q.ee != 3u) {                 // not RDDM (3): MHI RESET stops the device's DMA
+    q.mhiResetTried = true;
+    q.mhiCtrlBefore = rd(kMhiCtrl);
+    wr(kMhiCtrl, q.mhiCtrlBefore | kMhiCtrlReset);
+    for (unsigned i = 0; i <= kChipMhiStopPolls; ++i) {
+      q.mhiCtrlAfter = rd(kMhiCtrl);
+      if (!(q.mhiCtrlAfter & kMhiCtrlReset)) { q.mhiResetCleared = true; break; }
+      if (i < kChipMhiStopPolls) { ++q.mhiPolls; delayMs(1); }
+    }
+    if (bhiOff) wr(bhiOff + kBhiIntVec, 0);   // the reset clears it; the MHI host programs it again
+    q.ee = bhiOff ? rd(bhiOff + kBhiExecEnv) : q.ee;
+    if (!bhiOff || q.ee != 0u) {               // not PBL: wait for MHISTATUS READY
+      for (unsigned i = 0; i <= kChipMhiStopPolls; ++i) {
+        q.mhiStatusAfter = rd(kMhiStatus);
+        if (q.mhiStatusAfter & kMhiStatusReady) break;
+        if (i < kChipMhiStopPolls) { ++q.mhiPolls; delayMs(1); }
+      }
+    } else {
+      q.mhiStatusAfter = rd(kMhiStatus);
+    }
+  }
+  q.mhiStopped = true;
+  chipSwReset(io, delayMs, q.reset);
+  q.done = true;
+}
+
 // io reaches chip addresses (BAR0 directly below 0x80000, the rest through the window register); delayMs sleeps. bhiOff is the BHI
 // block's offset (for the execution environment read at the end).
 template <class Delay>

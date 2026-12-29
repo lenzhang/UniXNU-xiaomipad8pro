@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Mon, 28 Dec 2026 12:00:00 +0800
+Subject: [PATCH] k27 0213: platform error panics name the faulting pc, esr and far
+
+SPDX-License-Identifier: APSL-2.0
+
+arm64_platform_error leaves an unhandled platform error to
+arm64_implementation_specific_error, which panicked with the constant string
+"Unhandled implementation specific error" and discarded state, esr and far. A
+synchronous external abort on a kernel load/store (2026-12-28, 11,924 ms boot,
+reached through arm64_platform_error.cold.1) therefore left the faulting PC,
+address and ESR out of the console and the 0175 panic record. Name pc, lr, esr
+and far in that panic string so the next platform error identifies the exact
+access on its first hit.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -554,7 +554,8 @@ static void
+ arm64_implementation_specific_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far)
+ {
+-#pragma unused (state, esr, far)
+-	panic_plain("Unhandled implementation specific error\n");
++	panic_plain("Unhandled implementation specific error: esr 0x%016llx far 0x%016llx pc 0x%016llx lr 0x%016llx\n",
++	    (unsigned long long)esr, (unsigned long long)far, (unsigned long long)get_saved_state_pc(state),
++	    (unsigned long long)get_saved_state_lr(state));
+ }
+
+ #if CONFIG_KERNEL_INTEGRITY

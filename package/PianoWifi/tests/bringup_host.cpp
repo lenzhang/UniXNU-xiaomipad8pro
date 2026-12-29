@@ -66,6 +66,8 @@ struct Model {
   unsigned voteLocks = 0, badAccess = 0, pmicReads = 0, cfgPolls = 0;
   // what the model does
   bool gdscUp = true, branches = true, phyReady = true, trains = true, atuEnables = true, rcgStuck = false;
+  bool gdscCfgNever = false;                   // raw PWR_ON rises, POLL_CFG_GDSCR's POWER_UP_COMPLETE never does
+  unsigned gdscCfgReads = 0, gdscCfgAfter = 1; // CFG_GDSCR reads before POWER_UP_COMPLETE appears
   uint32_t stuckTlmmOutput = ~0u;
   unsigned pendingIdPolls = 2, trainAfterMs = 5;
   uint32_t endpointId = uint32_t(kEndpointDevice) << 16 | kEndpointVendor;
@@ -107,6 +109,12 @@ struct Model {
       if (off == kGccPcie0Gdsc || off == kGccPcie0PhyGdsc) {
         const uint32_t bit = off == kGccPcie0Gdsc ? kCollapsePcie0 : kCollapsePcie0Phy;
         return (gdscUp && !(stored(kWinGcc, kGccCollapse) & bit)) ? kGdscPwrOn : 0;
+      }
+      if (off == kGccPcie0Gdsc + kGdscCfgOff || off == kGccPcie0PhyGdsc + kGdscCfgOff) {
+        const uint32_t bit = off == kGccPcie0Gdsc + kGdscCfgOff ? kCollapsePcie0 : kCollapsePcie0Phy;
+        if (!gdscUp || (stored(kWinGcc, kGccCollapse) & bit)) return 0;
+        if (gdscCfgNever || ++gdscCfgReads < gdscCfgAfter) return 0;
+        return kGdscPowerUpComplete;
       }
       for (unsigned i = 0; i < kBranchCount; ++i) {
         if (off != kBranches[i].cbcr) continue;
@@ -533,6 +541,7 @@ static void testLink()
   CHECK(runLink(m, l) == kErrNone);
   CHECK(l.step == kStepBar && l.error == kErrNone);
   CHECK(gdscOn(l.gdsc) && gdscOn(l.phyGdsc) && !(l.collapseAfter & (kCollapsePcie0 | kCollapsePcie0Phy)));
+  CHECK((l.gdscCfg & kGdscPowerUpComplete) && (l.phyGdscCfg & kGdscPowerUpComplete));
   CHECK((l.vote8 & kVote8Bits) == kVote8Bits && (l.vote0 & kVote0Bits) == kVote0Bits);
   CHECK(l.clkref & kTcsrClkRefEnable);
   CHECK(l.phyWrites == kPhySequenceCount);
@@ -599,6 +608,28 @@ static void testLink()
     LinkState lw;
     CHECK(runLink(w, lw) == kErrNone);
     CHECK(lw.prefBefore == 0x0001fff1u && lw.ioBefore == 0x0101u && lw.pref == kPrefWindowClosed);
+  }
+}
+
+static void testGdscPowerUpComplete()
+{
+  {   // POLL_CFG_GDSCR's POWER_UP_COMPLETE arrives three polls after raw PWR_ON: linkUp waits for it and passes
+    Model m;
+    m.gdscCfgAfter = 4;
+    LinkState l;
+    CHECK(runLink(m, l) == kErrNone && l.step == kStepBar);
+    CHECK(l.gdscPolls == 3);
+    CHECK((l.gdsc & kGdscPwrOn) && (l.gdscCfg & kGdscPowerUpComplete));
+    CHECK((l.phyGdsc & kGdscPwrOn) && (l.phyGdscCfg & kGdscPowerUpComplete));
+  }
+  {   // raw PWR_ON is set but CFG_GDSCR never reports POWER_UP_COMPLETE: fail at the domains before touching PARF
+    Model m;
+    m.gdscCfgNever = true;
+    LinkState l;
+    CHECK(runLink(m, l) == kErrGdsc && l.step == -kStepGdsc);
+    CHECK(l.gdscPolls == 1000 && (l.gdsc & kGdscPwrOn) && !(l.gdscCfg & kGdscPowerUpComplete));
+    CHECK(m.indexOf(kWinParf, kParfDeviceType) < 0);
+    checkSafeOff(m);
   }
 }
 
@@ -1537,6 +1568,8 @@ struct Chip {
   std::vector<std::pair<uint32_t, uint32_t>> writes;
   unsigned ltssmTakesAfter = 2, ltssmWrites = 0, sleptMs = 0;
   bool linkDown = false;
+  bool mhiResetAcks = false, mhiReady = false;
+  unsigned mhiResetAfter = 0, mhiCtrlReads = 0;
   uint32_t read(uint32_t a)
   {
     if (linkDown) return 0xffffffffu;
@@ -1545,6 +1578,11 @@ struct Chip {
       regs[a] = 0;
       return v;
     }
+    if (a == kMhiCtrl && mhiResetAcks && (regs[a] & kMhiCtrlReset)) {
+      if (++mhiCtrlReads > mhiResetAfter) regs[a] &= ~kMhiCtrlReset;   // the device clears the reset bit
+      return regs[a];
+    }
+    if (a == kMhiStatus && mhiReady) return regs[a] | kMhiStatusReady;
     return regs[a];
   }
   void write(uint32_t a, uint32_t v)
@@ -1613,6 +1651,63 @@ static void testChipPowerOn()
     ChipReset re;
     chipPowerOnReset(e.io(), [](unsigned) {}, 0, re);
     CHECK(re.ltssmWrites == 0 && e.indexOf(kChipParfLtssm) < 0 && re.ee == 0);
+  }
+}
+
+static void testChipQuiesce()
+{
+  {   // ath12k_pci_power_down's order: force wake, MSI off, MHI RESET acknowledged, BHI_INTVEC 0, then sw_reset's steps
+    Chip c;
+    c.regs[kMhiStatus] = kStateM0 << kMhiStateShift;
+    c.regs[kMhiCtrl] = kStateM0 << kMhiStateShift;
+    c.regs[0x100 + kBhiExecEnv] = kEeAmss;
+    c.mhiResetAcks = true;
+    c.mhiResetAfter = 2;   // two reads see MHICTRL.RESET set, the third sees it cleared
+    c.mhiReady = true;
+    ChipQuiesce q;
+    bool msiOff = false;
+    size_t msiAt = 0;
+    chipQuiesceEndpoint(c.io(), [&](unsigned ms) { c.sleptMs += ms; }, 0x100, [&] {
+      msiOff = true;
+      msiAt = c.writes.size();
+      return true;
+    }, q);
+    CHECK(q.done && q.forceWoke && q.msiOff && msiOff && q.mhiResetTried && q.mhiResetCleared && q.mhiStopped);
+    CHECK(q.mhiPolls == 2 && q.ee == kEeAmss && (q.mhiStatusAfter & kMhiStatusReady));
+    CHECK(c.indexOf(kChipSocWakePcieLocal) == 0 && c.writes[0].second == 1 && msiAt == 1);
+    const int ctrl = c.indexOf(kMhiCtrl), intvec = c.indexOf(0x100 + kBhiIntVec);
+    const int tx = c.indexOf(kChipTxVecDb), warm = c.indexOf(kChipWlaonWarmSwEntry);
+    const int gset = c.indexOf(kChipSocGlobalReset), gclr = c.indexOf(kChipSocGlobalReset, size_t(gset) + 1);
+    const int last = c.indexOf(kMhiCtrl, size_t(ctrl) + 1);
+    CHECK(ctrl == 1 && ctrl < intvec && intvec < tx && tx < warm && warm < gset && gset < gclr && gclr < last &&
+          last == int(c.writes.size()) - 1);
+    CHECK(c.writes[size_t(ctrl)].second == ((kStateM0 << kMhiStateShift) | kMhiCtrlReset));   // state kept, reset set
+    CHECK(c.writes[size_t(intvec)].second == 0 && c.writes[size_t(last)].second == kMhiCtrlReset);
+    CHECK(c.sleptMs == kChipForceWakeMs + 2 + 5 * kChipSocResetMs);
+  }
+  {   // RDDM: mhi_power_down skips the MHI reset and BHI_INTVEC; sw_reset still runs
+    Chip c;
+    c.regs[kMhiStatus] = kStateM0 << kMhiStateShift;
+    c.regs[0x100 + kBhiExecEnv] = 3;   // RDDM
+    ChipQuiesce q;
+    chipQuiesceEndpoint(c.io(), [&](unsigned ms) { c.sleptMs += ms; }, 0x100, [] { return false; }, q);
+    CHECK(q.done && !q.msiOff && !q.mhiResetTried && !q.mhiResetCleared && q.mhiStopped);
+    CHECK(c.indexOf(0x100 + kBhiIntVec) < 0);
+    CHECK(c.indexOf(kMhiCtrl) == int(c.writes.size()) - 1);
+    CHECK(c.indexOf(kChipSocWakePcieLocal) == 0);
+    CHECK(c.sleptMs == kChipForceWakeMs + 5 * kChipSocResetMs);
+  }
+  {   // a device that never clears MHICTRL.RESET: bounded polls, then the reset still goes on
+    Chip c;
+    c.regs[kMhiStatus] = kStateM0 << kMhiStateShift;
+    c.regs[0x100 + kBhiExecEnv] = kEeAmss;
+    c.mhiReady = true;
+    ChipQuiesce q;
+    chipQuiesceEndpoint(c.io(), [&](unsigned ms) { c.sleptMs += ms; }, 0x100, [] { return true; }, q);
+    CHECK(q.done && q.mhiResetTried && !q.mhiResetCleared && q.mhiStopped);
+    CHECK(q.mhiPolls == kChipMhiStopPolls);
+    CHECK(c.indexOf(0x100 + kBhiIntVec) > 0);
+    CHECK(c.sleptMs == kChipForceWakeMs + kChipMhiStopPolls + 5 * kChipSocResetMs);
   }
 }
 
@@ -1808,6 +1903,7 @@ int main()
   testPowerUp();
   testPowerFaults();
   testLink();
+  testGdscPowerUpComplete();
   testLinkFaults();
   test_ddr_floor_before_link_training();
   test_ddr_floor_link_failure_cleanup();
@@ -1824,6 +1920,7 @@ int main()
   testMhiBoot();
   testSha256();
   testChipPowerOn();
+  testChipQuiesce();
   testRxVectorClear();
   testMsi();
   testRasDes();
