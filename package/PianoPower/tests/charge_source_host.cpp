@@ -95,6 +95,9 @@ extern "C" const char *piano_s2idle_reason_name(int) {return gWakeReason;}
 
 namespace {
 uint64_t gNow = 1000;
+pianopower::GaugeOwner gGaugeOwner;
+pianopower::GaugeShown gGaugeShown;
+uint32_t gPackCalendarSec;
 uint64_t nowMs() {return gNow;}
 uint64_t sessionTimeMs() {return gNow;}
 void thread_wakeup(event_t) {}
@@ -280,6 +283,7 @@ class PianoPower : public IOService {
   uint32_t fSendRefusals = 0, fPanAnswerMs = 0, fPanAnswerMaxMs = 0;
   // stepPolicy's and publishBattery's
   GaugeReading fPack[2];
+  uint64_t fPackContinuousMs = 0;
   PackReading fBattery;
   bool fGauges = true, fPolicyEnded = false, fWopAttachedBeforeSleep = false, fWopPlanConsumer = false, fPdWasUp = false;
   bool fCpCtrlHeld = false, fHandoverFault = false, fHoldOn = false, fHoldFailed = false, fCxHave = false, fUsbInDisagree = false;
@@ -397,6 +401,7 @@ struct Bench {
   {
     gNow = 1000; gFw = {}; gArgs = {}; gSourcePower = {}; gOffer = {}; gCpSess = nullptr; gPort = {}; gPortReads = true;
     gMipps = {}; gMippsActive = false; gRoot = {}; gShown = {}; gWakeReason = "power-key";
+    gGaugeOwner = {}; gGaugeShown = GaugeShown::complete;
     gOfferLock = &gLock;
 #ifdef KEEP_AWAKE
     gAwakeId = 0; gAwakeOn = false;
@@ -472,7 +477,8 @@ struct Bench {
   }
   void pass()
   {
-    p.fPackMs = gNow;
+    p.fPackMs = p.fPackContinuousMs = gNow;
+    gPackCalendarSec = 1800000000 + uint32_t(gNow / 1000);
     p.serviceMca(gNow);
     next = deadline();
     const auto seen = piano_usbc_observe(&p.fContract, 1, 1, gNow);
