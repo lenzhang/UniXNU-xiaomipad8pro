@@ -168,4 +168,4 @@ class Environment:
     def transferred(self, name, done, total):
         """The assembly's progress, its download counted on from fetch_env's."""
         before = self.env_bytes if name == 'download' else 0
-        return self.events.transferred(name, done + before, total + before)
+        return self.events.transferred(name, done + before, total + before if total is not None else None)

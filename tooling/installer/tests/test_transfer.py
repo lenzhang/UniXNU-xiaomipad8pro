@@ -287,8 +287,14 @@ class ReleaseAssets(unittest.TestCase):
     def test_the_releases_archives_come_from_a_folder_or_a_server_and_are_kept(self):
         sums, cache = self.dir / 'sums', self.dir / 'cache'
         sums.write_text(f'{hashlib.sha256(self.server.content).hexdigest()} *asset\n')
+        source = self.url.removesuffix('/asset')
         for _ in range(2):
-            transfer.prebuilt(self.url.removesuffix('/asset'), sums, cache, ['asset'], transfer.Progress(None, 'download', 1))
+            reports = []
+            progress = transfer.started(lambda *a: reports.append(a), [dict(bytes=10)], source, ['asset'])
+            transfer.prebuilt(source, sums, cache, ['asset'], progress)
+            size = len(self.server.content)
+            self.assertTrue(all(total is None for _, _, total in reports[:-1]))
+            self.assertEqual(reports[-1], ('download', size, size + 10))
             self.assertEqual((cache / 'asset').read_bytes(), self.server.content)
         self.assertEqual(self.server.asked, [0])
         with self.assertRaisesRegex(ValueError, 'lists no other'):

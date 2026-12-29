@@ -24,7 +24,7 @@ import apple_aea  # noqa: E402
 MIB = 1 << 20
 READ = 256 << 10
 CONNECTIONS, PIECE = 8, 4 * MIB   # of a release's file: in some networks each connection to GitHub is slow, and only that (#681)
-PREBUILT = 50 * MIB   # what the prebuilt archives weigh in the progress until they are here: the sums name no sizes
+PREBUILT = 50 * MIB   # preflight estimate only, when a release has no archive sizes
 # The members an assembly takes, in the order they are fetched; the first is the macOS system image.
 ASSEMBLY = ('OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS', 'StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache',
             'KernelCache')
@@ -44,12 +44,15 @@ def preflight():
 class Progress:
     """Bytes done of a step's total, reported through CALLBACK(step, done, total). Where that returns False, a download ends."""
 
-    def __init__(self, callback, step, total):
+    def __init__(self, callback, step, total, unknown_archives=False):
         self.callback, self.step, self.total, self.done = callback or (lambda *a: None), step, total, 0
-        self.callback(step, 0, total)
+        self.unknown_archives = unknown_archives
+        self.add(0)
 
     def add(self, count):
         self.done += count
+        if self.unknown_archives:
+            return self.callback(self.step, self.done, None)
         return self.callback(self.step, min(self.done, self.total), self.total)
 
 
@@ -215,6 +218,7 @@ def prebuilt(source, sums, cache, names, progress, status=None):
     if missing := [n for n in names if n not in want]:
         raise ValueError(f'{sums} lists no {", ".join(missing)}')
     cache.mkdir(parents=True, exist_ok=True)
+    before = progress.done
     for index, name in enumerate(names):
         if status:
             status('archives', index, len(names))
@@ -223,6 +227,11 @@ def prebuilt(source, sums, cache, names, progress, status=None):
             continue
         url = f'{str(source).rstrip("/")}/{name}' if re.match(r'https?://', str(source)) else Path(source) / name
         get(url, cache / name, progress, want[name])
+    if progress.unknown_archives:
+        progress.total += progress.done - before - PREBUILT
+        progress.unknown_archives = False
+        if progress.add(0) is False:
+            raise InterruptedError('download interrupted')
     if status:
         status('archives', len(names), len(names))
     return cache
@@ -317,7 +326,8 @@ def download_bytes(members, source, names, archive_sizes):
 
 
 def started(callback, members, source, names=(), archive_sizes=None):
-    return Progress(callback, 'download', download_bytes(members, source, names, archive_sizes))
+    unknown = bool(names) and not (source and Path(source).is_dir()) and not all(n in (archive_sizes or {}) for n in names)
+    return Progress(callback, 'download', download_bytes(members, source, names, archive_sizes), unknown)
 
 
 def apple_images(source, members, cache, progress, mirror=None, status=None):
