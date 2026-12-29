@@ -111,3 +111,64 @@ def pieces(manifest):
     yield manifest['userland']['apply']
     if manifest.get('maint'):
         yield from manifest['maint']['files'].values()
+
+
+# Standalone userland releases have no boot payloads or device-specific fields. Their local manifest is the trust anchor.
+PACK_ABI = {'directmetal': 'a830_user_client', 'directinfer': 'piano_ane_control'}
+ANE_PROGRAMS = ('piano-aned-helper', 'piano-ane-cpu', 'piano-ane-dsp')
+SKELETON = 'libpiano_npu_skel.so'
+RPC_FILES = ('libcdsprpc.dylib', 'piano-fastrpc-hello')
+INFER_TOOLS = ('qwen4-infer', 'mlx', 'llama.cpp')
+
+
+def metal_bundle(abi):
+    return f'NativeAdrenoMetal{abi if abi > 5 else ""}.bundle'
+
+
+def pack_filename(name, version):
+    if name not in PACK_ABI or not isinstance(version, str) or not NAME.fullmatch(version) or not version.strip('.'):
+        raise Bad('bad pack name or version')
+    return f'{name}-{version}-arm64e.tar.zst'
+
+
+def check_pack(manifest, name, running=None):
+    """Return the expected archive name. Match the interface the selected pack uses, independent of the OS build."""
+    if name not in PACK_ABI or not isinstance(manifest, dict) or manifest.get('name') != name:
+        raise Bad(f'expected a {name} manifest')
+    if manifest.get('arch') != 'arm64e':
+        raise Bad(f'{name}: architecture mismatch, expected arm64e')
+    filename = pack_filename(name, manifest.get('version'))
+    key = PACK_ABI[name]
+    requirements = manifest.get('abi_requirements')
+    abi = requirements.get(key) if isinstance(requirements, dict) else None
+    if type(abi) is not int or abi <= 0:
+        raise Bad(f'{name}: missing or invalid ABI requirement {key}')
+    if running is not None and running.get(key) != abi:
+        raise Bad(f'{name}: kernel ABI mismatch for {key}: needs {abi}, running {running.get(key, "unknown")}')
+    if name == 'directmetal':
+        bundle = metal_bundle(abi)
+        required = {f'{bundle}/Contents/Info.plist', f'{bundle}/Contents/MacOS/NativeAdrenoMetal',
+                    f'{bundle}/Contents/MacOS/libpiano_a830_direct.dylib', f'{bundle}/Contents/MacOS/libpiano_a830_compiler.dylib'}
+        prefixes = (f'{bundle}/Contents/', 'metallib/')
+    else:
+        required = {*(f'piano-ane/{f}' for f in (*ANE_PROGRAMS, SKELETON)), *(f'fastrpc/{f}' for f in RPC_FILES)}
+        prefixes = ('fastrpc/', *(f'{tool}/' for tool in INFER_TOOLS))
+    seen = set()
+    try:
+        if not SHA.fullmatch(manifest['pack_sha256']) or not isinstance(manifest['files'], list):
+            raise Bad(f'{name}: invalid pack SHA-256 or files')
+        for row in manifest['files']:
+            path = row['path']
+            if (not isinstance(path, str) or any(not re.fullmatch(r'[A-Za-z0-9._+@-]+', p) or p in ('.', '..') for p in path.split('/'))
+                    or not (path in required or path.startswith(prefixes)) or path.casefold() in seen):
+                raise Bad(f'{name}: unsafe or duplicate file path {path!r}')
+            if type(row['size']) is not int or row['size'] < 0 or not SHA.fullmatch(row['sha256']):
+                raise Bad(f'{name}: invalid size or SHA-256 for {path}')
+            seen.add(path.casefold())
+    except (KeyError, TypeError) as error:
+        raise Bad(f'{name}: malformed pack manifest: {error}') from None
+    if missing := required - {row['path'] for row in manifest['files']}:
+        raise Bad(f'{name}: missing {sorted(missing)[0]}')
+    if name == 'directmetal' and not any(p.startswith('metallib/') and p.endswith('.metallib') for p in seen):
+        raise Bad('directmetal: missing shaders')
+    return filename
