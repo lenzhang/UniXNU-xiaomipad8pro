@@ -2043,23 +2043,26 @@ s_proxy_release_retry(void)
 	check(!piano_rpmh_write(0, ARC_CX, 2) && aop_cx_active == 2, "no floor remains after retry");
 }
 
-/* A completed CPU bandwidth change is drained at suspend. The next ARC timeout uses exactly that slot. */
+/* Suspend drains a CPU raise or a CDSP vote joining the CPU. The next ARC timeout uses exactly that slot. */
 static void
-icc_slot_reuse(bool direct)
+icc_slot_reuse(bool direct, bool cdsp)
 {
 	boot();
 	votes();
 	const Sm8750RpmhIo io = { NULL, direct_read, direct_write, direct_delay };
-	Sm8750RpmhRequest cpu = { .cmd = { { BCM_MC0, 0x60000002 } }, .count = 1, .wait_mask = 1 };
+	const Sm8750RpmhRequest cpu = { .cmd = { { BCM_MC0, 0x60000002 } }, .count = 1, .wait_mask = 1 };
+	const Sm8750RpmhRequest peak = { .cmd = { { BCM_MC0, 0x60000009 } }, .count = 1, .wait_mask = 1 };
+	int (*vote)(const Sm8750RpmhIo *, const Sm8750RpmhRequest *, uint32_t, Sm8750RpmhResult *) =
+	    cdsp ? Sm8750RpmhCdspIcc : Sm8750RpmhCpuIcc;
 	Sm8750RpmhResult result;
 	check(!Sm8750RpmhCpuIcc(&io, &cpu, 0, &result), "CPU joins ICC");
-	cpu.cmd[0].data = 0x60000009;
 	defer_active = true;
-	check(Sm8750RpmhCpuIcc(&io, &cpu, 0, &result) == Sm8750RpmhTimeout && result.tcs == 0, "CPU raise pending");
+	check(vote(&io, &peak, 0, &result) == Sm8750RpmhTimeout && result.tcs == 0, "peak pending");
+	check(rsc[CMD(0, 0, 0x3c)] == peak.cmd[0].data, "pending write uses the shared MC0 baseline");
 	defer_active = false;
 	rsc_complete(0);
 	proxy_sleep(6);
-	check(!rsc[TCS(0, 0x2c)] && !(rsc[0xd04 / 4] & 1), "suspend drained the CPU slot");
+	check(!rsc[TCS(0, 0x2c)] && !(rsc[0xd04 / 4] & 1), "suspend drained the ICC slot");
 
 	check(!piano_rpmh_proxy_arc(ARC_CX, 10), "hold CX");
 	const Sm8750RpmhCmd cx = { ARC_CX, 3 };
@@ -2074,14 +2077,20 @@ icc_slot_reuse(bool direct)
 	defer_active = false;
 	rsc_complete(0);
 	const unsigned before = active_sent;
-	check(!Sm8750RpmhCpuIcc(&io, &cpu, 0, &result) && active_sent == before, "drained CPU raise already applied");
+	check(!vote(&io, &peak, 0, &result) && active_sent == before, "drained peak already applied");
 	check((rsc[0xd04 / 4] & 1) && rsc[TCS(0, 0x2c)] == 1, "ICC leaves the reused CX slot and IRQ alone");
 	check(!piano_rpmh_proxy_arc(ARC_CX, UINT32_MAX) && aop_cx_active == 3, "release finds the retained CX word");
+	if (cdsp) {
+		check(!Sm8750RpmhCdspIcc(&io, NULL, 0, &result) && result.tcs < 3 &&
+		    rsc[CMD(result.tcs, 0, 0x3c)] == cpu.cmd[0].data,
+		    "CDSP withdrawal restores the CPU vote");
+	}
 	proxy_sleep(3);
 }
 
-static void s_icc_slot_reuse(void) { icc_slot_reuse(true); }
-static void s_icc_kernel_reuse(void) { icc_slot_reuse(false); }
+static void s_icc_slot_reuse(void) { icc_slot_reuse(true, false); }
+static void s_icc_kernel_reuse(void) { icc_slot_reuse(false, false); }
+static void s_cdsp_kernel_reuse(void) { icc_slot_reuse(false, true); }
 
 /* DPU cold suspend writes WAKE then SLEEP while an older direct ACTIVE may still be in flight. */
 static void
@@ -2211,6 +2220,7 @@ static const struct { const char *name; void (*fn)(void); } scenarios[] = {
 	{ "proxy-late-kernel", s_proxy_late_kernel }, { "proxy-late-direct", s_proxy_late_direct },
 	{ "proxy-late-overlap", s_proxy_late_overlap }, { "proxy-release-retry", s_proxy_release_retry },
 	{ "icc-slot-reuse", s_icc_slot_reuse }, { "icc-kernel-reuse", s_icc_kernel_reuse },
+	{ "cdsp-kernel-reuse", s_cdsp_kernel_reuse },
 	{ "late-explicit-wake", s_late_explicit_wake }, { "icc-explicit-wake", s_icc_explicit_wake },
 	{ "icc-cleanup-wake", s_icc_cleanup_wake },
 #endif
