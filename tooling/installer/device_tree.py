@@ -78,6 +78,7 @@ def personalise(template, values, hw_serial, boot):
     put(chosen, 'root-matching', UUID.sub(boot['root_match_volume_uuid'].encode(), matching))
     for name in ('boot-uuid', 'owner-preboot-uuid'):
         put(chosen, name, boot[name].encode() + b'\0')
+    chosen[0][:] = [p for p in chosen[0] if p[0] != 'owner-systemos-uuid']
     data = boot_args.serialize(root)
     if boot_args.sets(data) != boot_args.sets(template):
         raise ValueError('the device tree\'s kernel arguments changed')
@@ -99,6 +100,7 @@ def blank(data):
     if len(UUID.findall(matching)) != 1:
         raise ValueError('the device tree does not name one root volume')
     put(chosen, 'root-matching', UUID.sub(b'00000000-0000-0000-0000-000000000000', matching))
+    chosen[0][:] = [p for p in chosen[0] if p[0] != 'owner-systemos-uuid']
     return boot_args.serialize(root)
 
 

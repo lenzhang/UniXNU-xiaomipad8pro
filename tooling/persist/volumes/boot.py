@@ -39,7 +39,7 @@ def arguments(window):
     dropped = ('-v', 'piano-reset-after', 'piano-reset-to', 'data-persist', 'droidvm-utc', 'vm_compression_limit',
                'native-ufs-root-part', 'union-hide-lower')
     args = [word for word in common.ram_images().K27_ARGS if boot_args.name_of(word) not in dropped]
-    args += ['native-ufs-pool-only=1', 'data-persist=2', 'data-store-part=' + window.partition]
+    args += ['native-ufs-pool-only=1', 'data-persist=2', 'amfi_unrestrict_task_for_pid=1', 'data-store-part=' + window.partition]
     if window.bound_lba:
         args.append(f'data-store-lba={window.bound_lba}')
     return args + list(boot_args.SMP_ARGS)

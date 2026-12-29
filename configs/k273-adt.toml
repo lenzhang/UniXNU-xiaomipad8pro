@@ -49,6 +49,9 @@
 "effective-production-status-ap" = 0
 "effective-security-mode-sep" = 1
 "kernel-ctrr-to-be-enabled" = 0
+# Preserve CSR_ALLOW_APPLE_INTERNAL (0x10) in csr_bootstrap (kern_csr.c) so 26C91 GA AMFI keeps
+# launchd's DYLD_SHARED_CACHE_DIR (/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld).
+"internal-use-only-unit" = 1
 "display-scale" = 2
 "display-rotation" = 0
 # The usable panic-log size (configs/k27-adt.toml's note: check_for_panic_log demands >= the 225-byte
@@ -74,8 +77,10 @@
 "mac-address-wifi0" = "025049414e01"
 
 ["adt"."chosen"."asmb"."u64"]
-# Bit 0 lets sysextd accept the ad-hoc PianoCamera extension. Keep bit 1 for unrestricted FS.
-"lp-sip0" = 3
+# Bit 0 lets sysextd accept the ad-hoc PianoCamera extension; bit 1 leaves FS unrestricted;
+# bit 4 (0x10, with internal-use-only-unit and amfi_unrestrict_task_for_pid=1) lets 26C91 GA
+# launchd keep DYLD_SHARED_CACHE_DIR on the unpacked Preboot cryptex mount.
+"lp-sip0" = 0x13
 
 ["adt"."chosen"."asmb"."u32"]
 "lp-sip1" = 1

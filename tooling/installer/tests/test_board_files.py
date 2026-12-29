@@ -108,10 +108,14 @@ class Identity(unittest.TestCase):
 class DeviceTree(unittest.TestCase):
     def test_it_gets_the_tablets_values_and_the_volumes(self):
         values = identity.load(identity.generate())
-        tree = device_tree.personalise(release_tree(), values, 'AB12', BOOT)
+        raw = release_tree()
+        root0, chosen0 = device_tree._load(raw)
+        device_tree.put(chosen0, 'owner-systemos-uuid', b'00000000-0000-0000-0000-000000000000\0')
+        tree = device_tree.personalise(device_tree.boot_args.serialize(root0), values, 'AB12', BOOT)
         root, chosen = device_tree._load(tree)
         self.assertIn(BOOT['root_match_volume_uuid'].encode(), device_tree.get(chosen, 'root-matching'))
         self.assertEqual(device_tree.get(chosen, 'owner-preboot-uuid'), BOOT['owner-preboot-uuid'].encode() + b'\0')
+        self.assertIsNone(device_tree.get(chosen, 'owner-systemos-uuid'))
         self.assertEqual(device_tree.get(chosen, 'piano-hw-serial'), b'ab12\0')
         self.assertEqual(device_tree.boot_args.sets(tree), device_tree.boot_args.sets(release_tree()))
         # The random numbers of no two tablets start from the same bytes, and a release has none.
