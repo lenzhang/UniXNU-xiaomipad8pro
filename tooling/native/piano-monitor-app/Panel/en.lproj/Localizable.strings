@@ -128,7 +128,7 @@
 "version.dev" = "Development";
 "version.devCommit" = "Development · %@";
 "changelog.toolHint" = "To update, download the new version from the releases page.";
-"changelog.platformHint" = "To update, follow the upgrade guide.";
+"changelog.platformHint" = "Update via boot menu Options → Install and update (see Upgrade Guide).";
 "about.profile" = "Device profile";
 "about.noticesLink" = "Third-party notices";
 

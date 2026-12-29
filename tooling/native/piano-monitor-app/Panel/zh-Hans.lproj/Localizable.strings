@@ -128,7 +128,7 @@
 "version.dev" = "开发版";
 "version.devCommit" = "开发版 · %@";
 "changelog.toolHint" = "更新：从发布页下载新版本。";
-"changelog.platformHint" = "更新：按升级说明操作。";
+"changelog.platformHint" = "更新：启动菜单 Options → Install and update 在线升级，详见「升级说明…」。";
 "about.profile" = "设备配置";
 "about.noticesLink" = "第三方声明";
 
