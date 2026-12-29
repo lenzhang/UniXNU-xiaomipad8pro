@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "DirectGmemTiler.hpp"
+#include "GmemPass.hpp"
 #include "../pm4.hpp"
 
 #include "fd6_hw.h"
@@ -1041,6 +1042,127 @@ void invalid()
           "an oversized IB cannot return a partial command stream");
 }
 
+// A preemption between two tiles of a GMEM pass (CP_SET_MARKER(RM6_BIN_RENDER_END), the level-1 CP switch) keeps the render
+// state the CP saves but not the bin-preamble registers (Mesa tu_emit_bin_preamble): another program's SYSMEM pass leaves
+// RB_BUFFER_CNTL.rt*_sysmem, its CCU carve and its VPC/PC GMEM buffers behind, and the resumed tile's draws address the GMEM
+// MRT base (0) as sysmem: the CCU then writes at IOVA 0. Every tile has to state the GMEM ones again before it draws.
+void preempt()
+{
+    Pass pass{.width = 192, .height = 64};
+    pass.binning = Binning::Enabled;
+    pass.max_tile_width = 96;
+    pass.max_tile_height = 64;
+    pass.draw_count = 1;
+    pass.colors[0] = Attachment{.format = Format::BGRA8, .load = LoadAction::Clear, .store = StoreAction::Store,
+                                .backing = surface(1, 192 * 4, 64, base + 0x400000)};
+    const auto stream = built(pass, resources());
+    check(stream.error == BuildError::None && stream.layout.tiles_x == 2 && stream.layout.tiles_y == 1,
+          "a pass of two tiles");
+    check(decode(stream.words, stream.layout, resources()).tiles.size() == 2, "two decoded tiles");
+
+    constexpr auto c = carve();
+    constexpr auto ccu = RB_CCU_CACHE_CNTL(A8XX, .depth_offset = c.depth,
+                                           .color_cache_size = CCU_CACHE_SIZE_EIGHTH, .color_offset = c.color);
+    constexpr auto attr_size = VPC_ATTR_BUF_GMEM_SIZE(A8XX, c.bytes_per_ccu[3]);
+    constexpr auto attr_base = VPC_ATTR_BUF_GMEM_BASE(A8XX, c.attr);
+    constexpr auto pc_attr = PC_ATTR_BUF_GMEM_SIZE(A8XX, c.bytes_per_ccu[3]);
+    constexpr auto pos_size = VPC_POS_BUF_GMEM_SIZE(A8XX, c.bytes_per_ccu[2]);
+    constexpr auto pos_base = VPC_POS_BUF_GMEM_BASE(A8XX, c.pos);
+    constexpr auto pc_pos = PC_POS_BUF_GMEM_SIZE(A8XX, c.bytes_per_ccu[2]);
+    constexpr auto bv_base = VPC_BV_POS_BUF_GMEM_BASE(A8XX, c.bv_pos);
+    constexpr auto bv_size = VPC_BV_POS_BUF_GMEM_SIZE(A8XX, c.bytes_per_ccu[4]);
+    constexpr auto pc_bv = PC_BV_POS_BUF_GMEM_SIZE(A8XX, c.bytes_per_ccu[4]);
+    constexpr auto buffer_cntl = RB_BUFFER_CNTL(A8XX, 0);
+    constexpr auto clear_target = RB_CLEAR_TARGET(A8XX, .clear_mode = CLEAR_MODE_GMEM);
+    struct ModeRegister { uint32_t reg; uint32_t value; };
+    const std::array<ModeRegister, 12> mode{{
+        {ccu.reg, uint32_t(ccu.value)}, {attr_size.reg, uint32_t(attr_size.value)},
+        {attr_base.reg, uint32_t(attr_base.value)}, {pc_attr.reg, uint32_t(pc_attr.value)},
+        {pos_size.reg, uint32_t(pos_size.value)}, {pos_base.reg, uint32_t(pos_base.value)},
+        {pc_pos.reg, uint32_t(pc_pos.value)}, {bv_base.reg, uint32_t(bv_base.value)},
+        {bv_size.reg, uint32_t(bv_size.value)}, {pc_bv.reg, uint32_t(pc_bv.value)},
+        {buffer_cntl.reg, uint32_t(buffer_cntl.value)}, {clear_target.reg, uint32_t(clear_target.value)},
+    }};
+    // The bound MRT slot, the depth/stencil tail and the colour-mode registers, as set_attachments writes them. Values are
+    // taken from the pass start: the tile has to restore the same registers with the same values after another program's
+    // pass changed them.
+    struct Span { uint32_t reg; uint32_t width; };
+    const std::array<Span, 20> attach_spans{{
+        {REG_A6XX_RB_SRGB_CNTL, 1}, {REG_A6XX_SP_SRGB_CNTL, 1},
+        {REG_A6XX_RB_DITHER_CNTL, 1}, {SP_DITHER_CNTL(A8XX).reg, 1}, {GRAS_CL_ARRAY_SIZE(A8XX).reg, 1},
+        {RB_MRT_BUF_INFO(A8XX, 0, .dword = 0).reg, 1},
+        {REG_A6XX_RB_MRT_PITCH(0), 5}, {REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(0), 3},
+        {A6XX_SP_PS_MRT_REG(0, .dword = 0).reg, 1},
+        {RB_MRT_GMEM_DIMENSION_REG(A8XX, 0, .dword = 0).reg, 1},
+        {GRAS_LRZ_MRT_BUFFER_INFO_0(A8XX, .dword = 0).reg, 1},
+        {RB_DEPTH_BUFFER_INFO(A8XX, .dword = 0).reg, 1},
+        {GRAS_SU_DEPTH_BUFFER_INFO(A8XX, .dword = 0).reg, 1},
+        {REG_A6XX_RB_DEPTH_BUFFER_PITCH, 5}, {REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, 3},
+        {RB_DEPTH_GMEM_DIMENSION(A8XX, .dword = 0).reg, 1},
+        {RB_STENCIL_BUFFER_INFO(A8XX, .dword = 0).reg, 1},
+        {REG_A6XX_RB_STENCIL_BUFFER_PITCH, 5},
+        {RB_STENCIL_GMEM_DIMENSION(A8XX, .dword = 0).reg, 1},
+        {RB_RESOLVE_GMEM_DIMENSION(A8XX, .dword = 0).reg, 1},
+    }};
+    std::vector<uint32_t> attach_addrs;
+    for (const auto& span : attach_spans)
+        for (uint32_t i = 0; i < span.width; ++i)
+            attach_addrs.push_back(span.reg + i);
+    const auto is_attach = [&](uint32_t address) {
+        return std::ranges::find(attach_addrs, address) != attach_addrs.end();
+    };
+    std::array<bool, mode.size()> seen{};
+    std::array<bool, mode.size()> tile_seen{};
+    std::map<uint32_t, uint32_t> expected_attach, tile_attach;
+    size_t tiles = 0;
+    bool before_draw = true;
+    std::span<const uint32_t> words(stream.words);
+    Packet packet{};
+    while (!words.empty()) {
+        check(read_packet(words, packet), "read tiled pass packet");
+        if (packet.register_write) {
+            for (uint32_t i = 0; i < packet.payload.size(); ++i) {
+                const uint32_t address = packet.id + i, value = packet.payload[i];
+                for (size_t k = 0; k < mode.size(); ++k)
+                    if (address == mode[k].reg && value == mode[k].value) {
+                        if (!tiles)
+                            seen[k] = true;
+                        else if (before_draw)
+                            tile_seen[k] = true;
+                    }
+                if (is_attach(address)) {
+                    expected_attach.try_emplace(address, value);
+                    if (tiles && before_draw)
+                        tile_attach[address] = value;
+                }
+            }
+            continue;
+        }
+        if (packet.id == CP_SET_MARKER && packet.payload.size() == 1 && packet.payload[0] == 0x84u) {
+            ++tiles;
+            before_draw = true;
+            tile_seen.fill(false);
+            tile_attach.clear();
+            continue;
+        }
+        if (packet.id == CP_SET_MARKER && packet.payload.size() == 1 && packet.payload[0] == 7u) {
+            check(std::ranges::all_of(tile_seen, [](bool v) { return v; }),
+                  "every tile restates the GMEM state the CP does not save across a preemption");
+            for (uint32_t address : attach_addrs) {
+                const auto want = expected_attach.find(address), got = tile_attach.find(address);
+                check(want != expected_attach.end() && got != tile_attach.end() && got->second == want->second,
+                      "every tile restates the GMEM attachments the CP does not save across a preemption");
+            }
+            continue;
+        }
+        if (before_draw && (packet.id == CP_INDIRECT_BUFFER || packet.id == CP_BLIT))
+            before_draw = false;
+    }
+    check(tiles == 2 && std::ranges::all_of(seen, [](bool v) { return v; }),
+          "both tiles checked after the pass states the GMEM mode");
+    check(expected_attach.size() == attach_addrs.size(), "the pass states every attachment register once");
+}
+
 void mutations()
 {
     const auto pass = fixture();
@@ -1048,22 +1170,26 @@ void mutations()
     const auto stream = built(pass, bindings);
     verify_transfers(pass, stream.layout, decode(stream.words, stream.layout, bindings), true);
     const auto mutate = [&](bool reg, uint32_t id, size_t index, uint32_t delta, auto matches) {
+        // Every occurrence: a register a tile states again would hide a change of its first write alone.
+        auto changed = stream.words;
+        bool found = false;
         std::span<const uint32_t> words(stream.words);
         Packet p;
         while (!words.empty()) {
             check(read_packet(words, p), "read fixture packet");
             if (p.register_write != reg || p.id != id || !matches(p.payload))
                 continue;
-            auto changed = stream.words;
+            found = true;
             changed.at(size_t(p.payload.data() - stream.words.data()) + index) ^= delta;
-            try {
-                verify_transfers(pass, stream.layout, decode(changed, stream.layout, bindings), true);
-            } catch (const std::exception&) {
-                return;
-            }
-            throw std::runtime_error("verifier accepted mutated PM4");
         }
-        throw std::runtime_error("mutation packet missing from fixture");
+        check(found, "mutation packet missing from fixture");
+        try {
+            verify_transfers(pass, stream.layout, decode(changed, stream.layout, bindings), true);
+        } catch (const std::exception&) {
+            return;
+        }
+        throw std::runtime_error("verifier accepted mutated PM4 id=" + std::to_string(id) + " reg=" + std::to_string(reg) +
+                                 " index=" + std::to_string(index) + " delta=" + std::to_string(delta));
     };
     const auto any = [](auto) { return true; };
     mutate(true, 0x88d6, 0, 0x10000000, any); // IOVA contamination of a raw GMEM offset
@@ -1102,6 +1228,7 @@ int main(int argc, char** argv)
         else if (name == "simulation") simulation();
         else if (name == "invalid") invalid();
         else if (name == "partial") partial();
+        else if (name == "preempt") preempt();
         else if (name == "mutations") mutations();
         else throw std::runtime_error("unknown GMEM test scenario");
         std::cout << name << ": " << checks << " checks passed\n";
