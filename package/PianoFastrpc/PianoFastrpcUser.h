@@ -54,14 +54,16 @@ void pf_uc_destroy(PfClient *client);
  * codes. No lock is held during the wait, so the client's other calls go through. timeoutMs 0: no limit. A call that ends
  * without an answer keeps its payload and mapped buffers for the DSP until the late answer or the process's end. */
 int pf_uc_invoke(PfClient *client, uint32_t handle, uint32_t sc, const PfKernArg *args, uint32_t n, PfWireArg *wire,
-                 int32_t *retval, uint32_t timeoutMs);
-/* The reference library's domain_deinit: the DSP process ends, the client and its buffers stay. */
+                 int32_t *retval, uint32_t timeoutMs, uint64_t indirect = 0);
+/* The reference library's domain_deinit: the DSP process ends, the client and its buffers stay.
+ * Only success returns ownership of all imports. ETIMEDOUT includes a previous unconfirmed end. Retry after
+ * the DSP confirms release and outstanding invalidations finish. */
 int pf_uc_end_process(PfClient *client);
 
 int pf_uc_alloc_buffer(PfClient *client, uint32_t bytes, uint32_t flags, int32_t *handle);
 /* Zero-copy import of the caller's own wired pages: [address, address + bytes) in task, 4 KiB aligned and a whole
  * number of pages. Give the DSP exclusive access to the whole import during calls using it (including indirect
- * access through MEM_MAP). After a timeout wait for completion or confirmed process end before CPU access. */
+ * access through MEM_MAP, declared in indirect bit handle-1). After a timeout wait for completion or confirmed process end before CPU access. */
 int pf_uc_import_buffer(PfClient *client, void *task, uint64_t address, uint64_t bytes, int32_t *handle);
 int pf_uc_free_buffer(PfClient *client, int32_t handle);
 /* A mapped invoke arg: length must fit the buffer; memory receives the descriptor retained. */

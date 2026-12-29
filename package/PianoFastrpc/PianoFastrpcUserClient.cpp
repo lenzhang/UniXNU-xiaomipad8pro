@@ -3,7 +3,7 @@
 // ioctl; the user memory of inline args is copied directly to/from payload slots through IOMemoryDescriptors of the calling task; a buffer is mapped
 // with IOConnectMapMemory64(type = handle) through clientMemoryForType. Everything below runs on the caller's thread;
 // the kernel side (PianoFastrpcProcess.cpp's pf_uc_*) has the locks and the client's DSP process.
-// An invoke's wait option is an 8-byte trailer after the args that is present exactly when the structure's size says so.
+// An invoke may append a wait option, optionally extended with a mask of indirectly accessed handles.
 // A dspqueue signal wait can last as long as the queue lives: the owner's death or the client's close ends it.
 #include "PianoFastrpcUserClient.h"
 #include <IOKit/IOMemoryDescriptor.h>
@@ -36,7 +36,8 @@ struct PfUcInvokeIn {          // struct fastrpc_invoke + the args array, flatte
 };
 struct PfUcInvokeOpt {         // right after the n args: present exactly when the structure's size includes it
     uint32_t timeoutMs;        // the wait's limit; 0: none (the answer, or the end of the client or of its DSP process, ends it)
-    uint32_t flags;            // 0
+    uint32_t flags;            // 0, or PF_INVOKE_INDIRECT with the following mask
+    uint64_t indirect;
 };
 struct PfUcInvokeOut {int32_t retval; uint32_t pad;};
 struct PfUcAllocIn {uint32_t size; uint32_t flags;};
@@ -76,7 +77,7 @@ static IOReturn simpleReply(IOExternalMethodArguments *args, int rc, uint32_t va
 }
 
 static_assert(offsetof(PfUcInvokeIn, args) == PF_INVOKE_HEADER_BYTES && sizeof(PfUcArg) == PF_INVOKE_ARG_BYTES &&
-              sizeof(PfUcInvokeOpt) == 8 && sizeof(PfUcMemMapIn) == 24 && sizeof(PfUcMemMapOut) == 16 &&
+              offsetof(PfUcInvokeOpt, indirect) == 8 && sizeof(PfUcInvokeOpt) == 16 && sizeof(PfUcMemMapIn) == 24 && sizeof(PfUcMemMapOut) == 16 &&
               sizeof(PfUcMemUnmapIn) == 24 && sizeof(PfUcImportIn) == 16,
               "the user client's structures: the sizes cdsprpc_darwin.h mirrors");
 
@@ -88,7 +89,7 @@ static IOReturn parseInvoke(IOExternalMethodArguments *args, const PfUcInvokeIn 
     if (!args->structureInput || args->structureInputSize < headerBytes) return kIOReturnBadArgument;
     in = static_cast<const PfUcInvokeIn *>(args->structureInput);
     const int option = pf_invoke_option(args->structureInputSize, in->n,
-                                        static_cast<const uint8_t *>(args->structureInput), &opt->timeoutMs);
+                                        static_cast<const uint8_t *>(args->structureInput), &opt->timeoutMs, &opt->indirect);
     if (option < 0) return kIOReturnBadArgument;
     wait = option == 1;
     return kIOReturnSuccess;
@@ -133,7 +134,7 @@ IOReturn PianoFastrpcUserClient::methodInvoke(PianoFastrpcUserClient *self, void
     int rc = stageInvoke(self->fTask, self->fClient, in, scratch);
     if (!rc)
         rc = pf_uc_invoke(self->fClient, in->handle, in->sc, scratch->kern, in->n, scratch->wire, &out.retval,
-                          wait ? opt.timeoutMs : PF_UC_INVOKE_MS);
+                          wait ? opt.timeoutMs : PF_UC_INVOKE_MS, opt.indirect);
     for (const PfKernArg &arg : scratch->kern) if (arg.memory) arg.memory->release();
     IOFreeType(scratch, PfUcScratch);
     if (rc) out.retval = -rc;

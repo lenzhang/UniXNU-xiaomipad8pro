@@ -120,7 +120,9 @@ inline int procshim_sleep(IOLock *lock, const void *event, uint64_t deadline, in
     held.insert(lock);
     return result;
 }
+inline thread_local std::atomic<bool> *observeSleep;
 inline int IOLockSleep(IOLock *lock, const void *event, int interruptible) {
+    if (observeSleep) *observeSleep = true;
     return procshim_sleep(lock, event, 0, interruptible);
 }
 inline int IOLockSleepDeadline(IOLock *lock, const void *event, uint64_t deadline, int interruptible) {
@@ -276,6 +278,7 @@ class PfBufferMemory : public IOMemoryDescriptor {
     bool ownsHost = true;
     std::vector<uint8_t> dram;  // a non-coherent DSP sees only what cleanForDsp published
 public:
+    std::atomic<bool> holdInvalidate{false}, invalidating{false};
     std::atomic<unsigned> cleans{0}, invalidations{0};
     bool isImport() const {return !ownsHost;}
     uint8_t *device() {return ownsHost ? host : dram.data();}
@@ -289,6 +292,8 @@ public:
     void invalidateForCpu() {
         if (ownsHost) return;
         procshim::mayBlock("invalidate under process lock");
+        invalidating = true;
+        while (holdInvalidate) std::this_thread::yield();
         std::lock_guard<std::mutex> guard(procshim::memory.mutex);
         memcpy(host, device(), size);
         ++invalidations;

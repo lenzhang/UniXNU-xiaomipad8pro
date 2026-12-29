@@ -156,7 +156,7 @@ struct Client {
     };
     struct Data {void *bytes; uint64_t length; bool output; int32_t buffer = 0;};
     int invoke(uint32_t handle, uint32_t method, std::initializer_list<Data> data, int32_t *status,
-               uint32_t timeoutMs = PF_UC_INVOKE_MS) {
+               uint32_t timeoutMs = PF_UC_INVOKE_MS, uint64_t indirect = 0) {
         Entry entry(*this);
         PfKernArg args[4] = {};
         PfWireArg wire[4] = {};
@@ -169,7 +169,7 @@ struct Client {
             outs += d.output;
             ++n;
         }
-        if (!rc) rc = pf_uc_invoke(uc, handle, pf_sc(method, n - outs, outs), args, n, wire, status, timeoutMs);
+        if (!rc) rc = pf_uc_invoke(uc, handle, pf_sc(method, n - outs, outs), args, n, wire, status, timeoutMs, indirect);
         for (const PfKernArg &a : args) if (a.memory) a.memory->release();
         return rc;
     }
@@ -629,14 +629,29 @@ static void importBuffers() {
     uint64_t va = 0;
     CHECK_EQ(pf_uc_memmap(a.uc, outFd, 2, 0, sizeof out, &va, &status), 0);
     CHECK_EQ(result->invalidations, 2);
-    CHECK_EQ(a.echo(module), 0);
+    // An unrelated call can overlap CPU stores to a registered import.
+    cdsp->slowHeld = 1;
+    std::thread unrelated([&] {CHECK_EQ(a.echo(module, 32, 0), 0);});
+    CHECK(eventually([] {return !cdsp->slowHeld;}));
+    out[8] = 0x91;
+    cdsp->sync([] {cdsp->heldSlow();});
+    unrelated.join();
+    CHECK_EQ(out[8], 0x91);
+    CHECK_EQ(result->invalidations, 2);
+    CHECK_EQ(result->cleans, 3);
+    const uint64_t mask = 1ull << (outFd - 1);
+    uint8_t word[8], echo[8];
+    pf_put64(word, va);
+    CHECK_EQ(a.invoke(module, dsp::ECHO, {{word, 8, false}, {echo, 8, true}}, &status, kPatience, mask), 0);
     CHECK_EQ(result->invalidations, 3);
+    CHECK_EQ(result->device()[8], 0x91);
     in[0] = 0x61;
     CHECK_EQ(a.invoke((uint32_t)module, dsp::ECHO,
-                      {{nullptr, 4096, false, inFd}, {nullptr, 4096, true, outFd}}, &status), 0);
+                      {{nullptr, 4096, false, inFd}, {nullptr, 4096, true, outFd}}, &status, kPatience, mask), 0);
     CHECK_EQ(out[0], 0x62);
     CHECK_EQ(result->invalidations, 4);
     CHECK_EQ(pf_uc_memunmap(a.uc, outFd, va, &status), 0);
+    CHECK_EQ(a.invoke(module, dsp::ECHO, {{word, 8, false}, {echo, 8, true}}, &status, kPatience, mask), EINVAL);
     CHECK_EQ(result->cleans, 6);
     CHECK_EQ(result->invalidations, 5);
     // A late response owns the last pin after FREE. No invalidate until the DSP actually writes the answer.
@@ -660,6 +675,42 @@ static void importBuffers() {
     CHECK_EQ(pf_uc_free_buffer(a.uc, kept), 0);
     a.close();
     CHECK_EQ(pf_uc_import_buffer(a.uc, &a.task, reinterpret_cast<uintptr_t>(in), sizeof in, &fd), ENOTCONN);
+}
+
+// Hold the worker after dequeue, then queue a second reply behind it. END must drain both.
+static void lateFence() {
+    Client a;
+    const int module = a.open("echo");
+    alignas(4096) uint8_t pages[2][4096] = {};
+    PfBufferMemory *pins[2] = {};
+    uint8_t input[4] = {0x34};
+    for (unsigned i = 0; i < 2; ++i) {
+        int32_t fd = 0, status = 0;
+        CHECK_EQ(pf_uc_import_buffer(a.uc, &a.task, uintptr_t(pages[i]), 4096, &fd), 0);
+        pins[i] = static_cast<PfBufferMemory *>(pf_uc_buffer_memory(a.uc, fd));
+        pins[i]->holdInvalidate = i == 0;
+        cdsp->slowHeld = 1;
+        CHECK_EQ(a.invoke(module, dsp::SLOW, {{input, 4, false}, {nullptr, 4, true, fd}}, &status, 100), ETIMEDOUT);
+        cdsp->sync([] {cdsp->heldSlow();});
+        if (!i) CHECK(eventually([&] {return pins[0]->invalidating.load();}));
+    }
+    std::atomic<int> ended{-1};
+    std::atomic<bool> asleep{false};
+    std::thread end([&] {
+        observeSleep = &asleep;
+        ended = pf_uc_end_process(a.uc);
+    });
+    CHECK(eventually([&] {return asleep || ended != -1;}));
+    CHECK_EQ(ended, -1);
+    pins[0]->holdInvalidate = false;
+    end.join();
+    CHECK_EQ(ended, 0);
+    for (unsigned i = 0; i < 2; ++i) {
+        CHECK_EQ(pins[i]->invalidations, 1);
+        CHECK(eventually([&] {return pins[i]->invalidations == 1;}));
+        CHECK_EQ(pages[i][0], 0x35);
+        pins[i]->release();
+    }
 }
 
 // Every client has its own id, thread ids, fds and handles; the DSP model refuses what two of them share.
@@ -896,6 +947,20 @@ static void replaced() {
 // The DSP does not confirm an end: the id and the memory stay, and nothing else is held up.
 static void unconfirmed() {
     const auto stuck = [](unsigned n) {return eventually([n] {return facts().stuck == n;});};
+    // Even a second END must not claim a fence while the first release is outstanding.
+    {
+        Client s;
+        CHECK(s.open("libone.so") > 0);
+        cdsp->releaseSilent = 1;
+        CHECK_EQ(pf_uc_end_process(s.uc), ETIMEDOUT);
+        CHECK_EQ(pf_uc_end_process(s.uc), ETIMEDOUT);
+        CHECK_EQ(s.open("libone.so"), -EBUSY);
+        cdsp->sync([] {cdsp->heldRelease();});
+        CHECK(stuck(0));
+        CHECK_EQ(pf_uc_end_process(s.uc), 0);
+        CHECK(s.open("libone.so") > 0);
+    }
+    IDLE();
     // It confirms late.
     {
         Session s;
@@ -965,7 +1030,7 @@ static void wedged() {
     killed.client.abort();                              // XNU closes a client only after its threads have left
     CHECK(eventually([&] {return one == EINTR && !killed.receiving;}));
     const auto start = Clock::now();
-    std::thread end([&] {CHECK_EQ(pf_uc_end_process(ends.client.uc), 0);});
+    std::thread end([&] {CHECK_EQ(pf_uc_end_process(ends.client.uc), ETIMEDOUT);});
     CHECK(eventually([&] {return two == ECONNRESET && !ends.receiving;}));
     killed.client.close();
     end.join();
@@ -991,8 +1056,10 @@ static void lateCreate() {
         const unsigned released = cdsp->releases;
         CHECK_EQ(facts().stuck, 1);
         CHECK_EQ(facts().create_error, ETIMEDOUT);
-        CHECK(s.open("libone.so") > 0);                 // the next open gets another process
-        CHECK_EQ(s.id(), 2);
+        CHECK_EQ(pf_uc_end_process(s.uc), ETIMEDOUT);
+        CHECK_EQ(s.open("libone.so"), -EBUSY);          // even with other banks available
+        int32_t handle = 0;
+        CHECK_EQ(pf_uc_alloc_buffer(s.uc, 4096, 0, &handle), EBUSY);
         CHECK_EQ(cdsp->releases, released);
         cdsp->sync([] {cdsp->heldCreate();});
         CHECK(eventually([] {return facts().stuck == 0;}));
@@ -1686,7 +1753,7 @@ int main(int argc, char **argv) {
         {"lateAnswers", lateAnswers}, {"fullTable", fullTable}, {"manyQueries", manyQueries}, {"fullDriver", fullDriver},
         {"siege", siege}, {"busyTable", busyTable}, {"ownCalls", ownCalls}, {"unsent", unsent}, {"sameId", sameId}, {"oldLibrary", oldLibrary}, {"lateNotice", lateNotice}, {"restarts", restarts},
         {"restartBeforeSend", restartBeforeSend}, {"directCopies", directCopies}, {"pendingMap", pendingMap},
-        {"transportGraph", transportGraph},
+        {"lateFence", lateFence}, {"transportGraph", transportGraph},
         {"shortages", shortages}, {"storm", storm}, {"noAddress", noAddress}, {"unconfirmedMemory", unconfirmedMemory},
     };
     for (const auto &c : cases) {

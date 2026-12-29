@@ -56,12 +56,15 @@ int64_t pf_wire_layout(uint8_t *payload, uint64_t capacity, uint64_t payload_dsp
 /* Copies the inline output scalars' bytes back from the payload. 0 ok, -1 bad arguments. */
 int pf_wire_read_outputs(uint8_t *payload, const PfWireArg *args, uint32_t n);
 
-/* The user client's invoke structure: the 16-byte header, n args of 24 bytes, and the optional 8-byte wait option
- * (PianoFastrpcUserClient.cpp's PfUcInvokeOpt) right after the args. */
+/* The user client's invoke structure: the 16-byte header, n args of 24 bytes, and an optional wait or indirect
+ * ownership trailer right after the args. Bit (handle - 1) names a registration used by this invoke. */
 #define PF_INVOKE_HEADER_BYTES 16u
 #define PF_INVOKE_ARG_BYTES 24u
 #define PF_INVOKE_MAX_ARGS 32u
-/* Reads the invoke's wait option. The option is present exactly when structure_bytes is the header, the n args
+#define PF_INVOKE_INDIRECT 0x494e4452u
+/* An indirect trailer adds an eight-byte handle mask to the wait option and tags its flags PF_INVOKE_INDIRECT.
+ * Both lengths are distinct from every fixed-size args array. Other extended structures keep their old behaviour.
+ * Reads the invoke's wait option. The option is present exactly when structure_bytes is the header, the n args
  * and the option's 8 bytes, never by a prefix match: the first port's transport passes the whole fixed structure
  * (header + 32 args) whatever n says, and that size meets no n's "with option" size. structure is the whole input
  * (header first); the option is read after its n args, and only when the size says it is there (pad2 12-19: the
@@ -69,7 +72,7 @@ int pf_wire_read_outputs(uint8_t *payload, const PfWireArg *args, uint32_t n);
  * every dspqueue wait_signal answered kIOReturnBadArgument).
  * Returns 1 with *timeout_ms read (0: no limit), 0 when there is no option, -1 when the call is bad: n over the
  * maximum, a structure too short for its args, or an option with flags set. */
-int pf_invoke_option(uint64_t structure_bytes, uint32_t n, const uint8_t *structure, uint32_t *timeout_ms);
+int pf_invoke_option(uint64_t structure_bytes, uint32_t n, const uint8_t *structure, uint32_t *timeout_ms, uint64_t *indirect);
 
 /* The 40-byte invoke message and the 16-byte response (little-endian fields). */
 void pf_msg_pack(uint8_t out[40], uint32_t client_id, uint32_t tid, uint64_t ctx, uint32_t handle, uint32_t sc,
