@@ -1425,6 +1425,12 @@ static long online_cpus(void) {
 }
 
 #ifdef __APPLE__
+// WindowServer rounds half points up. An odd backing dimension (e.g. 2403 pixels
+// for 1202 points) is still HiDPI. Check both axes, including after rotation.
+static int is_hidpi_mode(size_t w, size_t h, size_t pw, size_t ph) {
+    return w == pw / 2 + pw % 2 && h == ph / 2 + ph % 2;
+}
+
 // The main display's modes, duplicates at half the pixel size included (the HiDPI modes). `modes WxH` switches to the HiDPI
 // mode of that size for the console session (kept after exit, until logout or the next switch); run it in that session.
 static int cmd_modes(const char *want) {
@@ -1446,7 +1452,7 @@ static int cmd_modes(const char *want) {
         const size_t pw = CGDisplayModeGetPixelWidth(m), ph = CGDisplayModeGetPixelHeight(m);
         printf("%c %zux%zu pixels %zux%zu %.0f Hz\n", current && CFEqual(m, current) ? '*' : ' ', mw, mh, pw, ph,
                CGDisplayModeGetRefreshRate(m));
-        if (w && !pick && mw == w && mh == h && pw == 2 * mw && ph == 2 * mh) pick = m;
+        if (w && !pick && mw == w && mh == h && is_hidpi_mode(mw, mh, pw, ph)) pick = m;
     }
     int rc = 0;
     if (w && !pick) {
