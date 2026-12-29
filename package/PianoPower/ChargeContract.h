@@ -650,7 +650,10 @@ static inline int piano_contract_receive(PianoChargeContract *c, uint64_t now_ms
             piano_contract_fail(c, c->pending_error, 1); return -1;
         }
         if (c->stage == PianoContractStatus && !c->initialized) c->initialized = 1;
-        if (c->stage == PianoContractCommit) { piano_contract_publish(c, now_ms); return 2; }
+        if (c->stage == PianoContractCommit) {
+            if (c->connector_event) { c->stage = PianoContractStatus; c->stage_pdos = 0; return 2; }
+            piano_contract_publish(c, now_ms); return 2;
+        }
         return notify_resolved ? 2 : 1;
     }
     if (!(cci & (1u << 31))) { c->wire = 2; c->poll_ms = now_ms + 200; return notify_resolved ? 2 : 1; }

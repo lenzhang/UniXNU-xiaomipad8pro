@@ -292,6 +292,23 @@ static void invalidation() {
     assert(busy.c.wire==2);
     assert(!piano_contract_next(&busy.c,busy.now+6000,request));
     assert(busy.c.quarantined && busy.c.last_error==PIANO_CONTRACT_TIMEOUT);
+    // A connector change arriving during the final command-only ACK must defer commit and re-query status.
+    Ppm ackEvent; ackEvent.complete();
+    auto seqBefore=ackEvent.c.seq, genBefore=ackEvent.c.generation;
+    piano_contract_refresh(&ackEvent.c);
+    for(unsigned i=0; i<100 && (ackEvent.c.stage!=PianoContractAck || ackEvent.c.next_stage!=PianoContractCommit || ackEvent.c.wire!=2); ++i)
+        assert(ackEvent.step()>=0);
+    assert(ackEvent.c.stage==PianoContractAck && ackEvent.c.next_stage==PianoContractCommit && ackEvent.c.wire==2);
+    ackEvent.cciConnector=1;
+    assert(ackEvent.step()==2);
+    assert(!ackEvent.c.valid && ackEvent.c.connector_event && ackEvent.c.stage==PianoContractStatus);
+    assert(ackEvent.c.seq==seqBefore && ackEvent.c.generation==genBefore+1);
+    assert(!ackEvent.c.stage_pdos && !ackEvent.c.status_valid);
+    ackEvent.status=0; ackEvent.rdo=0; ackEvent.snapshots=0;
+    assert(ackEvent.step()==1 && (ackEvent.control&255u)==0x12u);
+    ackEvent.complete();
+    assert(ackEvent.c.seq==seqBefore+1 && ackEvent.c.status_valid && !ackEvent.c.connected);
+    assert(!ackEvent.c.valid && !ackEvent.c.pdos && ackEvent.connectorAcks==1);
 }
 static void asynchronousNonPd() {
     const unsigned modes[]={1,2,4,5};

@@ -230,3 +230,7 @@ contributors. Commits 6ac2852dc15dce83abf14ab2b4f0ff7f34603329, ebb28e85adf32b3b
 Changed: Piano's carveout (0x9ec00000 + 0x180000). PianoRscIrq.cpp and its tests are gone with the driver-side votes.
 The votes go through package/include/PianoRpmhVote.h (ff2fd8cce231cce2f9a68321705289f26a0d97cf, 3f00ed5f62d8b6eec98f1c7ca7974f389bcbe0ec):
 the kernel owns the APPS RSC (k27 0205). This package's own writes to DRV-2's TCSes are gone.
+
+onepluspad-2pro-macos, drivers/soc/power/Sm8750Power/ (BSD-2-Clause-Patent, LICENSE)
+068bb634e6dd96c073d7a3e8a1442e99b5c65325  ChargeContract.h and tests/contract_host.cpp.
+Piano also checks the status and PDOs finally published for a disconnected port.

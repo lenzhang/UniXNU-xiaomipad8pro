@@ -12,3 +12,6 @@ Battery reserve and emergency delivery, including host fixtures
 Copyright (c) 2026 yzddmr6 and contributors
 Copyright (c) 2026 Leo Zhang
 BSD-2-Clause-Patent. See NOTICE-full-critical-1227.md and LICENSE.
+
+ChargeContract.h and tests/contract_host.cpp adapt the final ACK handling from
+onepluspad-2pro-macos 068bb634 (UPSTREAM). BSD-2-Clause-Patent, see LICENSE and file headers.
