@@ -15,9 +15,11 @@
 using IOReturn = int;
 enum {
     kIOReturnSuccess, kIOReturnNotReady, kIOReturnExclusiveAccess, kIOReturnBusy, kIOReturnAborted,
-    kIOReturnTimeout, kIOReturnNoMemory, kIOReturnNotFound, kIOReturnBadArgument, kIOReturnUnsupported, kIOReturnNoResources
+    kIOReturnTimeout, kIOReturnNoMemory, kIOReturnNotFound, kIOReturnBadArgument, kIOReturnUnsupported, kIOReturnNoResources,
+    kIOReturnNotWritable
 };
-enum { kIODirectionOut, kIOMapAnywhere };
+enum IODirection : unsigned { kIODirectionNone = 0, kIODirectionIn = 1, kIODirectionOut = 2, kIODirectionInOut = 3 };
+enum { kIOMapAnywhere = 1 };
 constexpr uint64_t PAGE_MASK = 16383;
 
 struct Task {
@@ -55,8 +57,49 @@ public:
     std::atomic<int> maps{0};
     std::function<void()> beforeMap;
     bool rejectMap = false;
-    int prepare(int) { ++pins; return kIOReturnSuccess; }
-    void complete(int) { assert(--pins >= 0); }
+    // XNU's IOGeneralMemoryDescriptor::wireVirtual rule: a first prepare of kIODirectionOut marks the memory "prepared read only"
+    // until its last complete; every later prepare that may write (kIODirectionNone: the memory's own direction; In; InOut) is
+    // refused with kIOReturnNotWritable and the "IOMemoryDescriptor ... prepared read only" report. writable = false: memory that
+    // cannot be wired for writing at all (an own-direction or In/InOut prepare fails while unwired).
+    IODirection ownDirection = kIODirectionInOut;
+    bool writable = true;
+    bool readOnly = false;
+    unsigned refusals = 0;
+    unsigned mismatches = 0;
+    unsigned preparesOut = 0, completesOut = 0;
+    unsigned prepared[4] = {}, completed[4] = {};
+    IODirection getDirection() const { return ownDirection; }
+    IOReturn prepare(IODirection direction = kIODirectionNone)
+    {
+        const IODirection effective = direction == kIODirectionNone ? ownDirection : direction;
+        if (!pins) {
+            if (effective != kIODirectionOut && !writable)
+                return kIOReturnNotWritable;
+            readOnly = effective == kIODirectionOut;
+        } else if (readOnly && effective != kIODirectionOut) {
+            ++refusals;
+            return kIOReturnNotWritable;
+        }
+        ++pins;
+        ++prepared[unsigned(direction) & 3u];
+        if (direction == kIODirectionOut)
+            ++preparesOut;
+        return kIOReturnSuccess;
+    }
+    void complete(IODirection direction = kIODirectionNone)
+    {
+        assert(pins > 0);
+        const unsigned slot = unsigned(direction) & 3u;
+        if (!prepared[slot])
+            ++mismatches;
+        else
+            --prepared[slot];
+        ++completed[slot];
+        if (direction == kIODirectionOut)
+            ++completesOut;
+        if (--pins == 0)
+            readOnly = false;
+    }
     IOMemoryMap *createMappingInTask(task_t, uint64_t, int, uint64_t, uint64_t bytes)
     {
         ++maps;

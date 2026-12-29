@@ -268,6 +268,60 @@ static void testProducts()
     CHECK(f.source.pins == 0 && f.owner.refs == 1 && f.surface.refs == 1);
 }
 
+// XNU's read-only prepare rule at the presenter's kept maps: a prepare of kIODirectionOut marks the surface "prepared read only"
+// until its last complete, so a kept map that takes it locks out every later prepare that may write (the direct lease and the fence
+// lookup's kIODirectionNone) with an "IOMemoryDescriptor ... prepared read only" report. The presenter prepares with the memory's own
+// direction (InOut) and falls back to kIODirectionOut only when that is refused; complete() names the direction prepare() took.
+static void testPreparedDirection()
+{
+    {   // a descriptor that cannot be wired for writing: an own-direction prepare fails (no report while unwired), Out succeeds
+        IOMemoryDescriptor md;
+        md.writable = false;
+        for (IODirection d : {kIODirectionNone, kIODirectionIn, kIODirectionInOut})
+            CHECK(md.prepare(d) == kIOReturnNotWritable && md.refusals == 0 && md.pins == 0);
+        CHECK(md.prepare(kIODirectionOut) == kIOReturnSuccess && md.readOnly && md.preparesOut == 1);
+        // Held read-only: every prepare that may write is refused with the report; the read direction is accepted.
+        for (IODirection d : {kIODirectionNone, kIODirectionIn, kIODirectionInOut}) {
+            const unsigned refusals = md.refusals;
+            CHECK(md.prepare(d) == kIOReturnNotWritable && md.refusals == refusals + 1);
+        }
+        CHECK(md.prepare(kIODirectionOut) == kIOReturnSuccess && md.preparesOut == 2 && md.refusals == 3);
+        md.complete(kIODirectionOut);
+        md.complete(kIODirectionOut);
+        CHECK(md.pins == 0 && !md.readOnly && md.mismatches == 0 && md.completesOut == 2);
+    }
+    Fixture f;
+    taskInCall = &f.owner;
+    CHECK(activate(&f.mapping, {NGP_VERSION, NGP_BGRX8888, 32, 16, 128, 2048}, &f.repairs));
+    f.connect();
+    auto gpu = f.worker();
+    const auto first = f.next();
+    CHECK(f.source.pins == 1 && !f.source.readOnly && f.source.preparesOut == 0);
+    CHECK(f.source.prepared[kIODirectionInOut] == 1);
+    // Another holder's own-direction prepare succeeds without the "prepared read only" report the old kept Out prepare caused.
+    CHECK(f.source.prepare(kIODirectionNone) == kIOReturnSuccess && f.source.refusals == 0 && f.source.pins == 2);
+    f.source.complete(kIODirectionNone);
+    CHECK(f.complete(&f.owner, first.sequence) == kIOReturnSuccess && gpu.get() == Result::gpu);
+    deactivate(&f.mapping);
+    CHECK(f.source.pins == 0 && f.source.mismatches == 0 && f.source.completesOut == 0 &&
+          f.source.completed[kIODirectionInOut] == 1);
+
+    // A read-only surface maps through the fallback: the kept map holds Out and completes the same direction on release.
+    Fixture ro;
+    IOMemoryDescriptor readOnly;
+    readOnly.writable = false;
+    ro.frame.memory = &readOnly;
+    taskInCall = &ro.owner;
+    CHECK(activate(&ro.mapping, {NGP_VERSION, NGP_BGRX8888, 32, 16, 128, 2048}, &ro.repairs));
+    ro.connect();
+    auto roGpu = ro.worker();
+    const auto roSwap = ro.next();
+    CHECK(readOnly.pins == 1 && readOnly.readOnly && readOnly.preparesOut == 1 && readOnly.refusals == 0);
+    CHECK(ro.complete(&ro.owner, roSwap.sequence) == kIOReturnSuccess && roGpu.get() == Result::gpu);
+    deactivate(&ro.mapping);
+    CHECK(readOnly.pins == 0 && !readOnly.readOnly && readOnly.mismatches == 0 && readOnly.completesOut == 1);
+}
+
 int main()
 {
     Fixture f;
@@ -391,6 +445,7 @@ int main()
           latency.maxNs == 257 && latency.p50() == 129);
     testHoldIncidents(f);
     testProducts();
+    testPreparedDirection();
     CHECK(native_kext_stop(nullptr, nullptr) == KERN_SUCCESS && !registeredOid);
     std::printf("GOP GPU presenter: %u checks passed\n", checks);
 }

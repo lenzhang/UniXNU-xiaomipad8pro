@@ -16,6 +16,7 @@
 #include "GopFrameTrace.h"
 #include "NativeGOPPresenter.h"
 #include "GopDesktopTiles.h"
+#include "../PianoDpu/PianoDpuFlipClient.h"
 #include "../include/PianoTemporary.h"
 
 SYSCTL_DECL(_machdep);
@@ -46,6 +47,7 @@ struct Kept {
     uint64_t used;
     uint32_t id;
     bool prepared;
+    IODirection direction;
 };
 Kept kept[6];
 uint32_t nextId;
@@ -55,7 +57,7 @@ void releaseMapping(Kept &entry)
 {
     OSSafeReleaseNULL(entry.map);
     if (entry.prepared)
-        entry.frame.memory->complete(kIODirectionOut);
+        entry.frame.memory->complete(entry.direction);
     OSSafeReleaseNULL(entry.frame.memory);
     OSSafeReleaseNULL(entry.frame.surface);
 }
@@ -66,11 +68,13 @@ struct Detached {
     IOMemoryMap *map;
     IOMemoryDescriptor *memory;
     OSObject *surface;
+    bool prepared;
+    IODirection direction;
 
     void release() {
         OSSafeReleaseNULL(map);
-        if (memory)
-            memory->complete(kIODirectionOut);
+        if (prepared && memory)
+            memory->complete(direction);
         OSSafeReleaseNULL(memory);
         OSSafeReleaseNULL(surface);
     }
@@ -81,7 +85,7 @@ void dropClient(Detached (&old)[6])
     ++session;
     waiting = false;
     for (unsigned i = 0; i < 6; ++i) {
-        old[i] = {kept[i].map, kept[i].frame.memory, kept[i].frame.surface};
+        old[i] = {kept[i].map, kept[i].frame.memory, kept[i].frame.surface, kept[i].prepared, kept[i].direction};
         kept[i] = {};
     }
     IOLockWakeup(presenterLock, &handoff, false);
@@ -265,7 +269,16 @@ __attribute__((noinline)) IOReturn waitSwap(task_t task, uint64_t timeoutMs, NGP
     entry.frame.surface->retain();
     IOLockUnlock(presenterLock);
 
-    entry.prepared = entry.frame.memory->prepare(kIODirectionOut) == kIOReturnSuccess;
+    // A kept map that prepared read-only (kIODirectionOut) marks the surface's descriptor "prepared read only" until it is evicted,
+    // and every later prepare with the memory's own direction (kIODirectionNone: InOut; the direct lease and the fence lookup) is
+    // refused with XNU's "IOMemoryDescriptor ... prepared read only" report. Prepare with the memory's own direction first, read-only
+    // only when that is refused (PianoDpuFlipClient.h, pianoPrepareSurface); complete() names the direction prepare() took.
+    const IODirection shared = entry.frame.memory->getDirection();
+    const PianoPrepared how = pianoPrepareSurface([&](bool readOnly) {
+        return entry.frame.memory->prepare(readOnly ? kIODirectionOut : shared) == kIOReturnSuccess;
+    });
+    entry.prepared = how != pianoPrepareNone;
+    entry.direction = how == pianoPrepareReadOnly ? kIODirectionOut : shared;
     if (entry.prepared)
         entry.map = entry.frame.memory->createMappingInTask(task, 0, kIOMapAnywhere,
                                                             entry.frame.offset, entry.frame.bytes);
