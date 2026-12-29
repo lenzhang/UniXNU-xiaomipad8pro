@@ -4,8 +4,8 @@
 
 import argparse
 from pathlib import Path
-import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -31,33 +31,9 @@ class KernelSourceTest(unittest.TestCase):
 
 
 class HostStatsTests(KernelSourceTest):
-    def test_opt_in_preserves_reply_and_caps_repeated_logs(self):
-        src = self.source('osfmk/kern/host.c')
-        self.tunable(src, 'piano_vm_stats_quiet', 'piano-vm-stats-quiet')
-        guard = re.search(r'if \((!piano_vm_stats_quiet .*?)\) \{', src, re.S)
-        self.assertIsNotNone(guard)
-        self.assertIn('DTRACE_VM2(vm_stats_bad_count', src[guard.end():guard.end() + 1000])
-        self.compile_and_run(r'''
-#include <assert.h>
-#include <stdbool.h>
-#include <stdint.h>
-#define os_atomic_load(p, order) (*(p))
-#define os_atomic_inc_orig(p, order) ((*(p))++)
-static unsigned int logs(bool piano_vm_stats_quiet) {
-    unsigned int count = 0;
-    uint32_t vm_stats_bad_count_logs = 0;
-    for (int i = 0; i < 104; i++) {
-        if (''' + guard[1] + r''') {
-            count++;
-        }
-    }
-    return count;
-}
-int main(void) {
-    assert(logs(false) == 104);
-    assert(logs(true) == 5);
-}
-''')
+    def test_vm_statistics_replies(self):
+        runner = Path(__file__).resolve().parents[2] / 'tests/full_vmstats.py'
+        subprocess.run([sys.executable, runner, '--xnu', self.xnu], check=True)
 
 
 class PmapBatchTests(KernelSourceTest):
