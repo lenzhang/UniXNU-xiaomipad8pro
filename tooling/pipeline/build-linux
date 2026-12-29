@@ -17,6 +17,8 @@ collection into the normal cache and run `build`. OUT/ready/<short sha>/ and its
 """
 import argparse
 import importlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import platform
@@ -49,6 +51,21 @@ def quiet(*command):
         return subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     except OSError as error:
         return subprocess.CompletedProcess(command, 127, '', str(error))
+
+
+def vendored_iig():
+    """The checkout's own iig outputs, prebuilt/mac/iig, when they are fresh and there is one for every .iig file of the pinned kernel;
+    else None, and iig.tar of the private store is needed. ValueError when a file of prebuilt/mac is not the one its manifest lists."""
+    import apple_inputs
+    loader = importlib.machinery.SourceFileLoader('mac_prebuilt', str(HERE.parent / 'release/mac-prebuilt.py'))
+    prebuilt = importlib.util.module_from_spec(importlib.util.spec_from_loader('mac_prebuilt', loader))
+    loader.exec_module(prebuilt)
+    manifest = prebuilt.vendored(REPO)
+    if manifest is None or 'iig' in prebuilt.in_repo_stale(manifest, REPO):
+        return None
+    key = apple_inputs.apple_tool().iig_key
+    wanted = [f'iig/{key(source)}/{part}' for source in apple_inputs.kernel_sources(HOME / 'sources/xnu') for part in ('header', 'impl')]
+    return REPO / prebuilt.IN_REPO / 'iig' if wanted and set(wanted) <= set(manifest['members']) else None
 
 
 def lacks():
@@ -86,7 +103,12 @@ def lacks():
             value = str(value)
             if value.startswith('/') and '{' not in value and not Path(value).exists():
                 yield f'input: {name}: nothing at {value}; run --setup again'
-    for name in ('sdk', 'iig'):
+    try:
+        glue = vendored_iig()
+    except ValueError as error:
+        yield f'prebuilt: {error}; restore prebuilt/mac from git'
+        return
+    for name in ('sdk',) if glue else ('sdk', 'iig'):
         if not (HOME / 'apple' / name).is_dir():
             yield f'input: Xcode part {name} is missing; `build-linux --pack STORE` on the Mac, then --setup here'
 
@@ -104,13 +126,15 @@ def setup(store):
     HOME.mkdir(parents=True, exist_ok=True)
     for old in ('inputs', 'apple'):
         shutil.rmtree(HOME / old, ignore_errors=True)
-    pins, apple = (json.loads(lock.read_text()) for lock in LOCKS)
-    print(f'fetching {len(pins) + len(apple)} inputs and checking their digests', flush=True)
-    inputs_of.fetch(store, HOME / 'inputs', {name: pin for name, pin in pins.items() if name != 'kernel/ld-classic'})
-    inputs_of.fetch(store, HOME / 'apple', apple)
     (HOME / 'sources').mkdir(exist_ok=True)
     subprocess.run([sys.executable, 'scripts/fetch-pins.py', '--only', UPSTREAM], cwd=REPO, check=True,
                    env={**os.environ, 'UNIXNU_RESEARCH': str(HOME / 'sources')})
+    pins, apple = (json.loads(lock.read_text()) for lock in LOCKS)
+    if vendored_iig():
+        apple = {name: pin for name, pin in apple.items() if name != 'iig.tar'}
+    print(f'fetching {len(pins) + len(apple)} inputs and checking their digests', flush=True)
+    inputs_of.fetch(store, HOME / 'inputs', {name: pin for name, pin in pins.items() if name != 'kernel/ld-classic'})
+    inputs_of.fetch(store, HOME / 'apple', apple)
     tools = dict(CARGO_BUILD_JOBS=str(os.cpu_count()))
     # lane.py names the container's own linker and tools over these.
     (HOME / 'inputs/kernel/ld-classic').touch()
@@ -127,7 +151,7 @@ def container(work, *command):
     firmware = cache / 'home/Downloads/XiaomiPad8Pro-Ubuntu/xiaomipad-8pro-mainline/firmware'      # where the kext builders look for it
     for folder in (firmware, cache / 'ccache', work):
         folder.mkdir(parents=True, exist_ok=True)
-    mounts = [f'{HOME}:{HOME}', f'{REPO}:{REPO}:ro', f"{HOME / 'apple/sdk'}:/sdk:ro", f"{HOME / 'apple/iig'}:/iig:ro",
+    mounts = [f'{HOME}:{HOME}', f'{REPO}:{REPO}:ro', f"{HOME / 'apple/sdk'}:/sdk:ro", f"{vendored_iig() or HOME / 'apple/iig'}:/iig:ro",
               f"{HOME / 'inputs/firmware'}:{firmware}:ro"]
     common = Path(subprocess.check_output(['git', '-C', REPO, 'rev-parse', '--path-format=absolute', '--git-common-dir'], text=True).strip())
     if not common.is_relative_to(REPO):

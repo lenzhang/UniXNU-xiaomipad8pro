@@ -35,10 +35,10 @@ def xcrun(*args):
     return subprocess.check_output(['xcrun', *args], text=True).strip()
 
 
-def run_iig(xnu, out):
-    """Xcode's iig on every .iig file of XNU, called as XNU's two makefiles call it, kept under the key the Linux `iig` looks for."""
+def generate(sources, out, includes):
+    """Xcode's iig on SOURCES, each kept below OUT under the key the Linux `iig` looks for."""
     key, sdk = apple_tool().iig_key, xcrun('-sdk', 'iphoneos', '--show-sdk-path')
-    flags = [f'-I{xnu / part}' for part in ('iokit', 'osfmk', 'bsd', 'EXTERNAL_HEADERS')]
+    flags = [f'-I{folder}' for folder in includes]
     flags += ['-isysroot', sdk, '-x', 'c++', '-std=gnu++2b', '-D__IIG=1', '-DDRIVERKIT_PRIVATE=1', '-DPRIVATE_WIFI_ONLY=1', '-DXNU_PLATFORM_iPhoneOS']
 
     def one(source):
@@ -47,9 +47,18 @@ def run_iig(xnu, out):
         name = ['--framework-name', 'DriverKit'] if source.parent.name == 'DriverKit' else []
         subprocess.run(['xcrun', '-sdk', 'iphoneos', 'iig', '--def', source, '--header', kept / 'header', '--impl', kept / 'impl', *name, '--', *flags],
                        check=True, capture_output=True)
-    sources = [path for folder in FOLDERS for path in sorted((xnu / folder).glob('*.iig'))]
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(one, sources))
+
+
+def kernel_sources(xnu):
+    return [path for folder in FOLDERS for path in sorted((xnu / folder).glob('*.iig'))]
+
+
+def run_iig(xnu, out):
+    """iig on every .iig file of XNU, called as XNU's two makefiles call it."""
+    sources = kernel_sources(xnu)
+    generate(sources, out, [xnu / part for part in ('iokit', 'osfmk', 'bsd', 'EXTERNAL_HEADERS')])
     return len(sources)
 
 

@@ -14,6 +14,9 @@ pin digest.
                                              build and pack the deterministic archive + SHA-256 manifest, update the pin
     mac-prebuilt.py fetch --pin FILE --dest DIR (--base-url URL | --local-dir DIR)
                                              verify the manifest, archive and every member, then unpack for Linux
+    mac-prebuilt.py cut --in-repo            build prebuilt/mac/: the shaders, the glue of our own .iig files and the camera
+                                             extension signed ad hoc. No certificate, no team, nothing made from Apple's sources
+    mac-prebuilt.py status --in-repo         check every file of prebuilt/mac/ (2 = refused), then its inputs (0 or 1 as above)
 
 The pin (pins/mac-prebuilt.json) is the single record: input_digest over the sorted Mac-only input file hashes,
 archive + manifest names/sha256/bytes, and every archive member's sha256/bytes. `cut` writes it atomically; `fetch`
@@ -22,12 +25,15 @@ refuses a manifest that differs from the pin, a hash/size mismatch, an unsafe pa
 import argparse
 import gzip
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -502,16 +508,237 @@ def command_fetch(args):
     return 0
 
 
+# --- prebuilt/mac/: the same outputs kept in the repository -------------------------------------------------------------------
+#
+# Only what is made from this repository's own sources may be there. Every file is looked at before it is kept and again before it is
+# used, because git and scripts/ci/privacy-scan.py do not look inside binaries.
+
+IN_REPO = 'prebuilt/mac'
+MANIFEST = 'manifest.json'
+NOT_LISTED = {MANIFEST, 'README.md'}
+CAMERA_BUNDLE = 'camera/com.unixnu.PianoCamera.Extension.systemextension'
+HOME_PATH = re.compile(rb'/(?:Users|home)/[A-Za-z0-9]|/var/folders/')      # packed strings touch each other: no boundary before it
+APPLE_SOURCE = re.compile(rb'@APPLE_\w*LICENSE_HEADER|Copyright[^\n]*\bApple\b|Apple Public Source License', re.I)
+CERTIFICATE = re.compile(rb'Apple (?:Development|Distribution|Root CA|Worldwide Developer)|Developer ID|\biPhone (?:Developer|Distribution)')
+MACHO = {bytes.fromhex(magic) for magic in ('cffaedfe', 'cefaedfe', 'feedfacf', 'feedface', 'cafebabe', 'bebafeca', 'cafebabf')}
+
+
+def load_module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def privacy_classes():
+    """scripts/ci/privacy-scan.py's patterns, the maintainer's private list included where that file exists."""
+    return load_module('privacy_scan', REPO / 'scripts/ci/privacy-scan.py').CLASSES
+
+
+def team_id():
+    return re.search(r'^TEAM = "(\w+)"', (REPO / 'tooling/camera/extension/package-camera.py').read_text(), re.M)[1].encode()
+
+
+def require_adhoc(name, data):
+    """DATA is one arm64 Mach-O file whose signature names nobody: ad hoc, no certificate, no team."""
+    if data[:4] != b'\xcf\xfa\xed\xfe':
+        raise ValueError(f'{name}: not a thin 64-bit Mach-O file')
+    offset = 32
+    for _ in range(struct.unpack_from('<I', data, 16)[0]):
+        kind, size = struct.unpack_from('<2I', data, offset)
+        if kind == 0x1d:
+            break
+        offset += size
+    else:
+        raise ValueError(f'{name}: unsigned')
+    start = struct.unpack_from('<I', data, offset + 8)[0]
+    directories = 0
+    for index in range(struct.unpack_from('>I', data, start + 8)[0]):
+        slot, at = struct.unpack_from('>2I', data, start + 12 + index * 8)
+        magic, length, version, flags = struct.unpack_from('>4I', data, start + at) if slot != 0x10000 else (
+            *struct.unpack_from('>2I', data, start + at), 0, 0)
+        if slot == 0x10000 and length > 8:
+            raise ValueError(f'{name}: signed with a certificate')
+        if magic == 0xfade0c02:
+            directories += 1
+            if not flags & 2 or (version >= 0x20200 and struct.unpack_from('>I', data, start + at + 48)[0]):
+                raise ValueError(f'{name}: signature is not ad hoc or names a team')
+    if not directories:
+        raise ValueError(f'{name}: signature has no code directory')
+
+
+def vet(name, data, classes, team):
+    """Refuse a file that is not an own-source output or that says who built it."""
+    target = name.split('/', 1)[0]
+    if target == 'metallib' and (not name.endswith('.metallib') or data[:4] != b'MTLB'):
+        raise ValueError(f'{name}: not a metallib')
+    if data[:4] in MACHO:
+        if target != 'camera':
+            raise ValueError(f'{name}: a Mach-O file does not belong here')
+        require_adhoc(name, data)
+    if APPLE_SOURCE.search(data):
+        raise ValueError(f'{name}: carries an Apple copyright or licence header; not an own-source output')
+    for what, found in (('a home or build folder path', HOME_PATH.search(data)), ('a signing certificate', CERTIFICATE.search(data)),
+                        ('the Team ID', team in data)):
+        if found:
+            raise ValueError(f'{name}: carries {what}')
+    for run_ in re.findall(rb'[\x20-\x7e]{6,}', data):
+        line = run_.decode('ascii')
+        for label, pattern, keep in classes:
+            if any(keep is None or keep(match, line, name) for match in pattern.finditer(line)):
+                raise ValueError(f'{name}: privacy scan: {label}')      # never the text
+
+
+def own_iig(repo):
+    """This repository's own .iig files. The kernel's are Apple's (APSL): what iig makes of them repeats their text, so it stays in
+    the private inputs store (pins/linux-inputs.lock)."""
+    done = subprocess.run(['git', '-C', str(repo), 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '*.iig'],
+                          capture_output=True, check=True)
+    names = sorted({os.fsdecode(name) for name in done.stdout.split(b'\0') if name})
+    for name in names:
+        if (repo / name).is_file() and APPLE_SOURCE.search((repo / name).read_bytes()):
+            raise ValueError(f'{name}: Apple\'s source; its iig output may not be vendored')
+    return names
+
+
+def in_repo_inputs(repo):
+    def hashes(names):
+        return {name: sha256_file(repo / name) if (repo / name).is_file() else 'missing' for name in sorted(names)}
+    return {'metallib': {'flags': list(METAL_FLAGS), 'inputs': hashes(SHADER_INPUTS)},
+            'iig': {'inputs': hashes(own_iig(repo))},
+            'camera': {'inputs': hashes(CAMERA_INPUTS)}}
+
+
+def in_repo_digest(targets):
+    return sha256_bytes(json.dumps(targets, sort_keys=True).encode())
+
+
+def vendored(repo=REPO):
+    """The manifest of prebuilt/mac after a check of every file; None when there is no such folder. ValueError: do not use it."""
+    folder = Path(repo) / IN_REPO
+    if not folder.exists():
+        return None
+    try:
+        manifest = json.loads((folder / MANIFEST).read_text())
+        members, targets = manifest['members'], manifest['targets']
+        if manifest['format'] != FORMAT or manifest['input_digest'] != in_repo_digest(targets):
+            raise ValueError('format or input digest is wrong')
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ValueError(f'{IN_REPO}/{MANIFEST}: {error}') from error
+    there = {path.relative_to(folder).as_posix(): path for path in folder.rglob('*') if path.is_symlink() or not path.is_dir()}
+    there = {name: path for name, path in there.items() if name not in NOT_LISTED and path.name != '.DS_Store'}
+    differ = sorted(set(there) ^ set(members))
+    if differ:
+        raise ValueError(f'{IN_REPO}: files differ from the manifest: {", ".join(differ)}')
+    classes, team = privacy_classes(), team_id()
+    for name, path in sorted(there.items()):
+        if path.is_symlink():
+            raise ValueError(f'{name}: a link')
+        verify_file(path, members[name], name)
+        vet(name, path.read_bytes(), classes, team)
+    missing = [name for name in REQUIRED_METALLIBS if name not in members]
+    if missing:
+        raise ValueError(f'missing .metallib: {", ".join(missing)}')
+    return manifest
+
+
+def in_repo_stale(manifest, repo=REPO):
+    """{target: names of the inputs that changed since the cut}; empty when everything is fresh."""
+    changed = {}
+    for target, now in in_repo_inputs(Path(repo)).items():
+        then = manifest['targets'].get(target, {})
+        if then != now:
+            old, new = then.get('inputs', {}), now['inputs']
+            changed[target] = sorted(name for name in {*old, *new} if old.get(name) != new.get(name)) or ['flags']
+    return changed
+
+
+def command_in_repo_status():
+    manifest = vendored()
+    if manifest is None:
+        print(f'STALE in-repo changed=no {IN_REPO}')
+        return 1
+    changed = in_repo_stale(manifest)
+    if changed:
+        print('STALE in-repo ' + ' '.join(f'{target}={",".join(names)}' for target, names in changed.items()))
+        return 1
+    count = {target: sum(name.startswith(target + '/') for name in manifest['members']) for target in manifest['targets']}
+    print(f'UP-TO-DATE in-repo digest={manifest["input_digest"]} ' + ' '.join(f'{t}={n}' for t, n in count.items()))
+    return 0
+
+
+def tool_versions():
+    def first(*argv):
+        return subprocess.run(argv, capture_output=True, text=True, check=True).stdout.splitlines()
+    return {'metal': first('xcrun', '-sdk', 'macosx', 'metal', '--version')[0],
+            'clang': first('xcrun', '-sdk', 'macosx', 'clang', '--version')[0],
+            'llvm-as': next(line.strip() for line in first(llvm_as(), '--version') if 'version' in line),
+            'macosx-sdk': first('xcrun', '-sdk', 'macosx', '--show-sdk-version')[0],
+            'xcode': ' '.join(first('xcodebuild', '-version'))}
+
+
+def make_metallibs(work, folder):
+    for name, source, kind in SHADER_TARGETS:
+        for argv in shader_commands(name, source, kind, work / f'{name}.air', folder / f'{name}.metallib'):
+            run(argv)
+
+
+def make_iig(repo, names, folder):
+    inputs = load_module('apple_inputs', REPO / 'tooling/pipeline/linux/apple_inputs.py')
+    sources = [repo / name for name in names]
+    inputs.generate(sources, folder, sorted({source.parent for source in sources}))
+
+
+def make_camera(bundle):
+    load_module('package_camera', REPO / 'tooling/camera/extension/package-camera.py').build_adhoc_extension(bundle)
+
+
+def command_cut_in_repo(repo=REPO):
+    """Make every output again, look at each file, then replace what prebuilt/mac has."""
+    repo = Path(repo)
+    targets, folder = in_repo_inputs(repo), repo / IN_REPO
+    absent = [name for target in targets.values() for name, digest in target['inputs'].items() if digest == 'missing']
+    if absent:
+        raise ValueError(f'missing input: {", ".join(absent)}')
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.cut-', dir=folder.parent) as tmp_name:
+        work, made = Path(tmp_name) / 'work', Path(tmp_name) / 'made'
+        work.mkdir()
+        (made / 'metallib').mkdir(parents=True)
+        make_metallibs(work, made / 'metallib')
+        if targets['iig']['inputs']:
+            make_iig(repo, targets['iig']['inputs'], made / 'iig')
+        make_camera(made / CAMERA_BUNDLE)
+        classes, team, members = privacy_classes(), team_id(), {}
+        for path in sorted(path for path in made.rglob('*') if path.is_file()):
+            name = path.relative_to(made).as_posix()
+            path.chmod(member_mode(name))
+            vet(name, path.read_bytes(), classes, team)
+            members[name] = {'sha256': sha256_file(path), 'bytes': path.stat().st_size}
+        manifest = {'format': FORMAT, 'input_digest': in_repo_digest(targets), 'members': members, 'targets': targets,
+                    'tools': tool_versions()}
+        for target in targets:
+            shutil.rmtree(folder / target, ignore_errors=True)
+            if (made / target).exists():
+                (made / target).rename(folder / target)
+        write_pin(folder / MANIFEST, manifest)
+    vendored(repo)
+    print(f'cut {IN_REPO} digest={manifest["input_digest"]} files={len(members)} bytes={sum(m["bytes"] for m in members.values())}')
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='command', required=True)
     status = sub.add_parser('status', help='UP-TO-DATE when the Mac-only inputs match the pin')
     status.add_argument('--pin', metavar='FILE')
+    status.add_argument('--in-repo', action='store_true', help='check prebuilt/mac/ instead of the pin')
     plan = sub.add_parser('plan', help='print the digest, inputs, commands and status; run nothing')
     plan.add_argument('--pin', metavar='FILE')
     cut = sub.add_parser('cut', help='build and pack the minimal Mac-only artifact; update the pin')
-    cut.add_argument('--version', required=True, metavar='V')
-    cut.add_argument('--out', required=True, type=Path, metavar='DIR')
+    cut.add_argument('--in-repo', action='store_true', help='write prebuilt/mac/ and nothing else')
+    cut.add_argument('--version', metavar='V')
+    cut.add_argument('--out', type=Path, metavar='DIR')
     cut.add_argument('--only-metallib', action='store_true')
     cut.add_argument('--pin', metavar='FILE')
     cut.add_argument('--dry-run', action='store_true')
@@ -522,7 +749,14 @@ def main(argv=None):
     source.add_argument('--base-url', metavar='URL')
     source.add_argument('--local-dir', type=Path, metavar='DIR')
     args = parser.parse_args(argv)
+    in_repo = getattr(args, 'in_repo', False)
+    if in_repo and (args.pin or args.command == 'cut' and (args.version or args.out or args.only_metallib or args.dry_run)):
+        parser.error('--in-repo takes no other option')
+    if args.command == 'cut' and not in_repo and not (args.version and args.out):
+        parser.error('cut needs --version and --out, or --in-repo')
     try:
+        if in_repo:
+            return command_in_repo_status() if args.command == 'status' else command_cut_in_repo()
         return {'status': command_status, 'plan': command_plan, 'cut': command_cut,
                 'fetch': command_fetch}[args.command](args)
     except (ValueError, FileNotFoundError, subprocess.CalledProcessError) as error:

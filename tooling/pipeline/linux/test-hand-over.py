@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -222,6 +223,101 @@ class Check(unittest.TestCase):
                 fill(top, {'a.dtb': '', 'apple/sdk/x': '', 'apple/iig/x': ''})
                 self.assertFalse([p for p in build_linux.lacks() if p.startswith(('input:', 'site file:'))])
             self.assertFalse((Path(tmp) / 'work').exists())
+
+
+
+class VendoredGlue(unittest.TestCase):
+    """iig outputs in the checkout's prebuilt/mac take the place of iig.tar, when they are fresh and complete."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top = Path(tmp.name).resolve()
+        self.repo, self.home = self.top / 'repo', self.top / 'linux'
+        loader = importlib.machinery.SourceFileLoader('mac_prebuilt', str(HERE.parents[1] / 'release/mac-prebuilt.py'))
+        self.mac = importlib.util.module_from_spec(importlib.util.spec_from_loader('mac_prebuilt', loader))
+        loader.exec_module(self.mac)
+        self.mac_repo = HERE.parents[2]
+        own = {'glue/DriverKit/OSObject.iig': 'class OSObject;\n', 'glue/DriverKit/IOService.iig': 'class IOService;\n'}
+        fill(self.repo, own)
+        for name in self.mac.SHADER_INPUTS | self.mac.CAMERA_INPUTS:
+            fill(self.repo, {name: (self.mac_repo / name).read_text()})
+        subprocess.run(['git', 'init', '-q', self.repo], check=True, env=GIT_ENV)
+        fill(self.home / 'sources/xnu/iokit/DriverKit', {Path(name).name: text for name, text in own.items()})
+        self.apply(mock.patch.multiple(build_linux, HOME=self.home, REPO=self.repo, SITE=self.home / 'config/build-site.toml'))
+        import apple_inputs
+        self.key = apple_inputs.apple_tool().iig_key
+        self.cut()
+
+    def apply(self, patch):
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def cut(self):
+        committed = self.mac_repo / self.mac.IN_REPO
+
+        def glue(repo, names, folder):
+            for name in names:
+                fill(folder / self.key(repo / name), {'header': 'H ' + Path(name).name, 'impl': 'I ' + Path(name).name})
+        with mock.patch.multiple(
+                self.mac, make_iig=glue, tool_versions=lambda: {},
+                make_metallibs=lambda work, folder: shutil.copytree(committed / 'metallib', folder, dirs_exist_ok=True),
+                make_camera=lambda bundle: shutil.copytree(committed / self.mac.CAMERA_BUNDLE, bundle)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.mac.command_cut_in_repo(self.repo)
+
+    def mounted(self):
+        with mock.patch.object(build_linux, 'image', lambda: 'image'):
+            command = build_linux.container(self.top / 'work', 'true')
+        return next(value.removesuffix(':/iig:ro') for value in command if value.endswith(':/iig:ro'))
+
+    def missing(self):
+        fill(self.home, {'config/build-site.toml': '', 'apple/sdk/x': ''})
+        return [line for line in build_linux.lacks() if line.startswith(('input:', 'prebuilt:'))]
+
+    def test_the_build_reads_the_checkouts_glue_without_iig_tar(self):
+        self.assertEqual(self.missing(), [])
+        folder = self.mounted()
+        self.assertEqual(folder, str(self.repo / 'prebuilt/mac/iig'))
+        (self.top / 'iig').symlink_to(HERE / 'apple-tool')
+        subprocess.run([self.top / 'iig', '--def', self.home / 'sources/xnu/iokit/DriverKit/OSObject.iig', '--header', self.top / 'h',
+                        '--impl', self.top / 'i'], check=True, env={**os.environ, 'CROSS_IIG': folder})
+        self.assertEqual(((self.top / 'h').read_text(), (self.top / 'i').read_text()), ('H OSObject.iig', 'I OSObject.iig'))
+
+    def test_setup_fetches_iig_tar_only_when_it_is_needed(self):
+        asked = []
+        inputs = mock.Mock(fetch=lambda store, folder, pins: asked.append((folder.name, set(pins))) or (self.home / 'inputs/kernel').mkdir(
+            parents=True, exist_ok=True))
+        modules = {'setup-dev': mock.Mock(settings=lambda *a: {}), 'piano_inputs': inputs}
+        for vendored in (True, False):
+            if not vendored:
+                (self.home / 'sources/xnu/iokit/DriverKit/New.iig').write_text('class New;\n')      # the kernel moved on
+            glue, mask = build_linux.vendored_iig(), os.umask(0o022)
+            self.assertEqual(bool(glue), vendored)
+            with mock.patch.object(build_linux.importlib, 'import_module', modules.__getitem__), mock.patch.object(build_linux, 'make_image'), \
+                    mock.patch.object(build_linux.subprocess, 'run'), mock.patch.object(build_linux, 'vendored_iig', lambda: glue), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                build_linux.setup('store')
+            os.umask(mask)
+            self.assertEqual(dict(asked)['apple'], {'sdk.tar'} if vendored else {'sdk.tar', 'iig.tar'})
+
+    def test_stale_or_incomplete_glue_needs_iig_tar(self):
+        source = self.repo / 'glue/DriverKit/OSObject.iig'
+        source.write_text('class OSObject; // changed\n')
+        self.assertIn('iig', self.missing()[0])
+        self.assertEqual(self.mounted(), str(self.home / 'apple/iig'))
+        source.write_text('class OSObject;\n')
+        self.assertEqual(self.missing(), [])
+        fill(self.home / 'sources/xnu', {'iokit/Tests/TestServices/Test.iig': 'class Test;\n'})
+        self.assertIn('iig', self.missing()[0])
+
+    def test_a_damaged_checkout_is_refused(self):
+        next((self.repo / 'prebuilt/mac/iig').glob('*/impl')).write_text('I changed......')
+        self.assertRegex(self.missing()[0], '^prebuilt: iig/.*impl: ')
+        with self.assertRaises(ValueError):
+            self.mounted()
+
+    def test_the_repositorys_own_folder_has_no_glue_for_apples_kernel(self):
+        self.assertFalse([name for name in self.mac.vendored(self.mac_repo)['members'] if name.startswith('iig/')])
 
 
 if __name__ == '__main__':

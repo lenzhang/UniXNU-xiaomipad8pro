@@ -20,6 +20,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -436,6 +437,134 @@ class MacPrebuilt(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('STALE', result.stdout)
         self.assertIn('no-pin', result.stdout)
+
+
+
+class InRepo(unittest.TestCase):
+    """prebuilt/mac/: the committed files themselves, and copies of them in a small repository."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='mac-prebuilt-in-repo-')
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+        for name in mac.SHADER_INPUTS | mac.CAMERA_INPUTS:
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, self.repo / name)
+        shutil.copytree(ROOT / mac.IN_REPO, self.repo / mac.IN_REPO)
+        subprocess.run(['git', 'init', '-q', self.repo], check=True,
+                       env={k: v for k, v in os.environ.items() if not k.startswith('GIT_')})
+
+    def stale(self):
+        return mac.in_repo_stale(mac.vendored(self.repo), self.repo)
+
+    def cut(self):
+        """cut --in-repo with the committed files in place of Apple's tools."""
+        def iig(repo, names, folder):
+            for name in names:
+                kept = folder / hashlib.sha256(name.encode()).hexdigest()[:32]
+                kept.mkdir(parents=True)
+                (kept / 'header').write_bytes(b'// header\n' + (repo / name).read_bytes())
+                (kept / 'impl').write_bytes(b'// impl\n')
+        with mock.patch.multiple(
+                mac, make_iig=iig, tool_versions=lambda: {},
+                make_metallibs=lambda work, folder: shutil.copytree(ROOT / mac.IN_REPO / 'metallib', folder, dirs_exist_ok=True),
+                make_camera=lambda bundle: shutil.copytree(ROOT / mac.IN_REPO / mac.CAMERA_BUNDLE, bundle)), \
+                mock.patch('sys.stdout', io.StringIO()):
+            return mac.command_cut_in_repo(self.repo)
+
+    def test_the_committed_folder_is_whole_and_fresh(self):
+        result = run_cli('status', '--in-repo')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('UP-TO-DATE', result.stdout)
+        members = mac.vendored()['members']
+        self.assertEqual({name for name in members if name.startswith('metallib/')}, set(mac.REQUIRED_METALLIBS))
+        self.assertIn(f'{mac.CAMERA_BUNDLE}/Contents/MacOS/com.unixnu.PianoCamera.Extension', members)
+        self.assertLess(sum(member['bytes'] for member in members.values()), 2 << 20)
+
+    def test_a_changed_shader_is_stale(self):
+        self.assertEqual(self.stale(), {})
+        name = 'tooling/metal/direct-a830/kernels/vector_add.metal'
+        with (self.repo / name).open('a') as stream:
+            stream.write('// changed\n')
+        self.assertEqual(self.stale(), {'metallib': [name]})
+
+    def test_our_own_iig_file_is_cut_and_a_changed_one_is_stale(self):
+        source = self.repo / 'package/Own/Own.iig'
+        source.parent.mkdir(parents=True)
+        source.write_text('class Own;\n')
+        self.assertEqual(self.stale(), {'iig': ['package/Own/Own.iig']})
+        self.cut()
+        self.assertEqual(self.stale(), {})
+        self.assertEqual(sum(name.startswith('iig/') for name in mac.vendored(self.repo)['members']), 2)
+        source.write_text('class Own; // changed\n')
+        self.assertEqual(self.stale(), {'iig': ['package/Own/Own.iig']})
+
+    def test_apples_iig_file_is_never_cut(self):
+        source = self.repo / 'iokit/DriverKit/OSObject.iig'
+        source.parent.mkdir(parents=True)
+        source.write_text('/*\n * Copyright (c) 2019 Apple Inc. All rights reserved.\n */\nclass OSObject;\n')
+        with self.assertRaisesRegex(ValueError, "Apple's source"):
+            self.cut()
+
+    def test_a_damaged_missing_or_unlisted_file_is_refused(self):
+        folder = self.repo / mac.IN_REPO
+        victim = folder / 'metallib/vector_add.metallib'
+        original = victim.read_bytes()
+        victim.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, 'vector_add.metallib: SHA-256'):
+            mac.vendored(self.repo)
+        victim.unlink()
+        with self.assertRaisesRegex(ValueError, 'files differ .*vector_add'):
+            mac.vendored(self.repo)
+        victim.write_bytes(original)
+        self.assertEqual(self.stale(), {})
+        (folder / 'metallib/extra.air').write_bytes(b'x')
+        with self.assertRaisesRegex(ValueError, 'files differ .*extra.air'):
+            mac.vendored(self.repo)
+
+    def test_the_command_reports_stale_and_refused(self):
+        for change, code, word in ((lambda path: path.write_bytes(b'MTLB'), 2, 'mac-prebuilt: '), (None, 1, 'STALE')):
+            path = self.repo / mac.IN_REPO / 'metallib/vector_add.metallib'
+            original = path.read_bytes()
+            if change:
+                change(path)
+            else:
+                (self.repo / 'tooling/camera/extension/Devices.h').write_text('// changed\n')
+            vendored, stale = mac.vendored, mac.in_repo_stale
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.multiple(mac, vendored=lambda: vendored(self.repo), in_repo_stale=lambda m: stale(m, self.repo)), \
+                    mock.patch('sys.stdout', out), mock.patch('sys.stderr', err):
+                self.assertEqual(mac.main(['status', '--in-repo']), code)
+            self.assertIn(word, out.getvalue() + err.getvalue())
+            path.write_bytes(original)
+
+    def test_nothing_that_names_a_person_or_is_apples_gets_in(self):
+        classes, team = mac.privacy_classes(), mac.team_id()
+        lib = (ROOT / mac.IN_REPO / 'metallib/vector_add.metallib').read_bytes()
+        name = f'{mac.CAMERA_BUNDLE}/Contents/MacOS/com.unixnu.PianoCamera.Extension'
+        program = (ROOT / mac.IN_REPO / name).read_bytes()
+        mac.vet('metallib/a.metallib', lib, classes, team)
+        mac.vet(name, program, classes, team)
+        # A CodeDirectory that is not ad hoc; the flags are its fourth word.
+        at = program.index(bytes.fromhex('fade0c02')) + 12
+        signed = program[:at] + bytes(4) + program[at + 4:]
+        for member, data, why in (
+                ('metallib/a.metallib', lib + b'Metal/Users/example/x.metal', 'home or build folder'),
+                ('metallib/a.metallib', lib + b'\0' + team + b'\0', 'Team ID'),
+                ('metallib/a.metallib', lib + b'Apple Development: x', 'certificate'),
+                ('metallib/a.metallib', lib + b'\0someone@' + b'mail.net\0', 'e-mail'),
+                ('metallib/a.metallib', program, 'not a metallib'),
+                ('iig/0/impl', program, 'does not belong'),
+                ('iig/0/header', b'/* @APPLE_OSREFERENCE_LICENSE_HEADER_START@ */', 'Apple copyright'),
+                (name, signed, 'not ad hoc'),
+                (name, bytes.fromhex('cafebabe') + program, 'not a thin')):
+            with self.subTest(why=why), self.assertRaisesRegex(ValueError, why):
+                mac.vet(member, data, classes, team)
+
+    def test_the_shader_flags_are_mesons(self):
+        for name in ('tooling/metal/direct-a830/meson.build', 'tooling/metal/direct-a830/render/meson.build'):
+            text = ' '.join((ROOT / name).read_text().split())
+            self.assertIn(', '.join(f"'{flag}'" for flag in mac.METAL_FLAGS), text)
 
 
 if __name__ == '__main__':

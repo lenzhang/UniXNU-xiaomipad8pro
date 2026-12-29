@@ -74,7 +74,7 @@ def entries(package):
     return ((EXT, extension, EXT), (HOST, app, "PianoCamera"), (CAPTURE, capture, "PianoCameraCapture"))
 
 
-def setup(bundle, identifier, executable, version, build):
+def setup(bundle, identifier, executable, version, build, service=SERVICE):
     contents = bundle / "Contents"
     (contents / "MacOS").mkdir(parents=True, exist_ok=True)
     info = {
@@ -90,7 +90,7 @@ def setup(bundle, identifier, executable, version, build):
     }
     if identifier == EXT:
         info.update(CFBundleDisplayName="Piano Camera Extension",
-                    CMIOExtension={"CMIOExtensionMachServiceName": SERVICE},
+                    CMIOExtension={"CMIOExtensionMachServiceName": service},
                     NSSystemExtensionUsageDescription="Publishes the front and rear cameras of the Xiaomi Pad 8 Pro.")
     else:
         info["LSUIElement"] = True
@@ -103,33 +103,55 @@ def setup(bundle, identifier, executable, version, build):
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
 
 
-def build_package(package, version, build):
-    signing_hash = identity()
+FRAMEWORKS = {
+    HOST: ("Foundation", "CoreFoundation", "SystemExtensions", "AppKit", "AVFoundation", "CoreMedia", "CoreVideo",
+           "CoreImage", "CoreGraphics", "QuartzCore"),
+    EXT: ("Foundation", "CoreFoundation", "CoreMediaIO", "CoreMedia", "CoreVideo", "IOSurface", "IOKit", "CoreGraphics", "Accelerate"),
+    CAPTURE: ("AppKit", "AVFoundation", "CoreMedia", "CoreVideo", "CoreImage", "CoreGraphics"),
+}
+
+
+def compile_executable(bundle, identifier, executable):
     env = dict(os.environ, DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer")
-    frameworks = {
-        HOST: ("Foundation", "CoreFoundation", "SystemExtensions", "AppKit", "AVFoundation", "CoreMedia", "CoreVideo",
-               "CoreImage", "CoreGraphics", "QuartzCore"),
-        EXT: ("Foundation", "CoreFoundation", "CoreMediaIO", "CoreMedia", "CoreVideo", "IOSurface", "IOKit", "CoreGraphics", "Accelerate"),
-        CAPTURE: ("AppKit", "AVFoundation", "CoreMedia", "CoreVideo", "CoreImage", "CoreGraphics"),
-    }
+    cmd = ["xcrun", "--sdk", "macosx", "clang", "-arch", "arm64", "-mmacosx-version-min=14.0",
+           "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-fobjc-arc",
+           "-o", str(bundle / "Contents/MacOS" / executable), str(SOURCE / f"{executable if identifier != EXT else 'PianoCameraExtension'}.m")]
+    if identifier == HOST:
+        cmd[-1:] = [str(SOURCE / "PianoCameraApp.m"), str(SOURCE / "PianoPreview.m")]
+    for framework in FRAMEWORKS[identifier]:
+        cmd.extend(("-framework", framework))
+    subprocess.run(cmd, env=env, check=True)
+
+
+def sign(bundle, identifier, signer, entitlements):
     with tempfile.TemporaryDirectory() as temp:
         rights = Path(temp) / "entitlements.plist"
-        for identifier, bundle, executable in entries(package):
-            setup(bundle, identifier, executable, version, build)
-            cmd = ["xcrun", "--sdk", "macosx", "clang", "-arch", "arm64", "-mmacosx-version-min=14.0",
-                   "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-fobjc-arc",
-                   "-o", str(bundle / "Contents/MacOS" / executable), str(SOURCE / f"{executable if identifier != EXT else 'PianoCameraExtension'}.m")]
-            if identifier == HOST:
-                cmd[-1:] = [str(SOURCE / "PianoCameraApp.m"), str(SOURCE / "PianoPreview.m")]
-            for framework in frameworks[identifier]:
-                cmd.extend(("-framework", framework))
-            subprocess.run(cmd, env=env, check=True)
-            rights.write_bytes(plistlib.dumps(ENTITLEMENTS[identifier]))
-            cmd = ["codesign", "--force", "--sign", signing_hash, "--timestamp=none", "--generate-entitlement-der",
-                   "--identifier", identifier, "--entitlements", str(rights)]
-            if identifier == CAPTURE:
-                cmd.extend(("--options", "runtime"))
-            quiet([*cmd, str(bundle)], f"{identifier} signing")
+        rights.write_bytes(plistlib.dumps(entitlements))
+        cmd = ["codesign", "--force", "--sign", signer, "--timestamp=none", "--generate-entitlement-der",
+               "--identifier", identifier, "--entitlements", str(rights)]
+        if identifier == CAPTURE:
+            cmd.extend(("--options", "runtime"))
+        quiet([*cmd, str(bundle)], f"{identifier} signing")
+
+
+def build_package(package, version, build):
+    signing_hash = identity()
+    for identifier, bundle, executable in entries(package):
+        setup(bundle, identifier, executable, version, build)
+        compile_executable(bundle, identifier, executable)
+        sign(bundle, identifier, signing_hash, ENTITLEMENTS[identifier])
+
+
+def build_adhoc_extension(bundle, version="1.1", build="2"):
+    """The extension alone, signed ad hoc for prebuilt/mac: no certificate and no team, so its group and Mach service have no team
+    prefix. sysextd refuses such a signature: the tablet still takes the package above, signed by its owner."""
+    setup(bundle, EXT, EXT, version, build, service=EXT + ".service")
+    compile_executable(bundle, EXT, EXT)
+    sign(bundle, EXT, "-", {**ENTITLEMENTS[EXT], GROUPS: [HOST]})
+    quiet(["codesign", "--verify", "--strict", str(bundle)], "ad-hoc signature verification")
+    display = quiet(["codesign", "-dvvv", str(bundle)], "ad-hoc signing metadata").stderr.decode()
+    if "Signature=adhoc" not in display or "TeamIdentifier=not set" not in display or "Authority=" in display:
+        fail(EXT)
 
 
 def has_der(data):
