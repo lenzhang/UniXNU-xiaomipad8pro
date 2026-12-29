@@ -1,0 +1,33 @@
+Origin: https://github.com/yzddmr6/onepluspad-2pro-macos
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+SPDX-License-Identifier: BSD-2-Clause-Patent AND GPL-2.0-only
+BSD terms in LICENSE.maintenance-1228. tools/fetch-inputs.py is GPL-2.0-only
+(../../LICENSES/GPL-2.0-only.txt). Individual file headers and the base port
+notices NOTICE-full-setup-1227.md and NOTICE-full-download-1227.md still apply.
+
+Upstream files and adaptations under tooling/installer/
+tools/installer/{tablet,boot_slot,setup_server}.py -> the same files, environment.py,
+network.py and progress.py. Repair the kernel's ESP before writing, keep dirsync,
+and use the Piano boot inventory and installed menu entries. The per-device
+identity still comes from the validated identity file or installed device tree.
+boot/menu/config.py -> menu_config.py, edit only the boot default in place.
+boot/installer/ui/{ui.c,samples.jsonl,test-protocol} -> ui/ with panel scaling
+and the Shared volume. boot/installer/erhai-net -> piano-net.
+tools/fetch-inputs.py -> fetch-inputs.py. tools/build-support/tablet.py ->
+transfer.py and assembly.py. build-environment includes archive sizes from
+the local release manifest. The ZIP server supplies compressed sizes.
+tests/installer/{test_tablet,test_boot_slot,test_network,test_erhai_net}.py and
+tests/image/test_tablet_assembly.py -> tests/{tablet_files,test_tablet,
+test_setup_server,test_boot_slot,test_session_network,test_piano_net,test_transfer}.py.
+24243db4b774974df3af7c8623202ba0369c3025 installer: a clean install says that it erases everything
+923dd5e97d53eb30f96d47b4ab5c70d06980c61d installer: choose the default system on the maintenance screen
+a3dcb6b3c70fe906e8a3dd8de9008319320c38cc installer: pass '--' before Wi-Fi SSID and passphrase
+426f449f95921ded4949420c7cc16b61d50e5e1e installer: discard IPSW members that fail to inflate on resume
+973acac2926ae8df9a5e6576bc460424658260f9 installer: keep completed IPSW ranges after a short write
+8c291fc08bd9f440074bde90351ee7ed64674184 installer: buffer wpa_supplicant events received during request()
+115107f3dfc2955ae722358e45f2e022dca08551 installer: the ESP is repaired before the first write, and must be writable
+12741e14fdac0b1386b2dbad7e2db21580b8cfb3 installer: the tablet shows that a computer is working on it
+de538e21f69d28200e943207072a1998a9c57eac installer: battery and power are on the progress screen
+6cd480560a771dd29a6de32d216f14d9da9e58d7 installer: progress of Apple's files counts bytes, not whole 32 MiB ranges
+468c49970bb314de3d610f98e46c6f0893683d48 installer: an update says how much it really downloads
+72b1dd5c5f94b2a9ede0cabc390f82606727d234 installer: the network can be changed during the download
