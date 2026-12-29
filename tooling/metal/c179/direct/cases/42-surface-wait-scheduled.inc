@@ -253,15 +253,15 @@ void testPresentDrawableWaitUntilScheduled(id<MTLDevice> device, id<MTLCommandQu
             "dm42 drawable submission and retirement milestones");
 }
 
-// 5. Blocked addCompletedHandler: must NOT block waitUntilScheduled, and
-//    scheduled handlers must still fire strictly before completed handlers.
+// 5. A non-drawable surface wait reaches completion, whose completed handlers run in
+//    order after the scheduled handlers.
 void testHandlersAndCompletionNonBlocking(id<MTLDevice> device, id<MTLCommandQueue> queue,
                                           id<MTLRenderPipelineState> pipeline, id<MTLBuffer> vtx)
 {
     const PixelSurface tile(64, 64, false);
     id<MTLTexture> tex = wrapSurface(device, tile.surface, 64, 64);
 
-    // (a) Blocked completion handler must not stall waitUntilScheduled.
+    // (a) Completed handler of a non-drawable surface write finishes before waitUntilScheduled returns.
     dispatch_semaphore_t releaseCompleted = dispatch_semaphore_create(0);
     const auto before = readStats();
     auto cb = [queue commandBuffer];
@@ -270,17 +270,21 @@ void testHandlersAndCompletionNonBlocking(id<MTLDevice> device, id<MTLCommandQue
     [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
         dispatch_semaphore_wait(releaseCompleted, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
     }];
+    std::thread releaseThread([releaseCompleted] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        dispatch_semaphore_signal(releaseCompleted);
+    });
     __block unsigned rendersAtReturn = 0;
     withinTwoSeconds(^{
         [cb commit];
         [cb waitUntilScheduled];
         const auto snap = readStats();
         rendersAtReturn = snap.renders - before.renders;
-        dispatch_semaphore_signal(releaseCompleted);
         [cb waitUntilCompleted];
     });
+    releaseThread.join();
     require(rendersAtReturn == 2 && readStats().retired == before.retired + 2 && cb.status == MTLCommandBufferStatusCompleted,
-            "dm42 waitUntilScheduled blocked on completed handler or missed IOSurface renders");
+            "dm42 surface wait returned before completion or missed IOSurface renders");
 
     // (b) Scheduled handlers still run before completed handlers on the serial callbacks queue.
     auto order = std::make_shared<std::atomic<unsigned>>(0);
@@ -307,8 +311,8 @@ void testHandlersAndCompletionNonBlocking(id<MTLDevice> device, id<MTLCommandQue
             "dm42 IOSurface buffer scheduled/completed handler order broken");
 }
 
-// 6. Externally-gated IOSurface-writing buffer must still wake waitUntilScheduled
-//    immediately so the caller can open the gate without deadlocking.
+// 6. Externally-gated IOSurface-writing buffer: waitUntilScheduled finishes its writes
+//    once another thread opens the gate.
 void testExternallyGatedSurfaceDoesNotDeadlock(id<MTLDevice> device, id<MTLCommandQueue> queue,
                                                id<MTLRenderPipelineState> pipeline, id<MTLBuffer> vtx)
 {
@@ -321,26 +325,25 @@ void testExternallyGatedSurfaceDoesNotDeadlock(id<MTLDevice> device, id<MTLComma
     encodeDrawPass(gated, tex, pipeline, vtx, 0);
 
     const auto before = readStats();
-    __block MTLCommandBufferStatus midStatus = MTLCommandBufferStatusNotEnqueued;
-    __block unsigned midRenders = 0;
+    std::thread opener([gate] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        gate.signaledValue = 1;
+    });
     withinTwoSeconds(^{
         [gated commit];
         [gated waitUntilScheduled];
-        midStatus = gated.status;
-        midRenders = readStats().renders - before.renders;
-        gate.signaledValue = 1;
         [gated waitUntilCompleted];
     });
+    opener.join();
     const auto after = readStats();
-    require(midStatus == MTLCommandBufferStatusScheduled && midRenders == 0 &&
-            gated.status == MTLCommandBufferStatusCompleted && after.renders == before.renders + 1,
+    require(gated.status == MTLCommandBufferStatusCompleted && after.renders == before.renders + 1,
             "dm42 externally-gated IOSurface buffer deadlocked or skipped gate");
 }
 
 // 7. Failed-promise runtime park: b2 depends on an event promised by b1 (so b2
 //    is NOT externallyGated at commit time), then b1 fails before signaling.
-//    b2 parks at runtime in runTasksFrom: and must still wake waitUntilScheduled
-//    before parking so the caller can release the event.
+//    b2 parks at runtime in runTasksFrom: and finishes its writes once another
+//    thread releases the event.
 void testFailedPromiseRuntimeParkDoesNotDeadlock(id<MTLDevice> device,
                                                  id<MTLRenderPipelineState> pipeline, id<MTLBuffer> vtx)
 {
@@ -367,18 +370,19 @@ void testFailedPromiseRuntimeParkDoesNotDeadlock(id<MTLDevice> device,
 
     const auto before = readStats();
     dispatch_semaphore_signal(pause->release);
+    std::thread opener([ev] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        ev.signaledValue = 1;
+    });
 
-    __block MTLCommandBufferStatus parkedStatus = MTLCommandBufferStatusNotEnqueued;
     withinTwoSeconds(^{
         [b1 waitUntilCompleted];
         [b2 waitUntilScheduled];
-        parkedStatus = b2.status;
-        ev.signaledValue = 1;
         [b2 waitUntilCompleted];
         [holder waitUntilCompleted];
     });
+    opener.join();
     require(b1.status == MTLCommandBufferStatusError &&
-            parkedStatus == MTLCommandBufferStatusScheduled &&
             b2.status == MTLCommandBufferStatusCompleted && !b2.error &&
             readStats().renders == before.renders + 1,
             "dm42 failed-promise runtime park on IOSurface buffer stalled waitUntilScheduled");

@@ -52,6 +52,10 @@ void encodeStaged(id<MTLDevice> device, id<MTLCommandBuffer> commands, const Sur
                                                                     width:width height:height mipmapped:NO];
     desc.storageMode = MTLStorageModeShared;
     desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    // Maps' drawable: a drawable surface keeps waitUntilScheduled at submission.
+    const SEL setDrawable = sel_registerName("setIsDrawable:");
+    require([desc respondsToSelector:setDrawable], "dm130 descriptor isDrawable setter");
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(desc, setDrawable, YES);
     auto target = [device newTextureWithDescriptor:desc iosurface:surface.ref plane:0];
     require(target != nil, "dm129 texture on the surface");
     auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];

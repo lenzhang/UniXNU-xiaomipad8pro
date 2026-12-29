@@ -295,14 +295,14 @@
          if (directTraceCompute())
              std::fprintf(stderr, "direct-command dispatches=%zu blits=%zu tasks=%zu single_ib=%u encoders=%u\n",
                           _compute.dispatches.size(), _compute.blits.size() + _blits.size(),
-@@ -4312,5 +4379,6 @@
+@@ -4322,5 +4389,6 @@
  - (void)waitUntilScheduled
  {
 +    _observed.store(true, std::memory_order_relaxed);
      if (_recording)
          directRecordBufferOp(self, "waitsched", nil, {});
      if (directTraceCompute())
-@@ -4362,5 +4430,6 @@
+@@ -4355,5 +4423,6 @@
  - (void)waitUntilCompleted
  {
 +    _observed.store(true, std::memory_order_relaxed);

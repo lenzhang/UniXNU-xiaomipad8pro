@@ -305,12 +305,12 @@ Host check (check-turnip-a830-host.py, MIT inputs): Adreno830 tests/hostsim and 
   figures; check-turnip-a830-host.py also builds the hostsim with -DADRENO830_MACOS (the kernel as piano's kext has it).
 
 Direct CoreGraphics IOSurface wait (MIT): adapted from https://github.com/sqlsec/Snapdragon-Hackintosh
-  commit 2c65cff6dbbc4b9d576a35dfa07c4706f50223e1 (sqlsec, 2026-12-23). Only a direct QuartzCore.framework
-  caller of waitUntilScheduled on a non-presenting IOSurface writer additionally waits for _done; WindowServer,
-  drawables, non-surface writers, other callers and callback queues retain the previous scheduled semantics.
-  PIANO_DIRECT_CG_SURFACE_WAIT=0 provides the upstream A/B switch under Piano's prefix. dm-242 uses a new
-  caller-image fixture, not donor code. Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors;
-  the MIT text is LICENSES/MIT.txt.
+  commit 2c65cff6dbbc4b9d576a35dfa07c4706f50223e1 (sqlsec, 2026-12-23). waitUntilScheduled waits for _done
+  on a command buffer that writes a non-drawable CPU-readable shared IOSurface and has no presentation.
+  Drawable writers (presents and WindowServer flips), non-surface writers and callback queues retain the
+  previous scheduled semantics. There is no env switch or caller allowlist; dm-242 writes surfaces directly,
+  not donor code. Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors; the MIT text is
+  LICENSES/MIT.txt.
 Direct memoryless render targets (MIT): the current zero-backing GMEM and bounded SYSMEM-scratch implementation
   takes PR #135 as its behavior reference (JohnWJ-co; head f777d258ab35923cb252aaba0299901c43cb4652, merged as
   69a0f6b01c6fcd6b64f3864a43bcd1cc0d99d88f), in the same MIT repository. supportsMemorylessRenderTargets is YES.

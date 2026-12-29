@@ -499,12 +499,12 @@ void testExternallyGatedAsyncWaitersRunOnce(id<MTLDevice> device, id<MTLCommandQ
 
     withinTwoSeconds(^{
         [gated commit];
-        [gated waitUntilScheduled];
         require(dispatch_semaphore_wait(schedSem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
                 "dm43 externally-gated scheduled async waiter stalled before gate signaled");
         require(compCount->load(std::memory_order_acquire) == 0,
                 "dm43 externally-gated completed async waiter fired before gate signaled");
         gate.signaledValue = 1;
+        [gated waitUntilScheduled];
         [gated waitUntilCompleted];
         require(dispatch_semaphore_wait(compSem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
                 "dm43 externally-gated completed async waiter timed out");
@@ -559,12 +559,12 @@ void testFailedPromiseRuntimeParkAsyncWaitersRunOnce(id<MTLDevice> device,
 
     withinTwoSeconds(^{
         [b1 waitUntilCompleted];
-        [b2 waitUntilScheduled];
         require(dispatch_semaphore_wait(schedSem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
                 "dm43 failed-promise runtime-parked scheduled async waiter stalled");
         require(compCount->load(std::memory_order_acquire) == 0,
                 "dm43 failed-promise runtime-parked completed async waiter fired before event signaled");
         ev.signaledValue = 1;
+        [b2 waitUntilScheduled];
         [b2 waitUntilCompleted];
         require(dispatch_semaphore_wait(compSem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
                 "dm43 failed-promise runtime-parked completed async waiter timed out");
