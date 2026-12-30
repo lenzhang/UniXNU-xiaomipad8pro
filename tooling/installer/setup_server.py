@@ -19,6 +19,7 @@ import traceback
 
 from board import REPO
 import account_recipe
+import feedback
 from network import Network, parse_version
 from progress import NOMINAL_BYTES, STEPS, Progress, nominal_rate
 import tablet
@@ -80,6 +81,7 @@ class Server(tablet.Events, Network):
         self.lock = threading.Lock()
         self.turn = threading.Lock()   # one action, or one release check's result, at a time
         self.history = []
+        self.problem = None   # the error screen shown, which the history does not keep
         self.mode = self.layout = None
         self.sizes = {}   # GiB by system, of the layout chosen
         self.change = None   # what an update does to macOS (TabletInstaller.new_macos)
@@ -102,6 +104,7 @@ class Server(tablet.Events, Network):
     def send(self, message, remember=True):
         with self.lock:
             self.send_line(json.dumps(message, separators=(',', ':')))
+        self.problem = message if message['screen'] == 'error' else None
         if remember and message['screen'] not in ('progress', 'error'):
             if not self.history or self.history[-1]['screen'] != message['screen']:
                 self.history.append(message)
@@ -521,7 +524,42 @@ class Server(tablet.Events, Network):
         detail = ' '.join(str(error).split())[:300] or type(error).__name__
         tail = redact_log_tail(self.log.text())
         self.send(dict(screen='error', step=step, detail=detail, log=tablet.LOG if self.esp_ready else None,
-                       can_reboot_android=bool(self.can_reboot_android()), log_tail=tail or None))
+                       can_reboot_android=bool(self.can_reboot_android()), log_tail=tail or None,
+                       **({'feedback': 'ready'} if self.can_send_feedback() else {})))
+
+    # The one thing this program sends to us: this log, when the user presses 提交反馈 on the error screen.
+
+    def can_send_feedback(self):
+        try:
+            return bool(feedback.endpoint()) and self.online()
+        except Exception as error:
+            self.report(f'Feedback: {error}')
+            return False
+
+    def known_values(self):
+        """What this session knows of the tablet and its user, for the redaction. It is not sent."""
+        wifi, account = self.last_wifi or {}, self.account or {}
+        known = [(account.get('user'), '<user>'), (account.get('password'), '<REDACTED>'), (wifi.get('psk'), '<REDACTED>'),
+                 (wifi.get('ssid'), '<SSID>'), (wifi.get('proxy'), '<IP>'),
+                 *((network.get('ssid'), '<SSID>') for screen in self.history for network in screen.get('networks') or [])]
+        text = self.log.text()   # it may name the serial number once with its key and once bare
+        with contextlib.suppress(AttributeError, OSError, TypeError):
+            text += self.probe.path('/proc/cmdline').read_text()
+        return known + [(serial, '<SERIAL>') for serial in set(re.findall(r'serialno=([^\s"\']+)', text))]
+
+    def send_feedback(self, problem):
+        sent = False
+        try:
+            device = next((m['device'] for m in self.history if m['screen'] == 'welcome'), {})
+            meta = dict(source='installer', category='install', failed_step=problem['step'], crash_headlines=[problem['detail'][:200]], note='',
+                        piano_version=self.release.get('version') or '', macos_build=self.release.get('macos') or '',
+                        ram_tier=f"{device['ram_gb']}GB" if device else '', storage_tier=f"{device['disk_gb']}GB" if device else '')
+            sent = feedback.send(feedback.endpoint(), *feedback.bundle(self.log.text(), meta, self.known_values()))
+        except Exception as error:
+            self.report(f'Feedback was not sent: {error}')
+        with self.turn:
+            if self.problem is problem:   # the user may have gone on
+                self.send(dict(problem, feedback='sent' if sent else 'failed'))
 
     # Actions from the interface.
 
@@ -620,6 +658,11 @@ class Server(tablet.Events, Network):
             self.network_change.clear()
             self.worker = threading.Thread(target=self.run, daemon=True)
             self.worker.start()
+        elif kind == 'feedback':
+            if self.problem and self.problem.get('feedback') in ('ready', 'failed'):
+                self.send(dict(self.problem, feedback='sending'))
+                self.sender = threading.Thread(target=self.send_feedback, args=(self.problem,), daemon=True)
+                self.sender.start()
         elif kind in ('back', 'retry'):
             self.back()
         elif kind == 'reboot_android' and not self.stopping:

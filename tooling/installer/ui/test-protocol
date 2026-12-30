@@ -178,6 +178,8 @@ def main():
         dict(errors[1], can_reboot_android=True, log_tail='00:01:02 STEP assemble\n00:01:05 ERROR sample log tail'),
         {'tap': '查看日志'}, {'tap': '00:01:02 STEP assemble\n00:01:05 ERROR sample log tail'}, {'tap': '收起日志'},
         {'tap': '重启到 Android 充电'}, {'tap': '关机'},
+        errors[2], {'tap': '提交反馈'}, errors[3], {'tap': '正在提交反馈…'}, errors[4], {'tap': '✓ 反馈已提交，感谢帮助改进！'},
+        errors[5], {'tap': '查看日志'}, {'tap': '提交反馈'},
         host_busy, {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND},
         {'tap': '电脑正在操作这台平板'}, {'tap': '请勿拔下 USB 数据线，也不要关机或重启'},
         {'tap': '电脑正通过 USB 操作这台平板，请在电脑上查看进度，完成后会自动继续。'},
@@ -208,7 +210,7 @@ def main():
         {'action': 'back'}, {'action': 'confirm'}, {'action': 'change_network'},
         {'action': 'reboot'}, {'action': 'reboot'}, {'action': 'mode', 'value': 'update'}, {'action': 'reboot'},
         {'action': 'reboot'}, {'action': 'reboot'},
-        {'action': 'back'}, {'action': 'reboot_android'}, {'action': 'poweroff'},
+        {'action': 'back'}, {'action': 'reboot_android'}, {'action': 'poweroff'}, {'action': 'feedback'}, {'action': 'feedback'},
     ]
     if run.returncode or got != want:
         sys.exit(f'exit {run.returncode}\n{run.stderr}\ngot  {got}\nwant {want}')
@@ -243,6 +245,8 @@ def main():
         {'keycode': 'up'}, {'keycode': 'enter'},
         {'screen': 'done', 'reboot_in': 0}, {'keycode': 'enter'},
         errors[0], {'keycode': 'enter'},
+        # Enter on a fresh error page never sends the log.
+        errors[2], {'keycode': 'enter'}, errors[2], {'keycode': 'up'}, {'keycode': 'enter'},
         errors[0], {'keycode': 'down'}, {'keycode': 'enter'},
         dict(wifi, error=None), {'keycode': 'tab'}, {'keycode': 'tab'}, {'keycode': 'tab'}, {'keycode': 'tab'},
         {'keycode': 'enter'}, {'key': 'secret\n'},
@@ -258,6 +262,7 @@ def main():
         {'action': 'back'},
         {'action': 'reboot'},
         {'action': 'back'},
+        {'action': 'back'}, {'action': 'feedback'},
         {'action': 'poweroff'},
         {'action': 'wifi_connect', 'ssid': 'Home-5G', 'psk': 'secret', 'proxy': ''},
     ]

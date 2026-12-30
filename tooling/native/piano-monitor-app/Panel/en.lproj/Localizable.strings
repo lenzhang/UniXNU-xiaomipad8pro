@@ -138,6 +138,7 @@
 
 "menu.customize" = "Customize…";
 "menu.onboarding" = "Replay Welcome Guide…";
+"menu.feedback" = "Report a Problem…";
 "menu.changelog" = "Release Notes";
 "panel.power.kv.battery" = "Battery";
 "panel.power.val.health" = "Health %@";

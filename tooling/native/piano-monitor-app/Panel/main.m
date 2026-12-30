@@ -234,6 +234,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     if (_platformUpdater) [self.moreMenu addItem:[NSMenuItem separatorItem]];
     add(L(@"menu.customize"), @selector(openCustomizeFromMenu:), @",");
     add(L(@"menu.onboarding"), @selector(replayOnboardingFromMenu:), @"");
+    add(L(@"menu.feedback"), @selector(reportProblemFromMenu:), @"");
     [self.moreMenu addItem:[NSMenuItem separatorItem]];
     add(L(@"app.quit"), @selector(quitApp:), @"q");
 }
@@ -822,6 +823,13 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         [self.popover performClose:nil];
     }
     [self.services presentOnboarding];
+}
+- (void)reportProblemFromMenu:(id)sender {
+    (void)sender;
+    if (self.popover.shown) {
+        [self.popover performClose:nil];
+    }
+    [self.services presentFeedback];
 }
 
 - (void)showChangelog:(id)sender {

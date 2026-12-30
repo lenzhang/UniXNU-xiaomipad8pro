@@ -35,7 +35,7 @@ import product_cache  # noqa: E402
 # This repository's files the environment runs or reads, at their paths under /opt/piano/src.
 SOURCES = ('VERSION', 'LICENSE', 'NOTICE.md', 'board.toml', 'feeds.toml', 'pins', 'boards', 'configs', 'data/usb-xhci', 'firmware/known-sets',
            'package/PianoA830/adreno830/NativeAdrenoABI.h', 'package/PianoSensors/tools', 'tooling/adt',
-           'tooling/bootimg/build-ram-images.py', 'tooling/bootmenu/picker_assets.py', 'tooling/build', 'tooling/firmware', 'tooling/identity',
+           'tooling/bootimg/build-ram-images.py', 'tooling/bootmenu/picker_assets.py', 'tooling/build', 'tooling/feedback/endpoint', 'tooling/firmware', 'tooling/identity',
            'tooling/installer',
            'tooling/k27', 'tooling/k273', 'tooling/kc', 'tooling/linux-build', 'tooling/persist', 'tooling/repro', 'tooling/switch',
            'tooling/userland/account-setup', 'tooling/userland/piano-keyboard-type.sh')

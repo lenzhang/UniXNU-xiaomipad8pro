@@ -55,7 +55,8 @@ class Protocol(Case):
             if 'fraction' in message:
                 self.assertEqual(message['percent'], int(message['fraction'] * 100 + 1e-9))
         elif screen == 'error':
-            allowed = {'screen', *self.SCREENS[screen], 'log_tail'}
+            allowed = {'screen', *self.SCREENS[screen], 'log_tail', 'feedback'}
+            self.assertIn(message.get('feedback', 'ready'), {'ready', 'sending', 'sent', 'failed'})
             self.assertTrue({'screen', *self.SCREENS[screen]} <= set(message) <= allowed, line)
             if 'log_tail' in message:
                 self.assertIsInstance(message['log_tail'], (str, NONE), 'error.log_tail')

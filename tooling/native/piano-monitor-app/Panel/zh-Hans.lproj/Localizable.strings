@@ -138,6 +138,7 @@
 
 "menu.customize" = "自定义…";
 "menu.onboarding" = "重播新手引导…";
+"menu.feedback" = "问题反馈…";
 "menu.changelog" = "更新日志";
 "panel.power.kv.battery" = "电池";
 "panel.power.val.health" = "健康 %@";

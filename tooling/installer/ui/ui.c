@@ -74,7 +74,8 @@ enum {
     S_CHANGE_NETWORK, S_STOPPING_DOWNLOAD,
     S_ETA_LESS, S_PROGRESS_USB_OK, S_PROGRESS_USB_LOW, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
     S_REBOOT_CHARGE_ANDROID, S_REBOOT_MENU, S_REBOOT_IN, S_UNMARKED, S_SLOT_B, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
-    S_ERR_HELP_LOG, S_ERR_HELP, S_VIEW_LOG, S_HIDE_LOG, S_RETRY, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_USB, S_HOST_BUSY_NOTE, S_COUNT
+    S_ERR_HELP_LOG, S_ERR_HELP, S_VIEW_LOG, S_HIDE_LOG, S_FEEDBACK, S_FEEDBACK_HELP,
+    S_FEEDBACK_SENDING, S_FEEDBACK_SENT, S_FEEDBACK_FAILED, S_RETRY, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_USB, S_HOST_BUSY_NOTE, S_COUNT
 };
 
 static const char *const STR[S_COUNT][2] = {
@@ -226,6 +227,14 @@ static const char *const STR[S_COUNT][2] = {
                      "Please include a photo of the reason above at " REPO_URL "/issues." },
     [S_VIEW_LOG] = { "查看日志", "View log" },
     [S_HIDE_LOG] = { "收起日志", "Hide log" },
+    [S_FEEDBACK] = { "提交反馈", "Send feedback" },
+    [S_FEEDBACK_HELP] = { "点「提交反馈」把安装日志发给开发者。发送前会去掉序列号、网络名称、地址、账户和密码；不点就不会上传。",
+                          "'Send feedback' sends the installation log to the developers, without serial numbers, network names, addresses, "
+                          "accounts and passwords. Nothing is sent unless you tap it." },
+    [S_FEEDBACK_SENDING] = { "正在提交反馈…", "Sending feedback…" },
+    [S_FEEDBACK_SENT] = { "✓ 反馈已提交，感谢帮助改进！", "✓ Feedback sent. Thank you for helping!" },
+    [S_FEEDBACK_FAILED] = { "反馈没有提交成功。可以再试一次，或拍照反馈到 " REPO_URL "/issues。",
+                            "The feedback was not sent. Try again, or include a photo at " REPO_URL "/issues." },
     [S_RETRY] = { "重试", "Try again" },
     [S_POWEROFF] = { "关机", "Power off" },
     [S_HOST_BUSY_TITLE] = { "电脑正在操作这台平板", "A computer is working on this tablet" },
@@ -2240,7 +2249,17 @@ static void build_error(const cJSON *m)
         lv_obj_set_style_pad_all(d, 36, 0);
         text(d, detail, F44, C_FG, inner_w - 72);
     }
-    text(card, T(has_tail ? S_ERR_HELP_LOG : S_ERR_HELP), F44, C_MUTED, inner_w);
+    const char *fb = jstr(m, "feedback");   // absent: no inbox, or no network
+    if (!fb) {
+        text(card, T(has_tail ? S_ERR_HELP_LOG : S_ERR_HELP), F44, C_MUTED, inner_w);
+    } else if (!strcmp(fb, "sending") || !strcmp(fb, "sent")) {
+        text(card, T(!strcmp(fb, "sent") ? S_FEEDBACK_SENT : S_FEEDBACK_SENDING), F44, C_FG, inner_w);
+    } else {
+        lv_obj_t *ask = stack(card, LV_FLEX_FLOW_ROW, 40);
+        lv_obj_add_flag(ask, LV_OBJ_FLAG_OVERFLOW_VISIBLE);   // the focus outline
+        text(ask, T(!strcmp(fb, "failed") ? S_FEEDBACK_FAILED : S_FEEDBACK_HELP), F44, C_MUTED, inner_w - 520);
+        button(ask, 480, 150, T(S_FEEDBACK), 0, on_action, "feedback");
+    }
     if (show_tail) {
         lv_obj_t *log_box = box(card, 0, 0, inner_w, 560, C_WELL, C_BDR, 2, 24);
         lv_obj_set_scrollable(log_box, true);
@@ -2252,7 +2271,9 @@ static void build_error(const cJSON *m)
     }
     box(card, 0, 0, 1, show_tail ? 12 : 40, -1, -1, 0, 0);
     lv_obj_t *row = stack(card, LV_FLEX_FLOW_ROW, 32);
-    button(row, 420, 150, T(S_RETRY), 1, on_action, "back");
+    lv_obj_t *again = button(row, 420, 150, T(S_RETRY), 1, on_action, "back");
+    if (input_group)
+        lv_group_focus_obj(again);   // Enter tries again: only a press on 提交反馈 itself sends
     if (has_tail)
         button(row, 420, 150, T(show_tail ? S_HIDE_LOG : S_VIEW_LOG), 0, on_toggle_err_log, NULL);
     if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "can_reboot_android")))

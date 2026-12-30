@@ -30,4 +30,8 @@
 {"screen":"done","mode":"update-installer","reboot_in":0,"reserved":[],"note":null}
 {"screen":"error","step":"download","detail":"HTTP 404 while fetching the kernelcache member of UniversalMac_27.3_26C62_Restore.ipsw","log":"EFI/UniXNU/Installer/install.log","can_reboot_android":false}
 {"screen":"error","step":"partition","detail":"sgdisk: the partition table could not be read","log":null,"can_reboot_android":true}
+{"screen":"error","step":"assemble","detail":"No space left on device","log":"EFI/UniXNU/Installer/install.log","can_reboot_android":true,"log_tail":"00:01:05 ERROR sample","feedback":"ready"}
+{"screen":"error","step":"assemble","detail":"No space left on device","log":"EFI/UniXNU/Installer/install.log","can_reboot_android":true,"log_tail":"00:01:05 ERROR sample","feedback":"sending"}
+{"screen":"error","step":"assemble","detail":"No space left on device","log":"EFI/UniXNU/Installer/install.log","can_reboot_android":true,"log_tail":"00:01:05 ERROR sample","feedback":"sent"}
+{"screen":"error","step":"assemble","detail":"No space left on device","log":"EFI/UniXNU/Installer/install.log","can_reboot_android":true,"log_tail":"00:01:05 ERROR sample","feedback":"failed"}
 {"screen":"host_busy"}

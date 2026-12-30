@@ -57,3 +57,5 @@ scripts/ci/privacy-scan.allow ^02:00:00:00:00:00$  # the literal all-zero fixtur
 package/PianoWifi/PianoAwdl/PianoAwdlRadio.h ^00:25:00:[fF][fF]:94:7[3]$  # Apple's fixed AWDL BSSID, a protocol constant of the on-air format, not a device address
 tooling/update/tests/rehearse.py ^10\.0\.2\.(2|15)$  # QEMU's fixed user-network host and guest addresses in the update rehearsal
 tooling/update/tests/test_piano_update.py ^(10|172)\.20\.30\.40$  # synthetic private addresses the update server's address test checks
+tooling/feedback/pii-vectors.json ^02:00:5e:aa:bb:c[c]$  # made-up address the redaction of a problem report must remove; the tests share this JSON, which has no comments
+tooling/feedback/pii-vectors.json ^/(Users|home)/  # made-up home folders in the same vectors

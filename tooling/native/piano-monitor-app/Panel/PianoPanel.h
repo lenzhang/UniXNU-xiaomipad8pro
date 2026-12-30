@@ -29,6 +29,7 @@ NS_ASSUME_NONNULL_BEGIN
                                     checkOTA:(void (^)(void))checkOTA;
 - (void)presentOnboardingIfNeeded;
 - (void)presentOnboarding;
+- (void)presentFeedback;
 // "Restart and Update": the hosted button asks through the request; the reply's error is nil when the tablet restarts.
 - (void)setUpdateRequest:(void (^)(void))request;
 - (void)installUpdate:(void (^)(NSString *_Nullable error))done;

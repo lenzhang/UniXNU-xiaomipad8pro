@@ -49,6 +49,9 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   private var powerSettingsToken: Int32 = -1
   let liveState = PianoLiveState()
   let controlCenterStore = PianoControlCenterStore()
+  // The flight recorder writes to this tablet only; the feedback window is the one place that sends (Feedback/).
+  let recorder = PianoLogRecorder()
+  lazy var feedbackWindow = PianoFeedbackWindow(recorder: recorder)
   lazy var onboardingController = PianoOnboardingWindowController(store: controlCenterStore)
   var forceInitialOnboardingStep: PianoOnboardingStep? = nil
 
@@ -82,6 +85,9 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     }
     controlCenterStore.onReplayOnboarding = { [weak self] in
       self?.presentOnboarding()
+    }
+    controlCenterStore.onReportProblem = { [weak self] in
+      self?.presentFeedback()
     }
     controlCenterStore.onStateMutated = { [weak self] in
       self?.monitor.onSample?()
@@ -199,6 +205,10 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     onboardingController.present(initialStep: .hello)
   }
 
+  func presentFeedback() {
+    feedbackWindow.present()
+  }
+
   func setTorchLevel(_ milliamps: Int32) {
     if torchService == 0 { openTorch() }
     guard torchService != 0 else { return }
@@ -272,6 +282,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   func update(_ details: UnsafeMutablePointer<ErhaiPanelDetails>,
               power: UnsafeMutablePointer<ErhaiPowerSample>) {
     let s = monitor.sample
+    recorder.record(s)
     clocks = MenuLabel.reading(sample: s, cpuMhz: s.clusters.compactMap(\.nowMhz).max(),
                                defaults: .standard, includePower: false)
     Self.merge(s, into: &details.pointee, power: &power.pointee)

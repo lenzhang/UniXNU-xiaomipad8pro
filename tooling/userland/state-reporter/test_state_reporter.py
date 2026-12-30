@@ -81,6 +81,7 @@ def rewrite_script(stub, root, console_path):
         ('/usr/bin/log', str(stub / 'log')),
         ('/Users/*/Library/Logs/DiagnosticReports', str(root / 'users/*/diag')),
         ('/Library/Logs/DiagnosticReports', str(root / 'lib-diag')),
+        ('/Library/Logs/PianoLastConsole.log', str(root / 'last-console')),
         ('/private/var/db', str(root / 'db')),
         ('/private/var/mobile/Library/Logs/CrashReporter', str(root / 'mobile-crash')),
     ]
@@ -146,6 +147,24 @@ EOF
 
 
 class StateReporterTests(unittest.TestCase):
+    def test_last_console_is_kept_for_a_problem_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'elsewhere').write_text('untouched')
+            (root / 'last-console').symlink_to(root / 'elsewhere')
+            (root / 'tail').write_text('== PANIC of the previous boot, 532 ms after its start ==\npanic(cpu 0)\n')
+            rc, err, _ = run_reporter(root, HEALTHY_PS)
+            self.assertEqual(rc, 0, err)
+            copy = root / 'last-console'
+            self.assertFalse(copy.is_symlink())
+            self.assertEqual(copy.read_text(), '== PANIC of the previous boot, 532 ms after its start ==\npanic(cpu 0)\n')
+            self.assertEqual(copy.stat().st_mode & 0o777, 0o640)
+            self.assertEqual((root / 'elsewhere').read_text(), 'untouched')
+            # A boot whose kernel kept nothing leaves no older boot's text behind.
+            (root / 'tail').unlink()
+            run_reporter(root, HEALTHY_PS)
+            self.assertFalse(copy.exists())
+
     def test_settles_after_single_boot_crash_when_desktop_is_healthy(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

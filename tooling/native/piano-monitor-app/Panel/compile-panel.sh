@@ -11,6 +11,10 @@ objects="$app.objects"
 resources="$app/Contents/Resources"
 mkdir -p "$objects" "$app/Contents/MacOS" "$resources/en.lproj" "$resources/zh-Hans.lproj"
 files=()
+# The feedback inbox's address, a constant of the app (tooling/feedback/README.md). Empty: the app saves bundles and sends none.
+endpoint=$(tr -d '[:space:]' < "$root/tooling/feedback/endpoint")
+[[ -z "$endpoint" || "$endpoint" =~ ^https://[A-Za-z0-9.-]+$ ]] || { echo "tooling/feedback/endpoint: not an https address" >&2; exit 1; }
+printf 'let kPianoFeedbackEndpoint = "%s"\n' "$endpoint" > "$objects/PianoFeedbackEndpoint.swift"
 for name in Registry Prefs Profile SystemMetrics Controls BootSwitch UpdateChecker MenuBarRenderer StatusPopoverView main; do
   files+=("$objects/$name.o")
   xcrun clang -target arm64e-apple-macos14.0 -O2 -fobjc-arc -fblocks -fmodules -Wall -Wextra \
@@ -20,6 +24,7 @@ xcrun swiftc -j 2 -O -target arm64e-apple-macos14.0 -enable-bare-slash-regex \
   -import-objc-header "$panel/PianoPanel.h" "$monitor/"{PianoMonitorApp,MonitorCore,LoginItems}.swift \
   "$panel/"{PanelBoot,PianoServices,PianoActions,PianoControlCenterCore,PianoLiquidGlassControlCenter}.swift \
   "$monitor/Onboarding/"{PianoOnboardingCore,PianoOnboardingAnimations,PianoOnboardingViews}.swift \
+  "$monitor/Feedback/"{PianoLogSanitizer,PianoDiagCore,PianoLogRecorder,PianoFeedbackClient,PianoFeedbackView}.swift "$objects/PianoFeedbackEndpoint.swift" \
   "$monitor/../piano-torch/"{TorchCommands,TorchPanel}.swift "$startup/"{BootFlagBridge,BootTargetProbe}.swift "${files[@]}" \
   -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework CoreServices -framework QuartzCore \
   -framework ApplicationServices -framework IOKit -framework ServiceManagement -framework SystemConfiguration \

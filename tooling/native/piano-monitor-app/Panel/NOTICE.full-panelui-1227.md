@@ -79,3 +79,22 @@ Adapted from `GuangYiDing/OPPO-Pad-Mini-macOS-Release` at
   into `Onboarding/{PianoOnboardingCore,PianoOnboardingAnimations,PianoOnboardingViews}.swift`
   (6-screen Apple Setup Assistant–style `hello / 你好` interactive touch onboarding
   with `uid < 500`, `PIANO_SKIP_ONBOARDING=1`, and automated GUI test guardrails).
+
+### Problem report (W-406)
+
+Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
+Copyright (c) 2026, Leo Zhang. All rights reserved.
+BSD-2-Clause-Patent. The full terms and disclaimer are in
+`tooling/native/piano-monitor-app/Panel/LICENSE`.
+
+Adapted from `GuangYiDing/OPPO-Pad-Mini-macOS-Release` at
+`c35cf89582a94cb484649b448839ea98672d941d`:
+
+- `tools/tablet/OPDTouchControl/OPDLogRecorder.swift` into `Feedback/PianoLogRecorder.swift`
+  (ten-second ring of three boots, recording from T0 to T1; Piano's sysctls and kept console,
+  a bundle made in memory without owner names).
+- `tools/tablet/OPDTouchControl/OPDDiagCore.swift` into `Feedback/PianoDiagCore.swift`
+  (grouping of crash, panic and hang reports; Piano's log predicate).
+- `tools/tablet/OPDTouchControl/OPDLogSanitizer.swift` into `Feedback/PianoLogSanitizer.swift` and the
+  rules of `tooling/installer/feedback.py` (Piano's names; the values that name this tablet and its user).
+- `tests/diag_core_swift_test.swift`: the crash fixtures of `Feedback/tests/feedback_tests.swift`.

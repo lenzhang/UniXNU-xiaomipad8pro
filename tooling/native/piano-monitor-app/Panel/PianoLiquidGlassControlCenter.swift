@@ -205,6 +205,7 @@ final class PianoControlCenterStore: ObservableObject {
   var onSetTorchLevel: ((Int32) -> Void)?
   var onReplayOnboarding: (() -> Void)?
   var onCheckWirelessOTA: (() -> Void)?
+  var onReportProblem: (() -> Void)?
   var onDismissPopover: (() -> Void)?
   var onStateMutated: (() -> Void)?
 
@@ -520,6 +521,11 @@ final class PianoControlCenterStore: ObservableObject {
     onReplayOnboarding?()
   }
 
+  func reportProblem() {
+    onDismissPopover?()
+    onReportProblem?()
+  }
+
   func triggerWirelessOTA() {
     onCheckWirelessOTA?()
   }
@@ -693,8 +699,9 @@ struct PianoLiquidGlassControlCenterView: View {
         torchStepStrip
       }
 
-      // Compact Quick-Action Pill Row: Replay Welcome Guide + One-Click Wireless OTA Check
+      // Compact Quick-Action Pill Rows: One-Click Wireless OTA Check + Replay Welcome Guide, then Report a Problem
       quickUtilityStrip
+      reportProblemPill
     }
   }
 
@@ -879,6 +886,24 @@ struct PianoLiquidGlassControlCenterView: View {
         .buttonStyle(.plain)
       }
     }
+  }
+
+  private var reportProblemPill: some View {
+    Button {
+      store.reportProblem()
+    } label: {
+      HStack(spacing: 5) {
+        Image(systemName: "exclamationmark.bubble.fill")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(.orange)
+        Text(PianoL10n.s(en: "Report a Problem", zh: "问题反馈"))
+          .font(.system(size: 10.8, weight: .semibold))
+          .lineLimit(1)
+      }
+      .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
+    }
+    .buttonStyle(PianoTouchSpringButtonStyle(pressedScale: 0.97))
+    .pianoLiquidGlassCard(cornerRadius: 10)
   }
 
   private var quickUtilityStrip: some View {

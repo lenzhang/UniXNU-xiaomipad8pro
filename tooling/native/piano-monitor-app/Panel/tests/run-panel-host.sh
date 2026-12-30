@@ -33,6 +33,7 @@ nice -n 19 xcrun swiftc -j 2 -target arm64e-apple-macos14.0 -enable-bare-slash-r
   "$monitor/"{MonitorCore,LoginItems}.swift \
   PanelBoot.swift PianoServices.swift PianoActions.swift PianoControlCenterCore.swift PianoLiquidGlassControlCenter.swift \
   "$monitor/Onboarding/"{PianoOnboardingCore,PianoOnboardingAnimations,PianoOnboardingViews}.swift \
+  "$monitor/Feedback/"{PianoLogSanitizer,PianoDiagCore,PianoLogRecorder,PianoFeedbackClient,PianoFeedbackView}.swift "$app.objects/PianoFeedbackEndpoint.swift" \
   "$monitor/../piano-torch/"{TorchCommands,TorchPanel}.swift tests/actions.swift \
   "$startup/"{BootFlagBridge,BootTargetProbe}.swift "${objects[@]}" "${frameworks[@]}" -o "$work/actions"
 nice -n 19 "$work/actions"

@@ -5,7 +5,7 @@
 # PianoHelper owns this foreground child and its completion receipt. The seed owns time setting.
 use strict;
 use warnings;
-use Fcntl qw(O_RDONLY O_NONBLOCK O_NOFOLLOW);
+use Fcntl qw(O_RDONLY O_WRONLY O_CREAT O_EXCL O_NONBLOCK O_NOFOLLOW);
 use File::Find qw(find);
 use JSON::PP;
 use POSIX qw(strftime);
@@ -36,6 +36,17 @@ print "PIANO-RESET ", kernel_value('machdep.piano_last_halt'), "\n";
 my $tail = kernel_value('machdep.piano_last_console_tail');
 if ($tail =~ /\A(== PANIC of [^\r\n]+ ==)/) {
     print "PIANO-PANIC $1 see machdep.piano_last_console_tail\n";
+}
+
+# Only root reads that sysctl. PianoMonitor's problem report (which the user starts) takes this copy, which admins can read.
+# An admin can write to /Library/Logs: never through a name that is already there.
+my $last_console = '/Library/Logs/PianoLastConsole.log';
+unlink $last_console;
+if ($tail ne 'unavailable' && sysopen(my $copy, $last_console, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) {
+    print {$copy} $tail, "\n";
+    chown 0, 80, $copy;
+    chmod 0640, $copy;
+    close $copy;
 }
 
 my @services = qw(WindowServer loginwindow Dock Finder SystemUIServer opendirectoryd fskitd logd cryptexd apsd);

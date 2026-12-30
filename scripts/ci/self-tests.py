@@ -96,6 +96,7 @@ ESTIMATED_SECONDS = {
     'package/PianoPower/tests/mipps_host.cpp': 67,
     'tooling/userland/test-passd-policy.py': 66,
     'tooling/native/piano-usbnet-address/test_piano_usbnet_address.py': 55,
+    'tooling/native/piano-monitor-app/Feedback/tests/run-feedback-host.sh': 40,
     'tooling/native/piano-monitor-app/tests/run-monitor-app-host.sh': 55,
     'tooling/native/piano-monitor-app/test-smappservice-association.py': 20,
     'tooling/pool/test-pool-device.sh': 52,
