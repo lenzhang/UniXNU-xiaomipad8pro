@@ -53,7 +53,7 @@ MUTANTS = [
     ("a silent unbound token", FV, " || (!bound && request.item[1].length)", ""),
     ("credentials before the token is checked", FV, "if (rc == kIOReturnSuccess && context.length)", "if (context.length)"),
     ("a refused credential is success", ACM, "return rc == kIOReturnSuccess ? kIOReturnSuccess : kAksError;", "(void)rc; return kIOReturnSuccess;"),
-    ("the credential manager leaks", ACM, "    acm->release();\n    wipe", "    wipe"),
+    ("the credential manager leaks", ACM, "~AcmService() { if (fService) fService->release(); }", "~AcmService() {}"),
     ("the input stays wired", "KeyStoreCall.h", "in->complete(kIODirectionOut);", ""),
     ("a short input is accepted", "KeyStoreCall.h", "return got == fLength ? kIOReturnSuccess : kIOReturnIOError;", "(void)got; return kIOReturnSuccess;"),
     ("cheap verifiers", FV, "kFvIterations = 100000;", "kFvIterations = 1000;"),

@@ -39,6 +39,7 @@ void accounts() {
     record("_service", "alice.plist");      // service accounts are not looked at
     gVolume.files[kUsers + "note.txt"] = {{1, 2, 3}, 0, 0600, false};
     gChipId.bytes = {1, 2, 3, 4, 5, 6, 7, 8};
+    gSecretTexts = {kAlicePassword, kAliceNew, kBobPassword};
 }
 
 MockTask gSecd{{"com.apple.keystore.access-keychain-keys"}, false};
@@ -83,6 +84,19 @@ struct Client {
     }
     IOReturn unlock(int64_t bag, const std::string &password, uint64_t context = 0) {
         return call(9, {u64(bag), password.empty() ? 0 : (uint64_t)(uintptr_t)password.data(), password.size(), context});
+    }
+    // aks_verify_password's request, packed as libaks packs it.
+    static std::string packed(const std::vector<std::string> &items) {
+        const auto word = [](size_t v) { return std::string{(char)v, (char)(v >> 8), (char)(v >> 16), (char)(v >> 24)}; };
+        std::string s = word(items.size());
+        for (const std::string &item : items) s += word(item.size()) + item + std::string(-item.size() & 3, '\0');
+        return s;
+    }
+    IOReturn verifyPacked(int64_t bag, const std::string &request, uint64_t isContext = 0, uint64_t memento = 0) {
+        return call(42, {u64(bag), memento, (uint64_t)(uintptr_t)request.data(), request.size(), isContext});
+    }
+    IOReturn verify(int64_t bag, const std::string &password, const std::string &context = "", uint64_t isContext = 0) {
+        return verifyPacked(bag, packed({password, context}), isContext);
     }
     IOReturn change(int64_t bag, const std::string &before, const std::string &after) {
         return call(15, {u64(bag), 0, 0, (uint64_t)(uintptr_t)before.data(), before.size(), (uint64_t)(uintptr_t)after.data(), after.size(), 0, 0, 0, 0}, 1);

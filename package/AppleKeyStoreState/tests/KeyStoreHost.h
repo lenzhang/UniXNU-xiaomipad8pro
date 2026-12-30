@@ -60,7 +60,12 @@ inline std::atomic<long> gAllocated{0};
 inline void *IOMallocZero(size_t n) { ++gAllocated; return calloc(1, n); }
 inline void IOFree(void *p, size_t) { if (p) --gAllocated; free(p); }
 inline void *IOMallocData(size_t n) { ++gAllocated; return malloc(n); }
-inline void IOFreeData(void *p, size_t) { if (p) --gAllocated; free(p); }
+inline std::vector<std::string> gSecretTexts;   // passwords no returned memory may still hold
+inline void IOFreeData(void *p, size_t n) {
+    for (const std::string &secret : gSecretTexts) assert(std::string_view((const char *)p, p ? n : 0).find(secret) == std::string::npos);
+    if (p) --gAllocated;
+    free(p);
+}
 struct IOLock { std::mutex mutex; };
 inline IOLock *IOLockAlloc() { ++gAllocated; return new IOLock; }
 inline void IOLockFree(IOLock *l) { --gAllocated; delete l; }
@@ -176,6 +181,7 @@ public:
     int wired = 0, prepares = 0, completes = 0;
     IOReturn prepareResult = kIOReturnSuccess;
     bool shortCopy = false;
+    void *memory = nullptr;   // what a map of withAddress's descriptor reaches
     static IOMemoryDescriptor *withAddress(void *address, IOByteCount n, IODirection direction) {
         ++gAllocated;
         auto *made = new IOMemoryDescriptor;
@@ -183,6 +189,7 @@ public:
         memcpy(made->bytes, address, n);
         made->length = n;
         made->direction = direction;
+        made->memory = address;
         return made;
     }
     void release() { --gAllocated; delete this; }
@@ -275,19 +282,33 @@ public:
     virtual IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) { return kIOReturnUnsupported; }
     virtual IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) { return kIOReturnUnsupported; }
 };
-// --- the credential manager: records the commands it gets ---
+// --- the credential manager: records the commands it gets, and gives the passwords its contexts hold (kCmdContextGetData) ---
 struct AcmCall { std::string function; std::vector<uint8_t> command, context; };
 class MockCredentialManager final : public IOService {
 public:
     bool present = true;
     std::vector<AcmCall> calls;
     size_t failsAt = 0;   // the command, counted from 1, that is refused
+    std::map<std::string, std::map<uint32_t, std::string>> contexts;   // by handle, the data by type
     IOReturn callPlatformFunction(const char *function, bool wait, void *in, void *out, void *outLength, void *context) override {
         const auto *command = static_cast<const IOMemoryDescriptor *>(in);
-        assert(wait && !out && !*static_cast<const uint32_t *>(outLength) && command->direction == kIODirectionOut);
+        const auto *reply = static_cast<const IOMemoryDescriptor *>(out);
+        auto *replyBytes = static_cast<uint32_t *>(outLength);
+        assert(wait && command->direction == kIODirectionOut && *replyBytes == (reply ? reply->length : 0));
         const auto *c = static_cast<const uint8_t *>(context);
         calls.push_back({function, {command->bytes, command->bytes + command->length}, {c, c + 32}});
-        return calls.size() == failsAt ? -6 : kIOReturnSuccess;
+        if (calls.size() == failsAt) return -6;
+        if (command->bytes[4] != 0x29) { assert(!reply); return kIOReturnSuccess; }
+        assert(reply && reply->direction == kIODirectionIn && command->length == 33);
+        const auto held = contexts.find(std::string((const char *)command->bytes + 8, 16));
+        if (held == contexts.end()) return -7;
+        uint32_t type;
+        memcpy(&type, command->bytes + 24, 4);
+        const std::string data = held->second[type];
+        if (data.size() > *replyBytes) return -3;
+        memcpy(reply->memory, data.data(), data.size());
+        *replyBytes = (uint32_t)data.size();   // absent data is a success without bytes
+        return kIOReturnSuccess;
     }
 };
 inline MockCredentialManager gCredentialManager;
