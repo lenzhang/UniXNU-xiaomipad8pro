@@ -674,6 +674,22 @@ inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *p
   return true;
 }
 
+// buildArena/unmapLayout change only these L3 entries and their L2 links.
+// L3 pages are contiguous within a run. L2 pages need not be adjacent
+// across a GiB boundary (notably HIGH), so split the links there.
+template <class Hw>
+void cleanArenaTables(Hw &hw, vsmmu::Tables &t, uint32_t base, uint32_t bytes)
+{
+  hw.cleanToPoc(t.cpu + t.leaf(base), uint64_t(bytes / 4096) * sizeof(uint64_t));
+  for (unsigned left = bytes / kArenaGranule; left;) {
+    const unsigned room = 512 - ((base >> 21) & 511);
+    const unsigned n = left < room ? left : room;
+    hw.cleanToPoc(&arenaLink(t, base), n * sizeof(uint64_t));
+    base += n * kArenaGranule;
+    left -= n;
+  }
+}
+
 inline bool unmapArena(vsmmu::Tables &t, uint32_t base, uint32_t bytes)
 {
   if (!arenaTables(t, base, bytes)) return false;

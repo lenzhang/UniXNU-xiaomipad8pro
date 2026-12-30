@@ -684,8 +684,8 @@ class Bringup {
   }
   bool syncArena(const session::Layout &layout)
   {
-    hw.cleanToPoc(tables.cpu, tables.pageCount * 4096);
-    if (layout.pixelBank) hw.cleanToPoc(dma.pixel.cpu, dma.pixel.pageCount * 4096);
+    for (unsigned r = 0; r < layout.runs(); ++r)
+      session::cleanArenaTables(hw, r && layout.pixelBank ? dma.pixel : tables, layout.runBase(r), layout.runBytes(r));
     if (!vsmmu::tlbSync(ops, plan.cb())) return false;
     if (layout.pixelBank && !vsmmu::tlbSync(ops, pixelPlan.cb())) return false;
     return vsmmu::globalSync(ops);

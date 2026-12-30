@@ -248,13 +248,14 @@ struct EncoderSession {
     const size_t bytes = plan.pages * sizeof(uint64_t);
     auto *physical = static_cast<uint64_t *>(IOMalloc(bytes));
     if (!physical) return false;
-    for (unsigned i = 0; i < plan.pages; ++i) {
-      IOByteCount length = 0;
-      physical[i] = mem->getPhysicalSegment(source.offset + plan.offset + uint64_t(i) * 4096, &length, kIOMemoryMapperNone);
-      if (length < 4096 || !physical[i] || (physical[i] & 4095)) {
-        IOFree(physical, bytes);
-        return false;
-      }
+    if (!session::framePages(source.offset + plan.offset, plan.pages, physical, [&](uint64_t offset, uint64_t &left) {
+          IOByteCount length = 0;
+          const uint64_t pa = mem->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+          left = length;
+          return pa;
+        })) {
+      IOFree(physical, bytes);
+      return false;
     }
     auto *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere, source.offset, view.size);
     if (!map || !map->getVirtualAddress() || map->getLength() < view.size) {

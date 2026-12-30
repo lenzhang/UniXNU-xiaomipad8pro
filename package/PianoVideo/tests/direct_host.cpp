@@ -185,6 +185,24 @@ static void planTests()
   CHECK(directPlan(surface(1 << 26, 4096, 0, 4096, 0), 0, 2176, 25067520).refused);
 }
 
+static void segmentTests()
+{
+  constexpr unsigned pages = 6120; // one 4K P010 frame
+  std::vector<uint64_t> frames(pages);
+  unsigned calls = 0;
+  CHECK(framePages(8192, pages, frames.data(), [&](uint64_t at, uint64_t &bytes) {
+    ++calls;
+    const unsigned i = unsigned((at - 8192) / 4096);
+    bytes = i == 0 ? 4096 : i == 1 ? 4096 * 1024 : UINT64_MAX;
+    return 0x900000000ull + 8192ull * i;
+  }));
+  CHECK(calls == 3);
+  for (unsigned i = 0; i < pages; ++i)
+    CHECK(frames[i] == 0x900000000ull + uint64_t(i + (i >= 1025 ? 1025 : i >= 1 ? 1 : 0)) * 4096);
+  CHECK(!framePages(0, 2, frames.data(), [](uint64_t, uint64_t &n) { n = 8192; return vsmmu::kOutMask; }));
+  CHECK(!framePages(0, 2, frames.data(), [](uint64_t at, uint64_t &n) { n = at ? 4095 : 4096; return 4096; }));
+}
+
 static void retargetTests()
 {
   Layout layout;
@@ -205,6 +223,29 @@ static void retargetTests()
   const std::vector<uint64_t> pristine = words;
   const unsigned slotPages = (slot.capacity + 4095) / 4096;
   CHECK(slotPages == 6120);
+  // Replaying just the cleaned ranges must reproduce all parent links
+  // and leaves across the 1 GiB boundary, on install and removal.
+  struct Cache {
+    uint64_t *cpu;
+    std::vector<uint64_t> device;
+    unsigned calls = 0;
+    void cleanToPoc(const uint64_t *start, size_t bytes) {
+      ++calls;
+      std::memcpy(device.data() + (start - cpu), start, bytes);
+    }
+  } cache{tables.cpu, words};
+  CHECK(unmapLayout(tables, layout));
+  cleanArenaTables(cache, tables, base, arenaBytes);
+  CHECK(cache.calls == 3 && cache.device == words);
+  CHECK(buildArena(tables, layout, pages.data()));
+  cleanArenaTables(cache, tables, base, arenaBytes);
+  CHECK(cache.calls == 6 && cache.device == pristine);
+  auto &link = arenaLink(tables, l1Boundary);
+  const auto saved = link;
+  link = 0;
+  unsigned touched = 0;
+  CHECK(!retargetRaw(tables, layout, slot, pages.data(), nullptr, 0, nullptr, &touched) && touched == slotPages);
+  link = saved;
   // A destination: scattered XNU frames (a surface is not contiguous), shorter than the slot by two frames.
   std::vector<uint64_t> foreign(slotPages - 2);
   for (unsigned i = 0; i < foreign.size(); ++i) foreign[i] = 0xc00000000ull + 4096ull * ((i * 7919u) % 100003u);
@@ -385,6 +426,7 @@ int main()
   attributeTests();
   dictionaryTests();
   planTests();
+  segmentTests();
   retargetTests();
   retarget8kTests();
   slotTests();

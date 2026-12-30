@@ -2608,16 +2608,12 @@ extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMem
       memory->release(); ++gDirectStats.refusedMemory; memoryReason = CopyReason::Wire; break;
     }
     const unsigned pages = unsigned(bytes / 4096);
-    bool ok = pages != 0;
-    for (unsigned i = 0; ok && i < pages; ) {
+    const bool ok = session::framePages(0, pages, o.directPages, [&](uint64_t offset, uint64_t &bytesLeft) {
       IOByteCount length = 0;
-      const uint64_t pa = memory->getPhysicalSegment(uint64_t(i) * 4096, &length, kIOMemoryMapperNone);
-      if (length < 4096 || (pa & 4095)) { ok = false; break; }
-      const uint64_t segPages = length / 4096;
-      const unsigned run = segPages < pages - i ? unsigned(segPages) : pages - i;
-      for (unsigned j = 0; j < run; ++j) o.directPages[i + j] = pa + uint64_t(j) * 4096;
-      i += run;
-    }
+      const uint64_t pa = memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+      bytesLeft = length;
+      return pa;
+    });
     if (!ok) { memory->complete(); memory->release(); ++gDirectStats.refusedMemory; memoryReason = CopyReason::Wire; break; }
     uint64_t sample[4];
     const unsigned at[4] = {0, pages / 3, 2 * (pages / 3), pages - 1};

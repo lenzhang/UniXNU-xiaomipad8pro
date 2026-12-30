@@ -327,6 +327,28 @@ inline uint64_t walk(const Tables &t, uint32_t iova)
   return (d & kOutMask) | (iova & 0xfff);
 }
 
+// A placed RAW slot occupies consecutive L3 entries, even across 1 GiB.
+// Walk the parent links once per L3 table and check every descriptor,
+// including invalid tail entries. The caller holds the core-operation lock.
+template <class Physical>
+bool verifyLeaves(const Tables &t, uint32_t iova, unsigned count, Physical physical)
+{
+  for (unsigned i = 0; i < count;) {
+    const uint32_t va = iova + i * 4096;
+    const unsigned l2 = t.l2(va), leaf = t.leaf(va);
+    if (t.cpu[va >> 30] != tableDesc(t.pa + l2 * 4096) ||
+        t.cpu[l2 * 512 + ((va >> 21) & 511)] != tableDesc(t.pa + uint64_t(leaf & ~511u) * 8)) return false;
+    const unsigned left = 512 - (leaf & 511);
+    const unsigned n = count - i < left ? count - i : left;
+    for (unsigned j = 0; j < n; ++j) {
+      const uint64_t pa = physical(i + j);
+      if (t.cpu[leaf + j] != (pa ? pageDesc(pa) : 0)) return false;
+    }
+    i += n;
+  }
+  return true;
+}
+
 // ------------------------------------------------------------------------------------------------------- the bank and routes
 // The bank programmed completely, translation on, then each stream's S2CR and SMR; TLBs maintained. nullptr on success, else what
 // failed (the caller then tears down what was written). The Ops write offsets from kSmmu (logged once each).

@@ -57,6 +57,25 @@ inline DirectPlan directPlan(const DirectSurface &s, uint32_t stride, uint32_t s
   return p;
 }
 
+// The caller owns a prepared descriptor and an output array of "pages" entries.
+// Ask IOKit once per physical extent. Clip the last extent to this picture
+// (the descriptor can cover an entire pool). retargetRaw checks RAM ownership.
+template <class Segment>
+bool framePages(uint64_t offset, unsigned pages, uint64_t *out, Segment segment)
+{
+  if (!pages || !out || uint64_t(pages) * 4096 > UINT64_MAX - offset) return false;
+  for (unsigned i = 0; i < pages;) {
+    uint64_t bytes = 0;
+    const uint64_t pa = segment(offset + uint64_t(i) * 4096, bytes);
+    if (!pa || (pa & ~vsmmu::kOutMask) || bytes < 4096) return false;
+    const unsigned run = bytes / 4096 < pages - i ? unsigned(bytes / 4096) : pages - i;
+    if (uint64_t(run - 1) * 4096 > vsmmu::kOutMask - pa) return false;
+    for (unsigned j = 0; j < run; ++j) out[i + j] = pa + uint64_t(j) * 4096;
+    i += run;
+  }
+  return true;
+}
+
 // Rewrite one RAW slot's leaves: the first `count` name `foreign` frames, the rest the arena's own. count 0 restores the
 // slot. The caller guarantees the firmware does not own the buffer, then cleans the changed table lines and synchronizes
 // the bank's TLB before queueing it again. When supplied, leaves is set once the table was written, even if the
@@ -64,6 +83,7 @@ inline DirectPlan directPlan(const DirectSurface &s, uint32_t stride, uint32_t s
 inline bool retargetRaw(vsmmu::Tables &t, const Layout &layout, const Buffer &b, const uint64_t *arenaPages,
                         const uint64_t *foreign, unsigned count, unsigned *firstLeaf = nullptr, unsigned *leaves = nullptr)
 {
+  if (leaves) *leaves = 0;
   // The RAW slot lies inside one run (E6): that run's tables and base are the ones it is retargeted through.
   const unsigned run = layout.runOf(b.off);
   if (t.pixel != (layout.pixelBank && run != 0) || !arenaTables(t, layout.runBase(run), layout.runBytes(run)) ||
@@ -93,9 +113,7 @@ inline bool retargetRaw(vsmmu::Tables &t, const Layout &layout, const Buffer &b,
   }
   if (firstLeaf) *firstLeaf = leafStart;
   if (leaves) *leaves = pages;
-  for (unsigned i = 0; i < pages; ++i)
-    if (vsmmu::walk(t, b.iova() + 4096 * i) != physical(i)) return false;
-  return true;
+  return vsmmu::verifyLeaves(t, b.iova(), pages, physical);
 }
 
 // Which slot takes a destination: the one that already names it, else a free one never used, else the least recently used
