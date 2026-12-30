@@ -38,6 +38,7 @@ struct Bench {
   unsigned features = 0;          // the PPM's bmOptionalFeatures (16: GET_PDOS)
   enum {PdosPresent, PdosEmpty, PdosUnsupported, PdosError, PdosMalformed, PdosSilent} pdoReply = PdosPresent;
   std::vector<uint32_t> own;      // the source's own words, as this PPM's GET_PDOS returns them (else fw re-encoded)
+  unsigned pageLength[2] = {};    // the data length GET_PDOS reports for objects 1-4 and for the rest (0: the true one)
   bool ignores9 = false;          // 0x21018 = 9000 is acknowledged and nothing happens (adsp.b19, dpm_request_pd_contract_update)
   bool pd = true, connected = true, fwReady = true;
   bool mcaPdos = false;           // ChargeLink also sees the cycle's 0x21011 list itself (position true), as on the tablet
@@ -159,7 +160,8 @@ struct Bench {
           if (pdoReply == PdosPresent && !own.empty()) {
             const unsigned offset = (control >> 24) & 0xffu, asked = ((control >> 32) & 3u) + 1, size = unsigned(own.size());
             const unsigned count = offset >= size ? 0 : size - offset < asked ? size - offset : asked;
-            cci |= (count * 4u) << 8;
+            const unsigned claimed = pageLength[offset != 0];
+            cci |= (claimed ? claimed : count * 4u) << 8;
             for (unsigned i = 0; i < count; ++i) piano_contract_put32(msg + 4 * i, own[offset + i]);
           } else if (pdoReply == PdosPresent) {
             const unsigned offset = (control >> 24) & 0xffu;
@@ -700,6 +702,23 @@ static void emptyListsPpsSource() {
     b.pdoReply = Bench::PdosPresent;   // the list turns up later in the same session
     for (unsigned i = 0; i < 12 && b.link.st.hv != PIANO_CHG_HV_ON; ++i) b.tick();
     CHECK(b.link.st.hv == PIANO_CHG_HV_ON && b.bus == 9000);
+  }
+  // every data length either page can report: one that is no page of objects ends like an empty answer (the review's case: 17)
+  Bench e = reportBench(PIANO_CHG_T_PPS); e.pdoReply = Bench::PdosEmpty;
+  for (unsigned i = 0; i < 4; ++i) e.tick();
+  for (unsigned page = 0; page < 2; ++page) for (unsigned length = 1; length < 256; ++length) {
+    Bench b = reportBench(PIANO_CHG_T_PPS);
+    b.own.push_back(3u << 30 | 59u << 17 | 33u << 8 | 60u);   // seven objects: the second page is full too
+    b.pageLength[page] = length;
+    for (unsigned i = 0; i < 4; ++i) b.tick();
+    CHECK(b.contract.status_valid && b.contract.pd && b.contract.rdo && !b.contract.failures && !b.contract.quarantined);
+    if (!(length & 3u) && length <= (page ? 12u : 16u)) {   // whole objects: a list, shorter than the source's or not
+      CHECK(!b.contract.pdo_empty && b.contract.pdos == (page ? 4 + length / 4 : length == 16 ? 7 : length / 4));
+      continue;
+    }
+    CHECK(!b.contract.valid && !b.contract.pdos && b.contract.last_error == PIANO_CONTRACT_NO_PDOS);
+    CHECK(b.contract.pdo_asks == e.contract.pdo_asks && b.contract.pdo_empty == b.contract.pdo_asks);
+    CHECK(!b.voltageRequests && b.bus == 5000 && b.icl == e.icl && b.fcc == e.fcc && b.link.plan.cls == e.link.plan.cls);
   }
   // no answer: one quarantine, then the status goes on without the question until the link itself comes up again
   Bench n = reportBench(PIANO_CHG_T_PPS); n.pdoReply = Bench::PdosSilent;

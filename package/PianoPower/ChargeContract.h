@@ -702,6 +702,7 @@ static inline int piano_contract_receive(PianoChargeContract *c, uint64_t now_ms
      * latched. Validate length only when consuming a command's MessageIn. */
     if (payload > (bytes == 48 ? 16u : 256u)) {
         if (c->stage == PianoContractCapability) { piano_contract_reject(c, PIANO_CONTRACT_CAPABILITY); return 1; }
+        if (piano_contract_asking(c)) { piano_contract_ask_failed(c); return notify_resolved ? 2 : 1; }
         piano_contract_fail(c, PIANO_CONTRACT_PAYLOAD, 0); return -1;
     }
     message = data + 28; next = PianoContractIdle;
