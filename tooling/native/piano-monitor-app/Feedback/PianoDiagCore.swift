@@ -198,7 +198,7 @@ enum PianoDiagCore {
                 let excerpt = panicStr.split(separator: "\n", omittingEmptySubsequences: false).prefix(60).joined(separator: "\n")
                 out += "--- panicString ---\n\(excerpt)\n"
             }
-            return ParsedIps(procName: "KERNEL_PANIC", excSummary: String(firstLine.prefix(120)), detailBlock: out)
+            return ParsedIps(procName: "KERNEL_PANIC", excSummary: firstLine, detailBlock: out)
         }
         let excerpt = text.split(separator: "\n", omittingEmptySubsequences: false).prefix(60).joined(separator: "\n")
         return ParsedIps(

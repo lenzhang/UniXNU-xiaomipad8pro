@@ -69,11 +69,18 @@ struct PianoDiagSources {
     var kept = Data()
     while case let block = pipe.fileHandleForReading.availableData, !block.isEmpty {
       kept.append(block)
-      if kept.count > 2 * maxBytes { kept = Data(kept.suffix(maxBytes)) }
+      if kept.count > 2 * maxBytes { kept = Data(kept.suffix(maxBytes + 1)) }
     }
     process.waitUntilExit()
     deadline.cancel()
-    return String(decoding: kept.suffix(maxBytes), as: UTF8.self)
+    return wholeLines(kept, limit: maxBytes)
+  }
+
+  // A partial first line could start inside a credential, after the label that identifies it.
+  static func wholeLines(_ data: Data, limit: Int) -> String {
+    guard data.count > limit else { return String(decoding: data, as: UTF8.self) }
+    let tail = data.suffix(limit + 1)
+    return String(decoding: tail.drop { $0 != 0x0a }.dropFirst(), as: UTF8.self)
   }
 }
 
@@ -260,7 +267,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     for name in ["ring-current.jsonl", "ring-prev-1.jsonl", "ring-prev-2.jsonl"] {
       add(name, Self.tail(sources.logs.appendingPathComponent(name), Self.maxRing))
     }
-    let console = Self.tail(sources.lastConsole, 128 * 1024)
+    let console = Self.withoutInputLines(Self.tail(sources.lastConsole, 128 * 1024))
     add("last-console.txt", console)
     let events = (try? FileManager.default.contentsOfDirectory(at: sources.logs.appendingPathComponent("events"), includingPropertiesForKeys: nil)) ?? []
     for event in events.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) { add("events/" + event.lastPathComponent, Self.tail(event, 64 * 1024)) }
@@ -273,6 +280,8 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     for url in reports {
       let name = url.lastPathComponent
       let input = PianoDiagReportInput(fileName: name, content: Self.head(url, 8 * 1024 * 1024))
+      // Also catch renamed reports whose executable is under Library/Input Methods.
+      guard !Self.isInputReport(String(input.content.prefix(8192))) else { continue }
       texts[name] = input.content
       if url.pathExtension == "ips" { crashes.append(input) } else { hangs.append(input) }
     }
@@ -287,7 +296,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     var seconds = 0
     if let start = baseline {
       seconds = max(1, Int(end.timeIntervalSince(start.startedAt).rounded()))
-      let new = Set(reports.map(\.lastPathComponent)).subtracting(start.reports).sorted()
+      let new = Set(texts.keys).subtracting(start.reports).sorted()
       var text = "T0 \(Self.logTime(start.startedAt))\nT1 \(Self.logTime(end))\n\(seconds) s\nnew reports: \(new.isEmpty ? "none" : new.joined(separator: ", "))\n"
       let before = Dictionary(start.sysctls.map { ($0.name, $0.value) }, uniquingKeysWith: { $1 })
       for (name, value) in states where before[name] != value { text += "\n=== \(name) ===\n--- T0\n\(before[name] ?? "-")\n--- T1\n\(value)\n" }
@@ -297,14 +306,17 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
       add("log-5m.txt", unifiedLog(["--last", "5m"], 512 * 1024))
     }
     for name in ips.selectedRawFiles + hang.selectedRawFiles {
-      if let text = texts[name], !text.isEmpty { add("reports/" + name, String(decoding: Data(text.utf8).prefix(1024 * 1024), as: UTF8.self)) }
+      if let text = texts[name], !text.isEmpty {
+        let excerpt = clean.sanitize(text).utf8.prefix(1024 * 1024)
+        files.append((clean.sanitize("reports/" + name), String(decoding: excerpt, as: UTF8.self)))
+      }
     }
 
     let meta = PianoFeedbackMeta(
       category: category.rawValue,
-      note: clean.sanitize(String(note.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000))),
-      contact: clean.sanitize(String(contact.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))),
-      piano_version: sources.version, macos_build: sources.sysctl("kern.osversion") ?? "",
+      note: String(clean.sanitize(note.trimmingCharacters(in: .whitespacesAndNewlines)).prefix(2000)),
+      contact: String(clean.sanitize(contact.trimmingCharacters(in: .whitespacesAndNewlines)).prefix(80)),
+      piano_version: clean.sanitize(sources.version), macos_build: clean.sanitize(sources.sysctl("kern.osversion") ?? ""),
       ram_tier: Self.ramTier(ProcessInfo.processInfo.physicalMemory), storage_tier: Self.systemVolume(),
       hyperos_base: "",   // Android's partitions are not readable here; the installer knows it
       panic_count: ips.panicCount, crash_headlines: (ips.titles + hang.titles).prefix(12).map { String(clean.sanitize($0).prefix(200)) },
@@ -364,7 +376,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
       for place in [folder, folder.appendingPathComponent("Retired", isDirectory: true)] {
         for url in (try? FileManager.default.contentsOfDirectory(at: place, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey])) ?? []
         where ["ips", "spin", "hang", "diag"].contains(url.pathExtension) {
-          guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]), values.isRegularFile == true else { continue }
+          guard !Self.isInputReport(url.lastPathComponent), let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]), values.isRegularFile == true else { continue }
           found.append((url, values.contentModificationDate ?? .distantPast))
         }
       }
@@ -380,22 +392,37 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     return PianoDiagReportInput(fileName: "panic-last-console", content: "{\"bug_type\":\"210\"}\n" + String(decoding: body, as: UTF8.self))
   }
 
+  private static func isInputReport(_ header: String) -> Bool {
+    header.range(of: #"(?i)Input Methods/|Input Methods\\/|InputMethod|PianoTouchKeyboard|piano-osk|TextInput|KeyboardServices|\b(?:IMK\w*|SCIM|TCIM|Squirrel|Rime)\b"#,
+                 options: .regularExpression) != nil
+  }
+
+  // The previous boot's console doesn't go through log show's predicate. Keep link failures, omit key events.
+  private static func withoutInputLines(_ text: String) -> String {
+    text.replacingOccurrences(of: #"(?im)^.*(?:PianoTouchKeyboard|piano-osk|TextInput|InputMethod|key report|keycode|key(?:Down|Up)\b).*(?:\r?\n|$)"#,
+                              with: "", options: .regularExpression)
+  }
+
   /// Without the input methods' own lines: they are nobody's business here.
   static let logPredicate = "(" + PianoDiagCore.unifiedLogPredicate() + ") AND NOT (process CONTAINS[c] \"osk\" OR process CONTAINS[c] \"TouchKeyboard\""
     + " OR process CONTAINS[c] \"imk\" OR process CONTAINS[c] \"TextInput\" OR process CONTAINS[c] \"SCIM\" OR process CONTAINS[c] \"TCIM\""
     + " OR process CONTAINS[c] \"Rime\" OR process CONTAINS[c] \"Squirrel\" OR process CONTAINS[c] \"inputmethod\""
+    + " OR processImagePath CONTAINS[c] \"/Input Methods/\" OR process CONTAINS[c] \"KeyboardServices\""
+    + " OR eventMessage CONTAINS[c] \"key report\" OR eventMessage CONTAINS[c] \"keycode\""
     + " OR subsystem CONTAINS[c] \"inputmethod\" OR subsystem CONTAINS[c] \"TextInput\" OR subsystem CONTAINS[c] \"keyboard\")"
 
   private func unifiedLog(_ window: [String], _ maxBytes: Int) -> String {
-    sources.run("/usr/bin/log", ["show"] + window + ["--style", "compact", "--no-debug", "--no-info", "--no-pager", "--predicate", Self.logPredicate], maxBytes, 15)
+    let log = sources.run("/usr/bin/log", ["show"] + window + ["--style", "compact", "--no-debug", "--no-info", "--no-pager", "--predicate", Self.logPredicate], maxBytes, 15)
+    return Self.withoutInputLines(log)
   }
 
   private static func tail(_ url: URL, _ maxBytes: Int) -> String {
     guard let file = try? FileHandle(forReadingFrom: url) else { return "" }
     defer { try? file.close() }
     let size = (try? file.seekToEnd()) ?? 0
-    try? file.seek(toOffset: size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0)
-    return String(decoding: (try? file.readToEnd()) ?? Data(), as: UTF8.self)
+    let count = UInt64(maxBytes + 1)
+    try? file.seek(toOffset: size > count ? size - count : 0)
+    return PianoDiagSources.wholeLines((try? file.read(upToCount: maxBytes + 1)) ?? Data(), limit: maxBytes)
   }
 
   private static func head(_ url: URL, _ maxBytes: Int) -> String {

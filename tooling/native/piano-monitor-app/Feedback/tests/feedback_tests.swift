@@ -90,6 +90,8 @@ struct FeedbackTests {
     check(known.sanitize("unit 3FA9 of 张三 on Lab.Net") == "unit <UNIT> of <user> on <SSID>", "identity words")
     check(known.sanitize("piano ab LabXNet 0x13fa90") == "piano ab LabXNet 0x13fa90", "common, short and longer words stay")
 
+    let tail = PianoDiagSources.wholeLines(Data("psk=secretvalue\nstack\n".utf8), limit: 15)
+    check(tail == "stack\n", "a bounded read never keeps half a secret")
     let start = Date()
     _ = plain.sanitize(String(repeating: "ab12", count: 500_000))
     check(Date().timeIntervalSince(start) < 10, "one endless word takes time in proportion")
@@ -205,9 +207,13 @@ struct FeedbackTests {
     // The recording, with a crash and a counter that moved during it.
     let start = await withCheckedContinuation { (done: CheckedContinuation<Date, Never>) in recorder.startRepro { done.resume(returning: $0) } }
     tablet["machdep.piano_gpu_recovery"] = "recoveries 2 replays 0"
+    for (file, proc) in [("PianoTouchKeyboard-01.ips", "PianoTouchKeyboard"), ("renamed.ips", "SCIM")] {
+      try makeIps(proc: proc, type: "EXC_CRASH", signal: "SIGABRT", image: proc, symbol: "privateInput")
+        .write(to: sources.reports[0].appendingPathComponent(file), atomically: true, encoding: .utf8)
+    }
     try makeIps(proc: "WeChat", type: "EXC_CRASH", signal: "SIGABRT", image: "WeChat", symbol: "abort")
       .write(to: sources.reports[0].appendingPathComponent("WeChat-2026-12-21-0609.ips"), atomically: true, encoding: .utf8)
-    try "== PANIC of the previous boot, 532 ms after its start ==\npanic(cpu 1 caller 0x1): SMMU fault on CB0\n== end ==\nandroidboot.serialno=9f8e7d6c\n"
+    try "== PANIC of the previous boot, 532 ms after its start ==\npanic(cpu 1 caller 0x1): SMMU fault on CB0\n== end ==\nandroidboot.serialno=9f8e7d6c\nPianoKeyboard: key report privateInput\nPianoKeyboard: link failed\n"
       .write(to: sources.lastConsole, atomically: true, encoding: .utf8)
     let bundle = await collect(recorder, note: "  在 Lab 连不上 z@example.com, 198.51.100.7 ", contact: "小王 zhangsan", until: start.addingTimeInterval(42))
     check(bundle.meta.repro_duration_sec == 42, "42 s: \(bundle.meta.repro_duration_sec)")
@@ -220,10 +226,14 @@ struct FeedbackTests {
                  "repro.txt", "log-repro.txt", "reports/WeChat-2026-12-21-0609.ips"] { check(files[name] != nil, "\(name) is there") }
     check(files["repro.txt"]!.contains("recoveries 1") && files["repro.txt"]!.contains("recoveries 2") && files["repro.txt"]!.contains("WeChat-2026"), "what the recording changed")
     let everything = files.map { $0.key + "\n" + $0.value }.joined() + String(decoding: try JSONEncoder().encode(bundle.meta), as: UTF8.self)
-    for secret in secrets + ["9f8e7d6c"] { check(!everything.lowercased().contains(secret.lowercased()), "\(secret) is in the bundle") }
+    check(files["last-console.txt"]!.contains("link failed"), "keyboard hardware diagnostics stay")
+    check(PianoLogRecorder.logPredicate.contains("/Input Methods/"), "exclude third-party input method processes")
+    for secret in secrets + ["9f8e7d6c", "privateInput", "PianoTouchKeyboard", "renamed.ips"] { check(!everything.lowercased().contains(secret.lowercased()), "\(secret) is in the bundle") }
     check(!listing.contains(NSUserName()) && listing.contains(" 0 "), "no owner in the archive")
     recorder.cancelRepro()
-    let dropped = await collect(recorder)
+    let dropped = await collect(recorder, note: String(repeating: "x", count: 1992) + " ownerfixture@example.com",
+                                contact: String(repeating: "y", count: 73) + " ownerfixture@example.com")
+    check(!dropped.summary.contains("owner"), "redact before clipping the note or nickname")
     check(dropped.meta.repro_duration_sec == 0, "a dropped recording is gone")
 
     // AGENTS.md: a stack tool can panic the tablet.
