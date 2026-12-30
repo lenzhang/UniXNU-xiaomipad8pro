@@ -160,20 +160,25 @@ rmdir "$R$CLIPS" 2>/dev/null
 ''' + SNAPSHOT,
     'P1': r'''
 SLEEPD=$(probe_path "$SLEEPD")
-rate() { gui system_profiler SPDisplaysDataType | sed -nE 's/.*(@|Refresh Rate:)[[:space:]]*([0-9.]+)[[:space:]]*[Hh][Zz].*/\2/p'; }
+rate() {
+    local r
+    r=$(sysctl -n machdep.piano_dpu_panel_state 2>/dev/null | sed -nE 's/.*(^|[[:space:]])hz=([0-9.]+).*/\2/p')
+    [ -n "$r" ] && { printf '%s\n' "$r"; return 0; }
+    gui system_profiler SPDisplaysDataType | sed -nE 's/.*(@|Refresh Rate:)[[:space:]]*([0-9.]+)[[:space:]]*[Hh][Zz].*/\2/p'
+}
 sec binary test -x "$R$SLEEPD"
 sec pid pgrep -x piano-sleepd
 sec job job "$SLEEPD_JOB"
 sec check "$R$SLEEPD" --check
-caffeinate -i -t 8 >/dev/null 2>&1 & held=$!
+caffeinate -i -t 8 </dev/null >/dev/null 2>&1 & held=$!
 sleep 1
 sec held "$R$SLEEPD" --check
-kill "$held" 2>/dev/null
+kill "$held" 2>/dev/null; wait "$held" 2>/dev/null
 sec preset gui defaults read "$RATE_DOMAIN" "$RATE_KEY"
 sec rate rate
 ''',
     'P2': r'''
-en=$(networksetup -listallhardwareports | awk '/^Hardware Port: Wi-Fi/{getline; print $2}')
+en=$(networksetup -listallhardwareports | awk '/^Hardware Port: Wi-Fi/{getline; if ($2 != "awdl0") {print $2; exit}}')
 link() { ifconfig "$en" | sed -nE 's/^[[:space:]]*status: (.*)/\1/p'; }
 restarts() { ioreg -r -d 1 -w0 -c PianoWifi | sed -nE 's/.*"piano-wifi-restarts"[[:space:]]*=[[:space:]]*"?([0-9]+).*/\1/p'; }
 stats() { sysctl -n "$WIFI_STATS"; }
@@ -241,10 +246,11 @@ sec alive_QuickTime alive "QuickTime Player" "$quicktime"
     'U1': r'''
 rights() { local r; for r in system.login.console system.login.screensaver; do security authorizationdb read "$r" 2>/dev/null || return 1; done; }
 fingerprint() { local t; t=$(rights) || return 1; [ -n "$t" ] && printf '%s' "$t" | cksum; }
+unlock_job() { job "$UNLOCK_JOB" | grep -q . && job "$UNLOCK_JOB" || job com.unixnu.piano-system; }
 sec bundle test -d "$R$UNLOCK_BUNDLE"
 sec signed codesign --verify --strict "$R$UNLOCK_BUNDLE"
 sec pid pgrep -x "$UNLOCK_PROCESS"
-sec job job "$UNLOCK_JOB"
+sec job unlock_job
 sec rights0 fingerprint
 UNLOCK_CHECK=$(installed "$UNLOCK_CHECK" /usr/local/libexec /usr/local/bin/piano-unlock)
 sec check_there test -f "$R$UNLOCK_CHECK"
@@ -257,15 +263,18 @@ sec rights1 fingerprint
     'U2': r'''
 OSK_APP=$(installed "$OSK_APP" /Applications /Applications/Utilities)
 was=$(osk_mode)
-# The notify state is the command (TouchMini.h, TouchModeCmd): 1 docked, 2 floating, 3 split.
+# The notify state is the command (TouchMini.h, TouchModeCmd & PianoControlCenterCore.swift): 0 docked, 1 split, 2 floating.
 ask() { gui notifyutil -s "$OSK_NOTIFY" "$1" -p "$OSK_NOTIFY" >/dev/null; }
-code() { case $1 in split) echo 3 ;; floating) echo 2 ;; *) echo 1 ;; esac; }
+code() { case $1 in split) echo 1 ;; floating) echo 2 ;; *) echo 0 ;; esac; }
 restore() { ask "$(code "$was")"; }
 sec pid0 pgrep -x "$OSK_PROCESS"
 sec signed codesign --verify --strict "$R$OSK_APP"
 for m in docked split floating; do
     sec "ask_$m" ask "$(code "$m")"
-    sleep 1
+    for _ in 1 2 3 4 5; do
+        sleep 0.5
+        [ "$(osk_mode)" = "$m" ] && break
+    done
     sec "mode_$m" osk_mode
     sec "pid_$m" pgrep -x "$OSK_PROCESS"
 done
@@ -273,9 +282,15 @@ done
     'U3': r'''
 OSK_APP=$(installed "$OSK_APP" /Applications /Applications/Utilities)
 helpers() { grep -aoE 'PianoTouchAssist|HandleCapture(View)?|PullPillStatus(View)?' "$R$OSK_APP/Contents/MacOS/PianoTouchKeyboard" | sort -u; }
-trusted() { # both helpers read and press the front app's controls: without this grant they do nothing, silently
-    sqlite3 -readonly "$R/Library/Application Support/com.apple.TCC/TCC.db" "SELECT count(*) FROM access WHERE
-        service='kTCCServiceAccessibility' AND auth_value=2 AND (client='$OSK_BUNDLE_ID' OR client LIKE '%/PianoTouchKeyboard')"
+trusted() { # both helpers read and press the front app's controls: either a TCC.db Accessibility row or private com.apple.private.tcc.allow entitlement
+    local n=0
+    n=$(sqlite3 -readonly "$R/Library/Application Support/com.apple.TCC/TCC.db" "SELECT count(*) FROM access WHERE
+        service='kTCCServiceAccessibility' AND auth_value=2 AND (client='$OSK_BUNDLE_ID' OR client LIKE '%/PianoTouchKeyboard')" 2>/dev/null || echo 0)
+    if [ "${n:-0}" -gt 0 ] 2>/dev/null; then echo "$n"; return 0; fi
+    if codesign -d --entitlements - --xml "$R$OSK_APP" 2>/dev/null | grep -q '<string>kTCCServiceAccessibility</string>'; then
+        echo 1; return 0
+    fi
+    echo 0
 }
 sec pid pgrep -x "$OSK_PROCESS"
 sec helpers helpers

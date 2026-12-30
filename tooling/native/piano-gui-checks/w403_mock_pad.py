@@ -78,12 +78,14 @@ ioreg) while [ "$1" != -c ]; do shift; done; cat "$MOCK/ioreg/$2" 2>/dev/null; e
 dmesg) cat "$MOCK/dmesg" ;;
 defaults) [ "$1" = read ] && cat "$MOCK/defaults/$2/$3" 2>/dev/null ;;
 notifyutil) # -s NAME CODE -p NAME
-    case $3 in 1) m=docked ;; 2) m=floating ;; 3) m=split ;; *) exit 0 ;; esac
+    case $3 in 0) m=docked ;; 1) m=split ;; 2) m=floating ;; *) exit 0 ;; esac
     fault osk-no-split && [ $m = split ] && exit 0
     fault osk-restarts && [ $m = floating ] && echo 90000999 > "$MOCK/proc/PianoTouchKeyboard"
     d=$MOCK/defaults/com.unixnu.inputmethod.touchkeyboard; mkdir -p "$d"; echo 0 > "$d/floating"; echo 0 > "$d/split"
     [ $m = docked ] || echo 1 > "$d/$m" ;;
-codesign) shift 2; [ -e "$1" ] && ! fault "unsigned-${1##*/}" ;;
+codesign)
+    if [ "$1" = -d ]; then exit 0; fi
+    shift 2; [ -e "$1" ] && ! fault "unsigned-${1##*/}" ;;
 security) cat "$MOCK/rights/$3" ;;
 sqlite3) cat "$MOCK/tcc" ;;
 caffeinate) trap 'kill "$s"; rm -f "$MOCK/held"; exit' TERM; "$MOCK/real-sleep" 8 & s=$!; : > "$MOCK/held"; wait "$s"; rm -f "$MOCK/held" ;;
