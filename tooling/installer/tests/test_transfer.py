@@ -821,6 +821,18 @@ class ChinaMirrorAndUsbOffline(unittest.TestCase):
         self.assertEqual(len(net_calls), 1)
         self.assertEqual((cache / name).read_bytes(), self.content)
 
+    def test_a_large_cached_member_with_its_checksum_file_is_recognised(self):
+        """The host's cache has a .sha256 beside each large member; without it read, a full cache still asked for Wi-Fi."""
+        member = dict(file='KernelCache.im4p', bytes=len(self.content), sha256=self.sha256)
+        (self.dir / 'KernelCache.im4p').write_bytes(self.content)
+        sidecar = self.dir / 'KernelCache.im4p.sha256'
+        with mock.patch.object(transfer, 'FAST_VERIFY_MAX', 0), \
+                mock.patch.object(transfer, '_iter_cache_folders', lambda **kwargs: [self.dir]):
+            for text, found in ((json.dumps(dict(sha256=self.sha256, bytes=len(self.content))), True),
+                                (json.dumps(dict(sha256='00' * 32)), False), ('not JSON', True)):
+                sidecar.write_text(text)
+                self.assertIs(transfer.has_cached_apple_member('26C1', member), found, text)
+
     def test_host_ram_shared_and_esp_caches_hit_and_fallback_cleanly_on_corruption(self):
         host_cache = self.dir / 'host_cache'
         partlabels = self.dir / 'partlabels'

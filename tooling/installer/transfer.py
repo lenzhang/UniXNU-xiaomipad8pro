@@ -8,6 +8,7 @@ Every one of them goes on where an earlier attempt or a lost connection stopped,
 gets its name. The HTTP proxy of the session (network.Network.use_proxy) and the system's certificates hold for all of them."""
 import errno
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
