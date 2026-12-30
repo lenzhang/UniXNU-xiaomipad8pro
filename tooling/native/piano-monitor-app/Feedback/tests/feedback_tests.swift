@@ -236,6 +236,19 @@ struct FeedbackTests {
     check(!dropped.summary.contains("owner"), "redact before clipping the note or nickname")
     check(dropped.meta.repro_duration_sec == 0, "a dropped recording is gone")
 
+    // ps must run before the reports are read, or it shows this app's own work. A report written while ps runs is therefore in the bundle.
+    nonisolated(unsafe) var early = sources
+    early.run = { tool, arguments, _, _ in
+      check(qos_class_self() == QOS_CLASS_BACKGROUND, "collecting runs at background priority")
+      if tool == "/bin/ps" {
+        try? makeIps(proc: "DuringPs", type: "EXC_CRASH", signal: "SIGABRT", image: "DuringPs", symbol: "abort")
+          .write(to: early.reports[0].appendingPathComponent("DuringPs-2026-12-31-0001.ips"), atomically: true, encoding: .utf8)
+      }
+      return tablet.run(tool, arguments)
+    }
+    let ordered = await collect(make(early))
+    check(ordered.meta.crash_headlines.contains { $0.contains("DuringPs") }, "ps before the reports: \(ordered.meta.crash_headlines)")
+
     // AGENTS.md: a stack tool can panic the tablet.
     for command in tablet.ran {
       check(["/bin/ps", "/usr/bin/vm_stat", "/usr/bin/log"].contains(command[0]), "ran \(command[0])")

@@ -139,7 +139,8 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
 
   private let sources: PianoDiagSources
   private let sanitizer: () -> PianoLogSanitizer
-  private let queue = DispatchQueue(label: "com.unixnu.piano-monitor.recorder", qos: .utility)
+  // Collecting takes a second of a core: background, so that the desktop goes first.
+  private let queue = DispatchQueue(label: "com.unixnu.piano-monitor.recorder", qos: .background)
   private var ready = false
   private var lastWrite = Date.distantPast
   private var lastRecoveries: Int?
@@ -255,6 +256,10 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
 
   private func build(category: PianoFeedbackCategory, note: String, contact: String, end: Date) -> PianoFeedbackBundle {
     prepare()
+    // First: after a second of reading reports, ps would show this app at 90 % of a core and not what the tablet was doing.
+    let processes = PianoDiagCore.formatProcessSnapshot(
+      psOutput: sources.run("/bin/ps", ["-axo", "pid,ppid,state,%cpu,%mem,rss,etime,comm"], 256 * 1024, 3),   // comm: never the arguments
+      vmStatOutput: sources.run("/usr/bin/vm_stat", [], 32 * 1024, 3))
     let clean = sanitizer()
     // `last` goes first when the whole is too large.
     var files: [(name: String, text: String)] = []
@@ -289,9 +294,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     let hang = PianoDiagCore.summarizeHangReports(hangs)
     if ips.totalReports > 0 { add("crash-summary.txt", ips.summaryText) }
     if hang.totalReports > 0 { add("hang-summary.txt", hang.summaryText) }
-    add("processes.txt", PianoDiagCore.formatProcessSnapshot(
-      psOutput: sources.run("/bin/ps", ["-axo", "pid,ppid,state,%cpu,%mem,rss,etime,comm"], 256 * 1024, 3),   // comm: never the arguments
-      vmStatOutput: sources.run("/usr/bin/vm_stat", [], 32 * 1024, 3)))
+    add("processes.txt", processes)
 
     var seconds = 0
     if let start = baseline {
