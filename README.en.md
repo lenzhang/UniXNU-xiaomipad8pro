@@ -3,9 +3,9 @@
 # UniXNU-piano
 
 **Native macOS 27.3.1 on Xiaomi Pad 8 Pro · Snapdragon 8 Elite (SM8750)**<br>
-[Project repository](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [Latest release](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.3.0) · [UniXNU](https://github.com/UniXNU/UniXNU) · [简体中文](README.md) · English
+[Project repository](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [Latest release](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.3.1) · [UniXNU](https://github.com/UniXNU/UniXNU) · [简体中文](README.md) · English
 
-[![v1.3.0](https://img.shields.io/badge/UniXNU--piano-v1.3.0-0071e3)](docs/release-notes/v1.3.0.en.md)
+[![v1.3.1](https://img.shields.io/badge/UniXNU--piano-v1.3.1-0071e3)](docs/release-notes/v1.3.1.en.md)
 ![macOS 27.3.1](https://img.shields.io/badge/macOS-27.3.1%20(26C91)-24292f)
 ![SM8750](https://img.shields.io/badge/Snapdragon-SM8750-b91c1c)
 [![GPL-2.0-or-later / BSD-2-Clause-Patent](https://img.shields.io/badge/license-GPL--2.0--or--later%20%2F%20BSD--2--Clause--Patent-16734c)](NOTICE.md)
@@ -29,10 +29,10 @@ XNU runs natively at EL1 on the Xiaomi Pad 8 Pro (`piano`, Snapdragon 8 Elite / 
 ---
 
 > [!IMPORTANT]
-> **v1.3.0 Official Release (2026-12-30 · macOS 27.3.1 / 26C91) Highlights:**
-> - **Handheld Touch UX Suite & Liquid Glass Control Center**: Opt-in Liquid Glass large-button PIN & 3×3 Pattern Lock Screen (`piano-unlock`, single-boot Login Keychain passthrough); pinch-to-float mini keyboard, downward key flicks and quick wake pill (`piano-osk`); teardrop text-selection handles, Liquid Glass `Cut | Copy | Paste | Select All` bar and 3-finger fullscreen pull (`TouchAssist`); 4-finger double-tap full-screen virtual trackpad (`PianoTouch`); rotation-aware physical volume keys; and a redesigned Liquid Glass `Piano Monitor` Control Center (`60/120/144 Hz`, one-tap Smoothness First, `hello / 你好` first-login gesture guide).
-> - **Zero Black-Screen Wake Freeze, 120 Hz Window/OSK Smoothness & 15 s Auto-Sleep**: Heap-allocated `256×8` `NativeAdrenoSurfaceFenceTable` + still-wallpaper rogue `Golden Gate.mov` 4K 240fps suppression (auto-reenabled when choosing an Aerial in Settings); `5000 ms` lit-screen GPU residency (`100 ms` dark) + pre-HID touch pre-wake + `128 ms` burst onset clock; `piano-sleepd` 15 s auto-deep-sleep, Wi-Fi batching/PS, and batched 4K60 video page mapping (`144 fps` measured on hardware).
-> - **`DirectMetal v1.3.0` Media/Creative App Support & Zero-Telemetry One-Click Problem Feedback**: Full compatibility with Apple Photos, Preview, Photo Booth, WPS Office and CapCut; explicit sanitized diagnostic feedback submission in `Piano Monitor` and on the installer error screen (zero background telemetry, no tracking code required, direct Mainland China reachability). See the [v1.3.0 release notes](docs/release-notes/v1.3.0.en.md).
+> **v1.3.1 (2026-12-30 · macOS 27.3.1 / 26C91) is a fix release. Every user should update:**
+> - **Fixed: very slow screen after hours of use, no input for a long time after a wake.** A few hours after boot memory is fragmented, and the kernel scanned all of it for the desktop's large GPU buffers. `v1.0.0` to `v1.3.0` all have this problem.
+> - **A still wallpaper by default on the desktop, the Lock Screen and the idle screen.** A moving wallpaper you chose stays and always decodes in hardware.
+> - **Smoother window dragging, clearer installer messages.** The lowest active GPU clock is 342 MHz, and the installer explains an unmerged HyperOS update. See the [v1.3.1 release notes](docs/release-notes/v1.3.1.en.md); the features of `v1.3.0` are in the [v1.3.0 release notes](docs/release-notes/v1.3.0.en.md).
 
 ## Install and upgrade
 
@@ -41,13 +41,13 @@ XNU runs natively at EL1 on the Xiaomi Pad 8 Pro (`piano`, Snapdragon 8 Elite / 
 
 ### 1. Download the all-in-one bundle for your computer
 
-Use an unlocked Xiaomi Pad 8 Pro (`piano`, SM8750) with a working stock HyperOS slot A. Download the `v1.3.0` bundle for your host OS:
+Use an unlocked Xiaomi Pad 8 Pro (`piano`, SM8750) with a working stock HyperOS slot A. Download the `v1.3.1` bundle for your host OS:
 
 | Host OS | Direct Download (includes pre-packaged `cache/`) | Size |
 | --- | --- | --- |
-| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.0-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.0/UniXNU-piano-1.3.0-windows.zip) | 157.8 MiB |
-| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.0-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.0/UniXNU-piano-1.3.0-macos.zip) | 157.8 MiB |
-| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.0-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.0/UniXNU-piano-1.3.0-linux.zip) | 157.8 MiB |
+| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.1-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.1/UniXNU-piano-1.3.1-windows.zip) | 157.8 MiB |
+| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.1-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.1/UniXNU-piano-1.3.1-macos.zip) | 157.8 MiB |
+| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.1-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.1/UniXNU-piano-1.3.1-linux.zip) | 157.8 MiB |
 
 Release bundles contain zero Apple payloads, vendor firmware blobs or unit-specific calibration data (small UEFI boot modules are fetched automatically via built-in mirrors and macOS is pulled directly from Apple's official CDN; you can also run `./install.sh --prefetch-apple` beforehand to cache Apple's OS payload onto a USB drive for a 100% offline install).
 
@@ -70,8 +70,8 @@ All **Update** flows preserve your macOS user accounts, apps and device identity
 
 | Scenario | How to run | Flow & effect on data |
 | --- | --- | --- |
-| **Daily 1-click wireless OTA (`v1.2.1+`, e.g. `v1.2.1 → v1.3.0`, recommended)** | Click **`Piano Monitor → 安装与更新`** in the menu bar (or `sudo piano-update stage-system --restart`) | **Single-flow offline continuation**: no Fastboot or PC needed—built-in `piano-esp-fat` self-checks the hidden `ESP` partition, pre-downloads and SHA-256-verifies packages, updates ESP's installer in place, reboots once to upgrade offline, and syncs the status-bar release automatically. 100% of user data is preserved (if a `v1.2.0 → v1.2.1` wireless upgrade still shows `1.2.0` in the status bar, run the 1-line sync command in the [v1.2.1 notes](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.1) once first). |
-| **Lossless USB upgrade `v1.0.0` / `v1.2.0` → `v1.3.0`** | Boot tablet to **Fastboot (Power + Volume Down)**, run the `v1.3.0` `.zip` launcher on your PC, and tap **Update to 1.3.0** on the tablet | Your PC imports all dependencies over USB so the upgrade finishes in **1 single pass** and permanently enables computer-free wireless OTA. Empty `<= 8 GB` `v1.0.0` `Shared` partitions merge back into OS storage by default; custom `> 8 GB` or user-populated `Shared` volumes stay untouched (toggleable on Confirm). |
+| **Daily 1-click wireless OTA (`v1.2.1+`, e.g. `v1.2.1 → v1.3.1`, recommended)** | Click **`Piano Monitor → 安装与更新`** in the menu bar (or `sudo piano-update stage-system --restart`) | **Single-flow offline continuation**: no Fastboot or PC needed—built-in `piano-esp-fat` self-checks the hidden `ESP` partition, pre-downloads and SHA-256-verifies packages, updates ESP's installer in place, reboots once to upgrade offline, and syncs the status-bar release automatically. 100% of user data is preserved (if a `v1.2.0 → v1.2.1` wireless upgrade still shows `1.2.0` in the status bar, run the 1-line sync command in the [v1.2.1 notes](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.1) once first). |
+| **Lossless USB upgrade `v1.0.0` / `v1.2.0` → `v1.3.1`** | Boot tablet to **Fastboot (Power + Volume Down)**, run the `v1.3.1` `.zip` launcher on your PC, and tap **Update to 1.3.1** on the tablet | Your PC imports all dependencies over USB so the upgrade finishes in **1 single pass** and permanently enables computer-free wireless OTA. Empty `<= 8 GB` `v1.0.0` `Shared` partitions merge back into OS storage by default; custom `> 8 GB` or user-populated `Shared` volumes stay untouched (toggleable on Confirm). |
 | **Reinstall macOS** | Boot the [maintenance installer](docs/maintenance-release.md) and choose **Reinstall macOS** | Erases macOS accounts and files for a fresh macOS volume while leaving Android, Ubuntu and existing partitions intact. |
 | **Boot or restore stock Android** | Pick **HyperOS** in the 3-second boot menu, or choose **Restore Android** in the maintenance installer | Booting HyperOS from the menu touches no data; **Restore Android** removes macOS, restores the stock single-OS partition table and **erases all user data**. |
 
@@ -89,7 +89,7 @@ After checking the running driver ABI and file hashes, `piano-update` swaps only
 
 ✅ Verified on hardware · 🟡 Partial or optimization in progress · ❌ Unsupported
 
-See the [v1.3.0 release notes](docs/release-notes/v1.3.0.en.md), [changelog](CHANGELOG.en.md) and [test history](docs/STATUS.md) for per-build scope and measurements.
+See the [v1.3.1 release notes](docs/release-notes/v1.3.1.en.md), [changelog](CHANGELOG.en.md) and [test history](docs/STATUS.md) for per-build scope and measurements.
 
 ### System and storage
 
