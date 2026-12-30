@@ -103,6 +103,9 @@ struct GadgetStats {
   // The NTB IN watchdog (netPump): transfers to the host it ended because the host completed none for kNetInStuckUs on a live link,
   // and CDC-NCM carrier pulses queued after consecutive timeouts to wake a host bulk IN poller that stopped submitting IN tokens.
   uint32_t netInTimeouts, netInLinkPulses;
+  // The watchdog's last step (netInReconnect): soft disconnects and connects because the pulses brought no completed NTB IN, and those
+  // after which the host completed one.
+  uint32_t netInReconnects, netInRecovered;
 };
 
 template <class Hal>
@@ -219,7 +222,7 @@ public:
     for (NetRing &ring : netRing) ring = {};
     netAlt = netAltNew = 0;
     netNotifyPending = 0;
-    netInTimeoutStreak = 0;
+    netInTimeoutStreak = netInUnread = 0;
     pendNetAlt = false;
     phase = kIdle;
     setupPending = false;
@@ -291,6 +294,7 @@ public:
   // Keep one bulk OUT and one bulk IN transfer queued per port while configured.
   void pump()
   {
+    netReconnectAsk = false;
     if (!configured() || wedged_) return;
     if (busSuspended()) {
       netPaused = true;
@@ -383,6 +387,9 @@ public:
       snapshot("no request for 10 s and not configured: soft disconnect, connect again");
       reconnect();
     }
+    // The NTB IN watchdog asked in this pass (netPump). Only on a session a host drives (configured, the link ON) with EP0 between
+    // control transfers, so never inside a SET_CONFIGURATION or SET_INTERFACE; the next timeout asks again otherwise.
+    if (netReconnectAsk && reconnectOk && phase == kSetup && ep[0].busy && sessionLive() && beforeReconnect()) netInReconnect();
   }
 
   // A host on the bus: a bus reset or a connection since the last disconnect.
@@ -425,11 +432,16 @@ public:
   void portDetached()
   {
     reconnects = 0;
+    netInReconnectTries = 0;
     lastSetupUs = h->nowUs();
   }
 
   // RUN_STOP off, the endpoints and the event buffer set up again, RUN_STOP on (the counters are kept). False: it did not go through
-  // (the USB thread takes the soft-reset recovery path).
+  // (the USB thread takes the soft-reset recovery path). Linux drivers/usb/dwc3/gadget.c, dwc3_gadget_soft_disconnect: the active
+  // transfers ended, dwc3_gadget_run_stop(0) (RUN_STOP cleared, DSTS.DEVCTRLHLT awaited while the events are taken); then
+  // dwc3_gadget_soft_connect: DCTL.CSFTRST (DWC_usb31 programming guide 4.1.9), the event buffer, EP0, RUN_STOP set. Linux waits for the
+  // halt up to 2000 polls of 1 ms; here a halt not seen in 100 ms goes to recover(), whose soft reset does not need it, because a
+  // system sleep waits 500 ms for this thread.
   bool reconnect()
   {
     if (!quiesce()) return false;
@@ -485,6 +497,29 @@ public:
   // suspended link: the host polls only on a live one.
   static constexpr uint64_t kNetInStuckUs = 2000000;
   static constexpr uint32_t kNetLinkPulseMaxStreak = 32;   // streak 2, 4, 8, 16, 32, then at most once every 32 timeouts (64 s)
+  // The host that answers neither the fresh NTBs nor the pulses (pad2, 2026-12-30: 256 timeouts in 57 minutes, frames from the Mac
+  // still arriving, over only at a reboot): reconnect(), so it enumerates the device again, the console and the user pipe with it.
+  // At the ladder's step after the pulses of streak 2 and 4 (that day timeout 8 came 30 s after the first), then after twice as many
+  // timeouts each time (8, 16, 32). They count since the last completed NTB IN or enumeration: a host that answers a pulse with
+  // SET_INTERFACE 0, 1 and still does not read starts the pulses over, not this. At most kNetReconnectMax without one completed NTB IN
+  // between them, Linux's bound for controller recoveries in a row (DWC3_ERR_RECOVERY_MAX, drivers/usb/dwc3/core.h): a host may
+  // select alternate 1 and never read (Linux cdc_ncm with its interface down). A completed NTB IN or a USB-C detach gives the
+  // attempts back; after the last one the restarts and the pulses go on.
+  static constexpr uint32_t kNetReconnectStreak = 8;   // the pulse ladder's third step
+  static constexpr unsigned kNetReconnectMax = 3;
+  bool netInReconnectDue() const
+  {
+    return netInReconnectTries < kNetReconnectMax && netInUnread >= kNetReconnectStreak << netInReconnectTries;
+  }
+  void netInReconnect()
+  {
+    netReconnectAsk = false;
+    ++netInReconnectTries;
+    ++stats.netInReconnects;
+    h->note("net: %u NTB IN timeouts in a row, the link pulses did not help: soft disconnect, connect again (attempt %u of %u, %u so far, "
+            "%u recovered)", netInUnread, netInReconnectTries, kNetReconnectMax, stats.netInReconnects, stats.netInRecovered);
+    reconnect();   // one that does not go through is a wedge: the USB thread recovers the controller
+  }
 
   // A system sleep (UsbSleep.h): RUN_STOP off (the host sees a detach), the endpoints and the address
   // forgotten, the counters kept. sleepConnect() after the wake: what the halt produced drained, the device side set up again,
@@ -658,7 +693,10 @@ private:
   uint16_t netSeq;             // wSequence of the next NTB to the host
   uint64_t netInArmedUs = 0;   // the NTB IN watchdog: when the transfer in flight was armed (or when its watch started over)
   uint32_t netInTimeoutStreak = 0;   // consecutive NTB IN timeouts with no bulk IN completion since the last reset/alt/completion
+  uint32_t netInUnread = 0;          // NTB IN timeouts since the last completed one or enumeration: SET_INTERFACE does not clear it
   bool netPaused = false;      //   the link was suspended since the last netPump: the watch starts over
+  unsigned netInReconnectTries = 0;   // netInReconnect() since the last completed NTB IN (or USB-C detach); kept across a new enumeration
+  bool netReconnectAsk = false;       // this pass's timeout reached netInReconnectDue(): for tick(), which knows whether it may
   enum : uint8_t { kNotifyDisconnect = 1, kNotifySpeed = 2, kNotifyConnect = 4 };
 
   void wakePhy()
@@ -1487,7 +1525,7 @@ private:
     netAlt = netAltNew = 0;
     netStats.alt = 0;
     netNotifyPending = 0;
-    netInTimeoutStreak = 0;
+    netInTimeoutStreak = netInUnread = 0;
     netSeq = 0;
     netStats.ntbInSize = ncm::kNtbMax;
     netStats.filter = 0;
@@ -1601,7 +1639,12 @@ private:
     --ring.count;
     if (phys == kNetInPhys) {
       netInArmedUs = h->nowUs();   // progress on the oldest outstanding NTB
-      netInTimeoutStreak = 0;
+      netInTimeoutStreak = netInUnread = 0;
+      if (netInReconnectTries) {
+        ++stats.netInRecovered;
+        h->note("net: the host reads NTB IN again after the reconnect (attempt %u)", netInReconnectTries);
+        netInReconnectTries = 0;
+      }
     } else {
       const uint32_t residual = trbResidual(t[2]);
       const uint32_t got = residual <= posted.length ? posted.length - residual : 0;
@@ -1628,10 +1671,12 @@ private:
       const uint64_t stuckUs = now - netInArmedUs;
       ++stats.netInTimeouts;
       ++netInTimeoutStreak;
+      ++netInUnread;
       endNetRing(kNetInPhys);
       if (wedged_) return;
+      netReconnectAsk = netInReconnectDue();
       bool pulsed = false;
-      if (netInTimeoutStreak >= 2 &&
+      if (!netReconnectAsk && netInTimeoutStreak >= 2 &&
           ((netInTimeoutStreak & (netInTimeoutStreak - 1)) == 0 || !(netInTimeoutStreak % kNetLinkPulseMaxStreak)) &&
           !netNotifyPending && !ep[kNetNotifyPhys].busy && ep[kNetNotifyPhys].configured) {
         netNotifyPending = kNotifyDisconnect | kNotifySpeed | kNotifyConnect;
