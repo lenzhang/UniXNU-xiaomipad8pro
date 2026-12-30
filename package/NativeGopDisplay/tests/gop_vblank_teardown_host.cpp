@@ -113,7 +113,7 @@ static void testStress()
     }
     churnDone = true;
   });
-  CHECK(waitFor(churnDone, true, 60000));
+  CHECK(waitForCycles(churnDone, cycles));
   stop = true;
   handler.join();
   workLoop.join();

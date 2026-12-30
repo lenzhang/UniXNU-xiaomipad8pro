@@ -12,6 +12,7 @@
 //     models the spin, the "interrupts" on the host are the dispatching threads.
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
@@ -76,6 +77,27 @@ struct Client {
   volatile uint32_t bits = 0;
 };
 constexpr unsigned kClients = 2;   // the panel's INTF1 and the DP head's INTF0 can be armed at once
+
+// A stress run ends when its owner thread says so, however long a loaded host takes for that. Only a run without one new cycle
+// for `stallMs` is stuck: the time of the whole run says how busy the host is, not whether the gate works. The poll sleeps,
+// because a thread that spins here takes a CPU from the threads under test.
+inline bool waitForCycles(const std::atomic<bool> &done, const std::atomic<unsigned> &cycles, unsigned stallMs = 60000)
+{
+  unsigned seen = cycles;
+  auto progress = std::chrono::steady_clock::now();
+  while (!done) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto now = std::chrono::steady_clock::now();
+    if (const unsigned n = cycles; n != seen) {
+      seen = n;
+      progress = now;
+    } else if (now - progress > std::chrono::milliseconds(stallMs)) {
+      std::printf("stalled: no new cycle for %u ms after %u cycles\n", stallMs, n);
+      return false;
+    }
+  }
+  return true;
+}
 
 // The gate: the F3 IOSimpleLock with the local interrupts off (a short section, never slept in).
 struct Gate {

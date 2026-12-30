@@ -154,7 +154,10 @@ static void testStress()
       FakeSource *source = new FakeSource();
       source->addEventSource();
       if (armEntry(table, source, kPianoDpuVsyncIntf1, &gate)) {
-        for (unsigned n = 0; n < 50; ++n) std::this_thread::yield();
+        // Every other client stays armed until a handler has triggered it; the rest are disarmed at once. The wait is for
+        // the dispatch itself: a fixed number of yields costs a scheduler quantum each on a busy host (CI run 52726637780
+        // had 4000 cycles of 50 yields and did not finish in 60 s).
+        while ((cycle & 1) && !source->fired && !stop) std::this_thread::sleep_for(std::chrono::microseconds(20));
         disarmEntry(table, source, &gate);
       } else {
         stop = true;   // the table is wedged: something is wrong
@@ -178,7 +181,7 @@ static void testStress()
     }
   };
   std::thread handlers[3] = {std::thread(dispatch), std::thread(dispatch), std::thread(dispatch)};
-  CHECK(waitFor(churnDone, true, 60000));
+  CHECK(waitForCycles(churnDone, cycles));
   stop = true;
   for (auto &t : handlers) t.join();
   owner.join();
