@@ -973,6 +973,46 @@ struct Host {
 };
 
 // ============================================================================================ the copy engine's registers
+static void testDoorbells()
+{
+  Device bar;
+  ChipWriteWindow window;
+  const MhiIo io{&bar, Device::read, Device::write};
+  window.write(io, kDpReo2Sw1R2 + 4, 32);
+  window.write(io, kDpWbm2Sw0R2 + 4, 48);
+  window.write(io, kDpTcl1R2, 16);
+  CHECK(bar.reads == 1 && bar.writes == 4);
+  window.write(io, kUnitCe0Dst + kCeStatusR2Tp, 24);
+  window.write(io, kUnitCe0Dst + kCeR2Hp, 16);
+  CHECK(bar.reads == 2 && bar.writes == 7);
+  window.write(io, kChipSocGlobalReset, 1);
+  window.write(io, kUnitCe0Dst + kCeR2Hp, 16);
+  CHECK(bar.reads == 3 && bar.writes == 10);
+  CHECK(bar.regs[kChipWindowStart + ((kUnitCe0Dst + kCeR2Hp) & kChipWindowRange)] == 16);
+
+  Host h;
+  CHECK(h.start());
+  const auto reads = h.device.reads, writes = h.device.writes;
+  auto poll = [&] {
+    const unsigned seen = cePoll(h.ce, h.device.io(), [&](uint32_t kind, auto...) {
+      if (kind != kCeReceived) return;
+      const int b = ceClaim(h.ce);
+      CHECK(b >= 0 && ceSend(h.ce, h.device.io(), kCePipeMsgOut, unsigned(b), 16, 0));
+      CHECK(h.device.writes == writes);   // no per-message TX
+    });
+    for (unsigned i = 0; i < kCeHostPipeCount; ++i) cePostRx(h.ce, h.device.io(), i);
+    return seen;
+  };
+  CHECK(!poll() && !cePending(h.ce) && h.device.reads == reads && h.device.writes == writes);
+  for (unsigned i = 0; i < 5; ++i) h.device.toHost.push_back({2, {1, 2, 3}});
+  h.device.run();
+  CHECK(cePending(h.ce) && poll() == 5);
+  CHECK(h.device.reads == reads && h.device.writes == writes + 3);   // status, replies, replenishment
+  h.device.run();
+  CHECK(h.device.fromHost.size() == 5 && poll() == 5 && !poll());
+  CHECK(h.device.reads == reads && h.device.writes == writes + 3 && !cePending(h.ce));
+}
+
 static void testRings()
 {
   Host h;
@@ -2971,6 +3011,7 @@ int main()
   testCodec();
   testTransport();
   testRings();
+  testDoorbells();
   testLadder();
   testRadioSetup();
   testRegulatoryChannelList();

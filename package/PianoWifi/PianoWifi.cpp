@@ -1809,6 +1809,7 @@ bool fenceDmaWindow();
 IOMemoryMap *gBarMap;
 uintptr_t gBarVa;
 uint32_t gBarBytes;
+ChipWriteWindow gChipWindow;
 
 bool mapBar(uint64_t pa, uint32_t bytes)
 {
@@ -1842,6 +1843,8 @@ void barWr(void *, uint32_t off, uint32_t value)
     return;
   }
   if (gCompletion.expired) return;
+  // Direct BAR writes include selector changes from chipRead and all resets.
+  if (off < kChipWindowStart) gChipWindow.selected = 0;
   wr32(gBarVa + off, value);
   dsb();
 }
@@ -1858,18 +1861,8 @@ uint32_t chipRead(uint32_t address, bool guardWindow = false)
   if (guardWindow && window == 0xffffffffu) return window;
   return barRd(nullptr, kChipWindowStart + (address & kChipWindowRange));
 }
-void chipWrite(uint32_t address, uint32_t value)
-{
-  if (address < kChipWindowStart) {
-    barWr(nullptr, address, value);
-    return;
-  }
-  barWr(nullptr, kChipWindowReg, kChipWindowEnable | ((address >> kChipWindowShift) & kChipWindowMask));
-  (void)barRd(nullptr, kChipWindowReg);
-  barWr(nullptr, kChipWindowStart + (address & kChipWindowRange), value);
-}
 uint32_t chipIoRead(void *, uint32_t address) { return chipRead(address); }
-void chipIoWrite(void *, uint32_t address, uint32_t value) { chipWrite(address, value); }
+void chipIoWrite(void *, uint32_t address, uint32_t value) { gChipWindow.write(gMhiIo, address, value); }
 const ChipIo gChipIo = {nullptr, chipIoRead, chipIoWrite};
 
 // ---- level 4's diagnostics (P16, 2026-11-12: the boot loader never took the image, BHI status ffffffff, error ef0e0003) ----
@@ -1917,8 +1910,7 @@ void noteSnap(const char *when, uint64_t ms, const MhiSnap &s)
 }
 
 // The chip's power-on reset before BHI (WifiPbl.h chipPowerOnReset: ath12k's whole power-up recipe), then the MHI host's clear of
-// the receive vector block. chipRead/chipWrite write the window register before every access, so the window the global reset
-// clears needs nothing restored here.
+// the receive vector block. The direct reset writes invalidate the cached window selector.
 void chipPowerOn(MhiBoot &b)
 {
   ChipReset r;
@@ -3848,6 +3840,7 @@ void linkTeardown()
 
 int radioLinkTurn(uint64_t now)
 {
+  gChipWindow.selected = 0;   // begin each service turn with a fresh selection
   if (gLink.options.htt && gRxPool.postedCount < kRxRefillEntries - 1 && !radioStopping())
     rxExtendPacketRing(*gLink.options.htt, true);
   return linkRun(gLink, now);
