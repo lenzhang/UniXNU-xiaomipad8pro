@@ -68,9 +68,9 @@ def _open_candidate(url, idx, timeout, headers=None, follow_redirects=True):
     return opener.open(req, timeout=timeout) if opener else urllib.request.urlopen(req, timeout=timeout)
 
 
-def _fetch_text_with_mirrors(url, limit=256 << 10, headers=None):
+def _fetch_text_with_mirrors(url, limit=256 << 10, headers=None, mirrors=True):
     has_proxy = transfer._has_proxy()
-    candidates = transfer.mirror_urls(url, allow_mirrors=True)
+    candidates = transfer.mirror_urls(url, allow_mirrors=mirrors)
     last_err = None
     for idx, candidate in enumerate(candidates):
         timeout = (RELEASE_TIMEOUT if has_proxy else DIRECT_API_TIMEOUT) if idx == 0 else MIRROR_PROBE_TIMEOUT
@@ -84,10 +84,36 @@ def _fetch_text_with_mirrors(url, limit=256 << 10, headers=None):
     return None
 
 
+def _from_github(url, limit=256 << 10, headers=None):
+    """The text at URL from GitHub itself and no mirror, or None."""
+    try:
+        return _fetch_text_with_mirrors(url, limit, headers, mirrors=False)
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        print(f'GitHub gave no {str(url).rsplit("/", 1)[-1]}: {type(error).__name__}', flush=True)
+        return None
+
+
+def github_sums(url):
+    """{file: SHA-256} of the release that the file at URL belongs to, from GitHub itself: the release's list or, where the server of the
+    files cannot be reached, the digests GitHub's API has of them. {} when neither answers."""
+    release = re.match(r'https://github[.]com/([^/]+/[^/]+)/releases/download/([^/]+)/', str(url))
+    if not release:
+        return {}
+    if sums := transfer.parse_sha256sums(_from_github(release[0] + 'PREBUILT-SHA256SUMS') or ''):
+        return sums
+    try:
+        assets = json.loads(_from_github(f'https://api.github.com/repos/{release[1]}/releases/tags/{release[2]}', 4 << 20) or '{}')['assets']
+        return {asset['name']: asset['digest'].removeprefix('sha256:') for asset in assets if str(asset.get('digest')).startswith('sha256:')}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
 def release_sums(url):
-    """{file: SHA-256} of the release that the file at URL belongs to, as its page lists them now; {} where that cannot be read."""
+    """github_sums(); where GitHub does not answer the list a mirror has, which an update takes too; {} without any."""
     if not re.match(r'https?://', str(url)):
         return {}
+    if sums := github_sums(url):
+        return sums
     try:
         return transfer.parse_sha256sums(_fetch_text_with_mirrors(str(url).rsplit('/', 1)[0] + '/PREBUILT-SHA256SUMS') or '')
     except (OSError, ValueError, http.client.HTTPException) as error:
@@ -96,11 +122,13 @@ def release_sums(url):
 
 
 def released_initramfs(url):
-    """SHA-256 of the initramfs in the installer.img at URL, from the command line in its first page; None where that cannot be read."""
+    """SHA-256 of the initramfs in the installer.img at URL, from the command line in its first page, GitHub's before a mirror's; None where
+    that cannot be read."""
     if not re.match(r'https?://', str(url)):
         return None
+    first = dict(limit=4096, headers={'Range': 'bytes=0-4095'})
     try:
-        page = _fetch_text_with_mirrors(url, 4096, {'Range': 'bytes=0-4095'}) or ''
+        page = _from_github(url, **first) or _fetch_text_with_mirrors(url, **first) or ''
     except (OSError, ValueError, http.client.HTTPException) as error:
         print(f'The release\'s installer.img could not be read: {type(error).__name__}', flush=True)
         return None

@@ -30,6 +30,11 @@ INSTALLER = 'maint-linux'   # firmware/bootmenu/piano_tools_logic.c piano_tools_
 ENTRY = dict(path='Image', initrd='initramfs.img', dtb='piano.dtb')
 
 
+def whole(condition, what):
+    need(condition, f'下载到的 installer.img 不完整、已损坏或不是发布的文件（{what}）：请更换网络或代理后重试 / The downloaded installer.img is damaged '
+         f'or not the released one ({what}): change the network or the proxy and try again', 'environment-damaged', part=what)
+
+
 def env_directory(version, cmdline):
     """The ESP directory of the installer environment of VERSION whose kernel command line is CMDLINE. The initramfs digest there
     covers the kernel and device tree too, so another build of the same version gets a directory of its own."""
@@ -132,14 +137,18 @@ class Environment:
             return None
         return directory
 
+    @staticmethod
+    def adopt_released(part, url):
+        """Another build than the running one is only the release's when GitHub, where it answers, has this hash of it: a mirror could hand
+        over any. Where GitHub cannot be reached the image goes by its own record, as an update goes by what a mirror says."""
+        listed = network.github_sums(url).get('installer.img')
+        note('environment-released', github='listed' if listed else 'unreachable')
+        whole(not listed or digest(part) == listed, 'SHA-256')
+
     def adopt_build(self, folder, version):
         """Take the environment in FOLDER, another build of VERSION than the running one, for the ESP. Two builds can carry one version: the
         one that runs, and the one its release has now. It is whole when it is what it records of itself: its command line names its
         initramfs, which names the kernel, the device tree and the version. The archives of the assembly go by its list."""
-        def whole(condition, what):
-            need(condition, f'下载到的 installer.img 不完整或已损坏（{what}）：请更换网络或代理后重试 / The downloaded installer.img is damaged or '
-                 f'not this version ({what}): change the network or the proxy and try again', 'environment-damaged', part=what)
-
         line = (folder / 'cmdline').read_text()
         words = dict(w.split('=', 1) for w in line.split() if '=' in w)
         whole(digest(folder / 'initramfs.img') == words.get('piano.initrd_sha256'), 'initramfs.img')
@@ -178,6 +187,7 @@ class Environment:
                     err.fatal_download = True
                 if sha256 or 'differs from the running environment' not in str(err):
                     raise
+                self.adopt_released(part, url)
                 self.channel.run(unpack + ' --any')
                 self.adopt_build(staged, version)
         check.verified = True

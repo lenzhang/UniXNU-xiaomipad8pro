@@ -268,7 +268,7 @@ class OnTheEsp(unittest.TestCase):
         damaged[damaged.index(b'dtb dtb')] ^= 1
         self.server.files['/old/installer.img'] = bytes(damaged)
         fresh = self.tablet(directory=None)
-        with self.assertRaisesRegex(ValueError, r'damaged or not this version \(piano.dtb\)'):
+        with self.assertRaisesRegex(ValueError, r'damaged or not the released one \(piano.dtb\)'):
             self.open(fresh).fetch_env(None)
         self.assertNotIn(OLD.directory + '/Image', self.held(fresh))
 
@@ -303,10 +303,43 @@ class OnTheEsp(unittest.TestCase):
             with self.subTest(what=what):
                 self.server.files['/old/installer.img'] = Release(OLD.version, b'published', record).image
                 folder = self.tablet(directory=None)
-                with self.assertRaisesRegex(Refusal, 'damaged or not this version') as stopped:
+                with self.assertRaisesRegex(Refusal, 'damaged or not the released one') as stopped:
                     self.open(folder).fetch_env(None)
                 self.assertEqual((stopped.exception.check, stopped.exception.seen), ('environment-damaged', dict(part=what)))
                 self.assertFalse([name for name in self.held(folder) if name.endswith('/Image')])
+
+    def test_a_mirrors_image_is_checked_against_githubs_hash(self):
+        """A mirror could hand over any installer that is whole by its own record."""
+        published = Release(OLD.version, b'published')
+        self.server.files['/old/installer.img'] = published.image
+        for listed, taken in (({'installer.img': sha(published.image)}, True), ({'installer.img': sha(OLD.image)}, False), ({}, True)):
+            with self.subTest(listed=listed), mock.patch.object(network, 'github_sums', lambda url: listed):
+                folder = self.tablet(directory=None)
+                tablet = self.open(folder)
+                if taken:
+                    tablet.fetch_env(None)
+                    self.assertEqual(tablet.environment, (published.directory, published.line))
+                else:
+                    with self.assertRaisesRegex(Refusal, r'not the released one \(SHA-256\)'):
+                        tablet.fetch_env(None)
+                    self.assertFalse([name for name in self.held(folder) if name.endswith('/Image')])
+
+    def test_the_hashes_of_a_release_come_from_github_before_any_mirror(self):
+        base = 'https://github.com/owner/repo/releases/download/v1/'
+        listing, api = base + 'PREBUILT-SHA256SUMS', 'https://api.github.com/repos/owner/repo/releases/tags/v1'
+        mirror = transfer.GITHUB_MIRRORS[0] + '/' + listing
+        of = lambda digit: (digit * 64 + '  installer.img\n').encode()   # noqa: E731
+        digests = json.dumps(dict(assets=[dict(name='installer.img', digest='sha256:' + '2' * 64), dict(name='old', digest=None)])).encode()
+        for answers, github, any_ in (({listing: of('1'), api: digests, mirror: of('3')}, '1', '1'), ({api: digests, mirror: of('3')}, '2', '2'),
+                                      ({api: b'{"message": "rate limit"}', mirror: of('3')}, None, '3'), ({}, None, None)):
+            def opened(url, idx, timeout, headers=None, follow_redirects=True):
+                if url not in answers:
+                    raise OSError('unreachable')
+                return io.BytesIO(answers[url])
+            with self.subTest(answers=sorted(answers)), mock.patch.object(network, '_open_candidate', opened), \
+                    mock.patch.dict(transfer._STICKY_MIRRORS, {('https://github.com/', transfer._proxy_signature()): transfer.GITHUB_MIRRORS[0]}):
+                want = lambda digit: {'installer.img': digit * 64} if digit else {}   # noqa: E731
+                self.assertEqual((network.github_sums(base + 'installer.img'), network.release_sums(base)), (want(github), want(any_)))
 
     def test_the_published_build_is_known_from_its_first_page(self):
         self.assertEqual(network.released_initramfs(self.base + '/old/installer.img'), sha(OLD.files['initramfs.img']))
