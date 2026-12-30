@@ -423,10 +423,10 @@ bool send(Client *c, const Writer &w, const uint8_t *b) {
   else failure(nullptr,20,kDecodeError);
   return ok;
 }
-bool status(Client *c, const Header &h, int error) {
+bool status(Client *c, const Header &h, int error, bool logError=true) {
   uint8_t b[128]; Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),error);
   if(h.type==cc("dfrm")||h.type==cc("dtil"))w.u32(cc(",inf"),0);
-  if (error || frameLogging())
+  if ((error && logError) || frameLogging())
     IOLog("PianoVideoVT V5a: reply %c%c%c%c request %llu status %d\n",int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255),h.request,error);
   return send(c,w,b);
 }
@@ -2457,13 +2457,13 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     const bool haveCodec=paramS32(m,n,cc(",cod"),codec);
     const uint32_t fourcc=contract::decoderCodec(uint32_t(codec));
     if(aerialsClient(c)&&!__atomic_load_n(&piano_video_aerials,__ATOMIC_ACQUIRE)){
-      c->recordDecline();gVt.lastRefusedPid=c->pid;
+      c->recordDecline();   // Leave the busy refusal's pid with its idle and pending figures.
       // The extension asks again for as long as it runs: one line at 1, 2, 4, 8, ...
       const uint64_t count=__atomic_add_fetch(&gVt.aerialsRefused,1,__ATOMIC_RELAXED);
       if(!(count&(count-1)))
         IOLog("PianoVideoVT state: aerials +dec pid %d refused: a still wallpaper is chosen (machdep.piano_video_aerials 0), %llu so far, status %d\n",
           c->pid,(unsigned long long)count,kUnsupported);
-      const bool sent=status(c,h,kUnsupported);
+      const bool sent=status(c,h,kUnsupported,false);
       IOLockUnlock(c->lock);return sent?0:kDecodeError;
     }
     // A withdrawal belongs to its decoder. Recheck the current offer and slots

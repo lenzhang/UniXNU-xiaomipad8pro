@@ -2588,16 +2588,24 @@ static void aerialsStillChosenCase(){
   std::vector<std::string> log;ioLogCapture=&log;
   piano_video_aerials=0;
   const auto created=gVt.created,started=gVt.started,busy=gVt.refusedBusy,refused=gVt.aerialsRefused;
+  const int busyPid=gVt.lastRefusedPid;
   for(unsigned i=0;i<151;++i){
     assert(!h.createDecoder(cc("hvc1"))&&replyStatus(h)==kUnsupported&&!h.client->live[0]);
     h.drain();
   }
   assert(gVt.aerialsRefused==refused+151&&gVt.created==created&&gVt.started==started&&gVt.refusedBusy==busy);
   assert(!native.opens&&!native.prepares&&!nativeLive());
-  unsigned lines=0;for(const auto &line:log)lines+=line.find("a still wallpaper is chosen")!=std::string::npos;
+  unsigned lines=0;
+  for(const auto &line:log){
+    lines+=line.find("a still wallpaper is chosen")!=std::string::npos;
+    assert(line.find("V5a: reply +dec")==std::string::npos);
+  }
   assert(lines==8);   // 1, 2, 4 ... 128
   char text[4096];piano_video_vt_report(text,sizeof text);
   assert(std::strstr(text," aerials 0 aerials-refused 151"));
+  h.dropMessageType=cc("+dec");
+  assert(h.createDecoder(cc("avc1"))==kDecodeError&&!h.session()&&!native.opens&&gVt.lastRefusedPid==busyPid);
+  h.dropMessageType=0;   // the same client must still be able to create a decoder after the failed reply
   {
     Harness player(false);std::strcpy(player.client->name,"QuickTime");
     assert(!player.createDecoder(cc("hvc1"))&&replyStatus(player)==0&&player.client->live[0]);
