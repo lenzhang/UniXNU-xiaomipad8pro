@@ -493,6 +493,7 @@ class Case(unittest.TestCase):
                 fixture = self.fixture()
                 for name in ('plutil', 'codesign'):
                     executable(fixture.tools / name, '#!/bin/sh\n')
+                executable(fixture.tools / 'lipo', '#!/bin/sh\necho arm64e\n')   # the bundle's slice, read after its signature
                 body = self.lines(script, first, end)
                 if script.endswith('micns.sh'):        # the compiler's line and the one that runs its product
                     rows = (REPO / script).read_text().splitlines(True)
