@@ -10,6 +10,7 @@ struct ChargeLog {
   pianolog::Changes<7> fast, safety, reobserve, ps;
   pianolog::Changes<8> link, health;
   pianolog::Changes<17> contract;
+  pianolog::Changes<9> source;
   pianolog::Changes<2> pdo[7];
   pianolog::Changes<3> current;
   pianolog::Changes<1> boardValid;
@@ -44,6 +45,17 @@ struct ChargeLog {
          c.last_error == PIANO_CONTRACT_NO_PDOS ? "fresh PD status/no source PDOs" : "fresh PD status/invalid RDO",
          c.stage, c.in_flight, c.quarantined, c.cci, c.command, c.control_readback, (c.rdo >> 28) & 15u,
          (x.valid & PIANO_CHG_IN_PD_UNMAPPED) ? 1u : 0u, pdoCount);
+    // W-432: where a PD source's list is missing. pd = 0x2100d (2: SNK_Ready); list = 0x21011 as read (count, unusable slots << 8; -1 not
+    // read) and what this decision used; offers taken/rejected/withdrawn; ask = pdo_ask, unadvertised GET_PDOS sent and without a list;
+    // status = UCSI's word (operation mode 18:16, direction 20, partner 31:29); volt = the voltage request wanted, and the one taken.
+    const int pdState = piano_mca_has(&mca, McaPdState) ? mca.value[McaPdState] : -1;
+    const int list = piano_mca_has(&mca, McaPdos) ? mca.value[McaPdos] : -1;
+    const bool sourceChange = source.changed(pdState, list, x.pdos, c.pdo_ask, c.pdo_asks != 0, c.pdo_empty != 0, c.pdo_origin, p.cls,
+                                             s.volt_want_value);
+    line(verbose || sourceChange, "buck-source: pd=%d list=%d used=%u offers=%u/%u/%u ask=%u/%u/%u origin=%u features=%#x status=%#x class=%u why=%u "
+         "rp=%u volt=%#x:%u/%#x:%u hv_ms=%llu", pdState, list, x.pdos, c.offers, c.offer_rejects, c.offer_withdrawals, c.pdo_ask, c.pdo_asks,
+         c.pdo_empty, c.pdo_origin, c.features, c.status_flags, p.cls, p.icl_why, x.rp_ma, s.volt_want_prop, s.volt_want_value,
+         s.volt_set_prop, s.volt_set_value, s.hv_asked_ms);
     for (unsigned i = 0; i < 7; ++i) {
       if (i >= c.pdos) { pdo[i].seen = false; continue; }
       const bool changed = pdo[i].changed(c.generation, c.source_pdo[i]);

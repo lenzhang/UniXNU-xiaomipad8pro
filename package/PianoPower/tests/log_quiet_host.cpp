@@ -71,6 +71,7 @@ int main() {
     "buck-fast: seq=0 path=none hv=0 pps=0 qc=0 budget=0 icl=0 fcc=0 in=0 mW battery=0 mW fv=4400 fv_why=NONE hot=0 hold=0 fallback=0 [PianoFastChargeV1]",
     "buck: seq=0 gen=0 link=0 raw=-1 effective=0 valid=0 connector=0 sink=0 pd=0",
     "buck-contract: gen=0 seq=0 rdo=0 protocol=0 mv=0 ma=0 error=0 status unknown/stale stage=0 inflight=0 quarantine=0 cci=0 cmd=0 control=0 obj=0 unmapped=0 mca_pdos=255",
+    "buck-source: pd=-1 list=-1 used=0 offers=0/0/0 ask=0/0/0 origin=0 features=0 status=0 class=0 why=0 rp=0 volt=0:0/0:0 hv_ms=0",
     "buck-pdo: gen=0 index=1 raw=0xa",
     "buck-current: seq=0 icl=0/0 rb=0 fcc=0/0 fcc_rb=unknown bus=0/0 fv=0/0 valid=0",
     "buck-health: seq=0 rev=0 enabled=0 stop=0 resume=0 hold=0 desired=0 pending=1 applied=0 reason=0 inhibit=0",
@@ -83,7 +84,7 @@ int main() {
   };
   assert(loud[0].console==baseline);
   const std::vector<std::vector<unsigned>> wanted{
-    {0,1,2,3,4,5,6,7,8,9,10,11}, {}, {0,4}, {2,5,8,10}, {3,11}, {2,5,6,9}, {2,5,6,9}, {2,5,6,9}
+    {0,1,2,3,4,5,6,7,8,9,10,11,12}, {}, {0,5}, {2,6,9,11}, {4,12}, {2,6,7,10}, {2,6,7,10}, {2,6,7,10}
   };
   unsigned printed=0;
   for (unsigned i=0; i<wanted.size(); ++i) {
@@ -93,5 +94,5 @@ int main() {
     assert(expected==quiet[i].console);
     printed+=expected.size();
   }
-  printf("PASS power: 96 original records, %u quiet; repeated contract, MCA, charge and pack faults plus recovery\n",printed);
+  printf("PASS power: 104 original records, %u quiet; repeated contract, MCA, charge and pack faults plus recovery\n",printed);
 }

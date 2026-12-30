@@ -133,6 +133,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     "piano_wifi_ends", "piano_wifi_conn_monitor", "piano_wifi_sae_state", "piano_wifi_aspm_state", "piano_wifi_reg_11d_state",
     "piano_bt_poll_state", "piano_bt_firmware",
     "piano_audio_spk_state", "piano_audio_mic_route_state", "piano_power_crit_state",
+    "piano_power_charge",
     "piano_sleep", "piano_sleep_sched", "piano_boot_guard", "piano_last_halt", "piano_mem",
   ].map { "machdep." + $0 }
   private static let systemSysctls = ["kern.version", "kern.osversion", "kern.osproductversion", "kern.bootargs", "hw.model"]
