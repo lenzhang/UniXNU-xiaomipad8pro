@@ -1546,13 +1546,15 @@ bool videoDdrEvaluate(uint32_t kbps)
   return true;
 }
 
+static void videoClockThermalKick(bool delayed);
+
 // Only NativeOp (or the sleep transition holding the same lock) changes
 // these votes. A delayed call bounds a stalled session even without HFI.
 VideoBurst gBurst;
 thread_call_t gBurstCall;
 uint64_t gBurstDeadline;
-bool gBurstCpu;
-static bool videoBurstUpdate()
+bool gBurstCpu, gBurstDdr;
+static bool videoBurstUpdate(bool evaluateLoad = false)
 {
   auto &c = gBringup;
   const auto &p = c.pst;
@@ -1577,7 +1579,14 @@ static bool videoBurstUpdate()
         reinterpret_cast<void *>(uintptr_t(active)), nullptr, nullptr, nullptr) == kIOReturnSuccess)
       gBurstCpu = active;
   }
-  return videoDdrEvaluate(VideoBurst::bandwidth(uint32_t(gVideoMemKbps), active));
+  // Session clock evaluations refresh the base vote. On the frame path
+  // only an edge should look up PianoA830, even if the service is absent.
+  if (!evaluateLoad && active == gBurstDdr) return true;
+  gBurstDdr = active;
+  const auto base = __atomic_load_n(&gVideoMemKbps, __ATOMIC_RELAXED);
+  const bool ready = videoDdrEvaluate(VideoBurst::bandwidth(uint32_t(base), active));
+  if (!ready && !evaluateLoad) videoClockThermalKick(true);
+  return ready;
 }
 static void videoBurstFire(thread_call_param_t, thread_call_param_t)
 {
@@ -1661,7 +1670,7 @@ static void videoClockEvaluate(bool thermal = false)
   // Last close drops clock and DDR demand synchronously. Failed DDR updates
   // stay pending for the next session's evaluation.
   (void)core.power.setOpp(gVideoClockWanted, l.sessions, l.hz, l.sessions ? thermalCapNow() : ThermalCap{});
-  const bool ddrReady = videoBurstUpdate();
+  const bool ddrReady = videoBurstUpdate(true);
   if (l.sessions && (!ddrReady || thermalTickAgain(core.pst.opp, core.pst.thermalCap))) videoClockThermalKick(true);
 }
 // The last line of machdep.piano_video_vt_state (PianoVideoSysctl.cpp appends it to the VT host's text, so the existing fields

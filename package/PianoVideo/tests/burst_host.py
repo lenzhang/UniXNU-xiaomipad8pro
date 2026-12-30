@@ -45,8 +45,15 @@ struct Thermal {
   }
 } thermal, *gThermalService = &thermal;
 uint64_t gVideoMemKbps = 1608000;
-uint32_t ddr;
-bool videoDdrEvaluate(uint32_t kbps) { ddr = kbps; return true; }
+uint32_t ddr = gVideoMemKbps;
+bool ddrReady = true;
+unsigned votes, retries;
+void videoClockThermalKick(bool delayed) { assert(delayed); ++retries; }
+bool videoDdrEvaluate(uint32_t kbps) {
+  ++votes;
+  if (ddrReady) ddr = kbps;
+  return ddrReady;
+}
 ''' + source[source.index('VideoBurst gBurst;'):source.index('// Session transitions hold NativeOp.')] + r'''
 void feed(unsigned slot, unsigned gap, unsigned mbpf) {
   for (int i = 0; i < 4; ++i) {
@@ -68,7 +75,7 @@ int main() {
   feed(0, 16667, 32400);
   assert(thermal.raised && ddr == 3216000 && alarmUs == tick + 40000);
   feed(1, 2000, 8160);
-  assert(thermal.calls == 1);
+  assert(thermal.calls == 1 && votes == 1);
   videoBurstEnd(0);
   assert(thermal.raised);
   for (int i = 0; i < 4; ++i) videoBurstComplete(1);
@@ -94,6 +101,16 @@ int main() {
   gBringup.pst.thermalSkinLimited = true;
   feed(0, 8333, 32400); idle();
   gBringup.pst.thermalSkinLimited = false;
+  ddrReady = false;
+  const unsigned before = votes;
+  feed(1, 8333, 32400);
+  feed(1, 8333, 32400);
+  assert(thermal.raised && votes == before + 1 && retries == 1);
+  ddrReady = true;
+  assert(videoBurstUpdate(true) && ddr == 3216000);
+  gBringup.coreFault = true;
+  videoBurstUpdate(); idle();
+  gBringup.coreFault = false;
   gVideoMemKbps = 4000000;
   feed(0, 8333, 32400); assert(thermal.raised && ddr == gVideoMemKbps);
   gSystemSleeping = true;
