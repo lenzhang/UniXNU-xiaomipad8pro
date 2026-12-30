@@ -900,7 +900,7 @@ extern "C" void adreno830_board_idle(A830IdleConfig *config)
   // args governance: absent piano-gpu-idle-votes is the installed 3 (all live votes on the daily line); an explicit 0 still
   // means no live votes; the mode 1 gate stays.
   config->liveVotes = config->mode == 1 ? uint8_t(__atomic_load_n(&gGpuIdleVotes, __ATOMIC_ACQUIRE)) : 0;
-  // gpu-slumber (2026-11-29): mode 1's full slumber from the boot (0 off, 1 after piano-gpu-idle-ms, 100..60000 ms); a value the
+  // Mode 1 defaults to 5 s lit. Explicit 0 disables it, 1 follows piano-gpu-idle-ms, 100..60000 sets ms. A value the
   // switch refuses is off. The strict R3b line refuses it later (adreno830 bindPower), as the run-time switch does.
   uint32_t p1Ms = 0;
   if (config->mode != 1 || A830IdleP1Ms(bootArg("piano-gpu-idle-p1", A830IdleP1Default(explicitIdleMs)), config->idleMs, &p1Ms)) p1Ms = 0;
@@ -2766,13 +2766,15 @@ IOService *PianoA830::probe(IOService *provider, SInt32 *score)
 // The slot: the DCVS thread takes its transitions at each look (Adreno830Start.cpp darkTurn); the callback only wakes that thread. The
 // scan-out rate it follows is PianoDpu's slot value (published before PianoDpu raises the rate, after it lowered it).
 namespace {
+pianodisplay::Follow gDisplayFollow;
 pianopower::DarkIdle gDarkIdle;
 void darkIdleChanged(void *) { adreno830_dark_kick(); }
 }  // namespace
 extern "C" bool adreno830_board_input_allowed()
 {
-  const pianodark::Block *b = gDarkIdle.block();
-  return __atomic_load_n(&gBoostEnabled, __ATOMIC_ACQUIRE) && b && !pianodark::load(b->dark);
+  // The panel publishes off before dark-idle entry and on after pre-lit. Its state follows power even with mask 0.
+  return __atomic_load_n(&gBoostEnabled, __ATOMIC_ACQUIRE) && gDisplayFollow.state() == pianodisplay::kOn &&
+         !gDarkIdle.displayDark();
 }
 
 // Both HID kexts already link PianoA830. No service discovery, allocation, or power mutex before handleReport.
@@ -2829,7 +2831,6 @@ extern "C" void adreno830_board_dark_report(const A830DarkReport *r)
 // only with piano-screenoff bit 1, so nothing else changes without it). The callback runs in NativeGopDisplay's gated power change:
 // it records, and at most wakes the mailbox server.
 namespace {
-pianodisplay::Follow gDisplayFollow;
 void displayChanged(void *, int state)
 {
   const bool off = state == pianodisplay::kOff;
