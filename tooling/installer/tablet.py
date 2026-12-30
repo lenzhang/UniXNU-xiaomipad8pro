@@ -30,6 +30,7 @@ import shutil
 import struct
 import tarfile
 import tempfile
+import time
 import tomllib
 
 import account_recipe
@@ -64,6 +65,7 @@ UPDATES = 'piano-update'            # legacy Shared bridge for v1.0.0 / v1.1.0 -
 ESP_MOUNT, SHARED_MOUNT, LINUX_MOUNT = '/run/setup-esp', '/run/setup-shared', '/run/setup-linux'
 LINUX_SWITCH_ARCHIVE = 'var/lib/piano/switch/android'
 UPDATE_DOWNLOADS = '/run/piano/update-downloads'
+TABLE_BEFORE = '/run/piano/table-before.gpt'   # sgdisk's copy, to put back the table when the kernel does not take the new one
 HOOK_TOOL = Path(__file__).resolve().with_name('boot-hook.py')
 ASSEMBLY = Path(__file__).resolve().with_name('assembly.py')
 INSTALLER_MARK = b'piano.installer=1'   # on the installation environment's kernel command line
@@ -188,6 +190,11 @@ NO_IDENTITY = ('EFI 分区里没有可读的本机标识，更新和重装都要
 STORAGE_IN_USE = (
     '平板存储仍被上一次操作占用（本次未写入任何数据）：请关机后重新启动安装器再试。 / '
     'The storage is still in use by an earlier step (nothing was written this time): power off, start the installer again and retry'
+)
+DISK_HELD = (
+    '平板存储正被占用，系统内核无法换用新的分区表，安装已在清除数据之前停止（分区表和你的数据都没有改动）：请关机后重新启动安装器再试。 / '
+    'The storage is in use, so the kernel cannot take the new partition table, and the installation stopped before erasing anything '
+    '(the partition table and your data are unchanged): power off, start the installer again and retry'
 )
 NO_ANDROID_KERNEL = (
     '未在平板（boot_a / boot_b / ESP）检测到任何澎湃 OS 启动内核（未写入任何数据）：'
@@ -324,6 +331,10 @@ class TabletInstaller(Environment):
         self.table = parse(raw)
         self.existing = validate(self.table)
         unknown_parts(self.table)
+        if self.kernel_differs(self.table):   # by partition numbers and names, the writes would go to the places of an earlier table
+            stock_firmware.release(self.channel)
+            left = self.kernel_differs(self.table, stock_firmware.TRIES)
+            need(not left, STORAGE_IN_USE, 'kernel-table', partitions='+'.join(left))
         print(f'Model: {self.model["product"]}\nDisk: {self.table.sectors} sectors')
         show(self.table)
         self.events.report(self.slots_line)
@@ -1684,11 +1695,57 @@ class TabletInstaller(Environment):
         self.finish()
         print('Installation written; boot_a written last and read back.', flush=True)
 
+    def kernel_differs(self, table, rereads=0):
+        """The numbers of the partitions the kernel has at another place, or under another name, than TABLE: sgdisk reads the disk, while
+        erase, format and flash go through the kernel's partitions. It keeps the old ones when the disk was in use as the table was written;
+        up to REREADS times it is asked to read the table again. Once it has, only the places count: it shows some names in its own way."""
+        disk = re.sub(r'[0-9]+$', '', self.fb.sysfs('super').name)
+
+        def differing(names=True):
+            kernel = {}
+            for place in self.path('/sys/class/block').glob(disk + '*'):
+                if re.fullmatch(disk + '[0-9]+', place.name):
+                    uevent = (place / 'uevent').read_text()
+                    number, name = (re.search(f'^{key}=(.*)$', uevent, re.M) for key in ('PARTN', 'PARTNAME'))
+                    kernel[int(number[1])] = (*(int((place / key).read_text()) * 512 for key in ('start', 'size')),
+                                              name[1] if name and names else '')
+            wanted = {p.number: (p.first * SECTOR, p.size, p.name if names else '') for p in table.parts}
+            return [str(n) for n in sorted(kernel.keys() | wanted) if kernel.get(n) != wanted.get(n)]
+        left = differing()
+        for attempt in range(rereads):
+            if not left:
+                break
+            time.sleep(stock_firmware.PAUSE if attempt else 0)
+            try:
+                self.channel.run('blockdev --rereadpt ' + CFG['disk'])
+                left = differing(names=False)
+            except RuntimeError as error:
+                note('table-reread', partitions='+'.join(left), error=str(error)[-200:])
+                left = differing()
+        return left
+
+    def free_disk(self):
+        """Stop, with nothing written, while something holds the disk: the kernel refuses to read a table again (EBUSY) as long as one of
+        its partitions is mounted, mapped or open."""
+        left = stock_firmware.release(self.channel)
+        for attempt in range(stock_firmware.TRIES):
+            time.sleep(stock_firmware.PAUSE if attempt else 0)
+            try:
+                self.channel.run('blockdev --rereadpt ' + CFG['disk'])
+                return
+            except RuntimeError as error:
+                fault = str(error)
+                if 'busy' not in fault.lower():   # what the kernel then has is compared after the write
+                    break
+        need('busy' not in fault.lower(), DISK_HELD, 'disk-held', mappings='+'.join(left), error=fault[-200:])
+        note('table-reread', error=fault[-200:])
+
     def write_table(self, original, new, cmd):
-        """Write the planned GPT over the one read at planning, and require the kernel to read back the plan."""
+        """Write the planned GPT over the one read at planning, and require the disk and the kernel's partitions to be the plan."""
         validate(new)
-        stock_firmware.release(self.channel)
+        self.free_disk()
         need(parse(self.channel.run('installer-device inspect')) == original, GPT_CHANGED, 'table-changed')
+        self.channel.run(f'sgdisk --backup={TABLE_BEFORE} ' + CFG['disk'])
         self.channel.run('blockdev --setrw ' + CFG['disk'])
         self.channel.run(shlex.join(cmd))
         checked = self.channel.run('sgdisk --verify ' + CFG['disk'])
@@ -1696,6 +1753,14 @@ class TabletInstaller(Environment):
         actual = parse(self.channel.run('installer-device inspect'))
         need((actual.sectors, actual.guid, actual.parts) == (new.sectors, new.guid, new.parts), GPT_WRITTEN_WRONG, 'table-written',
              parts=len(actual.parts), planned=len(new.parts))
+        if left := self.kernel_differs(new, stock_firmware.TRIES):
+            try:
+                self.channel.run(f'sgdisk --load-backup={TABLE_BEFORE} ' + CFG['disk'])
+                back = parse(self.channel.run('installer-device inspect')) == original
+            except (RuntimeError, ValueError) as error:
+                note('table-put-back', error=str(error)[-200:])
+                back = False
+            need(False, DISK_HELD if back else GPT_WRITTEN_WRONG, 'kernel-table', partitions='+'.join(left), put_back=back)
         self.table = actual
         if self.state.get('table'):
             self.state['table']['last'] = actual.last
@@ -1913,6 +1978,8 @@ class TabletInstaller(Environment):
         backup, record = self.load_backup()
         original = self.original_table(backup, record)
         images = self.restore_images(backup, record)
+        if commands(self.table, original):
+            self.free_disk()   # before the boot images too, not only before the table
         self.events.step('boot')
         if images:
             names = ('init_boot_a', 'vendor_boot_a', 'boot_a')

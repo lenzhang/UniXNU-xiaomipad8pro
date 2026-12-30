@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import time
 
 from board import REPO
 from layout import Refusal, note
@@ -190,7 +191,7 @@ class Stock:
                 print(f'WARNING {partition} is still in use: {" ".join(str(error).split())}', flush=True)
 
     def unmap(self, partition):
-        self.shell.run(f'[ ! -e /dev/mapper/stock-{partition} ] || {{ dmsetup remove stock-{partition}; dmsetup mknodes; }}')
+        self.shell.run(f'[ ! -e /dev/mapper/stock-{partition} ] || {{ dmsetup remove stock-{partition} && dmsetup mknodes; }}')
 
     def read(self, row):
         """The bytes of a known set's file ROW, None when the tablet has none at its place."""
@@ -204,16 +205,28 @@ class Stock:
 import struct  # noqa: E402
 
 
+TRIES, PAUSE = 10, 0.5   # what still reads a mapping, or the disk, ends within these seconds or not before a restart
+
+
 def release(shell):
-    """Take away what a stopped reader left mapped or mounted: a disk in use keeps its old partition table in the kernel."""
-    left = sorted(shell.path('/dev/mapper').glob('stock-*'))
-    for node in left:
-        try:
-            shell.run(f'umount {MOUNTS}/{node.name.removeprefix("stock-")} 2>/dev/null; dmsetup remove {node.name}; dmsetup mknodes')
-        except RuntimeError as error:   # still read: the table is read back from the kernel after it is written, and tells
-            note('stale-android-mount', name=node.name, error=str(error)[-200:])
-    if left:
-        note('stale-android-mounts', names='+'.join(node.name for node in left))
+    """Take away what a stopped reader left mapped or mounted: a disk in use keeps its old partition table in the kernel. The names of
+    those still there after a few seconds, because something holds them."""
+    found = left = sorted(node.name for node in shell.path('/dev/mapper').glob('stock-*'))
+    for attempt in range(TRIES):
+        if attempt and left:
+            time.sleep(PAUSE)
+        held = []
+        for name in left:
+            try:
+                shell.run(f'umount {MOUNTS}/{name.removeprefix("stock-")} 2>/dev/null || :; dmsetup remove {name} && dmsetup mknodes')
+            except RuntimeError as error:
+                held.append(name)
+                if attempt == TRIES - 1:
+                    note('stale-android-mount', name=name, error=str(error)[-200:])
+        left = held
+    if found:
+        note('stale-android-mounts', names='+'.join(found), held='+'.join(left))
+    return left
 
 
 @contextmanager

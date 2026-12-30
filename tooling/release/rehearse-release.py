@@ -1674,6 +1674,7 @@ def _worker_run(spec):
                 node = block / f'sda{part["number"]}'
                 node.mkdir(parents=True)
                 (node / 'uevent').write_text(f'DEVNAME=sda{part["number"]}\nPARTN={part["number"]}\nPARTNAME={name}\n')
+                (node / 'start').write_text(f'{part["first"] * 8}\n')
                 (node / 'size').write_text(f'{(part["last"] - part["first"] + 1) * 8}\n')
                 store = self.data(name)
                 if name in (

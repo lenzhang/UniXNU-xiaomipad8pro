@@ -91,6 +91,10 @@ class Tablet:
             if point.is_symlink():
                 point.unlink()
 
+    def is_held(self, by='blockdev'):
+        """Whether something has a partition open as BY asks the kernel to read the table again: it keeps the old one then."""
+        return False
+
     def change(self, what):
         """Before and after each change of the storage the power may go: CUT counts them down."""
         self.changes += 1
@@ -125,6 +129,7 @@ class Tablet:
             node = block / f'sda{part["number"]}'
             node.mkdir(parents=True)
             (node / 'uevent').write_text(f'DEVNAME=sda{part["number"]}\nPARTN={part["number"]}\nPARTNAME={name}\n')
+            (node / 'start').write_text(f'{part["first"] * 8}\n')
             (node / 'size').write_text(f'{(part["last"] - part["first"] + 1) * 8}\n')
             store = self.data(name)
             if name in ('userdata', 'macos_data', 'windows_data', 'windows_msr', 'windows_c', 'windows_winre',
@@ -203,6 +208,11 @@ class Shell(LocalSerial):
             assert len(words) == 3, words   # BusyBox's takes one device
             if words[1] in ('--setrw', '--setro') and words[2] == tablet.CFG['disk']:
                 self.writable = words[1] == '--setrw'
+            if words[1] == '--rereadpt':
+                assert words[2] == tablet.CFG['disk']
+                if t.is_held():
+                    raise RuntimeError('blockdev: ioctl error on BLKRRPART: Device or resource busy')
+                t.sysfs()
         elif name == 'sync':
             t.change('sync')
         elif name == 'mkdir':
@@ -262,6 +272,14 @@ class Shell(LocalSerial):
             return f'Attribute flags: {"003F" if words[2] == active_num else "0082"}000000000000'
         elif name == 'sgdisk' and words[1].startswith('--backup='):
             self.path(words[1].split('=', 1)[1]).write_bytes(disks.report(t.disk).encode())
+            t.saved_table = bytes(disks.Gpt(t.disk).entries)
+        elif name == 'sgdisk' and words[1].startswith('--load-backup='):
+            assert self.writable and self.path(words[1].split('=', 1)[1]).is_file()
+            gpt = disks.Gpt(t.disk)
+            gpt.entries[:] = t.saved_table
+            gpt.save()
+            t.table = None
+            t.log.append(('table-back',))
         elif name == 'sgdisk' and words[1] == '--verify':
             return 'No problems found.'
         elif name == 'sgdisk':
@@ -269,7 +287,8 @@ class Shell(LocalSerial):
             t.change('table')
             disks.Gpt(t.disk).sgdisk(*words[1:-1])
             t.table = None
-            t.sysfs()
+            if not t.is_held('sgdisk'):   # it only warns then, and succeeds
+                t.sysfs()
             t.log.append(('table',))
             t.change('table')
         elif name == 'piano-self-image':

@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """States a healthy tablet can be in that once stopped an installation (W-421): each goes on, or says what to do and writes nothing."""
+from pathlib import Path
 import subprocess
+import tempfile
 import types
 import unittest
 from unittest import mock
 
+import disks
 import tablet_files
+from layout import Refusal
+from local import LocalSerial
 from tablet_files import Case, Release, tablet
 import stock_firmware
 
@@ -210,6 +215,103 @@ class Healthy(Case):
             app.run()
         removed = next(i for i, c in enumerate(seen) if 'dmsetup remove' in c)
         self.assertLess(removed, next(i for i, c in enumerate(seen) if c.startswith('sgdisk ') and '--new' in c))
+
+    def test_a_disk_in_use_stops_before_the_table_and_goes_on_once_it_is_free(self):
+        """Something holds a partition: the kernel would keep the old table, and erase and format would write to its places."""
+        for mode, layout in (('install', 'android-macos'), ('restore-android', None)):
+            with self.subTest(mode):
+                t = self.tablet()
+                if layout is None:
+                    self.app(t, 'install', 'android-macos').run()
+                before, log = bytes(disks.Gpt(t.disk).entries), list(t.log)
+                files = t.data('userdata').read_bytes(), t.boot()
+                with mock.patch.object(t, 'is_held', lambda by='blockdev': True), mock.patch.object(tablet.time, 'sleep') as sleep, \
+                        self.assertRaises(Refusal) as stop:
+                    self.app(t, mode, layout).run()
+                self.assertEqual((stop.exception.check, str(stop.exception)), ('disk-held', tablet.DISK_HELD))
+                self.assertGreater(sleep.call_count, 3)
+                self.assertEqual((bytes(disks.Gpt(t.disk).entries), t.log), (before, log))
+                self.assertEqual((t.data('userdata').read_bytes(), t.boot()), files)
+                busy = iter([True, True])
+                with mock.patch.object(t, 'is_held', lambda by='blockdev': next(busy, False)), mock.patch.object(tablet.time, 'sleep'):
+                    self.app(t, mode, layout).run()
+                self.assertIn(('erase', 'userdata'), t.log)
+
+    def test_a_kernel_that_keeps_the_old_table_gets_it_back_and_nothing_is_erased(self):
+        t = self.tablet()
+        before = bytes(disks.Gpt(t.disk).entries)
+        written = []   # the holder comes after the check of the disk
+
+        def held(by='blockdev'):
+            written.append(by) if by == 'sgdisk' else None
+            return bool(written)
+        with mock.patch.object(t, 'is_held', held), mock.patch.object(tablet.time, 'sleep'), self.assertRaises(Refusal) as stop:
+            self.app(t, 'install', 'android-macos').run()
+        self.assertEqual((stop.exception.check, str(stop.exception)), ('kernel-table', tablet.DISK_HELD))
+        self.assertEqual(t.log, [('table',), ('table-back',)])
+        self.assertEqual(bytes(disks.Gpt(t.disk).entries), before)
+        self.assertEqual(t.data('userdata').read_bytes(), b'photos')
+        self.app(t, 'install', 'android-macos').run()   # after the restart it asks for
+        self.assertTrue(t.boot().startswith(b'hook'))
+
+    def test_a_kernel_that_takes_the_table_late_goes_on(self):
+        t = self.tablet()
+        with mock.patch.object(t, 'is_held', lambda by='blockdev': by == 'sgdisk'), mock.patch.object(tablet.time, 'sleep'):
+            self.app(t, 'install', 'android-macos').run()
+        self.assertTrue(t.boot().startswith(b'hook'))
+        self.assertNotIn(('table-back',), t.log)
+
+    def test_a_session_with_an_old_table_in_the_kernel_reads_it_again_or_stops(self):
+        for busy in (True, False):
+            with self.subTest(busy=busy):
+                t = self.tablet()
+                self.app(t, 'install', 'android-macos').run()
+                start = next((t.root / 'sys/class/block').glob(f'sda{t.parts["macos_data"]["number"]}')) / 'start'
+                start.write_text('48\n')
+                log = list(t.log)
+                app = self.app(t, 'reinstall-macos')
+                with mock.patch.object(t, 'is_held', lambda by='blockdev': busy), mock.patch.object(tablet.time, 'sleep'):
+                    if busy:
+                        with self.assertRaises(Refusal) as stop:
+                            app.run()
+                        self.assertEqual((stop.exception.check, str(stop.exception)), ('kernel-table', tablet.STORAGE_IN_USE))
+                        self.assertEqual(t.log, log)
+                    else:
+                        app.run()
+
+    def test_a_name_the_kernel_shows_in_its_own_way_does_not_stop(self):
+        t = self.tablet()
+        sysfs = t.sysfs
+
+        def shown():
+            sysfs()
+            uevent = t.root / f'sys/class/block/sda{t.parts["metadata"]["number"]}/uevent'
+            uevent.write_text(uevent.read_text().replace('PARTNAME=metadata', 'PARTNAME=metadat!'))
+        app = self.app(t, 'install', 'android-macos')
+        app.connect()
+        table = app.table
+        shown()
+        with mock.patch.object(t, 'sysfs', shown):
+            self.assertEqual(app.kernel_differs(table), [str(t.parts['metadata']['number'])])
+            self.assertEqual(app.kernel_differs(table, 2), [])
+
+    def test_a_mapping_still_read_is_tried_again_and_reported(self):
+        for ends in (3, 99):
+            with self.subTest(ends=ends), tempfile.TemporaryDirectory() as folder:
+                node = Path(folder) / 'dev/mapper/stock-odm_a'
+                node.parent.mkdir(parents=True)
+                node.touch()
+                tries = []
+
+                class Reader(LocalSerial):
+                    def run(self, command, **_):
+                        # A real shell: what the command returns is the point.
+                        tries.append(command)
+                        tools = f'umount() {{ return 1; }}; dmsetup() {{ [ "$1" != remove ] || {{ [ {len(tries)} -ge {ends} ] && rm "{node}"; }}; }}; '
+                        return super().run(tools + command, quiet=True)
+                with mock.patch.object(stock_firmware.time, 'sleep'):
+                    left = stock_firmware.release(Reader(folder))
+                self.assertEqual((left, len(tries)), ([], 3) if ends == 3 else (['stock-odm_a'], stock_firmware.TRIES))
 
     def test_a_refusal_for_the_slot_names_its_check_and_what_it_saw(self):
         for line, layout, check in (
