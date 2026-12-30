@@ -800,9 +800,10 @@ static void sleepCycle(bool net, bool quiet)
   CHECK(!(h.regs[DCTL] & DCTL_RUN_STOP) && (h.regs[DSTS] & DSTS_DEVCTRLHLT));
   CHECK(!g.configured() && g.stats.address == 0 && ((h.regs[DCFG] >> 3) & 0x7f) == 0);
   CHECK(!g.netLinkUp() && !h.linkUp && g.netStats.alt == 0 && g.netStats.ntbInSize == ncm::kNtbMax);
-  for (unsigned phys = 0; phys < kPhys; ++phys) CHECK(!h.eps[phys].active);
+  for (unsigned phys = 1; phys < kPhys; ++phys) CHECK(!h.eps[phys].active);
+  CHECK(!(h.trb(0)[3] & TRB_HWO));   // EP0's SETUP was armed up to the halt; the core's soft reset ends it
   g.pump();   // nothing queued while disconnected
-  for (unsigned phys = 0; phys < kPhys; ++phys) CHECK(!h.eps[phys].active);
+  for (unsigned phys = 1; phys < kPhys; ++phys) CHECK(!h.eps[phys].active);
   // Events queued before the halt must be acknowledged without rearming the old EP0.
   h.devEvent(DEVT_RESET);
   h.devEvent(DEVT_DISCONNECT);
@@ -1865,9 +1866,10 @@ static void stuckNtbIn()
 // The NTB IN watchdog's last step (pad2, 2026-12-30: 256 timeouts, only a reboot brought the network back): neither the restarts nor the
 // link pulses bring one completed NTB IN, so the device disconnects softly and connects again (Linux dwc3_gadget_soft_disconnect,
 // dwc3_gadget_soft_connect). (a) the sequence, the console and the user pipe back after the new enumeration, the attempts given back by
-// a completed NTB IN; (b) not while the caller says no, the interrupt drains, EP0 is inside a SET_CONFIGURATION or the bus is suspended;
-// (c) a host that answers every pulse with SET_INTERFACE 0, 1; (d) a host that never reads: after 8, 16 and 32 timeouts, then never again
-// until a USB-C detach; (e) no host; (f) a core that does not run again: the wedge, then the controller recovery.
+// a host that reads on; (b) not while the caller says no, the interrupt drains, EP0 is busy or the bus is suspended, and as soon as EP0
+// is free; (c) a host that answers every pulse with SET_INTERFACE 0, 1; (d) a host that never reads, or one NTB per enumeration: after
+// 8, 16 and 32 timeouts, then never again until a USB-C detach or a bus reset of the host's own; (e) no host; (f) a core that does not
+// run again: the wedge, then the controller recovery; (g) what the core reported just before counts; (h) a system sleep in the middle; (i) one right after.
 static void netReconnect()
 {
   const unsigned consoleIn = physOf(bulkEp(kPortConsole), true), pipeIn = physOf(bulkEp(kPortPipe), true),
@@ -1905,12 +1907,23 @@ static void netReconnect()
       pass(g);
     }
   };
+  // The host takes one NTB a second, for `seconds`.
+  const auto reads = [&](FakeHal &h, G &g, unsigned seconds) {
+    for (unsigned i = 0; i <= seconds; ++i) {
+      if (i) h.now += 1000000;
+      h.netTx.push_back(bytes(64, 99));
+      pass(g);
+      h.complete(kNetInPhys);
+      pass(g);
+    }
+  };
+  const auto unread = [&](FakeHal &h, G &g, unsigned timeouts) { while (timeouts--) timeout(h, g); };
   // (a)
   {
     FakeHal h;
     G g{};
     fresh(h, g);
-    for (unsigned round = 1; round <= 2; ++round) {   // the second round: the first one's completed NTB IN gave the attempt back
+    for (unsigned round = 1; round <= 2; ++round) {   // the second round: the host read on after the first and gave the attempt back
       for (unsigned i = 1; i < G::kNetReconnectStreak; ++i) timeout(h, g);
       CHECK(g.stats.netInReconnects == round - 1 && g.stats.netInLinkPulses == 2 * round && g.configured());
       h.tx[kPortConsole] = "log";   // in flight to the host when the link drops
@@ -1940,6 +1953,9 @@ static void netReconnect()
       CHECK(deviceNtb(h.complete(kNetInPhys), got, &seq) && seq == 0 && got == std::vector<std::string>{bytes(64, 101)});
       step(g);
       CHECK(h.rx[kPortPipe] == "ls" && g.stats.netInRecovered == round);
+      h.tx[kPortConsole].clear();
+      reads(h, g, 16);   // as long as the 8 timeouts
+      CHECK(g.stats.netInRecovered == round);
     }
     CHECK(g.stats.cmdErrors == 0 && g.stats.cmdTimeouts == 0 && g.stats.startErrors == 0 && g.stats.wedges == 0);
   }
@@ -1949,13 +1965,13 @@ static void netReconnect()
     G g{};
     fresh(h, g);
     for (unsigned i = 1; i < G::kNetReconnectStreak; ++i) timeout(h, g);
-    timeout(h, g, false);   // a system sleep asked for, a hand-off
-    timeout(h, g, true, false);   // the interrupt handler still runs
-    CHECK(!g.stats.netInReconnects && g.configured());
-    // SET_CONFIGURATION again: from its SETUP to its status stage, then unconfigured NCM (alternate 0): nothing to time out.
     h.netTx.push_back(bytes(64, 102));
-    step(g);
+    pass(g);
     h.now += G::kNetInStuckUs;
+    pass(g, false);         // a system sleep asked for, a hand-off
+    pass(g, true, false);   // the interrupt handler still runs
+    CHECK(!g.stats.netInReconnects && g.configured() && g.stats.netInTimeouts == G::kNetReconnectStreak);
+    // SET_CONFIGURATION again: from its SETUP to its status stage, then unconfigured NCM (alternate 0): nothing to time out.
     h.complete(0, setupBytes(0, 9, 1, 0, 0));
     pass(g);
     CHECK(!g.stats.netInReconnects && !g.netLinkUp());
@@ -1965,7 +1981,7 @@ static void netReconnect()
     pass(g);
     CHECK(!g.stats.netInReconnects && g.configured() && h.eps[0].active);
   }
-  {   // a control transfer inside its data stage at the timeout, then the bus suspended: the next timeout on a live link acts
+  {   // a control transfer inside its data stage at the timeout: the reconnect waits for its end, no further timeout is needed
     FakeHal h;
     G g{};
     fresh(h, g);
@@ -1980,11 +1996,21 @@ static void netReconnect()
     pass(g);
     h.epEvent(0, EPT_XFER_NOT_READY, EP0_NOTREADY_STATUS);
     pass(g);
+    CHECK(!g.stats.netInReconnects);
     h.complete(0);
     pass(g);
-    CHECK(!g.ep0Active() && !g.stats.netInReconnects);
-    h.netTx.push_back(bytes(64, 104));
+    CHECK(!g.ep0Active() && g.stats.netInReconnects == 1 && g.stats.netInTimeouts == G::kNetReconnectStreak && !g.wedged());
+  }
+  {   // asked for, then the bus suspended before it could run: the next timeout on a live link acts
+    FakeHal h;
+    G g{};
+    fresh(h, g);
+    unread(h, g, G::kNetReconnectStreak - 1);
+    h.netTx.push_back(bytes(64, 103));
     pass(g);
+    h.now += G::kNetInStuckUs;
+    h.netTx.push_back(bytes(64, 104));
+    pass(g, false);
     h.regs[DSTS] = 3u << 18;
     for (unsigned i = 0; i < 60; ++i) {   // a minute of the host's selective suspend
       h.now += 1000000;
@@ -2038,8 +2064,37 @@ static void netReconnect()
     run(600);
     CHECK((at == std::vector<unsigned>{8, 16, 32}) && g.configured() && !g.stats.netInRecovered);
     g.portDetached();
-    run(8);
+    run(1);   // the unread NTBs of before still count
     CHECK(g.stats.netInReconnects == 4 && !g.wedged() && g.stats.cmdErrors == 0);
+    // No UCSI word: a new host's bus reset gives them back; the resets of the enumeration a reconnect causes do not (attach() has one,
+    // a host may use two).
+    attach(h, g);
+    run(600);
+    CHECK(g.stats.netInReconnects == 6);
+    attach(h, g);
+    at.clear();
+    since = 0;
+    run(600);
+    CHECK((at == std::vector<unsigned>{8, 16, 32}) && g.stats.netInReconnects == 9);
+  }
+  {   // one NTB read after each enumeration: every one counts as a recovery, none gives the attempts back
+    FakeHal h;
+    G g{};
+    fresh(h, g);
+    for (unsigned i = 0; i < 600; ++i) {
+      const unsigned before = g.stats.netInReconnects;
+      timeout(h, g);
+      if (g.stats.netInReconnects == before) continue;
+      attach(h, g);
+      reads(h, g, 0);
+    }
+    CHECK(g.stats.netInReconnects == 3 && g.stats.netInRecovered == 3 && g.configured());
+    reads(h, g, 63);   // 32 timeouts: 64 s
+    unread(h, g, 8);
+    CHECK(g.stats.netInReconnects == 3);
+    reads(h, g, 64);
+    unread(h, g, 8);
+    CHECK(g.stats.netInReconnects == 4);
   }
   // (e)
   {
@@ -2064,7 +2119,7 @@ static void netReconnect()
     for (unsigned i = 1; i <= 2 * G::kNetReconnectStreak; ++i) timeout(h, g);
     CHECK(!g.stats.netInReconnects && g.configured());
     h.regs[DSTS] = SPEED_HS;
-    timeout(h, g);
+    pass(g);
     CHECK(g.stats.netInReconnects == 1 && !g.configured());
   }
   // (f)
@@ -2089,6 +2144,153 @@ static void netReconnect()
     step(g);
     CHECK(g.stats.netInRecovered == 1);
   }
+  // (g) between the pump and the interrupt's drain
+  for (const bool read : {true, false}) {
+    FakeHal h;
+    G g{};
+    fresh(h, g);
+    unread(h, g, G::kNetReconnectStreak - 1);
+    h.netTx.push_back(bytes(64, 108));
+    pass(g);
+    h.now += G::kNetInStuckUs;
+    h.netTx.push_back(bytes(64, 109));   // the fresh NTB
+    while (g.poll()) {}
+    g.pump();
+    CHECK(g.stats.netInTimeouts == G::kNetReconnectStreak && h.eps[kNetInPhys].active);
+    const auto resets = h.softResets;
+    g.tick(true, [&] {
+      if (read) {
+        h.complete(kNetInPhys);
+        h.netTx.push_back(bytes(64, 110));
+      } else {
+        h.complete(0, setupBytes(1, 11, 0, 2 * kPorts + 1, 0));
+      }
+      return true;
+    });
+    CHECK(!g.stats.netInReconnects && h.softResets == resets && g.configured() && !g.wedged());
+    if (read) {
+      CHECK(h.eps[kNetInPhys].active);   // the event is taken: the next NTB went out in the same pass
+      h.complete(kNetInPhys);
+    } else {
+      h.epEvent(1, EPT_XFER_NOT_READY, EP0_NOTREADY_STATUS);
+      pass(g);
+      h.complete(1);
+    }
+    for (unsigned i = 0; i < 10; ++i) {
+      pass(g);
+      h.now += 1000000;
+    }
+    CHECK(!g.stats.netInReconnects && g.configured() && g.netLinkUp() == read);
+    if (read) unread(h, g, G::kNetReconnectStreak - 1);
+    CHECK(!g.stats.netInReconnects);
+  }
+  // (h) asked at each point of the reconnect: the thread answers within setPowerState's 500 ms, the core halted and not wedged; then the
+  // sleep goes on (and the wake's takeover starts the counters over: finding nothing to recover), or a wake overtakes it.
+  for (unsigned at = 1; at <= 17; ++at) {
+    for (const bool overtaken : {false, true}) {
+      FakeHal h;
+      G g{};
+      fresh(h, g);
+      unread(h, g, G::kNetReconnectStreak - 1);
+      h.netTx.push_back(bytes(64, 111));
+      pass(g);
+      h.now += G::kNetInStuckUs;
+      while (g.poll()) {}
+      g.pump();
+      unsigned asked = 0;
+      uint64_t since = 0;
+      const auto drained = [] { return true; };
+      g.tick(true, drained, [&] {
+        if (++asked == at) since = h.now;
+        return asked >= at;
+      });
+      CHECK(asked == at && g.stats.netInReconnects == 1 && !g.wedged() && !g.configured());
+      CHECK(!(h.regs[DCTL] & DCTL_RUN_STOP) && (h.regs[DSTS] & DSTS_DEVCTRLHLT) && g.tickDueUs());
+      g.tick(false, drained);   // the sleep still pending
+      CHECK(!(h.regs[DCTL] & DCTL_RUN_STOP));
+      if (overtaken) {
+        pass(g);
+        CHECK(g.stats.netInReconnects == 1 && (h.regs[DCTL] & DCTL_RUN_STOP) && h.eps[0].active);
+        attach(h, g);
+        reads(h, g, 0);
+        CHECK(g.stats.netInRecovered == 1 && g.stats.wedges == 0);
+        continue;
+      }
+      CHECK(g.sleepDisconnect() && h.now - since < 500000 - 250000);
+      h.now += 1000000;
+      uint32_t waited = 0;
+      g.bind(&h, kPorts, kProduct, 0, true);   // takeover()
+      CHECK(g.halt(100) && g.softReset(true, &waited) && g.init() && g.run(50));
+      attach(h, g);
+      reads(h, g, 0);
+      CHECK(!g.stats.netInReconnects && !g.stats.netInRecovered && !g.stats.wedges);
+      unread(h, g, G::kNetReconnectStreak);
+      CHECK(g.stats.netInReconnects == 1);   // and the attempts
+    }
+  }
+  // (i) a reconnect that went through, a short sleep before the host read anything, the wake: its counters start at 0, so the first NTB
+  // read is no recovery, and the attempt is given back (the wake's bus reset comes too soon after the restart to do that).
+  {
+    FakeHal h;
+    G g{};
+    fresh(h, g);
+    unread(h, g, G::kNetReconnectStreak);
+    CHECK(g.stats.netInReconnects == 1 && !g.configured());
+    attach(h, g);
+    CHECK(g.sleepDisconnect());
+    h.now += 1000000;
+    uint32_t waited = 0;
+    g.bind(&h, kPorts, kProduct, 0, true);
+    CHECK(g.halt(100) && g.softReset(true, &waited) && g.init() && g.run(50));
+    attach(h, g);
+    reads(h, g, 0);
+    CHECK(!g.stats.netInReconnects && !g.stats.netInRecovered);
+    unread(h, g, G::kNetReconnectStreak);
+    CHECK(g.stats.netInReconnects == 1);
+  }
+}
+
+// Linux dwc3_gadget_soft_disconnect: the data endpoints' transfers end with EP0 still in service. A SETUP the host sends in one of the
+// END TRANSFER waits, or while the core halts, finds its TRB and is refused; with none armed the core takes no END TRANSFER any more
+// (FakeHal's fsm). For each user of quiesce(), and with a control transfer's data stage under way.
+static void teardownKeepsEp0()
+{
+  for (unsigned user = 0; user < 3; ++user)
+    for (const bool dataStage : {false, true})
+      for (unsigned nth = 1; nth <= 8; ++nth) {
+        FakeHal h;
+        G g{};
+        h.regs[GSNPSID] = 0x33313130;
+        h.regs[DSTS] = DSTS_DEVCTRLHLT;
+        h.haltNeedsAck = h.endBeforeHalt = h.fsm = true;
+        g.bind(&h, kPorts, kProduct, 0, true);
+        CHECK(g.init() && g.run(10));
+        attachComposite(h, g);
+        h.complete(kNetNotifyPhys);
+        h.tx[kPortConsole] = "x";
+        h.netTx.push_back(bytes(64, 1));
+        step(g);
+        if (dataStage) {
+          if (user == 2) continue;   // reconnect() runs between control transfers only
+          CHECK(h.hostSetup(setupBytes(0x80, 6, 0x100, 0, 18)));
+          step(g);
+          CHECK(g.ep0Active());
+        }
+        const unsigned stalls = g.stats.stalls;
+        unsigned waits = 0;
+        bool sent = false;
+        h.during = [&](unsigned us) {
+          if (us != 1000 || ++waits != nth || sent || !(h.regs[DCTL] & DCTL_RUN_STOP)) return;
+          sent = true;
+          h.hostSetup(setupBytes(0x80, 0, 0, 0, 2));
+        };
+        const bool ok = user == 0 ? g.sleepDisconnect() : user == 1 ? g.quiesceForHandoff() : g.reconnect([] { return false; });
+        h.during = nullptr;
+        CHECK(ok && !g.wedged() && !h.stuckCmds && !g.stats.cmdTimeouts && !g.stats.cmdErrors && !g.configured());
+        CHECK(g.stats.stalls == stalls + unsigned(sent) && (nth > 4 || sent));
+        if (user < 2) CHECK((h.regs[DSTS] & DSTS_DEVCTRLHLT) && g.sleepConnect());
+        attachComposite(h, g);
+      }
 }
 
 // ------------------------------------------------------------------------ a UCSI-confirmed USB-C detach (UsbcPresence.h)
@@ -2102,7 +2304,7 @@ static uint32_t presenceWord(uint32_t detaches, uint32_t state) { return detache
 static FollowDo followPass(G &g, UsbcFollow &f, OverrideGlue &q, bool current, uint32_t word, bool writable = true)
 {
   bool budgets = false;
-  const bool live = writable && g.sessionLive();
+  const bool live = writable && g.hostDrives();
   const FollowDo d = f.step(current, word, live, writable, &budgets);
   if (budgets) {
     g.portDetached();
@@ -2231,6 +2433,47 @@ static void ucsiDetach()
     q.hs |= kSessionHsBits;
     q.ss |= kSessionSsBits;
     CHECK(followPass(g, f, q, true, presenceWord(3, P::kPartner)) == FollowDo::none && q.writes == 5);
+  }
+  // (c2) A stale "empty" held back for a live host, then the NTB IN watchdog's own reconnect: the gap it makes is no detach. A port that
+  // is really empty after it is acted on once the host had its time to come back.
+  for (const bool host : {true, false}) {
+    FakeHal h;
+    G g{};
+    h.regs[GSNPSID] = 0x33313130;
+    g.bind(&h, kPorts, kProduct, 0, true);
+    CHECK(g.init() && g.run(10));
+    attachComposite(h, g);
+    h.regs[DSTS] = SPEED_HS;
+    UsbcFollow f;
+    OverrideGlue q;
+    CHECK(followPass(g, f, q, true, presenceWord(4, P::kPartner)) == FollowDo::none);
+    CHECK(followPass(g, f, q, true, presenceWord(5, P::kEmpty)) == FollowDo::none && f.deferred == 1);
+    for (unsigned i = 0; i < G::kNetReconnectStreak; ++i) {
+      while (h.eps[kNetNotifyPhys].active) {
+        h.complete(kNetNotifyPhys);
+        step(g);
+      }
+      h.netTx.push_back(bytes(64, 1));
+      step(g);
+      h.now += G::kNetInStuckUs;
+      step(g);
+    }
+    CHECK(g.stats.netInReconnects == 1 && !g.configured());
+    CHECK(followPass(g, f, q, true, presenceWord(5, P::kEmpty)) == FollowDo::none && !q.writes);
+    if (host) {
+      h.now += 200000;
+      attachComposite(h, g);
+      h.now += 60000000;
+      CHECK(followPass(g, f, q, true, presenceWord(5, P::kEmpty)) == FollowDo::none && !q.writes && f.deferred == 1);
+      continue;
+    }
+    h.regs[DSTS] = 3u << 18;
+    unsigned seconds = 0;
+    while (followPass(g, f, q, true, presenceWord(5, P::kEmpty)) == FollowDo::none && ++seconds < 60) {
+      h.now += 1000000;
+      step(g);
+    }
+    CHECK(seconds == 10 && q.writes == 1 && f.cleared);
   }
   // (d) The reconnect budget comes back at a detach: a host that spent it (no request for 10 s, never configured, 3 times) leaves
   // the next one a full budget.
@@ -2392,6 +2635,7 @@ int main(int argc, char **argv)
   suspendedNotConfigured(5);
   stuckNtbIn();
   netReconnect();
+  teardownKeepsEp0();
   eventRingRecovery(0);
   eventRingRecovery(Layout::kEventBytes + 4);
   eventRingRecovery(7);

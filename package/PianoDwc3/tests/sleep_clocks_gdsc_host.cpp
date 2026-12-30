@@ -30,7 +30,6 @@ struct StrictDwc3Hal {
   Ep eps[32] = {};
   uint32_t evWrite = 0;
   uint64_t us = 0;
-  bool requireEp0IdleForHalt = false;
   bool forceHaltStuck = false;
   bool sawRunStopClearWithActiveDataEp = false;
   bool sawPhySuspendedOnRunStopClear = false;
@@ -54,7 +53,6 @@ struct StrictDwc3Hal {
       if (eps[p].active) return true;
     return false;
   }
-  bool anyEp0Active() const { return eps[0].active || eps[1].active; }
 
   void refreshHalt()
   {
@@ -63,7 +61,7 @@ struct StrictDwc3Hal {
       regs[DSTS] &= ~DSTS_DEVCTRLHLT;
       return;
     }
-    const bool blockedByEp = anyDataEpActive() || (requireEp0IdleForHalt && anyEp0Active());
+    const bool blockedByEp = anyDataEpActive();   // Linux halts with EP0's SETUP armed
     const bool blockedByEvents = (regs[GEVNTCOUNT] & 0xffffu) != 0;
     if (!blockedByEp && !blockedByEvents) regs[DSTS] |= DSTS_DEVCTRLHLT;
     else regs[DSTS] &= ~DSTS_DEVCTRLHLT;
@@ -208,20 +206,12 @@ static void testStrictDwc3SleepDisconnect()
     CHECK(h.regs[DEVTEN] == 0u);
     CHECK((h.regs[DSTS] & DSTS_DEVCTRLHLT) != 0 && !(h.regs[DCTL] & DCTL_RUN_STOP));
     CHECK((h.regs[GEVNTCOUNT] & 0xffffu) == 0u);
-    CHECK(!h.anyDataEpActive() && !h.anyEp0Active());
+    CHECK(!h.anyDataEpActive() && h.eps[0].active && !h.eps[1].active);   // EP0's SETUP armed up to the halt; the soft reset ends it
     CHECK(g.takeInUnconfirmed(0) == 200u && g.takeInUnconfirmed(0) == 0u);
 
     // Wake reconnect re-enables DEVTEN and allows fresh enumeration.
     CHECK(g.sleepConnect());
     CHECK((h.regs[DEVTEN] & DEVTEN_CONNECTDONE) != 0 && (h.regs[DCTL] & DCTL_RUN_STOP) != 0);
-  }
-  {   // Strict revision requiring even EP0 SETUP TRB ended before DEVCTRLHLT asserts.
-    StrictDwc3Hal h;
-    h.requireEp0IdleForHalt = true;
-    Gadget<StrictDwc3Hal> g{};
-    configureConnectedGadget(h, g);
-    CHECK(g.sleepDisconnect());
-    CHECK((h.regs[DSTS] & DSTS_DEVCTRLHLT) != 0 && !h.anyDataEpActive() && !h.anyEp0Active());
   }
   {   // Mid-EP0 IN data stage when suspend arrives: EP0 data transfer ended before RUN_STOP=0.
     StrictDwc3Hal h;
@@ -237,7 +227,7 @@ static void testStrictDwc3SleepDisconnect()
     g.poll();
     CHECK(g.ep0Active() && h.eps[1].active);
     CHECK(g.sleepDisconnect());
-    CHECK(!h.sawRunStopClearWithActiveDataEp && !h.anyDataEpActive() && !h.anyEp0Active());
+    CHECK(!h.sawRunStopClearWithActiveDataEp && !h.anyDataEpActive() && h.eps[0].active && !h.eps[1].active);
     CHECK((h.regs[DSTS] & DSTS_DEVCTRLHLT) != 0);
   }
   {   // Stuck controller: DEVCTRLHLT never asserts -> sleepDisconnect returns false so clocks stay on.

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -152,7 +153,12 @@ struct FakeHal {
   void barrier() {}
   void dmaPublish(uint32_t, uint32_t) {}
   void dmaAcquire(uint32_t, uint32_t) {}
-  void udelay(unsigned us) { now += us; }
+  std::function<void(unsigned)> during;   // what the host does while the driver waits
+  void udelay(unsigned us)
+  {
+    now += us;
+    if (during) during(us);
+  }
   uint64_t nowUs() { return now; }
   uint8_t *dma() { return mem.data(); }
   uint64_t dmaPhys() { return base; }

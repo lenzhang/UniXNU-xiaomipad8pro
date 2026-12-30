@@ -69,7 +69,10 @@ struct CompositeHal : FakeHal {
     const bool command = offset >= depcmdBase(0) && offset < depcmdBase(kPhys) && (offset & 15) == 12;
     const unsigned phys = command ? (offset - depcmdBase(0)) / 16 : 0;
     const bool running = eps[phys].running;
-    if (offset == DCTL && (value & DCTL_CSFTRST)) checkActive(0);
+    if (offset == DCTL && (value & DCTL_CSFTRST)) {
+      checkActive(0);
+      transfers[0].ended += eps[0].running;   // the SETUP left armed up to the halt
+    }
     FakeHal::wr(offset, value);
     if (command && (value & 15) == CMD_STARTTRANSFER && eps[phys].running && !running) {
       ++transfers[phys].started;
@@ -83,8 +86,8 @@ struct CompositeHal : FakeHal {
     for (unsigned phys = 0; phys < kPhys; ++phys) {
       const auto &t = transfers[phys];
       const bool expected = (mask >> phys) & 1;
-      CHECK(eps[phys].running == expected);
-      CHECK(t.started == t.completed + t.ended + unsigned(expected));
+      CHECK(eps[phys].running == expected || (phys == 0 && (regs[DSTS] & DSTS_DEVCTRLHLT)));   // halted: EP0's goes with the soft reset
+      CHECK(t.started == t.completed + t.ended + unsigned(eps[phys].running));
       if (expected) checkDma(phys);
       else {
         const bool net = phys == kNetInPhys || phys == kNetOutPhys;

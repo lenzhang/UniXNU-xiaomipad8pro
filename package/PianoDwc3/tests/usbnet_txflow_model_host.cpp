@@ -557,7 +557,7 @@ static void sleepWake()
   s.h.wr(GEVNTSIZ, GEVNTSIZ_INTMASK | Layout::kEventBytes);
   CHECK(s.g.sleepDisconnect());
   expectTransfersRetired(s);
-  CHECK(!sleep.coreUsable() && !s.h.eps[0].active && (s.h.rd(DSTS) & DSTS_DEVCTRLHLT));
+  CHECK(!sleep.coreUsable() && !(s.h.trb(0)[3] & TRB_HWO) && (s.h.rd(DSTS) & DSTS_DEVCTRLHLT));
   for (auto phys : kNetEndpoints) CHECK(s.h.count(CMD_ENDTRANSFER, phys) == 1);
   postStaleCompletions(s.h);   // wake discards events from the old endpoints
 

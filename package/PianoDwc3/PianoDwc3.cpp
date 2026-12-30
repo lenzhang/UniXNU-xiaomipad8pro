@@ -2162,7 +2162,7 @@ void followPort(bool writable)
   const bool current = portWord(&word);
   // The bus is read (DCTL, DSTS) only when a detach could end the session now.
   const bool mayEnd = current && gFollow.counted && UsbcPresence::detaches(word) != gFollow.seen && UsbcPresence::empty(word);
-  const bool live = mayEnd && writable && gGadget.sessionLive();
+  const bool live = mayEnd && writable && gGadget.hostDrives();
   const uint32_t deferredBefore = gFollow.deferred;
   bool budgets = false;
   const FollowDo d = gFollow.step(current, word, live, writable, &budgets);
@@ -2903,7 +2903,8 @@ void usbThread(void *prepared, wait_result_t)
     }
     const bool logAgain = !gGadget.wedged() && logPump();
     gGadget.pump();
-    gGadget.tick(clocked && controllerAwake(), [] { return quiesceDeviceIrq(0) && controllerAwake() && glueClocked(); });
+    gGadget.tick(clocked && controllerAwake(), [] { return quiesceDeviceIrq(0) && controllerAwake() && glueClocked(); },
+                 [] { return !controllerAwake() || !glueClocked(); });
     if (gWedgeSimAtMs && nowNs() / 1000000 >= gWedgeSimAtMs) {
       gWedgeSimAtMs = 0;
       gGadget.markWedged("simulated: piano-usb-wedge-sim, as a timed-out endpoint command", gArgs.wedgeSim);
