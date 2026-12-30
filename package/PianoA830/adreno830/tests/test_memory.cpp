@@ -433,7 +433,7 @@ static unsigned chunkedBacking()
     reset();
     const uint64_t live=native_adreno_chunk_live;   /* the quarantined BO above left its chunks wired and counted */
     const uint64_t turned=native_adreno_chunk_stats[4];
-    CHECK(NativeAdrenoChunkBudgetBytes>=size_t(1)<<30);
+    CHECK(NativeAdrenoChunkBudgetBytes>=4*NativeAdrenoChunkMaxBoBytes);
     NativeAdrenoMemory held;
     CHECK(held.allocateChunked(2*chunk,36,2*chunk,false)==kIOReturnSuccess);
     CHECK(native_adreno_chunk_live==live+2*chunk);

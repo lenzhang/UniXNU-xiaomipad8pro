@@ -136,7 +136,7 @@ struct Process {
     }
     IOReturn alloc(uint64_t pages,uint32_t tag,uint64_t *handle)
     {
-        const NativeAdrenoAbiBoAlloc request{pages*Page,12,tag};
+        const NativeAdrenoAbiBoAlloc request{pages*Page,tag?12u:16u,tag};   /* W-412: only a 64 KiB aligned request takes runs */
         NativeAdrenoAbiBoAllocReply made{};
         const IOReturn status=client.dispatch(NativeAdrenoMethodBoAlloc,&request,sizeof request,&made,sizeof made,&ringClock);
         *handle=made.handle;

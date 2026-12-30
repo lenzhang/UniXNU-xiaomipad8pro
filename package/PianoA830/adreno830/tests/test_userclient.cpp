@@ -2080,19 +2080,22 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoFree fr{reply.handle};
         CHECK(p.client.freeBo(&fr)==kIOReturnSuccess && p.client.freeBo(&fr)==kIOReturnBadArgument);
         CHECK(native_adreno_chunk_stats[0]==bos+1 && native_adreno_chunk_stats[2]==offruns);
-        /* The size threshold applies even with a 4 KiB alignment request. */
+        /* W-412: only a 64 KiB aligned request of at most 32 MiB takes runs; the others go to the page list without a search. */
         NativeAdrenoAbiBoAlloc small{60u<<10,16,0};NativeAdrenoAbiBoAllocReply smallReply{};
         CHECK(p.client.allocBo(&small,&smallReply,&ringclock)==kIOReturnSuccess && !p.client.memoryOf(smallReply.handle)->chunked());
         NativeAdrenoAbiBoAlloc unaligned{128u<<10,12,0};NativeAdrenoAbiBoAllocReply unalignedReply{};
         CHECK(p.client.allocBo(&unaligned,&unalignedReply,&ringclock)==kIOReturnSuccess &&
-              p.client.memoryOf(unalignedReply.handle)->chunked());
-        CHECK(native_adreno_chunk_stats[0]==bos+2 && native_adreno_chunk_stats[3]==fell);
+              !p.client.memoryOf(unalignedReply.handle)->chunked());
+        NativeAdrenoAbiBoAlloc large{NativeAdrenoChunkMaxBoBytes+4096,16,0};NativeAdrenoAbiBoAllocReply largeReply{};
+        CHECK(p.client.allocBo(&large,&largeReply,&ringclock)==kIOReturnSuccess &&
+              !p.client.memoryOf(largeReply.handle)->chunked());
+        CHECK(native_adreno_chunk_stats[0]==bos+1 && native_adreno_chunk_stats[3]==fell);
         /* A fragmented system gives no 64 KiB block: the BO silently goes to the page list, counted as a fallback. */
         fixture.mode=Scattered;fixture.contiguous_limit=32u<<10;
         NativeAdrenoAbiBoAlloc hard{128u<<10,16,0};NativeAdrenoAbiBoAllocReply hardReply{};
         CHECK(p.client.allocBo(&hard,&hardReply,&ringclock)==kIOReturnSuccess && hardReply.handle);
         CHECK(!p.client.memoryOf(hardReply.handle)->chunked() && p.client.memoryOf(hardReply.handle)->spanCount()==32 &&
-              native_adreno_chunk_stats[3]==fell+1 && native_adreno_chunk_stats[0]==bos+2);
+              native_adreno_chunk_stats[3]==fell+1 && native_adreno_chunk_stats[0]==bos+1);
         fixture.contiguous_limit=0;fixture.mode=Contiguous;
         /* W-412: that failed search holds back the next ones: with runs to be had again the BO still takes the page list, unasked. */
         CHECK(native_adreno_contig_backoff[0]==NativeAdrenoChunkBytes);

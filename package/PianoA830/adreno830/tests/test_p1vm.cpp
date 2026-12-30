@@ -916,7 +916,7 @@ static void largeClientBuffers()
             if(now==Adjacent)fixture.next_physical=0x40000000+asked*group;
             if(++asked==4 && now==Miss)fixture.allocation_fail_count=1;
         };
-        NativeAdrenoAbiBoAlloc request{bytes,12,0};
+        NativeAdrenoAbiBoAlloc request{bytes,16,0};
         NativeAdrenoAbiBoAllocReply reply{};
         CHECK(!q.client.allocBo(&request,&reply,&q.clock) && reply.handle);
         fixture.allocation_hook=nullptr;fixture.contiguous_limit=0;
@@ -976,12 +976,9 @@ static void largeClientBuffers()
         down(q.p);
         std::printf("PASS: BoAlloc %zu MiB, %zu L2 blocks, %zu hinted groups, balanced BoFree\n",bytes>>20,blocks,hints);
     };
-    exercise(64u<<20,Adjacent,32,0);
-#ifdef ADRENO830_MACOS
-    exercise(1u<<30,Adjacent,512,0);   /* the upstream ABI stops at 256 MiB */
-#endif
-    exercise(64u<<20,Groups,0,1024);
-    exercise(64u<<20,Pages,0,0);
+    exercise(32u<<20,Adjacent,16,0);
+    exercise(32u<<20,Groups,0,512);
+    exercise(32u<<20,Pages,0,0);
     exercise(3*block,Miss,0,3);
     native_adreno_contig_backoff[0]=0;
 }
@@ -1001,20 +998,24 @@ static void failedRunSearches()
         if(!(options&kIOMemoryPhysicallyContiguous))return;
         ++searches;largest=n>largest?n:largest;
     };
-    uint64_t handles[4]={};
-    for(auto &handle:handles) {
-        NativeAdrenoAbiBoAlloc request{54u<<20,12,0};
+    uint64_t handles[8]={};
+    unsigned made=0;
+    const auto take=[&](size_t bytes,uint32_t align) {
+        NativeAdrenoAbiBoAlloc request{bytes,align,0};
         NativeAdrenoAbiBoAllocReply reply{};
         CHECK(!q.client.allocBo(&request,&reply,&q.clock) && reply.handle);
-        handle=reply.handle;
-    }
+        handles[made++]=reply.handle;
+    };
+    for(unsigned i=0;i<2;++i) {take(54u<<20,12);take(54u<<20,21);}   /* render targets: the page list, whatever the alignment */
+    OK(!searches);
+    for(unsigned i=0;i<4;++i)take(2u<<20,21);                        /* the engine's slabs */
     fixture.allocation_hook=nullptr;fixture.contiguous_limit=0;
     OK(searches==1 && largest==NativeAdrenoChunkBytes);
     for(const auto handle:handles)CHECK(!q.free(q.client,handle));
     native_adreno_contig_backoff[0]=0;
     CHECK(!q.client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
     down(q.p);
-    std::puts("PASS: four 54 MiB BOs on memory without a run cost one 64 KiB search");
+    std::puts("PASS: on memory without a run 54 MiB BOs cost no search and four slabs one of 64 KiB");
 }
 
 /* Exercise the same level and pending-shortage state as the publish callback.
@@ -1035,7 +1036,7 @@ static void pressureFallback()
     static unsigned attempts;
     for(Mode test:{Warning,Urgent,Critical,Shortage,DuringBlocks,BeforeScatter}) {
         mode=test;attempts=0;native_adreno_contig_backoff[0]=0;
-        const size_t bytes=test==Warning?64u<<20:2*block;
+        const size_t bytes=test==Warning?32u<<20:2*block;
         const unsigned created=fixture.created,released=fixture.released,prepared=fixture.prepared,completed=fixture.completed;
         native_adreno_pressure.note(test==Warning?NativeAdrenoPressureWarning:test==Urgent?NativeAdrenoPressureUrgent:
             test==Critical?NativeAdrenoPressureCritical:NativeAdrenoPressureNormal,test==Shortage);
@@ -1048,7 +1049,7 @@ static void pressureFallback()
                 if(attempts==2)native_adreno_pressure.note(NativeAdrenoPressureNormal,true);
             }
         };
-        NativeAdrenoAbiBoAlloc request{bytes,12,test==Critical?uint32_t(NativeAdrenoBoAllocGpuPrivate):0u};
+        NativeAdrenoAbiBoAlloc request{bytes,16,test==Critical?uint32_t(NativeAdrenoBoAllocGpuPrivate):0u};
         NativeAdrenoAbiBoAllocReply reply{};
         CHECK(!q.client.allocBo(&request,&reply,&q.clock) && reply.handle);
         fixture.allocation_hook=nullptr;

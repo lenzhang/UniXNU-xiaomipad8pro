@@ -567,9 +567,9 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
      * Match the client CPU view and the S8 policy on both allocation paths. */
     const bool wc=native_adreno_wc_enabled && NativeAdrenoVm::coherence()<NativeAdrenoCoherenceCached;
     bool pageable=vm_->paged() || NativeAdrenoMemory::unmappedUser();
-    /* BoMap fixes the address later, independently of the BoAlloc hint. This also
-     * serves ordinary 4 KiB requests and GPU-private weights on the paged VM. */
-    if(!contiguous && NativeAdrenoMemory::chunkedUser() && request->bytes>=NativeAdrenoChunkBytes) {
+    /* The request's alignment is the client's word that its address can use a 64 KiB run (NativeAdrenoMemory.h). */
+    if(!contiguous && NativeAdrenoMemory::chunkedUser() && request->bytes>=NativeAdrenoChunkBytes &&
+        request->bytes<=NativeAdrenoChunkMaxBoBytes && request->align_log2>=NativeAdrenoChunkAlignLog2) {
         p0b_path=NativeAdrenoPathUser;
         /* A 64 KiB run the system could not give is the same failed search as below, so the same 5 s without asking follow it. */
         status=kIOReturnNoMemory;
