@@ -48,15 +48,15 @@ def interface():
 def unit_address():
     """The tablet's factory address, 'aa:bb:...', or None. This board's radio firmware reports zeros (docs/drivers/wifi.md): stock
     Android and macOS take the address from wlan/wlan_mac.bin of the persist partition, which is only read here."""
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         if subprocess.run(['mount', '-t', 'ext4', '-o', 'ro,noload', PERSIST, folder], stderr=subprocess.DEVNULL).returncode:
             return None
         try:
             found = re.match(r'wlan0=([0-9A-Fa-f]{12})\s', (Path(folder) / 'wlan/wlan_mac.bin').read_text() + '\n')
-        except OSError:
+        except (OSError, ValueError):
             return None
         finally:
-            subprocess.run(['umount', folder], check=True)
+            subprocess.run(['umount', folder])
     return found and bytes.fromhex(found[1]).hex(':')
 
 
@@ -68,7 +68,7 @@ class Supplicant:
             CONF.parent.mkdir(parents=True, exist_ok=True)
             CONF.write_text(f'ctrl_interface={CTRL}\nupdate_config=0\n')
             if address := unit_address():
-                subprocess.run(['ip', 'link', 'set', ifname, 'address', address], check=True)
+                subprocess.run(['ip', 'link', 'set', ifname, 'address', address])   # a join works with another one too
             subprocess.run(['ip', 'link', 'set', ifname, 'up'], check=True)
             subprocess.run(['wpa_supplicant', '-B', '-i', ifname, '-c', CONF, '-P', '/run/wpa_supplicant.pid'],
                            check=True, stdout=subprocess.DEVNULL)

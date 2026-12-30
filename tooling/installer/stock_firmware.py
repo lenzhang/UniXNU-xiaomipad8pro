@@ -181,9 +181,12 @@ class Stock:
     def close(self):
         self.resolved.clear()
         for partition in reversed(list(self.mounted)):
-            self.shell.run(f'umount {MOUNTS}/{partition}')
-            self.unmap(partition)
             del self.mounted[partition]
+            try:
+                self.shell.run(f'umount {MOUNTS}/{partition}')
+                self.unmap(partition)
+            except RuntimeError as error:   # what was read is read; the installer clears its own mounts before it writes the table
+                print(f'WARNING {partition} is still in use: {" ".join(str(error).split())}', flush=True)
 
     def unmap(self, partition):
         self.shell.run(f'[ ! -e /dev/mapper/stock-{partition} ] || {{ dmsetup remove stock-{partition}; dmsetup mknodes; }}')

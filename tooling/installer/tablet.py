@@ -1170,9 +1170,9 @@ class TabletInstaller(Environment):
             self.channel.download('/run/sensors/persist.tar', stage / 'persist.tar')
             with stock_firmware.stock(self.channel) as reader:
                 return sensors.build(text, stage, reader)
-        except (RuntimeError, ValueError, tarfile.TarError) as error:
+        except Exception as error:   # whatever it is: no part of this is needed to install or to start
             shutil.rmtree(stage, ignore_errors=True)
-            print('WARNING No sensor pack was built: ' + ' '.join(str(error).split()), flush=True)
+            print(f'WARNING No sensor pack was built: {type(error).__name__}: ' + ' '.join(str(error).split()), flush=True)
             print('WARNING macOS works without it, but automatic brightness and automatic rotation stay off. The next update tries again',
                   flush=True)
             return None
@@ -1188,7 +1188,8 @@ class TabletInstaller(Environment):
         """The Wi-Fi address this tablet left the factory with, which Android keeps in persist; None when it has none there."""
         try:
             address = self.channel.run('piano-net address', timeout=60, quiet=True).strip()
-        except RuntimeError:
+        except Exception as error:
+            print(f'piano-net address: {type(error).__name__}', flush=True)
             address = ''
         if re.fullmatch(r'[0-9a-f]{12}', address):
             return address
