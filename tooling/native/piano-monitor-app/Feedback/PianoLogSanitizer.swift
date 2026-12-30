@@ -92,6 +92,8 @@ struct PianoLogSanitizer {
   }
 
   private static let value = #"("(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=[\r\n]|\Z))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|(?=[\r\n]|\Z))|"#
+  // Unquoted profile values may contain spaces, commas and semicolons. Stop at the next field or line.
+  private static let bare = #"(?![ \t])[^\r\n]+?(?=[,; \t][ \t]?(?:[\w.-]+[=:]|(?:ch|channel|rssi)[ \t]+-?\d)|[\r\n]|\Z))"#
 
   // A pattern that does not compile must stop the program, not drop a privacy rule.
   private static let preIPv6Rules: [Rule] = compile([
@@ -99,20 +101,20 @@ struct PianoLogSanitizer {
     (#"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"#, "<REDACTED_TOKEN>"),
     (#"(?i)\b((?:Bearer|Authorization:[ \t]*Basic)[ \t]+)[A-Za-z0-9._~\-+/=]+"#, "$1<REDACTED>"),
     (#"\bsk-[A-Za-z0-9_\-]{20,}"#, "<REDACTED_TOKEN>"),
-    (#"(?i)(["']?\b(?:psk|passphrase|password|passwd|secret|(?:(?:access|refresh|auth|id)[_-]?)?token|api[_-]?key)\b["']?[ \t]*[=:][ \t]*)"# + value + #"(?!<REDACTED>)[^\s,;}]+(?:[ \t]+(?![\w.-]+[=:])[^\s,;}]+)*)"#, "$1<REDACTED>"),
-    (#"(?i)(["']?(?<!piano-wifi-)\b(?:ssid|bssid|ssid_str|network name)\b["']?[ \t]*[=:][ \t]*)"# + value + #"(?!<SSID>)[^\s,;}]+(?:[ \t]+(?![\w.-]+[=:])[^\s,;}]+)*)"#, "$1<SSID>"),
+    (#"(?i)(["']?\b(?:psk|passphrase|password|passwd|secret|(?:(?:access|refresh|auth|oauth|id|session)[_-]?)?token|api[_-]?key)\b["']?[ \t]*[=:][ \t]*)"# + value + #"(?!<REDACTED>)"# + bare, "$1<REDACTED>"),
+    (#"(?i)(["']?\b(?:ssid|(?<!piano-wifi-)bssid|ssid_str|network name)\b["']?[ \t]*[=:][ \t]*)"# + value + #"(?!<SSID>)"# + bare, "$1<SSID>"),
     // PianoWifi's scan lines, which name the networks only with piano-wifi-bssid=1.
-    (#"(\bnetwork \d+: a name )"[^\r\n]*?"(?= (?:\(it does not say its name\))|, bssid|[\r\n]|\Z)"#, "$1<SSID>"),
+    (#"(\bnetwork \d+: a name )"[^\r\n]*?"(?= \(it does not say its name\)|, bssid|[\r\n]|\Z)"#, "$1<SSID>"),
     (#"(?i)(["']?(?:\b(?:androidboot\.|ro\.(?:boot\.)?)?serial(?:no|[-_ ]?number)?|\bIOPlatformSerialNumber|\bIOPlatformUUID|\bplatform-uuid|\bunique-?chip-?id|\becid|\bmlb(?:sn|-serial-number)?|\bimei\d?|\bmeid|\boaid|\bcrashReporter[ _-]?Key|\bdeviceIdentifierForVendor)\b["']?[ \t]*(?:[=:]|[ \t](?=[0-9a-f]{8,}\b|(?=[a-z0-9]*\d)[a-z0-9]{8,}\b))[ \t]*)"#
       + value + #"<(?!SERIAL)[^>\r\n]*>|(?!<SERIAL>)[^\s,;}]+)"#, "$1<SERIAL>"),
     (#"(?i)(["']?\bapple[ _-]?(?:id|account)\b["']?[ \t]*[=:][ \t]*)"# + value + #"(?!<EMAIL>)(?:\+?\d[\d ().-]{6,}\d|[^\s,;}]+))"#, "$1<EMAIL>"),
-    (#"(?i)(["']?\b(?:mac(?:[-_ ]?address)?(?:-wifi\d+)?|wifi-address|bluetooth-address|rom)\b["']?[ \t]*[=:][ \t]*)(?:["'<]?[0-9a-f]{12}["'>]?(?![0-9a-f]))"#, "$1<MAC>"),
+    (#"(?i)(["']?\b(?:mac(?:[-_ ]?address)?(?:-wifi\d+)?|wifi-address|bluetooth-address|rom)\b["']?[ \t]*[=:][ \t]*)(?:["'<]?(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[-:]){5}[0-9a-f]{2})["'>]?(?![0-9a-f]))"#, "$1<MAC>"),
     // Only from a word's start: on one endless word (a hex dump) every other start would cost its whole length again.
     (#"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#, "<EMAIL>"),
     // The Windows form first, so that C:/Users/First Last is one name.  // privacy-scan: ok (an example)
     (#"(?i)(\b[A-Z]:[\\/]Users[\\/])[^\\/\r\n<>"']+"#, "$1<user>"),
     // Apple's .ips files write each slash as "\/".
-    (#"(?i)(\\?/Users\\?/)(?!Shared(?![A-Za-z0-9._\-])|<user>)[^\\/\s"'<>:,;)]+"#, "$1<user>"),
+    (#"(?i)(\\?/Users\\?/)(?!Shared(?![A-Za-z0-9._\-])|<user>)[^\\/\s"'<>:,;)]+(?:(?:[ \t]+[^\\/\s"'<>:,;)]+)+(?=\\?/))?"#, "$1<user>"),
     (#"(\\?/home\\?/)(?!<user>)[^\\/\s"'<>:,;)]+"#, "$1<user>"),
     (#"(?i)(\bunit[=:][ \t]*|\bXiaomi[- ]Pad[- ]8[- ]Pro[- ]?\(?|\b(?:piano|Mac(?:Book)?)(?:-| ?\())[0-9a-f]{4}(?![0-9A-Za-z])"#, "$1<UNIT>"),
     // '-' before ':' in the class: ICU reads "[:" as the start of a POSIX class.

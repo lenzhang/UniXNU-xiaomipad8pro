@@ -46,6 +46,9 @@
     {"text": "Apple ID: +1 (555) 010-1234, signed in", "gone": ["555", "1234"], "kept": ["signed in"]},
     {"text": "addr:fe80::1c2d:3e4f%en0 peer=[2001:db8::dead]:443", "gone": ["1c2d", "3e4f", "db8", "dead"], "kept": [":443"]},
     {"text": "peer 192.0.2.55:1234 from ::ffff:192.0.2.44", "gone": ["192.0.2"], "kept": [":1234"]},
+    {"text": "ssid=Lab, West;5G channel=48\npsk=alpha,second;third}!", "gone": ["Lab", "West", "5G", "alpha", "second", "third"], "kept": ["channel=48"]},
+    {"text": "MAC:02:00:5e:aa:bb:cc status=up", "gone": ["02:00", "aa:bb"], "kept": ["status=up"]},
+    {"text": "path=/Users/Fake Name/Desktop/thing", "gone": ["Fake", "Name"], "kept": ["/Desktop/thing"]},
     {"text": "file:///users/ExampleName/Desktop/x", "gone": ["ExampleName"], "kept": ["/Desktop/x"]}
   ],
   "keeps": [

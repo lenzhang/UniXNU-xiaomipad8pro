@@ -22,23 +22,25 @@ MAX_LOG = 4 << 20
 TIMEOUT = 60
 
 VALUE = r'''("(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=[\r\n]|\Z))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|(?=[\r\n]|\Z))|'''
+# Unquoted profile values may contain spaces, commas and semicolons. Stop at the next field or line.
+BARE = r'(?![ \t])[^\r\n]+?(?=[,; \t][ \t]?(?:[\w.-]+[=:]|(?:ch|channel|rssi)[ \t]+-?\d)|[\r\n]|\Z))'
 OCTET = r'(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)'
 RULES = [(re.compile(pattern, re.ASCII), to) for pattern, to in (
     (r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)', '<REDACTED_PRIVATE_KEY>'),
     (r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b', '<REDACTED_TOKEN>'),
     (r'(?i)\b((?:Bearer|Authorization:[ \t]*Basic)[ \t]+)[A-Za-z0-9._~\-+/=]+', r'\1<REDACTED>'),
     (r'\bsk-[A-Za-z0-9_\-]{20,}', '<REDACTED_TOKEN>'),
-    (r'''(?i)(["']?\b(?:psk|passphrase|password|passwd|secret|(?:(?:access|refresh|auth|id)[_-]?)?token|api[_-]?key)\b["']?[ \t]*[=:][ \t]*)''' + VALUE + r'(?!<REDACTED>)[^\s,;}]+(?:[ \t]+(?![\w.-]+[=:])[^\s,;}]+)*)', r'\1<REDACTED>'),
-    (r'''(?i)(["']?(?<!piano-wifi-)\b(?:ssid|bssid|ssid_str|network name)\b["']?[ \t]*[=:][ \t]*)''' + VALUE + r'(?!<SSID>)[^\s,;}]+(?:[ \t]+(?![\w.-]+[=:])[^\s,;}]+)*)', r'\1<SSID>'),
-    (r'(\bnetwork \d+: a name )"[^\r\n]*?"(?= (?:\(it does not say its name\))|, bssid|[\r\n]|\Z)', r'\1<SSID>'),
+    (r'''(?i)(["']?\b(?:psk|passphrase|password|passwd|secret|(?:(?:access|refresh|auth|oauth|id|session)[_-]?)?token|api[_-]?key)\b["']?[ \t]*[=:][ \t]*)''' + VALUE + r'(?!<REDACTED>)' + BARE, r'\1<REDACTED>'),
+    (r'''(?i)(["']?\b(?:ssid|(?<!piano-wifi-)bssid|ssid_str|network name)\b["']?[ \t]*[=:][ \t]*)''' + VALUE + r'(?!<SSID>)' + BARE, r'\1<SSID>'),
+    (r'(\bnetwork \d+: a name )"[^\r\n]*?"(?= \(it does not say its name\)|, bssid|[\r\n]|\Z)', r'\1<SSID>'),
     (r'''(?i)(["']?(?:\b(?:androidboot\.|ro\.(?:boot\.)?)?serial(?:no|[-_ ]?number)?|\bIOPlatformSerialNumber|\bIOPlatformUUID|\bplatform-uuid|\bunique-?chip-?id'''
      r'''|\becid|\bmlb(?:sn|-serial-number)?|\bimei\d?|\bmeid|\boaid|\bcrashReporter[ _-]?Key|\bdeviceIdentifierForVendor)\b["']?[ \t]*(?:[=:]|[ \t](?=[0-9a-f]{8,}\b|(?=[a-z0-9]*\d)[a-z0-9]{8,}\b))[ \t]*)'''
      + VALUE + r'<(?!SERIAL)[^>\r\n]*>|(?!<SERIAL>)[^\s,;}]+)', r'\1<SERIAL>'),
     (r'''(?i)(["']?\bapple[ _-]?(?:id|account)\b["']?[ \t]*[=:][ \t]*)''' + VALUE + r'''(?!<EMAIL>)(?:\+?\d[\d ().-]{6,}\d|[^\s,;}]+))''', r'\1<EMAIL>'),
-    (r'''(?i)(["']?\b(?:mac(?:[-_ ]?address)?(?:-wifi\d+)?|wifi-address|bluetooth-address|rom)\b["']?[ \t]*[=:][ \t]*)''' + r'''(?:["'<]?[0-9a-f]{12}["'>]?(?![0-9a-f]))''', r'\1<MAC>'),
+    (r'''(?i)(["']?\b(?:mac(?:[-_ ]?address)?(?:-wifi\d+)?|wifi-address|bluetooth-address|rom)\b["']?[ \t]*[=:][ \t]*)(?:["'<]?(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[-:]){5}[0-9a-f]{2})["'>]?(?![0-9a-f]))''', r'\1<MAC>'),
     (r'(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}', '<EMAIL>'),
     (r'''(?i)(\b[A-Z]:[\\/]Users[\\/])[^\\/\r\n<>"']+''', r'\1<user>'),
-    (r'''(?i)(\\?/Users\\?/)(?!Shared(?![A-Za-z0-9._\-])|<user>)[^\\/\s"'<>:,;)]+''', r'\1<user>'),
+    (r'''(?i)(\\?/Users\\?/)(?!Shared(?![A-Za-z0-9._\-])|<user>)[^\\/\s"'<>:,;)]+(?:(?:[ \t]+[^\\/\s"'<>:,;)]+)+(?=\\?/))?''', r'\1<user>'),
     (r'''(\\?/home\\?/)(?!<user>)[^\\/\s"'<>:,;)]+''', r'\1<user>'),
     (r'(?i)(\bunit[=:][ \t]*|\bXiaomi[- ]Pad[- ]8[- ]Pro[- ]?\(?|\b(?:piano|Mac(?:Book)?)(?:-| ?\())[0-9a-f]{4}(?![0-9A-Za-z])', r'\1<UNIT>'),
     (r'(?<![0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{2}[-:]){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4})(?![0-9A-Fa-f:])', '<MAC>'),

@@ -1,15 +1,22 @@
 # Problem feedback
 
-A user reports a problem with 问题反馈 in PianoMonitor, or with 提交反馈 on the installer's error page. Nothing is sent before
-that button is pressed: there is no ping, no timer and no crash upload. After sending, the user sees one line and has no code to keep.
+In PianoMonitor, open 问题反馈, choose a category and press 提交反馈 to send a report. Opening Control Center, recording,
+previewing and saving are local. Release checks have their own explicit controls. On the installer's error page, 提交反馈
+sends a snapshot of the installation log. Enter defaults to retrying installation. Neither client pings the inbox, follows
+redirects or retries a failed submission automatically.
 
-- `endpoint`: the inbox's address, one https line. The app gets it at build time, the installer reads it. While it is empty, the
-  app saves the bundle to the Desktop and the installer shows no button.
-- `pii-vectors.json`: made-up identity values that must disappear, and texts that must not change. The app's, the installer's and the
-  inbox's redaction are tested on this one file; the inbox (a Cloudflare Worker, outside this repository) has a copy.
+- `endpoint` contains one HTTPS address. The app gets it at build time and the installer reads it at runtime. If it is
+  empty, the installer hides the button. An empty address or failed upload makes the app save the same redacted archive
+  to the Desktop, falling back to `~/Library/Logs/PianoMonitor` if needed. The result names the folder and file.
+- `pii-vectors.json` contains synthetic values that must disappear and diagnostics that must survive. Both clients run
+  these cases. The Cloudflare Worker lives outside this repository and maintains its own copy. It scrubs the metadata
+  fields and stores the archive as received, so both clients must redact the contents and filenames before sending.
 
-What a bundle holds: `SUMMARY.md`, `meta.json`, the read-only `machdep.piano_*` states, the ten-second ring of this boot and the two
-before it, the previous boot's console, crash, panic and hang reports macOS has already written, the process list without
-arguments, and five minutes of the filtered unified log (or the time of the recording). The app shows all file names and the summary before sending. At most 3 MiB;
-the largest file is left out first. No stack tool runs (spindump, sample, sysdiagnose, ktrace) and no input method's log is read.
-The inbox deletes bundles and contact names after 30 days and never reads the sender's address.
+The app's preview shows the summary and file list. The bundle includes `SUMMARY.md`, `meta.json`, read-only
+`machdep.piano_*` states, ten-second readings from up to three boots, the previous boot's console, selected existing
+crash, panic and hang reports, process names without arguments, and five minutes of filtered unified logs or the
+recording interval. No stack tool runs. Input method processes and key events are filtered out. The largest optional
+file is dropped first to meet the 3 MiB limit. Installer bundles contain only `meta.json` and the redacted `install.log`.
+
+The inbox's expiry job deletes bundles and clears contact names after the configured retention period. Other metadata,
+including the description and crash headlines, remains. Avoid writing personal details in free text.
