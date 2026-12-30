@@ -245,6 +245,49 @@ int main(int argc, char **argv) {
                     }
                 }
 
+                // Floating Mini Keyboard (~410 pt wide) with top-corner flick legends, bottom drag bar and CapChosen flick preview.
+                if (s == 0) {
+                    const TouchRect miniSz = touch_mini_size((float)screen.width, (float)screen.height);
+                    TouchBoard *mini = [[TouchBoard alloc] initWithFrame:NSMakeRect(0, 0, miniSz.w, miniSz.h)];
+                    mini.floating = YES;
+                    mini.appearance = board.appearance;
+                    NSDictionary *strokes = touchStrokes(layout, NO);
+                    [mini showLegends:plain upper:upper];
+                    [mini showFlickLegends:touchFlickLegends(layout, 0, strokes)];
+                    TouchHands miniHands = {0};
+                    [mini showHands:&miniHands capsLock:NO];
+                    NSBitmapImageRep *miniRest = pictures[@"mini"] = screenWith(mini, screen, dark);
+                    const CGFloat miniTop = screen.height - miniSz.h;
+                    const float miniKeysH = [mini keysHeight];
+                    for (unsigned key = 0; key < kTouchKeyCount; ++key) {
+                        const TouchRect r = touch_rect(key, kTouchWhole, miniSz.w, miniKeysH);
+                        const CGFloat cap = gray(miniRest, r.x + r.w / 2, miniTop + r.y + r.h * 0.09);
+                        const BOOL word = kTouchKeys[key].name && kTouchKeys[key].usage != kTouchSpace;
+                        assert(dark ? cap < (word ? 0.35 : 0.5) : cap > (word ? 0.65 : 0.97));
+                    }
+                    // Bottom drag bar grabber pill stands out from the bar background.
+                    const CGFloat barBg = gray(miniRest, 40, screen.height - kTouchMiniBarHeight * 0.5);
+                    const CGFloat barPill = gray(miniRest, miniSz.w * 0.5, screen.height - kTouchMiniBarHeight * 0.5);
+                    assert(fabs(barPill - barBg) > 0.04);
+
+                    // Downward flick on Q highlights the key with CapChosen and zero extra layers or animations.
+                    NSMutableArray *miniBefore = [NSMutableArray new], *miniAfter = [NSMutableArray new];
+                    collect(mini.layer, miniBefore);
+                    const unsigned qKey = keyOf(0x14);
+                    touch_press(&miniHands, qKey, 20, 20, true);
+                    touch_arm_flick(&miniHands, true);
+                    touch_move(&miniHands, qKey, kTouchWhole, 20, 44, miniSz.w, miniKeysH);
+                    assert(miniHands.kind == TOUCH_FLICK);
+                    [mini showHands:&miniHands capsLock:NO];
+                    NSBitmapImageRep *miniFlick = pictures[@"mini-flick"] = screenWith(mini, screen, dark);
+                    const TouchRect qr = touch_rect(qKey, kTouchWhole, miniSz.w, miniKeysH);
+                    assert(fabs(gray(miniFlick, qr.x + qr.w / 2, miniTop + qr.y + qr.h * 0.09) -
+                                gray(miniRest, qr.x + qr.w / 2, miniTop + qr.y + qr.h * 0.09)) > 0.08);
+                    collect(mini.layer, miniAfter);
+                    assert([miniBefore isEqual:miniAfter]);
+                    for (CALayer *l in miniAfter) assert(!l.animationKeys.count && !l.shadowOpacity && !l.mask && !l.filters && !l.backgroundFilters);
+                }
+
                 if (argc > 2)
                     for (NSString *what in pictures) {
                         NSString *file = [NSString stringWithFormat:@"%s/%@-%@-%@.png", argv[2], screens[s].name, dark ? @"dark" : @"light", what];

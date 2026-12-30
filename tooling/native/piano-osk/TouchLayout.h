@@ -13,6 +13,27 @@ static const struct {
     {"o", "ôöòóœøōõ"}, {"s", "ßśš"}, {"u", "ûüùúū"},   {"y", "ÿ"},      {"z", "žźż"},
 };
 
+// iPadOS-style downward key flicks on the three letter rows: Q..P -> 1..0, A..L and Z..M -> common symbols.
+static const struct {
+    uint8_t usage;
+    const char *text;
+} kTouchFlicks[] = {
+    {0x14, "1"}, {0x1a, "2"}, {0x08, "3"}, {0x15, "4"}, {0x17, "5"},
+    {0x1c, "6"}, {0x18, "7"}, {0x0c, "8"}, {0x12, "9"}, {0x13, "0"},
+    {0x04, "@"}, {0x16, "#"}, {0x07, "$"}, {0x09, "&"}, {0x0a, "*"},
+    {0x0b, "("}, {0x0d, ")"}, {0x0e, "'"}, {0x0f, "\""},
+    {0x1d, "%"}, {0x1b, "-"}, {0x06, "+"}, {0x19, "="}, {0x05, "/"},
+    {0x11, ";"}, {0x10, ":"},
+};
+
+static inline NSString *touchFlickText(unsigned key) {
+    if (key >= kTouchKeyCount) return @"";
+    const uint8_t usage = kTouchKeys[key].usage;
+    for (size_t i = 0; i < sizeof(kTouchFlicks) / sizeof(*kTouchFlicks); ++i)
+        if (kTouchFlicks[i].usage == usage) return @(kTouchFlicks[i].text);
+    return @"";
+}
+
 // The text of a key with these modifiers of HIToolbox. DEAD: the state of a dead key before it, and after; NULL: a dead key says its
 // own accent.
 static inline NSString *touchText(NSData *layout, unsigned key, UInt32 modifiers, UInt32 *dead) {
@@ -87,4 +108,25 @@ static inline NSArray<NSString *> *touchForms(NSString *letter, NSDictionary<NSS
         }
     }
     return forms;
+}
+
+// Subtle top-corner downward-flick legends on letter keys whose flick character the active layout can type.
+static inline NSArray<NSString *> *touchFlickLegends(NSData *layout,
+                                                     UInt32 modifiers,
+                                                     NSDictionary<NSString *, NSData *> *strokes) {
+    NSMutableArray *flicks = [NSMutableArray new];
+    for (unsigned key = 0; key < kTouchKeyCount; ++key) {
+        if (modifiers || kTouchKeys[key].mac == kTouchNoCode) {
+            [flicks addObject:@""];
+            continue;
+        }
+        NSString *plain = touchText(layout, key, 0, NULL), *shifted = touchText(layout, key, shiftKey, NULL);
+        if (![plain.uppercaseString isEqual:shifted]) {
+            [flicks addObject:@""];
+            continue;
+        }
+        NSString *flick = touchFlickText(key);
+        [flicks addObject:(flick.length && (!strokes || strokes[flick])) ? flick : @""];
+    }
+    return flicks;
 }

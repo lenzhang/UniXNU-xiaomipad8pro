@@ -2,12 +2,15 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026 Leo Zhang. All rights reserved.
 # The on-screen keyboard (configs/userland.toml unit piano-osk): piano-osk, the task that decides which keyboard there is, and
-# PianoTouchKeyboard.app, the on-screen keyboard for loginwindow, lock screen and desktop. Thin arm64, macOS 14+, signed ad hoc;
+# PianoTouchKeyboard.app, the on-screen keyboard for loginwindow, lock screen and desktop (with floating pinch mini mode, key flicks,
+# quick-restore pill, touch text-selection handles/action bar and 3-finger fullscreen pull). Thin arm64e, macOS 14+, signed ad hoc;
 # AMFI runs a file with one of these entitlements only when its CDHash, which goes to stderr, is in the trust cache:
 #   piano-osk             com.apple.private.accessibility.visuals: Universal Access starts and stops Assistive Control for it;
 #                         com.apple.private.tcc.allow [kTCCServiceListenEvent]: display-wake HID listener while locked or dark
 #   PianoTouchKeyboard    com.apple.developer.hid.virtual.device: IOHIDUserDevice makes it a keyboard;
-#                         com.apple.private.SkyLight.accessibility.ui: window space above the lock screen (level 400)
+#                         com.apple.private.SkyLight.accessibility.ui: window space above the lock screen (level 400);
+#                         com.apple.private.tcc.allow [kTCCServiceAccessibility, kTCCServiceListenEvent, kTCCServicePostEvent]:
+#                         desktop touch text-selection bounds/handles and 3-finger fullscreen exit/split
 #   usage: build.sh OUTDIR
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
@@ -24,7 +27,7 @@ link() {   # link "SOURCE..." OUTPUT FRAMEWORK...
   for source in $1; do sources+=("$H/$source"); done
   shift 2
   for framework in Carbon CoreFoundation CoreGraphics Foundation IOKit AppKit "$@"; do args+=(-framework "$framework"); done
-  xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -fobjc-arc -O2 -Wall -Wextra -Werror \
+  xcrun --sdk macosx clang -arch arm64e -mmacosx-version-min=14.0 -fobjc-arc -O2 -Wall -Wextra -Werror \
     -F"$sdk/System/Library/PrivateFrameworks" \
     -DTOUCH_KEYBOARD_ID="\"$id\"" -DTOUCH_KEYBOARD_PRODUCT='"PianoTouchKeyboard"' \
     -DTOUCH_KEYBOARD_APP='"/Library/Input Methods/PianoTouchKeyboard.app"' "${sources[@]}" "${args[@]}" -o "$output"
@@ -54,6 +57,14 @@ cat > "$work/keyboard.entitlements" <<'EOF'
   <true/>
   <key>com.apple.private.SkyLight.accessibility.ui</key>
   <true/>
+  <key>com.apple.private.security.no-container</key>
+  <true/>
+  <key>com.apple.private.tcc.allow</key>
+  <array>
+    <string>kTCCServiceAccessibility</string>
+    <string>kTCCServiceListenEvent</string>
+    <string>kTCCServicePostEvent</string>
+  </array>
 </dict>
 </plist>
 EOF
@@ -65,7 +76,7 @@ sign() {   # sign ENTITLEMENTS-PLIST IDENTIFIER TARGET
 link piano-osk.m "$work/piano-osk"
 sign "$work/osk.entitlements" com.unixnu.piano.osk "$work/piano-osk"
 mv -f "$work/piano-osk" "$O/piano-osk"
-link 'TouchKeyboard.m TouchBoard.m' "$app/Contents/MacOS/PianoTouchKeyboard" InputMethodKit QuartzCore SkyLight
+link 'TouchKeyboard.m TouchBoard.m TouchAssist.m' "$app/Contents/MacOS/PianoTouchKeyboard" ApplicationServices InputMethodKit QuartzCore SkyLight
 install -m 0644 "$H/Info.plist" "$app/Contents/Info.plist"
 for language in en zh-Hans; do
   mkdir -p "$app/Contents/Resources/$language.lproj"

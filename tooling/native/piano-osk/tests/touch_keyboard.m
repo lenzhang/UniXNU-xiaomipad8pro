@@ -40,6 +40,30 @@ static IOReturn takeReport(const uint8_t *report, CFIndex length) {
 - (instancetype)initWithName:(NSString *)name bundleIdentifier:(NSString *)identifier { (void)name, (void)identifier; return [self init]; }
 @end
 static NSMutableDictionary<NSString *, NSNumber *> *hostDefaults;
+static NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, id> *> *hostCfPrefs;
+static void hostCFPrefsSet(CFStringRef key, CFPropertyListRef value, CFStringRef appID) {
+    if (!key || !appID) return;
+    if (!hostCfPrefs) hostCfPrefs = [NSMutableDictionary new];
+    NSString *dom = (__bridge NSString *)appID;
+    if (!hostCfPrefs[dom]) hostCfPrefs[dom] = [NSMutableDictionary new];
+    if (value) hostCfPrefs[dom][(__bridge NSString *)key] = (__bridge id)value;
+    else [hostCfPrefs[dom] removeObjectForKey:(__bridge NSString *)key];
+}
+static CFPropertyListRef hostCFPrefsCopy(CFStringRef key, CFStringRef appID) {
+    if (!key || !appID) return NULL;
+    id val = hostCfPrefs[(__bridge NSString *)appID][(__bridge NSString *)key];
+    return val ? CFBridgingRetain(val) : NULL;
+}
+static Boolean hostCFPrefsGetBool(CFStringRef key, CFStringRef appID, Boolean *exists) {
+    id val = (key && appID) ? hostCfPrefs[(__bridge NSString *)appID][(__bridge NSString *)key] : nil;
+    if ([val isKindOfClass:NSNumber.class]) {
+        if (exists) *exists = true;
+        return [(NSNumber *)val boolValue] ? true : false;
+    }
+    if (exists) *exists = false;
+    return false;
+}
+static Boolean hostCFPrefsSync(CFStringRef appID) { (void)appID; return true; }
 @interface NoDefaults : NSObject
 + (instancetype)standardUserDefaults;
 - (BOOL)boolForKey:(NSString *)key;
@@ -80,17 +104,32 @@ static void (^hostTouchMonitor)(void);
 static void (^hostMouseMonitor)(NSEvent *);
 static void (^hostScreenshotMonitor)(void);
 static void hostWatchScreenshotKeys(void (^block)(void)) { hostScreenshotMonitor = [block copy]; }
-static uint64_t hostModeState, hostSeenState;
+static uint64_t hostModeState, hostSeenState, hostUserModeState, hostSetModeState;
 static unsigned hostSeenPosts;
 static void (^hostModeBlock)(int);
+static void (^hostUserModeBlock)(int);
+static void (^hostSetModeBlock)(int);
 static uint32_t hostNotifyCheck(const char *name, int *token) { (void)name; *token = 1; return 0; }
 static uint32_t hostNotifyDispatch(const char *name, int *token, dispatch_queue_t q, notify_handler_t block) {
-    (void)name, (void)q;
+    (void)q;
+    if (name && strcmp(name, "com.unixnu.piano-osk.mode") == 0) {
+        *token = 3;
+        hostUserModeBlock = [block copy];
+        return 0;
+    }
+    if (name && strcmp(name, "com.piano.osk.setMode") == 0) {
+        *token = 4;
+        hostSetModeBlock = [block copy];
+        return 0;
+    }
     *token = 2;
     hostModeBlock = [block copy];
     return 0;
 }
-static uint32_t hostNotifyGetState(int token, uint64_t *state) { *state = (token == 2) ? hostModeState : hostSeenState; return 0; }
+static uint32_t hostNotifyGetState(int token, uint64_t *state) {
+    *state = (token == 2) ? hostModeState : (token == 3 ? hostUserModeState : (token == 4 ? hostSetModeState : hostSeenState));
+    return 0;
+}
 static uint32_t hostNotifySetState(int token, uint64_t state) { assert(token == 1); hostSeenState = state; return 0; }
 static uint32_t hostNotifyPost(const char *name) { (void)name; ++hostSeenPosts; return 0; }
 static NSArray *hostWindows;
@@ -123,6 +162,10 @@ static CFArrayRef hostCopyWindowInfo(CGWindowListOption option, CGWindowID relat
 #define notify_get_state hostNotifyGetState
 #define notify_set_state hostNotifySetState
 #define notify_post hostNotifyPost
+#define CFPreferencesSetAppValue hostCFPrefsSet
+#define CFPreferencesCopyAppValue hostCFPrefsCopy
+#define CFPreferencesGetAppBooleanValue hostCFPrefsGetBool
+#define CFPreferencesAppSynchronize hostCFPrefsSync
 #define CGWindowListCopyWindowInfo hostCopyWindowInfo
 #define NSStatusBar NoBar
 #define IMKServer NoServer
@@ -176,7 +219,11 @@ static NSPanel *rightPanelRef;
 
 @interface TouchBoard (Test)
 - (void)press:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time;
+- (void)move:(id<NSCopying>)finger point:(NSPoint)p;
 - (void)lift:(id<NSCopying>)finger at:(NSTimeInterval)time;
+- (void)beginTouch:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time;
+- (void)moveTouch:(id<NSCopying>)finger point:(NSPoint)p;
+- (void)endTouch:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time;
 @end
 
 @interface Keyboard (Test)
@@ -188,8 +235,11 @@ static NSPanel *rightPanelRef;
 - (TouchBoard *)board;
 - (NSArray<TouchBoard *> *)allBoards;
 - (BOOL)isSplit;
+- (BOOL)isFloating;
 - (BOOL)isAtTop;
 - (BOOL)isShown;
+- (PianoQuickPill *)quickPillNow;
+- (PianoTouchAssist *)touchAssistNow;
 @end
 @implementation Keyboard (Test)
 - (void)useLayout:(NSData *)now composes:(BOOL)does { layout = now, composes = does, strokes = nil; [self relabel]; }
@@ -200,8 +250,11 @@ static NSPanel *rightPanelRef;
 - (TouchBoard *)board { return boards[0]; }
 - (NSArray<TouchBoard *> *)allBoards { return boards; }
 - (BOOL)isSplit { return split; }
+- (BOOL)isFloating { return floating; }
 - (BOOL)isAtTop { return atTop; }
 - (BOOL)isShown { return shown; }
+- (PianoQuickPill *)quickPillNow { return quickPill; }
+- (PianoTouchAssist *)touchAssistNow { return touchAssist; }
 @end
 
 @interface FakeTextClient : NSObject <IMKTextInput>
@@ -442,10 +495,11 @@ static void testModesFocusAndScreenshot(Keyboard *k, NSData *abc) {
 static void testSplit(Keyboard *k, NSData *abc) {
     const unsigned hide = keyOf(kTouchHide), a = keyOf(0x04), n = keyOf(0x11), space = keyOf(kTouchSpace);
     assert(onScreen && !rightOnScreen && !k.isSplit && k.allBoards[0].part == kTouchWhole);
-    // Holding the hide key splits the keyboard into two halves and remembers the preference.
+    // Holding the hide key splits the keyboard into two halves and remembers the preference in both defaults and com.piano.osk.
     touchOn(k.allBoards[0], @"thumb", hide);
     [k.allBoards[0] lift:@"thumb" at:20 + NSEvent.doubleClickInterval + 0.1];
     assert(k.isSplit && [hostDefaults[@"split"] boolValue]);
+    assert([hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"split"]);
     if (NSScreen.screens.firstObject.frame.size.width > NSScreen.screens.firstObject.frame.size.height) {
         assert(onScreen && rightOnScreen);
         assert(k.allBoards[0].part == kTouchLeftHalf && k.allBoards[1].part == kTouchRightHalf);
@@ -458,7 +512,208 @@ static void testSplit(Keyboard *k, NSData *abc) {
         touchOn(k.allBoards[1], @"thumb", hide);
         [k.allBoards[1] lift:@"thumb" at:20 + NSEvent.doubleClickInterval + 0.1];
         assert(!k.isSplit && ![hostDefaults[@"split"] boolValue]);
+        assert([hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"docked"]);
         assert(onScreen && !rightOnScreen && k.allBoards[0].part == kTouchWhole);
+    }
+}
+
+static void flickKeyOn(TouchBoard *board, NSString *finger, unsigned key, CGFloat dy) {
+    const float w = (float)board.bounds.size.width, h = [board keysHeight];
+    const TouchRect r = touch_rect(key, board.part, w, h);
+    assert(r.w > 0);
+    const NSPoint p0 = NSMakePoint(r.x + r.w * 0.5, r.y + r.h * 0.35);
+    [board press:finger point:p0 at:40.0];
+    [board move:finger point:NSMakePoint(p0.x, p0.y + dy)];
+    [board lift:finger at:40.08];
+}
+
+static void testFloatingPinchFlicksAndPill(Keyboard *k, NSData *abc) {
+    // Ensure we start from full-width docked mode in OSK_MANUAL.
+    if (k.isSplit || k.isFloating) {
+        hostUserModeState = TOUCH_CMD_DOCKED;
+        if (hostUserModeBlock) hostUserModeBlock(3);
+    }
+    if (!onScreen) [k toggle];
+    assert(onScreen && !k.isFloating && !k.isSplit);
+
+    // 1. Key Flicks on docked keyboard: Q -> 1, P -> 0, A -> @, M -> :, plus upward cancel on W -> w.
+    const unsigned q = keyOf(0x14), p = keyOf(0x13), a = keyOf(0x04), m = keyOf(0x10), wKey = keyOf(0x1a);
+    flickKeyOn(k.board, @"f", q, 26);
+    assert([typed(abc) isEqual:@"q<1"] && idle(k));
+    flickKeyOn(k.board, @"f", p, 26);
+    assert([typed(abc) isEqual:@"p<0"] && idle(k));
+    flickKeyOn(k.board, @"f", a, 26);
+    assert([typed(abc) isEqual:@"a<@"] && idle(k));
+    flickKeyOn(k.board, @"f", m, 26);
+    assert([typed(abc) isEqual:@"m<:"] && idle(k));
+    // Flick down then return upward before lifting: keeps 'w'.
+    const TouchRect wr = touch_rect(wKey, k.board.part, (float)k.board.bounds.size.width, [k.board keysHeight]);
+    [k.board press:@"f" point:NSMakePoint(wr.x + wr.w * 0.5, wr.y + wr.h * 0.4) at:41.0];
+    [k.board move:@"f" point:NSMakePoint(wr.x + wr.w * 0.5, wr.y + wr.h * 0.4 + 26.0)];
+    assert(k.handsNow->kind == TOUCH_FLICK);
+    [k.board move:@"f" point:NSMakePoint(wr.x + wr.w * 0.5, wr.y + wr.h * 0.4 + 2.0)];
+    assert(k.handsNow->kind == TOUCH_NO_HOLD);
+    [k.board lift:@"f" at:41.1];
+    assert([typed(abc) isEqual:@"w"] && idle(k));
+
+    // 2. Forgiving two-finger pinch-in (thumb down first, index finger 0.28 s later, thumb anchored while index pinches in) ->
+    //    shrinks into draggable Floating Mini Keyboard (~380-440 pt wide) and syncs "floating" to com.piano.osk.
+    [k.board beginTouch:@"p1" point:NSMakePoint(360, 140) at:50.00];
+    [k.board beginTouch:@"p2" point:NSMakePoint(640, 155) at:50.28];
+    [k.board moveTouch:@"p1" point:NSMakePoint(365, 145)];
+    [k.board moveTouch:@"p2" point:NSMakePoint(470, 150)];
+    [k.board endTouch:@"p1" point:NSMakePoint(365, 145) at:50.36];
+    [k.board endTouch:@"p2" point:NSMakePoint(470, 150) at:50.38];
+    [sent removeAllObjects];
+    assert(k.isFloating && k.board.floating && [hostDefaults[@"floating"] boolValue]);
+    assert([hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"floating"]);
+    assert([hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"modeCode"] isEqual:@2]);
+    assert(onScreen && !rightOnScreen && idle(k));
+    assert(NSWidth(k.window.frame) >= kTouchMiniMinWidth && NSWidth(k.window.frame) <= kTouchMiniMaxWidth);
+    NSScreen *scr = NSScreen.screens.firstObject;
+    if (scr) {
+        assert(NSMinX(k.window.frame) >= NSMinX(scr.visibleFrame) && NSMaxX(k.window.frame) <= NSMaxX(scr.visibleFrame));
+        assert(NSMinY(k.window.frame) >= NSMinY(scr.visibleFrame) && NSMaxY(k.window.frame) <= NSMaxY(scr.visibleFrame));
+    }
+
+    // Typing and key flicks work identically inside Floating Mini mode.
+    touch(k, @"tap", a), [k.board lift:@"tap" at:51.05];
+    flickKeyOn(k.board, @"flick", q, 22);
+    assert([typed(abc) isEqual:@"aq<1"] && idle(k));
+
+    // 3. Bottom drag bar moves and clamps inside visibleFrame across huge drags and rotation.
+    const CGFloat miniW = NSWidth(k.board.bounds), miniH = NSHeight(k.board.bounds);
+    const NSPoint dragPt = NSMakePoint(100, miniH - kTouchMiniBarHeight * 0.5);
+    [k.board beginTouch:@"drag" point:dragPt at:52.0];
+    [k.board moveTouch:@"drag" point:NSMakePoint(dragPt.x + 4000, dragPt.y + 4000)];
+    if (scr) {
+        assert(NSMaxX(k.window.frame) <= NSMaxX(scr.visibleFrame) - kTouchMiniEdgeInset + 1.0);
+        assert(NSMinY(k.window.frame) >= NSMinY(scr.visibleFrame) + kTouchMiniEdgeInset - 1.0);
+    }
+    [k.board moveTouch:@"drag" point:NSMakePoint(dragPt.x - 8000, dragPt.y - 8000)];
+    if (scr) {
+        assert(NSMinX(k.window.frame) >= NSMinX(scr.visibleFrame) + kTouchMiniEdgeInset - 1.0);
+        assert(NSMaxY(k.window.frame) <= NSMaxY(scr.visibleFrame) - kTouchMiniEdgeInset + 1.0);
+    }
+    [k.board endTouch:@"drag" point:dragPt at:52.2];
+    assert(!sent.count);
+    [k screenChanged];
+    if (scr) {
+        assert(NSMinX(k.window.frame) >= NSMinX(scr.visibleFrame) && NSMaxX(k.window.frame) <= NSMaxX(scr.visibleFrame));
+    }
+
+    // 4. Right-corner expand button on bottom bar restores docked full-width mode and writes "docked" to com.piano.osk.
+    const NSPoint expandPt = NSMakePoint(miniW - 12.0, miniH - kTouchMiniBarHeight * 0.5);
+    [k.board beginTouch:@"exp" point:expandPt at:53.0];
+    [k.board endTouch:@"exp" point:expandPt at:53.05];
+    assert(!k.isFloating && !k.board.floating && ![hostDefaults[@"floating"] boolValue]);
+    assert([hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"docked"]);
+    assert([hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"modeCode"] isEqual:@0]);
+    assert(onScreen && NSWidth(k.window.frame) > kTouchMiniMaxWidth);
+
+    // 5. PianoMonitor <-> piano-osk com.piano.osk.setMode IPC contract:
+    //    accepts BOTH string names ("docked", "split", "floating", "collapsed") and numeric codes (0=docked, 1=split, 2=floating)
+    //    with string priority, and syncs com.piano.osk preferences on every transition.
+    [k userModeNotification:[NSNotification notificationWithName:@PIANO_OSK_SET_MODE_NOTIFY object:nil userInfo:@{@"mode": @"floating"}]];
+    assert(k.isFloating && !k.isSplit && [hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"floating"]);
+
+    [k userModeNotification:[NSNotification notificationWithName:@PIANO_OSK_SET_MODE_NOTIFY object:nil userInfo:@{@"mode": @"split"}]];
+    assert(!k.isFloating && k.isSplit && [hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"split"]);
+    assert([hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"modeCode"] isEqual:@1]);
+
+    [k userModeNotification:[NSNotification notificationWithName:@PIANO_OSK_SET_MODE_NOTIFY object:nil userInfo:@{@"mode": @"docked"}]];
+    assert(!k.isFloating && !k.isSplit && [hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"docked"]);
+
+    // Numeric mode codes (schema v1.3: 0 = docked, 1 = split, 2 = floating) & modeName priority.
+    [k userModeNotification:[NSNotification notificationWithName:@PIANO_OSK_SET_MODE_NOTIFY object:nil userInfo:@{@"schema": @"v1.3", @"mode": @2}]];
+    assert(k.isFloating && !k.isSplit && [hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"floating"]);
+    [k userModeNotification:[NSNotification notificationWithName:@PIANO_OSK_SET_MODE_NOTIFY object:nil userInfo:@{@"schema": @"v1.3", @"mode": @1}]];
+    assert(!k.isFloating && k.isSplit && [hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"split"]);
+    [k userModeNotification:[NSNotification notificationWithName:@PIANO_OSK_SET_MODE_NOTIFY object:nil userInfo:@{@"schema": @"v1.3", @"mode": @0}]];
+    assert(!k.isFloating && !k.isSplit && [hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"docked"]);
+    [k userModeNotification:[NSNotification notificationWithName:@PIANO_OSK_SET_MODE_NOTIFY object:nil userInfo:@{@"mode": @0, @"modeName": @"floating"}]];
+    assert(k.isFloating && [hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"floating"]);
+
+    // Darwin notify token on com.piano.osk.setMode (2 -> floating, 0 -> docked) and 2-finger pinch-out back to docked.
+    if (hostSetModeBlock) {
+        hostSetModeState = TOUCH_CMD_DOCKED;
+        hostSetModeBlock(4);
+        assert(!k.isFloating && [hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"docked"]);
+        hostSetModeState = TOUCH_CMD_FLOATING;
+        hostSetModeBlock(4);
+        assert(k.isFloating && k.board.floating);
+        [k.board beginTouch:@"o1" point:NSMakePoint(165, 100) at:54.00];
+        [k.board beginTouch:@"o2" point:NSMakePoint(235, 108) at:54.20];
+        [k.board moveTouch:@"o1" point:NSMakePoint(105, 100)];
+        [k.board moveTouch:@"o2" point:NSMakePoint(300, 110)];
+        [k.board endTouch:@"o1" point:NSMakePoint(105, 100) at:54.28];
+        [k.board endTouch:@"o2" point:NSMakePoint(300, 110) at:54.30];
+        [sent removeAllObjects];
+        assert(!k.isFloating && !k.board.floating && idle(k));
+        assert([hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"docked"]);
+    }
+
+    // 6. Collapsed Floating Quick Pill during active editing when keyboard is minimized ("collapsed" / "pill").
+    if (k.quickPillNow) {
+        sendMode(OSK_AUTO);
+        finishSlide(k);
+        NSObject *ctrl = [NSObject new];
+        FakeTextClient *field = [FakeTextClient new];
+        field.textLength = 16;
+        hostTouchMonitor();
+        [k enter:ctrl client:field];
+        pass(0.05);
+        assert(k.isShown && !k.quickPillNow.visible);
+
+        // Minimize keyboard via com.piano.osk.setMode "collapsed" while text field stays focused -> Quick Pill appears!
+        [k userModeNotification:[NSNotification notificationWithName:@PIANO_OSK_SET_MODE_NOTIFY object:nil userInfo:@{@"mode": @"collapsed"}]];
+        finishSlide(k);
+        assert(!k.isShown && k.quickPillNow.visible);
+        assert([hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"collapsed"] boolValue]);
+
+        // Tap Undo (slot 0 -> Cmd+Z 0x1d), Copy (slot 1 -> Cmd+C 0x06), Paste (slot 2 -> Cmd+V 0x19).
+        const uint8_t wantUsages[3] = {0x1d, 0x06, 0x19};
+        for (unsigned slot = 0; slot < 3; ++slot) {
+            [sent removeAllObjects];
+            const NSPoint pt = NSMakePoint((slot + 0.5) * (kTouchPillWidth / 4.0), kTouchPillHeight * 0.5);
+            [k.quickPillNow handlePressAtLocal:pt screen:pt];
+            [k.quickPillNow handleLiftAtLocal:pt cancelled:NO];
+            assert(sent.count == 4);
+            const TouchReport *pressRep = sent[1].bytes;
+            assert(pressRep->modifiers == 0x08 && (pressRep->keys[wantUsages[slot] / 8] & (1u << (wantUsages[slot] % 8))));
+        }
+        [sent removeAllObjects];
+
+        // Drag Quick Pill and verify visibleFrame clamping.
+        [k.quickPillNow handlePressAtLocal:NSMakePoint(20, 20) screen:NSMakePoint(200, 200)];
+        [k.quickPillNow handleDragToLocal:NSMakePoint(20, 20) screen:NSMakePoint(9000, -9000)];
+        [k.quickPillNow handleLiftAtLocal:NSMakePoint(20, 20) cancelled:NO];
+        assert(sent.count == 0);  // dragging does not fire button action
+        if (scr) {
+            assert(NSMaxX(k.quickPillNow.panel.frame) <= NSMaxX(scr.visibleFrame));
+            assert(NSMinY(k.quickPillNow.panel.frame) >= NSMinY(scr.visibleFrame));
+        }
+
+        // Toggle quick pill off and back on via com.unixnu.piano-osk.mode (both userInfo dict and Darwin state).
+        [k userModeNotification:[NSNotification notificationWithName:@PIANO_OSK_MODE_NOTIFY object:nil userInfo:@{@"mode": @"pill-off"}]];
+        assert(!k.quickPillNow.visible && [hostDefaults[@"quickPillOff"] boolValue]);
+        if (hostUserModeBlock) {
+            hostUserModeState = TOUCH_CMD_PILL_ENABLE;
+            hostUserModeBlock(3);
+        } else {
+            [k userModeNotification:[NSNotification notificationWithName:@PIANO_OSK_MODE_NOTIFY object:@"pill-on"]];
+        }
+        assert(k.quickPillNow.visible && ![hostDefaults[@"quickPillOff"] boolValue]);
+
+        // Tap Show Keyboard (slot 3) -> keyboard rises and Quick Pill hides!
+        const NSPoint showPt = NSMakePoint(3.5 * (kTouchPillWidth / 4.0), kTouchPillHeight * 0.5);
+        [k.quickPillNow handlePressAtLocal:showPt screen:showPt];
+        [k.quickPillNow handleLiftAtLocal:showPt cancelled:NO];
+        assert(k.isShown && !k.quickPillNow.visible);
+
+        [k leave:ctrl];
+        finishSlide(k);
+        assert(!k.isShown && !k.quickPillNow.visible);
     }
 }
 
@@ -517,6 +772,7 @@ int main(void) {
         testAway(k, abc);
         testModesFocusAndScreenshot(k, abc);
         testSplit(k, abc);
+        testFloatingPinchFlicksAndPill(k, abc);
         puts("touch keyboard PASS");
     }
     return 0;

@@ -390,6 +390,68 @@ static void testForms() {
     assert(t.all() == Text({e, kA}) && t.idle());
 }
 
+static void testFlicks() {
+    const unsigned q = 0x14, a = 0x04, w = 0x1a;
+    const TouchStroke digit1[1] = {{0x1e, 0}};
+    const TouchStroke atSign[1] = {{0x1f, 0x02}};  // Shift + 2
+    Typist t;
+
+    // 1. Downward flick on top-row Q -> releases 'q', enters TOUCH_FLICK, and lifting deletes 'q' and types '1'.
+    t.down(q, true);
+    touch_arm_flick(&t.hands, true);
+    assert(t.hands.kind == TOUCH_WAITS && !t.idle());
+    t.move(q, 804, 422);  // dy = +22 (>= 18.8 threshold, within downward cone)
+    assert(t.hands.kind == TOUCH_FLICK && t.idle());
+    t.up(q, true, digit1, 1);
+    assert(t.all() == Text({q, kTouchDelete, 0x1e}) && t.idle() && t.hands.kind == TOUCH_NO_HOLD);
+
+    // 2. Natural angled thumb flick (~48 deg, dx = 16, dy = 18) on A -> '@' succeeds forgivingly and leaves modifiers clean.
+    t.down(a, true);
+    touch_arm_flick(&t.hands, true);
+    t.move(a, 816, 418);
+    assert(t.hands.kind == TOUCH_FLICK && t.idle());
+    t.up(a, true, atSign, 1);
+    assert(t.all() == Text({a, kTouchDelete, 0x1f | kUp}) && t.idle());
+
+    // 3. Predominantly sideways movement (dx = 34, dy = 18 -> dy < |dx| * 0.72) is NOT a downward flick.
+    t.down(w, true);
+    touch_arm_flick(&t.hands, true);
+    t.move(w, 834, 418);
+    assert(t.hands.kind == TOUCH_WAITS && !t.idle());
+    t.up(w, true, digit1, 1);
+    assert(t.all() == Text({w}) && t.idle());
+
+    // 4. Pausing long enough for alternates (chosen == 0) then pulling downward still transitions smoothly to TOUCH_FLICK.
+    const unsigned e = 0x08;
+    const TouchStroke digit3[1] = {{0x20, 0}};
+    t.down(e, true);
+    touch_arm_flick(&t.hands, true);
+    t.take(touch_held(&t.hands, 5));
+    assert(t.hands.kind == TOUCH_ALTERNATES && t.hands.chosen == 0);
+    t.move(e, 804, 422);
+    assert(t.hands.kind == TOUCH_FLICK && t.idle());
+    t.up(e, false, digit3, 1);
+    assert(t.all() == Text({e, kTouchDelete, 0x20}) && t.idle());
+
+    // 4. Sliding back upward near startY cancels an in-progress flick cleanly.
+    t.down(q, true);
+    touch_arm_flick(&t.hands, true);
+    t.move(q, 800, 424);
+    assert(t.hands.kind == TOUCH_FLICK && t.idle());
+    t.move(q, 800, 402);  // y - startY = 2 < 5 -> cancelled
+    assert(t.hands.kind == TOUCH_NO_HOLD && t.idle());
+    t.up(q, false, digit1, 1);
+    assert(t.all() == Text({q}) && t.idle());
+
+    // 5. Unarmed press (e.g. modifier chord or non-flick key) ignores downward motion.
+    t.down(q, true);
+    touch_arm_flick(&t.hands, false);
+    t.move(q, 800, 430);
+    assert(t.hands.kind == TOUCH_WAITS && !t.idle());
+    t.up(q, true, digit1, 1);
+    assert(t.all() == Text({q}) && t.idle());
+}
+
 // Ten fingers, each key down until some later one, in every overlap: what is typed is what was pressed, in that order.
 static void testTenFingers() {
     std::mt19937 dice(1226);
@@ -428,6 +490,7 @@ int main() {
     testSpace();
     testCursor();
     testForms();
+    testFlicks();
     testTenFingers();
     std::puts("touch keys PASS");
     return 0;

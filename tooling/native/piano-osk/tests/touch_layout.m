@@ -84,6 +84,42 @@ int main(void) {
             printf("  %s: %u forms typed\n", name.UTF8String, here);
             assert(here);
             typed += here;
+
+            // Verify downward key flicks on every layout: Q..P -> 1..0 and symbol flicks on A..L / Z..M.
+            NSDictionary *plainStrokes = touchStrokes(layout, NO);
+            NSArray<NSString *> *flicks = touchFlickLegends(layout, 0, plainStrokes);
+            NSArray<NSString *> *shiftedFlicks = touchFlickLegends(layout, shiftKey, plainStrokes);
+            assert(flicks.count == kTouchKeyCount && shiftedFlicks.count == kTouchKeyCount);
+            unsigned flickCount = 0;
+            for (unsigned key = 0; key < kTouchKeyCount; ++key) {
+                assert([shiftedFlicks[key] isEqual:@""]);
+                NSString *want = flicks[key];
+                if (!want.length) continue;
+                ++flickCount;
+                NSData *how = plainStrokes[want];
+                assert(how.length && how.length % sizeof(TouchStroke) == 0 && how.length / sizeof(TouchStroke) <= 2);
+                TouchHands h = {0};
+                TouchReport last = {0};
+                UInt32 dead = 0;
+                NSMutableString *text = [@"x" mutableCopy];
+                type(text, layout, NO, &last, &dead, touch_press(&h, key, 100, 100, true));
+                touch_arm_flick(&h, true);
+                type(text, layout, NO, &last, &dead, touch_move(&h, key, kTouchWhole, 100, 126, 1600, 427));
+                assert(h.kind == TOUCH_FLICK);
+                type(text, layout, NO, &last, &dead, touch_lift(&h, key, true, how.bytes, (unsigned)(how.length / sizeof(TouchStroke))));
+                assert([text isEqual:[@"x" stringByAppendingString:want]]);
+                assert(!memcmp(&last, &(TouchReport){0}, sizeof(last)) && dead == 0);
+            }
+            assert(flickCount >= 16);
+            if ([name isEqualToString:@"ABC"] || [name isEqualToString:@"US"]) {
+                const uint8_t topRow[10] = {0x14, 0x1a, 0x08, 0x15, 0x17, 0x1c, 0x18, 0x0c, 0x12, 0x13};
+                NSArray<NSString *> *digits = @[@"1", @"2", @"3", @"4", @"5", @"6", @"7", @"8", @"9", @"0"];
+                for (unsigned d = 0; d < 10; ++d) {
+                    unsigned kIdx = 0;
+                    while (kTouchKeys[kIdx].usage != topRow[d]) ++kIdx;
+                    assert([flicks[kIdx] isEqual:digits[d]]);
+                }
+            }
         }
         printf("touch layout PASS (%u forms)\n", typed);
     }

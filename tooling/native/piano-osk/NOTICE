@@ -37,3 +37,16 @@ TouchFocus.h, TouchHands.h, TouchLayout.h, build.sh and the other tests are this
 project's. The look follows an iPad's keyboard as anyone sees it; no artwork, picture
 or sound of Apple's is copied: caps are drawn here, legends are the system's font and
 its symbols.
+
+Floating pinch mini keyboard, downward key flicks, collapsed floating quick-restore
+pill, direct-touch text-selection teardrop handles + Liquid Glass 剪切|复制|粘贴|全选
+action bar, and 3-finger top-quarter swipe-down fullscreen exit/split tiling
+(TouchMini.h, TouchAssist.h, TouchAssistObjc.h, TouchAssist.m, and the corresponding
+parts of TouchHands.h, TouchLayout.h, TouchBoard.h, TouchBoard.m and TouchKeyboard.m)
+are adapted from GuangYiDing/OPPO-Pad-Mini-macOS-Release
+c35cf89582a94cb484649b448839ea98672d941d (tools/tablet/OPDTouchControl/Keyboard/,
+tools/tablet/OPDTouchControl/TouchEnhancements/, OPDInteractionCore.swift and
+OPDLiquidGlassUI.swift), BSD-2-Clause-Patent, Copyright (c) 2026, UniXNU contributors
+and OPPO Pad Mini (OPD2515) Native macOS Port contributors. Adapted in C/Objective-C
+to Piano's zero-timer CALayer TouchBoard, 61-byte native TouchScreenHid Report ID 1
+digitizer and PianoTouchKeyboard input method.

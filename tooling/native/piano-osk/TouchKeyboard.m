@@ -3,6 +3,8 @@
 // On a desktop it is an input method of the palette kind as well, which works beside the user's own and hears whenever the focus
 // enters or leaves a client. Whether there is a real keyboard, or a locked screen, is piano-osk's business: it sets the mode.
 // From onepluspad-2pro-macos 99d7077f, fe3b8042, ca2a842a and 99d2b9a1, userland/osk/TouchKeyboard.m (NOTICE).
+// Floating pinch mini keyboard, downward key flicks, collapsed quick pill and desktop touch selection / fullscreen assist adapted from
+// GuangYiDing/OPPO-Pad-Mini-macOS-Release c35cf89582a94cb484649b448839ea98672d941d (NOTICE).
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <InputMethodKit/InputMethodKit.h>
@@ -14,9 +16,11 @@
 #include <notify.h>
 #include "OskPolicy.h"
 #import "ScreenshotKeys.h"
+#import "TouchAssistObjc.h"
 #import "TouchBoard.h"
 #include "TouchFocus.h"
 #import "TouchLayout.h"
+#include "TouchMini.h"
 
 // From one field to the next the focus leaves and enters, up to 0.26 s apart on this tablet: the keyboard waits that long to lower.
 static const NSTimeInterval kNextField = 0.3;
@@ -29,6 +33,14 @@ static NSTimeInterval holdDelay(void) { return MAX(0.15, MIN(0.4, 0.8 * NSEvent.
 static BOOL screenIsLocked(void) {
     NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
     return [session[@"CGSSessionScreenIsLocked"] boolValue];
+}
+
+static TouchRect rectToTouch(NSRect r) {
+    return (TouchRect){(float)r.origin.x, (float)r.origin.y, (float)r.size.width, (float)r.size.height};
+}
+
+static NSRect rectFromTouch(TouchRect r) {
+    return NSMakeRect(r.x, r.y, r.w, r.h);
 }
 
 @interface NSEvent (PianoTouchKeyboard)
@@ -91,24 +103,34 @@ static Keyboard *keyboard;
 @end
 
 @implementation Keyboard {
+    BOOL desktopSession;
     IMKServer *server;
     IOHIDUserDeviceRef device;
     id fingers, mice;  // the monitors of presses in other applications
-    int modeToken, seenToken;
+    int modeToken, seenToken, userModeToken, setModeToken;
+    uint64_t lastUserModeState, lastSetModeState;
+    NSString *lastPublishedMode;
     TouchHands hands;
     NSTimeInterval since[kTouchKeyCount];
     unsigned holds;  // counts the presses, so that a later one ends the wait of the one before
     BOOL capsLock, composes;
     NSData *layout;
-    NSArray<NSString *> *legends, *forms;
-    NSDictionary<NSString *, NSData *> *strokes;  // made when a letter is first held
+    NSArray<NSString *> *legends, *flickLegends, *forms;
+    NSDictionary<NSString *, NSData *> *strokes;  // made when a letter is held or flicked
 
     NSStatusItem *item;
     // The whole keyboard or its left half, and the right half.
     NSArray<NSPanel *> *panels;
     NSArray<TouchBoard *> *boards;
     TouchBoard *heldBoard;
-    BOOL split;  // wanted; in portrait it is whole all the same
+    BOOL split;     // wanted; in portrait it is whole all the same
+    BOOL floating;  // draggable floating mini keyboard (~380-440 pt wide)
+    BOOL hasFloatingFrame;
+    NSRect floatingFrame;
+    NSRect lastVisibleFrame;
+    BOOL quickPillEnabled;
+    PianoQuickPill *quickPill;
+    PianoTouchAssist *touchAssist;
     BOOL shown, atTop;
 
     OskRise rise;
@@ -121,6 +143,7 @@ static Keyboard *keyboard;
 - (instancetype)init {
     self = [super init];
     const BOOL desktop = getuid() != 0;  // PianoHelper runs the login window's as root
+    desktopSession = desktop;
     if (desktop) {
         server = [[IMKServer alloc] initWithName:@TOUCH_KEYBOARD_ID "_Connection" bundleIdentifier:@TOUCH_KEYBOARD_ID];
         const OSStatus error = selectAsInputMethod();
@@ -139,8 +162,30 @@ static Keyboard *keyboard;
     panels = @[touchPanel(left), touchPanel(right)];
     putAboveLockScreen(panels);
     split = [NSUserDefaults.standardUserDefaults boolForKey:@"split"];
+    floating = [NSUserDefaults.standardUserDefaults boolForKey:@"floating"];
+    quickPillEnabled = ![NSUserDefaults.standardUserDefaults boolForKey:@"quickPillOff"];
+    [self syncExternalPreferences];
+    [self publishExternalPreferences];
 
     if (desktop) {
+        __weak typeof(self) weakSelf = self;
+        quickPill = [PianoQuickPill new];
+        quickPill.onAction = ^(TouchPillAction action) {
+            [weakSelf handleQuickPillAction:action];
+        };
+#ifdef PIANO_OSK_HOST_TEST
+        const BOOL liveAssist = NO;
+#else
+        const BOOL liveAssist = YES;
+#endif
+        touchAssist = [[PianoTouchAssist alloc] initWithLiveMonitors:liveAssist];
+        touchAssist.sendShortcut = ^(uint8_t modifiers, uint8_t usage) {
+            [weakSelf sendShortcutMods:modifiers usage:usage];
+        };
+        touchAssist.keyboardFrameProvider = ^NSRect{
+            return [weakSelf visibleKeyboardFrame];
+        };
+
         NSString *name = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
         item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
         item.button.image = [NSImage imageWithSystemSymbolName:@"keyboard" accessibilityDescription:name];
@@ -161,6 +206,8 @@ static Keyboard *keyboard;
     [self listen:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged with:@selector(sourceChanged)];
     [self listen:@"com.apple.screenIsLocked" with:@selector(lock)];
     [self listen:@"com.apple.screenIsUnlocked" with:@selector(unlock)];
+    [self listen:@PIANO_OSK_SET_MODE_NOTIFY with:@selector(userModeNotification:)];
+    [self listen:@PIANO_OSK_MODE_NOTIFY with:@selector(userModeNotification:)];
     [self sourceChanged];
     fingers = [NSEvent addBackgroundTouchMonitorWithHandler:^{ [self touchedElsewhere]; }];
     // A pen comes as a mouse. A press while the focus is being looked at is what an application makes of the finger.
@@ -169,6 +216,15 @@ static Keyboard *keyboard;
         else if (!self->looks) osk_pressed(&self->rise, true);
     }];
     if (desktop) watchScreenshotKeys(^{ [self takeScreenshot]; });
+    // Register user/PianoMonitor mode tokens before OSK_MODE_FORMAT so stand-ins without name routing still bind OSK_MODE_FORMAT last.
+    if (desktop) {
+        notify_register_dispatch(PIANO_OSK_SET_MODE_NOTIFY, &setModeToken, dispatch_get_main_queue(), ^(int token) {
+            [self handleUserModeDarwinToken:token lastState:&self->lastSetModeState];
+        });
+        notify_register_dispatch(PIANO_OSK_MODE_NOTIFY, &userModeToken, dispatch_get_main_queue(), ^(int token) {
+            [self handleUserModeDarwinToken:token lastState:&self->lastUserModeState];
+        });
+    }
     notify_register_check([NSString stringWithFormat:@OSK_SEEN_FORMAT, getuid()].UTF8String, &seenToken);
     notify_register_dispatch([NSString stringWithFormat:@OSK_MODE_FORMAT, getuid()].UTF8String, &modeToken, dispatch_get_main_queue(), ^(int token) {
         (void)token;
@@ -182,6 +238,287 @@ static Keyboard *keyboard;
 - (void)listen:(NSString *)name with:(SEL)selector {
     [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:selector name:name object:nil
                                             suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+}
+
+- (NSScreen *)builtinScreen {
+    NSScreen *screen = NSScreen.screens.firstObject;
+    for (NSScreen *s in NSScreen.screens)
+        if (CGDisplayIsBuiltin([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue])) screen = s;
+    return screen;
+}
+
+- (NSRect)visibleKeyboardFrame {
+    if (!shown) return NSZeroRect;
+    if (boards[0].part == kTouchLeftHalf && panels.count > 1) return NSUnionRect(panels[0].frame, panels[1].frame);
+    return panels[0].frame;
+}
+
+#pragma mark Mode IPC & Quick Pill
+
+- (void)readPreferencesFromDomain:(CFStringRef)domain {
+    CFPreferencesAppSynchronize(domain);
+    Boolean valid = false;
+    const Boolean extFloat = CFPreferencesGetAppBooleanValue(CFSTR("floating"), domain, &valid);
+    if (valid) floating = extFloat != false;
+    const Boolean extSplit = CFPreferencesGetAppBooleanValue(CFSTR("split"), domain, &valid);
+    if (valid) split = extSplit != false;
+    const Boolean extPill = CFPreferencesGetAppBooleanValue(CFSTR("quickPill"), domain, &valid);
+    if (valid) quickPillEnabled = extPill != false;
+
+    // Check string modeName / mode FIRST ("docked" | "split" | "floating" | "collapsed"), then numeric 0/1/2/3.
+    TouchModeCmd parsed = TOUCH_CMD_SYNC_PREFS;
+    BOOL matched = NO;
+    CFTypeRef modeNameVal = CFPreferencesCopyAppValue(CFSTR("modeName"), domain);
+    if (modeNameVal) {
+        if (CFGetTypeID(modeNameVal) == CFStringGetTypeID()) {
+            matched = touch_parse_mode_string([(__bridge NSString *)modeNameVal UTF8String], &parsed);
+        }
+        CFRelease(modeNameVal);
+    }
+    CFTypeRef modeVal = CFPreferencesCopyAppValue(CFSTR("mode"), domain);
+    if (modeVal) {
+        if (!matched && CFGetTypeID(modeVal) == CFStringGetTypeID()) {
+            matched = touch_parse_mode_string([(__bridge NSString *)modeVal UTF8String], &parsed);
+        } else if (!matched && CFGetTypeID(modeVal) == CFNumberGetTypeID()) {
+            long code = 0;
+            if (CFNumberGetValue((CFNumberRef)modeVal, kCFNumberLongType, &code))
+                matched = touch_parse_mode_code(code, &parsed);
+        }
+        CFRelease(modeVal);
+    }
+    if (!matched) {
+        CFTypeRef codeVal = CFPreferencesCopyAppValue(CFSTR("modeCode"), domain);
+        if (codeVal) {
+            if (CFGetTypeID(codeVal) == CFNumberGetTypeID()) {
+                long code = 0;
+                if (CFNumberGetValue((CFNumberRef)codeVal, kCFNumberLongType, &code))
+                    matched = touch_parse_mode_code(code, &parsed);
+            }
+            CFRelease(codeVal);
+        }
+    }
+    if (matched) {
+        if (parsed == TOUCH_CMD_DOCKED) { floating = NO; split = NO; }
+        else if (parsed == TOUCH_CMD_SPLIT) { floating = NO; split = YES; }
+        else if (parsed == TOUCH_CMD_FLOATING) { floating = YES; split = NO; }
+        else if (parsed == TOUCH_CMD_MINIMIZE_TO_PILL) { rise.up = false; }
+    }
+}
+
+- (void)syncExternalPreferences {
+    [self readPreferencesFromDomain:CFSTR(PIANO_OSK_PREF_DOMAIN)];
+    [self readPreferencesFromDomain:CFSTR(PIANO_OSK_SHARED_PREF_DOMAIN)];
+}
+
+- (void)publishExternalPreferences {
+    NSString *modeStr = @(touch_mode_name(floating, split));
+    NSNumber *modeCode = @((int)touch_display_mode(floating, split));
+    lastPublishedMode = modeStr;
+    [NSUserDefaults.standardUserDefaults setBool:floating forKey:@"floating"];
+    [NSUserDefaults.standardUserDefaults setBool:split forKey:@"split"];
+    [NSUserDefaults.standardUserDefaults setBool:!quickPillEnabled forKey:@"quickPillOff"];
+
+    const CFStringRef domains[2] = {CFSTR(PIANO_OSK_SHARED_PREF_DOMAIN), CFSTR(PIANO_OSK_PREF_DOMAIN)};
+    for (unsigned i = 0; i < 2; ++i) {
+        CFPreferencesSetAppValue(CFSTR("mode"), (__bridge CFStringRef)modeStr, domains[i]);
+        CFPreferencesSetAppValue(CFSTR("modeName"), (__bridge CFStringRef)modeStr, domains[i]);
+        CFPreferencesSetAppValue(CFSTR("modeCode"), (__bridge CFNumberRef)modeCode, domains[i]);
+        CFPreferencesSetAppValue(CFSTR("floating"), floating ? kCFBooleanTrue : kCFBooleanFalse, domains[i]);
+        CFPreferencesSetAppValue(CFSTR("split"), split ? kCFBooleanTrue : kCFBooleanFalse, domains[i]);
+        CFPreferencesSetAppValue(CFSTR("collapsed"), (!rise.up && focus.takesText) ? kCFBooleanTrue : kCFBooleanFalse, domains[i]);
+        CFPreferencesSetAppValue(CFSTR("quickPill"), quickPillEnabled ? kCFBooleanTrue : kCFBooleanFalse, domains[i]);
+        CFPreferencesAppSynchronize(domains[i]);
+    }
+}
+
+- (void)handleUserModeDarwinToken:(int)token lastState:(uint64_t *)lastState {
+    uint64_t state = 0;
+    notify_get_state(token, &state);
+    const uint64_t prev = *lastState;
+    *lastState = state;
+    if (state == 0 && prev == 0) {
+        // Distinguish notifyutil -p after `defaults write com.piano.osk mode ...` from explicit notify_set_state(..., 0).
+        CFPreferencesAppSynchronize(CFSTR(PIANO_OSK_SHARED_PREF_DOMAIN));
+        CFTypeRef ext = CFPreferencesCopyAppValue(CFSTR("mode"), CFSTR(PIANO_OSK_SHARED_PREF_DOMAIN));
+        BOOL changedExternally = NO;
+        if (ext) {
+            if (CFGetTypeID(ext) == CFStringGetTypeID() && lastPublishedMode &&
+                ![(__bridge NSString *)ext isEqualToString:lastPublishedMode]) {
+                changedExternally = YES;
+            }
+            CFRelease(ext);
+        }
+        if (changedExternally) {
+            [self applyModeCommand:TOUCH_CMD_SYNC_PREFS];
+            return;
+        }
+    }
+    [self applyModeCommand:touch_parse_mode_state(state)];
+}
+
+- (void)applyModeCommand:(TouchModeCmd)cmd {
+    [self letGo];
+    switch (cmd) {
+        case TOUCH_CMD_SYNC_PREFS:
+            split = [NSUserDefaults.standardUserDefaults boolForKey:@"split"];
+            floating = [NSUserDefaults.standardUserDefaults boolForKey:@"floating"];
+            quickPillEnabled = ![NSUserDefaults.standardUserDefaults boolForKey:@"quickPillOff"];
+            [self syncExternalPreferences];
+            break;
+        case TOUCH_CMD_DOCKED:
+            floating = NO;
+            split = NO;
+            rise.up = true;
+            break;
+        case TOUCH_CMD_FLOATING:
+            floating = YES;
+            split = NO;
+            rise.up = true;
+            break;
+        case TOUCH_CMD_SPLIT:
+            floating = NO;
+            split = YES;
+            rise.up = true;
+            break;
+        case TOUCH_CMD_TOGGLE_FLOATING:
+            floating = !floating;
+            if (floating) {
+                split = NO;
+                rise.up = true;
+            }
+            break;
+        case TOUCH_CMD_MINIMIZE_TO_PILL:
+            rise.up = false;
+            break;
+        case TOUCH_CMD_RESTORE_KEYBOARD:
+            rise.up = true;
+            break;
+        case TOUCH_CMD_PILL_ENABLE:
+            quickPillEnabled = YES;
+            break;
+        case TOUCH_CMD_PILL_DISABLE:
+            quickPillEnabled = NO;
+            break;
+    }
+    [self publishExternalPreferences];
+    [self settleAfter:0];
+}
+
+- (void)userModeNotification:(NSNotification *)note {
+    NSDictionary *info = note.userInfo;
+    if ([info[@"quickPill"] respondsToSelector:@selector(boolValue)]) {
+        quickPillEnabled = [info[@"quickPill"] boolValue];
+    } else if ([info[@"pillEnabled"] respondsToSelector:@selector(boolValue)]) {
+        quickPillEnabled = [info[@"pillEnabled"] boolValue];
+    }
+
+    // 1. Check string mode names FIRST ("docked" | "split" | "floating" | "collapsed" | ...).
+    TouchModeCmd cmd = TOUCH_CMD_SYNC_PREFS;
+    NSArray *stringCandidates = @[
+        info[@"modeName"] ?: NSNull.null,
+        info[@"mode"] ?: NSNull.null,
+        info[@"layout"] ?: NSNull.null,
+        info[@"state"] ?: NSNull.null,
+        note.object ?: NSNull.null,
+    ];
+    for (id cand in stringCandidates) {
+        if ([cand isKindOfClass:NSString.class] && touch_parse_mode_string([(NSString *)cand UTF8String], &cmd)) {
+            [self applyModeCommand:cmd];
+            return;
+        }
+    }
+
+    // 2. Check numeric mode codes (0 = docked, 1 = split, 2 = floating, 3 = collapsed).
+    NSArray *numCandidates = @[
+        info[@"mode"] ?: NSNull.null,
+        info[@"modeCode"] ?: NSNull.null,
+        note.object ?: NSNull.null,
+    ];
+    for (id cand in numCandidates) {
+        if ([cand isKindOfClass:NSNumber.class] && touch_parse_mode_code([(NSNumber *)cand longValue], &cmd)) {
+            [self applyModeCommand:cmd];
+            return;
+        }
+    }
+
+    // 3. Empty notification: synchronize preferences from com.piano.osk.
+    [self applyModeCommand:TOUCH_CMD_SYNC_PREFS];
+}
+
+- (void)handleQuickPillAction:(TouchPillAction)action {
+    switch (action) {
+        case TOUCH_PILL_UNDO:
+            [self sendShortcutMods:0x08 usage:0x1d];  // Command + Z
+            break;
+        case TOUCH_PILL_COPY:
+            [self sendShortcutMods:0x08 usage:0x06];  // Command + C
+            break;
+        case TOUCH_PILL_PASTE:
+            [self sendShortcutMods:0x08 usage:0x19];  // Command + V
+            break;
+        case TOUCH_PILL_KEYBOARD:
+            rise.up = true;
+            [self publishExternalPreferences];
+            [self settleAfter:0];
+            break;
+        case TOUCH_PILL_NONE:
+            break;
+    }
+}
+
+- (void)sendShortcutMods:(uint8_t)modifiers usage:(uint8_t)usage {
+    if (focus.away || screenIsLocked()) return;
+    [self letGo];
+    TouchReport reports[4];
+    touch_shortcut(modifiers, usage, reports);
+    for (unsigned i = 0; i < 4; ++i)
+        IOHIDUserDeviceHandleReportWithTimeStamp(device, mach_absolute_time(), (const uint8_t *)&reports[i], sizeof(TouchReport));
+}
+
+#pragma mark Floating Pinch & Drag Delegates
+
+- (void)pinch:(BOOL)shrink on:(TouchBoard *)board center:(NSPoint)screenCenter {
+    (void)board;
+    if (rise.mode == OSK_ALWAYS || focus.away) return;
+    [self letGo];
+    NSScreen *screen = [self builtinScreen];
+    if (shrink && !floating) {
+        floating = YES;
+        split = NO;
+        if (screen) {
+            lastVisibleFrame = screen.visibleFrame;
+            const TouchRect f = touch_mini_frame_around((float)screenCenter.x, (float)screenCenter.y, rectToTouch(screen.visibleFrame));
+            floatingFrame = rectFromTouch(f);
+            hasFloatingFrame = YES;
+        }
+        [self publishExternalPreferences];
+        [self settleAfter:0];
+    } else if (!shrink && floating) {
+        [self expandFromFloating];
+    }
+}
+
+- (void)expandFromFloating {
+    if (!floating) return;
+    [self letGo];
+    floating = NO;
+    [self publishExternalPreferences];
+    [self settleAfter:0];
+}
+
+- (void)dragFloatingBy:(NSPoint)delta ended:(BOOL)ended {
+    (void)ended;
+    if (!floating || rise.mode == OSK_ALWAYS) return;
+    NSScreen *screen = [self builtinScreen];
+    if (!screen) return;
+    NSRect base = hasFloatingFrame ? floatingFrame : panels[0].frame;
+    base.origin.x += delta.x;
+    base.origin.y += delta.y;
+    const TouchRect clamped = touch_mini_clamp(rectToTouch(base), rectToTouch(screen.visibleFrame));
+    floatingFrame = rectFromTouch(clamped);
+    hasFloatingFrame = YES;
+    lastVisibleFrame = screen.visibleFrame;
+    if (shown) [panels[0] setFrame:floatingFrame display:YES];
 }
 
 #pragma mark Keys
@@ -223,12 +560,18 @@ static Keyboard *keyboard;
 
 - (void)press:(unsigned)key on:(TouchBoard *)board point:(NSPoint)p at:(NSTimeInterval)time {
     since[key] = time;
+    [touchAssist notifyKeyboardTyped];
     if (kTouchKeys[key].usage == kTouchHide) return;
     heldBoard = board;
     const uint8_t before = hands.state.now.modifiers;
+    if (!strokes) strokes = touchStrokes(layout, capsLock);
+    NSString *flickStr = key < flickLegends.count ? flickLegends[key] : @"";
+    const BOOL canFlick = flickStr.length > 0 && !before && strokes[flickStr] != nil;
     // An input method has a use of its own for a letter that is held, and no accents.
-    const BOOL holdable = kTouchKeys[key].usage == kTouchSpace || (!composes && kTouchKeys[key].mac != kTouchNoCode && !(before & 0xdd));
+    const BOOL holdable = kTouchKeys[key].usage == kTouchSpace || canFlick ||
+                          (!composes && kTouchKeys[key].mac != kTouchNoCode && !(before & 0xdd));
     [self send:touch_press(&hands, key, (float)p.x, (float)p.y, holdable)];
+    touch_arm_flick(&hands, canFlick);
     [self showFrom:before];
     NSString *letter = legends[key];  // now: the press may have ended the shift of the key before
     const unsigned turn = ++holds;
@@ -240,6 +583,12 @@ static Keyboard *keyboard;
 
 - (void)hold:(NSString *)letter {
     const uint8_t before = hands.state.now.modifiers;
+    if (composes && kTouchKeys[hands.key].usage != kTouchSpace) {
+        [self send:touch_held(&hands, 0)];
+        forms = nil;
+        [self showFrom:before];
+        return;
+    }
     if (!strokes) strokes = touchStrokes(layout, capsLock);
     NSArray *all = touchForms(letter, strokes);
     TouchBoard *board = heldBoard ?: boards[0];
@@ -252,8 +601,11 @@ static Keyboard *keyboard;
 
 - (void)move:(unsigned)key on:(TouchBoard *)board point:(NSPoint)p {
     const unsigned before = hands.chosen;
-    [self send:touch_move(&hands, key, board.part, (float)p.x, (float)p.y, (float)board.bounds.size.width, (float)board.bounds.size.height)];
-    if (hands.kind == TOUCH_ALTERNATES && hands.chosen != before) [board showHands:&hands capsLock:capsLock];
+    const enum TouchHoldKind beforeKind = hands.kind;
+    const uint8_t beforeMods = hands.state.now.modifiers;
+    [self send:touch_move(&hands, key, board.part, (float)p.x, (float)p.y, (float)board.bounds.size.width, [board keysHeight])];
+    if (hands.kind != beforeKind) [self showFrom:beforeMods];
+    else if (hands.kind == TOUCH_ALTERNATES && hands.chosen != before) [board showHands:&hands capsLock:capsLock];
 }
 
 - (void)lift:(unsigned)key at:(NSTimeInterval)time {
@@ -264,10 +616,15 @@ static Keyboard *keyboard;
         if (tapped) {
             rise.up = false;
         } else {
-            split = !split;
-            [NSUserDefaults.standardUserDefaults setBool:split forKey:@"split"];
+            if (floating) {
+                floating = NO;
+                split = YES;
+            } else {
+                split = !split;
+            }
             [self letGo];
         }
+        [self publishExternalPreferences];
         [self settleAfter:0];
         return;
     }
@@ -280,19 +637,20 @@ static Keyboard *keyboard;
 
 - (void)up:(unsigned)key tapped:(BOOL)tapped {
     const uint8_t before = hands.state.now.modifiers;
-    NSData *form = hands.kind == TOUCH_ALTERNATES && hands.chosen < forms.count ? strokes[forms[hands.chosen]] : nil;
+    NSData *form = nil;
+    if (hands.kind == TOUCH_ALTERNATES && hands.chosen < forms.count) {
+        form = strokes[forms[hands.chosen]];
+    } else if (hands.kind == TOUCH_FLICK && key < flickLegends.count && flickLegends[key].length) {
+        if (!strokes) strokes = touchStrokes(layout, capsLock);
+        form = strokes[flickLegends[key]];
+    }
     [self send:touch_lift(&hands, key, tapped, form.bytes, (unsigned)(form.length / sizeof(TouchStroke)))];
     [self showFrom:before];
 }
 
 // As a real keyboard would: what the shortcut does stays the user's to set.
 - (void)takeScreenshot {
-    if (focus.away || screenIsLocked()) return;  // when locked or in another session, they are piano-osk's or that session's
-    [self letGo];
-    TouchReport reports[4];
-    touch_shortcut(0x0a, 0x20, reports);  // left Shift and Command, and 3
-    for (unsigned i = 0; i < 4; ++i)
-        IOHIDUserDeviceHandleReportWithTimeStamp(device, mach_absolute_time(), (const uint8_t *)&reports[i], sizeof(TouchReport));
+    [self sendShortcutMods:0x0a usage:0x20];  // left Shift and Command, and 3
 }
 
 - (void)letGo {
@@ -327,10 +685,13 @@ static Keyboard *keyboard;
     const uint8_t down = hands.state.now.modifiers;
     // Bits 1 and 5, 2 and 6: the left and right shift and option.
     const UInt32 with = (down & 0x22 ? shiftKey : 0) | (down & 0x44 ? optionKey : 0);
+    if (!strokes) strokes = touchStrokes(layout, capsLock);
     legends = touchLegends(layout, with | (capsLock ? alphaLock : 0));
     NSArray<NSString *> *upper = touchUpperLegends(layout, with);
+    flickLegends = touchFlickLegends(layout, with | (capsLock ? alphaLock : 0), strokes);
     for (TouchBoard *board in boards) {
         [board showLegends:legends upper:upper];
+        [board showFlickLegends:flickLegends];
         [board showHands:&hands capsLock:capsLock];
     }
 }
@@ -423,12 +784,15 @@ static Keyboard *keyboard;
 // The window stands above the lock screen: while asleep or in another user's session it goes at once, without a slide, and takes no touch.
 - (void)leaveDesktop:(enum TouchAway)why {
     focus.away |= why;
+    [touchAssist setSessionAway:YES];
+    [quickPill hide];
     for (TouchBoard *board in boards) board.deaf = YES;
     [self takeAway];
 }
 
 - (void)returnToDesktop:(enum TouchAway)why {
     focus.away &= ~(unsigned)why;
+    [touchAssist setSessionAway:(focus.away != 0 || screenIsLocked())];
     for (TouchBoard *board in boards) board.deaf = focus.away != 0;
     [self settleAfter:0];
     if (!focus.away) [self tellSeen];
@@ -436,6 +800,8 @@ static Keyboard *keyboard;
 
 // Beside a physical keyboard (OSK_MANUAL) or before piano-osk asks for OSK_ALWAYS, a desktop keyboard drops at once on lock.
 - (void)lock {
+    [touchAssist setSessionAway:YES];
+    [quickPill hide];
     if (rise.mode != OSK_ALWAYS) {
         rise.up = false;
         [self takeAway];
@@ -445,6 +811,7 @@ static Keyboard *keyboard;
     }
 }
 - (void)unlock {
+    [touchAssist setSessionAway:(focus.away != 0)];
     [self letGo];
     [self settleAfter:0];
 }
@@ -466,33 +833,76 @@ static Keyboard *keyboard;
 }
 
 - (void)screenChanged {
+    NSScreen *screen = [self builtinScreen];
+    if (screen && !NSIsEmptyRect(lastVisibleFrame) && !NSEqualRects(lastVisibleFrame, screen.visibleFrame)) {
+        if (hasFloatingFrame) {
+            const TouchRect next = touch_mini_rotate(rectToTouch(floatingFrame),
+                                                     rectToTouch(lastVisibleFrame),
+                                                     rectToTouch(screen.visibleFrame));
+            floatingFrame = rectFromTouch(next);
+        }
+        [quickPill rotateFromVisibleFrame:lastVisibleFrame toVisibleFrame:screen.visibleFrame];
+        lastVisibleFrame = screen.visibleFrame;
+    } else if (screen) {
+        lastVisibleFrame = screen.visibleFrame;
+    }
     [self letGo];
     [self settleAfter:0];
 }
 
+- (void)syncQuickPillOnScreen:(NSScreen *)screen {
+    const BOOL wantPill = desktopSession && quickPillEnabled && screen != nil && !focus.away &&
+                          rise.mode != OSK_ALWAYS && focus.takesText && !rise.up && !screenIsLocked();
+    if (wantPill) [quickPill showInVisibleFrame:screen.visibleFrame];
+    else [quickPill hide];
+}
+
 - (void)settleAfter:(NSTimeInterval)delay {
-    NSScreen *screen = NSScreen.screens.firstObject;
-    for (NSScreen *s in NSScreen.screens)
-        if (CGDisplayIsBuiltin([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue])) screen = s;
+    NSScreen *screen = [self builtinScreen];
+    if (screen && NSIsEmptyRect(lastVisibleFrame)) lastVisibleFrame = screen.visibleFrame;
+    [self syncQuickPillOnScreen:screen];
     const BOOL raise = screen && !focus.away && rise.up;
+    const BOOL useFloating = floating && rise.mode != OSK_ALWAYS;
     if (raise) {
-        NSRect place = screen.frame;
-        const CGFloat across = place.size.width, tall = place.size.height;
-        const BOOL halves = split && across > tall;
-        place.size.height = touch_height((float)(halves ? tall : across), (float)tall);
-        // Not over the password, which is in the lower half. A caret may have no width, and then intersects nothing.
-        atTop = rise.mode == OSK_ALWAYS ||
-                (!NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), place));
-        if (atTop) place.origin.y = NSMaxY(screen.visibleFrame) - place.size.height;
-        boards[0].part = halves ? kTouchLeftHalf : kTouchWhole;
-        boards[1].part = kTouchRightHalf;
-        if (halves) place.size.width = tall * kTouchPartQuarters[kTouchLeftHalf] / kTouchRowQuarters;
-        [panels[0] setFrame:place display:YES];
-        place.size.width = tall * kTouchPartQuarters[kTouchRightHalf] / kTouchRowQuarters;
-        place.origin.x = NSMaxX(screen.frame) - place.size.width;
-        [panels[1] setFrame:place display:YES];
-        if (shown && !halves) [panels[1] orderOut:nil];
-        else if (shown) [panels[1] orderFrontRegardless];
+        if (useFloating) {
+            atTop = NO;
+            boards[0].part = kTouchWhole;
+            boards[0].floating = YES;
+            boards[1].part = kTouchRightHalf;
+            boards[1].floating = NO;
+            panels[0].hasShadow = YES;
+            TouchRect target;
+            if (hasFloatingFrame) {
+                target = touch_mini_clamp(rectToTouch(floatingFrame), rectToTouch(screen.visibleFrame));
+            } else {
+                target = touch_mini_default_frame(rectToTouch(screen.visibleFrame), rectToTouch(caret));
+            }
+            floatingFrame = rectFromTouch(target);
+            hasFloatingFrame = YES;
+            [panels[0] setFrame:floatingFrame display:YES];
+            if (shown) [panels[1] orderOut:nil];
+        } else {
+            boards[0].floating = NO;
+            boards[1].floating = NO;
+            panels[0].hasShadow = NO;
+            NSRect place = screen.frame;
+            const CGFloat across = place.size.width, tall = place.size.height;
+            const BOOL halves = split && across > tall;
+            place.size.height = touch_height((float)(halves ? tall : across), (float)tall);
+            // Not over the password, which is in the lower half. A caret may have no width, and then intersects nothing.
+            atTop = rise.mode == OSK_ALWAYS ||
+                    (!NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), place));
+            if (atTop) place.origin.y = NSMaxY(screen.visibleFrame) - place.size.height;
+            boards[0].part = halves ? kTouchLeftHalf : kTouchWhole;
+            boards[1].part = kTouchRightHalf;
+            if (halves) place.size.width = tall * kTouchPartQuarters[kTouchLeftHalf] / kTouchRowQuarters;
+            [panels[0] setFrame:place display:YES];
+            place.size.width = tall * kTouchPartQuarters[kTouchRightHalf] / kTouchRowQuarters;
+            place.origin.x = NSMaxX(screen.frame) - place.size.width;
+            [panels[1] setFrame:place display:YES];
+            if (shown && !halves) [panels[1] orderOut:nil];
+            else if (shown) [panels[1] orderFrontRegardless];
+        }
     }
     if (raise == shown) return;
     shown = raise;
@@ -513,7 +923,7 @@ static Keyboard *keyboard;
         slide.delegate = self;
         [layer addAnimation:slide forKey:@"slide"];
         // Before the slide is there, the window would show the keyboard already up.
-        if (shown && (board == boards[0] || boards[0].part == kTouchLeftHalf)) [board.window orderFrontRegardless];
+        if (shown && (board == boards[0] || (!useFloating && boards[0].part == kTouchLeftHalf))) [board.window orderFrontRegardless];
     }
 }
 
@@ -549,9 +959,12 @@ static int printLayout(void) {
     }
     for (unsigned i = 0; i < found; ++i) {
         const TouchPart part = found == 1 ? kTouchWhole : at[i].origin.x < at[1 - i].origin.x ? kTouchLeftHalf : kTouchRightHalf;
-        printf("keyboard %g %g %g %g\n", at[i].origin.x, at[i].origin.y, at[i].size.width, at[i].size.height);
+        const BOOL isMini = found == 1 && at[i].size.width <= kTouchMiniMaxWidth + 8.0;
+        const float keysH = isMini ? (float)(at[i].size.height - kTouchMiniBarHeight) : (float)at[i].size.height;
+        printf("keyboard %g %g %g %g%s\n", at[i].origin.x, at[i].origin.y, at[i].size.width, at[i].size.height,
+               isMini ? " floating" : "");
         for (unsigned key = 0; key < kTouchKeyCount; ++key) {
-            const TouchRect r = touch_rect(key, part, (float)at[i].size.width, (float)at[i].size.height);
+            const TouchRect r = touch_rect(key, part, (float)at[i].size.width, keysH);
             if (!r.w) continue;
             printf("key %#x %.1f %.1f %s %s\n", kTouchKeys[key].usage, at[i].origin.x + r.x + r.w / 2, at[i].origin.y + r.y + r.h / 2,
                    [plain[key] UTF8String], [shifted[key] UTF8String]);

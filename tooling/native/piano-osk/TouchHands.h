@@ -10,17 +10,20 @@ extern "C" {
 
 enum TouchHoldKind {
     TOUCH_NO_HOLD,
-    TOUCH_WAITS,       // on a key that does something when held
+    TOUCH_WAITS,       // on a key that does something when held or flicked
     TOUCH_ALTERNATES,  // the letter's other forms are up; the letter itself is typed and lifted
     TOUCH_CURSOR,      // the space bar moves the cursor; no space is typed
+    TOUCH_FLICK,       // the finger flicked downward onto the key's secondary digit or symbol
 };
 
 typedef struct {
     TouchState state;
     enum TouchHoldKind kind;
     unsigned key;
-    float x, y;       // of its finger; in TOUCH_CURSOR where the last arrow key was sent
-    unsigned count;   // of the forms, the letter itself among them, which is the first
+    float x, y;           // of its finger; in TOUCH_CURSOR where the last arrow key was sent
+    float startX, startY; // where the press started, for downward key flick detection
+    bool canFlick;        // whether this press has a downward flick stroke on the active layout
+    unsigned count;       // of the forms, the letter itself among them, which is the first
     unsigned chosen;
 } TouchHands;
 
@@ -54,8 +57,24 @@ static inline TouchQueue touch_press(TouchHands *h, unsigned key, float x, float
     touch_flush(h, &q);
     h->kind = holds ? TOUCH_WAITS : TOUCH_NO_HOLD;
     h->key = key, h->x = x, h->y = y;
+    h->startX = x, h->startY = y;
+    h->canFlick = false;
     if (!touch_space_waits(h)) touch_add(&q, touch_down(&h->state, key));
     return q;
+}
+
+static inline void touch_arm_flick(TouchHands *h, bool canFlick) {
+    if (h->kind == TOUCH_WAITS && !touch_space_waits(h)) h->canFlick = canFlick;
+}
+
+// Downward key flick geometry (top-left coordinates: +y is downward).
+// Commits at ~10..18 pt downward travel within a wide, natural ~108-degree downward fan (dy >= |dx| * 0.72).
+static inline bool touch_flick_test(float dx, float dy, float rowHeight) {
+    float need = rowHeight * 0.20f;
+    if (need < 10.0f) need = 10.0f;
+    if (need > 18.0f) need = 18.0f;
+    const float adx = dx < 0.0f ? -dx : dx;
+    return dy >= need && dy >= adx * 0.72f;
 }
 
 // The finger has stayed. COUNT: how many forms the letter has with itself; one is none to choose from, and the key goes on repeating.
@@ -105,7 +124,18 @@ static inline TouchQueue touch_move(TouchHands *h, unsigned key, TouchPart part,
     if (h->kind == TOUCH_NO_HOLD || key != h->key) return q;
     if (h->kind == TOUCH_WAITS) {
         h->x = x, h->y = y;
+        if (h->canFlick && touch_flick_test(x - h->startX, y - h->startY, height / kTouchRows)) {
+            h->kind = TOUCH_FLICK;
+            touch_add(&q, touch_up(&h->state, h->key, false));
+        }
+    } else if (h->kind == TOUCH_FLICK) {
+        h->x = x, h->y = y;
+        if (y - h->startY < 5.0f) h->kind = TOUCH_NO_HOLD;
     } else if (h->kind == TOUCH_ALTERNATES) {
+        if (h->canFlick && h->chosen == 0 && touch_flick_test(x - h->startX, y - h->startY, height / kTouchRows)) {
+            h->kind = TOUCH_FLICK;
+            return q;
+        }
         const TouchRect first = touch_form_rect(key, 0, h->count, part, width, height);
         const TouchRect next = touch_form_rect(key, 1, h->count, part, width, height);
         const float along = next.x > first.x ? x - first.x : first.x + first.w - x;
@@ -144,8 +174,8 @@ static inline TouchQueue touch_lift(TouchHands *h, unsigned key, bool tapped, co
         return q;
     }
     if (kind != TOUCH_NO_HOLD && key == h->key && !touch_space_waits(h)) h->kind = TOUCH_NO_HOLD;
-    if (kind == TOUCH_ALTERNATES && key == h->key) {
-        if (!h->chosen || !count) return q;
+    if ((kind == TOUCH_ALTERNATES || kind == TOUCH_FLICK) && key == h->key) {
+        if ((kind == TOUCH_ALTERNATES && !h->chosen) || !count) return q;
         TouchStroke all[3] = {{kTouchDelete, 0}};
         for (unsigned i = 0; i < count; ++i) all[1 + i] = strokes[i];
         q.count = touch_type(&h->state, all, 1 + count, q.report);

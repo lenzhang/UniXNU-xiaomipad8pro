@@ -2,6 +2,8 @@
 // The keyboard in the manner of an iPad's. Two layers for each key, the cap and its legend, both pictures drawn once for a size and
 // an appearance: a key that goes down changes the picture of its cap, and nothing is drawn. How the fingers reach it is from
 // onepluspad-2pro-macos 99d7077f, userland/osk/TouchKeyboard.m (NOTICE).
+// Floating mini drag bar, two-finger pinch and top-corner key flick legends adapted from
+// GuangYiDing/OPPO-Pad-Mini-macOS-Release c35cf89582a94cb484649b448839ea98672d941d (NOTICE).
 #import "TouchBoard.h"
 #import <QuartzCore/QuartzCore.h>
 
@@ -23,7 +25,7 @@ static NSColor *color(Paint p) { return [NSColor colorWithSRGBRed:p.r green:p.g 
 static CGImageRef draw(NSSize size, CGFloat scale, void (^drawing)(void)) CF_RETURNS_RETAINED;
 static CGImageRef draw(NSSize size, CGFloat scale, void (^drawing)(void)) {
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef c = CGBitmapContextCreate(NULL, (size_t)ceil(size.width * scale), (size_t)ceil(size.height * scale), 8, 0, space,
+    CGContextRef c = CGBitmapContextCreate(NULL, (size_t)MAX(1, ceil(size.width * scale)), (size_t)MAX(1, ceil(size.height * scale)), 8, 0, space,
                                            (uint32_t)kCGImageAlphaPremultipliedFirst | (uint32_t)kCGBitmapByteOrder32Host);
     CGContextScaleCTM(c, scale, scale);
     [NSGraphicsContext saveGraphicsState];
@@ -66,16 +68,27 @@ static CGImageRef draw(NSSize size, CGFloat scale, void (^drawing)(void)) {
 
 @implementation TouchBoard {
     NSMutableDictionary<id<NSCopying>, NSNumber *> *fingers;  // the key under each
+    NSMutableDictionary<id<NSCopying>, NSValue *> *contactPoints;
+    NSMutableDictionary<id<NSCopying>, NSNumber *> *contactTimes;
+    NSMutableDictionary<id<NSCopying>, NSValue *> *deferredDownPoints;
+    id<NSCopying> pinchFirst, pinchSecond;
+    TouchPinch pinch;
+    BOOL pinchConsumedGesture;
+    id<NSCopying> dragBarFinger, expandBarFinger;
+    NSPoint dragLastScreen;
+    CGFloat magnifyAccum;
+    BOOL magnifyCommitted;
     NSEvent *seen;
 
-    CALayer *tint, *caps, *legends, *forms;
-    CALayer *cap[kTouchKeyCount], *legend[kTouchKeyCount], *upper[kTouchKeyCount];
-    NSArray<NSString *> *texts, *upperTexts, *formTexts;
+    CALayer *tint, *caps, *legends, *forms, *bar;
+    CALayer *cap[kTouchKeyCount], *legend[kTouchKeyCount], *upper[kTouchKeyCount], *flick[kTouchKeyCount];
+    NSArray<NSString *> *texts, *upperTexts, *flickTexts, *formTexts;
     TouchHands shown;
     BOOL capsLit, dark;
     CGFloat scale;
     NSSize arranged;
     TouchPart arrangedPart;
+    BOOL arrangedFloating;
     Cap look[kTouchKeyCount];
     id capPictures[CapCount];
     NSMutableDictionary<NSString *, id> *legendPictures;
@@ -85,7 +98,10 @@ static CGImageRef draw(NSSize size, CGFloat scale, void (^drawing)(void)) {
     self = [super initWithFrame:frame];
     arrangedPart = (TouchPart)-1;
     fingers = [NSMutableDictionary new];
-    texts = upperTexts = @[];
+    contactPoints = [NSMutableDictionary new];
+    contactTimes = [NSMutableDictionary new];
+    deferredDownPoints = [NSMutableDictionary new];
+    texts = upperTexts = flickTexts = @[];
     self.wantsLayer = YES;
     self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
     self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -93,11 +109,13 @@ static CGImageRef draw(NSSize size, CGFloat scale, void (^drawing)(void)) {
     [root addSublayer:tint = [CALayer layer]];
     [root addSublayer:caps = [CALayer layer]];
     [root addSublayer:legends = [CALayer layer]];
+    [root addSublayer:bar = [CALayer layer]];
     [root addSublayer:forms = [CALayer layer]];
     for (unsigned key = 0; key < kTouchKeyCount; ++key) {
         [caps addSublayer:cap[key] = [CALayer layer]];
         [legends addSublayer:legend[key] = [CALayer layer]];
         [legends addSublayer:upper[key] = [CALayer layer]];
+        [legends addSublayer:flick[key] = [CALayer layer]];
     }
     KeyTouches *touches = [[KeyTouches alloc] initWithTarget:nil action:nil];
     touches.allowedTouchTypes = NSTouchTypeMaskDirect;
@@ -112,6 +130,12 @@ static Paint ink(Cap look, BOOL dark) {
     return look == CapChosen || (dark && look != CapHeld) ? kWhite : kBlack;
 }
 
+- (float)keysHeight {
+    const float h = (float)NSHeight(self.bounds);
+    if (!_floating) return h;
+    return h > kTouchMiniBarHeight + 20.0f ? (h - kTouchMiniBarHeight) : h;
+}
+
 // Points from the bottom left corner, on whole pixels.
 - (NSRect)place:(TouchRect)r {
     const CGFloat left = round(r.x * scale) / scale, right = round((r.x + r.w) * scale) / scale;
@@ -120,7 +144,7 @@ static Paint ink(Cap look, BOOL dark) {
 }
 
 - (CGFloat)row {
-    return NSHeight(self.bounds) / kTouchRows;
+    return [self keysHeight] / kTouchRows;
 }
 
 - (id)capPicture:(Cap)which {
@@ -179,7 +203,7 @@ static Paint ink(Cap look, BOOL dark) {
 }
 
 - (NSRect)capOf:(unsigned)key grown:(BOOL)grown {
-    const TouchRect r = touch_rect(key, _part, (float)NSWidth(self.bounds), (float)NSHeight(self.bounds));
+    const TouchRect r = touch_rect(key, _part, (float)NSWidth(self.bounds), [self keysHeight]);
     if (!r.w) return NSZeroRect;
     const NSRect cell = [self place:r];
     const CGFloat gap = round(self.row * (grown ? 0.015 : 0.05) * scale) / scale;
@@ -187,6 +211,7 @@ static Paint ink(Cap look, BOOL dark) {
 }
 
 - (Cap)lookOf:(unsigned)key {
+    if (shown.kind == TOUCH_FLICK && key == shown.key) return CapChosen;
     const uint8_t usage = kTouchKeys[key].usage;
     const BOOL on = touch_is_on(&shown, key), word = kTouchKeys[key].name && usage != kTouchSpace;
     if ((on && touch_modifier(key)) || (capsLit && usage == kTouchCapsLock)) return CapHeld;
@@ -195,7 +220,7 @@ static Paint ink(Cap look, BOOL dark) {
 
 - (void)putCap:(unsigned)key {
     look[key] = [self lookOf:key];
-    const BOOL letterDown = look[key] == CapLetterDown;
+    const BOOL letterDown = look[key] == CapLetterDown || look[key] == CapChosen;
     const NSRect place = [self capOf:key grown:letterDown];
     if (NSIsEmptyRect(place)) {
         cap[key].contents = nil;
@@ -209,26 +234,77 @@ static Paint ink(Cap look, BOOL dark) {
     if (NSIsEmptyRect(place)) {
         legend[key].contents = nil;
         upper[key].contents = nil;
+        flick[key].contents = nil;
         return;
     }
     const Paint paint = ink(look[key], dark);
     const CGFloat row = self.row;
     NSString *text = key < texts.count && kTouchKeys[key].usage != kTouchSpace ? texts[key] : @"";
     NSString *above = key < upperTexts.count ? upperTexts[key] : @"";
+    NSString *corner = key < flickTexts.count ? flickTexts[key] : @"";
+    if (shown.kind == TOUCH_FLICK && key == shown.key && corner.length) {
+        [self write:[self pictureOf:corner symbol:NO size:row * 0.36 ink:paint] in:legend[key] over:place across:0.5 up:0.5];
+        upper[key].contents = nil;
+        flick[key].contents = nil;
+        return;
+    }
     if (touch_is_symbol(key)) {
         [self write:[self pictureOf:text symbol:YES size:row * 0.24 ink:paint] in:legend[key] over:place across:0.5 up:0.5];
+        upper[key].contents = nil;
+        flick[key].contents = nil;
     } else if (kTouchKeys[key].name) {
         const TouchRect whole = touch_rect(key, kTouchWhole, 1, 1);
-        [self write:[self pictureOf:text symbol:NO size:row * 0.2 ink:paint] in:legend[key]
+        [self write:[self pictureOf:text symbol:NO size:row * (_floating ? 0.18 : 0.2) ink:paint] in:legend[key]
                over:NSInsetRect(place, row * 0.12, row * 0.07) across:whole.x + whole.w / 2 < 0.5f ? 0 : 1 up:0];
+        upper[key].contents = nil;
+        flick[key].contents = nil;
     } else {
         const BOOL both = above.length > 0;
         Paint faint = paint;
         faint.a = 0.6;
         [self write:[self pictureOf:text symbol:NO size:row * (both ? 0.27 : 0.33) ink:paint] in:legend[key] over:place across:0.5
-                 up:both ? 0.14 : 0.5];
+                 up:both ? 0.14 : (corner.length ? 0.44 : 0.5)];
         [self write:both ? [self pictureOf:above symbol:NO size:row * 0.21 ink:faint] : nil in:upper[key] over:place across:0.5 up:0.88];
+        if (!both && corner.length) {
+            Paint subtle = paint;
+            subtle.a = dark ? 0.46 : 0.40;
+            const NSRect inset = NSInsetRect(place, MAX(2.0, row * 0.06), MAX(1.5, row * 0.04));
+            [self write:[self pictureOf:corner symbol:NO size:MAX(7.5, row * 0.165) ink:subtle] in:flick[key] over:inset across:0.92 up:0.90];
+        } else {
+            flick[key].contents = nil;
+        }
     }
+}
+
+- (void)putFloatingBar {
+    if (!_floating || NSWidth(self.bounds) < 40.0 || NSHeight(self.bounds) <= kTouchMiniBarHeight) {
+        bar.contents = nil;
+        bar.frame = CGRectZero;
+        return;
+    }
+    const NSSize barSize = NSMakeSize(NSWidth(self.bounds), kTouchMiniBarHeight);
+    const BOOL isDark = dark;
+    CGImageRef img = draw(barSize, scale, ^{
+        NSColor *pillColor = isDark ? [NSColor colorWithWhite:1.0 alpha:0.38] : [NSColor colorWithWhite:0.15 alpha:0.32];
+        [pillColor setFill];
+        const CGFloat pillW = 42.0, pillH = 5.0;
+        NSRect pillRect = NSMakeRect(round((barSize.width - pillW) * 0.5), round((barSize.height - pillH) * 0.5), pillW, pillH);
+        [[NSBezierPath bezierPathWithRoundedRect:pillRect xRadius:pillH * 0.5 yRadius:pillH * 0.5] fill];
+
+        NSColor *iconColor = isDark ? [NSColor colorWithWhite:0.95 alpha:0.78] : [NSColor colorWithWhite:0.12 alpha:0.72];
+        NSImageSymbolConfiguration *cfg = [[NSImageSymbolConfiguration configurationWithPointSize:11.5 weight:NSFontWeightSemibold]
+            configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:iconColor]];
+        NSImage *expand = [[NSImage imageWithSystemSymbolName:@"arrow.up.left.and.arrow.down.right"
+                                     accessibilityDescription:@"Expand Keyboard"] imageWithSymbolConfiguration:cfg];
+        if (expand) {
+            const CGFloat ex = barSize.width - kTouchMiniExpandWidth * 0.5 - expand.size.width * 0.5;
+            const CGFloat ey = round((barSize.height - expand.size.height) * 0.5);
+            [expand drawInRect:NSMakeRect(ex, ey, expand.size.width, expand.size.height)];
+        }
+    });
+    bar.contents = CFBridgingRelease(img);
+    bar.contentsScale = scale;
+    bar.frame = NSMakeRect(0, 0, barSize.width, barSize.height);
 }
 
 - (void)change:(void (^)(void))changes {
@@ -244,15 +320,22 @@ static Paint ink(Cap look, BOOL dark) {
     const CGFloat nowScale = self.window ? self.window.backingScaleFactor : 2;
     const BOOL nowDark = [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]]
         isEqual:NSAppearanceNameDarkAqua];
-    if (legendPictures && nowScale == scale && nowDark == dark && NSEqualSizes(arranged, self.bounds.size) && arrangedPart == _part) return;
-    scale = nowScale, dark = nowDark, arranged = self.bounds.size, arrangedPart = _part;
+    if (legendPictures && nowScale == scale && nowDark == dark && NSEqualSizes(arranged, self.bounds.size) &&
+        arrangedPart == _part && arrangedFloating == _floating)
+        return;
+    scale = nowScale, dark = nowDark, arranged = self.bounds.size, arrangedPart = _part, arrangedFloating = _floating;
     legendPictures = [NSMutableDictionary new];
     for (unsigned i = 0; i < CapCount; ++i) capPictures[i] = nil;
+    if (self.superview && self.superview.wantsLayer) {
+        self.superview.layer.cornerRadius = _floating ? kTouchMiniCornerRadius : 0.0;
+        self.superview.layer.masksToBounds = _floating;
+    }
     if (NSIsEmptyRect(self.bounds)) return;
     [self change:^{
         self->tint.backgroundColor = color(kTint[self->dark]).CGColor;
         for (CALayer *all in @[self->tint, self->caps, self->legends, self->forms]) all.frame = self.bounds;
         for (unsigned key = 0; key < kTouchKeyCount; ++key) [self putCap:key], [self writeLegend:key];
+        [self putFloatingBar];
         [self putForms];
     }];
 }
@@ -260,6 +343,12 @@ static Paint ink(Cap look, BOOL dark) {
 - (void)setPart:(TouchPart)part {
     if (_part == part) return;
     _part = part;
+    [self arrange];
+}
+
+- (void)setFloating:(BOOL)floating {
+    if (_floating == floating) return;
+    _floating = floating;
     [self arrange];
 }
 
@@ -286,19 +375,41 @@ static Paint ink(Cap look, BOOL dark) {
     if (!arranged.width) return;
     [self change:^{
         for (unsigned key = 0; key < kTouchKeyCount; ++key)
-            if (key >= before.count || ![before[key] isEqual:now[key]] || ![beforeUpper[key] isEqual:nowUpper[key]]) [self writeLegend:key];
+            if (key >= before.count || ![before[key] isEqual:now[key]] ||
+                key >= beforeUpper.count || ![beforeUpper[key] isEqual:nowUpper[key]])
+                [self writeLegend:key];
+    }];
+}
+
+- (void)showFlickLegends:(NSArray<NSString *> *)nowFlicks {
+    NSArray *before = flickTexts;
+    flickTexts = nowFlicks ?: @[];
+    if (!arranged.width) return;
+    [self change:^{
+        for (unsigned key = 0; key < kTouchKeyCount; ++key) {
+            NSString *oldStr = key < before.count ? before[key] : @"";
+            NSString *newStr = key < self->flickTexts.count ? self->flickTexts[key] : @"";
+            if (![oldStr isEqual:newStr]) [self writeLegend:key];
+        }
     }];
 }
 
 - (void)showHands:(const TouchHands *)hands capsLock:(BOOL)capsLock {
+    const enum TouchHoldKind beforeKind = shown.kind;
+    const unsigned beforeKey = shown.key;
     shown = *hands, capsLit = capsLock;
     if (!arranged.width) return;
     [self change:^{
         for (unsigned key = 0; key < kTouchKeyCount; ++key) {
-            const Paint before = ink(self->look[key], self->dark);
-            if ([self lookOf:key] == self->look[key]) continue;
+            const Cap oldLook = self->look[key];
+            const Paint before = ink(oldLook, self->dark);
+            const Cap nextLook = [self lookOf:key];
+            const BOOL flickChanged = (beforeKind == TOUCH_FLICK && key == beforeKey) ||
+                                      (self->shown.kind == TOUCH_FLICK && key == self->shown.key);
+            if (nextLook == oldLook && !flickChanged) continue;
             [self putCap:key];
-            if (ink(self->look[key], self->dark).r != before.r) [self writeLegend:key];
+            if (ink(self->look[key], self->dark).r != before.r || oldLook == CapChosen || self->look[key] == CapChosen || flickChanged)
+                [self writeLegend:key];
         }
         // A trackpad has no legends.
         self->legends.opacity = self->shown.kind == TOUCH_CURSOR ? 0.15 : 1;
@@ -315,7 +426,7 @@ static Paint ink(Cap look, BOOL dark) {
 - (void)putForms {
     forms.sublayers = nil;
     if (!formTexts || !arranged.width) return;
-    const float width = (float)NSWidth(self.bounds), height = (float)NSHeight(self.bounds);
+    const float width = (float)NSWidth(self.bounds), height = [self keysHeight];
     if (!touch_rect(shown.key, _part, width, height).w) return;
     const unsigned count = (unsigned)formTexts.count;
     NSRect all = NSZeroRect;
@@ -341,11 +452,35 @@ static Paint ink(Cap look, BOOL dark) {
 
 - (void)forgetFingers {
     [fingers removeAllObjects];
+    [contactPoints removeAllObjects];
+    [contactTimes removeAllObjects];
+    [deferredDownPoints removeAllObjects];
+    pinchFirst = pinchSecond = nil;
+    touch_pinch_reset(&pinch);
+    pinchConsumedGesture = NO;
+    dragBarFinger = expandBarFinger = nil;
 }
 
 // From the top left corner.
 - (NSPoint)pointOf:(NSPoint)p {
     return NSMakePoint(p.x, NSHeight(self.bounds) - p.y);
+}
+
+// Converts top-left local board point to AppKit screen coordinates.
+- (NSPoint)screenPointOfTopLeft:(NSPoint)p {
+    const NSPoint viewPt = NSMakePoint(p.x, NSHeight(self.bounds) - p.y);
+    if (!self.window) return viewPt;
+    return [self.window convertPointToScreen:[self convertPoint:viewPt toView:nil]];
+}
+
+- (void)flushDeferredKeysAt:(NSTimeInterval)time {
+    if (!deferredDownPoints.count) return;
+    NSArray *keys = [deferredDownPoints.allKeys copy];
+    for (id<NSCopying> f in keys) {
+        NSValue *val = deferredDownPoints[f];
+        [deferredDownPoints removeObjectForKey:f];
+        if (val) [self press:f point:val.pointValue at:time];
+    }
 }
 
 - (void)lift:(id<NSCopying>)finger at:(NSTimeInterval)time {
@@ -357,8 +492,17 @@ static Paint ink(Cap look, BOOL dark) {
 
 - (void)press:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time {
     if (self.deaf) return;
-    const NSSize size = self.bounds.size;
-    const unsigned key = touch_hit((float)p.x, (float)p.y, _part, (float)size.width, (float)size.height);
+    const float w = (float)NSWidth(self.bounds), h = (float)NSHeight(self.bounds);
+    if (_floating && touch_mini_in_bottom_bar((float)p.x, (float)p.y, w, h)) {
+        if (touch_mini_in_expand_button((float)p.x, (float)p.y, w, h)) {
+            expandBarFinger = finger;
+        } else {
+            dragBarFinger = finger;
+            dragLastScreen = [self screenPointOfTopLeft:p];
+        }
+        return;
+    }
+    const unsigned key = touch_hit((float)p.x, (float)p.y, _part, w, [self keysHeight]);
     [self lift:finger at:time];
     if (key == kTouchKeyCount) return;
     fingers[finger] = @(key);
@@ -366,20 +510,175 @@ static Paint ink(Cap look, BOOL dark) {
 }
 
 - (void)move:(id<NSCopying>)finger point:(NSPoint)p {
+    if (dragBarFinger && [(NSObject *)dragBarFinger isEqual:finger]) {
+        const NSPoint nowScreen = [self screenPointOfTopLeft:p];
+        const NSPoint delta = NSMakePoint(nowScreen.x - dragLastScreen.x, nowScreen.y - dragLastScreen.y);
+        dragLastScreen = nowScreen;
+        if ([self.hands respondsToSelector:@selector(dragFloatingBy:ended:)]) {
+            [self.hands dragFloatingBy:delta ended:NO];
+        }
+        return;
+    }
     NSNumber *key = fingers[finger];
     if (key && shown.kind != TOUCH_NO_HOLD && key.unsignedIntValue == shown.key) [self.hands move:shown.key on:self point:p];
+}
+
+- (void)beginTouch:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time {
+    if (self.deaf) return;
+    contactPoints[finger] = [NSValue valueWithPoint:p];
+    contactTimes[finger] = @(time);
+    if (pinchConsumedGesture) return;
+
+    if (contactPoints.count == 2 && !dragBarFinger && !expandBarFinger && shown.kind != TOUCH_CURSOR) {
+        id<NSCopying> other = nil;
+        for (id<NSCopying> k in contactPoints) {
+            if (![(NSObject *)k isEqual:finger]) { other = k; break; }
+        }
+        if (other) {
+            const NSPoint p1 = contactPoints[other].pointValue;
+            const double t1 = contactTimes[other].doubleValue;
+            if (touch_pinch_begin(&pinch, (float)p1.x, (float)p1.y, t1, (float)p.x, (float)p.y, time)) {
+                pinchFirst = other;
+                pinchSecond = finger;
+                deferredDownPoints[finger] = [NSValue valueWithPoint:p];
+                return;
+            }
+        }
+    }
+    [self press:finger point:p at:time];
+}
+
+- (void)moveTouch:(id<NSCopying>)finger point:(NSPoint)p {
+    contactPoints[finger] = [NSValue valueWithPoint:p];
+    if (pinchConsumedGesture) return;
+
+    if (pinch.active && pinchFirst && pinchSecond &&
+        ([(NSObject *)finger isEqual:pinchFirst] || [(NSObject *)finger isEqual:pinchSecond])) {
+        NSValue *v1 = contactPoints[pinchFirst], *v2 = contactPoints[pinchSecond];
+        if (v1 && v2) {
+            float cx = 0, cy = 0;
+            const TouchPinchAction act = touch_pinch_update(&pinch,
+                                                            (float)v1.pointValue.x, (float)v1.pointValue.y,
+                                                            (float)v2.pointValue.x, (float)v2.pointValue.y,
+                                                            _floating, &cx, &cy);
+            if (act != TOUCH_PINCH_NONE) {
+                pinchConsumedGesture = YES;
+                [deferredDownPoints removeAllObjects];
+                pinchFirst = pinchSecond = nil;
+                touch_pinch_reset(&pinch);
+                if ([self.hands respondsToSelector:@selector(pinch:on:center:)]) {
+                    [self.hands pinch:(act == TOUCH_PINCH_IN) on:self center:[self screenPointOfTopLeft:NSMakePoint(cx, cy)]];
+                }
+                return;
+            }
+            if (!pinch.active) {
+                // Parallel pan cancelled pinch candidacy: commit deferred key immediately.
+                const double t = contactTimes[pinchSecond] ? contactTimes[pinchSecond].doubleValue : 0;
+                pinchFirst = pinchSecond = nil;
+                [self flushDeferredKeysAt:t];
+            } else {
+                return;
+            }
+        }
+    }
+    [self move:finger point:p];
+}
+
+- (void)endTouch:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time {
+    [contactPoints removeObjectForKey:finger];
+    [contactTimes removeObjectForKey:finger];
+
+    if (dragBarFinger && [(NSObject *)dragBarFinger isEqual:finger]) {
+        dragBarFinger = nil;
+        if ([self.hands respondsToSelector:@selector(dragFloatingBy:ended:)]) {
+            [self.hands dragFloatingBy:NSZeroPoint ended:YES];
+        }
+        return;
+    }
+    if (expandBarFinger && [(NSObject *)expandBarFinger isEqual:finger]) {
+        expandBarFinger = nil;
+        const float w = (float)NSWidth(self.bounds), h = (float)NSHeight(self.bounds);
+        if (_floating && touch_mini_in_expand_button((float)p.x, (float)p.y, w, h) &&
+            [self.hands respondsToSelector:@selector(expandFromFloating)]) {
+            [self.hands expandFromFloating];
+        }
+        return;
+    }
+
+    if (pinchConsumedGesture) {
+        if (!contactPoints.count) pinchConsumedGesture = NO;
+        [deferredDownPoints removeObjectForKey:finger];
+        [fingers removeObjectForKey:finger];
+        return;
+    }
+
+    if (pinch.active && pinchFirst && pinchSecond &&
+        ([(NSObject *)finger isEqual:pinchFirst] || [(NSObject *)finger isEqual:pinchSecond])) {
+        touch_pinch_reset(&pinch);
+        pinchFirst = pinchSecond = nil;
+        [self flushDeferredKeysAt:time];
+    }
+
+    [self lift:finger at:time];
 }
 
 // One event can carry a finger that lifts and one that lands, and then comes twice.
 - (void)touches:(NSEvent *)event {
     if (event == seen) return;
     seen = event;
-    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseMoved inView:self])
-        [self move:(id<NSCopying>)t.identity point:[self pointOf:[t locationInView:self]]];
-    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseEnded | NSTouchPhaseCancelled inView:self])
-        [self lift:(id<NSCopying>)t.identity at:event.timestamp];
-    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseBegan inView:self])
-        [self press:(id<NSCopying>)t.identity point:[self pointOf:[t locationInView:self]] at:event.timestamp];
+    NSSet<NSTouch *> *began = [event touchesMatchingPhase:NSTouchPhaseBegan inView:self];
+    NSSet<NSTouch *> *moved = [event touchesMatchingPhase:NSTouchPhaseMoved inView:self];
+    NSSet<NSTouch *> *ended = [event touchesMatchingPhase:NSTouchPhaseEnded | NSTouchPhaseCancelled inView:self];
+
+    for (NSTouch *t in moved)
+        [self moveTouch:(id<NSCopying>)t.identity point:[self pointOf:[t locationInView:self]]];
+    for (NSTouch *t in ended)
+        [self endTouch:(id<NSCopying>)t.identity point:[self pointOf:[t locationInView:self]] at:event.timestamp];
+
+    // If two fingers arrive in the very same event with pinch spacing, defer both until pinch vs tap resolves.
+    if (began.count == 2 && contactPoints.count == 0 && !self.deaf && !dragBarFinger && !expandBarFinger && shown.kind != TOUCH_CURSOR) {
+        NSArray<NSTouch *> *pair = began.allObjects;
+        const NSPoint p1 = [self pointOf:[pair[0] locationInView:self]];
+        const NSPoint p2 = [self pointOf:[pair[1] locationInView:self]];
+        if (touch_pinch_begin(&pinch, (float)p1.x, (float)p1.y, event.timestamp, (float)p2.x, (float)p2.y, event.timestamp)) {
+            id<NSCopying> f1 = (id<NSCopying>)pair[0].identity, f2 = (id<NSCopying>)pair[1].identity;
+            contactPoints[f1] = [NSValue valueWithPoint:p1];
+            contactPoints[f2] = [NSValue valueWithPoint:p2];
+            contactTimes[f1] = @(event.timestamp);
+            contactTimes[f2] = @(event.timestamp);
+            deferredDownPoints[f1] = [NSValue valueWithPoint:p1];
+            deferredDownPoints[f2] = [NSValue valueWithPoint:p2];
+            pinchFirst = f1;
+            pinchSecond = f2;
+            return;
+        }
+    }
+
+    for (NSTouch *t in began)
+        [self beginTouch:(id<NSCopying>)t.identity point:[self pointOf:[t locationInView:self]] at:event.timestamp];
+}
+
+- (void)magnifyWithEvent:(NSEvent *)event {
+    if (self.deaf) return;
+    if (event.phase == NSEventPhaseBegan) {
+        magnifyAccum = 0.0;
+        magnifyCommitted = NO;
+    }
+    magnifyAccum += event.magnification;
+    if (!magnifyCommitted) {
+        const TouchPinchAction act = touch_pinch_magnify((float)magnifyAccum, _floating);
+        if (act != TOUCH_PINCH_NONE) {
+            magnifyCommitted = YES;
+            const NSPoint localTopLeft = [self pointOf:[self convertPoint:event.locationInWindow fromView:nil]];
+            if ([self.hands respondsToSelector:@selector(pinch:on:center:)]) {
+                [self.hands pinch:(act == TOUCH_PINCH_IN) on:self center:[self screenPointOfTopLeft:localTopLeft]];
+            }
+        }
+    }
+    if (event.phase == NSEventPhaseEnded || event.phase == NSEventPhaseCancelled) {
+        magnifyAccum = 0.0;
+        magnifyCommitted = NO;
+    }
 }
 
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
@@ -397,6 +696,11 @@ static Paint ink(Cap look, BOOL dark) {
 }
 
 - (void)mouseUp:(NSEvent *)event {
+    const NSPoint pt = [self pointOf:[self convertPoint:event.locationInWindow fromView:nil]];
+    if (dragBarFinger || expandBarFinger) {
+        [self endTouch:@"mouse" point:pt at:event.timestamp];
+        return;
+    }
     [self lift:@"mouse" at:event.timestamp];
 }
 @end
@@ -418,6 +722,7 @@ NSPanel *touchPanel(TouchBoard *board) {
     panel.contentView.wantsLayer = YES;
     // The one blur there is.
     NSVisualEffectView *backdrop = [[NSVisualEffectView alloc] initWithFrame:panel.contentView.bounds];
+    backdrop.wantsLayer = YES;
     backdrop.material = NSVisualEffectMaterialHUDWindow;
     backdrop.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     backdrop.state = NSVisualEffectStateActive;  // this application never is

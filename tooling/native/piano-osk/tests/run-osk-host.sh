@@ -13,12 +13,20 @@ for test in osk_policy touch_keys; do
 done
 xcrun clang "${flags[@]}" -fobjc-arc touch_layout.m -framework Carbon -framework Foundation -o "$out/touch_layout"
 "$out/touch_layout"
-xcrun clang "${flags[@]}" -fobjc-arc -DTOUCH_KEYBOARD_ID='"none"' -DTOUCH_KEYBOARD_PRODUCT='"none"' touch_keyboard.m ../TouchBoard.m \
-  -framework AppKit -framework Carbon -framework InputMethodKit -framework IOKit -framework QuartzCore -o "$out/touch_keyboard"
-if nm -u "$out/touch_keyboard" | grep -E '_IOHIDUserDevice|_SLS|_(TIS(Enable|Select|Register))|_notify_(post|set_state)|OBJC_CLASS_\$_(NSStatusBar|IMKServer|NSUserDefaults)$'; then
+xcrun clang "${flags[@]}" -fobjc-arc -DPIANO_OSK_HOST_TEST -c ../TouchBoard.m -o "$out/TouchBoard.o"
+xcrun clang "${flags[@]}" -fobjc-arc -DPIANO_OSK_HOST_TEST -c ../TouchAssist.m -o "$out/TouchAssist.o"
+xcrun clang "${flags[@]}" -fobjc-arc -DPIANO_OSK_HOST_TEST -DTOUCH_KEYBOARD_ID='"none"' -DTOUCH_KEYBOARD_PRODUCT='"none"' \
+  touch_keyboard.m "$out/TouchBoard.o" "$out/TouchAssist.o" \
+  -framework AppKit -framework ApplicationServices -framework Carbon -framework InputMethodKit -framework IOKit -framework QuartzCore -o "$out/touch_keyboard"
+if nm -u "$out/touch_keyboard" | grep -E '_IOHIDUserDevice|_SLS|_(TIS(Enable|Select|Register))|_CFPreferences(Set|Copy|Get|App)|_notify_(post|set_state)|OBJC_CLASS_\$_(NSStatusBar|IMKServer|NSUserDefaults)$'; then
   echo 'FAIL: the keyboard test reaches the real system' >&2; exit 1
 fi
 "$out/touch_keyboard"
+xcrun clang "${flags[@]}" -fobjc-arc -DPIANO_OSK_HOST_TEST osk_u2_u3_host.m "$out/TouchAssist.o" \
+  -framework AppKit -framework ApplicationServices -framework Carbon -framework IOKit -framework QuartzCore -o "$out/osk_u2_u3_host"
+"$out/osk_u2_u3_host"
+xcrun swiftc -O -import-objc-header osk_u2_u3_swift_bridge.h osk_u2_u3_swift_test.swift -o "$out/osk_u2_u3_swift_test"
+"$out/osk_u2_u3_swift_test"
 xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc touch_look.m ../TouchBoard.m -framework AppKit -framework Carbon -framework CoreImage \
   -framework Metal -framework QuartzCore -o "$out/touch_look"
 looks=()
@@ -43,8 +51,10 @@ find_fault() {
   cp ../*.[hm] "$dir"
   FROM=$3 TO=$4 perl -0pi -e 'BEGIN { ($f, $t) = @ENV{"FROM", "TO"} } $n = s/\Q$f\E/$t/; END { exit !$n }' "$dir/$2" || { echo "FAIL: $1: nothing to change" >&2; exit 1; }
   if [ "$2" = TouchHands.h ] || [ "$2" = TouchKeys.h ]; then xcrun clang++ -std=c++17 -w -O1 -I "$dir" -DHANDS="\"$dir/TouchHands.h\"" touch_keys.cpp -o "$dir/faulty"
-  elif [[ $2 = Touch*.m || $3 = *'k->'* ]]; then xcrun clang "${flags[@]}" -w -fobjc-arc -DTOUCH_KEYBOARD_ID='"none"' -DTOUCH_KEYBOARD_PRODUCT='"none"' -DPROGRAM="\"$dir/TouchKeyboard.m\"" \
-    touch_keyboard.m "$dir/TouchBoard.m" -framework AppKit -framework Carbon -framework InputMethodKit -framework IOKit -framework QuartzCore -o "$dir/faulty"
+  elif [ "$2" = TouchKeyboard.m ]; then xcrun clang "${flags[@]}" -w -fobjc-arc -DPIANO_OSK_HOST_TEST -DTOUCH_KEYBOARD_ID='"none"' -DTOUCH_KEYBOARD_PRODUCT='"none"' -DPROGRAM="\"$dir/TouchKeyboard.m\"" \
+    touch_keyboard.m "$out/TouchBoard.o" "$out/TouchAssist.o" -framework AppKit -framework ApplicationServices -framework Carbon -framework InputMethodKit -framework IOKit -framework QuartzCore -o "$dir/faulty"
+  elif [[ $2 = Touch*.m || $3 = *'k->'* ]]; then xcrun clang "${flags[@]}" -w -fobjc-arc -DPIANO_OSK_HOST_TEST -DTOUCH_KEYBOARD_ID='"none"' -DTOUCH_KEYBOARD_PRODUCT='"none"' -DPROGRAM="\"$dir/TouchKeyboard.m\"" \
+    touch_keyboard.m "$dir/TouchBoard.m" "$dir/TouchAssist.m" -framework AppKit -framework ApplicationServices -framework Carbon -framework InputMethodKit -framework IOKit -framework QuartzCore -o "$dir/faulty"
   else daemon "$dir" "$dir/faulty" -w; fi
   if "$dir/faulty" > /dev/null 2> "$dir/found"; then echo "FAIL: not found: $1" >&2; exit 1; fi
   echo "  found: $1 ($(tail -1 "$dir/found" | cut -c1-110))"
@@ -143,8 +153,12 @@ if { nm -u "$app/Contents/MacOS/PianoTouchKeyboard"; strings -a "$app/Contents/M
   echo 'FAIL: PianoTouchKeyboard has a timer, a sound or a window that hides from recordings' >&2; exit 1
 fi
 codesign --verify --strict "$app"
+[ "$(lipo -archs "$out/built/piano-osk")" = "arm64e" ]
+[ "$(lipo -archs "$app/Contents/MacOS/PianoTouchKeyboard")" = "arm64e" ]
 codesign -d --entitlements - --xml "$app" 2> /dev/null | grep -q com.apple.developer.hid.virtual.device
 codesign -d --entitlements - --xml "$app" 2> /dev/null | grep -q com.apple.private.SkyLight.accessibility.ui
+codesign -d --entitlements - --xml "$app" 2> /dev/null | grep -q kTCCServiceAccessibility
+codesign -d --entitlements - --xml "$app" 2> /dev/null | grep -q kTCCServiceListenEvent
 codesign -d --entitlements - --xml "$out/built/piano-osk" 2> /dev/null | grep -q com.apple.private.accessibility.visuals
 codesign -d --entitlements - --xml "$out/built/piano-osk" 2> /dev/null | grep -q kTCCServiceListenEvent
 for language in en zh-Hans; do plutil -lint -s "$app/Contents/Resources/$language.lproj/InfoPlist.strings"; done

@@ -14,3 +14,14 @@ adapted to Piano's 62-quarter rows, frosted TouchBoard.m and TouchHands.h accent
 99d2b9a1c38a434be5ad628b9edae93be050b299 adds ScreenshotKeys.h, touch_shortcut (⇧⌘3) and login/lock system-keyboard toggle.
 Piano skips long items, honours page-qualified usages and ignores constant padding.
 PianoKeyboard still supplies piano-keyboard-attached. No Erhai identifiers or driver code.
+
+Additional upstream: GuangYiDing/OPPO-Pad-Mini-macOS-Release
+c35cf89582a94cb484649b448839ea98672d941d (tools/tablet/OPDTouchControl)
+Copyright (c) 2026, UniXNU contributors and OPPO Pad Mini (OPD2515) Native macOS Port contributors.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+TouchMini.h, TouchAssist.h, TouchAssistObjc.h, TouchAssist.m, and the floating pinch mini
+keyboard, downward key flicks, collapsed quick pill, direct-touch text-selection teardrop
+handles / Liquid Glass action bar, and 3-finger top-quarter fullscreen swipe-down exit/split
+in TouchHands.h, TouchLayout.h, TouchBoard.{h,m} and TouchKeyboard.m adapt the geometry,
+gesture thresholds, AX text-range/WebKit marker inspection and Liquid Glass UI patterns to
+Piano's CALayer zero-timer keyboard and 61-byte TouchScreenHid Report ID 1 digitizer.

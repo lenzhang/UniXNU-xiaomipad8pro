@@ -35,9 +35,28 @@ the left. At 1600 x 1068 points a letter key is 15 x 12.6 mm whole, or 10.2 x 10
 - A letter held shows its accented forms above it; slide to one and lift. Only forms the current layout can type are there (ABC:
   those of Western Europe; ABC Extended: the rest too), because they go out as its own keystrokes. With an input method such as
   Pinyin a held letter is the input method's.
+- Flicking downward on the three letter rows types secondary digits and common symbols in one stroke without switching modes
+  (`Q..P` → `1..0`, `A..L` → `@ # $ & * ( ) ' "`, `Z..M` → `% - + = / ; :`, shown as subtle top-corner legends when the active
+  layout can type them).
+- Two-finger pinch-in on the keyboard shrinks it into a draggable **Floating Mini Keyboard** (~410 pt wide with a bottom grabber bar
+  and right-corner expand button, clamped inside `visibleFrame` across rotations); two-finger pinch-out or tapping the expand button
+  restores full-width docked mode. `PianoMonitor` and scripts can also switch modes via distributed or Darwin notification
+  `com.piano.osk.setMode` (or `com.unixnu.piano-osk.mode`) accepting string names (`docked`, `split`, `floating`, `collapsed`,
+  `toggle`, `restore`, `pill-on`, `pill-off`) and numeric codes (`0` = docked, `1` = split, `2` = floating, `3` = collapsed), and
+  every transition keeps `com.piano.osk` preferences (`mode` = `"docked"|"split"|"floating"`, `modeCode`, `floating`, `split`,
+  `collapsed`, `quickPill`) synchronized.
+- When minimized while focus remains inside an editable text field on the desktop, a draggable **Collapsed Floating Quick Pill**
+  (`Undo | Copy | Paste | Show Keyboard`, rendered purely with `CALayer`s) offers one-tap editing actions and instant keyboard restore.
 - The space bar held is a trackpad for the text cursor: it sends arrow keys. A space is typed when its finger lifts or the next key
   goes down.
 - The Globe key is a Mac's: what it does is the user's choice in System Settings, Keyboard.
+- **Desktop touch selection & 3-finger fullscreen pull (`TouchAssist.m`)**: in desktop sessions, selecting text by direct touch on
+  `Piano Touch Screen (native)` (inspected via `AXSelectedTextRange` / `AXBoundsForRange` and WebKit `AXSelectedTextMarkerRange`)
+  presents draggable start/end **teardrop selection handles** and a Liquid Glass floating **`剪切 | 复制 | 粘贴 | 全选`** action bar
+  above the selection, which auto-hides immediately on scrolling, typing, or physical mouse/trackpad takeover. Swiping 3 fingers
+  downward from the top quarter of a full-screen window reveals a pull pill that exits full-screen directly on a deep pull (`≥ 82` pt)
+  or expands an Exit / Split tiling card (`左半屏 | 右半屏 | 填充 | 退出全屏`) on a short pull (`24..82` pt), without interfering with
+  1- or 2-finger scrolling.
 
 Every cap and legend is a picture that is drawn once for a size and an appearance; a key press swaps one. At rest nothing runs. The
 window server blurs what is behind the keyboard again when that changes.
