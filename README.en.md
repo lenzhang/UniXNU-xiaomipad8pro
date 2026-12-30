@@ -75,15 +75,15 @@ All **Update** flows preserve your macOS user accounts, apps and device identity
 | **Reinstall macOS** | Boot the [maintenance installer](docs/maintenance-release.md) and choose **Reinstall macOS** | Erases macOS accounts and files for a fresh macOS volume while leaving Android, Ubuntu and existing partitions intact. |
 | **Boot or restore stock Android** | Pick **HyperOS** in the 3-second boot menu, or choose **Restore Android** in the maintenance installer | Booting HyperOS from the menu touches no data; **Restore Android** removes macOS, restores the stock single-OS partition table and **erases all user data**. |
 
-### 4. Hot-switch DirectMetal without rebooting
+### 4. Change DirectMetal on its own
 
-The base system ships a verified prebuilt GPU pack from [DirectMetal](https://github.com/lenzhang/DirectMetal) pinned in [feeds.toml](feeds.toml), while OS-level Hexagon NPU and FastRPC drivers build natively from this repository (exposing `/usr/local/lib/libcdsprpc.so`, `/usr/local/include/piano-fastrpc/` and `/usr/local/lib/piano-dsp` for [DirectInfer](https://github.com/lenzhang/DirectInfer) and unmodified `llama.cpp`). To hot-switch a newer `DirectMetal` pack without a full OS update, place `directmetal-<version>-arm64e.tar.gz` and `directmetal.manifest.json` in `./packs`, take `METAL_SHA256` from `feeds.toml` or `SHA256SUMS`, and run (append `--dry-run` to verify only):
+The base system ships a verified prebuilt GPU pack from [DirectMetal](https://github.com/lenzhang/DirectMetal) pinned in [feeds.toml](feeds.toml), while OS-level Hexagon NPU and FastRPC drivers build natively from this repository (exposing `/usr/local/lib/libcdsprpc.so`, `/usr/local/include/piano-fastrpc/` and `/usr/local/lib/piano-dsp` for [DirectInfer](https://github.com/lenzhang/DirectInfer) and unmodified `llama.cpp`). A newer `DirectMetal` comes with a full system update. At its start the tablet trusts only its system's driver, and this command puts it back: place `directmetal-<version>-arm64e.tar.gz` and `directmetal.manifest.json` in `./packs`, take `METAL_SHA256` from `feeds.toml` or `SHA256SUMS`, and run (append `--dry-run` to verify only):
 
 ```sh
 sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$METAL_SHA256"
 ```
 
-After checking the running driver ABI and file hashes, `piano-update` swaps only the userland bundle files without touching the kernel, trust cache or ESP—reopen apps to load the new driver without rebooting. See [DirectMetal pack and DirectInfer OS contract](docs/directmetal-directinfer.md).
+Any other pack is refused, with nothing changed. Restart afterwards. `v1.3.1` and older lack this check: do not run it there. Desktop gone: see [DirectMetal pack and DirectInfer OS contract](docs/directmetal-directinfer.md).
 
 ## Hardware and feature support
 

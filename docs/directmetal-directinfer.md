@@ -45,21 +45,27 @@ Use `--dist DIR` on the fetcher or `--enhancement-packs` on the maintenance pack
 archive and manifest for distribution. Release CI uses `INCLUDE_ENHANCEMENT_PACKS=1`. The standalone
 `pack-enhancement-packs.py` remains for packaging compatibility tests.
 
-## Hot-switch DirectMetal in macOS on the tablet
+## Change DirectMetal on the tablet
 
-The pack-aware `piano-update` uses stock macOS tools, including `/usr/bin/tar`. No Python installation is needed.
-New manifests specify `"archive_format": "tar.gz"`. Legacy manifests without that key describe `.tar.zst` packs.
-Those require `zstd` on the tablet and can still be built with `--compression zstd` on a host with `zstd` installed.
-
-Copy the `DirectMetal` archive and manifest into one local directory. Manifests are unsigned; take `METAL_SHA256` from
-the trusted feed's `manifest_sha256` or a trusted release's `SHA256SUMS`, especially when the files reside on Shared.
+A newer driver comes with a full system update. WindowServer loads only a driver whose CDHashes are in the trust cache beside the
+kernel, which a full update writes. `--pack` takes a pack that is in there, such as the system's own, and refuses any other before it
+changes a file. Legacy `.tar.zst` needs `zstd`.
 
 ```sh
 sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$METAL_SHA256"
 ```
 
-Add `--dry-run` to verify only. The updater checks the running A830 user-client ABI via `MetalPluginName`. A mismatch
-stops the install. A matching pack updates only its userland files, without a maintenance boot, ESP, kernel or
-trust-cache write. Use builds already trusted by the running system for platform processes. Reopen applications or
-restart affected services to load changed code. The pack stays with this userland stage across boots. A full OS update
-installs its own stage, after which a compatible `DirectMetal` pack can be applied again.
+`./packs` holds the archive and its manifest. Manifests are unsigned: take `METAL_SHA256` from the feed's `manifest_sha256` or a
+release's `SHA256SUMS`. `--dry-run` only checks. Restart afterwards: open programs keep the old driver, and stop if they
+need the new compiler. The pack stays until the next full update.
+
+## No desktop after a pack
+
+`v1.3.1` and older do not check. DirectMetal 1.3.0 on `v1.2.x`, or 1.2.0 on `v1.3.x`, takes the desktop away at the next restart. A full
+update to a newer version repairs it and keeps your data, without the desktop too: use the maintenance installer (boot menu) or a
+computer ([README](../README.en.md)). Over SSH, this puts the own driver back:
+
+```sh
+sudo rm /private/var/piano/userland/manifest.packs.tsv
+sudo sh /private/var/piano/userland/install.sh --live && sudo shutdown -r now
+```

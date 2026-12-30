@@ -8,8 +8,8 @@ inside the maintenance environment's own root filesystem. A full install, first 
 
 Since `4672e98a3` on `main`, the kernel mounts the APFS group's Preboot volume before launchd when the device tree supplies
 `/chosen/owner-preboot-uuid`. Otherwise it keeps the existing SystemOS mount. The matching storage driver changes, built-in
-NPU/FastRPC userland drivers and [DirectMetal](directmetal-directinfer.md) pack tools are also on `main`. Switching packs on a running tablet
-still needs verification.
+NPU/FastRPC userland drivers and [DirectMetal](directmetal-directinfer.md) pack tools are also on `main`. The trust cache covers its
+own driver; others are refused.
 
 Fresh 27.3.1 (`26C91`) installs use `lp-sip0 = 0x13` (`csr_config = 0x813`, with `internal-use-only-unit = 1` and `amfi_unrestrict_task_for_pid=1`) so `launchd` keeps `DYLD_SHARED_CACHE_DIR` on the unpacked `Preboot` volume and `sysextd` accepts the [ad-hoc PianoCamera extension](drivers/camera.md#zero-team-id-ad-hoc-extension-2026-12-28)
 without a Team ID or manual SIP change. This enables `CSR_ALLOW_UNTRUSTED_KEXTS` and `CSR_ALLOW_APPLE_INTERNAL` system-wide, relaxing the signature

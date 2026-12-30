@@ -75,15 +75,15 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 | **重装 macOS** | 进入[维护环境安装器](docs/maintenance-release.md)选择 **「重装 macOS」** | 清除 macOS 账户与文件重装干净系统，原样保留 Android / Ubuntu 等其他系统与既有分区表。 |
 | **切回或恢复原厂 Android** | 双系统开机菜单选 **HyperOS**；完全移除 macOS 则在维护环境选 **「恢复 Android」** | 开机菜单切换不影响任何数据；「恢复 Android」会移除 macOS、恢复原厂单系统分区表并**清空全部用户数据**。 |
 
-### 4. 单独热更新 DirectMetal（免重启）
+### 4. 单独更换 DirectMetal
 
-系统内置的 GPU 驱动包来自 [DirectMetal](https://github.com/lenzhang/DirectMetal)，默认锁定版本记录在 [feeds.toml](feeds.toml) 中；系统级 Hexagon NPU 与 FastRPC 驱动已随基础系统内置编译分发（导出 `/usr/local/lib/libcdsprpc.so`、`/usr/local/include/piano-fastrpc/` 与 `/usr/local/lib/piano-dsp` 供 [DirectInfer](https://github.com/lenzhang/DirectInfer) 及原版 `llama.cpp` 直接调用）。如需在不升级整套系统的情况下单独热更新 `DirectMetal`，将 `directmetal-<version>-arm64e.tar.gz` 与 `directmetal.manifest.json` 放入同一 `./packs` 目录，从可信 `feeds.toml` 或 `SHA256SUMS` 取得清单摘要 `METAL_SHA256` 后执行（加 `--dry-run` 可仅预检不写入）：
+系统内置的 GPU 驱动包来自 [DirectMetal](https://github.com/lenzhang/DirectMetal)，默认锁定版本记录在 [feeds.toml](feeds.toml) 中；系统级 Hexagon NPU 与 FastRPC 驱动已随基础系统内置编译分发（导出 `/usr/local/lib/libcdsprpc.so`、`/usr/local/include/piano-fastrpc/` 与 `/usr/local/lib/piano-dsp` 供 [DirectInfer](https://github.com/lenzhang/DirectInfer) 及原版 `llama.cpp` 直接调用）。新版 `DirectMetal` 随整套系统升级提供；平板启动时只信任自带的驱动，下面的命令只能装回它：将 `directmetal-<version>-arm64e.tar.gz` 与 `directmetal.manifest.json` 放入同一 `./packs` 目录，从可信 `feeds.toml` 或 `SHA256SUMS` 取得清单摘要 `METAL_SHA256` 后执行（加 `--dry-run` 可仅预检不写入）：
 
 ```sh
 sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$METAL_SHA256"
 ```
 
-更新器核对驱动 ABI 与文件摘要通过后仅替换对应用户态文件，不改动内核、信任缓存或 ESP，重新打开应用即可生效而无需重启平板。详见 [DirectMetal 增强包与 DirectInfer 接口约定](docs/directmetal-directinfer.md)。
+其他包会被拒绝，不改动文件；装好后请重启。`v1.3.1` 及更早版本没有这项检查，请勿执行；重启后没有桌面见 [DirectMetal 增强包与 DirectInfer 接口约定](docs/directmetal-directinfer.md)。
 
 ## 硬件与功能支持
 

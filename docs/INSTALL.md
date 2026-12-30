@@ -74,7 +74,7 @@ sysctl machdep.piano_boot_guard
 先核对当前和目标版本、可用空间、电量（不插电需 ≥ 30%）、网络和备份。`v1.2.1`（及 `v1.2.0+` 系列）正式版提供以下升级路径：
 
 1. **`v1.2.0+` 平板端单流程无线一键升级（推荐，如 `v1.2.0 → v1.2.1`）。** 菜单栏 `Piano Monitor` 检测到 GitHub Release 新版后（右上角蓝点 / `有新版本…`），直接点击 **`Piano Monitor → 安装与更新`**（或执行 `sudo piano-update stage-system --restart`）：系统会在当前已联网的 macOS 后台自动自检隐藏 `ESP` 分区（`fsck_msdos -y`）、将升级包预下载并校验进隐藏 `ESP`、原地更新驻留维护环境并写入单次续跑意图，仅重启一次即可离线自动完成内核、驱动与用户态更新并删除暂存包，保留全部用户数据与账号。**注意：** 初版 `v1.0.0` 用户因旧版驻留维护环境存在 UEFI 直启缺 `androidboot.serialno` 的已知缺陷，升级 `v1.2.1` 时请将平板按 **电源键 + 音量下** 进 Fastboot，在电脑运行 `UniXNU-piano-1.2.1-{windows,macos,linux}.zip` 内的 `install.cmd` / `./install.sh`，在触屏点 **「更新到 1.2.1」** 即可一步无损升完并永久修复后续无线 OTA；`v0.2.x` 早期双卷预览版用户首次迁移请选择 **「重装 macOS」**。
-2. **图形增强包免重启切换（`DirectMetal`）。** 从 `DirectMetal` 仓库发布页将 `.tar.gz` 与 `.manifest.json` 下载到同一目录，在 macOS 终端执行 `sudo /usr/local/bin/piano-update install --pack directmetal --from <目录>`，校验内核 ABI 与 SHA-256 后直接安装，无需重启或进维护系统（系统级 Hexagon NPU 与 FastRPC 驱动已随基础系统内置安装）。
+2. **图形驱动包（`DirectMetal`）。** 新版驱动随上面的整套升级提供。`sudo piano-update install --pack directmetal --from <目录>` 只装平板启动时已信任的包，其他包会被拒绝且不改动文件；装好后请重启。`v1.3.1` 及更早版本没有这项检查，请勿执行；重启后没有桌面时见[修复方法](directmetal-directinfer.md#no-desktop-after-a-pack)。
 3. **局域网发布端一键「重启并更新」（`Restart and Update`）。** 若配合电脑端 `tooling/pipeline/serve` 完成一次 `sudo /usr/local/bin/piano-update setup <UNIT> <URL>` 配对，`Piano Monitor` 面板内会直接出现 **「重启并更新 / Restart and Update」** 按钮；点击确认即自动重启进维护系统下载验签并回桌面（含 180 秒桌面启动保护自动回退，详见[平板自更新](tablet-update.md)）。
 
 | 平板阶段 | 操作 |
