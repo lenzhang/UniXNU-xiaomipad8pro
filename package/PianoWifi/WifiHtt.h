@@ -332,7 +332,7 @@ inline uint32_t httRefillBatchTail(HttRx &rx)
 {
   if (!rx.refillSampled) {
     const HttRing &r = rx.ring[kHttRefill];
-    rx.refillTaken = r.announced ? httdetail::slotOf(r, httdetail::load(r.tail)) : 0;
+    rx.refillTaken = r.announced ? httdetail::slotOf(r, dmaLoadPointer(r.tail)) : 0;
     rx.refillSampled = true;
   }
   return rx.refillTaken;
@@ -432,7 +432,7 @@ inline const HttPeerMap *httPeerMapOf(const HttRx &rx, uint32_t vdevId, const ui
   return nullptr;
 }
 
-// One turn: the refill ring's tail read (what the firmware has taken so far), each status ring's buffers the hardware took
+// One turn: retry deferred pages (SW1 otherwise samples its tail on demand), each status ring's buffers the hardware took
 // given back, the error ring's tail moved up to the hardware's head, and each radio's buffer ring's fill noted. Nothing of
 // what the hardware wrote is read: at this level the rings exist so that the radio can receive at all.
 inline void httTurn(HttRx &rx)
@@ -440,7 +440,7 @@ inline void httTurn(HttRx &rx)
   using namespace httdetail;
   HttRing &refill = rx.ring[kHttRefill];
   if (refill.announced && (rx.refillWaitCount || rx.rbm != kRxBufRbmSw1)) {
-    const uint32_t tail = slotOf(refill, load(refill.tail));
+    const uint32_t tail = slotOf(refill, dmaLoadPointer(refill.tail));
     rx.refillTaken = tail;   // how far the firmware has read (it wraps only after the whole ring)
     if (rx.refillWaitCount) httRefillRetry(rx, tail);
   }

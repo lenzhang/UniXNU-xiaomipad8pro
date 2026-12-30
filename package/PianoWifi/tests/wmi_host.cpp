@@ -997,6 +997,7 @@ static void testDoorbells()
     const unsigned seen = cePoll(h.ce, h.device.io(), [&](uint32_t kind, auto...) {
       if (kind != kCeReceived) return;
       const int b = ceClaim(h.ce);
+      CHECK(h.ce.pipes[kCePipeMsgIn].rx[h.ce.received - 1].busy);
       CHECK(b >= 0 && ceSend(h.ce, h.device.io(), kCePipeMsgOut, unsigned(b), 16, 0));
       CHECK(h.device.writes == writes);   // no per-message TX
     });
@@ -1006,7 +1007,11 @@ static void testDoorbells()
   CHECK(!poll() && !cePending(h.ce) && h.device.reads == reads && h.device.writes == writes);
   for (unsigned i = 0; i < 5; ++i) h.device.toHost.push_back({2, {1, 2, 3}});
   h.device.run();
-  CHECK(cePending(h.ce) && poll() == 5);
+  // Even a premature source tail cannot retire unpublished replies.
+  CePipe &out = h.ce.pipes[kCePipeMsgOut];
+  *out.src.theirs = 5 * out.src.words;
+  CHECK(cePending(h.ce) && poll() == 5 && !h.ce.completions);
+  *out.src.theirs = 0;
   CHECK(h.device.reads == reads && h.device.writes == writes + 3);   // status, replies, replenishment
   h.device.run();
   CHECK(h.device.fromHost.size() == 5 && poll() == 5 && !poll());

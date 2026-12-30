@@ -42,6 +42,20 @@ inline void writeDmaCacheLines(const void *start, size_t length, uintptr_t line)
 #endif
 }
 
+// The chip's own pointer, and then the descriptors it points past: the two loads must not be reordered, or a descriptor could
+// be read before the write that filled it. Include the DMA master in the barrier domain.
+inline uint32_t dmaLoadPointer(const volatile uint32_t *at)
+{
+  if (!at) return 0;
+  const uint32_t value = *at;
+#if defined(__aarch64__)
+  __asm__ volatile("dmb oshld" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+  return value;
+}
+
 inline void dmaCacheBarrier()
 {
 #if defined(__aarch64__)

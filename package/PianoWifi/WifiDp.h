@@ -371,17 +371,7 @@ inline uint32_t slotOf(const CeRing &r, uint32_t pointer)
   return size ? (pointer % size) / r.words : 0;
 }
 
-inline uint32_t load(const volatile uint32_t *at)
-{
-  if (!at) return 0;
-  const uint32_t v = *at;
-#if defined(__aarch64__)
-  __asm__ volatile("dmb oshld" ::: "memory");
-#else
-  __atomic_thread_fence(__ATOMIC_ACQUIRE);
-#endif
-  return v;
-}
+using cedetail::load;
 
 // The cookie of a buffer address info (bits 31:12 of its second word), and its address.
 inline uint32_t cookieOf(const uint8_t *e) { return get32(e + 4) >> 12; }
