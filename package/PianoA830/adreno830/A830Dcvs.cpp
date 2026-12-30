@@ -265,7 +265,9 @@ void A830Dcvs::noteSubmit()
 bool A830Dcvs::inputAllowed() const
 {
 #ifdef ADRENO830_MACOS
-    if(power_->suspended() || power_->systemSleeping() || darkPark() || (ops_.inputAllowed && !ops_.inputAllowed()))return false;
+    if(power_->suspended() || power_->systemSleeping())return false;
+    /* The board knows the panel now. darkPark() is this thread's own state, which leaves only at its next look after the panel lit. */
+    if(ops_.inputAllowed?!ops_.inputAllowed():darkPark())return false;
 #endif
     return !power_->screenOff();
 }
@@ -571,8 +573,11 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
             const bool active=phase==A830PowerActive;
             ops_.noteLevel(ops_.context,active?power_->votedLevel():uint8_t(0),active?workBandwidth():0u);
         }
+        const uint32_t slumberMs=power_->liveSlumberMs();
         idleNext=ops_.idleTick(ops_.context,now,quiet,__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE));
         if(idleNext && idleNext<next)next=idleNext;
+        /* The dark turn just changed the quiet time (5 s lit, 100 ms dark): step 3's deadline is the old one's. */
+        if(power_->liveSlumberMs()!=slumberMs)next=now;
     }
     /* 8. Slumber has no periodic status work. Keep actual vote deadlines and sources that still require polling. */
     const bool slumbered=power_->phase()==A830PowerSlumber;

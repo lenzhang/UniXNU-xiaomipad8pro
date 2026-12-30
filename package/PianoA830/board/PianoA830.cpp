@@ -2772,9 +2772,9 @@ void darkIdleChanged(void *) { adreno830_dark_kick(); }
 }  // namespace
 extern "C" bool adreno830_board_input_allowed()
 {
-  // The panel publishes off before dark-idle entry and on after pre-lit. Its state follows power even with mask 0.
-  return __atomic_load_n(&gBoostEnabled, __ATOMIC_ACQUIRE) && gDisplayFollow.state() == pianodisplay::kOn &&
-         !gDarkIdle.displayDark();
+  // The panel publishes off before dark-idle entry and on after pre-lit. Its state follows power even with mask 0. Unknown (nothing
+  // published yet, or no notification) counts as lit, as in PianoTouch, PianoKeyboard and PianoSensors.
+  return __atomic_load_n(&gBoostEnabled, __ATOMIC_ACQUIRE) && !gDisplayFollow.dark() && !gDarkIdle.displayDark();
 }
 
 // Both HID kexts already link PianoA830. No service discovery, allocation, or power mutex before handleReport.

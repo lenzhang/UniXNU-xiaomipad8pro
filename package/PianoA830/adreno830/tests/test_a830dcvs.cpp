@@ -121,6 +121,53 @@ static void testContactWake()
     step(0,false,ms);
     CHECK(gDcvs.level()==3);   // dark cancels just the touch floor
     lit=true;
+
+    /* A finger down, a 150 ms pause, a 2 s scroll whose frames load the GPU by 17 %: alone the governor resumes it at 700 MHz and is
+     * under 607 MHz soon after; the drivers' refresh (PianoContactBoost.h, one per 64 ms) keeps 607 MHz to its end, a ceiling still
+     * wins, then it drops. */
+    for(unsigned refresh:{0u,1u}) {
+        boot(c,true,{},ops);
+        steps(100,0,false);
+        CHECK(adreno830_dcvs_boost(0,0)==0);
+        step(170,true,8*ms);
+        CHECK(gDcvs.level()>=7);
+        for(unsigned i=0;i<19;++i)step(0,false,8*ms);
+        CHECK(gDcvs.level()==1);                  /* the pause outlived the first floor */
+        const uint32_t boosts=gDcvs.stats().touchBoosts;
+        unsigned low=0;
+        for(unsigned i=0;i<250;++i) {
+            if(refresh && i%8==0)CHECK(adreno830_dcvs_boost(0,0)==0);
+            if(i==200)adreno830_dcvs_set_ceiling(342000);
+            step(170,true,8*ms);
+            if(i==200)CHECK(gDcvs.level()<=3);
+            if(i==220)adreno830_dcvs_set_ceiling(0);
+            low+=i>=(refresh?0u:50u) && i<200 && gDcvs.level()<7;
+        }
+        CHECK(refresh?!low && gDcvs.level()==7 && gDcvs.stats().touchBoosts==boosts+1:low==150);
+        for(unsigned i=0;i<16;++i)step(0,false,8*ms);
+        CHECK(gDcvs.level()==1);                  /* no floor 128 ms after the last movement */
+    }
+}
+
+/* The dark turn runs late in the tick: the 100 ms it sets count from that tick, not from the deadline the 5 s lit time left. */
+static void testDarkSlumberDeadline()
+{
+    static bool dark;
+    dark=false;
+    A830DcvsOps ops=gDcvsOps;
+    ops.idleTick=[](void *,uint64_t,bool,uint64_t)->uint64_t {gPower.setLiveSlumber(dark?100:5000);return 0;};
+    boot(A830DcvsConfig{},true,{},ops);
+    constexpr uint64_t ms=1000000;
+    steps(20,0,false);
+    CHECK(gPower.phase()==A830PowerActive);
+    dark=true;
+    const uint64_t begin=gEnv.now;
+    uint64_t due=begin;
+    while(gPower.phase()==A830PowerActive && due<begin+2000*ms) {
+        gEnv.now=due;
+        due=gDcvs.serviceTick(due);
+    }
+    CHECK(gPower.phase()==A830PowerSlumber && gEnv.now-begin<=110*ms);
 }
 
 static void testSlumberEventWait()
@@ -1810,6 +1857,7 @@ int main(int argc,char **argv)
     testResumeCaps();
 #ifdef ADRENO830_MACOS
     testContactWake();
+    testDarkSlumberDeadline();
     testSlumberEventWait();
     testIdleCost();
     testActiveIdleMin();
