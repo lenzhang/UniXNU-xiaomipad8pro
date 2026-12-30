@@ -1046,7 +1046,7 @@ static void testLivePowerSave()
   transport = 0;
   CHECK(turn(true) == 0 && commands.empty());
   transport = 1;
-  for (unsigned i = 0; i < 6; ++i) CHECK(turn(true) == 0 && !ps.applied);
+  for (unsigned i = 0; i < 7; ++i) CHECK(turn(true) == 0 && !ps.applied);
   CHECK(turn(true) == 1 && ps.applied);
   CHECK(turn(true) == 0);
   CHECK(turn(false) == 1 && !ps.applied);
@@ -1058,12 +1058,21 @@ static void testLivePowerSave()
     {kWmiCmdStaPowersaveParam, vdev, 0, 0},
     {kWmiCmdVdevSetParam, vdev, 0x0d, 2},
     {kWmiCmdVdevSetParam, vdev, 0x47, 3},
+    {kWmiCmdVdevSetParam, vdev, 0x04, 1},
     {kWmiCmdStaPowersaveParam, vdev, 3, 102},
     {kWmiCmdStaPowersaveMode, vdev, 1},
     {kWmiCmdStaPowersaveMode, vdev, 0},
   };
-  CHECK(commands == expected);
+  CHECK(commands == expected && !ps.pending());
 
+  // AWDL takes the radio while the listen command is blocked. No stale enable
+  // may get through when credits return. The next enable replays BSS timing.
+  commands.clear();
+  for (unsigned i = 0; i < 5; ++i) CHECK(turn(true) == 0 && ps.pending());
+  transport = 0;
+  CHECK(turn(true) == 0 && ps.step == StaPowerSave::listen && commands.size() == 5);
+  transport = 1;
+  CHECK(turn(false) == 0 && !ps.pending() && !ps.applied && commands.size() == 5);
   commands.clear();
   CHECK(turn(true) == 0 && commands.size() == 1);
   CHECK(turn(false) == 0 && commands.size() == 1 && !ps.applied);
@@ -1076,11 +1085,11 @@ static void testLivePowerSave()
   CHECK(turn(false) == 0);
   commands.clear();
   m.sta.choice.net.dtimPeriod = 0;
-  for (unsigned i = 0; i < 6; ++i) CHECK(turn(true, 275) == 0);
-  CHECK(turn(true, 275) == 1 && ps.applied && commands.size() == 7);
-  if (commands.size() == 7) {
+  for (unsigned i = 0; i < 7; ++i) CHECK(turn(true, 275) == 0);
+  CHECK(turn(true, 275) == 1 && ps.applied && commands.size() == 8);
+  if (commands.size() == 8) {
     CHECK(commands[3] == std::vector<uint32_t>({kWmiCmdVdevSetParam, vdev, 0x0d, 1}));
-    CHECK(commands[5] == std::vector<uint32_t>({kWmiCmdStaPowersaveParam, vdev, 3, 275}));
+    CHECK(commands[6] == std::vector<uint32_t>({kWmiCmdStaPowersaveParam, vdev, 3, 275}));
   }
 }
 

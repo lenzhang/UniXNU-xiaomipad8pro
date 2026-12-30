@@ -1834,9 +1834,10 @@ static void testHandOff()
   CHECK(!ps.applied);
   for (unsigned i = 0; i < 4; ++i) h.turn();
   const std::vector<uint32_t> psOrder = {kWmiCmdVdevSetParam, kWmiCmdStaPowersaveParam, kWmiCmdStaPowersaveParam,
-    kWmiCmdVdevSetParam, kWmiCmdVdevSetParam, kWmiCmdStaPowersaveParam, kWmiCmdStaPowersaveMode, kWmiCmdStaPowersaveMode};
+    kWmiCmdVdevSetParam, kWmiCmdVdevSetParam, kWmiCmdVdevSetParam, kWmiCmdStaPowersaveParam,
+    kWmiCmdStaPowersaveMode, kWmiCmdStaPowersaveMode};
   CHECK(std::vector<uint32_t>(h.firmware.commandOrder.begin() + beforePs, h.firmware.commandOrder.end()) == psOrder);
-  CHECK((h.firmware.vdevParams == std::vector<std::pair<uint32_t, uint32_t>>{{kWmiVdevParamNss, 2}, {3, 100}, {13, 3}, {71, 3}}));
+  CHECK((h.firmware.vdevParams == std::vector<std::pair<uint32_t, uint32_t>>{{kWmiVdevParamNss, 2}, {3, 100}, {13, 3}, {71, 3}, {4, 1}}));
   CHECK((h.firmware.psParams == std::vector<std::pair<uint32_t, uint32_t>>{{4, 0}, {0, 0}, {3, 102}}));
   CHECK(h.firmware.psModes == std::vector<uint32_t>({1, 0}));
   // the owner's teardown after its join: the device deleted, the rings disabled

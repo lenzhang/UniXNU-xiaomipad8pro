@@ -395,9 +395,11 @@ struct Sta {
 // Program one command per turn on the authorized vdev. Replay BSS timing and the default WMM power-save settings before
 // enabling PS. With a known beacon, ath12k reports the DTIM period before its association callback sets STICK.
 struct StaPowerSave {
-  enum Step { beacon, uapsd, wake, period, policy, inactivity, mode };
+  enum Step { beacon, uapsd, wake, period, policy, listen, inactivity, mode };
   Step step = beacon;
   bool wanted = false, applied = false, failed = false;
+
+  bool pending() const { return !failed && wanted != applied; }
 
   template <class Send>
   int turn(bool enable, const Sta &s, uint32_t idleMs, uint8_t *out, uint32_t capacity, Send send)
@@ -407,7 +409,7 @@ struct StaPowerSave {
       failed = false;
       step = beacon;
     }
-    if (enable == applied || failed) return 0;
+    if (!pending()) return 0;
 
     const uint32_t vdev = s.options.vdevId;
     const ScanEntry &net = s.choice.net;
@@ -420,6 +422,9 @@ struct StaPowerSave {
     case wake: length = assocBuildStaPsParam(w, out, capacity, vdev, kWmiStaPsParamRxWakePolicy, kWmiStaPsRxWakePolicyWake); break;
     case period: length = assocBuildVdevSetParam(w, out, capacity, vdev, kWmiVdevParamDtimPeriod, net.dtimPeriod ? net.dtimPeriod : 1); break;
     case policy: length = assocBuildVdevSetParam(w, out, capacity, vdev, kWmiVdevParamDtimPolicy, kWmiDtimPolicyStick); break;
+    // Listen every beacon within the association's advertised maximum. Finish this before
+    // enabling doze, even if we have to wait for another WMI credit.
+    case listen: length = assocBuildVdevSetParam(w, out, capacity, vdev, kWmiVdevParamListenInterval, 1); break;
     case inactivity:
       length = assocBuildStaPsParam(w, out, capacity, vdev, kWmiStaPsParamInactivityTime, idleMs ? idleMs : beaconTu * 1024 / 1000);
       break;

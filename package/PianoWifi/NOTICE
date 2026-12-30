@@ -59,3 +59,16 @@ adapted copies; PianoWifiAwdlGlue.h follows the AWDL part of Sm8750Wifi.cpp;
 WifiDp.h, WifiHtt.h, WifiHw.h, WifiWmi.h, WifiAssoc.h, WifiNet.h,
 WifiApple80211.h and PianoWifi80211.h carry its AWDL hunks, merged into this
 driver's receive path.
+
+Datapath and station power save (BSD-2-Clause-Patent, see LICENSE). Behaviour
+and register facts reimplemented here, with the original SPDX headers retained:
+  yzddmr6/onepluspad-2pro-macos 7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0
+  drivers/soc/wifi/Sm8750Wifi/{WifiCe.h,WifiDp.h,WifiHtt.h,Sm8750Wifi.cpp}
+  (Copyright (c) 2026, Leo Zhang. All rights reserved. Copyright (c) 2026
+  yzddMr6 and contributors). Ring publication ordering, batched TCL and
+  refill handling, DTIM policy before enabling power save.
+  GuangYiDing/OPPO-Pad-Mini-macOS-Release
+  13a71ced25b01239af5a74f9b351e8e0075752b5
+  board/opd2515/package/{Opd2515Wifi.cpp,Opd2515WifiProto.h,Opd2515WifiDpProto.h}.
+  SRNG completion batches and the listen-every-beacon vdev parameter.
+  Piano uses its own WCN7860 PCIe window, DMA ownership and WMI credit handling.

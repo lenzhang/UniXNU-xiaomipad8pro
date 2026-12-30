@@ -1099,7 +1099,8 @@ constexpr uint32_t kWmiStaPsParamRxWakePolicy = 0, kWmiStaPsParamTxWakeThreshold
 // level 8's power save (boot 10q): the time without traffic after which the station dozes (milliseconds)
 constexpr uint32_t kWmiStaPsParamInactivityTime = 3, kWmiStaPsParamUapsd = 4;
 constexpr uint32_t kWmiStaPsRxWakePolicyWake = 0, kWmiStaPsTxWakeThresholdAlways = 1, kWmiStaPsPspollCountNoMax = 0;
-constexpr uint32_t kWmiVdevParamBeaconInterval = 0x03, kWmiVdevParamDtimPeriod = 0x0d, kWmiVdevParamDtimPolicy = 0x47;
+constexpr uint32_t kWmiVdevParamBeaconInterval = 0x03, kWmiVdevParamListenInterval = 0x04,
+                   kWmiVdevParamDtimPeriod = 0x0d, kWmiVdevParamDtimPolicy = 0x47;
 constexpr uint32_t kWmiDtimPolicyStick = 3;
 // The radio's transmit power limits (WMI_PDEV_SET_PARAM 3 and 4, 2.4 and 5 GHz), which this chip's host sends right after a
 // virtual device: the value in half-dB (7:0) and a reason (15:8). For WCN7860 that host sends its platform limit, 30 (15 dBm),

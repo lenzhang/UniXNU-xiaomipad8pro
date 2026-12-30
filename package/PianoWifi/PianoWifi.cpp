@@ -8314,7 +8314,7 @@ bool level8Turn(uint64_t now, bool stopping = false)
     gL8.nextPointers = now - gL8.associatedAt < 1000 ? now + 50 : now - gL8.associatedAt < 10000 ? now + 1000 : 0;
   }
   if (gL8.live && !gRelRecordsLogged && gDp.st.relRecorded >= kDpRelRecords) level8Releases("after 16 releases", true);
-  if (gL8.live && gSta.authorized) psTurn();
+  if (!stopping && gL8.live && gSta.authorized && staLinkLive(gSta)) psTurn();
   aspmTurn();
   if (rxDiagnostics || gRxReport.nextHost) level8RxReport(now, rxDiagnostics);
   if (gArgs.l8status && gL8.live && now >= gL8.lastStatus + gArgs.l8status) {
@@ -9201,7 +9201,8 @@ __attribute__((noinline)) bool turnMoves(uint64_t now, bool stopping)
                                (gReg11d && gReg11d->watching))))
     return true;
   if (gBgScanSendBy > now || (gBgScan == kBgScanSent && gBgScanFlight.shouldStop(now))) return true;
-  return gL8.on && (dpWaitsForRoom(gDp) || gRxPool.retiredCount || awdlNeedsFastWake());
+  return gL8.on && (dpWaitsForRoom(gDp) || gRxPool.retiredCount || awdlNeedsFastWake() ||
+                    (gL8.live && gSta.authorized && gPs.station.pending()));
 }
 
 // The end of a turn. `seen`, `mark` and `turnAt` are from its beginning, `until` is the caller's own deadline (0: none), `again`
