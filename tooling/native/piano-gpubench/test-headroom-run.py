@@ -14,7 +14,8 @@ source directory, or one that cannot start) or a hog already running is NA, neve
 killed during the climb is cleaned up (the hog leaves by itself, and one that can neither see its parent nor hear its alarm is
 ended by the session's timer, the climb by its own timer, nothing left running); no ledger and an old binary are VOID; steps.csv
 is whole. With a Metal device the real piano-gpubench runs the whole session over the fake pad: only the two purgeable checks
-fail (nothing empties a real texture where there is no real purge). Exit 0 when every case behaves; prints one line a case."""
+can fail, each exactly when this host left its texture alone (the fake pad presses on nothing, but a host may empty a volatile
+texture by itself). Exit 0 when every case behaves; prints one line a case."""
 import concurrent.futures
 import fcntl
 import json
@@ -411,6 +412,37 @@ def real_cli():
     return bin_
 
 
+def texture_verdicts(out, detail):
+    """The verdicts the two purgeable checks must have, from the states the binary recorded for its real textures. They are the
+    host's doing, not the fake pad's: hosted runners emptied the first one inside the window (runs 52507659497, 52689647259)."""
+    def emptied(name):
+        with open(os.path.join(out, name)) as f:
+            states = re.findall(r'^GPUBENCH_PURGEABLE state=(\w+) wait_s=', f.read(), re.M)
+        return states[-1:] == ['empty']
+    first = detail.get('purgeable-empty', '')
+    inside = emptied('purgeable.txt') and 'state=empty' in first and 'read inside the window' in first
+    if not inside and 'read after the window' not in first:
+        return None
+    return {'purgeable-empty': 'PASS' if inside else 'FAIL',
+            'purgeable-shortage': 'PASS' if emptied('purgeable-wire.txt') else 'FAIL'}
+
+
+def case_texture_verdicts():
+    """texture_verdicts on the runner's own lines, on this Mac's, and on a verdict that contradicts the record."""
+    line = 'GPUBENCH_PURGEABLE state=%s wait_s=5.4 polls=6'
+    inside, after = line % 'empty' + '; read inside the window at +2 s; refilled', 'state=%s read after the window (the hogs were'
+    got = []
+    for first, second, detail in (('empty', 'volatile', inside), ('volatile', 'volatile', after % 'volatile'), ('empty', 'empty', after % 'empty'),
+                                  ('volatile', 'volatile', inside)):
+        with tempfile.TemporaryDirectory(prefix='headroom-lines-') as out:
+            for name, state in (('purgeable.txt', first), ('purgeable-wire.txt', second)):
+                with open(os.path.join(out, name), 'w') as f:
+                    f.write('GPUBENCH_PURGEABLE phase=marked bytes=1 state=volatile tries=1\n%s\n' % (line % state))
+            found = texture_verdicts(out, {'purgeable-empty': detail})
+            got.append(found and (found['purgeable-empty'], found['purgeable-shortage']))
+    return got == [('PASS', 'FAIL'), ('FAIL', 'FAIL'), ('FAIL', 'PASS'), None], str(got)
+
+
 def case_real(bin_):
     out = tempfile.mkdtemp(prefix='headroom-real-')
     pad = Pad('good', quiet=10.0, alloc_out=os.path.join(out, 'allocator.txt'), wire_out=os.path.join(out, 'wire.txt'))
@@ -420,9 +452,10 @@ def case_real(bin_):
     r = subprocess.run(['bash', RUNNER, '--bin', bin_, '--out', out, '--anonhog', pad.hog] + args, capture_output=True, text=True,
                        timeout=600, env=pad.env())   # the real binary writes into `out`: the fake reads its files from there
     checks, final, line, detail = parse(r)
-    ok = (r.returncode == 1 and final.get('verdict') == 'FAIL'
-          and not_pass(checks) == {'purgeable-empty': 'FAIL', 'purgeable-shortage': 'FAIL'}
-          and 'read after the window' in detail.get('purgeable-empty', '')
+    textures = texture_verdicts(out, detail)
+    ok = (textures is not None and {k: checks.get(k) for k in textures} == textures
+          and not_pass(checks) == not_pass(textures)
+          and (r.returncode, final.get('verdict')) == ((1, 'FAIL') if not_pass(textures) else (0, 'PASS'))
           and final.get('ceiling_bytes') == str(GIB) and final.get('reached_step') == '2')
     return ok, 'rc=%d not pass: %s purgeable-empty: %s %s' % (r.returncode, sorted(not_pass(checks).items()),
                                                             detail.get('purgeable-empty', '')[:110], line[:90])
@@ -442,7 +475,8 @@ def main():
             print('FAIL %s: %s' % (name, result[1]))
 
     plain = [case_good, case_jump, case_refused, case_broken, case_level_stuck, case_order_late, case_order_none, case_purge_after,
-             case_no_hog, case_default_hog, case_dead_hog, case_no_level, case_hog_running, case_void]
+             case_no_hog, case_default_hog, case_dead_hog, case_no_level, case_hog_running, case_void,
+             case_texture_verdicts]
     slow = [case_deadlock, case_hog_timer]
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         futures = [(f.__name__, pool.submit(f)) for f in plain + slow]
