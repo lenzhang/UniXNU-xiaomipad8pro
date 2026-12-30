@@ -1017,6 +1017,24 @@ class Protocol(Case):
             ('stock', 'b', 'b', 'none'), ('stock', 'b', 'unknown', 'none'), ('stock', 'b', 'updating', 'none'),
             ('stock', 'b', 'updating', 'merging:src_a'), ('stock', 'b', 'unknown', 'merging:src_a')})
 
+    def test_a_layout_that_does_not_fit_the_disk_is_left_out_of_the_choice(self):
+        t = self.tablet()
+        server, _ = self.server(t)
+        server.mode, server.probe = 'install', self.app(t, 'install', 'android-macos')
+        server.probe.connect()
+        self.addCleanup(server.probe.cleanup)
+        real, small = setup.plan, 'android-windows-linux-macos'
+
+        def plan(table, layout, sizes):
+            if layout == small:
+                raise ValueError('too little space')
+            return real(table, layout, sizes)
+        with mock.patch.object(setup, 'plan', plan):
+            offered = [option['id'] for option in server.layouts()['options']]
+        self.assertEqual(offered, [name for name in setup.LAYOUTS if name != small])
+        with mock.patch.object(setup, 'plan', side_effect=ValueError('too little space')), self.assertRaisesRegex(ValueError, 'too little'):
+            server.layouts()
+
 
 if __name__ == '__main__':
     import unittest

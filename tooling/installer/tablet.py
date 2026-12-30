@@ -170,6 +170,12 @@ WRONG_TABLET = (
     '这台设备不是小米平板 8 Pro（piano）（未写入任何数据）：本安装器只支持这一款，请重启退出。 / '
     'This is not a Xiaomi Pad 8 Pro (piano) (nothing was written): the installer supports no other tablet; restart to leave'
 )
+GPT_CHANGED = ('分区表在检查之后变了（安装程序还没有改分区表）：请关机后重新启动安装程序再试 / '
+               'The partition table changed after the check (the installer has not written it yet): power off, start the installer again '
+               'and retry')
+GPT_WRITTEN_WRONG = ('写入的分区表读回后与计划不一致，安装已停止：请不要拔线，直接重新运行安装程序；仍然出现时，用官方完整线刷包恢复澎湃 OS（切勿选择 lock） / '
+                     'The partition table that was written reads back differently, and the installation stopped: start the installer again; '
+                     'if this comes back, flash the official full HyperOS package (never "lock")')
 STORAGE_IN_USE = (
     '平板存储仍被上一次操作占用（本次未写入任何数据）：请关机后重新启动安装器再试。 / '
     'The storage is still in use by an earlier step (nothing was written this time): power off, start the installer again and retry'
@@ -246,7 +252,7 @@ class TabletInstaller(Environment):
         self.target_release = target_release
         self.auto_continue = auto_continue
         self.keep_shared = keep_shared
-        self._legacy_esp_shared_bridge = False
+        self._legacy_esp_shared_bridge = self.shared_needed = False
         self.assembly_module = assembly
         self.outputs = {}
         self.state = {}
@@ -629,8 +635,11 @@ class TabletInstaller(Environment):
         fs_type = self.channel.run(f'blkid -o value -s TYPE {dev}').strip()
         if fs_type == 'ext4':
             self.channel.run('blockdev --setrw ' + CFG['disk'])
-            self.channel.run(f'e2fsck -pf {dev}')
-            self.channel.run(f'resize2fs {dev}')
+            try:   # 1: errors found and corrected. Linux works at its old size too, and resize2fs can be run in it later
+                self.channel.run(f'e2fsck -pf {dev} || [ $? -eq 1 ]')
+                self.channel.run(f'resize2fs {dev}')
+            except RuntimeError as error:
+                note('linux-not-grown', error=str(error)[-200:])
 
     def read_esp(self):
         """The installer's state and backup record, the installed VERSION and whether the ESP has this tablet's identity: {} without an
@@ -662,7 +671,7 @@ class TabletInstaller(Environment):
                     found['environment'] = False
                 else:
                     found['environment'] = all((root / directory / name).is_file() for name in environment.ENV)
-                if 'backup' in found:
+                if found.get('backup'):   # images without a readable record have no hashes to be checked against
                     android = root / BACKUP / 'android'
                     found['android'] = all((android / (name + '.img')).is_file() for name in TRIPLET)
                 return found
@@ -1055,7 +1064,7 @@ class TabletInstaller(Environment):
         if self.replaces_backup:
             note('android-newer-than-backup')
             (root / BACKUP / 'backup.json').unlink(missing_ok=True)   # until the new one is whole there is none
-        elif (root / BACKUP / 'backup.json').is_file():
+        elif fields(root / BACKUP / 'backup.json'):
             return
         source = first if first.is_dir() and not self.replaces_backup else self.work / 'backup'
         paths = sorted(p for p in source.rglob('*') if p.is_file())
@@ -1317,12 +1326,20 @@ class TabletInstaller(Environment):
         need(blocks <= disk.f_bavail, f'This version\'s files take {blocks * disk.f_frsize >> 20} MiB on {root.name.removeprefix("setup-")}, '
              f'which has {disk.f_bavail * disk.f_frsize >> 20} MiB free; the installed version stays as it is')
 
+    def make_room(self, root, files):
+        try:
+            self.room(root, files)
+        except ValueError:
+            shutil.rmtree(root / ESP_CACHE, ignore_errors=True)   # copies of downloads: only a next update is slower without them
+            self.room(root, files)
+
     def put_files(self, root, files):
         """This version's files in their places, and once they are all on the disk the menu that names them, in one rename."""
         files = dict(files)
         menu = files.pop(MENU)
         self.drop_payloads(root)
-        self.room(root, [path for rel, path in files.items() if not (root / rel).is_file()])
+        new = [path for rel, path in files.items() if not (root / rel).is_file()]
+        self.make_room(root, new)
         self.events.status('esp', 0, len(files))
         for count, (rel, path) in enumerate(files.items(), 1):
             self.put(root, rel, path)
@@ -1337,7 +1354,7 @@ class TabletInstaller(Environment):
         version = made['version']
         place = root / rel_dir
         if whole:
-            self.room(root, [made['userland'][name] for name in ('package', 'apply')])
+            self.make_room(root, [made['userland'][name] for name in ('package', 'apply')])
             names = ('package', 'apply')
             self.events.status('userland', 0, len(names))
             for count, name in enumerate(names, 1):
@@ -1373,8 +1390,14 @@ class TabletInstaller(Environment):
                     self.put(root, f'{ESP_UPDATES}/{SHARED_MIGRATED_TAR}', migrated)
                     migrated.unlink(missing_ok=True)
         if table.has(SHARED_NAME):
-            with self.shared(table) as sroot:
-                self._write_update_tree(sroot, UPDATES, whole)
+            try:
+                with self.shared(table) as sroot:
+                    self._write_update_tree(sroot, UPDATES, whole)
+            except (OSError, RuntimeError, ValueError) as error:
+                # Full, damaged or in another format. Only macOS before 1.2.0 takes its programs from there; later ones have the ESP's.
+                if self.shared_needed:
+                    raise
+                note('shared-mirror', error=str(error)[-200:])
 
     # boot_a.
 
@@ -1623,14 +1646,16 @@ class TabletInstaller(Environment):
 
     def write_table(self, original, new, cmd):
         """Write the planned GPT over the one read at planning, and require the kernel to read back the plan."""
-        need(parse(self.channel.run('installer-device inspect')) == original, 'GPT changed since planning')
+        validate(new)
+        stock_firmware.release(self.channel)
+        need(parse(self.channel.run('installer-device inspect')) == original, GPT_CHANGED, 'table-changed')
         self.channel.run('blockdev --setrw ' + CFG['disk'])
         self.channel.run(shlex.join(cmd))
         checked = self.channel.run('sgdisk --verify ' + CFG['disk'])
-        need('No problems found' in checked, 'GPT verification failed; keep backup and stop')
+        need('No problems found' in checked, GPT_WRITTEN_WRONG, 'table-written', sgdisk=checked[-200:])
         actual = parse(self.channel.run('installer-device inspect'))
-        validate(actual)
-        need((actual.sectors, actual.guid, actual.parts) == (new.sectors, new.guid, new.parts), 'Written GPT differs from plan')
+        need((actual.sectors, actual.guid, actual.parts) == (new.sectors, new.guid, new.parts), GPT_WRITTEN_WRONG, 'table-written',
+             parts=len(actual.parts), planned=len(new.parts))
         self.table = actual
         if self.state.get('table'):
             self.state['table']['last'] = actual.last
@@ -1787,9 +1812,9 @@ class TabletInstaller(Environment):
         self.assembly()['check_firmware'](self.channel)
         had_nvram = self.table.has(NVRAM_NAME)
         new, merge_info = self._prepare_shared_transition()
-        if merge_info is not None:
-            parsed_old = parse_version(old_ver_str)
-            self._legacy_esp_shared_bridge = parsed_old is None or parsed_old < (1, 2, 0, 0, 0)
+        parsed_old = parse_version(old_ver_str)
+        self.shared_needed = parsed_old is None or parsed_old < (1, 2, 0, 0, 0)
+        self._legacy_esp_shared_bridge = merge_info is not None and self.shared_needed
         # A tablet from before the boot guard gets its partition, behind the last one; optional shared_data merge runs here too.
         if cmd := commands(self.table, new):
             self.write_table(self.table, new, cmd)

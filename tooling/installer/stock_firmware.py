@@ -204,6 +204,15 @@ class Stock:
 import struct  # noqa: E402
 
 
+def release(shell):
+    """Take away what a stopped reader left mapped or mounted: a disk in use keeps its old partition table in the kernel."""
+    left = sorted(shell.path('/dev/mapper').glob('stock-*'))
+    for node in left:
+        shell.run(f'umount {MOUNTS}/{node.name.removeprefix("stock-")} 2>/dev/null; dmsetup remove {node.name}; dmsetup mknodes')
+    if left:
+        note('stale-android-mounts', names='+'.join(node.name for node in left))
+
+
 @contextmanager
 def stock(shell):
     reader = Stock(shell)

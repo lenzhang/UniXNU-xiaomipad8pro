@@ -135,6 +135,82 @@ class Healthy(Case):
         reader.close()
         self.assertEqual((reader.mounted, shell.run.call_count), ({}, 2))
 
+    def test_an_old_shared_volume_that_does_not_mount_stops_only_the_update_that_needs_it(self):
+        t = self.tablet()
+        self.app(t, 'install', 'android-macos', sizes={'shared': 4}).run()
+        (t.data('shared_data') / 'notes.txt').write_text('mine')
+        for version, stops in (('1.3.2', False), ('1.1.0', True)):
+            app = self.app(t, 'update', release=Release(t, version='1.4.0'), keep_shared=True)
+            with mock.patch.object(tablet, 'parse_version', lambda text, real=tablet.parse_version, v=version: real(v)), \
+                    mock.patch.object(app, 'shared', side_effect=RuntimeError('mount: wrong fs type')):
+                if stops:
+                    with self.assertRaisesRegex(RuntimeError, 'wrong fs'):
+                        app.run()
+                else:
+                    app.run()
+                    self.assertTrue(t.boot().startswith(b'hook'))
+
+    def test_linux_with_file_system_errors_keeps_its_size_and_the_update_goes_on(self):
+        t = self.tablet()
+        self.app(t, 'install', 'android-linux-macos', sizes={'shared': 32}).run()
+        store = t.data('linux_rootfs')
+        store.unlink()
+        store.mkdir()
+        (store / '.kind').write_text('ext4')
+        app = self.app(t, 'update', release=Release(t, version='0.3.0'), keep_shared=False)
+        with self.failing(app, 'e2fsck', RuntimeError('UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY.')):
+            app.run()
+        self.assertNotIn('shared_data', t.parts)
+        self.assertTrue(any('0.3.0' in name for name in t.files()))
+
+    def test_copies_of_downloads_make_room_for_a_new_version(self):
+        t = self.tablet()
+        self.app(t, 'install', 'android-macos').run()
+        app, asked = self.app(t, 'update', release=Release(t, version='0.3.0')), []
+
+        def room(root, files):
+            asked.append((root / tablet.ESP_CACHE).exists())
+            if asked[-1]:
+                raise ValueError('which has 0 MiB free')
+        cached = t.data('esp') / tablet.ESP_CACHE / 'uefi/00'
+        cached.parent.mkdir(parents=True)
+        cached.write_bytes(b'module')
+        with mock.patch.object(tablet.TabletInstaller, 'room', staticmethod(room)):
+            app.run()
+        self.assertIn(True, asked)
+        self.assertFalse(asked[-1])
+        self.assertTrue(t.boot().startswith(b'hook'))
+
+    def test_a_backup_without_a_readable_record_is_made_again(self):
+        t = self.tablet()
+        self.app(t, 'install', 'android-macos').run()
+        record = t.data('esp') / tablet.BACKUP / 'backup.json'
+        record.write_bytes(bytes(record.stat().st_size))   # FAT after a cut: the length without the data
+        for mode in ('reinstall-macos', 'install'):   # Android's kernel comes from the boot_a there is
+            self.app(t, mode, 'android-macos' if mode == 'install' else None).run()
+            self.assertEqual(tablet.fields(record)['android'], {})
+            self.assertTrue(t.boot().startswith(b'hook'))
+            record.write_bytes(b'')
+
+    def test_android_partitions_left_mapped_are_taken_away_before_the_table_is_written(self):
+        t = self.tablet()
+        app = self.app(t, 'install', 'android-macos')
+        node = app.path('/dev/mapper/stock-odm_a')
+        node.parent.mkdir(parents=True, exist_ok=True)
+        node.touch()
+        run, seen = app.channel.run, []
+
+        def shell(command, **kwargs):
+            seen.append(command)
+            if 'dmsetup remove stock-odm_a' in command:
+                node.unlink()
+                return ''
+            return run(command, **kwargs)
+        with mock.patch.object(app.channel, 'run', shell):
+            app.run()
+        removed = next(i for i, c in enumerate(seen) if 'dmsetup remove' in c)
+        self.assertLess(removed, next(i for i, c in enumerate(seen) if c.startswith('sgdisk ') and '--new' in c))
+
 
 if __name__ == '__main__':
     unittest.main()

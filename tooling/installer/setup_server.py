@@ -24,7 +24,7 @@ import feedback
 from network import Network, parse_version
 from progress import NOMINAL_BYTES, STEPS, Progress, nominal_rate
 import tablet
-from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, log_line, plan, shares, unrecognised
+from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, log_line, note, plan, shares, unrecognised
 
 sys.path.insert(0, str(REPO / 'tooling/userland/account-setup'))
 import account_seed  # noqa: E402
@@ -318,9 +318,17 @@ class Server(tablet.Events, Network):
         else:
             has_android = probe.has_usable_android_boot(self.esp)
             allowed = LAYOUTS if has_android else tuple(n for n in LAYOUTS if 'android' not in LAYOUT_SYSTEMS[n])
-            options = [dict(id=name, parts=[[system, gib, LEAST_GIB[system]] for system, gib in
-                                            shares(self.planned(name, self.sizes_with(name)), name).items()])
-                       for name in allowed]
+            options, refused = [], None
+            for name in allowed:   # one that does not fit this disk is not offered; the others are
+                try:
+                    given = shares(self.planned(name, self.sizes_with(name)), name)
+                except ValueError as error:
+                    refused = error
+                    note('layout-left-out', layout=name, error=str(error)[-200:])
+                    continue
+                options.append(dict(id=name, parts=[[system, gib, LEAST_GIB[system]] for system, gib in given.items()]))
+            if not options:
+                raise refused
         names = [option['id'] for option in options]
         selected = next(name for name in (self.layout, self.stopped.get('layout'), names[0]) if name in names)
         return dict(screen='layouts', disk_gb=probe.table.sectors * 4096 // GIB, options=options, selected=selected,
