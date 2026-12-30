@@ -3,9 +3,9 @@
 # UniXNU-piano
 
 **在小米平板 8 Pro 上原生运行 macOS 27.3.1 · 骁龙 8 至尊版（SM8750）**<br>
-[项目仓库](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [最新版本下载](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.1) · [UniXNU](https://github.com/UniXNU/UniXNU) · 简体中文 · [English](README.en.md)
+[项目仓库](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [最新版本下载](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.3.0) · [UniXNU](https://github.com/UniXNU/UniXNU) · 简体中文 · [English](README.en.md)
 
-[![v1.2.1](https://img.shields.io/badge/UniXNU--piano-v1.2.1-0071e3)](docs/release-notes/v1.2.1.md)
+[![v1.3.0](https://img.shields.io/badge/UniXNU--piano-v1.3.0-0071e3)](docs/release-notes/v1.3.0.md)
 ![macOS 27.3.1](https://img.shields.io/badge/macOS-27.3.1%20(26C91)-24292f)
 ![SM8750](https://img.shields.io/badge/Snapdragon-SM8750-b91c1c)
 [![GPL-2.0-or-later / BSD-2-Clause-Patent](https://img.shields.io/badge/license-GPL--2.0--or--later%20%2F%20BSD--2--Clause--Patent-16734c)](NOTICE.md)
@@ -29,10 +29,10 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 ---
 
 > [!IMPORTANT]
-> **v1.2.1 正式版（2026-12-30 · macOS 27.3.1 / 26C91）重点更新：**
-> - **澎湃小版本 OTA 全兼容 & 刷机中断自动恢复**：原生支持澎湃 `OS3.0.303` / `OS4.0.5+` 后续小版本 OTA 固件提取与重绑，并支持前次安装中途中断擦除 `userdata` 后的 Virtual-A/B 自动恢复；内置国内 GitHub 镜像粘性记忆与全平台离线一键包 `.zip`（USB 数秒直传，免挂代理）。
-> - **`v1.2.0+` 单流程隐藏 `ESP` 无线 OTA & 智能清理 `Shared` 分区**：已装 `v1.2.0` 用户直接在 **`Piano Monitor → 安装与更新`** 一键后台预检（自动 `fsck_msdos -y` 修复隐藏 `ESP`）并离线重启升至 `v1.2.1`；全新安装不建多余 `Shared` 分区，旧版 `v1.0.0` 经 Fastboot 一键包无损升级并自动合并 `≤ 8 GB` 空 `Shared`。
-> - **`DirectMetal v1.2.0` + `40 GiB` GPU 窗口 + 免特权 DRAM/LLCC 峰值租约**：40 GiB GPU 地址窗口、GPU 计算保持租约、免 root `machdep.piano_dram_hold_ms` 内存总线峰值保持租约与 CDSP FastRPC `SH0` LLCC 峰值投票，24 GB 机型实测 14.5 GiB `Qwen4-35B-A3B` 全量卸载。详见 [v1.2.1 正式版发布说明](docs/release-notes/v1.2.1.md)。
+> **v1.3.0 正式版（2026-12-30 · macOS 27.3.1 / 26C91）重点更新：**
+> - **纯手持掌上交互六件套与液态玻璃控制中心**：新增可选液态玻璃大按钮 PIN / 3×3 九宫格手势锁屏（免二次钥匙串弹窗）；屏幕键盘支持双指捏合悬浮迷你小键盘、字母下滑快输数字/符号与边缘唤醒胶囊；触屏选字水滴拉杆 + 液态玻璃复制粘贴条 + 全屏三指下滑退出；四指双击秒切全屏原生虚拟触控板（解锁系统 11 项多指手势）；四向旋转音量键自适应；全新液态玻璃控制中心（含 `60/120/144 Hz` 切换、一键「流畅优先 / 减弱透明模糊」、首次进桌面 `hello / 你好` 手势引导）。
+> - **根治黑屏唤醒冻结、窗口/软键盘过渡动画 120 Hz 提速与灭屏 15s 自动深睡**：`PianoA830` 表面栅栏表扩至堆分配 `256×8` 并在静态壁纸下阻止后台偷解 4K 240fps `Golden Gate.mov`（用户在设置选动态壁纸自动放开）；亮屏默认 GPU 驻留调至 `5000 ms`（灭屏 `100 ms`）+ 触控前置唤醒 + 过渡动画 `128 ms` 突发高频保持；新增 `piano-sleepd` 灭屏 15 秒空闲自动深睡、Wi-Fi 批处理省电与 4K60 整帧批量页映射（真机实测 `144 fps`）。
+> - **`DirectMetal v1.3.0` 原生创意应用全兼容 & 零遥测一键脱敏「问题反馈」**：全面兼容原生「照片」「预览」「Photo Booth」、WPS Office 与剪映专业版；控制中心与刷机报错页新增一键脱敏「问题反馈」（平时零后台上报、免记反馈码、国内免代理直连）。详见 [v1.3.0 正式版发布说明](docs/release-notes/v1.3.0.md)。
 
 ## 安装与升级
 
@@ -41,13 +41,13 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 
 ### 1. 下载对应电脑系统的一键离线整包
 
-确认平板为已解锁 Bootloader 的小米平板 8 Pro（`piano`，SM8750），且原厂澎湃系统可从 A 槽正常启动。按你的电脑系统下载 `v1.2.1` 离线整包：
+确认平板为已解锁 Bootloader 的小米平板 8 Pro（`piano`，SM8750），且原厂澎湃系统可从 A 槽正常启动。按你的电脑系统下载 `v1.3.0` 离线整包：
 
 | 电脑系统 | 一键离线整包直链（内置 `cache/` 离线依赖） | 体积 |
 | --- | --- | --- |
-| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.2.1-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.1/UniXNU-piano-1.2.1-windows.zip) | 153.4 MB |
-| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.2.1-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.1/UniXNU-piano-1.2.1-macos.zip) | 153.4 MB |
-| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.2.1-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.1/UniXNU-piano-1.2.1-linux.zip) | 153.4 MB |
+| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.0-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.0/UniXNU-piano-1.3.0-windows.zip) | 157.8 MiB |
+| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.0-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.0/UniXNU-piano-1.3.0-macos.zip) | 157.8 MiB |
+| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.0-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.0/UniXNU-piano-1.3.0-linux.zip) | 157.8 MiB |
 
 全部发布包均不含任何 Apple 系统镜像、厂商私有固件或单机校准数据（小体积 UEFI 引导模块在维护环境内通过内置国内镜像自动拉取，macOS 镜像从国内 Apple 官方 CDN 满速直连下载；也可执行 `./install.sh --prefetch-apple` 提前在电脑预下好 Apple 镜像拷入 U 盘全离线安装）。
 
@@ -70,8 +70,8 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 
 | 当前场景 | 操作方式 | 流程说明与数据影响 |
 | --- | --- | --- |
-| **`v1.2.0+` 日常无线一键升级（推荐，如 `v1.2.0 → v1.2.1`）** | 菜单栏点击 **`Piano Monitor → 安装与更新`**（或终端 `sudo piano-update stage-system --restart`） | **单流程免连 Wi-Fi**：无需连电脑或进 Fastboot，在已联网的 macOS 后台自动自检隐藏 `ESP` 分区、预下载并 SHA-256 校验升级包、原地更新驻留维护环境，仅重启一次离线自动装完并清理全部临时包；100% 保留个人数据。 |
-| **从旧版 `v1.0.0` 无损升级到 `v1.2.1`** | 平板按 **电源键 + 音量下** 进 Fastboot，电脑运行上方 `v1.2.1` `.zip` 脚本，平板触屏选 **「更新到 1.2.1」** | 避开初版 `1.0.0` 驻留环境 UEFI 直启缺 `androidboot.serialno` 的已知缺陷；电脑经 USB 秒传离线依赖，**一步无损升上 `v1.2.1` 并永久修复后续无线 OTA**。旧版默认的 `≤ 8 GB` 空 `Shared` 自动无损删除并合并回系统盘；`> 8 GB` 自定义或含个人文件的 `Shared` 默认完整保留（确认页可手动切换）。 |
+| **`v1.2.1+` 日常无线一键升级（推荐，如 `v1.2.1 → v1.3.0`）** | 菜单栏点击 **`Piano Monitor → 安装与更新`**（或终端 `sudo piano-update stage-system --restart`） | **单流程免连 Wi-Fi**：无需连电脑或进 Fastboot，内置 `piano-esp-fat` 裸写自检隐藏 `ESP` 分区、预下载并 SHA-256 校验升级包、原地更新驻留维护环境，仅重启一次离线自动装完并同步状态栏版本；100% 保留个人数据（注：若此前从 `v1.2.0` 无线升级后状态栏仍显示 `1.2.0`，先执行 [v1.2.1 说明](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.1) 中的一行终端同步命令即可直接无线升级）。 |
+| **从旧版 `v1.0.0` / `v1.2.0` 连线无损升级到 `v1.3.0`** | 平板按 **电源键 + 音量下** 进 Fastboot，电脑运行上方 `v1.3.0` `.zip` 脚本，平板触屏选 **「更新到 1.3.0」** | 电脑经 USB 秒传离线依赖，**一步无损升上 `v1.3.0` 并永久打通后续免电脑无线 OTA**。旧版默认的 `≤ 8 GB` 空 `Shared` 自动无损删除并合并回系统盘；`> 8 GB` 自定义或含个人文件的 `Shared` 默认完整保留（确认页可手动切换）。 |
 | **重装 macOS** | 进入[维护环境安装器](docs/maintenance-release.md)选择 **「重装 macOS」** | 清除 macOS 账户与文件重装干净系统，原样保留 Android / Ubuntu 等其他系统与既有分区表。 |
 | **切回或恢复原厂 Android** | 双系统开机菜单选 **HyperOS**；完全移除 macOS 则在维护环境选 **「恢复 Android」** | 开机菜单切换不影响任何数据；「恢复 Android」会移除 macOS、恢复原厂单系统分区表并**清空全部用户数据**。 |
 
@@ -89,7 +89,7 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
 
 ✅ 已通过真机实测 · 🟡 部分可用或持续优化中 · ❌ 不支持
 
-版本改动与测试详情见 [v1.2.1 发布说明](docs/release-notes/v1.2.1.md)、[完整更新记录](CHANGELOG.md) 及 [历次实测记录](docs/STATUS.zh-CN.md)。
+版本改动与测试详情见 [v1.3.0 发布说明](docs/release-notes/v1.3.0.md)、[完整更新记录](CHANGELOG.md) 及 [历次实测记录](docs/STATUS.zh-CN.md)。
 
 ### 系统与存储
 
@@ -107,8 +107,8 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
 | :---: | --- | --- |
 | ✅ | [内置屏幕](docs/drivers/display.md) 与 UBWC5 | 3200×2136 最高 120 Hz（Chrome TestUFO 满 120 fps），支持手动亮度、自动旋转与 UBWC5 无损压缩帧直出（零解码错误）。 |
 | ✅ | 色彩、缩放与即时唤醒 | 原彩显示（True Tone）、夜览（Night Shift）与五档精确八分之一 HiDPI 缩放（5/8–9/8）实测生效；触屏、磁吸键盘、触控板与电源键可即时唤醒低刷/息屏状态，锁屏与桌面默认保持静态高清壁纸。 |
-| ✅ | Adreno 830 与 [DirectMetal v1.2.0](docs/directmetal-directinfer.md) | 原生四环 PM4 直提、独立进程并行着色器编译与 `2 MiB / 64 KiB` SMMU 连续映射（SMMU 故障为零）；支持 Metal 3 / Metal 4 核心路径（Argument Buffers Tier 2、含 VS/FS/CS 32 位纹理原子的 Read-Write Textures Tier 2、ICB、Mesh/Object 着色器、64 KiB 稀疏纹理与 Placement Sparse、`CompactResidentTable` + `EARLY_Z`/LRZ）及计算阶段光线追踪。 |
-| ✅ | [触控](docs/drivers/touch.md)与 [iPad 风格软键盘](docs/on-screen-keyboard.md) | 京东方（BOE）与华星（CSOT）面板自动匹配 Y 轴校准，120 Hz 触控（8.33 ms 采样）与毛玻璃软键盘 `TouchBoard` 在登录窗、锁屏与桌面全场景可用，支持随焦点自动弹收、横屏双拇指分体模式与外接屏扩展桌面防错位。 |
+| ✅ | Adreno 830 与 [DirectMetal v1.3.0](docs/directmetal-directinfer.md) | 原生四环 PM4 直提、独立进程并行着色器编译、`256×8` 表面栅栏表与 `2 MiB / 64 KiB` SMMU 连续映射（SMMU 故障为零）；支持 Metal 3 / Metal 4 核心路径（Argument Buffers Tier 2、含 VS/FS/CS 32 位纹理原子的 Read-Write Textures Tier 2、ICB、Mesh/Object 着色器、64 KiB 稀疏纹理与 Placement Sparse、`CompactResidentTable` + `EARLY_Z`/LRZ）及计算阶段光线追踪，全面兼容照片、预览、Photo Booth、WPS 与剪映。 |
+| ✅ | [触控](docs/drivers/touch.md)、虚拟触控板与 [iPad 风格软键盘](docs/on-screen-keyboard.md) | 京东方（BOE）与华星（CSOT）面板自动匹配 Y 轴校准，120 Hz 触控（8.33 ms 采样）、四指双击秒切全屏原生虚拟触控板、选字水滴拉杆/复制粘贴条、全屏三指下滑退出、可选液态玻璃大按钮 PIN/九宫格手势锁屏；毛玻璃软键盘 `TouchBoard` 支持双指捏合迷你悬浮、横屏双拇指分体、字母下滑快输数字/符号与边缘唤醒胶囊。 |
 | ✅ | [Pogo 键盘与触控板](docs/drivers/keyboard.md) | 磁吸打字、亮度快捷键、触控板 6 ms 平滑帧率、息屏唤醒与外接显示器合盖休眠内屏触控防误触均已验证。 |
 | 🟡 | [小米 Focus Pen](docs/drivers/stylus.md) | 已实现悬停、压感、倾斜、双侧键及 BOE/CSOT 坐标同步翻转，待手写笔真机复测。 |
 
