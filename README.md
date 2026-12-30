@@ -2,20 +2,19 @@
 
 # UniXNU-piano
 
-**在小米平板 8 Pro 上原生运行 macOS 27.3 · 骁龙 8 至尊版（SM8750）**<br>
-[项目仓库](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [UniXNU](https://github.com/UniXNU/UniXNU) · 简体中文 · [English](README.en.md)
+**在小米平板 8 Pro 上原生运行 macOS 27.3.1 · 骁龙 8 至尊版（SM8750）**<br>
+[项目仓库](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [最新版本下载](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.0) · [夸克网盘镜像](https://pan.quark.cn/s/2acede0d7e0e) · [UniXNU](https://github.com/UniXNU/UniXNU) · 简体中文 · [English](README.en.md)
 
 [![v1.2.0](https://img.shields.io/badge/UniXNU--piano-v1.2.0-0071e3)](docs/release-notes/v1.2.0.md)
-![macOS 27.3](https://img.shields.io/badge/macOS-27.3-24292f)
+![macOS 27.3.1](https://img.shields.io/badge/macOS-27.3.1%20(26C91)-24292f)
 ![SM8750](https://img.shields.io/badge/Snapdragon-SM8750-b91c1c)
 [![GPL-2.0-or-later / BSD-2-Clause-Patent](https://img.shields.io/badge/license-GPL--2.0--or--later%20%2F%20BSD--2--Clause--Patent-16734c)](NOTICE.md)
 
-[快速安装](#快速安装) · [平板端更新](#平板端更新) · [支持状态](#硬件与功能支持) · [实机画面](#截图与动图) · [源码构建](#从源码构建) · [常见问题](#常见问题) · [致谢](#致谢)
+[安装与升级](#安装与升级) · [支持状态](#硬件与功能支持) · [实机画面](#截图与动图) · [源码构建](#从源码构建) · [常见问题](#常见问题) · [致谢](#致谢)
 
 </div>
 
-XNU 内核直接在平板的 EL1 运行，Gunyah 保留在 EL2。12 月 25 日，两台参考机均能[从内置存储冷启动](docs/results-20261225.md)，
-八个 CPU 核心全部启用。两台设备共测六次，地图平移达到 **42.5–43.9 fps**，其中一台的动态模糊达到 **119.6–119.8 fps**。
+XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）的 EL1 原生运行（Gunyah 保留在 EL2），八颗 Oryon CPU 核心全开。系统搭载自研 [DirectMetal](https://github.com/lenzhang/DirectMetal) 原生 Adreno 830 Metal 3/4 图形驱动与内置 Hexagon V79 NPU / FastRPC 运行时，完整支持 UFS 4.0 内置存储冷启动、3200×2136 120 Hz 高刷触控、四扬声器与麦克风、前后摄像头、Wi-Fi 7 / AirDrop / 蓝牙及 USB-C DisplayPort 一线通外接显示。
 
 <p align="center">
   <img src="docs/media/r5u6-02-about.jpg" width="49%" alt="关于本机">
@@ -24,135 +23,117 @@ XNU 内核直接在平板的 EL1 运行，Gunyah 保留在 EL2。12 月 25 日�
 <p align="center"><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></p>
 
 > [!IMPORTANT]
-> **v1.2.0 · 2026 年 12 月 30 日 · 正式版**<br>
-> 基于 **macOS 27.3.1 (26C91)**。推出 **Windows / macOS / Linux 全平台开箱即用离线依赖一键包 `.zip`**（内置全部 GitHub 预编译包与 UEFI 固件组件并通过 USB 秒级直传平板，彻底告别 GitHub 网络卡顿，平板仅需直连国内 Apple 官方 CDN）、**`v1.2.0+` 单流程免连 Wi-Fi 一键无线升级**（在当前 macOS 后台将升级包预下载进隐藏 `ESP` 分区并原地更新维护环境，一次重启离线完成，用完即删暂存包），以及**智能清理/合并桌面多余 `Shared` 分区**（全新安装默认不再创建多余 `Shared` 分区；旧版升级时对默认的 4 GB 空 `Shared` 分区自动无损删除并合并回系统盘，对大于 8 GB 的自定义大容量 `Shared` 或存有个人文件的分区默认完整保留，也可在确认界面手动切换）。[v1.2.0 正式版发布说明](docs/release-notes/v1.2.0.md)
+> **v1.2.0 正式版（2026-12-30 · macOS 27.3.1 / 26C91）重点更新：**
+> - **全平台离线依赖一键包 `.zip`**：内置刷机启动器、`installer.img`、4 个项目预编译包与 `DirectMetal v1.2.0`，经 USB 数秒导入平板内存，全程无需挂代理访问 GitHub（平板仅直连国内 Apple 官方 CDN）。
+> - **`v1.2.0+` 单流程隐藏 `ESP` 无线 OTA & 智能清理 `Shared` 分区**：在当前 macOS 后台预下载至隐藏 `ESP` 并原地更新维护环境，一次重启免连 Wi-Fi 自动升完、即用即删暂存包；全新安装不再创建多余 `Shared` 分区，旧版升级自动无损合并 `≤ 8 GB` 空 `Shared` 并完整保留自定义大容量或非空 `Shared`。
+> - **`DirectMetal v1.2.0` + `40 GiB` GPU 大模型窗口 + 内置 FastRPC**：补齐 Metal 3/4 核心特性、40 GiB 地址窗口与 GPU 计算保持租约，24 GB 机型已实测 14.5 GiB `Qwen4-35B-A3B` 全量 GPU 卸载运行。详见 [v1.2.0 正式版发布说明](docs/release-notes/v1.2.0.md)。
 
-## 快速安装
+## 安装与升级
 
 > [!WARNING]
-> **解锁前，先把所有系统和共享卷的文件备份到另一台设备。** 解锁引导程序会清空平板。全新安装会重新分区，
-> **即使保留 HyperOS 启动项，也会清除包括 Android 在内的全部用户数据**。此前仅在两种参考配置上做过写盘安装测试。
-> 实验版本可能导致平板无法启动。[备份清单](docs/FAQ.md#备份) · [恢复步骤](docs/INSTALL.md#恢复)
+> **操作前请务必将重要文件备份到另一台设备。** 解锁引导程序会清空平板；「全新安装」会重新分区并**清除包括 Android 在内的全部用户数据**（即使选择保留 HyperOS 双系统）。维护环境安装器**不保留可供回退的旧版 macOS**。[备份清单](docs/FAQ.md#备份) · [恢复步骤](docs/INSTALL.md#恢复)
 
-1. **下载对应系统的完整安装包。** 确认平板为已解锁的 `piano`，原厂系统能从 A 槽正常启动。在 [项目发布页](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases)（或国内网盘镜像）下载对应电脑系统的整包：
-   - Windows：`UniXNU-piano-<版本>-windows.zip`（含 `install.cmd`、`installer.img` 与预打包 `cache/` 依赖目录）
-   - macOS：`UniXNU-piano-<版本>-macos.zip`（含 `install.sh`、`installer.img` 与预打包 `cache/` 依赖目录）
-   - Linux：`UniXNU-piano-<版本>-linux.zip`（含 `install.sh`、udev 规则、`installer.img` 与预打包 `cache/` 依赖目录）
-   整包内置全部 GitHub 预编译包与 UEFI 固件组件，平板端仅需免代理直连 Apple 官方国内 CDN 拉取 macOS 镜像（也可提前执行 `./install.sh --prefetch-apple` 在电脑上把 Apple 镜像一并预下好拷入 U 盘）。
-2. **一键自检并从内存启动安装器。** 同时按住电源键和音量下键进入引导程序的 fastboot 模式，USB 数据线连接电脑后在解压目录运行：
+### 1. 下载对应电脑系统的一键离线整包
+
+确认平板为已解锁 Bootloader 的小米平板 8 Pro（`piano`，SM8750），且原厂澎湃系统可从 A 槽正常启动。按你的电脑系统下载 `v1.2.0` 离线整包（国内用户也可直接通过 **[夸克网盘满速镜像](https://pan.quark.cn/s/2acede0d7e0e)** 下载）：
+
+| 电脑系统 | 一键离线整包直链（内置 `cache/` 离线依赖） | 体积 |
+| --- | --- | --- |
+| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.2.0-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.0/UniXNU-piano-1.2.0-windows.zip) | 153.4 MB |
+| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.2.0-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.0/UniXNU-piano-1.2.0-macos.zip) | 153.4 MB |
+| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.2.0-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.0/UniXNU-piano-1.2.0-linux.zip) | 153.4 MB |
+
+全部发布包均不含任何 Apple 系统镜像、厂商私有固件或单机校准数据（小体积 UEFI 引导模块在维护环境内通过内置国内镜像自动拉取，macOS 镜像从国内 Apple 官方 CDN 满速直连下载；也可执行 `./install.sh --prefetch-apple` 提前在电脑预下好 Apple 镜像拷入 U 盘全离线安装）。
+
+### 2. 全新安装步骤
+
+1. **进入 Fastboot 并连接电脑**：平板关机或重启时同时按住 **电源键 + 音量下键** 进入 Fastboot 模式，用 USB 数据线连接电脑。
+2. **运行启动脚本导入离线包**：解压下载好的 `.zip`，在目录中运行：
 
    ```sh
-   ./install.sh          # Windows 双击或命令行运行 install.cmd
+   ./install.sh          # Windows 直接双击或命令行运行 install.cmd
    ```
 
-   脚本会自动校验 `installer.img` SHA-256、机型、解锁状态与 A 槽，内存启动维护环境并通过 USB 自动将本地 `cache/` 依赖包导入平板内存（提示「依赖已导入 · 数据线已可拔下」后即可拔线）。
+   脚本会自动校验 `installer.img` SHA-256、机型、解锁状态与活动槽位，从内存启动维护系统，并经 USB 将本地 `cache/` 离线依赖包导入平板内存（屏幕提示「依赖已导入 · 数据线已可拔下」后即可拔线）。
+3. **在平板触屏配置并确认**：选择 **「全新安装」**，按需选择系统布局（保留双系统请选 **Android + macOS**；含 Ubuntu 的布局仅预留 Linux 分区）、容量分配、地区、管理员账户和 Wi-Fi，核对「将清空」与「保留」列表后**长按确认按钮 2 秒**开始安装（全新安装默认不再创建多余的 `Shared` 共享盘，100% 空间归系统使用）。
+4. **自动组装与冷启动**：平板保持供电，自动完成预编译包校验、Apple 官方镜像下载、本机 Android 分区固件提取与[独立身份生成](docs/identity.md)，写盘回读校验通过后自动重启进入 macOS（多系统布局开机倒计时 3 秒内可用音量键切换系统、电源键确认；若使用默认账户，首次登录后请及时修改默认密码）。
 
-3. **在触屏上继续。** 选择「全新安装」，设置系统布局、空间分配、地区、管理员账户和 Wi-Fi。
-   想保留双启动，请选 **Android + macOS**。含 Ubuntu 的布局只为 Linux 预留分区，需另行安装。
-   核对「将清空」和「保留」两栏，确认无误后按住按钮 2 秒开始。
-4. **保持供电。** 平板会校验四个预编译包，从 Apple 下载 macOS 组件，从本机 Android 分区读取固件，并生成[独立身份](docs/identity.md)。
-   写入并回读校验后重启进入 macOS。多系统布局可在倒计时内用音量键选择系统、电源键确认。若使用默认账户，首次登录后请立即更改公开的默认密码。
+### 3. 系统升级、重装与恢复速查
 
-## 平板端更新
+所有「更新」操作均保留 macOS 用户账户、应用数据与本机身份，且**升级绝不会新建任何多余分区**：
 
-### 更新整个系统
+| 当前场景 | 操作方式 | 流程说明与数据影响 |
+| --- | --- | --- |
+| **`v1.2.0+` 日常无线一键升级（推荐）** | 菜单栏点击 **`Piano Monitor → 安装与更新`**（或终端 `sudo piano-update stage-system --restart`） | **单流程免连 Wi-Fi**：在已联网的 macOS 后台将升级包预下载并 SHA-256 校验进隐藏 `ESP` 分区、原地更新维护环境，仅重启一次离线自动装完，开机自动删除全部临时包；100% 保留个人数据。 |
+| **从旧版 `v1.0.0` 无损升级到 `v1.2.0`** | 平板按 **电源键 + 音量下** 进 Fastboot，电脑运行上方 `v1.2.0` `.zip` 脚本，平板触屏选 **「更新到 1.2.0」** | 避开初版 `1.0.0` 驻留环境 UEFI 直启缺 `androidboot.serialno` 的已知缺陷；电脑经 USB 秒传离线依赖，**一步无损升上 `v1.2.0` 并永久修复后续无线 OTA**。旧版默认的 `≤ 8 GB` 空 `Shared` 自动无损删除并合并回系统盘；`> 8 GB` 自定义或含个人文件的 `Shared` 默认完整保留（确认页可手动切换）。 |
+| **重装 macOS** | 进入[维护环境安装器](docs/maintenance-release.md)选择 **「重装 macOS」** | 清除 macOS 账户与文件重装干净系统，原样保留 Android / Ubuntu 等其他系统与既有分区表。 |
+| **切回或恢复原厂 Android** | 双系统开机菜单选 **HyperOS**；完全移除 macOS 则在维护环境选 **「恢复 Android」** | 开机菜单切换不影响任何数据；「恢复 Android」会移除 macOS、恢复原厂单系统分区表并**清空全部用户数据**。 |
 
-### 安装与升级方式速查
+### 4. 单独热更新 DirectMetal（免重启）
 
-先备份重要数据。所有「更新」操作均保留 macOS 用户账户、应用数据与本机身份，且**升级绝不会新建任何多余分区**：
-
-| 你的当前场景 | 推荐方式 | 体验与步骤 | `Shared` 共享分区处理 |
-| --- | --- | --- | --- |
-| **全新安装 / 重装 macOS** | 电脑下载对应系统的 `UniXNU-piano-1.2.0-{windows,macos,linux}.zip` 解压运行 `install.cmd` / `./install.sh` | GitHub 依赖包已内置在 `.zip` 中并经 USB 直传平板，免配代理；平板仅直连国内 Apple 官方 CDN 拉取系统镜像，一步完成 | 全新安装默认**不再创建** `Shared` 分区，100% 空间归系统盘 |
-| **从旧版 `v1.0.0` 无损升级到 `v1.2.0`** | 平板按 **电源键 + 音量下** 进 Fastboot，电脑解压运行 `v1.2.0` `.zip` 脚本，在平板触屏点 **「更新到 1.2.0」** | 避开初版 `1.0.0` 驻留 ESP 维护环境 UEFI 直启缺 `androidboot.serialno` 的缺陷；电脑经 USB 秒传全部离线依赖包，**一次进入一步无损直达 `v1.2.0` 并永久修复驻留环境** | 旧版自动创建的 4 GB 空 `Shared` 默认**无损删除并合并回系统盘**；大容量自定义 `Shared`（`> 8 GB`）或存有个人文件的 `Shared` **默认完整保留**（确认页可自由切换） |
-| **升上 `v1.2.0` 之后的后续无线 OTA** | 菜单栏点 **`Piano Monitor → 安装与更新`**（或 `sudo piano-update stage-system --restart`） | **真正的一键单流程**：在已联网的 macOS 后台先预下载进隐藏 `ESP` 并原地更新维护环境，仅重启一次免连 Wi-Fi 离线极速完成，用完即删暂存包 | 无多余桌面磁盘图标；若保留了自定义 `Shared` 则原样保留 |
-
-| 操作 | 对数据的影响 |
-| --- | --- |
-| 更新 | 按设计保留用户数据和本机身份，更换内核、启动文件和项目管理的程序（更新后临时包自动清理）。 |
-| 重装 macOS | 清除 macOS 账户和文件，保留其他系统与已有分区。 |
-| 恢复 Android | 移除 macOS，恢复原厂分区布局，清除用户数据。 |
-
-[维护环境安装器](docs/maintenance-release.md)**不保留可供回退的旧版 macOS**。
-仍在用 Mac 提供更新包的旧开发套件，请按[该套件的更新流程](docs/tablet-update.md)操作。
-
-### 单独热更新 DirectMetal
-
-本仓库使用 [DirectMetal](https://github.com/lenzhang/DirectMetal) 发布的预编译 GPU 增强包，版本和摘要由 [feeds.toml](feeds.toml) 固定；系统级 Hexagon NPU 与 FastRPC 用户态驱动已回归本仓库原生编译并随基础系统内置分发，同时导出 `/usr/local/lib/libcdsprpc.so`、`/usr/local/include/piano-fastrpc/` 与 `/usr/local/lib/piano-dsp` 供 [DirectInfer](https://github.com/lenzhang/DirectInfer) 及原版 `llama.cpp` 直接调用。
-把 `directmetal-<version>-arm64e.tar.gz` 和 `directmetal.manifest.json` 放在同一个 `./packs` 目录中。
-平板上支持增强包的 `piano-update` 使用 macOS 自带的 tar。**清单未签名。** 从可信的 `feeds.toml` 取出对应的
-`manifest_sha256`，赋给 `METAL_SHA256`。追加 `--dry-run` 可只校验、不写入。
+系统内置的 GPU 驱动包来自 [DirectMetal](https://github.com/lenzhang/DirectMetal)，默认锁定版本记录在 [feeds.toml](feeds.toml) 中；系统级 Hexagon NPU 与 FastRPC 驱动已随基础系统内置编译分发（导出 `/usr/local/lib/libcdsprpc.so`、`/usr/local/include/piano-fastrpc/` 与 `/usr/local/lib/piano-dsp` 供 [DirectInfer](https://github.com/lenzhang/DirectInfer) 及原版 `llama.cpp` 直接调用）。如需在不升级整套系统的情况下单独热更新 `DirectMetal`，将 `directmetal-<version>-arm64e.tar.gz` 与 `directmetal.manifest.json` 放入同一 `./packs` 目录，从可信 `feeds.toml` 或 `SHA256SUMS` 取得清单摘要 `METAL_SHA256` 后执行（加 `--dry-run` 可仅预检不写入）：
 
 ```sh
 sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$METAL_SHA256"
 ```
 
-更新器核对文件摘要和当前驱动接口（ABI），兼容时只替换对应的用户空间文件，内核、信任缓存和 ESP 均保持不变。
-重新打开应用或重启相关服务即可加载新代码，无需重启平板。系统进程仍要求使用受信任的代码。
-完整系统更新后，可按需重新应用兼容的增强包。[增强包内容、构建与 DirectInfer 接口约定](docs/directmetal-directinfer.md)
+更新器核对驱动 ABI 与文件摘要通过后仅替换对应用户态文件，不改动内核、信任缓存或 ESP，重新打开应用即可生效而无需重启平板。详见 [DirectMetal 增强包与 DirectInfer 接口约定](docs/directmetal-directinfer.md)。
 
 ## 硬件与功能支持
 
-✅ 在所列场景通过真机测试 · 🟡 部分可用、仅主机测试或待真机验收 · ❌ 测试失败或不支持
+✅ 已通过真机实测 · 🟡 部分可用或持续优化中 · ❌ 不支持
 
-各项数据来自不同构建。测试范围见 [12 月 6 日基线](docs/release-notes/v0.2.0-dp2.md)、[12 月 20 日应用测试](docs/results-20261220.md)、
-[12 月 25 日实测](docs/results-20261225.md)、[12 月 27–28 日专项测试](docs/release-notes/draft-20261228.md)、[v1.0.0 发布说明](docs/release-notes/v1.0.0.md)及 [v1.1.0 发布说明](docs/release-notes/v1.1.0.md)。
+版本改动与测试详情见 [v1.2.0 发布说明](docs/release-notes/v1.2.0.md)、[完整更新记录](CHANGELOG.md) 及 [历次实测记录](docs/STATUS.zh-CN.md)。
 
 ### 系统与存储
 
-| 状态 | 功能 | 实测结果与限制 |
+| 状态 | 功能 | 实测结果与说明 |
 | :---: | --- | --- |
-| ✅ | CPU 与内存 | 16 GB 和 24 GB 两台参考机均启用全部八个核心。 |
-| ✅ | [UFS 4.0](docs/drivers/ufs.md) 与 APFS | 两台设备均能从内置存储冷启动 macOS。 |
-| ✅ | 内存回收与启动菜单 | 引导程序在 PIL 检查确认内存空闲后回收 **+344 MiB**（16 GB 机型实测可用 16.23 GB，24 GB 机型实测 24.7 GB）。默认 3 秒五图标[多系统菜单](tooling/installer/menu_config.py)支持最多四系统并存。 |
-| ✅ | 64 位用户页 | 64 位应用使用 16 KiB 页面，内核保持 4 KiB。已在真机 `macOS 27.3.1` 验证 Safari、Chrome、VS Code、Discord、Bun 与 WPS Office 稳定运行。 |
-| ✅ | [PianoGunyah 与 piano-vm](docs/drivers/gunyah.md) | 原生启动 arm64 Linux 虚拟机（默认 1 GiB 内存，带 virtio 控制台、磁盘和网络），真机连续 5/5 次启动客户机通过。 |
+| ✅ | CPU 与内存 | 16 GB 与 24 GB 参考机八颗 Oryon 核心全部在线。 |
+| ✅ | [UFS 4.0](docs/drivers/ufs.md) 与 APFS | 内置存储冷启动 macOS，隐藏 `ESP` 虚拟 GPT 块设备支持后台无痕更新暂存。 |
+| ✅ | 内存回收与多系统启动菜单 | 引导程序在 PIL 空闲检查后回收 **+344 MiB**（16 GB 机型可用 16.23 GB，24 GB 机型可用 24.7 GB）；默认 3 秒五图标[多系统菜单](tooling/installer/menu_config.py)支持最多四系统并存。 |
+| ✅ | 64 位 16 KiB 用户页 | 64 位应用使用 16 KiB 页面（内核保持 4 KiB），Safari、Chrome、VS Code、Discord、Bun 与 WPS Office 真机稳定运行。 |
+| ✅ | [PianoGunyah 与 piano-vm](docs/drivers/gunyah.md) | 原生启动 arm64 Linux 虚拟机（默认 1 GiB 内存，带 virtio 控制台、磁盘与网络），真机连续 5/5 次启动客户机通过。 |
 
 ### 图形、显示与输入
 
-| 状态 | 功能 | 实测结果与限制 |
+| 状态 | 功能 | 实测结果与说明 |
 | :---: | --- | --- |
-| ✅ | [内置屏幕](docs/drivers/display.md) | 3200×2136，最高 120 Hz。Chrome 的 TestUFO 达到 120 fps。手动亮度和自动旋转可用。 |
-| ✅ | UBWC5 桌面输出 | 一台设备直接输出 305 帧压缩画面，解码错误为零。符合条件的画面默认启用无损压缩。 |
-| ✅ | 色彩、缩放与静态刷新 | 原彩显示（True Tone）、夜览（Night Shift）与五档精确八分之一缩放（5/8–9/8）均已实测生效；触屏、磁吸键盘、触控板与电源键可即时唤醒低刷/息屏状态。 |
-| ✅ | Adreno 830 | Metal 桌面、浏览器 GPU 加速和窗口化 OpenGL 可用。三个应用同时绘图，四环提交只在任务间切换，42/42 张离屏图像正确，SMMU 故障为零。 |
-| 🟡 | [DirectMetal](docs/directmetal-directinfer.md) | 日常桌面与主流应用 GPU 加速稳定，SMMU 映射支持 `2 MiB / 64 KiB` 连续块；完整 Metal 3/4 覆盖与个别重度 3D 应用渲染专项优化列入 `v1.2.0`。 |
-| ✅ | [触控](docs/drivers/touch.md)与 [iPad 风格软键盘](docs/on-screen-keyboard.md) | 完整可用。京东方（BOE）与华星（CSOT）面板统一完成 Y 轴校准，120 Hz 触控（8.33 ms 采样）与苹果毛玻璃软键盘 `TouchBoard` 在登录窗口、锁屏与桌面全场景可用，支持随焦点自动弹收、横屏双拇指分体模式与多屏防错位。 |
-| ✅ | [Pogo 键盘与触控板](docs/drivers/keyboard.md) | 打字、亮度键、触控板 6 ms 平滑帧率、息屏唤醒与外接屏合盖防误触均已验证。 |
-| 🟡 | [小米 Focus Pen](docs/drivers/stylus.md) | 已实现悬停、压感、倾斜、两个侧键及 BOE/CSOT 坐标同步翻转，待手写笔真机复测。 |
+| ✅ | [内置屏幕](docs/drivers/display.md) 与 UBWC5 | 3200×2136 最高 120 Hz（Chrome TestUFO 满 120 fps），支持手动亮度、自动旋转与 UBWC5 无损压缩帧直出（零解码错误）。 |
+| ✅ | 色彩、缩放与即时唤醒 | 原彩显示（True Tone）、夜览（Night Shift）与五档精确八分之一 HiDPI 缩放（5/8–9/8）实测生效；触屏、磁吸键盘、触控板与电源键可即时唤醒低刷/息屏状态，锁屏与桌面默认保持静态高清壁纸。 |
+| ✅ | Adreno 830 与 [DirectMetal v1.2.0](docs/directmetal-directinfer.md) | 原生四环 PM4 直提、独立进程并行着色器编译与 `2 MiB / 64 KiB` SMMU 连续映射（SMMU 故障为零）；支持 Metal 3 / Metal 4 核心路径（Argument Buffers Tier 2、含 VS/FS/CS 32 位纹理原子的 Read-Write Textures Tier 2、ICB、Mesh/Object 着色器、64 KiB 稀疏纹理与 Placement Sparse、`CompactResidentTable` + `EARLY_Z`/LRZ）及计算阶段光线追踪。 |
+| ✅ | [触控](docs/drivers/touch.md)与 [iPad 风格软键盘](docs/on-screen-keyboard.md) | 京东方（BOE）与华星（CSOT）面板自动匹配 Y 轴校准，120 Hz 触控（8.33 ms 采样）与毛玻璃软键盘 `TouchBoard` 在登录窗、锁屏与桌面全场景可用，支持随焦点自动弹收、横屏双拇指分体模式与外接屏扩展桌面防错位。 |
+| ✅ | [Pogo 键盘与触控板](docs/drivers/keyboard.md) | 磁吸打字、亮度快捷键、触控板 6 ms 平滑帧率、息屏唤醒与外接显示器合盖休眠内屏触控防误触均已验证。 |
+| 🟡 | [小米 Focus Pen](docs/drivers/stylus.md) | 已实现悬停、压感、倾斜、双侧键及 BOE/CSOT 坐标同步翻转，待手写笔真机复测。 |
 
 ### 影音、连接与电源
 
-| 状态 | 功能 | 实测结果与限制 |
+| 状态 | 功能 | 实测结果与说明 |
 | :---: | --- | --- |
-| ✅ | [4K60 硬件解码](docs/drivers/video.md) | H.264 和 HEVC Main10（含 Level 6.1 零拷贝直出）均达到 59.99 fps，迟到帧为零；`v1.1.0` 同步兼容澎湃 `os3.0.303` 与 `os4.0.5` 视频固件。 |
-| ✅ | AV1 与 VP9 解码 | AV1（8 位与 Main 10 位 4:2:0 P010 路径）及 VP9 原生硬件解码均已打通并在真机浏览器与多编码测试流中验证可用。 |
-| ✅ | 硬件编码 | VideoToolbox 已接入 H.264 和 HEVC（含 Main10）原生硬件编码，480p 与 1080p 编码及回放自检已通过。 |
+| ✅ | [4K60 硬件解码](docs/drivers/video.md) | H.264 与 HEVC Main10（含 Level 6.1 零拷贝直出）达 59.99 fps 且零迟到帧；同时兼容澎湃 `OS3.0.303` 与 `OS4.0.5` 视频固件。 |
+| ✅ | AV1 与 VP9 硬件解码 | AV1（8 位与 Main 10 位 4:2:0 P010）及 VP9 原生硬件解码已打通并在浏览器与多编码测试流中验证通过。 |
+| ✅ | H.264 / HEVC 硬件编码 | VideoToolbox 已接入 H.264 与 HEVC（含 Main10）原生硬件编码，480p 与 1080p 编码及回放自检通过。 |
 | ✅ | [四扬声器与内置麦克风](docs/drivers/audio.md) | 400 kHz 硬件 I²C 四扬声器功放、音量键、内置麦克风录音及连续 10 次冷启动外采收音测试全部通过。 |
-| ✅ | [摄像头](docs/drivers/camera.md) | 相机系统扩展开箱自动预置激活，Photo Booth 实时预览即开即用，FaceTime 和放大器正常识别前后摄，`v1.1.0` 已优化室内顶灯场景前置曝光与白平衡。 |
-| ✅ | [Wi-Fi](docs/drivers/wifi.md) | 联网、自动重连与关联后后台扫描省电已验证（WCN7860 硬件）。 |
-| ✅ | [隔空投送（AirDrop）](docs/drivers/wifi-awdl.md) | BLE 发现与原生 `awdl0` AWDL 接口默认启用并在线运行，`v1.1.0` 优化空闲监听驻留 2.4 GHz 避免打断 5 GHz Wi-Fi。 |
-| ✅ | [蓝牙](docs/drivers/bluetooth.md) | 蓝牙键鼠与外设配对已验证，`v1.1.0` 新增等待控制器应答期间 UART 中断休眠。 |
-| ✅ | [USB-C 主机](docs/drivers/usb-host.md)与 [DisplayPort](docs/drivers/displayport.md) | USB-C 扩展坞、键鼠/存储外设、DisplayPort Alt Mode（含 DSC 1.2a 高分高刷协商）与扩展模式内屏触控防错位均已真机验证。 |
-| 🟡 | [整机睡眠与唤醒](docs/power.md) | 息屏低刷唤醒、合盖休眠触控及 Wi-Fi/蓝牙协同已稳定工作；更深度的 PSCI CPU 电源折叠（对标 Android 待机功耗）持续优化中。 |
-| ✅ | 电池与 5 V 充电 | 已在写盘安装的 macOS 与维护环境中验证精准电量、带符号充放电功率显示与关机退快充保护。 |
-| ✅ | [USB-PD](docs/drivers/charging.md) 与[传感器](package/PianoSensors/README.md) | 直连充电器与扩展坞 9 V PD 快充、80% 电池保护 9 V VSYS 直供旁路及 6 项 Mac HID 温度/电流/电压传感器均已真机实测通过。 |
-| ❌ | 指纹与 FairPlay | 不支持指纹解锁与受 FairPlay DRM 保护的流媒体播放。 |
+| ✅ | [前后摄像头](docs/drivers/camera.md) | 相机系统扩展开箱自动信任激活，Photo Booth 实时预览即开即用，FaceTime 与放大器正常识别前后摄，并已针对室内顶灯场景优化前置曝光与白平衡。 |
+| ✅ | [Wi-Fi](docs/drivers/wifi.md) 与 [隔空投送（AirDrop）](docs/drivers/wifi-awdl.md) | WCN7860 联网、自动重连与关联后后台扫描省电已验证；BLE 发现与原生 `awdl0` 默认在线，空闲监听驻留 2.4 GHz 避免打断 5 GHz Wi-Fi。 |
+| ✅ | [蓝牙](docs/drivers/bluetooth.md) | 蓝牙键鼠与外设配对稳定工作，支持等待控制器应答期间 UART 中断休眠省电。 |
+| ✅ | [USB-C 主机](docs/drivers/usb-host.md)与 [DisplayPort](docs/drivers/displayport.md) | USB-C 扩展坞、键鼠/存储外设、DisplayPort Alt Mode（含 DSC 1.2a 4K 高刷 / 5K 协商）与多屏扩展模式内屏触控绑定均已真机验证。 |
+| 🟡 | [整机睡眠与唤醒](docs/power.md) | 息屏低刷唤醒、合盖休眠与 Wi-Fi/蓝牙协同稳定工作；更深度的 PSCI CPU 电源折叠（对标 Android 待机功耗）持续优化中。 |
+| ✅ | [USB-PD 快充](docs/drivers/charging.md)、电量与[传感器](package/PianoSensors/README.md) | 精准电量与带符号充放电功率显示、直连/扩展坞 9 V PD 快充、80% 电池保护 9 V VSYS 旁路直供、重启/关机前退回 5 V 保护及 6 项 Mac HID 温控/电流/电压传感器均已实测通过。 |
+| ❌ | 指纹识别与 FairPlay DRM | 不支持指纹解锁与受 FairPlay DRM 保护的流媒体播放。 |
 
-### 本地推理
+### 本地 AI 与异构推理
 
-| 状态 | 功能 | 实测结果与限制 |
+| 状态 | 功能 | 实测结果与说明 |
 | :---: | --- | --- |
-| ✅ | [Hexagon V79 NPU · FastRPC](docs/drivers/ane.md#8-tests) | 系统内置 NPU 桥接与 `libcdsprpc` 运行时；`PianoFastrpc` 原生只读挂载本机 `ext4`/`EROFS` DSP 分区，开箱支持实况文本（Live Text）、照片主体抠图与显著性检测（DSP 自检 4/4 通过，0.12 秒；未覆盖 Core ML 算子自动回退 CPU），并为 [DirectInfer](https://github.com/lenzhang/DirectInfer) / `llama.cpp` 提供标准 FastRPC 接口。 |
-| 🟡 | MLX 大语言模型 · Adreno GPU | 主机分析一个 4 位预填充内核（`df4bef3b8`）时，每块的线程间交换从 160 次降至 0 次，静态周期数从 1,397 降至 763。Qwen3 0.6B 4 位量化的 **75 tokens/s** 是解码目标，平板端预填充与生成速度待实测。 |
+| ✅ | [Hexagon V79 NPU · FastRPC](docs/drivers/ane.md#8-tests) | 系统内置 Core ML / NPU 桥接与 `libcdsprpc` 运行时；`PianoFastrpc` 原生只读挂载本机 `ext4`/`EROFS` DSP 分区，开箱支持苹果实况文本（Live Text）、照片主体抠图与显著性检测（DSP 自检 4/4 通过，0.12 秒），unsigned PD 零拷贝 HVX 实测读带宽达 41 GB/s。 |
+| ✅ | 端侧大模型 · Adreno 830 GPU | 单连接 **`40 GiB` GPU 地址窗口**（24 GB 机型默认共享内存预算 `19,456 MiB`，支持 `machdep.piano_gpu_memory_limit_mib` 动态调节）、按连接**计算保持租约**（`NativeAdrenoMethodComputeHold`，空闲突发唤醒吞吐从 `2.8–9.5` 提升至 **`33.7–34.6 GB/s`**）与 `simdgroup_matrix` 8×8 硬件指令；24 GB 真机已实测 14.5 GiB `Qwen4-35B-A3B` `-ngl 99` 全量 GPU 卸载生成零拒绝通过，配合 [DirectInfer](https://github.com/lenzhang/DirectInfer) 支持 CPU + GPU + NPU 混合推理。 |
 
-**应用限制。** 12 月 20 日测试时，Blender 视口仍是黑屏，地图快速缩放会漂移。
-12 月 25 日天气应用的厚云场景只有 22–27 fps。持续负载下的发热仍值得注意。
-[早期已知问题](docs/known-issues.md) · [历次测试记录](docs/STATUS.zh-CN.md)
+**当前图形与散热边界：** 驱动为规避硬件不兼容路径，仍关闭显式 `imageblock` / 通用 tile shader 与渲染阶段光线追踪（计算阶段光线追踪可用）；长时间满载运行大型 3D 场景或本地大模型时请注意机身散热。[早期已知问题](docs/known-issues.md)
 
 ## 截图与动图
 
-设备二、`w49-r5u6`、2026-12-06 截取（另注明的除外）。动图采集帧率约 10-12 fps，比屏幕实际刷新慢。来源与隐私处理见 [docs/media/SOURCES.md](docs/media/SOURCES.md)。
+设备二、`w49-r5u6`、2026-12-06 截取（另注明的除外）。动图采集帧率约 10–12 fps，比屏幕实际 120 Hz 刷新慢。来源与隐私处理见 [docs/media/SOURCES.md](docs/media/SOURCES.md)。
 
 <table>
   <tr>
@@ -192,11 +173,9 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
 
 ## 从源码构建
 
-启动链为 ABL → BootShim → UEFI → UniXNU 启动菜单 → DarwinBoot → XNU 与原生驱动。
-可先读[系统架构](docs/architecture.md)、[仓库地图](docs/PROJECT-MAP.md)和[驱动索引](docs/drivers/README.md)。
+启动链为 ABL → BootShim → UEFI → UniXNU 启动菜单 → DarwinBoot → XNU 与原生驱动。可先读[系统架构](docs/architecture.md)、[仓库地图](docs/PROJECT-MAP.md)和[驱动索引](docs/drivers/README.md)。
 
-1. 按 [Mac 构建要求](docs/BUILD.md#主机)准备 Apple 芯片 Mac、完整版 Xcode、Python 3.11 或更高版本、约 90 GiB 构建空间和独立的备份空间。
-   检出发布记录指定的提交，将 `UNIXNU_RESEARCH` 指向依赖存放目录。在仓库根目录检查主机，预览并获取锁定版本的依赖。
+1. 按 [Mac 构建要求](docs/BUILD.md#主机)准备 Apple 芯片 Mac、完整版 Xcode、Python 3.11+、约 90 GiB 构建空间和独立的备份空间。检出对应标签提交并将 `UNIXNU_RESEARCH` 指向依赖存放目录，在仓库根目录检查主机并拉取锁定依赖：
 
    ```sh
    bash tooling/repro/check-host.sh
@@ -204,57 +183,46 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
    python3 scripts/fetch-pins.py
    ```
 
-2. 按[内核与驱动构建说明](docs/building.md)准备自己的 KDK、头文件、`ld-classic` 和 IPSW 输入。
-   Mac 试启动还需要私有信任包、Data 种子和设备资料。可用 `bash tooling/repro/fetch-and-build.sh --dry-run` 预览步骤。
-   [Linux 构建流程](docs/linux-build.md)可编译内核和驱动，修正后的内核集合仍待平板启动验证。
-3. 构建 `installer.img` 时，内核与 kext 须来自同一次构建，另需 UEFI 组装清单、已签名的用户空间程序和 Metal 驱动包。
-   详见[维护包构建与检查](docs/maintenance-release.md)或 [CI 工作流](.github/workflows/build.yml)。
-   安装器打包阶段需要 Docker、网络和约 14 GB 内存。[单独构建可选增强包](docs/directmetal-directinfer.md)
+2. 按[内核与驱动构建说明](docs/building.md)准备自己的 KDK、头文件、`ld-classic` 和 IPSW 输入（可用 `bash tooling/repro/fetch-and-build.sh --dry-run` 预览构建阶段；[Linux 构建流程](docs/linux-build.md)同样支持编译内核和驱动）。
+3. 构建 `installer.img` 与离线整包时，内核与 kext 须来自同一次构建，并配合 UEFI 组装清单、已签名的用户空间程序及 `DirectMetal` 驱动包，详见[维护包构建与检查](docs/maintenance-release.md)、[CI 工作流](.github/workflows/build.yml)及[增强包集成说明](docs/directmetal-directinfer.md)。
 
 ## 常见问题
 
 <details>
-<summary>哪些机型做过真机测试？</summary>
+<summary>支持哪些小米平板配置与澎湃系统版本？</summary>
 
-两台 SM8750 参考机分别为 16 GB / 512 GB（京东方 BOE 面板）和 24 GB / 1 TB（华星 CSOT 面板）。`v1.1.0` 已支持澎湃 HyperOS `OS3.0.303.0` 与 `OS4.0.5`、A/B OTA 双槽固件提取、256 GB / 512 GB / 1 TB 原厂 64 项 GPT 分区表以及五层 `boot_a` 自动恢复。SM8950 机型不受支持。
-
-</details>
-
-<details>
-<summary>为什么 installer.img 比 macOS 小得多？</summary>
-
-镜像用于启动 Maintenance Linux。平板从 Apple 获取系统组件，结合项目预编译包和本机固件完成组装。
-请妥善保管组装后的镜像、校准文件和本机身份。DirectInfer 也不附带模型权重或设备专用的 DSP 运行库。
+支持全系骁龙 8 至尊版（SM8750）小米平板 8 Pro（`piano`），两台长期实测参考机分别为 16 GB / 512 GB（京东方 BOE 面板）和 24 GB / 1 TB（华星 CSOT 面板）。已完整兼容澎湃 HyperOS `OS3.0.303.0` 与 `OS4.0.5`（含小版本 OTA）、A/B 双槽固件自动提取、256 GB / 512 GB / 1 TB 原厂 64 项 GPT 分区表以及五层 `boot_a` 自动恢复。SM8950 机型不受支持。
 
 </details>
 
 <details>
-<summary>怎样回到 HyperOS？安装中断怎么办？</summary>
+<summary>为什么发布包只有约 153 MB，比完整 macOS 小得多？</summary>
 
-如果布局中含 Android，开机在菜单里选择 HyperOS 即可。「恢复 Android」会清除用户数据。
-写入中断后，请保留原始备份，在改动启动槽或分区前先看[恢复步骤](docs/INSTALL.md#恢复)。[更多安装问答](docs/FAQ.md)
+公开 `.zip` 整包与 `installer.img` 仅包含开源的 Maintenance Linux 安装环境、项目自研驱动与用户态预编译包，不含任何受版权保护的 Apple 系统软件或厂商私有固件。安装时平板会直接从 Apple 官方 CDN 获取 macOS 系统组件，并从本机自带的 Android 分区只读提取所需固件，在本地完成安全组装。
+
+</details>
+
+<details>
+<summary>怎样切回澎湃 HyperOS？安装意外中断怎么办？</summary>
+
+如果安装时选择了保留 Android 的双系统/多系统布局，开机在 3 秒启动菜单中用音量键选择 **HyperOS**、按电源键即可原生启动安卓；若在维护环境执行「恢复 Android」则会移除 macOS 并清空用户数据。若写盘中途意外断电，请保留原始备份并在改动槽位或分区前先查阅[恢复步骤](docs/INSTALL.md#恢复)与[更多安装问答](docs/FAQ.md)。
 
 </details>
 
 ## 致谢
 
-特别感谢 **UniXNU** 提供启动框架，感谢 **yzddmr6** / **onepluspad-2pro-macos** 分享驱动和安装器工作，
-感谢 **sqlsec** / **Snapdragon-Hackintosh** 对骁龙平台运行 macOS 的探索，
-感谢 **xiaomipad-8pro-mainline** 为本机型的 Linux 移植打下基础，感谢 **Mesa Freedreno / Turnip** 对 Adreno 图形栈的贡献。
+特别感谢 **UniXNU** 提供启动框架，感谢 **yzddmr6** / **onepluspad-2pro-macos** 分享驱动和安装器工作，感谢 **sqlsec** / **Snapdragon-Hackintosh** 对骁龙平台运行 macOS 的探索，感谢 **xiaomipad-8pro-mainline** 为本机型的 Linux 移植打下基础，感谢 **Mesa Freedreno / Turnip** 对 Adreno 图形栈的贡献。
 
-感谢 Mu-Silicium、piano-uefi、DarwinBoot、macOS-DroidVM、metal2vulkan、AdrenoMetal，
-感谢最初编写依赖获取脚本的 SorasakiHinaHusband，以及参与开发、测试和文档工作的**所有上游与社区贡献者**。
+感谢 Mu-Silicium、piano-uefi、DarwinBoot、macOS-DroidVM、metal2vulkan、AdrenoMetal，感谢最初编写依赖获取脚本的 SorasakiHinaHusband，以及参与开发、测试和文档工作的**所有上游与社区贡献者**。
 
 [参与贡献](CONTRIBUTING.md) · [报告安全问题](SECURITY.md) · [更新记录](CHANGELOG.md)<br>
-提交问题前，请删除设备标识、网络信息、校准数据和密钥。
+提交问题前，请删除设备序列号、网络地址、校准数据和密钥等个人隐私信息。
 
 ## 免责声明与许可
 
-本项目为实验软件，不提供担保，使用风险自负。项目独立开发，与 Apple、Qualcomm、小米均无关联，也未获其认可。
-各商标归相应权利人所有。使用 macOS 须遵守 Apple 的软件许可协议。请勿再分发含 Apple 软件、厂商固件或单机数据的组装镜像。
+本项目为实验软件，不提供担保，使用风险自负。项目独立开发，与 Apple、Qualcomm、小米均无关联，也未获其认可。各商标归相应权利人所有。使用 macOS 须遵守 Apple 的软件许可协议。请勿再分发含 Apple 软件、厂商固件或单机数据的组装镜像。
 
-版权所有 © 2026 Leo Zhang。项目默认采用 [GPL-2.0-or-later](LICENSE)，面向 BSD 许可的 UniXNU/EDK2 代码树的补丁沿用
-[BSD-2-Clause-Patent](LICENSES/BSD-2-Clause-Patent.txt)。以文件 SPDX 标识、包内许可和上游声明为准。[第三方声明与许可例外](NOTICE.md)
+版权所有 © 2026 Leo Zhang。项目默认采用 [GPL-2.0-or-later](LICENSE)，面向 BSD 许可的 UniXNU/EDK2 代码树的补丁沿用 [BSD-2-Clause-Patent](LICENSES/BSD-2-Clause-Patent.txt)。以文件 SPDX 标识、包内许可和上游声明为准。[第三方声明与许可例外](NOTICE.md)
 
 ## 关注与支持 / Follow & Support
 
