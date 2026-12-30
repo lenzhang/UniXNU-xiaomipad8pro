@@ -538,6 +538,31 @@ class Transactions(Case):
                         app.run()
                         self.check(t, chosen or 'android-macos', '0.3.0' if mode == 'update' else '0.2.0')
 
+    def test_only_misc_refuses_a_dual_boot_not_partitions_that_fit_no_slot(self):
+        """Feedback 46f8f264 and issue #26: stock HyperOS 4 without a pending update, from slots.py's report to the installation."""
+        import test_slots
+        slots = tablet.slots
+        foreign = dict.fromkeys(test_slots.PARTITIONS, '1') | {'system': 'mine'}
+        for written, misc, found, refused in (
+                ('1', (slots.NONE, 0), 'android=a ', None),
+                (foreign, (slots.NONE, 0), 'android=unknown ', None),
+                (foreign, (slots.MERGING, 1), 'android=updating ', 'has not finished a system update on userdata'),
+                (foreign, (slots.SNAPSHOTTED, 1), 'android=updating ', 'has not finished a system update targeting slot A')):
+            with self.subTest(found=found, misc=misc):
+                t = self.tablet()
+                test_slots.write_images(t.root / 'dev/disk/by-partlabel', written=written, misc=misc, empty='b')
+                t.slots = slots.report(tablet_files.Shell(t))
+                self.assertIn(found, t.slots)
+                t.changes, t.log, before = 0, [], t.parts
+                app = self.app(t, 'install', 'android-macos')
+                if refused:
+                    with self.assertRaisesRegex(ValueError, refused):
+                        app.run()
+                    self.assertEqual((t.changes, t.log, t.parts, t.data('userdata').read_bytes()), (0, [], before, b'photos'))
+                else:
+                    app.run()
+                    self.check(t, 'android-macos')
+
     def test_interrupted_v100_install_with_updating_misc_recovers_when_slot_a_whole_and_explains_when_unmerged(self):
         import test_slots
 

@@ -2,18 +2,25 @@
 # Copyright (c) 2026 yzddmr6 and contributors
 # Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 33dc48b079b14cae0fbaed21758069d8c376000a, tools/installer/slots.py.
 # Changed: local.py, tooling/build/support/avbtool.py, optional chained vbmeta partitions (Piano has vbmeta_system without vbmeta_vendor),
-# and LP metadata v1 as well as v10.
+# LP metadata v1 as well as v10, partitions of one data block, and only Android's own record says that an update is pending.
 """Which slot holds the Android that starts. The active slot does not say: fastboot --set-active moves it alone.
 
 The systems of both slots share the space in super, so the one written last is whole and the other is not. A slot's vbmeta
 names the root of each partition's hash tree, and the top block of that tree gives the same root while the partition is whole.
 
+Whether an update is pending, with a part of the system on userdata, is what Android records in MISC and nothing else: libsnapshot
+(WriteSnapshotUpdateStatus) writes it there before its own state in /metadata/ota and clears it after, so that nobody wipes userdata
+in between. The hash trees only tell the slots apart. When they fit neither slot, that is "unknown", not an update.
+
 The installer environment runs this file. It only reads, and prints one line:
-SLOTS active=a|b android=a|b|updating|unknown vendor_boot_a=BYTES:SALT:SHA256|- vab=none|STATUS:src_SLOT whole=a:1|0|-,b:1|0|-
-where vendor_boot_a is what vbmeta_a wants of vendor_boot_a (checked by goes_with()), and trailing key=value tokens expose
-the Virtual-A/B misc merge state and per-slot super hashtree completeness."""
+SLOTS active=a|b android=a|b|updating|unknown vendor_boot_a=BYTES:SALT:SHA256|- vab=none|norecord|unreadable|STATUS:src_SLOT
+      whole=a:1|0|-,b:1|0|- misfit=a:NAMES,b:NAMES
+where vendor_boot_a is what vbmeta_a wants of vendor_boot_a (checked by goes_with()), vab is the record in MISC, whole says per slot
+whether super holds it, and misfit why not: the partitions that do not fit, joined by "+" and with ".absent" after one that has no
+blocks in super, or EMPTY (none has), OFF (verification is off), NOTREES (vbmeta describes none) or UNREADABLE."""
 import hashlib
 from pathlib import Path
+import re
 import runpy
 import struct
 
@@ -41,7 +48,12 @@ def vab_info(misc):
 
 
 def vab_tag(misc):
-    """Compact Virtual-A/B diagnostic token for SLOTS: 'none' or '<status>:src_<a|b|N>'."""
+    """Compact Virtual-A/B diagnostic token for SLOTS: 'none' or '<status>:src_<a|b|N>'; 'unreadable' and 'norecord' where MISC
+    could not be read or does not hold the record, which Android makes at every start."""
+    if len(misc) < (32 << 10) + 7:
+        return 'unreadable'
+    if struct.unpack_from('<BI', misc, 32 << 10) != (2, 0x56740AB0):
+        return 'norecord'
     status, source = vab_info(misc)
     if not status:
         return 'none'
@@ -120,13 +132,19 @@ def block(super_, runs, at):
     return b''
 
 
-def whole(path, slot):
-    """Whether super holds every partition of SLOT as its vbmeta describes it; None when that does not describe any, or has
-    verification off, as with a system of one's own."""
+def fits(super_, runs, tree):
+    """Whether the partition of RUNS has the root digest that its descriptor TREE names. That is the hash of the tree's top block or,
+    of a partition of one data block, which has no tree (HyperOS 4's mi_product), of that block."""
+    top = block(super_, runs, tree.tree_offset if tree.tree_size else 0)
+    return hashlib.new(tree.hash_algorithm, tree.salt + top).digest() == tree.root_digest
+
+
+def check(path, slot):
+    """(whole, misfit): whole() of SLOT, and what the SLOTS line says of a slot that is not."""
     try:
         flags, top_found = vbmeta(path(f'vbmeta_{slot}'))
         if flags:
-            return None
+            return None, 'OFF'
         trees = [d for d in top_found if isinstance(d, AVB['AvbHashtreeDescriptor'])]
         chained = {d.partition_name for d in top_found
                    if isinstance(d, AVB['AvbChainPartitionDescriptor']) and d.partition_name.startswith('vbmeta_')}
@@ -136,17 +154,26 @@ def whole(path, slot):
                 continue
             c_flags, found = vbmeta(candidate)
             if c_flags:
-                return None
+                return None, 'OFF'
             trees += [d for d in found if isinstance(d, AVB['AvbHashtreeDescriptor'])]
         if not trees:
-            return None
+            return None, 'NOTREES'
         with path('super').open('rb') as super_:
             runs = extents(super_, slot)
-            tops = [block(super_, runs.get(f'{d.partition_name}_{slot}', ()), d.tree_offset) for d in trees]
-        return all(hashlib.new(d.hash_algorithm, d.salt + top).digest() == d.root_digest
-                   for d, top in zip(trees, tops))
+            held = {d.partition_name: runs.get(f'{d.partition_name}_{slot}') for d in trees}
+            misfit = [d.partition_name for d in trees if not fits(super_, held[d.partition_name] or (), d)]
     except UNREADABLE:
-        return None
+        return None, 'UNREADABLE'
+    if not any(held.values()):
+        return False, 'EMPTY'
+    # The line is split at spaces, and its values at commas.
+    return not misfit, '+'.join(re.sub(r'[^\w-]', '_', name, flags=re.A) + ('' if held[name] else '.absent') for name in misfit) or '-'
+
+
+def whole(path, slot):
+    """Whether super holds every partition of SLOT as its vbmeta describes it; None when that does not describe any, or has
+    verification off, as with a system of one's own."""
+    return check(path, slot)[0]
 
 
 def _read_head(path, count):
@@ -166,22 +193,24 @@ def whole_tag(slots_map):
 
 
 def inspect(path, active):
-    """Return (android_state, vab_token, whole_token) from MISC, VBMETA and SUPER."""
+    """(android, tokens) from MISC, VBMETA and SUPER: which slot Android is in, and the vab, whole and misfit tokens of SLOTS."""
     misc = _read_head(path('misc'), (32 << 10) + 64)
-    vab = vab_tag(misc)
-    slots = {slot: whole(path, slot) for slot in 'ab'}
-    w_tag = whole_tag(slots)
+    checks = {slot: check(path, slot) for slot in 'ab'}
+    slots = {slot: found for slot, (found, _) in checks.items()}
+    tokens = f'vab={vab_tag(misc)} whole={whole_tag(slots)} misfit=' + ','.join(f'{slot}:{why}' for slot, (_, why) in checks.items())
+    return _android(misc, active, path, slots), tokens
+
+
+def _android(misc, active, path, slots):
     if updating(misc, active):
-        return 'updating', vab, w_tag
+        return 'updating'
     if slots.get(active) is None:
-        return 'unknown', vab, w_tag
+        return 'unknown'
     # The same version installed again leaves both whole. So does an update of partitions that no vbmeta describes.
     if all(slots.values()):
         same = _read_head(path('vbmeta_a'), 128 << 10) == _read_head(path('vbmeta_b'), 128 << 10)
-        return (active if same else 'unknown'), vab, w_tag
-    found = next((slot for slot in 'ab' if slots[slot]), None)
-    state = found or ('updating' if None not in slots.values() else 'unknown')
-    return state, vab, w_tag
+        return active if same else 'unknown'
+    return next((slot for slot in 'ab' if slots[slot]), 'unknown')
 
 
 def android(path, active):
@@ -210,8 +239,8 @@ def report(shell):
     def path(name):
         return shell.path('/dev/disk/by-partlabel/' + name)
     active = LocalFastboot(shell, CFG['disk']).variable('current-slot')
-    state, vab, w_tag = inspect(path, active)
-    return f'SLOTS active={active} android={state} vendor_boot_a={wanted(path)} vab={vab} whole={w_tag}'
+    state, tokens = inspect(path, active)
+    return f'SLOTS active={active} android={state} vendor_boot_a={wanted(path)} {tokens}'
 
 
 if __name__ == '__main__':

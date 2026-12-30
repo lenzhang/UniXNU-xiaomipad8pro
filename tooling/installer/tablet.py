@@ -1106,7 +1106,8 @@ class TabletInstaller(Environment):
         if android and self.android == 'b':
             print('Android is in slot B: its entry in the boot menu does not start it', flush=True)
         elif android and self.android == 'unknown':
-            print('Which slot Android is in could not be confirmed; slot A is assumed', flush=True)
+            print('Which slot Android is in could not be confirmed; slot A is assumed. If Android does not start afterwards, '
+                  'flash its full package', flush=True)
         elif not android and self.android == 'updating' and self.holds_android():
             print(UNFINISHED, flush=True)
 
