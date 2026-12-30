@@ -49,7 +49,19 @@ static int lockStorage, *gSleepLock = &lockStorage;
 static void IOLockLock(int *l) { CHECK(!*l); *l = 1; }
 static void IOLockUnlock(int *l) { CHECK(*l); *l = 0; }
 static void IOLockWakeup(int *l, void *, bool) { CHECK(*l); }
-static struct { void note(const char *, ...) {} } gHal;
+static unsigned coreReads;
+static uint32_t gRole = uint32_t(dwc3::ROLE_DEVICE) << 12;
+static struct { int *va = &lockStorage; } gDwc;
+struct CoreWords { uint32_t gctl, dctl, dsts, dcfg, events; };
+static struct {
+  void note(const char *, ...) {}
+  uint32_t rd(uint32_t off)
+  {
+    CHECK(lockStorage && glueClocked());   // the monitor's thread: the clocks cannot stop under the read
+    ++coreReads;
+    return off == dwc3::GCTL ? gRole : off;
+  }
+} gHal;
 static struct { uint32_t coldSteps = 1, smmu = 2, wedgeSim = 0; } gArgs;
 static UsbSleep gSleep;
 enum : uint32_t { kAskNone, kAskOff, kAskOn };
@@ -188,6 +200,19 @@ int main()
   CHECK(!ask(kAskOn) && did.back() != "takeover");               // and does not come back
   gccWords[pianohw::kGccUsb30Gdsc + pianohw::kGdscCfgOff] = pianohw::kGdscPowerUpComplete;
   CHECK(!ask(kAskOff) && ask(kAskOn));
+
+  // The monitor's `usb`: the core is read under the sleep's lock, and not at all once a sleep was claimed, its clocks still on or not.
+  reset();
+  CoreWords w{};
+  CHECK(coreWords(&w) && coreReads == 5 && !lockStorage && w.dctl == dwc3::DCTL && w.events == dwc3::GEVNTCOUNT);
+  gRole = uint32_t(dwc3::ROLE_HOST) << 12;
+  CHECK(coreWords(&w) && coreReads == 6);
+  gRole = uint32_t(dwc3::ROLE_DEVICE) << 12;
+  halts = false;
+  CHECK(!ask(kAskOff) && glueClocked() && !coreWords(&w) && coreReads == 6);
+  halts = true;
+  CHECK(ask(kAskOn) && coreWords(&w) && coreReads == 11);
+  CHECK(!ask(kAskOff) && !glueClocked() && !coreWords(&w) && coreReads == 11 && !lockStorage);
   std::printf("sleep_step_host: %d failure(s)\n", failures);
   return failures != 0;
 }

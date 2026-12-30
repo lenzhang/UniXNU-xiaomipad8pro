@@ -2314,20 +2314,24 @@ bool takeover(bool coldStart, bool prepared = false, bool restored = false)
 }
 
 void coreInterrupt();
+struct CoreWords { uint32_t gctl, dctl, dsts, dcfg, events; };
+bool coreWords(CoreWords *w);
 
 void usbStatus()
 {
   using namespace dwc3;
   const GadgetStats &s = gGadget.stats;
-  const uint32_t gctl = glueClocked() && gDwc.va ? gHal.rd(GCTL) : 0;   // first: the role rule
-  if (glueClocked() && gDwc.va && roleOf(gctl) == ROLE_DEVICE)
+  CoreWords w{};
+  const bool read = coreWords(&w);
+  const uint32_t gctl = w.gctl;
+  if (read && roleOf(gctl) == ROLE_DEVICE)
     cprintf("piano-usb=%u stage %d; core %08x DCTL %08x DSTS %08x (link %u) DCFG %08x GEVNTCOUNT %08x\n", gArgs.level, piano_dwc3_stage,
-            gSnpsId, gHal.rd(DCTL), gHal.rd(DSTS), dstsLinkState(gHal.rd(DSTS)), gHal.rd(DCFG), gHal.rd(GEVNTCOUNT));
-  else if (glueClocked() && gDwc.va)
+            gSnpsId, w.dctl, w.dsts, dstsLinkState(w.dsts), w.dcfg, w.events);
+  else if (read)
     cprintf("piano-usb=%u stage %d; core %08x GCTL %08x: the %s role, the device registers are not read\n", gArgs.level, piano_dwc3_stage,
             gSnpsId, gctl, cold::roleName(roleOf(gctl)));
   else
-    cprintf("piano-usb=%u stage %d; the glue is NOT clocked: the core is not read\n", gArgs.level, piano_dwc3_stage);
+    cprintf("piano-usb=%u stage %d; the glue is NOT clocked or a system sleep has it: the core is not read\n", gArgs.level, piano_dwc3_stage);
   const cold::RoleSwitch &rs = gColdLast.role;
   if (gColdRan)
     cprintf("role: the last cold start's c2 found role %u (%s), xHCI %d, soft switch %s, block reset %s; role rule: %u accesses refused "
@@ -2547,6 +2551,26 @@ bool sleepRestore()
     gHal.note("wake %u: piano-usb-wedge-sim=%u: the gadget is marked wedged in 5 s (the controller recovery's test hook)", n, gArgs.wedgeSim);
   }
   return ready;
+}
+
+// The core's words for another thread (the monitor's `usb`). sleepStep() leaves the awake state under gSleepLock before it stops a clock,
+// so the clocks seen on here stay on until the lock is given back. False: asleep or unclocked, nothing read.
+bool coreWords(CoreWords *w)
+{
+  using namespace dwc3;
+  IOLockLock(gSleepLock);
+  const bool usable = gDwc.va && gSleep.coreUsable() && glueClocked();
+  if (usable) {
+    w->gctl = gHal.rd(GCTL);   // first: the role rule
+    if (roleOf(w->gctl) == ROLE_DEVICE) {
+      w->dctl = gHal.rd(DCTL);
+      w->dsts = gHal.rd(DSTS);
+      w->dcfg = gHal.rd(DCFG);
+      w->events = gHal.rd(GEVNTCOUNT);
+    }
+  }
+  IOLockUnlock(gSleepLock);
+  return usable;
 }
 
 // The USB thread's side of a system sleep, at the top of each pass: carries out an off or an on asked by setPowerState (UsbSleep.h)
