@@ -88,9 +88,9 @@ struct NativeAdrenoSurfaceFenceTable {
         const bool listed = complete && (pas || !count) && count <= NativeAdrenoSurfaceFenceMaxWrites;
         acquire();
         add(&stats.records, 1);
-        last_submitted[ring] = NativeAdrenoSurfaceFenceMax(last_submitted[ring], fence);
+        __atomic_store_n(&last_submitted[ring], NativeAdrenoSurfaceFenceMax(last_submitted[ring], fence), __ATOMIC_RELEASE);
         if (!listed) {
-            unmanifested[ring] = NativeAdrenoSurfaceFenceMax(unmanifested[ring], fence);
+            __atomic_store_n(&unmanifested[ring], NativeAdrenoSurfaceFenceMax(unmanifested[ring], fence), __ATOMIC_RELEASE);
             add(&stats.unmanifested_records, 1);
         } else {
             for (uint32_t i = 0; i < count; ++i) insertLocked(pas[i] & ~UINT64_C(4095), fence, ring);
@@ -106,7 +106,7 @@ struct NativeAdrenoSurfaceFenceTable {
         acquire();
         if (__atomic_load_n(&epoch, __ATOMIC_RELAXED) != newEpoch) {
             const uint64_t high = NativeAdrenoSurfaceFenceMax(last_submitted[ring], lastIssued);
-            unmanifested[ring] = NativeAdrenoSurfaceFenceMax(unmanifested[ring], high);
+            __atomic_store_n(&unmanifested[ring], NativeAdrenoSurfaceFenceMax(unmanifested[ring], high), __ATOMIC_RELEASE);
             add(&stats.recoveries, 1);
             __atomic_store_n(&epoch, newEpoch, __ATOMIC_RELEASE);
         }

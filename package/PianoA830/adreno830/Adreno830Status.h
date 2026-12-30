@@ -265,7 +265,7 @@ extern volatile uint64_t adreno830_gap_event_wakes,adreno830_gap_slice_wakes,adr
 extern volatile uint32_t adreno830_gap_jobs_peak;
 /* fix-waitfence-timer-1215: the WaitFence round trip split from the GPU execution, counted by the publish shell's waitFence
  * (NativeAdrenoPublish.cpp) with nowUs(); native_adreno_wait_split's slots are NativeAdrenoMeter.h's, and
- * native_adreno_fence_notice_us is the stamp of the latest completion (A830Fence::signal before its wakeup, and the retire path). Since boot and never reset, like the gap family. */
+ * native_adreno_fence_notice_us is the stamp of the latest completion (A830Fence interrupt, watchdog or poll). Since boot and never reset, like the gap family. */
 extern volatile uint64_t native_adreno_wait_split[6],native_adreno_fence_notice_us;
 /* The overlay hooks of PD/drivers/BootProgress; this repository links weak empty defaults. */
 void boot_progress_gpu_rows(const char (*rows)[Adreno830StatusRowBytes],unsigned count);

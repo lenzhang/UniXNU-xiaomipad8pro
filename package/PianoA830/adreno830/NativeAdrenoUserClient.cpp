@@ -1207,7 +1207,7 @@ __attribute__((noinline)) IOReturn NativeAdrenoUserClient::submitResumed(const N
     if(transient_bytes>pinned_bytes)return SUBMIT_REFUSE_CHARGE(kIOReturnBadArgument,transient_bytes,pinned_bytes);
     uint32_t fence=0,retry=0;
     used_=true;
-    const NativeAdrenoSurfaceWrites writes{native_adreno_surface_fence_table,surface_pas_,surface_count_,
+    const NativeAdrenoSurfaceWrites writes{__atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE),surface_pas_,surface_count_,
         surface_manifest_ && surface_complete_};
 #ifdef ADRENO830_MACOS
     NativeAdrenoSubmitRefusal refused{};refused.index=UINT32_MAX;

@@ -1674,7 +1674,8 @@ int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   /* The frames: line in its own function (the kext's 384-byte cap on a frame). */
   if(const int be=sysctlGpuFramesLine(req,line,sizeof line))return be;
   static const NativeAdrenoSurfaceFenceStats none{};   // before the publish made the table
-  const NativeAdrenoSurfaceFenceStats &sf=native_adreno_surface_fence_table?native_adreno_surface_fence_table->stats:none;
+  const auto *table=__atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE);
+  const NativeAdrenoSurfaceFenceStats &sf=table?table->stats:none;
   PianoTemporary<char[256]> surfStorage;   // off the stack: the kext build caps frames at 384 bytes
   if(!surfStorage)return ENOMEM;
   auto &surf=surfStorage.get();

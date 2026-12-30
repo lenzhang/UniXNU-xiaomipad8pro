@@ -375,7 +375,9 @@ counts submits, up to 128 pages each: their quotient is no rate, `queries` again
 In the `waitsplit:` line `notice_sum_us` and `notice_max_us` are the time from a completion to the return of the `WaitFence` that slept for
 it. Until 2026-12-30 the only stamp was the retire pass's, a thread call after the wakeup: a caller that returned before it was measured from
 the previous completion, and a wait that timed out counted too, so older readings hold GPU run time. The interrupt now stamps before it
-wakes anybody, and only a fence that passed counts.
+wakes anybody, and only a fence that passed counts. The retire worker leaves that stamp alone. A watchdog wake or a
+successful poll supplies the notice when the interrupt is missing. This is an estimate because a later completion before
+the waiter returns can shorten the reported interval.
 
 A fence passes when a recovery gives its job up, too. The query then answers `NativeAdrenoAbiFenceDiscarded`, for the page's writer or for a
 later job without a complete manifest (after a recovery that is the last one issued). The display asks again after its wait and before a

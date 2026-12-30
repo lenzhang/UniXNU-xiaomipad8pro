@@ -3097,7 +3097,8 @@ extern "C" void native_adreno_recovery_end(bool recovered,uint8_t cause,const A8
     });
 #ifdef ADRENO830_MACOS
     const uint64_t displaySequence=g.submit->line().issuedSequence();
-    if(native_adreno_surface_fence_table)native_adreno_surface_fence_table->recordRecovery(g.displayEpoch.read(),displaySequence);
+    if(auto *table=__atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE))
+        table->recordRecovery(g.displayEpoch.read(),displaySequence);
 #endif
     if(A830Fence *fence=A830Fence::instance())fence->noteFenceReset(g.submit->line().lastSubmitted());
     g.submit->resume();                                /* the jobs that wait go on the rings again */
@@ -3118,12 +3119,7 @@ extern "C" void native_adreno_recovery_end(bool recovered,uint8_t cause,const A8
 }
 extern "C" void native_adreno_retire_completed(void)
 {
-    /* fix-waitfence-timer-1215: the notice of the latest completion for the WaitFence split (native_adreno_fence_notice_us,
-     * [4]/[5]'s start), for completions no interrupt announced (the DCVS tick while the interrupt is off). With the interrupt
-     * A830Fence::signal has stamped before it woke anybody: this pass is a thread call after that wakeup, and while its stamp was
-     * the only one, a waiter that returned first read the completion before its own and counted the GPU's run time as wake latency
-     * (2026-12-30: 7.24 s). */
-    __atomic_store_n(&native_adreno_fence_notice_us,nowUs(),__ATOMIC_RELAXED);
+    /* This thread call can run between the IRQ wake and the waiter's return. Keep the notice from A830Fence. */
     if(g.published && g.submit) {
         (void)g.submit->retireCompleted();
         AGXDeviceUserClient::reclaimRetired();
@@ -3474,8 +3470,11 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     if(!replayStore)replayStore=static_cast<uint32_t *>(IOMallocData(NativeAdrenoSubmitReplayStoreWords*sizeof(uint32_t)));
     if(replayStore && submit->attachReplayStore(replayStore,NativeAdrenoSubmitReplayStoreWords)!=kIOReturnSuccess)replayStore=nullptr;
     /* The display's per-surface fences, from the heap for the same reason. Without it the display waits for the ring's newest fence. */
-    if(!native_adreno_surface_fence_table)
-        native_adreno_surface_fence_table=static_cast<NativeAdrenoSurfaceFenceTable *>(IOMallocZero(sizeof(NativeAdrenoSurfaceFenceTable)));
+    if(!__atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_RELAXED)) {
+        auto *table=static_cast<NativeAdrenoSurfaceFenceTable *>(IOMallocZero(sizeof(NativeAdrenoSurfaceFenceTable)));
+        /* piano_gpu_busy is registered before S9, so its reader cannot rely on g.published. */
+        __atomic_store_n(&native_adreno_surface_fence_table,table,__ATOMIC_RELEASE);
+    }
     /* The VM's idle check asks which fences passed; the job references of holdJob keep a used buffer mapped. */
     vm->setFenceSource(&submit->line());
     vm->setPower({vmAccessBegin,vmAccessEnd,vmAsleep,vmDiscard});
@@ -3660,7 +3659,7 @@ extern "C" IOReturn native_adreno_surface_fences(uint64_t firstPa,NativeAdrenoSu
     if(!reply)return kIOReturnBadArgument;
     *reply={};
     if(!native_adreno_fence_sequence(&reply->global,&reply->retired))return kIOReturnNotReady;
-    NativeAdrenoSurfaceFenceQuery(native_adreno_surface_fence_table,firstPa,reply->global,reply);
+    NativeAdrenoSurfaceFenceQuery(__atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE),firstPa,reply->global,reply);
     return reply->matched && (g.submit->discarded(reply->writer) || g.submit->discarded(reply->target))?NativeAdrenoAbiFenceDiscarded:
         kIOReturnSuccess;
 }

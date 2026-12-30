@@ -1219,8 +1219,11 @@ void eventSliceAndCounters()
         rig->publish(3u);   /* no interrupt: the 1 ms slice has to find it */
     });
     s={};
+    __atomic_store_n(&native_adreno_fence_notice_us,0,__ATOMIC_RELAXED);
     EXPECT(rig->fence.waitNs(3,1000000000ull,&s)==kIOReturnSuccess);
     complete1.join();
+    const uint64_t pollNotice=__atomic_load_n(&native_adreno_fence_notice_us,__ATOMIC_RELAXED);
+    EXPECT(pollNotice && pollNotice<=a830AbsToNs(s.returned)/1000);
     /* The 1 ms poll slice (A830_FENCE_POLL_SLICE_US, asserted in pollingWithoutInterrupt) found it: the wait ended by its
      * slices, never by a wakeup. The count is a lower bound: a loaded host may oversleep the slices between the publish
      * and the look that finds it. */

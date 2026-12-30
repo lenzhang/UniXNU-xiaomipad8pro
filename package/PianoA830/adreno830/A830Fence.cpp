@@ -183,8 +183,10 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
     IOReturn result;
     for(;;) {
         if(retry()) {result=lost()?kA830NotResponding:kIOReturnTimeout;break;}
-        if(polling())signalled();   /* no interrupt does */
+        const bool polled=polling();
+        if(polled)signalled();   /* no interrupt does */
         if(passed(seq)) {
+            if(polled)__atomic_store_n(&native_adreno_fence_notice_us,a830AbsToNs(a830Now())/1000,__ATOMIC_RELAXED);
             result=kIOReturnSuccess;
             if(after_slice) {s.late=true;adreno830_status_add64(&adreno830_status.late_wakeups,1);}
             break;
@@ -418,6 +420,7 @@ void A830Fence::watchdogTick()
     if(!rearm)__atomic_store_n(&watchdog_armed_,false,__ATOMIC_RELEASE);
     if(rearm)a830CallEnterDelayed(watchdog_call_,a830DeadlineAfterNs(uint64_t(config_.watchdog_period_ms)*1000000));
     __atomic_store_n(&wd_lock_,0u,__ATOMIC_RELEASE);
+    if(missed)__atomic_store_n(&native_adreno_fence_notice_us,a830AbsToNs(a830Now())/1000,__ATOMIC_RELAXED);
     if(missed || polling())signalled();   /* that interrupt was the rings', too */
     if(missed) {
         wakeAll();
