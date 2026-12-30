@@ -88,6 +88,30 @@ def guard_uses_debug_only(patch):
     return GUARD_ARM_DEBUG in patch and 'Print (L"piano-guard' not in patch
 
 
+# These two sites set the restart reason to bootloader themselves: fastboot is where they mean to go.
+FASTBOOT_SITES = {'PF_GUARD_FASTBOOT', 'PF_TOOLS_FASTBOOT'}
+RESTART = re.compile(r'(?:PianoFwHaltSite \((PF_\w+)\);|PianoGhWdt(Disarm) ?\(\);|(ResetSystem) ?\(Efi|PianoGhWdt(Arm) ?\(\);)')
+
+
+def restarts_into_fastboot(patches, sources, sites):
+    """The restarts and power-offs of the menus that keep the guard's restart reason (bootloader), so that ABL stops in
+    fastboot (W-431, 2026-12-31: choosing HyperOS did). `patches` and `sources` are texts, `sites` halt_site.h."""
+    known = set(re.findall(r'\bPF_\w+', sites.split('enum piano_fw_site {', 1)[1].split('}', 1)[0]))
+    ordinary = known - FASTBOOT_SITES - {'PF_SELECTOR'}   # the selector runs before the guard is armed
+    good, bad = set(), []
+    for text in patches:
+        after = '\n'.join(line[1:] for line in text.splitlines() if line[:1] in ' +' and line[:3] != '+++')
+        for m in re.finditer(r'PianoFwHaltSite \((PF_\w+)\);(.*?)PianoFwHaltSite \(0\);', after, re.S):
+            if [n for g in RESTART.findall(m[2]) for n in g if n] == ['Disarm', 'ResetSystem', 'Arm']:
+                good.add(m[1])
+    bad += sorted(ordinary - good)
+    for name, text in sources.items():
+        words = [n for g in RESTART.findall(text) for n in g if n]
+        bad += [name for i, word in enumerate(words)
+                if word == 'ResetSystem' and words[max(i - 1, 0):i + 2] != ['Disarm', 'ResetSystem', 'Arm']]
+    return bad
+
+
 def carveout_guard(patches_dir):
     """The patches under patches_dir that turn the remote-processor carve-out row into SYS_MEM or a cacheable attribute."""
     offenders = []
@@ -216,6 +240,10 @@ def main():
     previous_debug = guard_piano_patch.find('DEBUG ((DEBUG_ERROR, "piano-guard: previous boot: stage 0x%02x site 0x%02x reason 0x%02x guard 0x%02x')
     previous_clear = guard_piano_patch.find('PianoGhWdtClearStage')
     first_stage = guard_piano_patch.find('PianoGhWdtStage (0x01);')
+    into_fastboot = restarts_into_fastboot(
+        (guard_piano_patch, guard_unixnu_patch),
+        {p.name: p.read_text() for p in sorted((R / 'firmware/bootmenu/guard').glob('*.inc'))},
+        (R / 'firmware/selector/halt_site.h').read_text())
     downstream_patches = guard_unixnu_patch + guard_darwinboot_patch
     downstream_codes = ('10', '11', '12', '13', '21', '22', '23', '24', '25', '26', '27', '30')
     checks.extend([
@@ -230,12 +258,13 @@ def main():
          'one DEBUG-only log line per guard event; the test-only CpuDeadLoop stays behind a build define'),
         (poll_guard >= 0 and poll_ping > poll_guard,
          'the fastboot poll loop pings only when the poll actually runs'),
-        (guard_piano_patch.count('PianoGhWdtDisarm ();') == 3 and
-         guard_piano_patch.count('PianoGhWdtArm ();') == 4,
+        (len(re.findall(r'PianoGhWdtDisarm \(\);(?:(?!PianoGhWdt).)*?(?:StartImage|EfiBootManagerBoot) \(', guard_piano_patch, re.S)) == 3 and
+         guard_piano_patch.count('PianoGhWdtArm ();') == guard_piano_patch.count('PianoGhWdtDisarm ();') + 1,
          'pianoPkg disarms at every EFI-app handoff and re-arms when the image returns'),
-        (guard_unixnu_patch.count('PianoGhWdtDisarm ();') == 1 and
-         guard_unixnu_patch.count('PianoGhWdtArm ();') == 1 and
-         boot_disarm >= 0 and boot_disarm < boot_image,
+        (not into_fastboot,
+         'every restart and power-off of the menus disarms the guard first, so ABL does not stop in fastboot: %s'
+         % (', '.join(into_fastboot) or 'none left')),
+        (0 <= boot_disarm < boot_image,
          'the picker disarms before every non-XNU StartImage (Linux/Windows/EFI app/tool)'),
         (menu_ping >= 0 and menu_ping < guard_unixnu_patch.find('Status = gBS->WaitForEvent'),
          'the menu tick loop pings at its tick, not from a timer callback of the guard'),

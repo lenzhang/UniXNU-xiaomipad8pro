@@ -10,6 +10,7 @@ Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions 
 Fix release, recommended for every user (details: [docs/release-notes/v1.3.3.en.md](docs/release-notes/v1.3.3.en.md)):
 
 - **macOS stays reachable with HyperOS as the default (`W-425`)**: the start menu shows for 3 seconds with HyperOS preselected; the first start after an installation or update is always macOS. **Verified on a tablet** (16 GB, 12-31).
+- **HyperOS, Restart and Shut Down in the start menu no longer end in Fastboot (`W-431`)**. **Verified on a tablet** (16 GB, 12-31).
 - **The installer no longer stops a healthy tablet (`W-421`)**, and checks the kernel's partitions before it writes. **Host only** (data of 13 official HyperOS versions); the update path is **verified on a tablet** (16 GB, 12-31).
 - **Text in WPS Office's web pages (`W-422`)**: whole-number vertex data is converted as the shader declares it. **Verified on a tablet** (16 GB, 12-31).
 - **Feedback is collected at background priority and no longer counts its own load (`W-423`)**.

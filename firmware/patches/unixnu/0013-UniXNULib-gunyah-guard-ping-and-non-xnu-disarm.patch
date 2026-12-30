@@ -1,5 +1,5 @@
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Boot.c b/package/UniXNUPkg/Library/UniXNULib/Boot.c
-index 64bb36d..0c405f4 100644
+index 64bb36d..b5f11a5 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
 @@ -7,6 +7,7 @@
@@ -10,7 +10,25 @@ index 64bb36d..0c405f4 100644
  #include "Internal.h"
 
  #include <Guid/Fdt.h>
-@@ -119,6 +121,7 @@ RunXnu (
+@@ -30,13 +31,17 @@ RunAction (
+     case UniXNUActionReset:
+       UniXNULog ("action: reset");
+       if (Piano) PianoFwHaltSite (PF_UNIXNU_RESTART);
++      if (Piano) PianoGhWdtDisarm (); // a restart, not a request for fastboot
+       gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++      if (Piano) PianoGhWdtArm ();
+       if (Piano) PianoFwHaltSite (0); // firmware refused the request
+       break;
+     case UniXNUActionShutdown:
+       UniXNULog ("action: shutdown");
+       if (Piano) PianoFwHaltSite (PF_UNIXNU_OFF);
++      if (Piano) PianoGhWdtDisarm ();
+       gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
++      if (Piano) PianoGhWdtArm ();
+       if (Piano) PianoFwHaltSite (0); // firmware refused the request
+       break;
+     case UniXNUActionExit:
+@@ -119,6 +124,7 @@ RunXnu (
    Request.Kexts          = Kexts;
    Request.KextCount      = KextCount;
    UniXNULog ("xnu: handing off %u staged kext(s) to loader", (UINT32)KextCount);
@@ -18,7 +36,7 @@ index 64bb36d..0c405f4 100644
    Status = Loader->Boot (Loader, &Request);
    UniXNUFreeKexts (Kexts, KextCount);
    return Status;
-@@ -165,6 +168,10 @@ UniXNUBootEntry (
+@@ -165,6 +171,10 @@ UniXNUBootEntry (
      Entry = GuardedEntry;
    }
 
@@ -29,7 +47,7 @@ index 64bb36d..0c405f4 100644
    Fdt          = NULL;
    FdtSize      = 0;
    Initrd       = NULL;
-@@ -268,7 +275,12 @@ UniXNUBootEntry (
+@@ -268,7 +278,12 @@ UniXNUBootEntry (
    UniXNULog ("boot: starting %s", Entry->Path);
    ExitData     = NULL;
    ExitDataSize = 0;
@@ -105,3 +123,49 @@ index 5791fca..88deafd 100644
      Status = gBS->WaitForEvent (EventCount, Events, &Signaled);
      if (EFI_ERROR (Status)) {
        break;
+diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
+index 71082e4..ede26b4 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
++++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.c
+@@ -10,6 +10,7 @@
+
+ #include <Uefi.h>
+ #include "piano_fw_halt.h"
++#include "piano_gh_wdt.h"
+ #include "Internal.h"
+ #include "PianoBootFlag.h"
+
+@@ -216,7 +217,11 @@ PianoBootFlagAction (
+   }
+   UniXNULog ("android: cell 0x7149 0x%02x -> 0x%02x, read back 0x%02x; restarting", Old, New, New);
+   PianoFwHaltSite (PF_FLAG);
++  // The selector reads the flag only when ABL starts it: with the guard's
++  // restart reason (bootloader) still set, ABL would stop in fastboot first.
++  PianoGhWdtDisarm ();
+   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++  PianoGhWdtArm ();
+   PianoFwHaltSite (0); // firmware refused the request
+   return EFI_SUCCESS;
+ }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c b/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
+index 57fb8bb..9ab47ed 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
++++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootGuard.c
+@@ -19,6 +19,7 @@
+
+ #include <Uefi.h>
+ #include "piano_fw_halt.h"
++#include "piano_gh_wdt.h"
+ #include "Internal.h"
+ #include "PianoBootGuardSdam.h"
+ #include "PianoPicker/piano_tools_logic.h"
+@@ -464,7 +465,9 @@ PianoBootGuardPrepare (
+         5
+         );
+       PianoFwHaltSite (PF_GUARD_OFF);
++      PianoGhWdtDisarm (); // the next power-on is a normal start
+       gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
++      PianoGhWdtArm ();
+       PianoFwHaltSite (0); // firmware refused the request
+       return EFI_ABORTED;
+   }

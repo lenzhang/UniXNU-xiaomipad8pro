@@ -58,7 +58,7 @@
  STATIC
  VOID
  DummyNotify (
-@@ -124,13 +133,44 @@
+@@ -124,12 +133,43 @@
  EFI_DEVICE_PATH_PROTOCOL**
  EFIAPI
  DeviceBootManagerAfterConsole ()
@@ -67,7 +67,7 @@
    EFI_EVENT  InitEvent;
 +  BOOLEAN    Guarded;
 +  UINT8      PrevStage, PrevSite, PrevReason, PrevGuard;
-
++
 +  // Recover the previous boot's retained evidence before this boot's arm or
 +  // first stage stamp. A foreign stage byte is logged but never cleared or
 +  // overwritten; 0xff marks an unreadable value.
@@ -96,13 +96,12 @@
 +  }
 +  DEBUG ((DEBUG_ERROR, "piano-guard: TEST HANG skipped: not armed, booting on\n"));
 +#endif
-+
+ 
    // Create SD Card Init Event
    Status = gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, DummyNotify, NULL, &gSdCardInitGuid, &InitEvent);
    if (EFI_ERROR (Status)) {
      DEBUG ((EFI_D_ERROR, "%a: Failed to Create SD Card Init Event! Status = %r\n", __FUNCTION__, Status));
      return NULL;
-   }
 --- a/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
 +++ b/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
 @@ -18,12 +18,13 @@
@@ -137,7 +136,23 @@
    DEBUG ((DEBUG_INFO, "fastboot: boot returned %r\n", Status));
    mBooting = FALSE;
    if (mPollEnabled) {
-@@ -853,12 +858,16 @@
+@@ -801,13 +806,15 @@
+       }
+ 
+       if (Next == FbNextBoot) {
+         BootDownloaded ();
+       } else {
+         PianoFwHaltSite (PF_FASTBOOT);
++        PianoGhWdtDisarm (); // "fastboot reboot" starts the tablet normally
+         gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++        PianoGhWdtArm ();
+         PianoFwHaltSite (0); // firmware refused the request
+         mUsb->Send (FB_EP_RX, FB_RX_SIZE, mRx);
+       }
+       break;
+     }
+     default:
+@@ -853,12 +860,16 @@
    UINTN                  Size;
  
    if (mSuspended || mTransitioning || mBooting || !mPollEnabled) {
@@ -154,3 +169,41 @@
    }
  
    if (Msg == UsbDeviceEventDeviceStateChange) {
+--- a/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoMenu.c
++++ b/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoMenu.c
+@@ -4,12 +4,13 @@
+ 
+   SPDX-License-Identifier: BSD-2-Clause-Patent
+ **/
+ 
+ #include <Uefi.h>
+ #include "piano_fw_halt.h"
++#include "piano_gh_wdt.h"
+ #include <Library/BaseLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
+ #include <Library/UefiRuntimeServicesTableLib.h>
+ #include <Protocol/GraphicsOutput.h>
+ 
+ #include "PianoMenu.h"
+@@ -199,17 +200,21 @@
+       break;
+     }
+   }
+ 
+   if (Sel == 0) {
+     PianoFwHaltSite (PF_MENU_RESTART);
++    PianoGhWdtDisarm (); // a restart, not a request for fastboot
+     gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++    PianoGhWdtArm ();
+     PianoFwHaltSite (0); // firmware refused the request
+   } else if (Sel == 2) {
+     PianoFwHaltSite (PF_MENU_OFF);
++    PianoGhWdtDisarm ();
+     gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
++    PianoGhWdtArm ();
+     PianoFwHaltSite (0); // firmware refused the request
+   }
+ 
+   Fill (0, 0, W, H, 0);
+   gST->ConOut->ClearScreen (gST->ConOut);
+   gST->ConOut->EnableCursor (gST->ConOut, TRUE);

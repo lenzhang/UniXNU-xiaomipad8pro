@@ -19,6 +19,7 @@ GUARD_MESSAGES = [
     'the fastboot poll loop pings only when the poll actually runs',
     'pianoPkg disarms at every EFI-app handoff and re-arms when the image returns',
     'the picker disarms before every non-XNU StartImage (Linux/Windows/EFI app/tool)',
+    'every restart and power-off of the menus disarms the guard first, so ABL does not stop in fastboot: none left',
     'the menu tick loop pings at its tick, not from a timer callback of the guard',
     'the graphical picker tick pings; the header is staged into both trees and included',
     'DarwinBoot pings at the stage boundaries and disarms before the XNU jump only without a guard arg',
@@ -69,6 +70,18 @@ def main():
             failures.append('the drifted header did not fail the header-equality check')
         if 'FAIL: FD patch checks, 1 failures' not in out:
             failures.append('the drifted tree must fail exactly one check')
+
+    # W-431: one restart without the disarm (HyperOS chosen in the start menu) stopped in fastboot.
+    site = 'firmware/patches/unixnu/0013-UniXNULib-gunyah-guard-ping-and-non-xnu-disarm.patch'
+    with tempfile.TemporaryDirectory() as tmp:
+        root = scratch_tree(tmp)
+        patch = root / site
+        text = patch.read_text()
+        flag = text.index('PianoFwHaltSite (PF_FLAG);')
+        patch.write_text(text[:flag] + text[flag:].replace('+  PianoGhWdtDisarm ();\n', '', 1))
+        code, out = run(root)
+        if code == 0 or 'FAIL every restart and power-off of the menus' not in out or 'fastboot: PF_FLAG' not in out:
+            failures.append('a menu restart that keeps the bootloader restart reason did not turn the checker red')
 
     for failure in failures:
         print(f'FAIL {failure}')

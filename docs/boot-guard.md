@@ -295,6 +295,10 @@ stage and stamps `0x01`:
 piano-guard: previous boot: stage 0x%02x site 0x%02x reason 0x%02x guard 0x%02x
 ```
 
+Every restart, power-off and non-XNU hand-off of the menus disarms the guard first and arms it again if the call returns. With the
+restart reason left at bootloader, ABL stops in fastboot instead (W-431: choosing HyperOS did). Only the two sites that ask for
+fastboot keep it. `tooling/switch/check-fd-patch.py` checks every restart site.
+
 The periodic fastboot poll and menu tick still only ping; they do not stamp. The stage table (the twelve post-AfterConsole
 stamps plus that initial `0x01`) is:
 

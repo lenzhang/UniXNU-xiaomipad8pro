@@ -135,6 +135,7 @@ enum ends { IN_ANDROID, IN_MACOS };
 struct world {
     unsigned flag;          /* SDAM 0x7149 */
     int android_entry;      /* the ESP names HyperOS */
+    int hand_written;       /* ... only by a hand-written android-default action */
     int menu_write_fails;   /* the menu's once-Android write */
     int clear_fails;        /* the selector's consume write */
     int timeout;            /* [boot].timeout of the ESP */
@@ -156,7 +157,7 @@ static enum ends run_world(struct world *w)
         assert(uefi_picker_preferred_from_record(page,UEFI_PICKER_RECORD_BYTES,(UINT8)w->flag,1,PICKER_OPTIONS)!=PICKER_OPTIONS);
         UNIXNU_ENTRY e[]={{.Type=UniXNUEntryXnu,.Volume=1,.Path=1,.Id="macos"},
             {.Type=UniXNUEntryAction,.Action=UniXNUActionShutdown,.Id="shutdown"},
-            {.Type=UniXNUEntryAction,.Action=UniXNUActionAndroid,.Id="android"}};
+            {.Type=UniXNUEntryAction,.Action=w->hand_written?UniXNUActionAndroidDefault:UniXNUActionAndroid,.Id="android"}};
         UNIXNU_CONFIG c={e,w->android_entry?3:2,0,15,w->timeout,1};
         const char *ids[3];
         files[1]=1;
@@ -199,6 +200,10 @@ static void default_android(void)
         /* The selector cannot clear once Android: one restart, then a menu with a notice that ends in macOS. */
         w=(struct world){.flag=bytes[b],.android_entry=1,.timeout=3,.clear_fails=1};
         assert(run_world(&w)==IN_MACOS && w.menus==2 && w.restarts==1 && w.countdown==-1 && w.notice);
+        /* android-default sets the default again and leaves no once Android: it is for a finger, and never starts by itself
+         * (it would restart into the same menu for ever). */
+        w=(struct world){.flag=bytes[b],.android_entry=1,.hand_written=1,.timeout=3};
+        assert(run_world(&w)==IN_MACOS && w.menus==1 && !w.restarts && w.flag==bytes[b]);
         /* No HyperOS entry on the ESP: a menu that says so, then macOS. */
         w=(struct world){.flag=bytes[b],.timeout=3};
         assert(run_world(&w)==IN_MACOS && w.menus==1 && !w.restarts && w.countdown==-1 && w.notice);
