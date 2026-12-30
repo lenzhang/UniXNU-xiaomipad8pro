@@ -48,9 +48,13 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   private var lastBootflagSummary: String?
   private var powerSettingsToken: Int32 = -1
   let liveState = PianoLiveState()
+  let controlCenterStore = PianoControlCenterStore()
+  lazy var onboardingController = PianoOnboardingWindowController(store: controlCenterStore)
+  var forceInitialOnboardingStep: PianoOnboardingStep? = nil
 
   override init() {
     super.init()
+    wireControlCenterActions()
     var token: Int32 = -1
     let status = notify_register_dispatch(PS_NOTIFY_CHANGED, &token, DispatchQueue.main) { [weak self] _ in
       MainActor.assumeIsolated {
@@ -63,6 +67,27 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     if status == UInt32(NOTIFY_STATUS_OK) { powerSettingsToken = token }
   }
 
+  private func wireControlCenterActions() {
+    controlCenterStore.onSetChargeLimit = { [weak self] enabled in
+      self?.setChargeLimit(enabled)
+    }
+    controlCenterStore.onSetAutoDeepSleep = { [weak self] enabled in
+      self?.setAutoDeepSleep(enabled)
+    }
+    controlCenterStore.onSetAutoBrightness = { [weak self] enabled in
+      self?.setAutoBrightness(enabled)
+    }
+    controlCenterStore.onSetTorchLevel = { [weak self] ma in
+      self?.setTorchLevel(ma)
+    }
+    controlCenterStore.onReplayOnboarding = { [weak self] in
+      self?.presentOnboarding()
+    }
+    controlCenterStore.onStateMutated = { [weak self] in
+      self?.monitor.onSample?()
+    }
+  }
+
   deinit {
     if powerSettingsToken != -1 { notify_cancel(powerSettingsToken) }
   }
@@ -71,6 +96,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   var barWidthSample: String { clocks.widthSample }
   var sampling: Bool { monitor.samplingInterval != nil }
 
+  var controlCenterView: NSView? { hosted(PianoLiquidGlassControlCenterView(store: controlCenterStore)) }
   var historyView: NSView { hosted(PianoHistory(model: monitor)) }
   var actionsView: NSView? { nil }
 
@@ -122,6 +148,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     monitor.refreshPowerSettings()
     refreshTorchLevel()
     refreshPacks()
+    controlCenterStore.refreshLocalControls()
   }
 
   func setChargeLimit(_ enabled: Bool) {
@@ -146,6 +173,30 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     monitor.setAutoBrightness(enabled)
     syncLiveState(details: nil)
     monitor.onSample?()
+  }
+
+  func setAutoDeepSleep(_ enabled: Bool) {
+    monitor.setAutoDeepSleep(enabled)
+    syncLiveState(details: nil)
+    monitor.onSample?()
+  }
+
+  @objc(setControlCenterCallbacksWithDismiss:checkOTA:)
+  func setControlCenterCallbacksWithDismiss(_ dismiss: @escaping () -> Void, checkOTA: @escaping () -> Void) {
+    controlCenterStore.onDismissPopover = dismiss
+    controlCenterStore.onCheckWirelessOTA = checkOTA
+  }
+
+  func presentOnboardingIfNeeded() {
+    if let step = forceInitialOnboardingStep {
+      onboardingController.present(initialStep: step)
+      return
+    }
+    onboardingController.presentIfNeededOnFirstLogin()
+  }
+
+  func presentOnboarding() {
+    onboardingController.present(initialStep: .hello)
   }
 
   func setTorchLevel(_ milliamps: Int32) {
@@ -240,6 +291,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     ls.lidSleepOnBattery = ps.lidSleepOnBattery
     ls.powerKeyDisplayOff = ps.powerKeyDisplayOff
     ls.autoBrightnessOn = ps.autoBrightness
+    ls.autoDeepSleepOn = ps.autoDeepSleep
     ls.backlightRequested = Int32(ps.backlightRequested)
     ls.powerSettingsError = ps.error.isEmpty ? nil : ps.error
     ls.chargePath = s.battery.path
@@ -301,6 +353,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     ls.updateAvailableText = tabletUpdate.state.available
     ls.updateFailureText = tabletUpdate.state.failure
     ls.bootflagSummary = lastBootflagSummary
+    controlCenterStore.syncFromLiveState(ls)
   }
 
   static func merge(_ s: Sample, into d: inout ErhaiPanelDetails, power: inout ErhaiPowerSample) {

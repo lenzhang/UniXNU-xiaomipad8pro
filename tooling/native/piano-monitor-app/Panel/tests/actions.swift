@@ -193,6 +193,7 @@ struct Actions {
         case "PowerKeyShortPress": stored.powerKeyDisplayOff = (value != "sleep")
         case "AutomaticBrightness": stored.autoBrightness = (value != "off")
         case "ChargeLimit": stored.chargeLimit = (value == "on")
+        case "AutoDeepSleepOnDisplayOff": stored.autoDeepSleep = (value != "off")
         default: break
         }
         return stored
@@ -209,6 +210,11 @@ struct Actions {
     precondition(!policyModel.powerSettings.autoBrightness && writes.last! == ("AutomaticBrightness", "off"))
     policyModel.setChargeLimit(true)
     precondition(policyModel.chargeLimit && writes.last! == ("ChargeLimit", "on"))
+    precondition(policyModel.powerSettings.autoDeepSleep)
+    policyModel.setAutoDeepSleep(false)
+    precondition(!policyModel.powerSettings.autoDeepSleep && writes.last! == ("AutoDeepSleepOnDisplayOff", "off"))
+    policyModel.setAutoDeepSleep(true)
+    precondition(policyModel.powerSettings.autoDeepSleep && writes.last! == ("AutoDeepSleepOnDisplayOff", "on"))
     failWrite = true
     policyModel.setLidSleepOnBattery(true)
     precondition(!policyModel.powerSettings.lidSleepOnBattery && policyModel.powerSettings.error == "not allowed")

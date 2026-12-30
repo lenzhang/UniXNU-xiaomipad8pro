@@ -186,6 +186,16 @@ int main(void)
     displays(PANEL, 0, 120);
     rest();
     CHECK(seen() == 1);
+    // a PreferredRefreshRate persisted by PianoMonitor's ProMotion preset switcher seeds new display combinations
+    CFDictionaryRemoveAllValues(store);
+    int pref60 = 60;
+    CFNumberRef n60 = CFNumberCreate(NULL, kCFNumberIntType, &pref60);
+    CFDictionarySetValue(store, CFSTR("PreferredRefreshRate"), n60);
+    CFRelease(n60);
+    online[0] = PANEL, onlineCount = 1, current = &modes[0];
+    login();
+    rest();
+    CHECK(current == &modes[2] && seen() == 1);
     printf("panel_rate_host: %d of %d checks passed\n", checks - failures, checks);
     return failures != 0;
 }

@@ -1,0 +1,20 @@
+### piano-sleepd (W-403 / P1)
+
+Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
+Copyright (c) 2026, Leo Zhang. All rights reserved.
+BSD-2-Clause-Patent. The full terms and disclaimer are in
+`tooling/native/piano-sleepd/LICENSE`.
+
+Adapted from `GuangYiDing/OPPO-Pad-Mini-macOS-Release`,
+`tools/tablet/opd-sleepd/opd-sleepd.c` at
+`c35cf89582a94cb484649b448839ea98672d941d`:
+
+- Replaced `kern.opd2515.screen_wait` / `kern.opd2515.sleep_status` with
+  event-driven IOKit property and power-state notifications on
+  `NativeGopDisplay` / `PianoDpu` (`piano-display-power`),
+  `IODisplayWrangler`, `IORegisterForSystemPower`, and Darwin power-source
+  notifications (zero polling while lit or on external power).
+- Added `/Library/Preferences/com.unixnu.piano.plist`
+  `AutoDeepSleepOnDisplayOff` (default `on`, 15 s default grace period) live
+  vnode + notify watching (`com.unixnu.piano.power-settings.changed` and
+  `com.unixnu.piano-sleepd.prefs`) and `piano-update` active-run protection.

@@ -102,10 +102,19 @@ static void drawersAndRedaction(void) {
     ls.lidSleepOnBattery = NO;
     ls.powerKeyDisplayOff = YES;
     ls.autoBrightnessOn = NO;
+    ls.autoDeepSleepOn = YES;
     [pc updatePianoState:ls];
     NSTextField *lidDesc = [pc valueForKey:@"lidDescLabel"];
     NSTextField *keyDesc = [pc valueForKey:@"keyDescLabel"];
     assert(lidDesc.stringValue.length > 0 && keyDesc.stringValue.length > 0);
+
+    // Unified Liquid Glass Control Center header replaces legacy 2x2 tileGrid when hosted.
+    NSView *glassStub = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 240)];
+    [glassStub.heightAnchor constraintEqualToConstant:240.0].active = YES;
+    pc.controlCenterView = glassStub;
+    assert(!((NSView *)[pc valueForKey:@"controlCenterBox"]).hidden);
+    assert(((NSView *)[pc valueForKey:@"tileGrid"]).hidden);
+    assert(NSHeight(((NSView *)[pc valueForKey:@"controlCenterBox"]).frame) == 240.0);
 
     NSString *ip4 = [NSString stringWithFormat:@"%u.%u.%u.%u", 192u, 168u, 1u, 42u];
     NSString *ip6 = [NSString stringWithFormat:@"%@::%@", @"fe80", @"1a2b:3c4d:5e6f:7890"];

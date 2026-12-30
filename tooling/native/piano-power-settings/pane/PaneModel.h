@@ -38,6 +38,11 @@ static const struct pane_group pane_groups[PS_NKEYS] = {
       {"关闭：充电到 100% (Off: charge to 100 %)", "off"}},
      "对齐 macOS 的电池充电上限：开启后充电到 80 % 暂停，由充电器直接供电（75 % 恢复充电）。Off is every install's default: the "
      "battery charges to 100 % as before."},
+    {PS_AUTO_DEEP_SLEEP,
+     "灭屏自动深睡 · Screen-off auto deep sleep",
+     {{"开启：电池供电灭屏 15 秒后自动休眠 (On: auto deep sleep 15 s after screen off on battery)", "on"},
+      {"关闭：灭屏保持后台常驻 (Off: stay awake while screen is off)", "off"}},
+     "开启后在电池供电下熄屏等待 15 秒无音频、下载、外接 USB 或唤醒锁时自动进入深睡省电。"},
 };
 
 // The option of GROUP that stands for the daemon's VALUE, or -1.

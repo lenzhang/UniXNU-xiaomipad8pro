@@ -84,11 +84,17 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     _popoverController = [[ErhaiStatusPopoverController alloc]
         initWithModel:[ErhaiPanelModel modelWithProfile:_profile metrics:_metrics controls:_controls] store:_store];
     _popoverController.delegate = self;
+    _popoverController.controlCenterView = self.services.controlCenterView;
     _popoverController.historyView = self.services.historyView;
     _popoverController.actionsView = self.services.actionsView;
     __weak typeof(self) weakSelf = self;
     [self.services setUpdateRequest:^{
         [weakSelf requestUpdate];
+    }];
+    [self.services setControlCenterCallbacksWithDismiss:^{
+        if (weakSelf.popover.shown) [weakSelf.popover performClose:nil];
+    } checkOTA:^{
+        [weakSelf handleControlCenterWirelessOTA];
     }];
     for (ErhaiControl *control in _controls) {
         control.onChange = ^{
@@ -148,6 +154,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         [weakSelf sampleTick];
     }];
     [self sampleTick];
+    [self.services presentOnboardingIfNeeded];
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
@@ -226,6 +233,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     }
     if (_platformUpdater) [self.moreMenu addItem:[NSMenuItem separatorItem]];
     add(L(@"menu.customize"), @selector(openCustomizeFromMenu:), @",");
+    add(L(@"menu.onboarding"), @selector(replayOnboardingFromMenu:), @"");
     [self.moreMenu addItem:[NSMenuItem separatorItem]];
     add(L(@"app.quit"), @selector(quitApp:), @"q");
 }
@@ -796,6 +804,24 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     } else {
         [_platformUpdater checkNow];
     }
+}
+
+- (void)handleControlCenterWirelessOTA {
+    BOOL hasUpdate = (_platformUpdater.state == ErhaiUpdateStateAvailable && _platformUpdater.latestAvailableVersion.length > 0) ||
+                     self.services.liveState.updateAvailableText.length > 0;
+    if (hasUpdate) {
+        [self popoverRequestMaintUpgrade];
+    } else {
+        [self popoverRequestCheckUpdates];
+    }
+}
+
+- (void)replayOnboardingFromMenu:(id)sender {
+    (void)sender;
+    if (self.popover.shown) {
+        [self.popover performClose:nil];
+    }
+    [self.services presentOnboarding];
 }
 
 - (void)showChangelog:(id)sender {

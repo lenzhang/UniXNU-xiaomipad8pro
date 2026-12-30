@@ -38,6 +38,7 @@ VIEW = '/private/var/ngpu/app-library'
 SYSTEM_JOB = f'{VIEW}/LaunchDaemons/com.unixnu.piano-system.plist'
 SESSION_JOB = f'{VIEW}/LaunchAgents/com.unixnu.piano-session.plist'
 SHELL_JOB = f'{VIEW}/LaunchDaemons/com.unixnu.pianousb-shell.plist'
+SLEEPD_JOB = f'{VIEW}/LaunchDaemons/com.unixnu.piano-sleepd.plist'
 HEALTHY_JOB = f'{VIEW}/LaunchAgents/org.unixnu.piano.boot-healthy.plist'   # the boot guard's own job (unit piano-boot-switch)
 HELPER = '/usr/local/libexec/PianoHelper'
 OLD_HELPER = '/usr/local/libexec/PianoSupport'
@@ -277,13 +278,14 @@ int main(int argc, char **argv) {{
     def test_the_view_jobs_and_none_in_library(self):
         jobs = {f['dest']: plistlib.loads((ROOT / f['sources'][0]).read_bytes()) for u in self.plan['units'] for f in u['files']
                 if f['kind'] != 'file' or stage.view_job(f['dest'])}
-        self.assertEqual(set(jobs), {SYSTEM_JOB, SESSION_JOB, SHELL_JOB, HEALTHY_JOB})
+        self.assertEqual(set(jobs), {SYSTEM_JOB, SESSION_JOB, SHELL_JOB, SLEEPD_JOB, HEALTHY_JOB})
         self.assertEqual(jobs[SESSION_JOB]['LimitLoadToSessionType'], ['Aqua', 'LoginWindow'])
         self.assertEqual(set(jobs[SYSTEM_JOB]['MachServices']), {'com.unixnu.piano.power-settings'})
         for dest, mode in ((SYSTEM_JOB, 'system'), (SESSION_JOB, 'session')):
             self.assertEqual(jobs[dest]['ProgramArguments'], [HELPER, mode])
             self.assertIs(jobs[dest]['KeepAlive'], True)
         self.assertNotIn(HELPER, str(jobs[SHELL_JOB]))   # the recovery shell does not depend on either helper
+        self.assertNotIn(HELPER, str(jobs[SLEEPD_JOB]))
         self.assertNotIn(HELPER, str(jobs[HEALTHY_JOB]))
 
     def test_the_manifest_the_stager_and_the_installer_name_one_place(self):

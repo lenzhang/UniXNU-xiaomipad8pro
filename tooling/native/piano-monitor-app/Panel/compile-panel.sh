@@ -13,12 +13,13 @@ mkdir -p "$objects" "$app/Contents/MacOS" "$resources/en.lproj" "$resources/zh-H
 files=()
 for name in Registry Prefs Profile SystemMetrics Controls BootSwitch UpdateChecker MenuBarRenderer StatusPopoverView main; do
   files+=("$objects/$name.o")
-  xcrun clang -target arm64-apple-macos14.0 -O2 -fobjc-arc -fblocks -fmodules -Wall -Wextra \
+  xcrun clang -target arm64e-apple-macos14.0 -O2 -fobjc-arc -fblocks -fmodules -Wall -Wextra \
     -c "$panel/$name.m" -o "$objects/$name.o"
 done
-xcrun swiftc -j 2 -O -target arm64-apple-macos14.0 -enable-bare-slash-regex \
+xcrun swiftc -j 2 -O -target arm64e-apple-macos14.0 -enable-bare-slash-regex \
   -import-objc-header "$panel/PianoPanel.h" "$monitor/"{PianoMonitorApp,MonitorCore,LoginItems}.swift \
-  "$panel/"{PanelBoot,PianoServices,PianoActions}.swift \
+  "$panel/"{PanelBoot,PianoServices,PianoActions,PianoControlCenterCore,PianoLiquidGlassControlCenter}.swift \
+  "$monitor/Onboarding/"{PianoOnboardingCore,PianoOnboardingAnimations,PianoOnboardingViews}.swift \
   "$monitor/../piano-torch/"{TorchCommands,TorchPanel}.swift "$startup/"{BootFlagBridge,BootTargetProbe}.swift "${files[@]}" \
   -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework CoreServices -framework QuartzCore \
   -framework ApplicationServices -framework IOKit -framework ServiceManagement -framework SystemConfiguration \

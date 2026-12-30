@@ -22,6 +22,9 @@ echo "Info.plist: lint ok"
 echo "LSUIElement: true (menu bar only, no Dock icon)"
 codesign --verify --strict "$out/PianoMonitor.app"
 echo "codesign: verifies"
+archs=$(lipo -archs "$out/PianoMonitor.app/Contents/MacOS/PianoMonitor")
+[ "$archs" = "arm64e" ] || { echo "FAIL: expected arm64e slice, got '$archs'"; exit 1; }
+echo "archs: $archs"
 codesign -dvvv "$out/PianoMonitor.app" 2>&1 | grep -E '^(Identifier|CDHash)=' | sed 's/^/  /'
 
 # Ledger 13: backgroundtaskmanagementd compares each item's lightweight requirement, the executable's

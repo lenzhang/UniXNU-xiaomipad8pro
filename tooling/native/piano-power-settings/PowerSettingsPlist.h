@@ -61,6 +61,8 @@ static inline struct ps_settings ps_plist_settings(CFDictionaryRef dict, int *ba
     int value = -1;
     if (CFGetTypeID(v) == CFStringGetTypeID() && CFStringGetCString((CFStringRef)v, text, sizeof text, kCFStringEncodingUTF8))
       value = ps_value_parse_for(k, text);
+    else if (k == PS_AUTO_DEEP_SLEEP && CFGetTypeID(v) == CFBooleanGetTypeID())
+      value = CFBooleanGetValue((CFBooleanRef)v) ? PS_AUTO_ON : PS_AUTO_OFF;
     if (value < 0) ++*bad;
     else {
       s.v[k] = value;

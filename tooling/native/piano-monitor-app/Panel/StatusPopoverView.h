@@ -40,6 +40,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) BOOL lidSleepOnBattery;
 @property (nonatomic) BOOL powerKeyDisplayOff;
 @property (nonatomic) BOOL autoBrightnessOn;
+@property (nonatomic) BOOL autoDeepSleepOn;
 @property (nonatomic) int backlightRequested;
 @property (nonatomic, copy, nullable) NSString *powerSettingsError;
 @property (nonatomic, copy, nullable) NSString *chargePath;
@@ -110,6 +111,7 @@ NSString *ErhaiRedactDiagnostics(NSString *raw);
 // Whether all parameters / professional telemetry drawer show now.
 @property (nonatomic, assign) BOOL expanded;
 @property (nonatomic, assign) BOOL launchAtLogin;
+@property (nonatomic, strong, nullable) NSView *controlCenterView; // Unified macOS 27 Liquid Glass quick-control grid
 @property (nonatomic, strong, nullable) NSView *historyView;   // shown inside telemetry drawer when expanded
 @property (nonatomic, strong, nullable) NSView *actionsView;   // optional legacy slot (nil on Piano Monitor)
 @property (nonatomic, copy, nullable) NSString *bootStatus;

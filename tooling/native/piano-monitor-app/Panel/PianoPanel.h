@@ -22,12 +22,18 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setLidSleepOnBattery:(BOOL)sleepOnBattery;
 - (void)setPowerKeyDisplayOff:(BOOL)displayOff;
 - (void)setAutoBrightness:(BOOL)enabled;
+- (void)setAutoDeepSleep:(BOOL)enabled;
 - (void)setTorchLevel:(int)milliamps;
 - (void)refreshPianoExtras;
+- (void)setControlCenterCallbacksWithDismiss:(void (^)(void))dismiss
+                                    checkOTA:(void (^)(void))checkOTA;
+- (void)presentOnboardingIfNeeded;
+- (void)presentOnboarding;
 // "Restart and Update": the hosted button asks through the request; the reply's error is nil when the tablet restarts.
 - (void)setUpdateRequest:(void (^)(void))request;
 - (void)installUpdate:(void (^)(NSString *_Nullable error))done;
 - (nullable NSString *)loginEnabled:(BOOL)enabled;
+@property (nonatomic, readonly, nullable) NSView *controlCenterView;
 @property (nonatomic, readonly) NSView *historyView;
 @property (nonatomic, readonly, nullable) NSView *actionsView;
 @property (nonatomic, readonly) PianoLiveState *liveState;

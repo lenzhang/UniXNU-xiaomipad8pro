@@ -24,11 +24,12 @@
 
 // The first PS_NPOLICY keys are PianoPolicy's (a sysctl each, values sleep | displayOff); PS_AUTO_BRIGHTNESS is PianoBacklight's
 // automatic mode (values on | off, applied to its piano-backlight-auto property, see ps_backlight_decide); PS_CHARGE_LIMIT is
-// PianoPower's charge limit (values on | off, applied through its 6-key setProperties transaction, see ps_charge_decide).
-enum ps_key { PS_LID_BATTERY, PS_POWER_KEY, PS_AUTO_BRIGHTNESS, PS_CHARGE_LIMIT, PS_NKEYS };
+// PianoPower's charge limit (values on | off, applied through its 6-key setProperties transaction, see ps_charge_decide);
+// PS_AUTO_DEEP_SLEEP is piano-sleepd's screen-off auto deep sleep on battery (values on | off, default on).
+enum ps_key { PS_LID_BATTERY, PS_POWER_KEY, PS_AUTO_BRIGHTNESS, PS_CHARGE_LIMIT, PS_AUTO_DEEP_SLEEP, PS_NKEYS };
 #define PS_NPOLICY 2
 enum ps_value { PS_SLEEP = 0, PS_DISPLAY_OFF = 1, PS_NVALUES };
-enum ps_auto_value { PS_AUTO_ON = 0, PS_AUTO_OFF = 1 };   // the two values of PS_AUTO_BRIGHTNESS
+enum ps_auto_value { PS_AUTO_ON = 0, PS_AUTO_OFF = 1 };   // the two values of PS_AUTO_BRIGHTNESS and PS_AUTO_DEEP_SLEEP
 enum ps_charge_value { PS_CHG_ON = 0, PS_CHG_OFF = 1 };   // the two values of PS_CHARGE_LIMIT
 
 struct ps_settings {
@@ -36,7 +37,8 @@ struct ps_settings {
   unsigned given;    // one bit a key: the plist holds a valid choice for it (clear: V is the default)
 };
 
-static const char *const ps_key_names[PS_NKEYS] = {"LidCloseOnBattery", "PowerKeyShortPress", "AutomaticBrightness", "ChargeLimit"};
+static const char *const ps_key_names[PS_NKEYS] = {"LidCloseOnBattery", "PowerKeyShortPress", "AutomaticBrightness", "ChargeLimit",
+                                                   "AutoDeepSleepOnDisplayOff"};
 static const char *const ps_value_names[PS_NVALUES] = {"sleep", "displayOff"};
 static const char *const ps_auto_names[2] = {"on", "off"};
 static const char *const ps_charge_names[2] = {"on", "off"};   // PS_CHARGE_LIMIT: the same words as the brightness
@@ -54,7 +56,8 @@ static const char *const ps_sysctl_names[PS_NPOLICY] = {"machdep.piano_policy_li
 static inline struct ps_settings ps_defaults(void)
 {
   // ChargeLimit defaults off: a missing key (every install before it existed) charges to 100 %, exactly the behaviour before.
-  struct ps_settings s = {{PS_SLEEP, PS_DISPLAY_OFF, PS_AUTO_ON, PS_CHG_OFF}, 0};
+  // AutoDeepSleepOnDisplayOff defaults on: battery screen-off sleeps after piano-sleepd's 15 s grace period unless busy.
+  struct ps_settings s = {{PS_SLEEP, PS_DISPLAY_OFF, PS_AUTO_ON, PS_CHG_OFF, PS_AUTO_ON}, 0};
   return s;
 }
 
@@ -372,6 +375,7 @@ static inline const char *ps_describe(int key, int value)
     case PS_POWER_KEY: return value == PS_SLEEP ? "a short press of the power button sleeps the tablet" : "a short press of the power button turns the display off and locks";
     case PS_AUTO_BRIGHTNESS: return value == PS_AUTO_ON ? "the light sensor adjusts the brightness (the keys and the slider trim it)" : "the brightness stays where the keys and the slider put it";
     case PS_CHARGE_LIMIT: return value == PS_CHG_ON ? "charging stops at 80 % and the adapter powers the system directly (charging resumes at 75 %)" : "the battery charges to 100 % (the default)";
+    case PS_AUTO_DEEP_SLEEP: return value == PS_AUTO_ON ? "on battery, turning the display off puts the tablet to deep sleep after 15 s unless busy" : "turning the display off leaves the system awake until macOS's own idle timer";
   }
   return "";
 }

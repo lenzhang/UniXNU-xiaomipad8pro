@@ -1100,7 +1100,7 @@ int main(int argc, char **argv)
     }
     if (argc != 4) {
       fprintf(stderr, "usage: piano-power-settings --set KEY VALUE (KEY: LidCloseOnBattery, PowerKeyShortPress; VALUE: sleep, "
-                      "displayOff | KEY: AutomaticBrightness or ChargeLimit; VALUE: on, off)\n");
+                      "displayOff | KEY: AutomaticBrightness, ChargeLimit or AutoDeepSleepOnDisplayOff; VALUE: on, off)\n");
       return 64;
     }
     return cmd_set(argv[2], argv[3]);

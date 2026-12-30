@@ -33,11 +33,14 @@ static int entries(const char *dir)
 int main(void)
 {
   // keys, values, defaults
-  CHECK(PS_NKEYS == 4 && PS_NPOLICY == 2 && PS_NVALUES == 2 && PS_AUTO_BRIGHTNESS == PS_NPOLICY && PS_CHARGE_LIMIT == PS_NPOLICY + 1);
+  CHECK(PS_NKEYS == 5 && PS_NPOLICY == 2 && PS_NVALUES == 2 && PS_AUTO_BRIGHTNESS == PS_NPOLICY &&
+        PS_CHARGE_LIMIT == PS_NPOLICY + 1 && PS_AUTO_DEEP_SLEEP == PS_NPOLICY + 2);
   CHECK(!strcmp(ps_key_names[PS_LID_BATTERY], "LidCloseOnBattery") && ps_key_index("LidCloseOnPower") < 0 &&
         !strcmp(ps_key_names[PS_POWER_KEY], "PowerKeyShortPress") && !strcmp(ps_key_names[PS_AUTO_BRIGHTNESS], "AutomaticBrightness") &&
-        !strcmp(ps_key_names[PS_CHARGE_LIMIT], "ChargeLimit"));
+        !strcmp(ps_key_names[PS_CHARGE_LIMIT], "ChargeLimit") &&
+        !strcmp(ps_key_names[PS_AUTO_DEEP_SLEEP], "AutoDeepSleepOnDisplayOff"));
   CHECK(ps_key_index("AutomaticBrightness") == PS_AUTO_BRIGHTNESS && ps_key_index("ChargeLimit") == PS_CHARGE_LIMIT &&
+        ps_key_index("AutoDeepSleepOnDisplayOff") == PS_AUTO_DEEP_SLEEP &&
         ps_key_index("chargelimit") < 0 && ps_key_index("automaticbrightness") < 0);
   // values per key: sleep | displayOff for the policy keys, on | off for AutomaticBrightness, never the other kind
   for (int k = 0; k < PS_NPOLICY; ++k)
@@ -61,7 +64,8 @@ int main(void)
         ps_value_parse("displayoff") < 0 && ps_value_parse("") < 0 && ps_value_parse(NULL) < 0 && ps_value_parse("sleep ") < 0);
   const struct ps_settings d = ps_defaults();
   CHECK(d.v[PS_LID_BATTERY] == PS_SLEEP && d.v[PS_POWER_KEY] == PS_DISPLAY_OFF &&
-        d.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_ON && d.v[PS_CHARGE_LIMIT] == PS_CHG_OFF);   // a missing key charges to 100 %
+        d.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_ON && d.v[PS_CHARGE_LIMIT] == PS_CHG_OFF &&
+        d.v[PS_AUTO_DEEP_SLEEP] == PS_AUTO_ON);   // a missing key charges to 100 % and auto-sleeps on screen off
   // PianoBacklight: on with automatic mode requested (every boot) writes nothing; off is written, also after a boot (requested 1 again);
   // without automatic mode only "off" waits (a retry), "on" is the driver's own default anyway
   CHECK(ps_backlight_decide(PS_AUTO_ON, 1) == PS_BL_NONE && ps_backlight_decide(PS_AUTO_OFF, 0) == PS_BL_NONE);
@@ -130,6 +134,10 @@ int main(void)
   CHECK(ps_request_parse("set", "AutomaticBrightness", "sleep", &r) == PS_REQ_BAD_VALUE);
   CHECK(ps_request_parse("set", "ChargeLimit", "on", &r) == PS_REQ_OK && r.key == PS_CHARGE_LIMIT && r.value == PS_CHG_ON);
   CHECK(ps_request_parse("set", "ChargeLimit", "off", &r) == PS_REQ_OK && r.value == PS_CHG_OFF);
+  CHECK(ps_request_parse("set", "AutoDeepSleepOnDisplayOff", "off", &r) == PS_REQ_OK &&
+        r.key == PS_AUTO_DEEP_SLEEP && r.value == PS_AUTO_OFF);
+  CHECK(ps_request_parse("set", "AutoDeepSleepOnDisplayOff", "on", &r) == PS_REQ_OK && r.value == PS_AUTO_ON);
+  CHECK(ps_request_parse("set", "AutoDeepSleepOnDisplayOff", "sleep", &r) == PS_REQ_BAD_VALUE);
   CHECK(ps_request_parse("set", "ChargeLimit", "displayOff", &r) == PS_REQ_BAD_VALUE);
   CHECK(ps_request_parse("set", "ChargeLimit", NULL, &r) == PS_REQ_BAD_VALUE);
   CHECK(ps_request_parse("set", "LidCloseOnBattery", "off", &r) == PS_REQ_BAD_VALUE);

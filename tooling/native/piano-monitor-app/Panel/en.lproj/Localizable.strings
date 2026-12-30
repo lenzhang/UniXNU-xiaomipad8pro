@@ -135,6 +135,7 @@
 "update.to" = "Update to v%@";
 
 "menu.customize" = "Customize…";
+"menu.onboarding" = "Replay Welcome Guide…";
 "menu.changelog" = "Release Notes";
 "panel.power.kv.battery" = "Battery";
 "panel.power.val.health" = "Health %@";
@@ -253,6 +254,8 @@
 "cc.boot.title" = "Next Boot";
 "cc.boot.hyperos" = "HyperOS";
 "cc.boot.ubuntu" = "Ubuntu";
+"cc.boot.macos" = "macOS";
+"cc.boot.fastboot" = "Fastboot";
 "cc.boot.upgrade" = "Install & Update";
 
 "cc.drawer.packs" = "Updates & Packs";

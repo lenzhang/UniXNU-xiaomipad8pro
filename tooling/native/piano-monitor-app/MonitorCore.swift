@@ -558,6 +558,10 @@ final class MonitorModel {
     applyPowerSetting(key: "AutomaticBrightness", value: enabled ? "on" : "off")
   }
 
+  func setAutoDeepSleep(_ enabled: Bool) {
+    applyPowerSetting(key: "AutoDeepSleepOnDisplayOff", value: enabled ? "on" : "off")
+  }
+
   private func applyPowerSetting(key: String, value: String) {
     let reply = writeSetting(key, value)
     if reply.ok {
@@ -596,6 +600,7 @@ struct PowerSettingsSnapshot: Equatable, Sendable {
   var powerKeyDisplayOff = true
   var autoBrightness = true
   var chargeLimit = false
+  var autoDeepSleep = true
   var backlightRequested: Int = -1
   var displayOffRequests: UInt64 = 0
   var displayOffServed: Int64 = -1
@@ -666,6 +671,9 @@ enum BootFlagClient {
         }
         if let v = xpc_dictionary_get_string(a, "ChargeLimit") {
           s.chargeLimit = String(cString: v) == "on"
+        }
+        if let v = xpc_dictionary_get_string(a, "AutoDeepSleepOnDisplayOff") {
+          s.autoDeepSleep = String(cString: v) != "off"
         }
         s.backlightRequested = xpc_dictionary_get_value(a, "backlight") != nil
           ? Int(xpc_dictionary_get_int64(a, "backlight")) : -1

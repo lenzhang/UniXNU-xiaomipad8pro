@@ -49,7 +49,7 @@ if probe_match "host-test hooks" grep -E 'PIANO_PS_|pps-host' "$out/installed-st
 for s in machdep.piano_policy_lid_sleep_batt machdep.piano_policy_powerkey_action \
          machdep.piano_policy_display_sleep_served piano-policy-display-sleep-requests /usr/bin/pmset com.unixnu.piano.power-settings \
          /Library/Preferences/com.unixnu.piano.plist /bin/launchctl AppleARMBacklight piano-backlight-auto piano-backlight-auto-requested \
-         AutomaticBrightness \
+         AutomaticBrightness AutoDeepSleepOnDisplayOff \
          ChargeLimit PianoPower PianoCharge ChargeLimitEnabled ChargeConfigRevision ChargeTestInhibitSeconds HealthEnabled ConfigRevision \
          machdep.piano_bootflag piano-bootflag-write=1 bootflag-set "reserved for the Windows tile (once-/default-Windows), not offered yet"; do
   grep -qxF "$s" "$out/installed-strings" || fail "the installed build lacks $s"

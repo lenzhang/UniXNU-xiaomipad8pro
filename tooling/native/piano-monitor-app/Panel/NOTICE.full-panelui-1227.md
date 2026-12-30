@@ -57,4 +57,25 @@ Profile and pin revisions follow.
 - `1f2bcba1ecd4e55041f7b170ed42707c621158e7` userland: take ErhaiStatus from its pinned release
 - `0d45a3ca0b1c706ce2630391a283fd5cd7fdd72e` torch: the console user controls it, from the status panel
 - `9d43b5998d5703e84f4711585e1496449c71a7a7` userland: ErhaiStatus 1.1.0, with the flashlight's levels in the panel
-- `5ade1dbaa01ff59a81bbd96c7b8fc0c0a49e35f8` userland: ErhaiStatus 1.2.0, which restarts into an update
+- `5ade1dbaa01ff59a81bbd97c7b8fc0c0a49e35f8` userland: ErhaiStatus 1.2.0, which restarts into an update
+
+### Unified Liquid Glass Control Center & First-Boot Onboarding (W-403 / U6)
+
+Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
+Copyright (c) 2026, Leo Zhang. All rights reserved.
+BSD-2-Clause-Patent. The full terms and disclaimer are in
+`tooling/native/piano-monitor-app/Panel/LICENSE`.
+
+Adapted from `GuangYiDing/OPPO-Pad-Mini-macOS-Release` at
+`c35cf89582a94cb484649b448839ea98672d941d`:
+
+- `tools/tablet/OPDTouchControl/OPDLiquidGlassUI.swift` into
+  `Panel/PianoControlCenterCore.swift` and `Panel/PianoLiquidGlassControlCenter.swift`
+  (floating Liquid Glass HUD capsule and unified Control Center quick-control grid
+  adapted to Xiaomi Pad 8 Pro `PianoMonitor` touch/trackpad mode, `piano-osk` modes,
+  `piano-unlock` status, 60/120/144Hz ProMotion presets, 80% battery limit,
+  `piano-sleepd` auto deep sleep, automatic brightness, and auto-rotation).
+- `tools/tablet/OPDTouchControl/Onboarding/{OPDOnboardingCore,OPDOnboardingAnimations,OPDOnboardingViews,OPDOnboardingWindowController}.swift`
+  into `Onboarding/{PianoOnboardingCore,PianoOnboardingAnimations,PianoOnboardingViews}.swift`
+  (6-screen Apple Setup Assistant–style `hello / 你好` interactive touch onboarding
+  with `uid < 500`, `PIANO_SKIP_ONBOARDING=1`, and automated GUI test guardrails).

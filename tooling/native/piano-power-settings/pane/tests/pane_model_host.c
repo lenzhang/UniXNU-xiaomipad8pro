@@ -9,8 +9,8 @@ static int failures, checks;
 
 int main(void)
 {
-  // the groups are the four keys, once each, in the design's order
-  CHECK(PS_NKEYS == 4);
+  // the groups are the five keys, once each, in the design's order
+  CHECK(PS_NKEYS == 5);
   for (int g = 0; g < PS_NKEYS; ++g) {
     CHECK(pane_groups[g].key == g && *pane_groups[g].heading && *pane_groups[g].note);
     CHECK(ps_key_index(ps_key_names[pane_groups[g].key]) == pane_groups[g].key);
@@ -51,9 +51,11 @@ int main(void)
     snprintf(r.value[PS_POWER_KEY], sizeof r.value[0], "%s", ps_value_names[c]);
     snprintf(r.value[PS_AUTO_BRIGHTNESS], sizeof r.value[0], "%s", ps_value_name(PS_AUTO_BRIGHTNESS, d));
     snprintf(r.value[PS_CHARGE_LIMIT], sizeof r.value[0], "%s", ps_value_name(PS_CHARGE_LIMIT, e));
+    snprintf(r.value[PS_AUTO_DEEP_SLEEP], sizeof r.value[0], "%s", ps_value_name(PS_AUTO_DEEP_SLEEP, d));
     pane_selection(&r, sel);
     CHECK(sel[PS_AUTO_BRIGHTNESS] == d && !strcmp(pane_value_for(PS_AUTO_BRIGHTNESS, d), ps_auto_names[d]));
     CHECK(sel[PS_CHARGE_LIMIT] == e && !strcmp(pane_value_for(PS_CHARGE_LIMIT, e), ps_charge_names[e]));
+    CHECK(sel[PS_AUTO_DEEP_SLEEP] == d && !strcmp(pane_value_for(PS_AUTO_DEEP_SLEEP, d), ps_auto_names[d]));
     CHECK(!strcmp(pane_value_for(PS_LID_BATTERY, sel[PS_LID_BATTERY]), ps_value_names[a]) &&
           !strcmp(pane_value_for(PS_POWER_KEY, sel[PS_POWER_KEY]), ps_value_names[c]));
   }

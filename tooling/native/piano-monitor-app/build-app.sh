@@ -1,5 +1,5 @@
 #!/bin/bash
-# build-app.sh - PianoMonitor.app: AppKit menu-bar monitor, arm64, ad hoc signed.
+# build-app.sh - PianoMonitor.app: AppKit menu-bar monitor, arm64e, ad hoc signed.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 #

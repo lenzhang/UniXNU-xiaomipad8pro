@@ -135,6 +135,7 @@
 "update.to" = "更新到 v%@";
 
 "menu.customize" = "自定义…";
+"menu.onboarding" = "重播新手引导…";
 "menu.changelog" = "更新日志";
 "panel.power.kv.battery" = "电池";
 "panel.power.val.health" = "健康 %@";
@@ -253,6 +254,8 @@
 "cc.boot.title" = "下次启动切换";
 "cc.boot.hyperos" = "HyperOS";
 "cc.boot.ubuntu" = "Ubuntu";
+"cc.boot.macos" = "macOS";
+"cc.boot.fastboot" = "Fastboot";
 "cc.boot.upgrade" = "安装与更新";
 
 "cc.drawer.packs" = "更新与增强包";

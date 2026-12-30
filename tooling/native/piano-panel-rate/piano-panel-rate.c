@@ -12,7 +12,30 @@
 #include <stdlib.h>
 
 #define SEEN CFSTR("DisplaysSeen")
+#define PREFERRED_RATE CFSTR("PreferredRefreshRate")
+#define MONITOR_RATE_DOMAIN CFSTR("com.unixnu.piano-panel-rate")
 static double gRate = 120;
+
+static double loadPreferredRate(double fallback)
+{
+    double picked = fallback;
+    const CFStringRef domains[2] = { MONITOR_RATE_DOMAIN, kCFPreferencesCurrentApplication };
+    for (int i = 0; i < 2; ++i) {
+        CFPropertyListRef val = CFPreferencesCopyAppValue(PREFERRED_RATE, domains[i]);
+        if (val) {
+            double num = 0;
+            if (CFGetTypeID(val) == CFNumberGetTypeID() &&
+                CFNumberGetValue((CFNumberRef)val, kCFNumberDoubleType, &num) &&
+                num >= 30 && num <= 240) {
+                picked = num;
+                CFRelease(val);
+                break;
+            }
+            CFRelease(val);
+        }
+    }
+    return picked;
+}
 
 static int byName(const void *a, const void *b)
 {
@@ -82,6 +105,7 @@ static void settled(CFRunLoopTimerRef timer, void *context)
     CFStringRef displays = copyDisplays(&panel);
     CGDisplayModeRef now = displays && panel ? CGDisplayCopyDisplayMode(panel) : NULL;
     if (now) {
+        gRate = loadPreferredRate(gRate);
         CFPropertyListRef old = CFPreferencesCopyAppValue(SEEN, kCFPreferencesCurrentApplication);
         CFMutableArrayRef seen = old && CFGetTypeID(old) == CFArrayGetTypeID() ? CFArrayCreateMutableCopy(NULL, 0, old)
                                                                               : CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);

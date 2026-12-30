@@ -496,6 +496,26 @@ dest = "/usr/local/libexec/piano-keepawake"
 mode = "0755"
 
 [[unit]]
+name = "piano-sleepd"
+about = "zero-polling screen-off auto-sleep LaunchDaemon (W-403 / P1, adapted from GuangYiDing/OPPO-Pad-Mini-macOS-Release opd-sleepd, BSD-2-Clause-Patent): listens via IOKit NativeGopDisplay / PianoDpu piano-display-power and IODisplayWrangler notifications; on battery power when the screen turns off, waits a 15 s grace period, verifies IOPMCopyAssertionsByProcess (ignoring powerd's 'display is on' assertion while staying awake for audio, downloads, caffeinate, piano-update, or external IOUSBHostDevice), and calls IOPMSleepSystem; toggleable via /Library/Preferences/com.unixnu.piano.plist AutoDeepSleepOnDisplayOff (default on)"
+default_on = true
+
+[[unit.file]]
+source = "tooling/native/piano-sleepd/piano-sleepd.c"
+inputs = ["tooling/native/piano-sleepd/SleepPolicy.h"]
+build = "cc"
+arch = "arm64e"
+frameworks = ["CoreFoundation", "IOKit"]
+dest = "/usr/local/libexec/piano-sleepd"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-sleepd/com.unixnu.piano-sleepd.plist"
+build = "copy"
+dest = "@startup/LaunchDaemons/com.unixnu.piano-sleepd.plist"
+mode = "0644"
+
+[[unit]]
 name = "piano-power-settings"
 about = "the cover and power-button choices (docs/policy.md section 13): cover close on battery (sleep | display off), power button short press (display off and lock | sleep), stored in /Library/Preferences/com.unixnu.piano.plist (only the choices that were made; without one a cover value from the boot arguments or sysctl stays) and applied to PianoPolicy's live sysctls (machdep.piano_policy_lid_sleep_batt / _powerkey_action); serves the power key's display-off request (pmset displaysleepnow, written back to machdep.piano_policy_display_sleep_served) and the Mach service com.unixnu.piano.power-settings (root or admin peers) that the settings pane writes through; without PianoPolicy's 2026-11-29 sysctls it only retries once a minute. It also owns the OS switch's boot flag (firmware/selector/bootflag.h): the service reads machdep.piano_bootflag (root-only both ways, so the pane and PianoMonitor read it here) and writes a whitelisted request as root - 1..8 valid, 9/10 (once-/default-Windows) reserved with the reserved note, anything else refused - and only when the boot argument piano-bootflag-write=1 is set, mapping the kext's EPERM refusal and the other errno/kext refusals to a status the client surfaces (the restart itself is the client's job, shutdown -r now)"
 default_on = true
@@ -568,6 +588,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
           "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/Onboarding/*.swift",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
           "tooling/native/piano-power-settings/PowerSettingsModel.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
@@ -588,6 +609,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
           "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/Onboarding/*.swift",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
           "tooling/native/piano-power-settings/PowerSettingsModel.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
@@ -603,6 +625,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
           "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/Onboarding/*.swift",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
           "tooling/native/piano-power-settings/PowerSettingsModel.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
@@ -666,6 +689,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
           "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/Onboarding/*.swift",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
           "tooling/native/piano-power-settings/PowerSettingsModel.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
@@ -682,6 +706,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
           "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/Onboarding/*.swift",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
           "tooling/native/piano-power-settings/PowerSettingsModel.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]

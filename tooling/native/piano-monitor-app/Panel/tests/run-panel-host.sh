@@ -24,13 +24,20 @@ cp "$app/Contents/Resources/"{VERSION,status-profile.json5} "$work/"
 objects=("$app.objects/"*.o)
 frameworks=(-framework AppKit -framework CoreServices -framework QuartzCore -framework ApplicationServices -framework IOKit
             -framework ServiceManagement -framework SystemConfiguration)
-nice -n 19 xcrun clang -fmodules -fobjc-arc -fblocks -I. tests/panel_events.m "${objects[@]}" \
+nice -n 19 xcrun clang -target arm64e-apple-macos14.0 -fmodules -fobjc-arc -fblocks -I. tests/panel_events.m "${objects[@]}" \
   "${frameworks[@]}" -o "$work/events"
 nice -n 19 "$work/events"
 # The upstream AppKit window test is compile-only in headless runs.
-nice -n 19 xcrun clang -fmodules -fobjc-arc -fblocks -I. -fsyntax-only tests/popover_test.m
-nice -n 19 xcrun swiftc -j 2 -enable-bare-slash-regex -import-objc-header PianoPanel.h \
-  "$monitor/"{MonitorCore,LoginItems}.swift PanelBoot.swift PianoServices.swift PianoActions.swift \
+nice -n 19 xcrun clang -target arm64e-apple-macos14.0 -fmodules -fobjc-arc -fblocks -I. -fsyntax-only tests/popover_test.m
+nice -n 19 xcrun swiftc -j 2 -target arm64e-apple-macos14.0 -enable-bare-slash-regex -import-objc-header PianoPanel.h \
+  "$monitor/"{MonitorCore,LoginItems}.swift \
+  PanelBoot.swift PianoServices.swift PianoActions.swift PianoControlCenterCore.swift PianoLiquidGlassControlCenter.swift \
+  "$monitor/Onboarding/"{PianoOnboardingCore,PianoOnboardingAnimations,PianoOnboardingViews}.swift \
   "$monitor/../piano-torch/"{TorchCommands,TorchPanel}.swift tests/actions.swift \
   "$startup/"{BootFlagBridge,BootTargetProbe}.swift "${objects[@]}" "${frameworks[@]}" -o "$work/actions"
 nice -n 19 "$work/actions"
+nice -n 19 xcrun swiftc -j 2 -target arm64e-apple-macos14.0 -enable-bare-slash-regex \
+  PianoControlCenterCore.swift "$monitor/Onboarding/PianoOnboardingCore.swift" tests/onboarding_cc_tests.swift \
+  -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework IOKit \
+  -o "$work/onboarding_cc_tests"
+nice -n 19 "$work/onboarding_cc_tests"

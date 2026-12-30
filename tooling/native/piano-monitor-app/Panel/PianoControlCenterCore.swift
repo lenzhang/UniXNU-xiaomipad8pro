@@ -1,0 +1,768 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
+//
+// Testable core models and hardware/IPC bridges for PianoMonitor's Unified Liquid Glass
+// Control Center:
+//   1. Touch Mode (Direct Touch <-> Virtual Trackpad via machdep.piano_touch_mode & com.unixnu.piano-touch.mode)
+//   2. On-Screen Keyboard Layout (Docked / Split Thumb / Floating Mini via com.unixnu.piano-osk.mode)
+//   3. Touch Lock Screen (piano-unlock status probe & PIN/Pattern settings launcher)
+//   4. ProMotion Refresh Rate Presets (60Hz / 120Hz / 144Hz live CGDisplayMode + piano-panel-rate sync)
+//   5. Auto-Rotate preference bridge (com.unixnu.piano-rotated)
+
+import AppKit
+import CoreFoundation
+import CoreGraphics
+import Darwin
+import Foundation
+import IOKit
+import notify
+
+// MARK: - Bilingual String Helper
+
+public enum PianoL10n {
+  public nonisolated(unsafe) static var overrideIsChinese: Bool? = nil
+
+  public static var isChinese: Bool {
+    if let ov = overrideIsChinese { return ov }
+    let first = Locale.preferredLanguages.first?.lowercased() ?? "zh-hans"
+    return first.hasPrefix("zh")
+  }
+
+  public static func s(en: String, zh: String) -> String {
+    isChinese ? zh : en
+  }
+}
+
+// MARK: - 1. Touch Mode (Direct Touch <-> Virtual Trackpad)
+
+public enum PianoTouchMode: Int, CaseIterable, Identifiable, Sendable {
+  case direct = 0
+  case trackpad = 1
+
+  public var id: Int { rawValue }
+
+  public var rawString: String {
+    switch self {
+    case .direct: return "direct"
+    case .trackpad: return "trackpad"
+    }
+  }
+
+  public var title: String {
+    switch self {
+    case .direct: return PianoL10n.s(en: "Direct Touch", zh: "直触模式")
+    case .trackpad: return PianoL10n.s(en: "Virtual Trackpad", zh: "虚拟触控板")
+    }
+  }
+
+  public var subtitle: String {
+    switch self {
+    case .direct: return PianoL10n.s(en: "Tap like a tablet · 4F switch", zh: "原生多点直触 · 四指切换")
+    case .trackpad: return PianoL10n.s(en: "Precision cursor & gestures", zh: "精准指针与多指手势")
+    }
+  }
+
+  public var symbolName: String {
+    switch self {
+    case .direct: return "hand.point.up.left.fill"
+    case .trackpad: return "rectangle.and.hand.point.up.left.filled"
+    }
+  }
+
+  public var toggled: PianoTouchMode {
+    self == .direct ? .trackpad : .direct
+  }
+
+  public static func fromSysctlInt(_ val: Int) -> PianoTouchMode {
+    val == 0 ? .direct : .trackpad
+  }
+
+  public static func fromText(_ raw: String?) -> PianoTouchMode? {
+    guard let raw else { return nil }
+    let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch clean {
+    case "0", "direct", "touch", "native":
+      return .direct
+    case "1", "4", "trackpad", "virtual", "virtual_trackpad", "pointer":
+      return .trackpad
+    default:
+      if clean.contains("trackpad") { return .trackpad }
+      if clean.contains("direct") { return .direct }
+      return nil
+    }
+  }
+}
+
+public enum PianoTouchModeBridge {
+  public static let notifyName = "com.unixnu.piano-touch.mode"
+  public static let sysctlName = "machdep.piano_touch_mode"
+  public static let prefDomain: CFString = "com.unixnu.piano-touch" as CFString
+  public static let prefKey: CFString = "TouchMode" as CFString
+
+  public static func read() -> PianoTouchMode {
+    var intVal: Int32 = 0
+    var intLen = MemoryLayout<Int32>.size
+    if sysctlbyname(sysctlName, &intVal, &intLen, nil, 0) == 0, intLen == MemoryLayout<Int32>.size {
+      return PianoTouchMode.fromSysctlInt(Int(intVal))
+    }
+    var strLen: Int = 0
+    if sysctlbyname(sysctlName, nil, &strLen, nil, 0) == 0, strLen > 0, strLen < 256 {
+      var buf = [CChar](repeating: 0, count: strLen + 1)
+      if sysctlbyname(sysctlName, &buf, &strLen, nil, 0) == 0,
+         let parsed = PianoTouchMode.fromText(String(cString: buf)) {
+        return parsed
+      }
+    }
+    CFPreferencesAppSynchronize(prefDomain)
+    if let val = CFPreferencesCopyAppValue(prefKey, prefDomain) as? String,
+       let parsed = PianoTouchMode.fromText(val) {
+      return parsed
+    }
+    var token: Int32 = NOTIFY_TOKEN_INVALID
+    if notify_register_check(notifyName, &token) == UInt32(NOTIFY_STATUS_OK), token != NOTIFY_TOKEN_INVALID {
+      defer { notify_cancel(token) }
+      var state: UInt64 = 0
+      if notify_get_state(token, &state) == UInt32(NOTIFY_STATUS_OK), state != 0 {
+        return (state & 0x1) == 0 ? .direct : .trackpad
+      }
+    }
+    return .direct
+  }
+
+  public static func write(_ mode: PianoTouchMode) {
+    CFPreferencesSetAppValue(prefKey, mode.rawString as CFString, prefDomain)
+    CFPreferencesAppSynchronize(prefDomain)
+
+    var v = Int32(mode.rawValue)
+    _ = sysctlbyname(sysctlName, nil, nil, &v, MemoryLayout<Int32>.size)
+
+    var token: Int32 = NOTIFY_TOKEN_INVALID
+    if notify_register_check(notifyName, &token) == UInt32(NOTIFY_STATUS_OK), token != NOTIFY_TOKEN_INVALID {
+      _ = notify_set_state(token, (1 << 8) | UInt64(mode.rawValue & 0x1))
+      notify_cancel(token)
+    }
+    DistributedNotificationCenter.default().postNotificationName(
+      Notification.Name(notifyName),
+      object: nil,
+      userInfo: [
+        "mode": mode.rawString,
+        "modeName": mode.rawString,
+        "index": mode.rawValue,
+        "modeIndex": mode.rawValue,
+      ],
+      deliverImmediately: true
+    )
+    notify_post(notifyName)
+  }
+}
+
+// MARK: - 2. On-Screen Keyboard Layout Mode (com.unixnu.piano-osk.mode)
+
+public enum PianoOskLayoutMode: Int, CaseIterable, Identifiable, Sendable {
+  case docked = 0
+  case split = 1
+  case floating = 2
+
+  public var id: Int { rawValue }
+
+  public var rawString: String {
+    switch self {
+    case .docked: return "docked"
+    case .split: return "split"
+    case .floating: return "floating"
+    }
+  }
+
+  public var shortTitle: String {
+    switch self {
+    case .docked: return PianoL10n.s(en: "Docked", zh: "自动停靠")
+    case .split: return PianoL10n.s(en: "Split Thumb", zh: "分裂拇指")
+    case .floating: return PianoL10n.s(en: "Floating Mini", zh: "悬浮迷你")
+    }
+  }
+
+  public var symbolName: String {
+    switch self {
+    case .docked: return "keyboard"
+    case .split: return "keyboard.onehanded.left"
+    case .floating: return "pip"
+    }
+  }
+
+  public static func fromText(_ raw: String?) -> PianoOskLayoutMode? {
+    guard let raw else { return nil }
+    switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "0", "docked", "auto", "bottom": return .docked
+    case "1", "split", "thumb": return .split
+    case "2", "floating", "mini", "float": return .floating
+    default: return nil
+    }
+  }
+
+  public static func fromNotifyState(_ state: UInt64) -> PianoOskLayoutMode {
+    switch Int(state & 0x3) {
+    case 1: return .split
+    case 2: return .floating
+    default: return .docked
+    }
+  }
+
+  public static func fromUserInfo(_ userInfo: [AnyHashable: Any]?) -> PianoOskLayoutMode? {
+    guard let userInfo else { return nil }
+    // Prefer unambiguous string keys ("mode" / "modeName": "docked" | "split" | "floating") first.
+    for key in ["mode", "modeName"] {
+      if let str = userInfo[key] as? String,
+         let parsed = fromText(str),
+         str.rangeOfCharacter(from: .letters) != nil {
+        return parsed
+      }
+    }
+    for key in ["modeIndex", "index", "mode"] {
+      if let num = userInfo[key] as? NSNumber,
+         let mode = PianoOskLayoutMode(rawValue: num.intValue) {
+        return mode
+      }
+      if let str = userInfo[key] as? String,
+         let parsed = fromText(str) {
+        return parsed
+      }
+    }
+    return nil
+  }
+}
+
+public enum PianoOskModeBridge {
+  public static let notifyName = "com.unixnu.piano-osk.mode"
+  public static let touchKeyboardDomain: CFString = "com.unixnu.piano.TouchKeyboard" as CFString
+  public static let oskDomain: CFString = "com.unixnu.piano-osk" as CFString
+  public static let layoutKey: CFString = "LayoutMode" as CFString
+  public static let splitKey: CFString = "split" as CFString
+
+  public static func notificationUserInfo(for mode: PianoOskLayoutMode) -> [String: Any] {
+    [
+      "mode": mode.rawString,
+      "modeName": mode.rawString,
+      "index": mode.rawValue,
+      "modeIndex": mode.rawValue,
+    ]
+  }
+
+  public static func read() -> PianoOskLayoutMode {
+    CFPreferencesAppSynchronize(touchKeyboardDomain)
+    CFPreferencesAppSynchronize(oskDomain)
+    if let s = CFPreferencesCopyAppValue(layoutKey, touchKeyboardDomain) as? String,
+       let parsed = PianoOskLayoutMode.fromText(s) {
+      return parsed
+    }
+    if let s = CFPreferencesCopyAppValue(layoutKey, oskDomain) as? String,
+       let parsed = PianoOskLayoutMode.fromText(s) {
+      return parsed
+    }
+    var token: Int32 = NOTIFY_TOKEN_INVALID
+    if notify_register_check(notifyName, &token) == UInt32(NOTIFY_STATUS_OK), token != NOTIFY_TOKEN_INVALID {
+      defer { notify_cancel(token) }
+      var state: UInt64 = 0
+      if notify_get_state(token, &state) == UInt32(NOTIFY_STATUS_OK), state != 0 {
+        return PianoOskLayoutMode.fromNotifyState(state)
+      }
+    }
+    var hasSplit: DarwinBoolean = false
+    let split = CFPreferencesGetAppBooleanValue(splitKey, touchKeyboardDomain, &hasSplit)
+    if hasSplit.boolValue && split {
+      return .split
+    }
+    return .docked
+  }
+
+  public static func write(_ mode: PianoOskLayoutMode) {
+    let raw = mode.rawString as CFString
+    let isSplit: CFBoolean = (mode == .split) ? kCFBooleanTrue : kCFBooleanFalse
+    CFPreferencesSetAppValue(layoutKey, raw, touchKeyboardDomain)
+    CFPreferencesSetAppValue(splitKey, isSplit, touchKeyboardDomain)
+    CFPreferencesAppSynchronize(touchKeyboardDomain)
+
+    CFPreferencesSetAppValue(layoutKey, raw, oskDomain)
+    CFPreferencesSetAppValue(splitKey, isSplit, oskDomain)
+    CFPreferencesAppSynchronize(oskDomain)
+
+    let stamp = (UInt64(Date().timeIntervalSince1970 * 1000) << 2) | UInt64(mode.rawValue & 0x3)
+    var token: Int32 = NOTIFY_TOKEN_INVALID
+    if notify_register_check(notifyName, &token) == UInt32(NOTIFY_STATUS_OK), token != NOTIFY_TOKEN_INVALID {
+      _ = notify_set_state(token, stamp)
+      notify_cancel(token)
+    }
+    DistributedNotificationCenter.default().postNotificationName(
+      Notification.Name(notifyName),
+      object: nil,
+      userInfo: notificationUserInfo(for: mode),
+      deliverImmediately: true
+    )
+    notify_post(notifyName)
+  }
+}
+
+// MARK: - 3. Touch Lock Screen (piano-unlock Status & Launcher)
+
+public struct PianoUnlockSnapshot: Equatable, Sendable {
+  public var installed: Bool
+  public var enabled: Bool
+  public var pinEnabled: Bool
+  public var patternEnabled: Bool
+  public var defaultMode: String
+
+  public init(
+    installed: Bool = false,
+    enabled: Bool = false,
+    pinEnabled: Bool = false,
+    patternEnabled: Bool = false,
+    defaultMode: String = "pin"
+  ) {
+    self.installed = installed
+    self.enabled = enabled
+    self.pinEnabled = pinEnabled
+    self.patternEnabled = patternEnabled
+    self.defaultMode = defaultMode
+  }
+
+  public var isActive: Bool {
+    enabled && (pinEnabled || patternEnabled)
+  }
+
+  public var subtitle: String {
+    if isActive {
+      if pinEnabled && patternEnabled {
+        return PianoL10n.s(en: "PIN + Pattern On", zh: "PIN + 手势已启用")
+      }
+      if patternEnabled || defaultMode == "pattern" {
+        return PianoL10n.s(en: "3×3 Pattern On", zh: "九宫格手势已启用")
+      }
+      return PianoL10n.s(en: "Numeric PIN On", zh: "数字 PIN 已启用")
+    }
+    if installed {
+      return PianoL10n.s(en: "Set PIN / Pattern", zh: "点击设置 PIN / 手势")
+    }
+    return PianoL10n.s(en: "Lock Screen Prefs", zh: "点击打开锁屏设置")
+  }
+
+  public static func parseDictionary(_ dict: [String: Any], installedFallback: Bool = true) -> PianoUnlockSnapshot {
+    func flag(_ keys: [String]) -> Bool? {
+      for k in keys {
+        if let b = dict[k] as? Bool { return b }
+        if let n = dict[k] as? NSNumber { return n.intValue != 0 }
+        if let s = (dict[k] as? String)?.lowercased() {
+          if s == "on" || s == "true" || s == "1" || s == "enabled" { return true }
+          if s == "off" || s == "false" || s == "0" || s == "disabled" { return false }
+        }
+      }
+      return nil
+    }
+    let pin = flag(["pinEnabled", "PinEnabled", "hasPin", "pin_enrolled"]) ?? false
+    let pat = flag(["patternEnabled", "PatternEnabled", "hasPattern", "pattern_enrolled"]) ?? false
+    let en = flag(["authdbEnabled", "enabled", "Enabled", "UnlockEnabled"]) ?? (pin || pat)
+    let defMode = (dict["defaultMode"] as? String ?? dict["DefaultMode"] as? String ?? (pat && !pin ? "pattern" : "pin")).lowercased()
+    return PianoUnlockSnapshot(
+      installed: installedFallback || en || pin || pat,
+      enabled: en,
+      pinEnabled: pin,
+      patternEnabled: pat,
+      defaultMode: defMode == "pattern" ? "pattern" : "pin"
+    )
+  }
+
+  public static func parseJSON(_ data: Data) -> PianoUnlockSnapshot? {
+    guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+      return nil
+    }
+    return parseDictionary(obj, installedFallback: true)
+  }
+}
+
+public enum PianoUnlockBridge {
+  public static let notifyName = "com.unixnu.piano-unlock.changed"
+  public static let primarySocketPath = "/var/run/piano-unlock.sock"
+  public static let fallbackSocketPath = "/var/run/com.unixnu.piano-unlock.sock"
+  public static let socketPaths = [
+    primarySocketPath,
+    fallbackSocketPath,
+  ]
+  public static let statusFiles = [
+    "/private/var/db/piano-unlock/status.json",
+    "/private/var/run/piano-unlock.json",
+  ]
+  public static let plistPaths = [
+    "/Library/Preferences/com.unixnu.piano-unlock.plist",
+    "/Library/Preferences/org.unixnu.piano-unlock.plist",
+  ]
+  public static let appCandidates = [
+    "/Applications/PianoUnlock.app",
+    "/Applications/PianoUnlockSettings.app",
+  ]
+  public static let prefPaneCandidates = [
+    "/Library/PreferencePanes/PianoUnlock.prefPane",
+  ]
+  public static let daemonCandidates = [
+    "/usr/local/libexec/piano-unlockd",
+    "/usr/local/libexec/piano-unlock",
+    "/usr/local/bin/piano-unlock",
+  ]
+
+  public static func isInstalled(fileManager fm: FileManager = .default) -> Bool {
+    for p in appCandidates + prefPaneCandidates + daemonCandidates + socketPaths {
+      if Darwin.access(p, F_OK) == 0 || fm.fileExists(atPath: p) { return true }
+    }
+    return false
+  }
+
+  public static func querySocketStatus(path: String) -> PianoUnlockSnapshot? {
+    let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    defer { Darwin.close(fd) }
+
+    var tv = timeval(tv_sec: 0, tv_usec: 60_000)
+    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let utf8 = Array(path.utf8CString)
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+    guard utf8.count <= maxLen else { return nil }
+    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+      for (i, c) in utf8.enumerated() {
+        raw[i] = UInt8(bitPattern: c)
+      }
+    }
+    let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let connected = withUnsafePointer(to: &addr) { ptr in
+      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+        Darwin.connect(fd, sa, addrLen)
+      }
+    }
+    guard connected == 0 else { return nil }
+
+    let req = "{\"cmd\":\"status\"}\n"
+    let sent = req.withCString { cstr in
+      Darwin.send(fd, cstr, strlen(cstr), 0)
+    }
+    guard sent > 0 else { return nil }
+
+    var buf = [UInt8](repeating: 0, count: 2048)
+    let n = Darwin.recv(fd, &buf, buf.count - 1, 0)
+    guard n > 0 else { return nil }
+    let line = Data(buf[0..<n]).split(separator: 0x0A).first.map { Data($0) } ?? Data(buf[0..<n])
+    return PianoUnlockSnapshot.parseJSON(line)
+  }
+
+  public static func probe(
+    socketPaths: [String] = socketPaths,
+    statusFiles: [String] = statusFiles,
+    plistPaths: [String] = plistPaths,
+    includeHomePlist: Bool = true
+  ) -> PianoUnlockSnapshot {
+    let fm = FileManager.default
+    let installed = isInstalled(fileManager: fm)
+
+    for sock in socketPaths {
+      if let snap = querySocketStatus(path: sock) {
+        return snap
+      }
+    }
+    for jf in statusFiles where fm.isReadableFile(atPath: jf) {
+      if let data = try? Data(contentsOf: URL(fileURLWithPath: jf)),
+         let snap = PianoUnlockSnapshot.parseJSON(data) {
+        return snap
+      }
+    }
+    var candidatePlists = plistPaths
+    if includeHomePlist {
+      candidatePlists.append(
+        (fm.homeDirectoryForCurrentUser.path as NSString)
+          .appendingPathComponent("Library/Preferences/com.unixnu.piano-unlock.plist")
+      )
+    }
+    for pl in candidatePlists where fm.isReadableFile(atPath: pl) {
+      if let data = try? Data(contentsOf: URL(fileURLWithPath: pl)),
+         let obj = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] {
+        return PianoUnlockSnapshot.parseDictionary(obj, installedFallback: installed)
+      }
+    }
+    return PianoUnlockSnapshot(installed: installed)
+  }
+
+  @MainActor
+  public static func openSettings(preferredMode: String? = nil) {
+    let fm = FileManager.default
+    for appPath in appCandidates where fm.fileExists(atPath: appPath) {
+      let cfg = NSWorkspace.OpenConfiguration()
+      cfg.activates = true
+      if let mode = preferredMode {
+        cfg.arguments = ["--mode", mode]
+      }
+      NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: cfg, completionHandler: nil)
+      return
+    }
+    for panePath in prefPaneCandidates where fm.fileExists(atPath: panePath) {
+      NSWorkspace.shared.open(URL(fileURLWithPath: panePath))
+      return
+    }
+    if let url = URL(string: "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension") {
+      NSWorkspace.shared.open(url)
+    }
+  }
+}
+
+// MARK: - 4. ProMotion Refresh Rate Presets (60Hz / 120Hz / 144Hz + piano-panel-rate sync)
+
+public enum PianoRefreshPreset: Int, CaseIterable, Identifiable, Sendable {
+  case power60 = 60
+  case balanced120 = 120
+  case max144 = 144
+
+  public var id: Int { rawValue }
+
+  public var shortTitle: String {
+    switch self {
+    case .power60: return PianoL10n.s(en: "Saver 60Hz", zh: "省电 60Hz")
+    case .balanced120: return PianoL10n.s(en: "Adaptive 120Hz", zh: "均衡 120Hz")
+    case .max144: return PianoL10n.s(en: "Max 144Hz", zh: "满血 144Hz")
+    }
+  }
+
+  public var fullTitle: String {
+    switch self {
+    case .power60: return PianoL10n.s(en: "Power Saver 60Hz", zh: "省电 60Hz")
+    case .balanced120: return PianoL10n.s(en: "Balanced Adaptive 120Hz", zh: "均衡自适应 120Hz")
+    case .max144: return PianoL10n.s(en: "Full Speed 144Hz", zh: "满血 144Hz")
+    }
+  }
+
+  public var subtitle: String {
+    switch self {
+    case .power60: return PianoL10n.s(en: "Extended battery endurance", zh: "静态阅读与超长续航")
+    case .balanced120: return PianoL10n.s(en: "Smooth daily ProMotion", zh: "日常丝滑与功耗均衡")
+    case .max144: return PianoL10n.s(en: "3.2K 144Hz peak responsiveness", zh: "3.2K 满帧极致跟手")
+    }
+  }
+
+  public var symbolName: String {
+    switch self {
+    case .power60: return "leaf.fill"
+    case .balanced120: return "sparkles"
+    case .max144: return "bolt.horizontal.fill"
+    }
+  }
+}
+
+public struct PianoDisplayModeCandidate: Equatable, Sendable {
+  public let width: Int
+  public let height: Int
+  public let pixelWidth: Int
+  public let pixelHeight: Int
+  public let refreshRate: Double
+
+  public init(width: Int, height: Int, pixelWidth: Int, pixelHeight: Int, refreshRate: Double) {
+    self.width = width
+    self.height = height
+    self.pixelWidth = pixelWidth
+    self.pixelHeight = pixelHeight
+    self.refreshRate = refreshRate
+  }
+}
+
+public enum PianoProMotionCore {
+  public static func nearestPreset(forRefreshHz hz: Double) -> PianoRefreshPreset {
+    if hz <= 0 { return .balanced120 }
+    if hz < 90.0 { return .power60 }
+    if hz < 132.0 { return .balanced120 }
+    return .max144
+  }
+
+  public static func selectModeIndex(
+    candidates: [PianoDisplayModeCandidate],
+    currentWidth: Int,
+    currentHeight: Int,
+    currentPixelWidth: Int,
+    currentPixelHeight: Int,
+    targetHz: Int
+  ) -> Int? {
+    let target = Double(targetHz)
+    // Pass 1: exact logical + exact HiDPI pixel backing match (same rule as piano-panel-rate.c).
+    if let exact = candidates.firstIndex(where: {
+      $0.width == currentWidth &&
+      $0.height == currentHeight &&
+      $0.pixelWidth == currentPixelWidth &&
+      $0.pixelHeight == currentPixelHeight &&
+      abs($0.refreshRate - target) < 1.0
+    }) {
+      return exact
+    }
+    // Pass 2: logical resolution match preferring highest pixelWidth (HiDPI).
+    var bestIdx: Int? = nil
+    var bestPixels = -1
+    for (i, c) in candidates.enumerated() {
+      guard c.width == currentWidth, c.height == currentHeight, abs(c.refreshRate - target) < 1.0 else {
+        continue
+      }
+      if c.pixelWidth > bestPixels {
+        bestPixels = c.pixelWidth
+        bestIdx = i
+      }
+    }
+    return bestIdx
+  }
+}
+
+public enum PianoProMotionBridge {
+  public static let panelRateDomains: [CFString] = [
+    "com.unixnu.piano-panel-rate" as CFString,
+    "piano-panel-rate" as CFString,
+  ]
+  public static let preferredRateKey: CFString = "PreferredRefreshRate" as CFString
+  public static let displaysSeenKey: CFString = "DisplaysSeen" as CFString
+  public static let notifyName = "com.unixnu.piano-panel-rate.changed"
+
+  public static func resolveBuiltinDisplayID() -> CGDirectDisplayID {
+    var ids = [CGDirectDisplayID](repeating: kCGNullDirectDisplay, count: 16)
+    var count: UInt32 = 0
+    guard CGGetOnlineDisplayList(16, &ids, &count) == .success, count > 0 else {
+      return CGMainDisplayID()
+    }
+    for i in 0..<Int(count) where CGDisplayIsBuiltin(ids[i]) != 0 {
+      return ids[i]
+    }
+    return CGMainDisplayID()
+  }
+
+  /// Computes the sorted online display UUID signature identical to `piano-panel-rate.c` `copyDisplays()`.
+  public static func currentDisplaysSignature() -> String? {
+    var ids = [CGDirectDisplayID](repeating: kCGNullDirectDisplay, count: 16)
+    var count: UInt32 = 0
+    guard CGGetOnlineDisplayList(16, &ids, &count) == .success, count > 0 else {
+      return nil
+    }
+    var uuidStrings: [String] = []
+    for i in 0..<Int(count) {
+      if let u = CGDisplayCreateUUIDFromDisplayID(ids[i])?.takeRetainedValue(),
+         let s = CFUUIDCreateString(kCFAllocatorDefault, u) as String? {
+        uuidStrings.append(s)
+      }
+    }
+    guard !uuidStrings.isEmpty else { return nil }
+    uuidStrings.sort()
+    return uuidStrings.joined()
+  }
+
+  public static func readCurrentRefreshHz(fallbackLiveHz: Double = 0) -> Double {
+    let panel = resolveBuiltinDisplayID()
+    if let mode = CGDisplayCopyDisplayMode(panel), mode.refreshRate >= 30.0 {
+      return mode.refreshRate
+    }
+    if fallbackLiveHz >= 30.0 {
+      return fallbackLiveHz
+    }
+    let dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoDpu"))
+    if dpu != 0 {
+      defer { IOObjectRelease(dpu) }
+      if let num = IORegistryEntryCreateCFProperty(dpu, "piano-dpu-refresh-mhz" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber {
+        let hz = num.doubleValue * 0.001
+        if hz >= 30.0 { return hz }
+      }
+    }
+    for dom in panelRateDomains {
+      CFPreferencesAppSynchronize(dom)
+      if let num = CFPreferencesCopyAppValue(preferredRateKey, dom) as? NSNumber, num.doubleValue >= 30.0 {
+        return num.doubleValue
+      }
+    }
+    return 120.0
+  }
+
+  public static func persistPresetChoice(_ preset: PianoRefreshPreset) {
+    let num = NSNumber(value: preset.rawValue)
+    let sig = currentDisplaysSignature()
+    for dom in panelRateDomains {
+      CFPreferencesAppSynchronize(dom)
+      CFPreferencesSetAppValue(preferredRateKey, num, dom)
+      if let sig {
+        var seen = (CFPreferencesCopyAppValue(displaysSeenKey, dom) as? [String]) ?? []
+        if !seen.contains(sig) {
+          seen.append(sig)
+          CFPreferencesSetAppValue(displaysSeenKey, seen as CFArray, dom)
+        }
+      }
+      CFPreferencesAppSynchronize(dom)
+    }
+    notify_post(notifyName)
+  }
+
+  @discardableResult
+  public static func applyPreset(_ preset: PianoRefreshPreset) -> Bool {
+    persistPresetChoice(preset)
+    let panel = resolveBuiltinDisplayID()
+    guard let cur = CGDisplayCopyDisplayMode(panel) else {
+      return false
+    }
+    if abs(cur.refreshRate - Double(preset.rawValue)) < 1.0 {
+      return true
+    }
+    let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
+    guard let modes = CGDisplayCopyAllDisplayModes(panel, opts) as? [CGDisplayMode], !modes.isEmpty else {
+      return false
+    }
+    let candidates = modes.map {
+      PianoDisplayModeCandidate(
+        width: $0.width,
+        height: $0.height,
+        pixelWidth: $0.pixelWidth,
+        pixelHeight: $0.pixelHeight,
+        refreshRate: $0.refreshRate
+      )
+    }
+    guard let idx = PianoProMotionCore.selectModeIndex(
+      candidates: candidates,
+      currentWidth: cur.width,
+      currentHeight: cur.height,
+      currentPixelWidth: cur.pixelWidth,
+      currentPixelHeight: cur.pixelHeight,
+      targetHz: preset.rawValue
+    ) else {
+      return false
+    }
+
+    var cfg: CGDisplayConfigRef?
+    guard CGBeginDisplayConfiguration(&cfg) == .success, let cfg else {
+      return false
+    }
+    guard CGConfigureDisplayWithDisplayMode(cfg, panel, modes[idx], nil) == .success else {
+      CGCancelDisplayConfiguration(cfg)
+      return false
+    }
+    return CGCompleteDisplayConfiguration(cfg, .permanently) == .success
+  }
+}
+
+// MARK: - 5. Auto-Rotate Bridge (com.unixnu.piano-rotated)
+
+public enum PianoAutoRotateBridge {
+  public static let domain: CFString = "com.unixnu.piano-rotated" as CFString
+  public static let lockedKey: CFString = "Locked" as CFString
+  public static let notifyName = "com.unixnu.piano-rotated.prefs"
+
+  public static func readEnabled() -> Bool {
+    CFPreferencesAppSynchronize(domain)
+    var valid: DarwinBoolean = false
+    let locked = CFPreferencesGetAppBooleanValue(lockedKey, domain, &valid)
+    if !valid.boolValue {
+      return true // piano-rotated starts unlocked (auto-rotate ON) by default
+    }
+    return !locked
+  }
+
+  public static func setEnabled(_ enabled: Bool) {
+    let locked: CFBoolean = enabled ? kCFBooleanFalse : kCFBooleanTrue
+    CFPreferencesSetAppValue(lockedKey, locked, domain)
+    CFPreferencesAppSynchronize(domain)
+    notify_post(notifyName)
+  }
+}

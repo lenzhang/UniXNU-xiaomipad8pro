@@ -18,8 +18,8 @@ static const CGFloat kPillRadius = 6.0;
 static const CGFloat kIconRadius = 9.0;
 static const CGFloat kTileHeightCC = 48.0;
 static const CGFloat kTorchBarHeight = 24.0;
-static const CGFloat kBootStripHeight = 62.0;
-static const CGFloat kBootStripPendingHeight = 86.0;
+static const CGFloat kBootStripHeight = 94.0;
+static const CGFloat kBootStripPendingHeight = 118.0;
 static const CGFloat kDrawerToggleHeight = 30.0;
 static const CGFloat kBrandBarHeight = 30.0;
 static NSString *const kRepoURLString = @"https://github.com/lenzhang/UniXNU-xiaomipad8pro";
@@ -254,6 +254,7 @@ static void drawTinted(NSImage *image, NSRect rect, NSColor *color) {
         _lidSleepOnBattery = YES;
         _powerKeyDisplayOff = YES;
         _autoBrightnessOn = YES;
+        _autoDeepSleepOn = YES;
         _backlightRequested = -1;
     }
     return self;
@@ -1030,6 +1031,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     // Dashboard
     ErhaiFlippedView *_dashboardGroup;
     ErhaiAlertBannerView *_alertBanner;
+    ErhaiFlippedView *_controlCenterBox;
 
     // 2x2 quick control tiles + conditional torch brightness bar
     ErhaiFlippedView *_tileGrid;
@@ -1087,6 +1089,8 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     ErhaiPillView *_pendingCancelPill;
     ErhaiPillView *_bootHyperBtn;
     ErhaiPillView *_bootUbuntuBtn;
+    ErhaiPillView *_bootMacBtn;
+    ErhaiPillView *_bootFastbootBtn;
     ErhaiPillView *_bootUpgradeBtn;
 
     // Legacy hosted slots (nil in production Piano Monitor; kept for panel_events.m contract)
@@ -1257,7 +1261,12 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     };
     [_dashboardGroup addSubview:_alertBanner];
 
-    // 2x2 quick control tiles
+    // Unified macOS 27 Liquid Glass quick-control grid (hosted SwiftUI view from PianoServices)
+    _controlCenterBox = [[ErhaiFlippedView alloc] initWithFrame:NSZeroRect];
+    if (_controlCenterView) [_controlCenterBox addSubview:_controlCenterView];
+    [_dashboardGroup addSubview:_controlCenterBox];
+
+    // 2x2 quick control tiles (legacy fallback when _controlCenterView is nil in bare Objective-C tests)
     _tileGrid = [[ErhaiFlippedView alloc] initWithFrame:NSZeroRect];
     [_dashboardGroup addSubview:_tileGrid];
 
@@ -1407,7 +1416,18 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _bootUbuntuBtn.onAction = ^{ [weakSelf triggerBootID:@"ubuntu"]; };
     [_switchCard addSubview:_bootUbuntuBtn];
 
+    _bootMacBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleNeutral];
+    _bootMacBtn.text = L(@"cc.boot.macos");
+    _bootMacBtn.onAction = ^{ [weakSelf triggerBootID:@"macos"]; };
+    [_switchCard addSubview:_bootMacBtn];
+
+    _bootFastbootBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleNeutral];
+    _bootFastbootBtn.text = L(@"cc.boot.fastboot");
+    _bootFastbootBtn.onAction = ^{ [weakSelf triggerBootID:@"fastboot"]; };
+    [_switchCard addSubview:_bootFastbootBtn];
+
     _bootUpgradeBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleAccentSubtle];
+    _bootUpgradeBtn.symbolName = @"icloud.and.arrow.down";
     _bootUpgradeBtn.text = L(@"cc.boot.upgrade");
     _bootUpgradeBtn.onAction = ^{
         ErhaiStatusPopoverController *s = weakSelf;
@@ -1930,10 +1950,11 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     if (_piano.directInferDetail) [buf appendFormat:@"DirectInfer: %@\n", _piano.directInferDetail];
     if (_piano.keyboardLinkFailed) [buf appendString:@"KeyboardLink: FAILED\n"];
     if (_piano.powerSettingsAvailable) {
-        [buf appendFormat:@"TabletPolicy: LidBattery=%@ PowerKey=%@ AutoBrightness=%@\n",
+        [buf appendFormat:@"TabletPolicy: LidBattery=%@ PowerKey=%@ AutoBrightness=%@ AutoDeepSleep=%@\n",
          _piano.lidSleepOnBattery ? @"sleep" : @"displayOff",
          _piano.powerKeyDisplayOff ? @"displayOff" : @"sleep",
-         _piano.autoBrightnessOn ? @"on" : @"off"];
+         _piano.autoBrightnessOn ? @"on" : @"off",
+         _piano.autoDeepSleepOn ? @"on" : @"off"];
     }
     if (_piano.policyText.length) [buf appendFormat:@"Policy: %@\n", _piano.policyText];
 
@@ -2046,6 +2067,25 @@ static CGFloat layoutHosted(NSView *view) {
     CGFloat h = ceil(view.fittingSize.height);
     view.frame = NSMakeRect(kInset, kInset, width, h);
     return h + 2 * kInset;
+}
+
+static CGFloat layoutHostedFullWidth(NSView *view) {
+    if (!view) return 0.0;
+    CGFloat width = kInnerWidth;
+    [view setFrameSize:NSMakeSize(width, NSHeight(view.frame))];
+    CGFloat h = ceil(view.fittingSize.height);
+    view.frame = NSMakeRect(0.0, 0.0, width, h);
+    return h;
+}
+
+- (void)setControlCenterView:(NSView *)controlCenterView {
+    if (_controlCenterView == controlCenterView) return;
+    [_controlCenterView removeFromSuperview];
+    _controlCenterView = controlCenterView;
+    if (_controlCenterBox && controlCenterView) {
+        [_controlCenterBox addSubview:controlCenterView];
+    }
+    if (self.isViewLoaded) [self relayout];
 }
 
 - (BOOL)hasPlatformUpdate {
@@ -2161,12 +2201,14 @@ static CGFloat layoutHosted(NSView *view) {
     _bootHintLabel.hidden = pending;
     _bootHintLabel.stringValue = _bootStatus ?: @"";
 
-    CGFloat w1 = floor((width - 2 * 6.0) * 0.30);
-    CGFloat w2 = floor((width - 2 * 6.0) * 0.30);
-    CGFloat w3 = width - 2 * 6.0 - w1 - w2;
-    _bootHyperBtn.frame = NSMakeRect(kInset, btnY, w1, 28.0);
-    _bootUbuntuBtn.frame = NSMakeRect(kInset + w1 + 6.0, btnY, w2, 28.0);
-    _bootUpgradeBtn.frame = NSMakeRect(kInset + w1 + w2 + 12.0, btnY, w3, 28.0);
+    CGFloat gap = 6.0;
+    CGFloat cellW = floor((width - 3 * gap) / 4.0);
+    CGFloat lastW = width - 3 * (cellW + gap);
+    _bootHyperBtn.frame = NSMakeRect(kInset, btnY, cellW, 26.0);
+    _bootUbuntuBtn.frame = NSMakeRect(kInset + (cellW + gap), btnY, cellW, 26.0);
+    _bootMacBtn.frame = NSMakeRect(kInset + 2 * (cellW + gap), btnY, cellW, 26.0);
+    _bootFastbootBtn.frame = NSMakeRect(kInset + 3 * (cellW + gap), btnY, lastW, 26.0);
+    _bootUpgradeBtn.frame = NSMakeRect(kInset, btnY + 32.0, width, 28.0);
     return pending ? kBootStripPendingHeight : kBootStripHeight;
 }
 
@@ -2224,7 +2266,8 @@ static CGFloat layoutHosted(NSView *view) {
 }
 
 - (CGFloat)layoutDashboard {
-    BOOL showTorchBar = _piano.torchAvailable && _piano.torchLevelMa > 0;
+    BOOL hasGlassGrid = (_controlCenterView != nil);
+    BOOL showTorchBar = !hasGlassGrid && _piano.torchAvailable && _piano.torchLevelMa > 0;
     _packsToggleBtn.style = (_drawer == ErhaiDrawerPacks) ? ErhaiPillStyleDarkActive : ErhaiPillStyleCard;
     _telemetryToggleBtn.style = (_drawer == ErhaiDrawerTelemetry) ? ErhaiPillStyleDarkActive : ErhaiPillStyleCard;
     _packsToggleBtn.badgeDot = [self hasPlatformUpdate] || _toolUpdateAvailable;
@@ -2232,6 +2275,7 @@ static CGFloat layoutHosted(NSView *view) {
 
     NSArray<NSView *> *cards = @[
         _alertBanner,
+        _controlCenterBox,
         _tileGrid,
         _torchBar,
         _powerCard,
@@ -2245,9 +2289,11 @@ static CGFloat layoutHosted(NSView *view) {
         _aboutDrawer,
         _brandFooter,
     ];
-    CGFloat tileGridH = kTileHeightCC * 2 + kGap;
+    CGFloat glassGridH = hasGlassGrid ? layoutHostedFullWidth(_controlCenterView) : 0.0;
+    CGFloat tileGridH = hasGlassGrid ? 0.0 : (kTileHeightCC * 2 + kGap);
     CGFloat heights[] = {
         [self layoutAlertBanner],
+        glassGridH,
         tileGridH,
         showTorchBar ? kTorchBarHeight : 0.0,
         [self layoutPowerCard],
@@ -2406,13 +2452,17 @@ static CGFloat layoutHosted(NSView *view) {
 }
 
 - (void)syncBootButtons {
-    BOOL hasAndroid = NO, hasUbuntu = NO;
+    BOOL hasAndroid = NO, hasUbuntu = NO, hasMac = NO, hasFastboot = NO;
     for (ErhaiBootTarget *t in _bootTargets) {
         if ([t.identifier isEqualToString:@"android"]) hasAndroid = YES;
         if ([t.identifier isEqualToString:@"ubuntu"]) hasUbuntu = YES;
+        if ([t.identifier isEqualToString:@"macos"]) hasMac = YES;
+        if ([t.identifier isEqualToString:@"fastboot"]) hasFastboot = YES;
     }
     _bootHyperBtn.enabled = hasAndroid;
     _bootUbuntuBtn.enabled = hasUbuntu;
+    _bootMacBtn.enabled = hasMac;
+    _bootFastbootBtn.enabled = hasFastboot;
     _bootUpgradeBtn.enabled = YES;
 }
 
