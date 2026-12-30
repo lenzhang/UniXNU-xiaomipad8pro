@@ -26,7 +26,13 @@ nice -n 19 xcrun swiftc -j 2 -target arm64e-apple-macos14.0 -enable-bare-slash-r
   "$monitor/MonitorCore.swift" "$monitor/Panel/PianoControlCenterCore.swift" "$monitor/Feedback/"*.swift "$work/PianoFeedbackEndpoint.swift" "$here/feedback_tests.swift" \
   -framework AppKit -framework IOKit -framework SystemConfiguration -o "$work/feedback_tests"
 python3 -B "$here/inbox.py" "$work/inbox" & server=$!
-for _ in $(seq 100); do [ -s "$work/inbox" ] && break; sleep 0.05; done
+# Until it has written its address, or is gone: on a busy host its imports alone took more than 5 s.
+SECONDS=0
+until [ -s "$work/inbox" ]; do
+  kill -0 "$server" 2>/dev/null || { status=0; wait "$server" || status=$?; server=; echo "inbox.py ended (status $status) before it wrote its address" >&2; exit 1; }
+  [ "$SECONDS" -lt 120 ] || { echo "inbox.py runs but has not written its address in 120 s" >&2; exit 1; }
+  sleep 0.05
+done
 url=$(cat "$work/inbox")
 nice -n 19 "$work/feedback_tests" "$root/tooling/feedback/pii-vectors.json" "$work" "$url" "$url/refuse"
 # One report arrived: the others were refused, and the redirect was not followed.
