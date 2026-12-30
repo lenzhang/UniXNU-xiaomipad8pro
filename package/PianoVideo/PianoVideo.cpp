@@ -1603,19 +1603,13 @@ static void videoBurstReset()
 static void videoBurstEnd(unsigned slot)
 {
   if (slot >= stream::kMaxNativeSessions) return;
-  gBurst.slot[slot] = {};
+  gBurst.end(nowUs(), slot);
   videoBurstUpdate();
 }
 static void videoBurstSubmit(unsigned slot, uint32_t mbpf)
 {
   if (slot >= stream::kMaxNativeSessions) return;
-  gBurst.slot[slot].submit(nowUs(), mbpf);
-  videoBurstUpdate();
-}
-static void videoBurstComplete(unsigned slot)
-{
-  if (slot >= stream::kMaxNativeSessions) return;
-  gBurst.slot[slot].complete();
+  gBurst.submit(nowUs(), slot, mbpf);
   videoBurstUpdate();
 }
 
@@ -1664,7 +1658,8 @@ static void videoClockEvaluate(bool thermal = false)
   videoClockThermalActive(l.sessions != 0);
   if (thermal && !l.sessions) return;    // an already-running call can arrive after the last close
   __atomic_store_n(&gVideoMemKbps, uint64_t(l.kbps), __ATOMIC_RELAXED);
-
+  // The memory's raise comes before the core's clock, its lower after it (videoBurstUpdate below).
+  if (const uint32_t kbps = VideoBurst::bandwidth(l.kbps, gBurstDdr); kbps > gVideoDdrHeld) (void)videoDdrEvaluate(kbps);
   if (thermal) __atomic_add_fetch(&gVideoClockThermalEvals, 1ull, __ATOMIC_RELAXED);
   gVideoClockWanted = oppForLoad(l.hz);
   // Last close drops clock and DDR demand synchronously. Failed DDR updates
@@ -2115,10 +2110,7 @@ extern "C" int piano_video_native_encoder_take(uint32_t sid, uint8_t *out, uint3
   EncoderTransaction *tx = nativeEncoder(sid);
   if (!tx || !size || !timestamp) return kErrArgument;
   const int rc = tx->takeStream(out, cap, *size, *timestamp);
-  if (!rc) {
-    videoBurstComplete(unsigned(gNative.find(sid, stream::Kind::Encode)));
-    gBringup.life.output();
-  }
+  if (!rc) gBringup.life.output();
   return rc;
 }
 extern "C" int piano_video_native_encoder_drain(uint32_t sid)
@@ -2417,7 +2409,6 @@ extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
     if(o.directMode){o.armed=-1;o.armedDirect=false;}   // the armed slot was consumed with the drop
     *frame=native::Frame{};
     frame->token=f.token;frame->noOutput=true;
-    videoBurstComplete(o.slot);
     note("V6 native no-output session %08x token %llu attributed-drop 1",sid,(unsigned long long)f.token);
     return 0;
   }
@@ -2505,7 +2496,6 @@ extern "C" int piano_video_native_frame_release(uint32_t sid,native::Frame *fram
   const auto index=frame->index;const auto token=frame->token;
   if (frame->cpu) o.core.hw.dropRawView(o.mem.arena, index);
   o.loans[index]->release();o.loans[index]=nullptr;*frame=native::Frame{};
-  videoBurstComplete(o.slot);
   return o.tx.releaseOutput(index,token);
 }
 // ------------------------------------------------------------------------------------------------ direct output (VideoDirect.h)

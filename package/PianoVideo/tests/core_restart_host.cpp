@@ -161,7 +161,6 @@ bool videoDdrEvaluate(uint32_t kbps) { ddrFloor = kbps; return true; }
 [[maybe_unused]] void videoBurstReset() { CHECK(lockDepth == 1); }
 void videoBurstEnd(unsigned slot) { CHECK(lockDepth == 1 && slot < stream::kMaxNativeSessions); }
 void videoBurstSubmit(unsigned slot, uint32_t) { CHECK(lockDepth == 1 && slot < stream::kMaxNativeSessions); }
-[[maybe_unused]] void videoBurstComplete(unsigned slot) { CHECK(lockDepth == 1 && slot < stream::kMaxNativeSessions); }
 void videoClockThermalActive(bool on) { thermalWatch = on; }
 void videoClockEvaluate() { if (gBringup.firstHfi && !gBringup.quarantineReason) CHECK(gBringup.domainPowerReady()); }
 }   // namespace

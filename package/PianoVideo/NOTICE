@@ -15,6 +15,7 @@ https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/354
 d1573c441a58857fd1d047cf51cf9fd2302d3991
 board/opd2515/package/qcom_iris/kernel/{VtHost.cpp,VtWire.h}
 board/opd2515/package/{Opd2515PowerProto.h,Opd2515ThermalPower.cpp}
-VideoBurst.h and PianoVideo.cpp adapt the idea of per-session pace and
-a temporary 2016 MHz request. Piano counts accepted hardware work, treats
-4K separately, and releases on retirement and a bounded stall timeout.
+VideoBurst.h and PianoVideo.cpp adapt the idea of a submission pace and
+a temporary 2016 MHz request. Piano counts accepted hardware work of all
+sessions in macroblocks per second and releases on drain, close, sleep, a
+thermal block and a bounded hold after the last qualifying submission.
