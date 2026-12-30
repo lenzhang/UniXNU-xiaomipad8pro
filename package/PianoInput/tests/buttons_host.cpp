@@ -10,6 +10,7 @@
 #include "KeyCombo.h"
 #include "PowerKey.h"
 #include "KeySim.h"
+#include "VolumeOrientation.h"
 #include <cstdio>
 #include <map>
 #include <vector>
@@ -267,6 +268,8 @@ struct KeyRun {
   Debounce d;
   KeyCombo c;
   PowerKey k;
+  VolumeOrientation orient{90};
+  int rotation = 90;
   uint8_t sent = 0;
   bool policyThere = true, policyTakes = true, lit = true;
   uint8_t mask = kKeysAll;
@@ -284,8 +287,10 @@ struct KeyRun {
     const bool hold = k.starts(power) && (mask & kKeyPower) && policyThere;
     uint32_t held = 0;
     const PowerStep step = k.update(power, hold, t, &held, ponValid);
-    const uint8_t report = k.report(combo.keys, mask);
-    if (combo.pulseNear) reports.push_back({t, sent = uint8_t(report | (kKeyNearVolume & mask))});
+    uint8_t mappedNear = kKeyNearVolume;
+    const uint8_t mappedKeys = orient.mapReportKeys(down, combo.keys, combo.pulseNear, rotation, kKeyNearVolume, &mappedNear);
+    const uint8_t report = k.report(mappedKeys, mask);
+    if (combo.pulseNear) reports.push_back({t, sent = uint8_t(report | (mappedNear & mask))});
     if (step == PowerStep::ask) {
       asks.push_back({t, held});
       if (!policyTakes) {
@@ -673,6 +678,92 @@ static void testInputIrq()
 
 }
 
+static void testVolumeOrientation()
+{
+  CHECK(validRotationDegrees(0) && validRotationDegrees(90) && validRotationDegrees(180) && validRotationDegrees(270));
+  CHECK(!validRotationDegrees(-90) && !validRotationDegrees(45) && !validRotationDegrees(360));
+  CHECK(volumeSwappedForRotation(0) && !volumeSwappedForRotation(90) &&
+        !volumeSwappedForRotation(180) && volumeSwappedForRotation(270));
+
+  // Upper/right physical volume button in each orientation must always emit kKeyVolumeUp,
+  // and lower/left physical volume button must always emit kKeyVolumeDown.
+  struct Case {
+    int degrees;
+    uint8_t upperOrRightRaw;
+    uint8_t lowerOrLeftRaw;
+  };
+  constexpr Case kCases[] = {
+    {0, kKeyVolumeDown, kKeyVolumeUp},     // top edge: right is raw Vol-, left is raw Vol+
+    {90, kKeyVolumeUp, kKeyVolumeDown},    // right edge: upper is raw Vol+, lower is raw Vol-
+    {180, kKeyVolumeUp, kKeyVolumeDown},   // bottom edge: right is raw Vol+, left is raw Vol-
+    {270, kKeyVolumeDown, kKeyVolumeUp},   // left edge: upper is raw Vol-, lower is raw Vol+
+  };
+  for (const Case &tc : kCases) {
+    CHECK(remapVolumeKeys(tc.upperOrRightRaw, tc.degrees) == kKeyVolumeUp);
+    CHECK(remapVolumeKeys(tc.lowerOrLeftRaw, tc.degrees) == kKeyVolumeDown);
+    CHECK(remapVolumeKeys(kKeyPower | tc.upperOrRightRaw, tc.degrees) == (kKeyPower | kKeyVolumeUp));
+    CHECK(remapVolumeKeys(kVolumeKeys, tc.degrees) == kVolumeKeys);
+
+    // End-to-end through Debounce + KeyCombo + VolumeOrientation (including <150 ms pulseNear tap!).
+    for (uint64_t holdMs : {80ull, 260ull}) {
+      KeyRun r;
+      r.orient.reset(tc.degrees);
+      r.rotation = tc.degrees;
+      for (uint64_t t = 0; t < 1800; t += kPollMs)
+        r.sample(t >= 500 && t < 500 + holdMs ? tc.upperOrRightRaw : 0, t);
+      CHECK(r.screenshots.empty() && r.reports.size() == 2 &&
+            r.reports[0].second == kKeyVolumeUp && r.reports[1].second == 0 && r.sent == 0);
+
+      KeyRun r2;
+      r2.orient.reset(tc.degrees);
+      r2.rotation = tc.degrees;
+      for (uint64_t t = 0; t < 1800; t += kPollMs)
+        r2.sample(t >= 500 && t < 500 + holdMs ? tc.lowerOrLeftRaw : 0, t);
+      CHECK(r2.screenshots.empty() && r2.reports.size() == 2 &&
+            r2.reports[0].second == kKeyVolumeDown && r2.reports[1].second == 0 && r2.sent == 0);
+    }
+
+    // Hardware Power + physical Vol- screenshot chord never breaks in any orientation.
+    KeyRun shot;
+    shot.orient.reset(tc.degrees);
+    shot.rotation = tc.degrees;
+    for (uint64_t t = 0; t < 2000; t += kPollMs)
+      shot.sample(t >= 600 && t < 900 ? uint8_t(kKeyPower | kKeyNearVolume) : 0, t);
+    CHECK(shot.screenshots.size() == 1 && shot.reports.empty() && shot.asks.empty() && shot.sent == 0);
+  }
+
+  // Rotation change while a volume key is held (or held in KeyCombo nearFirst) must NEVER flip direction mid-press
+  // or leave a stuck key, and must take effect on the very next press after release.
+  {
+    KeyRun r;
+    r.orient.reset(0);
+    r.rotation = 0;
+    for (uint64_t t = 0; t < 2600; t += kPollMs) {
+      if (t == 700) r.rotation = 90;   // display rotates mid-hold while raw Vol+ is down
+      const uint8_t raw = (t >= 500 && t < 900) || (t >= 1400 && t < 1600) ? kKeyVolumeUp : 0;
+      r.sample(raw, t);
+    }
+    // First hold started at 0 deg -> kKeyVolumeDown down & up cleanly; second hold at 90 deg -> kKeyVolumeUp down & up.
+    CHECK(r.reports.size() == 4);
+    CHECK(r.reports[0].second == kKeyVolumeDown && r.reports[1].second == 0);
+    CHECK(r.reports[2].second == kKeyVolumeUp && r.reports[3].second == 0 && r.sent == 0);
+  }
+  {
+    // Short <150 ms tap of raw Vol- (pulseNear) when rotation changes mid-tap at t=560 ms.
+    KeyRun r;
+    r.orient.reset(0);
+    r.rotation = 0;
+    for (uint64_t t = 0; t < 2000; t += kPollMs) {
+      if (t == 560) r.rotation = 90;
+      const uint8_t raw = (t >= 500 && t < 590) || (t >= 1200 && t < 1290) ? kKeyNearVolume : 0;
+      r.sample(raw, t);
+    }
+    CHECK(r.reports.size() == 4);
+    CHECK(r.reports[0].second == kKeyVolumeUp && r.reports[1].second == 0);
+    CHECK(r.reports[2].second == kKeyVolumeDown && r.reports[3].second == 0 && r.sent == 0);
+  }
+}
+
 int main()
 {
   testWaits();
@@ -689,6 +780,7 @@ int main()
   testKeyBurstsAndResume();
   testKeySim();
   testDescriptor();
+  testVolumeOrientation();
   if (failures) {
     std::printf("buttons_host: %d checks, %d failure(s)\n", checks, failures);
     return 1;

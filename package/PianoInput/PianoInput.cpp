@@ -52,6 +52,7 @@
 #include "KeyCombo.h"
 #include "PowerKey.h"
 #include "KeySim.h"
+#include "VolumeOrientation.h"
 #include <PianoDisplayFollow.h>
 #include <PianoPowerContract.h>
 #include <PianoPerfInput.h>   // the input boost's event to PianoThermal (2026-11-22)
@@ -225,6 +226,46 @@ void simReset()
   if (was) note("sim: the simulated press ended by the system sleep");
 }
 
+// machdep.piano_input_rotation: display rotation in degrees (0, 90, 180, 270) synced by piano-rotated so the physically
+// upper or right-side volume button always emits Volume Increment and the lower or left-side emits Volume Decrement.
+volatile int32_t gInputRotation = 0;
+struct sysctl_oid gOidRotation;
+bool gRotationRegistered = false;
+
+int currentInputRotation()
+{
+  return __atomic_load_n(&gInputRotation, __ATOMIC_ACQUIRE);
+}
+
+int sysctlRotation(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int v = currentInputRotation();
+  const int err = sysctl_handle_int(oidp, &v, 0, req);
+  if (err || !req->newptr) return err;
+  if (!validRotationDegrees(v)) return EINVAL;
+  const int prev = __atomic_exchange_n(&gInputRotation, v, __ATOMIC_ACQ_REL);
+  if (prev != v)
+    note("rotation %d -> %d degrees (machdep.piano_input_rotation): volume keys %s", prev, v,
+         volumeSwappedForRotation(v) ? "swapped (upper/right = vol+)" : "native (upper/right = vol+)");
+  return 0;
+}
+
+void registerRotation()
+{
+  if (gRotationRegistered) return;
+  bzero(&gOidRotation, sizeof gOidRotation);
+  gOidRotation.oid_parent = &sysctl__machdep_children;
+  gOidRotation.oid_number = OID_AUTO;
+  gOidRotation.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidRotation.oid_name = "piano_input_rotation";
+  gOidRotation.oid_handler = sysctlRotation;
+  gOidRotation.oid_fmt = "I";
+  gOidRotation.oid_descr = "PianoInput: display rotation in degrees (0, 90, 180, 270) for dynamic volume key orientation";
+  gOidRotation.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gOidRotation);
+  gRotationRegistered = true;
+}
+
 // The SPMI arbiter's three windows, and SpmiObserver.h's Io over them.
 Region gCore, gCnfg, gObsv;
 
@@ -339,6 +380,7 @@ class PianoInput : public IOService {
   int fPonApid = -1, fGpioApid = -1;
   Debounce fFilter;
   KeyCombo fCombo;
+  VolumeOrientation fVolOrient{};
   uint32_t fScreenshots = 0;
   uint8_t fDown = 0, fSent = 0, fPon = 0, fGpio = 0;
   uint64_t fSamples = 0, fStartMs = 0;
@@ -412,6 +454,7 @@ bool PianoInput::start(IOService *provider)
   }
   thread_deallocate(thread);
   fRunning = true;
+  registerRotation();
   if (gArgs.sim) registerSim();
   registerService();
   stage(6, "running: the keys go to macOS as consumer usages Power 0x30, Volume Increment 0xE9, Volume Decrement 0xEA");
@@ -654,6 +697,7 @@ void PianoInput::pollThread(void *self, wait_result_t)
       input->fFilter.resetAfterSleep();
       input->fCombo.reset();
       input->fPower.reset();
+      input->fVolOrient.reset(currentInputRotation());
       simReset();
       input->fIrqLive = input->attachIrq();
     }
@@ -742,8 +786,11 @@ bool PianoInput::poll()
   uint32_t heldMs = 0;
   const uint32_t longs = fPower.longPresses();
   const PowerStep step = fPower.update(power, hold, at, &heldMs, ponValid);
-  const uint8_t report = fPower.report(combo.keys, uint8_t(gArgs.mask));
-  if (combo.pulseNear) send(uint8_t(report | (kKeyNearVolume & gArgs.mask)));
+  uint8_t mappedNear = kKeyNearVolume;
+  const uint8_t mappedKeys = fVolOrient.mapReportKeys(down, combo.keys, combo.pulseNear, currentInputRotation(),
+                                                      kKeyNearVolume, &mappedNear);
+  const uint8_t report = fPower.report(mappedKeys, uint8_t(gArgs.mask));
+  if (combo.pulseNear) send(uint8_t(report | (mappedNear & gArgs.mask)));
   if (step == PowerStep::ask) askPolicy(heldMs, report);
   else if (fPower.longPresses() != longs)
     note("power key: held %u ms: a long press, macOS's (HID Power usage down now, up at the release)", kLongPressMs);

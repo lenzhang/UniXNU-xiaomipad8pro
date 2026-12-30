@@ -413,6 +413,23 @@ static void pushAudio(int degrees)
          rotation, value);
 }
 
+#define INPUT_ROTATION_SYSCTL "machdep.piano_input_rotation"
+
+static void pushInput(int degrees)
+{
+    if (!par_valid_degrees(degrees)) return;
+    int current = -1;
+    size_t size = sizeof current;
+    if (sysctlbyname(INPUT_ROTATION_SYSCTL, &current, &size, NULL, 0) != 0 || size != sizeof current) return;
+    if (current == degrees) return;
+    int value = degrees;
+    if (sysctlbyname(INPUT_ROTATION_SYSCTL, NULL, NULL, &value, sizeof value) != 0) {
+        note(INPUT_ROTATION_SYSCTL " = %d refused (%s): volume keys keep their orientation", degrees, strerror(errno));
+        return;
+    }
+    note("volume keys follow %d degrees (" INPUT_ROTATION_SYSCTL " = %d)", degrees, value);
+}
+
 // ------------------------------------------------------------------------------------------------------------- the policy
 static const uint64_t kCoverReadbackMs = 1000;
 static CFRunLoopTimerRef gTimer;
@@ -494,7 +511,10 @@ static void runPolicy(void)
         }
         if (!gAgain) break;
     }
-    if (gLevel >= 2) pushAudio(gLastShown);   // once per event, after reading back the displayed angle
+    if (gLevel >= 2) {   // once per event, after reading back the displayed angle
+        pushAudio(gLastShown);
+        pushInput(gLastShown);
+    }
     gInPolicy = 0;
     const uint64_t now = nowMs();
     if (!coverReadbackWanted(can)) {
@@ -764,6 +784,17 @@ static void probe(void)
     } else {
         printf("  PianoAudio: %s absent (no speaker orientation steering)\n", AUDIO_MIPLAY_ROT_SYSCTL);
     }
+    int inputRot = 0;
+    size_t inputSize = sizeof inputRot;
+    if (sysctlbyname(INPUT_ROTATION_SYSCTL, &inputRot, &inputSize, NULL, 0) == 0 && inputSize == sizeof inputRot) {
+        const int shown = degreesShown(d);
+        const char *at = par_valid_degrees(shown)
+                             ? (inputRot == shown ? ", already at the panel's rotation" : ", not at the panel's rotation")
+                             : ", no valid rotation shown";
+        printf("  PianoInput: %s = %d%s\n", INPUT_ROTATION_SYSCTL, inputRot, at);
+    } else {
+        printf("  PianoInput: %s absent (no dynamic volume orientation)\n", INPUT_ROTATION_SYSCTL);
+    }
     printf("  session on the console: %d; rotation lock (preference Locked): %d\n", onConsole(), gAgent.locked);
 }
 
@@ -784,6 +815,7 @@ static int setOnce(int degrees, int touch)
     printf("piano-rotated --set %d: display %#x %d -> %d degrees: %s\n", degrees, d, before, shown, shown == degrees ? "shown" : "NOT shown in 3 s");
     if (shown != degrees) return 1;
     pushAudio(shown);
+    pushInput(shown);
     if (touch) pushTouch(shown);
     const uint32_t status = notify_post(DISPLAY_NOTIFICATION);
     if (status != NOTIFY_STATUS_OK) note("could not notify the rotation agent of the manual change (%u)", status);

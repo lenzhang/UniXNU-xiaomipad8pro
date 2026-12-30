@@ -81,6 +81,7 @@ static notify_handler_t preference_handler, display_handler;
 // and takes a write of a rotation 0..3 by keeping the request's perf and pregain bits. CTLFLAG_ANYBODY: writes succeed in the
 // user session this test runs in (a refusal is audio_refuses); audio_absent is the sysctl not registered at all (no PianoAudio).
 static int audio_miplay = 1, audio_absent, audio_refuses, audio_writes, audio_attempts, audio_reads;
+static int input_rotation = 0, input_absent, input_refuses, input_writes, input_attempts, input_reads;
 
 // AudioSpkProt.c's decode of a request (the rotation field's r, Android's 1 when the field is empty), for the assertions.
 static int audio_rotation(int request)
@@ -234,6 +235,34 @@ int fixture_sysctlbyname(const char *name, void *out, size_t *size, void *new_va
         *size = sizeof(int);
         return 0;
     }
+    if (!strcmp(name, INPUT_ROTATION_SYSCTL)) {
+        if (new_value) {
+            CHECK(!out && !size && new_size == sizeof(int));
+            const int v = *(int *)new_value;
+            CHECK(par_valid_degrees(v));
+            ++input_attempts;
+            if (input_absent) {
+                errno = ENOENT;
+                return -1;
+            }
+            if (input_refuses) {
+                errno = EPERM;
+                return -1;
+            }
+            input_rotation = v;
+            ++input_writes;
+            return 0;
+        }
+        CHECK(out && *size >= sizeof(int));
+        ++input_reads;
+        if (input_absent) {
+            errno = ENOENT;
+            return -1;
+        }
+        *(int *)out = input_rotation;
+        *size = sizeof(int);
+        return 0;
+    }
     CHECK(!new_value && !new_size);
     const char *line = merged;
     if (!strcmp(name, "kern.piano_bootargs")) {
@@ -367,7 +396,8 @@ static void test_agent(void)
     publish_test_edge(0, 1);
     CHECK(gAgent.edge == PS_EDGE_TOP && panel_angle == 0);
     CHECK(audio_writes == 0 && audio_miplay == 1);   // level 1 never steers; the shown 0 is the stock request's rotation already
-    const int audio_before = audio_writes;
+    CHECK(input_writes == 0 && input_rotation == 0);
+    const int audio_before = audio_writes, input_before = input_writes;
     for (int i = 1; i <= 24; ++i) {  // the four angles, through the same agent for the stability sequence
         time_ms += 4000;
         const int edge = i % 4;
@@ -380,6 +410,7 @@ static void test_agent(void)
         runPolicy();
         CHECK(rotation_requests == requests + 1 && gAgent.shown == edge * 90);
         CHECK(audio_writes == audio_before + i && audio_rotation(audio_miplay) == par_audio_rotation(gAgent.shown));
+        CHECK(input_writes == input_before + i && input_rotation == gAgent.shown);
     }
     time_ms += 4000;
     publish_test_edge(1, 1);
@@ -497,6 +528,7 @@ static void test_agent(void)
     // --set publishes its read-back even when neither CoreGraphics callback arrives.
     CHECK(setOnce(270, 0) == 0 && panel_angle == 270 && gAgent.shown == 0);
     CHECK(audio_writes == audio_before + 31 && audio_miplay == 49);   // --set steers too
+    CHECK(input_rotation == 270);
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
     CHECK(gAgent.shown == 270 && gAgent.manual_changes == 3 && rotation_requests == requests + 5);
     CHECK(audio_writes == audio_before + 31);   // the read-back's push finds the rotation already steered
@@ -605,8 +637,20 @@ static void test_agent(void)
     runPolicy();
     CHECK(audio_writes == safe_writes + 2);  // already current
     audio_miplay = 33;   // another console session steered the speakers
+    input_rotation = 0;
+    input_refuses = 1;
     runPolicy();
-    CHECK(audio_writes == safe_writes + 3 && audio_miplay == 17);
+    CHECK(audio_writes == safe_writes + 3 && audio_miplay == 17 && input_rotation == 0);
+    input_refuses = 0;
+    input_absent = 1;
+    runPolicy();
+    CHECK(input_rotation == 0);
+    input_absent = 0;
+    runPolicy();
+    CHECK(input_rotation == 90);
+    const int input_writes_settled = input_writes;
+    runPolicy();
+    CHECK(input_writes == input_writes_settled);   // already current
     expect_policy_idle();
 
     // Drive the actual matching and interest callbacks with overlapping/stale messages.

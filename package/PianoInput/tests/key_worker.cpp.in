@@ -3,6 +3,7 @@
 #include "KeyCombo.h"
 #include "SpmiObserver.h"
 #include "PowerKey.h"
+#include "VolumeOrientation.h"
 #include <atomic>
 #include <cassert>
 #include <cstdio>
@@ -22,6 +23,7 @@ struct Channel {
 struct Run {
   Channel ch[2]={{model::Model(0)},{model::Model(1)}};
   uint64_t ms=0;
+  int rotation=0;
   unsigned accumulatorReads=0, idleTimers=0, untimed=0, parks=0, attachments=0;
   bool masked=true, silent=false, before=false, during=false, failed=false, injected=false;
   bool failedAck=false, failReport=false, slept=false;
@@ -145,6 +147,7 @@ pianoirq::Waiter gInputKick;
 uint32_t gSimPending=0;
 uint8_t simHeld(uint64_t){return 0;}
 void simReset(){}
+int currentInputRotation(){return run.rotation;}
 struct {uint32_t mask=kKeysAll;} gArgs;
 struct IOService {void callPlatformFunction(const char*,bool,bool*,void*,void*,void*){}};
 using IOLock=int;
@@ -205,9 +208,10 @@ bool pianoirq::Waiter::wait(uint32_t seen,uint32_t ms,bool) {
 }
 int main() {
   int failures=0;
-  for (const char *name: {"quiet","split","partial","idle","silent","before","during","read","ack","hid","sleep","storm"}) {
+  for (const char *name: {"quiet","split","partial","idle","silent","before","during","read","ack","hid","sleep","storm","rot90"}) {
     run=Run{};gInputKick={};
     auto is=[&](const char *s){return !strcmp(s,name);};
+    if (is("rot90")) run.rotation=90;
     run.silent=is("silent");
     run.quiet=is("quiet");
     run.injected=run.quiet;
@@ -232,8 +236,11 @@ int main() {
       }
       else if (run.slept) ok &= run.parks==1 && run.ch[0].proofs==2 && run.ch[1].proofs==2;
       else if (is("before") || is("during")) ok &= run.hid.empty() && run.ms>=112;
-      else ok &= run.hid==std::vector<uint8_t>{kKeyVolumeUp,0} && run.times[0]==(run.failed?142:132) &&
-                 run.times[1]==(is("hid")?222:212) && !run.ch[1].pmic.latched;
+      else {
+        const uint8_t expected = is("rot90") ? kKeyVolumeUp : kKeyVolumeDown;
+        ok &= run.hid==std::vector<uint8_t>{expected,0} && run.times[0]==(run.failed?142:132) &&
+              run.times[1]==(is("hid")?222:212) && !run.ch[1].pmic.latched;
+      }
     }
     printf("key %-7s proof %u/%u idle timers %u untimed %u reports %zu %s\n",name,run.ch[0].proofs,
            run.ch[1].proofs,run.idleTimers,run.untimed,run.hid.size(),ok?"PASS":"FAIL");
