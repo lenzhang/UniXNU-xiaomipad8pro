@@ -37,7 +37,15 @@ form (`up=1` on both kexts, FastRPC at `stage=8 (serving)`).
 PianoA830 retains ownership of the host CX vote. PianoCdsp combines its MXC
 request with the camera and video requests through the shared regulator helper.
 It releases its MXC and NSP proxy requests at handover and sends a zero
-bandwidth vote to CO0 on stop.
+bandwidth vote to CO0 on stop. While FastRPC has active client sessions and a
+valid board thermal sample below the 45 / 48 / 55 C hysteresis latch
+(`PianoCdspPlan.h`, `PianoCdspDdr.h`), PianoCdsp also installs an active-session
+peak bandwidth overlay on the shared apps DRV-2 voter (`Sm8750RpmhCdspIcc`)
+across `SH0` (`qns_llcc`, bus width 16), `MC0` (`ebi`, bus width 4) and `ACV`
+(`BIT(0)`), sorted by VCD, so CPU clock throttling does not lower `SH0` or
+`MC0` beneath active CDSP -> LLCC -> DDR traffic; the vote withdraws on zero
+sessions, on hot latch trip (`>= 48 C`, clearing strictly below `45 C`), and on
+suspend or stop while preserving all other HLOS clients' votes.
 
 FastRPC uses compute-cb@1 with 32-bit physical DMA addresses. The VM provides
 wired contiguous memory for the internal pool and for each client buffer.

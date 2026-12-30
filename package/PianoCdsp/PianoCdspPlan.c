@@ -493,20 +493,29 @@ int piano_cdsp_ddr_wanted(uint32_t sessions, int suspended, int hot, int valid)
     return sessions > 0 && !suspended && valid && !hot;
 }
 
-/* Two BCM commands in Linux bcm-voter.c's order (ascending VCD, stable for equal VCDs) with a commit on the last of
- * each VCD run. raw[0] is MC0's valid/x/y bits, raw[1] ACV's (without the commit bit). */
-static int ddr_words(const PianoCdspDdrBcms *b, const uint32_t raw[2], PianoCdspDdrWords *out)
+/* Three BCM commands {SH0, MC0, ACV} in Linux bcm-voter.c's order (ascending VCD, stable for equal VCDs) with a commit
+ * on the last of each VCD run. raw[0..2] hold SH0, MC0 and ACV valid/x/y bits (without the commit bit). */
+static int ddr_words(const PianoCdspDdrBcms *b, const uint32_t raw[3], PianoCdspDdrWords *out)
 {
-    if (!b || !b->valid || !b->mc0_addr || !b->acv_addr || !out) return -1;
-    const uint32_t addr[2] = {b->mc0_addr, b->acv_addr};
-    const uint32_t vcd[2] = {b->mc0_vcd, b->acv_vcd};
-    const int first = vcd[0] <= vcd[1] ? 0 : 1, second = 1 - first;
-    const int order[2] = {first, second};
-    out->count = 2;
+    if (!b || !b->valid || !b->sh0_addr || !b->mc0_addr || !b->acv_addr || !out) return -1;
+    if (b->sh0_addr == b->mc0_addr || b->sh0_addr == b->acv_addr || b->mc0_addr == b->acv_addr) return -1;
+    const uint32_t addr[3] = {b->sh0_addr, b->mc0_addr, b->acv_addr};
+    const uint32_t vcd[3] = {b->sh0_vcd, b->mc0_vcd, b->acv_vcd};
+    unsigned order[3] = {0, 1, 2};
+    for (unsigned i = 1; i < 3; ++i) {
+        const unsigned pick = order[i];
+        unsigned at = i;
+        while (at && vcd[order[at - 1]] > vcd[pick]) {
+            order[at] = order[at - 1];
+            --at;
+        }
+        order[at] = pick;
+    }
+    out->count = 3;
     out->wait_mask = 0;
-    for (unsigned pos = 0; pos < 2; ++pos) {
-        const int i = order[pos];
-        const int commit = pos + 1 == 2 || vcd[order[pos]] != vcd[order[pos + 1]];
+    for (unsigned pos = 0; pos < 3; ++pos) {
+        const unsigned i = order[pos];
+        const int commit = pos + 1 == 3 || vcd[i] != vcd[order[pos + 1]];
         out->cmd[pos].addr = addr[i];
         out->cmd[pos].data = (commit ? 1u << 30 : 0) | (raw[i] & 0x3fffffffu);
         if (commit) out->wait_mask |= 1u << pos;
@@ -516,10 +525,12 @@ static int ddr_words(const PianoCdspDdrBcms *b, const uint32_t raw[2], PianoCdsp
 
 int piano_cdsp_ddr_active_words(const PianoCdspDdrBcms *b, PianoCdspDdrWords *out)
 {
-    if (!b || !b->mc0_unit || !b->mc0_width) return -1;
-    const uint32_t peak = piano_cdsp_ddr_field(PIANO_CDSP_DDR_PEAK_KBPS, b->mc0_width, b->mc0_unit,
-                                               PIANO_CDSP_DDR_MC_BUSWIDTH);
-    const uint32_t raw[2] = {(1u << 29) | peak, (1u << 29) | 1u};
+    if (!b || !b->sh0_unit || !b->sh0_width || !b->mc0_unit || !b->mc0_width) return -1;
+    const uint32_t sh0_peak = piano_cdsp_ddr_field(PIANO_CDSP_DDR_PEAK_KBPS, b->sh0_width, b->sh0_unit,
+                                                   PIANO_CDSP_DDR_SH_BUSWIDTH);
+    const uint32_t mc0_peak = piano_cdsp_ddr_field(PIANO_CDSP_DDR_PEAK_KBPS, b->mc0_width, b->mc0_unit,
+                                                   PIANO_CDSP_DDR_MC_BUSWIDTH);
+    const uint32_t raw[3] = {(1u << 29) | sh0_peak, (1u << 29) | mc0_peak, (1u << 29) | 1u};
     return ddr_words(b, raw, out);
 }
 

@@ -163,13 +163,14 @@ struct PianoCdspDdr {
     }
 
 private:
-    int send(const Sm8750RpmhIo &io, bool apply) {
+    [[clang::noinline]] int send(const Sm8750RpmhIo &io, bool apply) {
         if (!apply) return Sm8750RpmhCdspIcc(&io, nullptr, 0, &last);
         PianoCdspDdrWords words = {};
         if (piano_cdsp_ddr_active_words(&bcms, &words)) return Sm8750RpmhArgument;
         Sm8750RpmhRequest request = {};
         request.count = words.count;
         request.wait_mask = words.wait_mask;
+        // Only ACV is a bit-mask BCM; SH0 and MC0 aggregate peak bandwidth across clients.
         uint32_t masks = 0;
         for (unsigned i = 0; i < words.count; ++i) {
             request.cmd[i] = {words.cmd[i].addr, words.cmd[i].data};

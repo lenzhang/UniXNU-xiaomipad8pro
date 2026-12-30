@@ -40,7 +40,7 @@ struct Rsc {
     std::vector<uint32_t> reads;
     const uint32_t slot, base, bit;
     bool completes = true, holdWrite = false;
-    uint32_t failRead = 0, ddrWrites = 0, mc = 0, acv = 0;
+    uint32_t failRead = 0, ddrWrites = 0, sh = 0, mc = 0, acv = 0;
     void completeLate() {
         holdWrite = false;
         word(base + kStatus) = 1;
@@ -78,18 +78,27 @@ struct Rsc {
 
             CHECK(old == kAmc);
             CHECK(!(m.word(m.base + kWait) & ~m.word(m.base + kEnable)));
-            if (m.word(m.base + kMsgId) == Sm8750RpmhMsgIdWrite && m.word(m.base + kAddr) == 0x50004) {
+            const uint32_t enabled = m.word(m.base + kEnable);
+            bool isDdrWrite = false;
+            for (unsigned i = 0; i < 16; ++i) {
+                if (!(enabled & (1u << i))) continue;
+                if (m.word(m.base + i * kCmdStride + kMsgId) != Sm8750RpmhMsgIdWrite) continue;
+                const uint32_t addr = m.word(m.base + i * kCmdStride + kAddr);
+                const uint32_t data = m.word(m.base + i * kCmdStride + kData);
+                if (addr == 0x50008) { m.sh = data; isDdrWrite = true; }
+                else if (addr == 0x50004) { m.mc = data; isDdrWrite = true; }
+                else if (addr == 0x50000) { m.acv = data; isDdrWrite = true; }
+            }
+            if (isDdrWrite) {
                 ++m.ddrWrites;
-                m.mc = m.word(m.base + kData);
-                m.acv = m.word(m.base + kCmdStride + kData);
                 if (m.holdWrite) {m.word(m.base + kStatus) = 0; return;}
             }
             m.word(m.base + kStatus) = m.completes ? 1 : 0;
             if (!m.completes) return;
             // Model a response arriving at trigger, before a later IRQ_ENABLE write.
             if (m.word(kIrqEnable) & m.bit) m.word(kIrqStatus) |= m.bit;
-            for (unsigned i = 0; i < 2; ++i) {
-                if (!(m.word(m.base + kEnable) & (1u << i))) continue;
+            for (unsigned i = 0; i < 16; ++i) {
+                if (!(enabled & (1u << i))) continue;
                 m.word(m.base + kCmdStatus + i * kCmdStride) = m.cmdStatus;
                 m.word(m.base + kResp + i * kCmdStride) = m.response;
             }
@@ -156,11 +165,12 @@ void votes(unsigned slot)
 
 void ddrOwnership()
 {
-    constexpr uint32_t mc = 0x50004, acv = 0x50000;
-    constexpr PianoCdspDdrBcms bcms = {mc, acv, 1000000, 0, 0, 4, 1};
-    const Sm8750RpmhCmd changed[] = {{mc, 0x200280c8}, {acv, 0x60000004}};
+    constexpr uint32_t sh = 0x50008, mc = 0x50004, acv = 0x50000;
+    // SM8750 VCDs: MC0 vcd 0, ACV vcd 0 (commit), SH0 vcd 3 (commit); buswidths SH0=16, MC0=4.
+    constexpr PianoCdspDdrBcms bcms = {sh, mc, acv, 1000000, 1000000, 3, 0, 0, 16, 4, 1};
+    const Sm8750RpmhCmd changed[] = {{mc, 0x200280c8}, {acv, 0x60000004}, {sh, 0x60014064}};
     Sm8750RpmhResult result = {};
-    for (const uint32_t fail : {mc, acv}) {
+    for (const uint32_t fail : {sh, mc, acv}) {
         Rsc m(0);
         const auto io = m.io();
         PianoCdspDdr d = {};
@@ -179,35 +189,36 @@ void ddrOwnership()
         CHECK(m.writes.empty());
         CHECK(!d.tick(io, 1, false, 42000, true));
         CHECK(m.ddrWrites == 1 && d.installed);
-        // A GPU/display change while the DSP is active keeps peak but changes the underlying words.
-        CHECK(!Sm8750RpmhWriteActive(&io, changed, 2, 2, &result));
-        CHECK(m.mc == 0x2002bfff && m.acv == 0x60000005);
+        CHECK(m.mc == 0x20003fff && m.acv == 0x60000001 && m.sh == 0x60003fff);
+        // A GPU/display change while the DSP is active keeps SH0/MC0 peak and ORs ACV mask, changing the underlying words.
+        CHECK(!Sm8750RpmhWriteActive(&io, changed, 3, 6, &result));
+        CHECK(m.mc == 0x2002bfff && m.acv == 0x60000005 && m.sh == 0x60017fff);
         CHECK(!d.tick(io, 0, false, 42000, true));
-        CHECK(!d.installed && m.mc == changed[0].data && m.acv == changed[1].data);
+        CHECK(!d.installed && m.mc == changed[0].data && m.acv == changed[1].data && m.sh == changed[2].data);
         CHECK(!d.tick(io, 1, false, 42000, true));
         CHECK(!d.tick(io, 1, false, 0, false));
         CHECK(!d.installed && m.ddrWrites == 5);
         CHECK(d.stop(io));
     }
     {
-        // All three clients share the current baseline. Drop CDSP first, retaining CPU peak and ADSP average.
+        // All three clients share the current baseline on SH0, MC0 and ACV. Drop CDSP first, retaining CPU peak and ADSP average.
         Rsc m(0);
         const auto io = m.io();
         PianoCdspDdr d = {};
         d.bcms = bcms;
-        const Sm8750RpmhRequest cpu = {{{mc, 0x20000200}, {acv, 0x60000001}}, 2, 2};
-        const Sm8750RpmhRequest adsp = {{{mc, 0x20004001}, {acv, 0x60000002}}, 2, 2};
+        const Sm8750RpmhRequest cpu = {{{mc, 0x20000200}, {acv, 0x60000001}, {sh, 0x60000180}}, 3, 6};
+        const Sm8750RpmhRequest adsp = {{{mc, 0x20004001}, {acv, 0x60000002}, {sh, 0x60008001}}, 3, 6};
         CHECK(!Sm8750RpmhCpuIcc(&io, &cpu, 2, &result));
         CHECK(!d.tick(io, 1, false, 42000, true));
         CHECK(!Sm8750RpmhAdspIcc(&io, &adsp, 2, &result));
-        CHECK(!Sm8750RpmhWriteActive(&io, changed, 2, 2, &result));
-        CHECK(m.mc == 0x2002ffff && m.acv == 0x60000007);
+        CHECK(!Sm8750RpmhWriteActive(&io, changed, 3, 6, &result));
+        CHECK(m.mc == 0x2002ffff && m.acv == 0x60000007 && m.sh == 0x6001ffff);
         CHECK(d.stop(io));
-        CHECK(m.mc == 0x2002c200 && m.acv == 0x60000007);
+        CHECK(m.mc == 0x2002c200 && m.acv == 0x60000007 && m.sh == 0x6001c180);
         CHECK(!Sm8750RpmhCpuIcc(&io, nullptr, 0, &result));
-        CHECK(m.mc == 0x2002c0c8 && m.acv == 0x60000006);
+        CHECK(m.mc == 0x2002c0c8 && m.acv == 0x60000006 && m.sh == 0x6001c064);
         CHECK(!Sm8750RpmhAdspIcc(&io, nullptr, 0, &result));
-        CHECK(m.mc == changed[0].data && m.acv == changed[1].data);
+        CHECK(m.mc == changed[0].data && m.acv == changed[1].data && m.sh == changed[2].data);
     }
     for (bool suspend : {false, true}) {
         Rsc m(2);
@@ -223,7 +234,7 @@ void ddrOwnership()
         m.completeLate();
         if (suspend) CHECK(d.stop(io));
         else CHECK(!d.tick(io, 1, false, 48000, true));
-        CHECK(!d.installed && m.ddrWrites == 2 && m.mc == 0x20000001 && m.acv == 0x60000001);
+        CHECK(!d.installed && m.ddrWrites == 2 && m.mc == 0x20000001 && m.acv == 0x60000001 && m.sh == 0x60000001);
     }
 }
 
@@ -314,7 +325,7 @@ void stopDeadlines()
         Rsc m(1);
         const auto io = m.io();
         PianoCdspDdr d = {};
-        d.bcms = {0x50004, 0x50000, 1000000, 0, 0, 4, 1};
+        d.bcms = {0x50008, 0x50004, 0x50000, 1000000, 1000000, 3, 0, 0, 16, 4, 1};
         m.holdWrite = lateApply;
         CHECK(d.tick(io, 1, false, 42000, true) == (lateApply ? Sm8750RpmhTimeout : Sm8750RpmhOk));
         m.holdWrite = true;
@@ -390,7 +401,7 @@ void stopDeadlines()
         }
         CHECK(acks == 1 && call.disposed == 1 && !call.delay);
         CHECK(!d.installed && !d.bcms.valid && d.releases == 1);
-        CHECK(m.ddrWrites == 2 && m.mc == 0x20000001 && m.acv == 0x60000001);
+        CHECK(m.ddrWrites == 2 && m.mc == 0x20000001 && m.acv == 0x60000001 && m.sh == 0x60000001);
         CHECK(!m.word(kIrqStatus) && !m.word(m.base + kEnable));
     }
 }
@@ -575,7 +586,7 @@ void contention()
     Rsc m(1);
     const auto io = m.io();
     PianoCdspDdr d = {};
-    d.bcms = {0x50004, 0x50000, 1000000, 0, 0, 4, 1};
+    d.bcms = {0x50008, 0x50004, 0x50000, 1000000, 1000000, 3, 0, 0, 16, 4, 1};
     CHECK(!d.tick(io, 1, false, 42000, true));
     m.holdWrite = true;
     CHECK(!d.stop(io) && d.installed);

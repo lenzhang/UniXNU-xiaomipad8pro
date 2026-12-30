@@ -243,27 +243,30 @@ size_t piano_cdsp_gic_baseline_format(char *buf, size_t size, const PianoCdspGic
 
 /* ---- the active-session DDR bandwidth vote (Linux SM8750 CDSP interconnect) ----
  * Linux's remoteproc q6v5 votes icc_set_bw(path, 0, UINT_MAX) while the remoteproc session is active and (0, 0) when it
- * ends. On sm8750 the CDSP's path nsp_noc MASTER_CDSP_PROC -> mc_virt SLAVE_EBI1 includes two BCMs MC0 (mc_virt's
- * DDR bandwidth: X average, Y peak) and ACV (its enable mask BIT(0)); the nsp_noc CO0 mask stays as before. The DDR
- * shared voter merges CDSP peak demand only while FastRPC has live processes and a valid cool sample.
- * Withdrawing it preserves all current host votes. The thermal latch follows the 45/48/55 C bands: hot at >= 48 C, clear strictly below 45 C. */
+ * ends. On sm8750 the CDSP's path nsp_noc MASTER_CDSP_PROC -> gem_noc SLAVE_LLCC -> mc_virt SLAVE_EBI1 includes three
+ * BCMs SH0 (qns_llcc bandwidth: buswidth 16), MC0 (mc_virt's DDR bandwidth: buswidth 4) and ACV (its enable mask
+ * BIT(0)); the nsp_noc CO0 mask stays as before. The DDR shared voter merges CDSP peak demand only while FastRPC has live
+ * processes and a valid cool sample. Withdrawing it preserves all current host votes. The thermal latch follows the
+ * 45/48/55 C bands: hot at >= 48 C, clear strictly below 45 C. */
+#define PIANO_CDSP_DDR_SH_NAME "SH0"
 #define PIANO_CDSP_DDR_MC_NAME "MC0"
 #define PIANO_CDSP_DDR_ACV_NAME "ACV"
-#define PIANO_CDSP_DDR_PEAK_KBPS UINT32_MAX   /* Linux q6v5's peak UINT_MAX; the MC0 field clamps to 0x3fff */
+#define PIANO_CDSP_DDR_PEAK_KBPS UINT32_MAX   /* Linux q6v5's peak UINT_MAX; the SH0/MC0 fields clamp to 0x3fff */
+#define PIANO_CDSP_DDR_SH_BUSWIDTH 16u        /* qns_llcc's buswidth in Linux sm8750.c (bcm_aggregate) */
 #define PIANO_CDSP_DDR_MC_BUSWIDTH 4u         /* ebi's buswidth in Linux sm8750.c (bcm_aggregate) */
 #define PIANO_CDSP_DDR_VOTE_MASK 0x3fffu
 #define PIANO_CDSP_THERMAL_WARM_MC 45000
 #define PIANO_CDSP_THERMAL_HOT_MC 48000
 #define PIANO_CDSP_THERMAL_CRIT_MC 55000
 typedef struct {
-    uint32_t mc0_addr, acv_addr;
-    uint32_t mc0_unit, mc0_vcd, acv_vcd;
-    uint16_t mc0_width;
+    uint32_t sh0_addr, mc0_addr, acv_addr;
+    uint32_t sh0_unit, mc0_unit, sh0_vcd, mc0_vcd, acv_vcd;
+    uint16_t sh0_width, mc0_width;
     uint8_t valid;
 } PianoCdspDdrBcms;
 typedef struct { uint32_t addr, data; } PianoCdspDdrCmd;
 typedef struct {
-    PianoCdspDdrCmd cmd[2];
+    PianoCdspDdrCmd cmd[3];
     uint32_t count, wait_mask;
 } PianoCdspDdrWords;
 /* One BCM aux record of cmd-db: le32 unit, le16 width, u8 vcd, u8 reserved (>= 8 bytes). 0 or -1. */

@@ -1034,7 +1034,7 @@ static void gic_worst_case()
     }
 }
 
-// The active-session DDR bandwidth vote (Linux SM8750 CDSP interconnect: MC0 peak + ACV, 45/48/55 C thermal latch).
+// The active-session DDR bandwidth vote (Linux SM8750 CDSP interconnect: SH0 + MC0 peak + ACV, 45/48/55 C thermal latch).
 static void ddr_vote()
 {
     uint32_t unit = 0; uint16_t width = 0; uint8_t vcd = 0xff;
@@ -1045,10 +1045,12 @@ static void ddr_vote()
     CHECK_EQ(piano_cdsp_bcm_aux(nullptr, 8, &unit, &width, &vcd), -1);
     CHECK_EQ(piano_cdsp_bcm_aux(aux, 8, nullptr, &width, &vcd), -1);
     // Linux bcm_aggregate's field: x = avg*width/(buswidth*channels)*1000/unit, y = peak*width/buswidth*1000/unit.
-    CHECK_EQ(piano_cdsp_ddr_field(0, 4, 1000000, 4), 0);
-    CHECK_EQ(piano_cdsp_ddr_field(1, 4, 1000000, 4), 1);
-    CHECK_EQ(piano_cdsp_ddr_field(2136718, 16, 4800000, 4), 1780);   // 2136718*16/4*1000/4800000 = 1780.59
-    CHECK_EQ(piano_cdsp_ddr_field(UINT32_MAX, 4, 1000000, 4), 0x3fff);
+    CHECK_EQ(piano_cdsp_ddr_field(0, 4, 1000000, PIANO_CDSP_DDR_MC_BUSWIDTH), 0);
+    CHECK_EQ(piano_cdsp_ddr_field(1, 4, 1000000, PIANO_CDSP_DDR_MC_BUSWIDTH), 1);
+    CHECK_EQ(piano_cdsp_ddr_field(2136718, 16, 4800000, PIANO_CDSP_DDR_MC_BUSWIDTH), 1780);   // MC0 buswidth 4: 1780.59
+    CHECK_EQ(piano_cdsp_ddr_field(2136718, 16, 4800000, PIANO_CDSP_DDR_SH_BUSWIDTH), 445);    // SH0 buswidth 16: 445.14
+    CHECK_EQ(piano_cdsp_ddr_field(UINT32_MAX, 16, 1000000, PIANO_CDSP_DDR_SH_BUSWIDTH), 0x3fff);
+    CHECK_EQ(piano_cdsp_ddr_field(UINT32_MAX, 4, 1000000, PIANO_CDSP_DDR_MC_BUSWIDTH), 0x3fff);
     CHECK_EQ(piano_cdsp_ddr_field(1000000, 0, 1000000, 4), 0);
     CHECK_EQ(piano_cdsp_ddr_field(1000000, 4, 0, 4), 0);
     // 45/48/55 C bands with hysteresis; an invalid reading holds the latch.
@@ -1072,25 +1074,46 @@ static void ddr_vote()
     CHECK(!piano_cdsp_ddr_wanted(1, 0, 1, 1));
     CHECK_EQ(piano_cdsp_ddr_wanted(1, 0, 0, 1), 1);
 
-    PianoCdspDdrBcms b = {0x50004, 0x50000, 1000000, 0, 0, 4, 1};
+    PianoCdspDdrBcms b = {0x50008, 0x50004, 0x50000, 1000000, 1000000, 0, 0, 0, 16, 4, 1};
     PianoCdspDdrWords w = {};
-    // Active from no base: MC0 x=0 y=peak (0x3fff), ACV enable 1; equal VCDs commit the second (ACV).
+    // Equal VCDs keep stable {SH0, MC0, ACV} order and commit the last (ACV).
     CHECK_EQ(piano_cdsp_ddr_active_words(&b, &w), 0);
-    CHECK_EQ(w.count, 2); CHECK_EQ(w.wait_mask, 2);
+    CHECK_EQ(w.count, 3); CHECK_EQ(w.wait_mask, 4);
+    CHECK_EQ(w.cmd[0].addr, 0x50008); CHECK_EQ(w.cmd[0].data, 0x20003fffu);
+    CHECK_EQ(w.cmd[1].addr, 0x50004); CHECK_EQ(w.cmd[1].data, 0x20003fffu);
+    CHECK_EQ(w.cmd[2].addr, 0x50000); CHECK_EQ(w.cmd[2].data, 0x60000001u);
+    // SM8750 silicon VCDs: MC0 (vcd 0), ACV (vcd 0, commits VCD 0), SH0 (vcd 3, commits VCD 3).
+    PianoCdspDdrBcms sm8750 = b; sm8750.sh0_vcd = 3; sm8750.mc0_vcd = 0; sm8750.acv_vcd = 0;
+    CHECK_EQ(piano_cdsp_ddr_active_words(&sm8750, &w), 0);
+    CHECK_EQ(w.count, 3); CHECK_EQ(w.wait_mask, 6);
     CHECK_EQ(w.cmd[0].addr, 0x50004); CHECK_EQ(w.cmd[0].data, 0x20003fffu);
     CHECK_EQ(w.cmd[1].addr, 0x50000); CHECK_EQ(w.cmd[1].data, 0x60000001u);
-    // VCD order: ACV (vcd 1) before MC0 (vcd 2), the last of each VCD commits.
-    PianoCdspDdrBcms ordered = b; ordered.mc0_vcd = 2; ordered.acv_vcd = 1;
+    CHECK_EQ(w.cmd[2].addr, 0x50008); CHECK_EQ(w.cmd[2].data, 0x60003fffu);
+    // Three distinct VCDs: ACV (vcd 1) -> MC0 (vcd 2) -> SH0 (vcd 3), each commits its own VCD.
+    PianoCdspDdrBcms ordered = b; ordered.sh0_vcd = 3; ordered.mc0_vcd = 2; ordered.acv_vcd = 1;
     CHECK_EQ(piano_cdsp_ddr_active_words(&ordered, &w), 0);
     CHECK_EQ(w.cmd[0].addr, 0x50000); CHECK_EQ(w.cmd[0].data, 0x60000001u);
     CHECK_EQ(w.cmd[1].addr, 0x50004); CHECK_EQ(w.cmd[1].data, 0x60003fffu);
-    CHECK_EQ(w.wait_mask, 3);
+    CHECK_EQ(w.cmd[2].addr, 0x50008); CHECK_EQ(w.cmd[2].data, 0x60003fffu);
+    CHECK_EQ(w.wait_mask, 7);
     // Bad BCM records.
     PianoCdspDdrBcms bad = b; bad.valid = 0;
     CHECK_EQ(piano_cdsp_ddr_active_words(&bad, &w), -1);
+    bad = b; bad.sh0_addr = 0;
+    CHECK_EQ(piano_cdsp_ddr_active_words(&bad, &w), -1);
     bad = b; bad.mc0_addr = 0;
     CHECK_EQ(piano_cdsp_ddr_active_words(&bad, &w), -1);
+    bad = b; bad.acv_addr = 0;
+    CHECK_EQ(piano_cdsp_ddr_active_words(&bad, &w), -1);
+    bad = b; bad.sh0_addr = bad.mc0_addr;
+    CHECK_EQ(piano_cdsp_ddr_active_words(&bad, &w), -1);
+    bad = b; bad.sh0_width = 0;
+    CHECK_EQ(piano_cdsp_ddr_active_words(&bad, &w), -1);
+    bad = b; bad.sh0_unit = 0;
+    CHECK_EQ(piano_cdsp_ddr_active_words(&bad, &w), -1);
     bad = b; bad.mc0_width = 0;
+    CHECK_EQ(piano_cdsp_ddr_active_words(&bad, &w), -1);
+    bad = b; bad.mc0_unit = 0;
     CHECK_EQ(piano_cdsp_ddr_active_words(&bad, &w), -1);
     CHECK_EQ(piano_cdsp_ddr_active_words(nullptr, &w), -1);
 

@@ -551,22 +551,32 @@ void readDdrBcms(const uint8_t *db) {
     uint32_t ao = 0, al = 0, unit = 0;
     uint16_t width = 0;
     uint8_t vcd = 0;
-    int rc = piano_mm_cmd_db(db, kCmdDbSize, PIANO_CDSP_DDR_MC_NAME, PIANO_MM_SLAVE_BCM, &gDdr.bcms.mc0_addr, &ao, &al);
+    int rc = piano_mm_cmd_db(db, kCmdDbSize, PIANO_CDSP_DDR_SH_NAME, PIANO_MM_SLAVE_BCM, &gDdr.bcms.sh0_addr, &ao, &al);
+    if (!rc) rc = piano_cdsp_bcm_aux(db + ao, al, &gDdr.bcms.sh0_unit, &gDdr.bcms.sh0_width, &vcd);
+    if (!rc) {
+        gDdr.bcms.sh0_vcd = vcd;
+        rc = piano_mm_cmd_db(db, kCmdDbSize, PIANO_CDSP_DDR_MC_NAME, PIANO_MM_SLAVE_BCM, &gDdr.bcms.mc0_addr, &ao, &al);
+    }
     if (!rc) rc = piano_cdsp_bcm_aux(db + ao, al, &gDdr.bcms.mc0_unit, &gDdr.bcms.mc0_width, &vcd);
     if (!rc) {
         gDdr.bcms.mc0_vcd = vcd;
         rc = piano_mm_cmd_db(db, kCmdDbSize, PIANO_CDSP_DDR_ACV_NAME, PIANO_MM_SLAVE_BCM, &gDdr.bcms.acv_addr, &ao, &al);
     }
     if (!rc) rc = piano_cdsp_bcm_aux(db + ao, al, &unit, &width, &vcd);
+    if (!rc && (!gDdr.bcms.sh0_unit || !gDdr.bcms.sh0_width || !gDdr.bcms.mc0_unit || !gDdr.bcms.mc0_width ||
+                gDdr.bcms.sh0_addr == gDdr.bcms.mc0_addr || gDdr.bcms.sh0_addr == gDdr.bcms.acv_addr ||
+                gDdr.bcms.mc0_addr == gDdr.bcms.acv_addr))
+        rc = Sm8750RpmhCorrupt;
     if (!rc) {
         gDdr.bcms.acv_vcd = vcd;
         gDdr.bcms.valid = 1;
-        say("DDR vote: %s at %#x (unit %u, width %u, vcd %u), %s at %#x (vcd %u)",
+        say("DDR vote: %s at %#x (unit %u, width %u, vcd %u), %s at %#x (unit %u, width %u, vcd %u), %s at %#x (vcd %u)",
+            PIANO_CDSP_DDR_SH_NAME, gDdr.bcms.sh0_addr, gDdr.bcms.sh0_unit, gDdr.bcms.sh0_width, gDdr.bcms.sh0_vcd,
             PIANO_CDSP_DDR_MC_NAME, gDdr.bcms.mc0_addr, gDdr.bcms.mc0_unit, gDdr.bcms.mc0_width, gDdr.bcms.mc0_vcd,
             PIANO_CDSP_DDR_ACV_NAME, gDdr.bcms.acv_addr, gDdr.bcms.acv_vcd);
     } else {
-        say("DDR vote: cmd-db %s/%s unavailable (%d): no active-session DDR vote", PIANO_CDSP_DDR_MC_NAME,
-            PIANO_CDSP_DDR_ACV_NAME, rc);
+        say("DDR vote: cmd-db %s/%s/%s unavailable (%d): no active-session DDR vote", PIANO_CDSP_DDR_SH_NAME,
+            PIANO_CDSP_DDR_MC_NAME, PIANO_CDSP_DDR_ACV_NAME, rc);
     }
 }
 
