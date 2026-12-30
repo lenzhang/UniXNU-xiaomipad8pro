@@ -310,6 +310,7 @@ class PianoPower : public IOService {
   void setHold(bool on);
   void publishBattery(uint64_t t, const PortState *port);
   void debounceExternal(BatteryValues &v, const PackReading &published, int gone, uint64_t t);
+  void plugAtSleepEntry(const char *) {}   // tests/sleep/plug_at_entry_host.py
 
   void serviceSource(uint64_t) {}
   void servicePen(uint64_t) {}

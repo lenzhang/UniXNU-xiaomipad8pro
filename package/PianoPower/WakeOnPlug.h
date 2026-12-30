@@ -5,7 +5,12 @@
 // with kIOPMMessageRequestUserActive and powerd makes the system user-active: the display comes back (the lock screen shows).
 // It wakes the display without waking the system from real sleep: in S3 the request is not what does it - the charger attach is
 // already a wake source when armed (piano-sleep-wake bit 4, USB-C), and that wake ends in a full wake with the display on.
-// That behaviour stays unchanged: this path only runs while the system is awake.
+// That behaviour stays unchanged: the display request only runs while the system is awake.
+//
+// Between the two there is the way into sleep (some seconds: the drivers go down one after another). The kernel's wake source is
+// the CHANGE of the supply against what it reads at the freeze (k27 0206, piano_wake_baseline), so a plug on the way in is part of
+// that baseline: no change follows, and only an unplug or a key wakes the tablet (measured 2026-12-30: 228 s, until the key).
+// wopCancelsSleep() is the rule for it: such a plug cancels the sleep, as a wakeup event during suspend entry aborts it on Linux.
 //
 // The rules, host-tested (tests/wake_on_plug_host.cpp): the gate machdep.piano_power_wake_on_plug (default 1, boot argument
 // piano-power-wake-on-plug=0 for off), attach edges only (a detach never wakes), the system awake, the display KNOWN dark (an
@@ -60,6 +65,25 @@ inline const char *wopDecide(const WopInput &in, WopState *st)
   st->lastMs = in.nowMs;
   return in.edge == kWopEdgeSource ? "a source attached on the charge link, the display dark"
                                    : "the connector plan connected as a power consumer, the display dark";
+}
+
+// A plug seen on the way into sleep (after this driver's own power-off call, before the freeze).
+struct WopEntryInput {
+  bool gate = false;                 // machdep.piano_power_wake_on_plug
+  uint32_t request = 0;              // SleepHandover::snapshot(): bit 0 off, one word per transition
+  bool shutdown = false;             // a shutdown or a restart is in view: never stopped by a cable
+  bool attachedBeforeSleep = false;  // the source was there when the handover began: a relink's replay is not a plug
+  int lid = -1;                      // as in WopInput
+};
+
+// Whether this sleep is cancelled now: at most once per sleep (asked: the request word of the last cancel). It cannot keep the
+// tablet awake: at the next sleep the source is attached at the handover's start, and that sleep goes on.
+inline bool wopCancelsSleep(const WopEntryInput &in, uint32_t *asked)
+{
+  if (!in.gate || !(in.request & 1u) || in.shutdown || in.attachedBeforeSleep || in.lid == 0) return false;
+  if (*asked == in.request) return false;
+  *asked = in.request;
+  return true;
 }
 
 }  // namespace pianopower

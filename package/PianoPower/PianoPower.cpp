@@ -1000,8 +1000,10 @@ class PianoPower : public IOService {
   pianopower::WopState fWop;
   bool fWopPlanConsumer = false;    // the last pass's connector plan: connected as a power consumer
   bool fWopAttachedBeforeSleep = false;  // external power at the sleep handover; a real detach clears it
+  uint32_t fWopEntryAsked = 0;           // the sleep request whose cancel was asked for a plug (wopCancelsSleep)
   bool fWopDisplayLogged = false;   // the no-dark-word log, once
   void wakeOnPlug(int edge);
+  void plugAtSleepEntry(const char *edge);   // external power on the way into sleep: the sleep is cancelled
   void logPolicy(const LinkOutcome &o, uint64_t now);
   void policyLine(char *line, size_t size);
   void inputLine(char *line, size_t size);
@@ -3180,7 +3182,10 @@ void PianoPower::debounceExternal(BatteryValues &v, const PackReading &published
     v.timeToEmpty = v.timeRemaining = kTimeUnknown;
   }
   switch (s.what) {
-  case PIANO_AC_ATTACH: note("[%llus] ps: external power 0 -> 1 (published at once)", t); break;
+  case PIANO_AC_ATTACH:
+    note("[%llus] ps: external power 0 -> 1 (published at once)", t);
+    plugAtSleepEntry("published external power");   // the first edge of a plug: the policy's own waits for the relinked codec
+    break;
   case PIANO_AC_DROP_EXPLICIT:
     note("[%llus] ps: external power 1 -> 0 at once (%s)", t, gone == PIANO_AC_GONE_OWN_BUS ? "our own bus" : "UCSI: partner disconnected");
     break;
@@ -4820,8 +4825,26 @@ static int coverHall()
   return lid;
 }
 
+// External power arrived while the system is going to sleep: the kernel will not see it as a change, so the sleep is cancelled
+// (WakeOnPlug.h, wopCancelsSleep). A cancelled sleep is a full wake with the display on. Any of the three attach edges asks.
+void PianoPower::plugAtSleepEntry(const char *edge)
+{
+  pianopower::WopEntryInput in;
+  in.request = fHandover.snapshot();
+  if (!fPolicyOn || !(in.request & 1u)) return;   // without the policy there is no handover, so no attachedBeforeSleep
+  in.gate = __atomic_load_n(&gWakeOnPlug, __ATOMIC_ACQUIRE) != 0;
+  in.shutdown = fShutdownSeen || __atomic_load_n(&fShutdownAsk, __ATOMIC_ACQUIRE) != 0;
+  in.attachedBeforeSleep = fWopAttachedBeforeSleep;
+  in.lid = coverHall();
+  if (!pianopower::wopCancelsSleep(in, &fWopEntryAsked)) return;
+  const IOReturn r = pianopower::cancelSystemSleep("PianoPower", "external power arrived on the way into sleep");
+  note("wake-on-plug: external power arrived on the way into sleep (%s): sleep cancel %s (%#x)", edge,
+       r == kIOReturnSuccess ? "taken" : "refused", unsigned(r));
+}
+
 void PianoPower::wakeOnPlug(int edge)
 {
+  if (edge != pianopower::kWopEdgeNone) plugAtSleepEntry(pianopower::wopEdgeName(edge));
   pianopower::WopInput in;
   in.gate = __atomic_load_n(&gWakeOnPlug, __ATOMIC_ACQUIRE) != 0;
   in.edge = edge;

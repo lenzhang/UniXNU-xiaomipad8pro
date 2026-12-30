@@ -47,6 +47,7 @@ struct PianoPower : IOService {
     } fLog;
     void publishBattery(uint64_t, const PortState *);
     void debounceExternal(BatteryValues &, const PackReading &, int, uint64_t);
+    void plugAtSleepEntry(const char *) {}   // tests/sleep/plug_at_entry_host.py
     void critStep(const BatteryValues *);
     void critHold(bool);
 };

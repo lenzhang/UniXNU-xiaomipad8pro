@@ -134,6 +134,8 @@ bash "$P/tests/gauge_owner.sh"   # a gauge that misses: what the battery still s
 # and the 10 s bound for a flapping cable.
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/wake_on_plug_host.cpp" -o "$T/wake_on_plug_host"
 "$T/wake_on_plug_host" || { echo "Error: PianoPower wake-on-plug host tests failed" >&2; exit 1; }
+# A plug on the way into sleep (after the handover, before the freeze): the driver's own functions cancel that sleep.
+python3 -B "$P/tests/sleep/plug_at_entry_host.py" || { echo "Error: PianoPower plug-at-sleep-entry host tests failed" >&2; exit 1; }
 # The pen on its magnetic dock (PenCharger/): the SC96231's state machine over the wire, and Hall sensor to rail and back through
 # this driver's own worker code, the codec and the SC8541's gate.
 bash "$P/PenCharger/tests/run-pen-host.sh" || { echo "Error: PianoPower pen charger host tests failed" >&2; exit 1; }

@@ -368,6 +368,13 @@ Read by the kernel between polls, with no driver code, through registers the dri
 | — | timer | `piano-sleep-max=S`, or once `machdep.piano_sleep_max_next` (k27 0082) | a test's automatic wake |
 | — | a peripheral interrupt | any SPI pending at the boot CPU (drivers with `armcpu_spi_attach` lines) | ends the suspend; its handler runs after the wake |
 
+**A plug on the way into sleep (PianoPower, host tests only).** Bit 4 is a change against the supply read at the freeze (0206,
+`piano_wake_baseline`), so a cable plugged after the drivers started down but before the freeze was already part of that reading:
+no change followed, and the tablet slept on power until a key (measured 2026-12-30: 228 s; PianoPower had logged `external power
+0 -> 1` before `IOCPUSleepKernel enter`). PianoPower now cancels such a sleep (§3.7, `plugAtSleepEntry`): once per sleep, only when
+nothing was attached at its handover, not with the cover closed, not with `machdep.piano_power_wake_on_plug=0`. The result is a full
+wake with the display on. A plug in the last moment before the freeze that the DSP has not reported yet is still missed.
+
 **Closing the cover during sleep (k27 0186, host tests only).** Before 0186, opening the cover could wake the tablet
 only if the cover was already closed at suspend entry. The keyboard could still wake it after a later close.
 

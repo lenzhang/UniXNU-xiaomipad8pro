@@ -95,6 +95,7 @@ class PianoPower : public IOService {
   void givePacks();
   void publishBattery(uint64_t t, const PortState *port);
   void debounceExternal(BatteryValues &v, const PackReading &published, int gone, uint64_t t);
+  void plugAtSleepEntry(const char *) {}   // tests/sleep/plug_at_entry_host.py
   void critStep(const BatteryValues *v) {++(v && v->known ? critKnown : critUnknown);}
   void openCharger()
   {

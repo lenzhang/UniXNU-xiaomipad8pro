@@ -102,8 +102,32 @@ static void testPlanConsumer()
   CHECK(wopDecide(in(kWopEdgePlan, 10500), &st) == nullptr, "bounded inside the window (lastMs 1000)");
 }
 
+static void testSleepEntry()
+{
+  WopEntryInput in;
+  in.gate = true;
+  in.request = 3;   // the second sleep's request (bit 0: off)
+  uint32_t asked = 0;
+  CHECK(wopCancelsSleep(in, &asked) && asked == 3, "a plug on the way into sleep cancels it");
+  CHECK(!wopCancelsSleep(in, &asked), "once per sleep");
+  in.request = 5;
+  CHECK(wopCancelsSleep(in, &asked), "the next sleep's plug counts again");
+  auto no = [&](const char *what, auto change) {
+    WopEntryInput x = in;
+    uint32_t fresh = 0;
+    change(x);
+    CHECK(!wopCancelsSleep(x, &fresh) && fresh == 0, "%s", what);
+  };
+  no("awake", [](WopEntryInput &x) { x.request = 6; });
+  no("the gate off", [](WopEntryInput &x) { x.gate = false; });
+  no("a shutdown", [](WopEntryInput &x) { x.shutdown = true; });
+  no("attached when the handover began", [](WopEntryInput &x) { x.attachedBeforeSleep = true; });
+  no("the cover closed", [](WopEntryInput &x) { x.lid = 0; });
+}
+
 int main()
 {
+  testSleepEntry();
   testGateEdgesAwake();
   testDisplayAndCover();
   testRateLimit();
