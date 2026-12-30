@@ -167,7 +167,8 @@ static void test_apply(void)
 static const char *tname(enum piano_target t)
 {
 	return t == PIANO_TARGET_STOCK ? "stock" : t == PIANO_TARGET_ANDROID ? "android" :
-	       t == PIANO_TARGET_MACOS ? "macos" : t == PIANO_TARGET_UBUNTU ? "ubuntu" : "fastboot";
+	       t == PIANO_TARGET_MACOS ? "macos" : t == PIANO_TARGET_UBUNTU ? "ubuntu" :
+	       t == PIANO_TARGET_MAINT ? "maintenance" : t == PIANO_TARGET_ANDROID_MENU ? "android-menu" : "fastboot";
 }
 
 /* The table of named cases (UEFI-SWITCH-DESIGN.md §3 + impl-os-switch) */
@@ -184,7 +185,11 @@ static void test_named(void)
 		{ "no UEFI payload -> stock", { 1, 0, 0, 0, 0, 1, 0xA1 }, PIANO_TARGET_STOCK, 0, 0 },
 		{ "once android -> Android, consumed to 0x00", { 1, 0, 1, 0, 0, 1, 0xA1 }, PIANO_TARGET_ANDROID, 1, 0x00 },
 		{ "once android + vol-up -> macOS, consumed", { 1, 0, 1, 0, 1, 1, 0xA1 }, PIANO_TARGET_MACOS, 1, 0x00 },
-		{ "default android -> Android, nothing written", { 1, 0, 1, 0, 0, 1, 0xA4 }, PIANO_TARGET_ANDROID, 0, 0 },
+		{ "default android (v1) -> the menu with Android preselected, nothing written", { 1, 0, 1, 0, 0, 1, 0xA4 }, PIANO_TARGET_ANDROID_MENU, 0, 0 },
+		{ "default android (v2) -> the menu with Android preselected, nothing written", { 1, 0, 1, 0, 0, 1, 0xE4 }, PIANO_TARGET_ANDROID_MENU, 0, 0 },
+		{ "default android + the menu's once android -> Android, back to 0xE4", { 1, 0, 1, 0, 0, 1, 0xE5 }, PIANO_TARGET_ANDROID, 1, 0xE4 },
+		{ "default android, recovery or charging -> stock", { 1, 1, 1, 0, 0, 1, 0xE4 }, PIANO_TARGET_STOCK, 0, 0 },
+		{ "default android + vol-down -> fastboot", { 1, 0, 1, 1, 0, 1, 0xE4 }, PIANO_TARGET_FASTBOOT, 0, 0 },
 		{ "default android + vol-up -> macOS", { 1, 0, 1, 0, 1, 1, 0xA4 }, PIANO_TARGET_MACOS, 0, 0 },
 		{ "default android + once macos -> macOS, back to 0xE4 (v2 normalize)", { 1, 0, 1, 0, 0, 1, 0xA6 }, PIANO_TARGET_MACOS, 1, 0xE4 },
 		{ "default android + once android -> Android, 0xE4 (v2 normalize)", { 1, 0, 1, 0, 0, 1, 0xA5 }, PIANO_TARGET_ANDROID, 1, 0xE4 },
@@ -221,6 +226,30 @@ static void test_named(void)
 	printf("named cases: %u\n", i);
 }
 
+/* Every start after a byte V when no key is ever touched. The menu's countdown writes once Android over the byte and restarts;
+ * the write is verified, so a failed one stays in the menu (firmware/bootmenu/guard/tests/test_entries.c). */
+static void test_chain(void)
+{
+	unsigned v;
+	for (v = 0; v < 256; v++) {
+		struct piano_sel_in in = { 1, 0, 1, 0, 0, 1, v };
+		struct piano_sel_out o = piano_select(&in);
+		unsigned out = 0, start;
+		if (o.target != PIANO_TARGET_ANDROID_MENU)
+			continue;
+		for (start = 0; start < 3; start++) {	/* three HyperOS starts: the menu comes first every time */
+			CHECK(o.target == PIANO_TARGET_ANDROID_MENU && !o.write_flag, "start %u: menu %#x", start, in.flag);
+			CHECK(!piano_bootflag_apply(in.flag, PIANO_REQ_ONCE_ANDROID, &out) && out == 0xE5, "menu request %#x", in.flag);
+			in.flag = out;
+			o = piano_select(&in);
+			CHECK(o.target == PIANO_TARGET_ANDROID && o.write_flag && o.new_flag == 0xE4, "stock kernel %#x", in.flag);
+			CHECK(o.if_write_fails == PIANO_TARGET_MACOS, "a one-shot that stays set ends in macOS, not in a loop");
+			in.flag = o.new_flag;
+			o = piano_select(&in);
+		}
+	}
+}
+
 /* Invariants over every input combination and byte value. */
 static void test_exhaustive(void)
 {
@@ -252,7 +281,18 @@ static void test_exhaustive(void)
 			/* the stock path is only reached from the guards; ANDROID, MACOS, UBUNTU and MAINT are the only picks after them */
 			if (!pre && !in.key_down)
 				CHECK(o.target == PIANO_TARGET_ANDROID || o.target == PIANO_TARGET_MACOS ||
-				      o.target == PIANO_TARGET_UBUNTU || o.target == PIANO_TARGET_MAINT, "pick %u %#x", bits, v);
+				      o.target == PIANO_TARGET_UBUNTU || o.target == PIANO_TARGET_MAINT ||
+				      o.target == PIANO_TARGET_ANDROID_MENU, "pick %u %#x", bits, v);
+			/* W-425: HyperOS cannot clear the flag. The stock kernel starts without the menu only for a one-shot
+			 * (consumed: never twice) or a held vol-up, never because of the DEFAULT field alone. */
+			if (!pre && !in.key_down && o.target == PIANO_TARGET_ANDROID)
+				CHECK(in.key_up || (in.flag_ok && o.write_flag && once_field(v) == PIANO_ONCE_F_ANDROID),
+				      "Android without the menu %u %#x", bits, v);
+			CHECK((o.target == PIANO_TARGET_ANDROID_MENU) ==
+			      (!pre && !in.key_down && !in.key_up && in.flag_ok && piano_bootflag_ours(v) &&
+			       once_field(v) == PIANO_ONCE_F_NONE && def_field(v) == PIANO_DEF_F_ANDROID),
+			      "menu with Android preselected %u %#x", bits, v);
+			CHECK(o.if_write_fails == PIANO_TARGET_MACOS, "fail-safe %u %#x", bits, v);
 			/* without a key and without any ours-and-set bit, macOS */
 			if (!pre && !in.key_down && !in.key_up && (!in.flag_ok || !piano_bootflag_ours(v) || v == 0))
 				CHECK(o.target == PIANO_TARGET_MACOS, "default macos %u %#x", bits, v);
@@ -352,6 +392,7 @@ int main(void)
 	test_apply();
 	test_named();
 	test_exhaustive();
+	test_chain();
 	test_fdt();
 	printf("%s: %d checks, %d failures\n", fails ? "FAIL" : "PASS", checks, fails);
 	return fails != 0;

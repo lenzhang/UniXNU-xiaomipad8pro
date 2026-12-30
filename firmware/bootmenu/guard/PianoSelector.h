@@ -19,6 +19,8 @@ static inline void piano_selector_publish(volatile void *page, const struct pian
             h.flags |= wrote ? STAGE0_HF_REQ_CLEARED : STAGE0_HF_REQ_CLEAR_ERR;
         if (once || def == PIANO_DEF_F_UBUNTU || h.keys)
             h.target = out->target == PIANO_TARGET_UBUNTU ? STAGE0_ID_LINUX : STAGE0_ID_MACOS;
+        else if (out->target == PIANO_TARGET_ANDROID_MENU)
+            h.target = STAGE0_ID_ANDROID;   /* a preference (no request): PianoChoose keeps the countdown */
     }
     stage0_handoff_write(page, &h);
 }

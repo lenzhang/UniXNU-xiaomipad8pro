@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../../piano_tools_logic.c"
+#include "../../uefi_picker_record.c"
 #include "../PianoSelector.h"
 #include "../LinuxFdtTransplant.h"
 typedef unsigned UINTN, BOOLEAN, EFI_STATUS;
@@ -128,8 +129,96 @@ static void launch_pair(void)
     assert(launches==3 && launched[2]==2 && ramdisk[2]==3 && resets==2);
     assert(menu.session.guard.macos==3 && menu.session.guard.boot_bin==2);
 }
+/* A persistent HyperOS default, from the selector through the real menu policy to what starts, with nothing pressed. HyperOS
+ * cannot write the flag, so every pass has to show the menu, and nothing may restart for ever (W-425). */
+enum ends { IN_ANDROID, IN_MACOS };
+struct world {
+    unsigned flag;          /* SDAM 0x7149 */
+    int android_entry;      /* the ESP names HyperOS */
+    int menu_write_fails;   /* the menu's once-Android write */
+    int clear_fails;        /* the selector's consume write */
+    int timeout;            /* [boot].timeout of the ESP */
+    int menus, restarts, countdown;
+    const char *notice;
+};
+static enum ends run_world(struct world *w)
+{
+    for (w->menus=w->restarts=0;w->restarts<=2;w->restarts++) {
+        struct piano_sel_in in={.can_run=1,.have_uefi=1,.flag_ok=1,.flag=w->flag};
+        struct piano_sel_out out=piano_select(&in);
+        int wrote=out.write_flag && !w->clear_fails;
+        if (wrote) w->flag=out.new_flag;
+        else if (out.write_flag) out.target=out.if_write_fails;
+        if (out.target==PIANO_TARGET_ANDROID) return IN_ANDROID;
+        assert(out.target!=PIANO_TARGET_STOCK && out.target!=PIANO_TARGET_FASTBOOT);
+        stage0_u64 page[512]={UEFI_PICKER_RECORD_MAGIC,1,1u<<8|in.flag,out.target,0,(stage0_u64)wrote<<32|w->flag};
+        piano_selector_publish(page,&in,&out,wrote);
+        assert(uefi_picker_preferred_from_record(page,UEFI_PICKER_RECORD_BYTES,(UINT8)w->flag,1,PICKER_OPTIONS)!=PICKER_OPTIONS);
+        UNIXNU_ENTRY e[]={{.Type=UniXNUEntryXnu,.Volume=1,.Path=1,.Id="macos"},
+            {.Type=UniXNUEntryAction,.Action=UniXNUActionShutdown,.Id="shutdown"},
+            {.Type=UniXNUEntryAction,.Action=UniXNUActionAndroid,.Id="android"}};
+        UNIXNU_CONFIG c={e,w->android_entry?3:2,0,15,w->timeout,1};
+        const char *ids[3];
+        files[1]=1;
+        assert(!PianoDiscover(&menu,&c,0,page,NULL));
+        PianoChoose(&menu,&c,ids);
+        ++w->menus;
+        w->countdown=c.Timeout;
+        w->notice=menu.notice;
+        /* Countdown or idle limit: the entry PianoAuto names starts. A failed action marks it, as PianoStart does. */
+        for (unsigned tries=0;;tries++) {
+            UINTN at=PianoAuto(&menu,&c);
+            assert(at<c.EntryCount && tries<2);
+            if (c.Entries[at].Type==UniXNUEntryXnu) return IN_MACOS;
+            assert(c.Entries[at].Action==UniXNUActionAndroid);
+            unsigned next=0;
+            if (!w->menu_write_fails && !piano_bootflag_apply(w->flag,PIANO_REQ_ONCE_ANDROID,&next)) { w->flag=next; break; }
+            c.Entries[at].PianoFailed=TRUE;
+        }
+    }
+    assert(!"restart loop");
+    return IN_MACOS;
+}
+static void default_android(void)
+{
+    static const unsigned bytes[]={0xE4,0xA4};
+    for (unsigned b=0;b<ARRAY_SIZE(bytes);b++) {
+        struct world w={.flag=bytes[b],.android_entry=1,.timeout=3};
+        for (int start=0;start<3;start++) {     /* each start of HyperOS came through one menu, and the default stands */
+            assert(run_world(&w)==IN_ANDROID && w.menus==1 && w.restarts==1 && w.countdown==3 && !w.notice);
+            assert(w.flag==0xE4);
+        }
+        /* An ESP without a countdown (timeout 0) still shows the menu; a longer one is the user's. */
+        for (int timeout=0;timeout<=9;timeout++) {
+            w=(struct world){.flag=bytes[b],.android_entry=1,.timeout=timeout};
+            assert(run_world(&w)==IN_ANDROID && w.menus==1 && w.countdown==(timeout?timeout:3));
+        }
+        /* The menu cannot write once Android: macOS, no restart. */
+        w=(struct world){.flag=bytes[b],.android_entry=1,.timeout=3,.menu_write_fails=1};
+        assert(run_world(&w)==IN_MACOS && w.menus==1 && !w.restarts && w.flag==bytes[b]);
+        /* The selector cannot clear once Android: one restart, then a menu with a notice that ends in macOS. */
+        w=(struct world){.flag=bytes[b],.android_entry=1,.timeout=3,.clear_fails=1};
+        assert(run_world(&w)==IN_MACOS && w.menus==2 && w.restarts==1 && w.countdown==-1 && w.notice);
+        /* No HyperOS entry on the ESP: a menu that says so, then macOS. */
+        w=(struct world){.flag=bytes[b],.timeout=3};
+        assert(run_world(&w)==IN_MACOS && w.menus==1 && !w.restarts && w.countdown==-1 && w.notice);
+    }
+    /* Everything else goes where it went before: no menu ever sits between a one-shot and HyperOS. */
+    for (unsigned v=0;v<256;v++) {
+        unsigned once=0,def=0;
+        struct world w={.flag=v,.android_entry=1,.timeout=3};
+        int known=!piano_bootflag_decode(v,&once,&def);
+        if (known && (once==PIANO_ONCE_F_UBUNTU || once==PIANO_ONCE_F_MAINT || (!once && def==PIANO_DEF_F_UBUNTU)))
+            continue;   /* not in this world */
+        enum ends end=run_world(&w);
+        int android=known && (once==PIANO_ONCE_F_ANDROID || (!once && def==PIANO_DEF_F_ANDROID));
+        assert(end==(android?IN_ANDROID:IN_MACOS));
+        assert(w.menus==(known && once==PIANO_ONCE_F_ANDROID?0:1));
+    }
+}
 int main(void)
 {
+    default_android();
     struct piano_sel_in in={.can_run=1,.have_uefi=1,.flag_ok=1,.flag=piano_bootflag_encode(3,0)};
     struct piano_sel_out out=piano_select(&in);
     stage0_u64 page[512]={0};
@@ -203,5 +292,5 @@ int main(void)
     assert(!PianoDiscover(&menu,&normal,0,page,NULL));
     PianoChoose(&menu,&normal,ids);
     assert(PianoUbuntu(&list[normal.DefaultIndex]) && normal.Timeout==3);
-    puts("selector, discovery, recovery, ADT/FDT, full menu and tools: ok");
+    puts("selector, default HyperOS through the menu, discovery, recovery, ADT/FDT, full menu and tools: ok");
 }

@@ -2,7 +2,7 @@
 /*
  * The pre-UEFI selector's decision record, read by the FD's picker. The contract is
  * firmware/selector/selector.c record() (read-only for us): the selector writes six u64s at SEL_RECORD when it hands off to the
- * UEFI payload (targets MACOS or UBUNTU); the picker prefers the OS the record names when the record is fresh, else the config
+ * UEFI payload (targets MACOS, UBUNTU, MAINT or ANDROID_MENU); the picker prefers the OS the record names when the record is fresh, else the config
  * default. Plain C11 with byte-wise (alignment-free) reads, so it is host-testable and AArch64 general-regs-clean.
  */
 #ifndef PIANO_UEFI_PICKER_RECORD_H
@@ -29,7 +29,7 @@ enum uefi_picker_record_field {
     UEFI_REC_MAGIC = 0,     /* UEFI_PICKER_RECORD_MAGIC, written LAST */
     UEFI_REC_VERSION = 1,   /* 1 */
     UEFI_REC_FLAG_READ = 2, /* flag_ok << 8 | flag byte read at selector entry */
-    UEFI_REC_TARGET = 3,    /* the decision, enum piano_target as u32: 2 macOS, 4 Ubuntu, 5 maintenance */
+    UEFI_REC_TARGET = 3,    /* the decision, enum piano_target as u32: 2 macOS, 4 Ubuntu, 5 maintenance, 6 Android preselected */
     UEFI_REC_KEYS = 4,      /* key_up | key_down << 1 */
     UEFI_REC_FLAG_NOW = 5   /* wrote << 32 | flag byte as it is NOW at handoff (low byte = freshness) */
 };
@@ -38,6 +38,7 @@ enum uefi_picker_record_field {
 #define UEFI_PICKER_TARGET_MACOS   2u
 #define UEFI_PICKER_TARGET_UBUNTU  4u
 #define UEFI_PICKER_TARGET_MAINT   5u
+#define UEFI_PICKER_TARGET_ANDROID_MENU 6u
 
 /*
  * The picker's preferred item from a decision record.
@@ -49,7 +50,7 @@ enum uefi_picker_record_field {
  *   config_default the DefaultIndex-derived preference, the fallback
  *
  * Fresh (magic + version match and the record's flag byte equals live_flag) means this boot's record and its target wins:
- * 2 -> PICKER_MACOS, 4 -> PICKER_UBUNTU. Anything else - stale (the FD was fastboot-booted without the selector), target
+ * 2 -> PICKER_MACOS, 4 -> PICKER_UBUNTU, 6 -> PICKER_ANDROID. Anything else - stale (the FD was fastboot-booted without the selector), target
  * 0/1/3 or unknown, truncated or invalid - falls back to config_default.
  */
 enum picker_item uefi_picker_preferred_from_record(const void *record, size_t len,

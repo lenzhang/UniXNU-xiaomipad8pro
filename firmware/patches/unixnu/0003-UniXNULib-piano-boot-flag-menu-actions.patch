@@ -275,7 +275,7 @@
 +}
 --- a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.h	1970-01-01 07:30:00
 +++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.h	2026-11-24 06:44:55
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,264 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/*
 + * The Android/macOS/Ubuntu boot flag of piano's combined boot_a (T-16 UEFI OS switch). Plain C99, no library calls: the selector
@@ -314,6 +314,11 @@
 + * Boot-guard interaction: the guard counts failed pre-XNU macOS attempts in 0x4A and may halt to fastboot/shutdown; it never
 + * touches 0x49. A default-Ubuntu boot is not an XNU entry, so a broken Ubuntu install cannot trip the guard — the escape is
 + * vol-up at the next selector pass (Ubuntu's flip pair is macOS), or a writer on any OS clearing the flag.
++ *
++ * Default Android (W-425): stock HyperOS cannot write the byte, so a selector that starts Android straight from the DEFAULT field
++ * locks the user out of every other system. The DEFAULT field therefore only preselects Android in the FD's start menu
++ * (PIANO_TARGET_ANDROID_MENU). When its countdown ends the menu requests once Android and restarts, and that one-shot starts the
++ * stock kernel. Only a one-shot, or vol-up here, reaches the stock kernel without the menu.
 + */
 +#ifndef PIANO_BOOTFLAG_H
 +#define PIANO_BOOTFLAG_H
@@ -352,11 +357,12 @@
 +/* What starts. */
 +enum piano_target {
 +	PIANO_TARGET_STOCK = 0,		/* the stock kernel, ABL's own path (recovery, off-mode charging, no UEFI payload, guards) */
-+	PIANO_TARGET_ANDROID = 1,	/* the stock kernel because the flag or the key asked for Android */
++	PIANO_TARGET_ANDROID = 1,	/* the stock kernel because a one-shot or the key asked for Android */
 +	PIANO_TARGET_MACOS = 2,		/* the UEFI payload (our FD), which boots macOS from the ESP */
 +	PIANO_TARGET_FASTBOOT = 3,	/* restart reason bootloader + PSCI reset: ABL fastboot */
 +	PIANO_TARGET_UBUNTU = 4,	/* the UEFI payload, which hands the picker a Ubuntu preference (impl-os-switch) */
-+	PIANO_TARGET_MAINT = 5		/* the UEFI payload, which starts the ESP's maint-linux entry without the picker */
++	PIANO_TARGET_MAINT = 5,		/* the UEFI payload, which starts the ESP's maint-linux entry without the picker */
++	PIANO_TARGET_ANDROID_MENU = 6	/* the UEFI payload, whose start menu preselects Android (default Android, no one-shot) */
 +};
 +
 +/* 1 when the byte is ours (or the 0x00 baseline), 0 when another writer owns it. */
@@ -476,10 +482,10 @@
 + *   1. guards (not EL1 / MMU on) -> stock; ABL's recovery or off-mode-charging boot -> stock; no UEFI payload -> stock.
 + *   2. vol-down -> ABL fastboot (a second road; ABL's own vol-down at power-on is before us and unchanged).
 + *   3. the flag unreadable or not ours -> macOS, nothing written.
-+ *   4. the ONCE field picks the system, else the DEFAULT field (reserved Windows code falls back to macOS); vol-up overrides
-+ *      with the flip pair Android<->macOS, Ubuntu->macOS, maintenance->macOS.
++ *   4. the ONCE field picks the system, else the DEFAULT field (Android: preselected in the start menu; the reserved Windows code
++ *      falls back to macOS); vol-up overrides with the flip pair Android<->macOS, Ubuntu->macOS, maintenance->macOS.
 + *   5. a one-shot is consumed (written back without it); if that write fails -> macOS.
-+ * The FD's picker learns the macOS/Ubuntu choice from the selector's decision record (selector.c), not from the byte: the
++ * The FD's picker learns the macOS/Ubuntu/Android choice from the selector's decision record (selector.c), not from the byte: the
 + * one-shot is already consumed when the picker runs.
 + */
 +static inline struct piano_sel_out piano_select(const struct piano_sel_in *in)
@@ -514,9 +520,10 @@
 +			eff == PIANO_ONCE_F_MACOS ? PIANO_ONCE_F_ANDROID : PIANO_ONCE_F_MACOS;
 +		o.target = once == PIANO_ONCE_F_ANDROID ? PIANO_TARGET_ANDROID : PIANO_TARGET_MACOS;
 +	} else if (!had_once) {
-+		/* no one-shot: the DEFAULT field decides; the reserved Windows code falls back to macOS */
++		/* no one-shot: the DEFAULT field decides; Android goes through the start menu, never straight to the stock
++		 * kernel; the reserved Windows code falls back to macOS */
 +		switch (def) {
-+		case PIANO_DEF_F_ANDROID:	o.target = PIANO_TARGET_ANDROID; break;
++		case PIANO_DEF_F_ANDROID:	o.target = PIANO_TARGET_ANDROID_MENU; break;
 +		case PIANO_DEF_F_UBUNTU:	o.target = PIANO_TARGET_UBUNTU; break;
 +		default:			o.target = PIANO_TARGET_MACOS; break;
 +		}

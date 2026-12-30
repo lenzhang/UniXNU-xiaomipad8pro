@@ -586,6 +586,29 @@ static void boot_tests(void)
     verify_frame(&state);
 }
 
+/* The menu a persistent HyperOS default shows: 3 s on HyperOS, then the android action (once Android, restart). One press of
+ * a volume key and power start macOS, and any press ends the countdown for good. */
+static void android_default_tests(void)
+{
+    const unsigned both = PICKER_AVAIL_MACOS | PICKER_AVAIL_ANDROID;
+    enum picker_action action;
+    setup(NULL, 0);
+    assert(uefi_picker_run(&gop, PICKER_ANDROID, both, PICKER_ALL_OPTIONS, 3000, &action) == EFI_SUCCESS);
+    assert(action == PICKER_BOOT_ANDROID && clock_ns == 3000ull * MS);
+    static const struct scheduled_key to_macos[] = {{2900, {VOLUME_UP, 0}}, {9000, {0, '\r'}}};
+    setup(to_macos, 2);
+    assert(uefi_picker_run(&gop, PICKER_ANDROID, both, PICKER_ALL_OPTIONS, 3000, &action) == EFI_SUCCESS);
+    assert(action == PICKER_BOOT_MACOS && key_index == 2 && clock_ns == 9000ull * MS);
+    static const struct scheduled_key around[] = {{100, {VOLUME_DOWN, 0}}, {200, {VOLUME_DOWN, 0}}, {300, {0, '\r'}}};
+    setup(around, 3); /* the other volume key gets there too: HyperOS, Options, macOS */
+    assert(uefi_picker_run(&gop, PICKER_ANDROID, both, PICKER_ALL_OPTIONS, 3000, &action) == EFI_SUCCESS);
+    assert(action == PICKER_BOOT_MACOS);
+    /* no HyperOS entry on the ESP: the first system there is, macOS */
+    setup(NULL, 0);
+    assert(uefi_picker_run(&gop, PICKER_ANDROID, PICKER_AVAIL_MACOS, PICKER_ALL_OPTIONS, 3000, &action) == EFI_SUCCESS);
+    assert(action == PICKER_BOOT_MACOS);
+}
+
 static void windows_tests(void)
 {
     static const struct scheduled_key keyboard[] = {
@@ -899,7 +922,15 @@ static void record_tests(void)
     fill_record(rec, UEFI_PICKER_RECORD_MAGIC, 0, UEFI_PICKER_TARGET_UBUNTU, 0xE8);
     assert(uefi_picker_preferred_from_record(rec, sizeof rec, 0xE8, 1, PICKER_MACOS) == PICKER_MACOS);
 
-    /* Only the macOS and Ubuntu decisions are preferences; STOCK, ANDROID, FASTBOOT and unknowns fall back. */
+    /* A persistent HyperOS default: only this boot's record preselects it. A selector that names plain ANDROID (1) never
+     * comes here, that is the stock kernel. */
+    fill_record(rec, UEFI_PICKER_RECORD_MAGIC, UEFI_PICKER_RECORD_VERSION, UEFI_PICKER_TARGET_ANDROID_MENU, 0xE4);
+    assert(uefi_picker_preferred_from_record(rec, sizeof rec, 0xE4, 1, PICKER_MACOS) == PICKER_ANDROID);
+    assert(uefi_picker_preferred_from_record(rec, sizeof rec, 0xE5, 1, PICKER_MACOS) == PICKER_MACOS);
+    assert(uefi_picker_preferred_from_record(rec, sizeof rec, 0xE4, 0, PICKER_MACOS) == PICKER_MACOS);
+    assert(uefi_picker_record_wants_maint(rec, sizeof rec, 0xE4, 1) == 0);
+
+    /* Only the macOS, Ubuntu and menu-with-Android decisions are preferences; STOCK, ANDROID, FASTBOOT and unknowns fall back. */
     for (size_t i = 0; i < sizeof other_targets / sizeof other_targets[0]; ++i) {
         fill_record(rec, UEFI_PICKER_RECORD_MAGIC, UEFI_PICKER_RECORD_VERSION, other_targets[i], 0xE8);
         assert(uefi_picker_preferred_from_record(rec, sizeof rec, 0xE8, 1, PICKER_MACOS) == PICKER_MACOS);
@@ -1243,6 +1274,7 @@ int main(void)
     volume_match_tests();
     subset_tests();
     boot_tests();
+    android_default_tests();
     windows_tests();
     options_tests();
     error_tests();

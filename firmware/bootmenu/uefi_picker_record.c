@@ -35,6 +35,8 @@ enum picker_item uefi_picker_preferred_from_record(const void *record, size_t le
         return PICKER_MACOS;
     case UEFI_PICKER_TARGET_UBUNTU:
         return PICKER_UBUNTU;
+    case UEFI_PICKER_TARGET_ANDROID_MENU:
+        return PICKER_ANDROID;
     default: /* STOCK, ANDROID, FASTBOOT, MAINT, unknown: the selector did not hand the picker a preference */
         return config_default;
     }

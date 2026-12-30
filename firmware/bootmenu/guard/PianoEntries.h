@@ -4,6 +4,8 @@
 #define PIANO_ENTRIES_H
 #include "PianoInventory.h"
 
+#define PIANO_ANDROID_MENU_SECONDS 3   /* tooling/installer/menu_config.py MULTI_TIMEOUT */
+
 static inline int PianoPrevious(const UNIXNU_ENTRY *e)
 {
     return e->Type == UniXNUEntryXnu &&
@@ -158,11 +160,16 @@ static inline void PianoChoose(struct piano_menu *m, UNIXNU_CONFIG *c, const cha
         (unsigned)c->DefaultIndex, (int)c->Timeout, &m->session.handoff, &m->session.guard,
         m->session.has_prev);
     c->DefaultIndex = d.default_index;
-    // Piano encodes a persistent Ubuntu preference in the same target
-    // field as a one-shot. Only the latter requests immediate handoff.
-    if (!(m->session.handoff.target == STAGE0_ID_LINUX &&
-          !m->session.handoff.request_target && d.menu_countdown_sec == 0))
+    // Piano encodes a persistent Ubuntu or Android preference in the same
+    // target field as a one-shot. Only the latter requests immediate handoff.
+    int preference = !m->session.handoff.request_target && d.menu_countdown_sec == 0;
+    if (preference && m->session.handoff.target == STAGE0_ID_ANDROID) {
+        // HyperOS cannot change the flag back: this menu is the only way to
+        // another system, so a menu without a countdown still gets one.
+        if (!c->Timeout) c->Timeout = PIANO_ANDROID_MENU_SECONDS;
+    } else if (!(preference && m->session.handoff.target == STAGE0_ID_LINUX)) {
         c->Timeout = d.menu_countdown_sec;
+    }
     if (d.notice) m->notice = d.notice;
     UINTN automatic = PianoAuto(m, c);
     m->no_auto = automatic == c->EntryCount;
