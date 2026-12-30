@@ -765,6 +765,8 @@ static inline int piano_contract_receive(PianoChargeContract *c, uint64_t now_ms
             uint32_t p = piano_contract_u32(message + 4 * i);
             if (!p && asking) { piano_contract_ask_failed(c); return notify_resolved ? 2 : 1; }
             if (!p) { piano_contract_fail(c, PIANO_CONTRACT_PAYLOAD, 0); return -1; }
+            /* a 6 A APDO reads as 5 A, as in the codec's own list (piano_contract_firmware_pdo_word) */
+            if (asking && p >> 28 == 12 && (p & 127u) > 100u) p = (p & ~127u) | 100u;
             c->stage_pdo[offset + i] = p;
         }
         c->stage_pdos = (uint8_t)(offset + n);

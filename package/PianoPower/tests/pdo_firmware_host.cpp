@@ -723,14 +723,16 @@ static void emptyListsPpsSource() {
   v.own = {reportSource()[0]}; v.rdo = fixedRdo(1, 3000);
   for (unsigned i = 0; i < 12; ++i) v.tick();
   CHECK(v.contract.valid && !v.voltageRequests && v.bus == 5000 && v.icl > 1500 && v.icl <= 3000);
-  // a 6 A APDO: the request does not decode, the source's own list still names fixed 9 V (the list session, VBUS measured)
-  for (const int32_t type : {PIANO_CHG_T_PPS, PIANO_CHG_T_UNKNOWN}) {
-    Bench a = reportBench(type);
-    a.own.back() = 3u << 30 | 110u << 17 | 33u << 8 | 120u;
-    a.observe(); a.mcaCycle(); a.observe(); a.decide();
-    CHECK(!a.contract.valid && a.contract.last_error == PIANO_CONTRACT_RDO && (a.link.in.valid & PIANO_CHG_IN_PD_UNMAPPED));
-    CHECK(a.link.in.pdos == 6 && a.link.in.type == (type == PIANO_CHG_T_PPS ? PIANO_CHG_T_PPS : PIANO_CHG_T_PD));
-  }
+  // a 6 A APDO reads as 5 A, as in the codec's own list: the same session
+  Bench a = reportBench(PIANO_CHG_T_UNKNOWN);
+  a.own.back() = 3u << 30 | 110u << 17 | 33u << 8 | 120u;
+  for (unsigned i = 0; i < 12 && a.link.st.hv != PIANO_CHG_HV_ON; ++i) a.tick();
+  CHECK(a.contract.source_pdo[5] == (3u << 30 | 110u << 17 | 33u << 8 | 100u));
+  CHECK(a.link.st.hv == PIANO_CHG_HV_ON && a.voltageRequests == 1 && a.bus == 9000);
+  // a request that fits no object of the source's list (object 7 of 6): no contract, no request
+  Bench m = reportBench(PIANO_CHG_T_PPS); m.rdo = 0x7301f464u;
+  for (unsigned i = 0; i < 10; ++i) m.tick();
+  CHECK(!m.contract.valid && m.contract.last_error == PIANO_CONTRACT_RDO && !m.voltageRequests && m.bus == 5000);
   // the firmware's list turns up: it decides again, GET_PDOS stops
   Bench l = reportBench(PIANO_CHG_T_PPS);
   l.tick(); l.tick();

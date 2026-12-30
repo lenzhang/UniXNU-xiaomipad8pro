@@ -94,7 +94,7 @@ A confirmed alarm survives unreadable samples until that field reads clear;
 another missing field cannot hide it. `SafetyValid`, raw `Pack0/1ISC` and
 `Pack0/1SOA`, `DTPT` and `SafetyAlarmMask` distinguish these states.
 
-## The source list from the charger firmware (`piano-power-pdo-mca=1`, default 0)
+## The source list from the charger firmware (`piano-power-pdo-mca`, default 1)
 
 This tablet's PPM is UCSI 1.1 with `bmOptionalFeatures` 0 (`UCSIFeatures` 0 in the
 saved chg-buck4 and installed-v12 snapshots): it offers no PDO details, so the
@@ -119,5 +119,29 @@ keeps its own list. All later gates (transition barrier, 15 s wait, VBUS
 `FirmwarePDORejects` and `FirmwarePDOWithdrawals` in `PianoCharge`, the
 `ucsi: firmware source list offered` / `ucsi: PD contract from the ...` lines and
 the `PianoPdoFirmwareV1` marker identify it. Host replay:
-`tests/pdo_firmware_host.cpp` (part of `run-charge-host.sh`). Not run on the
-tablet yet.
+`tests/pdo_firmware_host.cpp` (part of `run-charge-host.sh`).
+
+### When the firmware's list is empty (W-432)
+
+A user's PPS charger stayed at 5 V, 1700 mA: RDO `0x6301f464` (object 6, PPS,
+5000 mV, 5000 mA), 0x21011 read without an error and empty, no contract
+(`error=10`). The firmware's PPM implements GET_PDOS although it does not
+advertise it (`adsp.b19`, `ppm_proccess_get_pdos_command`: read only, complete
+with length 0 past the end or without a list). So once a PD sink session has
+been published with an RDO and no list, and a whole charger-firmware cycle after
+it still read an empty 0x21011, the observer sends GET_PDOS (partner, source)
+with every status refresh, until the firmware's list appears or the session
+ends. The answer has the wire positions and becomes the contract's list
+(`SourcePDOOrigin` 1); `ChargeLink` also puts it in place of the empty 0x21011
+for that decision, so a PPS contract at 5 V, the 5 V row and the 9 V request find
+their objects. A 6 A APDO reads as 5 A, as in the firmware's list. A 9 V request still needs a listed 9 V object, the barrier and
+VBUS 8.0–9.6 V. An empty, refused or malformed answer leaves the session
+without a list, as before; a timeout ends the asking until the ADSP link comes
+up again.
+
+Both reads can end at the same store in the firmware. If that store is empty,
+GET_PDOS is empty too, and the firmware acknowledges a 9 V request and ignores it;
+the source then stays at 5 V. `buck-source` in `machdep.piano_power_charge` (in
+the feedback bundle) tells the cases apart: `list=0` with `ask=1/N/0` and
+`buck-pdo` lines is a list only UCSI had; `ask=1/N/N` is an empty store; `pd` is
+the firmware's PD state, `volt` the voltage request wanted and the one taken.

@@ -266,8 +266,8 @@ class ChargeLink {
   }
 
   // UCSI's source list as this decision's 0x21011 triplets, each at its wire position (an object of another kind stays an empty
-  // slot). True with vSafe5V in it.
-  static bool sourceList(PianoChargeInput &x, const PianoChargeContract &c)
+  // slot).
+  static void sourceList(PianoChargeInput &x, const PianoChargeContract &c)
   {
     x.pdos = c.pdos < 7 ? c.pdos : 7;
     for (unsigned i = 0; i < x.pdos; ++i) {
@@ -277,7 +277,6 @@ class ChargeLink {
       x.pdo[i][1] = fixed ? x.pdo[i][0] : pps ? ((raw >> 17) & 255) * 100 : 0;
       x.pdo[i][2] = fixed ? (raw & 1023) * 10 : pps ? (raw & 127) * 50 : 0;
     }
-    return x.pdo[0][0] == 5000 && x.pdo[0][1] == 5000 && x.pdo[0][2] >= 100;
   }
 
   static void fill(PianoChargeInput &x, const PianoMca &m, const LinkView &v, bool ownBusGuard = false,
@@ -329,9 +328,9 @@ class ChargeLink {
                                               : piano_contract_status_held(v.contract, v.nowMs));
     // W-432: the firmware's list was read and is empty, and UCSI gave the source's own (ChargeContract.h, pdo_ask). It stands in for
     // 0x21011 in this decision, by wire position: the 5 V row, a PPS contract at 5 V and the 9 V request all look their object up here.
-    const bool ownList = held && has(McaPdos) && !x.pdos && v.contract->connected && v.contract->sink && v.contract->pd &&
-                         !v.contract->offer_n && v.contract->pdos;
-    const bool ownList5 = ownList && sourceList(x, *v.contract);
+    const bool ownList = held && v.contract->valid && v.contract->pdo_origin == PIANO_CONTRACT_PDO_UCSI && v.contract->pdo_ask &&
+                         has(McaPdos) && !x.pdos;
+    if (ownList) sourceList(x, *v.contract);
     if (held && (x.valid & PIANO_CHG_IN_TYPE)) x.type = sourceType(x.type, peripheralPartner(*v.contract));
     if (v.contract) {
       x.contract_notify_pending = v.contract->notify_pending && !held;
@@ -399,17 +398,12 @@ class ChargeLink {
         }
       }
       // With the source's own list UCSI alone proves the PD session; the firmware side that gave no list may not report its state.
-      if (fixed5 && (ownList5 || (has(McaPdState) && m.value[McaPdState] == 2)) &&
+      if (fixed5 && (ownList || (has(McaPdState) && m.value[McaPdState] == 2)) &&
           (!has(McaType) || x.type == PIANO_CHG_T_UNKNOWN || x.type == PIANO_CHG_T_FLOAT ||
            x.type == PIANO_CHG_T_TYPEC || x.type == PIANO_CHG_T_DCP)) {
         x.type = c.protocol == PIANO_CONTRACT_PPS ? PIANO_CHG_T_PPS : PIANO_CHG_T_PD;
         x.valid |= PIANO_CHG_IN_TYPE;
       }
-    } else if (ownList5 && (x.valid & PIANO_CHG_IN_PD_UNMAPPED) &&
-               (!has(McaType) || x.type == PIANO_CHG_T_UNKNOWN || x.type == PIANO_CHG_T_FLOAT ||
-                x.type == PIANO_CHG_T_TYPEC || x.type == PIANO_CHG_T_DCP)) {
-      x.type = PIANO_CHG_T_PD;   // a request the decoder does not take, on a source whose own list is known
-      x.valid |= PIANO_CHG_IN_TYPE;
     }
     // Stale-PD truth fix (2026-12-02 pad1 RCA A5): the firmware's 0x2000c can keep classifying the attached plain 5 V
     // source as a cached PD adapter (types 10/11/12) while both live observations say otherwise: UCSI freshly reports a
