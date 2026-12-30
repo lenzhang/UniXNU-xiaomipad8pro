@@ -3,7 +3,7 @@
 """The software key state of made-up local accounts, from creation to a restart, through the real driver and board file code.
 
 New account, lock and lock delay, authorized password and delay changes, logout, restart in a new process, a save cut at every byte,
-two accounts and two connections, damaged records, and the error codes secd acts on. The account records are built here with plistlib
+two accounts and two connections, damaged records, the error codes secd acts on, and the password checks of the sign-in dialogs. The account records are built here with plistlib
 and hashlib, independently of the driver. Built plain, with ASan/UBSan and with TSan. --mutants also builds broken copies of the
 driver and fails if one passes. Every account, password and file here is made up; nothing of this computer is read.
 """
@@ -15,7 +15,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # python3 -I
 from host_build import PLAIN, SANITIZED, THREADS, check, shims, survives
 
-PHASES = ("first", "restart", "interrupted", "isolation", "records", "answers")
+PHASES = ("first", "restart", "interrupted", "isolation", "records", "answers", "verify")
 
 
 # (name, file, text, replacement)
@@ -44,6 +44,18 @@ MUTANTS = [
     ("save reported without a sync", "PianoKeyStore.cpp", "copy, n, ctx) && !VNOP_FSYNC(vp, kSyncWait, ctx)", "copy, n, ctx)"),
     ("short write reported saved", "PianoKeyStore.cpp", "&left, vfs_context_proc(ctx)) && !left;", "&left, vfs_context_proc(ctx));"),
     ("a foreign file is believed", "PianoKeyStore.cpp", "|| va.va_uid != 0 || (va.va_mode & denied)", ""),
+    ("any password is the Mac's", "NativeKeyStoreEvents.cpp", "if (!record.matches(request.password.data, request.password.length)) return kAksAuthError;", ""),
+    ("anyone asks about any account", "NativeKeyStoreEvents.cpp", "if (!may(kCapDevice) && (!uid || uid != fUid)) return kIOReturnNotPermitted;", ""),
+    ("a memento is ignored", "NativeKeyStoreEvents.cpp", "if (args->scalarInput[1]) return kAksNotFound;", ""),
+    ("no credential for the dialog", "NativeKeyStoreEvents.cpp", "if (!request.context.length) return kIOReturnSuccess;", "return kIOReturnSuccess;"),
+    ("an item beyond the request", "KeyStoreVerify.h", "if (length > n - at) return false;", ""),
+    ("any number of items", "KeyStoreVerify.h", "if (n < 4 || getLe32(in) != count) return false;", "if (n < 4) return false;"),
+    ("an over-long password", "KeyStoreVerify.h", "password.length > kMaxSecretBytes ? kIOReturnBadArgument : kIOReturnSuccess", "kIOReturnSuccess"),
+    ("any length is a context", "KeyStoreVerify.h", "if (context.length && context.length != kAcmHandleBytes) return kIOReturnBadArgument;", ""),
+    ("the handle is the password", "KeyStoreVerify.h", "if (!passwordIsContext) return", "if (true) return"),
+    ("only extractable passwords", "KeyStoreAcm.h", "kAcmPasswordData[] = {7, 5};", "kAcmPasswordData[] = {7};"),
+    ("an unreadable context is an empty password", "KeyStoreAcm.h", "if (rc != kIOReturnSuccess) return rc;\n        length = n;", "if (rc != kIOReturnSuccess) return kIOReturnSuccess;\n        length = n;"),
+    ("a password stays in freed memory", "KeyStoreCall.h", "if (fBytes) { wipe(fBytes, fLength); IOFreeData", "if (fBytes) { IOFreeData"),
     ("the first of two records wins", "PianoKeyStore.cpp", "return ok && matches == 1;", "return ok && matches;"),
 ]
 

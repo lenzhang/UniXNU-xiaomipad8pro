@@ -41,6 +41,8 @@
 //   10       aks_wrap_key                          scalars in: bag, class; scalar out: class; struct in: key; struct out: blob
 //   11       aks_unwrap_key                        scalars in: bag, class; struct in: blob; struct out: key
 //   23       aks_get_bag_uuid                      scalar in: bag; struct out: 16 bytes derived from the identity
+//   42       aks_verify_password                   scalars in: bag, whether the memento is asked, address and length of the packed
+//            { password, ACM context or nothing }, whether the password is itself an ACM context that holds it (KeyStoreVerify.h)
 //   43       aks_ref_key_*                         scalar in: bag; struct in and out: DER: a reference key (KeyStoreRefKey.h)
 //   40       aks_generation                        scalars in: bag, operation; scalar out: generation 0
 //   160      aks_enable_cache_flow                 succeeds, no outputs
@@ -68,6 +70,7 @@
 #include "KeyStorePassword.h"
 #include "KeyStoreRefKey.h"
 #include "KeyStoreUsers.h"
+#include "KeyStoreVerify.h"
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
@@ -83,6 +86,7 @@ constexpr uint32_t kSelLockDevice = 8, kSelUnlockDevice = 9, kSelUnlockBag = 12,
 constexpr uint32_t kSelLockDeviceNow = 32, kSelSetConfiguration = 30, kSelInternalState = 142;
 constexpr uint32_t kSelLockState = 7, kSelGetSystem = 14, kSelDeviceState = 17, kSelExtendedDeviceState = 35;
 constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelBagUuid = 23, kSelGeneration = 40, kSelRefKey = 43, kSelCacheFlow = 160;
+constexpr uint32_t kSelVerifyPassword = 42;
 constexpr uint32_t kSelUnloadSessionBags = 55, kSelSystemCapability = 150;
 constexpr uint32_t kSelConfiguration = 31;                             // aks_get_configuration
 constexpr int64_t kGracePeriodImmediate = 0;                           // seconds; kMaxGracePeriod would be "screen lock off"
@@ -194,15 +198,21 @@ IOReturn unwrapKey(IOExternalMethodArguments *args) {
     wipe(plain, sizeof plain);
     return rc;
 }
-IOReturn bagUuid(IOExternalMethodArguments *args) {
+bool keybagUuid(uint8_t uuid[kUuidBytes]) {
     uint8_t digest[32];
     const DeviceKey key;
-    if (!key.ok) return kAksError;
+    if (!key.ok) return false;
     const uint8_t label = 'U';
     Sha256 hash;
     hash.update(key.bytes, 32); hash.update(&label, 1); hash.final(digest);
+    memcpy(uuid, digest, kUuidBytes);
+    return true;
+}
+IOReturn bagUuid(IOExternalMethodArguments *args) {
+    uint8_t uuid[kUuidBytes];
+    if (!keybagUuid(uuid)) return kAksError;
     args->scalarOutputCount = 0;
-    return writeOutput(args, digest, 16);
+    return writeOutput(args, uuid, sizeof uuid);
 }
 size_t encodeState(uint8_t *out, size_t capacity, int64_t flags, int64_t lock, int64_t bag) {
     const DerEntry entries[] = {{"ss", flags}, {"sls", lock}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
@@ -313,6 +323,26 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         if (!password.length() && record.found) fUsers->rememberNotEmpty(uid, record.salt);
         else IOLog("AppleKeyStoreState: unlock refused: %s\n", record.found ? "the password does not match" : "no usable password record");
         return kIOReturnNotPermitted;
+    }
+    // Whether a password is an account's; nothing is unlocked. Anyone may ask about their own account, a process
+    // that may unlock (kCapDevice) about any. The password dialogs send a context that holds the password, and want the credential in
+    // another. Wrong guesses are not counted: the Secure Enclave does that on a Mac, and each costs the record's PBKDF2 here.
+    IOReturn verifyPassword(IOExternalMethodArguments *args) const {
+        const uint32_t count = args->scalarInputCount;
+        if ((count != 4 && count != 5) || args->scalarOutputCount != 0) return kIOReturnBadArgument;
+        uint32_t uid = 0;
+        if (!deviceUser(args->scalarInput[0], uid)) return kAksNotFound;
+        if (!may(kCapDevice) && (!uid || uid != fUid)) return kIOReturnNotPermitted;
+        if (args->scalarInput[1]) return kAksNotFound;   // no memento of an earlier password is kept
+        VerifyRequest request;
+        const IOReturn rc = request.read(args->scalarInput[2], args->scalarInput[3], count == 5 && args->scalarInput[4]);
+        if (rc != kIOReturnSuccess) return rc;
+        const PasswordRecord record(uid);
+        if (!record.found) return kAksNotFound;
+        if (!record.matches(request.password.data, request.password.length)) return kAksAuthError;
+        if (!request.context.length) return kIOReturnSuccess;
+        uint8_t uuid[kUuidBytes];
+        return keybagUuid(uuid) ? AcmService().addPassphrase(request.context.data, uuid) : kAksError;
     }
     // bag, generation, flags, old and new password, KEK, further secret, [options]. OpenDirectory holds the only record, written before
     // or after this call, so whoever knows either password is entitled and nothing is stored here.
@@ -483,6 +513,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         case kSelLockDeviceNow: return lockDevice(args, true);
         case kSelUnlockDevice: return unlockDevice(args);
         case kSelChangeSecret: return changeSecret(args);
+        case kSelVerifyPassword: return verifyPassword(args);
         case kSelGetSystem: return getSystem(args);
         case kSelLockState: {
             BagState state;

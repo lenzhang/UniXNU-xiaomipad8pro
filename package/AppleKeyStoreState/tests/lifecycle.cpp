@@ -263,6 +263,117 @@ void answers() {
     assert(secd.unwrap(0, blob) == kIOReturnError);
 }
 
+// aks_verify_password (42): is this the account's password. The dialogs send it inside a credential-manager context.
+void verify() {
+    constexpr IOReturn kWrong = (IOReturn)0xe00002ce, kBad = kIOReturnBadArgument, kUnknown = kIOReturnNotFound;
+    const std::string typed = "the typed secret", request = "the dialog's own", other = "no such context.";
+    Service service;
+    MockTask gDialog{{"com.apple.keystore.device", "com.apple.keystore.device.verify"}, false};
+    Client dialog(service, gDialog, 0), alice(service, gPlain, kAlice), bob(service, gPlain, kBob), root(service, gPlain, 0);
+    MockCredentialManager &acm = gCredentialManager;
+    gSessionUid = kAlice;
+
+    // Right, wrong, empty and over-long passwords, without a context. The five scalars or, without the last one, four.
+    for (int64_t bag : {-3, -501}) {
+        assert(alice.verify(bag, kAlicePassword) == kOK && dialog.verify(bag, kAlicePassword) == kOK);
+        for (const std::string &wrong : {kBobPassword, std::string(), kAlicePassword + "x", kAlicePassword.substr(1), std::string(1024, 'x')})
+            assert(alice.verify(bag, wrong) == kWrong);
+        for (size_t n : {1025, 1040, 5000}) assert(alice.verify(bag, std::string(n, 'x')) == kBad);
+    }
+    const std::string plain = Client::packed({kAlicePassword, ""});
+    const uint64_t at = (uint64_t)(uintptr_t)plain.data();
+    assert(alice.call(42, {u64(-3), 0, at, plain.size()}) == kOK);
+    // The empty password is one account's, and a long one another's.
+    assert(dialog.verify(-(int64_t)kEmpty, "") == kOK && dialog.verify(-(int64_t)kEmpty, "x") == kWrong);
+    assert(dialog.verify(-(int64_t)kLong, std::string(200, 'L')) == kOK && dialog.verify(-(int64_t)kLong, std::string(199, 'L')) == kWrong);
+    // Nothing was unlocked, announced or asked of the credential manager.
+    Client secd(service, gSecd, kAlice);
+    assert(secd.state(-3) == 1 && service.announced().empty() && acm.calls.empty());
+
+    // Another account's password needs the entitlement, right or wrong; so does any for root's processes.
+    for (const std::string &password : {kAlicePassword, kBobPassword}) {
+        assert(bob.verify(-501, password) == kDenied && alice.verify(-502, password) == kDenied && root.verify(-501, password) == kDenied);
+        assert(root.verify(-3, password) == kDenied && bob.verify(-3, password) == kDenied);   // -3 is the session's account, here Alice
+    }
+    assert(bob.verify(-502, kBobPassword) == kOK && dialog.verify(-502, kBobPassword) == kOK && dialog.verify(-502, kAlicePassword) == kWrong);
+    // No such account, a handle that names none, and no usable record. A memento is never there.
+    for (int64_t bag : {-(int64_t)kNobody, -(int64_t)kTwice, -(int64_t)kBadRecord, int64_t(77), int64_t(0)}) assert(dialog.verify(bag, "twice fixture") == kUnknown);
+    gSessionUid = 0;
+    assert(dialog.verify(-3, kAlicePassword) == kUnknown && root.verify(-3, "") == kDenied);
+    gSessionUid = kAlice;
+    assert(alice.verifyPacked(-3, plain, 0, 1) == kUnknown);
+
+    // Damaged requests: every truncation that loses a byte of an item, wrong counts, lengths beyond the end, other scalars.
+    for (size_t n = 0; n < plain.size(); ++n) assert(alice.verifyPacked(-3, plain.substr(0, n)) == kBad);
+    for (const std::string &bad : {Client::packed({}), Client::packed({kAlicePassword}), Client::packed({kAlicePassword, "", ""}),
+                                   Client::packed({kAlicePassword, "four"}), Client::packed({kAlicePassword, request + "x"})})
+        assert(alice.verifyPacked(-3, bad) == kBad);
+    for (size_t field : {size_t(4), plain.size() - 4}) for (uint32_t length : {16u, 1u << 5, 1u << 31, 0xfffffffdu, 0xffffffffu}) {
+        std::string bad = plain;
+        memcpy(bad.data() + field, &length, 4);
+        assert(alice.verifyPacked(-3, bad) == kBad);
+    }
+    assert(alice.call(42) == kBad && alice.call(42, {u64(-3)}) == kBad && alice.call(42, {u64(-3), 0, at, plain.size(), 0, 0}) == kBad);
+    assert(alice.call(42, {u64(-3), 0, at, plain.size(), 0}, 1) == kBad && alice.call(42, {u64(-3), 0, at, 1ull << 32 | plain.size(), 0}) == kBad);
+    gCopyFails = true;
+    assert(alice.verify(-3, kAlicePassword) == kBad);
+    gCopyFails = false;
+    assert(acm.calls.empty());
+
+    // The credential goes into the context that is named, only for the right password: validated, for the keybag selector 23 reports.
+    const auto word = [](uint32_t v) { return std::string{(char)v, (char)(v >> 8), (char)(v >> 16), (char)(v >> 24)}; };
+    const auto text = [](const std::vector<uint8_t> &v) { return std::string(v.begin(), v.end()); };
+    assert(alice.verify(-3, "wrong", request) == kWrong && acm.calls.empty() && alice.verify(-3, kAlicePassword, request) == kOK);
+    assert(acm.calls.size() == 1 && alice.call(23, {u64(-3)}, 0, {}, 16) == kOK);
+    const std::string credential = "DRCS" + std::string("\x05\0\0\x02", 4) + request + word(1) + word(1) + word(0) + word(0xffffffff) +
+                                   std::string(12, '\0') + word(28) + word(2) + word(0) + word(0) + text(alice.out) + word(1);
+    assert(text(acm.calls[0].command) == credential);
+
+    // The dialogs: the password lies in a context, as extractable data or as "secure" data; the credential goes into another one.
+    const auto get = [&](uint32_t type) { return "DRCS" + std::string("\x29\0\0\x02", 4) + typed + word(type) + std::string(5, '\0'); };
+    for (uint32_t type : {7u, 5u}) {
+        acm.contexts[typed] = {{type, kAlicePassword}};
+        acm.calls.clear();
+        assert(dialog.verify(-501, typed, request, 1) == kOK);
+        assert(acm.calls.size() == (type == 7 ? 2 : 3) && text(acm.calls[0].command) == get(7) && text(acm.calls.back().command) == credential);
+        assert(type == 7 || text(acm.calls[1].command) == get(5));
+        assert(text(acm.calls[0].context) == word((uint32_t)-2) + std::string(8, '\0') + "\x29" + std::string(19, '\0'));
+        acm.calls.clear();
+        assert(dialog.verify(-501, typed, "", 1) == kOK && dialog.verify(-502, typed, request, 1) == kWrong);
+        for (const AcmCall &call : acm.calls) assert(call.command[4] == 0x29);
+    }
+    // A password as long as the context allows, and none at all: the empty one.
+    acm.contexts[typed] = {{7, std::string(256, 'x')}};
+    assert(dialog.verify(-501, typed, request, 1) == kWrong);
+    acm.contexts[typed] = {};
+    assert(dialog.verify(-501, typed, request, 1) == kWrong && dialog.verify(-(int64_t)kEmpty, typed, request, 1) == kOK);
+    // The handle is no password, and a password is no handle.
+    acm.contexts[typed] = {{7, kAlicePassword}};
+    assert(dialog.verify(-501, typed, request) == kWrong && dialog.verify(-501, kAlicePassword, request, 1) == kBad && dialog.verify(-501, "", request, 1) == kBad);
+    // What the credential manager refuses is neither a right nor a wrong password.
+    assert(dialog.verify(-501, other, request, 1) == kIOReturnError);
+    for (size_t n : {1, 2}) {
+        acm.calls.clear();
+        acm.failsAt = n;
+        assert(dialog.verify(-501, typed, request, 1) == kIOReturnError && acm.calls.size() == n);
+    }
+    acm.failsAt = 0;
+    acm.present = false;
+    assert(dialog.verify(-501, typed, request, 1) == kIOReturnError && alice.verify(-3, kAlicePassword, request) == kIOReturnError);
+    assert(alice.verify(-3, kAlicePassword) == kOK && acm.references == 1);
+    acm.present = true;
+
+    // A changed password counts at once; repeated wrong ones do not lock the right one out. The account's keys may be open or closed.
+    record("alice", "alice-new.plist");
+    for (int i = 0; i < 20; ++i) assert(dialog.verify(-501, typed, request, 1) == kWrong);
+    acm.contexts[typed] = {{7, kAliceNew}};
+    assert(dialog.verify(-501, typed, request, 1) == kOK && alice.verify(-3, kAliceNew) == kOK && alice.verify(-3, kAlicePassword) == kWrong);
+    Client login(service, gLoginWindow, 0);
+    assert(login.unlock(-3, kAliceNew) == kOK && secd.state(-3) == 4 && dialog.verify(-501, "wrong") == kWrong && secd.state(-3) == 4);
+    acm.calls.clear();
+    acm.contexts.clear();
+}
+
 // Clients of two accounts at once, with timers firing: for ThreadSanitizer, and no answer may be another account's.
 void together() {
     Service service;
@@ -300,7 +411,8 @@ int main(int argc, char **argv) {
     } else if (phase == "threads") {
         together();
     } else {
-        const std::map<std::string, std::function<void()>> parts{{"interrupted", interruptedSave}, {"isolation", isolation}, {"records", records}, {"answers", answers}};
+        const std::map<std::string, std::function<void()>> parts{{"interrupted", interruptedSave}, {"isolation", isolation}, {"records", records}, {"answers", answers},
+                                                                         {"verify", verify}};
         parts.at(phase)();
     }
     assert(!gVolume.opened && !gAllocated && gCalls.empty());   // every file closed, every allocation, lock and timer returned

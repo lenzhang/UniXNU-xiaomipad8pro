@@ -368,14 +368,20 @@ int main() {
     }
     // UniXNU-piano: the bag, lock, password (2..6, 8, 9, 12, 13, 15, 32) and internal state (142) calls need an entitlement this
     // client does not have, and a configuration change (30) its arguments; the SecureToken calls (74..78, 84, 85) do too. fs migration /
-    // signing key (49), 42 and 169 (ram1-0408 census, 27.3) stay unanswered.
+    // signing key (49) and 169 (ram1-0408 census, 27.3) stay unanswered. A password check (42) needs its arguments, and an account.
     for (uint32_t sel : {2u, 3u, 4u, 5u, 6u, 8u, 9u, 12u, 13u, 15u, 32u, 74u, 75u, 76u, 77u, 78u, 84u, 85u, 142u}) {
         IOExternalMethodArguments h{nullptr, 0, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(sel, &h) == kIOReturnNotPermitted);
     }
     IOExternalMethodArguments change{nullptr, 0, nullptr, 0, nullptr, 0};
     assert(client->externalMethod(30, &change) == kIOReturnBadArgument);
-    for (uint32_t sel : {42u, 49u, 169u}) {
+    {
+        static const uint32_t request[] = {2, 0, 0};
+        uint64_t check[] = {(uint64_t)-3, 0, (uint64_t)(uintptr_t)request, sizeof request, 0};
+        IOExternalMethodArguments none{nullptr, 0, nullptr, 0, nullptr, 0}, asked{check, 5, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(42, &none) == kIOReturnBadArgument && client->externalMethod(42, &asked) == kIOReturnNotPermitted);
+    }
+    for (uint32_t sel : {49u, 169u}) {
         IOExternalMethodArguments h{nullptr, 0, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(sel, &h) == (IOReturn)0xe00002bc);
     }
