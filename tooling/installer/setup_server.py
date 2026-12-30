@@ -24,7 +24,7 @@ import feedback
 from network import Network, parse_version
 from progress import NOMINAL_BYTES, STEPS, Progress, nominal_rate
 import tablet
-from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, plan, shares
+from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, plan, shares, unrecognised
 
 sys.path.insert(0, str(REPO / 'tooling/userland/account-setup'))
 import account_seed  # noqa: E402
@@ -345,8 +345,9 @@ class Server(tablet.Events, Network):
         shared_keep = ['shared_data'] if (has_shared and not merging_shared) else []
         shared_erase = ['shared_data'] if (has_shared and merging_shared) else []
         keep, erase = [], []
+        others = ['other_partitions'] if unrecognised(probe.table) else []
         if self.mode == 'install':
-            erase = ['android_data'] + [f'{s}_data' for s in ('windows', 'linux', 'macos') if s in had] + (['shared_data'] if has_shared else [])
+            erase = ['android_data'] + [f'{s}_data' for s in ('windows', 'linux', 'macos') if s in had] + (['shared_data'] if has_shared else []) + others
             keep = ['android_system'] if 'android' in LAYOUT_SYSTEMS[layout] else []
             table = self.planned(layout, self.sizes)
         elif self.mode == 'reinstall-macos':

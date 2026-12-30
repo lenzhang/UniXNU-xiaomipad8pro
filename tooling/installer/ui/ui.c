@@ -258,6 +258,7 @@ static const struct name DATA_NAMES[] = {
     { "windows_data", "Windows 预留分区", "The Windows reservation" },
     { "linux_data", "Ubuntu 的全部数据", "All Ubuntu data" },
     { "shared_data", "共享卷里的文件", "The files on Shared" },
+    { "other_partitions", "其他工具创建的分区", "Partitions another tool made" },
     { "all", "这台平板上的全部数据", "Everything on this tablet" },
     { NULL, NULL, NULL },
 };

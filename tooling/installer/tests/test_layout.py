@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import disks  # noqa: E402
@@ -136,7 +137,7 @@ class Layouts(unittest.TestCase):
     def test_the_other_type_bk07_has_on_some_tablets(self):
         table = self.table()
         bk07 = table.part('bk07')
-        for changed, fine in ((layout.replace(bk07, kind=layout.board.ALSO['bk07']), True), (layout.replace(bk07, kind='X'), False),
+        for changed, fine in ((layout.replace(bk07, kind=layout.board.ALSO['bk07']), True), (layout.replace(bk07, kind='X'), True),
                               (layout.replace(bk07, kind=layout.board.ALSO['bk07'], last=bk07.last - 1), False)):
             other = layout.replace(table, parts=[changed if p is bk07 else p for p in table.parts])
             if fine:
@@ -185,7 +186,7 @@ class Layouts(unittest.TestCase):
                 self.assertEqual(added.parts[:-1], without_nvram.parts)
                 self.assertTrue(added.has(layout.NVRAM_NAME))
 
-        # Incomplete or conflicting Windows partition combinations are refused.
+        # Incomplete or conflicting Windows partitions endanger nothing: an update leaves them, an installation replaces them.
         msr_only = [layout.replace(p, name=layout.WINDOWS_MSR_NAME, kind=layout.WINDOWS_MSR_TYPE)
                     if p.name == 'windows_data' else p for p in planned.parts]
         c_only = [layout.replace(p, name=layout.WINDOWS_C_NAME, kind=layout.WINDOWS_TYPE)
@@ -193,13 +194,40 @@ class Layouts(unittest.TestCase):
         winre_only = [layout.replace(p, name=layout.WINDOWS_WINRE_NAME, kind=layout.WINDOWS_WINRE_TYPE)
                       if p.name == 'windows_data' else p for p in planned.parts]
         for bad_parts in (msr_only, c_only, winre_only):
-            with self.assertRaisesRegex(ValueError, 'Incomplete or conflicting Windows partitions'):
-                layout.validate(layout.replace(planned, parts=bad_parts))
+            with mock.patch('builtins.print') as log:
+                self.assertEqual(layout.validate(layout.replace(planned, parts=bad_parts)), 'windows-linux-macos')
+            self.assertIn('CHECK note windows-partitions', log.call_args.args[0])
         both = [p for p in planned.parts if p.name != 'macos_nvram']
         extra_msr = layout.made(planned, len(both) + 1, planned.parts[-1].first, msr_blocks, layout.WINDOWS_MSR_NAME)
         extra_c = layout.made(planned, len(both) + 2, extra_msr.last + 1, msr_blocks, layout.WINDOWS_C_NAME)
-        with self.assertRaisesRegex(ValueError, 'Incomplete or conflicting Windows partitions'):
-            layout.validate(layout.replace(planned, parts=[*both, extra_msr, extra_c]))
+        with mock.patch('builtins.print'):
+            self.assertEqual(layout.validate(layout.replace(planned, parts=[*both, extra_msr, extra_c])), 'windows-linux-macos')
+
+    def test_partitions_nobody_here_knows_do_not_stop_an_installation(self):
+        """Another tool's partitions: names with a space, an apostrophe, the same twice, none, a numbering with gaps, other types."""
+        planned = self.apply('android-macos')
+        gpt, first = disks.Gpt(self.disk), planned.part('macos_data').first
+        mib = 1 << 8
+        gpt.sgdisk('--delete=36', '--delete=37', *(word for number, name in (
+            (37, 'Basic data partition'), (38, 'Basic data partition'), (40, "a user's very long partition name"), (44, ''))
+            for word in (f'--new={number}:{first + number * mib}:{first + number * mib + mib - 1}', f'--change-name={number}:{name}')))
+        table = self.table()
+        self.assertEqual([p.name for p in table.parts[35:]], ['Basic data partition'] * 2 + ["a user's very long partition name", ''])
+        self.assertEqual(layout.validate(table), 'stock')
+        with mock.patch('builtins.print') as log:
+            layout.unknown_parts(table)
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertEqual(lines[0], 'CHECK note partition-numbering numbers=34+35+37+38+40+44')
+        self.assertEqual(len([line for line in lines if line.startswith('CHECK note partition-unknown')]), 4)
+        for name in layout.LAYOUTS:
+            new = layout.plan(table, name)
+            self.assertFalse(layout.unrecognised(new))
+        self.assertEqual(self.apply('macos').parts[:33], planned.parts[:33])
+        # Two of a name the installer looks for: which one is meant?
+        gpt = disks.Gpt(self.disk)
+        gpt.sgdisk('--change-name=37:esp')
+        with self.assertRaisesRegex(ValueError, 'Duplicate partition names: esp'):
+            layout.validate(self.table())
 
     @unittest.skipUnless(shutil.which('sgdisk'), 'no sgdisk on this host')
     def test_the_real_sgdisk_takes_the_commands(self):
