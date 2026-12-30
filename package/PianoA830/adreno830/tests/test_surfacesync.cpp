@@ -382,6 +382,17 @@ void seeds()
     last=a.submit({{bo,false}},Process::Absent);           /* the lock took the current cache: it must hold the next locker */
     EXPECT(surface->seed==10 && surface->current);
     gpu->complete(last);
+    /* A conservative write hint cannot turn a read-only mapping into a writer. */
+    const auto fixed=b.surface(11,1);
+    EXPECT(returnsAtOnce(surface));
+    for(const auto manifest:{Process::Complete,Process::Incomplete}) {
+        last=b.submit({{fixed,true}},manifest);
+        EXPECT(surface->seed==10 && !surface->current && returnsAtOnce(surface));
+        gpu->complete(last);
+    }
+    last=a.submit({{bo,true},{plane,true}},Process::Incomplete);
+    EXPECT(surface->seed==11 && surface->current);
+    gpu->complete(last);
     a.exit();b.exit();
     surface->asSurface()->release();other->asSurface()->release();
     EXPECT(!hostSurfaces.live_caches && !hostSurfaces.live_surfaces);
@@ -1093,18 +1104,23 @@ void frameLedger()
     const uint32_t after=b.submit({{read[0],false}});
     gpu->complete(after);
     EXPECT(of(app,NativeAdrenoFramePictures)==11 && of(app,NativeAdrenoFrameRead)==11);
-    /* Delay both notifications of a WS write across a newer Submit on the other connection. */
+    /* Delay a two-plane WS write across a newer Submit on the other connection. The shared writer fence is
+     * already newer when both planes arrive, but each job still moves the seed just once. */
     struct Note {void *surface;uint32_t fence;NativeAdrenoSurfaceUse use;uint32_t source;};
     static std::vector<Note> delayed;
     auto ops=native_adreno_surface_ops;
     ops.submitted=[](void *surface,uint32_t fence,NativeAdrenoSurfaceUse use,uint32_t source) {delayed.push_back({surface,fence,use,source});};
     gpu->complete(a.submit({{draw[0],true}}));
+    const auto plane=b.surface(90);
+    const auto seed=s[0]->seed;
     b.client.setSurfaceOps(&ops);
-    const auto cover=b.submit({{read[0],true}});
+    const auto cover=b.submit({{read[0],true},{plane,true}});
     b.client.setSurfaceOps(&native_adreno_surface_ops);
     const auto newer=a.submit({{draw[0],true}});
-    EXPECT(delayed.size()==2 && delayed.front().use==NativeAdrenoSurfaceUse::Writes && delayed.front().fence==cover && newer==cover+1);
+    EXPECT(!delayed.empty() && delayed.front().use==NativeAdrenoSurfaceUse::Writes && delayed.front().fence==cover && newer==cover+1);
     for(auto n:delayed)native_adreno_surface_ops.submitted(n.surface,n.fence,n.use,n.source);
+    EXPECT(s[0]->seed==seed+2);
+    EXPECT(native_adreno_surface_ops.writer(delayed.front().surface)==newer);
     delayed.clear();
     gpu->complete(newer);
     gpu->complete(b.submit({{read[0],false}}));

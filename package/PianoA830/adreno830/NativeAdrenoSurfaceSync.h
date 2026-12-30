@@ -47,7 +47,7 @@ struct NativeAdrenoSurfaceOps {
      * connection, so they are charged to the budget while any import has them, for the first. False: the budget refused. */
     bool (*wire)(void *surface,uint64_t bytes,NativeAdrenoGpuBudget *budget,NativeAdrenoGpuBudget::For payer,bool promised);
     void (*unwire)(void *surface);
-    /* A job with this fence was issued and uses the surface: Writes first, when it does both. Before the Submit that issued it returns. source: the
+    /* A job with this fence was issued and uses the surface: Writes once per cache, before any Reads. Before the Submit that issued it returns. source: the
      * connection's (NativeAdrenoUserClient::source()), 0: nothing for the frame ledger (a job without a complete manifest, or a surface
      * another process than the render server only holds). */
     void (*submitted)(void *surface,uint32_t fence,NativeAdrenoSurfaceUse use,uint32_t source);

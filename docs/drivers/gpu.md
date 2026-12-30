@@ -392,8 +392,10 @@ CPU still has to finish its pixels. `sysctl machdep.piano_surface_sync` shows th
 changed. On the system device (measured, M5 Pro, macOS 27.2.1) it moves by one for each command buffer that writes the surface, by a
 render pass, a copy or a compute job, and never for a read. Making our device cache current raises the seed, and submit did that only
 when it was not current already, so a second GPU write with no CPU lock in between left the seed where it was. Submit now does it once
-for each job that names a write of the surface (`NativeAdrenoSurfaceUse::Writes`). An import that an incomplete manifest only pins
-(`MayWrite`) keeps CPU locks waiting but does not move the seed on its own; the compute engine names its shaders' stores in
+for each job that names a write of the surface (`NativeAdrenoSurfaceUse::Writes`). The connection counts a cache once per job even
+when several planes share it and another connection has already published a newer fence. A writable import that an incomplete
+manifest only pins (`MayWrite`) keeps CPU locks waiting. It moves the seed only when the cache needs to become current again,
+for example after a CPU lock. The compute engine names its shaders' stores in
 `accesses` for that (DirectMetal, `engine.cpp`). Host tests: `test_surfacesync` and the bundle host's `dm-255`.
 
 **Pictures per process (2026-12-27).** `sysctl machdep.piano_gpu_frames` counts, since boot and always on, what each process draws for

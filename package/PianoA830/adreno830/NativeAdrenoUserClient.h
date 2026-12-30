@@ -253,6 +253,11 @@ class NativeAdrenoUserClient final {
     const NativeAdrenoSurfaceOps *surface_ops_=nullptr;
     void *surface_writes_[NativeAdrenoAbiMaxAccesses]{};
     uint32_t surface_write_count_=0;
+    bool namesSurfaceWrite(const void *surface) const
+    {
+        for(uint32_t i=0;i<surface_write_count_;++i)if(surface_writes_[i]==surface)return true;
+        return false;
+    }
     void noteSurfaces(const Entry *pinned,uint32_t fence);
     static bool pageAddress(const NativeAdrenoMemory &memory,uint64_t offset,uint64_t *physical);
     IOReturn submitJob(NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *,NativeAdrenoPinTable &pins);

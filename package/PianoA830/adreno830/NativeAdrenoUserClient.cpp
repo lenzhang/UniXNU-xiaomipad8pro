@@ -1099,7 +1099,10 @@ IOReturn NativeAdrenoUserClient::submitJob(NativeAdrenoAbiSubmitReply *reply,con
            offset>entry->memory.bytes() || bytes>entry->memory.bytes()-offset)
             return kIOReturnBadArgument;
         if(access.pages_and_flags&NativeAdrenoAccessFlagWrite) {
-            if(entry->surface)surface_writes_[surface_write_count_++]=entry->surface;
+            /* Two planes may share one cache. Deduplicate within the job, under the connection lock: a newer
+             * writer on another connection can already have raised the shared fence when we notify IOSurface. */
+            if(entry->surface && (entry->permissions&2u) && !namesSurfaceWrite(entry->surface))
+                surface_writes_[surface_write_count_++]=entry->surface;
             uint64_t base=0,first=0;
             if(!pageAddress(entry->memory,0,&base) || !pageAddress(entry->memory,offset,&first) ||
                surface_count_+2>NativeAdrenoSurfaceFenceMaxWrites)resolved=false;
@@ -1251,8 +1254,10 @@ void NativeAdrenoUserClient::noteSurfaces(const Entry *pinned,uint32_t fence)
     using Use=NativeAdrenoSurfaceUse;
     if(surface_manifest_)for(uint32_t i=0;i<surface_write_count_;++i)
         surface_ops_->submitted(surface_writes_[i],fence,Use::Writes,complete?source_:0);
-    for(;pinned;pinned=pinned->next_surface)
-        surface_ops_->submitted(pinned->surface,fence,!complete && (pinned->permissions&2u)?Use::MayWrite:Use::Reads,reader);
+    for(;pinned;pinned=pinned->next_surface) {
+        const bool uncertain=!complete && (pinned->permissions&2u) && !(surface_manifest_ && namesSurfaceWrite(pinned->surface));
+        surface_ops_->submitted(pinned->surface,fence,uncertain?Use::MayWrite:Use::Reads,reader);
+    }
 }
 IOReturn NativeAdrenoUserClient::attachTimestamp(const NativeAdrenoTimestamp &timestamp)
 {

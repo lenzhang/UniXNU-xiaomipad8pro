@@ -262,11 +262,8 @@ __attribute__((noinline)) void written(IOSurfaceDeviceCache *cache,Record *recor
     const int self=proc_selfpid();
     const int last=__atomic_exchange_n(&record->writer,self,__ATOMIC_RELAXED);
     if(record->scanout.used())writtenScanout(record->scanout,!last || last==self);
-    /* Becoming current moves the surface's seeds: once for each job that names it as written (NativeAdrenoSurfaceSync.h). A job that names
-     * it twice (two planes, two imports) is one write. */
-    const bool moves=named && __atomic_load_n(&record->fences.write,__ATOMIC_RELAXED)!=fence;
     record->fences.submitted(fence,true);
-    if(moves || record->surface->getCurrentDeviceCache()!=cache)makeCurrent(cache);
+    if(named || record->surface->getCurrentDeviceCache()!=cache)makeCurrent(cache);
     if(!source)return;
     /* The connection mount() marked is the reader (NativeAdrenoUserClient::setRenderServer): an app that reads its own surface is not. */
     if((source&NativeAdrenoRingSourceMask)==NativeAdrenoRingSourceRender)native_adreno_frame_ledger.covered(record->frames,fence);
@@ -278,8 +275,7 @@ void submitted(void *surface,uint32_t fence,NativeAdrenoSurfaceUse use,uint32_t 
     auto *cache=static_cast<IOSurfaceDeviceCache *>(surface);
     Record *record=recordOf(cache);
     using Use=NativeAdrenoSurfaceUse;
-    /* Nothing is left to say of a surface that this job has already named as written. */
-    if(use==Use::Writes || (use==Use::MayWrite && __atomic_load_n(&record->fences.write,__ATOMIC_RELAXED)!=fence)) {
+    if(use!=Use::Reads) {
         written(cache,record,fence,use==Use::Writes,source);
         return;
     }
