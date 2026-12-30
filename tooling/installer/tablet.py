@@ -42,9 +42,9 @@ import environment
 from environment import DIR, Environment
 import identity
 from layout import ALIGN, CFG, ESP_NAME, GIB, LAYOUT_SYSTEMS, LINUX_NAME, MACOS_NAME, MIB, NVRAM_NAME, SECTOR, SHARED_NAME, \
-    WINDOWS_NAME, Partition, Refusal, Table, commands, mkfs_esp, need, note, parse, plan, plan_merge_shared, pool, shares, show, stock, \
-    unknown_parts, validate, with_nvram
-from local import LocalFastboot, LocalSerial
+    TYPES, WINDOWS_NAME, Partition, Refusal, Table, commands, mkfs_esp, need, note, parse, plan, plan_merge_shared, pool, shares, show, \
+    stock, unknown_parts, validate, with_nvram
+from local import LocalFastboot, LocalSerial, kernel_name, read_uevent
 import macos_release
 import menu_config
 from network import parse_version
@@ -65,6 +65,7 @@ UPDATES = 'piano-update'            # legacy Shared bridge for v1.0.0 / v1.1.0 -
 ESP_MOUNT, SHARED_MOUNT, LINUX_MOUNT = '/run/setup-esp', '/run/setup-shared', '/run/setup-linux'
 LINUX_SWITCH_ARCHIVE = 'var/lib/piano/switch/android'
 UPDATE_DOWNLOADS = '/run/piano/update-downloads'
+WRITTEN = frozenset({*TYPES, 'metadata'})   # the partitions of the disk with super that are erased, formatted or flashed, by name
 TABLE_BEFORE = '/run/piano/table-before.gpt'   # sgdisk's copy, to put back the table when the kernel does not take the new one
 HOOK_TOOL = Path(__file__).resolve().with_name('boot-hook.py')
 ASSEMBLY = Path(__file__).resolve().with_name('assembly.py')
@@ -1705,21 +1706,26 @@ class TabletInstaller(Environment):
         print('Installation written; boot_a written last and read back.', flush=True)
 
     def kernel_differs(self, table, rereads=0):
-        """The numbers of the partitions the kernel has at another place, or under another name, than TABLE: sgdisk reads the disk, while
-        erase, format and flash go through the kernel's partitions. It keeps the old ones when the disk was in use as the table was written;
-        up to REREADS times it is asked to read the table again. Once it has, only the places count: it shows some names in its own way."""
+        """The numbers of the partitions the kernel has at another place than TABLE, or, where the installer writes, under another name:
+        sgdisk reads the disk, while erase, format and flash go through the kernel's partitions. It keeps the old ones when the disk was in
+        use as the table was written; up to REREADS times it is asked to read the table again."""
         disk = re.sub(r'[0-9]+$', '', self.fb.sysfs('super').name)
 
-        def differing(names=True):
+        def differing():
             kernel = {}
             for place in self.path('/sys/class/block').glob(disk + '*'):
                 if re.fullmatch(disk + '[0-9]+', place.name):
-                    uevent = (place / 'uevent').read_text()
+                    uevent = read_uevent(place)
                     number, name = (re.search(f'^{key}=(.*)$', uevent, re.M) for key in ('PARTN', 'PARTNAME'))
-                    kernel[int(number[1])] = (*(int((place / key).read_text()) * 512 for key in ('start', 'size')),
-                                              name[1] if name and names else '')
-            wanted = {p.number: (p.first * SECTOR, p.size, p.name if names else '') for p in table.parts}
-            return [str(n) for n in sorted(kernel.keys() | wanted) if kernel.get(n) != wanted.get(n)]
+                    kernel[int(number[1])] = ([int((place / key).read_text()) * 512 for key in ('start', 'size')], name[1] if name else '')
+            wanted = {p.number: ([p.first * SECTOR, p.size], kernel_name(p.name)) for p in table.parts}
+
+            def same(n):
+                if n not in kernel or n not in wanted or kernel[n][0] != wanted[n][0]:
+                    return False
+                names = {kernel[n][1], wanted[n][1]}
+                return len(names) == 1 or names.isdisjoint(WRITTEN)
+            return [str(n) for n in sorted(kernel.keys() | wanted) if not same(n)]
         left = differing()
         for attempt in range(rereads):
             if not left:
@@ -1727,10 +1733,9 @@ class TabletInstaller(Environment):
             time.sleep(stock_firmware.PAUSE if attempt else 0)
             try:
                 self.channel.run('blockdev --rereadpt ' + CFG['disk'])
-                left = differing(names=False)
             except RuntimeError as error:
                 note('table-reread', partitions='+'.join(left), error=str(error)[-200:])
-                left = differing()
+            left = differing()
         return left
 
     def free_disk(self):

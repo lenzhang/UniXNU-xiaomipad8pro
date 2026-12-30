@@ -280,21 +280,48 @@ class Healthy(Case):
                     else:
                         app.run()
 
-    def test_a_name_the_kernel_shows_in_its_own_way_does_not_stop(self):
+    def with_foreign_partition(self, name):
+        """An installed tablet with a partition of another tool behind userdata, and its number."""
         t = self.tablet()
-        sysfs = t.sysfs
+        self.app(t, 'install', 'android-macos').run()
+        data, number = t.parts['userdata'], max(p['number'] for p in t.parts.values()) + 1
+        cut = data['last'] - (1 << 18)
+        disks.Gpt(t.disk).sgdisk('--delete=34', f'--new=34:{data["first"]}:{cut}', f'--typecode=34:{data["kind"]}', '--change-name=34:userdata',
+                                 f'--partition-guid=34:{data["guid"]}', f'--new={number}:{cut + 1}:{data["last"]}', f'--change-name={number}:{name}')
+        t.table = None
+        t.sysfs()
+        return t, number
 
-        def shown():
-            sysfs()
-            uevent = t.root / f'sys/class/block/sda{t.parts["metadata"]["number"]}/uevent'
-            uevent.write_text(uevent.read_text().replace('PARTNAME=metadata', 'PARTNAME=metadat!'))
-        app = self.app(t, 'install', 'android-macos')
+    def test_a_partition_with_a_chinese_name_does_not_stop_on_a_busy_disk(self):
+        """The kernel shows other names than the table's, some with bytes that are no UTF-8, and cannot read the table again while the ESP
+        or a cache is mounted."""
+        for name in ('资料', '数据é盘', '一', 'mi_later data', '\U0001f4be'):
+            for mode, change in (('update', True), ('reinstall-macos', False)):
+                with self.subTest(name=name, mode=mode):
+                    t, number = self.with_foreign_partition(name)
+                    app = self.app(t, mode, **{'release': Release(t, version='0.3.0')} if change else {})
+                    with mock.patch.object(t, 'is_held', lambda by='blockdev': True), mock.patch.object(tablet.time, 'sleep') as sleep:
+                        app.run()
+                    sleep.assert_not_called()
+                    self.assertTrue(t.boot().startswith(b'hook'))
+                    self.assertEqual(t.parts[name]['number'], number)
+
+    def test_a_name_alone_stops_only_where_the_installer_writes(self):
+        t, number = self.with_foreign_partition('资料')
+        app = self.app(t, 'reinstall-macos')
         app.connect()
-        table = app.table
-        shown()
-        with mock.patch.object(t, 'sysfs', shown):
-            self.assertEqual(app.kernel_differs(table), [str(t.parts['metadata']['number'])])
-            self.assertEqual(app.kernel_differs(table, 2), [])
+
+        def shown(at, name):
+            t.sysfs()
+            (t.root / f'sys/class/block/sda{at}/uevent').write_text(f'DEVNAME=sda{at}\nPARTN={at}\nPARTNAME={name}\n')
+            return app.kernel_differs(app.table)
+        userdata = t.parts['userdata']['number']
+        self.assertEqual(shown(number, 'what sgdisk cannot print'), [])
+        self.assertEqual(shown(number, 'userdata'), [str(number)])   # erase would find it by this name
+        self.assertEqual(shown(userdata, 'older'), [str(userdata)])
+        t.sysfs()
+        (t.root / f'sys/class/block/sda{number}/start').write_text('48\n')
+        self.assertEqual(app.kernel_differs(app.table), [str(number)])
 
     def test_a_mapping_still_read_is_tried_again_and_reported(self):
         for ends in (3, 99):

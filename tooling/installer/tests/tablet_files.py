@@ -128,7 +128,9 @@ class Tablet:
         for name, part in self.parts.items():
             node = block / f'sda{part["number"]}'
             node.mkdir(parents=True)
-            (node / 'uevent').write_text(f'DEVNAME=sda{part["number"]}\nPARTN={part["number"]}\nPARTNAME={name}\n')
+            # The kernel's own form of the name: low bytes, 0 ends it, '!' where C's isprint() (with 0xA0-0xFF) says no.
+            shown = bytes(ord('!') if c < 32 or 127 <= c < 160 else c for c in name.encode('utf-16-le')[::2].split(b'\0')[0])
+            (node / 'uevent').write_bytes(f'DEVNAME=sda{part["number"]}\nPARTN={part["number"]}\nPARTNAME='.encode() + shown + b'\n')
             (node / 'start').write_text(f'{part["first"] * 8}\n')
             (node / 'size').write_text(f'{(part["last"] - part["first"] + 1) * 8}\n')
             store = self.data(name)

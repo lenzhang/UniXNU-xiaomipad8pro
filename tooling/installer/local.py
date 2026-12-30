@@ -27,6 +27,18 @@ def quote(value):
     return shlex.quote(str(value))
 
 
+def kernel_name(name):
+    """A partition's name as the kernel shows it (block/partitions/efi.c utf16_le_to_7bit): the low byte of each UTF-16 unit, '!' where its
+    isprint() does not hold, up to the first 0."""
+    low = name.encode('utf-16-le', 'surrogatepass')[::2].partition(b'\0')[0]
+    return ''.join(chr(c) if 0x20 <= c <= 0x7E or c >= 0xA0 else '!' for c in low)
+
+
+def read_uevent(place):
+    """PLACE's uevent. Its PARTNAME can hold any byte from 0xA0 on, which is no UTF-8."""
+    return (place / 'uevent').read_text(encoding='latin-1')
+
+
 def cmdline_words(text):
     return dict(word.split('=', 1) for word in text.split() if '=' in word)
 
@@ -196,7 +208,7 @@ class LocalFastboot:
 
     def sysfs(self, name):
         for uevent in sorted(self.shell.path('/sys/class/block').glob('*/uevent')):
-            if f'PARTNAME={name}\n' in uevent.read_text() + '\n':
+            if f'PARTNAME={name}\n' in read_uevent(uevent.parent) + '\n':
                 return uevent.parent
         raise ValueError(f'No partition named {name}')
 
