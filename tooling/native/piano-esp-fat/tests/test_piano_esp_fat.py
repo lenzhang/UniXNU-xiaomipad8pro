@@ -213,6 +213,26 @@ class PianoEspFatTest(unittest.TestCase):
         self.run_fat('rm', '--recursive', img, 'EFI/UniXNU/NoSuchTree')
         self.assert_fsck_clean(img)
 
+        # --keep: everything in the directory but one entry (whatever its case); no such entry, and the directory goes too
+        for rel in ('uefi/' + 'a' * 64, 'uefi/' + 'b' * 64, 'apple/26C91/KernelCache', 'a rather long name of an archive.tar.zst'):
+            src = self.root / 'keep-src'
+            src.write_bytes(rel.encode() * 300)
+            self.run_fat('put', img, src, 'EFI/UniXNU/Kept/' + rel)
+        free = json.loads(self.run_fat('info', img).stdout)['free_bytes']
+        self.assertNotEqual(self.run_fat('rm', '--keep', 'uefi', img, 'EFI/UniXNU/Kept', check=False).returncode, 0)
+        self.run_fat('rm', '--recursive', '--keep', 'UEFI', img, 'EFI/UniXNU/Kept')
+        self.assert_fsck_clean(img)
+        kept_out = self.root / 'kept-out'
+        self.run_fat('extract', img, 'EFI/UniXNU/Kept', kept_out)
+        self.assertEqual({p.relative_to(kept_out).as_posix() for p in kept_out.rglob('*') if p.is_file()},
+                         {'uefi/' + 'a' * 64, 'uefi/' + 'b' * 64})
+        self.assertEqual((kept_out / 'uefi' / ('b' * 64)).read_bytes(), ('uefi/' + 'b' * 64).encode() * 300)
+        self.assertGreater(json.loads(self.run_fat('info', img).stdout)['free_bytes'], free)
+        self.run_fat('rm', '--recursive', '--keep', 'uefi', img, 'EFI/UniXNU/Kept')   # again: nothing to do
+        self.run_fat('rm', '--recursive', '--keep', 'absent', img, 'EFI/UniXNU/Kept')
+        self.assertEqual(self.run_fat('exists', img, 'EFI/UniXNU/Kept', check=False).returncode, 1)
+        self.assert_fsck_clean(img)
+
         for target in ('EFI/UniXNU/Cache', 'EFI/UniXNU/Update/1.2.1-f96a60a1', 'EFI'):
             self.run_fat('rm', '--recursive', img, target)
             self.assert_fsck_clean(img)

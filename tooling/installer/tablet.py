@@ -59,7 +59,7 @@ LOG = DIR + '/install.log'
 MENU = menu_config.MENU
 SCAN = 'EFI/UniXNU/scan'
 ESP_UPDATES = 'EFI/UniXNU/Update'   # on hidden ESP: primary userland update handoff (v1.2.0+)
-ESP_CACHE = 'EFI/UniXNU/Cache'      # on hidden ESP: temporary pre-reboot staged release cache, deleted after apply
+ESP_CACHE = 'EFI/UniXNU/Cache'      # on hidden ESP: the release staged before the reboot, deleted after apply but for uefi/
 UPDATES = 'piano-update'            # legacy Shared bridge for v1.0.0 / v1.1.0 -> v1.2.0 direct upgrades
 ESP_MOUNT, SHARED_MOUNT, LINUX_MOUNT = '/run/setup-esp', '/run/setup-shared', '/run/setup-linux'
 LINUX_SWITCH_ARCHIVE = 'var/lib/piano/switch/android'
@@ -1432,7 +1432,14 @@ class TabletInstaller(Environment):
         self.boot_unmarked = not boot_slot.request(self.channel, self.device(ESP_NAME))
         with self.esp(write=True) as root:
             shutil.rmtree(root / SAVED, ignore_errors=True)
-            shutil.rmtree(root / ESP_CACHE, ignore_errors=True)
+            # uefi/<sha256> stays: the next version's recipe names nearly the same modules (stage_system.py drops the others).
+            for path in list((root / ESP_CACHE).glob('*')):
+                if path.is_dir() and path.name != 'uefi':
+                    shutil.rmtree(path, ignore_errors=True)
+                elif not path.is_dir():
+                    path.unlink(missing_ok=True)
+            if (root / ESP_CACHE).is_dir() and not any((root / ESP_CACHE).iterdir()):
+                (root / ESP_CACHE).rmdir()
             (root / STATE).unlink(missing_ok=True)
         if self.table.has(SHARED_NAME):
             try:

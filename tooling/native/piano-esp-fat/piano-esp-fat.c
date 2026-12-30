@@ -2240,14 +2240,67 @@ static int cmd_put(int argc, char **argv) {
     return 0;
 }
 
+/* rm --recursive --keep NAME: everything in NODE but its entry NAME. *OUT_KEPT is false, and nothing is changed, when there is no
+ * such entry: the whole directory is the caller's to remove. The entries go in one write, before the FAT, as in cmd_rm. */
+static int empty_dir_except(EspFat *v, const ResolvedNode *node, const char *keep, bool *out_kept) {
+    *out_kept = false;
+    DirBuffer db;
+    int rc = dirbuf_load(v, node->first_cluster, false, &db);
+    if (rc != EF_OK) {
+        return rc;
+    }
+    DirItem *items = NULL;
+    size_t count = 0;
+    rc = dirbuf_list(&db, &items, &count);
+    if (rc != EF_OK) {
+        dirbuf_free(&db);
+        return rc;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (strcasecmp_ascii(items[i].name, keep) == 0) {
+            *out_kept = true;
+        }
+    }
+    uint32_t first = UINT32_MAX;
+    uint32_t last = 0;
+    for (size_t i = 0; *out_kept && rc == EF_OK && i < count; ++i) {
+        const DirItem *it = &items[i];
+        if (strcmp(it->name, ".") == 0 || strcmp(it->name, "..") == 0 || strcasecmp_ascii(it->name, keep) == 0) {
+            continue;
+        }
+        if (it->attr & ATTR_DIRECTORY) {
+            uint32_t visited[MAX_TREE_DEPTH + 1u];
+            memset(visited, 0, sizeof(visited));
+            rc = free_dir_contents_recursive(v, it->first_cluster, true, 0u, visited);
+        }
+        if (rc == EF_OK && it->first_cluster != 0) {
+            rc = free_chain(v, it->first_cluster);
+        }
+        for (uint32_t s = it->first_slot; s <= it->sfn_slot; ++s) {
+            db.buf[(size_t)s * 32u] = 0xE5u;
+        }
+        first = it->first_slot < first ? it->first_slot : first;
+        last = it->sfn_slot > last ? it->sfn_slot : last;
+    }
+    if (rc == EF_OK && first != UINT32_MAX) {
+        rc = dirbuf_write_slot_range(v, &db, first, last);
+    }
+    free(items);
+    dirbuf_free(&db);
+    return rc;
+}
+
 static int cmd_rm(int argc, char **argv) {
     bool recursive = false;
+    const char *keep = NULL;
     const char *pos[2];
     int num_pos = 0;
 
     for (int i = 0; i < argc; ++i) {
         if (strcmp(argv[i], "--recursive") == 0 || strcmp(argv[i], "-r") == 0) {
             recursive = true;
+        } else if (strcmp(argv[i], "--keep") == 0 && i + 1 < argc) {
+            keep = argv[++i];
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "piano-esp-fat: unknown option %s\n", argv[i]);
             return 2;
@@ -2259,8 +2312,8 @@ static int cmd_rm(int argc, char **argv) {
             pos[num_pos++] = argv[i];
         }
     }
-    if (num_pos != 2) {
-        fprintf(stderr, "usage: piano-esp-fat rm [--recursive] <dev> <rel_path>\n");
+    if (num_pos != 2 || (keep && !recursive)) {
+        fprintf(stderr, "usage: piano-esp-fat rm [--recursive [--keep NAME]] <dev> <rel_path>\n");
         return 2;
     }
 
@@ -2281,6 +2334,21 @@ static int cmd_rm(int argc, char **argv) {
         esp_close(&v);
         fprintf(stderr, "piano-esp-fat: cannot remove %s (%d)\n", pos[1], rc);
         return 1;
+    }
+
+    if (keep && (node.attr & ATTR_DIRECTORY)) {
+        bool kept = false;
+        rc = empty_dir_except(&v, &node, keep, &kept);
+        if (rc == EF_OK && kept) {
+            rc = esp_flush(&v);
+        }
+        if (rc != EF_OK || kept) {
+            esp_close(&v);
+            if (rc != EF_OK) {
+                fprintf(stderr, "piano-esp-fat: emptying %s but for %s failed (%d)\n", pos[1], keep, rc);
+            }
+            return rc == EF_OK ? 0 : 1;
+        }
     }
 
     if (node.attr & ATTR_DIRECTORY) {

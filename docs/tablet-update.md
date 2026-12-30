@@ -71,6 +71,9 @@ From the Mac, with the tablet connected as for any install:
 
 ## What to know
 
+- After an update everything staged in `EFI/UniXNU/Cache` on the hidden ESP goes, except `uefi/`: the UEFI modules under their
+  SHA-256 (175 files, 7.5 MB), nearly the same from version to version. Both the maintenance Linux and macOS leave them; the next
+  `stage-system` checks each one, downloads only what is missing and drops what the new recipe does not name.
 - The Wi-Fi password lies readable in `/Volumes/Shared/piano-update/config.json`: the maintenance system must read it, and Shared keeps
   no owners.
 - `serve` answers private addresses only, below a random path. The connection is not encrypted; the signature decides what is installed.

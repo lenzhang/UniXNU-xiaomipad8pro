@@ -227,11 +227,39 @@ def open_apple(req, proxies=None, timeout=60):
     return build_opener(proxies=proxies, apple_only=True).open(req, timeout=timeout)
 
 
-def mirror_urls(url, allow_mirrors=False):
+DIRECT_TIMEOUT = 5   # seconds for GitHub itself when there are mirrors behind it and no proxy in front
+# The mirror that answered with the right bytes after GitHub itself had failed: {(GitHub prefix, the proxies): mirror}. Later files
+# ask it first, so an unreachable GitHub costs one timeout and not one per file (the installer's transfer.py does the same).
+_GOOD_MIRROR = {}
+_GOOD_MIRROR_LOCK = threading.Lock()
+
+
+def _mirror_key(url, proxies):
+    prefix = next((p for p in GITHUB_PREFIXES if str(url).startswith(p)), None)
+    return prefix, tuple(sorted((proxies or {}).items()))
+
+
+def _note_route(url, proxies, mirror):
+    """MIRROR served URL, checked; None: GitHub itself did, or the remembered mirror failed."""
+    with _GOOD_MIRROR_LOCK:
+        if mirror:
+            _GOOD_MIRROR[_mirror_key(url, proxies)] = mirror
+        else:
+            _GOOD_MIRROR.pop(_mirror_key(url, proxies), None)
+
+
+def mirror_urls(url, allow_mirrors=False, proxies=None):
+    """The addresses to ask for URL, in order: GitHub, then the mirrors; with a mirror known to work, that one first and GitHub last."""
     text = str(url)
     if not allow_mirrors or not text.startswith(GITHUB_PREFIXES):
         return [text]
-    return [text, *(f'{p.rstrip("/")}/{text}' for p in GITHUB_MIRRORS)]
+    mirrors = [f'{p.rstrip("/")}/{text}' for p in GITHUB_MIRRORS]
+    with _GOOD_MIRROR_LOCK:
+        good = _GOOD_MIRROR.get(_mirror_key(text, proxies))
+    good = f'{good}/{text}' if good else None
+    if good in mirrors:
+        return [good, *(m for m in mirrors if m != good), text]
+    return [text, *mirrors]
 
 
 def fetch_bytes(url, proxies=None, timeout=30, allow_mirrors=False, headers=None):
@@ -291,14 +319,17 @@ def download_verified(url, dest, expected_sha256, expected_size=None, proxies=No
         os.replace(part, dest)
         return dest
 
-    candidates = mirror_urls(url, allow_mirrors=bool(expected_sha256))
+    candidates = mirror_urls(url, allow_mirrors=bool(expected_sha256), proxies=proxies)
     last_err = None
+    direct_failed = False
     for idx, candidate in enumerate(candidates):
-        use_proxies = {} if (idx > 0 and proxies) else proxies
+        direct = candidate == str(url)
+        mirror = None if direct else candidate[:-len(str(url)) - 1]
+        use_proxies = {} if (not direct and proxies) else proxies
         opener = build_opener(proxies=use_proxies)
-        fast_direct = idx == 0 and len(candidates) > 1 and not proxies
+        fast_direct = direct and idx == 0 and len(candidates) > 1 and not proxies
         tries = 1 if fast_direct else 3
-        eff_timeout = 5 if fast_direct else 45
+        eff_timeout = DIRECT_TIMEOUT if fast_direct else 45
         for attempt in range(1, tries + 1):
             try:
                 resume_at = part.stat().st_size if part.is_file() else 0
@@ -306,7 +337,7 @@ def download_verified(url, dest, expected_sha256, expected_size=None, proxies=No
                 if resume_at > 0:
                     hdrs['Range'] = f'bytes={resume_at}-'
                 req = urllib.request.Request(candidate, headers=hdrs)
-                with opener.open(req, timeout=45) as resp:
+                with opener.open(req, timeout=eff_timeout) as resp:
                     mode = 'ab' if (resume_at > 0 and getattr(resp, 'status', 200) == 206) else 'wb'
                     with open(part, mode) as out:
                         while True:
@@ -326,19 +357,25 @@ def download_verified(url, dest, expected_sha256, expected_size=None, proxies=No
                 if extra_check is not None:
                     extra_check(part)
                 os.replace(part, dest)
+                if len(candidates) > 1 and (direct or direct_failed):
+                    _note_route(url, proxies, mirror)
                 return dest
             except (OSError, http.client.HTTPException, StageError) as err:
                 last_err = err
                 if isinstance(err, urllib.error.HTTPError) and err.code == 416:
                     part.unlink(missing_ok=True)
                     continue
-                if isinstance(err, urllib.error.HTTPError) and err.code == 404 and idx == 0:
+                if isinstance(err, urllib.error.HTTPError) and err.code == 404 and direct:
                     raise StageError(f'{url}: HTTP 404') from err
                 if isinstance(err, StageError):
                     part.unlink(missing_ok=True)
                     break
-                if attempt < 3:
+                if attempt < tries:
                     time.sleep(min(4, attempt))
+        if direct:
+            direct_failed = True
+        elif idx == 0:
+            _note_route(url, proxies, None)
     raise StageError(f'failed to download and verify {dest.name}: {last_err}')
 
 
@@ -1433,6 +1470,10 @@ def stage_release(cache_dir, version=None, source=None, esp_root=None, update_es
 
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(fetch_one_uefi, unique_uefi.values()))
+        # The folder outlives the update (piano-update.sh, tablet.py): what this recipe does not name goes, or it would only grow.
+        for path in uefi_dir.iterdir():
+            if path.is_file() and path.name not in unique_uefi:
+                path.unlink(missing_ok=True)
 
     # Pre-fetch Apple CDN KernelCache + TrustCaches (or full Apple image set when --apple is set).
     pins_data = inspected.get('pins')

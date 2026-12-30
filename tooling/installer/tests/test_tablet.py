@@ -67,7 +67,8 @@ class Transactions(Case):
         esp_update = json.loads(esp[tablet.ESP_UPDATES + '/state.json'])
         self.assertEqual(esp_update['default']['version'], folder.rsplit('/v-', 1)[1])
         self.assertIn('piano-version=' + esp_update['default']['version'], menu['macos']['args'] + esp[f'{folder}/kernel.macho.adt'].decode('latin-1'))
-        self.assertFalse([name for name in esp if name.startswith(tablet.ESP_CACHE + '/')])
+        self.assertFalse([name for name in esp if name.startswith(tablet.ESP_CACHE + '/')
+                          and not name.startswith(tablet.ESP_CACHE + '/uefi/')])
         if 'shared_data' in t.parts:
             shared = json.loads(t.files('shared_data')['piano-update/state.json'])
             self.assertEqual(shared['default']['version'], esp_update['default']['version'])

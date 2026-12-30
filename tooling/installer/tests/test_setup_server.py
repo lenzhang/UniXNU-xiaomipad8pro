@@ -785,6 +785,10 @@ class Protocol(Case):
         esp_root = t.data('esp')
         (esp_root / 'EFI/UniXNU/Cache').mkdir(parents=True, exist_ok=True)
         (esp_root / 'EFI/UniXNU/Cache/piano-prebuilt-kernel.tar.zst').write_bytes(b'staged-cache-to-delete')
+        cache = esp_root / 'EFI/UniXNU/Cache'
+        for rel in ('uefi/' + 'a' * 64, 'apple/26C91/KernelCache'):
+            (cache / rel).parent.mkdir(parents=True, exist_ok=True)
+            (cache / rel).write_bytes(b'staged')
         auto_path = esp_root / 'EFI/UniXNU/Installer/work/auto-update.json'
         auto_path.parent.mkdir(parents=True, exist_ok=True)
         auto_path.write_text(json.dumps({
@@ -798,7 +802,7 @@ class Protocol(Case):
         mod['offline_ready'] = lambda mode, **kw: True
 
         # Start Server: it must consume & delete auto-update.json immediately, skip welcome/wifi/confirm,
-        # run update straight to done, and delete EFI/UniXNU/Cache on completion!
+        # run update straight to done, and delete EFI/UniXNU/Cache but for uefi/ on completion!
         t.reset()
         shell = Shell(t)
         sent = []
@@ -820,7 +824,8 @@ class Protocol(Case):
         screens = collapse([self.check(line)['screen'] for line in sent])
         self.assertEqual(screens, ['progress', 'done'])
         self.assertFalse(auto_path.exists(), 'auto-update.json must be deleted on first consumption')
-        self.assertFalse((esp_root / 'EFI/UniXNU/Cache').exists(), 'EFI/UniXNU/Cache must be deleted after update')
+        self.assertEqual([p.relative_to(cache).as_posix() for p in sorted(cache.rglob('*'))], ['uefi', 'uefi/' + 'a' * 64],
+                         'EFI/UniXNU/Cache must be deleted after update, but for the UEFI modules')
 
     def test_v100_legacy_shared_partition_direct_upgrade_to_v120_bridges_both_esp_and_shared(self):
         # Simulate a v1.0.0 installed tablet that carries legacy 4 GiB empty shared_data on GPT:

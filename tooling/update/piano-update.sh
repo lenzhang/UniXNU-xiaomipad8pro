@@ -123,6 +123,21 @@ esp_rm_path() {
   esac
 }
 
+# What was staged for an update goes once it is applied (up to 1 GB of archives), but for Cache/uefi: 7.5 MB of UEFI modules under
+# their SHA-256, the same from version to version. stage_system.py checks each one again and drops those its recipe does not name.
+esp_clean_cache() {
+  [ -n "$ESP_MNT" ] || return 0
+  esp_cache=$ESP_MNT/EFI/UniXNU/Cache
+  if [ -d "$esp_cache" ]; then
+    find "$esp_cache" -mindepth 1 -maxdepth 1 ! -name uefi -exec rm -rf {} + 2>/dev/null || :
+    rmdir "$esp_cache" 2>/dev/null || :
+  fi
+  [ -n "$OWN_ESP_RAW" ] && [ -n "$OWN_ESP_FAT" ] && [ -n "$OWN_ESP_MNT" ] && [ "$ESP_MNT" = "$OWN_ESP_MNT" ] || return 0
+  # An older piano-esp-fat has no --keep: then all of it goes, as before.
+  "$OWN_ESP_FAT" rm --recursive --keep uefi "$OWN_ESP_RAW" EFI/UniXNU/Cache >/dev/null 2>&1 ||
+    "$OWN_ESP_FAT" rm --recursive "$OWN_ESP_RAW" EFI/UniXNU/Cache >/dev/null 2>&1 || :
+}
+
 mount_hidden_esp() {
   if [ -n "$ESP_MNT" ] && [ -d "$ESP_MNT/EFI/UniXNU" ]; then
     return 0
@@ -237,7 +252,7 @@ post_update_housekeeping() {
   mount_hidden_esp >/dev/null 2>&1 || :
   if [ -n "$ESP_MNT" ] && [ -d "$ESP_MNT/EFI/UniXNU" ]; then
     recover_migrated_shared_files "$ESP_MNT/EFI/UniXNU/Update/shared-migrated.tar"
-    esp_rm_path "$ESP_MNT/EFI/UniXNU/Cache"
+    esp_clean_cache
     esp_rm_path "$ESP_MNT/piano-update"
     [ -n "$cur_ver" ] && esp_rm_path "$ESP_MNT/EFI/UniXNU/Update/$cur_ver"
   fi
@@ -463,13 +478,13 @@ change() {      # change VERSION STAGE [LIVE_OK]: make STAGE the installed userl
   if [ "${3:-0}" = 1 ] && live_ready; then
     esp_rm_path "${U:?}/$1"
     esp_rm_path "$U/package.tar"
-    [ -n "$ESP_MNT" ] && esp_rm_path "$ESP_MNT/EFI/UniXNU/Cache"
+    esp_clean_cache
     log "the userland of $1 is in place (applied live without restart)"
     return 0
   fi
   esp_rm_path "${U:?}/$1"
   esp_rm_path "$U/package.tar"
-  [ -n "$ESP_MNT" ] && esp_rm_path "$ESP_MNT/EFI/UniXNU/Cache"
+  esp_clean_cache
   sysctl -w machdep.piano_bootguard_clear=1 >/dev/null 2>&1
   log "the userland of $1 is in place: restarting"
   shutdown -r now

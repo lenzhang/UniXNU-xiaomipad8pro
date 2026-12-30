@@ -3304,7 +3304,7 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
                             elif dest_rel in t_active and sha256_file(installed_p) != t_active[dest_rel]:
                                 problems.append(f'post-upgrade {dest_rel} SHA-256 mismatch against {cur_ver} manifest.tsv')
 
-                        # HARD-ASSERT 3: EFI/UniXNU/Update/healthy written, EFI/UniXNU/Update/<full_ver> & Cache deleted,
+                        # HARD-ASSERT 3: EFI/UniXNU/Update/healthy written, EFI/UniXNU/Update/<full_ver> & Cache (but uefi/) deleted,
                         # zero /Volumes/Shared created, and /sbin/fsck_msdos -n passes with 0 errors!
                         healthy_rb = t8_root / 'readback-healthy'
                         if subprocess.run(
@@ -3317,7 +3317,8 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
                             want_healthy = f'{full_ver} {want_stage_sha}'
                             if got_healthy != want_healthy:
                                 problems.append(f'EFI/UniXNU/Update/healthy is {got_healthy!r}, expected {want_healthy!r}')
-                        for gone_rel in (f'EFI/UniXNU/Update/{full_ver}', 'EFI/UniXNU/Cache'):
+                        for gone_rel in (f'EFI/UniXNU/Update/{full_ver}', 'EFI/UniXNU/Cache/CACHE-READY', 'EFI/UniXNU/Cache/apple',
+                                         'EFI/UniXNU/Cache/installer.img', 'EFI/UniXNU/Cache/piano-prebuilt-setup.tar.zst'):
                             if subprocess.run([str(host_fat_bin), 'exists', str(esp_raw_img), gone_rel]).returncode == 0:
                                 problems.append(f'raw FAT32 ESP still contains stale {gone_rel} after boot reconciliation')
                         if (mac_root / 'Volumes/Shared').exists():

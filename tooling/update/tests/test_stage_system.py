@@ -389,7 +389,7 @@ class StageSystemTest(unittest.TestCase):
         self.assertEqual((auto_json['mode'], auto_json['version']), ('update', '1.2.0'))
 
         # 3) On first boot into upgraded v1.2.0 macOS, `piano-update boot` reads EFI/UniXNU/Update/1.2.0/userland-update.tar
-        #    from hidden ESP, installs userland, and IMMEDIATELY deletes both EFI/UniXNU/Update/1.2.0 and EFI/UniXNU/Cache!
+        #    from hidden ESP, installs userland, and IMMEDIATELY deletes EFI/UniXNU/Update/1.2.0 and all of EFI/UniXNU/Cache but uefi/!
         apply_body = (
             'P=$PIANO_USERLAND_ROOT/private/var/piano\n'
             'mkdir -p "$P/userland"\n'
@@ -411,7 +411,10 @@ class StageSystemTest(unittest.TestCase):
         self.assertEqual(boot_res.returncode, 0, boot_res.stdout + boot_res.stderr)
         self.assertEqual((mac / 'private/var/piano/userland/SHA256SUMS').read_text(), 'stage-1.2.0\n')
         self.assertFalse((esp_hidden / 'EFI/UniXNU/Update/1.2.0').exists(), 'userland tarball must be deleted immediately after apply')
-        self.assertFalse((esp_hidden / 'EFI/UniXNU/Cache').exists(), 'EFI/UniXNU/Cache must be deleted immediately after apply')
+        cache = esp_hidden / 'EFI/UniXNU/Cache'
+        self.assertEqual([p.relative_to(cache).as_posix() for p in sorted(cache.rglob('*'))], ['uefi', f'uefi/{self.uefi_sha}'],
+                         'the staged archives go immediately after apply; the UEFI modules stay for the next update')
+        self.assertEqual((cache / 'uefi' / self.uefi_sha).read_bytes(), self.uefi_blob)
 
         # 4) Migrated Shared user files (shared-migrated.tar on ESP) are unpacked into /Users/Shared/Recovered-From-Shared
         #    and deleted immediately, while an intentionally kept /Volumes/Shared stays untouched except for piano-update residue!
@@ -500,6 +503,8 @@ class StageSystemTest(unittest.TestCase):
         initial_esp_files = {
             'EFI/UniXNU/unixnu.toml': (self.esp / 'EFI/UniXNU/unixnu.toml').read_bytes(),
             'EFI/UniXNU/Cache/stale-installer.img': b'stale-cache-bytes-' * 2048,
+            'EFI/UniXNU/Cache/apple/26C91/KernelCache': b'staged-apple-kernel-' * 1024,
+            'EFI/UniXNU/Cache/uefi/' + self.uefi_sha: self.uefi_blob,
             'EFI/UniXNU/Update/1.2.1/apply-update.sh': apply_body,
             'EFI/UniXNU/Update/1.2.1/userland-update.tar': b'raw-fat32-userland-tarball-' * 512,
             'EFI/UniXNU/Update/state.json': json.dumps({
@@ -560,13 +565,17 @@ class StageSystemTest(unittest.TestCase):
         subprocess.run([str(fat_bin), 'get', str(esp_img), 'EFI/UniXNU/Update/healthy', str(healthy_out)], check=True)
         self.assertEqual(healthy_out.read_text().strip(), f'1.2.1 {stage_sha}')
 
-        # Both <ver>/ and EFI/UniXNU/Cache MUST be deleted inside the FAT32 image, and fsck_msdos -n must pass 0!
+        # Both <ver>/ and all of EFI/UniXNU/Cache but uefi/ MUST be deleted inside the FAT32 image, and fsck_msdos -n must pass 0!
         self.assertNotEqual(
             subprocess.run([str(fat_bin), 'exists', str(esp_img), 'EFI/UniXNU/Update/1.2.1']).returncode, 0
         )
         self.assertNotEqual(
-            subprocess.run([str(fat_bin), 'exists', str(esp_img), 'EFI/UniXNU/Cache']).returncode, 0
+            subprocess.run([str(fat_bin), 'exists', str(esp_img), 'EFI/UniXNU/Cache/stale-installer.img']).returncode, 0
         )
+        cache_out = self.root / 'readback-cache'
+        subprocess.run([str(fat_bin), 'extract', str(esp_img), 'EFI/UniXNU/Cache', str(cache_out)], check=True)
+        self.assertEqual({p.relative_to(cache_out).as_posix(): p.read_bytes() for p in cache_out.rglob('*') if p.is_file()},
+                         {f'uefi/{self.uefi_sha}': self.uefi_blob})
         self._assert_fsck_msdos_clean(esp_img)
 
         # Also test `piano-update status` reading state.json via raw FAT32!
@@ -592,6 +601,7 @@ class StageSystemTest(unittest.TestCase):
             'EFI/UniXNU/Payloads/v-1.2.0-abcd1234/kernel.macho': kept_payload,
             'EFI/UniXNU/Cache/piano-prebuilt-kernel.tar.zst': b'stale-1.1.0-kernel-archive',
             'EFI/UniXNU/Cache/uefi/' + self.uefi_sha: self.uefi_blob,
+            'EFI/UniXNU/Cache/uefi/' + 'd' * 64: b'a module of the version before',
         }
         for idx, (rel, body) in enumerate(seed_items.items()):
             p = seed_dir / f'item-{idx}'
@@ -638,7 +648,8 @@ class StageSystemTest(unittest.TestCase):
         self.assertTrue((readback_dir / 'Cache/CACHE-READY').is_file())
         for name, want_bytes in {**self.top_files, 'installer.img': self.installer_bytes}.items():
             self.assertEqual((readback_dir / 'Cache' / name).read_bytes(), want_bytes)
-        self.assertEqual((readback_dir / 'Cache/uefi' / self.uefi_sha).read_bytes(), self.uefi_blob)
+        self.assertEqual({p.name: p.read_bytes() for p in (readback_dir / 'Cache/uefi').iterdir()}, {self.uefi_sha: self.uefi_blob},
+                         'a module the new recipe does not name goes')
 
         # Old 1.1.0-deadbeef removed; backup/keep.txt and Payloads/v-1.2.0-abcd1234/kernel.macho untouched!
         self.assertFalse((readback_dir / 'Installer/1.1.0-deadbeef').exists())
@@ -659,6 +670,60 @@ class StageSystemTest(unittest.TestCase):
         subprocess.run([mcopy, '-i', str(esp_img), '::EFI/UniXNU/Installer/work/auto-update.json', str(mcopy_auto)], check=True)
         auto_doc = json.loads(mcopy_auto.read_text())
         self.assertEqual((auto_doc['mode'], auto_doc['version']), ('update', '1.2.0'))
+
+    def staged_uefi(self, files, answer, **options):
+        """download_verified() of FILES modules on GitHub, one after another, with ANSWER(url) for the network: bytes or an error to
+        raise. Returns [(url, timeout)] of every request, and the seconds slept."""
+        asked, slept = [], []
+
+        class Opener:
+            def open(self, req, timeout=None):
+                asked.append((req.full_url, timeout))
+                body = answer(req.full_url)
+                if isinstance(body, Exception):
+                    raise body
+                reply = io.BytesIO(body)
+                reply.status = 200
+                return reply
+
+        getattr(stage_system, '_GOOD_MIRROR', {}).clear()
+        self.addCleanup(getattr(stage_system, '_GOOD_MIRROR', {}).clear)
+        with mock.patch.object(stage_system, 'build_opener', lambda proxies=None: Opener()), \
+                mock.patch.object(stage_system.time, 'sleep', slept.append):
+            for i in range(files):
+                body = b'module %d' % i
+                stage_system.download_verified(f'https://raw.githubusercontent.com/o/r/c/{i}', self.root / f'uefi-net/{i}',
+                                               sha256_bytes(body), expected_size=len(body), **options)
+        return asked, sum(slept)
+
+    @staticmethod
+    def module_of(url):
+        return b'module ' + url.rsplit('/', 1)[1].encode()
+
+    def test_08_unreachable_github_costs_one_short_timeout_and_not_one_per_module(self):
+        def answer(url):
+            return TimeoutError('timed out') if url.startswith('https://raw.') else self.module_of(url)
+        asked, slept = self.staged_uefi(20, answer)
+        direct = [timeout for url, timeout in asked if url.startswith('https://raw.')]
+        self.assertEqual(direct, [5])
+        self.assertEqual((len(asked), slept), (21, 0))
+
+    def test_09_a_mirror_that_stops_answering_is_forgotten(self):
+        first, second = (m.rstrip('/') for m in stage_system.GITHUB_MIRRORS[:2])
+
+        def answer(url):
+            if url.startswith('https://raw.') or (url.startswith(first) and not url.endswith('/0')):
+                return TimeoutError('timed out')
+            return self.module_of(url)
+        asked, _ = self.staged_uefi(4, answer)
+        self.assertTrue(asked[1][0].startswith(first))
+        self.assertEqual([url for url, _ in asked[-1:]], [f'{second}/https://raw.githubusercontent.com/o/r/c/3'])
+        self.assertEqual(len([1 for url, _ in asked if url.startswith('https://raw.')]), 2)
+
+    def test_10_a_reachable_github_is_asked_once_per_module_and_no_mirror(self):
+        asked, slept = self.staged_uefi(5, self.module_of)
+        self.assertEqual([url for url, _ in asked], [f'https://raw.githubusercontent.com/o/r/c/{i}' for i in range(5)])
+        self.assertEqual(slept, 0)
 
     def test_07_install_sh_closes_fd9_lock_before_background_housekeeping(self):
         """W-402 regression: tooling/userland/install.sh must close FD 9 (install.lock) and reset signal traps
