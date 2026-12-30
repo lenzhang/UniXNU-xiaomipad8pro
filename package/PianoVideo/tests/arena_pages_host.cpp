@@ -319,21 +319,21 @@ void settled(const Ledger &g)
   for (unsigned word : g.flags) CHECK(word == kGrabFlags);
 }
 
-// (a) A session arena takes kernel VA for its CPU-touched buffers alone. The aerial's layout: 4K HEVC Main10, Ncap 10, 684 MiB.
+// (a) A session arena takes kernel VA for its CPU-touched buffers alone. The aerial's layout: 4K HEVC Main10, Ncap 16, 736 MiB.
 void accounting()
 {
   Ledger g;
   Layout l;
-  CHECK(l.initHevc(3840, 2176, 10) && l.arenaBytes() == 684 * kMiB && l.maxN() == 10 && l.used == 31);
+  CHECK(l.initHevc(3840, 2176, 10) && l.arenaBytes() == 736 * kMiB && l.maxN() == 16 && l.rawCount == 4 && l.used == 31);
   std::vector<uint64_t> pas(l.arenaBytes() / 4096);
   PageArena<Api> arena;
   arena.api.g = &g;
-  CHECK(arena.attach(pas.data(), l.arenaBytes()) && arena.held() && arena.count == 175104);
+  CHECK(arena.attach(pas.data(), l.arenaBytes()) && arena.held() && arena.count == 188416);
   CHECK(!arena.viewCount && !arena.mappedBytes() && !g.requests);   // the pages, their list and the descriptor: no kernel VA
   for (unsigned i = 0; i < arena.count; ++i) CHECK(pas[i] == arena.api.basePa + 8192ull * (arena.count - 1 - i));   // list order
-  // A direct-output session: both Bitstream slots (13.5 MiB of the shared range) and nothing else.
-  CHECK(arena.takeViews(l, false) && arena.viewCount == 2 && arena.mappedBytes() == 2 * kInputBytes && arena.mappedBytes() == viewBytes(l, false));
-  CHECK(g.requests == 2 && g.liveBytes == 2 * kInputBytes && g.peakBytes == 2 * kInputBytes);
+  // A direct-output session: both Bitstream slots (16 MiB of the shared range) and nothing else.
+  CHECK(arena.takeViews(l, false) && arena.viewCount == 2 && arena.mappedBytes() == 2 * kStreamInputBytes && arena.mappedBytes() == viewBytes(l, false));
+  CHECK(g.requests == 2 && g.liveBytes == 2 * kStreamInputBytes && g.peakBytes == 2 * kStreamInputBytes);
   for (const auto &v : g.viewStore) CHECK(covers(l, *v));
   for (uint32_t type : {Persist, Dpb, Bin, Comv, NonComv, Line, Partial})
     if (const Buffer *b = l.find(type, 0)) CHECK(!arena.view(*b));
@@ -341,21 +341,21 @@ void accounting()
   // A picture that had no destination is copied out of slot 0: that view is taken on request, kept, and it is the only one.
   const Buffer &raw = *l.find(Raw, 0);
   volatile uint8_t *slot0 = arena.view(raw);
-  CHECK(slot0 && arena.viewCount == 3 && arena.mappedBytes() == 2 * kInputBytes + l.rawBytes() && g.requests == 3);
+  CHECK(slot0 && arena.viewCount == 3 && arena.mappedBytes() == 2 * kStreamInputBytes + l.rawBytes() && g.requests == 3);
   CHECK(arena.view(raw) == slot0 && g.requests == 3);
-  // A session that copies its pictures out: both Bitstream slots and all ten RAW slots (252.5 MiB); the arena itself still none.
-  const uint64_t copying = 2 * kInputBytes + 10 * l.rawBytes();
+  // A session that copies its pictures out: both Bitstream slots and all four RAW slots; the arena itself still none.
+  const uint64_t copying = 2 * kStreamInputBytes + 4 * l.rawBytes();
   CHECK(viewBytes(l, true) == copying && l.rawBytes() == 25067520);
-  CHECK(arena.takeViews(l, true) && arena.viewCount == 12 && arena.mappedBytes() == copying && g.requests == 12);
+  CHECK(arena.takeViews(l, true) && arena.viewCount == 6 && arena.mappedBytes() == copying && g.requests == 6);
   for (const auto &v : g.viewStore) CHECK(covers(l, *v));
   // Back to a direct-output session on the same parked arena: the RAW views it never touches go.
-  CHECK(arena.takeViews(l, false) && arena.viewCount == 2 && arena.mappedBytes() == 2 * kInputBytes && g.requests == 12);
+  CHECK(arena.takeViews(l, false) && arena.viewCount == 2 && arena.mappedBytes() == 2 * kStreamInputBytes && g.requests == 6);
   arena.release();
   CHECK(!arena.held() && !arena.viewCount);
   settled(g);
 
-  // The pad1 refusal (REA-ledger1 §4: a third 684 MiB arena against the 2664.9 MiB claim, each arena holding two kernel
-  // mappings of itself): on pages, three direct 4K arenas hold 40.5 MiB of the range between them.
+  // The pad1 refusal (REA-ledger1 §4: a third 736 MiB arena against the 2664.9 MiB claim, each arena holding two kernel
+  // mappings of itself): on pages, three direct 4K arenas hold 48 MiB of the range between them.
   Ledger three;
   three.room = 64 * kMiB;
   std::vector<uint64_t> lists[3];
@@ -365,11 +365,11 @@ void accounting()
     arenas[n].api.g = &three;
     CHECK(arenas[n].attach(lists[n].data(), l.arenaBytes()) && arenas[n].takeViews(l, false));
   }
-  CHECK(three.live == 6 && three.liveBytes == 3 * 2 * kInputBytes && three.peakBytes == 3 * 2 * kInputBytes);
+  CHECK(three.live == 6 && three.liveBytes == 3 * 2 * kStreamInputBytes && three.peakBytes == 3 * 2 * kStreamInputBytes);
   for (PageArena<Api> &a : arenas) a.release();
   settled(three);
 
-  // The row this backs, a direct-output session's two Bitstream slots: 13.5 MiB at 4K, 25.5 MiB above 4096 wide, 27 MiB for
+  // The row this backs, a direct-output session's two Bitstream slots: 16 MiB at 4K, 25.5 MiB above 4096 wide, 27 MiB for
   // VP9, every one under 32 MiB, in one run or two.
   struct Direct { const char *name; uint32_t width, height, depth; unsigned kind; };
   for (const Direct &d : {Direct{"HEVC Main10 4K", 3840, 2176, 10, 1}, Direct{"HEVC Main 4K", 3840, 2176, 8, 1},
@@ -384,7 +384,7 @@ void accounting()
                     d.kind == 2 ? wide.initVp9(d.width, d.height, d.depth) : wide.initAv1(d.width, d.height, d.depth);
     CHECK(ok && !wide.find(Bitstream, 2) && viewBytes(wide, false) == 2 * wide.inputBytes() && viewBytes(wide, false) <= 32 * kMiB);
     if (d.kind == 3 && d.depth == 10) CHECK(wide.dpbBytes() >= Av1Geometry::tp10UbwcShape(d.width, d.height).bytes());
-    CHECK(viewBytes(wide, true) == viewBytes(wide, false) + wide.maxN() * wide.rawBytes());
+    CHECK(viewBytes(wide, true) == viewBytes(wide, false) + wide.rawCount * wide.rawBytes());
     CHECK(wide.used <= unsigned(kViews));
   }
 }
@@ -602,7 +602,7 @@ void placing()
                          Shape{"VP9 4K", 2, 3840, 2176, 8, false}, Shape{"AV1 4K", 3, 3840, 2176, 8, false},
                          Shape{"AV1 10-bit 1080p", 3, 1920, 1088, 10, false}, Shape{"AV1 10-bit 4K", 3, 3840, 2176, 10, false},
                          Shape{"AVC 8K", 0, 7680, 4352, 8, true}, Shape{"HEVC Main 8K", 1, 7680, 4320, 8, true},
-                         Shape{"VP9 8K", 2, 7680, 4352, 8, false}, Shape{"AV1 8K", 3, 7680, 4352, 8, true}}) {
+                         Shape{"VP9 8K", 2, 7680, 4352, 8, false}, Shape{"AV1 8K", 3, 7680, 4352, 8, false}}) {
     Ledger g;
     Layout l;
     const bool built = s.kind == 0 ? l.init(s.width, s.height) : s.kind == 1 ? l.initHevc(s.width, s.height, s.depth) :
@@ -680,6 +680,7 @@ void eightFourKPageLists()
   for (unsigned i = 0; i < 8; ++i) {
     auto &[layout, pa, arena] = sessions[i];
     layout.decoderInputs = stream::Inputs;
+    layout.minDpb = 5;
     CHECK(depths[i] ? layout.initHevc(3840, 2176, depths[i]) : layout.init(3840, 2176));
     CHECK(layout.splitBanks(true) && iova.placeLayout(layout));
     pa.resize(layout.backedBytes() / 4096);
@@ -733,7 +734,7 @@ struct Capture {
   }
 };
 // The first line of a fresh backing, whole: the pages asked for and the pool's four counts in their order.
-const std::string kBegin = "arena-stage: 0 fresh begin pages 175104 free 123456 target 4000 reserved 4321 wired 987654";
+const std::string kBegin = "arena-stage: 0 fresh begin pages 188416 free 123456 target 4000 reserved 4321 wired 987654";
 // The captured lines against the expected ones; the first difference is printed.
 bool sameLines(const char *what, const std::vector<std::string> &want)
 {
@@ -766,20 +767,20 @@ unsigned occurrences(const std::string &text, const std::string &needle)
   for (size_t at = 0; (at = text.find(needle, at)) != std::string::npos; at += needle.size()) ++n;
   return n;
 }
-// The wiring's progress lines, one in kStageStride pages (ten for 175104), as the wiring runs them off.
+// The wiring's progress lines, one in kStageStride pages (eleven for 188416), as the wiring runs them off.
 void wiring(std::vector<std::string> &into)
 {
-  for (unsigned n = kStageStride; n <= 175104; n += kStageStride)
-    into.push_back("arena-stage: 2 wired " + std::to_string(n) + " of 175104 us " + std::to_string(n));
+  for (unsigned n = kStageStride; n <= 188416; n += kStageStride)
+    into.push_back("arena-stage: 2 wired " + std::to_string(n) + " of 188416 us " + std::to_string(n));
 }
 
 void stageNotes()
 {
   Ledger g;
   Layout l;
-  CHECK(l.initHevc(3840, 2176, 10) && l.arenaBytes() == 684 * kMiB);   // the aerial's layout (accounting)
-  const unsigned pages = l.arenaBytes() / 4096;   // 175104
-  CHECK(pages == 175104 && kInputBytes / 4096 == 1728 && l.rawBytes() / 4096 == 6120);
+  CHECK(l.initHevc(3840, 2176, 10) && l.arenaBytes() == 736 * kMiB);   // the aerial's layout (accounting)
+  const unsigned pages = l.arenaBytes() / 4096;   // 188416
+  CHECK(pages == 188416 && kStreamInputBytes / 4096 == 2048 && l.rawBytes() / 4096 == 6120);
   std::vector<uint64_t> pas(pages);
   Capture::clock = &g;
   PageArena<Api, Capture> arena;
@@ -788,18 +789,18 @@ void stageNotes()
   // the allocator hands out, once for each it wires and once for each it cleans, and never for the descriptor or a view: so
   // every line's us is its own step's, counted from that step's beginning, and none is a running total.
   CHECK(arena.attach(pas.data(), l.arenaBytes()) && arena.takeViews(l, false) && arena.viewCount == 2);
-  std::vector<std::string> fresh{kBegin, "arena-stage: 1 pages allocated count 175104 us 175104"};
+  std::vector<std::string> fresh{kBegin, "arena-stage: 1 pages allocated count 188416 us 188416"};
   wiring(fresh);
   const std::vector<std::string> last{
-      "arena-stage: 2 wired done count 175104 us 175104",
-      "arena-stage: 3 cleaned count 175104 us 175104",
-      "arena-stage: 5 described count 175104 us 0",
-      "arena-stage: 6 view 0 begin pages 1728",
-      "arena-stage: 6 view 0 done pages 1728 us 0",
-      "arena-stage: 6 view 1 begin pages 1728",
-      "arena-stage: 6 view 1 done pages 1728 us 0"};
+      "arena-stage: 2 wired done count 188416 us 188416",
+      "arena-stage: 3 cleaned count 188416 us 188416",
+      "arena-stage: 5 described count 188416 us 0",
+      "arena-stage: 6 view 0 begin pages 2048",
+      "arena-stage: 6 view 0 done pages 2048 us 0",
+      "arena-stage: 6 view 1 begin pages 2048",
+      "arena-stage: 6 view 1 done pages 2048 us 0"};
   fresh.insert(fresh.end(), last.begin(), last.end());
-  CHECK(fresh.size() == 19 && sameLines("a fresh 4K backing", fresh));   // nineteen lines, as VideoArena.h says
+  CHECK(fresh.size() == 20 && sameLines("a fresh 4K backing", fresh));   // twenty lines, as VideoArena.h says
   // The view a direct session takes on request (a picture that had no destination) is noted like the others; asked for again,
   // the one it has is returned with no line.
   Capture::lines.clear();
@@ -807,12 +808,12 @@ void stageNotes()
   CHECK(sameLines("a view on request", {"arena-stage: 6 view 2 begin pages 6120", "arena-stage: 6 view 2 done pages 6120 us 0"}));
   CHECK(arena.view(*l.find(Raw, 0)) && Capture::lines.size() == 2);
   // The parked backing: its pages are zeroed and cleaned again with no line (the notes are the fresh path's), and the views it
-  // keeps are kept in silence. A session that copies its pictures out then takes ten more, each noted in its turn.
+  // keeps are kept in silence. A session that copies its pictures out then takes four more, each noted in its turn.
   Capture::lines.clear();
   CHECK(arena.attach(pas.data(), l.arenaBytes()) && arena.takeViews(l, false) && arena.viewCount == 2 && Capture::lines.empty());
-  CHECK(arena.takeViews(l, true) && arena.viewCount == 12);
+  CHECK(arena.takeViews(l, true) && arena.viewCount == 6);
   std::vector<std::string> parked;
-  for (unsigned n = 2; n < 12; ++n) {
+  for (unsigned n = 2; n < 6; ++n) {
     parked.push_back("arena-stage: 6 view " + std::to_string(n) + " begin pages 6120");
     parked.push_back("arena-stage: 6 view " + std::to_string(n) + " done pages 6120 us 0");
   }
@@ -827,10 +828,10 @@ void stageNotes()
     g.refusePages = dry ? 0 : kEveryGrab;
     g.freePages = dry ? pages - 1 : ~0u;
     CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held());
-    // The refused list allocates nothing; the dry pool hands out whole chunks until it holds less than one (85 of them).
+    // The refused list allocates nothing; the dry pool hands out whole chunks until it holds less than one (91 of them).
     const std::string us = dry ? std::to_string((pages - 1) / kGrabChunkPages * kGrabChunkPages) : "0";
     CHECK(sameLines(dry ? "a pool too small for the grab" : "a refused list",
-                    {kBegin, "arena-stage: 1 pages refused count 175104 after 300 pauses us " + us}));
+                    {kBegin, "arena-stage: 1 pages refused count 188416 after 300 pauses us " + us}));
   }
   // A pool short for the whole arena that the pageout daemon refills: the chunks take it all, then the same lines as one grab.
   Capture::lines.clear();
@@ -839,8 +840,8 @@ void stageNotes()
   g.refill = 16000;
   CHECK(arena.attach(pas.data(), l.arenaBytes()) && arena.held() && g.pauses > 0);
   std::vector<std::string> chunked{
-      kBegin, "arena-stage: 1 pages allocated count 175104 in chunks after " + std::to_string(g.pauses) + " pauses us 175104"};
-  chunked.insert(chunked.end(), fresh.begin() + 2, fresh.begin() + 15);   // the wiring, the clean and the descriptor as before
+      kBegin, "arena-stage: 1 pages allocated count 188416 in chunks after " + std::to_string(g.pauses) + " pauses us 188416"};
+  chunked.insert(chunked.end(), fresh.begin() + 2, fresh.begin() + 16);   // the wiring, the clean and the descriptor as before
   CHECK(sameLines("a pool refilled under a chunked grab", chunked));
   arena.release();
   g.refill = 0;
@@ -848,16 +849,16 @@ void stageNotes()
   g.refuseDescribe = 1;
   Capture::lines.clear();
   CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held());
-  std::vector<std::string> expected(fresh.begin(), fresh.begin() + 14);   // the beginning through the clean
-  expected.push_back("arena-stage: 5 describe refused count 175104 us 0");
+  std::vector<std::string> expected(fresh.begin(), fresh.begin() + 15);   // the beginning through the clean
+  expected.push_back("arena-stage: 5 describe refused count 188416 us 0");
   CHECK(sameLines("a refused descriptor", expected));
   Capture::lines.clear();
   g.extraPages = 1;
   CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held());
-  expected = {fresh[0], "arena-stage: 1 pages allocated count 175104 us 175105"};   // the allocator made 175105
-  expected.insert(expected.end(), fresh.begin() + 2, fresh.begin() + 13);   // the same ten progress lines, and the wiring's end:
-  expected.push_back(fresh[13]);   // the surplus page is freed unwired off the list, so only 175104 are wired and cleaned
-  expected.push_back("arena-stage: 5 describe refused count 175104 us 0");
+  expected = {fresh[0], "arena-stage: 1 pages allocated count 188416 us 188417"};   // the allocator made 188417
+  expected.insert(expected.end(), fresh.begin() + 2, fresh.begin() + 14);   // the same eleven progress lines, and the wiring's end:
+  expected.push_back(fresh[14]);   // the surplus page is freed unwired off the list, so only 188416 are wired and cleaned
+  expected.push_back("arena-stage: 5 describe refused count 188416 us 0");
   CHECK(sameLines("a longer list", expected));
   g.extraPages = 0;
   // The handle array refused: the grab is never made. An unlink that does not take: the arena stops before the wire of that
@@ -866,32 +867,32 @@ void stageNotes()
   Capture::lines.clear();
   g.refuseHandles = 1;
   CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held() && !g.flags.empty() && g.handleArrays == g.handleFrees);
-  CHECK(sameLines("a refused handle array", {kBegin, "arena-stage: 1 handles refused count 175104 us 0"}));
+  CHECK(sameLines("a refused handle array", {kBegin, "arena-stage: 1 handles refused count 188416 us 0"}));
   const unsigned grabs = g.flags.size();
   for (const unsigned at : {0u, kStageStride + 3}) {
     Capture::lines.clear();
     arena.api.breakUnlinkAt = at;
     CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held() && g.flags.size() > grabs);
-    expected = {kBegin, "arena-stage: 1 pages allocated count 175104 us 175104"};
-    if (at) expected.push_back("arena-stage: 2 wired 16384 of 175104 us 16384");
-    expected.push_back("arena-stage: 2 unlink refused at " + std::to_string(at) + " of 175104 us " + std::to_string(at));
+    expected = {kBegin, "arena-stage: 1 pages allocated count 188416 us 188416"};
+    if (at) expected.push_back("arena-stage: 2 wired 16384 of 188416 us 16384");
+    expected.push_back("arena-stage: 2 unlink refused at " + std::to_string(at) + " of 188416 us " + std::to_string(at));
     CHECK(sameLines(at ? "an unlink that stops taking" : "an unlink that never takes", expected));
     arena.api.breakUnlinkAt = ~0u;
   }
   Capture::lines.clear();
-  g.room = 2 * kInputBytes - 4096;   // the kernel map one page short of the second Bitstream view
+  g.room = 2 * kStreamInputBytes - 4096;   // the kernel map one page short of the second Bitstream view
   CHECK(arena.attach(pas.data(), l.arenaBytes()) && !arena.takeViews(l, false) && arena.viewCount == 1);
-  expected.assign(fresh.begin(), fresh.begin() + 17);   // through the first view's end
-  expected.push_back("arena-stage: 6 view 1 begin pages 1728");
-  expected.push_back("arena-stage: 6 view 1 refused pages 1728 us 0");
+  expected.assign(fresh.begin(), fresh.begin() + 18);   // through the first view's end
+  expected.push_back("arena-stage: 6 view 1 begin pages 2048");
+  expected.push_back("arena-stage: 6 view 1 refused pages 2048 us 0");
   CHECK(sameLines("a refused view", expected));
   arena.release();
   Capture::lines.clear();
   g.room = ~0ull;
   g.nullViews = 1;
   CHECK(arena.attach(pas.data(), l.arenaBytes()) && !arena.takeViews(l, false) && !arena.viewCount);
-  expected.assign(fresh.begin(), fresh.begin() + 16);   // through the first view's beginning
-  expected.push_back("arena-stage: 6 view 0 refused pages 1728 us 0");
+  expected.assign(fresh.begin(), fresh.begin() + 17);   // through the first view's beginning
+  expected.push_back("arena-stage: 6 view 0 refused pages 2048 us 0");
   CHECK(sameLines("a view with no address", expected));
   arena.release();
   settled(g);

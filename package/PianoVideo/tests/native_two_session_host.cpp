@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 // Two live native decoder sessions on one modelled core (video-multi b/2 and b/3): two real SelfTest state machines with
-// the aerial H5 Main10 3840x2176 layout (PSC N 6 / reorder 4, the 684 MiB WP4 layout) placed by ArenaIova through one
+// the aerial H5 Main10 3840x2176 layout (PSC N 6 / reorder 4, the 736 MiB WP4 layout) placed by ArenaIova through one
 // resident core, the second straddling 0xC0000000; interleaved FBDs read by either worker reach the right owner (the
 // ResponseDispatcher's routing, with its wake hook); independent closes; late packets after the CLOSE ack and after a
 // detach dropped as stale; one session's malformed FBD read by the other errors only its owner; a firmware system error
 // still quarantines the core (both arenas held, leases Poisoned, limit 0). Admission (video-multi c): the IOVA aperture
-// admits 8 AVC 1080p or 10 HEVC8 1080p or two 4K (the third refused with no MMIO write and no change to the two), the
+// admits 10 AVC 1080p or 8 HEVC8 1080p or two 4K (the third refused with no MMIO write and no change to the two), the
 // 16-slot bound refuses the 17th open with -16 while a shrunk layout proves the aperture could hold more, and the
 // iris_get_mbpf style load check (codec::sessionMbpf/sessionMbps, the exact helpers PianoVideo.cpp's native_prepare
 // calls) admits 8x 4K30 with the 9th refused by MBPF and 4x 4K60 with the 5th refused by MBPS alone; an unknown stream
@@ -255,11 +255,11 @@ struct DualPeer {
       if (bt == 2) {
         CHECK(st->raw && st->resumed && v[5] == st->hg.raw && v[7] == 0);
         st->raws.push_back(v);
-        // the first AU decodes once the output minimum is queued; its FBD owns the ETB's token.
-        if (st->inputCount == 1 && st->raws.size() == st->firmwareMinimum) postFbd(*st, st->token);
+        // the first AU decodes once the four copy slots are queued; its FBD owns the ETB's token.
+        if (st->inputCount == 1 && st->raws.size() == 4) postFbd(*st, st->token);
       }
       if (bt == 1) {
-        CHECK(st->input && v[5] == kInputBytes && v[7] == st->expectedInput.size());
+        CHECK(st->input && v[5] == kStreamInputBytes && v[7] == st->expectedInput.size());
         CHECK(std::memcmp(const_cast<const uint8_t *>(st->arena) + (v[2] - st->base), st->expectedInput.data(), st->expectedInput.size()) == 0);
         st->token = uint64_t(v[8]) | uint64_t(v[9]) << 32;   // the ETB's token, read from the command
         ++st->inputCount;
@@ -357,7 +357,16 @@ struct TwoHw {
       registers[pa] = value;
     }
   }
-  void cleanToPoc(const uint64_t *p, size_t bytes) { cleanTable.assign(p, p + bytes / sizeof(*p)); }
+  const uint64_t *tableBase = nullptr;
+  void cleanToPoc(const uint64_t *p, size_t bytes) {
+    if (!tableBase) {
+      tableBase = p;
+      cleanTable.resize(bytes / sizeof(*p));
+    }
+    const size_t offset = p - tableBase;
+    assert(offset + bytes / sizeof(*p) <= cleanTable.size());
+    std::memcpy(cleanTable.data() + offset, p, bytes);
+  }
   bool dmaAlloc(Dma &) { std::abort(); }   // UC and tables stay resident in this fixture
   void dmaFree(Dma &) { std::abort(); }
   void reclaimArenaMemory(uint32_t) { std::abort(); }
@@ -422,7 +431,7 @@ struct Core {
     const unsigned count = s.arena.arenaBytes / 4096;
     for (unsigned i = 0; i < count; ++i)
       if (vsmmu::walk(core.tables, s.layout.base + 4096 * i) != (s.layout.mapped(i) ? s.arena.arenaPages[i] : 0)) return false;
-    return hw.deviceTable == hw.cleanTable;
+    return hw.deviceTable == words && hw.deviceTable == hw.cleanTable;
   }
   bool ucIntact() const {
     for (unsigned i = 0; i < vsmmu::kWindowPages; ++i)
@@ -496,7 +505,7 @@ static void twoSessionTests()
   Core core;
   Session A(3840, 2176, true, 10), B(3840, 2176, true, 10);
   CHECK(core.core.prepareResidentSession(A.mem) == kOk);
-  CHECK(A.mem.layout.bytes == 716914688u && A.mem.layout.arenaBytes() == 717225984u && A.mem.layout.base == kArenaBase);
+  CHECK(A.mem.layout.bytes == 770359296u && A.mem.layout.arenaBytes() == 771751936u && A.mem.layout.base == kArenaBase);
   CHECK(core.core.prepareResidentSession(B.mem) == kOk);
   CHECK(B.mem.layout.base == A.mem.layout.base + A.mem.layout.arenaBytes() && B.mem.layout.base < 0xc0000000u &&
         B.mem.layout.base + B.mem.layout.arenaBytes() > 0xc0000000u);   // the second straddles 0xC0000000
@@ -546,24 +555,24 @@ static void twoSessionTests()
   CHECK(txA.r.psc == 1 && txB.r.psc == 1 && txA.r.decoded == 1 && txB.r.decoded == 1);
   CHECK(txA.r.error == 0 && txB.r.error == 0 && txA.ledger.pending == 1 && txB.ledger.pending == 1);
   CHECK(peer.a.releaseCount == 4 && peer.b.releaseCount == 4);
-  CHECK(peer.a.dpbs == 6 && peer.b.dpbs == 6 && peer.a.raws.size() == 6 && peer.b.raws.size() == 6);
+  CHECK(peer.a.dpbs == 6 && peer.b.dpbs == 6 && peer.a.raws.size() == 4 && peer.b.raws.size() == 4);
   CHECK(peer.a.comvCounts == std::vector<uint32_t>({4, 6}) && peer.b.comvCounts == std::vector<uint32_t>({4, 6}));
   CHECK(peer.a.inputCount == 1 && peer.b.inputCount == 1);
   CHECK(peer.hw.cacheTransfers == 0);   // real CPU arenas: the barrier path, never cache maintenance
   checkProtocol(peer.a);
   checkProtocol(peer.b);
-  CHECK(peer.hw.log.find("V6 persistent OPEN ready session 56360001") != std::string::npos);
-  CHECK(peer.hw.log.find("V6 persistent OPEN ready session 56360002") != std::string::npos);
-  static const char kObservedPsc[] = "V9 HEVC PSC observed port 1 returned 000007ae res 0f000870 crop 00000000/00000000 depth 000a000a N 6 profile 2 level 11 tier 1 expected 10/2/11/1";
-  const auto observed = peer.hw.log.find(kObservedPsc);
-  CHECK(observed != std::string::npos && peer.hw.log.find(kObservedPsc, observed + 1) != std::string::npos);   // the aerial line once per session
+  // Production streaming suppresses qualification logging. Verify both PSC records directly.
+  for (const auto *tx : {&txA, &txB}) {
+    CHECK(tx->psc.resolution == 0x0f000870 && tx->psc.depth == 0x000a000a);
+    CHECK(tx->psc.profile == 2 && tx->psc.level == 11 && tx->psc.tier == 1);
+  }
 
   SelfTest<DualPeer>::OutputFrame out;
-  CHECK(txA.popOutput(out) && out.index == 5 && out.token == kTimestamp && out.bytes == peer.a.hg.raw);
+  CHECK(txA.popOutput(out) && out.index == 3 && out.token == kTimestamp && out.bytes == peer.a.hg.raw);
   CHECK(txA.releaseOutput(out.index, out.token) == 0 && txA.ledger.pending == 0 && txA.ledger.loansEmpty());
-  CHECK(txB.popOutput(out) && out.index == 5 && out.token == kTimestamp && out.bytes == peer.b.hg.raw);
+  CHECK(txB.popOutput(out) && out.index == 3 && out.token == kTimestamp && out.bytes == peer.b.hg.raw);
   CHECK(txB.releaseOutput(out.index, out.token) == 0 && txB.ledger.pending == 0 && txB.ledger.loansEmpty());
-  CHECK(peer.a.raws.size() == 7 && peer.b.raws.size() == 7);   // both RAW slots requeued for the next picture
+  CHECK(peer.a.raws.size() == 5 && peer.b.raws.size() == 5);   // both RAW slots requeued for the next picture
 
   // A second AU on each session: A's worker reads four interleaved messages and routes B's pair to its owner.
   const uint64_t tA2 = kTimestamp + 1000000, tB2 = kTimestamp + 2000000;
@@ -573,11 +582,11 @@ static void twoSessionTests()
   CHECK(txB.pump() == 0 && txB.r.error == 0 && !txB.routedError && dispatcher.stale == 0);
   CHECK(txA.r.decoded == 2 && txB.r.decoded == 2 && peer.a.inputCount == 2 && peer.b.inputCount == 2);
   CHECK(wakes == 4);
-  CHECK(txA.popOutput(out) && out.index == 5 && out.token == tA2 && out.bytes == peer.a.hg.raw);
+  CHECK(txA.popOutput(out) && out.index == 3 && out.token == tA2 && out.bytes == peer.a.hg.raw);
   CHECK(txA.releaseOutput(out.index, out.token) == 0 && txA.ledger.inputsEmpty());
-  CHECK(txB.popOutput(out) && out.index == 5 && out.token == tB2 && out.bytes == peer.b.hg.raw);
+  CHECK(txB.popOutput(out) && out.index == 3 && out.token == tB2 && out.bytes == peer.b.hg.raw);
   CHECK(txB.releaseOutput(out.index, out.token) == 0 && txB.ledger.inputsEmpty());
-  CHECK(peer.a.raws.size() == 8 && peer.b.raws.size() == 8);
+  CHECK(peer.a.raws.size() == 6 && peer.b.raws.size() == 6);
 
   // A third AU with B submitting first: B's worker now reads both sessions' packets and routes A's pair to its owner.
   const uint64_t tA3 = kTimestamp + 3000000, tB3 = kTimestamp + 4000000;
@@ -591,7 +600,7 @@ static void twoSessionTests()
   CHECK(txA.releaseOutput(out.index, out.token) == 0 && txA.ledger.loansEmpty());
   CHECK(txB.popOutput(out) && out.token == tB3);
   CHECK(txB.releaseOutput(out.index, out.token) == 0 && txB.ledger.loansEmpty());
-  CHECK(peer.a.raws.size() == 9 && peer.b.raws.size() == 9);
+  CHECK(peer.a.raws.size() == 7 && peer.b.raws.size() == 7);
 
   // B's malformed FBD (a token its ledger does not hold) read by A's worker: the error stays with B, never with A.
   peer.postFbd(peer.b, 0xdeadbeefull);
@@ -631,7 +640,7 @@ static void twoSessionTests()
   core.core.quarantine(kErrHfi);
   CHECK(core.core.quarantineReason == kErrHfi && core.core.coreFault == kOk);
   CHECK(core.core.retireArena(A.mem) == kOk && core.core.retireArena(B.mem) == kOk && core.hw.arenaFrees == 2);
-  for (uint32_t off = 0; off < 2u * 717225984u; off += 4096) CHECK(vsmmu::walk(core.core.tables, kArenaBase + off) == 0);
+  for (uint32_t off = 0; off < 2u * 771751936u; off += 4096) CHECK(vsmmu::walk(core.core.tables, kArenaBase + off) == 0);
   CHECK(core.ucIntact());
 
   // The registry close semantics: B's unrecoverable lease is Poisoned (which quarantines every open), A's healthy close
@@ -1192,7 +1201,7 @@ static void liveRateTests()
   if (!failures) std::puts("Live rate PASS: a 240 fps aerial's measured demand moves the clock vote only; the next aerial is admitted beside it, the MBPF bound still refuses the ninth");
 }
 // ---------------------------------------------------------------------------------- IOVA and slot admission on a real core
-// The aperture admits 8 AVC 1080p or 10 HEVC8 1080p or two 4K Main10 (the third refused with no MMIO write and no change
+// The aperture admits 10 AVC 1080p or 8 HEVC8 1080p or two 4K Main10 (the third refused with no MMIO write and no change
 // to the two); the 16-slot bound refuses the 17th open with -16 while a shrunk layout proves the aperture could hold
 // more; a failure poisons a lease and the effective limit reads 0.
 static void admissionTests()
@@ -1201,7 +1210,7 @@ static void admissionTests()
   {
     Core core;
     Session A(3840, 2176, true, 10), B(3840, 2176, true, 10), C(3840, 2176, true, 10);
-    CHECK(core.core.prepareResidentSession(A.mem) == kOk && A.mem.layout.arenaBytes() == 717225984u);
+    CHECK(core.core.prepareResidentSession(A.mem) == kOk && A.mem.layout.arenaBytes() == 771751936u);
     CHECK(core.core.prepareResidentSession(B.mem) == kOk);
     const unsigned writesBefore = core.hw.writes;
     CHECK(core.core.prepareResidentSession(C.mem) == kErrNoMemory && core.core.sessionRefused);   // the aperture is full
@@ -1214,43 +1223,26 @@ static void admissionTests()
     CHECK(core.core.prepareResidentSession(C.mem) == kOk && C.mem.layout.base == kArenaBase &&
           C.mem.arena.arena != B.mem.arena.arena && core.translated(C.mem) && core.translated(B.mem));
   }
-  {
-    // The AVC 1080p ladder: the aperture holds eight, and the ninth is refused by the IOVA with nothing written.
+  for (bool hevc : {false, true}) {
+    // This resident fixture uses ArenaIova's HIGH-only fallback.
     Core core;
+    const unsigned bytes = hevc ? 182452224u : 153092096u;
+    const unsigned capacity = kArenaIovaBytes / bytes;
     std::vector<Session> sessions;
-    sessions.reserve(9);
-    for (unsigned n = 0; n < 8; ++n) {
-      sessions.emplace_back(1920, 1088, false, 8);
+    sessions.reserve(capacity);
+    for (unsigned n = 0; n < capacity; ++n) {
+      sessions.emplace_back(1920, 1088, hevc, 8);
       CHECK(core.core.prepareResidentSession(sessions.back().mem) == kOk);
-      CHECK(sessions.back().mem.layout.arenaBytes() == 186646528u);
-      CHECK(sessions.back().mem.layout.base == kArenaBase + n * 186646528u);
+      CHECK(sessions.back().mem.layout.arenaBytes() == bytes);
+      CHECK(sessions.back().mem.layout.base == kArenaBase + n * bytes);
     }
-    CHECK(core.hw.arenaAllocs == 8 && core.translated(sessions[7].mem) && core.ucIntact());
+    CHECK(core.hw.arenaAllocs == capacity && core.translated(sessions.back().mem) && core.ucIntact());
     const unsigned writesBefore = core.hw.writes;
-    Session ninth(1920, 1088, false, 8);
-    CHECK(core.core.prepareResidentSession(ninth.mem) == kErrNoMemory && core.core.sessionRefused);
+    Session extra(1920, 1088, hevc, 8);
+    CHECK(core.core.prepareResidentSession(extra.mem) == kErrNoMemory && core.core.sessionRefused);
     ++refusedIova;
-    CHECK(core.hw.writes == writesBefore && core.hw.arenaAllocs == 8 && !ninth.mem.arena);
-    CHECK(core.translated(sessions[7].mem) && core.ucIntact());   // the eight stay exactly as they were
-  }
-  {
-    // The HEVC8 1080p ladder: the aperture holds ten, and the eleventh is refused the same way.
-    Core core;
-    std::vector<Session> sessions;
-    sessions.reserve(11);
-    for (unsigned n = 0; n < 10; ++n) {
-      sessions.emplace_back(1920, 1088, true, 8);
-      CHECK(core.core.prepareResidentSession(sessions.back().mem) == kOk);
-      CHECK(sessions.back().mem.layout.arenaBytes() == 155189248u);
-      CHECK(sessions.back().mem.layout.base == kArenaBase + n * 155189248u);
-    }
-    CHECK(core.hw.arenaAllocs == 10 && core.translated(sessions[9].mem) && core.ucIntact());
-    const unsigned writesBefore = core.hw.writes;
-    Session eleventh(1920, 1088, true, 8);
-    CHECK(core.core.prepareResidentSession(eleventh.mem) == kErrNoMemory && core.core.sessionRefused);
-    ++refusedIova;
-    CHECK(core.hw.writes == writesBefore && core.hw.arenaAllocs == 10 && !eleventh.mem.arena);
-    CHECK(core.translated(sessions[9].mem) && core.ucIntact());
+    CHECK(core.hw.writes == writesBefore && core.hw.arenaAllocs == capacity && !extra.mem.arena);
+    CHECK(core.translated(sessions.back().mem) && core.ucIntact());
   }
   {
     // The 16-slot bound with a shrunk layout (the test hook is the session's own selection): every id of the boot's
@@ -1268,7 +1260,7 @@ static void admissionTests()
     uint32_t seventeenth = 0xdeadbeefu;
     CHECK(slots.acquire(&seventeenth, &phase) == -16 && phase == unsigned(Phase::Running) && seventeenth == 0xdeadbeefu);
     CHECK(slots.live() == 16 && slots.serial == 16);   // nothing touched: the bound refused, the serial did not advance
-    // The aperture could hold more: the tiny 320x256 HEVC8 layout (35651584 bytes) fits sixteen on one core, and
+    // The aperture could hold more: the tiny 320x256 HEVC8 layout (39845888 bytes) fits sixteen on one core, and
     // seventeen fresh prepares on another prove the 17th refusal was the slot bound, not the IOVA.
     Core tiny;
     std::vector<Session> sessions;
@@ -1276,15 +1268,15 @@ static void admissionTests()
     for (unsigned n = 0; n < 16; ++n) {
       sessions.emplace_back(320, 256, true, 8);
       CHECK(tiny.core.prepareResidentSession(sessions.back().mem) == kOk);
-      CHECK(sessions.back().mem.layout.arenaBytes() == 35651584u);
-      CHECK(sessions.back().mem.layout.base == kArenaBase + n * 35651584u);
+      CHECK(sessions.back().mem.layout.arenaBytes() == 39845888u);
+      CHECK(sessions.back().mem.layout.base == kArenaBase + n * 39845888u);
     }
     CHECK(tiny.hw.arenaAllocs == 16 && tiny.translated(sessions[15].mem) && tiny.ucIntact());
     Core tiny2;
     for (unsigned n = 0; n < 17; ++n) {
       sessions.emplace_back(320, 256, true, 8);
       CHECK(tiny2.core.prepareResidentSession(sessions.back().mem) == kOk);   // the 17th fits the aperture
-      CHECK(sessions.back().mem.layout.base == kArenaBase + n * 35651584u);
+      CHECK(sessions.back().mem.layout.base == kArenaBase + n * 39845888u);
     }
     CHECK(tiny2.hw.arenaAllocs == 17 && tiny2.translated(sessions[32].mem) && tiny2.ucIntact());
     // A failed session poisons its lease: the effective limit reads 0 and every open is refused -45.
@@ -1295,7 +1287,7 @@ static void admissionTests()
     CHECK(slots.acquire(&reopened, &phase) == -45 && phase == 0 && reopened == 0x12345678u);
     CHECK(slots.live() == 16 && slots.serial == 16);
   }
-  CHECK(refusedIova == 3);   // refused-iova in machdep.piano_video_vt_state: the third 4K, the ninth AVC, the eleventh HEVC8
+  CHECK(refusedIova == 3);   // refused-iova in machdep.piano_video_vt_state: the third 4K, the eleventh AVC, the ninth HEVC8
 }
 
 }  // namespace
@@ -1318,7 +1310,7 @@ int main()
     std::puts("two native sessions PASS: two SelfTests on one core with the aerial 4K Main10 layouts (second straddles 0xC0000000), "
               "interleaved FBDs routed to the right owner with the wake hook, independent closes, late FBDs dropped stale "
               "(after CLOSE ack, after a detach), a malformed FBD errors only its owner and ends its wait early, a system "
-              "error quarantines the core with every arena held, and admission: 8 AVC / 10 HEVC8 / 2x 4K by IOVA, the 16-slot "
+              "error quarantines the core with every arena held, and admission: 10 AVC / 8 HEVC8 / 2x 4K by IOVA, the 16-slot "
               "bound with a shrunk layout, 8x 4K30 refused at the 9th by MBPF and 4x 4K60 refused at the 5th by MBPS, "
               "unknown rate as DEFAULT_FPS, quarantine limit 0");
   return failures ? 1 : 0;

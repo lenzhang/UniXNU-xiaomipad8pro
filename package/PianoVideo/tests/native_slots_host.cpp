@@ -3,7 +3,7 @@
 // Native decoder slots (VideoStreamState.h stream::NativeSlots; the video-multi line's steps a and c): 16 leases (the
 // firmware's max_session_count), every id from one serial per boot, limit 1 refuses the second open with -16 and touches
 // no slot, a Poisoned lease quarantines every open (-45, limit 0), encode and decode share the same slots, two owners
-// are found by sid, and two sessions' arenas (the real H5 Main10 3840x2176 layout, 684 MiB, placed by ArenaIova through one
+// are found by sid, and two sessions' arenas (the real H5 Main10 3840x2176 layout, 736 MiB, placed by ArenaIova through one
 // resident core) are distinct objects: retiring one leaves the other's leaves intact. The kernel's entry points
 // (PianoVideo.cpp) are thin over this registry; they are built, not host-run.
 #include <stdio.h>   // snprintf: VideoBringup.h's includer declares it
@@ -172,7 +172,16 @@ struct SlotHw {
       registers[pa] = value;
     }
   }
-  void cleanToPoc(const uint64_t *p, size_t bytes) { cleanTable.assign(p, p + bytes / sizeof(*p)); }
+  const uint64_t *tableBase = nullptr;
+  void cleanToPoc(const uint64_t *p, size_t bytes) {
+    if (!tableBase) {
+      tableBase = p;
+      cleanTable.resize(bytes / sizeof(*p));
+    }
+    const size_t offset = p - tableBase;
+    assert(offset + bytes / sizeof(*p) <= cleanTable.size());
+    std::memcpy(cleanTable.data() + offset, p, bytes);
+  }
   bool dmaAlloc(Dma &) { std::abort(); }   // UC and tables stay resident in this fixture
   void dmaFree(Dma &) { std::abort(); }
   void reclaimArenaMemory(uint32_t) { std::abort(); }
@@ -233,7 +242,7 @@ struct Core {
     const unsigned count = s.arena.arenaBytes / 4096;
     for (unsigned i = 0; i < count; ++i)
       if (vsmmu::walk(core.tables, s.layout.base + 4096 * i) != (s.layout.mapped(i) ? s.arena.arenaPages[i] : 0)) return false;
-    return hw.deviceTable == hw.cleanTable;
+    return hw.deviceTable == words && hw.deviceTable == hw.cleanTable;
   }
   bool ucIntact() const {
     for (unsigned i = 0; i < vsmmu::kWindowPages; ++i)
@@ -245,14 +254,14 @@ struct Core {
 static void arenaTests()
 {
   Core c;
-  constexpr uint32_t bytes = 684u * 1024 * 1024;
+  constexpr uint32_t bytes = 736u * 1024 * 1024;
   // Every session below carries its own selection (Session() above): the H5 Main10 3840x2176 layout
-  // (geometry_host.cpp): 716914688 bytes guarded, 684 MiB placed. The core holds no per-session codec fields.
+  // (geometry_host.cpp): 770359296 bytes guarded, 736 MiB placed. The core holds no per-session codec fields.
   // Two owners of one resident core: each leases its own arena, placed by ArenaIova's first fit (the second straddles
   // 0xC0000000), each a distinct object with its own pages and backing owner.
   Session A, B;
   CHECK(c.core.prepareResidentSession(A.mem) == kOk);
-  CHECK(A.mem.layout.bytes == 716914688u && A.mem.layout.arenaBytes() == 717225984u && A.mem.layout.base == kArenaBase && A.mem.arena.arenaBytes == bytes);
+  CHECK(A.mem.layout.bytes == 770359296u && A.mem.layout.arenaBytes() == 771751936u && A.mem.layout.base == kArenaBase && A.mem.arena.arenaBytes == bytes);
   CHECK(c.core.prepareResidentSession(B.mem) == kOk);
   CHECK(B.mem.layout.base == A.mem.layout.base + A.mem.layout.arenaBytes() && B.mem.layout.base < 0xc0000000u && B.mem.layout.base + bytes > 0xc0000000u);
   CHECK(A.mem.arena.arena != B.mem.arena.arena && A.mem.arena.arenaPages != B.mem.arena.arenaPages && A.mem.arena.owner != B.mem.arena.owner);
@@ -299,6 +308,6 @@ int main()
   encoderTests();
   arenaTests();
   if (!failures)
-    std::puts("native slots PASS: 16-slot bound, one id serial, limit 1 refuses -16 untouched, quarantine -45 and limit 0, mixed encode and decode, two owners by sid, two 684 MiB session arenas independent");
+    std::puts("native slots PASS: 16-slot bound, one id serial, limit 1 refuses -16 untouched, quarantine -45 and limit 0, mixed encode and decode, two owners by sid, two 736 MiB session arenas independent");
   return failures ? 1 : 0;
 }

@@ -49,6 +49,7 @@ struct ResidentHw {
   unsigned bankSyncs = 0, globalSyncs = 0;
   uint8_t *arena = nullptr;
   uint64_t *pages = nullptr;
+  size_t pageCount = 0;
 
   uint32_t rd(uint64_t pa) {
     const auto it = registers.find(pa);
@@ -67,14 +68,23 @@ struct ResidentHw {
       registers[pa] = value;
     }
   }
-  void cleanToPoc(const uint64_t *p, size_t bytes) { cleanTable.assign(p, p + bytes / sizeof(*p)); }
+  const uint64_t *tableBase = nullptr;
+  void cleanToPoc(const uint64_t *p, size_t bytes) {
+    if (!tableBase) {
+      tableBase = p;
+      cleanTable.resize(bytes / sizeof(*p));
+    }
+    const size_t offset = p - tableBase;
+    assert(offset + bytes / sizeof(*p) <= cleanTable.size());
+    std::memcpy(cleanTable.data() + offset, p, bytes);
+  }
   bool dmaAlloc(Dma &) { std::abort(); }  // UC and tables stay resident in this fixture
   void dmaFree(Dma &) { std::abort(); }
   void reclaimArenaMemory(uint32_t) { std::abort(); }
   void noteRefusedIova(uint32_t) { std::abort(); }
   // The one session of this fixture (a decoder, or the encoder that follows it) gets its arena here.
   bool arenaAlloc(SessionArena &a, const Dma &, uint32_t bytes, const session::Layout &) {
-    assert(!a.arena && !a.arenaPages && !a.arenaBytes);
+    assert(!a.arena && !a.arenaPages && !a.arenaBytes && bytes / 4096 <= pageCount);
     a.arena = arena;
     a.arenaPages = pages;
     a.arenaBytes = bytes;
@@ -100,7 +110,7 @@ struct Resident {
   unsigned submits = 0, closes = 0, pictures = 0, loans = 0;
   bool cancelled = false;
 
-  Resident() : words(vsmmu::kMaxSessionTablePages * 512), pages(188u * 1024 * 1024 / 4096), queues(kUcBytes / 4) {
+  Resident() : words(vsmmu::kMaxSessionTablePages * 512), pages(202u * 1024 * 1024 / 4096), queues(kUcBytes / 4) {
     // Host bytes are needed only for E1. The widest fixture layout has
     // modeled PA metadata, including pages that must fault.
     session::Layout encLayout;
@@ -109,6 +119,7 @@ struct Resident {
     arena.resize(encLayout.bytes);
     hw.arena = arena.data();
     hw.pages = pages.data();
+    hw.pageCount = pages.size();
     core.dmaHeld = core.firstHfi = core.fst.loaded = true;
     auto &p = core.pst;
     p.on = p.railsUp = p.busOn = p.axi0 = p.axi1 = true;
@@ -652,7 +663,7 @@ void quarantine() {
   const auto words = boot.words;
   const unsigned syncs = boot.hw.globalSyncs;
   vt.request(cc("dsta"), 2, 0, main10.format());
-  vt.reply(cc("dsta"), 2, kDecodeError);
+  vt.reply(cc("dsta"), 2, kDecoderUnavailable);
   vt.request(cc("-dec"), 93);
   assert(boot.words == words && boot.hw.deviceTable == words && boot.hw.globalSyncs == syncs);
   assert(boot.core.dmaHeld && boot.owner.phase == stream::Owner::Poisoned && boot.mem.layout.find(enc::BufArp, 0)->queued);
