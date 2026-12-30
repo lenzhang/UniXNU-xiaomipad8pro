@@ -148,7 +148,7 @@ class Builds(Case):
         t.changes, t.log, before = 0, [], t.parts
         app = self.app(t, 'install', 'android-macos')
         app.assembly_module['check_firmware'] = assembly.check_firmware
-        with mock.patch('test_builds.GPU', GPU[1:]), mock.patch.object(assembly.stock_firmware, 'stock', self.android(FUTURE)), \
+        with mock.patch(__name__ + '.GPU', GPU[1:]), mock.patch.object(assembly.stock_firmware, 'stock', self.android(FUTURE)), \
                 self.assertRaisesRegex(ValueError, 'do not hold qcom/gen80000_gmu.bin'):
             app.run()
         self.assertEqual((t.changes, t.log, t.parts, t.data('userdata').read_bytes()), (0, [], before, b'photos'))
