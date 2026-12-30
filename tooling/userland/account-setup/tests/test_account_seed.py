@@ -123,6 +123,8 @@ class Account(unittest.TestCase):
                          'com.apple.wallpaper.choice.image')
         self.assertEqual(wp_store['Idle']['Linked']['Content']['Choices'][0]['Provider'],
                          'com.apple.wallpaper.choice.image')
+        self.assertEqual(plistlib.loads(wp_store['SystemDefault']['Linked']['Content']['Choices'][0]['Configuration'])['type'],
+                         'systemDesktopPicture')   # macOS cannot read imageFile here and plays the Aerial
         wp_prefs, *wp_prefs_owner = entries[f'{HOME}/{seed.WALLPAPER_PREFS}']
         self.assertEqual(wp_prefs_owner, [0o600, 501, 20])
         self.assertEqual(wp_prefs, {'SonomaFirstRunMigrationPerformed': True, 'StoreIndexMigrationVersion': 10})

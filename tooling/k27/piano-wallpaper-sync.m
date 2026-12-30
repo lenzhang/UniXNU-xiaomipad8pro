@@ -108,6 +108,14 @@ static NSURL *resolveStockWallpaperURL(NSString *testStock) {
   return nil;
 }
 
+static NSDictionary *choiceConfiguration(NSDictionary *choice) {
+  id cfg = choice[@"Configuration"];
+  if ([cfg isKindOfClass:[NSData class]] && [(NSData *)cfg length] > 0) {
+    cfg = [NSPropertyListSerialization propertyListWithData:cfg options:0 format:NULL error:NULL];
+  }
+  return [cfg isKindOfClass:[NSDictionary class]] ? cfg : nil;
+}
+
 static NSString *extractChoiceURLString(NSDictionary *choice) {
   id files = choice[@"Files"];
   if ([files isKindOfClass:[NSArray class]] && [(NSArray *)files count] > 0) {
@@ -119,14 +127,7 @@ static NSString *extractChoiceURLString(NSDictionary *choice) {
       }
     }
   }
-  id cfg = choice[@"Configuration"];
-  NSDictionary *cfgDict = nil;
-  if ([cfg isKindOfClass:[NSDictionary class]]) {
-    cfgDict = cfg;
-  } else if ([cfg isKindOfClass:[NSData class]] && [(NSData *)cfg length] > 0) {
-    id parsed = [NSPropertyListSerialization propertyListWithData:cfg options:0 format:NULL error:NULL];
-    if ([parsed isKindOfClass:[NSDictionary class]]) cfgDict = parsed;
-  }
+  NSDictionary *cfgDict = choiceConfiguration(choice);
   if (cfgDict) {
     id urlObj = cfgDict[@"url"];
     if ([urlObj isKindOfClass:[NSDictionary class]] && [urlObj[@"relative"] isKindOfClass:[NSString class]]) {
@@ -151,11 +152,10 @@ static PianoChoiceKind classifyChoice(NSDictionary *choice, NSString *stockURLSt
   }
   if ([provider isEqualToString:@"com.apple.wallpaper.choice.image"]) {
     NSString *url = extractChoiceURLString(choice) ?: @"";
-    if (stockURLString.length && [url isEqualToString:stockURLString]) {
-      return PianoChoiceOurCurrentStatic;
-    }
-    if ([url isEqualToString:@"file:///System/Library/Wallpapers/.default/DefaultAerial.jpg"]) {
-      return PianoChoiceOurCurrentStatic;
+    if ((stockURLString.length && [url isEqualToString:stockURLString]) ||
+        [url isEqualToString:@"file:///System/Library/Wallpapers/.default/DefaultAerial.jpg"]) {
+      // Up to 1.3.0 the type was imageFile: macOS cannot read that and plays the Aerial in its place.
+      return [@"systemDesktopPicture" isEqual:choiceConfiguration(choice)[@"type"]] ? PianoChoiceOurCurrentStatic : PianoChoiceLegacyStatic;
     }
     if ([url isEqualToString:@"file:///System/Library/CoreServices/DefaultDesktop.heic"] ||
         [url isEqualToString:@"file:///System/Library/Wallpapers/.default/DefaultAerial.heic"] ||
@@ -208,14 +208,16 @@ static BOOL scopeIsCleanCurrentStatic(NSDictionary *scopeNode, NSString *stockUR
   return cur && !bad && !custom;
 }
 
+// The choice as macOS 27.3 writes it for NSWorkspace's setDesktopImageURL. With the type imageFile the image extension fails with
+// NSCocoaErrorDomain 4865 ("Failed to create Wallpaper") and the agent plays the default Aerial (pad1, 2026-12-30).
 static NSDictionary *makeStaticLinkedNode(NSString *stockURLString) {
   NSData *cfg = binaryPlist(@{
-    @"type": @"imageFile",
+    @"type": @"systemDesktopPicture",
     @"url": @{@"relative": stockURLString},
   });
   NSDictionary *choice = @{
     @"Configuration": cfg ?: [NSData data],
-    @"Files": @[@{@"relative": stockURLString}],
+    @"Files": @[],
     @"Provider": @"com.apple.wallpaper.choice.image",
   };
   NSDate *now = [NSDate dateWithTimeIntervalSince1970:1794441600.0]; // 2026-11-12T00:00:00Z deterministic fallback

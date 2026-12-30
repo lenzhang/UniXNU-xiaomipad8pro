@@ -131,8 +131,8 @@ def still_wallpaper_assets():
     png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 3200, 2136, 8, 2, 0, 0, 0)) +
            chunk(b'IDAT', zlib.compress(row * 2136, 9)) + chunk(b'IEND', b''))
     bplist = lambda v: plistlib.dumps(v, fmt=plistlib.FMT_BINARY, sort_keys=True)
-    choice = {'Configuration': bplist({'type': 'imageFile', 'url': {'relative': WALLPAPER_STOCK}}),
-              'Files': [{'relative': WALLPAPER_STOCK}], 'Provider': 'com.apple.wallpaper.choice.image'}
+    choice = {'Configuration': bplist({'type': 'systemDesktopPicture', 'url': {'relative': WALLPAPER_STOCK}}),
+              'Files': [], 'Provider': 'com.apple.wallpaper.choice.image'}
     linked = {'Linked': {'Content': {'Choices': [choice], 'EncodedOptionValues': '$null', 'Shuffle': '$null'},
                          'LastSet': WALLPAPER_WHEN, 'LastUse': WALLPAPER_WHEN}, 'Type': 'linked'}
     metadata = bplist({'Content': {'Choices': [choice], 'OptionValues': '$null', 'Shuffle': '$null',

@@ -53,7 +53,8 @@ def main():
         raise SystemExit(__doc__)
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
-    choice = {'Configuration': binary({'type': 'imageFile', 'url': {'relative': PICTURE}}), 'Files': [{'relative': PICTURE}],
+    # The form macOS 27.3 writes itself. It cannot read the type imageFile here, and plays the default Aerial instead.
+    choice = {'Configuration': binary({'type': 'systemDesktopPicture', 'url': {'relative': PICTURE}}), 'Files': [],
               'Provider': 'com.apple.wallpaper.choice.image'}
     linked = {'Linked': {'Content': {'Choices': [choice], 'EncodedOptionValues': '$null', 'Shuffle': '$null'},
                          'LastSet': WHEN, 'LastUse': WHEN}, 'Type': 'linked'}

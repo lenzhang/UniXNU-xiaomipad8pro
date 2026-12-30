@@ -35,8 +35,9 @@ def run(*args, **kwargs):
 
 def check(choice, expected_url=STOCK_URL):
     configuration = plistlib.loads(choice['Configuration'])
-    assert configuration == {'type': 'imageFile', 'url': {'relative': expected_url}}, configuration
-    assert choice['Files'] == [{'relative': expected_url}], choice['Files']
+    # As macOS 27.3 writes a picture itself. It cannot read the type imageFile here and played the Aerial on every screen (pad1).
+    assert configuration == {'type': 'systemDesktopPicture', 'url': {'relative': expected_url}}, configuration
+    assert choice['Files'] == [], choice['Files']
     assert choice['Provider'] == 'com.apple.wallpaper.choice.image', choice['Provider']
 
 
@@ -424,14 +425,19 @@ def test_default_is_still(tmp: Path, sync_bin: Path, stage: Path):
         for scope in scopes:
             assert scope['Type'] == 'linked', scope
             choice, = scope['Linked']['Content']['Choices']
-            assert choice['Provider'] == 'com.apple.wallpaper.choice.image', choice
-            assert choice['Files'][0]['relative'] in (STOCK_URL, stock.as_uri()), choice
+            check(choice, STOCK_URL if STOCK_URL.encode() in choice['Configuration'] else stock.as_uri())
         return True
 
     # What macOS writes for an account that chose nothing (the first is a Mac's own store, 27.2.1).
     placeholder = {'AllSpacesAndDisplays': linked('default'), 'SystemDefault': linked('default'), 'Displays': {}, 'Spaces': {}}
     split = {'Desktop': slot('default'), 'Idle': slot('default'), 'Type': 'individual'}
+    # What this helper wrote up to 1.3.0, for the same picture.
+    unreadable = linked('com.apple.wallpaper.choice.image')
+    unreadable['Linked']['Content']['Choices'][0].update(Files=[{'relative': STOCK_URL}], Configuration=plistlib.dumps(
+        {'type': 'imageFile', 'url': {'relative': STOCK_URL}}, fmt=plistlib.FMT_BINARY))
     unchosen = [placeholder,
+                {**placeholder, 'AllSpacesAndDisplays': unreadable, 'SystemDefault': unreadable},
+                {**placeholder, 'AllSpacesAndDisplays': unreadable, 'Displays': {'d': unreadable}},
                 {**placeholder, 'AllSpacesAndDisplays': split},
                 {'SystemDefault': linked('default'), 'Displays': {}, 'Spaces': {}},
                 {**placeholder, 'Displays': {'d': split}, 'Spaces': {'s': {'Default': split, 'Displays': {'d': linked('default')}}}}]
