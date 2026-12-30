@@ -1844,6 +1844,21 @@ static void testQualifiedHfi()
     adreno830_gpu_state(state,sizeof state);
     CHECK(std::strstr(state,"floor=3 dcvs_floor=2 "));
 
+    // On fullopp daily any other floor becomes the next level of the curve, 607 included (no residency qualification there).
+    for(const auto &[asked,level]:{std::pair<uint32_t,uint8_t>{0,1},{1,1},{161,2},{223,3},{300,3},{343,4},{389,4},{390,5},{443,5},
+                                   {500,6},{607,7},{608,8},{900,11},{1051,14},{1100,14}}) {
+        board.knobs.dcvs_min_mhz=asked;
+        CHECK(run(&board)==kIOReturnSuccess && adreno830_running() && lastDcvs.minMhz==Adreno830FulloppMhz[level]);
+#ifdef ADRENO830_MACOS
+        CHECK(lastDcvs.activeIdleMin==(level==2 || level==3));
+#endif
+        stopQualOnSleep=true;clockUs+=2000000;lastThreadFn(nullptr);stopQualOnSleep=false;
+        adreno830_gpu_state(state,sizeof state);
+        CHECK(std::strstr(state,(" dcvs_floor="+std::to_string(level)+" ").c_str()));
+    }
+    board.knobs.dcvs_min_mhz=1101;   // above the maximum: no level to round to
+    CHECK(run(&board)==kIOReturnBadArgument && adreno830_status.step==A830S0StepKnobs);
+
     board.qualification_fullopp=0;
     board.knobs.speedbin=0;board.knobs.acd=0;board.knobs.maxlevel=7;
     board.knobs.dcvs_min_mhz=160;board.knobs.dcvs_max_mhz=607;

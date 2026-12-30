@@ -889,7 +889,9 @@ The guard sequence counts consecutive VALID TSENS register reads; the hardware e
 so this is not evidence of an independent ADC conversion per read. DISPLAY period records keep copy/composition costs
 separate from WORK queue residence and service costs.
 
-In R3b with exit-test mode off, `piano-gpu-dcvs-min=607` selects the sustained-residency qualification. The request
+With `piano-gpu-fullopp=1`, `piano-gpu-dcvs-min` takes any MHz up to `piano-gpu-dcvs-max`: the floor is the slowest level of the
+curve at or above it (300 gives 342, 607 is a plain floor). The drop to 160 MHz at active idle stays with floors 222 and 342.
+On the 607 curve in R3b with exit-test mode off, `piano-gpu-dcvs-min=607` selects the sustained-residency qualification. The request
 floor follows the effective guard ceiling, including the initial 342 MHz cap. Its absolute 625-second permit includes
 time for the four guarded up-steps and at least 600 seconds of acknowledged level-7 residency when conditions allow.
 
