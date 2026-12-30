@@ -723,7 +723,14 @@ void handleClient(int cfd, PeerInfo peer) {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    // The daemon takes no options. Anything else must not start a second one, which would take the first one's sockets.
+    if (argc > 1) {
+        const bool help = argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"));
+        fprintf(help ? stdout : stderr, "usage: piano-unlockd\n"
+                "The PIN and pattern login's daemon: launchd starts it as root. For the state and settings: piano-unlock-ctl.\n");
+        return help ? 0 : 2;
+    }
     if (getuid() != 0) {
         fprintf(stderr, "piano-unlockd must run as root\n");
         return 1;

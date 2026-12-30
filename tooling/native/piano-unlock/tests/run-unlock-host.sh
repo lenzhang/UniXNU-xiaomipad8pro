@@ -200,6 +200,23 @@ codesign --verify --strict "$BUILD_OUT/piano-unlock-ctl"
 codesign --verify --strict "$BUILD_OUT/piano-unlockd"
 codesign --verify --strict "$BUILD_OUT/PianoUnlock.bundle"
 
+# --help prints the usage and unknown options are refused: neither starts a daemon (before the root check, so it holds for root too)
+unlockd_exit() {
+  local want=$1 rc=0
+  shift
+  "$BUILD_OUT/piano-unlockd" "$@" > "$TMP/unlockd.out" 2> "$TMP/unlockd.err" || rc=$?
+  [ "$rc" = "$want" ] || { echo "FAIL: piano-unlockd $* exited $rc, expected $want" >&2; exit 1; }
+}
+unlockd_exit 0 --help
+grep -q '^usage: piano-unlockd' "$TMP/unlockd.out"
+unlockd_exit 0 -h
+for args in --version --help=x -x extra "--help extra"; do
+  # shellcheck disable=SC2086
+  unlockd_exit 2 $args
+  grep -q '^usage: piano-unlockd' "$TMP/unlockd.err"
+  [ ! -s "$TMP/unlockd.out" ]
+done
+
 { nm -gU "$BUILD_OUT/PianoUnlock.bundle/Contents/MacOS/PianoUnlock" || true; } | grep -q "_AuthorizationPluginCreate"
 { nm -gU "$BUILD_OUT/PianoUnlock.bundle/Contents/MacOS/PianoUnlock" || true; } | grep -q "_PianoCreateUnlockRootView"
 
