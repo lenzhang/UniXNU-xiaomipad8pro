@@ -453,7 +453,12 @@ def case_real(bin_):
                        timeout=600, env=pad.env())   # the real binary writes into `out`: the fake reads its files from there
     checks, final, line, detail = parse(r)
     textures = texture_verdicts(out, detail)
-    ok = (textures is not None and {k: checks.get(k) for k in textures} == textures
+    refilled = []   # an emptied texture is this host's doing only when the GPU then filled it and read it back
+    for name in ('purgeable.txt', 'purgeable-wire.txt'):
+        with open(os.path.join(out, name)) as f:
+            text = f.read()
+        refilled.append('GPUBENCH_PURGEABLE state=empty' not in text or 'GPUBENCH_PURGEABLE refill=ok read=ok' in text)
+    ok = (textures is not None and all(refilled) and {k: checks.get(k) for k in textures} == textures
           and not_pass(checks) == not_pass(textures)
           and (r.returncode, final.get('verdict')) == ((1, 'FAIL') if not_pass(textures) else (0, 'PASS'))
           and final.get('ceiling_bytes') == str(GIB) and final.get('reached_step') == '2')
