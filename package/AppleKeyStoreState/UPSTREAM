@@ -47,7 +47,8 @@ Changed here (marked "UniXNU-piano"):
   wiped. The right one puts a "passcode validated" credential, with the keybag UUID of selector 23, into the other context the
   caller names. 0xe00002ce is a wrong password, 0xe00002f0 no such account or no usable record, 0xe00002bc a context the credential
   manager refuses. Anyone may ask about their own account; AppleSEPKeyStore wants com.apple.keystore.device.verify even for that.
-  For another account com.apple.keystore.device is asked, which every holder of the first has.
+  For another account that entitlement or com.apple.keystore.device is enough. AppleSEPKeyStore wants both when the account is named
+  by number, and the first alone for the session's (-3); every holder of the first in macOS has the second too.
 - Outputs above 4096 bytes (libaks's 0x8000-byte configuration buffer) arrive as the caller's memory descriptor, unprepared:
   writeOutput prepares it around the copy and reports the size only when every byte was written (before: writeBytes on the
   unprepared descriptor).

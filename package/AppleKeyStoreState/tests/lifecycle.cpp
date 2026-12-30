@@ -296,6 +296,15 @@ void verify() {
         assert(root.verify(-3, password) == kDenied && bob.verify(-3, password) == kDenied);   // -3 is the session's account, here Alice
     }
     assert(bob.verify(-502, kBobPassword) == kOK && dialog.verify(-502, kBobPassword) == kOK && dialog.verify(-502, kAlicePassword) == kWrong);
+    // com.apple.keystore.device.verify alone is enough to ask, about any account, and for nothing else.
+    MockTask gVerifier{{"com.apple.keystore.device.verify"}, false};
+    Client verifier(service, gVerifier, kBob);
+    assert(verifier.verify(-501, kAlicePassword) == kOK && verifier.verify(-3, kAlicePassword) == kOK && verifier.verify(-501, kBobPassword) == kWrong);
+    assert(verifier.verify(-502, kBobPassword) == kOK && verifier.verify(-(int64_t)kNobody, "x") == kUnknown);
+    assert(verifier.unlock(-501, kAlicePassword) == kDenied && verifier.unlock(-3, kAlicePassword) == kDenied);
+    assert(verifier.call(8, {u64(-3)}) == kDenied && verifier.setDelay(-3, 5, kAlicePassword) == kDenied);
+    std::vector<uint8_t> none;
+    assert(verifier.wrap(0, none) != kOK && secd.state(-3) == 1 && service.announced().empty() && acm.calls.empty());
     // No such account, a handle that names none, and no usable record. A memento is never there.
     for (int64_t bag : {-(int64_t)kNobody, -(int64_t)kTwice, -(int64_t)kBadRecord, int64_t(77), int64_t(0)}) assert(dialog.verify(bag, "twice fixture") == kUnknown);
     gSessionUid = 0;

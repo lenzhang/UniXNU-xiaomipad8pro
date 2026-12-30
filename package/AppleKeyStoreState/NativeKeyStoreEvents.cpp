@@ -106,13 +106,14 @@ constexpr uint64_t kSystemHandle = 0;
 // Entitlements as com.apple.driver.AppleSEPKeyStore's clients hold them (the table and its holders: onepluspad-2pro-macos; secd's
 // is also in Apple's published securityd/entitlements.plist).
 constexpr uint32_t kCapKeys = 1, kCapBags = 2, kCapDevice = 4, kCapConfig = 8, kCapInfo = 16;
-constexpr uint32_t kCapFileVault = 32, kCapConsoleDomain = 64, kCapRefKeys = 128;
+constexpr uint32_t kCapFileVault = 32, kCapConsoleDomain = 64, kCapRefKeys = 128, kCapVerify = 256;
 struct ClientRule { const char *entitlement, *also; bool administrator; uint32_t caps; };
 constexpr ClientRule kClientPolicy[] = {
     {"com.apple.keystore.access-keychain-keys", nullptr, false, kCapKeys | kCapRefKeys},   // secd, securityd_system, coreauthd, ctkd
     {"com.apple.keystore.sik.access", nullptr, false, kCapRefKeys},             // ctkd, identityservicesd, akd
     {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid", true, kCapBags},   // applekeystored
     {"com.apple.keystore.device", nullptr, false, kCapDevice},                  // loginwindow, applekeystored
+    {"com.apple.keystore.device.verify", nullptr, false, kCapVerify},           // the password dialogs, each with the one above
     {"com.apple.keystore.config.set", nullptr, false, kCapConfig},              // loginwindow
     {"com.apple.keystore.info", nullptr, false, kCapInfo},
     // opendirectoryd, storagekitd, authd, coreauthd, keybagd, applekeystored, syspolicyd, and coreautha, which draws the password
@@ -324,15 +325,16 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         else IOLog("AppleKeyStoreState: unlock refused: %s\n", record.found ? "the password does not match" : "no usable password record");
         return kIOReturnNotPermitted;
     }
-    // Whether a password is an account's; nothing is unlocked. Anyone may ask about their own account, a process
-    // that may unlock (kCapDevice) about any. The password dialogs send a context that holds the password, and want the credential in
-    // another. Wrong guesses are not counted: the Secure Enclave does that on a Mac, and each costs the record's PBKDF2 here.
+    // Whether a password is an account's; nothing is unlocked. Anyone may ask about their own account, a process that may verify
+    // (kCapVerify) or unlock (kCapDevice) about any. The password dialogs send a context that holds the password, and want the
+    // credential in another. Wrong guesses are not counted: the Secure Enclave does that on a Mac, and each costs the record's PBKDF2
+    // here.
     IOReturn verifyPassword(IOExternalMethodArguments *args) const {
         const uint32_t count = args->scalarInputCount;
         if ((count != 4 && count != 5) || args->scalarOutputCount != 0) return kIOReturnBadArgument;
         uint32_t uid = 0;
         if (!deviceUser(args->scalarInput[0], uid)) return kAksNotFound;
-        if (!may(kCapDevice) && (!uid || uid != fUid)) return kIOReturnNotPermitted;
+        if (!may(kCapVerify | kCapDevice) && (!uid || uid != fUid)) return kIOReturnNotPermitted;
         if (args->scalarInput[1]) return kAksNotFound;   // no memento of an earlier password is kept
         VerifyRequest request;
         const IOReturn rc = request.read(args->scalarInput[2], args->scalarInput[3], count == 5 && args->scalarInput[4]);
