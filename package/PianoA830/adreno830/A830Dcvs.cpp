@@ -79,9 +79,9 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     governor_=A830Governor{};
     policy_=level_;levelSince_=0;refusedLevel_=refusedBus_=0;refusedWindow_=0;
-    haveSample_=false;lastBusyPermille_=0;khzNs_=0;idle_=false;
+    haveSample_=false;lastBusyPermille_=0;khzNs_=0;idle_=waits_=false;
     touchUntil_=0;touchPrimed_=false;inputEvents_=inputSeen_=0;
-    submits_=seenSubmits_=underrunTotal_=seenUnderruns_=0;
+    submits_=seenSubmits_=windowSubmits_=underrunTotal_=seenUnderruns_=0;
     lastSubmitNs_=frameDone_=0;reported_=0;
     for(FrameSlot &slot:frames_)slot={};
     boostKhz_=boostCapKhz_=0;boostUntilNs_=boostCapUntilNs_=0;
@@ -259,7 +259,7 @@ void A830Dcvs::noteSubmit()
 #endif
         if(level<=1)__atomic_fetch_add(&stats_.lowSubmits,1u,__ATOMIC_RELAXED);
     }
-    if(__atomic_load_n(&idle_,__ATOMIC_SEQ_CST))env_.wake(env_.context);
+    if(__atomic_load_n(&idle_,__ATOMIC_SEQ_CST) || __atomic_load_n(&waits_,__ATOMIC_SEQ_CST))env_.wake(env_.context);
 }
 
 bool A830Dcvs::inputAllowed() const
@@ -501,10 +501,15 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         if(resumed) {
             uint32_t clock;
             measure(now,&clock);                       /* the pause is no part of the first window */
+            windowSubmits_=submits;
             if(!config_.qualificationR3b)sampleThermal(now);
             __atomic_store_n(&idle_,false,__ATOMIC_RELEASE);
         }
         if(!haveSample_ || now>=windowDue())window(now);
+        if(waits_ && submits!=windowSubmits_) {        /* the second frame of a burst: the resume clock again, from its start */
+            governor_.resume();
+            __atomic_store_n(&waits_,false,__ATOMIC_RELEASE);
+        }
         __atomic_store_n(&policy_,asked(),__ATOMIC_RELEASE);
         bool idleMin=false;
 #ifdef ADRENO830_MACOS
@@ -532,7 +537,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         }
 #endif
         /* A submission that still saw the GPU busy woke nobody. */
-        if(idle_ && __atomic_load_n(&submits_,__ATOMIC_SEQ_CST)!=submits)next=now;
+        if((idle_ || waits_) && __atomic_load_n(&submits_,__ATOMIC_SEQ_CST)!=submits)next=now;
     } else {
         /* Asleep, or being recovered: no register, no vote. The next GMU start gets the floor or a boost still running (HFI M9;
          * A830PowerState raises it for the submission or the touch that wakes the GPU). */
@@ -540,6 +545,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         account(now);
         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
         governor_.pause();
+        __atomic_store_n(&waits_,false,__ATOMIC_RELEASE);
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
         __atomic_store_n(&policy_,asked(),__ATOMIC_RELEASE);
         const uint8_t level=wanted(now);
@@ -697,12 +703,16 @@ void A830Dcvs::window(uint64_t now)
     const uint64_t submitted=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
     if(!power_->inFlight() && now>submitted && now-submitted>=ms(config_.idleMs)) {
         governor_.pause();
+        __atomic_store_n(&waits_,false,__ATOMIC_RELEASE);
         updateWakeTargets();
         __atomic_store_n(&idle_,true,__ATOMIC_SEQ_CST);
         return;
     }
     takeFrames();
-    governor_.window(now,clock,lastBusyPermille_);
+    const uint32_t submits=__atomic_load_n(&submits_,__ATOMIC_ACQUIRE);
+    governor_.window(now,clock,lastBusyPermille_,submits!=windowSubmits_);
+    windowSubmits_=submits;
+    __atomic_store_n(&waits_,governor_.waits(),__ATOMIC_SEQ_CST);
 }
 
 uint8_t A830Dcvs::asked() const {return idle_?floor_:max8(levelAtLeast(governor_.khz()),floor_);}

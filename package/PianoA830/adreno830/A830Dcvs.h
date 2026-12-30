@@ -24,7 +24,8 @@
  * (noteFrame, from the display's piano-gpu-frame report; or a swap taken up, noteFenceDeadline, with A830DcvsOps::ran at the window),
  * so a report wakes nobody and changes no clock by itself.
  *   idle: 64 ms without a submission and nothing in flight -> the floor, and no window until the next submission, which wakes the
- *       thread; the work starts again at twice what the last asked for, at 700 MHz or more;
+ *       thread; the work starts again at what the last asked for, at 700 MHz or more, and has that for its first 128 ms, but for the time
+ *       after a window without a submission (A830Governor::ResumeWindows);
  *   touch boost: a new touch -> 525 MHz for 300 ms by default, 607 MHz for 120 ms on Piano, subject to all ceilings;
  *   requestBoost: a floor and a cap of the caller's for its hold;
  *   compute hold: a floor of a connection's for its lease (A830ComputeHold.h), which also keeps the GPU out of its idle states;
@@ -348,6 +349,7 @@ private:
     uint32_t lastBusyPermille_=0;
     uint8_t windowBus_=0;               /* the bus level that window ran at */
     bool idle_=false;
+    bool waits_=false;   /* A830Governor::waits: the next submission wakes the thread, as an idle GPU's does */
     uint32_t boostKhz_=0;uint64_t boostUntilNs_=0;   /* requestBoost: the floor and its end */
     uint32_t boostCapKhz_=0;uint64_t boostCapUntilNs_=0;   /* gpu/fullopp1: a boost's cap and its end */
 #ifdef ADRENO830_MACOS
@@ -360,7 +362,7 @@ private:
     uint64_t gpuLoad_=0;
 #endif
     /* hooks */
-    uint32_t submits_=0,seenSubmits_=0,underrunTotal_=0,seenUnderruns_=0;
+    uint32_t submits_=0,seenSubmits_=0,windowSubmits_=0,underrunTotal_=0,seenUnderruns_=0;
     uint64_t lastSubmitNs_=0;
     /* The display's reports: written by its thread, taken by the service thread once the fence is done. A window takes the two frames of a
      * 120 Hz panel, the rest is for swaps that wait behind long work; without a free slot the work's own ask stands. */

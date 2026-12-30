@@ -169,8 +169,11 @@ up: the highest ask of the last six windows, each the larger of
   more apart, the GPU less than half busy: a video) get a whole refresh and count as work at 45 %. After eight late frames that a higher
   clock did not bring in time, frames get a refresh more for a second.
 
-After 64 ms without work the clock goes to the floor and the timer stops; the next work starts at twice its last ask and at least
-700 MHz (734 MHz on piano's table) for one window. The floor under work is 222 MHz (`piano-gpu-dcvs-min`), 160 MHz while an idle desktop
+After 64 ms without work the clock goes to the floor and the timer stops; the next work starts at its last ask and at least
+700 MHz (734 MHz on piano's table), and has that for its first eight windows (128 ms). A window without a
+submission ends it, so a caret or a clock's hand pays for one window as before; within the 128 ms the next submission wakes the thread
+and has it back. Every ceiling bounds it. Until 2026-12-30 it was one window; a window's opening whose first frame or two were light then
+went on at 222 MHz and missed refreshes (`testWindowOpens`; not yet measured on the tablet). The floor under work is 222 MHz (`piano-gpu-dcvs-min`), 160 MHz while an idle desktop
 has nothing to show. A vote the GMU refuses is asked again by a later window, one it does not answer goes to the recovery. Every ceiling
 of the next sections bounds every ask.
 

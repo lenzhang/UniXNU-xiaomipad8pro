@@ -13,7 +13,11 @@
  * Neither depends on the clock it was measured at: raising the clock does not raise what is asked for.
  * Work with no display behind it has nothing to be in time for, and what waits for it is the CPU: at BusyTarget the GPU would be three
  * quarters of that wait, so it gets the clock that makes it less than half.
- * What was asked in the last Windows windows holds. Times are ns. */
+ * What was asked in the last Windows windows holds. Times are ns.
+ * After a pause nothing is known of the load, and the first window measures little of it: an animation begins with a light frame or two
+ * and waits between them, and a frame begun before the clock came up counts for no clock. So for ResumeWindows windows, long enough to
+ * fill the history with the load itself, work has ResumeKhz. A window without a submission ends it, so that a caret or a clock's hand
+ * pays for one, and the next submission brings it back (resume). */
 class A830Governor {
 public:
     enum : uint32_t {
@@ -25,14 +29,18 @@ public:
         LateFrames=8,                                  /* in a row, for all the clock did */
         SlowFrames=8,                                  /* two refreshes apart or more, less two for each that is not */
         ResumeKhz=700000,                              /* the desktop's full frame, 4 million cycles, inside a 120 Hz refresh */
+        ResumeWindows=8,                               /* 128 ms: Windows of them are the load's own when it ends */
     };
     static constexpr uint64_t GiveUpNs=1000000000;
     static constexpr uint64_t AloneNs=70000000;        /* no frame done for this long: longer than from one to the next at 15 a second */
 
-    /* A window closed. */
-    void window(uint64_t now,uint32_t khz,uint32_t busy_permille)
+    /* A window closed. worked: something was submitted in it. */
+    void window(uint64_t now,uint32_t khz,uint32_t busy_permille,bool worked=false)
     {
+        if(resuming_)onset_=ResumeWindows;
+        if(onset_)--onset_;
         resuming_=false;
+        held_=onset_ && worked;
         const uint32_t frame=__atomic_exchange_n(&frame_,0u,__ATOMIC_ACQ_REL);
         if(__atomic_load_n(&late_,__ATOMIC_ACQUIRE)>=LateFrames) {
             deaf_until_=now+GiveUpNs;
@@ -74,18 +82,25 @@ public:
     {
         if(resuming_)asks_[next_++%Windows]={0,0};
         resuming_=true;
+        onset_=0;
+        held_=false;
     }
+    /* The resume clock is given up for want of work, and the next submission has it again. */
+    bool waits() const {return onset_ && !held_;}
+    void resume() {held_=onset_!=0;}
     uint32_t khz() const
     {
         uint32_t most=0;
         for(const Ask &ask:asks_)most=ask.work>most?ask.work:most,most=ask.frame>most?ask.frame:most;
-        return !resuming_?most:most>ResumeKhz?most:ResumeKhz;
+        return !resuming_ && !held_?most:most>ResumeKhz?most:ResumeKhz;
     }
 
 private:
     struct Ask {uint32_t work,frame;} asks_[Windows]={};
     uint32_t next_=0;
-    bool resuming_=false;
+    bool resuming_=false;                              /* since the pause no window closed */
+    bool held_=false;                                  /* the last window had work, or this one has: ResumeKhz holds */
+    uint32_t onset_=0;                                 /* windows it can still hold for */
     uint32_t frame_=0;                                 /* the most a frame asked for since the last window */
     uint32_t late_=0;                                  /* frames in a row that a higher clock was to bring in time and that were late */
     uint64_t last_=0;                                  /* when the last frame began */

@@ -208,6 +208,79 @@ static void testFirstDrag()
     }
 }
 
+/* A window opens or closes: from a pause a light frame or two, then the window, its shadow and the keyboard's blur, each frame at a time and
+ * for as long as they come. They have the resume clock until the history knows them. */
+static void testWindowOpens()
+{
+    struct Onset {double light;unsigned lights,quiet;double kcycles;};   // refreshes
+    for(const Onset &o:{Onset{2450,1,0,2450},          // 3.5 ms at 700 MHz each: 11 ms at 222 MHz
+                        Onset{700,2,0,3200},           // the first two are light
+                        Onset{500,1,1,2450},           // the second comes two refreshes after the first
+                        Onset{500,1,1,3700},
+                        Onset{500,1,4,3200}}) {        // and after 33 ms: the clock was down between
+        GovernedDesk g(A830PowerConfig{},[] {A830DcvsConfig c;c.minMhz=222;return c;}());
+        g.desk.run(nullptr,1500);
+        CHECK(g.dcvs.isIdle() && g.khz()==222000);
+        // One in flight: a frame that misses its refresh is one the panel does not get.
+        const Desk::Load first={.kcycles=o.light,.ahead=1},animation={.kcycles=o.kcycles,.ahead=1};
+        const double frame=g.desk.period/1e6;
+        g.desk.count();
+        g.desk.run(&first,o.lights*frame);
+        g.desk.run(nullptr,o.quiet*frame);
+        uint32_t lowest=~0u;
+        const unsigned before=g.desk.frames;
+        for(unsigned i=0;i<24;++i) {g.desk.run(&animation,frame);if(i<10 && g.khz()<lowest)lowest=g.khz();}
+        CHECK(lowest>=A830Governor::ResumeKhz);
+        CHECK(g.desk.late==0 && g.desk.frames-before>=23);
+        // The clock is the load's own again, not the resume's, 128 ms after the pause.
+        CHECK(g.khz()<A830Governor::ResumeKhz);
+        // And with the last frame it goes: idle as soon as ever.
+        g.desk.run(nullptr,100);
+        CHECK(g.dcvs.isIdle() && g.khz()==222000);
+    }
+    // What draws once and is done has it for one window, as an idle desktop's caret always had.
+    {
+        GovernedDesk g;
+        g.desk.run(nullptr,1500);
+        const Desk::Load caret={.kcycles=300,.everyRefresh=60};
+        g.desk.run(&caret,4000);
+        g.desk.count();
+        g.desk.run(&caret,4000);
+        CHECK(g.desk.mhz()<185 && g.desk.voted()<=16);
+    }
+    // A ceiling holds against it, also one that comes in the middle.
+    for(const bool late:{false,true}) {
+        GovernedDesk g;
+        g.desk.run(nullptr,1500);
+        const Desk::Load animation={.kcycles=2450,.ahead=1};
+        if(!late)adreno830_dcvs_set_ceiling(342000);
+        g.desk.run(&animation,40);
+        if(late) {CHECK(g.khz()>=A830Governor::ResumeKhz);adreno830_dcvs_set_ceiling(342000);g.dcvs.serviceTick(gEnv.now);}
+        CHECK(g.khz()==342000);
+        g.desk.run(&animation,40);
+        CHECK(g.khz()==342000);
+        adreno830_dcvs_set_ceiling(0);
+    }
+    // The rule alone: eight windows, less those after one without work, up to the next submission.
+    const auto held=[](std::initializer_list<int> worked) {
+        A830Governor governor;
+        uint64_t now=1000000000;
+        governor.pause();
+        unsigned n=0;
+        for(const int w:worked) {
+            if(w && governor.waits())governor.resume();
+            if(governor.khz()==A830Governor::ResumeKhz)++n;
+            governor.window(now+=16*Ms,160000,100,w!=0);
+        }
+        CHECK(!governor.waits() || worked.size()<A830Governor::ResumeWindows);
+        return n;
+    };
+    CHECK(held({1,1,1,1,1,1,1,1,1,1,1,1})==8);
+    CHECK(held({1,0,0,0,0,0,0,0,0,0})==2 && held({0,0,0,0,0,0,0,0,1,1})==1);
+    CHECK(held({0,1,0,1,0,1,0,1,0,1})==8);
+    CHECK(held({1,1,0,0,1,1,1,1,1,1})==7);
+}
+
 /* Films and videos on the 120 Hz panel: every frame at its time, and no clock for hurrying it. */
 static void testVideo()
 {
@@ -494,6 +567,7 @@ int main()
     testDisplayedFrames();
     testWaitedWork();
     testFirstDrag();
+    testWindowOpens();
     testVideo();
     testRefreshChange();
     testCompute();
@@ -507,7 +581,7 @@ int main()
     testReports();
     testTwoClocks();
     std::printf("PASS: the GPU's clock for a desk on Piano's bin 2, from the display's reports and the fence accountant's record: 12 loads at "
-                "the frames they can show and the clock they need, six against the lowest clock that shows them, a drag's first frame, "
+                "the frames they can show and the clock they need, six against the lowest clock that shows them, a drag's first frame, a window's opening, "
                 "24, 30 and 60 frames a second, 120 to 60 Hz and back, compute alone and beside the desk, frames only a cool GPU makes, idle, "
                 "resume and their race, the table to 1100 MHz, Low Power, refused and unanswered votes, touch, reports that say nothing, "
                 "come late, early, twice or out of order (%u checks)\n",gChecks);

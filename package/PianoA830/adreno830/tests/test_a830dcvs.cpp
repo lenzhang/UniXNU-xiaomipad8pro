@@ -214,9 +214,10 @@ static void testSlumberEventWait()
 /* Settle the thermal cap, then finish with light work at the floor. */
 static void settle()
 {
-    steps(100,0,false);
+    constexpr unsigned light=A830Governor::ResumeWindows+A830Governor::Windows+1;   /* the resume, then what it asked for */
+    steps(108-light,0,false);   /* 108 in all: where in the status second the tests begin */
     CHECK(gDcvs.level()==1 && gDcvs.ceiling()==9);
-    steps(8,100);
+    steps(light,100);
     CHECK(gDcvs.level()==1);
 }
 
@@ -439,7 +440,7 @@ static void testBoosts()
 {
     boot();
     settle();
-    /* The first submission after idle wakes the thread; it starts at 700 MHz or more for the one window that measures it. */
+    /* The first submission after idle wakes the thread; it starts at 700 MHz or more and stays for ResumeWindows windows with work. */
     steps(6,0,false);
     CHECK(gDcvs.level()==1 && gDcvs.isIdle());
     const uint32_t resumes=gDcvs.stats().resumes;
@@ -452,6 +453,8 @@ static void testBoosts()
     CHECK(gDcvs.level()==9 && gDcvs.policyLevel()==9 && gDcvs.stats().resumes==resumes+1 && gDcvs.stats().lastResumeLevel==9);
     gDcvs.noteSubmit();
     CHECK(gEnv.wakes==wakes+1);   /* and no later one does */
+    steps(A830Governor::ResumeWindows-1,10);
+    CHECK(gDcvs.level()==9);
     step(10);
     CHECK(gDcvs.level()==1);
     /* Without the adreno830_dcvs_submit() hook a new ring seqno counts as the submission. */
@@ -461,7 +464,7 @@ static void testBoosts()
     gEnv.now+=1000000;
     gDcvs.serviceTick(gEnv.now);
     CHECK(gDcvs.level()==9 && gDcvs.stats().resumes==resumes+2);
-    steps(4,10);
+    steps(A830Governor::ResumeWindows,10);
     CHECK(gDcvs.level()==1);
     /* Consecutive sub-window pauses decay stale asks so short browser wakes do not stay pinned at top clock. */
     A830Governor decay;
@@ -1000,8 +1003,9 @@ static void testServiceAndStatus()
     steps(700,0,false);
     unsigned sum=0;
     for(uint16_t permille:gStatus.residency)sum+=permille;
-    /* Idle and the isolated light work spend the window at the floor, but for the 16 ms the light work resumed at. */
-    CHECK(sum>=990 && sum<=1000 && gStatus.residency[0]>=980 && gStatus.residency[8]<=2);
+    /* Idle and the isolated light work spend the window at the floor, but for the 128 ms of 10 s the light work resumed at and the
+     * six windows that remember it. */
+    CHECK(sum>=990 && sum<=1000 && gStatus.residency[0]>=970 && gStatus.residency[8]<=13);
     /* Watchdog cadence: work in flight without progress -> a recovery 500 ms after the look that saw it first, by the service thread. */
     gOps.lastSubmitted=12;gOps.retired=11;
     const uint64_t stuck=gEnv.now;
@@ -1359,8 +1363,8 @@ static void testCounters()
     CHECK(gDcvs.level()==3);
     steps(30,100);                            /* a light 60 fps stream: 34 MHz of work */
     CHECK(gDcvs.level()==1 && adreno830_dcvs_busy(b)==0);
-    CHECK(b[3]-a[3]==1 && b[2]-a[2]==31 && b[4]-a[4]==29);   /* all but the burst's first and the resume's window at 160 */
-    CHECK(b[0]>a[0] && b[1]-a[1]>(b[0]-a[0])*9/10);
+    CHECK(b[3]-a[3]==1 && b[2]-a[2]==31 && b[4]-a[4]==30-A830Governor::ResumeWindows);   /* all but the burst's first and the resume's windows at 160 */
+    CHECK(b[0]>a[0] && b[1]-a[1]>(b[0]-a[0])*7/10);
     CHECK(adreno830_dcvs_frames(k)==0);
     const A830DcvsStats &st=gDcvs.stats();
     CHECK(k[0]==0 && k[1]==0 && k[2]==st.windows && k[2]>0 && k[3]==st.votes && k[4]==0 && k[5]==1 && k[6]==0);
