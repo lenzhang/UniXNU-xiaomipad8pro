@@ -82,6 +82,8 @@ def bundle(log, meta, known=()):
     """(meta, .tar.gz), both redacted. A log too large loses its beginning."""
     # Value by value: in the JSON as a whole, a rule could take a closing quote with it.
     meta = {key: sanitize(value, known) if isinstance(value, str) else [sanitize(item, known) for item in value] for key, value in meta.items()}
+    if 'crash_headlines' in meta:
+        meta['crash_headlines'] = [' '.join(line.split())[:200] for line in meta['crash_headlines']]
     log, room = sanitize(log, known).encode()[-MAX_LOG:], MAX_LOG
     while True:
         out = io.BytesIO()
@@ -100,7 +102,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def send(url, meta, archive, timeout=TIMEOUT):
+def send(url, meta, archive, timeout=TIMEOUT, *, proxies=None):
     """True once the inbox has it. Uses the session's HTTP proxy, as the downloads do."""
     boundary = 'piano-' + uuid.uuid4().hex
     body = b''.join((
@@ -109,6 +111,12 @@ def send(url, meta, archive, timeout=TIMEOUT):
         archive, f'\r\n--{boundary}--\r\n'.encode()))
     request = urllib.request.Request(url + '/v1/feedback', data=body, headers={
         'Content-Type': f'multipart/form-data; boundary={boundary}', 'User-Agent': 'piano-installer'})
-    with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as response:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect)
+    try:
+        response = opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        error.close()
+        return False
+    with response:
         # A hotel's login page also answers 200.
         return json.loads(response.read(4096)).get('ok') is True

@@ -142,12 +142,44 @@ class FeedbackTest(unittest.TestCase):
             server.handle(dict(action='feedback'))
             self.assertFalse(hasattr(server, 'sender'))
 
-    def test_an_answer_after_the_user_went_on_changes_nothing(self):
-        server, sent = self.server(self.inbox().url)
-        problem = server.problem
-        server.send(dict(screen='wifi', networks=[], connecting=None, error=None, download_mib=1))
-        server.send_feedback(problem)
-        self.assertEqual(json.loads(sent[-1])['screen'], 'wifi')
+    def test_a_slow_send_keeps_the_clicked_log_and_does_not_block_or_replace_the_next_screen(self):
+        inbox = self.inbox()
+        server, sent = self.server(inbox.url)
+        server.probe.args.serial = 'fakeEspSerial'
+        server.report('bare fakeEspSerial')
+        started, resume = threading.Event(), threading.Event()
+        send = server.send_feedback
+
+        def slow(*args):
+            started.set()
+            resume.wait(10)
+            send(*args)
+
+        server.send_feedback = slow
+        server.handle(dict(action='feedback'))
+        self.assertTrue(started.wait(2))
+        try:
+            server.handle(dict(action='feedback'))  # still sending
+            server.handle(dict(action='back'))
+            server.account.clear()
+            server.report('after the click')
+            self.assertTrue(server.sender.is_alive())
+            self.assertEqual(json.loads(sent[-1])['screen'], 'welcome')
+        finally:
+            resume.set()
+            server.sender.join(10)
+        self.assertEqual(json.loads(sent[-1])['screen'], 'welcome')
+        self.assertEqual(len(inbox.requests), 1)
+        _, headers, data = inbox.requests[0]
+        with tarfile.open(fileobj=io.BytesIO(parts(headers, data)['bundle'])) as tar:
+            log = tar.extractfile('install.log').read()
+        for value in (b'zhangsan', b'after the click', b'fakeEspSerial'):
+            self.assertNotIn(value, log)
+
+    def test_unreachable_is_retryable(self):
+        server, sent = self.server('http://127.0.0.1:1')
+        self.press(server)
+        self.assertEqual(json.loads(sent[-1])['feedback'], 'failed')
 
     def test_a_secret_at_the_end_of_a_value_and_a_log_too_large(self):
         meta, _ = feedback.bundle('', dict(crash_headlines=['wpa psk=hunter22']))

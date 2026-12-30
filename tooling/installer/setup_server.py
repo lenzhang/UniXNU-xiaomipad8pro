@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.request
 
 from board import REPO
 import account_recipe
@@ -521,7 +522,8 @@ class Server(tablet.Events, Network):
         except Exception as cleanup:
             self.report(f'Could not restore read-only access: {cleanup}')
             error = cleanup
-        detail = ' '.join(str(error).split())[:300] or type(error).__name__
+        self.problem_detail = str(error) or type(error).__name__
+        detail = ' '.join(self.problem_detail.split())[:300] or type(error).__name__
         tail = redact_log_tail(self.log.text())
         self.send(dict(screen='error', step=step, detail=detail, log=tablet.LOG if self.esp_ready else None,
                        can_reboot_android=bool(self.can_reboot_android()), log_tail=tail or None,
@@ -536,25 +538,33 @@ class Server(tablet.Events, Network):
             self.report(f'Feedback: {error}')
             return False
 
-    def known_values(self):
-        """What this session knows of the tablet and its user, for the redaction. It is not sent."""
+    def start_feedback(self):
+        # Freeze the inputs under turn. Back, retry and a different network can all follow immediately.
+        problem = dict(self.problem, feedback='sending')
         wifi, account = self.last_wifi or {}, self.account or {}
         known = [(account.get('user'), '<user>'), (account.get('password'), '<REDACTED>'), (wifi.get('psk'), '<REDACTED>'),
                  (wifi.get('ssid'), '<SSID>'), (wifi.get('proxy'), '<IP>'),
                  *((network.get('ssid'), '<SSID>') for screen in self.history for network in screen.get('networks') or [])]
-        text = self.log.text()   # it may name the serial number once with its key and once bare
-        with contextlib.suppress(AttributeError, OSError, TypeError):
-            text += self.probe.path('/proc/cmdline').read_text()
-        return known + [(serial, '<SERIAL>') for serial in set(re.findall(r'serialno=([^\s"\']+)', text))]
+        serial = getattr(getattr(self.probe, 'args', None), 'serial', None)  # may have come from the ESP
+        if isinstance(serial, str):
+            known.append((serial, '<SERIAL>'))
+        device = next((m['device'] for m in self.history if m['screen'] == 'welcome'), {})
+        meta = dict(source='installer', category='install', failed_step=problem['step'], crash_headlines=[self.problem_detail], note='',
+                    piano_version=self.release.get('version') or '', macos_build=self.release.get('macos') or '',
+                    ram_tier=f"{device['ram_gb']}GB" if device else '', storage_tier=f"{device['disk_gb']}GB" if device else '')
+        args = (problem, self.log.text(), meta, known, self.probe, urllib.request.getproxies())
+        self.send(problem)
+        self.sender = threading.Thread(target=self.send_feedback, args=args, daemon=True)
+        self.sender.start()
 
-    def send_feedback(self, problem):
+    def send_feedback(self, problem, log, meta, known, probe, proxies):
         sent = False
         try:
-            device = next((m['device'] for m in self.history if m['screen'] == 'welcome'), {})
-            meta = dict(source='installer', category='install', failed_step=problem['step'], crash_headlines=[problem['detail'][:200]], note='',
-                        piano_version=self.release.get('version') or '', macos_build=self.release.get('macos') or '',
-                        ram_tier=f"{device['ram_gb']}GB" if device else '', storage_tier=f"{device['disk_gb']}GB" if device else '')
-            sent = feedback.send(feedback.endpoint(), *feedback.bundle(self.log.text(), meta, self.known_values()))
+            text = log   # a serial number may occur once with its key and once bare
+            with contextlib.suppress(AttributeError, OSError, TypeError):
+                text += '\n' + probe.path('/proc/cmdline').read_text()
+            known.extend((serial, '<SERIAL>') for serial in set(re.findall(r'serialno=([^\s"\']+)', text)))
+            sent = feedback.send(feedback.endpoint(), *feedback.bundle(log, meta, known), proxies=proxies)
         except Exception as error:
             self.report(f'Feedback was not sent: {error}')
         with self.turn:
@@ -660,9 +670,7 @@ class Server(tablet.Events, Network):
             self.worker.start()
         elif kind == 'feedback':
             if self.problem and self.problem.get('feedback') in ('ready', 'failed'):
-                self.send(dict(self.problem, feedback='sending'))
-                self.sender = threading.Thread(target=self.send_feedback, args=(self.problem,), daemon=True)
-                self.sender.start()
+                self.start_feedback()
         elif kind in ('back', 'retry'):
             self.back()
         elif kind == 'reboot_android' and not self.stopping:

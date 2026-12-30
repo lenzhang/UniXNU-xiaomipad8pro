@@ -61,9 +61,10 @@ def unit_address():
 
 
 class Supplicant:
-    def __init__(self, ifname):
+    def __init__(self, ifname, *, start=True):
         self.ifname = ifname
-        if not (CTRL / ifname).exists():
+        # Merely displaying an error page must never bring up the radio or start a scan.
+        if start and not (CTRL / ifname).exists():
             CONF.parent.mkdir(parents=True, exist_ok=True)
             CONF.write_text(f'ctrl_interface={CTRL}\nupdate_config=0\n')
             if address := unit_address():
@@ -79,7 +80,7 @@ class Supplicant:
         # wpa_supplicant replies to the sender's address: an abstract one needs no file and leaves none behind.
         self.sock.bind(f'\0piano-net-{os.getpid()}')
         self.sock.connect(str(CTRL / ifname))
-        self.sock.settimeout(10)
+        self.sock.settimeout(10 if start else 1)
         self.events = deque()
 
     def request(self, command):
@@ -218,7 +219,11 @@ def main():
             sys.exit(1)
         print(address.replace(':', '').lower())
         return
-    wpa = Supplicant(interface())
+    ifname = interface()
+    if args.command == 'status' and not (CTRL / ifname).exists():
+        print(json.dumps(dict(state='DISCONNECTED', ssid='', ip=None)))
+        return
+    wpa = Supplicant(ifname, start=args.command != 'status')
     if args.command == 'scan':
         scan(wpa)
     elif args.command == 'connect':

@@ -270,7 +270,8 @@ class Network:
             if proxy:
                 socket.create_connection((proxy[1].strip('[]'), int(proxy[2])), timeout=PROXY_TIMEOUT).close()
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
-            self.report(f'Auto-reconnect Wi-Fi failed: {error}')
+            # TimeoutExpired includes the connect command with the saved SSID and password.
+            self.report(f'Auto-reconnect Wi-Fi failed: {type(error).__name__}')
             return False
         self.last_wifi = dict(ssid=ssid, psk=psk, proxy=typed)
         return True

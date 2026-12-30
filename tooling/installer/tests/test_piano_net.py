@@ -46,6 +46,14 @@ class ControlSocket(unittest.TestCase):
             self.assertEqual(wpa.event(), 'CTRL-EVENT-SCAN-RESULTS')
             self.assertIsNone(wpa.event())
 
+    def test_status_leaves_an_idle_radio_alone(self):
+        net = load()
+        with mock.patch.object(net, 'interface', return_value='wlan0'), mock.patch.object(Path, 'exists', return_value=False), \
+                mock.patch.object(net, 'Supplicant', side_effect=AssertionError), mock.patch.object(sys, 'argv', ['piano-net', 'status']), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            net.main()
+            self.assertIn('DISCONNECTED', output.getvalue())
+
     def test_hyphen_prefixed_wifi_credentials_are_positional(self):
         net = load()
         with mock.patch.object(net, 'interface', return_value='wlan0'), mock.patch.object(net, 'Supplicant') as wpa, \
