@@ -282,6 +282,15 @@ class Limits(unittest.TestCase):
         self.assertEqual(notes['U6'], 'no time left')
         self.assertEqual({r['status'] for r in runner.grade(steps, notes)}, {'VOID'})
 
+    def test_missing_fixture_does_not_abort_the_other_rows(self):
+        with patch.object(runner, 'SshPad') as transport:
+            pad = transport.return_value
+            pad.step.return_value = (0, '@@console\n501\n@@rc console 0\n')
+            pad.put_clips.side_effect = FileNotFoundError('private fixture path')
+            steps, notes, _ = runner.collect(pad)
+        self.assertIn('U6', steps)
+        self.assertEqual(notes, {'P4': 'the clips did not reach the tablet'})
+
     def test_a_section_without_its_status_is_no_evidence(self):
         sections = runner.parse_sections('noise\n@@one\nyes\n\n@@rc one 0\n@@two\nhalf an ans')
         self.assertEqual((dict(sections), sections['one'].rc), ({'one': 'yes'}, 0))
@@ -418,6 +427,16 @@ class Transport(unittest.TestCase):
         self.assertEqual((code, runner.parse_sections(text)), (0, {'one': "it's", 'two': ''}))
         self.assertEqual((self.top / 'word').read_text(), 'not-a-password\n')
         self.assertNotIn('not-a-password', (self.top / 'args').read_text() + text)
+
+    def test_interrupt_stops_the_helper_before_releasing_the_lock(self):
+        with patch.object(runner.subprocess, 'Popen') as popen, patch.object(self.pad, '_kill') as stop:
+            child = popen.return_value
+            child.communicate.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                self.pad.step('base', 10)
+            stop.assert_called_once_with(child)
+            child.wait.assert_called_once()
+            self.assertFalse(self.pad.children)
 
     def test_a_dead_connection_is_given_up(self):
         (self.top / 'pssh').write_text('#!/bin/bash\nsleep 30 & sleep 30\n')

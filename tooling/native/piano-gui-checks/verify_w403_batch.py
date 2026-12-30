@@ -419,6 +419,11 @@ class SshPad:
             self._kill(child)
             out, _ = child.communicate()
             return None, out.decode('utf-8', 'replace')
+        except BaseException:
+            # On Ctrl-C during a snapshot, close() would otherwise miss this child.
+            self._kill(child)
+            child.wait()
+            raise
         finally:
             with self.guard:
                 self.children.discard(child)
@@ -892,16 +897,25 @@ def collect(pad, budget=BUDGET_S, clock=time.monotonic):
             notes[name] = 'no time left'
             return
         began = clock()
-        code, text = pad.step(name, min(LIMITS[name], left))
+        try:
+            code, text = pad.step(name, min(LIMITS[name], left))
+        except OSError:
+            notes[name] = 'could not run the transport helper'
+            return
         steps[name], seconds[name] = parse_sections(text), round(clock() - began, 1)
         if code != 0:
             notes[name] = 'cut off by its time limit' if code in (None, 124) else f'the tablet answered {code}'
 
     def lane(names):
         for name in names:
-            if name == 'P4' and not pad.put_clips(min(20, max(1, last - clock()))):
-                notes[name] = 'the clips did not reach the tablet'
-                continue
+            if name == 'P4':
+                try:
+                    uploaded = pad.put_clips(min(20, max(1, last - clock())))
+                except OSError:
+                    uploaded = False
+                if not uploaded:
+                    notes[name] = 'the clips did not reach the tablet'
+                    continue
             run(name, last)
 
     last = start + budget - END_RESERVE_S
