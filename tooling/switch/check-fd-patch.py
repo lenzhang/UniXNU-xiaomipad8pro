@@ -90,26 +90,35 @@ def guard_uses_debug_only(patch):
 
 # These two sites set the restart reason to bootloader themselves: fastboot is where they mean to go.
 FASTBOOT_SITES = {'PF_GUARD_FASTBOOT', 'PF_TOOLS_FASTBOOT'}
-RESTART = re.compile(r'(?:PianoFwHaltSite \((PF_\w+)\);|PianoGhWdt(Disarm) ?\(\);|(ResetSystem) ?\(Efi|PianoGhWdt(Arm) ?\(\);)')
+LEAVES = re.compile(r'PianoFwHaltSite \((PF_\w+)\);|PianoGhWdt(Disarm|Arm) ?\(\);|'
+                    r'\bgRT->(ResetSystem) ?\(|\bgBS->(StartImage) ?\(|\b(EfiBootManagerBoot) ?\(')
+
+
+def leaves_with_guard(text):
+    """The restarts, power-offs and started programs of a source text that keep the pre-XNU guard armed. Its restart reason
+    is bootloader, so ABL stops in fastboot (W-431, 2026-12-31: choosing HyperOS in the start menu did)."""
+    text = re.sub(r'//[^\n]*|/\*.*?\*/', lambda m: '\n' * m[0].count('\n'), text, flags=re.S)
+    words = [(m.start(), next(g for g in m.groups() if g)) for m in LEAVES.finditer(text)]
+    bad = []
+    for i, (at, word) in enumerate(words):
+        if word in ('ResetSystem', 'StartImage', 'EfiBootManagerBoot'):
+            before, after = words[i - 1][1] if i else '', words[i + 1][1] if i + 1 < len(words) else ''
+            if before not in FASTBOOT_SITES and (before, after) != ('Disarm', 'Arm'):
+                bad.append('%s at line %d' % (word, text.count('\n', 0, at) + 1))
+    return bad
 
 
 def restarts_into_fastboot(patches, sources, sites):
-    """The restarts and power-offs of the menus that keep the guard's restart reason (bootloader), so that ABL stops in
-    fastboot (W-431, 2026-12-31: choosing HyperOS did). `patches` and `sources` are texts, `sites` halt_site.h."""
+    """The same from the patches alone: every site of halt_site.h (`sites`) that is not meant for fastboot, and `sources`."""
     known = set(re.findall(r'\bPF_\w+', sites.split('enum piano_fw_site {', 1)[1].split('}', 1)[0]))
-    ordinary = known - FASTBOOT_SITES - {'PF_SELECTOR'}   # the selector runs before the guard is armed
-    good, bad = set(), []
+    good = set()
     for text in patches:
         after = '\n'.join(line[1:] for line in text.splitlines() if line[:1] in ' +' and line[:3] != '+++')
-        for m in re.finditer(r'PianoFwHaltSite \((PF_\w+)\);(.*?)PianoFwHaltSite \(0\);', after, re.S):
-            if [n for g in RESTART.findall(m[2]) for n in g if n] == ['Disarm', 'ResetSystem', 'Arm']:
+        for m in re.finditer(r'PianoFwHaltSite \((PF_\w+)\);.*?PianoFwHaltSite \(0\);', after, re.S):
+            if 'ResetSystem' in m[0] and not leaves_with_guard(m[0]):
                 good.add(m[1])
-    bad += sorted(ordinary - good)
-    for name, text in sources.items():
-        words = [n for g in RESTART.findall(text) for n in g if n]
-        bad += [name for i, word in enumerate(words)
-                if word == 'ResetSystem' and words[max(i - 1, 0):i + 2] != ['Disarm', 'ResetSystem', 'Arm']]
-    return bad
+    bad = sorted(known - FASTBOOT_SITES - {'PF_SELECTOR'} - good)   # the selector runs before the guard is armed
+    return bad + ['%s: %s' % (name, what) for name, text in sources.items() for what in leaves_with_guard(text)]
 
 
 def carveout_guard(patches_dir):
@@ -153,6 +162,8 @@ def main():
     picker.add_argument('--private-picker', '--require-private-sprites', action='store_true',
                         help='verify all five local v4 sprites in the FD')
     parser.add_argument('--icon-dir', type=Path, help='private v4 icon masters')
+    parser.add_argument('--sources', type=Path, action='append', default=[],
+                        help='a patched firmware source folder: no restart or started program keeps the guard')
     args = parser.parse_args()
     if args.require_efi_map and args.fd is None:
         parser.error('--require-efi-map requires --fd')
@@ -296,6 +307,12 @@ def main():
     offenders = carveout_guard(R / 'firmware/patches')
     checks.append((not offenders, 'no patch turns the PIL_Reserved remote-processor carve-out into SYS_MEM or cacheable'
                    + (' (%s)' % '; '.join(offenders) if offenders else '')))
+    for folder in args.sources:
+        # Inject.c starts drivers, which come straight back: that is still the window the guard covers.
+        files = [f for f in sorted(folder.rglob('*')) if f.suffix in ('.c', '.inc') and f.name != 'Inject.c']
+        left = ['%s: %s' % (f.name, what) for f in files for what in leaves_with_guard(f.read_text(errors='replace'))]
+        checks.append((files and not left, 'no restart or started program in the built %s keeps the guard: %s'
+                       % (folder.name, ', '.join(left) or 'none left')))
     if args.fd:
         try:
             volume = piano_firmware_volume(args.fd.read_bytes())

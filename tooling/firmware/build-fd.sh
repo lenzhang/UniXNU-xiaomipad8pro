@@ -108,7 +108,8 @@ if [ "${PIANO_EFI_MAP_AUDIT_FD:-0}" = 1 ]; then
   LC_ALL=C grep -aFq 'piano-efi-map-audit' "$B/AARCH64/DarwinBoot.efi" ||
     { echo "DarwinBoot.efi lacks the EFI map recorder" >&2; exit 1; }
 fi
-python3 tooling/switch/check-fd-patch.py --fd "$B/FV/SILICIUM_UEFI.fd" "${picker_check[@]}"
+python3 tooling/switch/check-fd-patch.py --fd "$B/FV/SILICIUM_UEFI.fd" "${picker_check[@]}" \
+  --sources "$lib" --sources "$M/Platforms/Xiaomi/pianoPkg/Library/DeviceBootManagerLib"
 if [ -f "$FD_FILE" ] && ! cmp -s "$FD_FILE" "$B/FV/SILICIUM_UEFI.fd"; then
   cp "$FD_FILE" "$FD_FILE.prev"
   for s in ram-payload-first ram-window memory-plan; do

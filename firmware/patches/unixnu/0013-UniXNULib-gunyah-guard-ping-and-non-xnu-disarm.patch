@@ -169,3 +169,17 @@ index 57fb8bb..9ab47ed 100644
        PianoFwHaltSite (0); // firmware refused the request
        return EFI_ABORTED;
    }
+diff --git a/package/UniXNUPkg/Library/UniXNULib/PianoTools.c b/package/UniXNUPkg/Library/UniXNULib/PianoTools.c
+index 653a3d5..bb1aeb9 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/PianoTools.c
++++ b/package/UniXNUPkg/Library/UniXNULib/PianoTools.c
+@@ -1457,7 +1457,9 @@ ToolShellRun (
+         gST->ConOut->ClearScreen (gST->ConOut);
+         gST->ConOut->EnableCursor (gST->ConOut, TRUE);
+       }
++      PianoGhWdtDisarm (); // the shell has no guard pings, and its reset is an ordinary one
+       St = gBS->StartImage (ShellImage, NULL, NULL);
++      PianoGhWdtArm ();
+       gBS->SetWatchdogTimer (0, 0, 0, NULL);
+       if (gST->ConOut != NULL) {
+         gST->ConOut->EnableCursor (gST->ConOut, FALSE);
