@@ -928,6 +928,13 @@ class Transactions(Case):
         self.assertIn('fastboot --set-active=a && fastboot reboot', str(ctx_snap_b.exception))
         self.assertIn('自动取消未启动的 B 槽快照', str(ctx_snap_b.exception))
         self.assertEqual((t_snap_b.changes, t_snap_b.log), (0, []))
+        # Without a whole slot A nobody is sent there.
+        for whole in ('a:0,b:1', 'a:-,b:-'):
+            t_snap_b.slots = tablet_files.slots_line(
+                t_snap_b.triplet['vendor_boot_a'], active='b', android='updating', vab='snapshotted:src_a', whole=whole)
+            with self.assertRaisesRegex(ValueError, 'do not switch slots yet') as ctx_not_whole:
+                self.app(t_snap_b, 'install', 'android-macos').run()
+            self.assertNotIn('--set-active', str(ctx_not_whole.exception))
 
 
 if __name__ == '__main__':

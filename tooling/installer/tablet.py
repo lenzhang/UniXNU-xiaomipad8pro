@@ -133,17 +133,17 @@ ACTIVE_B_UPDATING = (
 )
 ACTIVE_B_UNKNOWN = (
     '当前活动槽位为 B，无法确认澎湃 OS 在哪个槽位（未写入任何数据）：保留双系统请{zh}，'
-    '若能进入，在「系统更新」本地刷入完整包移至 A 槽后再试；仅装纯 macOS 请运行 fastboot --set-active=a 后重试。 / '
-    'Only active slot A is supported (which slot holds HyperOS could not be confirmed; nothing written): '
-    '{en}; if it starts, install the full ROM locally in Updater to move to slot A, '
-    'or run fastboot --set-active=a for macOS-only.'
+    '若能进入，在「系统更新」本地刷入完整包移至 A 槽后再试；仅装 macOS（澎湃 OS 将无法启动）才运行 fastboot --set-active=a。 / '
+    'Only active slot A is supported (HyperOS slot unknown; nothing written): '
+    '{en}; if it starts, install the full ROM in Updater to move to slot A, '
+    'or, for macOS alone (HyperOS will not start again), run fastboot --set-active=a.'
 )
 ACTIVE_B = (
     '当前活动槽位为 B，澎湃 OS 位于 B 槽（未写入任何数据）：保留双系统请{zh}，进入系统，'
-    '在「系统更新」本地刷入完整包移至 A 槽后再试；仅装纯 macOS 请运行 fastboot --set-active=a 后重试。 / '
+    '在「系统更新」本地刷入完整包移至 A 槽后再试；仅装 macOS（澎湃 OS 将无法启动）才运行 fastboot --set-active=a。 / '
     'Only active slot A is supported (HyperOS is in slot B; nothing written): '
     '{en}, then install the full ROM locally in Updater to move to slot A, '
-    'or run fastboot --set-active=a for macOS-only.'
+    'or, for macOS alone (HyperOS will not start again), run fastboot --set-active=a.'
 )
 # How to start the Android of the active slot from the error screen, by what is there; {slot} is that slot.
 WAYS_BACK = {
@@ -1145,7 +1145,7 @@ class TabletInstaller(Environment):
         return dict(active=self.active_slot, android=self.android, vab=self.vab, whole=self.slot_whole)
 
     def _active_slot_b_message(self):
-        if self.vab.startswith('snapshotted:src_a'):
+        if self.vab.startswith('snapshotted:src_a') and self.slot_whole.startswith('a:1'):   # else slot A may not start any more
             return ACTIVE_B_SNAPSHOTTED_FROM_A
         if self.android == 'updating' or self.vab.startswith('merging'):
             return self._with_way_back(ACTIVE_B_UPDATING)

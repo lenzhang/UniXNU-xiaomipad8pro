@@ -125,8 +125,9 @@ class Partitions(unittest.TestCase):
     def test_a_table_that_names_no_slot_or_both_is_refused(self):
         for slots in ({12: '0' * 16, 48: '0' * 16}, {12: SLOTS[12], 48: SLOTS[12]}):
             self.shell.slots = slots
-            with self.assertRaisesRegex(ValueError, 'Active boot slots'):
+            with self.assertRaisesRegex(ValueError, 'Active boot slots.*start HyperOS normally once') as stopped:
                 self.fastboot.active_slot()
+            self.assertNotIn('--set-active', str(stopped.exception))   # Android may be whole in the other slot only
         # The bootloader told the kernel which slot it started: no reason to stop.
         cmdline = self.root / 'run/piano/abl-cmdline'
         cmdline.parent.mkdir(parents=True, exist_ok=True)

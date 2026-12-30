@@ -185,9 +185,9 @@ class LocalFastboot:
         note('active-slot', table='+'.join(active) or 'none', bootloader=started)
         if started in ('_a', '_b'):
             return started[1]
-        raise Refusal(f'Active boot slots: {active or "none"}. 无法确认活动槽位（未写入任何数据）：请进 fastboot 运行 fastboot --set-active=a '
-                      '后重新启动安装器。 / Which slot is active could not be confirmed (nothing was written): run fastboot --set-active=a '
-                      'in fastboot, then start the installer again', 'active-slot', table='+'.join(active) or 'none')
+        raise Refusal(f'Active boot slots: {active or "none"}. 无法确认活动槽位（未写入任何数据）：请先正常启动一次澎湃 OS 进入桌面，再重新启动'
+                      '安装器；仍然如此请提交反馈。请勿自行切换活动槽位。 / Which slot is active could not be confirmed (nothing was written): start '
+                      'HyperOS normally once, then start the installer again; if it says the same, send the report. Do not switch slots yourself', 'active-slot', table='+'.join(active) or 'none')
 
     def sysfs(self, name):
         for uevent in sorted(self.shell.path('/sys/class/block').glob('*/uevent')):

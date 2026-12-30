@@ -1178,23 +1178,23 @@ if [ "$SLOT" = "b" ]; then
 
   if [ "$FIX_SLOT_A" -ne 1 ]; then
     die "当前活动槽位为 B，为保护 HyperOS 可正常启动，已中止启动。" \
-        "Slot B is active: HyperOS is in slot B after a system update. Nothing was written to the tablet. To keep HyperOS, start it and install the full package of its latest version once in System update, which moves it to slot A. For macOS alone, run this again with --fix-slot-a." \
+        "Slot B is active: HyperOS is in slot B after a system update. Nothing was written to the tablet. To keep HyperOS, start it and install the full package of its latest version once in System update, which moves it to slot A. Only for macOS alone, run this again with --fix-slot-a: HyperOS will not start afterwards." \
         "请根据你的安装需求选择以下方式之一：" \
         "① 保留 HyperOS 双系统：运行 fastboot reboot 回到 HyperOS，在“系统更新”中手动选择并本地刷入一次最新完整 ROM 包，使 HyperOS 落到 A 槽后再运行本脚本；" \
-        "② 仅安装独立单系统 macOS（不保留 HyperOS），或确认 HyperOS 已移至 A 槽：运行 ./install.sh --fix-slot-a （自动执行 fastboot --set-active=a 切换到槽位 A）；" \
+        "② 仅安装独立单系统 macOS（不保留 HyperOS，之后它无法启动），或确认 HyperOS 已移至 A 槽：运行 ./install.sh --fix-slot-a （自动执行 fastboot --set-active=a 切换到槽位 A）；" \
         "③ 若此前误切过槽位想直接回到 Android / HyperOS：运行 fastboot --set-active=b && fastboot reboot"
   fi
 
   printf '      已指定 --fix-slot-a，正在切换到槽位 A (fastboot --set-active=a)...\n'
   SET_SLOT_OUT=$(fb --set-active=a 2>&1) || die "切换槽位失败：$SET_SLOT_OUT" \
                                                 "The active slot could not be changed. No system partition was written: restart the tablet into fastboot mode and run this again." \
-                                                "请手动排查 fastboot --set-active=a，或运行 fastboot --set-active=b && fastboot reboot 回到 HyperOS。"
+                                                "请重新进入 fastboot 后再运行本脚本；要回到 HyperOS，运行 fastboot --set-active=b && fastboot reboot。"
   SLOT_AFTER_RAW=$(get_var current-slot)
   SLOT_AFTER=$(to_lower "$SLOT_AFTER_RAW" | sed 's/^_//')
   if [ "$SLOT_AFTER" != "a" ]; then
     die "切换后复查活动槽位仍不是 A！（读取到的 current-slot: ${SLOT_AFTER_RAW:-<空>}）" \
         "The active slot is still not A. No system partition was written: restart the tablet into fastboot mode and run this again." \
-        "已中止启动，请手动排查 fastboot --set-active=a。"
+        "已中止启动，请重新进入 fastboot 后再运行本脚本。"
   fi
   SLOT="$SLOT_AFTER"
 fi

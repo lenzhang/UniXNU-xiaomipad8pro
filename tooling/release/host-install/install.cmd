@@ -296,10 +296,10 @@ echo [警告] 当前活动槽位为 B（读取到的 current-slot: %SLOT_RAW%）
 echo        注意：仅用 fastboot 切换活动槽位并不会把 HyperOS 移到 A 槽，直接装双系统会导致 HyperOS 无法启动！
 if "%FIX_SLOT_A%"=="1" goto :do_set_slot_a
 echo [错误] 当前活动槽位为 B，为保护 HyperOS 可正常启动，已中止启动。
-echo        Slot B is active: HyperOS is in slot B after a system update. Nothing was written to the tablet. To keep HyperOS, start it and install the full package of its latest version once in System update, which moves it to slot A. For macOS alone, run this again with --fix-slot-a.
+echo        Slot B is active: HyperOS is in slot B after a system update. Nothing was written to the tablet. To keep HyperOS, start it and install the full package of its latest version once in System update, which moves it to slot A. Only for macOS alone, run this again with --fix-slot-a: HyperOS will not start afterwards.
 echo        请根据你的安装需求选择以下方式之一：
 echo        ① 保留 HyperOS 双系统：运行 fastboot reboot 回到 HyperOS，在“系统更新”中手动选择并本地刷入一次最新完整 ROM 包，使 HyperOS 落到 A 槽后再运行本脚本；
-echo        ② 仅安装独立单系统 macOS（不保留 HyperOS），或确认 HyperOS 已移至 A 槽：运行 install.cmd --fix-slot-a （自动执行 fastboot --set-active=a 切换到槽位 A）；
+echo        ② 仅安装独立单系统 macOS（不保留 HyperOS，之后它无法启动），或确认 HyperOS 已移至 A 槽：运行 install.cmd --fix-slot-a （自动执行 fastboot --set-active=a 切换到槽位 A）；
 echo        ③ 若此前误切过槽位想直接回到 Android / HyperOS：运行 fastboot --set-active=b ^&^& fastboot reboot
 set "EXIT_CODE=1"
 goto :cleanup
@@ -315,7 +315,7 @@ if errorlevel 1 (
     echo [错误] 切换槽位失败：
     echo        The active slot could not be changed. No system partition was written: restart the tablet into fastboot mode and run this again.
     type "%TMP_OUT%"
-    echo        请手动执行 fastboot --set-active=a 并确认在槽位 A 启动一次 HyperOS。
+    echo        请重新进入 fastboot 后再运行本脚本；要回到 HyperOS，运行 fastboot --set-active=b ^&^& fastboot reboot。
     set "EXIT_CODE=1"
     goto :cleanup
 )
@@ -328,7 +328,7 @@ if /i "%SLOT%"=="a" goto :slot_ok
 :slot_switch_failed
 echo [错误] 切换后复查活动槽位仍不是 A！（读取到的 current-slot: %SLOT_AFTER_RAW%）
 echo        The active slot is still not A. No system partition was written: restart the tablet into fastboot mode and run this again.
-echo        已中止启动，请手动排查 fastboot --set-active=a。
+echo        已中止启动，请重新进入 fastboot 后再运行本脚本。
 set "EXIT_CODE=1"
 goto :cleanup
 
