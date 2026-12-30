@@ -46,8 +46,9 @@ sysctl)
                 case $v in 0|1) ;; *) exit 1 ;; esac
                 fault touch-mode-stuck || echo "$v" > "$MOCK/sysctl/$k"
                 echo '    "Product" = "Piano Keyboard Cover Multitouch"' > "$MOCK/ioreg/AppleMultitouchDevice"
+                echo '    "Product" = "External Trackpad"' >> "$MOCK/ioreg/AppleMultitouchDevice"
                 [ "$v" = 0 ] || fault trackpad-absent ||
-                    echo '    "Product" = "Piano Virtual Trackpad"' >> "$MOCK/ioreg/AppleMultitouchDevice" ;;
+                    echo '    "Product" = "Piano Touch Multitouch"' >> "$MOCK/ioreg/AppleMultitouchDevice" ;;
             machdep.piano_input_rotation)
                 fault rotation-refuses-restore && [ "$v" = 0 ] && [ "$(cat "$MOCK/sysctl/$k")" = 270 ] && exit 1
                 case $v in 0|270) s=swapped ;; 90|180) s=native ;; *) exit 1 ;; esac
@@ -167,7 +168,7 @@ FAULTS.update({
     'no-core-count': writer('mock/ioreg/AGXAccelerator', '  "MetalPluginName" = "NativeAdrenoMetal"\n'),
     'unlock-daemon-down': remover('mock/proc/piano-unlockd'),
     'unlock-check-absent': remover(UNLOCK_CHECK),
-    'unlock-check-unknown': writer(UNLOCK_CHECK, CHECK.replace('--check)', '--verify)') % 'exit 0'),
+    'unlock-check-unknown': writer(UNLOCK_CHECK, '# --check) is unsupported\n' + CHECK.replace('--check)', '--verify)') % 'exit 0'),
     'unlock-check-fails': writer(UNLOCK_CHECK, CHECK % 'exit 1'),
     'unlock-check-writes': writer(UNLOCK_CHECK, CHECK % 'echo changed > "$MOCK/rights/system.login.console"'),
     'osk-down': remover('mock/proc/PianoTouchKeyboard'),

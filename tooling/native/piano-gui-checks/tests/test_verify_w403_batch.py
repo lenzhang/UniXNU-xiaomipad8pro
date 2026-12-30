@@ -140,6 +140,21 @@ class Rows(unittest.TestCase):
         finally:
             pad.close()
 
+    def test_cleanup_spares_a_replacement_app_and_unrelated_clip(self):
+        pad = mock.MockPad()
+        self.addCleanup(pad.close)
+        replacement = str(mock.PID_BASE + 800)
+        script = runner.SCRIPTS['P5'].replace('sleep 5', f'echo {replacement} > "$MOCK/proc/Photos"')
+        with patch.dict(runner.SCRIPTS, P5=script):
+            result = runner.parse_sections(pad.step('P5', 30)[1])
+        self.assertEqual(result['alive_Photos'], 'restarted')
+        self.assertEqual((pad.root / 'mock/proc/Photos').read_text().strip(), replacement)
+        pad.put_clips(5)
+        unrelated = pad.root / runner.CONTRACT['CLIPS'].lstrip('/') / 'unrelated.mp4'
+        unrelated.write_text('keep')
+        pad.step('end', 14)
+        self.assertEqual(unrelated.read_text(), 'keep')
+
     def test_the_keyboard_goes_back_to_the_mode_it_had(self):
         pad = mock.MockPad()
         try:

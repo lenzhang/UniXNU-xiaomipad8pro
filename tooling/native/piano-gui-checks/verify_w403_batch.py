@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import signal
 import subprocess
@@ -150,7 +151,11 @@ sec osk_mode osk_mode
 SCRIPTS = {
     'base': SNAPSHOT,
     'end': r'''
-for f in "$R$CLIPS"/*.mp4; do [ -f "$f" ] && rm -f "$f"; done
+while read -r name file extra; do
+    [ -n "$file" ] && rm -f "$R$CLIPS/$file"
+done <<LIST
+$CLIP_LIST
+LIST
 rmdir "$R$CLIPS" 2>/dev/null
 ''' + SNAPSHOT,
     'P1': r'''
@@ -200,19 +205,38 @@ LIST
     'P5': r'''
 cores() { ioreg -r -d 1 -w0 -c AGXAccelerator | sed -nE 's/.*"gpu-core-count"[[:space:]]*=[[:space:]]*"?([0-9]+).*/\1/p'; }
 sec cores cores
-ours=()    # closed again by PID; an app the owner had open stays
-restore() { local a p; for a in "${ours[@]}"; do p=$(pgrep -x "$a") && "$R/bin/kill" -TERM $p; done; }
-launch() { pgrep -x "$1" >/dev/null && return; gui open -a "$1" && ours+=("$1"); }
+ours=()
+restore() {
+    local entry app pid
+    for entry in "${ours[@]}"; do
+        app=${entry#* } pid=${entry%% *}
+        if pgrep -x "$app" | grep -qx "$pid"; then "$R/bin/kill" -TERM "$pid"; fi
+    done
+}
+launch() {
+    local pid
+    pgrep -x "$1" >/dev/null && return
+    gui open -a "$1" || return 1
+    # Only close an unambiguous PID observed at launch. A replacement belongs to someone else.
+    pid=$(pgrep -x "$1")
+    if [[ $pid =~ ^[0-9]+$ ]]; then ours+=("$pid $1"); fi
+}
 sec open_Preview launch Preview
 sec open_Photos launch Photos
 sec open_QuickTime launch "QuickTime Player"
 sleep 4
-one=$(pgrep -x Preview; pgrep -x Photos; pgrep -x "QuickTime Player")
+preview=$(pgrep -x Preview)
+photos=$(pgrep -x Photos)
+quicktime=$(pgrep -x "QuickTime Player")
 sleep 5
-alive() { local p; p=$(pgrep -x "$1") || return 1; if printf '%s\n' $one | grep -qx "$p"; then echo "same"; else echo "restarted"; fi; }
-sec alive_Preview alive Preview
-sec alive_Photos alive Photos
-sec alive_QuickTime alive "QuickTime Player"
+alive() {
+    local pid
+    pid=$(pgrep -x "$1") || return 1
+    if [ "$pid" = "$2" ]; then echo same; else echo restarted; fi
+}
+sec alive_Preview alive Preview "$preview"
+sec alive_Photos alive Photos "$photos"
+sec alive_QuickTime alive "QuickTime Player" "$quicktime"
 ''',
     'U1': r'''
 rights() { local r; for r in system.login.console system.login.screensaver; do security authorizationdb read "$r" 2>/dev/null || return 1; done; }
@@ -261,7 +285,11 @@ sec native native
     'U4': r'''
 was=$(read_mode "$TOUCH_MODE") || was=
 restore() { [ -n "$was" ] && sysctl "$TOUCH_MODE=$was"; }
-trackpads() { ioreg -r -w0 -c AppleMultitouchDevice | grep -E '"Product"[[:space:]]*=' | grep -ivc 'Keyboard Cover'; true; }    # not the cover's
+trackpads() {
+    ioreg -r -w0 -c AppleMultitouchDevice | grep -Ei '"Product"[[:space:]]*=' |
+        grep -iv 'Keyboard Cover' | grep -Eic 'Piano.*(Multitouch|Trackpad)|Virtual.*Trackpad'
+    true
+}
 sec was echo "$was"
 [ -n "$was" ] || exit 0
 n=0
@@ -373,6 +401,7 @@ def parse_sections(text):
 class SshPad:
     def __init__(self, pad, pssh, secret):
         self.pad, self.pssh, self.secret = pad, pssh, secret
+        self.clips = CONTRACT['CLIPS'] + '-' + secrets.token_hex(8)
         self.children, self.guard, self.closed = set(), threading.Lock(), False
 
     def _run(self, command, data, timeout):
@@ -409,13 +438,12 @@ class SshPad:
 
     def step(self, name, timeout):
         # The tablet's own limit ends first, so its restore has run when ssh is given up.
-        packed = base64.b64encode(script_for(name, max(3, int(timeout) - 4)).encode()).decode()
+        packed = base64.b64encode(script_for(name, max(3, int(timeout) - 4), extra={'CLIPS': self.clips}).encode()).decode()
         command = f'sudo -S -p "" /bin/bash -c "$(echo {packed} | /usr/bin/base64 --decode)"'
         return self._run(command, Path(self.secret).read_bytes(), timeout)
 
     def put_clips(self, timeout):
-        folder = CONTRACT['CLIPS']
-        return self._run(f'mkdir -p {folder} && /usr/bin/tar -xf - -C {folder}', clips_tar(), timeout)[0] == 0
+        return self._run(f'mkdir {self.clips} && /usr/bin/tar -xf - -C {self.clips}', clips_tar(), timeout)[0] == 0
 
 
 LOCK_ROOT = Path('/tmp')
