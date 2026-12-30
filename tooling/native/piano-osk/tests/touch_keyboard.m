@@ -205,6 +205,7 @@ static CFArrayRef hostCopyWindowInfo(CGWindowListOption option, CGWindowID relat
 
 static BOOL onScreen, rightOnScreen;
 static NSPanel *rightPanelRef;
+static unsigned placed, rightPlaced;
 @interface NotedPanel : NSPanel
 @end
 @implementation NotedPanel
@@ -217,7 +218,12 @@ static NSPanel *rightPanelRef;
     if (self == rightPanelRef) rightOnScreen = NO;
     else onScreen = NO;
 }
-- (void)setFrame:(NSRect)frame display:(BOOL)display { (void)display; [super setFrame:frame display:NO]; }
+- (void)setFrame:(NSRect)frame display:(BOOL)display {
+    (void)display;
+    if (self == rightPanelRef) ++rightPlaced;
+    else ++placed;
+    [super setFrame:frame display:NO];
+}
 @end
 
 @interface TouchBoard (Test)
@@ -520,6 +526,59 @@ static void testSplit(Keyboard *k, NSData *abc) {
     }
 }
 
+// The keys are laid out and drawn when the keyboard's place or shape changes, not each time it comes up; the right half only when there is one.
+static void testPlacedOnce(Keyboard *k) {
+    const NSRect screen = NSScreen.screens.firstObject.frame;
+    const BOOL landscape = screen.size.width > screen.size.height;
+    void (^const again)(void) = ^{
+        for (unsigned i = 0; i < 3; ++i) {
+            if (k.isShown) [k toggle], finishSlide(k);
+            assert(!k.isShown && !onScreen);
+            [k toggle], finishSlide(k);
+            assert(k.isShown && onScreen);
+            [k settleAfter:0];  // another field while it is up
+        }
+    };
+    assert(!k.isSplit && !k.isFloating);
+    [k applyModeCommand:TOUCH_CMD_DOCKED], finishSlide(k);
+    // Not where it was left: placed once, the hidden half never.
+    for (NSPanel *panel in k.allWindows) [panel setFrame:NSMakeRect(0, 0, 700, 200) display:NO];
+    placed = rightPlaced = 0;
+    again();
+    assert(placed == 1 && !rightPlaced);
+    const NSRect docked = k.window.frame;
+    assert(NSWidth(docked) == ceil(screen.size.width) &&
+           fabs(NSHeight(docked) - touch_height((float)screen.size.width, (float)screen.size.height)) < 1);
+    // AppKit rounded what it was asked for, and that is no reason to place the window again. A point's move is one.
+    const NSRect odd = NSMakeRect(10.3, 20.7, 711.4, 426.7);
+    place(k.window, odd), place(k.window, odd);
+    assert(!NSEqualRects(k.window.frame, odd) && placed == 2);
+    place(k.window, NSOffsetRect(odd, 0, 1));
+    assert(placed == 3);
+    place(k.window, docked);
+    placed = 1;
+
+    [k applyModeCommand:TOUCH_CMD_FLOATING], finishSlide(k);
+    assert(k.isFloating && placed == 2);
+    again();
+    assert(placed == 2 && !rightPlaced);
+    [k dragFloatingBy:NSMakePoint(-40, 30) ended:YES];
+    assert(placed == 3);
+    again();
+    assert(placed == 3 && !rightPlaced);
+
+    [k applyModeCommand:TOUCH_CMD_SPLIT], finishSlide(k);
+    assert(k.isSplit && placed == 4);
+    [k.allWindows[1] setFrame:NSMakeRect(0, 0, 300, 200) display:NO];
+    placed = rightPlaced = 0;
+    again();
+    assert(!placed && rightPlaced == (landscape ? 1 : 0));
+
+    [k applyModeCommand:TOUCH_CMD_DOCKED], finishSlide(k);
+    assert(!k.isSplit && placed == (landscape ? 1 : 0) && rightPlaced == (landscape ? 1 : 0) && k.board.part == kTouchWhole);
+    assert(NSWidth(k.window.frame) == ceil(screen.size.width));
+}
+
 static void flickKeyOn(TouchBoard *board, NSString *finger, unsigned key, CGFloat dy) {
     const float w = (float)board.bounds.size.width, h = [board keysHeight];
     const TouchRect r = touch_rect(key, board.part, w, h);
@@ -798,6 +857,7 @@ int main(void) {
         testAway(k, abc);
         testModesFocusAndScreenshot(k, abc);
         testSplit(k, abc);
+        testPlacedOnce(k);
         testFloatingPinchFlicksAndPill(k, abc);
         testLoginWindowAndLockedStart();
         puts("touch keyboard PASS");

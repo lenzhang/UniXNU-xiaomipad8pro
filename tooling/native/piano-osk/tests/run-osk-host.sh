@@ -132,6 +132,11 @@ fault 'the keyboard slides away over another session' TouchKeyboard.m 'for (Touc
     [self takeAway];' 'for (TouchBoard *board in boards) board.deaf = YES; [self letGo]; [self settleAfter:0];'
 fault 'up on waking onto a locked screen in manual mode' TouchKeyboard.m 'if (screenIsLocked() && rise.mode != OSK_ALWAYS) rise.up = false;' ''
 fault 'holding the hide key does not split the keyboard' TouchKeyboard.m 'split = !split;' ''
+fault 'the keys drawn again each time the keyboard comes up' TouchKeyboard.m 'fabs(is.size.width - at.size.width) < 1 &&' 'false &&'
+fault 'the keys drawn again because AppKit rounds the frame' TouchKeyboard.m 'fabs(is.size.height - at.size.height) < 1) return;' 'is.size.height == at.size.height) return;'
+fault 'the hidden half laid out with the whole keyboard' TouchKeyboard.m 'if (halves) {
+                at.' 'if (true) {
+                at.'
 fault 'mouse click not recorded as pointer before focus entry' TouchKeyboard.m 'else if (!self->looks) osk_pressed(&self->rise, true);' ''
 fault 'screenshot keys type shortcut while screen is locked' TouchKeyboard.m 'if (focus.away || screenIsLocked()) return;' ''
 fault 'the login window has the selection bar and the pill' TouchKeyboard.m 'getuid() >= kTouchFirstUserId' 'true'

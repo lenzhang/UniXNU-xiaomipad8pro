@@ -858,6 +858,15 @@ static Keyboard *keyboard;
     else [quickPill hide];
 }
 
+// Lays the keys out and draws them before it returns, so not for a window that is there: the keyboard comes up with the window that has
+// the text, and both slide at once. AppKit keeps whole points of the frame it is given. Another part or the floating bar draws itself.
+static void place(NSPanel *panel, NSRect at) {
+    const NSRect is = panel.frame;
+    if (fabs(is.origin.x - at.origin.x) < 1 && fabs(is.origin.y - at.origin.y) < 1 &&
+        fabs(is.size.width - at.size.width) < 1 && fabs(is.size.height - at.size.height) < 1) return;
+    [panel setFrame:at display:YES];
+}
+
 - (void)settleAfter:(NSTimeInterval)delay {
     NSScreen *screen = [self builtinScreen];
     if (screen && NSIsEmptyRect(lastVisibleFrame)) lastVisibleFrame = screen.visibleFrame;
@@ -880,27 +889,29 @@ static Keyboard *keyboard;
             }
             floatingFrame = rectFromTouch(target);
             hasFloatingFrame = YES;
-            [panels[0] setFrame:floatingFrame display:YES];
+            place(panels[0], floatingFrame);
             if (shown) [panels[1] orderOut:nil];
         } else {
             boards[0].floating = NO;
             boards[1].floating = NO;
             panels[0].hasShadow = NO;
-            NSRect place = screen.frame;
-            const CGFloat across = place.size.width, tall = place.size.height;
+            NSRect at = screen.frame;
+            const CGFloat across = at.size.width, tall = at.size.height;
             const BOOL halves = split && across > tall;
-            place.size.height = touch_height((float)(halves ? tall : across), (float)tall);
+            at.size.height = touch_height((float)(halves ? tall : across), (float)tall);
             // Not over the password, which is in the lower half. A caret may have no width, and then intersects nothing.
             atTop = rise.mode == OSK_ALWAYS ||
-                    (!NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), place));
-            if (atTop) place.origin.y = NSMaxY(screen.visibleFrame) - place.size.height;
+                    (!NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), at));
+            if (atTop) at.origin.y = NSMaxY(screen.visibleFrame) - at.size.height;
             boards[0].part = halves ? kTouchLeftHalf : kTouchWhole;
             boards[1].part = kTouchRightHalf;
-            if (halves) place.size.width = tall * kTouchPartQuarters[kTouchLeftHalf] / kTouchRowQuarters;
-            [panels[0] setFrame:place display:YES];
-            place.size.width = tall * kTouchPartQuarters[kTouchRightHalf] / kTouchRowQuarters;
-            place.origin.x = NSMaxX(screen.frame) - place.size.width;
-            [panels[1] setFrame:place display:YES];
+            if (halves) at.size.width = tall * kTouchPartQuarters[kTouchLeftHalf] / kTouchRowQuarters;
+            place(panels[0], at);
+            if (halves) {
+                at.size.width = tall * kTouchPartQuarters[kTouchRightHalf] / kTouchRowQuarters;
+                at.origin.x = NSMaxX(screen.frame) - at.size.width;
+                place(panels[1], at);
+            }
             if (shown && !halves) [panels[1] orderOut:nil];
             else if (shown) [panels[1] orderFrontRegardless];
         }
