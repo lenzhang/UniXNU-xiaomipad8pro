@@ -85,7 +85,7 @@ notifyutil) # -s NAME CODE -p NAME
 codesign) shift 2; [ -e "$1" ] && ! fault "unsigned-${1##*/}" ;;
 security) cat "$MOCK/rights/$3" ;;
 sqlite3) cat "$MOCK/tcc" ;;
-caffeinate) : > "$MOCK/held"; trap 'rm -f "$MOCK/held"; exit' TERM; "$MOCK/real-sleep" 3; rm -f "$MOCK/held" ;;
+caffeinate) trap 'kill "$s"; rm -f "$MOCK/held"; exit' TERM; "$MOCK/real-sleep" 8 & s=$!; : > "$MOCK/held"; wait "$s"; rm -f "$MOCK/held" ;;
 system_profiler) cat "$MOCK/displays" ;;
 networksetup) printf 'Hardware Port: Wi-Fi\nDevice: en0\n' ;;
 ifconfig) cat "$MOCK/ifconfig" ;;
@@ -100,6 +100,11 @@ ping)
         > "$MOCK/sysctl/machdep.piano_wifi_tx_stats"
     fault wifi-restart && echo '  "piano-wifi-restarts" = "2 restart(s): 1 at a wake"' > "$MOCK/ioreg/PianoWifi" ;;
 piano-sleepd)
+    # P1 asks twice, the second time with caffeinate started in the background just before: naps are free here, so wait for it.
+    if [ -e "$MOCK/asked" ]; then
+        for ((i = 0; i < 100; i++)); do [ -e "$MOCK/held" ] && break; "$MOCK/real-sleep" 0.05; done
+    fi
+    : > "$MOCK/asked"
     held=none; [ -e "$MOCK/held" ] && ! fault sleepd-ignores-assertions && held='caffeinate (90000042) caffeinate command-line tool'
     lit='on (gop=1 dpu=1 wrangler=4)'; fault sleepd-reads-dark && lit='off (gop=0 dpu=0 wrangler=4)'
     printf 'AutoDeepSleepOnDisplayOff=on\ngrace_seconds=15\nretry_seconds=30\ndisplay_power=%s\non_battery=yes\nexternal_usb=no\nblocking_activity=%s\n' "$lit" "$held" ;;
