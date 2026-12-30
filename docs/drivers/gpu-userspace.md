@@ -1078,19 +1078,16 @@ may read it, so it cannot be staged) and for root's and _securityagent's fallbac
 `/var/db/Wallpapers/<id>/Wallpaper.png` and `Metadata.plist` (root's, 0644, as `wallpaperexportd` leaves them), and the account's
 store for the desktop after the login. The choice files name the stock picture even when the login export has to use the fallback.
 
-The store is not enough on 27.3 (pad1, 2026-12-30): after a wake `WallpaperAerialsExtension` ran beside a store whose linked choice, desktop and
-idle in one, was the still picture. The extension's binary names `/System/Library/Wallpapers/.default/Golden Gate.mov` itself. So
-`piano-wallpaper-sync --session` watches the store, including in-place writes and replacements of the file or directory.
-For a confirmed still picture, it sets the user's election to ignore, ends that user's running extension by exact PID and
-writes 0 to `machdep.piano_video_aerials`. For an Aerial on any desktop, display, Space or idle screen it writes 1 and runs
-`pluginkit -e use -i com.apple.wallpaper.extension.aerials`. Unknown choices also keep the provider available. System Settings
-temporarily gets the same access at launch and in the foreground so its picker can list Aerials. Leaving Settings or sleeping
-the display restores the store's decision. The helper reapplies it when a login session becomes active.
-
-The boot job consults the same parser before disabling hardware decode. Migration preserves explicit selections even on
-first login. `/usr/local/libexec/piano-wallpaper-sync --aerials on` keeps the extension enabled and `--aerials off` resumes
-automatic handling. The helper sets screen saver `idleTime` to 0 only if unset. Host tests simulate the workspace notifications.
-Picker visibility, decode and lock-screen behavior still need a device check.
+**An Aerial always decodes in hardware (2026-12-30).** 1.3.0 refused the hardware decoder to `WallpaperAerialsExtension` beside a still
+picture and set the user's election of it to ignore. VideoToolbox then decoded the 4K video on the CPU: 131.9 % CPU with 324 refusals on
+pad1, against 3-6 % for the extension and none for the decoder in hardware, at about 30 frames/s with the GPU at 160 MHz. Both are gone;
+the first login afterwards runs `pluginkit -e use -i com.apple.wallpaper.extension.aerials` once for each user (stamp
+`.piano-aerials-returned` beside the store). What bounds a client that opens many
+decoders is the driver itself: the core's load and pixel-window admission (`refused-load`, `refused-iova`), 16 firmware sessions, and
+the reclaim of an idle session's arena.
+Migration preserves explicit selections even on first login. The helper sets screen saver `idleTime` to 0 only if unset. Host tests
+simulate the workspace notifications; the lock screen still needs a device check: `log show --predicate 'subsystem ==
+"com.apple.wallpaper"'` names the provider the agent resolves (`ChoiceDescriptor provider=`).
 
 An absent choice is written. So is one that is ours: either the earlier ochre choice, recognised by `UniXNU Still` in the existing
 binary `Metadata.plist` / `Index.plist`, or the current generated choice, recognised byte for byte. Anything else is the user's choice

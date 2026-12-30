@@ -10,7 +10,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -53,7 +52,7 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
     stock_url = stock_file.as_uri()
 
     # 1. Pre-existing v1.0.0 DefaultDesktop.heic store + cached 605 MB Golden Gate .mov + uninitialized display UUID:
-    #    first v1.1.0 Aqua login migrates Desktop + Idle + SystemDefault + Displays[panel], sets StoreIndexMigrationVersion=10,
+    #    first v1.1.0 Aqua login migrates AllSpacesAndDisplays + SystemDefault + Displays[panel], sets StoreIndexMigrationVersion=10,
     #    unlinks .mov, restarts WallpaperAgent/WallpaperAerialsExtension by exact PID, and stamps .piano-static-v110.
     home = tmp / 'sync-home-1'
     wp_dir = home / 'Library/Application Support/com.apple.wallpaper'
@@ -113,16 +112,18 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
     chk = run(str(sync_bin), '--check', env=sync_env)
     assert 'stamped=1 static_pinned=1' in chk.stdout, chk.stdout
 
-    still = ['aerials: election ignore sysctl 0', 'restart-exact-pid: WallpaperAerialsExtension']
-    assert log_text.splitlines()[-3:] == ['screensaver: idleTime 0 unless set', *still], log_text
+    # The extension an earlier version ignored comes back once for each user, whatever is chosen.
+    saver, returned = 'screensaver: idleTime 0 unless set', 'aerials: election use'
+    assert log_text.splitlines()[-2:] == [saver, returned], log_text
+    assert (wp_dir / '.piano-aerials-returned').is_file()
 
-    # 2. Second login when already clean: no rewrites, the agent is not restarted; only the unwanted extension is.
+    # 2. Second login when already clean: no rewrite, no restart, no second election.
     log_path.unlink(missing_ok=True)
     before_bytes = store_path.read_bytes()
     res2 = run(str(sync_bin), '--apply', env=sync_env)
     assert 'static wallpaper verified' in res2.stdout, res2.stdout
     assert store_path.read_bytes() == before_bytes
-    assert log_path.read_text().splitlines() == ['screensaver: idleTime 0 unless set', *still]
+    assert log_path.read_text().splitlines() == [saver]
 
     # 3. Display wake/hotplug drift while user is still on our stock static wallpaper: healed automatically.
     drifted = plistlib.loads(store_path.read_bytes())
@@ -156,9 +157,8 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
     assert 'user choice active; untouched' in res4.stdout, res4.stdout
     assert store_path.read_bytes() == manual_bytes
     assert mov1.read_bytes() == b'user intentionally downloaded aerial'
-    assert log_path.read_text().splitlines()[-1] == 'aerials: election use sysctl 1'
+    assert log_path.read_text().splitlines()[-1] == saver
 
-    # The extension follows every shape of the choice; an unreadable store changes nothing.
     def content(provider):
         return {'Content': {'Choices': [{'Configuration': b'', 'Files': [], 'Provider': provider}],
                             'EncodedOptionValues': '$null', 'Shuffle': '$null'}}
@@ -170,37 +170,45 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
         return {'Linked': content(provider), 'Type': 'linked'}
 
     image, aerials = 'com.apple.wallpaper.choice.image', 'com.apple.wallpaper.choice.aerials'
-    for scopes, enabled in (
-            ({'AllSpacesAndDisplays': one(image), 'SystemDefault': one('default')}, False),
-            ({'AllSpacesAndDisplays': one(image), 'Idle': one(aerials)}, True),
-            ({'AllSpacesAndDisplays': individual(image, 'default')}, False),
-            ({'AllSpacesAndDisplays': individual(image, aerials)}, True),             # an aerial screen saver was chosen
-            ({'AllSpacesAndDisplays': individual(aerials, image)}, True),
-            ({'AllSpacesAndDisplays': one('default')}, True),
-            ({'AllSpacesAndDisplays': one(image), 'Displays': {'d': one(aerials)}}, True),
-            ({'AllSpacesAndDisplays': one(image), 'Spaces': {'s': {'Default': one(aerials), 'Displays': {}}}}, True),
-            ({'AllSpacesAndDisplays': one(image), 'Spaces': {'s': {'Displays': {'d': one(aerials)}}}}, True),
-            ({'AllSpacesAndDisplays': one('com.apple.wallpaper.choice.dynamic')}, True),
-            ({'AllSpacesAndDisplays': one('future.provider')}, True),
-            ({'AllSpacesAndDisplays': one(image), 'Spaces': [{'Displays': [one(aerials)]}]}, True),
-            ({'AllSpacesAndDisplays': one(image), 'History': one(aerials)}, False),
-            ({'AllSpacesAndDisplays': one(image), 'Idle': {'Content': {'Choices': {'Provider': aerials}}}}, True),
-            ({'AllSpacesAndDisplays': {'Linked': {'Content': {'Choices': []}}}}, True),
-            ({'AllSpacesAndDisplays': one(image), 'Idle': content('default')}, False),
-            ({'AllSpacesAndDisplays': one(image), 'Spaces': {'s': {'Default': content(aerials)}}}, True),
-            ({'AllSpacesAndDisplays': one(image), 'Displays': {'d': {'Linked': {'Choices': [
-                {'Provider': image}, {'Provider': 'com.apple.WallpaperAerialsExtension', 'extra': True}]}}}}, True),
-            ({}, True)):
-        store_path.write_bytes(plistlib.dumps(scopes, fmt=plistlib.FMT_BINARY))
-        for switch, expected in (('on', True), ('off', enabled)):
-            log_path.unlink()
-            run(str(sync_bin), '--aerials', switch, env=sync_env)
-            lines = log_path.read_text().splitlines()
-            assert lines == (['aerials: election use sysctl 1'] if expected else still), (scopes, switch, lines)
-    assert not (wp_dir / '.piano-aerials-on').exists()
-    assert subprocess.run([str(sync_bin), '--aerials'], env=sync_env, capture_output=True).returncode == 2
+    def is_still():
+        return subprocess.run([str(sync_bin), '--is-still', str(store_path)]).returncode == 0
 
-    # --apply and session startup must not "heal" a real override before deciding which plugin to enable.
+    # The boot script's query, over every shape of the choice.
+    for scopes, still in (
+            ({'AllSpacesAndDisplays': one(image), 'SystemDefault': one('default')}, True),
+            ({'AllSpacesAndDisplays': one(image), 'Idle': one(aerials)}, False),
+            ({'AllSpacesAndDisplays': individual(image, 'default')}, True),
+            ({'AllSpacesAndDisplays': individual(image, aerials)}, False),             # an aerial screen saver was chosen
+            ({'AllSpacesAndDisplays': individual(aerials, image)}, False),
+            ({'AllSpacesAndDisplays': one('default')}, False),
+            ({'AllSpacesAndDisplays': one(image), 'Displays': {'d': one(aerials)}}, False),
+            ({'AllSpacesAndDisplays': one(image), 'Spaces': {'s': {'Default': one(aerials), 'Displays': {}}}}, False),
+            ({'AllSpacesAndDisplays': one(image), 'Spaces': {'s': {'Displays': {'d': one(aerials)}}}}, False),
+            ({'AllSpacesAndDisplays': one('com.apple.wallpaper.choice.dynamic')}, False),
+            ({'AllSpacesAndDisplays': one('future.provider')}, False),
+            ({'AllSpacesAndDisplays': one(image), 'Spaces': [{'Displays': [one(aerials)]}]}, False),
+            ({'AllSpacesAndDisplays': one(image), 'History': one(aerials)}, True),
+            ({'AllSpacesAndDisplays': one(image), 'Idle': {'Content': {'Choices': {'Provider': aerials}}}}, False),
+            ({'AllSpacesAndDisplays': {'Linked': {'Content': {'Choices': []}}}}, False),
+            ({'AllSpacesAndDisplays': one(image), 'Idle': content('default')}, True),
+            ({'AllSpacesAndDisplays': one(image), 'Spaces': {'s': {'Default': content(aerials)}}}, False),
+            ({'AllSpacesAndDisplays': one(image), 'Displays': {'d': {'Linked': {'Choices': [
+                {'Provider': image}, {'Provider': 'com.apple.WallpaperAerialsExtension', 'extra': True}]}}}}, False),
+            ({}, False)):
+        store_path.write_bytes(plistlib.dumps(scopes, fmt=plistlib.FMT_BINARY))
+        assert is_still() == still, scopes
+    assert subprocess.run([str(sync_bin), '--aerials', 'on'], env=sync_env, capture_output=True).returncode == 2
+
+    # A tablet 1.3.0 left with the extension ignored, and its override marker: given back at the first login, then never again.
+    (wp_dir / '.piano-aerials-returned').unlink()
+    (wp_dir / '.piano-aerials-on').touch()
+    for expected in ([saver, returned], [saver]):
+        log_path.write_text('')
+        run(str(sync_bin), '--apply', env=sync_env)
+        assert log_path.read_text().splitlines() == expected
+    assert not (wp_dir / '.piano-aerials-on').exists()
+
+    # --apply must not "heal" a real override.
     for override in ({'Displays': {'d': manual_aerial}},
                      {'Spaces': {'s': {'Displays': {'d': manual_aerial}}}},
                      {'Idle': manual_aerial},
@@ -213,55 +221,7 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
             log_path.write_text('')
             run(str(sync_bin), '--apply', env=sync_env)
             assert store_path.read_bytes() == data and mov1.exists()
-            assert log_path.read_text().splitlines() == ['screensaver: idleTime 0 unless set',
-                                                       'aerials: election use sysctl 1']
-
-    # A session follows the store: each change of the choice is applied once, whichever way the file is replaced.
-    def replace_store(scopes):
-        fresh = store_path.with_name('Index.new')
-        fresh.write_bytes(plistlib.dumps(scopes, fmt=plistlib.FMT_BINARY))
-        fresh.rename(store_path)
-
-    def wait_for(expected):
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline and log_path.read_text().splitlines()[1:] != expected:
-            time.sleep(0.05)
-        assert log_path.read_text().splitlines()[1:] == expected, log_path.read_text()
-
-    log_path.write_text('')
-    image_store = {'AllSpacesAndDisplays': one('com.apple.wallpaper.choice.photos')}   # a user's still choice: the store stays
-    replace_store(image_store)
-    session = subprocess.Popen([str(sync_bin), '--session'], env=sync_env, stdout=subprocess.DEVNULL)
-    try:
-        wait_for(still)
-        replace_store({'AllSpacesAndDisplays': one(aerials)})
-        wait_for([*still, 'aerials: election use sysctl 1'])
-        replace_store(image_store)
-        wait_for([*still, 'aerials: election use sysctl 1', *still])
-        replace_store({**image_store, 'Displays': {}})   # another write, the same answer
-        time.sleep(1.6)
-        wait_for([*still, 'aerials: election use sysctl 1', *still])
-        # Write the file itself without renaming it, then replace the entire Store directory.
-        store_path.write_bytes(manual_bytes)
-        expected = [*still, 'aerials: election use sysctl 1', *still, 'aerials: election use sysctl 1']
-        wait_for(expected)
-        store_path.parent.rename(wp_dir / 'Store.old')
-        store_path.parent.mkdir()
-        replace_store(image_store)
-        wait_for([*expected, *still])
-        store_path.write_bytes(manual_bytes)
-        wait_for([*expected, *still, 'aerials: election use sysctl 1'])
-        assert session.poll() is None
-    finally:
-        session.terminate()
-        session.wait()
-
-    # Exercise Settings launch, activation, sleep, background and session switching with local notifications.
-    replace_store(image_store)
-    mock = build_sync(tmp, HERE / 'wallpaper-workspace-host.m')
-    run(str(mock), str(wp_dir), timeout=15)
-    enabled = 'aerials: election use sysctl 1'
-    assert (wp_dir / 'events').read_text().splitlines() == [*still, enabled, *still, enabled, *still, *still]
+            assert log_path.read_text().splitlines() == [saver]
 
     # 5. Even before stamp exists, a pure custom user static photo is preserved and stamped.
     home2 = tmp / 'sync-home-custom'
@@ -300,7 +260,7 @@ def main():
         source_lines = [line for line in path.read_text().splitlines()
                         if not line.lstrip().startswith(('#', '//'))]
         code_body = '\n'.join(source_lines)
-        for forbidden in ('killall', 'pkill', 'osascript', 'rm -rf'):
+        for forbidden in ('killall', 'pkill', 'osascript', 'rm -rf', 'piano_video', '"ignore"'):   # an Aerial is never refused
             assert forbidden not in code_body, f'{forbidden} found in {path}'
 
     with tempfile.TemporaryDirectory(prefix='still-wallpaper-test-') as temporary:
@@ -346,10 +306,6 @@ done
 [ -z "$output" ] || cp "$input" "$output"
 ''')
         sips.chmod(0o755)
-        sysctl_log = tmp / 'sysctl-args'
-        sysctl = fake_bin / 'sysctl'
-        sysctl.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SYSCTL_LOG"\n')
-        sysctl.chmod(0o755)
         system = tmp / 'system wallpaper'
         system_store = system / 'Store/Index.plist'
         stock = tmp / 'stock DefaultAerial.jpg'
@@ -379,7 +335,6 @@ done
             'PIANO_WALLPAPER_STAMP': str(stamp),
             'PIANO_WALLPAPER_NOCHOWN': '1',
             'PIANO_WALLPAPER_SYSTEM': str(system),
-            'SYSCTL_LOG': str(sysctl_log),
             'PIANO_WALLPAPER_SYNC': str(sync_bin),
         }
         account = database / GUID.upper()
@@ -389,13 +344,11 @@ done
 
         def boot():
             sips_log.write_text('')
-            sysctl_log.write_text('')
             return run('/bin/sh', str(SCRIPT), str(stage), env=env).stdout
 
         out = boot()
         assert 'uid 501: login picture written, store written' in out
         assert stamp.is_file()
-        assert sysctl_log.read_text() == 'machdep.piano_video_aerials=0\n'
         assert system_store.read_bytes() == (stage / 'Index.plist').read_bytes()
         system_store.write_bytes(b'somebody else\'s')
         assert (account / 'Wallpaper.png').read_bytes() == stock.read_bytes()
@@ -534,8 +487,6 @@ done
         assert stamp.is_file()
         assert store.read_bytes() == pure_user_image_index
 
-        assert sysctl_log.read_text() == 'machdep.piano_video_aerials=0\n'
-
         # Even without the migration stamp, an explicit choice survives, including cached videos.
         (account / 'Metadata.plist').write_bytes(aerial_metadata)
         (account / 'Wallpaper.png').write_bytes(b'aerial export')
@@ -551,32 +502,22 @@ done
                 assert "uid 501: login picture kept the user's, store kept the user's" in out, out
                 assert (account / 'Metadata.plist').read_bytes() == meta and store.read_bytes() == idx
                 assert (account / 'Wallpaper.png').read_bytes() == b'aerial export'
-                expected = int(idx not in (image_index, default_index))  # SystemDefault alone is inactive
-                assert sysctl_log.read_text() == f'machdep.piano_video_aerials={expected}\n'
                 assert user_mov.read_bytes() == b'user-selected aerial video'
 
         # A stale cache label or default fallback cannot turn an Aerial into an old seed.
         mixed = plistlib.dumps({'AllSpacesAndDisplays': linked(aerial_choice), 'History': 'UniXNU Still'})
         store.write_bytes(mixed)
         boot()
-        assert store.read_bytes() == mixed and sysctl_log.read_text() == 'machdep.piano_video_aerials=1\n'
-        store.write_bytes(b'incomplete')
-        boot()
-        assert sysctl_log.read_text() == 'machdep.piano_video_aerials=1\n'
-        store.write_bytes(pure_user_image_index)
-        (store.parent.parent / '.piano-aerials-on').touch()
-        boot()
-        assert sysctl_log.read_text() == 'machdep.piano_video_aerials=1\n'
+        assert store.read_bytes() == mixed
 
         shutil.rmtree(home / 'Library')
         out = boot()
         assert "uid 501: login picture kept the user's, store unavailable" in out
-        assert sysctl_log.read_text() == 'machdep.piano_video_aerials=1\n', out
 
         # Exercise the in-session Aqua sync helper (piano-wallpaper-sync.m).
         test_sync_helper(tmp, sync_bin)
 
-    print('PASS: generated DefaultAerial.jpg static choice (AllSpacesAndDisplays + Idle + SystemDefault); '
+    print('PASS: generated DefaultAerial.jpg static choice; '
           'StoreIndexMigrationVersion=10; v1.1.0 migration from v1.0.0 DefaultDesktop.heic/default + .mov cleanup; '
           'piano-wallpaper-sync Aqua helper; subsequent manual Aerial kept; fallbacks & cleanup')
 

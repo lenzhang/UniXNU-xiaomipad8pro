@@ -22,8 +22,6 @@
 # migrated to the static stock picture and pre-cached aerials/videos/*.mov files are removed. Even before the stamp, an explicit choice by
 # the user — including an Aerial picked in System Settings — stays byte for byte.
 #  - The system's own store, /Library/Application Support/com.apple.wallpaper/Store/Index.plist, gets the same choice when it is absent.
-#  - machdep.piano_video_aerials becomes 0 only for confirmed still choices: WallpaperAerialsExtension then gets no decoder at
-#    the login window. In a session piano-wallpaper-sync --session decides it.
 S=
 for d in ${1:+"$1"} /private/var/piano/wallpaper /usr/local/share/piano/wallpaper; do
   [ -f "$d/still.png" ] && [ -f "$d/Metadata.plist" ] && [ -f "$d/Index.plist" ] && { S=$d; break; }
@@ -152,7 +150,7 @@ put() {
 }
 saw_store=0
 failed=0
-aerial_chosen=0
+wrote_store=0
 r=$(put FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000); a=$(put FFFFEEEE-DDDD-CCCC-BBBB-AAAA0000005C)
 [ "$r" != failed ] && [ "$a" != failed ] || failed=1
 echo "still-wallpaper: root and _securityagent: login picture $r, $a"
@@ -191,18 +189,11 @@ for f in "$DSLOCAL"/*.plist; do
           ensure_wallpaper_prefs "$h/Library/Containers/com.apple.wallpaper.agent/Data/Library/Preferences/com.apple.wallpaper.plist" "$UO" || true
         fi
         [ "$MIGRATE" != 1 ] || clean_aerial_videos "$h"
+        wrote_store=1
       else
         store=failed; failed=1
       fi
     fi
-    if [ -f "$L/com.apple.wallpaper/.piano-aerials-on" ] || [ "$store" = failed ]; then
-      aerial_chosen=1
-    elif [ "$store" = "kept the user's" ]; then
-      # Fail open on unreadable stores and older installs without the read-only parser.
-      [ -x "$SYNC" ] && "$SYNC" --is-still "$i" || aerial_chosen=1
-    fi
-  else
-    aerial_chosen=1
   fi
   echo "still-wallpaper: uid $u: login picture $login, store $store"
 done
@@ -212,8 +203,6 @@ if [ -n "$Y" ] && { [ ! -e "$Y/Store/Index.plist" ] || replaces_choice "$Y/Store
   install -d $RO -m 755 "$Y" "$Y/Store" && install $RO -m 644 "$S/Index.plist" "$Y/Store/Index.plist" ||
     echo "still-wallpaper: the system's wallpaper store could not be written"
 fi
-[ "$saw_store" = 1 ] || aerial_chosen=1
-sysctl "machdep.piano_video_aerials=$aerial_chosen" >/dev/null 2>&1 || true   # a kernel without it: as before
 if [ -s "$NEED_FILE" ]; then
   ensure_stock_image
   while IFS= read -r id; do
@@ -223,7 +212,7 @@ if [ -s "$NEED_FILE" ]; then
 fi
 if [ "$MIGRATE" = 1 ] && [ "$saw_store" = 1 ] && [ "$failed" = 0 ]; then
   install -d $RO -m 755 "${STAMP%/*}" && install $RO -m 644 /dev/null "$STAMP" || true
-  if [ "$aerial_chosen" = 0 ] && [ -z "${PIANO_WALLPAPER_NOCHOWN:-}" ]; then
+  if [ "$wrote_store" = 1 ] && [ -z "${PIANO_WALLPAPER_NOCHOWN:-}" ]; then
     for pid in $(ps -axo pid=,comm= 2>/dev/null | awk '/\/(WallpaperAgent|WallpaperAerialsExtension)$|^(WallpaperAgent|WallpaperAerialsExtension)$/ {print $1}'); do
       kill -TERM "$pid" 2>/dev/null || true
     done

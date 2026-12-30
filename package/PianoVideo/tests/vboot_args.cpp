@@ -22,7 +22,7 @@ bool PE_parse_boot_argn(const char *key, void *out, size_t bytes)
   }
   return false;
 }
-volatile uint32_t piano_video_direct_mode, piano_video_vt_park_ms, piano_video_avc_wide, piano_video_aerials,
+volatile uint32_t piano_video_direct_mode, piano_video_vt_park_ms, piano_video_avc_wide,
     piano_video_codecs_mask, piano_video_vp9_native, piano_video_av1_native;
 #include "vboot_args.inc"
 
@@ -37,7 +37,7 @@ int main()
     ++cases;
   };
   expect("", true, true);
-  assert(gEnc.direct && decodeWide && decodeHevcL61 && piano_video_avc_wide && piano_video_aerials &&
+  assert(gEnc.direct && decodeWide && decodeHevcL61 && piano_video_avc_wide &&
          piano_video_codecs_mask == 3 && piano_video_av1_native && piano_video_vp9_native);
   expect("piano-video=6", true, true);
   expect("piano-video-enc=1 piano-video-enc=1 piano-video-vt-enc=1 piano-video-vt-enc=1 "

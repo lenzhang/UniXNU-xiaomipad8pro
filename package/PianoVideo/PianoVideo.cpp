@@ -65,7 +65,6 @@ extern uint64_t piano_video_direct_pool_pressure;
 extern uint64_t piano_video_direct_dbuf_unavailable;
 extern uint64_t piano_video_direct_missing_destination;
 extern volatile uint32_t piano_video_vt_park_ms;   // vt/PianoVideoVTHost.cpp (default 500 ms; piano-video-vt-park=N overrides, 0 = off)
-extern volatile uint32_t piano_video_aerials;      // vt/PianoVideoVTHost.cpp: 0 refuses the aerial wallpaper's decoders
 extern volatile uint32_t piano_video_codecs_mask;  // VT offers VP9 on bit 0 and AV1 on bit 1.
 // The VP9 native override can return an offered VP9 candidate to the diagnostic stub.
 extern volatile uint32_t piano_video_vp9_native;
@@ -142,7 +141,6 @@ void readArgs()
   __atomic_store_n(&decodeHevcL61, bootArg("piano-video-hevc-l61", 1) == 1, __ATOMIC_RELAXED);
   __atomic_store_n(&piano_video_direct_mode, directBootSetting(), __ATOMIC_RELEASE);
   __atomic_store_n(&piano_video_vt_park_ms, clampArg("piano-video-vt-park", 500, 60000), __ATOMIC_RELEASE);
-  __atomic_store_n(&piano_video_aerials, clampArg("piano-video-aerials", 1, 1), __ATOMIC_RELEASE);
   __atomic_store_n(&piano_video_avc_wide, clampArg("piano-video-avc-wide", 1, 1), __ATOMIC_RELEASE);
   __atomic_store_n(&piano_video_codecs_mask, clampArg("piano-video-codecs", kDefaultVideoCodecsMask, 3), __ATOMIC_RELEASE);
   __atomic_store_n(&piano_video_vp9_native, clampArg("piano-video-vp9-native", kDefaultVp9Native, 1), __ATOMIC_RELEASE);
