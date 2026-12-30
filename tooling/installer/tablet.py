@@ -95,6 +95,12 @@ UPDATING = (
     'Android has not finished a system update on userdata (nothing written): '
     'start Android, wait until the update finishes, then try again.'
 )
+UPDATING_AFTER_ERASE = (
+    '上次中断的旧版安装已清空 userdata，当时未合并完的澎湃 OS 更新无法继续：请先尝试重启进入澎湃 OS；'
+    '若无法进入，请返回选择「仅安装 macOS」，或线刷澎湃 OS 官方完整包（勿选 lock）后再装双系统。 / '
+    'Earlier interrupted install erased userdata during an unmerged Android OTA: '
+    'try booting Android; if it cannot start, choose macOS-only or flash stock full ROM (never lock).'
+)
 UNFINISHED = (
     'Android has not finished a system update, and this erases the part of it on userdata: '
     'Android will not start again until its full package has been flashed'
@@ -941,12 +947,31 @@ class TabletInstaller(Environment):
         installed = self.installed_layout()
         return installed is None or 'android' in LAYOUT_SYSTEMS.get(installed, ())
 
-    def check_slot(self, android, keep):
+    def _interrupted_install_erased_userdata(self, esp=None):
+        """Whether an earlier unfinished UniXNU install already partitioned GPT or erased userdata."""
+        esp = self.read_esp() if esp is None else esp
+        completed = (esp.get('state') or {}).get('completed') or ()
+        if 'erase:userdata' in completed:
+            return True
+        return (self.existing in ('macos', 'linux-macos', 'windows-macos', 'windows-linux-macos') and
+                not (esp.get('version') or esp.get('adopted')))
+
+    def _slot_a_whole(self):
+        return slots.whole(lambda name: self.path('/dev/disk/by-partlabel/' + name), 'a')
+
+    def check_slot(self, android, keep, esp=None):
         """Whether the Android of a layout that includes ANDROID starts afterwards from slot A without userdata (unless KEEP).
         Slot B's boot partitions are never written."""
         if android and not keep:
             need(self.android != 'b', ON_B)
-            need(self.android != 'updating', UPDATING)
+            if self.android == 'updating':
+                if self._interrupted_install_erased_userdata(esp):
+                    if self._slot_a_whole() is True:
+                        print('misc holds a stale Virtual-A/B record after userdata was already formatted; '
+                              'slot A in super is whole, proceeding', flush=True)
+                        return
+                    raise ValueError(UPDATING_AFTER_ERASE)
+                raise ValueError(UPDATING)
         if android and self.android == 'b':
             print('Android is in slot B: its entry in the boot menu does not start it', flush=True)
         elif android and self.android == 'unknown':
@@ -975,7 +1000,7 @@ class TabletInstaller(Environment):
     def restore_images(self, backup, record):
         """The directory of the boot images that go with the Android in slot A; None for one in slot B, which has its own."""
         if self.android == 'updating':
-            need(not self.holds_android(), UPDATING)
+            need(not self.holds_android() or self._interrupted_install_erased_userdata(), UPDATING)
             print(UNFINISHED, flush=True)
         if self.android == 'b':
             return None
@@ -1346,7 +1371,7 @@ class TabletInstaller(Environment):
             self.state['completed'] = [key for key in self.state['completed'] if key not in again]
             self.save_state()
         else:
-            self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep)
+            self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep, esp=esp)
             merge_info = None
             if keep:
                 new, merge_info = self._prepare_shared_transition()

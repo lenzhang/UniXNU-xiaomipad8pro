@@ -507,7 +507,7 @@ class Transactions(Case):
         self.check(t, 'macos')
 
     def test_slot_b_and_updating_refuse_keep_android_before_any_write_and_allow_other_modes(self):
-        self.assertLessEqual(max(len(tablet.ON_B), len(tablet.UPDATING)), 300)
+        self.assertLessEqual(max(len(tablet.ON_B), len(tablet.UPDATING), len(tablet.UPDATING_AFTER_ERASE)), 300)
         for slot, reason in (('b', 'Android is in slot B'), ('updating', 'has not finished a system update'), ('unknown', None)):
             for mode, chosen in (('install', 'android-macos'), ('install', 'android-windows-macos'),
                                  ('install', 'android-linux-macos'), ('install', 'macos'), ('install', 'linux-macos'),
@@ -526,6 +526,65 @@ class Transactions(Case):
                     else:
                         app.run()
                         self.check(t, chosen or 'android-macos', '0.3.0' if mode == 'update' else '0.2.0')
+
+    def test_interrupted_v100_install_with_updating_misc_recovers_when_slot_a_whole_and_explains_when_unmerged(self):
+        import test_slots
+
+        def make_interrupted_v100(slot_a_whole):
+            t = self.tablet()
+            # Run a v1.0.0-shaped layout (carrying shared_data, before v1.2.0 dropped Shared and added macos_nvram),
+            # stopping during assemble:macos_data AFTER GPT rewrite, ESP format and erase:userdata completed.
+            old_app = self.app(t, 'install', 'android-macos', sizes={'shared': 8})
+            old_app.assembly_module = dict(old_app.assembly(), assemble=lambda **_kw: (_ for _ in ()).throw(Stop('assemble')))
+            with self.assertRaises(Stop):
+                old_app.run()
+            saved = json.loads(t.files()[tablet.STATE].decode())
+            self.assertIn('erase:userdata', saved['completed'])
+            # Drop macos_nvram from GPT (as v1.0.0 had no macos_nvram) so v1.2.0 start(esp) returns None (resumed=False).
+            if 'macos_nvram' in t.parts:
+                nvram_num = t.parts['macos_nvram']['number']
+                disks.Gpt(t.disk).sgdisk(f'--delete={nvram_num}')
+                t.table = None
+                t.sysfs()
+            # Populate super + vbmeta_a + vbmeta_system_a and set slots line to android=updating (misc 0x56740AB0).
+            written = '1' if slot_a_whole else ({name: '1' for name in test_slots.PARTITIONS} | {'vendor': '2'})
+            by_label = t.root / 'dev/disk/by-partlabel'
+            for slot, ver in (('a', '1'), ('b', '2')):
+                for img_name, pnames in (('vbmeta', ('vendor_dlkm', 'vendor')), ('vbmeta_system', ('system', 'product'))):
+                    descs = [test_slots.hashtree(ver, n) for n in pnames]
+                    if img_name == 'vbmeta':
+                        descs.append(test_slots.hash_descriptor(ver))
+                    (by_label / f'{img_name}_{slot}').write_bytes(test_slots.vbmeta(descs))
+            geo = test_slots.struct.pack('<II32sIII', 0x616C4467, 52, b'', test_slots.METADATA, 3, test_slots.PAGE).ljust(test_slots.PAGE, b'\0')
+            data = b''.join(n.encode().ljust(test_slots.PAGE, b'\0') for n in test_slots.PARTITIONS)
+            trees = b''.join(test_slots.tree(written[n] if isinstance(written, dict) else written, n)
+                             for n in test_slots.PARTITIONS)
+            (by_label / 'super').write_bytes(
+                (bytes(test_slots.PAGE) + 2 * geo + test_slots.metadata('a') + test_slots.metadata('b')).ljust(
+                    test_slots.FIRST * test_slots.PAGE, b'\0') + data + trees)
+            self.assertIs(tablet.slots.whole(lambda n: by_label / n, 'a'), slot_a_whole)
+            t.slots = tablet_files.slots_line(t.triplet['vendor_boot_a'], android='updating')
+            t.cut = None
+            t.changes = 0
+            t.log.clear()
+            return t
+
+        # Case 2a: userdata was already erased by v1.0.0 AND slot A in super is whole -> proceeds and finishes dual-boot install!
+        t_whole = make_interrupted_v100(slot_a_whole=True)
+        self.app(t_whole, 'install', 'android-macos').run()
+        self.check(t_whole, 'android-macos')
+        self.assertNotIn('shared_data', t_whole.parts)
+
+        # Case 2b: userdata was already erased by v1.0.0 AND slot A in super is NOT whole -> gives accurate recovery guidance
+        # (never claiming "nothing written"), while allowing macOS-only install as advised!
+        t_broken = make_interrupted_v100(slot_a_whole=False)
+        before_parts = dict(t_broken.parts)
+        with self.assertRaisesRegex(ValueError, 'Earlier interrupted install erased userdata during an unmerged Android OTA') as ctx:
+            self.app(t_broken, 'install', 'android-macos').run()
+        self.assertNotIn('nothing written', str(ctx.exception))
+        self.assertEqual((t_broken.log, t_broken.parts), ([], before_parts))
+        self.app(t_broken, 'install', 'macos').run()
+        self.check(t_broken, 'macos')
 
     def test_restore_android_on_slot_b_leaves_boot_partitions_and_refuses_stale_backup(self):
         # 1) Slot B restore-android restores stock GPT and erases userdata/metadata without writing any boot_* partition.
