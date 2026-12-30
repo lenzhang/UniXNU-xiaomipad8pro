@@ -216,6 +216,69 @@ void missedDeadline()
   EXPECT(gT->readback_[1].requested(), 0);
   EXPECT(gT->retry_[1].uncertain(), true);
 }
+
+void dramHoldSysctl()
+{
+  auto it = hostSysctls.find("piano_dram_hold_ms");
+  EXPECT(it != hostSysctls.end(), true);
+  if (it == hostSysctls.end()) return;
+  sysctl_oid *oid = it->second;
+  EXPECT((unsigned(oid->oid_kind) & CTLFLAG_ANYBODY) != 0, true);
+  EXPECT((unsigned(oid->oid_kind) & CTLFLAG_RW) == CTLFLAG_RW, true);
+
+  auto readHold = [&]() {
+    int out = -1;
+    sysctl_req r{&out, sizeof out, 0, nullptr, 0};
+    EXPECT(oid->oid_handler(oid, nullptr, 0, &r), 0);
+    return out;
+  };
+  auto writeHold = [&](int in) {
+    int out = -1;
+    sysctl_req r{&out, sizeof out, 0, &in, sizeof in};
+    return oid->oid_handler(oid, nullptr, 0, &r);
+  };
+
+  // Throttled cluster levels (e.g. level 3 -> 960 / 1689.6 MHz) sit well below Sm8750BandwidthHighestPeak.
+  gPd[0].set = 3;
+  gPd[1].set = 3;
+  EXPECT(readHold(), 0);
+  EXPECT(cpuMemoryKbps(0) < Sm8750BandwidthHighestPeak, true);
+  EXPECT(cpuMemoryKbps(1) < Sm8750BandwidthHighestPeak, true);
+
+  // Out-of-range writes return EINVAL.
+  EXPECT(writeHold(-1), EINVAL);
+  EXPECT(writeHold(10001), EINVAL);
+  EXPECT(readHold(), 0);
+
+  // Active lease lifts both clusters' memory peak to Sm8750BandwidthHighestPeak, arms delayed call, and reports dram_hold_ms.
+  EXPECT(writeHold(4000), 0);
+  EXPECT(readHold(), 4000);
+  EXPECT(cpuMemoryKbps(0), Sm8750BandwidthHighestPeak);
+  EXPECT(cpuMemoryKbps(1), Sm8750BandwidthHighestPeak);
+  EXPECT(hostDelayedCalls.count(gDramHoldCall), 1u);
+  EXPECT(writeHold(10001), EINVAL);
+  EXPECT(readHold(), 4000);
+
+  char stateBuf[512] = {};
+  perfStateCpuBus(stateBuf, sizeof stateBuf, 0);
+  EXPECT(std::strstr(stateBuf, "dram_hold_ms=4000") != nullptr, true);
+
+  // Expiry callback drops peak override without any cluster clock change.
+  w.now += 4000 * kMs;
+  gDramHoldCall->func(nullptr, nullptr);
+  EXPECT(readHold(), 0);
+  EXPECT(gDramHold.expiries(), 1u);
+  EXPECT(cpuMemoryKbps(0) < Sm8750BandwidthHighestPeak, true);
+
+  // System sleep (park) clears an active lease and cancels the delayed expiry call.
+  EXPECT(writeHold(5000), 0);
+  EXPECT(cpuMemoryKbps(0), Sm8750BandwidthHighestPeak);
+  gT->setPowerState(pianopower::kOff, nullptr);
+  EXPECT(readHold(), 0);
+  EXPECT(hostDelayedCalls.count(gDramHoldCall), 0u);
+  EXPECT(cpuMemoryKbps(0) < Sm8750BandwidthHighestPeak, true);
+  gT->setPowerState(pianopower::kOn, nullptr);
+}
 }  // namespace
 
 int main()
@@ -232,6 +295,7 @@ int main()
   invalidRange();
   refusal();
   missedDeadline();
+  dramHoldSysctl();
   if (result.failed[0]) std::printf("model failure: %s\n", result.failed);
   EXPECT(result.failed[0], 0);
   std::printf("scene: %u checks, %u failures\n", sceneChecks, failures);

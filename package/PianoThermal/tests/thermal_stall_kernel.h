@@ -286,17 +286,33 @@ using thread_call_t = thread_call *;
 using thread_call_param_t = void *;
 constexpr int THREAD_CALL_PRIORITY_HIGH = 0, THREAD_CALL_OPTIONS_ONCE = 1;
 inline std::vector<thread_call_t> hostCalls;
+inline std::map<thread_call_t, uint64_t> hostDelayedCalls;
 inline thread_call_t thread_call_allocate_with_options(void (*f)(void *, void *), void *arg, int, int) { return new thread_call{f, arg}; }
 inline boolean_t thread_call_enter(thread_call_t c)
 {
   if (hostSpin) { std::printf("a thread call entered under a spin lock\n"); std::abort(); }
+  hostDelayedCalls.erase(c);
   const bool was = c->pending;
   if (!was) hostCalls.push_back(c);
   c->pending = true;
   return was;
 }
-inline boolean_t thread_call_cancel_wait(thread_call_t c) { std::erase(hostCalls, c); c->pending = false; return true; }
-inline boolean_t thread_call_free(thread_call_t c) { delete c; return true; }
+inline boolean_t thread_call_enter_delayed(thread_call_t c, uint64_t deadline)
+{
+  if (hostSpin) { std::printf("a thread call entered under a spin lock\n"); std::abort(); }
+  const bool was = c->pending || hostDelayedCalls.count(c) != 0;
+  hostDelayedCalls[c] = deadline;
+  return was;
+}
+inline boolean_t thread_call_cancel(thread_call_t c)
+{
+  const bool was = c->pending || hostDelayedCalls.erase(c) != 0;
+  std::erase(hostCalls, c);
+  c->pending = false;
+  return was;
+}
+inline boolean_t thread_call_cancel_wait(thread_call_t c) { return thread_call_cancel(c); }
+inline boolean_t thread_call_free(thread_call_t c) { hostDelayedCalls.erase(c); delete c; return true; }
 
 // ---- the scheduler's callbacks
 constexpr unsigned PERFCONTROL_CLASS_IDLE = 1, PERFCONTROL_CLASS_BACKGROUND = 4, PERFCONTROL_CLASS_UTILITY = 5;
@@ -331,8 +347,8 @@ struct sysctl_oid {
 inline sysctl_oid_list sysctl__machdep_children;
 inline std::map<std::string, sysctl_oid *> hostSysctls;
 inline void sysctl_register_oid(sysctl_oid *o) { hostSysctls[o->oid_name] = o; }
-constexpr unsigned CTLTYPE_INT = 2, CTLTYPE_STRING = 3, CTLFLAG_RD = 0x80000000, CTLFLAG_RW = 0xc0000000, CTLFLAG_LOCKED = 0x800000,
-                   CTLFLAG_OID2 = 0x400000;
+constexpr unsigned CTLTYPE_INT = 2, CTLTYPE_STRING = 3, CTLFLAG_RD = 0x80000000, CTLFLAG_RW = 0xc0000000, CTLFLAG_ANYBODY = 0x10000000,
+                   CTLFLAG_LOCKED = 0x800000, CTLFLAG_OID2 = 0x400000;
 constexpr int OID_AUTO = -1, SYSCTL_OID_VERSION = 1;
 inline int SYSCTL_OUT(sysctl_req *r, const void *p, size_t n)
 {

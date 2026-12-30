@@ -104,6 +104,7 @@
 #include "ThermalPressure.h"
 #include "PowerMode.h"
 #include "PianoThermalIrq.h"
+#include "DramHoldLease.h"
 #include "PianoCpuIcc.h"
 #include "../PianoPower/CpuIcc.h"
 #include "../PianoA830/adreno830/platform/sm8750/Sm8750BandwidthVotes.h"
@@ -816,9 +817,17 @@ struct PerfDomain {
   int32_t jnControlDeci;
 };
 PerfDomain gPd[kDomains];
-// What a cluster needs of the memory at its clock (cpuBus::Peak). One the firmware has not described needs the least.
+DramHoldLease gDramHold;
+uint64_t gDramHoldDeadlineTicks;
+IOLock *gDramHoldLock;
+thread_call_t gDramHoldCall;
+struct sysctl_oid gDramHoldOid;
+// What a cluster needs of the memory at its clock (cpuBus::Peak), or the top peak while a hold lease is live.
+// Lock-free: called under Sm8750ClusterVotes' spin lock, including from scheduler callbacks.
 uint32_t cpuMemoryKbps(unsigned d)
 {
+  const uint64_t deadline = __atomic_load_n(&gDramHoldDeadlineTicks, __ATOMIC_ACQUIRE);
+  if (deadline && mach_absolute_time() < deadline) return Sm8750BandwidthHighestPeak;
   const auto &pd = gPd[d];
   const uint32_t level = __atomic_load_n(&pd.set, __ATOMIC_RELAXED);
   return Sm8750ClusterMemoryKbps(d, level < pd.count ? pd.khz[level] : 0);
@@ -1199,6 +1208,59 @@ int sysctlPerfMax(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
   return 0;
 }
 
+void dramHoldExpireCall(thread_call_param_t, thread_call_param_t)
+{
+  const uint64_t now = mach_absolute_time();
+  uint64_t d = __atomic_load_n(&gDramHoldDeadlineTicks, __ATOMIC_ACQUIRE);
+  while (d && now >= d &&
+         !__atomic_compare_exchange_n(&gDramHoldDeadlineTicks, &d, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+  }
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(now, &ns);
+  (void)gDramHold.remainingMs(ns / 1000000ull);
+  cpuBus::need();
+}
+
+void clearDramHold()
+{
+  if (gDramHoldLock) IOLockLock(gDramHoldLock);
+  __atomic_store_n(&gDramHoldDeadlineTicks, 0ull, __ATOMIC_RELEASE);
+  gDramHold.clear(nowNs() / 1000000ull);
+  if (gDramHoldCall) thread_call_cancel(gDramHoldCall);
+  if (gDramHoldLock) IOLockUnlock(gDramHoldLock);
+}
+
+int sysctlDramHoldMs(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
+  int value = int(gDramHold.remainingMs(nowNs() / 1000000ull));
+  const int status = sysctl_handle_int(oid, &value, 0, req);
+  if (status || !req->newptr) return status;
+  if (value < 0 || value > int(DramHoldLease::kMaxHoldMs))
+    return gDramHold.set(value, nowNs() / 1000000ull);
+  if (gDramHoldLock) IOLockLock(gDramHoldLock);
+  const uint64_t nowTicks = mach_absolute_time();
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(nowTicks, &ns);
+  const int err = gDramHold.set(value, ns / 1000000ull);
+  if (!err) {
+    if (value > 0) {
+      uint64_t deltaTicks = 0;
+      nanoseconds_to_absolutetime(uint64_t(uint32_t(value)) * 1000000ull, &deltaTicks);
+      const uint64_t deadlineTicks = nowTicks + deltaTicks;
+      __atomic_store_n(&gDramHoldDeadlineTicks, deadlineTicks, __ATOMIC_RELEASE);
+      if (gDramHoldCall) thread_call_enter_delayed(gDramHoldCall, deadlineTicks);
+    } else {
+      __atomic_store_n(&gDramHoldDeadlineTicks, 0ull, __ATOMIC_RELEASE);
+      if (gDramHoldCall) thread_call_cancel(gDramHoldCall);
+    }
+  }
+  if (gDramHoldLock) IOLockUnlock(gDramHoldLock);
+  if (err) return err;
+  cpuBus::need();
+  return 0;
+}
+
 int sysctlPerfInt(struct sysctl_oid *oid, void *, int which, struct sysctl_req *req)
 {
   if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
@@ -1289,6 +1351,7 @@ __attribute__((noinline)) int perfStateCpuBus(char *buf, size_t size, int at)
   if (bus.ready)
     at = catf(buf, size, at, " mc0_width_unit_y=%u/%u/%u sh0_width_unit_y=%u/%u/%u",
               bus.mc0.width, bus.mc0.unit, bus.mc0.peak, bus.sh0.width, bus.sh0.unit, bus.sh0.peak);
+  at = catf(buf, size, at, " dram_hold_ms=%u", gDramHold.remainingMs(nowNs() / 1000000ull));
   return at;
 }
 int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -1458,6 +1521,11 @@ void registerPerf()
        "PerfMax: bit 0 adaptive base, bit 1 check at 250 ms, bit 2 confirm Prime at 125 ms, bit 3 retry top with backoff. Default 0");
   fill(gPerfMaxOid, "piano_cpufreq_perf_max", rw, sysctlPerfMax, 0, "I",
        "Guarded CPU ceiling requests: 0 adaptive; 1 active for 1800 s; 2+ lease seconds, capped at 1800; reads active 0/1; root writes");
+  if (!gDramHoldCall)
+    gDramHoldCall = thread_call_allocate_with_options(dramHoldExpireCall, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+  fill(gDramHoldOid, "piano_dram_hold_ms", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2,
+       sysctlDramHoldMs, 0, "I",
+       "Unprivileged DRAM and LLCC peak hold lease in ms (0 releases, 1..10000 holds, reads remaining ms)");
   for (unsigned d = 0; d < kDomains; ++d)
     fill(gHispeedOid[d], d ? "piano_cpufreq_hispeed1" : "piano_cpufreq_hispeed0", rw, sysctlHispeed, int(d), "I",
          "CPU hispeed threshold in MHz; 0 restores boot/profile default; reads effective MHz; root writes");
@@ -2222,6 +2290,7 @@ IOReturn PianoThermal::setPowerState(unsigned long state, IOService *)
   const bool parked = threadParked_;
   IOLockUnlock(sleepLock_);
   if (s.park) {
+    clearDramHold();
     cpuBus::park();
     int masked = 0;
     if (s.mask) sleep_.maskResult(masked = piano_thermal_suspend_prepare());
@@ -2245,8 +2314,10 @@ IOReturn PianoThermal::setPowerState(unsigned long state, IOService *)
 
 void PianoThermal::systemWillShutdown(IOOptionBits specifier)
 {
-  if (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart)
+  if (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart) {
     gPerfMax.permit(PerfMaxLease::awake, false);
+    clearDramHold();
+  }
   IOService::systemWillShutdown(specifier);
 }
 
@@ -2288,6 +2359,7 @@ bool PianoThermal::start(IOService *provider)
     setProperty("piano-thermal-profiles", uint64_t(kProfileMax), 32);   // mode 3 (High Power) is taken
   }
   gThermalLogLock = IOLockAlloc();
+  gDramHoldLock = IOLockAlloc();
   sleepLock_ = IOLockAlloc();
   // The poll runs outside this lock. Knob writes release it before kicking
   // the poll or copying sysctl results to userspace.
@@ -2362,6 +2434,8 @@ void PianoThermal::stop(IOService *provider)
     while (threadRunning_) IOLockSleep(sleepLock_, &threadRunning_, THREAD_UNINT);
     IOLockUnlock(sleepLock_);
   }
+  clearDramHold();
+  if (gDramHoldCall) thread_call_cancel_wait(gDramHoldCall);
   unregisterPerfcontrol(sched_);
   pressure_.stop(*this);
   IOService::stop(provider);

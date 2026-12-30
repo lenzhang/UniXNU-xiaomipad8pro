@@ -304,6 +304,7 @@ using knobs::kPerfTickMinMs;
 using knobs::kPerfTickMaxMs;
 static knobs::Table gCpuKnobs(knobs::kCpuKnobs);
 static uint32_t clampU(uint32_t v, uint32_t lo, uint32_t hi) { return v < lo ? lo : v > hi ? hi : v; }
+static uint64_t gDramHoldDeadlineTicks;
 static void readCpuKnobs();
 #define THERMAL_EVENTS_GLOBALS
 #include "thermal_events.inc"               // adaptiveGovernor .. domainBusy

@@ -32,7 +32,7 @@ package('PianoIR', 'enc', 'c')
 package('PianoIR', 'ir gpi setpower')
 package('PianoPolicy', 'sched')
 package('PianoPower', 'critical wake_on_plug')
-package('PianoThermal', 'cpu_icc governor_delivery junction schedutil stall_watch stepwise cluster_votes full_idle')
+package('PianoThermal', 'cpu_icc dram_hold governor_delivery junction schedutil stall_watch stepwise cluster_votes full_idle')
 package('PianoUsbHost', 'ucsi xhcihost')
 package('PianoWifi', 'addba_churn awdl_control awdl_core awdl_engine awdl_ring irq_sleep msix wifi_link_quality datapath datapath_vht pcie_sleep')
 NATIVE['package/PianoA830/board/tests/test_gpu_gmu14_replay.cpp'] = 'board'

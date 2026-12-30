@@ -904,8 +904,18 @@ that time. Two thread calls send it; the thermal thread never waits for the RSC.
 No vote stands while the thermal thread forbids it (critical, a cut, a hot battery, an invalid sensor, an unresolved SCMI request:
 `cpuicc::voteAllowed`) or across a system sleep, which waits for the withdrawal. The vote is this client's part of the shared RPMh words
 (SH1, SH0, MC0, ACV), so the GPU's, the display's and the DSPs' stand beside it. `machdep.piano_cpufreq_state` shows it as
-`cpu_bcm=1 ready=1 want_kBps= applied_kBps= changes= failures= park_failures= error=` with the MC0 and SH0 fields.
+`cpu_bcm=1 ready=1 want_kBps= applied_kBps= changes= failures= park_failures= error=` with the MC0 and SH0 fields and
+`dram_hold_ms=`.
 `piano-cpufreq-mem-bcm=0` leaves the clusters without a vote.
+
+An unprivileged workload whose memory bandwidth saturates LLCC and DDR even after thermal throttling lowers the CPU clocks
+(such as sustained all-core LLM inference in `DirectInfer` or `llama.cpp`) may hold the CPU clusters' memory request at
+`Sm8750BandwidthHighestPeak` (`4761 * 4000` kB/s across both `SH0` and `MC0`) through `machdep.piano_dram_hold_ms`
+(`CTLFLAG_ANYBODY`, `DramHoldLease.h`): writing `1..10000` replaces the hold window in milliseconds from now (renewed while the
+workload runs, shortened by a smaller write, or released immediately by `0`; values outside `0..10000` return `EINVAL` without
+altering an active lease), and reading returns the remaining milliseconds (`0..10000`). A delayed thread call wakes the voter at
+expiry so the 64 ms step-down starts even when the CPU clocks have not moved. System sleep clears any active lease, and the
+`Votes::Heat` (`cpuicc::voteAllowed` false on critical / battery 48–55 C) and `Votes::Sleep` withdrawals sit above the lease.
 
 ### 14. The stock-level CPU policy: `machdep.piano_cpufreq_perf` (2026-11-22)
 
