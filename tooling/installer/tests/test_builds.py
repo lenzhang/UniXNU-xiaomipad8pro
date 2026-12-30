@@ -117,6 +117,16 @@ class Builds(Case):
                 self.assertEqual(taken[1], sums)
                 self.assertEqual([p.name[-8:] for p in (t.data('esp') / tablet.environment.DIR).iterdir() if (p / 'Image').is_file()], taken[:1])
 
+    def test_the_running_build_from_a_cache_installs_when_the_release_has_another(self):
+        """installer.img and the archives are the running build's own here; what the release page has does not matter then."""
+        def change(t):
+            t.changes = 0
+        with mock.patch.object(assembly.network, 'released_initramfs', lambda url: 'f' * 64), \
+                mock.patch.object(assembly.network, 'release_sums', lambda url: {'installer.img': 'e' * 64}), \
+                mock.patch.object(assembly.network, 'github_sums', lambda url: {'installer.img': 'e' * 64}):
+            t = self.allowed(FUTURE, 'android-macos', change=change)
+        self.assertEqual([p.name[-8:] for p in (t.data('esp') / tablet.environment.DIR).iterdir() if (p / 'Image').is_file()], ['a1' * 4])
+
     def test_a_partition_behind_userdata_that_nobody_knows_installs(self):
         def more(t):
             data = t.parts['userdata']

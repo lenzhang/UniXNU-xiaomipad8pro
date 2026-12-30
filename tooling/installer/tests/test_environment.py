@@ -28,6 +28,7 @@ from unittest import mock
 
 INSTALLER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALLER))
+import assembly  # noqa: E402
 import environment  # noqa: E402
 from hyperos_builds import newc  # noqa: E402
 from layout import Refusal  # noqa: E402
@@ -297,6 +298,36 @@ class OnTheEsp(unittest.TestCase):
         same = self.open(self.tablet(directory=None))
         same.fetch_env(None)
         self.assertEqual((same.environment, same.release_sums), ((OLD.directory, OLD.line), None))
+
+    def test_a_cache_with_the_running_build_installs_whatever_the_release_has(self):
+        """The computer or a USB disk brought the running build whole; the release page has another build of the version now. Nothing of the
+        page is needed, or asked for."""
+        self.server.files['/old/installer.img'] = Release(OLD.version, b'published').image
+        cache, names = self.dir / 'cache', ['piano-prebuilt-kernel.tar.zst', 'piano-prebuilt-kexts.tar.zst', 'piano-prebuilt-setup.tar.zst']
+        cache.mkdir()
+        (cache / 'installer.img').write_bytes(OLD.image)
+        for name in names:
+            (cache / name).write_bytes(b'running ' + name.encode())
+            self.server.files['/old/' + name] = b'published ' + name.encode()
+        own = self.dir / 'prebuilt.sha256'
+        own.write_text(''.join(f'{sha((cache / name).read_bytes())}  {name}\n' for name in names))
+        published = {name: sha(self.server.files['/old/' + name]) for name in ('installer.img', *names)}
+        release = types.SimpleNamespace(source=self.base + '/old', sums=own, names=names, out=self.dir / 'out')
+        for place in ('HOST_CACHE_DIR', 'usb'):
+            folders = {'include_internal': True, 'include_usb': True}
+            with self.subTest(place), mock.patch.object(network, 'release_sums', lambda url: published), \
+                    mock.patch.object(network, 'github_sums', lambda url: published), \
+                    mock.patch.object(network, 'released_initramfs', lambda url: 'f' * 64), \
+                    mock.patch.object(transfer, 'HOST_CACHE_DIR', cache) if place == 'HOST_CACHE_DIR' else \
+                    mock.patch.object(transfer, '_iter_cache_folders', lambda **where: iter([cache] if where == folders else [])):
+                self.server.asked.clear()
+                folder = self.tablet(directory=None)
+                tablet = self.open(folder)
+                tablet.fetch_env(None)
+                self.assertEqual((tablet.environment, tablet.release_sums), ((OLD.directory, OLD.line), None))
+                taken = assembly.archives(release, self.dir / f'taken-{place}', transfer.Progress(None, 'download', 0))
+                self.assertEqual([(taken / name).read_bytes() for name in names], [b'running ' + name.encode() for name in names])
+                self.assertEqual((release.sums, self.server.asked), (own, []))
 
     def test_another_build_that_is_not_what_it_says_is_not_taken(self):
         for record, what in ((dict(version='0.2.0-dp9'), 'version'), (dict(kernel_sha256='0' * 64), 'Image'), (dict(dtb_sha256='0' * 64), 'piano.dtb')):
