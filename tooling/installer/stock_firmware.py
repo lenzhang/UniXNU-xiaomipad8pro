@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 from board import REPO
+from layout import Refusal, note
 import slots
 
 SETS = REPO / 'firmware/known-sets'
@@ -223,6 +224,13 @@ MIN_STOCK_FIRMWARE_BYTES = 64
 ELF_STOCK_NAMES = frozenset({'vpu35_4v.mbn', 'vpu35_4v_unsigned.mbn', 'gen80000_zap.mbn'})
 
 
+# What macOS starts without, by the last part of its name, and what is missing then: the drivers check their images themselves and leave the
+# part alone. The GPU's files are not here: without them there is no picture.
+OPTIONAL = {'MCU_Upgrade.bin': 'keyboard-cover', 'novatek_nt36532_piano_fw_boe.bin': 'touch-boe',
+            'novatek_nt36532_piano_fw_csot.bin': 'touch-csot', 'fs19xx.fsm': 'loudspeakers', 'vpu35_4v.mbn': 'video-decoder'}
+ABSENT = bytes(MIN_STOCK_FIRMWARE_BYTES)   # in the place of an embedded image the tablet does not have: no driver takes it for one
+
+
 def matches(row, data):
     return data is not None and len(data) == row['bytes'] and hashlib.sha256(data).hexdigest() == row['sha256']
 
@@ -264,7 +272,11 @@ def installed_set(reader):
     def cached_read(sample_row):
         path = sample_row['path']
         if path not in cache:
-            cache[path] = reader.read(sample_row)
+            try:
+                cache[path] = reader.read(sample_row)
+            except (ValueError, RuntimeError, OSError) as error:   # a partition that is not there or does not mount has no files
+                note('android-partition', path=path, error=str(error)[:200])
+                cache[path] = None
         return cache[path]
 
     scores = [0] * len(known)
@@ -302,24 +314,30 @@ def installed_set(reader):
         print(f'stock_firmware: all vendor/odm digests are newer than known sets; falling back to {known[best]["id"]}',
               flush=True)
         return dict(known[best])
-    raise ValueError('The Android on this tablet is none this version knows (' + ', '.join(one['id'] for one in known) +
-                     '): its drivers\' files cannot be told apart. Update or restore Android and try again')
+    # A later Android that keeps some of its files elsewhere: collect() tells which of those that are needed it does not have.
+    newest = max(known, key=lambda one: one['id'])
+    note('android-firmware-set', taken=newest['id'])
+    return dict(newest)
 
 
 def collect(reader, known, names, digests=()):
     """{key: bytes}: NAMES, by the last part of each, and DIGESTS, {path: SHA-256} of files a kernel collection asks for.
     Each requested file is accepted when it matches ANY known set (with unit-signed 'informational' files checked by byte
-    length), updating known['short_name'] / known['id'] to whichever set matched more files, and failing only if an actually
-    required driver firmware binary matches no known set."""
+    length) or is sound by its structure, updating known['short_name'] / known['id'] to whichever set matched more files. One of OPTIONAL
+    that is neither is left out and logged; without another, macOS has no picture, and that is refused."""
     candidates = [known, *(one for one in sets() if one.get('id') != known.get('id'))]
     by_name_sets = [{row['name']: row for row in one.get('files', ()) if row.get('path')} for one in candidates]
     by_digest_sets = [{row['sha256']: row for row in one.get('files', ()) if row.get('path')} for one in candidates]
-    read_cache = {}
+    read_cache, failed = {}, {}
 
     def cached_read(row):
         path = row['path']
         if path not in read_cache:
-            read_cache[path] = reader.read(row)
+            try:
+                read_cache[path] = reader.read(row)
+            except (ValueError, RuntimeError, OSError) as error:
+                failed[path] = ' '.join(str(error).split())[:200]
+                read_cache[path] = None
         return read_cache[path]
 
     wanted = [(name, [table.get(Path(name).name) for table in by_name_sets]) for name in names]
@@ -353,8 +371,17 @@ def collect(reader, known, names, digests=()):
             missing.append(key)
         else:
             found[key] = matched_data
-    if missing:
-        raise ValueError(f'Android\'s partitions ({known["id"]}) do not hold {", ".join(sorted(missing))}')
+    for path, error in failed.items():
+        note('android-partition', path=path, error=error)
+    for key in sorted(missing):
+        if part := OPTIONAL.get(Path(key).name):
+            note('android-file', file=key, without=part)
+    if missing := sorted(key for key in missing if Path(key).name not in OPTIONAL):
+        names = ', '.join(missing)
+        raise Refusal(f'平板的安卓系统里没有显卡启动所需的文件：{names}。请先进入安卓确认它能正常开机（进不去就刷官方完整包，切勿选择 lock），再重新安装。 / '
+                      f'Android\'s partitions ({known["id"]}) do not hold {names}, which the display needs. Start Android once (if it does '
+                      'not start, flash the official full package, never "lock"), then install again', 'android-files', missing=names,
+                      set=known['id'], errors='; '.join(failed.values()))
     if any(scores):
         best = max(range(len(candidates)), key=lambda idx: scores[idx])
         if scores[best] > scores[0]:

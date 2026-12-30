@@ -130,6 +130,20 @@ class Recipe(unittest.TestCase):
             self.assertFalse(any(fw_bytes[at:at + 64] in own for at in range(0, len(fw_bytes) - 64, 64)))
             self.assertEqual(recipe.rebuild(made, own, recipe.local(made, self.sources, tablet_dir), self.encoder), img)
             self.assertEqual(recipe.problems(self.output / 'made'), [])
+            # What a later Android has in its place: the volume fits or not, the image keeps its length and every other byte.
+            start, end, plain = recipe.volume(img)
+            at = plain.index(fw_bytes)
+            for other in (None, b'', fw_bytes[:-1], bytes(4096) + fw_bytes[4096:], noise(43, 8192)):
+                files = [other if row['source'] == recipe.TABLET_SOURCE else data
+                         for row, data in zip(made['files'], recipe.local(made, self.sources, tablet_dir))]
+                changed = recipe.rebuild(made, own, files, self.encoder)
+                self.assertEqual((len(changed), changed[:start], changed[end:]), (len(img), img[:start], img[end:]))
+                there = recipe.volume(changed)[2]
+                self.assertIn(there[at:at + 8192], (bytes(8192), other))
+                self.assertEqual((there[:at], there[at + 8192:]), (plain[:at], plain[at + 8192:]))
+            fits = recipe.rebuild(made, own, [bytes(4096) + fw_bytes[4096:] if row['source'] == recipe.TABLET_SOURCE else data
+                                              for row, data in zip(made['files'], recipe.local(made, self.sources, tablet_dir))], self.encoder)
+            self.assertIn(fw_bytes[4096:], recipe.volume(fits)[2])
 
 
 if __name__ == '__main__':

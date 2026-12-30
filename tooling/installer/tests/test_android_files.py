@@ -104,11 +104,12 @@ class Android(unittest.TestCase):
         self.assertTrue(all('-o ro' in part for c in self.shell.commands if 'mount -t' in c for part in c.split(';')[1].split('||')))
         self.assertEqual(list((self.root / 'run/stock').glob('*_a')), [])   # every mount is gone
 
-    def test_an_unknown_android_is_refused_and_unmounted(self):
+    def test_an_unknown_android_is_taken_for_the_newest_one_and_unmounted(self):
         self.put('vendor_a/firmware/gpu.fw', b'odd')
-        with mock.patch.object(stock_firmware, 'sets', lambda: [self.known(b'old'), self.known(b'new')]):
-            with self.assertRaisesRegex(ValueError, 'none this version knows'), stock_firmware.stock(self.shell) as reader:
-                stock_firmware.installed_set(reader)
+        old, new = self.known(b'old'), self.known(b'new')
+        old['id'], new['id'] = 'os3', 'os4'
+        with mock.patch.object(stock_firmware, 'sets', lambda: [new, old]), stock_firmware.stock(self.shell) as reader:
+            self.assertEqual(stock_firmware.installed_set(reader)['id'], 'os4')
         self.assertIn('umount /run/stock/vendor_a', self.shell.commands[-2])
         self.assertIn('dmsetup remove stock-vendor_a', self.shell.commands[-1])
 
@@ -474,11 +475,9 @@ class Android(unittest.TestCase):
 
             # Corrupt non-ELF vpu35_4v.mbn or oversized fs19xx.fsm is still rejected.
             self.put('odm_a/firmware/vpu35_4v.mbn', b'NOT_AN_ELF_HEADER' * 16)
-            with self.assertRaisesRegex(ValueError, 'do not hold vpu35_4v.mbn'):
-                stock_firmware.collect(reader, known, ['vpu35_4v.mbn'])
+            self.assertEqual(stock_firmware.collect(reader, known, ['vpu35_4v.mbn']), {})
             self.put('odm_a/firmware/fs19xx.fsm', b'X' * ((64 << 10) + 1))
-            with self.assertRaisesRegex(ValueError, 'do not hold fs19xx.fsm'):
-                stock_firmware.collect(reader, known, ['fs19xx.fsm'])
+            self.assertEqual(stock_firmware.collect(reader, known, ['fs19xx.fsm']), {})
 
 
 if __name__ == '__main__':

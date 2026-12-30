@@ -1954,6 +1954,7 @@ def _worker_run(spec):
         assemble=sim_assemble,
         update=sim_update,
         preflight=lambda: None,
+        check_firmware=lambda shell: None,   # the simulated Android has no GPU files; test_builds.py has them
         store_window=lambda first, pages, part: VirtualStoreWindow(part.name, (first - part.first) * PAGE, pages, first),
     )
 
@@ -2096,14 +2097,11 @@ def _worker_run(spec):
             len(fsm_ota), sha256_bytes(fsm_ota)
         )
 
-        # Corrupt non-ELF vpu35_4v.mbn must still be rejected
+        # A corrupt non-ELF vpu35_4v.mbn is not taken: the installation goes on without hardware video decoding
         (vt.root / 'stock_fs/odm_a/firmware/vpu35_4v.mbn').write_bytes(b'CORRUPT-NON-ELF-VPU' * 16)
         rejected_corrupt = False
         with stock_firmware.stock(shell) as reader:
-            try:
-                stock_firmware.collect(reader, dict(known), ['PianoVideo/vpu35_4v.mbn'])
-            except ValueError:
-                rejected_corrupt = True
+            rejected_corrupt = stock_firmware.collect(reader, dict(known), ['PianoVideo/vpu35_4v.mbn']) == {}
         assert rejected_corrupt, 'corrupt non-ELF vpu35_4v.mbn was not rejected'
         (vt.root / 'stock_fs/odm_a/firmware/vpu35_4v.mbn').write_bytes(vpu_ota)
 

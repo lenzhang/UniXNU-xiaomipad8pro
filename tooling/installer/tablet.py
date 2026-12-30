@@ -1576,6 +1576,7 @@ class TabletInstaller(Environment):
                 new = plan(self.table, self.args.layout, self.args.sizes)
             cmd = commands(self.table, new)
             pool(new.part(MACOS_NAME))   # room for a system, before anything is written
+            self.assembly()['check_firmware'](self.channel)
             if keep:
                 self.keep_installed_files()
             self.sensor_pack()
@@ -1783,6 +1784,7 @@ class TabletInstaller(Environment):
         self.adopt_identity(data, False)
         if not has_pack:
             self.sensor_pack()
+        self.assembly()['check_firmware'](self.channel)
         had_nvram = self.table.has(NVRAM_NAME)
         new, merge_info = self._prepare_shared_transition()
         if merge_info is not None:

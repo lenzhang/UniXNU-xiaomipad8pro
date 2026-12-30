@@ -249,7 +249,12 @@ def published(release, cache, rows, progress=None):
     if tablet_wanted:
         with stock_firmware.stock(release.shell) as reader:
             known = stock_firmware.installed_set(reader)
-            tablet_data = stock_firmware.collect(reader, known, tablet_wanted)
+            for name in tablet_wanted:   # the boot menu's touch firmware: uefi_recipe.rebuild() takes another one, or none
+                try:
+                    tablet_data[name] = reader.read(next(row for one in (known, *stock_firmware.sets()) for row in one['files']
+                                                         if row['name'] == name and row.get('path')))
+                except (StopIteration, ValueError, RuntimeError, OSError) as error:
+                    stock_firmware.note('boot-menu-touch', file=name, error=str(error)[:200])
     unique_remote = {}
     for row in rows:
         if not row[0].startswith(tablet_prefix):
@@ -276,10 +281,7 @@ def published(release, cache, rows, progress=None):
     result = []
     for url, digest, size in rows:
         if url.startswith(tablet_prefix):
-            data = tablet_data[url.removeprefix(tablet_prefix)]
-            if len(data) != size or userland_seed.digest(data) != digest:
-                raise ValueError(f'{url} does not match the UEFI recipe')
-            result.append(data)
+            result.append(tablet_data.get(url.removeprefix(tablet_prefix)))
         else:
             result.append((cache / digest).read_bytes())
     return result
@@ -297,6 +299,15 @@ def unpacked(release, cache, work):
     release.status('uefi')
     release_files.uefi(output / 'setup', Path(release.programs) / 'lzma-encode', lambda rows: published(release, cache / 'uefi', rows))
     return output
+
+
+def check_firmware(shell):
+    """Android's files that macOS has no picture without, looked for before anything is written."""
+    board = tool('tooling/build/board.py')
+    names = [row['file'] for group in board['GROUPS'].values() for row in group.get('firmware', [])
+             if Path(row['file']).name not in stock_firmware.OPTIONAL]
+    with stock_firmware.stock(shell) as reader:
+        stock_firmware.collect(reader, stock_firmware.installed_set(reader), names)
 
 
 def link_collection(link, output, inputs, board, env, status):
@@ -335,7 +346,7 @@ def collection(output, kernelcache, reader, known, status):
     board = support['board']()
     names = [row['file'] for group in board['GROUPS'].values() for row in group.get('firmware', [])]
     status('firmware')
-    firmware = stock_firmware.collect(reader, known, names)
+    firmware = {**dict.fromkeys(names, stock_firmware.ABSENT), **stock_firmware.collect(reader, known, names)}
     for count, (name, data) in enumerate(firmware.items(), 1):
         path = inputs / 'firmware' / name
         path.parent.mkdir(parents=True, exist_ok=True)

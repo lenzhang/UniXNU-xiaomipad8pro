@@ -95,7 +95,11 @@ def volume(image):
         raise ValueError('the compressed volume is not a GUIDed section')
     data, = struct.unpack_from('<H', image, at + 16)
     packed = image[start + data:start + size]
-    return start + data, start + size, lzma.decompress(packed, format=lzma.FORMAT_ALONE)
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)   # what follows its end is no second stream: see put_together()
+    plain = decoder.decompress(packed)
+    if not decoder.eof:
+        raise ValueError('the compressed volume is cut short')
+    return start + data, start + size, plain
 
 
 def compile_encoder(directory):
@@ -222,14 +226,45 @@ def make(image, sources, tablet=None):
 
 
 def rebuild(recipe, own, files, encoder):
-    """The image of RECIPE from OWN and FILES (the bytes of each of its files, in order). ENCODER: tooling/firmware/lzma's program."""
+    """The image of RECIPE from OWN and FILES (the bytes of each of its files, in order). ENCODER: tooling/firmware/lzma's program.
+
+    The tablet's own files (TABLET_SOURCE: the boot menu's touch firmware) change with an Android update, and one can be missing (None). Such
+    a file takes the recipe's place when it has the same length and the volume still fits; else its place is empty, and the boot menu has
+    its keys but no touch. Every published file and every other byte are the recipe's in each case."""
     if recipe.get('format') != FORMAT:
         raise ValueError(f'a UEFI recipe of format {recipe.get("format")}')
     if sha256(own) != recipe['own']['sha256']:
         raise ValueError(f'{OWN} is not the recipe\'s')
-    for row, data in zip(recipe['files'], files, strict=True):
-        if len(data) != row['bytes'] or sha256(data) != row['sha256']:
-            raise ValueError(f'{row["path"]} is not the recipe\'s')
+    files, changed = list(files), []
+    for at, (row, data) in enumerate(zip(recipe['files'], files, strict=True)):
+        if data is None or len(data) != row['bytes'] or sha256(data) != row['sha256']:
+            if row['source'] != TABLET_SOURCE:
+                raise ValueError(f'{row["path"]} is not the recipe\'s')
+            changed.append(at)
+    if changed:
+        for at in changed:
+            if files[at] is None or len(files[at]) != recipe['files'][at]['bytes']:
+                files[at] = bytes(recipe['files'][at]['bytes'])
+        image = put_together(recipe, own, files, encoder)
+        if image is None:
+            for at in changed:
+                files[at] = bytes(recipe['files'][at]['bytes'])
+            image = put_together(recipe, own, files, encoder)
+        if image is None:
+            raise ValueError('the UEFI made from the recipe has no room for its volume')
+        for at in changed:
+            taken = "the tablet's own is used" if any(files[at]) else 'the boot menu has no touch on that panel'
+            print(f'CHECK note boot-menu-touch file={recipe["files"][at]["path"]}: {taken}', flush=True)
+        return image
+    image = put_together(recipe, own, files, encoder)
+    if image is None or sha256(image) != recipe['image']['sha256']:
+        raise ValueError('the UEFI made from the recipe is not the release\'s')
+    return image
+
+
+def put_together(recipe, own, files, encoder):
+    """The image RECIPE makes of OWN and FILES, None when its volume is too long. A shorter one leaves zeros behind it, which a decoder that
+    knows the volume's length does not read: no header around it changes."""
     start, end, size = (recipe['volume'][key] for key in ('start', 'end', 'bytes'))
     tail = recipe['image']['bytes'] - end
     plain, at = bytearray(), start + tail
@@ -241,9 +276,12 @@ def rebuild(recipe, own, files, encoder):
             at += length
     if len(plain) != size or at != len(own):
         raise ValueError('the UEFI recipe does not add up')
-    image = own[:start] + encode(bytes(plain), encoder) + own[start:start + tail]
-    if sha256(image) != recipe['image']['sha256']:
-        raise ValueError('the UEFI made from the recipe is not the release\'s')
+    packed = encode(bytes(plain), encoder)
+    if len(packed) > end - start:
+        return None
+    image = own[:start] + packed.ljust(end - start, b'\0') + own[start:start + tail]
+    if volume(image) != (start, end, bytes(plain)):
+        raise ValueError('the UEFI made from the recipe does not read back')
     return image
 
 
