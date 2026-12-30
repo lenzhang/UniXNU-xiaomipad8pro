@@ -947,7 +947,16 @@ def relabel_fat32_volume(device_path, new_label='PIANOESP'):
 
 
 def _mount_esp_nobrowse(ident, mount_dir):
-    """Mount /dev/IDENT privately with -o nobrowse so no external drive icon ever appears on the macOS Desktop."""
+    """Mount /dev/IDENT privately with -o nobrowse so no external drive icon ever appears on the macOS Desktop.
+    Run fsck_msdos -y on the raw slice first so a dirty FAT32 bit left by UEFI boot_slot writes never causes
+    diskutil mount to refuse mounting the ESP on macOS 27.3.1."""
+    fsck = Path('/sbin/fsck_msdos')
+    if fsck.is_file():
+        try:
+            subprocess.run([str(fsck), '-y', f'/dev/r{ident}'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass
     for cmd in (
         ['/sbin/mount_msdos', '-o', 'nobrowse', f'/dev/{ident}', str(mount_dir)],
         ['/usr/sbin/diskutil', 'mount', 'nobrowse', '-mountPoint', str(mount_dir), f'/dev/{ident}'],

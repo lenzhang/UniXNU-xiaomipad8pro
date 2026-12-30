@@ -8,8 +8,8 @@ historical pitfall checks grouped into gates G1..G7.
 
 Part B unpacks /opt/piano/src/tooling/installer and /bin/piano-self-image from DIST_DIR/installer.img (and
 PREV_DIST_DIR/installer.img for 2-pass OTA rehearsal) and executes those exact unpacked scripts in isolated
-virtual-tablet subprocesses backed by a local HTTP server across 6 end-to-end flashing, upgrade and
-zero-proxy Mainland China network fault scenarios.
+virtual-tablet subprocesses backed by a local HTTP server across 7 end-to-end flashing, upgrade, minor-OTA
+firmware, slot-recovery and zero-proxy Mainland China network fault scenarios.
 """
 import argparse
 from contextlib import contextmanager
@@ -1002,6 +1002,16 @@ class _VirtualHTTPHandler(BaseHTTPRequestHandler):
                 host = (parsed.hostname or '').lower()
                 path = parsed.path
 
+        if host == 'github.com' and path.rstrip('/').endswith('/releases/latest'):
+            latest = srv.latest_version()
+            if latest:
+                self.send_response(302)
+                self.send_header('Location', f'https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v{latest}')
+                self.send_header('Content-Length', '0')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                return
+
         payload = srv.resolve_payload(host, path, effective_url)
         if payload is None:
             self.send_response(404)
@@ -1061,6 +1071,7 @@ class MockReleaseNetwork:
         self.httpd.requests = []
         self.httpd.fault_china_zero_proxy = False
         self.httpd.resolve_payload = self._resolve_payload
+        self.httpd.latest_version = self._latest_version
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
@@ -1081,12 +1092,20 @@ class MockReleaseNetwork:
         with self.httpd.lock:
             return list(self.httpd.requests)
 
+    def _latest_version(self):
+        if not self.releases_by_ver:
+            return None
+        def key(ver):
+            nums = [int(x) for x in re.findall(r'\d+', ver)[:3]]
+            return tuple(nums + [0] * (3 - len(nums)))
+        return max(self.releases_by_ver, key=key)
+
     def _releases_api_json(self):
         entries = []
         for ver, folder in sorted(self.releases_by_ver.items()):
             base = f'https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v{ver}'
             assets = []
-            for name in (prebuilt.SUMS_NAME, prebuilt.INSTALLER_NAME, *prebuilt.ARCHIVE_NAMES.values()):
+            for name in (prebuilt.SUMS_NAME, prebuilt.MANIFEST_NAME, prebuilt.INSTALLER_NAME, *prebuilt.ARCHIVE_NAMES.values()):
                 if (Path(folder) / name).is_file():
                     assets.append(dict(name=name, browser_download_url=f'{base}/{name}'))
             entries.append(dict(tag_name=f'v{ver}', draft=False, prerelease=True, assets=assets))
@@ -1103,6 +1122,8 @@ class MockReleaseNetwork:
                 if folder and (Path(folder) / fname).is_file():
                     return (Path(folder) / fname).read_bytes()
         if host == 'raw.githubusercontent.com':
+            if path.endswith('/main/VERSION') and (latest := self._latest_version()):
+                return f'{latest}\n'.encode('utf-8')
             if full_url in self.uefi_blobs:
                 return self.uefi_blobs[full_url]
             if path in self.uefi_blobs:
@@ -1248,6 +1269,31 @@ def _worker_make_uefi_v4(hook_mod):
     return bytes(hdr) + body + bytes(-len(body) % pack.PAGE)
 
 
+def make_arm64_elf_mdt_stub(payload):
+    hdr = bytearray(64)
+    hdr[:6] = b'\x7fELF\x02\x01'
+    hdr[6] = 1
+    struct.pack_into('<HHIQQQIHHHHHH', hdr, 16, 2, EM_AARCH64, 1, 0, 64, 0, 0, 64, 56, 1, 64, 0, 0)
+    phdr = struct.pack('<II6Q', 1, 5, 120, 0x9c300000, 0x9c300000, len(payload), len(payload), 0x1000)
+    return bytes(hdr) + phdr + payload
+
+
+def _fsm_crc16(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1 ^ 0xA001) if (crc & 1) else (crc >> 1)
+    return crc
+
+
+def make_valid_fsm_stub(payload):
+    body = struct.pack('<H', 0) + payload   # 0 descriptors + payload
+    total = 26 + len(body)
+    header_prefix = b'FOURSEMI-PRESET-V1'.ljust(22, b'\0')
+    return header_prefix + struct.pack('<HH', total, _fsm_crc16(body)) + body
+
+
 class _VirtualSystem:
     def __init__(self, fd):
         data = os.pread(fd, 64, SIM_COMMIT_BLOCK * PAGE).rstrip(b'\0').decode('ascii', 'replace')
@@ -1347,34 +1393,49 @@ def _worker_run(spec):
         img_dest = work / 'installer.img'
         want_img_sha = spec['installer_sha256']
         transfer.get(meta['url'], img_dest, transfer.Progress(None, 'download', 0), want_img_sha)
-        # 3) Pinned raw.githubusercontent.com UEFI module via assembly.published -> must fall back to ghfast.top
+        # 3) Pinned raw.githubusercontent.com UEFI modules -> must fall back to ghfast.top with sticky mirror preference
+        if hasattr(transfer, 'reset_sticky_mirrors'):
+            transfer.reset_sticky_mirrors()
         uefi_blob = spec['uefi_test_blob'].encode('utf-8')
         uefi_sha = sha256_bytes(uefi_blob)
         uefi_url = 'https://raw.githubusercontent.com/lenzhang/piano-uefi-test/main/DxeDriver.efi'
         rel_stub = types.SimpleNamespace(shell=None, progress=None, published=None, status=lambda *_: None)
-        fetched_uefi = assembly.published(rel_stub, work / 'uefi-cache', [(uefi_url, uefi_sha, len(uefi_blob))])
+        fetched_uefi = assembly.published(rel_stub, work / 'uefi-cache-1', [(uefi_url, uefi_sha, len(uefi_blob))])
         assert fetched_uefi == [uefi_blob]
+        if hasattr(transfer, 'reset_sticky_mirrors'):
+            assert transfer.mirror_urls(uefi_url, allow_mirrors=True)[0].startswith('https://ghfast.top/')
+        fetched_uefi_2 = assembly.published(rel_stub, work / 'uefi-cache-2', [(uefi_url, uefi_sha, len(uefi_blob))])
+        assert fetched_uefi_2 == [uefi_blob]
         # 4) Direct Apple CDN fetch via apple_aea.open_apple -> must succeed with HTTP 200
         apple_req = urllib.request.Request('https://updates.cdn-apple.com/2026/ipsw/test.ipsw')
         with transfer.apple_aea.open_apple(apple_req, timeout=5) as resp:
             apple_body = resp.read()
         assert apple_body == b'APPLE-CDN-STUB-OK'
 
-        # 5) Probe unpinned endpoints in DIST_DIR to detect any zero-proxy gaps
+        # 5) Probe release discovery & PREBUILT-SHA256SUMS under zero-proxy GitHub block
         gaps = []
         try:
-            network.latest_release()
+            found_rel = network.latest_release()
+            if not found_rel or found_rel.get('version') != rel_doc.get('version'):
+                gaps.append(f'network.py:latest_release returned {found_rel!r}, expected version {rel_doc.get("version")!r}')
         except Exception as exc:  # noqa: BLE001
             gaps.append(
                 f'network.py:latest_release ({network.RELEASES_API}) failed under zero-proxy GitHub block: {type(exc).__name__}: {exc}'
             )
         sums_url = f"{rel_doc['assets']}/{prebuilt.SUMS_NAME}"
+
+        def check_sums(part):
+            parsed = transfer.parse_sha256sums(Path(part).read_text(encoding='utf-8', errors='replace'))
+            if 'installer.img' not in parsed:
+                raise ValueError('PREBUILT-SHA256SUMS lists no installer.img')
+        check_sums.verified = True
+
         try:
-            transfer.download(sums_url, work / 'sums.txt', transfer.Progress(None, 'download', 0), lambda _p: None)
+            transfer.download(sums_url, work / 'sums.txt', transfer.Progress(None, 'download', 0), check_sums)
         except Exception as exc:  # noqa: BLE001
             gaps.append(
-                f'environment.py:update_installer sums_url ({sums_url}) failed under zero-proxy GitHub block '
-                f'(unverified check callback disables mirror_urls): {type(exc).__name__}: {exc}'
+                f'environment.py:update_installer sums_url ({sums_url}) failed under zero-proxy GitHub block: '
+                f'{type(exc).__name__}: {exc}'
             )
         return dict(ok=True, zero_proxy_gaps=gaps)
 
@@ -1472,7 +1533,7 @@ def _worker_run(spec):
                 os.pwrite(stream.fileno(), f'{uuid_str:36}{xid}'.encode().ljust(64, b'\0'), SIM_COMMIT_BLOCK * PAGE)
 
         def sysfs(self):
-            for mnt in ('setup-esp', 'setup-shared', 'setup-linux'):
+            for mnt in ('setup-esp', 'setup-shared', 'setup-linux', 'piano/esp-ro'):
                 mp = self.root / 'run' / mnt
                 if mp.is_symlink():
                     mp.unlink()
@@ -1566,7 +1627,7 @@ def _worker_run(spec):
             if words[:2] == ['installer-device', 'inspect']:
                 mounts = ''.join(
                     f'/dev/sda35 /run/{p} vfat rw 0 0\n'
-                    for p in ('setup-esp', 'setup-shared')
+                    for p in ('setup-esp', 'setup-shared', 'piano/esp-ro')
                     if (vt.root / 'run' / p).is_symlink()
                 )
                 return (
@@ -1655,8 +1716,6 @@ def _worker_run(spec):
         def variable(self, name):
             if name == 'current-slot':
                 return vt.active_slot
-            if name == 'serialno':
-                return 'virtualpad01'
             if name == 'partition-size:boot_a':
                 return hex(100663296)
             return super().variable(name)
@@ -1842,6 +1901,177 @@ def _worker_run(spec):
         spec['action'] = 'run_installer'
         spec['mode'] = 'install'
         spec['layout'] = 'macos'
+
+    if action == 'sim7_minor_ota_and_slot_recovery':
+        from test_android_files import super_image as make_lp_super
+        import test_slots
+
+        # --- Part 7A: Minor HyperOS 4 OTA (OS4.0.6+) vendor firmware with brand-new SHA-256 digests ---
+        (vt.root / 'dev/disk/by-partlabel/super').write_bytes(
+            make_lp_super({'odm_a': [(8, 2048)], 'odm_b': [], 'vendor_a': [(16, 4096)], 'vendor_b': []})
+        )
+        # Synthesize valid ELF/MDT vpu35_4v.mbn & gen80000_zap.mbn, valid FSM fs19xx.fsm, and brand-new gen80000_sqe.fw
+        vpu_ota = make_arm64_elf_mdt_stub(b'OS406-MINOR-OTA-VPU35-4V-MBN-PAYLOAD' * 16)
+        zap_ota = make_arm64_elf_mdt_stub(b'OS406-MINOR-OTA-ZAP-SHADER-PAYLOAD' * 8)
+        sqe_ota = b'OS406-MINOR-OTA-SQE-MICROCODE-' * 16
+        aqe_ota = b'OS406-MINOR-OTA-AQE-MICROCODE-' * 12
+        gmu_ota = b'OS406-MINOR-OTA-GMU-FIRMWARE--' * 16
+        boe_ota = b'OS406-MINOR-OTA-TOUCH-BOE-FW--' * 16
+        csot_ota = b'OS406-MINOR-OTA-TOUCH-CSOT-FW-' * 16
+        mcu_ota = b'OS406-MINOR-OTA-NANOSIC-MCU---' * 12
+        fsm_ota = make_valid_fsm_stub(b'OS406-MINOR-OTA-FOURSEMI-PRESET' * 6)
+
+        for rel_p, body in (
+            ('stock_fs/odm_a/firmware/vpu35_4v.mbn', vpu_ota),
+            ('stock_fs/odm_a/firmware/fs19xx.fsm', fsm_ota),
+            ('stock_fs/odm_a/firmware/gen80000_zap.mbn', zap_ota),
+            ('stock_fs/odm_a/firmware/novatek_nt36532_piano_fw_boe.bin', boe_ota),
+            ('stock_fs/odm_a/firmware/novatek_nt36532_piano_fw_csot.bin', csot_ota),
+            ('stock_fs/odm_a/firmware/MCU_Upgrade.bin', mcu_ota),
+            ('stock_fs/vendor_a/firmware/gen80000_gmu.bin', gmu_ota),
+            ('stock_fs/vendor_a/firmware/gen80000_sqe.fw', sqe_ota),
+            ('stock_fs/vendor_a/firmware/gen80000_aqe.fw', aqe_ota),
+            ('stock_fs/bluetooth_a/image/brhbtfw20.mbn', b'OS406-BT-RAMPATCH-' * 12),
+        ):
+            p = vt.root / rel_p
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(body)
+
+        support_board = patched_run_path(str(runtime_root / 'opt/piano/src/tooling/build/support/collection.py'))['board']()
+        support_fw = patched_run_path(str(runtime_root / 'opt/piano/src/tooling/build/support/firmware.py'))
+        kc_embedded_names = [r['file'] for grp in support_board['GROUPS'].values() for r in grp.get('firmware', ())]
+        inputs_dir = vt.root / 'ota-kc-inputs'
+
+        fw = assembly.run_time_firmware
+        kc_ota = vt.root / 'kc-os406.bin'
+        esp_ota_tree = vt.root / 'esp-os406'
+        kc_ota.write_bytes(
+            b'KCHEAD'
+            + fw.PIN.pack(fw.MAGIC, b'PianoVideo/vpu35_4v.mbn\0'.ljust(fw.PATH_BYTES, b'\0'), 2409160, 0, b'\x11' * 32)
+            + b'KCMID'
+            + fw.PIN.pack(fw.MAGIC, b'PianoAudio/fs19xx.fsm\0'.ljust(fw.PATH_BYTES, b'\0'), 4348, 0, b'\x22' * 32)
+            + b'KCTAIL'
+        )
+
+        with stock_firmware.stock(shell) as reader:
+            known = stock_firmware.installed_set(reader)
+            assert known['id'] == 'os4.0.5', f'expected fallback to os4.0.5 on minor OTA, got {known}'
+            collected = stock_firmware.collect(reader, known, kc_embedded_names)
+            for name, data in collected.items():
+                fp = inputs_dir / 'firmware' / name
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(data)
+            fw_problems = support_fw['problems'](inputs_dir, list(support_board['GROUPS']))
+            assert fw_problems == [], f'support/firmware.py rejected minor-OTA blobs: {fw_problems}'
+            assembly.driver_files(kc_ota, reader, known, esp_ota_tree)
+
+        assert (esp_ota_tree / fw.ESP_DIR / 'PianoVideo/vpu35_4v.mbn').read_bytes() == vpu_ota
+        assert (esp_ota_tree / fw.ESP_DIR / 'PianoAudio/fs19xx.fsm').read_bytes() == fsm_ota
+        repinned_ota = {p['path']: p for p in fw.kc_pins(kc_ota)}
+        assert (repinned_ota['PianoVideo/vpu35_4v.mbn']['size'], repinned_ota['PianoVideo/vpu35_4v.mbn']['sha256']) == (
+            len(vpu_ota), sha256_bytes(vpu_ota)
+        )
+        assert (repinned_ota['PianoAudio/fs19xx.fsm']['size'], repinned_ota['PianoAudio/fs19xx.fsm']['sha256']) == (
+            len(fsm_ota), sha256_bytes(fsm_ota)
+        )
+
+        # Corrupt non-ELF vpu35_4v.mbn must still be rejected
+        (vt.root / 'stock_fs/odm_a/firmware/vpu35_4v.mbn').write_bytes(b'CORRUPT-NON-ELF-VPU' * 16)
+        rejected_corrupt = False
+        with stock_firmware.stock(shell) as reader:
+            try:
+                stock_firmware.collect(reader, dict(known), ['PianoVideo/vpu35_4v.mbn'])
+            except ValueError:
+                rejected_corrupt = True
+        assert rejected_corrupt, 'corrupt non-ELF vpu35_4v.mbn was not rejected'
+        (vt.root / 'stock_fs/odm_a/firmware/vpu35_4v.mbn').write_bytes(vpu_ota)
+
+        # --- Part 7B: jepson's interrupted v1.0.0 GPT + erase:userdata + misc 0x56740AB0 (both subcases) ---
+        class _CutAssemble(Exception):
+            pass
+
+        def abort_at_assemble(*_a, **_kw):
+            raise _CutAssemble('simulated v1.0.0 68% failure at assemble:macos_data')
+
+        v100_assembly = dict(assembly_dict, assemble=abort_at_assemble)
+
+        def fake_sensor_v100(_text, stage, _reader):
+            pack = stage / 'piano-sensors.pack'
+            pack.write_bytes(b'sensors-pack')
+            return pack
+
+        @contextmanager
+        def fake_stock_v100(_sh):
+            yield None
+
+        with mock.patch.object(tablet.sensors, 'build', fake_sensor_v100), \
+                mock.patch.object(tablet.stock_firmware, 'stock', fake_stock_v100), \
+                mock.patch('os.fsync'):
+            app_v100 = tablet.TabletInstaller(
+                'install', layout='android-macos', region='zh_CN', shell=shell, fastboot=fb,
+                work=vt.root / 'work-v100', assembly=v100_assembly, sizes={'shared': 8},
+            )
+            try:
+                app_v100.run()
+            except _CutAssemble:
+                pass
+
+        # Drop macos_nvram from GPT (matching v1.0.0's exact GPT so v1.2.1 start(esp) returns None / resumed=False)
+        if 'macos_nvram' in vt.parts:
+            disks.Gpt(vt.disk).sgdisk(f'--delete={vt.parts["macos_nvram"]["number"]}')
+            vt.table = None
+            vt.sysfs()
+        saved_v100 = json.loads((vt.data('esp') / tablet.STATE).read_text())
+        assert 'erase:userdata' in saved_v100['completed']
+
+        by_label = vt.root / 'dev/disk/by-partlabel'
+        (by_label / 'misc').write_bytes(bytes(32 << 10) + struct.pack('<BIBB', 2, 0x56740AB0, slots.MERGING, 0) + bytes(57))
+        vt.slots = vt.slots.replace('android=a', 'android=updating')
+
+        def write_super_and_vbmeta(slot_a_whole):
+            written = '1' if slot_a_whole else ({name: '1' for name in test_slots.PARTITIONS} | {'vendor': '2'})
+            for s_name, ver in (('a', '1'), ('b', '2')):
+                for img_name, pnames in (('vbmeta', ('vendor_dlkm', 'vendor')), ('vbmeta_system', ('system', 'product'))):
+                    descs = [test_slots.hashtree(ver, n) for n in pnames]
+                    if img_name == 'vbmeta':
+                        descs.append(test_slots.hash_descriptor(ver))
+                    (by_label / f'{img_name}_{s_name}').write_bytes(test_slots.vbmeta(descs))
+            geo = struct.pack('<II32sIII', 0x616C4467, 52, b'', test_slots.METADATA, 3, test_slots.PAGE).ljust(test_slots.PAGE, b'\0')
+            s_data = b''.join(n.encode().ljust(test_slots.PAGE, b'\0') for n in test_slots.PARTITIONS)
+            s_trees = b''.join(
+                test_slots.tree(written[n] if isinstance(written, dict) else written, n)
+                for n in test_slots.PARTITIONS
+            )
+            (by_label / 'super').write_bytes(
+                (bytes(test_slots.PAGE) + 2 * geo + test_slots.metadata('a') + test_slots.metadata('b')).ljust(
+                    test_slots.FIRST * test_slots.PAGE, b'\0'
+                ) + s_data + s_trees
+            )
+            assert slots.whole(lambda n: by_label / n, 'a') is slot_a_whole
+
+        # Subcase 2b: slot A in super is NOT whole -> accurate bilingual recovery message (never "nothing written")
+        write_super_and_vbmeta(slot_a_whole=False)
+        vt.log.clear()
+        got_unmerged_msg = ''
+        with mock.patch.object(tablet.sensors, 'build', fake_sensor_v100), \
+                mock.patch.object(tablet.stock_firmware, 'stock', fake_stock_v100), \
+                mock.patch('os.fsync'):
+            try:
+                tablet.TabletInstaller(
+                    'install', layout='android-macos', region='zh_CN', shell=shell, fastboot=fb,
+                    work=vt.root / 'work-unmerged', assembly=assembly_dict,
+                ).run()
+            except ValueError as exc:
+                got_unmerged_msg = str(exc)
+        assert 'Earlier interrupted install erased userdata during an unmerged Android OTA' in got_unmerged_msg, got_unmerged_msg
+        assert 'nothing written' not in got_unmerged_msg and len(got_unmerged_msg) <= 300
+        assert vt.log == [], f'unmerged refusal wrote to disk: {vt.log}'
+
+        # Subcase 2a: slot A in super IS whole -> stale misc Virtual-A/B marker is bypassed and install finishes!
+        write_super_and_vbmeta(slot_a_whole=True)
+        spec['action'] = 'run_installer'
+        spec['mode'] = 'install'
+        spec['layout'] = 'android-macos'
 
     if action == 'prepare_custom_4os':
         # Split windows_data -> windows_msr + windows_c + windows_winre, populate EFI/Microsoft & OS markers
@@ -2250,7 +2480,7 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
                         runtime_root=str(pass2_runtime),
                         tablet_root=str(t4_root),
                         mock_port=net.port,
-                        cmdline=pass2_args + ' androidboot.serialno=virtualpad01',
+                        cmdline=pass2_args,
                         action='run_installer',
                         mode='update',
                     ))
@@ -2399,21 +2629,56 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
             elapsed_s=round(time.monotonic() - t0, 3),
         ), gaps
 
-    with ThreadPoolExecutor(6) as pool:
+    def sim7():
+        t0 = time.monotonic()
+        problems = []
+        t7_root = rel.temp_root / 'sim7-tablet'
+        t7_root.mkdir(parents=True)
+        with make_net() as net:
+            r7 = _run_sim_subprocess(runtime, dict(
+                runtime_root=str(runtime),
+                tablet_root=str(t7_root),
+                mock_port=net.port,
+                cmdline=cur_cmdline,
+                action='sim7_minor_ota_and_slot_recovery',
+                mode='install',
+                layout='android-macos',
+            ))
+        if not r7.get('ok'):
+            problems.append(f'Minor-OTA firmware & interrupted-v1.0.0 slot recovery failed: {r7.get("error")}')
+        else:
+            if not r7.get('hooked_boot_a'):
+                problems.append('Sim7 recovered install did not hook boot_a')
+            if (r7.get('macos_version') or {}).get('version') != cur_ver:
+                problems.append(f'Sim7 macOS version {(r7.get("macos_version") or {}).get("version")!r} != {cur_ver!r}')
+            if 'shared_data' in (r7.get('parts') or {}):
+                problems.append('Sim7 fresh install retained legacy shared_data partition')
+            if 'macos_nvram' not in (r7.get('parts') or {}):
+                problems.append('Sim7 fresh install missing macos_nvram partition')
+        return dict(
+            id='Sim7',
+            title='Minor HyperOS 4 OTA (OS4.0.6+) firmware repin & interrupted v1.0.0 Virtual-A/B recovery',
+            ok=not problems,
+            problems=problems,
+            elapsed_s=round(time.monotonic() - t0, 3),
+        )
+
+    with ThreadPoolExecutor(7) as pool:
         f1 = pool.submit(sim1)
         f2 = pool.submit(sim2)
         f3 = pool.submit(sim3)
         f4 = pool.submit(sim4)
         f5 = pool.submit(sim5)
         f6 = pool.submit(sim6)
+        f7 = pool.submit(sim7)
         s6_res, zero_proxy_gaps = f6.result()
-        results = [f1.result(), f2.result(), f3.result(), f4.result(), f5.result(), s6_res]
+        results = [f1.result(), f2.result(), f3.result(), f4.result(), f5.result(), s6_res, f7.result()]
 
     return results, zero_proxy_gaps
 
 
 def rehearse(dist_dir, prev_dist_dir=None, kc_path=None, strict_zero_proxy=False):
-    """Run Part A (7 gates / 12 pitfall checks) and Part B (6 virtual tablet simulations) and return report dict."""
+    """Run Part A (7 gates / 12 pitfall checks) and Part B (7 virtual tablet simulations) and return report dict."""
     from concurrent.futures import ThreadPoolExecutor
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix='piano-rehearse-') as tmp:
@@ -2456,7 +2721,7 @@ def print_report(report):
         print(f'[{mark}] {g["id"]}: {g["title"]} ({len(g["subchecks"])} check(s), {g["elapsed_s"]:.2f}s)')
         for p in g['problems']:
             print(f'       - {p}')
-    print('\n--- Part B: Virtual Tablet & Network End-to-End Rehearsal (6 scenarios) ---')
+    print(f'\n--- Part B: Virtual Tablet & Network End-to-End Rehearsal ({len(report["part_b"])} scenarios) ---')
     for s in report['part_b']:
         mark = 'PASS' if s['ok'] else 'FAIL'
         print(f'[{mark}] {s["id"]}: {s["title"]} ({s["elapsed_s"]:.2f}s)')

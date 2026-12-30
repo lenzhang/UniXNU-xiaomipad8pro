@@ -610,6 +610,8 @@ class ChinaMirrorAndUsbOffline(unittest.TestCase):
         self.addCleanup(env_patch.stop)
         for k in transfer.PROXY_ENVS:
             os.environ.pop(k, None)
+        transfer.reset_sticky_mirrors()
+        self.addCleanup(transfer.reset_sticky_mirrors)
 
     @staticmethod
     def _reply(data, start=0, status=206):
@@ -696,6 +698,41 @@ class ChinaMirrorAndUsbOffline(unittest.TestCase):
                 self.assertRaises(InterruptedError):
             transfer.get(url, self.dir / 'cancel.tar.zst', transfer.Progress(lambda *a: False, 'download', len(self.content)), self.sha256)
         self.assertEqual(asked, [url])
+
+    def test_sticky_mirror_preference_skips_repeated_origin_timeouts_for_raw_github_fetches(self):
+        blobs = [f'uefi-module-{i}-'.encode() * 64 for i in range(4)]
+        digests = [hashlib.sha256(b).hexdigest() for b in blobs]
+        urls = [f'https://raw.githubusercontent.com/org/uefi/main/Mod{i}.efi' for i in range(4)]
+        by_url = dict(zip(urls, blobs))
+        seen = []
+
+        def fake_urlopen(request, timeout=120):
+            u = request.full_url
+            seen.append(u)
+            if u.startswith('https://raw.githubusercontent.com/'):
+                raise TimeoutError('simulated zero-proxy raw.githubusercontent.com timeout')
+            if u.startswith('https://ghfast.top/'):
+                inner = u[len('https://ghfast.top/'):]
+                return self._reply(by_url[inner])
+            raise AssertionError(f'unexpected URL {u}')
+
+        with mock.patch.object(urllib.request, 'urlopen', fake_urlopen):
+            for idx, (u, sha, body) in enumerate(zip(urls, digests, blobs)):
+                out = transfer.get(u, self.dir / f'mod-{idx}.efi', transfer.Progress(None, 'download', len(body)), sha)
+                self.assertEqual(out.read_bytes(), body)
+
+        # Only the very first fetch probed raw.githubusercontent.com; fetches 2..4 went straight to ghfast.top!
+        direct_probes = [u for u in seen if u.startswith('https://raw.githubusercontent.com/')]
+        mirror_hits = [u for u in seen if u.startswith('https://ghfast.top/')]
+        self.assertEqual(direct_probes, [urls[0]])
+        self.assertEqual(mirror_hits, [f'https://ghfast.top/{u}' for u in urls])
+        self.assertEqual(transfer.mirror_urls(urls[1], allow_mirrors=True)[0], f'https://ghfast.top/{urls[1]}')
+        self.assertEqual(transfer.mirror_urls(urls[1], allow_mirrors=True)[-1], urls[1])
+        # Unverified fetches still never use mirrors even when sticky mirror is set.
+        self.assertEqual(transfer.mirror_urls(urls[1], allow_mirrors=False), [urls[1]])
+        # Resetting sticky mirrors restores origin-first order.
+        transfer.reset_sticky_mirrors()
+        self.assertEqual(transfer.mirror_urls(urls[1], allow_mirrors=True)[0], urls[1])
 
     def test_usb_offline_cache_excludes_internal_ufs_mounts_ro_and_verifies_sha256(self):
         sysfs = self.dir / 'sys_block'

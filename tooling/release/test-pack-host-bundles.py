@@ -59,7 +59,8 @@ class PackHostBundlesTest(unittest.TestCase):
         cls.packs_dir = cls.base / 'packs'
         cls.packs_dir.mkdir()
         up = bundles.update_package
-        for name, abi_key in up.PACK_ABI.items():
+        for name in bundles.active_pack_names():
+            abi_key = up.PACK_ABI[name]
             arc_name = up.pack_filename(name, '1.2.0', 'tar.gz')
             if name == 'directmetal':
                 bundle = up.metal_bundle(6)
@@ -142,10 +143,11 @@ class PackHostBundlesTest(unittest.TestCase):
                 infos = {i.filename[len(stem) + 1:]: i for i in zf.infolist()}
                 for common in ('installer.img', 'PREBUILT-SHA256SUMS', 'cache/PREBUILT-SHA256SUMS',
                                'cache/CACHE-SHA256SUMS', 'cache/prebuilt-manifest.json',
-                               *(f'cache/{n}.manifest.json' for n in bundles.update_package.PACK_ABI),
+                               *(f'cache/{n}.manifest.json' for n in bundles.active_pack_names()),
                                *(f'cache/{a}' for a in bundles.prebuilt.ARCHIVE_NAMES.values()),
                                *(f'cache/uefi/{sha}' for sha in remote_uefi)):
                     self.assertIn(common, infos)
+                self.assertNotIn('cache/directinfer.manifest.json', infos)
                 if os_name == 'windows':
                     self.assertIn('install.cmd', infos)
                     self.assertIn('platform-tools/fastboot.exe', infos)

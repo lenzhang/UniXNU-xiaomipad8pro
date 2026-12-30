@@ -284,6 +284,7 @@ class Network:
                 os.environ.pop(name, None)
         # urlopen keeps the opener, and with it the proxies, it built at its first call.
         urllib.request.install_opener(None)
+        transfer.reset_sticky_mirrors()
         self.report(f'HTTP proxy: {url or "none"}')
 
     def show_check(self, state, version=None, detail=None):

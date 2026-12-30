@@ -10,7 +10,7 @@
 Each bundle's cache/ pre-packages 100% of GitHub-hosted installation dependencies:
   - PREBUILT-SHA256SUMS, prebuilt-manifest.json
   - piano-prebuilt-{kernel,kexts,setup,userland}.tar.zst
-  - directmetal & directinfer standalone enhancement packs + manifests (unless --no-enhancement-packs)
+  - active standalone enhancement packs from feeds.toml + manifests (unless --no-enhancement-packs)
   - cache/uefi/<sha256> pinned remote UEFI modules from setup/uefi.recipe.json (unless --no-uefi-cache)
   - cache/CACHE-SHA256SUMS over all files in cache/
 
@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import urllib.request
 import zipfile
 
@@ -49,6 +50,7 @@ import uefi_recipe  # noqa: E402
 HOST_INSTALL_DIR = REPO / 'tooling/release/host-install'
 UDEV_RULES_PATH = REPO / 'tooling/installer/70-unixnu-piano-installer.rules'
 FETCH_PACKS = REPO / 'tooling/build/fetch-enhancement-packs.py'
+FEEDS_PATH = REPO / 'feeds.toml'
 OS_TARGETS = ('windows', 'macos', 'linux')
 ZIP_DATE_TIME = (2026, 1, 1, 0, 0, 0)
 BUNDLE_SUMS_NAME = 'HOST-BUNDLES-SHA256SUMS'
@@ -118,11 +120,21 @@ def resolve_uefi_blobs(remote_map, uefi_sources=None, uefi_cache=None, allow_net
     return resolved
 
 
-def resolve_enhancement_packs(dist, packs_dir=None):
-    """Locate or fetch verified directmetal & directinfer (.manifest.json + .tar.gz) files: returns {filename: bytes}."""
+def active_pack_names(feeds_path=None):
+    """Active enhancement pack names declared in feeds.toml (e.g. ('directmetal',))."""
+    path = Path(feeds_path) if feeds_path is not None else FEEDS_PATH
+    data = tomllib.loads(path.read_text(encoding='utf-8'))
+    return tuple(row['name'] for row in data.get('pack', ()) if row.get('name') in update_package.PACK_ABI)
+
+
+def resolve_enhancement_packs(dist, packs_dir=None, feeds_path=None):
+    """Locate or fetch verified active enhancement packs from feeds.toml (.manifest.json + .tar.gz): returns {filename: bytes}."""
+    pack_names = active_pack_names(feeds_path)
+    if not pack_names:
+        return {}
     search_dirs = [Path(p) for p in (packs_dir, dist) if p is not None and Path(p).is_dir()]
     found = {}
-    for name in update_package.PACK_ABI:
+    for name in pack_names:
         for folder in search_dirs:
             meta_path = folder / f'{name}.manifest.json'
             if not meta_path.is_file():
@@ -135,14 +147,14 @@ def resolve_enhancement_packs(dist, packs_dir=None):
                 found[meta_path.name] = meta_raw
                 found[arc_name] = arc_path.read_bytes()
                 break
-    if len(found) == 2 * len(update_package.PACK_ABI):
+    if len(found) == 2 * len(pack_names):
         return found
 
     with tempfile.TemporaryDirectory(prefix='.host-bundle-packs-') as tmp:
         out_dir = Path(tmp) / 'dist'
         subprocess.run([sys.executable, '-B', str(FETCH_PACKS), '--dist', str(out_dir)], check=True, stdout=subprocess.DEVNULL)
         result = {}
-        for name in update_package.PACK_ABI:
+        for name in pack_names:
             meta_path = out_dir / f'{name}.manifest.json'
             meta_raw = meta_path.read_bytes()
             meta = json.loads(meta_raw.decode('utf-8'))

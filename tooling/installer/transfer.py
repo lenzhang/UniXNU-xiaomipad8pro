@@ -131,14 +131,65 @@ def _has_proxy():
     return any(os.environ.get(name, '').strip() for name in PROXY_ENVS)
 
 
+_STICKY_LOCK = threading.Lock()
+_STICKY_MIRRORS = {}   # {(github_prefix, proxy_signature): mirror_prefix}
+
+
+def reset_sticky_mirrors():
+    with _STICKY_LOCK:
+        _STICKY_MIRRORS.clear()
+
+
+def _proxy_signature():
+    return tuple(os.environ.get(name, '').strip() for name in PROXY_ENVS)
+
+
+def _github_prefix(text):
+    return next((prefix for prefix in GITHUB_PREFIXES if text.startswith(prefix)), None)
+
+
+def _sticky_mirror_for(prefix):
+    if not prefix:
+        return None
+    with _STICKY_LOCK:
+        return _STICKY_MIRRORS.get((prefix, _proxy_signature()))
+
+
+def _remember_sticky_mirror(prefix, mirror_prefix):
+    if not prefix:
+        return
+    key = (prefix, _proxy_signature())
+    with _STICKY_LOCK:
+        if mirror_prefix:
+            _STICKY_MIRRORS[key] = mirror_prefix
+        else:
+            _STICKY_MIRRORS.pop(key, None)
+
+
+def _candidate_mirror_prefix(candidate, original_url):
+    suffix = '/' + original_url
+    for prefix in GITHUB_MIRRORS:
+        clean = prefix.rstrip('/')
+        if candidate == clean + suffix:
+            return clean
+    return None
+
+
 def mirror_urls(url, allow_mirrors=False):
     """Candidate URLs for URL: origin first (via session proxy if configured), followed by built-in domestic GitHub
     accelerator mirrors (connected directly, bypassing any broken proxy) ONLY when the caller enforces cryptographic
-    SHA-256 / self-image verification on the downloaded payload."""
+    SHA-256 / self-image verification on the downloaded payload. Once direct origin fails and a mirror passes SHA-256
+    in this process, that mirror becomes sticky first choice for subsequent verified fetches of the same GitHub host."""
     text = str(url)
-    if not allow_mirrors or not text.startswith(GITHUB_PREFIXES):
+    origin_prefix = _github_prefix(text)
+    if not allow_mirrors or not origin_prefix:
         return [text]
-    return [text, *(f'{prefix.rstrip("/")}/{text}' for prefix in GITHUB_MIRRORS)]
+    preferred = _sticky_mirror_for(origin_prefix)
+    clean_mirrors = tuple(p.rstrip('/') for p in GITHUB_MIRRORS)
+    if preferred and preferred in clean_mirrors:
+        ordered = (preferred, *(m for m in clean_mirrors if m != preferred))
+        return [*(f'{m}/{text}' for m in ordered), text]
+    return [text, *(f'{m}/{text}' for m in clean_mirrors)]
 
 
 def _usb_enabled():
@@ -740,24 +791,32 @@ def download(url, destination, progress, check):
     if hit is not None:
         return hit
     part = destination.with_name(destination.name + '.part')
-    candidates = mirror_urls(url, allow_mirrors=bool(getattr(check, 'verified', False)))
+    url_text = str(url)
+    origin_prefix = _github_prefix(url_text)
+    allow_mirrors = bool(getattr(check, 'verified', False))
+    candidates = mirror_urls(url_text, allow_mirrors=allow_mirrors)
     had_initial_part = part.is_file() and part.stat().st_size > 0
     told = 0
     last_error = None
     index = 0
+    saw_origin_failure = False
     while index < len(candidates):
         candidate = candidates[index]
+        mirror_prefix = _candidate_mirror_prefix(candidate, url_text)
+        is_mirror = mirror_prefix is not None
         has_fallback = index + 1 < len(candidates)
         try:
             told = _download_stream(candidate, destination, part, progress, told, fast_probe=has_fallback,
-                                    bypass_proxy=(index > 0 and _has_proxy()))
+                                    bypass_proxy=(is_mirror and _has_proxy()))
         except InterruptedError:
             raise
         except OSError as error:
             last_error = error
             cause = error.__cause__
-            if index == 0 and isinstance(cause, urllib.error.HTTPError) and cause.code == 404:
+            if not is_mirror and isinstance(cause, urllib.error.HTTPError) and cause.code == 404:
                 raise
+            if not is_mirror:
+                saw_origin_failure = True
             index += 1
             continue
         try:
@@ -774,6 +833,11 @@ def download(url, destination, progress, check):
             last_error = error
             index += 1
             continue
+        if allow_mirrors and origin_prefix:
+            if is_mirror and (saw_origin_failure or _sticky_mirror_for(origin_prefix) == mirror_prefix):
+                _remember_sticky_mirror(origin_prefix, mirror_prefix)
+            elif not is_mirror:
+                _remember_sticky_mirror(origin_prefix, None)
         os.replace(part, destination)
         return destination
     raise last_error

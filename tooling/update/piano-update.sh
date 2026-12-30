@@ -76,6 +76,7 @@ mount_hidden_esp() {
   [ -n "$esp_ident" ] || return 1
   mkdir -p "$P" 2>/dev/null || return 1
   OWN_ESP_MNT=$(mktemp -d "$P/.esp-mount.XXXXXXXX") || return 1
+  [ -x /sbin/fsck_msdos ] && /sbin/fsck_msdos -y "/dev/r$esp_ident" >/dev/null 2>&1 || :
   if mount_msdos -o nobrowse "/dev/$esp_ident" "$OWN_ESP_MNT" >/dev/null 2>&1 || \
      diskutil mount nobrowse -mountPoint "$OWN_ESP_MNT" "/dev/$esp_ident" >/dev/null 2>&1; then
     if [ -d "$OWN_ESP_MNT/EFI/UniXNU" ]; then

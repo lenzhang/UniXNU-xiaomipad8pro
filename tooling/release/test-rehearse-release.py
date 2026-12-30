@@ -414,16 +414,15 @@ class RehearseReleaseTest(unittest.TestCase):
         shutil.copytree(self.clean_dist, dst)
         return dst
 
-    def test_01_clean_release_passes_all_gates_and_all_6_simulations(self):
-        report = rehearse_mod.rehearse(self.clean_dist, self.clean_prev, self.kc_v6)
+    def test_01_clean_release_passes_all_gates_and_all_7_simulations(self):
+        report = rehearse_mod.rehearse(self.clean_dist, self.clean_prev, self.kc_v6, strict_zero_proxy=True)
         self.assertTrue(report['ok'], json.dumps(report, indent=2))
         self.assertEqual(report['part_a_subchecks'], 12)
         self.assertEqual([g['id'] for g in report['part_a']], ['G1', 'G2', 'G3', 'G4', 'G5', 'G6', 'G7'])
         self.assertTrue(all(g['ok'] for g in report['part_a']))
-        self.assertEqual([s['id'] for s in report['part_b']], ['Sim1', 'Sim2', 'Sim3', 'Sim4', 'Sim5', 'Sim6'])
+        self.assertEqual([s['id'] for s in report['part_b']], ['Sim1', 'Sim2', 'Sim3', 'Sim4', 'Sim5', 'Sim6', 'Sim7'])
         self.assertTrue(all(s['ok'] for s in report['part_b']))
-        # Current installer network.py / update_installer have known unmirrored endpoints flagged as zero-proxy warnings
-        self.assertTrue(any('api.github.com' in g for g in report['zero_proxy_gaps']))
+        self.assertEqual(report['zero_proxy_gaps'], [])
 
     def test_02_mutation_stale_piano_installer_json_fails_both_g1_and_sim4(self):
         """Historical W-395 regression: stale /etc/piano-installer.json version '1.0.0' inside 1.2.0 installer.img

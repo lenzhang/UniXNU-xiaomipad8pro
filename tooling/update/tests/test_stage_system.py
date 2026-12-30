@@ -431,6 +431,22 @@ class StageSystemTest(unittest.TestCase):
         self.assertEqual((kept_shared / 'my-photo.jpg').read_bytes(), b'jpeg-data')
         self.assertFalse((kept_shared / 'piano-update').exists())
 
+    def test_04_mount_esp_nobrowse_cleans_dirty_fat32_bit_with_fsck_msdos_first(self):
+        calls = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(list(cmd))
+            rc = 1 if cmd[0] == '/sbin/fsck_msdos' else 0
+            return subprocess.CompletedProcess(cmd, rc)
+
+        with mock.patch.object(Path, 'is_file', return_value=True), \
+                mock.patch.object(stage_system.subprocess, 'run', side_effect=fake_run):
+            mounted = stage_system._mount_esp_nobrowse('disk0s35', self.root / 'mnt-esp')
+
+        self.assertTrue(mounted)
+        self.assertEqual(calls[0], ['/sbin/fsck_msdos', '-y', '/dev/rdisk0s35'])
+        self.assertEqual(calls[1], ['/sbin/mount_msdos', '-o', 'nobrowse', '/dev/disk0s35', str(self.root / 'mnt-esp')])
+
 
 if __name__ == '__main__':
     unittest.main()
