@@ -245,8 +245,10 @@ void A830Dcvs::updateWakeTargets()
 void A830Dcvs::noteSubmit()
 {
     const uint64_t now=env_.nowNs(env_.context);
-    __atomic_fetch_add(&submits_,1u,__ATOMIC_SEQ_CST);
+    /* Publish the time before the count. Otherwise a tick can consume the new count, find the old time
+     * idle and ignore the wake because seenSubmits_ already includes this submission. */
     const uint64_t previous=__atomic_exchange_n(&lastSubmitNs_,now,__ATOMIC_ACQ_REL);
+    __atomic_fetch_add(&submits_,1u,__ATOMIC_SEQ_CST);
     /* One inside a burst at the lowest level is a frame demand did not cover (machdep.piano_gpu_busy). */
     const bool burst=now-previous>=ms(config_.burstGapMs);
     if(burst)__atomic_fetch_add(&stats_.burstStarts,1u,__ATOMIC_RELAXED);

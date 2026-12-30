@@ -436,6 +436,25 @@ static void testWork()
     CHECK(gDcvs.level()==9 && !gDcvs.isIdle());
 }
 
+/* A second submission after a quiet window, up to and including the tick that would declare idle. */
+static void testResumeAfterQuiet()
+{
+    for(unsigned gapMs:{17u,64u}) {
+        boot();
+        settle();
+        steps(6,0,false);
+        step(0);
+        CHECK(gDcvs.level()==9);
+        step(0,false);
+        CHECK(!gDcvs.isIdle() && gDcvs.level()==1);
+        const unsigned wakes=gEnv.wakes;
+        step(0,true,gapMs*1000000ull-WindowNs);
+        CHECK(gEnv.wakes==wakes+1 && !gDcvs.isIdle() && gDcvs.level()==9);
+        steps(4,0,false);
+        CHECK(gDcvs.isIdle() && gDcvs.level()==1);
+    }
+}
+
 static void testBoosts()
 {
     boot();
@@ -1840,6 +1859,7 @@ int main(int argc,char **argv)
     testIfpcBusyAndResidency();
     testCapReleaseKeepsDemandBound();
     testWork();
+    testResumeAfterQuiet();
     testBoosts();
     testThermalSettle();
     testThermalRules();
