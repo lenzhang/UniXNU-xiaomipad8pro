@@ -1213,7 +1213,7 @@ inline uint32_t pollErrDst(Dp &dp, const ChipIo &io, DeliverEx &deliverEx, Obser
   const uint32_t releaseStart = dp.linkReturn.ours;
   DpRxMpdu mpdu;   // en0's A-MSDU state within one MPDU, as on REO2SW1
   auto give = [&](uint32_t index) {
-    if (httRefillPost(*rx, index)) ++dp.st.errDstBufRecycled;
+    if (httRefillPost(*rx, index, true)) ++dp.st.errDstBufRecycled;
     else ++dp.st.rxRecycleFull;
   };
   auto single = [&](uint32_t index, uint32_t push, uint32_t error, bool fatal, uint32_t place, bool stray) {
@@ -1519,7 +1519,7 @@ __attribute__((noinline)) inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver
       }
       dp.rxDeliveryBuffer = kRxRefillEntries;
       // the buffer goes back into the refill ring whatever its frame was
-      if (httRefillPost(*rx, index)) ++dp.st.rxRecycled;
+      if (httRefillPost(*rx, index, true)) ++dp.st.rxRecycled;
       else ++dp.st.rxRecycleFull;
     }
     if (moved) {
@@ -1562,7 +1562,7 @@ __attribute__((noinline)) inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver
       auto takeBack = [&](const uint8_t *info) {
         const uint64_t bus = addrOf(info);
         const uint32_t cookie = cookieOf(info);
-        if (rx && httRefillOwns(*rx, cookie, bus) && httRefillPost(*rx, httRefillIndex(cookie)))
+        if (rx && httRefillOwns(*rx, cookie, bus) && httRefillPost(*rx, httRefillIndex(cookie), true))
           ++dp.st.excBufRecycled;
         else if (bus)
           ++dp.st.excBufOther;
@@ -1663,7 +1663,7 @@ __attribute__((noinline)) inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver
         dp.rxMpduRel = {};
       }
       if (dp.st.relRecorded < kDpRelRecords) dp.st.rel[dp.st.relRecorded++] = rec;
-      if (ours && httRefillPost(*rx, index))
+      if (ours && httRefillPost(*rx, index, true))
         ++dp.st.relRecycled;
       else
         ++dp.st.relOther;
@@ -1674,7 +1674,12 @@ __attribute__((noinline)) inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver
     }
     record(DpMsiRing::rel3, head, tail, dpRingAdvance(tail, r.ours, r.entries));
   }
-  if (dp.rx) httRefillFlush(*dp.rx);
+  if (dp.rx) {
+    // A drain may run several passes before the next control turn. Give
+    // waiting pages the same tail snapshot and publish the combined batch.
+    if (dp.rx->refillWaitCount) httRefillRetry(*dp.rx, httRefillBatchTail(*dp.rx));
+    else httRefillFlush(*dp.rx);
+  }
   if (irqs != dp.lastDpIrqs && !seen && !tclReaped) dp.emptyInterruptTurns = dp.emptyInterruptTurns + 1;
   dp.lastDpIrqs = irqs;
   return seen;

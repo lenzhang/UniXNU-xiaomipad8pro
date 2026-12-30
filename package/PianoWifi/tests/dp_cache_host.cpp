@@ -475,6 +475,47 @@ static void testRxLoans()
   CHECK(rx.refillWaitCount == 0 && !rx.refillWaiting[buffer]);
 }
 
+static void testRefillBatch()
+{
+  Model m(false);
+  HttRx &rx = m.rx;
+  HttRing &r = rx.ring[kHttRefill];
+  const auto posted = rx.refillPosted, head = *r.head;
+  // One slot available when the loan check runs. Firmware advances the
+  // tail while the batch is open. Do not spend the extra slot yet.
+  *r.tail = r.entryWords;
+  CHECK(httRefillBatchTail(rx) == 1);
+  *r.tail = 2 * r.entryWords;
+  CHECK(httRefillPost(rx, 0, true) && httRefillBatchTail(rx) == 1);
+  CHECK(!httRefillPost(rx, 1, true) && !httRefillPost(rx, 1, true));
+  CHECK(*r.head == head && rx.refillWaitCount == 1 && !httRefillOwns(rx, 1, rx.refillBus[1]));
+  httRefillFlush(rx);
+  CHECK(!rx.refillSampled && *r.head == 0 && rx.refillPosted == posted + 1);
+  httTurn(rx);
+  CHECK(!rx.refillWaitCount && *r.head == r.entryWords && rx.refillPosted == posted + 2);
+  CHECK(!httRefillOwns(rx, 1, rx.refillBus[1]));
+
+  // The same completion twice before the corresponding tail DMA. Neither
+  // idle polling nor an unrelated advance can reissue that page early.
+  CeRing &exc = m.dp.reoExc;
+  for (unsigned i = 0; i < 2; ++i)
+    httdetail::putBuffer(exc.va + i * exc.words * 4, rx.refillBus[3], rx.rbm, httRefillCookie(rx, 3));
+  *exc.theirs = 2 * exc.words;
+  const auto writes = m.dp.writes;
+  auto poll = [&] { return dpPoll(m.dp, m.io, [](auto...) { CHECK(false); }); };
+  CHECK(poll() == 2 && rx.refillWaitCount == 1 && dpWaitsForRoom(m.dp));
+  CHECK(!poll() && m.dp.writes == writes + 1 && !rx.refillSampled);
+  *r.tail = 3 * r.entryWords;
+  httTurn(rx);
+  CHECK(rx.refillWaitCount == 1 && rx.refillPosted == posted + 2);
+  *r.tail = 4 * r.entryWords;
+  httTurn(rx);
+  CHECK(!dpWaitsForRoom(m.dp) && rx.refillPosted == posted + 3 && rx.refillGeneration[3] == 1);
+  CHECK(!httRefillPost(rx, 3) && !rx.refillWaitCount);
+  httRefillFlush(rx);
+  CHECK(!rx.refillSampled && *r.head == 2 * r.entryWords);
+}
+
 static void testShortRefill()
 {
   std::vector<uint8_t> memory(1u << 20);
@@ -510,6 +551,7 @@ int main()
   testTxOwnership();
   testMappedTx();
   testRxLoans();
+  testRefillBatch();
   testShortRefill();
   Model widerLine(true, 128);
   CHECK(!widerLine.arena.cached && !widerLine.dp.txCache.line && !widerLine.rx.refillCache.line);

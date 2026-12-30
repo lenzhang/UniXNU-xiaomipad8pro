@@ -65,7 +65,7 @@ struct HttRx {
   uint16_t refillSlot[kRxRefillEntries] = {}; // buffer cookie -> the slot of its last post
   uint16_t refillWait[kRxRefillEntries] = {};
   uint32_t refillWaitHead = 0, refillWaitCount = 0;
-  bool refillDirty = false;
+  bool refillDirty = false, refillSampled = false;
   uint64_t statusBus[kRxRadios][kRxMonStatusEntries] = {};
   uint8_t *statusVa[kRxRadios][kRxMonStatusEntries] = {};
   uint32_t statusSlotBuffer[kRxRadios][kRxMonStatusEntries] = {};   // status ring slot -> which of its buffers sits there
@@ -326,8 +326,21 @@ inline bool httRefillOwns(const HttRx &rx, uint32_t cookie, uint64_t bus)
          cookie == httRefillCookie(rx, buffer);
 }
 
+// One conservative tail for this batch, shared by the page loan check and
+// all reposts. The chip cannot wrap past our unpublished head.
+inline uint32_t httRefillBatchTail(HttRx &rx)
+{
+  if (!rx.refillSampled) {
+    const HttRing &r = rx.ring[kHttRefill];
+    rx.refillTaken = r.announced ? httdetail::slotOf(r, httdetail::load(r.tail)) : 0;
+    rx.refillSampled = true;
+  }
+  return rx.refillTaken;
+}
+
 inline void httRefillFlush(HttRx &rx)
 {
+  rx.refillSampled = false;
   if (!rx.refillDirty) return;
   dmaCacheBarrier();
   httdetail::publishRefillHead(rx.ring[kHttRefill]);
@@ -366,14 +379,16 @@ inline void httWriteRefill(HttRx &rx, uint32_t buffer)
 
 // A full refill ring leaves the buffer host-owned until the next tail advance.
 // A duplicate completion cannot enqueue a second copy of it.
-inline bool httRefillPost(HttRx &rx, uint32_t buffer)
+// Only a completion validated by httRefillOwns can wait for a still visible
+// post. A second request to post the same page is never such a completion.
+inline bool httRefillPost(HttRx &rx, uint32_t buffer, bool completed = false)
 {
-  using namespace httdetail;
   HttRing &r = rx.ring[kHttRefill];
   if (buffer >= kRxRefillEntries - 1 || !r.planned || !r.entries || !rx.refillBus[buffer] || rx.refillWaiting[buffer]) return false;
-  const uint32_t tail = r.announced ? slotOf(r, load(r.tail)) : 0;
-  if (httRefillStillQueued(rx, buffer, tail)) return false;
-  if ((r.ours + 1) % r.entries == tail) {
+  const uint32_t tail = httRefillBatchTail(rx);
+  const bool queued = httRefillStillQueued(rx, buffer, tail);
+  if (queued && !completed) return false;
+  if (queued || (r.ours + 1) % r.entries == tail) {
     rx.refillWait[(rx.refillWaitHead + rx.refillWaitCount) % kRxRefillEntries] = uint16_t(buffer);
     ++rx.refillWaitCount;
     rx.refillWaiting[buffer] = true;
@@ -386,10 +401,19 @@ inline bool httRefillPost(HttRx &rx, uint32_t buffer)
 inline void httRefillRetry(HttRx &rx, uint32_t tail)
 {
   HttRing &r = rx.ring[kHttRefill];
-  while (rx.refillWaitCount && (r.ours + 1) % r.entries != tail) {
+  // A completion on another ring may have beaten the tail DMA. Keep
+  // ownership until its old slot is clear, without blocking other returns.
+  uint32_t left = rx.refillWaitCount;
+  while (left && (r.ours + 1) % r.entries != tail) {
+    --left;
     const uint32_t buffer = rx.refillWait[rx.refillWaitHead];
     rx.refillWaitHead = (rx.refillWaitHead + 1) % kRxRefillEntries;
     --rx.refillWaitCount;
+    if (httRefillStillQueued(rx, buffer, tail)) {
+      rx.refillWait[(rx.refillWaitHead + rx.refillWaitCount) % kRxRefillEntries] = uint16_t(buffer);
+      ++rx.refillWaitCount;
+      continue;
+    }
     rx.refillWaiting[buffer] = false;
     httWriteRefill(rx, buffer);
   }
@@ -415,7 +439,7 @@ inline void httTurn(HttRx &rx)
 {
   using namespace httdetail;
   HttRing &refill = rx.ring[kHttRefill];
-  if (refill.announced) {
+  if (refill.announced && (rx.refillWaitCount || rx.rbm != kRxBufRbmSw1)) {
     const uint32_t tail = slotOf(refill, load(refill.tail));
     rx.refillTaken = tail;   // how far the firmware has read (it wraps only after the whole ring)
     if (rx.refillWaitCount) httRefillRetry(rx, tail);
@@ -439,7 +463,7 @@ inline void httTurn(HttRx &rx)
       if (moved == status.entries) break;
     }
     if (moved) {
-      store(status.head, status.ours * status.entryWords);
+      publishRefillHead(status);
       rx.statusRecycled += moved;
     }
   }
@@ -449,7 +473,7 @@ inline void httTurn(HttRx &rx)
     if (head != errors.ours) {
       rx.errorsSeen += (head + errors.entries - errors.ours) % errors.entries;
       errors.ours = head;
-      store(errors.tail, errors.ours * errors.entryWords);
+      publishTail(errors);
     }
   }
   for (uint32_t radio = 0; radio < kRxRadios; ++radio) {

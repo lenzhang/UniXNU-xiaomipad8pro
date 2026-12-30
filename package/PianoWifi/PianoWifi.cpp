@@ -7444,9 +7444,7 @@ __attribute__((noinline)) bool rxStageLoan(const uint8_t *frame, uint32_t length
   if (!rx || buffer >= kRxRefillEntries - 1 || rx->rbm != kRxBufRbmSw1 || !rxPacketDmaAvailable() ||
       !gRxPool.spareCount || length > PIANO_WIFI_NET_FRAME_MAX)
     return false;
-  const HttRing &refill = rx->ring[kHttRefill];
-  const uint32_t tail = httdetail::slotOf(refill, httdetail::load(refill.tail));
-  if (httRefillStillQueued(*rx, buffer, tail)) return false;
+  if (httRefillStillQueued(*rx, buffer, httRefillBatchTail(*rx))) return false;
   return gRxPool.replaceForLoan(buffer, length, gNetAttachment, [&](const RxPacketPage &old) {
     mbuf_t packet = static_cast<mbuf_t>(old.packet);
     const uint64_t offset = uintptr_t(frame) - uintptr_t(old.data);
