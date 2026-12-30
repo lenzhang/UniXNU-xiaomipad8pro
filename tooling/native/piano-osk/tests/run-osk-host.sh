@@ -134,6 +134,8 @@ fault 'up on waking onto a locked screen in manual mode' TouchKeyboard.m 'if (sc
 fault 'holding the hide key does not split the keyboard' TouchKeyboard.m 'split = !split;' ''
 fault 'mouse click not recorded as pointer before focus entry' TouchKeyboard.m 'else if (!self->looks) osk_pressed(&self->rise, true);' ''
 fault 'screenshot keys type shortcut while screen is locked' TouchKeyboard.m 'if (focus.away || screenIsLocked()) return;' ''
+fault 'the login window has the selection bar and the pill' TouchKeyboard.m 'getuid() >= kTouchFirstUserId' 'true'
+fault 'the selection bar over a lock screen it was started behind' TouchKeyboard.m 'if (screenIsLocked()) [touchAssist setSessionAway:YES];' ''
 finish
 echo "$count of $count found"
 

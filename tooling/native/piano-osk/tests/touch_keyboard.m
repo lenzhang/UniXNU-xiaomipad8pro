@@ -79,6 +79,8 @@ static Boolean hostCFPrefsSync(CFStringRef appID) { (void)appID; return true; }
 @end
 static BOOL hostLocked;
 static CFDictionaryRef copySession(void) { return CFBridgingRetain(@{@"CGSSessionScreenIsLocked": @(hostLocked)}); }
+static uid_t hostUser = 501;
+static uid_t hostGetuid(void) { return hostUser; }
 static int skyLightLevel;
 static NSUInteger skyLightWindowCount;
 static int hostSLSMainConnectionID(void) { return 7; }
@@ -147,6 +149,7 @@ static CFArrayRef hostCopyWindowInfo(CGWindowListOption option, CGWindowID relat
 @end
 
 #define CGSessionCopyCurrentDictionary copySession
+#define getuid hostGetuid
 #define SLSMainConnectionID hostSLSMainConnectionID
 #define SLSSpaceCreate hostSLSSpaceCreate
 #define SLSSpaceSetAbsoluteLevel hostSLSSpaceSetAbsoluteLevel
@@ -717,6 +720,29 @@ static void testFloatingPinchFlicksAndPill(Keyboard *k, NSData *abc) {
     }
 }
 
+// The login window's keyboard has neither the pill nor the bar. One started again behind the lock screen shows no bar until the unlock.
+static void testLoginWindowAndLockedStart(void) {
+    hostUser = 0;
+    Keyboard *login = [Keyboard new];
+    assert(!login.touchAssistNow && !login.quickPillNow);
+    hostUser = 501;
+    hostLocked = YES;
+    Keyboard *locked = [Keyboard new];
+    const PianoSelectionInfo info = {.hasSelection = YES, .isEditable = YES, .canPaste = YES};
+    const NSRect screen = NSMakeRect(0, 0, 1600, 1068);
+    void (^const show)(void) = ^{
+        [locked.touchAssistNow presentSelectionInfo:info fallbackAnchor:NSMakePoint(380, 520) onScreenFrame:screen visibleFrame:screen];
+    };
+    show();
+    assert(locked.touchAssistNow && !locked.touchAssistNow.isSelectionBarVisible && !locked.quickPillNow.visible);
+    hostLocked = NO;
+    [locked unlock];
+    show();
+    assert(locked.touchAssistNow.isSelectionBarVisible);
+    [locked lock];
+    assert(!locked.touchAssistNow.isSelectionBarVisible);
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -773,6 +799,7 @@ int main(void) {
         testModesFocusAndScreenshot(k, abc);
         testSplit(k, abc);
         testFloatingPinchFlicksAndPill(k, abc);
+        testLoginWindowAndLockedStart();
         puts("touch keyboard PASS");
     }
     return 0;

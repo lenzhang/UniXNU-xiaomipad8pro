@@ -57,6 +57,9 @@ the left. At 1600 x 1068 points a letter key is 15 x 12.6 mm whole, or 10.2 x 10
   downward from the top quarter of a full-screen window reveals a pull pill that exits full-screen directly on a deep pull (`≥ 82` pt)
   or expands an Exit / Split tiling card (`左半屏 | 右半屏 | 填充 | 退出全屏`) on a short pull (`24..82` pt), without interfering with
   1- or 2-finger scrolling.
+  None of it is there at the login window, on a locked screen, during secure input (a password field) or while the glass is a virtual
+  trackpad (`machdep.piano_touch_mode` = 1). The touch screen's reports are in the panel's axes, so they are turned by the display's
+  rotation before they are compared with windows and text.
 
 Every cap and legend is a picture that is drawn once for a size and an appearance; a key press swaps one. At rest nothing runs. The
 window server blurs what is behind the keyboard again when that changes.

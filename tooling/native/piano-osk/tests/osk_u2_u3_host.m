@@ -52,6 +52,8 @@ static void testHidReportParserAndFilters(void) {
     assert(!touch_is_external_or_cover_pointer_hid(0, 0, "PianoTouchKeyboard", "Virtual", 0x01, 0x02));
     assert(touch_is_external_or_cover_pointer_hid(0x05ac, 0x0265, "Magic Trackpad", "Bluetooth", 0x0d, 0x05));
     assert(touch_is_external_or_cover_pointer_hid(0x046d, 0xc52b, "USB Receiver", "USB", 0x01, 0x02));
+    // PianoTouch's virtual trackpad (machdep.piano_touch_mode = 1) is a pointer, whatever its name begins with.
+    assert(touch_is_external_or_cover_pointer_hid(0x05ac, 0x0281, "Piano Touch Multitouch", "I2C", 0x01, 0x02));
 
     // 61-byte Report ID 1 parsing across landscape 1600x1068.
     const NSRect screen = NSMakeRect(0, 0, 1600, 1068);
@@ -64,7 +66,7 @@ static void testHidReportParserAndFilters(void) {
     buildScreenReport(pkt, two, 2);
     TouchContactPoint pts[kTouchHidScreenSlots];
     bool cancelled = true;
-    const unsigned n = touch_parse_screen_report(pkt, sizeof(pkt), tScreen, pts, &cancelled);
+    const unsigned n = touch_parse_screen_report(pkt, sizeof(pkt), tScreen, 0, pts, &cancelled);
     assert(n == 2 && !cancelled);
     assert(pts[0].id == 1 && fabsf(pts[0].x - 400.0f) < 0.5f && fabsf(pts[0].y - 800.0f) < 0.5f);
     assert(pts[1].id == 2 && fabsf(pts[1].x - 1200.0f) < 0.5f && fabsf(pts[1].y - 268.0f) < 0.5f);
@@ -72,14 +74,118 @@ static void testHidReportParserAndFilters(void) {
     // Untouch bit (0x08) flags cancellation and drops cancelled contacts.
     const RawSlotSpec untouch[1] = {{kTouchHidSlotTip | kTouchHidSlotUntouch, 3, 16384, 16384}};
     buildScreenReport(pkt, untouch, 1);
-    const unsigned nCancel = touch_parse_screen_report(pkt, sizeof(pkt), tScreen, pts, &cancelled);
+    const unsigned nCancel = touch_parse_screen_report(pkt, sizeof(pkt), tScreen, 0, pts, &cancelled);
     assert(nCancel == 0 && cancelled);
 
     // Short packet or wrong Report ID returns 0 safely.
     pkt[0] = 2;
-    assert(touch_parse_screen_report(pkt, sizeof(pkt), tScreen, pts, &cancelled) == 0 && !cancelled);
+    assert(touch_parse_screen_report(pkt, sizeof(pkt), tScreen, 0, pts, &cancelled) == 0 && !cancelled);
     pkt[0] = 1;
-    assert(touch_parse_screen_report(pkt, 20, tScreen, pts, &cancelled) == 0);
+    assert(touch_parse_screen_report(pkt, 20, tScreen, 0, pts, &cancelled) == 0);
+}
+
+// The report is in the panel's axes and the display is turned. CGDisplayRotation: at 90 the panel's bottom is the left side and its
+// top the right side, so the panel's top left corner is the desktop's top right. Then to Quartz, whose y goes down, and back.
+static void testRotatedPanelAxesAndQuartz(void) {
+    const struct { unsigned degrees; float w, h, cocoaX, cocoaY; } kWant[4] = {
+        // The panel's point (0.1, 0.2) from its top left, in a desktop with the y axis up.
+        {0, 1600, 1068, 160, 1068 - 213.6f},
+        {90, 1068, 1600, 1068 - 213.6f, 1600 - 160},
+        {180, 1600, 1068, 1600 - 160, 213.6f},
+        {270, 1068, 1600, 213.6f, 160},
+    };
+    const RawSlotSpec slot = {kTouchHidSlotTip, 1, (uint16_t)lroundf(0.1f * kTouchHidScreenMax), (uint16_t)lroundf(0.2f * kTouchHidScreenMax)};
+    uint8_t pkt[kTouchHidScreenReportBytes];
+    buildScreenReport(pkt, &slot, 1);
+    for (unsigned i = 0; i < 4; ++i) {
+        TouchContactPoint p[kTouchHidScreenSlots];
+        bool cancelled = false;
+        assert(touch_parse_screen_report(pkt, sizeof(pkt), (TouchRect){0, 0, kWant[i].w, kWant[i].h}, kWant[i].degrees, p, &cancelled) == 1);
+        assert(fabsf(p[0].x - kWant[i].cocoaX) < 0.5f && fabsf(p[0].y - kWant[i].cocoaY) < 0.5f);
+    }
+    // A caret 100 pt under the top of the main display, and one on a display above it: y is negative in Quartz.
+    const TouchRect caret = touch_quartz_to_cocoa_rect((TouchRect){300, 100, 2, 20}, 1068);
+    assert(caret.y == 948 && caret.y + caret.h == 968);
+    const TouchRect above = touch_quartz_to_cocoa_rect((TouchRect){300, -500, 2, 20}, 1068);
+    assert(above.y == 1548 && touch_cocoa_to_quartz_rect(above, 1068).y == -500);
+}
+
+// The bar is never there for the login window, a locked screen, a password field or the glass as a trackpad.
+static void testWhereNothingShows(void) {
+    assert(touch_assist_allowed(501, false, false, 0));
+    assert(!touch_assist_allowed(0, false, false, 0) && !touch_assist_allowed(88, false, false, 0));
+    assert(!touch_assist_allowed(501, true, false, 0) && !touch_assist_allowed(501, false, true, 0) && !touch_assist_allowed(501, false, false, 1));
+
+    const NSRect screen = NSMakeRect(0, 0, 1600, 1068), visible = NSMakeRect(0, 0, 1600, 1040);
+    const PianoSelectionInfo info = {
+        .hasSelection = YES, .isEditable = YES, .canPaste = YES,
+        .hasStartCaret = YES, .startCaretCocoa = NSMakeRect(300, 500, 2, 20),
+        .hasEndCaret = YES, .endCaretCocoa = NSMakeRect(460, 500, 2, 20),
+    };
+    const TouchContactPoint outside = {1, 1200, 200};
+    PianoTouchAssist *assist = [[PianoTouchAssist alloc] initWithLiveMonitors:NO];
+    __block unsigned sent = 0;
+    assist.sendShortcut = ^(uint8_t modifiers, uint8_t usage) { (void)modifiers, (void)usage; ++sent; };
+    void (^const show)(void) = ^{
+        [assist presentSelectionInfo:info fallbackAnchor:NSMakePoint(380, 520) onScreenFrame:screen visibleFrame:visible];
+    };
+    for (unsigned way = 0; way < 2; ++way) {  // secure input, then the virtual trackpad
+        // It begins with the finger that came down on the password field: the bar goes with the lift.
+        show();
+        assert(assist.isSelectionBarVisible && assist.areHandlesVisible);
+        [assist injectContacts:&outside count:1 cancelled:NO screenFrame:screen now:300 + way];
+        [assist setMockTouchMode:way == 1 secureInput:way == 0];
+        [assist injectContacts:&outside count:0 cancelled:NO screenFrame:screen now:300.05 + way];
+        assert(!assist.isSelectionBarVisible && !assist.areHandlesVisible);
+        show();
+        assert(!assist.isSelectionBarVisible && !assist.areHandlesVisible);
+        // Three fingers down from the top, in full screen.
+        __block unsigned exits = 0;
+        assist.onMockFullScreenAction = ^(TouchFsTileKind kind, pid_t pid) { (void)kind, (void)pid; ++exits; };
+        [assist setMockFullScreen:YES nativeAX:YES pid:7 screenFrame:screen visibleFrame:visible];
+        for (unsigned step = 0; step < 4; ++step) {
+            const float y = 1020 - 50.0f * step;
+            const TouchContactPoint three[3] = {{1, 700, y}, {2, 800, y}, {3, 900, y}};
+            [assist injectContacts:three count:step < 3 ? 3 : 0 cancelled:NO screenFrame:screen now:310 + way + 0.05 * step];
+            assert(!assist.isFullScreenPullVisible && !assist.isFullScreenCardExpanded && !exits);
+        }
+        [assist setMockTouchMode:0 secureInput:NO];
+    }
+    show();
+    assert(assist.isSelectionBarVisible);
+    // Secure input with no touch at all: a tap on the bar sends nothing.
+    [assist setMockTouchMode:0 secureInput:YES];
+    [assist tapActionBarButtonAtIndex:1];
+    assert(!sent && !assist.isSelectionBarVisible);
+    [assist setMockTouchMode:0 secureInput:NO];
+    show();
+    [assist setSessionAway:YES];
+    assert(!assist.isSelectionBarVisible && !assist.areHandlesVisible);
+    show();
+    assert(!assist.isSelectionBarVisible && !assist.areHandlesVisible);
+}
+
+// The finger's lift comes in the report before AppKit ends the drag. A tracker that misses it takes the finger for still down: no bar
+// after the drag, and no pointer that takes over.
+static void testLiftWhileDraggingHandle(void) {
+    const NSRect screen = NSMakeRect(0, 0, 1600, 1068), visible = NSMakeRect(0, 0, 1600, 1040);
+    const PianoSelectionInfo info = {
+        .hasSelection = YES, .hasStartCaret = YES, .startCaretCocoa = NSMakeRect(300, 500, 2, 20),
+        .hasEndCaret = YES, .endCaretCocoa = NSMakeRect(460, 500, 2, 20),
+    };
+    PianoTouchAssist *assist = [[PianoTouchAssist alloc] initWithLiveMonitors:NO];
+    [assist presentSelectionInfo:info fallbackAnchor:NSMakePoint(380, 520) onScreenFrame:screen visibleFrame:visible];
+    TouchContactPoint finger = {1, 470, 490};
+    [assist injectContacts:&finger count:1 cancelled:NO screenFrame:screen now:400];
+    [assist beginHandleDrag:NO atScreen:NSMakePoint(470, 490)];
+    finger.x = 555;
+    [assist injectContacts:&finger count:1 cancelled:NO screenFrame:screen now:400.1];
+    [assist moveHandleDrag:NO toScreen:NSMakePoint(555, 490) isFinal:YES];
+    [assist injectContacts:&finger count:0 cancelled:NO screenFrame:screen now:400.2];
+    [assist endHandleDrag:NO];
+    assert(assist.areHandlesVisible);
+    [assist injectPointerMotion:NSMakePoint(800, 800) buttonOrWheel:YES now:401];
+    assert(!assist.areHandlesVisible);
 }
 
 static void testSelectionHandlesActionBarAndAutoHide(void) {
@@ -343,6 +449,9 @@ int main(void) {
         [NSApplication sharedApplication];
         NSApp.activationPolicy = NSApplicationActivationPolicyProhibited;
         testHidReportParserAndFilters();
+        testRotatedPanelAxesAndQuartz();
+        testWhereNothingShows();
+        testLiftWhileDraggingHandle();
         testSelectionHandlesActionBarAndAutoHide();
         testThreeFingerFullScreenPull();
         puts("osk u2/u3 host PASS");

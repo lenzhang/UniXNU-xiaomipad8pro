@@ -60,6 +60,9 @@ typedef struct {
 @property (nonatomic, readonly) BOOL isFullScreenCardExpanded;
 @property (nonatomic, readonly) NSArray<NSString *> *currentActionBarTitles;
 
+// CGDisplayRotation of the panel's display when reports are in the panel's axes, 0 when they are already the desktop's.
+@property (nonatomic) unsigned reportRotation;
+
 - (instancetype)initWithLiveMonitors:(BOOL)liveMonitors;
 - (void)setSessionAway:(BOOL)away;
 - (void)notifyKeyboardTyped;
@@ -75,6 +78,7 @@ typedef struct {
 - (void)beginHandleDrag:(BOOL)isStart atScreen:(NSPoint)fingerScreen;
 - (void)moveHandleDrag:(BOOL)isStart toScreen:(NSPoint)fingerScreen isFinal:(BOOL)isFinal;
 - (void)endHandleDrag:(BOOL)isStart;
+- (void)setMockTouchMode:(uint32_t)touchMode secureInput:(BOOL)secureInput;
 - (void)setMockFullScreen:(BOOL)isFullScreen nativeAX:(BOOL)nativeAX pid:(pid_t)pid screenFrame:(NSRect)screenFrame visibleFrame:(NSRect)visibleFrame;
 @property (nonatomic, copy, nullable) void (^onMockFullScreenAction)(TouchFsTileKind tileKind, pid_t pid);
 - (void)tapFullScreenTileKind:(TouchFsTileKind)tileKind;

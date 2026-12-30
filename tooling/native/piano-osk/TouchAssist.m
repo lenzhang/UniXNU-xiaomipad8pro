@@ -13,6 +13,8 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #include <dlfcn.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
 
 static const int64_t kPianoAssistSyntheticTag = 0x504E4F53LL;  // 'PNOS'
 
@@ -37,6 +39,22 @@ static NSScreen *pianoScreenForPoint(NSPoint pt) {
 static CGFloat pianoPrimaryScreenMaxY(void) {
     NSScreen *first = NSScreen.screens.firstObject;
     return first ? NSMaxY(first.frame) : 0.0;
+}
+
+// PianoTouch's input mode: 0 = direct touch, 1 = virtual trackpad. A PianoTouch without the sysctl has only direct touch.
+static uint32_t pianoTouchMode(void) {
+    int mode = 0;
+    size_t size = sizeof(mode);
+    return sysctlbyname("machdep.piano_touch_mode", &mode, &size, NULL, 0) == 0 && size == sizeof(mode) ? (uint32_t)mode : 0;
+}
+
+// Whether PianoTouch was told to send the rotated desktop's axes (piano-touch-native-axes=0) instead of the panel's.
+static BOOL pianoReportsDesktopAxes(void) {
+    char status[4096] = "";
+    size_t size = sizeof(status) - 1;
+    if (sysctlbyname("machdep.piano_touch_native", status, &size, NULL, 0) != 0) return NO;
+    status[sizeof(status) - 1] = 0;
+    return strstr(status, " axes=desktop ") != NULL;
 }
 
 static TouchRect pianoToTouchRect(NSRect r) {
@@ -997,6 +1015,9 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
 @implementation PianoTouchAssist {
     BOOL _liveMonitors;
     BOOL _away;
+    BOOL _desktopAxes;
+    uint32_t _mockTouchMode;
+    BOOL _mockSecureInput;
 
     // HID digitizer & pointer takeover monitors
     IOHIDManagerRef _hidManager;
@@ -1030,6 +1051,8 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
     PianoHandleCaptureView *_endTouchView;
     BOOL _draggingHandle;
     BOOL _draggingIsStart;
+    CFIndex _dragAnchorIndex;      // the selection's other end while a handle is dragged: it stays when the handles cross
+    CFTypeRef _dragAnchorMarker;
 
     // Live AX selection target (serial queue)
     dispatch_queue_t _axQueue;
@@ -1058,12 +1081,13 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
     NSRect _fullScreenFrame;
     NSRect _fullScreenVisibleFrame;
     BOOL _usingMockFullScreen;
+    BOOL _fsRefreshRunning, _fsRefreshAgain;
 }
 
 - (instancetype)initWithLiveMonitors:(BOOL)liveMonitors {
     self = [super init];
     if (self) {
-        _liveMonitors = liveMonitors;
+        _liveMonitors = liveMonitors && geteuid() >= kTouchFirstUserId;
         _pointerDevices = [NSMutableSet new];
         _actionButtons = [NSMutableArray new];
         _actionTitles = [NSMutableArray new];
@@ -1111,6 +1135,24 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
     if (_activeAXElement) { CFRelease(_activeAXElement); _activeAXElement = NULL; }
     if (_activeStartMarker) { CFRelease(_activeStartMarker); _activeStartMarker = NULL; }
     if (_activeEndMarker) { CFRelease(_activeEndMarker); _activeEndMarker = NULL; }
+    if (_dragAnchorMarker) { CFRelease(_dragAnchorMarker); _dragAnchorMarker = NULL; }
+}
+
+- (BOOL)secureInput { return _liveMonitors ? IsSecureEventInputEnabled() : _mockSecureInput; }
+
+- (BOOL)allowed {
+    return touch_assist_allowed(geteuid(), _away, [self secureInput], _liveMonitors ? pianoTouchMode() : _mockTouchMode);
+}
+
+- (void)setMockTouchMode:(uint32_t)touchMode secureInput:(BOOL)secureInput {
+    _mockTouchMode = touchMode;
+    _mockSecureInput = secureInput;
+}
+
+- (void)forgetTouches {
+    [self dismissOverlays];
+    touch_sel_tracker_init(&_selTracker);
+    touch_fs_pull_reset(&_fsPull);
 }
 
 #pragma mark - UI Construction
@@ -1169,6 +1211,12 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
         if (!s) return;
         s->_draggingHandle = YES;
         s->_draggingIsStart = isStart;
+        ++s->_axReadGen;  // a look still under way would replace the selection being dragged
+        s->_dragAnchorIndex = s->_activeCFRange.location + (isStart ? s->_activeCFRange.length : 0);
+        CFTypeRef other = isStart ? s->_activeEndMarker : s->_activeStartMarker;
+        if (other) CFRetain(other);
+        if (s->_dragAnchorMarker) CFRelease(s->_dragAnchorMarker);
+        s->_dragAnchorMarker = other;
         weakVis.handleActive = YES;
         [s hideActionBarOnly];
     };
@@ -1246,10 +1294,9 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
 - (void)setSessionAway:(BOOL)away {
     _away = away;
     if (away) {
-        [self dismissOverlays];
-        touch_sel_tracker_init(&_selTracker);
-        touch_fs_pull_reset(&_fsPull);
+        [self forgetTouches];
     } else if (_liveMonitors) {
+        [self attachFrontAppObserver];
         [self refreshFullScreenStateAsync];
     }
 }
@@ -1311,7 +1358,7 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
                onScreenFrame:(NSRect)screenFrame
                 visibleFrame:(NSRect)visibleFrame {
     (void)screenFrame;
-    if (_away || (_liveMonitors && IsSecureEventInputEnabled())) {
+    if (![self allowed]) {
         [self hideSelectionUI];
         return;
     }
@@ -1428,7 +1475,11 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
                                                                      symbol:nil];
         btn.onTap = ^{
             PianoTouchAssist *s = weakSelf;
-            if (!s || (s->_liveMonitors && IsSecureEventInputEnabled())) return;
+            if (!s) return;
+            if (s->_away || [s secureInput]) {
+                [s hideSelectionUI];
+                return;
+            }
             if (s.sendShortcut) s.sendShortcut(0x08, usage);  // Left Command + X / C / V / A
             if (keepOpen) {
                 if (s->_liveMonitors) [s scheduleSelectionInspectAtPoint:NSMakePoint(centerX, maxY) delay:0.10];
@@ -1526,7 +1577,7 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
                        now:(double)now {
     TouchContactPoint pts[kTouchHidScreenSlots];
     bool cancelled = false;
-    const unsigned count = touch_parse_screen_report(report, length, pianoToTouchRect(screenFrame), pts, &cancelled);
+    const unsigned count = touch_parse_screen_report(report, length, pianoToTouchRect(screenFrame), self.reportRotation, pts, &cancelled);
     [self injectContacts:pts count:count cancelled:cancelled screenFrame:screenFrame now:now];
 }
 
@@ -1535,11 +1586,9 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
              cancelled:(BOOL)cancelled
            screenFrame:(NSRect)screenFrame
                    now:(double)now {
-    if (_away || (_liveMonitors && IsSecureEventInputEnabled())) return;
-    if (cancelled) {
-        touch_sel_tracker_init(&_selTracker);
-        [self hideSelectionUI];
-        [self hideFullScreenUI];
+    // Also when it begins with a finger down: the lift would not come, and a bar would stay over a password field.
+    if (cancelled || ![self allowed]) {
+        [self forgetTouches];
         return;
     }
 
@@ -1573,7 +1622,10 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
     }
 
     // 2. Direct-touch text selection tracker.
-    if (_draggingHandle) return;
+    if (_draggingHandle) {
+        touch_sel_tracker_follow(&_selTracker, count, now);
+        return;
+    }
     const TouchSelectionEvent selEv = touch_sel_tracker_on_touch(&_selTracker, pts, count, now);
     if (selEv == TOUCH_SEL_EVENT_DISMISS) {
         const NSPoint anchor = NSMakePoint(_selTracker.anchorX, _selTracker.anchorY);
@@ -1690,7 +1742,7 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
         if (self.onMockFullScreenAction) self.onMockFullScreenAction(tileKind, pid);
         return;
     }
-    if (!_liveMonitors || pid <= 0 || IsSecureEventInputEnabled() || !AXIsProcessTrusted()) return;
+    if (!_liveMonitors || pid <= 0 || ![self allowed] || !AXIsProcessTrusted()) return;
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (!front || front.processIdentifier != pid) return;
 
@@ -1747,8 +1799,9 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
         AXUIElementRef app = AXUIElementCreateApplication(pid);
         AXUIElementSetMessagingTimeout(app, 0.20f);
         AXUIElementRef win = [s copyPrimaryWindowOfApp:app];
-        if (!win) {
+        if (!win) {  // there may be none while the space goes away
             CFRelease(app);
+            [s waitAndApplyTile:tileKind pid:pid screenFrame:screenFrame attempt:attempt + 1];
             return;
         }
         CFTypeRef fsRef = NULL;
@@ -1824,6 +1877,10 @@ static void pianoScreenReportCallback(void *ctx, IOReturn result, void *sender, 
     PianoTouchAssist *self = (__bridge PianoTouchAssist *)ctx;
     NSScreen *scr = pianoBuiltinScreen();
     if (!scr) return;
+    if (!self->_desktopAxes) {
+        const CGDirectDisplayID display = [scr.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        self.reportRotation = (unsigned)lround(CGDisplayRotation(display)) % 360;
+    }
     [self injectScreenReport:report
                       length:(size_t)reportLength
                  screenFrame:scr.frame
@@ -1909,6 +1966,8 @@ static void pianoPointerValueCallback(void *ctx, IOReturn result, void *sender, 
 
     if (touch_is_piano_screen_hid(vid, pid, prod.UTF8String, page, usage)) {
         _screenDevice = dev;
+        _desktopAxes = pianoReportsDesktopAxes();
+        self.reportRotation = 0;
         IOHIDDeviceRegisterInputReportCallback(dev, _screenReportBuf, sizeof(_screenReportBuf),
                                                pianoScreenReportCallback, (__bridge void *)self);
         return;
@@ -2079,13 +2138,13 @@ static BOOL pianoValidateCaretQuartz(CGRect q, CGFloat primaryMaxY, NSRect scree
 }
 
 - (void)scheduleSelectionInspectAtPoint:(NSPoint)anchorCocoa delay:(NSTimeInterval)delay {
-    if (_away || _selTracker.source == TOUCH_INPUT_POINTER || IsSecureEventInputEnabled() || !AXIsProcessTrusted()) return;
+    if (_selTracker.source == TOUCH_INPUT_POINTER || ![self allowed] || !AXIsProcessTrusted()) return;
     const unsigned gen = ++_axReadGen;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         PianoTouchAssist *s = weakSelf;
-        if (!s || s->_axReadGen != gen || s->_away || s->_selTracker.fingerDown ||
-            s->_selTracker.source == TOUCH_INPUT_POINTER || IsSecureEventInputEnabled()) return;
+        if (!s || s->_axReadGen != gen || s->_selTracker.fingerDown ||
+            s->_selTracker.source == TOUCH_INPUT_POINTER || ![s allowed]) return;
         NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
         if (!front || pianoShouldIgnoreBundle(front.bundleIdentifier)) return;
         const pid_t pid = front.processIdentifier;
@@ -2309,8 +2368,8 @@ static BOOL pianoValidateCaretQuartz(CGRect q, CGFloat primaryMaxY, NSRect scree
     AXUIElementRef el = (AXUIElementRef)CFRetain(_activeAXElement);
     const PianoAXHandleKind kind = _handleKind;
     const CFRange baseRng = _activeCFRange;
-    CFTypeRef anchorMarker = isStart ? (_activeEndMarker ? CFRetain(_activeEndMarker) : NULL)
-                                     : (_activeStartMarker ? CFRetain(_activeStartMarker) : NULL);
+    const CFIndex anchorIdx = _dragAnchorIndex;
+    CFTypeRef anchorMarker = _dragAnchorMarker ? CFRetain(_dragAnchorMarker) : NULL;
     const CGFloat primaryMaxY = pianoPrimaryScreenMaxY();
     const CGPoint qPt = CGPointMake(targetCocoa.x, primaryMaxY - targetCocoa.y);
     NSScreen *scr = pianoScreenForPoint(targetCocoa);
@@ -2331,7 +2390,6 @@ static BOOL pianoValidateCaretQuartz(CGRect q, CGFloat primaryMaxY, NSRect scree
             if (AXUIElementCopyParameterizedAttributeValue(el, kAXRangeForPositionParameterizedAttribute, ptVal, &hitRef) == kAXErrorSuccess && hitRef) {
                 if (CFGetTypeID(hitRef) == AXValueGetTypeID() && AXValueGetValue((AXValueRef)hitRef, kAXValueTypeCFRange, &hitRng) &&
                     hitRng.location >= 0 && hitRng.location < 1000000) {
-                    const CFIndex anchorIdx = isStart ? (baseRng.location + baseRng.length) : baseRng.location;
                     const CFIndex lo = MIN(anchorIdx, hitRng.location);
                     const CFIndex hi = MAX(anchorIdx, hitRng.location);
                     updatedCF = CFRangeMake(lo, MAX(1, hi - lo));
@@ -2451,6 +2509,12 @@ static BOOL pianoValidateCaretQuartz(CGRect q, CGFloat primaryMaxY, NSRect scree
     NSString *bundleID = front.bundleIdentifier ?: @"";
     NSScreen *builtin = pianoBuiltinScreen();
     if (!builtin) return;
+    // A window being moved or resized tells so at every step: one look at a time, and one more after the last.
+    if (_fsRefreshRunning) {
+        _fsRefreshAgain = YES;
+        return;
+    }
+    _fsRefreshRunning = YES;
     const NSRect screenFrame = builtin.frame;
     const NSRect visibleFrame = builtin.visibleFrame;
     const CGFloat primaryMaxY = pianoPrimaryScreenMaxY();
@@ -2503,7 +2567,13 @@ static BOOL pianoValidateCaretQuartz(CGRect q, CGFloat primaryMaxY, NSRect scree
 
         dispatch_async(dispatch_get_main_queue(), ^{
             PianoTouchAssist *s = weakSelf;
-            if (!s || s->_usingMockFullScreen) return;
+            if (!s) return;
+            s->_fsRefreshRunning = NO;
+            if (s->_fsRefreshAgain) {
+                s->_fsRefreshAgain = NO;
+                [s refreshFullScreenStateAsync];
+            }
+            if (s->_usingMockFullScreen) return;
             if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return;
             s->_isFullScreen = isFS;
             s->_isNativeAXFullScreen = nativeFS;

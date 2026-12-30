@@ -58,6 +58,8 @@ static inline bool touch_is_external_or_cover_pointer_hid(uint32_t vendorId,
                                                           uint32_t primaryPage,
                                                           uint32_t primaryUsage) {
     if (touch_is_piano_screen_hid(vendorId, productId, product, primaryPage, primaryUsage)) return false;
+    // PianoTouch's virtual trackpad (machdep.piano_touch_mode = 1) moves the cursor: a pointer like the cover's.
+    if (product && strcmp(product, "Piano Touch Multitouch") == 0) return primaryPage == 0x01u && primaryUsage == 0x02u;
     if (product && (strcmp(product, "PianoTouchKeyboard") == 0 || strncmp(product, "Piano Touch", 11) == 0))
         return false;
     if (transport && strcmp(transport, "Virtual") == 0) return false;
@@ -66,10 +68,30 @@ static inline bool touch_is_external_or_cover_pointer_hid(uint32_t vendorId,
     return false;
 }
 
+// What the assist's own UI needs: a user's desktop (the login window's keyboard runs as root), not locked, asleep or behind another
+// session, no secure input, and the glass a touch screen (machdep.piano_touch_mode: 0 direct touch, 1 virtual trackpad).
+#define kTouchFirstUserId 500u
+static inline bool touch_assist_allowed(uint32_t uid, bool away, bool secureInput, uint32_t touchMode) {
+    return uid >= kTouchFirstUserId && !away && !secureInput && touchMode == 0;
+}
+
+// The report's positions are the panel's own (piano-touch-native-axes=1, the default): WindowServer applies the display's rotation
+// itself, and so does this. degrees is CGDisplayRotation's; x and y are 0..1 from the top left (PianoAuto/TouchRotation.h, pat_rotate).
+static inline void touch_rotate_unit(unsigned degrees, float *x, float *y) {
+    const float px = *x, py = *y;
+    switch (degrees) {
+        case 90: *x = 1.0f - py; *y = px; break;
+        case 180: *x = 1.0f - px; *y = 1.0f - py; break;
+        case 270: *x = py; *y = 1.0f - px; break;
+        default: break;
+    }
+}
+
 // Parses Piano's 61-byte Touch Screen HID Report ID 1 into AppKit screen coordinates.
 static inline unsigned touch_parse_screen_report(const uint8_t *report,
                                                  size_t length,
                                                  TouchRect screenFrame,
+                                                 unsigned rotation,
                                                  TouchContactPoint outPoints[kTouchHidScreenSlots],
                                                  bool *outCancelled) {
     if (outCancelled) *outCancelled = false;
@@ -87,8 +109,9 @@ static inline unsigned touch_parse_screen_report(const uint8_t *report,
         if ((flags & (kTouchHidSlotTip | kTouchHidSlotUntouch)) == kTouchHidSlotTip && cid != 0) {
             const uint16_t rx = (uint16_t)p[2] | ((uint16_t)p[3] << 8);
             const uint16_t ry = (uint16_t)p[4] | ((uint16_t)p[5] << 8);
-            const float normX = touch_clampf((float)rx / kTouchHidScreenMax, 0.0f, 1.0f);
-            const float normY = touch_clampf((float)ry / kTouchHidScreenMax, 0.0f, 1.0f);
+            float normX = touch_clampf((float)rx / kTouchHidScreenMax, 0.0f, 1.0f);
+            float normY = touch_clampf((float)ry / kTouchHidScreenMax, 0.0f, 1.0f);
+            touch_rotate_unit(rotation, &normX, &normY);
             outPoints[n].id = cid;
             outPoints[n].x = screenFrame.x + normX * screenFrame.w;
             outPoints[n].y = (screenFrame.y + screenFrame.h) - normY * screenFrame.h;
@@ -329,6 +352,15 @@ static inline TouchSelectionEvent touch_sel_tracker_on_touch(TouchSelectionTrack
 
     t->prevCount = count;
     return ev;
+}
+
+// A finger on a selection handle belongs to the handle: follow it down and up without a gesture, or its lift would never be seen.
+static inline void touch_sel_tracker_follow(TouchSelectionTracker *t, unsigned count, double now) {
+    if (count > 0 || t->prevCount > 0) t->lastTouchTime = now;
+    t->fingerDown = count > 0;
+    t->prevCount = count;
+    t->singleActive = false;
+    t->singleScrolled = false;
 }
 
 // Physical mouse or trackpad motion / button / wheel takeover: switches to TOUCH_INPUT_POINTER and hides immediately.

@@ -142,7 +142,7 @@ static Keyboard *keyboard;
 
 - (instancetype)init {
     self = [super init];
-    const BOOL desktop = getuid() != 0;  // PianoHelper runs the login window's as root
+    const BOOL desktop = getuid() >= kTouchFirstUserId;  // PianoHelper runs the login window's as root
     desktopSession = desktop;
     if (desktop) {
         server = [[IMKServer alloc] initWithName:@TOUCH_KEYBOARD_ID "_Connection" bundleIdentifier:@TOUCH_KEYBOARD_ID];
@@ -185,6 +185,7 @@ static Keyboard *keyboard;
         touchAssist.keyboardFrameProvider = ^NSRect{
             return [weakSelf visibleKeyboardFrame];
         };
+        if (screenIsLocked()) [touchAssist setSessionAway:YES];  // started again behind the lock screen: no notification tells
 
         NSString *name = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
         item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
