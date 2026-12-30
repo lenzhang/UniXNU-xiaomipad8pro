@@ -86,7 +86,7 @@ echo "lavfi.signalstats.YAVG=$y"
             r = subprocess.run(['/bin/bash', str(W / 'tooling/native/desk-login.sh'),
                                 '--console', str(console), '--timeout', '300', '--secret', str(secret),
                                 '--webcam-dir', str(p / 'camera'), *extra], env=env, capture_output=True,
-                               text=True, timeout=20)
+                               text=True, timeout=120)   # only a script that hangs: a few seconds idle, over 20 s at a load of 50
             calls = trace.read_text().splitlines() if trace.exists() else []
             self.assertEqual(r.returncode, expected, (r.stdout, r.stderr, calls))
             self.assertNotIn('fixture-only', r.stdout + r.stderr)
