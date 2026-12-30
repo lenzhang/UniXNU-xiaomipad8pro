@@ -61,7 +61,10 @@
 "panel.switch.cancel" = "Cancel";
 
 "switch.confirmTitle" = "Restart to %@?";
-"switch.confirmBody" = "Save your work first. Restart once leaves your default unchanged.";
+"switch.confirmBody" = "Save your work first. Your default system stays the same.";
+"switch.choiceBody" = "Save your work first.\n\nRestart Only This Once: starts %@ this time; your default system stays the same.\n\nMake %@ the Default: from now on, the start menu preselects %@ and starts it after 3 seconds; the volume keys choose %@, the power button confirms.";
+"switch.otherSystem" = "another system";
+"switch.onceButton" = "Restart Only This Once";
 "switch.confirmButton" = "Restart";
 "switch.cancelButton" = "Cancel";
 "switch.errorTitle" = "Unable to Switch Operating System";
@@ -161,7 +164,7 @@
 "login.errorTitle" = "Unable to Change Open at Login";
 "about.profile.device" = "Profile: %@ (from %@)";
 "about.profile.generic" = "Generic Mac defaults";
-"switch.default" = "Set Default and Restart";
+"switch.default" = "Make %@ the Default and Restart";
 "cust.bar.clock" = "CPU Clock";
 "cust.bar.gpu" = "GPU Clock";
 "cust.bar.skin" = "Skin Temperature";

@@ -92,12 +92,12 @@ struct pane_boot_choice {
   const char *title;     // the button's text, Chinese first with an English gloss
 };
 static const struct pane_boot_choice pane_boot_choices[] = {
-    {PS_BF_REQ_ONCE_ANDROID, "重启到 HyperOS（一次） · Restart into HyperOS once"},
-    {PS_BF_REQ_DEFAULT_ANDROID, "设为默认 HyperOS · Make HyperOS the default"},
-    {PS_BF_REQ_ONCE_MACOS, "重启到 macOS（一次） · Restart into macOS once"},
-    {PS_BF_REQ_DEFAULT_MACOS, "设为默认 macOS · Make macOS the default"},
-    {PS_BF_REQ_ONCE_UBUNTU, "重启到 Ubuntu（一次） · Restart into Ubuntu once"},
-    {PS_BF_REQ_DEFAULT_UBUNTU, "设为默认 Ubuntu · Make Ubuntu the default"},
+    {PS_BF_REQ_ONCE_ANDROID, "仅这一次重启到 HyperOS · Restart into HyperOS only this once"},
+    {PS_BF_REQ_DEFAULT_ANDROID, "设为默认 HyperOS 并重启 · Make HyperOS the default and restart"},
+    {PS_BF_REQ_ONCE_MACOS, "仅这一次重启到 macOS · Restart into macOS only this once"},
+    {PS_BF_REQ_DEFAULT_MACOS, "设为默认 macOS 并重启 · Make macOS the default and restart"},
+    {PS_BF_REQ_ONCE_UBUNTU, "仅这一次重启到 Ubuntu · Restart into Ubuntu only this once"},
+    {PS_BF_REQ_DEFAULT_UBUNTU, "设为默认 Ubuntu 并重启 · Make Ubuntu the default and restart"},
 };
 #define PANE_BOOT_N ((int)(sizeof pane_boot_choices / sizeof pane_boot_choices[0]))
 
@@ -107,10 +107,34 @@ static inline int pane_boot_request(int choice)
   if (choice < 0 || choice >= PANE_BOOT_N) return -1;
   return pane_boot_choices[choice].req;
 }
+// Whether CHOICE changes the persistent default (every second choice); the other one is for the next start only.
+static inline int pane_boot_is_default(int choice)
+{
+  const int req = pane_boot_request(choice);
+  return req == PS_BF_REQ_DEFAULT_ANDROID || req == PS_BF_REQ_DEFAULT_MACOS || req == PS_BF_REQ_DEFAULT_UBUNTU;
+}
 // The system a boot-flag target name shows in the UI (Android is HyperOS on this tablet).
 static inline const char *pane_boot_target_name(int target)
 {
   return target == PS_BF_T_ANDROID ? "HyperOS" : target == PS_BF_T_UBUNTU ? "Ubuntu" : "macOS";
+}
+// What the confirmation of CHOICE says: only this once, or what the new default means at every start (docs/boot-flag.md) and how to choose
+// another system there.
+static inline void pane_boot_confirm(int choice, char *out, size_t size)
+{
+  const int req = pane_boot_request(choice);
+  const char *n = req == PS_BF_REQ_ONCE_ANDROID || req == PS_BF_REQ_DEFAULT_ANDROID ? pane_boot_target_name(PS_BF_T_ANDROID)
+                  : req == PS_BF_REQ_ONCE_UBUNTU || req == PS_BF_REQ_DEFAULT_UBUNTU ? pane_boot_target_name(PS_BF_T_UBUNTU)
+                                                                                    : pane_boot_target_name(PS_BF_T_MACOS);
+  if (!pane_boot_is_default(choice)) {
+    snprintf(out, size, "只有这次进入 %s，默认系统不变。\nStarts %s this time only; your default system stays the same.", n, n);
+    return;
+  }
+  const int mac = req == PS_BF_REQ_DEFAULT_MACOS;
+  snprintf(out, size,
+           "从现在起，每次开机的启动菜单都会预选 %s，等 3 秒自动进入；按音量键可改选%s，按电源键确认。\n"
+           "From now on, the start menu preselects %s and starts it after 3 seconds; the volume keys choose %s, the power button confirms.",
+           n, mac ? "其他系统" : " macOS", n, mac ? "another system" : "macOS");
 }
 // The line under the "Restart into" section: what starts next, decoded from the raw byte the daemon read (the pane never touches the
 // sysctl), or why it cannot be shown. The byte is -1 when PianoDwc3 is absent, and foreign when another writer owns it.

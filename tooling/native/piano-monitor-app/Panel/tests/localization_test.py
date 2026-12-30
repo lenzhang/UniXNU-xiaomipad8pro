@@ -33,6 +33,19 @@ class LocalizationTest(unittest.TestCase):
         self.assertTrue(named)
         self.assertEqual(named - en.keys(), set())
 
+    def test_boot_choice(self):
+        """The restart dialog: "once" and "default" cannot be confused, and the default's sentence says how to get back to macOS."""
+        for locale, words in (('en', ('3 seconds', 'volume keys', 'power button', 'only this once')),
+                              ('zh-Hans', ('3 秒', '音量键', '电源键', '只重启这一次'))):
+            with self.subTest(locale=locale):
+                text = table(locale)[1]
+                for word in words:
+                    self.assertIn(word, text['switch.choiceBody'].lower())
+                self.assertEqual(text['switch.choiceBody'].count('%@'), 4)   # main.m passes the system three times, then the other one
+                self.assertIn('%@', text['switch.default'])
+                self.assertNotIn('%@', text['switch.onceButton'])
+                self.assertIn(text['switch.onceButton'].lower(), text['switch.choiceBody'].lower())
+
 
 if __name__ == '__main__':
     unittest.main()

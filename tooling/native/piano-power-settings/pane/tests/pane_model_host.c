@@ -110,6 +110,17 @@ int main(void)
           strstr(pane_boot_choices[c].title, "Ubuntu"));
   }
   CHECK(strstr(pane_boot_choices[0].title, "重启") && strstr(pane_boot_choices[1].title, "设为默认"));   // once, then default, in Chinese
+  // the confirmation: "once" never speaks of a new default, "default" says what every start does and how to choose macOS there
+  for (int c = 0; c < PANE_BOOT_N; ++c) {
+    char say[512];
+    pane_boot_confirm(c, say, sizeof say);
+    CHECK(strlen(say) < sizeof say - 1 && pane_boot_is_default(c) == (c % 2));
+    if (c % 2) CHECK(strstr(say, "3 秒") && strstr(say, "3 seconds") && strstr(say, "音量键") && strstr(say, "volume keys") &&
+                     strstr(say, "电源键") && strstr(say, "power button") && strstr(say, "macOS"));
+    else CHECK(strstr(say, "只有这次") && strstr(say, "this time only") && !strstr(say, "From now on"));
+    CHECK(strstr(say, c < 2 ? "HyperOS" : c < 4 ? "macOS" : "Ubuntu"));
+  }
+  CHECK(!pane_boot_is_default(-1) && !pane_boot_is_default(PANE_BOOT_N));
   CHECK(pane_boot_request(-1) == -1 && pane_boot_request(PANE_BOOT_N) == -1);
   // the target names and the boot-flag line, decoded from the raw byte the daemon read
   CHECK(!strcmp(pane_boot_target_name(PS_BF_T_ANDROID), "HyperOS") && !strcmp(pane_boot_target_name(PS_BF_T_UBUNTU), "Ubuntu") &&

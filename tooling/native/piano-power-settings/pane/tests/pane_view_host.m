@@ -131,12 +131,12 @@ int main(void)
     gRestarts = 0;
     setReply(1, "sleep", "displayOff", "");
     setBoot(0xE3, PS_BF_OK);
-    [c.restartButtons[4] performClick:nil];   // 重启到 Ubuntu（一次）= request 7
+    [c.restartButtons[4] performClick:nil];   // 仅这一次重启到 Ubuntu = request 7
     CHECK([gOp isEqualToString:@"bootflag-set"] && gKey == nil && [gValue isEqualToString:@"7"]);
     CHECK(gRestarts == 1);   // the flag reached the byte, so shutdown -r now ran
     setReply(1, "sleep", "displayOff", "");
     setBoot(0xA5, PS_BF_OK);
-    [c.restartButtons[0] performClick:nil];   // 重启到 HyperOS（一次）= request 1
+    [c.restartButtons[0] performClick:nil];   // 仅这一次重启到 HyperOS = request 1
     CHECK([gValue isEqualToString:@"1"] && gRestarts == 2);
     // the kext refuses the write (piano-bootflag-write=0): the exact hint shows and nothing restarts
     setReply(0, "", "", "the boot-flag write is refused");

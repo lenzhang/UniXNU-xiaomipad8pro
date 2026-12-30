@@ -205,9 +205,12 @@ static NSTextField *label(NSString *text, NSFont *font, NSColor *color)
   if (req < 0) return;
   if (!self.autoConfirm) {
     NSAlert *a = [[NSAlert alloc] init];
-    a.messageText = @"重新启动？ / Restart?";
-    a.informativeText = [NSString stringWithFormat:@"%@\n将写入启动标志并立即重启。", @(pane_boot_choices[(int)sender.tag].title)];
-    [a addButtonWithTitle:@"立即重启 / Restart now"];
+    char what[512];
+    pane_boot_confirm((int)sender.tag, what, sizeof what);
+    a.messageText = @(pane_boot_choices[(int)sender.tag].title);
+    a.informativeText = [NSString stringWithFormat:@"%s\n\n将立即重启，请先保存工作。\nThe tablet restarts now; save your work first.", what];
+    [a addButtonWithTitle:pane_boot_is_default((int)sender.tag) ? @"设为默认并重启 / Make default and restart"
+                                                                : @"仅重启这一次 / Restart only this once"];
     [a addButtonWithTitle:@"取消 / Cancel"];
     if ([a runModal] != NSAlertFirstButtonReturn) return;
   }

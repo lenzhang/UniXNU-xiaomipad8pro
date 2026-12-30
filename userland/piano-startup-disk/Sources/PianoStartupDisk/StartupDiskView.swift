@@ -227,7 +227,7 @@ struct StartupDiskView: View {
                     Text("将 \(system) 设为默认。已有的单次启动请求仍会优先执行。")
                 }
             } else {
-                Text("将 \(system) 设为默认启动系统并重新启动。")
+                Text("将 \(system) 设为默认启动系统并重新启动。从现在起，启动菜单会预选 \(system)，等 3 秒自动进入；按音量键可改选其他系统，按电源键确认。")
             }
         }
     }

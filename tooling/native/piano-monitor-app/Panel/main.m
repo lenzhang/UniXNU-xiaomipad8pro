@@ -631,10 +631,17 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
     alert.messageText = [NSString stringWithFormat:L(@"switch.confirmTitle"), target.label];
-    alert.informativeText = L(@"switch.confirmBody");
-    [alert addButtonWithTitle:L(@"switch.confirmButton")];
+    // A system: once, or as the default, and the text says what each button does. Fastboot has no default.
+    if (target.presentKey) {
+        NSString *other = [target.identifier isEqualToString:@"macos"] ? L(@"switch.otherSystem") : @"macOS";
+        alert.informativeText = [NSString stringWithFormat:L(@"switch.choiceBody"), target.label, target.label, target.label, other];
+        [alert addButtonWithTitle:L(@"switch.onceButton")];
+    } else {
+        alert.informativeText = L(@"switch.confirmBody");
+        [alert addButtonWithTitle:L(@"switch.confirmButton")];
+    }
     [alert addButtonWithTitle:L(@"switch.cancelButton")];
-    if (target.presentKey) [alert addButtonWithTitle:L(@"switch.default")];
+    if (target.presentKey) [alert addButtonWithTitle:[NSString stringWithFormat:L(@"switch.default"), target.label]];
     [NSApp activateIgnoringOtherApps:YES];
     NSModalResponse response = [alert runModal];
     if (response != NSAlertFirstButtonReturn && response != NSAlertThirdButtonReturn) return;

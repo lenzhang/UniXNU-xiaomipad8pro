@@ -61,7 +61,10 @@
 "panel.switch.cancel" = "取消";
 
 "switch.confirmTitle" = "要重启到 %@ 吗？";
-"switch.confirmBody" = "请先保存工作。仅重启一次不会更改默认系统。";
+"switch.confirmBody" = "请先保存工作。默认系统不变。";
+"switch.choiceBody" = "请先保存工作。\n\n只重启这一次：这次进入 %@，默认系统不变。\n\n以后默认 %@：从现在起，每次开机的启动菜单都会预选 %@，等 3 秒自动进入；按音量键可改选 %@，按电源键确认。";
+"switch.otherSystem" = "其他系统";
+"switch.onceButton" = "只重启这一次";
 "switch.confirmButton" = "重启";
 "switch.cancelButton" = "取消";
 "switch.errorTitle" = "无法切换系统";
@@ -161,7 +164,7 @@
 "login.errorTitle" = "无法更改登录时打开";
 "about.profile.device" = "当前配置：%@（%@ 提供）";
 "about.profile.generic" = "通用 Mac 默认配置";
-"switch.default" = "设为默认并重启";
+"switch.default" = "以后默认 %@，并重启";
 "cust.bar.clock" = "CPU 频率";
 "cust.bar.gpu" = "GPU 频率";
 "cust.bar.skin" = "机身温度";
