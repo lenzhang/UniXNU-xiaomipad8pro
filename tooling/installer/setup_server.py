@@ -226,9 +226,8 @@ class Server(tablet.Events, Network):
                 try:
                     parse_sums = self.probe.assembly()['parse_sha256sums']
                     built_sha = parse_sums(sums_file.read_text()).get('prebuilt-manifest.json')
-                    if built_sha and built_sha != manifest_sha:
-                        self.report('Auto-update skipped: prebuilt-manifest.json SHA-256 differs from staged intent')
-                        return False
+                    if built_sha and built_sha != manifest_sha:   # another build of the version that was asked for
+                        self.report(log_line('note', 'auto-update-other-build', {}))
                 except Exception as error:
                     self.report(f'Auto-update manifest check skipped: {error}')
         saved_wifi = auto.get('wifi')

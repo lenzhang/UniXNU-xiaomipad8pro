@@ -141,5 +141,16 @@ def main(arguments):
     LIST.write_text('{\n' + ',\n'.join(rows) + '\n}\n')
 
 
+def newc(files):
+    """FILES, {name: bytes}, as an initramfs has them."""
+    out = b''
+    for name, data in {**files, 'TRAILER!!!': b''}.items():
+        fields = (0, 0o100644, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name) + 1, 0)
+        out += b'070701' + b''.join(b'%08X' % n for n in fields) + name.encode() + b'\0'
+        out += bytes(-len(out) % 4) + data
+        out += bytes(-len(out) % 4)
+    return out
+
+
 if __name__ == '__main__':
     main(sys.argv[1:])

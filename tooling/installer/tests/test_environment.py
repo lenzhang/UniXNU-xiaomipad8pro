@@ -29,6 +29,8 @@ from unittest import mock
 INSTALLER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALLER))
 import environment  # noqa: E402
+from hyperos_builds import newc  # noqa: E402
+from layout import Refusal  # noqa: E402
 import network  # noqa: E402
 import transfer  # noqa: E402
 
@@ -83,11 +85,14 @@ def boot_image(kernel, ramdisk, dtb, cmdline):
 
 
 class Release:
-    """An environment of VERSION: its files, and installer.img, sealed to the size of boot_a."""
+    """An environment of VERSION: its files, and installer.img, sealed to the size of boot_a. RECORD: what its initramfs says of it."""
 
-    def __init__(self, version, build=b''):
-        files = {'Image': b'kernel ' * 9999 + version.encode(), 'initramfs.img': os.urandom(BOOT_BYTES // 2) + build,
-                 'piano.dtb': b'dtb ' * 99 + version.encode()}
+    def __init__(self, version, build=b'', record=()):
+        files = {'Image': b'kernel ' * 9999 + version.encode() + build, 'piano.dtb': b'dtb ' * 99 + version.encode()}
+        self.sums = b'%064d  piano-prebuilt-kernel.tar.zst\n' % len(build)
+        meta = dict(version=version, kernel_sha256=sha(files['Image']), dtb_sha256=sha(files['piano.dtb'])) | dict(record)
+        files['initramfs.img'] = newc({'etc/piano-installer.json': json.dumps(meta).encode(), 'opt/piano/prebuilt.sha256': self.sums}) + \
+            os.urandom(BOOT_BYTES // 2) + build
         self.version = version
         self.line = 'rdinit=/init piano.initrd_sha256=' + sha(files['initramfs.img'])
         self.image = boot_image(files['Image'], files['initramfs.img'], files['piano.dtb'], self.line.encode())
@@ -263,21 +268,51 @@ class OnTheEsp(unittest.TestCase):
         damaged[damaged.index(b'dtb dtb')] ^= 1
         self.server.files['/old/installer.img'] = bytes(damaged)
         fresh = self.tablet(directory=None)
-        with self.assertRaisesRegex(RuntimeError, 'piano.dtb differs from the running environment'):
+        with self.assertRaisesRegex(ValueError, r'damaged or not this version \(piano.dtb\)'):
             self.open(fresh).fetch_env(None)
         self.assertNotIn(OLD.directory + '/Image', self.held(fresh))
 
+    def test_another_build_of_this_version_is_put_on_the_esp(self):
+        """Feedback f1a92d08: the running installer 1.3.0 was not the build of 1.3.0 its release had, and every attempt stopped there."""
+        published = Release(OLD.version, b'published')
+        self.server.files['/old/installer.img'] = published.image
+        folder = self.tablet(directory=None)
+        tablet = self.open(folder)
+        tablet.fetch_env(None)
+        self.assertEqual(tablet.environment, (published.directory, published.line))
+        self.assertEqual(tablet.release_sums.read_bytes(), published.sums)
+        self.assertNotEqual(published.directory, OLD.directory)
+        held = self.held(folder)
+        self.assertEqual({n: d for n, d in held.items() if n.startswith(published.directory)},
+                         {f'{published.directory}/{name}': data for name, data in published.files.items()})
+        # The next attempt looks at the first page of the release's image and downloads nothing.
+        self.server.asked.clear()
+        again = self.open(folder)
+        again.fetch_env(None)
+        self.assertEqual((again.environment, again.release_sums.read_bytes(), again.env_bytes, self.held(folder)),
+                         (tablet.environment, published.sums, 0, held))
+        self.assertEqual(self.server.asked, [('/old/installer.img', 0)])
+        # The running build itself has its own list.
+        self.server.files['/old/installer.img'] = OLD.image
+        same = self.open(self.tablet(directory=None))
+        same.fetch_env(None)
+        self.assertEqual((same.environment, same.release_sums), ((OLD.directory, OLD.line), None))
+
+    def test_another_build_that_is_not_what_it_says_is_not_taken(self):
+        for record, what in ((dict(version='0.2.0-dp9'), 'version'), (dict(kernel_sha256='0' * 64), 'Image'), (dict(dtb_sha256='0' * 64), 'piano.dtb')):
+            with self.subTest(what=what):
+                self.server.files['/old/installer.img'] = Release(OLD.version, b'published', record).image
+                folder = self.tablet(directory=None)
+                with self.assertRaisesRegex(Refusal, 'damaged or not this version') as stopped:
+                    self.open(folder).fetch_env(None)
+                self.assertEqual((stopped.exception.check, stopped.exception.seen), ('environment-damaged', dict(part=what)))
+                self.assertFalse([name for name in self.held(folder) if name.endswith('/Image')])
+
     def test_the_published_build_is_known_from_its_first_page(self):
-        """Feedback f1a92d08: installer 1.3.0 of another build than the published one, which stopped after the disk was divided."""
-        base = 'http://127.0.0.1:%d' % self.server.server_port
-        self.assertEqual(network.released_initramfs(base + '/old/installer.img'), sha(OLD.files['initramfs.img']))
+        self.assertEqual(network.released_initramfs(self.base + '/old/installer.img'), sha(OLD.files['initramfs.img']))
         self.server.files['/page/installer.img'] = b'<html>piano.initrd_sha256=' + b'a' * 64
-        for url in (base + '/page/installer.img', base + '/none/installer.img', '/a/file', ''):
+        for url in (self.base + '/page/installer.img', self.base + '/none/installer.img', '/a/file', ''):
             self.assertIsNone(network.released_initramfs(url))
-        # Told apart, the download itself still takes the running build only.
-        self.server.files['/old/installer.img'] = Release(OLD.version, b'published').image
-        with self.assertRaisesRegex(RuntimeError, 'initramfs.img differs.*download the release again'):
-            self.open(self.tablet(directory=None)).fetch_env(None)
 
     def test_an_image_taken_up_from_another_ones_part_is_fetched_whole(self):
         folder = self.tablet(directory=None)

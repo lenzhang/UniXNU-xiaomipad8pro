@@ -231,30 +231,30 @@ class Healthy(Case):
             self.app(t, 'restore-android').run()
         self.assertEqual((stopped.exception.check, t.log, t.boot(), t.parts), ('backup-record', [], *before))
 
-    def test_a_release_page_with_other_archives_stops_before_any_write_and_no_answer_does_not(self):
-        assembly = tablet_files.assembly
-        names = [assembly.tool('tooling/build/support/prebuilt.py')['ARCHIVE_NAMES'][role] for role in assembly.ROLES]
-        own = self.folder / 'prebuilt.sha256'
-        own.write_text(''.join(f'{"1" * 64}  {name}\n' for name in names))
-        same = dict.fromkeys(names, '1' * 64)
-        for listed, cached, published, stops in (
-                (same, False, 'a1' * 32, None), ({}, False, None, None), ({**same, names[1]: '2' * 64}, False, None, names[1]),
-                ({**same, names[1]: '2' * 64}, True, None, None), (same, False, 'b2' * 32, 'installer.img')):
-            with self.subTest(listed=listed, cached=cached, published=published), \
-                    mock.patch.object(assembly.network, 'released_initramfs', lambda url: published), mock.patch.object(assembly, 'SUMS', own), \
-                    mock.patch.object(assembly.network, 'release_sums', lambda url: listed), \
-                    mock.patch.object(assembly.transfer, 'find_cached_file', lambda name, **kw: cached):
-                t = self.tablet()
-                app = self.app(t, 'install', 'android-macos')
-                app.assembly_module['check_release'] = assembly.check_release
-                t.changes, t.log = 0, []
-                if stops:
-                    with self.assertRaisesRegex(tablet.Refusal, 'another build') as stopped:
-                        app.run()
-                    self.assertEqual((stopped.exception.check, stopped.exception.seen, t.log), ('release-other-build', dict(files=stops), []))
-                else:
-                    app.run()
-                    self.assertTrue(t.boot().startswith(b'hook'))
+    def test_archives_of_another_build_go_by_the_releases_list_all_together(self):
+        assembly, page = tablet_files.assembly, self.folder / 'page'
+        page.mkdir()
+        names = ['kernel', 'kexts', 'setup']
+        for name in names:
+            (page / name).write_bytes(b'published ' + name.encode())
+        published = {name: assembly.transfer.digest(page / name) for name in names}
+        own = self.folder / 'own.sha256'
+        own.write_text(f'{published["kernel"]}  kernel\n{"1" * 64}  kexts\n{published["setup"]}  setup\n')
+
+        def release():
+            return types.SimpleNamespace(source=page, sums=own, names=names, out=self.folder / 'out')
+        for number, (listed, taken) in enumerate(((published, True), ({}, False), ({**published, 'setup': '2' * 64}, False),
+                                                  ({'kexts': published['kexts']}, False))):
+            with self.subTest(listed=listed), mock.patch.object(assembly.network, 'release_sums', lambda url: listed):
+                cache, made = self.folder / f'cache-{number}', release()
+                fetched = assembly.Progress(None, 'download', 0)
+                if taken:
+                    assembly.archives(made, cache, fetched)
+                    self.assertEqual({name: (cache / name).read_bytes() for name in names}, {name: b'published ' + name.encode() for name in names})
+                    self.assertEqual(assembly.parse_sha256sums(made.sums.read_text()), published)
+                else:   # every file still has to be what a list says
+                    with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                        assembly.archives(made, cache, fetched)
 
 
 if __name__ == '__main__':

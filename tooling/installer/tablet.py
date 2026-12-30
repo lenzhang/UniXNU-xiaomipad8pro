@@ -1308,7 +1308,9 @@ class TabletInstaller(Environment):
         metadata = fields(RELEASE)
         return self.assembly()['Release'](
             identity=identity.load(self.identity_file().read_bytes()), hw_serial=self.args.serial, menu=menu, shell=self.channel,
-            out=out, progress=self.transferred, status=self.events.status, source=metadata.get('assets'), archive_sizes=metadata.get('archive_sizes'))
+            out=out, progress=self.transferred, status=self.events.status, source=metadata.get('assets'),
+            # The environment on the ESP can be another build of this version, with archives of its own.
+            **(dict(sums=self.release_sums) if self.release_sums else dict(archive_sizes=metadata.get('archive_sizes'))))
 
     def menu_for(self, text, shipped=''):
         """assembly.Release's MENU over TEXT, the menu there is. The user's changes of the macOS entry's arguments are carried: SHIPPED is
@@ -1607,7 +1609,6 @@ class TabletInstaller(Environment):
         esp = self.read_esp()
         self.state = self.start(esp)
         resumed = self.resumed = self.state is not None
-        self.check_release(keep, (keep or resumed) and esp.get('environment'))
         if keep and not resumed:
             need(self.installed_layout() is not None and esp.get('identity'),
                  '没有找到可重装的 macOS（未写入任何数据）：请选择“安装” / macOS is not installed here; choose install (nothing was written)',
@@ -1852,7 +1853,6 @@ class TabletInstaller(Environment):
         if not has_pack:
             self.sensor_pack()
         self.assembly()['check_firmware'](self.channel)
-        self.check_release(True, self.read_esp().get('environment'))
         had_nvram = self.table.has(NVRAM_NAME)
         new, merge_info = self._prepare_shared_transition()
         parsed_old = parse_version(old_ver_str)

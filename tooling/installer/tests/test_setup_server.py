@@ -822,8 +822,12 @@ class Protocol(Case):
         auto_path.write_text(json.dumps({
             'mode': 'update',
             'version': '1.2.0',
+            'manifest_sha256': '1' * 64,
             'source': 'macos-stage',
         }))
+        # The environment that runs is another build of 1.2.0 than the staged one: the update goes on.
+        (t.root / 'opt/piano').mkdir(parents=True, exist_ok=True)
+        (t.root / 'opt/piano/prebuilt.sha256').write_text('2' * 64 + '  prebuilt-manifest.json\n')
 
         release = Release(t, version='1.2.0')
         mod = release.module()
@@ -851,6 +855,7 @@ class Protocol(Case):
 
         screens = collapse([self.check(line)['screen'] for line in sent])
         self.assertEqual(screens, ['progress', 'done'])
+        self.assertIn('CHECK note auto-update-other-build', server.log.text())
         self.assertFalse(auto_path.exists(), 'auto-update.json must be deleted on first consumption')
         self.assertEqual([p.relative_to(cache).as_posix() for p in sorted(cache.rglob('*'))], ['uefi', 'uefi/' + 'a' * 64],
                          'EFI/UniXNU/Cache must be deleted after update, but for the UEFI modules')

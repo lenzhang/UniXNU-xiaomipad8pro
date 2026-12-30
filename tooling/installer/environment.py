@@ -16,6 +16,8 @@ import shlex
 import shutil
 import tomllib
 
+from layout import need, note
+import network
 from transfer import digest
 
 DIR = 'EFI/UniXNU/Installer'
@@ -26,11 +28,6 @@ MENU = 'EFI/UniXNU/unixnu.toml'
 ENV = ('Image', 'initramfs.img', 'piano.dtb', 'cmdline')
 INSTALLER = 'maint-linux'   # firmware/bootmenu/piano_tools_logic.c piano_tools_classify_entry_id()
 ENTRY = dict(path='Image', initrd='initramfs.img', dtb='piano.dtb')
-
-
-def need(condition, message):
-    if not condition:
-        raise ValueError(message)
 
 
 def env_directory(version, cmdline):
@@ -102,16 +99,12 @@ def _cpio_extract(data, wanted_names):
 class Environment:
     env_bytes = 0   # what fetch_env downloaded, for the step's count
     environment = None   # (directory, command line) of the environment the menu starts, for write_menu()
+    release_sums = None   # the list of archives in the environment on the ESP, when that is another build than the running one
     auto_continue = None   # one-shot handoff record written to AUTO_UPDATE for unattended continuation after update_installer
 
     def own_env(self):
         own = json.loads(self.path('/etc/piano-installer.json').read_text())
         return own, env_directory(own['version'], self.path('/proc/cmdline').read_text())
-
-    def check_release(self, include_internal, held):
-        """Before the first write: the release has what this environment will fetch. HELD: its own files are on the ESP already."""
-        running = re.search(r'(?:^|\s)piano[.]initrd_sha256=([0-9a-f]{64})(?!\S)', self.path('/proc/cmdline').read_text())
-        self.assembly()['check_release'](self.own_env()[0].get('url', ''), include_internal, None if held or not running else running[1])
 
     def fetch_env(self, table):
         """This release's installer environment on the ESP, started by the boot menu. It is fetched before the assembly, so that
@@ -121,8 +114,44 @@ class Environment:
         with self.esp(write=True, table=table) as root:
             if self.channel.run(f'if piano-self-image {shlex.quote(str(root / directory))}; then echo present; fi') == 'present':
                 self.start_env(root, directory)
+            elif published := self.published_env(root, own):
+                self.start_env(root, published)
             else:
                 self.download_env(root, own['version'], own['url'])
+
+    def published_env(self, root, own):
+        """The directory of the build of this version that the release has, when an earlier attempt put it on the ESP; or None."""
+        held = [path.name for path in (root / DIR).glob(own['version'] + '-*') if path.is_dir()] if (root / DIR).is_dir() else []
+        published = held and network.released_initramfs(own['url'])
+        if not published:
+            return None
+        directory = env_directory(own['version'], 'piano.initrd_sha256=' + published)
+        try:
+            self.adopt_build(root / directory, own['version'])
+        except (OSError, ValueError):   # not there, or not whole
+            return None
+        return directory
+
+    def adopt_build(self, folder, version):
+        """Take the environment in FOLDER, another build of VERSION than the running one, for the ESP. Two builds can carry one version: the
+        one that runs, and the one its release has now. It is whole when it is what it records of itself: its command line names its
+        initramfs, which names the kernel, the device tree and the version. The archives of the assembly go by its list."""
+        def whole(condition, what):
+            need(condition, f'下载到的 installer.img 不完整或已损坏（{what}）：请更换网络或代理后重试 / The downloaded installer.img is damaged or '
+                 f'not this version ({what}): change the network or the proxy and try again', 'environment-damaged', part=what)
+
+        line = (folder / 'cmdline').read_text()
+        words = dict(w.split('=', 1) for w in line.split() if '=' in w)
+        whole(digest(folder / 'initramfs.img') == words.get('piano.initrd_sha256'), 'initramfs.img')
+        inner = _cpio_extract((folder / 'initramfs.img').read_bytes(), {'etc/piano-installer.json', 'opt/piano/prebuilt.sha256'}) or {}
+        whole(len(inner) == 2, 'record')
+        meta = json.loads(inner['etc/piano-installer.json'].decode('utf-8', 'replace'))
+        whole(meta.get('version') == version, 'version')
+        whole(digest(folder / 'Image') == meta.get('kernel_sha256'), 'Image')
+        whole(digest(folder / 'piano.dtb') == meta.get('dtb_sha256'), 'piano.dtb')
+        self.release_sums = self.work / 'release-sums'
+        self.release_sums.write_bytes(inner['opt/piano/prebuilt.sha256'])
+        note('environment-other-build', version=version, running=self.own_env()[1][-8:], published=env_directory(version, line)[-8:])
 
     def download_env(self, root, version, url, sha256=None):
         """VERSION's installer.img from URL, put on the ESP for the boot menu: this release's, or, with its SHA256, another's."""
@@ -141,17 +170,16 @@ class Environment:
             if sha256:
                 found_sha = digest(part)
                 need(found_sha == sha256, f'{url}: SHA-256 {found_sha}, expected {sha256}')
+            unpack = f'piano-self-image {shlex.quote(str(staged))} --from {shlex.quote(str(part))}'
             try:
-                self.channel.run(f'piano-self-image {shlex.quote(str(staged))} --from {shlex.quote(str(part))}' + (' --any' if sha256 else ''))
+                self.channel.run(unpack + (' --any' if sha256 else ''))
             except (ValueError, RuntimeError) as err:
-                other = not sha256 and 'differs from the running environment' in str(err)
-                if other:
-                    err = RuntimeError('下载到的 installer.img 与正在运行的安装环境不一致：请从发布页重新下载安装包，用里面的 install.cmd / install.sh 启动，'
-                                       f'安装会接着进行 / {str(err).strip()}: download the release again and start its install.cmd or install.sh; '
-                                       'the installation goes on from there')
-                if sha256 or other:
+                if sha256:
                     err.fatal_download = True
-                raise err
+                if sha256 or 'differs from the running environment' not in str(err):
+                    raise
+                self.channel.run(unpack + ' --any')
+                self.adopt_build(staged, version)
         check.verified = True
         check.sha256 = sha256
         size = int(self.fb.variable('partition-size:boot_a'), 16)   # installer.img is sealed to it
@@ -231,7 +259,8 @@ class Environment:
                     if 'opt/piano/prebuilt.sha256' in extracted:
                         inner = module['parse_sha256sums'](extracted['opt/piano/prebuilt.sha256'].decode('utf-8', 'replace'))
                         outer = {k: v for k, v in parsed_sums.items() if k != 'installer.img'}
-                        need(inner == outer, 'Downloaded installer.img prebuilt.sha256 differs from PREBUILT-SHA256SUMS')
+                        if inner != outer:   # the environment goes by its own list, and by the release's where that fails (assembly.archives())
+                            note('archives-other-build', files='+'.join(sorted(k for k in {*inner, *outer} if inner.get(k) != outer.get(k))))
             if self.auto_continue:
                 self.put_bytes(root, AUTO_UPDATE, json.dumps(self.auto_continue, indent=2).encode() + b'\n')
                 self.channel.run('sync')

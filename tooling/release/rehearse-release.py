@@ -8,8 +8,8 @@ historical pitfall checks grouped into gates G1..G7.
 
 Part B unpacks /opt/piano/src/tooling/installer and /bin/piano-self-image from DIST_DIR/installer.img (and
 PREV_DIST_DIR/installer.img for 2-pass OTA rehearsal) and executes those exact unpacked scripts in isolated
-virtual-tablet subprocesses backed by a local HTTP server across 7 end-to-end flashing, upgrade, minor-OTA
-firmware, slot-recovery and zero-proxy Mainland China network fault scenarios.
+virtual-tablet subprocesses backed by a local HTTP server across 10 end-to-end flashing, upgrade, minor-OTA
+firmware, slot-recovery, every-HyperOS, other-build and zero-proxy Mainland China network fault scenarios.
 """
 import argparse
 from contextlib import contextmanager
@@ -1474,6 +1474,12 @@ def _worker_run(spec):
     cmdline = spec['cmdline'].strip()
     (tablet_root / 'proc/cmdline').write_text(cmdline + '\n')
     (tablet_root / 'run/piano/abl-cmdline').write_text(cmdline + '\n')
+    if spec.get('other_build'):
+        # This environment is another build of its version than the release has, made with other archives (feedback f1a92d08).
+        for rel in ('proc/cmdline', 'run/piano/abl-cmdline'):
+            (tablet_root / rel).write_text(re.sub(r'(piano[.]initrd_sha256=)[0-9a-f]{64}', r'\g<1>' + '9' * 64, cmdline) + '\n')
+        own_sums = tablet_root / 'opt/piano/prebuilt.sha256'
+        own_sums.write_text(re.sub(r'(?m)^[0-9a-f]{64}', '9' * 64, own_sums.read_text()))
 
     tablet.RELEASE = tablet_root / 'opt/piano/release.json'
     assembly.SUMS = tablet_root / 'opt/piano/prebuilt.sha256'
@@ -1870,7 +1876,10 @@ def _worker_run(spec):
     def real_download_and_boot_tree(release, record, before=()):
         cache = release.out / 'prebuilt-cache'
         prog = transfer.started(release.progress, (), release.source, release.names, release.archive_sizes)
-        transfer.prebuilt(release.source, release.sums, cache, release.names, prog, release.status)
+        if hasattr(assembly, 'archives'):
+            assembly.archives(release, cache, prog, release.status)
+        else:
+            transfer.prebuilt(release.source, release.sums, cache, release.names, prog, release.status)
         output = release.out / 'build'
         work = release.out / 'work'
         shutil.rmtree(output, ignore_errors=True)
@@ -2754,7 +2763,6 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
             img_starts = [
                 q for q in reqs
                 if q['path'].endswith('/installer.img') and (not q.get('range') or q['range'].startswith('bytes=0-'))
-                and q.get('range') != 'bytes=0-4095'   # the look at its first page before the first write
             ]
             if len(img_starts) != 1:
                 problems.append(f'expected exactly 1 initial installer.img fetch and 0 re-downloads, saw {len(img_starts)}')
@@ -3419,7 +3427,43 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
             elapsed_s=round(time.monotonic() - t0, 3),
         )
 
+    def sim10():
+        t0 = time.monotonic()
+        problems = []
+        t10_root = rel.temp_root / 'sim10-tablet'
+        t10_root.mkdir(parents=True)
+        with make_net() as net:
+            r10 = _run_sim_subprocess(runtime, dict(
+                runtime_root=str(runtime),
+                tablet_root=str(t10_root),
+                mock_port=net.port,
+                cmdline=cur_cmdline,
+                other_build=True,
+                action='run_installer',
+                mode='install',
+                layout='android-macos',
+                verify_zero_redownload=True,
+            ))
+        if not r10.get('ok'):
+            problems.append(f'install from another build of {cur_ver} failed: {r10.get("error")}')
+        else:
+            if not r10.get('hooked_boot_a'):
+                problems.append('Sim10 did not hook boot_a')
+            want_maint = f'EFI/UniXNU/Installer/{cur_ver}-{cur_sha8}'
+            if r10.get('maint_dir') != want_maint:
+                problems.append(f'Sim10 ESP environment {r10.get("maint_dir")!r} is not the published {want_maint!r}')
+            if r10.get('second_fetch_bytes') != 0:
+                problems.append(f'Sim10 downloaded the environment again: {r10.get("second_fetch_bytes")} B')
+        return dict(
+            id='Sim10',
+            title='The running installer is another build of its version than the published one',
+            ok=not problems,
+            problems=problems,
+            elapsed_s=round(time.monotonic() - t0, 3),
+        )
+
     with ThreadPoolExecutor(8) as pool:
+        f10 = pool.submit(sim10)
         f1 = pool.submit(sim1)
         f2 = pool.submit(sim2)
         f3 = pool.submit(sim3)
@@ -3430,13 +3474,13 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
         f8 = pool.submit(sim8)
         f9 = pool.submit(sim9)
         s6_res, zero_proxy_gaps = f6.result()
-        results = [f1.result(), f2.result(), f3.result(), f4.result(), f5.result(), s6_res, f7.result(), f8.result(), f9.result()]
+        results = [f1.result(), f2.result(), f3.result(), f4.result(), f5.result(), s6_res, f7.result(), f8.result(), f9.result(), f10.result()]
 
     return results, zero_proxy_gaps
 
 
 def rehearse(dist_dir, prev_dist_dir=None, kc_path=None, strict_zero_proxy=False, bundles_dir=None):
-    """Run Part A (7 gates / 12 pitfall checks) and Part B (9 virtual tablet simulations) and return report dict."""
+    """Run Part A (7 gates / 12 pitfall checks) and Part B (10 virtual tablet simulations) and return report dict."""
     from concurrent.futures import ThreadPoolExecutor
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix='piano-rehearse-') as tmp:

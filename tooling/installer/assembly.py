@@ -25,7 +25,7 @@ import tarfile
 import threading
 
 from board import REPO
-from layout import need
+from layout import note
 import adopted
 import device_tree
 import macos_release
@@ -307,21 +307,21 @@ def check_firmware(shell):
         stock_firmware.collect(reader, stock_firmware.installed_set(reader), names)
 
 
-def check_release(url, include_internal, running=None, sums=None):
-    """Whether the release of URL, this environment's installer.img, still has the archives this environment takes, and the environment
-    whose initramfs is RUNNING (None: the EFI volume holds it). Another build of the same version, or files that were replaced later, would
-    stop it at the download, with the disk already divided. Without an answer it goes on."""
-    listed, want = network.release_sums(url), parse_sha256sums(Path(sums or SUMS).read_text())
-    archives = tool(PREBUILT.relative_to(REPO))['ARCHIVE_NAMES']
-    other = [name for name in (archives[role] for role in ROLES) if name in listed and name in want and listed[name] != want[name] and
-             not transfer.find_cached_file(name, sha256=want[name], include_internal=include_internal)]
-    published = running and network.released_initramfs(url)
-    if published and published != running:
-        other.append('installer.img')
-    need(not other, '这份安装程序和发布页上现在的文件不是同一次构建，下载后无法使用（本次未写入任何数据）：请从发布页重新下载安装包，用里面的 install.cmd / install.sh '
-         '启动，再选择同样的安装方式 / This installer is another build than the one its release page has now, and could not use the files there '
-         '(nothing was written this time): download the release again, start its install.cmd or install.sh, and choose the same '
-         'installation', 'release-other-build', files='+'.join(other))
+def archives(release, cache, fetched, status=None):
+    """The release's prebuilt archives in CACHE, by this environment's list. When its page has another build of them, which that list turns
+    away, all of them go by the page's list instead: one build's kernel, kexts and setup belong together."""
+    try:
+        return transfer.prebuilt(release.source, release.sums, cache, release.names, fetched, status)
+    except ValueError:
+        want, listed = parse_sha256sums(Path(release.sums).read_text()), network.release_sums(f'{release.source}/')
+        other = [name for name in release.names if listed.get(name) != want.get(name)]
+        if not other or not all(name in listed for name in release.names):
+            raise
+        note('archives-other-build', files='+'.join(other))
+        release.sums = release.out / 'release-sums'
+        release.sums.parent.mkdir(parents=True, exist_ok=True)
+        release.sums.write_text(''.join(f'{listed[name]}  {name}\n' for name in release.names))
+        return transfer.prebuilt(release.source, release.sums, cache, release.names, fetched, status)
 
 
 def link_collection(link, output, inputs, board, env, status):
@@ -515,7 +515,7 @@ class Making:
         release = self.release
         fetched = transfer.started(release.progress, self.pins.values(), release.source, release.names, release.archive_sizes)
         cache = directory / 'prebuilt'
-        transfer.prebuilt(release.source, release.sums, cache, release.names, fetched, release.status)
+        archives(release, cache, fetched, release.status)
         prefetch_uefi(release, cache, fetched)
         images, encrypted = transfer.apple_images(self.source, self.pins, directory / 'apple', fetched, release.mirror, release.status)
 
@@ -644,7 +644,7 @@ def update(esp, installed, downloads, release):
         if system:   # first: nothing else is of use when it is another macOS
             apple = apple_trust({name: transfer.download_member(source, members[name], downloads, fetched, release.mirror) for name in TRUST_CACHES})
             system.trust(apple, ())
-        transfer.prebuilt(release.source, release.sums, cache, release.names, fetched)
+        archives(release, cache, fetched)
         prefetch_uefi(release, cache, fetched)
         release.status('apple')
         archive = transfer.download_member(source, kernelcache, downloads, fetched, release.mirror)

@@ -4,13 +4,14 @@
 Installer 1.3.1 refused each HyperOS 4 here: "Android has not finished a system update". A new HyperOS goes into the list with
 hyperos_builds.py add, before a user has it."""
 from contextlib import contextmanager
+import json
 from pathlib import Path
 import unittest
 from unittest import mock
 
 import disks
 import hyperos_builds
-from tablet_files import Case, Release, Shell, assembly, tablet
+from tablet_files import ENV, OWN, Case, Release, Shell, assembly, sha, tablet
 import stock_firmware
 
 BUILDS = hyperos_builds.official()
@@ -44,11 +45,11 @@ class Builds(Case):
             yield Reader()
         return stock
 
-    def allowed(self, build, layout, verification=True, change=None):
+    def allowed(self, build, layout, verification=True, change=None, release=None):
         t = self.stock_tablet(build, verification)
         if change:
             change(t)
-        app = self.app(t, 'install', layout)
+        app = self.app(t, 'install', layout, release and release(t))
         if hasattr(assembly, 'check_firmware'):   # the release's own, on this Android's files
             app.assembly_module['check_firmware'] = assembly.check_firmware
         with mock.patch.object(assembly.stock_firmware, 'stock', self.android(build)):
@@ -82,6 +83,39 @@ class Builds(Case):
             for verification in (True, False):
                 with self.subTest(layout=layout, verification=verification):
                     self.assertIn(' android=unknown ', self.allowed(FUTURE, layout, verification).slots)
+
+    def test_another_build_of_this_installer_than_the_published_one_installs(self):
+        """Feedback f1a92d08: what the release has for this version is not the build that runs. The environment on the ESP and the archives
+        are the release's then, each whole by its own record; the check that both are one build stopped every attempt."""
+        sums = b'2' * 64 + b'  piano-prebuilt-kernel.tar.zst\n'
+        simple, taken = Shell.simple, []
+
+        def published(shell, words):
+            if words[0] != 'piano-self-image' or '--from' not in words:
+                return simple(shell, words)
+            if '--any' not in words:
+                raise RuntimeError('downloaded installer.img: initramfs.img differs from the running environment')
+            files = {name: b'published ' + data for name, data in ENV.items() if name != 'cmdline'}
+            meta = json.dumps(dict(version=json.loads(shell.path('/etc/piano-installer.json').read_text())['version'],
+                                   kernel_sha256=sha(files['Image']), dtb_sha256=sha(files['piano.dtb'])))
+            files['initramfs.img'] = hyperos_builds.newc({'etc/piano-installer.json': meta.encode(), 'opt/piano/prebuilt.sha256': sums})
+            files['cmdline'] = OWN.replace('a1' * 32, sha(files['initramfs.img'])).encode() + b'\n'
+            Path(words[1]).mkdir(parents=True, exist_ok=True)
+            for name, data in files.items():
+                (Path(words[1]) / name).write_bytes(data)
+            taken.append(sha(files['initramfs.img'])[:8])
+            return ''
+
+        class Taken(Release):
+            def assemble(self, *args, **kwargs):
+                taken.append(Path(kwargs['release'].sums).read_bytes())
+                return super().assemble(*args, **kwargs)
+        for build in (list(BUILDS)[-1], FUTURE):
+            with self.subTest(build=build), mock.patch.object(Shell, 'simple', published):
+                taken.clear()
+                t = self.allowed(build, 'android-macos', release=Taken)
+                self.assertEqual(taken[1], sums)
+                self.assertEqual([p.name[-8:] for p in (t.data('esp') / tablet.environment.DIR).iterdir() if (p / 'Image').is_file()], taken[:1])
 
     def test_a_partition_behind_userdata_that_nobody_knows_installs(self):
         def more(t):

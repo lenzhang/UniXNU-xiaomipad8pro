@@ -496,13 +496,13 @@ class RehearseReleaseTest(unittest.TestCase):
         shutil.copytree(self.clean_dist, dst)
         return dst
 
-    def test_01_clean_release_passes_all_gates_and_all_9_simulations(self):
+    def test_01_clean_release_passes_all_gates_and_all_10_simulations(self):
         report = rehearse_mod.rehearse(self.clean_dist, self.clean_prev, self.kc_v6, strict_zero_proxy=True)
         self.assertTrue(report['ok'], json.dumps(report, indent=2))
         self.assertEqual(report['part_a_subchecks'], 12)
         self.assertEqual([g['id'] for g in report['part_a']], ['G1', 'G2', 'G3', 'G4', 'G5', 'G6', 'G7'])
         self.assertTrue(all(g['ok'] for g in report['part_a']))
-        self.assertEqual([s['id'] for s in report['part_b']], ['Sim1', 'Sim2', 'Sim3', 'Sim4', 'Sim5', 'Sim6', 'Sim7', 'Sim8', 'Sim9'])
+        self.assertEqual([s['id'] for s in report['part_b']], ['Sim1', 'Sim2', 'Sim3', 'Sim4', 'Sim5', 'Sim6', 'Sim7', 'Sim8', 'Sim9', 'Sim10'])
         self.assertTrue(all(s['ok'] for s in report['part_b']))
         self.assertEqual(report['zero_proxy_gaps'], [])
 
