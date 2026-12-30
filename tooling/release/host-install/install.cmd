@@ -166,6 +166,7 @@ for /f "delims=" %%F in ('where fastboot.exe 2^>nul') do if not defined FASTBOOT
 if not defined FASTBOOT if exist "%SCRIPT_DIR%platform-tools\fastboot.exe" set "FASTBOOT=%SCRIPT_DIR%platform-tools\fastboot.exe"
 if not defined FASTBOOT (
     echo [错误] 未找到 fastboot.exe 工具。
+    echo        fastboot was not found. Nothing was written to the tablet: install Android platform-tools, or unpack them next to this script, and run this again.
     echo        方式 1: winget install Google.PlatformTools
     echo        方式 2: 下载官方压缩包 https://developer.android.com/tools/releases/platform-tools
     echo                并解压到此脚本旁的 platform-tools\ 目录即可自动识别。
@@ -192,6 +193,7 @@ echo [3/5] 检查已连接的 Fastboot 设备...
 "%FASTBOOT%" devices >"%TMP_OUT%" 2>&1
 if errorlevel 1 (
     echo [错误] 执行 fastboot devices 失败：
+    echo        fastboot devices failed. Nothing was written to the tablet: check the USB driver or permissions and the cable, then run this again.
     type "%TMP_OUT%"
     set "EXIT_CODE=1"
     goto :cleanup
@@ -212,11 +214,13 @@ if defined SERIAL (
     )
     if "%DEV_COUNT%"=="0" (
         echo [错误] 未检测到任何 Fastboot 设备（指定序列号不可用）。
+        echo        No tablet in fastboot mode. Nothing was written to the tablet: turn it off, hold power and volume down, and connect it with a USB data cable.
         call :print_usb_hint
         set "EXIT_CODE=1"
         goto :cleanup
     )
     echo [错误] 未在已连接的 Fastboot 设备中找到指定序列号。
+    echo        No connected tablet has the serial number you gave. Nothing was written to the tablet: check the -s option.
     echo        当前检测到 %DEV_COUNT% 台设备: %DEV_LIST%
     echo        请检查 -s / --serial 或环境变量 ANDROID_SERIAL。
     set "EXIT_CODE=1"
@@ -224,12 +228,14 @@ if defined SERIAL (
 )
 if "%DEV_COUNT%"=="0" (
     echo [错误] 未检测到已连接的 Fastboot 设备。
+    echo        No tablet in fastboot mode. Nothing was written to the tablet: turn it off, hold power and volume down, and connect it with a USB data cable.
     call :print_usb_hint
     set "EXIT_CODE=1"
     goto :cleanup
 )
 if %DEV_COUNT% GTR 1 (
     echo [错误] 检测到 %DEV_COUNT% 台 Fastboot 设备，请使用 -s ^<serial^> 指定目标设备：
+    echo        More than one tablet is connected. Nothing was written to the tablet: disconnect the others, or name one with the -s option.
     echo        %DEV_LIST%
     echo        示例: install.cmd -s ^<serial^>
     set "EXIT_CODE=1"
@@ -250,6 +256,7 @@ if not defined PRODUCT_RAW (
 )
 if /i not "%PRODUCT_RAW%"=="piano" (
     echo [错误] 目标设备不是 Xiaomi Pad 8 Pro ^(piano^)！（读取到的 product: %PRODUCT_RAW%）
+    echo        This is not a Xiaomi Pad 8 Pro, piano. Nothing was written to the tablet: connect the right tablet.
     echo        为避免误操作其他设备，已中止启动。
     set "EXIT_CODE=1"
     goto :cleanup
@@ -264,6 +271,7 @@ if not defined UNLOCKED_RAW (
 )
 if /i not "%UNLOCKED_RAW%"=="yes" (
     echo [错误] Bootloader 尚未解锁！（读取到的 unlocked: %UNLOCKED_RAW%）
+    echo        The bootloader is locked. Nothing was written to the tablet: unlock it with the official Xiaomi tool, then run this again.
     echo        请先完成小米官方 Bootloader 解锁：
     echo        1^) 在小米社区申请解锁资格并等待审核通过；
     echo        2^) 在平板“开发者选项 -^> 设备解锁状态”中绑定账号与设备；
@@ -288,6 +296,7 @@ echo [警告] 当前活动槽位为 B（读取到的 current-slot: %SLOT_RAW%）
 echo        注意：仅用 fastboot 切换活动槽位并不会把 HyperOS 移到 A 槽，直接装双系统会导致 HyperOS 无法启动！
 if "%FIX_SLOT_A%"=="1" goto :do_set_slot_a
 echo [错误] 当前活动槽位为 B，为保护 HyperOS 可正常启动，已中止启动。
+echo        Slot B is active: HyperOS is in slot B after a system update. Nothing was written to the tablet. To keep HyperOS, start it and install the full package of its latest version once in System update, which moves it to slot A. For macOS alone, run this again with --fix-slot-a.
 echo        请根据你的安装需求选择以下方式之一：
 echo        ① 保留 HyperOS 双系统：运行 fastboot reboot 回到 HyperOS，在“系统更新”中手动选择并本地刷入一次最新完整 ROM 包，使 HyperOS 落到 A 槽后再运行本脚本；
 echo        ② 仅安装独立单系统 macOS（不保留 HyperOS），或确认 HyperOS 已移至 A 槽：运行 install.cmd --fix-slot-a （自动执行 fastboot --set-active=a 切换到槽位 A）；
@@ -304,6 +313,7 @@ if defined SELECTED_SERIAL (
 )
 if errorlevel 1 (
     echo [错误] 切换槽位失败：
+    echo        The active slot could not be changed. No system partition was written: restart the tablet into fastboot mode and run this again.
     type "%TMP_OUT%"
     echo        请手动执行 fastboot --set-active=a 并确认在槽位 A 启动一次 HyperOS。
     set "EXIT_CODE=1"
@@ -317,6 +327,7 @@ if /i "%SLOT%"=="a" goto :slot_ok
 
 :slot_switch_failed
 echo [错误] 切换后复查活动槽位仍不是 A！（读取到的 current-slot: %SLOT_AFTER_RAW%）
+echo        The active slot is still not A. No system partition was written: restart the tablet into fastboot mode and run this again.
 echo        已中止启动，请手动排查 fastboot --set-active=a。
 set "EXIT_CODE=1"
 goto :cleanup
@@ -344,6 +355,7 @@ if defined SELECTED_SERIAL (
 )
 if errorlevel 1 (
     echo [错误] fastboot boot 失败，请检查 USB 连接与平板屏幕状态后重试。
+    echo        The start failed. Nothing was written to the tablet: check the cable and the screen, bring the tablet back to fastboot mode and run this again.
     set "EXIT_CODE=1"
     goto :cleanup
 )
@@ -358,6 +370,7 @@ goto :cleanup
 :check_installer_image
 if not exist "%IMAGE%" (
     echo [错误] 未找到启动镜像: %IMAGE%
+    echo        installer.img was not found. Nothing was written to the tablet: unpack the whole download and start this script from its folder.
     echo        请确认 installer.img 与本脚本在同一目录，或通过 --image PATH 指定。
     set "EXIT_CODE=1"
     goto :eof
@@ -382,6 +395,7 @@ set "EXPECTED_HASH="
 for /f "usebackq tokens=1,*" %%A in ("%SUMS_FILE%") do call :parse_sum_line "%%~A" "%%~B"
 if not defined EXPECTED_HASH (
     echo [错误] 在 %SUMS_FILE% 中未找到 installer.img 的校验记录。
+    echo        The checksum list has no line for installer.img. Nothing was written to the tablet: download the complete release again.
     echo        请重新下载完整的发布包，或仅在确认镜像可信时使用 --skip-sha256。
     set "EXIT_CODE=1"
     goto :eof
@@ -400,12 +414,14 @@ if not defined ACTUAL_HASH (
 )
 if not defined ACTUAL_HASH (
     echo [错误] 无法计算 installer.img 的 SHA-256 值。
+    echo        The SHA-256 of installer.img could not be computed. Nothing was written to the tablet: unpack the download again and run this again.
     echo        请确认 PowerShell 或 certutil 可用，或仅在确认镜像可信时使用 --skip-sha256。
     set "EXIT_CODE=1"
     goto :eof
 )
 if /i not "%ACTUAL_HASH%"=="%EXPECTED_HASH%" (
     echo [错误] installer.img SHA-256 校验失败！
+    echo        installer.img does not match its SHA-256. Nothing was written to the tablet: the download is incomplete or damaged, download it again.
     echo        期望值: %EXPECTED_HASH%
     echo        实际值: %ACTUAL_HASH%
     echo        镜像可能下载不完整或已损坏，请重新下载发布包中的 installer.img 后重试。

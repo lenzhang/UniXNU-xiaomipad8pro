@@ -160,6 +160,7 @@ print_banner
 
 check_installer_image() {
   [ -f "$IMAGE" ] || die "未找到启动镜像：$IMAGE" \
+                         "installer.img was not found. Nothing was written to the tablet: unpack the whole download and start this script from its folder." \
                          "请确认 installer.img 与本脚本在同一目录，或通过 --image PATH 指定。"
 
   IMG_DIR=$(CDPATH= cd -- "$(dirname -- "$IMAGE")" && pwd)
@@ -191,6 +192,7 @@ check_installer_image() {
     ' "$SUMS_FILE") || EXPECTED_HASH=""
 
     [ -n "$EXPECTED_HASH" ] || die "在 $SUMS_FILE 中未找到 installer.img 的校验记录。" \
+                                   "The checksum list has no line for installer.img. Nothing was written to the tablet: download the complete release again." \
                                    "请重新下载完整的发布包，或仅在确认镜像可信时使用 --skip-sha256。"
 
     if command -v shasum >/dev/null 2>&1; then
@@ -199,11 +201,13 @@ check_installer_image() {
       ACTUAL_HASH=$(sha256sum "$IMAGE" | awk '{print tolower($1)}')
     else
       die "未找到 shasum 或 sha256sum 工具，无法校验 installer.img。" \
+          "No shasum or sha256sum to check installer.img with. Nothing was written to the tablet: install coreutils and run this again." \
           "请安装 coreutils/perl-Digest-SHA，或仅在确认镜像可信时使用 --skip-sha256。"
     fi
 
     if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
       die "installer.img SHA-256 校验失败！" \
+          "installer.img does not match its SHA-256. Nothing was written to the tablet: the download is incomplete or damaged, download it again." \
           "期望值：$EXPECTED_HASH" \
           "实际值：$ACTUAL_HASH" \
           "镜像可能下载不完整或已损坏，请重新下载发布包中的 installer.img 后重试。"
@@ -1039,6 +1043,7 @@ elif [ -x "$SCRIPT_DIR/platform-tools/fastboot" ]; then
   FASTBOOT="$SCRIPT_DIR/platform-tools/fastboot"
 else
   die "未找到 fastboot 工具。" \
+      "fastboot was not found. Nothing was written to the tablet: install Android platform-tools, or unpack them next to this script, and run this again." \
       "macOS: brew install android-platform-tools" \
       "Linux: 使用包管理器安装 fastboot（如 Debian/Ubuntu: sudo apt install android-tools-fastboot；Fedora: sudo dnf install android-tools）" \
       "通用官方压缩包：https://developer.android.com/tools/releases/platform-tools （解压到此脚本旁的 platform-tools/ 目录也可自动识别）"
@@ -1055,7 +1060,8 @@ fi
 
 # [3/5] Connected Fastboot device check
 printf '\n[3/5] 检查已连接的 Fastboot 设备...\n'
-DEV_RAW=$("$FASTBOOT" devices 2>&1) || die "执行 fastboot devices 失败：$DEV_RAW"
+DEV_RAW=$("$FASTBOOT" devices 2>&1) || die "执行 fastboot devices 失败：$DEV_RAW" \
+                                           "fastboot devices failed. Nothing was written to the tablet: check the USB driver or permissions and the cable, then run this again."
 DEVICES=$(printf '%s\n' "$DEV_RAW" | tr -d '\r' | awk '$2 == "fastboot" { print $1 }')
 
 if [ -z "$DEVICES" ]; then
@@ -1071,9 +1077,11 @@ if [ -n "$SERIAL" ]; then
   else
     if [ "$DEV_COUNT" -eq 0 ]; then
       die "未检测到任何 Fastboot 设备（指定序列号不可用）。" \
+          "No tablet in fastboot mode. Nothing was written to the tablet: turn it off, hold power and volume down, and connect it with a USB data cable." \
           "请将平板关机后按住电源键 + 音量下进入 Fastboot，并确认使用支持数据传输的 USB 线直连电脑。"
     else
       die "未在已连接的 Fastboot 设备中找到指定序列号。" \
+          "No connected tablet has the serial number you gave. Nothing was written to the tablet: check the -s option." \
           "当前检测到 $DEV_COUNT 台设备：" \
           "$(printf '%s' "$DEVICES" | tr '\n' ' ')" \
           "请检查 -s / --serial 或环境变量 ANDROID_SERIAL。"
@@ -1081,10 +1089,12 @@ if [ -n "$SERIAL" ]; then
   fi
 elif [ "$DEV_COUNT" -eq 0 ]; then
   die "未检测到已连接的 Fastboot 设备。" \
+      "No tablet in fastboot mode. Nothing was written to the tablet: turn it off, hold power and volume down, and connect it with a USB data cable." \
       "请将平板关机后按住电源键 + 音量下进入 Fastboot。" \
       "请检查 USB 数据线连接（避免仅充电线或供电不足的扩展坞），Linux 上必要时配置 udev 规则或权限。"
 elif [ "$DEV_COUNT" -gt 1 ]; then
   printf '[错误] 检测到 %s 台 Fastboot 设备，请使用 -s <serial> 指定目标设备：\n' "$DEV_COUNT" >&2
+  printf '       More than one tablet is connected. Nothing was written to the tablet: disconnect the others, or name one with the -s option.\n' >&2
   printf '%s\n' "$DEVICES" | sed 's/^/       - /' >&2
   printf '       示例：./install.sh -s <serial>\n' >&2
   exit 1
@@ -1136,6 +1146,7 @@ if [ -z "$PRODUCT" ]; then
   printf '[警告] fastboot 没有返回机型（product 为空）：继续启动，平板上的安装程序会再次核对机型。\n' >&2
 elif [ "$PRODUCT" != "piano" ]; then
   die "目标设备不是 Xiaomi Pad 8 Pro (piano)！（读取到的 product: ${PRODUCT_RAW:-<空>}）" \
+      "This is not a Xiaomi Pad 8 Pro, piano. Nothing was written to the tablet: connect the right tablet." \
       "为避免误操作其他设备，已中止启动。"
 else
   printf '      机型检查通过：product = %s\n' "$PRODUCT"
@@ -1147,6 +1158,7 @@ if [ -z "$UNLOCKED" ]; then
   printf '[警告] fastboot 没有返回解锁状态（unlocked 为空）：继续启动；若未解锁，平板会拒绝启动镜像，不会写入任何数据。\n' >&2
 elif [ "$UNLOCKED" != "yes" ]; then
   die "Bootloader 尚未解锁！（读取到的 unlocked: ${UNLOCKED_RAW:-<空>}）" \
+      "The bootloader is locked. Nothing was written to the tablet: unlock it with the official Xiaomi tool, then run this again." \
       "请先完成小米官方 Bootloader 解锁：" \
       "1) 在小米社区申请解锁资格并等待审核通过；" \
       "2) 在平板“开发者选项 -> 设备解锁状态”中绑定账号与设备；" \
@@ -1166,6 +1178,7 @@ if [ "$SLOT" = "b" ]; then
 
   if [ "$FIX_SLOT_A" -ne 1 ]; then
     die "当前活动槽位为 B，为保护 HyperOS 可正常启动，已中止启动。" \
+        "Slot B is active: HyperOS is in slot B after a system update. Nothing was written to the tablet. To keep HyperOS, start it and install the full package of its latest version once in System update, which moves it to slot A. For macOS alone, run this again with --fix-slot-a." \
         "请根据你的安装需求选择以下方式之一：" \
         "① 保留 HyperOS 双系统：运行 fastboot reboot 回到 HyperOS，在“系统更新”中手动选择并本地刷入一次最新完整 ROM 包，使 HyperOS 落到 A 槽后再运行本脚本；" \
         "② 仅安装独立单系统 macOS（不保留 HyperOS），或确认 HyperOS 已移至 A 槽：运行 ./install.sh --fix-slot-a （自动执行 fastboot --set-active=a 切换到槽位 A）；" \
@@ -1174,11 +1187,13 @@ if [ "$SLOT" = "b" ]; then
 
   printf '      已指定 --fix-slot-a，正在切换到槽位 A (fastboot --set-active=a)...\n'
   SET_SLOT_OUT=$(fb --set-active=a 2>&1) || die "切换槽位失败：$SET_SLOT_OUT" \
+                                                "The active slot could not be changed. No system partition was written: restart the tablet into fastboot mode and run this again." \
                                                 "请手动排查 fastboot --set-active=a，或运行 fastboot --set-active=b && fastboot reboot 回到 HyperOS。"
   SLOT_AFTER_RAW=$(get_var current-slot)
   SLOT_AFTER=$(to_lower "$SLOT_AFTER_RAW" | sed 's/^_//')
   if [ "$SLOT_AFTER" != "a" ]; then
     die "切换后复查活动槽位仍不是 A！（读取到的 current-slot: ${SLOT_AFTER_RAW:-<空>}）" \
+        "The active slot is still not A. No system partition was written: restart the tablet into fastboot mode and run this again." \
         "已中止启动，请手动排查 fastboot --set-active=a。"
   fi
   SLOT="$SLOT_AFTER"
@@ -1196,7 +1211,8 @@ printf '  镜像：%s\n' "$IMAGE"
 printf '  机型：%s | 解锁：%s | 槽位：%s\n' "${PRODUCT:-未知}" "${UNLOCKED:-未知}" "${SLOT:-未知}"
 printf -- '----------------------------------------------------------------\n'
 
-fb boot "$IMAGE" || die "fastboot boot 失败，请检查 USB 连接与平板屏幕状态后重试。"
+fb boot "$IMAGE" || die "fastboot boot 失败，请检查 USB 连接与平板屏幕状态后重试。" \
+                        "The start failed. Nothing was written to the tablet: check the cable and the screen, bring the tablet back to fastboot mode and run this again."
 
 printf '\n[完成] installer.img 已发送至平板。\n'
 if [ "$NO_USB_CACHE" -eq 0 ] && [ -d "$CACHE_DIR" ] && [ -n "$(find "$CACHE_DIR" -maxdepth 3 -type f 2>/dev/null | head -n 1)" ]; then

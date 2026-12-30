@@ -660,6 +660,17 @@ class HostInstallTest(unittest.TestCase):
             os.close(master_fd)
             srv_proc.wait(timeout=5)
 
+    def test_16_every_refusal_of_a_tablet_or_a_file_is_in_english_too(self):
+        """The line after what was found says it in English, with what was (not) written and one next step."""
+        written = re.compile(r'(Nothing was written to the tablet|No system partition was written)[:.] \w')
+        after_options = INSTALL_SH.read_text().split('\nprint_banner\n')[1]
+        for name, text, start, other in (('install.sh', after_options, r'die "|\[错误\]', '--prefetch|预下载'),
+                                         ('install.cmd', INSTALL_CMD.read_text(), r'echo \[错误\]', '--prefetch|预下载|选项 |未知参数')):
+            lines = text.splitlines()
+            refusals = [i for i, line in enumerate(lines) if re.search(start, line) and not re.search(other, line)]
+            self.assertEqual(len(refusals), 16, name)
+            self.assertEqual([lines[i] for i in refusals if not written.search(lines[i + 1])], [], name)
+
 
 if __name__ == '__main__':
     unittest.main()
