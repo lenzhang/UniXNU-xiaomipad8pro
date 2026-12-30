@@ -18,7 +18,7 @@ import threading
 import verify_w403_batch as runner
 
 PID_BASE = 90_000_000
-TEXT_TOOLS = ('awk', 'bash', 'cat', 'cksum', 'date', 'find', 'grep', 'head', 'ln', 'mkdir', 'mv', 'rm', 'rmdir', 'sed', 'sort', 'tr')
+TEXT_TOOLS = ('awk', 'bash', 'cat', 'cksum', 'date', 'find', 'grep', 'head', 'ln', 'mkdir', 'mv', 'rm', 'rmdir', 'sed', 'sort', 'tail', 'tr')
 
 # One program for every stand-in: it answers by the name it is called with, from the files under $MOCK.
 STANDIN = r'''#!/bin/bash
@@ -49,10 +49,14 @@ sysctl)
                 [ "$v" = 0 ] || fault trackpad-absent ||
                     echo '    "Product" = "Piano Virtual Trackpad"' >> "$MOCK/ioreg/AppleMultitouchDevice" ;;
             machdep.piano_input_rotation)
-                fault rotation-refuses-restore && [ "$v" = 0 ] && [ "$(cat "$MOCK/sysctl/$k")" != "0 swap=0" ] && exit 1
-                case $v in 0|90) s=0 ;; 180|270) s=1 ;; *) exit 1 ;; esac
-                fault rotation-ignored && s=0
-                if fault rotation-silent; then echo "$v"; else echo "$v swap=$s"; fi > "$MOCK/sysctl/$k" ;;
+                fault rotation-refuses-restore && [ "$v" = 0 ] && [ "$(cat "$MOCK/sysctl/$k")" = 270 ] && exit 1
+                case $v in 0|270) s=swapped ;; 90|180) s=native ;; *) exit 1 ;; esac
+                fault rotation-ignored && s=native
+                fault rotation-inverted && case $v in 0|270) s=native ;; *) s=swapped ;; esac
+                p=$(cat "$MOCK/sysctl/$k")
+                [ "$p" = "$v" ] || fault rotation-silent ||
+                    echo "PianoInput: rotation $p -> $v degrees (machdep.piano_input_rotation): volume keys $s (upper/right = vol+)" >> "$MOCK/dmesg"
+                echo "$v" > "$MOCK/sysctl/$k" ;;
             *) exit 1 ;;
             esac ;;
         *) cat "$MOCK/sysctl/$a" 2>/dev/null || { echo "sysctl: unknown oid '$a'"; exit 1; } ;;
@@ -132,8 +136,8 @@ def fault(name):
     return add
 
 
-for _name in ('touch-mode-stuck', 'trackpad-absent', 'rotation-ignored', 'rotation-refuses-restore', 'preview-crash',
-              'photos-will-not-open', 'osk-no-split', 'osk-restarts', 'unsigned-PianoUnlock.bundle', 'unsigned-PianoMonitor.app',
+for _name in ('touch-mode-stuck', 'trackpad-absent', 'rotation-ignored', 'rotation-inverted', 'rotation-silent',
+              'rotation-refuses-restore', 'preview-crash', 'photos-will-not-open', 'osk-no-split', 'osk-restarts', 'unsigned-PianoUnlock.bundle', 'unsigned-PianoMonitor.app',
               'wifi-loss', 'wifi-stall', 'wifi-restart', 'sleepd-ignores-assertions', 'sleepd-reads-dark', 'video-software', 'video-slow',
               'video-errors', 'slow', 'video-copies', 'video-leaks', 'controls-inconsistent'):
     FAULTS[_name] = lambda pad: None
@@ -165,7 +169,6 @@ FAULTS.update({
     'helper-untrusted': writer('mock/tcc', '0\n'),
     'helper-missing': writer('Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard', 'PianoTouchAssist\n'),
     'touch-mode-absent': remover('mock/sysctl/machdep.piano_touch_mode'),
-    'rotation-silent': writer('mock/sysctl/machdep.piano_input_rotation', '0\n'),
     'rotation-absent': remover('mock/sysctl/machdep.piano_input_rotation'),
     'monitor-down': writer('mock/ps', '  501 /sbin/launchd\n'),
     'monitor-at-login': writer('mock/ps', '  501 /Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor\n'
@@ -241,7 +244,7 @@ class MockPad:
             'sysctl/kern.boottime': '{ sec = 1767060000, usec = 0 } Tue Dec 30 10:00:00 2025\n',
             'sysctl/kern.bootsessionuuid': '00000000-0000-0000-0000-000000000001\n', 'sysctl/hw.activecpu': '8\n', 'sysctl/hw.ncpu': '8\n',
             'sysctl/machdep.piano_gpu_recovery': 'recoveries 0 replay_recoveries 0 jobs_replayed 0\n',
-            'sysctl/machdep.piano_touch_mode': '0\n', 'sysctl/machdep.piano_input_rotation': '0 swap=0\n',
+            'sysctl/machdep.piano_touch_mode': '0\n', 'sysctl/machdep.piano_input_rotation': '0\n',
             'sysctl/machdep.piano_touch_native': 'published=1 driver=IOHIDEventDriver reports=12 errors=0 unbalanced=0\n',
             'sysctl/machdep.piano_wifi_ps': '1\n',
             'sysctl/machdep.piano_wifi_tx_stats': 'en0_queued=9 en0_full=0 en0_down=0 en0_size=0 queue_depth=0 submitted=1000 completed=999 '

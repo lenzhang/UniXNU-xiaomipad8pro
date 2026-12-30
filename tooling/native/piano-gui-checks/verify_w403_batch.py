@@ -53,6 +53,7 @@ CONTRACT = {
     'OSK_NOTIFY': 'com.unixnu.piano-osk.mode',
     'TOUCH_MODE': 'machdep.piano_touch_mode',
     'INPUT_ROTATION': 'machdep.piano_input_rotation',
+    'KEYS_SWAPPED_AT': '0 270',  # package/PianoInput/VolumeOrientation.h: volumeSwappedForRotation
     'MONITOR_APP': '/Applications/PianoMonitor.app',
     'POWER_SETTINGS': '/usr/local/libexec/piano-power-settings',
 }
@@ -247,13 +248,22 @@ done
     'U5': r'''
 was=$(sysctl -n "$INPUT_ROTATION" 2>/dev/null)
 restore() { [ -n "$was" ] && sysctl "$INPUT_ROTATION=${was%% *}"; }
+# The sysctl gives only the angle; what it does to the keys is in the line the driver logs at each change of angle.
+mapping() { dmesg | grep 'PianoInput: rotation ' | tail -4; }
 sec was echo "$was"
-for v in 0 90 180 270; do
-    sec "set$v" sysctl "$INPUT_ROTATION=$v"
-    sec "get$v" sysctl -n "$INPUT_ROTATION"
-done
-sec bad sysctl "$INPUT_ROTATION=45"
-sec after_bad sysctl -n "$INPUT_ROTATION"
+sec log_was mapping
+if [ -n "$was" ]; then
+    # One angle first, so that each of the four below is a change and is logged.
+    if [ "${was%% *}" = 0 ]; then sysctl "$INPUT_ROTATION=90"; else sysctl "$INPUT_ROTATION=0"; fi >/dev/null 2>&1
+    for v in 0 90 180 270; do
+        sec "set$v" sysctl "$INPUT_ROTATION=$v"
+        sec "get$v" sysctl -n "$INPUT_ROTATION"
+    done
+    sleep 0.3
+    sec log mapping
+    sec bad sysctl "$INPUT_ROTATION=45"
+    sec after_bad sysctl -n "$INPUT_ROTATION"
+fi
 ''',
     'U6': r'''
 owners() { ps -axo uid=,comm= | grep -E '/PianoMonitor$' | awk '{print $1}'; }
@@ -627,21 +637,18 @@ def row_u5(d, r):
     s = lambda name: d.get_section('U5', name)
     if not r.need(s('was').number() is not None, f'{CONTRACT["INPUT_ROTATION"]} is not there'):
         return
-    swapped = {}
     for angle in (0, 90, 180, 270):
         text = s(f'get{angle}')
         r.need(s(f'set{angle}').rc == 0 and text.number() == angle, f'asked for {angle}, it reads {text[:40]}')
-        m = re.search(r'\bswap(?:ped)?[ =:]+([01])\b', text)
-        swapped[angle] = int(m[1]) if m else None
     r.need(s('after_bad').number() == 270, '45 degrees was taken')
-    if None in swapped.values():
-        r.unmeasured('the angles are taken, but the sysctl does not say whether the keys are swapped')
+    log = re.findall(r'rotation -?\d+ -> (\d+) degrees .*volume keys (swapped|native)', s('log'))
+    if s('log') == s('log_was') or [angle for angle, _ in log] != ['0', '90', '180', '270']:
+        r.unmeasured('the driver did not log what each angle does to the keys')
         return
-    # The two keys lie on one edge: turned by half a turn, whichever was on top is at the bottom. Upright is the key's own meaning.
-    r.need(swapped[0] == 0, 'the keys are swapped upright')
-    r.need(swapped[0] != swapped[180], 'the keys are not exchanged between 0 and 180')
-    r.need(swapped[90] != swapped[270], 'the keys are not exchanged between 90 and 270')
-    r.fact('keys swapped at ' + ', '.join(str(a) for a, v in swapped.items() if v))
+    swapped = ' '.join(angle for angle, state in log if state == 'swapped')
+    r.need(swapped == CONTRACT['KEYS_SWAPPED_AT'],
+           f'the keys are swapped at {swapped or "no angle"}, not at {CONTRACT["KEYS_SWAPPED_AT"]}')
+    r.fact(f'keys swapped at {swapped}')
 
 
 def row_u6(d, r):

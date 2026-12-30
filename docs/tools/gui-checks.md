@@ -91,6 +91,7 @@ The caller holds `/tmp/pad1.lock` for a live run. Its `owner` file names the PID
 
 - **PASS** is measured and right, **FAIL** is measured and wrong or a feature that is not there, **VOID** is not measured. The exit status is 0 for all PASS, 1 with a FAIL, 3 with a VOID and no FAIL, 2 when the run did not start.
 - `CONTRACT` at the top of the script lists every path, service, preference and sysctl name the rows read. Follow a renamed interface there.
+- U5 reads what each angle does to the two volume keys from the line PianoInput logs at a change of angle (`KEYS_SWAPPED_AT`), because the sysctl gives only the angle.
 - The run changes the keyboard mode, `machdep.piano_touch_mode` and `machdep.piano_input_rotation`, opens Preview, Photos and QuickTime Player, and copies four small video fixtures to the tablet. Each script puts its mode back when it ends, also at its own time limit after a lost connection. Row R4 compares the modes with those before the run. Only apps opened here are closed, by PID.
 - `restore_authdb.sh` is only called when the installed copy has a `--check` option, and the login rights are compared before and after.
 - Look and touch are outside this run: how the glass controls look, the unlock pages, the selection handles and the gestures need a picture or fingers.
