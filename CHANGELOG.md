@@ -12,6 +12,7 @@
 - **纯手持交互六件套与液态玻璃控制中心（`W-403` U1–U6）**：新增可选液态玻璃大按钮 PIN / 3×3 九宫格手势锁屏 `piano-unlock`（原生 `AuthorizationPlugin` 免二次钥匙串弹窗）；`piano-osk` 支持双指捏合悬浮迷你小键盘、字母键下滑输入数字/符号与边缘唤醒胶囊；`TouchAssist` 新增四向旋转兼容的触屏选字水滴拉杆、液态玻璃复制粘贴悬浮条与全屏三指下滑退出条；`PianoTouch` 支持四指双击毫秒切换全屏原生虚拟触控板（解锁系统 11 项多指手势）；`PianoInput` + `piano-rotated` 支持横竖屏翻转自动调换物理音量加减键方向；`Piano Monitor` 重构为液态玻璃控制中心（含 `60/120/144 Hz` 刷新率切换、一键「流畅优先 / 减弱透明模糊」与内核启动参数版本对齐）并内置 6 屏 `hello / 你好` 首次进桌面手势引导（主机单测与异构交叉审查全绿，正上板验证）。
 - **根治黑屏唤醒冻结、窗口/软键盘过渡动画 120 Hz 提速与亮屏 5 秒驻留（`W-404`、`W-405`）**：`PianoA830` `NativeAdrenoSurfaceFenceTable` 扩容至堆分配 `256×8` 并原子化栅栏通知，结合 `piano-wallpaper-sync` 与 `machdep.piano_video_aerials` 在选静态壁纸时阻止 macOS 27.3 后台偷解 `Golden Gate.mov` 4K 240fps 视频（用户选动态航拍壁纸自动放开）；亮屏默认 GPU slumber 门限调至 `5000 ms`（灭屏 `100 ms`），`PianoTouch`/`PianoKeyboard` 在投递 HID 前异步预唤醒 GPU 并按 `64 ms` / `0.3 mm` 续期，`A830Governor` 将空闲恢复 `700 MHz` 起步时钟保持至前 8 个活跃窗口（`128 ms`），`TouchKeyboard` 消除未变更几何与隐藏分体面板的同步重排重绘（主机单测与 TSan 压力验证通过，正上板验证）。
 - **灭屏 15 秒零轮询深睡、Wi-Fi 批处理省电、视频批量页映射与 `DirectMetal v1.3.0`（`W-403` P1–P5）**：新增 `piano-sleepd` 灭屏 15 秒空闲自动深睡守护；`PianoWifi` 支持数据通路批处理与关联态 STA 省电；`PianoVideo` 支持整帧物理连续段批量映射与高吞吐解码突发 CPU/DDR 频率托底；`PianoA830` 发布 `gpu-core-count = 6` 与 GPU 写 `IOSurface` 自动递增 seed，配合 `DirectMetal v1.3.0` 全面兼容照片、预览、Photo Booth、WPS 与剪映（主机单测与桌面合成自检通过，正上板验证）。
+- **零静默遥测的一键脱敏「问题反馈」与复现录制（`W-406`）**：`Piano Monitor` 与维护安装器报错页新增一键问题反馈（仅用户主动点击提交时上传，零后台遥测、免反馈码、国内免代理直连 Cloudflare Pages + D1 收件箱），内置跨重启 10 秒飞行记录环、可选复现时间窗录制、`.ips`/Panic 签名聚合、提交前预览与 64 项共享向量验证的严格隐私脱敏（主机 384 项单测与异构交叉审查通过，正上板验证）。
 
 ## [v1.2.1] — 2026-12-30
 
