@@ -38,7 +38,7 @@ run_video_test() {
     hevc_mixed_verdict_host)
       python3 package/PianoVideo/tests/hevc_mixed_verdict_host.py
       ;;
-    full_log_native|irq_mmio_host|core_restart_host|vboot_host|decode_controls_host|direct_fallback_host|direct_identity_reuse_host|direct_aerial_slots_host|direct_mode_host|arena_kva_row_host|arena_metadata_host)
+    burst_host|full_log_native|irq_mmio_host|core_restart_host|vboot_host|decode_controls_host|direct_fallback_host|direct_identity_reuse_host|direct_aerial_slots_host|direct_mode_host|arena_kva_row_host|arena_metadata_host)
       python3 "package/PianoVideo/tests/$test.py" "$build_dir"
       ;;
     avc_4k_files_host|avc_config_files_host)
@@ -92,7 +92,7 @@ run_video_test() {
   esac
 }
 
-tests=(bringup_host full_log_core full_log_native log_line lifecycle_host core_restart_host vboot_host smmu_build_why_host stream_host session_host arena_park_host clock_load_host clock_thermal_host geometry_host irq_host direct_host direct_fallback_host direct_identity_reuse_host direct_aerial_slots_host direct_mode_host vp9_host av1_host enc_host enc_contract_host enc_hevc_host
+tests=(burst_host arena_pages_host native_slots_host native_two_session_host video_vt_cancel_e1_handoff_host clientoffers_host bringup_host full_log_core full_log_native log_line lifecycle_host core_restart_host vboot_host smmu_build_why_host stream_host session_host arena_park_host clock_load_host clock_thermal_host geometry_host irq_host direct_host direct_fallback_host direct_identity_reuse_host direct_aerial_slots_host direct_mode_host vp9_host av1_host enc_host enc_contract_host enc_hevc_host
        full_session_queue_host full_session_geometry_host full_session_vt_host
        slices_av1_host slices_host
        vt_host vt_surface_host vt_sync_host vt_contract_host vt_encode_e2_contract_host vt_encode_g2_lease_host vt_encode_host airplay_host

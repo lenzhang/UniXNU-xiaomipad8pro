@@ -104,6 +104,24 @@ void storageRelease()
   EXPECT(ds.current == 0 && gFcChanges == changes + 1);
 }
 
+void videoRelease()
+{
+  auto &ds = scheduler.domains[0];
+  gVideoFloor.allow(0, 2);
+  EXPECT(gVideoFloor.request(true) && !gVideoFloor.level(0));
+  gVideoFloor.permit(true);
+  nowUs += 1000;
+  raiseToBoost(true);
+  EXPECT(ds.current == 2 && !gStorageFloor.level(0));
+  switchAt(0, nowUs + 6000, idle, idle);
+  EXPECT(ds.current == 2);
+  storageBoost(true);
+  EXPECT(gVideoFloor.request(false) && !gVideoFloor.level(0) && gStorageFloor.level(0) == 2);
+  storageBoost(false);
+  switchAt(0, nowUs + 6000, idle, idle);
+  EXPECT(ds.current == 0);
+}
+
 void accounting()
 {
   auto &ds = scheduler.domains[1];
@@ -144,6 +162,7 @@ int main()
   migration();
   saturation();
   storageRelease();
+  videoRelease();
   accounting();
   unregisterPerfcontrol(scheduler);
   std::printf("full idle scheduler: %u expectations, %u failures\n", expectations, failed);

@@ -1,0 +1,20 @@
+PianoVideo W-403 references
+
+GuangYiDing/OPPO-Pad-Mini-macOS-Release
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+See LICENSE for the redistribution conditions, patent grant and disclaimer.
+
+https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/323
+7beb1b8866a5ac0c7b1a32ff0cc1abc7b317022b
+board/opd2515/package/qcom_iris/kernel/VtHost.cpp
+Reference for whole-picture mapping. PianoVideo uses prepared IOSurface
+descriptors and physical extents. It creates no descriptor from a task VA.
+
+https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/354
+d1573c441a58857fd1d047cf51cf9fd2302d3991
+board/opd2515/package/qcom_iris/kernel/{VtHost.cpp,VtWire.h}
+board/opd2515/package/{Opd2515PowerProto.h,Opd2515ThermalPower.cpp}
+VideoBurst.h and PianoVideo.cpp adapt the idea of per-session pace and
+a temporary 2016 MHz request. Piano counts accepted hardware work, treats
+4K separately, and releases on retirement and a bounded stall timeout.

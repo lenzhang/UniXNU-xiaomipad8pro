@@ -248,7 +248,7 @@ struct EncoderSession {
     const size_t bytes = plan.pages * sizeof(uint64_t);
     auto *physical = static_cast<uint64_t *>(IOMalloc(bytes));
     if (!physical) return false;
-    if (!session::framePages(source.offset + plan.offset, plan.pages, physical, [&](uint64_t offset, uint64_t &left) {
+    if (!pianovideo::session::framePages(source.offset + plan.offset, plan.pages, physical, [&](uint64_t offset, uint64_t &left) {
           IOByteCount length = 0;
           const uint64_t pa = mem->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
           left = length;

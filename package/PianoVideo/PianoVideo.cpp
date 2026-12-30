@@ -40,6 +40,7 @@ extern volatile uint32_t piano_mm_votes[32];
 volatile int32_t piano_video_stage = 0;
 }
 #include "VideoBringup.h"
+#include "VideoBurst.h"
 #include "../common/PianoIrq.h"
 #include "VideoEncodeSession.h"
 #include "VideoEncodeContract.h"
@@ -1542,10 +1543,75 @@ bool videoDdrEvaluate(uint32_t kbps)
   return true;
 }
 
+// Only NativeOp (or the sleep transition holding the same lock) changes
+// these votes. A delayed call bounds a stalled session even without HFI.
+VideoBurst gBurst;
+thread_call_t gBurstCall;
+uint64_t gBurstDeadline;
+bool gBurstCpu;
+static bool videoBurstUpdate()
+{
+  auto &c = gBringup;
+  const auto &p = c.pst;
+  const uint64_t now = nowUs();
+  if (!gBurstCall || gSystemSleeping || c.coreFault || c.quarantineReason || !c.firstHfi ||
+      !c.domainPowerReady() || !VideoBurst::allowed(p.thermalDie, p.thermalSkinLimited, p.thermalSkinValid))
+    gBurst.clear();
+  const uint64_t until = gBurst.deadline(now);
+  if (!until && gBurstDeadline) {
+    thread_call_cancel(gBurstCall);
+    gBurstDeadline = 0;
+  } else if (until && (!gBurstDeadline || until < gBurstDeadline)) {
+    uint64_t deadline;
+    clock_interval_to_deadline(uint32_t(until - now), kMicrosecondScale, &deadline);
+    thread_call_enter_delayed(gBurstCall, deadline);
+    gBurstDeadline = until;
+  }
+  const bool active = until != 0;
+  if (gBurstCpu != active) {
+    auto *thermal = __atomic_load_n(&gThermalService, __ATOMIC_ACQUIRE);
+    if (thermal && thermal->callPlatformFunction("piano-video-boost", false,
+        reinterpret_cast<void *>(uintptr_t(active)), nullptr, nullptr, nullptr) == kIOReturnSuccess)
+      gBurstCpu = active;
+  }
+  return videoDdrEvaluate(VideoBurst::bandwidth(uint32_t(gVideoMemKbps), active));
+}
+static void videoBurstFire(thread_call_param_t, thread_call_param_t)
+{
+  NativeOp op;
+  if (!gBurstCall || !gBurstDeadline) return;
+  gBurstDeadline = 0;
+  videoBurstUpdate();
+}
+static void videoBurstReset()
+{
+  gBurst.clear();
+  videoBurstUpdate();
+}
+static void videoBurstEnd(unsigned slot)
+{
+  if (slot >= stream::kMaxNativeSessions) return;
+  gBurst.slot[slot] = {};
+  videoBurstUpdate();
+}
+static void videoBurstSubmit(unsigned slot, uint32_t mbpf)
+{
+  if (slot >= stream::kMaxNativeSessions) return;
+  gBurst.slot[slot].submit(nowUs(), mbpf);
+  videoBurstUpdate();
+}
+static void videoBurstComplete(unsigned slot)
+{
+  if (slot >= stream::kMaxNativeSessions) return;
+  gBurst.slot[slot].complete();
+  videoBurstUpdate();
+}
+
 // Session transitions hold NativeOp. The short scheduling lock serializes
 // a last close's cancel with a notification, without taking NativeOp from IOKit.
 static void videoClockThermalActive(bool active)
 {
+  if (!active) videoBurstReset();
   if (!gVideoClockScheduleLock) return;
   IOLockLock(gVideoClockScheduleLock);
   gVideoClockSchedule.setActive(active, [] {
@@ -1586,12 +1652,13 @@ static void videoClockEvaluate(bool thermal = false)
   videoClockThermalActive(l.sessions != 0);
   if (thermal && !l.sessions) return;    // an already-running call can arrive after the last close
   __atomic_store_n(&gVideoMemKbps, uint64_t(l.kbps), __ATOMIC_RELAXED);
-  const bool ddrReady = videoDdrEvaluate(l.kbps);
+
   if (thermal) __atomic_add_fetch(&gVideoClockThermalEvals, 1ull, __ATOMIC_RELAXED);
   gVideoClockWanted = oppForLoad(l.hz);
   // Last close drops clock and DDR demand synchronously. Failed DDR updates
   // stay pending for the next session's evaluation.
   (void)core.power.setOpp(gVideoClockWanted, l.sessions, l.hz, l.sessions ? thermalCapNow() : ThermalCap{});
+  const bool ddrReady = videoBurstUpdate();
   if (l.sessions && (!ddrReady || thermalTickAgain(core.pst.opp, core.pst.thermalCap))) videoClockThermalKick(true);
 }
 // The last line of machdep.piano_video_vt_state (PianoVideoSysctl.cpp appends it to the VT host's text, so the existing fields
@@ -1660,6 +1727,7 @@ static bool thermalPublished(void *, void *, IOService *service, IONotifier *)
 }
 void videoClockThermalStart()
 {
+  gBurstCall = thread_call_allocate_with_options(videoBurstFire, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
   gVideoClockScheduleLock = IOLockAlloc();
   if (gVideoClockScheduleLock)
     gVideoClockThermalCall = thread_call_allocate_with_options(videoClockThermalFire, nullptr, THREAD_CALL_PRIORITY_KERNEL,
@@ -1681,14 +1749,20 @@ void videoClockThermalStop()
     gThermalInterest->remove();
     gThermalInterest = nullptr;
   }
-  thread_call_t call;
+  thread_call_t call, burst;
   {
     NativeOp op;
     videoClockThermalActive(false);
+    burst = gBurstCall;
+    gBurstCall = nullptr;
     call = gVideoClockThermalCall;
     gVideoClockThermalCall = nullptr;
     if (gVideoClockScheduleLock) IOLockFree(gVideoClockScheduleLock);
     gVideoClockScheduleLock = nullptr;
+  }
+  if (burst) {
+    thread_call_cancel_wait(burst);
+    thread_call_free(burst);
   }
   if (call) {
     thread_call_cancel_wait(call);
@@ -1989,14 +2063,20 @@ extern "C" int piano_video_native_encoder_submit(uint32_t sid, const uint8_t *ra
 {
   NativeOp op;
   EncoderTransaction *tx = nativeEncoder(sid);
-  return tx ? tx->submitStream(raw, size, timestamp, forceKeyFrame) : kErrArgument;
+  if (!tx) return kErrArgument;
+  const int rc = tx->submitStream(raw, size, timestamp, forceKeyFrame);
+  if (!rc) videoBurstSubmit(unsigned(gNative.find(sid, stream::Kind::Encode)), codec::macroblocks(tx->g.codedWidth, tx->g.codedHeight));
+  return rc;
 }
 extern "C" int piano_video_native_encoder_submit_direct(uint32_t sid, enc::DirectInput **input, uint32_t size,
                                                         uint64_t timestamp, bool forceKeyFrame)
 {
   NativeOp op;
   auto *tx = nativeEncoder(sid);
-  return tx ? tx->submitStream(nullptr, size, timestamp, forceKeyFrame, input) : kErrArgument;
+  if (!tx) return kErrArgument;
+  const int rc = tx->submitStream(nullptr, size, timestamp, forceKeyFrame, input);
+  if (!rc) videoBurstSubmit(unsigned(gNative.find(sid, stream::Kind::Encode)), codec::macroblocks(tx->g.codedWidth, tx->g.codedHeight));
+  return rc;
 }
 extern "C" int piano_video_native_encoder_retune(uint32_t sid, uint32_t bitrate, uint32_t peak, uint32_t gop)
 {
@@ -2023,13 +2103,17 @@ extern "C" int piano_video_native_encoder_take(uint32_t sid, uint8_t *out, uint3
   EncoderTransaction *tx = nativeEncoder(sid);
   if (!tx || !size || !timestamp) return kErrArgument;
   const int rc = tx->takeStream(out, cap, *size, *timestamp);
-  if (!rc) gBringup.life.output();
+  if (!rc) {
+    videoBurstComplete(unsigned(gNative.find(sid, stream::Kind::Encode)));
+    gBringup.life.output();
+  }
   return rc;
 }
 extern "C" int piano_video_native_encoder_drain(uint32_t sid)
 {
   NativeOp op;
   EncoderTransaction *tx = nativeEncoder(sid);
+  if (tx) videoBurstEnd(unsigned(gNative.find(sid, stream::Kind::Encode)));
   return tx ? tx->drainStream() : kErrArgument;
 }
 extern "C" int piano_video_native_encoder_drain_status(uint32_t sid)
@@ -2052,6 +2136,7 @@ static int closeNativeEncoder(uint32_t sid, enc::RetiredInputs &retired)
   if (index < 0) return kErrArgument;
   const int transition = gNative.lease[index].closing(sid, false);
   if (transition) return transition;
+  videoBurstEnd(unsigned(index));
   __atomic_store_n(&pendingStart[index], 0, __ATOMIC_RELEASE);
 
   auto &slot = gNativeEncoders[index];
@@ -2267,6 +2352,7 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
   // A per-session AU maximum can move the core across an OPP even when
   // that session by itself stays below 240 MHz.
   if (!rc) {
+    videoBurstSubmit(unsigned(slot), codec::frameMacroblocks(owner->config));
     const uint32_t before = owner->auLargest;
     (void)observeAuSize(streamLoad(*owner),size,owner->auSizes,owner->auNext,owner->auCount,
                        owner->auLargest,owner->auLastOpp);
@@ -2319,6 +2405,7 @@ extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
     if(o.directMode){o.armed=-1;o.armedDirect=false;}   // the armed slot was consumed with the drop
     *frame=native::Frame{};
     frame->token=f.token;frame->noOutput=true;
+    videoBurstComplete(o.slot);
     note("V6 native no-output session %08x token %llu attributed-drop 1",sid,(unsigned long long)f.token);
     return 0;
   }
@@ -2406,6 +2493,7 @@ extern "C" int piano_video_native_frame_release(uint32_t sid,native::Frame *fram
   const auto index=frame->index;const auto token=frame->token;
   if (frame->cpu) o.core.hw.dropRawView(o.mem.arena, index);
   o.loans[index]->release();o.loans[index]=nullptr;*frame=native::Frame{};
+  videoBurstComplete(o.slot);
   return o.tx.releaseOutput(index,token);
 }
 // ------------------------------------------------------------------------------------------------ direct output (VideoDirect.h)
@@ -2727,6 +2815,7 @@ extern "C" int piano_video_native_drain(uint32_t sid)
   NativeOp op;   // the Drain command
   const int slot=gNative.find(sid);
   if(slot<0)return -22;
+  videoBurstEnd(unsigned(slot));
   return gNative.owner[slot]?gNative.owner[slot]->tx.beginDrain():0;
 }
 extern "C" int piano_video_native_drain_status(uint32_t sid,uint64_t *noOutputToken)
@@ -2763,6 +2852,7 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
   const int start = gNative.closing(sid,loans);
   piano_video_native_wake();
   if (start) return start; // never free while worker or descriptor consumer owns it
+  videoBurstEnd(unsigned(slot));
   __atomic_store_n(&pendingStart[slot], 0, __ATOMIC_RELEASE);
   int rc = 0;
   bool held = false;
@@ -2897,6 +2987,7 @@ IOReturn PianoVideo::setPowerState(unsigned long state, IOService *)
   int rc = kOk;
   if (state == pianopower::kOff) {
     gSystemSleeping = true;
+    videoBurstReset();
     if (core.firstHfi && !core.residentCollapsed && !core.quarantineReason) {
       const bool quiet = gHw.irqStop();
       rc = quiet ? core.suspendResident() : kErrPc;

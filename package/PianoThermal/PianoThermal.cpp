@@ -2178,6 +2178,10 @@ IOReturn PianoThermal::callPlatformFunction(const OSSymbol *functionName, bool w
     perfInputEvent(uint32_t(uintptr_t(param1)));
     return kIOReturnSuccess;
   }
+  if (functionName && functionName->isEqualTo("piano-video-boost")) {
+    if (gVideoFloor.request(param1 != nullptr) && param1) raiseToBoost(true);
+    return kIOReturnSuccess;
+  }
   if (functionName && functionName->isEqualTo("piano-storage-boost")) {   // NativeUfs (StorageVote.h): param1 1 / 0; thread context
     storageBoost(param1 != nullptr);
     return kIOReturnSuccess;
@@ -3841,9 +3845,11 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     config.highNow = highNow;
     cpuPowerReport(config, batteryStrict, packRung);
     const perf::Skin &boostSkin = envOn ? envelopeSkin_ : skin_;
-    const bool boostsAllowed = perfMode && __atomic_load_n(&gBoost, __ATOMIC_ACQUIRE) && power == PowerSource::external &&
+    const bool boostsCool = perfMode && __atomic_load_n(&gBoost, __ATOMIC_ACQUIRE) &&
         boostSkin.valid && !perf::skinHoldsBoosts(clampNow, boostLatch_.latched(), boostSkin.milliC, boostLimitMilli) &&
         !perf::batteryHoldsBoosts(battHeat);
+    gVideoFloor.permit(boostsCool && pstate != perf::PowerState::lowPower && pstate != perf::PowerState::batteryLow);
+    const bool boostsAllowed = boostsCool && power == PowerSource::external;
     gStorageFloor.permit(boostsAllowed);
     __atomic_store_n(&gInputFastAllowed, boostsAllowed ? 1u : 0u, __ATOMIC_RELEASE);
     if (!boostsAllowed) clearInputBoost();
@@ -4292,6 +4298,9 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   // storage's floor (StorageVote.h): the input boost's level through the input boost's gates, both branches above
   const bool storageBoosts = gateOk && gArgs.inputMhz[d] &&
       (!fullNow || (!socLimit_.level() && (envOn || skinCaps_[d].allowsBoost(scene))));
+  // Video frame feeding is bounded by the silicon gate and all policy ceilings.
+  const bool videoCool = gateOk && gpuFloorCool && !socLimit_.level() && !saver && !strict;
+  gVideoFloor.allow(d, videoCool ? g.fastestAtMost(2016000u) : 0u);
   gStorageFloor.allow(d, storageBoosts ? g.slowestAtLeast(gArgs.inputMhz[d] * 1000u) : 0u);
   pinStats_[d].tick(now, pinLimited, pinRefused, launchNs);
   gPd[d].pinLimitedMs = pinStats_[d].limitedMs();

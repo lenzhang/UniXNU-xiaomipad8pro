@@ -79,6 +79,7 @@ Scheduler *gScheduler;  // valid only inside an admitted scope
 uint32_t gFcReady, gSchedutil;
 uint64_t gCswUpdates, gQuantumUpdates, gFcChanges, gSaturatedSnaps;   // gSaturatedSnaps: poll decisions at saturation
 schedutil::LoadArm gLoadArm;
+storage::Floor<kDomains> gVideoFloor;     // independent of HID and storage
 storage::Floor<kDomains> gStorageFloor;   // the clock storage asks for (StorageVote.h)
 uint32_t gLoadKicks;
 
@@ -107,6 +108,7 @@ unsigned schedTarget(const Scheduler &sched, const SchedDomain &ds, const schedu
   uint64_t ns = 0;
   if (input) absolutetime_to_nanoseconds(now, &ns);
   const bool active = perf::boostRemainingNs(ns, input, gArgs.inputMs) != 0;
+  if (const unsigned level = gVideoFloor.level(ds.index); demand < level) demand = level;
   if (const unsigned level = gStorageFloor.level(ds.index, active); demand < level) demand = level;
   // The input boost's floor holds while its window is open; the policy clamps it under the thermal ceiling.
   if (__atomic_load_n(&ds.inputBoostUntilAbs, __ATOMIC_ACQUIRE) > now) {
@@ -157,16 +159,16 @@ bool schedMove(const Scheduler &sched, SchedDomain &ds, FastRequest request, uin
   return moved;
 }
 
-// HID reports and storage commands arrive in thread context. Both
+// HID reports, video and storage commands arrive in thread context. They
 // can raise a clock, never lower one. Release changes demand only.
-inline void raiseToBoost()
+inline void raiseToBoost(bool video = false)
 {
   CallbackScope scope(gGate);
-  if (!scope.admitted) return;
+  if (!scope.admitted || !gScheduler) return;
   for (auto &ds : gScheduler->domains) {
     bool moved = false;
     schedutil::withWriter(ds.lock, FastRequest::Demand, [&] {
-      const unsigned floor = gStorageFloor.level(ds.index, true);
+      const unsigned floor = video ? gVideoFloor.level(ds.index) : gStorageFloor.level(ds.index, true);
       if (floor > ds.current)
         moved = schedCommit(ds, FastRequest::RiseOnly, [&] { return ds.policy.target(floor); });
     });
