@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent))
+sys.path[:0] = [str(HERE.parent), str(HERE)]
 import slots  # noqa: E402
 
 PAGE = slots.PAGE
@@ -140,6 +140,35 @@ class Slots(unittest.TestCase):
                 Path(image.name).write_bytes(vendor_boot(version) + b'footer')
                 self.assertEqual(slots.goes_with(image.name, want), fits)
         self.assertEqual(slots.wanted(self.tablet(written='1', flags=(3, 0))), '-')
+
+    def test_inspect_and_report_expose_vab_and_whole_tokens(self):
+        self.assertEqual(slots.inspect(self.tablet(written='1'), 'a'),
+                         ('a', 'none', 'a:1,b:0'))
+        self.assertEqual(slots.inspect(self.tablet(written='2'), 'a'),
+                         ('b', 'none', 'a:0,b:1'))
+        self.assertEqual(slots.inspect(self.tablet(written='1', status=slots.MERGING, source=1), 'a'),
+                         ('updating', 'merging:src_b', 'a:1,b:0'))
+        partial = dict.fromkeys(PARTITIONS, '1') | {'vendor': '2'}
+        self.assertEqual(slots.inspect(self.tablet(written=partial, status=slots.MERGING, source=1), 'a'),
+                         ('updating', 'merging:src_b', 'a:0,b:0'))
+        self.assertEqual(slots.inspect(self.tablet(written='2', status=slots.SNAPSHOTTED, source=1), 'a'),
+                         ('updating', 'snapshotted:src_b', 'a:0,b:1'))
+        self.assertEqual(slots.inspect(self.tablet(written='1', status=slots.SNAPSHOTTED, source=0), 'b'),
+                         ('updating', 'snapshotted:src_a', 'a:1,b:0'))
+        self.assertEqual(slots.inspect(self.tablet(written='1', status=slots.SNAPSHOTTED, source=0), 'a'),
+                         ('a', 'snapshotted:src_a', 'a:1,b:0'))
+        self.assertEqual(slots.inspect(self.tablet(written='mine', flags=(3, 3)), 'a'),
+                         ('unknown', 'none', 'a:-,b:-'))
+
+        import tablet_files
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        t = tablet_files.Tablet(folder / 'tablet')
+        src = self.tablet(written=partial, status=slots.MERGING, source=1, with_vbmeta_vendor=False)
+        by_label = t.root / 'dev/disk/by-partlabel'
+        for name in ('vbmeta_a', 'vbmeta_b', 'vbmeta_system_a', 'vbmeta_system_b', 'super', 'misc'):
+            (by_label / name).write_bytes(src(name).read_bytes())
+        line = slots.report(tablet_files.Shell(t))
+        self.assertRegex(line, r'^SLOTS active=a android=updating vendor_boot_a=\S+ vab=merging:src_b whole=a:0,b:0$')
 
 
 if __name__ == '__main__':

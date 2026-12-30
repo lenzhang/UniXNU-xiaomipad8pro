@@ -507,7 +507,16 @@ class Transactions(Case):
         self.check(t, 'macos')
 
     def test_slot_b_and_updating_refuse_keep_android_before_any_write_and_allow_other_modes(self):
-        self.assertLessEqual(max(len(tablet.ON_B), len(tablet.UPDATING), len(tablet.UPDATING_AFTER_ERASE)), 300)
+        import setup_server
+        self.assertLessEqual(
+            max(len(msg) for msg in (
+                tablet.ON_B, tablet.UPDATING, tablet.UPDATING_SNAPSHOTTED_TO_A, tablet.UPDATING_AFTER_ERASE,
+                tablet.ACTIVE_B, tablet.ACTIVE_B_ANDROID_A, tablet.ACTIVE_B_SNAPSHOTTED_FROM_A,
+            )),
+            setup_server.MAX_ERROR_DETAIL,
+        )
+        self.assertNotIn('--set-active=b', tablet.UPDATING)
+        self.assertNotIn('--set-active=b', tablet.UPDATING_SNAPSHOTTED_TO_A)
         for slot, reason in (('b', 'Android is in slot B'), ('updating', 'has not finished a system update'), ('unknown', None)):
             for mode, chosen in (('install', 'android-macos'), ('install', 'android-windows-macos'),
                                  ('install', 'android-linux-macos'), ('install', 'macos'), ('install', 'linux-macos'),
@@ -856,6 +865,42 @@ class Transactions(Case):
         self.assertNotIn('shared_data', t_large.parts)
         self.assertEqual(t_large.parts['linux_rootfs']['last'], large_gpt['shared_data']['last'])
         self.assertTrue(any(entry[0] == 'resize2fs' for entry in t_large.log))
+
+    def test_vab_slot_guidance_never_advises_slot_b_during_slot_a_merge_and_handles_pending_b_snapshot(self):
+        # 1) Issue #26: active=a, vab=merging:src_b -> tells user to reboot to HyperOS and wait 3-5 min; never --set-active=b!
+        t_merge = self.tablet()
+        t_merge.slots = tablet_files.slots_line(
+            t_merge.triplet['vendor_boot_a'], active='a', android='updating', vab='merging:src_b', whole='a:0,b:0'
+        )
+        with self.assertRaises(ValueError) as ctx_merge:
+            self.app(t_merge, 'install', 'android-macos').run()
+        self.assertIn('重启到澎湃 OS', str(ctx_merge.exception))
+        self.assertIn('3–5 分钟', str(ctx_merge.exception))
+        self.assertNotIn('--set-active=b', str(ctx_merge.exception))
+        self.assertEqual((t_merge.changes, t_merge.log), (0, []))
+
+        # 2) active=a, vab=snapshotted:src_b -> tells user to boot HyperOS (slot A) to complete merge; never --set-active=b!
+        t_snap_a = self.tablet()
+        t_snap_a.slots = tablet_files.slots_line(
+            t_snap_a.triplet['vendor_boot_a'], active='a', android='updating', vab='snapshotted:src_b', whole='a:0,b:1'
+        )
+        with self.assertRaises(ValueError) as ctx_snap_a:
+            self.app(t_snap_a, 'install', 'android-macos').run()
+        self.assertIn('尚未首次进入 A 槽完成合并', str(ctx_snap_a.exception))
+        self.assertNotIn('--set-active=b', str(ctx_snap_a.exception))
+        self.assertEqual((t_snap_a.changes, t_snap_a.log), (0, []))
+
+        # 3) active=b, vab=snapshotted:src_a -> pending OTA switched active slot to B; explains --set-active=a drops B snapshot!
+        t_snap_b = self.tablet()
+        t_snap_b.active_slot = 'b'
+        t_snap_b.slots = tablet_files.slots_line(
+            t_snap_b.triplet['vendor_boot_a'], active='b', android='updating', vab='snapshotted:src_a', whole='a:1,b:0'
+        )
+        with self.assertRaises(ValueError) as ctx_snap_b:
+            self.app(t_snap_b, 'install', 'android-macos').run()
+        self.assertIn('fastboot --set-active=a && fastboot reboot', str(ctx_snap_b.exception))
+        self.assertIn('自动取消未启动的 B 槽快照', str(ctx_snap_b.exception))
+        self.assertEqual((t_snap_b.changes, t_snap_b.log), (0, []))
 
 
 if __name__ == '__main__':

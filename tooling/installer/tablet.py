@@ -82,7 +82,7 @@ SYSTEM_SHARED_ENTRIES = frozenset({
     '.HFS+ Private Directory Data\r', '.journal', '.journal_info_block', '.DS_Store', '.kind',
 })
 
-# setup_server.fail() shows up to 300 characters on the error screen.
+# setup_server.fail() shows up to 420 characters on the error screen.
 ON_B = (
     'HyperOS 在 B 槽（未写入任何数据）：运行 fastboot --set-active=b && fastboot reboot 回到 HyperOS，'
     '在系统更新本地刷入完整包移至 A 槽后再装双系统；或仅装 macOS。 / '
@@ -90,10 +90,38 @@ ON_B = (
     'install the full ROM locally in Updater to move to slot A, or choose macOS.'
 )
 UPDATING = (
-    'HyperOS 系统更新尚未合并完（部分仍在 userdata，未写入任何数据）：请先回到 HyperOS（必要时 '
-    'fastboot --set-active=b && fastboot reboot），等更新完成后再试。 / '
-    'Android has not finished a system update on userdata (nothing written): '
-    'start Android, wait until the update finishes, then try again.'
+    'HyperOS 系统更新尚未合并完（部分仍在 userdata，未写入任何数据）：请直接点击下方「重启到澎湃 OS」，'
+    '进入澎湃桌面解锁亮屏等待 3–5 分钟（让后台更新合并落盘，可在「设置 → 我的设备 → 澎湃 OS」确认无待处理更新）'
+    '后再重新进入安装器。 / '
+    'Android has not finished a system update on userdata (nothing written): tap "Reboot to Android", '
+    'unlock and keep the screen awake for 3-5 min until merging finishes, then try again.'
+)
+UPDATING_SNAPSHOTTED_TO_A = (
+    'HyperOS 更新已写入待启动快照，尚未首次进入 A 槽完成合并（未写入任何数据）：请直接点击下方「重启到澎湃 OS」，'
+    '进入澎湃桌面解锁亮屏等待 3–5 分钟（可在「设置 → 我的设备 → 澎湃 OS」确认无待处理更新）后再重新进入安装器。 / '
+    'Android has not finished a system update targeting slot A (nothing written): tap "Reboot to Android", '
+    'unlock and keep the screen awake for 3-5 min so slot A finishes merging, then try again.'
+)
+ACTIVE_B_SNAPSHOTTED_FROM_A = (
+    '澎湃 OS 后台下载了待重启更新并将活动槽位切到了 B（未写入任何数据）：请进 fastboot 运行 '
+    'fastboot --set-active=a && fastboot reboot 回到 A 槽（自动取消未启动的 B 槽快照）后再试；'
+    '或先完成更新并在系统更新本地刷入完整包移回 A 槽。 / '
+    'Only active slot A is supported (pending HyperOS OTA switched active slot to B; nothing written): '
+    'run fastboot --set-active=a && fastboot reboot to return to A (dropping the B snapshot), '
+    'or finish updating and flash full ROM to A.'
+)
+ACTIVE_B_ANDROID_A = (
+    '当前活动槽位为 B，但澎湃 OS 位于 A 槽（未写入任何数据）：请进 fastboot 运行 '
+    'fastboot --set-active=a 切回 A 槽后再启动安装器。 / '
+    'Only active slot A is supported (HyperOS is in slot A; nothing written): '
+    'run fastboot --set-active=a in fastboot, then boot the installer again.'
+)
+ACTIVE_B = (
+    '当前活动槽位为 B，澎湃 OS 位于 B 槽（未写入任何数据）：保留双系统请点下方「重启到澎湃 OS」进入系统，'
+    '在「系统更新」本地刷入完整包移至 A 槽后再试；仅装纯 macOS 请运行 fastboot --set-active=a 后重试。 / '
+    'Only active slot A is supported (HyperOS is in slot B; nothing written): '
+    'tap "Reboot to Android" and install the full ROM locally in Updater to move to slot A, '
+    'or run fastboot --set-active=a for macOS-only.'
 )
 UPDATING_AFTER_ERASE = (
     '上次中断的旧版安装已清空 userdata，当时未合并完的澎湃 OS 更新无法继续：请先尝试重启进入澎湃 OS；'
@@ -143,6 +171,9 @@ def attribute(path):
 class Events:
     """What the setup server shows; the transactions call it as they go."""
 
+    def report(self, text):
+        print(text, flush=True)
+
     def step(self, name):
         pass
 
@@ -155,8 +186,12 @@ class Events:
 
 class TabletInstaller(Environment):
     boot_unmarked = False
+    active_slot = 'a'
     android = 'a'
     wanted = '-'
+    vab = 'none'
+    slot_whole = ''
+    slots_line = ''
 
     def __init__(self, mode, layout=None, region=None, shell=None, fastboot=None, work=None, events=None,
                  assembly=None, account=None, target_release=None, sizes=None, auto_continue=None, keep_shared=None):
@@ -199,7 +234,7 @@ class TabletInstaller(Environment):
     # What the tablet holds now.
 
     def connect(self):
-        need(self.fb.variable('current-slot') == board.SLOT, 'Only active slot A is supported')
+        current_slot = self.fb.variable('current-slot')
         raw = self.channel.run('installer-device inspect')
         words = self.path('/proc/cmdline').read_text().split()
         need(INSTALLER_MARK.decode() in words, 'Not running the installation environment')
@@ -207,16 +242,34 @@ class TabletInstaller(Environment):
         need(board.COMPATIBLE in re.search(r'^MODEL=(.*)$', raw, re.M)[1].split(), 'Wrong tablet model')
         mounts = raw.partition('\nMOUNTS\n')[2]
         need(not re.search(r'^/dev/(?:sd|disk/)', mounts, re.M), 'A storage filesystem is already mounted')
-        slots_match = re.search(r'^SLOTS active=(\S+) android=(\S+) vendor_boot_a=(\S+)$', raw, re.M)
-        need(slots_match, 'The installer environment did not report the slots')
-        active, self.android, self.wanted = slots_match.groups()
-        need(active == board.SLOT, 'Only active slot A is supported')
+        slots_line_match = re.search(r'^SLOTS (.*)$', raw, re.M)
+        need(slots_line_match, 'The installer environment did not report the slots')
+        self.slots_line = 'SLOTS ' + slots_line_match[1].strip()
+        slot_fields = dict(item.split('=', 1) for item in slots_line_match[1].split() if '=' in item)
+        need({'active', 'android', 'vendor_boot_a'} <= slot_fields.keys(),
+             'The installer environment did not report the slots')
+        active = slot_fields['active']
+        self.active_slot = active if active != board.SLOT else current_slot
+        self.android = slot_fields['android']
+        self.wanted = slot_fields['vendor_boot_a']
+        self.vab = slot_fields.get('vab', 'none')
+        self.slot_whole = slot_fields.get('whole', '')
         self.raw = raw
         self.model = board.MODEL
+        if current_slot != board.SLOT or active != board.SLOT:
+            try:
+                self.table = parse(raw)
+                self.existing = validate(self.table)
+            except ValueError:
+                self.table = None
+                self.existing = None
+            self.events.report(self.slots_line)
+            raise ValueError(self._active_slot_b_message())
         self.table = parse(raw)
         self.existing = validate(self.table)
         print(f'Model: {self.model["product"]}\nDisk: {self.table.sectors} sectors')
         show(self.table)
+        self.events.report(self.slots_line)
 
     def path(self, name):
         return self.channel.path(name)
@@ -246,7 +299,8 @@ class TabletInstaller(Environment):
         return CFG['disk'] + str((table or self.table).part(name).number)
 
     def has_esp(self, table=None):
-        return (table or self.table).has(ESP_NAME)
+        tbl = table or getattr(self, 'table', None)
+        return bool(tbl and tbl.has(ESP_NAME))
 
     @contextmanager
     def mounted(self, device, point, kind, options):
@@ -611,13 +665,16 @@ class TabletInstaller(Environment):
             return record
 
     def reboot_to_android(self):
-        """Boot into Android once to charge, without writing UFS partitions or requiring MIN_BATTERY."""
+        """Boot into Android once, without writing UFS partitions or requiring MIN_BATTERY."""
         layout = self.installed_layout()
         esp = self.read_esp()
         need(layout is None or 'android' in LAYOUT_SYSTEMS.get(layout, ()) or 'android' in esp.get('menu', ()),
              'Android is not installed on this tablet')
         if layout is not None:
-            self.channel.run('installer-device set-next-boot android')
+            dev = self.path('/dev/disk/by-partlabel/boot_a')
+            _, hooked = self.inspect_boot(dev) if dev.exists() else (False, True)
+            if hooked is not None:
+                self.channel.run('installer-device set-next-boot android')
 
     @staticmethod
     def installed_identity(root, folder):
@@ -820,6 +877,11 @@ class TabletInstaller(Environment):
         except RuntimeError:
             return False
 
+    def slot_boot_has_android(self, slot='a'):
+        """Whether boot_<slot> holds an Android Linux kernel that ABL can boot directly."""
+        dev = self.path(f'/dev/disk/by-partlabel/boot_{slot}')
+        return dev.exists() and bool(self.original_boot(dev) or self.android_boot(dev))
+
     def has_usable_android_boot(self, esp=None):
         """Whether any read-only source on this tablet (ESP backup, boot_a, boot_b or linux_rootfs switch archive) holds
         an Android Linux kernel."""
@@ -959,9 +1021,23 @@ class TabletInstaller(Environment):
     def _slot_a_whole(self):
         return slots.whole(lambda name: self.path('/dev/disk/by-partlabel/' + name), 'a')
 
+    def _active_slot_b_message(self):
+        if self.vab.startswith('snapshotted:src_a'):
+            return ACTIVE_B_SNAPSHOTTED_FROM_A
+        if self.android == 'a' and self.vab == 'none':
+            return ACTIVE_B_ANDROID_A
+        return ACTIVE_B
+
+    def _updating_message(self):
+        if self.vab.startswith('snapshotted:src_b'):
+            return UPDATING_SNAPSHOTTED_TO_A
+        return UPDATING
+
     def check_slot(self, android, keep, esp=None):
         """Whether the Android of a layout that includes ANDROID starts afterwards from slot A without userdata (unless KEEP).
         Slot B's boot partitions are never written."""
+        if self.slots_line:
+            self.events.report(self.slots_line)
         if android and not keep:
             need(self.android != 'b', ON_B)
             if self.android == 'updating':
@@ -971,7 +1047,7 @@ class TabletInstaller(Environment):
                               'slot A in super is whole, proceeding', flush=True)
                         return
                     raise ValueError(UPDATING_AFTER_ERASE)
-                raise ValueError(UPDATING)
+                raise ValueError(self._updating_message())
         if android and self.android == 'b':
             print('Android is in slot B: its entry in the boot menu does not start it', flush=True)
         elif android and self.android == 'unknown':
@@ -999,8 +1075,10 @@ class TabletInstaller(Environment):
 
     def restore_images(self, backup, record):
         """The directory of the boot images that go with the Android in slot A; None for one in slot B, which has its own."""
+        if self.slots_line:
+            self.events.report(self.slots_line)
         if self.android == 'updating':
-            need(not self.holds_android() or self._interrupted_install_erased_userdata(), UPDATING)
+            need(not self.holds_android() or self._interrupted_install_erased_userdata(), self._updating_message())
             print(UNFINISHED, flush=True)
         if self.android == 'b':
             return None

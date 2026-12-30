@@ -38,6 +38,7 @@ HOST = '/run/installer-host'
 HOST_CACHE = '/run/piano/cache'
 HOST_CACHE_DONE = '/run/piano/host-cache-done'
 REBOOT_SECONDS = 10
+MAX_ERROR_DETAIL = 420
 SERIAL_RE = re.compile(r'(?i)(serial(?:no)?[=:\s]+)[0-9a-f]{8,}\b')
 
 
@@ -184,6 +185,8 @@ class Server(tablet.Events, Network):
                     self.probe = None
                 self.probe = self.make('install', **self.options)
                 self.probe.connect()
+                if getattr(self.probe, 'slots_line', '') and self.probe.slots_line not in self.log.text():
+                    self.report(self.probe.slots_line)
                 self.esp = self.probe.read_esp()
                 self.esp_ready = bool(self.esp)
                 self.stopped = self.esp.get('state') or {}
@@ -192,6 +195,8 @@ class Server(tablet.Events, Network):
                     return
                 self.send(self.welcome())
             except Exception as error:
+                if getattr(self.probe, 'slots_line', '') and self.probe.slots_line not in self.log.text():
+                    self.report(self.probe.slots_line)
                 self.fail('check', error)
 
     def _resume_auto_update(self):
@@ -504,11 +509,29 @@ class Server(tablet.Events, Network):
         return active[-1] if active else self.progress.steps[0]
 
     def can_reboot_android(self):
-        if self.probe is None or getattr(self.probe, 'android', 'a') in ('b', 'updating'):
+        if self.probe is None:
+            return False
+        active = getattr(self.probe, 'active_slot', 'a')
+        android = getattr(self.probe, 'android', 'a')
+        vab = getattr(self.probe, 'vab', 'none')
+        if active == 'b':
+            if vab.startswith('snapshotted:src_a') or android == 'a':
+                return False
+            try:
+                if self.probe.installed_layout() is not None:
+                    return False
+                checker = getattr(self.probe, 'slot_boot_has_android', None)
+                return bool(checker('b')) if callable(checker) else False
+            except Exception:
+                return False
+        if active != 'a' or android == 'b':
             return False
         try:
             layout = self.present_layout() if hasattr(self, 'esp') else self.probe.installed_layout()
             if layout is None:
+                slot_checker = getattr(self.probe, 'slot_boot_has_android', None)
+                if callable(slot_checker):
+                    return bool(slot_checker('a'))
                 checker = getattr(self.probe, 'has_usable_android_boot', None)
                 return bool(checker(getattr(self, 'esp', None)) if checker else True)
         except Exception:
@@ -523,7 +546,7 @@ class Server(tablet.Events, Network):
             self.report(f'Could not restore read-only access: {cleanup}')
             error = cleanup
         self.problem_detail = str(error) or type(error).__name__
-        detail = ' '.join(self.problem_detail.split())[:300] or type(error).__name__
+        detail = ' '.join(self.problem_detail.split())[:MAX_ERROR_DETAIL] or type(error).__name__
         tail = redact_log_tail(self.log.text())
         self.send(dict(screen='error', step=step, detail=detail, log=tablet.LOG if self.esp_ready else None,
                        can_reboot_android=bool(self.can_reboot_android()), log_tail=tail or None,

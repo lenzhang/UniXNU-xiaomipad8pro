@@ -848,6 +848,71 @@ class Protocol(Case):
         self.assertIn('EFI/UniXNU/Update/state.json', esp_files)
         self.assertIn('piano-update/state.json', shared_files)
 
+    def test_issue26_vab_updating_shows_slots_in_log_tail_and_one_tap_reboot_android_is_read_only(self):
+        # 1) Untouched stock tablet RAM-booted with Virtual-A/B background merge (active=a, android=updating, vab=merging:src_b):
+        #    shows tailored guidance without --set-active=b, prints SLOTS diagnostic line in log_tail, enables one-tap
+        #    can_reboot_android=True, and reboot_android runs plain reboot with zero disk/SDAM changes!
+        from tablet_files import slots_line
+        t = self.tablet()
+        t.slots = slots_line(t.triplet['vendor_boot_a'], active='a', android='updating', vab='merging:src_b', whole='a:0,b:0')
+        reboots = []
+        server, sent = self.server(t, reboot=reboots.append)
+        server.online = lambda: True
+        self.act(server, dict(action='mode', value='install'), dict(action='layout', id='android-macos'),
+                 dict(action='default_account'))
+        t.changes = 0
+        self.act(server, dict(action='confirm'))
+        error = self.check(sent[-1])
+        self.assertEqual((error['screen'], error['step'], error['can_reboot_android']), ('error', 'check', True))
+        self.assertIn('重启到澎湃 OS', error['detail'])
+        self.assertNotIn('--set-active=b', error['detail'])
+        self.assertIn('vab=merging:src_b whole=a:0,b:0', error['log_tail'])
+        self.assertEqual((t.changes, t.log), (0, []))
+        self.act(server, dict(action='reboot_android'))
+        self.assertEqual(reboots, ['reboot'])
+        self.assertEqual((t.changes, t.log), (0, []))
+
+        # 2) Installed dual-boot tablet tapping reboot_android arms once-android via bootflag.sh and reboots!
+        t_inst = self.installed('android-macos')
+        t_inst.power(18, False)
+        reboots.clear()
+        server2, sent2 = self.server(t_inst, reboot=reboots.append)
+        t_inst.log.clear()
+        t_inst.changes = 0
+        self.act(server2, dict(action='reboot_android'))
+        self.assertEqual(reboots, ['reboot'])
+        self.assertEqual(t_inst.log, [('next-boot', 'android')])
+        self.assertFalse(server2.probe.channel.writable)
+
+        # 3) Pending OTA from slot A targeting slot B (active=b, vab=snapshotted:src_a): startup check fails read-only with
+        #    SLOTS diagnostic in log_tail, explains fastboot --set-active=a && fastboot reboot, and suppresses reboot_android
+        #    so user does not accidentally commit slot B!
+        t_pend = self.tablet()
+        t_pend.active_slot = 'b'
+        t_pend.slots = slots_line(
+            t_pend.triplet['vendor_boot_a'], active='b', android='updating', vab='snapshotted:src_a', whole='a:1,b:0'
+        )
+        server3, sent3 = self.server(t_pend, reboot=reboots.append)
+        err3 = self.check(sent3[-1])
+        self.assertEqual((err3['screen'], err3['step'], err3['can_reboot_android']), ('error', 'check', False))
+        self.assertIn('fastboot --set-active=a && fastboot reboot', err3['detail'])
+        self.assertIn('vab=snapshotted:src_a whole=a:1,b:0', err3['log_tail'])
+
+        # 4) Untouched stock tablet already running on active slot B (active=b, android=b, vab=none, boot_b has Android):
+        #    can_reboot_android=True so user can one-tap reboot back into HyperOS on slot B to flash full ROM locally!
+        t_b = self.tablet()
+        t_b.active_slot = 'b'
+        (t_b.root / 'dev/disk/by-partlabel/boot_b').write_bytes(t_b.triplet['boot_a'])
+        t_b.slots = slots_line(t_b.triplet['vendor_boot_a'], active='b', android='b', vab='none', whole='a:0,b:1')
+        reboots.clear()
+        server4, sent4 = self.server(t_b, reboot=reboots.append)
+        err4 = self.check(sent4[-1])
+        self.assertEqual((err4['screen'], err4['step'], err4['can_reboot_android']), ('error', 'check', True))
+        t_b.changes = 0
+        self.act(server4, dict(action='reboot_android'))
+        self.assertEqual(reboots, ['reboot'])
+        self.assertEqual((t_b.changes, t_b.log), (0, []))
+
 
 if __name__ == '__main__':
     import unittest

@@ -53,10 +53,15 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def slots_line(vendor_boot, active='a', android='a'):
+def slots_line(vendor_boot, active='a', android='a', vab=None, whole=None):
     """What slots.py reports of a tablet whose vbmeta_a describes VENDOR_BOOT."""
     size = min(4096, len(vendor_boot))
-    return f'SLOTS active={active} android={android} vendor_boot_a={size}:5a17:{sha(bytes.fromhex("5a17") + vendor_boot[:size])}'
+    line = f'SLOTS active={active} android={android} vendor_boot_a={size}:5a17:{sha(bytes.fromhex("5a17") + vendor_boot[:size])}'
+    if vab is not None:
+        line += f' vab={vab}'
+    if whole is not None:
+        line += f' whole={whole}'
+    return line
 
 
 class Tablet:
@@ -66,6 +71,7 @@ class Tablet:
             (self.root / path).mkdir(parents=True)
         self.disk = disks.factory_disk(self.root / 'store/lun0')
         self.changes, self.cut, self.log, self.table = 0, None, [], None
+        self.active_slot = 'a'
         (self.root / 'etc/piano-installer.json').write_text('{"version": "0.2.0", "url": "https://release.example/installer.img"}')
         (self.root / 'proc/cmdline').write_text(OWN + ' androidboot.serialno=fixture\n')
         (self.root / 'run/piano/abl-cmdline').write_text(OWN + ' androidboot.serialno=fixture\n')
@@ -252,7 +258,8 @@ class Shell(LocalSerial):
             t.log.append(('erase', partition))
             t.change('erase')
         elif name == 'sgdisk' and words[1] == '-i':
-            return f'Attribute flags: {"003F" if words[2] == "12" else "0082"}000000000000'
+            active_num = '12' if getattr(t, 'active_slot', 'a') == 'a' else '48'
+            return f'Attribute flags: {"003F" if words[2] == active_num else "0082"}000000000000'
         elif name == 'sgdisk' and words[1].startswith('--backup='):
             self.path(words[1].split('=', 1)[1]).write_bytes(disks.report(t.disk).encode())
         elif name == 'sgdisk' and words[1] == '--verify':

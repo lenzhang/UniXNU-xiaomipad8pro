@@ -9,8 +9,9 @@ The systems of both slots share the space in super, so the one written last is w
 names the root of each partition's hash tree, and the top block of that tree gives the same root while the partition is whole.
 
 The installer environment runs this file. It only reads, and prints one line:
-SLOTS active=a|b android=a|b|updating|unknown vendor_boot_a=BYTES:SALT:SHA256|-
-where the last is what vbmeta_a wants of vendor_boot_a, which goes_with() checks an image against."""
+SLOTS active=a|b android=a|b|updating|unknown vendor_boot_a=BYTES:SALT:SHA256|- vab=none|STATUS:src_SLOT whole=a:1|0|-,b:1|0|-
+where vendor_boot_a is what vbmeta_a wants of vendor_boot_a (checked by goes_with()), and trailing key=value tokens expose
+the Virtual-A/B misc merge state and per-slot super hashtree completeness."""
 import hashlib
 from pathlib import Path
 import runpy
@@ -23,20 +24,38 @@ AVB = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'tooling/build/su
 PAGE = 4096
 UNREADABLE = (OSError, ValueError, LookupError, struct.error, AVB['AvbError'])
 # hardware/interfaces boot/1.1/types.hal MergeStatus.
-SNAPSHOTTED, MERGING = 2, 3
+NONE, UNKNOWN, SNAPSHOTTED, MERGING, CANCELLED = 0, 1, 2, 3, 4
+_VAB_STATUS_NAMES = {UNKNOWN: 'unknown', SNAPSHOTTED: 'snapshotted', MERGING: 'merging', CANCELLED: 'cancelled'}
 GEOMETRY_MAGICS = (0x616C4467, 0x6C507459)
 HEADER_MAGIC = 0x414C5030
+
+
+def vab_info(misc):
+    """(status, source) from MISC's misc_virtual_ab_message at 32 KiB, or (0, None) when none is active/recorded."""
+    if len(misc) < (32 << 10) + 7:
+        return 0, None
+    version, magic, status, source = struct.unpack_from('<BIBB', misc, 32 << 10)
+    if (version, magic) != (2, 0x56740AB0) or status == NONE:
+        return 0, None
+    return status, source
+
+
+def vab_tag(misc):
+    """Compact Virtual-A/B diagnostic token for SLOTS: 'none' or '<status>:src_<a|b|N>'."""
+    status, source = vab_info(misc)
+    if not status:
+        return 'none'
+    name = _VAB_STATUS_NAMES.get(status, f'status{status}')
+    src = 'ab'[source] if source in (0, 1) else str(source)
+    return f'{name}:src_{src}'
 
 
 def updating(misc, active):
     """Whether part of the system is still in an update's snapshots on userdata, by the misc_virtual_ab_message Android keeps in
     MISC at 32 KiB (bootable/recovery bootloader_message.h). A snapshot whose own slot starts again is dropped
     (libboot_control.cpp GetMiscVirtualAbMergeStatus)."""
-    if len(misc) < (32 << 10) + 7:
-        return False
-    version, magic, status, source = struct.unpack_from('<BIBB', misc, 32 << 10)
-    return (version, magic) == (2, 0x56740AB0) and (
-        status == MERGING or status == SNAPSHOTTED and source != 'ab'.index(active))
+    status, source = vab_info(misc)
+    return status == MERGING or (status == SNAPSHOTTED and (active not in ('a', 'b') or source != 'ab'.index(active)))
 
 
 def vbmeta(path):
@@ -138,17 +157,35 @@ def _read_head(path, count):
         return b''
 
 
-def android(path, active):
-    if updating(_read_head(path('misc'), (32 << 10) + 64), active):
-        return 'updating'
+def _whole_flag(value):
+    return '1' if value is True else ('0' if value is False else '-')
+
+
+def whole_tag(slots_map):
+    return f'a:{_whole_flag(slots_map["a"])},b:{_whole_flag(slots_map["b"])}'
+
+
+def inspect(path, active):
+    """Return (android_state, vab_token, whole_token) from MISC, VBMETA and SUPER."""
+    misc = _read_head(path('misc'), (32 << 10) + 64)
+    vab = vab_tag(misc)
     slots = {slot: whole(path, slot) for slot in 'ab'}
-    if slots[active] is None:
-        return 'unknown'
+    w_tag = whole_tag(slots)
+    if updating(misc, active):
+        return 'updating', vab, w_tag
+    if slots.get(active) is None:
+        return 'unknown', vab, w_tag
     # The same version installed again leaves both whole. So does an update of partitions that no vbmeta describes.
     if all(slots.values()):
-        return active if _read_head(path('vbmeta_a'), 128 << 10) == _read_head(path('vbmeta_b'), 128 << 10) else 'unknown'
+        same = _read_head(path('vbmeta_a'), 128 << 10) == _read_head(path('vbmeta_b'), 128 << 10)
+        return (active if same else 'unknown'), vab, w_tag
     found = next((slot for slot in 'ab' if slots[slot]), None)
-    return found or ('updating' if None not in slots.values() else 'unknown')
+    state = found or ('updating' if None not in slots.values() else 'unknown')
+    return state, vab, w_tag
+
+
+def android(path, active):
+    return inspect(path, active)[0]
 
 
 def wanted(path):
@@ -173,7 +210,8 @@ def report(shell):
     def path(name):
         return shell.path('/dev/disk/by-partlabel/' + name)
     active = LocalFastboot(shell, CFG['disk']).variable('current-slot')
-    return f'SLOTS active={active} android={android(path, active)} vendor_boot_a={wanted(path)}'
+    state, vab, w_tag = inspect(path, active)
+    return f'SLOTS active={active} android={state} vendor_boot_a={wanted(path)} vab={vab} whole={w_tag}'
 
 
 if __name__ == '__main__':

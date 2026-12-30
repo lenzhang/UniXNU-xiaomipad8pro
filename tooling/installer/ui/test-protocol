@@ -177,7 +177,10 @@ def main():
         errors[0], {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND}, {'tap': '重试'},
         dict(errors[1], can_reboot_android=True, log_tail='00:01:02 STEP assemble\n00:01:05 ERROR sample log tail'),
         {'tap': '查看日志'}, {'tap': '00:01:02 STEP assemble\n00:01:05 ERROR sample log tail'}, {'tap': '收起日志'},
-        {'tap': '重启到 Android 充电'}, {'tap': '关机'},
+        {'tap': '重启到澎湃 OS'}, {'tap': '关机'},
+        first['welcome'], {'tap': 'English'},
+        dict(errors[1], can_reboot_android=True), {'tap': 'Reboot to Android'},
+        first['welcome'], {'tap': '中文'},
         errors[2], {'tap': '提交反馈'}, errors[3], {'tap': '正在提交反馈…'}, errors[4], {'tap': '✓ 反馈已提交，感谢帮助改进！'},
         errors[5], {'tap': '查看日志'}, {'tap': '提交反馈'},
         host_busy, {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND},
@@ -210,7 +213,9 @@ def main():
         {'action': 'back'}, {'action': 'confirm'}, {'action': 'change_network'},
         {'action': 'reboot'}, {'action': 'reboot'}, {'action': 'mode', 'value': 'update'}, {'action': 'reboot'},
         {'action': 'reboot'}, {'action': 'reboot'},
-        {'action': 'back'}, {'action': 'reboot_android'}, {'action': 'poweroff'}, {'action': 'feedback'}, {'action': 'feedback'},
+        {'action': 'back'}, {'action': 'reboot_android'}, {'action': 'poweroff'},
+        {'action': 'lang', 'value': 'en'}, {'action': 'reboot_android'}, {'action': 'lang', 'value': 'zh'},
+        {'action': 'feedback'}, {'action': 'feedback'},
     ]
     if run.returncode or got != want:
         sys.exit(f'exit {run.returncode}\n{run.stderr}\ngot  {got}\nwant {want}')
