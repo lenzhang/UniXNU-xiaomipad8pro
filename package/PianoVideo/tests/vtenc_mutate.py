@@ -28,8 +28,10 @@ CASES = {
          'tx.drainStream()'),
         ('invent LAST on empty', HFI, '++r.empty;', '++r.empty; if (drainSent) r.last = true;',
          'tx.r.drainAck && !tx.r.last'),
-        ('require RESUME ACK', HFI, 'tx(Resume, 3, PortRaw, PayloadU32, &Drain, 1)',
-         'acknowledged(Resume, PortRaw, &Drain)', 'tx.drainStream()'),
+        ('require RESUME ACK', HFI, ('bool openAck = false', 'if (type == Start) {',
+         'tx(Resume, 3, PortRaw, PayloadU32, &Drain, 1)'),
+         ('bool resumeAck = false, openAck = false', 'if (type == Resume) resumeAck = true; else if (type == Start) {',
+          'tx(Resume, 3, PortRaw, PayloadU32, &Drain, 1) || wait([this] { return resumeAck; })'), 'tx.drainStream()'),
         ('fixed level', HEVC, 's.pt.profile != profile', 's.pt.level != 150 || s.pt.profile != profile',
          'picture.bytes'),
         ('padded height only', HEVC, 's.codedHeight > expected.codedHeight', 's.codedHeight != expected.codedHeight',
@@ -77,9 +79,13 @@ def main():
             for label, name, old, new, expected in variants:
                 path = video / name
                 source = path.read_text()
-                if source.count(old) != 1:
-                    sys.exit(f'Update {label} for {path.name}')
-                path.write_text(source.replace(old, new))
+                mutant = source
+                edits = zip(old, new) if isinstance(old, tuple) else [(old, new)]
+                for before, after in edits:
+                    if mutant.count(before) != 1:
+                        sys.exit(f'Update {label} for {path.name}')
+                    mutant = mutant.replace(before, after)
+                path.write_text(mutant)
                 run(test, label, expected)
                 path.write_text(source)
 

@@ -1062,10 +1062,13 @@ static void directEncoderTests()
     CHECK(candidate == &first && tables == pristine && peer.ops.writes.empty() && !peer.etbs && first.prepared);
     first.frames.back() &= ~1ull;
     peer.expected = &first;
+    const auto cleans = peer.hw.cleans.size();
     CHECK(!tx.submitStream(nullptr, g.rawBytes, 1, false, &candidate) && !candidate && tx.r.etb == 1 && first.prepared);
+    CHECK(peer.ops.writes.size() == 2 && peer.hw.cleans.size() == cleans + 2);
     peer.expected = &second;
     candidate = &second;
     CHECK(!tx.submitStream(nullptr, g.rawBytes, 2, false, &candidate) && !candidate && tx.r.etb == 2 && second.prepared);
+    CHECK(peer.ops.writes.size() == 4 && peer.hw.cleans.size() == cleans + 4);
     CHECK(peer.rawPending.size() == 2 && peer.rawPending[0][1] == 0 && peer.rawPending[1][1] == 1);
     RetiredInputs retired;
     tx.takeRetiredInputs(retired);
@@ -1083,11 +1086,13 @@ static void directEncoderTests()
     CHECK(tx.takeStream(sample, sizeof sample, size, timestamp) == 1);
 
     // EBD for slot 1 must never retire slot 0. A failed EBD restore quarantines the pin until CLOSE and a confirmed sync.
+    const auto beforeRestore = peer.hw.cleans.size();
     peer.ops.timeout = tenBit;
     peer.reply({Peer::packet(Buffers, 1, PortRaw, PayloadStructure, peer.rawPending.back())});
     peer.rawPending.pop_back();
     CHECK(tx.pump() == (tenBit ? kErrSmmu : 0) && tx.r.ebd == 1 && second.prepared);
     tx.takeRetiredInputs(retired);
+    CHECK(peer.ops.writes.size() == 6 && peer.hw.cleans.size() == beforeRestore + 1);
     CHECK(retired.release() && first.prepared && second.prepared == tenBit);
     CHECK(vsmmu::walk(peer.tables, layout.find(BufRaw, 0)->iova()) == first.pages[0]);
 
