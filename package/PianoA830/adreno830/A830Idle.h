@@ -309,6 +309,7 @@ extern "C" {
 /* piano-dark-idle bit 1 (above): the board's slot (weak defaults in Adreno830Start.cpp: nothing to do, the host tests). op: what to do
  * now (A830DarkOp; *scanoutHz the published scan-out rate, 0 unknown); step: the slot's transitions (true: done, false for EnterBegin /
  * EnterEnd: do not enter / undo). kick wakes the service thread. */
+bool adreno830_board_input_allowed(void);
 uint8_t adreno830_board_dark_op(uint32_t *scanoutHz);
 bool adreno830_board_dark_step(uint8_t step);
 void adreno830_board_dark_report(const A830DarkReport *report);

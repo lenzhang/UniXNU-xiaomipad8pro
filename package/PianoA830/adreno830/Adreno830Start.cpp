@@ -115,6 +115,7 @@ static bool gIdleP1Used;   /* the switch was on at some time this boot: its last
 static uint32_t gUserP1Ms;
 static bool gDarkActive;
 extern "C" __attribute__((weak)) uint8_t adreno830_board_dark_op(uint32_t *scanoutHz) {if(scanoutHz)*scanoutHz=0;return A830DarkNone;}
+extern "C" __attribute__((weak)) bool adreno830_board_input_allowed() {return true;}
 extern "C" __attribute__((weak)) bool adreno830_board_dark_step(uint8_t) {return false;}
 extern "C" __attribute__((weak)) Sm8750RpmhBandwidth adreno830_board_display_ddr(uint32_t) {return {};}
 extern "C" __attribute__((weak)) void adreno830_board_dark_report(const A830DarkReport *) {}
@@ -3332,14 +3333,12 @@ void bindPower(Adreno830Device *d)
     power.screenSlumber=!(knobs.screenoff&2u)?A830SlumberOff:(knobs.screenoff&8u)?A830SlumberFull:A830SlumberCxKeep;
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano (A830Idle.h): piano-gpu-idle=2 with its slumber is P1's full collapse after piano-gpu-idle-ms, unless
-     * piano-gpu-slumber chose a mode itself. No touch pre-wake from level 1 on: nothing on piano counts touches for it
-     * (pagani_input_touch_events), and asleep the thread then looked at that counter every 16 ms for nothing. */
+     * piano-gpu-slumber chose a mode itself. Native touch pre-wake is event driven even while parked. */
     gIdle=A830IdleConfig{};
     adreno830_board_idle(&gIdle);
     __atomic_store_n(&gIdleLiveMask,gIdle.mode==1?uint32_t(gIdle.liveVotes)&A830IdleVotesAll:0u,__ATOMIC_RELEASE);
     __atomic_store_n(&gFollowOn,gIdle.mode==1 && gIdle.follow==1?1u:0u,__ATOMIC_RELEASE);
     __atomic_store_n(&gFollowCpuMhz,A830FollowCpuValid(gIdle.followCpuMhz)?gIdle.followCpuMhz:2400u,__ATOMIC_RELEASE);
-    if(gIdle.mode>=1)power.touchPrewake=false;
     if(gIdle.mode>=2 && gIdle.slumber && !(d->board->flags&(1u<<Adreno830KnobSlumber))) {
         power.slumber=A830SlumberFull;
         power.idleMs=gIdle.idleMs;
@@ -4198,6 +4197,8 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.hostFloorKbps=adreno830_ddr_kbps(b->knobs.ddr_floor);
     const A830DcvsTable table={d->votes.level,d->votes.levels,b->ddr_kbps,b->ddr_levels};
 #ifdef ADRENO830_MACOS
+    config.touchBoostKhz=607000;
+    config.touchHoldMs=120;
     config.activeIdleMin=gIdle.activeMin && gIdle.mode==1 && fullopp && b->qualification_daily==1 &&
                          config.governor && config.minMhz==222;
     gIdleVotes=A830IdleVotes{};gIdleReport=IdleReport{};
@@ -4216,6 +4217,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
         }:nullptr};
     ops.noteLevel=gIdle.mode==1?dcvsNoteLevel:nullptr;   /* gpu-votes-follow: the level the need comes from */
     ops.panelHz=dcvsPanelHz;
+    ops.inputAllowed=adreno830_board_input_allowed;
 #else
     A830DcvsOps ops={nullptr,dcvsPerfVote,dcvsHostDdr,dcvsPollFaults,dcvsMemoryRow,dcvsQueueRow};
 #endif

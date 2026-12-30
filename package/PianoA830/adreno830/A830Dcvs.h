@@ -157,6 +157,7 @@ struct A830DcvsOps {
     /* UniXNU-piano (gpu-votes-follow, A830Idle.h): right before idleTick, the GMU level the GPU runs at (the one the GMU acknowledged)
      * and the DRAM average of its work in the last window (workBandwidth), kBps over all channels; 0 and 0 while the GPU is not Active. */
     void (*noteLevel)(void *context,uint8_t level,uint32_t avgKbps)=nullptr;
+    bool (*inputAllowed)()=nullptr;   /* atomic panel state, independent of the dark-idle mask */
 #endif
     void (*qualificationFault)(void *context,uint8_t requested,uint8_t bus,IOReturn error)=nullptr;
     void (*qualificationService)(void *context,uint64_t now)=nullptr;
@@ -301,6 +302,7 @@ private:
     void sampleThermal(uint64_t now);
     void thermalLoop(uint64_t now);     /* the design profile's closed loop (4.16) */
     void publishThermal(bool active);   /* the word adreno830_thermal_state() reads */
+    bool inputAllowed() const;
     void sampleTouch(uint64_t now);
     void periodic(uint64_t now);
     uint64_t readBusy();

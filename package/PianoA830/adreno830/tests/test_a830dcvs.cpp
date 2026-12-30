@@ -64,6 +64,51 @@ static void step(uint32_t busy,bool submit=true,uint64_t ns=WindowNs)
 static void steps(unsigned n,uint32_t busy,bool submit=true) {for(unsigned i=0;i<n;++i)step(busy,submit);}
 
 #ifdef ADRENO830_MACOS
+static void testContactWake()
+{
+    static bool lit;
+    A830DcvsOps ops=gDcvsOps;
+    ops.inputAllowed=[] {return lit;};
+    A830DcvsConfig c;c.touchBoostKhz=607000;c.touchHoldMs=120;
+    constexpr uint64_t ms=1000000;
+    for(unsigned cap:{0u,342000u}) {
+        lit=true;
+        boot(c,true,{},ops);
+        gPower.setLiveSlumber(5000);
+        steps(250,0,false);
+        CHECK(gPower.phase()==A830PowerActive);   // four seconds reading
+        steps(70,0,false);
+        CHECK(gPower.phase()==A830PowerSlumber && !gPower.cxOn());
+        const unsigned wakes=gEnv.wakes;
+        lit=false;
+        CHECK(adreno830_dcvs_boost(0,0)==0 && gEnv.wakes==wakes);
+        lit=true;
+        gPower.systemSleep();
+        CHECK(adreno830_dcvs_boost(0,0)==0 && gEnv.wakes==wakes);
+        gPower.systemWake();
+        CHECK(adreno830_dcvs_boost(0,0)==0);
+        lit=false;   // display off between input and DCVS service
+        gDcvs.serviceTick(gEnv.now);
+        lit=true;
+        gDcvs.serviceTick(gEnv.now);
+        CHECK(gPower.phase()==A830PowerSlumber && !gDcvs.stats().touches);
+        adreno830_dcvs_set_ceiling(cap);
+        const uint64_t begin=gEnv.now;
+        const unsigned before=gEnv.wakes;
+        CHECK(adreno830_dcvs_boost(0,0)==0 && gEnv.wakes>before);
+        CHECK(gPower.phase()==A830PowerSlumber && gEnv.now==begin);   // no synchronous wake
+        gDcvs.serviceTick(begin);
+        const unsigned level=cap?3:7;
+        CHECK(!gOps.lastSubmitted && gPower.phase()==A830PowerActive && gPower.stats().touchWakes==1);
+        CHECK(gOps.lastArgs.level==level && gDcvs.level()==level);
+        gEnv.now=begin+119*ms;
+        CHECK(gDcvs.serviceTick(gEnv.now)==begin+120*ms && gDcvs.level()==level);
+        step(0,false,ms);
+        CHECK(gDcvs.level()==1);
+        adreno830_dcvs_set_ceiling(0);
+    }
+}
+
 static void testSlumberEventWait()
 {
     uint32_t generation=0;
@@ -72,7 +117,7 @@ static void testSlumberEventWait()
     parked.waitIfUnchanged=[](void *,uint64_t,uint32_t) {};
     A830PowerConfig power;
     power.slumber=A830SlumberCxKeep;
-    power.touchPrewake=false;
+    power.touchPrewake=true;   // parked even with native contact wake enabled
     constexpr uint64_t minute=60000000000ull;
     unsigned wakes[2]={};
     for(unsigned trial=0;trial<2;++trial) {
@@ -1750,6 +1795,7 @@ int main(int argc,char **argv)
     adreno830_profile_value=A830ProfileDesign;
     testResumeCaps();
 #ifdef ADRENO830_MACOS
+    testContactWake();
     testSlumberEventWait();
     testIdleCost();
     testActiveIdleMin();

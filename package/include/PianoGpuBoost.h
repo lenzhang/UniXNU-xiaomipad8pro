@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The GPU boost request, sender side (input kexts): PianoA830's "piano-gpu-boost" platform function (GPU-DAILY.md, boost342).
 //   callPlatformFunction("piano-gpu-boost", false, (void *)(uintptr_t)mhzOrLevel, (void *)(uintptr_t)holdMs, nullptr, nullptr)
-//   param1: 0 = PianoA830's input boost (its touch-boost level, 525 MHz, under every ceiling), 1..16 = a GMU level, else MHz;
-//   param2: the hold in ms (0 = PianoA830's touch hold, 300 ms; at most 5000). Requests combine: the highest floor until the latest end.
+//   param1: 0 = PianoA830's input boost (its touch-boost level, 607 MHz, under every ceiling), 1..16 = a GMU level, else MHz;
+//   param2: the hold in ms (0 = PianoA830's touch hold, 120 ms; at most 5000). Explicit floors combine until the latest end.
 //   kIOReturnUnsupported: PianoA830 runs without piano-gpu-boost=1 (the sender stops asking for the boot); kIOReturnOffline: switched
 //   off at run time (machdep.piano_gpu_boost=0): the sender keeps asking (50 ms apart), so a switch back on works at once.
 // InputBoostSender::note() after each HID report handed to macOS: at most one request per 50 ms, PianoA830 looked up at most every 2 s
@@ -11,6 +11,9 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+
+// First accepted finger, before HID delivery. Uses the zero-argument input boost with its own hold.
+extern "C" void piano_gpu_contact_begin(void);
 
 namespace pianogpuboost {
 struct InputBoostSender {
@@ -35,7 +38,9 @@ struct InputBoostSender {
       match->release();
       if (!gpu) return;
     }
-    if (gpu->callPlatformFunction(function, false, nullptr, nullptr, nullptr, nullptr) == kIOReturnUnsupported) off = true;
+    // Legacy per-report hints (keys, pen, USB) retain their floor and hold without requesting a contact wake.
+    if (gpu->callPlatformFunction(function, false, reinterpret_cast<void *>(uintptr_t(525)),
+                                  reinterpret_cast<void *>(uintptr_t(300)), nullptr, nullptr) == kIOReturnUnsupported) off = true;
   }
 };
 }  // namespace pianogpuboost

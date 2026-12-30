@@ -262,8 +262,17 @@ void A830Dcvs::noteSubmit()
     if(__atomic_load_n(&idle_,__ATOMIC_SEQ_CST))env_.wake(env_.context);
 }
 
+bool A830Dcvs::inputAllowed() const
+{
+#ifdef ADRENO830_MACOS
+    if(power_->suspended() || power_->systemSleeping() || darkPark() || (ops_.inputAllowed && !ops_.inputAllowed()))return false;
+#endif
+    return !power_->screenOff();
+}
+
 void A830Dcvs::noteInput()
 {
+    if(!inputAllowed())return;
     __atomic_fetch_add(&inputEvents_,1u,__ATOMIC_RELEASE);
     env_.wake(env_.context);
 }
@@ -327,6 +336,16 @@ uint32_t A830Dcvs::boostCap(uint64_t now) const
 void A830Dcvs::requestBoost(uint32_t khz,uint32_t holdMs,uint32_t capKhz)
 {
     const bool isInput=(khz==0 && capKhz==0);
+#ifdef ADRENO830_MACOS
+    /* The ordinary contact has its own deadline (sampleTouch). Merging it into the launch floor would
+     * extend it to the longer hold and publish it even if the panel went dark before this thread ran. */
+    if(isInput && !holdMs) {
+        if(!inputAllowed())return;
+        __atomic_fetch_add(&stats_.boostRequests,1u,__ATOMIC_RELAXED);
+        noteInput();
+        return;
+    }
+#endif
     if(!khz)khz=config_.touchBoostKhz;
     if(!holdMs)holdMs=config_.touchHoldMs;
     if(holdMs>5000)holdMs=5000;
@@ -558,9 +577,9 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
     /* 8. Slumber has no periodic status work. Keep actual vote deadlines and sources that still require polling. */
     const bool slumbered=power_->phase()==A830PowerSlumber;
     const bool quiet=!power_->inFlight() && !power_->holders();
-    const bool touchPoll=power_->config().touchPrewake && !power_->screenOff();
+    /* Native input signals env_.wake, so pre-wake needs no timer even on a lit panel. */
     const uint32_t underruns=__atomic_load_n(&underrunTotal_,__ATOMIC_ACQUIRE);
-    if(env_.wakeGeneration && env_.waitIfUnchanged && slumbered && quiet && !touchPoll &&
+    if(env_.wakeGeneration && env_.waitIfUnchanged && slumbered && quiet &&
        !underrunAt_ && !floorRaised_ && underruns==seenUnderruns_) {
         if(darkPark() && !idleNext)__atomic_fetch_add(&darkParks_,1u,__ATOMIC_RELAXED);
         if(!idleNext)return NoDeadline;
@@ -581,12 +600,21 @@ void A830Dcvs::sampleTouch(uint64_t now)
     if(!touchPrimed_) {touchSeen_=touches;touchPrimed_=true;}
     else if(touches!=touchSeen_) {touchSeen_=touches;changed=true;}
     if(inputs!=inputSeen_) {inputSeen_=inputs;changed=true;}
+    if(!changed && !touchUntil_)return;
+    /* Recheck after dequeue: the panel may have gone dark before darkTurn runs later this tick. */
+    if(!inputAllowed()) {touchUntil_=0;return;}
     if(!changed)return;
-    /* The screen rule: touches on the dark display neither boost nor pre-wake (A830PowerState::noteTouch ignores them too). */
-    if(power_->config().screenSlumber!=A830SlumberOff && power_->screenOff())return;
     ++stats_.touches;
     if(now>=touchUntil_)++stats_.touchBoosts;
-    touchUntil_=now+ms(config_.touchHoldMs);   /* held until 300 ms after the last touch */
+    touchUntil_=now+ms(config_.touchHoldMs);
+#ifdef ADRENO830_MACOS
+    if(power_->phase()==A830PowerSlumber && power_->config().touchPrewake) {
+        /* Cap both the saved GMU target and the touch target before the first wake vote. */
+        updateWakeTargets();
+        const uint8_t level=wanted(now);
+        power_->setTarget(level,busOf(level));
+    }
+#endif
     power_->noteTouch();
 }
 

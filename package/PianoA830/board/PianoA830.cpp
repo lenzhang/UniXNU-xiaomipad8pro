@@ -1585,6 +1585,7 @@ IOReturn gpuBoost(uintptr_t arg, uintptr_t hold, uintptr_t cap)
   const uint32_t mhzOrLevel = uint32_t(arg), holdMs = uint32_t(hold), capMhz = uint32_t(cap);
   // gpu/fullopp1: param4 a cap for the hold (PianoThermal's launch: Android's 967 MHz); 0 none
   if (capMhz ? adreno830_dcvs_boost_capped(mhzOrLevel, holdMs, capMhz) : adreno830_dcvs_boost(mhzOrLevel, holdMs)) return kIOReturnNotReady;
+  if (!arg && !hold && !cap) return kIOReturnSuccess;  // No logging on the HID path.
   const uint32_t n = adreno830_dcvs_boost_requests();
   if (n <= 3 || n % 1000 == 0)
     gpuLine("boost #%u: %u%s for %u ms (piano-gpu-boost; every ceiling still wins)", n, mhzOrLevel, mhzOrLevel == 0 ? " (input)" :
@@ -2768,6 +2769,19 @@ namespace {
 pianopower::DarkIdle gDarkIdle;
 void darkIdleChanged(void *) { adreno830_dark_kick(); }
 }  // namespace
+extern "C" bool adreno830_board_input_allowed()
+{
+  const pianodark::Block *b = gDarkIdle.block();
+  return __atomic_load_n(&gBoostEnabled, __ATOMIC_ACQUIRE) && b && !pianodark::load(b->dark);
+}
+
+// Both HID kexts already link PianoA830. No service discovery, allocation, or power mutex before handleReport.
+// Zero selects the DCVS input event. Only the service thread can turn it into a GX wake.
+extern "C" void piano_gpu_contact_begin()
+{
+  if (adreno830_board_input_allowed()) (void)gpuBoost(0, 0, 0);
+}
+
 extern "C" uint8_t adreno830_board_dark_op(uint32_t *scanoutHz)
 {
   pianodark::Block *b = gDarkIdle.block();
