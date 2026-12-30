@@ -21,6 +21,7 @@
 #include "TouchInject.h"
 #include "InjectMove.h"
 #include "TouchNative.h"
+#include "TouchTrackpad.h"
 #include "TouchPace.h"
 #include "TouchPower.h"
 #include "TouchWake.h"
@@ -210,9 +211,15 @@ struct PianoTouch : IOService {
   volatile bool fInjectPending = false;
   uint32_t fInjectPlayed = 0, fInjectRefused = 0;
   char fInjectStatus[160] = "none";
-  bool screen = true;
-  bool *fScreen = &screen;
+  bool screen = true, mt = true;
+  bool *fScreen = &screen, *fMt = &mt;
   NativeRouter fNative;
+  VirtualTrackpad fTrackpad;
+  VirtualTrackpadDelivery fMtDelivery;
+  FourFingerDoubleTap fFourTap;
+  volatile uint8_t fTouchMode = kTouchModeDirect;
+  volatile uint32_t fTouchModeSwitches = 0, fMtSent = 0;
+  bool fSwitchWaitClear = false;
   uint32_t fNativeSent = 0;
   bool fScreenInputBusy = false, fScreenReplacing = false, fFramesStopped = false;
   uint64_t fLastInteraction = 0;
@@ -273,6 +280,14 @@ struct PianoTouch : IOService {
       for (unsigned s = 0; s < kScreenSlots; ++s) tips += (o.report[i][1 + s * kScreenSlotBytes] & kSlotTip) != 0;
     }
   }
+  void deliverTrackpad(const TrackpadOut &o, uint64_t)
+  {
+    fMtSent += o.frameCount;
+  }
+  uint32_t touchMode() const { return __atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE); }
+  bool switchTouchModeLocked(uint32_t nextMode, const char *why);
+  void publishTouchMode(uint32_t mode);
+  int setTouchMode(uint32_t mode, const char *why);
 
   bool startScanning();
   IOReturn setProperties(OSObject *properties) override;
@@ -806,6 +821,43 @@ static void testInject()
   CHECK(r.t.fNative.downs == downs);
 }
 
+static void testVirtualTrackpadSwitch()
+{
+  Rig r;
+  CHECK(r.t.touchMode() == kTouchModeDirect);
+  CHECK(r.t.setTouchMode(2, "bad") == EINVAL);
+
+  // 4-finger double-tap on bare glass switches Direct Touch (0) -> Virtual Trackpad (1).
+  const std::vector<Peak> four = {{18, 12}, {18, 22}, {18, 34}, {18, 46}};
+  for (int i = 0; i < 6; ++i) r.fingers(four);
+  for (int i = 0; i < 6; ++i) r.fingers({});
+  for (int i = 0; i < 6; ++i) r.fingers(four);
+  for (int i = 0; i < 6; ++i) r.fingers({});
+  CHECK(r.t.touchMode() == kTouchModeTrackpad && r.t.fTouchModeSwitches == 1);
+  CHECK(r.t.properties[kTouchModeProperty] == kTouchModeTrackpad);
+  CHECK(nativeIdle(r.t.fNative) && nativeBalanced(r.t.fNative) && r.t.fTrackpad.idle());
+
+  // 1-finger stroke in Virtual Trackpad mode delivers to fMt without opening direct touch contacts.
+  const uint32_t directDowns = r.t.fNative.downs, mtBefore = r.t.fMtSent;
+  for (int i = 0; i < 6; ++i) r.fingers({{20, 30}});
+  CHECK(r.t.fNative.downs == directDowns && !r.t.fTrackpad.idle() && r.t.fMtSent > mtBefore);
+
+  // Hot-switch back to Direct Touch via sysctl WHILE finger is held on glass:
+  // must atomically finish trackpad contact (3-frame Lift/Gone/Empty) and wait for clear glass before opening direct touch.
+  const uint32_t mtMid = r.t.fMtSent;
+  CHECK(r.t.setTouchMode(kTouchModeDirect, "sysctl") == 0);
+  CHECK(r.t.touchMode() == kTouchModeDirect && r.t.fTrackpad.idle() && r.t.fMtSent == mtMid + 3);
+  CHECK(r.t.fSwitchWaitClear);
+  r.fingers({{20, 31}});   // leftover finger still on glass -> suppressed
+  CHECK(r.t.fNative.downs == directDowns && nativeIdle(r.t.fNative));
+  for (int i = 0; i < 6; ++i) r.fingers({});   // glass clears
+  CHECK(!r.t.fSwitchWaitClear);
+  for (int i = 0; i < 6; ++i) r.fingers({{20, 30}});   // next touch works in Direct Touch mode!
+  CHECK(r.t.fNative.downs == directDowns + 1 && nativeOpen(r.t.fNative) == 1);
+  for (int i = 0; i < 6; ++i) r.fingers({});
+  CHECK(nativeIdle(r.t.fNative) && nativeBalanced(r.t.fNative));
+}
+
 int main()
 {
   testConnection();
@@ -820,6 +872,7 @@ int main()
   testRotate();
   testPalm();
   testInject();
+  testVirtualTrackpadSwitch();
   printf("pen_delivery_host: %u checks, %u failures\n", checks, failures);
   return failures != 0;
 }

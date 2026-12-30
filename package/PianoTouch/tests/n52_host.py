@@ -25,7 +25,8 @@ def extract(pkg, out):
     current = '#include "TouchWorker.inc"' in driver
     names = ['step', 'busXfer', 'identify', 'firmware', 'startScanning', 'frame', 'contacts',
              'touches', 'lost', 'cancelTouches', 'penStep', 'penFrame', 'penHere', 'penPass', 'penGone', 'penRestart',
-             'flushReleases', 'waitParked', 'deliverNative', 'nativeSwitch',
+             'flushReleases', 'waitParked', 'deliverNative', 'deliverTrackpad', 'publishTrackpad',
+             'switchTouchModeLocked', 'publishTouchMode', 'setTouchMode', 'nativeSwitch',
              'nativeCheck', 'touchAccepting', 'inputQuiescing', 'wakeWorker', 'park', 'burst',
              'stats', 'watchEventServices', 'eventServicePublished', 'publishNative', 'freeFrameBuffers']
     methods = [section(driver, 'TrackConfig trackConfig()', 'void note('),

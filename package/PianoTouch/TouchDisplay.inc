@@ -11,10 +11,13 @@ bool PianoTouch::watchDisplay()
     fScreenLock = IOLockAlloc();
     fUuidLock = IOLockAlloc();
     fReport = IOBufferMemoryDescriptor::withCapacity(kScreenReportBytes, kIODirectionNone);
-    if (!fScreenLock || !fUuidLock || !fReport) return false;
+    fMtReport = IOBufferMemoryDescriptor::withCapacity(kMtMaxReport, kIODirectionNone);
+    if (!fScreenLock || !fUuidLock || !fReport || !fMtReport) return false;
     fReport->setLength(kScreenReportBytes);
+    fMtReport->setLength(kMtMaxReport);
     watchEventServices();
     if (!fPublished) return false;
+    if (!publishTrackpad()) return false;
     if (gArgs.nativeUuid[0]) {
       strlcpy(fNativeUuid, gArgs.nativeUuid, sizeof fNativeUuid);
       fNativeUuidSource = "piano-touch-native-uuid";

@@ -10,6 +10,7 @@ void PianoTouch::releaseTouch()
   if (__atomic_load_n(&gTouch, __ATOMIC_ACQUIRE) == this) {
     __atomic_store_n(&gTouch, nullptr, __ATOMIC_RELEASE);
     if (gArgs.inject) sysctl_unregister_oid(&gOidTouchInject);
+    sysctl_unregister_oid(&gOidTouchMode);
     sysctl_unregister_oid(&gOidTouchNative);
   }
   fMutedDark.stop();
@@ -21,7 +22,12 @@ void PianoTouch::releaseTouch()
     fScreen->terminate(kIOServiceSynchronous);
     OSSafeReleaseNULL(fScreen);
   }
+  if (fMt) {
+    fMt->terminate(kIOServiceSynchronous);
+    OSSafeReleaseNULL(fMt);
+  }
   OSSafeReleaseNULL(fReport);
+  OSSafeReleaseNULL(fMtReport);
   if (fScreenLock) IOLockFree(fScreenLock);
   if (fUuidLock) IOLockFree(fUuidLock);
   if (fInjectLock) IOLockFree(fInjectLock);

@@ -103,6 +103,7 @@ extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still
 #include "InjectMove.h"
 #include "TouchScreenHid.h"
 #include "TouchNative.h"
+#include "TouchTrackpad.h"
 #include "Se2Bus.h"
 #include "PianoTouchCalibration.h"   // generated (tooling/k27/gen-touch-calibration.py) into the ignored out/ tree
 #include "SmmuStream.h"
@@ -184,7 +185,7 @@ void readArgs()
   gArgs.pollMs = clampArg(bootArg("piano-touch-poll", 1), 1, 50);
   gArgs.trace = bootArg("piano-touch-trace", 0);
 
-  gArgs.rotate = bootArg("piano-touch-rotate", 0);
+  gArgs.rotate = bootArg("piano-touch-rotate", 1);
   // The contacts (TouchTrack.h); 0 turns off what has an "off".
   const uint32_t palm = bootArg("piano-touch-palm", 48);
   gArgs.palmNodes = palm ? clampArg(palm, 8, 2400) : 0;
@@ -394,6 +395,61 @@ IOReturn PianoTouchScreen::newReportDescriptor(IOMemoryDescriptor **descriptor) 
   return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
+// ------------------------------------------------------------------------------------------- the virtual multitouch trackpad
+// MtHid.h's Apple Multitouch Trackpad family 0x81 (0x05AC / 0x0281, LocationID 'PTM' = 0x50544d00), published at boot so
+// System Settings -> Trackpad unlocks all 11 multi-finger gestures even with no cover attached, and driven whenever
+// machdep.piano_touch_mode == 1 (or toggled live via a 4-finger double-tap on the bare glass).
+class PianoTouchMT : public IOHIDDevice {
+  OSDeclareDefaultStructors(PianoTouchMT)
+
+public:
+  MtSurface fSurface = kMtTouchSurface;
+  volatile uint8_t fAsked = 0;
+  pianohid::SystemUserActivity fActivity;
+  pianohid::ContactActivity<kMtMaxFingers> fContacts;
+  IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
+  IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
+  IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
+  OSString *newTransportString() const override { return OSString::withCString("I2C"); }
+  OSString *newManufacturerString() const override { return OSString::withCString("Apple Inc."); }
+  OSString *newProductString() const override { return OSString::withCString("Piano Touch Multitouch"); }
+  OSString *newSerialNumberString() const override { return OSString::withCString("PianoTouchMT"); }
+  OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(kMtVendorId, 32); }
+  OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(kMtProductId, 32); }
+  OSNumber *newVersionNumber() const override { return OSNumber::withNumber(kMtVersion, 32); }
+  OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(kMtTouchLocationId, 32); }
+  OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(0x01, 32); }
+  OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(0x02, 32); }
+};
+
+OSDefineMetaClassAndStructors(PianoTouchMT, IOHIDDevice)
+
+IOReturn PianoTouchMT::newReportDescriptor(IOMemoryDescriptor **descriptor) const
+{
+  *descriptor = IOBufferMemoryDescriptor::withBytes(kMtDescriptor.bytes, kMtDescriptor.length, kIODirectionNone);
+  return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+IOReturn PianoTouchMT::getReport(IOMemoryDescriptor *report, IOHIDReportType, IOOptionBits options)
+{
+  const uint8_t id = uint8_t(options & 0xff);
+  uint8_t b[96];
+  const unsigned n = mtFeature(id, fAsked, fSurface, b, sizeof b);
+  const unsigned room = report ? unsigned(report->getLength()) : 0;
+  if (report && n) report->writeBytes(0, b, n < room ? n : room);
+  return kIOReturnSuccess;
+}
+
+IOReturn PianoTouchMT::setReport(IOMemoryDescriptor *report, IOHIDReportType, IOOptionBits options)
+{
+  const uint8_t id = uint8_t(options & 0xff);
+  uint8_t b[8] = {};
+  const unsigned len = report ? unsigned(report->getLength()) : 0;
+  if (report) report->readBytes(0, b, len < sizeof b ? len : sizeof b);
+  if (id == 0x01 && len >= 2) fAsked = b[1];
+  return kIOReturnSuccess;
+}
+
 // ------------------------------------------------------------------------------------------------------------------------ the pen
 // PianoPenService and its post() are ErhaiPenService of yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
 // drivers/board/erhai/touch/Nt36536.cpp (BSD-2-Clause-Patent, UPSTREAM).
@@ -554,6 +610,16 @@ class PianoTouch : public IOService {
   IOService *fEventService = nullptr;
   IOBufferMemoryDescriptor *fReport = nullptr;
   bool fUuidOverride = false;
+  // Bare-screen Virtual Trackpad mode (TouchTrackpad.h): default 0 = Direct Touch, 1 = Virtual Trackpad.
+  PianoTouchMT *fMt = nullptr;
+  IOBufferMemoryDescriptor *fMtReport = nullptr;
+  VirtualTrackpad fTrackpad;
+  VirtualTrackpadDelivery fMtDelivery;
+  TrackpadClock fMtClock;
+  FourFingerDoubleTap fFourTap;
+  volatile uint8_t fTouchMode = kTouchModeDirect;
+  volatile uint32_t fTouchModeSwitches = 0, fMtSent = 0, fMtErrors = 0;
+  bool fSwitchWaitClear = false;
   touch_spi fGpio = {};
   BusKind fBus = BusKind::none;
   geni_spi fSpi = {};
@@ -672,6 +738,11 @@ class PianoTouch : public IOService {
   void playInject(const MatrixConfig &mc);
   bool publishNative(bool first);
   int republishNative(const char *uuid);
+  bool publishTrackpad();
+  bool sendTrackpad(const TrackpadFrame &frame, uint64_t nowMs, NativeOrigin origin);
+  void deliverTrackpad(const TrackpadOut &o, uint64_t nowMs);
+  bool switchTouchModeLocked(uint32_t nextMode, const char *why);
+  void publishTouchMode(uint32_t mode);
 
   void deliverNative(const NativeOut &o);
   bool sendNative(const uint8_t *bytes, const NativeSource &source);
@@ -704,6 +775,8 @@ class PianoTouch : public IOService {
 
 public:
   bool penReady() const { return fPenService != nullptr; }
+  uint32_t touchMode() const { return __atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE); }
+  int setTouchMode(uint32_t mode, const char *why);
   void penLink(bool connected);
   void penReport(const uint8_t *data, size_t bytes);
   int injectWrite(const char *text, unsigned len);
@@ -806,6 +879,7 @@ bool PianoTouch::start(IOService *provider)
        gArgs.loopback, gArgs.mode, gArgs.baseline, gArgs.threshold, kFlipNames[gArgs.flip], gArgs.pollMs,
        (unsigned long long)piano_touch_firmware_boe_size, (unsigned long long)piano_touch_firmware_csot_size);
   setProperty("piano-touch", gArgs.level, 32);
+  setProperty(kTouchModeProperty, uint64_t(kTouchModeDirect), 32);
   char fast[48] = "", palm[96] = "off (piano-touch-palm=0)";
   if (gArgs.fastPeak) snprintf(fast, sizeof fast, ", at once from a peak of %u", gArgs.fastPeak);
   if (gArgs.palmNodes) snprintf(palm, sizeof palm, "a blob of %u nodes or 3 peaks, and where one was for 500 ms", gArgs.palmNodes);
@@ -1526,12 +1600,16 @@ void PianoTouch::contacts(uint64_t now)
 // delivery and the tracked slots on the same device (the "uuid=" republication swaps it).
 void PianoTouch::touches(uint64_t now)
 {
-  if (trackerActive(fTracker, true)) __atomic_store_n(&fLastContactMs, now, __ATOMIC_RELEASE);
+  const bool activeFingers = trackerActive(fTracker, true) != 0;
+  if (activeFingers) __atomic_store_n(&fLastContactMs, now, __ATOMIC_RELEASE);
   if (!fScreenLock) return;   // piano-touch=1: the contacts are logged, nothing goes to macOS
+  uint32_t publishMode = 0;
+  bool notifyMode = false;
   IOLockLock(fScreenLock);
   fScreenInputBusy = trackerLive(fTracker) != 0;
   if (!fScreenInputBusy) nativeSwitch();   // an axes switch (machdep.piano_touch_native) when no contact is active
-  if (gArgs.rotate && nativeIdle(fNative) && trackerActive(fTracker, true)) {
+  if (!activeFingers && trackerActive(fTracker, false) == 0) fSwitchWaitClear = false;
+  if (gArgs.rotate && nativeIdle(fNative) && fTrackpad.idle() && activeFingers) {
     const uint32_t was = fRotation.shown;
     if (pat_latch(&fRotation, 1) != was) {
       note("rotation: %u degrees from this touch on (was %u; from %s, change %u)", fRotation.shown, was,
@@ -1540,15 +1618,28 @@ void PianoTouch::touches(uint64_t now)
       setProperty(PAT_PROPERTY, uint64_t(fRotation.shown), 32);
     }
   }
-  if (fScreen) {
+  const bool accepting = touchAccepting() && !fSwitchWaitClear;
+  if (__atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE) == kTouchModeTrackpad) {
+    if (fMt) {
+      TrackpadOut to;
+      fTrackpad.frame(fTracker, fRotation.shown, now, accepting, to);
+      deliverTrackpad(to, now);
+    }
+  } else if (fScreen) {
     NativeOut no;
-    nativeFrame(fNative, fTracker, fRotation.shown, touchAccepting(), no);   // not accepting: cancels what is live, opens nothing
+    nativeFrame(fNative, fTracker, fRotation.shown, accepting, no);   // not accepting: cancels what is live, opens nothing
     deliverNative(no);
     nativeCheck("frame");
   } else if (fScreenInputBusy && fScreenReplacing) {
     fNative.blocked = true;   // the fingers on the glass while the screen is replaced: none of them once it is back
   }
+  if (touchAccepting() && fFourTap.step(fTracker, now)) {
+    const uint32_t nextMode = __atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE) == kTouchModeDirect ? kTouchModeTrackpad : kTouchModeDirect;
+    notifyMode = switchTouchModeLocked(nextMode, "4-finger double-tap");
+    publishMode = nextMode;
+  }
   IOLockUnlock(fScreenLock);
+  if (notifyMode) publishTouchMode(publishMode);
 }
 
 // ------------------------------------------------------------------------------------------- the native touch screen's reports
@@ -1586,6 +1677,121 @@ bool PianoTouch::publishNative(bool first)
   note("native: displayUUID from %s", fNativeUuidSource);
   IOLockUnlock(fScreenLock);
   return true;
+}
+
+bool PianoTouch::publishTrackpad()
+{
+  PianoTouchMT *m = OSTypeAlloc(PianoTouchMT);
+  if (!m || !m->init(nullptr)) {
+    OSSafeReleaseNULL(m);
+    note("trackpad: FAILED: PianoTouchMT init");
+    return false;
+  }
+  m->setProperty(kIOHIDBuiltInKey, true);
+  if (!m->attach(this)) {
+    OSSafeReleaseNULL(m);
+    note("trackpad: FAILED: PianoTouchMT attach");
+    return false;
+  }
+  if (!m->start(this)) {
+    m->detach(this);
+    OSSafeReleaseNULL(m);
+    note("trackpad: FAILED: PianoTouchMT start");
+    return false;
+  }
+  m->registerService();
+  IOLockLock(fScreenLock);
+  fMt = m;
+  fTrackpad.reset();
+  fMtDelivery.reset();
+  fMtClock.reset();
+  IOLockUnlock(fScreenLock);
+  note("trackpad: virtual multitouch trackpad published: vendor %#x product %#x location %#x, %u-byte descriptor, surface %u x %u (0.01 mm); mode=%u (direct touch default, 4-finger double-tap or %s toggles)",
+       kMtVendorId, kMtProductId, kMtTouchLocationId, kMtDescriptor.length, kMtTouchSurface.width, kMtTouchSurface.height,
+       touchMode(), kTouchModeSysctl);
+  return true;
+}
+
+bool PianoTouch::sendTrackpad(const TrackpadFrame &fr, uint64_t nowMs, NativeOrigin origin)
+{
+  if (!fMt || !fMtReport) return false;
+  gPerfInput.notify(pianoperf::kTouch);
+  piano_dpu_display_input();
+  uint8_t bytes[kMtMaxReport] = {};
+  const uint32_t ts = fMtClock.next(nowMs, fr.dtMs);
+  const unsigned len = mtFrame(fr.f, fr.n, fr.button, ts, bytes);
+  fMtReport->setLength(len);
+  memcpy(fMtReport->getBytesNoCopy(), bytes, len);
+  const IOReturn rc = fMt->handleReport(fMtReport);
+  if (rc == kIOReturnSuccess) {
+    __atomic_add_fetch(&fMtSent, 1, __ATOMIC_RELAXED);
+    gGpuBoost.note();
+    if (origin == NativeOrigin::finger) {
+      pianohid::ActivityContact down[kMtMaxFingers];
+      unsigned n = 0;
+      for (unsigned i = 0; i < fr.n && n < kMtMaxFingers; ++i) {
+        if (fr.f[i].state == kMtStateStart || fr.f[i].state == kMtStateTouching)
+          down[n++] = {fr.f[i].id, fr.f[i].x, fr.f[i].y};
+      }
+      const int32_t moveX = int32_t((int64_t(kActivityMovePx) * 2 * kMtMaxX) / kPanelW);
+      const int32_t moveY = int32_t((int64_t(kActivityMovePx) * 2 * kMtMaxY) / kPanelW);
+      fMt->fContacts.user(down, n, moveX, moveY, [this] { return fMt->fActivity.tickle(fMt); });
+    } else {
+      fMt->fContacts.driver();
+    }
+  } else if (__atomic_add_fetch(&fMtErrors, 1, __ATOMIC_RELAXED) <= 5) {
+    note("trackpad: handleReport %#x", rc);
+  }
+  return rc == kIOReturnSuccess;
+}
+
+void PianoTouch::deliverTrackpad(const TrackpadOut &o, uint64_t nowMs)
+{
+  if (!o.frameCount) return;
+  fMtClock.beginFrame(nowMs);
+  fMtDelivery.submit(o, nowMs, [&](const TrackpadFrame &fr, uint64_t at, NativeOrigin origin) {
+    return sendTrackpad(fr, at, origin);
+  });
+}
+
+bool PianoTouch::switchTouchModeLocked(uint32_t nextMode, const char *why)
+{
+  if (nextMode > kTouchModeTrackpad) return false;
+  const uint32_t prev = __atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE);
+  if (nextMode == prev) return false;
+  const uint64_t now = nowMs();
+  NativeOut no;
+  nativeCancel(fNative, no);
+  if (fScreen) deliverNative(no);
+  nativeCheck("mode switch");
+  TrackpadOut to;
+  fTrackpad.cancel(to);
+  if (fMt) deliverTrackpad(to, now);
+  fFourTap.reset();
+  fSwitchWaitClear = (trackerActive(fTracker, false) != 0);
+  __atomic_store_n(&fTouchMode, uint8_t(nextMode), __ATOMIC_RELEASE);
+  const uint32_t count = __atomic_add_fetch(&fTouchModeSwitches, 1, __ATOMIC_RELAXED);
+  note("mode: %s -> %s (%s, switch #%u%s)", prev == kTouchModeTrackpad ? "virtual-trackpad" : "direct-touch",
+       nextMode == kTouchModeTrackpad ? "virtual-trackpad" : "direct-touch", why, count,
+       fSwitchWaitClear ? ", waiting for clear glass" : "");
+  return true;
+}
+
+void PianoTouch::publishTouchMode(uint32_t mode)
+{
+  setProperty(kTouchModeProperty, uint64_t(mode), 32);
+  messageClients(kIOMessageServicePropertyChange, const_cast<char *>(kTouchModeProperty));
+}
+
+int PianoTouch::setTouchMode(uint32_t mode, const char *why)
+{
+  if (mode > kTouchModeTrackpad) return EINVAL;
+  if (!fScreenLock) return ENOENT;
+  IOLockLock(fScreenLock);
+  const bool changed = switchTouchModeLocked(mode, why ? why : "sysctl");
+  IOLockUnlock(fScreenLock);
+  if (changed) publishTouchMode(mode);
+  return 0;
 }
 
 // Root's "uuid=U": the touch screen published again with the display UUID (WindowServer and BackBoard read a service's displayUUID
@@ -1654,16 +1860,18 @@ bool PianoTouch::sendNative(const uint8_t *bytes, const NativeSource &source)
 
 void PianoTouch::flushReleases()
 {
-  if (!fNativeDelivery.retry) return;
+  if (!fNativeDelivery.retry && !fMtDelivery.retry) return;
+  const uint64_t now = nowMs();
   IOLockLock(fScreenLock);
   if (fScreen) fNativeDelivery.flush([&](const uint8_t *bytes, const NativeSource &source) { return sendNative(bytes, source); });
+  if (fMt) fMtDelivery.flush(now, [&](const TrackpadFrame &fr, uint64_t at, NativeOrigin origin) { return sendTrackpad(fr, at, origin); });
   IOLockUnlock(fScreenLock);
 }
 
 void PianoTouch::waitParked(uint32_t seen)
 {
   flushReleases();
-  if (fNativeDelivery.retry) fWake.wait(seen, 1000);
+  if (fNativeDelivery.retry || fMtDelivery.retry) fWake.wait(seen, 1000);
   else fWake.wait(seen);
 }
 
@@ -1752,6 +1960,9 @@ void PianoTouch::nativeStatus(char *out, size_t size)
          __atomic_load_n(&fReDozeErrors, __ATOMIC_RELAXED));
   append(out, size, used, " penframes=%u penrel=%u penbad=%u pengap=%u penlost=%u", fPen.frames, fPen.releases, fStylus.bad,
          fPen.range.longestGapMs, fPen.range.lost);
+  append(out, size, used, " touch_mode=%u mode_switches=%u mt_published=%u mt_reports=%u mt_errors=%u",
+         touchMode(), __atomic_load_n(&fTouchModeSwitches, __ATOMIC_RELAXED), fMt ? 1u : 0u,
+         __atomic_load_n(&fMtSent, __ATOMIC_RELAXED), __atomic_load_n(&fMtErrors, __ATOMIC_RELAXED));
 }
 
 // Frames lost (a read error, the watchdog, a stalled contact), the display off (a closed cover too), a system sleep: every contact ends,
@@ -1769,10 +1980,15 @@ void PianoTouch::cancelTouches(uint64_t now)
   if (fScreenLock) {
     IOLockLock(fScreenLock);
     fScreenInputBusy = false;
+    fSwitchWaitClear = false;
+    fFourTap.reset();
     NativeOut no;
     nativeCancel(fNative, no);
     if (fScreen) deliverNative(no);
     nativeCheck("cancel");
+    TrackpadOut to;
+    fTrackpad.cancel(to);
+    if (fMt) deliverTrackpad(to, now);
     IOLockUnlock(fScreenLock);
   }
 }
@@ -1912,16 +2128,23 @@ void PianoTouch::nativeCheck(const char *where)
 // touch is no longer accepted, lost() cancels instead.
 void PianoTouch::endInjected(uint64_t now)
 {
-  if (!trackerLive(fTracker) && nativeIdle(fNative)) return;
+  if (!trackerLive(fTracker) && nativeIdle(fNative) && fTrackpad.idle()) return;
   if (!fScreenLock || !touchAccepting()) {
     lost(now);
     return;
   }
   IOLockLock(fScreenLock);
-  NativeOut no;
-  nativeSourceEnd(fNative, fTracker, fRotation.shown, no);
-  if (fScreen) deliverNative(no);
-  nativeCheck("script end");
+  if (__atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE) == kTouchModeTrackpad) {
+    trackerLift(fTracker);
+    TrackpadOut to;
+    fTrackpad.frame(fTracker, fRotation.shown, now, true, to);
+    if (fMt) deliverTrackpad(to, now);
+  } else {
+    NativeOut no;
+    nativeSourceEnd(fNative, fTracker, fRotation.shown, no);
+    if (fScreen) deliverNative(no);
+    nativeCheck("script end");
+  }
   fScreenInputBusy = false;
   IOLockUnlock(fScreenLock);
   contacts(now);
@@ -2145,7 +2368,7 @@ void PianoTouch::playInject(const MatrixConfig &mc)
   const InjectScript &sc = *fInjectPlay;
   const char *why = fMachine.phase != WakePhase::Active || !touchAccepting() || fRearm.waiting ? "touch is muted, cover is closed, or waiting for clear glass"
                     : trackerLive(fTracker) ? "a finger is on the panel"
-                    : !nativeIdle(fNative) ? "a touch is going on" : nullptr;
+                    : (!nativeIdle(fNative) || !fTrackpad.idle()) ? "a touch is going on" : nullptr;
   if (why) {
     ++fInjectRefused;
     snprintf(fInjectStatus, sizeof fInjectStatus, "refused %u: %s", fInjectRefused, why);
@@ -2195,7 +2418,7 @@ void PianoTouch::playInject(const MatrixConfig &mc)
     if (due > cur) IOSleep(uint32_t(due - cur));
   }
   // every contact up: empty frames until the tracker and the touch screen have let go (at most 10)
-  for (unsigned k = 0; k < 10 && (trackerLive(fTracker) || !nativeIdle(fNative)); ++k) {
+  for (unsigned k = 0; k < 10 && (trackerLive(fTracker) || !nativeIdle(fNative) || !fTrackpad.idle()); ++k) {
     IOSleep(gArgs.injectMs);
     const uint64_t now = nowMs();
     if (interrupt(now)) return;
@@ -2216,7 +2439,19 @@ void PianoTouch::playInject(const MatrixConfig &mc)
 
 namespace {
 PianoTouch *gTouch = nullptr;
-struct sysctl_oid gOidTouchInject, gOidTouchNative;
+struct sysctl_oid gOidTouchInject, gOidTouchNative, gOidTouchMode;
+
+// machdep.piano_touch_mode: 0 = Direct Touch (boot default), 1 = Virtual Trackpad (readable/writable by userland / PianoMonitor).
+int sysctlTouchMode(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  PianoTouch *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
+  if (!t) return ENOENT;
+  int v = int(t->touchMode());
+  const int err = sysctl_handle_int(oidp, &v, 0, req);
+  if (err || !req->newptr) return err;
+  if (v < 0 || uint32_t(v) > kTouchModeTrackpad) return EINVAL;
+  return t->setTouchMode(uint32_t(v), "sysctl");
+}
 
 // Reads the status (the touch screen's, the last script's at its end); a write (root: no CTLFLAG_ANYBODY) is a script.
 int sysctlTouchInject(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -2277,10 +2512,20 @@ void registerTouchSysctls(PianoTouch *t)
   __atomic_store_n(&gTouch, t, __ATOMIC_RELEASE);
   registerOid(gOidTouchNative, "piano_touch_native", int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchNative,
               "PianoTouch's native touch screen: its driver, slots and reports; root writes axes=panel|desktop, uuid=U");
+  bzero(&gOidTouchMode, sizeof gOidTouchMode);
+  gOidTouchMode.oid_parent = &sysctl__machdep_children;
+  gOidTouchMode.oid_number = OID_AUTO;
+  gOidTouchMode.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidTouchMode.oid_name = "piano_touch_mode";
+  gOidTouchMode.oid_handler = sysctlTouchMode;
+  gOidTouchMode.oid_fmt = "I";
+  gOidTouchMode.oid_descr = "PianoTouch input mode: 0 = Direct Touch (default), 1 = Virtual Multitouch Trackpad";
+  gOidTouchMode.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gOidTouchMode);
   if (gArgs.inject)
     registerOid(gOidTouchInject, "piano_touch_inject", int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchInject,
                 "TEST ONLY (piano-touch-inject=1): root writes a script of touch frames (TouchInject.h); reads the status");
-  note("sysctl: machdep.piano_touch_native (root: axes=panel|desktop, uuid=U)%s",
+  note("sysctl: machdep.piano_touch_mode (0=direct, 1=trackpad), machdep.piano_touch_native (root: axes=panel|desktop, uuid=U)%s",
        gArgs.inject ? " and machdep.piano_touch_inject (root writes a script)" : "");
 }
 }  // namespace

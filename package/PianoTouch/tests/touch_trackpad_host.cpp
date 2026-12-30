@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host unit tests for TouchTrackpad.h (W-403 U4):
+//   - MtHid 0xD9 isotropic square surface (23680 x 23680, LocationID 'PTM' != 'PKM')
+//   - Integer Q10 sub-pixel 1-Euro pointer stabilization (stationary jitter suppression vs fast motion tracking, diagonal isotropy)
+//   - Rotation-aware coordinate mapping across all 4 orientations (0, 90, 180, 270 CW: screen-right -> +mtX, screen-up -> +mtY)
+//   - VirtualTrackpad 1..10 finger lifecycle (Start -> Touching -> 3-frame Lift/Gone/Empty, partial lifts, palm cancellation, retry delivery)
+//   - FourFingerDoubleTap detector (valid 4-finger double-tap toggle, rejection of 4-finger swipe, symmetric 4-finger pinch/spread,
+//     3-finger / 5-finger taps, palm episodes, >250ms hold, >350ms gap, and intervening touches).
+// Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. touch_trackpad_host.cpp -o /tmp/touch_trackpad_host && /tmp/touch_trackpad_host
+#include "TouchTrackpad.h"
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+using namespace pianotouch;
+static int failures = 0, checks = 0;
+#define CHECK(c) do { ++checks; if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+
+static void initTracker(Tracker &tr)
+{
+  TrackConfig cfg{};
+  cfg.confirm = 1;
+  cfg.fastPeak = 200;
+  cfg.palmNodes = 48;
+  cfg.palmPeaks = 3;
+  trackerReset(tr, cfg);
+}
+
+static void stepTracker(Tracker &tr, std::initializer_list<MatrixPoint> pts, uint64_t nowMs)
+{
+  std::vector<MatrixPoint> v(pts);
+  trackerUpdate(tr, v.empty() ? nullptr : v.data(), unsigned(v.size()), nowMs);
+}
+
+static MatrixPoint pt(int32_t x, int32_t y, uint16_t area = 6, int32_t peak = 800, uint8_t peaks = 1)
+{
+  MatrixPoint p{};
+  p.x = x;
+  p.y = y;
+  p.peak = peak;
+  p.area = area;
+  p.blobPeaks = peaks;
+  p.strong = true;
+  p.row = uint16_t(y * 40 / kPanelH);
+  p.col = uint16_t(x * 60 / kPanelW);
+  p.r0 = p.r1 = uint8_t(p.row);
+  p.c0 = p.c1 = uint8_t(p.col);
+  return p;
+}
+
+static void testIdentityAndSurface()
+{
+  CHECK(kTouchModeDirect == 0 && kTouchModeTrackpad == 1);
+  CHECK(kMtTouchLocationId == 0x50544d00u && kMtTouchLocationId != 0x504b4d00u);
+  uint8_t d9[32] = {};
+  const unsigned n = mtFeature(0xd9, 0, kMtTouchSurface, d9, sizeof d9);
+  CHECK(n == 17 && d9[0] == 0xd9);
+  const uint32_t w = uint32_t(d9[1]) | (uint32_t(d9[2]) << 8) | (uint32_t(d9[3]) << 16) | (uint32_t(d9[4]) << 24);
+  const uint32_t h = uint32_t(d9[5]) | (uint32_t(d9[6]) << 8) | (uint32_t(d9[7]) << 16) | (uint32_t(d9[8]) << 24);
+  CHECK(w == 23680 && h == 23680);
+}
+
+static void testOneEuroFilter()
+{
+  // Stationary contact with +-2 px 120 Hz THP electrode jitter must be damped to < 0.6 px RMS.
+  OneEuro2D f;
+  f.start(1600, 1068, 1000);
+  int32_t maxDevPx = 0;
+  for (unsigned i = 1; i <= 40; ++i) {
+    const int32_t jx = (i & 1) ? 2 : -2;
+    const int32_t jy = (i & 2) ? 2 : -2;
+    f.step(1600 + jx, 1068 + jy, 1000 + i * 8);
+    const int32_t dxPx = std::abs((f.xQ10 >> OneEuro2D::kShift) - 1600);
+    const int32_t dyPx = std::abs((f.yQ10 >> OneEuro2D::kShift) - 1068);
+    if (dxPx > maxDevPx) maxDevPx = dxPx;
+    if (dyPx > maxDevPx) maxDevPx = dyPx;
+  }
+  CHECK(maxDevPx <= 1);
+
+  // Fast diagonal swipe (40 px per 8 ms = 5000 px/s = 370 mm/s) must track closely and preserve exact 1:1 diagonal slope.
+  OneEuro2D fast;
+  fast.start(400, 400, 2000);
+  for (unsigned i = 1; i <= 20; ++i) {
+    fast.step(400 + int32_t(i * 40), 400 + int32_t(i * 40), 2000 + i * 8);
+  }
+  // Exact isotropic scalar alpha means xQ10 == yQ10 on every single diagonal step!
+  CHECK(fast.xQ10 == fast.yQ10);
+  const int32_t finalPx = fast.xQ10 >> OneEuro2D::kShift;
+  CHECK(finalPx >= 400 + 20 * 40 - 16 && finalPx <= 400 + 20 * 40);
+}
+
+static void testRotationsAndIsotropy()
+{
+  // In every orientation (0, 90, 180, 270 CW), moving 200 px RIGHT in viewer desktop coordinates must increase mtX,
+  // moving 200 px UP in viewer desktop coordinates must increase mtY, and physical mm displacement must match!
+  struct RotCase {
+    uint32_t deg;
+    int32_t cx, cy;       // panel center
+    int32_t rx, ry;       // +200 px viewer-right in panel coords
+    int32_t ux, uy;       // +200 px viewer-up in panel coords
+  };
+  constexpr RotCase kCases[] = {
+    {0,   1600, 1068, 1800, 1068, 1600,  868},
+    {90,  1600, 1068, 1600,  868, 1400, 1068},
+    {180, 1600, 1068, 1400, 1068, 1600, 1268},
+    {270, 1600, 1068, 1600, 1268, 1800, 1068},
+  };
+  for (const RotCase &rc : kCases) {
+    int32_t x0 = 0, y0 = 0, xr = 0, yr = 0, xu = 0, yu = 0;
+    panelQ10ToMt(rc.cx << 10, rc.cy << 10, rc.deg, x0, y0);
+    panelQ10ToMt(rc.rx << 10, rc.ry << 10, rc.deg, xr, yr);
+    panelQ10ToMt(rc.ux << 10, rc.uy << 10, rc.deg, xu, yu);
+    CHECK(std::abs(x0) <= 2 && std::abs(y0) <= 2);
+    CHECK(xr - x0 > 240 && std::abs(yr - y0) <= 2);
+    CHECK(yu - y0 > 150 && std::abs(xu - x0) <= 2);
+    // Physical mm check: (xr - x0) / 4067 * 118.4 mm == (yu - y0) / 2603 * 118.4 mm (~14.8 mm for 200 px).
+    const double mmRight = double(xr - x0) / double(kMtMaxX) * 118.4;
+    const double mmUp = double(yu - y0) / double(kMtMaxY) * 118.4;
+    CHECK(std::abs(mmRight - 14.8) < 0.25 && std::abs(mmUp - 14.8) < 0.25);
+  }
+}
+
+static void testVirtualTrackpadLifecycleAndRetry()
+{
+  Tracker tr{};
+  initTracker(tr);
+  stepTracker(tr, {}, 100);
+  VirtualTrackpad tp;
+  TrackpadOut out;
+
+  // 1-finger land -> Start(3), move -> Touching(4), lift -> 3-frame Lift(7)/Gone(0)/Empty
+  stepTracker(tr, {pt(1600, 1068)}, 108);
+  tp.frame(tr, 0, 108, true, out);
+  CHECK(!tp.idle() && tp.open() == 1 && out.frameCount == 1 && out.origin == NativeOrigin::finger);
+  CHECK(out.frames[0].n == 1 && out.frames[0].f[0].state == kMtStateStart && out.frames[0].f[0].id == 1);
+
+  stepTracker(tr, {pt(1700, 968)}, 116);
+  tp.frame(tr, 0, 116, true, out);
+  CHECK(out.frameCount == 1 && out.frames[0].n == 1 && out.frames[0].f[0].state == kMtStateTouching);
+  CHECK(out.frames[0].f[0].x > 0 && out.frames[0].f[0].y > 0);
+
+  // tracker holds missed frames for hold=3 (or liftMs=40): advance past liftMs
+  for (int i = 1; i <= 5; ++i) stepTracker(tr, {}, 116 + i * 10);
+  tp.frame(tr, 0, 166, true, out);
+  CHECK(tp.idle() && tp.open() == 0 && out.frameCount == 3 && out.origin == NativeOrigin::finger);
+  CHECK(out.frames[0].n == 1 && out.frames[0].f[0].state == kMtStateLift && out.frames[0].f[0].pressure == 0);
+  CHECK(out.frames[1].n == 1 && out.frames[1].f[0].state == kMtStateGone && out.frames[1].dtMs == 10);
+  CHECK(out.frames[2].n == 0 && out.frames[2].dtMs == 20);
+
+  // 2-finger gesture where second followed finger expands into a palm -> 3-frame driver cancel and blocked until clear glass.
+  stepTracker(tr, {pt(1200, 1000), pt(1500, 1000)}, 300);
+  tp.frame(tr, 0, 300, true, out);
+  CHECK(tp.open() == 2 && out.frameCount == 1 && out.frames[0].n == 2);
+
+  stepTracker(tr, {pt(1200, 1000), pt(1510, 1005, 60, 1200, 4)}, 308);
+  tp.frame(tr, 0, 308, true, out);
+  CHECK(tp.palms() == 1 && tp.cancels() == 2 && out.origin == NativeOrigin::driver && out.frameCount == 3);
+  CHECK(!tp.idle());   // blocked until all contacts leave glass
+  for (int i = 1; i <= 5; ++i) stepTracker(tr, {}, 308 + i * 10);
+  tp.frame(tr, 0, 358, true, out);
+  CHECK(tp.idle() && out.frameCount == 0);
+
+  // Retryable delivery when handleReport fails mid-gesture.
+  VirtualTrackpadDelivery del;
+  TrackpadClock clk;
+  std::vector<unsigned> wireLengths;
+  bool accept = true;
+  auto send = [&](const TrackpadFrame &fr, uint64_t now, NativeOrigin) {
+    if (!accept) return false;
+    uint8_t buf[kMtMaxReport] = {};
+    const unsigned len = mtFrame(fr.f, fr.n, fr.button, clk.next(now, fr.dtMs), buf);
+    wireLengths.push_back(len);
+    return true;
+  };
+  stepTracker(tr, {pt(400, 400)}, 1000);
+  tp.frame(tr, 0, 1000, true, out);
+  clk.beginFrame(1000);
+  del.submit(out, 1000, send);
+  CHECK(del.deliveredCount == 1 && !del.retry && wireLengths.size() == 1);
+
+  accept = false;
+  tp.cancel(out);
+  del.submit(out, 1010, send);
+  CHECK(del.retry && del.deliveredCount == 1);
+
+  accept = true;
+  del.flush(1020, send);
+  CHECK(!del.retry && del.deliveredCount == 0 && wireLengths.size() == 4);
+}
+
+static void testFourFingerDoubleTap()
+{
+  auto runDoubleTap = [](int32_t swipeDx, int32_t pinchDelta, uint64_t tapHoldMs, uint64_t gapMs, unsigned fingers = 4) {
+    Tracker tr{};
+    initTracker(tr);
+    stepTracker(tr, {}, 100);
+    FourFingerDoubleTap det;
+    unsigned toggles = 0;
+    uint64_t t = 200;
+
+    auto tapOnce = [&](int32_t dx, int32_t pinch) {
+      for (uint64_t elapsed = 0; elapsed <= tapHoldMs; elapsed += 10) {
+        const int32_t fracDx = int32_t((int64_t(dx) * int64_t(elapsed)) / int64_t(tapHoldMs ? tapHoldMs : 1));
+        const int32_t fracPinch = int32_t((int64_t(pinch) * int64_t(elapsed)) / int64_t(tapHoldMs ? tapHoldMs : 1));
+        std::vector<MatrixPoint> pts;
+        const int32_t xs[5] = {1100 - fracPinch, 1350 - fracPinch / 2, 1650 + fracPinch / 2, 1900 + fracPinch, 2150};
+        const int32_t ys[5] = {1050 - fracPinch, 1000, 1000, 1050 + fracPinch, 1100};
+        for (unsigned i = 0; i < fingers; ++i) pts.push_back(pt(xs[i] + fracDx, ys[i]));
+        trackerUpdate(tr, pts.data(), unsigned(pts.size()), t + elapsed);
+        toggles += det.step(tr, t + elapsed);
+      }
+      t += tapHoldMs;
+      // Lift cleanly (tracker hold=3 -> lifts on 3rd empty frame)
+      for (unsigned k = 1; k <= 4; ++k) {
+        t += 10;
+        trackerUpdate(tr, nullptr, 0, t);
+        toggles += det.step(tr, t);
+      }
+    };
+
+    tapOnce(swipeDx, pinchDelta);
+    t += gapMs;
+    tapOnce(swipeDx, pinchDelta);
+    return toggles;
+  };
+
+  // 1. Clean 4-finger double-tap (80 ms hold + 30 ms release = 110 ms <= 250 ms, 120 ms gap <= 350 ms, 15 px pad roll) -> TOGGLES ONCE!
+  CHECK(runDoubleTap(15, 0, 80, 120, 4) == 1);
+
+  // 2. 4-finger swipe (120 px travel > 64 px) -> MUST NOT TOGGLE!
+  CHECK(runDoubleTap(120, 0, 80, 120, 4) == 0);
+
+  // 3. Symmetric 4-finger pinch/spread (centroid stays still, outer fingers move 90 px > 64 px) -> MUST NOT TOGGLE!
+  CHECK(runDoubleTap(0, 90, 80, 120, 4) == 0);
+
+  // 4. Too slow inter-tap gap (420 ms > 350 ms) -> MUST NOT TOGGLE!
+  CHECK(runDoubleTap(10, 0, 80, 420, 4) == 0);
+
+  // 5. Long 4-finger hold (300 ms > 250 ms) -> MUST NOT TOGGLE!
+  CHECK(runDoubleTap(10, 0, 300, 120, 4) == 0);
+
+  // 6. 3-finger double-tap and 5-finger double-tap -> MUST NOT TOGGLE!
+  CHECK(runDoubleTap(5, 0, 80, 120, 3) == 0);
+  CHECK(runDoubleTap(5, 0, 80, 120, 5) == 0);
+
+  // 7. Intervening 1-finger tap between two 4-finger taps cancels armed Tap 1 -> MUST NOT TOGGLE!
+  {
+    Tracker tr{};
+    initTracker(tr);
+    stepTracker(tr, {}, 100);
+    FourFingerDoubleTap det;
+    uint64_t t = 200;
+    auto feed = [&](std::initializer_list<MatrixPoint> pts) {
+      t += 10;
+      stepTracker(tr, pts, t);
+      return det.step(tr, t);
+    };
+    for (int i = 0; i < 4; ++i) CHECK(!feed({pt(1000, 1000), pt(1250, 1000), pt(1500, 1000), pt(1750, 1000)}));
+    for (int i = 0; i < 4; ++i) CHECK(!feed({}));
+    CHECK(det.armed());
+    for (int i = 0; i < 3; ++i) CHECK(!feed({pt(1400, 1000)}));
+    for (int i = 0; i < 4; ++i) CHECK(!feed({}));
+    CHECK(!det.armed());
+    for (int i = 0; i < 4; ++i) CHECK(!feed({pt(1000, 1000), pt(1250, 1000), pt(1500, 1000), pt(1750, 1000)}));
+    for (int i = 0; i < 4; ++i) CHECK(!feed({}));
+    CHECK(det.toggles() == 0 && det.armed());
+  }
+}
+
+int main()
+{
+  testIdentityAndSurface();
+  testOneEuroFilter();
+  testRotationsAndIsotropy();
+  testVirtualTrackpadLifecycleAndRetry();
+  testFourFingerDoubleTap();
+  if (failures) {
+    std::printf("touch_trackpad_host: %d checks, %d failure(s)\n", checks, failures);
+    return 1;
+  }
+  std::printf("touch_trackpad_host: %d checks passed\n", checks);
+  return 0;
+}

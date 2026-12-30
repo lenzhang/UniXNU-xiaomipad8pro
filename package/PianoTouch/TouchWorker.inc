@@ -109,7 +109,7 @@ void PianoTouch::quiesce()
 
 bool PianoTouch::liveContact() const
 {
-  return trackerLive(fTracker) || !nativeIdle(fNative);
+  return trackerLive(fTracker) || !nativeIdle(fNative) || !fTrackpad.idle();
 }
 
 // The latch has already been masked and cleared. Even a duplicate probe
@@ -213,7 +213,7 @@ uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
   // An entire off/on pair can arrive during DMA. Consume the off first,
   // then process the current lit state without sleeping on the old event.
   if (blank && display != pianodisplay::kOff && !coverClosed && !held && !systemOff) return 0;
-  if (fNativeDelivery.retry && wait > 1000) wait = 1000;  // waitParked release retry
+  if ((fNativeDelivery.retry || fMtDelivery.retry) && wait > 1000) wait = 1000;  // waitParked release retry
   if (fMachine.phase != WakePhase::Active || inputQuiescing()) return wait;
 
   const uint64_t pass = nowMs();

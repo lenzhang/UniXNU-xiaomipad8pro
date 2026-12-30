@@ -9,6 +9,7 @@
 #include "TouchPace.h"
 #include "TouchPower.h"
 #include "TouchNative.h"
+#include "TouchTrackpad.h"
 #include "TouchInject.h"
 #include "PenEvents.h"
 #include "../common/PianoIrq.h"
@@ -190,10 +191,10 @@ static Region gGcc, gQup, gSmmu;
 static constexpr int kIODirectionNone = 0;
 struct IOBufferMemoryDescriptor : OSObject {
     static IOBufferMemoryDescriptor *withCapacity(unsigned cap, int) {
-        assert(cap == kScreenReportBytes);
+        assert(cap == kScreenReportBytes || cap == kMtMaxReport);
         return new IOBufferMemoryDescriptor;
     }
-    void setLength(unsigned len) { assert(len == kScreenReportBytes); }
+    void setLength(unsigned len) { assert(len == kScreenReportBytes || len <= kMtMaxReport); }
 };
 #else
 using IOBufferMemoryDescriptor = OSObject;
@@ -211,6 +212,16 @@ struct PianoTouchScreen : IOService {
     void terminate(unsigned) {}
     void registerService() {}
     unsigned long long getRegistryEntryID() { return 1; }
+};
+struct PianoTouchMT : IOService {
+    PianoTouchMT() : IOService("PianoTouchMT") {}
+    bool init(void *) { return true; }
+    bool attach(IOService *p) { setProvider(p); return true; }
+    void detach(IOService *) {}
+    bool start(IOService *) { return true; }
+    void terminate(unsigned) {}
+    void registerService() {}
+    unsigned long long getRegistryEntryID() { return 2; }
 };
 struct Parent : IOService {
     Parent() : IOService("PianoTouch") {}
@@ -239,6 +250,8 @@ static pianogpuboost::InputBoostSender gGpuBoost;
 extern "C" void piano_dpu_display_input(void) {}
 struct PianoTouch : Parent {
 #include "fields.inc"
+    uint32_t touchMode() const { return __atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE); }
+    int setTouchMode(uint32_t mode, const char *why);
 #if N52_CURRENT
     void stop(IOService *);
 #endif
@@ -249,7 +262,7 @@ static int piano_cpuidle_latency_hold(unsigned) { return 0; }
 static void piano_cpuidle_latency_release(int) {}
 #if N52_CURRENT
 static PianoTouch *gTouch;
-static int gOidTouchInject, gOidTouchNative;
+static int gOidTouchInject, gOidTouchNative, gOidTouchMode;
 static void sysctl_unregister_oid(int *) {}
 #endif
 #include "caller.inc"
@@ -271,6 +284,7 @@ bool PianoTouch::geniUp() {
     return !geni_spi_init(&fSpi) && !geni_spi_set_clock(&fSpi, 9600000, 19200000, 0);
 }
 bool PianoTouch::sendNative(const uint8_t *, const NativeSource &) { __atomic_add_fetch(&fNativeSent, 1u, __ATOMIC_RELAXED); return true; }
+bool PianoTouch::sendTrackpad(const TrackpadFrame &, uint64_t, NativeOrigin) { __atomic_add_fetch(&fMtSent, 1u, __ATOMIC_RELAXED); return true; }
 void PianoTouch::playInject(const MatrixConfig &) { abort(); }
 
 static unsigned failures, passed;

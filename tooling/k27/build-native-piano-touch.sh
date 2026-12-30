@@ -103,7 +103,7 @@ HOST_FLAGS=(-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
   -DPIANO_TOUCH_SYNTHETIC_HEADER='"SyntheticCalibration.h"' -DPIANO_TOUCH_UNIT_HEADER='"PianoTouchCalibration.h"' \
   "$P/tests/touch_host.cpp" -o "$HOST/touch_host"
 "$HOST/touch_host" ${STAGED[@]+"${STAGED[@]}"} >&2
-for SUITE in touch_native_host mt_hid_host pen_solver_host stylus_hid_host touch_stress_host; do
+for SUITE in touch_native_host mt_hid_host touch_trackpad_host pen_solver_host stylus_hid_host touch_stress_host; do
   "${CXX:-c++}" -std=c++20 "${HOST_FLAGS[@]}" -I "$P" "$P/tests/$SUITE.cpp" "$HOST/GeniSpi.o" -o "$HOST/$SUITE"
   "$HOST/$SUITE" >&2
 done
