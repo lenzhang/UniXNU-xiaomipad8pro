@@ -18,6 +18,7 @@
 //   piano-unlock-ctl disable-authdb [--enable-autologin [user]]
 //   piano-unlock-ctl autologin <on|off> [user]
 //   piano-unlock-ctl switch | lock
+//   piano-unlock-ctl probe-plugin          (does PianoUnlock.bundle load on this kernel?)
 //   piano-unlock-ctl watch-session
 //
 // Adapted from GuangYiDing/OPPO-Pad-Mini-macOS-Release opd-unlock-ctl.mm (see NOTICE).
@@ -30,8 +31,8 @@
 
 #include <dlfcn.h>
 #include <notify.h>
-#include <sys/socket.h>
-#include <sys/un.h>
+#include <readpassphrase.h>
+#include <signal.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -66,54 +67,27 @@ void usage() {
         "  piano-unlock-ctl disable-authdb [--enable-autologin [user]]\n"
         "  piano-unlock-ctl autologin <on|off> [user]\n"
         "  piano-unlock-ctl switch | lock\n"
-        "  piano-unlock-ctl watch-session\n");
+        "  piano-unlock-ctl watch-session\n"
+        "  piano-unlock-ctl probe-plugin\n"
+        "A PIN or pattern of - is read from the terminal, or from stdin after the password's line.\n");
 }
 
-bool socketRpc(const std::string &reqJson, std::string &respJson, int timeoutSec = 4) {
-    respJson.clear();
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return false;
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-    struct timeval tv = { timeoutSec, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    struct sockaddr_un addr = {};
-    addr.sun_family = AF_UNIX;
-    strlcpy(addr.sun_path, kSockPath, sizeof(addr.sun_path));
-    if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
-        std::memset(&addr, 0, sizeof(addr));
-        addr.sun_family = AF_UNIX;
-        strlcpy(addr.sun_path, kCompatSockPath, sizeof(addr.sun_path));
-        if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
-            close(fd);
-            return false;
-        }
+// The PIN or pattern from the command line, or from the terminal or the next line of stdin for "-". What was on the command
+// line is wiped at once: ps shows arguments to everyone.
+std::string takeSecretArg(char *arg) {
+    std::string secret = arg;
+    secureZero(arg, secret.size());
+    if (secret != "-") return secret;
+    secret.clear();
+    if (isatty(STDIN_FILENO)) {
+        char buf[64] = {};
+        if (readpassphrase("Enter PIN or pattern: ", buf, sizeof(buf), RPP_ECHO_OFF)) secret = buf;
+        secureZero(buf, sizeof(buf));
+    } else {
+        (void)std::getline(std::cin, secret);
+        while (!secret.empty() && secret.back() == '\r') secret.pop_back();
     }
-
-    std::string line = reqJson + "\n";
-    size_t off = 0;
-    while (off < line.size()) {
-        ssize_t w = write(fd, line.data() + off, line.size() - off);
-        if (w <= 0) {
-            secureZeroString(line);
-            close(fd);
-            return false;
-        }
-        off += static_cast<size_t>(w);
-    }
-    secureZeroString(line);
-
-    char buf[4096];
-    ssize_t n;
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        respJson.append(buf, static_cast<size_t>(n));
-        if (respJson.find('\n') != std::string::npos || respJson.size() > 16384) break;
-    }
-    secureZero(buf, sizeof(buf));
-    close(fd);
-    return !respJson.empty();
+    return secret;
 }
 
 bool readPasswordArg(int argc, char **argv, int startIdx, std::string &outPass) {
@@ -343,7 +317,7 @@ private:
             }
         }
         std::string resp;
-        if (socketRpc("{\"cmd\":\"status\"}", resp, 2)) {
+        if (piano_unlock_client::rpc("{\"cmd\":\"status\"}", resp, 2)) {
             bool en = false;
             if (json_detail::findJsonBool(resp, "authdbEnabled", en)) {
                 authdbEnabled_ = en;
@@ -477,7 +451,17 @@ int main(int argc, char **argv) {
         usage();
         return 2;
     }
+    signal(SIGPIPE, SIG_IGN);
     std::string cmd = argv[1];
+
+    if (cmd == "probe-plugin") {
+        // Never returns to a loaded SwiftUI: the answer is the exit status.
+        void *h = dlopen(argc > 2 ? argv[2] : kPluginProgram, RTLD_NOW | RTLD_LOCAL);
+        const bool ok = h && dlsym(h, "AuthorizationPluginCreate");
+        if (!ok) fprintf(stderr, "FAIL: %s\n", dlerror() ?: "no AuthorizationPluginCreate");
+        fflush(stderr);
+        _exit(ok ? 0 : 1);
+    }
 
     if (cmd == "watch-session") {
         if (getuid() == 0) return 0; // Only runs in user Aqua sessions
@@ -492,7 +476,7 @@ int main(int argc, char **argv) {
     if (cmd == "status") {
         if (getuid() != 0) {
             std::string resp;
-            if (socketRpc("{\"cmd\":\"status\"}", resp)) {
+            if (piano_unlock_client::rpc("{\"cmd\":\"status\"}", resp, 4)) {
                 printf("%s", resp.c_str());
                 if (resp.empty() || resp.back() != '\n') printf("\n");
                 return 0;
@@ -554,13 +538,14 @@ int main(int argc, char **argv) {
         if (!requireRoot(cmd.c_str())) return 1;
         if (argc < 4) { usage(); return 2; }
         std::string user = argv[2];
-        std::string rawSecret = argv[3];
         bool autoEnable = true;
         for (int i = 4; i < argc; ++i) {
             if (std::strcmp(argv[i], "--no-enable") == 0) autoEnable = false;
         }
         std::string pass;
-        if (!readPasswordArg(argc, argv, 4, pass)) {
+        const bool havePass = readPasswordArg(argc, argv, 4, pass);   // the first line of stdin, before the secret's
+        std::string rawSecret = takeSecretArg(argv[3]);
+        if (!havePass) {
             secureZeroString(rawSecret);
             fprintf(stderr, "FAIL: macOS login password required (--password-stdin or interactive TTY)\n");
             return 1;
@@ -580,7 +565,7 @@ int main(int argc, char **argv) {
         }
         VaultEnvelope env;
         if (!loadVault(env)) env = VaultEnvelope{};
-        env.username = user;
+        setVaultUser(env, user);
 
         uint8_t salt[kSaltLen], iv[kIvLen];
         if (!randomBytes(salt, sizeof(salt)) || !randomBytes(iv, sizeof(iv))) {
@@ -627,6 +612,7 @@ int main(int argc, char **argv) {
         recordSuccessfulAuth(lst, static_cast<int64_t>(std::time(nullptr)));
         saveLockout(lst);
 
+        (void)notify_post(kChangedNotifyName);
         if (autoEnable && access(kPluginBundle, R_OK) == 0) {
             std::string err;
             if (!enableAuthDb(err)) {
@@ -655,11 +641,12 @@ int main(int argc, char **argv) {
             return 1;
         }
         std::string hwUuid = getHardwareUuid();
+        std::string given = takeSecretArg(argv[2]);
         std::string canonical;
         const VaultSlot *slot = nullptr;
         const char *slotName = nullptr;
         if (cmd == "verify-pin") {
-            if (!normalizePin(argv[2], canonical)) {
+            if (!normalizePin(given, canonical)) {
                 fprintf(stderr, "FAIL: invalid PIN format\n");
                 return 2;
             }
@@ -667,7 +654,7 @@ int main(int argc, char **argv) {
             slotName = "pin";
         } else {
             std::vector<uint8_t> rawNodes, normNodes;
-            if (!parsePatternString(argv[2], rawNodes) || !normalizePattern(rawNodes, normNodes)) {
+            if (!parsePatternString(given, rawNodes) || !normalizePattern(rawNodes, normNodes)) {
                 fprintf(stderr, "FAIL: invalid pattern format\n");
                 return 2;
             }
@@ -675,6 +662,7 @@ int main(int argc, char **argv) {
             slot = &env.patternSlot;
             slotName = "pattern";
         }
+        secureZeroString(given);
         std::string plainPass;
         bool ok = decryptSlot(*slot, canonical, env.username, hwUuid, env.version, slotName, plainPass);
         secureZeroString(canonical);
@@ -740,6 +728,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "FAIL: saveVault failed\n");
             return 1;
         }
+        (void)notify_post(kChangedNotifyName);
         printf("PASS: prefs updated (defaultMode=%s handedness=%s hidePattern=%d)\n",
                env.defaultMode.c_str(), env.handedness.c_str(), (int)env.hidePattern);
         return 0;

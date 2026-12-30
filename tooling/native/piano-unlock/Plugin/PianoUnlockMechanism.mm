@@ -27,21 +27,17 @@
 #include <errno.h>
 #include <math.h>
 #include <memory>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <unistd.h>
 #include <string>
 #include <vector>
 
+#include "PianoUnlockClient.h"
 #include "PianoUnlockCore.h"
 #include "PianoUnlockBridge.h"
 
 using namespace piano_unlock;
 
 namespace {
-
-static constexpr const char *kDaemonSockPath = "/var/run/piano-unlock.sock";
-static constexpr const char *kDaemonCompatSockPath = "/var/run/com.unixnu.piano-unlock.sock";
 
 void pluginLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void pluginLog(const char *fmt, ...) {
@@ -54,55 +50,22 @@ void pluginLog(const char *fmt, ...) {
 }
 
 bool daemonRpcWithTimeout(const std::string &reqJson, std::string &respJson, int timeoutSec) {
-    respJson.clear();
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return false;
-
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-    struct timeval tv = { timeoutSec, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    struct sockaddr_un addr = {};
-    addr.sun_family = AF_UNIX;
-    strlcpy(addr.sun_path, kDaemonSockPath, sizeof(addr.sun_path));
-    if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
-        std::memset(&addr, 0, sizeof(addr));
-        addr.sun_family = AF_UNIX;
-        strlcpy(addr.sun_path, kDaemonCompatSockPath, sizeof(addr.sun_path));
-        if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
-            close(fd);
-            return false;
-        }
-    }
-
-    std::string line = reqJson + "\n";
-    size_t off = 0;
-    while (off < line.size()) {
-        ssize_t w = write(fd, line.data() + off, line.size() - off);
-        if (w <= 0) {
-            secureZeroString(line);
-            close(fd);
-            return false;
-        }
-        off += static_cast<size_t>(w);
-    }
-    secureZeroString(line);
-
-    char buf[4096];
-    ssize_t n;
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        respJson.append(buf, static_cast<size_t>(n));
-        if (respJson.find('\n') != std::string::npos || respJson.size() > 16384) break;
-    }
-    secureZero(buf, sizeof(buf));
-    close(fd);
-    return !respJson.empty();
+    return piano_unlock_client::rpc(reqJson, respJson, timeoutSec);
 }
 
 bool daemonRpc(const std::string &reqJson, std::string &respJson) {
     return daemonRpcWithTimeout(reqJson, respJson, 4);
+}
+
+// A guess takes PBKDF2 and OpenDirectory's answer, and may wait for the one before it.
+constexpr int kVerifyTimeoutSec = 10;
+
+// The UI is alive: piano-unlockd stops counting this start against it.
+void reportUiAlive() {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        std::string resp;
+        (void)daemonRpcWithTimeout("{\"cmd\":\"ui_ok\"}", resp, 2);
+    });
 }
 
 typedef CGError (*SLSSetDisplayRotationFn)(CGDirectDisplayID display, uint32_t rotation);
@@ -311,6 +274,7 @@ static void teardownUnlockWindow(PianoUnlockMechCtx *m) {
         }
         if (win) {
             [win orderOut:nil];
+            win.contentView = nil;
             [win close];
         }
     };
@@ -325,11 +289,12 @@ static void completeUnlock(PianoUnlockMechCtx *m,
                            const std::string &username,
                            std::string &password,
                            const char *providerTag) {
-    if (!m || m->completed.exchange(true, std::memory_order_acq_rel)) {
+    if (!m || m->deactivated.load(std::memory_order_acquire) || m->completed.exchange(true, std::memory_order_acq_rel)) {
         secureZeroString(password);
         return;
     }
 
+    reportUiAlive();
     // Ensure login-window piano-osk is tucked away on successful unlock transition
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         std::string resp;
@@ -351,24 +316,59 @@ static void completeUnlock(PianoUnlockMechCtx *m,
     m->plugin->callbacks->SetResult(m->engine, kAuthorizationResultAllow);
 }
 
+// The prompt of last resort, without SwiftUI: an account, a password, a button. Main thread only.
+static void runPlainPasswordPrompt(PianoUnlockMechCtx *m, const std::string &user) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        std::string resp;
+        (void)daemonRpcWithTimeout("{\"cmd\":\"set_osk_visible\",\"visible\":true}", resp, 2);
+    });
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"使用系统密码登录";
+    alert.informativeText = @"PIN / 手势界面不可用，请输入 macOS 账户和系统密码。";
+    [alert addButtonWithTitle:@"登录"];
+    NSTextField *userField = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 36, 280, 28)];
+    userField.stringValue = [NSString stringWithUTF8String:user.c_str()] ?: @"";
+    NSSecureTextField *pwField = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 28)];
+    pwField.placeholderString = @"输入 macOS 系统密码";
+    NSView *fields = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 280, 64)];
+    [fields addSubview:userField];
+    [fields addSubview:pwField];
+    alert.accessoryView = fields;
+    [alert layout];
+    alert.window.level = NSScreenSaverWindowLevel + 10;
+    alert.window.canBecomeVisibleWithoutLogin = YES;
+    alert.window.initialFirstResponder = pwField;
+    [NSApp activateIgnoringOtherApps:YES];
+    reportUiAlive();
+    [alert runModal];
+    std::string pw = [[pwField stringValue] UTF8String] ?: "";
+    const std::string who = [[userField stringValue] UTF8String] ?: "";
+    pwField.stringValue = @"";
+    [alert.window orderOut:nil];
+    completeUnlock(m, who.empty() ? user : who, pw, "appkit_plain_prompt");
+}
+
 static OSStatus pianoMechInvoke(AuthorizationMechanismRef inMechanism) {
     PianoUnlockMechCtx *m = static_cast<PianoUnlockMechCtx *>(inMechanism);
     pluginLog("INVOKE mech=%s pid=%d uid=%u", m->mechId, getpid(), getuid());
 
+    // authd invokes the same mechanism again when a later one refuses the password (system.login.console has 10000 tries).
+    // Left set from the time before, these would keep the UI from ever showing again.
+    m->completed.store(false, std::memory_order_release);
+    m->deactivated.store(false, std::memory_order_release);
+
     // 0. Dev cold-boot auto-login fast path (active ONLY when boot-arg autologin=1 AND
     //    autoLoginUser + /etc/kcpassword are present, strictly once per cold boot).
+    //    It also waits for a daemon that is still starting, for 3 s in all: login must not hang on one that never answers.
+    bool daemonUp = false;
     {
         std::string autoResp;
-        bool rpcOk = false;
-        for (int attempt = 0; attempt < 30; ++attempt) {
-            if ((access(kDaemonSockPath, F_OK) == 0 || access(kDaemonCompatSockPath, F_OK) == 0) &&
-                daemonRpc("{\"cmd\":\"try_boot_autologin\"}", autoResp)) {
-                rpcOk = true;
-                break;
-            }
+        const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 3ULL * NSEC_PER_SEC;
+        while (!(daemonUp = daemonRpcWithTimeout("{\"cmd\":\"try_boot_autologin\"}", autoResp, 2)) &&
+               clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) {
             usleep(100000);
         }
-        if (rpcOk) {
+        if (daemonUp) {
             bool ok = false;
             std::string user, pass;
             (void)json_detail::findJsonBool(autoResp, "ok", ok);
@@ -385,9 +385,30 @@ static OSStatus pianoMechInvoke(AuthorizationMechanismRef inMechanism) {
 
     // 1. Fetch initial vault & lockout status (safe fallback to native password if daemon unreachable)
     std::string statusResp;
-    if (!daemonRpc("{\"cmd\":\"status\"}", statusResp)) {
-        statusResp = "{\"ok\":false,\"vaultPresent\":false,\"vaultCorrupt\":true,\"username\":\"macos\",\"pinEnabled\":false,\"pinLength\":4,\"patternEnabled\":false,\"defaultMode\":\"pin\",\"handedness\":\"center\",\"hidePattern\":false,\"failCount\":0,\"cooldownRemaining\":0,\"triesUntilNextLock\":0,\"forceNativePassword\":true,\"oskAvailable\":false,\"keyboardCoverAttached\":false}";
+    if (!daemonUp || !daemonRpc("{\"cmd\":\"status\"}", statusResp)) {
+        daemonUp = false;
+        statusResp = "{\"ok\":false,\"vaultPresent\":false,\"vaultCorrupt\":true,\"username\":\"" +
+                     json_detail::escape(piano_unlock_client::defaultLoginUser()) +
+                     "\",\"pinEnabled\":false,\"pinLength\":4,\"patternEnabled\":false,\"defaultMode\":\"pin\",\"handedness\":\"center\",\"hidePattern\":false,\"failCount\":0,\"cooldownRemaining\":0,\"triesUntilNextLock\":0,\"forceNativePassword\":true,\"oskAvailable\":false,\"keyboardCoverAttached\":false}";
         pluginLog("daemon status unreachable -> forcing native password fallback");
+    }
+    // The system password logs in any account of this Mac, not only the one in the vault.
+    const size_t brace = statusResp.rfind('}');
+    if (brace != std::string::npos) {
+        std::string accounts;
+        for (const std::string &name : piano_unlock_client::loginAccounts()) {
+            accounts += (accounts.empty() ? "\"" : ",\"") + json_detail::escape(name) + "\"";
+        }
+        statusResp.replace(brace, std::string::npos, ",\"accounts\":[" + accounts + "]}");
+    }
+
+    // 2. piano-unlockd counts UIs that start and never come up; after two it asks for the plain prompt.
+    bool plainPrompt = false;
+    if (daemonUp) {
+        std::string guardResp;
+        if (daemonRpcWithTimeout("{\"cmd\":\"ui_begin\"}", guardResp, 2)) {
+            (void)json_detail::findJsonBool(guardResp, "plainPrompt", plainPrompt);
+        }
     }
 
     DisplayAlignState savedDisplay;
@@ -411,13 +432,21 @@ static OSStatus pianoMechInvoke(AuthorizationMechanismRef inMechanism) {
     m->realignRetries = 0u;
     m->scaleRealignRetries = 0u;
 
-    std::string fallbackUser = "macos";
-    (void)json_detail::findJsonString(statusResp, "username", fallbackUser);
+    std::string fallbackUser;
+    if (!json_detail::findJsonString(statusResp, "username", fallbackUser) || fallbackUser.empty()) {
+        fallbackUser = piano_unlock_client::defaultLoginUser();
+    }
     NSString *initialJson = [NSString stringWithUTF8String:statusResp.c_str()] ?: @"{}";
     std::shared_ptr<std::atomic<bool>> invokeAlive = m->alive;
 
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!invokeAlive->load(std::memory_order_acquire) || m->completed.load(std::memory_order_acquire)) return;
+        teardownUnlockWindow(m);   // the one of an earlier invocation
+        if (plainPrompt) {
+            pluginLog("unlock UI did not come up before -> plain password prompt");
+            runPlainPasswordPrompt(m, fallbackUser);
+            return;
+        }
         @try {
 
         CGDirectDisplayID mainDisp = resolveBuiltinDisplayID();
@@ -466,21 +495,18 @@ static OSStatus pianoMechInvoke(AuthorizationMechanismRef inMechanism) {
         std::shared_ptr<std::atomic<bool>> verifyAlive = m->alive;
         auto makeVerifyBlock = ^(const char *rpcCmd, const char *providerTag) {
             return ^(NSString *secret, PianoUnlockVerifyCallback done) {
-                std::string secStr = secret ? [secret UTF8String] : "";
+                auto secPtr = makeSecureSecretPtr(std::string(secret ? [secret UTF8String] : ""));
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                     if (!verifyAlive->load(std::memory_order_acquire)) return;
                     std::string req = std::string("{\"cmd\":\"") + rpcCmd +
-                                      "\",\"secret\":\"" + json_detail::escape(secStr) + "\"}";
-                    std::string sCopy = secStr;
-                    secureZeroString(sCopy);
-
+                                      "\",\"secret\":\"" + json_detail::escape(*secPtr) + "\"}";
                     std::string resp;
-                    bool rpcOk = daemonRpc(req, resp);
+                    bool rpcOk = daemonRpcWithTimeout(req, resp, kVerifyTimeoutSec);
                     secureZeroString(req);
 
                     bool ok = false;
                     std::string errCode = "daemon_unreachable";
-                    std::string user = "macos";
+                    std::string user = fallbackUser;
                     std::string pass;
                     uint64_t failCnt = 0, cdRem = 0, triesLeft = 0;
                     bool forceNative = !rpcOk;
@@ -527,32 +553,37 @@ static OSStatus pianoMechInvoke(AuthorizationMechanismRef inMechanism) {
         auto onVerifyPattern = makeVerifyBlock("verify_pattern", "pattern");
 
         auto onVerifyNative = ^(NSString *username, NSString *password, PianoUnlockVerifyCallback done) {
-            std::string uStr = (username && username.length > 0) ? [username UTF8String] : "macos";
-            std::string pStr = password ? [password UTF8String] : "";
+            std::string uStr = (username && username.length > 0) ? std::string([username UTF8String]) : fallbackUser;
+            auto passPtr = makeSecureSecretPtr(std::string(password ? [password UTF8String] : ""));
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 if (!verifyAlive->load(std::memory_order_acquire)) return;
-                std::string req = "{\"cmd\":\"verify_native\",\"username\":\"" +
-                                  json_detail::escape(uStr) + "\",\"password\":\"" +
-                                  json_detail::escape(pStr) + "\"}";
+                std::string escaped = json_detail::escape(*passPtr);
+                std::string req;
+                req.reserve(escaped.size() + 6u * uStr.size() + 80u);
+                req += "{\"cmd\":\"verify_native\",\"username\":\"" + json_detail::escape(uStr) + "\",\"password\":\"";
+                req += escaped;
+                req += "\"}";
+                secureZeroString(escaped);
                 std::string resp;
-                bool rpcOk = daemonRpc(req, resp);
+                const bool rpcOk = daemonRpc(req, resp);
                 secureZeroString(req);
 
                 bool ok = false;
+                std::string err;
                 if (rpcOk) {
                     (void)json_detail::findJsonBool(resp, "ok", ok);
+                    (void)json_detail::findJsonString(resp, "error", err);
                 }
                 secureZeroString(resp);
 
-                // Fail-open to builtin:authenticate if piano-unlockd is unreachable so a stopped
-                // daemon can NEVER lock the owner out of macOS.
-                if (ok || !rpcOk) {
-                    auto passPtr = makeSecureSecretPtr(std::string(pStr));
+                // Fail open to builtin:authenticate unless the daemon says the password is wrong: neither a stopped daemon nor
+                // one that cannot judge may keep the owner out of macOS.
+                if (!nativePasswordRejected(rpcOk, ok, err)) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (!verifyAlive->load(std::memory_order_acquire)) return;
                         if (done) done(YES, nil, 0, 0, kLockoutBaseFails, NO);
-                        std::string pPass = passPtr ? *passPtr : std::string();
-                        completeUnlock(m, uStr, pPass, rpcOk ? "native_password" : "native_direct_fallback");
+                        std::string pPass = *passPtr;
+                        completeUnlock(m, uStr, pPass, ok ? "native_password" : "native_direct_fallback");
                     });
                 } else {
                     dispatch_async(dispatch_get_main_queue(), ^{
@@ -638,6 +669,9 @@ static OSStatus pianoMechInvoke(AuthorizationMechanismRef inMechanism) {
         [win makeKeyAndOrderFront:nil];
         [win orderFrontRegardless];
 
+        // Three seconds of a running main loop with the window up: it did not crash and it does not hang.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ reportUiAlive(); });
+
         uint32_t effScale = 0u;
         snapshotLiveScaleMilliAndHz(mainDisp, &effScale, nullptr);
         pluginLog("UI SHOWN scr=%s rot=%u effScale=%u",
@@ -645,26 +679,8 @@ static OSStatus pianoMechInvoke(AuthorizationMechanismRef inMechanism) {
                   readLiveDisplayRotationDeg(mainDisp),
                   effScale);
         } @catch (NSException *ex) {
-            pluginLog("UI exception (%s) -> pure-AppKit standard password fallback",
-                      [[ex reason] UTF8String] ?: "unknown");
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                std::string resp;
-                (void)daemonRpcWithTimeout("{\"cmd\":\"set_osk_visible\",\"visible\":true}", resp, 2);
-            });
-            NSAlert *alert = [[NSAlert alloc] init];
-            alert.messageText = @"使用系统密码登录";
-            alert.informativeText = [NSString stringWithFormat:@"账户：%s", fallbackUser.c_str()];
-            [alert addButtonWithTitle:@"登录"];
-            NSSecureTextField *pwField = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 280, 28)];
-            pwField.placeholderString = @"输入 macOS 系统密码";
-            alert.accessoryView = pwField;
-            alert.window.level = NSScreenSaverWindowLevel + 10;
-            alert.window.canBecomeVisibleWithoutLogin = YES;
-            [NSApp activateIgnoringOtherApps:YES];
-            [alert runModal];
-            std::string pw = [[pwField stringValue] UTF8String] ?: "";
-            pwField.stringValue = @"";
-            completeUnlock(m, fallbackUser, pw, "appkit_emergency_fallback");
+            pluginLog("UI exception (%s) -> plain password prompt", [[ex reason] UTF8String] ?: "unknown");
+            runPlainPasswordPrompt(m, fallbackUser);
         }
     });
 
@@ -675,6 +691,7 @@ static OSStatus pianoMechDeactivate(AuthorizationMechanismRef inMechanism) {
     PianoUnlockMechCtx *m = static_cast<PianoUnlockMechCtx *>(inMechanism);
     pluginLog("DEACTIVATE mech=%s", m->mechId);
     m->deactivated.store(true, std::memory_order_release);
+    reportUiAlive();
     dispatch_async(dispatch_get_main_queue(), ^{
         teardownUnlockWindow(m);
         m->plugin->callbacks->DidDeactivate(m->engine);

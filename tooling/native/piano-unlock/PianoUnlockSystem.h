@@ -37,6 +37,7 @@
 #include <string>
 #include <vector>
 
+#include "PianoUnlockClient.h"
 #include "PianoUnlockCore.h"
 
 namespace piano_unlock_sys {
@@ -51,9 +52,14 @@ static constexpr const char *kCompatSockPath      = "/var/run/com.unixnu.piano-u
 static constexpr const char *kBootAutoLoginMarker = "/private/var/run/com.unixnu.piano-unlock.boot_autologin_done";
 static constexpr const char *kKcPasswordPath      = "/private/etc/kcpassword";
 static constexpr const char *kPluginBundle        = "/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle";
+static constexpr const char *kPluginProgram       = "/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/MacOS/PianoUnlock";
+static constexpr const char *kPluginProgramDir    = "/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/MacOS";
+static constexpr const char *kCtlProgram          = "/usr/local/bin/piano-unlock-ctl";
+static constexpr const char *kUiGuardPath         = "/private/var/db/piano-unlock/ui_guard.json";
 static constexpr const char *kPluginMechanism     = "PianoUnlock:pin";
 static constexpr const char *kStockMechanism      = "loginwindow:login";
 static constexpr const char *kNotifyStateName     = "com.unixnu.piano.unlock.state";
+static constexpr const char *kChangedNotifyName   = "com.unixnu.piano-unlock.changed"; // PianoMonitor reads the status again
 static constexpr const char *kPreferNativeKey     = "com.unixnu.piano.unlock.preferNativeAquaLockScreen";
 
 // Login-window piano-osk Darwin notification names (matches tooling/native/piano-osk/OskPolicy.h)
@@ -63,20 +69,7 @@ static constexpr uint64_t    kOskModeManual       = 0ULL;
 static constexpr uint64_t    kOskModeAlways       = 2ULL;
 static constexpr uint64_t    kOskModeBits         = 3ULL;
 
-inline std::string defaultConsoleUsername() {
-    struct stat st = {};
-    if (stat("/dev/console", &st) == 0 && st.st_uid >= 501u) {
-        struct passwd *pw = getpwuid(st.st_uid);
-        if (pw && pw->pw_name && pw->pw_name[0] != '\0') {
-            return std::string(pw->pw_name);
-        }
-    }
-    struct passwd *pw501 = getpwuid(501);
-    if (pw501 && pw501->pw_name && pw501->pw_name[0] != '\0') {
-        return std::string(pw501->pw_name);
-    }
-    return "macos";
-}
+inline std::string defaultConsoleUsername() { return piano_unlock_client::defaultLoginUser(); }
 
 inline std::string getHardwareUuid() {
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
@@ -98,21 +91,29 @@ inline bool randomBytes(uint8_t *buf, size_t len) {
     return SecRandomCopyBytes(kSecRandomDefault, len, buf) == errSecSuccess;
 }
 
-inline bool verifyMacOSPassword(const std::string &username, const std::string &password) {
-    if (username.empty() || password.empty()) return false;
+// Unavailable: OpenDirectory did not judge the password (no local record, a node that does not answer, a policy of its own).
+// It is not a wrong password, and only builtin:authenticate can tell.
+enum class PasswordCheck { Match, Mismatch, Unavailable };
+
+inline PasswordCheck checkMacOSPassword(const std::string &username, const std::string &password) {
+    if (username.empty()) return PasswordCheck::Unavailable;
+    if (password.empty()) return PasswordCheck::Mismatch;
     @autoreleasepool {
         NSError *err = nil;
-        ODSession *session = [ODSession defaultSession];
-        ODNode *node = [ODNode nodeWithSession:session type:kODNodeTypeLocalNodes error:&err];
-        if (!node) return false;
+        ODNode *node = [ODNode nodeWithSession:[ODSession defaultSession] type:kODNodeTypeLocalNodes error:&err];
         NSString *u = [NSString stringWithUTF8String:username.c_str()];
         NSString *p = [NSString stringWithUTF8String:password.c_str()];
-        if (!u || !p) return false;
+        if (!node || !u || !p) return PasswordCheck::Unavailable;
         ODRecord *rec = [node recordWithRecordType:kODRecordTypeUsers name:u attributes:nil error:&err];
-        if (!rec) return false;
-        BOOL ok = [rec verifyPassword:p error:&err];
-        return ok == YES;
+        if (!rec) return PasswordCheck::Unavailable;
+        err = nil;
+        if ([rec verifyPassword:p error:&err]) return PasswordCheck::Match;
+        return err.code == kODErrorCredentialsInvalid ? PasswordCheck::Mismatch : PasswordCheck::Unavailable;
     }
+}
+
+inline bool verifyMacOSPassword(const std::string &username, const std::string &password) {
+    return checkMacOSPassword(username, password) == PasswordCheck::Match;
 }
 
 inline bool ensureBaseDir() {
@@ -195,13 +196,27 @@ inline piano_unlock::LockoutState loadLockout() {
     std::string json;
     if (readTextFile(kLockoutPath, json)) {
         piano_unlock::LockoutState parsed;
-        if (piano_unlock::parseLockoutJson(json, parsed)) st = parsed;
+        if (piano_unlock::parseLockoutJson(json, parsed)) return parsed;
     }
+    // A record that is there and cannot be read is not a clean one: the system password clears it.
+    if (access(kLockoutPath, F_OK) == 0) st.forceNativePassword = true;
     return st;
 }
 
 inline bool saveLockout(const piano_unlock::LockoutState &st) {
     return writeTextFileAtomic(kLockoutPath, piano_unlock::serializeLockoutJson(st), 0600);
+}
+
+// Starts of the unlock UI since it last reported itself alive.
+inline uint32_t loadUiGuard() {
+    std::string json;
+    uint64_t n = 0;
+    if (!readTextFile(kUiGuardPath, json) || !piano_unlock::json_detail::findJsonU64(json, "unfinished", n)) return 0u;
+    return static_cast<uint32_t>(std::min<uint64_t>(n, 1000u));
+}
+
+inline bool saveUiGuard(uint32_t unfinished) {
+    return writeTextFileAtomic(kUiGuardPath, "{\n  \"unfinished\": " + std::to_string(unfinished) + "\n}\n", 0600);
 }
 
 inline bool loadDisplayState(piano_unlock::DisplayAlignState &out) {
@@ -401,53 +416,58 @@ inline bool syncSystemWindowServerDisplayRotation(uint32_t rotDeg,
     }
 }
 
-inline bool runTask(NSString *launchPath, NSArray<NSString *> *args, NSData *stdinData, std::string *outStdout) {
+// Run a program to its end, or stop it after timeoutSec.
+inline bool runTask(NSString *launchPath, NSArray<NSString *> *args, NSData *stdinData, std::string *outStdout, int timeoutSec = 10) {
     @autoreleasepool {
         NSTask *task = [[NSTask alloc] init];
         task.executableURL = [NSURL fileURLWithPath:launchPath];
         task.arguments = args;
         NSPipe *outPipe = [NSPipe pipe];
-        NSPipe *errPipe = [NSPipe pipe];
         task.standardOutput = outPipe;
-        task.standardError = errPipe;
-        NSPipe *inPipe = nil;
-        if (stdinData) {
-            inPipe = [NSPipe pipe];
-            task.standardInput = inPipe;
-        }
+        task.standardError = [NSFileHandle fileHandleWithNullDevice];
+        NSPipe *inPipe = stdinData ? [NSPipe pipe] : nil;
+        task.standardInput = inPipe ?: [NSFileHandle fileHandleWithNullDevice];
         NSError *err = nil;
         if (![task launchAndReturnError:&err]) return false;
-        if (inPipe && stdinData) {
-            [[inPipe fileHandleForWriting] writeData:stdinData];
-            [[inPipe fileHandleForWriting] closeFile];
+        dispatch_source_t limit = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+        dispatch_source_set_timer(limit, dispatch_time(DISPATCH_TIME_NOW, timeoutSec * static_cast<int64_t>(NSEC_PER_SEC)),
+                                  DISPATCH_TIME_FOREVER, NSEC_PER_SEC / 10);
+        dispatch_source_set_event_handler(limit, ^{ if (task.running) kill(task.processIdentifier, SIGKILL); });
+        dispatch_resume(limit);
+        bool fed = true;
+        if (inPipe) {
+            fed = [[inPipe fileHandleForWriting] writeData:stdinData error:&err];
+            [[inPipe fileHandleForWriting] closeAndReturnError:nil];
         }
-        NSData *out = [[outPipe fileHandleForReading] readDataToEndOfFile];
-        (void)[[errPipe fileHandleForReading] readDataToEndOfFile];
+        NSData *out = [[outPipe fileHandleForReading] readDataToEndOfFileAndReturnError:&err];
         [task waitUntilExit];
+        dispatch_source_cancel(limit);
         if (outStdout) {
-            if (out && out.length > 0) {
-                outStdout->assign(static_cast<const char *>(out.bytes), out.length);
-            } else {
-                outStdout->clear();
-            }
+            outStdout->clear();
+            if (out.length > 0) outStdout->assign(static_cast<const char *>(out.bytes), out.length);
         }
-        return task.terminationStatus == 0;
+        return fed && task.terminationReason == NSTaskTerminationReasonExit && task.terminationStatus == 0;
     }
 }
 
+// Asked of authd directly: PianoMonitor waits 60 ms for a status, too little for a program run each time.
 inline bool isAuthDbEnabled() {
     @autoreleasepool {
-        std::string xml;
-        if (!runTask(@"/usr/bin/security", @[@"authorizationdb", @"read", @"system.login.console"], nil, &xml) || xml.empty()) {
-            return false;
-        }
-        NSData *data = [NSData dataWithBytes:xml.data() length:xml.size()];
-        NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
-        if (![plist isKindOfClass:[NSDictionary class]]) return false;
-        NSArray *mechs = plist[@"mechanisms"];
-        if (![mechs isKindOfClass:[NSArray class]]) return false;
-        return [mechs containsObject:@(kPluginMechanism)];
+        CFDictionaryRef raw = nullptr;
+        if (AuthorizationRightGet("system.login.console", &raw) != errAuthorizationSuccess || !raw) return false;
+        NSDictionary *rule = CFBridgingRelease(raw);
+        NSArray *mechs = rule[@"mechanisms"];
+        return [mechs isKindOfClass:[NSArray class]] && [mechs containsObject:@(kPluginMechanism)];
     }
+}
+
+// Load the plugin as SecurityAgentHelper will, in a process of its own: a bundle this kernel does not trust, half of one, or one
+// that misses a symbol must never become the only way through the login window.
+inline bool pluginUsable(int timeoutSec = 20) {
+    if (access(kPluginProgram, R_OK | X_OK) != 0) return false;
+    if (access(kCtlProgram, X_OK) != 0) return true;
+    return runTask(@(kCtlProgram), @[@"probe-plugin"], nil, nil, timeoutSec);
 }
 
 inline void publishUnlockNotifyState(bool authdbEnabled) {
@@ -457,6 +477,7 @@ inline void publishUnlockNotifyState(bool authdbEnabled) {
         (void)notify_post(kNotifyStateName);
         (void)notify_cancel(tok);
     }
+    (void)notify_post(kChangedNotifyName);
 }
 
 inline bool getAutoLoginUser(std::string &outUser) {
@@ -570,12 +591,12 @@ inline bool ensureAuthDbBackup(const char *right, const char *backupPath, std::s
             return false;
         }
         struct stat bakSt = {};
-        if (lstat(backupPath, &bakSt) == 0) {
-            if (S_ISREG(bakSt.st_mode) && bakSt.st_size > 0) return true;
+        const bool haveBackup = lstat(backupPath, &bakSt) == 0;
+        if (haveBackup && !(S_ISREG(bakSt.st_mode) && bakSt.st_size > 0)) {
             errMsg = std::string("backup path ") + backupPath +
                      " exists but is not a non-empty regular file; refusing to reuse";
             return false;
-        } else if (errno != ENOENT) {
+        } else if (!haveBackup && errno != ENOENT) {
             errMsg = std::string("lstat ") + backupPath + " failed: " + std::strerror(errno);
             return false;
         }
@@ -588,10 +609,14 @@ inline bool ensureAuthDbBackup(const char *right, const char *backupPath, std::s
             return false;
         }
 
-        if (std::strcmp(right, "system.login.console") == 0) {
+        if (std::strcmp(right, "system.login.console") != 0) {
+            if (haveBackup) return true;
+        } else {
             piano_unlock::AuthDbBackupPlan plan = piano_unlock::planConsoleBackup(
-                false, xml, kStockMechanism, kPluginMechanism);
-            if (plan.action != piano_unlock::AuthDbBackupAction::CreateFromCurrent) {
+                haveBackup, xml, kStockMechanism, kPluginMechanism);
+            if (plan.action == piano_unlock::AuthDbBackupAction::UseExistingBackup) return true;
+            if (plan.action != piano_unlock::AuthDbBackupAction::CreateFromCurrent &&
+                plan.action != piano_unlock::AuthDbBackupAction::RefreshFromCurrent) {
                 errMsg = std::string("refusing to snapshot ") + right + " as pristine backup: " +
                          (plan.reason ? plan.reason : "unrecognized authorizationdb");
                 return false;
@@ -623,8 +648,8 @@ inline bool ensureAuthDbBackup(const char *right, const char *backupPath, std::s
 
 inline bool enableAuthDb(std::string &errMsg, bool keepAutoLogin = false) {
     @autoreleasepool {
-        if (access(kPluginBundle, R_OK) != 0) {
-            errMsg = "PianoUnlock.bundle is not installed in /Library/Security/SecurityAgentPlugins/";
+        if (!pluginUsable()) {
+            errMsg = "PianoUnlock.bundle is not installed in /Library/Security/SecurityAgentPlugins/ or does not load";
             return false;
         }
         piano_unlock::VaultEnvelope env;
@@ -681,6 +706,12 @@ inline bool enableAuthDb(std::string &errMsg, bool keepAutoLogin = false) {
             errMsg = "Failed to serialize modified system.login.console plist";
             return false;
         }
+        // Someone is logged in already: the cold-boot login of this boot is spent, or the first lock would open by itself.
+        if (!markBootAutoLoginDone()) {
+            errMsg = "could not record this boot's automatic login as used";
+            return false;
+        }
+        (void)saveUiGuard(0u);
         if (!runTask(@"/usr/bin/security", @[@"authorizationdb", @"write", @"system.login.console"], xml, nil)) {
             errMsg = "security authorizationdb write system.login.console failed";
             return false;
@@ -694,15 +725,25 @@ inline bool enableAuthDb(std::string &errMsg, bool keepAutoLogin = false) {
     }
 }
 
+// The copy of the console rule, only if it can log someone in: a damaged one must not be written back.
+inline NSData *stockConsoleBackup() {
+    NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%s/system.login.console.plist", kBackupDir]];
+    if (!data) return nil;
+    NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
+    NSArray *mechs = [plist isKindOfClass:[NSDictionary class]] ? plist[@"mechanisms"] : nil;
+    const bool stock = [mechs isKindOfClass:[NSArray class]] && [mechs containsObject:@(kStockMechanism)] &&
+                       ![mechs containsObject:@(kPluginMechanism)];
+    return stock ? data : nil;
+}
+
 inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg, const std::string &autoLoginUser = "") {
     @autoreleasepool {
-        NSString *bakConsole = [NSString stringWithFormat:@"%s/system.login.console.plist", kBackupDir];
         NSString *bakSS = [NSString stringWithFormat:@"%s/system.login.screensaver.plist", kBackupDir];
-        NSData *cData = [NSData dataWithContentsOfFile:bakConsole];
+        NSData *cData = stockConsoleBackup();
         NSData *sData = [NSData dataWithContentsOfFile:bakSS];
 
         if (!cData) {
-            // Clean synthesized fallback if pristine backup plist was removed
+            // Clean synthesized fallback if the pristine backup plist was removed or damaged
             std::string liveXml;
             if (runTask(@"/usr/bin/security", @[@"authorizationdb", @"read", @"system.login.console"], nil, &liveXml) &&
                 !liveXml.empty()) {
@@ -738,11 +779,9 @@ inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg, const std
             errMsg = "Failed to restore system.login.console";
             return false;
         }
-        if (sData) {
-            if (!runTask(@"/usr/bin/security", @[@"authorizationdb", @"write", @"system.login.screensaver"], sData, nil)) {
-                errMsg = "Failed to restore system.login.screensaver";
-                return false;
-            }
+        // Piano never writes the screensaver rule, so a failure here leaves login as it should be.
+        if (sData && !runTask(@"/usr/bin/security", @[@"authorizationdb", @"write", @"system.login.screensaver"], sData, nil)) {
+            errMsg = "system.login.screensaver could not be written back";
         }
         if (reenableAutoLogin) {
             setAutoLogin(true, autoLoginUser);

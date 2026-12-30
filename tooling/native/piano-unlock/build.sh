@@ -38,6 +38,7 @@ INPUT_STAMP="$(
     printf 'sdk=%s\n' "$SDK"
     /usr/bin/shasum -a 256 \
       "$SRC_DIR/build.sh" \
+      "$SRC_DIR/PianoUnlockClient.h" \
       "$SRC_DIR/PianoUnlockCore.h" \
       "$SRC_DIR/PianoUnlockSystem.h" \
       "$SRC_DIR/piano-unlockd.mm" \

@@ -119,7 +119,7 @@ static void testCryptoHashAndPbkdf2() {
     CHECK(!validateEnrollIterations(149999u), "149999 iterations rejected for enrollment");
     CHECK(validateEnrollIterations(150000u), "150000 iterations accepted for enrollment");
     CHECK(validateEnrollIterations(300000u), "300000 iterations accepted for enrollment");
-    CHECK(!validateEnrollIterations(5000001u), "excessive >5M iterations rejected");
+    CHECK(!validateEnrollIterations(1000001u), "a count that outlasts the plugin's verify timeout is rejected");
 
     ++gPassed;
 }
@@ -588,9 +588,15 @@ static void testAuthDbBackupPlanning() {
               AuthDbBackupAction::RefuseAlreadyModified,
           "contaminated both-mechanisms DB -> RefuseAlreadyModified");
 
+    CHECK(planConsoleBackup(true, stock, kStockMechanism, kPluginMechanism).action ==
+              AuthDbBackupAction::RefreshFromCurrent,
+          "a stock database is snapshotted again over an older backup");
+    CHECK(planConsoleBackup(true, modified, kStockMechanism, kPluginMechanism).action ==
+              AuthDbBackupAction::UseExistingBackup,
+          "a modified database never replaces the backup");
     CHECK(planConsoleBackup(true, "", kStockMechanism, kPluginMechanism).action ==
               AuthDbBackupAction::UseExistingBackup,
-          "existing backup always reused");
+          "unreadable database keeps the existing backup");
     CHECK(planConsoleBackup(false, "", kStockMechanism, kPluginMechanism).action ==
               AuthDbBackupAction::InvalidCurrent,
           "empty current plist -> InvalidCurrent");
@@ -619,6 +625,8 @@ static void testPeerRights() {
           "look-alike in /var/tmp rejected");
     CHECK(!peerRights(92u, "/tmp/System/Library/SecurityAgent.bundle/SecurityAgentHelper-arm64").lockScreen,
           "prefix spoof rejected");
+    CHECK(!peerRights(92u, "/System/Volumes/Data/tmp/SecurityAgentHelper-arm64").lockScreen,
+          "the writable Data volume under /System is not the system");
     CHECK(!peerRights(501u, helper).lockScreen, "person UID running helper rejected");
     CHECK(!mayTrySecret(peerRights(501u, monitor)), "PianoMonitor cannot brute-force secrets");
     CHECK(!mayTrySecret(peerRights(501u, "")), "unidentified person process cannot verify secrets");
@@ -712,6 +720,19 @@ static void testLockScreenGracePeriodPolicy() {
               "expired grace + awake display switches immediately to PianoUnlock");
     }
 
+    // 4b. Keybag still unlocked after the grace period: no one-second polling in the dark
+    {
+        LockGraceInput in;
+        in.authdbEnabled = true;
+        in.sessionScreenLocked = true;
+        in.keybagState = KeybagLockState::Unlocked;
+        in.gracePeriodSec = 60ULL;
+        in.lockedElapsedSec = 65ULL;
+        CHECK(evaluateLockGrace(in).action == LockGraceAction::WaitGraceTimer, "awake panel keeps the 1 s look");
+        in.displayAsleep = true;
+        CHECK(evaluateLockGrace(in).action == LockGraceAction::DeferUntilDisplayWake, "dark panel waits for the wake");
+    }
+
     // 5. Immediate password setting (gracePeriodSec == 0) + awake display -> immediate switch
     {
         LockGraceInput in;
@@ -745,6 +766,61 @@ static void testLockScreenGracePeriodPolicy() {
     ++gPassed;
 }
 
+// -----------------------------------------------------------------------------
+// Suite 12: JSON members, escapes and values that look like names
+// -----------------------------------------------------------------------------
+static void testJsonMembers() {
+    std::string out;
+    // Every byte a password can hold makes the round trip
+    std::string all;
+    for (int c = 1; c < 256; ++c) all.push_back(static_cast<char>(c));
+    CHECK(json_detail::findJsonString("{\"password\":\"" + json_detail::escape(all) + "\"}", "password", out) && out == all,
+          "bytes 1..255 round-trip");
+    // What other encoders write: NSJSONSerialization's \/ and Python's \uXXXX
+    CHECK(json_detail::findJsonString("{\"p\":\"a\\/b\\n\\u00e9\\u4e2d\\ud83d\\ude00\"}", "p", out) &&
+              out == "a/b\n\xc3\xa9\xe4\xb8\xad\xf0\x9f\x98\x80",
+          "escapes of other encoders");
+    out = "kept";
+    for (const char *bad : {"{\"p\":\"\\u0000\"}", "{\"p\":\"\\ud83d\"}", "{\"p\":\"\\ude00\"}", "{\"p\":\"\\x\"}", "{\"p\":\"\\u12\"}",
+                            "{\"p\":\"open", "{\"p\":\"open\\", "{\"p\":", "{\"p\"", "{", "", "\"p\":\"x\"", "{\"p\":1}"}) {
+        CHECK(!json_detail::findJsonString(bad, "p", out) && out == "kept", bad);
+    }
+    // A value equal to a member's name is not that member
+    const std::string req = "{\"cmd\":\"setup_pin\",\"username\":\"secret\",\"password\":\"pin\",\"secret\":\"1234\"}";
+    CHECK(json_detail::findJsonString(req, "secret", out) && out == "1234", "username \"secret\" does not hide the PIN");
+    CHECK(json_detail::findJsonString(req, "password", out) && out == "pin", "password member");
+    // Nested members are not the outer object's
+    uint64_t n = 0;
+    CHECK(!json_detail::findJsonU64("{\"a\":{\"n\":1},\"b\":[{\"n\":2}]}", "n", n), "nested member not found at the top");
+    CHECK(json_detail::findJsonU64("{\"a\":{\"n\":1},\"b\":[1,\"n\"],\"n\":3}", "n", n) && n == 3u, "top member after nested ones");
+    ++gPassed;
+}
+
+// -----------------------------------------------------------------------------
+// Suite 13: No way to lock the owner out
+// -----------------------------------------------------------------------------
+static void testNoLockout() {
+    CHECK(nativePasswordRejected(true, false, "wrong_password"), "a password the daemon knows to be wrong is refused");
+    CHECK(!nativePasswordRejected(true, true, ""), "a right one passes");
+    CHECK(!nativePasswordRejected(false, false, ""), "no daemon: builtin:authenticate decides");
+    for (const char *err : {"unauthorized", "verify_unavailable", "bad_request", "unknown_cmd", ""}) {
+        CHECK(!nativePasswordRejected(true, false, err), err);
+    }
+
+    CHECK(!uiGuardTripped(0u) && !uiGuardTripped(1u) && uiGuardTripped(2u) && uiGuardTripped(50u),
+          "the third start after two that never came up gets the plain prompt");
+
+    // Another account's enrollment drops slots that are bound to the first name and could never open again
+    VaultEnvelope v;
+    v.username = "alice";
+    v.pinSlot.enabled = v.patternSlot.enabled = true;
+    setVaultUser(v, "alice");
+    CHECK(v.pinSlot.enabled && v.patternSlot.enabled, "the same account keeps both slots");
+    setVaultUser(v, "bob");
+    CHECK(v.username == "bob" && !v.pinSlot.enabled && !v.patternSlot.enabled, "another account starts clean");
+    ++gPassed;
+}
+
 int main() {
     testCryptoHashAndPbkdf2();
     testAes256GcmVectors();
@@ -757,12 +833,14 @@ int main() {
     testAuthDbBackupPlanning();
     testPeerRights();
     testLockScreenGracePeriodPolicy();
+    testJsonMembers();
+    testNoLockout();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "PIANO UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: piano-unlock unlock_host_test (%d/11 suites: SHA256/PBKDF2-150k + AES-256-GCM + PIN + Pattern + Vault + ExpLockout + DevAutoLogin + Piano3200x2136Display + AuthDbBackup + PeerRights + LockGrace + ASan/UBSan)\n",
+    std::printf("PASS: piano-unlock unlock_host_test (%d/13 suites: SHA256/PBKDF2-150k + AES-256-GCM + PIN + Pattern + Vault + ExpLockout + DevAutoLogin + Piano3200x2136Display + AuthDbBackup + PeerRights + LockGrace + JSON + NoLockout + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }

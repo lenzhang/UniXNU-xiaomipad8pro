@@ -37,7 +37,8 @@ enum PianoHandedness: String, CaseIterable {
 }
 
 struct PianoUnlockStatusModel {
-    var username: String = "macos"
+    var username: String = ""
+    var accounts: [String] = []
     var pinEnabled: Bool = true
     var pinLength: Int = 4
     var patternEnabled: Bool = false
@@ -61,6 +62,7 @@ struct PianoUnlockStatusModel {
             return m
         }
         if let u = dict["username"] as? String, !u.isEmpty { m.username = u }
+        if let a = dict["accounts"] as? [String] { m.accounts = a }
         if let v = dict["pinEnabled"] as? Bool { m.pinEnabled = v }
         if let v = dict["pinLength"] as? Int, v >= 4 && v <= 8 { m.pinLength = v }
         if let v = dict["patternEnabled"] as? Bool { m.patternEnabled = v }
@@ -694,18 +696,37 @@ struct PianoUnlockRootView: View {
                 .foregroundStyle(.white)
                 .shadow(color: .black.opacity(0.42), radius: 8, y: 2)
 
-            HStack(spacing: 8) {
-                Image(systemName: isUnlocked ? "lock.open.fill" : "lock.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92))
-                Text(status.username)
-                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+            // The system password is for any account: a tap goes to the next one.
+            if mode == .nativePassword && status.accounts.count > 1 && !isUnlocked {
+                Button(action: nextAccount) { accountCapsule(symbol: "person.2.fill") }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+            } else {
+                accountCapsule(symbol: isUnlocked ? "lock.open.fill" : "lock.fill")
             }
-            .foregroundStyle(.white.opacity(0.92))
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-            .glassEffect(.clear.tint(.black.opacity(0.18)), in: Capsule())
         }
+    }
+
+    private func nextAccount() {
+        guard !isVerifying else { return }
+        let at = status.accounts.firstIndex(of: status.username) ?? -1
+        status.username = status.accounts[(at + 1) % status.accounts.count]
+        nativePassword = ""
+    }
+
+    private func accountCapsule(symbol: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.92))
+            Text(status.username)
+                .font(.system(size: 15, weight: .semibold, design: .rounded))
+        }
+        .foregroundStyle(.white.opacity(0.92))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .contentShape(Capsule())
+        .glassEffect(.clear.tint(.black.opacity(0.18)), in: Capsule())
     }
 
     @ViewBuilder
@@ -983,6 +1004,7 @@ struct PianoUnlockRootView: View {
                         title: returnToPattern ? "返回手势" : "返回 PIN"
                     ) {
                         nativePassword = ""
+                        status.username = initialStatus.username
                         let target: PianoUnlockMode = returnToPattern ? .pattern : .pin
                         mode = target
                         syncOskForMode(target)

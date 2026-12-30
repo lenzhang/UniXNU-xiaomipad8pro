@@ -36,6 +36,7 @@ namespace piano_unlock {
 constexpr uint32_t kVaultVersion            = 1u;
 constexpr uint32_t kDefaultPbkdf2Iters      = 150000u;
 constexpr uint32_t kMinEnrollPbkdf2Iters    = 150000u; // Enforced on production vault enrollment
+constexpr uint32_t kMaxEnrollPbkdf2Iters    = 1000000u; // A guess must finish well inside the plugin's verify timeout
 constexpr uint32_t kMinPbkdf2Iters          = 10000u;  // Floor accepted by low-level primitive / fast vectors
 constexpr size_t   kSaltLen                 = 16u;
 constexpr size_t   kIvLen                   = 12u;
@@ -717,8 +718,18 @@ struct VaultEnvelope {
     VaultSlot   patternSlot;
 };
 
+// Both slots are bound to the account name, so another account's enrollment drops what the first one had: a slot that can
+// never open again would otherwise only count failures towards the lockout.
+inline void setVaultUser(VaultEnvelope &v, const std::string &username) {
+    if (v.username != username) {
+        v.pinSlot = VaultSlot{};
+        v.patternSlot = VaultSlot{};
+    }
+    v.username = username;
+}
+
 inline bool validateEnrollIterations(uint32_t iterations) {
-    return iterations >= kMinEnrollPbkdf2Iters && iterations <= 5000000u;
+    return iterations >= kMinEnrollPbkdf2Iters && iterations <= kMaxEnrollPbkdf2Iters;
 }
 
 inline std::string makeVaultAad(const std::string &username,
@@ -794,95 +805,186 @@ inline bool decryptSlot(const VaultSlot &slot,
 // -----------------------------------------------------------------------------
 namespace json_detail {
 
+// Everything that can carry a password reserves its final size first, so growth never leaves a copy behind in freed memory.
 inline std::string escape(const std::string &s) {
+    static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
-    out.reserve(s.size() + 2);
+    out.reserve(s.size() * 6u + 1u);
     for (char c : s) {
-        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(c); }
-        else if (static_cast<unsigned char>(c) >= 0x20u) out.push_back(c);
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (c == '"' || c == '\\') {
+            out.push_back('\\');
+            out.push_back(c);
+        } else if (u < 0x20u) {
+            out += "\\u00";
+            out.push_back(kHex[u >> 4]);
+            out.push_back(kHex[u & 0x0fu]);
+        } else {
+            out.push_back(c);
+        }
     }
     return out;
 }
 
-inline bool findJsonString(const std::string &json, const std::string &key, std::string &out) {
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return false;
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+inline size_t skipSpace(const std::string &json, size_t pos) {
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+    return pos;
+}
+
+inline bool readHex4(const std::string &json, size_t pos, uint32_t &out) {
+    if (pos > json.size() || json.size() - pos < 4u) return false;
+    out = 0u;
+    for (size_t i = 0; i < 4u; ++i) {
+        const int n = hexNibble(json[pos + i]);
+        if (n < 0) return false;
+        out = (out << 4) | static_cast<uint32_t>(n);
+    }
+    return true;
+}
+
+inline void appendUtf8(std::string &out, uint32_t cp) {
+    if (cp < 0x80u) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800u) {
+        out.push_back(static_cast<char>(0xc0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
+    } else if (cp < 0x10000u) {
+        out.push_back(static_cast<char>(0xe0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
+    } else {
+        out.push_back(static_cast<char>(0xf0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
+    }
+}
+
+// The position after the string that opens at json[pos], or npos.
+inline size_t endOfString(const std::string &json, size_t pos) {
+    for (++pos; pos < json.size(); ++pos) {
+        if (json[pos] == '\\') ++pos;
+        else if (json[pos] == '"') return pos + 1u;
+    }
+    return std::string::npos;
+}
+
+// Decode the string that opens at json[pos], with all of JSON's escapes. U+0000 and lone surrogates are refused.
+inline bool decodeString(const std::string &json, size_t pos, std::string &out) {
     if (pos >= json.size() || json[pos] != '"') return false;
-    ++pos;
+    const size_t end = endOfString(json, pos);
+    if (end == std::string::npos) return false;
     std::string val;
-    while (pos < json.size()) {
-        char c = json[pos++];
-        if (c == '\\') {
-            if (pos >= json.size()) return false;
-            val.push_back(json[pos++]);
-        } else if (c == '"') {
-            out = val;
-            return true;
-        } else {
-            val.push_back(c);
+    val.reserve(end - pos);
+    bool ok = true;
+    for (size_t i = pos + 1u; ok && i < end - 1u; ++i) {
+        if (json[i] != '\\') { val.push_back(json[i]); continue; }
+        switch (json[++i]) {
+            case '"': case '\\': case '/': val.push_back(json[i]); break;
+            case 'b': val.push_back('\b'); break;
+            case 'f': val.push_back('\f'); break;
+            case 'n': val.push_back('\n'); break;
+            case 'r': val.push_back('\r'); break;
+            case 't': val.push_back('\t'); break;
+            case 'u': {
+                uint32_t cp = 0u, low = 0u;
+                ok = readHex4(json, i + 1u, cp) && cp != 0u && (cp < 0xdc00u || cp > 0xdfffu);
+                i += 4u;
+                if (ok && cp >= 0xd800u && cp <= 0xdbffu) {
+                    ok = json.compare(i + 1u, 2u, "\\u") == 0 && readHex4(json, i + 3u, low) && low >= 0xdc00u && low <= 0xdfffu;
+                    cp = 0x10000u + ((cp - 0xd800u) << 10) + (low - 0xdc00u);
+                    i += 6u;
+                }
+                if (ok) appendUtf8(val, cp);
+                break;
+            }
+            default: ok = false;
         }
     }
-    return false;
+    if (ok) {
+        secureZeroString(out);
+        out.reserve(val.size());
+        out.append(val);
+    }
+    secureZeroString(val);
+    return ok;
+}
+
+// Where the value of the top-level member KEY starts, or npos. It walks the tokens: a value that happens to read "secret" or
+// "password" is never taken for the member of that name.
+inline size_t findValue(const std::string &json, const std::string &key) {
+    const size_t npos = std::string::npos;
+    size_t pos = skipSpace(json, 0u);
+    if (pos >= json.size() || json[pos] != '{') return npos;
+    int depth = 0;
+    bool wantKey = false;
+    while (pos < json.size()) {
+        const char c = json[pos];
+        if (c == '"') {
+            const size_t end = endOfString(json, pos);
+            if (end == npos) return npos;
+            if (depth == 1 && wantKey) {
+                const size_t colon = skipSpace(json, end);
+                if (colon >= json.size() || json[colon] != ':') return npos;
+                if (end - pos - 2u == key.size() && json.compare(pos + 1u, key.size(), key) == 0) {
+                    const size_t value = skipSpace(json, colon + 1u);
+                    return value < json.size() ? value : npos;
+                }
+                wantKey = false;
+                pos = colon + 1u;
+            } else {
+                pos = end;
+            }
+            continue;
+        }
+        if (c == '{' || c == '[') {
+            ++depth;
+            wantKey = (c == '{');
+        } else if (c == '}' || c == ']') {
+            if (--depth <= 0) return npos;
+        } else if (c == ',') {
+            wantKey = true;
+        }
+        ++pos;
+    }
+    return npos;
+}
+
+inline bool findJsonString(const std::string &json, const std::string &key, std::string &out) {
+    return decodeString(json, findValue(json, key), out);
 }
 
 inline bool findJsonU64(const std::string &json, const std::string &key, uint64_t &out) {
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return false;
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
-    if (pos >= json.size() || !std::isdigit(static_cast<unsigned char>(json[pos]))) return false;
-    char *end = nullptr;
-    unsigned long long v = std::strtoull(json.c_str() + pos, &end, 10);
-    if (!end || end == json.c_str() + pos) return false;
-    out = static_cast<uint64_t>(v);
+    const size_t pos = findValue(json, key);
+    if (pos == std::string::npos || !std::isdigit(static_cast<unsigned char>(json[pos]))) return false;
+    out = static_cast<uint64_t>(std::strtoull(json.c_str() + pos, nullptr, 10));
     return true;
 }
 
 inline bool findJsonBool(const std::string &json, const std::string &key, bool &out) {
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
+    const size_t pos = findValue(json, key);
     if (pos == std::string::npos) return false;
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
     if (json.compare(pos, 4, "true") == 0)  { out = true;  return true; }
     if (json.compare(pos, 5, "false") == 0) { out = false; return true; }
     return false;
 }
 
 inline bool extractJsonObject(const std::string &json, const std::string &key, std::string &outObj) {
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return false;
-    pos = json.find('{', pos + pat.size());
-    if (pos == std::string::npos) return false;
+    const size_t pos = findValue(json, key);
+    if (pos == std::string::npos || json[pos] != '{') return false;
     int depth = 0;
-    bool inStr = false;
-    for (size_t i = pos; i < json.size(); ++i) {
-        char c = json[i];
-        if (inStr) {
-            if (c == '\\') { ++i; continue; }
-            if (c == '"') inStr = false;
-        } else {
-            if (c == '"') inStr = true;
-            else if (c == '{') ++depth;
-            else if (c == '}') {
-                --depth;
-                if (depth == 0) {
-                    outObj = json.substr(pos, i - pos + 1u);
-                    return true;
-                }
-            }
+    for (size_t i = pos; i < json.size();) {
+        if (json[i] == '"') {
+            i = endOfString(json, i);
+            if (i == std::string::npos) return false;
+            continue;
         }
+        if (json[i] == '{') ++depth;
+        else if (json[i] == '}' && --depth == 0) {
+            outObj = json.substr(pos, i - pos + 1u);
+            return true;
+        }
+        ++i;
     }
     return false;
 }
@@ -1087,12 +1189,30 @@ inline bool parseLockoutJson(const std::string &json, LockoutState &out) {
     if (!json_detail::findJsonU64(json, "lastAttemptEpoch", la)) return false;
     (void)json_detail::findJsonU64(json, "lastCooldownSec", lc);
     if (!json_detail::findJsonBool(json, "forceNativePassword", fn)) return false;
-    out.failCount = static_cast<uint32_t>(fc);
+    out.failCount = static_cast<uint32_t>(std::min<uint64_t>(fc, kLockoutForceNativeFails));
     out.lockoutUntilEpoch = static_cast<int64_t>(lu);
     out.lastAttemptEpoch = static_cast<int64_t>(la);
     out.lastCooldownSec = static_cast<uint32_t>(lc);
     out.forceNativePassword = fn;
     return true;
+}
+
+// -----------------------------------------------------------------------------
+// Unlock UI Crash Guard
+// -----------------------------------------------------------------------------
+// piano-unlockd counts the times the plugin started its UI and never reported it alive. A UI that crashes or hangs takes
+// SecurityAgentHelper with it before anyone can type a password, every time. After this many in a row the plugin shows the plain
+// AppKit prompt and the stock login mechanism comes back.
+constexpr uint32_t kUiGuardMaxUnfinished = 2u;
+
+inline bool uiGuardTripped(uint32_t unfinishedStarts) {
+    return unfinishedStarts >= kUiGuardMaxUnfinished;
+}
+
+// Only the daemon's explicit "wrong_password" holds a system password back. No answer, an answer cut short, a peer it does not
+// know or an account OpenDirectory cannot judge: builtin:authenticate decides, as it does on a stock login window.
+inline bool nativePasswordRejected(bool replied, bool ok, const std::string &error) {
+    return replied && !ok && error == "wrong_password";
 }
 
 // -----------------------------------------------------------------------------
@@ -1161,9 +1281,11 @@ struct PeerRights {
 inline PeerRights peerRights(uint32_t uid, const std::string &program) {
     PeerRights r;
     const std::string systemPrefix = "/System/";
+    const std::string dataPrefix = "/System/Volumes/";   // the writable volumes are mounted there: not the sealed system
     const bool ofSystem = uid < kFirstPersonUid;
     r.root = (uid == 0u);
     r.lockScreen = ofSystem && program.compare(0, systemPrefix.size(), systemPrefix) == 0 &&
+                   program.compare(0, dataPrefix.size(), dataPrefix) != 0 &&
                    (program.find("SecurityAgent") != std::string::npos ||
                     program.find("authorizationhost") != std::string::npos);
     r.pianoMonitor = (program == kMonitorProgram);
@@ -1375,6 +1497,7 @@ inline bool authDbPlistContainsMechanism(const std::string &plistText,
 
 enum class AuthDbBackupAction {
     UseExistingBackup,
+    RefreshFromCurrent,
     CreateFromCurrent,
     RefuseAlreadyModified,
     InvalidCurrent,
@@ -1390,6 +1513,11 @@ inline AuthDbBackupPlan planConsoleBackup(bool backupExists,
                                           const std::string &stockMechanism,
                                           const std::string &pluginMechanism) {
     if (backupExists) {
+        // A stock database now is newer than the copy (macOS may have updated the rule since): writing the old copy back would undo it.
+        if (authDbPlistContainsMechanism(currentConsolePlist, stockMechanism) &&
+            !authDbPlistContainsMechanism(currentConsolePlist, pluginMechanism)) {
+            return {AuthDbBackupAction::RefreshFromCurrent, "stock authdb is current; snapshot it again"};
+        }
         return {AuthDbBackupAction::UseExistingBackup, "pristine backup already present"};
     }
     if (currentConsolePlist.empty()) {
@@ -1479,6 +1607,8 @@ inline LockGraceDecision evaluateLockGrace(const LockGraceInput &in) {
         } else {
             // Grace timer elapsed while MobileKeyBag still reports Unlocked: keep waiting a 1s poll
             // for MobileKeyBag to transition (or for user wake to auto-dismiss if MKB stays unlocked).
+            // Never while the panel is dark: the wake looks again.
+            if (in.displayAsleep) return {LockGraceAction::DeferUntilDisplayWake, 0ULL};
             return {LockGraceAction::WaitGraceTimer, 1ULL};
         }
     } else {

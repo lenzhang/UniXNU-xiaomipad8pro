@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, UniXNU contributors. All rights reserved.
+//
+// The real PianoUnlockMechanism.mm on the host, between a fake authd and a fake piano-unlockd: whatever the daemon does, the
+// mechanism must show a way to log in, in bounded time, as often as authd asks. The SwiftUI view is a stub that keeps the
+// callbacks; no window is ordered in and no display is touched.
+
+#import <Cocoa/Cocoa.h>
+#import <objc/runtime.h>
+#import <Security/AuthorizationPlugin.h>
+
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#include "PianoUnlockBridge.h"
+#include "PianoUnlockClient.h"
+
+extern "C" OSStatus AuthorizationPluginCreate(const AuthorizationCallbacks *, AuthorizationPluginRef *, const AuthorizationPluginInterface **);
+
+static int gViews, gModals, gAllowed, gDeactivated;
+static std::string gUser, gPassword, gStatus;
+static void (^gVerifyPin)(NSString *, PianoUnlockVerifyCallback);
+static void (^gVerifyNative)(NSString *, NSString *, PianoUnlockVerifyCallback);
+
+NSView *PianoCreateUnlockRootView(NSString *status, void (^pin)(NSString *, PianoUnlockVerifyCallback),
+                                  void (^)(NSString *, PianoUnlockVerifyCallback),
+                                  void (^native)(NSString *, NSString *, PianoUnlockVerifyCallback),
+                                  void (^)(NSString *, NSString *, BOOL), void (^)(PianoUnlockStatusCallback),
+                                  void (^)(BOOL, PianoUnlockOskCallback)) {
+    ++gViews;
+    gStatus = status.UTF8String;
+    gVerifyPin = pin;
+    gVerifyNative = native;
+    return [[NSView alloc] init];
+}
+
+// The fake daemon
+static std::mutex gServerMutex;
+static std::function<std::string(const std::string &)> gAnswer;   // an empty answer: silence until the client gives up
+static std::atomic<int> gUiOk{0};
+
+static void serve() {
+    const int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr = {};
+    addr.sun_family = AF_UNIX;
+    strlcpy(addr.sun_path, piano_unlock_client::kSocketPaths[0], sizeof(addr.sun_path));
+    unlink(addr.sun_path);
+    if (bind(s, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0 || listen(s, 16) != 0) abort();
+    std::thread([s] {
+        for (;;) {
+            const int c = accept(s, nullptr, nullptr);
+            if (c < 0) continue;
+            std::thread([c] {
+                int one = 1;
+                setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+                char buf[4096];
+                const ssize_t n = read(c, buf, sizeof(buf));
+                const std::string req(buf, n > 0 ? static_cast<size_t>(n) : 0u);
+                std::string cmd, reply;
+                (void)piano_unlock::json_detail::findJsonString(req, "cmd", cmd);
+                if (cmd == "ui_ok") ++gUiOk;
+                {
+                    std::lock_guard<std::mutex> lock(gServerMutex);
+                    reply = gAnswer(cmd);
+                }
+                if (reply.empty()) {
+                    while (read(c, buf, sizeof(buf)) > 0) {}
+                    sleep(12);
+                } else {
+                    (void)write(c, reply.data(), reply.size());
+                }
+                close(c);
+            }).detach();
+        }
+    }).detach();
+}
+
+static void answer(std::function<std::string(const std::string &)> f) {
+    std::lock_guard<std::mutex> lock(gServerMutex);
+    gAnswer = std::move(f);
+}
+
+static bool pump(double seconds, bool (^until)(void)) {
+    NSDate *end = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    while (!until() && end.timeIntervalSinceNow > 0) {
+        [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
+    return until();
+}
+
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); _exit(1); } } while (0)
+
+static OSStatus setResult(AuthorizationEngineRef, AuthorizationResult r) {
+    if (r == kAuthorizationResultAllow) ++gAllowed;
+    return noErr;
+}
+static OSStatus setContext(AuthorizationEngineRef, AuthorizationString key, AuthorizationContextFlags, const AuthorizationValue *v) {
+    const std::string value(static_cast<const char *>(v->data), v->length ? v->length - 1 : 0);
+    if (strcmp(key, kAuthorizationEnvironmentUsername) == 0) gUser = value;
+    if (strcmp(key, kAuthorizationEnvironmentPassword) == 0) gPassword = value;
+    return noErr;
+}
+static OSStatus didDeactivate(AuthorizationEngineRef) { ++gDeactivated; return noErr; }
+
+static const AuthorizationPluginInterface *gPlugin;
+static AuthorizationMechanismRef gMech;
+
+// authd's call comes on a thread that is not the main one. The seconds it took.
+static double invoke() {
+    static std::atomic<bool> done;
+    done = false;
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        gPlugin->MechanismInvoke(gMech);
+        done = true;
+    });
+    pump(60, ^{ return done.load(); });
+    return static_cast<double>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e9;
+}
+
+static std::string kStatus = "{\"ok\":true,\"username\":\"alice\",\"pinEnabled\":true,\"pinLength\":4}\n";
+
+static std::string healthy(const std::string &cmd) {
+    if (cmd == "status") return kStatus;
+    if (cmd == "ui_begin") return "{\"ok\":true,\"plainPrompt\":false}\n";
+    if (cmd == "verify_pin") return "{\"ok\":true,\"username\":\"alice\",\"password\":\"p\\\"w\\u0001\"}\n";
+    if (cmd == "try_boot_autologin") return "{\"ok\":false,\"error\":\"boot_arg_disabled\"}\n";
+    return "{\"ok\":true}\n";
+}
+
+int main() {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        for (SEL sel : {@selector(makeKeyAndOrderFront:), @selector(orderFrontRegardless), @selector(orderFront:)}) {
+            method_setImplementation(class_getInstanceMethod([NSWindow class], sel), imp_implementationWithBlock(^(id, id) {}));
+        }
+        method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(activateIgnoringOtherApps:)),
+                                 imp_implementationWithBlock(^(id, BOOL) {}));
+        method_setImplementation(class_getInstanceMethod([NSAlert class], @selector(runModal)), imp_implementationWithBlock(^NSModalResponse(NSAlert *a) {
+            ++gModals;
+            for (NSView *v in a.accessoryView.subviews) {
+                if ([v isKindOfClass:[NSSecureTextField class]]) static_cast<NSTextField *>(v).stringValue = @"typed";
+            }
+            return NSAlertFirstButtonReturn;
+        }));
+
+        AuthorizationCallbacks callbacks = {};
+        callbacks.version = kAuthorizationCallbacksVersion;
+        callbacks.SetResult = setResult;
+        callbacks.SetContextValue = setContext;
+        callbacks.DidDeactivate = didDeactivate;
+        AuthorizationPluginRef plugin = nullptr;
+        CHECK(AuthorizationPluginCreate(&callbacks, &plugin, &gPlugin) == noErr, "plugin create");
+        CHECK(gPlugin->MechanismCreate(plugin, reinterpret_cast<AuthorizationEngineRef>(&callbacks), "pin", &gMech) == noErr, "mechanism create");
+
+        // 1. No daemon at all
+        unlink(piano_unlock_client::kSocketPaths[0]);
+        double took = invoke();
+        CHECK(took < 5.0, "no daemon: invoke must not hold the login window");
+        CHECK(pump(5, ^{ return gViews == 1; }), "no daemon: the UI comes up");
+        bool force = false;
+        std::string user;
+        CHECK(piano_unlock::json_detail::findJsonBool(gStatus, "forceNativePassword", force) && force, "no daemon: system password");
+        CHECK(piano_unlock::json_detail::findJsonString(gStatus, "username", user) && getpwnam(user.c_str()),
+              "no daemon: a real account of this Mac, not a fixed name");
+        CHECK(gStatus.find("\"" + std::string(getpwuid(getuid())->pw_name) + "\"", gStatus.find("\"accounts\"")) != std::string::npos,
+              "the accounts are offered");
+        gVerifyNative(@(user.c_str()), @"typo", nil);
+        CHECK(pump(10, ^{ return gAllowed == 1; }) && gUser == user && gPassword == "typo", "no daemon: builtin:authenticate decides");
+
+        // 2. It refuses, and authd invokes the same mechanism again
+        (void)invoke();
+        CHECK(pump(5, ^{ return gViews == 2; }), "a second invocation shows the UI again");
+        gVerifyNative(@(user.c_str()), @"right", nil);
+        CHECK(pump(10, ^{ return gAllowed == 2; }) && gPassword == "right", "and accepts a password again");
+
+        // 3. A daemon that takes the connection and never answers
+        answer([](const std::string &) { return std::string(); });
+        serve();
+        took = invoke();
+        CHECK(took < 6.0, "wedged daemon: invoke must not hold the login window");
+        CHECK(pump(5, ^{ return gViews == 3; }), "wedged daemon: the UI comes up");
+
+        // 4. A healthy one: the PIN gives the exact password, and the UI reports itself alive
+        answer(healthy);
+        CHECK(invoke() < 1.0 && pump(5, ^{ return gViews == 4; }), "healthy daemon: the UI at once");
+        CHECK(pump(6, ^{ return gUiOk.load() > 0; }), "the UI reports itself alive");
+        gVerifyPin(@"1234", nil);
+        CHECK(pump(5, ^{ return gAllowed == 3; }) && gUser == "alice" && gPassword == "p\"w\x01", "PIN: exact credentials");
+
+        // 5. Only "wrong_password" holds a system password back
+        for (const char *err : {"unauthorized", "verify_unavailable", "wrong_password"}) {
+            answer([err](const std::string &cmd) {
+                return cmd == "verify_native" ? "{\"ok\":false,\"error\":\"" + std::string(err) + "\"}\n" : healthy(cmd);
+            });
+            const int views = gViews, allowed = gAllowed;
+            (void)invoke();
+            CHECK(pump(5, ^{ return gViews == views + 1; }), "UI");
+            __block int refused = 0;
+            gVerifyNative(@"bob", @"pw", ^(BOOL ok, NSString *, uint32_t, uint32_t, uint32_t, BOOL) { refused += !ok; });
+            const bool wrong = strcmp(err, "wrong_password") == 0;
+            CHECK(pump(5, ^{ return gAllowed + refused > allowed; }) && refused == (wrong ? 1 : 0) && gAllowed == allowed + (wrong ? 0 : 1), err);
+        }
+
+        // 6. After a deactivation a late answer goes nowhere
+        const int before = gAllowed;
+        answer([](const std::string &cmd) { if (cmd == "verify_pin") usleep(500000); return healthy(cmd); });
+        gVerifyPin(@"1234", nil);
+        gPlugin->MechanismDeactivate(gMech);
+        CHECK(pump(5, ^{ return gDeactivated == 1; }), "DidDeactivate");
+        (void)pump(1.5, ^{ return false; });
+        CHECK(gAllowed == before, "no result for a deactivated mechanism");
+
+        // 7. The crash guard tripped: the plain prompt, no SwiftUI
+        answer([](const std::string &cmd) { return cmd == "ui_begin" ? std::string("{\"ok\":true,\"plainPrompt\":true}\n") : healthy(cmd); });
+        const int views = gViews;
+        (void)invoke();
+        CHECK(pump(5, ^{ return gModals == 1 && gAllowed == before + 1; }) && gViews == views && gUser == "alice" && gPassword == "typed",
+              "plain prompt logs in without the SwiftUI view");
+
+        gPlugin->MechanismDestroy(gMech);
+        (void)pump(0.2, ^{ return false; });
+        unlink(piano_unlock_client::kSocketPaths[0]);
+        printf("PASS: piano-unlock plugin_host_test (7/7: no daemon, invoked again, wedged daemon, PIN, fail-open, deactivated, crash guard)\n");
+        fflush(stdout);
+        _exit(0);
+    }
+}

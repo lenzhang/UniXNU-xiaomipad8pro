@@ -233,6 +233,8 @@ public enum PianoGraceDecision: Equatable, Sendable {
                     // Immediate lock setting
                 } else if clampedElapsed < clampedGrace {
                     return .waitGrace(remainingSec: clampedGrace - clampedElapsed)
+                } else if displayAsleep {
+                    return .deferUntilWake
                 } else {
                     return .waitGrace(remainingSec: 1)
                 }

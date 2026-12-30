@@ -21,10 +21,12 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <atomic>
 #include <cstring>
 #include <ctime>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -41,6 +43,74 @@ volatile sig_atomic_t gRunning = 1;
 
 void onSignal(int) {
     gRunning = 0;
+}
+
+// The failure count outlives a write that failed (a full disk must not make guesses free): it is kept here until one succeeds.
+std::mutex gLockoutMutex;
+bool gLockoutUnsaved = false;
+LockoutState gLockoutKept;
+
+LockoutState currentLockout() {
+    std::lock_guard<std::mutex> lock(gLockoutMutex);
+    return gLockoutUnsaved ? gLockoutKept : loadLockout();
+}
+
+void storeLockout(const LockoutState &st) {
+    std::lock_guard<std::mutex> lock(gLockoutMutex);
+    gLockoutUnsaved = !saveLockout(st);
+    gLockoutKept = st;
+    if (gLockoutUnsaved) os_log_error(OS_LOG_DEFAULT, "[piano-unlockd] lockout.json could not be written; kept in memory");
+}
+
+// The stock login window comes back when the plugin cannot do its work. Its touch keyboard is raised with it: the plugin had
+// hidden it for the PIN pad.
+void restoreStockLogin(const char *why) {
+    std::lock_guard<std::mutex> lock(gStateMutex);
+    if (!isAuthDbEnabled()) return;
+    std::string err;
+    const bool ok = disableAuthDb(false, err);
+    (void)setLoginWindowOskVisible(true);
+    os_log_error(OS_LOG_DEFAULT, "[piano-unlockd] stock login restored (%{public}s): ok=%d %{public}s", why, (int)ok, err.c_str());
+}
+
+// An installer that takes the plugin away while its mechanism is still in the login rule leaves a login window with no way in.
+// Older kits' installers know nothing of the rule, so the daemon watches the plugin's directory itself.
+void watchPluginDir() {
+    static std::atomic<bool> watching{false};
+    if (watching.exchange(true)) return;
+    const int fd = open(kPluginProgramDir, O_EVTONLY | O_CLOEXEC);
+    if (fd < 0) {
+        watching = false;
+        return;
+    }
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, static_cast<uintptr_t>(fd),
+        DISPATCH_VNODE_WRITE | DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME, queue);
+    if (!source) {
+        close(fd);
+        watching = false;
+        return;
+    }
+    dispatch_source_set_event_handler(source, ^{ dispatch_source_cancel(source); });
+    dispatch_source_set_cancel_handler(source, ^{
+        close(fd);
+        // An update renames the new file over the old one; five seconds later it is there.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), queue, ^{
+            watching = false;
+            watchPluginDir();
+            if (access(kPluginProgram, F_OK) != 0) restoreStockLogin("the plugin is gone");
+        });
+    });
+    dispatch_resume(source);
+}
+
+// Once at start: the rule names the plugin, so the plugin must load on this kernel.
+void checkPluginAtStart() {
+    if (!isAuthDbEnabled()) return;
+    // A minute: right after boot the first SwiftUI load competes with everything else.
+    if (pluginUsable(60)) return;
+    sleep(2);
+    if (!pluginUsable(60)) restoreStockLogin("the plugin does not load");
 }
 
 struct PeerInfo {
@@ -98,7 +168,7 @@ std::string buildStatusJson() {
     const std::string activeUser = (vaultOk && !env.username.empty())
                                        ? env.username
                                        : defaultConsoleUsername();
-    const LockoutState lst = loadLockout();
+    const LockoutState lst = currentLockout();
     const LockoutDecision dec = evaluateLockout(lst, nowEpoch);
     DisplayAlignState dst;
     const bool dstPresent = loadDisplayState(dst);
@@ -157,6 +227,23 @@ std::string errJson(const std::string &code, const std::string &detail = "") {
     return r;
 }
 
+// The one reply that can carry the password. It wipes PASSWORD, and everything it writes stays in the returned string.
+std::string credentialJson(const std::string &username, std::string &password, bool release) {
+    std::string escaped = release ? json_detail::escape(password) : std::string();
+    secureZeroString(password);
+    std::string resp;
+    resp.reserve(escaped.size() + 6u * username.size() + 64u);
+    resp += "{\"ok\":true,\"username\":\"" + json_detail::escape(username) + "\"";
+    if (release) {
+        resp += ",\"password\":\"";
+        resp += escaped;
+        resp += "\"";
+    }
+    resp += "}";
+    secureZeroString(escaped);
+    return resp;
+}
+
 std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     std::string cmd;
     if (!json_detail::findJsonString(req, "cmd", cmd) &&
@@ -165,15 +252,35 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return errJson("bad_request", "missing cmd");
     }
 
-    std::lock_guard<std::mutex> lock(gStateMutex);
     const int64_t now = static_cast<int64_t>(std::time(nullptr));
 
+    // Outside the lock: a verification holds it for as long as PBKDF2 and OpenDirectory take, and the files change by rename.
     if (cmd == "status" || cmd == "get_status") {
         return buildStatusJson();
     }
 
     if (cmd == "get_display_state") {
         return buildDisplayStateJson();
+    }
+
+    std::lock_guard<std::mutex> lock(gStateMutex);
+
+    if (cmd == "ui_begin" || cmd == "ui_ok") {
+        if (!peer.may.lockScreen) {
+            return errJson("unauthorized");
+        }
+        const uint32_t unfinished = loadUiGuard();
+        if (cmd == "ui_ok") {
+            if (unfinished > 0u) (void)saveUiGuard(0u);
+            return "{\"ok\":true}";
+        }
+        const bool tripped = uiGuardTripped(unfinished);
+        (void)saveUiGuard(unfinished + 1u);
+        if (tripped) {
+            // After the answer: authd is in the middle of this very rule.
+            std::thread(restoreStockLogin, "the unlock UI did not come up").detach();
+        }
+        return "{\"ok\":true,\"plainPrompt\":" + jsonBool(tripped) + "}";
     }
 
     if (cmd == "set_osk_visible") {
@@ -255,16 +362,17 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             secureZeroString(plainPass);
             return errJson("kcpassword_mismatch");
         }
-        (void)markBootAutoLoginDone();
-        LockoutState lst = loadLockout();
+        // Once per boot: without the mark the next lock would open by itself.
+        if (!markBootAutoLoginDone()) {
+            secureZeroString(plainPass);
+            return errJson("marker_failed");
+        }
+        LockoutState lst = currentLockout();
         recordSuccessfulAuth(lst, now);
-        saveLockout(lst);
+        storeLockout(lst);
         os_log(OS_LOG_DEFAULT, "[piano-unlockd] try_boot_autologin OK for user=%{public}s", user.c_str());
 
-        std::string resp = "{\"ok\":true,\"username\":\"" + json_detail::escape(user) +
-                           "\",\"password\":\"" + json_detail::escape(plainPass) + "\"}";
-        secureZeroString(plainPass);
-        return resp;
+        return credentialJson(user, plainPass, true);
     }
 
     if (cmd == "verify_pin" || cmd == "verify_pattern") {
@@ -279,7 +387,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                    cmd.c_str(), peer.uid, peer.program.c_str());
             return "{\"ok\":false,\"error\":\"helper_unrecognised\",\"forceNativePassword\":true}";
         }
-        LockoutState lst = loadLockout();
+        LockoutState lst = currentLockout();
         LockoutDecision pre = evaluateLockout(lst, now);
         if (!pre.allowed) {
             secureZeroString(rawSecret);
@@ -330,7 +438,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
         if (!decOk) {
             LockoutDecision after = recordFailedAttempt(lst, now);
-            saveLockout(lst);
+            storeLockout(lst);
             os_log(OS_LOG_DEFAULT, "[piano-unlockd] %{public}s failed (failCount=%u cooldown=%us forceNative=%d)",
                    cmd.c_str(), after.failCount, after.cooldownRemaining, (int)after.forceNativePassword);
             std::string r = "{\"ok\":false,\"error\":\"wrong_secret\"";
@@ -348,17 +456,13 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         }
 
         recordSuccessfulAuth(lst, now);
-        saveLockout(lst);
+        storeLockout(lst);
         os_log(OS_LOG_DEFAULT, "[piano-unlockd] %{public}s OK for user=%{public}s", cmd.c_str(), env.username.c_str());
 
-        std::string resp = "{\"ok\":true,\"username\":\"" + json_detail::escape(env.username) + "\"";
-        // Strictly release decrypted password ONLY to verified SecurityAgentHelper
-        if (peer.may.lockScreen) {
-            resp += ",\"password\":\"" + json_detail::escape(plainPass) + "\"";
-        }
-        resp += "}";
-        secureZeroString(plainPass);
-        return resp;
+        // Someone is in now: a cold-boot login that was not used by this moment must not open a later lock.
+        (void)markBootAutoLoginDone();
+        // The password goes to the verified SecurityAgentHelper alone; root's ctl only learns that the secret is right.
+        return credentialJson(env.username, plainPass, peer.may.lockScreen);
     }
 
     if (cmd == "verify_native") {
@@ -371,12 +475,14 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             secureZeroString(pass);
             return errJson("bad_request");
         }
-        bool ok = verifyMacOSPassword(user, pass);
+        const PasswordCheck verdict = checkMacOSPassword(user, pass);
         secureZeroString(pass);
-        if (ok) {
-            LockoutState lst = loadLockout();
+        if (verdict == PasswordCheck::Unavailable) return errJson("verify_unavailable");
+        if (verdict == PasswordCheck::Match) {
+            (void)markBootAutoLoginDone();
+            LockoutState lst = currentLockout();
             recordSuccessfulAuth(lst, now);
-            saveLockout(lst);
+            storeLockout(lst);
             os_log(OS_LOG_DEFAULT, "[piano-unlockd] verify_native OK for user=%{public}s; lockout cleared", user.c_str());
             return "{\"ok\":true}";
         }
@@ -423,7 +529,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
         VaultEnvelope env;
         if (!loadVault(env)) env = VaultEnvelope{};
-        env.username = user;
+        setVaultUser(env, user);
 
         uint8_t salt[kSaltLen], iv[kIvLen];
         if (!randomBytes(salt, sizeof(salt)) || !randomBytes(iv, sizeof(iv))) {
@@ -462,9 +568,9 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!encOk || !saveVault(env)) {
             return errJson("vault_save_failed");
         }
-        LockoutState lst = loadLockout();
+        LockoutState lst = currentLockout();
         recordSuccessfulAuth(lst, now);
-        saveLockout(lst);
+        storeLockout(lst);
 
         bool autoEnable = true;
         (void)json_detail::findJsonBool(req, "autoEnableAuthDb", autoEnable);
@@ -474,6 +580,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                 return errJson("enable_authdb_failed", err);
             }
         }
+        watchPluginDir();
+        (void)notify_post(kChangedNotifyName);
         os_log(OS_LOG_DEFAULT, "[piano-unlockd] %{public}s saved for user=%{public}s", cmd.c_str(), user.c_str());
         return buildStatusJson();
     }
@@ -502,6 +610,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             env.hidePattern = hp;
         }
         if (!saveVault(env)) return errJson("vault_save_failed");
+        (void)notify_post(kChangedNotifyName);
         return buildStatusJson();
     }
 
@@ -523,6 +632,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         (void)json_detail::findJsonBool(req, "keepAutoLogin", keepAuto);
         std::string err;
         if (!enableAuthDb(err, keepAuto)) return errJson("enable_authdb_failed", err);
+        watchPluginDir();
         os_log(OS_LOG_DEFAULT, "[piano-unlockd] enable_authdb OK");
         return buildStatusJson();
     }
@@ -569,42 +679,46 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         }
         LockoutState lst;
         recordSuccessfulAuth(lst, now);
-        saveLockout(lst);
+        storeLockout(lst);
         return buildStatusJson();
     }
 
     return errJson("unknown_cmd", cmd);
 }
 
-void handleClient(int cfd) {
-    int one = 1;
-    setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-    struct timeval tv = { 5, 0 };
-    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+// Anyone on the Mac may connect. These many at a time are served; root and the login screen always are.
+constexpr int kMaxClients = 32;
+constexpr size_t kMaxRequest = 65536u;
+std::atomic<int> gClients{0};
 
-    PeerInfo peer = inspectPeer(cfd);
+void handleClient(int cfd, PeerInfo peer) {
     std::string req;
+    req.reserve(8192u);
     char buf[4096];
-    ssize_t n;
-    while ((n = read(cfd, buf, sizeof(buf))) > 0) {
+    const time_t deadline = time(nullptr) + 5;
+    while (req.size() < kMaxRequest && time(nullptr) <= deadline) {
+        const ssize_t n = read(cfd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
         req.append(buf, static_cast<size_t>(n));
-        if (req.find('\n') != std::string::npos || req.size() > 65536) break;
+        if (std::memchr(buf, '\n', static_cast<size_t>(n))) break;
     }
     secureZero(buf, sizeof(buf));
 
     std::string resp = handleRequest(req, peer);
     secureZeroString(req);
-    resp.push_back('\n');
 
     size_t off = 0;
     while (off < resp.size()) {
-        ssize_t w = write(cfd, resp.data() + off, resp.size() - off);
+        const ssize_t w = write(cfd, resp.data() + off, resp.size() - off);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) break;
         off += static_cast<size_t>(w);
     }
+    if (off == resp.size()) (void)write(cfd, "\n", 1);
     secureZeroString(resp);
     close(cfd);
+    --gClients;
 }
 
 } // namespace
@@ -650,7 +764,7 @@ int main() {
     }
     chmod(kSockPath, 0666);
     (void)symlink("piano-unlock.sock", kCompatSockPath);
-    if (listen(sfd, 16) != 0) {
+    if (listen(sfd, SOMAXCONN) != 0) {
         perror("listen");
         close(sfd);
         unlink(kCompatSockPath);
@@ -661,13 +775,36 @@ int main() {
     os_log(OS_LOG_DEFAULT, "[piano-unlockd] Listening on %{public}s (+ compat %{public}s, pid=%d)",
            kSockPath, kCompatSockPath, getpid());
 
+    watchPluginDir();
+    std::thread(checkPluginAtStart).detach();
+
     while (gRunning) {
         int cfd = accept(sfd, nullptr, nullptr);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno == EMFILE || errno == ENFILE || errno == ENOMEM) {
+                usleep(50000);
+                continue;
+            }
             break;
         }
-        std::thread(handleClient, cfd).detach();
+        int one = 1;
+        setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        struct timeval tv = { 5, 0 };
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        const PeerInfo peer = inspectPeer(cfd);
+        if (gClients.load() >= kMaxClients && !peer.may.root && !peer.may.lockScreen) {
+            close(cfd);
+            continue;
+        }
+        ++gClients;
+        try {
+            std::thread(handleClient, cfd, peer).detach();
+        } catch (const std::system_error &) {
+            --gClients;
+            close(cfd);
+        }
     }
 
     close(sfd);

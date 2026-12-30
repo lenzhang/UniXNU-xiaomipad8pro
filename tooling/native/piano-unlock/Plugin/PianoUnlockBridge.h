@@ -28,6 +28,7 @@ typedef void (^PianoUnlockOskCallback)(BOOL oskActive,
                                        BOOL oskAvailable,
                                        BOOL keyboardCoverAttached);
 
+// The view comes retained (Unmanaged.passRetained): ARC releases it with the window.
 // Create the fullscreen Liquid Glass PIN & 3x3 Pattern unlock root view for SecurityAgentHelper-arm64.
 NSView *PianoCreateUnlockRootView(
     NSString *initialStatusJson,
@@ -37,7 +38,7 @@ NSView *PianoCreateUnlockRootView(
     void (^onUpdatePrefs)(NSString *defaultMode, NSString *handedness, BOOL hidePattern),
     void (^onFetchStatus)(PianoUnlockStatusCallback done),
     void (^onSetOskVisible)(BOOL visible, PianoUnlockOskCallback _Nullable done)
-);
+) NS_RETURNS_RETAINED;
 
 #ifdef __cplusplus
 }

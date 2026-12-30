@@ -15,6 +15,7 @@
 # Usage:
 #   bash restore_authdb.sh --check
 #   sudo bash restore_authdb.sh [--restore] [--no-restart] [--keep-plugin] [--enable-autologin [USER]]
+#   sudo bash restore_authdb.sh --if-enabled --no-restart --keep-plugin   (install.sh: nothing is written on a stock database)
 
 set -euo pipefail
 
@@ -27,6 +28,7 @@ NOTIFYUTIL_BIN="${PIANO_UNLOCK_NOTIFYUTIL_BIN:-/usr/bin/notifyutil}"
 SKIP_ROOT_CHECK="${PIANO_UNLOCK_TEST_NONROOT:-0}"
 
 CHECK_ONLY=0
+IF_ENABLED=0
 NO_RESTART=0
 KEEP_PLUGIN=0
 ENABLE_AUTOLOGIN=0
@@ -36,6 +38,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --check) CHECK_ONLY=1 ;;
     --restore) CHECK_ONLY=0 ;;
+    --if-enabled) IF_ENABLED=1 ;;
     --no-restart) NO_RESTART=1 ;;
     --keep-plugin) KEEP_PLUGIN=1 ;;
     --enable-autologin)
@@ -46,7 +49,7 @@ while [ "$#" -gt 0 ]; do
       fi
       ;;
     -h|--help)
-      sed -n '6,18p' "$0"
+      sed -n '6,19p' "$0"
       exit 0
       ;;
     *)
@@ -130,6 +133,18 @@ if [ "$SKIP_ROOT_CHECK" != "1" ] && [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
+if [ "$IF_ENABLED" -eq 1 ]; then
+  live="$("$SECURITY_BIN" authorizationdb read "system.login.console" 2>/dev/null)" || live=
+  if [ -z "$live" ]; then
+    echo "FAIL: cannot read live system.login.console from authorizationdb" >&2
+    exit 1
+  fi
+  case "$live" in
+    *"<string>PianoUnlock:pin</string>"*) ;;
+    *) echo "OK: system.login.console does not use PianoUnlock; nothing to restore"; exit 0 ;;
+  esac
+fi
+
 START_MS="$(perl -MTime::HiRes=time -e 'printf "%.0f\n", time()*1000')"
 
 normalize_plist_sha256() {
@@ -152,8 +167,12 @@ restore_one() {
   local cur_tmp
   cur_tmp="$(mktemp "${TMPDIR:-/tmp}/piano_authdb_cur.XXXXXX")"
 
-  "$SECURITY_BIN" authorizationdb write "$right" < "$bak" >/dev/null 2>&1
-  "$SECURITY_BIN" authorizationdb read "$right" > "$cur_tmp" 2>/dev/null
+  if ! "$SECURITY_BIN" authorizationdb write "$right" < "$bak" >/dev/null 2>&1 ||
+     ! "$SECURITY_BIN" authorizationdb read "$right" > "$cur_tmp" 2>/dev/null; then
+    rm -f "$cur_tmp"
+    echo "FAIL: authorizationdb refused $right" >&2
+    return 1
+  fi
 
   local exp_sha got_sha
   exp_sha="$(normalize_plist_sha256 "$bak")"
@@ -162,14 +181,17 @@ restore_one() {
 
   if [ "$exp_sha" != "$got_sha" ]; then
     echo "FAIL: restored $right normalized SHA256 mismatch! expected=$exp_sha got=$got_sha" >&2
-    exit 1
+    return 1
   fi
   echo "OK: restored $right (normalized SHA256=$got_sha)"
 }
 
-if [ -f "$CONSOLE_BAK" ]; then
+# A damaged copy, or one that names the plugin itself, must not be written back: the live rule is mended instead.
+if [ -f "$CONSOLE_BAK" ] && /usr/bin/plutil -lint "$CONSOLE_BAK" >/dev/null 2>&1 &&
+   grep -q "<string>loginwindow:login</string>" "$CONSOLE_BAK" && ! grep -q "<string>PianoUnlock:pin</string>" "$CONSOLE_BAK"; then
   restore_one "system.login.console" "$CONSOLE_BAK"
 else
+  [ ! -e "$CONSOLE_BAK" ] || echo "WARN: $CONSOLE_BAK is damaged; the live rule is mended instead" >&2
   synth_tmp="$(mktemp "${TMPDIR:-/tmp}/piano_authdb_synth.XXXXXX")"
   "$SECURITY_BIN" authorizationdb read "system.login.console" > "$synth_tmp" 2>/dev/null
   /usr/bin/plutil -convert xml1 "$synth_tmp"
@@ -184,7 +206,8 @@ else
 fi
 
 if [ -f "$SCREENSAVER_BAK" ]; then
-  restore_one "system.login.screensaver" "$SCREENSAVER_BAK"
+  # Piano never writes this rule: what goes wrong here must not stop the recovery of the login window.
+  restore_one "system.login.screensaver" "$SCREENSAVER_BAK" || echo "WARN: system.login.screensaver was left as it is" >&2
 fi
 
 if [ -x "$NOTIFYUTIL_BIN" ]; then

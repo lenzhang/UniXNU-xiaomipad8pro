@@ -229,6 +229,30 @@ def manifest_tests(tmp):
           'install.sh puts PianoUnlock.bundle in place under umask 077 and its seal holds: ' + done.stdout[-300:])
     check({p.stat().st_mode & 0o777 for p in [placed_unlock, *placed_unlock.rglob('*')] if p.is_dir()} == {0o755},
           'PianoUnlock.bundle directories are 0755')
+    # A kit without the unit: the login rule is the stock one again before the plugin goes, and the plugin stays if that fails.
+    other = dict(plan, units=[names['piano-job-lists']])
+    other_stage = write_tree(tmp / 'unlock-without', stage.staging_tree(other, stage.build_all(other, tmp)))
+    rule = tmp / 'unlock-rule.plist'
+    mock = tmp / 'unlock-security'
+    mock.write_text(f'#!/bin/sh\ncase "$2" in read) cat "{rule}" ;; write) [ ! -e "{rule}.fixed" ] && cat > "{rule}" ;; esac\n')
+    mock.chmod(0o755)
+    enabled = ('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>mechanisms</key><array>'
+               '<string>PianoUnlock:pin</string><string>builtin:authenticate,privileged</string></array></dict></plist>\n')
+    for fixed in (True, False):
+        rule.write_text(enabled)
+        flag = Path(f'{rule}.fixed')
+        flag.touch() if fixed else flag.unlink()
+        done = sh(['sh', str(other_stage / 'install.sh'), '--live'], timeout=180, capture_output=True, text=True,
+                  env={**os.environ, 'PIANO_USERLAND_ROOT': str(unlock_root), 'PIANO_USERLAND_NOCHOWN': '1',
+                       'PIANO_UNLOCK_SECURITY_BIN': str(mock)})
+        kept = [(unlock_root / f['dest'][1:]).exists() for f in unlock['files']]
+        if fixed:
+            check(done.returncode != 0 and all(kept) and 'PianoUnlock:pin' in rule.read_text(),
+                  'the plugin stays while the login rule cannot be put back: ' + (done.stdout + done.stderr)[-300:])
+        else:
+            check(done.returncode == 0 and not any(kept) and 'loginwindow:login' in rule.read_text() and
+                  'PianoUnlock' not in rule.read_text(),
+                  'a kit without piano-unlock puts the stock login rule back, then removes it: ' + (done.stdout + done.stderr)[-300:])
     loose = {f['dest'] for u in plan['units'] for f in u['files'] if f['kind'] == 'agent'}
     check(loose == set(), 'no loose /Library agent (docs/startup-jobs.md)')
     wall = {f['dest']: f for f in names['piano-still-wallpaper']['files']}

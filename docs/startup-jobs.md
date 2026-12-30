@@ -95,6 +95,7 @@ with seconds between starts where fixed. Desktop one-shots run once per Aqua ses
 | lw-quiet | S failure 10, stop limit 5 | stops audiomxd at the login window while it spins; ends at once with `piano-lw-quiet=0` |
 | pmset-defaults | S once | sleep defaults |
 | policy-agent | S always 10 | background resource policy |
+| unlockd | S always 5 | the opt-in PIN / pattern login: vault, failure count, and the stock login rule back when the plugin is gone, does not load or does not come up. Nothing until someone enrolls |
 | power-settings | S always 10 | the service behind Piano Tablet Settings |
 | screen-sharing | S once | the preference that keeps Screen Sharing in Standard mode |
 | setup-pages | S once | after setup, no account stops at Setup Assistant's pages ([userland.md](userland.md)) |
@@ -121,6 +122,7 @@ with seconds between starts where fixed. Desktop one-shots run once per Aqua ses
 | rotated | D failure adaptive | rotation in the desktop |
 | slim-session | D load | posts the login event used by boot-quiet, policy-agent and the first-login queue |
 | store-apps | D load | LaunchServices records for the apps in `/Applications` that have none there, so the App Store offers Open |
+| unlock-session | D failure | with the PIN login enabled, shows it once the lock screen asks for a password |
 
 Deleted, not moved (2026-12-26):
 

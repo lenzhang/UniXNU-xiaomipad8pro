@@ -84,6 +84,8 @@ BOOT_QUIET=/usr/local/libexec/piano-boot-quiet.sh
 SWAP_VM=/usr/local/libexec/piano-swap-vm
 SETUP_PAGES=/usr/local/libexec/piano-setup-pages
 SETUP_PAGES_KEEP=0
+UNLOCK_RESTORE=/usr/local/libexec/piano-unlock/restore_authdb.sh
+UNLOCK_KEEP=0
 # The startup layout (docs/startup-jobs.md). VIEW is stage.py's GPU_APP_LIBRARY, VIEW_POINT the place kernel 0074 shows it at.
 VIEW=/private/var/ngpu/app-library
 VIEW_POINT=/System/Volumes/Preboot/Cryptexes/App/System/Library
@@ -1222,6 +1224,18 @@ if [ "$MODE" != --check ] && ours "$SETUP_PAGES" && ! cut -f9 "$MANIFEST" | grep
     FAILED=1; SETUP_PAGES_KEEP=1
   fi
 fi
+# While the login rule names PianoUnlock.bundle, taking the bundle away leaves a login window nobody can get through: the stock rule
+# comes back first, or the unit stays. A scratch root never touches this Mac's own rule: its test hands over a security command.
+if [ "$MODE" != --check ] && ours "$UNLOCK_RESTORE" && ! cut -f9 "$MANIFEST" | grep -qxF "$UNLOCK_RESTORE" &&
+   { [ -z "$R" ] || [ -n "${PIANO_UNLOCK_SECURITY_BIN:-}" ]; }; then
+  unlock_want=$(awk -F '\t' -v p="$UNLOCK_RESTORE" '$9 == p {print $7}' "$STATE/receipt.tsv")
+  if ! safe_parents "$UNLOCK_RESTORE" || ! placed file "$R$UNLOCK_RESTORE" "$unlock_want" ||
+     ! PIANO_UNLOCK_STATE_DIR="$R/private/var/db/piano-unlock" PIANO_UNLOCK_TEST_NONROOT="$NOCHOWN" \
+       bash "$R$UNLOCK_RESTORE" --if-enabled --no-restart --keep-plugin; then
+    say 'piano-unlock: the stock login rule could not be put back; the unit is kept'
+    FAILED=1; UNLOCK_KEEP=1
+  fi
+fi
 # The swap unit's fallback is a sysctl of this boot, undone while its helper is still in place; it is never a failed install
 # (the kernel's default prefix is back at the next boot). Its volume stays: docs/swap.md.
 if [ -z "$swap_vm_on" ] && [ "$MODE" != --check ] && ours "$SWAP_VM"; then
@@ -1244,7 +1258,8 @@ if [ "$MODE" != --check ]; then
       if cut -f9 "$MANIFEST" | grep -qixF "$dest" ||
          { [ "$unit" = piano-passd-policy ] && [ "$PASSD_KEEP" = 1 ]; } ||
          { [ "$unit" = piano-boot-quiet ] && [ "$BOOT_QUIET_KEEP" = 1 ]; } ||
-         { [ "$unit" = piano-setup-pages ] && [ "$SETUP_PAGES_KEEP" = 1 ]; }; then
+         { [ "$unit" = piano-setup-pages ] && [ "$SETUP_PAGES_KEEP" = 1 ]; } ||
+         { [ "$unit" = piano-unlock ] && [ "$UNLOCK_KEEP" = 1 ]; }; then
         receipt_row >> "$STATE/receipt.tsv.new" || exit 1
         continue
       fi

@@ -23,6 +23,8 @@ display, macOS 27.3.1 arm64e):
     coordination with piano-osk (PianoTouchKeyboard) on system-password fallback,
     event-driven Aqua Lock Screen grace-period session watcher, and exact-PID
     recovery without rm -rf or killall.
+  - PianoUnlockClient.h, tests/plugin_host_test.mm: new here, as are the crash guard (two unlock UIs that never come up
+    bring the stock login back), the watch on the installed plugin, and install.sh's restore before the unit is removed.
   - Plugin/PianoUnlockMechanism.mm, Plugin/PianoUnlockBridge.h,
     Plugin/PianoPinPadView.swift, Plugin/PianoPatternGridView.swift,
     Plugin/PianoLockScreenPolicyCore.swift, Plugin/Info.plist: arm64e
