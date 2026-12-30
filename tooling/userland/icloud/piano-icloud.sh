@@ -94,6 +94,16 @@ pause() {   # a program that a stop of this task ends too
   return "$rc"
 }
 
+look_apart() {   # look, which a stop ends at once: a shell runs its trap only after the program it waits for, and sntp alone may take 5 s
+  local rc
+  { look; rc=$?; printf '%s\n' "$line" > "$STATE/look"; exit "$rc"; } & waiter=$!
+  wait "$waiter"; rc=$?
+  waiter=''
+  read -r line < "$STATE/look"
+  rm -f "$STATE/look"
+  return "$rc"
+}
+
 login() {
   local delay
   started=$(uptime_s)
@@ -102,7 +112,7 @@ login() {
   # timed sets a wrong clock, and apsd connects, some time after the network is up.
   for delay in 0 5 10 20 40 80 160 320; do
     [ "$delay" = 0 ] || pause sleep "$delay"
-    look && break
+    look_apart && break
     store
     case "$line" in *' network=waiting '*)
       pause scutil -w "$NETWORK" -t 0 || { say 'cannot wait for the network'; return 1; } ;;

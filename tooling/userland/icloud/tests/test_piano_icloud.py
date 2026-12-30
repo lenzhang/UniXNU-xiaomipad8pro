@@ -63,6 +63,10 @@ if name == 'scutil':
         os.replace(path + '.new', path); fcntl.flock(lock, fcntl.LOCK_UN); time.sleep(60)
     while not w['network'] and w['events']: advance(10)
     leave(0 if w['network'] else 1)
+if name == 'sntp' and w['slow']:
+    w['waiting'] = os.getpid()
+    with open(path + '.new', 'w') as f: json.dump(w, f)
+    os.replace(path + '.new', path); fcntl.flock(lock, fcntl.LOCK_UN); time.sleep(5); sys.exit(69)
 if name == 'sntp':
     if not w['server']: print('sntp: Exchange failed: Timeout', file=sys.stderr); leave(69)
     print(f"{w['offset']:+.6f} +/- 0.012345 time.apple.com {w['private']}"); leave()
@@ -92,7 +96,7 @@ class World:
         stub.chmod(0o755)
         table = state.pop('table', {})
         self.save(dict(dict(table=table, loaded=[l for l in SEED + PHOTOS + OTHERS if table.get(l) != 'disabled'], jobs={},
-                            network=True, server=True, offset=0.2, push=True, hang=False, time=50, events=[], calls=[],
+                            network=True, server=True, offset=0.2, push=True, hang=False, slow=False, time=50, events=[], calls=[],
                             private=PRIVATE), **state))
 
     def save(self, state):
@@ -229,6 +233,21 @@ class Checks:
                 time.sleep(0.05)
             else:
                 self.fail('the wait outlived the task')
+            child.communicate()
+
+    def test_stop_while_a_time_server_does_not_answer(self):
+        # A restart of the tablet waits for this task: it must not wait for the 5 s of sntp.
+        for w in self.worlds(slow=True):
+            child = subprocess.Popen(**w.command(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            for _ in range(400):
+                if 'waiting' in w.read():
+                    break
+                time.sleep(0.05)
+            self.assertIn('waiting', w.read())
+            start = time.monotonic()
+            child.send_signal(signal.SIGTERM)
+            self.assertEqual(child.wait(10), 0)
+            self.assertLess(time.monotonic() - start, 2.5)
             child.communicate()
 
     def test_words_only(self):
