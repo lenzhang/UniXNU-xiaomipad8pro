@@ -13,7 +13,8 @@
 int main(int argc, const char **argv) {
   @autoreleasepool {
     if (argc != 2) return 2;
-    NSString *wpDir = [NSString stringWithUTF8String:argv[1]];
+    NSString *home = [NSString stringWithUTF8String:argv[1]];
+    NSString *wpDir = [home stringByAppendingPathComponent:@"Library/Application Support/com.apple.wallpaper"];
     NSString *index = [wpDir stringByAppendingPathComponent:@"Store/Index.plist"];
     NSString *log = [wpDir stringByAppendingPathComponent:@"events"];
     FakeWorkspace *w = [FakeWorkspace new];
@@ -49,7 +50,7 @@ int main(int argc, const char **argv) {
       w.bundleIdentifier = step[2];
       [w.notificationCenter postNotificationName:step[1] object:nil userInfo:@{NSWorkspaceApplicationKey:w}];
     }];
-    followStore(wpDir, index, YES, log, (NSWorkspace *)w);
+    followStore(home, nil, YES, log, (NSWorkspace *)w);
     return 1;
   }
 }

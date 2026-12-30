@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -39,11 +40,11 @@ def check(choice, expected_url=STOCK_URL):
     assert choice['Provider'] == 'com.apple.wallpaper.choice.image', choice['Provider']
 
 
-def build_sync(tmp: Path, src=SYNC_SRC):
-    sync_bin = tmp / src.stem
+def build_sync(tmp: Path, src=SYNC_SRC, name=None, *defines):
+    sync_bin = tmp / (name or src.stem)
     run('xcrun', 'clang', '-Wall', '-Wextra', '-Werror', '-O2', '-fobjc-arc',
         '-framework', 'AppKit', '-framework', 'Foundation', '-framework', 'CoreFoundation',
-        str(src), '-o', str(sync_bin))
+        *defines, str(src), '-o', str(sync_bin))
 
     return sync_bin
 
@@ -123,7 +124,7 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
     log_path.unlink(missing_ok=True)
     before_bytes = store_path.read_bytes()
     res2 = run(str(sync_bin), '--apply', env=sync_env)
-    assert 'static wallpaper verified' in res2.stdout, res2.stdout
+    assert not res2.stdout, res2.stdout
     assert store_path.read_bytes() == before_bytes
     assert log_path.read_text().splitlines() == [saver]
 
@@ -136,7 +137,7 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
     }
     store_path.write_bytes(plistlib.dumps(drifted, fmt=plistlib.FMT_BINARY))
     res3 = run(str(sync_bin), '--apply', env=sync_env)
-    assert 'healed drifted scope' in res3.stdout, res3.stdout
+    assert 'no wallpaper chosen' in res3.stdout, res3.stdout
     healed = plistlib.loads(store_path.read_bytes())
     check(healed['Displays']['99999999-AAAA-BBBB-CCCC-DDDDDDDDDDDD']['Linked']['Content']['Choices'][0], stock_url)
 
@@ -225,7 +226,7 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
             assert store_path.read_bytes() == data and mov1.exists()
             assert log_path.read_text().splitlines() == [saver]
 
-    # A still picture is still on the lock and idle screen too. Type desktop has no idle part (macOS then shows its default, the
+    # The wallpaper of the desktop is on the lock and idle screen too. Type desktop has no idle part (macOS then shows its default, the
     # Aerial); in Type individual a default idle part is nobody's choice. What the user chose stays byte for byte.
     def slot(provider, when=1):
         stamp = datetime.datetime(2026, 12, 30, 0, 0, when)
@@ -257,9 +258,10 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
             (store_of(split(photos, aerials)), None),               # an Aerial screen saver over a still desktop
             (store_of(split(photos), {'d': split(photos, aerials)}), None),   # the same, chosen for one display
             (store_of(split(photos), None, {'s': {'Default': joined(aerials), 'Displays': {}}}), None),
-            (store_of(split(aerials)), None), (store_of(split(aerials, 'default')), None), (store_of(joined(aerials)), None),
-            (store_of(split('default', 'default')), None), (store_of(joined('default')), None),
-            (store_of(split('future.provider')), None)):
+            (store_of(split(aerials)), store_of(joined(aerials))),  # an Aerial chosen for the desktop is on every screen as well
+            (store_of(split(aerials, 'default')), store_of(joined(aerials))),
+            (store_of(split(aerials, photos)), None), (store_of(joined(aerials)), None),
+            (store_of(joined('future.provider')), None)):
         data = plistlib.dumps(before, fmt=plistlib.FMT_BINARY)
         store_path.write_bytes(data)
         for _ in range(2):                                          # the second run finds nothing to do
@@ -288,7 +290,8 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
 
     log_path.write_text('')
     replace_store(store_of(joined(aerials)))
-    session = subprocess.Popen([str(sync_bin), '--session'], env=sync_env, stdout=subprocess.DEVNULL)
+    session_bin = build_sync(tmp, SYNC_SRC, 'sync-session', '-DREPAIR_AGAIN_SECONDS=3')   # 60 in the product
+    session = subprocess.Popen([str(session_bin), '--session'], env=sync_env, stdout=subprocess.DEVNULL)
     try:
         settle(store_of(joined(aerials)), 0)
         replace_store(store_of(split(photos)))                      # a still picture: idle too
@@ -312,7 +315,7 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
     # Under System Settings' open picker the repair waits: until another app is in front, Settings quits or the screen sleeps.
     replace_store(store_of(split(photos)))
     mock = build_sync(tmp, HERE / 'wallpaper-workspace-host.m')
-    run(str(mock), str(wp_dir), timeout=15)
+    run(str(mock), str(home), timeout=15)
     assert (wp_dir / 'events').read_text().splitlines() == [restart, 'settings', 'chosen', 'finder', restart,
                                                             'settings', 'chosen', 'sleep', restart,
                                                             'settings', 'chosen', 'quit', restart]
@@ -343,6 +346,189 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
     assert 'kept custom user choice' in res5.stdout, res5.stdout
     assert store2.read_bytes() == custom_bytes
     assert (home2 / 'Library/Application Support/com.apple.wallpaper/.piano-static-v110').is_file()
+
+
+def test_default_is_still(tmp: Path, sync_bin: Path, stage: Path):
+    """The owner's decision of 2026-12-30: still by default on every screen, and a dynamic wallpaper the user picked stays. The boot
+    script and the login helper run in the tablet's order; `agent` stands for what WallpaperAgent writes to the store."""
+    stock = tmp / 'default-stock.jpg'
+    stock.write_bytes(b'stock')
+    users = tmp / 'default-users'
+    users.mkdir()
+    session_bin = build_sync(tmp, SYNC_SRC, 'sync-default', '-DREPAIR_AGAIN_SECONDS=3')
+    aerials = 'com.apple.wallpaper.choice.aerials'
+    restart = 'restart-exact-pid: WallpaperAgent WallpaperAerialsExtension'
+
+    def slot(provider):
+        when = datetime.datetime(2026, 12, 30)
+        configuration = plistlib.dumps({'assetID': AERIAL_UUID}, fmt=plistlib.FMT_BINARY) if provider == aerials else b''
+        return {'Content': {'Choices': [{'Configuration': configuration, 'Files': [], 'Provider': provider}],
+                            'EncodedOptionValues': '$null', 'Shuffle': '$null'}, 'LastSet': when, 'LastUse': when}
+
+    def linked(provider):
+        return {'Linked': slot(provider), 'Type': 'linked'}
+
+    class Tablet:
+        def __init__(self, name):
+            self.home = tmp / name
+            (self.home / 'Library').mkdir(parents=True)
+            self.wp = self.home / 'Library/Application Support/com.apple.wallpaper'
+            self.store, self.log = self.wp / 'Store/Index.plist', self.home / 'log'
+            self.receipt = self.home / 'receipt'
+            (users / name).mkdir()
+            (users / name / 'u.plist').write_bytes(plistlib.dumps(
+                {'uid': ['501'], 'gid': ['20'], 'generateduid': [GUID], 'home': [str(self.home)]}))
+            self.env = {**os.environ, 'PIANO_WALLPAPER_DB': str(self.home / 'db'), 'PIANO_WALLPAPER_STOCK': str(stock),
+                        'PIANO_WALLPAPER_DSLOCAL': str(users / name), 'PIANO_WALLPAPER_STAMP': str(self.receipt),
+                        'PIANO_WALLPAPER_NOCHOWN': '1', 'PIANO_WALLPAPER_SYNC': str(sync_bin),
+                        'PIANO_WALLPAPER_SYNC_TEST_HOME': str(self.home), 'PIANO_WALLPAPER_SYNC_LOG': str(self.log)}
+
+        def boot(self):
+            run('/bin/sh', str(SCRIPT), str(stage), env=self.env)
+
+        def login(self):
+            self.log.write_text('')
+            run(str(sync_bin), '--apply', env=self.env)
+
+        def session(self):
+            self.log.write_text('')
+            return subprocess.Popen([str(session_bin), '--session'], env=self.env, stdout=subprocess.DEVNULL)
+
+        def agent(self, scopes):
+            self.store.parent.mkdir(parents=True, exist_ok=True)
+            fresh = self.store.with_name('Index.new')
+            fresh.write_bytes(plistlib.dumps(scopes, fmt=plistlib.FMT_BINARY))
+            fresh.rename(self.store)
+
+        def read(self):
+            return plistlib.loads(self.store.read_bytes())
+
+        def restarts(self):
+            return self.log.read_text().splitlines().count(restart)
+
+        def wait(self, restarts):
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and self.restarts() != restarts:
+                time.sleep(0.05)
+            time.sleep(0.6)                                         # nothing more follows
+            assert self.restarts() == restarts, (restarts, self.log.read_text())
+
+    def is_still(store):
+        # Linked is one picture for desktop, lock and idle. Every scope, a Space in the shape macOS reads.
+        scopes = [store['AllSpacesAndDisplays'], store['SystemDefault'], *store['Displays'].values()]
+        for space in store['Spaces'].values():
+            assert set(space) == {'Default', 'Displays'}, space
+            scopes += [space['Default'], *space['Displays'].values()]
+        for scope in scopes:
+            assert scope['Type'] == 'linked', scope
+            choice, = scope['Linked']['Content']['Choices']
+            assert choice['Provider'] == 'com.apple.wallpaper.choice.image', choice
+            assert choice['Files'][0]['relative'] in (STOCK_URL, stock.as_uri()), choice
+        return True
+
+    # What macOS writes for an account that chose nothing (the first is a Mac's own store, 27.2.1).
+    placeholder = {'AllSpacesAndDisplays': linked('default'), 'SystemDefault': linked('default'), 'Displays': {}, 'Spaces': {}}
+    split = {'Desktop': slot('default'), 'Idle': slot('default'), 'Type': 'individual'}
+    unchosen = [placeholder,
+                {**placeholder, 'AllSpacesAndDisplays': split},
+                {'SystemDefault': linked('default'), 'Displays': {}, 'Spaces': {}},
+                {**placeholder, 'Displays': {'d': split}, 'Spaces': {'s': {'Default': split, 'Displays': {'d': linked('default')}}}}]
+
+    # 1. Never chosen. Fresh: still before the first login, and after it.
+    tablet = Tablet('fresh')
+    tablet.boot()
+    assert is_still(tablet.read())
+    tablet.login()
+    assert is_still(tablet.read())
+    # An account made while the system runs, before any boot script saw it.
+    tablet = Tablet('new-account')
+    tablet.login()
+    assert is_still(tablet.read())
+    # An update, with or without the receipts of an earlier version; the login alone does it too.
+    for number, scopes in enumerate(unchosen):
+        for receipts in (True, False):
+            for step in ('boot', 'login'):
+                tablet = Tablet(f'unchosen-{number}-{receipts}-{step}')
+                tablet.agent(scopes)
+                if receipts:
+                    tablet.receipt.touch()
+                    (tablet.wp / '.piano-static-v110').touch()
+                getattr(tablet, step)()
+                assert is_still(tablet.read()), (scopes, receipts, step)
+    # A Space earlier versions overwrote with a bare picture is readable again.
+    tablet = Tablet('bare-space')
+    tablet.login()
+    good = tablet.read()
+    tablet.agent({**good, 'Spaces': {'s': good['AllSpacesAndDisplays']}})
+    tablet.login()
+    assert is_still(tablet.read()) and list(tablet.read()['Spaces']) == ['s']
+    settled = tablet.store.read_bytes()
+    tablet.login()
+    assert tablet.store.read_bytes() == settled and tablet.restarts() == 0
+    print('case 1 never chosen: still on desktop, lock and idle from the first login, fresh and after an update')
+
+    # 2. Idle stripped later, in a running session.
+    tablet = Tablet('stripped')
+    tablet.boot()
+    assert 'Idle' in tablet.read()
+    session = tablet.session()
+    try:
+        tablet.wait(1)                                              # the first login's own restart
+        stripped = {key: value for key, value in tablet.read().items() if key != 'Idle'}
+        tablet.agent(stripped)                                      # as on pad1: only our own top-level key is gone
+        tablet.wait(1)
+        assert tablet.read() == stripped and is_still(stripped)
+        desktop = stripped['AllSpacesAndDisplays']['Linked']
+        count = 1
+        for scope in ({'Desktop': desktop, 'Type': 'desktop'},      # the idle picture itself is gone, twice in the same shape
+                      {'Desktop': desktop, 'Type': 'desktop'},
+                      {'Desktop': desktop, 'Idle': slot('default'), 'Type': 'individual'},
+                      linked('default')):                           # or everything
+            time.sleep(3)
+            tablet.agent({**stripped, 'AllSpacesAndDisplays': scope})
+            count += 1
+            tablet.wait(count)
+            assert is_still(tablet.read()), scope
+        tablet.agent({**stripped, 'AllSpacesAndDisplays': linked('default')})   # at once again: no restart loop
+        tablet.wait(count)
+        time.sleep(3)
+        tablet.agent({**stripped, 'AllSpacesAndDisplays': linked('default'), 'Displays': {'d': split}})
+        tablet.wait(count + 1)
+        assert is_still(tablet.read()) and session.poll() is None
+        print('case 2 Idle stripped later: healed by the running session, again minutes later, without a restart loop')
+
+        # 3. Dynamic chosen in System Settings.
+        chosen = {**stripped, 'AllSpacesAndDisplays': linked(aerials)}
+        for scope in (linked(aerials), {'Desktop': slot(aerials), 'Type': 'desktop'},
+                      {'Desktop': slot(aerials), 'Idle': slot('default'), 'Type': 'individual'}):
+            time.sleep(3)
+            before = tablet.restarts()
+            tablet.agent({**stripped, 'AllSpacesAndDisplays': scope})
+            tablet.wait(before + (scope != linked(aerials)))
+            assert tablet.read() == chosen, scope                   # the Aerial on desktop, lock and idle
+    finally:
+        session.terminate()
+        session.wait()
+    for _ in range(2):                                              # restarts
+        tablet.boot()
+        tablet.login()
+        assert tablet.read() == chosen and tablet.restarts() == 0
+    print('case 3 dynamic chosen: on every screen, kept across restarts')
+
+    # 4. Dynamic chosen, then updated: the receipts of earlier versions may be there or not, 1.3.0 had ignored the extension.
+    movie = tablet.wp / 'aerials/videos/chosen.mov'
+    movie.parent.mkdir(parents=True)
+    movie.write_bytes(b'downloaded')
+    bytes_before = tablet.store.read_bytes()
+    receipts = (tablet.receipt, tablet.wp / '.piano-static-v110', tablet.wp / '.piano-aerials-returned')
+    for kept in range(8):
+        for bit, receipt in enumerate(receipts):
+            receipt.touch() if kept >> bit & 1 else receipt.unlink(missing_ok=True)
+        tablet.boot()
+        tablet.login()
+        assert tablet.store.read_bytes() == bytes_before and movie.exists() and tablet.restarts() == 0, kept
+        assert ('aerials: election use' in tablet.log.read_text()) == (not kept & 4), kept
+    print('case 4 dynamic chosen, then updated: store and video byte for byte the same, extension enabled')
 
 
 def main():
@@ -609,9 +795,11 @@ done
         assert "uid 501: login picture kept the user's, store unavailable" in out
 
         # Exercise the in-session Aqua sync helper (piano-wallpaper-sync.m).
-        test_sync_helper(tmp, sync_bin)
+        with ThreadPoolExecutor() as pool:                          # mostly waiting: side by side
+            for done in [pool.submit(test_sync_helper, tmp, sync_bin), pool.submit(test_default_is_still, tmp, sync_bin, stage)]:
+                done.result()
 
-    print('PASS: generated DefaultAerial.jpg static choice; a still picture is the idle picture too; '
+    print('PASS: generated DefaultAerial.jpg static choice; the desktop wallpaper is the idle picture too; '
           'StoreIndexMigrationVersion=10; v1.1.0 migration from v1.0.0 DefaultDesktop.heic/default + .mov cleanup; '
           'piano-wallpaper-sync Aqua helper; subsequent manual Aerial kept; fallbacks & cleanup')
 

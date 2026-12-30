@@ -17,10 +17,11 @@
 #    from Apple is staged or copied into the repository. The staged one-colour still.png is the fallback when the stock picture is
 #    absent or sips cannot convert it.
 # An absent choice is written, and our earlier ochre choice (the string "UniXNU Still" in its binary plist) or the current generated
-# choice is replaced. Once per install/upgrade (tracked by /private/var/db/piano-userland/still-wallpaper-v110-static), an existing
-# store or login Metadata.plist from our v1.0.0 DefaultDesktop.heic seed or containing only the macOS default is
-# migrated to the static stock picture and pre-cached aerials/videos/*.mov files are removed. Even before the stamp, an explicit choice by
-# the user — including an Aerial picked in System Settings — stays byte for byte.
+# choice is replaced. So is, at every boot, a store or login Metadata.plist in which nobody chose anything: only our v1.0.0
+# DefaultDesktop.heic seed or the macOS default. The still picture is the default of an account that never chose a wallpaper. The first
+# time after an install (/private/var/db/piano-userland/still-wallpaper-v110-static) such an account's pre-cached
+# aerials/videos/*.mov files are removed too. An explicit choice by the user, an Aerial picked in System Settings included, stays byte
+# for byte, with or without the stamp.
 #  - The system's own store, /Library/Application Support/com.apple.wallpaper/Store/Index.plist, gets the same choice when it is absent.
 S=
 for d in ${1:+"$1"} /private/var/piano/wallpaper /usr/local/share/piano/wallpaper; do
@@ -78,7 +79,7 @@ replaces_choice() {
     [ -x "$SYNC" ] && "$SYNC" --is-still "$1"
     return
   fi
-  [ "$MIGRATE" = 1 ] && [ -x "$SYNC" ] && "$SYNC" --is-seed "$1"
+  [ -x "$SYNC" ] && "$SYNC" --is-seed "$1"
 }
 ensure_wallpaper_prefs() {
   p="$1"; uo="$2"

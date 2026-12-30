@@ -1078,15 +1078,25 @@ may read it, so it cannot be staged) and for root's and _securityagent's fallbac
 `/var/db/Wallpapers/<id>/Wallpaper.png` and `Metadata.plist` (root's, 0644, as `wallpaperexportd` leaves them), and the account's
 store for the desktop after the login. The choice files name the stock picture even when the login export has to use the fallback.
 
-**A still picture on the lock and idle screen (2026-12-30).** WallpaperAgent (27.2.1, read for behaviour) stores exactly
-`AllSpacesAndDisplays`, `SystemDefault`, `Displays` and `Spaces` (each with a `Default` and `Displays`). The top-level `Idle` our seed
-carries is not one of them: the agent drops it whenever it writes the store (pad1), and nothing is lost with it. The lock and idle
-picture is inside a scope: `Type` `linked` is one picture for both, `individual` has a `Desktop` and an `Idle`, and
-`AllSpacesAndDisplays` can also be `desktop`, a desktop picture alone, whose idle picture is then macOS's default, the Aerial. So
-`piano-wallpaper-sync --session` watches the store and makes a scope linked when its desktop picture is a still and its idle part is
-absent or only the default. It then restarts this user's WallpaperAgent, which reads the store only at its start; under System
-Settings' picker that waits until Settings leaves the foreground or the screen sleeps. An idle picture the user chose stays, and so does
-every Aerial. If macOS puts the same choice back, it is left alone, so the two cannot restart each other for ever.
+**The still picture is the default, on every screen (2026-12-30).** An account that never chose a wallpaper has the stock still picture on
+the desktop, the lock and the idle screen from its first login on, also after an update. This is a default, not a restriction: any
+wallpaper picked in System Settings, an Aerial included, stays, across restarts and updates.
+
+WallpaperAgent (27.2.1, read for behaviour) stores exactly `AllSpacesAndDisplays`, `SystemDefault`, `Displays` and `Spaces` (each with a
+`Default` and `Displays`). The top-level `Idle` our seed carries is not one of them: the agent drops it whenever it writes the store
+(pad1), and nothing is lost with it. The lock and idle picture is inside a scope: `Type` `linked` is one picture for both, `individual`
+has a `Desktop` and an `Idle`, and `AllSpacesAndDisplays` can also be `desktop`, a desktop picture alone, whose idle picture is then
+macOS's default, the Aerial. Provider `default` is that placeholder, not a choice: a Mac on which nobody chose a wallpaper has it. A
+picked Aerial has the provider `com.apple.wallpaper.choice.aerials` (that the tile of the default Aerial is stored like this too is
+inferred from its own entry in Apple's catalogue).
+
+- `still-wallpaper.sh` replaces, at every boot, a store in which nobody chose anything.
+- `piano-wallpaper-sync --session` does the same at login and whenever the store changes. For a wallpaper that was chosen it makes the
+  scope linked when its idle part is absent or only the default, so the chosen one, still or Aerial, is on every screen. An idle picture
+  the user chose stays.
+- After a repair it restarts this user's WallpaperAgent, which reads the store only at its start. Under System Settings' picker that
+  waits until Settings leaves the foreground or the screen sleeps. If macOS undoes the same repair within a minute, it is not repeated
+  until the store changes again or the screen sleeps, so the two cannot restart each other for ever; undone later, it is repaired again.
 
 The store is not the only way to the Aerial: when making the chosen wallpaper fails, WallpaperAgent logs `Failed to create Wallpaper` and
 shows the system default, `Golden Gate.mov`, instead (same binary). On pad1 the Aerial played while the store said still for both

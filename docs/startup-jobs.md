@@ -102,7 +102,7 @@ with seconds between starts where fixed. Desktop one-shots run once per Aqua ses
 | securetoken | S once | lets an account that an earlier installer kept out of SecureToken have one, when the kernel makes them |
 | spotlight-index | S once | the indexing preference |
 | spotlight-scope | S failure adaptive | Spotlight exclusions of a new store |
-| still-wallpaper | S once | still lock and idle picture per account |
+| still-wallpaper | S once | the still stock picture for every account that never chose a wallpaper |
 | swap-vm | S once | the swap volume |
 | update | S once | `piano-update boot`: tells the boot guard that the desktop came, installs the userland of a self-update and undoes one that did not start ([tablet-update.md](tablet-update.md)) |
 | update-notices | S once | no badge, notice or download for a macOS update, which cannot be installed here |
@@ -120,7 +120,7 @@ with seconds between starts where fixed. Desktop one-shots run once per Aqua ses
 | passd-policy | D load | the Wallet daemon (uid 501): stock where the keystore and nfcd are there, held where one is absent; records what it reads in `passd-policy/status` |
 | pen | D failure adaptive | the Focus Pen: no pen scan while it charges, and the cursor on the panel ([README](../tooling/native/piano-pen/README.md)) |
 | rotated | D failure adaptive | rotation in the desktop |
-| wallpaper-sync | D failure adaptive | wallpaper choices in the session: a still picture is also the lock and idle picture ([gpu-userspace.md](drivers/gpu-userspace.md)) |
+| wallpaper-sync | D failure adaptive | the still default where nobody chose a wallpaper; a chosen one, still or Aerial, is also the lock and idle picture ([gpu-userspace.md](drivers/gpu-userspace.md)) |
 | slim-session | D load | posts the login event used by boot-quiet, policy-agent and the first-login queue |
 | store-apps | D load | LaunchServices records for the apps in `/Applications` that have none there, so the App Store offers Open |
 | unlock-session | D failure | with the PIN login enabled, shows it once the lock screen asks for a password |
