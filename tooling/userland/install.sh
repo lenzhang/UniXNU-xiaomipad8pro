@@ -1577,7 +1577,7 @@ fi
 
 if [ -z "$R" ] && [ "$MODE" = --live ] && [ "$FAILED" = 0 ] && [ "$startup_direction" != rollback ] &&
    [ -x /usr/local/bin/piano-update ]; then
-  /usr/local/bin/piano-update housekeeping --delayed >/dev/null 2>&1 &
+  (trap - TERM HUP INT; exec 9>&-; exec /usr/local/bin/piano-update housekeeping --delayed) >/dev/null 2>&1 &
 fi
 
 result=ok
