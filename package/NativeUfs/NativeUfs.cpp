@@ -2374,18 +2374,20 @@ OSDefineMetaClassAndStructors (NativeUfsBlock, IOBlockStorageDevice)
 class NativeUfsSharedBlock : public IOBlockStorageDevice {
   OSDeclareDefaultStructors (NativeUfsSharedBlock)
   StoreWindow window{};
+  bool diskIdentity = false;
 public:
   bool start (IOService *provider) override {
     if (!IOBlockStorageDevice::start (provider)) return false;
     window = gSharedWindow;
+    diskIdentity = pianodisk::publish (this, "UFS 4.0 Shared", "1.0");
     registerService ();
     return true;
   }
   IOReturn doEjectMedia () override { return kIOReturnUnsupported; }
   IOReturn doFormatMedia (UInt64) override { return kIOReturnUnsupported; }
   UInt32 doGetFormatCapacities (UInt64 *, UInt32) const override { return 0; }
-  char *getVendorString () override { return const_cast<char *> ("Native"); }
-  char *getProductString () override { return const_cast<char *> ("UFS Shared"); }
+  char *getVendorString () override { return const_cast<char *> (diskIdentity ? pianodisk::kVendor : "Native"); }
+  char *getProductString () override { return const_cast<char *> (diskIdentity ? "UFS 4.0 Shared" : "UFS Shared"); }
   char *getRevisionString () override { return const_cast<char *> ("1.0"); }
   char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 shared_data"); }
   IOReturn reportBlockSize (UInt64 *value) override { *value = 4096; return kIOReturnSuccess; }
@@ -2442,6 +2444,7 @@ class NativeUfsEspBlock : public IOBlockStorageDevice {
   OSDeclareDefaultStructors (NativeUfsEspBlock)
   StoreWindow window{};
   uint8_t *meta = nullptr;
+  bool diskIdentity = false;
 public:
   bool start (IOService *provider) override {
     if (!IOBlockStorageDevice::start (provider)) return false;
@@ -2450,6 +2453,7 @@ public:
     meta = static_cast<uint8_t *> (IOMallocData (kEspGptMetaBlocks * 4096));
     if (!meta) return false;
     espVirtualBuildMeta (window, meta);
+    diskIdentity = pianodisk::publish (this, "UFS 4.0 EFI", "1.0");
     registerService ();
     return true;
   }
@@ -2463,8 +2467,8 @@ public:
   IOReturn doEjectMedia () override { return kIOReturnUnsupported; }
   IOReturn doFormatMedia (UInt64) override { return kIOReturnUnsupported; }
   UInt32 doGetFormatCapacities (UInt64 *, UInt32) const override { return 0; }
-  char *getVendorString () override { return const_cast<char *> ("Native"); }
-  char *getProductString () override { return const_cast<char *> ("UFS EFI"); }
+  char *getVendorString () override { return const_cast<char *> (diskIdentity ? pianodisk::kVendor : "Native"); }
+  char *getProductString () override { return const_cast<char *> (diskIdentity ? "UFS 4.0 EFI" : "UFS EFI"); }
   char *getRevisionString () override { return const_cast<char *> ("1.0"); }
   char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 EFI System Partition"); }
   IOReturn reportBlockSize (UInt64 *value) override { *value = 4096; return kIOReturnSuccess; }
