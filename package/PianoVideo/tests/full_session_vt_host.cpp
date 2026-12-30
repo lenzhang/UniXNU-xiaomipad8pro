@@ -225,7 +225,7 @@ bool pageCopy(bool src10, bool dst10)
   aperture::bytes = pixels.data();
   aperture::reads = 0;
   const bool copied = s.readSource(SurfaceID);
-  bool ok = copied && raw == expected && !memory->denials && !memory->mappings && aperture::reads > 1 && !memory->prepared;
+  bool ok = copied && raw == expected && !memory->denials && !memory->mappings && aperture::reads > 1 && memory->segmentQueries == 1 && !memory->prepared;
   // A later non-cacheable page must switch the whole copy to the descriptor.
   memory->deny = false;
   aperture::noncacheable = pianoram::pageOf(aperture::base) + 1;

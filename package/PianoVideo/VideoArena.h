@@ -209,11 +209,23 @@ constexpr uint32_t kArenaAllocAlign = 4096;
 static_assert(kArenaAllocAlign == 4096 && !(16384 % kArenaAllocAlign), "a page-sized allocation keeps every buffer on its pages");
 // The physically contiguous runs of a page list, in page order: 1 for the contiguous arena XNU used to make, the page count
 // when no two pages are adjacent. The session arena log line reports it (pa-runs).
-inline unsigned paRuns(const uint64_t *pages, unsigned count)
+// Each pass covers at most the arena's uint32_t byte count. Keep holes
+// outside the cache operation, including holes between adopted regions.
+template <class Visit>
+inline unsigned paRuns(const uint64_t *pages, unsigned count, Visit visit)
 {
   unsigned runs = 0;
-  for (unsigned i = 0; i < count; ++i) runs += !i || pages[i] != pages[i - 1] + 4096;
+  for (unsigned i = 0; i < count;) {
+    const unsigned first = i++;
+    while (i < count && pages[i] == pages[i - 1] + 4096) ++i;
+    visit(pages[first], (i - first) * 4096u);
+    ++runs;
+  }
   return runs;
+}
+inline unsigned paRuns(const uint64_t *pages, unsigned count)
+{
+  return paRuns(pages, count, [](uint64_t, unsigned) {});
 }
 
 // ------------------------------------------------------------------------------------------------- an arena on physical pages
@@ -256,7 +268,8 @@ inline uint64_t viewBytes(const Layout &layout, bool copyOut)
 //   static uint64_t pa(Page *)           a page's physical address
 //   void wire(Page *)                    the wiring is the arena's to do, page by page, on a page that is off the list
 //   void zero(uint64_t pa)               zero one page through its physical alias
-//   void clean(uint64_t pa)              clean one page to the Point of Coherence
+//   void orderPages(uint64_t *, unsigned) assign offsets once, before any views or translations
+//   void clean(uint64_t pa, unsigned bytes) clean a contiguous run to the Point of Coherence
 //   bool describe(uint64_t *pas, unsigned count)   the physical descriptor over the PA list, kept by reference
 //   Map *map(uint64_t offset, uint64_t bytes)      the kernel view of [offset, offset + bytes) of the arena
 //   static volatile uint8_t *address(Map *) / static void unmap(Map *) / void undescribe() / void free(Page *)
@@ -392,10 +405,8 @@ struct PageArena {
     if (!bytes || bytes % 4096) return false;
     if (held()) {
       if (pas != pageList || count != bytes / 4096) return false;
-      for (unsigned i = 0; i < count; ++i) {
-        api.zero(pas[i]);
-        api.clean(pas[i]);
-      }
+      for (unsigned i = 0; i < count; ++i) api.zero(pas[i]);
+      paRuns(pas, count, [&](uint64_t pa, unsigned n) { api.clean(pa, n); });
       return true;
     }
     pas = pageList;
@@ -445,10 +456,9 @@ struct PageArena {
     }
     if (frameLogging()) arenaStage<Notes>(2, "wired done count %llu", wired, 0, Notes::nowUs() - began);
     began = Notes::nowUs();
-    for (unsigned i = 0; i < wired; ++i) {
-      pas[i] = api.pa(handles[i]);
-      api.clean(pas[i]);
-    }
+    for (unsigned i = 0; i < wired; ++i) pas[i] = api.pa(handles[i]);
+    api.orderPages(pas, wired);
+    paRuns(pas, wired, [&](uint64_t pa, unsigned n) { api.clean(pa, n); });
     if (frameLogging()) arenaStage<Notes>(3, "cleaned count %llu", wired, 0, Notes::nowUs() - began);
     began = Notes::nowUs();
     described = !surplus && wired == count && api.describe(pas, count);

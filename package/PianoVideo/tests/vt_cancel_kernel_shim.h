@@ -221,7 +221,9 @@ public:
   }
   uint64_t address()const{return base;}
   uint64_t getLength()const{return length;}
+  unsigned segmentQueries = 0;
   uint64_t getPhysicalSegment(uint64_t offset, IOByteCount *bytes, IOOptionBits flags) {
+    ++segmentQueries;
     assert(prepared && flags == kIOMemoryMapperNone && offset < length);
     if (bytes) *bytes = shortSourceSegment ? 4095 : length - offset;
     return 0x10000000 + offset + unalignedSourceSegment;

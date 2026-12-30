@@ -203,8 +203,10 @@ struct Api {
     p.zeroedAt = g->tick();
     ++g->zeroed;
   }
-  void clean(uint64_t address)
+  void orderPages(uint64_t *, unsigned) {}   // scattered in list order
+  void clean(uint64_t address, unsigned bytes)
   {
+    CHECK(bytes == 4096);   // every other physical page belongs to somebody else
     Page &p = at(address);
     CHECK(p.allocated && p.wired && !p.freed);
     p.cleaned = true;
@@ -322,6 +324,13 @@ void settled(const Ledger &g)
 // (a) A session arena takes kernel VA for its CPU-touched buffers alone. The aerial's layout: 4K HEVC Main10, Ncap 16, 736 MiB.
 void accounting()
 {
+  const uint64_t pages[] = {0x1000, 0x2000, 0x3000, 0x6000, 0x8000, 0x9000};
+  unsigned visited = 0;
+  CHECK(paRuns(pages, 6, [&](uint64_t pa, unsigned bytes) {
+    CHECK(pa == pages[visited]);
+    CHECK(bytes == (visited == 0 ? 12288u : visited == 3 ? 4096u : 8192u));
+    visited += bytes / 4096;
+  }) == 3 && visited == 6);
   Ledger g;
   Layout l;
   CHECK(l.initHevc(3840, 2176, 10) && l.arenaBytes() == 736 * kMiB && l.maxN() == 16 && l.rawCount == 4 && l.used == 31);

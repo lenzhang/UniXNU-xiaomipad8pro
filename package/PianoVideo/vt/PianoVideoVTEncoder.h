@@ -290,6 +290,7 @@ struct EncoderSession {
     if (view.planes != 2) return false;
     const bool src10 = enc::isP010(view.format);
     uint64_t start = 0, end = 0;
+    uint64_t segmentStart = 0, segmentBytes = 0, segmentPa = 0;
     const uint8_t *window = nullptr;
     for (unsigned i = 0; i < 2; ++i) {
       const auto &plane = view.plane[i];
@@ -301,11 +302,20 @@ struct EncoderSession {
         for (unsigned done = 0; done < bytes;) {
           const auto at = rowOffset + done;
           if (at < start || at >= end) {
-            IOByteCount length = 0;
-            const uint64_t pa = mem->getPhysicalSegment(base + at, &length, kIOMemoryMapperNone);
+            // Reuse the physical extent across rows and planes. Alias and
+            // cache attributes still have to be checked on every page.
+            if (at < segmentStart || at - segmentStart >= segmentBytes) {
+              IOByteCount length = 0;
+              segmentPa = mem->getPhysicalSegment(base + at, &length, kIOMemoryMapperNone);
+              if (!segmentPa || !length || length - 1 > UINT64_MAX - segmentPa) return false;
+              segmentStart = at;
+              segmentBytes = length;
+            }
+            const uint64_t pa = segmentPa + (at - segmentStart);
+            const uint64_t length = segmentBytes - (at - segmentStart);
             const auto within = pa & (pianoram::kPage - 1);
             const auto page = pa - within;
-            if (!pa || !length || !pianoram::linearMapped(page) || !pianoram::pageManaged(page)) return false;
+            if (!pianoram::linearMapped(page) || !pianoram::pageManaged(page)) return false;
             // WindowServer and GPU pages can be write-combined. A cacheable
             // alias would violate their attributes. Map those via the descriptor.
             const auto attr = pmap_cache_attributes(pianoram::pageOf(page)) & VM_WIMG_MASK;

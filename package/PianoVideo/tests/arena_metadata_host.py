@@ -96,7 +96,8 @@ struct KernelPageApi {
   void wire(Page *) {}
   uint64_t pa(Page *p) { return p->pa; }
   void zero(uint64_t) {}
-  void clean(uint64_t) {}
+  void orderPages(uint64_t *, unsigned) {}
+  void clean(uint64_t, unsigned) {}
   bool describe(uint64_t *, unsigned) { return true; }
   void undescribe() {}
   void free(Page *p) { delete p; --held; }

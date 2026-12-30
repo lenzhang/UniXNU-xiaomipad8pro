@@ -385,8 +385,8 @@ extern void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
 }
 constexpr unsigned int kPageListZero = 0x80;   // KMA_ZERO
 constexpr unsigned int kPageListNoPageWait = 0x2;   // KMA_NOPAGEWAIT (KMEM_NOPAGEWAIT, vm_kern_xnu.h:275)
-// VideoArena.h PageArena's Api, the kernel's: the page list, a zero and a clean per page, the physical descriptor over the PA
-// list and the kernel views of the CPU-touched buffers. flush_dcache64(pa, 4096, 1) cleans a page to the Point of Coherence
+// VideoArena.h PageArena's Api, the kernel's: the page list, per-page zeroing and per-run cache maintenance, the physical descriptor over the PA
+// list and the kernel views of the CPU-touched buffers. flush_dcache64(pa, bytes, 1) cleans a run to the Point of Coherence
 // through the kernel's physical alias of every page of RAM (osfmk/arm/caches.c, the cross-CPU dispatch included), which the
 // allocator's zeroing does not: it zeroes through a copyback alias and flushes nothing.
 struct KernelPageApi {
@@ -435,8 +435,8 @@ struct KernelPageApi {
   }
   static void free(Page *page) { vm_page_free_unlocked(page); }   // an unlinked wired page: unwinds the wiring, then the free list
   static void zero(uint64_t address) { pmap_zero_page(unsigned(address >> 12)); }
-  static void clean(uint64_t address) { flush_dcache64(address, 4096, 1); }
-  bool describe(uint64_t *pas, unsigned n)
+  static void clean(uint64_t address, unsigned bytes) { flush_dcache64(address, bytes, 1); }
+  static void orderPages(uint64_t *pas, unsigned n)
   {
     // Arena offsets are assigned here, before the SMMU has any leaves.
     // Coalescing adjacent pages keeps device-pager walks short when memory
@@ -445,6 +445,9 @@ struct KernelPageApi {
       const auto a = *static_cast<const uint64_t *>(left), b = *static_cast<const uint64_t *>(right);
       return (a > b) - (a < b);
     });
+  }
+  bool describe(uint64_t *pas, unsigned n)
+  {
     pagesByOffset = pas;
     count = n;
     return true;
