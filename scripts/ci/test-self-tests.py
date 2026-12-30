@@ -81,6 +81,26 @@ class ReleaseTests(unittest.TestCase):
                      'fixture: expected 1 once-only skip log', '10 passed, 0 skipped in 1s'):
             self.assertFalse(self_tests.runtime_skip(line), line)
 
+    def test_failed_suite_names_its_failing_case_above_the_last_lines(self):
+        checks = ['  ok    check %d' % n for n in range(300)]
+        checks[7] = '  FAIL  the plugin stays'
+        output = '\n'.join(['part 1', *checks, '', 'FAIL: 1 failure(s)', 'replacing existing signature'])
+        shown = self_tests.failure_excerpt(output)
+        self.assertEqual(shown[:2], ['line 9: FAIL  the plugin stays', '...'])
+        self.assertEqual(shown[2:], output.splitlines()[-25:])
+        # A short output is shown as it is, with nothing twice.
+        self.assertEqual(self_tests.failure_excerpt('  FAIL  one\nFAIL: 1 failure(s)\n'), ['FAIL  one', 'FAIL: 1 failure(s)'])
+        shown = self_tests.failure_excerpt('\n'.join(['FAIL x' + 'y' * 5000] * 90 + ['end'] * 25))
+        self.assertEqual((len(shown), shown[40]), (40 + 2 + 25, '... and 50 more failing lines'))
+        self.assertLess(max(map(len, shown)), 1100)
+        for line in ('FAIL package/x.cpp:181: done', 'ERROR: setUpModule (__main__)', 'a.c:3:1: error: no', 'AssertionError: 1 != 2',
+                     'subprocess.TimeoutExpired: no', 'not ok 4'):
+            with self.subTest(line=line):
+                self.assertTrue(self_tests.FAILING_LINE.search(line))
+        for line in ('0 failures', 'ok    a refused error', '31 checks, 0 failures', 'FAILS: none expected'):
+            with self.subTest(line=line):
+                self.assertFalse(self_tests.FAILING_LINE.search(line))
+
     def test_public_evidence_omits_child_output(self):
         results = [('a', True, 1, 'real package: SKIP (private location)'),
                    ('b', False, 2, 'private failure details')]

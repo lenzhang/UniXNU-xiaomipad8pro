@@ -135,6 +135,8 @@ BUILD_RE = re.compile(
     r'((?:xcrun\s+)?(?:c\+\+|clang\+\+|clang|cc)\s+[^\n]*?-o\s+'
     r'(?P<output>\S+)\s*&&\s*(?P<run>(?P=output))(?=\s|$)[^\n]*)'
 )
+# A failing line of the suites here: `FAIL what`, `FAIL: test (module)`, `ERROR: ...`, `not ok 3`, `x.c:3:1: error: ...`, `AssertionError: ...`
+FAILING_LINE = re.compile(r'^\s*(?:FAIL(?:ED|URE)?|ERROR|not ok)\b|\berror: |^\s*[\w.]*(?:Error|Exception|Expired): ')
 INVALID_XML = re.compile(r'[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]')
 
 
@@ -184,6 +186,16 @@ def runtime_skip(output):
                        r'\.\.\. skipped\b|\b[1-9]\d* skipped(?: in |,|$)', line, re.I):
             reasons.append(line)
     return ' | '.join(reasons)
+
+
+def failure_excerpt(output, tail=25, most=40):
+    """What the log shows of a failed test: its last lines, and before them the failing lines that stand further up. A suite with
+    hundreds of checks ends in a count, and the public report has no output at all, so the case itself was in neither."""
+    lines = output.strip().splitlines()
+    early = [f'line {n}: {line.strip()[:1000]}' for n, line in enumerate(lines[:-tail], 1) if FAILING_LINE.search(line)]
+    if len(early) > most:
+        early[most:] = [f'... and {len(early) - most} more failing lines']
+    return early + (['...'] if early else []) + lines[-tail:]
 
 
 def split_shards(tests, count):
@@ -499,7 +511,7 @@ def main():
                     if reason:
                         print(f'    SKIP: {reason}', flush=True)
                     elif not ok:
-                        print('    ' + '\n    '.join(output.strip().splitlines()[-25:]), flush=True)
+                        print('    ' + '\n    '.join(failure_excerpt(output)), flush=True)
             except BaseException:
                 processes.stop()
                 ex.shutdown(cancel_futures=True)
