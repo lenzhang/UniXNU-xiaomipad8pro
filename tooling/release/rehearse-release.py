@@ -665,6 +665,8 @@ def gate_g5_userland_camera_wallpaper_sip(rel):
         pkg_sha = sha256_bytes(pkg_bytes)
         if pkg_sha.encode() not in apply_bytes:
             problems.append('apply-update.sh does not pin sha256(userland-update.tar)')
+        if re.search(rb'\bnohup\s+sh\b', apply_bytes):
+            problems.append('apply-update.sh invokes /usr/bin/nohup which fails with ESRCH in macOS 27.3.1 launchd jobs (W-402)')
         with tempfile.NamedTemporaryFile(dir=rel.temp_root, suffix='.tar') as tf:
             tf.write(pkg_bytes)
             tf.flush()
@@ -705,6 +707,9 @@ def gate_g5_userland_camera_wallpaper_sip(rel):
                     '/usr/local/libexec/piano-still-wallpaper',
                     '/usr/local/libexec/piano-wallpaper-sync',
                     '/usr/local/libexec/piano-update/piano-esp-fat',
+                    '/Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist',
+                    '/Library/Preferences/FeatureFlags/Domain/DiskArbitration.plist',
+                    '/Library/Preferences/FeatureFlags/Domain/FSKit.plist',
                 )
                 for req in required_dests:
                     if req not in active_dests:

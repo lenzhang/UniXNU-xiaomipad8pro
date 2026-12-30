@@ -1259,6 +1259,29 @@ mode = "0644"
 
 
 [[unit]]
+name = "piano-diskarbitration"
+about = "macOS 27.3.1 DiskArbitration policy with fskitd disabled (W-402): turns off FSKit filesystem probing in FeatureFlags so diskarbitrationd uses /System/Library/Filesystems/*.fs, and disables false unreadable-disk popups on raw 4K UFS EFI/Shared LUNs"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/diskarbitration/com.apple.DiskArbitration.diskarbitrationd.plist"
+build = "copy"
+dest = "/Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist"
+mode = "0644"
+
+[[unit.file]]
+source = "tooling/userland/diskarbitration/DiskArbitration.plist"
+build = "copy"
+dest = "/Library/Preferences/FeatureFlags/Domain/DiskArbitration.plist"
+mode = "0644"
+
+[[unit.file]]
+source = "tooling/userland/diskarbitration/FSKit.plist"
+build = "copy"
+dest = "/Library/Preferences/FeatureFlags/Domain/FSKit.plist"
+mode = "0644"
+
+[[unit]]
 name = "piano-boot-switch"
 about = "Select an installed OS for the next boot and acknowledge arrival at LoginWindow"
 default_on = true

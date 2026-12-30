@@ -135,6 +135,15 @@ def make_userland_package(tar_path, include_retired_app=False, corrupt_sums=Fals
          b'#!/bin/sh\nexit 0\n'),
         ('piano-still-wallpaper', 'files/piano-wallpaper-sync', '/usr/local/libexec/piano-wallpaper-sync', '0755',
          make_signed_macho('com.unixnu.piano-wallpaper-sync')),
+        ('piano-diskarbitration', 'files/piano-diskarbitration/com.apple.DiskArbitration.diskarbitrationd.plist',
+         '/Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist', '0644',
+         plistlib.dumps({'DADisableUnreadableNotification': True})),
+        ('piano-diskarbitration', 'files/piano-diskarbitration/DiskArbitration.plist',
+         '/Library/Preferences/FeatureFlags/Domain/DiskArbitration.plist', '0644',
+         plistlib.dumps({'FSKitModulesProbe': {'Enabled': False}, 'enableFSKitModules': {'Enabled': False}})),
+        ('piano-diskarbitration', 'files/piano-diskarbitration/FSKit.plist',
+         '/Library/Preferences/FeatureFlags/Domain/FSKit.plist', '0644',
+         plistlib.dumps({'msdosUseFSKitModule': {'Enabled': False}})),
     ]
     if not omit_esp_fat:
         staged_entries.append((

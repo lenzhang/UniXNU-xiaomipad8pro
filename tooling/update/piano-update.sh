@@ -136,6 +136,7 @@ mount_hidden_esp() {
   if [ -n "${PIANO_ESP_DEVICE:-}" ]; then
     esp_cands=$PIANO_ESP_DEVICE
   elif [ -z "$R" ]; then
+    [ "$(id -u)" = 0 ] || return 1
     esp_cands=$(diskutil list 2>/dev/null | awk '/EFI|PIANOESP/ {print $NF}')
   else
     return 1

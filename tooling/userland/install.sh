@@ -1575,6 +1575,14 @@ if [ -z "$R" ] && [ "$MODE" != --check ] && [ "$MODE" != --check-retirements ] &
   "$CAMERA_ACTIVATE" || say 'camera extension pre-trust deferred to boot task'
 fi
 
+if [ -z "$R" ] && [ "$MODE" != --check ] && [ "$MODE" != --check-retirements ] && [ "$FAILED" = 0 ] &&
+   [ "$startup_direction" != rollback ]; then
+  case "$CHANGED" in
+    *' piano-diskarbitration '*)
+      launchctl kickstart -k system/com.apple.diskarbitrationd >/dev/null 2>&1 || : ;;
+  esac
+fi
+
 if [ -z "$R" ] && [ "$MODE" = --live ] && [ "$FAILED" = 0 ] && [ "$startup_direction" != rollback ] &&
    [ -x /usr/local/bin/piano-update ]; then
   (trap - TERM HUP INT; exec 9>&-; exec /usr/local/bin/piano-update housekeeping --delayed) >/dev/null 2>&1 &

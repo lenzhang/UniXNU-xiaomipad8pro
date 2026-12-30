@@ -139,6 +139,8 @@ DIRS = {'/Library/LaunchDaemons': 'daemon', '/Library/LaunchAgents': 'agent', '/
         '/usr/local/libexec/piano-update': 'file',   # standalone pack installer and manifest reader
         '/private/etc/bluetool': 'file',   # what BlueTool looks for before it updates a controller's serial flash
         '/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-61a9': 'file',   # XMI display overrides
+        '/Library/Preferences/SystemConfiguration': 'file',   # DiskArbitration system configuration plist (unit piano-diskarbitration)
+        '/Library/Preferences/FeatureFlags/Domain': 'file',   # boot feature-flag overrides for FSKit/DiskArbitration
         '/usr/local/share/piano/wallpaper': 'file',   # the still wallpaper's data files (unit piano-still-wallpaper)
         **{directory: 'file' for directory in VIEW_JOB_DIRS}}
 # A Metal plugin bundle's files (IOGPU looks for <MetalPluginName>.bundle in /Library/GPUBundles first; docs/data-store.md section 5):
@@ -1591,7 +1593,8 @@ def seed_early_files(mount, staging, built):
         history_seed.restore(mount)
     startup = seed_startup_files(built)
     for f, data in built:
-        if not (f['dest'] in startup or GPU_BUNDLE_FILE.fullmatch(f['dest']) or HAL_BUNDLE_FILE.fullmatch(f['dest'])):
+        if not (f['dest'] in startup or f['dest'].startswith('/Library/Preferences/') or
+                GPU_BUNDLE_FILE.fullmatch(f['dest']) or HAL_BUNDLE_FILE.fullmatch(f['dest'])):
             continue
         source = mount / staging / (f.get('staged') or f'files/{f["unit"]}/{f["name"]}')
         target = mount / f['dest'].lstrip('/')
@@ -2395,7 +2398,9 @@ if awk -F '\t' '!/^#/ && $1 == "piano-fastrpc-tools" && $3 == "1" {{found=1}} EN
     fi
 fi
 # The detached installer inherits the locked descriptor, including across HUP and parent exit.
-PIANO_USERLAND_LOCK_HELD="$STATE/install.lock" nohup sh "$S/install.sh" --live \
+# Do not invoke /usr/bin/nohup: on macOS 27.3.1 _vprocmgr_detach_from_console fails with ESRCH inside launchd jobs.
+trap '' HUP
+PIANO_USERLAND_LOCK_HELD="$STATE/install.lock" sh "$S/install.sh" --live \
     >&3 2>&1 < /dev/null &
 echo "apply-update.sh: install.sh --live runs (pid $!): $STATE/live.log"
 '''

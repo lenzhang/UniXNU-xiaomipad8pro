@@ -1946,7 +1946,8 @@ def live_tests(tmp):
     check(sh(['shasum', '-a', '256', '-c', '-s', 'SHA256SUMS'], timeout=60, cwd=tmp / 'l/x/userland').returncode == 0,
           'the extracted archive verifies against its SHA256SUMS')
     apply = (tmp / 'l/live/apply-update.sh').read_text()
-    check(sha(first) in apply and 'install.sh --live' in apply and 'nohup' in apply, 'apply-update.sh names the archive and runs install.sh --live detached')
+    check(sha(first) in apply and 'install.sh --live' in apply and "trap '' HUP" in apply and 'nohup' not in apply,
+          'apply-update.sh names the archive and runs install.sh --live detached without /usr/bin/nohup')
     check(all(sh([s, '-n', str(tmp / 'l/live/apply-update.sh')], timeout=30).returncode == 0 for s in SHELLS), 'apply-update.sh parses (sh -n)')
     trusted = write(tmp / 'l/all.trustcache', tc)
     code, text = stage_run('--manifest', manifest, '--live', tmp / 'l/live2', '--installed-trust', trusted)
@@ -1982,6 +1983,7 @@ def live_tests(tmp):
                               '/usr/local/bin/piano-top', '/usr/local/libexec/piano-osk', '/usr/local/libexec/piano-pen-rate',
                               '/usr/local/libexec/piano-pen-agent', '/usr/local/bin/piano-pen',
                               '/usr/local/libexec/piano-thermald', '/usr/local/libexec/piano-panel-rate', '/usr/local/bin/boot-switch',
+                              '/usr/local/libexec/piano-update/piano-esp-fat',
                               '/usr/local/libexec/piano-wallpaper-sync',
                               '/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard',
                               '/usr/local/bin/piano-bench', '/usr/local/bin/piano-metal-bench', '/usr/local/bin/piano-mem-bw',
