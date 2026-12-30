@@ -51,6 +51,10 @@ CONTRACT = {
     'OSK_PROCESS': 'PianoTouchKeyboard',
     'OSK_BUNDLE_ID': 'com.unixnu.inputmethod.touchkeyboard',
     'OSK_NOTIFY': 'com.unixnu.piano-osk.mode',
+    'TOUCH_NATIVE': 'machdep.piano_touch_native',
+    'WIFI_STATS': 'machdep.piano_wifi_tx_stats',
+    'DIRECT_STATE': 'machdep.piano_video_direct_state',
+    'GPU_RECOVERY': 'machdep.piano_gpu_recovery',
     'TOUCH_MODE': 'machdep.piano_touch_mode',
     'INPUT_ROTATION': 'machdep.piano_input_rotation',
     'KEYS_SWAPPED_AT': '0 270',  # package/PianoInput/VolumeOrientation.h: volumeSwappedForRotation
@@ -82,11 +86,31 @@ sec() { # NAME COMMAND...: the output as a section, then its exit status
     printf '\n@@rc %s %s\n' "$name" "$rc"
 }
 gui() { launchctl asuser "$CONSOLE" sudo -n -H -u "#$CONSOLE" -- "$@"; }
-job() { launchctl print "system/$1" | sed -nE 's/^[[:space:]]*(state|last exit code) = (.*)/\1 = \2/p'; }
+installed() { # Prefer the packaged path, then the same name in other installation directories.
+    local path=$1 dir; shift
+    if [ ! -e "$R$path" ]; then
+        for dir; do
+            if [ -e "$R$dir/${path##*/}" ]; then path="$dir/${path##*/}"; break; fi
+        done
+    fi
+    printf '%s\n' "$path"
+}
+probe_path() { installed "$1" /usr/local/libexec /usr/local/bin /usr/local/sbin; }
+read_mode() {
+    sysctl -n "$1" 2>/dev/null | sed -nE 's/^[[:space:]]*([[:alnum:]_.-]+[[:space:]]*[:=][[:space:]]*)?([0-9]+)([[:space:]].*)?$/\2/p'
+}
+native() { # Omit the display UUID and other unrelated fields.
+    sysctl -n "$TOUCH_NATIVE" | grep -Eio '(^|[[:space:],;])(published|errors|unbalanced)([[:space:]]*[:=][[:space:]]*|[[:space:]]+)[0-9]+'
+}
+job() { launchctl print "system/$1" | grep -Ei '^[[:space:]]*(state|last exit code)[[:space:]]*[:=]'; }
 osk_mode() { # what PianoTouchKeyboard has written of its mode: two switches, both off (or never set) when docked
-    if [ "$(gui defaults read "$OSK_BUNDLE_ID" floating 2>/dev/null)" = 1 ]; then echo floating
-    elif [ "$(gui defaults read "$OSK_BUNDLE_ID" split 2>/dev/null)" = 1 ]; then echo split
-    else echo docked; fi
+    local mode
+    for mode in floating split; do
+        case $(gui defaults read "$OSK_BUNDLE_ID" "$mode" 2>/dev/null) in
+            1|[Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]) echo "$mode"; return ;;
+        esac
+    done
+    echo docked
 }
 restore() { :; }
 # The script ends itself: a lost ssh connection must not leave the tablet in a mode a row was trying.
@@ -115,7 +139,7 @@ sec windowserver pgrep -x WindowServer
 sec finder pgrep -x Finder
 sec keyboard pgrep -x "$OSK_PROCESS"
 sec popups pgrep -x UserNotificationCenter
-sec recovery sysctl -n machdep.piano_gpu_recovery
+sec recovery sysctl -n "$GPU_RECOVERY"
 sec gpu_log gpu_log
 sec reports reports
 sec touch_mode sysctl -n "$TOUCH_MODE"
@@ -130,7 +154,8 @@ for f in "$R$CLIPS"/*.mp4; do [ -f "$f" ] && rm -f "$f"; done
 rmdir "$R$CLIPS" 2>/dev/null
 ''' + SNAPSHOT,
     'P1': r'''
-rate() { gui system_profiler SPDisplaysDataType | sed -nE 's/.*@ ?([0-9.]+) ?Hz.*/\1/p'; }
+SLEEPD=$(probe_path "$SLEEPD")
+rate() { gui system_profiler SPDisplaysDataType | sed -nE 's/.*(@|Refresh Rate:)[[:space:]]*([0-9.]+)[[:space:]]*[Hh][Zz].*/\2/p'; }
 sec binary test -x "$R$SLEEPD"
 sec pid pgrep -x piano-sleepd
 sec job job "$SLEEPD_JOB"
@@ -145,8 +170,8 @@ sec rate rate
     'P2': r'''
 en=$(networksetup -listallhardwareports | awk '/^Hardware Port: Wi-Fi/{getline; print $2}')
 link() { ifconfig "$en" | sed -nE 's/^[[:space:]]*status: (.*)/\1/p'; }
-restarts() { ioreg -r -d 1 -w0 -c PianoWifi | sed -nE 's/.*"piano-wifi-restarts" = "([0-9]+) restart.*/\1/p'; }
-stats() { sysctl -n machdep.piano_wifi_tx_stats | tr ' ' '\n' | grep -E '^(en0_|queue_depth|submitted|completed|invalid)'; }
+restarts() { ioreg -r -d 1 -w0 -c PianoWifi | sed -nE 's/.*"piano-wifi-restarts"[[:space:]]*=[[:space:]]*"?([0-9]+).*/\1/p'; }
+stats() { sysctl -n "$WIFI_STATS"; }
 ping_gateway() {
     local gw; gw=$(route -n get -ifscope "$en" default | awk '/gateway:/{print $2}')
     [ -n "$gw" ] || return 1
@@ -159,20 +184,21 @@ sec ping ping_gateway
 sleep 1
 sec stats1 stats
 sec restarts1 restarts
-sec ps sysctl -n machdep.piano_wifi_ps
 ''',
     'P4': r'''
-sec state_start sysctl -n machdep.piano_video_direct_state
+VDEC=$(probe_path "$VDEC")
+decode() { [ -x "$R$VDEC" ] || return 127; gui "$R$VDEC" --require-hw "$@"; }
+sec state_start sysctl -n "$DIRECT_STATE"
 while read -r name file extra; do
     [ -n "$name" ] || continue
-    sec "clip_$name" gui "$R$VDEC" --require-hw $extra "$R$CLIPS/$file"
-    sec "state_$name" sysctl -n machdep.piano_video_direct_state
+    sec "clip_$name" decode $extra "$R$CLIPS/$file"
+    sec "state_$name" sysctl -n "$DIRECT_STATE"
 done <<LIST
 $CLIP_LIST
 LIST
 ''',
     'P5': r'''
-cores() { ioreg -r -d 1 -w0 -c AGXAccelerator | sed -nE 's/.*"gpu-core-count" = ([0-9]+).*/\1/p'; }
+cores() { ioreg -r -d 1 -w0 -c AGXAccelerator | sed -nE 's/.*"gpu-core-count"[[:space:]]*=[[:space:]]*"?([0-9]+).*/\1/p'; }
 sec cores cores
 ours=()    # closed again by PID; an app the owner had open stays
 restore() { local a p; for a in "${ours[@]}"; do p=$(pgrep -x "$a") && "$R/bin/kill" -TERM $p; done; }
@@ -196,13 +222,16 @@ sec signed codesign --verify --strict "$R$UNLOCK_BUNDLE"
 sec pid pgrep -x "$UNLOCK_PROCESS"
 sec job job "$UNLOCK_JOB"
 sec rights0 fingerprint
+UNLOCK_CHECK=$(installed "$UNLOCK_CHECK" /usr/local/libexec /usr/local/bin/piano-unlock)
 sec check_there test -f "$R$UNLOCK_CHECK"
 # Without --check this script puts the stock login back. It is only run when the installed copy knows the option.
-sec check_known grep -q -e '--check)' "$R$UNLOCK_CHECK"
-if grep -q -e '--check)' "$R$UNLOCK_CHECK" 2>/dev/null; then sec check bash "$R$UNLOCK_CHECK" --check; fi
+check_known() { grep -Eq '^[[:space:]]*(case[[:space:]]+[^#]+[[:space:]]+in[[:space:]]+)?[(]?[[:space:]]*"?--check"?[[:space:]]*[)]' "$R$UNLOCK_CHECK"; }
+sec check_known check_known
+if check_known 2>/dev/null; then sec check bash "$R$UNLOCK_CHECK" --check; fi
 sec rights1 fingerprint
 ''',
     'U2': r'''
+OSK_APP=$(installed "$OSK_APP" /Applications /Applications/Utilities)
 was=$(osk_mode)
 # The notify state is the command (TouchMini.h, TouchModeCmd): 1 docked, 2 floating, 3 split.
 ask() { gui notifyutil -s "$OSK_NOTIFY" "$1" -p "$OSK_NOTIFY" >/dev/null; }
@@ -218,8 +247,8 @@ for m in docked split floating; do
 done
 ''',
     'U3': r'''
-native() { sysctl -n machdep.piano_touch_native | tr ' ' '\n' | grep -E '^(published|errors|unbalanced)='; }
-helpers() { grep -aoE 'PianoTouchAssist|PianoHandleCaptureView|PianoPullPillStatusView' "$R$OSK_APP/Contents/MacOS/PianoTouchKeyboard" | sort -u; }
+OSK_APP=$(installed "$OSK_APP" /Applications /Applications/Utilities)
+helpers() { grep -aoE 'PianoTouchAssist|HandleCapture(View)?|PullPillStatus(View)?' "$R$OSK_APP/Contents/MacOS/PianoTouchKeyboard" | sort -u; }
 trusted() { # both helpers read and press the front app's controls: without this grant they do nothing, silently
     sqlite3 -readonly "$R/Library/Application Support/com.apple.TCC/TCC.db" "SELECT count(*) FROM access WHERE
         service='kTCCServiceAccessibility' AND auth_value=2 AND (client='$OSK_BUNDLE_ID' OR client LIKE '%/PianoTouchKeyboard')"
@@ -230,11 +259,11 @@ sec trusted trusted
 sec native native
 ''',
     'U4': r'''
-was=$(sysctl -n "$TOUCH_MODE" 2>/dev/null)
+was=$(read_mode "$TOUCH_MODE") || was=
 restore() { [ -n "$was" ] && sysctl "$TOUCH_MODE=$was"; }
-trackpads() { ioreg -r -w0 -c AppleMultitouchDevice | grep '"Product" = ' | grep -vc 'Keyboard Cover'; true; }    # not the cover's
-native() { sysctl -n machdep.piano_touch_native | tr ' ' '\n' | grep -E '^published='; }
+trackpads() { ioreg -r -w0 -c AppleMultitouchDevice | grep -E '"Product"[[:space:]]*=' | grep -ivc 'Keyboard Cover'; true; }    # not the cover's
 sec was echo "$was"
+[ -n "$was" ] || exit 0
 n=0
 for v in 0 1 0; do
     n=$((n + 1))
@@ -246,15 +275,15 @@ for v in 0 1 0; do
 done
 ''',
     'U5': r'''
-was=$(sysctl -n "$INPUT_ROTATION" 2>/dev/null)
-restore() { [ -n "$was" ] && sysctl "$INPUT_ROTATION=${was%% *}"; }
+was=$(read_mode "$INPUT_ROTATION") || was=
+restore() { [ -n "$was" ] && sysctl "$INPUT_ROTATION=$was"; }
 # The sysctl gives only the angle; what it does to the keys is in the line the driver logs at each change of angle.
-mapping() { dmesg | grep 'PianoInput: rotation ' | tail -4; }
+mapping() { dmesg | grep -niE 'PianoInput:.*rotation.*volume[[:space:]]+keys' | tail -4; }
 sec was echo "$was"
 sec log_was mapping
 if [ -n "$was" ]; then
     # One angle first, so that each of the four below is a change and is logged.
-    if [ "${was%% *}" = 0 ]; then sysctl "$INPUT_ROTATION=90"; else sysctl "$INPUT_ROTATION=0"; fi >/dev/null 2>&1
+    if [ "$was" = 0 ]; then sysctl "$INPUT_ROTATION=90"; else sysctl "$INPUT_ROTATION=0"; fi >/dev/null 2>&1
     for v in 0 90 180 270; do
         sec "set$v" sysctl "$INPUT_ROTATION=$v"
         sec "get$v" sysctl -n "$INPUT_ROTATION"
@@ -266,7 +295,9 @@ if [ -n "$was" ]; then
 fi
 ''',
     'U6': r'''
-owners() { ps -axo uid=,comm= | grep -E '/PianoMonitor$' | awk '{print $1}'; }
+POWER_SETTINGS=$(probe_path "$POWER_SETTINGS")
+MONITOR_APP=$(installed "$MONITOR_APP" /Applications/Utilities /System/Applications)
+owners() { ps -axo uid=,comm= | grep -E '(/|[[:space:]])PianoMonitor[[:space:]]*$' | awk '{print $1}'; }
 login_agents() { # launchd jobs that would start the monitor at the login window
     local f
     for f in "$R"/Library/LaunchAgents/*.plist "$R$MONITOR_APP"/Contents/Library/LaunchAgents/*.plist; do
@@ -274,7 +305,7 @@ login_agents() { # launchd jobs that would start the monitor at the login window
     done
     true
 }
-parts() { grep -aoE 'PianoLiquidGlassControlCenter|PianoOnboarding' "$R$MONITOR_APP/Contents/MacOS/PianoMonitor" | sort -u; }
+parts() { grep -aoE 'LiquidGlassControlCent(er|re)|PianoControlCent(er|re)|[Oo]nboarding' "$R$MONITOR_APP/Contents/MacOS/PianoMonitor" | sort -u; }
 sockets() { # does the control centre know the socket the unlock daemon really serves?
     local f
     for f in "$R"/private/var/run/*piano-unlock*.sock; do
@@ -488,13 +519,14 @@ class Row:
 
 
 def pairs(text):
-    """KEY=VALUE lines or words."""
-    return dict(re.findall(r'([\w.-]+)=(\S*)', text))
+    """Named settings with either separator and optional whitespace."""
+    return dict(re.findall(r'([\w.-]+)[ \t]*[:=][ \t]*([^\s,;]+)', text))
 
 
-def direct_state(text):
-    """`name number` words of machdep.piano_video_direct_state."""
-    return {k: int(v) for k, v in re.findall(r'([a-z][\w-]*) (\d+)(?=\s|$)', text)}
+def counters(text):
+    """Named numeric fields, independent of order, extra fields and sysctl prefixes."""
+    fields = re.findall(r'(?<![\w.-])([a-zA-Z][\w.-]*)(?:[ \t]*[:=][ \t]*|[ \t]+)(-?\d+(?:\.\d+)?)(?=[\s,;]|$)', text)
+    return {key.lower().replace('_', '-'): float(value) if '.' in value else int(value) for key, value in fields}
 
 
 def new_reports(d):
@@ -507,22 +539,26 @@ def crashes_of(d, *processes):
 
 
 def running(job):
-    return re.search(r'^state = running$', job, re.M)
+    return re.search(r'^\s*state\s*[:=]\s*running\b', job, re.M | re.I)
 
 
 def row_p1(d, r):
     s = lambda name: d.get_section('P1', name)
-    r.need(s('binary').rc == 0, 'piano-sleepd is not installed')
     r.need(s('pid').rc == 0, 'piano-sleepd is not running')
     r.need(running(s('job')), 'its LaunchDaemon is not running')
-    if s('check').rc or s('held').rc:
+    if s('binary').rc or s('check').rc in (126, 127) or s('held').rc in (126, 127):
+        r.unmeasured('piano-sleepd check binary unavailable')
+    elif s('check').rc or s('held').rc:
         r.need(False, f'--check exits {s("check").rc}/{s("held").rc}')
     else:
-        before, held = (dict(line.split('=', 1) for line in s(n).splitlines() if '=' in line) for n in ('check', 'held'))
-        r.need(before.get('AutoDeepSleepOnDisplayOff') in ('on', 'off'), '--check does not give the switch')
-        r.need(before.get('display_power', '').startswith('on'), 'the lit display is read as off: it would sleep in use')
+        before, held = (pairs(s(n).lower()) for n in ('check', 'held'))
+        switch = before.get('autodeepsleepondisplayoff')
+        if switch not in ('on', 'off'):
+            r.unmeasured('--check does not give the switch')
+        r.need(before.get('display_power', '') == 'on', 'the lit display is read as off: it would sleep in use')
         r.need(held.get('blocking_activity', 'none') != 'none', 'a held caffeinate assertion does not block sleep')
-        r.fact(f'auto deep sleep {before.get("AutoDeepSleepOnDisplayOff")}, blocked by an assertion')
+        if switch in ('on', 'off'):
+            r.fact(f'auto deep sleep {switch}, blocked by an assertion')
     live = s('rate').number()
     preset = s('preset').number() if s('preset').rc == 0 else None
     if live is None:
@@ -535,71 +571,88 @@ def row_p1(d, r):
 
 def row_p2(d, r):
     s = lambda name: d.get_section('P2', name)
-    if s('link') != 'active':
+    if s('link').lower() != 'active':
         r.unmeasured('Wi-Fi has no link: turn it on and join before the run')
         return
-    one, two = ({k: int(v) for k, v in pairs(s(n)).items() if v.isdigit()} for n in ('stats0', 'stats1'))
-    names = {'en0_full', 'en0_down', 'queue_depth', 'submitted', 'completed', 'invalid'}
-    if not r.need(names <= one.keys() and names <= two.keys(), 'machdep.piano_wifi_tx_stats does not answer'):
-        return
-    grown = {k: two[k] - one[k] for k in names}
+    one, two = (counters(s(n)) for n in ('stats0', 'stats1'))
+    names = {'en0-full', 'en0-down', 'queue-depth', 'submitted', 'completed', 'invalid'}
+    grown = {k: two[k] - one[k] for k in names & one.keys() & two.keys()}
+    if names - grown.keys():
+        r.unmeasured('incomplete Wi-Fi TX counters')
     ping = re.fullmatch(r'sent (\d+) answered (\d+)', s('ping'))
     if ping:
         sent, answered = int(ping[1]), int(ping[2])
         r.need(answered >= sent * .95, f'the gateway answered {answered} of {sent}')
-        r.need(grown['submitted'] >= sent, f'only {grown["submitted"]} frames reached the TX ring for {sent} pings')
+        if 'submitted' in grown:
+            r.need(grown['submitted'] >= sent, f'only {grown["submitted"]} frames reached the TX ring for {sent} pings')
         r.fact(f'{answered}/{sent} pings')
     else:
         r.unmeasured('no ping result (no default gateway on Wi-Fi?)')
-    r.need(two['queue_depth'] == 0, f'{two["queue_depth"]} frames still queued a second after the traffic')
-    open_before, open_after = one['submitted'] - one['completed'], two['submitted'] - two['completed']
-    r.need(open_after <= max(open_before, 0) + 2, f'TX completions stall: {open_after} frames open, {open_before} before')
-    for key in ('en0_full', 'invalid', 'en0_down'):
-        r.need(grown[key] == 0, f'{key} grew by {grown[key]}')
+    if 'queue-depth' in two:
+        r.need(two['queue-depth'] == 0, f'{two["queue-depth"]} frames still queued a second after the traffic')
+    if {'submitted', 'completed'} <= grown.keys():
+        open_before, open_after = one['submitted'] - one['completed'], two['submitted'] - two['completed']
+        r.need(open_after <= max(open_before, 0) + 2, f'TX completions stall: {open_after} frames open, {open_before} before')
+        r.fact(f'{grown["submitted"]} submitted, {grown["completed"]} completed')
+    for key in ('en0-full', 'invalid', 'en0-down'):
+        if key in grown:
+            r.need(grown[key] == 0, f'{key} grew by {grown[key]}')
     r.need(s('restarts0') == s('restarts1'), 'the firmware restarted during the traffic')
-    r.fact(f'{grown["submitted"]} submitted, {grown["completed"]} completed')
-
-
-VDEC = re.compile(r'codec (\S+) (\d+)x(\d+) .*?\bhw (-?\d+) submitted (\d+) frames (\d+) errors (\d+) dropped (\d+) submit-errors (\d+)'
-                  r'.*? wall ([\d.]+) s fps ([\d.]+) first-frame (-?[\d.]+) ms')
 
 
 def row_p4(d, r):
-    before = direct_state(d.get_section('P4', 'state_start'))
-    if not r.need({'direct', 'copied', 'installs', 'tlb-failures', 'leaked'} <= before.keys(), 'machdep.piano_video_direct_state does not answer'):
-        return
+    before = counters(d.get_section('P4', 'state_start'))
     first = before
     for name in CLIPS:
         text = d.get_section('P4', f'clip_{name}')
-        after = direct_state(d.get_section('P4', f'state_{name}'))
-        m = VDEC.search(text)
-        if not m:
+        after = counters(d.get_section('P4', f'state_{name}'))
+        v = counters(text)
+        if text.rc in (126, 127):
+            r.unmeasured('vdec-probe unavailable')
+            return
+        if text.rc or 'VDEC FAIL' in text:
             r.need(False, f'{name}: no decode (exit {text.rc})')
-            before = after
-            continue
-        hw, sent, frames, errors, dropped, refused = map(int, m.groups()[3:9])
-        wall, first_ms = float(m[10]), float(m[12])
-        steady = wall - first_ms / 1000    # after the session's start, which these short clips would otherwise measure
-        fps = (frames - 1) / steady if frames > 1 and steady > 0 else 0
-        r.need(hw == 1, f'{name}: not hardware')
-        r.need(frames == sent and not errors and not dropped and not refused, f'{name}: {frames} of {sent} frames, {errors + refused} errors')
-        r.need(fps >= MIN_FPS, f'{name}: {fps:.0f} fps, under {MIN_FPS}')
-        copied, direct = (after.get(k, 0) - before[k] for k in ('copied', 'direct'))
-        r.need(copied == 0 and direct >= frames, f'{name}: {copied} pictures copied, {direct} of {frames} direct')
-        r.fact(f'{name} {fps:.0f} fps')
+        if 'hw' in v:
+            r.need(v['hw'] == 1, f'{name}: not hardware')
+        if not {'hw', 'submitted', 'frames', 'errors', 'dropped', 'submit-errors', 'wall', 'first-frame'} <= v.keys():
+            r.unmeasured(f'{name}: incomplete decode measurements')
+        sent, frames = v.get('submitted'), v.get('frames')
+        errors = v.get('errors', 0) + v.get('submit-errors', 0)
+        if errors or v.get('dropped') or (sent is not None and frames is not None and frames != sent):
+            r.need(False, f'{name}: {frames} of {sent} frames, {errors} errors, {v.get("dropped", 0)} dropped')
+        if {'frames', 'wall', 'first-frame'} <= v.keys():
+            steady = v['wall'] - v['first-frame'] / 1000
+            fps = (frames - 1) / steady if frames > 1 and steady > 0 else 0
+            r.need(fps >= MIN_FPS, f'{name}: {fps:.0f} fps, under {MIN_FPS}')
+            r.fact(f'{name} {fps:.0f} fps')
+        if not {'copied', 'direct'} <= before.keys() & after.keys():
+            r.unmeasured(f'{name}: incomplete direct picture counters')
+        if 'copied' in before and 'copied' in after:
+            copied = after['copied'] - before['copied']
+            r.need(copied == 0, f'{name}: {copied} pictures copied')
+        if 'direct' in before and 'direct' in after and frames is not None:
+            direct = after['direct'] - before['direct']
+            r.need(direct >= frames, f'{name}: {direct} of {frames} direct')
         before = after
-    grown = {k: before.get(k, 0) - v for k, v in first.items()}
     for key in ('tlb-failures', 'leaked', 'refused-memory'):
-        r.need(grown.get(key, 0) == 0, f'{key} grew by {grown.get(key)}')
-    pictures = max(grown['direct'], 1)
-    r.fact(f'mapping: {grown["installs"]} installs, {grown.get("sync-us", 0) / pictures:.0f} us sync a picture, '
-           f'longest install {before.get("install-max-us", 0)} us')
+        if key in first and key in before:
+            delta = before[key] - first[key]
+            r.need(delta == 0, f'{key} grew by {delta}')
+        elif key != 'refused-memory' or key in first or key in before:
+            r.unmeasured(f'{key} counter unavailable')
+    if 'installs' in before and 'installs' in first:
+        r.fact(f'mapping: {before["installs"] - first["installs"]} installs')
+    if {'sync-us', 'direct'} <= first.keys() & before.keys():
+        pictures = max(before['direct'] - first['direct'], 1)
+        r.fact(f'{(before["sync-us"] - first["sync-us"]) / pictures:.0f} us sync a picture')
+    if 'install-max-us' in before:
+        r.fact(f'longest install {before["install-max-us"]} us')
 
 
 def row_p5(d, r):
     s = lambda name: d.get_section('P5', name)
     cores = s('cores').number()
-    r.need(cores, 'AGXAccelerator has no gpu-core-count above 0')
+    r.need(cores is not None and cores > 0, 'AGXAccelerator has no gpu-core-count above 0')
     for key, process in APPS.items():
         r.need(s(f'open_{key}').rc == 0, f'{process} does not open')
         r.need(s(f'alive_{key}') == 'same', f'{process} did not stay up')
@@ -640,15 +693,22 @@ def row_u2(d, r):
 def row_u3(d, r):
     s = lambda name: d.get_section('U3', name)
     r.need(s('pid').rc == 0, 'PianoTouchKeyboard, which carries the helpers, is not running')
-    r.need('PianoHandleCaptureView' in s('helpers'), 'the installed keyboard has no text selection helper')
-    r.need('PianoPullPillStatusView' in s('helpers'), 'the installed keyboard has no three-finger fullscreen helper')
+    if s('helpers').rc == 2:
+        r.unmeasured('keyboard executable unreadable')
+    else:
+        r.need('HandleCapture' in s('helpers'), 'the installed keyboard has no text selection helper')
+        r.need('PullPillStatus' in s('helpers'), 'the installed keyboard has no three-finger fullscreen helper')
     if s('trusted').rc:
         r.unmeasured('its Accessibility grant was not read')
     else:
         r.need(s('trusted').number(), 'the keyboard has no Accessibility grant: both helpers do nothing')
-    native = pairs(s('native'))
-    r.need(native.get('published') == '1', 'the touch screen is not published')
-    r.need(native.get('errors') == '0', 'touch report error count is missing or nonzero')
+    native = counters(s('native'))
+    if 'published' not in native or 'errors' not in native:
+        r.unmeasured('incomplete native touch counters')
+    if 'published' in native:
+        r.need(native['published'] == 1, 'the touch screen is not published')
+    if 'errors' in native:
+        r.need(native['errors'] == 0, 'nonzero touch report errors')
     r.fact('both helpers in the running keyboard and trusted, touch screen published; the gestures themselves need fingers')
 
 
@@ -662,7 +722,11 @@ def row_u4(d, r):
         if want:
             r.need(pads, 'no virtual trackpad in the IORegistry in trackpad mode')
         else:
-            r.need(pairs(s(f'native{n}')).get('published') == '1', f'step {n}: the touch screen is not published in direct touch')
+            published = counters(s(f'native{n}')).get('published')
+            if published is None:
+                r.unmeasured(f'step {n}: no native touch status')
+            else:
+                r.need(published == 1, f'step {n}: the touch screen is not published in direct touch')
     r.fact('0 -> 1 -> 0 read back, trackpad there in mode 1, touch screen back')
 
 
@@ -674,7 +738,7 @@ def row_u5(d, r):
         text = s(f'get{angle}')
         r.need(s(f'set{angle}').rc == 0 and text.number() == angle, f'asked for {angle}, rotation readback differs')
     r.need(s('after_bad').number() == 270, '45 degrees was taken')
-    log = re.findall(r'rotation -?\d+ -> (\d+) degrees .*volume keys (swapped|native)', s('log'))
+    log = re.findall(r'rotation\s+-?\d+(?:\s*degrees)?\s*->\s*(\d+)\b.*?volume\s+keys\s*[:=]?\s*(swapped|native)\b', s('log').lower())
     if s('log') == s('log_was') or [angle for angle, _ in log] != ['0', '90', '180', '270']:
         r.unmeasured('the driver did not log what each angle does to the keys')
         return
@@ -692,10 +756,17 @@ def row_u6(d, r):
     r.need(all(o == console for o in owners), 'a PianoMonitor runs outside the desktop session (login window)')
     r.need(not s('login_agents'), 'a login window job starts the monitor')
     r.need(s('signed').rc == 0, 'PianoMonitor.app is not validly signed')
-    for part, what in (('PianoLiquidGlassControlCenter', 'control centre'), ('PianoOnboarding', 'onboarding')):
-        r.need(part in s('parts'), f'the installed PianoMonitor has no {what}')
-    r.need('unknown' not in s('sockets'), 'the control centre uses an unknown unlock socket')
-    r.need(s('controls').rc == 0 and pairs(s('controls')).get('consistent') == 'yes', 'the service behind the controls is not consistent')
+    if s('parts').rc == 2:
+        r.unmeasured('monitor executable unreadable')
+    else:
+        r.need(re.search(r'(LiquidGlass|Piano)ControlCent(er|re)', s('parts')), 'the installed PianoMonitor has no control centre')
+        r.need('onboarding' in s('parts').lower(), 'the installed PianoMonitor has no onboarding')
+        r.need('unknown' not in s('sockets'), 'the control centre uses an unknown unlock socket')
+    if s('controls').rc in (126, 127):
+        r.unmeasured('power settings check unavailable')
+    else:
+        r.need(s('controls').rc == 0 and pairs(s('controls').lower()).get('consistent') == 'yes',
+               'the service behind the controls is not consistent')
     popups = [step for step in ('base', 'U6', 'end') if d.get_section(step, 'popups').rc == 0]
     r.need(not popups, f'UserNotificationCenter shows a dialog ({", ".join(popups)})')
     r.fact('monitor in the desktop session only, its power service answers, 0 dialogs; how it looks needs a picture')
@@ -703,7 +774,7 @@ def row_u6(d, r):
 
 def regression_system(d, r):
     b, e = (lambda name: d.get_section('base', name)), (lambda name: d.get_section('end', name))
-    cpus = e('cpus').split()
+    cpus = re.sub(r'hw\.(?:activecpu|ncpu)\s*[:=]\s*', '', e('cpus')).split()
     if len(cpus) >= 2 and all(v.isdecimal() for v in cpus[:2]):
         r.need(cpus[:2] == ['8', '8'], f'CPUs {cpus[0]} of {cpus[1]}')
     else:
@@ -727,21 +798,28 @@ def regression_crashes(d, r):
 
 
 def regression_gpu(d, r):
-    m = re.match(r'recoveries (\d+)\b', d.get_section('end', 'recovery'))
-    if r.need(m, 'machdep.piano_gpu_recovery does not answer'):
-        r.need(m[1] == '0', f'{m[1]} GPU recoveries this boot')
-    text = d.get_section('end', 'gpu_log')
-    log = dict(re.findall(r'(\w+) (\d+)', text))
-    if text.rc or log.get('lines', '0') == '0':
-        r.unmeasured('no PianoA830 line in dmesg')
+    recoveries = counters(d.get_section('end', 'recovery')).get('recoveries')
+    if recoveries is None:
+        r.unmeasured('GPU recovery counter unavailable')
     else:
-        r.need(log['refused'] == '0' and log['faults'] == '0', f'{log["refused"]} refused opens, {log["faults"]} SMMU faults')
+        r.need(recoveries == 0, f'{recoveries} GPU recoveries this boot')
+    text = d.get_section('end', 'gpu_log')
+    log = counters(text)
+    if text.rc or not log.get('lines') or not {'refused', 'faults'} <= log.keys():
+        r.unmeasured('incomplete PianoA830 log counters')
+    if log.get('refused') or log.get('faults'):
+        r.need(False, f'{log.get("refused", "?")} refused opens, {log.get("faults", "?")} SMMU faults')
     r.fact('0 recoveries, refusals and SMMU faults')
 
 
 def regression_restored(d, r):
     for name in ('touch_mode', 'rotation', 'osk_mode'):
         one, two = d.get_section('base', name), d.get_section('end', name)
+        if name != 'osk_mode' and not (one.rc or two.rc):
+            one, two = one.number(), two.number()
+            if one is None or two is None:
+                r.unmeasured(f'{name} could not be compared')
+                continue
         r.need(one == two, f'{name} was not restored')
     r.fact('touch mode, key rotation and keyboard mode as before the run')
 

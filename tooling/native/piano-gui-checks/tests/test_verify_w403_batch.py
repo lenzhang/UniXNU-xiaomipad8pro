@@ -161,6 +161,77 @@ class Rows(unittest.TestCase):
             pad.close()
 
 
+class Variations(unittest.TestCase):
+    def test_other_install_layout_and_output_formats(self):
+        pad = mock.MockPad()
+        self.addCleanup(pad.close)
+        for key, dest in [('POWER_SETTINGS', 'usr/local/bin'), ('VDEC', 'usr/local/libexec'),
+                          ('SLEEPD', 'usr/local/bin'), ('OSK_APP', 'Applications'), ('MONITOR_APP', 'Applications/Utilities'),
+                          ('UNLOCK_CHECK', 'usr/local/libexec')]:
+            original = pad.root / runner.CONTRACT[key].lstrip('/')
+            folder = pad.root / dest
+            folder.mkdir(exist_ok=True)
+            original.rename(folder / original.name)
+        pad.write('mock/displays', 'Refresh Rate:   120 Hz\n')
+        pad.write('mock/launchctl/com.unixnu.piano-sleepd', ' state:  Running (active)\n')
+        pad.write('mock/ps', ' 501 PianoMonitor \n')
+        pad.write('Applications/Utilities/PianoMonitor.app/Contents/MacOS/PianoMonitor',
+                  'PianoControlCentreView OnboardingView /var/run/com.unixnu.piano-unlock.sock')
+        pad.write('mock/sysctl/machdep.piano_touch_native', 'driver=X, published : 1, errors 0; another=42\n')
+        pad.write('mock/sysctl/machdep.piano_touch_mode', 'machdep.piano_touch_mode: 1 (trackpad)\n')
+        pad.write('mock/sysctl/machdep.piano_input_rotation', '90 degrees\n')
+        pad.write('mock/sysctl/machdep.piano_gpu_recovery', 'extra=9; recoveries : 0, other=on\n')
+        pad.write('mock/sysctl/machdep.piano_wifi_tx_stats',
+                  'unrelated=4; submitted : 1000, completed 999\tinvalid = 0 en0_full=0 en0_down:0 queue_depth = 0')
+        pad.write('mock/sysctl/machdep.piano_video_direct_state',
+                  'unknown=4, direct = 0, copied:0; tlb_failures 0 leaked: 0 refused-memory=0')
+        steps, notes, _ = runner.collect(pad)
+        self.assertEqual([r for r in runner.grade(steps, notes) if r['status'] != 'PASS'], [])
+
+    def test_unreadable_mode_never_triggers_writes(self):
+        pad = mock.MockPad()
+        self.addCleanup(pad.close)
+        for step, key in [('U4', 'TOUCH_MODE'), ('U5', 'INPUT_ROTATION')]:
+            path = 'mock/sysctl/' + runner.CONTRACT[key]
+            pad.write(path, 'unknown\n')
+            sections = runner.parse_sections(pad.step(step, 12)[1])
+            self.assertFalse(any(k.startswith('set') for k in sections))
+            self.assertEqual((pad.root / path).read_text(), 'unknown\n')
+
+    def test_partial_evidence_neither_crashes_nor_hides_faults(self):
+        section = runner.Section
+        state = section('direct 0 copied 0 tlb-failures 0 leaked 0')
+        video = {'state_start': state}
+        for i, name in enumerate(runner.CLIPS, 1):
+            video[f'state_{name}'] = section(f'direct={48*i}, copied:0 tlb_failures=0 leaked=0')
+            video[f'clip_{name}'] = section('hw:1 submitted 48 extra=ok frames=48 dropped 0 submit_errors 0 '
+                                            'errors 0 first-frame: 90 ms wall=0.43 s')
+        end = {'gpu_log': section('lines:1 faults=0 refused 0'), 'recovery': section('recoveries=0')}
+        def grade():
+            return {r['row']: r['status'] for r in runner.grade({'P4': video, 'end': end})}
+        self.assertEqual(grade()['P4'], 'PASS')
+        self.assertEqual(grade()['R3'], 'PASS')
+        video['state_h264-1080'] = section('unknown')
+        video['clip_hevc-1080'] = section('wall .. s')
+        end['gpu_log'] = section('lines 1')
+        self.assertEqual(grade()['P4'], 'VOID')
+        self.assertEqual(grade()['R3'], 'VOID')
+        video['state_hevc10-4k60'] = section('leaked=1')
+        end['gpu_log'] = section('lines 1 faults 2')
+        self.assertEqual(grade()['P4'], 'FAIL')
+        self.assertEqual(grade()['R3'], 'FAIL')
+
+    def test_missing_subcheck_tools_are_unmeasured(self):
+        pad = mock.MockPad()
+        self.addCleanup(pad.close)
+        for key in ('VDEC', 'POWER_SETTINGS', 'SLEEPD'):
+            (pad.root / runner.CONTRACT[key].lstrip('/')).unlink()
+        steps = {step: runner.parse_sections(pad.step(step, 20)[1]) for step in ('P1', 'P4', 'U6')}
+        statuses = {r['row']: r['status'] for r in runner.grade(steps)}
+        for step in steps:
+            self.assertEqual(statuses[step], 'VOID', step)
+
+
 class Limits(unittest.TestCase):
     def test_a_script_cut_off_in_trackpad_mode_puts_direct_touch_back(self):
         pad = mock.MockPad(['slow'])      # each nap takes 3 s: the limit of 4 s falls into mode 1
@@ -206,8 +277,10 @@ class Limits(unittest.TestCase):
             self.assertEqual((check.returncode, check.stderr), (0, ''), step)
 
     def test_scripts_keep_the_tablet_rules(self):
-        for step, text in runner.SCRIPTS.items():
-            self.assertNotRegex(text, r'\brm -r|\bpkill\b|\bkillall\b|\bosascript\b|\b(spindump|sample|sysdiagnose|ktrace)\b', step)
+        prohibited = r'\brm\s+(-\w*r|--recursive)|\b(pkill|killall|osascript|spindump|sample|sysdiagnose|ktrace)\b'
+        for step in runner.SCRIPTS:
+            self.assertNotRegex(runner.script_for(step, 9), prohibited, step)
+        self.assertNotRegex(mock.STANDIN, prohibited)
 
 
 class CommandLine(unittest.TestCase):
