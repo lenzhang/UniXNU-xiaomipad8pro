@@ -87,7 +87,7 @@ python3 tooling/native/piano-gui-checks/verify_w403_batch.py --mock --fault wifi
 PIPE_SECRET=FILE python3 tooling/native/piano-gui-checks/verify_w403_batch.py --pad pad1 --out out/w403-pad1
 ```
 
-The caller holds `/tmp/pad1.lock` for a live run. Its `owner` file names the PID of a parent process of the run (`... PID 1234`), or the caller repeats its text with `--lock-owner`. The runner only reads the lock. `PIPE_SECRET` names the file with the sudo password and `PIPE_PSSH` the ssh helper, as in `tooling/pipeline/pad.sh`.
+A live run takes `/tmp/padN.lock` with atomic `mkdir` and releases it on completion, error or Ctrl-C. A busy lock stops the run immediately. If the batch already holds the directory, pass `--assume-locked`. The caller remains responsible for release. Pass `--lock-owner TEXT` to also check the owner file (this option alone implies reuse). `PIPE_SECRET` names the file with the sudo password and `PIPE_PSSH` the ssh helper, as in `tooling/pipeline/pad.sh`.
 
 - **PASS** is measured and right, **FAIL** is measured and wrong or a feature that is not there, **VOID** is not measured. The exit status is 0 for all PASS, 1 with a FAIL, 3 with a VOID and no FAIL, 2 when the run did not start.
 - `CONTRACT` at the top of the script lists every path, service, preference and sysctl name the rows read. Follow a renamed interface there.

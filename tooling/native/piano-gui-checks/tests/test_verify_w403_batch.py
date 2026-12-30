@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -233,24 +234,59 @@ class CommandLine(unittest.TestCase):
         self.assertIn('needs --mock', self.refuse('--pad', 'pad1', '--fault', 'popup'))
         self.assertIn('unknown fault', self.refuse('--mock', '--fault', 'nonsense'))
         self.assertIn('PIPE_SECRET', self.refuse('--pad', 'pad1', env={'PIPE_SECRET': '', 'PIANO_TEST_NO_REAL_DEVICE': ''}))
-        with patch.object(runner, 'lock_error', return_value='not yours') as asked:
-            self.assertIn('not yours', self.refuse('--pad', 'pad1', env={'PIPE_SECRET': __file__, 'PIANO_TEST_NO_REAL_DEVICE': ''}))
-        asked.assert_called_once_with('/tmp/pad1.lock', None)
 
-    def test_lock_must_be_the_callers(self):
-        with tempfile.TemporaryDirectory() as top:
-            lock = Path(top, 'padX.lock')
-            self.assertIn('not held', runner.lock_error(lock, None))
-            lock.mkdir()
-            self.assertIn('no readable owner', runner.lock_error(lock, None))
+    def test_lock_lifetime(self):
+        with tempfile.TemporaryDirectory() as top, patch.object(runner, 'LOCK_ROOT', Path(top)), \
+                patch.dict(os.environ, PIPE_SECRET=__file__, PIANO_TEST_NO_REAL_DEVICE=''), patch.object(runner, 'SshPad') as transport:
+            lock = Path(top, 'pad1.lock')
             owner = lock / 'owner'
-            for text, given, ok in ((f'batch rows PID {os.getppid()}\n', None, True), (f'batch rows PID {os.getpid()}\n', None, True),
-                                    ('other job PID 1\n', None, False), ('lead batch\n', None, False), ('lead batch\n', 'lead batch', True),
-                                    ('other job\n', 'lead batch', False), ('\n', '', False)):
-                owner.write_text(text)
-                self.assertEqual(runner.lock_error(lock, given) is None, ok, (text, given))
-                self.assertEqual(owner.read_text(), text)
-            self.assertEqual([p.name for p in lock.iterdir()], ['owner'])
+
+            def interrupt(pad):
+                self.assertIn(f'PID {os.getpid()}', owner.read_text())
+                os.kill(os.getpid(), signal.SIGINT)
+
+            with patch.object(runner, 'collect', side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                cli('--pad', 'pad1')
+            transport.return_value.close.assert_called_once()
+            self.assertFalse(lock.exists())
+            transport.side_effect = RuntimeError('setup')
+            with self.assertRaises(RuntimeError):
+                cli('--pad', 'pad1')
+            self.assertFalse(lock.exists())
+            transport.side_effect = None
+            with patch.object(runner, 'collect', return_value=({}, {}, {})):
+                cli('--pad', 'pad1')
+                self.assertFalse(lock.exists())
+                self.assertIn('not held', self.refuse('--pad', 'pad1', '--assume-locked'))
+                lock.mkdir()
+                cli('--pad', 'pad1', '--assume-locked')
+                self.assertEqual(list(lock.iterdir()), [])
+                owner.write_text('other batch\n')
+                self.assertIn('already held', self.refuse('--pad', 'pad1'))
+                self.assertIn('does not match', self.refuse('--pad', 'pad1', '--lock-owner', 'someone else'))
+                cli('--pad', 'pad1', '--lock-owner', 'other batch')
+                self.assertEqual(owner.read_text(), 'other batch\n')
+
+    def test_interrupted_acquisition_and_replaced_lock(self):
+        with tempfile.TemporaryDirectory() as top:
+            lock = Path(top, 'pad2.lock')
+            mkdir = Path.mkdir
+
+            def interrupted(path):
+                mkdir(path)
+                os.kill(os.getpid(), signal.SIGINT)
+
+            with patch.object(Path, 'mkdir', interrupted), self.assertRaises(KeyboardInterrupt), runner.pad_lock(lock):
+                self.fail('pending interrupt was lost')
+            self.assertFalse(lock.exists())
+            with patch.object(Path, 'write_text', side_effect=OSError), self.assertRaises(OSError), runner.pad_lock(lock):
+                self.fail('lock acquisition should fail')
+            self.assertFalse(lock.exists())
+            with runner.pad_lock(lock):
+                lock.rename(Path(top, 'old'))
+                lock.mkdir()
+                (lock / 'owner').write_text('new batch')
+            self.assertEqual((lock / 'owner').read_text(), 'new batch')
 
 
 class Transport(unittest.TestCase):

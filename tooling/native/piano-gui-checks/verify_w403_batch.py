@@ -3,11 +3,10 @@
 """W-403 (v1.3.0): the ten feature rows and the regression rows of the batch, once, in under 120 seconds.
 
     python3 tooling/native/piano-gui-checks/verify_w403_batch.py --mock [--fault NAME]
-    PIPE_SECRET=FILE python3 tooling/native/piano-gui-checks/verify_w403_batch.py --pad pad1 [--lock-owner TEXT] [--out DIR]
+    PIPE_SECRET=FILE python3 tooling/native/piano-gui-checks/verify_w403_batch.py --pad pad1 [--assume-locked] [--lock-owner TEXT] [--out DIR]
 
-Live mode never takes, breaks or gives back the tablet's lock: the caller holds /tmp/PAD.lock. The lock's `owner` file must name the
-PID of a process this one descends from ("... PID 1234"), or be the text given with --lock-owner. PIPE_PSSH (default /tmp/pssh.sh) is
-the ssh helper and PIPE_SECRET the file with the sudo password, as in tooling/pipeline/pad.sh; the password goes by stdin only.
+Live mode takes /tmp/PAD.lock unless the caller supplies --assume-locked or --lock-owner TEXT.
+PIPE_PSSH (default /tmp/pssh.sh) is the ssh helper and PIPE_SECRET the file with the sudo password, as in tooling/pipeline/pad.sh; the password goes by stdin only.
 
 Every row is a bash script that runs on the tablet and prints sections, and a grader that reads them here. --mock runs the same
 scripts and the same graders over w403_mock_pad.py's simulated tablet, so only the tablet's answers are simulated.
@@ -17,6 +16,7 @@ Exit 0: every row PASS. 1: a FAIL. 3: no FAIL, but a VOID. 2: not started (argum
 """
 import argparse
 import base64
+from contextlib import contextmanager, ExitStack
 import io
 import json
 import os
@@ -387,30 +387,61 @@ class SshPad:
         return self._run(f'mkdir -p {folder} && /usr/bin/tar -xf - -C {folder}', clips_tar(), timeout)[0] == 0
 
 
-def ancestors(pid):
-    seen = []
-    while pid > 1 and pid not in seen:
-        seen.append(pid)
-        reply = subprocess.run(['ps', '-o', 'ppid=', '-p', str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        pid = int(reply.stdout.strip() or 0)
-    return seen
+LOCK_ROOT = Path('/tmp')
 
 
-def lock_error(lock, owner_text, family=None):
-    """None when the caller holds the lock, else why this run may not touch the tablet. Only reads."""
-    lock = Path(lock)
-    if not lock.is_dir():
-        return f'{lock} is not held: take it first (mkdir {lock}, then write its owner file)'
+class LockError(Exception):
+    pass
+
+
+@contextmanager
+def defer_interrupt():
+    # Deliver a pending Ctrl-C only once the lock can be released, or has been released.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
     try:
-        owner = (lock / 'owner').read_text().strip()
-    except OSError:
-        return f'{lock} has no readable owner file: it cannot be shown to be yours'
-    if owner_text is not None:
-        return None if owner and owner == owner_text.strip() else f'{lock} is held by another owner than --lock-owner says'
-    pids = {int(p) for p in re.findall(r'\bPID (\d+)\b', owner)}
-    if pids & set(ancestors(os.getpid()) if family is None else family):
-        return None
-    return f'{lock} is held by somebody else (its owner names no parent process of this run; --lock-owner TEXT says it is yours)'
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+@contextmanager
+def pad_lock(lock, assume_locked=False, owner_text=None):
+    owner = lock / 'owner'
+    if assume_locked or owner_text is not None:
+        if not lock.is_dir():
+            raise LockError(f'{lock} is not held by the caller')
+        if owner_text is not None:
+            try:
+                matches = owner_text.strip() and owner.read_text().strip() == owner_text.strip()
+            except (OSError, UnicodeError):
+                matches = False
+            if not matches:
+                raise LockError(f'{lock} owner does not match --lock-owner')
+        yield
+        return
+
+    identity = None
+    marker = f'W-403 PID {os.getpid()}\n'
+    written = False
+    try:
+        with defer_interrupt():
+            try:
+                lock.mkdir()
+            except FileExistsError:
+                raise LockError(f'{lock} already held (use --assume-locked only if you hold it)') from None
+            identity = lock.lstat()
+            owner.write_text(marker)
+            written = True
+        yield
+    finally:
+        if identity is not None:
+            with defer_interrupt():
+                try:
+                    if os.path.samestat(identity, lock.lstat()) and (not written or owner.read_text() == marker):
+                        owner.unlink(missing_ok=True)
+                        lock.rmdir()
+                except FileNotFoundError:
+                    pass  # The lock or its owner has already been removed.
 
 
 # ------------------------------------------------------------------------------------------------------------------ the rows
@@ -779,9 +810,10 @@ def main(argv=None):
     p = argparse.ArgumentParser(description='W-403: ten feature rows and the regression rows, once')
     where = p.add_mutually_exclusive_group(required=True)
     where.add_argument('--mock', action='store_true', help='a simulated tablet on this machine')
-    where.add_argument('--pad', choices=('pad1', 'pad2'), help='the installed system of this tablet; the caller holds its lock')
+    where.add_argument('--pad', choices=('pad1', 'pad2'), help='the installed system of this tablet')
     p.add_argument('--fault', action='append', default=[], help='with --mock: a fault of w403_mock_pad.FAULTS')
-    p.add_argument('--lock-owner', help="the text of the lock's owner file, when it names no parent process of this run")
+    p.add_argument('--assume-locked', action='store_true', help='reuse the caller-held lock without releasing it')
+    p.add_argument('--lock-owner', help='reuse the caller-held lock after checking its owner text')
     p.add_argument('--out', type=Path, help='keep result.json (rows, timings and the raw sections) in this new folder')
     a = p.parse_args(argv)
     if a.mock:
@@ -789,7 +821,6 @@ def main(argv=None):
         unknown = set(a.fault) - set(FAULTS)
         if unknown:
             p.error(f'unknown fault {", ".join(sorted(unknown))}; known: {", ".join(sorted(FAULTS))}')
-        pad = MockPad(a.fault)
     else:
         if a.fault:
             p.error('--fault needs --mock')
@@ -798,17 +829,20 @@ def main(argv=None):
         secret = os.environ.get('PIPE_SECRET')
         if not secret or not Path(secret).is_file():
             p.error('PIPE_SECRET must name the file with the sudo password')
-        wrong = lock_error(f'/tmp/{a.pad}.lock', a.lock_owner)
-        if wrong:
-            p.error(wrong)
-        pad = SshPad(a.pad, os.environ.get('PIPE_PSSH', '/tmp/pssh.sh'), secret)
-    if a.out:
-        a.out.mkdir(parents=True)
-    began = time.monotonic()
-    try:
+    with ExitStack() as stack:
+        if a.mock:
+            pad = MockPad(a.fault)
+        else:
+            try:
+                stack.enter_context(pad_lock(LOCK_ROOT / f'{a.pad}.lock', a.assume_locked, a.lock_owner))
+            except (LockError, OSError) as error:
+                p.error(str(error))
+            pad = SshPad(a.pad, os.environ.get('PIPE_PSSH', '/tmp/pssh.sh'), secret)
+        stack.callback(pad.close)
+        if a.out:
+            a.out.mkdir(parents=True)
+        began = time.monotonic()
         steps, notes, seconds = collect(pad)
-    finally:
-        pad.close()
     took = time.monotonic() - began
     rows = grade(steps, notes)
     for row in rows:
