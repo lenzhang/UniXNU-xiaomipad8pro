@@ -2579,6 +2579,37 @@ static void aerialsSynchronousCase(){
               "%u other decoders keep the ,inf 1 admission reply byte-for-byte; decs/dcap byte-identical\n",unchanged);
 }
 
+// machdep.piano_video_aerials 0 (a still picture is chosen): the extension's +dec is answered -12910 with no session, native open or
+// arena behind it, however often it asks; another client is untouched, and 1 brings the hardware back.
+static void aerialsStillChosenCase(){
+  assert(piano_video_aerials==1);   // the kernel's own default: only the wallpaper unit turns it off
+  native.reset();
+  Harness h(false);std::strcpy(h.client->name,"WallpaperAerials");
+  std::vector<std::string> log;ioLogCapture=&log;
+  piano_video_aerials=0;
+  const auto created=gVt.created,started=gVt.started,busy=gVt.refusedBusy,refused=gVt.aerialsRefused;
+  for(unsigned i=0;i<151;++i){
+    assert(!h.createDecoder(cc("hvc1"))&&replyStatus(h)==kUnsupported&&!h.client->live[0]);
+    h.drain();
+  }
+  assert(gVt.aerialsRefused==refused+151&&gVt.created==created&&gVt.started==started&&gVt.refusedBusy==busy);
+  assert(!native.opens&&!native.prepares&&!nativeLive());
+  unsigned lines=0;for(const auto &line:log)lines+=line.find("a still wallpaper is chosen")!=std::string::npos;
+  assert(lines==8);   // 1, 2, 4 ... 128
+  char text[4096];piano_video_vt_report(text,sizeof text);
+  assert(std::strstr(text," aerials 0 aerials-refused 151"));
+  {
+    Harness player(false);std::strcpy(player.client->name,"QuickTime");
+    assert(!player.createDecoder(cc("hvc1"))&&replyStatus(player)==0&&player.client->live[0]);
+    player.requestType(cc("-dec"),90);
+  }
+  piano_video_aerials=1;
+  assert(!h.createDecoder(cc("hvc1"))&&replyStatus(h)==0&&h.client->live[0]);
+  h.requestType(cc("-dec"),91);
+  ioLogCapture=nullptr;
+  std::puts("Aerials with a still picture chosen PASS: 151 +dec refused -12910 without a session or arena, 8 lines; players and a chosen aerial keep hardware");
+}
+
 static void aerialsBusyPlusDecCase(){
   const hevcfixture::Vui rate{.scale=240,.ticks=1};
   const hevcfixture::Fixture aerial(10,true,3840,2160,183,0,4,&rate,nullptr,0,false,6);
@@ -3155,7 +3186,7 @@ static void multiSessionCases(){
     const char *at=std::strstr(text," out-of-order-prevented ");assert(at);
     Live v;char phases[128]={};int used=0;
     assert(std::sscanf(at," out-of-order-prevented %*llu native-live %u concurrent-high-water %u second-session-admits %llu"
-      " refused-load %llu refused-iova %llu hfi-stale %llu slot-phases %127[^ \n] encoder-parked-aerial %*llu encoder-busy-refused %*llu arena-refusal-reasks %llu encoder-held %*u%n",
+      " refused-load %llu refused-iova %llu hfi-stale %llu slot-phases %127[^ \n] encoder-parked-aerial %*llu encoder-busy-refused %*llu arena-refusal-reasks %llu encoder-held %*u aerials %*u aerials-refused %*llu%n",
       &v.live,&v.highWater,&v.admits,&v.refusedLoad,&v.refusedIova,&v.stale,phases,&v.reasks,&used)==8&&at[used]=='\n');
     assert(std::count(phases,phases+sizeof phases,'/')==int(pianovideo::stream::kMaxNativeSessions)-1);
     return v;
@@ -5422,6 +5453,7 @@ int main(int argc,char **argv){
     pipelineGolden(argv[2],argv[3]);
     return 0;
   }
+  if(argc==2&&!std::strcmp(argv[1],"aerials-still")){aerialsStillChosenCase();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"row66-second-dec-race")){aerialsSecondDecRaceCase();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"row66-pending-plus-dec")){aerialsPendingPlusDecCase();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"row66-retire-plus-dec")){aerialsMidRetirePlusDecCase();return 0;}
@@ -5497,6 +5529,7 @@ int main(int argc,char **argv){
     std::snprintf(expected,sizeof expected,"%s admitted %llu declined %llu frames-out %llu\n",name,stats.admitted,stats.declined,stats.frames);
     assert(stats.admitted && stats.declined && stats.frames>=4 && std::strstr(state,expected));
   }
+  aerialsStillChosenCase();
   aerialsSynchronousCase();
   aerialsBusyPlusDecCase();
   aerialsSecondDecRaceCase();

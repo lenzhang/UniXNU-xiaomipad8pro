@@ -40,6 +40,7 @@ void piano_video_direct_report(char *text, unsigned long size);
 // waits for the predecessor to go QUIET (nothing pending/owed/rejected, idle >= 100) before the park; past the budget it is refused.
 extern volatile uint32_t piano_video_vt_park_ms;
 extern volatile uint32_t piano_video_vt_pipeline;
+extern volatile uint32_t piano_video_aerials;
 extern volatile uint32_t piano_video_vt_retire_wait_ms;
 extern volatile uint32_t piano_video_enc_10bit;
 bool piano_video_vt_timing_init();
@@ -208,6 +209,17 @@ int encTenBitHandler(struct sysctl_oid *oid, void *, int, struct sysctl_req *req
   __atomic_store_n(&piano_video_enc_10bit, uint32_t(value), __ATOMIC_RELEASE);
   return 0;
 }
+// machdep.piano_video_aerials: written by the wallpaper unit, at boot as root and in the session as the user who chooses the
+// wallpaper (CTLFLAG_ANYBODY). It decides only where the aerial wallpaper's video is decoded. New decoders only.
+int aerialsHandler(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&piano_video_aerials, __ATOMIC_ACQUIRE));
+  const int error = sysctl_handle_int(oid, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || value > 1) return EINVAL;
+  __atomic_store_n(&piano_video_aerials, uint32_t(value), __ATOMIC_RELEASE);
+  return 0;
+}
 int vtPipelineHandler(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
   int value = int(__atomic_load_n(&piano_video_vt_pipeline, __ATOMIC_ACQUIRE));
@@ -218,7 +230,7 @@ int vtPipelineHandler(struct sysctl_oid *oid, void *, int, struct sysctl_req *re
   __atomic_store_n(&piano_video_vt_pipeline, uint32_t(value), __ATOMIC_RELEASE);
   return 0;
 }
-struct sysctl_oid gVtPipelineOid, gVtParkOid, gVtRetireWaitOid, gVtStateOid, gVtTimingOid, gLatencyOid, gEncTenBitOid;
+struct sysctl_oid gAerialsOid, gVtPipelineOid, gVtParkOid, gVtRetireWaitOid, gVtStateOid, gVtTimingOid, gLatencyOid, gEncTenBitOid;
 bool gDirectRegistered = false;
 } // namespace
 
@@ -241,6 +253,8 @@ void pianoVideoDirectSysctl()
             decodeControlHandler<pianovideo::decodeQuiet, 1>);
   directOid(gVtPipelineOid, "piano_video_vt_pipeline", CTLTYPE_INT | CTLFLAG_RW, "I",
             "AVC/HEVC decode cycle for new sessions (0 serial, 1 four publication credits and ordered output lookahead)", vtPipelineHandler);
+  directOid(gAerialsOid, "piano_video_aerials", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY, "I",
+            "Aerial wallpaper decoders (0 refused: a still picture is chosen, 1 hardware)", aerialsHandler);
   directOid(gVtParkOid, "piano_video_vt_park", CTLTYPE_INT | CTLFLAG_RW, "I",
             "PianoVideo VT: ms of idleness after which a client's open decoder yields the core to its new one (0 off)", vtParkHandler);
   directOid(gVtRetireWaitOid, "piano_video_retire_wait_ms", CTLTYPE_INT | CTLFLAG_RW, "I",

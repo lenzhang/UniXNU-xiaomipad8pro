@@ -48,6 +48,12 @@ int proc_selfpid(void);
 // long gives its native lease up when the same client creates another decoder, instead of that decoder being refused.
 volatile uint32_t piano_video_vt_park_ms = 500;
 volatile uint32_t piano_video_vt_pipeline = 1; // latched at decoder start
+// machdep.piano_video_aerials (piano-video-aerials=N): 1 = the aerial wallpaper decodes in hardware; 0 = every +dec of
+// WallpaperAerialsExtension is answered kUnsupported before a session, a lease or an arena exists. The wallpaper unit writes 0 while
+// a still picture is chosen: macOS starts the extension then too (its built-in Golden Gate.mov; pad1 2026-12-30, at a wake,
+// with 112 decoder starts since boot and 512 MB of arenas), for a video nobody chose. It writes 1 for an aerial the user chose, because
+// VideoToolbox answers a refused +dec with its software decoder, and 4K Main10 on the CPU costs more than the refusal saves.
+volatile uint32_t piano_video_aerials = 1;
 // IRIS-2SESSION (b): machdep.piano_video_retire_wait_ms (default 250; 0 = today's behaviour exactly). A client's second
 // +dec gives its healthy started predecessor up to this many ms to go QUIET (nothing pending, owed or rejected, idle
 // >= the floor below) before the park at piano-video-vt-park runs; on budget expiry the +dec is refused as before.
@@ -94,6 +100,7 @@ struct VtStats {
   uint64_t arenaRefusalReasks=0;   // arena-refusal-reasks: a lease-pending dfrm asked the native layer again after a release
   // Encode on the daily desktop: aerials holders an encoder reservation parked, and encoder reservations refused Busy.
   uint64_t encoderParkedAerial=0, encoderBusyRefused=0;
+  uint64_t aerialsRefused=0;   // aerials-refused: +dec answered by piano_video_aerials 0
   uint32_t encoderHeld=0;   // VT encoder reservations, from successful reserve through close
   Session *holders[kVtHolders] = {};   // every session between its native open and its release
   Session *reservation = nullptr;      // the row 66 share policy's named successor
@@ -2274,7 +2281,7 @@ void piano_video_vt_report(char *text,unsigned long size){
     " share-handoffs %llu lease-pending %llu lease-resumed %llu retired-on-second-dec %llu quiet-wait-timeouts %llu in-flight-max %u replies-at-accept %llu out-of-order-prevented %llu"
     " native-live %u concurrent-high-water %u second-session-admits %llu"
     " refused-load %llu refused-iova %llu hfi-stale %llu slot-phases %s"
-    " encoder-parked-aerial %llu encoder-busy-refused %llu arena-refusal-reasks %llu encoder-held %u\n",
+    " encoder-parked-aerial %llu encoder-busy-refused %llu arena-refusal-reasks %llu encoder-held %u aerials %u aerials-refused %llu\n",
     __atomic_load_n(&piano_video_vt_park_ms,__ATOMIC_ACQUIRE),(unsigned long long)v.created,(unsigned long long)v.refusedBusy,
     (unsigned long long)v.refusedOther,(unsigned long long)v.started,(unsigned long long)v.declined,(unsigned long long)v.rejected,
     (unsigned long long)v.nativeBusy,(unsigned long long)v.prepareFailed,(unsigned long long)v.closed,(unsigned long long)v.parked,
@@ -2289,7 +2296,8 @@ void piano_video_vt_report(char *text,unsigned long size){
     __atomic_load_n(&v.concurrentHighWater,__ATOMIC_RELAXED),(unsigned long long)v.secondAdmits,
     piano_video_native_refused_load(),piano_video_native_refused_iova(),piano_video_native_hfi_stale(),slotPhases,
     (unsigned long long)__atomic_load_n(&v.encoderParkedAerial,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&v.encoderBusyRefused,__ATOMIC_RELAXED),
-    (unsigned long long)v.arenaRefusalReasks,__atomic_load_n(&v.encoderHeld,__ATOMIC_ACQUIRE));
+    (unsigned long long)v.arenaRefusalReasks,__atomic_load_n(&v.encoderHeld,__ATOMIC_ACQUIRE),
+    __atomic_load_n(&piano_video_aerials,__ATOMIC_ACQUIRE),(unsigned long long)__atomic_load_n(&v.aerialsRefused,__ATOMIC_RELAXED));
   // piano-video-codecs (non-zero only): who asked for a stub VP9/AV1 session.
   if(__atomic_load_n(&piano_video_codecs_mask,__ATOMIC_ACQUIRE)){
     const unsigned long used=strlen(text);
@@ -2448,6 +2456,16 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     int32_t codec=0;
     const bool haveCodec=paramS32(m,n,cc(",cod"),codec);
     const uint32_t fourcc=contract::decoderCodec(uint32_t(codec));
+    if(aerialsClient(c)&&!__atomic_load_n(&piano_video_aerials,__ATOMIC_ACQUIRE)){
+      c->recordDecline();gVt.lastRefusedPid=c->pid;
+      // The extension asks again for as long as it runs: one line at 1, 2, 4, 8, ...
+      const uint64_t count=__atomic_add_fetch(&gVt.aerialsRefused,1,__ATOMIC_RELAXED);
+      if(!(count&(count-1)))
+        IOLog("PianoVideoVT state: aerials +dec pid %d refused: a still wallpaper is chosen (machdep.piano_video_aerials 0), %llu so far, status %d\n",
+          c->pid,(unsigned long long)count,kUnsupported);
+      const bool sent=status(c,h,kUnsupported);
+      IOLockUnlock(c->lock);return sent?0:kDecodeError;
+    }
     // A withdrawal belongs to its decoder. Recheck the current offer and slots
     // even during a flush. Native open and prepare arbitrate the new dsta.
     if (haveCodec && fourcc==cc("hvc1") && !c->identity.offersHevc(wideHevcForDecode())) {
