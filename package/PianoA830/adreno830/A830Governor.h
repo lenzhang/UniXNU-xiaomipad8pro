@@ -45,6 +45,7 @@ public:
         if(__atomic_load_n(&late_,__ATOMIC_ACQUIRE)>=LateFrames) {
             deaf_until_=now+GiveUpNs;
             __atomic_store_n(&late_,0u,__ATOMIC_RELEASE);
+            __atomic_store_n(&tried_,false,__ATOMIC_RELEASE);
             for(Ask &ask:asks_)ask.frame=0;
         }
         __atomic_store_n(&deaf_,now<deaf_until_,__ATOMIC_RELEASE);
@@ -68,10 +69,17 @@ public:
         if(!khz)return;
         if(apart && slow_>SlowFrames && due<since+period && __atomic_load_n(&unhurried_,__ATOMIC_ACQUIRE))due=since+period;
         const uint64_t cycles=khz*(done-since),soonest=since+cycles/top_khz+1;
-        uint64_t by=__atomic_load_n(&deaf_,__ATOMIC_ACQUIRE)?due+period:due;
+        const bool deaf=__atomic_load_n(&deaf_,__ATOMIC_ACQUIRE);
+        uint64_t by=deaf?due+period:due;
         if(by<soonest)by+=(soonest-by+period-1)/period*period;
-        const uint32_t late=__atomic_load_n(&late_,__ATOMIC_ACQUIRE);
-        __atomic_store_n(&late_,done<=due?0:late || by==due?late+1:0,__ATOMIC_RELEASE);
+        if(done<=due) {
+            __atomic_store_n(&late_,0u,__ATOMIC_RELEASE);
+            __atomic_store_n(&tried_,false,__ATOMIC_RELEASE);
+        } else if(!deaf) {
+            if(soonest<=due)__atomic_store_n(&tried_,true,__ATOMIC_RELEASE);
+            else if(__atomic_load_n(&tried_,__ATOMIC_ACQUIRE))
+                __atomic_store_n(&late_,__atomic_load_n(&late_,__ATOMIC_ACQUIRE)+1,__ATOMIC_RELEASE);
+        }
         uint64_t ask=cycles/(by-since)*FrameMargin/1000;
         if(ask>top_khz)ask=top_khz;
         if(ask>__atomic_load_n(&frame_,__ATOMIC_ACQUIRE))__atomic_store_n(&frame_,uint32_t(ask),__ATOMIC_RELEASE);
@@ -84,6 +92,8 @@ public:
         resuming_=true;
         onset_=0;
         held_=false;
+        __atomic_store_n(&late_,0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&tried_,false,__ATOMIC_RELEASE);
     }
     /* The resume clock is given up for want of work, and the next submission has it again. */
     bool waits() const {return onset_ && !held_;}
@@ -107,6 +117,7 @@ private:
     uint64_t shown_=0;                                 /* when the last frame of any display was done */
     uint32_t slow_=0;                                  /* SlowFrames */
     bool unhurried_=false;                             /* the GPU was busy for less than half of the last window */
+    bool tried_=false;                                 /* a frame missed due while top_khz could still make it */
     bool deaf_=false;                                  /* it did not: they get a refresh more for now */
     uint64_t deaf_until_=0;
 };

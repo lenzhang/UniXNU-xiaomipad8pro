@@ -1627,6 +1627,30 @@ static void testActiveIdleMin()
     boot(c,true,{},ops);
     for(unsigned i=0;i<10;++i)step(0,false,Window);
     CHECK(gDcvs.level()==3 && gDcvs.floorLevel()==2);
+
+    // W-409: active demand floor 342 MHz (GMU level 3, bus 3) still drops to 160 MHz (level 1, bus 2) at active idle after 64 ms
+    // and restores level 3 (bus 3) synchronously on acquire() before dispatch.
+    c.governor=true;c.minMhz=342;c.activeIdleMin=true;
+    boot(c,true,{},ops);
+    gPower.setQualificationCeiling(7,6);
+    gPower.setQualificationLease(gEnv.now+100*Window);
+    for(unsigned i=0;i<7;++i)step(0,false,Window);
+    step(0,false,Window-1);
+    CHECK(gPower.votedLevel()==3 && gDcvs.floorLevel()==3);
+    step(0,false,1);
+    CHECK(gPower.phase()==A830PowerActive && gDcvs.level()==1 && gPower.votedLevel()==1 && gPower.votedBus()==2);
+    CHECK(gPower.targetLevel()==3 && gPower.targetBus()==3);
+    const size_t restoreVotes=gOps.votes.size();
+    CHECK(gPower.acquire()==kIOReturnSuccess);
+    CHECK(gPower.holders()==1 && gPower.votedLevel()==3 && gPower.votedBus()==3 && gOps.votes.size()==restoreVotes+1);
+    gPower.release();
+    gDcvs.noteSubmit();
+    step(100,true,1000000);
+    CHECK(gDcvs.level()>=3);
+    for(unsigned i=0;i<18;++i)step(50,true,Window);   // past the 128 ms resume burst, light active frames settle at level 3 (342 MHz)
+    CHECK(gDcvs.level()==3 && gDcvs.bus()==3);
+    for(unsigned i=0;i<9;++i)step(0,false,Window);    // 64+ ms quiet drops back to 160 MHz (level 1)
+    CHECK(gDcvs.level()==1 && gPower.votedLevel()==1);
     adreno830_profile_value=A830ProfileDesign;
 }
 

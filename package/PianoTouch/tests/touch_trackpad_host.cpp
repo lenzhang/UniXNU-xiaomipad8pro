@@ -393,6 +393,48 @@ static void testFourFingerDoubleTap()
   }
 }
 
+static void testTrackpadGpuBoost()
+{
+  Tracker tr{};
+  initTracker(tr);
+  stepTracker(tr, {}, 100);
+  VirtualTrackpad tp;
+  TrackpadOut out;
+  pianogpuboost::ContactBoost<kScreenSlots> boost;
+
+  // First contact asks immediately (pre-wake before HID delivery).
+  stepTracker(tr, {pt(1000, 1000)}, 200);
+  tp.frame(tr, 0, 200, true, out);
+  CHECK(trackpadGpuBoost(boost, out, 200));
+
+  // Stationary finger past 64 ms asks for nothing.
+  for (unsigned i = 1; i <= 15; ++i) {
+    stepTracker(tr, {pt(1000, 1000)}, 200 + i * 10);
+    tp.frame(tr, 0, 200 + i * 10, true, out);
+    CHECK(!trackpadGpuBoost(boost, out, 200 + i * 10));
+  }
+
+  // Continuous drag / two-finger scroll renews at 64 ms cadence (never every 8 ms frame).
+  unsigned renewals = 0;
+  for (unsigned i = 1; i <= 80; ++i) {
+    const uint64_t t = 360 + i * 8;
+    stepTracker(tr, {pt(1000 + int32_t(i * 6), 1000), pt(1300 + int32_t(i * 6), 1000)}, t);
+    tp.frame(tr, 0, t, true, out);
+    if (trackpadGpuBoost(boost, out, t)) ++renewals;
+  }
+  CHECK(renewals >= 8 && renewals <= 11);
+
+  // Palm driver cancel asks for nothing and resets ContactBoost so the next contact asks immediately.
+  stepTracker(tr, {pt(1480, 1000), pt(1780, 1000, 60, 1200, 4)}, 1010);
+  tp.frame(tr, 0, 1010, true, out);
+  CHECK(out.origin == NativeOrigin::driver && !trackpadGpuBoost(boost, out, 1010));
+  for (int i = 1; i <= 5; ++i) stepTracker(tr, {}, 1010 + i * 10);
+  tp.frame(tr, 0, 1060, true, out);
+  stepTracker(tr, {pt(1200, 1000)}, 1070);
+  tp.frame(tr, 0, 1070, true, out);
+  CHECK(trackpadGpuBoost(boost, out, 1070));   // immediate onset even within 64 ms of the palm cancel
+}
+
 int main()
 {
   testIdentityAndSurface();
@@ -401,6 +443,7 @@ int main()
   testVirtualTrackpadLifecycleAndRetry();
   testFourFingerDoubleTap();
   testHumanDoubleTap();
+  testTrackpadGpuBoost();
   if (failures) {
     std::printf("touch_trackpad_host: %d checks, %d failure(s)\n", checks, failures);
     return 1;

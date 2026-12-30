@@ -606,5 +606,27 @@ class FourFingerDoubleTap {
   int32_t tap1Cx_ = 0, tap1Cy_ = 0;
 };
 
+// Virtual Trackpad GPU floor renewal (PianoContactBoost.h): onset wakes slumbering GX and asks for 607 MHz for 120 ms before HID
+// delivery; 0.3 mm motion (kGpuMovePx = 4 panel px) or lift renews at most once per 64 ms; resting fingers and driver cancels do not.
+inline bool trackpadGpuBoost(pianogpuboost::ContactBoost<kScreenSlots> &contacts, const TrackpadOut &o, uint64_t nowMs)
+{
+  static_assert(kScreenSlots == kMtMaxFingers, "shared ContactBoost slot capacity");
+  if (o.origin != NativeOrigin::finger) {
+    contacts.ended();
+    return false;
+  }
+  if (!o.frameCount) return false;
+  pianohid::ActivityContact down[kMtMaxFingers];
+  unsigned n = 0;
+  const TrackpadFrame &fr = o.frames[o.frameCount - 1];
+  for (unsigned i = 0; i < fr.n && n < kMtMaxFingers; ++i) {
+    if (fr.f[i].state == kMtStateStart || fr.f[i].state == kMtStateTouching)
+      down[n++] = {fr.f[i].id, fr.f[i].x, fr.f[i].y};
+  }
+  constexpr int32_t kMoveX = int32_t((int64_t(kGpuMovePx) * 2 * kMtMaxX) / kPanelW);
+  constexpr int32_t kMoveY = int32_t((int64_t(kGpuMovePx) * 2 * kMtMaxY) / kPanelW);
+  return contacts.frame(down, n, kMoveX, kMoveY, nowMs);
+}
+
 }  // namespace pianotouch
 #endif

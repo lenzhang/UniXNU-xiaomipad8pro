@@ -93,7 +93,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     gpuLoadHistory_.reset();
     __atomic_store_n(&gpuLoad_,0ull,__ATOMIC_RELAXED);
     activeIdleFloor_=config.activeIdleMin && config.governor && config.qualification607 && config.qualificationR3b &&
-                     floor_==2 && khz(1)==160000 && khz(2)==222000?floor_:0;
+                     (floor_==2 || floor_==3) && khz(1)==160000 && khz(2)==222000 && khz(3)==342000?floor_:0;
     if(activeIdleFloor_)power_->bindActiveIdleRestore([](void *argument) {
         return static_cast<A830Dcvs *>(argument)->restoreActiveIdle();
     },this);

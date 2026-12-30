@@ -1625,7 +1625,9 @@ void PianoTouch::touches(uint64_t now)
   const bool accepting = touchAccepting() && !fSwitchWaitClear;
   if (__atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE) == kTouchModeTrackpad) {
     if (fMt) {
+      if (fTrackpad.idle()) fGpuContacts.contacts.ended();
       fTrackpad.frame(fTracker, fRotation.shown, now, accepting, fMtBuffers->out);
+      if (trackpadGpuBoost(fGpuContacts.contacts, fMtBuffers->out, now)) piano_gpu_contact_begin();
       deliverTrackpad(fMtBuffers->out, now);
     }
   } else if (fScreen) {
@@ -1727,7 +1729,6 @@ bool PianoTouch::sendTrackpad(const TrackpadFrame &fr, uint64_t nowMs, NativeOri
   const IOReturn rc = fMt->handleReport(fMtReport);
   if (rc == kIOReturnSuccess) {
     __atomic_add_fetch(&fMtSent, 1, __ATOMIC_RELAXED);
-    gGpuBoost.note();
     if (origin == NativeOrigin::finger) {
       pianohid::ActivityContact down[kMtMaxFingers];
       unsigned n = 0;

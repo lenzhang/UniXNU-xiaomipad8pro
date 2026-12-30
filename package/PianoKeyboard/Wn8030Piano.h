@@ -872,15 +872,33 @@ class Pointer {
   unsigned mtFrames() const { return mt_.frames(); }
   unsigned mtGestures() const { return mt_.gestures(); }
   // After each touch(): whether the counted fingers and the buttons as they are now ask for the GPU's touch floor. 10 X counts and 15 Y
-  // counts are 0.3 mm. A touch the typing guard ignored has no fingers here; its press counts.
+  // counts are 0.3 mm. A touch the typing guard ignored has no fingers here; its press counts. A palm cancellation asks for nothing.
   bool gpuBoost(uint64_t ms)
   {
+    if (palmBlocked_) {
+      boost_.ended();
+      boostButtons_ = buttons_;
+      return false;
+    }
     pianohid::ActivityContact down[kFingers];
     const unsigned n = ignored_ ? 0 : fingers_;
     for (unsigned i = 0; i < n; ++i) down[i] = {contacts_[i], contactX_[i], contactY_[i]};
     const bool button = buttons_ != boostButtons_;
     boostButtons_ = buttons_;
     return boost_.frame(down, n, 10, 15, ms, button);
+  }
+  // Relative mouse report (kIdMouse): pre-wake and 607 MHz input boost on button change, movement or wheel, throttled to 64 ms.
+  bool mouseGpuBoost(const uint8_t out[kPointerBytes], uint64_t ms)
+  {
+    const uint8_t buttons = out[0] & 7;
+    const bool button = buttons != mouseBoostButtons_;
+    mouseBoostButtons_ = buttons;
+    const bool moved = out[1] || out[2] || out[3] || out[4] || out[5] || out[6];
+    if (!button && !moved) return false;
+    if (mouseBoostBooked_ && ms - mouseBoostMs_ < pianogpuboost::ContactBoost<kFingers>::kRefreshMs && !button) return false;
+    mouseBoostBooked_ = true;
+    mouseBoostMs_ = ms;
+    return true;
   }
   bool occupied() const { return fingers_ != 0 || pressing_ || second_ || mt_.active(); }
   // A key went down (not a modifier alone): touches starting within typingMs are ignored.
@@ -1212,7 +1230,9 @@ class Pointer {
   uint8_t contacts_[kFingers] = {}, restingIds_[kFingers] = {}, restCount_ = 0;
   int32_t contactX_[kFingers] = {}, contactY_[kFingers] = {};
   pianogpuboost::ContactBoost<kFingers> boost_;
-  uint8_t boostButtons_ = 0;
+  uint8_t boostButtons_ = 0, mouseBoostButtons_ = 0;
+  bool mouseBoostBooked_ = false;
+  uint64_t mouseBoostMs_ = 0;
   uint8_t fingers_ = 0, buttons_ = 0, most_ = 0, pressButton_ = 1, lock_ = 0;
   bool touching_ = false, pressed_ = false, pressing_ = false, second_ = false, continuation_ = false, countSeen_ = false;
   bool gestureDone_ = false, ignored_ = false, typed_ = false, swipeDone_ = false, tapDisqualified_ = false;

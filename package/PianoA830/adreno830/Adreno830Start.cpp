@@ -1519,7 +1519,7 @@ IOReturn stageInputs(Adreno830Device *d,Adreno830Failure *f)
         return refuse(f,A830S0StepVotes,A830ReasonCmdDb,d->votes.error_resource,
                       uint64_t(d->votes.error_step)<<16|(d->votes.error_value&0xffff),0,r);
     /* gpu/fullopp1 (private evidence notes 3.1, 3.5 item 3): Android's whole curve, bin 2 of the fuse
-     * 0xe8 with its 14 levels (GX 15, 58 perf dwords), ACD allowed (required above 734 MHz), floor 160 or 222; every level checked
+     * 0xe8 with its 14 levels (GX 15, 58 perf dwords), ACD allowed (required above 734 MHz), floor 160, 222 or 342; every level checked
      * against bin 2's MHz. Anything else refuses the boot, as the 607 check does. */
     const bool fullopp=qualificationMode(b) && b->qualification_fullopp==1;
     if(fullopp) {
@@ -1529,7 +1529,7 @@ IOReturn stageInputs(Adreno830Device *d,Adreno830Failure *f)
         for(unsigned i=0;table && i<14;++i)table=d->votes.level[i].khz==uint32_t(FulloppMhz[i+1])*1000u;
         if(b->knobs.profile!=1 || b->knobs.speedbin!=1 || d->speed_bin!=0xe8 || b->knobs.acd>1 || (top>=10 && !b->knobs.acd) ||
            (b->knobs.hfi&2u) || b->knobs.rails!=1 || b->knobs.ddr_boot!=11 || b->knobs.ddr_floor!=11 || !b->knobs.dcvs ||
-           (b->knobs.dcvs_min_mhz!=160 && b->knobs.dcvs_min_mhz!=222) || !table)
+           (b->knobs.dcvs_min_mhz!=160 && b->knobs.dcvs_min_mhz!=222 && b->knobs.dcvs_min_mhz!=342) || !table)
             return refuse(f,A830S0StepVotes,A830ReasonArgument,1,d->votes.levels,14,kIOReturnBadArgument);
     } else if(qualificationMode(b)) {
         if(b->knobs.profile!=1 || b->knobs.speedbin || b->knobs.acd || (b->knobs.hfi&2u) || b->knobs.rails!=1 ||
@@ -3886,7 +3886,7 @@ void qualificationVoteFault(void *,uint8_t requested,uint8_t bus,IOReturn error)
  * combined8: gSkinTableInForce, the table the guard used last (2/3 = handheld/docked envelopes while PianoThermal's
  * machdep.piano_cpufreq_skin_policy reads 1, A830R3bThermal::selectTable), for the board's sysctl lines. */
 uint32_t gSkinTable,gSkinProfile,gCeilingHolder=4,gSkinTableInForce;
-char gGpuState[2][384];uint32_t gGpuStateAt;   /* gpu-soft-floor: +44 bytes for hard_exits/downs/ups/floor */
+char gGpuState[2][416];uint32_t gGpuStateAt;   /* gpu-soft-floor: +60 bytes for hard_exits/downs/ups/floor/dcvs_floor */
 /* gpu-thermal-latch (2026-12-06): the guard thread's per-zone gpuss filter (Sm8750TsensZonesFilter; the thread is its only
  * writer) and the read-only words machdep.piano_gpu_state appends: why the guard holds the GPU at its 160 MHz hard cap now,
  * the faulted zones and the fault-episode counters. */
@@ -4099,13 +4099,13 @@ void qualificationThread(void *)
                             snprintf(gGpuState[next],sizeof gGpuState[next],
                                 "at_us=%llu lvl=%u mhz=%u cap=%u cap_mhz=%u why=%s bind=%s want=%u table=%s band=%u step=%u ext=%u "
                                 "skin_dC=%d skin_ok=%u raw_dC=%d filt_dC=%d xo_dC=%d latched=%u high=%u profile=%s mode=%u prior_band=%u "
-                                "hard_exits=%u downs=%u ups=%u floor=%u",
+                                "hard_exits=%u downs=%u ups=%u floor=%u dcvs_floor=%u",
                                 now/1000,unsigned(lv),unsigned(lv<=14?FulloppMhz[lv]:0),unsigned(cap),unsigned(cap<=14?FulloppMhz[cap]:0),
                                 why,bind,unsigned(g830.dcvs.policyLevel()),t.tableName(),
                                 unsigned(t.activeBand()),unsigned(t.step),
                                 unsigned(bi.external),t.skinMilli/100,unsigned(t.skinValid),t.raw,t.filter16/16,t.xoMilli/100,
                                 unsigned(bi.latched),unsigned(bi.high),t.dockedProfile?"docked":"handheld",profile,unsigned(t.previousBand),
-                                gQualification.latchTrips(),t.downs,t.ups,gQualification.softFloorLevel());
+                                gQualification.latchTrips(),t.downs,t.ups,gQualification.softFloorLevel(),unsigned(g830.dcvs.floorLevel()));
                             __atomic_store_n(&gGpuStateAt,next,__ATOMIC_RELEASE);
                         }();
                         const A830DcvsStats &ds=g830.dcvs.stats();
@@ -4175,10 +4175,10 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     if(b->qualification_r3b && (!config.qualification607 || b->qualification_r3b!=1))
         return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->qualification_r3b,1,kIOReturnBadArgument);
     /* pagani-gpu-daily=1 only on the R3b line with the governor's own floor (160 MHz): not with the exit test or the 607 residency */
-    /* gpu/fullopp1: with pagani-gpu-fullopp=1 the floor may also be Android's 222 MHz (min_pwrlevel 12). */
+    /* gpu/fullopp1: with pagani-gpu-fullopp=1 the active demand floor may be 222 MHz (min_pwrlevel 12) or 342 MHz (120 Hz latch margin). */
     const bool fullopp=b->qualification_fullopp==1;
     if(b->qualification_daily && (b->qualification_daily!=1 || !config.qualificationR3b || b->qualification_exit_test ||
-       qualificationResidency(b) || (b->knobs.dcvs_min_mhz!=160 && !(fullopp && b->knobs.dcvs_min_mhz==222))))
+       qualificationResidency(b) || (b->knobs.dcvs_min_mhz!=160 && !(fullopp && (b->knobs.dcvs_min_mhz==222 || b->knobs.dcvs_min_mhz==342)))))
         return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->qualification_daily,1,kIOReturnBadArgument);
     if(b->qualification_fullopp && (!fullopp || !config.qualificationR3b))
         return refuse(f,A830S10StepDcvs,A830ReasonArgument,0,b->qualification_fullopp,1,kIOReturnBadArgument);
@@ -4200,7 +4200,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.touchBoostKhz=607000;
     config.touchHoldMs=120;
     config.activeIdleMin=gIdle.activeMin && gIdle.mode==1 && fullopp && b->qualification_daily==1 &&
-                         config.governor && config.minMhz==222;
+                         config.governor && (config.minMhz==222 || config.minMhz==342);
     gIdleVotes=A830IdleVotes{};gIdleReport=IdleReport{};
     gIdleAppliedMask=0;gIdleDownClosedNs=0;gIdleState=IdleStateWords{};
     gFollow=FollowState{};gFollowWords=FollowStateWords{};gDdrRetryAt=0;

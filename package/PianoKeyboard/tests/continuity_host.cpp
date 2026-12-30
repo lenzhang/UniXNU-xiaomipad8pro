@@ -387,7 +387,49 @@ int main() {
     input(d,{two,kLift});
     d.fSleepWanted = false;
     input(d,{held,two});
+    if (contactBoosts != 2) return false;
+    // A palm cancellation ends ContactBoost without asking for a boost, and the next finger asks immediately.
+    input(d,{kKeysUp,kLift});
+    now += 400;
+    contactBoosts = 0;
+    input(d,{one});
+    if (contactBoosts != 1) return false;
+    TouchReport palm = kLift;
+    palm[2] = 0x01;   // touching without confidence bit 4 -> palm for followed ID 1
+    palm[3] = 1;
+    palm[26] = 1;
+    now += 100;
+    input(d,{palm});
+    if (contactBoosts != 1) return false;
+    input(d,{kLift});
+    now += 10;
+    input(d,{one});   // within 64 ms of the palm cancel, still treated as a fresh first contact
     return contactBoosts == 2;
+  });
+  runCase("relative mouse GPU hints: movement, wheel and button pre-wake at 64 ms cadence before touchpad reports", [&](auto &d) {
+    attach(d);
+    contactBoosts = 0;
+    using MouseReport = std::array<uint8_t, kMouseBytes>;
+    const MouseReport idleMouse{kIdMouse, 0, 0, 0, 0, 0, 0, 0};
+    const MouseReport moveMouse{kIdMouse, 0, 4, 0, 0, 0, 0, 0};
+    const MouseReport wheelMouse{kIdMouse, 0, 0, 0, 0, 0, 2, 0};
+    const MouseReport clickDown{kIdMouse, 1, 0, 0, 0, 0, 0, 0};
+    const MouseReport clickUp{kIdMouse, 0, 0, 0, 0, 0, 0, 0};
+    input(d,{idleMouse});
+    if (contactBoosts != 0) return false;
+    input(d,{moveMouse});
+    if (contactBoosts != 1) return false;
+    now += 20;
+    input(d,{moveMouse,wheelMouse});   // throttled inside 64 ms
+    if (contactBoosts != 1) return false;
+    input(d,{clickDown});              // button change bypasses the 64 ms motion throttle
+    if (contactBoosts != 2) return false;
+    now += 20;
+    input(d,{clickUp});
+    if (contactBoosts != 3) return false;
+    now += 70;
+    input(d,{wheelMouse});
+    return contactBoosts == 4;
   });
   runCase("disabled touchpad survives sleep until disconnect", [&](auto &d) {
     attach(d);

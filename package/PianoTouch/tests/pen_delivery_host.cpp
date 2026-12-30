@@ -867,15 +867,22 @@ static void testVirtualTrackpadSwitch()
   CHECK(r.t.properties[kTouchModeProperty] == kTouchModeTrackpad);
   CHECK(nativeIdle(r.t.fNative) && nativeBalanced(r.t.fNative) && r.t.fTrackpad.idle());
 
-  // 1-finger stroke in Virtual Trackpad mode delivers to fMt without opening direct touch contacts.
+  // 1-finger stroke and drag in Virtual Trackpad mode delivers to fMt without opening direct touch contacts,
+  // and signals piano_gpu_contact_begin() at onset + 64 ms drag renewals (not on stationary holds or mode-switch cancels).
   const uint32_t directDowns = r.t.fNative.downs, mtBefore = r.t.fMtSent;
-  for (int i = 0; i < 6; ++i) r.fingers({{20, 30}});
+  const unsigned boostsBefore = contactBoosts;
+  for (int i = 0; i < 12; ++i) r.fingers({{20, 30}});   // stationary after onset (~96 ms)
   CHECK(r.t.fNative.downs == directDowns && !r.t.fTrackpad.idle() && r.t.fMtSent > mtBefore);
+  CHECK(contactBoosts == boostsBefore + 1);
+  for (int i = 1; i <= 25; ++i) r.fingers({{20, uint16_t(30 + (i % 20))}});   // ~200 ms active drag
+  CHECK(contactBoosts >= boostsBefore + 3 && contactBoosts <= boostsBefore + 5);
 
   // Hot-switch back to Direct Touch via sysctl WHILE finger is held on glass:
-  // must atomically finish trackpad contact (3-frame Lift/Gone/Empty) and wait for clear glass before opening direct touch.
+  // must atomically finish trackpad contact (3-frame Lift/Gone/Empty) without a driver-cancel GPU boost, and wait for clear glass.
   const uint32_t mtMid = r.t.fMtSent;
+  const unsigned boostsAtSwitch = contactBoosts;
   CHECK(r.t.setTouchMode(kTouchModeDirect, "sysctl") == 0);
+  CHECK(contactBoosts == boostsAtSwitch);
   CHECK(r.t.touchMode() == kTouchModeDirect && r.t.fTrackpad.idle() && r.t.fMtSent == mtMid + 3);
   CHECK(r.t.fSwitchWaitClear);
   r.fingers({{20, 31}});   // leftover finger still on glass -> suppressed

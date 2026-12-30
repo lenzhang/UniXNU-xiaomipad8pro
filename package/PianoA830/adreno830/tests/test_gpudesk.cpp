@@ -22,16 +22,17 @@ static const Sm8750TsensIo kSensors={nullptr,tsens};
 struct GovernedDesk {
     A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
     Desk desk{dcvs};
-    explicit GovernedDesk(const A830PowerConfig &pc=A830PowerConfig{},A830DcvsConfig c=A830DcvsConfig{})
+    explicit GovernedDesk(const A830PowerConfig &pc=A830PowerConfig{},A830DcvsConfig c=A830DcvsConfig{},const A830DcvsOps &ops=gDcvsOps)
     {
         resetAll();
         gOps.seqnosAhead=70000;
         gTemperature=450;
-        c.acd=true;c.maxGiven=true;c.maxMhz=1100;c.initialLevel=1;
+        c.acd=true;c.maxGiven=true;c.maxMhz=1100;
+        if(!c.initialLevel)c.initialLevel=1;
         CHECK(power.init(pc,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
         CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
         power.start(c.initialLevel,c.initialBus);
-        CHECK(dcvs.init(c,kPiano,gIo,gPowerEnv,gDcvsOps,&power,&recovery,&kSensors)==kIOReturnSuccess);
+        CHECK(dcvs.init(c,kPiano,gIo,gPowerEnv,ops,&power,&recovery,&kSensors)==kIOReturnSuccess);
         CHECK(dcvs.start()==kIOReturnSuccess);
     }
     Desk &settled(const Desk::Load &load) {desk.run(&load,1000);desk.count();desk.run(&load,5000);return desk;}
@@ -561,6 +562,55 @@ static void testTwoClocks()
     CHECK(out[2]==r.dcvs.stats().windows && out[3]==r.dcvs.stats().votes && out[4]==0);
 }
 
+/* W-409: >8 consecutive late frames at low/climbing clocks while top_khz can still make due (soonest <= due) must never trigger
+ * deaf_ mode or wipe asks_[].frame; and the daily 342 MHz active demand floor + 160 MHz active-idle minimum keeps a 20 s pointer/window
+ * drag at >= 342 MHz without touch boosts while dropping to 160 MHz after 64 ms idle. */
+static void testNoPrematureDeafAndDailyFloor342()
+{
+    {
+        A830Governor gov;
+        uint64_t now=1000000000ull;
+        constexpr uint64_t period=8333333ull;
+        // 12 consecutive late frames at 222..525 MHz where top_khz (1100 MHz) can easily make due (soonest <= due):
+        // must NEVER go deaf_ or halve the ask to due + period.
+        const uint32_t lowClocks[12]={222000,222000,222000,342000,342000,342000,389000,389000,443000,443000,525000,525000};
+        for(unsigned i=0;i<12;++i) {
+            const uint64_t since=now+i*period;
+            const uint64_t due=since+2500000ull;    // 2.5 ms budget left in the refresh
+            const uint64_t done=since+3000000ull;   // took 3.0 ms at lowClocks[i] (0.67..1.58 Mcycles: < 1.5 ms at 1100 MHz)
+            gov.frame(lowClocks[i],1100000,since,done,due,period);
+            if(i%2==1)gov.window(done,lowClocks[i],360,true);
+        }
+        // Without deaf_, the last 525 MHz frame (1.575 Mcycles in 2.5 ms * 1.1 = 693 MHz) asks ~693 MHz, NOT ~225 MHz!
+        CHECK(gov.khz()>=660000);
+    }
+    {
+        A830DcvsConfig c;
+        c.minMhz=342;c.initialLevel=3;c.initialBus=3;c.maxLevel=14;
+        c.qualification607=true;c.qualificationR3b=true;c.activeIdleMin=true;
+        A830DcvsOps ops=gDcvsOps;
+        ops.qualificationThermal=[](void *) -> uint64_t {return (1ull<<40)|14;};
+        GovernedDesk g(A830PowerConfig{},c,ops);
+        g.power.setQualificationCeiling(14,11);
+        g.power.setQualificationLease(UINT64_MAX/2);
+        // 1. Idle >= 64 ms drops to 160 MHz (level 1).
+        g.desk.run(nullptr,200);
+        CHECK(g.dcvs.isIdle() && g.dcvs.level()==1 && g.khz()==160000 && g.dcvs.floorLevel()==3);
+        // 2. 20 s light pointer/window drag (no touch boost!) never drops below 342 MHz (level 3) and drops 0 frames after onset.
+        const Desk::Load drag={.kcycles=1800,.startMs=1.0,.ahead=1};
+        g.desk.run(&drag,200);
+        g.desk.count();
+        for(unsigned s=0;s<20;++s) {
+            g.desk.run(&drag,1000);
+            CHECK(g.dcvs.level()>=3 && g.khz()>=342000);
+        }
+        CHECK(g.desk.fps()>119 && g.desk.late==0);
+        // 3. Returning to idle drops back to 160 MHz (level 1) within 100 ms.
+        g.desk.run(nullptr,100);
+        CHECK(g.dcvs.isIdle() && g.dcvs.level()==1 && g.khz()==160000);
+    }
+}
+
 int main()
 {
     adreno830_profile_value=A830ProfileAnnibale;
@@ -580,6 +630,7 @@ int main()
     testTouch();
     testReports();
     testTwoClocks();
+    testNoPrematureDeafAndDailyFloor342();
     std::printf("PASS: the GPU's clock for a desk on Piano's bin 2, from the display's reports and the fence accountant's record: 12 loads at "
                 "the frames they can show and the clock they need, six against the lowest clock that shows them, a drag's first frame, a window's opening, "
                 "24, 30 and 60 frames a second, 120 to 60 Hz and back, compute alone and beside the desk, frames only a cool GPU makes, idle, "

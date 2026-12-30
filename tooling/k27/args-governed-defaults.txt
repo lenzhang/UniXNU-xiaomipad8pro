@@ -29,7 +29,7 @@ piano-gpu-speedbin|P|1|package/include/PianoGpuAndroidPreset.h|\{"piano-gpu-spee
 piano-gpu-dcvs|P|1|package/include/PianoGpuAndroidPreset.h|\{"piano-gpu-dcvs", (1)\}|field default Adreno830Board.h is 1 too
 piano-gpu-maxlevel|P|14|package/include/PianoGpuAndroidPreset.h|\{"piano-gpu-maxlevel", (14)\}
 piano-gpu-dcvs-max|P|1100|package/include/PianoGpuAndroidPreset.h|\{"piano-gpu-dcvs-max", (1100)\}|the preset getter sets the flag bit the qualification needs (Adreno830Start.cpp maxGiven)
-piano-gpu-dcvs-min|P|222|package/include/PianoGpuAndroidPreset.h|\{"piano-gpu-dcvs-min", (222)\}
+piano-gpu-dcvs-min|P|342|package/include/PianoGpuAndroidPreset.h|\{"piano-gpu-dcvs-min", (342)\}
 piano-gpu-acd|P|1|package/include/PianoGpuAndroidPreset.h|\{"piano-gpu-acd", (1)\}
 piano-gpu-rails|P|1|package/include/PianoGpuAndroidPreset.h|\{"piano-gpu-rails", (1)\}|field default Adreno830Board.h is 1 too
 piano-gpu-ddr|P|11|package/include/PianoGpuAndroidPreset.h|\{"piano-gpu-ddr", (11)\}|field default Adreno830Board.h is 11 too

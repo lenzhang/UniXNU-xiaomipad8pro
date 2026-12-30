@@ -192,11 +192,13 @@ class M2SleepArgs(unittest.TestCase):
         self.assertNotIn('piano-cpufreq-hot', self.drop, 'the CPU override is removed by the profile')
         self.assertEqual(self.names.get('piano-cpufreq-walt'), ['1'])
         self.assertEqual(self.names.get('piano-cpufreq-sweep'), ['1'])
+        self.assertEqual(self.names.get('piano-gpu-dcvs-min'), ['342'])
         self.assertEqual(self.record['builder']['--arg'],
-                         [*m2.STAGE2, 'piano-cpufreq-walt=1', 'piano-cpufreq-sweep=1', *m2.NPU_ARGS])
+                         [*m2.STAGE2, 'piano-cpufreq-walt=1', 'piano-cpufreq-sweep=1', *m2.GPU_OVERRIDES, *m2.NPU_ARGS])
 
     def test_preset_coupled_gpu_tokens_retained(self):
         base = {boot_args.name_of(x): x.partition('=')[2] for x in self.base}
+        base['piano-gpu-dcvs-min'] = '342'
         self.assertEqual(self.names.get('piano-gpu-fullopp'), ['1'], 'the retained fullopp disables the preset')
         self.assertEqual(self.names.get('piano-gpu-hfi'), ['0'], 'the retained hfi disables the preset too')
         for name in PRESET_COUPLED_GPU:
@@ -258,7 +260,7 @@ class M2SleepArgs(unittest.TestCase):
         self.assertEqual(set(names) & m2.KEEP, set(), 'a KEEP pin inside the drop file')
 
     def test_daily_defaults_survive(self):
-        edits = {boot_args.name_of(x) for x in (*m2.STAGE2, *m2.CPU_OVERRIDES)}
+        edits = {boot_args.name_of(x) for x in (*m2.STAGE2, *m2.CPU_OVERRIDES, *m2.GPU_OVERRIDES)}
         excluded = self.drop | m2.RETIRED | set((*m2.CPU_DROPS, *m2.DRIVER_DROPS)) | edits | {boot_args.PROP}
         for token in self.base:
             name = boot_args.name_of(token)

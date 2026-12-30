@@ -1683,7 +1683,9 @@ void PianoKeyboard::dispatch(const Report &r)
     if (!gArgs.mouse || fTouchSeen || fSession.pad.userDisabled) return;
     uint8_t out[kPointerBytes];
     Pointer::mouse(r.bytes, out);
-    if (send(Kind::touchpad, out, kPointerBytes) == kIOReturnSuccess) gGpuBoost.note();   // relative motion: no contact to follow
+    if (fPointer.mouseGpuBoost(out, nowMs()) && fCover.display() != 0 && !__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE))
+      piano_gpu_contact_begin();
+    send(Kind::touchpad, out, kPointerBytes);
     return;
   }
   default: break;

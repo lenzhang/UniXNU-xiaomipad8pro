@@ -32,7 +32,8 @@ bool a830CallEnterDelayed(A830Call *, uint64_t) { return true; }
 bool a830CallCancel(A830Call *) { return true; }
 void a830SleepUs(uint32_t) {}
 void a830DelayUs(uint32_t) {}
-volatile uint64_t adreno830_gap_event_wakes, adreno830_gap_slice_wakes, adreno830_gap_wait_max_us, adreno830_gap_irq_missed;
+volatile uint64_t adreno830_gap_event_wakes, adreno830_gap_slice_wakes, adreno830_gap_wait_max_us, adreno830_gap_irq_missed,
+    native_adreno_fence_notice_us;
 extern "C" { NativeAdrenoFrameLedger native_adreno_frame_ledger; }
 
 using IOService = struct PianoA830;

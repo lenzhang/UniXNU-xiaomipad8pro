@@ -137,7 +137,16 @@ static long position(const char *name,size_t from=0)
 static uint64_t clockUs;
 static std::map<uint64_t,std::vector<uint8_t>> windows;
 static uint64_t hostNow() {clockUs+=100;return clockUs;}
-static void hostDelay(uint32_t us) {clockUs+=us;}
+extern "C" void adreno830_shutdown_watchdogs(void);
+extern "C" bool piano_log_verbose(void) {return false;}
+extern "C" void piano_gpu_archive_status(const char *) {}
+static bool stopQualOnSleep;
+static void (*lastThreadFn)(void *);
+static void hostDelay(uint32_t us)
+{
+    clockUs+=us;
+    if(stopQualOnSleep && us>=100000)adreno830_shutdown_watchdogs();
+}
 static volatile void *hostMap(uint64_t phys,uint64_t bytes,uint32_t)
 {
     auto &memory=windows[phys];
@@ -185,7 +194,7 @@ static void hostWaitUntil(const void *,bool (*ready)(void *),void *argument,uint
 {
     if(!ready(argument) && deadline>clockUs)clockUs=deadline;
 }
-static IOReturn hostThread(void (*)(void *),void *) {return kIOReturnSuccess;}
+static IOReturn hostThread(void (*fn)(void *),void *) {lastThreadFn=fn;return kIOReturnSuccess;}
 /* Thread calls: each allocation is a record of its own and never runs by itself; the one entered last is kept for a test to run. */
 struct HostCall {void (*function)(void *);void *argument;};
 static std::deque<HostCall> hostCalls;
@@ -1325,7 +1334,7 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
     CHECK(ops.cxPowerOn && ops.cxPowerOff && ops.smmuRestore && ops.cxTimerSeed && ops.gmuStart && ops.gmuForceOff &&
           ops.rsccSleep && ops.oobSet && ops.oobClear && ops.hfiSend && ops.cpStart && ops.secureResume && ops.irqEnable &&
           ops.lastSubmitted && ops.retired);
-    powerOps=ops;powerConfig=config;powerStateSeen=this;
+    env_=env;powerOps=ops;powerConfig=config;powerStateSeen=this;
     return hit("A830PowerState::init");
 }
 void A830PowerState::start(uint8_t level,uint8_t bus)
@@ -1393,6 +1402,8 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
                         const A830DcvsOps &ops,A830PowerState *power,A830Recovery *recovery,const Sm8750TsensIo *)
 {
     CHECK(table.levels && table.count && table.ddrLevels==12 && ops.perfVote && ops.hostDdr && power && recovery);
+    floor_=1;
+    while(floor_<table.count && table.levels[floor_-1].khz<config.minMhz*1000u)++floor_;
     lastDcvs=config;lastDcvsOps=ops;
     return hit("A830Dcvs::init");
 }
@@ -1765,16 +1776,23 @@ static void testQualifiedHfi()
     speedBin=0xe8;
 #ifdef ADRENO830_MACOS
     const A830IdleConfig savedIdle=testIdle;
-    testIdle.mode=1;
+    testIdle.mode=1;testIdle.activeMin=true;
 #endif
     CHECK(adreno830_qualification_top(&board)==14);
     CHECK(run(&board)==kIOReturnSuccess && adreno830_running() && called("start-linux-votes")==1 && called("start-before-oob")==1);
-    CHECK(lastDcvs.qualificationR3b && lastDcvs.minMhz==222 && lastDcvs.maxMhz==1100 && lastDcvs.acd);
-    char state[512];
+    CHECK(lastDcvs.qualificationR3b && lastDcvs.minMhz==342 && lastDcvs.maxMhz==1100 && lastDcvs.acd);
+#ifdef ADRENO830_MACOS
+    CHECK(lastDcvs.activeIdleMin);
+#endif
+    char state[768];
     adreno830_gpu_state(state,sizeof state);
     CHECK(std::strstr(state,"hfi_dep=linux hfi_fallbacks=0"));
     CHECK(std::strstr(state,"thermal_hold=0 hold_reason=none faulted_zones=00 missing_zones=00 zone_episodes=0"));   // gpu-thermal-latch
     CHECK(std::strstr(state,"smmu_faults=0 recover_events=0 faults_terminated=0 recoveries=0 lost_events=0"));
+    CHECK(lastThreadFn!=nullptr);
+    stopQualOnSleep=true;clockUs+=2000000;lastThreadFn(nullptr);stopQualOnSleep=false;
+    adreno830_gpu_state(state,sizeof state);
+    CHECK(std::strstr(state,"floor=3 dcvs_floor=3 "));
 
     faults["A830Hfi::start"]={kIOReturnIOError,A830S5StepM1,A830ReasonHfiStatus,1};
     CHECK(run(&board)==kIOReturnSuccess && adreno830_running() && called("A830Gmu::coldBoot")==2 &&
@@ -1783,7 +1801,7 @@ static void testQualifiedHfi()
           position("force-off-strict")<position("A830Gmu::gxOffProven") &&
           position("A830Gmu::gxOffProven")<position("start-kgsl-votes") &&
           position("start-kgsl-votes")<position("A830Cp::startRing"));
-    CHECK(lastDcvs.qualificationR3b && lastDcvs.minMhz==222 && lastDcvs.maxMhz==1100 && lastDcvs.acd);
+    CHECK(lastDcvs.qualificationR3b && lastDcvs.minMhz==342 && lastDcvs.maxMhz==1100 && lastDcvs.acd);
     adreno830_gpu_state(state,sizeof state);
     CHECK(std::strstr(state,"hfi_dep=kgsl hfi_fallbacks=1"));
     uint16_t step=0;
@@ -1815,6 +1833,16 @@ static void testQualifiedHfi()
 
     board.knobs.hfi=2;
     CHECK(run(&board)==kIOReturnBadArgument && adreno830_status.step==A830S0StepVotes);
+
+    // Explicit dcvs_min_mhz=222 on fullopp daily remains accepted with activeIdleMin and reports floor=3 (soft) vs dcvs_floor=2.
+    board.knobs.hfi=1;board.knobs.dcvs_min_mhz=222;
+    CHECK(run(&board)==kIOReturnSuccess && lastDcvs.minMhz==222);
+#ifdef ADRENO830_MACOS
+    CHECK(lastDcvs.activeIdleMin);
+#endif
+    stopQualOnSleep=true;clockUs+=2000000;lastThreadFn(nullptr);stopQualOnSleep=false;
+    adreno830_gpu_state(state,sizeof state);
+    CHECK(std::strstr(state,"floor=3 dcvs_floor=2 "));
 
     board.qualification_fullopp=0;
     board.knobs.speedbin=0;board.knobs.acd=0;board.knobs.maxlevel=7;

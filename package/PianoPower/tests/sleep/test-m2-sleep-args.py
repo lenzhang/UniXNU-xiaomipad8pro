@@ -44,6 +44,7 @@ class Profile(unittest.TestCase):
         self.assertIn('piano-sleep-wake=23', after[0].split())
         wanted = dict(arg.partition('=')[::2] for arg in before[0].split())
         wanted['piano-sleep-wake'] = '23'
+        wanted['piano-gpu-dcvs-min'] = '342'
         for name in DROPPED:   # W-031: the daily line leaves the sensor rates to the drivers; k27 0205-0207
             wanted.pop(name, None)
         self.assertEqual(wanted, dict(arg.partition('=')[::2] for arg in after[0].split()))
@@ -52,6 +53,8 @@ class Profile(unittest.TestCase):
             old, new = [t for t in a.split() if t.partition('=')[0] not in DROPPED], b.split()
             old.remove('piano-sleep-wake=19')
             new.remove('piano-sleep-wake=23')
+            old.remove('piano-gpu-dcvs-min=222')
+            new.remove('piano-gpu-dcvs-min=342')
             self.assertEqual(old, new)
         old = dict(before[3]['builder'])
         old['--arg'] = [a for a in old['--arg'] if a.partition('=')[0] not in DROPPED]
@@ -59,6 +62,7 @@ class Profile(unittest.TestCase):
         new = dict(after[3]['builder'])
         new['--arg'] = list(new['--arg'])
         new['--arg'].remove('piano-sleep-wake=23')
+        new['--arg'].remove('piano-gpu-dcvs-min=342')
         new['--drop-arg'] = [name for name in new['--drop-arg'] if name not in DROPPED]
         self.assertEqual(old, new)
 

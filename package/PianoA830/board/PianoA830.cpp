@@ -2207,7 +2207,7 @@ void registerGpuSweepCeiling()
 // machdep.piano_gpu_state (read only): the voted level and MHz, the cap and MHz, why (demand = the governor votes below the cap, else
 // the binding limit: lpm, thermal, top, ladder, skin25, skin45, skinband, xo, skin-unknown, hard, startup, permit, knob, boostcap), the
 // governor's level, the table, its band, the guard's step, the external slot, skin / GPU raw / filtered / XO in deci-C,
-// and the HFI dependency-vote form and fallback count from GPU bring-up.
+// the soft-ladder stop level (`floor`) and DCVS active demand floor (`dcvs_floor`), and the HFI dependency-vote form and fallback count.
 namespace {
 int sysctlGpuSkinTable(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {

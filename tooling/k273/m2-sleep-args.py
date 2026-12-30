@@ -137,6 +137,7 @@ STAGE2 = ('piano-sleep-state=3', 'piano-sleep-wake=23', 'piano-llcc-island-live=
           'piano-wcn-sleep-release=1', 'piano-dark-idle=15', 'piano-sleep-sched=1')
 
 CPU_OVERRIDES = ('piano-cpufreq-walt=1', 'piano-cpufreq-sweep=1')
+GPU_OVERRIDES = ('piano-gpu-dcvs-min=342',)
 
 # The NPU daily set (D1 2026-12-16, docs/drivers/cdsp.md): the CDSP + FastRPC kexts now default on (S47+), and
 # the line carries D1's arguments explicitly - the two enable knobs and the staged libdir
@@ -274,7 +275,7 @@ def build():
         raise SystemExit(f'the pinned base line carries a duplicate name: {sorted(n for n in names if names.count(n) > 1)}')
     base_merged = ' '.join(base)
     drop = pruned_names()
-    edits = [*STAGE2, *CPU_OVERRIDES, *NPU_ARGS]
+    edits = [*STAGE2, *CPU_OVERRIDES, *GPU_OVERRIDES, *NPU_ARGS]
     edit_names = {name_of(x) for x in edits}
     if len(edit_names) != len(edits):
         raise SystemExit('the M2 profile edits carry a duplicate name')

@@ -166,14 +166,17 @@ The demand loop is [A830Governor.h](../../package/PianoA830/adreno830/A830Govern
 up: the highest ask of the last six windows, each the larger of
 - **work**: the window's busy cycles at 75 % of the clock; twice the clock when the window was 90 % busy or more;
 - **frames**: the clock at which each frame of the display was done for its refresh, with 10 %. Slow frames (eight in a row 1.5 periods or
-  more apart, the GPU less than half busy: a video) get a whole refresh and count as work at 45 %. After eight late frames that a higher
-  clock did not bring in time, frames get a refresh more for a second.
+  more apart, the GPU less than half busy: a video) get a whole refresh and count as work at 45 %. After eight consecutive late frames
+  where a lower clock predicted `top_khz` would make the refresh and raising the clock still could not make `due` (`soonest > due`, e.g.
+  at `top_khz` or on non-clock-scaling stalls), frames get a refresh more for a second.
 
-After 64 ms without work the clock goes to the floor and the timer stops; the next work starts at its last ask and at least
-700 MHz (734 MHz on piano's table), and has that for its first eight windows (128 ms). A window without a
+After 64 ms without work the clock drops to 160 MHz (`activeIdleMin`) and the timer stops; the next work restores the active demand floor
+before dispatch and starts at its last ask and at least 700 MHz (734 MHz on piano's table), holding that for its first eight windows
+(128 ms). A window without a
 submission ends it, so a caret or a clock's hand pays for one window as before; within the 128 ms the next submission wakes the thread
 and has it back. Every ceiling bounds it. Until 2026-12-30 it was one window; a window's opening whose first frame or two were light then
-went on at 222 MHz and missed refreshes (`testWindowOpens`; not yet measured on the tablet). The floor under work is 222 MHz (`piano-gpu-dcvs-min`), 160 MHz while an idle desktop
+went on at 222 MHz and missed refreshes (`testWindowOpens`). The active demand floor under work is 342 MHz (`piano-gpu-dcvs-min`, GMU level 3,
+keeping >1 ms margin across every 120 Hz latch phase), dropping to 160 MHz (GMU level 1) while an idle desktop
 has nothing to show. A vote the GMU refuses is asked again by a later window, one it does not answer goes to the recovery. Every ceiling
 of the next sections bounds every ask.
 

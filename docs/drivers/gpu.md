@@ -459,10 +459,11 @@ regulators), so the DDR ran at its top frequency and CX/MX at their top voltage 
   160 MHz, inside a 120 Hz frame); a sustained load still climbs through the governor's up rules (≥ 90 % busy: two levels; demand
   above the level: demand x 1.1) within a window or two. While the governor idles at the floor its window is 250 ms, not 16 ms; the
   first submission wakes the thread and the windows are 16 ms again. Mode 1 waits five seconds before full slumber by default.
-  When the first accepted finger lands on the lit panel or cover trackpad, the input driver signals the DCVS thread before HID
+  When the first accepted finger lands on the lit panel (Direct Touch or Virtual Trackpad mode) or cover trackpad, or the cover
+  sends relative mouse motion/wheel/button reports, the input driver signals the DCVS thread before HID
   delivery. The thread wakes a slumbering GPU and requests a 607 MHz floor for 120 ms under the existing ceilings. What the user
   does after that renews the floor, at most once per 64 ms (`package/include/PianoContactBoost.h`): a finger that has moved 0.3 mm
-  since it last counted, a lift, another finger, a trackpad button. So a drag after a pause and a long scroll keep it, whatever
+  since it last counted, a lift, another finger, a trackpad button, or relative mouse motion/wheel/click. So a drag after a pause and a long scroll keep it, whatever
   share of a frame the GPU works, and a finger that rests asks for nothing. Scripted touches (`machdep.piano_touch_inject`) count
   as real ones; a cancel does not. The `piano-gpu-boost` boot argument and `machdep.piano_gpu_boost` control this hint. The
   display-off check uses the panel state even when dark idle bit 1 is clear; a panel that has published no state counts as lit.
@@ -897,7 +898,7 @@ time for the four guarded up-steps and at least 600 seconds of acknowledged leve
 - **Android-curve preset** (`package/include/PianoGpuAndroidPreset.h`): with `piano-gpu` >= 2 and none of the 14 GPU qualification
   arguments on the command line (`piano-gpu-r3b`, `-daily`, `-fullopp`, `-profile`, `-speedbin`, `-dcvs`, `-maxlevel`,
   `-dcvs-max`, `-dcvs-min`, `-acd`, `-hfi`, `-rails`, `-ddr`, `-ddr-floor`) they read as the installed line gives them (R3b daily
-  guard, bin-2 curve 222..1100 MHz, ACD). One given argument turns the whole preset off (a test image is never a
+  guard, bin-2 curve 342..1100 MHz under active demand and 160 MHz at active idle after 64 ms quiet, ACD). One given argument turns the whole preset off (a test image is never a
   mix); `piano-gpu-android-curve=0` turns it off. PianoPolicy reads the same preset for the GPU maximum Power Saver's 342 MHz acts on.
 - **Skin table** (`piano-gpu-skin-table`, default 1; root `machdep.piano_gpu_skin_table`, fullopp only): 1 = docked, one GMU level
   per 2 C band of the virtual skin: 1050 MHz from 35 C (clear < 33), 967 from 45 (< 43), 900 from 47 (< 45), 832 from 49 (< 47), 734
@@ -922,7 +923,9 @@ time for the four guarded up-steps and at least 600 seconds of acknowledged leve
 - **Binding limit** (`adreno830/A830Bind.h`): the LV line ends with `bind=` (lpm, thermal, sweep, top, ladder, skin25, skin45, skinband,
   xo, skin-unknown, hard, startup, permit, knob, boostcap), `why=` (`demand` when the governor votes below the cap) and `tab=`; its
   `cap=` is `A830Dcvs::ceiling()` (it could not exceed 7 before). `machdep.piano_gpu_state` (read only, once a second): `at_us lvl mhz
-  cap cap_mhz why bind want table band step ext skin_dC skin_ok raw_dC filt_dC xo_dC latched high`.
+  cap cap_mhz why bind want table band step ext skin_dC skin_ok raw_dC filt_dC xo_dC latched high profile mode prior_band hard_exits
+  downs ups floor dcvs_floor` (`floor` is the soft-ladder stop level `machdep.piano_gpu_soft_floor_level`, `dcvs_floor` is the DCVS
+  active demand floor level).
 #### CP-side timing of a framed submission (machdep.piano_gpu_cp_timing, 2026-12-13)
 
 - **Why.** `machdep.piano_gpu_busy` is GMU powered time: about 25 ms per render-server submission is one span, and the queue
