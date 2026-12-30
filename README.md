@@ -107,7 +107,7 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
 | :---: | --- | --- |
 | ✅ | [内置屏幕](docs/drivers/display.md) 与 UBWC5 | 3200×2136 最高 120 Hz（Chrome TestUFO 满 120 fps），支持手动亮度、自动旋转与 UBWC5 无损压缩帧直出（零解码错误）。 |
 | ✅ | 色彩、缩放与即时唤醒 | 原彩显示（True Tone）、夜览（Night Shift）与五档精确八分之一 HiDPI 缩放（5/8–9/8）实测生效；触屏、磁吸键盘、触控板与电源键可即时唤醒低刷/息屏状态，锁屏与桌面默认保持静态高清壁纸。 |
-| ✅ | Adreno 830 与 [DirectMetal v1.3.0](docs/directmetal-directinfer.md) | 原生四环 PM4 直提、独立进程并行着色器编译、`256×8` 表面栅栏表与 `2 MiB / 64 KiB` SMMU 连续映射（SMMU 故障为零）；支持 Metal 3 / Metal 4 核心路径（Argument Buffers Tier 2、含 VS/FS/CS 32 位纹理原子的 Read-Write Textures Tier 2、ICB、Mesh/Object 着色器、64 KiB 稀疏纹理与 Placement Sparse、`CompactResidentTable` + `EARLY_Z`/LRZ）及计算阶段光线追踪，全面兼容照片、预览、Photo Booth、WPS 与剪映。 |
+| ✅ | Adreno 830 与 [DirectMetal v1.3.0](docs/directmetal-directinfer.md) | 原生四环 PM4 直提、独立进程并行着色器编译、`256×8` 表面栅栏表与 SMMU 映射（SMMU 故障为零）；支持 Metal 3 / Metal 4 核心路径（Argument Buffers Tier 2、含 VS/FS/CS 32 位纹理原子的 Read-Write Textures Tier 2、ICB、Mesh/Object 着色器、64 KiB 稀疏纹理与 Placement Sparse、`CompactResidentTable` + `EARLY_Z`/LRZ）及计算阶段光线追踪，全面兼容照片、预览、Photo Booth、WPS 与剪映。 |
 | ✅ | [触控](docs/drivers/touch.md)、虚拟触控板与 [iPad 风格软键盘](docs/on-screen-keyboard.md) | 京东方（BOE）与华星（CSOT）面板自动匹配 Y 轴校准，120 Hz 触控（8.33 ms 采样）、四指双击秒切全屏原生虚拟触控板、选字水滴拉杆/复制粘贴条、全屏三指下滑退出、可选液态玻璃大按钮 PIN/九宫格手势锁屏；毛玻璃软键盘 `TouchBoard` 支持双指捏合迷你悬浮、横屏双拇指分体、字母下滑快输数字/符号与边缘唤醒胶囊。 |
 | ✅ | [Pogo 键盘与触控板](docs/drivers/keyboard.md) | 磁吸打字、亮度快捷键、触控板 6 ms 平滑帧率、息屏唤醒与外接显示器合盖休眠内屏触控防误触均已验证。 |
 | 🟡 | [小米 Focus Pen](docs/drivers/stylus.md) | 已实现悬停、压感、倾斜、双侧键及 BOE/CSOT 坐标同步翻转，待手写笔真机复测。 |

@@ -5,6 +5,15 @@
 Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are `MAJOR.MINOR.PATCH`. Each entry says where it was checked: **verified on the tablet** (unit and date), **host / out-of-process only**, or
 **pending tablet verification**. Full notes in `docs/release-notes/`.
 
+## [v1.3.1] — 2026-12-30
+
+Fix release, recommended for every `v1.3.0` user (details: [docs/release-notes/v1.3.1.en.md](docs/release-notes/v1.3.1.en.md)):
+
+- **Very slow after hours of use, no input long after a wake (`W-412`)**: large GPU buffers of the desktop no longer make the kernel scan all memory for `2 MiB` contiguous runs (about 0.24 s each, 5.8 s in one allocation); only small buffers aligned to `64 KiB` take contiguous memory.
+- **The still default wallpaper is also the Lock Screen and idle picture (`W-411`)**; a moving wallpaper the user chose stays and always decodes in hardware.
+- **Lowest active GPU clock `222 → 342 MHz` (`W-409`, #27)**, idle still `160 MHz`; the USB network link is re-announced when the computer stops reading (mitigation).
+- **`piano-sleepd` no longer crashes when the display goes on or off; the installer explains an unmerged HyperOS update correctly (`W-410`, #26).**
+
 ## [v1.3.0] — 2026-12-30
 
 Major handheld touch UX, instant wake responsiveness, 120 Hz window transition smoothness, and power efficiency release (details: [docs/release-notes/v1.3.0.en.md](docs/release-notes/v1.3.0.en.md)):
