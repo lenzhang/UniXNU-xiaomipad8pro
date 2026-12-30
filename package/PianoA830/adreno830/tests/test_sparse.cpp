@@ -247,6 +247,7 @@ void binding(bool chunked)
     uint64_t sparse=0,a=0,b=0,ib=0;
     CHECK(!p.alloc(2000,NativeAdrenoBoAllocSparse,&sparse) && !p.map(sparse,1000));
     fixture.contiguous_limit=chunked?0:Page;
+    native_adreno_contig_backoff[0]=0;   /* W-412: the run before without chunks holds the asking back for 5 s */
     CHECK(!p.alloc(1200,0,&a) && !p.alloc(8,0,&b) && !p.alloc(1,0,&ib) && !p.map(ib,0) && !p.map(b,10));
     fixture.contiguous_limit=0;
     CHECK(p.client.memoryOf(a)->chunked()==chunked);
