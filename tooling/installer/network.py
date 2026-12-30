@@ -6,6 +6,7 @@
 """The network of the installation environment as the touch interface sees it: the Wi-Fi screen over piano-net, the HTTP proxy typed on
 it, which carries every request of the session, and the check for a newer release. network.Network is a base of the server
 (setup_server.Server), which has the screens (send, history, current, welcome, confirm), the log (report) and the mode."""
+import http.client
 import json
 import os
 import re
@@ -67,20 +68,44 @@ def _open_candidate(url, idx, timeout, headers=None, follow_redirects=True):
     return opener.open(req, timeout=timeout) if opener else urllib.request.urlopen(req, timeout=timeout)
 
 
-def _fetch_text_with_mirrors(url):
+def _fetch_text_with_mirrors(url, limit=256 << 10, headers=None):
     has_proxy = transfer._has_proxy()
     candidates = transfer.mirror_urls(url, allow_mirrors=True)
     last_err = None
     for idx, candidate in enumerate(candidates):
         timeout = (RELEASE_TIMEOUT if has_proxy else DIRECT_API_TIMEOUT) if idx == 0 else MIRROR_PROBE_TIMEOUT
         try:
-            with _open_candidate(candidate, idx, timeout) as resp:
-                return resp.read(256 << 10).decode('utf-8', 'replace')
+            with _open_candidate(candidate, idx, timeout, headers) as resp:
+                return resp.read(limit).decode('utf-8', 'replace')
         except OSError as err:
             last_err = err
     if last_err is not None:
         raise last_err
     return None
+
+
+def release_sums(url):
+    """{file: SHA-256} of the release that the file at URL belongs to, as its page lists them now; {} where that cannot be read."""
+    if not re.match(r'https?://', str(url)):
+        return {}
+    try:
+        return transfer.parse_sha256sums(_fetch_text_with_mirrors(str(url).rsplit('/', 1)[0] + '/PREBUILT-SHA256SUMS') or '')
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        print(f'The list of the release\'s files could not be read: {type(error).__name__}', flush=True)
+        return {}
+
+
+def released_initramfs(url):
+    """SHA-256 of the initramfs in the installer.img at URL, from the command line in its first page; None where that cannot be read."""
+    if not re.match(r'https?://', str(url)):
+        return None
+    try:
+        page = _fetch_text_with_mirrors(url, 4096, {'Range': 'bytes=0-4095'}) or ''
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        print(f'The release\'s installer.img could not be read: {type(error).__name__}', flush=True)
+        return None
+    found = re.search(r'piano[.]initrd_sha256=([0-9a-f]{64})', page) if page.startswith('ANDROID!') else None
+    return found and found[1]
 
 
 def _probe_redirect_tag():

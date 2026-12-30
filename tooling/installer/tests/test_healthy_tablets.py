@@ -231,6 +231,31 @@ class Healthy(Case):
             self.app(t, 'restore-android').run()
         self.assertEqual((stopped.exception.check, t.log, t.boot(), t.parts), ('backup-record', [], *before))
 
+    def test_a_release_page_with_other_archives_stops_before_any_write_and_no_answer_does_not(self):
+        assembly = tablet_files.assembly
+        names = [assembly.tool('tooling/build/support/prebuilt.py')['ARCHIVE_NAMES'][role] for role in assembly.ROLES]
+        own = self.folder / 'prebuilt.sha256'
+        own.write_text(''.join(f'{"1" * 64}  {name}\n' for name in names))
+        same = dict.fromkeys(names, '1' * 64)
+        for listed, cached, published, stops in (
+                (same, False, 'a1' * 32, None), ({}, False, None, None), ({**same, names[1]: '2' * 64}, False, None, names[1]),
+                ({**same, names[1]: '2' * 64}, True, None, None), (same, False, 'b2' * 32, 'installer.img')):
+            with self.subTest(listed=listed, cached=cached, published=published), \
+                    mock.patch.object(assembly.network, 'released_initramfs', lambda url: published), mock.patch.object(assembly, 'SUMS', own), \
+                    mock.patch.object(assembly.network, 'release_sums', lambda url: listed), \
+                    mock.patch.object(assembly.transfer, 'find_cached_file', lambda name, **kw: cached):
+                t = self.tablet()
+                app = self.app(t, 'install', 'android-macos')
+                app.assembly_module['check_release'] = assembly.check_release
+                t.changes, t.log = 0, []
+                if stops:
+                    with self.assertRaisesRegex(tablet.Refusal, 'another build') as stopped:
+                        app.run()
+                    self.assertEqual((stopped.exception.check, stopped.exception.seen, t.log), ('release-other-build', dict(files=stops), []))
+                else:
+                    app.run()
+                    self.assertTrue(t.boot().startswith(b'hook'))
+
 
 if __name__ == '__main__':
     unittest.main()

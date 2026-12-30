@@ -826,11 +826,11 @@ def download(url, destination, progress, check):
             part.unlink(missing_ok=True)
             progress.add(-told)
             told = 0
-            if getattr(error, 'fatal_download', False):
-                raise
             if had_initial_part:
                 had_initial_part = False
                 continue   # retry the same candidate once from byte 0
+            if getattr(error, 'fatal_download', False):
+                raise
             last_error = error
             index += 1
             continue

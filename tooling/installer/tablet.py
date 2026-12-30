@@ -1607,6 +1607,7 @@ class TabletInstaller(Environment):
         esp = self.read_esp()
         self.state = self.start(esp)
         resumed = self.resumed = self.state is not None
+        self.check_release(keep, (keep or resumed) and esp.get('environment'))
         if keep and not resumed:
             need(self.installed_layout() is not None and esp.get('identity'),
                  '没有找到可重装的 macOS（未写入任何数据）：请选择“安装” / macOS is not installed here; choose install (nothing was written)',
@@ -1851,6 +1852,7 @@ class TabletInstaller(Environment):
         if not has_pack:
             self.sensor_pack()
         self.assembly()['check_firmware'](self.channel)
+        self.check_release(True, self.read_esp().get('environment'))
         had_nvram = self.table.has(NVRAM_NAME)
         new, merge_info = self._prepare_shared_transition()
         parsed_old = parse_version(old_ver_str)

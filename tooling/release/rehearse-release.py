@@ -2754,6 +2754,7 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
             img_starts = [
                 q for q in reqs
                 if q['path'].endswith('/installer.img') and (not q.get('range') or q['range'].startswith('bytes=0-'))
+                and q.get('range') != 'bytes=0-4095'   # the look at its first page before the first write
             ]
             if len(img_starts) != 1:
                 problems.append(f'expected exactly 1 initial installer.img fetch and 0 re-downloads, saw {len(img_starts)}')

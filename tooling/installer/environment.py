@@ -108,6 +108,11 @@ class Environment:
         own = json.loads(self.path('/etc/piano-installer.json').read_text())
         return own, env_directory(own['version'], self.path('/proc/cmdline').read_text())
 
+    def check_release(self, include_internal, held):
+        """Before the first write: the release has what this environment will fetch. HELD: its own files are on the ESP already."""
+        running = re.search(r'(?:^|\s)piano[.]initrd_sha256=([0-9a-f]{64})(?!\S)', self.path('/proc/cmdline').read_text())
+        self.assembly()['check_release'](self.own_env()[0].get('url', ''), include_internal, None if held or not running else running[1])
+
     def fetch_env(self, table):
         """This release's installer environment on the ESP, started by the boot menu. It is fetched before the assembly, so that
         nothing after 13 GiB of downloads needs the network, and not when the ESP holds it."""
@@ -139,9 +144,14 @@ class Environment:
             try:
                 self.channel.run(f'piano-self-image {shlex.quote(str(staged))} --from {shlex.quote(str(part))}' + (' --any' if sha256 else ''))
             except (ValueError, RuntimeError) as err:
-                if sha256 or 'differs from the running environment' in str(err):
+                other = not sha256 and 'differs from the running environment' in str(err)
+                if other:
+                    err = RuntimeError('下载到的 installer.img 与正在运行的安装环境不一致：请从发布页重新下载安装包，用里面的 install.cmd / install.sh 启动，'
+                                       f'安装会接着进行 / {str(err).strip()}: download the release again and start its install.cmd or install.sh; '
+                                       'the installation goes on from there')
+                if sha256 or other:
                     err.fatal_download = True
-                raise
+                raise err
         check.verified = True
         check.sha256 = sha256
         size = int(self.fb.variable('partition-size:boot_a'), 16)   # installer.img is sealed to it

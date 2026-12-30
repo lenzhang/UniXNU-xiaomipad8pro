@@ -449,7 +449,8 @@ class Release:
             Path(destination).write_bytes(b'installer.img')
             check(destination)
         return dict(vars(assembly), assemble=self.assemble, assemble_beside=self.assemble_beside, update=self.update, download=download,
-                    preflight=lambda: None, check_firmware=lambda shell: None, store_window=lambda first, pages, part: StoreWindow(
+                    preflight=lambda: None, check_firmware=lambda shell: None,
+                    check_release=lambda url, include_internal, running=None: None, store_window=lambda first, pages, part: StoreWindow(
                         part.name, (first - part.first) * 4096, pages, first))
 
 

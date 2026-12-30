@@ -29,6 +29,7 @@ from unittest import mock
 INSTALLER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALLER))
 import environment  # noqa: E402
+import network  # noqa: E402
 import transfer  # noqa: E402
 
 BOOT_BYTES = 96 << 20 >> 6   # a small boot_a
@@ -265,6 +266,26 @@ class OnTheEsp(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'piano.dtb differs from the running environment'):
             self.open(fresh).fetch_env(None)
         self.assertNotIn(OLD.directory + '/Image', self.held(fresh))
+
+    def test_the_published_build_is_known_from_its_first_page(self):
+        """Feedback f1a92d08: installer 1.3.0 of another build than the published one, which stopped after the disk was divided."""
+        base = 'http://127.0.0.1:%d' % self.server.server_port
+        self.assertEqual(network.released_initramfs(base + '/old/installer.img'), sha(OLD.files['initramfs.img']))
+        self.server.files['/page/installer.img'] = b'<html>piano.initrd_sha256=' + b'a' * 64
+        for url in (base + '/page/installer.img', base + '/none/installer.img', '/a/file', ''):
+            self.assertIsNone(network.released_initramfs(url))
+        # Told apart, the download itself still takes the running build only.
+        self.server.files['/old/installer.img'] = Release(OLD.version, b'published').image
+        with self.assertRaisesRegex(RuntimeError, 'initramfs.img differs.*download the release again'):
+            self.open(self.tablet(directory=None)).fetch_env(None)
+
+    def test_an_image_taken_up_from_another_ones_part_is_fetched_whole(self):
+        folder = self.tablet(directory=None)
+        (folder / 'esp' / environment.DIR / 'installer.img.part').write_bytes(NEW.image[:BOOT_BYTES - 5000])
+        tablet = self.open(folder)
+        tablet.fetch_env(None)
+        self.assertEqual(tablet.environment, (OLD.directory, OLD.line))
+        self.assertEqual([first for name, first in self.server.asked if name == '/old/installer.img'][:2], [BOOT_BYTES - 5000, 0])
 
     def test_without_room_the_one_there_stays(self):
         for enough in (0, 1):   # for nothing, and for the download but not for what is in it

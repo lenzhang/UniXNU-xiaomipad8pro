@@ -25,10 +25,12 @@ import tarfile
 import threading
 
 from board import REPO
+from layout import need
 import adopted
 import device_tree
 import macos_release
 import menu_config
+import network
 import release_files
 import stock_firmware
 import transfer
@@ -303,6 +305,23 @@ def check_firmware(shell):
              if Path(row['file']).name not in stock_firmware.OPTIONAL]
     with stock_firmware.stock(shell) as reader:
         stock_firmware.collect(reader, stock_firmware.installed_set(reader), names)
+
+
+def check_release(url, include_internal, running=None, sums=None):
+    """Whether the release of URL, this environment's installer.img, still has the archives this environment takes, and the environment
+    whose initramfs is RUNNING (None: the EFI volume holds it). Another build of the same version, or files that were replaced later, would
+    stop it at the download, with the disk already divided. Without an answer it goes on."""
+    listed, want = network.release_sums(url), parse_sha256sums(Path(sums or SUMS).read_text())
+    archives = tool(PREBUILT.relative_to(REPO))['ARCHIVE_NAMES']
+    other = [name for name in (archives[role] for role in ROLES) if name in listed and name in want and listed[name] != want[name] and
+             not transfer.find_cached_file(name, sha256=want[name], include_internal=include_internal)]
+    published = running and network.released_initramfs(url)
+    if published and published != running:
+        other.append('installer.img')
+    need(not other, '这份安装程序和发布页上现在的文件不是同一次构建，下载后无法使用（本次未写入任何数据）：请从发布页重新下载安装包，用里面的 install.cmd / install.sh '
+         '启动，再选择同样的安装方式 / This installer is another build than the one its release page has now, and could not use the files there '
+         '(nothing was written this time): download the release again, start its install.cmd or install.sh, and choose the same '
+         'installation', 'release-other-build', files='+'.join(other))
 
 
 def link_collection(link, output, inputs, board, env, status):
