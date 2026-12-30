@@ -47,6 +47,9 @@ python3 tooling/release/mac-prebuilt.py status --in-repo   # any computer: 0 fre
 python3 tooling/release/mac-prebuilt.py cut --in-repo      # Mac: make all of it again after a source changed
 ```
 
+The shaders' input is `feeds.toml`: a commit that pins another DirectMetal release needs `cut --in-repo` too, or
+`tooling/release/test-mac-prebuilt.py` is red from then on.
+
 `build-linux` checks the folder first and refuses a damaged one. The kernel, kexts and collection use neither the shaders nor the
 extension; those are for the GPU userland and the camera package, which a Mac still finishes. `build-linux` would take `iig` outputs from
 `prebuilt/mac/iig` in place of `iig.tar`, if they covered every `.iig` file of the kernel. They do not: the kernel's 19 `.iig` files are
