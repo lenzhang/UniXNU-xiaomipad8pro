@@ -11,6 +11,7 @@ Fix release, recommended for every `v1.3.0` user (details: [docs/release-notes/v
 
 - **Very slow after hours of use, no input long after a wake (`W-412`)**: large GPU buffers of the desktop no longer make the kernel scan all memory for `2 MiB` contiguous runs (about 0.24 s each, 5.8 s in one allocation); only small buffers aligned to `64 KiB` take contiguous memory.
 - **The still default wallpaper is also the Lock Screen and idle picture (`W-411`)**; a moving wallpaper the user chose stays and always decodes in hardware.
+- **Signing in to an Apple Account no longer refuses the Mac's right password (`W-416`)**: the key store driver now answers macOS's password check.
 - **Lowest active GPU clock `222 → 342 MHz` (`W-409`, #27)**, idle still `160 MHz`; the USB network link is re-announced when the computer stops reading (mitigation).
 - **`piano-sleepd` no longer crashes when the display goes on or off; the installer explains an unmerged HyperOS update correctly (`W-410`, #26).**
 
