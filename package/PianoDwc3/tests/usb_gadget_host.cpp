@@ -1745,6 +1745,104 @@ static void stuckNtbIn()
     CHECK(g.stats.netInTimeouts == 129);
     CHECK(h.notes - notes == 9);
   }
+  // (f) W-409 Mac host CDC-NCM bulk IN stall self-recovery:
+  //     - A single transient 2 s timeout (streak 1) restarts TX without bouncing CDC-NCM carrier, and completing an NTB IN resets the streak.
+  //     - A second consecutive 2 s timeout (streak 2, 4 s starvation) restarts TX and pulses NetworkConnection(0) -> ConnectionSpeedChange ->
+  //       NetworkConnection(1) on kNetNotifyPhys so AppleUSBCDCNCM re-arms its bulk IN poller, then resumes TX cleanly (both via direct bulk IN
+  //       polling and via SET_INTERFACE alt 0 -> 1); further unrecovered timeouts back off exponentially (streak 2, 4, 8, 16, 32, 64).
+  {
+    auto readLinkPulse = [&](FakeHal &h, G &g) {
+      CHECK(h.eps[kNetNotifyPhys].active);
+      const std::string disc = h.complete(kNetNotifyPhys);
+      step(g);
+      CHECK(disc.size() == 8 && uint8_t(disc[0]) == 0xa1 && uint8_t(disc[1]) == ncm::kNetworkConnection &&
+            ncm::rd16(reinterpret_cast<const uint8_t *>(disc.data()) + 2) == 0 &&
+            ncm::rd16(reinterpret_cast<const uint8_t *>(disc.data()) + 4) == 2 * kPorts &&
+            ncm::rd16(reinterpret_cast<const uint8_t *>(disc.data()) + 6) == 0);
+      CHECK(h.eps[kNetNotifyPhys].active);
+      const std::string spd = h.complete(kNetNotifyPhys);
+      step(g);
+      CHECK(spd.size() == 16 && uint8_t(spd[0]) == 0xa1 && uint8_t(spd[1]) == ncm::kSpeedChange &&
+            ncm::rd16(reinterpret_cast<const uint8_t *>(spd.data()) + 2) == 0 &&
+            ncm::rd16(reinterpret_cast<const uint8_t *>(spd.data()) + 4) == 2 * kPorts &&
+            ncm::rd16(reinterpret_cast<const uint8_t *>(spd.data()) + 6) == 8 &&
+            ncm::rd32(reinterpret_cast<const uint8_t *>(spd.data()) + 8) > 0 &&
+            ncm::rd32(reinterpret_cast<const uint8_t *>(spd.data()) + 8) == ncm::rd32(reinterpret_cast<const uint8_t *>(spd.data()) + 12));
+      CHECK(h.eps[kNetNotifyPhys].active);
+      const std::string conn = h.complete(kNetNotifyPhys);
+      step(g);
+      CHECK(conn.size() == 8 && uint8_t(conn[0]) == 0xa1 && uint8_t(conn[1]) == ncm::kNetworkConnection &&
+            ncm::rd16(reinterpret_cast<const uint8_t *>(conn.data()) + 2) == 1 &&
+            ncm::rd16(reinterpret_cast<const uint8_t *>(conn.data()) + 4) == 2 * kPorts &&
+            ncm::rd16(reinterpret_cast<const uint8_t *>(conn.data()) + 6) == 0);
+      CHECK(!h.eps[kNetNotifyPhys].active);
+    };
+
+    FakeHal h2;
+    G g2{};
+    fresh(h2, g2);
+    // 1. Transient 2 s hiccup (streak 1): no link pulse; completing the next NTB resets streak so another single hiccup stays quiet too.
+    h2.netTx.push_back(bytes(64, 80));
+    step(g2);
+    elapse(h2, g2, kStuck - 1);
+    h2.netTx.push_back(bytes(64, 81));
+    elapse(h2, g2, 1);
+    CHECK(g2.stats.netInTimeouts == 1 && g2.stats.netInLinkPulses == 0 && !h2.eps[kNetNotifyPhys].active && h2.eps[kNetInPhys].active);
+    readIn(h2, g2, {bytes(64, 81)}, 1);   // NTB IN completion resets streak to 0
+
+    // Another single 2 s hiccup after completion: still streak 1 -> still 0 link pulses!
+    h2.netTx.push_back(bytes(64, 82));
+    step(g2);
+    elapse(h2, g2, kStuck - 1);
+    h2.netTx.push_back(bytes(64, 83));
+    elapse(h2, g2, 1);
+    CHECK(g2.stats.netInTimeouts == 2 && g2.stats.netInLinkPulses == 0 && !h2.eps[kNetNotifyPhys].active && h2.eps[kNetInPhys].active);
+
+    // 2. Consecutive 2nd timeout without bulk IN completion (streak 2): restarts TX ring AND pulses CDC-NCM link!
+    elapse(h2, g2, kStuck - 1);
+    h2.netTx.push_back(bytes(64, 84));
+    elapse(h2, g2, 1);
+    CHECK(g2.stats.netInTimeouts == 3 && g2.stats.netInLinkPulses == 1 && h2.eps[kNetNotifyPhys].active && h2.eps[kNetInPhys].active);
+    const uint32_t notifsBefore = g2.netStats.notifications;
+    readLinkPulse(h2, g2);
+    CHECK(g2.netStats.notifications == notifsBefore + 2);   // disconnect was already counted when armed, then speed + connect
+    // Host bulk IN poller wakes on the pulse and reads the already-armed fresh NTB cleanly, resuming normal TX!
+    readIn(h2, g2, {bytes(64, 84)}, 4);
+    h2.netTx.push_back(bytes(64, 85));
+    step(g2);
+    readIn(h2, g2, {bytes(64, 85)}, 5);
+
+    // 3. Back-off bound when host drains kNetNotifyPhys while leaving bulk IN unpolled: pulses at streak 2, 4, 8, 16, 32, 64 only.
+    std::vector<unsigned> pulseStreaks;
+    uint32_t prevPulses = g2.stats.netInLinkPulses;
+    for (unsigned streak = 1; streak <= 64; ++streak) {
+      h2.netTx.push_back(bytes(64, 90));
+      step(g2);
+      elapse(h2, g2, kStuck);
+      if (g2.stats.netInLinkPulses != prevPulses) {
+        CHECK(g2.stats.netInLinkPulses == prevPulses + 1);
+        prevPulses = g2.stats.netInLinkPulses;
+        pulseStreaks.push_back(streak);
+        readLinkPulse(h2, g2);
+      } else {
+        CHECK(!h2.eps[kNetNotifyPhys].active);
+      }
+    }
+    const std::vector<unsigned> expectedStreaks = {2, 4, 8, 16, 32, 64};
+    CHECK(pulseStreaks == expectedStreaks);
+    // And if the Mac responds by cycling SET_INTERFACE alt 0 -> 1, streak resets and TX resumes cleanly from sequence 0.
+    controlNoData(h2, g2, setupBytes(0x01, 11, 0, 2 * kPorts + 1, 0));
+    controlNoData(h2, g2, setupBytes(0x01, 11, 1, 2 * kPorts + 1, 0));
+    for (unsigned i = 0; i < 2; ++i) {
+      CHECK(h2.eps[kNetNotifyPhys].active);
+      h2.complete(kNetNotifyPhys);
+      step(g2);
+    }
+    h2.netTx.push_back(bytes(64, 91));
+    step(g2);
+    readIn(h2, g2, {bytes(64, 91)}, 0);
+    CHECK(!g2.wedged() && g2.stats.cmdErrors == 0 && g2.stats.startErrors == 0);
+  }
 }
 
 // ------------------------------------------------------------------------ a UCSI-confirmed USB-C detach (UsbcPresence.h)

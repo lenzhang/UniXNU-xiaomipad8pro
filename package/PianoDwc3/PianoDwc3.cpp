@@ -2343,8 +2343,8 @@ void usbStatus()
           "off");
   cprintf("speed %u address %u configuration %u; events %u (device %u): resets %u connects %u disconnects %u erratic %u overflows %u\n",
           s.speed, s.address, s.configuration, s.events, s.deviceEvents, s.resets, s.connects, s.disconnects, s.erratic, s.overflows);
-  cprintf("suspended-link reconnects %u failed %u recovered %u; setups %u stalls %u EP0 timeouts %u resyncs %u NTB IN timeouts %u; command errors %u timeouts %u (last %08x) skipped %u start errors %u stale %u; "
-          "notes dropped %llu\n", s.suspReconnects, s.suspReconnectFailed, s.suspRecovered, s.setups, s.stalls, s.ep0Timeouts, s.ep0Resyncs, s.netInTimeouts, s.cmdErrors, s.cmdTimeouts, s.lastCmdFailure, s.cmdSkipped,
+  cprintf("suspended-link reconnects %u failed %u recovered %u; setups %u stalls %u EP0 timeouts %u resyncs %u NTB IN timeouts %u (link pulses %u); command errors %u timeouts %u (last %08x) skipped %u start errors %u stale %u; "
+          "notes dropped %llu\n", s.suspReconnects, s.suspReconnectFailed, s.suspRecovered, s.setups, s.stalls, s.ep0Timeouts, s.ep0Resyncs, s.netInTimeouts, s.netInLinkPulses, s.cmdErrors, s.cmdTimeouts, s.lastCmdFailure, s.cmdSkipped,
           s.startErrors, s.stale, gNotes.dropped);
   {
     uint32_t word = 0;

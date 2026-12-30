@@ -100,8 +100,9 @@ struct GadgetStats {
   // tick()'s reconnect of a suspended link that never configured (REA-pad2-dwc3-nohost): attempts, those whose soft disconnect/connect
   // did not go through (the USB thread then recovers the controller), and the attempts after which the host did configure the device.
   uint32_t suspReconnects, suspReconnectFailed, suspRecovered;
-  // The NTB IN watchdog (netPump): transfers to the host it ended because the host completed none for kNetInStuckUs on a live link.
-  uint32_t netInTimeouts;
+  // The NTB IN watchdog (netPump): transfers to the host it ended because the host completed none for kNetInStuckUs on a live link,
+  // and CDC-NCM carrier pulses queued after consecutive timeouts to wake a host bulk IN poller that stopped submitting IN tokens.
+  uint32_t netInTimeouts, netInLinkPulses;
 };
 
 template <class Hal>
@@ -218,6 +219,7 @@ public:
     for (NetRing &ring : netRing) ring = {};
     netAlt = netAltNew = 0;
     netNotifyPending = 0;
+    netInTimeoutStreak = 0;
     pendNetAlt = false;
     phase = kIdle;
     setupPending = false;
@@ -482,6 +484,7 @@ public:
   // gate), while RX, gated on its own, went on. Frames in the ended ring are lost. The watch starts over after a
   // suspended link: the host polls only on a live one.
   static constexpr uint64_t kNetInStuckUs = 2000000;
+  static constexpr uint32_t kNetLinkPulseMaxStreak = 32;   // streak 2, 4, 8, 16, 32, then at most once every 32 timeouts (64 s)
 
   // A system sleep (UsbSleep.h): RUN_STOP off (the host sees a detach), the endpoints and the address
   // forgotten, the counters kept. sleepConnect() after the wake: what the halt produced drained, the device side set up again,
@@ -651,11 +654,12 @@ private:
   TxFifoPlan fifoPlan;
   uint8_t netAlt, netAltNew;   // the data interface's alternate setting; the one SET_INTERFACE asked for (after its status stage)
   bool pendNetAlt;
-  uint8_t netNotifyPending;    // kNotifySpeed / kNotifyConnect still to send
+  uint8_t netNotifyPending;    // kNotifyDisconnect / kNotifySpeed / kNotifyConnect still to send
   uint16_t netSeq;             // wSequence of the next NTB to the host
   uint64_t netInArmedUs = 0;   // the NTB IN watchdog: when the transfer in flight was armed (or when its watch started over)
+  uint32_t netInTimeoutStreak = 0;   // consecutive NTB IN timeouts with no bulk IN completion since the last reset/alt/completion
   bool netPaused = false;      //   the link was suspended since the last netPump: the watch starts over
-  enum : uint8_t { kNotifySpeed = 1, kNotifyConnect = 2 };
+  enum : uint8_t { kNotifyDisconnect = 1, kNotifySpeed = 2, kNotifyConnect = 4 };
 
   void wakePhy()
   {
@@ -1456,6 +1460,7 @@ private:
     } else netStats.ntbInSize = ncm::kNtbMax;
     h->wr(DALEPENA, enable);
     netSeq = 0;
+    netInTimeoutStreak = 0;
     netAltNew = alt;
     netNotifyPending = 0;   // alternate 1 asks for them again once its status stage is done
     return ok;
@@ -1482,6 +1487,7 @@ private:
     netAlt = netAltNew = 0;
     netStats.alt = 0;
     netNotifyPending = 0;
+    netInTimeoutStreak = 0;
     netSeq = 0;
     netStats.ntbInSize = ncm::kNtbMax;
     netStats.filter = 0;
@@ -1493,7 +1499,9 @@ private:
     using namespace ncm;
     uint8_t *n = h->dma() + Layout::kNetNotify;
     uint32_t length = 8;
-    const uint8_t sending = netNotifyPending & kNotifySpeed ? kNotifySpeed : kNotifyConnect;
+    const uint8_t sending = netNotifyPending & kNotifyDisconnect ? kNotifyDisconnect
+                          : netNotifyPending & kNotifySpeed      ? kNotifySpeed
+                                                                 : kNotifyConnect;
     n[0] = 0xa1;
     wr16(n + 4, netComm());
     if (sending == kNotifySpeed) {   // ConnectionSpeedChange: downstream and upstream bit rates
@@ -1503,9 +1511,9 @@ private:
       wr32(n + 8, netBitrate());
       wr32(n + 12, netBitrate());
       length = 16;
-    } else {                                 // NetworkConnection: connected
+    } else {                         // NetworkConnection: disconnected (0) or connected (1)
       n[1] = kNetworkConnection;
-      wr16(n + 2, 1);
+      wr16(n + 2, sending == kNotifyDisconnect ? 0 : 1);
       wr16(n + 6, 0);
     }
     if (startXfer(kNetNotifyPhys, Layout::kNetNotify, length, dwc3::TRBCTL_NORMAL, false)) {
@@ -1593,6 +1601,7 @@ private:
     --ring.count;
     if (phys == kNetInPhys) {
       netInArmedUs = h->nowUs();   // progress on the oldest outstanding NTB
+      netInTimeoutStreak = 0;
     } else {
       const uint32_t residual = trbResidual(t[2]);
       const uint32_t got = residual <= posted.length ? posted.length - residual : 0;
@@ -1616,12 +1625,25 @@ private:
     if (netPaused) netInArmedUs = now;   // the host could not poll
     netPaused = false;
     if (in.count && now - netInArmedUs >= kNetInStuckUs) {
+      const uint64_t stuckUs = now - netInArmedUs;
       ++stats.netInTimeouts;
-      if (stats.netInTimeouts <= 8 || !(stats.netInTimeouts % 128))
-        h->note("net: the host has not completed NTB IN for %u s on a live link: restarted TX (%u so far)",
-                unsigned((now - netInArmedUs) / 1000000), stats.netInTimeouts);
+      ++netInTimeoutStreak;
       endNetRing(kNetInPhys);
       if (wedged_) return;
+      bool pulsed = false;
+      if (netInTimeoutStreak >= 2 &&
+          ((netInTimeoutStreak & (netInTimeoutStreak - 1)) == 0 || !(netInTimeoutStreak % kNetLinkPulseMaxStreak)) &&
+          !netNotifyPending && !ep[kNetNotifyPhys].busy && ep[kNetNotifyPhys].configured) {
+        netNotifyPending = kNotifyDisconnect | kNotifySpeed | kNotifyConnect;
+        ++stats.netInLinkPulses;
+        pulsed = true;
+        netNotify();
+        if (wedged_) return;
+      }
+      if (stats.netInTimeouts <= 8 || !(stats.netInTimeouts % 128))
+        h->note("net: the host has not completed NTB IN for %u s on a live link: restarted TX%s (%u so far, streak %u, pulses %u)",
+                unsigned(stuckUs / 1000000), pulsed ? " and pulsed CDC-NCM link" : "",
+                stats.netInTimeouts, netInTimeoutStreak, stats.netInLinkPulses);
     }
     while (in.count < Layout::kNetSlots && fillNetIn(in)) {}
   }
