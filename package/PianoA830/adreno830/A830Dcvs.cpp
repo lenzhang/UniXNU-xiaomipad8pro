@@ -600,7 +600,7 @@ void A830Dcvs::sampleTouch(uint64_t now)
     if(!touchPrimed_) {touchSeen_=touches;touchPrimed_=true;}
     else if(touches!=touchSeen_) {touchSeen_=touches;changed=true;}
     if(inputs!=inputSeen_) {inputSeen_=inputs;changed=true;}
-    if(!changed && !touchUntil_)return;
+    if(!changed && now>=touchUntil_)return;
     /* Recheck after dequeue: the panel may have gone dark before darkTurn runs later this tick. */
     if(!inputAllowed()) {touchUntil_=0;return;}
     if(!changed)return;

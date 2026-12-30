@@ -94,8 +94,8 @@ static void testContactWake()
         CHECK(gPower.phase()==A830PowerSlumber && !gDcvs.stats().touches);
         adreno830_dcvs_set_ceiling(cap);
         const uint64_t begin=gEnv.now;
-        const unsigned before=gEnv.wakes;
-        CHECK(adreno830_dcvs_boost(0,0)==0 && gEnv.wakes>before);
+        const unsigned before=gEnv.wakes,locks=gEnv.locks;
+        CHECK(adreno830_dcvs_boost(0,0)==0 && gEnv.wakes>before && gEnv.locks==locks);
         CHECK(gPower.phase()==A830PowerSlumber && gEnv.now==begin);   // no synchronous wake
         gDcvs.serviceTick(begin);
         const unsigned level=cap?3:7;
@@ -107,6 +107,20 @@ static void testContactWake()
         CHECK(gDcvs.level()==1);
         adreno830_dcvs_set_ceiling(0);
     }
+    // A touch while still awake has its own expiry, even during a longer launch hint.
+    CHECK(adreno830_dcvs_boost_capped(342,500,525)==0);
+    CHECK(adreno830_dcvs_boost(0,0)==0);
+    step(0,false,ms);
+    CHECK(gDcvs.level()==6);
+    step(0,false,120*ms);
+    CHECK(gDcvs.level()==3);
+    CHECK(adreno830_dcvs_boost(0,0)==0);
+    step(0,false,ms);
+    CHECK(gDcvs.level()==6);
+    lit=false;
+    step(0,false,ms);
+    CHECK(gDcvs.level()==3);   // dark cancels just the touch floor
+    lit=true;
 }
 
 static void testSlumberEventWait()

@@ -25,7 +25,7 @@
  * so a report wakes nobody and changes no clock by itself.
  *   idle: 64 ms without a submission and nothing in flight -> the floor, and no window until the next submission, which wakes the
  *       thread; the work starts again at twice what the last asked for, at 700 MHz or more;
- *   touch boost: a new touch (PaganiInput's pagani_input_touch_events) -> at least 525 MHz until 300 ms after the last;
+ *   touch boost: a new touch -> 525 MHz for 300 ms by default, 607 MHz for 120 ms on Piano, subject to all ceilings;
  *   requestBoost: a floor and a cap of the caller's for its hold;
  *   compute hold: a floor of a connection's for its lease (A830ComputeHold.h), which also keeps the GPU out of its idle states;
  *   ceiling: pagani-gpu-dcvs-max (734 MHz while ACD is off; with ACD on and no explicit maximum, the table top) and the
@@ -229,8 +229,9 @@ public:
      * (piano-gpu-frame). */
     void noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period);
     bool isIdle() const {return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE);}
-    /* A boost floor of khz (0: the touch boost's level) for holdMs (0: the touch hold), from any thread (piano-gpu-boost). Requests
-     * combine: the highest floor until the latest end; every ceiling (knob, thermal, guard, external slots, Low Power Mode) wins. */
+    /* A boost floor of khz (0: the touch boost's level) for holdMs (0: the touch hold), from any thread (piano-gpu-boost). Explicit
+     * floors combine until the latest end. Piano contact onset (all zero) has its own deadline. Every ceiling (knob, thermal,
+     * guard, external slots, Low Power Mode) wins. */
     void requestBoost(uint32_t khz,uint32_t holdMs,uint32_t capKhz=0);
     /* GPU compute hold (A830ComputeHold.h, adreno830_compute_hold): the owner's lease in this table's levels, kept by
      * A830PowerState; wanted() takes the floor from there, under every ceiling. A fixed level (no governor) stays fixed: the lease
