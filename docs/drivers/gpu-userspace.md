@@ -1080,13 +1080,17 @@ store for the desktop after the login. The choice files name the stock picture e
 
 The store is not enough on 27.3 (pad1, 2026-12-30): after a wake `WallpaperAerialsExtension` ran beside a store whose linked choice, desktop and
 idle in one, was the still picture. The extension's binary names `/System/Library/Wallpapers/.default/Golden Gate.mov` itself. So
-`piano-wallpaper-sync --session`, which stays for the session, makes the extension follow the choice: with no aerial chosen it sets the
-user's election to ignore (`pluginkit -e ignore -i com.apple.wallpaper.extension.aerials`), ends a running extension and writes 0 to
-`machdep.piano_video_aerials`; with an aerial chosen for a desktop or the screen saver it sets the election back to macOS's default and
-writes 1. It looks again whenever the store changes. System Settings may not list aerials while the extension is ignored;
-`/usr/local/libexec/piano-wallpaper-sync --aerials on` enables it whatever the store says, `--aerials off` makes it automatic again. The
-helper also sets the screen saver's `idleTime` to 0 when the user has none. Open (tablet): that the election keeps the lock screen from
-starting the extension, and what System Settings shows.
+`piano-wallpaper-sync --session` watches the store, including in-place writes and replacements of the file or directory.
+For a confirmed still picture, it sets the user's election to ignore, ends that user's running extension by exact PID and
+writes 0 to `machdep.piano_video_aerials`. For an Aerial on any desktop, display, Space or idle screen it writes 1 and runs
+`pluginkit -e use -i com.apple.wallpaper.extension.aerials`. Unknown choices also keep the provider available. System Settings
+temporarily gets the same access at launch and in the foreground so its picker can list Aerials. Leaving Settings or sleeping
+the display restores the store's decision. The helper reapplies it when a login session becomes active.
+
+The boot job consults the same parser before disabling hardware decode. Migration preserves explicit selections even on
+first login. `/usr/local/libexec/piano-wallpaper-sync --aerials on` keeps the extension enabled and `--aerials off` resumes
+automatic handling. The helper sets screen saver `idleTime` to 0 only if unset. Host tests simulate the workspace notifications.
+Picker visibility, decode and lock-screen behavior still need a device check.
 
 An absent choice is written. So is one that is ours: either the earlier ochre choice, recognised by `UniXNU Still` in the existing
 binary `Metadata.plist` / `Index.plist`, or the current generated choice, recognised byte for byte. Anything else is the user's choice

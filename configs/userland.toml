@@ -750,7 +750,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-still-wallpaper"
-about = "Apple's stock Golden Gate still picture (the system volume's DefaultAerial.jpg, converted once a boot; one-colour fallback) plus the Aqua session sync helper: writes absent wallpaper choices, migrates pre-v1.1.0 DefaultDesktop.heic/default/Aerial stores once across Desktop, Idle and SystemDefault, and preserves every subsequent user choice"
+about = "Apple's stock Golden Gate still picture (the system volume's DefaultAerial.jpg, converted once a boot; one-colour fallback) plus the Aqua session helper. Seeds missing choices, migrates earlier defaults and preserves explicit selections across displays, Spaces and screen savers"
 default_on = true
 
 [[unit.file]]
