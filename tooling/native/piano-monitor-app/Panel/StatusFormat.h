@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "ErhaiVersion.h"
+
 enum { kErhaiSparklineCap = 28 };
 
 typedef struct {
@@ -389,6 +391,15 @@ static inline NSString *ErhaiVersionLabel(NSString *version, NSString *commit) {
         return shortCommit.length ? ErhaiJoin(@[v, shortCommit]) : v;
     }
     return shortCommit.length ? [NSString stringWithFormat:L(@"version.devCommit"), shortCommit] : L(@"version.dev");
+}
+
+/* What the tablet runs: the kernel's release, saying so while the installed components are of another one. The commit is theirs, so
+ * it shows only when both agree. */
+static inline NSString *ErhaiSystemVersionLabel(NSString *kernel, NSString *components, NSString *commit) {
+    int skew = erhai_version_skew(kernel.UTF8String, components.UTF8String);
+    if (skew == 0) return ErhaiVersionLabel(components, commit);
+    return [NSString stringWithFormat:L(skew > 0 ? @"version.componentsPending" : @"version.kernelOlder"),
+            ErhaiVersionLabel(kernel, nil)];
 }
 #endif
 

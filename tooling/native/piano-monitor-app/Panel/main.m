@@ -117,7 +117,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     }
     if (_profile.platformGithub && _profile.platformVersion) {
         _platformUpdater = [[ErhaiUpdateController alloc] initWithRepository:_profile.platformGithub
-                                                              currentVersion:_profile.platformVersion
+                                                              currentVersion:_profile.kernelVersion ?: _profile.platformVersion
                                                                        title:_profile.platformName
                                                                         hint:L(@"changelog.platformHint")
                                                                   upgradeURL:_profile.upgradeURL];
@@ -871,7 +871,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         text([[NSString stringWithFormat:L(@"about.profile.device"), _metrics.machineName, name] stringByAppendingString:@"\n"]);
         if (_profile.platformVersion) {
             text([[NSString stringWithFormat:@"%@ %@", name,
-                   ErhaiVersionLabel(_profile.platformVersion, _profile.platformCommit)] stringByAppendingString:@"\n"]);
+                   ErhaiSystemVersionLabel(_profile.kernelVersion, _profile.platformVersion, _profile.platformCommit)] stringByAppendingString:@"\n"]);
         }
         if (_profile.platformAuthor) {
             text([[NSString stringWithFormat:L(@"about.author"), _profile.platformAuthor] stringByAppendingString:@"\n"]);

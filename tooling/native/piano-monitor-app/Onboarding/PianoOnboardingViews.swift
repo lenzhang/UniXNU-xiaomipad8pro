@@ -59,10 +59,23 @@ final class PianoOnboardingWindowController: NSObject, NSWindowDelegate {
     try? PianoOnboardingSharedState.save(state, to: PianoOnboardingSharedState.defaultFileURL())
   }
 
+  // No session dictionary, or one whose login is not done, is no desktop to show a window on.
+  private static func sessionState() -> (onConsole: Bool, locked: Bool) {
+    guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return (false, true) }
+    let onConsole = (session[kCGSessionOnConsoleKey as String] as? Bool) ?? false
+    let loginDone = (session[kCGSessionLoginDoneKey as String] as? Bool) ?? false
+    return (onConsole && loginDone, (session["CGSSessionScreenIsLocked"] as? Bool) ?? false)
+  }
+
+  static func mayPresentNow() -> Bool {
+    let (onConsole, locked) = sessionState()
+    return PianoOnboardingLaunchPolicy.mayPresent(
+      uid: getuid(), euid: geteuid(), username: NSUserName(), sessionOnConsole: onConsole, sessionScreenLocked: locked,
+      environment: ProcessInfo.processInfo.environment)
+  }
+
   static func shouldAutoPresentNow(defaults: UserDefaults = .standard) -> Bool {
-    let session = CGSessionCopyCurrentDictionary() as? [String: Any]
-    let onConsole = (session?[kCGSessionOnConsoleKey as String] as? Bool) ?? true
-    let locked = (session?["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    let (onConsole, locked) = sessionState()
     return PianoOnboardingLaunchPolicy.shouldAutoPresent(
       uid: getuid(),
       euid: geteuid(),
@@ -83,7 +96,9 @@ final class PianoOnboardingWindowController: NSObject, NSWindowDelegate {
     present(initialStep: .hello)
   }
 
+  // Every way in comes through here: the first login, the menu's replay and --onboarding.
   func present(initialStep: PianoOnboardingStep? = nil) {
+    guard Self.mayPresentNow() else { return }
     store.refreshLocalControls()
     navBox.navigator = PianoOnboardingNavigator(
       steps: PianoOnboardingStep.defaultSequence,

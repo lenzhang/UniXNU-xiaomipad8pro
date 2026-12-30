@@ -127,6 +127,8 @@
 "cust.launchAtLogin" = "Open at Login";
 "version.dev" = "Development";
 "version.devCommit" = "Development · %@";
+"version.componentsPending" = "%@ (sync pending)";
+"version.kernelOlder" = "%@ (older kernel)";
 "changelog.toolHint" = "To update, download the new version from the releases page.";
 "changelog.platformHint" = "Update via boot menu Options → Install and update (see Upgrade Guide).";
 "about.profile" = "Device profile";

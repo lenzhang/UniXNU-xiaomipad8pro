@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "Profile.h"
+#import "ErhaiVersion.h"
 #include <os/log.h>
 #include <sys/sysctl.h>
 
@@ -56,6 +57,13 @@ static BOOL numberFromRegistry(id v, double *out) {
     if (max <= min) return NO;
     *out = 100.0 * (value - min) / (max - min);
     return YES;
+}
+
+static NSString *runningKernelVersion(void) {
+    char args[2048] = "", version[64];
+    size_t size = sizeof(args) - 1;
+    if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) return nil;
+    return erhai_version_from_boot_args(args, version, sizeof(version)) ? @(version) : nil;
 }
 
 typedef NS_ENUM(uint8_t, ErhaiSourceKind) {
@@ -272,6 +280,7 @@ typedef NS_ENUM(uint8_t, ErhaiSourceKind) {
         [self readVersion:[directory stringByAppendingPathComponent:@"VERSION"]];
         _noticesURL = [NSURL fileURLWithPath:[directory stringByAppendingPathComponent:@"NOTICE"]];
     }
+    _kernelVersion = runningKernelVersion();
     _managesApp = [platform[@"manages_app"] isEqual:@YES];
 
     NSMutableDictionary<NSString *, ErhaiService *> *services = [NSMutableDictionary dictionary];

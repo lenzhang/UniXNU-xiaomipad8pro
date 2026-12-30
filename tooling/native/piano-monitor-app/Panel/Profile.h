@@ -78,6 +78,9 @@ extern NSString *const kErhaiSlotBrightness;
 // The installed release, from VERSION in the platform's directory: the version, then key=value lines such as commit=.
 @property (nonatomic, readonly, copy, nullable) NSString *platformVersion;
 @property (nonatomic, readonly, copy, nullable) NSString *platformCommit;
+// The running kernel's release, from piano-version= in kern.bootargs; nil for a development build. After an update it can be ahead
+// of platformVersion, the release this app came with, until piano-update has put the components in place.
+@property (nonatomic, readonly, copy, nullable) NSString *kernelVersion;
 @property (nonatomic, readonly, copy, nullable) NSURL *noticesURL;
 @property (nonatomic, readonly, copy, nullable) NSURL *upgradeURL;
 @property (nonatomic, readonly) BOOL managesApp;

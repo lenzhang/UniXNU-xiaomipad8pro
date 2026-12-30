@@ -37,6 +37,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
+#include <limits.h>
 #include <notify.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -44,6 +45,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -183,6 +185,8 @@ static bool gFakeOnBattery = true;
 static bool gFakeBusy = false;
 static char gFakeBusyReason[224] = "";
 static bool gFakeExternalUsb = false;
+static bool gFakeExternalDisplay = false;
+static int gFakeScanned = 0;
 static IOReturn gFakeSleepReturn = kIOReturnSuccess;
 static unsigned gFakeSleepCalls = 0;
 #endif
@@ -201,6 +205,39 @@ static bool query_on_battery(void)
 #endif
 }
 
+static bool process_is_update(pid_t pid, char *who, size_t size)
+{
+  static char args[ARG_MAX];
+  struct proc_bsdinfo bi;
+  if (pid <= 0 || proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, (int)sizeof(bi)) != (int)sizeof(bi)) return false;
+  bool blocks = piano_sleep_process_blocks(bi.pbi_comm);
+  if (!blocks && piano_sleep_is_interpreter(bi.pbi_comm)) {
+    int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
+    size_t n = sizeof(args);
+    blocks = sysctl(mib, 3, args, &n, NULL, 0) == 0 && piano_sleep_procargs_block(args, n);
+  }
+  if (blocks) snprintf(who, size, "%s (%d) active update", bi.pbi_comm, (int)pid);
+  return blocks;
+}
+
+// An update at work, told by its processes. Not being able to look counts as one.
+static bool update_running(char *who, size_t size)
+{
+  static pid_t pids[8192];
+  const int count = proc_listallpids(pids, (int)sizeof(pids));   // a count of pids, not of bytes
+  if (count <= 0) {
+    strlcpy(who, "no process list", size);
+    return true;
+  }
+  for (int i = 0; i < count && i < (int)(sizeof(pids) / sizeof(pids[0])); ++i) {
+#ifdef PIANO_SLEEPD_HOST_TEST
+    gFakeScanned = i + 1;
+#endif
+    if (process_is_update(pids[i], who, size)) return true;
+  }
+  return false;
+}
+
 static bool query_blocking_activity(char *who, size_t size)
 {
   if (size > 0) who[0] = '\0';
@@ -212,20 +249,7 @@ static bool query_blocking_activity(char *who, size_t size)
   return false;
 #else
   // 1. Check active critical update helper processes first.
-  pid_t all_pids[4096];
-  const int byte_count = proc_listallpids(all_pids, (int)sizeof(all_pids));
-  const int proc_count = byte_count > 0 ? byte_count / (int)sizeof(pid_t) : 0;
-  for (int i = 0; i < proc_count; ++i) {
-    if (all_pids[i] <= 0) continue;
-    struct proc_bsdinfo bi;
-    if (proc_pidinfo(all_pids[i], PROC_PIDTBSDINFO, 0, &bi, (int)sizeof(bi)) != (int)sizeof(bi)) {
-      continue;
-    }
-    if (piano_sleep_process_blocks(bi.pbi_comm)) {
-      snprintf(who, size, "%s (%d) active update", bi.pbi_comm, (int)all_pids[i]);
-      return true;
-    }
-  }
+  if (update_running(who, size)) return true;
 
   // 2. Check IOPMAssertions across all processes.
   CFDictionaryRef all = NULL;
@@ -310,7 +334,7 @@ static bool query_external_usb(void)
   io_iterator_t it = IO_OBJECT_NULL;
   if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &it) !=
       kIOReturnSuccess) {
-    return false;
+    return true;   // no answer: stay awake
   }
   bool found = false;
   io_object_t dev;
@@ -323,6 +347,24 @@ static bool query_external_usb(void)
   }
   IOObjectRelease(it);
   return found;
+#endif
+}
+
+// The panel's own power says nothing about a monitor on the USB-C port: NativeGopDisplay publishes none for that head. PianoDp's
+// stream generation is non-zero from the first picture until the stream is retired.
+static bool query_external_display(void)
+{
+#ifdef PIANO_SLEEPD_HOST_TEST
+  return gFakeExternalDisplay;
+#else
+  io_service_t dp = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoDp"));
+  if (!dp) return false;
+  CFTypeRef v = IORegistryEntryCreateCFProperty(dp, CFSTR("piano-dp-stream-generation"), kCFAllocatorDefault, 0);
+  IOObjectRelease(dp);
+  int64_t generation = 0;
+  if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &generation);
+  if (v) CFRelease(v);
+  return generation != 0;
 #endif
 }
 
@@ -487,7 +529,8 @@ static void on_timer_fired(void)
   char busy_who[224] = "";
   const bool on_batt = query_on_battery();
   const bool has_usb = (gEnabled && gDisplayOff && (gAllowAC || on_batt)) ? query_external_usb() : false;
-  const bool is_busy = (gEnabled && gDisplayOff && (gAllowAC || on_batt) && !has_usb)
+  const bool has_display = (gEnabled && gDisplayOff && (gAllowAC || on_batt)) ? query_external_display() : false;
+  const bool is_busy = (gEnabled && gDisplayOff && (gAllowAC || on_batt) && !has_usb && !has_display)
                            ? query_blocking_activity(busy_who, sizeof(busy_who))
                            : false;
 
@@ -498,6 +541,7 @@ static void on_timer_fired(void)
     .on_battery = on_batt,
     .has_blocking_activity = is_busy,
     .has_external_usb = has_usb,
+    .has_external_display = has_display,
     .dry_run = gDryRun,
   };
 
@@ -513,7 +557,8 @@ static void on_timer_fired(void)
       arm_sleep_timer(gGraceSec);
       return;
     case PIANO_SLEEP_RETRY_BUSY:
-      say("stays awake", has_usb ? "an external USB device is connected" : busy_who);
+      say("stays awake", has_usb ? "an external USB device is connected"
+                            : has_display ? "an external display is in use" : busy_who);
       arm_sleep_timer(gRetrySec);
       return;
     case PIANO_SLEEP_WOULD_SLEEP:
@@ -525,6 +570,10 @@ static void on_timer_fired(void)
       refresh_display_properties_from_iokit();
       if (!gDisplayOff || !gEnabled) {
         say("disarmed", "display woke right before IOPMSleepSystem");
+        return;
+      }
+      if (!gAllowAC && !query_on_battery()) {   // the process and assertion scans took time: the charger may be in by now
+        say("stays awake", "external power");
         return;
       }
       say("sleep", "entering IOPMSleepSystem");
@@ -741,7 +790,7 @@ static void usb_terminated_cb(void *refcon, io_iterator_t it)
     IOObjectRelease(dev);
   }
   if (any && gDisplayOff && gEnabled) {
-    // If a USB peripheral was keeping us on a 30s retry timer and was just unplugged, reset to grace.
+    // Arms the grace timer when none runs; a running retry timer keeps its time (30 s at most).
     evaluate_state_change("USB device removed", false);
   }
 }
@@ -757,6 +806,9 @@ static void system_power_cb(void *refcon, io_service_t service, natural_t type, 
     case kIOMessageSystemWillSleep:
       cancel_sleep_timer();
       IOAllowPowerChange(gRootPowerConnect, (long)arg);
+      break;
+    case kIOMessageSystemWillNotSleep:   // refused after all: without a new timer the screen-off tablet would stay awake for good
+      evaluate_state_change("system sleep refused", false);
       break;
     case kIOMessageSystemHasPoweredOn:
       say("awake again", "");
@@ -803,6 +855,7 @@ static int cmd_check(void)
   char busy[224] = "";
   const bool active = query_blocking_activity(busy, sizeof(busy));
   const bool usb = query_external_usb();
+  const bool monitor = query_external_display();
   const bool batt = query_on_battery();
 
   printf("AutoDeepSleepOnDisplayOff=%s\n", enabled ? "on" : "off");
@@ -811,6 +864,7 @@ static int cmd_check(void)
          gGopDisplayPower, gDpuDisplayPower, gWranglerDisplayPower);
   printf("on_battery=%s\n", batt ? "yes" : "no");
   printf("external_usb=%s\n", usb ? "yes" : "no");
+  printf("external_display=%s\n", monitor ? "yes" : "no");
   printf("blocking_activity=%s\n", active ? busy : "none");
   return 0;
 }
@@ -840,6 +894,7 @@ void sleepd_test_reset(const char *plist_path, uint32_t grace_sec, uint32_t retr
   gFakeBusy = false;
   gFakeBusyReason[0] = '\0';
   gFakeExternalUsb = false;
+  gFakeExternalDisplay = false;
   gFakeSleepReturn = kIOReturnSuccess;
   gFakeSleepCalls = 0;
   reload_preferences("test init");
@@ -872,6 +927,26 @@ void sleepd_test_set_usb(bool attached)
   if (was && !attached) {
     evaluate_state_change("test usb detached", false);
   }
+}
+
+void sleepd_test_set_external_display(bool lit)
+{
+  gFakeExternalDisplay = lit;
+}
+
+bool sleepd_test_process_is_update(int pid, char *who, size_t size)
+{
+  return process_is_update(pid, who, size);
+}
+
+int sleepd_test_scanned(void)
+{
+  return gFakeScanned;
+}
+
+bool sleepd_test_update_running(char *who, size_t size)
+{
+  return update_running(who, size);
 }
 
 void sleepd_test_reload_prefs(void)

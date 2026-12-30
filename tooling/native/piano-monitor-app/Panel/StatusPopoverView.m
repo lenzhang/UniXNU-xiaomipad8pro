@@ -276,6 +276,7 @@ static void drawTinted(NSImage *image, NSRect rect, NSColor *color) {
         : [NSString stringWithFormat:@"macOS %ld.%ld", (long)v.majorVersion, (long)v.minorVersion];
     m.platformVersion = profile.platformVersion;
     m.platformCommit = profile.platformCommit;
+    m.kernelVersion = profile.kernelVersion;
     m.author = profile.platformAuthor ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"ErhaiStatusAuthor"];
     m.clusterNames = metrics.clusterNames;
     m.gpuName = metrics.gpuName;
@@ -1231,7 +1232,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
 
 - (void)layoutHeader {
     CGFloat moreX = NSMinX(_moreBtn.frame);
-    CGFloat pillW = _versionPill.hidden ? 0.0 : MIN(_versionPill.fittedWidth, 130.0);
+    CGFloat pillW = _versionPill.hidden ? 0.0 : MIN(_versionPill.fittedWidth, 160.0);
     if (!_versionPill.hidden) {
         _versionPill.frame = NSMakeRect(moreX - 6.0 - pillW, 10.0, pillW, 18.0);
     }
@@ -1918,6 +1919,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     [buf appendFormat:@"Device: Xiaomi Pad 8 Pro (piano)\n"];
     [buf appendFormat:@"System: %@\n", _model.macOSLabel ?: @"macOS"];
     [buf appendFormat:@"Platform: %@\n", ErhaiVersionLabel(_model.platformVersion, _model.platformCommit)];
+    if (_model.kernelVersion) [buf appendFormat:@"KernelRelease: %@\n", ErhaiVersionLabel(_model.kernelVersion, nil)];
     if (_model.kernelRelease) [buf appendFormat:@"Kernel: XNU %@\n", _model.kernelRelease];
     if (_lastPower.valid) {
         [buf appendFormat:@"Power: %d%% %@ (%@) Input=%.1fW Sys=%.1fW VBUS=%umV IBUS=%umA\n",
@@ -2340,6 +2342,10 @@ static CGFloat layoutHostedFullWidth(NSView *view) {
         _versionPill.text = [NSString stringWithFormat:L(@"cc.version.available"), [self availableVersionLabel]];
         _versionPill.style = ErhaiPillStyleBlueSoft;
         _versionPill.hidden = NO;
+    } else if (erhai_version_skew(_model.kernelVersion.UTF8String, _model.platformVersion.UTF8String) != 0) {
+        _versionPill.text = ErhaiSystemVersionLabel(_model.kernelVersion, _model.platformVersion, nil);
+        _versionPill.style = ErhaiPillStyleAmberSoft;
+        _versionPill.hidden = NO;
     } else if (_model.platformVersion.length) {
         _versionPill.text = [NSString stringWithFormat:L(@"cc.version.upToDate"), ErhaiVersionLabel(_model.platformVersion, nil)];
         _versionPill.style = ErhaiPillStyleGreenSoft;
@@ -2431,7 +2437,7 @@ static CGFloat layoutHostedFullWidth(NSView *view) {
 
 - (void)refreshPacksDrawer {
     BOOL hasNew = [self hasPlatformUpdate];
-    NSString *curVer = ErhaiVersionLabel(_model.platformVersion, nil);
+    NSString *curVer = ErhaiSystemVersionLabel(_model.kernelVersion, _model.platformVersion, nil);
     if (hasNew) {
         _sysPackSub.stringValue = [NSString stringWithFormat:@"%@ → %@", curVer, [self availableVersionLabel]];
         _sysPackBtn.text = L(@"cc.packs.upgrade");

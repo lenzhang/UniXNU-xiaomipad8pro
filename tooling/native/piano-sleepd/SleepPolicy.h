@@ -87,7 +87,11 @@ static inline bool piano_sleep_assertion_blocks(const char *type,
       !strcmp(type, "NoIdleSleepAssertion") ||
       !strcmp(type, "PreventSystemSleep") ||
       !strcmp(type, "ExternalMedia");
-  if (!system_sleep_type) return false;
+  // `caffeinate -d`, Keep Awake and video players hold only these; WindowServer's own says no more than that the user was active.
+  const bool display_sleep_type =
+      (!strcmp(type, "PreventUserIdleDisplaySleep") || !strcmp(type, "NoDisplaySleepAssertion")) &&
+      !(proc_name && !strcmp(proc_name, "WindowServer"));
+  if (!system_sleep_type && !display_sleep_type) return false;
   if (proc_name && !strcmp(proc_name, "powerd") &&
       assertion_name && strstr(assertion_name, "display is on") != NULL) {
     return false;
@@ -95,11 +99,51 @@ static inline bool piano_sleep_assertion_blocks(const char *type,
   return true;
 }
 
-// Critical update/maintenance processes that must never be interrupted mid-stage even between assertions.
+// Update processes that must never be interrupted mid-stage, even between assertions. piano-update is a shell script and its
+// stages are Python and shell scripts, so the kernel names those processes after the interpreter ("bash", "Python"): only the
+// native helpers can be told by name, the rest by the script in their arguments.
 static inline bool piano_sleep_process_blocks(const char *comm)
 {
   if (!comm || !*comm) return false;
   return !strcmp(comm, "piano-update") || !strcmp(comm, "piano-esp-fat");
+}
+
+static inline bool piano_sleep_is_interpreter(const char *comm)
+{
+  if (!comm) return false;
+  return !strcmp(comm, "sh") || !strcmp(comm, "bash") || !strcmp(comm, "zsh") || !strcmp(comm, "dash") ||
+         !strncmp(comm, "python", 6) || !strncmp(comm, "Python", 6);
+}
+
+// Whether an interpreter's argument names a script of the update: piano-update itself, a file of its libexec directory
+// (stage_system.py, updater.py, install-pack.sh ...), or the userland archive's apply-update.sh.
+static inline bool piano_sleep_script_blocks(const char *arg)
+{
+  if (!arg) return false;
+  const char *slash = strrchr(arg, '/');
+  const char *base = slash ? slash + 1 : arg;
+  return !strcmp(base, "piano-update") || !strcmp(base, "piano-update.sh") || !strcmp(base, "apply-update.sh") ||
+         strstr(arg, "/libexec/piano-update/") != NULL;
+}
+
+// KERN_PROCARGS2 of an interpreter: argc, the executable's path, padding NULs, then argv. The script is the first argument that is
+// not an option; nothing after it counts (an editor or a grep that only mentions piano-update does not block).
+static inline bool piano_sleep_procargs_block(const char *buf, size_t size)
+{
+  int argc = 0;
+  if (!buf || size <= sizeof(argc)) return false;
+  memcpy(&argc, buf, sizeof(argc));
+  size_t at = sizeof(argc);
+  while (at < size && buf[at]) ++at;    // the executable's path
+  while (at < size && !buf[at]) ++at;
+  for (int i = 0; i < argc && at < size; ++i) {
+    const size_t len = strnlen(buf + at, size - at);
+    if (len == size - at) return false; // cut off: no NUL to end it
+    if (i > 0 && buf[at] != '-') return piano_sleep_script_blocks(buf + at);
+    if (i > 0 && buf[at + 1] != '-' && strchr(buf + at, 'c')) return false;   // -c, -lc: a command's text, not a script
+    at += len + 1;
+  }
+  return false;
 }
 
 enum piano_sleep_action {
@@ -118,6 +162,7 @@ struct piano_sleep_facts {
   bool on_battery;              // Providing power source is Battery Power
   bool has_blocking_activity;   // IOPMAssertion or active piano-update
   bool has_external_usb;        // Non-built-in IOUSBHostDevice attached
+  bool has_external_display;    // A DisplayPort monitor still shows a picture (cover closed, panel off)
   bool dry_run;                 // -n flag
 };
 
@@ -146,7 +191,7 @@ static inline enum piano_sleep_action piano_sleep_on_timer_fire(const struct pia
   if (!f->allow_ac && !f->on_battery) {
     return PIANO_SLEEP_HOLD_AC;
   }
-  if (f->has_blocking_activity || f->has_external_usb) {
+  if (f->has_blocking_activity || f->has_external_usb || f->has_external_display) {
     return PIANO_SLEEP_RETRY_BUSY;
   }
   if (f->dry_run) {

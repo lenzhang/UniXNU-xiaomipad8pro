@@ -3,7 +3,7 @@
 // Origin: yzddmr6/onepluspad-2pro-macos userland/panel-rate/erhai-panel-rate.c, 00d408a6f5abbe0b86a834854471387dba3e5d9d.
 //
 // The built-in panel's refresh rate where macOS has no choice of the user's to go by. macOS keeps a choice per combination of displays
-// and starts a new one at the panel's highest rate, whatever the driver prefers. This agent starts it at 120 Hz, or at the rate the
+// and starts a new one at the panel's highest rate, whatever the driver prefers. This agent starts it at 120 Hz (or the rate picked in Piano Monitor), or at the rate the
 // panel had when a display came or went. What the user then picks in System Settings stays theirs: each combination is touched once.
 // PianoHelper starts it in each desktop session (tooling/userland/startup-jobs/tasks.h).
 #include <ColorSync/ColorSync.h>
@@ -105,7 +105,6 @@ static void settled(CFRunLoopTimerRef timer, void *context)
     CFStringRef displays = copyDisplays(&panel);
     CGDisplayModeRef now = displays && panel ? CGDisplayCopyDisplayMode(panel) : NULL;
     if (now) {
-        gRate = loadPreferredRate(gRate);
         CFPropertyListRef old = CFPreferencesCopyAppValue(SEEN, kCFPreferencesCurrentApplication);
         CFMutableArrayRef seen = old && CFGetTypeID(old) == CFArrayGetTypeID() ? CFArrayCreateMutableCopy(NULL, 0, old)
                                                                               : CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
@@ -133,6 +132,7 @@ static void changed(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags
 
 int main(void)
 {
+    gRate = loadPreferredRate(gRate);   // the start only: from here the rate follows the panel, whoever changed it last
     CFRunLoopTimerRef timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 1, 1e10, 0, 0, settled, NULL);
     CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopDefaultMode);
     if (CGDisplayRegisterReconfigurationCallback(changed, timer)) return 1;

@@ -127,6 +127,8 @@
 "cust.launchAtLogin" = "登录时打开";
 "version.dev" = "开发版";
 "version.devCommit" = "开发版 · %@";
+"version.componentsPending" = "%@（组件待同步）";
+"version.kernelOlder" = "%@（内核较旧）";
 "changelog.toolHint" = "更新：从发布页下载新版本。";
 "changelog.platformHint" = "更新：启动菜单 Options → Install and update 在线升级，详见「升级说明…」。";
 "about.profile" = "设备配置";

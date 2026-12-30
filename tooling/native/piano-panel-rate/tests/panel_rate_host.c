@@ -196,6 +196,12 @@ int main(void)
     login();
     rest();
     CHECK(current == &modes[2] && seen() == 1);
+    // the user then takes 144 in System Settings and plugs a display in: 144 stays, the older preset does not come back
+    displays(PANEL, 0, 144);
+    rest();
+    displays(PANEL, DESK, 144);
+    rest();
+    CHECK(current == &modes[0] && seen() == 2);
     printf("panel_rate_host: %d of %d checks passed\n", checks - failures, checks);
     return failures != 0;
 }

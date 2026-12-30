@@ -138,6 +138,36 @@ static void drawersAndRedaction(void) {
     puts("PASS drawers default collapsed and diagnostics redacted");
 }
 
+// A tablet whose kernel was updated before its components: no green check mark of the older release.
+static void versionSkew(void) {
+    NSString *(^pill)(NSString *, NSString *) = ^(NSString *kernel, NSString *components) {
+        ErhaiPanelModel *m = [ErhaiPanelModel new];
+        m.deviceName = m.macOSLabel = @"Piano";
+        m.deviceSymbol = @"ipad.landscape";
+        m.platformVersion = components;
+        m.platformCommit = @"feedbead00";
+        m.kernelVersion = kernel;
+        m.clusterNames = @[];
+        m.controls = @[];
+        ErhaiStatusPopoverController *c = [[ErhaiStatusPopoverController alloc] initWithModel:m store:[Selection new]];
+        [c loadView];
+        [c updatePianoState:[PianoLiveState new]];
+        assert(!((NSView *)[c valueForKey:@"versionPill"]).hidden);
+        NSString *drawer = ((NSTextField *)[c valueForKey:@"sysPackSub"]).stringValue;
+        NSString *text = [[c valueForKey:@"versionPill"] valueForKey:@"text"];
+        return [NSString stringWithFormat:@"%@|%@", text, drawer];
+    };
+    // No bundle here: L() answers with the key, so the format's own key shows in place of the sentence.
+    assert([pill(@"1.2.1", @"1.2.0") containsString:@"version.componentsPending"]);
+    assert([pill(@"1.2.0", @"1.2.1") containsString:@"version.kernelOlder"]);
+    for (NSString *kernel in @[@"1.2.1", @""]) {
+        NSString *same = pill(kernel.length ? kernel : nil, @"1.2.1");
+        assert(![same containsString:@"version.componentsPending"] && ![same containsString:@"version.kernelOlder"]);
+        assert([same containsString:@"cc.version.upToDate"] && [same containsString:@"v1.2.1"]);
+    }
+    puts("PASS version pill: kernel ahead, kernel older, both the same, kernel unknown");
+}
+
 @interface ErhaiStatusApp : NSObject
 - (void)onThermalChange:(NSNotification *)notification;
 - (void)popoverWillClose:(NSNotification *)notification;
@@ -174,6 +204,7 @@ int main(void) {
         details();
         hosted();
         drawersAndRedaction();
+        versionSkew();
         Recorder *app = [Recorder new];
         [app setValue:@YES forKey:@"popoverOpen"];
         post(app, NO);

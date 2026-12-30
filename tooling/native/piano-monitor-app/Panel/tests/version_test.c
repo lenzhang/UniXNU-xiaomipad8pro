@@ -3,6 +3,7 @@
 #include "ErhaiVersion.h"
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 
 int main(void) {
     bool ok = false;
@@ -27,6 +28,23 @@ int main(void) {
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
         assert(erhai_version_compare_strings(bad[i], "0.6.0", &ok) == 0 && !ok);
     }
+
+    /* The boot line's release (kern.bootargs) */
+    char v[64];
+    assert(erhai_version_from_boot_args("a=1 piano-version=1.2.1-0a1b2c3d piano-userland=ff", v, sizeof v) && !strcmp(v, "1.2.1"));
+    assert(erhai_version_from_boot_args("piano-version=1.0.0-rc-deadbeef", v, sizeof v) && !strcmp(v, "1.0.0-rc"));
+    assert(erhai_version_from_boot_args("piano-version=1.2.1", v, sizeof v) && !strcmp(v, "1.2.1"));
+    assert(erhai_version_from_boot_args("piano-version=1.2.0-aaaaaaaa x piano-version=1.2.1-bbbbbbbb", v, sizeof v) &&
+           !strcmp(v, "1.2.1"));
+    const char *none[] = { NULL, "", "piano-userland=1.2.1", "piano-version=", "piano-version=39fbefab5-0a1b2c", "piano-version=mac-1",
+                           "xpiano-version=1.2.1-0a1b2c3d" };
+    for (size_t i = 0; i < sizeof(none) / sizeof(none[0]); ++i) assert(!erhai_version_from_boot_args(none[i], v, sizeof v));
+    char tiny[4];
+    assert(!erhai_version_from_boot_args("piano-version=1.2.1-0a1b2c3d", tiny, sizeof tiny));
+    assert(erhai_version_skew("1.2.1", "1.2.0") > 0);
+    assert(erhai_version_skew("1.2.0", "1.2.1") < 0);
+    assert(erhai_version_skew("1.2.1", "v1.2.1") == 0);
+    assert(erhai_version_skew(NULL, "1.2.0") == 0 && erhai_version_skew("1.2.1", NULL) == 0);
     puts("version_test: passed");
     return 0;
 }

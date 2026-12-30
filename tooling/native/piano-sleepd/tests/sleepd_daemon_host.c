@@ -9,7 +9,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <libproc.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 extern void sleepd_test_reset(const char *plist_path, uint32_t grace_sec, uint32_t retry_sec, bool allow_ac, bool dry_run);
 extern void sleepd_test_set_display(int gop_power, int dpu_power, int wrangler_power);
@@ -17,6 +24,10 @@ extern void sleepd_test_set_power(bool on_battery);
 extern void sleepd_test_set_busy(bool busy, const char *reason);
 extern void sleepd_test_set_usb(bool attached);
 extern void sleepd_test_reload_prefs(void);
+extern void sleepd_test_set_external_display(bool lit);
+extern int sleepd_test_scanned(void);
+extern bool sleepd_test_process_is_update(int pid, char *who, size_t size);
+extern bool sleepd_test_update_running(char *who, size_t size);
 extern void sleepd_test_fire_timer(void);
 extern void sleepd_test_dark_wake(void);
 extern bool sleepd_test_timer_armed(uint32_t *out_sec);
@@ -92,6 +103,50 @@ int main(void)
   sleepd_test_set_usb(false);
   sleepd_test_fire_timer();
   CHECK(sleepd_test_sleep_calls() == 3);
+
+  // 5b. A DisplayPort monitor still shows a picture with the panel off (cover closed) -> stays awake until it is gone
+  sleepd_test_set_display(1, -1, 1);
+  sleepd_test_set_external_display(true);
+  sleepd_test_set_display(0, -1, 0);
+  sleepd_test_fire_timer();
+  CHECK(sleepd_test_sleep_calls() == 3);
+  CHECK(sleepd_test_timer_armed(&sec) && sec == 30);
+  sleepd_test_set_external_display(false);
+  sleepd_test_set_display(1, -1, 1);
+
+  // 5c. The live process scan finds a real shell script named piano-update, wherever it sits in the process list
+  {
+    char script[600], who[224] = "";
+    snprintf(script, sizeof(script), "%s/piano-update", dir);
+    write_plist(script, "#!/bin/sh\nsleep 20; :\n");
+    chmod(script, 0755);
+    CHECK(!sleepd_test_process_is_update(getpid(), who, sizeof(who)));
+    // The list is newest first, so a script started now is found early; one that has run for a while needs the whole of it.
+    // (Another update test at work on this Mac ends the scan at its script: nothing to measure then.)
+    static pid_t pids[8192];
+    if (!sleepd_test_update_running(who, sizeof(who)))
+      CHECK(sleepd_test_scanned() >= proc_listallpids(pids, sizeof(pids)) * 3 / 4);
+    else
+      printf("  scan length not checked: %s\n", who);
+    pid_t child = 0;
+    char *const argv[] = {script, (char *)"install", NULL};
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);   // its sleep goes with it
+    CHECK(posix_spawn(&child, script, NULL, &attr, argv, environ) == 0);
+    posix_spawnattr_destroy(&attr);
+    bool found = false;
+    for (int i = 0; i < 100 && !found; ++i) {   // exec of the interpreter takes a moment
+      usleep(20000);
+      found = sleepd_test_process_is_update(child, who, sizeof(who));
+    }
+    CHECK(found && strstr(who, "active update") != NULL);
+    CHECK(sleepd_test_update_running(who, sizeof(who)));
+    kill(-child, SIGKILL);
+    waitpid(child, NULL, 0);
+    unlink(script);
+    CHECK(!sleepd_test_process_is_update(child, who, sizeof(who)));
+  }
 
   // 6. On AC power -> zero timer while plugged in; unplugging AC while screen is off arms 15s grace!
   sleepd_test_set_display(1, -1, 1);

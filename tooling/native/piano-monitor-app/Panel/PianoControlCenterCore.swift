@@ -8,7 +8,8 @@
 //   2. On-Screen Keyboard Layout (Docked / Split Thumb / Floating Mini via com.unixnu.piano-osk.mode)
 //   3. Touch Lock Screen (piano-unlock status probe & PIN/Pattern settings launcher)
 //   4. ProMotion Refresh Rate Presets (60Hz / 120Hz / 144Hz live CGDisplayMode + piano-panel-rate sync)
-//   5. Auto-Rotate preference bridge (com.unixnu.piano-rotated)
+//   5. Smoothness First (macOS Reduce Transparency)
+//   6. Auto-Rotate preference bridge (com.unixnu.piano-rotated)
 
 import AppKit
 import CoreFoundation
@@ -742,7 +743,40 @@ public enum PianoProMotionBridge {
   }
 }
 
-// MARK: - 5. Auto-Rotate Bridge (com.unixnu.piano-rotated)
+// MARK: - 5. Smoothness First: macOS's own Reduce Transparency, which spares WindowServer the blur and glass passes on the GPU
+
+public enum PianoReduceTransparencyBridge {
+  public static let library =
+    "/System/Library/PrivateFrameworks/UniversalAccess.framework/Frameworks/UniversalAccessCore.framework/UniversalAccessCore"
+  public static let setterName = "UAReduceTransparencySetEnabled"
+  public static let settingsURL = "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?Seeing_Display"
+  private typealias Setter = @convention(c) (Bool) -> Void
+
+  // The setter System Settings uses: it writes com.apple.universalaccess reduceTransparency and posts the change to every process,
+  // WindowServer among them. The bare preference write is refused without Full Disk Access and tells nobody.
+  private static let setter: Setter? = {
+    guard let handle = dlopen(library, RTLD_LAZY | RTLD_LOCAL), let symbol = dlsym(handle, setterName) else { return nil }
+    return unsafeBitCast(symbol, to: Setter.self)
+  }()
+
+  public static var isAvailable: Bool { setter != nil }
+
+  public static func read() -> Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
+
+  // False when this macOS lacks the setter: the caller opens System Settings instead of showing a choice nobody took.
+  public static func write(_ enabled: Bool) -> Bool {
+    guard let setter else { return false }
+    setter(enabled)
+    return true
+  }
+
+  @MainActor
+  public static func openSettings() {
+    if let url = URL(string: settingsURL) { NSWorkspace.shared.open(url) }
+  }
+}
+
+// MARK: - 6. Auto-Rotate Bridge (com.unixnu.piano-rotated)
 
 public enum PianoAutoRotateBridge {
   public static let domain: CFString = "com.unixnu.piano-rotated" as CFString

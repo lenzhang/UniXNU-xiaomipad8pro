@@ -75,11 +75,43 @@ int main(void)
   CHECK(!piano_sleep_assertion_blocks("PreventUserIdleDisplaySleep", 255, "WindowServer", "user active"));
   CHECK(!piano_sleep_assertion_blocks("BackgroundTask", 255, "mds", "indexing"));
 
+  // caffeinate -d and a video player hold only a display assertion: the power key's screen-off must not sleep under them
+  CHECK(piano_sleep_assertion_blocks("PreventUserIdleDisplaySleep", 255, "caffeinate", "caffeinate command-line tool"));
+  CHECK(piano_sleep_assertion_blocks("NoDisplaySleepAssertion", 255, "QuickTime Player", "Video playback"));
+  CHECK(!piano_sleep_assertion_blocks("PreventUserIdleDisplaySleep", 0, "caffeinate", "off"));
+
   // Critical update process protection
   CHECK(piano_sleep_process_blocks("piano-update"));
   CHECK(piano_sleep_process_blocks("piano-esp-fat"));
   CHECK(!piano_sleep_process_blocks("Finder"));
   CHECK(!piano_sleep_process_blocks(NULL));
+  // The kernel names a script after its interpreter: the script comes from the arguments
+  CHECK(!piano_sleep_process_blocks("bash") && piano_sleep_is_interpreter("bash") && piano_sleep_is_interpreter("sh"));
+  CHECK(piano_sleep_is_interpreter("python3.13") && piano_sleep_is_interpreter("Python") && !piano_sleep_is_interpreter("less"));
+  {
+    char block[256];
+    const struct { int argc; const char *words; size_t size; bool blocks; } cases[] = {
+#define WORDS(s) s, sizeof(s)
+        {3, WORDS("/bin/bash\0\0\0/bin/sh\0/usr/local/bin/piano-update\0boot"), true},
+        {4, WORDS("/bin/bash\0/bin/sh\0-eu\0/usr/local/bin/piano-update\0install"), true},
+        {3, WORDS("/opt/p/Python\0\0python3\0/usr/local/libexec/piano-update/stage_system.py\0--restart"), true},
+        {3, WORDS("/bin/sh\0\0sh\0/var/tmp/w/apply-update.sh\0userland-update.tar"), true},
+        {3, WORDS("/bin/bash\0\0bash\0/usr/local/libexec/piano-update-notices\0x"), false},
+        {3, WORDS("/bin/bash\0\0bash\0/tmp/log.sh\0/usr/local/bin/piano-update"), false},   // only mentions it
+        {3, WORDS("/bin/zsh\0\0zsh\0-c\0grep x /usr/local/libexec/piano-update/updater.py"), false},
+        {1, WORDS("/bin/zsh\0\0-zsh"), false},
+        {9, WORDS("/bin/zsh\0\0-zsh"), false},   // argc past the block
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      memcpy(block, &cases[i].argc, sizeof(int));
+      memcpy(block + sizeof(int), cases[i].words, cases[i].size);
+      CHECK(piano_sleep_procargs_block(block, sizeof(int) + cases[i].size) == cases[i].blocks);
+      for (size_t cut = 0; cut < sizeof(int) + cases[i].size; ++cut) (void)piano_sleep_procargs_block(block, cut);   // ASan: no overread
+    }
+    // cut inside the script's name: not read past the end, not taken for a match
+    CHECK(!piano_sleep_procargs_block(block, sizeof(int) + 3));
+    CHECK(!piano_sleep_procargs_block(NULL, 0));
+  }
 
   // 5. State machine decisions
   struct piano_sleep_facts f = {
@@ -125,6 +157,9 @@ int main(void)
   f.has_external_usb = true;
   CHECK(piano_sleep_on_timer_fire(&f) == PIANO_SLEEP_RETRY_BUSY);
   f.has_external_usb = false;
+  f.has_external_display = true;
+  CHECK(piano_sleep_on_timer_fire(&f) == PIANO_SLEEP_RETRY_BUSY);
+  f.has_external_display = false;
 
   // Dry-run (-n) -> WOULD_SLEEP
   f.dry_run = true;

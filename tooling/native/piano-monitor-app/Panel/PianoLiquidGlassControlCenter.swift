@@ -192,6 +192,7 @@ final class PianoControlCenterStore: ObservableObject {
   @Published var autoDeepSleepOn: Bool = true
   @Published var autoBrightnessOn: Bool = true
   @Published var autoRotateOn: Bool = true
+  @Published var smoothFirstOn: Bool = false
 
   @Published var torchAvailable: Bool = false
   @Published var torchLevelMa: Int32 = 0
@@ -210,6 +211,11 @@ final class PianoControlCenterStore: ObservableObject {
   let hud = PianoGlassHUDController()
   private var notifyTokens: [Int32] = []
   private nonisolated(unsafe) var distributedObservers: [NSObjectProtocol] = []
+  private nonisolated(unsafe) var workspaceObserver: NSObjectProtocol?
+  // Host tests put their own in: the real ones change the whole desktop.
+  var readSmoothFirst: () -> Bool = PianoReduceTransparencyBridge.read
+  var writeSmoothFirst: (Bool) -> Bool = PianoReduceTransparencyBridge.write
+  var openSmoothFirstSettings: () -> Void = { PianoReduceTransparencyBridge.openSettings() }
   private var keepAwakeAssertion: IOPMAssertionID = 0
 
   init(registerNotifications: Bool = true) {
@@ -217,6 +223,12 @@ final class PianoControlCenterStore: ObservableObject {
     if registerNotifications {
       registerDarwinNotifications()
       registerDistributedNotifications()
+      // System Settings, or the tile once WindowServer has taken it.
+      workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated { self?.syncSmoothFirst() }
+      }
     }
   }
 
@@ -227,6 +239,7 @@ final class PianoControlCenterStore: ObservableObject {
     for obs in distributedObservers {
       DistributedNotificationCenter.default().removeObserver(obs)
     }
+    if let workspaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver) }
     if keepAwakeAssertion != 0 {
       IOPMAssertionRelease(keepAwakeAssertion)
     }
@@ -316,8 +329,14 @@ final class PianoControlCenterStore: ObservableObject {
     touchMode = PianoTouchModeBridge.read()
     oskMode = PianoOskModeBridge.read()
     autoRotateOn = PianoAutoRotateBridge.readEnabled()
+    syncSmoothFirst()
     syncRefreshRate(fallbackLiveHz: measuredRefreshHz)
     refreshUnlockStatusAsync()
+  }
+
+  func syncSmoothFirst() {
+    let next = readSmoothFirst()
+    if smoothFirstOn != next { smoothFirstOn = next }
   }
 
   func refreshUnlockStatusAsync() {
@@ -389,12 +408,21 @@ final class PianoControlCenterStore: ObservableObject {
   }
 
   func selectRefreshPreset(_ preset: PianoRefreshPreset, showHUD: Bool = true) {
-    let applied = PianoProMotionBridge.applyPreset(preset)
+    guard PianoProMotionBridge.applyPreset(preset) else {   // no such mode at this size, or macOS refused: show the rate in force
+      syncRefreshRate(fallbackLiveHz: 0)
+      if showHUD {
+        hud.show(PianoHUDContent(
+          icon: "exclamationmark.triangle.fill",
+          title: PianoL10n.s(en: "\(preset.rawValue) Hz not available", zh: "无法切换到 \(preset.rawValue)Hz"),
+          subtitle: PianoL10n.s(en: "The display keeps its current rate", zh: "屏幕保持当前刷新率")
+        ))
+      }
+      onStateMutated?()
+      return
+    }
     withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
       refreshPreset = preset
-      if applied {
-        measuredRefreshHz = Double(preset.rawValue)
-      }
+      measuredRefreshHz = Double(preset.rawValue)
     }
     if showHUD {
       hud.show(PianoHUDContent(
@@ -432,6 +460,23 @@ final class PianoControlCenterStore: ObservableObject {
     autoRotateOn = next
     PianoAutoRotateBridge.setEnabled(next)
     onStateMutated?()
+  }
+
+  // Smoothness First: one tap turns macOS's Reduce Transparency on or off. The tile shows what macOS says a second later, so a
+  // setting that did not take falls back.
+  func toggleSmoothFirst() {
+    let next = !smoothFirstOn
+    guard writeSmoothFirst(next) else {
+      onDismissPopover?()
+      openSmoothFirstSettings()
+      return
+    }
+    smoothFirstOn = next
+    onStateMutated?()
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .seconds(1))
+      self?.syncSmoothFirst()
+    }
   }
 
   func cycleTorch() {
@@ -627,6 +672,20 @@ struct PianoLiquidGlassControlCenterView: View {
         ) {
           store.toggleKeepAwake()
         }
+      }
+
+      // Smoothness First: the whole row, so its long name fits
+      featureTile(
+        active: store.smoothFirstOn,
+        enabled: true,
+        accent: Color(red: 0.10, green: 0.70, blue: 0.72),
+        symbol: store.smoothFirstOn ? "wind" : "square.on.square.dashed",
+        title: PianoL10n.s(en: "Smoothness First (Reduce Transparency)", zh: "流畅优先（减弱透明模糊）"),
+        subtitle: store.smoothFirstOn
+          ? PianoL10n.s(en: "Blur off · less GPU work for the desktop", zh: "已关闭毛玻璃 · 降低桌面合成负载")
+          : PianoL10n.s(en: "Tap when a heavy app runs hot", zh: "重度应用发热时一键开启")
+      ) {
+        store.toggleSmoothFirst()
       }
 
       // Conditional 3-step torch bar when flashlight is ON

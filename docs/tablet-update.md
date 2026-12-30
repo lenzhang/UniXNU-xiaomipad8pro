@@ -51,7 +51,8 @@ which makes that version the default again.
 - A **kernel panic** in the first 180 s stops in fastboot instead of restarting; "Start" there goes on.
 - **boot_a** exists once. If the power goes while it is being written, the tablet needs fastboot and the Mac. That is why an update
   wants 30 % battery or the charger. At every other moment a power cut leaves a version that starts.
-- `piano-version=` in the boot line is a label: only `piano-update` reads it, from `kern.bootargs`.
+- `piano-version=` in the boot line is a label. `piano-update` reads it from `kern.bootargs`, and so does Piano Monitor, which
+  says so when the running kernel and the installed components are of different releases.
 
 ## First installation, once per tablet
 

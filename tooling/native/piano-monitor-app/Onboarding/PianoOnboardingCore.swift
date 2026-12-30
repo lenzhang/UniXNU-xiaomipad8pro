@@ -54,12 +54,36 @@ public enum PianoOnboardingLaunchPolicy {
     "/private/var/run/piano-gui-checks.running",
   ]
 
+  // sshd puts these in a session's environment: a monitor started over SSH is somebody's test, not a first login.
+  public static let remoteEnvNames: [String] = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+
   public static func isTruthyEnv(_ raw: String?) -> Bool {
     guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
           !trimmed.isEmpty else {
       return false
     }
     return trimmed != "0" && trimmed != "false" && trimmed != "no" && trimmed != "off"
+  }
+
+  /// Where no onboarding window may open at all, asked for or not: the login window and system accounts, a session that is off the
+  /// console or locked, a process started over SSH, and a run told to skip it.
+  public static func mayPresent(
+    uid: uid_t,
+    euid: uid_t,
+    username: String?,
+    sessionOnConsole: Bool,
+    sessionScreenLocked: Bool,
+    environment: [String: String]
+  ) -> Bool {
+    if uid < 500 || euid < 500 { return false }
+    if let name = username?.trimmingCharacters(in: .whitespacesAndNewlines),
+       name == "root" || name.hasPrefix("_") {
+      return false
+    }
+    if !sessionOnConsole || sessionScreenLocked { return false }
+    if isTruthyEnv(environment[skipEnvName]) { return false }
+    for key in remoteEnvNames where !(environment[key] ?? "").isEmpty { return false }
+    return true
   }
 
   /// Strict guardrails:
@@ -80,14 +104,9 @@ public enum PianoOnboardingLaunchPolicy {
     completedVersion: Int,
     currentVersion: Int = Self.currentVersion
   ) -> Bool {
-    if uid < 500 || euid < 500 { return false }
-    if let name = username?.trimmingCharacters(in: .whitespacesAndNewlines),
-       name == "root" || name.hasPrefix("_") {
-      return false
-    }
-    if !sessionOnConsole || sessionScreenLocked { return false }
+    guard mayPresent(uid: uid, euid: euid, username: username, sessionOnConsole: sessionOnConsole,
+                     sessionScreenLocked: sessionScreenLocked, environment: environment) else { return false }
     if skipDefault { return false }
-    if isTruthyEnv(environment[skipEnvName]) { return false }
     for key in automationEnvNames where isTruthyEnv(environment[key]) {
       return false
     }
@@ -99,12 +118,11 @@ public enum PianoOnboardingLaunchPolicy {
     for p in automationMarkerPaths where fm.fileExists(atPath: p) {
       return true
     }
-    var pids = [pid_t](repeating: 0, count: 2048)
-    let bytes = pids.withUnsafeMutableBytes { raw in
-      proc_listallpids(raw.baseAddress, Int32(raw.count))
+    var pids = [pid_t](repeating: 0, count: 8192)
+    let listed = pids.withUnsafeMutableBytes { raw in
+      proc_listallpids(raw.baseAddress, Int32(raw.count))   // a count of pids, not of bytes
     }
-    let count = bytes > 0 ? Int(bytes) / MemoryLayout<pid_t>.size : 0
-    for i in 0..<count where pids[i] > 0 {
+    for i in 0..<min(max(0, Int(listed)), pids.count) where pids[i] > 0 {
       var nameBuf = [CChar](repeating: 0, count: 64)
       if proc_name(pids[i], &nameBuf, UInt32(nameBuf.count)) > 0 {
         let name = String(cString: nameBuf)

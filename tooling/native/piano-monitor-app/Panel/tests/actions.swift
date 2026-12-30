@@ -215,6 +215,24 @@ struct Actions {
     precondition(!policyModel.powerSettings.autoDeepSleep && writes.last! == ("AutoDeepSleepOnDisplayOff", "off"))
     policyModel.setAutoDeepSleep(true)
     precondition(policyModel.powerSettings.autoDeepSleep && writes.last! == ("AutoDeepSleepOnDisplayOff", "on"))
+    // Smoothness First: the tile follows macOS, and a macOS without the setter gets System Settings, not a tile that says on
+    let cc = PianoControlCenterStore(registerNotifications: false)
+    var reduced = false, taken = true, opened = 0, dismissed = 0
+    cc.readSmoothFirst = { reduced }
+    cc.writeSmoothFirst = { on in if taken { reduced = on }; return taken }
+    cc.openSmoothFirstSettings = { opened += 1 }
+    cc.onDismissPopover = { dismissed += 1 }
+    cc.syncSmoothFirst()
+    precondition(!cc.smoothFirstOn)
+    cc.toggleSmoothFirst()
+    precondition(cc.smoothFirstOn && reduced && opened == 0)
+    reduced = false   // changed in System Settings
+    cc.syncSmoothFirst()
+    precondition(!cc.smoothFirstOn)
+    taken = false
+    cc.toggleSmoothFirst()
+    precondition(!cc.smoothFirstOn && opened == 1 && dismissed == 1)
+    print("PASS Smoothness First on, changed elsewhere, refused")
     failWrite = true
     policyModel.setLidSleepOnBattery(true)
     precondition(!policyModel.powerSettings.lidSleepOnBattery && policyModel.powerSettings.error == "not allowed")

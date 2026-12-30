@@ -5,7 +5,7 @@
 
 import CoreGraphics
 import Darwin
-import Foundation
+import AppKit
 
 @main
 struct OnboardingAndControlCenterTests {
@@ -14,7 +14,8 @@ struct OnboardingAndControlCenterTests {
     try testOnboardingNavigatorGeometryAndPersistence()
     testProMotionModeSelection()
     testTouchOskAndUnlockModels()
-    print("PASS onboarding guardrails, 6-step navigator, ProMotion presets, Touch/OSK/Unlock core")
+    testReduceTransparencyBridge()
+    print("PASS onboarding guardrails, 6-step navigator, ProMotion presets, Touch/OSK/Unlock core, Reduce Transparency bridge")
   }
 
   static func testOnboardingGuardrails() {
@@ -74,6 +75,25 @@ struct OnboardingAndControlCenterTests {
       sessionOnConsole: true, sessionScreenLocked: true,
       environment: [:], skipDefault: false, automatedGuiTestRunning: false, completedVersion: 0
     ) == false)
+
+    // 4b. Asked for by hand (menu replay, --onboarding): the same hard limits, whatever was completed before
+    func may(_ uid: uid_t = 501, _ euid: uid_t = 501, _ name: String = "user", console: Bool = true, locked: Bool = false,
+             env: [String: String] = [:]) -> Bool {
+      PianoOnboardingLaunchPolicy.mayPresent(uid: uid, euid: euid, username: name, sessionOnConsole: console,
+                                             sessionScreenLocked: locked, environment: env)
+    }
+    precondition(may())
+    precondition(!may(0, 0, "root") && !may(88, 88, "_windowserver") && !may(499, 499) && !may(501, 0))
+    precondition(!may(console: false) && !may(locked: true))
+    precondition(!may(env: ["PIANO_SKIP_ONBOARDING": "1"]) && may(env: ["PIANO_SKIP_ONBOARDING": "0"]))
+    // 4c. Started over SSH -> NEVER, by itself or asked for
+    for key in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
+      precondition(!may(env: [key: "192.0.2.1 50000 192.0.2.2 22"]))
+      precondition(PianoOnboardingLaunchPolicy.shouldAutoPresent(
+        uid: 501, euid: 501, username: "user", sessionOnConsole: true, sessionScreenLocked: false,
+        environment: [key: "x"], skipDefault: false, automatedGuiTestRunning: false, completedVersion: 0
+      ) == false)
+    }
 
     // 5. PIANO_SKIP_ONBOARDING=1 / true / yes or skipDefault -> NEVER auto-present
     for truthy in ["1", "true", "TRUE", "yes", "on"] {
@@ -249,6 +269,13 @@ struct OnboardingAndControlCenterTests {
     ])
     precondition(both.isActive && both.pinEnabled && both.patternEnabled)
     precondition(both.subtitle.contains("手势"))
+  }
+
+  // Reads only: the setter would change this Mac's own desktop.
+  static func testReduceTransparencyBridge() {
+    precondition(PianoReduceTransparencyBridge.setterName == "UAReduceTransparencySetEnabled")
+    precondition(PianoReduceTransparencyBridge.isAvailable)
+    precondition(PianoReduceTransparencyBridge.read() == NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
   }
 
   static func testUnlockPrimaryAndFallbackSocketProbe() {

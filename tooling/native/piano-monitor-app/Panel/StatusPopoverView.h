@@ -20,6 +20,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *macOSLabel;
 @property (nonatomic, copy, nullable) NSString *platformVersion;
 @property (nonatomic, copy, nullable) NSString *platformCommit;
+@property (nonatomic, copy, nullable) NSString *kernelVersion;   // the running kernel's release (ErhaiProfile.kernelVersion)
 // The platform's author, else the app's.
 @property (nonatomic, copy, nullable) NSString *author;
 @property (nonatomic, copy) NSArray<NSString *> *clusterNames;
