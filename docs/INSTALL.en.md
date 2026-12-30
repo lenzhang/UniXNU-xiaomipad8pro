@@ -6,6 +6,10 @@ Piano adaptation. See upstream/NOTICE-full-guide-1227.md and ../LICENSES/BSD-2-C
 
 [简体中文](INSTALL.md) · [Guide for an assistant](AGENT-INSTALL.en.md) · [Computer procedure](BUILD.en.md) · [Recovery](#recover)
 
+> [!CAUTION]
+> **Disclaimer & Risk Warning: Flashing carries real risk — non-professionals should proceed with extreme caution!**
+> This experimental open-source project is provided strictly **"AS IS" without warranty**. Unlocking the bootloader, modifying GPT partitions, and flashing boot images carry risks of **total data loss, unbootable hardware, or voided warranty**. Proceed only if you are experienced with Fastboot recovery; you assume all risks.
+
 **Xiaomi Pad 8 Pro, `piano`, SM8750, native macOS 27.3.** Unlocking wipes the tablet. Changing the partition table can cost every system its files. Back up to another machine **before unlocking**. If a write stopped, start at [Recover](#recover) and keep the original run folder.
 
 ## Choose the operation

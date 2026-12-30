@@ -22,6 +22,12 @@ XNU runs natively at EL1 on the Xiaomi Pad 8 Pro (`piano`, Snapdragon 8 Elite / 
 </p>
 <p align="center"><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></p>
 
+> [!CAUTION]
+> **Disclaimer & Risk Warning: Flashing carries real risk — non-professionals should proceed with extreme caution!**
+> This is an experimental, exploratory open-source project provided strictly **"AS IS" without warranty of any kind**, intended for developers and experienced enthusiasts comfortable with Fastboot unbricking, GPT partition tables, and command-line troubleshooting. Unlocking the bootloader, repartitioning storage, and modifying boot images carry risks of **complete data loss, unbootable systems, unexpected hardware behavior, or voided warranty** — **do not attempt this on a primary device unless you know how to recover via Fastboot**. Back up all data off the tablet and keep an official stock Fastboot ROM ready beforehand (never use `flash_all_lock`). You assume full responsibility for any data loss or device damage.
+
+---
+
 > [!IMPORTANT]
 > **v1.2.1 Official Release (2026-12-30 · macOS 27.3.1 / 26C91) Highlights:**
 > - **Minor-OTA HyperOS Compatibility & Interrupted-Install Recovery**: Accepts stock firmware across minor HyperOS OTA updates (`OS3.0.303` / `OS4.0.5+`), automatically recovers stale `misc` Virtual-A/B records after an interrupted install, and ships sticky Mainland China GitHub mirror reuse alongside per-OS all-in-one `.zip` USB bundles.
