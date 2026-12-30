@@ -2073,6 +2073,8 @@ def live_tests(tmp):
                   '/usr/local/libexec/piano-unlockd',
                   '/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/MacOS/PianoUnlock',
                   '/usr/local/libexec/piano-sleepd',
+                  '/usr/local/libexec/piano-osk',
+                  '/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard',
                   '/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor'}
         wrong = {d: a for d, a in archs.items() if a != ('arm64e' if d in arm64e else 'arm64')}
         check(archs and not wrong, f'each staged Mach-O matches its declared arm64/arm64e slice: {wrong}')
