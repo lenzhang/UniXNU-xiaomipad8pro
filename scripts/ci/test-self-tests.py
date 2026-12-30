@@ -503,6 +503,27 @@ class SchedulingTests(unittest.TestCase):
 
 
 class SlowestTests(unittest.TestCase):
+    def test_suite_without_a_verdict_runs_again_alone_and_only_once(self):
+        """Exit 75 is "the host was too slow": one more run, after every other test, decides."""
+        for second, status in ((0, 0), (1, 1), (75, 1)):
+            with self.subTest(second=second), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'tests').mkdir()
+                (root / 'tests/test-void.sh').write_text(
+                    f'cd "{tmp}"; if [ -e once ]; then echo second >> order; exit {second}; fi\n'
+                    'touch once; echo "VOID: host too slow"; exit 75\n')
+                (root / 'tests/test-other.sh').write_text(f'cd "{tmp}"; sleep 0.5; echo other >> order\n')
+                output, junit = io.StringIO(), root / 'junit.xml'
+                with patch.object(self_tests, 'ROOT', root), \
+                     patch.object(self_tests, 'tracked', return_value=['tests/test-void.sh', 'tests/test-other.sh']), \
+                     patch.object(self_tests, 'load_skips', return_value={}), \
+                     patch.object(sys, 'argv', ['self-tests.py', '--jobs', '2', '--junit', str(junit)]), redirect_stdout(output):
+                    self.assertEqual(self_tests.main(), status, output.getvalue())
+                self.assertEqual((root / 'order').read_text(), 'other\nsecond\n')
+                self.assertRegex(output.getvalue(), r'VOID +[0-9.]+s tests/test-void.sh')
+                self.assertIn(f'{2 - status} passed, {status} failed', output.getvalue())
+                self.assertEqual(ElementTree.parse(junit).getroot().get('tests'), '2')
+
     def test_reports_ten_slowest_at_end_even_on_failure(self):
         paths = [f'scripts/ci/test-{i:02d}.py' for i in range(12)]
         tests = [('py', path, None) for path in reversed(paths)]

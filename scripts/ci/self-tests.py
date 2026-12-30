@@ -21,7 +21,7 @@ queues set it) the other tests run on the build machine and these run here; --sh
 
 Each test runs with an empty HOME, a private TMPDIR, and without PIANO_* or GIT_* variables. The runner removes the temporary
 directory when the test finishes, including after a timeout. The summary ends with up to ten of the slowest tests.
-Exit status 1 when any test fails.
+Exit status 1 when any test fails. A test that exits 75 (host too slow, no verdict) runs again alone at the end.
 Known slow suites are queued first. For wrappers that support CI_SUBJOBS, inner jobs use CPU slots left by the outer pool.
 
 --shard I/N runs shard I of a split into N shards, for runners that would not finish the whole list in their time limit.
@@ -105,6 +105,9 @@ ESTIMATED_SECONDS = {
 SANITIZED_SHELL_SUITES = {'package/common/tests/run.sh', 'package/include/tests/run.sh'}
 TIMEOUT = int(os.environ.get('SELFTEST_TIMEOUT', '600'))
 TERMINATION_GRACE = 1
+# sysexits' EX_TEMPFAIL: the suite measured the host, found it too slow for its time limits and gives no verdict
+# (run-anehelper-host.sh). It runs once more when nothing else does; a second one without a verdict is a failure.
+VOID_STATUS = 75
 TEST_TIMEOUTS = {
     # The estimates above already exceed the shared 600-s limit for these suites; allow their measured standalone work
     # to finish instead of encoding a guaranteed timeout in the full-suite runner.
@@ -365,7 +368,7 @@ def run_one(kind, path, line, subjob_limit=1, processes=None):
         timeout = max(TEST_TIMEOUTS.get(path, 0), TIMEOUT)
         try:
             r = (processes or SuiteProcesses()).run(cmd, cwd, env, timeout)
-            ok, output = r.returncode == 0, (r.stdout + r.stderr)
+            ok, output = None if r.returncode == VOID_STATUS else r.returncode == 0, (r.stdout + r.stderr)
         except subprocess.TimeoutExpired as e:
             partial = b'\n'.join(stream for stream in (e.stdout, e.stderr) if stream)
             ok, output = False, f'timeout after {timeout} s\n' + partial.decode('utf-8', errors='replace')
@@ -492,6 +495,17 @@ def main():
     processes = SuiteProcesses()
     interrupted = 0
 
+    void = []
+
+    def report(path, ok, secs, output):
+        results.append((path, ok, secs, output))
+        reason = runtime_skip(output) if ok else ''
+        print(f'{"SKIP" if reason else "PASS" if ok else "FAIL"} {secs:6.1f}s {path}', flush=True)
+        if reason:
+            print(f'    SKIP: {reason}', flush=True)
+        elif not ok:
+            print('    ' + '\n    '.join(failure_excerpt(output)), flush=True)
+
     def interrupt(signum, _frame):
         nonlocal interrupted
         if not interrupted:
@@ -504,14 +518,15 @@ def main():
             try:
                 futures = [ex.submit(run_one, *t, subjob_limit, processes) for t in run]
                 for f in concurrent.futures.as_completed(futures):
-                    path, ok, secs, output = f.result()
-                    results.append((path, ok, secs, output))
-                    reason = runtime_skip(output) if ok else ''
-                    print(f'{"SKIP" if reason else "PASS" if ok else "FAIL"} {secs:6.1f}s {path}', flush=True)
-                    if reason:
-                        print(f'    SKIP: {reason}', flush=True)
-                    elif not ok:
-                        print('    ' + '\n    '.join(failure_excerpt(output)), flush=True)
+                    if f.result()[1] is None:
+                        void.append(f.result()[0])
+                        print(f'VOID {f.result()[2]:6.1f}s {void[-1]}: the host was too slow for a verdict; it runs again, alone, '
+                              'after the others', flush=True)
+                    else:
+                        report(*f.result())
+                for test in [t for t in run if t[1] in void]:
+                    path, ok, secs, output = ex.submit(run_one, *test, cpu_count, processes).result()
+                    report(path, bool(ok), secs, output)
             except BaseException:
                 processes.stop()
                 ex.shutdown(cancel_futures=True)
