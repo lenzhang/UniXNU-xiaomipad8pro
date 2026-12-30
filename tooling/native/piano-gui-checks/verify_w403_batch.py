@@ -70,7 +70,7 @@ PINGS = 40
 APPS = {'Preview': 'Preview', 'Photos': 'Photos', 'QuickTime': 'QuickTime Player'}
 
 # --------------------------------------------------------------------------------------------------------- the tablet's side
-# Sections only carry numbers, states and file names: no address, network name or serial number leaves the tablet.
+# Sections, including command diagnostics and crash filenames, are private to the in-memory graders.
 PRELUDE = r'''
 exec </dev/null
 set -o pipefail
@@ -319,8 +319,8 @@ class Section(str):
     rc = 0
 
     def number(self):
-        found = re.search(r'-?\d+(?:\.\d+)?', self)
-        return float(found[0]) if found else None
+        found = re.match(r'(?:[\w.-]+\s*[:=]\s*)?(-?\d+(?:\.\d+)?)(?=\s|$|Hz)', self, re.I)
+        return float(found[1]) if found else None
 
 
 def parse_sections(text):
@@ -458,6 +458,8 @@ class Steps(dict):
             raise Missing(f'{step}/{name} was not captured') from None
 
 
+# Reports contain only runner-authored text, known states and numeric measurements.
+# Never interpolate arbitrary sections (including filenames and stderr) into a row.
 class Row:
     def __init__(self, key, title):
         self.key, self.title, self.failed, self.void, self.facts = key, title, [], [], []
@@ -520,7 +522,7 @@ def row_p1(d, r):
         r.need(before.get('AutoDeepSleepOnDisplayOff') in ('on', 'off'), '--check does not give the switch')
         r.need(before.get('display_power', '').startswith('on'), 'the lit display is read as off: it would sleep in use')
         r.need(held.get('blocking_activity', 'none') != 'none', 'a held caffeinate assertion does not block sleep')
-        r.fact(f'auto deep sleep {before.get("AutoDeepSleepOnDisplayOff")}, grace {before.get("grace_seconds")} s, blocked by an assertion')
+        r.fact(f'auto deep sleep {before.get("AutoDeepSleepOnDisplayOff")}, blocked by an assertion')
     live = s('rate').number()
     preset = s('preset').number() if s('preset').rc == 0 else None
     if live is None:
@@ -555,7 +557,7 @@ def row_p2(d, r):
     for key in ('en0_full', 'invalid', 'en0_down'):
         r.need(grown[key] == 0, f'{key} grew by {grown[key]}')
     r.need(s('restarts0') == s('restarts1'), 'the firmware restarted during the traffic')
-    r.fact(f'{grown["submitted"]} submitted, {grown["completed"]} completed, power save {s("ps") or "?"}')
+    r.fact(f'{grown["submitted"]} submitted, {grown["completed"]} completed')
 
 
 VDEC = re.compile(r'codec (\S+) (\d+)x(\d+) .*?\bhw (-?\d+) submitted (\d+) frames (\d+) errors (\d+) dropped (\d+) submit-errors (\d+)'
@@ -602,7 +604,7 @@ def row_p5(d, r):
         r.need(s(f'open_{key}').rc == 0, f'{process} does not open')
         r.need(s(f'alive_{key}') == 'same', f'{process} did not stay up')
     crashed = crashes_of(d, *APPS.values())
-    r.need(not crashed, f'crash reports: {", ".join(crashed)}')
+    r.need(not crashed, f'{len(crashed)} new crash reports')
     r.fact(f'gpu-core-count {cores or 0:g}, {len(APPS)} apps up, {len(crashed)} reports')
 
 
@@ -628,10 +630,10 @@ def row_u2(d, r):
     r.need(s('signed').rc == 0, 'PianoTouchKeyboard is not validly signed')
     for mode in OSK_MODES:
         got = s(f'mode_{mode}')
-        r.need(s(f'ask_{mode}').rc == 0 and got == mode, f'asked for {mode}, it reads {got[:40]}')
+        r.need(s(f'ask_{mode}').rc == 0 and got == mode, f'asked for {mode}, mode readback differs')
         r.need(s(f'pid_{mode}') == s('pid0'), f'the keyboard restarted at {mode}')
     crashed = crashes_of(d, CONTRACT['OSK_PROCESS'], 'piano-osk')
-    r.need(not crashed, f'crash reports: {", ".join(crashed)}')
+    r.need(not crashed, f'{len(crashed)} new crash reports')
     r.fact('docked, split and floating read back in one process')
 
 
@@ -646,7 +648,7 @@ def row_u3(d, r):
         r.need(s('trusted').number(), 'the keyboard has no Accessibility grant: both helpers do nothing')
     native = pairs(s('native'))
     r.need(native.get('published') == '1', 'the touch screen is not published')
-    r.need(native.get('errors') == '0', f'touch reports with errors: {native.get("errors")}')
+    r.need(native.get('errors') == '0', 'touch report error count is missing or nonzero')
     r.fact('both helpers in the running keyboard and trusted, touch screen published; the gestures themselves need fingers')
 
 
@@ -655,7 +657,7 @@ def row_u4(d, r):
     if not r.need(s('was').number() is not None, f'{CONTRACT["TOUCH_MODE"]} is not there'):
         return
     for n, want in enumerate((0, 1, 0), 1):
-        r.need(s(f'set{n}').rc == 0 and s(f'get{n}').number() == want, f'step {n}: asked for {want}, it reads {s(f"get{n}")[:40]}')
+        r.need(s(f'set{n}').rc == 0 and s(f'get{n}').number() == want, f'step {n}: asked for {want}, touch mode readback differs')
         pads = s(f'trackpads{n}').number()
         if want:
             r.need(pads, 'no virtual trackpad in the IORegistry in trackpad mode')
@@ -670,7 +672,7 @@ def row_u5(d, r):
         return
     for angle in (0, 90, 180, 270):
         text = s(f'get{angle}')
-        r.need(s(f'set{angle}').rc == 0 and text.number() == angle, f'asked for {angle}, it reads {text[:40]}')
+        r.need(s(f'set{angle}').rc == 0 and text.number() == angle, f'asked for {angle}, rotation readback differs')
     r.need(s('after_bad').number() == 270, '45 degrees was taken')
     log = re.findall(r'rotation -?\d+ -> (\d+) degrees .*volume keys (swapped|native)', s('log'))
     if s('log') == s('log_was') or [angle for angle, _ in log] != ['0', '90', '180', '270']:
@@ -688,11 +690,11 @@ def row_u6(d, r):
     owners = s('owners').split()
     r.need(console in owners, 'PianoMonitor is not running for the console user')
     r.need(all(o == console for o in owners), 'a PianoMonitor runs outside the desktop session (login window)')
-    r.need(not s('login_agents'), f'a login window job starts the monitor: {s("login_agents")}')
+    r.need(not s('login_agents'), 'a login window job starts the monitor')
     r.need(s('signed').rc == 0, 'PianoMonitor.app is not validly signed')
     for part, what in (('PianoLiquidGlassControlCenter', 'control centre'), ('PianoOnboarding', 'onboarding')):
         r.need(part in s('parts'), f'the installed PianoMonitor has no {what}')
-    r.need('unknown' not in s('sockets'), f'the control centre does not look at the unlock daemon\'s socket ({s("sockets")})')
+    r.need('unknown' not in s('sockets'), 'the control centre uses an unknown unlock socket')
     r.need(s('controls').rc == 0 and pairs(s('controls')).get('consistent') == 'yes', 'the service behind the controls is not consistent')
     popups = [step for step in ('base', 'U6', 'end') if d.get_section(step, 'popups').rc == 0]
     r.need(not popups, f'UserNotificationCenter shows a dialog ({", ".join(popups)})')
@@ -702,7 +704,10 @@ def row_u6(d, r):
 def regression_system(d, r):
     b, e = (lambda name: d.get_section('base', name)), (lambda name: d.get_section('end', name))
     cpus = e('cpus').split()
-    r.need(cpus == ['8', '8'], f'CPUs {" of ".join(cpus) or "not read"}')
+    if len(cpus) >= 2 and all(v.isdecimal() for v in cpus[:2]):
+        r.need(cpus[:2] == ['8', '8'], f'CPUs {cpus[0]} of {cpus[1]}')
+    else:
+        r.unmeasured('CPU counts were not read')
     r.need(b('session') and b('session') == e('session'), 'the tablet restarted during the run')
     r.need(e('windowserver').rc == 0 and b('windowserver') == e('windowserver'), 'WindowServer restarted')
     r.need(e('finder').rc == 0 and (e('console').number() or 0) >= 501, 'there is no desktop')
@@ -715,7 +720,7 @@ def regression_crashes(d, r):
         r.unmeasured('the report folder was not read')
         return
     fresh = new_reports(d)
-    r.need(not fresh, f'new reports: {", ".join(fresh)}')
+    r.need(not fresh, f'{len(fresh)} new crash reports')
     panics = [line for line in end.splitlines() if 'panic' in line.lower()]
     r.need(not panics, f'{len(panics)} panic reports since the boot')
     r.fact('0 new crash reports, 0 panics since the boot')
@@ -737,7 +742,7 @@ def regression_gpu(d, r):
 def regression_restored(d, r):
     for name in ('touch_mode', 'rotation', 'osk_mode'):
         one, two = d.get_section('base', name), d.get_section('end', name)
-        r.need(one == two, f'{name} was {one[:40]!r}, is {two[:40]!r}')
+        r.need(one == two, f'{name} was not restored')
     r.fact('touch mode, key rotation and keyboard mode as before the run')
 
 
@@ -814,7 +819,7 @@ def main(argv=None):
     p.add_argument('--fault', action='append', default=[], help='with --mock: a fault of w403_mock_pad.FAULTS')
     p.add_argument('--assume-locked', action='store_true', help='reuse the caller-held lock without releasing it')
     p.add_argument('--lock-owner', help='reuse the caller-held lock after checking its owner text')
-    p.add_argument('--out', type=Path, help='keep result.json (rows, timings and the raw sections) in this new folder')
+    p.add_argument('--out', type=Path, help='save result.json and result.md (summary and timings) in this new folder')
     a = p.parse_args(argv)
     if a.mock:
         from w403_mock_pad import FAULTS, MockPad
@@ -854,9 +859,13 @@ def main(argv=None):
     print(f'W403 {verdict} on {"the simulated tablet" if a.mock else a.pad}: ' + ', '.join(f'{n} {s}' for s, n in count.items())
           + f' in {took:.0f} s')
     if a.out:
-        raw = {step: {n: {'rc': t.rc, 'text': t} for n, t in sections.items()} for step, sections in steps.items()}
-        (a.out / 'result.json').write_text(json.dumps({'verdict': verdict, 'mock': a.mock, 'seconds': round(took, 1), 'rows': rows,
-                                                       'step_seconds': seconds, 'incomplete': notes, 'sections': raw}, indent=1) + '\n')
+        report = {'verdict': verdict, 'mock': a.mock, 'seconds': round(took, 1), 'rows': rows,
+                  'step_seconds': seconds, 'incomplete': notes}
+        (a.out / 'result.json').write_text(json.dumps(report, indent=1) + '\n')
+        lines = [f'# W-403 {verdict} ({"mock" if a.mock else a.pad}, {took:.1f} s)', '']
+        lines.extend(f'- **{r["row"]} {r["status"]}** {r["title"]} — {r["detail"]}' for r in rows)
+        lines.extend(f'- {step} — {why}' for step, why in notes.items())
+        (a.out / 'result.md').write_text('\n'.join(lines) + '\n')
     return {'PASS': 0, 'FAIL': 1, 'VOID': 3}[verdict]
 
 

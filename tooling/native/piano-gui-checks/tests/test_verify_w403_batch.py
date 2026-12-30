@@ -41,7 +41,7 @@ EXPECTED = {
     'video-leaks': {'P4': ('FAIL', 'leaked grew')},
     'no-core-count': {'P5': ('FAIL', 'gpu-core-count')},
     'photos-will-not-open': {'P5': ('FAIL', 'Photos does not open')},
-    'preview-crash': {'P5': ('FAIL', 'Preview-2026'), 'R2': ('FAIL', 'Preview-2026')},
+    'preview-crash': {'P5': ('FAIL', 'new crash reports'), 'R2': ('FAIL', 'new crash reports')},
     'p5-cut-off': {'P5': ('VOID', 'cut off by its time limit')},
     'unlock-daemon-down': {'U1': ('FAIL', 'piano-unlockd is not running')},
     'unlock-check-absent': {'U1': ('FAIL', 'no way back')},
@@ -68,7 +68,7 @@ EXPECTED = {
     'unsigned-PianoMonitor.app': {'U6': ('FAIL', 'not validly signed')},
     'controls-inconsistent': {'U6': ('FAIL', 'not consistent')},
     'monitor-old': {'U6': ('FAIL', 'has no control centre')},
-    'unlock-socket-elsewhere': {'U6': ('FAIL', 'unknown piano-unlock.sock')},
+    'unlock-socket-elsewhere': {'U6': ('FAIL', 'unknown unlock socket')},
     'popup': {'U6': ('FAIL', 'shows a dialog (base, U6, end)')},
     'cpu-lost': {'R1': ('FAIL', '7 of 8')},
     'panic': {'R2': ('FAIL', '1 panic reports')},
@@ -220,6 +220,28 @@ class CommandLine(unittest.TestCase):
             self.assertEqual((kept['verdict'], kept['mock'], len(kept['rows'])), ('PASS', True, 14))
         self.assertEqual(cli('--mock', '--fault', 'wifi-off')[0], 3)
         self.assertEqual(cli('--mock', '--fault', 'wifi-off', '--fault', 'osk-down')[0], 1)
+
+    def test_private_output_stays_in_memory(self):
+        _, steps, notes = run_mock()
+        private = ['SN-HIDDEN1234', 'desk-aB3F', 'aB3F', '192.0.2.77', '2001:db8::42',
+                   ':'.join(['ab', '12'] * 3), 'Hidden Network']
+        noise = 'serial=' + ' '.join(private[:-1]) + ' SSID=' + private[-1]
+        section = runner.Section
+        steps['P1']['check'] = section(steps['P1']['check'].replace('grace_seconds=15', 'grace_seconds=' + noise))
+        steps['P2']['ps'] = section(noise)
+        steps['base'][noise] = section(noise)
+        steps['end']['reports'] = section('folder\nreport Preview-' + noise + '.ips\nreport PianoTouchKeyboard-' + noise + '.ips')
+        steps['end']['cpus'] = steps['end']['rotation'] = section(noise)
+        steps['U2']['mode_split'] = steps['U4']['get1'] = steps['U5']['get90'] = section(noise)
+        steps['U3']['native'] = section('published=1 errors=' + noise)
+        steps['U6']['login_agents'] = steps['U6']['sockets'] = section('unknown ' + noise)
+        with tempfile.TemporaryDirectory() as top, patch.object(runner, 'collect', return_value=(steps, notes, {})):
+            code, out = cli('--mock', '--out', f'{top}/run')
+            self.assertEqual(code, 1)
+            for text in (out, Path(top, 'run/result.json').read_text(), Path(top, 'run/result.md').read_text()):
+                self.assertIn('new crash reports', text)
+                for token in private:
+                    self.assertNotIn(token, text)
 
     def refuse(self, *args, env=None):
         err = io.StringIO()

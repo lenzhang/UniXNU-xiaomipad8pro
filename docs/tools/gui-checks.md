@@ -96,6 +96,8 @@ A live run takes `/tmp/padN.lock` with atomic `mkdir` and releases it on complet
 - `restore_authdb.sh` is only called when the installed copy has a `--check` option, and the login rights are compared before and after.
 - Look and touch are outside this run: how the glass controls look, the unlock pages, the selection handles and the gestures need a picture or fingers.
 
+With `--out DIR`, the runner saves `result.json` and `result.md`. Only graded measurements, timings and runner-generated messages are reported. Raw sections, filenames and device diagnostics stay in memory.
+
 `w403_mock_pad.py` runs the same scripts and graders against stand-in tools. A pass there checks the runner, not the tablet.
 
 ```sh
