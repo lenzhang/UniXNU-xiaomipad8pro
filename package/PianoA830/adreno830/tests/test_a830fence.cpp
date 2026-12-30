@@ -1201,7 +1201,13 @@ void eventSliceAndCounters()
         complete(rig,1);   /* the interrupt wakes the waiter */
     });
     A830WaitStats s{};
+    __atomic_store_n(&native_adreno_fence_notice_us,0,__ATOMIC_RELAXED);
+    const uint64_t slept_us=a830AbsToNs(a830Now())/1000;
     EXPECT(rig->fence.waitNs(1,1000000000ull,&s)==kIOReturnSuccess);
+    /* The interrupt stamped the completion before the wakeup, so the waiter reads its own and not the one before (no retire
+     * pass has stamped here: the fixture's only counts). */
+    const uint64_t notice=__atomic_load_n(&native_adreno_fence_notice_us,__ATOMIC_RELAXED);
+    EXPECT(notice>=slept_us+20000 && notice<=a830AbsToNs(s.returned)/1000);
     complete0.join();
     EXPECT(s.woken==1 && s.blocks==1 && !s.slices);   /* one sleep, 20 ms long, nothing but the interrupt ended it */
     EXPECT(adreno830_gap_event_wakes>=1 && adreno830_gap_slice_wakes==slices_before);

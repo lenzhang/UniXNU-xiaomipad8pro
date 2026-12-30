@@ -11,7 +11,8 @@
  *  - A submit with no manifest, an incomplete one, or one that could not be resolved to pages ("unmanifested") may have written
  *    anywhere: it raises the unmanifested high-water, and every matched query is raised to it (never lower).
  *  - A query for a page the table does not know answers "not matched": the caller keeps today's rule (the ring's newest fence).
- *  - The table is 4 ways x 64 sets. A slot evicted from a set folds its fence into the set's high-water and every slot inserted
+ *  - The table is 8 ways x 256 sets (4 x 64 until 2026-12-30: one 128-page record could fill half of it, and a scanout page that
+ *    is evicted between its write and its flip makes the display wait for everything issued before PROGRAM). A slot evicted from a set folds its fence into the set's high-water and every slot inserted
  *    into that set later inherits it: no fence is ever lost to an eviction, a page that comes back never gets a lower fence.
  *  - A device recovery (epoch change) raises the unmanifested high-water to everything issued so far.
  *  - One ring today (kRings=1): the fields keep the per-ring shape of a later dual ring.
@@ -24,8 +25,9 @@
 #include <stdint.h>
 
 enum : uint32_t {
-    NativeAdrenoSurfaceFenceSets = 64,
-    NativeAdrenoSurfaceFenceWays = 4,
+    NativeAdrenoSurfaceFenceSetBits = 8,
+    NativeAdrenoSurfaceFenceSets = 1u << NativeAdrenoSurfaceFenceSetBits,
+    NativeAdrenoSurfaceFenceWays = 8,
     NativeAdrenoSurfaceFenceRings = 1,
     NativeAdrenoSurfaceFenceMaxWrites = 128,  /* page addresses per record (two per manifest access at most); more makes it incomplete */
     NativeAdrenoSurfaceFenceReadTries = 8
@@ -74,7 +76,7 @@ struct NativeAdrenoSurfaceFenceTable {
 
     static constexpr uint32_t setFor(uint64_t pa)
     {
-        return uint32_t(((pa >> 12) * UINT64_C(0x9E3779B97F4A7C15)) >> 58);   /* top 6 bits: 64 sets */
+        return uint32_t(((pa >> 12) * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - NativeAdrenoSurfaceFenceSetBits));
     }
 
     /* One submit. `pas` are the pages its manifest declared written (BO pages, any alignment: rounded down here), `complete`
@@ -198,6 +200,21 @@ private:
         __atomic_store_n(&s.version, v + 2, __ATOMIC_RELEASE);
     }
 };
+
+/* The driver's one table is 52 KiB, more than the kernel collection's __DATA has to spare: it lives on the heap from the
+ * publish on. Without it every page is unknown, which is the rule for a page the table never saw: the ring's newest fence. */
+static_assert(sizeof(NativeAdrenoSurfaceFenceTable) <= 56 * 1024, "the surface fence table's heap budget");
+static inline void NativeAdrenoSurfaceFenceQuery(const NativeAdrenoSurfaceFenceTable *table, uint64_t firstPa, uint64_t global,
+                                                 NativeAdrenoSurfaceFenceReply *reply)
+{
+    if (table) {
+        table->query(firstPa, global, reply);
+        return;
+    }
+    reply->target = global;
+    reply->writer = 0;
+    reply->matched = reply->unmanifested = 0;
+}
 
 /* The display's pick (NativeGopDisplay::prepareProgrammed; portable so tests/gop_surface_fence_host.cpp runs the same code): given
  * what it already chose (`fenced`/`fence`: today's rule, the ring's newest fence or the ticket) and the provider's answer for the

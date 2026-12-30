@@ -1145,7 +1145,7 @@ int sysctlGpuExtInflight(struct sysctl_oid *oidp,void *,int,struct sysctl_req *r
             value>=2?"jobs past the reserved one in the newest shared slots":"one job per external range");
   return 0;
 }
-extern "C" NativeAdrenoSurfaceFenceTable native_adreno_surface_fence_table;   // NativeAdrenoUserClient.cpp
+extern "C" NativeAdrenoSurfaceFenceTable *native_adreno_surface_fence_table;   // NativeAdrenoUserClient.cpp
 // machdep.piano_surface_sync (read-only): the CPU locks of IOSurfaces the GPU imported (NativeAdrenoSurfaceSync.h), since boot.
 int sysctlSurfaceSync(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
@@ -1673,7 +1673,8 @@ int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
    * gap, waitsplit, frames and surface-fence lines were readable only with `sysctl -b` (the Step 81 runner read "busy:no-fields"). */
   /* The frames: line in its own function (the kext's 384-byte cap on a frame). */
   if(const int be=sysctlGpuFramesLine(req,line,sizeof line))return be;
-  const NativeAdrenoSurfaceFenceStats &sf=native_adreno_surface_fence_table.stats;
+  static const NativeAdrenoSurfaceFenceStats none{};   // before the publish made the table
+  const NativeAdrenoSurfaceFenceStats &sf=native_adreno_surface_fence_table?native_adreno_surface_fence_table->stats:none;
   PianoTemporary<char[256]> surfStorage;   // off the stack: the kext build caps frames at 384 bytes
   if(!surfStorage)return ENOMEM;
   auto &surf=surfStorage.get();

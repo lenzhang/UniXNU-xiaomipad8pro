@@ -681,7 +681,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         for(size_t slot=0;slot<NativeAdrenoSubmitJobs;++slot)   /* each that has the number, from whichever time around */
             if(jobs_[slot].active && jobs_[slot].fence && jobs_[slot].fence==pins->after[i])job->after[slot/64]|=uint64_t(1)<<slot%64;
     /* A reader of the surfaces that finds this fence issued has to find the record of its writes. */
-    if(writes)writes->table->record(writes->pages,writes->count,writes->complete,line_.nextSequence());
+    if(writes && writes->table)writes->table->record(writes->pages,writes->count,writes->complete,line_.nextSequence());
     const uint64_t sequence=line_.issue();
     const uint32_t value=uint32_t(sequence);
     static_assert(uint32_t(NativeAdrenoFenceLine::Entries)>uint32_t(NativeAdrenoSubmitJobs)+8,"every job slot has its entry, and the driver's own");

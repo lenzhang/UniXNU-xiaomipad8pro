@@ -18,6 +18,7 @@
 
 volatile uint32_t adreno830_ext_inflight=0;
 volatile uint64_t adreno830_gap_event_wakes=0,adreno830_gap_slice_wakes=0,adreno830_gap_wait_max_us=0,adreno830_gap_irq_missed=0;
+volatile uint64_t native_adreno_fence_notice_us=0;
 volatile uint32_t adreno830_gap_jobs_peak=0;
 NativeAdrenoFrameLedger native_adreno_frame_ledger;
 void adreno830_status_irq_off(uint32_t) {}
@@ -79,7 +80,7 @@ bool recovering() {return g.gate.closed();}
 uint64_t nowUs() {return gEnv.now/1000;}
 unsigned reaps,gPageAnswers;
 unsigned reapOrphans() {++reaps;return 0;}
-NativeAdrenoSurfaceFenceTable native_adreno_surface_fence_table;
+NativeAdrenoSurfaceFenceTable gSurfaceFences,*native_adreno_surface_fence_table=&gSurfaceFences;
 void IOLog(const char *,...) {}
 }
 volatile uint32_t native_adreno_fault_stats[8],native_adreno_hang_culprits[5];
@@ -119,7 +120,7 @@ struct World {
         }
         for(auto &record:records)record={};
         for(auto &count:native_adreno_hang_culprits)count=0;
-        reaps=0;native_adreno_surface_fence_table={};
+        reaps=0;gSurfaceFences={};
         A830FenceConfig config{};
         config.line=&rig.submit->line();config.memptrs=rig.cp.memptrs(0);
         CHECK(!fence->start(config));
@@ -256,7 +257,7 @@ void oneQueuePays()
     CHECK(std::strstr(event,"open") && std::strstr(event,"pid=501 name=Hog") && std::strstr(event,"replayed=2"));
     const uint32_t next=w.job(App,0,6);                /* the queue itself, too */
     w.rig.cp.run();
-    CHECK(!w.answer(App,next) && w.settled() && reaps==1 && native_adreno_surface_fence_table.stats.recoveries==1);
+    CHECK(!w.answer(App,next) && w.settled() && reaps==1 && gSurfaceFences.stats.recoveries==1);
 }
 
 /* A shader of 8 s that the CP cannot leave: it stands at one word, the cores work, and the desktop's switch is late by 3 s. Nobody loses it. */
@@ -283,7 +284,7 @@ void flips()
 {
     World w;
     constexpr uint64_t Ms=1000000,Page=UINT64_C(0x880000000),Own=UINT64_C(0x890000000);
-    auto &table=native_adreno_surface_fence_table;
+    auto &table=gSurfaceFences;
     NativeAdrenoSurfaceFenceReply r;
     uint64_t issued=0,done=0;
     w.rig.cp.lasts[SubmitRig::Tag+1]=500*Ms;w.rig.cp.lasts[SubmitRig::Tag+2]=Ms;
@@ -312,7 +313,7 @@ void discardedWriter()
 {
     World w;
     constexpr uint64_t Lost=UINT64_C(0x880000000),Kept=UINT64_C(0x890000000),Never=UINT64_C(0x8a0000000);
-    auto &table=native_adreno_surface_fence_table;
+    auto &table=gSurfaceFences;
     NativeAdrenoSurfaceFenceReply r;
     const uint64_t good=w.job(WS,0,1);
     table.record(&Kept,1,true,good);

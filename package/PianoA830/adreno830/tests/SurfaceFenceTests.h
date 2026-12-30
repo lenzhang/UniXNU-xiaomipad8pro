@@ -34,9 +34,9 @@ static std::vector<uint64_t> sameSet(uint64_t pa, size_t count)
 
 static void tableRules()
 {
-    static_assert(NativeAdrenoSurfaceFenceSets == 64 && NativeAdrenoSurfaceFenceWays == 4 && NativeAdrenoSurfaceFenceRings == 1);
+    static_assert(NativeAdrenoSurfaceFenceSets == 256 && NativeAdrenoSurfaceFenceWays == 8 && NativeAdrenoSurfaceFenceRings == 1);
     const uint64_t S = 0x40000000, X = 0x50000000;
-    CHECK(Table::setFor(S) < 64 && Table::setFor(X) < 64);
+    CHECK(Table::setFor(S) < NativeAdrenoSurfaceFenceSets && Table::setFor(X) < NativeAdrenoSurfaceFenceSets);
 
     {   /* The exclusion property: another client's write to PA-X does not raise PA-S's target. */
         auto *t = new Table{};
@@ -89,25 +89,43 @@ static void tableRules()
     }
     {   /* Eviction keeps the set's high-water: a page that comes back never gets a lower fence than anything the set lost. */
         auto *t = new Table{};
-        const auto pages = sameSet(S, 7);
-        for (size_t i = 0; i < 4; ++i) put(*t, pages[i], uint32_t(10 * (i + 1)));
-        CHECK(ask(*t, pages[0], 99).target == 10 && ask(*t, pages[3], 99).target == 40);
-        put(*t, pages[4], 50);   /* evicts pages[0] (fence 10), the least recently written */
+        constexpr uint32_t W = NativeAdrenoSurfaceFenceWays;
+        const auto pages = sameSet(S, W + 3);
+        const uint64_t newest = 10 * (W + 1), global = newest + 100;
+        for (uint32_t i = 0; i < W; ++i) put(*t, pages[i], 10 * (i + 1));
+        CHECK(!t->stats.evictions);
+        for (uint32_t i = 0; i < W; ++i) CHECK(ask(*t, pages[i], global).target == 10 * (i + 1));
+        put(*t, pages[W], newest);   /* evicts pages[0] (fence 10), the least recently written */
         CHECK(t->stats.evictions == 1);
-        CHECK(!ask(*t, pages[0], 99).matched);
-        CHECK(ask(*t, pages[1], 99).target == 20 && ask(*t, pages[4], 99).target == 50);
+        CHECK(!ask(*t, pages[0], global).matched);
+        CHECK(ask(*t, pages[1], global).target == 20 && ask(*t, pages[W], global).target == newest);
         put(*t, pages[0], 5);   /* back with an older fence than it was evicted with */
-        CHECK(ask(*t, pages[0], 99).target >= 10);
+        CHECK(ask(*t, pages[0], global).target >= 10);
         /* A page that never had a slot inherits the set's high-water too (pages[1] fence 20 was evicted by pages[0]'s return). */
-        put(*t, pages[5], 3);
-        CHECK(ask(*t, pages[5], 99).target >= 20);
-        put(*t, pages[6], 60);
-        CHECK(ask(*t, pages[6], 99).target == 60);
+        put(*t, pages[W + 1], 3);
+        CHECK(ask(*t, pages[W + 1], global).target >= 20);
+        /* Fences are issued in order, so a real record is never raised by what the set lost: an eviction costs a miss, not a wait
+         * for a stranger's fence. */
+        put(*t, pages[W + 2], newest + 10);
+        CHECK(ask(*t, pages[W + 2], global).target == newest + 10);
         /* The newest write of a still-resident page is unaffected by evictions elsewhere. */
-        CHECK(ask(*t, pages[4], 99).target == 50);
+        CHECK(ask(*t, pages[W], global).target == newest);
         /* Pages of other sets are not touched. */
         put(*t, X, 77);
-        CHECK(Table::setFor(X) == Table::setFor(pages[0]) || ask(*t, X, 99).target == 77);
+        CHECK(Table::setFor(X) == Table::setFor(pages[0]) || ask(*t, X, global).target == 77);
+        delete t;
+    }
+    {   /* A scanout page outlives a busy background: six records of 128 other pages, as many as the old 256 slots held three times. */
+        auto *t = new Table{};
+        put(*t, S, 1);
+        uint64_t fence = 1, next = 0x80000000;
+        for (unsigned job = 0; job < 6; ++job) {
+            std::vector<uint64_t> pas(NativeAdrenoSurfaceFenceMaxWrites);
+            for (auto &pa : pas) {pa = next; next += 4096;}
+            t->record(pas.data(), uint32_t(pas.size()), true, ++fence);
+        }
+        const Reply r = ask(*t, S, fence);
+        CHECK(r.matched && r.target == 1 && !t->stats.evictions);
         delete t;
     }
     {   /* Recovery: a new epoch raises the unmanifested high-water to everything issued so far, once per epoch. */
@@ -146,7 +164,7 @@ static void tableRules()
 static void concurrentReads()
 {
     auto *t = new Table{};
-    const auto pages = sameSet(0x40000000, 9);
+    const auto pages = sameSet(0x40000000, 2 * NativeAdrenoSurfaceFenceWays + 1);
     std::atomic<bool> stop{false};
     std::atomic<uint32_t> published{0};
     std::atomic<unsigned> bad{0};
@@ -199,8 +217,14 @@ static int wireThrough()
     p.execbuf.enableSurfaceGeneration();
     /* Several jobs in flight at once (machdep.piano_gpu_ext_inflight), as WindowServer's and an app's jobs are. */
     __atomic_store_n(&adreno830_ext_inflight, 6u, __ATOMIC_RELAXED);
-    std::memset(&native_adreno_surface_fence_table, 0, sizeof(native_adreno_surface_fence_table));
-    Table &table = native_adreno_surface_fence_table;
+    /* As before the publish: a query without a table answers today's rule. */
+    CHECK(!native_adreno_surface_fence_table);
+    Reply none{};
+    NativeAdrenoSurfaceFenceQuery(nullptr, 0x40000000, 12, &none);
+    CHECK(!none.matched && !none.unmanifested && !none.writer && none.target == 12);
+    static Table fences;
+    native_adreno_surface_fence_table = &fences;
+    Table &table = fences;
 
     const uint64_t ib = allocMapped(p.client, 4096, Base);
     const uint64_t background = allocMapped(p.client, 4096, Base + 0x1000);

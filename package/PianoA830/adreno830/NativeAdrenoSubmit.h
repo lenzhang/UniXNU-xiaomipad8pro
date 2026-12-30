@@ -10,7 +10,7 @@
 struct NativeAdrenoSurfaceFenceTable;
 /* The pages a job declares written: its record is there before anybody can find its fence issued. */
 struct NativeAdrenoSurfaceWrites {
-    NativeAdrenoSurfaceFenceTable *table;
+    NativeAdrenoSurfaceFenceTable *table;   /* null before the publish made it: nothing is recorded */
     const uint64_t *pages;
     uint32_t count;
     bool complete;

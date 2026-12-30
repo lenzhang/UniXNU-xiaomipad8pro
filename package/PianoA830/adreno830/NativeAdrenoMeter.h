@@ -25,9 +25,8 @@ extern uint64_t (*native_adreno_vm_now_us)(void);                         /* Nat
  * or not; the counters are declared in Adreno830Status.h beside the gpu-gap family): [0] the calls, [1] the calls whose fence had
  * already passed (the fast path: no sleep), [2] the sum of the time the caller slept in the ring's completion wait, [3] its
  * longest, [4] the sum from the completion's notice to the waiter's return to user space, [5] its longest. The notice is
- * native_adreno_fence_notice_us, the retire path's stamp of the latest completion (one relaxed store in
- * native_adreno_retire_completed; the fence interrupt's own stamp is not reachable from the shell). [4]/[5] count only a call
- * that slept with the notice at or after its first sleep's start and at or before its return; a completion between the wake and
+ * native_adreno_fence_notice_us, the stamp of the latest completion (A830Fence::signal, before it wakes the waiters; the retire pass
+ * while the interrupt is off). [4]/[5] count only a call whose fence passed and that slept with the notice at or after its first sleep's start and at or before its return; a completion between the wake and
  * the read leaves the figure out, as a missing one does. */
 }
 /* Raises a longest-so-far figure. */

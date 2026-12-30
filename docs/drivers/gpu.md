@@ -367,6 +367,16 @@ only, and jobs of different rings end in any order, so the fence counts as retir
 short frame behind another program's long job is drawn early and flips after that job. The CP's 32-bit fence word
 still drives wakeups. Completion for these acquires uses the full sequence. Direct leases keep their producer proof.
 
+The table holds 256 sets of 8 pages on the heap (64 of 4 in static data until 2026-12-30). An evicted page is a miss: its flip waits for
+the PROGRAM watermark, so for other programs' work too. Sequences only grow, so a page is never raised by what its set lost. Only the
+display asks this table; a program's own `WaitFence` does not. The `evictions` of the `surface fence:` line counts pages and `records`
+counts submits, up to 128 pages each: their quotient is no rate, `queries` against `matched` is what the display sees.
+
+In the `waitsplit:` line `notice_sum_us` and `notice_max_us` are the time from a completion to the return of the `WaitFence` that slept for
+it. Until 2026-12-30 the only stamp was the retire pass's, a thread call after the wakeup: a caller that returned before it was measured from
+the previous completion, and a wait that timed out counted too, so older readings hold GPU run time. The interrupt now stamps before it
+wakes anybody, and only a fence that passed counts.
+
 A fence passes when a recovery gives its job up, too. The query then answers `NativeAdrenoAbiFenceDiscarded`, for the page's writer or for a
 later job without a complete manifest (after a recovery that is the last one issued). The display asks again after its wait and before a
 direct lease, refuses the frame and keeps the one on the panel until the next swap.

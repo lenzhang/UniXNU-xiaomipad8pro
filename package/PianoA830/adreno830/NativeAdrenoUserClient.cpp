@@ -99,8 +99,9 @@ extern "C" {volatile uint32_t native_adreno_method_stats[NativeAdrenoMethodSubmi
 extern "C" {volatile uint32_t native_adreno_map_fail[6][2];}
 /* {count, last size KiB, last end MiB} of the mappings that fell outside their client's window. */
 extern "C" {volatile uint32_t native_adreno_window_overflow[3];}
-/* UniXNU-piano (2026-12-15, per-surface GPU fence): every client's write sets, one table (NativeAdrenoSurfaceFence.h). */
-extern "C" {NativeAdrenoSurfaceFenceTable native_adreno_surface_fence_table;}
+/* UniXNU-piano (2026-12-15, per-surface GPU fence): every client's write sets, one table (NativeAdrenoSurfaceFence.h),
+ * allocated once before the service is published and never freed. */
+extern "C" {NativeAdrenoSurfaceFenceTable *native_adreno_surface_fence_table=nullptr;}
 extern "C" int proc_selfpid(void);
 /* Adreno740 a8a41de (MIT): bounded per-kind rows of {word count, caller PID, payload}. Allocate on first use. */
 extern "C" {
@@ -1206,7 +1207,7 @@ __attribute__((noinline)) IOReturn NativeAdrenoUserClient::submitResumed(const N
     if(transient_bytes>pinned_bytes)return SUBMIT_REFUSE_CHARGE(kIOReturnBadArgument,transient_bytes,pinned_bytes);
     uint32_t fence=0,retry=0;
     used_=true;
-    const NativeAdrenoSurfaceWrites writes{&native_adreno_surface_fence_table,surface_pas_,surface_count_,
+    const NativeAdrenoSurfaceWrites writes{native_adreno_surface_fence_table,surface_pas_,surface_count_,
         surface_manifest_ && surface_complete_};
 #ifdef ADRENO830_MACOS
     NativeAdrenoSubmitRefusal refused{};refused.index=UINT32_MAX;

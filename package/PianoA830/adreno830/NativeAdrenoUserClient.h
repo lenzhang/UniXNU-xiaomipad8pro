@@ -74,7 +74,7 @@ extern "C" volatile uint32_t native_adreno_wc_enabled;
 /* {count, last size KiB, last end MiB} of the BoMaps refused for falling outside a client's window, for the ramoops meter line (M14 P0). */
 extern "C" volatile uint32_t native_adreno_window_overflow[3];
 /* Per-surface GPU fence (NativeAdrenoSurfaceFence.h): the write sets of every client's submits; PianoA830's "native-adreno-surface-fences-v2" reads it. */
-extern "C" NativeAdrenoSurfaceFenceTable native_adreno_surface_fence_table;
+extern "C" NativeAdrenoSurfaceFenceTable *native_adreno_surface_fence_table;
 /* GetTimestamp's source: the counter that jobs write (CP_REG_TO_MEM of CP_ALWAYS_ON_COUNTER), at the time of the call (A830Clock.h). */
 struct NativeAdrenoTimestamp {
     const void *cookie;

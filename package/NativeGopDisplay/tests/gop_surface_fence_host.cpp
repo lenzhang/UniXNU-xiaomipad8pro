@@ -415,7 +415,7 @@ int checkModel()
     const auto post = runCheck(after, ringAfter, 7 * kMs, kSurface, pick.fence, pickReply.global);
     CHECK(!post.early && post.advanced && !post.unknown);
 
-    // 5. Eviction between pick and flip: fill all 4 ways of kSurface's set with other pages -> unmatched -> unknown.
+    // 5. Eviction between pick and flip: fill every way of kSurface's set with other pages -> unmatched -> unknown.
     Provider evicted = base;
     const uint32_t targetSet = NativeAdrenoSurfaceFenceTable::setFor(kSurface);
     uint32_t inserted = 0;

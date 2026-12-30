@@ -325,6 +325,7 @@ void A830Fence::signal(uint64_t irqAt)
 {
     const uint64_t observedAt=a830Now();
     __atomic_fetch_add(&irq_seq_,1u,__ATOMIC_RELAXED);
+    __atomic_store_n(&native_adreno_fence_notice_us,a830AbsToNs(observedAt)/1000,__ATOMIC_RELAXED);   /* before any waiter wakes */
     signalled();
     noteSeen(mark());   /* the lost-interrupt detector's mark: a completion past it came without its interrupt */
     publishFencePage();
