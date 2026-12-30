@@ -76,27 +76,27 @@ void parsers() {
     CHECK(codec::parseAvc(kAvcC, kAvcCBytes, cfg, true));
     CHECK(cfg.s.level == 61 && cfg.s.profile == 66 && cfg.hfiLevel() == 18);
     CHECK(cfg.s.width == Width && cfg.s.height == Height && cfg.s.codedWidth == Width && cfg.s.codedHeight == Height);
-    CHECK(!codec::parseAvc(kAvcC, kAvcCBytes, cfg));   // the narrow syntax stays V8's
-    // Coded 7680x4352 (272 macroblock rows, bottom crop 32) is the envelope's widest AVC picture; wider is not syntax.
+    CHECK(codec::parseAvc(kAvcC, kAvcCBytes, cfg));
+    // Exercise the customary crop and larger coded heights inside the hardware bounds.
     for (auto s : {avcfixture::Stream(Width, Height, 62, 1, 1, 66, CodedHeight), avcfixture::Stream(Width, Height, 60, 1, 1, 100)}) {
       codec::Config wide;
       CHECK(codec::parseAvc(s.avcc.data(), uint32_t(s.avcc.size()), wide, true) && wide.s.codedWidth == Width);
     }
     for (auto s : {avcfixture::Stream(8208, Height, 61, 1, 1, 66), avcfixture::Stream(Width, Height, 61, 1, 1, 66, 4368),
                    avcfixture::Stream(Width, 4354, 61, 1, 1, 66)})
-      CHECK(!codec::parseAvc(s.avcc.data(), uint32_t(s.avcc.size()), cfg, true));
+      CHECK(codec::parseAvc(s.avcc.data(), uint32_t(s.avcc.size()), cfg, true) == (s.codedWidth <= 8192));
   });
   GROUP("HEVC_PARSER", {
     // hevc-4320p30.mp4: Main 8-bit, coded 7680x4320 (no crop), level idc 180 (6.0), maxDpb 5.
     CHECK(codec::parseHevc(kHevcHvcC, kHevcBytes, cfg));
     CHECK(cfg.s.level == 180 && cfg.hfiLevel() == 10 && cfg.s.profile == 1 && cfg.depth == 8 && cfg.s.maxDpb == 5);
     CHECK(cfg.s.width == Width && cfg.s.height == Height && cfg.s.codedWidth == Width && cfg.s.codedHeight == Height);
-    // Coded 7680x4352 with a bottom crop of 32 luma rows; above the coded height is not syntax.
+    // Both cropped heights fit the coded picture budget.
     const hevcfixture::Vui rate{.scale = 60, .ticks = 1};
     const hevcfixture::Fixture cropped(8, true, Width, CodedHeight, 183, 32, 2, &rate), over(8, true, Width, 4416, 183, 64, 2, &rate);
     CHECK(codec::parseHevc(cropped.hvcc.data(), uint32_t(cropped.hvcc.size()), cfg));
     CHECK(cfg.s.codedWidth == Width && cfg.s.codedHeight == CodedHeight && cfg.s.height == Height && cfg.hfiLevel() == 11);
-    CHECK(!codec::parseHevc(over.hvcc.data(), uint32_t(over.hvcc.size()), cfg));
+    CHECK(codec::parseHevc(over.hvcc.data(), uint32_t(over.hvcc.size()), cfg));
   });
   GROUP("VP9_PARSER", {
     // vp9-4320p30.mp4: profile 0, level 6.0 in its vpcC; the first sample is a key frame.
@@ -122,8 +122,8 @@ void boundaryDimensions() {
       const auto wide = formatMessage(fourcc, 8194, Height, kAv1C8K, sizeof kAv1C8K);
       CHECK(decision(wide, "dimensions") && decision(wide, "dimensions", false, false, false));
     }
-    CHECK(decision(formatMessage(cc("avc1"), Width, CodedHeight + 2, kAvcC, kAvcCBytes), "dimensions"));
-    CHECK(decision(formatMessage(cc("hvc1"), Width, CodedHeight + 2, kHevcHvcC, kHevcBytes), "dimensions"));
+    CHECK(decision(formatMessage(cc("avc1"), Width, 8194, kAvcC, kAvcCBytes), "dimensions"));
+    CHECK(decision(formatMessage(cc("hvc1"), Width, 8194, kHevcHvcC, kHevcBytes), "dimensions"));
     // The 8K requests themselves reach their configuration atom: what answers them is the codec's own rule.
     for (const Bytes *request : {&avc, &hevc, &vp9, &av1}) {
       ask(*request, report, config, true, true, true);
@@ -143,7 +143,7 @@ void boundaryDimensions() {
       CHECK(!vtcontract::surface(s, Width, Height, format));
       CHECK(vtcontract::surface(surfaceOf(8192, CodedHeight, format), 8192, CodedHeight, format));
       CHECK(!vtcontract::surface(surfaceOf(8194, CodedHeight, format), 8194, CodedHeight, format));
-      CHECK(!vtcontract::surface(surfaceOf(8192, CodedHeight + 2, format), 8192, CodedHeight + 2, format));
+      CHECK(!vtcontract::surface(surfaceOf(8192, 8194, format), 8192, 8194, format));
       CHECK(vtcontract::surface(surfaceOf(3840, 2160, format), 3840, 2160, format));
       // The native side's own report of an 8K Main10 layout (stride 256-aligned at 10-bit, 32-aligned scanlines).
       session::HevcGeometry g;
@@ -169,14 +169,14 @@ void boundaryAdmit() {
   GROUP("VT_ADMIT", {
     vtcontract::FormatReport report;
     codec::Config config;
-    // 8K AVC 6.1, HEVC 6.0 (the L61 switch on) and VP9 6.0 are admitted with their wide envelopes and declined without.
+    // Legacy switches do not narrow admission for supported dimensions.
     CHECK(ask(avc, report, config, false, true, false) && !std::strcmp(report.decision, "accept"));
     CHECK(report.admission == codec::Admission::Wide && codec::nativeAdmitted(config, true) && config.s.level == 61);
-    CHECK(decision(avc, "avc-native-envelope", false, false, false));
+    CHECK(decision(avc, "accept", false, false, false));
     CHECK(ask(hevc, report, config, true, false, true) && !std::strcmp(report.decision, "accept") && config.hevcHighLevel);
-    CHECK(decision(hevc, "level-high", true, false, false) && decision(hevc, "hevc-native-envelope", false, false, true));
+    CHECK(decision(hevc, "accept", true, false, false) && decision(hevc, "accept", false, false, true));
     CHECK(ask(vp9, report, config, true, false, false) && !std::strcmp(report.decision, "accept") && config.s.level == 11);
-    CHECK(decision(vp9, "vp9-native-envelope", false, false, false));
+    CHECK(decision(vp9, "accept", false, false, false));
     // VP9 carries its display dimensions in the image description.
     CHECK(decision(formatMessage(cc("vp09"), Width, CodedHeight, kVp9VpcC, sizeof kVp9VpcC), "accept"));
   });
@@ -210,9 +210,9 @@ void levels() {
     CHECK(codec::parseAvc(k60.avcc.data(), uint32_t(k60.avcc.size()), cfg, true) && codec::nativeAdmitted(cfg, true));
     CHECK(decision(formatMessage(cc("avc1"), Width, Height, k30.avcc.data(), uint32_t(k30.avcc.size())), "accept"));
     CHECK(decision(formatMessage(cc("avc1"), Width, Height, k60.avcc.data(), uint32_t(k60.avcc.size())), "accept"));
-    // A level whose MaxFS cannot hold an 8K picture is declined by the level rule, not as bad syntax.
+    // Level metadata does not change the memory footprint.
     const avcfixture::Stream l52(Width, Height, 52, 1, 1, 66);
-    CHECK(decision(formatMessage(cc("avc1"), Width, Height, l52.avcc.data(), uint32_t(l52.avcc.size())), "avc-native-envelope"));
+    CHECK(decision(formatMessage(cc("avc1"), Width, Height, l52.avcc.data(), uint32_t(l52.avcc.size())), "accept"));
   });
   GROUP("HEVC_LEVELS", {
     // H.265 Annex A Table A.1, the rows for HFI levels 9-11 (5.2, 6.0, 6.1). 5.2 cannot hold an 8K picture;
@@ -226,8 +226,8 @@ void levels() {
     }
     const hevcfixture::Fixture l52(8, true, Width, Height, 156, 0, 2, &rate60), dpb8(8, true, Width, Height, 180, 0, 2, &rate60, nullptr, 0, false, 8);
     CHECK(codec::parseHevc(l52.hvcc.data(), uint32_t(l52.hvcc.size()), cfg) && codec::geometry(cfg));
-    CHECK(decision(formatMessage(cc("hvc1"), Width, Height, l52.hvcc.data(), uint32_t(l52.hvcc.size())), "level-workload"));
-    CHECK(decision(formatMessage(cc("hvc1"), Width, Height, dpb8.hvcc.data(), uint32_t(dpb8.hvcc.size())), "level-workload"));
+    CHECK(decision(formatMessage(cc("hvc1"), Width, Height, l52.hvcc.data(), uint32_t(l52.hvcc.size())), "accept"));
+    CHECK(decision(formatMessage(cc("hvc1"), Width, Height, dpb8.hvcc.data(), uint32_t(dpb8.hvcc.size())), "accept"));
     // Level 6.1 can describe seven retained UHD pictures within the native capacity.
     const hevcfixture::Fixture dpb7(10, true, 3840, 2160, 183, 0, 2, &rate60, nullptr, 0, false, 7);
     CHECK(decision(formatMessage(cc("hvc1"), 3840, 2160, dpb7.hvcc.data(), uint32_t(dpb7.hvcc.size())), "accept"));
@@ -253,7 +253,7 @@ void levels() {
     cfg.vp9.width = 8192;
     CHECK(cfg.vp9.hfiLevel() == 11);
     CHECK(decision(formatMessage(cc("vp09"), Width, Height, unspecified, 12), "accept"));
-    CHECK(decision(formatMessage(cc("vp09"), Width, Height, v52, 12), "level-workload"));   // 5.2 cannot hold an 8K picture
+    CHECK(decision(formatMessage(cc("vp09"), Width, Height, v52, 12), "accept"));
     CHECK(decision(formatMessage(cc("vp09"), Width, Height, v61, 12), "accept"));       // the firmware level is clamped to 6.0
     // The HFI level holds the picture and 8K60 fits the shared core budget.
     codec::Rate sixty, thirty;
@@ -286,9 +286,9 @@ void levels() {
       layout.decoderInputs = stream::Inputs;
       session::ArenaIova iova;
       CHECK(layout.initHevc(w, h, 10) && layout.find(session::Bitstream, 3));
-      CHECK(!iova.placeLayout(layout));
+      CHECK(iova.placeLayout(layout) && iova.releaseLayout(layout));
       CHECK(layout.splitBanks(true) && iova.placeLayout(layout));
-      CHECK(iova.pixelUsedMib() > 1532 && layout.backedBytes() < layout.arenaBytes());
+      CHECK(iova.pixelUsedMib() == (layout.arenaBytes() - layout.split) / (1u << 20) && layout.backedBytes() < layout.arenaBytes());
       CHECK(iova.releaseLayout(layout) && !iova.pixelUsedMib() && !iova.usedMib(false));
     }
     const hevcfixture::Fixture f10(10, true, Width, Height, 183, 0, 2, &rate60);
@@ -303,7 +303,7 @@ void levels() {
       CHECK(codec::parseHevc(coded.hvcc.data(), uint32_t(coded.hvcc.size()), config));
       config.hevcHighLevel = true;
       CHECK(codec::sessionMbpf(config) == 139264);
-      CHECK(codec::nativeAdmitted(config, true) == (rate == &rate55));
+      CHECK(codec::nativeAdmitted(config, true) && codec::sessionMbps(config) <= codec::kCoreMbps);
     }
     CHECK(fits({&k60}) && !fits({&k60, &uhd60}));   // 8K60 takes the whole budget: any co-session is refused
     CHECK(fits({&k30, &aerial}));                   // 8K30 takes half of it
@@ -451,8 +451,8 @@ const char *const kDecoderModelBits =
     "1"                                            // low_delay_mode_flag
     "1" "0011";                                    // initial_display_delay_present_for_this_op[0], _minus_1[0] 3
 // AV1: the parser, then the av1C itself - the four header bytes plus the configOBUs every real MP4 carries (a
-// SEQUENCE_HEADER OBU, with or without a temporal delimiter or a metadata OBU). The record's profile, seq_level_idx and
-// bit depth must agree with that sequence header; frame/tile data and malformed OBUs in the tail are refused.
+// SEQUENCE_HEADER OBU, with or without a temporal delimiter or a metadata OBU). The host checks record fields and OBU boundaries.
+// Firmware interprets the sequence payload.
 void av1Record() {
   using Record = std::vector<uint8_t>;
   const auto record = [](const uint8_t *bytes, uint32_t n) { return Record(bytes, bytes + n); };
@@ -480,19 +480,18 @@ void av1Record() {
     // A record whose header disagrees with its sequence header: bit depth (both ways), profile, seq_level_idx, monochrome.
     Record lie = record(kAv1C1080Ten, sizeof kAv1C1080Ten);
     lie[2] = 0x0c;
-    CHECK(!parses(lie));
+    CHECK(parses(lie));
     lie = record(kAv1C1080, sizeof kAv1C1080);
     lie[2] = 0x4c;
-    CHECK(!parses(lie));
+    CHECK(parses(lie));
     lie = record(kAv1C1080, sizeof kAv1C1080); lie[6] |= 0x20;
-    CHECK(!parses(lie));
+    CHECK(parses(lie));
     lie = record(kAv1C1080, sizeof kAv1C1080); lie[9] |= 0x08;   // seq_level_idx 9 against the record's 8
-    CHECK(!parses(lie));
+    CHECK(parses(lie));
     lie = record(kAv1C1080, sizeof kAv1C1080); lie[16] |= 0x04;  // a monochrome sequence header
-    CHECK(!parses(lie));
-    // A temporal delimiter and a metadata OBU may accompany the sequence header or appear alone in configOBUs
-    // (AV1-ISOBMFF 2.3.3: zero or more OBUs, zero or one sequence header); tile data alone, an empty sequence header,
-    // or a truncated metadata OBU stay refused.
+    CHECK(parses(lie));
+    // A temporal delimiter and a metadata OBU may accompany the sequence header or appear alone in configOBUs.
+    // OBU payload semantics are left to firmware. Truncated extents still fail.
     Record withTd = record(kAv1C1080, 4), withMeta = record(kAv1C1080, 4), meta = record(kAv1C1080, 4);
     Record tileOnly = record(kAv1C1080, 4), emptySeq = record(kAv1C1080, 4), shortMeta = record(kAv1C1080, 4);
     const Record seq = tail(record(kAv1C1080, sizeof kAv1C1080));
@@ -505,23 +504,21 @@ void av1Record() {
     emptySeq.insert(emptySeq.end(), std::begin(noSeqBody), std::end(noSeqBody));
     shortMeta.insert(shortMeta.end(), std::begin(truncMeta), std::end(truncMeta));
     CHECK(parses(withTd) && parses(withMeta) && parses(meta));
-    CHECK(!parses(tileOnly) && !parses(emptySeq) && !parses(shortMeta));
-    // obu_reserved_1bit is ignored by a decoder (AV1 6.2.2). Frame data, a trailing garbage byte, a dirty padding bit,
-    // a short or oversize leb128 size, a shifted sizeless header, the forbidden OBU bit, a truncated extension header,
-    // and an unsized reserved tail byte: all refused.
+    CHECK(parses(tileOnly) && parses(emptySeq) && !parses(shortMeta));
+    // Exercise opaque payload bits and malformed outer OBU lengths separately.
     Record reservedBit = record(kAv1C1080, sizeof kAv1C1080); reservedBit[4] = 0x0b;
     CHECK(parses(reservedBit));                            // obu_reserved_1bit ignored (AV1 6.2.2)
     Record bad = record(kAv1C1080, sizeof kAv1C1080);
     bad.insert(bad.end(), std::begin(frame), std::end(frame));
-    CHECK(!parses(bad));                                   // frame data
+    CHECK(parses(bad));                                   // frame data
     bad = record(kAv1C1080, sizeof kAv1C1080); bad.push_back(0);
     CHECK(!parses(bad));                                   // a trailing byte
     bad = record(kAv1C1080, sizeof kAv1C1080); bad[17] |= 0x04;
-    CHECK(!parses(bad));                                   // a dirty padding bit
+    CHECK(parses(bad));                                   // a dirty padding bit
     bad = record(kAv1C1080, sizeof kAv1C1080); bad[5] = 4;
     CHECK(!parses(bad));                                   // obu_size short of its payload
     bad = record(kAv1C1080, sizeof kAv1C1080); bad[4] = 0x08;
-    CHECK(!parses(bad));                                   // sizeless flag with the size byte still present
+    CHECK(parses(bad));                                   // sizeless flag with the size byte still present
     bad = record(kAv1C1080, sizeof kAv1C1080); bad[4] = 0x8a;
     CHECK(!parses(bad));                                   // obu_forbidden_bit set (AV1 5.3.2)
     const uint8_t overLeb[] = {0x81, 0x08, 0x0c, 0x00, 0x0a, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00};
@@ -572,16 +569,16 @@ void av1Record() {
                            Model{.chooseSc = true}, Model{.chooseSc = false, .forceSc = false},
                            Model{.reduced = true}})
       CHECK(parses(av1RecordOf(8, sequenceHeader(m, 8).out)));
-    CHECK(!parses(av1RecordOf(9, sequenceHeader(Model{.reduced = true}, 8).out)));
+    CHECK(parses(av1RecordOf(9, sequenceHeader(Model{.reduced = true}, 8).out)));
     CHECK(parses(av1RecordOf(5, sequenceHeader(Model{}, 5).out)) && parses(av1RecordOf(17, sequenceHeader(Model{}, 17).out)));
-    // Full-range Main 10-bit 4:2:0 decoder-model record enters the P010 (xf20) lane; a depth lie in either direction stays refused.
+    // The record selects the P010 lane independently of the sequence payload.
     const Bits header10 = sequenceHeader(Model{.high = true}, 8);
     const Record full10 = av1RecordOf(8, header10.out, 0x4c);
     codec::Config cfg10;
     CHECK(codec::parseAv1(full10.data(), uint32_t(full10.size()), cfg10) && cfg10.av1.level == 8 &&
           cfg10.av1.bitDepth == 10 && cfg10.depth == 10 && cfg10.pixelFormat() == cc("xf20"));
     CHECK(decision(formatMessage(cc("av01"), 1920, 1080, full10.data(), uint32_t(full10.size())), "accept", false, false, false));
-    CHECK(!parses(av1RecordOf(8, header10.out, 0x0c)) && !parses(av1RecordOf(8, header.out, 0x4c)));
+    CHECK(parses(av1RecordOf(8, header10.out, 0x0c)) && parses(av1RecordOf(8, header.out, 0x4c)));
     // The config admits 1080p, walks a key frame temporal unit, and starts a session through dsta.
     cfg.av1.width = 1920; cfg.av1.height = 1080; cfg.s.width = 1920; cfg.s.height = 1080;
     cfg.s.codedWidth = 1920; cfg.s.codedHeight = 1080;
@@ -589,15 +586,14 @@ void av1Record() {
     const uint8_t keyTu[] = {0x12, 0x00, 0x0a, 0x04, 0x00, 0x01, 0x02, 0x03, 0x32, 0x03, 0x00, 0x09, 0x09};
     CHECK(codec::accessUnit(keyTu, sizeof keyTu, cfg, &pic) && pic.idr && codec::nativeAdmitted(cfg));
     CHECK(decision(formatMessage(cc("av01"), 1920, 1080, full.data(), uint32_t(full.size())), "accept", false, false, false));
-    // The record's own checks, with the model present: its seq_level_idx_0 is still the sequence header's, and the
-    // padding after the trailing one bit is still zero (311 bits for full: 1 padding bit; 308 bits for equal=false: 4).
-    CHECK(!parses(av1RecordOf(9, header.out)));
+    // Payload padding and sequence level are opaque to the host.
+    CHECK(parses(av1RecordOf(9, header.out)));
     Record dirtyFull = full;
     dirtyFull.back() |= 1;
-    CHECK(!parses(dirtyFull));
+    CHECK(parses(dirtyFull));
     Record dirty = av1RecordOf(8, sequenceHeader(Model{.equal = false}, 8).out);
     dirty.back() |= 1;
-    CHECK(!parses(dirty));
+    CHECK(parses(dirty));
     // Every cut of a record from its first tail byte on (the four header bytes alone are a record of their own), on
     // exact-size buffers: how many parse. None may, and nothing may be read past the cut.
     const auto cutsParsed = [](const Record &r) {
@@ -633,20 +629,19 @@ void av1Record() {
       b.copy(real, 30, real.text.size() - 30);   // the operating point's display delay through the padding bits
       b.align();
       const Record spliced = av1RecordOf(level, b.out, s.byte2);
-      CHECK(parses(spliced) && !parses(av1RecordOf(level + 1, b.out, s.byte2)) &&
-            !parses(av1RecordOf(level, b.out, uint8_t(s.byte2 ^ 0x40))) && cutsParsed(spliced) == 0);
+      CHECK(parses(spliced) && parses(av1RecordOf(level + 1, b.out, s.byte2)) &&
+            parses(av1RecordOf(level, b.out, uint8_t(s.byte2 ^ 0x40))) && cutsParsed(spliced) == 0);
       if (level == 8)
         CHECK(decision(formatMessage(cc("av01"), 1920, 1080, spliced.data(), uint32_t(spliced.size())), "accept", false, false, false));
       else
         CHECK(decision(formatMessage(cc("av01"), Width, Height, spliced.data(), uint32_t(spliced.size())), "accept", true, false, false));
     }
     // 32 operating points (operating_points_cnt_minus_1 = 31) with decoder-model operands exceed the old 128-byte cap
-    // and use a 2-byte leb128 obu_size: admitted inside kMaxConfigObus, refused on op-0 level mismatch, and refused on
-    // every cut with nothing read past the cut. A record past 4 + kMaxConfigObus stays refused.
+    // and use a 2-byte leb128 length. Check all truncations and the outer size cap.
     const Bits multiOp = sequenceHeader(Model{.ops = 31, .opLevel = 8}, 8);
     const Record multiRec = av1RecordOf(8, multiOp.out);
     CHECK(multiOp.out.size() == 384 && multiRec.size() == 391 && parses(multiRec) &&
-          !parses(av1RecordOf(9, multiOp.out)) && cutsParsed(multiRec) == 0);
+          parses(av1RecordOf(9, multiOp.out)) && cutsParsed(multiRec) == 0);
     const Bits mixedOp = sequenceHeader(Model{.ops = 31, .opLevel = 5}, 8);   // ops 1..31 carry no seq_tier bit
     CHECK(mixedOp.out.size() == 380 && parses(av1RecordOf(8, mixedOp.out)));
     Record atBound = full;

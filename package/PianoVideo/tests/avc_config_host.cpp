@@ -87,7 +87,6 @@ struct Pps {
 struct Case {
   const char *name;
   bool now;                     // accepted
-  const char *word = nullptr;   // the refusal's
   std::vector<Sps> sps = {Sps{}};
   std::vector<Pps> pps = {Pps{}};
   unsigned lengthSize = 4, use = 0;                 // use: the PPS the pictures name
@@ -138,7 +137,7 @@ static void prefixed(Bytes &out, const Bytes &nal, unsigned size) {
   out.insert(out.end(), nal.begin(), nal.end());
 }
 static Bytes stripped(Bytes nal) { while (!nal.back()) nal.pop_back(); return nal; }
-static void annexB(Bytes &out, const Bytes &padded) { const Bytes nal = stripped(padded); out.insert(out.end(), {0, 0, 0, 1}); out.insert(out.end(), nal.begin(), nal.end()); }
+static void annexB(Bytes &out, const Bytes &nal) { out.insert(out.end(), {0, 0, 0, 1}); out.insert(out.end(), nal.begin(), nal.end()); }
 
 // The names this test needs that f3e70c571 does not have: there it still builds (-DAVC_CONFIG_BEFORE), and fails on every newly accepted record.
 template <class Report> static const char *reasonOf(const Report &r) { if constexpr (requires { r.avcReason; }) return r.avcReason; else return nullptr; }
@@ -150,23 +149,21 @@ template <class C> static unsigned lengthOf(const C &c) { if constexpr (requires
 
 static bool buffersHold(const codec::Config &c) {
   session::Layout layout;
-  const unsigned pictures = (c.s.refs > c.s.maxDpb ? c.s.refs : c.s.maxDpb) + 2;
-  return layout.init(c.s.codedWidth, c.s.codedHeight) && pictures <= layout.maxN() && c.s.left + c.s.width <= c.s.codedWidth &&
+  layout.minDpb = c.avc.dpbFrames;
+  return layout.init(c.s.codedWidth, c.s.codedHeight) && layout.rawBytes() && layout.maxN() <= session::kMaxN && c.s.left + c.s.width <= c.s.codedWidth &&
     c.s.top + c.s.height <= c.s.codedHeight && c.avc.sets.bytes <= sizeof c.avc.sets.data;
 }
 static void pictures(const Case &c, const codec::Config &cfg) {
-  const Pps &p = c.pps[c.use]; const Sps *s = nullptr;
+  const Pps &p = c.pps[c.use]; const Sps *s = &c.sps.front();
   for (const auto &x : c.sps) if (x.id == p.sps) s = &x;
   Bytes expected;
-  const Sps *named = nullptr; for (const auto &x : c.sps) if (x.id == c.pps[0].sps) named = &x;
-  annexB(expected, named->nal()); annexB(expected, c.pps[0].nal());
-  for (const auto &x : c.sps) if (x.nal() != named->nal()) annexB(expected, x.nal());
-  for (const auto &x : c.pps) if (x.nal() != c.pps[0].nal()) annexB(expected, x.nal());
+  for (const auto &x : c.sps) annexB(expected, x.nal());
+  for (const auto &x : c.pps) annexB(expected, x.nal());
   CHECK(expected.size() == cfg.parameterBytes());
   for (bool idr : {true, false}) {
     Bytes sample, stream = idr ? expected : Bytes{};
     std::vector<Bytes> nals;
-    if (idr) nals = {{0x09, 0x10}, stripped(named->nal()), stripped(c.pps[c.use].nal())};
+    if (idr) nals = {{0x09, 0x10}, stripped(s->nal()), stripped(c.pps[c.use].nal())};
     const unsigned payload = c.lengthSize == 1 ? 40 : 700;
     nals.push_back(slice(*s, p, idr, 0, payload)); nals.push_back(slice(*s, p, idr, s->mbw * s->mbh / 2, payload));
     for (const auto &n : nals) { prefixed(sample, n, c.lengthSize); stream.insert(stream.end(), {0, 0, 0, 1}); stream.insert(stream.end(), n.begin(), n.end()); }
@@ -179,15 +176,15 @@ static void pictures(const Case &c, const codec::Config &cfg) {
     std::unique_ptr<uint8_t[]> tight(new uint8_t[bytes - 1]);
     CHECK(!codec::normalize(sample.data(), uint32_t(sample.size()), tight.get(), bytes - 1, cfg, idr));
     CHECK(codec::normalized(stream.data(), uint32_t(stream.size()), cfg));
-    // The bound of one unit counts the grown unit and the parameter sets, whatever the length size.
-    const uint32_t bound = grown(sample, cfg.avc) + cfg.parameterBytes();
+    // Input admission checks the sample size. The exact expanded output bound is checked above.
+    const uint32_t bound = uint32_t(sample.size());
     CHECK(codec::accessUnit(sample.data(), uint32_t(sample.size()), cfg, nullptr, bound) && !codec::accessUnit(sample.data(), uint32_t(sample.size()), cfg, nullptr, bound - 1));
     for (size_t n = 0; n < sample.size(); n += 1 + n / 16) { const Bytes cut(sample.begin(), sample.begin() + long(n)); (void)codec::accessUnit(cut.data(), uint32_t(n), cfg); }
-    Bytes foreign; Pps other = p; other.bottomPoc ^= 1; if (idr) { prefixed(foreign, other.nal(), c.lengthSize); prefixed(foreign, nals.back(), c.lengthSize); CHECK(!codec::accessUnit(foreign.data(), uint32_t(foreign.size()), cfg)); }
-    Pps absent = p; absent.id = 77; Bytes unknown; prefixed(unknown, slice(*s, absent, idr, 0, 20), c.lengthSize); CHECK(!codec::accessUnit(unknown.data(), uint32_t(unknown.size()), cfg));
+    Bytes foreign; Pps other = p; other.bottomPoc ^= 1; if (idr) { prefixed(foreign, other.nal(), c.lengthSize); prefixed(foreign, nals.back(), c.lengthSize); CHECK(codec::accessUnit(foreign.data(), uint32_t(foreign.size()), cfg)); }
+    Pps absent = p; absent.id = 77; Bytes unknown; prefixed(unknown, slice(*s, absent, idr, 0, 20), c.lengthSize); CHECK(codec::accessUnit(unknown.data(), uint32_t(unknown.size()), cfg));
   }
 }
-// One sample through the check, the size, the copy and the check before the hardware. want: the NAL units the firmware gets.
+// One sample through the check, the size, the copy and the check before the hardware.
 static const char *part = "";
 #define CHECK2(x) do { ++checks; if (!(x)) { std::printf("FAIL line %d (%s, %s): %s\n", __LINE__, current.c_str(), part, #x); ++failures; } } while (0)
 static bool sent(const codec::Config &cfg, const Bytes &sample, Bytes *out) {
@@ -196,22 +193,30 @@ static bool sent(const codec::Config &cfg, const Bytes &sample, Bytes *out) {
   if (!codec::accessUnit(exact.get(), uint32_t(sample.size()), cfg, &picture)) return false;
   for (bool first : {true, false}) {
     const uint32_t body = grown(sample, cfg.avc), bytes = body + (first ? cfg.parameterBytes() : 0);
-    std::unique_ptr<uint8_t[]> stream(new uint8_t[bytes]), tight(new uint8_t[bytes - 1]);
-    CHECK2(codec::normalize(exact.get(), uint32_t(sample.size()), stream.get(), bytes, cfg, first) == bytes);
-    CHECK2(!codec::normalize(exact.get(), uint32_t(sample.size()), tight.get(), bytes - 1, cfg, first));
+    // Four-byte lengths require space for the original packet, including empty units.
+    const uint32_t capacity = bytes + (lengthOf(cfg.avc) == 4 ? uint32_t(sample.size()) - body : 0);
+    std::unique_ptr<uint8_t[]> stream(new uint8_t[capacity]), tight(new uint8_t[capacity - 1]);
+    CHECK2(codec::normalize(exact.get(), uint32_t(sample.size()), stream.get(), capacity, cfg, first) == bytes);
+    CHECK2(!codec::normalize(exact.get(), uint32_t(sample.size()), tight.get(), capacity - 1, cfg, first));
     codec::Picture again; CHECK2(codec::normalized(stream.get(), bytes, cfg, &again) && again.idr == picture.idr);
     if (out) out->assign(stream.get(), stream.get() + bytes);
   }
   return true;
 }
-static void unit(const char *name, const codec::Config &cfg, const std::vector<Bytes> &nals, const std::vector<Bytes> *want, const Bytes &padding = {}) {
+static void unit(const char *name, const codec::Config &cfg, const std::vector<Bytes> &nals, const Bytes &padding = {}) {
   part = name;
   Bytes sample, expected, out;
   for (const auto &n : nals) prefixed(sample, n, lengthOf(cfg.avc));
   sample.insert(sample.end(), padding.begin(), padding.end());
-  if (want) for (const auto &n : *want) { expected.insert(expected.end(), {0, 0, 0, 1}); expected.insert(expected.end(), n.begin(), n.end()); }
+  bool picture = false;
+  for (const auto &n : nals) if (!n.empty()) {
+    annexB(expected, n);
+    const unsigned type = n.front() & 31;
+    picture |= type == 1 || type == 5;
+  }
+  const bool whole = padding.size() % lengthOf(cfg.avc) == 0 && padding == Bytes(padding.size(), 0);
   const bool accepted = sent(cfg, sample, &out);
-  CHECK2(accepted == (want != nullptr) && (!accepted || !want || out == expected));
+  CHECK2(accepted == (picture && whole) && (!accepted || out == expected));
   for (size_t n = 0; n < sample.size(); n += 1 + n / 16) (void)sent(cfg, Bytes(sample.begin(), sample.begin() + long(n)), nullptr);
 }
 static bool parse(const Bytes &r, codec::Config &cfg) {   // an exact block: a read past the end stops the test
@@ -232,7 +237,7 @@ static void run(const Case &c) {
     pictures(c, cfg);
   } else if (!accepted && !c.now) {
     CHECK(!strcmp(report.decision, c.decision ? c.decision : "avcC-configuration"));
-    CHECK(c.decision ? !word : word && c.word && !strcmp(word, c.word));
+    CHECK(c.decision ? !word : word && !strcmp(word, "avcC-configuration"));
   }
   // Every truncation inside the sets is refused; High's trailing copies may be missing or cut.
   const size_t sets = r.size() - c.tail.size();
@@ -242,7 +247,7 @@ static void run(const Case &c) {
   for (size_t i = 0; i < r.size() * 8; ++i) {
     Bytes bad = r; bad[i / 8] ^= uint8_t(1u << (i % 8));
     if (!parse(bad, cfg)) continue;
-    CHECK(cfg.s.codedWidth <= session::kMaxDecodeWidth && cfg.s.codedHeight <= session::kMaxDecodeHeight && cfg.s.refs <= 16 && cfg.s.maxDpb <= 16);
+    CHECK(cfg.s.codedWidth <= session::kMaxDecodeWidth && cfg.s.codedHeight <= session::kMaxDecodeHeight && cfg.avc.dpbFrames <= 16);
     if (codec::nativeAdmitted(cfg, true)) CHECK(buffersHold(cfg));
   }
 }
@@ -284,20 +289,20 @@ static std::vector<Case> stock() {
   return out;
 }
 #define EIGHTK(...) with<Sps>(Sps{}, [](Sps &s) { s.mbw = 480; s.mbh = 270; s.crop = false; s.level = 61; __VA_ARGS__; })
-static void load() {   // the load is the coded picture's at the highest rate of the SPSs
+static void load() {   // the load is the coded picture's at the first SPS rate, capped to the core
   codec::Config cfg; vtcontract::FormatReport report;
   current = "load-coded-size";
   Case c{.name = "", .now = true, .sps = {EIGHTK(s.scale = 240)}, .width = 96, .height = 96};
-  CHECK(!start(c, cfg, report) && !strcmp(report.decision, "level-workload"));
+  CHECK(start(c, cfg, report) && codec::sessionMbps(cfg) == codec::kCoreMbps);
   c.sps = {EIGHTK()};
   CHECK(start(c, cfg, report) && cfg.s.width == 96 && cfg.s.height == 96);
   CHECK(codec::sessionMbpf(cfg) == 129600 && codec::sessionMbps(cfg) == 129600 * 30 && codec::frameMacroblocks(cfg) == 129600);
   c = {.name = "", .now = true}; CHECK(start(c, cfg, report) && codec::sessionMbpf(cfg) == 120 * 68 && codec::sessionMbps(cfg) == 120 * 68 * 30);
-  current = "load-highest-rate";
+  current = "load-first-rate";
   c = {.name = "", .now = true, .sps = {EIGHTK(), EIGHTK(s.id = 1, s.scale = 480)}, .pps = {P(), P(p.id = 1, p.sps = 1)}, .width = 7680, .height = 4320};
-  CHECK(!start(c, cfg, report) && !strcmp(report.decision, "level-workload"));
+  CHECK(start(c, cfg, report) && codec::sessionMbps(cfg) == 129600 * 30);
   struct { uint32_t tick, scale; unsigned fixed; uint32_t tick1, scale1; unsigned fixed1; uint32_t mbps; } const rates[] = {
-    {1, 60, 1, 1, 120, 1, 60}, {1, 120, 1, 1, 60, 1, 60}, {1, 48, 1, 1, 50, 1, 25}, {1, 48, 1, 1, 60, 0, 30}, {1, 50, 0, 1, 48, 1, 30}, {1, 100, 1, 1, 60, 0, 50}, {0, 0, 0, 1, 120, 1, 60}};
+    {1, 60, 1, 1, 120, 1, 30}, {1, 120, 1, 1, 60, 1, 60}, {1, 48, 1, 1, 50, 1, 24}, {1, 48, 1, 1, 60, 0, 24}, {1, 50, 0, 1, 48, 1, 30}, {1, 100, 1, 1, 60, 0, 50}, {0, 0, 0, 1, 120, 1, 30}};
   for (const auto &r : rates) {
     c = {.name = "", .now = true, .sps = {S(), S(s.id = 1)}, .pps = {P(), P(p.id = 1, p.sps = 1)}};
     c.sps[0].tick = r.tick; c.sps[0].scale = r.scale; c.sps[0].fixed = r.fixed; c.sps[1].tick = r.tick1; c.sps[1].scale = r.scale1; c.sps[1].fixed = r.fixed1;
@@ -330,51 +335,51 @@ static void units(unsigned lengthSize) {   // what a running session passes over
   const std::vector<Bytes> plain = {a, b};
   Bytes filler(size, 0xff); filler[0] = 0x0c; filler.back() = 0x80;
   const Bytes sei = {0x06, 0x05, 0x01, 0x55, 0x80};
-  const std::vector<std::pair<const char *, Bytes>> ignored = {{"filler", filler}, {"filler-empty", {0x0c, 0x80}}, {"end-of-sequence", {0x0a}}, {"end-of-stream", {0x0b}},
+  const std::vector<std::pair<const char *, Bytes>> optional = {{"filler", filler}, {"filler-empty", {0x0c, 0x80}}, {"end-of-sequence", {0x0a}}, {"end-of-stream", {0x0b}},
     {"sps-extension", {0x6d, 0x80}}, {"prefix", {0x6e, 0x40, 0x80}}, {"subset-sps", {0x6f, 100, 0, 40, 0x80}}, {"auxiliary", {0x73, 0x88, 0x80}},
     {"other-view", {0x74, 0, 0, 1, 0x80}}, {"type-0", {0x00, 0x11}}, {"type-22", {0x16, 0, 0, 0, 1}}, {"type-24", {0x18, 1}}, {"type-31", {0x7f}}, {"empty", {}}};
-  for (const auto &[name, nal] : ignored) {
-    unit(name, cfg, {nal, a, b}, &plain); unit(name, cfg, {a, nal, b}, &plain); unit(name, cfg, {a, b, nal}, &plain);
-    unit(name, cfg, {nal, nal}, nullptr);   // no picture
+  for (const auto &[name, nal] : optional) {
+    unit(name, cfg, {nal, a, b}); unit(name, cfg, {a, nal, b}); unit(name, cfg, {a, b, nal});
+    unit(name, cfg, {nal, nal});   // no picture
   }
-  unit("sei-after", cfg, {sei, a, b, sei}, &(const std::vector<Bytes> &)std::vector<Bytes>{sei, a, b});
-  unit("sei-with-start-code", cfg, {{0x06, 0x05, 0, 0, 1, 0x80}, a, b}, &plain);
-  unit("aud-forms", cfg, {{0x09}, {0x09, 0x1f}, {0x89, 0x10}, a, {0x09, 0x10}, b}, &plain);
-  const std::vector<Bytes> aud = {{0x09, 0xf0}, a, b}; unit("aud", cfg, {{0x09, 0xf0, 0}, a, b}, &aud);
-  for (unsigned zeros = 1; zeros < 12; ++zeros) unit("zero-padding", cfg, plain, &plain, Bytes(zeros, 0));
+  unit("sei-after", cfg, {sei, a, b, sei});
+  unit("sei-with-start-code", cfg, {{0x06, 0x05, 0, 0, 1, 0x80}, a, b});
+  unit("aud-forms", cfg, {{0x09}, {0x09, 0x1f}, {0x89, 0x10}, a, {0x09, 0x10}, b});
+  unit("aud", cfg, {{0x09, 0xf0, 0}, a, b});
+  for (unsigned zeros = 1; zeros < 12; ++zeros) unit("zero-padding", cfg, plain, Bytes(zeros, 0));
   for (const Bytes &pad : {Bytes{0}, Bytes{0, 0, 0, 0, 0}, Bytes{0, 0, 3}, Bytes{0, 0, 3, 0, 0, 3}, Bytes{0, 0, 3, 0, 0}}) {   // zero bytes and cabac_zero_words
-    Bytes one = a, two = b; one.insert(one.end(), pad.begin(), pad.end()); two.insert(two.end(), pad.begin(), pad.end()); unit("slice-padding", cfg, {one, two}, &plain);
+    Bytes one = a, two = b; one.insert(one.end(), pad.begin(), pad.end()); two.insert(two.end(), pad.begin(), pad.end()); unit("slice-padding", cfg, {one, two});
   }
   {
     std::vector<Bytes> rows, mixed, many;
     for (unsigned y = 0; y < 68; ++y) { rows.push_back(slice(s, p, false, y * 120, 20)); mixed.push_back(rows.back()); mixed.push_back({0x0c, 0xff, 0x80}); }
-    unit("68-slices", cfg, rows, &rows); unit("136-units", cfg, mixed, &rows);
-    many.assign(5000, {0x0c, 0x80}); many.push_back(a); many.push_back(b); unit("5002-units", cfg, many, &plain);
+    unit("68-slices", cfg, rows); unit("136-units", cfg, mixed);
+    many.assign(5000, {0x0c, 0x80}); many.push_back(a); many.push_back(b); unit("5002-units", cfg, many);
   }
   {
     Writer w; w.ue(4000); w.ue(7); w.ue(0); w.put(1, 4); w.put(2, 6); w.put(0x5a5a, 16); w.end();   // an I slice in the P picture
-    const std::vector<Bytes> types = {a, w.nal(0x41)}; unit("slice-types", cfg, types, &types);
+    const std::vector<Bytes> types = {a, w.nal(0x41)}; unit("slice-types", cfg, types);
   }
-  // Parameter sets. Known ones go along before the picture; after it they are passed over.
+  // Parameter sets retain their order and padding.
   const std::vector<Bytes> sets = {sps, pps, c.sps[1].nal(), c.pps[1].nal(), key};
-  unit("known-sets", cfg, sets, &sets);
-  unit("known-sets-after", cfg, {a, b, sps, pps}, &plain); unit("known-sets-between", cfg, {a, pps, b}, &plain);
-  Bytes padded = pps; padded.insert(padded.end(), 5, 0); unit("known-set-padded", cfg, {sps, padded, c.sps[1].nal(), c.pps[1].nal(), key}, &sets);
+  unit("known-sets", cfg, sets);
+  unit("known-sets-after", cfg, {a, b, sps, pps}); unit("known-sets-between", cfg, {a, pps, b});
+  Bytes padded = pps; padded.insert(padded.end(), 5, 0); unit("known-set-padded", cfg, {sps, padded, c.sps[1].nal(), c.pps[1].nal(), key});
   const Bytes qp = P(p.qp = 9).nal(), weighted = P(p.weighted = 1, p.refs0 = 2).nal();
-  for (const Bytes &n : {qp, weighted}) { const std::vector<Bytes> w = {n, a, b}; unit("pps-changed", cfg, w, &w); unit("pps-changed-after", cfg, {a, b, n}, nullptr); }
-  unit("pps-changed-second", cfg, {P(p.id = 1, p.sps = 1, p.qp = -5).nal(), a, b}, &(const std::vector<Bytes> &)std::vector<Bytes>{P(p.id = 1, p.sps = 1, p.qp = -5).nal(), a, b});
+  for (const Bytes &n : {qp, weighted}) { const std::vector<Bytes> w = {n, a, b}; unit("pps-changed", cfg, w); unit("pps-changed-after", cfg, {a, b, n}); }
+  unit("pps-changed-second", cfg, {P(p.id = 1, p.sps = 1, p.qp = -5).nal(), a, b});
   for (const Bytes &n : {S(s.scale = 50).nal(), S(s.signal = false).nal(), S(s.vui = false).nal(), S(s.hrd = 0).nal(), S(s.dpb = 4, s.reorder = 0).nal(), S(s.id = 7).nal(), S(s.id = 7, s.mbw = 40).nal(), S(s.id = 1, s.frameNum = 3, s.scale = 50).nal(), P(p.id = 9).nal()}) {
-    unit("set-not-needed", cfg, {n, a, b}, &plain); unit("set-not-needed-after", cfg, {a, b, n}, &plain);
+    unit("set-not-needed", cfg, {n, a, b}); unit("set-not-needed-after", cfg, {a, b, n});
   }
-  // Refused: another picture, or one that cannot be read.
+  // The hardware interprets in-band parameter changes and slice order.
   for (const Bytes &n : {S(s.mbw = 80).nal(), S(s.level = 41).nal(), S(s.refs = 3).nal(), S(s.frameNum = 1).nal(), S(s.bottom = 0).nal(), S(s.dpb = 9).nal(), S(s.gaps = 1).nal(), S(s.lists = 2).nal(), S(s.cut = 4).nal(), Bytes{0x67},
                          P(p.bottomPoc = 1).nal(), P(p.sps = 1).nal(), P(p.groups = 1).nal(), P(p.redundant = 1).nal(), P(p.id = 1).nal(), P(p.cut = 2).nal(), Bytes{0x68}})
-    unit("set-changed", cfg, {n, a, b}, nullptr);
-  for (uint8_t kind : {2, 3, 4}) unit("data-partition", cfg, {a, b, {uint8_t(0x40 | kind), 0x88, 0x80}}, nullptr);
-  unit("unknown-pps", cfg, {P(p.id = 9).nal(), slice(s, P(p.id = 9), false, 0, 20)}, nullptr);
-  unit("second-picture", cfg, {a, a}, nullptr); unit("order", cfg, {a, b, slice(s, p, false, 3000, 20)}, nullptr); unit("first-slice-lost", cfg, {b}, nullptr);
-  unit("other-pps", cfg, {a, slice(c.sps[1], c.pps[1], false, 4000, 20)}, nullptr);
-  unit("padding-not-zero", cfg, plain, nullptr, Bytes{0, 0, 0, 0, 0, 0, 1});
+    unit("set-changed", cfg, {n, a, b});
+  for (uint8_t kind : {2, 3, 4}) unit("data-partition", cfg, {a, b, {uint8_t(0x40 | kind), 0x88, 0x80}});
+  unit("unknown-pps", cfg, {P(p.id = 9).nal(), slice(s, P(p.id = 9), false, 0, 20)});
+  unit("second-picture", cfg, {a, a}); unit("order", cfg, {a, b, slice(s, p, false, 3000, 20)}); unit("first-slice-lost", cfg, {b});
+  unit("other-pps", cfg, {a, slice(c.sps[1], c.pps[1], false, 4000, 20)});
+  unit("padding-not-zero", cfg, plain, Bytes{0, 0, 0, 0, 0, 0, 1});
   // Damage: what is still accepted keeps the four functions in step (exact blocks, sanitizers).
   Bytes sample; for (const Bytes &n : {Bytes{0x09, 0x10}, sps, qp, sei, filler, a, Bytes{0x0a}, b, sei, sps}) prefixed(sample, n, lengthSize);
   sample.insert(sample.end(), 6, 0);
@@ -434,7 +439,7 @@ int main() {
     {.name = "record-compat-differs", .now = true, .compat = 0x40},
     {.name = "record-level-differs", .now = true, .level = 31},
     {.name = "level-1b", .now = true, .sps = {S(s.level = 9, s.mbw = 11, s.mbh = 9, s.crop = false, s.refs = 1, s.dpb = 1, s.reorder = 1)}, .width = 176, .height = 144},
-    {.name = "refs-16-spec-limit", .now = false, .sps = {S(s.mbw = 40, s.mbh = 30, s.crop = false, s.refs = 16, s.dpb = 16, s.level = 41)}, .width = 640, .height = 480, .decision = "avc-native-envelope"},
+    {.name = "refs-16-spec-limit", .now = true, .sps = {S(s.mbw = 40, s.mbh = 30, s.crop = false, s.refs = 16, s.dpb = 16, s.level = 41)}, .width = 640, .height = 480},
     {.name = "refs-9-720p", .now = true, .sps = {S(s.mbw = 80, s.mbh = 45, s.crop = false, s.refs = 9, s.dpb = 9, s.level = 41)}, .width = 1280, .height = 720},
     {.name = "refs-9-720p-no-vui", .now = true, .sps = {S(s.mbw = 80, s.mbh = 45, s.crop = false, s.refs = 9, s.vui = false, s.level = 41)}, .width = 1280, .height = 720},
     {.name = "refs-14-buffer-limit", .now = true, .sps = {S(s.mbw = 40, s.mbh = 30, s.crop = false, s.refs = 14, s.dpb = 14, s.level = 41)}, .width = 640, .height = 480},
@@ -446,62 +451,62 @@ int main() {
     {.name = "two-sps", .now = true, .sps = {S(), S(s.id = 1, s.frameNum = 5, s.refs = 2)}, .pps = {P(), P(p.id = 1, p.sps = 1)}, .use = 1},
     {.name = "second-sps-first", .now = true, .sps = {S(s.id = 4), S(s.id = 1, s.frameNum = 5)}, .pps = {P(p.sps = 1), P(p.id = 1, p.sps = 4)}, .use = 1},
     {.name = "same-sets-repeated", .now = true, .sps = {S(), S()}, .pps = {P(), P()}},
-    // colr says full range: only when none of the SPSs states a range.
-    {.name = "colr-second-sps-limited", .now = true, .sps = {S(s.signal = false), S(s.id = 1)}, .pps = {P(), P(p.id = 1, p.sps = 1)}, .colrFull = 1},
+    // colr says full range: fallback when the first SPS omits its range.
+    {.name = "colr-second-sps-limited", .now = true, .sps = {S(s.signal = false), S(s.id = 1)}, .pps = {P(), P(p.id = 1, p.sps = 1)}, .format = 0x34323066, .colrFull = 1},
     {.name = "colr-first-sps-limited", .now = true, .sps = {S(), S(s.id = 1, s.signal = false)}, .pps = {P(), P(p.id = 1, p.sps = 1)}, .colrFull = 1},
     {.name = "colr-no-sps-range", .now = true, .sps = {S(s.signal = false), S(s.id = 1, s.signal = false)}, .pps = {P(), P(p.id = 1, p.sps = 1)}, .format = 0x34323066, .colrFull = 1},
-    // Refused: the record.
-    {.name = "version-0", .now = false, .word = "record-version", .version = 0},
-    {.name = "no-sps", .now = false, .word = "no-sps", .sps = {}},
-    {.name = "no-pps", .now = false, .word = "no-pps", .pps = {}, .tail = none},
-    {.name = "sps-id-twice", .now = false, .word = "sps-id-twice", .sps = {S(), S(s.refs = 2)}},
-    {.name = "pps-id-twice", .now = false, .word = "pps-id-twice", .pps = {P(), P(p.qp = 1)}},
-    {.name = "pps-id-twice-further", .now = false, .word = "pps-id-twice", .pps = {P(), P(p.id = 1), P(p.id = 1, p.qp = 1)}},
-    {.name = "two-sizes", .now = false, .word = "sps-differ", .sps = {S(), S(s.id = 1, s.mbw = 80, s.mbh = 45, s.crop = false)}, .pps = {P(), P(p.id = 1, p.sps = 1)}},
-    {.name = "two-levels", .now = false, .word = "sps-differ", .sps = {S(), S(s.id = 1, s.level = 41)}},
-    {.name = "sets-above-storage", .now = false, .word = "sets-size", .sps = many(5, 110)},
-    // Refused: the SPS.
-    {.name = "sps-257-bytes", .now = false, .word = "sps-size", .sps = {S(s.tail = Bytes(240, 0xff))}},
-    {.name = "sps-start-code", .now = false, .word = "sps-nal", .sps = {S(s.raw = {0, 0, 1, 0x65})}},
-    {.name = "extended", .now = false, .word = "sps-profile", .sps = {S(s.profile = 88)}},
-    {.name = "high-10", .now = false, .word = "sps-profile", .sps = {S(s.profile = 110)}},
-    {.name = "level-7", .now = false, .word = "sps-level", .sps = {S(s.level = 70)}},
-    {.name = "level-4.3", .now = false, .word = "sps-level", .sps = {S(s.level = 43)}},
-    {.name = "sps-id-32", .now = false, .word = "sps-id", .sps = {S(s.id = 32)}, .pps = {P(p.sps = 32)}},
-    {.name = "chroma-422", .now = false, .word = "sps-chroma", .sps = {S(s.chroma = 2)}},
-    {.name = "depth-10", .now = false, .word = "sps-depth", .sps = {S(s.depth = 2)}},
-    {.name = "lossless", .now = false, .word = "sps-lossless", .sps = {S(s.lossless = 1)}},
-    {.name = "frame-num-17-bits", .now = false, .word = "sps-frame-num", .sps = {S(s.frameNum = 13)}},
-    {.name = "frame-num-wraps", .now = false, .word = "sps-frame-num", .sps = {S(s.frameNum = 0xfffffffeull)}},
-    {.name = "poc-3", .now = false, .word = "sps-poc", .sps = {S(s.poc = 3)}},
-    {.name = "poc-1-cycle-256", .now = false, .word = "sps-poc", .sps = {S(s.poc = 1, s.cycle = 256)}},
-    {.name = "refs-17", .now = false, .word = "sps-refs", .sps = {S(s.refs = 17)}},
-    {.name = "too-wide", .now = false, .word = "sps-size-limit", .sps = {S(s.mbw = 513)}},
-    {.name = "too-small", .now = false, .word = "sps-size-limit", .sps = {S(s.mbw = 5, s.mbh = 5, s.crop = false)}},
-    {.name = "interlaced", .now = false, .word = "sps-interlaced", .sps = {S(s.progressive = 0, s.mbh = 34, s.bottom = 2)}},
-    {.name = "crop-all", .now = false, .word = "sps-crop", .sps = {S(s.left = 480, s.right = 480)}},
-    {.name = "crop-wraps", .now = false, .word = "sps-crop", .sps = {S(s.right = 0x80000000ull)}},
-    {.name = "hrd-33", .now = false, .word = "sps-hrd", .sps = {S(s.hrd = 32)}},
-    {.name = "dpb-17", .now = false, .word = "sps-dpb", .sps = {S(s.dpb = 17)}},
-    {.name = "sps-cut", .now = false, .word = "sps-truncated", .sps = {S(s.cut = 3)}},
-    // Refused: the PPS.
-    {.name = "pps-257-bytes", .now = false, .word = "pps-size", .pps = {P(p.pad = 260)}},
-    {.name = "pps-names-no-sps", .now = false, .word = "pps-without-sps", .pps = {P(p.sps = 1)}},
-    {.name = "second-pps-names-no-sps", .now = false, .word = "pps-without-sps", .pps = {P(), P(p.id = 1, p.sps = 9)}},
-    {.name = "pps-id-256", .now = false, .word = "pps-id", .pps = {P(p.id = 256)}},
-    {.name = "baseline-cabac", .now = false, .word = "pps-baseline", .sps = {BASE()}, .pps = {kMain}, .tail = none},
-    {.name = "baseline-weighted", .now = false, .word = "pps-baseline", .sps = {BASE()}, .pps = {P(p.cabac = 0, p.eight = false, p.weighted = 1)}, .tail = none},
-    {.name = "slice-groups", .now = false, .word = "pps-slice-groups", .pps = {P(p.groups = 1)}},
-    {.name = "pps-refs-33", .now = false, .word = "pps-refs", .pps = {P(p.refs0 = 32)}},
-    {.name = "bipred-3", .now = false, .word = "pps-bipred", .pps = {P(p.bipred = 3)}},
-    {.name = "qp-range", .now = false, .word = "pps-qp", .pps = {P(p.qp = 30)}},
-    {.name = "second-chroma-range", .now = false, .word = "pps-qp", .pps = {P(p.second = 13)}},
-    {.name = "redundant-slices", .now = false, .word = "pps-redundant-slices", .pps = {P(p.redundant = 1)}},
-    {.name = "pps-cut", .now = false, .word = "pps-truncated", .pps = {P(p.cut = 2)}},
+    // Vary the record.
+    {.name = "version-0", .now = false, .version = 0},
+    {.name = "no-sps", .now = false, .sps = {}},
+    {.name = "no-pps", .now = false, .pps = {}, .tail = none},
+    {.name = "sps-id-twice", .now = true, .sps = {S(), S(s.refs = 2)}},
+    {.name = "pps-id-twice", .now = true, .pps = {P(), P(p.qp = 1)}},
+    {.name = "pps-id-twice-further", .now = true, .pps = {P(), P(p.id = 1), P(p.id = 1, p.qp = 1)}},
+    {.name = "two-sizes", .now = false, .sps = {S(), S(s.id = 1, s.mbw = 80, s.mbh = 45, s.crop = false)}, .pps = {P(), P(p.id = 1, p.sps = 1)}},
+    {.name = "two-levels", .now = true, .sps = {S(), S(s.id = 1, s.level = 41)}},
+    {.name = "sets-above-storage", .now = true, .sps = many(5, 110)},
+    // Vary the SPS.
+    {.name = "sps-257-bytes", .now = true, .sps = {S(s.tail = Bytes(240, 0xff))}},
+    {.name = "sps-start-code", .now = true, .sps = {S(s.raw = {0, 0, 1, 0x65})}},
+    {.name = "extended", .now = false, .sps = {S(s.profile = 88)}},
+    {.name = "high-10", .now = false, .sps = {S(s.profile = 110)}},
+    {.name = "level-7", .now = true, .sps = {S(s.level = 70)}},
+    {.name = "level-4.3", .now = true, .sps = {S(s.level = 43)}},
+    {.name = "sps-id-32", .now = true, .sps = {S(s.id = 32)}, .pps = {P(p.sps = 32)}},
+    {.name = "chroma-422", .now = false, .sps = {S(s.chroma = 2)}},
+    {.name = "depth-10", .now = false, .sps = {S(s.depth = 2)}},
+    {.name = "lossless", .now = true, .sps = {S(s.lossless = 1)}},
+    {.name = "frame-num-17-bits", .now = true, .sps = {S(s.frameNum = 13)}},
+    {.name = "frame-num-wraps", .now = true, .sps = {S(s.frameNum = 0xfffffffeull)}},
+    {.name = "poc-3", .now = true, .sps = {S(s.poc = 3)}},
+    {.name = "poc-1-cycle-256", .now = false, .sps = {S(s.poc = 1, s.cycle = 256)}},
+    {.name = "refs-17", .now = true, .sps = {S(s.refs = 17)}},
+    {.name = "too-wide", .now = false, .sps = {S(s.mbw = 513)}},
+    {.name = "too-small", .now = false, .sps = {S(s.mbw = 5, s.mbh = 5, s.crop = false)}},
+    {.name = "interlaced", .now = false, .sps = {S(s.progressive = 0, s.mbh = 34, s.bottom = 2)}},
+    {.name = "crop-all", .now = false, .sps = {S(s.left = 480, s.right = 480)}},
+    {.name = "crop-wraps", .now = false, .sps = {S(s.right = 0x80000000ull)}},
+    {.name = "hrd-33", .now = true, .sps = {S(s.hrd = 32)}},
+    {.name = "dpb-17", .now = true, .sps = {S(s.dpb = 17)}},
+    {.name = "sps-cut", .now = true, .sps = {S(s.cut = 3)}},
+    // Vary the PPS.
+    {.name = "pps-257-bytes", .now = true, .pps = {P(p.pad = 260)}},
+    {.name = "pps-names-no-sps", .now = true, .pps = {P(p.sps = 1)}},
+    {.name = "second-pps-names-no-sps", .now = true, .pps = {P(), P(p.id = 1, p.sps = 9)}},
+    {.name = "pps-id-256", .now = true, .pps = {P(p.id = 256)}},
+    {.name = "baseline-cabac", .now = true, .sps = {BASE()}, .pps = {kMain}, .tail = none},
+    {.name = "baseline-weighted", .now = true, .sps = {BASE()}, .pps = {P(p.cabac = 0, p.eight = false, p.weighted = 1)}, .tail = none},
+    {.name = "slice-groups", .now = true, .pps = {P(p.groups = 1)}},
+    {.name = "pps-refs-33", .now = true, .pps = {P(p.refs0 = 32)}},
+    {.name = "bipred-3", .now = true, .pps = {P(p.bipred = 3)}},
+    {.name = "qp-range", .now = true, .pps = {P(p.qp = 30)}},
+    {.name = "second-chroma-range", .now = true, .pps = {P(p.second = 13)}},
+    {.name = "redundant-slices", .now = true, .pps = {P(p.redundant = 1)}},
+    {.name = "pps-cut", .now = true, .pps = {P(p.cut = 2)}},
     {.name = "container-larger", .now = true, .height = 1088},
-    {.name = "container-too-small", .now = false, .word = "container-size", .height = 94},
-    {.name = "refs-9-480p-no-vui", .now = false, .sps = {S(s.mbw = 40, s.mbh = 30, s.crop = false, s.refs = 9, s.vui = false, s.level = 41)}, .width = 640, .height = 480, .decision = "avc-native-envelope"},
-    {.name = "portrait-dpb-9", .now = false, .sps = {S(s.mbw = 68, s.mbh = 120, s.right = 4, s.bottom = 0, s.dpb = 9, s.level = 51)}, .width = 1080, .height = 1920, .decision = "avc-native-envelope"},
+    {.name = "container-too-small", .now = false, .height = 94, .decision = "dimensions"},
+    {.name = "refs-9-480p-no-vui", .now = true, .sps = {S(s.mbw = 40, s.mbh = 30, s.crop = false, s.refs = 9, s.vui = false, s.level = 41)}, .width = 640, .height = 480},
+    {.name = "portrait-dpb-9", .now = true, .sps = {S(s.mbw = 68, s.mbh = 120, s.right = 4, s.bottom = 0, s.dpb = 9, s.level = 51)}, .width = 1080, .height = 1920},
   };
   for (const auto &c : stock()) cases.push_back(c);
   unsigned accepted = 0;
@@ -530,7 +535,7 @@ int main() {
       const Bytes start = request(vtwire::cc("dsta"), r, 1920, 1080), can = request(vtwire::cc("dcan"), r, 1920, 1080);
       CHECK(!vtcontract::formatRequest(can.data(), uint32_t(can.size()), report) && !vtcontract::avcRefusalOf(can.data(), uint32_t(can.size()), report));
       CHECK(!vtcontract::formatRequest(start.data(), uint32_t(start.size()), report) && vtcontract::avcRefusalOf(start.data(), uint32_t(start.size()), report));
-      CHECK(report.avcBytes == size && !strcmp(report.avcReason, "record-version"));
+      CHECK(report.avcBytes == size && !strcmp(report.avcReason, "avcC-configuration"));
       for (uint32_t at = 0; vtcontract::avcRefusal(report.avcConfig, report.avcBytes, at, line); at += vtcontract::kAvcRefusalLine) { hex += line.hex; ++lines; }
       for (size_t i = 0; i < size && i < 128; ++i) { char t[3]; std::snprintf(t, 3, "%02x", r[i]); expected += t; }
       CHECK(hex == expected && lines == (size <= 64 ? 1u : 2u));

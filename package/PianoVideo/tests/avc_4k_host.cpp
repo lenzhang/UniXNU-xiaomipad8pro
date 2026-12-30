@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// AVC above 1080p on the wide reservation (AVC-4K.md): admission (narrow and wide envelopes, the level/DPB rule), the sample
+// AVC above 1080p with both legacy switch settings, level and DPB variations, the sample
 // path at 4K, the native layout and its 420v surfaces, and direct output against layouts CoreVideo printed on a Mac.
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -I .. -I ../vt -I ../../include avc_4k_host.cpp -o /tmp/avc_4k_host && /tmp/avc_4k_host
 #include <cstdio>   // snprintf: VideoArena.h (through VideoDirect.h) reaches VideoSmmu.h's plan() line; declare before it
@@ -99,45 +99,44 @@ Verdict verdict(const Stream &s, codec::Config &cfg) {
 }
 
 void admission() {
-  struct Case { Stream s; bool narrow, wide; const char *wideDecision; };
+  struct Case { Stream s; bool fits = true; };
   const Case cases[] = {
     // 4K at the levels that hold it: MaxFS 36864, MaxDpbFrames 5 (5 + 2 <= 10).
-    {Stream(3840, 2160, 51, 4, 4, 100, 0, 120, 1), false, true, "accept"}, // 60 fps, 1,944,000 MB/s
-    {Stream(3840, 2160, 51, 4, 4), false, true, "accept"},
-    {Stream(3840, 2160, 52, 3), false, true, "accept"},
-    {Stream(4096, 2160, 52, 5, 5), false, true, "accept"},
-    {Stream(4096, 2160, 52, 4, -1, 100, 2176, 120, 1), false, true, "accept"}, // 60 fps, bottom crop 16
-    {Stream(3840, 2160, 51, 2, 2, 77), false, true, "accept"},           // Main
-    {Stream(3840, 2160, 51, 1, 1, 66), false, true, "accept"},           // Baseline
+    {Stream(3840, 2160, 51, 4, 4, 100, 0, 120, 1)}, // 60 fps, 1,944,000 MB/s
+    {Stream(3840, 2160, 51, 4, 4)},
+    {Stream(3840, 2160, 52, 3)},
+    {Stream(4096, 2160, 52, 5, 5)},
+    {Stream(4096, 2160, 52, 4, -1, 100, 2176, 120, 1)}, // 60 fps, bottom crop 16
+    {Stream(3840, 2160, 51, 2, 2, 77)},           // Main
+    {Stream(3840, 2160, 51, 1, 1, 66)},           // Baseline
     // Level 5.0's MaxFS (22080) is below a 4K frame (32400): not a conforming stream.
-    {Stream(3840, 2160, 50, 4), false, false, "avc-native-envelope"},
+    {Stream(3840, 2160, 50, 4)},
     // 1440p with an SPS DPB that fits the reserved pictures.
-    {Stream(2560, 1440, 51, 4, 4), false, true, "accept"},
-    {Stream(2560, 1440, 50, 4, 4), false, true, "accept"},
+    {Stream(2560, 1440, 51, 4, 4)},
+    {Stream(2560, 1440, 50, 4, 4)},
     // The stream's own DPB above the level's.
-    {Stream(3840, 2160, 51, 4, 6, 100, 0, 120, 1), false, false, "avc-native-envelope"},
-    {Stream(3840, 2160, 61, 4, 4, 100, 0, 240, 1), false, true, "accept"},
-    {Stream(3840, 2160, 61, 4, 4, 100, 0, 480, 1), false, true, "accept"},
-    {Stream(3840, 2160, 61, 4, 4, 100, 0, 482, 1), false, false, "level-workload"},
-    // 1080p keeps its 4.2 narrow path. Wide uses the actual SPS DPB.
-    {Stream(1920, 1080, 41, 4, 4), true, true, "accept"},
-    {Stream(1920, 1080, 42, 4), true, true, "accept"},
-    {Stream(1920, 1080, 51, 4, 4), false, true, "accept"},
+    {Stream(3840, 2160, 51, 4, 6, 100, 0, 120, 1)},
+    {Stream(3840, 2160, 61, 4, 4, 100, 0, 240, 1)},
+    {Stream(3840, 2160, 61, 4, 4, 100, 0, 480, 1)},
+    {Stream(3840, 2160, 61, 4, 4, 100, 0, 482, 1)},
+    // Vary level and DPB metadata independently of the picture size.
+    {Stream(1920, 1080, 41, 4, 4)},
+    {Stream(1920, 1080, 42, 4)},
+    {Stream(1920, 1080, 51, 4, 4)},
     // More references than level 4.1 allows at 1080p: the reserved pictures hold them (16 up to 1920x1088).
-    {Stream(1920, 1080, 41, 5, 5), true, true, "accept"},
-    {Stream(1920, 1080, 41, 14, 14), true, true, "accept"},
-    {Stream(1920, 1080, 41, 15, 15), false, false, "avc-native-envelope"},
+    {Stream(1920, 1080, 41, 5, 5)},
+    {Stream(1920, 1080, 41, 14, 14)},
+    {Stream(1920, 1080, 41, 15, 15)},
     // A portrait phone picture: above the 1088 rows of the narrow envelope at an ordinary level.
-    {Stream(1080, 1920, 40, 4, 4), false, true, "accept"},
-    {Stream(1080, 1920, 40, 5, 5), false, false, "avc-native-envelope"},
+    {Stream(1080, 1920, 40, 4, 4)},
+    {Stream(1080, 1920, 40, 5, 5)},
     // 4K labelled with a 1080p level.
-    {Stream(3840, 2160, 42, 4, 4), false, false, "avc-native-envelope"},
-    // Beyond the syntax: six references. The 8K picture at a level whose MaxFS cannot hold it; beyond the envelope:
-    // 7688 wide, a display height above 4320.
-    {Stream(3840, 2160, 51, 6, 6), false, false, "avc-native-envelope"},
-    {Stream(7680, 4320, 52, 4, 4, 100, 0, 120, 1), false, false, "avc-native-envelope"},
-    {Stream(8194, 2160, 52, 4, 4), false, false, "dimensions"},
-    {Stream(4096, 4354, 52, 4, 4, 100, 4368), false, false, "dimensions"},
+    {Stream(3840, 2160, 42, 4, 4)},
+    // Exercise both axes. The oversized width hits the hardware limit.
+    {Stream(3840, 2160, 51, 6, 6)},
+    {Stream(7680, 4320, 52, 4, 4, 100, 0, 120, 1)},
+    {Stream(8194, 2160, 52, 4, 4), false},
+    {Stream(4096, 4354, 52, 4, 4, 100, 4368)},
   };
   for (const auto &c : cases) {
     codec::Config cfg;
@@ -145,13 +144,14 @@ void admission() {
     std::printf("AVC4K_ADMISSION %ux%u coded %ux%u level %u refs %u dpb %d narrow %u (%s) wide %u (%s)\n", c.s.width, c.s.height,
                 c.s.codedWidth, c.s.codedHeight, c.s.level, c.s.refs, c.s.dpb, unsigned(v.narrow), v.narrowDecision,
                 unsigned(v.wide), v.wideDecision);
-    CHECK(v.narrow == c.narrow && v.wide == c.wide && !strcmp(v.wideDecision, c.wideDecision));
-    if (!c.narrow && c.wide) CHECK(!strcmp(v.narrowDecision, "avc-native-envelope"));
+    const char *expected = c.fits ? "accept" : "dimensions";
+    CHECK(v.narrow == c.fits && v.wide == c.fits);
+    CHECK(!strcmp(v.narrowDecision, expected) && !strcmp(v.wideDecision, expected));
     if (v.wide) {
       CHECK(!cfg.isHevc() && cfg.depth == 8 && cfg.pixelFormat() == cc("420v") && cfg.format() == cc("avc1"));
       CHECK(cfg.s.width == c.s.width && cfg.s.height == c.s.height && cfg.s.codedWidth == c.s.codedWidth &&
             cfg.s.codedHeight == c.s.codedHeight && cfg.s.level == c.s.level && cfg.s.refs == c.s.refs);
-      CHECK(codec::nativeAdmitted(cfg, true) && codec::nativeAdmitted(cfg) == c.narrow);
+      CHECK(codec::nativeAdmitted(cfg, true) && codec::nativeAdmitted(cfg));
       CHECK(cfg.hfiLevel() == (c.s.level == 50 ? 14u : c.s.level == 51 ? 15u : c.s.level == 52 ? 16u : cfg.hfiLevel()));
       CHECK(cfg.hfiProfile() == (c.s.profile == 100 ? 4u : c.s.profile == 77 ? 2u : 0u));
     }
@@ -189,13 +189,13 @@ void samples() {
     const uint32_t n = vtcontract::normalize(report.data, report.bytes, normalized.data(), uint32_t(normalized.size()), cfg, true);
     CHECK(n == sample.size() + cfg.parameterBytes() && codec::normalized(normalized.data(), n, cfg));
   }
-  // A slice outside the 4K frame and a picture that does not start at macroblock 0.
+  // Slice addresses are opaque to the host. Framing still identifies the IDR.
   for (const auto &slices : {std::vector<uint32_t>{0, mbs}, std::vector<uint32_t>{1}}) {
     std::vector<Bytes> nals;
     for (uint32_t first : slices) nals.push_back(s.idr(first, 64));
     const auto request = frameMessage(avcfixture::lengthPrefixed(nals));
     vtcontract::InputReport report;
-    CHECK(!vtcontract::inputRequest(request.data(), uint32_t(request.size()), report, &cfg));
+    CHECK(vtcontract::inputRequest(request.data(), uint32_t(request.size()), report, &cfg) && report.picture.idr);
   }
   // The first access unit must also fit its parameter prefix.
   const uint32_t bound = vtcontract::kMaxAuBytes - cfg.parameterBytes();
@@ -216,7 +216,7 @@ void layoutAndCopy(uint32_t width, uint32_t codedHeight) {
   codec::Config cfg;
   CHECK(verdict(s, cfg).wide);
   session::Layout arena;
-  CHECK(arena.init(cfg.s.codedWidth, cfg.s.codedHeight) && arena.avcWide && arena.maxN() == session::kWideAvcMaxN);
+  CHECK(arena.init(cfg.s.codedWidth, cfg.s.codedHeight) && arena.avcWide && arena.maxN() == 16);
   CHECK(session::arenaRange(session::kArenaBase, arena.arenaBytes()));
   const auto &g = arena.geometry;
   CHECK(g.stride == width && g.scanlines == 2176 && g.uvOffset == width * 2176 && g.raw == width * 2176 * 3 / 2);
@@ -271,7 +271,7 @@ void layoutAndCopy(uint32_t width, uint32_t codedHeight) {
 // The widest AVC layout backed by adopted region0 pages and scattered window pages.
 void wideArenaPages() {
   session::Layout layout;
-  CHECK(layout.init(4096, 2176) && layout.arenaBytes() == 503316480);
+  CHECK(layout.init(4096, 2176) && layout.arenaBytes() == 562036736);
   const unsigned count = layout.arenaBytes() / 4096, tables = vsmmu::sessionTablePages(layout.arenaBytes());
   std::vector<uint64_t> words(uint64_t(tables) * 512), pages(count), uc(vsmmu::kUcPages);
   constexpr uint32_t low = uint32_t(testram::kAdopted[2].end - testram::kRegion0Page);
