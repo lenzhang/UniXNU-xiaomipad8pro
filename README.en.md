@@ -3,7 +3,7 @@
 # UniXNU-piano
 
 **Native macOS 27.3.1 on Xiaomi Pad 8 Pro · Snapdragon 8 Elite (SM8750)**<br>
-[Project repository](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [Latest release](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.1) · [Quark Netdisk mirror](https://pan.quark.cn/s/2acede0d7e0e) · [UniXNU](https://github.com/UniXNU/UniXNU) · [简体中文](README.md) · English
+[Project repository](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [Latest release](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.1) · [UniXNU](https://github.com/UniXNU/UniXNU) · [简体中文](README.md) · English
 
 [![v1.2.1](https://img.shields.io/badge/UniXNU--piano-v1.2.1-0071e3)](docs/release-notes/v1.2.1.en.md)
 ![macOS 27.3.1](https://img.shields.io/badge/macOS-27.3.1%20(26C91)-24292f)
@@ -41,7 +41,7 @@ XNU runs natively at EL1 on the Xiaomi Pad 8 Pro (`piano`, Snapdragon 8 Elite / 
 
 ### 1. Download the all-in-one bundle for your computer
 
-Use an unlocked Xiaomi Pad 8 Pro (`piano`, SM8750) with a working stock HyperOS slot A. Download the `v1.2.1` bundle for your host OS (mainland China users can also use the **[Quark Netdisk mirror](https://pan.quark.cn/s/2acede0d7e0e)**):
+Use an unlocked Xiaomi Pad 8 Pro (`piano`, SM8750) with a working stock HyperOS slot A. Download the `v1.2.1` bundle for your host OS:
 
 | Host OS | Direct Download (includes pre-packaged `cache/`) | Size |
 | --- | --- | --- |

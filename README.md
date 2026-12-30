@@ -3,7 +3,7 @@
 # UniXNU-piano
 
 **在小米平板 8 Pro 上原生运行 macOS 27.3.1 · 骁龙 8 至尊版（SM8750）**<br>
-[项目仓库](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [最新版本下载](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.1) · [夸克网盘镜像](https://pan.quark.cn/s/2acede0d7e0e) · [UniXNU](https://github.com/UniXNU/UniXNU) · 简体中文 · [English](README.en.md)
+[项目仓库](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [最新版本下载](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.1) · [UniXNU](https://github.com/UniXNU/UniXNU) · 简体中文 · [English](README.en.md)
 
 [![v1.2.1](https://img.shields.io/badge/UniXNU--piano-v1.2.1-0071e3)](docs/release-notes/v1.2.1.md)
 ![macOS 27.3.1](https://img.shields.io/badge/macOS-27.3.1%20(26C91)-24292f)
@@ -41,7 +41,7 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 
 ### 1. 下载对应电脑系统的一键离线整包
 
-确认平板为已解锁 Bootloader 的小米平板 8 Pro（`piano`，SM8750），且原厂澎湃系统可从 A 槽正常启动。按你的电脑系统下载 `v1.2.1` 离线整包（国内用户也可直接通过 **[夸克网盘满速镜像](https://pan.quark.cn/s/2acede0d7e0e)** 下载）：
+确认平板为已解锁 Bootloader 的小米平板 8 Pro（`piano`，SM8750），且原厂澎湃系统可从 A 槽正常启动。按你的电脑系统下载 `v1.2.1` 离线整包：
 
 | 电脑系统 | 一键离线整包直链（内置 `cache/` 离线依赖） | 体积 |
 | --- | --- | --- |
