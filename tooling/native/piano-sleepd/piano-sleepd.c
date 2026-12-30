@@ -672,9 +672,8 @@ static bool gop_is_external(io_registry_entry_t svc)
 static void gop_interest_cb(void *refcon, io_service_t service, natural_t type, void *arg)
 {
   (void)refcon;
+  (void)arg;   // the property name's address in the kernel: not readable here
   if (type != kIOMessageServicePropertyChange || service != gGopService) return;
-  const char *prop_name = (const char *)arg;
-  if (prop_name && strcmp(prop_name, "piano-display-power") != 0) return;
   const int prev = gGopDisplayPower;
   gGopDisplayPower = read_io_display_power_prop(service);
   if (gGopDisplayPower != prev) {

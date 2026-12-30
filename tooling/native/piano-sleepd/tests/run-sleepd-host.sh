@@ -3,7 +3,8 @@
 # Host unit & build verification tests for piano-sleepd:
 #   1. SleepPolicy.h pure policy unit tests (ASan + UBSan)
 #   2. piano-sleepd.c daemon state-machine & plist integration tests (ASan + UBSan)
-#   3. Installed arm64e binary compiles warning-free, carries zero test hooks or forbidden strings,
+#   3. The installed daemon's display callbacks with a kernel address as the message argument (ASan + UBSan)
+#   4. Installed arm64e binary compiles warning-free, carries zero test hooks or forbidden strings,
 #      and com.unixnu.piano-sleepd.plist validates cleanly.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -21,7 +22,11 @@ xcrun clang "${flags[@]}" -DPIANO_SLEEPD_HOST_TEST ../piano-sleepd.c sleepd_daem
   -framework CoreFoundation -framework IOKit -o "$out/sleepd_daemon_host"
 "$out/sleepd_daemon_host"
 
-echo "3. Installed arm64e LaunchDaemon binary & plist verification"
+echo "3. Display interest callbacks"
+xcrun clang "${flags[@]}" interest_callback_host.c -framework CoreFoundation -framework IOKit -o "$out/interest_callback_host"
+"$out/interest_callback_host"
+
+echo "4. Installed arm64e LaunchDaemon binary & plist verification"
 plutil -lint ../com.unixnu.piano-sleepd.plist > /dev/null
 xcrun clang -std=c11 -arch arm64e -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror \
   ../piano-sleepd.c -framework CoreFoundation -framework IOKit -o "$out/piano-sleepd"
