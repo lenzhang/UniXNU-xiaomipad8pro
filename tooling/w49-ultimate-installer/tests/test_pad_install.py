@@ -262,7 +262,9 @@ sys.stdout.buffer.write(raw[12:12+size])
         if verify_gui:
             argv = ["pad_install.py", "verify-gui", "--pad", self.pad, *map(str, args)]
         out = io.StringIO()
-        base = time.monotonic()
+        # Whole seconds: base + 60 - base is 60 then. With a fraction the sum loses a bit when it passes a power of two, so on
+        # a host up for 452-512 or 964-1024 s every fourth base gave 59.99999999999994 and the 60 s were not over yet.
+        base = float(int(time.monotonic()))
         self.clock_base = base  # Frozen start of the pad_gui_alive virtual clock (base + recorded sleeps).
         self.gui_sleeps = []
         clocks = []
@@ -2259,7 +2261,7 @@ finally:
         self.state["orderly_reboot_stalls"] = True
         self.env["PAD_INSTALL_POLL_SECONDS"] = "5"
         pauses = []
-        base = time.monotonic()
+        base = float(int(time.monotonic()))   # whole seconds, as in run_tool
         clock = Mock(wraps=time)
         # Frozen virtual clock: real scheduling never enters it, so the SSH-loss
         # deadline is decided by virtual time alone (CI run 47818414934 leaked the
