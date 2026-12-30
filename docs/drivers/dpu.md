@@ -463,13 +463,23 @@ reused without listing pages or invalidating the TLB. A superseded window keeps 
 bounded LRU skips shown, pending and held windows. Replacement and eviction release the pin only after unmapping and TLB
 synchronization.
 
-A window holds a producer lease from the flush that stages it to the latch that replaces it. A request refused before its
-flush takes no lease and leaves the display as it was: the frame shown is still served, and a window that an older ordinary
-flush can reach keeps its pin and mapping. Once the shadow has latched and both links have passed a later frame boundary, no
-pipe fetches a window, so every lease ends there. An underrun on the way is counted. An unacknowledged TLB invalidation keeps
-that window pinned and out of use until a later window needs one. A fault that names no single output ends flips for the boot
-as at any flip. While the shadow has not latched, or one link has not passed the boundary, the leases, the pins and the panel's
-power stay, and the caller asks again. PianoDpu answers that question also after flips went off for the boot.
+A window holds a producer lease from the flush that stages it to the flush that replaces it, and that flush ends the lease only
+with proof: none of its stores was refused, both pipes read back the new address, and both links passed a frame boundary after CTL
+acceptance. Without it the leases, the pins and the panel's power stay, and the caller asks again. The next return to the shadow
+that has the proof ends every lease. PianoDpu answers that return also after flips went off for the boot, and the watch leaves an
+uncertain direct frame to it.
+
+A request refused before its flush leaves the display as it was: the frame shown is still served. The exception is a surface that
+an older, unanswered ordinary flush can still put on the panel. That window keeps the lease the request brought, and the answer is
+Indeterminate, so that the caller asks for the shadow.
+
+After a proven return the answer is Shown whatever is found next, without a second flush. An underrun on the way is counted. A
+fault that names no single output is logged, counted and cleared, as Linux's `arm_smmu_context_fault` does, and flips and the
+hardware cursor go on. Left recorded, it would end every later read of both outputs on a bank whose HUPCF reads back 0. If the bank
+is not known to be ours, nothing in it is touched, the windows keep their pins and flips are off for the boot. An unacknowledged
+TLB invalidation keeps that one window pinned and out of use until a later window needs one, and refuses no other window.
+
+An unclear fault under an ordinary flip still ends flips for the boot.
 
 PianoDpu publishes one record per latched new surface through the [read-only flip ring](../tools/frametime.md#panel-side-series-the-flip-ring).
 
