@@ -244,6 +244,10 @@ rem [4/5] Board and Bootloader Unlock check
 echo.
 echo [4/5] 检查机型与 Bootloader 解锁状态...
 call :getvar product PRODUCT_RAW
+if not defined PRODUCT_RAW (
+    echo [警告] fastboot 没有返回机型（product 为空）：继续启动，平板上的安装程序会再次核对机型。
+    goto :product_ok
+)
 if /i not "%PRODUCT_RAW%"=="piano" (
     echo [错误] 目标设备不是 Xiaomi Pad 8 Pro ^(piano^)！（读取到的 product: %PRODUCT_RAW%）
     echo        为避免误操作其他设备，已中止启动。
@@ -252,7 +256,12 @@ if /i not "%PRODUCT_RAW%"=="piano" (
 )
 echo       机型检查通过: product = piano
 
+:product_ok
 call :getvar unlocked UNLOCKED_RAW
+if not defined UNLOCKED_RAW (
+    echo [警告] fastboot 没有返回解锁状态（unlocked 为空）：继续启动；若未解锁，平板会拒绝启动镜像，不会写入任何数据。
+    goto :unlocked_ok
+)
 if /i not "%UNLOCKED_RAW%"=="yes" (
     echo [错误] Bootloader 尚未解锁！（读取到的 unlocked: %UNLOCKED_RAW%）
     echo        请先完成小米官方 Bootloader 解锁：
@@ -264,15 +273,16 @@ if /i not "%UNLOCKED_RAW%"=="yes" (
 )
 echo       解锁检查通过: unlocked = yes
 
+:unlocked_ok
 rem [5/5] Active Slot A check
 echo.
 echo [5/5] 检查活动槽位 ^(Slot A^)...
 call :getvar current-slot SLOT_RAW
 set "SLOT=%SLOT_RAW%"
-if not defined SLOT goto :slot_invalid
+if not defined SLOT goto :slot_unknown
 if "%SLOT:~0,1%"=="_" set "SLOT=%SLOT:~1%"
 if /i "%SLOT%"=="a" goto :slot_ok
-if /i not "%SLOT%"=="b" goto :slot_invalid
+if /i not "%SLOT%"=="b" goto :slot_unknown
 
 echo [警告] 当前活动槽位为 B（读取到的 current-slot: %SLOT_RAW%），说明 HyperOS OTA 系统当前安装在 B 槽。
 echo        注意：仅用 fastboot 切换活动槽位并不会把 HyperOS 移到 A 槽，直接装双系统会导致 HyperOS 无法启动！
@@ -311,14 +321,14 @@ echo        已中止启动，请手动排查 fastboot --set-active=a。
 set "EXIT_CODE=1"
 goto :cleanup
 
-:slot_invalid
-echo [错误] 无法识别的活动槽位！（读取到的 current-slot: %SLOT_RAW%）
-echo        期望为 a（或 _a）；已中止启动。
-set "EXIT_CODE=1"
-goto :cleanup
+:slot_unknown
+echo [警告] 没有读到可识别的活动槽位（current-slot: %SLOT_RAW%）：继续启动，平板上的安装程序会再次核对槽位。
+goto :slot_done
 
 :slot_ok
 echo       槽位检查通过: current-slot = %SLOT%
+
+:slot_done
 
 rem Boot
 echo.

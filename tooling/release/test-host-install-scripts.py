@@ -269,6 +269,20 @@ class HostInstallTest(unittest.TestCase):
         self.assertIn('解锁', result.stderr)
         self.assertFalse(any('boot' in entry for entry in self.read_log()))
 
+    def test_08b_a_value_fastboot_does_not_give_is_left_to_the_tablet(self):
+        whole = {'product': 'piano', 'unlocked': 'yes', 'current-slot': 'a'}
+        for missing in (('product',), ('unlocked',), ('current-slot',), tuple(whole)):
+            with self.subTest(missing=missing):
+                self.set_state({'devices': ['TESTDEV1'],
+                                'props': {'*': {key: value for key, value in whole.items() if key not in missing}}})
+                result = self.run_sh()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stderr.count('[警告] fastboot 没有返回') + result.stderr.count('[警告] 没有读到'), len(missing))
+                self.assertIn(['-s', 'TESTDEV1', 'boot', str(self.image)], self.read_log())
+        text = INSTALL_CMD.read_text()
+        for name in ('PRODUCT_RAW', 'UNLOCKED_RAW', 'SLOT'):
+            self.assertIn(f'if not defined {name} ', text)
+
     def test_09_slot_b_refused_and_fix_slot_a(self):
         import pty
         self.set_state({

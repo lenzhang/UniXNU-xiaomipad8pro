@@ -1132,22 +1132,28 @@ get_var() {
 printf '\n[4/5] 检查机型与 Bootloader 解锁状态...\n'
 PRODUCT_RAW=$(get_var product)
 PRODUCT=$(to_lower "$PRODUCT_RAW")
-if [ "$PRODUCT" != "piano" ]; then
+if [ -z "$PRODUCT" ]; then
+  printf '[警告] fastboot 没有返回机型（product 为空）：继续启动，平板上的安装程序会再次核对机型。\n' >&2
+elif [ "$PRODUCT" != "piano" ]; then
   die "目标设备不是 Xiaomi Pad 8 Pro (piano)！（读取到的 product: ${PRODUCT_RAW:-<空>}）" \
       "为避免误操作其他设备，已中止启动。"
+else
+  printf '      机型检查通过：product = %s\n' "$PRODUCT"
 fi
-printf '      机型检查通过：product = %s\n' "$PRODUCT"
 
 UNLOCKED_RAW=$(get_var unlocked)
 UNLOCKED=$(to_lower "$UNLOCKED_RAW")
-if [ "$UNLOCKED" != "yes" ]; then
+if [ -z "$UNLOCKED" ]; then
+  printf '[警告] fastboot 没有返回解锁状态（unlocked 为空）：继续启动；若未解锁，平板会拒绝启动镜像，不会写入任何数据。\n' >&2
+elif [ "$UNLOCKED" != "yes" ]; then
   die "Bootloader 尚未解锁！（读取到的 unlocked: ${UNLOCKED_RAW:-<空>}）" \
       "请先完成小米官方 Bootloader 解锁：" \
       "1) 在小米社区申请解锁资格并等待审核通过；" \
       "2) 在平板“开发者选项 -> 设备解锁状态”中绑定账号与设备；" \
       "3) 使用小米官方解锁工具解锁后再运行本脚本。"
+else
+  printf '      解锁检查通过：unlocked = yes\n'
 fi
-printf '      解锁检查通过：unlocked = yes\n'
 
 # [5/5] Active Slot A check
 printf '\n[5/5] 检查活动槽位 (Slot A)...\n'
@@ -1176,17 +1182,18 @@ if [ "$SLOT" = "b" ]; then
         "已中止启动，请手动排查 fastboot --set-active=a。"
   fi
   SLOT="$SLOT_AFTER"
-elif [ "$SLOT" != "a" ]; then
-  die "无法识别的活动槽位！（读取到的 current-slot: ${SLOT_RAW:-<空>}）" \
-      "期望为 a（或 _a）；已中止启动。"
 fi
-printf '      槽位检查通过：current-slot = %s\n' "$SLOT"
+if [ "$SLOT" = "a" ]; then
+  printf '      槽位检查通过：current-slot = %s\n' "$SLOT"
+else
+  printf '[警告] 没有读到可识别的活动槽位（current-slot: %s）：继续启动，平板上的安装程序会再次核对槽位。\n' "${SLOT_RAW:-<空>}" >&2
+fi
 
 # Boot
 printf '\n----------------------------------------------------------------\n'
 printf '检查全部通过，即将内存启动维护环境：\n'
 printf '  镜像：%s\n' "$IMAGE"
-printf '  机型：piano | 解锁：yes | 槽位：%s\n' "$SLOT"
+printf '  机型：%s | 解锁：%s | 槽位：%s\n' "${PRODUCT:-未知}" "${UNLOCKED:-未知}" "${SLOT:-未知}"
 printf -- '----------------------------------------------------------------\n'
 
 fb boot "$IMAGE" || die "fastboot boot 失败，请检查 USB 连接与平板屏幕状态后重试。"
