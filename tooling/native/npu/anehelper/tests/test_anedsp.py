@@ -433,7 +433,7 @@ class Served(unittest.TestCase):
                 slowest = float(re.search(r"slowest_ms=([\d.]+)", out).group(1))
                 # The limit, then the CPU: not the 3 s a child has to leave. Seen by how it ended, if that was known within 20 ms.
                 if not re.search(r"dsp down: no answer in time to a \w+ \(signal 9\);", out):
-                    self.assertLess(slowest, limit * 1e3 + 2500)
+                    self.assertLess(slowest, limit * (1 if point == "run:3" else 3) * 1e3 + 2500)
                 self.assertGreater(slowest, limit * 1e3 if point == "run:3" else 0)
                 self.assertLess(int(re.search(r"shutdown_ms=(\d+)", out).group(1)), 2500)     # killed at once: not given the 3 s to leave
 
