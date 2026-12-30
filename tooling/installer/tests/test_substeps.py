@@ -165,8 +165,7 @@ class Substeps(unittest.TestCase):
         with mock.patch.object(assembly.transfer, 'get', side_effect=AssertionError('network used during assemble!')), \
                 mock.patch.object(assembly, 'tool', return_value=dict(unpack=unpack_only, ARCHIVE_NAMES={'setup': setup_zst.name})), \
                 mock.patch.object(assembly.stock_firmware, 'stock', fake_stock), \
-                mock.patch.object(assembly.stock_firmware, 'installed_set', return_value={'short_name': 'os4'}), \
-                mock.patch.object(assembly.stock_firmware, 'collect', return_value={'pmic.bin': stock_blob}), \
+                mock.patch.object(assembly.stock_firmware, 'find', lambda reader, name: {'pmic.bin': stock_blob}[name]), \
                 mock.patch.object(assembly.release_files.uefi_recipe, 'rebuild',
                                   lambda r, own, files, enc: v4(own + b''.join(files))):
             out = assembly.unpacked(rel, cache, self.root / 'work')

@@ -248,13 +248,8 @@ def published(release, cache, rows, progress=None):
     tablet_data = {}
     if tablet_wanted:
         with stock_firmware.stock(release.shell) as reader:
-            known = stock_firmware.installed_set(reader)
-            for name in tablet_wanted:   # the boot menu's touch firmware: uefi_recipe.rebuild() takes another one, or none
-                try:
-                    tablet_data[name] = reader.read(next(row for one in (known, *stock_firmware.sets()) for row in one['files']
-                                                         if row['name'] == name and row.get('path')))
-                except (StopIteration, ValueError, RuntimeError, OSError) as error:
-                    stock_firmware.note('boot-menu-touch', file=name, error=str(error)[:200])
+            # The boot menu's touch firmware: uefi_recipe.rebuild() takes another one than the recipe's, or none.
+            tablet_data = {name: stock_firmware.find(reader, name) for name in tablet_wanted}
     unique_remote = {}
     for row in rows:
         if not row[0].startswith(tablet_prefix):

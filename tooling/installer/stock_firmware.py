@@ -329,6 +329,17 @@ def installed_set(reader):
     return dict(newest)
 
 
+def find(reader, name):
+    """The bytes of Android's file NAME, whatever they are, from the places the known sets have it; None where it has none."""
+    for path in dict.fromkeys(row['path'] for one in sets() for row in one['files'] if row['name'] == name and row.get('path')):
+        try:
+            if data := reader.read(dict(path=path)):
+                return data
+        except (ValueError, RuntimeError, OSError) as error:
+            note('android-partition', path=path, error=str(error)[:200])
+    return None
+
+
 def collect(reader, known, names, digests=()):
     """{key: bytes}: NAMES, by the last part of each, and DIGESTS, {path: SHA-256} of files a kernel collection asks for.
     Each requested file is accepted when it matches ANY known set (with unit-signed 'informational' files checked by byte
