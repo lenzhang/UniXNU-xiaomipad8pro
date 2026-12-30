@@ -8091,10 +8091,14 @@ __attribute__((noinline)) bool level8Transmit()
   if (radioStopping() || !gUserControl.allowed(gUserControl.read()) || !staLinkLive(gSta)) return false;
   NetQueue &queue = gTransport->txQueue;
   unsigned freed = 0, sent = 0;
+  // Keep the lock hold and kernel stack bounded independently of TCL
+  // publication. A short queue, backpressure or stop also ends the batch.
+  constexpr unsigned pull = 16;
+  uint64_t began = 0;
   while (freed < kNetTxTurnBudget && !radioStopping()) {
-    NetFrame batch[kDpTxPublishMax];
+    NetFrame batch[pull];
     const unsigned left = kNetTxTurnBudget - freed;
-    const unsigned limit = left < kDpTxPublishMax ? left : kDpTxPublishMax;
+    const unsigned limit = left < pull ? left : pull;
     const bool data = gSta.authorized && managedDataOpen();
     unsigned count = 0, needed = 0, room = 0;
     IOLockLock(gTxLock);
@@ -8111,7 +8115,6 @@ __attribute__((noinline)) bool level8Transmit()
     IOLockUnlock(gTxLock);
     if (!count) break;
     freed += count;
-    uint64_t began = 0;
     for (unsigned i = 0; i < count; ++i) {
       const NetFrame &f = batch[i];
       if (!gDp.txUnpublished) began = nowUs();
@@ -8123,11 +8126,11 @@ __attribute__((noinline)) bool level8Transmit()
             return bus ? bus : txBounce(f, b);
           }, checksums != 0);
       if (posted) ++sent;
-      if (!posted || dpTxPublishDue(gDp, nowUs() - began)) dpPublishTx(gDp, gChipIo);
+      if ((posted && f.eapol) || dpTxPublishDue(gDp, nowUs() - began)) dpPublishTx(gDp, gChipIo);
       if (!posted) mbuf_freem(static_cast<mbuf_t>(f.packet));
     }
-    dpPublishTx(gDp, gChipIo);
   }
+  dpPublishTx(gDp, gChipIo);
   if (freed) {
     IOLockLock(gTxLock);
     queue.sent += sent;

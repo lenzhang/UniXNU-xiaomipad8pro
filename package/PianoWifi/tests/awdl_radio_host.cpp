@@ -456,8 +456,14 @@ static void testAwdlRx()
     assert(dpPollEx(
                dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++seenOther; }, true) == 0u);
     assert(seenOther == 0u && errors.ours == 0u && dp.exceptionReturnFull == 1u);
-    // Advance SW2WBM0 tail by 2 slots -> chain drains, both frames delivered as kDpRxOther, both links returned.
+    // Three slots now available. REO has one link to return as well.
+    // The two consumers share a single SW2WBM head update across wrap.
     *dp.linkReturn.theirs = 2u * dp.linkReturn.words;
+    uint8_t *exc = dp.reoExc.va + dp.reoExc.ours * dp.reoExc.words * 4;
+    httdetail::putBuffer(exc, dp.linkBus + 9u * kDpLinkDescBytes, kDpRbmIdleDescDev0, 9);
+    put32(exc + 28, kDpReoBufTypeLinkDesc);
+    *dp.reoExc.theirs = (dp.reoExc.ours + 1u) * dp.reoExc.words;
+    const size_t before = fake.writes.size();
     assert(dpTrafficPending(dp));
     *rx.ring[kHttRefill].tail = rx.ring[kHttRefill].ours * rx.ring[kHttRefill].entryWords;
     seenEth = 0;
@@ -467,10 +473,13 @@ static void testAwdlRx()
                [&](DpRxKind kind, const DpRxMeta &, const uint8_t *, uint32_t) {
                  if (kind == kDpRxOther) ++seenOther;
                  else ++seenEth;
-               }, true) == 1u);
+               }, true) == 2u);
+    assert(fake.writes.size() == before + 2);
+    assert(fake.writes[before].offset == dp.linkReturn.r2 && fake.writes[before].value == dp.linkReturn.words);
+    assert(fake.writes[before + 1].offset == dp.reoExc.r2 + 4);
     assert(seenOther == 2u && seenEth == 0u);
     assert(dp.st.errDstDelivered == 2u && dp.st.errDstLinks == 2u && dp.st.errDstBufRecycled == 2u);
-    assert(dp.exceptionLinksReturned == linksBefore + 2u);
+    assert(dp.exceptionLinksReturned == linksBefore + 3u);
     assert(errors.ours == 1u && *errors.tail == 1u * errors.entryWords);
     assert(dpdetail::get32(rx.refillVa[20u] + kRxDescInfo14) == 0u &&
            dpdetail::get32(rx.refillVa[21u] + kRxDescInfo14) == 0u);
@@ -492,7 +501,7 @@ static void testAwdlRx()
     assert(dpPollEx(
                dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++seenOther; }, true) == 1u);
     assert(seenOther == 0u && dp.st.errDstLinks == 3u && dp.st.errDstBufRecycled == 3u);
-    assert(dp.exceptionLinksReturned == linksBefore + 3u);
+    assert(dp.exceptionLinksReturned == linksBefore + 4u);
     // allowNonEth=false (AWDL OFF): still recycles MSDU + returns link without delivering.
     prepRxBuf(23u, 0u, kRxDescFirstMsdu | kRxDescLastMsdu);
     writeLinkBuf(13u, 0u, false, 23u);
@@ -510,7 +519,7 @@ static void testAwdlRx()
     assert(dpPollEx(
                dp, io, [&](DpRxKind, const DpRxMeta &, const uint8_t *, uint32_t) { ++seenOther; }, false) == 1u);
     assert(seenOther == 0u && dp.st.errDstLinks == 4u && dp.st.errDstBufRecycled == 4u);
-    assert(dp.exceptionLinksReturned == linksBefore + 4u);
+    assert(dp.exceptionLinksReturned == linksBefore + 5u);
 
     // A group frame of the station's access point that did not decrypt comes this way too while AWDL receives: counted for
     // the stale group key (WifiSta.h staGroupFrames); another network's is not.
@@ -599,7 +608,7 @@ static void testAwdlRx()
                  else ++seenOther;
                }, false) == 1u);
     assert(seenEth == 1u && seenEapol == 1u && rejectedEn0 == 3u && seenOther == 0u);
-    assert(dp.exceptionLinksReturned == linksBefore + 10u);
+    assert(dp.exceptionLinksReturned == linksBefore + 11u);
 
     // Return all 20 links, ignoring stale slots after the first hole in each list.
     const uint32_t recBefore = dp.st.errDstBufRecycled;

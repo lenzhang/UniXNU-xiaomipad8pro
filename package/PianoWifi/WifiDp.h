@@ -40,7 +40,6 @@ constexpr uint32_t kDpTclEntries = 1024, kDpTxCompEntries = 2048, kDpReoEntries 
 constexpr uint32_t kDpTxBuffers = 1024, kDpTxBufferBytes = 2048;
 constexpr uint32_t kDpTxIndexBits = 10, kDpTxCookieMask = (1u << 20) - 1;
 static_assert(kDpTxBuffers == 1u << kDpTxIndexBits);
-constexpr uint32_t kDpTxPublishMax = 16;
 constexpr uint64_t kDpTxPublishUs = 200;
 static_assert(kDpTxBufferBytes % kDpPayloadAlign == 0);
 static_assert(kDpTxCompEntries > kDpTxBuffers && kDpRelEntries >= kRxRefillEntries);
@@ -301,6 +300,14 @@ inline void write(Dp &dp, const ChipIo &io, uint32_t address, uint32_t value)
 {
   ++dp.writes;
   io.write(io.ctx, address, value);
+}
+
+// Do not let the device overwrite a destination entry while the CPU
+// still reads it. One full barrier and one tail write per changed ring.
+inline void publishTail(Dp &dp, const ChipIo &io, const CeRing &r)
+{
+  dmaCacheBarrier();
+  write(dp, io, r.r2 + 4, r.ours * r.words);
 }
 
 inline bool plan(CeRing &r, Arena &arena, uint32_t entries, uint32_t words, uint32_t r0, uint32_t r2, uint32_t ringId,
@@ -687,7 +694,7 @@ inline uint64_t dpCopyTxBounce(const DmaCache &cache, const DpTxBuf &slot, const
 
 inline bool dpTxPublishDue(const Dp &dp, uint64_t elapsedUs)
 {
-  return dp.txUnpublished >= kDpTxPublishMax || (dp.txUnpublished && elapsedUs >= kDpTxPublishUs);
+  return dp.txUnpublished && elapsedUs >= kDpTxPublishUs;
 }
 
 inline uint32_t dpPublishTx(Dp &dp, const ChipIo &io)
@@ -741,11 +748,14 @@ inline uint32_t dpTxRoom(Dp &dp)
     return 0;
   }
   CeRing &r = dp.tcl;
-  const uint32_t theirs = slotOf(r, load(r.theirs));
-  // Record tails seen during submission too. Hardware can consume a full lap between polls now.
-  dp.tclReapedSincePoll += dpRingAdvance(r.taken, theirs, r.entries);
-  r.taken = theirs;
-  const uint32_t ringRoom = r.entries - 1 - dpRingAdvance(theirs, r.ours, r.entries);
+  // Use the last poll's conservative space until exhausted. A fresh tail
+  // then allows progress even if hardware caught up during submission.
+  if ((r.ours + 1) % r.entries == r.taken) {
+    const uint32_t theirs = slotOf(r, load(r.theirs));
+    dp.tclReapedSincePoll += dpRingAdvance(r.taken, theirs, r.entries);
+    r.taken = theirs;
+  }
+  const uint32_t ringRoom = r.entries - 1 - dpRingAdvance(r.taken, r.ours, r.entries);
   if (!ringRoom) ++dp.st.txRingFull;
   return ringRoom < dp.txFreeCount ? ringRoom : dp.txFreeCount;
 }
@@ -1201,16 +1211,14 @@ inline void publishLinkReturn(Dp &dp, const ChipIo &io)
 // goes through en0's checks marked fromErrDst, anything else non-fatal to AWDL only (allowNonEth). A chain the return ring has
 // no room for waits at errors.ours.
 template <class DeliverEx, class Observe>
-inline uint32_t pollErrDst(Dp &dp, const ChipIo &io, DeliverEx &deliverEx, Observe &observe, bool allowNonEth)
+inline uint32_t pollErrDst(Dp &dp, uint32_t free, DeliverEx &deliverEx, Observe &observe, bool allowNonEth)
 {
   HttRx *rx = dp.rx;
   if (!rx || !rx->errDstOwnedByDp || !rx->ring[kHttErrDst].announced) return 0;
   HttRing &errors = rx->ring[kHttErrDst];
   const uint32_t head = httdetail::slotOf(errors, load(errors.head));
   if (head == errors.ours) return 0;
-  reapLinkReturn(dp);
-  uint32_t free = linkReturnFree(dp), seen = 0;
-  const uint32_t releaseStart = dp.linkReturn.ours;
+  uint32_t seen = 0;
   DpRxMpdu mpdu;   // en0's A-MSDU state within one MPDU, as on REO2SW1
   auto give = [&](uint32_t index) {
     if (httRefillPost(*rx, index, true)) ++dp.st.errDstBufRecycled;
@@ -1349,8 +1357,6 @@ inline uint32_t pollErrDst(Dp &dp, const ChipIo &io, DeliverEx &deliverEx, Obser
       closeParts();
     }
   }
-  if (dp.linkReturn.ours != releaseStart) publishLinkReturn(dp, io);
-  if (seen) httdetail::publishTail(errors);
   return seen;
 }
 }  // namespace dpdetail
@@ -1392,7 +1398,7 @@ __attribute__((noinline)) inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver
   };
   // TCL is a source ring. Hardware reaps its entries and advances the tail.
   CeRing &tcl = dp.tcl;
-  const uint32_t tclTail = slotOf(tcl, load(tcl.theirs));
+  const uint32_t tclTail = tcl.taken == tcl.ours ? tcl.taken : slotOf(tcl, load(tcl.theirs));
   const uint32_t tclReaped = dp.tclReapedSincePoll + dpRingAdvance(tcl.taken, tclTail, tcl.entries);
   record(DpMsiRing::tcl, tcl.ours, tclTail, tclReaped);
   tcl.taken = tclTail;
@@ -1411,8 +1417,7 @@ __attribute__((noinline)) inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver
         ++seen;
         r.ours = (r.ours + 1) % r.entries;
       } while (r.ours != head);
-      publishBarrier();
-      write(dp, io, r.r2 + 4, r.ours * r.words);
+      publishTail(dp, io, r);
     }
   }
   // ---- transmit completions
@@ -1458,7 +1463,7 @@ __attribute__((noinline)) inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver
       moved = true;
       ++seen;
     }
-    if (moved) write(dp, io, r.r2 + 4, r.ours * r.words);
+    if (moved) publishTail(dp, io, r);
     if (dp.txRetired != kDpTxBuffers && dp.txSync()) {
       while (dp.txRetired != kDpTxBuffers) {
         const uint32_t index = dp.txRetired;
@@ -1522,10 +1527,7 @@ __attribute__((noinline)) inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver
       if (httRefillPost(*rx, index, true)) ++dp.st.rxRecycled;
       else ++dp.st.rxRecycleFull;
     }
-    if (moved) {
-      publishBarrier();
-      write(dp, io, r.r2 + 4, r.ours * r.words);
-    }
+    if (moved) publishTail(dp, io, r);
     record(DpMsiRing::reo, head, tail, dpRingAdvance(tail, r.ours, r.entries));
   }
   // ---- the reorder unit's exceptions (2026-11-20, WIFI-RX-STALL.md): the frames are dropped, their receive buffers are not.
@@ -1537,9 +1539,11 @@ __attribute__((noinline)) inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver
     const uint32_t head = slotOf(r, load(r.theirs));
     const uint32_t tail = r.ours;
     CeRing &release = dp.linkReturn;
-    if (head != tail || release.ours != release.taken) reapLinkReturn(dp);
+    // REO and AWDL share one SW2WBM reservation and doorbell. A chain is
+    // admitted only if every link fits in the space left by both consumers.
+    if (release.ours != release.taken) reapLinkReturn(dp);
     const uint32_t releaseHead = release.ours;
-    uint32_t free = head == tail ? 0 : linkReturnFree(dp);
+    uint32_t free = release.entries ? release.entries - 1 - dpRingAdvance(release.taken, releaseHead, release.entries) : 0;
     while (r.ours != head) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
       const uint32_t info0 = get32(e + 28);
@@ -1589,14 +1593,16 @@ __attribute__((noinline)) inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver
       }
       free -= chain;
     }
-    if (release.ours != releaseHead) publishLinkReturn(dp, io);
-    if (r.ours != tail) {
-      publishBarrier();
-      write(dp, io, r.r2 + 4, r.ours * r.words);
+    uint32_t errors = 0;
+    if constexpr (Awdl) {
+      errors = pollErrDst(dp, free, deliver, observe, allowNonEth);
+      seen += errors;
     }
+    if (release.ours != releaseHead) publishLinkReturn(dp, io);
+    if (errors) httdetail::publishTail(dp.rx->ring[kHttErrDst]);
+    if (r.ours != tail) publishTail(dp, io, r);
     record(DpMsiRing::reoExc, head, tail, dpRingAdvance(tail, r.ours, r.entries));
   }
-  if constexpr (Awdl) seen += pollErrDst(dp, io, deliver, observe, allowNonEth);
   // ---- released receive buffers (ring 3, this chip's host's receive error ring)
   {
     CeRing &r = dp.rel3;
@@ -1668,10 +1674,7 @@ __attribute__((noinline)) inline uint32_t poll(Dp &dp, const ChipIo &io, Deliver
       else
         ++dp.st.relOther;
     }
-    if (moved) {
-      publishBarrier();
-      write(dp, io, r.r2 + 4, r.ours * r.words);
-    }
+    if (moved) publishTail(dp, io, r);
     record(DpMsiRing::rel3, head, tail, dpRingAdvance(tail, r.ours, r.entries));
   }
   if (dp.rx) {

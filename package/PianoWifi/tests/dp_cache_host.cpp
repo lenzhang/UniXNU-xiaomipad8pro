@@ -3,6 +3,7 @@
 #include "wifi_rx_model.h"
 #include "../WifiBa.h"
 #include "../WifiDp.h"
+#include "../WifiNet.h"
 #include "../WifiSmmuWindow.h"
 #include "../WifiRxPool.h"
 #include <algorithm>
@@ -314,12 +315,12 @@ static void testTxPublish()
   CHECK(dp.writes == initial && !dpTxPublishDue(dp, 0));
   CHECK(dpPublishTx(dp, m.io) == 1 && dp.writes == initial + 1);
   CHECK(dpPublishTx(dp, m.io) == 0 && dp.writes == initial + 1);
-  for (uint32_t i = 0; i < kDpTxPublishMax; ++i) {
+  for (uint32_t i = 0; i < kNetTxTurnBudget; ++i) {
     CHECK(!dpTxPublishDue(dp, kDpTxPublishUs - 1));
     CHECK(dpStageTx(dp, frame, sizeof frame));
   }
-  CHECK(dpTxPublishDue(dp, 0) && dp.writes == initial + 1);
-  CHECK(dpPublishTx(dp, m.io) == kDpTxPublishMax && dp.writes == initial + 2);
+  CHECK(!dpTxPublishDue(dp, 0) && dp.writes == initial + 1);
+  CHECK(dpPublishTx(dp, m.io) == kNetTxTurnBudget && dp.writes == initial + 2);
   CHECK(dpStageTx(dp, frame, sizeof frame));
   CHECK(dpTxPublishDue(dp, kDpTxPublishUs) && !dpTxPublishDue(dp, kDpTxPublishUs - 1));
   CHECK(dpPublishTx(dp, m.io) == 1 && dp.writes == initial + 3);
