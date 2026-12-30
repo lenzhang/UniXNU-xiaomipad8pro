@@ -720,8 +720,8 @@ class Protocol(Case):
             with mock.patch.dict(os.environ), mock.patch('socket.create_connection'):
                 self.act(server, dict(action='wifi_connect', ssid='home', psk='right', proxy='192.0.2.10:7890'))
                 self.assertTrue(done.wait(5))
-                for _ in range(200):
-                    if server.checking is None:
+                for _ in range(200):   # its answer comes after DONE, and server.checking says nothing here
+                    if self.check(sent[-1])['screen'] == 'confirm':
                         break
                     time.sleep(0.01)
             self.assertEqual(attempts, ['', 'http://192.0.2.10:7890'])
