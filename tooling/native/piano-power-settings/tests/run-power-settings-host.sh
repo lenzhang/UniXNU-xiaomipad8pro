@@ -20,6 +20,8 @@
 #      stores revision+1 as applied), waits while PianoPower is absent, is brought back by the retry and by a new daemon (a boot);
 #      "off" sends enabled=0 once; a diverged kext is a --check MISMATCH.
 set -euo pipefail
+# A value is searched with a here-string, never through a pipe: grep -q leaves at its first match, and with pipefail a printf that
+# still writes then (Broken pipe) turns the match into a failure.
 cd "$(dirname "$0")"
 . ../../../k27/probe.sh
 out=$(mktemp -d /tmp/pps-host-XXXXXX)
@@ -144,11 +146,11 @@ echo 1 > "$SC/machdep.piano_policy_lid_sleep_batt"
 # the Mach service
 get=$(client get) || fail "get: $get"
 for l in ok=1 LidCloseOnBattery=sleep PowerKeyShortPress=displayOff AutomaticBrightness=on kernel=1; do
-  printf '%s\n' "$get" | grep -qxF "$l" || { printf '%s\n' "$get"; fail "get: no $l"; }
+  grep -qxF "$l" <<< "$get" || { printf '%s\n' "$get"; fail "get: no $l"; }
 done
 echo '  ok    service get: the defaults, kernel 1'
 set1=$(client set LidCloseOnBattery displayOff) || fail "set: $set1"
-printf '%s\n' "$set1" | grep -qxF 'LidCloseOnBattery=displayOff' || fail 'set: the reply does not show the new value'
+grep -qxF 'LidCloseOnBattery=displayOff' <<< "$set1" || fail 'set: the reply does not show the new value'
 [ "$(sc lid_sleep_batt)" = 0 ] || fail 'set: the sysctl is not 0'
 [ -f "$PL" ] || fail 'set: no plist'
 [ "$(stat -f %Lp "$PL")" = 644 ] || fail "set: plist mode $(stat -f %Lp "$PL")"
@@ -164,8 +166,8 @@ for bad in 'set Nope sleep' 'set LidCloseOnPower sleep' 'set LidCloseOnBattery h
            'set AutomaticBrightness sleep' 'set LidCloseOnBattery off'; do
   # shellcheck disable=SC2086
   res=$(client $bad || true)
-  printf '%s\n' "$res" | grep -qxF 'ok=0' || { printf '%s\n' "$res"; fail "refused request accepted: $bad"; }
-  printf '%s\n' "$res" | grep -q '^error=.' || fail "no error text for: $bad"
+  grep -qxF 'ok=0' <<< "$res" || { printf '%s\n' "$res"; fail "refused request accepted: $bad"; }
+  grep -q '^error=.' <<< "$res" || fail "no error text for: $bad"
 done
 [ "$(shasum "$PL")" = "$before" ] || fail 'a refused request changed the plist'
 echo '  ok    service: a bad key, value, missing value and operation are refused with a message; the plist is untouched'
@@ -226,7 +228,7 @@ logged 'went back (4 -> 0)' || fail 'no reset line'
 echo 1 > "$REQ"; dkill USR1 "$L1"
 wait_for 'after the reset the baseline is 0: request 1 serves' bash -c "[ \"\$(cat $out/pmset.calls | wc -l | tr -d ' ')\" = $((c0 + 3)) ]"
 get=$(client get)
-printf '%s\n' "$get" | grep -qxF 'requests=1' && printf '%s\n' "$get" | grep -qxF 'served=1' || { printf '%s\n' "$get"; fail 'get: the counters'; }
+grep -qxF 'requests=1' <<< "$get" && grep -qxF 'served=1' <<< "$get" || { printf '%s\n' "$get"; fail 'get: the counters'; }
 echo '  ok    service get: requests and served counters'
 
 # a failing pmset: no served write, the request is not retried
@@ -256,8 +258,8 @@ L3=com.unixnu.test.pps3.$$
 before=$(shasum "$PL")
 start_daemon "$L3" "$SERVICE" 4242 "$out/pmset"
 wait_for 'the third daemon answers (refusals)' bash -c "$out/xpc_client $SERVICE get | grep -qx 'ok=0'"
-res=$(client get || true); printf '%s\n' "$res" | grep -q '^error=not allowed' || { printf '%s\n' "$res"; fail 'a non-admin get was not refused'; }
-res=$(client set LidCloseOnBattery sleep || true); printf '%s\n' "$res" | grep -qxF 'ok=0' || fail 'a non-admin set was accepted'
+res=$(client get || true); grep -q '^error=not allowed' <<< "$res" || { printf '%s\n' "$res"; fail 'a non-admin get was not refused'; }
+res=$(client set LidCloseOnBattery sleep || true); grep -qxF 'ok=0' <<< "$res" || fail 'a non-admin set was accepted'
 [ "$(shasum "$PL")" = "$before" ] || fail 'a refused set changed the plist'
 logged 'refused: not root or an administrator' || fail 'no refusal line'
 echo '  ok    a peer that is neither root nor in the admin group: get and set refused, the plist untouched'
@@ -319,7 +321,7 @@ wait_for 'the L6 daemon answers' client get
 sleep 0.5
 [ "$(blcalls)" = 0 ] && [ "$(cat "$BL")" = 1 ] || fail 'the default (on) against requested 1 wrote piano-backlight-auto'
 get=$(client get)
-printf '%s\n' "$get" | grep -qxF 'AutomaticBrightness=on' || { printf '%s\n' "$get"; fail 'get: AutomaticBrightness=on'; }
+grep -qxF 'AutomaticBrightness=on' <<< "$get" || { printf '%s\n' "$get"; fail 'get: AutomaticBrightness=on'; }
 echo '  ok    no plist, the driver in automatic mode: nothing written (the daily default costs no write)'
 client set AutomaticBrightness off > "$out/set6" || { cat "$out/set6"; fail 'set AutomaticBrightness off'; }
 grep -qxF 'AutomaticBrightness=off' "$out/set6" || fail 'set: the reply does not show off'
@@ -380,18 +382,18 @@ SERVICE=$SERVICE.bf
 wait_for 'the boot-flag daemon answers' client get
 # the flag sysctl is absent (PianoDwc3 not loaded): the read is -1, a write says it could not be read
 get=$(client bootflag) || true
-printf '%s\n' "$get" | grep -qxF 'bootflag=-1' || { printf '%s\n' "$get"; fail 'bootflag: absent byte is not -1'; }
-printf '%s\n' "$(client get)" | grep -qxF 'bootflag=-1' || fail 'get: the boot flag is not reported'
+grep -qxF 'bootflag=-1' <<< "$get" || { printf '%s\n' "$get"; fail 'bootflag: absent byte is not -1'; }
+grep -qxF 'bootflag=-1' <<< "$(client get)" || fail 'get: the boot flag is not reported'
 res=$(client bootflag-set 1 || true)
-printf '%s\n' "$res" | grep -qxF 'ok=0' && printf '%s\n' "$res" | grep -qF 'could not be read' || { printf '%s\n' "$res"; fail 'write with the flag absent is not READ_FAILED'; }
-printf '%s\n' "$res" | grep -qxF 'bfstatus=6' || fail 'READ_FAILED status'
+grep -qxF 'ok=0' <<< "$res" && grep -qF 'could not be read' <<< "$res" || { printf '%s\n' "$res"; fail 'write with the flag absent is not READ_FAILED'; }
+grep -qxF 'bfstatus=6' <<< "$res" || fail 'READ_FAILED status'
 echo '  ok    the flag sysctl absent: the read is -1, a write reports the flag could not be read (PianoDwc3 absent)'
 # the byte is ours, writes allowed: the read reports it, a valid request reaches it (the host writes the request number as the byte)
 echo 0 > "$BLF"; echo 1 > "$BWR"
 get=$(client bootflag) || fail 'read the byte'
-printf '%s\n' "$get" | grep -qxF 'bootflag=0' || fail 'read: default macOS (0x00) not reported'
+grep -qxF 'bootflag=0' <<< "$get" || fail 'read: default macOS (0x00) not reported'
 echo 0 > "$BLF"; res=$(client bootflag-set 2) || { printf '%s\n' "$res"; fail 'once-macos refused'; }
-printf '%s\n' "$res" | grep -qxF 'ok=1' && printf '%s\n' "$res" | grep -qxF 'bfstatus=0' || { printf '%s\n' "$res"; fail 'once-macos: not ok'; }
+grep -qxF 'ok=1' <<< "$res" && grep -qxF 'bfstatus=0' <<< "$res" || { printf '%s\n' "$res"; fail 'once-macos: not ok'; }
 [ "$(bval)" = 2 ] || fail 'once-macos: the request did not reach the byte'; logged 'bootflag request 2 from uid' || fail 'no log line for the write'
 echo 0 > "$BLF"; client bootflag-set 7 > /dev/null || fail 'once-ubuntu refused'
 [ "$(bval)" = 7 ] || fail 'once-ubuntu: the byte'; echo 0 > "$BLF"; client bootflag-set 4 > /dev/null || fail 'default-android refused'
@@ -406,8 +408,8 @@ echo '  ok    the byte is ours and piano-bootflag-write=1: every request 1..8 an
 before=$(cat "$BLF")
 for r in 9 10; do
   res=$(client bootflag-set $r || true)
-  printf '%s\n' "$res" | grep -qxF 'ok=0' && printf '%s\n' "$res" | grep -qF 'reserved for the Windows tile' || { printf '%s\n' "$res"; fail "$r: not the reserved note"; }
-  printf '%s\n' "$res" | grep -qxF 'bfstatus=1' || fail "$r: not the RESERVED status"
+  grep -qxF 'ok=0' <<< "$res" && grep -qF 'reserved for the Windows tile' <<< "$res" || { printf '%s\n' "$res"; fail "$r: not the reserved note"; }
+  grep -qxF 'bfstatus=1' <<< "$res" || fail "$r: not the RESERVED status"
 done
 [ "$(cat "$BLF")" = "$before" ] || fail 'a reserved request changed the byte'
 logged 'reserved for the Windows tile' || fail 'no log line for a reserved request'
@@ -416,27 +418,27 @@ before=$(cat "$BLF")
 for bad in 'bootflag-set' 'bootflag-set junk' 'bootflag-set 0' 'bootflag-set 12' 'bootflag-set -1' 'bootflag-set 1x'; do
   # shellcheck disable=SC2086
   res=$(client $bad || true)
-  printf '%s\n' "$res" | grep -qxF 'ok=0' || { printf '%s\n' "$res"; fail "accepted: $bad"; }
-  printf '%s\n' "$res" | grep -q '^error=.' || fail "no error text: $bad"
+  grep -qxF 'ok=0' <<< "$res" || { printf '%s\n' "$res"; fail "accepted: $bad"; }
+  grep -q '^error=.' <<< "$res" || fail "no error text: $bad"
 done
 [ "$(cat "$BLF")" = "$before" ] || fail 'a refused request changed the byte'
 echo '  ok    no request, a non-number, 0, 12, -1 and a trailing-junk number all refused; the byte untouched'
 # the kext refuses every write when piano-bootflag-write=1 is not set: the exact hint
 echo 0 > "$BLF"; echo 0 > "$BWR"
 res=$(client bootflag-set 1 || true)
-printf '%s\n' "$res" | grep -qxF 'ok=0' && printf '%s\n' "$res" | grep -qF 'piano-bootflag-write=1' || { printf '%s\n' "$res"; fail 'write-disabled hint missing'; }
-printf '%s\n' "$res" | grep -qxF 'bfstatus=3' || fail 'not the WRITE_REFUSED status'
+grep -qxF 'ok=0' <<< "$res" && grep -qF 'piano-bootflag-write=1' <<< "$res" || { printf '%s\n' "$res"; fail 'write-disabled hint missing'; }
+grep -qxF 'bfstatus=3' <<< "$res" || fail 'not the WRITE_REFUSED status'
 [ "$(bval)" = 0 ] || fail 'write-disabled: the byte changed'
 rm -f "$BWR"
-res=$(client bootflag-set 4 || true); printf '%s\n' "$res" | grep -qF 'piano-bootflag-write=1' || fail 'the hint is missing when the boot argument is absent'
+res=$(client bootflag-set 4 || true); grep -qF 'piano-bootflag-write=1' <<< "$res" || fail 'the hint is missing when the boot argument is absent'
 echo '  ok    piano-bootflag-write=0 (or absent): the write refused with the exact piano-bootflag-write=1 hint, the byte untouched'
 # a byte another writer owns: not ours to change
 printf '85\n' > "$BLF"   # 0x55: neither the v2 0xE0 nor the v1 0xA0 family, and not the 0x00 baseline
 echo 1 > "$BWR"
 res=$(client bootflag-set 1 || true)
-printf '%s\n' "$res" | grep -qxF 'ok=0' && printf '%s\n' "$res" | grep -qF 'another writer owns the boot flag' || { printf '%s\n' "$res"; fail 'foreign byte not refused'; }
-printf '%s\n' "$res" | grep -qxF 'bfstatus=4' || fail 'not the FOREIGN status'
-printf '%s\n' "$(client bootflag)" | grep -qxF 'bootflag=85' || fail 'the foreign byte is not reported'
+grep -qxF 'ok=0' <<< "$res" && grep -qF 'another writer owns the boot flag' <<< "$res" || { printf '%s\n' "$res"; fail 'foreign byte not refused'; }
+grep -qxF 'bfstatus=4' <<< "$res" || fail 'not the FOREIGN status'
+grep -qxF 'bootflag=85' <<< "$(client bootflag)" || fail 'the foreign byte is not reported'
 echo '  ok    a byte another writer owns (0x55): FOREIGN, the byte is not ours to change (reported as 85)'
 stop_daemon "$L8"
 # a peer that is neither root nor an administrator cannot read or write the boot flag
@@ -444,8 +446,8 @@ SERVICE=com.unixnu.test.power-settings.bfdenied.$$
 L9=com.unixnu.test.pps9.$$
 echo 0 > "$BLF"; echo 1 > "$BWR"
 start_daemon "$L9" "$SERVICE" 4242 "$out/pmset"
-res=$(client bootflag || true); printf '%s\n' "$res" | grep -q '^error=not allowed' || { printf '%s\n' "$res"; fail 'a non-admin boot-flag read was not refused'; }
-res=$(client bootflag-set 1 || true); printf '%s\n' "$res" | grep -qxF 'ok=0' && printf '%s\n' "$res" | grep -q '^error=not allowed' || fail 'a non-admin boot-flag write was accepted'
+res=$(client bootflag || true); grep -q '^error=not allowed' <<< "$res" || { printf '%s\n' "$res"; fail 'a non-admin boot-flag read was not refused'; }
+res=$(client bootflag-set 1 || true); grep -qxF 'ok=0' <<< "$res" && grep -q '^error=not allowed' <<< "$res" || fail 'a non-admin boot-flag write was accepted'
 [ "$(bval)" = 0 ] || fail 'a refused boot-flag write changed the byte'
 stop_daemon "$L9"
 echo '  ok    a peer that is neither root nor admin: the boot-flag read and write both refused, the byte untouched'
@@ -462,7 +464,7 @@ SERVICE=$SERVICE.cl
 wait_for 'the charge-limit daemon answers' client get
 sleep 0.5
 [ "$(chcalls)" = 0 ] && ! [ -e "$CH" ] || fail 'the default (off) without PianoPower wrote a transaction'
-printf '%s\n' "$(client get)" | grep -qxF 'ChargeLimit=off' || fail 'get: ChargeLimit is not off'
+grep -qxF 'ChargeLimit=off' <<< "$(client get)" || fail 'get: ChargeLimit is not off'
 PIANO_PS_CHARGE_FILE=$CH cli --check > "$out/check8" || { cat "$out/check8"; fail '--check: off without PianoPower must be consistent'; }
 grep -qxF 'chargelimit.PianoCharge=absent wants off' "$out/check8" || { cat "$out/check8"; fail '--check: no chargelimit line'; }
 echo '  ok    the default off without PianoPower: nothing written, no retry, --check consistent'
