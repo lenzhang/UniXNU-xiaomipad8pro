@@ -41,8 +41,8 @@ import environment
 from environment import DIR, Environment
 import identity
 from layout import ALIGN, CFG, ESP_NAME, GIB, LAYOUT_SYSTEMS, LINUX_NAME, MACOS_NAME, MIB, NVRAM_NAME, SECTOR, SHARED_NAME, \
-    WINDOWS_NAME, Partition, Table, commands, mkfs_esp, need, parse, plan, plan_merge_shared, pool, shares, show, stock, \
-    validate, with_nvram
+    WINDOWS_NAME, Partition, Refusal, Table, commands, mkfs_esp, need, note, parse, plan, plan_merge_shared, pool, shares, show, stock, \
+    unknown_parts, validate, with_nvram
 from local import LocalFastboot, LocalSerial
 import macos_release
 import menu_config
@@ -214,6 +214,7 @@ class Events:
 
 class TabletInstaller(Environment):
     boot_unmarked = False
+    replaces_backup = False   # whether backup() found an Android newer than the ESP's backup
     active_slot = 'a'
     android = 'a'
     wanted = '-'
@@ -974,10 +975,14 @@ class TabletInstaller(Environment):
         slot_b_dir = self.work / 'slot-b-triplet'
         linux_dir = self.work / 'linux-triplet'
         has_slot_b = has_linux_archive = False
-        if esp.get('android'):
-            original, source = self.load_backup()[0] / 'android', 'esp'
-        elif self.original_boot(current / 'boot_a.img'):
+        # A boot_a nothing of ours is in was written by Android after the backup on the ESP: its full package, or its update. The Android on
+        # the tablet goes with that one, and restore-android goes back to it.
+        if self.original_boot(current / 'boot_a.img'):
             original, source = current, 'current'
+            if esp.get('android'):
+                self.replaces_backup = self.load_backup()[1].get('android') != {name: info[name] for name in TRIPLET}
+        elif esp.get('android'):
+            original, source = self.load_backup()[0] / 'android', 'esp'
         else:
             has_slot_b = self.read_slot_b_triplet(slot_b_dir, info, current)
             if has_slot_b and self.original_boot(slot_b_dir / 'boot_a.img'):
@@ -1012,12 +1017,15 @@ class TabletInstaller(Environment):
         return json.loads((backup / 'backup.json').read_text())
 
     def esp_backup(self, root):
-        """Keep the first backup an installation made on this tablet: the one restore-android goes back to. A fresh ESP gets
+        """Keep the first backup an installation made of the Android on this tablet: the one restore-android goes back to. A fresh ESP gets
         back the one it held."""
-        if (root / BACKUP / 'backup.json').is_file():
-            return
         first = self.work / 'esp-backup'
-        source = first if first.is_dir() else self.work / 'backup'
+        if self.replaces_backup:
+            note('android-newer-than-backup')
+            (root / BACKUP / 'backup.json').unlink(missing_ok=True)   # until the new one is whole there is none
+        elif (root / BACKUP / 'backup.json').is_file():
+            return
+        source = first if first.is_dir() and not self.replaces_backup else self.work / 'backup'
         paths = sorted(p for p in source.rglob('*') if p.is_file())
         for path in sorted(paths, key=lambda p: p.name == 'backup.json'):   # the record last: with it, the backup is whole
             rel = path.relative_to(source).as_posix()
@@ -1035,18 +1043,13 @@ class TabletInstaller(Environment):
             shutil.copytree(root / BACKUP, target)
         return target, json.loads((target / 'backup.json').read_text())
 
-    def check_aux_boot(self, record):
-        """Android starts with init_boot_a and vendor_boot_a, which no installation writes."""
+    @staticmethod
+    def check_aux_boot(record):
+        """Android starts with init_boot_a and vendor_boot_a, which no installation writes: rooting changes the first, and they stay as
+        they are. write_boot() takes the kernel that goes with them."""
         changed = [name for name in ('init_boot_a', 'vendor_boot_a') if record['current'][name]['sha256'] != record['android'][name]['sha256']]
-        if not changed:
-            return
-        if record.get('android_source') == 'slot_b':
-            vendor_a = self.work / 'backup/current/vendor_boot_a.img'
-            if self.wanted == '-' or (vendor_a.is_file() and slots.goes_with(vendor_a, self.wanted)):
-                return
-            print(f'WARNING {", ".join(changed)} differ from slot B backup; slot A partitions stay as they are', flush=True)
-            return
-        need(not changed, f'{", ".join(changed)} differ from the original Android; restore Android first, or choose a layout without it')
+        if changed:
+            note('boot-partitions-changed', names='+'.join(changed), backup=record['android_source'])
 
     def holds_android(self):
         """Whether userdata belongs to an Android that starts: stock layout, or an installed layout that kept Android."""
@@ -1137,6 +1140,9 @@ class TabletInstaller(Environment):
             need(not self.holds_android() or self._interrupted_install_erased_userdata(), self._updating_message())
             print(UNFINISHED, flush=True)
         if self.android == 'b':
+            return None
+        if not self.args.android_backup and self.original_boot(self.path('/dev/disk/by-partlabel/boot_a')):
+            note('boot-is-androids-own')   # its full package put it there, with the boot partitions that go with it
             return None
         images = self.args.android_backup or backup / 'android'
         need(self.args.android_backup or record.get('android_source'), 'The backup holds no original Android boot')
@@ -1352,7 +1358,7 @@ class TabletInstaller(Environment):
     def avb_reference_files(self, live):
         """Read-only partition images from which AVB boot version and rollback index can be recovered."""
         refs = [live]
-        for folder in (self.work / 'backup/android', self.work / 'backup/current', self.work / 'slot-b-triplet'):
+        for folder in (self.work / 'backup/android', self.work / 'saved-android', self.work / 'backup/current', self.work / 'slot-b-triplet'):
             for name in TRIPLET:
                 candidate = folder / f'{name}.img'
                 if candidate.is_file():
@@ -1362,6 +1368,15 @@ class TabletInstaller(Environment):
             if dev.exists():
                 refs.append(dev)
         return refs
+
+    def newer_android(self, live, whole, backup):
+        """Whether the kernel of the Android on this tablet is the one in LIVE, the boot_a there is, and not the one in BACKUP: Android wrote
+        a boot_a of its own since, or the vendor_boot_a beside it is another. An old kernel does not start a newer Android."""
+        if not whole or not self.android_boot(live):
+            return False
+        vendor = backup.with_name('vendor_boot_a.img')
+        return self.original_boot(live) or \
+            vendor.is_file() and digest(vendor) != digest(self.path('/dev/disk/by-partlabel/vendor_boot_a'))
 
     def write_boot(self, keep):
         """boot_a, last: the hooked image sealed with the boot version of the boot_a ABL accepts now, or a standalone
@@ -1380,13 +1395,21 @@ class TabletInstaller(Environment):
             return
         backup = self.work / 'backup/android/boot_a.img'
         if not backup.is_file():
+            backup = self.work / 'saved-android/boot_a.img'
             with self.esp() as root:
-                if (root / BACKUP / 'android/boot_a.img').is_file():
-                    backup.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(root / BACKUP / 'android/boot_a.img', backup)
+                for name in ('boot_a.img', 'vendor_boot_a.img'):
+                    if (root / BACKUP / 'android' / name).is_file():
+                        backup.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(root / BACKUP / 'android' / name, backup.with_name(name))
         kernel_source = None
         permissive = False
-        if backup.is_file():
+        if self.newer_android(live, whole, backup):
+            kernel_source = live
+            if keep and self.original_boot(live) and not (self.work / 'backup').exists():   # an update has made no backup yet
+                self.backup(self.read_esp())
+                with self.esp(write=True) as root:
+                    self.esp_backup(root)
+        elif backup.is_file():
             kernel_source = backup
         elif getattr(self, 'android_kernel_boot', None) and Path(self.android_kernel_boot).is_file():
             kernel_source = Path(self.android_kernel_boot)

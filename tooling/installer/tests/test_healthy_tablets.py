@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 import tablet_files
-from tablet_files import Case, tablet
+from tablet_files import Case, Release, tablet
 import stock_firmware
 
 
@@ -32,6 +32,65 @@ class Healthy(Case):
                     self.assertEqual(('EFI/UniXNU/firmware/piano-sensors.pack' in t.files()) or any(
                         name.endswith('piano-sensors.pack') for name in t.files()), command != 'installer-device sensors')
                     self.assertTrue(t.boot().startswith(b'hook'))
+
+    def android_updated(self, t, boot=True):
+        """What HyperOS's full package leaves in slot A: its own boot partitions and hash of vendor_boot."""
+        for name in tablet.TRIPLET if boot else ('init_boot_a', 'vendor_boot_a'):
+            t.triplet[name] = (name.replace('_a', '') + ' newer android ').encode().ljust(len(t.triplet[name]) - 8, b'n') + b' android'
+            (t.root / 'dev/disk/by-partlabel' / name).write_bytes(t.triplet[name])
+        t.slots = tablet_files.slots_line(t.triplet['vendor_boot_a'])
+
+    def backup(self, t):
+        return {name: t.files()[f'{tablet.BACKUP}/android/{name}.img'] for name in tablet.TRIPLET}
+
+    def test_every_mode_takes_the_android_that_was_updated_since_the_last_installation(self):
+        for mode, layout in (('install', 'android-macos'), ('install', 'macos'), ('reinstall-macos', None), ('update', None)):
+            with self.subTest(mode=mode, layout=layout):
+                t = self.installed('android-macos')
+                self.android_updated(t)
+                self.app(t, mode, layout, release=Release(t, version='0.3.0')).run()
+                self.assertTrue(t.boot().startswith(b'hook selector uefi0.3.0 |'))
+                self.assertTrue(t.boot().endswith(t.triplet['boot_a'][-64:]))
+                self.assertEqual(self.backup(t), t.triplet)
+                # And that is what restoring goes back to.
+                self.app(t, 'restore-android').run()
+                self.assertEqual({name: t.boot(name) for name in tablet.TRIPLET}, t.triplet)
+
+    def test_restoring_over_androids_own_boot_partitions_leaves_them(self):
+        t = self.installed('android-macos')
+        self.android_updated(t)
+        t.log.clear()
+        self.app(t, 'restore-android').run()
+        self.assertEqual(t.log, [('table',), ('erase', 'userdata'), ('erase', 'metadata')])
+        self.assertEqual({name: t.boot(name) for name in tablet.TRIPLET}, t.triplet)
+
+    def test_a_rooted_init_boot_does_not_stop_another_installation(self):
+        for mode, layout in (('install', 'android-macos'), ('reinstall-macos', None), ('update', None)):
+            with self.subTest(mode=mode):
+                t = self.installed('android-macos')
+                first = self.backup(t)
+                rooted = b'init_boot magisk'.ljust(len(t.triplet['init_boot_a']), b'!')
+                (t.root / 'dev/disk/by-partlabel/init_boot_a').write_bytes(rooted)
+                self.app(t, mode, layout, release=Release(t, version='0.3.0')).run()
+                self.assertTrue(t.boot().startswith(b'hook selector uefi0.3.0 |'))
+                self.assertEqual((t.boot('init_boot_a'), self.backup(t)), (rooted, first))
+
+    def test_a_cut_while_the_backup_is_replaced_leaves_a_whole_one_or_none(self):
+        t = self.installed('android-macos')
+        self.android_updated(t)
+        t.changes = 0
+        self.app(t, 'reinstall-macos').run()
+        count = t.changes
+        for cut in range(0, count, 4):
+            with self.subTest(cut=cut, of=count):
+                t = self.installed('android-macos')
+                self.android_updated(t)
+                app, t.changes, t.cut = self.app(t, 'reinstall-macos'), 0, cut
+                with self.assertRaises(tablet_files.Stop):
+                    app.run()
+                self.app(t, 'reinstall-macos').run()
+                self.assertEqual(self.backup(t), t.triplet)
+                self.assertTrue(t.boot().endswith(t.triplet['boot_a'][-64:]))
 
     def test_a_partition_of_android_that_stays_busy_does_not_stop_what_was_read(self):
         shell = types.SimpleNamespace(run=mock.Mock(side_effect=RuntimeError('umount: busy')), path=lambda name: name)
