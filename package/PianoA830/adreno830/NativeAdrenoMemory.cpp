@@ -1102,6 +1102,7 @@ void NativeAdrenoMemory::releaseChunks()
 }
 IOReturn NativeAdrenoMemory::allocateChunked(size_t bytes,unsigned bits,size_t budget,bool wc,const uint32_t *cancel)
 {
+    chunk_missed_=false;
     failure_={"validate",kIOReturnBadArgument};
     if(backed() || spans_ || quarantined_)return kIOReturnBusy;
     if(!bytes || (bytes&4095) || !outputWidth(bits) || !budget || budget>NativeAdrenoMemoryMaxBytes)
@@ -1115,9 +1116,10 @@ IOReturn NativeAdrenoMemory::allocateChunked(size_t bytes,unsigned bits,size_t b
     return status;
 }
 
-/* Try a block only at a block boundary. After a miss, try each aligned 64 KiB group
- * independently. Two consecutive group misses amortize a free-list scan over the rest
- * of that block. The next block always gets a fresh attempt. */
+/* Only 64 KiB runs are asked for, and the first miss ends the asking for this BO. XNU keeps no free list by size: a run it
+ * cannot give costs three scans of all of memory with two zone collections between them (vm_page_find_contiguous), 0.24 s on
+ * the 16 GB tablet once its memory was fragmented. Asking for 2 MiB at every 2 MiB of a 54 MB render target took WindowServer
+ * 5.8 s per allocation (W-412: 27 misses, one frame in 12 s). An aligned 2 MiB block still forms where the runs adjoin. */
 IOReturn NativeAdrenoMemory::wireChunks(uint64_t limit,bool wc,const uint32_t *cancel)
 {
     IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone);
@@ -1135,34 +1137,23 @@ IOReturn NativeAdrenoMemory::wireChunks(uint64_t limit,bool wc,const uint32_t *c
         slot=d;
         return kIOReturnSuccess;
     };
-    /* Null slots denote one missed group (or the tail). Defer scattered backing so a
-     * fully fragmented allocation goes straight to the charged path without wiring twice. */
-    unsigned misses=0;
+    /* Null slots denote a group without a run (or the tail). Defer scattered backing so a BO that gets no run at all
+     * goes straight to the charged path without wiring twice. */
     for(size_t base=0;base<bytes_;) {
         if(wireCancelled(cancel))return kIOReturnAborted;
-        const size_t left=bytes_-base;
-        const bool boundary=!(base&(NativeAdrenoBlockBytes-1));
-        if(boundary)misses=0;
-        size_t size=NativeAdrenoBlockBytes;
+        const size_t left=bytes_-base,size=left<NativeAdrenoChunkBytes?left:NativeAdrenoChunkBytes;
         IOBufferMemoryDescriptor *d=nullptr;
-        if(boundary && left>=size) {
+        if(size==NativeAdrenoChunkBytes && !chunk_missed_) {
             if(!native_adreno_pressure.allowChunks())return kIOReturnNoResources;
             d=take(size,size);
-        }
-        if(!d) {
-            size=left<NativeAdrenoChunkBytes?left:NativeAdrenoChunkBytes;
-            if(size==NativeAdrenoChunkBytes && misses<2) {
-                if(!native_adreno_pressure.allowChunks())return kIOReturnNoResources;
-                d=take(size,size);
-            }
+            chunk_missed_=!d;
         }
         auto &slot=chunks_[chunk_count_++];
         slot=nullptr;
         if(d) {
             if(const IOReturn status=prepare(d,size,slot))return status;
             ++span_capacity_;
-            misses=0;
-        } else ++misses;
+        }
         base+=size;
     }
     if(!span_capacity_)return kIOReturnNoMemory;
@@ -1222,7 +1213,7 @@ IOReturn NativeAdrenoMemory::allocateChunks(size_t bytes,uint64_t limit,bool wc,
             const addr64_t physical=chunks_[i]->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
             if(!physical || (physical&4095) || length<4096 || physical>=limit || 4096>limit-physical)
                 return kIOReturnUnsupported;
-            if(!offset && (size==NativeAdrenoBlockBytes || size==NativeAdrenoChunkBytes) && (physical&(size-1)))
+            if(!offset && size==NativeAdrenoChunkBytes && (physical&(size-1)))
                 __atomic_fetch_add(&native_adreno_chunk_stats[2],1u,__ATOMIC_RELAXED);
             if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
                 spans_[span_count_-1].bytes+=4096;

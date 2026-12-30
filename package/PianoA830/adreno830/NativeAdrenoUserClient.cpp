@@ -571,7 +571,13 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
      * serves ordinary 4 KiB requests and GPU-private weights on the paged VM. */
     if(!contiguous && NativeAdrenoMemory::chunkedUser() && request->bytes>=NativeAdrenoChunkBytes) {
         p0b_path=NativeAdrenoPathUser;
-        status=entry->memory.allocateChunked(size_t(request->bytes),output_bits_,size_t(request->bytes),wc,allocation_cancel_);
+        /* A 64 KiB run the system could not give is the same failed search as below, so the same 5 s without asking follow it. */
+        status=kIOReturnNoMemory;
+        if(contiguousAllowed(NativeAdrenoChunkBytes,clock)) {
+            __atomic_fetch_add(&native_adreno_meter_contig[0],1u,__ATOMIC_RELAXED);
+            status=entry->memory.allocateChunked(size_t(request->bytes),output_bits_,size_t(request->bytes),wc,allocation_cancel_);
+            if(entry->memory.chunkMissed())contiguousFailed(NativeAdrenoChunkBytes,clock);
+        }
         /* A pressure stop must also avoid the legacy kernel-wired fallback. */
         if(status==kIOReturnNoResources)pageable=true;
         if(status)__atomic_fetch_add(&native_adreno_chunk_stats[3],1u,__ATOMIC_RELAXED);

@@ -888,12 +888,12 @@ struct Pipeline {
     }
 };
 
-/* W-356: use the real client and inspect both ends of every block and every
- * fallback leaf. No adjacent descriptors in this fixture happen to form a run. */
+/* W-356: use the real client and inspect both ends of every block and every fallback leaf. Only 64 KiB runs are asked for
+ * (W-412); the fixture puts them side by side (Adjacent), apart (Groups), refuses all (Pages) or the fourth (Miss). */
 static void largeClientBuffers()
 {
     constexpr size_t block=ArmSmmu4KBlockBytes,group=ArmSmmu4KHintBytes;
-    enum Mode {Blocks,Groups,Pages,Mixed};
+    enum Mode {Adjacent,Groups,Pages,Miss};
     const auto exercise=[](size_t bytes,Mode mode,size_t blocks,size_t hints) {
         fixture.mode=ScatterUnlessContiguous;
         fixture.next_physical=0x30001000;  // requests must supply the physical alignment
@@ -905,27 +905,30 @@ static void largeClientBuffers()
                        prepared=fixture.prepared,completed=fixture.completed;
         uint64_t address=0;
         CHECK(!vm.findAddress(0,bytes,4096,&address) && !(address&(block-1)));
-        static unsigned big,small;
-        static bool mixed;
-        big=small=0;mixed=mode==Mixed;
-        fixture.contiguous_limit=mode==Groups?group:mode==Pages?4096:0;
+        static unsigned asked;
+        static Mode now;
+        asked=0;now=mode;
+        native_adreno_contig_backoff[0]=0;
+        fixture.contiguous_limit=mode==Pages?4096:0;
         fixture.allocation_hook=[](unsigned options,size_t n) {
             if(!(options&kIOMemoryPhysicallyContiguous))return;
-            CHECK(n==block || n==group);
-            const unsigned attempt=n==block?++big:++small;
-            if(mixed && attempt==(n==block?2u:4u))fixture.allocation_fail_count=1;
+            CHECK(n==group);
+            if(now==Adjacent)fixture.next_physical=0x40000000+asked*group;
+            if(++asked==4 && now==Miss)fixture.allocation_fail_count=1;
         };
         NativeAdrenoAbiBoAlloc request{bytes,12,0};
         NativeAdrenoAbiBoAllocReply reply{};
         CHECK(!q.client.allocBo(&request,&reply,&q.clock) && reply.handle);
         fixture.allocation_hook=nullptr;fixture.contiguous_limit=0;
         const auto *bo=q.client.memoryOf(reply.handle);
-        OK(bo && bo->bytes()==bytes && bo->chunked()==(mode!=Pages) && big==bytes/block);
+        OK(bo && bo->bytes()==bytes && bo->chunked()==(mode!=Pages) &&
+           asked==(mode==Pages?1u:mode==Miss?4u:bytes/group) &&
+           bool(native_adreno_contig_backoff[0])==(mode==Pages || mode==Miss));
         if(mode==Pages) {
             OK(bo->spanCount()==bytes/4096 && bo->parkable() && native_adreno_chunk_live==live);
         } else {
             const auto *view=bo->partsView();
-            OK(view && view->getLength()==bytes && view->parts.size()==blocks+hints+(mode==Mixed) &&
+            OK(view && view->getLength()==bytes && view->parts.size()==bytes/group &&
                bo->chunkCount()==view->parts.size() && native_adreno_chunk_live==live+bytes);
             for(auto *part:view->parts) {
                 CHECK(part->references==2 && !static_cast<uint8_t *>(part->raw)[0] &&
@@ -943,24 +946,24 @@ static void largeClientBuffers()
            after.leaves-before.leaves==bytes/4096 && !vm.auditTables());
         for(size_t off=0;off<bytes;) {
             const auto entry=vm.pagedLeaf(address+off);
-            if(mode==Blocks || (mode==Mixed && off/block!=1)) {
+            if(mode==Adjacent) {
                 CHECK((entry&3)==1 && vm.pagedLeaf(address+off+block-4096)==entry);
                 off+=block;
             } else {
-                const bool hinted=mode==Groups || (mode==Mixed && (off%block)/group!=3);
+                const bool hinted=mode==Groups || (mode==Miss && off/group<3);
                 CHECK((entry&3)==3 && bool(entry&ArmSmmu4KContiguous)==hinted);
                 off+=4096;
             }
         }
-        if(mode==Mixed) {
+        if(mode==Miss) {
             NativeAdrenoAbiBoCpuMap cpu{reply.handle};
             NativeAdrenoAbiBoCpuMapReply lease{};
             CHECK(!q.client.cpuMap(&cpu,&lease) && lease.bytes==bytes);
             const auto *view=bo->partsView();
             auto *ptr=static_cast<uint8_t *>(view->mapWiredParts());
             CHECK(ptr && q.free(q.client,reply.handle)==kIOReturnBusy);
-            ptr[block-1]=42;ptr[block]=37;
-            OK(static_cast<uint8_t *>(view->parts[0]->raw)[block-1]==42 &&
+            ptr[group-1]=42;ptr[group]=37;
+            OK(static_cast<uint8_t *>(view->parts[0]->raw)[group-1]==42 &&
                static_cast<uint8_t *>(view->parts[1]->raw)[0]==37 && view->mapWiredParts()==ptr);
             NativeAdrenoAbiBoCpuUnmap unmap{reply.handle,lease.token,0};
             CHECK(!q.client.cpuUnmap(&unmap));
@@ -973,13 +976,45 @@ static void largeClientBuffers()
         down(q.p);
         std::printf("PASS: BoAlloc %zu MiB, %zu L2 blocks, %zu hinted groups, balanced BoFree\n",bytes>>20,blocks,hints);
     };
-    exercise(64u<<20,Blocks,32,0);
+    exercise(64u<<20,Adjacent,32,0);
 #ifdef ADRENO830_MACOS
-    exercise(1u<<30,Blocks,512,0);   /* the upstream ABI stops at 256 MiB */
+    exercise(1u<<30,Adjacent,512,0);   /* the upstream ABI stops at 256 MiB */
 #endif
     exercise(64u<<20,Groups,0,1024);
     exercise(64u<<20,Pages,0,0);
-    exercise(3*block,Mixed,2,31);
+    exercise(3*block,Miss,0,3);
+    native_adreno_contig_backoff[0]=0;
+}
+
+/* W-412: a failed search for a physical run scans all of memory three times (0.24 s on the tablet). WindowServer's 54 MB render
+ * targets asked for one at every 2 MiB: 27 misses, 5.8 s per allocation. On memory without a run any number of BOs may cost
+ * one search per backoff window, and 2 MiB is never asked for. */
+static void failedRunSearches()
+{
+    fixture.mode=ScatterUnlessContiguous;
+    Pipeline q(0x100000,UINT64_C(2)<<30);
+    native_adreno_contig_backoff[0]=0;
+    static unsigned searches;static size_t largest;
+    searches=0;largest=0;
+    fixture.contiguous_limit=4096;
+    fixture.allocation_hook=[](unsigned options,size_t n) {
+        if(!(options&kIOMemoryPhysicallyContiguous))return;
+        ++searches;largest=n>largest?n:largest;
+    };
+    uint64_t handles[4]={};
+    for(auto &handle:handles) {
+        NativeAdrenoAbiBoAlloc request{54u<<20,12,0};
+        NativeAdrenoAbiBoAllocReply reply{};
+        CHECK(!q.client.allocBo(&request,&reply,&q.clock) && reply.handle);
+        handle=reply.handle;
+    }
+    fixture.allocation_hook=nullptr;fixture.contiguous_limit=0;
+    OK(searches==1 && largest==NativeAdrenoChunkBytes);
+    for(const auto handle:handles)CHECK(!q.free(q.client,handle));
+    native_adreno_contig_backoff[0]=0;
+    CHECK(!q.client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
+    down(q.p);
+    std::puts("PASS: four 54 MiB BOs on memory without a run cost one 64 KiB search");
 }
 
 /* Exercise the same level and pending-shortage state as the publish callback.
@@ -999,7 +1034,7 @@ static void pressureFallback()
     static Mode mode;
     static unsigned attempts;
     for(Mode test:{Warning,Urgent,Critical,Shortage,DuringBlocks,BeforeScatter}) {
-        mode=test;attempts=0;
+        mode=test;attempts=0;native_adreno_contig_backoff[0]=0;
         const size_t bytes=test==Warning?64u<<20:2*block;
         const unsigned created=fixture.created,released=fixture.released,prepared=fixture.prepared,completed=fixture.completed;
         native_adreno_pressure.note(test==Warning?NativeAdrenoPressureWarning:test==Urgent?NativeAdrenoPressureUrgent:
@@ -1009,15 +1044,15 @@ static void pressureFallback()
             ++attempts;
             if(mode==DuringBlocks)native_adreno_pressure.note(NativeAdrenoPressureWarning,false);
             if(mode==BeforeScatter && attempts>1) {
-                fixture.allocation_fail_count=1;   /* second block and two 64 KiB retries */
-                if(attempts==4)native_adreno_pressure.note(NativeAdrenoPressureNormal,true);
+                fixture.allocation_fail_count=1;   /* the second run is the miss that ends the asking */
+                if(attempts==2)native_adreno_pressure.note(NativeAdrenoPressureNormal,true);
             }
         };
         NativeAdrenoAbiBoAlloc request{bytes,12,test==Critical?uint32_t(NativeAdrenoBoAllocGpuPrivate):0u};
         NativeAdrenoAbiBoAllocReply reply{};
         CHECK(!q.client.allocBo(&request,&reply,&q.clock) && reply.handle);
         fixture.allocation_hook=nullptr;
-        CHECK(attempts==(test==DuringBlocks?1u:test==BeforeScatter?4u:0u));
+        CHECK(attempts==(test==DuringBlocks?1u:test==BeforeScatter?2u:0u));
         auto *bo=q.client.memoryOf(reply.handle);
         CHECK(bo && !bo->chunked() && bo->parkable() && bo->purgeable() && bo->spanCount()==bytes/4096 &&
               native_adreno_chunk_live==live && native_adreno_ownership[0]==owned+bytes && budget.inUse()==bytes);
@@ -1876,7 +1911,7 @@ int main(int argc,char **argv)
     chunkedHintRuns();
     blockMapping();
     pressureFallback();
-    largeClientBuffers();
+    failedRunSearches();largeClientBuffers();
     trimBudget();
     trimOrder();
     publishFailure();

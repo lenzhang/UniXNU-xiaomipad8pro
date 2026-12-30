@@ -197,6 +197,7 @@ class NativeAdrenoMemory final {
     IOBufferMemoryDescriptor **chunks_=nullptr;
     uint32_t chunk_count_=0;
     bool chunked_=false;
+    bool chunk_missed_=false;   /* the last allocateChunked asked for a 64 KiB run the system could not give */
     /* The bytes this BO reserved against native_adreno_chunk_live at admission (a compare/exchange before the first chunk is
      * taken), 0 when nothing is held; releaseChunks() takes them back exactly once on a failure that returns the backing or on
      * the final release, and a quarantined BO keeps them (its chunks stay wired). The reservation is what a successful BO keeps
@@ -238,6 +239,8 @@ public:
     /* What a sparse object takes of the budget: its span, source and table entry of every page. */
     static uint64_t sparseBytes(uint64_t bytes) {return ((bytes>>12)*(sizeof(NativeAdrenoPhysicalSpan)+2*sizeof(void *))+4095)&~UINT64_C(4095);}
     bool chunked() const {return chunked_;}
+    /* Stays set after the call, whether it failed or finished on scattered pages: the client backs off (contiguousFailed). */
+    bool chunkMissed() const {return chunk_missed_;}
     uint32_t chunkCount() const {return chunk_count_;}
     static void setChunkedUser(bool enabled);
     static bool chunkedUser();

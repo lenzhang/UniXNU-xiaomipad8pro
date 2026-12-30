@@ -447,9 +447,10 @@ static unsigned chunkedBacking()
     constexpr size_t largeBytes=17*NativeAdrenoBlockBytes+chunk+4096;
     NativeAdrenoMemory large;
     CHECK(!large.allocateChunked(largeBytes,36,largeBytes,false));
-    CHECK(large.chunkCount()==19 && large.partsView()->getLength()==largeBytes &&
+    CHECK(large.chunkCount()==17*NativeAdrenoBlockBytes/chunk+2 && large.partsView()->getLength()==largeBytes &&
           large.partsView()->parts.back()->getLength()==4096 && native_adreno_chunk_live==live+largeBytes);
-    CHECK(!large.release() && native_adreno_chunk_live==live && fixture.completed==19 && fixture.released==19);
+    CHECK(!large.release() && native_adreno_chunk_live==live && fixture.completed==17*NativeAdrenoBlockBytes/chunk+2 &&
+          fixture.released==fixture.completed);
     ++controls;
     /* The system-wide budget: once the live total reaches it the next BO goes to the page list, counted as the bound turning it
      * away; the counter itself is untouched by the page list. */
@@ -525,9 +526,8 @@ static void partialChunks()
             return kIOReturnSuccess;
         };
         if(fault==1)fixture.prepare_fail_at=2;
-        if(fault==2)fixture.allocation_hook=[](unsigned options,size_t size) {
-            if(!(options&kIOMemoryPhysicallyContiguous) || (fixture.created==1 && size==block) ||
-               (fixture.created==2 && size==NativeAdrenoChunkBytes))fixture.allocation_fail_count=1;
+        if(fault==2)fixture.allocation_hook=[](unsigned options,size_t) {
+            if(!(options&kIOMemoryPhysicallyContiguous) || fixture.created==2)fixture.allocation_fail_count=1;
         };
         if(fault==3)fixture.null_mapping=true;
         if(fault==4)fixture.prepare_hook=[](size_t) {
@@ -654,7 +654,7 @@ static unsigned chunkedBudgetReservation()
 static void pressureDuringPrepare()
 {
     reset();
-    constexpr size_t group=NativeAdrenoChunkBytes,block=NativeAdrenoBlockBytes;
+    static constexpr size_t group=NativeAdrenoChunkBytes,block=NativeAdrenoBlockBytes;
     const uint64_t live=native_adreno_chunk_live;
     NativeAdrenoMemory held,parked,pending;
     CHECK(!held.allocateChunked(group,36,group,true));
@@ -662,10 +662,8 @@ static void pressureDuringPrepare()
     static std::atomic<bool> entered,proceed;
     entered=false;proceed=false;
     fixture.prepare_hook=[](size_t bytes) {
-        if(bytes==block) {
-            CHECK(!entered.exchange(true));
-            while(!proceed.load())std::this_thread::yield();
-        }
+        CHECK(bytes==group);
+        if(!entered.exchange(true))while(!proceed.load())std::this_thread::yield();   /* the pending BO's first run */
         return kIOReturnSuccess;
     };
     std::thread alloc([&] {
