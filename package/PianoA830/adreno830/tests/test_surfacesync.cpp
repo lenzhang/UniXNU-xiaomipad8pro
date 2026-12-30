@@ -39,8 +39,9 @@ static void IOLog(const char *,...) {}
 #include "HostIOSurface.h"
 
 namespace {
-unsigned checks;
-#define EXPECT(x) do {if(!(x)) {std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}++checks;} while(0)
+/* The GPU thread checks retirement while the producer submits. Counting must not synchronize them. */
+std::atomic<unsigned> checks{0};
+#define EXPECT(x) do {if(!(x)) {std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}checks.fetch_add(1,std::memory_order_relaxed);} while(0)
 constexpr uint64_t page=4096,Aperture=UINT64_C(64)<<30,Window=0x100000000;
 const void *const TaskA=reinterpret_cast<void *>(0x7a),*const TaskB=reinterpret_cast<void *>(0x7b);
 
@@ -1168,7 +1169,8 @@ int main()
     EXPECT(s.attached==s.detached && s.waits && s.locks>=s.waits);
     gpu->fence.stopWatchdog();
     a830HostShutdown();
+    const auto total=checks.load(std::memory_order_relaxed);
     std::printf("PASS: CPU locks of imported IOSurfaces: %u checks: held until the last writer retired, by signal neither, a seed for every write, several "
         "surfaces per job, undeclared jobs, consecutive writers of two processes, replay, discard and loss, a dead writer, the last import freed under lockers, refused "
-        "imports, a stall reported and released, slow work never, events signalled on finish, reference balance, the frame ledger, and %u jobs against three readers with resets\n",checks>4000?4000:checks,1500u);
+        "imports, a stall reported and released, slow work never, events signalled on finish, reference balance, the frame ledger, and %u jobs against three readers with resets\n",total>4000?4000:total,1500u);
 }
