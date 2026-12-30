@@ -1376,3 +1376,64 @@ cflags = ["-fobjc-arc"]
 frameworks = ["Cocoa", "Carbon", "CoreGraphics", "CoreVideo", "QuartzCore"]
 dest = "/usr/local/bin/piano-safari-drag"
 mode = "0755"
+
+[[unit]]
+name = "piano-unlock"
+about = "opt-in Liquid Glass large-button 4/6-digit PIN and 3x3 pattern gesture lock screen for Xiaomi Pad 8 Pro (W-403): arm64e AuthorizationPlugin (PianoUnlock.bundle), root vault & piano-osk coordination service (piano-unlockd), management CLI and Aqua Lock Screen password grace-period watcher (piano-unlock-ctl), and 1-second emergency AuthorizationDB recovery script (piano-unlock-restore-authdb); zero disruption until enrolled"
+default_on = true
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-unlock/build.sh", "out/piano-unlock"]
+output = "out/piano-unlock/piano-unlock-ctl"
+inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*.h", "tooling/native/piano-unlock/*.mm",
+          "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
+          "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist"]
+dest = "/usr/local/bin/piano-unlock-ctl"
+mode = "0755"
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-unlock/build.sh", "out/piano-unlock"]
+output = "out/piano-unlock/piano-unlockd"
+inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*.h", "tooling/native/piano-unlock/*.mm",
+          "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
+          "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist"]
+dest = "/usr/local/libexec/piano-unlockd"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-unlock/restore_authdb.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-unlock/restore_authdb.sh"
+mode = "0755"
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-unlock/build.sh", "out/piano-unlock"]
+output = "out/piano-unlock/PianoUnlock.bundle/Contents/MacOS/PianoUnlock"
+inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*.h", "tooling/native/piano-unlock/*.mm",
+          "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
+          "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist"]
+dest = "/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/MacOS/PianoUnlock"
+staged = "files/piano-unlock/PianoUnlock.bundle/Contents/MacOS/PianoUnlock"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-unlock/Plugin/Info.plist"
+build = "copy"
+dest = "/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/Info.plist"
+staged = "files/piano-unlock/PianoUnlock.bundle/Contents/Info.plist"
+mode = "0644"
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-unlock/build.sh", "out/piano-unlock"]
+output = "out/piano-unlock/PianoUnlock.bundle/Contents/_CodeSignature/CodeResources"
+inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*.h", "tooling/native/piano-unlock/*.mm",
+          "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
+          "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist"]
+dest = "/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/_CodeSignature/CodeResources"
+staged = "files/piano-unlock/PianoUnlock.bundle/Contents/_CodeSignature/CodeResources"
+mode = "0644"
+trust = false

@@ -136,6 +136,7 @@ DIRS = {'/Library/LaunchDaemons': 'daemon', '/Library/LaunchAgents': 'agent', '/
         '/usr/local/lib': 'file',
         '/usr/local/include/piano-fastrpc': 'file',
         '/usr/local/libexec/piano-fastrpc': 'file',
+        '/usr/local/libexec/piano-unlock': 'file',
         '/usr/local/libexec/piano-update': 'file',   # standalone pack installer and manifest reader
         '/private/etc/bluetool': 'file',   # what BlueTool looks for before it updates a controller's serial flash
         '/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-61a9': 'file',   # XMI display overrides
@@ -152,6 +153,8 @@ GPU_BUNDLE_FILE = re.compile(r'/Library/GPUBundles/[A-Za-z0-9_-]+\.bundle/Conten
 # the ad hoc signature's Contents/_CodeSignature/<file> (the driver service refuses a bundle whose seal is missing).
 HAL_PLUGINS = '/Library/Audio/Plug-Ins/HAL'
 HAL_BUNDLE_FILE = re.compile(r'/Library/Audio/Plug-Ins/HAL/[A-Za-z0-9_-]+\.driver/Contents/(?:Info\.plist|(?:MacOS|Resources|_CodeSignature)/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)')
+AUTH_PLUGINS = '/Library/Security/SecurityAgentPlugins'
+AUTH_PLUGIN_FILE = re.compile(r'/Library/Security/SecurityAgentPlugins/[A-Za-z0-9_-]+\.bundle/Contents/(?:Info\.plist|(?:MacOS|Resources|_CodeSignature)/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)')
 # The device's own CDSP files PianoFastrpc opens (package/PianoFastrpc/PianoFastrpcPlan.h, PF_LIBDIR_STAGED: the unsigned PD's
 # shell and the libc++ pair, the driver's second library directory when piano-fastrpc-libdir's has none). Only the owner's
 # local copy of the stock dsp_a set may use these Data destinations (add_npu_runtime): the bytes are never in this checkout,
@@ -411,7 +414,8 @@ def load_manifest(path, on=(), off=()):
     # their seal even when Contents/Resources is empty or absent.
     ready_files = {f['dest']: f for unit in units if not unit['planned'] for f in unit['files']}
     bundles = {dest.split('/Contents/', 1)[0] for dest in ready_files
-               if dest.startswith(('/Applications/', '/Library/PreferencePanes/', '/Library/Input Methods/')) and '/Contents/' in dest}
+               if dest.startswith(('/Applications/', '/Library/PreferencePanes/', '/Library/Input Methods/',
+                                   f'{AUTH_PLUGINS}/')) and '/Contents/' in dest}
     for bundle in sorted(bundles):
         seal = f'{bundle}/Contents/{CODE_RESOURCES}'
         if seal not in ready_files:
@@ -476,6 +480,7 @@ def dest_kind(dest):
     if not WORD.fullmatch(dest) or not base or base.startswith('.') or '..' in dest.split('/'):
         return None
     return DIRS.get(parent) or ('file' if GPU_BUNDLE_FILE.fullmatch(dest) or HAL_BUNDLE_FILE.fullmatch(dest) or
+                                AUTH_PLUGIN_FILE.fullmatch(dest) or
                                 CAMERA_BUNDLE_FILE.fullmatch(dest) or PREFPANE_FILE.fullmatch(dest) or SETTINGS_APP_FILE.fullmatch(dest) or
                                 REMOTE_APP_FILE.fullmatch(dest) or RECOGNIZEME_FILE.fullmatch(dest) or BUNDLED_AGENT.fullmatch(dest) or
                                 dest in NPU_DATA or dest == NPU_SKEL else None)
@@ -499,7 +504,8 @@ def check_file(f, unit, problems):
     if not kind:
         problems.append(f'{where}: dest must be a file directly in {", ".join(DIRS)}, or a Metal plugin bundle\'s '
                         f'({GPU_BUNDLES}/<name>.bundle/Contents/Info.plist, MacOS/<file>, Resources/<file>), or a HAL plug-in\'s '
-                        f'({HAL_PLUGINS}/<name>.driver/Contents/Info.plist, MacOS/<file>, Resources/<file>, _CodeSignature/<file>), or a '
+                        f'({HAL_PLUGINS}/<name>.driver/Contents/Info.plist, MacOS/<file>, Resources/<file>, _CodeSignature/<file>), or an '
+                        f'authorization plugin\'s ({AUTH_PLUGINS}/<name>.bundle/Contents/...), or a '
                         f'preference pane\'s (/Library/PreferencePanes/<name>.prefPane/Contents/...) or the settings app\'s or the '
                         f'remote app\'s (/Applications/PianoRemote.app/Contents/...), or the touch keyboard\'s ({INPUT_METHOD}/Contents/...)')
         kind = 'file'

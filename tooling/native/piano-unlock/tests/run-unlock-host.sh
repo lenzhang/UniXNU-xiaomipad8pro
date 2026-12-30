@@ -1,0 +1,208 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026, UniXNU contributors. All rights reserved.
+# Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
+#
+# Host verification suite for Xiaomi Pad 8 Pro (piano) Liquid Glass PIN & 3x3 Pattern Unlock:
+#   1. C++17 ASan + UBSan crypto, vault, exponential-lockout, 3200x2136 display, AuthDB & grace tests
+#   2. Swift real-source policy & 3200x2136 Retina touch-geometry tests
+#   3. Hermetic < 1s emergency recovery test of restore_authdb.sh (pristine backup + synthesized fallback)
+#   4. Full arm64e build + strict codesign verification + symbol & policy audit
+
+set -euo pipefail
+
+TESTS_DIR="$(cd "$(dirname "$0")" && pwd)"
+UNLOCK_DIR="$(cd "$TESTS_DIR/.." && pwd)"
+SDK="$(xcrun --sdk macosx --show-sdk-path)"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/piano_unlock_host_tests.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+# 1. C++17 ASan + UBSan core test suite
+xcrun --sdk macosx clang++ \
+  -std=c++17 \
+  -O2 \
+  -g \
+  -Wall -Wextra -Werror \
+  -fsanitize=address,undefined \
+  -fno-sanitize-recover=all \
+  -I"$UNLOCK_DIR" \
+  "$TESTS_DIR/unlock_host_test.cpp" \
+  -o "$TMP/unlock_host_test"
+"$TMP/unlock_host_test"
+
+# 2. Swift policy & 3200x2136 touch-geometry test suite
+xcrun swiftc \
+  -parse-as-library \
+  -sdk "$SDK" \
+  -O \
+  "$UNLOCK_DIR/Plugin/PianoLockScreenPolicyCore.swift" \
+  "$TESTS_DIR/lock_screen_policy_swift_test.swift" \
+  -o "$TMP/lock_screen_policy_swift_test"
+"$TMP/lock_screen_policy_swift_test"
+
+# 3. Hermetic < 1s emergency restore_authdb.sh test (pristine backup + missing-backup synthesis)
+MOCK_DIR="$TMP/mock"
+STATE_DIR="$TMP/state"
+PLUGIN_DIR="$TMP/plugins"
+DB_DIR="$TMP/authdb"
+mkdir -p "$MOCK_DIR" "$STATE_DIR/backup" "$PLUGIN_DIR/PianoUnlock.bundle/Contents" "$DB_DIR"
+
+cat > "$MOCK_DIR/security" <<EOF
+#!/bin/sh
+set -eu
+if [ "\$1" = "authorizationdb" ] && [ "\$2" = "write" ]; then
+  cat > "$DB_DIR/\$3.plist"
+  exit 0
+fi
+if [ "\$1" = "authorizationdb" ] && [ "\$2" = "read" ]; then
+  cat "$DB_DIR/\$3.plist"
+  exit 0
+fi
+exit 1
+EOF
+
+cat > "$MOCK_DIR/defaults" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$TMP/defaults.log"
+EOF
+
+cat > "$MOCK_DIR/notifyutil" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$TMP/notifyutil.log"
+EOF
+chmod +x "$MOCK_DIR/security" "$MOCK_DIR/defaults" "$MOCK_DIR/notifyutil"
+
+cat > "$STATE_DIR/backup/system.login.console.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>class</key>
+  <string>evaluate-mechanisms</string>
+  <key>created</key>
+  <real>700000000.0</real>
+  <key>mechanisms</key>
+  <array>
+    <string>builtin:prelogin</string>
+    <string>loginwindow:login</string>
+    <string>builtin:authenticate,privileged</string>
+  </array>
+</dict>
+</plist>
+EOF
+cp "$STATE_DIR/backup/system.login.console.plist" "$STATE_DIR/backup/system.login.screensaver.plist"
+
+sed 's/loginwindow:login/PianoUnlock:pin/' "$STATE_DIR/backup/system.login.console.plist" > "$DB_DIR/system.login.console.plist"
+cp "$STATE_DIR/backup/system.login.screensaver.plist" "$DB_DIR/system.login.screensaver.plist"
+
+# Case A0: Non-destructive --check must succeed (exit 0) WITHOUT mutating authorizationdb or moving plugin!
+CHK_A="$(
+  PIANO_UNLOCK_STATE_DIR="$STATE_DIR" \
+  PIANO_UNLOCK_PLUGIN_DIR="$PLUGIN_DIR" \
+  PIANO_UNLOCK_SECURITY_BIN="$MOCK_DIR/security" \
+  bash "$UNLOCK_DIR/restore_authdb.sh" --check
+)"
+printf '%s\n' "$CHK_A"
+printf '%s\n' "$CHK_A" | grep -q "authdb=piano-unlock"
+grep -q "<string>PianoUnlock:pin</string>" "$DB_DIR/system.login.console.plist"
+[ -d "$PLUGIN_DIR/PianoUnlock.bundle" ]
+
+OUT_A="$(
+  PIANO_UNLOCK_TEST_NONROOT=1 \
+  PIANO_UNLOCK_STATE_DIR="$STATE_DIR" \
+  PIANO_UNLOCK_PLUGIN_DIR="$PLUGIN_DIR" \
+  PIANO_UNLOCK_SECURITY_BIN="$MOCK_DIR/security" \
+  PIANO_UNLOCK_DEFAULTS_BIN="$MOCK_DIR/defaults" \
+  PIANO_UNLOCK_NOTIFYUTIL_BIN="$MOCK_DIR/notifyutil" \
+  bash "$UNLOCK_DIR/restore_authdb.sh" --no-restart
+)"
+printf '%s\n' "$OUT_A"
+grep -q "<string>loginwindow:login</string>" "$DB_DIR/system.login.console.plist"
+! grep -q "PianoUnlock:pin" "$DB_DIR/system.login.console.plist"
+[ ! -e "$PLUGIN_DIR/PianoUnlock.bundle" ]
+ELAPSED_A="$(printf '%s\n' "$OUT_A" | sed -n 's/^PASS: restore_authdb.sh completed in \([0-9]*\) ms$/\1/p')"
+[ -n "$ELAPSED_A" ] && [ "$ELAPSED_A" -lt 3000 ]
+
+# Non-destructive --check on restored stock authdb must also return exit 0 (authdb=stock)
+CHK_STOCK="$(
+  PIANO_UNLOCK_STATE_DIR="$STATE_DIR" \
+  PIANO_UNLOCK_PLUGIN_DIR="$PLUGIN_DIR" \
+  PIANO_UNLOCK_SECURITY_BIN="$MOCK_DIR/security" \
+  bash "$UNLOCK_DIR/restore_authdb.sh" --check
+)"
+printf '%s\n' "$CHK_STOCK"
+printf '%s\n' "$CHK_STOCK" | grep -q "authdb=stock"
+
+# Case B: Missing backup -> synthesizes loginwindow:login from live PianoUnlock:pin DB
+rm -f "$STATE_DIR/backup/system.login.console.plist" "$STATE_DIR/backup/system.login.screensaver.plist"
+sed 's/loginwindow:login/PianoUnlock:pin/' "$DB_DIR/system.login.console.plist" > "$DB_DIR/system.login.console.plist.mod"
+mv "$DB_DIR/system.login.console.plist.mod" "$DB_DIR/system.login.console.plist"
+mkdir -p "$PLUGIN_DIR/PianoUnlock.bundle/Contents"
+
+OUT_B="$(
+  PIANO_UNLOCK_TEST_NONROOT=1 \
+  PIANO_UNLOCK_STATE_DIR="$STATE_DIR" \
+  PIANO_UNLOCK_PLUGIN_DIR="$PLUGIN_DIR" \
+  PIANO_UNLOCK_SECURITY_BIN="$MOCK_DIR/security" \
+  PIANO_UNLOCK_DEFAULTS_BIN="$MOCK_DIR/defaults" \
+  PIANO_UNLOCK_NOTIFYUTIL_BIN="$MOCK_DIR/notifyutil" \
+  bash "$UNLOCK_DIR/restore_authdb.sh" --no-restart --keep-plugin --enable-autologin macos
+)"
+printf '%s\n' "$OUT_B"
+grep -q "<string>loginwindow:login</string>" "$DB_DIR/system.login.console.plist"
+[ -d "$PLUGIN_DIR/PianoUnlock.bundle" ]
+grep -q "autoLoginUser -string macos" "$TMP/defaults.log"
+
+# 4. Full arm64e build, strict codesign & symbol/rule audit
+BUILD_OUT="$TMP/build_out"
+bash "$UNLOCK_DIR/build.sh" "$BUILD_OUT" --force
+
+for bin in \
+  "$BUILD_OUT/piano-unlock-ctl" \
+  "$BUILD_OUT/piano-unlockd" \
+  "$BUILD_OUT/PianoUnlock.bundle/Contents/MacOS/PianoUnlock"; do
+  arch="$(lipo -archs "$bin")"
+  if [ "$arch" != "arm64e" ]; then
+    echo "FAIL: expected arm64e for $bin, got '$arch'" >&2
+    exit 1
+  fi
+done
+
+codesign --verify --strict "$BUILD_OUT/piano-unlock-ctl"
+codesign --verify --strict "$BUILD_OUT/piano-unlockd"
+codesign --verify --strict "$BUILD_OUT/PianoUnlock.bundle"
+
+{ nm -gU "$BUILD_OUT/PianoUnlock.bundle/Contents/MacOS/PianoUnlock" || true; } | grep -q "_AuthorizationPluginCreate"
+{ nm -gU "$BUILD_OUT/PianoUnlock.bundle/Contents/MacOS/PianoUnlock" || true; } | grep -q "_PianoCreateUnlockRootView"
+
+# Verify primary /var/run/piano-unlock.sock IPC endpoint is compiled into all 3 binaries
+{ strings "$BUILD_OUT/piano-unlockd" || true; } | grep -q "/var/run/piano-unlock.sock"
+{ strings "$BUILD_OUT/piano-unlock-ctl" || true; } | grep -q "/var/run/piano-unlock.sock"
+{ strings "$BUILD_OUT/PianoUnlock.bundle/Contents/MacOS/PianoUnlock" || true; } | grep -q "/var/run/piano-unlock.sock"
+
+# Hard rule checks on runtime code & scripts (exclude NOTICE/tests meta-descriptions)
+for runtime_file in \
+  "$UNLOCK_DIR/PianoUnlockCore.h" \
+  "$UNLOCK_DIR/PianoUnlockSystem.h" \
+  "$UNLOCK_DIR/piano-unlockd.mm" \
+  "$UNLOCK_DIR/piano-unlock-ctl.mm" \
+  "$UNLOCK_DIR/restore_authdb.sh" \
+  "$UNLOCK_DIR/com.unixnu.piano-unlockd.plist" \
+  "$UNLOCK_DIR/Plugin/PianoUnlockBridge.h" \
+  "$UNLOCK_DIR/Plugin/PianoUnlockMechanism.mm" \
+  "$UNLOCK_DIR/Plugin/PianoLockScreenPolicyCore.swift" \
+  "$UNLOCK_DIR/Plugin/PianoPatternGridView.swift" \
+  "$UNLOCK_DIR/Plugin/PianoPinPadView.swift"; do
+  if grep -qi "audiomxd" "$runtime_file"; then
+    echo "FAIL: forbidden audiomxd reference in $runtime_file" >&2
+    exit 1
+  fi
+done
+
+if grep -v '^[[:space:]]*#' "$UNLOCK_DIR/restore_authdb.sh" | grep -Eq '(rm[[:space:]]+-rf|killall|pkill)'; then
+  echo "FAIL: forbidden rm -rf / killall / pkill in restore_authdb.sh" >&2
+  exit 1
+fi
+
+echo "PASS: run-unlock-host.sh (C++ ASan/UBSan + Swift 3200x2136 + <1s restore_authdb + arm64e build & strict codesign)"

@@ -208,6 +208,27 @@ def manifest_tests(tmp):
     check(done.returncode == 0 and sh(['codesign', '--verify', '--strict', str(placed)], timeout=30).returncode == 0 and
           all((root / d[1:]).is_file() for d in inside), 'install.sh puts the input method in place and its seal holds: ' + done.stdout[-300:])
     check({p.stat().st_mode & 0o777 for p in [placed, *placed.rglob('*')] if p.is_dir()} == {0o755}, 'its directories are 0755')
+    unlock = names['piano-unlock']
+    unlock_bundle = '/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle'
+    unlock_inside = [f'{unlock_bundle}/Contents/{name}' for name in ('Info.plist', 'MacOS/PianoUnlock', '_CodeSignature/CodeResources')]
+    check(unlock['on'] and sorted(f['dest'] for f in unlock['files']) == sorted([
+        *unlock_inside, '/usr/local/bin/piano-unlock-ctl', '/usr/local/libexec/piano-unlock/restore_authdb.sh',
+        '/usr/local/libexec/piano-unlockd']) and all(stage.dest_kind(d) == 'file' for d in unlock_inside) and
+        not any(map(stage.dest_kind, ('/Library/Security/SecurityAgentPlugins/x', f'{unlock_bundle}/x',
+                                      f'{unlock_bundle}/Contents/../Info.plist'))),
+        'piano-unlock: AuthorizationPlugin bundle, daemon, CLI and emergency recovery script staged')
+    scoped = dict(plan, units=[unlock])
+    tree = stage.staging_tree(scoped, stage.build_all(scoped, tmp))
+    unlock_root = tmp / 'unlock-root'
+    done = sh(['sh', '-c', 'umask 077 && cp -R "$1/." "$2" && sh "$2/install.sh" --live && sh "$2/install.sh" --check', 'sh',
+               str(write_tree(tmp / 'unlock-tree', tree)), str(tmp / 'unlock-stage')], timeout=180, capture_output=True, text=True,
+              env={**os.environ, 'PIANO_USERLAND_ROOT': str(unlock_root), 'PIANO_USERLAND_NOCHOWN': '1'})
+    placed_unlock = unlock_root / unlock_bundle[1:]
+    check(done.returncode == 0 and sh(['codesign', '--verify', '--strict', str(placed_unlock)], timeout=30).returncode == 0 and
+          all((unlock_root / d[1:]).is_file() for d in unlock_inside),
+          'install.sh puts PianoUnlock.bundle in place under umask 077 and its seal holds: ' + done.stdout[-300:])
+    check({p.stat().st_mode & 0o777 for p in [placed_unlock, *placed_unlock.rglob('*')] if p.is_dir()} == {0o755},
+          'PianoUnlock.bundle directories are 0755')
     loose = {f['dest'] for u in plan['units'] for f in u['files'] if f['kind'] == 'agent'}
     check(loose == set(), 'no loose /Library agent (docs/startup-jobs.md)')
     wall = {f['dest']: f for f in names['piano-still-wallpaper']['files']}
@@ -1946,7 +1967,8 @@ def live_tests(tmp):
     check(sh(['shasum', '-a', '256', '-c', '-s', 'SHA256SUMS'], timeout=60, cwd=tmp / 'l/x/userland').returncode == 0,
           'the extracted archive verifies against its SHA256SUMS')
     apply = (tmp / 'l/live/apply-update.sh').read_text()
-    check(sha(first) in apply and 'install.sh --live' in apply and "trap '' HUP" in apply and 'nohup' not in apply,
+    apply_code = '\n'.join(line for line in apply.splitlines() if not line.lstrip().startswith('#'))
+    check(sha(first) in apply and 'install.sh --live' in apply_code and "trap '' HUP" in apply_code and 'nohup' not in apply_code,
           'apply-update.sh names the archive and runs install.sh --live detached without /usr/bin/nohup')
     check(all(sh([s, '-n', str(tmp / 'l/live/apply-update.sh')], timeout=30).returncode == 0 for s in SHELLS), 'apply-update.sh parses (sh -n)')
     trusted = write(tmp / 'l/all.trustcache', tc)
@@ -1984,6 +2006,8 @@ def live_tests(tmp):
                               '/usr/local/libexec/piano-pen-agent', '/usr/local/bin/piano-pen',
                               '/usr/local/libexec/piano-thermald', '/usr/local/libexec/piano-panel-rate', '/usr/local/bin/boot-switch',
                               '/usr/local/libexec/piano-update/piano-esp-fat',
+                              '/usr/local/bin/piano-unlock-ctl', '/usr/local/libexec/piano-unlockd',
+                              '/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/MacOS/PianoUnlock',
                               '/usr/local/libexec/piano-wallpaper-sync',
                               '/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard',
                               '/usr/local/bin/piano-bench', '/usr/local/bin/piano-metal-bench', '/usr/local/bin/piano-mem-bw',
@@ -2019,9 +2043,13 @@ def live_tests(tmp):
                                                 (tmp / 'real/live/staging/manifest.tsv').read_text().splitlines()[1:])}
         archs = {d: sh(['lipo', '-archs', str(tmp / 'real/live/staging' / staged_at[d])], timeout=60,
                        capture_output=True, text=True).stdout.strip() for d in machos}
-        arm64e = {'/usr/local/libexec/piano-thermald'}   # configs/userland.toml builds this one, and only this one, as arm64e
+        arm64e = {'/usr/local/libexec/piano-thermald',
+                  '/usr/local/libexec/piano-update/piano-esp-fat',
+                  '/usr/local/bin/piano-unlock-ctl',
+                  '/usr/local/libexec/piano-unlockd',
+                  '/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/MacOS/PianoUnlock'}
         wrong = {d: a for d, a in archs.items() if a != ('arm64e' if d in arm64e else 'arm64')}
-        check(archs and not wrong, f'each one thin arm64 (piano-thermald: arm64e): {wrong}')
+        check(archs and not wrong, f'each staged Mach-O matches its declared arm64/arm64e slice: {wrong}')
         code, text = stage_run('--live', tmp / 'real/live', '--installed-trust', installed, '--no-carry')
         again = json.loads((tmp / 'real/live/live.json').read_text())
         check(code == 0 and again['archive_sha256'] == real['archive_sha256'], 'the real bundle is reproducible (the build stamps hold)')

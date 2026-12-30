@@ -1,0 +1,677 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, UniXNU contributors. All rights reserved.
+// Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
+//
+// piano-unlockd — Privileged Root LaunchDaemon for Xiaomi Pad 8 Pro (piano)
+// Liquid Glass Large-Button PIN & 3x3 Pattern Gesture Lock Screen.
+// Owns 0600 root:wheel vault.json + lockout.json under /private/var/db/piano-unlock,
+// coordinates login-window piano-osk visibility, and serves Unix domain socket IPC
+// (/var/run/piano-unlock.sock + /var/run/com.unixnu.piano-unlock.sock) gated by LOCAL_PEERCRED + LOCAL_PEERTOKEN.
+// Adapted from GuangYiDing/OPPO-Pad-Mini-macOS-Release opd-unlockd.mm (see NOTICE).
+
+#import <Foundation/Foundation.h>
+#import <os/log.h>
+
+#include <bsm/libbsm.h>
+#include <libproc.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/ucred.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "PianoUnlockCore.h"
+#include "PianoUnlockSystem.h"
+
+using namespace piano_unlock;
+using namespace piano_unlock_sys;
+
+namespace {
+
+std::mutex gStateMutex;
+volatile sig_atomic_t gRunning = 1;
+
+void onSignal(int) {
+    gRunning = 0;
+}
+
+struct PeerInfo {
+    pid_t pid = -1;
+    uid_t uid = 65534;
+    uint32_t audit = 0;
+    bool isConsoleUser = false;
+    std::string program; // Verified via kernel audit token (proc_pidpath_audittoken)
+    PeerRights may;
+};
+
+bool isActiveConsoleUid(uid_t uid) {
+    if (uid < kFirstPersonUid) return false;
+    struct stat st = {};
+    return (stat("/dev/console", &st) == 0 && st.st_uid == uid);
+}
+
+PeerInfo inspectPeer(int fd) {
+    PeerInfo p;
+    pid_t pid = -1;
+    socklen_t plen = sizeof(pid);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &plen) == 0) {
+        p.pid = pid;
+    }
+    struct xucred cred = {};
+    socklen_t clen = sizeof(cred);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &cred, &clen) == 0 &&
+        cred.cr_version == XUCRED_VERSION) {
+        p.uid = cred.cr_uid;
+    }
+    audit_token_t token{};
+    socklen_t tokenLen = sizeof(token);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &tokenLen) == 0 &&
+        tokenLen == sizeof(token) && audit_token_to_pid(token) == pid &&
+        audit_token_to_euid(token) == p.uid) {
+        p.audit = static_cast<uint32_t>(audit_token_to_asid(token));
+        char program[PROC_PIDPATHINFO_MAXSIZE] = {};
+        if (proc_pidpath_audittoken(&token, program, sizeof(program)) > 0) {
+            p.program = program;
+        }
+    }
+    p.isConsoleUser = isActiveConsoleUid(p.uid);
+    p.may = peerRights(p.uid, p.program);
+    return p;
+}
+
+std::string jsonBool(bool b) { return b ? "true" : "false"; }
+
+std::string buildStatusJson() {
+    VaultEnvelope env;
+    const bool vaultExists = (access(kVaultPath, F_OK) == 0);
+    const bool vaultOk = vaultExists && loadVault(env);
+    const bool vaultCorrupt = vaultExists && !vaultOk;
+    const int64_t nowEpoch = static_cast<int64_t>(std::time(nullptr));
+    const std::string activeUser = (vaultOk && !env.username.empty())
+                                       ? env.username
+                                       : defaultConsoleUsername();
+    const LockoutState lst = loadLockout();
+    const LockoutDecision dec = evaluateLockout(lst, nowEpoch);
+    DisplayAlignState dst;
+    const bool dstPresent = loadDisplayState(dst);
+    const bool authEnabled = isAuthDbEnabled();
+    const bool oskPresent = isLoginTouchKeyboardPresent();
+    const bool coverAttached = isKeyboardCoverAttached();
+
+    std::string resp = "{";
+    resp += "\"ok\":true";
+    resp += ",\"authdbEnabled\":" + jsonBool(authEnabled);
+    resp += ",\"autoLoginEnabled\":" + jsonBool(isAutoLoginEnabled());
+    resp += ",\"devAutoLoginBootArg\":" + jsonBool(isDevAutoLoginBootArgEnabled());
+    resp += ",\"bootAutoLoginDone\":" + jsonBool(hasBootAutoLoginMarker());
+    resp += ",\"vaultPresent\":" + jsonBool(vaultOk);
+    resp += ",\"vaultCorrupt\":" + jsonBool(vaultCorrupt);
+    resp += ",\"username\":\"" + json_detail::escape(activeUser) + "\"";
+    resp += ",\"pinEnabled\":" + jsonBool(vaultOk && env.pinSlot.enabled);
+    resp += ",\"pinLength\":" + std::to_string(vaultOk && env.pinSlot.enabled ? env.pinSlot.pinLength : 4u);
+    resp += ",\"patternEnabled\":" + jsonBool(vaultOk && env.patternSlot.enabled);
+    resp += ",\"defaultMode\":\"" + json_detail::escape(vaultOk ? env.defaultMode : "pin") + "\"";
+    resp += ",\"handedness\":\"" + json_detail::escape(vaultOk ? env.handedness : "center") + "\"";
+    resp += ",\"hidePattern\":" + jsonBool(vaultOk && env.hidePattern);
+    resp += ",\"failCount\":" + std::to_string(dec.failCount);
+    resp += ",\"cooldownRemaining\":" + std::to_string(dec.cooldownRemaining);
+    resp += ",\"triesUntilNextLock\":" + std::to_string(dec.triesUntilNextLock);
+    resp += ",\"forceNativePassword\":" + jsonBool(dec.forceNativePassword);
+    resp += ",\"oskAvailable\":" + jsonBool(oskPresent);
+    resp += ",\"keyboardCoverAttached\":" + jsonBool(coverAttached);
+    resp += ",\"displayStatePresent\":" + jsonBool(dstPresent);
+    resp += ",\"displayRotationDeg\":" + std::to_string(dstPresent ? dst.rotationDeg : 0u);
+    resp += ",\"displayScaleMilli\":" + std::to_string(dstPresent ? dst.scaleMilli : kPianoDefaultScaleMilli);
+    resp += ",\"autoRotateEnable\":" + jsonBool(dstPresent ? dst.autoRotateEnable : true);
+    resp += ",\"rotationLocked\":" + jsonBool(dstPresent ? dst.rotationLocked : false);
+    resp += "}";
+    return resp;
+}
+
+std::string buildDisplayStateJson() {
+    DisplayAlignState dst;
+    bool present = loadDisplayState(dst);
+    std::string resp = "{";
+    resp += "\"ok\":true";
+    resp += ",\"present\":" + jsonBool(present);
+    resp += ",\"rotationDeg\":" + std::to_string(present ? dst.rotationDeg : 0u);
+    resp += ",\"scaleMilli\":" + std::to_string(present ? dst.scaleMilli : kPianoDefaultScaleMilli);
+    resp += ",\"autoRotateEnable\":" + jsonBool(present ? dst.autoRotateEnable : true);
+    resp += ",\"rotationLocked\":" + jsonBool(present ? dst.rotationLocked : false);
+    resp += "}";
+    return resp;
+}
+
+std::string errJson(const std::string &code, const std::string &detail = "") {
+    std::string r = "{\"ok\":false,\"error\":\"" + json_detail::escape(code) + "\"";
+    if (!detail.empty()) r += ",\"detail\":\"" + json_detail::escape(detail) + "\"";
+    r += "}";
+    return r;
+}
+
+std::string handleRequest(const std::string &req, const PeerInfo &peer) {
+    std::string cmd;
+    if (!json_detail::findJsonString(req, "cmd", cmd) &&
+        !json_detail::findJsonString(req, "action", cmd) &&
+        !json_detail::findJsonString(req, "op", cmd)) {
+        return errJson("bad_request", "missing cmd");
+    }
+
+    std::lock_guard<std::mutex> lock(gStateMutex);
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+
+    if (cmd == "status" || cmd == "get_status") {
+        return buildStatusJson();
+    }
+
+    if (cmd == "get_display_state") {
+        return buildDisplayStateJson();
+    }
+
+    if (cmd == "set_osk_visible") {
+        if (!peer.may.screenControls && !peer.may.root && !peer.may.pianoMonitor && !peer.isConsoleUser) {
+            return errJson("unauthorized");
+        }
+        bool visible = false;
+        (void)json_detail::findJsonBool(req, "visible", visible);
+        const bool active = setLoginWindowOskVisible(visible);
+        const bool present = isLoginTouchKeyboardPresent();
+        const bool cover = isKeyboardCoverAttached();
+        return "{\"ok\":true,\"oskActive\":" + jsonBool(active) +
+               ",\"oskAvailable\":" + jsonBool(present) +
+               ",\"keyboardCoverAttached\":" + jsonBool(cover) + "}";
+    }
+
+    if (cmd == "sync_display_state") {
+        if (!peer.may.root && !peer.may.pianoMonitor && !peer.isConsoleUser) {
+            return errJson("unauthorized");
+        }
+        DisplayAlignState prev;
+        bool hadPrev = loadDisplayState(prev);
+        DisplayAlignState next = hadPrev ? prev : DisplayAlignState{};
+
+        uint64_t u64 = 0;
+        bool b = false;
+        if (json_detail::findJsonU64(req, "rotationDeg", u64)) {
+            next.rotationDeg = normalizeDisplayRotationDeg(static_cast<int>(u64));
+        }
+        if (json_detail::findJsonU64(req, "scaleMilli", u64)) {
+            next.scaleMilli = clampDisplayScaleMilli(static_cast<uint32_t>(u64));
+        }
+        if (json_detail::findJsonBool(req, "autoRotateEnable", b)) {
+            next.autoRotateEnable = b;
+        }
+        if (json_detail::findJsonBool(req, "rotationLocked", b)) {
+            next.rotationLocked = b;
+        }
+        std::string builtinUuid;
+        if (json_detail::findJsonString(req, "builtinDisplayUuid", builtinUuid) && !builtinUuid.empty()) {
+            next.builtinDisplayUuid = builtinUuid;
+        } else if (next.builtinDisplayUuid.empty()) {
+            next.builtinDisplayUuid = resolveBuiltinDisplayUuidFromIORegistry();
+        }
+        next.hasSaved = true;
+
+        if (!hadPrev || !displayAlignStatesEqual(prev, next)) {
+            if (!saveDisplayState(next)) {
+                return errJson("display_state_save_failed");
+            }
+        }
+        bool wsChanged = false;
+        (void)syncSystemWindowServerDisplayRotation(next.rotationDeg, next.scaleMilli, &wsChanged, next.builtinDisplayUuid);
+        return buildDisplayStateJson();
+    }
+
+    if (cmd == "try_boot_autologin") {
+        if (!peer.may.lockScreen) {
+            return errJson("unauthorized");
+        }
+        const bool bootArgOn = isDevAutoLoginBootArgEnabled();
+        const bool autoLoginOn = isAutoLoginEnabled();
+        const bool markerDone = hasBootAutoLoginMarker();
+        if (!shouldAllowColdBootAutoLogin(bootArgOn, autoLoginOn, markerDone, peer.may.lockScreen)) {
+            const char *why = !bootArgOn ? "boot_arg_disabled"
+                            : !autoLoginOn ? "autologin_disabled"
+                            : "already_used_this_boot";
+            return errJson(why);
+        }
+        std::string user;
+        if (!getAutoLoginUser(user)) {
+            return errJson("autologin_user_missing");
+        }
+        std::string plainPass;
+        if (!readKcPasswordFile(plainPass)) {
+            return errJson("kcpassword_missing");
+        }
+        if (!verifyMacOSPassword(user, plainPass)) {
+            secureZeroString(plainPass);
+            return errJson("kcpassword_mismatch");
+        }
+        (void)markBootAutoLoginDone();
+        LockoutState lst = loadLockout();
+        recordSuccessfulAuth(lst, now);
+        saveLockout(lst);
+        os_log(OS_LOG_DEFAULT, "[piano-unlockd] try_boot_autologin OK for user=%{public}s", user.c_str());
+
+        std::string resp = "{\"ok\":true,\"username\":\"" + json_detail::escape(user) +
+                           "\",\"password\":\"" + json_detail::escape(plainPass) + "\"}";
+        secureZeroString(plainPass);
+        return resp;
+    }
+
+    if (cmd == "verify_pin" || cmd == "verify_pattern") {
+        std::string rawSecret;
+        if (!json_detail::findJsonString(req, "secret", rawSecret) &&
+            !json_detail::findJsonString(req, cmd == "verify_pin" ? "pin" : "pattern", rawSecret)) {
+            return errJson("bad_request", "missing secret");
+        }
+        if (!mayTrySecret(peer.may)) {
+            secureZeroString(rawSecret);
+            os_log(OS_LOG_DEFAULT, "[piano-unlockd] %{public}s refused: uid=%u program=%{public}s",
+                   cmd.c_str(), peer.uid, peer.program.c_str());
+            return "{\"ok\":false,\"error\":\"helper_unrecognised\",\"forceNativePassword\":true}";
+        }
+        LockoutState lst = loadLockout();
+        LockoutDecision pre = evaluateLockout(lst, now);
+        if (!pre.allowed) {
+            secureZeroString(rawSecret);
+            std::string r = "{\"ok\":false,\"error\":\"locked_out\"";
+            r += ",\"failCount\":" + std::to_string(pre.failCount);
+            r += ",\"cooldownRemaining\":" + std::to_string(pre.cooldownRemaining);
+            r += ",\"triesUntilNextLock\":" + std::to_string(pre.triesUntilNextLock);
+            r += ",\"forceNativePassword\":" + jsonBool(pre.forceNativePassword) + "}";
+            return r;
+        }
+
+        VaultEnvelope env;
+        if (!loadVault(env)) {
+            secureZeroString(rawSecret);
+            return "{\"ok\":false,\"error\":\"vault_corrupt\",\"forceNativePassword\":true}";
+        }
+        std::string hwUuid = getHardwareUuid();
+        if (hwUuid.empty()) {
+            secureZeroString(rawSecret);
+            return "{\"ok\":false,\"error\":\"hw_uuid_missing\",\"forceNativePassword\":true}";
+        }
+
+        std::string canonical;
+        const VaultSlot *slot = nullptr;
+        const char *slotName = nullptr;
+        if (cmd == "verify_pin") {
+            if (!normalizePin(rawSecret, canonical)) {
+                secureZeroString(rawSecret);
+                return errJson("invalid_pin_format");
+            }
+            slot = &env.pinSlot;
+            slotName = "pin";
+        } else {
+            std::vector<uint8_t> rawNodes, normNodes;
+            if (!parsePatternString(rawSecret, rawNodes) || !normalizePattern(rawNodes, normNodes)) {
+                secureZeroString(rawSecret);
+                return errJson("invalid_pattern_format");
+            }
+            canonical = patternToCanonicalString(normNodes);
+            slot = &env.patternSlot;
+            slotName = "pattern";
+        }
+        secureZeroString(rawSecret);
+
+        std::string plainPass;
+        bool decOk = decryptSlot(*slot, canonical, env.username, hwUuid, env.version, slotName, plainPass);
+        secureZeroString(canonical);
+
+        if (!decOk) {
+            LockoutDecision after = recordFailedAttempt(lst, now);
+            saveLockout(lst);
+            os_log(OS_LOG_DEFAULT, "[piano-unlockd] %{public}s failed (failCount=%u cooldown=%us forceNative=%d)",
+                   cmd.c_str(), after.failCount, after.cooldownRemaining, (int)after.forceNativePassword);
+            std::string r = "{\"ok\":false,\"error\":\"wrong_secret\"";
+            r += ",\"failCount\":" + std::to_string(after.failCount);
+            r += ",\"cooldownRemaining\":" + std::to_string(after.cooldownRemaining);
+            r += ",\"triesUntilNextLock\":" + std::to_string(after.triesUntilNextLock);
+            r += ",\"forceNativePassword\":" + jsonBool(after.forceNativePassword) + "}";
+            return r;
+        }
+
+        if (!verifyMacOSPassword(env.username, plainPass)) {
+            secureZeroString(plainPass);
+            os_log(OS_LOG_DEFAULT, "[piano-unlockd] Vault decrypted OK but macOS password has changed");
+            return "{\"ok\":false,\"error\":\"system_password_changed\",\"forceNativePassword\":true}";
+        }
+
+        recordSuccessfulAuth(lst, now);
+        saveLockout(lst);
+        os_log(OS_LOG_DEFAULT, "[piano-unlockd] %{public}s OK for user=%{public}s", cmd.c_str(), env.username.c_str());
+
+        std::string resp = "{\"ok\":true,\"username\":\"" + json_detail::escape(env.username) + "\"";
+        // Strictly release decrypted password ONLY to verified SecurityAgentHelper
+        if (peer.may.lockScreen) {
+            resp += ",\"password\":\"" + json_detail::escape(plainPass) + "\"";
+        }
+        resp += "}";
+        secureZeroString(plainPass);
+        return resp;
+    }
+
+    if (cmd == "verify_native") {
+        if (!peer.may.lockScreen && !peer.may.root) {
+            return errJson("unauthorized");
+        }
+        std::string user, pass;
+        if (!json_detail::findJsonString(req, "username", user) ||
+            !json_detail::findJsonString(req, "password", pass)) {
+            secureZeroString(pass);
+            return errJson("bad_request");
+        }
+        bool ok = verifyMacOSPassword(user, pass);
+        secureZeroString(pass);
+        if (ok) {
+            LockoutState lst = loadLockout();
+            recordSuccessfulAuth(lst, now);
+            saveLockout(lst);
+            os_log(OS_LOG_DEFAULT, "[piano-unlockd] verify_native OK for user=%{public}s; lockout cleared", user.c_str());
+            return "{\"ok\":true}";
+        }
+        return errJson("wrong_password");
+    }
+
+    if (cmd == "setup_pin" || cmd == "enroll_pin" || cmd == "set_pin" ||
+        cmd == "setup_pattern" || cmd == "enroll_pattern" || cmd == "set_pattern") {
+        const bool isPinCmd = (cmd == "setup_pin" || cmd == "enroll_pin" || cmd == "set_pin");
+        std::string user, pass, secret;
+        if (!json_detail::findJsonString(req, "username", user) || user.empty()) {
+            user = defaultConsoleUsername();
+        }
+        if (!json_detail::findJsonString(req, "password", pass) ||
+            (!json_detail::findJsonString(req, "secret", secret) &&
+             !json_detail::findJsonString(req, isPinCmd ? "pin" : "pattern", secret))) {
+            secureZeroString(pass);
+            secureZeroString(secret);
+            return errJson("bad_request");
+        }
+        const bool passOk = verifyMacOSPassword(user, pass);
+        const bool canEnroll = passOk && (peer.may.root || peer.may.pianoMonitor || peer.isConsoleUser);
+        if (!canEnroll) {
+            secureZeroString(pass);
+            secureZeroString(secret);
+            return errJson(passOk ? "unauthorized" : "invalid_macos_password");
+        }
+        std::string hwUuid = getHardwareUuid();
+        if (hwUuid.empty()) {
+            secureZeroString(pass);
+            secureZeroString(secret);
+            return errJson("hw_uuid_missing");
+        }
+
+        uint64_t reqIters = kDefaultPbkdf2Iters;
+        (void)json_detail::findJsonU64(req, "iterations", reqIters);
+        if (reqIters == 0ULL) reqIters = kDefaultPbkdf2Iters;
+        const uint32_t iters = static_cast<uint32_t>(reqIters);
+        if (!validateEnrollIterations(iters)) {
+            secureZeroString(pass);
+            secureZeroString(secret);
+            return errJson("iterations_too_low");
+        }
+
+        VaultEnvelope env;
+        if (!loadVault(env)) env = VaultEnvelope{};
+        env.username = user;
+
+        uint8_t salt[kSaltLen], iv[kIvLen];
+        if (!randomBytes(salt, sizeof(salt)) || !randomBytes(iv, sizeof(iv))) {
+            secureZeroString(pass);
+            secureZeroString(secret);
+            return errJson("rng_failed");
+        }
+
+        bool encOk = false;
+        if (isPinCmd) {
+            std::string normPin;
+            if (!normalizePin(secret, normPin)) {
+                secureZeroString(pass);
+                secureZeroString(secret);
+                return errJson("invalid_pin_format");
+            }
+            encOk = encryptSlot(normPin, pass, user, hwUuid, "pin", salt, iv, iters, env.pinSlot);
+            env.pinSlot.pinLength = static_cast<uint32_t>(normPin.size());
+            if (!env.patternSlot.enabled) env.defaultMode = "pin";
+            secureZeroString(normPin);
+        } else {
+            std::vector<uint8_t> rawNodes, normNodes;
+            if (!parsePatternString(secret, rawNodes) || !normalizePattern(rawNodes, normNodes)) {
+                secureZeroString(pass);
+                secureZeroString(secret);
+                return errJson("invalid_pattern_format");
+            }
+            std::string canonical = patternToCanonicalString(normNodes);
+            encOk = encryptSlot(canonical, pass, user, hwUuid, "pattern", salt, iv, iters, env.patternSlot);
+            if (!env.pinSlot.enabled) env.defaultMode = "pattern";
+            secureZeroString(canonical);
+        }
+        secureZeroString(pass);
+        secureZeroString(secret);
+
+        if (!encOk || !saveVault(env)) {
+            return errJson("vault_save_failed");
+        }
+        LockoutState lst = loadLockout();
+        recordSuccessfulAuth(lst, now);
+        saveLockout(lst);
+
+        bool autoEnable = true;
+        (void)json_detail::findJsonBool(req, "autoEnableAuthDb", autoEnable);
+        if (autoEnable) {
+            std::string err;
+            if (!enableAuthDb(err)) {
+                return errJson("enable_authdb_failed", err);
+            }
+        }
+        os_log(OS_LOG_DEFAULT, "[piano-unlockd] %{public}s saved for user=%{public}s", cmd.c_str(), user.c_str());
+        return buildStatusJson();
+    }
+
+    if (cmd == "set_prefs") {
+        if (!peer.may.root && !peer.may.lockScreen && !peer.may.pianoMonitor && !peer.isConsoleUser) {
+            return errJson("unauthorized");
+        }
+        VaultEnvelope env;
+        if (!loadVault(env)) {
+            return errJson("vault_missing");
+        }
+        std::string dm, hand;
+        bool hp = false;
+        if (json_detail::findJsonString(req, "defaultMode", dm)) {
+            if ((dm == "pin" && env.pinSlot.enabled) || (dm == "pattern" && env.patternSlot.enabled)) {
+                env.defaultMode = dm;
+            }
+        }
+        if (json_detail::findJsonString(req, "handedness", hand)) {
+            if (hand == "center" || hand == "left" || hand == "right") {
+                env.handedness = hand;
+            }
+        }
+        if (json_detail::findJsonBool(req, "hidePattern", hp)) {
+            env.hidePattern = hp;
+        }
+        if (!saveVault(env)) return errJson("vault_save_failed");
+        return buildStatusJson();
+    }
+
+    if (cmd == "enable_authdb") {
+        if (!peer.may.root) {
+            std::string user, pass;
+            if (!json_detail::findJsonString(req, "username", user) || user.empty()) {
+                user = defaultConsoleUsername();
+            }
+            const bool hasPass = json_detail::findJsonString(req, "password", pass);
+            const bool passOk = hasPass && verifyMacOSPassword(user, pass);
+            secureZeroString(pass);
+            const bool monitorToggle = !hasPass && peer.may.pianoMonitor && peer.isConsoleUser;
+            if (!monitorToggle && !(passOk && (peer.may.pianoMonitor || peer.isConsoleUser))) {
+                return errJson(passOk ? "unauthorized" : "invalid_macos_password");
+            }
+        }
+        bool keepAuto = false;
+        (void)json_detail::findJsonBool(req, "keepAutoLogin", keepAuto);
+        std::string err;
+        if (!enableAuthDb(err, keepAuto)) return errJson("enable_authdb_failed", err);
+        os_log(OS_LOG_DEFAULT, "[piano-unlockd] enable_authdb OK");
+        return buildStatusJson();
+    }
+
+    if (cmd == "disable_authdb") {
+        bool reAuto = false;
+        (void)json_detail::findJsonBool(req, "reenableAutoLogin", reAuto);
+        if (!peer.may.root && !peer.may.pianoMonitor && !peer.isConsoleUser) {
+            return errJson("unauthorized");
+        }
+        bool passwordOk = false;
+        std::string user;
+        if (!peer.may.root) {
+            if (!json_detail::findJsonString(req, "username", user) || user.empty()) {
+                user = defaultConsoleUsername();
+            }
+            std::string pass;
+            const bool hasPass = json_detail::findJsonString(req, "password", pass);
+            passwordOk = hasPass && verifyMacOSPassword(user, pass);
+            secureZeroString(pass);
+            const bool safeFallbackToggle = !reAuto && !hasPass && peer.may.pianoMonitor && peer.isConsoleUser;
+            if (!safeFallbackToggle && !passwordOk) {
+                return errJson("invalid_macos_password");
+            }
+        }
+        std::string err;
+        if (!disableAuthDb(reAuto, err, user)) return errJson("disable_authdb_failed", err);
+        os_log(OS_LOG_DEFAULT, "[piano-unlockd] disable_authdb OK (autoLogin=%d)", (int)reAuto);
+        return buildStatusJson();
+    }
+
+    if (cmd == "reset_lockout") {
+        if (!peer.may.root) {
+            std::string user, pass;
+            if (!json_detail::findJsonString(req, "username", user) || user.empty()) {
+                user = defaultConsoleUsername();
+            }
+            const bool passOk = json_detail::findJsonString(req, "password", pass) &&
+                                verifyMacOSPassword(user, pass);
+            secureZeroString(pass);
+            if (!(passOk && (peer.may.pianoMonitor || peer.isConsoleUser))) {
+                return errJson(passOk ? "unauthorized" : "invalid_macos_password");
+            }
+        }
+        LockoutState lst;
+        recordSuccessfulAuth(lst, now);
+        saveLockout(lst);
+        return buildStatusJson();
+    }
+
+    return errJson("unknown_cmd", cmd);
+}
+
+void handleClient(int cfd) {
+    int one = 1;
+    setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    struct timeval tv = { 5, 0 };
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    PeerInfo peer = inspectPeer(cfd);
+    std::string req;
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(cfd, buf, sizeof(buf))) > 0) {
+        req.append(buf, static_cast<size_t>(n));
+        if (req.find('\n') != std::string::npos || req.size() > 65536) break;
+    }
+    secureZero(buf, sizeof(buf));
+
+    std::string resp = handleRequest(req, peer);
+    secureZeroString(req);
+    resp.push_back('\n');
+
+    size_t off = 0;
+    while (off < resp.size()) {
+        ssize_t w = write(cfd, resp.data() + off, resp.size() - off);
+        if (w <= 0) break;
+        off += static_cast<size_t>(w);
+    }
+    secureZeroString(resp);
+    close(cfd);
+}
+
+} // namespace
+
+int main() {
+    if (getuid() != 0) {
+        fprintf(stderr, "piano-unlockd must run as root\n");
+        return 1;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa = {};
+    sa.sa_handler = onSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
+
+    ensureBaseDir();
+    {
+        DisplayAlignState bootDst;
+        if (loadDisplayState(bootDst)) {
+            bool wsChanged = false;
+            (void)syncSystemWindowServerDisplayRotation(bootDst.rotationDeg, bootDst.scaleMilli,
+                                                        &wsChanged, bootDst.builtinDisplayUuid);
+        }
+    }
+    publishUnlockNotifyState(isAuthDbEnabled());
+
+    unlink(kSockPath);
+    unlink(kCompatSockPath);
+    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sfd < 0) {
+        perror("socket");
+        return 1;
+    }
+    struct sockaddr_un addr = {};
+    addr.sun_family = AF_UNIX;
+    strlcpy(addr.sun_path, kSockPath, sizeof(addr.sun_path));
+    if (bind(sfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+        perror("bind");
+        close(sfd);
+        return 1;
+    }
+    chmod(kSockPath, 0666);
+    (void)symlink("piano-unlock.sock", kCompatSockPath);
+    if (listen(sfd, 16) != 0) {
+        perror("listen");
+        close(sfd);
+        unlink(kCompatSockPath);
+        unlink(kSockPath);
+        return 1;
+    }
+
+    os_log(OS_LOG_DEFAULT, "[piano-unlockd] Listening on %{public}s (+ compat %{public}s, pid=%d)",
+           kSockPath, kCompatSockPath, getpid());
+
+    while (gRunning) {
+        int cfd = accept(sfd, nullptr, nullptr);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        std::thread(handleClient, cfd).detach();
+    }
+
+    close(sfd);
+    unlink(kCompatSockPath);
+    unlink(kSockPath);
+    return 0;
+}
