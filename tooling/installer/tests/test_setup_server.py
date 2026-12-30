@@ -913,6 +913,77 @@ class Protocol(Case):
         self.assertEqual(reboots, ['reboot'])
         self.assertEqual((t_b.changes, t_b.log), (0, []))
 
+    def test_reboot_android_arms_the_flag_unless_boot_a_is_whole_and_has_no_selector(self):
+        for name, change, armed in (
+                ('hooked', lambda data, stock: data, True),
+                ('hooked, repacked without a valid AVB footer',
+                 lambda data, stock: data.replace(b' |', b' |rooted ', 1)[:len(data) - 8] + data[-8:], True),
+                ('stock boot flashed back', lambda data, stock: stock, False)):
+            with self.subTest(name):
+                t = self.installed('android-macos')
+                boot = change(t.boot(), t.triplet['boot_a'])
+                self.assertEqual(len(boot), len(t.boot()))
+                (t.root / 'dev/disk/by-partlabel/boot_a').write_bytes(boot)
+                reboots = []
+                server, _ = self.server(t, reboot=reboots.append)
+                self.assertTrue(server.can_reboot_android())
+                t.log.clear()
+                self.act(server, dict(action='reboot_android'))
+                self.assertEqual((t.log, reboots), ([('next-boot', 'android')] if armed else [], ['reboot']))
+
+    def test_slot_messages_name_the_reboot_button_only_when_it_is_shown(self):
+        from tablet_files import slots_line
+        both = {}
+        for system in ('stock', 'no-kernel', 'macos', 'android-macos'):
+            t = self.installed(system) if system.endswith('macos') else self.tablet()
+            labels = t.root / 'dev/disk/by-partlabel'
+            stock = t.triplet['boot_a']
+            if system == 'no-kernel':
+                (labels / 'boot_a').write_bytes((b'ANDROID!' + bytes(56) + b'piano.installer=1').ljust(len(stock), b'\0'))
+            else:
+                (labels / 'boot_b').write_bytes(stock)
+            for active, android, vab in (
+                    ('a', 'updating', 'merging:src_b'), ('a', 'updating', 'snapshotted:src_b'), ('a', 'updating', 'none'),
+                    ('b', 'b', 'none'), ('b', 'unknown', 'none'), ('b', 'a', 'none'), ('b', 'a', 'cancelled:src_a'),
+                    ('b', 'updating', 'merging:src_a'), ('b', 'unknown', 'merging:src_a'), ('b', 'updating', 'none'),
+                    ('b', 'updating', 'snapshotted:src_a')):
+                with self.subTest(system=system, active=active, android=android, vab=vab):
+                    t.active_slot = active
+                    t.slots = slots_line(t.triplet['vendor_boot_a'], active=active, android=android, vab=vab)
+                    server, sent = self.server(t)
+                    server.online = lambda: True
+                    if active == 'a':
+                        if system == 'no-kernel':   # another Android kernel is what makes the layout with Android a choice
+                            (labels / 'boot_b').write_bytes(stock)
+                        self.act(server, dict(action='mode', value='install'), dict(action='layout', id='android-macos'),
+                                 dict(action='default_account'), dict(action='confirm'))
+                    elif system == 'no-kernel':
+                        (labels / 'boot_b').write_bytes((labels / 'boot_a').read_bytes())
+                        server, sent = self.server(t)
+                    error = self.check(sent[-1])
+                    self.assertEqual((error['screen'], error['step']), ('error', 'check'))
+                    zh, en = error['detail'].split(' / ')
+                    shown = error['can_reboot_android']
+                    self.assertEqual(('重启到澎湃 OS' in zh, 'Reboot to Android' in en), (shown, shown))
+                    self.assertFalse('{' in error['detail'] or len(server.problem_detail) > setup.MAX_ERROR_DETAIL)
+                    self.assertIn('nothing written', en)
+                    if vab.startswith('merging') or (active, android, vab) == ('b', 'updating', 'none'):
+                        self.assertNotIn('--set-active', error['detail'])
+                    if active == 'b':
+                        self.assertEqual(('位于 B 槽' in zh, 'is in slot B' in en), (android == 'b',) * 2)
+                        self.assertEqual(('位于 A 槽' in zh, 'is in slot A' in en), (android == 'a',) * 2)
+                    if not shown and '--set-active=a' not in zh.split('仅装')[0]:
+                        way = ('官方完整包', 'stock full ROM') if (system, active) == ('macos', 'a') else \
+                            (f'原厂 boot_{active}', f'stock boot_{active} image') if system == 'no-kernel' else \
+                            ('按电源键开机', 'turn the tablet on')
+                        self.assertTrue(way[0] in zh and way[1] in en, error['detail'])
+                    both[system, active, android, vab] = shown
+        self.assertEqual({key for key, shown in both.items() if shown}, {
+            *(('stock', 'a', 'updating', vab) for vab in ('merging:src_b', 'snapshotted:src_b', 'none')),
+            *(('android-macos', 'a', 'updating', vab) for vab in ('merging:src_b', 'snapshotted:src_b', 'none')),
+            ('stock', 'b', 'b', 'none'), ('stock', 'b', 'unknown', 'none'), ('stock', 'b', 'updating', 'none'),
+            ('stock', 'b', 'updating', 'merging:src_a'), ('stock', 'b', 'unknown', 'merging:src_a')})
+
 
 if __name__ == '__main__':
     import unittest

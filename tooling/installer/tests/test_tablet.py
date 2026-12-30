@@ -509,10 +509,11 @@ class Transactions(Case):
     def test_slot_b_and_updating_refuse_keep_android_before_any_write_and_allow_other_modes(self):
         import setup_server
         self.assertLessEqual(
-            max(len(msg) for msg in (
+            max(len(msg.format(zh=zh.format(slot='b'), en=en.format(slot='b'))) for msg in (
                 tablet.ON_B, tablet.UPDATING, tablet.UPDATING_SNAPSHOTTED_TO_A, tablet.UPDATING_AFTER_ERASE,
-                tablet.ACTIVE_B, tablet.ACTIVE_B_ANDROID_A, tablet.ACTIVE_B_SNAPSHOTTED_FROM_A,
-            )),
+                tablet.UPDATING_WITHOUT_ANDROID, tablet.ACTIVE_B, tablet.ACTIVE_B_UPDATING, tablet.ACTIVE_B_UNKNOWN,
+                tablet.ACTIVE_B_ANDROID_A, tablet.ACTIVE_B_SNAPSHOTTED_FROM_A,
+            ) for zh, en in tablet.WAYS_BACK.values()),
             setup_server.MAX_ERROR_DETAIL,
         )
         self.assertNotIn('--set-active=b', tablet.UPDATING)

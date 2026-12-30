@@ -509,34 +509,7 @@ class Server(tablet.Events, Network):
         return active[-1] if active else self.progress.steps[0]
 
     def can_reboot_android(self):
-        if self.probe is None:
-            return False
-        active = getattr(self.probe, 'active_slot', 'a')
-        android = getattr(self.probe, 'android', 'a')
-        vab = getattr(self.probe, 'vab', 'none')
-        if active == 'b':
-            if vab.startswith('snapshotted:src_a') or android == 'a':
-                return False
-            try:
-                if self.probe.installed_layout() is not None:
-                    return False
-                checker = getattr(self.probe, 'slot_boot_has_android', None)
-                return bool(checker('b')) if callable(checker) else False
-            except Exception:
-                return False
-        if active != 'a' or android == 'b':
-            return False
-        try:
-            layout = self.present_layout() if hasattr(self, 'esp') else self.probe.installed_layout()
-            if layout is None:
-                slot_checker = getattr(self.probe, 'slot_boot_has_android', None)
-                if callable(slot_checker):
-                    return bool(slot_checker('a'))
-                checker = getattr(self.probe, 'has_usable_android_boot', None)
-                return bool(checker(getattr(self, 'esp', None)) if checker else True)
-        except Exception:
-            return False
-        return isinstance(layout, str) and 'android' in LAYOUT_SYSTEMS.get(layout, ())
+        return self.probe is not None and self.probe.can_reboot_android()
 
     def fail(self, step, error):
         self.report('ERROR ' + ''.join(traceback.format_exception(error)))

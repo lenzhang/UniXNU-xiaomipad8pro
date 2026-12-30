@@ -89,18 +89,25 @@ ON_B = (
     'Android is in slot B (nothing written): run fastboot --set-active=b && fastboot reboot, '
     'install the full ROM locally in Updater to move to slot A, or choose macOS.'
 )
+# {zh} and {en} are one of WAYS_BACK: the messages below name the button only when the error screen shows it.
 UPDATING = (
-    'HyperOS 系统更新尚未合并完（部分仍在 userdata，未写入任何数据）：请直接点击下方「重启到澎湃 OS」，'
+    'HyperOS 系统更新尚未合并完（部分仍在 userdata，未写入任何数据）：请{zh}，'
     '进入澎湃桌面解锁亮屏等待 3–5 分钟（让后台更新合并落盘，可在「设置 → 我的设备 → 澎湃 OS」确认无待处理更新）'
     '后再重新进入安装器。 / '
-    'Android has not finished a system update on userdata (nothing written): tap "Reboot to Android", '
+    'Android has not finished a system update on userdata (nothing written): {en}, '
     'unlock and keep the screen awake for 3-5 min until merging finishes, then try again.'
 )
 UPDATING_SNAPSHOTTED_TO_A = (
-    'HyperOS 更新已写入待启动快照，尚未首次进入 A 槽完成合并（未写入任何数据）：请直接点击下方「重启到澎湃 OS」，'
+    'HyperOS 更新已写入待启动快照，尚未首次进入 A 槽完成合并（未写入任何数据）：请{zh}，'
     '进入澎湃桌面解锁亮屏等待 3–5 分钟（可在「设置 → 我的设备 → 澎湃 OS」确认无待处理更新）后再重新进入安装器。 / '
-    'Android has not finished a system update targeting slot A (nothing written): tap "Reboot to Android", '
+    'Android has not finished a system update targeting slot A (nothing written): {en}, '
     'unlock and keep the screen awake for 3-5 min so slot A finishes merging, then try again.'
+)
+UPDATING_WITHOUT_ANDROID = (
+    '澎湃 OS 有未合并完的系统更新，但平板当前的布局不含 Android，userdata 上的更新数据已不在，无法继续合并（本次未写入任何数据）：'
+    '请返回选择不含 Android 的布局；要装双系统，请先线刷澎湃 OS 官方完整包（勿选 lock）并进入一次桌面。 / '
+    'An Android update never finished, and the installed layout has no Android to finish it (nothing written): '
+    'choose a layout without Android, or flash the stock full ROM (never lock) and start it once before a dual boot.'
 )
 ACTIVE_B_SNAPSHOTTED_FROM_A = (
     '澎湃 OS 后台下载了待重启更新并将活动槽位切到了 B（未写入任何数据）：请进 fastboot 运行 '
@@ -116,13 +123,34 @@ ACTIVE_B_ANDROID_A = (
     'Only active slot A is supported (HyperOS is in slot A; nothing written): '
     'run fastboot --set-active=a in fastboot, then boot the installer again.'
 )
-ACTIVE_B = (
-    '当前活动槽位为 B，澎湃 OS 位于 B 槽（未写入任何数据）：保留双系统请点下方「重启到澎湃 OS」进入系统，'
-    '在「系统更新」本地刷入完整包移至 A 槽后再试；仅装纯 macOS 请运行 fastboot --set-active=a 后重试。 / '
-    'Only active slot A is supported (HyperOS is in slot B; nothing written): '
-    'tap "Reboot to Android" and install the full ROM locally in Updater to move to slot A, '
+# No --set-active here: the merge is rewriting super, which both slots share.
+ACTIVE_B_UPDATING = (
+    '当前活动槽位为 B，且澎湃 OS 系统更新尚未合并完（未写入任何数据）：合并完成前请勿切换活动槽位；请{zh}，'
+    '解锁亮屏等待 3–5 分钟至更新完成，再在「系统更新」本地刷入完整包移至 A 槽后重试。 / '
+    'Only active slot A is supported, and an Android update is still merging (nothing written): '
+    'do not switch slots yet; {en}, keep it unlocked for 3-5 min until the update finishes, '
+    'then install the full ROM locally in Updater to move to slot A.'
+)
+ACTIVE_B_UNKNOWN = (
+    '当前活动槽位为 B，无法确认澎湃 OS 在哪个槽位（未写入任何数据）：保留双系统请{zh}，'
+    '若能进入，在「系统更新」本地刷入完整包移至 A 槽后再试；仅装纯 macOS 请运行 fastboot --set-active=a 后重试。 / '
+    'Only active slot A is supported (which slot holds HyperOS could not be confirmed; nothing written): '
+    '{en}; if it starts, install the full ROM locally in Updater to move to slot A, '
     'or run fastboot --set-active=a for macOS-only.'
 )
+ACTIVE_B = (
+    '当前活动槽位为 B，澎湃 OS 位于 B 槽（未写入任何数据）：保留双系统请{zh}，进入系统，'
+    '在「系统更新」本地刷入完整包移至 A 槽后再试；仅装纯 macOS 请运行 fastboot --set-active=a 后重试。 / '
+    'Only active slot A is supported (HyperOS is in slot B; nothing written): '
+    '{en}, then install the full ROM locally in Updater to move to slot A, '
+    'or run fastboot --set-active=a for macOS-only.'
+)
+# How to start the Android of the active slot from the error screen, by what is there; {slot} is that slot.
+WAYS_BACK = {
+    'button': ('直接点击下方「重启到澎湃 OS」', 'tap "Reboot to Android"'),
+    'power': ('点击「关机」后按电源键开机', 'tap "Power off", turn the tablet on again'),
+    'boot': ('用 fastboot 刷回同版本原厂 boot_{slot} 后重启', 'flash the stock boot_{slot} image and reboot'),
+}
 UPDATING_AFTER_ERASE = (
     '上次中断的旧版安装已清空 userdata，当时未合并完的澎湃 OS 更新无法继续：请先尝试重启进入澎湃 OS；'
     '若无法进入，请返回选择「仅安装 macOS」，或线刷澎湃 OS 官方完整包（勿选 lock）后再装双系统。 / '
@@ -664,6 +692,20 @@ class TabletInstaller(Environment):
             self.channel.run('sync')
             return record
 
+    def can_reboot_android(self):
+        """Whether a plain restart, with reboot_to_android() before it, starts Android: the condition of the error screen's button
+        and of the messages that name it."""
+        try:
+            layout = self.installed_layout()
+            if self.active_slot == 'b':
+                return not self.vab.startswith('snapshotted:src_a') and self.android != 'a' and layout is None and \
+                    self.slot_boot_has_android('b')
+            if self.active_slot != 'a' or self.android == 'b':
+                return False
+            return self.slot_boot_has_android('a') if layout is None else 'android' in LAYOUT_SYSTEMS[layout]
+        except Exception:
+            return False
+
     def reboot_to_android(self):
         """Boot into Android once, without writing UFS partitions or requiring MIN_BATTERY."""
         layout = self.installed_layout()
@@ -672,8 +714,10 @@ class TabletInstaller(Environment):
              'Android is not installed on this tablet')
         if layout is not None:
             dev = self.path('/dev/disk/by-partlabel/boot_a')
-            _, hooked = self.inspect_boot(dev) if dev.exists() else (False, True)
-            if hooked is not None:
+            whole, hooked = self.inspect_boot(dev) if dev.exists() else (False, None)
+            # Only a whole boot image without the selector starts Android by itself. One that cannot be validated (APatch,
+            # KernelSU and Magisk repack it without a valid AVB footer) may still hold the selector, which needs the flag.
+            if not whole or hooked is not None:
                 self.channel.run('installer-device set-next-boot android')
 
     @staticmethod
@@ -1021,17 +1065,28 @@ class TabletInstaller(Environment):
     def _slot_a_whole(self):
         return slots.whole(lambda name: self.path('/dev/disk/by-partlabel/' + name), 'a')
 
+    def _with_way_back(self, message):
+        """MESSAGE with the way to start the active slot's Android that the error screen really offers."""
+        if self.can_reboot_android():
+            way = 'button'
+        else:
+            way = 'power' if self.slot_boot_has_android(self.active_slot) else 'boot'
+        zh, en = (text.format(slot=self.active_slot) for text in WAYS_BACK[way])
+        return message.format(zh=zh, en=en)
+
     def _active_slot_b_message(self):
         if self.vab.startswith('snapshotted:src_a'):
             return ACTIVE_B_SNAPSHOTTED_FROM_A
-        if self.android == 'a' and self.vab == 'none':
+        if self.android == 'updating' or self.vab.startswith('merging'):
+            return self._with_way_back(ACTIVE_B_UPDATING)
+        if self.android == 'a':
             return ACTIVE_B_ANDROID_A
-        return ACTIVE_B
+        return self._with_way_back(ACTIVE_B if self.android == 'b' else ACTIVE_B_UNKNOWN)
 
     def _updating_message(self):
-        if self.vab.startswith('snapshotted:src_b'):
-            return UPDATING_SNAPSHOTTED_TO_A
-        return UPDATING
+        if not self.holds_android():
+            return UPDATING_WITHOUT_ANDROID
+        return self._with_way_back(UPDATING_SNAPSHOTTED_TO_A if self.vab.startswith('snapshotted:src_b') else UPDATING)
 
     def check_slot(self, android, keep, esp=None):
         """Whether the Android of a layout that includes ANDROID starts afterwards from slot A without userdata (unless KEEP).
