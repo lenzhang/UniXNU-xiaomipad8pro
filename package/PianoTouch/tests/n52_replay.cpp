@@ -247,6 +247,8 @@ struct InputBoostSender { void note() {} };
 }
 static pianoperf::InputNotifier gPerfInput;
 static pianogpuboost::InputBoostSender gGpuBoost;
+static unsigned contactBoosts;
+extern "C" void piano_gpu_contact_begin(void) { ++contactBoosts; }
 extern "C" void piano_dpu_display_input(void) {}
 struct PianoTouch : Parent {
 #include "fields.inc"
@@ -311,6 +313,7 @@ static bool bound(IOService *s, const char *uuid) {
 
 enum Scenario { idle, first, darkBoot, drop, storm, midRead, levelHigh, wake, coalesced, lostImage, retry, watchdog, interrupted, late, replace, coverClamshell, startupError };
 static void replay(Scenario scenario) {
+    contactBoosts = 0;
     host_iokit::reset();
     chip = {};
     early = true;
@@ -462,6 +465,7 @@ static void replay(Scenario scenario) {
                 clockMs += 12;
             } else if (phase == down) {
                 assert(t.fNative.downs == 1 && !nativeIdle(t.fNative));
+                assert(contactBoosts == 1);
                 hall(0);
                 before = writes;
                 latched = true;   // phantom contact from closed cover against glass must not be read
@@ -486,7 +490,7 @@ static void replay(Scenario scenario) {
             } else {
                 check("closed cover sleeps lit panel touch, cancels contact and wakes cleanly",
                       darkIdle && armed && chip.bootChecks == 2 && t.fMachine.wakes == 1 && t.fMachine.reloads == 1 &&
-                      t.fNative.downs == 2 && t.fNative.cancels == 1 && nativeBalanced(t.fNative));
+                      contactBoosts == 2 && t.fNative.downs == 2 && t.fNative.cancels == 1 && nativeBalanced(t.fNative));
                 finish();
             }
             break;

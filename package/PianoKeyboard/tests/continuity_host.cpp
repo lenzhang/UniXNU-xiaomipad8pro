@@ -78,6 +78,8 @@ namespace pianoperf { enum { kKeyboard, kPointer }; }
 namespace pianohid { struct ActivityContact { uint8_t id; int x,y; bool start; }; }
 static struct { void notify(int) {} } gPerfInput;
 static struct { void note() {} } gGpuBoost;
+static unsigned contactBoosts;
+extern "C" void piano_gpu_contact_begin(void) { ++contactBoosts; }
 extern "C" void piano_dpu_display_input(void) {}
 TouchpadDescriptor gTouchpad = kTouchpadDefault;
 
@@ -342,6 +344,25 @@ int main() {
     input(d,{contacts(0,0,{{1,500,500},{2,700,500}})});
     auto &r = d.fMtHid->reports;
     return r.size()==5 && r.back().size()==30 && r.back()[15]>>5 == pianotouch::kMtStateStart;
+  });
+  runCase("one GPU hint per accepted contact set before pointer or MT delivery", [&](auto &d) {
+    attach(d);
+    contactBoosts = 0;
+    const auto one = contacts(0,1,{{1,500,500}});
+    input(d,{one});
+    if (contactBoosts != 1) return false;
+    input(d,{two,move});
+    input(d,{kLift,two});
+    if (contactBoosts != 2) return false;
+    d.releaseAll();
+    d.fCover.display(0,now);
+    input(d,{two,kLift});
+    d.fCover.display(1,now);
+    d.fSleepWanted = true;
+    input(d,{two,kLift});
+    d.fSleepWanted = false;
+    input(d,{held,two});
+    return contactBoosts == 2;
   });
   runCase("disabled touchpad survives sleep until disconnect", [&](auto &d) {
     attach(d);

@@ -94,7 +94,7 @@
 #include <libkern/c++/OSData.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
-#include <PianoGpuBoost.h>   // boost342: each report handed to macOS asks PianoA830 for its input boost (50 ms apart)
+#include <PianoGpuBoost.h>   // Contact onset before HID delivery, legacy hint for key reports
 extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still picture's 30 Hz at the next frame start
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -1330,7 +1330,7 @@ IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length, O
   OSSafeReleaseNULL(report);
   ++fSent;
   if (rc == kIOReturnSuccess) {
-    gGpuBoost.note();
+    if (origin == Origin::cover && kind == Kind::keyboard) gGpuBoost.note();
     if (origin == Origin::cover) hid->fActivity.tickle(hid);   // IOHIDSystem counts the key or the trackpad report as user activity (ledger 25)
   }
   if (rc != kIOReturnSuccess && (++fSendErrors <= 5 || fSendErrors % 1000 == 0))
@@ -1639,7 +1639,11 @@ void PianoKeyboard::dispatch(const Report &r)
       fPointer.mtRestart();
     }
     backlight(fBacklight.input(now), "backlight (a touch after idle)");
+    // Count the accepted contacts before either HID route, including the silent first pointer sample.
+    const bool wasDown = fPointer.fingerDown();
     const unsigned n = fPointer.touch(r.bytes, now, out, gArgs.mt ? &mo : nullptr);
+    if (!wasDown && fPointer.fingerDown() && fCover.display() != 0 && !__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE))
+      piano_gpu_contact_begin();
     for (unsigned i = 0; i < n; ++i) {
       const IOReturn rc = send(Kind::touchpad, out[i], kPointerBytes);
       if (fHid[1] && ++fPointerSent <= 3) note("pointer report %u to macOS: %s", fPointerSent, rc ? "handleReport FAILED" : "handleReport ok");

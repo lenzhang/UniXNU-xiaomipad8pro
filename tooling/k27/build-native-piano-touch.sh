@@ -126,7 +126,7 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoTouch "$P/PianoTouch.cpp" "$P
   --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix __ZN17IOHIDEventService \
   --library-prefix __ZNK17IOHIDEventService --library-prefix __ZTV17IOHIDEventService --library-prefix __ZN14IOHIDInterface \
   --library-prefix __ZN10IOHIDEvent18vendorDefinedEvent --library-prefix _IOHIDSystemActivityTickle \
-  --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_dpu_display_input | cut -c1-160 >&2
+  --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_gpu_contact_begin --library-prefix _piano_dpu_display_input | cut -c1-160 >&2
 python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
   --json "$D/tooling/k27/kext/PianoTouch.json" --out "$D/out/k27/kext/PianoTouch.json" --out-root "$D/out"
 echo "$D/out/k27/kext/PianoTouch.json"

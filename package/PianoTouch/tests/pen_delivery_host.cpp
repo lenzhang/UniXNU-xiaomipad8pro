@@ -143,6 +143,8 @@ namespace pianohid { struct SystemUserActivity : UserActivity { SystemUserActivi
 namespace pianoperf { enum { kTouch }; }
 static struct { void notify(int) {} } gPerfInput;
 static struct { void note() {} } gGpuBoost;
+static unsigned contactBoosts;
+extern "C" void piano_gpu_contact_begin(void) { ++contactBoosts; }
 extern "C" void piano_dpu_display_input(void) {}
 
 // --------------------------------------------------------------------------------------------------------------- the controller
@@ -293,7 +295,7 @@ struct PianoTouch : IOService {
   bool startScanning();
   IOReturn setProperties(OSObject *properties) override;
   void contacts(uint64_t now);
-  void touches(uint64_t now);
+  void touches(uint64_t now, bool hardware = false);
   void lost(uint64_t now);
   void cancelTouches(uint64_t now);
   void penLink(bool connected);
@@ -761,6 +763,7 @@ static void testPalm()
 {
   Rig r;
   r.connect();
+  const unsigned before = contactBoosts;
   const std::vector<Peak> two = {{10, 10}, {10, 40}};
   for (int i = 0; i < 6; ++i) r.fingers(two);
   CHECK(nativeOpen(r.t.fNative) == 2 && r.t.tips == 2);
@@ -771,12 +774,13 @@ static void testPalm()
     r.at(1068, 1600);
   }
   CHECK(r.t.fNative.downs == 2 && !trackerLive(r.t.fTracker));
+  CHECK(contactBoosts == before + 1);   // two fingers, repeated frames and pen cancellation
   r.empty();
   for (int i = 0; i < 12; ++i) r.fingers(two);   // the hand still lies there
   CHECK(!r.t.fPen.near() && r.t.fNative.downs == 2);
   r.fingers({});
   for (int i = 0; i < 6; ++i) r.fingers({{20, 30}});
-  CHECK(r.t.fNative.downs == 3 && r.t.tips == 1);
+  CHECK(r.t.fNative.downs == 3 && r.t.tips == 1 && contactBoosts == before + 2);
   // A finger down while the pen is only connected is a finger: connection alone excludes nothing.
   CHECK(r.t.panel.scanning);
   // The controller sends no finger frame while it sends the pen's: the hand that lay there is still no touch after it.
@@ -810,6 +814,9 @@ static void testInject()
     r.t.fInjectPending = true;
     r.t.playInject(r.t.mc);
   };
+  const unsigned before = contactBoosts;
+  play("80:800,534 40:");
+  CHECK(r.t.fNative.downs == 1 && contactBoosts == before);
   play("16:p800,534 16:p800,534,4000 16:p1600,534,4000 160:");
   std::vector<NXEventExt> e;
   const std::string k = r.kinds(&e);

@@ -75,7 +75,7 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoKeyboard "$P/PianoKeyboard.cp
 # and the display-input notification from PianoDpu (libraries of the descriptor), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix __ZN11IOHIDDevice \
   --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix _IOHIDSystemActivityTickle \
-  --library-prefix _piano_dpu_display_input | cut -c1-160 >&2
+  --library-prefix _piano_gpu_contact_begin --library-prefix _piano_dpu_display_input | cut -c1-160 >&2
 python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
   --json "$D/tooling/k27/kext/PianoKeyboard.json" --out "$D/out/k27/kext/PianoKeyboard.json" --out-root "$D/out"
 echo "$D/out/k27/kext/PianoKeyboard.json"

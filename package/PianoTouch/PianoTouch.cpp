@@ -71,7 +71,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
-#include <PianoGpuBoost.h>   // boost342: each report handed to macOS asks PianoA830 for its input boost (50 ms apart)
+#include <PianoGpuBoost.h>   // Contact onset before HID delivery, legacy hint for pen reports
 extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still picture's 30 Hz at the next frame start
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -755,7 +755,7 @@ class PianoTouch : public IOService {
   void serve();
   FrameResult frame(uint32_t readUs);
   void contacts(uint64_t now);
-  void touches(uint64_t now);
+  void touches(uint64_t now, bool hardware = false);
   void cancelTouches(uint64_t now);
   void publishPen();
   void penStep();
@@ -1601,7 +1601,7 @@ void PianoTouch::contacts(uint64_t now)
 // its lift (TouchNative.h); macOS makes the gestures (scroll, pinch, rotate, smart magnify, long-press right click). Nothing is cancelled
 // when a finger joins. The rotation is latched when the first finger lands, never in the middle of a touch. fScreenLock keeps the
 // delivery and the tracked slots on the same device (the "uuid=" republication swaps it).
-void PianoTouch::touches(uint64_t now)
+void PianoTouch::touches(uint64_t now, bool hardware)
 {
   const bool activeFingers = trackerActive(fTracker, true) != 0;
   if (activeFingers) __atomic_store_n(&fLastContactMs, now, __ATOMIC_RELEASE);
@@ -1629,7 +1629,10 @@ void PianoTouch::touches(uint64_t now)
     }
   } else if (fScreen) {
     NativeOut no;
+    const bool first = hardware && nativeIdle(fNative);
     nativeFrame(fNative, fTracker, fRotation.shown, accepting, no);   // not accepting: cancels what is live, opens nothing
+    // Only a real panel frame opening the first accepted slot. Scripts, retries and releases cannot wake GX.
+    if (first && nativeOpen(fNative)) piano_gpu_contact_begin();
     deliverNative(no);
     nativeCheck("frame");
   } else if (fScreenInputBusy && fScreenReplacing) {
@@ -1849,7 +1852,6 @@ bool PianoTouch::sendNative(const uint8_t *bytes, const NativeSource &source)
   if (rc == kIOReturnOffline) __atomic_add_fetch(&fNativeDropped, 1, __ATOMIC_RELAXED);
   else __atomic_add_fetch(&fNativeSent, 1, __ATOMIC_RELAXED);
   if (rc == kIOReturnSuccess) {
-    gGpuBoost.note();
     if (source.origin == NativeOrigin::finger) {
       pianohid::ActivityContact down[kScreenSlots];
       const unsigned n = screenContacts(bytes, down);
@@ -2294,7 +2296,7 @@ FrameResult PianoTouch::frame(uint32_t readUs)
   fStall.decoded(now, fMatrix->pointCount);
   trackerUpdate(fTracker, fMatrix->points, fMatrix->pointCount, now);
   contacts(now);
-  touches(now);
+  touches(now, true);
   return FrameResult::usable;
 }
 

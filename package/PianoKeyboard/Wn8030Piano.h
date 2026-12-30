@@ -870,6 +870,7 @@ class Pointer {
   void mtRestart() { mt_ = CoverMt(); frameClaim_ = false; tapDisqualified_ = true; }
   unsigned mtFrames() const { return mt_.frames(); }
   unsigned mtGestures() const { return mt_.gestures(); }
+  bool fingerDown() const { return fingers_ != 0 && !ignored_; }
   bool occupied() const { return fingers_ != 0 || pressing_ || second_ || mt_.active(); }
   // A key went down (not a modifier alone): touches starting within typingMs are ignored.
   void keyTyped(uint64_t ms) { lastKeyMs_ = ms; typed_ = true; }
