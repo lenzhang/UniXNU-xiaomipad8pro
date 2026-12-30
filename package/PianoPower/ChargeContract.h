@@ -34,6 +34,17 @@
  * come from UCSI alone; the list must start with vSafe5V, keep fixed objects
  * ascending and before any PPS APDO. A connection or opmode change drops
  * the offer; two cycles without a ready list withdraw it.
+ *
+ * The source's own list when the firmware gives none (W-432, pdo_ask): a PD
+ * sink session published with an RDO and no list, and a whole charger-firmware
+ * cycle after it still read an EMPTY 0x21011. Only then GET_PDOS (partner,
+ * source; read only) is sent to a PPM that does not advertise it: this tablet's
+ * PPM implements the command although bmOptionalFeatures is 0 (adsp.b19,
+ * ppm_proccess_get_pdos_command: complete, length 0 past the end or without a
+ * list). Asked again with every status refresh of the session until the
+ * firmware's list appears. No answer, an error or a malformed page leaves the
+ * session without a list, as before; a timeout ends the asking until the ADSP
+ * link comes up again.
  */
 #ifndef PIANO_CHARGE_CONTRACT_H
 #define PIANO_CHARGE_CONTRACT_H
@@ -153,8 +164,11 @@ typedef struct {
     /* piano-power-pdo-canon (default off): pdo_canon survives a relink like pdo_fallback; offer_canon says the
      * offer in force is not in source object order and was taken by its fixed objects alone (piano_contract_firmware_canon). */
     uint8_t pdo_canon, offer_canon;
+    uint8_t pdo_ask;                 /* PIANO_CONTRACT_ASK_* (see the header comment); NEVER lasts until the link itself comes up again */
+    uint16_t pdo_asks, pdo_empty;    /* unadvertised GET_PDOS sent / those that brought no usable list (saturate) */
     uint16_t offer_canons;           /* offers taken that way (saturates) */
 } PianoChargeContract;
+enum {PIANO_CONTRACT_ASK_NO = 0, PIANO_CONTRACT_ASK_YES = 1, PIANO_CONTRACT_ASK_NEVER = 2};
 enum {PIANO_CONTRACT_PDO_NONE = 0, PIANO_CONTRACT_PDO_UCSI = 1, PIANO_CONTRACT_PDO_FIRMWARE = 2};
 
 /* One firmware triplet as a standard source PDO word: fixed (min == max) in
@@ -255,8 +269,10 @@ static inline void piano_contract_invalidate(PianoChargeContract *c, int error, 
 static inline void piano_contract_link(PianoChargeContract *c, int up) {
     uint32_t generation = c->generation + 1, port_generation = c->port_generation + 1, seq = c->seq;
     uint8_t fallback = c->pdo_fallback, canon = c->pdo_canon;
+    uint16_t asks = c->pdo_asks, empty = c->pdo_empty;
     piano_contract_init(c); c->generation = generation; c->port_generation = port_generation;
     c->seq = seq; c->pdo_fallback = fallback; c->pdo_canon = canon;
+    c->pdo_asks = asks; c->pdo_empty = empty;
     c->linked = (uint8_t)(up != 0); c->wanted = 0;
     c->stage = up ? PianoContractProbe : PianoContractIdle;
 }
@@ -299,6 +315,12 @@ static inline void piano_contract_sample_pdos(PianoChargeContract *c, const uint
                                               int ready, int cycle_complete) {
     uint32_t raw[7]; unsigned i, k; int same; uint8_t canon = 0;
     if (!c->pdo_fallback) return;
+    if (cycle_complete && c->pdo_ask != PIANO_CONTRACT_ASK_NEVER) {
+        if (n) c->pdo_ask = PIANO_CONTRACT_ASK_NO;   /* a list, usable or not: the firmware's own path decides */
+        else if (!c->pdo_ask && c->status_valid && c->last_error == PIANO_CONTRACT_NO_PDOS && c->rdo) {
+            c->pdo_ask = PIANO_CONTRACT_ASK_YES; c->wanted = 1;
+        }
+    }
     if (ready && n && !piano_contract_firmware_pdos(pdo, n, raw)) {
         if (c->pdo_canon && piano_contract_firmware_canon(pdo, n, raw)) canon = 1;
         else {
@@ -375,14 +397,21 @@ static inline void piano_contract_fail(PianoChargeContract *c, int error, int qu
         c->retry_ms = c->sent_ms + 60000;
     }
 }
+/* GET_PDOS to a PPM that does not advertise it: nothing it answers may cost the status it was asked for. */
+static inline int piano_contract_asking(const PianoChargeContract *c) {
+    return !(c->features & 16u) && (c->stage == PianoContractPdos0 || c->stage == PianoContractPdos4);
+}
 static inline void piano_contract_timeout(PianoChargeContract *c, uint64_t now_ms) {
+    if (piano_contract_asking(c)) c->pdo_ask = PIANO_CONTRACT_ASK_NEVER;
     ++c->timeouts; piano_contract_fail(c, PIANO_CONTRACT_TIMEOUT, 1);
     c->retry_ms = now_ms + 60000;
 }
 /* Restart with a cold PPM reset. A retry never restores a previous contract. */
 static inline int piano_contract_restart_quarantine(PianoChargeContract *c) {
+    const int never = c->pdo_ask == PIANO_CONTRACT_ASK_NEVER;
     if (!c->linked || !c->quarantined) return 0;
     piano_contract_link(c, 1);
+    if (never) c->pdo_ask = PIANO_CONTRACT_ASK_NEVER;
     return 1;
 }
 static inline int piano_contract_recover_detach(PianoChargeContract *c) {
@@ -467,6 +496,7 @@ static inline uint32_t piano_contract_next(PianoChargeContract *c, uint64_t now_
         piano_contract_put32(out + 24, (uint32_t)(c->command >> 32));
         c->command_ms = now_ms; c->polls = 0;
         ++c->writes;
+        if (c->stage == PianoContractPdos0 && piano_contract_asking(c) && c->pdo_asks < 65535) ++c->pdo_asks;
         if (c->stage == PianoContractReset) {
             if (!c->reset_ms) c->reset_ms = now_ms;
             ++c->resets;
@@ -479,6 +509,12 @@ static inline void piano_contract_ack_stage(PianoChargeContract *c, unsigned nex
     c->stage = PianoContractAck; c->next_stage = (uint8_t)next;
     c->command = 0x04u | ((uint64_t)1 << 17) | (connector_ack ? (uint64_t)1 << 16 : 0);
     c->wire = 0;
+}
+/* The unadvertised GET_PDOS brought no usable list: the session goes on to its second status read without one. */
+static inline void piano_contract_ask_failed(PianoChargeContract *c) {
+    c->stage_pdos = 0; piano_contract_zero(c->stage_pdo, (unsigned)sizeof(c->stage_pdo));
+    if (c->pdo_empty < 65535) ++c->pdo_empty;
+    piano_contract_ack_stage(c, PianoContractVerify, 0);
 }
 /* A local capability rejection is not a failed PPM command. Drain its
  * COMMAND_COMPLETE before stopping; retrying initialization would reset a
@@ -631,6 +667,11 @@ static inline int piano_contract_receive(PianoChargeContract *c, uint64_t now_ms
      * zero/old CONTROL in a READ. Only the serialized CCI command/ACK
      * completion advances us. Keep the original deadline across CCI=0 polls;
      * a transport timeout still quarantines late, unsequenced responses. */
+    if (piano_contract_asking(c) && (cci & (1u << 31)) && !(cci & (1u << 27)) &&
+        ((cci & ((1u << 25) | (1u << 26) | (1u << 30))) || (c->stage == PianoContractPdos0 && !payload))) {
+        piano_contract_ask_failed(c);
+        return notify_resolved ? 2 : 1;
+    }
     /* Some PPMs advertise PDO details but complete partner GET_PDOS with
      * Not Supported or an empty first page. Drain it before verifying status
      * against the same firmware fallback used by PPMs without PDO details. */
@@ -698,7 +739,7 @@ static inline int piano_contract_receive(PianoChargeContract *c, uint64_t now_ms
         } else {
             /* A new connection or PD session needs a list read after it. */
             if (c->status_valid && (c->connected != ((flags >> 19) & 1u) || c->pd != (((flags >> 16) & 7u) == 3u)))
-                piano_contract_drop_offer(c);
+                { piano_contract_drop_offer(c); if (c->pdo_ask == PIANO_CONTRACT_ASK_YES) c->pdo_ask = PIANO_CONTRACT_ASK_NO; }
             if (c->status_valid && (c->connected != ((flags >> 19) & 1u) ||
                 c->sink != !(flags & (1u << 20)) || c->pd != (((flags >> 16) & 7u) == 3u) || c->rdo != rdo))
                 piano_contract_invalidate(c, PIANO_CONTRACT_CHANGED, 1);
@@ -710,21 +751,25 @@ static inline int piano_contract_receive(PianoChargeContract *c, uint64_t now_ms
             c->stage_pd = (uint8_t)(((flags >> 16) & 7u) == 3u);
             c->stage_pdos = 0; piano_contract_zero(c->stage_pdo, (unsigned)sizeof(c->stage_pdo));
             next = !(c->stage_connected && c->stage_sink && c->stage_pd) ? PianoContractCommit :
-                   (c->features & 16u) ? PianoContractPdos0 : c->pdo_fallback ? PianoContractVerify : PianoContractCommit;
+                   (c->features & 16u) || (c->pdo_ask == PIANO_CONTRACT_ASK_YES && rdo) ? PianoContractPdos0 : c->pdo_fallback ? PianoContractVerify : PianoContractCommit;
         }
     } else if (c->stage == PianoContractPdos0 || c->stage == PianoContractPdos4) {
         unsigned offset = c->stage == PianoContractPdos0 ? 0 : 4;
+        const int asking = piano_contract_asking(c);
         if ((payload & 3u) || payload > (offset ? 12u : 16u) || (!offset && payload < 4)) {
+            if (asking) { piano_contract_ask_failed(c); return notify_resolved ? 2 : 1; }
             piano_contract_fail(c, PIANO_CONTRACT_PAYLOAD, 0); return -1;
         }
         n = payload / 4;
         for (i = 0; i != n; ++i) {
             uint32_t p = piano_contract_u32(message + 4 * i);
+            if (!p && asking) { piano_contract_ask_failed(c); return notify_resolved ? 2 : 1; }
             if (!p) { piano_contract_fail(c, PIANO_CONTRACT_PAYLOAD, 0); return -1; }
             c->stage_pdo[offset + i] = p;
         }
         c->stage_pdos = (uint8_t)(offset + n);
         if (!offset && (c->stage_pdo[0] >> 30 || ((c->stage_pdo[0] >> 10) & 1023u) != 100u || !(c->stage_pdo[0] & 1023u))) {
+            if (asking) { piano_contract_ask_failed(c); return notify_resolved ? 2 : 1; }
             piano_contract_fail(c, PIANO_CONTRACT_PAYLOAD, 0); return -1;
         }
         next = !offset && n == 4 ? PianoContractPdos4 : PianoContractVerify;

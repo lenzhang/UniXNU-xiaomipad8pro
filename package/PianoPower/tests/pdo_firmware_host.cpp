@@ -36,7 +36,9 @@ struct Bench {
   uint32_t fw[7][3] = {{5000, 5000, 3000}, {9000, 9000, 2000}, {3300, 11000, 3000}};
   unsigned fwN = 3;
   unsigned features = 0;          // the PPM's bmOptionalFeatures (16: GET_PDOS)
-  enum {PdosPresent, PdosEmpty, PdosUnsupported} pdoReply = PdosPresent;
+  enum {PdosPresent, PdosEmpty, PdosUnsupported, PdosError, PdosMalformed, PdosSilent} pdoReply = PdosPresent;
+  std::vector<uint32_t> own;      // the source's own words, as this PPM's GET_PDOS returns them (else fw re-encoded)
+  bool ignores9 = false;          // 0x21018 = 9000 is acknowledged and nothing happens (adsp.b19, dpm_request_pd_contract_update)
   bool pd = true, connected = true, fwReady = true;
   bool mcaPdos = false;           // ChargeLink also sees the cycle's 0x21011 list itself (position true), as on the tablet
   bool mcaOwn = false;            // ... a 0x21011 list other than the offered one (mca/mcaN)
@@ -107,9 +109,11 @@ struct Bench {
       case PIANO_CHG_FV: fv = w.value; break;
       case PIANO_CHG_ENABLE: enable = w.value; for (auto &g : packs) g.currentMa = enable ? 300 : 0; break;
       case PIANO_CHG_PD_FIXED: {
+        if (ignores9 && w.value == 9000) break;
         bus = w.value;
         unsigned obj = 1;
         for (unsigned i = 0; i < fwN; ++i) if (fw[i][0] == w.value && fw[i][1] == w.value) obj = i + 1;
+        for (unsigned i = 0; i < own.size(); ++i) if (!(own[i] >> 30) && (own[i] >> 10 & 1023) * 50 == w.value) obj = i + 1;
         if (wrongObject && bus == 9000) obj = wrongObject;
         rdo = wrongPps && bus == 9000 ? ppsRdo(obj) : fixedRdo(obj, bus == 9000 ? fixed9RdoMa : 3000) | 0x03000000u;
         break;
@@ -149,7 +153,15 @@ struct Bench {
           piano_contract_put32(msg + 4, pd && connected ? rdo : 0);
         } else if (command == 0x10) {
           if (pdoReply == PdosUnsupported) cci |= 1u << 25;
-          if (pdoReply == PdosPresent) {
+          if (pdoReply == PdosError) cci |= 1u << 30;
+          if (pdoReply == PdosSilent) cci = 0;
+          if (pdoReply == PdosMalformed) {cci |= 8u << 8; piano_contract_put32(msg, 0x0002d0c8u); piano_contract_put32(msg + 4, 0x0001912cu);}
+          if (pdoReply == PdosPresent && !own.empty()) {
+            const unsigned offset = (control >> 24) & 0xffu, asked = ((control >> 32) & 3u) + 1, size = unsigned(own.size());
+            const unsigned count = offset >= size ? 0 : size - offset < asked ? size - offset : asked;
+            cci |= (count * 4u) << 8;
+            for (unsigned i = 0; i < count; ++i) piano_contract_put32(msg + 4 * i, own[offset + i]);
+          } else if (pdoReply == PdosPresent) {
             const unsigned offset = (control >> 24) & 0xffu;
             const unsigned count = offset ? fwN - offset : (fwN < 4 ? fwN : 4);
             cci |= (count * 4u) << 8;
@@ -307,6 +319,7 @@ static void fiveVoltContract() {
 
 static void withdrawal() {
   Bench b(true, 1);
+  b.pdoReply = Bench::PdosEmpty;   // the list is gone for the PPM too (else its GET_PDOS answer would carry the session: emptyListsPpsSource)
   for (unsigned i = 0; i < 14 && b.link.st.hv != PIANO_CHG_HV_ON; ++i) b.tick();
   CHECK(b.link.st.hv == PIANO_CHG_HV_ON);
   // one cycle without SNK_Ready (a renegotiation) keeps the offer and the session
@@ -647,7 +660,96 @@ static void ladderOrder() {
   }
 }
 
+// W-432, a user's report (v1.3.2): a PPS source at 5 V, RDO 0x6301f464 (object 6, 5000 mV, 5000 mA), the PPM's PDO details not
+// advertised and 0x21011 read empty. The session stayed at 5 V, 1700 mA. The source's words are made up around the known RDO.
+static constexpr uint32_t kReportRdo = 0x6301f464u;
+static std::vector<uint32_t> reportSource() {
+  const auto fixed = [](unsigned mv, unsigned ma) {return mv / 50 << 10 | ma / 10;};
+  return {0x0a000000u | fixed(5000, 3000), fixed(9000, 3000), fixed(12000, 3000), fixed(15000, 3000), fixed(20000, 5000),
+          3u << 30 | 110u << 17 | 33u << 8 | 100u};
+}
+static Bench reportBench(int32_t type) {
+  Bench b(true, 1, true, true);
+  b.rdo = kReportRdo; b.type = type; b.mcaPdos = true; b.fwN = 0; b.fwReady = false; b.own = reportSource();
+  return b;
+}
+static void emptyListsPpsSource() {
+  // before the list is known: no contract, no voltage request, GET_PDOS not sent on the first status
+  for (const int32_t type : {PIANO_CHG_T_PPS, PIANO_CHG_T_PD, PIANO_CHG_T_UNKNOWN, PIANO_CHG_T_DCP, PIANO_CHG_T_TYPEC, PIANO_CHG_T_FLOAT}) {
+    Bench b = reportBench(type);
+    b.observe(); b.decide();
+    CHECK(b.contract.rdo == kReportRdo && !b.contract.valid && b.contract.last_error == PIANO_CONTRACT_NO_PDOS && !b.pdoQueries);
+    b.tick();
+    CHECK(b.pdoQueries == 2 && b.contract.pdo_asks == 1 && !b.contract.pdo_empty);   // objects 1-4, then the rest
+    CHECK(b.contract.valid && b.contract.pdos == 6 && b.contract.pdo_origin == PIANO_CONTRACT_PDO_UCSI);
+    CHECK(b.contract.object == 6 && b.contract.protocol == PIANO_CONTRACT_PPS && b.contract.mv == 5000 && b.contract.ma == 5000);
+    CHECK(b.link.in.type == (type == PIANO_CHG_T_PD ? PIANO_CHG_T_PD : PIANO_CHG_T_PPS));
+    CHECK(b.link.in.fixed9_ma == 3000 && b.link.in.fixed9_object == 2);
+    for (unsigned i = 0; i < 12 && b.link.st.hv != PIANO_CHG_HV_ON; ++i) b.tick();
+    CHECK(b.link.st.hv == PIANO_CHG_HV_ON && b.voltageRequests == 1 && b.wrote(PIANO_CHG_PD_FIXED, 9000) && !b.count(PIANO_CHG_PPS));
+    CHECK(b.bus == 9000 && b.contract.valid && b.contract.object == 2 && b.contract.mv == 9000 && b.icl > 500 && b.icl <= 2500);
+    for (unsigned i = 0; i < 20; ++i) b.tick();
+    CHECK(b.link.st.hv == PIANO_CHG_HV_ON && b.voltageRequests == 1 && b.bus == 9000);   // the list stays known while it is asked
+  }
+  // the firmware's UCSI has no list either, or answers badly: today's 5 V session, the status kept, no request; asked again
+  for (const auto reply : {Bench::PdosEmpty, Bench::PdosUnsupported, Bench::PdosError, Bench::PdosMalformed}) {
+    Bench b = reportBench(PIANO_CHG_T_PPS); b.pdoReply = reply;
+    for (unsigned i = 0; i < 10; ++i) b.tick();
+    CHECK(!b.contract.valid && b.contract.status_valid && b.contract.last_error == PIANO_CONTRACT_NO_PDOS && !b.contract.quarantined);
+    CHECK(!b.voltageRequests && b.bus == 5000 && b.pdoQueries >= 5 && b.contract.pdo_empty == b.contract.pdo_asks);
+    b.pdoReply = Bench::PdosPresent;   // the list turns up later in the same session
+    for (unsigned i = 0; i < 12 && b.link.st.hv != PIANO_CHG_HV_ON; ++i) b.tick();
+    CHECK(b.link.st.hv == PIANO_CHG_HV_ON && b.bus == 9000);
+  }
+  // no answer: one quarantine, then the status goes on without the question until the link itself comes up again
+  Bench n = reportBench(PIANO_CHG_T_PPS); n.pdoReply = Bench::PdosSilent;
+  for (unsigned i = 0; i < 40; ++i) {if (n.contract.quarantined) n.wire(); n.tick();}   // wire: the owner's timer ends the quarantine
+  CHECK(n.contract.pdo_asks == 1 && n.contract.pdo_ask == PIANO_CONTRACT_ASK_NEVER);
+  CHECK(n.contract.status_valid && n.contract.pd && !n.contract.valid && !n.voltageRequests);
+  piano_contract_link(&n.contract, 1);
+  CHECK(n.contract.pdo_ask == PIANO_CONTRACT_ASK_NO);
+  // the request for 9 V is acknowledged and ignored: back to 5 V after the settle time, never a second request, the 5 V contract's current
+  Bench g = reportBench(PIANO_CHG_T_PPS); g.ignores9 = true;
+  for (unsigned i = 0; i < 30; ++i) g.tick();
+  CHECK(g.voltageRequests == 1 && g.link.st.hv == PIANO_CHG_HV_BLOCKED && g.bus == 5000 && g.contract.mv == 5000);
+  CHECK(g.icl > 1500 && g.icl <= 3000);
+  // a source with exactly four objects: the second page is empty and ends the list
+  Bench f = reportBench(PIANO_CHG_T_PPS);
+  f.own.resize(3); f.own.push_back(reportSource().back()); f.rdo = 0x4301f464u;
+  for (unsigned i = 0; i < 12 && f.link.st.hv != PIANO_CHG_HV_ON; ++i) f.tick();
+  CHECK(f.contract.pdos == 4 && f.link.st.hv == PIANO_CHG_HV_ON && f.bus == 9000);
+  // no 9 V object at all: 5 V, no request
+  Bench v = reportBench(PIANO_CHG_T_PPS);
+  v.own = {reportSource()[0]}; v.rdo = fixedRdo(1, 3000);
+  for (unsigned i = 0; i < 12; ++i) v.tick();
+  CHECK(v.contract.valid && !v.voltageRequests && v.bus == 5000 && v.icl > 1500 && v.icl <= 3000);
+  // a 6 A APDO: the request does not decode, the source's own list still names fixed 9 V (the list session, VBUS measured)
+  for (const int32_t type : {PIANO_CHG_T_PPS, PIANO_CHG_T_UNKNOWN}) {
+    Bench a = reportBench(type);
+    a.own.back() = 3u << 30 | 110u << 17 | 33u << 8 | 120u;
+    a.observe(); a.mcaCycle(); a.observe(); a.decide();
+    CHECK(!a.contract.valid && a.contract.last_error == PIANO_CONTRACT_RDO && (a.link.in.valid & PIANO_CHG_IN_PD_UNMAPPED));
+    CHECK(a.link.in.pdos == 6 && a.link.in.type == (type == PIANO_CHG_T_PPS ? PIANO_CHG_T_PPS : PIANO_CHG_T_PD));
+  }
+  // the firmware's list turns up: it decides again, GET_PDOS stops
+  Bench l = reportBench(PIANO_CHG_T_PPS);
+  l.tick(); l.tick();
+  const unsigned asked = l.pdoQueries;
+  CHECK(asked && l.contract.pdo_origin == PIANO_CONTRACT_PDO_UCSI);
+  l.fwN = 3; l.fwReady = true; l.rdo = fixedRdo(1, 3000);
+  for (unsigned i = 0; i < 4; ++i) l.tick();
+  CHECK(l.pdoQueries == asked && l.contract.pdo_origin == PIANO_CONTRACT_PDO_FIRMWARE && !l.contract.pdo_ask);
+  // a detach ends the session's question; the option off never asks
+  Bench d = reportBench(PIANO_CHG_T_PPS);
+  d.tick(); d.tick(); d.connected = false; d.pd = false; d.now += 5000; d.observe();
+  CHECK(!d.contract.connected && !d.contract.pdo_ask && !d.contract.valid);
+  Bench o(false, 1, true, true); o.rdo = kReportRdo; o.mcaPdos = true; o.fwN = 0; o.own = reportSource();
+  for (unsigned i = 0; i < 6; ++i) o.tick();
+  CHECK(!o.pdoQueries && !o.contract.valid && !o.voltageRequests);
+}
+
 int main() {
+  emptyListsPpsSource();
   ladderOrder();
   mippsVendorObject();
   cpFirst2Replay();
