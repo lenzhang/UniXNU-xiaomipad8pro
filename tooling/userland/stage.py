@@ -1259,12 +1259,29 @@ def blob_sha(path):
     return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
 
 
+_COMMIT = None
+
+
+def bundle_commit(f):
+    """The commit the desktop app scripts write into their bundle's sealed VERSION: an input of every file of the bundle. Without it, a
+    program cached at one commit met the seal of the next, and the bundle did not verify (v1.3.3, 12-31)."""
+    global _COMMIT
+    if f['build'] != 'script' or not desktop_destination(f['dest']):
+        return ''
+    if _COMMIT is None:
+        r = sh(['git', '-C', str(D), 'rev-parse', '--short=10', 'HEAD'], timeout=60, capture_output=True, text=True)
+        _COMMIT = r.stdout.strip() if r.returncode == 0 else ''
+    return _COMMIT
+
+
 def unit_key(f, inputs):
     """A compiled file's cache key: its unit, build recipe and output, its inputs' Git blob SHAs, and the toolchain."""
     parts = [f['unit'], f['name'], f['build'], f['arch'], f['min_os'], f.get('output') or '',
              *f['cflags'], *f['frameworks'], toolchain()]
     if f['build'] == 'script':
         parts += ['command', *f['command']]
+    if commit := bundle_commit(f):
+        parts += ['commit', commit]
     for path in inputs:
         parts += [rel(path), blob_sha(path)]
     return hashlib.sha256('\n'.join(parts).encode()).hexdigest()
@@ -1292,6 +1309,7 @@ def build_file(f, build_dir):
         if not inputs:
             raise SystemExit(f'{f["dest"]}: no file matches its inputs {f["inputs"]}')
     h = hashlib.sha256(json.dumps([command if f['build'] == 'script' else command[:-1], toolchain()]).encode())
+    h.update(bundle_commit(f).encode())
     for path in inputs:
         h.update(rel(path).encode() + b'\0' + path.read_bytes())
     stamp = h.hexdigest()
@@ -1312,7 +1330,7 @@ def build_file(f, build_dir):
             return out
     except (OSError, ValueError, KeyError):
         pass
-    produced = D / f['output'] if f['build'] == 'script' else out
+    produced, made = D / f['output'] if f['build'] == 'script' else out, None
     if f['build'] == 'script' and desktop_destination(f['dest']):
         script_output = D / command[-1]
         if produced.is_relative_to(script_output):
@@ -1321,9 +1339,15 @@ def build_file(f, build_dir):
             private_output = build_dir / '.desktop-bundles' / script_output.name
             produced = private_output / produced.relative_to(script_output)
             command = [*command[:-1], str(private_output)]
+            made = private_output.with_name(private_output.name + '.stamp')   # which inputs the whole bundle there was made from
+    ready = made is not None and produced.is_file() and made.is_file() and made.read_text() == stamp
+    if made is not None and not ready:
+        made.unlink(missing_ok=True)
     log = out.with_name(out.name + '.log')
     with log.open('w') as handle:
-        if f['build'] == 'cc' and f['arch'] == FAT_ARCH:
+        if ready:
+            result = subprocess.CompletedProcess(command, 0)   # another row of this bundle ran the script: one run, one seal
+        elif f['build'] == 'cc' and f['arch'] == FAT_ARCH:
             # one thin file per slice (the same command with -arch each), lipo, then one ad hoc signature over the fat file
             slices = []
             result = None
@@ -1349,6 +1373,8 @@ def build_file(f, build_dir):
     if f['build'] == 'script':
         if not produced.is_file():
             raise SystemExit(f'{f["dest"]}: {shlex.join(command)} made no {f["output"]}')
+        if made is not None:
+            made.write_text(stamp)
         shutil.copyfile(produced, out)
         os.chmod(out, 0o755)
     digest, mode = sha(out.read_bytes()), out.stat().st_mode & 0o777

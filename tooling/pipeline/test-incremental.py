@@ -154,6 +154,29 @@ class UnitCache(unittest.TestCase):
         self.assertEqual(self.built(), ['out/a', 'out/b', 'out/a', 'out/a', 'out/b'], 'a new SDK version misses the cache')
         self.assertTrue(list((self.top / 'units').iterdir()))
 
+    def test_every_file_of_an_app_comes_from_one_run_at_one_commit(self):
+        """An app's seal covers the commit in its VERSION: a program cached at one commit must not meet the seal of the next."""
+        self.write('app.sh', '#!/bin/bash\nset -e\nc=$1/PianoMonitor.app/Contents\nmkdir -p "$c/MacOS" "$c/Resources"\necho run >> history.log\n'
+                             'for f in MacOS/PianoMonitor Resources/VERSION; do cat commit src/a.txt > "$c/$f"; done\n')
+
+        def rows():
+            return [dict(self.file('a'), name=name.rpartition('/')[2], dest='/Applications/PianoMonitor.app/Contents/' + name,
+                         command=['bash', 'app.sh', 'out/app'], output='out/app/PianoMonitor.app/Contents/' + name,
+                         inputs=['src/a.txt', 'app.sh']) for name in ('MacOS/PianoMonitor', 'Resources/VERSION')]
+
+        def build(commit, only=slice(None)):
+            self.write('commit', commit + '\n')
+            self.stage._COMMIT = commit
+            return [self.stage.build_file(f, self.top / 'build').read_text() for f in rows()[only]]
+
+        build('one', slice(1))   # stopped after the program
+        self.assertEqual(build('two'), ['two\na1\n'] * 2)
+        self.assertEqual(self.built(), ['run', 'run'], 'one run makes both files')
+        self.assertEqual(build('two'), ['two\na1\n'] * 2)
+        self.write('src/a.txt', 'a2\n')
+        self.assertEqual(build('two'), ['two\na2\n'] * 2)
+        self.assertEqual(self.built(), ['run'] * 3)
+
 
 class Ccache(unittest.TestCase):
     def setUp(self):

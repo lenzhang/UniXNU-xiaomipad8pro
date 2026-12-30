@@ -98,8 +98,8 @@ Stock HyperOS cannot write the flag, so a default that skipped the menu had no w
 
 1. DEFAULT = Android and no one-shot: the selector starts the FD, and its decision record names target 6 (`PIANO_TARGET_ANDROID_MENU`). Target 1
    still means "the stock kernel, now".
-2. The FD's menu preselects the ESP's `android` action. It keeps the ESP's countdown; a `timeout = 0` becomes 3 seconds. Any key stops the
-   countdown for good, volume keys choose another system, power confirms.
+2. The FD's menu preselects the ESP's `android` action. It keeps the ESP's countdown; a `timeout = 0` becomes 3 seconds. A key stops the
+   countdown; volume keys choose another system, power confirms. After 15 seconds without a key the countdown starts again.
 3. With no key pressed the action runs: it writes `once-android` (`0xE5`), reads it back and restarts. The selector consumes the one-shot (the
    byte is `0xE4` again) and starts the stock kernel directly. The next start shows the menu again. A cold start of HyperOS therefore
    passes the selector twice.
