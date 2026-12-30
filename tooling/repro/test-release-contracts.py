@@ -154,15 +154,17 @@ class ManifestContracts(unittest.TestCase):
                     # Generator rule (stage.py, ca213925c "Preserve resource seals of staged userland
                     # bundles"): launchd jobs incl. the Monitor-bundled agents are 0644 plists (launchd
                     # refuses any other), bundle Contents data (Info.plist, PkgInfo, Resources, the
-                    # _CodeSignature seal) is 0644, and only directly-executed payloads
-                    # (/usr/local/libexec, /usr/local/bin, Contents/MacOS) are 0755.
+                    # _CodeSignature seal) and preference plists are 0644, and only directly-executed payloads
+                    # (/usr/local/libexec with piano-update's piano-esp-fat, /usr/local/bin, Contents/MacOS) are 0755.
                     data_file = (dest == USB_HELPER or dest.startswith('/usr/local/share/piano/wallpaper/')
                                  or dest == LIBEXEC + 'piano-spotlight-plist.pl'
                                  or dest in (LIBEXEC + 'piano-disabled-jobs', LIBEXEC + 'piano-restored-jobs', stage.NPU_SKEL)
-                                 or dest.startswith((LIBEXEC + 'piano-update/', '/private/etc/', '/Library/Displays/', '/usr/local/include/'))
+                                 or (dest.startswith(LIBEXEC + 'piano-update/') and dest != LIBEXEC + 'piano-update/piano-esp-fat')
+                                 or dest.startswith(('/private/etc/', '/Library/Displays/', '/Library/Preferences/', '/usr/local/include/'))
                                  or stage.BUNDLED_AGENT.fullmatch(dest)
                                  or stage.view_job(dest)
-                                 or (dest.startswith(('/Applications/', '/Library/PreferencePanes/', '/Library/Input Methods/'))
+                                 or (dest.startswith(('/Applications/', '/Library/PreferencePanes/', '/Library/Input Methods/',
+                                                       '/Library/Security/SecurityAgentPlugins/'))
                                      and '/Contents/' in dest and '/Contents/MacOS/' not in dest))
                     job = entry['kind'] in ('agent', 'daemon')
                     self.assertEqual(entry['mode'], '0644' if job or data_file else '0755')
