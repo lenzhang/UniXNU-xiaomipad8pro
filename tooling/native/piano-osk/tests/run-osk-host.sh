@@ -132,8 +132,9 @@ fault 'the keyboard slides away over another session' TouchKeyboard.m 'for (Touc
     [self takeAway];' 'for (TouchBoard *board in boards) board.deaf = YES; [self letGo]; [self settleAfter:0];'
 fault 'up on waking onto a locked screen in manual mode' TouchKeyboard.m 'if (screenIsLocked() && rise.mode != OSK_ALWAYS) rise.up = false;' ''
 fault 'holding the hide key does not split the keyboard' TouchKeyboard.m 'split = !split;' ''
-fault 'the keys drawn again each time the keyboard comes up' TouchKeyboard.m 'fabs(is.size.width - at.size.width) < 1 &&' 'false &&'
-fault 'the keys drawn again because AppKit rounds the frame' TouchKeyboard.m 'fabs(is.size.height - at.size.height) < 1) return;' 'is.size.height == at.size.height) return;'
+fault 'the keys drawn again each time the keyboard comes up' TouchKeyboard.m 'if (NSEqualRects(panel.frame, rounded)) return;' ''
+fault 'the keys drawn again because AppKit rounds the frame' TouchKeyboard.m 'NSEqualRects(panel.frame, rounded)' 'NSEqualRects(panel.frame, at)'
+fault 'a one-point move down lost to rounding' TouchKeyboard.m 'floor(at.origin.y)' 'ceil(at.origin.y)'
 fault 'the hidden half laid out with the whole keyboard' TouchKeyboard.m 'if (halves) {
                 at.' 'if (true) {
                 at.'

@@ -858,12 +858,11 @@ static Keyboard *keyboard;
     else [quickPill hide];
 }
 
-// Lays the keys out and draws them before it returns, so not for a window that is there: the keyboard comes up with the window that has
-// the text, and both slide at once. AppKit keeps whole points of the frame it is given. Another part or the floating bar draws itself.
+// setFrame:display: lays the keys out and draws them synchronously. Compare in the whole points AppKit
+// keeps for a borderless panel. A symmetric tolerance misses a move from e.g. y=20.7 (20) to 19.7 (19).
 static void place(NSPanel *panel, NSRect at) {
-    const NSRect is = panel.frame;
-    if (fabs(is.origin.x - at.origin.x) < 1 && fabs(is.origin.y - at.origin.y) < 1 &&
-        fabs(is.size.width - at.size.width) < 1 && fabs(is.size.height - at.size.height) < 1) return;
+    const NSRect rounded = NSMakeRect(floor(at.origin.x), floor(at.origin.y), ceil(at.size.width), ceil(at.size.height));
+    if (NSEqualRects(panel.frame, rounded)) return;
     [panel setFrame:at display:YES];
 }
 

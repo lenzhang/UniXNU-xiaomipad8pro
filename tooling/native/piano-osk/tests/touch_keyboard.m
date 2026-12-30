@@ -246,6 +246,7 @@ static unsigned placed, rightPlaced;
 - (BOOL)isSplit;
 - (BOOL)isFloating;
 - (BOOL)isAtTop;
+- (void)setTestCaret:(NSRect)rect;
 - (BOOL)isShown;
 - (PianoQuickPill *)quickPillNow;
 - (PianoTouchAssist *)touchAssistNow;
@@ -261,9 +262,22 @@ static unsigned placed, rightPlaced;
 - (BOOL)isSplit { return split; }
 - (BOOL)isFloating { return floating; }
 - (BOOL)isAtTop { return atTop; }
+- (void)setTestCaret:(NSRect)rect { caret = rect; [self settleAfter:0]; }
 - (BOOL)isShown { return shown; }
 - (PianoQuickPill *)quickPillNow { return quickPill; }
 - (PianoTouchAssist *)touchAssistNow { return touchAssist; }
+@end
+
+@interface TestScreen : NSObject
+@property NSRect frame, visibleFrame;
+@end
+@implementation TestScreen
+@end
+@interface TestKeyboard : Keyboard
+@property(strong) TestScreen *testScreen;
+@end
+@implementation TestKeyboard
+- (NSScreen *)builtinScreen { return (NSScreen *)self.testScreen ?: [super builtinScreen]; }
 @end
 
 @interface FakeTextClient : NSObject <IMKTextInput>
@@ -509,7 +523,7 @@ static void testSplit(Keyboard *k, NSData *abc) {
     [k.allBoards[0] lift:@"thumb" at:20 + NSEvent.doubleClickInterval + 0.1];
     assert(k.isSplit && [hostDefaults[@"split"] boolValue]);
     assert([hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"split"]);
-    if (NSScreen.screens.firstObject.frame.size.width > NSScreen.screens.firstObject.frame.size.height) {
+    if (NSWidth(k.builtinScreen.frame) > NSHeight(k.builtinScreen.frame)) {
         assert(onScreen && rightOnScreen);
         assert(k.allBoards[0].part == kTouchLeftHalf && k.allBoards[1].part == kTouchRightHalf);
         assert(NSMaxX(k.allWindows[0].frame) < NSMinX(k.allWindows[1].frame));
@@ -523,12 +537,15 @@ static void testSplit(Keyboard *k, NSData *abc) {
         assert(!k.isSplit && ![hostDefaults[@"split"] boolValue]);
         assert([hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"mode"] isEqual:@"docked"]);
         assert(onScreen && !rightOnScreen && k.allBoards[0].part == kTouchWhole);
+    } else {
+        assert(!rightOnScreen && k.board.part == kTouchWhole);
+        [k applyModeCommand:TOUCH_CMD_DOCKED];
     }
 }
 
 // The keys are laid out and drawn when the keyboard's place or shape changes, not each time it comes up; the right half only when there is one.
 static void testPlacedOnce(Keyboard *k) {
-    const NSRect screen = NSScreen.screens.firstObject.frame;
+    const NSRect screen = k.builtinScreen.frame;
     const BOOL landscape = screen.size.width > screen.size.height;
     void (^const again)(void) = ^{
         for (unsigned i = 0; i < 3; ++i) {
@@ -554,7 +571,11 @@ static void testPlacedOnce(Keyboard *k) {
     place(k.window, odd), place(k.window, odd);
     assert(!NSEqualRects(k.window.frame, odd) && placed == 2);
     place(k.window, NSOffsetRect(odd, 0, 1));
-    assert(placed == 3);
+    assert(placed == 3 && NSMinY(k.window.frame) == 21);
+    place(k.window, odd);
+    assert(placed == 4 && NSMinY(k.window.frame) == 20);
+    place(k.window, NSMakeRect(9.3, 20.7, 712.4, 427.7));
+    assert(placed == 5 && NSEqualRects(k.window.frame, NSMakeRect(9, 20, 713, 428)));
     place(k.window, docked);
     placed = 1;
 
@@ -577,6 +598,37 @@ static void testPlacedOnce(Keyboard *k) {
     [k applyModeCommand:TOUCH_CMD_DOCKED], finishSlide(k);
     assert(!k.isSplit && placed == (landscape ? 1 : 0) && rightPlaced == (landscape ? 1 : 0) && k.board.part == kTouchWhole);
     assert(NSWidth(k.window.frame) == ceil(screen.size.width));
+}
+
+// Rotate with split requested, then change resolution and the built-in display's position on the desktop.
+static void testScreenChanges(TestKeyboard *k) {
+    TestScreen *s = k.testScreen = [TestScreen new];
+    s.frame = s.visibleFrame = NSMakeRect(0, 0, 1440, 901);
+    [k applyModeCommand:TOUCH_CMD_SPLIT];
+    for (NSValue *value in @[[NSValue valueWithRect:s.frame], [NSValue valueWithRect:NSMakeRect(0, 0, 901, 1440)],
+                             [NSValue valueWithRect:s.frame], [NSValue valueWithRect:NSMakeRect(0, 0, 901, 1440)],
+                             [NSValue valueWithRect:NSMakeRect(-1280, -100, 1280, 803)]]) {
+        s.frame = s.visibleFrame = value.rectValue;
+        [k screenChanged];
+        const BOOL halves = NSWidth(s.frame) > NSHeight(s.frame);
+        assert(onScreen && rightOnScreen == halves && k.board.part == (halves ? kTouchLeftHalf : kTouchWhole));
+        assert(NSMinX(k.window.frame) == NSMinX(s.frame) && NSMaxX(k.visibleKeyboardFrame) == NSMaxX(s.frame));
+        [k setTestCaret:NSMakeRect(NSMidX(s.frame), NSMinY(s.frame) + 10, 0, 18)];
+        assert(k.isAtTop && NSMaxY(k.window.frame) == NSMaxY(s.visibleFrame));
+        if (halves) assert(NSMaxY(k.allWindows[1].frame) == NSMaxY(s.visibleFrame));
+        s.visibleFrame = NSMakeRect(NSMinX(s.frame), NSMinY(s.frame), NSWidth(s.frame), NSHeight(s.frame) - 1);
+        [k screenChanged];
+        assert(NSMaxY(k.window.frame) == NSMaxY(s.visibleFrame));
+        if (halves) assert(NSMaxY(k.allWindows[1].frame) == NSMaxY(s.visibleFrame));
+        [k setTestCaret:NSZeroRect];
+        assert(!k.isAtTop && NSMinY(k.window.frame) == NSMinY(s.frame));
+    }
+    [k applyModeCommand:TOUCH_CMD_FLOATING];
+    assert(k.board.floating && !rightOnScreen && NSContainsRect(s.visibleFrame, k.window.frame));
+    k.testScreen = nil;
+    [k screenChanged];
+    assert(NSContainsRect(k.builtinScreen.visibleFrame, k.window.frame));
+    [k applyModeCommand:TOUCH_CMD_DOCKED];
 }
 
 static void flickKeyOn(TouchBoard *board, NSString *finger, unsigned key, CGFloat dy) {
@@ -632,7 +684,7 @@ static void testFloatingPinchFlicksAndPill(Keyboard *k, NSData *abc) {
     assert([hostCfPrefs[@PIANO_OSK_SHARED_PREF_DOMAIN][@"modeCode"] isEqual:@2]);
     assert(onScreen && !rightOnScreen && idle(k));
     assert(NSWidth(k.window.frame) >= kTouchMiniMinWidth && NSWidth(k.window.frame) <= kTouchMiniMaxWidth);
-    NSScreen *scr = NSScreen.screens.firstObject;
+    NSScreen *scr = k.builtinScreen;
     if (scr) {
         assert(NSMinX(k.window.frame) >= NSMinX(scr.visibleFrame) && NSMaxX(k.window.frame) <= NSMaxX(scr.visibleFrame));
         assert(NSMinY(k.window.frame) >= NSMinY(scr.visibleFrame) && NSMaxY(k.window.frame) <= NSMaxY(scr.visibleFrame));
@@ -809,7 +861,8 @@ int main(void) {
         sent = [NSMutableArray new];
         NSArray *all = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)@{(__bridge id)kTISPropertyInputSourceID: @"com.apple.keylayout.ABC"}, true));
         NSData *abc = (__bridge NSData *)TISGetInputSourceProperty((__bridge TISInputSourceRef)all[0], kTISPropertyUnicodeKeyLayoutData);
-        Keyboard *k = keyboard = [Keyboard new];
+        TestKeyboard *k = [TestKeyboard new];
+        keyboard = k;
         [k useLayout:abc composes:NO];
         [k.window setFrame:NSMakeRect(0, 0, 1600, 427) display:NO];
         const NSTimeInterval hold = holdDelay() + 0.1;
@@ -858,6 +911,7 @@ int main(void) {
         testModesFocusAndScreenshot(k, abc);
         testSplit(k, abc);
         testPlacedOnce(k);
+        testScreenChanges(k);
         testFloatingPinchFlicksAndPill(k, abc);
         testLoginWindowAndLockedStart();
         puts("touch keyboard PASS");
