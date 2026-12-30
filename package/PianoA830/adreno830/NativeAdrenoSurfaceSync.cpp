@@ -242,7 +242,7 @@ template<class Use> bool withRecord(IOSurface *surface,Use use)
     return record!=nullptr;
 }
 
-/* The two rare steps of a write have their own frames: the usual Submit does not save registers for them. */
+/* These steps of a write have their own frames: a Submit that only reads surfaces does not save registers for them. */
 __attribute__((noinline)) void writtenScanout(NativeAdrenoScanoutUse &use,bool same_writer)
 {
     IOLockLock(gLock);
@@ -257,25 +257,32 @@ __attribute__((noinline)) void makeCurrent(IOSurfaceDeviceCache *cache)
     cache->processorDataUpdated(false);
     count(gStats.made_current);
 }
-__attribute__((noinline)) void written(IOSurfaceDeviceCache *cache,Record *record,uint32_t fence,uint32_t source)
+__attribute__((noinline)) void written(IOSurfaceDeviceCache *cache,Record *record,uint32_t fence,bool named,uint32_t source)
 {
     const int self=proc_selfpid();
     const int last=__atomic_exchange_n(&record->writer,self,__ATOMIC_RELAXED);
     if(record->scanout.used())writtenScanout(record->scanout,!last || last==self);
+    /* Becoming current moves the surface's seeds: once for each job that names it as written (NativeAdrenoSurfaceSync.h). A job that names
+     * it twice (two planes, two imports) is one write. */
+    const bool moves=named && __atomic_load_n(&record->fences.write,__ATOMIC_RELAXED)!=fence;
     record->fences.submitted(fence,true);
-    /* Only on a change: becoming current moves the surface's seeds, which the display compares before it scans a surface out. */
-    if(record->surface->getCurrentDeviceCache()!=cache)makeCurrent(cache);
+    if(moves || record->surface->getCurrentDeviceCache()!=cache)makeCurrent(cache);
     if(!source)return;
     /* The connection mount() marked is the reader (NativeAdrenoUserClient::setRenderServer): an app that reads its own surface is not. */
     if((source&NativeAdrenoRingSourceMask)==NativeAdrenoRingSourceRender)native_adreno_frame_ledger.covered(record->frames,fence);
     else native_adreno_frame_ledger.wrote(record->frames,source>>NativeAdrenoRingRowShift,fence);
 }
 /* A job holds many surfaces and writes one or two: holding one stays without a stack frame. */
-void submitted(void *surface,uint32_t fence,bool write,uint32_t source)
+void submitted(void *surface,uint32_t fence,NativeAdrenoSurfaceUse use,uint32_t source)
 {
     auto *cache=static_cast<IOSurfaceDeviceCache *>(surface);
     Record *record=recordOf(cache);
-    if(write) {written(cache,record,fence,source);return;}
+    using Use=NativeAdrenoSurfaceUse;
+    /* Nothing is left to say of a surface that this job has already named as written. */
+    if(use==Use::Writes || (use==Use::MayWrite && __atomic_load_n(&record->fences.write,__ATOMIC_RELAXED)!=fence)) {
+        written(cache,record,fence,use==Use::Writes,source);
+        return;
+    }
     record->fences.submitted(fence,false);
     if(source)native_adreno_frame_ledger.read(record->frames,fence);
 }

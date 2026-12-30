@@ -314,7 +314,7 @@ void lastWriter()
     EXPECT(hostSurfaces.live_caches==1 && !surface->current && returnsAtOnce(surface));
     const uint32_t first=a.submit({{bo,true}}),last=a.submit({{bo,true}});
     EXPECT(surface->registry_id==accelerator.id);
-    EXPECT(surface->current && surface->seed==1 && surface->volatileKeepsPixels());   /* the seed moved once for two jobs */
+    EXPECT(surface->current && surface->seed==2 && surface->volatileKeepsPixels());   /* the seed moved for each job */
     {
         Locker reader(surface);
         EXPECT(reader.waits());
@@ -328,7 +328,7 @@ void lastWriter()
     EXPECT(!surface->current && returnsAtOnce(surface) && returnsAtOnce(surface,false));
     /* The next frame arms it again. */
     const uint32_t next=a.submit({{bo,true}});
-    EXPECT(surface->current && surface->seed==2);
+    EXPECT(surface->current && surface->seed==3);
     {
         Locker one(surface),two(surface),three(surface,false);
         EXPECT(one.waits() && !two.done() && !three.done());
@@ -340,6 +340,51 @@ void lastWriter()
     a.exit();
     EXPECT(!hostSurfaces.live_caches && surface->references==1);
     surface->asSurface()->release();
+}
+
+/* IOSurfaceGetSeed as the system's own GPU driver moves it (M5 Pro, macOS 27.2, render, blit and compute): by one for each command
+ * buffer that writes the surface, before its Submit returns, whether or not a CPU lock came between; never for a job that reads it. A
+ * client that compares seeds must see every frame of a video or a preview that no CPU touches. */
+void seeds()
+{
+    auto *surface=hostSurfaces.create(11,{TaskA,TaskB}),*other=hostSurfaces.create(12,{TaskA});
+    Process a(TaskA,0),b(TaskB,1);
+    const uint64_t bo=a.surface(11),plane=a.surface(11),second=a.surface(12),seen=b.surface(11);
+    EXPECT(!surface->seed && !other->seed);                /* an import writes nothing */
+    uint32_t last=0;
+    for(unsigned frame=1;frame<=5;++frame) {
+        last=a.submit({{bo,true}});
+        EXPECT(surface->seed==frame && surface->current && surface->volatileKeepsPixels() && !other->seed);
+    }
+    for(unsigned i=0;i<3;++i)last=b.submit({{seen,false}});   /* a compositor samples it */
+    EXPECT(surface->seed==5);
+    gpu->complete(last);
+    EXPECT(surface->seed==5);                              /* neither retirement nor a read lock is a write */
+    EXPECT(returnsAtOnce(surface) && surface->seed==5);
+    last=a.submit({{bo,true},{plane,true}});               /* two imports of one surface in one job: one write */
+    EXPECT(surface->seed==6 && !other->seed);
+    last=a.submit({{bo,true},{second,true}});
+    EXPECT(surface->seed==7 && other->seed==1);
+    last=b.submit({{seen,true}});                          /* another process writes it */
+    EXPECT(surface->seed==8);
+    /* A job without a complete manifest (the compute engine's): a write it names is a write. What it may have written only holds a
+     * locker, however many such jobs there are: the program that reads a surface with them must not see it change. */
+    last=a.submit({{bo,true},{second,false}},Process::Incomplete);
+    EXPECT(surface->seed==9 && other->seed==1);
+    for(const auto manifest:{Process::Absent,Process::Incomplete})last=a.submit({{bo,false},{second,false}},manifest);
+    EXPECT(surface->seed==9 && other->seed==1);
+    {
+        Locker reader(surface);
+        EXPECT(reader.waits());
+        gpu->complete(last);
+        EXPECT(reader.returns());
+    }
+    last=a.submit({{bo,false}},Process::Absent);           /* the lock took the current cache: it must hold the next locker */
+    EXPECT(surface->seed==10 && surface->current);
+    gpu->complete(last);
+    a.exit();b.exit();
+    surface->asSurface()->release();other->asSurface()->release();
+    EXPECT(!hostSurfaces.live_caches && !hostSurfaces.live_surfaces);
 }
 
 /* One job, several surfaces: written ones hold readers, a read one only writers. An undeclared job counts as writing whatever it
@@ -1049,17 +1094,17 @@ void frameLedger()
     gpu->complete(after);
     EXPECT(of(app,NativeAdrenoFramePictures)==11 && of(app,NativeAdrenoFrameRead)==11);
     /* Delay both notifications of a WS write across a newer Submit on the other connection. */
-    struct Note {void *surface;uint32_t fence;bool write;uint32_t source;};
+    struct Note {void *surface;uint32_t fence;NativeAdrenoSurfaceUse use;uint32_t source;};
     static std::vector<Note> delayed;
     auto ops=native_adreno_surface_ops;
-    ops.submitted=[](void *surface,uint32_t fence,bool write,uint32_t source) {delayed.push_back({surface,fence,write,source});};
+    ops.submitted=[](void *surface,uint32_t fence,NativeAdrenoSurfaceUse use,uint32_t source) {delayed.push_back({surface,fence,use,source});};
     gpu->complete(a.submit({{draw[0],true}}));
     b.client.setSurfaceOps(&ops);
     const auto cover=b.submit({{read[0],true}});
     b.client.setSurfaceOps(&native_adreno_surface_ops);
     const auto newer=a.submit({{draw[0],true}});
-    EXPECT(delayed.size()==2 && delayed.front().write && delayed.front().fence==cover && newer==cover+1);
-    for(auto n:delayed)native_adreno_surface_ops.submitted(n.surface,n.fence,n.write,n.source);
+    EXPECT(delayed.size()==2 && delayed.front().use==NativeAdrenoSurfaceUse::Writes && delayed.front().fence==cover && newer==cover+1);
+    for(auto n:delayed)native_adreno_surface_ops.submitted(n.surface,n.fence,n.use,n.source);
     delayed.clear();
     gpu->complete(newer);
     gpu->complete(b.submit({{read[0],false}}));
@@ -1085,6 +1130,7 @@ int main()
     boot();
     fenceRules();
     lastWriter();
+    seeds();
     severalSurfaces();
     consecutiveWriters();
     recovery();
@@ -1106,7 +1152,7 @@ int main()
     EXPECT(s.attached==s.detached && s.waits && s.locks>=s.waits);
     gpu->fence.stopWatchdog();
     a830HostShutdown();
-    std::printf("PASS: CPU locks of imported IOSurfaces: %u checks: held until the last writer retired, by signal neither, several "
+    std::printf("PASS: CPU locks of imported IOSurfaces: %u checks: held until the last writer retired, by signal neither, a seed for every write, several "
         "surfaces per job, undeclared jobs, consecutive writers of two processes, replay, discard and loss, a dead writer, the last import freed under lockers, refused "
         "imports, a stall reported and released, slow work never, events signalled on finish, reference balance, the frame ledger, and %u jobs against three readers with resets\n",checks>4000?4000:checks,1500u);
 }

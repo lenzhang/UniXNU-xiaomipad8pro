@@ -263,7 +263,9 @@ enum { NativeAdrenoSubmitBufferBegins = 1 };
  * structure input descriptor, the same tunnel header in front). Every pinned handle must identify a mapped BO of this connection;
  * repeats and executable BOs in the table are allowed. The job holds every BO it names (IBs and pins) until it retires.
  * transient_bytes is charged against the ring-wide overlap budget (GetTransientInfo) from the ring commit until the job retires;
- * it may not exceed the distinct bytes of the BOs the job holds. A zero access_count requests conservative surface tracking. */
+ * it may not exceed the distinct bytes of the BOs the job holds. A zero access_count requests conservative surface tracking: every
+ * surface the job may write counts as written for a CPU lock. Without NativeAdrenoManifestFlagComplete it is the same, but the writes
+ * the accesses do name are certain: they move the surface's seed (IOSurfaceGetSeed). */
 struct NativeAdrenoAbiSubmitJob {
     uint32_t buffer_count;        /* 1..NativeAdrenoAbiMaxBuffers */
     uint32_t access_count;        /* 0..NativeAdrenoAbiMaxAccesses */

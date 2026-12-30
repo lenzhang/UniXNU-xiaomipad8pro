@@ -94,7 +94,7 @@ int main()
     EXPECT(!import());                                /* nothing names the GPU yet: refused, not keyed to something else */
     EXPECT(accelerator.start(&published) && accelerator.registered && accelerator.retained==1);
     EXPECT(imported);                                 /* ready for the first client that finds the service */
-    native_adreno_surface_ops.submitted(imported,1,true,0);
+    native_adreno_surface_ops.submitted(imported,1,NativeAdrenoSurfaceUse::Writes,0);
     EXPECT(surface->registry_id==accelerator.id);
     EXPECT(NativeAdrenoSurfaceSyncStart(&published,surfaceRoot,&surfaceWaiter)==kIOReturnBusy);
     native_adreno_surface_ops.detach(imported);

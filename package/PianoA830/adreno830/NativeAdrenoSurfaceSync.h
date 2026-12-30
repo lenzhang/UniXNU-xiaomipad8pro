@@ -10,6 +10,13 @@
  * current, and the control function waits for the fence it finds. Because of this, user space may report a command buffer as
  * scheduled as soon as its last Submit returned.
  *
+ * Making the cache current also moves the surface's seeds (IOSurfaceGetSeed), by which a client that keeps what it made of a surface (Core
+ * Animation, Core Image, a video preview, our display) learns that the pixels changed. The system's own driver moves the seed once for
+ * each command buffer that writes the surface, when it is scheduled, and for none that reads it (measured on an M5 Pro, macOS 27.2:
+ * render, blit and compute). So a job that names the surface as written does it even when the cache is current already: else the first of
+ * several frames drawn without a CPU lock between them would be the last one such a client sees. A job that only may have written it
+ * makes the cache current for the locker and no more: a program that just reads a surface in such jobs must not see it change.
+ *
  * The same control function signals a shared event once the writes so far are over (IOSurfaceSignalEvent). Core Animation presents by
  * it: on a display that presents on finish every CAMetalDrawable has such an event, and present waits for its listener. An event that
  * is accepted and never signalled is a frame that never appears.
@@ -29,6 +36,9 @@
 #include <IOKit/IOTypes.h>
 #include <stdint.h>
 
+/* What a job does with a surface it holds. MayWrite: it did not say (no complete manifest), and its mapping lets it write. */
+enum class NativeAdrenoSurfaceUse : uint8_t {Reads,MayWrite,Writes};
+
 /* What the user client core calls, under its connection's lock. A surface is an opaque reference from attach() to detach(). */
 struct NativeAdrenoSurfaceOps {
     /* The surface with this IOSurfaceID as `task` sees it. bytes: the import's, for the frame ledger's line. */
@@ -37,10 +47,10 @@ struct NativeAdrenoSurfaceOps {
      * connection, so they are charged to the budget while any import has them, for the first. False: the budget refused. */
     bool (*wire)(void *surface,uint64_t bytes,NativeAdrenoGpuBudget *budget,NativeAdrenoGpuBudget::For payer,bool promised);
     void (*unwire)(void *surface);
-    /* A job with this fence was issued and uses (write: writes) the surface. Before the Submit that issued it returns. source: the
+    /* A job with this fence was issued and uses the surface: Writes first, when it does both. Before the Submit that issued it returns. source: the
      * connection's (NativeAdrenoUserClient::source()), 0: nothing for the frame ledger (a job without a complete manifest, or a surface
      * another process than the render server only holds). */
-    void (*submitted)(void *surface,uint32_t fence,bool write,uint32_t source);
+    void (*submitted)(void *surface,uint32_t fence,NativeAdrenoSurfaceUse use,uint32_t source);
     void (*detach)(void *surface);
     /* The newest job that writes the surface, for a job that uses it: jobs of different programs run in any order. 0: none. */
     uint32_t (*writer)(void *surface);
@@ -176,7 +186,7 @@ inline NativeAdrenoSurfaceWaited NativeAdrenoSurfaceWait(const NativeAdrenoSurfa
 /* Since boot (machdep.piano_surface_sync). waits: locks that found a job to wait for; the rest of the locks cost nothing. */
 struct NativeAdrenoSurfaceSyncStats {
     uint64_t attached,refused,detached;   /* imports that named a surface, those refused, those freed */
-    uint64_t made_current;                /* Submits that made a cache current */
+    uint64_t made_current;                /* times a job made a cache current: at least one for each surface a job names as written */
     uint64_t locks,waits,waited_us,longest_us,stalls,released;
     uint64_t events,events_waited;        /* shared events to signal, those whose job was still running */
 };

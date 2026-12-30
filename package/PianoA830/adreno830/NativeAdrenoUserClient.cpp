@@ -1227,8 +1227,8 @@ __attribute__((noinline)) IOReturn NativeAdrenoUserClient::submitResumed(const N
 #endif
     if(status)return status;
 #ifdef ADRENO830_MACOS
-    if(surfaces || (surface_manifest_ && surface_complete_ && surface_write_count_)) {
-        uint64_t count=surface_manifest_ && surface_complete_?surface_write_count_:0;
+    if(surfaces || (surface_manifest_ && surface_write_count_)) {
+        uint64_t count=surface_manifest_?surface_write_count_:0;
         for(const Entry *entry=surfaces;entry;entry=entry->next_surface)++count;
         const uint64_t noted=NativeAdrenoSpanBegin();
         noteSurfaces(surfaces,fence);
@@ -1240,17 +1240,19 @@ __attribute__((noinline)) IOReturn NativeAdrenoUserClient::submitResumed(const N
     reply->fence=fence;
     return kIOReturnSuccess;
 }
-/* The job is in the ring; its caller may tell another process so as soon as this Submit returned. The writes are the complete
- * manifest's, else every surface the job may write. The connection's lock keeps the entries from the pin check until here. */
+/* The job is in the ring; its caller may tell another process so as soon as this Submit returned. The writes are the ones it named, and
+ * without a complete manifest every other surface it may write. The connection's lock keeps the entries from the pin check until here. */
 void NativeAdrenoUserClient::noteSurfaces(const Entry *pinned,uint32_t fence)
 {
     const bool complete=surface_manifest_ && surface_complete_;
     /* What an incomplete manifest leaves is what the job may write: right for a locker, no evidence of a picture. */
     if(!complete && pinned)native_adreno_frame_ledger.unlisted(source_>>NativeAdrenoRingRowShift);
     const uint32_t reader=complete?reader_:0;
-    if(complete)for(uint32_t i=0;i<surface_write_count_;++i)surface_ops_->submitted(surface_writes_[i],fence,true,source_);
+    using Use=NativeAdrenoSurfaceUse;
+    if(surface_manifest_)for(uint32_t i=0;i<surface_write_count_;++i)
+        surface_ops_->submitted(surface_writes_[i],fence,Use::Writes,complete?source_:0);
     for(;pinned;pinned=pinned->next_surface)
-        surface_ops_->submitted(pinned->surface,fence,!complete && (pinned->permissions&2u),reader);
+        surface_ops_->submitted(pinned->surface,fence,!complete && (pinned->permissions&2u)?Use::MayWrite:Use::Reads,reader);
 }
 IOReturn NativeAdrenoUserClient::attachTimestamp(const NativeAdrenoTimestamp &timestamp)
 {
