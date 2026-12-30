@@ -125,8 +125,13 @@ class Partitions(unittest.TestCase):
     def test_a_table_that_names_no_slot_or_both_is_refused(self):
         for slots in ({12: '0' * 16, 48: '0' * 16}, {12: SLOTS[12], 48: SLOTS[12]}):
             self.shell.slots = slots
-            with self.assertRaisesRegex(RuntimeError, 'Active boot slots'):
+            with self.assertRaisesRegex(ValueError, 'Active boot slots'):
                 self.fastboot.active_slot()
+        # The bootloader told the kernel which slot it started: no reason to stop.
+        cmdline = self.root / 'run/piano/abl-cmdline'
+        cmdline.parent.mkdir(parents=True, exist_ok=True)
+        cmdline.write_text('rdinit=/init androidboot.slot_suffix=_a\n')
+        self.assertEqual(self.fastboot.active_slot(), 'a')
 
     def test_a_flashed_partition_holds_the_image(self):
         image = self.root / 'image'

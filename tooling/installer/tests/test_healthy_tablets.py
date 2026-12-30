@@ -33,6 +33,42 @@ class Healthy(Case):
                         name.endswith('piano-sensors.pack') for name in t.files()), command != 'installer-device sensors')
                     self.assertTrue(t.boot().startswith(b'hook'))
 
+    def test_a_mount_left_by_a_failed_step_is_taken_away_and_another_one_stops_before_any_write(self):
+        t = self.tablet()
+        app = self.app(t, 'install', 'android-macos')
+        run, left = app.channel.run, {'/run/persist', '/run/setup-esp'}
+
+        def mounts(command, **kwargs):
+            if command.startswith('umount '):
+                point = command.split()[1]
+                if point == '/run/persist':
+                    raise RuntimeError('umount: busy')   # a read that hangs keeps it: another disk, read-only
+                if point in left:
+                    left.discard(point)
+                    return ''
+            out = run(command, **kwargs)
+            return out + ''.join(f'\n/dev/disk/by-partlabel/x {point} ext4 ro 0 0' for point in sorted(left)) \
+                if command == 'installer-device inspect' else out
+        with mock.patch.object(app.channel, 'run', mounts):
+            app.run()
+        self.assertEqual(left, {'/run/persist'})
+        self.assertTrue(t.boot().startswith(b'hook'))
+
+        t = self.tablet()
+        app, left = self.app(t, 'install', 'android-macos'), {'/mnt/mine'}
+        run, t.changes, t.log = app.channel.run, 0, []
+        with mock.patch.object(app.channel, 'run', mounts), self.assertRaisesRegex(ValueError, 'still in use') as stopped:
+            app.run()
+        self.assertEqual((stopped.exception.check, stopped.exception.seen), ('storage-mounted', dict(points='/mnt/mine')))
+        self.assertEqual((t.changes, t.log), (0, []))
+
+    def test_an_environment_that_does_not_report_the_slots_installs(self):
+        for line in ('', 'SLOTS active=a'):
+            t = self.tablet()
+            t.slots = line
+            self.app(t, 'install', 'android-macos').run()
+            self.assertTrue(t.boot().startswith(b'hook'))
+
     def android_updated(self, t, boot=True):
         """What HyperOS's full package leaves in slot A: its own boot partitions and hash of vendor_boot."""
         for name in tablet.TRIPLET if boot else ('init_boot_a', 'vendor_boot_a'):

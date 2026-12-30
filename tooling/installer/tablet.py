@@ -161,6 +161,19 @@ UNFINISHED = (
     'Android has not finished a system update, and this erases the part of it on userdata: '
     'Android will not start again until its full package has been flashed'
 )
+NOT_THE_ENVIRONMENT = (
+    '当前系统不是本项目的安装环境（未写入任何数据）：请用发布包里的 install.cmd / install.sh 重新启动安装器。 / '
+    'This is not the installation environment (nothing was written): start the installer again with install.cmd or install.sh '
+    'of the release'
+)
+WRONG_TABLET = (
+    '这台设备不是小米平板 8 Pro（piano）（未写入任何数据）：本安装器只支持这一款，请重启退出。 / '
+    'This is not a Xiaomi Pad 8 Pro (piano) (nothing was written): the installer supports no other tablet; restart to leave'
+)
+STORAGE_IN_USE = (
+    '平板存储仍被上一次操作占用（本次未写入任何数据）：请关机后重新启动安装器再试。 / '
+    'The storage is still in use by an earlier step (nothing was written this time): power off, start the installer again and retry'
+)
 NO_ANDROID_KERNEL = (
     '未在平板（boot_a / boot_b / ESP）检测到任何澎湃 OS 启动内核（未写入任何数据）：'
     '请返回并关闭 Android 选项以直接安装纯 macOS（或多系统），或先刷回澎湃 OS 原厂 boot.img 再装双系统。 / '
@@ -266,17 +279,16 @@ class TabletInstaller(Environment):
         current_slot = self.fb.variable('current-slot')
         raw = self.channel.run('installer-device inspect')
         words = self.path('/proc/cmdline').read_text().split()
-        need(INSTALLER_MARK.decode() in words, 'Not running the installation environment')
-        need(re.search(r'^MODEL=(.*)$', raw, re.M), 'Wrong tablet model')
-        need(board.COMPATIBLE in re.search(r'^MODEL=(.*)$', raw, re.M)[1].split(), 'Wrong tablet model')
-        mounts = raw.partition('\nMOUNTS\n')[2]
-        need(not re.search(r'^/dev/(?:sd|disk/)', mounts, re.M), 'A storage filesystem is already mounted')
+        need(INSTALLER_MARK.decode() in words, NOT_THE_ENVIRONMENT, 'environment')
+        model = re.search(r'^MODEL=(.*)$', raw, re.M)
+        need(model and board.COMPATIBLE in model[1].split(), WRONG_TABLET, 'tablet-model', compatible=model and model[1].strip())
+        raw = self.release_mounts(raw)
         slots_line_match = re.search(r'^SLOTS (.*)$', raw, re.M)
-        need(slots_line_match, 'The installer environment did not report the slots')
-        self.slots_line = 'SLOTS ' + slots_line_match[1].strip()
-        slot_fields = dict(item.split('=', 1) for item in slots_line_match[1].split() if '=' in item)
-        need({'active', 'android', 'vendor_boot_a'} <= slot_fields.keys(),
-             'The installer environment did not report the slots')
+        slot_fields = dict(item.split('=', 1) for item in slots_line_match[1].split() if '=' in item) if slots_line_match else {}
+        if not {'active', 'android', 'vendor_boot_a'} <= slot_fields.keys():   # an older environment, or a check that ended early
+            note('slots-line', fields='+'.join(sorted(slot_fields)))
+        self.slots_line = 'SLOTS ' + slots_line_match[1].strip() if slots_line_match else f'SLOTS active={current_slot} android=unknown'
+        slot_fields = {'active': current_slot, 'android': 'unknown', 'vendor_boot_a': '-', **slot_fields}
         active = slot_fields['active']
         self.active_slot = active if active != board.SLOT else current_slot
         self.android = slot_fields['android']
@@ -296,9 +308,27 @@ class TabletInstaller(Environment):
             raise ValueError(self._active_slot_b_message())
         self.table = parse(raw)
         self.existing = validate(self.table)
+        unknown_parts(self.table)
         print(f'Model: {self.model["product"]}\nDisk: {self.table.sectors} sectors')
         show(self.table)
         self.events.report(self.slots_line)
+
+    def release_mounts(self, raw):
+        """RAW, `installer-device inspect`'s report, once nothing of the storage is mounted. A step that failed or ran into its time limit can
+        leave a mount of its own: those are taken away. persist is on another disk and was mounted read-only: it may stay."""
+        def mounted(raw):
+            return re.findall(r'^/dev/(?:sd|disk/)\S* (\S+)', raw.partition('\nMOUNTS\n')[2], re.M)
+        if left := [point for point in mounted(raw) if point.startswith(('/run/', '/tmp/'))]:
+            for point in reversed(left):
+                try:
+                    self.channel.run(f'umount {shlex.quote(point)}')
+                except RuntimeError:
+                    pass
+            note('stale-mounts', points='+'.join(left))
+            raw = self.channel.run('installer-device inspect')
+        left = [point for point in mounted(raw) if point != '/run/persist']
+        need(not left, STORAGE_IN_USE, 'storage-mounted', points='+'.join(left))
+        return raw
 
     def path(self, name):
         return self.channel.path(name)
@@ -322,7 +352,9 @@ class TabletInstaller(Environment):
     def check_power(self):
         battery, charging = self.power()
         need(battery is None or battery >= MIN_BATTERY or charging,
-             f'Battery at {battery}% and not charging: connect a charger (at least {MIN_BATTERY}% without one)')
+             f'电量 {battery}% 且未在充电（本次未写入任何数据）：请接上充电器后重试（不接充电器时至少需要 {MIN_BATTERY}%）。 / '
+             f'Battery at {battery}% and not charging (nothing was written this time): connect a charger and try again '
+             f'(at least {MIN_BATTERY}% without one)', 'battery', percent=battery)
 
     def device(self, name, table=None):
         return CFG['disk'] + str((table or self.table).part(name).number)

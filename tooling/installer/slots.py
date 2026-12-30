@@ -29,7 +29,7 @@ from local import LocalFastboot, LocalSerial
 
 AVB = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'tooling/build/support/avbtool.py'))
 PAGE = 4096
-UNREADABLE = (OSError, ValueError, LookupError, struct.error, AVB['AvbError'])
+UNREADABLE = Exception   # whatever a later Android's metadata does to the readers here: not known is no reason to stop
 # hardware/interfaces boot/1.1/types.hal MergeStatus.
 NONE, UNKNOWN, SNAPSHOTTED, MERGING, CANCELLED = 0, 1, 2, 3, 4
 _VAB_STATUS_NAMES = {UNKNOWN: 'unknown', SNAPSHOTTED: 'snapshotted', MERGING: 'merging', CANCELLED: 'cancelled'}

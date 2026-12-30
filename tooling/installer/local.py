@@ -14,6 +14,8 @@ import shutil
 import stat
 import subprocess
 
+from layout import Refusal, note
+
 ABL_CMDLINE = '/run/piano/abl-cmdline'   # init keeps it: this kernel's own, or the copy the boot menu puts in the device tree
 ESP_RO = '/run/piano/esp-ro'
 ESP_SERIAL_RELS = ('EFI/UniXNU/Installer/backup/backup.json', 'EFI/UniXNU/Installer/state.json')
@@ -172,11 +174,20 @@ class LocalFastboot:
             node = re.search(r'^DEVNAME=(\S+)$', uevent, re.M)[1]
             number = re.search(r'^PARTN=(\d+)$', uevent, re.M)[1]
             info = self.shell.run(f'sgdisk -i {number} /dev/{re.sub(r"[0-9]+$", "", node)}')
-            if int(re.search(r'Attribute flags: ([0-9A-Fa-f]{16})', info)[1], 16) >> 50 & 1:
+            flags = re.search(r'Attribute flags: ([0-9A-Fa-f]{16})', info)
+            if flags and int(flags[1], 16) >> 50 & 1:
                 active.append(slot)
-        if len(active) != 1:
-            raise RuntimeError(f'Active boot slots: {active or "none"}')
-        return active[0]
+        if len(active) == 1:
+            return active[0]
+        # The table does not say it, or says both: the slot the bootloader started from, where it told the kernel.
+        cmdline = self.shell.path(ABL_CMDLINE)
+        started = cmdline_words(cmdline.read_text()).get('androidboot.slot_suffix', '') if cmdline.is_file() else ''
+        note('active-slot', table='+'.join(active) or 'none', bootloader=started)
+        if started in ('_a', '_b'):
+            return started[1]
+        raise Refusal(f'Active boot slots: {active or "none"}. 无法确认活动槽位（未写入任何数据）：请进 fastboot 运行 fastboot --set-active=a '
+                      '后重新启动安装器。 / Which slot is active could not be confirmed (nothing was written): run fastboot --set-active=a '
+                      'in fastboot, then start the installer again', 'active-slot', table='+'.join(active) or 'none')
 
     def sysfs(self, name):
         for uevent in sorted(self.shell.path('/sys/class/block').glob('*/uevent')):

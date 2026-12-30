@@ -12,6 +12,7 @@ from unittest import mock
 
 from tablet_files import Case, Fastboot, Release, Shell, tablet
 import account_recipe
+import disks
 from layout import LAYOUT_SYSTEMS, LEAST_GIB, shares
 import setup_server as setup
 
@@ -38,7 +39,7 @@ class Protocol(Case):
         'error': {'step': str, 'detail': str, 'log': (str, NONE), 'can_reboot_android': bool},
     }
     DEVICE = {'model': str, 'ram_gb': int, 'disk_gb': int, 'battery': (int, NONE), 'charging': bool, 'systems': list}
-    DATA = {'android_data', 'android_system', 'macos_data', 'windows_data', 'linux_data', 'shared_data', 'all'}
+    DATA = {'android_data', 'android_system', 'macos_data', 'windows_data', 'linux_data', 'shared_data', 'other_partitions', 'all'}
     STEPS = {'check', 'partition', 'download', 'assemble', 'boot'}
     MODES = {'update', 'reinstall-macos', 'install', 'restore-android', 'update-installer'}
 
@@ -300,6 +301,33 @@ class Protocol(Case):
         error = self.check(sent[-1])
         self.assertEqual((error['screen'], error['step']), ('error', 'check'))
         self.assertIn('piano-net', error['detail'])
+
+    def test_a_refusal_is_in_the_log_by_the_name_of_its_check(self):
+        t = self.tablet()
+        disks.Gpt(t.disk).sgdisk('--change-name=20:my metadata')
+        t.table = None
+        server, sent = self.server(t)
+        error = self.check(sent[-1])
+        self.assertEqual((error['screen'], error['step']), ('error', 'check'))
+        self.assertIn('未写入任何数据', error['detail'])
+        self.assertIn('nothing was written', error['detail'])
+        self.assertIn('CHECK stop protected-partition step=check number=20 name=my_metadata first=36352 last=52735', server.log.text())
+
+    def test_another_tools_partitions_are_named_before_a_clean_installation_erases_them(self):
+        t = self.tablet()
+        gpt, data = disks.Gpt(t.disk), t.parts['userdata']
+        gpt.sgdisk('--delete=34', f'--new=34:{data["first"]}:{data["first"] + (32 << 18) - 1}', f'--typecode=34:{data["kind"]}',
+                   '--change-name=34:userdata', f'--new=36:{data["first"] + (40 << 18)}:{data["last"]}', '--change-name=36:Basic data partition')
+        t.table = None
+        t.sysfs()
+        server, sent = self.server(t)
+        server.online = lambda: True
+        self.act(server, dict(action='mode', value='install'), dict(action='layout', id='android-macos', region='en_GB'),
+                 dict(action='default_account'))
+        self.assertEqual(self.check(sent[-1])['erase'], ['android_data', 'other_partitions'])
+        self.act(server, dict(action='confirm'))
+        self.assertEqual(self.check(sent[-1])['screen'], 'done')
+        self.assertIn('CHECK note partition-unknown number=36 name=Basic_data_partition', str(print.mock_calls))   # Case has print
 
     def test_an_error_shows_the_step_and_retry_carries_on(self):
         t = self.tablet()

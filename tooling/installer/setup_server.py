@@ -24,7 +24,7 @@ import feedback
 from network import Network, parse_version
 from progress import NOMINAL_BYTES, STEPS, Progress, nominal_rate
 import tablet
-from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, plan, shares, unrecognised
+from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, log_line, plan, shares, unrecognised
 
 sys.path.insert(0, str(REPO / 'tooling/userland/account-setup'))
 import account_seed  # noqa: E402
@@ -49,6 +49,15 @@ def redact_log_tail(text, max_lines=20, max_chars=1600):
     if len(tail) > max_chars:
         tail = '…' + tail[-(max_chars - 1):]
     return tail
+
+
+def stopped_by(step, error):
+    """The line of the log that names the check which stopped a step and what it saw: a Refusal says both, of another error it is the
+    innermost function of the installer."""
+    if getattr(error, 'check', None):
+        return log_line('stop', error.check, dict(step=step, **error.seen))
+    frames = [frame for frame in traceback.extract_tb(error.__traceback__) if '/tooling/' in frame.filename]
+    return log_line('stop', frames[-1].name if frames else '-', dict(step=step, error=type(error).__name__))
 
 
 class Log(io.TextIOBase):
@@ -345,9 +354,10 @@ class Server(tablet.Events, Network):
         shared_keep = ['shared_data'] if (has_shared and not merging_shared) else []
         shared_erase = ['shared_data'] if (has_shared and merging_shared) else []
         keep, erase = [], []
-        others = ['other_partitions'] if unrecognised(probe.table) else []
         if self.mode == 'install':
-            erase = ['android_data'] + [f'{s}_data' for s in ('windows', 'linux', 'macos') if s in had] + (['shared_data'] if has_shared else []) + others
+            erase = ['android_data'] + [f'{s}_data' for s in ('windows', 'linux', 'macos') if s in had] + (['shared_data'] if has_shared else [])
+            if unrecognised(probe.table):
+                erase.append('other_partitions')
             keep = ['android_system'] if 'android' in LAYOUT_SYSTEMS[layout] else []
             table = self.planned(layout, self.sizes)
         elif self.mode == 'reinstall-macos':
@@ -514,6 +524,7 @@ class Server(tablet.Events, Network):
 
     def fail(self, step, error):
         self.report('ERROR ' + ''.join(traceback.format_exception(error)))
+        self.report(stopped_by(step, error))
         try:
             self.flush_log()
         except Exception as cleanup:

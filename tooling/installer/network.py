@@ -202,7 +202,7 @@ class Network:
         try:
             status = json.loads(self.piano_net('status'))
             return status.get('state') == 'COMPLETED' and bool(status.get('ip'))
-        except (RuntimeError, ValueError, AttributeError, OSError, subprocess.TimeoutExpired):
+        except (RuntimeError, ValueError, AttributeError, subprocess.TimeoutExpired):
             return False
 
     def piano_net(self, *args):
