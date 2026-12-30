@@ -1421,7 +1421,12 @@ class _VirtualSystem:
 def _worker_run(spec):
     """Execute a virtual-tablet scenario inside the isolated child process using unpacked installer.img code."""
     from unittest import mock
-    import disks
+    runtime_root = Path(spec['runtime_root'])
+    # The fixtures put this checkout's installer first in sys.path. A release before slots.py (1.0.0, the state an upgrade starts from)
+    # needs it; of a later one the packed modules are imported before the fixtures, and are the ones that run.
+    packed = (runtime_root / 'opt/piano/src/tooling/installer/slots.py').is_file()
+    if not packed:
+        import disks
     import assembly
     import environment
     import identity
@@ -1437,7 +1442,15 @@ def _worker_run(spec):
     import transfer
     from tooling.persist.volumes.installation import Window
 
-    runtime_root = Path(spec['runtime_root'])
+    if packed:
+        path = list(sys.path)
+        import disks
+        import tablet_files  # noqa: F401
+        import test_slots  # noqa: F401
+        sys.path[:] = path
+        for module in (assembly, slots, stock_firmware, tablet, transfer):
+            assert Path(module.__file__).resolve().is_relative_to(runtime_root.resolve()), f'{module.__file__} is not the packed one'
+
     tablet_root = Path(spec['tablet_root'])
     mock_port = int(spec['mock_port'])
     zero_proxy_fault = bool(spec.get('zero_proxy_fault', False))
@@ -2131,6 +2144,12 @@ def _worker_run(spec):
             vt.sysfs()
         saved_v100 = json.loads((vt.data('esp') / tablet.STATE).read_text())
         assert 'erase:userdata' in saved_v100['completed']
+
+        # Feedback 46f8f264: the packed slots.py finds a stock HyperOS 4 without a pending update in slot A.
+        stock_images = vt.root / 'stock-hyperos4'
+        stock_images.mkdir()
+        found = slots.android(test_slots.write_images(stock_images, written='1', empty='b'), 'a')
+        assert found == 'a', f'slots.py reports android={found} on a stock HyperOS 4 without a pending update'
 
         by_label = vt.root / 'dev/disk/by-partlabel'
         (by_label / 'misc').write_bytes(bytes(32 << 10) + struct.pack('<BIBB', 2, 0x56740AB0, slots.MERGING, 0) + bytes(57))
