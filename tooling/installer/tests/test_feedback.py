@@ -103,6 +103,10 @@ class FeedbackTest(unittest.TestCase):
         for text in VECTORS['keeps']:
             self.assertEqual(feedback.sanitize(text), text)
 
+    def test_known_names_do_not_split_addresses_and_common_passwords_are_still_private(self):
+        known = [('alice', '<user>'), ('3fa9', '<SSID>'), ('admin', '<REDACTED>')]
+        self.assertEqual(feedback.sanitize('alice@example.com fe80::3fa9%en0 admin', known), '<EMAIL> <IPV6> <REDACTED>')
+
     def test_nothing_is_sent_until_the_button_and_then_once_without_identity(self):
         inbox = self.inbox()
         server, sent = self.server(inbox.url)

@@ -21,28 +21,30 @@ MAX_BUNDLE = 3 << 20   # the inbox's
 MAX_LOG = 4 << 20
 TIMEOUT = 60
 
-VALUE = r'''("[^"\r\n]*"|'[^'\r\n]*'|'''
+VALUE = r'''("(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=[\r\n]|\Z))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|(?=[\r\n]|\Z))|'''
 OCTET = r'(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)'
 RULES = [(re.compile(pattern, re.ASCII), to) for pattern, to in (
     (r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)', '<REDACTED_PRIVATE_KEY>'),
     (r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b', '<REDACTED_TOKEN>'),
-    (r'(?i)\b(Bearer\s+)[A-Za-z0-9._\-+/=]{16,}', r'\1<REDACTED>'),
+    (r'(?i)\b((?:Bearer|Authorization:[ \t]*Basic)[ \t]+)[A-Za-z0-9._~\-+/=]+', r'\1<REDACTED>'),
     (r'\bsk-[A-Za-z0-9_\-]{20,}', '<REDACTED_TOKEN>'),
-    (r'''(?i)(["']?\b(?:psk|passphrase|password|passwd|secret|token|api_?key)\b["']?\s*[=:]\s*)''' + VALUE + r'(?!<REDACTED>)[^\s,;}]+)', r'\1<REDACTED>'),
-    (r'''(?i)(["']?\b(?:ssid|bssid|ssid_str|network name)\b["']?\s*[=:]\s*)''' + VALUE + r'(?!<SSID>)[^\s,;}]+)', r'\1<SSID>'),
-    (r'(\bnetwork \d+: a name )"[^"\r\n]*"', r'\1<SSID>'),
-    (r'''(?i)(["']?(?:\b(?:androidboot\.|ro\.(?:boot\.)?)?serial(?:no|[-_ ]?number)?|\bIOPlatformSerialNumber|\bIOPlatformUUID|\bunique-?chip-?id'''
-     r'''|\becid|\bmlb(?:sn|-serial-number)?|\bimei\d?|\bmeid|\boaid|\bcrashReporterKey|\bdeviceIdentifierForVendor)\b["']?\s*(?:[=:]|\s(?=[0-9a-f]{8,}\b))\s*)'''
+    (r'''(?i)(["']?\b(?:psk|passphrase|password|passwd|secret|(?:(?:access|refresh|auth|id)[_-]?)?token|api[_-]?key)\b["']?[ \t]*[=:][ \t]*)''' + VALUE + r'(?!<REDACTED>)[^\s,;}]+(?:[ \t]+(?![\w.-]+[=:])[^\s,;}]+)*)', r'\1<REDACTED>'),
+    (r'''(?i)(["']?(?<!piano-wifi-)\b(?:ssid|bssid|ssid_str|network name)\b["']?[ \t]*[=:][ \t]*)''' + VALUE + r'(?!<SSID>)[^\s,;}]+(?:[ \t]+(?![\w.-]+[=:])[^\s,;}]+)*)', r'\1<SSID>'),
+    (r'(\bnetwork \d+: a name )"[^\r\n]*?"(?= (?:\(it does not say its name\))|, bssid|[\r\n]|\Z)', r'\1<SSID>'),
+    (r'''(?i)(["']?(?:\b(?:androidboot\.|ro\.(?:boot\.)?)?serial(?:no|[-_ ]?number)?|\bIOPlatformSerialNumber|\bIOPlatformUUID|\bplatform-uuid|\bunique-?chip-?id'''
+     r'''|\becid|\bmlb(?:sn|-serial-number)?|\bimei\d?|\bmeid|\boaid|\bcrashReporter[ _-]?Key|\bdeviceIdentifierForVendor)\b["']?[ \t]*(?:[=:]|[ \t](?=[0-9a-f]{8,}\b|(?=[a-z0-9]*\d)[a-z0-9]{8,}\b))[ \t]*)'''
      + VALUE + r'<(?!SERIAL)[^>\r\n]*>|(?!<SERIAL>)[^\s,;}]+)', r'\1<SERIAL>'),
+    (r'''(?i)(["']?\bapple[ _-]?(?:id|account)\b["']?[ \t]*[=:][ \t]*)''' + VALUE + r'''(?!<EMAIL>)(?:\+?\d[\d ().-]{6,}\d|[^\s,;}]+))''', r'\1<EMAIL>'),
+    (r'''(?i)(["']?\b(?:mac(?:[-_ ]?address)?(?:-wifi\d+)?|wifi-address|bluetooth-address|rom)\b["']?[ \t]*[=:][ \t]*)''' + r'''(?:["'<]?[0-9a-f]{12}["'>]?(?![0-9a-f]))''', r'\1<MAC>'),
     (r'(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}', '<EMAIL>'),
     (r'''(?i)(\b[A-Z]:[\\/]Users[\\/])[^\\/\r\n<>"']+''', r'\1<user>'),
-    (r'''(\\?/Users\\?/)(?!Shared(?![A-Za-z0-9._\-])|<user>)[^\\/\s"'<>:,;)]+''', r'\1<user>'),
+    (r'''(?i)(\\?/Users\\?/)(?!Shared(?![A-Za-z0-9._\-])|<user>)[^\\/\s"'<>:,;)]+''', r'\1<user>'),
     (r'''(\\?/home\\?/)(?!<user>)[^\\/\s"'<>:,;)]+''', r'\1<user>'),
-    (r'(?i)(\bXiaomi[- ]Pad[- ]8[- ]Pro[- ]?\(?|\b(?:piano|Mac(?:Book)?)(?:-| ?\())[0-9a-f]{4}(?![0-9A-Za-z])', r'\1<UNIT>'),
-    (r'(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}[-:]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])', '<MAC>'),
+    (r'(?i)(\bunit[=:][ \t]*|\bXiaomi[- ]Pad[- ]8[- ]Pro[- ]?\(?|\b(?:piano|Mac(?:Book)?)(?:-| ?\())[0-9a-f]{4}(?![0-9A-Za-z])', r'\1<UNIT>'),
+    (r'(?<![0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{2}[-:]){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4})(?![0-9A-Fa-f:])', '<MAC>'),
 )]
-IPV6 = re.compile(r'(?<![\w:])(?=[0-9A-Fa-f:.]*:)[0-9A-Fa-f:][0-9A-Fa-f:.]*(?:%[A-Za-z0-9._\-]+)?(?![\w:])', re.ASCII)
-IPV4 = re.compile(rf'(?<![\d.])(?!127\.0\.0\.1(?!\d))(?!0\.0\.0\.0(?!\d)){OCTET}(?:\.{OCTET}){{3}}(?!\d|\.\d)', re.ASCII)
+IPV6 = re.compile(r'(?:(?<![\w:.])|(?<=\w:))(?=[0-9A-Fa-f:.]*:)[0-9A-Fa-f:][0-9A-Fa-f:.]*(?:%[A-Za-z0-9._\-]+)?(?![\w:])', re.ASCII)
+IPV4 = re.compile(rf'(?<![\d.vV])(?!127\.0\.0\.1(?!\d))(?!0\.0\.0\.0(?!\d)){OCTET}(?:\.{OCTET}){{3}}(?!\d|\.\d)', re.ASCII)
 # In every line of a log: replacing these hides what happened and protects no one.
 COMMON = {'piano', 'macos', 'mac', 'root', 'admin', 'user', 'guest', 'apple', 'xiaomi', 'local', 'localhost'}
 
@@ -58,15 +60,16 @@ def _ipv6(match):
 
 
 def sanitize(text, known=()):
-    """KNOWN: (value, mask) pairs this session was given (account, network, serial number): they go first, wherever they stand."""
-    for value, mask in sorted(known, key=lambda pair: -len(pair[0] or '')):
-        value = (value or '').strip()
-        if value.lower() in COMMON or len(value) < (3 if value.isascii() else 2):
-            continue
-        text = re.sub(rf'(?<![0-9A-Za-z]){re.escape(value)}(?![0-9A-Za-z])', lambda _: mask, text, flags=re.I)
+    """KNOWN: (value, mask) pairs this session was given (account, network, serial number): mask these after whole addresses so a known name cannot split an email."""
     for pattern, to in RULES:
         text = pattern.sub(to, text)
-    return IPV4.sub('<IP>', IPV6.sub(_ipv6, text))
+    text = IPV4.sub('<IP>', IPV6.sub(_ipv6, text))
+    for value, mask in sorted(known, key=lambda pair: -len(pair[0] or '')):
+        value = (value or '').strip()
+        if not value or (mask != '<REDACTED>' and (value.lower() in COMMON or len(value) < (3 if value.isascii() else 2))):
+            continue
+        text = re.sub(rf'(?<![0-9A-Za-z]){re.escape(value)}(?![0-9A-Za-z])', lambda _: mask, text, flags=re.I)
+    return text
 
 
 def endpoint():

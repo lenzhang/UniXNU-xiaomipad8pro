@@ -31,7 +31,22 @@
     {"text": "/home/fixture/.config C:\\Users\\Fix Ture\\a.txt", "gone": ["/home/fixture", "Fix Ture"], "kept": ["/.config"]},
     {"text": "\"procPath\" : \"\\/Users\\/fixtureowner\\/Applications\\/X.app\"", "gone": ["fixtureowner"], "kept": ["\\/Applications\\/X.app"]},
     {"text": "\"crashReporterKey\" : \"0A1B2C3D-0000-1111-2222-333344445555\",", "gone": ["0A1B2C3D", "333344445555"]},
-    {"text": "network 3: a name \"Lab 5G\", bssid masked channel 36", "gone": ["Lab 5G"], "kept": ["channel 36"]}
+    {"text": "network 3: a name \"Lab 5G\", bssid masked channel 36", "gone": ["Lab 5G"], "kept": ["channel 36"]},
+    {"text": "Serial Number FAKE012345 on usb0", "gone": ["FAKE012345"], "kept": ["usb0"]},
+    {"text": "CrashReporter Key: C0FFEE-1234 platform-uuid = \"ABCDEF-1234\"", "gone": ["C0FFEE", "ABCDEF"]},
+    {"text": "unit=3Fa9 connected to Xiaomi-Pad-8-Pro-3fa9.local", "gone": ["3Fa9", "3fa9"], "kept": [".local"]},
+    {"text": "\"mac-address-wifi0\" = <02005eaabbcc> bluetooth-address=\"02005eaabbdd\"", "gone": ["02005e"]},
+    {"text": "eth mac=02005eaabbcc peer 0200.5eaa.bbcc", "gone": ["02005e", "5eaa"]},
+    {"text": "ssid=my home\nsecurity=wpa2-psk\npsk=correct horse", "gone": ["my", "home", "correct", "horse"], "kept": ["security=wpa2-psk"]},
+    {"text": "Current Wi-Fi Network Name: Workshop East 5G channel=36", "gone": ["Workshop", "East", "5G"], "kept": ["channel=36"]},
+    {"text": "{\"ssid\":\"Lab \\\"Guest\\\" Private\",\"password\":\"two\\\" more\", \"rssi\":-61}", "gone": ["Lab", "Guest", "Private", "two", "more"], "kept": ["\"rssi\":-61"]},
+    {"text": "network 8: a name \"Bob \"guest\" Wi-Fi\", bssid masked channel 44", "gone": ["Bob", "guest", "Wi-Fi"], "kept": ["channel 44"]},
+    {"text": "access_token=test123&refresh_token=opaque456 api-key: exampleKey", "gone": ["test123", "opaque456", "exampleKey"]},
+    {"text": "Authorization: Bearer short123\nAuthorization: Basic ZXhhbXBsZQ==", "gone": ["short123", "ZXhhbXBsZQ"]},
+    {"text": "Apple ID: +1 (555) 010-1234, signed in", "gone": ["555", "1234"], "kept": ["signed in"]},
+    {"text": "addr:fe80::1c2d:3e4f%en0 peer=[2001:db8::dead]:443", "gone": ["1c2d", "3e4f", "db8", "dead"], "kept": [":443"]},
+    {"text": "peer 192.0.2.55:1234 from ::ffff:192.0.2.44", "gone": ["192.0.2"], "kept": [":1234"]},
+    {"text": "file:///users/ExampleName/Desktop/x", "gone": ["ExampleName"], "kept": ["/Desktop/x"]}
   ],
   "keeps": [
     "",
@@ -43,6 +58,11 @@
     "WindowServer EXC_BAD_ACCESS SIGSEGV build 26C62 v1.3.1",
     "屏幕旋转后掉帧，充电时更明显",
     "piano-wifi-ps=1 machdep.piano_gpu_state mhz=1100",
-    "\"procPath\" : \"\\/Users\\/Shared\\/x\""
+    "\"procPath\" : \"\\/Users\\/Shared\\/x\"",
+    "#00 PianoWifi + 0x3fa9 (PianoWifi::start + 432) pc=0xfffffe001234abcd lr=0xdeadbeef",
+    "piano-wifi-bssid=1 piano-wifi-ps=1 machdep.piano_wifi_ends rssi=-44",
+    "com.unixnu.PianoA830 v1.2.3.4 @0xfffffe0012345678 -> 0xfffffe0012456789",
+    "PianoKeyboard: pogo link retry 3: 0x43 link failed, display lit",
+    "IOService::start serial queue 0x00000000deadbeef build 26C62"
   ]
 }

@@ -45,7 +45,11 @@ struct PianoIdentity {
     }
     id.addHostName(SCDynamicStoreCopyComputerName(nil, nil) as String?)
     id.addHostName(SCDynamicStoreCopyLocalHostName(nil) as String?)
-    id.addHostName(ProcessInfo.processInfo.hostName.replacingOccurrences(of: ".local", with: ""))
+    // Read the kernel name directly. No name resolution while recording or previewing.
+    var host = [CChar](repeating: 0, count: Int(MAXHOSTNAMELEN) + 1)
+    if gethostname(&host, host.count - 1) == 0 {
+      id.addHostName(String(cString: host).replacingOccurrences(of: ".local", with: ""))
+    }
     id.add(NSUserName(), "<user>")
     id.add(NSFullUserName(), "<user>")
     if let store = SCDynamicStoreCreate(nil, "PianoMonitor" as CFString, nil, nil),
@@ -87,39 +91,41 @@ struct PianoLogSanitizer {
     }
   }
 
-  private static let value = #"("[^"\r\n]*"|'[^'\r\n]*'|"#
+  private static let value = #"("(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=[\r\n]|\Z))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|(?=[\r\n]|\Z))|"#
 
   // A pattern that does not compile must stop the program, not drop a privacy rule.
   private static let preIPv6Rules: [Rule] = compile([
     (#"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)"#, "<REDACTED_PRIVATE_KEY>"),
     (#"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"#, "<REDACTED_TOKEN>"),
-    (#"(?i)\b(Bearer\s+)[A-Za-z0-9._\-+/=]{16,}"#, "$1<REDACTED>"),
+    (#"(?i)\b((?:Bearer|Authorization:[ \t]*Basic)[ \t]+)[A-Za-z0-9._~\-+/=]+"#, "$1<REDACTED>"),
     (#"\bsk-[A-Za-z0-9_\-]{20,}"#, "<REDACTED_TOKEN>"),
-    (#"(?i)(["']?\b(?:psk|passphrase|password|passwd|secret|token|api_?key)\b["']?\s*[=:]\s*)"# + value + #"(?!<REDACTED>)[^\s,;}]+)"#, "$1<REDACTED>"),
-    (#"(?i)(["']?\b(?:ssid|bssid|ssid_str|network name)\b["']?\s*[=:]\s*)"# + value + #"(?!<SSID>)[^\s,;}]+)"#, "$1<SSID>"),
+    (#"(?i)(["']?\b(?:psk|passphrase|password|passwd|secret|(?:(?:access|refresh|auth|id)[_-]?)?token|api[_-]?key)\b["']?[ \t]*[=:][ \t]*)"# + value + #"(?!<REDACTED>)[^\s,;}]+(?:[ \t]+(?![\w.-]+[=:])[^\s,;}]+)*)"#, "$1<REDACTED>"),
+    (#"(?i)(["']?(?<!piano-wifi-)\b(?:ssid|bssid|ssid_str|network name)\b["']?[ \t]*[=:][ \t]*)"# + value + #"(?!<SSID>)[^\s,;}]+(?:[ \t]+(?![\w.-]+[=:])[^\s,;}]+)*)"#, "$1<SSID>"),
     // PianoWifi's scan lines, which name the networks only with piano-wifi-bssid=1.
-    (#"(\bnetwork \d+: a name )"[^"\r\n]*""#, "$1<SSID>"),
-    (#"(?i)(["']?(?:\b(?:androidboot\.|ro\.(?:boot\.)?)?serial(?:no|[-_ ]?number)?|\bIOPlatformSerialNumber|\bIOPlatformUUID|\bunique-?chip-?id|\becid|\bmlb(?:sn|-serial-number)?|\bimei\d?|\bmeid|\boaid|\bcrashReporterKey|\bdeviceIdentifierForVendor)\b["']?\s*(?:[=:]|\s(?=[0-9a-f]{8,}\b))\s*)"#
+    (#"(\bnetwork \d+: a name )"[^\r\n]*?"(?= (?:\(it does not say its name\))|, bssid|[\r\n]|\Z)"#, "$1<SSID>"),
+    (#"(?i)(["']?(?:\b(?:androidboot\.|ro\.(?:boot\.)?)?serial(?:no|[-_ ]?number)?|\bIOPlatformSerialNumber|\bIOPlatformUUID|\bplatform-uuid|\bunique-?chip-?id|\becid|\bmlb(?:sn|-serial-number)?|\bimei\d?|\bmeid|\boaid|\bcrashReporter[ _-]?Key|\bdeviceIdentifierForVendor)\b["']?[ \t]*(?:[=:]|[ \t](?=[0-9a-f]{8,}\b|(?=[a-z0-9]*\d)[a-z0-9]{8,}\b))[ \t]*)"#
       + value + #"<(?!SERIAL)[^>\r\n]*>|(?!<SERIAL>)[^\s,;}]+)"#, "$1<SERIAL>"),
+    (#"(?i)(["']?\bapple[ _-]?(?:id|account)\b["']?[ \t]*[=:][ \t]*)"# + value + #"(?!<EMAIL>)(?:\+?\d[\d ().-]{6,}\d|[^\s,;}]+))"#, "$1<EMAIL>"),
+    (#"(?i)(["']?\b(?:mac(?:[-_ ]?address)?(?:-wifi\d+)?|wifi-address|bluetooth-address|rom)\b["']?[ \t]*[=:][ \t]*)(?:["'<]?[0-9a-f]{12}["'>]?(?![0-9a-f]))"#, "$1<MAC>"),
     // Only from a word's start: on one endless word (a hex dump) every other start would cost its whole length again.
     (#"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#, "<EMAIL>"),
     // The Windows form first, so that C:/Users/First Last is one name.  // privacy-scan: ok (an example)
     (#"(?i)(\b[A-Z]:[\\/]Users[\\/])[^\\/\r\n<>"']+"#, "$1<user>"),
     // Apple's .ips files write each slash as "\/".
-    (#"(\\?/Users\\?/)(?!Shared(?![A-Za-z0-9._\-])|<user>)[^\\/\s"'<>:,;)]+"#, "$1<user>"),
+    (#"(?i)(\\?/Users\\?/)(?!Shared(?![A-Za-z0-9._\-])|<user>)[^\\/\s"'<>:,;)]+"#, "$1<user>"),
     (#"(\\?/home\\?/)(?!<user>)[^\\/\s"'<>:,;)]+"#, "$1<user>"),
-    (#"(?i)(\bXiaomi[- ]Pad[- ]8[- ]Pro[- ]?\(?|\b(?:piano|Mac(?:Book)?)(?:-| ?\())[0-9a-f]{4}(?![0-9A-Za-z])"#, "$1<UNIT>"),
+    (#"(?i)(\bunit[=:][ \t]*|\bXiaomi[- ]Pad[- ]8[- ]Pro[- ]?\(?|\b(?:piano|Mac(?:Book)?)(?:-| ?\())[0-9a-f]{4}(?![0-9A-Za-z])"#, "$1<UNIT>"),
     // '-' before ':' in the class: ICU reads "[:" as the start of a POSIX class.
-    (#"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}[-:]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])"#, "<MAC>"),
+    (#"(?<![0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{2}[-:]){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4})(?![0-9A-Fa-f:])"#, "<MAC>"),
   ])
 
   // inet_pton judges each candidate: a time or a ratio is not an address.
   private static let ipv6Candidate = try! NSRegularExpression(
-    pattern: #"(?<![\w:])(?=[0-9A-Fa-f:.]*:)[0-9A-Fa-f:][0-9A-Fa-f:.]*(?:%[A-Za-z0-9._\-]+)?(?![\w:])"#)
+    pattern: #"(?:(?<![\w:.])|(?<=\w:))(?=[0-9A-Fa-f:.]*:)[0-9A-Fa-f:][0-9A-Fa-f:.]*(?:%[A-Za-z0-9._\-]+)?(?![\w:])"#)
 
   private static let postIPv6Rules: [Rule] = {
     let octet = #"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"#
-    return compile([(#"(?<![\d.])(?!127\.0\.0\.1(?!\d))(?!0\.0\.0\.0(?!\d))"# + octet + #"(?:\."# + octet + #"){3}(?!\d|\.\d)"#, "<IP>")])
+    return compile([(#"(?<![\d.vV])(?!127\.0\.0\.1(?!\d))(?!0\.0\.0\.0(?!\d))"# + octet + #"(?:\."# + octet + #"){3}(?!\d|\.\d)"#, "<IP>")])
   }()
 
   private static func compile(_ rules: [(String, String)]) -> [Rule] {
@@ -147,11 +153,11 @@ struct PianoLogSanitizer {
   func sanitize(_ input: String) -> String {
     guard !input.isEmpty else { return input }
     let text = NSMutableString(string: input)
-    // The values this tablet is known by go first, in whatever form a line has them.
-    Self.apply(identity, to: text)
     Self.apply(Self.preIPv6Rules, to: text)
     Self.redactIPv6(text)
     Self.apply(Self.postIPv6Rules, to: text)
+    // Match whole addresses before a known username or unit suffix can split an email or IPv6 address.
+    Self.apply(identity, to: text)
     return text as String
   }
 }

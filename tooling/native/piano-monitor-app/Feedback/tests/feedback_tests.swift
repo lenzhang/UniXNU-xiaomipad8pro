@@ -81,10 +81,12 @@ struct FeedbackTests {
     var id = PianoIdentity()
     id.addHostName("Xiaomi Pad 8 Pro (3fa9)")
     id.add("张三", "<user>")
+    id.add("alice", "<user>")
     id.add("Lab.Net", "<SSID>")
     id.add("piano", "<user>")
     id.add("ab", "<user>")
     let known = PianoLogSanitizer(identity: id)
+    check(known.sanitize("alice@example.com fe80::3fa9%en0") == "<EMAIL> <IPV6>", "identities inside addresses")
     check(known.sanitize("unit 3FA9 of 张三 on Lab.Net") == "unit <UNIT> of <user> on <SSID>", "identity words")
     check(known.sanitize("piano ab LabXNet 0x13fa90") == "piano ab LabXNet 0x13fa90", "common, short and longer words stay")
 
