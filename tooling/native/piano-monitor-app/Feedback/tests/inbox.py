@@ -10,11 +10,15 @@ import io
 import json
 import sys
 import tarfile
+import time
 
 
 class Inbox(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers['Content-Length']))
+        if self.path == '/stall/v1/feedback':
+            time.sleep(3)
+            return
         if self.path != '/v1/feedback':
             status, answer = {'/refuse/v1/feedback': (503, b'{"ok":false,"error":"inbox_full"}'), '/refuse/portal/v1/feedback': (200, b'<html>'),
                               '/refuse/redirect/v1/feedback': (302, b'')}[self.path]

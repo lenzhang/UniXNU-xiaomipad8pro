@@ -273,9 +273,10 @@ struct FeedbackTests {
     await previewed.submit()
     check(sent == [shown] && previewed.phase == .sent && previewed.category == nil, "what was shown was sent, once")
     previewed.edit()
-    previewed.startRecording()
-    while !previewed.recording { try await Task.sleep(for: .milliseconds(5)) }
     previewed.category = .audio
+    previewed.startRecording()
+    check(!previewed.ready, "no submit until the baseline is complete and the recording stops")
+    while !previewed.recording { try await Task.sleep(for: .milliseconds(5)) }
     check(!previewed.ready, "not while it records")
     previewed.stopRecording()
     check(previewed.ready && previewed.recordedTo != nil, "ready after T1")
@@ -284,6 +285,27 @@ struct FeedbackTests {
     let good = model(inbox)
     await good.submit()
     check(good.phase == .sent, "the inbox took it: \(good.phase)")
+
+    let slow = PianoFeedbackModel(recorder: recorder, send: { await PianoFeedbackClient(endpoint: inbox + "/stall", timeout: 0.5).send($0) }, folders: [desktop])
+    slow.category = .wifi
+    slow.note = "slow alice@example.com"
+    await slow.showPreview()
+    let before = slow.preview!.archive
+    let sending = Task { await slow.submit() }
+    try await Task.sleep(for: .milliseconds(100))
+    check(slow.phase == .sending, "main actor responds during a stalled upload")
+    await slow.submit()
+    await sending.value
+    guard case .saved(let first, let reason) = slow.phase else { check(false, "no fallback after timeout"); return }
+    check(reason == PianoFeedbackError.offline.text && (try? Data(contentsOf: first)) == before, "saved exactly the sanitized preview on timeout")
+    slow.edit()
+    await slow.saveToDesktop()
+    guard case .saved(let second, _) = slow.phase else { check(false, "manual save"); return }
+    check(first != second && FileManager.default.fileExists(atPath: first.path), "separate reports cannot overwrite each other")
+    let denied = model("", folders: [root.appendingPathComponent("missing/folder"), sources.logs])
+    await denied.submit()
+    guard case .saved(let fallback, _) = denied.phase else { check(false, "logs fallback"); return }
+    check(fallback.deletingLastPathComponent() == sources.logs, "Desktop inaccessible, saved in logs")
 
     for (endpoint, reason) in [("", PianoFeedbackError.notConfigured), ("http://feedback.example", .notConfigured), ("http://127.0.0.1:1", .offline), (refusing, .refused(503)),
                                (refusing + "/portal", .offline), (refusing + "/redirect", .refused(302))] {
@@ -298,6 +320,7 @@ struct FeedbackTests {
     }
     let nowhere = model("", folders: [root.appendingPathComponent("missing/folder")])
     await nowhere.submit()
-    check(nowhere.phase == .failed(PianoFeedbackError.notConfigured.text), "no place to save: \(nowhere.phase)")
+    guard case .failed(let message) = nowhere.phase else { check(false, "must report failure to save"); return }
+    check(message.contains(PianoFeedbackError.notConfigured.text) && message.contains("\n"), "reports both failures")
   }
 }

@@ -7,7 +7,7 @@ import SwiftUI
 @MainActor @Observable
 final class PianoFeedbackModel {
   enum Phase: Equatable {
-    case editing, collecting, sending, sent
+    case editing, starting, collecting, sending, saving, sent
     case saved(URL, String)      // where the bundle is, and why it was not sent
     case failed(String)
   }
@@ -42,13 +42,18 @@ final class PianoFeedbackModel {
   }
 
   var recording: Bool { recordedFrom != nil && recordedTo == nil }
-  var busy: Bool { phase == .collecting || phase == .sending }
-  var ready: Bool { category != nil && !recording && !busy }
+  var busy: Bool { phase == .starting || phase == .collecting || phase == .sending || phase == .saving }
+  var ready: Bool { category != nil && !recording && phase == .editing }
   private var form: Form { Form(category: category, note: note, contact: contact, recordedFrom: recordedFrom, recordedTo: recordedTo) }
 
   func startRecording() {
+    guard phase == .editing, !recording else { return }
+    phase = .starting
     recordedTo = nil
-    recorder.startRepro { [weak self] in self?.recordedFrom = $0 }
+    recorder.startRepro { [weak self] in
+      self?.recordedFrom = $0
+      self?.phase = .editing
+    }
   }
 
   func stopRecording() { if recording { recordedTo = Date() } }
@@ -85,25 +90,32 @@ final class PianoFeedbackModel {
       phase = .sent
       return
     }
-    save(bundle, because: error.text)
+    await save(bundle, because: error.text)
   }
 
   func saveToDesktop() async {
     guard let bundle = await bundle() else { return }
     preview = nil
-    save(bundle, because: "")
+    await save(bundle, because: "")
   }
 
-  private func save(_ bundle: PianoFeedbackBundle, because reason: String) {
-    let name = "piano-feedback-\(PianoLogRecorder.stamp(Date())).tar.gz"
-    for folder in folders {   // the Desktop may be closed to the app (Privacy & Security)
-      let url = folder.appendingPathComponent(name)
-      if (try? bundle.archive.write(to: url, options: .atomic)) != nil {
-        phase = .saved(url, reason)
-        return
+  private func save(_ bundle: PianoFeedbackBundle, because reason: String) async {
+    phase = .saving
+    // Desktop may be cloud-backed, or closed to the app by Privacy & Security.
+    let saved = await Task.detached(priority: .utility) { [folders, archive = bundle.archive] () -> URL? in
+      let name = "piano-feedback-\(PianoLogRecorder.stamp(Date()))-\(UUID().uuidString.prefix(8)).tar.gz"
+      for folder in folders {
+        let url = folder.appendingPathComponent(name)
+        if (try? archive.write(to: url, options: .atomic)) != nil { return url }
       }
+      return nil
+    }.value
+    if let saved {
+      phase = .saved(saved, reason)
+    } else {
+      let failure = PianoL10n.s(en: "The bundle could not be saved", zh: "诊断包没有保存成功")
+      phase = .failed(reason.isEmpty ? failure : reason + "\n" + failure)
     }
-    phase = .failed(reason.isEmpty ? PianoL10n.s(en: "The bundle could not be saved", zh: "诊断包没有保存成功") : reason)
   }
 
   /// Back to the form with what was typed; after a report was sent, an empty one.
@@ -127,7 +139,7 @@ struct PianoFeedbackView: View {
       switch model.phase {
       case .sent: result("checkmark.circle.fill", .green, PianoL10n.s(en: "✓ Feedback sent. Thank you for helping!", zh: "✓ 反馈已提交，感谢帮助改进！"), "", nil)
       case .saved(let url, let reason):
-        result("folder.fill", .orange, PianoL10n.s(en: "Saved: \(url.lastPathComponent)", zh: "诊断包已保存：\(url.lastPathComponent)"), reason, url)
+        result("folder.fill", .orange, PianoL10n.s(en: "Saved in \(url.deletingLastPathComponent().lastPathComponent): \(url.lastPathComponent)", zh: "诊断包已保存至 \(url.deletingLastPathComponent().lastPathComponent)：\(url.lastPathComponent)"), reason, url)
       case .failed(let reason): result("exclamationmark.triangle.fill", .red, reason, "", nil)
       default: if let preview = model.preview { previewPane(preview) } else { form }
       }

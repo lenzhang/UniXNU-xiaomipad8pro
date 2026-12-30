@@ -19,6 +19,8 @@ enum PianoFeedbackError: Error, Equatable {
 struct PianoFeedbackClient {
   var endpoint = kPianoFeedbackEndpoint   // tooling/feedback/endpoint, by compile-panel.sh
 
+  var timeout: TimeInterval = 60
+
   private final class NoRedirect: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) { completionHandler(nil) }
@@ -46,7 +48,12 @@ struct PianoFeedbackClient {
 
   func send(_ bundle: PianoFeedbackBundle) async -> PianoFeedbackError? {
     guard let request = try? Self.request(bundle, endpoint: endpoint) else { return .notConfigured }
-    let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForResource = timeout   // bound the entire upload, even if the peer keeps trickling bytes
+    config.waitsForConnectivity = false
+    config.httpCookieStorage = nil
+    config.urlCredentialStorage = nil
+    let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
     defer { session.finishTasksAndInvalidate() }
     guard let (data, response) = try? await session.data(for: request) else { return .offline }
     let status = (response as? HTTPURLResponse)?.statusCode ?? 0
