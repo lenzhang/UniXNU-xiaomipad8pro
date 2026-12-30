@@ -669,7 +669,7 @@ struct HostHw {
   unsigned backingChecks = 0, failBackingCheck = 0;
   bool surfaceBackingCurrent(const PianoDpuFlipRequest &) { return ++backingChecks != failBackingCheck; }
   bool surfaceMap(const PianoDpuFlipRequest &r, uint64_t *pages, unsigned max, unsigned *count, void **cookie, const char **why,
-                  void *lease = nullptr, bool = false)
+                  bool = false)
   {
     FakeSurface *f = static_cast<FakeSurface *>(r.surface);
     if (f->mapFails || f->pages.size() > max) {
@@ -684,9 +684,7 @@ struct HostHw {
     if (how == pianoPrepareReadOnly) ++readOnlyPrepares;
     for (size_t i = 0; i < f->pages.size(); ++i) pages[i] = f->pages[i];
     *count = unsigned(f->pages.size());
-    auto *producer = static_cast<FakeLease *>(lease);
-    if (producer) ++producer->references;
-    *cookie = new Cookie{f, true, producer};
+    *cookie = new Cookie{f, true};
     cleanSurfaces.push_back(f);
     ++f->refs;
     ++liveCookies;
@@ -3018,20 +3016,22 @@ static void testDirectTimeoutAndReset()
     if (failure == rightLink) r.dpu.rightStalled = true;               // CTL/left progress alone
     if (failure == reset) r.hw.beforeFrame = [&] { r.hw.producer.reset = 4; };  // reset during latch
     if (failure == restart) r.hw.beforeFrame = [&] { r.hw.producer.producer += 1ull << 32; };  // producer restart
-    CHECK(r.f.requestDirect(qb) == kPianoDpuFlipIndeterminate);
+    CHECK(r.f.requestDirect(qb) == (failure == mapTlb ? kPianoDpuFlipMemory : kPianoDpuFlipIndeterminate));
     r.hw.beforeFrame = {};
-    CHECK(a.refs == 1 && b.refs == 1 && a.lease.references == 1 && b.lease.references == 1 && r.f.directBusy());
+    // The map failed before its flush: the frame shown is still served, the new window has a pin and no lease.
+    CHECK(a.refs == 1 && b.refs == 1 && a.lease.references == 1 && b.lease.references == (failure != mapTlb) && r.f.directBusy());
+    CHECK(r.f.directUncertain == (failure != mapTlb));
     if (failure == mapTlb) {
       CHECK(r.f.slots.find(qb.flip.surface, qb.flip.memory) == -1);
       const int victim = r.f.slots.victim();
       CHECK(victim < 0 || !r.f.slots.slot[victim].quarantined);
-      CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipIndeterminate);
-      CHECK(r.f.directBusy() && r.f.directShadowLatched);
-      CHECK(r.dpu.lastFetch.front() == kSplash);
-      // Retry just the invalidation. The already accepted shadow stays on both links.
-      const unsigned flushes = r.dpu.flushWrites;
+      // The shadow is on both links: the surface is its producer's again. The unacknowledged invalidations keep the pins alone.
+      CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy());
+      CHECK(r.dpu.lastFetch.front() == kSplash && !a.lease.references && a.refs == 1 && b.refs == 1);
+      CHECK(r.f.requestDirect(qa) == kPianoDpuFlipMemory && a.refs == 1 && !a.lease.references && !r.f.directBusy());
       r.smmu.syncStuck = false;
-      CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes);
+      CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown && a.refs == 1 && !b.refs && r.hw.liveCookies == 1);
+      CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
     } else {
       if (failure == rightLink) {
         CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipIndeterminate && a.refs == 1 && b.refs == 1);
@@ -3042,8 +3042,8 @@ static void testDirectTimeoutAndReset()
     CHECK(!r.f.directBusy() && !a.refs && !b.refs && !a.lease.references && !b.lease.references && !r.hw.liveCookies);
     CHECK(r.dpu.lastFetch.front() == kSplash);
   }
-  // A cached window's eviction: an unacknowledged TLB invalidation keeps the window quarantined and its pin until the shadow
-  // retry has acknowledged it, while the other cached windows stay mapped.
+  // A cached window's eviction: an unacknowledged TLB invalidation keeps the window quarantined with its pin until a later one is
+  // acknowledged, while the other cached windows stay mapped.
   Rig r;
   CHECK(r.ready());
   directCrossbar(r);
@@ -3058,18 +3058,21 @@ static void testDirectTimeoutAndReset()
   const int victim = r.f.slots.victim();
   CHECK(victim >= 0 && r.f.slots.slot[victim].key == &a);   // the least recently used cached window
   r.smmu.syncStuck = true;
-  CHECK(r.f.requestDirect(qe) == kPianoDpuFlipIndeterminate && r.f.slots.slot[victim].quarantined);
+  CHECK(r.f.requestDirect(qe) == kPianoDpuFlipMemory && !r.f.directUncertain && r.f.slots.slot[victim].quarantined);
   CHECK(a.refs == 1 && !a.lease.references && d.refs == 1 && d.lease.references == 1 && e.refs == 0 && r.f.directBusy());
-  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipIndeterminate && r.f.directBusy() && r.f.directShadowLatched);
-  const unsigned flushes = r.dpu.flushWrites;
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy());
+  CHECK(a.refs == 1 && d.refs == 1 && !d.lease.references && b.refs == 1 && c.refs == 1 && r.hw.liveCookies == 4);
+  // The next window wanted, by an ordinary flip here, takes both back.
   r.smmu.syncStuck = false;
-  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes);
-  CHECK(!r.f.directBusy() && !a.refs && !d.refs && !d.lease.references && b.refs == 1 && c.refs == 1 && r.hw.liveCookies == 2);
+  auto ordinary = req(&e);
+  CHECK(r.f.request(ordinary) == kPianoDpuFlipShown && e.refs == 1);
+  CHECK(!a.refs && !d.refs && b.refs == 1 && c.refs == 1 && r.hw.liveCookies == 3);
   r.f.revert("model done");
   CHECK(!a.refs && !b.refs && !c.refs && !d.refs && !e.refs && !r.hw.liveCookies);
 }
 
-// The first direct request can fail while replacing an ordinary window, before a direct frame has ever been staged.
+// The first direct request can fail while replacing an ordinary window, before a direct frame has ever been staged: that is a
+// refusal, with no shadow handoff to wait for.
 static void testDirectFirstEviction()
 {
   Rig r;
@@ -3083,11 +3086,16 @@ static void testDirectFirstEviction()
   auto next = directRequest(r, &a), shadow = directRequest(r, nullptr);
   next.flip.memory = a.memoryAlt = &a.memoryAlt;
   r.smmu.syncStuck = true;
-  CHECK(r.f.requestDirect(next) == kPianoDpuFlipIndeterminate && r.f.directUncertain);
+  const auto flushes = r.dpu.flushWrites;
+  CHECK(r.f.requestDirect(next) == kPianoDpuFlipMemory && !r.f.directBusy() && r.dpu.flushWrites == flushes);
   CHECK(a.refs == 1 && b.refs == 1 && !a.lease.references && r.f.slots.slot[0].quarantined);
+  // Nothing to hand back: the ordinary frame is still the panel's, and flips go on.
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes && r.f.slots.shown == 1);
   r.smmu.syncStuck = false;
+  CHECK(r.f.requestDirect(next) == kPianoDpuFlipShown);   // the old window's invalidation is acknowledged first
+  CHECK(a.refs == 1 && b.refs == 1 && a.lease.references == 1 && !r.f.slots.slot[0].quarantined && r.hw.liveCookies == 2);
   CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
-  CHECK(!r.f.directBusy() && !a.refs && !b.refs && !r.hw.liveCookies && r.dpu.lastFetch.front() == kSplash);
+  CHECK(!r.f.directBusy() && !a.refs && b.refs == 1 && r.hw.liveCookies == 1 && r.dpu.lastFetch.front() == kSplash);
   r.f.revert("model done");
 }
 
@@ -3231,8 +3239,8 @@ static void testDirectMappingCache()
 }
 
 // A direct cache hit on a window still pending or held by an ordinary flip's unanswered flush: any refusal keeps the window
-// mapped and pinned (no eviction, no unmap) and its lease through the shadow's latch; the pending window retires with the shadow,
-// the held-only window stays cached without its lease.
+// mapped and pinned (no eviction, no unmap) as that flip left it. The direct request never flushed, so the window takes no lease
+// and the display stays the ordinary flips'.
 static void testDirectCacheHeldRejection()
 {
   const uint64_t bytes = kSplashStride * kPanelHeight;
@@ -3261,27 +3269,31 @@ static void testDirectCacheHeldRejection()
     if (refusal == Refusal::fence) r.hw.duringDirectClean = [&] { b.lease.effective = false; };
     if (refusal == Refusal::stale) r.hw.duringDirectClean = [&] { b.seed += 1; };
     auto direct = directRequest(r, &b);
-    CHECK(r.f.requestDirect(direct) == kPianoDpuFlipIndeterminate);
+    CHECK(r.f.requestDirect(direct) == (refusal == Refusal::clean ? kPianoDpuFlipClean : refusal == Refusal::fence ?
+                                        kPianoDpuFlipFence : kPianoDpuFlipStale));
     CHECK(r.f.slots.slot[slot].key == &b && r.f.slots.slot[slot].key2 == qb.memory && !r.f.slots.slot[slot].quarantined);
-    CHECK(r.f.rec.held == 2 && r.f.slots.pending == 1 && r.f.directBusy() && r.f.directUncertain);
+    CHECK(r.f.rec.held == 2 && r.f.slots.pending == 1 && !r.f.directBusy());
     CHECK(sm::lookup(r.f.tables, iova).pa == b.pages[0]);
     CHECK(a.refs == 1 && b.refs == 1 && r.hw.liveCookies == 2);
     CHECK(r.f.st.evictions == evictions && r.f.st.maps == maps && r.hw.leafInvalidations == invalidations);
-    CHECK(b.lease.references == 1 && b.lease.drops == 0);
+    CHECK(!b.lease.references);
     r.hw.duringDirectClean = {};
     r.hw.failCleanBytes = 0;
     b.lease.effective = true;
     b.seed = 1;
+    const auto flushes = r.dpu.flushWrites;
     auto shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes);
+    CHECK(r.f.rec.held == 2 && r.f.slots.pending == 1 && r.f.slots.shown == 0 && sm::lookup(r.f.tables, iova).ok);
+    direct = directRequest(r, &b);
+    CHECK(r.f.requestDirect(direct) == kPianoDpuFlipShown && b.lease.references == 1 && r.f.rec.held == 0);
     CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
-    CHECK(!r.f.directBusy() && r.f.rec.held == 0 && r.f.slots.pending == -1 && r.f.slots.shown == -1);
-    CHECK(!sm::lookup(r.f.tables, iova).ok);
-    CHECK(b.lease.references == 0 && b.lease.drops == 1);
+    CHECK(!r.f.directBusy() && r.f.slots.pending == -1 && r.f.slots.shown == -1 && !sm::lookup(r.f.tables, iova).ok);
+    CHECK(!b.lease.references);
     r.f.revert("model done");
     CHECK(!a.refs && !b.refs && !r.hw.liveCookies);
   }
-  {   // A window only held (the pending slot is another): the refusal keeps it mapped and pinned, its cached lease stays while the
-      // older flush can still latch, then comes off after the shadow latches, leaving the idle window cached.
+  {   // A window only held (the pending slot is another): the refusal keeps it mapped and pinned, and the slot marks as they were.
     Rig r;
     CHECK(r.ready());
     directCrossbar(r);
@@ -3303,22 +3315,16 @@ static void testDirectCacheHeldRejection()
     const uint64_t evictions = r.f.st.evictions, maps = r.f.st.maps;
     r.hw.failCleanBytes = UINT64_MAX;
     auto direct = directRequest(r, &b);
-    CHECK(r.f.requestDirect(direct) == kPianoDpuFlipIndeterminate);
+    CHECK(r.f.requestDirect(direct) == kPianoDpuFlipClean);
     CHECK(r.f.slots.slot[slot].key == &b && r.f.slots.slot[slot].key2 == qb.memory && !r.f.slots.slot[slot].quarantined);
-    CHECK(r.f.rec.held == 6 && r.f.slots.pending == 2 && r.f.directBusy() && r.f.directUncertain);
+    CHECK(r.f.rec.held == 6 && r.f.slots.pending == 2 && r.f.slots.shown == 0 && !r.f.directBusy());
     CHECK(sm::lookup(r.f.tables, iova).pa == b.pages[0]);
     CHECK(a.refs == 1 && b.refs == 1 && c.refs == 1 && r.hw.liveCookies == 3);
     CHECK(r.f.st.evictions == evictions && r.f.st.maps == maps && r.hw.leafInvalidations == invalidations);
-    CHECK(b.lease.references == 1 && b.lease.drops == 0);
+    CHECK(!b.lease.references);
     r.hw.failCleanBytes = 0;
-    bool leaseAtShadowLatch = false;
-    r.hw.beforeFrame = [&] { leaseAtShadowLatch |= b.lease.references == 1; };
-    auto shadow = directRequest(r, nullptr);
-    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy());
-    r.hw.beforeFrame = {};
-    CHECK(leaseAtShadowLatch);
-    CHECK(r.f.rec.held == 0 && r.f.slots.pending == -1 && r.f.slots.shown == -1);
-    CHECK(a.refs == 0 && c.refs == 0 && b.refs == 1 && r.hw.liveCookies == 1 && b.lease.references == 0 && b.lease.drops == 1);
+    // The next ordinary flip of it is served from the same window; its latch ends the hold.
+    CHECK(r.f.request(qb) == kPianoDpuFlipShown && r.f.rec.held == 0 && r.f.slots.shown == slot && r.f.st.maps == maps);
     CHECK(sm::lookup(r.f.tables, iova).pa == b.pages[0]);
     r.f.revert("model done");
     CHECK(!a.refs && !b.refs && !c.refs && !r.hw.liveCookies);
@@ -3445,6 +3451,205 @@ static void testDirectFailedFrame()
     }
     CHECK(r.f.requestDirect(qa) == kPianoDpuFlipOff && !a.refs && !b.refs && !r.hw.liveCookies);
   }
+}
+
+// Which windows hold a producer's lease. The GPU cannot write a leased surface, and only a direct return to the shadow asks for the
+// leases back: with no direct frame out (directBusy) there is nobody left to end one.
+static unsigned windowLeases(Rig &r)
+{
+  unsigned n = 0;
+  for (const auto &slot : r.f.slots.slot)
+    n += slot.cookie && static_cast<Cookie *>(slot.cookie)->lease;
+  return n;
+}
+static bool leasesOwned(Rig &r) { return !windowLeases(r) || r.f.directBusy(); }
+
+// The lease ends with the last frame that can fetch the surface (pad1 2026-12-30: two Submits of WindowServer were each refused for
+// their whole 5 s on a surface the panel had left). The guard: it is held at every frame start until the shadow has latched and both
+// links have drained the frame before it.
+static void testDirectLeaseEnds()
+{
+  constexpr uint64_t bytes = kSplashStride * kPanelHeight;
+  const auto prepare = [](Rig &r) {
+    CHECK(r.ready());
+    directCrossbar(r);
+    r.f.cfg.directScanout = true;
+  };
+  // The return to the boot framebuffer did not latch in time (bootPending) and lands with the direct frame's flush, or with the
+  // shadow's. Either latch forgets which window was pending.
+  for (bool frameLatches : {true, false}) {
+    Rig r;
+    prepare(r);
+    FakeSurface ordinary(0x8c3000000ull, bytes), a(0x8d3000000ull, bytes);
+    auto frame = req(&ordinary), boot = req(nullptr);
+    CHECK(r.f.request(frame) == kPianoDpuFlipShown);
+    r.dpu.latchNever = true;
+    CHECK(r.f.request(boot) == kPianoDpuFlipLatch && r.f.bootPending);
+    r.dpu.latchNever = false;
+    r.hw.advance(9000);
+    CHECK(!r.dpu.pendingFlush && r.dpu.lastFetch.front() == kSplash);
+    auto direct = directRequest(r, &a), shadow = directRequest(r, nullptr);
+    if (frameLatches) r.dpu.underrunNext = true;
+    else r.dpu.latchNever = true;
+    CHECK(r.f.requestDirect(direct) == kPianoDpuFlipIndeterminate && a.lease.references == 1 && r.f.directBusy());
+    r.dpu.latchNever = false;
+    r.hw.beforeFrame = [&] { CHECK(a.lease.references == 1); };
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+    r.hw.beforeFrame = {};
+    CHECK(r.dpu.lastFetch.front() == kSplash && !r.f.directBusy());
+    CHECK(!a.lease.references && leasesOwned(r));
+    r.f.revert("model done");
+    CHECK(!r.hw.liveCookies);
+  }
+  // The shadow latched and drained. Underruns of the way there are counted, and hold neither the lease nor the display.
+  for (bool failed : {false, true}) {
+    Rig r;
+    prepare(r);
+    FakeSurface a(0x8c3000000ull, bytes), b(0x8d3000000ull, bytes);
+    auto qa = directRequest(r, &a), qb = directRequest(r, &b), shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+    r.hw.beforeFrame = [&] { r.dpu.underrunNext = true; };   // every frame, as with a starved memory path
+    if (failed) CHECK(r.f.requestDirect(qb) == kPianoDpuFlipIndeterminate && b.lease.references == 1);
+    CHECK(a.lease.references == 1);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+    CHECK(r.dpu.lastFetch.front() == kSplash && !r.f.directBusy() && !a.lease.references && !b.lease.references && leasesOwned(r));
+    CHECK(r.f.st.underrunFrames == 1 && r.f.state == State::ready);
+    r.hw.beforeFrame = {};
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown && r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+    r.f.revert("model done");
+    CHECK(!r.hw.liveCookies);
+  }
+  // A fault nobody can attribute stays recorded, whatever the panel shows. The producer has its surface back at the shadow's latch;
+  // the translation then goes the way of any flip with such a fault.
+  {
+    Rig r;
+    prepare(r);
+    r.f.sharedContext = r.hw.sharedSmmu = true;
+    FakeSurface a(0x8c3000000ull, bytes);
+    auto qa = directRequest(r, &a), shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+    r.smmu.fault(external::kSurfaces.iova(0), 3, 2);
+    r.smmu.fault(r.f.current.base, 3, 2);
+    r.f.watch();
+    CHECK(r.f.directUncertain && faultPending(r) && a.lease.references == 1);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+    CHECK(r.dpu.act(0, kSrc0Addr) == kSplash && r.dpu.act(1, kSrc0Addr) == kSplash);
+    CHECK(!a.lease.references && !r.f.directBusy() && !r.hw.liveCookies && r.f.state == State::failed);
+  }
+  // A stuck TLB sync keeps the window's pin and mapping, not the producer's lease: the pipes are off the surface.
+  {
+    Rig r;
+    prepare(r);
+    FakeSurface a(0x8c3000000ull, bytes);
+    auto qa = directRequest(r, &a), shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+    r.smmu.syncStuck = true;
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy());
+    CHECK(r.dpu.lastFetch.front() == kSplash && a.refs == 1 && a.md.wired == 1 && !a.lease.references);
+    r.smmu.syncStuck = false;
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown && a.refs == 1 && a.md.wired == 1);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !a.refs && !a.md.wired);
+  }
+  // The guard. A shadow flush the panel did not take, or one link did not drain, ends no lease.
+  for (bool accepted : {false, true}) {
+    Rig r;
+    prepare(r);
+    FakeSurface a(0x8c3000000ull, bytes);
+    auto qa = directRequest(r, &a), shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+    (accepted ? r.dpu.rightStalled : r.dpu.latchNever) = true;
+    for (unsigned i = 0; i < 3; ++i)
+      CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipIndeterminate && a.lease.references == 1 && a.refs == 1 && r.f.directBusy());
+    r.dpu.rightStalled = r.dpu.latchNever = false;
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !a.lease.references && !a.refs);
+  }
+  // The same guard when flips are given up or go off for the boot under a direct frame. The return to the shadow is still answered then.
+  for (bool off : {false, true}) {
+    Rig r;
+    prepare(r);
+    FakeSurface a(0x8c3000000ull, bytes);
+    auto qa = directRequest(r, &a), shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+    r.dpu.rightStalled = true;   // CTL takes the shadow, the right link still scans the frame before it
+    if (off) r.f.revert("model fault");
+    else CHECK(!r.f.giveUp("model storm"));
+    CHECK(r.f.state == State::failed && a.lease.references == 1 && a.refs == 1 && r.f.directBusy());
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipIndeterminate && a.lease.references == 1 && a.refs == 1);
+    r.dpu.rightStalled = false;
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !a.lease.references && !a.refs && !r.f.directBusy());
+  }
+  // The watch gives flips up, or off for the boot, while a first direct frame over an ordinary one is uncertain: the windows are
+  // let go, and the display is no longer busy with them (else the panel never sleeps again and the shadow is asked for forever).
+  for (bool lost : {false, true}) {
+    Rig r;
+    prepare(r);
+    r.f.sharedContext = r.hw.sharedSmmu = true;
+    r.f.cfg.missStreak = 1;
+    FakeSurface ordinary(0x8c3000000ull, bytes), a(0x8d3000000ull, bytes);
+    auto frame = req(&ordinary);
+    auto direct = directRequest(r, &a), shadow = directRequest(r, nullptr);
+    CHECK(r.f.request(frame) == kPianoDpuFlipShown);
+    r.dpu.latchNever = true;
+    CHECK(r.f.requestDirect(direct) == kPianoDpuFlipIndeterminate && !r.f.directShown && a.lease.references == 1);
+    r.dpu.latchNever = false;
+    r.hw.advance(9000);
+    if (lost) {
+      r.smmu.fault(external::kSurfaces.iova(0), 3, 2);
+      r.smmu.fault(r.f.current.base, 3, 2);
+      r.f.watch();
+    } else {
+      r.f.giveUp("model storm");
+    }
+    CHECK(r.f.state == (lost ? State::failed : State::ready) && !a.refs && !a.lease.references && !r.hw.liveCookies);
+    CHECK(!r.f.directBusy() && leasesOwned(r));
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+  }
+}
+
+// A refusal before the flush leaves the display as it was: no lease taken over, nothing uncertain, the frame on the panel still served.
+static void testDirectRefusedBeforeFlush()
+{
+  constexpr uint64_t bytes = kSplashStride * kPanelHeight;
+  enum class Refusal { clean, fence, stale, evict, map };
+  for (bool shown : {false, true})
+    for (Refusal refusal : {Refusal::clean, Refusal::fence, Refusal::stale, Refusal::evict, Refusal::map}) {
+      Rig r;
+      CHECK(r.ready());
+      directCrossbar(r);
+      r.f.cfg.directScanout = true;
+      FakeSurface a(0x8c3000000ull, bytes), b(0x8d3000000ull, bytes), c(0x8e3000000ull, bytes);
+      auto qa = directRequest(r, &a), qb = directRequest(r, &b), qc = directRequest(r, &c), shadow = directRequest(r, nullptr);
+      if (refusal == Refusal::clean || refusal == Refusal::fence || refusal == Refusal::stale) {   // b cached
+        auto cached = req(&b);
+        CHECK(shown ? r.f.requestDirect(qb) == kPianoDpuFlipShown : r.f.request(cached) == kPianoDpuFlipShown);
+      } else if (refusal == Refusal::evict) {   // b cached with another backing: it goes before the new one is mapped
+        auto cached = req(&b);
+        CHECK(shown ? r.f.requestDirect(qb) == kPianoDpuFlipShown : r.f.request(cached) == kPianoDpuFlipShown);
+        qb.flip.memory = b.memoryAlt = &b.memoryAlt;
+      }
+      auto under = req(&c);
+      CHECK(shown ? r.f.requestDirect(qa) == kPianoDpuFlipShown : r.f.request(under) == kPianoDpuFlipShown);
+      if (refusal == Refusal::clean) r.hw.failCleanBytes = UINT64_MAX;
+      if (refusal == Refusal::fence) r.hw.duringDirectClean = [&] { b.lease.effective = false; };
+      if (refusal == Refusal::stale) r.hw.duringDirectClean = [&] { b.seed += 1; };
+      if (refusal == Refusal::evict || refusal == Refusal::map) r.smmu.syncStuck = true;
+      const auto flushes = r.dpu.flushWrites;
+      const uint32_t want = refusal == Refusal::clean ? kPianoDpuFlipClean : refusal == Refusal::fence ? kPianoDpuFlipFence :
+                            refusal == Refusal::stale ? kPianoDpuFlipStale : kPianoDpuFlipMemory;
+      CHECK(r.f.requestDirect(qb) == want && r.dpu.flushWrites == flushes);
+      CHECK(!r.f.directUncertain && !r.f.directFailed && r.f.directBusy() == shown && !b.lease.references && leasesOwned(r));
+      CHECK(windowLeases(r) == shown && a.lease.references == shown);
+      r.hw.failCleanBytes = 0;
+      r.hw.duringDirectClean = {};
+      r.smmu.syncStuck = false;
+      // The next frame is direct again, and a window left behind by the stuck invalidation is taken back with it.
+      auto next = shown ? qc : qa;
+      CHECK(r.f.requestDirect(next) == kPianoDpuFlipShown);
+      for (const auto &slot : r.f.slots.slot) CHECK(!slot.quarantined);
+      CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy() && !windowLeases(r));
+      r.f.revert("model done");
+      CHECK(!r.hw.liveCookies && !a.refs && !b.refs && !c.refs);
+    }
 }
 
 static void testSharedBankPrimaryRecovery()
@@ -4854,6 +5059,37 @@ static void testDirectDisplayOff()
   CHECK(!r.hw.liveCookies && !glyph.refs);
 }
 
+// A cursor word that does not read back stops a direct frame, or a cursor update over one, before the flush. The frame shown stays
+// served and leased, the refused one takes no lease, and the shadow's flush takes the staged cursor off.
+static void testDirectCursorReadback()
+{
+  constexpr uint64_t bytes = kSplashStride * kPanelHeight;
+  for (unsigned kind = 0; kind < 3; ++kind) {   // the first direct frame, the next one, a cursor update
+    Rig r;
+    CHECK(readyCursor(r, true));
+    r.f.cfg.directScanout = true;
+    FakeSurface a(0x8c3000000ull, bytes), b(0x8d3000000ull, bytes), glyph(testram::kWindowStretch + 0x6000000, 65536);
+    auto qa = directRequest(r, &a), qb = directRequest(r, &b), shadow = directRequest(r, nullptr);
+    if (kind) CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+    auto cursor = cursorReq(&glyph);
+    qb.activeSlots = 3;
+    r.dpu.ignoredWriteOnce = overlay::kCursorSspp + kOutXy;
+    const auto flushes = r.dpu.flushWrites;
+    if (kind == 2) CHECK(r.f.requestCursor(cursor) == PianoDpuCursorResult::readback);
+    else CHECK(r.f.requestDirect(qb, &cursor) == kPianoDpuFlipCursorRefused && cursor.result == PianoDpuCursorResult::readback);
+    CHECK(r.dpu.flushWrites == flushes && !r.dpu.ignoredWriteOnce);
+    CHECK(!r.f.directUncertain && r.f.directBusy() == (kind != 0) && r.f.slots.pending < 0);
+    CHECK(a.lease.references == (kind != 0) && !b.lease.references && !b.refs && leasesOwned(r));
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy() && !windowLeases(r));
+    CHECK(r.f.clearCursor() && !r.f.cursorVisible());
+    checkCursorStage(r, false);
+    CHECK(r.f.requestDirect(qb, &cursor) == kPianoDpuFlipShown && r.f.cursorVisible());
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+    r.f.revert("model done");
+    CHECK(!r.hw.liveCookies && !glyph.refs);
+  }
+}
+
 // The producer's lease over a compressed desktop: the surface it drew is the one the pipes decode, from latch to retirement.
 static void testUbwcLease()
 {
@@ -6197,6 +6433,9 @@ int main(int argc, char **argv)
   testPanelFaultGuards();
   testDirectFaultOwnership();
   testDirectFailedFrame();
+  testDirectLeaseEnds();
+  testDirectRefusedBeforeFlush();
+  testDirectCursorReadback();
   testSharedBankPrimaryRecovery();
   testDirectCursor();
   testCursorGeometry();

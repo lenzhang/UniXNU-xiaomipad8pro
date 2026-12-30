@@ -321,7 +321,7 @@ struct Hw {
   void irqDelivered() {}
   uint32_t takeIrqBits() { return std::exchange(sticky, 0u); }
   uint64_t surfaceLength(const PianoDpuFlipRequest &r) { return static_cast<FakeSurface *>(r.surface)->length; }
-  bool surfaceMap(const PianoDpuFlipRequest &r, uint64_t *pages, unsigned max, unsigned *count, void **cookie, const char **why, void *, bool)
+  bool surfaceMap(const PianoDpuFlipRequest &r, uint64_t *pages, unsigned max, unsigned *count, void **cookie, const char **why, bool)
   {
     auto *s = static_cast<FakeSurface *>(r.surface);
     if (s->unmappable || s->pages.size() > max) {

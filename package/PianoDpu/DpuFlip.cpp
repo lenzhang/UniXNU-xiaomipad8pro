@@ -409,7 +409,7 @@ class KernelHw {
     return md ? md->getLength() : 0;
   }
   bool surfaceMap(const PianoDpuFlipRequest &r, uint64_t *pages, unsigned max, unsigned *count, void **cookie, const char **why,
-                  void *producerLease = nullptr, bool cursor = false)
+                  bool cursor = false)
   {
     IOMemoryDescriptor *md = OSDynamicCast(IOMemoryDescriptor, static_cast<OSObject *>(r.memory));
     OSObject *surface = static_cast<OSObject *>(r.surface);
@@ -443,15 +443,13 @@ class KernelHw {
     c->memory = md;
     c->prepared = true;
     c->references = 1;
-    c->producerLease = static_cast<OSObject *>(producerLease);
-    if (c->producerLease) c->producerLease->retain();
     surface->retain();
     md->retain();
     *cookie = c;
     return true;
   }
-  // A direct window's producer lease, replaced (nullptr: released) while the mapping stays. A cached window holds none: only
-  // the shown and pending frames do (NativeAdrenoVm keeps two display leases).
+  // A direct window's producer lease, replaced (nullptr: released) while the mapping stays. Only the shown and pending frames hold
+  // one (NativeAdrenoVm keeps two display leases): from the flush that stages the window to the latch that replaces it.
   void surfaceLease(void *cookie, void *lease)
   {
     Cookie *c = static_cast<Cookie *>(cookie);
@@ -636,9 +634,9 @@ class ExternalHw {
   uint32_t takeIrqBits() { return __atomic_exchange_n(&sticky, 0u, __ATOMIC_ACQ_REL); }
   uint64_t surfaceLength(const PianoDpuFlipRequest &r) { return gHw.surfaceLength(r); }
   bool surfaceMap(const PianoDpuFlipRequest &r, uint64_t *pages, unsigned max, unsigned *count, void **cookie, const char **why,
-                  void *lease, bool cursor)
+                  bool cursor)
   {
-    return gHw.surfaceMap(r, pages, max, count, cookie, why, lease, cursor);
+    return gHw.surfaceMap(r, pages, max, count, cookie, why, cursor);
   }
   void surfaceRelease(void *cookie) { gHw.surfaceRelease(cookie); }
   uint32_t surfaceCacheMode(void *cookie) { return gHw.surfaceCacheMode(cookie); }
@@ -1143,13 +1141,16 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
     return true;
   };
   if (flipPresentationQuarantined()) return quarantined();
-  if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE) && !gFlipper.needsNativeCopy()) {
+  // A direct frame going back to the shadow is no frame to serve. The caller asks until it is told Shown and keeps its lease until
+  // then, so the flipper answers it also when flips are off for the boot, and without a direct frame out also under a sleeping panel.
+  IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+  const bool retire = direct && !r->surface && lock;
+  if (!retire && !__atomic_load_n(&gServing, __ATOMIC_ACQUIRE) && !gFlipper.needsNativeCopy()) {
     if (flipPresentationQuarantined()) return quarantined();
     r->result = r->surface || direct || scale || ubwc ? kPianoDpuFlipOff : kPianoDpuFlipShown;
     r->latchUs = r->workUs = 0;
     return true;
   }
-  IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
   IOLockLock(lock);
   if (flipPresentationQuarantined()) {
     IOLockUnlock(lock);
@@ -1161,13 +1162,13 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
     IOLockUnlock(lock);
     return true;
   }
-  if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE) || (scale && !gScaleClient)) {
+  if ((!retire && !__atomic_load_n(&gServing, __ATOMIC_ACQUIRE)) || (scale && !gScaleClient)) {
     r->result = r->surface || direct || scale || ubwc ? kPianoDpuFlipOff : kPianoDpuFlipShown;
     r->latchUs = r->workUs = 0;
     IOLockUnlock(lock);
     return true;
   }
-  if (gPanelPaused) {
+  if (gPanelPaused && !(retire && !gFlipper.directBusy())) {
     r->result = kPianoDpuFlipPaused;
     r->latchUs = r->workUs = 0;
     IOLockUnlock(lock);

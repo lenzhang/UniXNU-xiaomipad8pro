@@ -459,10 +459,17 @@ frame is linear. Retirement recognizes both programs and retains both windows un
 boundary passes on both links.
 
 A direct window with the same surface, descriptor, length, layout, UBWC modifier and memory attribute generation can be
-reused without listing pages or invalidating the TLB. Only shown and pending frames need producer leases during normal use.
-A superseded window keeps its surface, descriptor and prepare. A window held by an unanswered flush keeps any lease until
-the shadow drains. The bounded LRU skips shown, pending and held windows. Replacement and eviction release the pin only
-after unmapping and TLB synchronization. An unacknowledged invalidation blocks power-off until cleanup completes.
+reused without listing pages or invalidating the TLB. A superseded window keeps its surface, descriptor and prepare. The
+bounded LRU skips shown, pending and held windows. Replacement and eviction release the pin only after unmapping and TLB
+synchronization.
+
+A window holds a producer lease from the flush that stages it to the latch that replaces it. A request refused before its
+flush takes no lease and leaves the display as it was: the frame shown is still served, and a window that an older ordinary
+flush can reach keeps its pin and mapping. Once the shadow has latched and both links have passed a later frame boundary, no
+pipe fetches a window, so every lease ends there. An underrun on the way is counted. An unacknowledged TLB invalidation keeps
+that window pinned and out of use until a later window needs one. A fault that names no single output ends flips for the boot
+as at any flip. While the shadow has not latched, or one link has not passed the boundary, the leases, the pins and the panel's
+power stay, and the caller asks again. PianoDpu answers that question also after flips went off for the boot.
 
 PianoDpu publishes one record per latched new surface through the [read-only flip ring](../tools/frametime.md#panel-side-series-the-flip-ring).
 

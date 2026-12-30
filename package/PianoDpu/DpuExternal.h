@@ -467,7 +467,7 @@ class Output {
     unsigned count = 0;
     void *cookie = nullptr;
     const char *why = "?";
-    if (!hw.surfaceMap(r, pages, pool.slotPages() - smmu::kGuardPages, &count, &cookie, &why, nullptr, cursor)) {
+    if (!hw.surfaceMap(r, pages, pool.slotPages() - smmu::kGuardPages, &count, &cookie, &why, cursor)) {
       hw.note("external: a %llux%llu surface not mapped: %s", (unsigned long long)r.width, (unsigned long long)r.height, why);
       return kPianoDpuFlipMemory;
     }
