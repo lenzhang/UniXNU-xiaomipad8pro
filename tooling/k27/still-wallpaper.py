@@ -16,7 +16,7 @@ tooling/k27/still-wallpaper.sh installs at boot, written here once, the same byt
   UseAsDesktopWallpaperAndScreenSaverWallpaper is True with ImageFormatVersion 1 and IsSystemDefault False so lock/idle export agrees.
   No Apple picture or property list is stored in this repository or staged; the stock picture is read on the tablet at run time.
 - Index.plist: the account's wallpaper store (~/Library/Application Support/com.apple.wallpaper/Store/Index.plist) with the same static
-  choice pinned across AllSpacesAndDisplays, Idle and SystemDefault, for both desktop and lock/idle wake after login; written where the
+  choice pinned across AllSpacesAndDisplays, Idle (macOS drops this key; the seed keeps its bytes so that ours stays recognisable) and SystemDefault, for both desktop and lock/idle wake after login; written where the
   account has none, the existing choice is ours, or (once on upgrade to v1.1.0) the store still points at our v1.0.0 DefaultDesktop.heic
   seed, Provider 'default', or Aerials.
 """

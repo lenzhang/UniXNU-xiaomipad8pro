@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Host test of still-wallpaper.py, still-wallpaper.sh, and piano-wallpaper-sync.m on a temporary fake root;
 no Apple files, no host settings modifications, and no tablet access."""
+import datetime
 import importlib.util
 import os
 import plistlib
@@ -10,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -104,7 +106,7 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
         assert prefs['StoreIndexMigrationVersion'] == 10 and prefs['SonomaFirstRunMigrationPerformed'] is True, prefs
 
     migrated = plistlib.loads(store_path.read_bytes())
-    for key in ('AllSpacesAndDisplays', 'Idle', 'SystemDefault'):
+    for key in ('AllSpacesAndDisplays', 'SystemDefault'):
         assert migrated[key]['Type'] == 'linked'
         check(migrated[key]['Linked']['Content']['Choices'][0], stock_url)
     check(migrated['Displays']['11111111-2222-3333-4444-555555555555']['Linked']['Content']['Choices'][0], stock_url)
@@ -222,6 +224,98 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
             run(str(sync_bin), '--apply', env=sync_env)
             assert store_path.read_bytes() == data and mov1.exists()
             assert log_path.read_text().splitlines() == [saver]
+
+    # A still picture is still on the lock and idle screen too. Type desktop has no idle part (macOS then shows its default, the
+    # Aerial); in Type individual a default idle part is nobody's choice. What the user chose stays byte for byte.
+    def slot(provider, when=1):
+        stamp = datetime.datetime(2026, 12, 30, 0, 0, when)
+        return {**content(provider), 'LastSet': stamp, 'LastUse': stamp}
+
+    def split(desktop, idle=None, when=1):
+        if idle is None:
+            return {'Desktop': slot(desktop, when), 'Type': 'desktop'}
+        return {'Desktop': slot(desktop, when), 'Idle': slot(idle, when), 'Type': 'individual'}
+
+    def joined(desktop, when=1):
+        return {'Linked': slot(desktop, when), 'Type': 'linked'}
+
+    photos, color = 'com.apple.wallpaper.choice.photos', 'com.apple.wallpaper.choice.color'
+    restart = 'restart-exact-pid: WallpaperAgent WallpaperAerialsExtension'
+
+    def store_of(everywhere=None, displays=None, spaces=None):
+        scopes = {'Displays': displays or {}, 'Spaces': spaces or {}, 'SystemDefault': one('default')}
+        return {**scopes, 'AllSpacesAndDisplays': everywhere} if everywhere else scopes
+
+    for before, after in (
+            (store_of(split(photos)), store_of(joined(photos))),
+            (store_of(split(color, 'default')), store_of(joined(color))),
+            (store_of(None, {'d': split(photos, 'default'), 'e': one(aerials)}), store_of(None, {'d': joined(photos), 'e': one(aerials)})),
+            (store_of(None, None, {'s': {'Default': split(photos, 'default'), 'Displays': {'d': split(color, 'default')}}}),
+             store_of(None, None, {'s': {'Default': joined(photos), 'Displays': {'d': joined(color)}}})),
+            (store_of(split(photos), {'d': split(photos, 'default')}), store_of(joined(photos), {'d': joined(photos)})),
+            (store_of(joined(photos)), None),                       # as macOS writes it back: no "Idle" at the top, nothing missing
+            (store_of(split(photos, aerials)), None),               # an Aerial screen saver over a still desktop
+            (store_of(split(photos), {'d': split(photos, aerials)}), None),   # the same, chosen for one display
+            (store_of(split(photos), None, {'s': {'Default': joined(aerials), 'Displays': {}}}), None),
+            (store_of(split(aerials)), None), (store_of(split(aerials, 'default')), None), (store_of(joined(aerials)), None),
+            (store_of(split('default', 'default')), None), (store_of(joined('default')), None),
+            (store_of(split('future.provider')), None)):
+        data = plistlib.dumps(before, fmt=plistlib.FMT_BINARY)
+        store_path.write_bytes(data)
+        for _ in range(2):                                          # the second run finds nothing to do
+            log_path.write_text('')
+            run(str(sync_bin), '--apply', env=sync_env)
+            assert log_path.read_text().splitlines() == ([saver, restart] if after and not _ else [saver]), before
+            if after:
+                assert plistlib.loads(store_path.read_bytes()) == after, before
+            else:
+                assert store_path.read_bytes() == data, before
+
+    # A session does the same when the store changes, however the file is replaced.
+    def replace_store(scopes):
+        fresh = store_path.with_name('Index.new')
+        fresh.write_bytes(plistlib.dumps(scopes, fmt=plistlib.FMT_BINARY))
+        fresh.rename(store_path)
+
+    def settle(expected, restarts):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and (plistlib.loads(store_path.read_bytes()) != expected or
+                                               log_path.read_text().splitlines().count(restart) != restarts):
+            time.sleep(0.05)
+        time.sleep(0.6)                                             # nothing more follows
+        assert plistlib.loads(store_path.read_bytes()) == expected, plistlib.loads(store_path.read_bytes())
+        assert log_path.read_text().splitlines() == [saver] + [restart] * restarts, log_path.read_text()
+
+    log_path.write_text('')
+    replace_store(store_of(joined(aerials)))
+    session = subprocess.Popen([str(sync_bin), '--session'], env=sync_env, stdout=subprocess.DEVNULL)
+    try:
+        settle(store_of(joined(aerials)), 0)
+        replace_store(store_of(split(photos)))                      # a still picture: idle too
+        settle(store_of(joined(photos)), 1)
+        replace_store(store_of(split(photos)))                      # macOS puts the same choice back: no restart loop
+        settle(store_of(split(photos)), 1)
+        store_path.write_bytes(plistlib.dumps(store_of(split(photos, 'default', when=2)), fmt=plistlib.FMT_BINARY))   # chosen anew, in place
+        settle(store_of(joined(photos, when=2)), 2)
+        replace_store(store_of(joined(aerials)))                    # an Aerial stays
+        settle(store_of(joined(aerials)), 2)
+        store_path.parent.rename(wp_dir / 'Store.old')              # the whole directory replaced
+        time.sleep(0.6)
+        store_path.parent.mkdir()
+        replace_store(store_of(split(color, when=3)))
+        settle(store_of(joined(color, when=3)), 3)
+        assert session.poll() is None
+    finally:
+        session.terminate()
+        session.wait()
+
+    # Under System Settings' open picker the repair waits: until another app is in front, Settings quits or the screen sleeps.
+    replace_store(store_of(split(photos)))
+    mock = build_sync(tmp, HERE / 'wallpaper-workspace-host.m')
+    run(str(mock), str(wp_dir), timeout=15)
+    assert (wp_dir / 'events').read_text().splitlines() == [restart, 'settings', 'chosen', 'finder', restart,
+                                                            'settings', 'chosen', 'sleep', restart,
+                                                            'settings', 'chosen', 'quit', restart]
 
     # 5. Even before stamp exists, a pure custom user static photo is preserved and stamped.
     home2 = tmp / 'sync-home-custom'
@@ -517,7 +611,7 @@ done
         # Exercise the in-session Aqua sync helper (piano-wallpaper-sync.m).
         test_sync_helper(tmp, sync_bin)
 
-    print('PASS: generated DefaultAerial.jpg static choice; '
+    print('PASS: generated DefaultAerial.jpg static choice; a still picture is the idle picture too; '
           'StoreIndexMigrationVersion=10; v1.1.0 migration from v1.0.0 DefaultDesktop.heic/default + .mov cleanup; '
           'piano-wallpaper-sync Aqua helper; subsequent manual Aerial kept; fallbacks & cleanup')
 
