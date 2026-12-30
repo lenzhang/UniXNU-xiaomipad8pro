@@ -5,6 +5,8 @@
 #import "ErhaiVersion.h"
 #import "StatusFormat.h"
 
+static const NSTimeInterval kAutoCheckIntervalSec = 86400.0;
+
 @interface ErhaiReleaseEntry : NSObject
 @property (nonatomic, copy) NSString *tagName;
 @property (nonatomic, copy) NSString *displayVersion;
@@ -125,6 +127,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     NSURL *_upgradeURL;
     NSString *_releasesURL;
     NSString *_endpoint;
+    NSString *_lastCheckKey;
     NSURLSession *_session;
     NSURLSessionDataTask *_task;
     NSArray<ErhaiReleaseEntry *> *_newerReleases;
@@ -149,6 +152,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     _upgradeURL = [upgradeURL copy];
     _releasesURL = [NSString stringWithFormat:@"https://github.com/%@/releases", repository];
     _endpoint = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=10", repository];
+    _lastCheckKey = [@"LastUpdateCheck." stringByAppendingString:repository];
     _state = ErhaiUpdateStateIdle;
 
     NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
@@ -179,6 +183,14 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     _state = state;
     if (self.onStateChange) self.onStateChange();
     if (_panel.visible) [self refreshPanelText];
+}
+
+- (void)checkIfDue {
+    if (_state == ErhaiUpdateStateChecking) return;
+    double last = [[NSUserDefaults standardUserDefaults] doubleForKey:_lastCheckKey];
+    double now = [[NSDate date] timeIntervalSince1970];
+    if (last > 0 && (now - last) < kAutoCheckIntervalSec) return;
+    [self checkNow];
 }
 
 - (void)checkNow {
@@ -352,6 +364,8 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     _currentRelease = currentMatch;
     _latestReleaseURL = newer.firstObject.htmlURL ?: currentMatch.htmlURL ?: _releasesURL;
     _hasFetched = YES;
+    [[NSUserDefaults standardUserDefaults] setDouble:[[NSDate date] timeIntervalSince1970]
+                                              forKey:_lastCheckKey];
 
     [self setState:newer.count > 0 ? ErhaiUpdateStateAvailable : ErhaiUpdateStateUpToDate];
 }
