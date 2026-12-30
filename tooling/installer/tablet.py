@@ -320,7 +320,7 @@ class TabletInstaller(Environment):
                 self.table = None
                 self.existing = None
             self.events.report(self.slots_line)
-            raise ValueError(self._active_slot_b_message())
+            raise Refusal(self._active_slot_b_message(), 'active-slot-b', **self._slots_seen())
         self.table = parse(raw)
         self.existing = validate(self.table)
         unknown_parts(self.table)
@@ -392,7 +392,7 @@ class TabletInstaller(Environment):
         if self.esp_checked:
             return
         # The kernel must see the planned ESP here. An exclusive open excludes mounted filesystems during repair.
-        need(self.path(self.fb.device(ESP_NAME)).samefile(self.path(device)), 
+        need(self.path(self.fb.device(ESP_NAME)).samefile(self.path(device)),
              'EFI 分区与内核看到的不一致：请关机后重新启动安装程序再试 / The kernel sees the ESP on another partition: power off, start the '
              'installer again and retry', 'esp-device')
         claim = os.open(self.path(device), os.O_RDONLY | os.O_EXCL)
@@ -1063,7 +1063,7 @@ class TabletInstaller(Environment):
             if self.android_kernel_boot is not None:
                 print('WARNING No untouched original Android boot is on this tablet; restore-android stays unavailable', flush=True)
             else:
-                need('android' not in LAYOUT_SYSTEMS.get(self.args.layout or '', ()), NO_ANDROID_KERNEL)
+                need('android' not in LAYOUT_SYSTEMS.get(self.args.layout or '', ()), NO_ANDROID_KERNEL, 'no-android-kernel')
                 print('WARNING No Android boot kernel is on this tablet; writing standalone UEFI boot_a', flush=True)
         record = {}
         for name in TRIPLET if original else ():
@@ -1103,7 +1103,9 @@ class TabletInstaller(Environment):
         with self.esp() as root:
             need((root / BACKUP / 'backup.json').is_file(), NO_BACKUP, 'no-backup')
             shutil.copytree(root / BACKUP, target)
-        return target, json.loads((target / 'backup.json').read_text())
+        record = fields(target / 'backup.json')
+        need(record, NOT_FROM_BACKUP.format('备份的记录已损坏', 'The record of the backup is damaged'), 'backup-record')
+        return target, record
 
     @staticmethod
     def check_aux_boot(record):
@@ -1139,6 +1141,9 @@ class TabletInstaller(Environment):
         zh, en = (text.format(slot=self.active_slot) for text in WAYS_BACK[way])
         return message.format(zh=zh, en=en)
 
+    def _slots_seen(self):
+        return dict(active=self.active_slot, android=self.android, vab=self.vab, whole=self.slot_whole)
+
     def _active_slot_b_message(self):
         if self.vab.startswith('snapshotted:src_a'):
             return ACTIVE_B_SNAPSHOTTED_FROM_A
@@ -1159,15 +1164,15 @@ class TabletInstaller(Environment):
         if self.slots_line:
             self.events.report(self.slots_line)
         if android and not keep:
-            need(self.android != 'b', ON_B)
+            need(self.android != 'b', ON_B, 'android-in-slot-b', **self._slots_seen())
             if self.android == 'updating':
                 if self._interrupted_install_erased_userdata(esp):
                     if self._slot_a_whole() is True:
                         print('misc holds a stale Virtual-A/B record after userdata was already formatted; '
                               'slot A in super is whole, proceeding', flush=True)
                         return
-                    raise ValueError(UPDATING_AFTER_ERASE)
-                raise ValueError(self._updating_message())
+                    raise Refusal(UPDATING_AFTER_ERASE, 'android-updating-erased', **self._slots_seen())
+                raise Refusal(self._updating_message(), 'android-updating', **self._slots_seen())
         if android and self.android == 'b':
             print('Android is in slot B: its entry in the boot menu does not start it', flush=True)
         elif android and self.android == 'unknown':
@@ -1180,7 +1185,7 @@ class TabletInstaller(Environment):
         """Check that BACKUP is whole and this tablet's. The table Android goes back to: the saved one or, when macOS was
         already on the disk as it was saved, the stock one. The protected entries stay as they are, as an Android update
         changes their types and flags."""
-        need(record['serial'] == self.args.serial and record['disk_guid'] == self.table.guid, 
+        need(record['serial'] == self.args.serial and record['disk_guid'] == self.table.guid,
              NOT_FROM_BACKUP.format('备份属于另一台平板或另一块存储', 'Backup belongs to a different tablet or disk'), 'backup-owner')
         need(digest(backup / 'table.txt') == record['table_sha256'],
              NOT_FROM_BACKUP.format('备份里的分区表已损坏', 'GPT backup differs from saved record'), 'backup-table')
@@ -1202,7 +1207,8 @@ class TabletInstaller(Environment):
         if self.slots_line:
             self.events.report(self.slots_line)
         if self.android == 'updating':
-            need(not self.holds_android() or self._interrupted_install_erased_userdata(), self._updating_message())
+            need(not self.holds_android() or self._interrupted_install_erased_userdata(), self._updating_message(),
+                 'android-updating', **self._slots_seen())
             print(UNFINISHED, flush=True)
         if self.android == 'b':
             return None
@@ -1210,7 +1216,7 @@ class TabletInstaller(Environment):
             note('boot-is-androids-own')   # its full package put it there, with the boot partitions that go with it
             return None
         images = self.args.android_backup or backup / 'android'
-        need(self.args.android_backup or record.get('android_source'), 
+        need(self.args.android_backup or record.get('android_source'),
              NOT_FROM_BACKUP.format('备份里没有原始安卓启动镜像', 'The backup holds no original Android boot'), 'backup-no-boot')
         for name in TRIPLET:
             path = images / (name + '.img')

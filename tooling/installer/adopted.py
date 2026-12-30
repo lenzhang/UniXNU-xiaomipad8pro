@@ -11,6 +11,7 @@ import sys
 import uuid
 
 from board import REPO
+from layout import Refusal
 import menu_config
 
 for folder in ('tooling/linux-build', 'tooling/adt'):
@@ -65,7 +66,7 @@ class System:
 
     def require_pool_only(self):
         if not self.uses_pool_only:
-            raise ValueError(NON_POOL_REFUSAL)
+            raise Refusal(NON_POOL_REFUSAL, 'old-macos-store')
 
     @property
     def added(self):

@@ -211,6 +211,26 @@ class Healthy(Case):
         removed = next(i for i, c in enumerate(seen) if 'dmsetup remove' in c)
         self.assertLess(removed, next(i for i, c in enumerate(seen) if c.startswith('sgdisk ') and '--new' in c))
 
+    def test_a_refusal_for_the_slot_names_its_check_and_what_it_saw(self):
+        for line, layout, check in (
+                (dict(active='a', android='updating', vab='merging:src_b'), 'android-macos', 'android-updating'),
+                (dict(active='a', android='b'), 'android-macos', 'android-in-slot-b'),
+                (dict(active='b', android='b'), 'macos', 'active-slot-b')):
+            t = self.tablet()
+            t.slots, t.active_slot, t.changes = tablet_files.slots_line(t.triplet['vendor_boot_a'], **line), line['active'], 0
+            with self.subTest(check=check), self.assertRaises(tablet.Refusal) as stopped:
+                self.app(t, 'install', layout).run()
+            self.assertEqual((stopped.exception.check, stopped.exception.seen['android'], t.changes), (check, line['android'], 0))
+
+    def test_restoring_from_a_backup_whose_record_is_damaged_says_what_to_do(self):
+        t = self.tablet()
+        self.app(t, 'install', 'android-macos').run()
+        (t.data('esp') / tablet.BACKUP / 'backup.json').write_bytes(bytes(300))
+        before, t.log = (t.boot(), t.parts), []
+        with self.assertRaisesRegex(tablet.Refusal, 'flash the official full HyperOS package') as stopped:
+            self.app(t, 'restore-android').run()
+        self.assertEqual((stopped.exception.check, t.log, t.boot(), t.parts), ('backup-record', [], *before))
+
 
 if __name__ == '__main__':
     unittest.main()

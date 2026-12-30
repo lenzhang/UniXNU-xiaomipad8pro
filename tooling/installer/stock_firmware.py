@@ -208,7 +208,10 @@ def release(shell):
     """Take away what a stopped reader left mapped or mounted: a disk in use keeps its old partition table in the kernel."""
     left = sorted(shell.path('/dev/mapper').glob('stock-*'))
     for node in left:
-        shell.run(f'umount {MOUNTS}/{node.name.removeprefix("stock-")} 2>/dev/null; dmsetup remove {node.name}; dmsetup mknodes')
+        try:
+            shell.run(f'umount {MOUNTS}/{node.name.removeprefix("stock-")} 2>/dev/null; dmsetup remove {node.name}; dmsetup mknodes')
+        except RuntimeError as error:   # still read: the table is read back from the kernel after it is written, and tells
+            note('stale-android-mount', name=node.name, error=str(error)[-200:])
     if left:
         note('stale-android-mounts', names='+'.join(node.name for node in left))
 
