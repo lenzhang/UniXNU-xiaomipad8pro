@@ -25,7 +25,6 @@ typedef NS_ENUM(NSInteger, ErhaiUpdateState) {
                              title:(NSString *)title
                               hint:(NSString *)hint
                         upgradeURL:(nullable NSURL *)upgradeURL;
-- (void)checkIfDue;
 - (void)checkNow;
 - (void)showChangelogPanel;
 

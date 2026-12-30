@@ -168,7 +168,20 @@ static void versionSkew(void) {
     puts("PASS version pill: kernel ahead, kernel older, both the same, kernel unknown");
 }
 
+@interface UpdateProbe : NSObject
+@property unsigned requests;
+@end
+@implementation UpdateProbe
+- (NSInteger)state { return 0; }
+- (NSString *)latestAvailableVersion { return nil; }
+- (void)checkIfDue { self.requests++; }
+- (void)checkNow { self.requests++; }
+@end
+
 @interface ErhaiStatusApp : NSObject
+- (void)popoverWillShow:(NSNotification *)notification;
+- (void)reportProblemFromMenu:(id)sender;
+- (void)popoverRequestCheckUpdates;
 - (void)onThermalChange:(NSNotification *)notification;
 - (void)popoverWillClose:(NSNotification *)notification;
 - (void)popoverDidClose:(NSNotification *)notification;
@@ -206,6 +219,15 @@ int main(void) {
         drawersAndRedaction();
         versionSkew();
         Recorder *app = [Recorder new];
+        UpdateProbe *updates = [UpdateProbe new];
+        [app setValue:updates forKey:@"platformUpdater"];
+        [app setValue:updates forKey:@"toolUpdater"];
+        [app popoverWillShow:nil];
+        [app reportProblemFromMenu:nil];
+        assert(updates.requests == 0);
+        [app popoverRequestCheckUpdates];
+        assert(updates.requests == 2);
+        puts("PASS opening Control Center and feedback is local, explicit update checks still work");
         [app setValue:@YES forKey:@"popoverOpen"];
         post(app, NO);
         assert(app.refreshes == 1);

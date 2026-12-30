@@ -538,8 +538,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [self refreshPopoverBootSwitch];
     [self refreshUpdateState];
     [_popoverController updatePianoState:self.services.liveState];
-    [_toolUpdater checkIfDue];
-    [_platformUpdater checkIfDue];
+    // Opening Control Center (including the path to feedback) is local. Check only on an explicit update action.
 }
 
 - (void)popoverWillClose:(NSNotification *)notification {
