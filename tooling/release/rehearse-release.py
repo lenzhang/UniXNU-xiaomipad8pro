@@ -645,12 +645,18 @@ def gate_g4_cross_kext_and_gpu_abi(rel, kc_path=None):
     return checks, problems
 
 
+def _version_tuple(ver_str):
+    nums = [int(x) for x in re.findall(r'\d+', str(ver_str or ''))[:3]]
+    return tuple(nums + [0] * (3 - len(nums)))
+
+
 def gate_g5_userland_camera_wallpaper_sip(rel):
     """G5 (W-378 / W-379 / W-384): userland SHA256SUMS, retired apps absent, camera sysext pre-trust, wallpaper, lp-sip0."""
     problems = []
     checks = []
     setup = rel.archives.get('setup', {})
     userland = rel.archives.get('userland', {})
+    manifest_ver = str(rel.manifest.get('version') or '').strip()
 
     # Sub-check 9: userland-update.tar SHA256SUMS, retired apps absent, camera sysext & static wallpaper helpers
     pkg_bytes = setup.get(f'setup/{userland_seed.PACKAGE}')
@@ -714,6 +720,27 @@ def gate_g5_userland_camera_wallpaper_sip(rel):
                 for req in required_dests:
                     if req not in active_dests:
                         problems.append(f'userland-update.tar missing required destination {req}')
+                if _version_tuple(manifest_ver) >= (1, 3, 0):
+                    v130_dests = (
+                        '/Applications/PianoMonitor.app/Contents/Resources/VERSION',
+                        '/usr/local/libexec/piano-unlockd',
+                        '/usr/local/bin/piano-unlock-ctl',
+                        '/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/MacOS/PianoUnlock',
+                        '/usr/local/libexec/piano-sleepd',
+                        '/private/var/ngpu/app-library/LaunchDaemons/com.unixnu.piano-sleepd.plist',
+                    )
+                    for req in v130_dests:
+                        if req not in active_dests:
+                            problems.append(f'userland-update.tar missing required v1.3.0+ destination {req}')
+                mon_ver_dest = '/Applications/PianoMonitor.app/Contents/Resources/VERSION'
+                if mon_ver_dest in active_dests and manifest_ver:
+                    mon_ver_staged = active_dests[mon_ver_dest][2]
+                    mon_ver_raw = files.get(mon_ver_staged, (b'', 0))[0].decode('utf-8', 'replace')
+                    mon_ver_line1 = (mon_ver_raw.splitlines() or [''])[0].strip()
+                    if mon_ver_line1 != manifest_ver:
+                        problems.append(
+                            f'PianoMonitor VERSION line 1 is {mon_ver_line1!r}, expected {manifest_ver!r}'
+                        )
                 if '/usr/local/libexec/piano-update/piano-esp-fat' in active_dests:
                     esp_fat_staged = active_dests['/usr/local/libexec/piano-update/piano-esp-fat'][2]
                     esp_fat_bytes = files.get(esp_fat_staged, (b'', 0))[0]
@@ -841,7 +868,7 @@ def _audit_install_cmd(raw_bytes):
     return problems
 
 
-def gate_g6_host_launchers(rel):
+def gate_g6_host_launchers(rel, bundles_dir=None):
     """G6 (W-385): install.sh bash/sh syntax & executable mode, install.cmd CRLF/batch syntax, zero blind slot-A switch."""
     problems = []
     sh_path = rel.dist / 'install.sh'
@@ -876,7 +903,53 @@ def gate_g6_host_launchers(rel):
         problems.append('DIST_DIR missing install.cmd')
     else:
         problems.extend(_audit_install_cmd(cmd_path.read_bytes()))
-    return ['G6 host launchers (install.sh & install.cmd syntax + W-385 slot-B safety)'], problems
+
+    if bundles_dir is not None:
+        bdir = Path(bundles_dir).resolve()
+        phb = load_repo_module('pack_host_bundles_gate', 'tooling/release/pack-host-bundles.py')
+        ver = str(rel.manifest.get('version') or '').strip().removeprefix('v').removeprefix('V')
+        _, remote_uefi = phb.remote_uefi_recipe(rel.dist)
+        allowed_uefi = {sha: info[1] for sha, info in remote_uefi.items()}
+        bsums_path = bdir / phb.BUNDLE_SUMS_NAME
+        listed_bsums = {}
+        if not bsums_path.is_file():
+            problems.append(f'BUNDLES_DIR missing {phb.BUNDLE_SUMS_NAME}')
+        else:
+            for ln in bsums_path.read_text(errors='replace').splitlines():
+                if m := re.fullmatch(r'([0-9a-f]{64})  (\S+)', ln.strip()):
+                    listed_bsums[m.group(2)] = m.group(1)
+                elif ln.strip():
+                    problems.append(f'malformed {phb.BUNDLE_SUMS_NAME} line: {ln!r}')
+        dist_sums_bytes = rel.sums_path.read_bytes() if rel.sums_path.is_file() else b''
+        active_packs = [r['name'] for r in tomllib.loads((REPO / 'feeds.toml').read_text()).get('pack', ()) if r.get('name')]
+        orig_pack_abi = dict(phb.update_package.PACK_ABI)
+        phb.update_package.PACK_ABI = {k: orig_pack_abi[k] for k in active_packs if k in orig_pack_abi}
+        try:
+            for os_name in phb.OS_TARGETS:
+                zname = phb.bundle_filename(ver, os_name)
+                zpath = bdir / zname
+                if not zpath.is_file():
+                    problems.append(f'BUNDLES_DIR missing {zname}')
+                    continue
+                if listed_bsums and listed_bsums.get(zname) != sha256_file(zpath):
+                    problems.append(f'{zname}: SHA-256 mismatch against {phb.BUNDLE_SUMS_NAME}')
+                try:
+                    phb.verify_host_bundle(zpath, os_name, ver, allowed_uefi_digests=allowed_uefi)
+                    import zipfile
+                    with zipfile.ZipFile(zpath, 'r') as zf:
+                        in_sums = zf.read(f'{phb.bundle_stem(ver, os_name)}/{prebuilt.SUMS_NAME}')
+                    if dist_sums_bytes and in_sums != dist_sums_bytes:
+                        problems.append(f'{zname}: embedded PREBUILT-SHA256SUMS differs from DIST_DIR/PREBUILT-SHA256SUMS')
+                except Exception as exc:  # noqa: BLE001
+                    problems.append(f'{zname}: {exc}')
+        finally:
+            phb.update_package.PACK_ABI = orig_pack_abi
+
+    label = 'G6 host launchers (install.sh & install.cmd syntax + W-385 slot-B safety'
+    if bundles_dir is not None:
+        label += ' + per-OS .zip bundles'
+    label += ')'
+    return [label], problems
 
 
 def gate_g7_privacy_and_blob_guard(rel):
@@ -966,7 +1039,7 @@ def gate_g7_privacy_and_blob_guard(rel):
     return ['G7 privacy, PII & Apple/vendor blob guard across DIST_DIR'], problems
 
 
-def run_part_a(rel, kc_path=None):
+def run_part_a(rel, kc_path=None, bundles_dir=None):
     """Execute all 7 gates (12 historical pitfall checks) against UnpackedRelease."""
     gates = [
         ('G1', 'initramfs metadata & SHA-256 consistency (W-395)', lambda: gate_g1_initramfs_metadata(rel)),
@@ -974,7 +1047,7 @@ def run_part_a(rel, kc_path=None):
         ('G3', 'BOE & CSOT touch Y-inversion & zero override residue (ccd06d4bf2)', lambda: gate_g3_touch_y_inversion(rel)),
         ('G4', 'cross-kext symbols & 26C91 Boot KC / DirectMetal ABI v6', lambda: gate_g4_cross_kext_and_gpu_abi(rel, kc_path)),
         ('G5', 'userland SHA256SUMS, camera sysext pre-trust, wallpaper & lp-sip0 (W-378/379/384)', lambda: gate_g5_userland_camera_wallpaper_sip(rel)),
-        ('G6', 'host launcher syntax & Slot-B protection (W-385)', lambda: gate_g6_host_launchers(rel)),
+        ('G6', 'host launcher syntax & Slot-B protection (W-385)', lambda: gate_g6_host_launchers(rel, bundles_dir=bundles_dir)),
         ('G7', 'privacy & Apple/vendor blob guard', lambda: gate_g7_privacy_and_blob_guard(rel)),
     ]
     results = []
@@ -2290,6 +2363,255 @@ def _synthesize_prev_dist(cur_rel, out_dir):
     return out
 
 
+_SIM8_LAUNCHCTL_STUB = r'''#!/bin/sh
+L=$LAUNCHD
+mkdir -p "$L"
+touch "$L/loaded" "$L/disabled" "$L/enabled"
+case "$1" in
+  print)
+    case "$2" in
+      system|gui/*|user/*)
+        case "$2" in
+          */*/*) ;;
+          system|gui/*|user/*)
+            if ! grep -Eq "^${2}/" "$L/loaded" && [ "$2" != "system" ]; then exit 113; fi ;;
+        esac ;;
+    esac
+    case "$2" in
+      system/*|gui/*/*|user/*/*)
+        grep -qxF "$2" "$L/loaded" || exit 113 ;;
+    esac
+    echo "$2 = {"
+    service=$2; label=${service##*/}
+    case "$label" in
+      com.unixnu.piano*)
+        case "$service" in
+          system/*) printf '\tpath = /System/Cryptexes/App/System/Library/LaunchDaemons/%s.plist\n' "$label" ;;
+          gui/*) printf '\tpath = /System/Cryptexes/App/System/Library/LaunchAgents/%s.plist\n' "$label" ;;
+        esac ;;
+    esac
+    echo '}' ;;
+  print-disabled|disable|enable)
+    case "$2" in gui/0|gui/0/*) exit 125 ;; gui/*) t=user/${2#gui/} ;; *) t=$2 ;; esac
+    if [ "$1" = print-disabled ]; then
+      echo 'disabled services = {'
+      while read -r x; do case $x in "$t"/*) printf '\t"%s" => disabled\n' "${x#"$t"/}" ;; esac; done < "$L/disabled"
+      while read -r x; do case $x in "$t"/*) printf '\t"%s" => enabled\n' "${x#"$t"/}" ;; esac; done < "$L/enabled"
+      echo '}'
+      exit 0
+    fi
+    for f in disabled enabled; do grep -vxF "$t" "$L/$f" > "$L/$f.new" || :; mv "$L/$f.new" "$L/$f"; done
+    if [ "$1" = disable ]; then echo "$t" >> "$L/disabled"; else echo "$t" >> "$L/enabled"; fi ;;
+  bootstrap)
+    label=$(basename "$3" .plist)
+    grep -qxF "$2/$label" "$L/disabled" && exit 119
+    grep -qxF "$2/$label" "$L/loaded" && exit 5
+    echo "$2/$label" >> "$L/loaded" ;;
+  bootout)
+    grep -vxF "$2" "$L/loaded" > "$L/loaded.new" || :
+    mv "$L/loaded.new" "$L/loaded" ;;
+  kickstart|kill|asuser) exit 0 ;;
+  *) exit 0 ;;
+esac
+'''
+
+
+def _compile_host_esp_fat(dest_path):
+    dest_path = Path(dest_path)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([
+        'xcrun', 'clang', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+        str(REPO / 'tooling/native/piano-esp-fat/piano-esp-fat.c'),
+        '-o', str(dest_path),
+    ], check=True)
+    dest_path.chmod(0o755)
+    return dest_path
+
+
+def _make_4k_raw_esp_image(img_path, size_mib=640):
+    img_path = Path(img_path)
+    total_bytes = size_mib * 1024 * 1024
+    with img_path.open('wb') as fh:
+        fh.truncate(total_bytes)
+    mformat = shutil.which('mformat') or '/opt/homebrew/bin/mformat'
+    if not Path(mformat).is_file():
+        raise RuntimeError('mformat is required for 4K raw FAT32 ESP simulation (brew install mtools)')
+    subprocess.run([
+        mformat, '-i', str(img_path), '-F', '-S', '5', '-M', '4096',
+        '-T', str(total_bytes // 4096), '-c', '1', '-v', 'PIANOESP', '::',
+    ], check=True, capture_output=True, text=True)
+    return img_path
+
+
+def _check_fsck_msdos(img_path):
+    res = subprocess.run(['/sbin/fsck_msdos', '-n', str(img_path)], capture_output=True, text=True)
+    return res.returncode == 0, (res.stdout + '\n' + res.stderr).strip()
+
+
+def _sync_dir_to_raw_esp(fat_bin, img_path, esp_dir):
+    esp_dir = Path(esp_dir)
+    with tempfile.TemporaryDirectory(prefix='raw-esp-snap-') as snap_s:
+        snap = Path(snap_s)
+        for top_rel in ('EFI', 'piano-update'):
+            subprocess.run(
+                [str(fat_bin), 'extract', '--if-exists', str(img_path), top_rel, str(snap / top_rel)],
+                check=True, capture_output=True, text=True,
+            )
+        before_files = {
+            p.relative_to(snap).as_posix(): p.read_bytes()
+            for p in sorted(snap.rglob('*')) if p.is_file()
+        }
+        before_dirs = {
+            p.relative_to(snap).as_posix()
+            for p in sorted(snap.rglob('*')) if p.is_dir()
+        }
+    after_files = {
+        p.relative_to(esp_dir).as_posix(): p
+        for p in sorted(esp_dir.rglob('*'))
+        if p.is_file() and p.name != '.kind'
+    }
+    after_dirs = {
+        p.relative_to(esp_dir).as_posix()
+        for p in sorted(esp_dir.rglob('*'))
+        if p.is_dir()
+    }
+    removed_dirs = []
+    for d in sorted(before_dirs - after_dirs):
+        if not any(d.startswith(parent + '/') for parent in removed_dirs):
+            removed_dirs.append(d)
+    removed_files = [
+        rel for rel in sorted(set(before_files) - set(after_files))
+        if not any(rel.startswith(d + '/') for d in removed_dirs)
+    ]
+    for rel in (*removed_dirs, *removed_files):
+        subprocess.run([str(fat_bin), 'rm', '--recursive', str(img_path), rel], check=True, capture_output=True, text=True)
+    ordered_puts = [rel for rel in sorted(after_files) if rel != 'EFI/UniXNU/unixnu.toml']
+    if 'EFI/UniXNU/unixnu.toml' in after_files:
+        ordered_puts.append('EFI/UniXNU/unixnu.toml')
+    for rel in ordered_puts:
+        src = after_files[rel]
+        if before_files.get(rel) != src.read_bytes():
+            subprocess.run([str(fat_bin), 'put', str(img_path), str(src), rel], check=True, capture_output=True, text=True)
+
+
+def _extract_raw_esp_to_dir(fat_bin, img_path, esp_dir):
+    esp_dir = Path(esp_dir)
+    for child in list(esp_dir.iterdir()):
+        if child.name == '.kind':
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    (esp_dir / '.kind').write_text('vfat')
+    for top_rel in ('EFI', 'piano-update'):
+        subprocess.run(
+            [str(fat_bin), 'extract', '--if-exists', str(img_path), top_rel, str(esp_dir / top_rel)],
+            check=True, capture_output=True, text=True,
+        )
+
+
+def _build_preupgrade_v121_userland(rel, out_dir):
+    """Return (tar_path, apply_path, source_kind) for Sim8's pre-upgrade v1.2.1 userland."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    setup_members = rel.archives.get('setup', {})
+    target_pkg_bytes = setup_members.get(f'setup/{userland_seed.PACKAGE}', b'')
+    with tempfile.NamedTemporaryFile(dir=out_dir, suffix='.tar') as tf:
+        tf.write(target_pkg_bytes)
+        tf.flush()
+        target_files = userland_seed.read(Path(tf.name))
+    target_dests = {row[8] for row in userland_seed.rows(target_files) if len(row) >= 9 and row[2] == '1'}
+    is_full_desktop = '/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor' in target_dests
+
+    sync_dir = Path(os.environ.get('PIANO_V121_SYNC_DIR', '/tmp/v121-sync'))
+    real_tar = sync_dir / 'userland-update.tar'
+    real_apply = sync_dir / 'apply-update.sh'
+    if is_full_desktop and _version_tuple(rel.manifest.get('version')) >= (1, 3, 0) and real_tar.is_file() and real_apply.is_file():
+        return real_tar, real_apply, 'real-v1.2.1-package'
+
+    # Synthesize a genuine 1.2.1 pre-upgrade userland package from target_files:
+    # - PianoMonitor.app/Contents/Resources/VERSION line 1 set to '1.2.1'
+    # - v1.3.0-only units (piano-unlock, piano-sleepd) omitted so Sim8 proves v1.3.0 installs them cleanly
+    # - piano-update.sh & stage_system.py present if absent in minimal synthetic fixtures
+    v130_only_units = frozenset(('piano-unlock', 'piano-sleepd'))
+    tree = {k: v for k, v in target_files.items() if k not in ('manifest.tsv', 'SHA256SUMS')}
+    kept_rows = []
+    saw_monitor_ver = False
+    saw_piano_update = False
+    saw_stage_system = False
+    dropped_staged = set()
+
+    for line in target_files['manifest.tsv'][0].decode('utf-8').splitlines():
+        if not line or line.startswith('#'):
+            kept_rows.append(line)
+            continue
+        cols = line.split('\t')
+        if len(cols) < 10:
+            continue
+        unit, _kind, _on, _mode, _owner, _group, _sha, staged, dest, _label = cols[:10]
+        if unit in v130_only_units:
+            dropped_staged.add(staged)
+            continue
+        if dest == '/Applications/PianoMonitor.app/Contents/Resources/VERSION':
+            saw_monitor_ver = True
+            v121_bytes = b'1.2.1\n'
+            tree[staged] = (v121_bytes, 0o644)
+            cols[6] = sha256_bytes(v121_bytes)
+            # Strip PianoMonitor's _CodeSignature check in synthetic fallback when VERSION bytes were rewritten
+        elif dest == '/usr/local/bin/piano-update':
+            saw_piano_update = True
+        elif dest == '/usr/local/libexec/piano-update/stage_system.py':
+            saw_stage_system = True
+        kept_rows.append('\t'.join(cols))
+
+    still_referenced = {
+        ln.split('\t')[7] for ln in kept_rows if ln and not ln.startswith('#') and len(ln.split('\t')) >= 10
+    }
+    for st in dropped_staged - still_referenced:
+        tree.pop(st, None)
+
+    if not saw_monitor_ver:
+        v121_bytes = b'1.2.1\n'
+        st = 'files/piano-monitor-app/Resources/VERSION'
+        tree[st] = (v121_bytes, 0o644)
+        kept_rows.append(
+            f'piano-monitor-app\tfile\t1\t0644\troot\twheel\t{sha256_bytes(v121_bytes)}\t{st}\t'
+            '/Applications/PianoMonitor.app/Contents/Resources/VERSION\t-'
+        )
+    if not saw_piano_update:
+        pu_bytes = (REPO / 'tooling/update/piano-update.sh').read_bytes()
+        st = 'files/piano-update/piano-update'
+        tree[st] = (pu_bytes, 0o755)
+        kept_rows.append(
+            f'piano-update\tfile\t1\t0755\troot\twheel\t{sha256_bytes(pu_bytes)}\t{st}\t/usr/local/bin/piano-update\t-'
+        )
+    if not saw_stage_system:
+        ss_bytes = (REPO / 'tooling/update/stage_system.py').read_bytes()
+        st = 'files/piano-update/stage_system.py'
+        tree[st] = (ss_bytes, 0o644)
+        kept_rows.append(
+            f'piano-update\tfile\t1\t0644\troot\twheel\t{sha256_bytes(ss_bytes)}\t{st}\t'
+            '/usr/local/libexec/piano-update/stage_system.py\t-'
+        )
+
+    tree['manifest.tsv'] = (('\n'.join(kept_rows) + '\n').encode('utf-8'), 0o644)
+    sums_text = ''.join(f'{sha256_bytes(data)}  {name}\n' for name, (data, _) in sorted(tree.items()))
+    tree['SHA256SUMS'] = (sums_text.encode('utf-8'), 0o644)
+
+    stage_mod = runpy.run_path(str(REPO / 'tooling/userland/stage.py'))
+    archive_bytes = stage_mod['deterministic_tar'](tree, 'userland')
+    archive_sha = sha256_bytes(archive_bytes)
+    apply_text = stage_mod['APPLY'].format(staging=shlex.quote('/private/var/piano/userland'), tar_sha=archive_sha)
+
+    tar_out = out_dir / 'v121-pre-userland-update.tar'
+    apply_out = out_dir / 'v121-pre-apply-update.sh'
+    tar_out.write_bytes(archive_bytes)
+    apply_out.write_text(apply_text, encoding='utf-8')
+    apply_out.chmod(0o755)
+    return tar_out, apply_out, 'synthesized-v1.2.1-package'
+
+
 def _boot_runtime_from_esp(esp_store, temp_root):
     """Reboot virtual tablet from ESP unixnu.toml's maint-linux entry (decompressing resident initramfs.img)."""
     menu_text = (Path(esp_store) / 'EFI/UniXNU/unixnu.toml').read_text()
@@ -2698,7 +3020,323 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
             elapsed_s=round(time.monotonic() - t0, 3),
         )
 
-    with ThreadPoolExecutor(7) as pool:
+    def sim8():
+        t0 = time.monotonic()
+        problems = []
+        t8_root = rel.temp_root / 'sim8-cross-version'
+        t8_root.mkdir(parents=True)
+        vt_root = t8_root / 'vt'
+        vt_root.mkdir()
+        mac_root = t8_root / 'macos-root'
+        (mac_root / 'dev').mkdir(parents=True)
+        (mac_root / 'dev/console').write_text('')
+        for sub in ('private/var/piano', 'private/var/db/piano-userland', 'private/var/run', 'Library/Preferences'):
+            (mac_root / sub).mkdir(parents=True, exist_ok=True)
+        launchd_dir = t8_root / 'launchd'
+        launchd_dir.mkdir()
+        pad_state = t8_root / 'pad-state'
+        pad_state.mkdir()
+        (pad_state / 'bootargs').write_text('data-persist=2\n')
+        (pad_state / 'flag').write_text('0\n')
+        (pad_state / 'guard').write_text('82\n')
+
+        bin_dir = t8_root / 'bin-no-msdosfs'
+        bin_dir.mkdir()
+        stubs = {
+            'id': 'echo 0',
+            'mount_msdos': 'echo "mount_msdos: disabled (26C91 has no msdosfs.kext)" >&2; exit 1',
+            'diskutil': 'exit 1',
+            'logger': 'exit 0',
+            'sync': 'exit 0',
+            'pmset': 'echo "Now drawing from \'AC Power\'"',
+            'pgrep': 'exit 0',
+            'shutdown': 'echo "$*" >> "$PAD_STATE/restarts"',
+            'sysctl': '''case "$*" in
+              "-n kern.bootargs") cat "$PAD_STATE/bootargs" ;;
+              "-w machdep.piano_bootflag=11") echo 176 > "$PAD_STATE/flag" ;;
+              "-n machdep.piano_bootflag") cat "$PAD_STATE/flag" ;;
+              "-w machdep.piano_bootguard_clear=1") echo 0 > "$PAD_STATE/guard" ;;
+              "-n kern.bootsessionuuid") echo "00000000-0000-0000-0000-000000000130" ;;
+              *) exit 1 ;; esac''',
+        }
+        for sname, sbody in stubs.items():
+            sp = bin_dir / sname
+            sp.write_text('#!/bin/sh\n' + sbody + '\n')
+            sp.chmod(0o755)
+        lctl = bin_dir / 'launchctl'
+        lctl.write_text(_SIM8_LAUNCHCTL_STUB)
+        lctl.chmod(0o755)
+
+        try:
+            host_fat_bin = _compile_host_esp_fat(t8_root / 'host-bin/piano-esp-fat')
+            v121_tar, v121_apply, v121_src = _build_preupgrade_v121_userland(rel, t8_root / 'v121-pkg')
+
+            base_macos_env = {
+                **{k: v for k, v in os.environ.items() if k not in ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY')},
+                'PATH': f'{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin',
+                'PAD_STATE': str(pad_state),
+                'LAUNCHD': str(launchd_dir),
+                'PIANO_USERLAND_ROOT': str(mac_root),
+                'PIANO_USERLAND_NOCHOWN': '1',
+                'PIANO_PYTHON3': sys.executable,
+            }
+
+            # 1) Apply v1.2.1 pre-upgrade userland into $R (NO /Volumes/Shared!) and install host piano-esp-fat at its target path.
+            app_v121 = subprocess.run(
+                ['/bin/sh', str(v121_apply), str(v121_tar)],
+                env=base_macos_env, capture_output=True, text=True, timeout=120,
+            )
+            subprocess.run(
+                ['/usr/bin/lockf', '-k', str(mac_root / 'private/var/db/piano-userland/install.lock'), '/usr/bin/true'],
+                timeout=120, check=True,
+            )
+            if app_v121.returncode != 0:
+                live_tail = ''
+                live_log = mac_root / 'private/var/db/piano-userland/live.log'
+                if live_log.is_file():
+                    live_tail = live_log.read_text(errors='replace')[-400:]
+                problems.append(f'v1.2.1 baseline userland apply failed ({v121_src}): {app_v121.stderr.strip()} {live_tail}')
+                return dict(
+                    id='Sim8',
+                    title=f'Cross-version raw-FAT32 upgrade (1.2.1 -> {cur_ver}, no Shared, mount_msdos disabled)',
+                    ok=False, problems=problems, elapsed_s=round(time.monotonic() - t0, 3),
+                )
+
+            target_esp_fat = mac_root / 'usr/local/libexec/piano-update/piano-esp-fat'
+            target_esp_fat.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(host_fat_bin, target_esp_fat)
+            target_esp_fat.chmod(0o755)
+
+            mon_ver_file = mac_root / 'Applications/PianoMonitor.app/Contents/Resources/VERSION'
+            pre_mon_ver = (mon_ver_file.read_text().splitlines() or [''])[0].strip() if mon_ver_file.is_file() else ''
+            if pre_mon_ver != '1.2.1':
+                problems.append(f'pre-upgrade PianoMonitor VERSION line 1 is {pre_mon_ver!r}, expected "1.2.1"')
+            if (mac_root / 'Volumes/Shared').exists():
+                problems.append('pre-upgrade root unexpectedly has /Volumes/Shared')
+
+            # 2) Seed baseline GPT (with 0 shared_data partition!) and build a real 4K-sector raw FAT32 ESP image (PIANOESP).
+            with make_net() as net:
+                r8_seed = _run_sim_subprocess(prev_runtime, dict(
+                    runtime_root=str(prev_runtime),
+                    tablet_root=str(vt_root),
+                    mock_port=net.port,
+                    cmdline=prev_cmdline,
+                    action='run_installer',
+                    mode='install',
+                    layout='android-macos',
+                ))
+                if not r8_seed.get('ok'):
+                    problems.append(f'baseline virtual tablet seed failed: {r8_seed.get("error")}')
+                    return dict(
+                        id='Sim8',
+                        title=f'Cross-version raw-FAT32 upgrade (1.2.1 -> {cur_ver}, no Shared, mount_msdos disabled)',
+                        ok=False, problems=problems, elapsed_s=round(time.monotonic() - t0, 3),
+                    )
+                if 'shared_data' in (r8_seed.get('parts') or {}):
+                    problems.append('Sim8 baseline GPT unexpectedly contains shared_data partition')
+
+                esp_part_first = r8_seed['parts']['esp']['first']
+                esp_store = vt_root / f'store/{esp_part_first}'
+                esp_raw_img = _make_4k_raw_esp_image(t8_root / 'esp-4k-pianoesp.img', size_mib=640)
+                _sync_dir_to_raw_esp(host_fat_bin, esp_raw_img, esp_store)
+
+                # Pre-seed local UEFI recipe modules into EFI/UniXNU/Cache/uefi/<sha256> when available next to DIST_DIR
+                # so old v1.2.1 stage_system.py --from DIST_DIR runs 100% offline.
+                phb_mod = load_repo_module('pack_host_bundles_sim8', 'tooling/release/pack-host-bundles.py')
+                _, remote_uefi = phb_mod.remote_uefi_recipe(rel.dist)
+                uefi_search_roots = [
+                    rel.dist.parent / 'kc-26C91/uefi-sources',
+                    rel.dist.parent / 'factory/uefi-sources',
+                ]
+                for u_sha, (_u_url, u_size, u_src, u_rel) in sorted(remote_uefi.items()):
+                    for u_root in uefi_search_roots:
+                        cand = u_root / u_src / u_rel
+                        if cand.is_file() and cand.stat().st_size == u_size and sha256_file(cand) == u_sha:
+                            subprocess.run(
+                                [str(host_fat_bin), 'put', str(esp_raw_img), str(cand), f'EFI/UniXNU/Cache/uefi/{u_sha}'],
+                                check=True, capture_output=True, text=True,
+                            )
+                            break
+
+                ok_fsck0, msg_fsck0 = _check_fsck_msdos(esp_raw_img)
+                if not ok_fsck0:
+                    problems.append(f'initial raw FAT32 ESP failed fsck_msdos -n: {msg_fsck0}')
+
+                # 3) Run v1.2.1 piano-update stage-system --restart --from <rel.dist> --no-apple-kernel into raw FAT32 ESP
+                #    with mount_msdos disabled and NO PIANO_ESP_FAT override (proving auto-discovery of $R/.../piano-esp-fat).
+                v121_piano_update = mac_root / 'usr/local/bin/piano-update'
+                stage_env = {**base_macos_env, 'PIANO_ESP_DEVICE': str(esp_raw_img)}
+                st_res = subprocess.run(
+                    ['/bin/sh', str(v121_piano_update), 'stage-system', '--restart', '--from', str(rel.dist), '--no-apple-kernel'],
+                    env=stage_env, capture_output=True, text=True, timeout=180,
+                )
+                if st_res.returncode != 0:
+                    problems.append(f'v1.2.1 piano-update stage-system failed on raw FAT32 ESP: {(st_res.stderr or st_res.stdout).strip()[-400:]}')
+                else:
+                    if (pad_state / 'flag').read_text().strip() != '176':
+                        problems.append(f'v1.2.1 stage-system --restart did not set bootflag 176: {(pad_state / "flag").read_text()!r}')
+                    for req_esp_rel in ('EFI/UniXNU/Cache/CACHE-READY', 'EFI/UniXNU/Installer/work/auto-update.json'):
+                        if subprocess.run([str(host_fat_bin), 'exists', str(esp_raw_img), req_esp_rel]).returncode != 0:
+                            problems.append(f'raw FAT32 ESP missing {req_esp_rel} after v1.2.1 stage-system')
+                    ok_fsck1, msg_fsck1 = _check_fsck_msdos(esp_raw_img)
+                    if not ok_fsck1:
+                        problems.append(f'post-stage_system raw FAT32 ESP failed fsck_msdos -n: {msg_fsck1}')
+
+                # 4) Boot the newly staged maint-linux initramfs directly from raw FAT32 ESP and run tablet.py update (no Shared!).
+                if not problems:
+                    _extract_raw_esp_to_dir(host_fat_bin, esp_raw_img, esp_store)
+                    upd_runtime, upd_args = _boot_runtime_from_esp(esp_store, rel.temp_root)
+                    r8_upd = _run_sim_subprocess(upd_runtime, dict(
+                        runtime_root=str(upd_runtime),
+                        tablet_root=str(vt_root),
+                        mock_port=net.port,
+                        cmdline=upd_args,
+                        action='run_installer',
+                        mode='update',
+                    ))
+                    if not r8_upd.get('ok'):
+                        problems.append(f'Maintenance Linux {cur_ver} update failed: {r8_upd.get("error")}')
+                    elif 'shared_data' in (r8_upd.get('parts') or {}):
+                        problems.append('Maintenance Linux update unexpectedly created shared_data')
+                    else:
+                        _sync_dir_to_raw_esp(host_fat_bin, esp_raw_img, esp_store)
+                        ok_fsck2, msg_fsck2 = _check_fsck_msdos(esp_raw_img)
+                        if not ok_fsck2:
+                            problems.append(f'post-tablet.py-update raw FAT32 ESP failed fsck_msdos -n: {msg_fsck2}')
+
+                # 5) First-boot v1.2.1 piano-update reconciliation on raw FAT32 ESP (mount_msdos disabled, NO Shared!).
+                if not problems:
+                    menu_readback = t8_root / 'post-upd-unixnu.toml'
+                    subprocess.run(
+                        [str(host_fat_bin), 'get', str(esp_raw_img), 'EFI/UniXNU/unixnu.toml', str(menu_readback)],
+                        check=True, capture_output=True, text=True,
+                    )
+                    menu_doc = tomllib.loads(menu_readback.read_text())
+                    macos_entry = next((e for e in menu_doc.get('entry', ()) if e.get('id') == 'macos'), None)
+                    if not macos_entry or not macos_entry.get('args'):
+                        problems.append('upgraded unixnu.toml missing macos entry args')
+                    else:
+                        macos_args = macos_entry['args']
+                        arg_kv = _cmdline_kv(macos_args)
+                        full_ver = arg_kv.get('piano-version', '')
+                        for req_upd in (
+                            f'EFI/UniXNU/Update/{full_ver}/userland-update.tar',
+                            f'EFI/UniXNU/Update/{full_ver}/apply-update.sh',
+                            'EFI/UniXNU/Update/state.json',
+                        ):
+                            if subprocess.run([str(host_fat_bin), 'exists', str(esp_raw_img), req_upd]).returncode != 0:
+                                problems.append(f'raw FAT32 ESP missing {req_upd} before first-boot reconciliation')
+
+                        state_rb = t8_root / 'pre-boot-state.json'
+                        subprocess.run(
+                            [str(host_fat_bin), 'get', str(esp_raw_img), 'EFI/UniXNU/Update/state.json', str(state_rb)],
+                            check=True, capture_output=True, text=True,
+                        )
+                        want_stage_sha = ((json.loads(state_rb.read_text()).get('default') or {}).get('stage')) or ''
+
+                        (pad_state / 'bootargs').write_text(macos_args + '\n')
+                        restarts_file = pad_state / 'restarts'
+                        restarts_before = len(restarts_file.read_text().splitlines()) if restarts_file.is_file() else 0
+
+                        boot1_env = {**stage_env, 'PIANO_ESP_FAT': str(host_fat_bin)}
+                        boot1 = subprocess.run(
+                            ['/bin/sh', str(v121_piano_update), 'boot'],
+                            env=boot1_env, capture_output=True, text=True, timeout=180,
+                        )
+                        subprocess.run(
+                            ['/usr/bin/lockf', '-k', str(mac_root / 'private/var/db/piano-userland/install.lock'), '/usr/bin/true'],
+                            timeout=180, check=True,
+                        )
+                        if boot1.returncode != 0:
+                            problems.append(f'first-boot v1.2.1 piano-update boot failed: {(boot1.stderr or boot1.stdout).strip()[-400:]}')
+
+                        restarts_after = len(restarts_file.read_text().splitlines()) if restarts_file.is_file() else 0
+                        if not problems and restarts_after > restarts_before:
+                            # Reboot-only files (DirectMetal / PianoHelper) triggered one clean restart; run post-restart boot
+                            # using host-arch PIANO_ESP_FAT while keeping the installed arm64e binary untouched at target_esp_fat.
+                            boot2 = subprocess.run(
+                                ['/bin/sh', str(mac_root / 'usr/local/bin/piano-update'), 'boot'],
+                                env=boot1_env, capture_output=True, text=True, timeout=120,
+                            )
+                            if boot2.returncode != 0:
+                                problems.append(f'post-restart piano-update boot failed: {(boot2.stderr or boot2.stdout).strip()[-400:]}')
+
+                        # HARD-ASSERT 1: PianoMonitor.app/Contents/Resources/VERSION line 1 updated from 1.2.1 to cur_ver!
+                        post_mon_ver = (mon_ver_file.read_text().splitlines() or [''])[0].strip() if mon_ver_file.is_file() else ''
+                        if post_mon_ver != cur_ver:
+                            live_tail = ''
+                            live_log = mac_root / 'private/var/db/piano-userland/live.log'
+                            if live_log.is_file():
+                                live_tail = live_log.read_text(errors='replace')[-400:]
+                            problems.append(
+                                f'post-upgrade PianoMonitor VERSION line 1 is {post_mon_ver!r}, expected {cur_ver!r} ({live_tail})'
+                            )
+
+                        # HARD-ASSERT 2: Every active target binary/file in userland-update.tar (including piano-unlockd,
+                        # piano-sleepd, piano-wallpaper-sync, piano-esp-fat) is installed at its target path in $R!
+                        target_pkg_bytes = rel.archives.get('setup', {}).get(f'setup/{userland_seed.PACKAGE}', b'')
+                        with tempfile.NamedTemporaryFile(dir=t8_root, suffix='.tar') as tf:
+                            tf.write(target_pkg_bytes)
+                            tf.flush()
+                            t_files = userland_seed.read(Path(tf.name))
+                        t_active = {
+                            row[8]: row[6]
+                            for row in userland_seed.rows(t_files)
+                            if len(row) >= 9 and row[2] == '1' and row[1] == 'file'
+                        }
+                        must_verify = [
+                            '/usr/local/libexec/piano-wallpaper-sync',
+                            '/usr/local/libexec/piano-still-wallpaper',
+                            '/usr/local/libexec/piano-update/piano-esp-fat',
+                        ]
+                        if _version_tuple(cur_ver) >= (1, 3, 0):
+                            must_verify.extend([
+                                '/usr/local/libexec/piano-unlockd',
+                                '/usr/local/bin/piano-unlock-ctl',
+                                '/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/MacOS/PianoUnlock',
+                                '/usr/local/libexec/piano-sleepd',
+                                '/private/var/ngpu/app-library/LaunchDaemons/com.unixnu.piano-sleepd.plist',
+                            ])
+                        for dest_rel in must_verify:
+                            installed_p = mac_root / dest_rel.lstrip('/')
+                            if not installed_p.is_file():
+                                problems.append(f'post-upgrade root missing installed {dest_rel}')
+                            elif dest_rel in t_active and sha256_file(installed_p) != t_active[dest_rel]:
+                                problems.append(f'post-upgrade {dest_rel} SHA-256 mismatch against {cur_ver} manifest.tsv')
+
+                        # HARD-ASSERT 3: EFI/UniXNU/Update/healthy written, EFI/UniXNU/Update/<full_ver> & Cache deleted,
+                        # zero /Volumes/Shared created, and /sbin/fsck_msdos -n passes with 0 errors!
+                        healthy_rb = t8_root / 'readback-healthy'
+                        if subprocess.run(
+                            [str(host_fat_bin), 'get', str(esp_raw_img), 'EFI/UniXNU/Update/healthy', str(healthy_rb)],
+                            capture_output=True, text=True,
+                        ).returncode != 0:
+                            problems.append('raw FAT32 ESP missing EFI/UniXNU/Update/healthy after boot reconciliation')
+                        else:
+                            got_healthy = healthy_rb.read_text().strip()
+                            want_healthy = f'{full_ver} {want_stage_sha}'
+                            if got_healthy != want_healthy:
+                                problems.append(f'EFI/UniXNU/Update/healthy is {got_healthy!r}, expected {want_healthy!r}')
+                        for gone_rel in (f'EFI/UniXNU/Update/{full_ver}', 'EFI/UniXNU/Cache'):
+                            if subprocess.run([str(host_fat_bin), 'exists', str(esp_raw_img), gone_rel]).returncode == 0:
+                                problems.append(f'raw FAT32 ESP still contains stale {gone_rel} after boot reconciliation')
+                        if (mac_root / 'Volumes/Shared').exists():
+                            problems.append('upgrade created /Volumes/Shared despite no-Shared raw-FAT32 configuration')
+                        ok_fsck3, msg_fsck3 = _check_fsck_msdos(esp_raw_img)
+                        if not ok_fsck3:
+                            problems.append(f'final raw FAT32 ESP failed fsck_msdos -n: {msg_fsck3}')
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f'Sim8 unhandled exception: {type(exc).__name__}: {exc}')
+
+        return dict(
+            id='Sim8',
+            title=f'Cross-version raw-FAT32 upgrade (1.2.1 -> {cur_ver}, no Shared, mount_msdos disabled)',
+            ok=not problems,
+            problems=problems,
+            elapsed_s=round(time.monotonic() - t0, 3),
+        )
+
+    with ThreadPoolExecutor(8) as pool:
         f1 = pool.submit(sim1)
         f2 = pool.submit(sim2)
         f3 = pool.submit(sim3)
@@ -2706,14 +3344,15 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
         f5 = pool.submit(sim5)
         f6 = pool.submit(sim6)
         f7 = pool.submit(sim7)
+        f8 = pool.submit(sim8)
         s6_res, zero_proxy_gaps = f6.result()
-        results = [f1.result(), f2.result(), f3.result(), f4.result(), f5.result(), s6_res, f7.result()]
+        results = [f1.result(), f2.result(), f3.result(), f4.result(), f5.result(), s6_res, f7.result(), f8.result()]
 
     return results, zero_proxy_gaps
 
 
-def rehearse(dist_dir, prev_dist_dir=None, kc_path=None, strict_zero_proxy=False):
-    """Run Part A (7 gates / 12 pitfall checks) and Part B (7 virtual tablet simulations) and return report dict."""
+def rehearse(dist_dir, prev_dist_dir=None, kc_path=None, strict_zero_proxy=False, bundles_dir=None):
+    """Run Part A (7 gates / 12 pitfall checks) and Part B (8 virtual tablet simulations) and return report dict."""
     from concurrent.futures import ThreadPoolExecutor
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix='piano-rehearse-') as tmp:
@@ -2726,13 +3365,14 @@ def rehearse(dist_dir, prev_dist_dir=None, kc_path=None, strict_zero_proxy=False
         else:
             rel = UnpackedRelease(dist_dir, temp_root, load_archives=True)
             prev_rel = None
-        part_a, subcheck_count = run_part_a(rel, kc_path=kc_path)
+        part_a, subcheck_count = run_part_a(rel, kc_path=kc_path, bundles_dir=bundles_dir)
         part_b, zero_proxy_gaps = run_part_b(rel, prev_rel=prev_rel, strict_zero_proxy=strict_zero_proxy)
     ok = all(g['ok'] for g in part_a) and all(s['ok'] for s in part_b)
     return dict(
         ok=ok,
         dist=str(Path(dist_dir).resolve()),
         prev_dist=str(Path(prev_dist_dir).resolve()) if prev_dist_dir else None,
+        bundles=str(Path(bundles_dir).resolve()) if bundles_dir else None,
         kc=str(Path(kc_path).resolve()) if kc_path else None,
         version=rel.manifest.get('version'),
         part_a_subchecks=subcheck_count,
@@ -2748,6 +3388,8 @@ def print_report(report):
     print(f'DIST: {report["dist"]}')
     if report['prev_dist']:
         print(f'PREV: {report["prev_dist"]}')
+    if report.get('bundles'):
+        print(f'BUNDLES: {report["bundles"]}')
     if report['kc']:
         print(f'KC:   {report["kc"]}')
     print(f'\n--- Part A: Scripted Historical Pitfall Audit ({report["part_a_subchecks"]} hard checks across 7 gates) ---')
@@ -2795,12 +3437,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--dist', type=Path, required=True, help='Packed release DIST_DIR to audit and rehearse')
     parser.add_argument('--prev-dist', type=Path, help='Previous release DIST_DIR for 2-pass OTA rehearsal (Sim 4)')
+    parser.add_argument('--bundles', type=Path, help='Optional per-OS host .zip bundles directory to audit in G6')
     parser.add_argument('--kc', type=Path, help='Boot kernelcollection.bin / kernel.img for G4 GPU ABI v6 match')
     parser.add_argument('--strict-zero-proxy', action='store_true', help='Fail Sim 6 on unmirrored unpinned endpoints')
     parser.add_argument('--json', action='store_true', help='Emit machine-readable JSON report')
     args = parser.parse_args(argv)
 
-    for label, path in (('--dist', args.dist), ('--prev-dist', args.prev_dist)):
+    for label, path in (('--dist', args.dist), ('--prev-dist', args.prev_dist), ('--bundles', args.bundles)):
         if path is not None and not path.is_dir():
             print(f'rehearse-release.py: {label} directory not found: {path}', file=sys.stderr)
             return 2
@@ -2809,7 +3452,11 @@ def main(argv=None):
         return 2
 
     try:
-        report = rehearse(args.dist, args.prev_dist, args.kc, strict_zero_proxy=args.strict_zero_proxy)
+        report = rehearse(
+            args.dist, args.prev_dist, args.kc,
+            strict_zero_proxy=args.strict_zero_proxy,
+            bundles_dir=args.bundles,
+        )
     except (OSError, ValueError, struct.error, lzma.LZMAError) as exc:
         print(f'rehearse-release.py: FATAL: {exc}', file=sys.stderr)
         return 2

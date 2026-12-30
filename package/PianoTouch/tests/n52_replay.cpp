@@ -13,6 +13,7 @@
 #include "TouchInject.h"
 #include "PenEvents.h"
 #include "../common/PianoIrq.h"
+#include <cerrno>
 #include <cstdlib>
 #include <functional>
 #include <memory>

@@ -107,13 +107,22 @@ def make_adt_with_sip0(sip_value=0x13):
     return device_tree.blank(boot_args.serialize(root))
 
 
-def make_userland_package(tar_path, include_retired_app=False, corrupt_sums=False, omit_esp_fat=False, broken_fd9_lock=False):
-    """Build a synthetic userland-update.tar with camera sysext pre-trust, static wallpaper, and piano-esp-fat."""
+def make_userland_package(
+    tar_path,
+    version='1.2.0',
+    include_retired_app=False,
+    corrupt_sums=False,
+    omit_esp_fat=False,
+    broken_fd9_lock=False,
+    omit_v130_units=False,
+):
+    """Build a synthetic userland-update.tar with camera sysext pre-trust, static wallpaper, piano-update, and v1.3.0 units."""
+    import shlex
     cam_ext_id = 'com.unixnu.PianoCamera.Extension'
     cam_ext_info = plistlib.dumps({
         'CFBundleIdentifier': cam_ext_id,
-        'CFBundleShortVersionString': '1.2.0',
-        'CFBundleVersion': '120',
+        'CFBundleShortVersionString': version,
+        'CFBundleVersion': '130',
         'CMIOExtension': {'CMIOExtensionMachServiceName': f'{cam_ext_id}.service'},
     })
     staged_entries = [
@@ -131,6 +140,9 @@ def make_userland_package(tar_path, include_retired_app=False, corrupt_sums=Fals
         ('piano-camera-apps', 'files/Ext-Bin',
          f'/Applications/PianoCamera.app/Contents/Library/SystemExtensions/{cam_ext_id}.systemextension/Contents/MacOS/{cam_ext_id}',
          '0755', make_signed_macho(cam_ext_id)),
+        ('piano-monitor-app', 'files/piano-monitor-app/Resources/VERSION',
+         '/Applications/PianoMonitor.app/Contents/Resources/VERSION', '0644',
+         f'{version}\n'.encode('utf-8')),
         ('piano-still-wallpaper', 'files/piano-still-wallpaper', '/usr/local/libexec/piano-still-wallpaper', '0755',
          b'#!/bin/sh\nexit 0\n'),
         ('piano-still-wallpaper', 'files/piano-wallpaper-sync', '/usr/local/libexec/piano-wallpaper-sync', '0755',
@@ -144,7 +156,28 @@ def make_userland_package(tar_path, include_retired_app=False, corrupt_sums=Fals
         ('piano-diskarbitration', 'files/piano-diskarbitration/FSKit.plist',
          '/Library/Preferences/FeatureFlags/Domain/FSKit.plist', '0644',
          plistlib.dumps({'msdosUseFSKitModule': {'Enabled': False}})),
+        ('piano-update', 'files/piano-update/piano-update',
+         '/usr/local/bin/piano-update', '0755',
+         (REPO / 'tooling/update/piano-update.sh').read_bytes()),
+        ('piano-update', 'files/piano-update/stage_system.py',
+         '/usr/local/libexec/piano-update/stage_system.py', '0644',
+         (REPO / 'tooling/update/stage_system.py').read_bytes()),
     ]
+    if not omit_v130_units and rehearse_mod._version_tuple(version) >= (1, 3, 0):
+        staged_entries.extend([
+            ('piano-unlock', 'files/piano-unlock/piano-unlockd', '/usr/local/libexec/piano-unlockd', '0755',
+             make_signed_macho('com.unixnu.piano-unlockd')),
+            ('piano-unlock', 'files/piano-unlock/piano-unlock-ctl', '/usr/local/bin/piano-unlock-ctl', '0755',
+             make_signed_macho('com.unixnu.piano-unlock-ctl')),
+            ('piano-unlock', 'files/piano-unlock/PianoUnlock',
+             '/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/MacOS/PianoUnlock', '0755',
+             make_signed_macho('com.unixnu.PianoUnlock')),
+            ('piano-sleepd', 'files/piano-sleepd/piano-sleepd', '/usr/local/libexec/piano-sleepd', '0755',
+             make_signed_macho('com.unixnu.piano-sleepd')),
+            ('piano-sleepd', 'files/piano-sleepd/com.unixnu.piano-sleepd.plist',
+             '/private/var/ngpu/app-library/LaunchDaemons/com.unixnu.piano-sleepd.plist', '0644',
+             plistlib.dumps({'Label': 'com.unixnu.piano-sleepd', 'ProgramArguments': ['/usr/local/libexec/piano-sleepd']})),
+        ])
     if not omit_esp_fat:
         staged_entries.append((
             'piano-update', 'files/piano-update/piano-esp-fat',
@@ -158,11 +191,29 @@ def make_userland_package(tar_path, include_retired_app=False, corrupt_sums=Fals
             '0755', b'retired',
         ))
 
-    install_body = (
-        b'#!/bin/sh\n/usr/local/bin/piano-update housekeeping --delayed >/dev/null 2>&1 &\nexit 0\n'
-        if broken_fd9_lock else
-        b'#!/bin/sh\n(trap - TERM HUP INT; exec 9>&-; exec /usr/local/bin/piano-update housekeeping --delayed) >/dev/null 2>&1 &\nexit 0\n'
-    )
+    if broken_fd9_lock:
+        install_body = b'#!/bin/sh\n/usr/local/bin/piano-update housekeeping --delayed >/dev/null 2>&1 &\nexit 0\n'
+    else:
+        install_body = (
+            b'#!/bin/sh\n'
+            b'set -eu\n'
+            b'MODE=${1:---boot}\n'
+            b'[ "$MODE" = "--check-retirements" ] && exit 0\n'
+            b'R=${PIANO_USERLAND_ROOT:-}\n'
+            b'HERE=$(cd "$(dirname "$0")" && pwd)\n'
+            b'S=${PIANO_USERLAND_STAGE:-$HERE}\n'
+            b'while IFS=$(printf "\\t") read -r unit kind on mode _o _g _sha staged dest _lbl; do\n'
+            b'  case "$unit" in ""|"#"*) continue ;; esac\n'
+            b'  [ "$on" = "1" ] && [ "$kind" = "file" ] || continue\n'
+            b'  mkdir -p "$(dirname "$R$dest")"\n'
+            b'  cp -f "$S/$staged" "$R$dest"\n'
+            b'  chmod "$mode" "$R$dest"\n'
+            b'done < "$S/manifest.tsv"\n'
+            b'if [ -z "$R" ] && [ "$MODE" = "--live" ] && [ -x /usr/local/bin/piano-update ]; then\n'
+            b'  (trap - TERM HUP INT; exec 9>&-; exec /usr/local/bin/piano-update housekeeping --delayed) >/dev/null 2>&1 &\n'
+            b'fi\n'
+            b'exit 0\n'
+        )
     members = {'install.sh': (install_body, 0o755)}
     tsv_lines = ['# unit\tkind\ton\tmode\towner\tgroup\tsha256\tstaged\tdest\tlabel']
     for unit, staged, dest, mode_str, data in staged_entries:
@@ -177,15 +228,14 @@ def make_userland_package(tar_path, include_retired_app=False, corrupt_sums=Fals
         sums_lines.append(f'{digest}  {name}')
     members['SHA256SUMS'] = (('\n'.join(sums_lines) + '\n').encode('utf-8'), 0o644)
 
-    with tarfile.open(tar_path, 'w') as tar:
-        for name, (data, mode) in sorted(members.items()):
-            info = tarfile.TarInfo(name)
-            info.size = len(data)
-            info.mode = mode
-            info.uid = info.gid = info.mtime = 0
-            info.uname = info.gname = 'root'
-            tar.addfile(info, io.BytesIO(data))
-    return tar_path
+    stage_mod = runpy.run_path(str(REPO / 'tooling/userland/stage.py'))
+    archive_bytes = stage_mod['deterministic_tar'](members, 'userland')
+    Path(tar_path).write_bytes(archive_bytes)
+    apply_text = stage_mod['APPLY'].format(
+        staging=shlex.quote('/private/var/piano/userland'),
+        tar_sha=sha256_bytes(archive_bytes),
+    )
+    return Path(tar_path), apply_text.encode('utf-8')
 
 
 class SyntheticReleaseFactory:
@@ -250,6 +300,7 @@ class SyntheticReleaseFactory:
         omit_modules=(),
         omit_esp_fat=False,
         broken_fd9_lock=False,
+        omit_v130_units=False,
     ):
         dist = Path(dest_dir)
         shutil.rmtree(dist, ignore_errors=True)
@@ -291,14 +342,15 @@ class SyntheticReleaseFactory:
             # 2) setup & userland
             live_dir = stage / 'live'
             live_dir.mkdir()
-            pkg_path = make_userland_package(
+            pkg_path, apply_bytes = make_userland_package(
                 live_dir / userland_seed.PACKAGE,
+                version=version,
                 include_retired_app=include_retired_app,
                 corrupt_sums=corrupt_userland_sums,
                 omit_esp_fat=omit_esp_fat,
                 broken_fd9_lock=broken_fd9_lock,
+                omit_v130_units=omit_v130_units,
             )
-            apply_bytes = f'#!/bin/sh\nPACKAGE={sha256_bytes(pkg_path.read_bytes())}\n'.encode()
             (live_dir / userland_seed.APPLY).write_bytes(apply_bytes)
 
             sel_path = stage / 'selector.bin'
@@ -444,13 +496,13 @@ class RehearseReleaseTest(unittest.TestCase):
         shutil.copytree(self.clean_dist, dst)
         return dst
 
-    def test_01_clean_release_passes_all_gates_and_all_7_simulations(self):
+    def test_01_clean_release_passes_all_gates_and_all_8_simulations(self):
         report = rehearse_mod.rehearse(self.clean_dist, self.clean_prev, self.kc_v6, strict_zero_proxy=True)
         self.assertTrue(report['ok'], json.dumps(report, indent=2))
         self.assertEqual(report['part_a_subchecks'], 12)
         self.assertEqual([g['id'] for g in report['part_a']], ['G1', 'G2', 'G3', 'G4', 'G5', 'G6', 'G7'])
         self.assertTrue(all(g['ok'] for g in report['part_a']))
-        self.assertEqual([s['id'] for s in report['part_b']], ['Sim1', 'Sim2', 'Sim3', 'Sim4', 'Sim5', 'Sim6', 'Sim7'])
+        self.assertEqual([s['id'] for s in report['part_b']], ['Sim1', 'Sim2', 'Sim3', 'Sim4', 'Sim5', 'Sim6', 'Sim7', 'Sim8'])
         self.assertTrue(all(s['ok'] for s in report['part_b']))
         self.assertEqual(report['zero_proxy_gaps'], [])
 
@@ -544,6 +596,42 @@ class RehearseReleaseTest(unittest.TestCase):
         self.assertTrue(any('exec 9>&-' in p for p in g5_problems), g5_problems)
         self.assertTrue(any('UFS 4.0 EFI' in p for p in g5_problems), g5_problems)
         self.assertTrue(any('lp-sip0' in p for p in g5_problems), g5_problems)
+
+    def test_07_sim8_cross_version_v121_to_v130_raw_fat32_and_bundles_gate(self):
+        """Sim8 must verify 1.2.1 -> 1.3.0 raw-FAT32 upgrade (no Shared, mount_msdos disabled), and G5/Sim8/G6 must
+        fail when v1.3.0 units or per-OS .zip host bundles are missing or mismatched."""
+        prev_121 = self.factory.build_dist(self.base / 'prev-v1.2.1', version='1.2.1')
+        dist_130 = self.factory.build_dist(self.base / 'dist-v1.3.0', version='1.3.0')
+
+        phb = load_module('pack_host_bundles_sim8_test', 'tooling/release/pack-host-bundles.py')
+        bundles_dir = self.base / 'bundles-v1.3.0'
+        phb.build_host_bundles(
+            dist=dist_130,
+            output_dir=bundles_dir,
+            version='1.3.0',
+            include_uefi=False,
+            include_packs=False,
+            allow_network=False,
+        )
+
+        report = rehearse_mod.rehearse(
+            dist_130, prev_121, self.kc_v6,
+            strict_zero_proxy=True,
+            bundles_dir=bundles_dir,
+        )
+        self.assertTrue(report['ok'], json.dumps(report, indent=2))
+        by_sim = {s['id']: s for s in report['part_b']}
+        self.assertTrue(by_sim['Sim8']['ok'], by_sim['Sim8'])
+
+        # Mutation 1: missing v1.3.0 units (piano-unlockd / piano-sleepd) must fail G5 on version 1.3.0
+        bad_130 = self.factory.build_dist(self.base / 'mut-v1.3.0-no-units', version='1.3.0', omit_v130_units=True)
+        with tempfile.TemporaryDirectory(dir=self.base) as tmp:
+            rel_bad = rehearse_mod.UnpackedRelease(bad_130, tmp, load_archives=True)
+            _, g5_bad = rehearse_mod.gate_g5_userland_camera_wallpaper_sip(rel_bad)
+            _, g6_bad = rehearse_mod.gate_g6_host_launchers(rel_bad, bundles_dir=bundles_dir)
+        self.assertTrue(any('piano-unlockd' in p for p in g5_bad), g5_bad)
+        self.assertTrue(any('piano-sleepd' in p for p in g5_bad), g5_bad)
+        self.assertTrue(any('PREBUILT-SHA256SUMS' in p for p in g6_bad), g6_bad)
 
 
 if __name__ == '__main__':
