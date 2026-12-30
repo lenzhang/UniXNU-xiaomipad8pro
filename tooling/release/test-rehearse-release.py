@@ -597,25 +597,26 @@ class RehearseReleaseTest(unittest.TestCase):
         self.assertTrue(any('UFS 4.0 EFI' in p for p in g5_problems), g5_problems)
         self.assertTrue(any('lp-sip0' in p for p in g5_problems), g5_problems)
 
-    def test_07_sim8_cross_version_v121_to_v130_raw_fat32_and_bundles_gate(self):
-        """Sim8 must verify 1.2.1 -> 1.3.0 raw-FAT32 upgrade (no Shared, mount_msdos disabled), and G5/Sim8/G6 must
+    def test_07_sim8_cross_version_v121_to_current_raw_fat32_and_bundles_gate(self):
+        """Sim8 must verify the 1.2.1 -> VERSION raw-FAT32 upgrade (no Shared, mount_msdos disabled), and G5/Sim8/G6 must
         fail when v1.3.0 units or per-OS .zip host bundles are missing or mismatched."""
+        version = (REPO / 'VERSION').read_text().strip()   # the bundles carry this tree's installer
         prev_121 = self.factory.build_dist(self.base / 'prev-v1.2.1', version='1.2.1')
-        dist_130 = self.factory.build_dist(self.base / 'dist-v1.3.0', version='1.3.0')
+        dist_now = self.factory.build_dist(self.base / 'dist-current', version=version)
 
         phb = load_module('pack_host_bundles_sim8_test', 'tooling/release/pack-host-bundles.py')
-        bundles_dir = self.base / 'bundles-v1.3.0'
+        bundles_dir = self.base / 'bundles-current'
         phb.build_host_bundles(
-            dist=dist_130,
+            dist=dist_now,
             output_dir=bundles_dir,
-            version='1.3.0',
+            version=version,
             include_uefi=False,
             include_packs=False,
             allow_network=False,
         )
 
         report = rehearse_mod.rehearse(
-            dist_130, prev_121, self.kc_v6,
+            dist_now, prev_121, self.kc_v6,
             strict_zero_proxy=True,
             bundles_dir=bundles_dir,
         )
@@ -623,8 +624,8 @@ class RehearseReleaseTest(unittest.TestCase):
         by_sim = {s['id']: s for s in report['part_b']}
         self.assertTrue(by_sim['Sim8']['ok'], by_sim['Sim8'])
 
-        # Mutation 1: missing v1.3.0 units (piano-unlockd / piano-sleepd) must fail G5 on version 1.3.0
-        bad_130 = self.factory.build_dist(self.base / 'mut-v1.3.0-no-units', version='1.3.0', omit_v130_units=True)
+        # Mutation 1: missing v1.3.0 units (piano-unlockd / piano-sleepd) must fail G5 on the current version
+        bad_130 = self.factory.build_dist(self.base / 'mut-current-no-units', version=version, omit_v130_units=True)
         with tempfile.TemporaryDirectory(dir=self.base) as tmp:
             rel_bad = rehearse_mod.UnpackedRelease(bad_130, tmp, load_archives=True)
             _, g5_bad = rehearse_mod.gate_g5_userland_camera_wallpaper_sip(rel_bad)
