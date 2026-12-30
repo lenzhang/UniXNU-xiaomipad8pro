@@ -183,6 +183,7 @@ package/PianoPower/tests/sleep/charge_session_host.cpp    # ARGS: run by package
 package/PianoPower/tests/sleep/critical_energy.cpp        # ARGS: run by package/PianoPower/tests/sleep/critical_host.py
 package/PianoPower/tests/sleep/critical_shutdown.cpp      # ARGS: run by package/PianoPower/tests/sleep/critical_host.py
 package/PianoPower/tests/sleep/idle_gate_host.c           # ARGS: run by package/PianoPower/tests/sleep/wake_host.py
+package/PianoPower/tests/sleep/plug_at_entry_host.cpp     # ARGS: run by package/PianoPower/tests/sleep/plug_at_entry_host.py
 package/PianoPower/tests/sleep/reserve/power_source.cpp   # ARGS: run by package/PianoPower/tests/sleep/reserve/host.py
 package/PianoPower/tests/sleep/reserve/reserve.cpp        # ARGS: run by package/PianoPower/tests/sleep/reserve/host.py
 package/PianoPower/tests/sleep/supply_host.c              # ARGS: run by package/PianoPower/tests/sleep/wake_host.py
