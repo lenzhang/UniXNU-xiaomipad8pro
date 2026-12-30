@@ -529,6 +529,7 @@ IOReturn kMetalPrepare(Adreno830MetalReport *report)
         accelerator->setProperty("IOGLBundleName","AppleMetalOpenGLRenderer");
         accelerator->setProperty("IOGLESBundleName","AppleMetalGLRenderer");
     }
+    accelerator->setProperty(NativeAdrenoGpuCoreCountKey,NativeAdrenoGpuCoreCount,32);
     accelerator->setProperty("NativeSandboxGrantProcess",NativeAdrenoSandboxGrantList);
     /* Every process's open, with the optional zzwc-native-adreno-sandbox-grant-all.patch (inert without it; NativeAdrenoPublish.h). */
     if(NativeAdrenoSandboxGrantAll)accelerator->setProperty("NativeSandboxGrantAll",kOSBooleanTrue);

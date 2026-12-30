@@ -5,7 +5,8 @@
 Metal hands our plugin the IOAccelerator service (AGXAccelerator), and the plugin answers registryID with that service's registry
 entry ID (pinned by the bundle test: "Direct registration changed the accelerator identity"). IOSurface reports the entry ID of the
 device cache's key. This runs the production AGXAccelerator::start and the publish shell's function behind it against the IOSurface
-model: the key must be the accelerator itself, not the service it matched on, and must be set before a client can open it."""
+model: the key must be the accelerator itself, not the service it matched on, and must be set before a client can open it. The same start publishes "gpu-core-count" before anybody can find the service: PyTorch's MPS
+device and system_profiler read it there, as a number."""
 import os
 from pathlib import Path
 import re
@@ -49,7 +50,13 @@ struct IOService : HostRegistryEntry {
     void (*on_register)(IOService *)=nullptr;
     void retain() {++retained;}
     void release() {--retained;}
+    unsigned long long cores=0;
+    unsigned core_bits=0;
     void setProperty(const char *,const char *) {}
+    void setProperty(const char *key,unsigned long long value,unsigned bits)
+    {
+        if(!std::strcmp(key,"gpu-core-count")) {cores=value;core_bits=bits;}
+    }
     void removeProperty(const char *) {}
     const char *getName() {return "NativeAdrenoGpu";}
     void registerService() {registered=true;on_register(this);}
@@ -57,6 +64,7 @@ struct IOService : HostRegistryEntry {
 struct IOAccelerator : IOService {bool start(IOService *) {return true;}};
 struct AGXAccelerator : IOAccelerator {bool start(IOService *provider);};
 static const char NativeAdrenoSandboxGrantList[]="";
+@CORES@
 static int bootArg(const char *,int value) {return value;}
 static void piano_a830_note(const char *,...) {}
 static void boot_progress_gpu_event(const char *) {std::exit(2);}
@@ -78,7 +86,10 @@ int main()
     IOService published{{0x100000a10}};
     AGXAccelerator accelerator;
     accelerator.id=0x100000a11;                       /* MTLDevice.registryID */
-    accelerator.on_register=[](IOService *) {imported=import();};
+    accelerator.on_register=[](IOService *service) {
+        EXPECT(service->cores==6 && service->core_bits==32);   /* the Adreno 830's shader processors */
+        imported=import();
+    };
     HostSurface *surface=hostSurfaces.create(7,{&hostSurfaces});
     EXPECT(!import());                                /* nothing names the GPU yet: refused, not keyed to something else */
     EXPECT(accelerator.start(&published) && accelerator.registered && accelerator.retained==1);
@@ -88,7 +99,7 @@ int main()
     EXPECT(NativeAdrenoSurfaceSyncStart(&published,surfaceRoot,&surfaceWaiter)==kIOReturnBusy);
     native_adreno_surface_ops.detach(imported);
     surface->asSurface()->release();
-    std::puts("PASS: a surface the GPU wrote reports the accelerator's registry ID");
+    std::puts("PASS: a surface the GPU wrote reports the accelerator's registry ID; gpu-core-count 6 is there before the service is found");
     std::fflush(stdout);
     std::_Exit(0);                                    /* the sync thread still waits: glibc's destructors would wait for it */
 }
@@ -103,7 +114,13 @@ def body(path, signature):
 
 def main():
     shell, board = CORE / 'NativeAdrenoPublish.cpp', A830 / 'board/PianoA830.cpp'
-    fixture = FIXTURE.replace('@SHELL@', body(shell, 'extern "C" IOReturn native_adreno_accelerator_start(')
+    cores = re.findall(r'^#define NativeAdrenoGpuCoreCount.*$', (CORE / 'NativeAdrenoPublish.h').read_text(), re.M)
+    if len(cores) != 2:
+        sys.exit(f'NativeAdrenoPublish.h defines the GPU core count as {cores}')
+    # The other publisher (Adreno830Start.cpp's metal prepare step) carries the same property.
+    if 'setProperty(NativeAdrenoGpuCoreCountKey,NativeAdrenoGpuCoreCount,32)' not in (CORE / 'Adreno830Start.cpp').read_text():
+        sys.exit('Adreno830Start.cpp publishes an accelerator without its core count')
+    fixture = FIXTURE.replace('@CORES@', '\n'.join(cores)).replace('@SHELL@', body(shell, 'extern "C" IOReturn native_adreno_accelerator_start(')
                               ).replace('@START@', body(board, 'bool AGXAccelerator::start('))
     starts = [path.name for path in (*CORE.glob('*.cpp'), *board.parent.glob('*.cpp'))
               for _ in re.finditer(r'[=(!]\s*NativeAdrenoSurfaceSyncStart\(', path.read_text())]

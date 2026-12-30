@@ -571,6 +571,11 @@ extern "C" IOReturn native_adreno_surface_fences(uint64_t firstPa,NativeAdrenoSu
  * writable imports too, after the pin and before the GPU can see them (ARCHITECTURE 4.14.1). This describes the initial mapping.
  * Coherence for subsequent CPU and GPU accesses is advertised separately through NativeAdrenoCoherentImports. */
 #define NativeAdrenoImportCleanKey "NativeAdrenoImportClean"
+/* The accelerator's "gpu-core-count", the number Apple's AGXAccelerator entry carries (IORegistryEntrySearchCFProperty of the
+ * AGXAccelerator service: PyTorch's MPS device, system_profiler). The Adreno 830's shader processors: Mesa's freedreno_devices.py
+ * gives it six CCUs and one SP per CCU, in three slices. The Metal device's gpuCoreCount answers the same number. */
+#define NativeAdrenoGpuCoreCountKey "gpu-core-count"
+#define NativeAdrenoGpuCoreCount 6ULL
 /* Immutable first capacity refusal of each place and method (BoAlloc/BoImport/BoMap), independent of unified-log decoding.
  * entry is place*3 + method index, row is 0..9. Returns 0 for an empty entry; no driver locks are taken by the reader. */
 enum : unsigned {NativeAdrenoFailureRows=10};

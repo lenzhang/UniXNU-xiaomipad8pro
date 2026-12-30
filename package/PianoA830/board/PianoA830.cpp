@@ -3175,6 +3175,7 @@ bool AGXAccelerator::start(IOService *provider)
   }
   // The processes an XNU sandbox-grant patch would let open the user client (inert without one; NativeAdrenoPublish.h, macOS list).
   setProperty("NativeSandboxGrantProcess", NativeAdrenoSandboxGrantList);
+  setProperty(NativeAdrenoGpuCoreCountKey, NativeAdrenoGpuCoreCount, 32);
   native_adreno_accelerator_start(this);   // before a client can open it; a failure is logged and refuses IOSurface imports only
   if (!gUtilizationLock) gUtilizationLock = IOLockAlloc();   // W-097: before any reader can see the service
   registerService();
