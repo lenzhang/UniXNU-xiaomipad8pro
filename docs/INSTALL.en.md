@@ -89,7 +89,7 @@ Avoid Apple Software Update and HyperOS OTA on the modified layout. Android can 
 
 ## Switch systems
 
-Select a detected target in [the picker](switch-apple-ui.md) with volume keys and power to confirm when available. The selector runs before the picker. [Startup Disk and the boot flag](boot-flag.md) distinguish a one-time choice from the persistent default. Neither selects Android slot B. An absent entry can mean missing files or an unconfigured target. Check the installed layout before changing anything. Do not depend on touch, a USB keyboard or the cover for preboot recovery.
+Select a detected target in [the picker](switch-apple-ui.md) with volume keys and power to confirm when available. The selector runs before the picker. [Startup Disk and the boot flag](boot-flag.md) distinguish a one-time choice from the persistent default. Neither selects Android slot B. From `v1.3.3` on, a HyperOS default still shows the start menu first, with HyperOS preselected and 3 seconds to choose macOS; older versions go straight to HyperOS ([the way back to macOS](FAQ.en.md#slot-a)). An absent entry can mean missing files or an unconfigured target. Check the installed layout before changing anything. Do not depend on touch, a USB keyboard or the cover for preboot recovery.
 
 ## Recover
 

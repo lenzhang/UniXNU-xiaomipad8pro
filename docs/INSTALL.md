@@ -89,7 +89,7 @@ sysctl machdep.piano_boot_guard
 
 ## 切换系统
 
-有[启动菜单](switch-apple-ui.md)时用音量键选已检测到的系统，电源键确认。选择器先于菜单运行。[启动磁盘与启动标记](boot-flag.md)区分仅下一次和永久默认，都不会选择 Android B 槽。缺少条目时，先核查分区、文件和配置。预启动恢复不要依赖触摸、USB 键盘或键盘盖。
+有[启动菜单](switch-apple-ui.md)时用音量键选已检测到的系统，电源键确认。选择器先于菜单运行。[启动磁盘与启动标记](boot-flag.md)区分仅下一次和永久默认，都不会选择 Android B 槽。从 `v1.3.3` 起，默认设为 HyperOS 时仍先显示启动菜单并预选 HyperOS，3 秒内可改选 macOS；更早版本会直接进 HyperOS，回到 macOS 的办法见[常见问题](FAQ.md#a-槽)。缺少条目时，先核查分区、文件和配置。预启动恢复不要依赖触摸、USB 键盘或键盘盖。
 
 ## 恢复
 

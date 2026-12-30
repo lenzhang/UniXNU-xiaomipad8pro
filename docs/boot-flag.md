@@ -32,7 +32,7 @@ families, so a byte written before a firmware update still works.
 | 1 | `once-android` | next boot Android (replaces any pending one-shot) |
 | 2 | `once-macos` | next boot macOS |
 | 3 | `once-clear` | drop a pending one-shot |
-| 4 | `default-android` | persistent default Android |
+| 4 | `default-android` | persistent default Android: every start shows the start menu with HyperOS preselected ([below](#default-android-w-425)) |
 | 5 | `default-macos` | persistent default macOS (the factory state) |
 | 6 | `reset` | everything back to `0x00` |
 | 7 | `once-ubuntu` | next boot Ubuntu |
@@ -89,6 +89,39 @@ flag. [Boot guard](boot-guard.md).
 4. The ONCE field picks the system, else the DEFAULT field (the reserved Windows code falls back to macOS);
    vol-up overrides with the flip pair Android↔macOS and Ubuntu→macOS.
 5. A one-shot is consumed (written back without it); if the write fails → macOS.
+
+A one-shot Android (and vol-up from macOS) starts the stock kernel at once. A **default** Android does not: it goes to the FD's start menu.
+
+## Default Android (W-425)
+
+Stock HyperOS cannot write the flag, so a default that skipped the menu had no way back on the tablet. It now takes this road:
+
+1. DEFAULT = Android and no one-shot: the selector starts the FD, and its decision record names target 6 (`PIANO_TARGET_ANDROID_MENU`). Target 1
+   still means "the stock kernel, now".
+2. The FD's menu preselects the ESP's `android` action. It keeps the ESP's countdown; a `timeout = 0` becomes 3 seconds. Any key stops the
+   countdown for good, volume keys choose another system, power confirms.
+3. With no key pressed the action runs: it writes `once-android` (`0xE5`), reads it back and restarts. The selector consumes the one-shot (the
+   byte is `0xE4` again) and starts the stock kernel directly. The next start shows the menu again. A cold start of HyperOS therefore
+   passes the selector twice.
+
+Guards come first, so recovery, off-mode charging and Android's own restarts to recovery or the bootloader never see the menu. An ordinary
+restart from within HyperOS does.
+
+| Failure | Result |
+| --- | --- |
+| The menu cannot write or verify `once-android` | no restart; the entry counts as failed and the menu falls back to macOS |
+| The selector cannot clear the one-shot | the menu with a notice, then macOS |
+| No `android` entry on the ESP | the menu with a notice, then macOS |
+| The FD is missing from `boot_a` | the stock kernel (guard 1) |
+
+The selector and the FD are installed together in `boot_a`. Mixed pairs, by the code of both sides:
+
+- **Old FD, new selector**: the old FD does not know target 6 and treats the record as stale. It starts macOS as with no preference, and its
+  menu has no HyperOS tile. HyperOS starts through `once-android` from macOS.
+- **New FD, old selector**: a default Android starts the stock kernel at once, as before v1.3.3.
+
+**Way back for v1.3.2 and older**: update from a computer, or `fastboot boot back-to-macos.img` ([FAQ](FAQ.en.md#slot-a)). Volume-up belongs to the
+selector's own pass and is not a way back to recommend: held at power-on together with power it opens Mi Recovery, which offers to wipe the data.
 
 ## Zero-write tablet test plan (needs the tablet; not run in this lane)
 
