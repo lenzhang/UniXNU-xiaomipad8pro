@@ -411,6 +411,9 @@ static void testLiveSlumber()
 static void testP1Values()
 {
     uint32_t ms=77;
+    CHECK(A830IdleP1Ms(A830IdleP1Default(false),1000,&ms)==0 && ms==5000);
+    CHECK(A830DarkSlumber(true,true,ms)==100 && A830DarkSlumber(false,true,ms)==5000);
+    CHECK(A830IdleP1Ms(A830IdleP1Default(true),750,&ms)==0 && ms==750);
     CHECK(A830IdleP1Ms(0,1000,&ms)==0 && ms==0);
     CHECK(A830IdleP1Ms(1,1000,&ms)==0 && ms==1000);
     CHECK(A830IdleP1Ms(1,50,&ms)==0 && ms==100 && A830IdleP1Ms(1,90000,&ms)==0 && ms==60000);

@@ -891,7 +891,9 @@ extern "C" void adreno830_board_idle(A830IdleConfig *config)
   if (!config) return;
   config->mode = pianogpu::idleMode(bootArg("piano-gpu-idle", 1));
   config->activeMin = bootArg("piano-gpu-idle-active-min", 1) == 1;
-  const uint32_t ms = bootArg("piano-gpu-idle-ms", 1000);
+  uint32_t ms;
+  const bool explicitIdleMs = bootArgGetter(nullptr, "piano-gpu-idle-ms", &ms);
+  if (!explicitIdleMs) ms = 1000;
   config->idleMs = ms < 100 ? 100 : ms > 60000 ? 60000 : ms;
   config->slumber = bootArg("piano-gpu-idle-slumber", 1) != 0;
   config->railVlvl = bootArg("piano-gpu-idle-rails", 0x140);
@@ -901,7 +903,7 @@ extern "C" void adreno830_board_idle(A830IdleConfig *config)
   // gpu-slumber (2026-11-29): mode 1's full slumber from the boot (0 off, 1 after piano-gpu-idle-ms, 100..60000 ms); a value the
   // switch refuses is off. The strict R3b line refuses it later (adreno830 bindPower), as the run-time switch does.
   uint32_t p1Ms = 0;
-  if (config->mode != 1 || A830IdleP1Ms(bootArg("piano-gpu-idle-p1", 1), config->idleMs, &p1Ms)) p1Ms = 0;
+  if (config->mode != 1 || A830IdleP1Ms(bootArg("piano-gpu-idle-p1", A830IdleP1Default(explicitIdleMs)), config->idleMs, &p1Ms)) p1Ms = 0;
   config->liveSlumberMs = p1Ms;
   config->follow = config->mode == 1 && bootArg("piano-gpu-votes-follow", 1) == 1 ? 1 : 0;
   const uint32_t followCpu = bootArg("piano-gpu-votes-follow-cpu", 2400);

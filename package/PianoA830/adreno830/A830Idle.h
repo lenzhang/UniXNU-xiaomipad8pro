@@ -55,11 +55,13 @@ struct A830IdleConfig {
  * the APPS gfx/gmxc votes taken back), as the reference does for every idle GPU. The next submission, VM map/free or GPU-time read wakes
  * it: CX up, whether the hardware kept CX read back, the SMMU, the CX timer and the GMU's firmware restored when it did not, then the
  * bring-up the recovery runs (gmuStart with the RSC wake, CP, secure resume). IFPC (always negotiated, Adreno830Start.cpp S5) collapses GX
- * 300 us after each submission retires; the slumber is the deeper step after 1000 ms (piano-gpu-idle-ms, the reference's idle time).
+ * 300 us after each submission retires; the deeper step defaults to 5 s lit, independently of the 1 s host vote timer.
  * machdep.piano_gpu_idle_p1 (root) and piano-gpu-idle-p1=N: 0 off, 1 on after piano-gpu-idle-ms, 100..60000 on after that many ms;
  * anything else refused. A failed entry or wake: the recovery takes the GPU and the slumber is off for the boot
  * (A830PowerStats::slumberBlocked). */
 enum : uint32_t {A830IdleP1MinMs=100,A830IdleP1MaxMs=60000};
+/* An explicit piano-gpu-idle-ms still controls P1 when the P1 argument is absent. */
+static inline uint32_t A830IdleP1Default(bool explicitIdleMs) {return explicitIdleMs?1u:5000u;}
 /* The switch's value -> the quiet time (ms, 0 off); -1 for a value it refuses. bootMs: piano-gpu-idle-ms (what 1 means). */
 static inline int A830IdleP1Ms(uint32_t value,uint32_t bootMs,uint32_t *ms)
 {
