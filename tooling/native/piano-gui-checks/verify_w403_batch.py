@@ -51,14 +51,12 @@ CONTRACT = {
     'OSK_PROCESS': 'PianoTouchKeyboard',
     'OSK_BUNDLE_ID': 'com.unixnu.inputmethod.touchkeyboard',
     'OSK_NOTIFY': 'com.unixnu.piano-osk.mode',
-    'OSK_DOMAIN': 'com.unixnu.piano-osk',
-    'OSK_KEY': 'Mode',
     'TOUCH_MODE': 'machdep.piano_touch_mode',
     'INPUT_ROTATION': 'machdep.piano_input_rotation',
     'MONITOR_APP': '/Applications/PianoMonitor.app',
     'POWER_SETTINGS': '/usr/local/libexec/piano-power-settings',
 }
-OSK_MODES = {'docked': 1, 'split': 3, 'floating': 2}   # the notify state asks for a mode (TouchMini.h, TouchModeCmd)
+OSK_MODES = ('docked', 'split', 'floating')
 # name: (fixture, extra probe argument). 1080p and 4K of both codecs; 4K at 60, the rate W-403 P4 is about.
 CLIPS = {
     'h264-1080': ('v8/high1080.mp4', ''),
@@ -84,6 +82,11 @@ sec() { # NAME COMMAND...: the output as a section, then its exit status
 }
 gui() { launchctl asuser "$CONSOLE" sudo -n -H -u "#$CONSOLE" -- "$@"; }
 job() { launchctl print "system/$1" | sed -nE 's/^[[:space:]]*(state|last exit code) = (.*)/\1 = \2/p'; }
+osk_mode() { # what PianoTouchKeyboard has written of its mode: two switches, both off (or never set) when docked
+    if [ "$(gui defaults read "$OSK_BUNDLE_ID" floating 2>/dev/null)" = 1 ]; then echo floating
+    elif [ "$(gui defaults read "$OSK_BUNDLE_ID" split 2>/dev/null)" = 1 ]; then echo split
+    else echo docked; fi
+}
 restore() { :; }
 # The script ends itself: a lost ssh connection must not leave the tablet in a mode a row was trying.
 ( sleep "$LIMIT.0" & s=$!; trap 'kill "$s"; exit' TERM; wait "$s"; kill -TERM $$ ) >/dev/null 2>&1 & WATCH=$!
@@ -116,7 +119,7 @@ sec gpu_log gpu_log
 sec reports reports
 sec touch_mode sysctl -n "$TOUCH_MODE"
 sec rotation sysctl -n "$INPUT_ROTATION"
-sec osk_mode gui defaults read "$OSK_DOMAIN" "$OSK_KEY"
+sec osk_mode osk_mode
 '''
 
 SCRIPTS = {
@@ -199,16 +202,17 @@ if grep -q -e '--check)' "$R$UNLOCK_CHECK" 2>/dev/null; then sec check bash "$R$
 sec rights1 fingerprint
 ''',
     'U2': r'''
-was=$(gui defaults read "$OSK_DOMAIN" "$OSK_KEY" 2>/dev/null)
+was=$(osk_mode)
+# The notify state is the command (TouchMini.h, TouchModeCmd): 1 docked, 2 floating, 3 split.
 ask() { gui notifyutil -s "$OSK_NOTIFY" "$1" -p "$OSK_NOTIFY" >/dev/null; }
-code() { case $1 in split|1) echo 3 ;; floating|2) echo 2 ;; *) echo 1 ;; esac; }
+code() { case $1 in split) echo 3 ;; floating) echo 2 ;; *) echo 1 ;; esac; }
 restore() { ask "$(code "$was")"; }
 sec pid0 pgrep -x "$OSK_PROCESS"
 sec signed codesign --verify --strict "$R$OSK_APP"
 for m in docked split floating; do
     sec "ask_$m" ask "$(code "$m")"
     sleep 1
-    sec "mode_$m" gui defaults read "$OSK_DOMAIN" "$OSK_KEY"
+    sec "mode_$m" osk_mode
     sec "pid_$m" pgrep -x "$OSK_PROCESS"
 done
 ''',
@@ -260,11 +264,19 @@ login_agents() { # launchd jobs that would start the monitor at the login window
     done
     true
 }
-glass() { grep -aoE 'NSGlassEffectView|glassEffect' "$R$MONITOR_APP/Contents/MacOS/PianoMonitor" | sort -u; }
+parts() { grep -aoE 'PianoLiquidGlassControlCenter|PianoOnboarding' "$R$MONITOR_APP/Contents/MacOS/PianoMonitor" | sort -u; }
+sockets() { # does the control centre know the socket the unlock daemon really serves?
+    local f
+    for f in "$R"/private/var/run/*piano-unlock*.sock; do
+        [ -e "$f" ] || continue
+        grep -aqF "/run/${f##*/}" "$R$MONITOR_APP/Contents/MacOS/PianoMonitor" && echo "known ${f##*/}" || echo "unknown ${f##*/}"
+    done
+}
 sec owners owners
 sec login_agents login_agents
 sec signed codesign --verify --strict "$R$MONITOR_APP"
-sec glass glass
+sec parts parts
+sec sockets sockets
 sec controls "$R$POWER_SETTINGS" --check
 sec popups pgrep -x UserNotificationCenter
 ''',
@@ -357,7 +369,7 @@ class SshPad:
     def step(self, name, timeout):
         # The tablet's own limit ends first, so its restore has run when ssh is given up.
         packed = base64.b64encode(script_for(name, max(3, int(timeout) - 4)).encode()).decode()
-        command = f'sudo -S -p "" /bin/bash -c "$(echo {packed} | /usr/bin/base64 -D)"'
+        command = f'sudo -S -p "" /bin/bash -c "$(echo {packed} | /usr/bin/base64 --decode)"'
         return self._run(command, Path(self.secret).read_bytes(), timeout)
 
     def put_clips(self, timeout):
@@ -568,18 +580,13 @@ def row_u1(d, r):
         r.fact('bundle, daemon and way back in place; login rights unchanged by --check')
 
 
-def osk_mode(text):
-    word = text.strip().lower()
-    return {'0': 'docked', '1': 'split', '2': 'floating'}.get(word, word)
-
-
 def row_u2(d, r):
     s = lambda name: d.get_section('U2', name)
     if not r.need(s('pid0').rc == 0, 'PianoTouchKeyboard is not running'):
         return
     r.need(s('signed').rc == 0, 'PianoTouchKeyboard is not validly signed')
     for mode in OSK_MODES:
-        got = osk_mode(s(f'mode_{mode}')) if s(f'mode_{mode}').rc == 0 else 'nothing'
+        got = s(f'mode_{mode}')
         r.need(s(f'ask_{mode}').rc == 0 and got == mode, f'asked for {mode}, it reads {got[:40]}')
         r.need(s(f'pid_{mode}') == s('pid0'), f'the keyboard restarted at {mode}')
     crashed = crashes_of(d, CONTRACT['OSK_PROCESS'], 'piano-osk')
@@ -645,7 +652,9 @@ def row_u6(d, r):
     r.need(all(o == console for o in owners), 'a PianoMonitor runs outside the desktop session (login window)')
     r.need(not s('login_agents'), f'a login window job starts the monitor: {s("login_agents")}')
     r.need(s('signed').rc == 0, 'PianoMonitor.app is not validly signed')
-    r.need(s('glass'), 'the installed PianoMonitor does not use the glass effect')
+    for part, what in (('PianoLiquidGlassControlCenter', 'control centre'), ('PianoOnboarding', 'onboarding')):
+        r.need(part in s('parts'), f'the installed PianoMonitor has no {what}')
+    r.need('unknown' not in s('sockets'), f'the control centre does not look at the unlock daemon\'s socket ({s("sockets")})')
     r.need(s('controls').rc == 0 and pairs(s('controls')).get('consistent') == 'yes', 'the service behind the controls is not consistent')
     popups = [step for step in ('base', 'U6', 'end') if d.get_section(step, 'popups').rc == 0]
     r.need(not popups, f'UserNotificationCenter shows a dialog ({", ".join(popups)})')
@@ -690,8 +699,7 @@ def regression_gpu(d, r):
 def regression_restored(d, r):
     for name in ('touch_mode', 'rotation', 'osk_mode'):
         one, two = d.get_section('base', name), d.get_section('end', name)
-        same = one == two or (one.rc and name == 'osk_mode' and osk_mode(two) == 'docked')    # never chosen reads as nothing
-        r.need(same, f'{name} was {one[:40]!r}, is {two[:40]!r}')
+        r.need(one == two, f'{name} was {one[:40]!r}, is {two[:40]!r}')
     r.fact('touch mode, key rotation and keyboard mode as before the run')
 
 

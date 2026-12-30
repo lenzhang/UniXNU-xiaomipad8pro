@@ -76,7 +76,8 @@ notifyutil) # -s NAME CODE -p NAME
     case $3 in 1) m=docked ;; 2) m=floating ;; 3) m=split ;; *) exit 0 ;; esac
     fault osk-no-split && [ $m = split ] && exit 0
     fault osk-restarts && [ $m = floating ] && echo 90000999 > "$MOCK/proc/PianoTouchKeyboard"
-    echo $m > "$MOCK/defaults/com.unixnu.piano-osk/Mode" ;;
+    d=$MOCK/defaults/com.unixnu.inputmethod.touchkeyboard; mkdir -p "$d"; echo 0 > "$d/floating"; echo 0 > "$d/split"
+    [ $m = docked ] || echo 1 > "$d/$m" ;;
 codesign) shift 2; [ -e "$1" ] && ! fault "unsigned-${1##*/}" ;;
 security) cat "$MOCK/rights/$3" ;;
 sqlite3) cat "$MOCK/tcc" ;;
@@ -170,6 +171,8 @@ FAULTS.update({
     'monitor-at-login': writer('mock/ps', '  501 /Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor\n'
                                           '   92 /Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor\n'),
     'onboarding-at-login': writer('Library/LaunchAgents/com.unixnu.piano-onboarding.plist', 'PianoMonitor LoginWindow\n'),
+    'monitor-old': writer('Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor', '/run/com.unixnu.piano-unlock.sock\n'),
+    'unlock-socket-elsewhere': writer('private/var/run/piano-unlock.sock', ''),
     'popup': writer('mock/proc/UserNotificationCenter', f'{PID_BASE + 77}\n'),
     'cpu-lost': writer('mock/sysctl/hw.activecpu', '7\n'),
     'panic': writer('Library/Logs/DiagnosticReports/panic-full-2026-12-30-130000.0002.ips', ''),
@@ -220,7 +223,9 @@ class MockPad:
         self.write(c['UNLOCK_BUNDLE'] + '/Contents/Info.plist', '')
         self.write(c['UNLOCK_CHECK'], CHECK % 'exit 0')
         self.write(c['OSK_APP'] + '/Contents/MacOS/PianoTouchKeyboard', '\0PianoTouchAssist\0PianoHandleCaptureView\0PianoPullPillStatusView\0')
-        self.write(c['MONITOR_APP'] + '/Contents/MacOS/PianoMonitor', '\0NSGlassEffectView\0')
+        self.write(c['MONITOR_APP'] + '/Contents/MacOS/PianoMonitor',
+                   '\0PianoLiquidGlassControlCenter\0PianoOnboarding\0/private/var/run/com.unixnu.piano-unlock.sock\0')
+        self.write('private/var/run/com.unixnu.piano-unlock.sock', '')
         self.write('Library/Logs/DiagnosticReports/bluetoothd-2026-12-29-080000.ips', '')
         for n, name in enumerate(('piano-sleepd', 'piano-unlockd', 'PianoTouchKeyboard', 'WindowServer', 'Finder'), 1):
             self.write(f'mock/proc/{name}', f'{PID_BASE + n}\n')
@@ -230,7 +235,7 @@ class MockPad:
             'console': '501\n', 'video': '0 0 0\n', 'tcc': '1\n', 'ps': '  501 /Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor\n',
             'displays': '          UI Looks like: 1600 x 1068 @ 120.00Hz\n', 'ifconfig': '\tstatus: active\n',
             'dmesg': 'PianoA830: up\n', 'defaults/com.unixnu.piano-panel-rate/PreferredRefreshRate': '120\n',
-            f'defaults/{c["OSK_DOMAIN"]}/{c["OSK_KEY"]}': 'docked\n', 'ioreg/AGXAccelerator': '    "gpu-core-count" = 6\n',
+            'ioreg/AGXAccelerator': '    "gpu-core-count" = 6\n',
             'ioreg/PianoWifi': '    "piano-wifi-restarts" = "1 restart(s): 1 at a wake"\n',
             'rights/system.login.console': 'loginwindow:login PianoUnlock:pin\n', 'rights/system.login.screensaver': 'use-login-window-ui\n',
             'sysctl/kern.boottime': '{ sec = 1767060000, usec = 0 } Tue Dec 30 10:00:00 2025\n',

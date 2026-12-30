@@ -6,8 +6,6 @@ import io
 import json
 import os
 from pathlib import Path
-import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -67,6 +65,8 @@ EXPECTED = {
     'onboarding-at-login': {'U6': ('FAIL', 'login window job')},
     'unsigned-PianoMonitor.app': {'U6': ('FAIL', 'not validly signed')},
     'controls-inconsistent': {'U6': ('FAIL', 'not consistent')},
+    'monitor-old': {'U6': ('FAIL', 'has no control centre')},
+    'unlock-socket-elsewhere': {'U6': ('FAIL', 'unknown piano-unlock.sock')},
     'popup': {'U6': ('FAIL', 'shows a dialog (base, U6, end)')},
     'cpu-lost': {'R1': ('FAIL', '7 of 8')},
     'panic': {'R2': ('FAIL', '1 panic reports')},
@@ -135,6 +135,15 @@ class Rows(unittest.TestCase):
             pad.step('P5', 30)
             self.assertTrue((pad.root / 'mock/proc/Photos').exists())
             self.assertEqual(sorted(Path(p).name for p in (pad.root / 'mock/killed').read_text().splitlines()), ['Preview', 'QuickTime Player'])
+        finally:
+            pad.close()
+
+    def test_the_keyboard_goes_back_to_the_mode_it_had(self):
+        pad = mock.MockPad()
+        try:
+            pad.write('mock/defaults/com.unixnu.inputmethod.touchkeyboard/split', '1\n')
+            sections = [runner.parse_sections(pad.step(step, 20)[1]) for step in ('base', 'U2', 'end')]
+            self.assertEqual([sections[0]['osk_mode'], sections[1]['mode_floating'], sections[2]['osk_mode']], ['split', 'floating', 'split'])
         finally:
             pad.close()
 
@@ -243,7 +252,6 @@ class CommandLine(unittest.TestCase):
             self.assertEqual([p.name for p in lock.iterdir()], ['owner'])
 
 
-@unittest.skipUnless(sys.platform == 'darwin', "the tablet's base64 -D")
 class Transport(unittest.TestCase):
     """SshPad with an ssh helper that runs the command here; the script is a harmless one."""
     def setUp(self):
