@@ -5,6 +5,18 @@
 Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are `MAJOR.MINOR.PATCH`. Each entry says where it was checked: **verified on the tablet** (unit and date), **host / out-of-process only**, or
 **pending tablet verification**. Full notes in `docs/release-notes/`.
 
+## [v1.3.2] — 2026-12-31
+
+Fix release, recommended for every user (details: [docs/release-notes/v1.3.2.en.md](docs/release-notes/v1.3.2.en.md)):
+
+- **Stock HyperOS 4 tablets can install a dual boot (`W-419`, #26)**: the installer no longer takes a healthy system for an unmerged update. **Host only** (official 4.0.5 and 4.0.6 data).
+- **NetEase Cloud Music's icons and windows (`W-408`, #25)**: 8-sample drawing and OpenGL shaders that discard. **Verified on a tablet** (16 GB, 12-30).
+- **Photo analysis no longer fails again and again (`W-418`)**: a compute job's data may start at any byte. **Verified on a tablet** (16 GB, 12-30).
+- **Stalls after long use (`W-407`, `W-411`, #24)**: a readback no longer holds up other windows; GPU memory and pictures go back after use. **Long use on a tablet still to be verified.**
+- **Updates do not download the 175 boot modules again (`W-414`)**, **verified on a tablet**; the USB network reconnects completely after the computer stopped reading (`W-409`), **host only**.
+- **Changing only the GPU driver checks first whether the next start accepts it (`W-420`)**, and refuses if not.
+- GPU driver DirectMetal `v1.3.0 → v1.3.2`.
+
 ## [v1.3.1] — 2026-12-30
 
 Fix release, recommended for every `v1.3.0` user (details: [docs/release-notes/v1.3.1.en.md](docs/release-notes/v1.3.1.en.md)):
