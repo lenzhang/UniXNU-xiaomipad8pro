@@ -60,10 +60,11 @@
 //                            WindowServer's hit test and its touch-capable display need it (BackBoard files a digitizer without one under
 //                            "<main>", which WindowServer's render space cannot resolve: no touch reaches an app; NATIVE-TOUCH.md
 //                            sections 8-9). Root may give it at run time too ("uuid=U": the touch screen is published again with it)
-//   piano-touch-rotate=1     follow the display's rotation (package/PianoAuto/TouchRotation.h, docs/drivers/sensors.md 5a.3): the
-//                            platform function "PianoTouchRotation" (param1 = degrees) and the property "piano-touch-rotation"
-//                            (0/90/180/270; root or the console user: piano-rotated) are taken, and each contact is mapped into the
-//                            rotated desktop from its touch-down on. Without it both are refused and the reports are as before
+//   piano-touch-rotate=0     (default 1) do not follow the display's rotation (package/PianoAuto/TouchRotation.h, docs/drivers/sensors.md
+//                            5a.3). By default the platform function "PianoTouchRotation" (param1 = degrees) and the property
+//                            "piano-touch-rotation" (0/90/180/270; root or the console user: piano-rotated) are taken, and each contact is
+//                            mapped into the rotated desktop from its touch-down on; the virtual trackpad (TouchTrackpad.h) needs it.
+//                            With 0 both are refused
 // Never: a flash write (the controller has none for the touch firmware), a panel command, a regulator vote, a GPIO other than
 // 40-43, 100 and 162.
 #include "../include/PianoDriverDefaults.h"
@@ -616,10 +617,12 @@ class PianoTouch : public IOService {
   VirtualTrackpad fTrackpad;
   VirtualTrackpadDelivery fMtDelivery;
   TrackpadClock fMtClock;
+  TrackpadBuffers *fMtBuffers = nullptr;   // under fScreenLock; there whenever fScreenLock is
   FourFingerDoubleTap fFourTap;
   volatile uint8_t fTouchMode = kTouchModeDirect;
   volatile uint32_t fTouchModeSwitches = 0, fMtSent = 0, fMtErrors = 0;
   bool fSwitchWaitClear = false;
+  bool fGlassTouched = false;   // contacts in the last frame touches() handled, under fScreenLock (fTracker is the frame thread's alone)
   touch_spi fGpio = {};
   BusKind fBus = BusKind::none;
   geni_spi fSpi = {};
@@ -698,7 +701,7 @@ class PianoTouch : public IOService {
   uint32_t fRateKhz = 0;   // the SPI rate the GENI divider gives
   int fPanel = kPanelUnknown;   // gpio100: the firmware image's panel
   // The display's rotation (piano-touch-rotate=1): requested by callPlatformFunction / setProperties, taken by the frame thread at a
-  // touch-down (TouchRotation.h). Without the argument it stays 0 and every report is as before.
+  // touch-down (TouchRotation.h). With piano-touch-rotate=0 it stays 0.
   PatRotation fRotation = {0, 0, 0};
   const char *fRotationSource = "none";
   // The uptime (ms) of the last frame with a finger on the screen (not a palm), for "PianoTouchContact" (PianoTouchClient.h).
@@ -742,7 +745,7 @@ class PianoTouch : public IOService {
   bool sendTrackpad(const TrackpadFrame &frame, uint64_t nowMs, NativeOrigin origin);
   void deliverTrackpad(const TrackpadOut &o, uint64_t nowMs);
   bool switchTouchModeLocked(uint32_t nextMode, const char *why);
-  void publishTouchMode(uint32_t mode);
+  void publishTouchMode();
 
   void deliverNative(const NativeOut &o);
   bool sendNative(const uint8_t *bytes, const NativeSource &source);
@@ -1603,12 +1606,12 @@ void PianoTouch::touches(uint64_t now)
   const bool activeFingers = trackerActive(fTracker, true) != 0;
   if (activeFingers) __atomic_store_n(&fLastContactMs, now, __ATOMIC_RELEASE);
   if (!fScreenLock) return;   // piano-touch=1: the contacts are logged, nothing goes to macOS
-  uint32_t publishMode = 0;
   bool notifyMode = false;
   IOLockLock(fScreenLock);
   fScreenInputBusy = trackerLive(fTracker) != 0;
   if (!fScreenInputBusy) nativeSwitch();   // an axes switch (machdep.piano_touch_native) when no contact is active
-  if (!activeFingers && trackerActive(fTracker, false) == 0) fSwitchWaitClear = false;
+  fGlassTouched = trackerActive(fTracker, false) != 0;
+  if (!fGlassTouched) fSwitchWaitClear = false;
   if (gArgs.rotate && nativeIdle(fNative) && fTrackpad.idle() && activeFingers) {
     const uint32_t was = fRotation.shown;
     if (pat_latch(&fRotation, 1) != was) {
@@ -1621,9 +1624,8 @@ void PianoTouch::touches(uint64_t now)
   const bool accepting = touchAccepting() && !fSwitchWaitClear;
   if (__atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE) == kTouchModeTrackpad) {
     if (fMt) {
-      TrackpadOut to;
-      fTrackpad.frame(fTracker, fRotation.shown, now, accepting, to);
-      deliverTrackpad(to, now);
+      fTrackpad.frame(fTracker, fRotation.shown, now, accepting, fMtBuffers->out);
+      deliverTrackpad(fMtBuffers->out, now);
     }
   } else if (fScreen) {
     NativeOut no;
@@ -1636,10 +1638,9 @@ void PianoTouch::touches(uint64_t now)
   if (touchAccepting() && fFourTap.step(fTracker, now)) {
     const uint32_t nextMode = __atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE) == kTouchModeDirect ? kTouchModeTrackpad : kTouchModeDirect;
     notifyMode = switchTouchModeLocked(nextMode, "4-finger double-tap");
-    publishMode = nextMode;
   }
   IOLockUnlock(fScreenLock);
-  if (notifyMode) publishTouchMode(publishMode);
+  if (notifyMode) publishTouchMode();
 }
 
 // ------------------------------------------------------------------------------------------- the native touch screen's reports
@@ -1717,11 +1718,8 @@ bool PianoTouch::sendTrackpad(const TrackpadFrame &fr, uint64_t nowMs, NativeOri
   if (!fMt || !fMtReport) return false;
   gPerfInput.notify(pianoperf::kTouch);
   piano_dpu_display_input();
-  uint8_t bytes[kMtMaxReport] = {};
   const uint32_t ts = fMtClock.next(nowMs, fr.dtMs);
-  const unsigned len = mtFrame(fr.f, fr.n, fr.button, ts, bytes);
-  fMtReport->setLength(len);
-  memcpy(fMtReport->getBytesNoCopy(), bytes, len);
+  fMtReport->setLength(mtFrame(fr.f, fr.n, fr.button, ts, static_cast<uint8_t *>(fMtReport->getBytesNoCopy())));   // kMtMaxReport bytes
   const IOReturn rc = fMt->handleReport(fMtReport);
   if (rc == kIOReturnSuccess) {
     __atomic_add_fetch(&fMtSent, 1, __ATOMIC_RELAXED);
@@ -1756,19 +1754,18 @@ void PianoTouch::deliverTrackpad(const TrackpadOut &o, uint64_t nowMs)
 
 bool PianoTouch::switchTouchModeLocked(uint32_t nextMode, const char *why)
 {
-  if (nextMode > kTouchModeTrackpad) return false;
+  if (nextMode > kTouchModeTrackpad || (nextMode == kTouchModeTrackpad && !fMt)) return false;
   const uint32_t prev = __atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE);
   if (nextMode == prev) return false;
   const uint64_t now = nowMs();
-  NativeOut no;
-  nativeCancel(fNative, no);
-  if (fScreen) deliverNative(no);
+  nativeCancel(fNative, fMtBuffers->cancel);
+  if (fScreen) deliverNative(fMtBuffers->cancel);
   nativeCheck("mode switch");
-  TrackpadOut to;
-  fTrackpad.cancel(to);
-  if (fMt) deliverTrackpad(to, now);
+  fTrackpad.cancel(fMtBuffers->out);
+  if (fMt) deliverTrackpad(fMtBuffers->out, now);
   fFourTap.reset();
-  fSwitchWaitClear = (trackerActive(fTracker, false) != 0);
+  // Not fTracker: a write of the sysctl comes on its own thread, while the frame thread may be updating the contacts.
+  fSwitchWaitClear = fGlassTouched;
   __atomic_store_n(&fTouchMode, uint8_t(nextMode), __ATOMIC_RELEASE);
   const uint32_t count = __atomic_add_fetch(&fTouchModeSwitches, 1, __ATOMIC_RELAXED);
   note("mode: %s -> %s (%s, switch #%u%s)", prev == kTouchModeTrackpad ? "virtual-trackpad" : "direct-touch",
@@ -1777,9 +1774,14 @@ bool PianoTouch::switchTouchModeLocked(uint32_t nextMode, const char *why)
   return true;
 }
 
-void PianoTouch::publishTouchMode(uint32_t mode)
+// Outside fScreenLock. The tap and the sysctl may switch at once: whoever writes last must write the mode there is now.
+void PianoTouch::publishTouchMode()
 {
-  setProperty(kTouchModeProperty, uint64_t(mode), 32);
+  uint32_t mode;
+  do {
+    mode = touchMode();
+    setProperty(kTouchModeProperty, uint64_t(mode), 32);
+  } while (mode != touchMode());
   messageClients(kIOMessageServicePropertyChange, const_cast<char *>(kTouchModeProperty));
 }
 
@@ -1789,9 +1791,10 @@ int PianoTouch::setTouchMode(uint32_t mode, const char *why)
   if (!fScreenLock) return ENOENT;
   IOLockLock(fScreenLock);
   const bool changed = switchTouchModeLocked(mode, why ? why : "sysctl");
+  const bool missing = mode == kTouchModeTrackpad && !fMt;
   IOLockUnlock(fScreenLock);
-  if (changed) publishTouchMode(mode);
-  return 0;
+  if (changed) publishTouchMode();
+  return missing ? ENODEV : 0;
 }
 
 // Root's "uuid=U": the touch screen published again with the display UUID (WindowServer and BackBoard read a service's displayUUID
@@ -1980,15 +1983,14 @@ void PianoTouch::cancelTouches(uint64_t now)
   if (fScreenLock) {
     IOLockLock(fScreenLock);
     fScreenInputBusy = false;
-    fSwitchWaitClear = false;
+    fSwitchWaitClear = fGlassTouched = false;
     fFourTap.reset();
     NativeOut no;
     nativeCancel(fNative, no);
     if (fScreen) deliverNative(no);
     nativeCheck("cancel");
-    TrackpadOut to;
-    fTrackpad.cancel(to);
-    if (fMt) deliverTrackpad(to, now);
+    fTrackpad.cancel(fMtBuffers->out);
+    if (fMt) deliverTrackpad(fMtBuffers->out, now);
     IOLockUnlock(fScreenLock);
   }
 }
@@ -2136,16 +2138,15 @@ void PianoTouch::endInjected(uint64_t now)
   IOLockLock(fScreenLock);
   if (__atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE) == kTouchModeTrackpad) {
     trackerLift(fTracker);
-    TrackpadOut to;
-    fTrackpad.frame(fTracker, fRotation.shown, now, true, to);
-    if (fMt) deliverTrackpad(to, now);
+    fTrackpad.frame(fTracker, fRotation.shown, now, true, fMtBuffers->out);
+    if (fMt) deliverTrackpad(fMtBuffers->out, now);
   } else {
     NativeOut no;
     nativeSourceEnd(fNative, fTracker, fRotation.shown, no);
     if (fScreen) deliverNative(no);
     nativeCheck("script end");
   }
-  fScreenInputBusy = false;
+  fScreenInputBusy = fGlassTouched = false;
   IOLockUnlock(fScreenLock);
   contacts(now);
 }

@@ -5,12 +5,14 @@
 // LocationID ('PTM' = 0x50544d00, distinct from PianoKeyboardMT's 'PKM' = 0x504b4d00) so System Settings -> Trackpad
 // exposes all 11 multi-finger gestures even when no physical keyboard cover is attached.
 //
-// Default mode at boot is Direct Touch (kTouchModeDirect = 0). A 4-finger double-tap on the glass (each tap <= 250 ms,
-// <= 350 ms inter-tap gap, <= 64 px per-finger travel so 4-finger swipes and pinches never false-trigger) OR writing
+// Default mode at boot is Direct Touch (kTouchModeDirect = 0). A 4-finger double-tap on the glass (FourFingerDoubleTap
+// below: sized for a hand whose fingers land and lift one after another, with 4-finger swipes and pinches excluded) OR writing
 // sysctl machdep.piano_touch_mode (0 = Direct Touch, 1 = Virtual Trackpad) atomically finishes active contacts and
 // hot-switches between Direct Touch and Virtual Trackpad.
 //
-// Integer-only (-mgeneral-regs-only safe), no heap allocation, header-only.
+// Integer-only (-mgeneral-regs-only safe), no heap allocation, header-only. A TrackpadOut is about 1.6 KiB with the router's scratch
+// arrays: PianoTouch keeps one (TrackpadBuffers), so that none of it is on the 16 KiB kernel stack that IOHIDFamily and the multitouch
+// driver need too.
 #ifndef PIANO_TOUCH_TRACKPAD_H
 #define PIANO_TOUCH_TRACKPAD_H
 #include <stdint.h>
@@ -159,12 +161,39 @@ struct TrackpadOut {
   NativeOrigin origin = NativeOrigin::driver;
   unsigned frameCount = 0;
   TrackpadFrame frames[kTrackpadMaxFrames] = {};
+  // VirtualTrackpad::frame()'s scratch, nothing to send.
+  MtFinger lifted[kMtMaxFingers] = {}, next[kMtMaxFingers] = {};
+  OneEuro2D nextFilters[kMtMaxFingers] = {};
+
+  // Empty, in place (`= {}` may build a temporary on the stack); fingers past a frame's n are never read.
+  void clear()
+  {
+    origin = NativeOrigin::driver;
+    frameCount = 0;
+    for (TrackpadFrame &fr : frames) {
+      fr.n = 0;
+      fr.button = 0;
+      fr.dtMs = 0;
+    }
+  }
+};
+
+// PianoTouch's own, one zeroed allocation (its class is close to the 16 KiB a typed kernel allocation may have): the frames on their way
+// to macOS, and the touch screen's cancel at a mode switch.
+struct TrackpadBuffers {
+  TrackpadOut out;
+  NativeOut cancel;
 };
 
 // Virtual Trackpad router: maps 1..10 followed non-palm fingers through OneEuro2D + rotation onto MtHid frames.
 class VirtualTrackpad {
  public:
-  void reset() { *this = {}; }
+  void reset()
+  {
+    clearSlots();
+    blocked_ = false;
+    framesSent_ = cancels_ = palms_ = 0;
+  }
 
   bool idle() const { return count_ == 0 && !blocked_; }
   unsigned open() const { return count_; }
@@ -172,38 +201,37 @@ class VirtualTrackpad {
   uint32_t cancels() const { return cancels_; }
   uint32_t palms() const { return palms_; }
 
+  // The end of a gesture, frame `step` of kEndFrames: every finger lifts, 10 ms later is gone, 10 ms later an empty frame ends it.
+  static constexpr unsigned kEndFrames = 3;
+  static void endFrame(const MtFinger *set, unsigned n, unsigned step, TrackpadFrame &fr)
+  {
+    fr.n = 0;
+    fr.button = 0;
+    fr.dtMs = 10 * step;
+    if (step >= 2) return;
+    for (unsigned i = 0; i < n && i < kMtMaxFingers; ++i) {
+      MtFinger &f = fr.f[fr.n++];
+      f = set[i];
+      f.state = step ? kMtStateGone : kMtStateLift;
+      if (step) f.type = kMtTypeUndefined;
+      f.major = f.minor = f.size = f.pressure = 0;
+    }
+  }
+
   static void makeEndSequence(const MtFinger *set, unsigned n, NativeOrigin origin, TrackpadOut &out)
   {
-    out = {};
+    out.clear();
     out.origin = origin;
     if (!n) return;
-    if (n > kMtMaxFingers) n = kMtMaxFingers;
-    {
-      TrackpadFrame &lift = out.frames[out.frameCount++];
-      for (unsigned i = 0; i < n; ++i) {
-        MtFinger f = set[i];
-        f.state = kMtStateLift;
-        f.major = f.minor = f.size = f.pressure = 0;
-        lift.f[lift.n++] = f;
-      }
+    while (out.frameCount < kEndFrames) {
+      endFrame(set, n, out.frameCount, out.frames[out.frameCount]);
+      ++out.frameCount;
     }
-    {
-      TrackpadFrame &gone = out.frames[out.frameCount++];
-      gone.dtMs = 10;
-      for (unsigned i = 0; i < n; ++i) {
-        MtFinger f = set[i];
-        f.state = kMtStateGone;
-        f.type = kMtTypeUndefined;
-        f.major = f.minor = f.size = f.pressure = 0;
-        gone.f[gone.n++] = f;
-      }
-    }
-    out.frames[out.frameCount++].dtMs = 20;   // empty frame terminates the gesture
   }
 
   void cancel(TrackpadOut &out)
   {
-    out = {};
+    out.clear();
     blocked_ = false;
     if (!count_) return;
     cancels_ += count_;
@@ -214,7 +242,7 @@ class VirtualTrackpad {
 
   void frame(const Tracker &tr, uint32_t rotation, uint64_t nowMs, bool accepting, TrackpadOut &out)
   {
-    out = {};
+    out.clear();
     if (!accepting) {
       cancel(out);
       return;
@@ -246,7 +274,7 @@ class VirtualTrackpad {
     }
 
     // Identify previously tracked contacts that lifted in this frame.
-    MtFinger lifted[kMtMaxFingers] = {};
+    MtFinger *const lifted = out.lifted;
     unsigned liftedCount = 0;
     bool stillHere[kMtMaxFingers] = {};
     for (unsigned i = 0; i < count_; ++i) {
@@ -271,8 +299,8 @@ class VirtualTrackpad {
 
     // Update surviving contacts and allocate sticky MT finger IDs / types for newly landed contacts.
     uint8_t nextIds[kMtMaxFingers] = {};
-    MtFinger nextFingers[kMtMaxFingers] = {};
-    OneEuro2D nextFilters[kMtMaxFingers] = {};
+    MtFinger *const nextFingers = out.next;
+    OneEuro2D *const nextFilters = out.nextFilters;
     unsigned nextCount = 0;
 
     for (unsigned j = 0; j < activeNonPalm && nextCount < kMtMaxFingers; ++j) {
@@ -378,12 +406,17 @@ class VirtualTrackpad {
 
 // Retryable delivery wrapper for VirtualTrackpad reports: if handleReport fails while contacts were delivered down,
 // latches `retry = true` and flushes the 3-frame Lift -> Gone -> Empty release before accepting subsequent reports.
+// The contacts count as delivered until the empty frame was taken: a release refused after its lift is sent again whole.
 struct VirtualTrackpadDelivery {
   MtFinger delivered[kMtMaxFingers] = {};
   unsigned deliveredCount = 0;
   bool retry = false;
 
-  void reset() { *this = {}; }
+  void reset()
+  {
+    deliveredCount = 0;
+    retry = false;
+  }
 
   template <class Send>
   void flush(uint64_t nowMs, Send &&send)
@@ -393,10 +426,10 @@ struct VirtualTrackpadDelivery {
       retry = false;
       return;
     }
-    TrackpadOut rel;
-    VirtualTrackpad::makeEndSequence(delivered, deliveredCount, NativeOrigin::driver, rel);
-    for (unsigned i = 0; i < rel.frameCount; ++i) {
-      if (!send(rel.frames[i], nowMs, NativeOrigin::driver)) return;
+    TrackpadFrame fr;
+    for (unsigned i = 0; i < VirtualTrackpad::kEndFrames; ++i) {
+      VirtualTrackpad::endFrame(delivered, deliveredCount, i, fr);
+      if (!send(fr, nowMs, NativeOrigin::driver)) return;
     }
     deliveredCount = 0;
     retry = false;
@@ -415,24 +448,32 @@ struct VirtualTrackpadDelivery {
         retry = deliveredCount > 0;
         return;
       }
-      deliveredCount = 0;
+      unsigned down = 0;
       for (unsigned j = 0; j < fr.n; ++j) {
         if (fr.f[j].state == kMtStateStart || fr.f[j].state == kMtStateTouching)
-          delivered[deliveredCount++] = fr.f[j];
+          delivered[down++] = fr.f[j];
       }
+      if (down || !fr.n) deliveredCount = down;   // a lift or gone frame alone: still to be ended by the empty one
     }
   }
 };
 
-// 4-finger double-tap detector on the bare glass:
-//   - Each tap: exactly 4 distinct non-palm contacts seen simultaneously, duration <= 250 ms, per-finger travel <= 64 px (4.7 mm).
-//   - Per-finger travel (not centroid travel!) guarantees symmetric 4-finger pinches/spreads as well as 4-finger swipes never trigger.
-//   - Second 4-finger tap starts within 350 ms of the first tap's full release and within 280 px centroid distance.
+// 4-finger double-tap detector on the bare glass. The limits are a hand's, on this panel (3200 px over 236.8 mm: 13.5 px a mm):
+//   - A tap runs from the first finger's landing to the last one's lift, as the tracker sees them. Fingers land one after another over
+//     40 to 80 ms and lift the same way, and the tracker lets go of a lifted finger up to 40 ms late (TouchTrack.h hold, liftMs): with
+//     100 to 150 ms of contact a tap takes up to about 350 ms. All four must be down together at some moment; a fifth contact, a palm or
+//     a contact after the fourth ends it.
+//   - The next tap's first landing comes within 500 ms of the last lift, its centre within 280 px (21 mm).
+//   - Travel, three limits: ring and little finger roll 100 to 120 px (8 to 9 mm) while the others stay, so one finger may go 140 px.
+//     What the four do together tells a gesture: the mean of their displacements (a swipe: all go one way) stays within 90 px, and no
+//     two fingers move more than 170 px against each other (a pinch, a spread, a rotation, whose mean is zero).
 class FourFingerDoubleTap {
  public:
-  static constexpr uint64_t kMaxTapDownMs = 250;
-  static constexpr uint64_t kMaxInterTapGapMs = 350;
-  static constexpr int32_t kMaxFingerTravelPx = 64;
+  static constexpr uint64_t kMaxTapDownMs = 400;
+  static constexpr uint64_t kMaxInterTapGapMs = 500;
+  static constexpr int32_t kMaxFingerTravelPx = 140;
+  static constexpr int32_t kMaxCommonTravelPx = 90;
+  static constexpr int32_t kMaxRelativeTravelPx = 170;
   static constexpr int32_t kMaxCentroidShiftPx = 280;
 
   void reset()
@@ -488,13 +529,13 @@ class FourFingerDoubleTap {
         if (trackedCount_ >= 4) {
           disqualified_ = true;
         } else {
-          slots_[trackedCount_++] = {t.id, t.rawX, t.rawY};
+          slots_[trackedCount_++] = {t.id, t.rawX, t.rawY, 0, 0};
         }
       } else {
-        const int64_t dx = int64_t(t.rawX) - slots_[found].x0;
-        const int64_t dy = int64_t(t.rawY) - slots_[found].y0;
-        if (dx * dx + dy * dy > int64_t(kMaxFingerTravelPx) * kMaxFingerTravelPx)
-          disqualified_ = true;
+        FingerOrigin &s = slots_[found];
+        s.dx = t.rawX - s.x0;
+        s.dy = t.rawY - s.y0;
+        if (beyond(s.dx, s.dy, kMaxFingerTravelPx)) disqualified_ = true;
       }
       if (activeFingers == 4 && !disqualified_) {
         sumX_ += t.rawX;
@@ -502,6 +543,8 @@ class FourFingerDoubleTap {
         ++samples_;
       }
     }
+
+    if (trackedCount_ == 4 && !disqualified_ && gesture()) disqualified_ = true;
 
     if (activeFingers > 0 || palmNow) return false;
 
@@ -539,7 +582,21 @@ class FourFingerDoubleTap {
   struct FingerOrigin {
     uint8_t id = 0;
     int32_t x0 = 0, y0 = 0;
+    int32_t dx = 0, dy = 0;   // from there to where it was last seen (a lifted finger keeps it)
   };
+  static bool beyond(int64_t dx, int64_t dy, int64_t limit) { return dx * dx + dy * dy > limit * limit; }
+  // The four move together (a swipe) or against each other (a pinch, a rotation).
+  bool gesture() const
+  {
+    int64_t sumDx = 0, sumDy = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+      sumDx += slots_[i].dx;
+      sumDy += slots_[i].dy;
+      for (unsigned j = 0; j < i; ++j)
+        if (beyond(int64_t(slots_[i].dx) - slots_[j].dx, int64_t(slots_[i].dy) - slots_[j].dy, kMaxRelativeTravelPx)) return true;
+    }
+    return beyond(sumDx, sumDy, 4 * kMaxCommonTravelPx);
+  }
   FingerOrigin slots_[4] = {};
   unsigned trackedCount_ = 0;
   bool inEpisode_ = false, disqualified_ = false, sawFour_ = false, tap1Armed_ = false;

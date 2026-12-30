@@ -12,12 +12,13 @@ bool PianoTouch::watchDisplay()
     fUuidLock = IOLockAlloc();
     fReport = IOBufferMemoryDescriptor::withCapacity(kScreenReportBytes, kIODirectionNone);
     fMtReport = IOBufferMemoryDescriptor::withCapacity(kMtMaxReport, kIODirectionNone);
-    if (!fScreenLock || !fUuidLock || !fReport || !fMtReport) return false;
+    fMtBuffers = static_cast<TrackpadBuffers *>(IOMallocZeroData(sizeof(TrackpadBuffers)));
+    if (!fScreenLock || !fUuidLock || !fReport || !fMtReport || !fMtBuffers) return false;
     fReport->setLength(kScreenReportBytes);
     fMtReport->setLength(kMtMaxReport);
     watchEventServices();
     if (!fPublished) return false;
-    if (!publishTrackpad()) return false;
+    if (!publishTrackpad()) note("trackpad: not there: the touch screen alone, machdep.piano_touch_mode stays 0");
     if (gArgs.nativeUuid[0]) {
       strlcpy(fNativeUuid, gArgs.nativeUuid, sizeof fNativeUuid);
       fNativeUuidSource = "piano-touch-native-uuid";

@@ -573,7 +573,7 @@ extern "C" IOReturn native_adreno_surface_fences(uint64_t firstPa,NativeAdrenoSu
 #define NativeAdrenoImportCleanKey "NativeAdrenoImportClean"
 /* The accelerator's "gpu-core-count", the number Apple's AGXAccelerator entry carries (IORegistryEntrySearchCFProperty of the
  * AGXAccelerator service: PyTorch's MPS device, system_profiler). The Adreno 830's shader processors: Mesa's freedreno_devices.py
- * gives it six CCUs and one SP per CCU, in three slices. The Metal device's gpuCoreCount answers the same number. */
+ * gives it six CCUs and one SP per CCU, in three slices. */
 #define NativeAdrenoGpuCoreCountKey "gpu-core-count"
 #define NativeAdrenoGpuCoreCount 6ULL
 /* Immutable first capacity refusal of each place and method (BoAlloc/BoImport/BoMap), independent of unified-log decoding.

@@ -31,6 +31,7 @@ void PianoTouch::releaseTouch()
   if (fScreenLock) IOLockFree(fScreenLock);
   if (fUuidLock) IOLockFree(fUuidLock);
   if (fInjectLock) IOLockFree(fInjectLock);
+  if (fMtBuffers) IOFreeData(fMtBuffers, sizeof(TrackpadBuffers));
   if (fInjectNext) IOFreeData(fInjectNext, sizeof(InjectScript));
   if (fInjectPlay) IOFreeData(fInjectPlay, sizeof(InjectScript));
   if (fPin.page) {

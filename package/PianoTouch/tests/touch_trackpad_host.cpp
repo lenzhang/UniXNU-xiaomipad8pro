@@ -5,9 +5,11 @@
 //   - Rotation-aware coordinate mapping across all 4 orientations (0, 90, 180, 270 CW: screen-right -> +mtX, screen-up -> +mtY)
 //   - VirtualTrackpad 1..10 finger lifecycle (Start -> Touching -> 3-frame Lift/Gone/Empty, partial lifts, palm cancellation, retry delivery)
 //   - FourFingerDoubleTap detector (valid 4-finger double-tap toggle, rejection of 4-finger swipe, symmetric 4-finger pinch/spread,
-//     3-finger / 5-finger taps, palm episodes, >250ms hold, >350ms gap, and intervening touches).
+//     3-finger / 5-finger taps, long holds, long gaps, and intervening touches), and a hand's double-tap: fingers landing and lifting one
+//     after another, ring and little finger rolling, against staggered swipes, pinches and rotations.
 // Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. touch_trackpad_host.cpp -o /tmp/touch_trackpad_host && /tmp/touch_trackpad_host
 #include "TouchTrackpad.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -186,6 +188,130 @@ static void testVirtualTrackpadLifecycleAndRetry()
   accept = true;
   del.flush(1020, send);
   CHECK(!del.retry && del.deliveredCount == 0 && wireLengths.size() == 4);
+
+  // A release refused after its lift was taken: the whole release goes out again, so the gone and the empty frame are never lost.
+  stepTracker(tr, {}, 1100);
+  stepTracker(tr, {pt(400, 400)}, 1200);
+  tp.frame(tr, 0, 1200, true, out);
+  del.submit(out, 1200, send);
+  CHECK(del.deliveredCount == 1 && wireLengths.size() == 5);
+  unsigned sends = 0;
+  auto refuseSecond = [&](const TrackpadFrame &fr, uint64_t now, NativeOrigin o) { return ++sends != 2 && send(fr, now, o); };
+  tp.cancel(out);
+  del.submit(out, 1210, refuseSecond);
+  CHECK(del.retry && del.deliveredCount == 1 && wireLengths.size() == 6);   // the lift only
+  del.flush(1220, send);
+  CHECK(!del.retry && del.deliveredCount == 0 && wireLengths.size() == 9 && wireLengths.back() == kMtHeaderBytes);
+}
+
+// A hand: four fingers (index to little) that land and lift each at their own time, sampled every 8 ms by the tracker as the driver
+// configures it. Each finger's displacement grows over the whole tap, so a finger that lands late or lifts early shows less of it.
+struct Hand {
+  uint64_t land[4] = {}, lift[4] = {};   // ms from the tap's start
+  int32_t dx[4] = {}, dy[4] = {};        // the finger's displacement over the whole tap
+};
+
+static Hand hand(uint64_t spread, uint64_t contact)   // landing index first, lifting little finger first, over `spread` ms each
+{
+  Hand h;
+  for (unsigned i = 0; i < 4; ++i) {
+    h.land[i] = spread * i / 3;
+    h.lift[i] = spread + contact + spread * (3 - i) / 3;
+  }
+  return h;
+}
+
+static unsigned handDoubleTap(const Hand &h, uint64_t gapMs)
+{
+  static Tracker tr;
+  trackerReset(tr, TrackConfig{});
+  FourFingerDoubleTap det;
+  unsigned toggles = 0;
+  uint64_t t = 1000;
+  const uint64_t total = *std::max_element(h.lift, h.lift + 4);
+  auto feed = [&](const std::vector<MatrixPoint> &pts) {
+    trackerUpdate(tr, pts.empty() ? nullptr : pts.data(), unsigned(pts.size()), t);
+    toggles += det.step(tr, t);
+    t += 8;
+  };
+  for (unsigned tap = 0; tap < 2; ++tap) {
+    const uint64_t start = t;
+    while (t - start < total) {
+      const uint64_t at = t - start;
+      std::vector<MatrixPoint> pts;
+      static constexpr int32_t kX[4] = {1200, 1450, 1700, 1930}, kY[4] = {1080, 1000, 1010, 1130};
+      for (unsigned i = 0; i < 4; ++i)
+        if (at >= h.land[i] && at < h.lift[i])
+          pts.push_back(pt(kX[i] + int32_t(h.dx[i] * int64_t(at) / int64_t(total)), kY[i] + int32_t(h.dy[i] * int64_t(at) / int64_t(total))));
+      feed(pts);
+    }
+    const uint64_t next = t + (tap ? 80 : gapMs);
+    while (t < next) feed({});
+  }
+  return toggles;
+}
+
+static void testHumanDoubleTap()
+{
+  static constexpr double kPi = 3.14159265358979;
+  // Every natural double-tap toggles once: landing and lifting over 0 to 80 ms, 60 to 150 ms of contact, gaps of 80 to 450 ms, the ring and
+  // little finger rolling up to 120 px any way while the other two settle by 30 px.
+  unsigned missed = 0, taps = 0;
+  for (uint64_t spread : {0, 40, 80})
+    for (uint64_t contact : {60, 100, 150})
+      for (uint64_t gap : {80, 250, 450})
+        for (int32_t roll : {0, 100, 120})
+          for (unsigned dir = 0; dir < 8; ++dir) {
+            Hand h = hand(spread, contact);
+            const double a = dir * kPi / 4;
+            const double px[4] = {-30, 30, roll * 0.85, double(roll)};
+            for (unsigned i = 0; i < 4; ++i) {
+              h.dx[i] = int32_t(px[i] * std::cos(a));
+              h.dy[i] = int32_t(px[i] * std::sin(a));
+            }
+            ++taps;
+            missed += handDoubleTap(h, gap) != 1;
+          }
+  CHECK(taps == 648 && missed == 0);
+
+  // No gesture made twice toggles: swipes of 220 px and more in eight directions, pinches and spreads, rotations, at once and staggered.
+  unsigned wrong = 0, gestures = 0;
+  static constexpr int32_t kFromCentre[4][2] = {{-370, 25}, {-120, -55}, {130, -45}, {360, 75}};
+  for (uint64_t spread : {0, 30, 60})
+    for (uint64_t contact : {60, 120, 200})
+      for (uint64_t gap : {80, 250, 450}) {
+        for (int32_t travel : {220, 300, 600})
+          for (unsigned dir = 0; dir < 8; ++dir) {
+            Hand h = hand(spread, contact);
+            for (unsigned i = 0; i < 4; ++i) {
+              h.dx[i] = int32_t(travel * std::cos(dir * kPi / 4));
+              h.dy[i] = int32_t(travel * std::sin(dir * kPi / 4));
+            }
+            ++gestures;
+            wrong += handDoubleTap(h, gap) != 0;
+          }
+        for (double scale : {-0.7, -0.5, 0.5, 0.8}) {   // of the hand's width: 185 px and more at its outer fingers
+          Hand pinch = hand(spread, contact), turn = pinch;
+          for (unsigned i = 0; i < 4; ++i) {
+            pinch.dx[i] = int32_t(kFromCentre[i][0] * scale);
+            pinch.dy[i] = int32_t(kFromCentre[i][1] * scale);
+            turn.dx[i] = int32_t(-kFromCentre[i][1] * scale);
+            turn.dy[i] = int32_t(kFromCentre[i][0] * scale);
+          }
+          gestures += 2;
+          wrong += handDoubleTap(pinch, gap) != 0;
+          wrong += handDoubleTap(turn, gap) != 0;
+        }
+      }
+  CHECK(gestures == 864 && wrong == 0);
+
+  // One finger alone slides 11.9 mm while the others stay: neither a swipe nor a pinch by the four, and no tap either.
+  Hand slide = hand(0, 100);
+  slide.dx[3] = 175;
+  CHECK(handDoubleTap(slide, 200) == 0);
+  // A hold is no tap, and two taps too far apart are two single ones, with the same fingers.
+  CHECK(handDoubleTap(hand(80, 300), 200) == 0);
+  CHECK(handDoubleTap(hand(80, 100), 560) == 0);
 }
 
 static void testFourFingerDoubleTap()
@@ -224,20 +350,20 @@ static void testFourFingerDoubleTap()
     return toggles;
   };
 
-  // 1. Clean 4-finger double-tap (80 ms hold + 30 ms release = 110 ms <= 250 ms, 120 ms gap <= 350 ms, 15 px pad roll) -> TOGGLES ONCE!
+  // 1. Clean 4-finger double-tap (80 ms hold, 120 ms gap, 15 px pad roll) -> TOGGLES ONCE!
   CHECK(runDoubleTap(15, 0, 80, 120, 4) == 1);
 
-  // 2. 4-finger swipe (120 px travel > 64 px) -> MUST NOT TOGGLE!
+  // 2. 4-finger swipe (120 px, all four the same way: > 90 px common) -> MUST NOT TOGGLE!
   CHECK(runDoubleTap(120, 0, 80, 120, 4) == 0);
 
-  // 3. Symmetric 4-finger pinch/spread (centroid stays still, outer fingers move 90 px > 64 px) -> MUST NOT TOGGLE!
+  // 3. Symmetric 4-finger pinch/spread (centroid stays still, outer fingers 254 px against each other > 170 px) -> MUST NOT TOGGLE!
   CHECK(runDoubleTap(0, 90, 80, 120, 4) == 0);
 
-  // 4. Too slow inter-tap gap (420 ms > 350 ms) -> MUST NOT TOGGLE!
-  CHECK(runDoubleTap(10, 0, 80, 420, 4) == 0);
+  // 4. Too slow inter-tap gap (540 ms > 500 ms) -> MUST NOT TOGGLE!
+  CHECK(runDoubleTap(10, 0, 80, 540, 4) == 0);
 
-  // 5. Long 4-finger hold (300 ms > 250 ms) -> MUST NOT TOGGLE!
-  CHECK(runDoubleTap(10, 0, 300, 120, 4) == 0);
+  // 5. Long 4-finger hold (420 ms > 400 ms) -> MUST NOT TOGGLE!
+  CHECK(runDoubleTap(10, 0, 420, 120, 4) == 0);
 
   // 6. 3-finger double-tap and 5-finger double-tap -> MUST NOT TOGGLE!
   CHECK(runDoubleTap(5, 0, 80, 120, 3) == 0);
@@ -274,6 +400,7 @@ int main()
   testRotationsAndIsotropy();
   testVirtualTrackpadLifecycleAndRetry();
   testFourFingerDoubleTap();
+  testHumanDoubleTap();
   if (failures) {
     std::printf("touch_trackpad_host: %d checks, %d failure(s)\n", checks, failures);
     return 1;

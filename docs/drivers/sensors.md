@@ -288,7 +288,7 @@ rotation 0 (machdep.piano_audio_miplay_rot = 0 ...)`; failures: `MonitorPanel ha
 
 #### 5a.3 PianoTouch: the rotation input (built: `piano-touch-rotate=1`, touch.md §5)
 
-- Off by default: without `piano-touch-rotate=1` both inputs are refused as before and every report is unchanged.
+- On by default since 2026-12-30: with `piano-touch-rotate=0` both inputs are refused and every report is unchanged.
 - State `PatRotation fRotation`. Inputs, both only recording (`pat_request`), never waiting:
   `callPlatformFunction("PianoTouchRotation", false, (void *)(uintptr_t)degrees, (void *)source, 0, 0)` for kernel callers, and
   `setProperties({"piano-touch-rotation": 0|90|180|270})` for the agent, allowed for root (`kIOClientPrivilegeAdministrator`) or the

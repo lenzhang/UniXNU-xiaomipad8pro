@@ -84,7 +84,7 @@ interrupt thread; the reference of a quiet controller from its few frames; the s
 baseline updated with 1, op mode 2). The 20-minute unattended proof image is §15.2. The attended list for the next session is §15.
 Battery: at rest an idling controller is read ~0.7 times a second (one look at the latch per 50 ms; §13,
 [`../power-irq.md`](../power-irq.md)); `piano-touch-irq=1` takes the edge from the TLMM interrupt.
-Display rotation (2026-11-11, host-tested, default off): `piano-touch-rotate=1` maps each contact into the rotated desktop before
+Display rotation (2026-11-11, host-tested; on by default since 2026-12-30): `piano-touch-rotate=1` maps each contact into the rotated desktop before
 the gestures (§5, [sensors.md](sensors.md) §5a.3).
 Taps (2026-11-12, host-tested, not run): attend1's short taps became drags (11 of its 16 drags under 310 ms, most pressed 25-100 ms
 before the lift and ending 6-70 px from their start: a lifting finger's centre moves on this sensor, whose nodes are 53 px apart).
@@ -155,7 +155,7 @@ level 2 a `PianoTouchScreen : IOHIDDevice` (vendor 0x1af4, product 0x5453; `Touc
 `IOHIDEventDriver` personality (`PianoTouchScreenEventDriver`); the 334-slot vtable is checked at the KC link. It is the panel's
 only HID device since 2026-12-24 (§17).
 
-**Display rotation** (`piano-touch-rotate=1`; without it both inputs are refused as before and the reports are unchanged). The
+**Display rotation** (`piano-touch-rotate=1`, the default since 2026-12-30; with 0 both inputs are refused as before and the reports are unchanged). The
 rotation is CGDisplayRotation's (degrees clockwise, 90 = the panel's left edge up), told by the rotation agent `piano-rotated`
 ([sensors.md](sensors.md) §5a.2) after it read it back:
 - `callPlatformFunction("PianoTouchRotation", false, (void *)(uintptr_t)degrees, (void *)source, 0, 0)` for a kernel caller, and
@@ -168,6 +168,22 @@ rotation is CGDisplayRotation's (degrees clockwise, 90 = the panel's left edge u
   `piano-touch-native-axes=0` every contact is mapped into the rotated desktop (`package/PianoAuto/TouchRotation.h`,
   `pat_rotate`) and scaled over its size. One line per change:
   `rotation: 90 degrees from this touch on (was 0; from setProperties, change 1)`.
+
+**Virtual trackpad** (2026-12-30, host-tested, not run on a tablet; `package/PianoTouch/TouchTrackpad.h`). `machdep.piano_touch_mode`
+(any user may write it): 0 direct touch, the state at every boot; 1 the whole glass is a multitouch trackpad, a second HID device beside
+the cover's (location `PTM`, the cover's is `PKM`). A 4-finger double-tap on the glass switches too. A switch ends every touch, and
+fingers already down count for nothing until the glass is clear. Without the device (`trackpad: not there` in the log) a write of 1 is
+refused with `ENODEV`. The tap's limits are for a hand, not for four fingers in one frame:
+
+| Limit | Value | Why |
+|---|---|---|
+| first landing to last lift | 400 ms | fingers land over 40-80 ms and lift the same way; the tracker lets go up to 40 ms late |
+| last lift to the next landing | 500 ms | relaxed double-taps have gaps up to about 450 ms |
+| one finger's travel | 140 px (10.4 mm) | ring and little finger roll 100-120 px |
+| the four fingers' mean displacement | 90 px (6.7 mm) | a swipe moves all four one way |
+| two fingers against each other | 170 px (12.6 mm) | a pinch, spread or rotation, whose mean is zero |
+
+Repeated 4-finger chords played that fast in a music app look the same and switch too.
 
 ### 6. Boot args
 
@@ -189,7 +205,7 @@ rotation is CGDisplayRotation's (degrees clockwise, 90 = the panel's left edge u
 | `piano-touch-irq=0` | 1 | at rest the edge polled (a look per idle period) instead of by the TLMM summary interrupt, waited for one idle period at a time (§13); the default flipped to the interrupt 2026-12-01 (the private evidence notes), `=1` remains the explicit opt-in spelling |
 | `piano-wake-log=S` | 60 | the `idle: N wakeups in S s` line every S seconds (0 none; shared) |
 | `piano-touch-trace=1` | 0 | more frame headers; contact positions also at level 2 |
-| `piano-touch-rotate=1` | 0 | follow the display's rotation (§5): `PianoTouchRotation` and `piano-touch-rotation` taken, contacts mapped from their touch-down |
+| `piano-touch-rotate=0` | 1 | do not follow the display's rotation (§5). By default `PianoTouchRotation` and `piano-touch-rotation` are taken and contacts mapped from their touch-down; the virtual trackpad (§5) needs it |
 | `piano-touch-inject=1` | 0 | TEST ONLY: `machdep.piano_touch_inject` (root writes a keyframe script, §17.4); never in a daily profile |
 | `piano-touch-inject-ms=MS` | 8 | the injected frames' period (4..50) |
 | `piano-touch-noedge=MS` | 0 | A/B only: also read without an announced frame, as before 2026-11-12 (busy MS after the last read, 25..200; at rest the idle period + 50 ms; the display off every 200 ms; never in the 2 s after a start until its first edge). 0: never (§13) |

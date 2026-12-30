@@ -256,6 +256,7 @@ struct PianoTouch : Parent {
     void stop(IOService *);
 #endif
 };
+static void *IOMallocZeroData(size_t n) { return calloc(1, n); }
 static void IOFreeData(void *p, size_t) { free(p); }
 #define PIANO_TOUCH_LATENCY_HOLD 1
 static int piano_cpuidle_latency_hold(unsigned) { return 0; }

@@ -219,7 +219,8 @@ struct PianoTouch : IOService {
   FourFingerDoubleTap fFourTap;
   volatile uint8_t fTouchMode = kTouchModeDirect;
   volatile uint32_t fTouchModeSwitches = 0, fMtSent = 0;
-  bool fSwitchWaitClear = false;
+  bool fSwitchWaitClear = false, fGlassTouched = false;
+  TrackpadBuffers mtBuffers, *fMtBuffers = &mtBuffers;
   uint32_t fNativeSent = 0;
   bool fScreenInputBusy = false, fScreenReplacing = false, fFramesStopped = false;
   uint64_t fLastInteraction = 0;
@@ -286,7 +287,7 @@ struct PianoTouch : IOService {
   }
   uint32_t touchMode() const { return __atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE); }
   bool switchTouchModeLocked(uint32_t nextMode, const char *why);
-  void publishTouchMode(uint32_t mode);
+  void publishTouchMode();
   int setTouchMode(uint32_t mode, const char *why);
 
   bool startScanning();
@@ -826,6 +827,10 @@ static void testVirtualTrackpadSwitch()
   Rig r;
   CHECK(r.t.touchMode() == kTouchModeDirect);
   CHECK(r.t.setTouchMode(2, "bad") == EINVAL);
+  // No trackpad device: direct touch stays, and works.
+  r.t.fMt = nullptr;
+  CHECK(r.t.setTouchMode(kTouchModeTrackpad, "sysctl") == ENODEV && r.t.touchMode() == kTouchModeDirect && !r.t.fTouchModeSwitches);
+  r.t.fMt = &r.t.mt;
 
   // 4-finger double-tap on bare glass switches Direct Touch (0) -> Virtual Trackpad (1).
   const std::vector<Peak> four = {{18, 12}, {18, 22}, {18, 34}, {18, 46}};
