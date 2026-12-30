@@ -2404,6 +2404,11 @@ if awk -F '\t' '!/^#/ && $1 == "piano-fastrpc-tools" && $3 == "1" {{found=1}} EN
         fi
     fi
 fi
+# piano-update restarts the tablet once more when this stage needs a start. The default can be HyperOS or Ubuntu with nothing pending
+# (firmware/selector/bootflag.h): that start would then leave macOS in the middle of its update. It is macOS's, once; the default stays.
+case $(sysctl -n machdep.piano_bootflag 2>/dev/null) in
+    164|228|232) sysctl -w machdep.piano_bootflag=2 >/dev/null 2>&1 || : ;;
+esac
 # The detached installer inherits the locked descriptor, including across HUP and parent exit.
 # Do not invoke /usr/bin/nohup: on macOS 27.3.1 _vprocmgr_detach_from_console fails with ESRCH inside launchd jobs.
 trap '' HUP

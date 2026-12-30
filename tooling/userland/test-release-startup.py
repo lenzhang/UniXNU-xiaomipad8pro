@@ -100,6 +100,31 @@ class ReleaseStartup(unittest.TestCase):
         self.assert_supervisor_layout(*self.invoke(rollback))
         self.assertFalse([call for call in (self.rig.tmp / 'launchd/calls').read_text().splitlines() if call.split()[0] in ('bootstrap', 'bootout', 'enable', 'disable')])
 
+    def test_the_start_after_an_update_is_macos_with_another_default(self):
+        """The updater restarts once more after the apply: a default of HyperOS or Ubuntu (docs/boot-flag.md) must not take that start."""
+        apply, _ = self.tablet('release-default')
+        flag, sysctl = self.rig.tmp / 'flag', self.rig.tmp / 'bin/sysctl'
+        fixtures.write(sysctl, sysctl.read_text().replace('#!/bin/sh\n', '#!/bin/sh\n' + f'''case "$*" in
+"-n machdep.piano_bootflag") cat {flag}; exit ;;
+"-w machdep.piano_bootflag="*) echo "${{2#*=}} over $(cat {flag})" >{flag}; exit ;;
+esac
+''', 1) if sysctl.exists() else f'''#!/bin/sh
+case "$*" in
+"-n machdep.piano_bootflag") cat {flag}; exit ;;
+"-w machdep.piano_bootflag="*) echo "${{2#*=}} over $(cat {flag})" >{flag}; exit ;;
+esac
+exit 1
+''', 0o755)
+        # default HyperOS (v2, v1) and Ubuntu; then: no default, once maintenance, once HyperOS, not ours
+        for byte, left in ((228, '2 over 228'), (164, '2 over 164'), (232, '2 over 232'), (0, '0'), (176, '176'), (180, '180'),
+                           (225, '225'), (229, '229'), (177, '177')):
+            with self.subTest(byte=byte):
+                flag.write_text(f'{byte}\n')
+                result, log = self.invoke(apply)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('--live done: ok', log)
+                self.assertEqual(flag.read_text().strip(), left)
+
     def test_a_killed_apply_is_finished_by_the_next_boot(self):
         apply, _ = self.tablet('release-cut')
         _, log = self.invoke(apply, kill_at='*/LaunchDaemons/com.unixnu.piano-system.plist')
