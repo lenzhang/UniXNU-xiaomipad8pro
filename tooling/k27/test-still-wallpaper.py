@@ -256,6 +256,8 @@ def test_sync_helper(tmp: Path, sync_bin: Path):
             (store_of(split(photos), {'d': split(photos, 'default')}), store_of(joined(photos), {'d': joined(photos)})),
             (store_of(joined(photos)), None),                       # as macOS writes it back: no "Idle" at the top, nothing missing
             (store_of(split(photos, aerials)), None),               # an Aerial screen saver over a still desktop
+            (store_of({**split(photos), 'Idle': {'Content': {'Choices': {'Provider': aerials}}}, 'Type': 'individual'}), None),   # the same as one dictionary
+            (store_of({**split(photos), 'Idle': {'Content': {'Choices': 'unknown form'}}, 'Type': 'individual'}), None),
             (store_of(split(photos), {'d': split(photos, aerials)}), None),   # the same, chosen for one display
             (store_of(split(photos), None, {'s': {'Default': joined(aerials), 'Displays': {}}}), None),
             (store_of(split(aerials)), store_of(joined(aerials))),  # an Aerial chosen for the desktop is on every screen as well

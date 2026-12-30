@@ -354,13 +354,18 @@ static BOOL isStillProvider(NSString *provider) {
       containsObject:provider.lowercaseString];
 }
 
+// The choices of a slot's content: an array, or one dictionary or a dictionary of them. nil: none, or a form not known here.
+static NSArray *contentChoices(NSDictionary *content) {
+  id choices = content[@"Choices"];
+  if ([choices isKindOfClass:[NSDictionary class]]) choices = choices[@"Provider"] ? @[choices] : [choices allValues];
+  return [choices isKindOfClass:[NSArray class]] ? choices : nil;
+}
+
 static void inspectSlot(id node, BOOL idle, NSString *stock, StoreChoice *result) {
   if (![node isKindOfClass:[NSDictionary class]]) return;
   id content = node[@"Content"] ?: node;
   if (![content isKindOfClass:[NSDictionary class]]) return;
-  id choices = content[@"Choices"];
-  if ([choices isKindOfClass:[NSDictionary class]]) choices = choices[@"Provider"] ? @[choices] : [choices allValues];
-  if (![choices isKindOfClass:[NSArray class]]) return;
+  NSArray *choices = contentChoices(content);
   for (id choice in choices) {
     if (![choice isKindOfClass:[NSDictionary class]]) continue;
     id provider = choice[@"Provider"];
@@ -477,8 +482,9 @@ static dispatch_source_t watchPath(NSString *path, dispatch_block_t changed) {
 
 static NSArray *slotProviders(id slot) {
   id content = [slot isKindOfClass:[NSDictionary class]] ? slot[@"Content"] : nil;
-  id choices = [content isKindOfClass:[NSDictionary class]] ? content[@"Choices"] : nil;
-  if (![choices isKindOfClass:[NSArray class]]) return @[];
+  if (![content isKindOfClass:[NSDictionary class]] || !content[@"Choices"]) return @[];
+  NSArray *choices = contentChoices(content);
+  if (!choices) return @[@""];   // something is there that is not understood: not an unchosen slot
   NSMutableArray *providers = [NSMutableArray array];
   for (id choice in choices) {
     id provider = [choice isKindOfClass:[NSDictionary class]] ? choice[@"Provider"] : nil;
