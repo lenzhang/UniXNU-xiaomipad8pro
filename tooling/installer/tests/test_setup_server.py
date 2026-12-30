@@ -12,6 +12,7 @@ from unittest import mock
 
 from tablet_files import Case, Fastboot, Release, Shell, tablet
 import account_recipe
+import boot_slot
 import disks
 from layout import LAYOUT_SYSTEMS, LEAST_GIB, shares
 import setup_server as setup
@@ -390,6 +391,24 @@ class Protocol(Case):
         self.assertEqual(done, dict(screen='done', mode='restore-android', reboot_in=0, reserved=[], note='slot-b'))
         self.act(server2, dict(action='reboot'))
         self.assertEqual(reboots, ['reboot-bootloader'])
+
+    def test_the_last_screen_says_when_slot_a_may_not_start_and_restarts_into_fastboot(self):
+        for report, note, reboot in ((boot_slot.NOT_ACTIVE, 'inactive', 'reboot-bootloader'), (boot_slot.WARNING, 'unmarked', 'reboot')):
+            with self.subTest(note):
+                reboots = []
+                server, sent = self.server(self.installed('android-macos'), reboot=reboots.append)
+                server.online = lambda: True
+                simple = Shell.simple
+
+                def fails(shell, words):
+                    return report.format('No space left on device') if words[0] == 'python3' else simple(shell, words)
+                with mock.patch.object(Shell, 'simple', fails):
+                    self.act(server, dict(action='mode', value='install'), dict(action='layout', id='macos', region='en_GB'),
+                             dict(action='default_account'), dict(action='confirm'))
+                done = self.check(sent[-1])
+                self.assertEqual((done['screen'], done['note'], done['reboot_in']), ('done', note, 0))
+                self.act(server, dict(action='reboot'))
+                self.assertEqual(reboots, [reboot])
 
     def test_the_network_can_be_changed_before_a_check(self):
         t = self.installed()

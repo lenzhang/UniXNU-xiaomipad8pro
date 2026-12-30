@@ -9,6 +9,7 @@ import contextlib
 import io
 from itertools import product
 from pathlib import Path
+import re
 import struct
 import sys
 import tempfile
@@ -127,12 +128,16 @@ class FakeDisk:
             yield disk
 
 
-def run(disk, saved=None):
+def run(disk, saved=None, started=''):
     saved = [] if saved is None else saved
-    return mark(disk, (BOOT_A, *extent(BOOT_A)), saved.append)
+    return mark(disk, (BOOT_A, *extent(BOOT_A)), saved.append, started)
 
 
 MARKED = image(entries(flags={BOOT_A: 0x007F << 48 | 1}))
+# No single active slot: neither boot partition has the bit, or both do.
+NEITHER = entries(flags={BOOT_A: 0x003B << 48 | 1})
+BOTH = entries(flags={BOOT_B: 0xA5BF << 48 | 4})
+BOTH_MARKED = image(entries(flags={BOOT_A: 0x007F << 48 | 1, BOOT_B: 0xA5BB << 48 | 4}))
 
 
 class Mark(unittest.TestCase):
@@ -198,6 +203,42 @@ class Mark(unittest.TestCase):
                     mark(disk, boot_a, self.fail)
                 self.assertEqual(disk.written, [])
 
+    def test_no_single_active_slot_becomes_slot_a_when_the_bootloader_started_it(self):
+        for table, marked in ((NEITHER, MARKED), (BOTH, BOTH_MARKED)):
+            with self.subTest(both=table is BOTH):
+                disk = FakeDisk(image(table))
+                self.assertIn('the one active slot', run(disk, started='_a'))
+                self.assertEqual(disk.stored, marked)
+                self.assertEqual(run(disk), '')   # from then on it is a table as any other
+                for started in ('', '_b'):
+                    disk = FakeDisk(image(table))
+                    with self.assertRaisesRegex(ValueError, 'does not say that it started slot A'):
+                        run(disk, started=started)
+                    self.assertEqual(disk.written, [])
+        only_b = FakeDisk(image(entries(flags={BOOT_A: 0x003B << 48, BOOT_B: 0x0086 << 48})))
+        with self.assertRaisesRegex(ValueError, 'slot B is the active one'):
+            run(only_b, started='_a')
+        self.assertEqual(only_b.written, [])
+
+    def test_making_slot_a_active_is_undone_or_complete_at_any_power_cut(self):
+        faults = [{}] + [{kind: {lba: times}} for kind in ('lose', 'spoil') for lba in (BACKUP_ENTRIES, BACKUP_ENTRIES + 1, LAST, ENTRIES,
+                                                                                         ENTRIES + 1, 1) for times in (1, 99)]
+        whole = {complete(image(BOTH), 1), complete(BOTH_MARKED, 1)}
+        for fault in faults:
+            uncut = FakeDisk(image(BOTH), **fault)
+            with contextlib.suppress(ValueError, Damaged):
+                run(uncut, started='_a')
+            if 1 in [n for lose in fault.values() for n in lose.values()]:
+                self.assertEqual(uncut.stored, image(BOTH))
+            for cut_at in range(uncut.operations):
+                disk = FakeDisk(image(BOTH), cut_at=cut_at, **fault)
+                with self.assertRaises(PowerCut):
+                    run(disk, started='_a')
+                for left in disk.after_cut():
+                    tables = {complete(left, lba) for lba in COPIES} - {None}
+                    self.assertTrue(tables, (fault, cut_at))
+                    self.assertLessEqual(tables, whole, (fault, cut_at))
+
     def test_nothing_is_written_unless_the_sectors_are_kept(self):
         disk = FakeDisk(image())
         with self.assertRaises(OSError):
@@ -247,6 +288,10 @@ class ScratchShell(LocalSerial):
     """The installer environment over a scratch tree, the ESP a directory."""
 
     def run(self, command, **kwargs):
+        if match := re.fullmatch(r'sgdisk -i (\d+) /dev/sde', command):   # active_slot's question: no write, no step of the marking
+            with (self.root / 'dev/sde').open('rb') as disk:
+                disk.seek(ENTRIES * SECTOR + (int(match[1]) - 1) * ENTRY_SIZE + 48)
+                return f'Attribute flags: {struct.unpack("<Q", disk.read(8))[0]:016X}'
         self.commands.append(command)
         point = self.path(boot_slot.ESP_MOUNT)
         if ' && mount ' in command:
@@ -270,6 +315,8 @@ class OnTheTablet(unittest.TestCase):
         (block / 'sde/queue/logical_block_size').write_text('4096\n')
         (block / 'sde/uevent').write_text('MAJOR=8\nMINOR=64\nDEVNAME=sde\nDEVTYPE=disk\n')
         (block / 'sde12/uevent').write_text('MAJOR=8\nMINOR=76\nDEVNAME=sde12\nDEVTYPE=partition\nPARTN=12\nPARTNAME=boot_a\n')
+        (block / 'sde48').mkdir()
+        (block / 'sde48/uevent').write_text('MAJOR=8\nMINOR=112\nDEVNAME=sde48\nDEVTYPE=partition\nPARTN=48\nPARTNAME=boot_b\n')
         first, last = extent(BOOT_A)
         (block / 'sde12/start').write_text(f'{first * 8}\n')
         (block / 'sde12/size').write_text(f'{(last - first + 1) * 8}\n')
@@ -320,6 +367,30 @@ class OnTheTablet(unittest.TestCase):
         self.assertTrue(report.startswith('WARNING'))
         self.assertIn('fastboot --set-active=a', report)
         self.assertEqual(self.stored(), broken)
+
+    def test_the_last_words_say_whether_slot_a_starts(self):
+        """What the installer shows at its end follows the table that is left."""
+        def words(table, started):
+            self.store(image(table))
+            (self.root / 'run/piano').mkdir(exist_ok=True)
+            (self.root / 'run/piano/abl-cmdline').write_text(f'rdinit=/init androidboot.slot_suffix={started}\n')
+            channel = mock.Mock(run=lambda command: self.main())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                return boot_slot.request(channel, '/dev/sda18'), out.getvalue()
+        self.assertEqual(words(NEITHER, '_a')[0], None)
+        self.assertEqual(self.stored(), MARKED)
+        self.assertEqual(words(BOTH, '_a')[0], None)
+        self.assertEqual(self.stored(), BOTH_MARKED)
+        for table in (NEITHER, BOTH):
+            note, text = words(table, '')
+            self.assertEqual((note, self.stored()), ('inactive', image(table)))
+            self.assertNotIn('starts as usual', text)
+            self.assertNotIn('照常启动', text)
+            self.assertIn('fastboot --set-active=a && fastboot reboot', text)
+        with mock.patch.object(boot_slot, 'keep_on_esp', side_effect=OSError('No space left on device')):
+            self.assertEqual(words(NEITHER, '_a')[0], 'inactive')
+            self.assertEqual(words(None, '_a')[0], 'unmarked')
 
     def test_a_damaged_table_stops_here_and_again(self):
         with mock.patch.object(boot_slot, 'mark', side_effect=Damaged('sector 1')):

@@ -514,7 +514,7 @@ class Server(tablet.Events, Network):
         if self.mode == 'restore-android' and self.installer.android == 'b':
             note = 'slot-b'
         else:
-            note = 'unmarked' if self.installer.boot_unmarked else None
+            note = self.installer.boot_note
         # The interface sends reboot when its countdown ends or the button is pressed; no countdown over a note to read.
         reboot_delay = 0 if note else (3 if self.mode == 'update-installer' else REBOOT_SECONDS)
         self.send(dict(screen='done', mode=self.mode, reboot_in=reboot_delay,
@@ -696,8 +696,8 @@ class Server(tablet.Events, Network):
         elif kind in ('reboot', 'poweroff') and not self.stopping:
             # The countdown and the button may both send it: the first one counts.
             self.stopping = True
-            in_b = kind == 'reboot' and self.current() and self.current().get('note') == 'slot-b'
-            self.reboot_command('reboot-bootloader' if in_b else kind)
+            set_active = kind == 'reboot' and self.current() and self.current().get('note') in ('slot-b', 'inactive')
+            self.reboot_command('reboot-bootloader' if set_active else kind)
 
     def back(self):
         """From an error, the screen before it; elsewhere, the screen before this one."""

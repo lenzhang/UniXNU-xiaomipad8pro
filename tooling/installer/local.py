@@ -165,9 +165,8 @@ class LocalFastboot:
                 return format(int(raw, 0), '08x')
         raise RuntimeError('Missing fastboot variable serialno')
 
-    def active_slot(self):
-        """The slot whose boot partition has the A/B active attribute (bit 50) in its GPT entry: the one ABL boots. The
-        bootloader's arguments do not say it when the boot menu started this environment."""
+    def table_slots(self):
+        """The slots whose boot partition has the A/B active attribute (bit 50) in its GPT entry."""
         active = []
         for slot in ('a', 'b'):
             uevent = self.sysfs('boot_' + slot).joinpath('uevent').read_text()
@@ -177,6 +176,12 @@ class LocalFastboot:
             flags = re.search(r'Attribute flags: ([0-9A-Fa-f]{16})', info)
             if flags and int(flags[1], 16) >> 50 & 1:
                 active.append(slot)
+        return active
+
+    def active_slot(self):
+        """The one active slot of the table: the one ABL boots. The bootloader's arguments do not say it when the boot menu started this
+        environment."""
+        active = self.table_slots()
         if len(active) == 1:
             return active[0]
         # The table does not say it, or says both: the slot the bootloader started from, where it told the kernel.

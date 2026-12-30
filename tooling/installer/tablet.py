@@ -248,7 +248,7 @@ class Events:
 
 
 class TabletInstaller(Environment):
-    boot_unmarked = False
+    boot_note = None   # boot_slot.request()'s
     replaces_backup = False   # whether backup() found an Android newer than the ESP's backup
     active_slot = 'a'
     android = 'a'
@@ -1558,7 +1558,7 @@ class TabletInstaller(Environment):
         # Before the state goes: a stop in between resumes here. Whether or not this run wrote boot_a, its starts have been counted since
         # it was first written. Delete temporary pre-staged caches on ESP and legacy Shared immediately once finished.
         self.events.status('finish')
-        self.boot_unmarked = not boot_slot.request(self.channel, self.device(ESP_NAME))
+        self.boot_note = boot_slot.request(self.channel, self.device(ESP_NAME))
         with self.esp(write=True) as root:
             shutil.rmtree(root / SAVED, ignore_errors=True)
             # uefi/<sha256> stays: the next version's recipe names nearly the same modules (stage_system.py drops the others).
