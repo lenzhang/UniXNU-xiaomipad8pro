@@ -71,7 +71,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
-#include <PianoGpuBoost.h>   // Contact onset before HID delivery, legacy hint for pen reports
+#include <PianoGpuBoost.h>   // the contacts' floor before HID delivery (TouchNative.h NativeGpuBoost), the per-report hint for the pen
 extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still picture's 30 Hz at the next frame start
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -590,6 +590,7 @@ class PianoTouch : public IOService {
   // for (machdep.piano_touch_native) is taken by the frame thread when no contact is active.
   PianoTouchScreen *fScreen = nullptr;
   NativeRouter fNative;
+  NativeGpuBoost fGpuContacts;   // touches(), under fScreenLock
   volatile int fAxesWant = -1;
   volatile uint32_t fNativeSent = 0, fNativeErrors = 0;
   uint32_t fNativeUnbalanced = 0;   // frames or cancels after which downs != ups + cancels + open (W-181; under fScreenLock)
@@ -755,7 +756,7 @@ class PianoTouch : public IOService {
   void serve();
   FrameResult frame(uint32_t readUs);
   void contacts(uint64_t now);
-  void touches(uint64_t now, bool hardware = false);
+  void touches(uint64_t now);
   void cancelTouches(uint64_t now);
   void publishPen();
   void penStep();
@@ -1601,7 +1602,7 @@ void PianoTouch::contacts(uint64_t now)
 // its lift (TouchNative.h); macOS makes the gestures (scroll, pinch, rotate, smart magnify, long-press right click). Nothing is cancelled
 // when a finger joins. The rotation is latched when the first finger lands, never in the middle of a touch. fScreenLock keeps the
 // delivery and the tracked slots on the same device (the "uuid=" republication swaps it).
-void PianoTouch::touches(uint64_t now, bool hardware)
+void PianoTouch::touches(uint64_t now)
 {
   const bool activeFingers = trackerActive(fTracker, true) != 0;
   if (activeFingers) __atomic_store_n(&fLastContactMs, now, __ATOMIC_RELEASE);
@@ -1629,10 +1630,10 @@ void PianoTouch::touches(uint64_t now, bool hardware)
     }
   } else if (fScreen) {
     NativeOut no;
-    const bool first = hardware && nativeIdle(fNative);
+    if (nativeIdle(fNative)) fGpuContacts.contacts.ended();   // also what a cancel outside this function ended
     nativeFrame(fNative, fTracker, fRotation.shown, accepting, no);   // not accepting: cancels what is live, opens nothing
-    // Only a real panel frame opening the first accepted slot. Scripts, retries and releases cannot wake GX.
-    if (first && nativeOpen(fNative)) piano_gpu_contact_begin();
+    // Before HID delivery. A script's frames (TouchInject.h) count as the glass's do: they drive the same UI on a lit panel.
+    if (fGpuContacts.frame(no, now)) piano_gpu_contact_begin();
     deliverNative(no);
     nativeCheck("frame");
   } else if (fScreenInputBusy && fScreenReplacing) {
@@ -2296,7 +2297,7 @@ FrameResult PianoTouch::frame(uint32_t readUs)
   fStall.decoded(now, fMatrix->pointCount);
   trackerUpdate(fTracker, fMatrix->points, fMatrix->pointCount, now);
   contacts(now);
-  touches(now, true);
+  touches(now);
   return FrameResult::usable;
 }
 

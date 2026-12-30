@@ -75,7 +75,6 @@ struct Pin {
 }
 }
 namespace pianoperf { enum { kKeyboard, kPointer }; }
-namespace pianohid { struct ActivityContact { uint8_t id; int x,y; bool start; }; }
 static struct { void notify(int) {} } gPerfInput;
 static struct { void note() {} } gGpuBoost;
 static unsigned contactBoosts;
@@ -345,15 +344,41 @@ int main() {
     auto &r = d.fMtHid->reports;
     return r.size()==5 && r.back().size()==30 && r.back()[15]>>5 == pianotouch::kMtStateStart;
   });
-  runCase("one GPU hint per accepted contact set before pointer or MT delivery", [&](auto &d) {
+  runCase("trackpad GPU hints: landing, movement after a rest, click; none while it rests, dark or asleep", [&](auto &d) {
     attach(d);
     contactBoosts = 0;
     const auto one = contacts(0,1,{{1,500,500}});
     input(d,{one});
     if (contactBoosts != 1) return false;
-    input(d,{two,move});
-    input(d,{kLift,two});
+    input(d,{two,move});                // inside the 64 ms after the landing
+    if (contactBoosts != 1) return false;
+    input(d,{kLift,two});               // a new touch, at once
     if (contactBoosts != 2) return false;
+    now += 150;
+    input(d,{two,two});                 // it rests
+    if (contactBoosts != 2) return false;
+    input(d,{move});                    // then scrolls: the multitouch route
+    if (contactBoosts != 3) return false;
+    for (int i = 1; i <= 100; ++i) {    // 800 ms of it, slowly
+      now += 8;
+      const uint16_t y = uint16_t(500 + 2 * i);
+      input(d,{contacts(0,2,{{1,550,y},{2,750,y}})});
+    }
+    if (contactBoosts < 3 + 10 || contactBoosts > 3 + 13) return false;
+    now += 150;
+    const unsigned scrolled = contactBoosts;
+    input(d,{kLift});
+    now += 150;
+    input(d,{one});                     // one finger: the pointer route
+    now += 150;
+    input(d,{contacts(0,1,{{1,520,500}})});
+    now += 150;
+    input(d,{contacts(1,1,{{1,520,500}})});   // a click under a finger that rests
+    if (contactBoosts != scrolled + 4) return false;
+    now += 150;
+    input(d,{kLift});
+    now += 150;
+    contactBoosts = 2;
     d.releaseAll();
     d.fCover.display(0,now);
     input(d,{two,kLift});

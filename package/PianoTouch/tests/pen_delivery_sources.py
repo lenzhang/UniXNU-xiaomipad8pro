@@ -23,7 +23,7 @@ HEADS = (
     'bool PianoTouch::startScanning()',
     'IOReturn PianoTouch::setProperties(OSObject *properties)',
     'void PianoTouch::contacts(uint64_t now)',
-    'void PianoTouch::touches(uint64_t now, bool hardware)',
+    'void PianoTouch::touches(uint64_t now)',
     'bool PianoTouch::switchTouchModeLocked(uint32_t nextMode, const char *why)',
     'void PianoTouch::publishTouchMode()',
     'int PianoTouch::setTouchMode(uint32_t mode, const char *why)',

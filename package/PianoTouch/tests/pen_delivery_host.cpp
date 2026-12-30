@@ -144,7 +144,8 @@ namespace pianoperf { enum { kTouch }; }
 static struct { void notify(int) {} } gPerfInput;
 static struct { void note() {} } gGpuBoost;
 static unsigned contactBoosts;
-extern "C" void piano_gpu_contact_begin(void) { ++contactBoosts; }
+static std::vector<uint64_t> boostMs;   // when
+extern "C" void piano_gpu_contact_begin(void) { ++contactBoosts; boostMs.push_back(gNow); }
 extern "C" void piano_dpu_display_input(void) {}
 
 // --------------------------------------------------------------------------------------------------------------- the controller
@@ -223,6 +224,7 @@ struct PianoTouch : IOService {
   volatile uint32_t fTouchModeSwitches = 0, fMtSent = 0;
   bool fSwitchWaitClear = false, fGlassTouched = false;
   TrackpadBuffers mtBuffers, *fMtBuffers = &mtBuffers;
+  NativeGpuBoost fGpuContacts;
   uint32_t fNativeSent = 0;
   bool fScreenInputBusy = false, fScreenReplacing = false, fFramesStopped = false;
   uint64_t fLastInteraction = 0;
@@ -295,7 +297,7 @@ struct PianoTouch : IOService {
   bool startScanning();
   IOReturn setProperties(OSObject *properties) override;
   void contacts(uint64_t now);
-  void touches(uint64_t now, bool hardware = false);
+  void touches(uint64_t now);
   void lost(uint64_t now);
   void cancelTouches(uint64_t now);
   void penLink(bool connected);
@@ -814,9 +816,19 @@ static void testInject()
     r.t.fInjectPending = true;
     r.t.playInject(r.t.mc);
   };
-  const unsigned before = contactBoosts;
-  play("80:800,534 40:");
-  CHECK(r.t.fNative.downs == 1 && contactBoosts == before);
+  // The scripted finger asks for the GPU's floor as a real one does: at its landing, not while it rests, again at the drag after the
+  // pause and all through it, and not once it has stopped.
+  boostMs.clear();
+  const uint64_t start = gNow;
+  play("300:800,534 800:1600,534 400:1600,534 40:");
+  CHECK(r.t.fNative.downs == 1 && boostMs.size() > 3);
+  if (boostMs.size() > 3) {
+    CHECK(boostMs[0] - start < 40 && boostMs[1] - start >= 300 && boostMs[1] - start < 340);
+    unsigned moving = 0;
+    for (size_t i = 2; i < boostMs.size() && boostMs[i] - start <= 1200; ++i, ++moving)
+      CHECK(boostMs[i] - boostMs[i - 1] >= 64 && boostMs[i] - boostMs[i - 1] < 120);
+    CHECK(moving >= 9 && boostMs.size() - 2 - moving <= 1 && boostMs[1 + moving] - start >= 1050);   // then the lift alone
+  }
   play("16:p800,534 16:p800,534,4000 16:p1600,534,4000 160:");
   std::vector<NXEventExt> e;
   const std::string k = r.kinds(&e);
@@ -827,6 +839,12 @@ static void testInject()
   const uint32_t downs = r.t.fNative.downs;
   play("80:p800,534;1500,1500 40:1500,1500");
   CHECK(r.t.fNative.downs == downs);
+  // On a mute panel nothing opens and nothing asks.
+  const unsigned before = contactBoosts;
+  r.t.display = 0;
+  r.pass(nullptr);
+  play("80:800,534 200:1600,534 40:");
+  CHECK(contactBoosts == before);
 }
 
 static void testVirtualTrackpadSwitch()

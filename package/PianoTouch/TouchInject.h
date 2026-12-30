@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoTouch's test-only frame injection (piano-touch-inject=1; never in a daily profile): a script of keyframes, written by root to
 // the sysctl machdep.piano_touch_inject, played by the frame thread as decoded panel frames, so the tracker (TouchTrack.h: the
-// confirmation, IDs, palms) and the native touch screen (TouchNative.h) run exactly as for a finger, and a tablet test needs no
-// finger.
+// confirmation, IDs, palms), the native touch screen and the GPU's touch floor (TouchNative.h) run exactly as for a finger, and a
+// tablet test needs no finger.
 // The script: segments separated by spaces, each "MS:" followed by the contacts at its end, separated by ';', each "x,y" or
 // "x,y,area" in panel pixels (TouchMatrix.h kPanelW x kPanelH; area in sensor nodes, default kFingerNodes; 48 or more is a palm
 // under the default piano-touch-palm). "px,y" or "px,y,force" is the pen (as the donor's script, onepluspad-2pro-macos 3bf6357a57):

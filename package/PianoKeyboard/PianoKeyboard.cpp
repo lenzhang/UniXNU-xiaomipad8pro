@@ -94,7 +94,7 @@
 #include <libkern/c++/OSData.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
-#include <PianoGpuBoost.h>   // Contact onset before HID delivery, legacy hint for key reports
+#include <PianoGpuBoost.h>   // the trackpad's floor before HID delivery (Pointer::gpuBoost), the per-report hint for keys and a mouse
 extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still picture's 30 Hz at the next frame start
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -1639,10 +1639,9 @@ void PianoKeyboard::dispatch(const Report &r)
       fPointer.mtRestart();
     }
     backlight(fBacklight.input(now), "backlight (a touch after idle)");
-    // Count the accepted contacts before either HID route, including the silent first pointer sample.
-    const bool wasDown = fPointer.fingerDown();
     const unsigned n = fPointer.touch(r.bytes, now, out, gArgs.mt ? &mo : nullptr);
-    if (!wasDown && fPointer.fingerDown() && fCover.display() != 0 && !__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE))
+    // Before either HID route: the first sample of a touch gives no report at all.
+    if (fPointer.gpuBoost(now) && fCover.display() != 0 && !__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE))
       piano_gpu_contact_begin();
     for (unsigned i = 0; i < n; ++i) {
       const IOReturn rc = send(Kind::touchpad, out[i], kPointerBytes);
@@ -1684,7 +1683,7 @@ void PianoKeyboard::dispatch(const Report &r)
     if (!gArgs.mouse || fTouchSeen || fSession.pad.userDisabled) return;
     uint8_t out[kPointerBytes];
     Pointer::mouse(r.bytes, out);
-    send(Kind::touchpad, out, kPointerBytes);
+    if (send(Kind::touchpad, out, kPointerBytes) == kIOReturnSuccess) gGpuBoost.note();   // relative motion: no contact to follow
     return;
   }
   default: break;

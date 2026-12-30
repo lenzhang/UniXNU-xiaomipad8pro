@@ -448,9 +448,12 @@ regulators), so the DDR ran at its top frequency and CX/MX at their top voltage 
   above the level: demand x 1.1) within a window or two. While the governor idles at the floor its window is 250 ms, not 16 ms; the
   first submission wakes the thread and the windows are 16 ms again. Mode 1 waits five seconds before full slumber by default.
   When the first accepted finger lands on the lit panel or cover trackpad, the input driver signals the DCVS thread before HID
-  delivery. The thread wakes a slumbering GPU and requests a 607 MHz floor for 120 ms under the existing ceilings. Motion and
-  additional fingers do not extend the hold. The `piano-gpu-boost` boot argument and `machdep.piano_gpu_boost` control this hint.
-  The display-off check uses the panel state even when dark idle bit 1 is clear.
+  delivery. The thread wakes a slumbering GPU and requests a 607 MHz floor for 120 ms under the existing ceilings. What the user
+  does after that renews the floor, at most once per 64 ms (`package/include/PianoContactBoost.h`): a finger that has moved 0.3 mm
+  since it last counted, a lift, another finger, a trackpad button. So a drag after a pause and a long scroll keep it, whatever
+  share of a frame the GPU works, and a finger that rests asks for nothing. Scripted touches (`machdep.piano_touch_inject`) count
+  as real ones; a cancel does not. The `piano-gpu-boost` boot argument and `machdep.piano_gpu_boost` control this hint. The
+  display-off check uses the panel state even when dark idle bit 1 is clear; a panel that has published no state counts as lit.
   The down rule (demand under 85 % of the next level down for 4 windows, 6 after a step up) was checked against a mostly idle desktop: host-tested, the login
   screen's frames (a third of a 16 ms window at 160 MHz), an isolated frame and a light 120 Hz desktop (64 % busy at 160 MHz,
   demand 137 MHz) all stay at 160 MHz; with the design's boost every frame of the login screen went above it.

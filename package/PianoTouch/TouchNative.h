@@ -24,6 +24,7 @@
 #include "TouchScreenHid.h"
 #include "TouchTrack.h"
 #include "../PianoAuto/TouchRotation.h"
+#include "../include/PianoContactBoost.h"
 
 namespace pianotouch {
 
@@ -260,6 +261,22 @@ inline void nativeTrackFrame(NativeRouter &r, const Tracker &tr, uint32_t rotati
   const PatPoint desktop = pat_rotate(rotation, 0, 0, kPanelW, kPanelH);
   nativeUpdate(r, c, n, desktop.width, desktop.height, kPanelW, kPanelH, o);
 }
+
+// Which frames ask for the GPU's touch floor (PianoContactBoost.h). 4 px is 0.3 mm: past what a resting finger does (within 3 px, above).
+constexpr int32_t kGpuMovePx = 4;
+struct NativeGpuBoost {
+  pianogpuboost::ContactBoost<kScreenSlots> contacts;
+  bool frame(const NativeOut &o, uint64_t nowMs)
+  {
+    if (o.source.origin != NativeOrigin::finger) {   // a cancel, or nothing until every contact is up
+      contacts.ended();
+      return false;
+    }
+    pianohid::ActivityContact down[kScreenSlots];
+    const unsigned n = o.count ? screenContacts(o.report[0], down) : 0;
+    return contacts.frame(down, n, o.source.moveX * kGpuMovePx / kActivityMovePx, o.source.moveY * kGpuMovePx / kActivityMovePx, nowMs);
+  }
+};
 
 // If a submission fails, the receiver may still have its previous contacts. Send an explicit lift for the union of those slots
 // and the attempted slots before submitting another frame. This also covers failure of the final lift during sleep or at idle.

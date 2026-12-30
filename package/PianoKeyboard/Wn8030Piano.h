@@ -34,6 +34,7 @@
 #include "KeyState.h"
 #include <stdint.h>
 
+#include "../include/PianoContactBoost.h"
 #include "../PianoTouch/MtHid.h"   // the multitouch frame and feature-answer model (piano-keyboard-mt=1; the same relative
                                    // cross-package include as PianoKeyboard.cpp's PianoTouchClient.h)
 
@@ -870,7 +871,17 @@ class Pointer {
   void mtRestart() { mt_ = CoverMt(); frameClaim_ = false; tapDisqualified_ = true; }
   unsigned mtFrames() const { return mt_.frames(); }
   unsigned mtGestures() const { return mt_.gestures(); }
-  bool fingerDown() const { return fingers_ != 0 && !ignored_; }
+  // After each touch(): whether the counted fingers and the buttons as they are now ask for the GPU's touch floor. 10 X counts and 15 Y
+  // counts are 0.3 mm. A touch the typing guard ignored has no fingers here; its press counts.
+  bool gpuBoost(uint64_t ms)
+  {
+    pianohid::ActivityContact down[kFingers];
+    const unsigned n = ignored_ ? 0 : fingers_;
+    for (unsigned i = 0; i < n; ++i) down[i] = {contacts_[i], contactX_[i], contactY_[i]};
+    const bool button = buttons_ != boostButtons_;
+    boostButtons_ = buttons_;
+    return boost_.frame(down, n, 10, 15, ms, button);
+  }
   bool occupied() const { return fingers_ != 0 || pressing_ || second_ || mt_.active(); }
   // A key went down (not a modifier alone): touches starting within typingMs are ignored.
   void keyTyped(uint64_t ms) { lastKeyMs_ = ms; typed_ = true; }
@@ -1042,7 +1053,11 @@ class Pointer {
       if (tapButton && claimedTouch_) claimedTap = true;   // a claimed touch's tap: the MT header pulses it
     }
     fingers_ = uint8_t(fingers);
-    for (unsigned f = 0; f < fingers; ++f) contacts_[f] = ids[f];
+    for (unsigned f = 0; f < fingers; ++f) {
+      contacts_[f] = ids[f];
+      contactX_[f] = mtx[f];
+      contactY_[f] = mty[f];
+    }
     restCount_ = uint8_t(restCount);
     for (unsigned f = 0; f < restCount; ++f) restingIds_[f] = resting[f];
     x_ = x;
@@ -1195,6 +1210,9 @@ class Pointer {
   PointerConfig cfg_;
   CoverMt mt_;
   uint8_t contacts_[kFingers] = {}, restingIds_[kFingers] = {}, restCount_ = 0;
+  int32_t contactX_[kFingers] = {}, contactY_[kFingers] = {};
+  pianogpuboost::ContactBoost<kFingers> boost_;
+  uint8_t boostButtons_ = 0;
   uint8_t fingers_ = 0, buttons_ = 0, most_ = 0, pressButton_ = 1, lock_ = 0;
   bool touching_ = false, pressed_ = false, pressing_ = false, second_ = false, continuation_ = false, countSeen_ = false;
   bool gestureDone_ = false, ignored_ = false, typed_ = false, swipeDone_ = false, tapDisqualified_ = false;

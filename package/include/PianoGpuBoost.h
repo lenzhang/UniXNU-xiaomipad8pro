@@ -12,7 +12,9 @@
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 
-// First accepted finger, before HID delivery. Uses the zero-argument input boost with its own hold.
+// The contacts of a touch surface (PianoContactBoost.h says when): the zero-argument input boost with its own hold, and a sleeping GX
+// woken on the DCVS thread. Any thread, never blocks: two atomic increments and a thread_wakeup. PianoA830 refuses it while the panel is
+// off, in system sleep and with the boost switched off.
 extern "C" void piano_gpu_contact_begin(void);
 
 namespace pianogpuboost {
@@ -38,7 +40,7 @@ struct InputBoostSender {
       match->release();
       if (!gpu) return;
     }
-    // Legacy per-report hints (keys, pen, USB) retain their floor and hold without requesting a contact wake.
+    // Per-report hints (keys, pen, mouse, USB) retain their floor and hold without requesting a contact wake.
     if (gpu->callPlatformFunction(function, false, reinterpret_cast<void *>(uintptr_t(525)),
                                   reinterpret_cast<void *>(uintptr_t(300)), nullptr, nullptr) == kIOReturnUnsupported) off = true;
   }
