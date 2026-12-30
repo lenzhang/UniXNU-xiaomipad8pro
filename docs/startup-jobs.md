@@ -120,6 +120,7 @@ with seconds between starts where fixed. Desktop one-shots run once per Aqua ses
 | passd-policy | D load | the Wallet daemon (uid 501): stock where the keystore and nfcd are there, held where one is absent; records what it reads in `passd-policy/status` |
 | pen | D failure adaptive | the Focus Pen: no pen scan while it charges, and the cursor on the panel ([README](../tooling/native/piano-pen/README.md)) |
 | rotated | D failure adaptive | rotation in the desktop |
+| wallpaper-sync | D failure adaptive | the still wallpaper in the session, and the aerial extension only while an aerial is chosen ([gpu-userspace.md](drivers/gpu-userspace.md)) |
 | slim-session | D load | posts the login event used by boot-quiet, policy-agent and the first-login queue |
 | store-apps | D load | LaunchServices records for the apps in `/Applications` that have none there, so the App Store offers Open |
 | unlock-session | D failure | with the PIN login enabled, shows it once the lock screen asks for a password |

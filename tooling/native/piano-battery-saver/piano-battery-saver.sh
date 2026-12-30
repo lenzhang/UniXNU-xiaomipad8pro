@@ -10,10 +10,9 @@
 #   defer=1      Each process named in battery-saver/defer (one name a line; the file is absent by default: macOS's own
 #                scheduler already defers its background tasks on battery, so a name goes there only with a measured saving)
 #                gets "taskpolicy -b" (darwin background: CPU and I/O throttled, clients still answered) and "taskpolicy -B" back.
-# The desktop picture is not touched any more (2026-12-27): until then battery replaced the user's Aerial by the still picture of
-# piano-still-wallpaper. The choice is the user's. What an earlier version replaced is still put back, once:
-# battery-saver/wallpaper.UID.plist holds the user's store byte for byte, and the first start, restore or change to external power
-# writes it back, unless the user chose another wallpaper meanwhile (then that stays).
+# The desktop picture is not touched, on battery or on external power. Until 2026-12-27 battery replaced the user's Aerial by the still
+# picture, and until 2026-12-30 the first start after that put the Aerial back from its receipt (battery-saver/wallpaper.UID.plist):
+# an update then replaced the still default of piano-still-wallpaper by a 4K video. The receipt is ignored now and removed.
 # Spotlight is not touched any more (2026-12-09, defaults audit row A18): until then battery ran "mdutil -i off" on
 # /System/Volumes/Data and external power "mdutil -i on" again, so an indexing flag the owner set (mdutil, or System Settings'
 # Spotlight switch) was rewritten at every change of the power source, and the saver finished piano-spotlight-index's deferred
@@ -24,8 +23,8 @@
 # The kill switch is the file battery-saver/off: everything is put back and nothing is applied while it exists. A start of this
 # agent (every boot, every launchd restart) first puts back whatever an earlier run left applied, so a reboot or a crash on
 # battery leaves nothing applied by accident.
-# State: /private/var/db/piano-userland/battery-saver/ (state, log, deferred.pids; an earlier version's wallpaper.UID.plist
-# + .home and spotlight.volumes only until they are put back).
+# State: /private/var/db/piano-userland/battery-saver/ (state, log, deferred.pids; an earlier version's spotlight.volumes only until
+# it is put back).
 # Modes (root): no argument = the agent; --status; --restore (put everything back now); --apply [defer]
 # (battery's actions now, whatever the power source and the conf: the measurement's A/B; --restore undoes it);
 # --event (one evaluation of the power source, no waiting).
@@ -35,8 +34,6 @@ set -u
 SRC=com.apple.system.powersources.source
 R=${PIANO_USERLAND_ROOT:-}
 D=$R/private/var/db/piano-userland/battery-saver
-STILL=$R/usr/local/share/piano/wallpaper/Index.plist
-WPAGENT=com.apple.wallpaper.agent
 VOLUMES='/System/Volumes/Data'
 DEBOUNCE=${PIANO_SAVER_DEBOUNCE:-30}
 MIN_UP=${PIANO_SAVER_MIN_UP:-120}
@@ -67,32 +64,11 @@ uptime_s() {   # seconds since boot; a failed read counts as long enough
 state() { cat "$D/state" 2>/dev/null || echo ac; }
 set_state() { printf '%s\n' "$1" > "$D/state.new" && mv -f "$D/state.new" "$D/state"; }
 
-# ---- wallpaper: only the put-back of what an earlier version replaced ----------------------------------------------------
-put_file() {   # source, destination, uid, gid: whole or not at all, the account's own
-  t="$2.piano-saver.$$"
-  cp "$1" "$t" 2>/dev/null && chmod 644 "$t" && { [ -n "${PIANO_SAVER_NOCHOWN:-}" ] || chown "$3:$4" "$t"; } && mv -f "$t" "$2" && return 0
-  rm -f "$t"
-  return 1
-}
-reload_wallpaper() { launchctl kickstart -k "gui/$1/$WPAGENT" > /dev/null 2>&1 || say "wallpaper: uid $1: the wallpaper agent did not restart (it reads the store at its next start)"; }
-wallpaper_back() {
-  for s in "$D"/wallpaper.*.plist; do
+# ---- wallpaper: an earlier version's receipts are dropped, never applied ----------------------------------------------------
+drop_wallpaper_receipts() {
+  for s in "$D"/wallpaper.*.plist "$D"/wallpaper.*.home; do
     [ -f "$s" ] || continue
-    uid=${s##*/wallpaper.}; uid=${uid%.plist}
-    i=$(cat "$D/wallpaper.$uid.home" 2>/dev/null)
-    if [ -n "$i" ] && [ -f "$i" ] && cmp -s "$i" "$STILL"; then
-      gid=$(id -g "$uid" 2>/dev/null) || gid=20
-      if put_file "$s" "$i" "$uid" "$gid"; then
-        reload_wallpaper "$uid"
-        say "wallpaper: uid $uid: the user's animated desktop is back"
-      else
-        say "wallpaper: uid $uid: the user's choice could not be put back; it stays in $s"
-        continue
-      fi
-    else
-      say "wallpaper: uid $uid: the wallpaper changed while on battery: the user's new choice stays"
-    fi
-    rm -f "$s" "$D/wallpaper.$uid.home"
+    rm -f "$s" && say "wallpaper: dropped an earlier version's receipt ${s##*/}; the desktop picture stays as it is"
   done
 }
 
@@ -141,8 +117,8 @@ apply_battery() {
   set_state battery
 }
 # spotlight_back only ever puts back what an earlier version of this unit paused (its receipt); nothing pauses any more.
-restore_all() { wallpaper_back; spotlight_back; defer_back; set_state ac; }
-applied() { [ -e "$D/spotlight.volumes" ] || [ -e "$D/deferred.pids" ] || ls "$D"/wallpaper.*.plist > /dev/null 2>&1; }
+restore_all() { spotlight_back; defer_back; set_state ac; }
+applied() { [ -e "$D/spotlight.volumes" ] || [ -e "$D/deferred.pids" ]; }
 
 evaluate() {   # $1 = wait: debounce and the first minutes of a boot; nowait: decide on this reading
   if [ -e "$D/off" ]; then
@@ -181,7 +157,6 @@ case "${1:-}" in
     echo "state $(state); power source $(source_now); kill switch $([ -e "$D/off" ] && echo on || echo off)"
     echo "conf: defer $(conf defer && echo 1 || echo 0)"
     for f in spotlight.volumes deferred.pids; do [ -f "$D/$f" ] && { echo "== $f"; cat "$D/$f"; }; done
-    for f in "$D"/wallpaper.*.plist; do [ ! -f "$f" ] || echo "saved wallpaper choice: $f"; done
     echo "== log"; tail -n "${2:-20}" "$D/log" 2>/dev/null; exit 0 ;;
   --restore) restore_all; say "restore by hand: everything put back"; exit 0 ;;
   --apply) [ -e "$D/off" ] && { echo "kill switch on: nothing applied" >&2; exit 1; }
@@ -197,6 +172,7 @@ esac
 
 trap cleanup EXIT
 trap 'exit 0' HUP INT TERM
+drop_wallpaper_receipts
 # A start puts back what an earlier run left applied (a reboot or a crash on battery), then decides afresh.
 if applied || [ "$(state)" != ac ]; then restore_all; say "start: an earlier run's actions put back"; fi
 say "started (pid $$): battery -> named processes deferred; external power -> back ($D/off is the kill switch)"

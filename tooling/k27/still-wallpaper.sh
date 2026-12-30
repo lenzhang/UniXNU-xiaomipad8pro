@@ -21,6 +21,9 @@
 # store or login Metadata.plist from our v1.0.0 DefaultDesktop.heic seed or naming WallpaperAerials / aerials / Provider 'default' is
 # migrated to the static stock picture and pre-cached aerials/videos/*.mov files are removed; once stamped, any later manual choice by
 # the user — including an Aerial picked in System Settings — stays byte for byte.
+#  - The system's own store, /Library/Application Support/com.apple.wallpaper/Store/Index.plist, gets the same choice when it is absent.
+#  - machdep.piano_video_aerials becomes 0 when no account's store names an aerial: WallpaperAerialsExtension then gets no decoder at
+#    the login window. In a session piano-wallpaper-sync --session decides it.
 S=
 for d in ${1:+"$1"} /private/var/piano/wallpaper /usr/local/share/piano/wallpaper; do
   [ -f "$d/still.png" ] && [ -f "$d/Metadata.plist" ] && [ -f "$d/Index.plist" ] && { S=$d; break; }
@@ -150,6 +153,7 @@ put() {
 }
 saw_store=0
 failed=0
+aerial_chosen=0
 r=$(put FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000); a=$(put FFFFEEEE-DDDD-CCCC-BBBB-AAAA0000005C)
 [ "$r" != failed ] && [ "$a" != failed ] || failed=1
 echo "still-wallpaper: root and _securityagent: login picture $r, $a"
@@ -192,9 +196,17 @@ for f in "$DSLOCAL"/*.plist; do
         store=failed; failed=1
       fi
     fi
+    [ ! -f "$i" ] || ! is_aerial_or_default "$i" || aerial_chosen=1
   fi
   echo "still-wallpaper: uid $u: login picture $login, store $store"
 done
+Y=${PIANO_WALLPAPER_SYSTEM:-}
+[ -n "$Y" ] || [ -n "${PIANO_WALLPAPER_NOCHOWN:-}" ] || Y='/Library/Application Support/com.apple.wallpaper'
+if [ -n "$Y" ] && { [ ! -e "$Y/Store/Index.plist" ] || replaces_choice "$Y/Store/Index.plist" "$S/Index.plist"; }; then
+  install -d $RO -m 755 "$Y" "$Y/Store" && install $RO -m 644 "$S/Index.plist" "$Y/Store/Index.plist" ||
+    echo "still-wallpaper: the system's wallpaper store could not be written"
+fi
+[ "$aerial_chosen" = 1 ] || sysctl machdep.piano_video_aerials=0 >/dev/null 2>&1 || true   # a kernel without it: as before
 if [ -s "$NEED_FILE" ]; then
   ensure_stock_image
   while IFS= read -r id; do

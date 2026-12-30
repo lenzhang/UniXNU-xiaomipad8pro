@@ -200,11 +200,9 @@ undone at every start of the unit, so a reboot or a crash on battery leaves noth
 - **Trigger.** `com.apple.system.powersources.source`; the source read with `pmset -g batt` ('Battery Power' / 'AC Power').
   Battery is applied after 30 s of a stable reading and never before 120 s of uptime; external power at once. A weak source the
   battery still drains under is 'AC Power' to macOS and to this unit.
-- **The desktop picture: not touched any more (2026-12-27; host-tested, not run on the tablet).** Until then battery replaced the
-  console user's Aerial choice in `~/Library/Application Support/com.apple.wallpaper/Store/Index.plist` by the still choice of unit
-  `piano-still-wallpaper` and restarted the wallpaper agent. The choice is the user's. What an earlier version replaced is still put
-  back, once: `battery-saver/wallpaper.UID.plist` (the user's file, byte for byte) goes back at the unit's first start, its restore or
-  the first change to external power, unless the user chose another wallpaper meanwhile (then the user's stays).
+- **The desktop picture: not touched (host-tested, not run on the tablet).** Until 2026-12-27 battery replaced the console user's Aerial
+  by the still choice of unit `piano-still-wallpaper`; until 2026-12-30 the next start then put the Aerial back from
+  `battery-saver/wallpaper.UID.plist`. Nothing puts an Aerial back any more: a start deletes the receipt and leaves the picture as it is.
 - **Spotlight: not touched any more (defaults audit row A18, 2026-12-09; host-tested, not run on the tablet).** Until then the saver
   ran `mdutil -i off` on `/System/Volumes/Data` when it was enabled and `mdutil -i on` again on external power, so an indexing flag
   the owner set (with `mdutil`, or with System Settings' Spotlight switch, which writes the same flag) was rewritten at every change
@@ -221,11 +219,10 @@ undone at every start of the unit, so a reboot or a crash on battery leaves noth
   switch (everything put back, nothing applied). `piano-battery-saver --status | --restore | --apply [defer] | --event`
   (`--apply` forces battery's actions on any source: the measurement's A/B).
 - **State.** `/private/var/db/piano-userland/battery-saver/`: `state`, `log`, `deferred.pids` (an earlier version's
-  `wallpaper.UID.plist` and `spotlight.volumes` only until they are put back).
-- Tests: `tooling/native/piano-battery-saver/test-piano-battery-saver.py` (the real script under sh and dash on stub tools: 20
+  `spotlight.volumes` only until it is put back).
+- Tests: `tooling/native/piano-battery-saver/test-piano-battery-saver.py` (the real script under sh and dash on stub tools: 19
   cases, among them no pmset/sysctl write, no launchd override, no `mdutil` call at all unless an earlier version's receipt names
   the volume, the owner's `mdutil -i off` standing across battery and external power, and the deferred-init marker left alone).
-- Open (tablet): whether the 27.3 wallpaper agent shows the store that is put back after the kickstart.
 
 ### 5. What the other drivers must add (their owners; nothing here changes their packages)
 

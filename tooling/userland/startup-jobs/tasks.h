@@ -193,6 +193,6 @@ static const struct Task tasks[] = {
       .argv = (const char *const[]){"/usr/local/bin/piano-unlock-ctl", "watch-session", NULL},
       .flags = AT_LOAD | ON_FAILURE },
     { .scope = AQUA, .label = "com.unixnu.piano-wallpaper-sync",
-      .argv = (const char *const[]){"/usr/local/libexec/piano-wallpaper-sync", "--apply", NULL},
-      .flags = AT_LOAD | ONLY_ONCE },
+      .argv = (const char *const[]){"/usr/local/libexec/piano-wallpaper-sync", "--session", NULL},
+      .flags = AT_LOAD | ON_FAILURE },
 };

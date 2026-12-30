@@ -1078,6 +1078,16 @@ may read it, so it cannot be staged) and for root's and _securityagent's fallbac
 `/var/db/Wallpapers/<id>/Wallpaper.png` and `Metadata.plist` (root's, 0644, as `wallpaperexportd` leaves them), and the account's
 store for the desktop after the login. The choice files name the stock picture even when the login export has to use the fallback.
 
+The store is not enough on 27.3 (pad1, 2026-12-30): after a wake `WallpaperAerialsExtension` ran beside a store whose linked choice, desktop and
+idle in one, was the still picture. The extension's binary names `/System/Library/Wallpapers/.default/Golden Gate.mov` itself. So
+`piano-wallpaper-sync --session`, which stays for the session, makes the extension follow the choice: with no aerial chosen it sets the
+user's election to ignore (`pluginkit -e ignore -i com.apple.wallpaper.extension.aerials`), ends a running extension and writes 0 to
+`machdep.piano_video_aerials`; with an aerial chosen for a desktop or the screen saver it sets the election back to macOS's default and
+writes 1. It looks again whenever the store changes. System Settings may not list aerials while the extension is ignored;
+`/usr/local/libexec/piano-wallpaper-sync --aerials on` enables it whatever the store says, `--aerials off` makes it automatic again. The
+helper also sets the screen saver's `idleTime` to 0 when the user has none. Open (tablet): that the election keeps the lock screen from
+starting the extension, and what System Settings shows.
+
 An absent choice is written. So is one that is ours: either the earlier ochre choice, recognised by `UniXNU Still` in the existing
 binary `Metadata.plist` / `Index.plist`, or the current generated choice, recognised byte for byte. Anything else is the user's choice
 and stays untouched; an existing partial export whose metadata cannot establish that it is ours is conservatively kept too. Console:

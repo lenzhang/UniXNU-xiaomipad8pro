@@ -95,8 +95,7 @@ class Saver(unittest.TestCase):
                 # the one write that is left: putting back what an earlier version paused, for a volume its receipt names
                 self.assertTrue(self.legacy_receipt, c)
                 self.assertEqual(c, 'mdutil -i on /System/Volumes/Data')
-            if c.startswith('launchctl'):
-                self.assertEqual(c, 'launchctl kickstart -k gui/501/com.apple.wallpaper.agent')
+            self.assertFalse(c.startswith('launchctl'), c)
         shutil.rmtree(self.tmp)
 
     def power(self, text):
@@ -152,17 +151,19 @@ class Saver(unittest.TestCase):
         self.assertFalse(list(self.state.glob('wallpaper.*')))
         self.assertFalse([c for c in self.calls() if c.startswith(('launchctl', 'mdutil'))], self.calls())
 
-    def test_upgrade_puts_the_aerial_back_once(self):
-        self.earlier_version()
-        (self.model / 'events').write_text('0\n')
-        self.assertEqual(self.run_agent().returncode, 0)            # the new version starts, still on battery
-        self.assertEqual(self.index.read_bytes(), AERIAL)
-        self.assertFalse(list(self.state.glob('wallpaper.*')))
-        self.assertEqual(self.calls().count('launchctl kickstart -k gui/501/com.apple.wallpaper.agent'), 1)
-        self.index.write_bytes(STILL)                               # the user picks the stock picture afterwards: it stays
-        self.power(AC)
+    def test_upgrade_never_puts_an_aerial_back(self):
+        for source in (BATTERY, AC):
+            self.earlier_version()
+            self.power(source)
+            for args in (('--event',), ('--restore',), ()):
+                self.assertEqual(self.run_agent(*args).returncode, 0)
+                self.assertEqual(self.index.read_bytes(), STILL)
+            self.assertFalse(list(self.state.glob('wallpaper.*')))
+        self.assertFalse([c for c in self.calls() if c.startswith('launchctl')], self.calls())
+        self.index.write_bytes(AERIAL)                              # an Aerial the user picks afterwards stays
+        self.power(BATTERY)
         self.run_agent('--event')
-        self.assertEqual(self.index.read_bytes(), STILL)
+        self.assertEqual(self.index.read_bytes(), AERIAL)
 
     def test_owner_mdutil_choice_stands_across_the_power_source(self):
         # A18: until 2026-12-09 battery ran `mdutil -i off` on Data and external power `mdutil -i on`, so the owner's own
@@ -181,21 +182,13 @@ class Saver(unittest.TestCase):
         self.assertEqual(self.md('/'), 'on')
         self.assertFalse([c for c in self.calls() if c.startswith('mdutil')], self.calls())
 
-    def test_upgrade_keeps_a_wallpaper_chosen_on_battery(self):
-        self.earlier_version()
-        self.index.write_bytes(USERS)
-        self.power(AC)
-        self.run_agent('--event')
-        self.assertEqual(self.index.read_bytes(), USERS)
-        self.assertFalse((self.state / 'wallpaper.501.plist').exists())
-
     def test_kill_switch(self):
         self.earlier_version()
         (self.state / 'defer').write_text('photoanalysisd\n')
         (self.model / 'pgrep/photoanalysisd').write_text('411\n')
         (self.state / 'off').write_text('')
         self.run_agent('--event')                      # on battery: the switch puts everything back and nothing is applied
-        self.assertEqual(self.index.read_bytes(), AERIAL)
+        self.assertEqual(self.index.read_bytes(), STILL)
         self.assertEqual((self.state / 'state').read_text().strip(), 'ac')
         self.assertFalse([c for c in self.calls() if c.startswith('taskpolicy')])
         self.assertNotEqual(self.run_agent('--apply').returncode, 0)
@@ -344,12 +337,12 @@ class Saver(unittest.TestCase):
         (self.model / 'events').write_text('0\n')
         r = self.run_agent()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.index.read_bytes(), AERIAL)
+        self.assertEqual(self.index.read_bytes(), STILL)
         self.assertEqual(self.md('/System/Volumes/Data'), 'on')
         # a start on battery: put back first, then (debounced) applied again; sleep is the stub
         self.power(BATTERY)
         r = self.run_agent()
-        self.assertEqual(self.index.read_bytes(), AERIAL)
+        self.assertEqual(self.index.read_bytes(), STILL)
         self.assertEqual((self.state / 'state').read_text().strip(), 'battery')
         self.assertTrue([c for c in self.calls() if c.startswith('sleep ')])
 
