@@ -58,11 +58,13 @@ sensors)
     exit "$status"
     ;;
 set-next-boot)
-    # The boot menu, maintenance Linux, or Android once (firmware/selector/bootflag.h).
+    # The boot menu, maintenance Linux, or Android once, over the default the user chose; reset: no default and nothing once, the start
+    # shows the boot menu (firmware/selector/bootflag.h).
     case "${2:-}" in
         menu) sh /opt/piano/src/tooling/switch/bootflag.sh once-macos ;;
         maintenance) sh /opt/piano/src/tooling/switch/bootflag.sh once-maintenance ;;
         android) sh /opt/piano/src/tooling/switch/bootflag.sh once-android ;;
+        reset) sh /opt/piano/src/tooling/switch/bootflag.sh reset ;;
         *) echo "Unknown next-boot target: ${2:-}" >&2; exit 1 ;;
     esac
     ;;

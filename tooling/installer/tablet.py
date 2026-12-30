@@ -1554,10 +1554,19 @@ class TabletInstaller(Environment):
              f'from boot_a ({capacity} B) (boot_a was not changed): save the log and report it', 'boot-size')
         self.fb.flash('boot_a', target)
 
-    def finish(self):
+    def next_start(self, target):
+        """What the tablet starts after this: 'menu' once, or 'reset', which also ends a default chosen in the menu bar. A default of
+        Android starts HyperOS every time, and nothing there can change it. A flag that is not written is logged, and stops nothing."""
+        try:
+            self.channel.run('installer-device set-next-boot ' + target, timeout=60)
+        except Exception as error:
+            note('boot-flag', target=target, error=str(error)[-200:])
+
+    def finish(self, start):
         # Before the state goes: a stop in between resumes here. Whether or not this run wrote boot_a, its starts have been counted since
         # it was first written. Delete temporary pre-staged caches on ESP and legacy Shared immediately once finished.
         self.events.status('finish')
+        self.next_start(start)
         self.boot_note = boot_slot.request(self.channel, self.device(ESP_NAME))
         with self.esp(write=True) as root:
             shutil.rmtree(root / SAVED, ignore_errors=True)
@@ -1692,7 +1701,7 @@ class TabletInstaller(Environment):
         )
         self.table = new
         self.run_actions(actions, handlers)
-        self.finish()
+        self.finish('reset')
         print('Installation written; boot_a written last and read back.', flush=True)
 
     def kernel_differs(self, table, rereads=0):
@@ -1964,7 +1973,7 @@ class TabletInstaller(Environment):
             self.put_files(root, {**self.device_files(), **files})
             self.drop_payloads(root)
         self.write_boot(True)
-        self.finish()
+        self.finish('menu')   # the first start is macOS, and the default the user chose stays
         shutil.rmtree(self.path(UPDATE_DOWNLOADS), ignore_errors=True)
         print(f'Updated to {self.assembled["version"]}.', flush=True)
 
@@ -1996,6 +2005,7 @@ class TabletInstaller(Environment):
         for index, name in enumerate(erase, int(bool(change))):
             self.events.status('erase', index, count, 'actions')
             self.fb.erase(name)
+        self.next_start('reset')
         if self.android == 'b':
             print('Original GPT restored. Android is in slot B: with the tablet in fastboot, run '
                   'fastboot --set-active=b && fastboot reboot', flush=True)

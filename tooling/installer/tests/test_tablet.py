@@ -630,7 +630,7 @@ class Transactions(Case):
         t.slots = tablet_files.slots_line(t.triplet['vendor_boot_a'], android='b')
         t.log.clear()
         self.app(t, 'restore-android').run()
-        self.assertEqual(t.log, [('table',), ('erase', 'userdata'), ('erase', 'metadata')])
+        self.assertEqual(t.log, [('table',), ('erase', 'userdata'), ('erase', 'metadata'), ('next-boot', 'reset')])
         self.assertEqual(t.boot('boot_a'), hooked_boot)
         self.assertEqual({n: (p['number'], p['first'], p['last'], p['kind']) for n, p in t.parts.items()}, stock_parts)
 

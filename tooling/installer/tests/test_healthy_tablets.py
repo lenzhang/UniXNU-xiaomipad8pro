@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """States a healthy tablet can be in that once stopped an installation (W-421): each goes on, or says what to do and writes nothing."""
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -102,7 +103,7 @@ class Healthy(Case):
         self.android_updated(t)
         t.log.clear()
         self.app(t, 'restore-android').run()
-        self.assertEqual(t.log, [('table',), ('erase', 'userdata'), ('erase', 'metadata')])
+        self.assertEqual(t.log, [('table',), ('erase', 'userdata'), ('erase', 'metadata'), ('next-boot', 'reset')])
         self.assertEqual({name: t.boot(name) for name in tablet.TRIPLET}, t.triplet)
 
     def test_a_rooted_init_boot_does_not_stop_another_installation(self):
@@ -312,6 +313,44 @@ class Healthy(Case):
                 with mock.patch.object(stock_firmware.time, 'sleep'):
                     left = stock_firmware.release(Reader(folder))
                 self.assertEqual((left, len(tries)), ([], 3) if ends == 3 else (['stock-odm_a'], stock_firmware.TRIES))
+
+    def test_macos_starts_after_the_installer_where_hyperos_was_made_the_default(self):
+        """The menu bar's default of Android sends every start to HyperOS, which cannot change it (W-425). The flag's byte here goes
+        through the environment's `device` and bootflag.sh."""
+        source, simple = tablet.REPO, tablet_files.Shell.simple
+        default_android, flag_at = 0xE4, 73
+        for mode, byte in (('install', 0), ('reinstall-macos', 0), ('update', 0xE4 | 2), ('restore-android', 0)):
+            for state in ('writable', 'foreign', 'missing'):
+                with self.subTest(mode, flag=state):
+                    t = self.tablet()
+                    if mode != 'install':
+                        self.app(t, 'install', 'android-macos').run()
+                    flag, board, device = (t.root / name for name in ('sdam', 'installer-board', 'device'))
+                    first = 0x33 if state == 'foreign' else default_android
+                    if state != 'missing':
+                        flag.write_bytes(bytes(flag_at) + bytes([first]) + bytes(20))
+                    board.write_text('')
+                    device.write_text((source / 'tooling/installer/device').read_text().replace('/etc/installer-board', str(board))
+                                      .replace('/opt/piano/src', str(source)))
+
+                    def shell(files, words):
+                        if words[:2] != ['installer-device', 'set-next-boot']:
+                            return simple(files, words)
+                        done = subprocess.run(['sh', device, *words[1:]], env={**os.environ, 'PIANO_BOOTFLAG_NVMEM': str(flag)},
+                                              capture_output=True, text=True)
+                        if done.returncode:
+                            raise RuntimeError(done.stderr)
+                        return done.stdout
+                    release = {'release': Release(t, version='0.3.0')} if mode == 'update' else {}
+                    app = self.app(t, mode, 'android-macos' if mode == 'install' else None, **release)
+                    with mock.patch.object(tablet_files.Shell, 'simple', shell), mock.patch('builtins.print') as said:
+                        app.run()
+                    if state == 'missing':
+                        self.assertFalse(flag.exists())
+                    else:
+                        self.assertEqual(flag.read_bytes()[flag_at], byte if state == 'writable' else first)
+                    self.assertEqual('CHECK note boot-flag' in str(said.mock_calls), state != 'writable')
+                    self.assertEqual(t.boot().startswith(b'hook'), mode != 'restore-android')
 
     def test_a_refusal_for_the_slot_names_its_check_and_what_it_saw(self):
         for line, layout, check in (
