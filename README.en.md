@@ -3,9 +3,9 @@
 # UniXNU-piano
 
 **Native macOS 27.3.1 on Xiaomi Pad 8 Pro · Snapdragon 8 Elite (SM8750)**<br>
-[Project repository](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [Latest release](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.0) · [Quark Netdisk mirror](https://pan.quark.cn/s/2acede0d7e0e) · [UniXNU](https://github.com/UniXNU/UniXNU) · [简体中文](README.md) · English
+[Project repository](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [Latest release](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.1) · [Quark Netdisk mirror](https://pan.quark.cn/s/2acede0d7e0e) · [UniXNU](https://github.com/UniXNU/UniXNU) · [简体中文](README.md) · English
 
-[![v1.2.0](https://img.shields.io/badge/UniXNU--piano-v1.2.0-0071e3)](docs/release-notes/v1.2.0.en.md)
+[![v1.2.1](https://img.shields.io/badge/UniXNU--piano-v1.2.1-0071e3)](docs/release-notes/v1.2.1.en.md)
 ![macOS 27.3.1](https://img.shields.io/badge/macOS-27.3.1%20(26C91)-24292f)
 ![SM8750](https://img.shields.io/badge/Snapdragon-SM8750-b91c1c)
 [![GPL-2.0-or-later / BSD-2-Clause-Patent](https://img.shields.io/badge/license-GPL--2.0--or--later%20%2F%20BSD--2--Clause--Patent-16734c)](NOTICE.md)
@@ -23,10 +23,10 @@ XNU runs natively at EL1 on the Xiaomi Pad 8 Pro (`piano`, Snapdragon 8 Elite / 
 <p align="center"><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></p>
 
 > [!IMPORTANT]
-> **v1.2.0 Official Release (2026-12-30 · macOS 27.3.1 / 26C91) Highlights:**
-> - **Per-OS All-in-One `.zip` Bundles**: Pre-packages the host launcher, `installer.img`, all 4 prebuilt `.tar.zst` archives and `DirectMetal v1.2.0`, importing them into tablet RAM over USB in seconds so the tablet never needs a proxy for GitHub.
-> - **1-Click Hidden-`ESP` Wireless OTA (`v1.2.0+`) & Smart `Shared` Reclamation**: Pre-downloads verified updates into the hidden `ESP` partition inside running macOS, updates the resident installer in place, upgrades offline in a single reboot, and deletes temporary archives automatically; fresh installs no longer create an unwanted `Shared` partition, while upgrades merge empty `<= 8 GB` `Shared` volumes non-destructively and preserve custom `> 8 GB` or user-populated `Shared` volumes.
-> - **`DirectMetal v1.2.0` + `40 GiB` GPU Window + Built-In FastRPC**: Full Metal 3/4 core coverage, 40 GiB per-connection GPU VA window and GPU compute hold leases, verified on 24 GB hardware with full `-ngl 99` GPU offload of 14.5 GiB `Qwen4-35B-A3B`. See the [v1.2.0 release notes](docs/release-notes/v1.2.0.en.md).
+> **v1.2.1 Official Release (2026-12-30 · macOS 27.3.1 / 26C91) Highlights:**
+> - **Minor-OTA HyperOS Compatibility & Interrupted-Install Recovery**: Accepts stock firmware across minor HyperOS OTA updates (`OS3.0.303` / `OS4.0.5+`), automatically recovers stale `misc` Virtual-A/B records after an interrupted install, and ships sticky Mainland China GitHub mirror reuse alongside per-OS all-in-one `.zip` USB bundles.
+> - **1-Click Hidden-`ESP` Wireless OTA (`v1.2.0+`) & Smart `Shared` Reclamation**: `v1.2.0` users upgrade straight inside **`Piano Monitor → 安装与更新`** in one reboot (with pre-mount `fsck_msdos -y` self-healing on hidden `ESP`); `v1.0.0` users upgrade once over Fastboot via `./install.sh` / `install.cmd`, merging empty `<= 8 GB` `Shared` volumes non-destructively while keeping custom `> 8 GB` or user-populated `Shared` volumes.
+> - **`DirectMetal v1.2.0` + `40 GiB` GPU Window + DRAM/LLCC Peak Hold Lease**: Full Metal 3/4 core coverage, 40 GiB GPU VA window, GPU compute hold leases, unprivileged `machdep.piano_dram_hold_ms` DRAM/LLCC peak hold leases and CDSP FastRPC `SH0` LLCC peak votes, verified on 24 GB hardware running 14.5 GiB `Qwen4-35B-A3B` (`-ngl 99`). See the [v1.2.1 release notes](docs/release-notes/v1.2.1.en.md).
 
 ## Install and upgrade
 
@@ -35,13 +35,13 @@ XNU runs natively at EL1 on the Xiaomi Pad 8 Pro (`piano`, Snapdragon 8 Elite / 
 
 ### 1. Download the all-in-one bundle for your computer
 
-Use an unlocked Xiaomi Pad 8 Pro (`piano`, SM8750) with a working stock HyperOS slot A. Download the `v1.2.0` bundle for your host OS (mainland China users can also use the **[Quark Netdisk mirror](https://pan.quark.cn/s/2acede0d7e0e)**):
+Use an unlocked Xiaomi Pad 8 Pro (`piano`, SM8750) with a working stock HyperOS slot A. Download the `v1.2.1` bundle for your host OS (mainland China users can also use the **[Quark Netdisk mirror](https://pan.quark.cn/s/2acede0d7e0e)**):
 
 | Host OS | Direct Download (includes pre-packaged `cache/`) | Size |
 | --- | --- | --- |
-| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.2.0-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.0/UniXNU-piano-1.2.0-windows.zip) | 153.4 MB |
-| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.2.0-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.0/UniXNU-piano-1.2.0-macos.zip) | 153.4 MB |
-| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.2.0-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.0/UniXNU-piano-1.2.0-linux.zip) | 153.4 MB |
+| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.2.1-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.1/UniXNU-piano-1.2.1-windows.zip) | 153.4 MB |
+| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.2.1-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.1/UniXNU-piano-1.2.1-macos.zip) | 153.4 MB |
+| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.2.1-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.1/UniXNU-piano-1.2.1-linux.zip) | 153.4 MB |
 
 Release bundles contain zero Apple payloads, vendor firmware blobs or unit-specific calibration data (small UEFI boot modules are fetched automatically via built-in mirrors and macOS is pulled directly from Apple's official CDN; you can also run `./install.sh --prefetch-apple` beforehand to cache Apple's OS payload onto a USB drive for a 100% offline install).
 
@@ -64,8 +64,8 @@ All **Update** flows preserve your macOS user accounts, apps and device identity
 
 | Scenario | How to run | Flow & effect on data |
 | --- | --- | --- |
-| **Daily 1-click wireless OTA (`v1.2.0+`, recommended)** | Click **`Piano Monitor → 安装与更新`** in the menu bar (or `sudo piano-update stage-system --restart`) | **Single-flow offline continuation**: running macOS pre-downloads and SHA-256-verifies packages into the hidden `ESP` partition and updates ESP's installer in place, reboots once to upgrade offline without asking for Wi-Fi, and deletes temporary packages automatically. 100% of user data is preserved. |
-| **Lossless upgrade `v1.0.0` → `v1.2.0`** | Boot tablet to **Fastboot (Power + Volume Down)**, run the `v1.2.0` `.zip` launcher on your PC, and tap **Update to 1.2.0** on the tablet | Bypasses the initial `1.0.0` resident UEFI installer `'androidboot.serialno'` defect; your PC imports all dependencies over USB so the upgrade finishes in **1 single pass** and permanently fixes resident OTA. Empty `<= 8 GB` `v1.0.0` `Shared` partitions merge back into OS storage by default; custom `> 8 GB` or user-populated `Shared` volumes stay untouched (toggleable on Confirm). |
+| **Daily 1-click wireless OTA (`v1.2.0+`, e.g. `v1.2.0 → v1.2.1`, recommended)** | Click **`Piano Monitor → 安装与更新`** in the menu bar (or `sudo piano-update stage-system --restart`) | **Single-flow offline continuation**: no Fastboot or PC needed—running macOS self-checks the hidden `ESP` partition, pre-downloads and SHA-256-verifies packages, updates ESP's installer in place, reboots once to upgrade offline without asking for Wi-Fi, and deletes temporary packages automatically. 100% of user data is preserved. |
+| **Lossless upgrade `v1.0.0` → `v1.2.1`** | Boot tablet to **Fastboot (Power + Volume Down)**, run the `v1.2.1` `.zip` launcher on your PC, and tap **Update to 1.2.1** on the tablet | Bypasses the initial `1.0.0` resident UEFI installer `'androidboot.serialno'` defect; your PC imports all dependencies over USB so the upgrade finishes in **1 single pass** and permanently fixes resident wireless OTA. Empty `<= 8 GB` `v1.0.0` `Shared` partitions merge back into OS storage by default; custom `> 8 GB` or user-populated `Shared` volumes stay untouched (toggleable on Confirm). |
 | **Reinstall macOS** | Boot the [maintenance installer](docs/maintenance-release.md) and choose **Reinstall macOS** | Erases macOS accounts and files for a fresh macOS volume while leaving Android, Ubuntu and existing partitions intact. |
 | **Boot or restore stock Android** | Pick **HyperOS** in the 3-second boot menu, or choose **Restore Android** in the maintenance installer | Booting HyperOS from the menu touches no data; **Restore Android** removes macOS, restores the stock single-OS partition table and **erases all user data**. |
 
@@ -83,7 +83,7 @@ After checking the running driver ABI and file hashes, `piano-update` swaps only
 
 ✅ Verified on hardware · 🟡 Partial or optimization in progress · ❌ Unsupported
 
-See the [v1.2.0 release notes](docs/release-notes/v1.2.0.en.md), [changelog](CHANGELOG.en.md) and [test history](docs/STATUS.md) for per-build scope and measurements.
+See the [v1.2.1 release notes](docs/release-notes/v1.2.1.en.md), [changelog](CHANGELOG.en.md) and [test history](docs/STATUS.md) for per-build scope and measurements.
 
 ### System and storage
 
@@ -126,8 +126,8 @@ See the [v1.2.0 release notes](docs/release-notes/v1.2.0.en.md), [changelog](CHA
 
 | State | Feature | Evidence and notes |
 | :---: | --- | --- |
-| ✅ | [Hexagon V79 NPU · FastRPC](docs/drivers/ane.md#8-tests) | Built-in Core ML / NPU bridge and `libcdsprpc` runtime; `PianoFastrpc` mounts on-device `ext4`/`EROFS` DSP partitions read-only out of the box, powering Apple Live Text, Subject Lift and saliency detection on the DSP (4/4 self-tests in 0.12 s), with 41 GB/s zero-copy HVX read bandwidth measured in unsigned PD. |
-| ✅ | On-device LLMs · Adreno 830 GPU | **`40 GiB` per-connection GPU VA window** (19,456 MiB default shared memory budget on 24 GB units, adjustable via `machdep.piano_gpu_memory_limit_mib`), per-connection **GPU compute hold leases** (`NativeAdrenoMethodComputeHold`, lifting burst compute throughput after idle from `2.8–9.5` to **`33.7–34.6 GB/s`**) and `simdgroup_matrix` 8×8 lowering; verified on 24 GB hardware running 14.5 GiB `Qwen4-35B-A3B` (`-ngl 99` full GPU offload) with zero refusals, alongside CPU + GPU + NPU hybrid inference in [DirectInfer](https://github.com/lenzhang/DirectInfer). |
+| ✅ | [Hexagon V79 NPU · FastRPC](docs/drivers/ane.md#8-tests) | Built-in Core ML / NPU bridge and `libcdsprpc` runtime; `PianoFastrpc` mounts on-device `ext4`/`EROFS` DSP partitions read-only out of the box with `{SH0, MC0, ACV}` RPMh peak bandwidth voting during active sessions, powering Apple Live Text, Subject Lift and saliency detection on the DSP (4/4 self-tests in 0.12 s), with 41 GB/s zero-copy HVX read bandwidth measured in unsigned PD. |
+| ✅ | On-device LLMs · Adreno 830 GPU | **`40 GiB` per-connection GPU VA window** (19,456 MiB default shared memory budget on 24 GB units, adjustable via `machdep.piano_gpu_memory_limit_mib`), per-connection **GPU compute hold leases** (`NativeAdrenoMethodComputeHold`, lifting burst compute throughput after idle from `2.8–9.5` to **`33.7–34.6 GB/s`**), unprivileged **DRAM/LLCC peak hold leases** (`machdep.piano_dram_hold_ms`) and `simdgroup_matrix` 8×8 lowering; verified on 24 GB hardware running 14.5 GiB `Qwen4-35B-A3B` (`-ngl 99` full GPU offload) with zero refusals, alongside CPU + GPU + NPU hybrid inference in [DirectInfer](https://github.com/lenzhang/DirectInfer). |
 
 **Graphics and thermal notes:** Explicit `imageblock` / general tile shaders and render-stage raytracing remain disabled to avoid unsupported hardware paths (compute raytracing is active). Sustained heavy 3D or LLM workloads warm the tablet chassis noticeably. [Earlier issues](docs/known-issues.md)
 

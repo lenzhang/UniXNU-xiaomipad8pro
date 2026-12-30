@@ -5,6 +5,14 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号为 `主.次.修订`。
 每条注明验证状态：**已在平板验证**（设备与日期）、**仅主机/进程外**、**待平板验证**。完整说明见 `docs/release-notes/`。
 
+## [v1.2.1] — 2026-12-30
+
+面向零售澎湃小版本 OTA 固件兼容、端侧大模型内存总线峰值保持与国内无线升级体验的正式维护更新（详见 [docs/release-notes/v1.2.1.md](docs/release-notes/v1.2.1.md)）：
+
+- **澎湃 HyperOS 小版本 OTA 固件兼容与刷机中断 Virtual-A/B 自动恢复（`W-401`）**：安装器（`stock_firmware.py`）与构建门禁（`firmware.py`）放行本机只读 Android 分区提取的结构合法小版本 OTA 原厂固件，`PianoVideo`、`PianoA830` 与 `PianoAudio` 改为通过 `volatile` 读取重绑定后的内核集合运行时固件摘要；针对前次安装已重分区并擦除 `userdata` 后中断遗留的 `misc` Virtual-A/B 记录，通过 `slots.whole(path, 'a')` 自动校验 `super` A 槽完整性并直接恢复安装（主机单测与 `Sim7` 虚拟沙盒验证通过，待平板验证）。
+- **免特权 DRAM/LLCC 峰值带宽保持租约与 CDSP FastRPC `SH0` 峰值投票（`W-399`）**：`PianoThermal` 新增免 root 可写节点 `machdep.piano_dram_hold_ms`（`CTLFLAG_ANYBODY`，`0..10000 ms` 租约，睡眠与高温保护优先），防止持续多核推理 CPU 温控降频时连带拉低 `SH0`/`MC0` 内存带宽档位；`PianoCdsp` 在活跃 FastRPC 会话中按递增 VCD 顺序同时投票 `{SH0, MC0, ACV}` 峰值带宽（主机单测通过，待平板验证）。
+- **国内 GitHub 镜像粘性记忆、隐藏 `ESP` 预挂载自检与 `Sim1..Sim7` 全量预演（`W-398`）**：`transfer.py` 按代理配置记忆已验证可用的国内 GitHub 镜像避免逐文件重复超时；`stage_system.py` 与 `piano-update.sh` 在 `-o nobrowse` 挂载隐藏 `ESP` 前自动执行 `/sbin/fsck_msdos -y` 修复脏位；`pack-host-bundles.py` 改为从 `feeds.toml` 动态读取活跃增强包，`rehearse-release.py` 扩展至 `7/7` 静态门禁 + `Sim1..Sim7` 虚拟平板仿真（已在主机验证）。
+
 ## [v1.2.0] — 2026-12-30
 
 合并原 `v1.1.0` 全部兼容性修复并重构离线整包与单流程升级体验的正式版本（详见 [docs/release-notes/v1.2.0.md](docs/release-notes/v1.2.0.md)）：

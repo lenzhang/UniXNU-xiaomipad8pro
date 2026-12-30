@@ -5,6 +5,14 @@
 Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are `MAJOR.MINOR.PATCH`. Each entry says where it was checked: **verified on the tablet** (unit and date), **host / out-of-process only**, or
 **pending tablet verification**. Full notes in `docs/release-notes/`.
 
+## [v1.2.1] — 2026-12-30
+
+Official maintenance release delivering minor-OTA HyperOS firmware compatibility, unprivileged DRAM/LLCC peak bandwidth hold leases for on-device inference, and smoother Mainland China OTA staging (details: [docs/release-notes/v1.2.1.en.md](docs/release-notes/v1.2.1.en.md)):
+
+- **Minor-OTA HyperOS firmware compatibility & interrupted-install Virtual-A/B recovery (`W-401`)**: `stock_firmware.py` and `firmware.py` accept structurally valid stock firmware from read-only Android partitions across minor HyperOS OTAs while `PianoVideo`, `PianoA830` and `PianoAudio` read repinned KC pins via `volatile` loads; `tablet.py` recovers from stale `misc` Virtual-A/B records after an interrupted install erased `userdata` whenever `slots.whole(path, 'a')` confirms slot A in `super` is self-contained (verified in host unit tests and `Sim7` virtual rehearsal, pending tablet verification).
+- **Unprivileged DRAM/LLCC peak hold lease & CDSP FastRPC `{SH0, MC0, ACV}` voting (`W-399`)**: `PianoThermal` adds unprivileged `machdep.piano_dram_hold_ms` (`CTLFLAG_ANYBODY`, `0..10000 ms` lease; sleep and thermal ceilings override) so memory-bound inference keeps `SH0`/`MC0` at the `4761 MHz` peak tier during CPU thermal clock throttling; `PianoCdsp` includes `SH0` (`qns_llcc`) alongside `MC0` and `ACV` in ascending VCD order during active FastRPC sessions (verified in host unit tests, pending tablet verification).
+- **Sticky GitHub mirror preference, pre-mount `ESP` `fsck_msdos` & `Sim1..Sim7` rehearsal (`W-398`)**: `transfer.py` remembers a working GitHub mirror across subsequent zero-proxy fetches; `stage_system.py` and `piano-update.sh` run `/sbin/fsck_msdos -y` before mounting hidden `ESP` `-o nobrowse`; `pack-host-bundles.py` resolves active packs dynamically from `feeds.toml`, and `rehearse-release.py` verifies `7/7` static gates + `Sim1..Sim7` virtual tablet scenarios with zero proxy gaps (verified on host).
+
 ## [v1.2.0] — 2026-12-30
 
 Official release folding in all `v1.1.0` compatibility fixes plus offline per-OS `.zip` bundles, single-flow hidden-`ESP` OTA, smart `Shared` reclamation, `DirectMetal v1.2.0`, 40 GiB GPU aperture, GPU compute hold, and built-in NPU/FastRPC userland (details: [docs/release-notes/v1.2.0.en.md](docs/release-notes/v1.2.0.en.md)):

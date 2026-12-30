@@ -3,9 +3,9 @@
 # UniXNU-piano
 
 **在小米平板 8 Pro 上原生运行 macOS 27.3.1 · 骁龙 8 至尊版（SM8750）**<br>
-[项目仓库](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [最新版本下载](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.0) · [夸克网盘镜像](https://pan.quark.cn/s/2acede0d7e0e) · [UniXNU](https://github.com/UniXNU/UniXNU) · 简体中文 · [English](README.en.md)
+[项目仓库](https://github.com/lenzhang/UniXNU-xiaomipad8pro) · [最新版本下载](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/tag/v1.2.1) · [夸克网盘镜像](https://pan.quark.cn/s/2acede0d7e0e) · [UniXNU](https://github.com/UniXNU/UniXNU) · 简体中文 · [English](README.en.md)
 
-[![v1.2.0](https://img.shields.io/badge/UniXNU--piano-v1.2.0-0071e3)](docs/release-notes/v1.2.0.md)
+[![v1.2.1](https://img.shields.io/badge/UniXNU--piano-v1.2.1-0071e3)](docs/release-notes/v1.2.1.md)
 ![macOS 27.3.1](https://img.shields.io/badge/macOS-27.3.1%20(26C91)-24292f)
 ![SM8750](https://img.shields.io/badge/Snapdragon-SM8750-b91c1c)
 [![GPL-2.0-or-later / BSD-2-Clause-Patent](https://img.shields.io/badge/license-GPL--2.0--or--later%20%2F%20BSD--2--Clause--Patent-16734c)](NOTICE.md)
@@ -23,10 +23,10 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 <p align="center"><sub>SuperTuxKart (GPL-3.0, supertuxkart.net)</sub></p>
 
 > [!IMPORTANT]
-> **v1.2.0 正式版（2026-12-30 · macOS 27.3.1 / 26C91）重点更新：**
-> - **全平台离线依赖一键包 `.zip`**：内置刷机启动器、`installer.img`、4 个项目预编译包与 `DirectMetal v1.2.0`，经 USB 数秒导入平板内存，全程无需挂代理访问 GitHub（平板仅直连国内 Apple 官方 CDN）。
-> - **`v1.2.0+` 单流程隐藏 `ESP` 无线 OTA & 智能清理 `Shared` 分区**：在当前 macOS 后台预下载至隐藏 `ESP` 并原地更新维护环境，一次重启免连 Wi-Fi 自动升完、即用即删暂存包；全新安装不再创建多余 `Shared` 分区，旧版升级自动无损合并 `≤ 8 GB` 空 `Shared` 并完整保留自定义大容量或非空 `Shared`。
-> - **`DirectMetal v1.2.0` + `40 GiB` GPU 大模型窗口 + 内置 FastRPC**：补齐 Metal 3/4 核心特性、40 GiB 地址窗口与 GPU 计算保持租约，24 GB 机型已实测 14.5 GiB `Qwen4-35B-A3B` 全量 GPU 卸载运行。详见 [v1.2.0 正式版发布说明](docs/release-notes/v1.2.0.md)。
+> **v1.2.1 正式版（2026-12-30 · macOS 27.3.1 / 26C91）重点更新：**
+> - **澎湃小版本 OTA 全兼容 & 刷机中断自动恢复**：原生支持澎湃 `OS3.0.303` / `OS4.0.5+` 后续小版本 OTA 固件提取与重绑，并支持前次安装中途中断擦除 `userdata` 后的 Virtual-A/B 自动恢复；内置国内 GitHub 镜像粘性记忆与全平台离线一键包 `.zip`（USB 数秒直传，免挂代理）。
+> - **`v1.2.0+` 单流程隐藏 `ESP` 无线 OTA & 智能清理 `Shared` 分区**：已装 `v1.2.0` 用户直接在 **`Piano Monitor → 安装与更新`** 一键后台预检（自动 `fsck_msdos -y` 修复隐藏 `ESP`）并离线重启升至 `v1.2.1`；全新安装不建多余 `Shared` 分区，旧版 `v1.0.0` 经 Fastboot 一键包无损升级并自动合并 `≤ 8 GB` 空 `Shared`。
+> - **`DirectMetal v1.2.0` + `40 GiB` GPU 窗口 + 免特权 DRAM/LLCC 峰值租约**：40 GiB GPU 地址窗口、GPU 计算保持租约、免 root `machdep.piano_dram_hold_ms` 内存总线峰值保持租约与 CDSP FastRPC `SH0` LLCC 峰值投票，24 GB 机型实测 14.5 GiB `Qwen4-35B-A3B` 全量卸载。详见 [v1.2.1 正式版发布说明](docs/release-notes/v1.2.1.md)。
 
 ## 安装与升级
 
@@ -35,13 +35,13 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 
 ### 1. 下载对应电脑系统的一键离线整包
 
-确认平板为已解锁 Bootloader 的小米平板 8 Pro（`piano`，SM8750），且原厂澎湃系统可从 A 槽正常启动。按你的电脑系统下载 `v1.2.0` 离线整包（国内用户也可直接通过 **[夸克网盘满速镜像](https://pan.quark.cn/s/2acede0d7e0e)** 下载）：
+确认平板为已解锁 Bootloader 的小米平板 8 Pro（`piano`，SM8750），且原厂澎湃系统可从 A 槽正常启动。按你的电脑系统下载 `v1.2.1` 离线整包（国内用户也可直接通过 **[夸克网盘满速镜像](https://pan.quark.cn/s/2acede0d7e0e)** 下载）：
 
 | 电脑系统 | 一键离线整包直链（内置 `cache/` 离线依赖） | 体积 |
 | --- | --- | --- |
-| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.2.0-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.0/UniXNU-piano-1.2.0-windows.zip) | 153.4 MB |
-| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.2.0-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.0/UniXNU-piano-1.2.0-macos.zip) | 153.4 MB |
-| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.2.0-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.0/UniXNU-piano-1.2.0-linux.zip) | 153.4 MB |
+| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.2.1-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.1/UniXNU-piano-1.2.1-windows.zip) | 153.4 MB |
+| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.2.1-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.1/UniXNU-piano-1.2.1-macos.zip) | 153.4 MB |
+| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.2.1-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.2.1/UniXNU-piano-1.2.1-linux.zip) | 153.4 MB |
 
 全部发布包均不含任何 Apple 系统镜像、厂商私有固件或单机校准数据（小体积 UEFI 引导模块在维护环境内通过内置国内镜像自动拉取，macOS 镜像从国内 Apple 官方 CDN 满速直连下载；也可执行 `./install.sh --prefetch-apple` 提前在电脑预下好 Apple 镜像拷入 U 盘全离线安装）。
 
@@ -64,8 +64,8 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 
 | 当前场景 | 操作方式 | 流程说明与数据影响 |
 | --- | --- | --- |
-| **`v1.2.0+` 日常无线一键升级（推荐）** | 菜单栏点击 **`Piano Monitor → 安装与更新`**（或终端 `sudo piano-update stage-system --restart`） | **单流程免连 Wi-Fi**：在已联网的 macOS 后台将升级包预下载并 SHA-256 校验进隐藏 `ESP` 分区、原地更新维护环境，仅重启一次离线自动装完，开机自动删除全部临时包；100% 保留个人数据。 |
-| **从旧版 `v1.0.0` 无损升级到 `v1.2.0`** | 平板按 **电源键 + 音量下** 进 Fastboot，电脑运行上方 `v1.2.0` `.zip` 脚本，平板触屏选 **「更新到 1.2.0」** | 避开初版 `1.0.0` 驻留环境 UEFI 直启缺 `androidboot.serialno` 的已知缺陷；电脑经 USB 秒传离线依赖，**一步无损升上 `v1.2.0` 并永久修复后续无线 OTA**。旧版默认的 `≤ 8 GB` 空 `Shared` 自动无损删除并合并回系统盘；`> 8 GB` 自定义或含个人文件的 `Shared` 默认完整保留（确认页可手动切换）。 |
+| **`v1.2.0+` 日常无线一键升级（推荐，如 `v1.2.0 → v1.2.1`）** | 菜单栏点击 **`Piano Monitor → 安装与更新`**（或终端 `sudo piano-update stage-system --restart`） | **单流程免连 Wi-Fi**：无需连电脑或进 Fastboot，在已联网的 macOS 后台自动自检隐藏 `ESP` 分区、预下载并 SHA-256 校验升级包、原地更新驻留维护环境，仅重启一次离线自动装完并清理全部临时包；100% 保留个人数据。 |
+| **从旧版 `v1.0.0` 无损升级到 `v1.2.1`** | 平板按 **电源键 + 音量下** 进 Fastboot，电脑运行上方 `v1.2.1` `.zip` 脚本，平板触屏选 **「更新到 1.2.1」** | 避开初版 `1.0.0` 驻留环境 UEFI 直启缺 `androidboot.serialno` 的已知缺陷；电脑经 USB 秒传离线依赖，**一步无损升上 `v1.2.1` 并永久修复后续无线 OTA**。旧版默认的 `≤ 8 GB` 空 `Shared` 自动无损删除并合并回系统盘；`> 8 GB` 自定义或含个人文件的 `Shared` 默认完整保留（确认页可手动切换）。 |
 | **重装 macOS** | 进入[维护环境安装器](docs/maintenance-release.md)选择 **「重装 macOS」** | 清除 macOS 账户与文件重装干净系统，原样保留 Android / Ubuntu 等其他系统与既有分区表。 |
 | **切回或恢复原厂 Android** | 双系统开机菜单选 **HyperOS**；完全移除 macOS 则在维护环境选 **「恢复 Android」** | 开机菜单切换不影响任何数据；「恢复 Android」会移除 macOS、恢复原厂单系统分区表并**清空全部用户数据**。 |
 
@@ -83,7 +83,7 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
 
 ✅ 已通过真机实测 · 🟡 部分可用或持续优化中 · ❌ 不支持
 
-版本改动与测试详情见 [v1.2.0 发布说明](docs/release-notes/v1.2.0.md)、[完整更新记录](CHANGELOG.md) 及 [历次实测记录](docs/STATUS.zh-CN.md)。
+版本改动与测试详情见 [v1.2.1 发布说明](docs/release-notes/v1.2.1.md)、[完整更新记录](CHANGELOG.md) 及 [历次实测记录](docs/STATUS.zh-CN.md)。
 
 ### 系统与存储
 
@@ -126,8 +126,8 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
 
 | 状态 | 功能 | 实测结果与说明 |
 | :---: | --- | --- |
-| ✅ | [Hexagon V79 NPU · FastRPC](docs/drivers/ane.md#8-tests) | 系统内置 Core ML / NPU 桥接与 `libcdsprpc` 运行时；`PianoFastrpc` 原生只读挂载本机 `ext4`/`EROFS` DSP 分区，开箱支持苹果实况文本（Live Text）、照片主体抠图与显著性检测（DSP 自检 4/4 通过，0.12 秒），unsigned PD 零拷贝 HVX 实测读带宽达 41 GB/s。 |
-| ✅ | 端侧大模型 · Adreno 830 GPU | 单连接 **`40 GiB` GPU 地址窗口**（24 GB 机型默认共享内存预算 `19,456 MiB`，支持 `machdep.piano_gpu_memory_limit_mib` 动态调节）、按连接**计算保持租约**（`NativeAdrenoMethodComputeHold`，空闲突发唤醒吞吐从 `2.8–9.5` 提升至 **`33.7–34.6 GB/s`**）与 `simdgroup_matrix` 8×8 硬件指令；24 GB 真机已实测 14.5 GiB `Qwen4-35B-A3B` `-ngl 99` 全量 GPU 卸载生成零拒绝通过，配合 [DirectInfer](https://github.com/lenzhang/DirectInfer) 支持 CPU + GPU + NPU 混合推理。 |
+| ✅ | [Hexagon V79 NPU · FastRPC](docs/drivers/ane.md#8-tests) | 系统内置 Core ML / NPU 桥接与 `libcdsprpc` 运行时；`PianoFastrpc` 原生只读挂载本机 `ext4`/`EROFS` DSP 分区，会话期间自动锁定 `{SH0, MC0, ACV}` 峰值带宽投票，开箱支持苹果实况文本（Live Text）、照片主体抠图与显著性检测（DSP 自检 4/4 通过，0.12 秒），unsigned PD 零拷贝 HVX 实测读带宽达 41 GB/s。 |
+| ✅ | 端侧大模型 · Adreno 830 GPU | 单连接 **`40 GiB` GPU 地址窗口**（24 GB 机型默认共享内存预算 `19,456 MiB`，支持 `machdep.piano_gpu_memory_limit_mib` 动态调节）、按连接**GPU 计算保持租约**（`NativeAdrenoMethodComputeHold`，空闲突发唤醒吞吐从 `2.8–9.5` 提升至 **`33.7–34.6 GB/s`**）、免特权 **DRAM/LLCC 峰值带宽保持租约**（`machdep.piano_dram_hold_ms`）与 `simdgroup_matrix` 8×8 硬件指令；24 GB 真机已实测 14.5 GiB `Qwen4-35B-A3B` `-ngl 99` 全量 GPU 卸载生成零拒绝通过，配合 [DirectInfer](https://github.com/lenzhang/DirectInfer) 支持 CPU + GPU + NPU 混合推理。 |
 
 **当前图形与散热边界：** 驱动为规避硬件不兼容路径，仍关闭显式 `imageblock` / 通用 tile shader 与渲染阶段光线追踪（计算阶段光线追踪可用）；长时间满载运行大型 3D 场景或本地大模型时请注意机身散热。[早期已知问题](docs/known-issues.md)
 
