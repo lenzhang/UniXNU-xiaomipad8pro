@@ -6,6 +6,7 @@ import fcntl
 import importlib.util
 import os
 import runpy
+import shutil
 import subprocess
 import tempfile
 import time
@@ -146,6 +147,40 @@ class LiveRollback(unittest.TestCase):
             wait_for_install()
             self.assertEqual((previous / 'files/fixture/fixture').read_bytes(), b'current')
             self.assertEqual(rig.root(DEST).read_bytes(), b'new')
+
+    def test_a_full_update_takes_a_pack_out_and_asks_for_a_restart(self):
+        for name, data in (('the same version', b'driver'), ('a newer version', b'newer driver')):
+            with self.subTest(name):
+                shutil.rmtree(self.root)
+                self.root.mkdir()
+                rig = fixtures.Rig(self.root, '/bin/bash')
+                fixtures.write(self.root / 'bin/id', '#!/bin/sh\necho 0\n', 0o755)
+                active, live, pending = rig.root(STAGING), rig.root(DEST), rig.root(STATE + '/startup-reboot-pending')
+                tree = self.stage_file(rig, b'driver')
+                stage.sync_tree(active, tree)
+                self.assertEqual(rig.run('--live')[0], 0)
+                self.assertFalse(pending.exists())
+                # what install-pack.sh leaves: a merged list and receipt, SHA256SUMS as it was
+                fixtures.write(active / 'files/directmetal/fixture', b'pack', 0o755)
+                rows = tree['manifest.tsv'][0].decode().replace(stage.sha(b'driver'), stage.sha(b'pack'))
+                rows = rows.replace('files/fixture/fixture', 'files/directmetal/fixture').replace('\nfixture\t', '\ndirectmetal\t')
+                self.assertIn('directmetal\tfile', rows)
+                (active / 'manifest.packs.tsv').write_text(rows)
+                rig.root(STATE + '/receipt.tsv').write_text(rows)
+                live.write_bytes(b'pack')
+                archive = stage.deterministic_tar(self.stage_file(rig, data), 'userland')
+                bundle = fixtures.write(self.root / 'update.tar', archive)
+                script = fixtures.write(self.root / 'apply-update.sh', stage.APPLY.format(staging=STAGING, tar_sha=stage.sha(archive)))
+                done = subprocess.run(['/bin/bash', str(script), str(bundle)], env=rig.env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                with rig.root(STATE + '/install.lock').open('rb') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertIn('--live done: ok', rig.root(STATE + '/live.log').read_text())
+                self.assertEqual(live.read_bytes(), data)
+                self.assertFalse((active / 'manifest.packs.tsv').exists())
+                # every published piano-update restarts on this mark (live_ready), whatever files changed
+                session = subprocess.run(['/usr/sbin/sysctl', '-n', 'kern.bootsessionuuid'], capture_output=True, text=True).stdout
+                self.assertEqual(pending.read_text(), session)
 
     def test_release_rollback_puts_the_files_back_before_publishing_the_old_stage(self):
         rig = fixtures.Rig(self.root, '/bin/sh')

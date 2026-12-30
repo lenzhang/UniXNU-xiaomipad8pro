@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Local or HTTPS release-hosted macOS packs. Keep in sync with package.check_pack and enhancement.py.
+# Local or HTTPS release-hosted macOS packs, run by piano-update, which hands over the next start's trust cache in PIANO_BOOT_TRUST.
+# Keep in sync with package.check_pack and enhancement.py.
 set -eu
 umask 022
 export LC_ALL=C COPYFILE_DISABLE=1
@@ -198,6 +199,52 @@ unpack() {
     done < "$tmp/verified"
 }
 
+check_trust() {
+    # WindowServer loads only a driver whose CDHashes are in the trust cache beside the kernel. The running one keeps the old
+    # driver, so a pack that is not in there would take the desktop away at the next start.
+    trust=${PIANO_BOOT_TRUST:-}
+    [ -n "$trust" ] && [ -f "$trust" ] ||
+        die 'cannot read the trust cache of the next start, so nothing was changed (run it as sudo piano-update install --pack)'
+    # The number of modules (the kernel takes 40), their offsets, then module after module: 24 bytes of version, UUID and number
+    # of entries, and 24 bytes for each entry, which starts with the CDHash.
+    modules=$(od -An -tu4 -N4 "$trust" | tr -d ' ')
+    case $modules in ''|*[!0-9]*) modules=0 ;; esac
+    [ "$modules" -gt 0 ] && [ "$modules" -le 40 ] || die 'unknown form of the trust cache of the next start; nothing was changed'
+    tail -c "+$((5 + 4 * modules))" "$trust" | hexdump -v -e '24/1 "%02x" "\n"' | awk -v modules="$modules" '
+        length($0) != 48 || /[^0-9a-f]/ { bad=1; exit }
+        !left {
+            if (substr($0, 1, 8) != "02000000") { bad=1; exit }
+            for (i=47; i>=41; i-=2)
+                left=left * 256 + (index("0123456789abcdef", substr($0, i, 1)) - 1) * 16 + index("0123456789abcdef", substr($0, i + 1, 1)) - 1
+            seen++
+            next
+        }
+        { print substr($0, 1, 40); left-- }
+        END { exit (bad || left || seen != modules) }' > "$tmp/trusted" ||
+        die 'unknown form of the trust cache of the next start; nothing was changed'
+    unknown=
+    while read -r path size digest mode; do
+        case $(od -An -tx1 -N4 "$tmp/payload/$path" | tr -d ' ') in
+            cffaedfe) ;;
+            cafebabe|cafebabf|cefaedfe) die "unexpected kind of Mach-O file: $path" ;;
+            *) continue ;;
+        esac
+        code=$(/usr/bin/codesign -d --verbose=3 "$tmp/payload/$path" 2>&1 | sed -n 's/^CDHash=//p')
+        [ "${#code}" = 40 ] || die "no code signature: $path"
+        grep -Fxq -e "$code" "$tmp/trusted" || unknown="$unknown ${path##*/}"
+    done < "$tmp/verified"
+    [ -z "$unknown" ] || die "this tablet does not trust $name $version at its start (${unknown# }): the desktop would be gone after the next restart. Nothing was changed. A full system update brings a newer driver: Piano Monitor, or sudo piano-update stage-system --restart"
+}
+
+end_compiler() {
+    # A program that takes up the new driver must not meet the old compiler. TERM lets a service finish the shader it is at, and
+    # only the ones of this moment end: a later one has the new compiler.
+    old=$(pgrep -x MTLCompilerService) || return 0
+    kill $old 2>/dev/null || :
+    sleep 1
+    kill -KILL $old 2>/dev/null || :
+}
+
 directory() {
     # Walk from the Data root. mkdir -p alone would follow an existing parent link.
     here=$R rest=${1#/}
@@ -364,9 +411,13 @@ activate() {
     receipt=$state/receipt.tsv
     if [ -f "$R$receipt" ]; then merge "$R$receipt" /dev/null > "$work/receipt.tsv"; fi
 
-    n=0
-    while IFS="$tab" read -r _ _ _ _ _ _ _ _ dest _; do
+    n=0 compiler=0
+    while IFS="$tab" read -r _ kind _ _ _ _ digest _ dest _; do
         n=$((n + 1))
+        case $kind:$dest in
+            file:*/Contents/MacOS/libpiano_a830_compiler.dylib)
+                [ ! -f "$R$dest" ] || [ "$(sha "$R$dest")" = "$digest" ] || compiler=1 ;;
+        esac
         publish "$dest" "$work/new-$n"
     done < "$work/rows"
     retire
@@ -375,6 +426,7 @@ activate() {
     # Publish the boot list last. manifest.tsv and SHA256SUMS still identify the OS stage.
     publish "$effective" "$work/manifest.tsv"
     saved=0
+    [ "$compiler" = 0 ] || end_compiler
 }
 
 saved=0 work=''
@@ -393,9 +445,10 @@ if [ -n "$pin" ]; then
 fi
 check_manifest
 unpack
+check_trust
 if [ "$dry" = 1 ]; then
     echo "$name $version: verified"
 else
     activate
-    echo "$name $version: installed"
+    echo "$name $version: installed. Restart the tablet soon: the desktop and open programs keep the old driver until then"
 fi

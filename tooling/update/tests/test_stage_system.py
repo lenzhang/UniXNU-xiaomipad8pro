@@ -584,6 +584,32 @@ class StageSystemTest(unittest.TestCase):
         self.assertIn('running: 1.2.1', st_res.stdout)
         self.assertIn('last update: done', st_res.stdout)
 
+    def test_05b_a_pack_gets_the_trust_cache_of_the_next_start_from_raw_fat32(self):
+        mac = self.root / 'mac-raw-pack'
+        fat_bin = self._compile_esp_fat_tool(mac / 'usr/local/libexec/piano-update/piano-esp-fat')
+        (mac / 'usr/local/libexec/piano-update/install-pack.sh').write_text('cp "$PIANO_BOOT_TRUST" "$PIANO_USERLAND_ROOT/got"\n')
+        esp_img = self._make_4k_esp_image(self.root / 'esp-pack-4k.img', size_mib=264)
+        trust = bytes(range(256)) * 1800
+        menu = b'version = 1\n[boot]\ndefault = "android"\n[[entry]]\nid = "macos"\ntype = "xnu"\npath = "Payloads/v-1/kernel.macho"\n'
+        for idx, (rel, body) in enumerate({'EFI/UniXNU/unixnu.toml': menu,
+                                           'EFI/UniXNU/Payloads/v-1/kernel.macho.trustcache': trust}.items()):
+            f = self.root / f'pack-seed-{idx}'
+            f.write_bytes(body)
+            subprocess.run([str(fat_bin), 'put', str(esp_img), str(f), rel], check=True)
+        before = sha256_bytes(esp_img.read_bytes())
+        bin_dir = self.root / 'bin-raw-pack'
+        bin_dir.mkdir()
+        for name, body in {'id': 'echo 0', 'mount_msdos': 'exit 1', 'diskutil': 'exit 1', 'sysctl': 'exit 1'}.items():
+            (bin_dir / name).write_text('#!/bin/sh\n' + body + '\n')
+            (bin_dir / name).chmod(0o755)
+        res = subprocess.run(['sh', str(TOOL), 'install', '--pack', 'directmetal'], capture_output=True, text=True,
+                             env={**os.environ, 'PATH': f'{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
+                                  'PIANO_USERLAND_ROOT': str(mac), 'PIANO_ESP_DEVICE': str(esp_img)})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((mac / 'got').read_bytes(), trust)
+        self.assertEqual(sha256_bytes(esp_img.read_bytes()), before)
+        self.assertFalse(list((mac / 'private/var/piano').glob('.esp-mount.*')))
+
     def test_06_raw_fat32_4k_stage_system_open_hidden_esp_writes_cache_installer_menu_and_passes_fsck(self):
         """W-402: stage_system.open_hidden_esp() falls back to piano-esp-fat when _mount_esp_nobrowse fails,
         enforces real ESP free_bytes, leaves ESP untouched on exception, and commits EFI/UniXNU/Cache/*,

@@ -8,7 +8,7 @@
 #   sudo piano-update stage-system [--version TAG] [--from DIR|URL] [--apple] [--restart]   pre-download release + update ESP before restart
 #   sudo piano-update install               restart, install the newest version, restart
 #   sudo piano-update install --from FILE|URL    the same from one package file (tooling/pipeline/publish --tar)
-#   sudo piano-update install --pack directmetal [--from DIR]   apply a local or latest DirectMetal pack without restarting
+#   sudo piano-update install --pack directmetal [--from DIR]   put in a DirectMetal pack whose code this tablet trusts at its start
 #   sudo piano-update previous              go back to the version before
 #   sudo piano-update setup UNIT URL        once per tablet, the line tooling/pipeline/serve prints; asks for the Wi-Fi's name and password
 #   piano-update status                     what runs, and how the last update ended
@@ -197,6 +197,44 @@ mount_hidden_esp() {
   return 1
 }
 
+esp_get() {     # esp_get PATH FILE: a copy of one file of the EFI volume mount_hidden_esp found
+  if [ -n "$OWN_ESP_RAW" ]; then "$OWN_ESP_FAT" get "$OWN_ESP_RAW" "$1" "$2"; else cp "$ESP_MNT/$1" "$2"; fi
+}
+
+boot_trust() {  # boot_trust FILE: the trust cache the next start of macOS gets, the one beside the kernel its menu entry names
+  mount_hidden_esp && esp_get EFI/UniXNU/unixnu.toml "$1.menu" || return 1
+  awk '
+    /^[ \t]*\[/ {
+      section = ""
+      if ($0 ~ /^[ \t]*\[\[[ \t]*entry[ \t]*\]\]/) { section = "entry"; n++ }
+      if ($0 ~ /^[ \t]*\[[ \t]*boot[ \t]*\]/) section = "boot"
+      next
+    }
+    section != "" && match($0, /^[ \t]*(default|id|type|path|args)[ \t]*=[ \t]*["\047]/) {
+      quote = substr($0, RSTART + RLENGTH - 1, 1)
+      value = substr($0, RSTART + RLENGTH)
+      value = substr(value, 1, index(value, quote) - 1)
+      key = $0; gsub(/^[ \t]*|[ \t]*=.*/, "", key)
+      if (section == "boot") { if (key == "default") first = value; next }
+      if (key == "id") at[value] = n
+      field[n, key] = value
+    }
+    END {
+      i = at[first]
+      if (field[i, "type"] != "xnu") i = at["macos"]      # another system starts by itself
+      path = field[i, "path"]; gsub(/\\+/, "/", path)
+      if (field[i, "type"] != "xnu" || path == "" || ("/" path "/") ~ /\/\.\.\//) exit 1
+      print (path ~ /^\// ? substr(path, 2) : "EFI/UniXNU/" path)
+      n = split(field[i, "args"], words, " ")
+      for (i = 1; i <= n; i++) if (sub(/^piano-version=/, "", words[i])) { print words[i]; exit }
+    }' "$1.menu" > "$1.entry" || return 1
+  { read -r kernel; read -r version || version=; } < "$1.entry"
+  now=$(running)
+  # another version's entry: an update or a way back is under way, or this is a USB stick's EFI volume
+  [ -z "$now" ] || [ -z "$version" ] || [ "$now" = "$version" ] || return 1
+  esp_get "$kernel.trustcache" "$1"
+}
+
 stage_helper_path() {
   helper=$R/usr/local/libexec/piano-update/stage_system.py
   if [ ! -f "$helper" ]; then
@@ -379,14 +417,20 @@ ask() {         # the next start is the maintenance system (firmware/selector/bo
   return 1
 }
 
+pack() {        # pack ARGUMENTS: in macOS. Never creates a maintenance request, sets the boot flag or changes a file of the EFI volume.
+  tmp=$(mktemp -d) || die 'no room for a temporary folder'
+  trap 'rm -rf "$tmp"; cleanup_mounts' EXIT
+  boot_trust "$tmp/trust" || rm -f "$tmp/trust"
+  PIANO_BOOT_TRUST=$tmp/trust /bin/sh "$R/usr/local/libexec/piano-update/install-pack.sh" "$@"
+}
+
 request() {     # request ACTION [--no-restart] [--from PLACE]
   action=$1; shift
   root "$action"
   for option in "$@"; do
     case "$option" in --pack|--pack=*)
       [ "$action" = install ] || die '--pack requires install'
-      # These run in macOS. Never create a maintenance request or set the boot flag for a pack.
-      exec /bin/sh "$R/usr/local/libexec/piano-update/install-pack.sh" "$@" ;;
+      pack "$@"; exit $? ;;
     esac
   done
   from='' now=1
@@ -447,7 +491,8 @@ apply() {       # apply VERSION: install the userland that came with it. Shared 
   return $done
 }
 
-go_back() {     # the stage before this one (docs/userland.md 7.4 step 4)
+go_back() {     # the stage before this one (docs/userland.md 7.4 step 4), with its own driver: a pack may not be trusted by this kernel
+  rm -f "$P/userland.prev/manifest.packs.tsv"
   PIANO_USERLAND_STAGE=$P/userland.prev sh "$P/userland/install.sh" --live &&
     mv "$P/userland" "$P/userland.bad" && mv "$P/userland.prev" "$P/userland" && mv "$P/userland.bad" "$P/userland.prev"
 }
@@ -502,7 +547,9 @@ reconcile_boot() { # reconcile_boot: check state.json and apply any pending user
     result "$default did not start; $version runs instead"
     log "$default did not start: the next restart makes $version the default"
   fi
-  if [ -n "$want" ] && [ "$have" != "$want" ]; then
+  # A full update of the version that is there takes a pack's driver out again: its kernel need not trust that one.
+  if [ -n "$want" ] && { [ "$have" != "$want" ] ||
+      { [ -f "$P/userland/manifest.packs.tsv" ] && [ -f "$U/$version/apply-update.sh" ]; }; }; then
     live_ok=0
     [ "$version" = "$default" ] && live_ok=1
     change "$version" "$want" "$live_ok"

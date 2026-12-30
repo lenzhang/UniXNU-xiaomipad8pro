@@ -923,6 +923,10 @@ elif [ -e "$R$VIEW/LaunchDaemons/$STARTUP_SYSTEM.plist" ] || [ -d "$STARTUP_PREV
 fi
 if [ -n "$startup_new" ] && [ "$startup_pending" = 0 ] && [ "$MODE" != --check ]; then drop "$STARTUP_REBOOT"; fi
 if [ -z "$startup_new" ] && loaded system "$STARTUP_SYSTEM"; then startup_pending=1; fi
+# This stage takes a DirectMetal pack out: until a restart the App-cryptex view goes on showing the pack's files.
+if [ "$MODE" = --live ] && grep -q '^directmetal	' "$STATE/receipt.tsv" 2>/dev/null && ! grep -q '^directmetal	' "$MANIFEST"; then
+  startup_mark_reboot || exit 1
+fi
 
 if [ "$MODE" != --check ]; then
   # An installer that was cut while it added a row left half of it. The row comes before the file it is for, so that file is as it was.

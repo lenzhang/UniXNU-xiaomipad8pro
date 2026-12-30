@@ -5,10 +5,10 @@ home server, or takes one from a file, writes it next to the running version and
 
   updater.py run                      what init starts: does what macOS asked for (request.json on Shared), else shows a menu
   updater.py install [--from FILE|URL] [--dry-run]
-  updater.py install --pack directmetal --from DIR [--dry-run]  (in macOS)
+  updater.py install --pack directmetal --from DIR --dry-run    verify a pack (in macOS; piano-update install --pack installs it)
   updater.py previous [--dry-run]     make the version kept as the rollback set the default again
 
-OS updates write the EFI volume (partition esp), boot_a, and the folder piano-update on shared_data. Packs write only macOS userland.
+OS updates write the EFI volume (partition esp), boot_a, and the folder piano-update on shared_data.
 A version's folder is complete and read back from the medium before the menu names it, so a power cut leaves the menu on a version
 that is whole. The one exception is boot_a, of which there is one copy: a cut inside its write needs fastboot."""
 import argparse
@@ -521,7 +521,7 @@ def healthy(tablet):
         return '', ''
 
 
-def install_pack(name, place, *, dry=False, manifest_sha256=None):
+def verify_pack(name, place, *, manifest_sha256=None):
     """Local, explicitly selected macOS pack. No tablet, maintenance state or boot devices are opened."""
     if name == 'directinfer':
         print('directinfer: retired as a standalone pack (OS NPU and FastRPC drivers now ship in base userland); nothing changed')
@@ -541,19 +541,15 @@ def install_pack(name, place, *, dry=False, manifest_sha256=None):
     filename = package.check_pack(manifest, name, enhancement.running_abi(name))
     if selected and filename != selected:
         raise Bad(f'{source.name} describes {filename}, not {selected}')
-    root = Path(os.environ.get('PIANO_USERLAND_ROOT') or '/')
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        # Verify a private copy, including the exact member set, before publishing even one file.
+        # Verify a private copy, including the exact member set.
         archive = work / 'pack.tar.zst'
         shutil.copyfile(source.with_name(filename), archive)
         if package.file_sha(archive) != manifest['pack_sha256']:
             raise Bad(f'{filename}: archive SHA-256 mismatch')
-        payload = work / 'payload'
-        enhancement.unpack(archive, manifest, payload)
-        if not dry:
-            enhancement.activate(root, payload, manifest, raw)
-    print(f"{name} {manifest['version']}: {'verified' if dry else 'installed'}")
+        enhancement.unpack(archive, manifest, work / 'payload')
+    print(f"{name} {manifest['version']}: verified")
 
 
 def install(tablet, place, public, *, unit, dry=False, **ui):
@@ -771,7 +767,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('action', choices=('run', 'install', 'previous'))
     p.add_argument('--from', dest='place', help='a package file, or the server\'s address')
-    p.add_argument('--pack', choices=package.PACK_ABI, help='install this userland pack from a local directory, archive or manifest')
+    p.add_argument('--pack', choices=package.PACK_ABI, help='verify this userland pack in a local directory, archive or manifest')
     p.add_argument('--manifest-sha256', help='trusted digest of the standalone manifest')
     p.add_argument('--dry-run', action='store_true', help='print every step, write nothing')
     p.add_argument('--key', default=str(Path(__file__).with_name('update-key.pub')), help='the owner\'s public key')
@@ -779,8 +775,10 @@ def main():
     if args.pack:
         if args.action != 'install' or (args.pack != 'directinfer' and not args.place):
             p.error('--pack requires install --from DIR, ARCHIVE or MANIFEST')
+        if args.pack != 'directinfer' and not args.dry_run:
+            p.error('--pack only verifies here (--dry-run); sudo piano-update install --pack installs')
         try:
-            return install_pack(args.pack, args.place, dry=args.dry_run, manifest_sha256=args.manifest_sha256)
+            return verify_pack(args.pack, args.place, manifest_sha256=args.manifest_sha256)
         except (Bad, OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
             sys.exit(f'{args.pack}: {error}')
     if args.manifest_sha256 is not None:

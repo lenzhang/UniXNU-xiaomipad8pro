@@ -163,11 +163,14 @@ class Round(unittest.TestCase):
         self.assertTrue((self.home / 'healthy').read_text().startswith('B '))
         self.assertIn('up to date: B', self.tool('check')[1])
         self.assertEqual(self.tool('status')[1], 'running: B\nlast update: done\n')
+        pack = self.mac / 'private/var/piano/userland.prev/manifest.packs.tsv'
+        pack.write_text('a driver only B trusts')
         self.assertEqual(self.tool('previous')[0], 0)
         self.linux()
         self.assertEqual(starts(self.esp), ('A', 'B'))
         self.assertTrue(self.macos())
         self.assertEqual(self.installed(), 'stage A')
+        self.assertFalse((self.mac / 'private/var/piano/userland/manifest.packs.tsv').exists())
         self.assertFalse(self.macos())
 
     def test_a_version_that_hangs(self):
@@ -207,9 +210,12 @@ class Round(unittest.TestCase):
     def test_the_programs_of_a_release_the_installer_put_in_place(self):
         self.macos()
         home = self.home / '0.3.0-1a2b3c4d'
-        home.mkdir()
-        (home / 'userland-update.tar').write_text('stage R')
-        (home / 'apply-update.sh').write_text(APPLY)
+
+        def left():
+            home.mkdir()
+            (home / 'userland-update.tar').write_text('stage R')
+            (home / 'apply-update.sh').write_text(APPLY)
+        left()
         self.assertFalse((home / 'package.json').exists())      # nothing here is signed: the boot line names the programs
         state = {'default': {'version': home.name, 'stage': sha(b'stage R')}}
         (self.home / 'state.json').write_text(json.dumps(state))
@@ -228,6 +234,16 @@ class Round(unittest.TestCase):
         self.assertEqual(self.installed(), 'stage R')
         self.assertFalse(start(sha(APPLY.encode())))
         self.assertFalse(home.exists())
+        # A pack stays through restarts. The same version once more takes it out again, and only once.
+        pack = self.mac / 'private/var/piano/userland/manifest.packs.tsv'
+        pack.write_text('a pack')
+        self.assertFalse(start(sha(APPLY.encode())))
+        self.assertTrue(pack.exists())
+        left()
+        self.assertTrue(start(sha(APPLY.encode())))
+        self.assertFalse(pack.exists())
+        self.assertEqual(self.installed(), 'stage R')
+        self.assertFalse(start(sha(APPLY.encode())))
 
     def test_nothing_to_do_and_no_way_to_ask(self):
         self.publish('B')

@@ -2365,6 +2365,7 @@ if [ -d "$S" ]; then
     (cd "$S" && shasum -a 256 -c -s SHA256SUMS)
 fi
 if [ -d "$S" ] && cmp -s "$work/new/SHA256SUMS" "$S/SHA256SUMS"; then
+    rm -f "$S/manifest.packs.tsv"      # a full update brings its own driver, which its kernel trusts
     active=1
 else
     # The new stage names the one it replaces: a rollback compares its archive with this. No active stage: an apply was cut

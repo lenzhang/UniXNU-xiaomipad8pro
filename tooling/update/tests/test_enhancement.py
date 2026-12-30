@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import signal
+import struct
 import subprocess
 import sys
 import tarfile
@@ -15,7 +17,6 @@ import unittest
 from unittest import mock
 
 import fixture  # sets the update module search path
-import enhancement
 import updater
 
 UPDATE = Path(__file__).resolve().parents[1]
@@ -25,6 +26,21 @@ METAL = f'private/var/ngpu/app-library/Frameworks/{BUNDLE}/Contents/MacOS/Native
 EXTRA = f'private/var/ngpu/app-library/Frameworks/{BUNDLE}/Contents/Resources/extra.txt'
 EXTRA_ADDON = EXTRA.replace('app-library/Frameworks', 'addons')
 INFER = 'usr/local/libexec/piano-aned-helper'
+COMPILER = METAL.replace('MacOS/NativeAdrenoMetal', 'MacOS/libpiano_a830_compiler.dylib')
+
+
+def trust_cache(*modules):
+    """kernel.macho.trustcache of MODULES (lists of hexadecimal CDHashes), as tooling/linux-build/trust_gate.py packs it."""
+    packed = [struct.pack('<I16sI', 2, bytes([i] * 16), len(codes)) + b''.join(bytes.fromhex(c) + b'\2\0\0\0' for c in sorted(codes))
+              for i, codes in enumerate(modules)]
+    starts = [4 + 4 * len(packed) + sum(map(len, packed[:i])) for i in range(len(packed))]
+    return struct.pack(f'<{len(packed) + 1}I', len(packed), *starts) + b''.join(packed)
+
+
+def cdhashes(bundle):
+    said = [subprocess.run(['/usr/bin/codesign', '-dvvv', p], capture_output=True, text=True).stderr
+            for p in sorted((bundle / 'Contents/MacOS').iterdir())]
+    return [line.removeprefix('CDHash=') for text in said for line in text.splitlines() if line.startswith('CDHash=')]
 
 
 class Standalone(unittest.TestCase):
@@ -52,6 +68,7 @@ class Standalone(unittest.TestCase):
         extra = metal / 'Contents/Resources/extra.txt'
         extra.parent.mkdir(parents=True, exist_ok=True)
         extra.write_text('fixture')
+        cls.codes = {}
         for version in ('v1', 'v2'):
             if version == 'v2':
                 extra.unlink()
@@ -63,6 +80,8 @@ class Standalone(unittest.TestCase):
             subprocess.run(['/usr/bin/codesign', '-s', '-', '-f', '--deep', metal],
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             assert (metal / 'Contents/_CodeSignature/CodeResources').is_file()
+            cls.codes[version] = cdhashes(metal)
+            assert len(cls.codes[version]) == 3
             subprocess.run([sys.executable, '-B', RELEASE['PACK'], '--dist', cls.base / version, '--version', version,
                             '--metal', metal], check=True, stdout=subprocess.DEVNULL)
 
@@ -83,6 +102,9 @@ class Standalone(unittest.TestCase):
         (self.stage / 'SHA256SUMS').write_text('OS identity')
         self.dist = self.root / 'dist'
         shutil.copytree(self.base / 'v1', self.dist)
+        self.esp = self.root / 'Volumes/ESP/EFI/UniXNU'
+        self.menu()
+        self.trust(['11' * 20], [], self.codes['v1'] + self.codes['v2'])
         helpers = self.root / 'usr/local/libexec/piano-update'
         helpers.mkdir(parents=True)
         shutil.copyfile(UPDATE / 'install-pack.sh', helpers / 'install-pack.sh')
@@ -91,7 +113,9 @@ class Standalone(unittest.TestCase):
         unavailable = 'touch "$PIANO_USERLAND_ROOT/nonstock"; exit 127'
         for name, command in {'python3': unavailable, 'zstd': unavailable, 'codesign': 'exit 0',
                               'id': 'echo 0', 'logger': 'exit 0', 'launchctl': 'exit 1',
-                              'sysctl': 'case "$*" in *bootflag*) touch "$PIANO_USERLAND_ROOT/bootflag"; exit 1;; esac\n'
+                              'pgrep': '[ "$*" = "-x MTLCompilerService" ] && cat "$PIANO_USERLAND_ROOT/services" 2>/dev/null',
+                              'sysctl': 'case "$*" in "-n kern.bootargs") cat "$PIANO_USERLAND_ROOT/bootargs" 2>/dev/null; exit 0;;'
+                                        ' *bootflag*) touch "$PIANO_USERLAND_ROOT/bootflag"; exit 1;; esac\n'
                                         '[ "$*" = "-n machdep.piano_ane_state" ] && printf "version=2\\nready=1\\n"',
                               'ioreg': """echo '"MetalPluginName" = "NativeAdrenoMetal6"'""",
                               'shutdown': 'touch "$PIANO_USERLAND_ROOT/reboot"',
@@ -101,6 +125,23 @@ class Standalone(unittest.TestCase):
             script.chmod(0o755)
         self.env = dict(os.environ, PIANO_USERLAND_ROOT=str(self.root), PIANO_USERLAND_NOCHOWN='1',
                         PATH=f'{fake}:/usr/bin:/bin:/usr/sbin:/sbin', PIANO_TEST_NO_REAL_DEVICE='1')
+
+    def menu(self, default='macos', args='data-persist=2'):
+        """The boot menu of the installer (menu_config.py), macOS starting from Payloads/v-1."""
+        self.esp.mkdir(parents=True, exist_ok=True)
+        (self.esp / 'unixnu.toml').write_text(
+            f'version = 1\n[boot]\ntimeout = 3\ndefault = "{default}"\n[kits]\nautoload = false\n'
+            f'[[entry]]\nid = "macos"\ntitle = "macOS"\ntype = "xnu"\npath = "Payloads/v-1/kernel.macho"\nargs = "{args}"\n'
+            '[[entry]]\nid = "macos-old"\ntype = "xnu"\npath = "Payloads/v-0/kernel.macho"\n'
+            '[[entry]]\nid = "android"\ntype = "action"\naction = "android"\n')
+
+    def trust(self, *modules, folder='v-1'):
+        (self.esp / 'Payloads' / folder).mkdir(parents=True, exist_ok=True)
+        (self.esp / 'Payloads' / folder / 'kernel.macho.trustcache').write_bytes(trust_cache(*modules))
+
+    def files(self):
+        return {p.relative_to(self.root): (p.lstat().st_ino, os.readlink(p) if p.is_symlink() else p.read_bytes())
+                for p in self.root.rglob('*') if p.is_symlink() or p.is_file()}
 
     def install(self, name, *extra, source=None, error=None):
         request = self.root / 'Volumes/Shared/piano-update/request.json'
@@ -136,6 +177,57 @@ class Standalone(unittest.TestCase):
         manifest = self.base / 'v2/directmetal.manifest.json'
         self.install('directmetal', '--manifest-sha256', hashlib.sha256(manifest.read_bytes()).hexdigest(), source=manifest)
         self.assertEqual(self.version_of(self.root / METAL), 'v2')
+
+    def test_a_pack_the_next_start_does_not_trust_changes_nothing(self):
+        self.trust(['11' * 20], self.codes['v1'])
+        self.install('directmetal')
+        before = self.files()
+        for extra in ((), ('--dry-run',)):
+            result = self.install('directmetal', *extra, source=self.base / 'v2', error='does not trust directmetal v2')
+            self.assertIn('(NativeAdrenoMetal)', result.stderr)         # the only file that differs between the two
+            self.assertIn('stage-system --restart', result.stderr)
+            self.assertEqual(self.files(), before)
+        # Another entry's trust cache does not count, whichever system starts by itself.
+        self.trust(self.codes['v2'], folder='v-0')
+        self.menu(default='android')
+        self.install('directmetal', source=self.base / 'v2', error='does not trust')
+        self.menu(default='macos-old')
+        self.install('directmetal', source=self.base / 'v2')            # libraries: the ones v1 has, trusted here too
+        self.assertEqual(self.version_of(self.root / METAL), 'v2')
+
+    def test_an_unreadable_trust_cache_changes_nothing(self):
+        path = self.esp / 'Payloads/v-1/kernel.macho.trustcache'
+        whole = path.read_bytes()
+        for damage in (whole[:-1], whole[:-24], whole + bytes(24), whole[:20], b'', struct.pack('<I', 41) + whole[4:],
+                       whole.replace(struct.pack('<I', 2) + bytes([1] * 16), struct.pack('<I', 1) + bytes([1] * 16))):
+            path.write_bytes(damage)
+            self.install('directmetal', error='unknown form of the trust cache')
+        path.unlink()
+        self.install('directmetal', error='cannot read the trust cache')
+        path.write_bytes(whole)
+        (self.root / 'bootargs').write_text('data-persist=2 piano-version=A')
+        self.menu(args='piano-version=B data-persist=2')                # a USB stick's volume, or an update under way
+        self.install('directmetal', error='cannot read the trust cache')
+        (self.esp / 'unixnu.toml').unlink()
+        self.install('directmetal', error='cannot read the trust cache')
+        direct = subprocess.run(['sh', UPDATE / 'install-pack.sh', '--pack', 'directmetal', '--from', self.dist], env=self.env,
+                                capture_output=True, text=True)
+        self.assertIn('run it as sudo piano-update', direct.stderr)
+        self.assertFalse((self.stage / 'files').exists())
+        self.assertFalse((self.root / METAL).exists())
+        self.menu(args='piano-version=A data-persist=2')
+        self.install('directmetal')
+
+    def test_an_old_compiler_service_ends_with_its_compiler(self):
+        self.install('directmetal')
+        services = [subprocess.Popen(argv) for argv in (['/bin/sleep', '60'], ['/bin/sh', '-c', 'trap "" TERM; while :; do /bin/sleep 1; done'])]
+        self.addCleanup(lambda: [s.kill() for s in services])
+        (self.root / 'services').write_text(''.join(f'{s.pid}\n' for s in services))
+        self.install('directmetal', source=self.base / 'v2')            # the same compiler
+        self.assertEqual([s.poll() for s in services], [None, None])
+        (self.root / COMPILER).write_bytes(b'another build')
+        self.install('directmetal', source=self.base / 'v2')
+        self.assertEqual([s.wait(10) for s in services], [-signal.SIGTERM, -signal.SIGKILL])
 
     def test_directinfer_pack_is_retired_gracefully(self):
         self.install('directmetal')
@@ -340,35 +432,19 @@ exec /bin/mv "$@"
         self.install('directmetal', source=self.dist / 'directmetal-legacy-arm64e.tar.zst')
         self.assertEqual(self.version_of(self.root / METAL), 'v2')
 
-    def test_shell_matches_python_boot_list_and_preserves_local_edits(self):
-        reference = self.root / 'reference'
-        stage = reference / 'private/var/piano/userland'
-        shutil.copytree(self.stage, stage)
-        with mock.patch.dict(os.environ, self.env, PIANO_USERLAND_ROOT=str(reference)):
-            updater.install_pack('directmetal', self.dist)
+    def test_retirement_preserves_local_edits(self):
         self.install('directmetal')
-        self.assertEqual((stage / 'manifest.packs.tsv').read_bytes(), (self.stage / 'manifest.packs.tsv').read_bytes())
         extra = self.root / EXTRA
         extra.write_text('local change')
         self.install('directmetal', source=self.base / 'v2')
         self.assertEqual(extra.read_text(), 'local change')
 
-    def test_failed_switch_rolls_back_live_and_staged_files(self):
-        self.install('directmetal')
-        original = (self.stage / 'manifest.packs.tsv').read_bytes()
-        replace = os.replace
-
-        def fail_once(source, dest):
-            if source.name == 'manifest.tsv':
-                raise OSError('injected write failure')
-            return replace(source, dest)
-
-        with mock.patch.dict(os.environ, self.env), mock.patch.object(enhancement.os, 'replace', fail_once), \
-                self.assertRaisesRegex(OSError, 'injected write failure'):
-            updater.install_pack('directmetal', self.base / 'v2')
-        self.assertEqual(self.version_of(self.root / METAL), 'v1')
-        self.assertEqual((self.stage / 'manifest.packs.tsv').read_bytes(), original)
-        self.assertEqual(self.version_of(self.stage / 'files/directmetal' / RELEASE['BUNDLE'] / 'Contents/MacOS/NativeAdrenoMetal'), 'v1')
+    def test_the_maintenance_updater_only_verifies_a_pack(self):
+        with mock.patch.dict(os.environ, self.env), mock.patch('sys.stderr', io.StringIO()) as said, self.assertRaises(SystemExit), \
+                mock.patch.object(sys, 'argv', ['updater.py', 'install', '--pack', 'directmetal', '--from', str(self.dist)]):
+            updater.main()
+        self.assertIn('sudo piano-update install --pack', said.getvalue())
+        self.assertFalse((self.stage / 'files').exists())
 
     def _install_remote(self, name, *extra, env_extra=None, error=None):
         request = self.root / 'Volumes/Shared/piano-update/request.json'
