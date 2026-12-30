@@ -1,0 +1,815 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""W-403 (v1.3.0): the ten feature rows and the regression rows of the batch, once, in under 120 seconds.
+
+    python3 tooling/native/piano-gui-checks/verify_w403_batch.py --mock [--fault NAME]
+    PIPE_SECRET=FILE python3 tooling/native/piano-gui-checks/verify_w403_batch.py --pad pad1 [--lock-owner TEXT] [--out DIR]
+
+Live mode never takes, breaks or gives back the tablet's lock: the caller holds /tmp/PAD.lock. The lock's `owner` file must name the
+PID of a process this one descends from ("... PID 1234"), or be the text given with --lock-owner. PIPE_PSSH (default /tmp/pssh.sh) is
+the ssh helper and PIPE_SECRET the file with the sudo password, as in tooling/pipeline/pad.sh; the password goes by stdin only.
+
+Every row is a bash script that runs on the tablet and prints sections, and a grader that reads them here. --mock runs the same
+scripts and the same graders over w403_mock_pad.py's simulated tablet, so only the tablet's answers are simulated.
+
+PASS: measured and right. FAIL: measured and wrong, or the feature is not there. VOID: not measured, never counted as a pass.
+Exit 0: every row PASS. 1: a FAIL. 3: no FAIL, but a VOID. 2: not started (arguments, lock).
+"""
+import argparse
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent
+FIXTURES = HERE.parents[2] / 'package/PianoVideo/tests/fixtures'
+BUDGET_S = 115        # the whole run; the owner's limit is 120 s
+END_RESERVE_S = 15    # of it, kept for the closing snapshot
+
+# The interfaces the rows read. The W-403 lanes own these names: when one changes, this table is the only place to follow it.
+CONTRACT = {
+    'SLEEPD': '/usr/local/libexec/piano-sleepd',
+    'SLEEPD_JOB': 'com.unixnu.piano-sleepd',
+    'RATE_DOMAIN': 'com.unixnu.piano-panel-rate',
+    'RATE_KEY': 'PreferredRefreshRate',
+    'VDEC': '/usr/local/bin/vdec-probe',
+    'CLIPS': '/private/tmp/piano-w403-clips',
+    'UNLOCK_BUNDLE': '/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle',
+    'UNLOCK_PROCESS': 'piano-unlockd',
+    'UNLOCK_JOB': 'com.unixnu.piano-unlockd',
+    'UNLOCK_CHECK': '/usr/local/libexec/piano-unlock/restore_authdb.sh',
+    'OSK_APP': '/Library/Input Methods/PianoTouchKeyboard.app',
+    'OSK_PROCESS': 'PianoTouchKeyboard',
+    'OSK_BUNDLE_ID': 'com.unixnu.inputmethod.touchkeyboard',
+    'OSK_NOTIFY': 'com.unixnu.piano-osk.mode',
+    'OSK_DOMAIN': 'com.unixnu.piano-osk',
+    'OSK_KEY': 'Mode',
+    'TOUCH_MODE': 'machdep.piano_touch_mode',
+    'INPUT_ROTATION': 'machdep.piano_input_rotation',
+    'MONITOR_APP': '/Applications/PianoMonitor.app',
+    'POWER_SETTINGS': '/usr/local/libexec/piano-power-settings',
+}
+OSK_MODES = {'docked': 1, 'split': 3, 'floating': 2}   # the notify state asks for a mode (TouchMini.h, TouchModeCmd)
+# name: (fixture, extra probe argument). 1080p and 4K of both codecs; 4K at 60, the rate W-403 P4 is about.
+CLIPS = {
+    'h264-1080': ('v8/high1080.mp4', ''),
+    'hevc-1080': ('v9/main8-1080.mp4', ''),
+    'h264-4k60': ('untimed-uhd/avc-60.mp4', ''),
+    'hevc10-4k60': ('untimed-uhd/hevc10-60.mp4', '--x420'),
+}
+MIN_FPS = 60          # the display cadence of the fastest fixture: slower than this is not real-time 4K60
+PINGS = 40
+APPS = {'Preview': 'Preview', 'Photos': 'Photos', 'QuickTime': 'QuickTime Player'}
+
+# --------------------------------------------------------------------------------------------------------- the tablet's side
+# Sections only carry numbers, states and file names: no address, network name or serial number leaves the tablet.
+PRELUDE = r'''
+exec </dev/null
+set -o pipefail
+export LC_ALL=C
+CONSOLE=$(stat -f %u /dev/console)
+sec() { # NAME COMMAND...: the output as a section, then its exit status
+    local name=$1 rc; shift
+    printf '\n@@%s\n' "$name"; "$@" 2>&1; rc=$?
+    printf '\n@@rc %s %s\n' "$name" "$rc"
+}
+gui() { launchctl asuser "$CONSOLE" sudo -n -H -u "#$CONSOLE" -- "$@"; }
+job() { launchctl print "system/$1" | sed -nE 's/^[[:space:]]*(state|last exit code) = (.*)/\1 = \2/p'; }
+restore() { :; }
+# The script ends itself: a lost ssh connection must not leave the tablet in a mode a row was trying.
+( sleep "$LIMIT.0" & s=$!; trap 'kill "$s"; exit' TERM; wait "$s"; kill -TERM $$ ) >/dev/null 2>&1 & WATCH=$!
+finish() { restore >/dev/null 2>&1; kill "$WATCH" 2>/dev/null; }
+trap finish EXIT
+trap 'exit 124' HUP INT TERM PIPE
+'''
+
+SNAPSHOT = r'''
+boot=$(sysctl -n kern.boottime | sed -E 's/^\{ sec = ([0-9]+),.*/\1/')
+minutes=$((($(date +%s) - boot) / 60 + 1))    # BSD find takes no "@SECONDS" date
+reports() {
+    local d
+    for d in "$R/Library/Logs/DiagnosticReports" "$R"/Users/*/Library/Logs/DiagnosticReports; do
+        [ -d "$d" ] || continue
+        find "$d" -maxdepth 1 -name '*.ips' -mmin "-$minutes" | sed 's|.*/|report |' || return 1
+        echo "folder"
+    done
+}
+gpu_log() { dmesg | awk '/PianoA830: /{n++} /GPU open refused/{r++} /SMMU fault: fsr/{f++} END {print "lines", n+0, "refused", r+0, "faults", f+0}'; }
+sec session sysctl -n kern.bootsessionuuid
+sec cpus sysctl -n hw.activecpu hw.ncpu
+sec console echo "$CONSOLE"
+sec windowserver pgrep -x WindowServer
+sec finder pgrep -x Finder
+sec keyboard pgrep -x "$OSK_PROCESS"
+sec popups pgrep -x UserNotificationCenter
+sec recovery sysctl -n machdep.piano_gpu_recovery
+sec gpu_log gpu_log
+sec reports reports
+sec touch_mode sysctl -n "$TOUCH_MODE"
+sec rotation sysctl -n "$INPUT_ROTATION"
+sec osk_mode gui defaults read "$OSK_DOMAIN" "$OSK_KEY"
+'''
+
+SCRIPTS = {
+    'base': SNAPSHOT,
+    'end': r'''
+for f in "$R$CLIPS"/*.mp4; do [ -f "$f" ] && rm -f "$f"; done
+rmdir "$R$CLIPS" 2>/dev/null
+''' + SNAPSHOT,
+    'P1': r'''
+rate() { gui system_profiler SPDisplaysDataType | sed -nE 's/.*@ ?([0-9.]+) ?Hz.*/\1/p'; }
+sec binary test -x "$R$SLEEPD"
+sec pid pgrep -x piano-sleepd
+sec job job "$SLEEPD_JOB"
+sec check "$R$SLEEPD" --check
+caffeinate -i -t 8 >/dev/null 2>&1 & held=$!
+sleep 1
+sec held "$R$SLEEPD" --check
+kill "$held" 2>/dev/null
+sec preset gui defaults read "$RATE_DOMAIN" "$RATE_KEY"
+sec rate rate
+''',
+    'P2': r'''
+en=$(networksetup -listallhardwareports | awk '/^Hardware Port: Wi-Fi/{getline; print $2}')
+link() { ifconfig "$en" | sed -nE 's/^[[:space:]]*status: (.*)/\1/p'; }
+restarts() { ioreg -r -d 1 -w0 -c PianoWifi | sed -nE 's/.*"piano-wifi-restarts" = "([0-9]+) restart.*/\1/p'; }
+stats() { sysctl -n machdep.piano_wifi_tx_stats | tr ' ' '\n' | grep -E '^(en0_|queue_depth|submitted|completed|invalid)'; }
+ping_gateway() {
+    local gw; gw=$(route -n get -ifscope "$en" default | awk '/gateway:/{print $2}')
+    [ -n "$gw" ] || return 1
+    ping -c "$PINGS" -i 0.05 -s 1200 -q "$gw" | sed -nE 's/^([0-9]+) packets transmitted, ([0-9]+) packets received.*/sent \1 answered \2/p'
+}
+sec link link
+sec restarts0 restarts
+sec stats0 stats
+sec ping ping_gateway
+sleep 1
+sec stats1 stats
+sec restarts1 restarts
+sec ps sysctl -n machdep.piano_wifi_ps
+''',
+    'P4': r'''
+sec state_start sysctl -n machdep.piano_video_direct_state
+while read -r name file extra; do
+    [ -n "$name" ] || continue
+    sec "clip_$name" gui "$R$VDEC" --require-hw $extra "$R$CLIPS/$file"
+    sec "state_$name" sysctl -n machdep.piano_video_direct_state
+done <<LIST
+$CLIP_LIST
+LIST
+''',
+    'P5': r'''
+cores() { ioreg -r -d 1 -w0 -c AGXAccelerator | sed -nE 's/.*"gpu-core-count" = ([0-9]+).*/\1/p'; }
+sec cores cores
+ours=()    # closed again by PID; an app the owner had open stays
+restore() { local a p; for a in "${ours[@]}"; do p=$(pgrep -x "$a") && "$R/bin/kill" -TERM $p; done; }
+launch() { pgrep -x "$1" >/dev/null && return; gui open -a "$1" && ours+=("$1"); }
+sec open_Preview launch Preview
+sec open_Photos launch Photos
+sec open_QuickTime launch "QuickTime Player"
+sleep 4
+one=$(pgrep -x Preview; pgrep -x Photos; pgrep -x "QuickTime Player")
+sleep 5
+alive() { local p; p=$(pgrep -x "$1") || return 1; if printf '%s\n' $one | grep -qx "$p"; then echo "same"; else echo "restarted"; fi; }
+sec alive_Preview alive Preview
+sec alive_Photos alive Photos
+sec alive_QuickTime alive "QuickTime Player"
+''',
+    'U1': r'''
+rights() { local r; for r in system.login.console system.login.screensaver; do security authorizationdb read "$r" 2>/dev/null || return 1; done; }
+fingerprint() { local t; t=$(rights) || return 1; [ -n "$t" ] && printf '%s' "$t" | cksum; }
+sec bundle test -d "$R$UNLOCK_BUNDLE"
+sec signed codesign --verify --strict "$R$UNLOCK_BUNDLE"
+sec pid pgrep -x "$UNLOCK_PROCESS"
+sec job job "$UNLOCK_JOB"
+sec rights0 fingerprint
+sec check_there test -f "$R$UNLOCK_CHECK"
+# Without --check this script puts the stock login back. It is only run when the installed copy knows the option.
+sec check_known grep -q -e '--check)' "$R$UNLOCK_CHECK"
+if grep -q -e '--check)' "$R$UNLOCK_CHECK" 2>/dev/null; then sec check bash "$R$UNLOCK_CHECK" --check; fi
+sec rights1 fingerprint
+''',
+    'U2': r'''
+was=$(gui defaults read "$OSK_DOMAIN" "$OSK_KEY" 2>/dev/null)
+ask() { gui notifyutil -s "$OSK_NOTIFY" "$1" -p "$OSK_NOTIFY" >/dev/null; }
+code() { case $1 in split|1) echo 3 ;; floating|2) echo 2 ;; *) echo 1 ;; esac; }
+restore() { ask "$(code "$was")"; }
+sec pid0 pgrep -x "$OSK_PROCESS"
+sec signed codesign --verify --strict "$R$OSK_APP"
+for m in docked split floating; do
+    sec "ask_$m" ask "$(code "$m")"
+    sleep 1
+    sec "mode_$m" gui defaults read "$OSK_DOMAIN" "$OSK_KEY"
+    sec "pid_$m" pgrep -x "$OSK_PROCESS"
+done
+''',
+    'U3': r'''
+native() { sysctl -n machdep.piano_touch_native | tr ' ' '\n' | grep -E '^(published|errors|unbalanced)='; }
+helpers() { grep -aoE 'PianoTouchAssist|PianoHandleCaptureView|PianoPullPillStatusView' "$R$OSK_APP/Contents/MacOS/PianoTouchKeyboard" | sort -u; }
+trusted() { # both helpers read and press the front app's controls: without this grant they do nothing, silently
+    sqlite3 -readonly "$R/Library/Application Support/com.apple.TCC/TCC.db" "SELECT count(*) FROM access WHERE
+        service='kTCCServiceAccessibility' AND auth_value=2 AND (client='$OSK_BUNDLE_ID' OR client LIKE '%/PianoTouchKeyboard')"
+}
+sec pid pgrep -x "$OSK_PROCESS"
+sec helpers helpers
+sec trusted trusted
+sec native native
+''',
+    'U4': r'''
+was=$(sysctl -n "$TOUCH_MODE" 2>/dev/null)
+restore() { [ -n "$was" ] && sysctl "$TOUCH_MODE=$was"; }
+trackpads() { ioreg -r -w0 -c AppleMultitouchDevice | grep '"Product" = ' | grep -vc 'Keyboard Cover'; true; }    # not the cover's
+native() { sysctl -n machdep.piano_touch_native | tr ' ' '\n' | grep -E '^published='; }
+sec was echo "$was"
+n=0
+for v in 0 1 0; do
+    n=$((n + 1))
+    sec "set$n" sysctl "$TOUCH_MODE=$v"
+    sleep 1
+    sec "get$n" sysctl -n "$TOUCH_MODE"
+    sec "trackpads$n" trackpads
+    sec "native$n" native
+done
+''',
+    'U5': r'''
+was=$(sysctl -n "$INPUT_ROTATION" 2>/dev/null)
+restore() { [ -n "$was" ] && sysctl "$INPUT_ROTATION=${was%% *}"; }
+sec was echo "$was"
+for v in 0 90 180 270; do
+    sec "set$v" sysctl "$INPUT_ROTATION=$v"
+    sec "get$v" sysctl -n "$INPUT_ROTATION"
+done
+sec bad sysctl "$INPUT_ROTATION=45"
+sec after_bad sysctl -n "$INPUT_ROTATION"
+''',
+    'U6': r'''
+owners() { ps -axo uid=,comm= | grep -E '/PianoMonitor$' | awk '{print $1}'; }
+login_agents() { # launchd jobs that would start the monitor at the login window
+    local f
+    for f in "$R"/Library/LaunchAgents/*.plist "$R$MONITOR_APP"/Contents/Library/LaunchAgents/*.plist; do
+        [ -f "$f" ] && grep -q PianoMonitor "$f" && grep -q LoginWindow "$f" && echo "${f##*/}"
+    done
+    true
+}
+glass() { grep -aoE 'NSGlassEffectView|glassEffect' "$R$MONITOR_APP/Contents/MacOS/PianoMonitor" | sort -u; }
+sec owners owners
+sec login_agents login_agents
+sec signed codesign --verify --strict "$R$MONITOR_APP"
+sec glass glass
+sec controls "$R$POWER_SETTINGS" --check
+sec popups pgrep -x UserNotificationCenter
+''',
+}
+LIMITS = {'base': 12, 'end': 14, 'P1': 25, 'P2': 20, 'P4': 40, 'P5': 30, 'U1': 20, 'U2': 20, 'U3': 12, 'U4': 20, 'U5': 14, 'U6': 15}
+# Two lanes at once: the reads, and everything that uses the screen, the video core or an input mode, one after another.
+LANES = (('P1', 'U1'), ('P4', 'P2', 'P5', 'U2', 'U3', 'U4', 'U5', 'U6'))
+
+
+def script_for(step, limit, root='', path='/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin', extra=None):
+    clip_list = '\n'.join(f'{name} {Path(file).name} {arg}'.rstrip() for name, (file, arg) in CLIPS.items())
+    values = {'PATH': path, 'R': root, 'LIMIT': str(limit), 'PINGS': str(PINGS), 'CLIP_LIST': clip_list, **CONTRACT, **(extra or {})}
+    return ''.join(f'{k}={shlex.quote(v)}\n' for k, v in values.items()) + 'export PATH\n' + PRELUDE + SCRIPTS[step]
+
+
+def clips_tar():
+    """The fixtures, flat, as the tar the tablet unpacks."""
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode='w', format=tarfile.USTAR_FORMAT) as tar:
+        for file, _ in CLIPS.values():
+            info = tarfile.TarInfo(Path(file).name)
+            info.size, info.mode = (FIXTURES / file).stat().st_size, 0o644
+            with open(FIXTURES / file, 'rb') as clip:
+                tar.addfile(info, clip)
+    return data.getvalue()
+
+
+class Section(str):
+    """A section's text, with the command's exit status."""
+    rc = 0
+
+    def number(self):
+        found = re.search(r'-?\d+(?:\.\d+)?', self)
+        return float(found[0]) if found else None
+
+
+def parse_sections(text):
+    out, name, lines = {}, None, []
+    for line in text.replace('\r', '').split('\n'):
+        done = re.fullmatch(r'@@rc (\S+) (\d+)', line)
+        if done and done[1] == name:
+            section = Section('\n'.join(lines).strip())
+            section.rc = int(done[2])
+            out[name], name = section, None
+        elif line.startswith('@@') and not done:
+            name, lines = line[2:], []
+        elif name:
+            lines.append(line)
+    return out    # a section without its status was cut off: it is not evidence
+
+
+# ---------------------------------------------------------------------------------------------------------- how it gets there
+class SshPad:
+    def __init__(self, pad, pssh, secret):
+        self.pad, self.pssh, self.secret = pad, pssh, secret
+        self.children, self.guard, self.closed = set(), threading.Lock(), False
+
+    def _run(self, command, data, timeout):
+        options = ['-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=4', '-o', 'ServerAliveCountMax=3']
+        with self.guard:
+            if self.closed:
+                return None, ''
+            child = subprocess.Popen([self.pssh, self.pad, *options, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
+            self.children.add(child)
+        try:
+            out, _ = child.communicate(data, timeout=timeout)
+            return child.returncode, out.decode('utf-8', 'replace')
+        except subprocess.TimeoutExpired:
+            self._kill(child)
+            out, _ = child.communicate()
+            return None, out.decode('utf-8', 'replace')
+        finally:
+            with self.guard:
+                self.children.discard(child)
+
+    @staticmethod
+    def _kill(child):
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def close(self):
+        with self.guard:
+            self.closed = True
+            for child in self.children:
+                self._kill(child)
+
+    def step(self, name, timeout):
+        # The tablet's own limit ends first, so its restore has run when ssh is given up.
+        packed = base64.b64encode(script_for(name, max(3, int(timeout) - 4)).encode()).decode()
+        command = f'sudo -S -p "" /bin/bash -c "$(echo {packed} | /usr/bin/base64 -D)"'
+        return self._run(command, Path(self.secret).read_bytes(), timeout)
+
+    def put_clips(self, timeout):
+        folder = CONTRACT['CLIPS']
+        return self._run(f'mkdir -p {folder} && /usr/bin/tar -xf - -C {folder}', clips_tar(), timeout)[0] == 0
+
+
+def ancestors(pid):
+    seen = []
+    while pid > 1 and pid not in seen:
+        seen.append(pid)
+        reply = subprocess.run(['ps', '-o', 'ppid=', '-p', str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        pid = int(reply.stdout.strip() or 0)
+    return seen
+
+
+def lock_error(lock, owner_text, family=None):
+    """None when the caller holds the lock, else why this run may not touch the tablet. Only reads."""
+    lock = Path(lock)
+    if not lock.is_dir():
+        return f'{lock} is not held: take it first (mkdir {lock}, then write its owner file)'
+    try:
+        owner = (lock / 'owner').read_text().strip()
+    except OSError:
+        return f'{lock} has no readable owner file: it cannot be shown to be yours'
+    if owner_text is not None:
+        return None if owner and owner == owner_text.strip() else f'{lock} is held by another owner than --lock-owner says'
+    pids = {int(p) for p in re.findall(r'\bPID (\d+)\b', owner)}
+    if pids & set(ancestors(os.getpid()) if family is None else family):
+        return None
+    return f'{lock} is held by somebody else (its owner names no parent process of this run; --lock-owner TEXT says it is yours)'
+
+
+# ------------------------------------------------------------------------------------------------------------------ the rows
+class Missing(Exception):
+    pass
+
+
+class Steps(dict):
+    """step -> sections; a section that was not captured raises Missing, which makes its row VOID."""
+    def get_section(self, step, name):
+        try:
+            return self[step][name]
+        except KeyError:
+            raise Missing(f'{step}/{name} was not captured') from None
+
+
+class Row:
+    def __init__(self, key, title):
+        self.key, self.title, self.failed, self.void, self.facts = key, title, [], [], []
+
+    def need(self, ok, wrong):
+        if not ok:
+            self.failed.append(wrong)
+        return bool(ok)
+
+    def unmeasured(self, why):
+        self.void.append(why)
+
+    def fact(self, text):
+        self.facts.append(text)
+
+    @property
+    def status(self):
+        return 'FAIL' if self.failed else 'VOID' if self.void else 'PASS'
+
+    @property
+    def detail(self):
+        return '; '.join(self.failed + self.void or self.facts)
+
+    def report(self):
+        return {'row': self.key, 'title': self.title, 'status': self.status, 'detail': self.detail}
+
+
+def pairs(text):
+    """KEY=VALUE lines or words."""
+    return dict(re.findall(r'([\w.-]+)=(\S*)', text))
+
+
+def direct_state(text):
+    """`name number` words of machdep.piano_video_direct_state."""
+    return {k: int(v) for k, v in re.findall(r'([a-z][\w-]*) (\d+)(?=\s|$)', text)}
+
+
+def new_reports(d):
+    names = [{line[7:] for line in d.get_section(step, 'reports').splitlines() if line.startswith('report ')} for step in ('base', 'end')]
+    return sorted(names[1] - names[0])
+
+
+def crashes_of(d, *processes):
+    return [n for n in new_reports(d) if n.startswith(tuple(p + '-' for p in processes) + tuple(p + '_' for p in processes))]
+
+
+def running(job):
+    return re.search(r'^state = running$', job, re.M)
+
+
+def row_p1(d, r):
+    s = lambda name: d.get_section('P1', name)
+    r.need(s('binary').rc == 0, 'piano-sleepd is not installed')
+    r.need(s('pid').rc == 0, 'piano-sleepd is not running')
+    r.need(running(s('job')), 'its LaunchDaemon is not running')
+    if s('check').rc or s('held').rc:
+        r.need(False, f'--check exits {s("check").rc}/{s("held").rc}')
+    else:
+        before, held = (dict(line.split('=', 1) for line in s(n).splitlines() if '=' in line) for n in ('check', 'held'))
+        r.need(before.get('AutoDeepSleepOnDisplayOff') in ('on', 'off'), '--check does not give the switch')
+        r.need(before.get('display_power', '').startswith('on'), 'the lit display is read as off: it would sleep in use')
+        r.need(held.get('blocking_activity', 'none') != 'none', 'a held caffeinate assertion does not block sleep')
+        r.fact(f'auto deep sleep {before.get("AutoDeepSleepOnDisplayOff")}, grace {before.get("grace_seconds")} s, blocked by an assertion')
+    live = s('rate').number()
+    preset = s('preset').number() if s('preset').rc == 0 else None
+    if live is None:
+        r.unmeasured('the refresh rate was not read')
+    elif preset is not None:
+        r.need(abs(live - preset) <= 1, f'refresh preset {preset:g} Hz, the panel runs {live:g} Hz')
+    if live is not None:
+        r.fact(f'{live:g} Hz, preset {"not chosen" if preset is None else format(preset, "g")}')
+
+
+def row_p2(d, r):
+    s = lambda name: d.get_section('P2', name)
+    if s('link') != 'active':
+        r.unmeasured('Wi-Fi has no link: turn it on and join before the run')
+        return
+    one, two = ({k: int(v) for k, v in pairs(s(n)).items() if v.isdigit()} for n in ('stats0', 'stats1'))
+    names = {'en0_full', 'en0_down', 'queue_depth', 'submitted', 'completed', 'invalid'}
+    if not r.need(names <= one.keys() and names <= two.keys(), 'machdep.piano_wifi_tx_stats does not answer'):
+        return
+    grown = {k: two[k] - one[k] for k in names}
+    ping = re.fullmatch(r'sent (\d+) answered (\d+)', s('ping'))
+    if ping:
+        sent, answered = int(ping[1]), int(ping[2])
+        r.need(answered >= sent * .95, f'the gateway answered {answered} of {sent}')
+        r.need(grown['submitted'] >= sent, f'only {grown["submitted"]} frames reached the TX ring for {sent} pings')
+        r.fact(f'{answered}/{sent} pings')
+    else:
+        r.unmeasured('no ping result (no default gateway on Wi-Fi?)')
+    r.need(two['queue_depth'] == 0, f'{two["queue_depth"]} frames still queued a second after the traffic')
+    open_before, open_after = one['submitted'] - one['completed'], two['submitted'] - two['completed']
+    r.need(open_after <= max(open_before, 0) + 2, f'TX completions stall: {open_after} frames open, {open_before} before')
+    for key in ('en0_full', 'invalid', 'en0_down'):
+        r.need(grown[key] == 0, f'{key} grew by {grown[key]}')
+    r.need(s('restarts0') == s('restarts1'), 'the firmware restarted during the traffic')
+    r.fact(f'{grown["submitted"]} submitted, {grown["completed"]} completed, power save {s("ps") or "?"}')
+
+
+VDEC = re.compile(r'codec (\S+) (\d+)x(\d+) .*?\bhw (-?\d+) submitted (\d+) frames (\d+) errors (\d+) dropped (\d+) submit-errors (\d+)'
+                  r'.*? wall ([\d.]+) s fps ([\d.]+) first-frame (-?[\d.]+) ms')
+
+
+def row_p4(d, r):
+    before = direct_state(d.get_section('P4', 'state_start'))
+    if not r.need({'direct', 'copied', 'installs', 'tlb-failures', 'leaked'} <= before.keys(), 'machdep.piano_video_direct_state does not answer'):
+        return
+    first = before
+    for name in CLIPS:
+        text = d.get_section('P4', f'clip_{name}')
+        after = direct_state(d.get_section('P4', f'state_{name}'))
+        m = VDEC.search(text)
+        if not m:
+            r.need(False, f'{name}: no decode (exit {text.rc})')
+            before = after
+            continue
+        hw, sent, frames, errors, dropped, refused = map(int, m.groups()[3:9])
+        wall, first_ms = float(m[10]), float(m[12])
+        steady = wall - first_ms / 1000    # after the session's start, which these short clips would otherwise measure
+        fps = (frames - 1) / steady if frames > 1 and steady > 0 else 0
+        r.need(hw == 1, f'{name}: not hardware')
+        r.need(frames == sent and not errors and not dropped and not refused, f'{name}: {frames} of {sent} frames, {errors + refused} errors')
+        r.need(fps >= MIN_FPS, f'{name}: {fps:.0f} fps, under {MIN_FPS}')
+        copied, direct = (after.get(k, 0) - before[k] for k in ('copied', 'direct'))
+        r.need(copied == 0 and direct >= frames, f'{name}: {copied} pictures copied, {direct} of {frames} direct')
+        r.fact(f'{name} {fps:.0f} fps')
+        before = after
+    grown = {k: before.get(k, 0) - v for k, v in first.items()}
+    for key in ('tlb-failures', 'leaked', 'refused-memory'):
+        r.need(grown.get(key, 0) == 0, f'{key} grew by {grown.get(key)}')
+    pictures = max(grown['direct'], 1)
+    r.fact(f'mapping: {grown["installs"]} installs, {grown.get("sync-us", 0) / pictures:.0f} us sync a picture, '
+           f'longest install {before.get("install-max-us", 0)} us')
+
+
+def row_p5(d, r):
+    s = lambda name: d.get_section('P5', name)
+    cores = s('cores').number()
+    r.need(cores, 'AGXAccelerator has no gpu-core-count above 0')
+    for key, process in APPS.items():
+        r.need(s(f'open_{key}').rc == 0, f'{process} does not open')
+        r.need(s(f'alive_{key}') == 'same', f'{process} did not stay up')
+    crashed = crashes_of(d, *APPS.values())
+    r.need(not crashed, f'crash reports: {", ".join(crashed)}')
+    r.fact(f'gpu-core-count {cores or 0:g}, {len(APPS)} apps up, {len(crashed)} reports')
+
+
+def row_u1(d, r):
+    s = lambda name: d.get_section('U1', name)
+    if r.need(s('bundle').rc == 0, 'PianoUnlock.bundle is not installed'):
+        r.need(s('signed').rc == 0, 'PianoUnlock.bundle is not validly signed')
+    r.need(s('pid').rc == 0 and running(s('job')), 'piano-unlockd is not running')
+    if r.need(s('check_there').rc == 0, 'restore_authdb.sh is not installed: no way back to the stock login'):
+        if r.need(s('check_known').rc == 0, 'the installed restore_authdb.sh has no --check: not run, it would restore'):
+            r.need(s('check').rc == 0, f'restore_authdb.sh --check exits {s("check").rc}')
+    if s('rights0').rc or s('rights1').rc:
+        r.unmeasured('the login rights were not read')
+    else:
+        r.need(s('rights0') == s('rights1'), '--check CHANGED the login rights')
+        r.fact('bundle, daemon and way back in place; login rights unchanged by --check')
+
+
+def osk_mode(text):
+    word = text.strip().lower()
+    return {'0': 'docked', '1': 'split', '2': 'floating'}.get(word, word)
+
+
+def row_u2(d, r):
+    s = lambda name: d.get_section('U2', name)
+    if not r.need(s('pid0').rc == 0, 'PianoTouchKeyboard is not running'):
+        return
+    r.need(s('signed').rc == 0, 'PianoTouchKeyboard is not validly signed')
+    for mode in OSK_MODES:
+        got = osk_mode(s(f'mode_{mode}')) if s(f'mode_{mode}').rc == 0 else 'nothing'
+        r.need(s(f'ask_{mode}').rc == 0 and got == mode, f'asked for {mode}, it reads {got[:40]}')
+        r.need(s(f'pid_{mode}') == s('pid0'), f'the keyboard restarted at {mode}')
+    crashed = crashes_of(d, CONTRACT['OSK_PROCESS'], 'piano-osk')
+    r.need(not crashed, f'crash reports: {", ".join(crashed)}')
+    r.fact('docked, split and floating read back in one process')
+
+
+def row_u3(d, r):
+    s = lambda name: d.get_section('U3', name)
+    r.need(s('pid').rc == 0, 'PianoTouchKeyboard, which carries the helpers, is not running')
+    r.need('PianoHandleCaptureView' in s('helpers'), 'the installed keyboard has no text selection helper')
+    r.need('PianoPullPillStatusView' in s('helpers'), 'the installed keyboard has no three-finger fullscreen helper')
+    if s('trusted').rc:
+        r.unmeasured('its Accessibility grant was not read')
+    else:
+        r.need(s('trusted').number(), 'the keyboard has no Accessibility grant: both helpers do nothing')
+    native = pairs(s('native'))
+    r.need(native.get('published') == '1', 'the touch screen is not published')
+    r.need(native.get('errors') == '0', f'touch reports with errors: {native.get("errors")}')
+    r.fact('both helpers in the running keyboard and trusted, touch screen published; the gestures themselves need fingers')
+
+
+def row_u4(d, r):
+    s = lambda name: d.get_section('U4', name)
+    if not r.need(s('was').number() is not None, f'{CONTRACT["TOUCH_MODE"]} is not there'):
+        return
+    for n, want in enumerate((0, 1, 0), 1):
+        r.need(s(f'set{n}').rc == 0 and s(f'get{n}').number() == want, f'step {n}: asked for {want}, it reads {s(f"get{n}")[:40]}')
+        pads = s(f'trackpads{n}').number()
+        if want:
+            r.need(pads, 'no virtual trackpad in the IORegistry in trackpad mode')
+        else:
+            r.need(pairs(s(f'native{n}')).get('published') == '1', f'step {n}: the touch screen is not published in direct touch')
+    r.fact('0 -> 1 -> 0 read back, trackpad there in mode 1, touch screen back')
+
+
+def row_u5(d, r):
+    s = lambda name: d.get_section('U5', name)
+    if not r.need(s('was').number() is not None, f'{CONTRACT["INPUT_ROTATION"]} is not there'):
+        return
+    swapped = {}
+    for angle in (0, 90, 180, 270):
+        text = s(f'get{angle}')
+        r.need(s(f'set{angle}').rc == 0 and text.number() == angle, f'asked for {angle}, it reads {text[:40]}')
+        m = re.search(r'\bswap(?:ped)?[ =:]+([01])\b', text)
+        swapped[angle] = int(m[1]) if m else None
+    r.need(s('after_bad').number() == 270, '45 degrees was taken')
+    if None in swapped.values():
+        r.unmeasured('the angles are taken, but the sysctl does not say whether the keys are swapped')
+        return
+    # The two keys lie on one edge: turned by half a turn, whichever was on top is at the bottom. Upright is the key's own meaning.
+    r.need(swapped[0] == 0, 'the keys are swapped upright')
+    r.need(swapped[0] != swapped[180], 'the keys are not exchanged between 0 and 180')
+    r.need(swapped[90] != swapped[270], 'the keys are not exchanged between 90 and 270')
+    r.fact('keys swapped at ' + ', '.join(str(a) for a, v in swapped.items() if v))
+
+
+def row_u6(d, r):
+    s = lambda name: d.get_section('U6', name)
+    console = d.get_section('base', 'console')
+    owners = s('owners').split()
+    r.need(console in owners, 'PianoMonitor is not running for the console user')
+    r.need(all(o == console for o in owners), 'a PianoMonitor runs outside the desktop session (login window)')
+    r.need(not s('login_agents'), f'a login window job starts the monitor: {s("login_agents")}')
+    r.need(s('signed').rc == 0, 'PianoMonitor.app is not validly signed')
+    r.need(s('glass'), 'the installed PianoMonitor does not use the glass effect')
+    r.need(s('controls').rc == 0 and pairs(s('controls')).get('consistent') == 'yes', 'the service behind the controls is not consistent')
+    popups = [step for step in ('base', 'U6', 'end') if d.get_section(step, 'popups').rc == 0]
+    r.need(not popups, f'UserNotificationCenter shows a dialog ({", ".join(popups)})')
+    r.fact('monitor in the desktop session only, its power service answers, 0 dialogs; how it looks needs a picture')
+
+
+def regression_system(d, r):
+    b, e = (lambda name: d.get_section('base', name)), (lambda name: d.get_section('end', name))
+    cpus = e('cpus').split()
+    r.need(cpus == ['8', '8'], f'CPUs {" of ".join(cpus) or "not read"}')
+    r.need(b('session') and b('session') == e('session'), 'the tablet restarted during the run')
+    r.need(e('windowserver').rc == 0 and b('windowserver') == e('windowserver'), 'WindowServer restarted')
+    r.need(e('finder').rc == 0 and (e('console').number() or 0) >= 501, 'there is no desktop')
+    r.fact('8 of 8 CPUs, one boot, one WindowServer, desktop up')
+
+
+def regression_crashes(d, r):
+    end = d.get_section('end', 'reports')
+    if end.rc or d.get_section('base', 'reports').rc or 'folder' not in end.split('\n'):
+        r.unmeasured('the report folder was not read')
+        return
+    fresh = new_reports(d)
+    r.need(not fresh, f'new reports: {", ".join(fresh)}')
+    panics = [line for line in end.splitlines() if 'panic' in line.lower()]
+    r.need(not panics, f'{len(panics)} panic reports since the boot')
+    r.fact('0 new crash reports, 0 panics since the boot')
+
+
+def regression_gpu(d, r):
+    m = re.match(r'recoveries (\d+)\b', d.get_section('end', 'recovery'))
+    if r.need(m, 'machdep.piano_gpu_recovery does not answer'):
+        r.need(m[1] == '0', f'{m[1]} GPU recoveries this boot')
+    text = d.get_section('end', 'gpu_log')
+    log = dict(re.findall(r'(\w+) (\d+)', text))
+    if text.rc or log.get('lines', '0') == '0':
+        r.unmeasured('no PianoA830 line in dmesg')
+    else:
+        r.need(log['refused'] == '0' and log['faults'] == '0', f'{log["refused"]} refused opens, {log["faults"]} SMMU faults')
+    r.fact('0 recoveries, refusals and SMMU faults')
+
+
+def regression_restored(d, r):
+    for name in ('touch_mode', 'rotation', 'osk_mode'):
+        one, two = d.get_section('base', name), d.get_section('end', name)
+        same = one == two or (one.rc and name == 'osk_mode' and osk_mode(two) == 'docked')    # never chosen reads as nothing
+        r.need(same, f'{name} was {one[:40]!r}, is {two[:40]!r}')
+    r.fact('touch mode, key rotation and keyboard mode as before the run')
+
+
+ROWS = (
+    ('P1', 'auto deep sleep and refresh preset', ('P1',), row_p1),
+    ('P2', 'Wi-Fi data path', ('P2',), row_p2),
+    ('P4', 'hardware video decode', ('P4',), row_p4),
+    ('P5', 'GPU core count, Preview, Photos, QuickTime', ('P5',), row_p5),
+    ('U1', 'PIN and pattern unlock', ('U1',), row_u1),
+    ('U2', 'on-screen keyboard modes', ('U2',), row_u2),
+    ('U3', 'touch selection and three-finger fullscreen', ('U3',), row_u3),
+    ('U4', 'direct touch and virtual trackpad', ('U4',), row_u4),
+    ('U5', 'volume keys follow the rotation', ('U5',), row_u5),
+    ('U6', 'PianoMonitor control centre', ('U6',), row_u6),
+    ('R1', 'regression: system', (), regression_system),
+    ('R2', 'regression: crashes and panics', (), regression_crashes),
+    ('R3', 'regression: GPU', (), regression_gpu),
+    ('R4', 'regression: modes put back', (), regression_restored),
+)
+
+
+def grade(steps, notes=None):
+    steps, notes, out = Steps(steps), notes or {}, []
+    for key, title, needs, grader in ROWS:
+        row = Row(key, title)
+        try:
+            grader(steps, row)
+        except Missing as missing:
+            row.unmeasured(str(missing) + ''.join(f' ({notes[n]})' for n in needs if n in notes))
+        out.append(row.report())
+    return out
+
+
+def collect(pad, budget=BUDGET_S, clock=time.monotonic):
+    """Run every step on PAD. (step -> sections, step -> why it is incomplete, step -> seconds)"""
+    start, steps, notes, seconds = clock(), {}, {}, {}
+
+    def run(name, until):
+        left = until - clock()
+        if left < 5:
+            notes[name] = 'no time left'
+            return
+        began = clock()
+        code, text = pad.step(name, min(LIMITS[name], left))
+        steps[name], seconds[name] = parse_sections(text), round(clock() - began, 1)
+        if code != 0:
+            notes[name] = 'cut off by its time limit' if code in (None, 124) else f'the tablet answered {code}'
+
+    def lane(names):
+        for name in names:
+            if name == 'P4' and not pad.put_clips(min(20, max(1, last - clock()))):
+                notes[name] = 'the clips did not reach the tablet'
+                continue
+            run(name, last)
+
+    last = start + budget - END_RESERVE_S
+    run('base', last)
+    if not steps.get('base'):      # nothing answers: no row can be measured, and a dead link needs no ten timeouts
+        return steps, notes, seconds
+    threads = [threading.Thread(target=lane, args=(names,), daemon=True) for names in LANES]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    run('end', start + budget)
+    return steps, notes, seconds
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description='W-403: ten feature rows and the regression rows, once')
+    where = p.add_mutually_exclusive_group(required=True)
+    where.add_argument('--mock', action='store_true', help='a simulated tablet on this machine')
+    where.add_argument('--pad', choices=('pad1', 'pad2'), help='the installed system of this tablet; the caller holds its lock')
+    p.add_argument('--fault', action='append', default=[], help='with --mock: a fault of w403_mock_pad.FAULTS')
+    p.add_argument('--lock-owner', help="the text of the lock's owner file, when it names no parent process of this run")
+    p.add_argument('--out', type=Path, help='keep result.json (rows, timings and the raw sections) in this new folder')
+    a = p.parse_args(argv)
+    if a.mock:
+        from w403_mock_pad import FAULTS, MockPad
+        unknown = set(a.fault) - set(FAULTS)
+        if unknown:
+            p.error(f'unknown fault {", ".join(sorted(unknown))}; known: {", ".join(sorted(FAULTS))}')
+        pad = MockPad(a.fault)
+    else:
+        if a.fault:
+            p.error('--fault needs --mock')
+        if os.environ.get('PIANO_TEST_NO_REAL_DEVICE') == '1':
+            p.error('host-only mode is active (PIANO_TEST_NO_REAL_DEVICE)')
+        secret = os.environ.get('PIPE_SECRET')
+        if not secret or not Path(secret).is_file():
+            p.error('PIPE_SECRET must name the file with the sudo password')
+        wrong = lock_error(f'/tmp/{a.pad}.lock', a.lock_owner)
+        if wrong:
+            p.error(wrong)
+        pad = SshPad(a.pad, os.environ.get('PIPE_PSSH', '/tmp/pssh.sh'), secret)
+    if a.out:
+        a.out.mkdir(parents=True)
+    began = time.monotonic()
+    try:
+        steps, notes, seconds = collect(pad)
+    finally:
+        pad.close()
+    took = time.monotonic() - began
+    rows = grade(steps, notes)
+    for row in rows:
+        print(f'ROW {row["status"]} {row["row"]} {row["title"]}: {row["detail"]}')
+    for step, why in notes.items():
+        print(f'NOTE step {step}: {why}')
+    count = {s: sum(row['status'] == s for row in rows) for s in ('PASS', 'FAIL', 'VOID')}
+    verdict = 'FAIL' if count['FAIL'] else 'VOID' if count['VOID'] else 'PASS'
+    print(f'W403 {verdict} on {"the simulated tablet" if a.mock else a.pad}: ' + ', '.join(f'{n} {s}' for s, n in count.items())
+          + f' in {took:.0f} s')
+    if a.out:
+        raw = {step: {n: {'rc': t.rc, 'text': t} for n, t in sections.items()} for step, sections in steps.items()}
+        (a.out / 'result.json').write_text(json.dumps({'verdict': verdict, 'mock': a.mock, 'seconds': round(took, 1), 'rows': rows,
+                                                       'step_seconds': seconds, 'incomplete': notes, 'sections': raw}, indent=1) + '\n')
+    return {'PASS': 0, 'FAIL': 1, 'VOID': 3}[verdict]
+
+
+if __name__ == '__main__':
+    sys.exit(main())

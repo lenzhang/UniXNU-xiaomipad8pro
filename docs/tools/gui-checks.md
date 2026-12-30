@@ -76,3 +76,27 @@ PYTHONDONTWRITEBYTECODE=1 python3 tooling/native/test_piano_input.py -v
 ```
 
 The panel and luminance fixtures contain scalar output from earlier brightness checks. The DHCP packet and GUI receipts use offline fixture data. The native DHCP parser test compiles the probe on arm64 macOS and runs against a file. The AX selectors, installed TCC attribution and simulated drag still require a run against the installed tablet.
+
+## W-403 batch (v1.3.0)
+
+`verify_w403_batch.py` runs the ten feature rows of the batch (P1, P2, P4, P5, U1 to U6) and four regression rows (system, crashes, GPU, modes put back) once, in under 120 seconds.
+
+```sh
+python3 tooling/native/piano-gui-checks/verify_w403_batch.py --mock                      # a simulated tablet, no device
+python3 tooling/native/piano-gui-checks/verify_w403_batch.py --mock --fault wifi-stall    # one of its faults
+PIPE_SECRET=FILE python3 tooling/native/piano-gui-checks/verify_w403_batch.py --pad pad1 --out out/w403-pad1
+```
+
+The caller holds `/tmp/pad1.lock` for a live run. Its `owner` file names the PID of a parent process of the run (`... PID 1234`), or the caller repeats its text with `--lock-owner`. The runner only reads the lock. `PIPE_SECRET` names the file with the sudo password and `PIPE_PSSH` the ssh helper, as in `tooling/pipeline/pad.sh`.
+
+- **PASS** is measured and right, **FAIL** is measured and wrong or a feature that is not there, **VOID** is not measured. The exit status is 0 for all PASS, 1 with a FAIL, 3 with a VOID and no FAIL, 2 when the run did not start.
+- `CONTRACT` at the top of the script lists every path, service, preference and sysctl name the rows read. Follow a renamed interface there.
+- The run changes the keyboard mode, `machdep.piano_touch_mode` and `machdep.piano_input_rotation`, opens Preview, Photos and QuickTime Player, and copies four small video fixtures to the tablet. Each script puts its mode back when it ends, also at its own time limit after a lost connection. Row R4 compares the modes with those before the run. Only apps opened here are closed, by PID.
+- `restore_authdb.sh` is only called when the installed copy has a `--check` option, and the login rights are compared before and after.
+- Look and touch are outside this run: how the glass controls look, the unlock pages, the selection handles and the gestures need a picture or fingers.
+
+`w403_mock_pad.py` runs the same scripts and graders against stand-in tools. A pass there checks the runner, not the tablet.
+
+```sh
+python3 tooling/native/piano-gui-checks/tests/test_verify_w403_batch.py
+```
