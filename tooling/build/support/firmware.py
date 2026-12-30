@@ -16,6 +16,10 @@ REPO = Path(__file__).resolve().parents[3]
 BOARD = runpy.run_path(str(REPO / 'tooling/build/board.py'))
 SETS = runpy.run_path(str(REPO / 'tooling/firmware/fwsets.py'))
 OBJECT = runpy.run_path(str(REPO / 'tooling/build/support/data_object.py'))   # the installer on the tablet has no compiler
+MAX_FIRMWARE_BYTES = 32 << 20
+MIN_FIRMWARE_BYTES = 64
+ELF_FIRMWARE_NAMES = frozenset({'vpu35_4v.mbn', 'vpu35_4v_unsigned.mbn', 'gen80000_zap.mbn'})
+_NOTED_STOCK = set()
 
 
 def _matches_set(fwset, row, name, data, digest):
@@ -27,8 +31,17 @@ def _matches_set(fwset, row, name, data, digest):
     return SETS['matches'](known, len(data), digest)
 
 
+def _valid_stock_firmware(name, data):
+    if not data or not (MIN_FIRMWARE_BYTES <= len(data) <= MAX_FIRMWARE_BYTES):
+        return False
+    if name in ELF_FIRMWARE_NAMES or name.endswith(('.elf', '.mdt')):
+        return data[:4] == b'\x7fELF'
+    return True
+
+
 def checked(row, inputs):
-    """(path, digest) of a vendor image, by the same known sets the drivers' own builders accept (tooling/firmware/fwsets.py)."""
+    """(path, digest) of a vendor image, by the same known sets the drivers' own builders accept (tooling/firmware/fwsets.py),
+    or structurally validated stock firmware extracted from a newer minor HyperOS OTA on the tablet."""
     path = inputs / 'firmware' / row['file']
     if not path.is_file():
         raise ValueError(f'input: {path} is missing: {row["module"]} embeds it and a release does not carry it')
@@ -39,7 +52,13 @@ def checked(row, inputs):
     if any(s.get('id') == active.get('id') for s in real_sets):
         candidates += [s for s in real_sets if s.get('id') != active.get('id')]
     if not any(_matches_set(fwset, row, path.name, data, digest) for fwset in candidates):
-        raise ValueError(f'input: {path} ({len(data)} bytes, sha256 {digest}) is not in the {active["id"]} firmware set (PIANO_FWSET)')
+        if not _valid_stock_firmware(path.name, data):
+            raise ValueError(f'input: {path} ({len(data)} bytes, sha256 {digest}) is not in the {active["id"]} firmware set (PIANO_FWSET)')
+        note_key = (str(path), digest)
+        if note_key not in _NOTED_STOCK:
+            _NOTED_STOCK.add(note_key)
+            print(f'firmware: accepted tablet stock {row["file"]} ({len(data)} B, sha256 {digest[:16]}...) outside {active["id"]}',
+                  flush=True)
     return path, digest
 
 

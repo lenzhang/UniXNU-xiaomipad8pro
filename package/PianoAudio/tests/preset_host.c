@@ -118,6 +118,20 @@ static void testVerdict(void)
     piano_fwset_use("no-such-set");   // an unknown name falls back to the os3 default, never to nothing
     CHECK(audio_preset_check(fsm, fsm_bytes, 0, &fe, &stock) == AudioPresetNotStock);
     piano_fwset_use(0);
+    // minor-OTA fs19xx.fsm repinned in KC via PianoFw1: accepted as stock without piano-audio-preset-any=1 while FSM CRC check still guards
+    static uint8_t ota_fsm[4096];
+    const unsigned ota_bytes = sfsm_build(ota_fsm, sizeof ota_fsm, 1);
+    uint8_t ota_sha[32];
+    audio_sha256(ota_fsm, ota_bytes, ota_sha);
+    CHECK(audio_preset_check(ota_fsm, ota_bytes, 0, &fe, &stock) == AudioPresetNotStock);
+    audio_preset_set_pin(ota_bytes, ota_sha);
+    CHECK(audio_preset_check(ota_fsm, ota_bytes, 0, &fe, &stock) == AudioPresetOk && fe == FsmOk && stock == 1 &&
+          !audio_preset_known_set());
+    ota_fsm[60] ^= 1;
+    CHECK(audio_preset_check(ota_fsm, ota_bytes, 0, &fe, &stock) == AudioPresetBadContainer && fe == FsmBadCrc);
+    audio_preset_set_pin(0, 0);
+    ota_fsm[60] ^= 1;
+    CHECK(audio_preset_check(ota_fsm, ota_bytes, 0, &fe, &stock) == AudioPresetNotStock);
 }
 
 static void testImage(const char *path)

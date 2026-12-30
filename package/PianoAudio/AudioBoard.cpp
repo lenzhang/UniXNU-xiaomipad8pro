@@ -766,6 +766,13 @@ bool presetPinned(AudioSessionOps &ops, int *noEsp)
     piano_fw_release(&gPresetFw);
     return false;
   }
+  const volatile PianoFirmwarePin *vp = &piano_fw_pianoaudio_fs19xx_pin;
+  const uint32_t pinnedSize = vp->size;
+  if (pinnedSize == gPresetFw.size) {
+    uint8_t pinnedSha[32];
+    for (unsigned i = 0; i < 32; ++i) pinnedSha[i] = vp->sha256[i];
+    audio_preset_set_pin(pinnedSize, pinnedSha);
+  }
   snprintf(gPresetText, sizeof gPresetText, "%s/%s from %s: %u bytes, the stock file (the pin's SHA-256)", PIANO_FW_DIR,
            piano_fw_pianoaudio_fs19xx_pin.path, piano_fw_source(gPresetFw.source), gPresetFw.size);
   piano_audio_log("preset: %s (%s)", gPresetText, gPresetFw.trail);

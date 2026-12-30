@@ -70,13 +70,27 @@ void audio_sha256(const void *data, uint32_t length, uint8_t digest[32])
 /* ab060b8476065bd789f327f7f8e724a2e17d94e93a85e2e8aa4b4954ce88b90e */
 const uint8_t audio_preset_sha256[32] = {0xab, 0x06, 0x0b, 0x84, 0x76, 0x06, 0x5b, 0xd7, 0x89, 0xf3, 0x27, 0xf7, 0xf8, 0xe7, 0x24, 0xa2,
                                          0xe1, 0x7d, 0x94, 0xe9, 0x3a, 0x85, 0xe2, 0xe8, 0xaa, 0x4b, 0x49, 0x54, 0xce, 0x88, 0xb9, 0x0e};
+static uint32_t gPresetPinBytes = AUDIO_PRESET_BYTES;
+static uint8_t gPresetPinSha256[32] = {0xab, 0x06, 0x0b, 0x84, 0x76, 0x06, 0x5b, 0xd7, 0x89, 0xf3, 0x27, 0xf7, 0xf8, 0xe7, 0x24, 0xa2,
+                                       0xe1, 0x7d, 0x94, 0xe9, 0x3a, 0x85, 0xe2, 0xe8, 0xaa, 0x4b, 0x49, 0x54, 0xce, 0x88, 0xb9, 0x0e};
+
+void audio_preset_set_pin(uint32_t bytes, const uint8_t sha256[32])
+{
+    if (!bytes || !sha256) {
+        gPresetPinBytes = AUDIO_PRESET_BYTES;
+        for (unsigned i = 0; i < 32; ++i) gPresetPinSha256[i] = audio_preset_sha256[i];
+        return;
+    }
+    gPresetPinBytes = bytes;
+    for (unsigned i = 0; i < 32; ++i) gPresetPinSha256[i] = sha256[i];
+}
 
 int audio_preset_is_stock(const uint8_t *data, uint32_t size)
 {
     uint8_t d[32];
-    if (!data || size != AUDIO_PRESET_BYTES) return 0;
+    if (!data || size != gPresetPinBytes) return 0;
     audio_sha256(data, size, d);
     unsigned diff = 0;
-    for (unsigned i = 0; i < 32; ++i) diff |= d[i] ^ audio_preset_sha256[i];
+    for (unsigned i = 0; i < 32; ++i) diff |= d[i] ^ gPresetPinSha256[i];
     return diff == 0;
 }

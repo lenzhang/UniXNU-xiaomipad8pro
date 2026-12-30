@@ -1791,6 +1791,8 @@ int NativeFile::prepare(unsigned slot, uint32_t sid, stream::Kind kind)
   }
   if (frameLogging()) note("firmware: step 30 available from %s uptime-us %llu", piano_fw_source(file.source), (unsigned long long)nowUs());
   gHw.fwFile = file;
+  const volatile PianoFirmwarePin *vp = &piano_fw_pianovideo_vpu35_4v_pin;
+  core.firmware.bindRuntimePin(&vp->size, vp->sha256);
   const int result = core.firmware.prepare();
   staged = !result;
   if (!wanted()) return -ECANCELED;

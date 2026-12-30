@@ -104,6 +104,13 @@ class VendorImagesTest(unittest.TestCase):
         self.assertEqual(problems(self.root, ['gpu']), [])
         path.write_bytes(b'short')
         self.assertEqual(len(problems(self.root, ['gpu'])), 1)
+        # Non-ELF zap image outside known sets is refused, while a valid ELF minor-OTA zap and valid >=64 B minor-OTA sqe.fw pass.
+        path.write_bytes(b'N' * 128)
+        self.assertEqual(len(problems(self.root, ['gpu'])), 1)
+        path.write_bytes(b'\x7fELF\x02\x01' + b'Z' * 140)
+        sqe = next(row for _, row in self.firmware['rows'](['gpu']) if row['file'].endswith('gen80000_sqe.fw'))
+        (self.root / 'firmware' / sqe['file']).write_bytes(b'minor-ota-sqe-microcode-' * 8)
+        self.assertEqual(problems(self.root, ['gpu']), [])
 
 
 if __name__ == '__main__':

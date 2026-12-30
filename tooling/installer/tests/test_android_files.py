@@ -405,6 +405,81 @@ class Android(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'do not hold aqe.fw'):
                     stock_firmware.collect(reader, known2, ['vpu.mbn', 'aqe.fw'])
 
+    def test_minor_ota_stock_firmware_fallback_and_structural_guards(self):
+        """A minor HyperOS 4/5 OTA that updates vpu35_4v.mbn, gen80000_sqe.fw and fs19xx.fsm beyond committed known-set
+        SHA-256 tables is accepted from the tablet's own read-only Android partitions and repinned in KC once structural
+        ELF/bounds checks pass, while corrupt non-ELF or truncated blobs are still rejected."""
+        try:
+            import assembly
+        except ImportError as error:
+            self.skipTest(str(error))
+
+        vpu_os4 = b'\x7fELF\x02\x01' + (b'os4-vpu-' * 32)
+        vpu_ota = b'\x7fELF\x02\x01' + (b'os406-minor-ota-vpu-' * 32)
+        sqe_os4 = b'os4-sqe-microcode-' * 8
+        sqe_ota = b'os406-minor-ota-sqe-microcode-' * 8
+        fsm_os4 = b'FSM-OS4-' * 16
+        fsm_ota = b'FSM-OS406-OTA-' * 16
+        zap_ota = b'\x7fELF\x02\x01' + (b'unit-zap-' * 16)
+        bt_ota = b'MBN-BT-RAMPATCH-' * 16  # non-ELF .mbn (BT rampatch)
+
+        os3 = dict(id='os3.0.303', short_name='os3', files=[
+            row('vpu35_4v.mbn', 'odm_a:/odm/firmware/vpu35_4v.mbn', b'\x7fELF' + b'3' * 120, pin='video'),
+            row('gen80000_sqe.fw', 'vendor_a:/vendor/firmware/gen80000_sqe.fw', b'3' * 120, pin='gpu-sqe'),
+            row('fs19xx.fsm', 'odm_a:/odm/firmware/fs19xx.fsm', fsm_os4, pin='audio-preset'),
+            row('gen80000_zap.mbn', 'odm_a:/odm/firmware/gen80000_zap.mbn', b'\x7fELF' + b'z' * 120, pin='gpu-zap', informational=True),
+            row('gngbtfw20.mbn', 'bluetooth_a:image/gngbtfw20.mbn', b'B' * 120, pin='bt-rampatch', informational=True),
+        ])
+        os4 = dict(id='os4.0.5', short_name='os4', files=[
+            row('vpu35_4v.mbn', 'odm_a:/odm/firmware/vpu35_4v.mbn', vpu_os4, pin='video'),
+            row('gen80000_sqe.fw', 'vendor_a:/vendor/firmware/gen80000_sqe.fw', sqe_os4, pin='gpu-sqe'),
+            row('fs19xx.fsm', 'odm_a:/odm/firmware/fs19xx.fsm', fsm_os4, pin='audio-preset'),
+            row('gen80000_zap.mbn', 'odm_a:/odm/firmware/gen80000_zap.mbn', b'\x7fELF' + b'Z' * 128, pin='gpu-zap', informational=True),
+            row('brhbtfw20.mbn', 'bluetooth_a:image/brhbtfw20.mbn', b'R' * 128, pin='bt-rampatch-20', informational=True),
+        ])
+
+        # Every single vendor/odm/bluetooth file on the tablet has a brand-new minor-OTA digest and size!
+        self.put('odm_a/firmware/vpu35_4v.mbn', vpu_ota)
+        self.put('vendor_a/firmware/gen80000_sqe.fw', sqe_ota)
+        self.put('odm_a/firmware/fs19xx.fsm', fsm_ota)
+        self.put('odm_a/firmware/gen80000_zap.mbn', zap_ota)
+        self.put('bluetooth_a/image/brhbtfw20.mbn', bt_ota)
+
+        fw = assembly.run_time_firmware
+        kc, tree = self.root / 'kc-ota.bin', self.root / 'tree-ota'
+        kc.write_bytes(
+            b'HEAD'
+            + fw.PIN.pack(fw.MAGIC, b'PianoVideo/vpu35_4v.mbn\0'.ljust(fw.PATH_BYTES, b'\0'),
+                          len(vpu_os4), 0, hashlib.sha256(vpu_os4).digest())
+            + b'MID'
+            + fw.PIN.pack(fw.MAGIC, b'PianoAudio/fs19xx.fsm\0'.ljust(fw.PATH_BYTES, b'\0'),
+                          len(fsm_os4), 0, hashlib.sha256(fsm_os4).digest())
+            + b'TAIL'
+        )
+        with mock.patch.object(stock_firmware, 'sets', lambda: [os3, os4]), \
+                stock_firmware.stock(self.shell) as reader:
+            known = stock_firmware.installed_set(reader)
+            self.assertEqual(known['id'], 'os4.0.5')
+            embedded = stock_firmware.collect(reader, known, ['qcom/gen80000_sqe.fw', 'gen80000_zap.mbn', 'brhbtfw20.mbn'])
+            self.assertEqual(embedded['qcom/gen80000_sqe.fw'], sqe_ota)
+            self.assertEqual(embedded['gen80000_zap.mbn'], zap_ota)
+            self.assertEqual(embedded['brhbtfw20.mbn'], bt_ota)
+            assembly.driver_files(kc, reader, known, tree)
+
+            pins = {p['path']: p for p in fw.kc_pins(kc)}
+            self.assertEqual((pins['PianoVideo/vpu35_4v.mbn']['size'], pins['PianoVideo/vpu35_4v.mbn']['sha256']),
+                             (len(vpu_ota), hashlib.sha256(vpu_ota).hexdigest()))
+            self.assertEqual((pins['PianoAudio/fs19xx.fsm']['size'], pins['PianoAudio/fs19xx.fsm']['sha256']),
+                             (len(fsm_ota), hashlib.sha256(fsm_ota).hexdigest()))
+
+            # Corrupt non-ELF vpu35_4v.mbn or oversized fs19xx.fsm is still rejected.
+            self.put('odm_a/firmware/vpu35_4v.mbn', b'NOT_AN_ELF_HEADER' * 16)
+            with self.assertRaisesRegex(ValueError, 'do not hold vpu35_4v.mbn'):
+                stock_firmware.collect(reader, known, ['vpu35_4v.mbn'])
+            self.put('odm_a/firmware/fs19xx.fsm', b'X' * ((64 << 10) + 1))
+            with self.assertRaisesRegex(ValueError, 'do not hold fs19xx.fsm'):
+                stock_firmware.collect(reader, known, ['fs19xx.fsm'])
+
 
 if __name__ == '__main__':
     unittest.main()

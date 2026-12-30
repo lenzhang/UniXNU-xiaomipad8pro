@@ -30,6 +30,7 @@ using ppnum_t = unsigned int;
 #include <string>
 #include <vector>
 #include <CommonCrypto/CommonDigest.h>
+#include "PianoFirmware.h"
 #include "VideoBringup.h"
 #include "VideoDirect.h"
 #include "VideoEncodeContract.h"
@@ -1433,6 +1434,26 @@ static void testFirmwareRefusals()
     x.m->f.noFile = true;
     CHECK(x.b->firmware.load() == kErrFwFile && x.b->fst.failedStep == kStepFwFile && x.m->calls.empty() && x.m->allOff());
     CHECK(x.m->logged("PianoVideo/vpu35_4v.mbn not loaded") && x.m->logged("stage the owner's copy"));
+  }
+  {   // minor HyperOS OTA vpu35_4v.mbn repinned in KC via PianoFw1: accepted and PAS-authenticated, while 1-byte corruption is refused
+    Run x;
+    x.m->image.resize(0x2500, 0x5a);   // new minor-OTA byte length and SHA-256 not in os3.0.303 or os4.0.5
+    const Pin ota = pinOf(x.m->image);
+    x.b->firmware.pinBytes = kFirmwareBytes;
+    x.b->firmware.pinSha = kFirmwareSha256;
+    CHECK(x.b->firmware.load() == kErrFwPin && x.m->calls.empty());
+    PianoFirmwarePin repinned = {PIANO_FW_PIN_MAGIC_INIT, "PianoVideo/vpu35_4v.mbn", uint32_t(ota.bytes), 0, {}};
+    std::memcpy(repinned.sha256, ota.sha, 32);
+    const volatile PianoFirmwarePin *vp = &repinned;
+    x.b->firmware.bindRuntimePin(&vp->size, vp->sha256);
+    CHECK(x.powerOn() == kOk);
+    CHECK(x.b->firmware.load() == kOk);
+    CHECK(x.b->firmware.unload() == kOk);
+    CHECK(x.b->off() == kOk);
+    quiet(*x.m, "V2 repinned minor-OTA");
+    x.m->calls.clear();
+    x.m->image[0x1100] ^= 1;
+    CHECK(x.b->firmware.load() == kErrFwPin && x.b->fst.failedStep == kStepFwPin && x.m->calls.empty());
   }
 }
 

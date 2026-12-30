@@ -20,9 +20,11 @@ void audio_sha256_update(AudioSha256 *s, const void *data, uint32_t length);
 void audio_sha256_final(AudioSha256 *s, uint8_t digest[32]);
 void audio_sha256(const void *data, uint32_t length, uint8_t digest[32]);
 
-/* The stock preset foursemi/piano/fs19xx.fsm: 4348 bytes, sha256 ab060b84...b90e. */
+/* The stock preset foursemi/piano/fs19xx.fsm: 4348 bytes, sha256 ab060b84...b90e (or the KC's repinned tablet stock preset). */
 #define AUDIO_PRESET_BYTES 4348u
 extern const uint8_t audio_preset_sha256[32];
+/* Bind the run-time KC PianoFw1 pin for fs19xx.fsm (0 / null restores the default build pin). */
+void audio_preset_set_pin(uint32_t bytes, const uint8_t sha256[32]);
 /* 1 when data is that file. */
 int audio_preset_is_stock(const uint8_t *data, uint32_t size);
 

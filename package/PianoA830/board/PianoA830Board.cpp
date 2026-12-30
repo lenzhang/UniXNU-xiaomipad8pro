@@ -65,21 +65,29 @@ const uint32_t socIds[] = PIANO_GPU_SOC_IDS;
 
 // The pin an image carries into S0 (S0 hashes the embedded bytes and compares against this): the build pin when the
 // embedded image is exactly the build-pinned file (today's default), otherwise the active known set's (piano-fwset,
-// default os3; selected in piano_a830_board_start) row for the name when the image is exactly that row's identity.
-// A KC whose staged images are another set's files then validates under piano-fwset even though it was compiled with
-// the OS3 pins; the loud line names the file and the set. In no set: the build pin stands and S0 refuses the unknown
-// hash loudly exactly as today (nothing is added to S0 here).
+// default os3; selected in piano_a830_board_start) row for the name when the image is exactly that row's identity,
+// otherwise the embedded image's own digest when a non-empty stock firmware binary was linked into the trust-cached
+// Boot KC from a newer minor HyperOS OTA on the tablet (while weak zero-length no-firmware defaults keep the build
+// pin so S0 refuses boot cleanly without firmware).
 Adreno830Firmware image(const char *name, const uint8_t *bytes, uint64_t length, const uint8_t (&pin)[32])
 {
   Adreno830Firmware firmware = {bytes, length, {}};
   uint8_t digest[32];
   NativeAdrenoSha256::hash(bytes, size_t(length), digest);   // the embedded image, hashed once at board build
+  const bool isBuildPin = memcmp(digest, pin, 32) == 0;
   const PianoFwSet *set = piano_fwset_active();
-  const PianoFwPin *row = memcmp(digest, pin, 32) == 0 ? nullptr
-                              : (piano_fwset_match(set, name, uint32_t(length), digest) ? piano_fwset_pin(set, name) : nullptr);
-  if (row) piano_a830_note("piano-gpu: %s %llu B is the %s known set, not the build pin", name,
-                           (unsigned long long)length, set->id);
-  const uint8_t *carried = row ? row->sha : pin;
+  const PianoFwPin *row = isBuildPin ? nullptr
+                                     : (piano_fwset_match(set, name, uint32_t(length), digest) ? piano_fwset_pin(set, name) : nullptr);
+  const uint8_t *carried = pin;
+  if (row) {
+    piano_a830_note("piano-gpu: %s %llu B is the %s known set, not the build pin", name,
+                    (unsigned long long)length, set->id);
+    carried = row->sha;
+  } else if (!isBuildPin && length > 0) {
+    piano_a830_note("piano-gpu: %s %llu B embedded from tablet stock firmware (sha256 %02x%02x%02x%02x...)", name,
+                    (unsigned long long)length, digest[0], digest[1], digest[2], digest[3]);
+    carried = digest;
+  }
   for (unsigned i = 0; i < 32; ++i) firmware.sha256[i] = carried[i];
   return firmware;
 }

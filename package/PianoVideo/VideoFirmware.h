@@ -111,9 +111,19 @@ class Firmware {
   Firmware(O &ops, FwState &st) : ops(ops), st(st) {}
   O &ops;
   FwState &st;
-  // The pin (the kernel never changes it; the host tests point it at their synthetic image's own size and SHA-256).
+  // The pin (bound at run time from the KC's repinnable PianoFw1 struct; the host tests point it at their synthetic image's own size and SHA-256).
   uint64_t pinBytes = kFirmwareBytes;
   const uint8_t *pinSha = kFirmwareSha256;
+  uint8_t pinnedShaBuf[32] = {};
+
+  void bindRuntimePin(const volatile uint32_t *runtimeSize, const volatile uint8_t *runtimeSha)
+  {
+    const uint32_t n = runtimeSize ? *runtimeSize : 0;
+    if (!n || !runtimeSha) return;
+    for (unsigned i = 0; i < 32; ++i) pinnedShaBuf[i] = runtimeSha[i];
+    pinBytes = n;
+    pinSha = pinnedShaBuf;
+  }
 
   int fail(int stepNo, int error)
   {

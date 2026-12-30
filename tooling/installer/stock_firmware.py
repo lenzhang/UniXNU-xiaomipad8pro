@@ -213,6 +213,13 @@ def sets():
     return [json.loads(path.read_text()) for path in sorted(SETS.glob('*.json'))]
 
 
+MAX_STOCK_FIRMWARE_BYTES = 32 << 20
+MAX_PINNED_FIRMWARE_BYTES = 16 << 20
+MAX_FSM_PRESET_BYTES = 64 << 10
+MIN_STOCK_FIRMWARE_BYTES = 64
+ELF_STOCK_NAMES = frozenset({'vpu35_4v.mbn', 'vpu35_4v_unsigned.mbn', 'gen80000_zap.mbn'})
+
+
 def matches(row, data):
     return data is not None and len(data) == row['bytes'] and hashlib.sha256(data).hexdigest() == row['sha256']
 
@@ -221,6 +228,22 @@ def _row_matches(row, data):
     if data is None or not row:
         return False
     return len(data) == row['bytes'] if row.get('informational') else matches(row, data)
+
+
+def _stock_blob_valid(name, data):
+    """Structural sanity and bounds check for a vendor firmware binary read from the tablet's own read-only Android
+    partitions when a minor HyperOS OTA updated its digest beyond our committed known-set tables."""
+    if not data:
+        return False
+    size = len(data)
+    if name == 'fs19xx.fsm':
+        return 0 < size <= MAX_FSM_PRESET_BYTES
+    limit = MAX_PINNED_FIRMWARE_BYTES if name == 'vpu35_4v.mbn' else MAX_STOCK_FIRMWARE_BYTES
+    if not (MIN_STOCK_FIRMWARE_BYTES <= size <= limit):
+        return False
+    if name in ELF_STOCK_NAMES or name.endswith(('.elf', '.mdt')):
+        return data[:4] == b'\x7fELF'
+    return True
 
 
 def installed_set(reader):
@@ -259,6 +282,23 @@ def installed_set(reader):
     if any(scores):
         best = max(range(len(known)), key=lambda idx: scores[idx])
         return dict(known[best])
+
+    # Future OTA fallback: every vendor/odm digest is newer than our known sets, but all expected stock firmware files
+    # exist and pass structural checks at their vendor/odm paths on the tablet.
+    present_sets = []
+    for idx, files in enumerate(rows):
+        super_rows = [row for key, row in sorted(files.items()) if in_super(key[1])]
+        if super_rows and all(_stock_blob_valid(row['name'], cached_read(row)) for row in super_rows):
+            extra = sum(
+                1 for row in known[idx].get('files', ())
+                if row.get('path') and not in_super(row['path']) and _stock_blob_valid(row['name'], cached_read(row))
+            )
+            present_sets.append((len(super_rows), extra, idx))
+    if present_sets:
+        best = max(present_sets)[2]
+        print(f'stock_firmware: all vendor/odm digests are newer than known sets; falling back to {known[best]["id"]}',
+              flush=True)
+        return dict(known[best])
     raise ValueError('The Android on this tablet is none this version knows (' + ', '.join(one['id'] for one in known) +
                      '): its drivers\' files cannot be told apart. Update or restore Android and try again')
 
@@ -295,6 +335,17 @@ def collect(reader, known, names, digests=()):
                 if matched_data is None:
                     matched_data = data
                 scores[idx] += 1
+        if matched_data is None:
+            for row in candidate_rows:
+                if not row:
+                    continue
+                data = cached_read(row)
+                if _stock_blob_valid(row['name'], data):
+                    matched_data = data
+                    sha = hashlib.sha256(data).hexdigest()
+                    print(f'stock_firmware: accepted tablet stock {key} ({len(data)} B, sha256 {sha[:16]}...)',
+                          flush=True)
+                    break
         if matched_data is None:
             missing.append(key)
         else:
