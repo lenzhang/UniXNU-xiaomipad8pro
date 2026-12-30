@@ -2198,6 +2198,40 @@ def _worker_run(spec):
         spec['mode'] = 'install'
         spec['layout'] = 'android-macos'
 
+    if action == 'sim9_every_hyperos':
+        # The packed installer's complete device check on every official HyperOS there is data for, and on one that does not exist yet.
+        import hyperos_builds
+        builds = hyperos_builds.official()
+        later = 'a later HyperOS'
+        builds[later] = hyperos_builds.future(builds)
+        parts_dir, refused_builds = vt.root / 'dev/disk/by-partlabel', []
+        for number, (build, images) in enumerate(builds.items()):
+            for verification in (True, False):
+                hyperos_builds.write(parts_dir, build, images, vt.boot('vendor_boot_a'), verification, absent=('later_ext',))
+                try:
+                    with mock.patch.object(slots, 'LocalFastboot', VirtualFastboot):
+                        vt.slots = slots.report(shell)
+                    app_check = tablet.TabletInstaller('install', 'android-macos', 'zh_CN', shell, fb,
+                                                       work=vt.root / f'work-build-{number}-{int(verification)}', assembly=assembly_dict)
+                    app_check.connect()
+                    app_check.check_slot(True, False, esp={})
+                    tablet.plan(app_check.table, 'android-macos', {})
+                except (ValueError, RuntimeError, SystemExit) as exc:
+                    refused_builds.append(f'{build} (verification {"on" if verification else "off"}): {str(exc)[:160]}')
+        assert not refused_builds, 'a healthy tablet is refused: ' + '; '.join(refused_builds)
+        assert vt.log == [], f'the device check wrote to disk: {vt.log}'
+
+        # The later one's firmware: other contents than every known set, and nothing but the GPU's files where they were.
+        gpu = [r for r in stock_firmware.sets()[-1]['files'] if r['name'].startswith('gen80000_') and r.get('path')]
+        gpu_files = {r['path']: (b'\x7fELF' if r['name'].endswith('.mbn') else b'') + b'later firmware ' * 9 for r in gpu}
+
+        @contextmanager
+        def later_stock(_sh):
+            yield types.SimpleNamespace(read=lambda r: gpu_files.get(r['path']))
+        with mock.patch.object(assembly.stock_firmware, 'stock', later_stock):
+            assembly.check_firmware(shell)
+        spec['action'] = 'run_installer'   # and the whole installation on it
+
     if action == 'prepare_custom_4os':
         # Split windows_data -> windows_msr + windows_c + windows_winre, populate EFI/Microsoft & OS markers
         import layout as layout_mod
@@ -3354,6 +3388,36 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
             elapsed_s=round(time.monotonic() - t0, 3),
         )
 
+    def sim9():
+        t0 = time.monotonic()
+        problems = []
+        t9_root = rel.temp_root / 'sim9-tablet'
+        t9_root.mkdir(parents=True)
+        with make_net() as net:
+            r9 = _run_sim_subprocess(runtime, dict(
+                runtime_root=str(runtime),
+                tablet_root=str(t9_root),
+                mock_port=net.port,
+                cmdline=cur_cmdline,
+                action='sim9_every_hyperos',
+                mode='install',
+                layout='android-macos',
+            ))
+        if not r9.get('ok'):
+            problems.append(f'Device check on every HyperOS build failed: {r9.get("error")}')
+        else:
+            if not r9.get('hooked_boot_a'):
+                problems.append('Sim9 install on a later HyperOS did not hook boot_a')
+            if (r9.get('macos_version') or {}).get('version') != cur_ver:
+                problems.append(f'Sim9 macOS version {(r9.get("macos_version") or {}).get("version")!r} != {cur_ver!r}')
+        return dict(
+            id='Sim9',
+            title='Every official HyperOS build and a later unknown one pass the device check and install',
+            ok=not problems,
+            problems=problems,
+            elapsed_s=round(time.monotonic() - t0, 3),
+        )
+
     with ThreadPoolExecutor(8) as pool:
         f1 = pool.submit(sim1)
         f2 = pool.submit(sim2)
@@ -3363,14 +3427,15 @@ def run_part_b(rel, prev_rel=None, strict_zero_proxy=False):
         f6 = pool.submit(sim6)
         f7 = pool.submit(sim7)
         f8 = pool.submit(sim8)
+        f9 = pool.submit(sim9)
         s6_res, zero_proxy_gaps = f6.result()
-        results = [f1.result(), f2.result(), f3.result(), f4.result(), f5.result(), s6_res, f7.result(), f8.result()]
+        results = [f1.result(), f2.result(), f3.result(), f4.result(), f5.result(), s6_res, f7.result(), f8.result(), f9.result()]
 
     return results, zero_proxy_gaps
 
 
 def rehearse(dist_dir, prev_dist_dir=None, kc_path=None, strict_zero_proxy=False, bundles_dir=None):
-    """Run Part A (7 gates / 12 pitfall checks) and Part B (8 virtual tablet simulations) and return report dict."""
+    """Run Part A (7 gates / 12 pitfall checks) and Part B (9 virtual tablet simulations) and return report dict."""
     from concurrent.futures import ThreadPoolExecutor
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix='piano-rehearse-') as tmp:
