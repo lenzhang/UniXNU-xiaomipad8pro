@@ -178,8 +178,10 @@ class Environment:
         """Stop before anything is written when files of SIZES do not fit on the ESP beside what it holds."""
         disk = os.statvfs(root)
         blocks = 2 + sum(-(-size // disk.f_frsize) for size in sizes)   # and their directory and the new menu
-        need(blocks <= disk.f_bavail, f'The new installation environment takes {blocks * disk.f_frsize >> 20} MiB on the EFI volume, which '
-             f'has {disk.f_bavail * disk.f_frsize >> 20} MiB free; the one there stays as it is')
+        takes, free = blocks * disk.f_frsize >> 20, disk.f_bavail * disk.f_frsize >> 20
+        need(blocks <= disk.f_bavail, f'EFI 分区空间不足：新的安装环境需要 {takes} MiB，只剩 {free} MiB；原有的保持不变。请删掉该分区上自己放的文件再试 / '
+             f'The new installation environment takes {takes} MiB on the EFI volume, which has {free} MiB free; the one there stays as it is. '
+             'Delete files of your own there and try again')
 
     @staticmethod
     def drop_envs(root, *kept):

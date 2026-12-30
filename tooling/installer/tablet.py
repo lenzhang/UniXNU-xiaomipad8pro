@@ -176,6 +176,15 @@ GPT_CHANGED = ('分区表在检查之后变了（安装程序还没有改分区�
 GPT_WRITTEN_WRONG = ('写入的分区表读回后与计划不一致，安装已停止：请不要拔线，直接重新运行安装程序；仍然出现时，用官方完整线刷包恢复澎湃 OS（切勿选择 lock） / '
                      'The partition table that was written reads back differently, and the installation stopped: start the installer again; '
                      'if this comes back, flash the official full HyperOS package (never "lock")')
+READS_BACK = ('写入 EFI 分区的 {0} 读回后不一致，安装已停止：请重新启动安装程序再试 / {0} reads back differently, and the installation stopped: start '
+              'the installer again and retry')
+NO_BACKUP = ('EFI 分区里没有原始安卓的备份（未写入任何数据）：请刷官方完整包恢复澎湃 OS（切勿选择 lock） / The ESP holds no backup of the original '
+             'Android (nothing was written): flash the official full HyperOS package (never "lock")')
+NOT_FROM_BACKUP = ('{0}（未写入任何数据）：请刷官方完整包恢复澎湃 OS（切勿选择 lock） / {1} (nothing was written): flash the official full HyperOS '
+                   'package (never "lock")')
+NO_IDENTITY = ('EFI 分区里没有可读的本机标识，更新和重装都要靠它保留你的钥匙串（未写入任何数据）：请先在 macOS 里备份文件，再选择“安装”（会清空 macOS） / '
+               'The EFI volume holds no readable identity of this tablet, which an update and a reinstallation keep (nothing was written). '
+               'Back up your files in macOS, then choose install, which erases macOS')
 STORAGE_IN_USE = (
     '平板存储仍被上一次操作占用（本次未写入任何数据）：请关机后重新启动安装器再试。 / '
     'The storage is still in use by an earlier step (nothing was written this time): power off, start the installer again and retry'
@@ -383,7 +392,9 @@ class TabletInstaller(Environment):
         if self.esp_checked:
             return
         # The kernel must see the planned ESP here. An exclusive open excludes mounted filesystems during repair.
-        need(self.path(self.fb.device(ESP_NAME)).samefile(self.path(device)), 'The kernel sees the ESP on another partition')
+        need(self.path(self.fb.device(ESP_NAME)).samefile(self.path(device)), 
+             'EFI 分区与内核看到的不一致：请关机后重新启动安装程序再试 / The kernel sees the ESP on another partition: power off, start the '
+             'installer again and retry', 'esp-device')
         claim = os.open(self.path(device), os.O_RDONLY | os.O_EXCL)
         try:
             # fsck.fat returns 1 when it corrected errors.
@@ -394,8 +405,9 @@ class TabletInstaller(Environment):
 
     def need_writable(self, root):
         if os.statvfs(root).f_flag & os.ST_RDONLY:
-            raise RuntimeError('ESP is read-only. The kernel logged: ' +
-                               self.channel.run("dmesg | grep -E 'FAT-fs|I/O error' | tail -n 3"))
+            raise RuntimeError('EFI 分区变成只读，写不进去：请关机后重新启动安装程序再试 / ESP is read-only: power off, start the installer '
+                               'again and retry. The kernel logged: ' +
+                               self.channel.run("dmesg | grep -E 'FAT-fs|I/O error' | tail -n 3 || true"))
 
     @contextmanager
     def esp(self, write=False, table=None):
@@ -529,11 +541,15 @@ class TabletInstaller(Environment):
         want_keep = policy['default_keep'] if self.keep_shared is None else bool(self.keep_shared)
         if want_keep:
             return with_nvram(self.table), None
-        need(policy['can_merge'], policy['reason'] or 'shared_data cannot be merged safely on this partition layout')
-        need(policy['mount_ok'], 'shared_data could not be mounted read-only to check for user files; keep Shared or back it up')
+        keep = '未写入任何数据，请返回并选择保留 Shared', 'nothing was written, go back and choose Keep Shared'
+        need(policy['can_merge'], f'Shared 分区无法安全合并（{keep[0]}） / ' +
+             (policy['reason'] or 'shared_data cannot be merged safely on this partition layout') + f' ({keep[1]})', 'shared-merge')
+        need(policy['mount_ok'], f'Shared 分区打不开，无法确认里面有没有你的文件（{keep[0]}） / shared_data could not be mounted read-only to '
+             f'check for user files ({keep[1]})', 'shared-mount')
         need(policy['user_bytes'] <= MAX_SHARED_MIGRATE_BYTES,
+             f'Shared 里有 {policy["user_bytes"] >> 20} MiB 你的文件，超过可自动搬移的 {MAX_SHARED_MIGRATE_BYTES >> 20} MiB（{keep[0]}，或先移走文件） / '
              f'Shared holds {policy["user_bytes"] >> 20} MiB of user files (> {MAX_SHARED_MIGRATE_BYTES >> 20} MiB safe migration '
-             'limit); move those files or choose Keep Shared')
+             f'limit) ({keep[1]}, or move those files first)', 'shared-files', mib=policy['user_bytes'] >> 20)
         migrated_tar = self.work / SHARED_MIGRATED_TAR
         migrated_tar.unlink(missing_ok=True)
         if policy['has_user_files']:
@@ -753,7 +769,7 @@ class TabletInstaller(Environment):
         layout = self.installed_layout()
         esp = self.read_esp()
         need(layout is None or 'android' in LAYOUT_SYSTEMS.get(layout, ()) or 'android' in esp.get('menu', ()),
-             'Android is not installed on this tablet')
+             '平板上没有安装安卓 / Android is not installed on this tablet', 'no-android', layout=layout)
         if layout is not None:
             dev = self.path('/dev/disk/by-partlabel/boot_a')
             whole, hooked = self.inspect_boot(dev) if dev.exists() else (False, None)
@@ -835,7 +851,7 @@ class TabletInstaller(Environment):
             dst.flush()
             os.fsync(dst.fileno())
         staged.replace(target)
-        need(digest(target) == want, f'{rel} reads back differently')
+        need(digest(target) == want, READS_BACK.format(rel), 'esp-file', file=rel)
 
     def put_bytes(self, root, rel, data):
         if self.work.is_dir():
@@ -857,7 +873,7 @@ class TabletInstaller(Environment):
             dst.flush()
             os.fsync(dst.fileno())
         staged.replace(target)
-        need(digest(target) == want, f'{rel} reads back differently')
+        need(digest(target) == want, READS_BACK.format(rel), 'esp-file', file=rel)
 
     def put_state(self, root):
         self.put_bytes(root, STATE, json.dumps(self.state, indent=2).encode() + b'\n')
@@ -896,7 +912,8 @@ class TabletInstaller(Environment):
         for name in TRIPLET:
             size = re.search(r'^' + name + r' (\d+)$', text, re.M)
             sha = re.search(r'^([a-f0-9]{64})\s+/dev/disk/by-partlabel/' + name + r'$', text, re.M)
-            need(size and sha, f'Missing full-partition identity for {name}')
+            need(size and sha, f'无法读取 {name} 分区（未写入任何数据）：请关机后重新启动安装程序再试 / Missing full-partition identity for {name} '
+                 '(nothing was written): power off, start the installer again and retry', 'boot-partition-read', name=name)
             result[name] = {'bytes': int(size[1]), 'sha256': sha[1]}
         return result
 
@@ -998,7 +1015,8 @@ class TabletInstaller(Environment):
         5a) rooted/modified Android boot_a or boot_b (hooks Android kernel without restore-android backup), or
         5b) standalone UEFI boot_a for non-Android layouts when no Android kernel exists anywhere on the tablet."""
         info, backup = self.boot_info(), self.work / 'backup'
-        need(not backup.exists(), 'This session has made a backup already; restart the tablet and try again')
+        need(not backup.exists(), '本次启动已经做过一次备份：请重启平板再试 / This session has made a backup already; restart the '
+             'tablet and try again', 'backup-exists')
         backup.mkdir(parents=True)
         self.channel.run('sgdisk --backup=/run/gpt.bin ' + CFG['disk'])
         self.channel.download('/run/gpt.bin', backup / 'gpt.bin')
@@ -1010,7 +1028,8 @@ class TabletInstaller(Environment):
             path = current / (name + '.img')
             self.channel.download('/dev/disk/by-partlabel/' + name, path)
             need(path.stat().st_size == info[name]['bytes'] and digest(path) == info[name]['sha256'],
-                 f'Incomplete {name} backup; refusing writes')
+                 f'{name} 两次读出的内容不一致（未写入任何数据）：请关机后重新启动安装程序再试 / Incomplete {name} backup; refusing writes '
+                 '(nothing was written): power off, start the installer again and retry', 'backup-read', name=name)
         self.android_kernel_boot = None
         original = source = None
         slot_b_dir = self.work / 'slot-b-triplet'
@@ -1049,7 +1068,9 @@ class TabletInstaller(Environment):
         record = {}
         for name in TRIPLET if original else ():
             path = android / (name + '.img')
-            need((original / path.name).stat().st_size == info[name]['bytes'], f'The backup\'s {name} has another size')
+            need((original / path.name).stat().st_size == info[name]['bytes'], f'备份里的 {name} 大小不对（未写入任何数据）：请先刷官方完整包（切勿选择 lock），再重新安装 / '
+                 f'The backup\'s {name} has another size (nothing was written): flash the official full package (never "lock"), then '
+                 'install again', 'backup-size', name=name)
             shutil.copyfile(original / path.name, path)
             record[name] = {'bytes': path.stat().st_size, 'sha256': digest(path)}
         (backup / 'backup.json').write_text(json.dumps(dict(
@@ -1080,7 +1101,7 @@ class TabletInstaller(Environment):
         target = self.work / 'esp-backup'
         shutil.rmtree(target, ignore_errors=True)
         with self.esp() as root:
-            need((root / BACKUP / 'backup.json').is_file(), 'The ESP holds no backup of the original Android')
+            need((root / BACKUP / 'backup.json').is_file(), NO_BACKUP, 'no-backup')
             shutil.copytree(root / BACKUP, target)
         return target, json.loads((target / 'backup.json').read_text())
 
@@ -1159,13 +1180,16 @@ class TabletInstaller(Environment):
         """Check that BACKUP is whole and this tablet's. The table Android goes back to: the saved one or, when macOS was
         already on the disk as it was saved, the stock one. The protected entries stay as they are, as an Android update
         changes their types and flags."""
-        need(record['serial'] == self.args.serial and record['disk_guid'] == self.table.guid, 'Backup belongs to a different tablet or disk')
-        need(digest(backup / 'table.txt') == record['table_sha256'], 'GPT backup differs from saved record')
+        need(record['serial'] == self.args.serial and record['disk_guid'] == self.table.guid, 
+             NOT_FROM_BACKUP.format('备份属于另一台平板或另一块存储', 'Backup belongs to a different tablet or disk'), 'backup-owner')
+        need(digest(backup / 'table.txt') == record['table_sha256'],
+             NOT_FROM_BACKUP.format('备份里的分区表已损坏', 'GPT backup differs from saved record'), 'backup-table')
         saved = parse((backup / 'table.txt').read_text())
         kind = validate(saved)
         kept = len(board.PROTECTED)
         place = lambda table: [(p.number, p.first, p.last, p.name, p.guid) for p in table.parts[:kept]]  # noqa: E731
-        need(place(saved) == place(self.table), 'Protected partitions differ from backup')
+        need(place(saved) == place(self.table),
+             NOT_FROM_BACKUP.format('系统分区的位置与备份时不同', 'Protected partitions differ from backup'), 'backup-partitions')
         saved.parts[:kept] = self.table.parts[:kept]
         target = stock(saved) if kind.endswith('macos') else saved
         if target.last != self.table.last:
@@ -1186,19 +1210,22 @@ class TabletInstaller(Environment):
             note('boot-is-androids-own')   # its full package put it there, with the boot partitions that go with it
             return None
         images = self.args.android_backup or backup / 'android'
-        need(self.args.android_backup or record.get('android_source'), 'The backup holds no original Android boot')
+        need(self.args.android_backup or record.get('android_source'), 
+             NOT_FROM_BACKUP.format('备份里没有原始安卓启动镜像', 'The backup holds no original Android boot'), 'backup-no-boot')
         for name in TRIPLET:
             path = images / (name + '.img')
             need(path.is_file() and path.stat().st_size == record['current'][name]['bytes'],
-                 f'{path} is not an image of the whole partition')
+                 NOT_FROM_BACKUP.format(f'{path.name} 不是完整的分区镜像', f'{path.name} is not an image of the whole partition'),
+                 'backup-image', name=name, bytes=path.stat().st_size if path.is_file() else 0)
             need(self.args.android_backup or digest(path) == record['android'][name]['sha256'],
-                 'Original Android triplet backup differs')
+                 NOT_FROM_BACKUP.format('备份的安卓启动镜像已损坏', 'Original Android triplet backup differs'), 'backup-image', name=name)
         vendor = images / 'vendor_boot_a.img'
         fits = self.wanted == '-' or slots.goes_with(vendor, self.wanted) or \
             digest(vendor) == digest(self.path('/dev/disk/by-partlabel/vendor_boot_a'))
         need(fits,
-             'Android was updated after this backup was made, and the boot images in the backup do not fit the updated system; '
-             'nothing was written')
+             NOT_FROM_BACKUP.format('备份之后安卓更新过，备份的启动镜像与现在的系统不匹配',
+                                    'Android was updated after this backup was made, and the boot images in the backup do not fit the '
+                                    'updated system'), 'backup-older-than-android')
         if self.wanted == '-':
             print('Verification is off, so whether these boot images fit the installed Android could not be checked. '
                   'If it does not start, flash its full package', flush=True)
@@ -1249,8 +1276,7 @@ class TabletInstaller(Environment):
         with self.esp() as root:
             menu = menu_config.adopt((root / MENU).read_bytes().decode()) if (root / MENU).is_file() else ''
             data = self.installed_identity(root, menu and menu_config.macos_folder(menu))
-        need(data is not None, 'The EFI volume holds no readable identity of this tablet, which a reinstallation of macOS keeps; nothing was '
-             'written. Choose install')
+        need(data is not None, NO_IDENTITY, 'identity')
         self.adopt_identity(data, True)
         if menu:
             (self.work / 'kept').mkdir(exist_ok=True)
@@ -1323,8 +1349,10 @@ class TabletInstaller(Environment):
         """Stop before anything is written when FILES do not fit on the volume at ROOT beside what it holds."""
         disk = os.statvfs(root)
         blocks = 8 + sum(-(-Path(path).stat().st_size // disk.f_frsize) for path in files)   # and their directories
-        need(blocks <= disk.f_bavail, f'This version\'s files take {blocks * disk.f_frsize >> 20} MiB on {root.name.removeprefix("setup-")}, '
-             f'which has {disk.f_bavail * disk.f_frsize >> 20} MiB free; the installed version stays as it is')
+        name, takes, free = root.name.removeprefix('setup-'), blocks * disk.f_frsize >> 20, disk.f_bavail * disk.f_frsize >> 20
+        need(blocks <= disk.f_bavail, f'{name} 分区空间不足：新版本需要 {takes} MiB，只剩 {free} MiB；已安装的版本保持不变。请在 macOS 里删掉该分区上'
+             f'自己放的文件再试 / This version\'s files take {takes} MiB on {name}, which has {free} MiB free; the installed version stays as it '
+             'is. Delete files of your own there and try again', 'room', volume=name, takes=takes, free=free)
 
     def make_room(self, root, files):
         try:
@@ -1497,12 +1525,14 @@ class TabletInstaller(Environment):
                                                  self.work / 'boot-target.img', live if whole else None)
         else:
             need('android' not in LAYOUT_SYSTEMS.get(layout_name, ()),
+                 '上次写 boot_a 时中断了，EFI 分区里也没有原始备份：请用 fastboot 刷回官方包里的 boot.img，再重新安装 / '
                  'Writing boot_a was cut short, and the EFI volume holds no backup of the original one: write the '
-                 'stock boot image with fastboot and try again')
+                 'stock boot image with fastboot and try again', 'boot-cut-short')
             target = hook['seal_standalone_boot'](self.outputs['uefi'], self.work / 'boot-target.img',
                                                   avb_sources=refs, capacity=capacity)
         need(Path(target).stat().st_size == capacity,
-             f'Hooked boot_a image ({Path(target).stat().st_size} B) differs from boot_a ({capacity} B)')
+             f'新的启动镜像与 boot_a 分区大小不一致（boot_a 未改动）：请保存日志并反馈 / Hooked boot_a image ({Path(target).stat().st_size} B) differs '
+             f'from boot_a ({capacity} B) (boot_a was not changed): save the log and report it', 'boot-size')
         self.fb.flash('boot_a', target)
 
     def finish(self):
@@ -1573,9 +1603,11 @@ class TabletInstaller(Environment):
         resumed = self.resumed = self.state is not None
         if keep and not resumed:
             need(self.installed_layout() is not None and esp.get('identity'),
-                 'macOS is not installed here; choose install')
+                 '没有找到可重装的 macOS（未写入任何数据）：请选择“安装” / macOS is not installed here; choose install (nothing was written)',
+                 'no-macos', layout=self.installed_layout())
             self.args.layout = self.args.layout or self.installed_layout()
-            need(self.args.layout == self.installed_layout(), 'Reinstalling macOS keeps the installed layout')
+            need(self.args.layout == self.installed_layout(), '重装 macOS 会保留现有分区：请返回重新选择 / Reinstalling macOS keeps the '
+                 'installed layout: go back and choose again', 'layout-changed')
         need(self.args.layout in LAYOUT_SYSTEMS, 'Choose a layout')
         need(self.region in account_recipe.REGIONS, 'Choose a region')
         if resumed:
@@ -1784,10 +1816,12 @@ class TabletInstaller(Environment):
             if not system.set_aside([assembly['BESIDE'], assembly['SCRATCH']]):
                 free = sorted((blocks * PAGE for _, blocks in system.free_runs()), reverse=True) + [0, 0]
                 total, first, second = (f'{size * 10 // GIB / 10} GiB' for size in (sum(free), *free[:2]))
-                raise ValueError(
-                    f'This version changes macOS{" " + change["from"] if change["from"] else ""} to {change["to"]}, which takes two '
+                raise Refusal(
+                    f'这个版本要更换 macOS，需要两块各 {change["gib"]} GiB 的连续空间；现在共剩 {total}，最大的两块是 {first} 和 {second}。请在 macOS 里'
+                    f'删掉一些文件再更新，未写入任何数据 / This version changes macOS{" " + change["from"] if change["from"] else ""} to {change["to"]}, which takes two '
                     f'unbroken pieces of {change["gib"]} GiB of free space. This disk has {total} free, the largest pieces '
-                    f'{first} and {second}: free some space in macOS. Nothing was written')
+                    f'{first} and {second}: free some space in macOS. Nothing was written', 'macos-space', needs=change['gib'],
+                    free=sum(free) // GIB)
         return change
 
     def update(self):
@@ -1798,14 +1832,15 @@ class TabletInstaller(Environment):
         change = self.new_macos()
         self.assembly()['preflight']()
         self.args.layout = self.installed_layout()
-        need(self.args.layout is not None, 'macOS is not installed here')
+        need(self.args.layout is not None, '没有找到已安装的 macOS（未写入任何数据）：请选择“安装” / macOS is not installed here '
+             '(nothing was written): choose install', 'no-macos')
         self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep=True)
         with self.esp() as root:
             folder = menu_config.macos_folder(menu_config.adopt((root / MENU).read_text()))
             data = self.installed_identity(root, folder)
             has_pack = (root / sensors.PACK).is_file()
             old_ver_str = (fields(root / (folder or '-') / 'VERSION') or {}).get('version', '')
-        need(data is not None, 'The EFI volume holds no readable identity of this tablet; nothing was written. Choose install')
+        need(data is not None, NO_IDENTITY, 'identity')
         self.adopt_identity(data, False)
         if not has_pack:
             self.sensor_pack()

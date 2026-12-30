@@ -67,8 +67,9 @@ def adopt(data, wifi=None, new_data=False):
         values[WIFI] = wifi or random_address()
     if values[CHIP] == unit_identity.DEFAULT_ECID:
         if not new_data:
-            raise ValueError('This tablet\'s macOS has the chip identity every build shared. Its keychain hangs on it, so an update cannot '
-                             'change it: choose reinstall-macos, which gives the tablet its own')
+            raise ValueError('这台平板的 macOS 用的是早期版本共用的芯片标识，更新不能更换它（未写入任何数据）：请先备份 macOS 里的文件，再选择“重装 macOS” / '
+                             'This tablet\'s macOS has the chip identity every build shared. Its keychain hangs on it, so an update cannot '
+                             'change it (nothing was written): back up your files, then choose reinstall-macos, which gives the tablet its own')
         values[CHIP] = random_chip()
     return render(dict(values, rom=values[WIFI]))
 

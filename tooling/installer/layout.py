@@ -128,16 +128,21 @@ def geometry(sectors, sector, last):
     return f'{sectors} sectors of {sector} bytes, the last usable one {last}'
 
 
+TABLE_UNREAD = ('没有读到完整的分区表（未写入任何数据）：请关机后重新启动安装程序再试 / The partition table could not be read in full: Missing '
+                'partition identity (nothing was written). Power off, start the installer again and retry')
+
+
 def parse(text):
     """Accept sgdisk's print and info records."""
     def field(pattern, source=text):
         match = re.search(pattern, source, re.M)
-        need(match is not None, f'Missing sgdisk field: {pattern}')
+        need(match is not None, TABLE_UNREAD, 'table-read', missing=pattern)
         return match[1]
     sectors = int(field(r'Disk \S+: (\d+) sectors'))
     sector = int(field(r'Sector size \(logical/physical\): (\d+)/'))
     last = int(field(r'last usable sector is (\d+)'))
-    need(sector == SECTOR, f'Expected {SECTOR}-byte logical sectors; the disk has {geometry(sectors, sector, last)}')
+    need(sector == SECTOR, refused('存储的扇区大小不属于这款平板', f'Expected {SECTOR}-byte logical sectors; the disk has '
+                                   f'{geometry(sectors, sector, last)}'), 'disk-size', sectors=sectors, sector=sector, last=last)
     guid = field(r'Disk identifier \(GUID\): ([A-Fa-f0-9-]+)').upper()
     # Of the row only the numbers are read: sgdisk cuts a name there after 23 characters, and names may be empty, have spaces or be the
     # same twice. `installer-device inspect` prints the records in the rows' order.
@@ -148,10 +153,10 @@ def parse(text):
         infos.append((int(field(r'First sector: (\d+)', info)), int(field(r'Last sector: (\d+)', info)),
                       field(r"Partition name: '(.*)'[ \t]*$", info), field(r'Partition GUID code: ([A-Fa-f0-9-]+)', info).upper(),
                       field(r'Partition unique GUID: ([A-Fa-f0-9-]+)', info).upper(), field(r'Attribute flags: ([A-Fa-f0-9]+)', info)))
-    need(len(rows) == len(infos), 'Missing partition identity', 'table-read', rows=len(rows), records=len(infos))
+    need(len(rows) == len(infos), TABLE_UNREAD, 'table-read', rows=len(rows), records=len(infos))
     parts = []
     for (n, *place), (first, last_, *identity) in zip(rows, infos):
-        need([int(at) for at in place] == [first, last_], f'Missing partition identity for {n}', 'table-read', number=n)
+        need([int(at) for at in place] == [first, last_], TABLE_UNREAD, 'table-read', number=n)
         parts.append(Partition(int(n), first, last_, *identity))
     return Table(sectors, last, guid, parts)
 
@@ -284,7 +289,8 @@ def plan(table, layout, sizes=None):
     need(sizes.keys() <= allowed, f'Layout {layout} has no size for {", ".join(sorted(sizes.keys() - allowed))}')
     wanted.update(sizes)
     for system, gib in wanted.items():
-        need(type(gib) is int and gib >= LEAST_GIB[system], f'{system} needs at least {LEAST_GIB[system]} GiB')
+        need(type(gib) is int and gib >= LEAST_GIB[system], f'{system} 至少需要 {LEAST_GIB[system]} GiB（未写入任何数据）：请调大 / '
+             f'{system} needs at least {LEAST_GIB[system]} GiB (nothing was written): give it more', 'system-room', system=system, gib=gib)
     user = replace(table.part('userdata'), last=pad.USERDATA_FIRST + wanted['android'] * pad.GIB - 1)
     esp_first = pad.align8(user.last + 1)
     macos_first = esp_first + board.ESP_GIB * pad.GIB
@@ -292,7 +298,9 @@ def plan(table, layout, sizes=None):
     end = (usable_last(table) + 1 - pad.TAIL_MIN) // ALIGN * ALIGN   # what the reserved tail leaves, on the partition grid
     macos_blocks = end - after - macos_first
     need(macos_blocks >= LEAST_GIB['macos'] * pad.GIB,
-         f'macOS needs at least {LEAST_GIB["macos"]} GiB; these sizes leave it {max(0, macos_blocks) // pad.GIB}')
+         f'macOS 至少需要 {LEAST_GIB["macos"]} GiB，按现在的大小只剩 {max(0, macos_blocks) // pad.GIB} GiB（未写入任何数据）：请把其他系统调小 / '
+         f'macOS needs at least {LEAST_GIB["macos"]} GiB; these sizes leave it {max(0, macos_blocks) // pad.GIB} '
+         '(nothing was written): make the other systems smaller', 'macos-room', gib=max(0, macos_blocks) // pad.GIB)
     parts = table.parts[:KEPT] + [user]
     cursor = esp_first
     for name, blocks in ((ESP_NAME, board.ESP_GIB * pad.GIB), (MACOS_NAME, macos_blocks),
