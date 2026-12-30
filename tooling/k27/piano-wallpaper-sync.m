@@ -19,7 +19,7 @@
 //     to the linked static image choice, unlink pre-cached aerials/videos/*.mov, restart the current user's WallpaperAgent and
 //     WallpaperAerialsExtension by exact PID (proc_listpids + proc_pidpath, never killall/pkill), and write .piano-static-v110.
 //  2. The still stock picture is the default, not a restriction: an account that never chose a wallpaper has it on the desktop, the
-//     lock and the idle screen, from its first login on. Provider "default" is macOS's own placeholder (the Aerial), not a choice.
+//     lock and the idle screen, from its first login on. macOS's own placeholder (Provider "default", the Aerial) is not a choice.
 //     Whatever System Settings wrote, per display, Space or idle screen, is a choice and stays.
 //  3. The wallpaper chosen for the desktop, still or Aerial, is on the lock and idle screen too: where no idle picture was chosen,
 //     the scope becomes linked. An idle picture the user chose stays.
@@ -202,7 +202,9 @@ static BOOL inspectScopeNode(NSDictionary *scopeNode, NSString *stockURLString,
 
 static BOOL scopeIsCleanCurrentStatic(NSDictionary *scopeNode, NSString *stockURLString) {
   if (![scopeNode isKindOfClass:[NSDictionary class]]) return NO;
-  if (![@"linked" isEqual:scopeNode[@"Type"]]) return NO;
+  // One picture for the desktop, lock and idle screen: linked, or as macOS splits it, with the same picture in both parts.
+  const BOOL both = [@"individual" isEqual:scopeNode[@"Type"]] && scopeNode[@"Desktop"] && scopeNode[@"Idle"];
+  if (![@"linked" isEqual:scopeNode[@"Type"]] && !both) return NO;
   BOOL cur = NO, bad = NO, custom = NO;
   if (!inspectScopeNode(scopeNode, stockURLString, &cur, &bad, &custom)) return NO;
   return cur && !bad && !custom;
@@ -363,6 +365,12 @@ static NSArray *contentChoices(NSDictionary *content) {
   return [choices isKindOfClass:[NSArray class]] ? choices : nil;
 }
 
+// The Golden Gate sunset Aerial is stored as Provider "default" too when the user picks it in System Settings, but with option values
+// ({values = {}}). The placeholder macOS makes by itself has the string "$null" there (pad1 and a Mac, 27.3 and 27.2.1).
+static BOOL defaultWasPicked(NSDictionary *content) {
+  return [content[@"EncodedOptionValues"] ?: content[@"OptionValues"] isKindOfClass:[NSData class]];
+}
+
 static void inspectSlot(id node, BOOL idle, NSString *stock, StoreChoice *result) {
   if (![node isKindOfClass:[NSDictionary class]]) return;
   id content = node[@"Content"] ?: node;
@@ -375,7 +383,8 @@ static void inspectSlot(id node, BOOL idle, NSString *stock, StoreChoice *result
     NSString *name = [provider lowercaseString];
     if ([name isEqualToString:@"default"]) {
       if (!idle) result->aerial = YES;
-      result->oldSeed = YES;
+      if (defaultWasPicked(content)) result->preserve = YES;
+      else result->oldSeed = YES;
       continue;
     }
     if (isStillProvider(name)) {
@@ -495,8 +504,10 @@ static NSArray *slotProviders(id slot) {
   return providers;
 }
 
-// Absent, or only macOS's default: nobody chose it.
+// Absent, or only macOS's own placeholder: nobody chose it.
 static BOOL slotIsUnchosen(id slot) {
+  if ([slot isKindOfClass:[NSDictionary class]] && [slot[@"Content"] isKindOfClass:[NSDictionary class]] &&
+      defaultWasPicked(slot[@"Content"])) return NO;
   for (NSString *provider in slotProviders(slot)) {
     if ([provider caseInsensitiveCompare:@"default"] != NSOrderedSame) return NO;
   }

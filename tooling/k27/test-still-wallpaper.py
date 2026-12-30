@@ -442,6 +442,34 @@ def test_default_is_still(tmp: Path, sync_bin: Path, stage: Path):
                 {'SystemDefault': linked('default'), 'Displays': {}, 'Spaces': {}},
                 {**placeholder, 'Displays': {'d': split}, 'Spaces': {'s': {'Default': split, 'Displays': {'d': linked('default')}}}}]
 
+    # The Golden Gate sunset picked in System Settings is "default" as well; its option values tell it apart (pad1).
+    picked = linked('default')
+    picked['Linked']['Content']['EncodedOptionValues'] = plistlib.dumps({'values': {}}, fmt=plistlib.FMT_BINARY)
+    picked_split = {'Desktop': picked['Linked'], 'Idle': slot('default'), 'Type': 'individual'}
+    # The still picture as macOS splits it.
+    ours = linked('com.apple.wallpaper.choice.image')
+    ours['Linked']['Content']['Choices'][0]['Configuration'] = plistlib.dumps(
+        {'type': 'systemDesktopPicture', 'url': {'relative': STOCK_URL}}, fmt=plistlib.FMT_BINARY)
+    ours_split = {'Desktop': ours['Linked'], 'Idle': ours['Linked'], 'Type': 'individual'}
+    for number, scopes in enumerate((
+            {**placeholder, 'AllSpacesAndDisplays': picked, 'SystemDefault': picked},
+            {**placeholder, 'AllSpacesAndDisplays': picked},
+            {**placeholder, 'Displays': {'d': picked}},
+            {**placeholder, 'AllSpacesAndDisplays': ours_split, 'SystemDefault': ours_split})):
+        for receipts in (True,) if number == 3 else (True, False):   # without them our own picture is migrated once
+            tablet = Tablet(f'kept-{number}-{receipts}')
+            tablet.agent(scopes)
+            if receipts:
+                tablet.receipt.touch()
+                (tablet.wp / '.piano-static-v110').touch()
+            tablet.boot()
+            tablet.login()
+            assert tablet.read() == scopes and tablet.restarts() == 0, (number, receipts, tablet.read())
+    tablet = Tablet('picked-desktop')                               # without an idle part: on every screen, like any other Aerial
+    tablet.agent({**placeholder, 'AllSpacesAndDisplays': picked_split})
+    tablet.login()
+    assert tablet.read()['AllSpacesAndDisplays'] == picked, tablet.read()
+
     # 1. Never chosen. Fresh: still before the first login, and after it.
     tablet = Tablet('fresh')
     tablet.boot()
