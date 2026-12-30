@@ -447,6 +447,254 @@ class StageSystemTest(unittest.TestCase):
         self.assertEqual(calls[0], ['/sbin/fsck_msdos', '-y', '/dev/rdisk0s35'])
         self.assertEqual(calls[1], ['/sbin/mount_msdos', '-o', 'nobrowse', '/dev/disk0s35', str(self.root / 'mnt-esp')])
 
+    def _compile_esp_fat_tool(self, dest_path):
+        dest_path = Path(dest_path)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([
+            'xcrun', 'clang', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+            str(REPO / 'tooling/native/piano-esp-fat/piano-esp-fat.c'),
+            '-o', str(dest_path),
+        ], check=True)
+        return dest_path
+
+    def _make_4k_esp_image(self, img_path, size_mib=264):
+        img_path = Path(img_path)
+        total_bytes = size_mib * 1024 * 1024
+        with img_path.open('wb') as fh:
+            fh.truncate(total_bytes)
+        mformat = shutil.which('mformat') or '/opt/homebrew/bin/mformat'
+        subprocess.run([
+            mformat, '-i', str(img_path), '-F', '-S', '5', '-M', '4096',
+            '-T', str(total_bytes // 4096), '-c', '1', '-v', 'PIANOESP', '::',
+        ], check=True)
+        return img_path
+
+    def _assert_fsck_msdos_clean(self, img_path):
+        res = subprocess.run(['/sbin/fsck_msdos', '-n', str(img_path)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f'fsck_msdos -n failed:\n{res.stdout}\n{res.stderr}')
+
+    def test_05_raw_fat32_4k_piano_update_boot_without_vfs_mount(self):
+        """W-402: When VFS mount_msdos/diskutil mount fail on macOS 27.3.1 (no msdosfs.kext in 26C91 base KC)
+        and /Volumes/Shared is absent, piano-update.sh boot uses piano-esp-fat directly on the 4096-byte-sector
+        FAT32 ESP slice, applies userland-update.tar, preserves state.json ok:true, writes healthy, deletes
+        <ver>/ and EFI/UniXNU/Cache inside the FAT32 image, and leaves /sbin/fsck_msdos -n 100% clean."""
+        mac = self.root / 'mac-raw-boot'
+        (mac / 'private/var/piano/userland').mkdir(parents=True)
+        (mac / 'private/var/db/piano-userland').mkdir(parents=True)
+        fat_bin = self._compile_esp_fat_tool(mac / 'usr/local/libexec/piano-update/piano-esp-fat')
+
+        esp_img = self._make_4k_esp_image(self.root / 'esp-boot-4k.img', size_mib=264)
+        apply_body = (
+            'P=$PIANO_USERLAND_ROOT/private/var/piano\n'
+            'rm -rf "$P/userland.prev"\n'
+            'mv "$P/userland" "$P/userland.prev"\n'
+            'mkdir -p "$P/userland"\n'
+            'printf "1111  manifest.tsv\\n2222  files/piano-monitor/PianoMonitor\\n" > "$P/userland/SHA256SUMS"\n'
+        ).encode('utf-8')
+        apply_sha = sha256_bytes(apply_body)
+        new_sums = b'1111  manifest.tsv\n2222  files/piano-monitor/PianoMonitor\n'
+        stage_sha = sha256_bytes(new_sums)
+
+        seed_src = self.root / 'seed-files'
+        seed_src.mkdir()
+        initial_esp_files = {
+            'EFI/UniXNU/unixnu.toml': (self.esp / 'EFI/UniXNU/unixnu.toml').read_bytes(),
+            'EFI/UniXNU/Cache/stale-installer.img': b'stale-cache-bytes-' * 2048,
+            'EFI/UniXNU/Update/1.2.1/apply-update.sh': apply_body,
+            'EFI/UniXNU/Update/1.2.1/userland-update.tar': b'raw-fat32-userland-tarball-' * 512,
+            'EFI/UniXNU/Update/state.json': json.dumps({
+                'default': {'version': '1.2.1', 'subject': 'v1.2.1', 'stage': stage_sha},
+                'rollback': None,
+                'result': {'ok': True, 'text': ''},
+            }).encode('utf-8'),
+        }
+        for idx, (rel, body) in enumerate(initial_esp_files.items()):
+            f = seed_src / f's-{idx}'
+            f.write_bytes(body)
+            subprocess.run([str(fat_bin), 'put', str(esp_img), str(f), rel], check=True)
+        self._assert_fsck_msdos_clean(esp_img)
+
+        (mac / 'private/var/piano/userland/SHA256SUMS').write_text(
+            '0000  manifest.tsv\n1111  files/piano-monitor/PianoMonitor\n'
+        )
+
+        bin_dir = self.root / 'bin-raw-boot'
+        bin_dir.mkdir()
+        fakes = {
+            'id': 'echo 0',
+            'mount_msdos': 'exit 1',
+            'diskutil': 'exit 1',
+            'shutdown': 'exit 0',
+            'sysctl': f'''case "$*" in
+              "-n kern.bootargs") echo "piano-version=1.2.1 piano-userland={apply_sha}" ;;
+              "-w machdep.piano_bootguard_clear=1") exit 0 ;;
+              *) exit 1 ;; esac''',
+            'pgrep': 'exit 0',
+            'lockf': 'exit 0',
+            'sync': 'exit 0',
+            'logger': 'exit 0',
+        }
+        for name, body in fakes.items():
+            p = bin_dir / name
+            p.write_text('#!/bin/sh\n' + body + '\n')
+            p.chmod(0o755)
+
+        env = {
+            **os.environ,
+            'PATH': f'{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
+            'PIANO_USERLAND_ROOT': str(mac),
+            'PIANO_ESP_DEVICE': str(esp_img),
+        }
+        boot_res = subprocess.run(['sh', str(TOOL), 'boot'], env=env, capture_output=True, text=True)
+        self.assertEqual(boot_res.returncode, 0, boot_res.stdout + boot_res.stderr)
+        self.assertEqual((mac / 'private/var/piano/userland/SHA256SUMS').read_bytes(), new_sums)
+
+        # Read back state.json & healthy directly from the 4096-byte-sector FAT32 image via mcopy AND piano-esp-fat!
+        mcopy = shutil.which('mcopy') or '/opt/homebrew/bin/mcopy'
+        state_out = self.root / 'readback-state.json'
+        subprocess.run([mcopy, '-i', str(esp_img), '::EFI/UniXNU/Update/state.json', str(state_out)], check=True)
+        state_doc = json.loads(state_out.read_text())
+        self.assertIs(state_doc['result']['ok'], True)
+
+        healthy_out = self.root / 'readback-healthy'
+        subprocess.run([str(fat_bin), 'get', str(esp_img), 'EFI/UniXNU/Update/healthy', str(healthy_out)], check=True)
+        self.assertEqual(healthy_out.read_text().strip(), f'1.2.1 {stage_sha}')
+
+        # Both <ver>/ and EFI/UniXNU/Cache MUST be deleted inside the FAT32 image, and fsck_msdos -n must pass 0!
+        self.assertNotEqual(
+            subprocess.run([str(fat_bin), 'exists', str(esp_img), 'EFI/UniXNU/Update/1.2.1']).returncode, 0
+        )
+        self.assertNotEqual(
+            subprocess.run([str(fat_bin), 'exists', str(esp_img), 'EFI/UniXNU/Cache']).returncode, 0
+        )
+        self._assert_fsck_msdos_clean(esp_img)
+
+        # Also test `piano-update status` reading state.json via raw FAT32!
+        st_res = subprocess.run(['sh', str(TOOL), 'status'], env=env, capture_output=True, text=True)
+        self.assertEqual(st_res.returncode, 0, st_res.stdout + st_res.stderr)
+        self.assertIn('running: 1.2.1', st_res.stdout)
+        self.assertIn('last update: done', st_res.stdout)
+
+    def test_06_raw_fat32_4k_stage_system_open_hidden_esp_writes_cache_installer_menu_and_passes_fsck(self):
+        """W-402: stage_system.open_hidden_esp() falls back to piano-esp-fat when _mount_esp_nobrowse fails,
+        enforces real ESP free_bytes, leaves ESP untouched on exception, and commits EFI/UniXNU/Cache/*,
+        EFI/UniXNU/Installer/<ver>-<sha8>/*, EFI/UniXNU/unixnu.toml, and auto-update.json cleanly."""
+        fat_bin = self._compile_esp_fat_tool(self.root / 'bin-esp-fat/piano-esp-fat')
+        esp_img = self._make_4k_esp_image(self.root / 'esp-stage-4k.img', size_mib=264)
+
+        seed_dir = self.root / 'stage-seed'
+        seed_dir.mkdir()
+        kept_payload = b'untouched-installed-macos-kernelcollection-' * 64
+        seed_items = {
+            'EFI/UniXNU/unixnu.toml': (self.esp / 'EFI/UniXNU/unixnu.toml').read_bytes(),
+            'EFI/UniXNU/Installer/1.1.0-deadbeef/Image': b'old-1.1.0-linux-image',
+            'EFI/UniXNU/Installer/backup/keep.txt': b'keep\n',
+            'EFI/UniXNU/Payloads/v-1.2.0-abcd1234/kernel.macho': kept_payload,
+            'EFI/UniXNU/Cache/piano-prebuilt-kernel.tar.zst': b'stale-1.1.0-kernel-archive',
+            'EFI/UniXNU/Cache/uefi/' + self.uefi_sha: self.uefi_blob,
+        }
+        for idx, (rel, body) in enumerate(seed_items.items()):
+            p = seed_dir / f'item-{idx}'
+            p.write_bytes(body)
+            subprocess.run([str(fat_bin), 'put', str(esp_img), str(p), rel], check=True)
+        self._assert_fsck_msdos_clean(esp_img)
+
+        local_rel = self.root / 'local-rel-raw'
+        local_rel.mkdir()
+        for name, data in {**self.top_files, 'installer.img': self.installer_bytes,
+                           'PREBUILT-SHA256SUMS': self.full_sums.encode('utf-8')}.items():
+            (local_rel / name).write_bytes(data)
+
+        with mock.patch.dict(os.environ, {'PIANO_ESP_FAT': str(fat_bin)}, clear=False), \
+                mock.patch.object(stage_system, '_find_macos_esp_device', return_value=[str(esp_img)]), \
+                mock.patch.object(stage_system, '_mount_esp_nobrowse', return_value=False):
+            # 1) Raising an exception inside open_hidden_esp MUST NOT commit partial changes to esp_img!
+            with self.assertRaisesRegex(stage_system.StageError, 'simulated abort'):
+                with stage_system.open_hidden_esp() as mnt:
+                    self.assertIsNotNone(stage_system.esp_free_bytes_for(mnt))
+                    (mnt / 'EFI/UniXNU/unixnu.toml').write_text('corrupted\n')
+                    raise stage_system.StageError('simulated abort')
+
+            mcopy = shutil.which('mcopy') or '/opt/homebrew/bin/mcopy'
+            chk_menu = self.root / 'menu-after-abort.toml'
+            subprocess.run([mcopy, '-i', str(esp_img), '::EFI/UniXNU/unixnu.toml', str(chk_menu)], check=True)
+            self.assertIn('1.1.0-deadbeef', chk_menu.read_text())
+
+            # 2) Insufficient real ESP free_bytes must raise StageError instead of trusting APFS /tmp free space!
+            inspected = stage_system.inspect_installer_image(local_rel / 'installer.img')
+            with stage_system.open_hidden_esp() as mnt:
+                with self.assertRaisesRegex(stage_system.StageError, 'ESP needs'):
+                    stage_system.update_esp_installer(mnt, '1.2.0', inspected, esp_free_bytes=1024)
+
+            # 3) Full end-to-end raw-FAT32 stage_system.main() against the 4K-sector FAT32 image!
+            stage_system.main(['--from', str(local_rel), '--no-apple-kernel'])
+
+        self._assert_fsck_msdos_clean(esp_img)
+
+        # Verify every expected file inside the 4096-byte-sector FAT32 image via mtools (mcopy) AND piano-esp-fat!
+        readback_dir = self.root / 'readback-stage'
+        subprocess.run([str(fat_bin), 'extract', str(esp_img), 'EFI/UniXNU', str(readback_dir)], check=True)
+
+        self.assertTrue((readback_dir / 'Cache/CACHE-READY').is_file())
+        for name, want_bytes in {**self.top_files, 'installer.img': self.installer_bytes}.items():
+            self.assertEqual((readback_dir / 'Cache' / name).read_bytes(), want_bytes)
+        self.assertEqual((readback_dir / 'Cache/uefi' / self.uefi_sha).read_bytes(), self.uefi_blob)
+
+        # Old 1.1.0-deadbeef removed; backup/keep.txt and Payloads/v-1.2.0-abcd1234/kernel.macho untouched!
+        self.assertFalse((readback_dir / 'Installer/1.1.0-deadbeef').exists())
+        self.assertEqual((readback_dir / 'Installer/backup/keep.txt').read_bytes(), b'keep\n')
+        self.assertEqual((readback_dir / 'Payloads/v-1.2.0-abcd1234/kernel.macho').read_bytes(), kept_payload)
+
+        inst_dir_rel = stage_system.env_directory('1.2.0', inspected['cmdline'])
+        inst_sub = readback_dir / Path(inst_dir_rel).relative_to('EFI/UniXNU')
+        self.assertEqual((inst_sub / 'Image').read_bytes(), b'linux-Image-bytes')
+        self.assertEqual((inst_sub / 'piano.dtb').read_bytes(), b'piano-dtb-bytes')
+
+        mcopy_menu = self.root / 'mcopy-final-menu.toml'
+        subprocess.run([mcopy, '-i', str(esp_img), '::EFI/UniXNU/unixnu.toml', str(mcopy_menu)], check=True)
+        self.assertIn(inst_sub.name, mcopy_menu.read_text())
+        self.assertNotIn('1.1.0-deadbeef', mcopy_menu.read_text())
+
+        mcopy_auto = self.root / 'mcopy-auto-update.json'
+        subprocess.run([mcopy, '-i', str(esp_img), '::EFI/UniXNU/Installer/work/auto-update.json', str(mcopy_auto)], check=True)
+        auto_doc = json.loads(mcopy_auto.read_text())
+        self.assertEqual((auto_doc['mode'], auto_doc['version']), ('update', '1.2.0'))
+
+    def test_07_install_sh_closes_fd9_lock_before_background_housekeeping(self):
+        """W-402 regression: tooling/userland/install.sh must close FD 9 (install.lock) and reset signal traps
+        in the background subshell spawning `piano-update housekeeping --delayed` so it never self-deadlocks."""
+        install_sh = (REPO / 'tooling/userland/install.sh').read_text()
+        self.assertIn('(trap - TERM HUP INT; exec 9>&-; exec /usr/local/bin/piano-update housekeeping --delayed)', install_sh)
+
+        lock_file = self.root / 'install.lock'
+        done_marker = self.root / 'housekeeping.done'
+        child_script = self.root / 'fake-housekeeping.sh'
+        child_script.write_text(
+            '#!/bin/sh\n'
+            f'/usr/bin/lockf -k "{lock_file}" true\n'
+            f'printf "ok\\n" > "{done_marker}"\n'
+        )
+        child_script.chmod(0o755)
+
+        parent_cmd = (
+            'set -eu\n'
+            'trap "" TERM HUP\n'
+            f'exec 9> "{lock_file}"\n'
+            f'/usr/bin/lockf -k "{lock_file}" /bin/sh -c \'\n'
+            f'  (trap - TERM HUP INT; exec 9>&-; exec "{child_script}") >/dev/null 2>&1 &\n'
+            '  sleep 0.1\n'
+            '\'\n'
+            'exec 9>&-\n'
+            'for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n'
+            f'  [ -f "{done_marker}" ] && exit 0\n'
+            '  sleep 0.1\n'
+            'done\n'
+            'exit 1\n'
+        )
+        res = subprocess.run(['/bin/sh', '-c', parent_cmd], capture_output=True, text=True, timeout=5)
+        self.assertEqual(res.returncode, 0, f'background child deadlocked on inherited FD 9: {res.stdout} {res.stderr}')
+        self.assertEqual(done_marker.read_text().strip(), 'ok')
+
 
 if __name__ == '__main__':
     unittest.main()

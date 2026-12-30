@@ -107,8 +107,8 @@ def make_adt_with_sip0(sip_value=0x13):
     return device_tree.blank(boot_args.serialize(root))
 
 
-def make_userland_package(tar_path, include_retired_app=False, corrupt_sums=False):
-    """Build a synthetic userland-update.tar with camera sysext pre-trust and static wallpaper helpers."""
+def make_userland_package(tar_path, include_retired_app=False, corrupt_sums=False, omit_esp_fat=False, broken_fd9_lock=False):
+    """Build a synthetic userland-update.tar with camera sysext pre-trust, static wallpaper, and piano-esp-fat."""
     cam_ext_id = 'com.unixnu.PianoCamera.Extension'
     cam_ext_info = plistlib.dumps({
         'CFBundleIdentifier': cam_ext_id,
@@ -136,6 +136,12 @@ def make_userland_package(tar_path, include_retired_app=False, corrupt_sums=Fals
         ('piano-still-wallpaper', 'files/piano-wallpaper-sync', '/usr/local/libexec/piano-wallpaper-sync', '0755',
          make_signed_macho('com.unixnu.piano-wallpaper-sync')),
     ]
+    if not omit_esp_fat:
+        staged_entries.append((
+            'piano-update', 'files/piano-update/piano-esp-fat',
+            '/usr/local/libexec/piano-update/piano-esp-fat', '0755',
+            make_signed_macho('piano-esp-fat'),
+        ))
     if include_retired_app:
         staged_entries.append((
             'piano-legacy', 'files/PianoTabletSettings',
@@ -143,7 +149,12 @@ def make_userland_package(tar_path, include_retired_app=False, corrupt_sums=Fals
             '0755', b'retired',
         ))
 
-    members = {'install.sh': (b'#!/bin/sh\nexit 0\n', 0o755)}
+    install_body = (
+        b'#!/bin/sh\n/usr/local/bin/piano-update housekeeping --delayed >/dev/null 2>&1 &\nexit 0\n'
+        if broken_fd9_lock else
+        b'#!/bin/sh\n(trap - TERM HUP INT; exec 9>&-; exec /usr/local/bin/piano-update housekeeping --delayed) >/dev/null 2>&1 &\nexit 0\n'
+    )
+    members = {'install.sh': (install_body, 0o755)}
     tsv_lines = ['# unit\tkind\ton\tmode\towner\tgroup\tsha256\tstaged\tdest\tlabel']
     for unit, staged, dest, mode_str, data in staged_entries:
         members[staged] = (data, int(mode_str, 8))
@@ -222,11 +233,14 @@ class SyntheticReleaseFactory:
         version='1.2.0',
         installer_json_version=None,
         touch_extra=b'BOE panel: Y reversed\0CSOT panel: Y reversed\0',
+        ufs_extra=b'UFS 4.0 EFI\0UFS 4.0 Shared\0Physical Interconnect Location\0Internal\0',
         sip0=0x13,
         include_retired_app=False,
         corrupt_userland_sums=False,
         tamper_embedded_sums=False,
         omit_modules=(),
+        omit_esp_fat=False,
+        broken_fd9_lock=False,
     ):
         dist = Path(dest_dir)
         shutil.rmtree(dist, ignore_errors=True)
@@ -247,7 +261,12 @@ class SyntheticReleaseFactory:
                         continue
                     kdir = stage / 'native-kexts' / mod_name
                     kdir.mkdir(parents=True, exist_ok=True)
-                    tail = touch_extra if mod_name == 'PianoTouch' else mod_name.encode()
+                    if mod_name == 'PianoTouch':
+                        tail = touch_extra
+                    elif mod_name == 'NativeUfs':
+                        tail = ufs_extra
+                    else:
+                        tail = mod_name.encode()
                     objs = [f'{mod_name}.o']
                     (kdir / f'{mod_name}.o').write_bytes(make_macho(1, tail=tail))
                     for row in fw_units.get(mod_name, ()):
@@ -267,6 +286,8 @@ class SyntheticReleaseFactory:
                 live_dir / userland_seed.PACKAGE,
                 include_retired_app=include_retired_app,
                 corrupt_sums=corrupt_userland_sums,
+                omit_esp_fat=omit_esp_fat,
+                broken_fd9_lock=broken_fd9_lock,
             )
             apply_bytes = f'#!/bin/sh\nPACKAGE={sha256_bytes(pkg_path.read_bytes())}\n'.encode()
             (live_dir / userland_seed.APPLY).write_bytes(apply_bytes)
@@ -494,8 +515,11 @@ class RehearseReleaseTest(unittest.TestCase):
             self.base / 'mut-g3-g4-g5',
             version='1.2.0',
             touch_extra=b'this unit: as processor Y (PIANO_TOUCH_INVERT_Y=0 at build)\0',
+            ufs_extra=b'UFS EFI\0UFS Shared\0',
             sip0=0x0,
             include_retired_app=True,
+            omit_esp_fat=True,
+            broken_fd9_lock=True,
         )
         kc_v5 = self.base / 'kc-v5.bin'
         kc_v5.write_bytes(gpu_abi_mod.named_kc_bytes(5, b'native-adreno-scanout\0'))
@@ -507,6 +531,9 @@ class RehearseReleaseTest(unittest.TestCase):
         self.assertTrue(any('PIANO_TOUCH_INVERT_Y' in p for p in g3_problems), g3_problems)
         self.assertTrue(any('check-gpu-abi-match' in p for p in g4_problems), g4_problems)
         self.assertTrue(any('PianoTabletSettings.app' in p for p in g5_problems), g5_problems)
+        self.assertTrue(any('piano-esp-fat' in p for p in g5_problems), g5_problems)
+        self.assertTrue(any('exec 9>&-' in p for p in g5_problems), g5_problems)
+        self.assertTrue(any('UFS 4.0 EFI' in p for p in g5_problems), g5_problems)
         self.assertTrue(any('lp-sip0' in p for p in g5_problems), g5_problems)
 
 

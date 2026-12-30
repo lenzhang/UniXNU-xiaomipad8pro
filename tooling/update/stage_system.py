@@ -78,6 +78,42 @@ RANGE_CHUNK = 32 << 20
 MIN_BATTERY = 30
 RETRIES = 6
 
+# Tracks active raw-FAT32 staged mount directories opened via open_hidden_esp() on macOS 27.3.1 (26C91)
+# where msdosfs.kext is absent from the base KernelCache:
+#   {mnt.resolve(): {'free_bytes': int, 'cluster_bytes': int, 'initial_cluster_bytes': int, 'raw_dev': str}}
+_RAW_ESP_MOUNTS = {}
+
+
+def _tree_cluster_bytes(root, cluster_bytes):
+    root = Path(root)
+    if not root.is_dir():
+        return 0
+    cb = max(int(cluster_bytes or PAGE), 512)
+    total = 0
+    for p in root.rglob('*'):
+        if p.is_file() and not p.is_symlink():
+            sz = p.stat().st_size
+            if sz > 0:
+                total += -(-sz // cb) * cb
+    return total
+
+
+def esp_free_bytes_for(path, explicit_free_bytes=None):
+    """Return effective remaining free bytes when PATH resides inside a raw-FAT32 staged ESP directory
+    (or EXPLICIT_FREE_BYTES if given); return None for regular VFS mounts/directories."""
+    if explicit_free_bytes is not None:
+        return int(explicit_free_bytes)
+    if not _RAW_ESP_MOUNTS:
+        return None
+    resolved = Path(path).resolve()
+    for mnt_root, meta in list(_RAW_ESP_MOUNTS.items()):
+        if resolved == mnt_root or resolved.is_relative_to(mnt_root):
+            used = _tree_cluster_bytes(mnt_root, meta['cluster_bytes'])
+            esp_avail = max(0, meta['free_bytes'] + meta['initial_cluster_bytes'] - used)
+            host_avail = shutil.disk_usage(mnt_root if mnt_root.exists() else mnt_root.parent).free
+            return min(esp_avail, host_avail)
+    return None
+
 
 class StageError(RuntimeError):
     pass
@@ -632,8 +668,12 @@ def stage_apple_members(pins_data, cache_dir, components, proxies=None, apple_mi
                 done = set(state.get('done', ()))
                 missing = [i for i in range(chunks) if i not in done]
                 need_bytes = sum(min(RANGE_CHUNK, total - i * RANGE_CHUNK) for i in missing)
-                if shutil.disk_usage(out_dir).free < need_bytes + (256 << 20):
-                    raise StageError(f'not enough free space on Shared for {pin["file"]} ({need_bytes >> 20} MiB needed)')
+                raw_esp_free = esp_free_bytes_for(out_dir)
+                avail_free = raw_esp_free if raw_esp_free is not None else shutil.disk_usage(out_dir).free
+                headroom = (64 << 20) if raw_esp_free is not None else (256 << 20)
+                vol_label = 'ESP' if raw_esp_free is not None else 'Shared'
+                if avail_free < need_bytes + headroom:
+                    raise StageError(f'not enough free space on {vol_label} for {pin["file"]} ({need_bytes >> 20} MiB needed)')
                 log(f"downloading Apple {comp} ({pin['file']}, {total >> 20} MiB)...")
                 lock = threading.Lock()
                 errors = []
@@ -821,7 +861,7 @@ def _drop_old_envs(root, *kept):
             shutil.rmtree(path)
 
 
-def update_esp_installer(esp_root, version, inspected, auto_update=None):
+def update_esp_installer(esp_root, version, inspected, auto_update=None, esp_free_bytes=None):
     """Atomically write unpacked Image/initramfs.img/piano.dtb/cmdline to ESP and point unixnu.toml's maint-linux
     entry at it before removing the previous environment."""
     esp_root = Path(esp_root)
@@ -833,12 +873,24 @@ def update_esp_installer(esp_root, version, inspected, auto_update=None):
     menu_text = menu_path.read_text(encoding='utf-8')
     used = installer_directory(menu_text)
 
-    stat = os.statvfs(esp_root)
     needed_bytes = sum(len(data) for name, data in env_files.items()
                        if not (esp_root / directory / name).is_file())
-    needed_blocks = 4 + -(-needed_bytes // stat.f_frsize)
-    if needed_blocks > stat.f_bavail:
-        raise StageError(f'ESP needs {needed_blocks * stat.f_frsize >> 20} MiB free for new installer environment')
+    raw_free = esp_free_bytes_for(esp_root, explicit_free_bytes=esp_free_bytes)
+    if raw_free is not None:
+        inst_root = esp_root / INSTALLER_DIR
+        keep_before = set(INSTALLER_KEEP) | {k for k in (used, directory) if k}
+        reclaim_before = 0
+        if inst_root.is_dir():
+            for child in inst_root.iterdir():
+                if child.is_dir() and child.relative_to(esp_root).as_posix() not in keep_before:
+                    reclaim_before += _tree_cluster_bytes(child, PAGE)
+        if needed_bytes + 4 * PAGE > raw_free + reclaim_before:
+            raise StageError(f'ESP needs {(needed_bytes + 4 * PAGE) >> 20} MiB free for new installer environment')
+    else:
+        stat = os.statvfs(esp_root)
+        needed_blocks = 4 + -(-needed_bytes // stat.f_frsize)
+        if needed_blocks > stat.f_bavail:
+            raise StageError(f'ESP needs {needed_blocks * stat.f_frsize >> 20} MiB free for new installer environment')
 
     _drop_old_envs(esp_root, used, directory)
     for name in ENV_NAMES:
@@ -979,9 +1031,139 @@ def _unmount_private(mount_dir):
                 return
 
 
+def _find_esp_fat_tool(userland_root=''):
+    here = Path(__file__).resolve().parent
+    prefix = Path(userland_root) if userland_root else Path('/')
+    candidates = [
+        os.environ.get('PIANO_ESP_FAT', ''),
+        str(prefix / 'usr/local/libexec/piano-update/piano-esp-fat'),
+        str(here / 'piano-esp-fat'),
+        str(here.parent / 'native/piano-esp-fat/piano-esp-fat'),
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
+            return Path(cand)
+    return None
+
+
+def _raw_esp_device_path(ident):
+    s = str(ident)
+    if s.startswith('/') or Path(s).exists():
+        if s.startswith('/dev/disk'):
+            rdev = '/dev/rdisk' + s[len('/dev/disk'):]
+            if Path(rdev).exists():
+                return rdev
+        return s
+    return f'/dev/r{s}'
+
+
+def _snapshot_esp_tree(mnt):
+    mnt = Path(mnt)
+    files = {}
+    dirs = set()
+    for p in sorted(mnt.rglob('*')):
+        rel = p.relative_to(mnt).as_posix()
+        if p.is_symlink():
+            continue
+        if p.is_dir():
+            dirs.add(rel)
+        elif p.is_file():
+            if p.name.endswith(('.part', '.part.json', '.new', '.NEW', '.inflate')):
+                continue
+            st = p.stat()
+            files[rel] = (st.st_size, st.st_mtime_ns, sha256_file(p))
+    return files, dirs
+
+
+def _open_raw_esp_staged(fat_tool, raw_dev, mnt):
+    fsck = Path('/sbin/fsck_msdos')
+    if fsck.is_file():
+        try:
+            subprocess.run([str(fsck), '-y', str(raw_dev)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    info_res = subprocess.run([str(fat_tool), 'info', str(raw_dev)],
+                              capture_output=True, text=True, timeout=30)
+    if info_res.returncode != 0:
+        return None
+    try:
+        info = json.loads(info_res.stdout)
+    except ValueError:
+        return None
+    if not info.get('has_unixnu'):
+        return None
+    has_menu = subprocess.run([str(fat_tool), 'exists', str(raw_dev), MENU_REL],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    if has_menu.returncode != 0:
+        return None
+
+    subprocess.run([str(fat_tool), 'get', str(raw_dev), MENU_REL, str(Path(mnt) / MENU_REL)],
+                   check=True, capture_output=True, text=True, timeout=30)
+    subprocess.run([str(fat_tool), 'extract', '--if-exists', '--exclude', 'backup',
+                    str(raw_dev), INSTALLER_DIR, str(Path(mnt) / INSTALLER_DIR)],
+                   check=True, capture_output=True, text=True, timeout=120)
+    subprocess.run([str(fat_tool), 'extract', '--if-exists',
+                    str(raw_dev), ESP_CACHE_REL, str(Path(mnt) / ESP_CACHE_REL)],
+                   check=True, capture_output=True, text=True, timeout=180)
+    return info
+
+
+def _replay_raw_esp_changes(fat_tool, raw_dev, mnt, before_files, before_dirs):
+    mnt = Path(mnt)
+    after_files, after_dirs = _snapshot_esp_tree(mnt)
+
+    removed_dirs_all = sorted(before_dirs - after_dirs)
+    top_removed_dirs = []
+    for d in removed_dirs_all:
+        if not any(d.startswith(parent + '/') for parent in top_removed_dirs):
+            top_removed_dirs.append(d)
+
+    removed_files = [
+        rel for rel in sorted(set(before_files) - set(after_files))
+        if not any(rel.startswith(d + '/') for d in top_removed_dirs)
+    ]
+
+    early_rm = [p for p in (*top_removed_dirs, *removed_files) if not p.startswith(INSTALLER_DIR + '/')]
+    late_rm = [p for p in (*top_removed_dirs, *removed_files) if p.startswith(INSTALLER_DIR + '/')]
+
+    changed_files = [
+        rel for rel, meta in sorted(after_files.items())
+        if before_files.get(rel) is None or before_files[rel][2] != meta[2]
+    ]
+    tail_commits = [rel for rel in (MENU_REL, AUTO_UPDATE_REL) if rel in changed_files]
+    body_puts = [rel for rel in changed_files if rel not in (MENU_REL, AUTO_UPDATE_REL)]
+
+    def run_fat(args, timeout=300):
+        res = subprocess.run([str(fat_tool), *args], capture_output=True, text=True, timeout=timeout)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            raise StageError(f'piano-esp-fat {" ".join(args[:2])} failed: {detail}')
+
+    for rel in early_rm:
+        run_fat(['rm', '--recursive', str(raw_dev), rel], timeout=60)
+
+    rem_free = esp_free_bytes_for(mnt)
+    if rem_free is not None and rem_free < 0:
+        raise StageError('not enough free space on hidden ESP for staged release files')
+
+    for rel in (*body_puts, *tail_commits):
+        run_fat(['put', str(raw_dev), str(mnt / rel), rel], timeout=300)
+
+    for rel in late_rm:
+        run_fat(['rm', '--recursive', str(raw_dev), rel], timeout=60)
+
+    fsck = Path('/sbin/fsck_msdos')
+    if fsck.is_file() and (early_rm or body_puts or tail_commits or late_rm):
+        chk = subprocess.run([str(fsck), '-n', str(raw_dev)], capture_output=True, text=True, timeout=60)
+        if chk.returncode != 0:
+            raise StageError(f'post-write fsck_msdos -n failed on {raw_dev}: {(chk.stdout + chk.stderr).strip()[-240:]}')
+
+
 @contextmanager
 def open_hidden_esp(esp_root=None, userland_root=''):
-    """Yield a writable ESP root directory mounted privately (-o nobrowse), unmounting temporary mounts on exit."""
+    """Yield a writable ESP root directory mounted privately (-o nobrowse), or backed by sector-aligned
+    piano-esp-fat raw FAT32 staging on macOS 27.3.1 where msdosfs.kext is absent from the Boot KC."""
     if esp_root is not None:
         yield Path(esp_root)
         return
@@ -990,40 +1172,71 @@ def open_hidden_esp(esp_root=None, userland_root=''):
         if (candidate / MENU_REL).is_file() and os.access(candidate, os.W_OK):
             yield candidate
             return
-    if userland_root:
+    env_esp_dev = os.environ.get('PIANO_ESP_DEVICE', '').strip()
+    if userland_root and not env_esp_dev:
         fallback = prefix / 'Volumes/Shared'
         if fallback.is_dir():
             yield None
             return
         raise StageError('no mounted ESP directory found under PIANO_USERLAND_ROOT (pass --esp-root)')
-    stage_parent = Path('/private/var/piano') if Path('/private/var/piano').is_dir() else None
-    for ident in _find_macos_esp_device() or ():
+    stage_parent = (prefix / 'private/var/piano') if (prefix / 'private/var/piano').is_dir() else None
+    candidates = [env_esp_dev] if env_esp_dev else (_find_macos_esp_device() or ())
+    fat_tool = _find_esp_fat_tool(userland_root=userland_root)
+    for ident in candidates:
         mnt = Path(tempfile.mkdtemp(prefix='.esp-stage-', dir=stage_parent))
+        mnt_resolved = mnt.resolve()
         mounted = False
+        raw_mode = False
         try:
-            mounted = _mount_esp_nobrowse(ident, mnt)
-            if mounted and (mnt / MENU_REL).is_file():
-                yield mnt
-                return
+            is_image_file = Path(str(ident)).is_file()
+            if not is_image_file:
+                mounted = _mount_esp_nobrowse(ident, mnt)
+                if mounted and (mnt / MENU_REL).is_file():
+                    yield mnt
+                    return
+                if mounted:
+                    _unmount_private(mnt)
+                    mounted = False
+
+            if fat_tool is not None:
+                raw_dev = _raw_esp_device_path(ident)
+                info = _open_raw_esp_staged(fat_tool, raw_dev, mnt)
+                if info is not None and (mnt / MENU_REL).is_file():
+                    raw_mode = True
+                    cb = int(info.get('cluster_bytes') or PAGE)
+                    before_files, before_dirs = _snapshot_esp_tree(mnt)
+                    _RAW_ESP_MOUNTS[mnt_resolved] = {
+                        'free_bytes': int(info['free_bytes']),
+                        'cluster_bytes': cb,
+                        'initial_cluster_bytes': _tree_cluster_bytes(mnt, cb),
+                        'raw_dev': str(raw_dev),
+                    }
+                    yield mnt
+                    _replay_raw_esp_changes(fat_tool, raw_dev, mnt, before_files, before_dirs)
+                    return
         finally:
+            _RAW_ESP_MOUNTS.pop(mnt_resolved, None)
             if mounted:
                 _unmount_private(mnt)
-            try:
-                mnt.rmdir()
-            except OSError:
-                pass
+            if raw_mode:
+                shutil.rmtree(mnt, ignore_errors=True)
+            else:
+                try:
+                    mnt.rmdir()
+                except OSError:
+                    shutil.rmtree(mnt, ignore_errors=True)
     raise StageError('could not locate or mount internal ESP partition (pass --esp-root)')
 
 
-def apply_esp_update_macos(version, inspected, esp_root=None, userland_root='', auto_update=None):
-    """Update EFI/UniXNU/Installer/ on ESP using an explicit ESP_ROOT or a private -o nobrowse mount."""
+def apply_esp_update_macos(version, inspected, esp_root=None, userland_root='', auto_update=None, esp_free_bytes=None):
+    """Update EFI/UniXNU/Installer/ on ESP using an explicit ESP_ROOT or a private -o nobrowse / raw-FAT32 mount."""
     try:
         with open_hidden_esp(esp_root=esp_root, userland_root=userland_root) as mnt:
             if mnt is None:
                 return None
-            return update_esp_installer(mnt, version, inspected, auto_update=auto_update)
+            return update_esp_installer(mnt, version, inspected, auto_update=auto_update, esp_free_bytes=esp_free_bytes)
     except StageError:
-        if esp_root is None and userland_root:
+        if esp_root is None and userland_root and not os.environ.get('PIANO_ESP_DEVICE', '').strip():
             return None
         raise
 
@@ -1138,7 +1351,7 @@ def clean_stale_cache(cache_dir, keep_sums):
 def stage_release(cache_dir, version=None, source=None, esp_root=None, update_esp=True,
                   write_auto_update=True, include_apple_full=False, include_apple_update=True,
                   apple_mirror=None, releases_url=RELEASES_API, userland_root='', proxies=None,
-                  keep_shared=None):
+                  keep_shared=None, esp_free_bytes=None):
     """Stage and SHA-256-verify all required artifacts for an offline Maintenance Linux upgrade into CACHE_DIR,
     and optionally update ESP EFI/UniXNU/Installer/ in place."""
     proxies = macos_system_proxies() if proxies is None else proxies
@@ -1192,6 +1405,9 @@ def stage_release(cache_dir, version=None, source=None, esp_root=None, update_es
         for role_info in (manifest.get('archives') or {}).values():
             if role_info.get('filename') == name and 'bytes' in role_info:
                 expected_size = int(role_info['bytes'])
+        raw_cache_free = esp_free_bytes_for(cache_dir, explicit_free_bytes=esp_free_bytes)
+        if raw_cache_free is not None and expected_size is not None and raw_cache_free < expected_size + (16 << 20):
+            raise StageError(f'not enough free space on hidden ESP for {name} ({expected_size >> 20} MiB needed)')
         log(f'staging {name}...')
         download_verified(asset_url(name), cache_dir / name, want[name],
                           expected_size=expected_size, proxies=proxies)
@@ -1242,7 +1458,8 @@ def stage_release(cache_dir, version=None, source=None, esp_root=None, update_es
                 auto_intent['keep_shared'] = bool(sh_pol['default_keep'])
     if update_esp:
         esp_dir = apply_esp_update_macos(target_version, inspected, esp_root=esp_root,
-                                         userland_root=userland_root, auto_update=auto_intent)
+                                         userland_root=userland_root, auto_update=auto_intent,
+                                         esp_free_bytes=esp_free_bytes)
         if esp_dir:
             log(f'updated ESP maintenance environment -> {esp_dir}')
 

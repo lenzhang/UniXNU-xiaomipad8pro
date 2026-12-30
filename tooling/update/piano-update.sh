@@ -22,6 +22,8 @@ R=${PIANO_USERLAND_ROOT:-}
 P=$R/private/var/piano
 ESP_MNT=${PIANO_ESP_ROOT:-}
 OWN_ESP_MNT=''
+OWN_ESP_RAW=''
+OWN_ESP_FAT=''
 OWN_SHARED_MNT=''
 U=$R/Volumes/Shared/piano-update
 STATE=$R/private/var/db/piano-userland
@@ -30,8 +32,12 @@ MIN_BATTERY=30      # percent without a charger, as onepluspad-2pro-macos 8ba1ba
 
 cleanup_mounts() {
   if [ -n "$OWN_ESP_MNT" ] && [ -d "$OWN_ESP_MNT" ]; then
-    umount "$OWN_ESP_MNT" >/dev/null 2>&1 || diskutil unmount force "$OWN_ESP_MNT" >/dev/null 2>&1 || :
-    rmdir "$OWN_ESP_MNT" >/dev/null 2>&1 || :
+    if [ -n "$OWN_ESP_RAW" ]; then
+      case $OWN_ESP_MNT in "$P"/.esp-mount.*) rm -rf "$OWN_ESP_MNT" >/dev/null 2>&1 || : ;; esac
+    else
+      umount "$OWN_ESP_MNT" >/dev/null 2>&1 || diskutil unmount force "$OWN_ESP_MNT" >/dev/null 2>&1 || :
+      rmdir "$OWN_ESP_MNT" >/dev/null 2>&1 || :
+    fi
   fi
   if [ -n "$OWN_SHARED_MNT" ] && [ -d "$OWN_SHARED_MNT" ]; then
     umount "$OWN_SHARED_MNT" >/dev/null 2>&1 || diskutil unmount force "$OWN_SHARED_MNT" >/dev/null 2>&1 || :
@@ -61,6 +67,62 @@ stage() {       # stage DIR: the userland stage's name, the hash of its own list
   [ -f "$1/SHA256SUMS" ] && shasum -a 256 "$1/SHA256SUMS" | cut -d' ' -f1
 }
 
+python3_usable() {
+  cand=$1
+  [ -n "$cand" ] && [ -x "$cand" ] || return 1
+  if [ "$cand" = /usr/bin/python3 ] && [ -x /usr/bin/xcode-select ] && ! /usr/bin/xcode-select -p >/dev/null 2>&1; then
+    return 1
+  fi
+  return 0
+}
+
+find_python3() {
+  for cand in "${PIANO_PYTHON3:-}" /opt/homebrew/bin/python3 /usr/local/bin/python3 \
+              /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
+              "$(command -v python3 2>/dev/null || :)" /usr/bin/python3; do
+    if python3_usable "$cand"; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+esp_fat_tool() {
+  for cand in "${PIANO_ESP_FAT:-}" "$R/usr/local/libexec/piano-update/piano-esp-fat"; do
+    [ -n "$cand" ] && [ -x "$cand" ] && { printf '%s\n' "$cand"; return 0; }
+  done
+  here_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+  for cand in "$here_dir/../native/piano-esp-fat/piano-esp-fat" "$here_dir/piano-esp-fat"; do
+    [ -x "$cand" ] && { printf '%s\n' "$cand"; return 0; }
+  done
+  return 1
+}
+
+esp_sync_put() {
+  sync_file=$1
+  [ -n "$OWN_ESP_RAW" ] && [ -n "$OWN_ESP_FAT" ] && [ -n "$OWN_ESP_MNT" ] || return 0
+  case $sync_file in
+    "$OWN_ESP_MNT"/*)
+      sync_rel=${sync_file#"$OWN_ESP_MNT"/}
+      "$OWN_ESP_FAT" put "$OWN_ESP_RAW" "$sync_file" "$sync_rel"
+      ;;
+  esac
+}
+
+esp_rm_path() {
+  rm_target=$1
+  [ -n "$rm_target" ] || return 0
+  rm -rf "$rm_target" 2>/dev/null || :
+  [ -n "$OWN_ESP_RAW" ] && [ -n "$OWN_ESP_FAT" ] && [ -n "$OWN_ESP_MNT" ] || return 0
+  case $rm_target in
+    "$OWN_ESP_MNT"/*)
+      rm_rel=${rm_target#"$OWN_ESP_MNT"/}
+      "$OWN_ESP_FAT" rm --recursive "$OWN_ESP_RAW" "$rm_rel" >/dev/null 2>&1 || :
+      ;;
+  esac
+}
+
 mount_hidden_esp() {
   if [ -n "$ESP_MNT" ] && [ -d "$ESP_MNT/EFI/UniXNU" ]; then
     return 0
@@ -71,20 +133,49 @@ mount_hidden_esp() {
       return 0
     fi
   done
-  [ -z "$R" ] || return 1
-  esp_ident=$(diskutil list 2>/dev/null | awk '/EFI|PIANOESP/ {print $NF; exit}')
-  [ -n "$esp_ident" ] || return 1
+  if [ -n "${PIANO_ESP_DEVICE:-}" ]; then
+    esp_cands=$PIANO_ESP_DEVICE
+  elif [ -z "$R" ]; then
+    esp_cands=$(diskutil list 2>/dev/null | awk '/EFI|PIANOESP/ {print $NF}')
+  else
+    return 1
+  fi
+  [ -n "$esp_cands" ] || return 1
   mkdir -p "$P" 2>/dev/null || return 1
   OWN_ESP_MNT=$(mktemp -d "$P/.esp-mount.XXXXXXXX") || return 1
-  [ -x /sbin/fsck_msdos ] && /sbin/fsck_msdos -y "/dev/r$esp_ident" >/dev/null 2>&1 || :
-  if mount_msdos -o nobrowse "/dev/$esp_ident" "$OWN_ESP_MNT" >/dev/null 2>&1 || \
-     diskutil mount nobrowse -mountPoint "$OWN_ESP_MNT" "/dev/$esp_ident" >/dev/null 2>&1; then
-    if [ -d "$OWN_ESP_MNT/EFI/UniXNU" ]; then
+  fat_tool=$(esp_fat_tool || :)
+  for esp_ident in $esp_cands; do
+    case $esp_ident in
+      /*)
+        blk_dev=$esp_ident
+        raw_dev=$(printf '%s' "$esp_ident" | sed 's#^/dev/disk#/dev/rdisk#')
+        [ -e "$raw_dev" ] || raw_dev=$esp_ident
+        ;;
+      *)
+        blk_dev=/dev/$esp_ident
+        raw_dev=/dev/r$esp_ident
+        ;;
+    esac
+    [ -x /sbin/fsck_msdos ] && /sbin/fsck_msdos -y "$raw_dev" >/dev/null 2>&1 || :
+    if [ ! -f "$blk_dev" ] && { mount_msdos -o nobrowse "$blk_dev" "$OWN_ESP_MNT" >/dev/null 2>&1 || \
+       diskutil mount nobrowse -mountPoint "$OWN_ESP_MNT" "$blk_dev" >/dev/null 2>&1; }; then
+      if [ -d "$OWN_ESP_MNT/EFI/UniXNU" ]; then
+        ESP_MNT=$OWN_ESP_MNT
+        OWN_ESP_RAW=''
+        return 0
+      fi
+      umount "$OWN_ESP_MNT" >/dev/null 2>&1 || diskutil unmount force "$OWN_ESP_MNT" >/dev/null 2>&1 || :
+    fi
+    if [ -n "$fat_tool" ] && "$fat_tool" exists "$raw_dev" EFI/UniXNU >/dev/null 2>&1; then
+      mkdir -p "$OWN_ESP_MNT/EFI/UniXNU" || break
+      "$fat_tool" extract --if-exists "$raw_dev" EFI/UniXNU/Update "$OWN_ESP_MNT/EFI/UniXNU/Update" >/dev/null 2>&1 || :
+      "$fat_tool" extract --if-exists "$raw_dev" piano-update "$OWN_ESP_MNT/piano-update" >/dev/null 2>&1 || :
       ESP_MNT=$OWN_ESP_MNT
+      OWN_ESP_RAW=$raw_dev
+      OWN_ESP_FAT=$fat_tool
       return 0
     fi
-    umount "$OWN_ESP_MNT" >/dev/null 2>&1 || diskutil unmount force "$OWN_ESP_MNT" >/dev/null 2>&1 || :
-  fi
+  done
   rmdir "$OWN_ESP_MNT" >/dev/null 2>&1 || :
   OWN_ESP_MNT=''
   return 1
@@ -103,14 +194,13 @@ recover_migrated_shared_files() {
   mig=$1
   [ -f "$mig" ] || return 0
   dest=$R/Users/Shared/Recovered-From-Shared
-  mkdir -p "$dest" && tar -xf "$mig" -C "$dest" && rm -f "$mig" &&
+  mkdir -p "$dest" && tar -xf "$mig" -C "$dest" && esp_rm_path "$mig" &&
     log "recovered files from merged Shared partition into $dest"
 }
 
 grow_macos_container_if_needed() {
   [ -z "$R" ] && [ "$(id -u)" = 0 ] || return 0
-  py=/usr/bin/python3
-  [ -x "$py" ] || py=$(command -v python3 2>/dev/null || return 0)
+  py=$(find_python3) || return 0
   grow_target=$("$py" - <<'PY' 2>/dev/null
 import plistlib, subprocess
 raw = subprocess.check_output(['/usr/sbin/diskutil', 'apfs', 'list', '-plist'], stderr=subprocess.DEVNULL)
@@ -146,8 +236,9 @@ post_update_housekeeping() {
   mount_hidden_esp >/dev/null 2>&1 || :
   if [ -n "$ESP_MNT" ] && [ -d "$ESP_MNT/EFI/UniXNU" ]; then
     recover_migrated_shared_files "$ESP_MNT/EFI/UniXNU/Update/shared-migrated.tar"
-    rm -rf "$ESP_MNT/EFI/UniXNU/Cache" "$ESP_MNT/piano-update" 2>/dev/null || :
-    [ -n "$cur_ver" ] && rm -rf "$ESP_MNT/EFI/UniXNU/Update/$cur_ver" 2>/dev/null || :
+    esp_rm_path "$ESP_MNT/EFI/UniXNU/Cache"
+    esp_rm_path "$ESP_MNT/piano-update"
+    [ -n "$cur_ver" ] && esp_rm_path "$ESP_MNT/EFI/UniXNU/Update/$cur_ver"
   fi
   if [ -d "$R/Volumes/Shared/EFI/UniXNU" ]; then
     # One-boot v1.0/v1.1 -> v1.2 ESP bridge after shared_data was deleted & merged: clean up, unmount, and restore PIANOESP label.
@@ -158,9 +249,10 @@ post_update_housekeeping() {
       bridge_dev=$(df /Volumes/Shared 2>/dev/null | awk 'NR==2 {print $1}')
       diskutil unmount /Volumes/Shared >/dev/null 2>&1 || umount /Volumes/Shared >/dev/null 2>&1 || :
       helper=$(stage_helper_path || :)
-      if [ -n "$bridge_dev" ] && [ -n "$helper" ]; then
+      py=$(find_python3 || :)
+      if [ -n "$bridge_dev" ] && [ -n "$helper" ] && [ -n "$py" ]; then
         raw_dev=$(printf '%s' "$bridge_dev" | sed 's#^/dev/disk#/dev/rdisk#')
-        /usr/bin/python3 "$helper" --relabel-esp "$raw_dev" PIANOESP >/dev/null 2>&1 || :
+        "$py" "$helper" --relabel-esp "$raw_dev" PIANOESP >/dev/null 2>&1 || :
       fi
     fi
   elif [ -d "$R/Volumes/Shared" ]; then
@@ -217,7 +309,7 @@ put_json() {    # put_json FILE KEY VALUE ...: FILE becomes an object of strings
     plutil -insert "$1" -string "$2" "$new" || return 1
     shift 2
   done
-  plutil -convert json -o "$file.new" "$new" && rm -f "$new" && mv -f "$file.new" "$file"
+  plutil -convert json -o "$file.new" "$new" && rm -f "$new" && mv -f "$file.new" "$file" && esp_sync_put "$file"
 }
 
 fetch() {       # fetch URL FILE: prints the server's address, which the maintenance system uses (it has no name service)
@@ -235,7 +327,7 @@ offered() {     # offered URL: fetches the unit's package to $tmp/package and it
 setup() {
   root setup
   [ $# = 2 ] || die 'usage: piano-update setup UNIT URL'
-  shared || mkdir "$U" || die 'the volume Shared is not there'
+  shared || mkdir -p "$U" || die 'the volume Shared is not there'
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
   address=$(fetch "$2/update-key.pub" "$tmp/key") || die "$2 does not answer"
   openssl ec -pubin -in "$tmp/key" -noout 2>/dev/null || die 'the server sent no key'
@@ -267,7 +359,7 @@ power() {       # a restart in the middle of a write is the one thing the plan c
 ask() {         # the next start is the maintenance system (firmware/selector/bootflag.h request 11)
   sysctl -w machdep.piano_bootflag=11 >/dev/null 2>&1
   case $(sysctl -n machdep.piano_bootflag) in 176|180|184|188) return 0 ;; esac
-  rm -f "$U/request.json"
+  esp_rm_path "$U/request.json"
   return 1
 }
 
@@ -295,7 +387,7 @@ request() {     # request ACTION [--no-restart] [--from PLACE]
   elif [ -n "$from" ]; then
     case $from in http://*|https://*) curl -sS -f -o "$U/package.tar" "$from" || die "$from does not answer" ;;
       *) cp "$from" "$U/package.tar" || die "$from cannot be read" ;; esac
-    put_json "$U/request.json" action install file package.tar
+    esp_sync_put "$U/package.tar" && put_json "$U/request.json" action install file package.tar
   else
     name=$(get "$U/config.json" name)
     address=$(offered "$name") || die 'the update server does not answer'
@@ -316,7 +408,8 @@ status() {
 }
 
 result() {      # result TEXT: for status and the menu-bar item
-  cp "$U/state.json" "$U/state.new" && plutil -replace result.text -string "$1" "$U/state.new" && mv -f "$U/state.new" "$U/state.json"
+  cp "$U/state.json" "$U/state.new" && plutil -replace result.text -string "$1" "$U/state.new" &&
+    mv -f "$U/state.new" "$U/state.json" && esp_sync_put "$U/state.json"
 }
 
 apply() {       # apply VERSION: install the userland that came with it. Shared belongs to everybody, so nothing of it is trusted unseen.
@@ -367,13 +460,15 @@ change() {      # change VERSION STAGE [LIVE_OK]: make STAGE the installed userl
     return 1
   fi
   if [ "${3:-0}" = 1 ] && live_ready; then
-    rm -rf "${U:?}/$1" "$U/package.tar" 2>/dev/null || :
-    [ -n "$ESP_MNT" ] && rm -rf "$ESP_MNT/EFI/UniXNU/Cache" 2>/dev/null || :
+    esp_rm_path "${U:?}/$1"
+    esp_rm_path "$U/package.tar"
+    [ -n "$ESP_MNT" ] && esp_rm_path "$ESP_MNT/EFI/UniXNU/Cache"
     log "the userland of $1 is in place (applied live without restart)"
     return 0
   fi
-  rm -rf "${U:?}/$1" "$U/package.tar" 2>/dev/null || :
-  [ -n "$ESP_MNT" ] && rm -rf "$ESP_MNT/EFI/UniXNU/Cache" 2>/dev/null || :
+  esp_rm_path "${U:?}/$1"
+  esp_rm_path "$U/package.tar"
+  [ -n "$ESP_MNT" ] && esp_rm_path "$ESP_MNT/EFI/UniXNU/Cache"
   sysctl -w machdep.piano_bootguard_clear=1 >/dev/null 2>&1
   log "the userland of $1 is in place: restarting"
   shutdown -r now
@@ -423,12 +518,14 @@ boot() {
     [ $? = 2 ] && return 0
   fi
   version=$(running) have=$(stage "$P/userland")
-  if [ -z "$version" ]; then echo "- $have" > "$U/healthy"; post_update_housekeeping ""; exit 0; fi
+  if [ -z "$version" ]; then echo "- $have" > "$U/healthy"; esp_sync_put "$U/healthy"; post_update_housekeeping ""; exit 0; fi
   default=$(get "$U/state.json" default.version)
   if [ "$version" = "$default" ]; then want=$(get "$U/state.json" default.stage); else want=$(get "$U/state.json" rollback.stage); fi
   if [ "$version" = "$default" ] && { [ -z "$want" ] || [ "$have" = "$want" ]; }; then
     echo "$version $have" > "$U/healthy"
-    rm -rf "${U:?}/$version" "$U/package.tar"
+    esp_sync_put "$U/healthy"
+    esp_rm_path "${U:?}/$version"
+    esp_rm_path "$U/package.tar"
     post_update_housekeeping "$version"
     if [ "$applied_live" = 1 ]; then
       log "$version is healthy (applied live without restart)"
@@ -467,8 +564,7 @@ stage_system() { # stage_system [--version TAG] [--from DIR|URL] [--apple] [--no
     [ -f "$here_dir/stage_system.py" ] && helper=$here_dir/stage_system.py
   fi
   [ -f "$helper" ] || die 'missing stage_system.py helper'
-  py=/usr/bin/python3
-  [ -x "$py" ] || py=$(command -v python3 2>/dev/null || echo python3)
+  py=$(find_python3) || die 'python3 is not available (install Python 3 or Xcode Command Line Tools)'
   "$py" "$helper" "$@" || exit $?
   if [ "$do_restart" = 1 ]; then
     ask || die 'this tablet'\''s boot_a or kernel does not know the maintenance request yet (docs/tablet-update.md, first installation)'

@@ -704,10 +704,22 @@ def gate_g5_userland_camera_wallpaper_sip(rel):
                     'com.unixnu.PianoCamera.Extension.systemextension/Contents/MacOS/com.unixnu.PianoCamera.Extension',
                     '/usr/local/libexec/piano-still-wallpaper',
                     '/usr/local/libexec/piano-wallpaper-sync',
+                    '/usr/local/libexec/piano-update/piano-esp-fat',
                 )
                 for req in required_dests:
                     if req not in active_dests:
                         problems.append(f'userland-update.tar missing required destination {req}')
+                if '/usr/local/libexec/piano-update/piano-esp-fat' in active_dests:
+                    esp_fat_staged = active_dests['/usr/local/libexec/piano-update/piano-esp-fat'][2]
+                    esp_fat_bytes = files.get(esp_fat_staged, (b'', 0))[0]
+                    if esp_fat_bytes[:4] != b'\xcf\xfa\xed\xfe':
+                        problems.append('userland-update.tar piano-esp-fat is not a 64-bit arm64/arm64e Mach-O binary (W-402)')
+
+                install_sh_bytes = files.get('install.sh', (b'', 0))[0]
+                if not re.search(rb'exec\s+9>&-.*housekeeping\s+--delayed', install_sh_bytes):
+                    problems.append(
+                        'userland-update.tar install.sh missing "exec 9>&-" before background "housekeeping --delayed" (W-402 FD-9 deadlock)'
+                    )
 
                 sysext_dirs, sysext_files = userland_seed.camera_sysext_entries(files)
                 by_name = {name: body for name, body, _ in sysext_files}
@@ -719,7 +731,25 @@ def gate_g5_userland_camera_wallpaper_sip(rel):
                     exts = db.get('extensions') or []
                     if len(exts) != 1 or exts[0].get('state') != 'activated_enabled':
                         problems.append('pre-seeded Library/SystemExtensions/db.plist is not activated_enabled')
-    checks.append('G5.1 userland SHA256SUMS, clean /Applications, camera pre-trust & static wallpaper')
+
+    kexts = rel.archives.get('kexts', {})
+    ufs_obj = kexts.get('native-kexts/NativeUfs/NativeUfs.o', b'')
+    if b'UFS 4.0 EFI' not in ufs_obj or b'UFS 4.0 Shared' not in ufs_obj:
+        problems.append(
+            'native-kexts/NativeUfs/NativeUfs.o missing internal PianoDiskIdentity ("UFS 4.0 EFI" / "UFS 4.0 Shared") for ESP/Shared (W-402)'
+        )
+    ufs_cpp = REPO / 'package/NativeUfs/NativeUfs.cpp'
+    if ufs_cpp.is_file():
+        utext = ufs_cpp.read_text()
+        m_esp = re.search(r'class\s+NativeUfsEspBlock\b.*?\bregisterService\s*\(\s*\)\s*;', utext, re.S)
+        if not m_esp or 'pianodisk::publish' not in m_esp.group(0):
+            problems.append('repo package/NativeUfs/NativeUfs.cpp NativeUfsEspBlock::start() missing pianodisk::publish before registerService() (W-402)')
+    repo_install_sh = REPO / 'tooling/userland/install.sh'
+    if repo_install_sh.is_file():
+        if not re.search(r'exec\s+9>&-.*housekeeping\s+--delayed', repo_install_sh.read_text()):
+            problems.append('repo tooling/userland/install.sh missing "exec 9>&-" on "housekeeping --delayed" (W-402)')
+
+    checks.append('G5.1 userland SHA256SUMS, clean /Applications, camera pre-trust, static wallpaper, piano-esp-fat, ESP internal disk & FD-9 lock')
 
     # Sub-check 10: kernel.adt /chosen/asmb/lp-sip0 allows camera SystemExtension (0x3 or 0x13)
     adt_bytes = setup.get('setup/kernel.adt')
