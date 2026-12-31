@@ -6,6 +6,7 @@
 #import "StatusPopoverView.h"
 #import "SystemMetrics.h"
 #import "PanelLayout.h"
+#import "UpdateChecker.h"
 #import "../../piano-torch/piano-torch-client.h"
 
 NS_ASSUME_NONNULL_BEGIN
@@ -27,6 +28,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)refreshPianoExtras;
 - (void)setControlCenterCallbacksWithDismiss:(void (^)(void))dismiss
                                     checkOTA:(void (^)(void))checkOTA;
+// The version is the new one while one is available, and the installed one while there is none.
+- (void)showUpdateCheck:(ErhaiUpdateState)state version:(nullable NSString *)version;
 - (void)presentOnboardingIfNeeded;
 - (void)presentOnboarding;
 - (void)presentFeedback;

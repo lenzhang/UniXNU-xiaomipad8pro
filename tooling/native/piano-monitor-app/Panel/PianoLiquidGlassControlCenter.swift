@@ -198,7 +198,10 @@ final class PianoControlCenterStore: ObservableObject {
   @Published var torchAvailable: Bool = false
   @Published var torchLevelMa: Int32 = 0
   @Published var keepAwakeOn: Bool = false
-  @Published var updateAvailableVersion: String? = nil
+  @Published var updateAvailableVersion: String? = nil   // offered by the home server (piano-update)
+  @Published private(set) var updateAnswer: PianoUpdateAnswer = .idle
+  private var updateAsked = false   // the check that runs was started here, so its end is said aloud
+  var say: ((PianoHUDContent) -> Void)?   // host tests listen here instead of opening the capsule
 
   var onSetChargeLimit: ((Bool) -> Void)?
   var onSetAutoDeepSleep: ((Bool) -> Void)?
@@ -218,6 +221,10 @@ final class PianoControlCenterStore: ObservableObject {
   var readSmoothFirst: () -> Bool = PianoReduceTransparencyBridge.read
   var writeSmoothFirst: (Bool) -> Bool = PianoReduceTransparencyBridge.write
   var openSmoothFirstSettings: () -> Void = { PianoReduceTransparencyBridge.openSettings() }
+  var writeOskMode: (PianoOskLayoutMode) -> Void = PianoOskModeBridge.write
+  var lowerOsk: () -> Void = PianoOskModeBridge.lower
+  var oskPreviewTime = Duration.seconds(2)
+  private var oskPreview: Task<Void, Never>?
   private var keepAwakeAssertion: IOPMAssertionID = 0
   private var refreshCheck: Task<Void, Never>?
 
@@ -403,8 +410,16 @@ final class PianoControlCenterStore: ObservableObject {
     withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
       oskMode = mode
     }
-    PianoOskModeBridge.write(mode)
+    writeOskMode(mode)
     onStateMutated?()
+    // Choosing a layout raises the keyboard, which then covers the panel's lower half: show it for a moment, then lower it.
+    oskPreview?.cancel()
+    oskPreview = Task { [weak self] in
+      guard let time = self?.oskPreviewTime else { return }
+      try? await Task.sleep(for: time)
+      guard let self, !Task.isCancelled else { return }
+      self.lowerOsk()
+    }
   }
 
   func openTouchUnlockSettings(preferredMode: String? = nil) {
@@ -539,7 +554,19 @@ final class PianoControlCenterStore: ObservableObject {
   }
 
   func triggerWirelessOTA() {
+    if updateAvailableVersion == nil {
+      if case .available = updateAnswer {} else { updateAsked = true }
+    }
     onCheckWirelessOTA?()
+  }
+
+  /// GitHub's checker says where it is, from the button, the gear menu or the daily check.
+  func showUpdateAnswer(_ answer: PianoUpdateAnswer) {
+    updateAnswer = answer
+    guard updateAsked, let spoken = answer.spoken else { return }
+    updateAsked = false
+    let content = PianoHUDContent(icon: answer.symbolName, title: spoken.title, subtitle: spoken.subtitle)
+    if let say { say(content) } else { hud.show(content) }
   }
 }
 
@@ -919,18 +946,27 @@ struct PianoLiquidGlassControlCenterView: View {
     .pianoLiquidGlassCard(cornerRadius: 10)
   }
 
+  private var updateColor: Color {
+    if store.updateAvailableVersion != nil { return .green }
+    switch store.updateAnswer {
+    case .available, .upToDate: return .green
+    case .failed: return .orange
+    case .idle, .checking: return kPianoBlue
+    }
+  }
+
   private var quickUtilityStrip: some View {
     HStack(spacing: 8) {
       Button {
         store.triggerWirelessOTA()
       } label: {
         HStack(spacing: 5) {
-          Image(systemName: store.updateAvailableVersion != nil ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath")
+          Image(systemName: store.updateAvailableVersion != nil ? "arrow.down.circle.fill" : store.updateAnswer.symbolName)
             .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(store.updateAvailableVersion != nil ? .green : kPianoBlue)
+            .foregroundStyle(updateColor)
           Text(store.updateAvailableVersion != nil
                ? PianoL10n.s(en: "Wireless OTA Ready", zh: "一键无线升级")
-               : PianoL10n.s(en: "Check Wireless OTA", zh: "一键检查更新"))
+               : store.updateAnswer.buttonTitle)
             .font(.system(size: 10.8, weight: .semibold))
             .lineLimit(1)
         }

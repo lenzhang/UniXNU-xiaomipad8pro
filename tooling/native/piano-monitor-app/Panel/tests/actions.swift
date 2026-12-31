@@ -233,6 +233,59 @@ struct Actions {
     cc.toggleSmoothFirst()
     precondition(!cc.smoothFirstOn && opened == 1 && dismissed == 1)
     print("PASS Smoothness First on, changed elsewhere, refused")
+    // Check for updates: the button shows where the check is, and only a check the user asked for is said aloud
+    var said: [String] = [], asked = 0
+    cc.say = { said.append($0.title) }
+    cc.onCheckWirelessOTA = { asked += 1 }
+    for chinese in [true, false] {
+      PianoL10n.overrideIsChinese = chinese
+      said = []
+      cc.showUpdateAnswer(.checking)
+      cc.showUpdateAnswer(.upToDate("1.3.3"))   // the daily check
+      precondition(said.isEmpty && cc.updateAnswer.buttonTitle == (chinese ? "已是最新 v1.3.3" : "Up to Date: v1.3.3"))
+      cc.triggerWirelessOTA()
+      cc.showUpdateAnswer(.checking)
+      precondition(said.isEmpty && cc.updateAnswer.buttonTitle == (chinese ? "正在检查…" : "Checking…"))
+      cc.showUpdateAnswer(.failed)
+      precondition(said == [chinese ? "没有检查成功" : "The check did not finish"])
+      cc.showUpdateAnswer(.failed)
+      precondition(said.count == 1)
+      cc.triggerWirelessOTA()
+      cc.showUpdateAnswer(.checking)
+      cc.showUpdateAnswer(.available("1.3.4"))
+      precondition(said.count == 2 && cc.updateAnswer.buttonTitle == (chinese ? "升级到 v1.3.4" : "Upgrade to v1.3.4"))
+      cc.triggerWirelessOTA()                    // this one opens the upgrade question: nothing more to say
+      cc.showUpdateAnswer(.available("1.3.4"))
+      precondition(said.count == 2)
+    }
+    PianoL10n.overrideIsChinese = nil
+    precondition(asked == 6)
+    print("PASS update check: checking, up to date, new version, no answer; the daily check stays silent")
+    // On-screen keyboard: a chosen layout is shown and lowered again; choosing another one starts the time again
+    var wrote: [PianoOskLayoutMode] = [], lowered = 0
+    cc.writeOskMode = { wrote.append($0) }
+    cc.lowerOsk = { lowered += 1 }
+    cc.oskPreviewTime = .milliseconds(200)
+    cc.selectOskMode(.split)
+    try? await Task.sleep(for: .milliseconds(100))
+    cc.selectOskMode(.docked)
+    try? await Task.sleep(for: .milliseconds(120))
+    precondition(wrote == [.split, .docked] && lowered == 0)
+    try? await Task.sleep(for: .milliseconds(400))
+    precondition(lowered == 1 && cc.oskMode == .docked)
+    // The command is the state's low four bits, whatever the time is; the lowering word is no layout to the panel itself
+    for ms in UInt64(1000)..<1016 {
+      for mode in PianoOskLayoutMode.allCases {
+        let state = PianoOskModeBridge.modeState(mode, milliseconds: ms)
+        precondition(Int(state & 0xf) == mode.rawValue && PianoOskLayoutMode.fromNotifyState(state) == mode)
+      }
+    }
+    precondition(PianoOskLayoutMode.fromUserInfo(PianoOskModeBridge.lowerUserInfo) == nil)
+    print("PASS on-screen keyboard: shown, then lowered once; layout kept; command bits exact")
+    // The panel's rate comes from the driver's selected_hz, not from the 30 Hz of a still picture
+    precondition(PianoServices.selectedHz("state=still bits=3 hz=30 target=120 selected_hz=120 still=1") == 120)
+    precondition(PianoServices.selectedHz("state=off why=no worker") == nil && PianoServices.selectedHz("selected_hz=0") == nil)
+    print("PASS panel rate from the display driver")
     failWrite = true
     policyModel.setLidSleepOnBattery(true)
     precondition(!policyModel.powerSettings.lidSleepOnBattery && policyModel.powerSettings.error == "not allowed")

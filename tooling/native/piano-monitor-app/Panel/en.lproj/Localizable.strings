@@ -180,6 +180,10 @@
 "upgrade.confirmBody" = "macOS will download and SHA-256-verify the new maintenance environment and upgrade packages into the hidden ESP partition (cleaned up automatically after completion), then restart to finish upgrading offline in one pass — keeping all personal data and apps.";
 "upgrade.keepSharedCheckbox" = "Keep Shared volume (%d GB) — uncheck to reclaim & merge into OS storage";
 "upgrade.confirmButton" = "Prepare & Upgrade";
+"upgrade.againTitle" = "Install v%@ Again?";
+"upgrade.againBody" = "The installed v%@ is the newest version. Continuing installs the same version again: macOS downloads and verifies the packages, then restarts to install them — keeping all personal data and apps.";
+"upgrade.againButton" = "Install Again";
+"upgrade.unknownBody" = "It is not known yet whether there is a new version; v%@ is installed. If that is the newest one, the same version is installed again.";
 "upgrade.stagingTitle" = "Preparing Upgrade";
 "upgrade.stagingHeading" = "Downloading & verifying %@…";
 "upgrade.stagingBody" = "Using your active macOS network & proxy to stage verified packages onto the hidden ESP and update the installer. The tablet will restart automatically when ready.";

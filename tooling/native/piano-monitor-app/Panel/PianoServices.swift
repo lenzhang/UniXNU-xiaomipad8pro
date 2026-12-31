@@ -193,6 +193,17 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     controlCenterStore.onCheckWirelessOTA = checkOTA
   }
 
+  func showUpdateCheck(_ state: ErhaiUpdateState, version: String?) {
+    let version = version ?? ""
+    switch state {
+    case .checking: controlCenterStore.showUpdateAnswer(.checking)
+    case .upToDate: controlCenterStore.showUpdateAnswer(.upToDate(version))
+    case .available: controlCenterStore.showUpdateAnswer(.available(version))
+    case .failed: controlCenterStore.showUpdateAnswer(.failed)
+    default: controlCenterStore.showUpdateAnswer(.idle)
+    }
+  }
+
   func presentOnboardingIfNeeded() {
     if let step = forceInitialOnboardingStep {
       onboardingController.present(initialStep: step)
@@ -340,15 +351,13 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     }
     if s.clusters.count >= 2 {
       // SM8750: c0 is Perf (6-core), c1 is Prime (2-core).
-      ls.cpuPerfSummary = s.clusters[0].nowMhz.map { String(format: "%.0f MHz", $0) }
-      ls.cpuPrimeSummary = s.clusters[1].nowMhz.map { String(format: "%.0f MHz", $0) }
-    } else if let first = s.clusters.first?.nowMhz {
-      ls.cpuPerfSummary = String(format: "%.0f MHz", first)
-      ls.cpuPrimeSummary = nil
+      ls.cpuPerfMhz = s.clusters[0].nowMhz ?? 0
+      ls.cpuPrimeMhz = s.clusters[1].nowMhz ?? 0
     } else {
-      ls.cpuPerfSummary = nil
-      ls.cpuPrimeSummary = nil
+      ls.cpuPerfMhz = s.clusters.first?.nowMhz ?? 0
+      ls.cpuPrimeMhz = 0
     }
+    ls.panelHz = MonitorRead.sysctlString("machdep.piano_dpu_idle_state").flatMap(Self.selectedHz) ?? 0
     ls.policyText = s.policy.isEmpty ? nil : s.policy
 
     ls.torchAvailable = torchService != 0 && torchLevelMa >= 0
@@ -365,6 +374,15 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     ls.updateFailureText = tabletUpdate.state.failure
     ls.bootflagSummary = lastBootflagSummary
     controlCenterStore.syncFromLiveState(ls)
+  }
+
+  /// selected_hz= of machdep.piano_dpu_idle_state: the chosen rate, not the 30 Hz of a still picture (hz=). Absent while the
+  /// driver's idle refresh is off.
+  static func selectedHz(_ text: String) -> Double? {
+    for word in text.split(separator: " ") where word.hasPrefix("selected_hz=") {
+      if let hz = Double(word.dropFirst("selected_hz=".count)), hz >= 1 { return hz }
+    }
+    return nil
   }
 
   static func merge(_ s: Sample, into d: inout ErhaiPanelDetails, power: inout ErhaiPowerSample) {

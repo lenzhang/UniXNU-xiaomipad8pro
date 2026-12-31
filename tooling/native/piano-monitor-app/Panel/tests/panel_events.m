@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Link the actual delegate. No NSApplication, status item, window or I/O source is created.
 #import "PianoPanel.h"
+#import "StatusFormat.h"
 #import "StatusPopoverView.h"
+#import "UpdateChecker.h"
 #include <assert.h>
 
 // No defaults domain and no controller view. The real controller decides which samples to request.
@@ -168,6 +170,66 @@ static void versionSkew(void) {
     puts("PASS version pill: kernel ahead, kernel older, both the same, kernel unknown");
 }
 
+// The numbers of the Performance card fit their labels at every clock, in both languages, and a rate nobody knows leaves no "--".
+static void perfCard(void) {
+    ErhaiPanelModel *m = [ErhaiPanelModel new];
+    m.deviceName = m.macOSLabel = @"Piano";
+    m.deviceSymbol = @"ipad.landscape";
+    m.clusterNames = @[];
+    m.controls = @[];
+    ErhaiStatusPopoverController *c = [[ErhaiStatusPopoverController alloc] initWithModel:m store:[Selection new]];
+    [c loadView];
+    PianoLiveState *ls = [PianoLiveState new];
+    void (^refresh)(void) = ^{
+        const double none[1] = {0};
+        [c updatePianoState:ls];
+        [c updateWithCpu:(ErhaiCpuSample){.valid = YES, .totalPercent = 100.0} cpuSparkline:none cpuCount:0 memory:(ErhaiMemSample){0}
+                 details:(ErhaiPanelDetails){0} network:(ErhaiNetSample){0} rxSparkline:none txSparkline:none
+                netCount:0 power:(ErhaiPowerSample){0} thermalState:NSProcessInfoThermalStateNominal];
+    };
+    NSTextField *cpu = [c valueForKey:@"perfCpuLabel"], *gpu = [c valueForKey:@"perfGpuLabel"], *display = [c valueForKey:@"perfDisplayLabel"];
+    refresh();
+    assert(display.hidden);
+    ls.panelHz = 120;
+    refresh();
+    assert(!display.hidden);
+    // No bundle here: the sentence comes from the tables, the value from the code.
+    void (^fits)(NSTextField *, NSString *) = ^(NSTextField *label, NSString *text) {
+        label.stringValue = text;
+        CGFloat need = label.cell.cellSize.width;
+        if (need > NSWidth(label.frame)) {
+            fprintf(stderr, "FAIL \"%s\" needs %.1f of %.1f points\n", text.UTF8String, need, NSWidth(label.frame));
+            exit(1);
+        }
+    };
+    for (NSString *locale in @[@"en", @"zh-Hans"]) {
+        NSDictionary *table = [NSDictionary dictionaryWithContentsOfFile:[locale stringByAppendingString:@".lproj/Localizable.strings"]];
+        assert(table[@"cc.perf.cpu"]);
+        for (NSNumber *mhz in @[@307, @1017.6, @3532.8, @4320, @4888.8]) {
+            NSString *value = [NSString stringWithFormat:@"%@/%@ GHz", ErhaiGHz(mhz.doubleValue), ErhaiGHz(mhz.doubleValue)];
+            fits(cpu, [NSString stringWithFormat:table[@"cc.perf.cpu"], value]);
+        }
+        fits(cpu, [NSString stringWithFormat:table[@"cc.perf.cpu"], ErhaiPercent(100.0)]);
+        fits(gpu, [NSString stringWithFormat:table[@"cc.perf.gpu"], @"1100 MHz"]);
+        fits(display, [NSString stringWithFormat:table[@"cc.perf.display"], ErhaiHz(144)]);
+    }
+    puts("PASS performance card: both CPU clocks, GPU and panel rate fit; an unknown rate is left out");
+}
+
+// The question before an upgrade: a version that is installed already is only installed again, and an unknown answer says so.
+static void upgradeQuestion(void) {
+    NSString *(^title)(ErhaiUpdateState, BOOL, NSString *) = ^(ErhaiUpdateState state, BOOL offered, NSString *installed) {
+        return [ErhaiUpgradeQuestion(state, offered, installed) componentsJoinedByString:@"|"];
+    };
+    assert([title(ErhaiUpdateStateUpToDate, NO, @"1.3.3") hasPrefix:@"upgrade.againTitle|upgrade.againBody|upgrade.againButton"]);
+    assert([title(ErhaiUpdateStateAvailable, NO, @"1.3.3") hasPrefix:@"upgrade.confirmTitle|upgrade.confirmBody|"]);
+    assert([title(ErhaiUpdateStateUpToDate, YES, @"1.3.3") hasPrefix:@"upgrade.confirmTitle|upgrade.confirmBody|"]);
+    assert([title(ErhaiUpdateStateUpToDate, NO, nil) hasPrefix:@"upgrade.confirmTitle|upgrade.confirmBody|"]);
+    for (NSNumber *state in @[@(ErhaiUpdateStateIdle), @(ErhaiUpdateStateChecking), @(ErhaiUpdateStateFailed)])
+        assert([title(state.integerValue, NO, @"1.3.3") hasPrefix:@"upgrade.confirmTitle|upgrade.unknownBody"]);
+    puts("PASS upgrade question: new version, the same version again, not known");
+}
+
 @interface ErhaiStatusApp : NSObject
 - (void)onThermalChange:(NSNotification *)notification;
 - (void)popoverWillClose:(NSNotification *)notification;
@@ -205,6 +267,8 @@ int main(void) {
         hosted();
         drawersAndRedaction();
         versionSkew();
+        perfCard();
+        upgradeQuestion();
         Recorder *app = [Recorder new];
         [app setValue:@YES forKey:@"popoverOpen"];
         post(app, NO);

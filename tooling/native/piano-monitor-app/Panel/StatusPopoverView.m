@@ -2634,10 +2634,10 @@ static CGFloat layoutHostedFullWidth(NSView *view) {
     }
 
     NSString *cpuText;
-    if (_piano.cpuPrimeSummary.length && _piano.cpuPerfSummary.length) {
-        cpuText = [NSString stringWithFormat:@"%@ / %@", _piano.cpuPrimeSummary, _piano.cpuPerfSummary];
-    } else if (_piano.cpuPerfSummary.length) {
-        cpuText = _piano.cpuPerfSummary;
+    if (_piano.cpuPrimeMhz > 0 && _piano.cpuPerfMhz > 0) {   // GHz: the label has room for two short numbers
+        cpuText = [NSString stringWithFormat:@"%@/%@ GHz", ErhaiGHz(_piano.cpuPrimeMhz), ErhaiGHz(_piano.cpuPerfMhz)];
+    } else if (_piano.cpuPerfMhz > 0) {
+        cpuText = [ErhaiGHz(_piano.cpuPerfMhz) stringByAppendingString:@" GHz"];
     } else if (cpu.valid) {
         cpuText = ErhaiPercent(cpu.totalPercent);
     } else {
@@ -2649,9 +2649,10 @@ static CGFloat layoutHostedFullWidth(NSView *view) {
                       : (details.gpuFreqValid ? [NSString stringWithFormat:@"%.0f MHz", details.gpuMaxMhz] : @"--");
     setText(_perfGpuLabel, [NSString stringWithFormat:L(@"cc.perf.gpu"), gpuText]);
 
-    double hz = _piano.displayRefreshValid ? _piano.displayRefreshHz : details.displayRefreshHz;
-    NSString *hzText = hz >= 1.0 ? ErhaiHz(hz) : @"--";
-    setText(_perfDisplayLabel, [NSString stringWithFormat:L(@"cc.perf.display"), hzText]);
+    double hz = _piano.panelHz >= 1.0 ? _piano.panelHz
+              : (_piano.displayRefreshValid ? _piano.displayRefreshHz : details.displayRefreshHz);
+    _perfDisplayLabel.hidden = hz < 1.0;   // no reading, no item
+    if (hz >= 1.0) setText(_perfDisplayLabel, [NSString stringWithFormat:L(@"cc.perf.display"), ErhaiHz(hz)]);
 }
 
 - (void)refreshTelemetryGrid:(ErhaiCpuSample)cpu mem:(ErhaiMemSample)mem details:(ErhaiPanelDetails)details

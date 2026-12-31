@@ -117,7 +117,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     }
     if (_profile.platformGithub && _profile.platformVersion) {
         _platformUpdater = [[ErhaiUpdateController alloc] initWithRepository:_profile.platformGithub
-                                                              currentVersion:_profile.kernelVersion ?: _profile.platformVersion
+                                                              currentVersion:[self installedVersion]
                                                                        title:_profile.platformName
                                                                         hint:L(@"changelog.platformHint")
                                                                   upgradeURL:_profile.upgradeURL];
@@ -386,6 +386,10 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [_popoverController updateBootTargets:ErhaiBootTargetsPresent(spec, state) pendingLabel:state.pending];
 }
 
+- (NSString *)installedVersion {
+    return _profile.kernelVersion ?: _profile.platformVersion;
+}
+
 - (void)refreshUpdateState {
     switch (_platformUpdater.state) {
         case ErhaiUpdateStateIdle:
@@ -410,6 +414,9 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
             _updateMenuItem.enabled = YES;
             break;
     }
+    NSString *latest = _platformUpdater.latestAvailableVersion;
+    [self.services showUpdateCheck:_platformUpdater.state
+                           version:latest.length ? latest : [self installedVersion]];
     [_popoverController updatePlatformRelease:_platformUpdater.state
                                 latestVersion:_platformUpdater.latestAvailableVersion];
     BOOL toolUpdate = _toolUpdater.state == ErhaiUpdateStateAvailable;
@@ -737,9 +744,11 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     }
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
-    alert.messageText = L(@"upgrade.confirmTitle");
-    alert.informativeText = L(@"upgrade.confirmBody");
-    [alert addButtonWithTitle:L(@"upgrade.confirmButton")];
+    NSArray<NSString *> *question = ErhaiUpgradeQuestion(_platformUpdater.state, self.services.liveState.updateAvailableText.length > 0,
+                                                         [self installedVersion]);
+    alert.messageText = question[0];
+    alert.informativeText = question[1];
+    [alert addButtonWithTitle:question[2]];
     [alert addButtonWithTitle:L(@"switch.cancelButton")];
     int sharedGib = 0;
     BOOL defaultKeepShared = YES;
@@ -819,8 +828,10 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
                      self.services.liveState.updateAvailableText.length > 0;
     if (hasUpdate) {
         [self popoverRequestMaintUpgrade];
-    } else {
+    } else if (_platformUpdater) {
         [self popoverRequestCheckUpdates];
+    } else {
+        [self.services showUpdateCheck:ErhaiUpdateStateIdle version:nil];   // no version to compare with: the panel says so
     }
 }
 

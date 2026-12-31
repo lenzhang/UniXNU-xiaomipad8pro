@@ -180,6 +180,10 @@
 "upgrade.confirmBody" = "平板将先在当前 macOS 网络下预先下载并 SHA-256 校验新版维护环境与升级依赖包至隐藏 ESP 分区（完成后自动删除暂存包），随后自动重启免连网一次完成升级（保留全部个人数据与应用）。";
 "upgrade.keepSharedCheckbox" = "保留 Shared 共享磁盘（%d GB）— 取消勾选将在升级时自动合并回系统盘";
 "upgrade.confirmButton" = "准备并升级";
+"upgrade.againTitle" = "重新安装 v%@？";
+"upgrade.againBody" = "已安装的 v%@ 就是最新版本。继续会把同一版本重新安装一遍：先在当前 macOS 网络下下载并校验安装包，再自动重启完成安装（保留全部个人数据与应用）。";
+"upgrade.againButton" = "重新安装";
+"upgrade.unknownBody" = "还没有查到是否有新版本，当前安装的是 v%@。如果它就是最新版本，会把同一版本重新安装一遍。";
 "upgrade.stagingTitle" = "正在准备升级";
 "upgrade.stagingHeading" = "正在下载并校验升级包 %@…";
 "upgrade.stagingBody" = "正在复用当前 macOS 网络与代理将升级依赖写入隐藏 ESP 并更新维护环境，准备完成后将自动重启。";

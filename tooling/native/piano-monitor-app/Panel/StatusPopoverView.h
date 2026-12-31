@@ -61,8 +61,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) BOOL displayRefreshValid;
 @property (nonatomic) double displayRefreshHz;
 @property (nonatomic, copy) NSArray<NSString *> *clusterSummaries;
-@property (nonatomic, copy, nullable) NSString *cpuPrimeSummary;
-@property (nonatomic, copy, nullable) NSString *cpuPerfSummary;
+@property (nonatomic) double panelHz;       // the rate the display driver selected; 0 while unknown
+@property (nonatomic) double cpuPrimeMhz;   // 0 while unknown
+@property (nonatomic) double cpuPerfMhz;
 @property (nonatomic, copy, nullable) NSString *policyText;
 @property (nonatomic) BOOL torchAvailable;
 @property (nonatomic) int torchLevelMa;

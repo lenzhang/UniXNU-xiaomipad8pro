@@ -276,6 +276,20 @@ public enum PianoOskModeBridge {
     return .docked
   }
 
+  /// The keyboard reads the low four bits as its command (touch_parse_mode_state in piano-osk/TouchMini.h); the time above them
+  /// only makes each state a new one.
+  public static func modeState(_ mode: PianoOskLayoutMode, milliseconds: UInt64) -> UInt64 {
+    (milliseconds << 4) | UInt64(mode.rawValue)
+  }
+
+  /// Lower the keyboard and keep its layout. The keyboard takes "collapsed" as a command; the panel's own observer does not know the
+  /// word and reads the preferences, which this leaves as they are.
+  public static let lowerUserInfo = ["mode": "collapsed", "modeName": "collapsed"]
+  public static func lower() {
+    DistributedNotificationCenter.default().postNotificationName(
+      Notification.Name(notifyName), object: nil, userInfo: lowerUserInfo, deliverImmediately: true)
+  }
+
   public static func write(_ mode: PianoOskLayoutMode) {
     let raw = mode.rawString as CFString
     let isSplit: CFBoolean = (mode == .split) ? kCFBooleanTrue : kCFBooleanFalse
@@ -287,7 +301,7 @@ public enum PianoOskModeBridge {
     CFPreferencesSetAppValue(splitKey, isSplit, oskDomain)
     CFPreferencesAppSynchronize(oskDomain)
 
-    let stamp = (UInt64(Date().timeIntervalSince1970 * 1000) << 2) | UInt64(mode.rawValue & 0x3)
+    let stamp = modeState(mode, milliseconds: UInt64(Date().timeIntervalSince1970 * 1000))
     var token: Int32 = NOTIFY_TOKEN_INVALID
     if notify_register_check(notifyName, &token) == UInt32(NOTIFY_STATUS_OK), token != NOTIFY_TOKEN_INVALID {
       _ = notify_set_state(token, stamp)
@@ -300,6 +314,50 @@ public enum PianoOskModeBridge {
       deliverImmediately: true
     )
     notify_post(notifyName)
+  }
+}
+
+// MARK: - The answer of "check for updates", on the button that asks for it
+
+public enum PianoUpdateAnswer: Equatable, Sendable {
+  case idle                // not checked since the app started
+  case checking
+  case upToDate(String)    // the installed version
+  case available(String)   // the new one
+  case failed              // neither GitHub nor a mirror answered
+
+  public var buttonTitle: String {
+    switch self {
+    case .idle: return PianoL10n.s(en: "Check for Updates", zh: "一键检查更新")
+    case .checking: return PianoL10n.s(en: "Checking…", zh: "正在检查…")
+    case .upToDate(let version): return PianoL10n.s(en: "Up to Date: v\(version)", zh: "已是最新 v\(version)")
+    case .available(let version): return PianoL10n.s(en: "Upgrade to v\(version)", zh: "升级到 v\(version)")
+    case .failed: return PianoL10n.s(en: "No Answer · Try Again", zh: "没有回应 · 重试")
+    }
+  }
+
+  /// What the capsule says when a check the user started has ended.
+  public var spoken: (title: String, subtitle: String)? {
+    switch self {
+    case .checking: return nil
+    case .idle: return (PianoL10n.s(en: "Cannot check for updates", zh: "无法检查更新"),
+                        PianoL10n.s(en: "This build has no version number", zh: "这个构建没有版本号"))
+    case .upToDate(let version): return (PianoL10n.s(en: "Up to date", zh: "已是最新"),
+                                         PianoL10n.s(en: "v\(version) is the newest version", zh: "v\(version) 就是最新版本"))
+    case .available(let version): return (PianoL10n.s(en: "New version v\(version)", zh: "有新版本 v\(version)"),
+                                          PianoL10n.s(en: "Tap the button again to upgrade", zh: "再点一次按钮即可升级"))
+    case .failed: return (PianoL10n.s(en: "The check did not finish", zh: "没有检查成功"),
+                          PianoL10n.s(en: "The network or GitHub did not answer", zh: "网络不通，或 GitHub 没有回应"))
+    }
+  }
+
+  public var symbolName: String {
+    switch self {
+    case .available: return "arrow.down.circle.fill"
+    case .upToDate: return "checkmark.circle.fill"
+    case .failed: return "exclamationmark.triangle.fill"
+    case .idle, .checking: return "arrow.triangle.2.circlepath"
+    }
   }
 }
 

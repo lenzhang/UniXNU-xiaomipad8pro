@@ -120,6 +120,19 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
 @implementation ErhaiReleaseEntry
 @end
 
+NSArray<NSString *> *ErhaiUpgradeQuestion(ErhaiUpdateState state, BOOL offered, NSString *installed) {
+    NSString *body = L(@"upgrade.confirmBody");
+    if (offered || state == ErhaiUpdateStateAvailable || !installed.length)
+        return @[L(@"upgrade.confirmTitle"), body, L(@"upgrade.confirmButton")];
+    if (state == ErhaiUpdateStateUpToDate)
+        return @[[NSString stringWithFormat:L(@"upgrade.againTitle"), installed],
+                 [NSString stringWithFormat:L(@"upgrade.againBody"), installed], L(@"upgrade.againButton")];
+    // Not checked since the app started, or no answer: what is installed may be the newest.
+    return @[L(@"upgrade.confirmTitle"),
+             [NSString stringWithFormat:@"%@\n\n%@", [NSString stringWithFormat:L(@"upgrade.unknownBody"), installed], body],
+             L(@"upgrade.confirmButton")];
+}
+
 @implementation ErhaiUpdateController {
     NSString *_currentVersion;
     NSString *_title;
@@ -200,6 +213,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     NSURL *url = [NSURL URLWithString:_endpoint];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.HTTPMethod = @"GET";
+    req.timeoutInterval = 10.0;   // the mirrors come after it; the default is 60 s of "checking"
     req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     req.HTTPShouldHandleCookies = NO;
 

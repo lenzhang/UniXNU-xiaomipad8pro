@@ -12,6 +12,10 @@ typedef NS_ENUM(NSInteger, ErhaiUpdateState) {
     ErhaiUpdateStateFailed,
 };
 
+// The question before an upgrade: title, text and button. It says so when the installed version would only be installed again.
+// offered: the home server has an update of its own.
+NSArray<NSString *> *ErhaiUpgradeQuestion(ErhaiUpdateState state, BOOL offered, NSString *_Nullable installed);
+
 @interface ErhaiUpdateController : NSObject
 
 @property (nonatomic, readonly) ErhaiUpdateState state;
