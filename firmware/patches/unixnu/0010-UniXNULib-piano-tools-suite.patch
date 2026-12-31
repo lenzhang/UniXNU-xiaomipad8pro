@@ -386,7 +386,7 @@ index 6087436..986811d 100644
 +  )
 +{
 +  if (Degraded) {
-+    UniXNULog ("pogo: stop terms 0x%x soft: %a", mPogoSession.backend.stop_terms, UniXNUPogoTermNames ());
++    UniXNULog ("pogo: stop terms 0x%x, goes on: %a", mPogoSession.backend.stop_terms, UniXNUPogoTermNames ());
 +  } else {
 +    UniXNULog ("pogo: stop-failed (terms 0x%x: %a)", mPogoSession.backend.stop_terms, UniXNUPogoTermNames ());
 +  }

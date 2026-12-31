@@ -712,6 +712,14 @@ struct pogo_uefi_kb *pogo_sm8750_keyboard(struct pogo_sm8750_backend *b)
            ? &b->keyboard : NULL;
 }
 
+/* SE6 runs, is clocked and is on the pads: the one state a next owner could
+ * meet on the bus. With any of the three gone nothing toggles SDA/SCL. */
+static bool drives_bus(uint32_t terms)
+{
+    return (terms & (POGO_STOP_SOFT_M_ACTIVE | POGO_STOP_SOFT_CMD_OWNED)) &&
+           (terms & POGO_STOP_HARD_CLOCKS) && (terms & POGO_STOP_HARD_PINS);
+}
+
 bool pogo_sm8750_stop(struct pogo_sm8750_backend *b)
 {
     if (b->state == POGO_SM8750_STOPPED || b->state == POGO_SM8750_OFF)
@@ -728,11 +736,11 @@ bool pogo_sm8750_stop(struct pogo_sm8750_backend *b)
         ok = release(b) && irq && reset;
     }
     b->image = NULL;
-    /* A stop that executed the full containment but could not verify the
-     * SE6 engine or gpio97 latch state (soft terms only) is degraded, not
-     * unsafe: the MCU is in reset and cannot drive the bus, and XNU's
-     * keyboard driver never touches the QUP. Only a hard term blocks. */
-    if (ok || !(b->stop_terms & POGO_STOP_HARD)) {
+    /* Every containment step was tried. What did not read back costs the menu
+     * its keyboard, not the user the start: the MCU only answers a master,
+     * and each OS sets reset, rails and pins itself (PianoKeyboard.cpp
+     * powerOn, geni-se and pinctrl on Linux; HyperOS follows a cold reset). */
+    if (ok || !drives_bus(b->stop_terms)) {
         b->degraded = !ok;
         b->state = POGO_SM8750_STOPPED;
         return true;

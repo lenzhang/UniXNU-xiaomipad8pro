@@ -521,6 +521,11 @@ enum pogo_uefi_prep_status pogo_uefi_session_prepare(struct pogo_uefi_session *s
             return POGO_UEFI_PREP_STOP_FAILED;
         }
     }
+    if (session->backend.stop_terms & POGO_STOP_HARD) {
+        /* A rail, clock or pin of the last session may still be held: no second owner on top. */
+        session->reason = "prior-stop-unverified";
+        return POGO_UEFI_PREP_FALLBACK;
+    }
     /* When re-entering the picker after a prior stop, give the Pogo MCU rails time to discharge. */
     if (session->ebs_registered) {
         (void)gBS->Stall(150000);

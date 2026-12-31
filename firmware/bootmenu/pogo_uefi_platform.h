@@ -30,7 +30,7 @@ struct pogo_uefi_vote {
 enum pogo_uefi_prep_status {
     POGO_UEFI_PREP_READY,       /* Backend is READY and safe to pass to uefi_picker_run_with_sm8750. */
     POGO_UEFI_PREP_FALLBACK,    /* Unavailable / missing FW or protocol, hardware clean -> ConIn-only. */
-    POGO_UEFI_PREP_STOP_FAILED  /* Partial bring-up could not cleanly restore hardware -> block boot. */
+    POGO_UEFI_PREP_STOP_FAILED  /* SE6 still drives the bus after the stop -> block boot. */
 };
 
 struct pogo_uefi_platform_ctx {
@@ -62,13 +62,14 @@ bool pogo_uefi_load_firmware(EFI_HANDLE preferred_volume, uint8_t **data, size_t
  * Discovers Clock/RPMh/CmdDb protocols, loads ESP firmware, runs a bounded
  * pogo_sm8750_step() loop, and frees the firmware buffer before returning.
  * Registers a single ExitBootServices notification on `session`.
- * On FALLBACK, any partial hardware state has already been stopped cleanly. */
+ * On FALLBACK, any partial hardware state has already been stopped, and the
+ * menu runs on ConIn (volume keys, power) and touch. */
 enum pogo_uefi_prep_status pogo_uefi_session_prepare(struct pogo_uefi_session *session,
                                                      EFI_HANDLE preferred_volume);
 
-/* Retire hardware if active. Safe to call repeatedly. A degraded stop (soft
- * verification terms only) returns true with reason "stop-degraded"; only a
- * hard containment failure returns false with reason "stop-failed". */
+/* Retire hardware if active. Safe to call repeatedly. A stop with unverified
+ * terms returns true with reason "stop-degraded"; only an SE6 that still
+ * drives the bus returns false with reason "stop-failed". */
 bool pogo_uefi_session_stop(struct pogo_uefi_session *session);
 
 /* Terms the last stop could not verify (enum pogo_sm8750_stop_terms). */

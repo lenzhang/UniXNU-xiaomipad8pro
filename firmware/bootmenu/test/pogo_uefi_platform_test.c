@@ -870,21 +870,76 @@ static void test_graceful_fallbacks(void)
     assert(strcmp(s.reason, "prepare-timeout") == 0 && g.allocs_live == 0 && g.handles_open == 0);
     pogo_uefi_session_shutdown(&s);
 
-    /* Sticky STOP_FAILED blocks subsequent prepare attempts. */
+    /* A rail handle that stays: menu without the keyboard, and no second
+     * session over what the first one may still hold. */
     reset_hw();
     memset(&s, 0, sizeof s);
     g.nack_rom = true;
     g.fail_delete_handle = true;
-    assert(pogo_uefi_session_prepare(&s, &g.vol_esp) == POGO_UEFI_PREP_STOP_FAILED);
-    assert(pogo_uefi_session_prepare(&s, &g.vol_esp) == POGO_UEFI_PREP_STOP_FAILED);
+    assert(pogo_uefi_session_prepare(&s, &g.vol_esp) == POGO_UEFI_PREP_FALLBACK);
+    unsigned votes = g.vote_log_count;
+    assert(pogo_uefi_session_prepare(&s, &g.vol_esp) == POGO_UEFI_PREP_FALLBACK);
+    assert(strcmp(s.reason, "prior-stop-unverified") == 0 && g.vote_log_count == votes);
     pogo_uefi_session_shutdown(&s);
+}
+
+/* The stock image, by size: 83,436 bytes with 50,668 bytes of code (HyperOS
+ * 3.0.303 and 4.0.5, firmware/known-sets). It passes the loader's limits, and
+ * this is what it costs before the menu is drawn. The mock charges each wire
+ * byte 9 us (1 MHz), so the times are the real ones without the MMIO reads. */
+static void test_stock_image_time(void)
+{
+    enum { STOCK_BYTES = 83436, STOCK_CODE = 50668 };
+    _Static_assert(STOCK_BYTES >= POGO_UEFI_FW_MIN_BYTES && STOCK_BYTES <= POGO_UEFI_FW_MAX_BYTES, "stock image");
+    struct pogo_uefi_session s = {0};
+    uint8_t *image = calloc(1, STOCK_BYTES);
+    uint32_t total = 0;
+
+    reset_hw();
+    assert(image);
+    memcpy(image, g.image, HEADER + 48);
+    for (unsigned i = 0; i < STOCK_CODE; ++i)
+        total += image[CODE + i] = (uint8_t)(i * 7 + 3);
+    for (unsigned i = 0; i < 4; ++i) {
+        image[HEADER + 48 + i] = (uint8_t)(STOCK_CODE >> (8 * i));
+        image[HEADER + 52 + i] = (uint8_t)(total >> (8 * i));
+    }
+    g.vol_esp.fw_data = image;
+    g.vol_esp.fw_size = STOCK_BYTES;
+    uint64_t start = g.us;
+    assert(pogo_uefi_session_prepare(&s, &g.vol_esp) == POGO_UEFI_PREP_READY && g.blocks == 101 && g.loaded == STOCK_CODE);
+    uint64_t ready = g.us - start;
+    start = g.us;
+    assert(pogo_uefi_session_stop(&s));
+    uint64_t stop = g.us - start;
+    assert(ready > 1000000 && ready < 2000000 && stop < 50000);
+
+    /* A controller that does not answer costs the reset and wake waits only. */
+    reset_hw();
+    memset(&s, 0, sizeof s);
+    g.nack_rom = true;
+    start = g.us;
+    assert(pogo_uefi_session_prepare(&s, &g.vol_esp) == POGO_UEFI_PREP_FALLBACK);
+    uint64_t silent = g.us - start;
+    assert(silent > 500000 && silent < 700000);
+
+    /* The slowest answers end at the limit, not later than one step after it. */
+    reset_hw();
+    memset(&s, 0, sizeof s);
+    g.slow_prepare = true;
+    start = g.us;
+    assert(pogo_uefi_session_prepare(&s, &g.vol_esp) == POGO_UEFI_PREP_FALLBACK);
+    assert(g.us - start < POGO_UEFI_PREPARE_TIMEOUT_US + 1100000);
+    printf("pogo prepare: ready %llu ms, stop %llu ms, no answer %llu ms\n", (unsigned long long)ready / 1000,
+           (unsigned long long)stop / 1000, (unsigned long long)silent / 1000);
+    free(image);
 }
 
 /* A READY session whose runtime frame read fails softly must end degraded:
  * the picker keeps its action with no fixed wait (the UniXNU side logs the
  * terms and boots, drawing no notice), the containment is complete and a
- * re-prepare is allowed. A hard containment failure still blocks (its notice
- * names the term). */
+ * re-prepare is allowed. A hard term keeps the action too, without another
+ * session. */
 static void test_stop_terms(void)
 {
     struct pogo_uefi_session s = {0};
@@ -930,18 +985,17 @@ static void test_stop_terms(void)
     assert(pogo_uefi_session_prepare(&s, &g.vol_esp) == POGO_UEFI_PREP_READY);
     assert(pogo_uefi_session_stop(&s));
 
-    /* Hard containment failure (RPMh handle delete fails): picker refuses,
-     * the UniXNU side stages its blocking notice naming the term. */
+    /* The RPMh handle stays (a hard term): macOS starts all the same. */
     reset_hw();
     memset(&s, 0, sizeof s);
     assert(pogo_uefi_session_prepare(&s, &g.vol_esp) == POGO_UEFI_PREP_READY);
     g.fail_delete_handle = true;
-    assert(run_test_picker(&s.backend, &action) == EFI_DEVICE_ERROR && action == PICKER_NO_ACTION);
-    assert(s.backend.state == POGO_SM8750_STOP_FAILED);
-    assert((s.backend.stop_terms & POGO_STOP_HARD_RAILS) && !s.backend.degraded);
-    assert(!pogo_uefi_session_stop(&s) && strcmp(s.reason, "stop-failed") == 0);
-    assert(pogo_uefi_session_prepare(&s, &g.vol_esp) == POGO_UEFI_PREP_STOP_FAILED);
-    assert(strcmp(s.reason, "prior-stop-failed") == 0);
+    assert(run_test_picker(&s.backend, &action) == EFI_SUCCESS && action == PICKER_BOOT_MACOS);
+    assert(s.backend.state == POGO_SM8750_STOPPED);
+    assert((s.backend.stop_terms & POGO_STOP_HARD_RAILS) && s.backend.degraded);
+    assert(pogo_uefi_session_stop(&s) && strcmp(s.reason, "stop-degraded") == 0);
+    assert(pogo_uefi_session_prepare(&s, &g.vol_esp) == POGO_UEFI_PREP_FALLBACK);
+    assert(strcmp(s.reason, "prior-stop-unverified") == 0);
     pogo_uefi_session_shutdown(&s);
 }
 
@@ -950,6 +1004,7 @@ int main(void)
     test_happy_path_and_ebs();
     test_graceful_fallbacks();
     test_stop_terms();
+    test_stock_image_time();
     puts("PASS: UEFI SM8750 Pogo platform protocols, ESP firmware load, bring-up, fallbacks and EBS teardown");
     return 0;
 }

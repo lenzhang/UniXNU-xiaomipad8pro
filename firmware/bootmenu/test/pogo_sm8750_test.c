@@ -742,7 +742,7 @@ static EFI_STATUS picker_stall(UINTN us)
     if (picker_async_stop) {
         struct pogo_sm8750_backend *backend = picker_async_stop;
         picker_async_stop = NULL;
-        assert(pogo_sm8750_stop(backend) == !picker_fake->bad_restore);
+        assert(pogo_sm8750_stop(backend));
     }
     return EFI_SUCCESS;
 }
@@ -849,10 +849,28 @@ static void test_picker(void)
     b = (struct pogo_sm8750_backend){0};
     init_fake(&f);
     prepare(&f, &b, POGO_SM8750_READY);
-    f.bad_restore = true;
+    f.bad_restore = true; /* A rail left on does not cost the user the start. */
     add_frame(&f, 1, 0x28, 0);
+    assert(pick(&f, &b, &action) == EFI_SUCCESS && action == PICKER_BOOT_MACOS);
+    assert(b.state == POGO_SM8750_STOPPED && b.degraded);
+
+    /* Nor when nobody touches anything: the countdown still starts macOS. */
+    b = (struct pogo_sm8750_backend){0};
+    init_fake(&f);
+    prepare(&f, &b, POGO_SM8750_READY);
+    f.flip_reset_io = f.flip_sleep_io = f.flip_irq_cfg = f.flip_status_ctl = true;
+    f.bad_restore = f.fail_stall = true;
+    assert(pick(&f, &b, &action) == EFI_SUCCESS && action == PICKER_BOOT_MACOS);
+
+    /* The one stop that holds the start: SE6 runs, clocked, on the pads. */
+    b = (struct pogo_sm8750_backend){0};
+    init_fake(&f);
+    prepare(&f, &b, POGO_SM8750_READY);
+    f.next_fault = STUCK;
+    f.fault_op = READ;
+    f.flip_status_ctl = f.reject_release = true;
     assert(pick(&f, &b, &action) == EFI_DEVICE_ERROR && action == PICKER_NO_ACTION);
-    assert(!pogo_sm8750_exit_boot_services(&b));
+    assert(b.state == POGO_SM8750_STOP_FAILED && !pogo_sm8750_exit_boot_services(&b));
 
     for (int stop_fails = 0; stop_fails <= 1; ++stop_fails) {
         b = (struct pogo_sm8750_backend){0};
@@ -860,9 +878,9 @@ static void test_picker(void)
         prepare(&f, &b, POGO_SM8750_READY);
         f.bad_restore = stop_fails;
         picker_async_stop = &b;
-        assert(pick(&f, &b, &action) == (stop_fails ? EFI_DEVICE_ERROR : EFI_ABORTED));
+        assert(pick(&f, &b, &action) == EFI_ABORTED);
         assert(action == PICKER_NO_ACTION && !picker_async_stop);
-        assert(b.state == (stop_fails ? POGO_SM8750_STOP_FAILED : POGO_SM8750_STOPPED));
+        assert(b.state == POGO_SM8750_STOPPED && b.degraded == stop_fails);
     }
 }
 
@@ -954,7 +972,7 @@ b = (struct pogo_sm8750_backend){0};
     check_se_restored(&f);
     check_contained(&f);
 
-    /* 6. Every hard term keeps the stop failing, sticky. */
+    /* 6. A hard term alone is named, and the start goes on. */
     static const struct {
         const char *name;
         uint32_t term;
@@ -981,10 +999,28 @@ b = (struct pogo_sm8750_backend){0};
         case POGO_STOP_HARD_CLOCKS: f.reject_release = true; break;
         case POGO_STOP_HARD_SETTLE: f.fail_stall = true; break;
         }
-        assert(!pogo_sm8750_stop(&b) && b.state == POGO_SM8750_STOP_FAILED && !b.degraded);
+        assert(pogo_sm8750_stop(&b) && b.state == POGO_SM8750_STOPPED && b.degraded);
         assert((b.stop_terms & POGO_STOP_HARD) == hard[i].term);
         (void)hard[i].name;
-        assert(!pogo_sm8750_stop(&b) && !pogo_sm8750_exit_boot_services(&b));
+        assert(pogo_sm8750_stop(&b));
+    }
+
+    /* 6b. Only a sequencer that runs, with its clocks on and its pads not
+     * given back, stops the start. Any two of the three do not. */
+    for (unsigned set = 0; set < 8; ++set) {
+        b = (struct pogo_sm8750_backend){0};
+        init_fake(&f);
+        prepare(&f, &b, POGO_SM8750_READY);
+        if (set & 1) {
+            f.next_fault = STUCK;
+            f.fault_op = READ;
+        }
+        f.flip_status_ctl = set & 2;
+        f.reject_release = set & 4;
+        pogo_uefi_kb_poll(pogo_sm8750_keyboard(&b), 0);
+        assert(pogo_sm8750_stop(&b) == (set != 7));
+        assert(b.state == (set == 7 ? POGO_SM8750_STOP_FAILED : POGO_SM8750_STOPPED));
+        assert(b.degraded == (set && set != 7) && pogo_sm8750_stop(&b) == (set != 7));
     }
 
 b = (struct pogo_sm8750_backend){0};

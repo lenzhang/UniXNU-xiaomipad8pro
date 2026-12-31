@@ -29,11 +29,14 @@ enum pogo_sm8750_state {
 };
 
 /* What a stop could not verify, one bit per term. Soft terms only say the
- * SE6 engine or gpio97 latch state was unprovable; the MCU is already in
- * reset and every SoC resource (rails, pins, IRQ config, clocks) was
- * restored, so with all hard terms passed the stop ends STOPPED (degraded)
- * and boot proceeds. A hard term means a containment step failed and SoC
- * resources may still be owned: STOP_FAILED, sticky as before. */
+ * SE6 engine or gpio97 latch state was unprovable. A hard term says that a
+ * containment step did not read back: a rail, a clock or a pin setting can
+ * be left as the menu had it. Neither stops a start: every OS resets the
+ * MCU, votes the rails and sets the pins itself. The stop ends STOPPED
+ * (degraded); after a hard term the session is not prepared again.
+ * STOP_FAILED (sticky, holds the start) is left for one case, all three of:
+ * SE6 still runs a command, its clocks stayed on and the pads stayed on
+ * SE6 (POGO_STOP_HARD_PINS). Then it really drives SDA/SCL. */
 enum pogo_sm8750_stop_terms {
     POGO_STOP_SOFT_BROKEN = 1u << 0,    /* runtime transfer error latched */
     POGO_STOP_SOFT_M_ACTIVE = 1u << 1,  /* M/S sequencer active at release */
@@ -89,10 +92,10 @@ enum pogo_sm8750_state pogo_sm8750_step(struct pogo_sm8750_backend *b);
 bool pogo_sm8750_lid_closed(struct pogo_sm8750_backend *b, bool *closed);
 struct pogo_uefi_kb *pogo_sm8750_keyboard(struct pogo_sm8750_backend *b);
 
-/* Retire any stage before invoking a loader. A stop that missed only soft
- * verification terms ends STOPPED with degraded set (terms in stop_terms);
- * a hard containment failure is sticky STOP_FAILED. EBS only seals and
- * checks the result. It never calls the platform. */
+/* Retire any stage before invoking a loader. A stop that missed
+ * verification or containment terms ends STOPPED with degraded set (terms in
+ * stop_terms). STOP_FAILED is sticky and means that SE6 still drives the bus
+ * (enum pogo_sm8750_stop_terms). EBS only seals and checks the result. It never calls the platform. */
 bool pogo_sm8750_stop(struct pogo_sm8750_backend *b);
 bool pogo_sm8750_exit_boot_services(struct pogo_sm8750_backend *b);
 
