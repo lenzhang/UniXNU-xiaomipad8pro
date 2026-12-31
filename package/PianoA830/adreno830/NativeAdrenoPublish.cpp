@@ -3663,7 +3663,7 @@ extern "C" IOReturn native_adreno_surface_fences(uint64_t firstPa,NativeAdrenoSu
     return reply->matched && (g.submit->discarded(reply->writer) || g.submit->discarded(reply->target))?NativeAdrenoAbiFenceDiscarded:
         kIOReturnSuccess;
 }
-/* A whole-ring barrier for the display copy worker and lease acquisition.
+/* A whole-ring barrier for the display copy worker, and the producer's epoch for lease acquisition.
  * The surface-ready event still belongs to IOMFB. */
 enum class DisplayFenceSample {
     ok, unpublished, reset, recovering, lost, poisoned, unreadable, resetChanged, producerChanged, count
@@ -3779,10 +3779,19 @@ public:
         NativeAdrenoSubmitGuard ring(g.submit,NativeAdrenoSubmitLockRing);
         pianodisplay::Fence now;
         if(const auto reason=leaseFenceFailure(now,F::lockedFenceUnpublished);reason!=F::none)return reason;
-        if(const auto reason=adrenodisplay::acquireFenceFailure(now,producer_,F::lockedRingBusy,F::lockedProducer,F::lockedCoverage);
+        if(const auto reason=adrenodisplay::coverageFailure(now,producer_,F::lockedProducer,F::lockedCoverage);
             reason!=F::none)return reason;
         vm_=g.vm;
-        bo_=vm_->beginDisplayLease(memory_,&diagnostic,preparation);
+        uint64_t handle=0;
+        bo_=vm_->beginDisplayLease(memory_,&diagnostic,preparation,&handle);
+        /* WindowServer draws the next frame while this one is handed over, so the ring is seldom empty in a drag. Waiting for that cost
+         * a composed copy of the whole panel each time, 140 to 180 ms (W-203). Only this buffer has to be out of the GPU's hands. */
+        if(bo_ && g.submit->writerOpen(handle,bo_->spans()[0].physical,
+                                       __atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE))) {
+            vm_->endDisplayLease(bo_);
+            bo_=nullptr;
+            return F::lockedRingBusy;
+        }
         return diagnostic.failure;
     }
 
@@ -3812,7 +3821,7 @@ extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *r,pianodispla
         if(const auto reason=pianoDpuLeaseRequestFailure(*r);reason!=F::none)return reason;
         pianodisplay::Fence now;
         if(const auto reason=leaseFenceFailure(now,F::preFenceUnpublished);reason!=F::none)return reason;
-        if(const auto reason=adrenodisplay::acquireFenceFailure(now,r->producer,F::preRingBusy,F::preProducer,F::preCoverage);
+        if(const auto reason=adrenodisplay::coverageFailure(now,r->producer,F::preProducer,F::preCoverage);
             reason!=F::none)return reason;
         auto *lease=new NativeAdrenoDisplayLease;
         if(!lease)return F::allocation;

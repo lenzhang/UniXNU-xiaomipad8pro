@@ -27,9 +27,15 @@ page comparison is done once and holds while four things stand: the descriptor, 
 one), the BO's mapping handle (never reused) and the VM's count of pages mapped a second time. The VM keeps the last four results.
 The BO's import state, its quarantine, the length, the first page's owner and the write permission are checked at every lease. A
 descriptor that is no `IOGeneralMemoryDescriptor` is compared every time. With the
-ring issue lock held, it requires a current producer and reset epoch, completion covering the swap, and completion of the
-latest issued fence. The VM marks the BO leased before submissions can issue again. This is a whole-ring proof. The
-per-allocation write targets in upstream Adreno740's `surfaceFenceProgress` are a separate refinement.
+ring issue lock held, it requires a current producer and reset epoch, completion covering the swap, and no unfinished job that
+may write this BO. The VM marks the BO leased before submissions can issue again.
+
+A later job may write the BO when it names it, unless its complete manifest left the BO's first page out
+(`NativeAdrenoSubmit::writerOpen`, the surface fence table of `NativeAdrenoSurfaceFence.h`). A job without a complete manifest, or a
+page the table does not know, counts as a writer. That is the question submissions are asked once the BO is leased (below). Until
+W-203 the lease wanted an empty ring instead. In a drag WindowServer draws the next frame while this one is handed over, and each
+refusal under a direct frame cost a composed copy of the whole panel, 140 to 180 ms without a picture. The refusal is still counted as
+`lease-locked-ring-busy` in `machdep.piano_dpu_direct_scanout`; `lease-pre-ring-busy` stays 0.
 
 A SubmitJob record names every BO its job uses, and a complete manifest names the ones it writes. Only a job that names the
 leased BO and may write it (listed as written, or no complete manifest) retries until retirement. The rest of its window goes

@@ -36,22 +36,19 @@ int main()
     bad=r;bad.lease=&memory;
     assert(pianoDpuLeaseRequestFailure(bad)==F::requestOccupied);
 
-    using adrenodisplay::canAcquire;
-    assert(canAcquire(drained,target));
-    assert(!canAcquire(target,target));
+    const auto covered=[](const pianodisplay::Fence &now,const pianodisplay::Fence &wanted) {
+        return adrenodisplay::coverageFailure(now,wanted,F::preProducer,F::preCoverage)==F::none;
+    };
+    assert(covered(drained,target));
+    assert(!covered(target,target));
     const pianodisplay::Fence writer{2,owner,0,6,5};
-    assert(writer.covers(target) && !canAcquire(writer,target));
-    assert(canAcquire({2,owner,0,6,6},target));
-    assert(!canAcquire({3,owner,0,6,6},target));
-    assert(!canAcquire({4,owner,5,6,6},target));
-    assert(!canAcquire({2,owner+(1ull<<32),5,6,6},target));
-    assert(adrenodisplay::acquireFenceFailure(writer,target,F::preRingBusy,F::preProducer,F::preCoverage)==F::preRingBusy);
-    assert(adrenodisplay::acquireFenceFailure({4,owner,0,6,6},target,
-        F::preRingBusy,F::preProducer,F::preCoverage)==F::preProducer);
-    assert(adrenodisplay::acquireFenceFailure({2,owner,0,4,4},target,
-        F::lockedRingBusy,F::lockedProducer,F::lockedCoverage)==F::lockedCoverage);
-    assert(adrenodisplay::acquireFenceFailure({2,owner,0,6,5},target,
-        F::lockedRingBusy,F::lockedProducer,F::lockedCoverage)==F::lockedRingBusy);
+    assert(covered(writer,target));   // a later job is the submit object's question (test_submit's writerOpen)
+    assert(covered({2,owner,0,6,6},target));
+    assert(!covered({3,owner,0,6,6},target));
+    assert(!covered({4,owner,5,6,6},target));
+    assert(!covered({2,owner+(1ull<<32),5,6,6},target));
+    assert(adrenodisplay::coverageFailure({4,owner,0,6,6},target,F::preProducer,F::preCoverage)==F::preProducer);
+    assert(adrenodisplay::coverageFailure({2,owner,0,4,4},target,F::lockedProducer,F::lockedCoverage)==F::lockedCoverage);
     assert(adrenodisplay::coverageFailure(writer,target,F::finalProducer,F::finalCoverage)==F::none);
     assert(adrenodisplay::coverageFailure({2,owner,0,6,4},target,F::finalProducer,F::finalCoverage)==F::finalCoverage);
 
@@ -64,5 +61,5 @@ int main()
     assert(!mark.held() && !mark.effective());
     assert(mark.begin() && mark.effective());
     mark.end();
-    std::puts("PASS: display lease request validation, drained-ring proof, producer epochs and release");
+    std::puts("PASS: display lease request validation, the swap's fence, producer epochs and release");
 }

@@ -448,15 +448,15 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-clkread=1` | 0 | Enables the root snapshot with MDP RCG/PLL0 rates, display CRM configuration and RPMh read responses for apps DRV-2 MM0/SH0/ACV/MC0 and MMCX/MXC. [SM8750 readback](dpu-clkread.md) |
 
 The handoff requires a fresh, full-panel slot 0 submission, a verified linear BGRA or UBWC layout and a producer lease for
-the exact backing and rendered revision. PianoA830 certifies a drained ring in the current producer epoch and excludes writes
+the exact backing and rendered revision. PianoA830 certifies the swap's fence in the current producer epoch and that no job may still write it, and excludes writes
 and cache changes to the leased allocation. An ordinary refusal can use the flip or copy path. When retiring a known frame,
 the worker can compose privately and recheck the producer before publishing the shadow.
 
 An indeterminate flip can still hold the offered allocation. The worker presents the last complete shadow before any attempt
 to decode those tiles, since the GPU can refuse their import until the display lease ends. CTL acceptance can precede the
 drain on both links. During that interval the pipes can already contain the submitted UBWC program while the last confirmed
-frame is linear. Retirement recognizes both programs and retains both windows until the shadow flush clears and a later
-boundary passes on both links.
+frame is linear. Retirement recognizes both programs and retains both windows until the shadow flush clears and both links have
+left the old frame.
 
 A direct window with the same surface, descriptor, length, layout, UBWC modifier and memory attribute generation can be
 reused without listing pages or invalidating the TLB. A superseded window keeps its surface, descriptor and prepare. The
@@ -472,13 +472,23 @@ Nothing in that interval waits for the panel; the wait for the latch comes after
 What then remained, 1 to 2 ms for most direct frames, holds the GPU lease's comparison of 6,832 pages (W-203). PianoA830 now does it
 once for each wiring of a surface ([producer lease](dpu-direct-scanout-design.md#a830-producer-lease)): in
 `machdep.piano_gpu_busy`, `lease pages: known` counts the leases that needed no comparison and `compared` those that did. A drag
-adds three `compared` for a swapchain of three surfaces. Not measured on a tablet yet.
+adds three `compared` for a swapchain of three surfaces. Tablet 2, 2026-12-31, four drags: 2,880 known, 69 compared.
 
 A window holds a producer lease from the flush that stages it to the flush that replaces it, and that flush ends the lease only
-with proof: none of its stores was refused, both pipes read back the new address, and both links passed a frame boundary after CTL
-acceptance. Without it the leases, the pins and the panel's power stay, and the caller asks again. The next return to the shadow
+with proof: none of its stores was refused, both pipes read back the new address, and both links have left the old frame (next
+paragraph). Without it the leases, the pins and the panel's power stay, and the caller asks again. The next return to the shadow
 that has the proof ends every lease. PianoDpu answers that return also after flips went off for the boot, and the watch leaves an
 uncertain direct frame to it.
+
+Both links have left the old frame at the edge that takes the new one, if that edge proves it (`DpuFlip.h`, `edgeProof`): right after
+the flush write both line counters were more than 12 lines ahead of the fetch start, `CTL_FLUSH` reads 0, both frame counters have
+moved, and both line counters are past line 12 of a frame, within 12 lines of each other and again ahead of the fetch start. 12 lines
+are the bound of the bonded pair. The fetch start is `INTF_PROG_FETCH_START`, 67 lines before the end of a frame as the firmware left
+it: from there on the pipes read the next frame. A flush written later than that, a pair out of step or a long still frame waits for one
+more edge on both links after the acceptance. Until W-203 every direct frame did. The copy worker and the swap's completion waited with
+it, so no two pictures were less than two refreshes apart: `latch=` in `machdep.native_gop_flip_trace` was never under 8.3 ms, and a
+drag had 60 pictures a second at most. An ordinary flip always completed at the acceptance. What is checked after the wait (translation faults, underruns, UBWC errors) is therefore seen for the new frame's first lines
+only; the rest of that frame is checked with the next flip or by the watch.
 
 A request refused before its flush leaves the display as it was: the frame shown is still served. The exception is a surface that
 an older, unanswered ordinary flush can still put on the panel. That window keeps the lease the request brought, and the answer is

@@ -366,7 +366,8 @@ public:
      * acquisition. A live mapping pins the BO while its display lease exists.
      * preparation: what stands for the memory's wired pages, a value of this one preparation and no other (0: nothing does). The pages
      * are then compared at the first lease alone, until the memory is prepared anew, the BO is mapped anew or some page becomes shared. */
-    NativeAdrenoMemory *beginDisplayLease(IOMemoryDescriptor *,pianodisplay::LeaseDiagnostic * = nullptr,uint64_t preparation=0);
+    NativeAdrenoMemory *beginDisplayLease(IOMemoryDescriptor *,pianodisplay::LeaseDiagnostic * = nullptr,uint64_t preparation=0,
+        uint64_t *handle=nullptr);   /* handle: the mapping's, what a job that uses the buffer names */
     void endDisplayLease(NativeAdrenoMemory *);
     /* Whether a job that holds these mappings may write a buffer the display scans out; that lease is then asked to end. written: the
      * first page of every BO the job writes, null when the job does not tell (it may then write whatever it holds). A job that only

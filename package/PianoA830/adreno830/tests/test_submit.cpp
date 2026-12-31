@@ -4,6 +4,7 @@
  * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp A830Rings.cpp NativeAdrenoSubmit.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
 #include "SubmitRig.h"
 #include "NativeAdrenoKopt.h"
+#include "NativeAdrenoSurfaceFence.h"
 #include <atomic>
 #include <string>
 #include <thread>
@@ -28,6 +29,71 @@ struct Pauses {SubmitRig &rig;unsigned count=0;};
 NativeAdrenoRingClock clockOf(Pauses &pauses)
 {
     return {&pauses,[](void *) {return a830Now()/1000;},[](void *c) {auto &p=*static_cast<Pauses *>(c);++p.count;p.rig.cp.pass(1000000);return 0;}};
+}
+
+/* A display lease begins while the GPU has work: nothing that may still write the surface is unfinished, whatever else is. */
+void displayLeaseSeesWriters()
+{
+    SubmitRig p;
+    NativeAdrenoSubmit &submit=*p.submit;
+    NativeAdrenoMemory surface,other;
+    uint64_t shown=0,drawn=0,named=0;
+    CHECK(!surface.allocate(8192,40,false,8192) && !surface.makeWriteCombined() && !p.vm.map(&surface,0,SubmitRig::FreeVa,3,0,2,&shown));
+    CHECK(!other.allocate(8192,40,false,8192) && !other.makeWriteCombined() && !p.vm.map(&other,0,SubmitRig::FreeVa+0x2000,3,0,2,&drawn));
+    auto *memory=IOMemoryDescriptor::withAddressRange(0x8000,8192,kIODirectionInOut|kIOMemoryMapperNone,reinterpret_cast<void *>(2));
+    CHECK(memory && !memory->prepare());
+    memory->physical_base=surface.spans()[0].physical;
+    (void)p.vm.beginDisplayLease(memory,nullptr,0,&named);   /* the page walk may refuse the rig's own memory: the handle is what counts */
+    if(named) {CHECK(named==shown);p.vm.endDisplayLease(&surface);}
+    const uint64_t page=surface.spans()[0].physical,next=other.spans()[0].physical;
+    auto table=std::make_unique<NativeAdrenoSurfaceFenceTable>();
+    const auto open=[&](const NativeAdrenoSurfaceFenceTable *with) {
+        NativeAdrenoSubmitGuard ring(&submit,NativeAdrenoSubmitLockRing);
+        return submit.writerOpen(shown,page,with);
+    };
+    const NativeAdrenoSubmitBuffer ib{p.handle,SubmitRig::Va,4096},uses[3]={ib,{shown,SubmitRig::FreeVa,4096},{drawn,SubmitRig::FreeVa+0x2000,4096}};
+    enum What {Reads,Writes,Unsaid,NoRecord};
+    const auto job=[&](size_t names,What what) {   /* 3: the surface and the next one, 1: neither */
+        const uint64_t pages[]={what==Writes?page:next};
+        const NativeAdrenoSurfaceWrites writes{table.get(),pages,1,what!=Unsaid};
+        uint32_t fence=0,retry=0;
+        CHECK(!submit.submit(uses,names,0,&fence,&retry,0,0,
+#ifdef ADRENO830_MACOS
+                             nullptr,
+#endif
+                             nullptr,what==NoRecord?nullptr:&writes) && fence);
+        return fence;
+    };
+    const auto finish=[&] {p.cp.run();CHECK(!submit.retireCompleted() && !submit.outstanding());};
+    CHECK(!open(table.get()) && !open(nullptr));
+    /* Drawn, over, and shown while the next frame is drawn over it: the case of every frame of a drag. */
+    (void)job(3,Writes);
+    CHECK(open(table.get()) && open(nullptr));
+    finish();
+    CHECK(!open(table.get()));
+    (void)job(3,Reads);
+    CHECK(submit.outstanding() && !open(table.get()));
+    CHECK(open(nullptr));   /* without the table a job that names it can be its writer */
+    /* A job that does not say what it writes and does not name the surface cannot write it; for the reader before it the table no
+     * longer tells the two apart. */
+    (void)job(1,Unsaid);
+    CHECK(open(table.get()));
+    finish();
+    (void)job(1,Unsaid);
+    CHECK(submit.outstanding() && !open(table.get()));
+    (void)job(3,Reads);
+    CHECK(!open(table.get()));
+    finish();
+    for(const What what:{Writes,Unsaid,NoRecord}) {
+        (void)job(3,what);
+        CHECK(open(table.get()));
+        p.cp.run();
+        CHECK(!open(table.get()));   /* over, though nobody has taken its slot back yet */
+        finish();
+        CHECK(!open(table.get()));
+    }
+    memory->complete();memory->release();
+    CHECK(!p.vm.unmap(shown) && !p.vm.unmap(drawn) && !surface.release() && !other.release());
 }
 
 void displayLeaseBlocksWriters()
@@ -91,7 +157,7 @@ void displayLeaseBlocksWriters()
     uint32_t fence=0,retry=7;
     const NativeAdrenoSubmitBuffer ib{p.handle,SubmitRig::Va,4096},leased{handle,iova,4096};   /* the second names the surface */
     CHECK(submit.submit(&ib,1,0,&fence)==kIOReturnSuccess && fence==1);
-    CHECK(!adrenodisplay::canAcquire(now(),target));
+    CHECK(!now().covers(target));
     p.cp.run();
     CHECK(submit.attachLocks(nullptr)==kIOReturnSuccess);
     struct IssueLock {
@@ -117,7 +183,7 @@ void displayLeaseBlocksWriters()
     std::thread writer;
     {
         NativeAdrenoSubmitGuard ring(&submit,NativeAdrenoSubmitLockRing);
-        CHECK(adrenodisplay::canAcquire(now(),target));
+        CHECK(now().covers(target));
         const unsigned attempts=issue.attempts;
         writer=std::thread([&] {
             blocked=submit.submit(&leased,1,0,&fence,&retry);
@@ -533,7 +599,7 @@ void locking()
 
 int main()
 {
-    displayLeaseBlocksWriters();retryFields();transientOverlap();one();refusals();slots();ranges();history();locking();
+    displayLeaseSeesWriters();displayLeaseBlocksWriters();retryFields();transientOverlap();one();refusals();slots();ranges();history();locking();
     const unsigned cases=extInflight();
     std::printf("PASS: execbuf over four rings: display lease, transient memory, one submission's words, references and spans, refusals before "
         "any effect, job slots and the bounded retry, teardown waits, whose jobs a ring had, locks; %u in-flight limits\n",cases);

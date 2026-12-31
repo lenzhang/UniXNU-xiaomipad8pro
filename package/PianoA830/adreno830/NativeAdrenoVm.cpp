@@ -468,7 +468,7 @@ bool NativeAdrenoVm::physicalOwner(uint64_t page,uint32_t &owner) const
 
 uint64_t native_adreno_lease_pages[2]={};
 NativeAdrenoMemory *NativeAdrenoVm::beginDisplayLease(IOMemoryDescriptor *memory,pianodisplay::LeaseDiagnostic *diagnostic,
-    uint64_t preparation)
+    uint64_t preparation,uint64_t *handle)
 {
     using F=pianodisplay::LeaseFailure;
     const auto fail=[&](F reason) -> NativeAdrenoMemory * {
@@ -522,6 +522,7 @@ NativeAdrenoMemory *NativeAdrenoVm::beginDisplayLease(IOMemoryDescriptor *memory
     RECORDS_LOCKED;   /* the submit path reads the leases under it */
     if(!bo->displayLease().begin())return fail(F::bufferHeld);
     *slot=&mapping;
+    if(handle)*handle=mapping.handle;
     __atomic_add_fetch(&display_lease_count_,1u,__ATOMIC_RELEASE);
     return bo;
 }

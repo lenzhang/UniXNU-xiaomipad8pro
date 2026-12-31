@@ -320,6 +320,20 @@ bool NativeAdrenoSubmit::discarded(uint64_t sequence) const
     NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
     return discardedLocked(sequence);
 }
+bool NativeAdrenoSubmit::writerOpen(uint64_t handle,uint64_t first_page,const NativeAdrenoSurfaceFenceTable *table) const
+{
+    const uint64_t issued=line_.issuedSequence();
+    NativeAdrenoSurfaceFenceReply written{};   /* target: the newest job that wrote the page or did not say what it
+                                                * writes; every job for a page the table does not know */
+    NativeAdrenoSurfaceFenceQuery(table,first_page,issued,&written);
+    for(const auto &job:jobs_) {
+        if(!job.active || line_.passedAt(job.sequence))continue;
+        if(job.recorded && job.sequence>written.target)continue;
+        const uint64_t *handles=job.extended?job.extended->data():job.handles;
+        for(uint32_t i=0;i<job.count;++i)if(handles[i]==handle)return true;
+    }
+    return false;
+}
 /* A job that passed. */
 IOReturn NativeAdrenoSubmit::retireLocked(Job &job)
 {
@@ -687,6 +701,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     static_assert(uint32_t(NativeAdrenoFenceLine::Entries)>uint32_t(NativeAdrenoSubmitJobs)+8,"every job slot has its entry, and the driver's own");
     if(!value)return SUBMIT_REFUSE(Other,rollback(poison()));
     keepJobLocked(*job,handles,held,sequence,storage);
+    job->recorded=writes && writes->table;
     job->owner=owner;   /* W-097: charged this job's GPU time when it retires (chargeLocked) */
     if(owner)owner->noteIssued(sequence);
     chargeTransientLocked(*job,transient_bytes);   /* W-002: held until the job retires */

@@ -1661,7 +1661,7 @@ static void panelKeepsWritersOnly()
     constexpr uint32_t reads=NativeAdrenoAccessFlagRead,writes=NativeAdrenoAccessFlagWrite;
     constexpr uint32_t complete=NativeAdrenoManifestFlagHasManifest|NativeAdrenoManifestFlagComplete;
     uint64_t us=0;
-    const auto submit=[&](std::initializer_list<Use> uses,uint32_t manifest=complete) {
+    const auto submit=[&](std::initializer_list<Use> uses,uint32_t manifest=complete,bool over=true) {
         NativeAdrenoSubmitCommands commands{};
         commands.buffer_count=1;commands.buffers[0]={ib,base,16};
         commands.manifest_flags=manifest;
@@ -1684,7 +1684,7 @@ static void panelKeepsWritersOnly()
         },[&](uint32_t,uint64_t) {us+=1000;},[&] {return us;});
         if(!status) {
             ++q.pending;
-            q.complete({q.submit.line().lastSubmitted()});
+            if(over)q.complete({q.submit.line().lastSubmitted()});
             CHECK(!q.submit.retireCompleted());
         }
         return status;
@@ -1727,6 +1727,29 @@ static void panelKeepsWritersOnly()
         shown=show(0);
     }
     vm.endDisplayLease(shown);
+    /* The same drag with every next frame still on the GPU when this one gets its lease (W-203): it is no writer of it, and the one
+     * that is drawn has a writer. */
+    auto table=std::make_unique<NativeAdrenoSurfaceFenceTable>();
+    auto *const saved=native_adreno_surface_fence_table;
+    native_adreno_surface_fence_table=table.get();
+    const auto writerOpen=[&](unsigned i) {
+        uint64_t handle=0;
+        NativeAdrenoMemory *memory=vm.beginDisplayLease(surface[i],nullptr,0,&handle);
+        CHECK(memory && handle);
+        vm.endDisplayLease(memory);
+        NativeAdrenoSubmitGuard ring(&q.submit,NativeAdrenoSubmitLockRing);
+        return q.submit.writerOpen(handle,memory->spans()[0].physical,table.get());
+    };
+    CHECK(!submit({{desktop[0],writes}}));
+    for(unsigned frame=0;frame<12;++frame) {
+        const unsigned now=frame%3,next=(frame+1)%3;
+        OK(!submit({{desktop[now],reads},{desktop[next],writes}},complete,false));
+        OK(!writerOpen(now) && writerOpen(next) && !writerOpen((frame+2)%3));
+        q.complete({q.submit.line().lastSubmitted()});
+        CHECK(!q.submit.retireCompleted());
+        OK(!writerOpen(next));
+    }
+    native_adreno_surface_fence_table=saved;
     for(auto *memory:surface) {CHECK(!memory->complete());memory->release();}
     CHECK(!client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
     down(q.p);

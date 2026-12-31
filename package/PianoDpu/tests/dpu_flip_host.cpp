@@ -2405,7 +2405,7 @@ static void testPresentTiming()
   timing.observedUs = 0;
   r.dpu.frameCount = r.dpu.rightFrameCount = UINT32_MAX;
   const auto bonded = r.f.flushTo(r.f.current, r.f.path.flushMask);
-  CHECK(bonded.ok && bonded.acceptedFrame && bonded.frame == 0 && r.dpu.frameCount == 1);
+  CHECK(bonded.ok && bonded.acceptedFrame && bonded.frame == 0 && r.dpu.frameCount == 0);
   CHECK(timing.late[0] == 1 && !timing.late[1] && !timing.latchTimeouts);
 
   timing.pending = true;
@@ -2487,7 +2487,7 @@ static void testLatchTimer()
   begin();
   const uint32_t before = r.dpu.frameCount;
   CHECK(r.f.flushTo(Target{}, r.f.path.flushMask).ok && coarse());
-  CHECK(uint32_t(r.dpu.frameCount - before) == 2);   // bonded retire needs acceptance and drain
+  CHECK(uint32_t(r.dpu.frameCount - before) == 1);   // the edge that takes it retires the frame before it (testDirectEdge)
   begin();
   r.dpu.rightStalled = true;
   CHECK(!r.f.flushTo(Target{}, r.f.path.flushMask).ok && coarse());
@@ -2499,6 +2499,201 @@ static void testLatchTimer()
   CHECK(submit().ok && r.hw.latchSleeps.empty());    // unsupported timing uses the old poll
   std::printf("PianoDpu latch timer, 64 flips: polls %u -> %u, worst wake lag %u -> %u us, IRQ waits %u -> %u\n",
               baseline[0], adaptive[0], baseline[1], adaptive[1], irqBaseline[0], irqAdaptive[0]);
+}
+
+// The bonded pair as it scans: line counters that run, INTF2 lag lines behind INTF1 (negative: ahead), its frame counter with it.
+struct Scan {
+  static constexpr int kLines = 2310;
+  int lag = 0;
+  std::function<void(uint64_t)> before{};   // a register read about to happen (what can come between two of them)
+  std::vector<uint64_t> order;              // the counters read since the last flush write
+  Rig &r;
+  explicit Scan(Rig &rig) : r(rig)
+  {
+    r.hw.observeWrite = [this](uint64_t pa, uint32_t) { if (pa == DpuModel::kFlush) order.clear(); };
+    r.hw.observeRead = [this](uint64_t pa, uint32_t v) {
+      const uint64_t left = kMdp + kIntfBase + kIntfStride, right = left + kIntfStride;
+      if (pa != left + kIntfLineCount && pa != right + kIntfLineCount && pa != left + kIntfFrameCount && pa != right + kIntfFrameCount) return v;
+      order.push_back(pa);
+      if (before) before(pa);
+      if (pa == left + kIntfFrameCount) return r.dpu.frameCount;
+      if (pa == left + kIntfLineCount) return uint32_t(line());
+      const int other = line() - lag;
+      if (pa == right + kIntfLineCount) return uint32_t(other < 0 ? other + kLines : other >= kLines ? other - kLines : other);
+      return r.dpu.rightFrameCount - (other < 0) + (other >= kLines);
+    };
+  }
+  int line() const { return int((r.hw.now + r.hw.frameUs - r.hw.nextFrame) * kLines / r.hw.frameUs); }
+  void to(int target)   // the next time INTF1 is at that line
+  {
+    const uint64_t start = r.hw.nextFrame - r.hw.frameUs, at = start + (uint64_t(target) * r.hw.frameUs + kLines - 1) / kLines;
+    r.hw.advance(at > r.hw.now ? at - r.hw.now : at + r.hw.frameUs - r.hw.now);
+  }
+};
+
+// W-203: a direct frame retires the one before it at the edge that takes it, when that edge proves it.
+static void testDirectEdge()
+{
+  constexpr unsigned kFetch = 2243;   // the firmware's programmable fetch start, 67 lines before the end (docs/drivers/dpu-m3.md)
+  const auto rig = [](Rig &r, bool fetch = true) {
+    directCrossbar(r);
+    CHECK(r.ready());
+    for (unsigned link : {1u, 2u}) {
+      const uint64_t intf = kMdp + kIntfBase + link * kIntfStride;
+      r.dpu.regs[intf + kIntfProgFetch] = kFetch * 576 + 1;
+      r.dpu.regs[intf + kIntfConfig] = fetch ? modes::kIntfConfigProgFetchEn : 0;
+    }
+  };
+  struct Result { bool ok; unsigned edges; int line; };
+  const auto flush = [](Rig &r, Scan &scan) {
+    const uint32_t before = r.dpu.frameCount;
+    const Latch l = r.f.flushTo(r.f.current, r.f.path.flushMask);
+    CHECK(!l.ok || (l.acceptedFrame && l.latchSeq && l.latchTimeAbs));
+    return Result{l.ok, r.dpu.frameCount - before, scan.line()};
+  };
+  for (bool irq : {true, false})
+    for (int lag : {0, 5, 12, -5, -12})
+      for (int at : {0, 3, 100, 1200, 2230, 2231, 2242, 2243, 2300, 2309}) {
+        Rig r;
+        r.hw.irq = irq;
+        rig(r);
+        Scan scan(r);
+        scan.lag = lag;
+        scan.to(at);
+        const uint32_t before = r.dpu.frameCount;
+        const Latch l = r.f.flushTo(r.f.current, r.f.path.flushMask);
+        const unsigned edges = r.dpu.frameCount - before;
+        // INTF2 ahead of INTF1 reaches the fetch start first. One that is behind and has not ended its frame yet (its line then
+        // reads the end of it) is in those lines too.
+        const int other = (at - lag + Scan::kLines) % Scan::kLines;
+        const bool early = at + 12 < int(kFetch) && other + 12 < int(kFetch);
+        CHECK(l.ok && l.acceptedFrame && edges == (early ? 1u : 2u));
+        if (early) {
+          CHECK(scan.line() > 12 && scan.line() - lag > 12);        // both are in the new frame
+          if (irq) CHECK(scan.line() < 60 && l.irqs == 1);           // and its first 0.2 ms have not passed
+        }
+      }
+  // Without programmable fetch the pipes read ahead only from the edge on: any line but the frame's last ones will do.
+  for (auto [at, edges] : {std::pair{2290, 1u}, std::pair{2300, 2u}}) {
+    Rig r;
+    rig(r, false);
+    Scan scan(r);
+    scan.to(at);
+    const Result got = flush(r, scan);
+    CHECK(got.ok && got.edges == edges);
+  }
+  // The hardware passes one frame start: the program is taken at the next, and so is the proof.
+  {
+    Rig r;
+    rig(r);
+    Scan scan(r);
+    scan.to(100);
+    r.dpu.stallFrames = 1;
+    const Result got = flush(r, scan);
+    CHECK(got.ok && got.edges == 2);
+  }
+  // The same, and the hardware takes the program at the fetch start: the frame that ends there still showed the old one. (Seen without
+  // the interrupt, by a poll that comes in those last lines.)
+  unsigned seen = 0;
+  for (int at = 100; at < 400; at += 20) {
+    Rig r;
+    r.hw.irq = false;
+    rig(r);
+    Scan scan(r);
+    scan.to(at);
+    const uint32_t before = r.dpu.frameCount;
+    const auto counters = r.hw.observeRead;
+    bool taken = false;
+    r.dpu.latchNever = true;
+    r.hw.observeRead = [&](uint64_t pa, uint32_t v) {
+      if (pa != DpuModel::kFlush) return counters(pa, v);
+      const unsigned edges = r.dpu.frameCount - before;
+      if (edges >= 2 || (edges == 1 && scan.line() >= int(kFetch))) {
+        seen += !taken && edges == 1;
+        taken = true;
+      }
+      return taken ? 0u : v;
+    };
+    CHECK(r.f.flushTo(r.f.current, r.f.path.flushMask).ok);
+    CHECK(taken && r.dpu.frameCount - before >= 2);
+    r.dpu.latchNever = false;
+  }
+  CHECK(seen);
+  // An edge between the look at the lines and the look at the counters: the counters are the new frame's, one more edge is needed.
+  // It is the lines that are read first, or that edge would count as the one after the flush.
+  {
+    Rig r;
+    rig(r);
+    Scan scan(r);
+    scan.to(2200);
+    bool once = false;
+    scan.before = [&](uint64_t) {
+      if (scan.order.size() == 3 && !once) {
+        once = true;
+        r.dpu.stallFrames = 1;   // the flush came too late for this edge
+        r.hw.advance(r.hw.nextFrame - r.hw.now + 100);
+      }
+    };
+    const uint64_t left = kMdp + kIntfBase + kIntfStride;
+    const Result got = flush(r, scan);
+    CHECK(once && got.ok && got.edges == 2);
+    scan.before = {};
+    scan.to(100);
+    std::vector<uint64_t> first;
+    scan.before = [&](uint64_t) { if (scan.order.size() == 4 && first.empty()) first = scan.order; };
+    CHECK(flush(r, scan).ok);
+    CHECK((first == std::vector<uint64_t>{left + kIntfLineCount, left + kIntfStride + kIntfLineCount, left + kIntfFrameCount,
+                                          left + kIntfStride + kIntfFrameCount}));
+  }
+  // A link that stands, or a pair that is not in step, proves nothing.
+  for (bool stalled : {true, false}) {
+    Rig r;
+    rig(r);
+    Scan scan(r);
+    scan.to(100);
+    if (stalled) r.dpu.rightStalled = true;
+    else scan.lag = 20;
+    CHECK(!flush(r, scan).ok);
+  }
+  // The long still frames have no line a flush can be placed by.
+  {
+    Rig r;
+    rig(r);
+    Scan scan(r);
+    scan.to(100);
+    CHECK(r.f.edgeProof().armed);
+    r.f.still.stretched = true;
+    CHECK(!r.f.edgeProof().armed);
+    r.f.still.stretched = false;
+  }
+  // A drag: three surfaces, each asked for when the one before it is answered, 2 ms of work before each. One picture every refresh,
+  // and the surface before it is its producer's again within 0.2 ms of the edge that replaced it.
+  Rig r;
+  rig(r);
+  r.f.cfg.directScanout = true;
+  Scan scan(r);
+  constexpr uint64_t bytes = kSplashStride * kPanelHeight;
+  FakeSurface surfaces[3] = {{0x8c3000000ull, bytes}, {0x8d3000000ull, bytes}, {0x8e3000000ull, bytes}};
+  for (auto &surface : surfaces) {
+    auto q = directRequest(r, &surface);
+    CHECK(r.f.requestDirect(q) == kPianoDpuFlipShown);
+  }
+  scan.to(100);
+  const uint32_t before = r.dpu.frameCount;
+  uint64_t seq = 0;
+  for (unsigned i = 0; i < 120; ++i) {
+    r.hw.advance(2000);
+    auto q = directRequest(r, &surfaces[i % 3]);
+    CHECK(r.f.requestDirect(q) == kPianoDpuFlipShown);
+    CHECK(surfaces[i % 3].lease.references == 1 && !surfaces[(i + 2) % 3].lease.references);
+    CHECK(scan.line() < 60 && q.flip.latchTimeAbs == r.hw.nextFrame - r.hw.frameUs && q.flip.latchFrame == r.dpu.frameCount);
+    if (i) CHECK(q.flip.latchSeq == seq + 1);
+    seq = q.flip.latchSeq;
+  }
+  CHECK(r.dpu.frameCount - before == 120);
+  auto shadow = directRequest(r, nullptr);
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy());
+  std::puts("PianoDpu direct edge: 120 pictures in 120 refreshes, the fetch start, the pair's phase, a missed edge and a standing link");
 }
 
 static void testRgbScaler()
@@ -2659,7 +2854,7 @@ static void testRgbScaler()
   CHECK(pending.dpu.act(0, kYStride0) == again.rowBytes && !pending.hw.said("the active RGB scaler state was lost"));
   pending.f.revert("model done");
 
-  // CTL accepts at the next edge. Bonded scanout needs the edge after that.
+  // CTL accepts at the next edge. A flush written in the last lines of a frame needs the edge after that.
   for (bool underrun : {false, true}) {
     Rig late;
     directCrossbar(late);
@@ -2671,6 +2866,7 @@ static void testRgbScaler()
     CHECK(late.f.scalerLatchLimitUs() == 19000);
     late.hw.advance(late.hw.nextFrame - late.hw.now - 5000);
     late.dpu.underrunNext = underrun;
+    for (unsigned link : {1u, 2u}) late.dpu.regs[kMdp + kIntfBase + link * kIntfStride + kIntfLineCount] = 2305;
     auto down = request({3600, 2400});
     const auto flushes = late.dpu.flushWrites;
     CHECK(late.f.requestScale(down, false) == kPianoDpuFlipShown);
@@ -5333,16 +5529,16 @@ static void testDirectReturnFault()
   auto qa = directRequest(r, &a), shadow = directRequest(r, nullptr);
   r.dpu.underrunNext = true;
   CHECK(r.f.requestDirect(qa) == kPianoDpuFlipIndeterminate && a.lease.references == 1);
-  // The splash latched, then the drain's edge, then while the window's invalidation is waited for: a new fault, and no more latches.
+  // The splash latched, then while the window's invalidation is waited for: a new fault, and no more latches.
   r.hw.frameUs = 3000;
   r.smmu.syncBusy = 4500;
   unsigned splashFrames = 0;
   r.hw.afterFrame = [&] {
-    if (!scansSplash(r) || ++splashFrames != 3) return;
+    if (!scansSplash(r) || ++splashFrames != 2) return;
     r.smmu.fault(uint32_t(kSplash), 3, 2);
     r.dpu.latchNever = true;
   };
-  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && scansSplash(r) && splashFrames > 3);
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && scansSplash(r) && splashFrames > 2);
   CHECK(!r.f.directBusy() && !a.lease.references && !a.refs && r.f.quarantined());
 }
 
@@ -6784,6 +6980,7 @@ int main(int argc, char **argv)
   testFlipRing();
   testPresentTiming();
   testLatchTimer();
+  testDirectEdge();
   testRgbScaler();
   testScaledChoices();
   testDirectScanout();

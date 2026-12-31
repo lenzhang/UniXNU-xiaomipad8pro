@@ -247,12 +247,13 @@ class NativeAdrenoSubmit final {
         uint64_t leave[NativeAdrenoSubmitMaxBuffers/64]={};    /* those the CP may leave in the middle */
         /* cancelled: runs nothing more, its fence is discarded. stood: the GPU stood in it at a recovery that blamed nobody. */
         bool cancelled=false,cache_barrier=false,placed=false,stood=false;
+        bool recorded=false;          /* its writes, or that they are not known, are in the surface fence table */
         uint8_t ring=0;
         uint32_t number=0,turn=0;     /* on that ring; which of the processes the ring had since the start (turns_) */
         uint64_t after[2]={};         /* the job slots whose jobs have to be over first, or before it on its ring */
         void clear() {
             active=false;count=0;sequence=0;fence=0;queue=0;word_count=0;context=0;source=0;owner=nullptr;transient_bytes=0;
-            cancelled=cache_barrier=placed=stood=false;ring=0;number=turn=0;after[0]=after[1]=0;
+            cancelled=cache_barrier=placed=stood=recorded=false;ring=0;number=turn=0;after[0]=after[1]=0;
         }
         /* UniXNU-piano (2026-12-23, W-097): the submitting connection's status (submit()'s owner), charged the job's GPU time when it
          * retires (chargeLocked). The connection's core is torn down only once no job of its context is active (waitRange), so the
@@ -480,6 +481,9 @@ public:
     bool completed(uint32_t fence) const;
     /* Whether a recovery or a cancellation gave this job up; its fence passed all the same. Without a lock when none of its age was. */
     bool discarded(uint64_t sequence) const;
+    /* Whether an unfinished job may still write the BO: one that names it, unless its complete write set left the first page out, which
+     * is what submit() asks of a job when the BO is already on the panel. The caller holds the Ring lock (a display lease begins). */
+    bool writerOpen(uint64_t handle,uint64_t first_page,const NativeAdrenoSurfaceFenceTable *) const;
     uint32_t lastSubmitted() const {return line_.lastSubmitted();}
     /* The fence of the job at the head of the ring the CP is on; 0: none. */
     uint32_t standing();

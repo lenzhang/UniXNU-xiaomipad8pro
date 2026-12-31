@@ -10,7 +10,9 @@ extern "C" uint64_t native_adreno_lease_pages[2];
 namespace pianodisplay {
 
 // First failure from native-adreno-display-lease, returned through its optional
-// kernel caller's output argument. The order follows acquisition.
+// kernel caller's output argument. The order follows acquisition. preRingBusy
+// is no longer given, and lockedRingBusy says that a job which may write this
+// buffer is unfinished: until W-203 either meant any unfinished job at all.
 enum class LeaseFailure : uint32_t {
     none, noService,
     requestNull, requestVersion, requestSize, requestSurface, requestMemory, requestSeed, requestProducer, requestOccupied,
