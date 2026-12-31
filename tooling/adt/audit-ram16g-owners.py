@@ -74,7 +74,10 @@ SOURCES = {
                    'the running DT\'s IOMMU stream declarations; a declaration is not a live mapping'),
     # The optional DP arena uses L1[0] in the existing MDSS bank. The identity blocks use L1[2:4].
     'dpu-identity': ('package/PianoDpu/DpuSmmu.h',
-                     '919c8590c96bf7e30b90987388c5d8c832f50af3852fd69bf94088835a2894d3',
+                     '26aefea03646b2f47c47222fa6d9f7f5426a2c69408bb2ec238221370cd912db',
+                     'reviewed 2026-12-31: a panel window leaves the TLB with one TLBIALL (invalidateLeaves); no descriptor, table or bank '
+                     'setup changes. 518d343bed (W-465) adds a second view of the slots\' level 3 tables from 0x32000000, below 1 GiB, '
+                     '40 MiB a slot; the identity blocks\' addresses, sizes and access are unchanged. '
                      'reviewed 2026-12-28: a14e4ca2f7 only parameterized Slots as SlotsOf<kSlots> with using Slots = SlotsOf<kSlots>; '
                      'the identity blocks\' addresses, sizes and access are unchanged. '
                      'reviewed 2026-12-22: the leaves are not-global and the bank takes its own number as ASID (PianoSmmuLeaf.h); '
