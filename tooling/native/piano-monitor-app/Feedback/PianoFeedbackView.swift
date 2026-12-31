@@ -56,7 +56,11 @@ final class PianoFeedbackModel {
     }
   }
 
-  func stopRecording() { if recording { recordedTo = Date() } }
+  func stopRecording() {
+    guard recording else { return }
+    recordedTo = Date()
+    recorder.stopRepro()
+  }
 
   func dropRecording() {
     recorder.cancelRepro()

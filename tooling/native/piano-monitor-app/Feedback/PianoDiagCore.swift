@@ -26,12 +26,13 @@ struct PianoDiagSummaryBundle {
 }
 
 enum PianoDiagCore {
-    /// Errors and faults, the kernel, and the GPU driver's client side; without the lines that would fill a bounded read by
+    /// Errors and faults, the kernel, the display's drivers, and the GPU driver's client side; without the lines that would fill a bounded read by
     /// themselves (WindowServer's touch events, powerd's battery health, per-flow TCP / UDP).
     static func unifiedLogPredicate() -> String {
         return "eventType == logEvent AND ("
             + "messageType >= 16 OR senderImagePath CONTAINS \"kernel\" "
-            + "OR eventMessage CONTAINS \"NativeAdrenoMetal\" OR eventMessage CONTAINS \"DirectMetal\""
+            + "OR eventMessage CONTAINS \"NativeAdrenoMetal\" OR eventMessage CONTAINS \"DirectMetal\" "
+            + "OR eventMessage BEGINSWITH \"NativeGopDisplay\" OR eventMessage BEGINSWITH \"PianoDpu\" OR eventMessage BEGINSWITH \"PianoBacklight\""
             + ") AND NOT ("
             + "process == \"WindowServer\" AND eventMessage CONTAINS \"hid_event_callback: Invalid event type\""
             + ") AND NOT ("

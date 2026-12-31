@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The flip trace (docs/drivers/native-gop-display.md, "flip trace", 2026-12-14): the last kCapacity presents to PianoDpu and what
-// each was, always on, read through machdep.native_gop_flip_trace (root) as text and counted in one log line per period. Portable, no
+// each was, always on, read through machdep.native_gop_flip_trace as text and counted in one log line per period. Portable, no
 // kernel headers (tests/gop_flip_trace_host.cpp).
 //   Why: the wallpaper switch flickered with the hardware cursor plane on (pad1, 2026-12-13) and the period's counters could not place
 //   it (every swap flipped, 0 copies, 0 refusals). What they lack is per present: the swap, the base surface, the layers WindowServer

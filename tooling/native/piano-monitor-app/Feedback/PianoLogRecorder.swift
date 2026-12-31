@@ -41,6 +41,7 @@ struct PianoDiagSources {
   var sysctl: (String) -> String? = PianoDiagSources.readSysctl
   var menuInput: () -> String? = PianoDiagSources.readMenuInput
   var torch: () -> String? = PianoDiagSources.readTorch
+  var backlight: () -> String? = PianoDiagSources.readBacklight
   var run: (String, [String], Int, TimeInterval) -> String = PianoDiagSources.runBounded
   var version = PianoDiagSources.releaseVersion()
 
@@ -72,6 +73,16 @@ struct PianoDiagSources {
     return ["piano-torch-ma", "piano-torch-state", "piano-torch-survey"].map { key in
       "\(key) \(IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0).map { "\($0.takeRetainedValue())" } ?? "-")"
     }.joined(separator: "\n")
+  }
+
+  /// The backlight as its driver last wrote it, in one line.
+  static func readBacklight() -> String? {
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBacklight"))
+    guard service != 0 else { return nil }
+    defer { IOObjectRelease(service) }
+    return ["code", "primary-code", "secondary-code", "lit", "auto-active"].map { key in
+      "backlight-\(key)=\(IORegistryEntryCreateCFProperty(service, "piano-backlight-\(key)" as CFString, kCFAllocatorDefault, 0).map { "\($0.takeRetainedValue())" } ?? "-")"
+    }.joined(separator: " ")
   }
 
   static func releaseVersion() -> String {
@@ -143,6 +154,8 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
   static let interval: TimeInterval = 10
   private static let maxRing = 1024 * 1024
   private static let maxEvents = 5
+  /// 1 MiB was 15 s of an unlock with everything it starts: the first 7 s of a 22 s recording were cut (W-510). It packs to a tenth.
+  private static let maxReproLog = 4 * 1024 * 1024
 
   /// Read-only text states: GPU, its clocks and fences, CPU and heat, display, video, storage, Wi-Fi, Bluetooth, the cover's authentication, sleep. Named one by one:
   /// some machdep.piano_* reads touch registers (piano_dpu_snapshot, piano_sdam_survey) or tell of networks (piano_wifi_join*).
@@ -172,10 +185,12 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
   private var lastRecoveries: Int?
   private var keyboardFailed = false
   private var baseline: PianoReproBaseline?
+  private let pictures: PianoPictureLog   // it has a queue of its own
 
   init(sources: PianoDiagSources = PianoDiagSources(), sanitizer: @escaping () -> PianoLogSanitizer = { PianoLogSanitizer(identity: .current()) }) {
     self.sources = sources
     self.sanitizer = sanitizer
+    pictures = PianoPictureLog(sources: sources)
   }
 
   // MARK: The recorder. It rides on the menu bar's own sample: no timer, and none taken while the tablet sleeps or is locked.
@@ -264,11 +279,19 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     queue.async {
       let start = PianoReproBaseline(startedAt: Date(), sysctls: self.readSysctls(), reports: Set(self.reportFiles().map(\.lastPathComponent)))
       self.baseline = start
+      self.pictures.start()
       Task { @MainActor in done(start.startedAt) }
     }
   }
 
-  func cancelRepro() { queue.async { self.baseline = nil } }
+  func stopRepro() { queue.async { self.pictures.stop() } }
+
+  func cancelRepro() {
+    queue.async {
+      self.pictures.stop()
+      self.baseline = nil
+    }
+  }
 
   // MARK: The bundle.
 
@@ -333,7 +356,9 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
       let before = Dictionary(start.sysctls.map { ($0.name, $0.value) }, uniquingKeysWith: { $1 })
       for (name, value) in states where before[name] != value { text += "\n=== \(name) ===\n--- T0\n\(before[name] ?? "-")\n--- T1\n\(value)\n" }
       add("repro.txt", text)
-      add("log-repro.txt", unifiedLog(["--start", Self.logTime(start.startedAt), "--end", Self.logTime(end.addingTimeInterval(1))], 1024 * 1024))
+      pictures.stop()
+      add("pictures.txt", pictures.recorded)
+      add("log-repro.txt", unifiedLog(["--start", Self.logTime(start.startedAt), "--end", Self.logTime(end.addingTimeInterval(1))], Self.maxReproLog))
     } else {
       add("log-5m.txt", unifiedLog(["--last", "5m"], 512 * 1024))
     }

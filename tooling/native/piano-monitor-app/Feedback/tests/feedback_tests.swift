@@ -134,6 +134,7 @@ struct FeedbackTests {
     sources.sysctl = { tablet[$0] }
     sources.menuInput = { kMenuInput }
     sources.torch = { kTorch }
+    sources.backlight = { tablet["backlight"] }
     sources.run = { tool, arguments, _, _ in tablet.run(tool, arguments) }
     sources.version = "1.3.1"
     return sources
@@ -176,6 +177,13 @@ struct FeedbackTests {
     return (files, try tar(["-tvzf", file.path]))
   }
 
+  /// A line of the display driver's flip trace, and the trace with the presents N.
+  static func flip(_ n: Int) -> String { "#\(n) t=\(n).00000\(n) complete=0.000000 swap=\(n) both base=0000000\(n % 2) flags=LB" }
+  static func flips(_ n: ClosedRange<Int>) -> String {
+    "flip trace: \(n.count) presents (first #\(n.lowerBound), \(n.upperBound + 1) written), now \(n.upperBound).00000\(n.upperBound) ms; this period: presents=9\n"
+      + n.map { flip($0) + "\n" }.joined()
+  }
+
   static func recorder(_ root: URL) async throws {
     let tablet = FakeTablet()
     let sources = try sources(root, tablet)
@@ -213,6 +221,9 @@ struct FeedbackTests {
     check(after.count < 10_485 && after.count > 6000 && after[0].count == 99 && after.last!.hasPrefix("{"), "the oldest lines leave, whole: \(after.count)")
 
     // The recording, with a crash and a counter that moved during it.
+    tablet["backlight"] = "backlight-code=900"
+    tablet["machdep.piano_dpu_idle_state"] = "state=lit hz=30 target=30 selected_hz=120 display=on"
+    tablet[PianoPictureLog.trace] = flips(1...3)
     let start = await withCheckedContinuation { (done: CheckedContinuation<Date, Never>) in recorder.startRepro { done.resume(returning: $0) } }
     tablet["machdep.piano_gpu_recovery"] = "recoveries 2 replays 0"
     for (file, proc) in [("PianoTouchKeyboard-01.ips", "PianoTouchKeyboard"), ("renamed.ips", "SCIM")] {
@@ -224,6 +235,15 @@ struct FeedbackTests {
     try "== PANIC of the previous boot, 532 ms after its start ==\npanic(cpu 1 caller 0x1): SMMU fault on CB0\n== end ==\nandroidboot.serialno=9f8e7d6c\nPianoKeyboard: key report privateInput\nPianoKeyboard: link failed\n"
       .write(to: sources.lastConsole, atomically: true, encoding: .utf8)
     try "2026-12-31T20:00:00.000+0800 [1] end: result=no-pen code=4 in_phase=scan\n".write(to: sources.penPair, atomically: true, encoding: .utf8)
+    // The trace goes on to its last presents while the recording runs; one read of them came too late for number 6 and 7.
+    try await Task.sleep(for: .seconds(0.7))
+    tablet[PianoPictureLog.trace] = flips(2...5)
+    try await Task.sleep(for: .seconds(0.7))
+    tablet[PianoPictureLog.trace] = flips(8...9)
+    tablet["backlight"] = "backlight-code=400"
+    recorder.stopRepro()
+    _ = await collect(recorder)
+    tablet[PianoPictureLog.trace] = flips(10...12)
     let bundle = await collect(recorder, note: "  在 Lab 连不上 z@example.com, 198.51.100.7 ", contact: "小王 zhangsan", until: start.addingTimeInterval(42))
     check(bundle.meta.repro_duration_sec == 42, "42 s: \(bundle.meta.repro_duration_sec)")
     check(bundle.meta.panic_count == 1 && bundle.meta.crash_headlines.count == 2, "crashes in the metadata: \(bundle.meta.crash_headlines)")
@@ -232,8 +252,13 @@ struct FeedbackTests {
     check(files.count == bundle.files.count && Set(files.keys) == Set(bundle.files.map(\.name)), "tar reads every file: \(files.keys.sorted())")
     check(files["SUMMARY.md"] == bundle.summary, "the summary shown is the summary sent")
     for name in ["meta.json", "sysctls.txt", "ring-current.jsonl", "ring-prev-1.jsonl", "ring-prev-2.jsonl", "last-console.txt", "pen-pair.txt", "crash-summary.txt", "processes.txt",
-                 "repro.txt", "log-repro.txt", "reports/WeChat-2026-12-21-0609.ips"] { check(files[name] != nil, "\(name) is there") }
+                 "repro.txt", "pictures.txt", "log-repro.txt", "reports/WeChat-2026-12-21-0609.ips"] { check(files[name] != nil, "\(name) is there") }
     check(files["repro.txt"]!.contains("recoveries 1") && files["repro.txt"]!.contains("recoveries 2") && files["repro.txt"]!.contains("WeChat-2026"), "what the recording changed")
+    let pictures = files["pictures.txt"]!.split(separator: "\n").map(String.init)
+    check(pictures.filter { $0.hasPrefix("#") } == [1, 2, 3, 4, 5, 8, 9].map(flip), "every present once, none after the recording's end: \(pictures)")
+    check(pictures.contains("-- 2 presents not read"), "presents that left the ring unread are counted")
+    check(pictures.filter { $0.contains(" hz=") } == ["-- t=3.000003 hz=30 target=30 display=on backlight-code=900", "-- t=9.000009 hz=30 target=30 display=on backlight-code=400"],
+          "the rate and the backlight, once per change: \(pictures)")
     let everything = files.map { $0.key + "\n" + $0.value }.joined() + String(decoding: try JSONEncoder().encode(bundle.meta), as: UTF8.self)
     check(files["last-console.txt"]!.contains("link failed"), "keyboard hardware diagnostics stay")
     check(files["sysctls.txt"]!.contains("=== piano-menu ===\n" + kMenuInput + "\n"), "the start menu's touch and keyboard result is in the bundle, whole")
@@ -247,6 +272,7 @@ struct FeedbackTests {
                                 contact: String(repeating: "y", count: 73) + " ownerfixture@example.com")
     check(!dropped.summary.contains("owner"), "redact before clipping the note or nickname")
     check(dropped.meta.repro_duration_sec == 0, "a dropped recording is gone")
+    check(!dropped.files.contains { $0.name == "pictures.txt" }, "and its pictures")
 
     // ps must run before the reports are read, or it shows this app's own work. A report written while ps runs is therefore in the bundle.
     nonisolated(unsafe) var early = sources

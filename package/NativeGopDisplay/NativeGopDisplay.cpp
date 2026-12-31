@@ -5672,8 +5672,6 @@ int NativeGopDisplay::flipTraceSysctl(struct sysctl_oid *, void *, int, struct s
     using namespace gopcompose::fliptrace;
     if (req->newptr)
         return EPERM;
-    if (!kauth_cred_issuser(kauth_cred_get()))
-        return EPERM;   // root only
     constexpr size_t kCopyBytes = size_t(kCapacity) * sizeof(Entry);
     auto *text = static_cast<char *>(IOMallocData(kTextBytes + kCopyBytes));
     if (!text)
@@ -5692,7 +5690,8 @@ int NativeGopDisplay::flipTraceSysctl(struct sysctl_oid *, void *, int, struct s
     return err;
 }
 
-// machdep.native_gop_flip_trace (root, read only): the panel's ring as text, once per boot (the first start of the built-in display).
+// machdep.native_gop_flip_trace (read only): the panel's ring as text, once per boot (the first start of the built-in display). Numbers
+// and times only: any user may read it, Piano Monitor's problem report does.
 void NativeGopDisplay::registerFlipTrace()
 {
     if (gFlipTraceRegistered)
@@ -5706,11 +5705,11 @@ void NativeGopDisplay::registerFlipTrace()
     o.oid_name = "native_gop_flip_trace";
     o.oid_handler = flipTraceSysctl;
     o.oid_fmt = "A";
-    o.oid_descr = "NativeGopDisplay: the last 256 presents to PianoDpu and the period's suspicious events (root, read only)";
+    o.oid_descr = "NativeGopDisplay: the last 256 presents to PianoDpu and the period's suspicious events (read only)";
     o.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&o);
     gFlipTraceRegistered = true;
-    GOPLOG("flip trace: machdep.native_gop_flip_trace registered (%u presents of %u bytes each, root, read only)\n", unsigned(kCapacity),
+    GOPLOG("flip trace: machdep.native_gop_flip_trace registered (%u presents of %u bytes each, read only)\n", unsigned(kCapacity),
            unsigned(sizeof(Entry)));
 }
 

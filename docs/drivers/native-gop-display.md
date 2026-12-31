@@ -558,7 +558,7 @@ takes the surface for free is not known. Two rules in the driver:
 
 Host test: `tests/test_gop_rate_change.py` (`--revision cfab5a44f7` shows both).
 
-**Reading it.** `sudo sysctl machdep.native_gop_flip_trace` prints one line per present, oldest first, after a first line with the
+**Reading it.** `sysctl -n machdep.native_gop_flip_trace` prints one line per present, oldest first, after a first line with the
 ring's position and the period's counters; the text is formatted from a copy of the ring, under no lock. In the 10 s block:
 ```
 NativeGopDisplay: flip trace: N presents (N base, N cursor-only, N both, N back to the boot framebuffer, N hides; N not shown), N swap completions;
