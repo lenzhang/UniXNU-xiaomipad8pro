@@ -67,7 +67,13 @@ def main():
         subprocess.run(list(args), check=True, cwd=out)
     run(*c, '-c', pkg / 'GeniSpi.c', '-o', 'geni.o')
     run(*cpp, tests / 'n52_replay.cpp', 'geni.o', '-o', 'replay')
-    run('./replay')
+    # The scenarios after the 16th simulate seconds to minutes of frames: one process each, at the same time.
+    parts = [('0', '16')] + [(str(n), str(n + 1)) for n in range(16, 23)] + [('23',)]
+    running = [subprocess.Popen(['./replay', *part], cwd=out) for part in parts] if current else []
+    if not current:
+        run('./replay')
+    if any([process.wait() for process in running]):
+        raise SystemExit('replay failed')
     if current:
         for name in ['n52_spi_timing', 'n52_display', 'n52_wake']:
             run(*cpp, tests / (name + '.cpp'), '-o', name)

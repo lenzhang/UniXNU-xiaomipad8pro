@@ -503,6 +503,23 @@ T ms after its download: the next download in T ms`, `frames: the download for t
 stats line: `frames: reads N: E on an edge, L on the line still high, B without either; gpio162 now 0|1; watchdog frames W,
 downloads for it D`: B is 0 unless `piano-touch-noedge` is set.
 
+**Back to the idle mode after a touch** (2027-01-01, W-490; `TouchPace.h` `IdleDoze`, `TouchWorker.inc` `idleDozeStep`; host-tested,
+not run). Measured on tablet 1 (BOE, v1.3.6 rc1): 40 frames a minute from a start to the first finger, 7200 a minute from then on with
+nothing on the glass, until the display goes off and on. The idle mode (BF01 = 2) is the host's to ask for, every time: a touch ends it
+and the controller does not go back by itself. Stock does it from its THP daemon through the driver's `THP_LOCK_SCAN_MODE` (mode 1000,
+value 1 = operating mode 2; `nt36532_touch.ko` `nvt_set_cur_value`). Android's log of a piano (80 touches): BF19 = 1 a median of
+245 ms after the last finger is up, BF01 = 2 250 ms after that (`thp_set_doze_mode_func: enable doze mode`), the second one dropped
+when a finger lands in between, neither with a finger down. UniXNU-sheng (00ba909) found the same stream after a touch and sends BF01
+alone after 3 s; it has not measured it.
+
+- With no contact and no point in the frames, no pen near, no recovery and frames still coming, 3 s after the last use: BF19 = 1,
+  250 ms later BF01 = 2, on the frame thread; the answer is looked for every 10 ms for 110 ms, never waited for.
+- A point in a frame drops what is left of it, the answer too: nothing of it is on the bus under a finger. A finger that lands after
+  BF01 finds an idling controller, as before the first touch.
+- Still active afterwards: asked again after 6, 12, 24, 48 s, then once a minute. Quiet, a touch or the display off start it anew.
+- `machdep.piano_touch_native`: `idle_asks` (BF01 sent), `idle_acks` (taken), `idle_errors` (either command not sent or not taken),
+  `idle_quiet` (1: the controller announces no stream now). `piano-touch-mode` other than 2 sends nothing.
+
 **SE2's clocks before each transfer.** Every GENI register access needs the QUP1 SE2 clock branches; an access with one off stalls
 the bus, which can hang a CPU until the watchdog resets the tablet (two desktop sessions with touch reset, cause unknown). Before
 each transfer the five branches are read in GCC (always safe); one found off: PianoTouch's votes in 0x52008 again (bits only set,

@@ -2080,6 +2080,49 @@ static void testRearmResample()
   CHECK(feed(shiftedPlusFinger) == Feed::decoded && m->pointCount == 1 && rearm.report(m->pointCount));
 }
 
+// The idle mode asked for again after a touch: the baseline command 3 s after the last use, the mode command 250 ms later, both once
+// when the controller goes quiet; 6, 12, 24, 48 and then 60 s apart while it does not.
+void testIdleDoze()
+{
+  using Send = IdleDoze::Send;
+  {
+    IdleDoze d;
+    std::vector<std::pair<uint64_t, Send>> sent;
+    for (uint64_t now = 1000; now <= 400000; now += 8) {
+      const Send s = d.step(now, now > 2000, false, 2000, true);
+      if (s != Send::none) sent.push_back({now, s});
+    }
+    const uint64_t asks[] = {5000, 11000, 23000, 47000, 95000, 155000, 215000, 275000, 335000, 395000};
+    CHECK(sent.size() == 2 * std::size(asks));
+    for (unsigned i = 0; i < std::size(asks) && 2 * i + 1 < sent.size(); ++i) {
+      CHECK(sent[2 * i].second == Send::baseline && sent[2 * i].first >= asks[i] && sent[2 * i].first < asks[i] + 100);
+      CHECK(sent[2 * i + 1].second == Send::mode && sent[2 * i + 1].first - sent[2 * i].first >= IdleDoze::kModeAfterMs &&
+            sent[2 * i + 1].first - sent[2 * i].first < IdleDoze::kModeAfterMs + 16);
+    }
+  }
+  {   // quiet: nothing more; awake again by itself (three edges): another 3 s first, at the first pace
+    IdleDoze d;
+    CHECK(d.step(100, false, false, 100, true) == Send::none);
+    CHECK(d.step(3099, true, false, 100, true) == Send::none);
+    CHECK(d.step(3100, true, false, 100, true) == Send::baseline && d.step(3349, true, false, 100, true) == Send::none);
+    CHECK(d.step(3350, true, false, 100, true) == Send::mode);
+    for (uint64_t now = 3400; now < 60000; now += 500) CHECK(d.step(now, true, true, 100, true) == Send::none);
+    CHECK(d.step(60000, true, false, 100, true) == Send::none && d.step(62000, true, false, 100, true) == Send::none);
+    CHECK(d.step(62899, true, false, 100, true) == Send::none && d.step(62900, true, false, 100, true) == Send::baseline);
+    CHECK(d.tries == 1);
+  }
+  {   // a finger between the two commands: no mode command, and 3 s from its lift
+    IdleDoze d;
+    CHECK(d.step(3000, true, false, 0, true) == Send::baseline);
+    CHECK(d.step(3100, false, false, 3100, true) == Send::none && d.step(3300, true, false, 3292, true) == Send::none);
+    CHECK(d.step(6099, true, false, 3292, true) == Send::none && d.step(6292, true, false, 3292, true) == Send::baseline);
+  }
+  {   // piano-touch-baseline=0: the mode alone
+    IdleDoze d;
+    CHECK(d.step(3000, true, false, 0, false) == Send::mode && d.step(3300, true, false, 0, false) == Send::none);
+  }
+}
+
 int main(int argc, char **argv)
 {
   testParse();
@@ -2087,6 +2130,7 @@ int main(int argc, char **argv)
   testStaleIrqDrain();
   testStaleIrqBackoff();
   testStaleIrqReDoze();
+  testIdleDoze();
   testBringUpBits();
   testRealImages(argc, argv);
   testMatrix();

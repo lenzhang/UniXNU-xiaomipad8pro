@@ -703,6 +703,9 @@ class PianoTouch : public IOService {
   uint32_t fDuplicatePeeks = 0, fStormDrains = 0, fBackoff16 = 0, fBackoff32 = 0;
 
   uint32_t fReDozes = 0, fReDozeAcks = 0, fReDozeErrors = 0;
+  IdleDoze fIdleDoze;
+  IdleDoze::Send fDozeFor = IdleDoze::Send::none;   // whose command fDoze waits for (none: the stale-interrupt path's)
+  uint32_t fIdleAsks = 0, fIdleAcks = 0, fIdleErrors = 0;
   uint32_t fRateKhz = 0;   // the SPI rate the GENI divider gives
   bool fRateProven = false;   // the controller's CRC took an image at it
   int fPanel = kPanelUnknown;   // gpio100: the firmware image's panel
@@ -742,6 +745,7 @@ class PianoTouch : public IOService {
   bool liveContact() const;
   void quiesce();
   uint32_t readAnnounced();
+  void idleDozeStep(uint64_t now, uint32_t &wait);
   uint32_t serviceStep(const MatrixConfig &mc, bool &armed);
 
   void watchEventServices();
@@ -1989,6 +1993,10 @@ void PianoTouch::nativeStatus(char *out, size_t size)
   append(out, size, used, " irq_redoze=%u irq_redoze_acks=%u irq_redoze_errors=%u",
          __atomic_load_n(&fReDozes, __ATOMIC_RELAXED), __atomic_load_n(&fReDozeAcks, __ATOMIC_RELAXED),
          __atomic_load_n(&fReDozeErrors, __ATOMIC_RELAXED));
+  // The idle mode asked for after a touch (TouchPace.h IdleDoze); idle_quiet: the controller announces no stream of frames now.
+  append(out, size, used, " idle_asks=%u idle_acks=%u idle_errors=%u idle_quiet=%u",
+         __atomic_load_n(&fIdleAsks, __ATOMIC_RELAXED), __atomic_load_n(&fIdleAcks, __ATOMIC_RELAXED),
+         __atomic_load_n(&fIdleErrors, __ATOMIC_RELAXED), __atomic_load_n(&fQuiet.quiet, __ATOMIC_RELAXED) ? 1u : 0u);
   append(out, size, used, " penframes=%u penrel=%u penbad=%u pengap=%u penlost=%u", fPen.frames, fPen.releases, fStylus.bad,
          fPen.range.longestGapMs, fPen.range.lost);
   append(out, size, used, " touch_mode=%u mode_switches=%u mt_published=%u mt_reports=%u mt_errors=%u",
@@ -2488,7 +2496,7 @@ int sysctlTouchInject(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   PianoTouch *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
   if (!t) return ENOENT;
-  char line[1024];
+  char line[1536];
   t->nativeStatus(line, sizeof line);
   int e = SYSCTL_OUT(req, line, strlen(line) + 1);
   if (e || !req->newptr) return e;
@@ -2508,7 +2516,7 @@ int sysctlTouchNative(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   PianoTouch *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
   if (!t) return ENOENT;
-  char line[1024];
+  char line[1536];
   t->nativeStatus(line, sizeof line);
   int e = SYSCTL_OUT(req, line, strlen(line) + 1);
   if (e || !req->newptr) return e;

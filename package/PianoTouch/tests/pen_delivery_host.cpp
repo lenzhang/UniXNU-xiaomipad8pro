@@ -232,6 +232,7 @@ struct PianoTouch : IOService {
   uint64_t fLastInteraction = 0;
   StaleIrq fStorm;
   StormDoze fDoze;
+  IdleDoze fIdleDoze;
   TouchWakeMachine fMachine;
   Chip fChip;
   uint8_t tx[kMaxFrame] = {}, rx[kMaxFrame] = {}, fFrame[kMaxFrame] = {};

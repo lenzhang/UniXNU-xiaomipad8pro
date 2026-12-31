@@ -123,6 +123,9 @@ Facts only, no code (their licences do not allow reuse here):
     blocks in a row (0xfe: an idle software reset first) and has its ESD check (the 0x77 handshake, an IRQ timer) compiled out;
     Ubuntu has no recovery; their start sequence is stylus scanning off (0x04 = 0), the idle baseline updated (0x19 = 1), operating
     mode 2, which the stock driver's THP mode handler calls idle (active is 1); both send the external-power state (0x53/0x51).
+  piano's stock nt36532_touch.ko (symbols and the THP_LOCK_SCAN_MODE handler) and the log of its Android with the THP daemon's lines:
+    read on 2027-01-01 for behaviour only: which commands put the controller back into its idle mode after a touch, and when
+    (TouchPace.h IdleDoze, docs/drivers/touch.md §13).
   xiaomipad-8pro-mainline device/piano-thp src/processor.cpp and src/live_pipeline.cpp (Apache-2.0): behaviour only, re-expressed
     in TouchMatrix.h matrixSettle and PianoTouch.cpp's stall rule: a scan-mode-2 (idle) frame becomes the reference when there is
     none, and a stream stalled for 100 ms releases its contacts.

@@ -122,6 +122,47 @@ struct StormDoze {
   }
 };
 
+// The controller's idle mode is entered by the host, every time. A touch takes the controller out of it, and it then announces every
+// frame of its active scan (120 a second) until the mode is asked for again: the stock THP daemon's thp_set_doze_mode_func does that
+// after every touch. Android's log of the stock system (80 touches): 245 ms after the last finger is up BF19 = 1 (the idle baseline
+// updated, from a clear glass), 250 ms after that BF01 = 2 (the idle mode); a finger that lands in between drops the second one, and
+// neither is ever sent with a finger down. The same two commands here (Nt36532.h start), once nothing has been on the glass for
+// kDozeIdleMs.
+struct IdleDoze {
+  enum class Send : uint8_t { none, baseline, mode };
+  static constexpr uint32_t kModeAfterMs = 250;   // the stock daemon's, from the baseline command to the mode command
+  // A controller that stays active is asked again after 6 s, 12 s, 24 s, 48 s, then once a minute (TouchWake.h kActiveIdleWaitMs):
+  // a hand hovering or a short disturbance is over soon, and for one that never goes quiet two commands a minute cost nothing beside
+  // the 7200 frames it announces in that minute.
+  static constexpr uint32_t kRetryMaxMs = 60000;
+  uint64_t clearMs = 0;            // the last time the glass was in use, or the controller idle
+  uint64_t retryMs = 0, modeMs = 0;
+  unsigned tries = 0;
+
+  // Each pass of the frame thread: what to send now. clear: fresh frames, and in them no contact and no pen, no recovery going on.
+  Send step(uint64_t now, bool clear, bool quiet, uint64_t lastInteraction, bool baseline)
+  {
+    if (!clear || quiet) {
+      *this = {};
+      clearMs = now;
+      return Send::none;
+    }
+    if (modeMs) {
+      if (now < modeMs) return Send::none;
+      modeMs = 0;
+      return Send::mode;
+    }
+    const uint64_t since = clearMs > lastInteraction ? clearMs : lastInteraction;
+    if (now < since || now - since < StaleIrq::kDozeIdleMs || now < retryMs) return Send::none;
+    ++tries;
+    const uint32_t pace = tries < 5 ? StaleIrq::kDozeIdleMs << tries : kRetryMaxMs;
+    retryMs = now + pace;
+    if (!baseline) return Send::mode;
+    modeMs = now + kModeAfterMs;
+    return Send::baseline;
+  }
+};
+
 // A duplicate or unreadable frame is one dropped frame: it cannot advance the tracker or its stall deadline, and the tracker
 // holds a live contact through it. A stream of them still counts toward transport recovery. A handshake is the controller alive
 // with no frame. Only a watchdog block (the controller's frame stream itself failed) interrupts a live contact at once.

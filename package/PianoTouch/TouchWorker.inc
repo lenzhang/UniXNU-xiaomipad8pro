@@ -101,6 +101,7 @@ void PianoTouch::quiesce()
   fPin.mask();
   fStorm.reset();
   fDoze.cancel();
+  fIdleDoze = {};
   const uint64_t now = nowMs();
   lost(now);
   penGone();
@@ -149,7 +150,8 @@ uint32_t PianoTouch::readAnnounced()
       return 0;
     }
     if (idle) fStorm.observed(result, now);
-    if (result == FrameResult::usable && (liveContact() || fPen.near() || since >= StaleIrq::kDozeIdleMs)) fLastInteraction = now;
+    if (result == FrameResult::usable && (liveContact() || fMatrix->pointCount || fPen.near() || since >= StaleIrq::kDozeIdleMs))
+      fLastInteraction = now;
     if (interruptsContact(result) && liveContact()) lost(nowMs());   // a watchdog block; the tracker holds through dropped frames
   }
   const uint32_t pause = fStorm.backoffMs();
@@ -159,11 +161,33 @@ uint32_t PianoTouch::readAnnounced()
         !inputQuiescing() && !liveContact()) {
       fStorm.reDozed = true;
       __atomic_add_fetch(&fReDozes, 1u, __ATOMIC_RELAXED);
+      fDozeFor = IdleDoze::Send::none;
       if (sendHostCommand(fChip, kCmdOpMode, kIdleOpMode) == kOk) fDoze.sent(nowMs());
       else __atomic_add_fetch(&fReDozeErrors, 1u, __ATOMIC_RELAXED);
     }
   }
   return pause;
+}
+
+// The idle mode asked for again after a touch (TouchPace.h IdleDoze). Nothing is sent, and no answer is read, while anything is on the
+// glass or a frame waits to be read, so a finger that lands meanwhile finds the bus free; one that lands between the two commands
+// keeps the controller active.
+void PianoTouch::idleDozeStep(uint64_t now, uint32_t &wait)
+{
+  const bool clear = gArgs.mode == kIdleOpMode && fMatrix->haveReference && !fMatrix->pointCount && !liveContact() && !fPen.near() &&
+                     fStorm.run < StaleIrq::kBackoffAt && !fMachine.recovery.watchdog && !fMachine.recovery.pending;
+  if (fDoze.pending() && (fDozeFor == IdleDoze::Send::none || clear)) return;   // one command at a time
+  if (!clear && fDozeFor != IdleDoze::Send::none) fDoze.cancel();
+  if (clear && fPin.latched()) return;
+  const IdleDoze::Send send = fIdleDoze.step(now, clear, fQuiet.quiet, fLastInteraction, gArgs.baseline != 0);
+  if (send != IdleDoze::Send::none) {
+    const bool mode = send == IdleDoze::Send::mode;
+    if (mode) __atomic_add_fetch(&fIdleAsks, 1u, __ATOMIC_RELAXED);
+    fDozeFor = send;
+    if (sendHostCommand(fChip, mode ? kCmdOpMode : kCmdIdleBaseline, mode ? kIdleOpMode : kIdleBaselineUpdate) == kOk) fDoze.sent(nowMs());
+    else __atomic_add_fetch(&fIdleErrors, 1u, __ATOMIC_RELAXED);
+  }
+  if (fIdleDoze.modeMs) wakeBy(wait, now, fIdleDoze.modeMs);
 }
 
 uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
@@ -217,15 +241,18 @@ uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
   if (fMachine.phase != WakePhase::Active || inputQuiescing()) return wait;
 
   const uint64_t pass = nowMs();
-  if (fDoze.due(pass)) {
+  fQuiet.step(pass);
+  idleDozeStep(pass, wait);
+  if (fDoze.due(pass) && (fDozeFor == IdleDoze::Send::none || !fPin.latched())) {
     uint8_t status = 0xff;
     const bool ok = read(fChip, fChip.eventBuf + kEvHostCmd, &status, 1) == kOk;
     const StormDoze::Ack ack = fDoze.observed(pass, ok, status);
-    if (ack == StormDoze::Ack::done) __atomic_add_fetch(&fReDozeAcks, 1u, __ATOMIC_RELAXED);
-    if (ack == StormDoze::Ack::failed) __atomic_add_fetch(&fReDozeErrors, 1u, __ATOMIC_RELAXED);
+    const bool storm = fDozeFor == IdleDoze::Send::none;
+    if (ack == StormDoze::Ack::done && fDozeFor != IdleDoze::Send::baseline)
+      __atomic_add_fetch(storm ? &fReDozeAcks : &fIdleAcks, 1u, __ATOMIC_RELAXED);
+    if (ack == StormDoze::Ack::failed) __atomic_add_fetch(storm ? &fReDozeErrors : &fIdleErrors, 1u, __ATOMIC_RELAXED);
   }
   if (fDoze.pending()) wakeBy(wait, pass, fDoze.pollMs);
-  fQuiet.step(pass);
   penPass(pass);
   if (fQuiet.quiet && !fMatrix->haveReference) matrixSettle(*fMatrix);
   const StallAction stall = fStall.action(liveContact(), pass);
