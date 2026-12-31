@@ -182,7 +182,6 @@ For current input discovery and setup, see [Development on a second Mac or table
 | `native/piano-mic-probe/build.sh` | — | 18,20 | 14,16,22,25 | 1 |
 | `native/piano-monitor-app/build-app.sh` | — | 39 | 25,39–40,42 | 1 |
 | `native/piano-osk/build.sh` | — | 19,21 | 15,17,23,26 | 1 |
-| `native/piano-power-settings/pane/build-pane.sh` | — | 21,28 | 17,19,21,23,26,28,30 | 1 |
 | `native/piano-remote/build-piano-remote.sh` | — | — | 39–40,46,51,59–61 | 1 |
 | `persist/base-seed.py` | — | 17 | 17 | 1 |
 | `persist/build-all.sh` | 12 | 12,30 | 12 | 1 |

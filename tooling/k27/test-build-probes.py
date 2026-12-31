@@ -434,28 +434,19 @@ class Case(unittest.TestCase):
         """The host tests of the tools under tooling/native: "the installed build carries no ..." with a grep that failed."""
         native = 'tooling/native/'
         settings = native + 'piano-power-settings/tests/run-power-settings-host.sh'
-        pane = native + 'piano-power-settings/pane/tests/'
         # The words the installed build has to have, from the script's own list.
         wanted = shlex.split(self.lines(settings, 'for s in machdep.', '; do').replace('\\\n', ' ').replace('for s in', ''))
         wanted += ['machdep.piano_bootflag', 'piano-bootflag-write=1', 'bootflag-set',
                    'reserved for the Windows tile (once-/default-Windows), not offered yet']
-        log = "eventMessage: mapped file is not"
         out = 'out=$PWD; mkdir -p b installed; '
         rows = (
             (native + 'piano-keepawake/tests/run-keepawake-host.sh', 'strings "$out/installed', "echo '  ok    warning-free", out, '',
              ['/private/var/piano/keepawake.force'], 'sim-power', ['PIANO_KEEPAWAKE_']),
-            (pane + 'run-pane-host.sh', 'strings "$out/b/', "echo '  ok    pane and app", out, '', ['PianoTabletPane'], 'sysctlbyname',
-             ['machdep']),
             (settings, 'strings "$out/piano-power-settings"', "echo '  ok    warning-free", out, '', wanted, 'askForPassword',
              ['PIANO_PS_', 'com.apple.screensaver', 'askForPassword']),
             (settings, "'waits for a login'", '[ "$(calls)"', 'LOG=text', '', ['applied'], 'screen lock', ['askForPassword']),
             (settings, "'^screen_lock'", "echo '  ok    --check:", 'out=$PWD; cp text check4', '', ['console_uid=501'], 'screen_lock 1',
              ['askForPassword']),
-            (pane + 'run-pane-check-host.sh', """[[:space:]]' "$fx/s-fix\"""", 'verdict "$fx/s-fix"', 'fx=$PWD; cp text s-fix', '',
-             ['Timestamp'], 'x log[1:a] y', ['log\\[']),
-            (pane + 'run-pane-check-host.sh', 'verdict() {', 'old_verdict() {', 'fx=$PWD',
-             'verdict text > got; [ "$(cat got)" = PASS ] || fail refused', ['Timestamp', f'x log[1:a] {log}'], f'x Finder[1:a] {log}',
-             ['-v', 'mapped file is not']),
             (native + 'ram-m0/test-ram-m0.sh', "memory_pressure +-'", 'summary_rc=0',
              'T=$PWD; cp text ram-m0-tab.sh; ok() { "$2" || fail "$1"; }', '', ['memory_pressure'], 'memory_pressure -l warn',
              ['memory_pressure']))
@@ -484,8 +475,6 @@ class Case(unittest.TestCase):
                 ('tooling/k27/build-piano-micns.sh', 'tests/tap_host.c', '\n', 'CC=cc A=a T=$PWD', 'cc', 'tap_host.c'),
                 ('tooling/k27/build-native-gop-display.sh', 'gen-iomfb-abi.py" "$KC_BASE"', 'else', 'D=d KC_BASE=kc CACHE=$PWD; touch IOMobileFramebufferABI.h.tmp',
                  'python3', 'gen-iomfb-abi.py'),
-                (native + 'piano-power-settings/pane/tests/run-pane-host.sh', 'pane_model_host.c', "echo '2. view'", 'out=$PWD flags=(-O1)',
-                 'xcrun', 'pane_model_host.c'),
                 (monitor, 'plutil -lint', '/usr/libexec', 'out=$PWD', 'plutil', '-lint'),
                 (monitor, 'codesign --verify', 'codesign -dvvv', 'out=$PWD', 'codesign', '--verify'),
                 (remote, '# --- mini irlib', 'if [ ! -f tooling/ir/build-irlib.py ]', 'mkdir -p out/ir; touch out/ir/irlib-mini.bin', 'find', '-newer')):

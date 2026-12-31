@@ -517,7 +517,7 @@ mode = "0644"
 
 [[unit]]
 name = "piano-power-settings"
-about = "the cover and power-button choices (docs/policy.md section 13): cover close on battery (sleep | display off), power button short press (display off and lock | sleep), stored in /Library/Preferences/com.unixnu.piano.plist (only the choices that were made; without one a cover value from the boot arguments or sysctl stays) and applied to PianoPolicy's live sysctls (machdep.piano_policy_lid_sleep_batt / _powerkey_action); serves the power key's display-off request (pmset displaysleepnow, written back to machdep.piano_policy_display_sleep_served) and the Mach service com.unixnu.piano.power-settings (root or admin peers) that the settings pane writes through; without PianoPolicy's 2026-11-29 sysctls it only retries once a minute. It also owns the OS switch's boot flag (firmware/selector/bootflag.h): the service reads machdep.piano_bootflag (root-only both ways, so the pane and PianoMonitor read it here) and writes a whitelisted request as root - 1..8 valid, 9/10 (once-/default-Windows) reserved with the reserved note, anything else refused - and only when the boot argument piano-bootflag-write=1 is set, mapping the kext's EPERM refusal and the other errno/kext refusals to a status the client surfaces (the restart itself is the client's job, shutdown -r now)"
+about = "the cover and power-button choices (docs/policy.md section 13), shown in Piano Monitor > All Settings > Cover & Power Key: cover close on battery (sleep | display off), power button short press (display off and lock | sleep), stored in /Library/Preferences/com.unixnu.piano.plist (only the choices that were made; without one a cover value from the boot arguments or sysctl stays) and applied to PianoPolicy's live sysctls (machdep.piano_policy_lid_sleep_batt / _powerkey_action); serves the power key's display-off request (pmset displaysleepnow, written back to machdep.piano_policy_display_sleep_served) and the Mach service com.unixnu.piano.power-settings (root or admin peers) that Piano Monitor writes through; without PianoPolicy's 2026-11-29 sysctls it only retries once a minute. It also owns the OS switch's boot flag (firmware/selector/bootflag.h): the service reads machdep.piano_bootflag (root-only both ways, so Piano Monitor reads it here) and writes a whitelisted request as root - 1..8 valid, 9/10 (once-/default-Windows) reserved with the reserved note, anything else refused - and only when the boot argument piano-bootflag-write=1 is set, mapping the kext's EPERM refusal and the other errno/kext refusals to a status the client surfaces (the restart itself is the client's job, shutdown -r now)"
 default_on = true
 
 [[unit.file]]
@@ -528,38 +528,6 @@ arch = "arm64"
 frameworks = ["IOKit", "CoreFoundation"]
 dest = "/usr/local/libexec/piano-power-settings"
 mode = "0755"
-
-[[unit]]
-name = "piano-tablet-settings-pane"
-about = "System Settings > Cover & Power Button: a legacy preference pane (PianoTablet.prefPane, ad hoc signed, a fat arm64e+arm64 Mach-O: 27.3's legacy loader is arm64e and refused the arm64 one; both slices' CDHashes are derived from the staged file into the trust cache, so a re-sign of either slice is covered) with the choices of piano-power-settings; it only sends requests to that daemon's Mach service. The primary desktop UI lives directly in PianoMonitor.app's Control Center popover"
-default_on = true
-
-[[unit.file]]
-build = "script"
-command = ["bash", "tooling/native/piano-power-settings/pane/build-pane.sh", "out/piano-tablet-pane"]
-output = "out/piano-tablet-pane/PianoTablet.prefPane/Contents/MacOS/PianoTablet"
-inputs = ["tooling/native/piano-power-settings/pane/build-pane.sh", "tooling/native/piano-power-settings/pane/*.m",
-          "tooling/native/piano-power-settings/pane/*.h", "tooling/native/piano-power-settings/pane/Info*.plist",
-          "tooling/native/piano-power-settings/PowerSettingsClient.h", "tooling/native/piano-power-settings/PowerSettingsModel.h"]
-dest = "/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet"
-mode = "0755"
-
-[[unit.file]]
-source = "tooling/native/piano-power-settings/pane/Info.plist"
-build = "copy"
-dest = "/Library/PreferencePanes/PianoTablet.prefPane/Contents/Info.plist"
-mode = "0644"
-
-[[unit.file]]
-build = "script"
-command = ["bash", "tooling/native/piano-power-settings/pane/build-pane.sh", "out/piano-tablet-pane"]
-output = "out/piano-tablet-pane/PianoTablet.prefPane/Contents/_CodeSignature/CodeResources"
-inputs = ["tooling/native/piano-power-settings/pane/build-pane.sh", "tooling/native/piano-power-settings/pane/*.m",
-          "tooling/native/piano-power-settings/pane/*.h", "tooling/native/piano-power-settings/pane/Info*.plist",
-          "tooling/native/piano-power-settings/PowerSettingsClient.h", "tooling/native/piano-power-settings/PowerSettingsModel.h"]
-dest = "/Library/PreferencePanes/PianoTablet.prefPane/Contents/_CodeSignature/CodeResources"
-mode = "0644"
-trust = false
 
 [[unit]]
 name = "piano-top"
@@ -577,7 +545,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-monitor-app"
-about = "Piano Monitor shows live metrics, graphs, quick controls, Cover & Power Button settings and installed startup systems. The power service handles confirmed restarts and policy updates. The app uses SMAppService for launch at login."
+about = "Piano Monitor shows live metrics, graphs, quick controls, cover and power-key settings (All Settings > Cover & Power Key) and installed startup systems. The power service handles confirmed restarts and policy updates. The app uses SMAppService for launch at login."
 default_on = true
 
 [[unit.file]]
