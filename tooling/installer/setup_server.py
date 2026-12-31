@@ -282,7 +282,8 @@ class Server(tablet.Events, Network):
                     self.probe = None
                 self.probe = self.make('install', **self.options)
                 if 'CHECK note storage ' not in self.log.text():
-                    self.report(storage_line(self.probe.path))
+                    with contextlib.suppress(Exception):   # a note for a report never stands in the way of an installation
+                        self.report(storage_line(self.probe.path))
                 self.probe.connect()
                 if getattr(self.probe, 'slots_line', '') and self.probe.slots_line not in self.log.text():
                     self.report(self.probe.slots_line)
