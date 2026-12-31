@@ -9806,6 +9806,7 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
         // Waiting here returns NotReady after 5 s, which WindowServer aborts on.
         if (fNativeModes) {
             fPendingDynamicMode = index;
+            setProperty("PianoRefreshRefused", uint64_t(0), 32);
             return kIOReturnSuccess;
         }
         if (fModeGate->commandSleep(&fPanelPower, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
@@ -9843,9 +9844,10 @@ IOReturn NativeGopDisplay::applyDynamicMode(unsigned index)
         }, [this](unsigned selected) { commitDynamicMode(selected); },
         [this](gopmodes::Presentation state) { disconnectMode(state); }, fNativeModes);
     if (fNativeModes) {
-        // 0: the panel runs what was asked. Otherwise the rate it could not take; it runs the one in DPTimingModeId.
+        // For piano-panel-rate and Piano Monitor: the rate the panel runs, and the asked one it could not take (0: none).
         const unsigned asked = gopmodes::kTimings[index].hz, now = __atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED);
         const unsigned refused = asked == now ? 0 : asked;
+        setProperty("PianoRefreshHz", now, 32);
         setProperty("PianoRefreshRefused", refused, 32);
         if (refused) IOLog("NativeGopDisplay: the panel stays at %u Hz: %u Hz refused (PianoDpu's log has the reason)\n", now, refused);
     }
