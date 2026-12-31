@@ -454,7 +454,6 @@ final class PianoControlCenterStore: ObservableObject {
 
   private func refreshPresetRefused(_ preset: PianoRefreshPreset) {
     syncRefreshRate(fallbackLiveHz: 0)
-    PianoProMotionBridge.persistPresetChoice(refreshPreset)   // the rate in force is the one to come back to
     hud.show(PianoHUDContent(
       icon: "exclamationmark.triangle.fill",
       title: PianoL10n.s(en: "\(preset.rawValue) Hz not available", zh: "无法切换到 \(preset.rawValue)Hz"),

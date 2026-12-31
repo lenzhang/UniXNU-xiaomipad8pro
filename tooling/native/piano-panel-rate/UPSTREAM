@@ -4,8 +4,9 @@ Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 SPDX-License-Identifier: BSD-2-Clause-Patent
 Licence text in LICENSES/BSD-2-Clause-Patent.txt at the repository root.
 
-piano-panel-rate.c is that file with three changes: the rate stored by Piano Monitor, a combination counted as met only where the panel
-has more than one rate, and the return to the rate the panel runs after a refused one. The launchd job of the origin is one row of
+piano-panel-rate.c is that file with three changes: macOS's own store says whether a combination of displays has a choice of the user's
+(the origin remembers the combinations it has met), the rate chosen last outlives the session, and macOS goes back to the rate the panel
+runs after a refused one. The launchd job of the origin is one row of
 tooling/userland/startup-jobs/tasks.h here. The later 120 Hz rule while the pen is in hand
 (b72876d1bfd75c59c6f1eef31f7c83d7c3530713) belongs to the pen and is not taken here.
 tests/panel_rate_host.c and tests/run-panel-rate-host.sh are Piano's.

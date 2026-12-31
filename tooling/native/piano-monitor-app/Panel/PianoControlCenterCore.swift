@@ -662,12 +662,6 @@ public enum PianoProMotionCore {
 }
 
 public enum PianoProMotionBridge {
-  public static let panelRateDomains: [CFString] = [
-    "com.unixnu.piano-panel-rate" as CFString,
-    "piano-panel-rate" as CFString,
-  ]
-  public static let preferredRateKey: CFString = "PreferredRefreshRate" as CFString
-  public static let displaysSeenKey: CFString = "DisplaysWithRate" as CFString
   public static let notifyName = "com.unixnu.piano-panel-rate.changed"
 
   public static func resolveBuiltinDisplayID() -> CGDirectDisplayID {
@@ -680,25 +674,6 @@ public enum PianoProMotionBridge {
       return ids[i]
     }
     return CGMainDisplayID()
-  }
-
-  /// Computes the sorted online display UUID signature identical to `piano-panel-rate.c` `copyDisplays()`.
-  public static func currentDisplaysSignature() -> String? {
-    var ids = [CGDirectDisplayID](repeating: kCGNullDirectDisplay, count: 16)
-    var count: UInt32 = 0
-    guard CGGetOnlineDisplayList(16, &ids, &count) == .success, count > 0 else {
-      return nil
-    }
-    var uuidStrings: [String] = []
-    for i in 0..<Int(count) {
-      if let u = CGDisplayCreateUUIDFromDisplayID(ids[i])?.takeRetainedValue(),
-         let s = CFUUIDCreateString(kCFAllocatorDefault, u) as String? {
-        uuidStrings.append(s)
-      }
-    }
-    guard !uuidStrings.isEmpty else { return nil }
-    uuidStrings.sort()
-    return uuidStrings.joined()
   }
 
   /// A number the display drivers publish; the class can have an instance for an external output without it.
@@ -751,43 +726,17 @@ public enum PianoProMotionBridge {
     if fallbackLiveHz >= 30.0 {
       return fallbackLiveHz
     }
-    for dom in panelRateDomains {
-      CFPreferencesAppSynchronize(dom)
-      if let num = CFPreferencesCopyAppValue(preferredRateKey, dom) as? NSNumber, num.doubleValue >= 30.0 {
-        return num.doubleValue
-      }
-    }
     return 120.0
   }
 
-  public static func persistPresetChoice(_ preset: PianoRefreshPreset) {
-    let num = NSNumber(value: preset.rawValue)
-    let sig = currentDisplaysSignature()
-    for dom in panelRateDomains {
-      CFPreferencesAppSynchronize(dom)
-      CFPreferencesSetAppValue(preferredRateKey, num, dom)
-      if let sig {
-        var seen = (CFPreferencesCopyAppValue(displaysSeenKey, dom) as? [String]) ?? []
-        if !seen.contains(sig) {
-          seen.append(sig)
-          CFPreferencesSetAppValue(displaysSeenKey, seen as CFArray, dom)
-        }
-      }
-      CFPreferencesAppSynchronize(dom)
-    }
-    notify_post(notifyName)
-  }
-
-  /// Asks macOS for the rate at the current size and stores the choice once macOS took it. What the panel made of it: panelRefused().
+  /// Asks macOS for the rate at the current size. macOS keeps the choice and piano-panel-rate notes it for displays not met before, as
+  /// it does with one from System Settings. What the panel made of it: panelRefused().
   @discardableResult
   public static func applyPreset(_ preset: PianoRefreshPreset) -> Bool {
     guard let (panel, cur, modes, candidates) = modesOfPanel() else {
       return false
     }
-    if abs(cur.refreshRate - Double(preset.rawValue)) < 1.0 {
-      persistPresetChoice(preset)
-      return true
-    }
+    if abs(cur.refreshRate - Double(preset.rawValue)) < 1.0 { return true }
     guard let idx = PianoProMotionCore.selectModeIndex(
       candidates: candidates,
       currentWidth: cur.width,
@@ -808,7 +757,7 @@ public enum PianoProMotionBridge {
       return false
     }
     guard CGCompleteDisplayConfiguration(cfg, .permanently) == .success else { return false }
-    persistPresetChoice(preset)
+    notify_post(notifyName)
     return true
   }
 }
