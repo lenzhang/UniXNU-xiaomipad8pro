@@ -1070,13 +1070,16 @@ void testInternalDisplayOpen()
     // Bad requests do not overwrite a valid deferred selection. A newer
     // selection wins, and selecting the active 120 Hz cancels the deferral.
     assert(iomfb(0x17, 101, saved.id) == kIOReturnBadArgument);
-    assert(uint32_t(iomfb(0x17, 100, 1004)) == 0xe00002c7u);
+    assert(uint32_t(iomfb(0x17, 100, 1007)) == 0xe00002c7u);
     assert(d.fPendingDynamicMode == (saved.hz == 120 ? gopmodes::kMaxTimings : savedIndex));
     if (saved.hz != 120) {
       const unsigned other = saved.id == 1002 ? 1001 : 1002;
       assert(iomfb(0x17, 100, other) == kIOReturnSuccess);
       assert(d.fPendingDynamicMode == other - gopmodes::kTimingID);
       assert(iomfb(0x17, 100, 1000) == kIOReturnSuccess);
+      assert(d.fPendingDynamicMode == gopmodes::kMaxTimings);
+      // 1004..1006 were 50, 48 and 30 Hz: a display store that still holds one selects 120 Hz.
+      assert(iomfb(0x17, 100, saved.id) == kIOReturnSuccess && iomfb(0x17, 100, 1004) == kIOReturnSuccess);
       assert(d.fPendingDynamicMode == gopmodes::kMaxTimings);
       assert(iomfb(0x17, 100, saved.id) == kIOReturnSuccess);
       assert(d.fPendingDynamicMode == savedIndex && d.calls == 1 && !d.fModeGate->powerWaits);
