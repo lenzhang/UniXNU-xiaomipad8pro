@@ -310,6 +310,11 @@ struct NativeGopDisplay {
     gopcompose::Job shadow{};
     gopcompose::ComposeCursor composeCursor{.enabled = true};
     gopcompose::Plan glyph;
+    struct {
+      gopcompose::Overlay overlay;
+      gopcompose::Plan plan;
+      Rect onPanel;
+    } directShadow;
     gopbootcover::State bootCover;
     bool bootCoverInterrupted = false;
     bool needStrictFence = false;
@@ -412,6 +417,8 @@ struct NativeGopDisplay {
   static int directStats(sysctl_oid *, void *, int, sysctl_req *);
   bool restoreDirect(bool keepCursor = false);
   bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence = false);
+  bool planDirectShadow(const Job &, IOSurface *cursor);
+  bool composeDirect(const Job &, IOSurface *base, IOSurface *cursor, bool covered, bool *shown);
   void leaveUndrawn(const Job &);
   bool leaveDirectUndrawn(const Job &, bool covered);
   bool runOrdinaryFallback(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence);

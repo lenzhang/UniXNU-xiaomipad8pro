@@ -785,6 +785,7 @@ struct Plan {
   bool bootBack = false;     // then ask the DPU for the boot framebuffer back (flip mode)
   bool cursorForced = false; // the composition fallback has a visible cursor
 };
+inline constexpr Plan kNoRows{};
 
 enum class CursorWork { legacy, frame, update, shadow };
 inline CursorWork cursorWork(bool enabled, const PanelState &panel, const Job &job, bool cursorRequested)

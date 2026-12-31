@@ -37,6 +37,8 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'gopfence::Acquire NativeGopDisplay::waitDirectFallback(', 'bool __attribute__((noinline)) NativeGopDisplay::runOrdinaryFallback(',
            'bool NativeGopDisplay::leaveDirectUndrawn(', 'void NativeGopDisplay::leaveUndrawn(',
            'bool NativeGopDisplay::runDirectJob(',
+           'bool __attribute__((noinline)) NativeGopDisplay::planDirectShadow(',
+           'bool __attribute__((noinline)) NativeGopDisplay::composeDirect(',
            'gopdirect::ShadowResult __attribute__((noinline)) NativeGopDisplay::redrawMovedCursor(',
            'int NativeGopDisplay::directStats(',
            'gopfence::WorkerAcquire __attribute__((noinline)) NativeGopDisplay::acquireWorkerFence(']
