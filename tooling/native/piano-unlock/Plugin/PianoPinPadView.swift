@@ -433,6 +433,7 @@ struct PianoUnlockRootView: View {
     @State private var hidePattern: Bool
 
     @State private var enteredPin: String = ""
+    @FocusState private var takesKeys: Bool
     @State private var nativePassword: String = ""
     @State private var isVerifying: Bool = false
     @State private var isUnlocked: Bool = false
@@ -540,6 +541,22 @@ struct PianoUnlockRootView: View {
         if enteredPin.count == status.pinLength {
             submitPin(enteredPin)
         }
+    }
+
+    // The digits of a keyboard: they type the PIN, also while the pattern is shown.
+    private func handleKey(_ press: KeyPress) -> KeyPress.Result {
+        if press.characters == "\u{7f}" {   // the delete key; SwiftUI's .delete is U+0008, which it does not send
+            if !enteredPin.isEmpty { enteredPin.removeLast() }
+            return .handled
+        }
+        guard status.pinEnabled, press.modifiers.isDisjoint(with: [.command, .control, .option]), press.characters.utf8.count == 1,
+              let key = press.characters.utf8.first, (0x30...0x39).contains(key) else { return .ignored }
+        if mode == .pattern {
+            enteredPin = ""
+            mode = .pin
+        }
+        handleDigit(Int(key) - 0x30)
+        return .handled
     }
 
     // One line is one whole try. Digits left from a line that missed one would make the next touch complete the PIN and send it.
@@ -849,10 +866,15 @@ struct PianoUnlockRootView: View {
                 .padding(.horizontal, 28)
                 .padding(.vertical, 24)
                 .glassEffect(.clear.tint(.black.opacity(0.18)), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            } else if mode == .pin {
-                pinPadContent(layout: .lockScreen(for: geo.size))
-            } else if mode == .pattern {
-                patternContent(geo: geo)
+            } else if mode != .nativePassword {
+                Group {
+                    if mode == .pin { pinPadContent(layout: .lockScreen(for: geo.size)) } else { patternContent(geo: geo) }
+                }
+                .focusable()
+                .focusEffectDisabled()
+                .focused($takesKeys)
+                .onKeyPress(phases: .down, action: handleKey)
+                .onAppear { takesKeys = true }
             } else {
                 nativePasswordContent(geo: geo)
             }
@@ -909,7 +931,7 @@ struct PianoUnlockRootView: View {
         }
         // Drawn below the pad without a place of its own in the layout, so that no key moves for it.
         .overlay(alignment: .bottom) {
-            Text("可以点按，也可以一笔划过数字")
+            Text(status.keyboardCoverAttached ? "点按、一笔划过数字，或用键盘输入" : "可以点按，也可以一笔划过数字")
                 .font(.system(size: 13, weight: .medium, design: .rounded))
                 .foregroundStyle(.white.opacity(0.72))
                 .shadow(color: .black.opacity(0.45), radius: 2, y: 1)

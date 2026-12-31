@@ -60,6 +60,14 @@ struct PianoPinPadViewTest {
                                                 windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
             pump()
         }
+        func type(_ characters: String, _ code: UInt16 = 0) {
+            for kind in [NSEvent.EventType.keyDown, .keyUp] {
+                window.sendEvent(NSEvent.keyEvent(with: kind, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                  windowNumber: window.windowNumber, context: nil, characters: characters,
+                                                  charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!)
+                pump()
+            }
+        }
         func tap(_ digit: Int) { send(.leftMouseDown, pad.center(of: digit)); send(.leftMouseUp, pad.center(of: digit)) }
         func slide(_ points: [CGPoint], lift: Bool = true) {
             send(.leftMouseDown, points[0])
@@ -132,7 +140,22 @@ struct PianoPinPadViewTest {
             deleting.slide([delete, delete])
             for digit in [2, 3, 4, 5] { deleting.tap(digit) }
             expect(["2345"], "the delete key itself")
+            let typed = Screen(size, "")
+            for key in ["1", "x", "0", "9"] { typed.type(key) }
+            typed.type("\u{7f}", 51)
+            for key in ["2", "5"] { typed.type(key) }
+            expect(["1025"], "a keyboard's digits and its delete key, no letter")
+            wrong()
+            typed.type("7"); typed.tap(8); typed.type("9"); typed.tap(0)
+            expect(["7890"], "keys and taps together, after a wrong PIN")
+            let pattern = Screen(size, ",\"patternEnabled\":true")
+            pattern.send(.leftMouseDown, pattern.pad.center(column: 0, row: 3)); pattern.send(.leftMouseUp, pattern.pad.center(column: 0, row: 3))
+            pump(0.2)
+            pattern.tap(5)
+            for key in ["4", "3", "2", "1"] { pattern.type(key) }
+            expect(["4321"], "a keyboard's digits while the pattern is shown")
             let refused = Screen(size, ",\"cooldownRemaining\":30")
+            for key in ["1", "2", "3", "4"] { refused.type(key) }
             refused.slide(1, 3, 9)
             expect([], "a cooldown")
         }
@@ -142,6 +165,6 @@ struct PianoPinPadViewTest {
             screen.slide([pad.center(of: 1), pad.center(of: 6), CGPoint(x: pad.center(of: 8).x + 34, y: pad.center(of: 8).y - 52)], lift: false)
             screen.picture(CommandLine.arguments[1])
         }
-        print("PASS: piano-unlock pin_pad_view_test (taps, lines, an unfinished line, wrong PIN, delete key, cooldown; 1600x1068 and 1068x1600)")
+        print("PASS: piano-unlock pin_pad_view_test (taps, lines, a keyboard, an unfinished line, wrong PIN, delete key, cooldown; 1600x1068 and 1068x1600)")
     }
 }

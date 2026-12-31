@@ -261,7 +261,7 @@ struct PianoTouchLockView: View {
     .focusable()
     .focusEffectDisabled()
     .onKeyPress(phases: .down) { press in   // the keyboard cover's digits
-      if press.key == .delete { model.deleteDigit(); return .handled }
+      if press.characters == "\u{7f}" { model.deleteDigit(); return .handled }   // not .delete, which is U+0008
       guard let digit = press.characters.utf8.first, press.characters.utf8.count == 1, digit >= 0x30, digit <= 0x39 else { return .ignored }
       model.type(digit)
       return .handled
