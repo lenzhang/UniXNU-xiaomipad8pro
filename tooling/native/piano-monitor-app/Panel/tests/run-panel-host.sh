@@ -1,6 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# From the composed desktop tree. No signing, NSApplication, live probe, daemon or GUI.
+# From the composed desktop tree. No signing, live probe or daemon; the views are pressed in windows that are never on a screen.
+# run-panel-host.sh [DIR [WALLPAPER]]   DIR: also write pictures of every page and state there
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 panel=$(dirname "$here")
@@ -11,7 +12,7 @@ work=$(mktemp -d "$root/.monitor-panel.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 export TMPDIR="$work" CLANG_MODULE_CACHE_PATH="$work/clang" SWIFT_MODULECACHE_PATH="$work/swift"
 cd "$panel"
-for t in format_test version_test geometry; do
+for t in format_test version_test; do
   nice -n 19 xcrun clang -std=c11 -I. "tests/$t.c" -o "$work/$t"
   nice -n 19 "$work/$t"
 done
@@ -20,24 +21,36 @@ nice -n 19 python3 -B tests/restart_route.py "$work"
 for locale in en zh-Hans; do nice -n 19 plutil -lint "$locale.lproj/Localizable.strings"; done
 app="$work/PianoMonitor.app"
 nice -n 19 bash compile-panel.sh "$app"
-cp "$app/Contents/Resources/"{VERSION,status-profile.json5} "$work/"
+cp "$app/Contents/Resources/"{VERSION,status-profile.json5,xiaohongshu-avatar.png,follow-xiaohongshu.png} "$work/"
 objects=("$app.objects/"*.o)
 frameworks=(-lc++ -framework AppKit -framework CoreServices -framework QuartzCore -framework ApplicationServices -framework IOKit
             -framework ServiceManagement -framework SystemConfiguration)
 nice -n 19 xcrun clang -target arm64e-apple-macos26.0 -fmodules -fobjc-arc -fblocks -I. tests/panel_events.m "${objects[@]}" \
   "${frameworks[@]}" -o "$work/events"
 nice -n 19 "$work/events"
-# The upstream AppKit window test is compile-only in headless runs.
-nice -n 19 xcrun clang -target arm64e-apple-macos26.0 -fmodules -fobjc-arc -fblocks -I. -fsyntax-only tests/popover_test.m
-nice -n 19 xcrun swiftc -j 2 -target arm64e-apple-macos26.0 -enable-bare-slash-regex -import-objc-header PianoPanel.h \
-  "$monitor/"{MonitorCore,LoginItems}.swift \
-  PanelBoot.swift PianoServices.swift PianoActions.swift PianoControlCenterCore.swift PianoLiquidGlassControlCenter.swift \
-  "$monitor/Onboarding/"{PianoOnboardingCore,PianoOnboardingAnimations,PianoOnboardingViews}.swift "$monitor/FaceUnlock/"{PianoFaceClient,PianoFaceView}.swift \
-  "$monitor/Feedback/"{PianoLogSanitizer,PianoDiagCore,PianoLogRecorder,PianoFeedbackClient,PianoFeedbackView}.swift "$app.objects/PianoFeedbackEndpoint.swift" \
-  "$monitor/TouchLock/"{PianoTouchLockModel,PianoTouchLockView}.swift "$monitor/../piano-unlock/Plugin/"{PianoLockScreenPolicyCore,PianoPatternGridView,PianoPinPadView}.swift \
-  "$monitor/../piano-torch/"{TorchCommands,TorchPanel}.swift tests/actions.swift \
-  "$startup/"{BootFlagBridge,BootTargetProbe}.swift "${objects[@]}" "${frameworks[@]}" -o "$work/actions"
+# The app without its main file, once for each of the two tests, side by side. A picture made without the window server loses what is below
+# glass: the keys of the lock screen are flat in the test of the views.
+for f in PianoPatternGridView PianoPinPadView; do sed 's/\.glassEffect(/.flatGlass(/' "$monitor/../piano-unlock/Plugin/$f.swift" > "$work/$f.swift"; done
+compile() {   # OUT TEST DIRECTORY-OF-THE-KEYS [OPTION]
+  nice -n 19 xcrun swiftc -j 2 -target arm64e-apple-macos26.0 -enable-bare-slash-regex -import-objc-header PianoPanel.h ${4:-} \
+    "$monitor/"{MonitorCore,LoginItems}.swift \
+    {PanelBoot,PianoServices,TabletUpdate,PianoReading,PianoControlCenterCore,PianoControlCenterStore,PianoPanelView,PianoSettingsParts,PianoSettingsPages,PianoSettingsWindow}.swift \
+    "$monitor/Onboarding/"{PianoOnboardingCore,PianoOnboardingAnimations,PianoOnboardingViews}.swift "$monitor/FaceUnlock/"{PianoFaceClient,PianoFaceView}.swift \
+    "$monitor/Feedback/"{PianoLogSanitizer,PianoDiagCore,PianoLogRecorder,PianoFeedbackClient,PianoFeedbackView}.swift "$app.objects/PianoFeedbackEndpoint.swift" \
+    "$monitor/TouchLock/"{PianoTouchLockModel,PianoTouchLockView}.swift "$monitor/../piano-unlock/Plugin/PianoLockScreenPolicyCore.swift" "$3/"{PianoPatternGridView,PianoPinPadView}.swift \
+    "$monitor/../piano-torch/TorchCommands.swift" "tests/$2" "$startup/"{BootFlagBridge,BootTargetProbe}.swift "${objects[@]}" "${frameworks[@]}" -o "$1"
+}
+compile "$work/panel_ui" panel_ui_tests.swift "$work" -parse-as-library & ui=$!
+compile "$work/actions" actions.swift "$monitor/../piano-unlock/Plugin"
+wait "$ui"
 nice -n 19 "$work/actions"
+nice -n 19 "$work/panel_ui"
+if [ $# -gt 0 ]; then
+  mkdir -p "$1"
+  "$work/panel_ui" zh "$@" & zh=$!
+  "$work/panel_ui" en "$@"
+  wait "$zh"
+fi
 nice -n 19 xcrun swiftc -j 2 -target arm64e-apple-macos26.0 -enable-bare-slash-regex \
   PianoControlCenterCore.swift "$monitor/Onboarding/PianoOnboardingCore.swift" tests/onboarding_cc_tests.swift \
   -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework IOKit \

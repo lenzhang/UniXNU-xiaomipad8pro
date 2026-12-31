@@ -148,7 +148,7 @@ struct TouchLockTests {
     await model.refresh()
     await model.submit(password: service.password.utf8)?.value
     guard case .done(let second) = model.step else { fatalError() }
-    precondition(service.pattern == "0-1-2-5" && !second.contains("自动登录") && second.contains("自带锁屏"))
+    precondition(service.pattern == "0-1-2-5" && !second.contains("自动登录") && second.contains("macOS 锁屏"))
     await model.setDefault(.pattern)
     precondition(model.status?.defaultMode == "pattern")
     model.setPrefersNative(false)
@@ -225,38 +225,5 @@ struct TouchLockTests {
     print("PASS buffer wiped, nothing stored, every refusal has a sentence")
     service.stop()
     unlink(path)
-    if CommandLine.arguments.count > 2 { await pictures(CommandLine.arguments[2]) }
-  }
-
-  /// Pages of the window as pictures, to look at (run-touchlock-host.sh DIR).
-  @MainActor static func pictures(_ folder: String) async {
-    _ = NSApplication.shared
-    let model = PianoTouchLockModel(send: { _ in .status(PianoTouchLockStatus(["authdbEnabled": true, "pinEnabled": true, "patternEnabled": true])!) },
-                                   native: ({ false }, { _ in true }), defaults: UserDefaults(suiteName: "w440-pictures")!)
-    for language in ["zh", "en"] {
-      PianoL10n.overrideIsChinese = language == "zh"
-      func shot(_ name: String) async {
-        let view = PianoTouchLockView(model: model) {}.background(Color(nsColor: .windowBackgroundColor))
-        let host = NSHostingView(rootView: view)
-        host.frame.size = host.fittingSize
-        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-        window.contentView = host
-        window.isReleasedWhenClosed = false
-        try? await Task.sleep(for: .milliseconds(150))
-        host.frame.size = host.fittingSize
-        host.layoutSubtreeIfNeeded()
-        let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
-        host.cacheDisplay(in: host.bounds, to: rep)
-        try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "\(folder)/\(name)-\(language).png"))
-      }
-      await model.open()
-      await shot("home")
-      model.start(.pin); "123".utf8.forEach(model.type)
-      await shot("pin")
-      model.start(.pattern)
-      await shot("pattern")
-      model.draw([0, 1, 2, 5]); model.draw([0, 1, 2, 5])
-      await shot("password")
-    }
   }
 }

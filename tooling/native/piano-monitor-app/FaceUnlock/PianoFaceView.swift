@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// 面容解锁, one section of the touch lock window: insert PianoFaceUnlockView() there. It brings its own model.
+// 面容解锁: a row of the touch lock's page, and the page that takes its place for the password and the camera.
 import AppKit
 import SwiftUI
 
@@ -28,8 +28,8 @@ private struct PianoFacePasswordField: NSViewRepresentable {
   func makeNSView(context: Context) -> NSSecureTextField {
     box.field.delegate = box
     box.field.stringValue = ""
-    box.field.font = .systemFont(ofSize: 16)
-    box.field.controlSize = .large
+    box.field.font = .systemFont(ofSize: 18)
+    box.field.controlSize = .extraLarge
     box.field.bezelStyle = .roundedBezel
     box.field.placeholderString = PianoL10n.s(en: "Mac login password", zh: "Mac 登录密码")
     box.field.setAccessibilityIdentifier("face.password")
@@ -39,46 +39,28 @@ private struct PianoFacePasswordField: NSViewRepresentable {
   func updateNSView(_ view: NSSecureTextField, context: Context) {}
 }
 
-/// The window this is in keeps its views when it is closed, so closing it does not make them disappear.
-private struct PianoFaceWindowWatch: NSViewRepresentable {
-  let closed: @MainActor () -> Void
-
-  final class Watch: NSView {
-    var closed: @MainActor () -> Void = {}
-    override func viewWillMove(toWindow next: NSWindow?) {
-      NotificationCenter.default.removeObserver(self)
-      if let next { NotificationCenter.default.addObserver(self, selector: #selector(windowCloses), name: NSWindow.willCloseNotification, object: next) }
-    }
-    @objc private func windowCloses() { closed() }
-  }
-  func makeNSView(context: Context) -> Watch { Watch() }
-  func updateNSView(_ view: Watch, context: Context) { view.closed = closed }
-}
-
 struct PianoFaceUnlockView: View {
-  @State private var model: PianoFaceModel
+  let model: PianoFaceModel
   @State private var box = PianoFacePasswordField.Box()
   @State private var asksToDelete = false
 
-  @MainActor init(model: PianoFaceModel? = nil) { _model = State(initialValue: model ?? PianoFaceModel()) }
-
   var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      switch model.step {
-      case .home: home
-      case .password: password
-      case .recording: recording
+    switch model.step {
+    case .home: home
+    case .password, .recording:
+      VStack(alignment: .leading, spacing: 16) {
+        if model.step == .password { password } else { recording }
+        problem
       }
-      if let problem = model.problem {
-        Label(problem, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(.red)
-          .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("face.problem")
-      }
+      .frame(maxWidth: .infinity, alignment: .leading)
     }
-    .controlSize(.large)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .task { await model.refresh() }
-    .onDisappear { model.cancel() }
-    .background(PianoFaceWindowWatch { model.cancel() })
+  }
+
+  @ViewBuilder private var problem: some View {
+    if let text = model.problem {
+      Label(text, systemImage: "exclamationmark.triangle.fill").font(.system(size: 14)).foregroundStyle(.red)
+        .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("face.problem")
+    }
   }
 
   // MARK: The state
@@ -93,33 +75,28 @@ struct PianoFaceUnlockView: View {
   }
 
   @ViewBuilder private var home: some View {
-    HStack(spacing: 14) {
-      Image(systemName: model.status?.enrolled == true ? "face.smiling" : "face.dashed").font(.system(size: 28))
-        .foregroundStyle(model.status?.ready == true ? .green : .secondary).frame(width: 46)
-      VStack(alignment: .leading, spacing: 3) {
-        Text(PianoL10n.s(en: "Face Unlock", zh: "面容解锁")).font(.title3.weight(.semibold))
-        Text(state).font(.callout).foregroundStyle(.secondary)
+    let status = model.status
+    PianoRowLabel(title: PianoL10n.s(en: "Face", zh: "面容"), note: state, minHeight: 72) {
+      if status?.enrolled == true {
+        PianoPill(id: "face.delete", title: PianoL10n.s(en: "Delete…", zh: "删除…"), destructive: true) { asksToDelete = true }
+          .confirmationDialog(PianoL10n.s(en: "Delete your face from this tablet?", zh: "从这台平板删除你的面容数据？"), isPresented: $asksToDelete) {
+            Button(PianoL10n.s(en: "Delete", zh: "删除"), role: .destructive) { Task { await model.delete() } }.accessibilityIdentifier("face.deleteConfirm")
+          }
       }
-      .fixedSize(horizontal: false, vertical: true)
+      PianoPill(id: "face.record", title: status?.enrolled == true ? PianoL10n.s(en: "Again…", zh: "重新录入…") : PianoL10n.s(en: "Record…", zh: "录入…"),
+                enabled: status?.secretSet == true) { model.start() }
     }
-    .accessibilityElement(children: .combine)
+    .accessibilityElement(children: .contain)
     .accessibilityIdentifier("face.state")
     if model.recorded {
       Label(PianoL10n.s(en: "Your face is recorded. Only numbers were stored, no picture.", zh: "面容已录入。只保存了一组数字，没有保存照片。"), systemImage: "checkmark.circle.fill")
-        .font(.callout).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("face.recorded")
+        .font(.system(size: 13)).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 16).padding(.bottom, 12)
+        .frame(maxWidth: .infinity, alignment: .leading).accessibilityIdentifier("face.recorded")
     }
-    if let status = model.status, status.secretSet || status.enrolled {
-      Text(Self.caution).font(.callout).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("face.caution")
-      HStack(spacing: 10) {
-        Button(status.enrolled ? PianoL10n.s(en: "Record Again…", zh: "重新录入…") : PianoL10n.s(en: "Record My Face…", zh: "录入面容…")) { model.start() }
-          .disabled(!status.secretSet).accessibilityIdentifier("face.record")
-        if status.enrolled {
-          Button(PianoL10n.s(en: "Delete My Face", zh: "删除我的面容"), role: .destructive) { asksToDelete = true }.accessibilityIdentifier("face.delete")
-            .confirmationDialog(PianoL10n.s(en: "Delete your face from this tablet?", zh: "从这台平板删除你的面容数据？"), isPresented: $asksToDelete) {
-              Button(PianoL10n.s(en: "Delete", zh: "删除"), role: .destructive) { Task { await model.delete() } }.accessibilityIdentifier("face.deleteConfirm")
-            }
-        }
-      }
+    if model.problem != nil { problem.padding(.horizontal, 16).padding(.bottom, 12).frame(maxWidth: .infinity, alignment: .leading) }
+    if status?.secretSet == true || status?.enrolled == true {
+      Text(Self.caution).font(.system(size: 13)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 16).padding(.bottom, 12).frame(maxWidth: .infinity, alignment: .leading).accessibilityIdentifier("face.caution")
     }
   }
 
@@ -131,14 +108,13 @@ struct PianoFaceUnlockView: View {
   // MARK: The password, once
 
   @ViewBuilder private var password: some View {
-    Text(PianoL10n.s(en: "Confirm with the Mac Password", zh: "用 Mac 登录密码确认")).font(.title3.weight(.semibold))
-    Text(Self.caution).font(.callout).fixedSize(horizontal: false, vertical: true)
-    PianoFacePasswordField(box: box)
+    Text(PianoL10n.s(en: "Confirm with the Mac Password", zh: "用 Mac 登录密码确认")).font(.system(size: 20, weight: .semibold))
+    Text(Self.caution).font(.system(size: 14)).fixedSize(horizontal: false, vertical: true)
+    PianoFacePasswordField(box: box).frame(maxWidth: 420).frame(height: 44)
       .onAppear { box.submit = { model.record(password: $0) } }
-    HStack {
-      Button(PianoL10n.s(en: "Cancel", zh: "取消")) { model.cancel() }.accessibilityIdentifier("face.cancel")
-      Spacer()
-      Button(PianoL10n.s(en: "Start the Camera", zh: "打开摄像头")) { box.send() }.buttonStyle(.borderedProminent).accessibilityIdentifier("face.start")
+    HStack(spacing: 12) {
+      PianoPill(id: "face.cancel", title: PianoL10n.s(en: "Cancel", zh: "取消")) { model.cancel() }
+      PianoPill(id: "face.start", title: PianoL10n.s(en: "Start the Camera", zh: "打开摄像头"), primary: true) { box.send() }
     }
   }
 
@@ -177,7 +153,7 @@ struct PianoFaceUnlockView: View {
       }
       .accessibilityElement(children: .ignore)
       .accessibilityLabel(PianoL10n.s(en: "\(model.kept) of \(PianoFaceModel.pictures)", zh: "已完成 \(model.kept)/\(PianoFaceModel.pictures)"))
-      Button(PianoL10n.s(en: "Cancel", zh: "取消")) { model.cancel() }.accessibilityIdentifier("face.cancel")
+      PianoPill(id: "face.stop", title: PianoL10n.s(en: "Cancel", zh: "取消")) { model.cancel() }
     }
     .frame(maxWidth: .infinity)
   }

@@ -15,7 +15,7 @@ files=()
 endpoint=$(tr -d '[:space:]' < "$root/tooling/feedback/endpoint")
 [[ -z "$endpoint" || "$endpoint" =~ ^https://[A-Za-z0-9.-]+$ ]] || { echo "tooling/feedback/endpoint: not an https address" >&2; exit 1; }
 printf 'let kPianoFeedbackEndpoint = "%s"\n' "$endpoint" > "$objects/PianoFeedbackEndpoint.swift"
-for name in Registry Prefs Profile SystemMetrics Controls BootSwitch UpdateChecker MenuBarRenderer StatusPopoverView main; do
+for name in Registry Prefs Profile SystemMetrics Controls BootSwitch UpdateChecker MenuBarRenderer main; do
   files+=("$objects/$name.o")
   xcrun clang -target arm64e-apple-macos26.0 -O2 -fobjc-arc -fblocks -fmodules -Wall -Wextra \
     -c "$panel/$name.m" -o "$objects/$name.o"
@@ -25,11 +25,11 @@ xcrun clang++ -target arm64e-apple-macos26.0 -O2 -std=c++17 -fobjc-arc -Wall -We
   -c "$monitor/TouchLock/PianoTouchLockClient.mm" -o "$objects/PianoTouchLockClient.o"
 xcrun swiftc -j 2 -O -target arm64e-apple-macos26.0 -enable-bare-slash-regex \
   -import-objc-header "$panel/PianoPanel.h" "$monitor/"{PianoMonitorApp,MonitorCore,LoginItems}.swift \
-  "$panel/"{PanelBoot,PianoServices,PianoActions,PianoControlCenterCore,PianoLiquidGlassControlCenter}.swift \
+  "$panel/"{PanelBoot,PianoServices,TabletUpdate,PianoReading,PianoControlCenterCore,PianoControlCenterStore,PianoPanelView,PianoSettingsParts,PianoSettingsPages,PianoSettingsWindow}.swift \
   "$monitor/Onboarding/"{PianoOnboardingCore,PianoOnboardingAnimations,PianoOnboardingViews}.swift "$monitor/FaceUnlock/"{PianoFaceClient,PianoFaceView}.swift \
   "$monitor/Feedback/"{PianoLogSanitizer,PianoDiagCore,PianoLogRecorder,PianoFeedbackClient,PianoFeedbackView}.swift "$objects/PianoFeedbackEndpoint.swift" \
   "$monitor/TouchLock/"{PianoTouchLockModel,PianoTouchLockView}.swift "$monitor/../piano-unlock/Plugin/"{PianoLockScreenPolicyCore,PianoPatternGridView,PianoPinPadView}.swift \
-  "$monitor/../piano-torch/"{TorchCommands,TorchPanel}.swift "$startup/"{BootFlagBridge,BootTargetProbe}.swift "${files[@]}" \
+  "$monitor/../piano-torch/"TorchCommands.swift "$startup/"{BootFlagBridge,BootTargetProbe}.swift "${files[@]}" \
   -lc++ -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework CoreServices -framework QuartzCore \
   -framework ApplicationServices -framework IOKit -framework ServiceManagement -framework SystemConfiguration \
   -o "$app/Contents/MacOS/PianoMonitor"

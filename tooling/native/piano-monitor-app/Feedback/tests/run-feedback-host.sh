@@ -23,7 +23,7 @@ done < "$work/names"
 echo "sysctl names: $(wc -l < "$work/names" | tr -d ' ') found in the sources"
 echo 'let kPianoFeedbackEndpoint = ""' > "$work/PianoFeedbackEndpoint.swift"
 nice -n 19 xcrun swiftc -j 2 -target arm64e-apple-macos26.0 -enable-bare-slash-regex -parse-as-library \
-  "$monitor/MonitorCore.swift" "$monitor/Panel/PianoControlCenterCore.swift" "$monitor/Feedback/"*.swift "$work/PianoFeedbackEndpoint.swift" "$here/feedback_tests.swift" \
+  "$monitor/MonitorCore.swift" "$monitor/Panel/"{PianoControlCenterCore,PianoSettingsParts}.swift "$monitor/Feedback/"*.swift "$work/PianoFeedbackEndpoint.swift" "$here/feedback_tests.swift" \
   -framework AppKit -framework IOKit -framework SystemConfiguration -o "$work/feedback_tests"
 python3 -B "$here/inbox.py" "$work/inbox" & server=$!
 # Until it has written its address, or is gone: on a busy host its imports alone took more than 5 s.

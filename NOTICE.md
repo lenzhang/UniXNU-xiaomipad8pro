@@ -811,8 +811,8 @@ Piano modifications and existing code retain their file licences.
   The CLI and Swift panel share the Piano registry request and read back the effective current.
 - The flashlight control from `boards/erhai/status-profile.json5` at
   `0d45a3ca0b1c706ce2630391a283fd5cd7fdd72e` and `9d43b5998d5703e84f4711585e1496449c71a7a7`
-  maps to `tooling/native/piano-torch/{TorchCommands.swift,TorchPanel.swift}` and the
-  `tooling/native/piano-monitor-app/Panel/PianoActions.swift` card using Piano's four levels.
+  maps to `tooling/native/piano-torch/{TorchCommands.swift,TorchPanel.swift}` and the flashlight
+  tile and rows of `tooling/native/piano-monitor-app/Panel/` using Piano's four levels.
   The SwiftUI implementation uses the profile contract. No external application binary or source is included.
 
 ## N63 · Native driver identifiers and console records
@@ -1036,17 +1036,16 @@ From `yzddmr6/onepluspad-2pro-macos`, `userland/menubar/` at
 `c5bee20a9044574b9d70caa91ff9fdf89406c2a0` into
 `tooling/native/piano-monitor-app/Panel/` with the same names.
 This covers BootSwitch, Controls, MenuBarRenderer, Prefs, Profile, Registry,
-StatusPopoverView, SystemMetrics and UpdateChecker (.h and .m), main.m,
+SystemMetrics and UpdateChecker (.h and .m), main.m,
 ErhaiVersion.h, StatusFormat.h, {en,zh-Hans}.lproj/Localizable.strings,
 AppIcon.icns and its .license, make-icon.py and tests/{format_test.c,
-localization_test.py,popover_test.m,version_test.c}. The source and framework
+localization_test.py,version_test.c}. The source and framework
 list from `userland/menubar/build.py` is adapted in `compile-panel.sh` for
-Piano Monitor's Swift entry and build. The headless runner compiles the
-AppKit test against the macOS SDK as in the test change
-`8c51dfaa14715e62648e66b9cab309f8bedb0fb6`. Geometry from StatusPopoverView.m
-is also shared with the tests through PanelLayout.h.
-The status item uses Piano's samples, login choices, installed ESP targets
-and power service. The header and scrolling viewport use AppKit points.
+Piano Monitor's Swift entry and build.
+StatusPopoverView (.h and .m) and tests/popover_test.m were part of it until
+W-445 replaced the panel with Piano's own PianoPanelView, PianoSettingsWindow
+and PianoSettingsPages (.swift). The status item uses Piano's samples, login
+choices, installed ESP targets and power service.
 
 The source history, including intermediate names, is pinned below.
 
@@ -1134,7 +1133,7 @@ These changes adapt `onepluspad-2pro-macos`. Each directory's UPSTREAM record id
 | `tooling/userland/state-reporter/{piano-state.pl,test_state_reporter.py}` | BSD-2-Clause-Patent, `tooling/userland/state-reporter/{NOTICE-full-reporter-1227.md,LICENSE}` | `469beef79fdf819c4d27d479ba54c1f25a0948cd` |
 | `tooling/installer/{build-environment,init}` (`xiaomi_mca` + charging policy sysfs parameters + `pan_ack`) | MIT (policy values), GPL-2.0-only (`init`) / BSD-2-Clause-Patent (`build-environment`) | `xiaomipad-8pro-mainline`, `packaging/piano-device-support/usr/lib/systemd/system/piano-charging.service` |
 | `tooling/installer/{slots.py,device,init,tablet.py,setup_server.py,assembly.py,ui/ui.c,ui/samples.jsonl,ui/test-protocol}` and `tooling/installer/tests/{test_slots.py,tablet_files.py,test_tablet.py,test_setup_server.py}` | BSD-2-Clause-Patent (GPL-2.0-only in `init` and `tablet.py` portions), `tooling/installer/NOTICE.v110-1229.md` | `yzddmr6/onepluspad-2pro-macos` `33dc48b079b14cae0fbaed21758069d8c376000a`, `883164175b92cae38b45f6962a2d31e7678ce837`, `0f8744683ff6abf8ad5e0dd0bcca82a70bd9d769`, `b3096760479fd9305dc744a40495b645475274ef`, `c895f5c457fc502561156e0d6fe14ea903c39bc9`, `d4a523b67c2371f464c3cb678e4c4930c904ecc2`: Android slot / Virtual A/B detection, Slot-B dual-boot protection and restore, tmpfs work cleanup, same-macOS update download reuse, saved reinstall menu and release-check network switch, adapted to Piano |
-| `tooling/native/piano-sleepd/` and `tooling/native/piano-monitor-app/{Panel/PianoControlCenterCore.swift,Panel/PianoLiquidGlassControlCenter.swift,Onboarding/*,Panel/tests/onboarding_cc_tests.swift}` | BSD-2-Clause-Patent, Copyright (c) 2026 OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved. See `tooling/native/piano-sleepd/{LICENSE,NOTICE}`, `tooling/native/piano-monitor-app/Panel/NOTICE.full-panelui-1227.md`, and `LICENSES/BSD-2-Clause-Patent.txt`. | `GuangYiDing/OPPO-Pad-Mini-macOS-Release` `c35cf89582a94cb484649b448839ea98672d941d` (`tools/tablet/opd-sleepd/opd-sleepd.c`, `tools/tablet/OPDTouchControl/{OPDLiquidGlassUI.swift,OPDPopoverView.swift}`, `tools/tablet/OPDTouchControl/Onboarding/*`), adapted to Piano's IOKit `NativeGopDisplay`/`PianoDpu` display-power events, `piano-power-settings` XPC plist toggle, ProMotion 60/120/144Hz panel presets, Touch/OSK/Unlock bridges, and 6-screen `hello / 你好` first-login onboarding. |
+| `tooling/native/piano-sleepd/` and `tooling/native/piano-monitor-app/{Panel/PianoControlCenterCore.swift,Panel/PianoControlCenterStore.swift,Onboarding/*,Panel/tests/onboarding_cc_tests.swift}` | BSD-2-Clause-Patent, Copyright (c) 2026 OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved. See `tooling/native/piano-sleepd/{LICENSE,NOTICE}`, `tooling/native/piano-monitor-app/Panel/NOTICE.full-panelui-1227.md`, and `LICENSES/BSD-2-Clause-Patent.txt`. | `GuangYiDing/OPPO-Pad-Mini-macOS-Release` `c35cf89582a94cb484649b448839ea98672d941d` (`tools/tablet/opd-sleepd/opd-sleepd.c`, `tools/tablet/OPDTouchControl/{OPDLiquidGlassUI.swift,OPDPopoverView.swift}`, `tools/tablet/OPDTouchControl/Onboarding/*`), adapted to Piano's IOKit `NativeGopDisplay`/`PianoDpu` display-power events, `piano-power-settings` XPC plist toggle, ProMotion 60/120/144Hz panel presets, Touch/OSK/Unlock bridges, and 6-screen `hello / 你好` first-login onboarding. |
 | `tooling/native/piano-monitor-app/Feedback/{PianoLogRecorder,PianoDiagCore,PianoLogSanitizer}.swift`, `tooling/native/piano-monitor-app/Feedback/tests/feedback_tests.swift` (its crash fixtures) and the redaction rules in `tooling/installer/feedback.py` | BSD-2-Clause-Patent, Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved. See `tooling/native/piano-monitor-app/Panel/NOTICE.full-panelui-1227.md` and `LICENSES/BSD-2-Clause-Patent.txt`. | `GuangYiDing/OPPO-Pad-Mini-macOS-Release` `c35cf89582a94cb484649b448839ea98672d941d` (`tools/tablet/OPDTouchControl/{OPDLogRecorder,OPDDiagCore,OPDLogSanitizer}.swift`, `tests/diag_core_swift_test.swift`): the local flight recorder, crash grouping and redaction of a problem report, adapted to Piano's sysctls, previous-boot console, names and feedback inbox |
 
 ## Face unlock

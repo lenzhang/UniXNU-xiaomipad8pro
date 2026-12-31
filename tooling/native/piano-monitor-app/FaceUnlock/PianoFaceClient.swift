@@ -193,11 +193,16 @@ final class PianoFaceModel {
   @ObservationIgnored private var connection: PianoFaceConnection?
   @ObservationIgnored private let path: String
 
-  init(path: String = PianoFaceConnection.path) { self.path = path }
+  @ObservationIgnored private let read: @Sendable () -> PianoFaceStatus?
+
+  init(path: String = PianoFaceConnection.path, read: (@Sendable () -> PianoFaceStatus?)? = nil) {
+    self.path = path
+    self.read = read ?? { PianoFaceStatus(PianoFaceConnection.ask("status", path: path)) }
+  }
 
   func refresh() async {
-    let path = path
-    status = await Task.detached { PianoFaceStatus(PianoFaceConnection.ask("status", path: path)) }.value
+    let read = read
+    status = await Task.detached { read() }.value
   }
 
   func start() { (step, problem, recorded) = (.password, nil, false) }

@@ -16,17 +16,11 @@ static const struct {
     [ErhaiFlagBarPower] = { @"showPower", YES },
     [ErhaiFlagBarPowerOnBattery] = { @"ShowPowerOnBattery", NO },
     [ErhaiFlagBarNetDualStacked] = { @"BarNetDualStacked", NO },
-    [ErhaiFlagPanelCompute] = { @"ShowPanelCompute", YES },
-    [ErhaiFlagPanelNetwork] = { @"ShowPanelNetwork", YES },
-    [ErhaiFlagPanelPower] = { @"ShowPanelPower", YES },
-    [ErhaiFlagPanelBootSwitch] = { @"ShowPanelBootSwitch", YES },
-    [ErhaiFlagExpandByDefault] = { @"ExpandAllDetails", NO },
     [ErhaiFlagReverseMouse] = { @"ReverseMouseScroll", NO },
     [ErhaiFlagReverseTrackpad] = { @"ReverseTrackpadScroll", NO },
 };
 static NSString *const kRefreshKey = @"closedPollIntervalSeconds";
 static const double kRefreshDefault = 2.0;
-static NSString *const kInPanelPrefix = @"ShowControl.";
 static NSString *const kInBarPrefix = @"BarControl.";
 
 @implementation ErhaiPrefStore {
@@ -71,21 +65,19 @@ static NSString *const kInBarPrefix = @"BarControl.";
     [self load];
 }
 
-- (BOOL)control:(NSString *)identifier inBar:(BOOL)bar {
-    id value = [_defaults objectForKey:[(bar ? kInBarPrefix : kInPanelPrefix) stringByAppendingString:identifier]];
-    return value ? [value boolValue] : !bar;
+- (BOOL)controlInBar:(NSString *)identifier {
+    return [_defaults boolForKey:[kInBarPrefix stringByAppendingString:identifier]];
 }
 
-- (void)setControl:(NSString *)identifier inBar:(BOOL)bar shown:(BOOL)shown {
-    [self write:@(shown) forKey:[(bar ? kInBarPrefix : kInPanelPrefix) stringByAppendingString:identifier]
-       fallback:@(!bar)];
+- (void)setControl:(NSString *)identifier inBar:(BOOL)shown {
+    [self write:@(shown) forKey:[kInBarPrefix stringByAppendingString:identifier] fallback:@NO];
 }
 
 - (void)reset {
     for (NSString *key in _defaults.dictionaryRepresentation) {
-        if ([key hasPrefix:kInPanelPrefix] || [key hasPrefix:kInBarPrefix]) [_defaults removeObjectForKey:key];
+        if ([key hasPrefix:kInBarPrefix]) [_defaults removeObjectForKey:key];
     }
-    for (NSUInteger i = 0; i < ErhaiFlagCount; ++i) [_defaults removeObjectForKey:kFlags[i].key];
+    for (NSUInteger i = 0; i < ErhaiFlagReverseMouse; ++i) [_defaults removeObjectForKey:kFlags[i].key];
     [_defaults removeObjectForKey:kRefreshKey];
     [self load];
 }

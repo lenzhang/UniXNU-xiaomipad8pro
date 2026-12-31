@@ -1,26 +1,20 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // System metrics collector for ErhaiStatus.
-// The menu bar reads Mach host counters, 64-bit NET_RT_IFLIST2 byte counters and AppleSmartBattery; the panel's
-// details are read only while it shows them.
+// Mach host counters, 64-bit NET_RT_IFLIST2 byte counters and AppleSmartBattery.
 #import "SystemMetrics.h"
 #import "StatusFormat.h"
-#include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <SystemConfiguration/SystemConfiguration.h>
-#include <arpa/inet.h>
 #include <errno.h>
-#include <ifaddrs.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <net/route.h>
-#include <netinet/in.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -46,30 +40,11 @@ static BOOL readSysctlU64(const char *name, uint64_t *out) {
     return sysctlbyname(name, out, &sz, NULL, 0) == 0 && sz == sizeof(*out);
 }
 
-static BOOL readSysctlInt(const char *name, int *out) {
-    size_t sz = sizeof(*out);
-    return sysctlbyname(name, out, &sz, NULL, 0) == 0 && sz == sizeof(*out);
-}
-
 static NSString *readSysctlString(const char *name) {
     char buf[64] = "";
     size_t sz = sizeof(buf) - 1;
     if (sysctlbyname(name, buf, &sz, NULL, 0) != 0 || buf[0] == '\0') return nil;
     return [NSString stringWithUTF8String:buf];
-}
-
-static NSString *readMachineName(void) {
-    io_registry_entry_t product = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product");
-    NSString *name = ErhaiRegString(ErhaiRegProperty(product, @"product-name"));
-    if (product) IOObjectRelease(product);
-    return name ?: readSysctlString("hw.model") ?: @"Mac";
-}
-
-static NSString *readAcceleratorModel(void) {
-    io_service_t accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
-    NSString *model = ErhaiRegString(ErhaiRegProperty(accel, @"model"));
-    if (accel) IOObjectRelease(accel);
-    return model;
 }
 
 static BOOL regInt(io_service_t svc, NSString *key, int64_t *out) {
@@ -81,11 +56,6 @@ static BOOL regBool(io_service_t svc, NSString *key, BOOL *out) {
     if (!regInt(svc, key, &v)) return NO;
     *out = v != 0;
     return YES;
-}
-
-// A maximum or limit of 0 or less means none is set.
-static BOOL readLimit(ErhaiSource *source, double *value, NSUInteger index) {
-    return [source read:value at:index] && *value > 0.0;
 }
 
 @implementation ErhaiMetricsCollector {
@@ -113,28 +83,7 @@ static BOOL readLimit(ErhaiSource *source, double *value, NSUInteger index) {
     unsigned _ifKindCount;
     ErhaiIfKind _ifKinds[kErhaiMaxTrackedIfs];
 
-    unsigned _perfLevelCount;
-    unsigned _perfLevelCores[kErhaiMaxClusters];
-    time_t _bootTime;
-    BOOL _displayRead;
-    BOOL _displayValid;
-    uint32_t _displayWidthPx;
-    uint32_t _displayHeightPx;
-    double _displayRefreshHz;
     int64_t _designCapacity;
-
-    ErhaiSource *_clusterFreq;
-    ErhaiSource *_clusterMaxFreq;
-    ErhaiSource *_clusterLimitFreq;
-    ErhaiSource *_cpuTemp;
-    ErhaiSource *_speedLimit;
-    ErhaiSource *_gpuMaxFreq;
-    ErhaiSource *_gpuLimitFreq;
-    ErhaiSource *_gpuIrq;
-    ErhaiSource *_gpuTemp;
-    ErhaiSource *_skinTemp;
-    ErhaiSource *_refreshRate;
-    ErhaiSource *_brightness;
 
     ErhaiService *_battery;
 }
@@ -148,41 +97,8 @@ static BOOL readLimit(ErhaiSource *source, double *value, NSUInteger index) {
     (void)host_page_size(_host, &_pageSize);
     (void)readSysctlU64("hw.memsize", &_totalMemBytes);
 
-    NSMutableArray *names = [NSMutableArray array];
-    int levels = 0;
-    if (readSysctlInt("hw.nperflevels", &levels) && levels > 0) {
-        if (levels > kErhaiMaxClusters) levels = kErhaiMaxClusters;
-        for (int i = 0; i < levels; ++i) {
-            char key[64];
-            snprintf(key, sizeof(key), "hw.perflevel%d.physicalcpu", i);
-            int cores = 0;
-            if (!readSysctlInt(key, &cores) || cores <= 0) break;
-            snprintf(key, sizeof(key), "hw.perflevel%d.name", i);
-            [names addObject:readSysctlString(key) ?: @""];
-            _perfLevelCores[_perfLevelCount++] = (unsigned)cores;
-        }
-    }
-    _clusterNames = profile.clusterNames.count > 0 ? profile.clusterNames : [names copy];
-    _machineName = readMachineName();
-    _gpuName = [[profile source:kErhaiSlotGpuName] string] ?: readAcceleratorModel();
-
-    _clusterFreq = [profile source:kErhaiSlotClusterFreq];
-    _clusterMaxFreq = [profile source:kErhaiSlotClusterMaxFreq];
-    _clusterLimitFreq = [profile source:kErhaiSlotClusterLimitFreq];
-    _cpuTemp = [profile source:kErhaiSlotCpuTemp];
-    _speedLimit = [profile source:kErhaiSlotCpuSpeedLimit];
-    _gpuMaxFreq = [profile source:kErhaiSlotGpuMaxFreq];
-    _gpuLimitFreq = [profile source:kErhaiSlotGpuLimitFreq];
-    _gpuIrq = [profile source:kErhaiSlotGpuIrq];
-    _gpuTemp = [profile source:kErhaiSlotGpuTemp];
-    _skinTemp = [profile source:kErhaiSlotSkinTemp];
-    _refreshRate = [profile source:kErhaiSlotRefreshRate];
-    _brightness = [profile source:kErhaiSlotBrightness];
     _battery = [[ErhaiService alloc] initWithClass:@"AppleSmartBattery"];
     _kernelRelease = readSysctlString("kern.osrelease");
-    struct timeval bt = {0};
-    size_t btSize = sizeof(bt);
-    if (sysctlbyname("kern.boottime", &bt, &btSize, NULL, 0) == 0) _bootTime = bt.tv_sec;
     return self;
 }
 
@@ -441,134 +357,6 @@ static BOOL readLimit(ErhaiSource *source, double *value, NSUInteger index) {
     _prevNetNs = nowNs;
     _haveNetSample = YES;
     _lastNetSample = out;
-    return out;
-}
-
-- (void)sampleAddressInto:(ErhaiPanelDetails *)out primaryInterface:(const char *)primaryIf {
-    struct ifaddrs *ifap = NULL;
-    if (getifaddrs(&ifap) != 0 || !ifap) return;
-    int bestRank = 0;
-    for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
-        if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
-        if (!erhai_is_counted_net_interface(ifa->ifa_name)) continue;
-        char ip[INET_ADDRSTRLEN] = {0};
-        if (!inet_ntop(AF_INET, &((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr, ip, sizeof(ip))) continue;
-        BOOL routable = strncmp(ip, "169.254.", 8) != 0;
-        BOOL primary = primaryIf && strcmp(ifa->ifa_name, primaryIf) == 0;
-        int rank = (primary ? 2 : 0) + (routable ? 1 : 0) + 1;
-        if (rank <= bestRank) continue;
-        bestRank = rank;
-        snprintf(out->addressInterface, sizeof(out->addressInterface), "%s", ifa->ifa_name);
-        snprintf(out->address, sizeof(out->address), "%s", ip);
-    }
-    freeifaddrs(ifap);
-}
-
-- (void)sampleClustersInto:(ErhaiPanelDetails *)out {
-    if (!(out->available & ErhaiAvailableClusterFreq)) {
-        out->clusterCount = _perfLevelCount;
-        for (unsigned i = 0; i < _perfLevelCount; ++i) out->clusters[i].cores = _perfLevelCores[i];
-        return;
-    }
-    NSUInteger n = MIN([_clusterFreq count], (NSUInteger)kErhaiMaxClusters);
-    double order[kErhaiMaxClusters];
-    for (NSUInteger d = 0; d < n; ++d) {
-        ErhaiClusterInfo *c = &out->clusters[d];
-        double max = 0;
-        c->freqValid = [_clusterFreq read:&c->mhz at:d];
-        BOOL hasMax = readLimit(_clusterMaxFreq, &max, d);
-        if (!readLimit(_clusterLimitFreq, &c->limitMhz, d)) c->limitMhz = hasMax ? max : 0.0;
-        order[d] = hasMax ? max : c->mhz;
-    }
-    // Fastest first, the order of hw.perflevelN and of the profile's names.
-    for (NSUInteger i = 0; i < n; ++i) {
-        for (NSUInteger j = i + 1; j < n; ++j) {
-            if (order[j] > order[i]) {
-                double o = order[i]; order[i] = order[j]; order[j] = o;
-                ErhaiClusterInfo t = out->clusters[i]; out->clusters[i] = out->clusters[j]; out->clusters[j] = t;
-            }
-        }
-    }
-    out->clusterCount = (unsigned)n;
-    for (unsigned i = 0; i < n; ++i) out->clusters[i].cores = _perfLevelCount == n ? _perfLevelCores[i] : 0;
-}
-
-- (void)displayChanged {
-    _displayRead = NO;
-}
-
-- (void)readDisplay {
-    _displayRead = YES;
-    _displayValid = NO;
-    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
-    if (!mode) return;
-    _displayWidthPx = (uint32_t)CGDisplayModeGetPixelWidth(mode);
-    _displayHeightPx = (uint32_t)CGDisplayModeGetPixelHeight(mode);
-    _displayRefreshHz = CGDisplayModeGetRefreshRate(mode);
-    _displayValid = _displayWidthPx > 0 && _displayHeightPx > 0;
-    CGDisplayModeRelease(mode);
-}
-
-- (ErhaiPanelDetails)sampleDetails:(ErhaiDetail)what primaryInterface:(const char *)primaryIf {
-    ErhaiPanelDetails out = {0};
-    if ([_clusterFreq count]) out.available |= ErhaiAvailableClusterFreq;
-    if ([_cpuTemp count]) out.available |= ErhaiAvailableCpuTemp;
-    if ([_speedLimit count]) out.available |= ErhaiAvailableSpeedLimit;
-    if ([_gpuMaxFreq count]) out.available |= ErhaiAvailableGpuFreq;
-
-    if (what & ErhaiDetailClusters) [self sampleClustersInto:&out];
-    if (what & ErhaiDetailCpuTemp) out.cpuTempValid = [_cpuTemp read:&out.cpuTempC];
-    if (what & ErhaiDetailSpeedLimit) out.speedLimitValid = readLimit(_speedLimit, &out.speedLimitPct, 0);
-
-    if (what & ErhaiDetailLoad) {
-        out.loadValid = getloadavg(out.load, 3) >= 3;
-    }
-
-    if (what & ErhaiDetailMemory) {
-        struct xsw_usage xsw = {0};
-        size_t xswSize = sizeof(xsw);
-        if (sysctlbyname("vm.swapusage", &xsw, &xswSize, NULL, 0) == 0 && xswSize >= sizeof(xsw)) {
-            out.swapValid = YES;
-            out.swapUsedBytes = xsw.xsu_used;
-        }
-        int pressure = 0;
-        if (readSysctlInt("kern.memorystatus_vm_pressure_level", &pressure)) {
-            out.pressureValid = YES;
-            out.pressureLevel = pressure;
-        }
-    }
-
-    if (what & ErhaiDetailAddresses) [self sampleAddressInto:&out primaryInterface:primaryIf];
-
-    if (what & ErhaiDetailHardware) {
-        out.gpuFreqValid = readLimit(_gpuMaxFreq, &out.gpuMaxMhz, 0);
-        if (!readLimit(_gpuLimitFreq, &out.gpuLimitMhz, 0)) out.gpuLimitMhz = 0.0;
-        double irq = 0;
-        out.gpuIrqActive = [_gpuIrq read:&irq] && irq != 0;
-        out.gpuTempValid = [_gpuTemp read:&out.gpuTempC];
-        out.skinTempValid = [_skinTemp read:&out.skinTempC];
-
-        if (!_displayRead) [self readDisplay];
-        out.displayValid = _displayValid;
-        out.displayWidthPx = _displayWidthPx;
-        out.displayHeightPx = _displayHeightPx;
-        out.displayRefreshHz = _displayRefreshHz;
-        double hz = 0;
-        if ([_refreshRate read:&hz] && hz > 0) out.displayRefreshHz = hz;
-        out.brightnessValid = [_brightness read:&out.brightnessPct];
-
-        struct statfs fs;
-        if (statfs("/System/Volumes/Data", &fs) == 0 || statfs("/", &fs) == 0) {
-            uint64_t total = (uint64_t)fs.f_blocks * fs.f_bsize;
-            uint64_t avail = (uint64_t)fs.f_bavail * fs.f_bsize;
-            out.storageValid = total > 0;
-            out.storageTotalBytes = total;
-            out.storageUsedBytes = total > avail ? total - avail : 0;
-        }
-        time_t now = time(NULL);
-        if (_bootTime > 0 && now > _bootTime) out.uptimeSeconds = (uint64_t)(now - _bootTime);
-    }
     return out;
 }
 

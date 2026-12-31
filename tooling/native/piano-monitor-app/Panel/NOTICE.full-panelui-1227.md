@@ -8,17 +8,16 @@ From `yzddmr6/onepluspad-2pro-macos`, `userland/menubar/` at
 `c5bee20a9044574b9d70caa91ff9fdf89406c2a0` into
 `tooling/native/piano-monitor-app/Panel/` with the same names.
 This covers BootSwitch, Controls, MenuBarRenderer, Prefs, Profile, Registry,
-StatusPopoverView, SystemMetrics and UpdateChecker (.h and .m), main.m,
+SystemMetrics and UpdateChecker (.h and .m), main.m,
 ErhaiVersion.h, StatusFormat.h, {en,zh-Hans}.lproj/Localizable.strings,
 AppIcon.icns and its .license, make-icon.py and tests/{format_test.c,
-localization_test.py,popover_test.m,version_test.c}. The source and framework
+localization_test.py,version_test.c}. The source and framework
 list from `userland/menubar/build.py` is adapted in `compile-panel.sh` for
-Piano Monitor's Swift entry and build. The headless runner compiles the
-AppKit test against the macOS SDK as in the test change
-`8c51dfaa14715e62648e66b9cab309f8bedb0fb6`. Geometry from StatusPopoverView.m
-is also shared with the tests through PanelLayout.h.
-The status item uses Piano's samples, login choices, installed ESP targets
-and power service. The header and scrolling viewport use AppKit points.
+Piano Monitor's Swift entry and build.
+StatusPopoverView (.h and .m) and tests/popover_test.m were part of it until
+W-445 replaced the panel with Piano's own PianoPanelView, PianoSettingsWindow
+and PianoSettingsPages (.swift). The status item uses Piano's samples, login
+choices, installed ESP targets and power service.
 
 The source history, including intermediate names, is pinned below.
 
@@ -70,7 +69,7 @@ Adapted from `GuangYiDing/OPPO-Pad-Mini-macOS-Release` at
 `c35cf89582a94cb484649b448839ea98672d941d`:
 
 - `tools/tablet/OPDTouchControl/OPDLiquidGlassUI.swift` into
-  `Panel/PianoControlCenterCore.swift` and `Panel/PianoLiquidGlassControlCenter.swift`
+  `Panel/PianoControlCenterCore.swift` and `Panel/PianoControlCenterStore.swift`
   (floating Liquid Glass HUD capsule and unified Control Center quick-control grid
   adapted to Xiaomi Pad 8 Pro `PianoMonitor` touch/trackpad mode, `piano-osk` modes,
   `piano-unlock` status, 60/120/144Hz ProMotion presets, 80% battery limit,

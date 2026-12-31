@@ -15,11 +15,6 @@ typedef NS_ENUM(NSUInteger, ErhaiFlag) {
     ErhaiFlagBarPower,
     ErhaiFlagBarPowerOnBattery,
     ErhaiFlagBarNetDualStacked,
-    ErhaiFlagPanelCompute,
-    ErhaiFlagPanelNetwork,
-    ErhaiFlagPanelPower,
-    ErhaiFlagPanelBootSwitch,
-    ErhaiFlagExpandByDefault,
     ErhaiFlagReverseMouse,
     ErhaiFlagReverseTrackpad,
     ErhaiFlagCount,
@@ -38,9 +33,10 @@ typedef struct {
 @property (nonatomic, readonly) ErhaiPrefs prefs;
 // Writes only the keys whose values changed; a value equal to its default removes the user's.
 - (void)save:(ErhaiPrefs)prefs;
-// A quick control shows in the panel and not as its own menu bar item unless the profile or the user says otherwise.
-- (BOOL)control:(NSString *)identifier inBar:(BOOL)bar;
-- (void)setControl:(NSString *)identifier inBar:(BOOL)bar shown:(BOOL)shown;
+// A quick control has no menu bar item of its own unless the profile or the user says otherwise.
+- (BOOL)controlInBar:(NSString *)identifier;
+- (void)setControl:(NSString *)identifier inBar:(BOOL)shown;
+// The menu bar's choices. The scroll directions are set on another page and stay.
 - (void)reset;
 @end
 

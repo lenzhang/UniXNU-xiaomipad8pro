@@ -1,64 +1,4 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-"header.more.tip" = "更多选项";
-"panel.empty.hint" = "已隐藏全部模块，点击右上角滑块开启";
-"panel.expand.more" = "展开全部参数";
-"panel.expand.less" = "收起详细参数";
-
-"panel.cpu.title" = "处理器";
-"panel.cpu.userSys" = "用户 %d%% · 系统 %d%%";
-"panel.cpu.kv.load" = "负载";
-"panel.cpu.kv.split" = "占比";
-
-"panel.mem.title" = "内存";
-"panel.mem.kv.app" = "应用内存";
-"panel.mem.kv.wired" = "联动内存";
-"panel.mem.kv.comp" = "压缩内存";
-"mem.pressure.normal" = "正常";
-"mem.pressure.warn" = "警告";
-"mem.pressure.critical" = "严重";
-
-"panel.net.wifi" = "Wi-Fi";
-"panel.net.usb" = "USB";
-"panel.net.cellular" = "蜂窝";
-"panel.net.offline" = "离线";
-"panel.net.session" = "累计 ↓ %@ · ↑ %@";
-"panel.net.kv.iface" = "接口";
-"panel.net.kv.packets" = "报文";
-"panel.net.packets.val" = "收 %@ · 发 %@ · 错 %@";
-
-"panel.power.charging" = "充电中 · %d%%";
-"panel.power.full" = "已充满 · %d%%";
-"panel.power.external" = "外部供电 · %d%%";
-"panel.power.battery" = "电池供电 · %d%%";
-"panel.power.unavailable" = "电源不可用";
-"panel.power.fastTag" = "快充";
-"panel.power.usbTag" = "USB";
-"panel.power.drawBadge" = "功耗 %@";
-"panel.power.externalSub" = "外部电源供电";
-"panel.power.chargingSub" = "正在充电";
-"panel.power.batterySub" = "电池放电中";
-"panel.power.kv.input" = "输入";
-"panel.power.kv.cell" = "电芯采样";
-"panel.power.kv.thermal" = "温控";
-
-"panel.hw.title" = "硬件与系统";
-
-"power.timeToFullMin" = "约 %u 分钟充满";
-"power.timeToFullHr" = "约 %u 小时 %u 分钟充满";
-"power.timeToFullHrExact" = "约 %u 小时充满";
-"power.timeToEmptyMin" = "约 %u 分钟剩余";
-"power.timeToEmptyHr" = "约 %u 小时 %u 分钟剩余";
-"power.timeToEmptyHrExact" = "约 %u 小时剩余";
-
-"panel.thermal.withTemp" = "温控%@ · 电池 %@";
-"panel.thermal.only" = "温控%@";
-"thermal.nominal" = "正常";
-"thermal.fair" = "偏高";
-"thermal.serious" = "严重";
-"thermal.critical" = "过热";
-
-"panel.switch.pending" = "下次启动：%@";
-"panel.switch.cancel" = "取消";
 
 "switch.confirmTitle" = "要重启到 %@ 吗？";
 "switch.confirmBody" = "请先保存工作。默认系统不变。";
@@ -69,33 +9,6 @@
 "switch.cancelButton" = "取消";
 "switch.errorTitle" = "无法切换系统";
 
-"cust.bar.section" = "菜单栏显示";
-"cust.bar.cpu" = "CPU 占用";
-"cust.bar.memory" = "内存占用";
-"cust.bar.network" = "实时网速";
-"cust.bar.power" = "充电功率";
-"cust.bar.powerBattery" = "电池时显示功耗";
-"cust.bar.netStyle" = "网速样式";
-"cust.bar.netSingle" = "单行图标";
-"cust.bar.netDual" = "上下行双排";
-
-"cust.panel.section" = "详情面板模块";
-"cust.panel.compute" = "CPU 与内存";
-"cust.panel.network" = "实时网速";
-"cust.panel.power" = "电源与温控";
-"cust.panel.switch" = "多系统切换";
-"cust.panel.expandDefault" = "默认展开全部参数";
-
-"cust.refresh.section" = "刷新间隔";
-"cust.reset" = "恢复默认";
-"cust.done" = "完成";
-
-"update.check" = "检查更新";
-"update.checking" = "正在检查更新…";
-"update.upToDate" = "已是最新";
-"update.available" = "有新版本 %@…";
-"update.failed" = "检查更新失败 — 重试";
-
 "changelog.title" = "%@ 更新日志";
 "changelog.loading" = "正在加载更新日志…";
 "changelog.emptyBody" = "该版本未提供更新说明。";
@@ -104,75 +17,17 @@
 "changelog.upgradeGuide" = "升级说明…";
 "changelog.releasesPage" = "发布页…";
 
-"about.menu" = "关于 %@";
-"about.author" = "作者：%@";
-"about.license" = "许可：GPL-2.0-or-later · BSD-2-Clause-Patent";
-"about.project" = "项目：";
-"about.notices" = "第三方声明：";
-
-"app.quit" = "退出";
-
 "control.keepAwake" = "保持唤醒";
 "control.reverseMouse" = "鼠标反向";
 "control.reverseTrackpad" = "触控板反向";
-"panel.cpu.cluster" = "簇 %u";
-"panel.cpu.cores" = "%u 核";
-"cluster.Super" = "超大核";
-"cluster.Performance" = "性能核";
-"cluster.Efficiency" = "能效核";
-"panel.net.ethernet" = "以太网";
-"panel.power.externalOnly" = "外部供电";
-"panel.power.systemBadge" = "整机 %@";
-"panel.switch.restartTo" = "重启到 %@";
-"cust.controls.section" = "快捷开关";
-"cust.controls.panel" = "面板";
-"cust.controls.bar" = "菜单栏";
-"cust.launchAtLogin" = "登录时打开";
 "version.dev" = "开发版";
 "version.devCommit" = "开发版 · %@";
 "version.componentsPending" = "%@（组件待同步）";
 "version.kernelOlder" = "%@（内核较旧）";
-"changelog.toolHint" = "更新：从发布页下载新版本。";
 "changelog.platformHint" = "更新：启动菜单 Options → Install and update 在线升级，详见「升级说明…」。";
-"about.profile" = "设备配置";
-"about.noticesLink" = "第三方声明";
 
-"update.to" = "更新到 v%@";
-
-"menu.customize" = "自定义…";
-"menu.onboarding" = "重播新手引导…";
-"menu.feedback" = "问题反馈…";
-"menu.changelog" = "更新日志";
-"panel.power.kv.battery" = "电池";
-"panel.power.val.health" = "健康 %@";
-"panel.power.val.cycles" = "循环 %u 次";
-"panel.net.title" = "网络";
-
-"panel.mem.kv.swap" = "交换";
-"panel.power.kv.power" = "功率";
-"panel.power.val.batt" = "电芯 %@";
-"panel.power.val.sys" = "整机 %@";
-"panel.power.val.limit" = "限幅 %@";
-"panel.power.val.body" = "机身 %@";
-"panel.hw.kv.gpu" = "GPU";
-"panel.hw.kv.display" = "屏幕";
-"panel.hw.kv.storage" = "存储";
-"panel.hw.kv.uptime" = "运行";
-"panel.hw.kv.system" = "系统";
-"panel.hw.val.brightness" = "亮度 %@";
-"cust.refresh.seconds" = "%g 秒";
 "login.errorTitle" = "无法更改登录时打开";
-"about.profile.device" = "当前配置：%@（%@ 提供）";
-"about.profile.generic" = "通用 Mac 默认配置";
 "switch.default" = "以后默认 %@，并重启";
-"cust.bar.clock" = "CPU 频率";
-"cust.bar.gpu" = "GPU 频率";
-"cust.bar.skin" = "机身温度";
-"panel.thermal.lowPower" = "温控%@ · 低电量模式";
-"update.confirmTitle" = "重启并更新？";
-"update.confirmBody" = "平板会重启进入维护系统，从家里的电脑取新版本，装好后再启动 macOS。请先保存工作。";
-"update.confirmButton" = "重启并更新";
-"update.errorTitle" = "没有更新";
 
 "changelog.restartUpgrade" = "准备并重启升级…";
 "upgrade.precheckTitle" = "暂不满足在线升级条件";
@@ -192,98 +47,3 @@
 "upgrade.stageFallbackBtn" = "直接重启进入升级向导";
 "upgrade.errorTitle" = "无法启动在线升级";
 
-"cc.subtitle" = "Xiaomi Pad 8 Pro";
-"cc.version.upToDate" = "✓ %@";
-"cc.version.available" = "● 有新版 %@";
-"cc.banner.updateTitle" = "发现新版本 %@";
-"cc.banner.updateSub" = "保留全部数据与应用 · 免电脑在线升级";
-"cc.banner.upgradeBtn" = "立即升级";
-"cc.banner.thermalTitle" = "机身偏热 %@";
-"cc.banner.kbTitle" = "磁吸键盘连接异常";
-"cc.banner.alertSub" = "可展开专业遥测查看详细信息";
-"cc.banner.telemetryBtn" = "查看遥测";
-
-"cc.tile.rotate" = "自动旋转";
-"cc.tile.rotateOn" = "已开启";
-"cc.tile.rotateOff" = "已锁定横屏";
-"cc.tile.limit" = "80% 电池护航";
-"cc.tile.limitOn" = "达标旁路供电";
-"cc.tile.limitOff" = "充至 100%";
-"cc.tile.limitUnavailable" = "暂不可用";
-"cc.tile.torch" = "手电筒";
-"cc.tile.torchOff" = "已关闭";
-"cc.tile.torchLow" = "弱光 · 1档";
-"cc.tile.torchMed" = "中光 · 2档";
-"cc.tile.torchHigh" = "强光 · 3档";
-"cc.tile.torchUnavailable" = "暂不可用";
-"cc.tile.awake" = "保持唤醒";
-"cc.tile.awakeOn" = "已阻止休眠";
-"cc.tile.awakeOff" = "已关闭";
-"cc.torch.low" = "弱光";
-"cc.torch.med" = "中光";
-"cc.torch.high" = "强光";
-
-"cc.power.title" = "电源与续航";
-"cc.power.bypass" = "80% 护航旁路供电中";
-"cc.power.bypassWithInput" = "80% 护航旁路供电中 · 输入 %@";
-"cc.power.charging" = "%@ · 输入 %@";
-"cc.power.chargingEta" = "%@ · 输入 %@ · %@";
-"cc.power.external" = "外部供电 · 输入 %@";
-"cc.power.batteryDraw" = "电池供电 · 整机功耗 %@";
-"cc.power.batteryDrawEta" = "电池供电 · 整机功耗 %@ · %@";
-"cc.power.unavailable" = "电源遥测不可用";
-
-"cc.perf.title" = "性能与温度";
-"cc.perf.healthy" = "温控健康 %@";
-"cc.perf.warm" = "机身偏暖 %@";
-"cc.perf.hot" = "机身过热 %@";
-"cc.perf.cpu" = "CPU %@";
-"cc.perf.gpu" = "GPU %@";
-"cc.perf.display" = "屏幕 %@";
-
-"cc.policy.title" = "键盘盖与电源键";
-"cc.policy.active" = "✓ 实时生效";
-"cc.policy.saved" = "已保存";
-"cc.policy.offline" = "服务未就绪";
-"cc.policy.error" = "未完成";
-"cc.policy.lid" = "电池合盖";
-"cc.policy.lidSleep" = "省电休眠";
-"cc.policy.lidScreenOff" = "仅关内屏";
-"cc.policy.lidSleepDesc" = "随行合盖立即休眠 · 接电源连外接屏自动合盖办公";
-"cc.policy.lidScreenOffDesc" = "合盖仅熄灭内屏并锁定 · 后台任务与外接屏保持运行";
-"cc.policy.powerKey" = "电源键短按";
-"cc.policy.keyLock" = "息屏锁定";
-"cc.policy.keySleep" = "整机休眠";
-"cc.policy.keyLockDesc" = "亮屏 3 秒防误触 · 长按 1.5 秒电源菜单";
-"cc.policy.keySleepDesc" = "短按整机立即休眠 · 长按 1.5 秒电源菜单";
-"cc.policy.lockPrefs" = "锁屏设置";
-"cc.policy.brightness" = "屏幕感光";
-"cc.policy.brightAuto" = "自动调节";
-"cc.policy.brightManual" = "手动固定";
-
-"cc.boot.title" = "下次启动切换";
-"cc.boot.hyperos" = "HyperOS";
-"cc.boot.ubuntu" = "Ubuntu";
-"cc.boot.macos" = "macOS";
-"cc.boot.fastboot" = "Fastboot";
-"cc.boot.upgrade" = "安装与更新";
-
-"cc.drawer.packs" = "更新与增强包";
-"cc.drawer.telemetry" = "专业遥测";
-"cc.packs.system" = "UniXNU-piano 系统";
-"cc.packs.check" = "检查更新";
-"cc.packs.upgrade" = "立即升级";
-"cc.packs.metal" = "DirectMetal（图形驱动）";
-"cc.packs.infer" = "DirectInfer（NPU 推理栈）";
-"cc.packs.copyCmd" = "复制热更命令";
-"cc.packs.copied" = "✓ 已复制";
-"cc.packs.latest" = "✓ 最新";
-
-"cc.diag.copy" = "复制脱敏诊断摘要";
-"cc.diag.copied" = "✓ 已复制脱敏诊断摘要（无序列号/IP）";
-
-"cc.brand.xhs" = "小红书";
-"cc.brand.name" = "爸爸的魔法工坊";
-"cc.brand.id" = "小红书号：947800577";
-"cc.brand.copyright" = "爸爸的魔法工坊 · © lenzhang";
-"cc.brand.thanks" = "开源仓库：UniXNU-xiaomipad8pro · DirectMetal · DirectInfer";

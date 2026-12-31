@@ -271,6 +271,6 @@ final class PianoFeedbackWindow {
       window = made
     }
     NSApp.activate(ignoringOtherApps: true)
-    window?.makeKeyAndOrderFront(nil)
+    window?.pianoComeToFront()
   }
 }

@@ -235,7 +235,7 @@ class MockPad:
         self.write(c['UNLOCK_CHECK'], CHECK % 'exit 0')
         self.write(c['OSK_APP'] + '/Contents/MacOS/PianoTouchKeyboard', '\0PianoTouchAssist\0PianoHandleCaptureView\0PianoPullPillStatusView\0')
         self.write(c['MONITOR_APP'] + '/Contents/MacOS/PianoMonitor',
-                   '\0PianoLiquidGlassControlCenter\0PianoOnboarding\0/private/var/run/com.unixnu.piano-unlock.sock\0')
+                   '\0PianoControlCenterStore\0PianoOnboarding\0/private/var/run/com.unixnu.piano-unlock.sock\0')
         self.write('private/var/run/com.unixnu.piano-unlock.sock', '')
         self.write('Library/Logs/DiagnosticReports/bluetoothd-2026-12-29-080000.ips', '')
         for n, name in enumerate(('piano-sleepd', 'piano-unlockd', 'PianoTouchKeyboard', 'WindowServer', 'Finder'), 1):

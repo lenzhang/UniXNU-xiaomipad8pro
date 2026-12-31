@@ -515,8 +515,10 @@ NSArray<NSString *> *ErhaiUpgradeQuestion(ErhaiUpdateState state, BOOL offered, 
         [self checkNow];
     }
     [self refreshPanelText];
-    [_panel makeKeyAndOrderFront:nil];
+    _panel.collectionBehavior |= NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary;
     [NSApp activateIgnoringOtherApps:YES];
+    [_panel makeKeyAndOrderFront:nil];
+    [_panel orderFrontRegardless];   // macOS may refuse the activation
 }
 
 - (void)triggerOnlineUpgrade:(id)sender {

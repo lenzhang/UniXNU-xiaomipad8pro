@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// 触控锁屏: what the window knows and does. piano-unlockd keeps the vault and changes the login rule; this asks it.
+// 触控锁屏: what the page knows and does. piano-unlockd keeps the vault and changes the login rule; this asks it.
 import Foundation
 import Observation
 
@@ -328,7 +328,7 @@ final class PianoTouchLockModel {
     }
     if endedAutoLogin { parts.append(PianoL10n.s(en: "The automatic login is now off.", zh: "自动登录已随之关闭。")) }
     if job != .switchOff(autoLogin: true), job != .switchOff(autoLogin: false), prefersNative {
-      parts.append(PianoL10n.s(en: "Apple's lock screen is still preferred, so this shows at login only.", zh: "目前仍选择使用 macOS 自带锁屏，所以只在开机登录时出现。"))
+      parts.append(PianoL10n.s(en: "The lock screen is still set to macOS's own, so this shows at login only.", zh: "「锁屏界面」现在选的是 macOS 锁屏，所以它只在开机登录时出现。"))
     }
     return parts.joined(separator: "\n")
   }

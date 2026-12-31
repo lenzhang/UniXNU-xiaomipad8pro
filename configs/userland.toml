@@ -586,7 +586,7 @@ command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-m
 output = "out/piano-monitor-app/PianoMonitor.app/Contents/MacOS/PianoMonitor"
 inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
-          "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
+          "tooling/native/piano-torch/TorchCommands.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
           "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",
@@ -610,7 +610,7 @@ command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-m
 output = "out/piano-monitor-app/PianoMonitor.app/Contents/PkgInfo"
 inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
-          "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
+          "tooling/native/piano-torch/TorchCommands.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
           "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",
@@ -629,7 +629,7 @@ command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-m
 output = "out/piano-monitor-app/PianoMonitor.app/Contents/_CodeSignature/CodeResources"
 inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
-          "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
+          "tooling/native/piano-torch/TorchCommands.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
           "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",
@@ -696,7 +696,7 @@ command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-m
 output = "out/piano-monitor-app/PianoMonitor.app/Contents/Resources/VERSION"
 inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
-          "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
+          "tooling/native/piano-torch/TorchCommands.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
           "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",
@@ -716,7 +716,7 @@ command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-m
 output = "out/piano-monitor-app/PianoMonitor.app/Contents/Resources/NOTICE"
 inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
-          "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
+          "tooling/native/piano-torch/TorchCommands.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
           "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",

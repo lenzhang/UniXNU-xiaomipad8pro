@@ -19,7 +19,7 @@ flags=(-std=c++17 -O1 -Wall -Wextra -Werror "-I$unlock")
 xcrun clang++ "${flags[@]}" "$unlock/Face/tests/fake_facecam.cpp" -o "$work/fake_facecam" & helper=$!
 xcrun clang++ "${flags[@]}" "$here/face_server.cpp" -o "$work/face_server" & service=$!
 xcrun swiftc -j 2 -target arm64-apple-macos26.0 -enable-bare-slash-regex -parse-as-library \
-  "$monitor/Panel/PianoControlCenterCore.swift" "$monitor/FaceUnlock/"{PianoFaceClient,PianoFaceView}.swift "$here/face_tests.swift" \
+  "$monitor/Panel/"{PianoControlCenterCore,PianoSettingsParts}.swift "$monitor/FaceUnlock/"{PianoFaceClient,PianoFaceView}.swift "$here/face_tests.swift" \
   -framework AppKit -framework IOKit -o "$work/face_tests"
 wait "$helper"
 wait "$service"

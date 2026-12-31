@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// ErhaiStatus: a lightweight macOS menu bar utility. Shows live CPU, memory, network and power telemetry in a Retina
-// menu bar item and a Control Center–style popover; a device profile adds its own readings, quick controls and a
-// switch to restart into other operating systems.
+// The menu bar item with its live readings, the panel under it, the dialogs before a restart or an upgrade, and what the settings
+// window (PianoSettingsWindow.swift) asks of them. Derived from ErhaiStatus (UPSTREAM).
 #import <AppKit/AppKit.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <QuartzCore/QuartzCore.h>
@@ -12,7 +11,6 @@
 #import "Prefs.h"
 #import "Profile.h"
 #import "StatusFormat.h"
-#import "StatusPopoverView.h"
 #import "UpdateChecker.h"
 #include <math.h>
 #include <time.h>
@@ -20,11 +18,17 @@
 static void limitedPowerCallback(void *context);
 static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
-@interface ErhaiStatusApp : NSObject <NSApplicationDelegate, NSPopoverDelegate, ErhaiStatusPopoverDelegate>
+@interface ErhaiStatusApp : NSObject <NSApplicationDelegate, NSPopoverDelegate, PianoPanelHost>
 @property (nonatomic, strong) id<PianoPanelServices> services;
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSPopover *popover;
-@property (nonatomic, strong) NSMenu *moreMenu;
+@property (nonatomic, strong) PianoAppInfo *info;
+@property (nonatomic, copy) NSArray<ErhaiControl *> *controls;
+@property (nonatomic, copy) NSArray<ErhaiBootTarget *> *bootTargets;
+@property (nonatomic, strong, nullable) PianoBootState *bootState;
+@end
+
+@implementation PianoAppInfo
 @end
 
 @implementation ErhaiStatusApp {
@@ -32,14 +36,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     ErhaiPrefStore *_store;
     ErhaiMetricsCollector *_metrics;
     ErhaiMenuBarRenderer *_barRenderer;
-    ErhaiStatusPopoverController *_popoverController;
-    ErhaiUpdateController *_toolUpdater;
     ErhaiUpdateController *_platformUpdater;
-    NSArray<ErhaiControl *> *_controls;
     NSMutableDictionary<NSString *, NSStatusItem *> *_controlItems;
-    NSString *_toolVersion;
-    NSString *_toolCommit;
-    NSURL *_toolURL;
 
     NSString *_lastBarSignature;
     CALayer *_barContentLayer;
@@ -47,25 +45,9 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     NSAppearanceName _lastAppearanceName;
     NSStatusBarButton *_observedButton;
 
-    ErhaiCpuSample _cpu;
-    ErhaiMemSample _mem;
-    ErhaiNetSample _net;
-    ErhaiPanelDetails _details;
-    ErhaiPowerSample _power;
-    NSProcessInfoThermalState _thermalState;
-
-    double _cpuHistory[kErhaiSparklineCap];
-    unsigned _cpuHistoryCount;
-    double _rxHistory[kErhaiSparklineCap];
-    double _txHistory[kErhaiSparklineCap];
-    unsigned _netHistoryCount;
-
-    BOOL _popoverOpen;
+    PianoSamples _samples;
     uint64_t _lastPopoverCloseTick;
     CFRunLoopSourceRef _limitedPowerSource;
-
-    NSMenuItem *_updateMenuItem;
-    NSMenuItem *_toolUpdateMenuItem;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -73,48 +55,30 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     _profile = [ErhaiProfile load];
     _store = [[ErhaiPrefStore alloc] initWithProfileDefaults:_profile.defaultPrefs];
     _controls = ErhaiMakeControls(_profile, _store);
-
-    NSDictionary *info = [NSBundle mainBundle].infoDictionary;
-    _toolVersion = info[@"CFBundleShortVersionString"];
-    _toolCommit = info[@"ErhaiStatusCommit"];
-    _toolURL = _profile.platformURL;
-
+    _bootTargets = @[];
     _metrics = [[ErhaiMetricsCollector alloc] initWithProfile:_profile];
-    _thermalState = [NSProcessInfo processInfo].thermalState;
-    _popoverController = [[ErhaiStatusPopoverController alloc]
-        initWithModel:[ErhaiPanelModel modelWithProfile:_profile metrics:_metrics controls:_controls] store:_store];
-    _popoverController.delegate = self;
-    _popoverController.controlCenterView = self.services.controlCenterView;
-    _popoverController.historyView = self.services.historyView;
-    _popoverController.actionsView = self.services.actionsView;
+    _samples.thermal = [NSProcessInfo processInfo].thermalState;
+
+    _info = [[PianoAppInfo alloc] init];
+    NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+    _info.macOSLabel = v.patchVersion
+        ? [NSString stringWithFormat:@"macOS %ld.%ld.%ld", (long)v.majorVersion, (long)v.minorVersion, (long)v.patchVersion]
+        : [NSString stringWithFormat:@"macOS %ld.%ld", (long)v.majorVersion, (long)v.minorVersion];
+    _info.systemVersion = ErhaiSystemVersionLabel(_profile.kernelVersion, _profile.platformVersion, _profile.platformCommit);
+    _info.kernelRelease = _metrics.kernelRelease;
+    _info.projectURL = _profile.platformURL;
+    _info.noticesURL = _profile.noticesURL;
+
     __weak typeof(self) weakSelf = self;
-    [self.services setUpdateRequest:^{
-        [weakSelf requestUpdate];
-    }];
-    [self.services setControlCenterCallbacksWithDismiss:^{
-        if (weakSelf.popover.shown) [weakSelf.popover performClose:nil];
-    } checkOTA:^{
-        [weakSelf handleControlCenterWirelessOTA];
-    }];
     for (ErhaiControl *control in _controls) {
         control.onChange = ^{
             [weakSelf controlChanged];
         };
     }
+    self.services.host = self;
 
     _barRenderer = [[ErhaiMenuBarRenderer alloc] init];
 
-    // A development build, without a version, is not offered updates.
-    if (!_profile.managesApp && _toolVersion && info[@"ErhaiStatusRepository"]) {
-        _toolUpdater = [[ErhaiUpdateController alloc] initWithRepository:info[@"ErhaiStatusRepository"]
-                                                          currentVersion:_toolVersion
-                                                                   title:info[@"CFBundleName"]
-                                                                    hint:L(@"changelog.toolHint")
-                                                              upgradeURL:nil];
-        _toolUpdater.onStateChange = ^{
-            [weakSelf refreshUpdateState];
-        };
-    }
     if (_profile.platformGithub && _profile.platformVersion) {
         _platformUpdater = [[ErhaiUpdateController alloc] initWithRepository:_profile.platformGithub
                                                               currentVersion:[self installedVersion]
@@ -125,15 +89,13 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
             [weakSelf refreshUpdateState];
         };
         _platformUpdater.onUpgradeAction = ^{
-            [weakSelf popoverRequestMaintUpgrade];
+            [weakSelf askToUpgrade];
         };
     }
 
     [self buildStatusBarAndPopover];
-    [self buildMoreMenu];
     [self rebuildControlItems];
     for (ErhaiControl *control in _controls) [control refresh];
-    _popoverController.launchAtLogin = SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
 
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(onThermalChange:)
@@ -169,20 +131,17 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
-- (void)sampleAllForPanel {
-    _cpu = [_metrics sampleCpu];
-    _mem = [_metrics sampleMemory];
-    _net = [_metrics sampleNetwork];
-    _details = [_metrics sampleDetails:[_popoverController detailsNeeded] primaryInterface:_net.primaryInterface];
-    _power = [_metrics readPowerFull:YES];
-    [self.services updateDetails:&_details power:&_power];
-    _thermalState = [NSProcessInfo processInfo].thermalState;
-    [self pushCpuSparklineSample];
-    [self pushNetSparklineSample];
-    [self refreshPopoverTelemetry];
+// What the panel and the window's page of readings show.
+- (void)sampleAll {
+    _samples.cpu = [_metrics sampleCpu];
+    _samples.memory = [_metrics sampleMemory];
+    _samples.network = [_metrics sampleNetwork];
+    _samples.power = [_metrics readPowerFull:YES];
+    _samples.thermal = [NSProcessInfo processInfo].thermalState;
+    [self.services updateSamples:&_samples];
 }
 
-#pragma mark - Status Items & Menus
+#pragma mark - Status items
 
 - (void)buildStatusBarAndPopover {
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
@@ -208,43 +167,13 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     self.popover.behavior = NSPopoverBehaviorTransient;
     self.popover.animates = YES;
     self.popover.delegate = self;
-    self.popover.contentViewController = _popoverController;
-    _popoverController.owningPopover = self.popover;
-}
-
-// The one More menu, grouped as an app menu: about, updates, customizing, quit.
-- (void)buildMoreMenu {
-    self.moreMenu = [[NSMenu alloc] initWithTitle:@""];
-    self.moreMenu.autoenablesItems = NO;
-    NSMenuItem *(^add)(NSString *, SEL, NSString *) = ^NSMenuItem *(NSString *title, SEL action, NSString *key) {
-        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:key];
-        item.target = self;
-        item.accessibilityIdentifier = [@"menu." stringByAppendingString:[NSStringFromSelector(action) stringByReplacingOccurrencesOfString:@":" withString:@""]];
-        [self.moreMenu addItem:item];
-        return item;
-    };
-    add([NSString stringWithFormat:L(@"about.menu"), NSProcessInfo.processInfo.processName], @selector(showAbout:), @"");
-    [self.moreMenu addItem:[NSMenuItem separatorItem]];
-    if (_platformUpdater) {
-        _updateMenuItem = add(L(@"update.check"), @selector(handleUpdateAction:), @"");
-        add(L(@"menu.changelog"), @selector(showChangelog:), @"");
-    }
-    if (_toolUpdater) {
-        _toolUpdateMenuItem = add(@"", @selector(showToolUpdate:), @"");
-        _toolUpdateMenuItem.hidden = YES;
-    }
-    if (_platformUpdater) [self.moreMenu addItem:[NSMenuItem separatorItem]];
-    add(L(@"menu.customize"), @selector(openCustomizeFromMenu:), @",");
-    add(L(@"menu.onboarding"), @selector(replayOnboardingFromMenu:), @"");
-    add(L(@"menu.feedback"), @selector(reportProblemFromMenu:), @"");
-    [self.moreMenu addItem:[NSMenuItem separatorItem]];
-    add(L(@"app.quit"), @selector(quitApp:), @"q");
+    self.popover.contentViewController = self.services.panelController;
 }
 
 - (void)rebuildControlItems {
     if (!_controlItems) _controlItems = [NSMutableDictionary dictionary];
     for (ErhaiControl *control in _controls) {
-        BOOL wanted = [_store control:control.identifier inBar:YES];
+        BOOL wanted = [_store controlInBar:control.identifier];
         NSStatusItem *item = _controlItems[control.identifier];
         if (wanted && !item) {
             item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
@@ -274,25 +203,11 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 }
 
 - (void)controlChanged {
-    [_popoverController updateControls];
+    [self.services controlsChanged];
     [self refreshControlItems];
 }
 
-#pragma mark - Sparklines & Bar Image
-
-- (void)pushCpuSparklineSample {
-    if (!_cpu.valid) return;
-    erhai_sparkline_push(_cpuHistory, kErhaiSparklineCap, &_cpuHistoryCount, erhai_clamp_percent(_cpu.totalPercent));
-}
-
-- (void)pushNetSparklineSample {
-    if (!_net.valid) return;
-    unsigned rxCount = _netHistoryCount;
-    unsigned txCount = _netHistoryCount;
-    erhai_sparkline_push(_rxHistory, kErhaiSparklineCap, &rxCount, (double)_net.rxBytesPerSec);
-    erhai_sparkline_push(_txHistory, kErhaiSparklineCap, &txCount, (double)_net.txBytesPerSec);
-    _netHistoryCount = rxCount;
-}
+#pragma mark - Bar image
 
 - (void)observeValueForKeyPath:(NSString *)keyPath
                       ofObject:(id)object
@@ -312,8 +227,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
 - (void)onScreenParametersChange:(NSNotification *)notification {
     (void)notification;
-    [_metrics displayChanged];
-    [_popoverController fitBelowButton:self.statusItem.button];
+    [self fitPanel];
     if ([self isSuspended]) return;
     [self updateStatusBarImage];
 }
@@ -325,7 +239,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     ErhaiPrefs prefs = _store.prefs;
     _barRenderer.pianoText = self.services.barText;
     _barRenderer.pianoWidthSample = self.services.barWidthSample;
-    NSString *sig = [_barRenderer signatureForPrefs:prefs cpu:_cpu memory:_mem network:_net power:_power];
+    NSString *sig = [_barRenderer signatureForPrefs:prefs cpu:_samples.cpu memory:_samples.memory network:_samples.network power:_samples.power];
     NSAppearance *appearance = btn.effectiveAppearance ?: [NSAppearance currentDrawingAppearance];
     NSAppearanceName appearanceName = appearance.name ?: @"";
     CGFloat scale = btn.window.backingScaleFactor;
@@ -341,10 +255,10 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
     CGFloat newWidth = 0.0;
     CGImageRef cgImg = [_barRenderer createBarCGImageForPrefs:prefs
-                                                          cpu:_cpu
-                                                       memory:_mem
-                                                      network:_net
-                                                        power:_power
+                                                          cpu:_samples.cpu
+                                                       memory:_samples.memory
+                                                      network:_samples.network
+                                                        power:_samples.power
                                                    appearance:appearance
                                                         scale:scale
                                                      outWidth:&newWidth];
@@ -366,27 +280,15 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     CGImageRelease(cgImg);
 }
 
-- (void)refreshPopoverTelemetry {
-    [_popoverController updatePianoState:self.services.liveState];
-    [_popoverController updateWithCpu:_cpu
-                         cpuSparkline:_cpuHistory
-                             cpuCount:_cpuHistoryCount
-                               memory:_mem
-                              details:_details
-                              network:_net
-                          rxSparkline:_rxHistory
-                          txSparkline:_txHistory
-                             netCount:_netHistoryCount
-                                power:_power
-                         thermalState:_thermalState];
+// The height below the menu bar, less the popover's arrow and a margin.
+- (void)fitPanel {
+    NSScreen *screen = self.statusItem.button.window.screen ?: NSScreen.mainScreen;
+    if (screen) [self.services fitPanel:NSHeight(screen.visibleFrame) - 28.0];
 }
 
-- (void)refreshPopoverBootSwitch {
-    ErhaiBootSwitchSpec *spec = _profile.bootSwitch;
-    if (!spec || !_store.prefs.flags[ErhaiFlagPanelBootSwitch]) return;
-    PianoBootState *state = [self.services bootState];
-    _popoverController.bootStatus = state.status;
-    [_popoverController updateBootTargets:ErhaiBootTargetsPresent(spec, state) pendingLabel:state.pending];
+- (void)refreshBoot {
+    self.bootState = _profile.bootSwitch ? [self.services readBootState] : nil;
+    self.bootTargets = self.bootState ? ErhaiBootTargetsPresent(_profile.bootSwitch, self.bootState) : @[];
 }
 
 - (NSString *)installedVersion {
@@ -394,40 +296,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 }
 
 - (void)refreshUpdateState {
-    switch (_platformUpdater.state) {
-        case ErhaiUpdateStateIdle:
-            _updateMenuItem.title = L(@"update.check");
-            _updateMenuItem.enabled = YES;
-            break;
-        case ErhaiUpdateStateChecking:
-            _updateMenuItem.title = L(@"update.checking");
-            _updateMenuItem.enabled = NO;
-            break;
-        case ErhaiUpdateStateUpToDate:
-            _updateMenuItem.title = L(@"update.upToDate");
-            _updateMenuItem.enabled = YES;
-            break;
-        case ErhaiUpdateStateAvailable:
-            _updateMenuItem.title = [NSString stringWithFormat:L(@"update.available"),
-                                     _platformUpdater.latestAvailableVersion ?: @""];
-            _updateMenuItem.enabled = YES;
-            break;
-        case ErhaiUpdateStateFailed:
-            _updateMenuItem.title = L(@"update.failed");
-            _updateMenuItem.enabled = YES;
-            break;
-    }
     NSString *latest = _platformUpdater.latestAvailableVersion;
-    [self.services showUpdateCheck:_platformUpdater.state
-                           version:latest.length ? latest : [self installedVersion]];
-    [_popoverController updatePlatformRelease:_platformUpdater.state
-                                latestVersion:_platformUpdater.latestAvailableVersion];
-    BOOL toolUpdate = _toolUpdater.state == ErhaiUpdateStateAvailable;
-    _toolUpdateMenuItem.hidden = !toolUpdate;
-    if (toolUpdate) {
-        _toolUpdateMenuItem.title = [NSString stringWithFormat:L(@"update.to"), _toolUpdater.latestAvailableVersion];
-    }
-    [_popoverController setToolUpdateAvailable:toolUpdate];
+    [self.services showUpdateCheck:_platformUpdater.state version:latest.length ? latest : [self installedVersion]];
 }
 
 #pragma mark - Timers, Power Sources, and Zero-Wakeup Sleep Lifecycle
@@ -458,16 +328,14 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         return;
     }
     [self attachLimitedPowerSource];
-    if (_popoverOpen) [self sampleAllForPanel];
+    if (self.services.watching) [self sampleAll];
     else [self sampleForBar];
     [self updateStatusBarImage];
 }
 
 - (void)applyThermalStateChange {
-    _thermalState = [NSProcessInfo processInfo].thermalState;
-    if (_popoverOpen) {
-        [self refreshPopoverTelemetry];
-    }
+    _samples.thermal = [NSProcessInfo processInfo].thermalState;
+    if (self.services.watching) [self.services updateSamples:&_samples];
 }
 
 - (void)onThermalChange:(NSNotification *)n {
@@ -482,28 +350,19 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
 - (void)handleLimitedPowerEvent {
     if ([self isSuspended]) return;
-    _power = [_metrics readPowerFull:_popoverOpen];
-    [self.services updateDetails:&_details power:&_power];
+    _samples.power = [_metrics readPowerFull:self.services.watching];
+    [self.services updateSamples:&_samples];
     [self updateStatusBarImage];
-    if (_popoverOpen) {
-        [self refreshPopoverTelemetry];
-    }
 }
 
 // What the menu bar shows and has no sample of yet, or every tick.
 - (void)sampleForBar {
     ErhaiPrefs prefs = _store.prefs;
-    if (prefs.flags[ErhaiFlagBarCpu]) {
-        _cpu = [_metrics sampleCpu];
-        [self pushCpuSparklineSample];
-    }
-    if (prefs.flags[ErhaiFlagBarMemory]) _mem = [_metrics sampleMemory];
-    if (prefs.flags[ErhaiFlagBarNetwork]) {
-        _net = [_metrics sampleNetwork];
-        [self pushNetSparklineSample];
-    }
-    _power = [_metrics readPowerFull:NO];
-    [self.services updateDetails:&_details power:&_power];
+    if (prefs.flags[ErhaiFlagBarCpu]) _samples.cpu = [_metrics sampleCpu];
+    if (prefs.flags[ErhaiFlagBarMemory]) _samples.memory = [_metrics sampleMemory];
+    if (prefs.flags[ErhaiFlagBarNetwork]) _samples.network = [_metrics sampleNetwork];
+    _samples.power = [_metrics readPowerFull:self.services.watching];
+    [self.services updateSamples:&_samples];
 }
 
 #pragma mark - Popover Opening & NSPopoverDelegate
@@ -512,19 +371,6 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     (void)sender;
     NSStatusBarButton *btn = self.statusItem.button;
     if (!btn) return;
-
-    self.popover.behavior = NSPopoverBehaviorTransient;
-
-    NSEvent *ev = [NSApp currentEvent];
-    BOOL isRightClick = ev.type == NSEventTypeRightMouseDown ||
-                        (ev.type == NSEventTypeLeftMouseDown && (ev.modifierFlags & NSEventModifierFlagControl));
-    if (isRightClick) {
-        if (self.popover.shown) {
-            [self.popover performClose:nil];
-        }
-        [self popoverRequestShowMoreMenuFromView:btn];
-        return;
-    }
 
     if (self.popover.shown) {
         [self.popover performClose:nil];
@@ -535,71 +381,96 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
             return;
         }
         [NSApp activateIgnoringOtherApps:YES];
-        [_popoverController fitBelowButton:btn];
+        [self fitPanel];
         [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
     }
 }
 
 - (void)popoverWillShow:(NSNotification *)notification {
     (void)notification;
-    _popoverOpen = YES;
     for (ErhaiControl *control in _controls) [control refresh];
     [self.services setPanelOpen:YES];
-    [self refreshPopoverBootSwitch];
     [self refreshUpdateState];
-    [_popoverController updatePianoState:self.services.liveState];
-    [_toolUpdater checkIfDue];
     [_platformUpdater checkIfDue];
 }
 
 - (void)popoverWillClose:(NSNotification *)notification {
     (void)notification;
     // A thermal notification may already be queued when AppKit starts the closing animation.
-    _popoverOpen = NO;
     [self.services setPanelOpen:NO];
 }
 
 - (void)popoverDidClose:(NSNotification *)notification {
     (void)notification;
     _lastPopoverCloseTick = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    if (_popoverController.isCustomizeMode) {
-        _popoverController.customizeMode = NO;
-    }
 }
 
-#pragma mark - ErhaiStatusPopoverDelegate & Menu Actions
+#pragma mark - PianoPanelHost
 
-// After the store changed: the menu bar, its control items, the timers and the panel follow it.
+- (void)closePanel {
+    if (self.popover.shown) [self.popover performClose:nil];
+}
+
+- (void)openURL:(NSURL *)url {
+    [[NSWorkspace sharedWorkspace] openURL:url];
+}
+
+- (void)quit {
+    [NSApp terminate:nil];
+}
+
+// After the store changed: the menu bar, its control items and the clock follow it.
 - (void)prefsChanged {
     [self sampleForBar];
-    [self refreshPopoverBootSwitch];
     [self rebuildControlItems];
     for (ErhaiControl *control in _controls) [control refresh];
-    [_popoverController prefsChanged];
     [self updateStatusBarImage];
     [self.services setClosedInterval:_store.prefs.refreshSec];
 }
 
-- (void)popoverNeedsDetails {
-    if (!_popoverOpen) return;
-    _details = [_metrics sampleDetails:[_popoverController detailsNeeded] primaryInterface:_net.primaryInterface];
-    [self.services updateDetails:&_details power:&_power];
-    [self refreshPopoverTelemetry];
+- (BOOL)flagOn:(ErhaiFlag)flag {
+    return _store.prefs.flags[flag];
 }
 
-- (void)popoverDidChangePrefs:(ErhaiPrefs)prefs {
+- (void)setFlag:(ErhaiFlag)flag on:(BOOL)on {
+    ErhaiPrefs prefs = _store.prefs;
+    prefs.flags[flag] = on;
     [_store save:prefs];
     [self prefsChanged];
 }
 
-- (void)popoverDidPlaceControl:(ErhaiControl *)control inBar:(BOOL)bar shown:(BOOL)shown {
-    [_store setControl:control.identifier inBar:bar shown:shown];
+- (double)refreshSeconds {
+    return _store.prefs.refreshSec;
+}
+
+- (void)setRefreshSeconds:(double)seconds {
+    ErhaiPrefs prefs = _store.prefs;
+    prefs.refreshSec = seconds;
+    [_store save:prefs];
     [self prefsChanged];
 }
 
-- (void)popoverDidResetPrefs {
+- (BOOL)controlInBar:(ErhaiControl *)control {
+    return [_store controlInBar:control.identifier];
+}
+
+- (void)setControl:(ErhaiControl *)control inBar:(BOOL)shown {
+    [_store setControl:control.identifier inBar:shown];
+    [self prefsChanged];
+}
+
+- (void)resetPrefs {
     [_store reset];
     [self prefsChanged];
+}
+
+- (BOOL)launchesAtLogin {
+    return SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
+}
+
+- (void)setLaunchesAtLogin:(BOOL)enabled {
+    NSString *error = [self.services loginEnabled:enabled];
+    if (error) [self showAlert:L(@"login.errorTitle") text:error];
 }
 
 // A dialog and its buttons, in their order, are found by these names (piano-gui-checks/verify_monitor_controls.py).
@@ -612,7 +483,7 @@ static void nameDialog(NSAlert *alert, NSString *name, NSArray<NSString *> *butt
 }
 
 - (void)showAlert:(NSString *)title text:(NSString *)text {
-    if (self.popover.shown) [self.popover performClose:nil];
+    [self closePanel];
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleWarning;
     alert.messageText = title;
@@ -623,32 +494,13 @@ static void nameDialog(NSAlert *alert, NSString *name, NSArray<NSString *> *butt
     [alert runModal];
 }
 
-- (void)popoverRequestLaunchAtLogin:(BOOL)enabled {
-    NSString *error = [self.services loginEnabled:enabled];
-    if (error) [self showAlert:L(@"login.errorTitle") text:error];
-    _popoverController.launchAtLogin = SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
-}
-
-// The author pill opens the project of the author it names.
-- (void)popoverRequestOpenProjectURL {
-    NSURL *url = _profile.platformURL ?: _toolURL;
-    if (url) [[NSWorkspace sharedWorkspace] openURL:url];
-}
-
-- (void)popoverRequestShowChangelog {
-    if (!_platformUpdater) return;
-    if (self.popover.shown) [self.popover performClose:nil];
+- (void)showChangelog {
+    [self closePanel];
     [_platformUpdater showChangelogPanel];
 }
 
-- (void)popoverRequestShowMoreMenuFromView:(NSView *)anchorView {
-    [self refreshUpdateState];
-    NSPoint pt = NSMakePoint(0.0, anchorView.bounds.size.height + 4.0);
-    [self.moreMenu popUpMenuPositioningItem:nil atLocation:pt inView:anchorView];
-}
-
-- (void)popoverRequestBoot:(ErhaiBootTarget *)target {
-    if (self.popover.shown) [self.popover performClose:nil];
+- (void)askToBoot:(ErhaiBootTarget *)target {
+    [self closePanel];
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
     alert.messageText = [NSString stringWithFormat:L(@"switch.confirmTitle"), target.label];
@@ -669,46 +521,13 @@ static void nameDialog(NSAlert *alert, NSString *name, NSArray<NSString *> *butt
     if (response != NSAlertFirstButtonReturn && response != NSAlertThirdButtonReturn) return;
     NSString *err = [self.services performBoot:target.identifier persistent:response == NSAlertThirdButtonReturn];
     if (err) [self showAlert:L(@"switch.errorTitle") text:err];
+    [self refreshBoot];
 }
 
-- (void)popoverRequestToggleChargeLimit:(BOOL)enabled {
-    [self.services setChargeLimit:enabled];
-    [_popoverController updatePianoState:self.services.liveState];
-}
-
-- (void)popoverRequestSetLidSleepOnBattery:(BOOL)sleepOnBattery {
-    [self.services setLidSleepOnBattery:sleepOnBattery];
-    [_popoverController updatePianoState:self.services.liveState];
-}
-
-- (void)popoverRequestSetPowerKeyDisplayOff:(BOOL)displayOff {
-    [self.services setPowerKeyDisplayOff:displayOff];
-    [_popoverController updatePianoState:self.services.liveState];
-}
-
-- (void)popoverRequestSetAutoBrightness:(BOOL)enabled {
-    [self.services setAutoBrightness:enabled];
-    [_popoverController updatePianoState:self.services.liveState];
-}
-
-- (void)popoverRequestOpenLockScreenSettings {
-    if (self.popover.shown) [self.popover performClose:nil];
-    NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"];
-    if (url) [[NSWorkspace sharedWorkspace] openURL:url];
-}
-
-- (void)popoverRequestSetTorchLevel:(int)milliamps {
-    [self.services setTorchLevel:milliamps];
-    [_popoverController updatePianoState:self.services.liveState];
-}
-
-- (void)popoverRequestCheckUpdates {
+// The button says what comes of it; without a version to compare with there is nothing to ask.
+- (void)checkForUpdates {
     if (_platformUpdater) [_platformUpdater checkNow];
-    if (_toolUpdater) [_toolUpdater checkNow];
-}
-
-- (void)popoverRequestOpenURL:(NSURL *)url {
-    if (url) [[NSWorkspace sharedWorkspace] openURL:url];
+    else [self.services showUpdateCheck:ErhaiUpdateStateIdle version:nil];
 }
 
 - (NSPanel *)showStagingProgressPanelForVersion:(NSString *)version {
@@ -742,24 +561,25 @@ static void nameDialog(NSAlert *alert, NSString *name, NSArray<NSString *> *butt
     [content addSubview:bodyField];
 
     [panel center];
-    [panel makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    [panel makeKeyAndOrderFront:nil];
+    [panel orderFrontRegardless];   // macOS may refuse the activation
     return panel;
 }
 
-- (void)popoverRequestMaintUpgrade {
-    if (self.popover.shown) [self.popover performClose:nil];
-    _power = [_metrics readPowerFull:YES];
-    NSString *precheck = [self.services checkMaintUpgradeReadyWithBatteryPercent:_power.percent
-                                                                      hasBattery:_power.valid && _power.batteryInstalled
-                                                                            onAC:_power.online];
+- (void)askToUpgrade {
+    [self closePanel];
+    ErhaiPowerSample power = [_metrics readPowerFull:YES];
+    NSString *precheck = [self.services checkMaintUpgradeReadyWithBatteryPercent:power.percent
+                                                                      hasBattery:power.valid && power.batteryInstalled
+                                                                            onAC:power.online];
     if (precheck) {
         [self showAlert:L(@"upgrade.precheckTitle") text:precheck];
         return;
     }
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
-    NSArray<NSString *> *question = ErhaiUpgradeQuestion(_platformUpdater.state, self.services.liveState.updateAvailableText.length > 0,
+    NSArray<NSString *> *question = ErhaiUpgradeQuestion(_platformUpdater.state, self.services.updateOffered,
                                                          [self installedVersion]);
     alert.messageText = question[0];
     alert.informativeText = question[1];
@@ -810,139 +630,10 @@ static void nameDialog(NSAlert *alert, NSString *name, NSArray<NSString *> *butt
     }];
 }
 
-- (void)requestUpdate {
-    [self popoverRequestMaintUpgrade];
-}
-
-- (void)popoverRequestCancelPendingBoot {
+- (void)cancelPendingBoot {
     NSString *err = [self.services performBoot:_profile.bootSwitch.cancelValue persistent:NO];
     if (err) [self showAlert:L(@"switch.errorTitle") text:err];
-    [self refreshPopoverBootSwitch];
-}
-
-- (void)openCustomizeFromMenu:(id)sender {
-    (void)sender;
-    NSStatusBarButton *btn = self.statusItem.button;
-    if (!btn) return;
-    _popoverController.customizeMode = YES;
-    if (!self.popover.shown) {
-        [NSApp activateIgnoringOtherApps:YES];
-        [_popoverController fitBelowButton:btn];
-        [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
-    }
-}
-
-- (void)handleUpdateAction:(id)sender {
-    (void)sender;
-    if (_platformUpdater.state == ErhaiUpdateStateAvailable) {
-        [self popoverRequestShowChangelog];
-    } else {
-        [_platformUpdater checkNow];
-    }
-}
-
-- (void)handleControlCenterWirelessOTA {
-    BOOL hasUpdate = (_platformUpdater.state == ErhaiUpdateStateAvailable && _platformUpdater.latestAvailableVersion.length > 0) ||
-                     self.services.liveState.updateAvailableText.length > 0;
-    if (hasUpdate) {
-        [self popoverRequestMaintUpgrade];
-    } else if (_platformUpdater) {
-        [self popoverRequestCheckUpdates];
-    } else {
-        [self.services showUpdateCheck:ErhaiUpdateStateIdle version:nil];   // no version to compare with: the panel says so
-    }
-}
-
-- (void)replayOnboardingFromMenu:(id)sender {
-    (void)sender;
-    if (self.popover.shown) {
-        [self.popover performClose:nil];
-    }
-    [self.services presentOnboarding];
-}
-- (void)reportProblemFromMenu:(id)sender {
-    (void)sender;
-    if (self.popover.shown) {
-        [self.popover performClose:nil];
-    }
-    [self.services presentFeedback];
-}
-
-- (void)showChangelog:(id)sender {
-    (void)sender;
-    [self popoverRequestShowChangelog];
-}
-
-- (void)showToolUpdate:(id)sender {
-    (void)sender;
-    if (self.popover.shown) [self.popover performClose:nil];
-    [_toolUpdater showChangelogPanel];
-}
-
-- (void)showAbout:(id)sender {
-    (void)sender;
-    if (self.popover.shown) {
-        [self.popover performClose:nil];
-    }
-    NSMutableParagraphStyle *center = [[NSMutableParagraphStyle alloc] init];
-    center.alignment = NSTextAlignmentCenter;
-    center.lineSpacing = 3.0;
-    NSDictionary *base = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:11.5],
-        NSForegroundColorAttributeName: [NSColor labelColor],
-        NSParagraphStyleAttributeName: center,
-    };
-    NSMutableAttributedString *credits = [[NSMutableAttributedString alloc] init];
-    void (^text)(NSString *) = ^(NSString *s) {
-        [credits appendAttributedString:[[NSAttributedString alloc] initWithString:s attributes:base]];
-    };
-    void (^link)(NSString *, NSURL *) = ^(NSString *s, NSURL *url) {
-        NSMutableDictionary *attrs = [base mutableCopy];
-        if (url) attrs[NSLinkAttributeName] = url;
-        [credits appendAttributedString:[[NSAttributedString alloc] initWithString:s attributes:attrs]];
-    };
-
-    text([NSString stringWithFormat:@"爸爸的魔法工坊 · © lenzhang\n%@\n", L(@"about.license")]);
-    text(L(@"about.project"));
-    link([_toolURL.host stringByAppendingString:_toolURL.path], _toolURL);
-    text(@"\n\n");
-
-    text([L(@"about.profile") stringByAppendingString:@"\n"]);
-    if (!_profile.path) {
-        text(L(@"about.profile.generic"));
-    } else {
-        NSString *name = _profile.platformName ?: _profile.path;
-        text([[NSString stringWithFormat:L(@"about.profile.device"), _metrics.machineName, name] stringByAppendingString:@"\n"]);
-        if (_profile.platformVersion) {
-            text([[NSString stringWithFormat:@"%@ %@", name,
-                   ErhaiSystemVersionLabel(_profile.kernelVersion, _profile.platformVersion, _profile.platformCommit)] stringByAppendingString:@"\n"]);
-        }
-        if (_profile.platformAuthor) {
-            text([[NSString stringWithFormat:L(@"about.author"), _profile.platformAuthor] stringByAppendingString:@"\n"]);
-        }
-        if (_profile.platformURL) {
-            text(L(@"about.project"));
-            link([_profile.platformURL.host stringByAppendingString:_profile.platformURL.path], _profile.platformURL);
-            text(@"\n");
-        }
-        if (_profile.noticesURL) {
-            text(L(@"about.notices"));
-            link(L(@"about.noticesLink"), _profile.noticesURL);
-        }
-    }
-
-    NSMutableDictionary<NSAboutPanelOptionKey, id> *opts = [NSMutableDictionary dictionary];
-    opts[NSAboutPanelOptionApplicationName] = NSProcessInfo.processInfo.processName;
-    opts[NSAboutPanelOptionApplicationVersion] = ErhaiVersionLabel(_toolVersion, _toolCommit);
-    opts[NSAboutPanelOptionVersion] = @"";
-    opts[NSAboutPanelOptionCredits] = credits;
-    [NSApp activateIgnoringOtherApps:YES];
-    [NSApp orderFrontStandardAboutPanelWithOptions:opts];
-}
-
-- (void)quitApp:(id)sender {
-    (void)sender;
-    [NSApp terminate:nil];
+    [self refreshBoot];
 }
 
 @end

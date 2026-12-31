@@ -112,8 +112,7 @@ final class PianoOnboardingWindowController: NSObject, NSWindowDelegate {
 
     repositionWindow(win, animated: false)
     win.alphaValue = 0.0
-    win.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps: true)
+    win.pianoComeToFront()
 
     NSAnimationContext.runAnimationGroup { ctx in
       ctx.duration = 0.32
@@ -690,7 +689,7 @@ private struct PianoTouchStepView: View {
         ForEach(PianoTouchMode.allCases) { m in
           let active = store.touchMode == m
           Button {
-            store.selectTouchMode(m, showHUD: false)
+            store.selectTouchMode(m)
             celebrate(m)
           } label: {
             Label(m.title, systemImage: m.symbolName)
@@ -895,7 +894,7 @@ private struct PianoDisplayPowerStepView: View {
         ForEach(store.refreshPresets) { p in
           let sel = store.refreshPreset == p
           Button {
-            store.selectRefreshPreset(p, showHUD: false)
+            store.selectRefreshPreset(p, showHUD: true)
             onFeedback(p.fullTitle, p.subtitle, p.symbolName)
           } label: {
             VStack(spacing: 8) {

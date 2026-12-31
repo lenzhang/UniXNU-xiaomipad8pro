@@ -136,7 +136,7 @@ extern void IOHIDEventSetFloatValue(ErhaiHIDEventRef event, uint32_t field, doub
         IOPMAssertionRelease(_assertion);
         _assertion = 0;
     } else if (IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
-                                           (__bridge CFStringRef)NSProcessInfo.processInfo.processName, &_assertion) != kIOReturnSuccess) {
+                                           CFSTR("PianoMonitor Keep Awake"), &_assertion) != kIOReturnSuccess) {
         _assertion = 0;
     }
     [self changed];
