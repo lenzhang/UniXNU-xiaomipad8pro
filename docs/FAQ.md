@@ -15,6 +15,14 @@ Piano adaptation. See upstream/NOTICE-full-guide-1227.md and ../LICENSES/BSD-2-C
 - **更新到 `v1.3.3` 或更新版本（推荐）**：平板关机后按住「音量减 + 电源」进入 Fastboot，连上电脑，运行新版整包里的 `install.cmd` 或 `./install.sh`，在平板上选「更新」。以后开机会先显示启动菜单：预选 HyperOS，3 秒内点按 macOS 图标，或按音量键改选 macOS 再按电源键确认；什么都不做就进 HyperOS。`v1.3.3` 之后的版本还可以用键盘套的方向键和回车键。
 - **只回到 macOS**：下载 [`back-to-macos.img`](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.2/back-to-macos.img)，同样进入 Fastboot 并连上电脑，运行 `fastboot boot back-to-macos.img`。平板会自动重启回 macOS，默认系统也改回 macOS。
 
+**安装器说澎湃 OS 在 B 槽？** 官方更新总是装到没在用的那个槽，所以收过更新的平板常在 B 槽，而双系统要求它在 A 槽。安装器此时没有写入任何数据，按下面做：
+
+1. 回到澎湃 OS：错误页有「重启到澎湃 OS」就点它。没有这个按钮时，用电脑在 Fastboot 里运行 `fastboot --set-active=b && fastboot reboot`；若是电脑脚本拦下的，运行 `fastboot reboot` 即可。
+2. 在「系统更新」装一次官方更新。任何一次更新都会换到 A 槽；没有新版本时才需要本地刷入完整包。
+3. 重启后在桌面亮屏等 5 分钟，再重新运行安装脚本。
+
+只装 macOS 不用换槽：运行 `install.cmd --fix-slot-a` 或 `./install.sh --fix-slot-a`，之后澎湃 OS 无法启动。脚本若说 A 槽里有没完成的更新，先按上面第 1、2 步把更新装完，不要自己切换槽位：那时 A 槽的启动固件可能只写了一半。
+
 | 现象 | 原因与下一步 |
 | --- | --- |
 | 安装前为 B 槽 | A 槽启动文件可能属于其他 Android 版本，手动切槽不能让内核、厂商启动文件和 Android 系统匹配。请机主按匹配的小米恢复流程取得可启动且受支持的原厂 A 槽，启动一次再核查变量。没有对应流程就停止。 |

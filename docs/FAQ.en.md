@@ -15,6 +15,14 @@ Piano adaptation. See upstream/NOTICE-full-guide-1227.md and ../LICENSES/BSD-2-C
 - **Update to `v1.3.3` or newer (recommended).** With the tablet off, hold volume-down and power to enter Fastboot, connect the computer, run `install.cmd` or `./install.sh` from the new package and choose the update on the tablet. From then on every start shows the start menu with HyperOS preselected: within 3 seconds, tap the macOS icon, or choose macOS with the volume keys and confirm with the power button; if you do nothing, HyperOS starts. Versions newer than `v1.3.3` also take the arrow keys and Enter of the keyboard cover.
 - **Only return to macOS.** Download [`back-to-macos.img`](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.2/back-to-macos.img), enter Fastboot the same way and run `fastboot boot back-to-macos.img`. The tablet restarts into macOS by itself, and macOS is the default again.
 
+**The installer says HyperOS is in slot B?** An official update always goes to the slot that is not in use, so a tablet that has taken updates is often in slot B, and a dual boot needs it in slot A. The installer has written nothing at this point. Do this:
+
+1. Go back to HyperOS: tap "Reboot to Android" when the error screen has it. Without that button, run `fastboot --set-active=b && fastboot reboot` on a computer with the tablet in Fastboot; if the script on the computer stopped, `fastboot reboot` is enough.
+2. Install one official update in System update. Any update moves HyperOS to slot A; the full package is needed only when no update is offered.
+3. After the restart, wait 5 minutes on the desktop with the screen on, then run the install script again.
+
+macOS alone needs no move: run `install.cmd --fix-slot-a` or `./install.sh --fix-slot-a`; HyperOS will not start afterwards. If the script says that slot A holds an unfinished update, finish it first with steps 1 and 2 and do not switch slots yourself: the boot firmware in slot A may be only half written.
+
 | Observation | What it means and what to do |
 | --- | --- |
 | B before installation | The A boot set may belong to another Android version. A manual slot flip cannot make the kernel, vendor boot and Android system match. Have the owner establish a supported, bootable stock A through the matching Xiaomi recovery procedure, boot it and recheck the variables. Without that procedure, stop. |
