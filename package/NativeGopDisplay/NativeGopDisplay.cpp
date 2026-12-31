@@ -7321,12 +7321,12 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
                 if (refusal == Reason::lease && !directProducerReady(job))
                     stale = true;
             }
-            if (refusal == Reason::format && __atomic_load_n(&fDirectRefused[unsigned(refusal)], __ATOMIC_RELAXED) < 8) {
+            if (refusal == Reason::format && __atomic_load_n(&fDirectRefused[unsigned(refusal)], __ATOMIC_RELAXED) < 8) [&]() __attribute__((noinline)) {
                 const char *layout = s.layout == Layout::linear ? "linear" : s.layout == Layout::tiled ? "tiled" :
                                      s.layout == Layout::compressed ? "compressed" : "unverified";
                 GOPLOG("direct scanout format refusal: IOSurface %#x %ux%u planes %u, %s, element %u, offset %llu row %llu\n",
                        ioSurfacePixelFormat(base), s.width, s.height, s.planes, layout, s.bytesPerElement, s.offset, s.rowBytes);
-            }
+            }();
         }
         if (refusal == Reason::lease)
             recordDirectLeaseFailure(leaseDiagnostic, base, memory, leasePixels);

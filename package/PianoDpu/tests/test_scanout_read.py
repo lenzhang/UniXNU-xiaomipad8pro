@@ -7,11 +7,12 @@ import tempfile
 
 package = Path(__file__).resolve().parents[1]
 source = (package / "DpuFlip.cpp").read_text()
+flipper = (package / "DpuFlip.h").read_text()
 
 
-def body(signature, end="\n}"):
-    start = source.index(signature)
-    return source[start:source.index(end, start) + len(end)]
+def body(signature, end="\n}", text=source):
+    start = text.index(signature)
+    return text[start:text.index(end, start) + len(end)]
 
 
 fixture = r"""
@@ -48,6 +49,7 @@ struct {
   smmu::Slots slots;
   bool directUncertain = false;
   bool needsNativeCopy() const { return false; }
+""" + body("  uint32_t slotBase(unsigned slot)", "\n", flipper) + r"""
 } gFlipper;
 """ + body("struct Cookie {", "\n};") + r"""
 int freed = 0;
@@ -131,10 +133,23 @@ int main()
   assert(scanoutRead(&read, &d) == kIOReturnBusy && d.busy == PianoDpuScanoutBusy::changed);
   assert(scanoutRead(&read, &d) == kIOReturnSuccess && read.error == 42 && ctx.held->references == 1);
   gFlipper.current.ubwc = false;
+  {   // A scaled desktop larger than a window of the panel's own frames is mapped in the wide view: the offset is still the surface's.
+    auto &shown = slots.slot[slots.shown];
+    const auto pages = shown.pages;
+    const auto target = gFlipper.current;
+    shown.pages = smmu::kSlotPages + 1;
+    gFlipper.current.base = smmu::mappingIova(unsigned(slots.shown), shown.pages) + 64;
+    assert(gFlipper.current.base != target.base);
+    PianoDpuScanoutRequest wide{[](void *, const OSObject *, IOMemoryMap *map, uint64_t offset, uint32_t) {
+      return map && offset == 64 ? 0 : 7; }, nullptr, 9};
+    assert(scanoutRead(&wide, nullptr) == kIOReturnSuccess && !wide.error);
+    shown.pages = pages;
+    gFlipper.current = target;
+  }
   slots.pending = 1;
   assert(scanoutRead(&read, &d) == kIOReturnNotReadable && ctx.calls == 9);
   gHw.surfaceRelease(ctx.held);
-  assert(next.map.releases == 2 && next.completes == 1 && replacement.releases == 1 && freed == 2);
+  assert(next.map.releases == 3 && next.completes == 1 && replacement.releases == 1 && freed == 2);
   puts("scanoutRead: 12 cases, two pins retired once each");
 }
 """
