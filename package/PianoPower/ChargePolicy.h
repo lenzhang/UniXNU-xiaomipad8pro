@@ -262,6 +262,7 @@ typedef struct {
     uint8_t pps_contract_revoked; /* mode 2 saw a revocation before this decision, even if UCSI has since resolved it */
     uint8_t contract_protocol;    /* 1=fixed, 2=PPS; decoded using the selected raw PDO */
     uint8_t rdo_object;           /* PIANO_CHG_IN_PD_UNMAPPED: the RDO's object position (1-7) */
+    uint32_t pd_rdo;              /* the same: the RDO itself */
     uint32_t safety;              /* SAFE_*: valid and safe, not absence of a driver */
     uint32_t faults;              /* nonzero confirmed prohibited state (wet/ISC/SOA), not missing data */
 } PianoChargeInput;

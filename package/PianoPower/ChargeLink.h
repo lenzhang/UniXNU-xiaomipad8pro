@@ -353,6 +353,7 @@ class ChargeLink {
       if (object) {
         x.valid |= PIANO_CHG_IN_PD_UNMAPPED;
         x.rdo_object = uint8_t(object);
+        x.pd_rdo = v.contract->rdo;
       }
     }
     if (v.contract) x.contract_observing = v.contract->linked && !v.contract->quarantined &&

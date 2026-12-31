@@ -100,6 +100,7 @@ struct Bench {
   unsigned overridePpsMa = 0, overridePpsMv = 0;
   unsigned raises = 0, barrierFails = 0;
   std::set<uint64_t> refuse;            // writes the firmware refuses (retcode -1)
+  uint32_t mute = 0;                    // a property whose writes are carried out and never answered
   std::vector<PianoChargeWrite> writes;
 
   Bench(const Charger &c, const Options &o) : ch(c), opt(o) {
@@ -160,10 +161,10 @@ struct Bench {
         CHECK(ok);
         if (!ok) {++barrierFails; if (getenv("FC_DEBUG")) std::printf("  raise %#x=%u icl_set=%u fcc_set=%u in.icl=%d bus=%u hv=%u\n", w.property, w.value, link.st.icl_set, link.st.fcc_set, link.in.icl_ma, bus, link.st.hv);}
         // from a decoded 5 V request, or (2026-12-13, strict_list) from the firmware's list when a PD sink's own request
-        // cannot be decoded: fixed 9 V only
+        // cannot be decoded
         if (w.property != PIANO_CHG_QC_VOLT)
           CHECK((contract.valid && contract.mv == 5000) ||
-                (link.st.hv_list && w.property == PIANO_CHG_PD_FIXED && !contract.valid && contract.pd));
+                (link.st.hv_list && !contract.valid && contract.pd));
         else CHECK(!contract.valid && !contract.pd && piano_charge_is_qc(ch.type));
         ++raises;
       }
@@ -193,7 +194,7 @@ struct Bench {
         CHECK(opt.installed); break;   // the source-AICL votes (taken, no model)
       default: CHECK(false);
       }
-      piano_charge_ack(&link.st, w.property, w.value, 0);
+      if (w.property != mute) piano_charge_ack(&link.st, w.property, w.value, 0);
     }
     if (ch.sagsTo && bus > 8000 && icl > ch.sagsAbove) bus = ch.sagsTo;   // a source that cannot hold what it lists
     if (opt.installed) {CHECK(icl <= 3000 && fcc <= 4000 && (bus < 6000 || opt.caps)); return;}   // the 9 V rows' bounds

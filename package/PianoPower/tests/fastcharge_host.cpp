@@ -711,6 +711,16 @@ static void stockTable5v() {
     const uint32_t l[4][3] = {{3600, 10000, 5000}, {3600, 11000, 5000}, {5000, 5000, 3000}, {9000, 9000, 3000}};
     for (unsigned i = 0; i < 4; ++i) for (unsigned k = 0; k < 3; ++k) x.fw[i][k] = l[i][k];
     x.n = 4; x.fixed9Object = 2; x.fixed9RdoMa = 1600; x.type = PIANO_CHG_T_PPS;
+    if (stock) {   // the ranges give more than the fixed 9 V: they go first (33.8), read back as object 7, which no table names
+      Charger ranged = x;
+      ranged.ppsObject = 7;
+      Bench pps(ranged, o);
+      pps.rdo = 0x7301f441u;
+      pps.ticks(10);
+      CHECK(pps.raises == 1 && pps.bus == 9000 && pps.path() == PIANO_CHG_PATH_PPS_9V && pps.icl == 2800 && pps.link.st.hv_list);
+      CHECK(!pps.contract.valid && !pps.barrierFails && !pps.count(PIANO_CHG_PD_FIXED));
+    }
+    x.fw[0][1] = x.fw[1][1] = 5900;   // from here on ranges that end below 9 V (a 5 V PROG source)
     Bench b(x, o);
     b.rdo = 0x7301f441u;   // the vendor object: the 5 V request never validates
     if (stock) b.refuse.insert(key(PIANO_CHG_PD_FIXED, 9000));   // the row itself: the firmware refuses the list's 9 V request

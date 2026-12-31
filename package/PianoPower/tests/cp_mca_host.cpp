@@ -850,6 +850,12 @@ struct Charger {
         busMv = 8918;
         rdo = listed == 3 ? 0x230280a0 : 0x2304b12c;
       }
+      if (w.property == PIANO_MCA_PPS && w.value >> 16 == 450) {   // the buck's PPS 9 V: object 7 again, as this source always reads
+        CHECK(!plan.owns_volt);
+        asked9 = true;
+        busMv = 8918;
+        rdo = 7u << 28 | 450u << 9 | (w.value & 0xffff);
+      }
       piano_charge_ack(&buck.st, w.property, w.value, 0);
     }
   }
@@ -990,10 +996,10 @@ void unauthenticatedPps() {
   b.now += 8001;
   CHECK(!proof(true, false, 0));
 
-  // the buck was quicker: the pump starts from its fixed 9 V
+  // the buck was quicker: the pump starts from its 9 V, whose request the RDO names and no table does
   Charger late(kOpenPps, 3, 0x7301f464, false);
   for (unsigned i = 0; i < 25; ++i) {late.now += 199; late.cycle(); late.publish(); late.policy();}
-  CHECK(late.asked9 && late.contract.valid && late.contract.mv == 9000);
+  CHECK(late.asked9 && !late.contract.valid && (late.contract.rdo >> 9 & 0x7ff) * 20 == 9000 && late.buck.st.hv == PIANO_CHG_HV_ON);
   late.run(30);
   CHECK(late.started && late.state.state == PIANO_CPS_CC && late.maxMa == 4100);
 

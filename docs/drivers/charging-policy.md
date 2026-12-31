@@ -1760,8 +1760,14 @@ this firmware the RDO says 1600. No measurement or power figure was found in tha
    below 1600. After 480 s the whole current is tried again, in place. A replug forgets it.
 6. The codec lets the current word through only for type 10, VERIFY_PROCESS 0, above 1600 and at most 3000 mA.
 
-An RDO above 1600 mA that comes without our asking now counts as well (it was cut to 1600). A session whose 5 V request could not be decoded
-(`strict_list`, 9 V from the firmware's list) stays at 1600 mA and asks nothing.
+An RDO above 1600 mA that comes without our asking now counts as well (it was cut to 1600).
+
+**A request no table names** (`strict_list`). The Xiaomi charger after MiPPS lists its ranges first (3.6-10 V and 3.6-11 V 5 A, 5 V 3 A, 9 V 3 A) and
+stands on RDO `0x7301f441`, object 7 (captured 2026-12-13, `fixtures/xiaomi_orig_pad1_20261213.h`). That was the case that got 1600 mA from the fixed 9 V only.
+Now its range is asked for 9 V 3000 mA first, by rule 4. The session rests on the answer to the write and on the bus; the input passes 1600 mA only once
+the raw RDO reads 9 V as a PPS request (20 mV and 50 mA steps; the captured one reads 5000 mV 3250 mA so), and never beyond its current. No such RDO within
+10 s, a refusal, or 8 s without an answer: 5 V, then the fixed 9 V at 1600 mA for the rest of the attach. That this charger's RDO will read
+`0x70038xxx` for 9 V is **inferred**. The pump starts from this 9 V directly, as from a decoded one.
 
 **Open, for the owner:** a PPS source whose fixed 9 V says 3 A but whose PPS object does not reach 9 V or gives less than 1600 mA. Its RDO can only
 say 1600 mA. Drawing more than the RDO names but less than the object lists would be a change of one line. The risk: the source may count
@@ -1840,6 +1846,7 @@ All in `package/PianoPower/tests`, run by `run-charge-host.sh` unless marked.
 |---|---|
 | Warm band, 15-45 °C window, cold stop | `policy_host` `stockTemperatureRows`, `testThermal`; `fastcharge_host`; `charge_parity_host` |
 | 1600 / 2500 mA at 9 V (33.2) | `qc_buck_host` `fixedMoreCurrent` (followed, ignored, refused, sag by steps and the whole again, replug, skin, codec bounds), `pdSelection` (which object, PPS refused), `pumpHandover`; `power_buck_health_stress_host` |
+| 1600 mA for the Xiaomi charger's list (33.2) | `xiaomi_orig_replay_host` `ppsNine` (the captured charger: read back, never read back, refused, renewal refused, after our own 5 V); `direct_supply_host` `listed`; `fastcharge_host` `stockTable5v`; the pump's start from it: `pump_route_host` `droop`, `cp_mca_host` |
 | 5 V and the 4400 float at full; the drain in a hold (33.8) | `direct_supply_host` (fails with the policy before it) |
 | 5 V steps and the `0x2012` wait | `policy_host` `source_current_at_once` (fails with the policy before it); `power_buck_health_stress_host` `sourceCeilings`, `sourceSag` |
 | 15 / 60 s before 9 V, "blocked" | `policy_host` `testNineVolt`, `testContractSession`; `pps_buck_hv2_audit_host`; `qc_buck_host` |
@@ -1902,6 +1909,8 @@ carry the same current with more loss in the buck, so the request stays 9 V.
 `direct_supply` in `ChargePolicy.c` is the one condition: the charge is off for one of these three reasons and nothing else is wrong. A hot or cold battery, a
 confirmed gauge alarm, a hot connector, a silent gauge and an administrator's stop withdraw 9 V and the float as before; the 4060 mV float from 48 °C is unchanged,
 also when that lets a fuller battery run down to it. The ceilings are unchanged: with the charge switch off the float is the voltage of the system rail, not a charge.
+The Xiaomi charger of the measurement takes the PPS row only through its undecodable list (33.2). From 35 °C on the skin stock's wired row holds the buck's input
+at 1800 mA: about 14.5 W for the system and the battery, still above most of the measured load, not above its peaks.
 PPS is renewed every 4 s; when it stops: 5 V, fixed 9 V at 1600 mA, and 5 V when that goes too (33.2). The pump comes back by its own rules.
 
 **macOS's "charging"** (`ChargingShown`, `BatteryMap.h`) starts at once and ends at once for full, the limit, a charge switched off and an unplug.
@@ -1917,6 +1926,6 @@ on the screen and more under load. The Linux port accepts the fall to 97 %; the 
 - 12 V: not possible (33.2).
 
 **To read on a tablet:** (a) charger in at 97-99 %, the pump ended: rung `PPS 9 V`, `icl=2800`, `fv=4480`, battery current above 0 in every line, one change of the status, to
-full. (b) The limit on at 99 %: `hold=1`, `fv=4480`, battery within about ±50 mA, the buck's input x 9 V x 0.9 about the system's power, the percentage the same after
+full. `icl=1800` instead means a skin of 35 °C or more; `icl=1600` with a fixed 9 V rung means the PPS request was refused or its RDO did not read 9 V: note the RDO. (b) The limit on at 99 %: `hold=1`, `fv=4480`, battery within about ±50 mA, the buck's input x 9 V x 0.9 about the system's power, the percentage the same after
 30 minutes. If the battery still gives current there, cause 2 is wrong: note `0x2007` and `0x2008` as read back. (c) A heavy load for 30 s, then idle: negative
 during it, back to 0 or above within some seconds. (d) Unplug in the tail: "not charging" at once.

@@ -32,6 +32,18 @@ static Charger ppsCharger(unsigned ppsMa = 3000)   // the Xiaomi charger as the 
     return c;
 }
 
+// The Xiaomi charger as its firmware reports it after MiPPS (fixtures/xiaomi_orig_pad1_20261213.h): the ranges first, and a request
+// in force, object 7, that no table names.
+static Charger xiaomiCharger()
+{
+    Charger c;
+    const uint32_t l[4][3] = {{3600, 10000, 5000}, {3600, 11000, 5000}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+    for (unsigned i = 0; i < 4; ++i) for (unsigned k = 0; k < 3; ++k) c.fw[i][k] = l[i][k];
+    c.n = 4; c.fixed9Object = 2; c.fixed9RdoMa = 1600; c.ppsObject = 7;
+    c.type = PIANO_CHG_T_PPS;
+    return c;
+}
+
 struct Tablet : Bench {
     static constexpr double kFullMah = 9200, kOhm = 0.04;
     double mah, loadMw = 9000, buckMw = 0;
@@ -40,8 +52,10 @@ struct Tablet : Bench {
     bool shown = false;
     ChargingShown status;
 
-    Tablet(const Charger &c, double percent, bool limit) : Bench(c, product())
+    static Options options(bool canon) {Options o = product(); o.canon = canon; return o;}
+    Tablet(const Charger &c, double percent, bool limit) : Bench(c, options(c.ppsObject == 7))
     {
+        if (c.ppsObject == 7) rdo = 0x7301f441u;
         link.cfg.source_max = 1;
         link.syncPpsOption(m);
         CHECK(!piano_charge_config_limit(&link.cfg, limit, 80, 75));
@@ -88,10 +102,10 @@ struct Tablet : Bench {
 };
 
 // Rule 1: while it charges, the battery takes current through every ordinary change of load, until it is full. Then rule 2.
-static void tail()
+static void tail(const Charger &source)
 {
     static const double loads[] = {9000, 14000, 11000, 13500, 9500, 12500};   // W, the owner's 9-14 W
-    Tablet t(ppsCharger(), 97, false);
+    Tablet t(source, 97, false);
     t.run(30);
     CHECK(t.path() == PIANO_CHG_PATH_PPS_9V && t.icl == 2800 && t.fv == 4480);
     t.mark();
@@ -112,10 +126,10 @@ static void tail()
 }
 
 // Rules 2 and 3: the limit switched on at 99 %, and reached at 80 %: the percentage stands still.
-static void held()
+static void held(const Charger &source)
 {
     for (double percent : {99.0, 80.0}) {
-        Tablet t(ppsCharger(), percent, percent < 90);
+        Tablet t(source, percent, percent < 90);
         t.run(30);
         if (percent > 90) {CHECK(t.enable); CHECK(!piano_charge_config_limit(&t.link.cfg, 1, 80, 75));}
         t.run(10);
@@ -135,9 +149,9 @@ static void held()
 }
 
 // Rule 3: a peak in the tail, and at full, is put back once it is over; the status does not flip for it.
-static void peaks()
+static void peaks(const Charger &source)
 {
-    Tablet t(ppsCharger(), 97, false);
+    Tablet t(source, 97, false);
     t.run(120);
     t.mark();
     CHECK(t.shown);
@@ -163,21 +177,21 @@ static void peaks()
 }
 
 // A charger that drops PPS in the tail: 5 V, its fixed 9 V, and 5 V when that goes too. The charge goes on meanwhile.
-static void dropped()
+static void dropped(const Charger &source)
 {
-    Tablet t(ppsCharger(), 97, false);
+    Tablet t(source, 97, false);
     t.run(60);
     CHECK(t.path() == PIANO_CHG_PATH_PPS_9V);
     t.refuse.insert(key(PIANO_CHG_PPS, piano_charge_pps_word(9000, 3000)));
     auto start = t.writes.size();
     t.run(60);
     CHECK(t.wrote(PIANO_CHG_PD_FIXED, 5000, start) && t.path() == PIANO_CHG_PATH_PD_9V && t.bus == 9000 && t.icl == 1600 && t.enable && !t.barrierFails);
-    t.ch.fixed9Object = 0; t.ch.n = 1; t.bus = 5000; t.rdo = fixedRdo(1, 3000);   // the source resets and offers 5 V alone
+    t.ch.fixed9Object = 0; t.ch.n = 1; t.ch.fw[0][0] = t.ch.fw[0][1] = 5000; t.ch.fw[0][2] = 3000; t.bus = 5000; t.rdo = fixedRdo(1, 3000);   // the source resets and offers 5 V alone
     start = t.writes.size();
     t.run(120);
     CHECK(t.bus == 5000 && t.enable && t.icl > 1600 && t.link.st.hv != PIANO_CHG_HV_ON && !t.wrote(PIANO_CHG_PD_FIXED, 9000, start));
     // the same while held: the system comes back to the charger at each step
-    Tablet h(ppsCharger(), 99, true);
+    Tablet h(source, 99, true);
     h.run(60);
     CHECK(h.link.st.hold && h.path() == PIANO_CHG_PATH_PPS_9V);
     h.refuse.insert(key(PIANO_CHG_PPS, piano_charge_pps_word(9000, 3000)));
@@ -186,10 +200,49 @@ static void dropped()
     CHECK(h.path() == PIANO_CHG_PATH_PD_9V && h.icl == 1600 && h.drains == 0 && !h.enable);
 }
 
-static void detach()
+// The Xiaomi charger's PPS 9 V: more than 1600 mA is drawn on the request read back and an answer, and never more than either names.
+static void listed()
+{
+    const uint32_t word = piano_charge_pps_word(9000, 3000);
+    {   // the request read back names less than was asked
+        Tablet t(xiaomiCharger(), 97, false);
+        t.overridePpsMa = 2000;
+        t.run(40);
+        CHECK(t.path() == PIANO_CHG_PATH_PPS_9V && t.bus == 9000 && t.icl == 2000);
+    }
+    {   // 9 V on the bus, but the request is never answered: not a contract; the fixed object instead
+        Tablet t(xiaomiCharger(), 97, false);
+        t.mute = PIANO_CHG_PPS;
+        for (unsigned s = 0; s < 60; ++s) {t.second(); CHECK(t.bus < 6000 || t.icl <= 1600);}
+        CHECK(t.path() == PIANO_CHG_PATH_PD_9V && t.icl == 1600 && !t.barrierFails);
+    }
+    {   // the renewal is refused: the way down begins with that answer, not at the end of the lease
+        Tablet t(xiaomiCharger(), 97, false);
+        t.run(40);
+        CHECK(t.icl == 2800);
+        t.refuse.insert(key(PIANO_CHG_PPS, word));
+        const auto start = t.writes.size();
+        for (unsigned s = 0; s < 6 && !t.count(PIANO_CHG_PPS, start); ++s) t.second();
+        CHECK(t.count(PIANO_CHG_PPS, start) == 1);
+        t.run(1);
+        CHECK(t.link.st.hv != PIANO_CHG_HV_ON);
+    }
+    {   // the renewals go unanswered: 8 s, then the same
+        Tablet t(xiaomiCharger(), 97, false);
+        t.run(40);
+        t.mute = PIANO_CHG_PPS;
+        const auto start = t.writes.size();
+        t.run(14);
+        CHECK(t.wrote(PIANO_CHG_PD_FIXED, 5000, start));
+        t.run(40);
+        CHECK(t.path() == PIANO_CHG_PATH_PD_9V && t.icl == 1600 && !t.barrierFails);
+    }
+}
+
+static void detach(const Charger &source)
 {
     for (bool limit : {false, true}) {
-        Tablet t(ppsCharger(), 97, limit);
+        Tablet t(source, 97, limit);
         t.run(60);
         CHECK(t.path() == PIANO_CHG_PATH_PPS_9V && t.shown == !limit);
         t.unplug();
@@ -203,9 +256,9 @@ static void detach()
 }
 
 // What else stops the charge still withdraws the voltage and the float: a rest is not a protection.
-static void protections()
+static void protections(const Charger &source)
 {
-    Tablet t(ppsCharger(), 99, true);
+    Tablet t(source, 99, true);
     t.run(60);
     CHECK(t.link.st.hold && t.bus == 9000 && t.fv == 4480);
     for (auto &g : t.packs) g.tempDeciC = 490;
@@ -276,12 +329,15 @@ static void shownWords()
 
 int main()
 {
-    tail();
-    held();
-    peaks();
-    dropped();
-    detach();
-    protections();
+    for (const Charger &source : {ppsCharger(), xiaomiCharger()}) {
+        tail(source);
+        held(source);
+        peaks(source);
+        dropped(source);
+        detach(source);
+        protections(source);
+    }
+    listed();
     ceiling();
     fixed();
     shownWords();

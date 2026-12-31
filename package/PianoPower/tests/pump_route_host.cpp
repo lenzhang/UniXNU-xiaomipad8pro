@@ -23,7 +23,7 @@ struct Rig : Bench {
   PianoCpState s{};
   PianoCpPlan p{};
   piano_cp_in d{};
-  bool vendor = false, plugged = true, pumpEnables = true, loseAcks = false, dropped = false;
+  bool vendor = false, readable = false, plugged = true, pumpEnables = true, loseAcks = false, dropped = false;
   int32_t lossMv = 60, stuckMv = 0, sourceMa = 6000, warmDc = 300, coolDc = 300, connDc = 300, cellMv = 3900, socPct = 40;
   uint32_t wordMv = 0, wordMa = 0, attach = 1, taken = 0;
   uint64_t ackMs = 0, stopMs = 0, attachedAt = 0, askedMs = 0, buckAt = 0;
@@ -156,7 +156,9 @@ struct Rig : Bench {
       CHECK(!volt || (!owned && !d.switching));        // the source moves only behind the off proof
       if (w.property == PIANO_CHG_ICL && owned) CHECK(w.value <= std::max<uint32_t>(pumpIclMa, 500));
     }
-    if (vendor && !p.owns_volt) rdo = kVendorRdo;      // whatever it is asked, this source's request stays unreadable
+    // this source's request is no object of the list whatever it is asked; readable: as a PPS request it still says what was asked
+    if (vendor && !p.owns_volt) rdo = readable && link.st.volt_set_prop == PIANO_CHG_PPS && bus == 9000 ?
+                                      ppsRdo(7, 9000, (link.st.volt_set_value & 0xffff) * 50) : kVendorRdo;
   }
   void step() {
     now += 100;
@@ -178,9 +180,11 @@ struct Rig : Bench {
 // buck's 9 V, and the pump comes back from it: from a decoded contract directly, from the firmware list's only once that is taken
 // back to 5 V (the pump cannot start from it).
 static void droop() {
-  for (const bool vendor : {false, true}) {
-    scene = vendor ? "droop, 9 V from the list" : "droop, decoded 9 V";
+  for (const unsigned how : {0u, 1u, 2u}) {
+    const bool vendor = how != 0;
+    scene = how == 2 ? "droop, PPS 9 V from the list, read back" : vendor ? "droop, 9 V from the list" : "droop, decoded 9 V";
     Rig r(xiaomi67(), vendor);
+    r.readable = how == 2;
     size_t from = 0;
     for (unsigned n = 1; n <= 2; ++n) {
       CHECK(r.toCC(20000) && r.starts == n);
@@ -205,7 +209,9 @@ static void droop() {
     const uint64_t raised = r.now;
     CHECK(r.toCC(60000) && r.starts == 4);
     CHECK(r.startedAt >= lost + 28000 && r.startedAt <= lost + 60000 && r.startedAt > raised);
-    if (vendor) CHECK(r.count(PIANO_CHG_PD_FIXED, from) >= 3 && !r.barrierFails);           // 5 V, 9 V, 5 V
+    if (how == 1) CHECK(r.count(PIANO_CHG_PD_FIXED, from) >= 3 && !r.barrierFails);         // 5 V, 9 V, 5 V
+    // the pump starts from the buck's PPS 9 V itself: no way through 5 V but the one after the pump's own end
+    if (how == 2) CHECK(r.count(PIANO_CHG_PPS, from) >= 1 && r.count(PIANO_CHG_PD_FIXED, from) == 1 && !r.barrierFails);
     r.run(70000);
     CHECK(r.s.state == PIANO_CPS_CC && r.starts == 4 && !r.s.route.quick);   // a steady minute starts the quick tries over
   }

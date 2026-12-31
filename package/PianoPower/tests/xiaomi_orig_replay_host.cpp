@@ -61,6 +61,10 @@ struct Rig {
   // the charger firmware (0x800a) and the PPM (0x800b)
   std::map<uint32_t, uint32_t> props;
   uint32_t list[7][3] = {};
+  // The capture's ranges reach 9 V with 5000 mA, so the policy asks for PPS 9 V first (33.8, ppsNine()); the scenarios of the fixed
+  // 9 V replay the same source with ranges that end below it.
+  bool ranges9 = false;
+  enum Pps {PpsNamed, PpsUnnamed, PpsRefused} pps = PpsNamed;
   unsigned listN = 0;
   uint64_t control = 0;
   uint32_t cci = 0, rdo = 0, statusFlags = 0;
@@ -145,6 +149,7 @@ struct Rig {
   {
     listN = n;
     for (unsigned i = 0; i < 7; ++i) for (unsigned k = 0; k < 3; ++k) list[i][k] = i < n ? l[i][k] : 0;
+    for (unsigned i = 0; i < n; ++i) if (list[i][0] != list[i][1] && !ranges9) list[i][1] = 5900;
   }
   void push(uint64_t at, bool ucsi, const uint8_t *data, uint32_t length)
   {
@@ -254,6 +259,15 @@ struct Rig {
         // captured 5 V request was (0x1304b12c). NineUnmapped (a model): the RDO the observer reads stays undecodable.
         connector(true, true, nine == NineObject2 ? (2u << 28 | 300u << 10 | 300u) : (6u << 28 | 300u << 10 | 300u), 0x60);
         mcaNotify(now + 30, 0);
+      }
+    } else if (prop == PIANO_MCA_PPS && value >> 16 == 450) {
+      // a model: the request read changes as late as the captured one did after 0x21018, and stays the firmware's object 7
+      if (pps == PpsRefused) retcode = 1;
+      else {
+        if (sourceMv != 9000 && pps == PpsNamed) {
+          renegAt = now + answerMs() + cap::kNineRenegAfterMs; renegRdo = 7u << 28 | 450u << 9 | (value & 0xffff);
+        }
+        sourceMv = 9000;
       }
     } else if (prop == PIANO_MCA_PD_FIXED && value == 5000 && sourceMv == 9000 && nine == NineCaptured) {
       sourceMv = 5000;
@@ -492,7 +506,7 @@ struct Rig {
       if (w.property == PIANO_MCA_PD_FIXED) CHECK(w.value == 5000 || w.value == 9000);
       if (w.property == PIANO_MCA_TERM_VOLT) CHECK(w.value == 4400 || w.value == 4480 || w.value == 4060 || w.value == 4500);
       // the one PPS word: more current from the fixed 9 V in force (33.2), which this replay's firmware does not act on
-      CHECK(w.property != PIANO_MCA_PPS || (w.value == piano_charge_fixed_ma_word(3000) && w.busMv >= 8000 && ++more == 1));
+      CHECK(w.property != PIANO_MCA_PPS || (ranges9 && w.value == piano_charge_pps_word(9000, 3000)) || (w.value == piano_charge_fixed_ma_word(3000) && w.busMv >= 8000 && ++more == 1));
       CHECK(w.property != PIANO_MCA_QC_VOLT && w.property != PIANO_MCA_QC_PULSE &&
             w.property != PIANO_MCA_CP_STATE && w.property != PIANO_MCA_INPUT_SUSPEND);
     }
@@ -1049,6 +1063,65 @@ static void contractFollowsTheBus()
   CHECK(on[1] < 1000 && back[1] < 1000);
 }
 
+// The capture's own ranges (5000 mA) after MiPPS: PPS 9 V from the list. Nothing decodes; the answer, the bus and the raw request carry it.
+static void ppsNine()
+{
+  // below the first skin level (35 C), whose row holds the buck's input at 1800 mA: the end of the first case
+  const auto cool = [](Rig &r) {r.skin.virtual_milli_c = 32000;};
+  for (const auto how : {Rig::PpsNamed, Rig::PpsUnnamed, Rig::PpsRefused}) {
+    Rig r(NineCaptured);
+    r.ranges9 = true; r.pps = how; cool(r);
+    captured(r);
+    r.runTo(cap::kListVerifiedMs + 8000);
+    const int64_t asked = r.firstWrite(PIANO_MCA_PPS, piano_charge_pps_word(9000, 3000));
+    CHECK(asked >= int64_t(cap::kMippsDoneMs) && asked < int64_t(cap::kMippsDoneMs) + 10000);
+    r.runTo(cap::kListVerifiedMs + 60000);
+    summary(how == Rig::PpsNamed ? "PPS 9 V from the list" : how == Rig::PpsUnnamed ? "PPS 9 V, the request never read" : "PPS 9 V refused", r);
+    CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000);
+    if (how == Rig::PpsNamed) {
+      CHECK(!r.contract.valid && r.link.st.hv_pps && r.props[PIANO_MCA_ICL] == 2800 && r.props[PIANO_MCA_FCC] == 4000);
+      CHECK(!r.count(PIANO_MCA_PD_FIXED) && r.count(PIANO_MCA_PPS) >= 10);
+      // not above 1600 mA before the request read back says so
+      for (const Write &w : r.writes)
+        if (w.property == PIANO_MCA_ICL && w.value > 1600 && int64_t(w.ms) > asked) {CHECK(w.ms >= uint64_t(asked) + cap::kNineRenegAfterMs); break;}
+      r.skin.virtual_milli_c = 36000;
+      r.runTo(cap::kListVerifiedMs + 75000);
+      CHECK(r.link.st.hv_pps && r.props[PIANO_MCA_ICL] == 1800 && r.props[PIANO_MCA_FCC] == 3500);
+      cool(r);
+      // a connector notification every 300 ms and slow answers: a renewal or a limit that still waits is not thrown away
+      const unsigned cancelledBefore = r.cancelled;
+      r.mippsBusy = true;   // the firmware's slow answers of the exchange
+      for (unsigned i = 0; i < 100; ++i) {r.ucsiNotify(r.now + 1); r.runTo(r.now - r.plug + 300);}
+      r.mippsBusy = false;
+      std::printf("cancelled in steady PPS: %u\n", r.cancelled - cancelledBefore);
+      CHECK(r.link.st.hv_pps && r.cancelled == cancelledBefore);
+      // the charger stops taking the renewal: 5 V, whose request decodes again, and the fixed 9 V at 1600 mA
+      r.pps = Rig::PpsRefused;
+      r.runTo(cap::kListVerifiedMs + 120000);
+      CHECK(r.link.st.hv == PIANO_CHG_HV_ON && !r.link.st.hv_pps && r.props[PIANO_MCA_ICL] == 1600 && r.firstWrite(PIANO_MCA_PD_FIXED, 5000) > 0);
+    } else {
+      CHECK(!r.link.st.hv_pps && r.props[PIANO_MCA_ICL] == 1600 && r.firstWrite(PIANO_MCA_PD_FIXED, 9000) > asked);
+    }
+    r.limits();
+  }
+  // Our own way back to 5 V leaves a request that decodes against a table of the fixed objects alone. The range is asked for all the same.
+  Rig r(NineCaptured);
+  r.ranges9 = true; cool(r);
+  captured(r);
+  r.runTo(cap::kListVerifiedMs + 20000);
+  for (auto &g : r.packs) g.tempDeciC = 555;
+  r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 55500;
+  r.runTo(cap::kListVerifiedMs + 40000);
+  CHECK(r.busMv < 6000 && r.contract.valid && r.contract.mv == 5000);
+  for (auto &g : r.packs) g.tempDeciC = 350;
+  r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 35000;
+  r.runTo(cap::kListVerifiedMs + 90000);
+  summary("PPS 9 V after our own 5 V", r);
+  CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.link.st.hv_pps && r.props[PIANO_MCA_ICL] == 2800);
+  CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 9000) < 0);
+  r.limits();
+}
+
 int main()
 {
   if (std::getenv("XR_RESUME")) {ownResumeKeepsNine(); contractFollowsTheBus(); return failures ? 1 : 0;}
@@ -1069,6 +1142,7 @@ int main()
   fiveAfterNineIsQuiet(false);
   fiveAfterNineIsQuiet(true);
   if (std::getenv("XR_ONLY")) return failures ? 1 : 0;
+  ppsNine();
   nineVolts(NineObject2, "9 V answered with the fixed object's RDO");
   nineVolts(NineUnmapped, "9 V answered with an undecodable RDO");
   nineVolts(NineIgnored, "9 V request ignored");
