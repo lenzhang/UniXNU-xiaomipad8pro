@@ -135,8 +135,8 @@ echo       --image PATH      指定 installer.img 路径（默认：脚本同目
 echo       --cache-dir DIR   指定本地安装依赖缓存目录（默认：installer.img 同目录下的 cache\）
 echo       --prefetch        启动前在电脑上预下载并 SHA-256 校验全部 GitHub 依赖包、UEFI 模块及内核缓存到 cache\
 echo       --prefetch-apple  在电脑上预下载全部安装文件（含约 13.5 GB Apple macOS 系统镜像与解密密钥到 cache\apple\）
-echo       --prefetch-only   仅在电脑上完成预下载与 SHA-256 校验（无需连接平板），可用于提前准备离线包或 U 盘；没有 Python 时只预取 UEFI 模块
-echo       --no-prefetch     不在电脑上预取 UEFI 模块（默认会在启动平板前取好 175 个小文件，共约 7.6 MB），改由平板自己下载
+echo       --prefetch-only   仅在电脑上完成预下载与 SHA-256 校验（无需连接平板），可用于提前准备离线包或 U 盘；没有 Python 时只预取 UEFI 模块和 Apple 的内核文件
+echo       --no-prefetch     不在电脑上预取 UEFI 模块（175 个小文件，共约 7.6 MB）和 Apple 的内核文件（约 31 MiB），改由平板自己下载
 echo       --no-usb-cache    跳过 fastboot boot 后通过 USB 自动向平板导入 cache\ 缓存
 echo       --usb-port COMx   指定维护环境 USB 串口号（如 COM5，默认按设备序列号自动识别）
 echo       --fix-slot-a      当活动槽位为 B 时强制执行 fastboot --set-active=a（仅限独立单系统 macOS，或确认 HyperOS 已移至 A 槽）
@@ -147,6 +147,7 @@ echo 说明:
 echo   本脚本仅在本地调用 fastboot 执行启动前检查，并以 fastboot boot 方式从内存启动
 echo   installer.img（不会直接刷写任何分区）。若同目录存在预下载的 cache\ 目录（如整包 zip），
 echo   会先在电脑上把安装还需要的 UEFI 模块从 GitHub（连不上时换用镜像）取到 cache\uefi\，
+echo   再从 Apple 的服务器取好更新要用的内核文件（约 31 MiB）到 cache\apple\，
 echo   启动后再自动通过 Windows 内置 USB 串口驱动将安装依赖包导入平板内存并校验 SHA-256，
 echo   平板端不必再连 GitHub，免配代理即可安装。电脑上没取到的，平板会自己下载。不打印、不上传、不保存任何凭据或私钥。
 goto :cleanup
@@ -163,6 +164,7 @@ echo.
 echo [2/2] 预下载并校验安装依赖包...
 call :run_uefi_prefetch
 if not "%EXIT_CODE%"=="0" goto :cleanup
+call :run_apple_prefetch
 call :find_python3
 if not defined PY_CMD if defined UEFI_STATE goto :prefetch_only_uefi
 call :run_host_prefetch
@@ -173,8 +175,8 @@ goto :cleanup
 
 :prefetch_only_uefi
 echo.
-echo [提示] 这台电脑没有 Python 3.8+，只预取了 UEFI 模块；其余安装依赖的预下载需要 Python。
-echo        Only the UEFI modules were fetched: the other files need Python 3.8 or later on this computer.
+echo [提示] 这台电脑没有 Python 3.8+，只预取了 UEFI 模块和 Apple 的内核文件；其余安装依赖的预下载需要 Python。
+echo        Only the UEFI modules and Apple's kernel files were fetched: the other files need Python 3.8 or later on this computer.
 echo        UniXNU-piano-*-windows.zip 整包的 cache\ 已带有安装依赖包，用整包时不需要 Python。
 if not "%UEFI_STATE%"=="all" set "EXIT_CODE=1"
 goto :cleanup
@@ -203,6 +205,7 @@ call :check_installer_image
 if not "%EXIT_CODE%"=="0" goto :cleanup
 call :run_uefi_prefetch
 if not "%EXIT_CODE%"=="0" goto :cleanup
+call :run_apple_prefetch
 
 if "%PREFETCH%"=="1" (
     call :run_host_prefetch
@@ -488,7 +491,7 @@ if errorlevel 1 (
 set "PIANO_CMD_SELF=%~f0"
 set "PIANO_HOST_CACHE=%CACHE_DIR%"
 :uefi_prefetch_try
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$s = (Get-Content -LiteralPath $env:PIANO_CMD_SELF -Encoding UTF8 | Where-Object { $_.StartsWith('::PF: ') } | ForEach-Object { $_.Substring(6) }) -join [char]10; Invoke-Expression $s"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$s = (Get-Content -LiteralPath $env:PIANO_CMD_SELF -Encoding UTF8 | Where-Object { $_ -match '^::P[FX]: ' } | ForEach-Object { $_.Substring(6) }) -join [char]10; Invoke-Expression $s"
 set "UEFI_RC=%ERRORLEVEL%"
 rem A new PowerShell for every try: it sees a proxy or a network that was switched on meanwhile.
 if "%UEFI_RC%"=="12" goto :uefi_prefetch_try
@@ -508,6 +511,25 @@ if "%UEFI_RC%"=="11" (
 )
 echo       [提示] 在电脑上预取 UEFI 模块中断，继续；缺的由平板自己下载。
 echo              Fetching the UEFI modules on the computer stopped early. Going on: the tablet downloads the rest itself.
+goto :eof
+
+:run_apple_prefetch
+rem The four files an update takes from Apple's IPSW: with them here, the tablet needs no network. Never a reason to stop or to ask.
+if "%NO_PREFETCH%"=="1" goto :eof
+if not exist "%CACHE_DIR%\prebuilt-manifest.json" goto :eof
+rem --prefetch brings the same files whole, with Python.
+if "%PREFETCH%"=="1" call :find_python3
+if "%PREFETCH%"=="1" if defined PY_CMD goto :eof
+where powershell.exe >nul 2>nul
+if errorlevel 1 goto :eof
+set "PIANO_CMD_SELF=%~f0"
+set "PIANO_HOST_CACHE=%CACHE_DIR%"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$s = (Get-Content -LiteralPath $env:PIANO_CMD_SELF -Encoding UTF8 | Where-Object { $_ -match '^::P[AX]: ' } | ForEach-Object { $_.Substring(6) }) -join [char]10; Invoke-Expression $s"
+set "APPLE_RC=%ERRORLEVEL%"
+set "PIANO_CMD_SELF="
+set "PIANO_HOST_CACHE="
+if "%APPLE_RC%"=="0" goto :eof
+echo       [提示] 没有预取到 Apple 的内核文件，由平板自己连 Wi-Fi 获取（约 31 MiB），继续。 / The tablet fetches these 31 MiB from Apple itself over Wi-Fi.
 goto :eof
 
 :run_host_prefetch
@@ -706,23 +728,23 @@ endlocal & exit /b %EXIT_CODE%
 ::PF: }
 ::PF:
 ::PF: Write-Host "      正在电脑上预取 UEFI 模块（共 $total 个，缺 $($missing.Count) 个），平板启动后就不用再连 GitHub..."
-::PF: [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-::PF: [Net.ServicePointManager]::DefaultConnectionLimit = 32
-::PF: $proxy = [Net.WebRequest]::GetSystemWebProxy()
-::PF: foreach ($px in @($env:HTTPS_PROXY, $env:HTTP_PROXY)) {
-::PF:     if (-not $px) { continue }
-::PF:     try {
-::PF:         $pu = [Uri]$(if ($px -match '://') { $px.Trim() } else { 'http://' + $px.Trim() })
-::PF:         if ($pu.Scheme -ne 'http') { continue }
-::PF:         $wp = New-Object Net.WebProxy ('http://{0}:{1}' -f $pu.Host, $pu.Port)
-::PF:         if ($pu.UserInfo) {
-::PF:             $user, $pass = $pu.UserInfo.Split([char[]]':', 2) | ForEach-Object { [Uri]::UnescapeDataString($_) }
-::PF:             $wp.Credentials = New-Object Net.NetworkCredential ($user, [string]$pass)
-::PF:         }
-::PF:         $proxy = $wp
-::PF:         break
-::PF:     } catch {}
-::PF: }
+::PX: [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+::PX: [Net.ServicePointManager]::DefaultConnectionLimit = 32
+::PX: $proxy = [Net.WebRequest]::GetSystemWebProxy()
+::PX: foreach ($px in @($env:HTTPS_PROXY, $env:HTTP_PROXY)) {
+::PX:     if (-not $px) { continue }
+::PX:     try {
+::PX:         $pu = [Uri]$(if ($px -match '://') { $px.Trim() } else { 'http://' + $px.Trim() })
+::PX:         if ($pu.Scheme -ne 'http') { continue }
+::PX:         $wp = New-Object Net.WebProxy ('http://{0}:{1}' -f $pu.Host, $pu.Port)
+::PX:         if ($pu.UserInfo) {
+::PX:             $user, $pass = $pu.UserInfo.Split([char[]]':', 2) | ForEach-Object { [Uri]::UnescapeDataString($_) }
+::PX:             $wp.Credentials = New-Object Net.NetworkCredential ($user, [string]$pass)
+::PX:         }
+::PX:         $proxy = $wp
+::PX:         break
+::PX:     } catch {}
+::PX: }
 ::PF:
 ::PF: $worker = {
 ::PF:     param($Queue, $Arrived, $State, $UefiDir, $Proxy, $Index)
@@ -873,6 +895,108 @@ endlocal & exit /b %EXIT_CODE%
 ::PF:         'q' { exit $ExitQuit }
 ::PF:     }
 ::PF: }
+
+::PA: $ErrorActionPreference = 'Stop'
+::PA: $CacheDir = $env:PIANO_HOST_CACHE
+::PA: $WaitMs = 8000
+::PA: $TriesInVain = 2
+::PA: $hasher = New-Object Security.Cryptography.SHA256CryptoServiceProvider
+::PA: $buf = New-Object byte[] 262144
+::PA: $live = -not [Console]::IsOutputRedirected
+::PA:
+::PA: function Test-Piece([string]$Path, [long]$Size, [string]$Sha) {
+::PA:     $info = New-Object IO.FileInfo $Path
+::PA:     if (-not $info.Exists -or $info.Length -ne $Size) { return $false }
+::PA:     $in = $info.OpenRead()
+::PA:     try { return [BitConverter]::ToString($hasher.ComputeHash($in)).Replace('-', '') -eq $Sha } finally { $in.Close() }
+::PA: }
+::PA:
+::PA: # The piece into Final.part, which an interrupted run goes on with, then Final. False: Apple's server does not deliver it.
+::PA: function Get-Piece($Row, [string]$Final) {
+::PA:     $part = "$Final.part"
+::PA:     $size = [long]$Row.bytes
+::PA:     $failed = 0
+::PA:     $wrong = 0
+::PA:     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Final))
+::PA:     while ($failed -lt $TriesInVain * $routes.Count -and $wrong -lt 2) {
+::PA:         $at = [long]0
+::PA:         if ([IO.File]::Exists($part)) { $at = (New-Object IO.FileInfo $part).Length }
+::PA:         if ($at -ge $size) {
+::PA:             if (Test-Piece $part $size $Row.sha256) {
+::PA:                 if ([IO.File]::Exists($Final)) { [IO.File]::Delete($Final) }
+::PA:                 [IO.File]::Move($part, $Final)
+::PA:                 return $true
+::PA:             }
+::PA:             [IO.File]::Delete($part)
+::PA:             $wrong++
+::PA:             continue
+::PA:         }
+::PA:         $start = $at
+::PA:         $first = [long]$Row.offset + $at
+::PA:         $last = [long]$Row.offset + $size - 1
+::PA:         $req = [Net.WebRequest]::Create([string]$Row.url)
+::PA:         $req.Proxy = $routes[0]
+::PA:         $req.AllowAutoRedirect = $false
+::PA:         $req.UserAgent = 'piano-host-prefetch/1.3'
+::PA:         $req.Timeout = $WaitMs
+::PA:         $req.ReadWriteTimeout = $WaitMs
+::PA:         $req.AddRange($first, $last)
+::PA:         $out = $null
+::PA:         try {
+::PA:             $answer = $req.GetResponse()
+::PA:             if ([int]$answer.StatusCode -ne 206 -or -not ([string]$answer.Headers['Content-Range']).StartsWith("bytes $first-$last/")) { throw 'range' }
+::PA:             $in = $answer.GetResponseStream()
+::PA:             $out = New-Object IO.FileStream ($part, [IO.FileMode]::Append)
+::PA:             while ($at -lt $size -and ($n = $in.Read($buf, 0, [int][Math]::Min($buf.Length, $size - $at))) -gt 0) {
+::PA:                 $out.Write($buf, 0, $n)
+::PA:                 $at += $n
+::PA:                 if ($clock.ElapsedMilliseconds -ge $(if ($live) { 300 } else { 5000 })) {
+::PA:                     $clock.Restart()
+::PA:                     $text = '      已取 {0}/{1} MiB' -f (($before + $at) -shr 20), ($total -shr 20)
+::PA:                     if ($live) { Write-Host -NoNewline "`r$text" } else { Write-Host $text }
+::PA:                 }
+::PA:             }
+::PA:         } catch {} finally {
+::PA:             if ($out) { $out.Close() }
+::PA:             $req.Abort()
+::PA:         }
+::PA:         if ($at -gt $start) { $failed = 0 } else { $failed++; [Array]::Reverse($routes) }
+::PA:     }
+::PA:     return $false
+::PA: }
+::PA:
+::PA: try {
+::PA:     $manifest = [IO.File]::ReadAllText([IO.Path]::Combine($CacheDir, 'prebuilt-manifest.json')) | ConvertFrom-Json
+::PA:     $rows = @($manifest.remote_apple | Where-Object { $_ })
+::PA:     if ($rows.Count -eq 0) { exit 0 }
+::PA:     $missing = @(foreach ($r in $rows) {
+::PA:         # Only Apple's own server, and only below cache\apple.
+::PA:         if ([string]$r.url -cnotmatch '^https://([a-z0-9-]+\.)+(cdn-)?apple\.com/[^\s]+$' -or [string]$r.path -cnotmatch '^apple/\w+/[\w-][\w.-]*\.deflate$') { throw 'row' }
+::PA:         $final = [IO.Path]::Combine($CacheDir, ([string]$r.path).Replace('/', '\'))
+::PA:         if ((Test-Piece $final $r.bytes $r.sha256) -or (Test-Piece $final.Substring(0, $final.Length - 8) $r.file_bytes $r.file_sha256)) { continue }
+::PA:         [pscustomobject]@{ Row = $r; Final = $final }
+::PA:     })
+::PA:     if ($missing.Count -gt 0) {
+::PA:         $total = [long]0
+::PA:         foreach ($m in $missing) { $total += [long]$m.Row.bytes }
+::PA:         $before = [long]0
+::PA:         # Apple's server is reached best without the proxy, which is asked second.
+::PA:         $routes = @(New-Object Net.WebProxy)
+::PA:         $direct = $false
+::PA:         try { $direct = $proxy.IsBypassed([Uri][string]$missing[0].Row.url) } catch {}
+::PA:         if (-not $direct) { $routes += $proxy }
+::PA:         Write-Host ('      正在电脑上从 Apple 的服务器预取内核文件（约 {0} MiB），更新时平板就不用联网...' -f ($total -shr 20))
+::PA:         $clock = [Diagnostics.Stopwatch]::StartNew()
+::PA:         foreach ($m in $missing) {
+::PA:             $ok = Get-Piece $m.Row $m.Final
+::PA:             if (-not $ok) { if ($live) { Write-Host '' }; exit 3 }
+::PA:             $before += [long]$m.Row.bytes
+::PA:         }
+::PA:         if ($live) { Write-Host '' }
+::PA:     }
+::PA:     Write-Host "      Apple 的内核文件齐全（$($rows.Count) 个，SHA-256 校验通过）。"
+::PA:     exit 0
+::PA: } catch { exit 3 }
 
 ::PS: $ErrorActionPreference = 'Stop'
 ::PS: $ImagePath = $env:PIANO_HOST_IMAGE
@@ -1369,6 +1493,7 @@ endlocal & exit /b %EXIT_CODE%
 ::PY:                     raise RuntimeError(f"{pin['file']} SHA-256 校验失败")
 ::PY:                 os.replace(cpath, final)
 ::PY:                 part.unlink(missing_ok=True)
+::PY:         final.with_name(final.name + '.deflate').unlink(missing_ok=True)
 ::PY:         if pin['file'].endswith('.aea'):
 ::PY:             kpem = out_dir / 'keys' / (pin['file'] + '.fcs.pem')
 ::PY:             kpem.parent.mkdir(exist_ok=True)

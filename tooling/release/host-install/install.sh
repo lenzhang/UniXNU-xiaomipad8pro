@@ -39,7 +39,7 @@ usage() {
       --cache-dir DIR   指定本地安装依赖缓存目录（默认：installer.img 同目录下的 cache/）
       --prefetch        启动前在电脑上预下载并 SHA-256 校验全部 GitHub 依赖包、UEFI 模块及内核缓存到 cache/
       --prefetch-apple  在电脑上预下载全部安装文件（含约 13.5 GB Apple macOS 系统镜像与解密密钥到 cache/apple/）
-      --no-prefetch     不在电脑上预取启动固件文件（缺少的由平板联网获取）
+      --no-prefetch     不在电脑上预取启动固件文件（约 8 MB）和 Apple 的内核文件（约 31 MiB），缺少的由平板联网获取
       --prefetch-only   仅在电脑上完成预下载与 SHA-256 校验（无需连接平板），可用于提前准备离线包或 U 盘
       --no-usb-cache    跳过 fastboot boot 后通过 USB 自动向平板导入 cache/ 缓存
       --usb-port PORT   指定维护环境 USB 串口路径（默认按序列号自动识别）
@@ -657,6 +657,7 @@ def prefetch_apple(pins, components):
                 st_path.unlink(missing_ok=True)
             st = final.stat()
             sidecar.write_text(json.dumps({'bytes': st.st_size, 'mtime_ns': st.st_mtime_ns, 'sha256': pin['sha256']}) + '\n')
+        final.with_name(final.name + '.deflate').unlink(missing_ok=True)   # the raw piece of an earlier run: the tablet needs one of the two
 
         if pin['file'].endswith('.aea'):
             kdir = out_dir / 'keys'
@@ -835,6 +836,121 @@ prepare_uefi_modules() {
       q|Q) printf '      已退出，没有写入任何内容。 Nothing was written to the tablet.\n'; exit 1 ;;
     esac
   done
+}
+
+# The four files an update takes from Apple's IPSW (about 31 MiB): with them here, the tablet needs no network (W-476). Fetched as they
+# lie in the IPSW, from Apple's own server and nowhere else; the tablet inflates and checks them. Never a reason to stop or to ask.
+prepare_apple_pieces() {
+  [ "$NO_PREFETCH" -eq 0 ] && [ -f "$CACHE_DIR/prebuilt-manifest.json" ] || return 0
+  PY_BIN=$(find_python3)
+  [ -n "$PY_BIN" ] || return 0
+  PIANO_HOST_CACHE="$CACHE_DIR" "$PY_BIN" -I - <<'PY' || printf '      [提示] 没有预取到 Apple 的内核文件，由平板自己连 Wi-Fi 获取（约 31 MiB），继续。 / The tablet fetches these 31 MiB from Apple itself over Wi-Fi.\n'
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+CACHE = Path(os.environ['PIANO_HOST_CACHE'])
+WAIT, TRIES = 8, 2   # seconds without a byte; attempts in a row that bring nothing
+
+
+def right(path, size, sha256):
+    if not path.is_file() or path.stat().st_size != size:
+        return False
+    with open(path, 'rb') as stream:
+        found = hashlib.sha256()
+        while block := stream.read(1 << 20):
+            found.update(block)
+    return found.hexdigest() == sha256
+
+
+def official(url):
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ''
+    if parts.scheme != 'https' or not host.endswith(('.apple.com', '.cdn-apple.com')):
+        raise ValueError('not a server of Apple\'s')
+    return url
+
+
+class ApplesOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return super().redirect_request(req, fp, code, msg, headers, official(newurl))
+
+
+# The name has eight addresses, each good for WAIT seconds of silence when the network swallows everything: one of each family is enough.
+lookup = socket.getaddrinfo
+socket.getaddrinfo = lambda *args, **options: list({row[0]: row for row in reversed(lookup(*args, **options))}.values())[::-1]
+
+# Apple's server is reached best without the proxy, which is asked second.
+routes = [urllib.request.build_opener(urllib.request.ProxyHandler({}), ApplesOnly())]
+if urllib.request.getproxies():
+    routes.append(urllib.request.build_opener(ApplesOnly()))
+
+
+def fetch(row, path):
+    """The piece into PATH.part, which an interrupted run goes on with, then PATH. False: Apple's server does not deliver it."""
+    global told
+    part = path.with_name(path.name + '.part')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    failed = wrong = 0
+    while failed < TRIES * len(routes) and wrong < 2:
+        at = part.stat().st_size if part.is_file() else 0
+        if at >= row['bytes']:
+            if right(part, row['bytes'], row['sha256']):
+                os.replace(part, path)
+                return True
+            part.unlink()
+            wrong += 1
+            continue
+        first, last, start = row['offset'] + at, row['offset'] + row['bytes'] - 1, at
+        request = urllib.request.Request(official(row['url']), headers={
+            'Accept-Encoding': 'identity', 'User-Agent': 'piano-host-prefetch/1.3', 'Range': f'bytes={first}-{last}'})
+        try:
+            with routes[0].open(request, timeout=WAIT) as answer:
+                if answer.status != 206 or not (answer.headers.get('Content-Range') or '').startswith(f'bytes {first}-{last}/'):
+                    raise ValueError('not the requested range')
+                with open(part, 'ab') as out:
+                    while at < row['bytes'] and (block := answer.read1(min(1 << 18, row['bytes'] - at))):
+                        out.write(block)
+                        at += len(block)
+                        if time.monotonic() - told >= 5:
+                            told = time.monotonic()
+                            print(f'      已取 {before + at >> 20}/{total >> 20} MiB', flush=True)
+        except (OSError, http.client.HTTPException, ValueError):
+            pass
+        if at > start:
+            failed = 0
+        else:
+            failed += 1
+            routes.append(routes.pop(0))
+    return False
+
+
+try:
+    rows = json.loads((CACHE / 'prebuilt-manifest.json').read_text('utf-8')).get('remote_apple', [])
+    if not all(re.fullmatch(r'apple/\w+/[\w-][\w.-]*[.]deflate', row['path']) for row in rows):
+        raise ValueError('path')
+    missing = [row for row in rows if not right(CACHE / row['path'], row['bytes'], row['sha256'])
+               and not right(CACHE / row['path'][:-len('.deflate')], row['file_bytes'], row['file_sha256'])]
+    total, before, told = sum(row['bytes'] for row in missing), 0, time.monotonic()
+    if missing:
+        print(f'\n[预取] 在电脑上从 Apple 的服务器取好内核文件（约 {total >> 20} MiB），更新时平板就不用联网...', flush=True)
+    for row in missing:
+        if not fetch(row, CACHE / row['path']):
+            sys.exit(3)
+        before += row['bytes']
+    if rows:
+        print(f'      Apple 的内核文件齐全（{len(rows)} 个，SHA-256 校验通过）。', flush=True)
+except (OSError, ValueError, KeyError, TypeError):   # a manifest without the list has nothing to fetch; a full disk is no reason to stop
+    sys.exit(3)
+PY
 }
 
 run_usb_cache_push() {
@@ -1168,6 +1284,7 @@ if [ "$PREFETCH" -eq 1 ]; then
   run_host_prefetch
 else
   prepare_uefi_modules
+  prepare_apple_pieces
 fi
 
 # [3/5] Connected Fastboot device check

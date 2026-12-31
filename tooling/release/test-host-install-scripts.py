@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host tests for tooling/release/host-install/{install.sh,install.cmd} and pack-maint-release.py launcher staging."""
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
+import zlib
 
 REPO = Path(__file__).resolve().parents[2]
 HOST_INSTALL = REPO / 'tooling/release/host-install'
@@ -471,10 +476,11 @@ class HostInstallTest(unittest.TestCase):
         )
         self.assertNotIn('install.sh', listed)
         self.assertNotIn('install.cmd', listed)
+        manifest = json.loads((dist / prebuilt.MANIFEST_NAME).read_text())
+        self.assertEqual(len(manifest['remote_apple']), 4)
 
     def test_13_host_prefetch_only_verifies_release_uefi_packs_and_apple_cache(self):
         import http.server
-        import io
         import lzma
         import runpy
         import struct
@@ -686,23 +692,23 @@ class HostInstallTest(unittest.TestCase):
 
     def cmd_block(self, prefix):
         lines = INSTALL_CMD.read_bytes().decode('utf-8').splitlines()
-        return '\n'.join(line[6:] for line in lines if line.startswith(f'::{prefix}: '))
+        return '\n'.join(line[6:] for line in lines if re.match(f'::{prefix}: ', line))
 
     def test_17_install_cmd_fetches_the_uefi_modules_before_the_tablet_is_looked_for(self):
         text = INSTALL_CMD.read_bytes().decode('utf-8').replace('\r\n', '\n')
         full_run = text[text.index('\n:step1\n'):text.index('\n:step3\n')]
         self.assertIn('call :check_installer_image\nif not "%EXIT_CODE%"=="0" goto :cleanup\n'
-                      'call :run_uefi_prefetch\nif not "%EXIT_CODE%"=="0" goto :cleanup\n', full_run)
+                      'call :run_uefi_prefetch\nif not "%EXIT_CODE%"=="0" goto :cleanup\ncall :run_apple_prefetch\n', full_run)
         self.assertLess(text.index('\n:step3\n'), text.index('" devices >'))
         self.assertLess(text.index('\n:step3\n'), text.index(' boot "%IMAGE%"'))
         only = text[text.index('goto :step1\n'):text.index('\n:step1\n')]
         self.assertLess(only.index('call :run_uefi_prefetch'), only.index('call :find_python3'))
         self.assertIn('if not "%UEFI_STATE%"=="all" set "EXIT_CODE=1"', only)
 
-        step = text[text.index('\n:run_uefi_prefetch\n'):text.index('\n:run_host_prefetch\n')]
+        step = text[text.index('\n:run_uefi_prefetch\n'):text.index('\n:run_apple_prefetch\n')]
         self.assertIn('if "%NO_PREFETCH%"=="1" goto :eof\n', step)
         self.assertIn(r'if not exist "%CACHE_DIR%\prebuilt-manifest.json" goto :eof', step)
-        self.assertIn("StartsWith('::PF: ')", step)
+        self.assertIn("-match '^::P[FX]: '", step)
         # What the PowerShell part answers with is what the batch part reads.
         script = self.cmd_block('PF')
         self.assertIn('$ExitGoOn, $ExitQuit, $ExitAgain, $ExitNoList = 10, 11, 12, 13', script)
@@ -711,7 +717,7 @@ class HostInstallTest(unittest.TestCase):
         self.assertIn('--no-prefetch ', text[text.index('\n:show_help\n'):text.index('\n:args_done\n')])
 
     def test_18_install_cmd_uefi_routes_and_file_checks(self):
-        script = self.cmd_block('PF')
+        script = self.cmd_block('P[FX]')
         order = ['https://ghfast.top', 'https://gh-proxy.com', 'https://ghproxy.net',
                  'https://fastly.jsdelivr.net', 'https://gcore.jsdelivr.net', 'https://cdn.jsdelivr.net']
         self.assertEqual(re.findall(r"'(https://[a-z.-]+)'", script), order)
@@ -741,6 +747,166 @@ class HostInstallTest(unittest.TestCase):
             self.assertNotRegex(bare, r'[<>|&]', line)
             self.assertNotRegex(re.sub(r'%(?:[A-Z_0-9]+|~?\d)%?', '', bare), '%', line)
         self.assertNotIn('enabledelayedexpansion', text.lower())
+
+    def apple_step(self, rows, server, proxies=(), cache=None):
+        """install.sh's own program for Apple's pieces, with SERVER(url, first, last) -> (status, content range, blocks) as the network."""
+        text = INSTALL_SH.read_text()
+        step = text[text.index('\nprepare_apple_pieces() {'):text.index('\nrun_usb_cache_push() {')]
+        program = step[step.index("<<'PY'"):].split('\n', 1)[1].split('\nPY\n')[0]
+        cache = cache or self.root / 'cache-apple'
+        cache.mkdir(exist_ok=True)
+        (cache / 'prebuilt-manifest.json').write_text(json.dumps(dict(remote_apple=rows) if rows is not None else {}))
+        asked = []
+
+        class Answer:
+            def __init__(self, status, where, blocks):
+                self.status, self.headers, self.blocks = status, {'Content-Range': where}, list(blocks)
+
+            def read1(self, _size):
+                block = self.blocks.pop(0) if self.blocks else b''
+                if isinstance(block, Exception):
+                    raise block
+                return block
+
+            __enter__ = lambda answer: answer
+            __exit__ = lambda *a: False
+
+        def build_opener(*handlers):
+            def open_(request, timeout):
+                first, last = map(int, request.get_header('Range').removeprefix('bytes=').split('-'))
+                asked.append((request.full_url, first, last))
+                return Answer(*server(request.full_url, first, last))
+            return mock.Mock(open=open_)
+
+        printed = io.StringIO()
+        found = [(family, socket.SOCK_STREAM, 6, '', (str(n), 443)) for family in (socket.AF_INET6, socket.AF_INET) for n in range(4)]
+        with mock.patch('socket.getaddrinfo', lambda *a, **k: list(found)), mock.patch.dict(os.environ, PIANO_HOST_CACHE=str(cache)), contextlib.redirect_stdout(printed), \
+                mock.patch('urllib.request.build_opener', build_opener), mock.patch('urllib.request.getproxies', lambda: dict(proxies)):
+            try:
+                exec(compile(program, 'install.sh', 'exec'), {'__name__': '__main__'})
+                code = 0
+            except SystemExit as end:
+                code = end.code
+            self.assertEqual(socket.getaddrinfo('updates.cdn-apple.com', 443), [found[0], found[4]])   # not 8 times the wait
+        return code, asked, printed.getvalue(), cache
+
+    def apple_rows(self):
+        ipsw, rows = bytearray(os.urandom(500)), []
+        for name, data in (('kernelcache.x', os.urandom(300_000)), ('1-2.dmg.aea.trustcache', b'trust' * 200)):
+            engine = zlib.compressobj(9, zlib.DEFLATED, -15)
+            raw = engine.compress(data) + engine.flush()
+            rows.append(dict(url='https://updates.cdn-apple.com/a/b.ipsw', offset=len(ipsw), bytes=len(raw), sha256=sha256_bytes(raw),
+                             path=f'apple/26C1/{name}.deflate', file_bytes=len(data), file_sha256=sha256_bytes(data), _file=data))
+            ipsw += raw + os.urandom(50)
+        return bytes(ipsw), rows
+
+    def test_20_install_sh_fetches_apples_pieces_from_apple_alone(self):
+        ipsw, rows = self.apple_rows()
+        sent = [{k: v for k, v in row.items() if k != '_file'} for row in rows]
+
+        def server(url, first, last):
+            return 206, f'bytes {first}-{last}/{len(ipsw)}', [ipsw[first:last + 1]]
+
+        code, asked, printed, cache = self.apple_step(sent, server)
+        self.assertEqual((code, asked), (0, [(r['url'], r['offset'], r['offset'] + r['bytes'] - 1) for r in rows]))
+        for row in rows:
+            self.assertEqual(sha256_bytes((cache / row['path']).read_bytes()), row['sha256'])
+        self.assertEqual({p.suffix for p in cache.rglob('*') if p.is_file()}, {'.deflate', '.json'})
+        # All there: no request. The whole file in place of its piece counts too.
+        never = mock.Mock(side_effect=AssertionError('no network'))
+        self.assertEqual(self.apple_step(sent, never)[:2], (0, []))
+        piece = cache / rows[0]['path']
+        piece.unlink()
+        piece.with_suffix('').write_bytes(rows[0]['_file'])
+        self.assertEqual(self.apple_step(sent, never)[:2], (0, []))
+        piece.with_suffix('').unlink()
+        # An older manifest has no list: nothing is said and nothing fetched.
+        self.assertEqual(self.apple_step(None, never)[:3], (0, [], ''))
+        # A lost connection goes on where it stopped; a damaged piece is fetched again.
+        cut = iter(([ipsw[rows[0]['offset']:][:1000], ConnectionResetError()],))
+        code, asked, _, _ = self.apple_step(sent, lambda url, first, last: (206, f'bytes {first}-{last}/9', next(cut, None) or [ipsw[first:last + 1]]))
+        self.assertEqual((code, [first - rows[0]['offset'] for _, first, _ in asked]), (0, [0, 1000]))
+        piece.write_bytes(b'?' * rows[0]['bytes'])
+        self.assertEqual((self.apple_step(sent, server)[0], sha256_bytes(piece.read_bytes())), (0, rows[0]['sha256']))
+
+    def test_21_install_sh_goes_on_without_apples_pieces(self):
+        ipsw, rows = self.apple_rows()
+        sent = [{k: v for k, v in row.items() if k != '_file'} for row in rows]
+
+        def down(url, first, last):
+            raise OSError('unreachable')
+
+        for proxies, times in (((), 2), ({'https': 'http://127.0.0.1:1'}, 4)):
+            code, asked, _, cache = self.apple_step(sent, down, proxies)
+            self.assertEqual((code, len(asked)), (3, times))
+        # A login page, other bytes of the right length and a whole file instead of a range are not taken, and not asked for without end.
+        for server, times in ((lambda url, first, last: (200, None, [b'<html>']), 2),
+                              (lambda url, first, last: (206, f'bytes {first}-{last}/9', [b'?' * (last - first + 1)]), 2),
+                              (lambda url, first, last: (206, f'bytes 0-{last - first}/9', [ipsw[first:last + 1]]), 2)):
+            code, asked, _, cache = self.apple_step(sent, server)
+            self.assertEqual((code, len(asked)), (3, times))
+            self.assertEqual([p.name for p in cache.rglob('*') if p.is_file()], ['prebuilt-manifest.json'])
+        # Never another host than Apple's, nor a place outside the cache's own folder.
+        never = mock.Mock(side_effect=AssertionError('no network'))
+        for change in (dict(url='http://updates.cdn-apple.com/a'), dict(url='https://ghfast.top/https://updates.cdn-apple.com/a'),
+                       dict(url='https://notapple.com/a'), dict(path='apple/26C1/../../x.deflate'), dict(path='/apple/26C1/x.deflate'),
+                       dict(path='uefi/x.deflate')):
+            self.assertEqual(self.apple_step([{**sent[0], **change}], never)[:2], (3, []), change)
+        # The whole script then says one line and starts the tablet all the same; --no-prefetch leaves the step out.
+        cache = self.dist / 'cache'
+        cache.mkdir()
+        (cache / 'prebuilt-manifest.json').write_text(json.dumps(dict(remote_apple=[{**sent[0], 'url': 'https://nothing.invalid/'}])))
+        for args, said in (((), 1), (('--no-prefetch',), 0)):
+            res = self.run_sh('--no-usb-cache', *args)
+            self.assertEqual((res.returncode, res.stdout.count('The tablet fetches these 31 MiB from Apple itself over Wi-Fi.')), (0, said))
+            self.assertEqual(self.read_log()[-1][-2], 'boot')
+
+    def test_22_install_cmd_fetches_apples_pieces_by_the_same_rules(self):
+        text = INSTALL_CMD.read_bytes().decode('utf-8').replace('\r\n', '\n')
+        step = text[text.index('\n:run_apple_prefetch\n'):text.index('\n:run_host_prefetch\n')]
+        for needed in ('if "%NO_PREFETCH%"=="1" goto :eof\n', "-match '^::P[AX]: '", 'if "%APPLE_RC%"=="0" goto :eof\n', '31 MiB'):
+            self.assertIn(needed, step)
+        self.assertNotIn('EXIT_CODE', step)   # it never stops an installation
+        self.assertEqual(text.count('\ncall :run_apple_prefetch\n'), 2)
+        script = self.cmd_block('P[AX]')
+        for needed in ('$req.AllowAutoRedirect = $false', '$req.AddRange($first, $last)', '-ne 206', 'SecurityProtocolType]::Tls12'):
+            self.assertIn(needed, script)
+        self.assertNotIn('ReadLine', script)
+        self.assertNotRegex(script, r'(?i)ghfast|gh-?proxy|jsdelivr|mirror')
+        url, path = (re.compile(found) for found in re.findall(r"-cnotmatch '(\^[^']+)'", script))
+        for good in ('https://updates.cdn-apple.com/2026/x.ipsw', 'https://swcdn.apple.com/x'):
+            self.assertRegex(good, url)
+        for bad in ('http://updates.cdn-apple.com/x', 'https://ghfast.top/https://updates.cdn-apple.com/x', 'https://notapple.com/x',
+                    'https://apple.com.cn/x', 'https://a.apple.com' + '@b.cn/x'):
+            self.assertNotRegex(bad, url)
+        self.assertRegex('apple/26C91/141-78703-092.dmg.aea.trustcache.deflate', path)
+        for bad in ('apple/26C91/../x.deflate', '../apple/26C91/x.deflate', 'apple/26C91/a/b.deflate', 'apple/26C91/x'):
+            self.assertNotRegex(bad, path)
+
+    def test_23_the_manifest_names_what_an_update_takes_from_apple(self):
+        pieces = load_module('apple_pieces_test', 'tooling/build/support/apple_pieces.py')
+        rows = pieces.rows()
+        pins = json.loads(pieces.PINS.read_text())
+        members = {m['component']: m for m in pins['members']}
+        self.assertEqual([row['file_sha256'] for row in rows], [members[c]['sha256'] for c in pieces.COMPONENTS])
+        self.assertTrue(all(row['url'] == pins['ipsw']['url'] and row['path'].startswith(f'apple/{pins["ipsw"]["build"]}/') for row in rows))
+        # The names are the tablet's.
+        sys.path.insert(0, str(REPO / 'tooling/installer'))
+        self.addCleanup(sys.path.remove, str(REPO / 'tooling/installer'))
+        import assembly
+        import transfer
+        self.assertEqual((pieces.COMPONENTS, pieces.SUFFIX), (('KernelCache', *assembly.TRUST_CACHES), transfer.RAW))
+        # A macOS the record was not made for stops the build.
+        other = self.root / 'pins.json'
+        for change in (lambda p: p['ipsw'].update(build='26D1'), lambda p: p['ipsw'].update(server_sha256='0' * 64),
+                       lambda p: p['members'][0].update(sha256='0' * 64)):
+            changed = json.loads(json.dumps(pins))
+            change(changed)
+            other.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(ValueError, 'apple_pieces.py --update'):
+                pieces.rows(other)
+        with self.assertRaisesRegex(ValueError, 'apple_pieces.py --update'):
+            pieces.rows(record=self.root / 'none.json')
 
 
 if __name__ == '__main__':

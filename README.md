@@ -49,7 +49,7 @@ XNU 内核直接在小米平板 8 Pro（`piano`，骁龙 8 至尊版 SM8750）�
 | **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.4-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.4/UniXNU-piano-1.3.4-macos.zip) | 193.3 MiB |
 | **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.4-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.4/UniXNU-piano-1.3.4-linux.zip) | 193.3 MiB |
 
-全部发布包均不含任何 Apple 系统镜像、厂商私有固件或单机校准数据（小体积 UEFI 引导模块约 8 MB，由安装脚本在启动平板之前先在电脑上取好，GitHub 连不上时自动改用镜像，macOS 镜像从国内 Apple 官方 CDN 满速直连下载；也可执行 `./install.sh --prefetch-apple` 提前在电脑预下好 Apple 镜像拷入 U 盘全离线安装）。
+全部发布包均不含任何 Apple 系统镜像、厂商私有固件或单机校准数据（小体积 UEFI 引导模块约 8 MB，由安装脚本在启动平板之前先在电脑上取好，GitHub 连不上时自动改用镜像，更新要用的 Apple 内核文件约 31 MiB 也由脚本先从 Apple 官方服务器取好，所以用电脑更新时平板不用联网；全新安装和重装的 macOS 镜像由平板从国内 Apple 官方 CDN 满速直连下载；也可执行 `./install.sh --prefetch-apple` 提前在电脑预下好 Apple 镜像拷入 U 盘全离线安装）。
 
 ### 2. 全新安装步骤
 
