@@ -11,7 +11,7 @@
 #   --require-private-sprites             Require local artwork. --bundled-sprites ignores local overrides.
 #   tooling/firmware/build-fd.sh --icon-dir DIR   Build with local icon masters and save the FD in a separate private directory.
 #   PIANO_PRIVATE_FD_DIR=/absolute/path           Override the default out/fd/private-picker location.
-#   PIANO_SPLASH_LOGO=/absolute/path/logo.png     Optional private pre-picker boot splash logo (never committed).
+#   PIANO_SPLASH_LOGO=/absolute/path/logo.png     Another start picture than firmware/start-picture/avatar.png.
 #   PIANO_EFI_MAP_AUDIT_FD=1             Include the opt-in EFI map recorder for RAM qualification.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
@@ -77,20 +77,22 @@ EOF
   picker_check=(--private-picker)
   if [ -n "${icon_dir:-}" ]; then picker_check+=(--icon-dir "$icon_dir"); fi
 fi
-if [ -n "${PIANO_SPLASH_LOGO:-}" ]; then
-  [ -f "$PIANO_SPLASH_LOGO" ] || { echo "missing PIANO_SPLASH_LOGO: $PIANO_SPLASH_LOGO" >&2; exit 2; }
-  splash_hdr="$M/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/CustomBootLogo.h"
-  cleanup_paths+=("$splash_hdr")
-  trap 'rm -rf "${cleanup_paths[@]}"' EXIT
-  python3 tooling/firmware/bake-splash-logo.py \
-    --input "$PIANO_SPLASH_LOGO" \
-    --output "$splash_hdr" \
-    --size "${PIANO_SPLASH_LOGO_SIZE:-360}" \
-    --circle-mask
-fi
+# The start picture is part of every build (W-446): a build without it shows the ESP's macOS picture first.
+start_picture=${PIANO_SPLASH_LOGO:-$D/firmware/start-picture/avatar.png}
+[ -f "$start_picture" ] || { echo "missing start picture: $start_picture" >&2; exit 2; }
+splash_hdr="$M/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/CustomBootLogo.h"
+cleanup_paths+=("$splash_hdr")
+trap 'rm -rf "${cleanup_paths[@]}"' EXIT
+python3 tooling/firmware/bake-splash-logo.py \
+  --input "$start_picture" \
+  --output "$splash_hdr" \
+  --size "${PIANO_SPLASH_LOGO_SIZE:-360}" \
+  --circle-mask
 
 log=$FD_DIR/build-A-bundled.log
 tooling/unixnu.sh build "${build_args[@]}" > "$log" 2>&1 || { tail -20 "$log"; exit 1; }
+python3 tooling/firmware/bake-splash-logo.py --check "$splash_hdr" "$B/AARCH64/BdsDxe.efi" ||
+  { echo "BdsDxe.efi lacks the start picture" >&2; exit 1; }
 strings -a "$B/AARCH64/UniXNU.efi" | grep -F 'config: volume %s' >/dev/null \
   || { echo "UniXNU.efi lacks firmware/patches/unixnu/0001 (config: volume)" >&2; exit 1; }
 python3 - "$B/AARCH64/DarwinBoot.efi" <<'EOF' || { echo "DarwinBoot.efi lacks firmware/patches/darwinboot/0006" >&2; exit 1; }

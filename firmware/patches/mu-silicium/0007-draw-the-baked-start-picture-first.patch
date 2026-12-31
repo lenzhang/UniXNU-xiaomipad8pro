@@ -1,0 +1,35 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Copyright (c) 2026, Leo Zhang. All rights reserved.
+
+The start picture baked into the firmware (tooling/firmware/build-fd.sh) is drawn first. Without one the ESP picture stays
+the first picture. W-446: the ESP picture had hidden the baked one since 0003.
+
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+@@ -99,6 +99,12 @@
+ #if __has_include ("CustomBootLogo.h")
+ #include "CustomBootLogo.h"
+ #endif
++#endif
++
++#ifdef PIANO_CUSTOM_BOOT_LOGO
++#define HAS_BAKED_START_PICTURE  TRUE
++#else
++#define HAS_BAKED_START_PICTURE  FALSE
+ #endif
+ 
+ STATIC
+@@ -249,7 +255,11 @@
+ 
+   // SimpleFb holds console writes until the complete early picture is ready.
+   if (!EFI_ERROR (gBS->LocateProtocol (&gPianoBootPicturePendingProtocolGuid, NULL, (VOID **)&BootPicturePending))) {
+-    BOOLEAN Painted = DrawEarlyBootPicture (GopProtocol);
++    BOOLEAN Painted = FALSE;
++    // A baked start picture comes first. The ESP picture belongs to the macOS start, where DarwinBoot draws it.
++    if (!HAS_BAKED_START_PICTURE) {
++      Painted = DrawEarlyBootPicture (GopProtocol);
++    }
+     *BootPicturePending = FALSE;
+     if (!Painted) {
+       DrawMinimalBootRing (GopProtocol);
