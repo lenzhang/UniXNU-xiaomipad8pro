@@ -242,6 +242,9 @@ class Network:
         if self.mode in ('check-update', 'update-installer'):
             return progress.INSTALLER_DOWNLOAD_BYTES
         if self.mode == 'update' and not self.change:
+            missing = self.cache_check('missing_bytes', sizes={**(self.release.get('archive_sizes') or {}), 'installer.img': progress.INSTALLER_DOWNLOAD_BYTES})
+            if missing:
+                return missing
             archives = self.probe.assembly()['update_bytes'](self.release.get('archive_sizes'))
             return archives + (0 if self.esp.get('environment') else progress.INSTALLER_DOWNLOAD_BYTES)
         return progress.NOMINAL_BYTES['download']

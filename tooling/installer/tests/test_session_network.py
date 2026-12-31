@@ -35,6 +35,11 @@ FCS_METADATA = {'com.apple.wkms.fcs-key-url': b'https://wkms-public.apple.com/fc
 class Session(network.Network):
     """The screens of a session, as setup_server.Server keeps them."""
 
+    missing = None   # setup_server.py's cache_check('missing_bytes')
+
+    def cache_check(self, name, **options):
+        return self.missing
+
     def __init__(self, send, net, latest=None):
         self.send_line, self.net, self.release = send, net, dict(version='0.2.0-dp2')
         self.mode, self.change, self.history, self.log = 'install', None, [], []
@@ -269,6 +274,9 @@ class ReleaseCheck(unittest.TestCase):
             self.session.mode, self.session.change = mode, change
             sizes[mode, bool(change)] = self.session.wifi()['download_mib']
         self.assertEqual(sizes, {('install', False): 13312, ('update', False): 45, ('update', True): 13312, ('update-installer', False): 96})
+        # W-470: a computer had brought everything but Apple's 33 MB, and the page asked for a network for "about 170 MiB".
+        self.session.mode, self.session.change, self.session.missing = 'update', None, 33 << 20
+        self.assertEqual(self.session.wifi()['download_mib'], 33)
 
 
 if __name__ == '__main__':

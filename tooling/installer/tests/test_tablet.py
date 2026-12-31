@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 import tablet_files
-from tablet_files import MODULES, NEXT_SYSTEM, Case, Release, Stop, System, assembly, identity, tablet
+from tablet_files import APPLE_KC, MODULES, NEXT_SYSTEM, Case, Release, Stop, System, assembly, identity, sha, tablet
 from tooling.adt import boot_args
 import disks
 import layout
@@ -68,7 +68,7 @@ class Transactions(Case):
         self.assertEqual(esp_update['default']['version'], folder.rsplit('/v-', 1)[1])
         self.assertIn('piano-version=' + esp_update['default']['version'], menu['macos']['args'] + esp[f'{folder}/kernel.macho.adt'].decode('latin-1'))
         self.assertFalse([name for name in esp if name.startswith(tablet.ESP_CACHE + '/')
-                          and not name.startswith(tablet.ESP_CACHE + '/uefi/')])
+                          and not name.startswith((tablet.ESP_CACHE + '/uefi/', tablet.ESP_CACHE + '/apple/'))])
         if 'shared_data' in t.parts:
             shared = json.loads(t.files('shared_data')['piano-update/state.json'])
             self.assertEqual(shared['default']['version'], esp_update['default']['version'])
@@ -105,29 +105,27 @@ class Transactions(Case):
                     raise AssertionError(f'cut {cut} of {count} at {stopped.exception}: {error}') from error
         return count
 
-    def test_the_uefi_modules_stay_on_the_tablet_for_the_next_version(self):
-        """W-469: an update by a computer asked GitHub for all 175 again, and stopped where GitHub cannot be reached."""
+    def test_downloads_the_next_version_needs_stay_on_the_tablet(self):
+        """W-470: an update by a computer asked GitHub for 175 modules and Apple for the kernel collection again."""
         def kept(t):
-            return {name.rsplit('/', 1)[1]: data for name, data in t.files().items() if name.startswith(tablet.ESP_CACHE + '/uefi/')}
-        modules = {tablet_files.sha(data): data for data in MODULES}
-        t = self.installed()
-        self.assertEqual(kept(t), modules)
+            return {name.removeprefix(tablet.ESP_CACHE + '/'): data for name, data in t.files().items() if name.startswith(tablet.ESP_CACHE + '/')}
+        t, modules = self.installed(), {'uefi/' + sha(data): data for data in MODULES}
+        self.assertEqual(kept(t), {**modules, APPLE_KC: b'collection 27.3 (26C1)'})
+        (t.data('esp') / tablet.ESP_CACHE / 'apple/25A1').mkdir()
+        (t.data('esp') / tablet.ESP_CACHE / 'apple/25A1/kernelcache').write_bytes(b'of another macOS')
         self.app(t, 'update', release=Release(t, version='0.3.0')).run()
-        self.assertEqual(kept(t), modules)
+        self.assertEqual(kept(t), {**modules, APPLE_KC: b'collection 27.3 (26C1)'})
+        self.assertFalse((t.data('esp') / tablet.ESP_CACHE / 'apple/25A1').exists())
         app, root = self.app(t, 'update'), self.folder / 'full-esp'
         root.mkdir()
-        app.keep_modules(root)   # after a stop there is nothing to keep, and nothing to stop for
-        shutil.copytree(self.modules_folder(MODULES), app.work / 'assembled' / assembly.KEPT_MODULES)
-        with mock.patch.object(tablet.os, 'statvfs', lambda path: types.SimpleNamespace(f_frsize=4096, f_bavail=9)):
-            app.keep_modules(root)   # no room: only the next download comes back
+        app.keep_downloads(root)   # after a stop there is nothing to keep, and nothing to stop for
+        (app.work / 'assembled/kept/uefi').mkdir(parents=True)
+        (app.work / 'assembled/kept/uefi' / sha(MODULES[0])).write_bytes(MODULES[0])
+        with mock.patch.object(tablet.os, 'statvfs', lambda path: types.SimpleNamespace(f_frsize=4096, f_bavail=8)):
+            app.keep_downloads(root)   # no room: only the next download comes back
         self.assertEqual(list(root.iterdir()), [])
-
-    def modules_folder(self, modules):
-        folder = self.folder / 'modules'
-        folder.mkdir()
-        for data in modules:
-            (folder / tablet_files.sha(data)).write_bytes(data)
-        return folder
+        app.keep_downloads(root)
+        self.assertEqual((root / tablet.ESP_CACHE / 'uefi' / sha(MODULES[0])).read_bytes(), MODULES[0])
 
     def test_esp_repaired_once_before_writes_only(self):
         t = self.installed()

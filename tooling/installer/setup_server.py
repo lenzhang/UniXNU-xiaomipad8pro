@@ -739,16 +739,17 @@ class Server(tablet.Events, Network):
             self.history.pop()
         self.resend()
 
-    def offline_ready(self):
+    def cache_check(self, name, **options):
+        """assembly.offline_ready or missing_bytes for this tablet and mode; None when it cannot be told."""
         if self.probe is None:
-            return False
+            return None
         try:
             module = self.probe.assembly()
         except Exception:
-            return False
-        checker = module.get('offline_ready') if isinstance(module, dict) else getattr(module, 'offline_ready', None)
+            return None
+        checker = module.get(name) if isinstance(module, dict) else getattr(module, name, None)
         if not callable(checker):
-            return False
+            return None
         esp = getattr(self, 'esp', None) or {}
         sums = self.probe.path('/opt/piano/prebuilt.sha256')
         try:
@@ -758,10 +759,14 @@ class Server(tablet.Events, Network):
                 adopted_system=bool(esp.get('adopted')),
                 change=bool(self.change),
                 sums=sums,
-            ) is True
+                **options,
+            )
         except Exception as error:
             self.report(f'Offline cache probe skipped: {error}')
-            return False
+            return None
+
+    def offline_ready(self):
+        return self.cache_check('offline_ready') is True
 
     def needs_network(self):
         if self.mode == 'restore-android':

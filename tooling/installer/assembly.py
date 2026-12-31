@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import struct
@@ -51,6 +52,7 @@ MODULE = Path('/lib/modules/apfs.ko')
 PROGRAMS = Path('/opt/piano/bin')          # mkapfs, apfsck, macho-inventory and lzma-encode built for the tablet
 SUMS = Path('/opt/piano/prebuilt.sha256')  # the release's prebuilt archives: SHA-256, two spaces, file name
 PREBUILT = REPO / 'tooling/build/support/prebuilt.py'
+UEFI_BYTES = 8 << 20   # of the modules together, when their list is not here yet
 ROLES = ('kernel', 'kexts', 'setup')       # the archives an installation takes; the programs are in the last one, as their package
 SCAN = 'EFI/UniXNU/scan'                   # what an update needs of the installed system: its volumes and the code it trusts
 TRUST_CACHES = ('StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache')   # Apple's, of one macOS
@@ -170,49 +172,45 @@ def setup_recipe_rows_from_bytes(data):
     return rows
 
 
-def offline_ready(mode, esp_has_env=False, adopted_system=False, change=False, sums=SUMS):
-    """True when 100% of files required by MODE are already present and SHA-256-verified in local caches that survive
-    any partition step of MODE, allowing Maintenance Linux to skip Wi-Fi setup completely."""
+def absent(mode, esp_has_env=False, adopted_system=False, change=False, sums=SUMS, sizes=None):
+    """(name, bytes) of every file MODE needs that no cache holds whole, checked by SHA-256, among the caches that survive the partition
+    step of MODE. SIZES: {archive: bytes} as the release manifest says. bytes None: not known here, or MODE cannot be told at all."""
     if mode == 'restore-android':
-        return True
-    if mode not in ('update', 'reinstall-macos', 'install'):
-        return False
-    # Clean install formats ESP and Shared during the partition step before downloads run, so only RAM / external USB count.
-    include_internal = mode != 'install'
-    sums_path = Path(sums)
-    if not sums_path.is_file():
-        return False
+        return
+    sizes, sums_path = sizes or {}, Path(sums)
     try:
         want = transfer.parse_sha256sums(sums_path.read_text())
-    except OSError:
-        return False
+        if mode not in ('update', 'reinstall-macos', 'install'):
+            raise ValueError(mode)
+    except (OSError, ValueError):
+        yield mode, None
+        return
+    # Clean install formats ESP and Shared during the partition step before downloads run, so only RAM / external USB count.
+    include_internal = mode != 'install'
     if not (include_internal and esp_has_env):
         if not transfer.find_cached_file('installer.img', sha256=want.get('installer.img'), include_internal=include_internal):
-            return False
+            yield 'installer.img', sizes.get('installer.img')
     archives = tool(PREBUILT.relative_to(REPO))['ARCHIVE_NAMES']
-    setup_data = None
     for role in ROLES:
         name = archives[role]
         expected_sha = want.get(name)
-        if not expected_sha:
-            return False
         if role == 'setup':
-            setup_data = transfer.read_cached_bytes(name, expected_sha, include_internal=include_internal)
-            if setup_data is None:
-                return False
-        elif not transfer.find_cached_file(name, sha256=expected_sha, include_internal=include_internal):
-            return False
-    try:
-        remote_uefi = setup_recipe_rows_from_bytes(setup_data)
-    except (OSError, RuntimeError, tarfile.TarError, ValueError):
-        return False
-    unique_uefi = {}
-    for row in remote_uefi:
-        unique_uefi.setdefault(row[1], row)
-    for url, uefi_sha, uefi_size in unique_uefi.values():
-        filename = Path(str(url).split('?', 1)[0]).name
-        if not transfer.find_cached_file(filename, sha256=uefi_sha, size=uefi_size, include_internal=include_internal):
-            return False
+            data = transfer.read_cached_bytes(name, expected_sha, include_internal=include_internal) if expected_sha else None
+            if data is None:
+                yield name, sizes.get(name)
+                yield 'uefi', UEFI_BYTES   # its list is in that archive
+                continue
+            try:
+                unique_uefi = {row[1]: row for row in reversed(setup_recipe_rows_from_bytes(data))}
+            except (OSError, RuntimeError, tarfile.TarError, ValueError):
+                yield 'uefi', UEFI_BYTES
+                continue
+            for url, uefi_sha, uefi_size in unique_uefi.values():
+                filename = Path(str(url).split('?', 1)[0]).name
+                if not transfer.find_cached_file(filename, sha256=uefi_sha, size=uefi_size, include_internal=include_internal):
+                    yield filename, uefi_size
+        elif not expected_sha or not transfer.find_cached_file(name, sha256=expected_sha, include_internal=include_internal):
+            yield name, sizes.get(name)
     build = macos_release.build()
     _, members = transfer.apple_members(build)
     if mode == 'update' and not change:
@@ -223,11 +221,39 @@ def offline_ready(mode, esp_has_env=False, adopted_system=False, change=False, s
         member = members[comp]
         require_key = comp == 'OS' or bool(member.get('plain'))
         if not transfer.has_cached_apple_member(build, member, require_key=require_key, include_internal=include_internal):
-            return False
-    return True
+            yield member['file'], member.get('compressed', member['bytes'])
 
 
-KEPT_MODULES = 'uefi-modules'   # in release.out: what tablet.py keep_modules() leaves on the tablet for the next version
+def offline_ready(mode, esp_has_env=False, adopted_system=False, change=False, sums=SUMS):
+    """True when 100% of files required by MODE are already present and SHA-256-verified in local caches that survive
+    any partition step of MODE, allowing Maintenance Linux to skip Wi-Fi setup completely."""
+    return not any(True for _ in absent(mode, esp_has_env, adopted_system, change, sums))
+
+
+def missing_bytes(*args, **options):
+    """What MODE still has to download, for the Wi-Fi page; None when a size is not known. The arguments of absent()."""
+    sizes = [size for _, size in absent(*args, **options)]
+    return None if None in sizes else sum(sizes)
+
+
+KEPT = 'kept'   # in release.out: what tablet.py keep_downloads() leaves in the ESP's cache, under the cache's own names
+
+
+def apple_name(component):
+    build = macos_release.build()
+    return f'apple/{build}/{transfer.apple_members(build)[1][component]["file"]}'
+
+
+def keep(release, files):
+    """FILES, {name in the ESP's cache: file}, are left on the tablet for the next version (hard links: they take no memory)."""
+    for name, path in files.items():
+        link = Path(release.out) / KEPT / name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.unlink(missing_ok=True)
+        try:
+            os.link(path, link)
+        except OSError:
+            shutil.copyfile(path, link)
 
 
 def prefetch_uefi(release, cache, progress=None):
@@ -319,8 +345,7 @@ def unpacked(release, cache, work):
         unpack(cache, output, (role,))
     release.status('uefi')
     release_files.uefi(output / 'setup', Path(release.programs) / 'lzma-encode', lambda rows: published(release, cache / 'uefi', rows))
-    if (cache / 'uefi').is_dir():
-        shutil.copytree(cache / 'uefi', Path(release.out) / KEPT_MODULES, dirs_exist_ok=True)
+    keep(release, {f'uefi/{path.name}': path for path in (cache / 'uefi').glob('*') if re.fullmatch('[0-9a-f]{64}', path.name)})
     return output
 
 
@@ -469,6 +494,8 @@ def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, be
     setup = output / 'setup'
     release.status('programs')
     files, records = programs(release, output, work)
+    if kernelcache:
+        keep(release, {apple_name('KernelCache'): kernelcache})
     with stock_firmware.stock(release.shell) as reader:
         known = stock_firmware.installed_set(reader)
         kc = collection(output, kernelcache, reader, known, release.status)
@@ -681,7 +708,9 @@ def update(esp, installed, downloads, release):
     shutil.rmtree(work, ignore_errors=True)
     try:
         if system:   # first: nothing else is of use when it is another macOS
-            apple = apple_trust({name: transfer.download_member(source, members[name], downloads, fetched, release.mirror) for name in TRUST_CACHES})
+            trusted = {name: transfer.download_member(source, members[name], downloads, fetched, release.mirror) for name in TRUST_CACHES}
+            keep(release, {apple_name(name): path for name, path in trusted.items()})
+            apple = apple_trust(trusted)
             system.trust(apple, ())
         archives(release, cache, fetched)
         prefetch_uefi(release, cache, fetched)

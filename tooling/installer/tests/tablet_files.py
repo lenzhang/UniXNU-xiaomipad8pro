@@ -389,6 +389,7 @@ def seal_standalone_boot(uefi, output, avb_sources=(), capacity=16384):
 
 
 MODULES = b'Usb.efi', b'Panel.xml'   # of the UEFI, fetched for it
+APPLE_KC = 'apple/26C1/kernelcache'
 
 
 class Release:
@@ -405,9 +406,12 @@ class Release:
         shutil.rmtree(work, ignore_errors=True)
         (output / 'setup').mkdir(parents=True)
         work.mkdir()
-        (release.out / assembly.KEPT_MODULES).mkdir(exist_ok=True)
+        (work / 'fetched').write_bytes(b'module')
         for data in MODULES:
-            (release.out / assembly.KEPT_MODULES / sha(data)).write_bytes(data)
+            (work / sha(data)).write_bytes(data)
+            assembly.keep(release, {f'uefi/{sha(data)}': work / sha(data)})
+        (work / 'fetched').write_bytes(b'collection ' + self.macos.encode())
+        assembly.keep(release, {APPLE_KC: work / 'fetched'})
         for name, data in (('selector.bin', b'selector'), ('uefi.img', b'uefi' + self.version.encode()), ('apply-update.sh', b'apply ' + self.version.encode()),
                            ('userland-update.tar', b'programs ' + self.version.encode()), ('kernel.adt', test_board_files.release_tree())):
             (output / 'setup' / name).write_bytes(data)
@@ -553,4 +557,4 @@ class Case(unittest.TestCase):
         return t
 
 
-__all__ = ['Case', 'MODULES', 'NEXT_SYSTEM', 'Release', 'Stop', 'System', 'Tablet', 'identity', 'importlib', 'slots_line', 'tablet', 'assembly', 'sha']
+__all__ = ['APPLE_KC', 'Case', 'MODULES', 'NEXT_SYSTEM', 'Release', 'Stop', 'System', 'Tablet', 'identity', 'importlib', 'slots_line', 'tablet', 'assembly', 'sha']

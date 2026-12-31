@@ -1056,6 +1056,18 @@ class ChinaMirrorAndUsbOffline(unittest.TestCase):
             self.assertFalse(assembly.offline_ready('update', esp_has_env=False, adopted_system=False, change=False, sums=sums_path))
             (shared_cache / 'installer.img').write_bytes(installer_img)
             self.assertTrue(assembly.offline_ready('update', esp_has_env=False, adopted_system=False, change=False, sums=sums_path))
+            # What the Wi-Fi page says: only what is missing; None when a missing file's size is not known.
+            size = dict(esp_has_env=True, adopted_system=False, change=False, sums=sums_path)
+            self.assertEqual(assembly.missing_bytes('update', **size), 0)
+            collection = shared_cache / 'apple' / build / fake_members['KernelCache']['file']
+            collection.unlink()
+            self.assertEqual(assembly.missing_bytes('update', **size), fake_members['KernelCache']['bytes'])
+            (shared_cache / 'piano-prebuilt-kexts.tar.zst').unlink()
+            self.assertIsNone(assembly.missing_bytes('update', **size))
+            self.assertEqual(assembly.missing_bytes('update', sizes={'piano-prebuilt-kexts.tar.zst': 100}, **size), 100 + fake_members['KernelCache']['bytes'])
+            self.assertIsNone(assembly.missing_bytes('update', sums=self.dir / 'none'))
+            (shared_cache / 'piano-prebuilt-kexts.tar.zst').write_bytes(kexts_zst)
+            collection.write_bytes(fake_members['KernelCache']['_data'])
             # 3) Adopted system requires the 3 TrustCaches too.
             self.assertFalse(assembly.offline_ready('update', esp_has_env=True, adopted_system=True, change=False, sums=sums_path))
             for tc in assembly.TRUST_CACHES:
