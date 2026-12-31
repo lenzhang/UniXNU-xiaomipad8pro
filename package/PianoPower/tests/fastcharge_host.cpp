@@ -68,7 +68,7 @@ static void caps() {
   Options o; o.caps = true;
   Bench b(xiaomi67(), o);
   CHECK(b.untilOn()); b.ticks(2);
-  CHECK(b.bus == 9000 && b.icl == 2500 && b.link.st.hv_ma == 2500 && b.fcc == 4000 && b.link.plan.icl_why == PIANO_CHG_ICL_9V);
+  CHECK(b.bus == 9000 && b.icl == 3000 && b.link.st.hv_ma == 3000 && b.fcc == 4000 && b.link.plan.icl_why == PIANO_CHG_ICL_9V);
   Bench recorded(xiaomi67(), o);
   recorded.ch.fixed9RdoMa = 1600;
   CHECK(recorded.untilOn());
@@ -82,30 +82,30 @@ static void caps() {
   Bench n(xiaomi67(), o);
   n.board.valid &= ~((1u << PIANO_BOARD_TEMP_CONNECTOR) | (1u << PIANO_BOARD_TEMP_CONNECTOR2));
   CHECK(n.untilOn()); n.ticks(2);
-  CHECK(n.bus == 9000 && n.icl == 2500 && n.fcc == 4000);
+  CHECK(n.bus == 9000 && n.icl == 3000 && n.fcc == 4000);
   Bench w(xiaomi67(), o);
-  CHECK(w.untilOn()); w.ticks(2); CHECK(w.icl == 2500);
+  CHECK(w.untilOn()); w.ticks(2); CHECK(w.icl == 3000);
   w.board.milli_c[PIANO_BOARD_TEMP_CONNECTOR] = 51000; w.ticks(2);
-  CHECK(w.bus == 9000 && w.icl == 2500 && w.fcc == 4000);
+  CHECK(w.bus == 9000 && w.icl == 3000 && w.fcc == 4000);
   w.board.milli_c[PIANO_BOARD_TEMP_CONNECTOR] = 30000; w.ticks(2);
-  CHECK(w.icl == 2500 && w.fcc == 4000);
+  CHECK(w.icl == 3000 && w.fcc == 4000);
   Options pps = o; pps.hv = 2;
   Bench p(xiaomi67(), pps);
   CHECK(p.untilOn()); p.ticks(2);
-  CHECK(p.contract.protocol == PIANO_CONTRACT_PPS && p.icl == 2500 && p.fcc == 4000);
+  CHECK(p.contract.protocol == PIANO_CONTRACT_PPS && p.icl == 3000 && p.fcc == 4000);
   Bench q(ppsBank(), pps); q.ch.fw[1][2] = 2000;   // a 2 A APDO: the request, the RDO and the input follow it
   CHECK(q.untilOn()); q.ticks(2);
   CHECK(q.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, 2000)) && q.icl == 2000 && q.fcc == 4000);
   // the charger thermistor at 86 C: the charger IC guards itself, nothing is lowered
   p.board.milli_c[PIANO_BOARD_TEMP_CHARGER] = 86000; p.ticks(2);
-  CHECK(p.icl == 2500 && p.fcc == 4000);
+  CHECK(p.icl == 3000 && p.fcc == 4000);
   p.board.milli_c[PIANO_BOARD_TEMP_CHARGER] = 30000; p.ticks(7);
-  CHECK(p.icl == 2500 && p.fcc == 4000);
+  CHECK(p.icl == 3000 && p.fcc == 4000);
   // a pack at 46 C: stock's normal row goes to 48 C, 9 V and the currents stay
   const auto start = p.writes.size();
   for (auto &g : p.packs) g.tempDeciC = 460;
   p.ticks(6);
-  CHECK(!p.wrote(PIANO_CHG_PD_FIXED, 5000, start) && p.bus == 9000 && p.fcc == 4000 && p.icl == 2500);
+  CHECK(!p.wrote(PIANO_CHG_PD_FIXED, 5000, start) && p.bus == 9000 && p.fcc == 4000 && p.icl == 3000);
   for (auto &g : p.packs) g.tempDeciC = 300;
   // the 80 % stop from 9 V with the caps: 9 V VSYS buck bypass stays active with charging off; 75 % resumes at 9 V without re-raising
   Bench h(xiaomi67(), pps);
@@ -124,7 +124,7 @@ static void caps() {
   Bench r(xiaomi67(), pps); r.refuse.insert(key(PIANO_CHG_FCC, 3500)); r.refuse.insert(key(PIANO_CHG_FCC, 3600));
   r.refuse.insert(key(PIANO_CHG_FCC, 4000));
   CHECK(r.untilOn()); r.ticks(6);
-  CHECK(r.fcc <= 1500 && r.icl == 2500);
+  CHECK(r.fcc <= 1500 && r.icl == 3000);
 }
 
 static Options ppsOptions() {
@@ -140,7 +140,7 @@ static void ppsBounds() {
     Bench b(range, ppsOptions());
     const uint32_t ma = range.fw[1][2] >= 3000 ? 3000 : 2350;
     CHECK(b.untilOn() && b.contract.mv == 9000 && b.contract.ma == ma);
-    CHECK(b.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, ma)) && b.icl == std::min(ma, 2500u));
+    CHECK(b.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, ma)) && b.icl == ma);
   }
   for (unsigned lo : {3300u, 9100u}) {
     Bench b(ppsBank(), ppsOptions());
@@ -184,9 +184,9 @@ static void ppsRefresh() {
   b.now = last + 3999; b.decide();
   CHECK(!b.count(PIANO_CHG_PPS, writes));
   b.now = last + 4000; b.decide();
-  CHECK(b.wrote(PIANO_CHG_PPS, word, writes) && b.icl == 2500);
+  CHECK(b.wrote(PIANO_CHG_PPS, word, writes) && b.icl == 3000);
   b.ticks(20);
-  CHECK(b.count(PIANO_CHG_PPS, writes) >= 20 && b.bus == 9000 && b.icl == 2500 && b.raises == 1);
+  CHECK(b.count(PIANO_CHG_PPS, writes) >= 20 && b.bus == 9000 && b.icl == 3000 && b.raises == 1);
   // At the worker deadline, queue via ChargeLink even with no new MCA cycle.
   last = b.link.st.hv_asked_ms;
   LinkOutcome out;
@@ -269,7 +269,8 @@ static void ppsLifecycle() {
   auto start = b.writes.size();
   b.bus = 5000; b.rdo = fixedRdo(1, 3000);    // source reset without a physical detach
   b.ticks(8);
-  CHECK(b.raises >= 2 && b.wrote(PIANO_CHG_PPS, word, start) && !b.barrierFails);   // the source's reset ends nothing: asked again
+  // the source's reset ends nothing: asked again, for 500 mA less, as it came under the whole current
+  CHECK(b.raises >= 2 && b.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, 2500), start) && !b.wrote(PIANO_CHG_PPS, word, start) && !b.barrierFails);
   b.ch.type = PIANO_CHG_T_UNKNOWN; b.fwReady = false; b.tick();
   CHECK(b.link.st.type == PIANO_CHG_T_UNKNOWN);
   b.ch.type = PIANO_CHG_T_PPS; b.fwReady = true; b.ticks(8);
@@ -317,7 +318,7 @@ static void ppsLifecycle() {
 // The skin lowers the currents by stock's wired rows and nothing else: no step of ours, no withdrawal of the 9 V, no wait to come back.
 static void ppsThermals() {
   Bench b(ppsBank(), ppsOptions());
-  CHECK(b.untilOn() && b.icl == 2500);
+  CHECK(b.untilOn() && b.icl == 3000);
   const auto start = b.writes.size();
   struct Row {int mc; unsigned icl;};
   for (const Row &row : {Row{35000, 1800}, Row{42400, 1700}, Row{43500, 1700}, Row{44000, 1200}, Row{47000, 1200}}) {
@@ -328,9 +329,9 @@ static void ppsThermals() {
   b.skin.virtual_valid = 0; b.ticks(6);            // a skin that no longer reads keeps its row
   CHECK(b.bus == 9000 && b.icl == 1200);
   b.skin.virtual_valid = 1; b.skin.virtual_milli_c = 32000; b.ticks(2);
-  CHECK(b.icl == 2500);
+  CHECK(b.icl == 3000);
   b.board.milli_c[PIANO_BOARD_TEMP_CHARGER] = 100000; b.ticks(12);   // the charger IC guards itself
-  CHECK(b.icl == 2500 && b.bus == 9000 && !b.wrote(PIANO_CHG_PD_FIXED, 5000, start));
+  CHECK(b.icl == 3000 && b.bus == 9000 && !b.wrote(PIANO_CHG_PD_FIXED, 5000, start));
 }
 
 static void batteryDrivenBudget() {
@@ -343,12 +344,12 @@ static void batteryDrivenBudget() {
       b.tick();
       CHECK(b.icl <= 1600 && b.fcc <= 1500);
       if (!b.raises) b.tick();
-      CHECK(b.raises == 1 && b.link.st.hv_ma == (mode == 1 ? 2500u : 3000u) && b.icl <= 500);
+      CHECK(b.raises == 1 && b.link.st.hv_ma == 3000 && b.icl <= 500);
       b.tick();
-      CHECK(b.link.st.hv == PIANO_CHG_HV_ON && b.icl == 2500 && b.fcc == 4000 && b.fv == 4480);
+      CHECK(b.link.st.hv == PIANO_CHG_HV_ON && b.icl == 3000 && b.fcc == 4000 && b.fv == 4480);
       CHECK((mode == 1 && b.wrote(PIANO_CHG_PD_FIXED, 9000)) ||
             (mode == 2 && b.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, 3000))));
-      CHECK(!b.wrote(PIANO_CHG_ICL, 1600) && !b.wrote(PIANO_CHG_ICL, 3000));
+      CHECK(!b.wrote(PIANO_CHG_ICL, 1600));   // the whole current at once, no step on the row
       // The PMIC stays in CV at the requested float as measured current falls.
       for (auto &pack : b.packs) {
         pack.socPct = 79;
@@ -356,7 +357,7 @@ static void batteryDrivenBudget() {
         pack.currentMa = 100;
       }
       b.tick();
-      CHECK(b.enable && b.fv == 4480 && b.fcc == 4000 && b.icl == 2500);
+      CHECK(b.enable && b.fv == 4480 && b.fcc == 4000 && b.icl == 3000);
       CHECK(!piano_mca_write_allowed_for(&b.m, PIANO_MCA_TERM_VOLT, 4540, 4));
     }
   }
@@ -384,7 +385,7 @@ static void batteryDrivenBudget() {
     for (int dc : {420, 455, 479}) {
       w.packs[1].tempDeciC = dc;
       w.ticks(4);
-      CHECK(w.icl == 2500 && w.fcc == 4000 && w.bus == 9000 && w.link.st.hv_ma == 2500);
+      CHECK(w.icl == 3000 && w.fcc == 4000 && w.bus == 9000 && w.link.st.hv_ma == 3000);
     }
   }
 }

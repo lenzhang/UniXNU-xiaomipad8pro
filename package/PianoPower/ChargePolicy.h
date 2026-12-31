@@ -77,7 +77,9 @@ enum {
 /* The bounds (mA, mV). */
 #define PIANO_CHG_ICL_DEFAULT 100u    /* the firmware's power-on input limit; put back on detach */
 #define PIANO_CHG_FCC_DEFAULT 500u    /* the fallback charge current; put back on detach */
-#define PIANO_CHG_ICL_ABS_MAX 2500u   /* stock and Ubuntu buck input ceiling at 9 V */
+#define PIANO_CHG_ICL_ABS_MAX 3000u   /* the buck's input at 9 V: a fixed 9 V object names 3 A at most without a 5 A cable (stock 2500; the PMIC's own range is 5000) */
+#define PIANO_CHG_PPS_ROW_MA 2500u    /* stock's PPS buck input; above it PIANO_CHG_PPS_BAND_MA of the request stay unused, */
+#define PIANO_CHG_PPS_BAND_MA 200u    /* because a PPS source at its limit lowers its voltage */
 #define PIANO_CHG_PD_REQUEST_MAX_MA 3000u /* PPS request ceiling, within the selected APDO */
 #define PIANO_CHG_FCC_ABS_MAX 3500u   /* stock chg_pps */
 #define PIANO_CHG_FCC_HV_MAX 3600u    /* stock MCA_FCC_MAX_MA: the 9 V FCC ceiling under cfg.hv_caps (QC3's row) */
@@ -310,7 +312,9 @@ typedef struct {
     uint32_t hv_ma;
     uint8_t pps_acked, pps_failed;
     uint8_t pps_buck_refused; /* after a PPS refusal a source's fixed 9 V goes first on this attach */
-    uint8_t fixed_ma_asked;   /* the larger current of the fixed 9 V object: asked, whatever came of it; once an attach */
+    uint8_t fixed_ma_asked;   /* the largest current asked of the fixed 9 V object on this attach, in 50 mA, whatever came of it */
+    uint16_t hv_cut_ma;       /* a 9 V that sagged above 1600 mA: no more than this is asked and drawn until hv_cut_ms + HV_CUT_MS */
+    uint64_t hv_cut_ms;
     uint8_t pd_5v_high, pd_5v_sag, pd_hv_sag;
     uint8_t hv_fails;         /* raised voltages lost or not reached in a row (strict session): the next try's delay follows it */
     uint64_t hv_on_ms, pd_detach_since_ms;

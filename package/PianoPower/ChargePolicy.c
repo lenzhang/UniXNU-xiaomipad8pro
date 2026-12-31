@@ -35,6 +35,8 @@
 #define NOTIFY_HOLD_MAX 3u        /* for at most this many decisions in a row; then the contract counts as lost */
 #define HV_PD_ROW_MA 1600u       /* stock in_pd, and the most the firmware requests for a fixed 9 V by voltage (0x21018) */
 #define HV_FIXED_MORE_MS 10000u  /* a fixed 9 V stands this long before more current is asked: two charger cycles read its list anew */
+#define HV_CUT_STEP_MA 500u      /* a 9 V that sags gives this much less the next time, never below 1600, */
+#define HV_CUT_MS 480000u        /* and the whole current is tried again after this */
 #define FCC_TBAT_MIN 15
 #define FCC_DERATE_FROM 48
 #define FCC_DERATE_STEP 300u
@@ -529,7 +531,7 @@ void piano_charge_ack(PianoChargeState *s, uint32_t property, uint32_t value, in
     if (slot < 0) return;
     if (slot == PIANO_CHG_S_FIXED_MA) {   /* the answer says nothing: the request the source accepted does (strict_hv) */
         s->pending &= (uint8_t)~(1u << slot);
-        s->fixed_ma_asked = 1;
+        s->fixed_ma_asked = (uint8_t)(value & 0xffu);
         return;
     }
     if (property == PIANO_CHG_PPS && s->volt_want_prop == property && s->volt_want_value == value &&
@@ -1220,16 +1222,32 @@ static int hv_waiting(const PianoChargeState *s, uint64_t now, int parity)
  * at most 1600 mA for it. For a plain PD source (type 10) it takes 0x21017 as two steps: that voltage's fixed object at 1600 mA at
  * most, then the current of the word for the voltage in force, up to the object's own. The word here names no voltage a source has,
  * so the first step does nothing. The input limit stays where it is: only a new request read back from UCSI raises it, so a source
- * or a firmware that refuses leaves the 1600 mA. Once an attach: after a sag the session comes back at 1600 mA and stays there. */
+ * or a firmware that refuses leaves the 1600 mA and is not asked for the same again on this attach. */
 static void ask_fixed_current(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p,
                               uint64_t now, uint32_t budget)
 {
     const uint32_t ma = budget / 50 * 50;
-    if (!stock_pd(c) || s->fixed_ma_asked || ma <= HV_PD_ROW_MA || in->contract_ma >= ma || in->type != PIANO_CHG_T_PD ||
+    if (!stock_pd(c) || ma <= HV_PD_ROW_MA || ma / 50 <= s->fixed_ma_asked || in->contract_ma >= ma || in->type != PIANO_CHG_T_PD ||
         !(in->valid & PIANO_CHG_IN_TYPE) || !(in->valid & PIANO_CHG_IN_PDOS) || (in->valid & PIANO_CHG_IN_PDO_UCSI) ||
         !s->hv_on_ms || now < s->hv_on_ms + HV_FIXED_MORE_MS || s->volt_set_prop != PIANO_CHG_PD_FIXED || s->volt_set_value != HV_MV ||
         (s->pending & (1u << PIANO_CHG_S_VOLT)) || !piano_charge_listed_object(in, 0, HV_MV, ma)) return;
     plan_write(c, s, p, now, PIANO_CHG_S_FIXED_MA, PIANO_CHG_PPS, piano_charge_fixed_ma_word(ma), 4);
+}
+
+/* A 9 V that sagged under more than 1600 mA: the next session asks and draws HV_CUT_STEP_MA less, and after HV_CUT_MS the whole. */
+static uint32_t hv_cut(const PianoChargeState *s, uint64_t now, uint32_t ma)
+{
+    return s->hv_cut_ma && now - s->hv_cut_ms < HV_CUT_MS ? umin(ma, s->hv_cut_ma) : ma;
+}
+
+static void hv_sagged(PianoChargeState *s, uint64_t now)
+{
+    if (!s->pd_hv_sag && s->icl_set > HV_PD_ROW_MA) {
+        s->hv_cut_ma = (uint16_t)umax(s->icl_set - umin(s->icl_set, HV_CUT_STEP_MA), HV_PD_ROW_MA);
+        s->hv_cut_ms = now;
+        s->fixed_ma_asked = 0;
+    }
+    s->pd_hv_sag = 1;
 }
 
 /* Bounded buck session. A voltage transition is only planned after the reduced currents are ACKed and ICL is read back;
@@ -1380,18 +1398,22 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
     }
     const int source = (in->valid & PIANO_CHG_IN_SOURCE) != 0;
     const uint32_t fixed9_cap = pd_buck ? PIANO_CHG_ICL_ABS_MAX : 5000u;
-    const uint32_t fixed9 = source ? umin(in->fixed9_ma, fixed9_cap) : 0;
+    const uint32_t fixed9 = source ? hv_cut(s, now, umin(in->fixed9_ma, fixed9_cap)) : 0;
     const uint32_t max_pps = stock_pd(c) ? umin(pps_cap, PIANO_CHG_ICL_ABS_MAX) : pps_cap;
     const int pps_tried = s->pps_buck_refused && fixed9 >= HV_FIXED_MIN_MA;
     int pps = c->hv == 2 && !pps_tried;
     const uint32_t apdo9 = source && !pps_tried && piano_charge_pps_enabled(c) ?
-                           umin(in->pps9_ma, max_pps) / 50 * 50 : 0;
+                           hv_cut(s, now, umin(in->pps9_ma, max_pps)) / 50 * 50 : 0;
     if (c->hv_order) {
         /* the Ubuntu port's order: the mode's own object, else the other one this source offers at 9 V; an object once asked
          * for stays the one judged (a change of offer ends it below, as the budget goes to 0) */
         if (s->hv == PIANO_CHG_HV_ASKED || s->hv == PIANO_CHG_HV_ON) pps = s->hv_pps;
         else if (pps && apdo9 < HV_PPS_MIN_MA && fixed9 >= HV_FIXED_MIN_MA) pps = 0;
-        else if (!pps && fixed9 < HV_FIXED_MIN_MA && apdo9 >= HV_PPS_MIN_MA) pps = 1;
+        else if (!pps && apdo9 >= HV_PPS_MIN_MA &&
+                 (fixed9 < HV_FIXED_MIN_MA ||
+                  /* a PPS source (type 11, 12) gets 1600 mA at most for its fixed 9 V (0x21018) and no word for more */
+                  (stock_pd(c) && (in->valid & PIANO_CHG_IN_TYPE) && in->type >= PIANO_CHG_T_PPS &&
+                   in->type <= PIANO_CHG_T_PD_VERIFY && apdo9 > umin(fixed9, HV_PD_ROW_MA)))) pps = 1;
     }
     const uint32_t budget = pps ? apdo9 : fixed9;
     if (pps && at9 && in->contract_protocol == 2 && (!pps_active || in->contract_mv != HV_MV ||
@@ -1433,6 +1455,10 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
         s->hv_pps = (uint8_t)pps;
         s->hv_ma = umin(in->contract_ma, budget);
         if (!pps) ask_fixed_current(c, in, s, p, now, budget);
+        else if (stock_pd(c)) {
+            if (s->hv_ma > PIANO_CHG_PPS_ROW_MA) s->hv_ma = umax(s->hv_ma - PIANO_CHG_PPS_BAND_MA, PIANO_CHG_PPS_ROW_MA);
+            if (s->hv_cut_ma && budget > requested_ma) want_volt(s, PIANO_CHG_PPS, piano_charge_pps_word(HV_MV, budget));
+        }
         return pd_buck ? s->hv_ma : umin(s->hv_ma, PIANO_CHG_ICL_CAP);
     }
     if (s->hv == PIANO_CHG_HV_ASKED) {
@@ -2107,7 +2133,10 @@ static void detached(const PianoChargeConfig *c, const PianoChargeInput *in, Pia
      * Captured 2026-12-26: replugged after 9.5 s, 9 V and MiPPS stayed blocked for the whole connection. */
     if (!p->own_bus) {
         if (!s->pd_detach_since_ms) s->pd_detach_since_ms = now ? now : 1;
-        if (cc_detached(in) || now >= s->pd_detach_since_ms + BUS_GONE_MS) s->pd_hv_sag = s->pd_5v_sag = 0;
+        if (cc_detached(in) || now >= s->pd_detach_since_ms + BUS_GONE_MS) {
+            s->pd_hv_sag = s->pd_5v_sag = 0;
+            s->hv_cut_ma = 0;
+        }
     }
     if (s->attached) {
         p->events |= PIANO_CHG_EV_DETACH;
@@ -2415,7 +2444,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
         if (pd_buck && !cc_detached(in) && !cp_buck_owns(in)) {
             if (s->hv == PIANO_CHG_HV_ON && !s->hv_qc && s->volt_want_value != 5000 &&
                 (in->bus_mv < HV_MIN_MV || in->bus_mv > HV_MAX_MV))
-                s->pd_hv_sag = 1;
+                hv_sagged(s, now);
             if (s->pd_5v_high && in->bus_mv < RP_SAG_MV) s->pd_5v_sag = 1;
         }
     } else if (!in->physical_detach) s->pd_detach_since_ms = 0;
@@ -2629,7 +2658,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     if (!charge_ok && p->why_off != PIANO_CHG_OFF_FIRMWARE) plan_enable(c, in, s, p, now, 0);
     uint32_t icl;
     if (hv_on) {
-        /* B4,12,34. A PD session's current is what the request in force names, up to the buck's 2500 mA. */
+        /* A PD session's current is what the request in force names, up to PIANO_CHG_ICL_ABS_MAX (33.2; stock: 1600 and 2500). */
         const uint32_t row = s->hv_qc ? piano_charge_icl_qc3_9v(hv_ma) : piano_charge_icl_9v(cls, hv_ma);
         icl = pd_hv ? umin(hv_ma, PIANO_CHG_ICL_ABS_MAX) :
                       umin(row, hv_caps(c) ? PIANO_CHG_ICL_ABS_MAX : icl_cap(c));
@@ -2726,8 +2755,9 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     if (!hv_on && ramped(c) && p->icl_why == PIANO_CHG_ICL_RP) full = umax(full, piano_charge_fcc_full(PIANO_CHG_C_DCP, 0));
     /* ICL/AICL limits source draw. The PMIC allocates the remaining power after system load to battery CC/CV. */
     const int fast = hv_on && hv_caps(c);
-    /* B4, B33-34: stock's battery current at 9 V, 3000 mA fixed and 3500 mA PPS (X allows 4000); the input limit governs the power. */
-    const uint32_t pd_fcc = stock_pd(c) ? umin(s->hv_pps ? 3500u : 3000u, 2 * icl) : c->source_max ? 4000u : umin(4000u, 2 * icl);
+    /* B33-34: stock's battery current at 9 V is 3000 mA at 1600 in and 3500 on PPS. With more input than that row it is 4000, stock's
+     * own most for this buck (beside the pump, X4330-42) and the Linux port's for PD. The temperature rows act on it below. */
+    const uint32_t pd_fcc = stock_pd(c) ? umin(icl > (s->hv_pps ? PIANO_CHG_PPS_ROW_MA : HV_PD_ROW_MA) ? 4000u : s->hv_pps ? 3500u : 3000u, 2 * icl) : c->source_max ? 4000u : umin(4000u, 2 * icl);
     if (fast && s->hv_qc) full = piano_charge_qc_fcc_9v(s->type);
     if (pd_hv) full = pd_fcc;
     const int battery_5v = c->source_max && !hv_on &&

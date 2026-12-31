@@ -35,7 +35,7 @@ struct Charger {
   // The answer to the current alone (piano_charge_fixed_ma_word, 33.2): the firmware of a type 10 source requests it at the voltage in
   // force, up to the object's own current; ignored; or taken by a source whose bus then falls to this many mV.
   bool moreCurrent = true;
-  uint32_t sagsTo = 0;
+  uint32_t sagsTo = 0, sagsAbove = 1600;
 };
 
 inline Charger xiaomi67() {   // an original-adapter-like list: PD 5/9/12/15/20 V and a 3.3-11 V APDO (6.1 A, read as 5 A)
@@ -183,7 +183,6 @@ struct Bench {
           CHECK(ch.type == PIANO_CHG_T_PD && bus > 8000 && ch.fixed9Object);
           if (ch.moreCurrent) {
             rdo = fixedRdo(ch.fixed9Object, std::min(ma, ch.fw[ch.fixed9Object - 1][2]));
-            if (ch.sagsTo) bus = ch.sagsTo;
           }
         } else if (ch.ppsObject) {bus = (w.value >> 16) * 20 == 9000 ? ch.nineVoltBus : 5000;
                            rdo = ppsRdo(ch.ppsObject, overridePpsMv ? overridePpsMv : (w.value >> 16) * 20,
@@ -196,11 +195,12 @@ struct Bench {
       }
       piano_charge_ack(&link.st, w.property, w.value, 0);
     }
+    if (ch.sagsTo && bus > 8000 && icl > ch.sagsAbove) bus = ch.sagsTo;   // a source that cannot hold what it lists
     if (opt.installed) {CHECK(icl <= 3000 && fcc <= 4000 && (bus < 6000 || opt.caps)); return;}   // the 9 V rows' bounds
     if (bus < 6000) CHECK(icl <= 3000 && fcc <= std::max(3000u, icl));
     else if (!opt.caps) CHECK(icl <= 1600 && fcc <= 1500);
     else if (!ch.pd) CHECK(icl <= 1600 && fcc <= (link.st.hv_qc ? 3600u : std::max(2 * icl, 500u)));
-    else CHECK(icl <= 2500 && fcc <= 4000);   // 20261130 parity: the stock PD 9 V row min(2 * ICL, 4000)
+    else CHECK(icl <= 3000 && fcc <= 4000);   // 20261130 parity: the stock PD 9 V row min(2 * ICL, 4000)
     // the float: the firmware's 4400; 4060 from 48 C with fv-hot or the caps; the stock 4480 with the caps, at PD 9 V and since
     // 2026-12-07 on a USB 5 V session (no PD) alike
     CHECK(fv == 4400 || ((opt.fvHot || opt.caps) && fv == 4060) || (opt.caps && fv == 4480));
@@ -240,7 +240,7 @@ struct Bench {
     for (unsigned i = 0; i < 200 && contract.seq == seq && !contract.quarantined; ++i)
       if (wire() < 0) break;
   }
-  void tick() {now += 5000; mcaCycle(); observe(); decide();}
+  void tick(uint64_t ms = 5000) {now += ms; mcaCycle(); observe(); decide();}
   void ticks(unsigned n) {for (unsigned i = 0; i < n; ++i) tick();}
   bool untilOn(unsigned n = 16) {for (unsigned i = 0; i < n && link.st.hv != PIANO_CHG_HV_ON; ++i) tick(); return link.st.hv == PIANO_CHG_HV_ON;}
   bool wrote(uint32_t property, uint32_t value, size_t after = 0) const {

@@ -1099,7 +1099,7 @@ bool PianoPower::start(IOService *provider)
       note("piano-power-pdo-canon=1 [PianoPdoCanonV1]: a firmware list out of source order is read by its fixed objects in voltage "
            "order (vSafe5V lowest; APDO objects never decode): fixed 5 V / 9 V contracts on such a list");
     note("charge/pd1 [PianoFastChargeV1]: piano-power-hv-order=%u piano-power-hv-caps=%u piano-power-qc=%u piano-power-fv-hot=%u "
-         "(order: mode 1 the fixed 9 V PDO else an APDO, mode 2 the APDO else the PDO; caps: 9 V PD/PPS up to 2500 mA buck input, "
+         "(order: mode 1 the fixed 9 V PDO else an APDO, mode 2 the APDO else the PDO; caps: 9 V PD/PPS up to 3000 mA buck input, "
          "battery CC/CV to 4480 mV; QC3 1600/3500, QC2 1200/2600 mA, QC FCC <= 2 x ICL; fv-hot: 4060 mV "
          "from 48 C, held at that float; all within the strict session's gates)", gArgs.hvOrder, gArgs.hvCaps, gArgs.qc, gArgs.fvHot);
     if (gArgs.ownBus)

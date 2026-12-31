@@ -125,7 +125,7 @@ struct Bench {
       piano_charge_ack(&link.st, w.property, w.value, 0);
     }
     CHECK(fcc <= (link.cfg.hv_caps ? 4000u : 1500u) && icl <= 3000);
-    if (bus >= 6000) CHECK(icl <= (link.cfg.hv_caps ? 2500u : 1600u));
+    if (bus >= 6000) CHECK(icl <= (link.cfg.hv_caps ? 3000u : 1600u));
   }
   int wire() {
     uint8_t request[PIANO_CONTRACT_REQUEST_MAX];
@@ -225,7 +225,7 @@ static void pad1FixedPd() {
       CHECK(b.pdoQueries && b.voltageRequests == 1 && b.wrote(PIANO_CHG_PD_FIXED, 9000));
       CHECK(b.bus == 9000 && b.contract.object == 2 && b.contract.mv == 9000 && b.contract.ma == firmwareMa);
       if (firmwareMa == 1600) CHECK(b.contract.rdo == 0x230280a0u);
-      CHECK(b.icl == (firmwareMa == 3000 ? 2500u : 1600u) && b.link.plan.icl_why == PIANO_CHG_ICL_9V);
+      CHECK(b.icl == (firmwareMa == 3000 ? 3000u : 1600u) && b.link.plan.icl_why == PIANO_CHG_ICL_9V);
     }
   }
   // The recorded PPM advertises no GET_PDOS. It still validates the same RDO

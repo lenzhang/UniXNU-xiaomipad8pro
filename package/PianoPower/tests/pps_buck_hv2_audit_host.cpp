@@ -227,7 +227,7 @@ struct Bench {
     drain();
   }
   void run(unsigned cycles) {for (unsigned i = 0; i < cycles; ++i) cycle();}
-  void on(uint32_t ma = 2500) {
+  void on(uint32_t ma = 3000) {
     for (unsigned i = 0; i < 30 && (link.st.hv != PIANO_CHG_HV_ON || icl != ma); ++i) cycle();
     if (link.st.hv != PIANO_CHG_HV_ON || bus != 9000 || icl != ma)
       std::fprintf(stderr, "HV=%u VBUS=%u ICL=%u expected=%u sag=%u\n",
@@ -351,7 +351,7 @@ static void bounds() {
     b.mca.pdo[1][0] = r.lo; b.mca.pdo[1][1] = r.hi; b.mca.pdo[1][2] = r.sourceMa;
     b.mca.pdos = 2;
     if (r.expected) {
-      b.on(r.expected > 2500 ? 2500 : r.expected);
+      b.on(r.expected);
       CHECK(b.count(PIANO_MCA_PPS, piano_charge_pps_word(9000, r.expected)) == 1);
     } else {
       b.run(24);
@@ -532,7 +532,7 @@ static void keepalive() {
     b.answer(reply);
     CHECK(b.link.st.hv_asked_ms == old + 4000 && !piano_charge_pps_expired(&b.link.st, b.now));
     b.decide();
-    CHECK(b.bus == 9000 && b.icl == 2500 && b.link.st.hv == PIANO_CHG_HV_ON);
+    CHECK(b.bus == 9000 && b.icl == 3000 && b.link.st.hv == PIANO_CHG_HV_ON);
   }
   CHECK(b.count(PIANO_MCA_PPS, piano_charge_pps_word(9000, 3000)) == 129);
 
@@ -564,7 +564,7 @@ static void keepalive() {
     CHECK(lost.link.st.hv != PIANO_CHG_HV_ON && lost.link.st.hv_fails == 1 && lost.link.plan.fallback == PIANO_CHG_FALLBACK_TIMEOUT);
     lost.withdraw();
     lost.run(20);
-    CHECK(lost.link.st.hv == PIANO_CHG_HV_ON && lost.bus == 9000 && lost.icl == 2500);   // asked again, behind the barrier (transmit)
+    CHECK(lost.link.st.hv == PIANO_CHG_HV_ON && lost.bus == 9000 && lost.icl == 3000);   // asked again, behind the barrier (transmit)
   }
 }
 
@@ -590,7 +590,7 @@ static void thermals() {
     hot.on();
     hot.boardTemp(PIANO_BOARD_TEMP_CHARGER, 100000);   // the charger IC guards itself
     hot.run(2);
-    CHECK(hot.link.st.hv == PIANO_CHG_HV_ON && hot.icl == 2500);
+    CHECK(hot.link.st.hv == PIANO_CHG_HV_ON && hot.icl == 3000);
     hot.boardTemp(PIANO_BOARD_TEMP_CHARGER, 30000);
     hot.queueRenew();
     hot.boardTemp(role, 60000);
@@ -618,7 +618,7 @@ static void thermals() {
     stale.decide();
     CHECK(!stale.skin.virtual_valid);
     CHECK(bool(stale.board.valid) == (age <= 3 * adcPeriodMs));
-    CHECK(stale.link.st.hv == PIANO_CHG_HV_ON && stale.icl == 2500 && stale.link.st.volt_want_prop == PIANO_MCA_PPS);
+    CHECK(stale.link.st.hv == PIANO_CHG_HV_ON && stale.icl == 3000 && stale.link.st.volt_want_prop == PIANO_MCA_PPS);
   }
 
   for (unsigned source = 0; source < 5; ++source) {

@@ -492,7 +492,7 @@ struct Rig {
       if (w.property == PIANO_MCA_PD_FIXED) CHECK(w.value == 5000 || w.value == 9000);
       if (w.property == PIANO_MCA_TERM_VOLT) CHECK(w.value == 4400 || w.value == 4480 || w.value == 4060 || w.value == 4500);
       // the one PPS word: more current from the fixed 9 V in force (33.2), which this replay's firmware does not act on
-      CHECK(w.property != PIANO_MCA_PPS || (w.value == piano_charge_fixed_ma_word(2500) && w.busMv >= 8000 && ++more == 1));
+      CHECK(w.property != PIANO_MCA_PPS || (w.value == piano_charge_fixed_ma_word(3000) && w.busMv >= 8000 && ++more == 1));
       CHECK(w.property != PIANO_MCA_QC_VOLT && w.property != PIANO_MCA_QC_PULSE &&
             w.property != PIANO_MCA_CP_STATE && w.property != PIANO_MCA_INPUT_SUSPEND);
     }

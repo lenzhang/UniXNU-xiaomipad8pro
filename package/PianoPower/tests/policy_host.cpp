@@ -301,7 +301,7 @@ static void testTables()
   const uint32_t b[][3] = {{5000, 5000, 3000}, {3300, 11000, 3250}};
   CHECK(piano_charge_pdo_5v_ma(b, 2) == 3000);
   CHECK(piano_charge_pdo_9v_ma(b, 2, 0, &pps) == 0);                   // hv=1: fixed only
-  CHECK(piano_charge_pdo_9v_ma(b, 2, 1, &pps) == 2500 && pps);         // capped at 2.5 A
+  CHECK(piano_charge_pdo_9v_ma(b, 2, 1, &pps) == 3000 && pps);         // capped at 3 A
   const uint32_t c[][3] = {{3300, 5900, 2000}, {5000, 5000, 3000}};
   CHECK(piano_charge_pdo_5v_ma(c, 2) == 2000);                         // the lowest covering 5 V
   const uint32_t d[][3] = {{5000, 5000, 3000}, {9000, 9000, 50}, {3300, 11000, 400}};
@@ -354,15 +354,15 @@ static void testTables()
   CHECK(piano_charge_write_allowed(&cfg, PIANO_CHG_QC_VOLT, 9000, 4) && piano_charge_write_allowed(&cfg, PIANO_CHG_QC_VOLT, 5000, 4));
   CHECK(!piano_charge_write_allowed(&cfg, PIANO_CHG_PPS, piano_charge_pps_word(9000, 2500), 4));
   cfg.strict_contract = cfg.limit = 1;
-  CHECK(piano_charge_write_allowed(&cfg, PIANO_CHG_PPS, piano_charge_pps_word(9000, 2500), 4));
-  CHECK(!piano_charge_write_allowed(&cfg, PIANO_CHG_PPS, piano_charge_pps_word(9000, 2550), 4));
+  CHECK(piano_charge_write_allowed(&cfg, PIANO_CHG_PPS, piano_charge_pps_word(9000, 3000), 4));
+  CHECK(!piano_charge_write_allowed(&cfg, PIANO_CHG_PPS, piano_charge_pps_word(9000, 3050), 4));
   cfg.strict_contract = cfg.limit = 0;
   CHECK(!piano_charge_write_allowed(&cfg, PIANO_CHG_PPS, piano_charge_pps_word(9000, 3050), 4));
   CHECK(!piano_charge_write_allowed(&cfg, PIANO_CHG_PPS, piano_charge_pps_word(8000, 3000), 4));
   CHECK(!piano_charge_write_allowed(&cfg, PIANO_CHG_PPS, piano_charge_pps_word(9000, 450), 4));
   CHECK(piano_charge_write_allowed(&cfg, PIANO_CHG_ICL, 2500, 4) && piano_charge_write_allowed(&cfg, PIANO_CHG_FCC, 3500, 4));
   cfg.icl_cap_ma = 9000; cfg.fcc_cap_ma = 9000;   // the absolute ceilings hold whatever the configuration says
-  CHECK(!piano_charge_write_allowed(&cfg, PIANO_CHG_ICL, 2501, 4) && !piano_charge_write_allowed(&cfg, PIANO_CHG_FCC, 3501, 4));
+  CHECK(!piano_charge_write_allowed(&cfg, PIANO_CHG_ICL, 3001, 4) && !piano_charge_write_allowed(&cfg, PIANO_CHG_FCC, 3501, 4));
 }
 
 // ------------------------------------------------------------------------------------------------------------ the 5 V decisions
@@ -2890,12 +2890,12 @@ static void testT14FiveVoltMax()
   // a 9 V source that reaches 9 V: unchanged (the 9 V row), and the barrier before the request (StrictSim::step checks it)
   {
     StrictSim s; daily(s, 1); s.run(40);
-    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500);   // T-14 9 V (a cool connector reads)
+    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 3000);   // T-14 9 V (a cool connector reads)
     // the 80 % limit keeps 9 V buck bypass active for VSYS while inhibiting battery cell charging (0x2003 = 0)
     s.soc = 80; s.run(30);
-    CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0 && s.icl == 2500 && s.plan.charge == 0);
+    CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0 && s.icl == 3000 && s.plan.charge == 0);
     s.soc = 75; s.run(30);                                  // resumed: cell charging back on at 9 V
-    CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 2500);
+    CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 3000);
     // any concurrent safety stop during s->hold withdraws VBUS back to 5 V immediately
     s.soc = 80; s.run(10); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
     s.temp(46); s.run(10); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);   // 46 C is no safety stop
@@ -2912,20 +2912,20 @@ static void testT14FiveVoltMax()
     // pause preserves the current contract/voltage while charging stays stopped
     s.cfg.pause = 1; s.run(10); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
     s.cfg.pause = 0; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
-    s.soc = 75; s.run(30); CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 2500);
+    s.soc = 75; s.run(30); CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 3000);
   }
   // The first eligible request follows the current barrier without waiting for demand.
   {
     StrictSim s; daily(s, 1); s.loadMa = 0;
     s.step(); CHECK(s.icl <= 1600 && s.busMv == 5000);
     s.step(); CHECK(s.wrote(PIANO_CHG_PD_FIXED, 9000));
-    s.step(); CHECK(s.icl == 2500 && !s.st.ramp_ma);
+    s.step(); CHECK(s.icl == 3000 && !s.st.ramp_ma);
   }
   // a warm pack asks for 9 V as a cool one does (stock and the Linux port have no battery temperature in that decision)
   {
     StrictSim s; daily(s, 1); s.temp(46);
     s.run(40);
-    CHECK(s.st.hv == PIANO_CHG_HV_ON && s.busMv == 9000 && s.icl == 2500);
+    CHECK(s.st.hv == PIANO_CHG_HV_ON && s.busMv == 9000 && s.icl == 3000);
   }
   // A 5 V PDO is applied directly after a failed 9 V request, even with no IBUS reading.
   {
@@ -3011,9 +3011,9 @@ static void testT14NineVolt()
     s.contractMa = rdoMa;   // the RDO at 9 V (StrictSim keeps the current; the voltage follows the request)
     s.run(18);   // two raise windows: the stock row min(2 * ICL, 4000) is in force (20261130 parity)
   };
-  {   // 9 V 3 A (the 70 W charger's fixed object, RDO 3000): 2500 in, 3500 charge
+  {   // 9 V 3 A (the 70 W charger's fixed object, RDO 3000): 3000 in, 3500 charge
     StrictSim s; daily(s); at9(s, 3000, 3000);
-    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500 && s.fcc == 4000 && s.plan.icl_why == PIANO_CHG_ICL_9V);
+    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 3000 && s.fcc == 4000 && s.plan.icl_why == PIANO_CHG_ICL_9V);
   }
   {   // a hot skin keeps the 9 V and its float: stock's wired row lowers the currents, nothing withdraws the voltage
     StrictSim s; daily(s); at9(s, 3000, 3000);
@@ -3023,15 +3023,15 @@ static void testT14NineVolt()
       CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 1200 && s.fv == 4480 && s.plan.charge);
     }
     s.skinDc = 300; s.run(4);
-    CHECK(s.busMv == 9000 && s.icl == 2500 && s.fcc == 4000);
+    CHECK(s.busMv == 9000 && s.icl == 3000 && s.fcc == 4000);
   }
   {   // 9 V 2 A (an 18 W charger): the object's 2000, independent 3500 mA CC vote
     StrictSim s; daily(s); at9(s, 2000, 2000);
     CHECK(s.busMv == 9000 && s.icl == 2000 && s.fcc == 4000);   // the stock row min(2 * ICL, 4000)
   }
-  {   // the cap: a 5 A object and RDO -> 2500 in
+  {   // the cap: a 5 A object and RDO -> 3000 in
     StrictSim s; daily(s); at9(s, 5000, 5000);
-    CHECK(s.busMv == 9000 && s.icl == 2500 && s.fcc == 4000);
+    CHECK(s.busMv == 9000 && s.icl == 3000 && s.fcc == 4000);
   }
   {   // an RDO below the object bounds it
     StrictSim s; daily(s); at9(s, 3000, 1800);
@@ -3043,14 +3043,14 @@ static void testT14NineVolt()
   }
   {   // no connector reading: the contract's current all the same
     StrictSim s; daily(s); s.boardValid = 0; at9(s, 3000, 3000);
-    CHECK(s.busMv == 9000 && s.icl == 2500 && s.fcc == 4000);
+    CHECK(s.busMv == 9000 && s.icl == 3000 && s.fcc == 4000);
   }
-  {   // heat: a warm connector or charger changes nothing; the connector's 60 C trip -> 100 mA; cool -> 2500 again
-    StrictSim s; daily(s); at9(s, 3000, 3000); CHECK(s.icl == 2500);
-    for (int dc : {450, 599}) {s.conn1Dc = dc; s.run(2); CHECK(s.icl == 2500 && s.fcc == 4000);}
+  {   // heat: a warm connector or charger changes nothing; the connector's 60 C trip -> 100 mA; cool -> 3000 again
+    StrictSim s; daily(s); at9(s, 3000, 3000); CHECK(s.icl == 3000);
+    for (int dc : {450, 599}) {s.conn1Dc = dc; s.run(2); CHECK(s.icl == 3000 && s.fcc == 4000);}
     s.conn1Dc = 600; s.run(2); CHECK(s.icl == 100 && s.enable == 0);
-    s.conn1Dc = 310; s.run(20); CHECK(s.busMv == 9000 && s.icl == 2500 && s.enable == 1);
-    s.chgrDc = 1000; s.boardValid |= PIANO_CHG_IN_CHGR; s.run(2); CHECK(s.icl == 2500 && s.fcc == 4000);
+    s.conn1Dc = 310; s.run(20); CHECK(s.busMv == 9000 && s.icl == 3000 && s.enable == 1);
+    s.chgrDc = 1000; s.boardValid |= PIANO_CHG_IN_CHGR; s.run(2); CHECK(s.icl == 3000 && s.fcc == 4000);
   }
   {   // a confirmed pack alert: no charge
     StrictSim s; daily(s); at9(s, 3000, 3000);
@@ -3058,19 +3058,19 @@ static void testT14NineVolt()
   }
   {   // a pack at 42, 45, 47 C: 9 V and the whole current (stock's normal row runs to 48)
     StrictSim s; daily(s); at9(s, 3000, 3000);
-    for (int c : {42, 45, 47}) {s.temp(c); s.run(8); CHECK(s.busMv == 9000 && s.fcc == 4000 && s.icl == 2500);}
+    for (int c : {42, 45, 47}) {s.temp(c); s.run(8); CHECK(s.busMv == 9000 && s.fcc == 4000 && s.icl == 3000);}
   }
   {   // 80/75: hold at 80 % keeps 9 V bypass on with cell charging off; 75 % resumes charging
     StrictSim s; daily(s); at9(s, 3000, 3000);
     s.soc = 80; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
     s.soc = 76; s.run(4); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
-    s.soc = 75; s.run(30); CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 2500);
+    s.soc = 75; s.run(30); CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 3000);
   }
   {   // without hv_caps nothing changes: the stage-A ceilings at 9 V
     StrictSim s; daily(s); s.cfg.hv_caps = 0; at9(s, 3000, 3000);
     CHECK(s.busMv == 9000 && s.icl == 1600 && s.fcc == 1500);
   }
-  // charge/pd2: PPS 9 V (mode 2) takes 2500 only with a cool connector reading, like the fixed rule; the row 1600 otherwise
+  // charge/pd2: PPS 9 V (mode 2) takes the contract current only with a cool connector reading, like the fixed rule; the row 1600 otherwise
   auto pps9 = [&](StrictSim &s, uint32_t apdoMa) {
     daily(s); s.cfg.hv = 2;
     s.boardValid |= PIANO_CHG_IN_CHGR;
@@ -3079,19 +3079,19 @@ static void testT14NineVolt()
     for (unsigned i = 0; i < 40 && s.busMv != 9000; ++i) s.step();
     s.run(18);   // two raise windows for the stock row (20261130 parity)
   };
-  {   // a 5 A APDO, a cool connector: PPS, 2500 in, the stock row min(2 * ICL, 4000) charge (20261130 parity)
+  {   // a 5 A APDO, a cool connector: PPS, 3000 in, the stock row min(2 * ICL, 4000) charge (20261130 parity)
     StrictSim s; pps9(s, 5000);
-    CHECK(s.busMv == 9000 && s.protocol == 2 && s.st.hv_pps && s.icl == 2500 && s.fcc == 4000 && s.plan.icl_why == PIANO_CHG_ICL_9V);
+    CHECK(s.busMv == 9000 && s.protocol == 2 && s.st.hv_pps && s.icl == 3000 && s.fcc == 4000 && s.plan.icl_why == PIANO_CHG_ICL_9V);
   }
   {   // no connector reading: the same
     StrictSim s; pps9(s, 5000); s.boardValid = 0; s.run(10);
-    CHECK(s.busMv == 9000 && s.protocol == 2 && s.icl == 2500 && s.fcc == 4000);
+    CHECK(s.busMv == 9000 && s.protocol == 2 && s.icl == 3000 && s.fcc == 4000);
   }
-  {   // a warm connector: the same; 60 C -> 100 mA; cool -> 2500 again
-    StrictSim s; pps9(s, 5000); CHECK(s.icl == 2500);
-    s.conn2Dc = 450; s.run(5); s.conn2Dc = 599; s.run(5); CHECK(s.icl == 2500 && s.fcc == 4000);
+  {   // a warm connector: the same; 60 C -> 100 mA; cool -> 3000 again
+    StrictSim s; pps9(s, 5000); CHECK(s.icl == 3000);
+    s.conn2Dc = 450; s.run(5); s.conn2Dc = 599; s.run(5); CHECK(s.icl == 3000 && s.fcc == 4000);
     s.conn2Dc = 600; s.run(2); CHECK(s.icl == 100);
-    s.conn2Dc = 300; s.run(20); CHECK(s.busMv == 9000 && s.icl == 2500);
+    s.conn2Dc = 300; s.run(20); CHECK(s.busMv == 9000 && s.icl == 3000);
   }
   {   // a 2 A APDO: its own current, the row does not bind
     StrictSim s; pps9(s, 2000);
@@ -3100,7 +3100,7 @@ static void testT14NineVolt()
   {   // 80/75 at PPS: hold at 80 % keeps 9 V bypass on with cell charging off; 75 % resumes charging
     StrictSim s; pps9(s, 5000);
     s.soc = 80; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
-    s.soc = 75; s.run(30); CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 2500);
+    s.soc = 75; s.run(30); CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 3000);
   }
 }
 
@@ -3181,10 +3181,10 @@ static void testPdGapFcc()
     if (getenv("PD_GAP_DEBUG"))
       std::printf("  pd watch=%d: first 9 V fcc=%u (icl %u) bus=%d icl=%u fcc=%u fcc_set=%u hv=%u below=%u\n", watch, firstFcc9,
                   iclAtFirst, s.busMv, s.icl, s.fcc, s.st.fcc_set, s.st.hv, below);
-    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500);   // the simulated request is 3 A
+    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 3000);   // the simulated request is 3 A
     CHECK(firstFcc9 >= 3000);                              // the first 9 V charge current is the row's, not 2 x a held limit
     CHECK(s.fcc >= 3000 && s.st.fcc_set >= 3000 && below == 0);
-    CHECK(s.fcc <= PIANO_CHG_FCC_HV_MAX);
+    CHECK(s.fcc <= 4000);
   };
   run(false);
   run(true);
@@ -3238,9 +3238,9 @@ static void testT14NotifyCycle()
   {   // during a hold a hot connector still takes the input to 100 mA, and a bus out of the 9 V window ends the hold
     NotifyBench b; daily(b.s); b.s.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2 | PIANO_CHG_IN_CHGR;
     for (unsigned i = 0; i < 40 && b.s.busMv != 9000; ++i) b.s.step();
-    b.s.run(6); CHECK(b.s.icl == 2500);                     // T-14 9 V with a cool connector
+    b.s.run(6); CHECK(b.s.icl == 3000);                     // T-14 9 V with a cool connector
     b.s.conn1Dc = 600; b.step(200, true); CHECK(b.s.plan.icl_ma == 100 && b.s.icl == 100 && b.s.enable == 0);
-    b.s.conn1Dc = 310; b.s.run(20); CHECK(b.s.icl == 2500);
+    b.s.conn1Dc = 310; b.s.run(20); CHECK(b.s.icl == 3000);
     b.s.busMv = 7500; b.step(200, true); CHECK(b.s.plan.icl_ma <= 1600 && b.s.plan.transition);
   }
   {   // the 80 % stop writes enable=0 immediately even during a notify hold while keeping 9 V bypass on
