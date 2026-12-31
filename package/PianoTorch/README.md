@@ -24,8 +24,8 @@ registry keys and platform calls. A current change notifies interested clients a
 The 400 mA total is OWNER-0717/0801's two 200 mA sinks, ITARGET and clamp 39.
 The module's lowest-threshold STATUS2 sample uses Linux's four-channel PM8550 sequence
 and restores both threshold fields. Neither temporary derating ceiling reduces Piano's
-400 mA. At normal thresholds a thermal trip or wired short turns the lamp off. A low supply
-and a current limit are told in `piano-torch-state` ("; the module reports ..."). An open indication can accompany the real-time fault bit. It does
+400 mA. Heat, a low supply, a current limit and a short are told in `piano-torch-state`
+("; the module reports ...") and switch nothing off, as in the stock drivers (W-504). An open indication can accompany the real-time fault bit. It does
 not prove a short or establish optical output. Lost enables or two unreadable guard
 samples also cause OFF.
 

@@ -7,8 +7,8 @@ Control starts enabled with the lamp off. Piano Monitor and the CLI accept reque
 from root and the console user. A duration is optional. The PMIC reports opens
 separately from shorts. The diagnostic boot options and example commands below
 are historical and no longer apply, as is the 85 °C processor limit (removed in
-W-453: the stock flash drivers read no processor temperature) and the 45 °C battery, low-supply
-and current-limit cut-offs (W-504: the stock torch path has none, its interrupt handler only logs). Optical qualification
+W-453: the stock flash drivers read no processor temperature) and every cut-off by the battery's
+temperature or the module's fault bits (W-504: the stock torch path has none, its interrupt handler only logs). Optical qualification
 remains outstanding.
 
 ## Historical status (2026-11-27)

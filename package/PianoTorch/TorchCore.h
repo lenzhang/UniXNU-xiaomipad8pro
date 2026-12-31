@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PianoTorch's portable part (docs/drivers/torch.md section 4): the SPMI write channel, the level 1 survey of the PM8550 flash
 // module, the only writes level 2 makes (an allowlist of registers of that one peripheral, each written read-modify-write
-// under its mask and read back), the torch on/off sequences, and the guard that turns the torch off (time limit, the module's own
-// fault and over-temperature bits, a lost or unreadable state).
+// under its mask and read back), the torch on/off sequences, and the guard that turns the torch off (time limit, a lost
+// or unreadable state).
 // No I/O of its own: reads and writes go through a Bus the kext (PianoTorch.cpp) or the host test (tests/torch_host.cpp) gives.
 #ifndef PIANO_TORCH_CORE_H
 #define PIANO_TORCH_CORE_H
@@ -378,7 +378,7 @@ class Controller {
 
 // ----------------------------------------------------------------------------------------------------------- the guard
 enum class Reason : uint8_t {
-  none, user, consoleChanged, timeout, bootFoundOn, pmicThermal, shortCircuit, statusUnreadable, lostState, writeFailed,
+  none, user, consoleChanged, timeout, bootFoundOn, statusUnreadable, lostState, writeFailed,
   sleep, shutdown
 };
 inline const char *reasonName(Reason r)
@@ -389,8 +389,6 @@ inline const char *reasonName(Reason r)
     case Reason::user: return "asked";
     case Reason::timeout: return "the time limit";
     case Reason::bootFoundOn: return "found on when the driver started";
-    case Reason::pmicThermal: return "the module's over-temperature bits";
-    case Reason::shortCircuit: return "a channel's short-circuit bit";
     case Reason::statusUnreadable: return "the status could not be read";
     case Reason::lostState: return "the module or channel enables differ from the requested state";
     case Reason::writeFailed: return "a write or its read-back failed";
@@ -406,22 +404,10 @@ struct Temperatures {
   int32_t batteryCenti = 0, flashDeci = 0;
 };
 
-// INT_RT_STS bit 0 also reports an open. Only STATUS1's short bits on the wired sinks trip the lamp.
-inline Reason pmicFault(const Controller::Live &l, uint8_t mask)
-{
-  // Low supply and the current limits are only told (Torch::describe), as in the stock drivers: the module sees to them itself.
-  if (l.statusOk) {
-    if (l.status2 & kSts2Thermal) return Reason::pmicThermal;
-    const Faults f = decodeFaults(l.status1, l.status2, l.status3, mask);
-    if (f.shortCircuit) return Reason::shortCircuit;
-  }
-  return Reason::none;
-}
-
+// The module's own fault bits (over-temperature, current limit, low supply, short, open) are told (Torch::describe) and switch
+// nothing off: the stock drivers only log or report them on the torch path, the module sees to them itself (UPSTREAM, W-504).
 inline Reason judge(const Controller::Live &l, unsigned &unreadable, uint8_t mask = kPianoChannelMask)
 {
-  const Reason fault = pmicFault(l, mask);
-  if (fault != Reason::none) return fault;
   // STATUS3 timer expiry is diagnostic. Either enable read can establish lost state.
   if ((l.moduleOk && !(l.moduleEn & kModuleEnBit)) || (l.channelsOk && (l.chanEn & 0x0f) != mask))
     return Reason::lostState;
@@ -486,12 +472,8 @@ class Torch {
     const bool foreign = o.live.channelsOk && (o.live.chanEn & 0x0f & ~mask);
     const bool enabled = (o.live.moduleOk && (o.live.moduleEn & kModuleEnBit)) ||
                          (o.live.channelsOk && (o.live.chanEn & 0x0f));
-    o.reason = pmicFault(o.live, mask);
-    if (o.reason == Reason::none) {
-      if (!o.live.ok) o.reason = Reason::statusUnreadable;
-      else if (lit_ ? !o.live.lit(mask_) : enabled)
-        o.reason = Reason::lostState;
-    }
+    if (!o.live.ok) o.reason = Reason::statusUnreadable;
+    else if (lit_ ? !o.live.lit(mask_) : enabled) o.reason = Reason::lostState;
     if (o.reason != Reason::none) {
       if (lit_ || (enabled && o.live.channelsOk && !foreign)) {
         if (!lit_) mask_ = mask;

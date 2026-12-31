@@ -59,7 +59,7 @@ static void testModule()
     CHECK(lamp.writes == onOrder);
     lamp.writes.clear();
     lamp.reg[kRegStatus1] |= 1u << (2 * (1 - ch));
-    CHECK(torch.poll(1001).reason == Reason::shortCircuit && lamp.writes == offOrder);
+    CHECK(torch.poll(1001).lit && lamp.writes.empty() && torch.request(1002, 0, 0).steps.ok && lamp.writes == offOrder);
     CHECK(!lamp.reg[kRegModuleEn] && !lamp.reg[kRegChanEn]);
   }
 
