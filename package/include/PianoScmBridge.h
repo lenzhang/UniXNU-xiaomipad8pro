@@ -8,7 +8,7 @@
  * PianoPower's audio heap and PianoCdsp's global-sync) put it between piano_scm_bridge_begin and piano_scm_bridge_end, with the
  * kernel-wide secure-call lock (PianoScmLock.h) held around all of it, so the word cannot change under them.
  *
- * The word, sm8750_scm_bridged, is PianoA830's, beside the lock's. While it is 0 begin and end make no call at all. */
+ * The word, sm8750_scm_bridged, is PianoA830's, beside the lock's. While it is off begin and end make no call at all. */
 #ifndef PIANO_SCM_BRIDGE_H
 #define PIANO_SCM_BRIDGE_H
 #include <stdint.h>
@@ -20,19 +20,31 @@ enum { PianoScmBridgeNotSupported = 4 };   /* SHMBRIDGE_RESULT_NOTSUPP */
 #define PIANO_SCM_BRIDGE_ONE_VM (1ull << 9)
 #define PIANO_SCM_BRIDGE_HLOS 3ull
 
-/* 1: on, and *word says so. 0: this secure world has none (plain addresses are right). -1: refused; r says how. */
+/* The word. Unknown: the enable call did not come back with an answer, so the secure world may be in either mode: a call that names a
+ * buffer is then made only if its bridge can be. Linux has no such state: its driver does not start (below). */
+enum { PianoScmBridgeOff = 0, PianoScmBridgeOn = 1, PianoScmBridgeUnknown = 2 };
+
+/* 1: on, and *word says so. 0: this secure world has none (plain addresses are right). -1: refused, or no answer; r says how, and the
+ * caller must not name a buffer to the secure world. As Linux: qcom_scm_shm_bridge_enable makes "no such call" and NOTSUPP
+ * -EOPNOTSUPP, with which qcom_tzmem_init goes on without bridges; any other error fails qcom_tzmem_enable and with it the probe of
+ * the whole SCM driver. */
 static inline int piano_scm_bridge_enable(Sm8750Scm *scm, volatile uint32_t *word, Sm8750SmcResult *r)
 {
     const uint64_t none[4] = {0, 0, 0, 0};
+    const uint32_t now = __atomic_load_n(word, __ATOMIC_ACQUIRE);
     int available = 0;
-    if (__atomic_load_n(word, __ATOMIC_ACQUIRE)) return 1;
+    if (now) return now == PianoScmBridgeOn ? 1 : -1;
     if (Sm8750ScmIsAvailable(scm, Sm8750ScmSvcMp, PianoScmBridgeEnableCmd, &available, r) != Sm8750ScmOk) return -1;
     if (!available) return 0;
-    if (Sm8750ScmCall(scm, SM8750_SCM_FID(0, Sm8750ScmSvcMp, PianoScmBridgeEnableCmd), 0, none, r) != Sm8750ScmOk) return -1;
-    if (r->x1 == PianoScmBridgeNotSupported) return 0;
-    if (r->x1) return -1;
-    __atomic_store_n(word, 1u, __ATOMIC_RELEASE);
-    return 1;
+    __atomic_store_n(word, (uint32_t)PianoScmBridgeUnknown, __ATOMIC_RELEASE);
+    const Sm8750ScmStatus status = Sm8750ScmCall(scm, SM8750_SCM_FID(0, Sm8750ScmSvcMp, PianoScmBridgeEnableCmd), 0, none, r);
+    if (status == Sm8750ScmTimeout || status == Sm8750ScmWaitqError || status == Sm8750ScmIoError) return -1;
+    if (status == Sm8750ScmOk && !r->x1) {
+        __atomic_store_n(word, (uint32_t)PianoScmBridgeOn, __ATOMIC_RELEASE);
+        return 1;
+    }
+    __atomic_store_n(word, (uint32_t)PianoScmBridgeOff, __ATOMIC_RELEASE);   /* an answer: they are not on */
+    return status == Sm8750ScmOk && r->x1 == PianoScmBridgeNotSupported ? 0 : -1;
 }
 
 /* phys and bytes in whole 4 KiB pages. 0 and the handle, or -1. */
@@ -54,12 +66,34 @@ static inline int piano_scm_bridge_begin(Sm8750Scm *scm, const volatile uint32_t
     *handle = 0;
     return __atomic_load_n(word, __ATOMIC_ACQUIRE) ? piano_scm_bridge_create(scm, phys, bytes, handle, &r) : 0;
 }
-/* Before the buffer's pages go back to the system (not for a call whose end is not known: its page stays, bridge and all). */
-static inline void piano_scm_bridge_end(Sm8750Scm *scm, uint64_t handle)
+/* 0: the secure world says the bridge is gone (or there was none). -1: it may still be there, so its pages must never go back to the
+ * system: they would be open to the secure world under their next owner. */
+static inline int piano_scm_bridge_end(Sm8750Scm *scm, uint64_t handle)
 {
     const uint64_t args[4] = {handle, 0, 0, 0};
     Sm8750SmcResult r;
-    if (handle) (void)Sm8750ScmCall(scm, SM8750_SCM_FID(0, Sm8750ScmSvcMp, PianoScmBridgeDeleteCmd), SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, &r);
+    if (!handle) return 0;
+    if (Sm8750ScmCall(scm, SM8750_SCM_FID(0, Sm8750ScmSvcMp, PianoScmBridgeDeleteCmd), SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, &r) !=
+        Sm8750ScmOk) return -1;
+    return r.x1 ? -1 : 0;
+}
+
+/* One call that names whole pages, with their bridge around it. The caller holds the kernel-wide lock. *made: the call was made, and
+ * *status is its answer. 1: the pages may go back to the system. 0: they stay wired for good, because the call, the making of the
+ * bridge or its deletion has no certain end. */
+static inline int piano_scm_bridge_around(Sm8750Scm *scm, const volatile uint32_t *word, uint64_t phys, uint64_t bytes,
+                                          Sm8750ScmStatus (*call)(void *context), void *context, int *made, Sm8750ScmStatus *status)
+{
+    const int needed = __atomic_load_n(word, __ATOMIC_ACQUIRE) != PianoScmBridgeOff;
+    uint64_t handle = 0;
+    *made = 0;
+    *status = Sm8750ScmError;
+    if (piano_scm_bridge_begin(scm, word, phys, bytes, &handle)) return 0;
+    *made = 1;
+    *status = call(context);
+    if (*status == Sm8750ScmTimeout || *status == Sm8750ScmWaitqError || *status == Sm8750ScmIoError) return 0;
+    if (needed && !handle) return 0;   /* a bridge without a handle cannot be deleted */
+    return !piano_scm_bridge_end(scm, handle);
 }
 
 #ifdef __cplusplus
