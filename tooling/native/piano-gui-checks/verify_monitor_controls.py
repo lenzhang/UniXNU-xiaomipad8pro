@@ -57,16 +57,12 @@ class Control:
     why: str = ''           # SKIP: why it is not operated; otherwise when it is not shown
 
 
-def toggle(id, place, value, turns=1):    # a press changes the value; further presses bring it back
-    return Control(id, place, 'toggle', value, turns)
+def toggle(id, place, value):    # a press changes the value, another one brings it back
+    return Control(id, place, 'toggle', value)
 def choose(id, place, value, want, why=''):   # one of several: the value becomes this; the one chosen before brings it back
     return Control(id, place, 'choose', value, want, why=why)
-def segments(id, place, value, *wants):   # each segment in turn
-    return Control(id, place, 'segments', value, wants)
 def opens(id, place, what, back, why=''):
     return Control(id, place, 'opens', '', what, back, why)
-def drawer(id, place, what):
-    return Control(id, place, 'drawer', '', what)
 def leaves(id, place, what='', why=''):   # it closes WHAT
     return Control(id, place, 'leaves', '', what or id, '', why)
 def front(id, place, app=''):             # another app comes to the front
@@ -82,89 +78,103 @@ def skip(id, why):
 
 
 RESTARTS = 'it restarts the tablet; the dialog it stands in is opened and cancelled'
-LEGACY = 'built only when the SwiftUI control centre is missing'
 RATE = 'this rate is not offered at the present size'
 LOCK = 'a PIN is stored only with --set-lock, on a tablet without one'
 MONITOR_FLAGS = {'cust.bar.cpu': 'ShowCPU', 'cust.bar.clock': 'showCPU', 'cust.bar.gpu': 'showGPU', 'cust.bar.skin': 'showTemp', 'cust.bar.memory': 'ShowMemory',
-                 'cust.bar.network': 'ShowBarNetwork', 'cust.bar.power': 'showPower', 'cust.bar.powerBattery': 'ShowPowerOnBattery',
-                 'cust.panel.compute': 'ShowPanelCompute', 'cust.panel.network': 'ShowPanelNetwork', 'cust.panel.power': 'ShowPanelPower',
-                 'cust.panel.switch': 'ShowPanelBootSwitch', 'cust.panel.expandDefault': 'ExpandAllDetails'}
+                 'cust.bar.network': 'ShowBarNetwork', 'cust.bar.power': 'showPower', 'cust.bar.powerBattery': 'ShowPowerOnBattery'}
 SWITCHES = {'auto-rotate': 'rotated.Locked', 'keep-awake': 'keep_awake', 'reverse-mouse': 'pref.ReverseMouseScroll', 'reverse-trackpad': 'pref.ReverseTrackpadScroll'}
 OSK = {0: 'docked', 1: 'split', 2: 'floating'}
 RATES = (60, 90, 120, 144)
 CATEGORIES = ('wifi', 'bluetooth', 'input', 'display', 'audio', 'power', 'crash', 'other')
 
+# The settings window's pages: the row that says which one is shown
+PAGES = {'lock': 'touchlock.setPin', 'touch': 'settings.touch.direct', 'display': 'tile.smoothFirst', 'energy': 'telemetry.copy', 'cover': 'panel.lid.sleep',
+         'boot': 'panel.boot.fastboot', 'help': 'panel.update', 'bar': 'cust.launchAtLogin'}
+
 # place: (the place it opens from, the control that opens it, what is there once it is open)
 PLACES = {
     'bar': (None, None, 'bar.monitor'),
-    'panel': ('bar', 'bar.monitor', 'panel.more'),
-    'torch': ('panel', 'tile.torch', 'torch.100'),
-    'packs': ('panel', 'panel.packs', 'packs.system'),
-    'telemetry': ('panel', 'panel.telemetry', 'telemetry.copy'),
-    'about': ('panel', 'panel.brand', 'about.project'),
-    'boot': ('panel', 'panel.boot.fastboot', 'boot.cancel'),
-    'upgrade': ('panel', 'panel.upgrade', 'upgrade.cancel'),
-    'menu': ('panel', 'panel.more', 'menu.quitApp'),
-    'customize': ('menu', 'menu.openCustomizeFromMenu', 'cust.done'),
-    'changelog': ('menu', 'menu.showChangelog', 'changelog.window'),
-    'feedback': ('panel', 'panel.report', 'feedback.window'),
+    'panel': ('bar', 'bar.monitor', 'panel.settings'),
+    'panel.keyboard': ('panel', 'tile.keyboard', 'osk.0'),
+    'panel.rate': ('panel', 'tile.rate', 'rate.60'),
+    'panel.lit': ('panel', 'tile.torch', 'tile.torchLevels'),
+    'settings': ('panel', 'panel.settings', 'settings.close'),
+    **{'touchlock' if page == 'lock' else f'settings.{page}': ('settings', f'settings.tab.{page}', row) for page, row in PAGES.items()},
+    'settings.lit': ('panel.lit', 'tile.torchLevels', 'torch.100'),
+    'boot': ('settings.boot', 'panel.boot.fastboot', 'boot.cancel'),
+    'upgrade': ('settings.help', 'panel.upgrade', 'upgrade.cancel'),
+    'changelog': ('settings.help', 'menu.showChangelog', 'changelog.window'),
+    'feedback': ('settings.help', 'panel.report', 'feedback.window'),
     'feedback.chosen': ('feedback', 'feedback.category.other', 'enabled:feedback.preview'),
     'feedback.recording': ('feedback', 'feedback.record', 'feedback.recordStop'),
     'feedback.recorded': ('feedback.recording', 'feedback.recordStop', 'feedback.recordDrop'),
     'feedback.preview': ('feedback.chosen', 'feedback.preview', 'feedback.previewBack'),
     'feedback.saved': ('feedback.chosen', 'feedback.save', 'feedback.done'),
-    'guide': ('panel', 'panel.guide', 'guide.begin'),
+    'guide': ('settings.help', 'panel.guide', 'guide.begin'),
     'guide.touch': ('guide', 'guide.begin', 'guide.touchMode.0'),
     'guide.keyboard': ('guide.touch', 'guide.step.keyboard', 'guide.osk.0'),
     'guide.display': ('guide.touch', 'guide.step.displayPower', 'guide.chargeLimit'),
     'guide.unlock': ('guide.touch', 'guide.step.unlock', 'guide.pin'),
     'guide.end': ('guide.touch', 'guide.step.bootOta', 'guide.start'),
-    'touchlock': ('panel', 'tile.touchLock', 'touchlock.close'),
     'touchlock.pin': ('touchlock', 'touchlock.setPin', 'touchlock.key1'),
     'touchlock.pattern': ('touchlock', 'touchlock.setPattern', 'touchlock.grid'),
-    **{f'bar.{name}': ('customize', f'cust.place.bar.{name}', f'bar.control.{name}') for name in SWITCHES},
+    **{f'bar.{name}': ('settings.bar', f'cust.place.bar.{name}', f'bar.control.{name}') for name in SWITCHES},
 }
 
 CONTROLS = [
     # The menu bar and the panel
-    opens('bar.monitor', 'bar', 'panel.more', 'bar.monitor'),
-    drawer('panel.version', 'panel', 'packs.system'),
-    drawer('panel.power', 'panel', 'telemetry.copy'),
-    drawer('panel.performance', 'panel', 'telemetry.copy'),
-    drawer('panel.packs', 'panel', 'packs.system'),
-    drawer('panel.telemetry', 'panel', 'telemetry.copy'),
-    drawer('panel.brand', 'panel', 'about.project'),
+    opens('bar.monitor', 'bar', 'panel.settings', 'bar.monitor'),
+    opens('panel.status', 'panel', 'telemetry.copy', 'settings.close'),
     toggle('tile.touchMode', 'panel', 'touch_mode'),
-    opens('tile.touchLock', 'panel', 'touchlock.window', 'touchlock.close'),
-    toggle('tile.chargeLimit', 'panel', 'system.ChargeLimit'),
-    toggle('tile.deepSleep', 'panel', 'system.AutoDeepSleepOnDisplayOff'),
-    toggle('tile.autoBrightness', 'panel', 'system.AutomaticBrightness'),
     toggle('tile.autoRotate', 'panel', 'rotated.Locked'),
-    toggle('tile.torch', 'panel', 'torch_ma', turns=3),
+    opens('tile.keyboard', 'panel', 'osk.0', 'panel.back'),
+    opens('tile.rate', 'panel', 'rate.60', 'panel.back'),
     toggle('tile.keepAwake', 'panel', 'keep_awake'),
-    toggle('tile.smoothFirst', 'panel', 'smooth'),
-    *[choose(f'osk.{n}', 'panel', 'osk.LayoutMode', mode) for n, mode in OSK.items()],
-    *[choose(f'rate.{hz}', 'panel', 'panel_hz', str(hz), RATE) for hz in RATES],
-    *[choose(f'torch.{ma}', 'torch', 'torch_ma', str(ma)) for ma in (100, 200, 400)],
-    updates('panel.update', 'panel'),
-    opens('panel.guide', 'panel', 'guide.window', 'close:guide.window'),
-    opens('panel.report', 'panel', 'feedback.window', 'close:feedback.window'),
-    choose('panel.lid.sleep', 'panel', 'system.LidCloseOnBattery', 'sleep'),
-    choose('panel.lid.displayOff', 'panel', 'system.LidCloseOnBattery', 'displayOff'),
-    choose('panel.key.displayOff', 'panel', 'system.PowerKeyShortPress', 'displayOff'),
-    choose('panel.key.sleep', 'panel', 'system.PowerKeyShortPress', 'sleep'),
-    choose('panel.brightness.auto', 'panel', 'system.AutomaticBrightness', 'on'),
-    choose('panel.brightness.manual', 'panel', 'system.AutomaticBrightness', 'off'),
-    front('panel.lockSettings', 'panel', 'com.apple.systempreferences'),
-    opens('panel.more', 'panel', 'menu.quitApp', 'bar.monitor'),
-    skip('panel.alert', 'shown only while an update is offered or the tablet is too hot'),
+    toggle('tile.torch', 'panel', 'torch_ma'),
+    opens('tile.torchLevels', 'panel.lit', 'torch.100', 'settings.close'),
+    opens('panel.settings', 'panel', 'settings.close', 'settings.close'),
+    *[choose(f'osk.{n}', 'panel.keyboard', 'osk.LayoutMode', mode) for n, mode in OSK.items()],
+    *[choose(f'rate.{hz}', 'panel.rate', 'panel_hz', str(hz), RATE) for hz in RATES],
+    leaves('panel.back', 'panel.keyboard'),
+
+    # The settings window: every page is opened from another one
+    leaves('settings.close', 'settings', 'settings.window'),
+    *[opens(f'settings.tab.{page}', 'settings.touch' if page == 'bar' else 'settings.bar', row, 'settings.tab.touch' if page == 'bar' else 'settings.tab.bar')
+      for page, row in PAGES.items()],
+
+    # Touch and keyboard
+    choose('settings.touch.direct', 'settings.touch', 'touch_mode', '0'),
+    choose('settings.touch.trackpad', 'settings.touch', 'touch_mode', '1'),
+    *[choose(f'settings.osk.{n}', 'settings.touch', 'osk.LayoutMode', mode) for n, mode in OSK.items()],
+    toggle('settings.reverseMouse', 'settings.touch', SWITCHES['reverse-mouse']),
+    toggle('settings.reverseTrackpad', 'settings.touch', SWITCHES['reverse-trackpad']),
+
+    # Display and flashlight
+    *[choose(f'settings.rate.{hz}', 'settings.display', 'panel_hz', str(hz), RATE) for hz in RATES],
+    toggle('tile.autoRotate.row', 'settings.display', 'rotated.Locked'),
+    toggle('tile.smoothFirst', 'settings.display', 'smooth'),
+    *[choose(f'torch.{ma}', 'settings.lit', 'torch_ma', str(ma)) for ma in (100, 200, 400)],
+
+    # Battery and speed
+    copies('telemetry.copy', 'settings.energy', 'diagnostics'),
+    opens('settings.toCover', 'settings.energy', 'panel.lid.sleep', 'settings.tab.energy'),
+
+    # Cover and power key
+    choose('panel.lid.sleep', 'settings.cover', 'system.LidCloseOnBattery', 'sleep'),
+    choose('panel.lid.displayOff', 'settings.cover', 'system.LidCloseOnBattery', 'displayOff'),
+    choose('panel.key.displayOff', 'settings.cover', 'system.PowerKeyShortPress', 'displayOff'),
+    choose('panel.key.sleep', 'settings.cover', 'system.PowerKeyShortPress', 'sleep'),
+    toggle('tile.chargeLimit', 'settings.cover', 'system.ChargeLimit'),
+    toggle('tile.deepSleep', 'settings.cover', 'system.AutoDeepSleepOnDisplayOff'),
+    toggle('tile.autoBrightness', 'settings.cover', 'system.AutomaticBrightness'),
+    front('panel.lockSettings', 'settings.cover', 'com.apple.systempreferences'),
 
     # The next start: every dialog is opened and cancelled
-    opens('panel.boot.android', 'panel', 'boot.cancel', 'boot.cancel', 'HyperOS is not installed'),
-    opens('panel.boot.ubuntu', 'panel', 'boot.cancel', 'boot.cancel', 'Ubuntu is not installed'),
-    opens('panel.boot.macos', 'panel', 'boot.cancel', 'boot.cancel'),
-    opens('panel.boot.fastboot', 'panel', 'boot.cancel', 'boot.cancel'),
-    opens('panel.upgrade', 'panel', 'upgrade.cancel', 'upgrade.cancel'),
+    opens('panel.boot.android', 'settings.boot', 'boot.cancel', 'boot.cancel', 'HyperOS is not installed'),
+    opens('panel.boot.ubuntu', 'settings.boot', 'boot.cancel', 'boot.cancel', 'Ubuntu is not installed'),
+    opens('panel.boot.macos', 'settings.boot', 'boot.cancel', 'boot.cancel'),
+    opens('panel.boot.fastboot', 'settings.boot', 'boot.cancel', 'boot.cancel'),
+    opens('panel.upgrade', 'settings.help', 'upgrade.cancel', 'upgrade.cancel'),
     leaves('boot.cancel', 'boot'),
     leaves('upgrade.cancel', 'upgrade'),
     toggle('upgrade.keepShared', 'upgrade', 'value:upgrade.keepShared'),
@@ -176,36 +186,28 @@ CONTROLS = [
     skip('stageFailed.cancel', 'shown only when the download of an upgrade failed'),
     skip('message.ok', 'shown only when an action was refused'),
 
-    # The drawers
-    updates('packs.system', 'packs'),
-    copies('packs.metal', 'packs', 'metal'),
-    copies('packs.inference', 'packs', 'inference'),
-    copies('telemetry.copy', 'telemetry', 'diagnostics'),
-    front('about.project', 'about'),
-    *[skip(f'legacy.{name}', LEGACY) for name in ('rotate', 'limit', 'torch', 'awake', 'torchLow', 'torchMedium', 'torchHigh')],
-
-    # The gear menu
-    opens('menu.showAbout', 'menu', 'window:new', 'close:new'),
-    updates('menu.handleUpdateAction', 'menu'),
-    opens('menu.showChangelog', 'menu', 'changelog.window', 'close:changelog.window'),
-    skip('menu.showToolUpdate', 'hidden: PianoMonitor carries no repository of its own'),
-    opens('menu.openCustomizeFromMenu', 'menu', 'cust.done', 'cust.done'),
-    opens('menu.replayOnboardingFromMenu', 'menu', 'guide.window', 'close:guide.window'),
-    opens('menu.reportProblemFromMenu', 'menu', 'feedback.window', 'close:feedback.window'),
+    # Updates and help
+    updates('panel.update', 'settings.help'),
+    opens('menu.showChangelog', 'settings.help', 'changelog.window', 'close:changelog.window'),
     skip('changelog.upgrade', RESTARTS + ' (the same dialog as panel.upgrade)'),
     front('changelog.guide', 'changelog'),
     front('changelog.releases', 'changelog'),
+    opens('panel.report', 'settings.help', 'feedback.window', 'close:feedback.window'),
+    opens('panel.guide', 'settings.help', 'guide.window', 'close:guide.window'),
+    copies('packs.metal', 'settings.help', 'metal'),
+    copies('packs.inference', 'settings.help', 'inference'),
+    front('about.project', 'settings.help'),
+    front('about.notices', 'settings.help'),
 
-    # Customize
-    *[toggle(id, 'customize', 'pref.' + key) for id, key in MONITOR_FLAGS.items()],
-    segments('cust.netStyle', 'customize', 'pref.BarNetDualStacked', False, True),
-    segments('cust.refresh', 'customize', 'pref.closedPollIntervalSeconds', 1.0, 2.0, 5.0, 10.0),
-    *[toggle(f'cust.place.panel.{name}', 'customize', f'pref.ShowControl.{name}') for name in SWITCHES],
-    *[toggle(f'cust.place.bar.{name}', 'customize', f'pref.BarControl.{name}') for name in SWITCHES],
+    # The menu bar
+    *[toggle(id, 'settings.bar', 'pref.' + key) for id, key in MONITOR_FLAGS.items()],
+    choose('cust.netStyle.single', 'settings.bar', 'pref.BarNetDualStacked', False),
+    choose('cust.netStyle.dual', 'settings.bar', 'pref.BarNetDualStacked', True),
+    *[choose(f'cust.refresh.{n}', 'settings.bar', 'pref.closedPollIntervalSeconds', float(n)) for n in (1, 2, 5, 10)],
+    *[toggle(f'cust.place.bar.{name}', 'settings.bar', f'pref.BarControl.{name}') for name in SWITCHES],
     *[toggle(f'bar.control.{name}', f'bar.{name}', value) for name, value in SWITCHES.items()],
-    toggle('cust.launchAtLogin', 'customize', 'value:cust.launchAtLogin'),   # the box shows what SMAppService answers after the change
-    Control('cust.reset', 'customize', 'resets', 'pref.ShowMemory'),
-    leaves('cust.done', 'customize'),
+    toggle('cust.launchAtLogin', 'settings.bar', 'value:cust.launchAtLogin'),   # the row shows what SMAppService answers after the change
+    Control('cust.reset', 'settings.bar', 'resets', 'pref.ShowMemory'),
 
     # Report a problem: nothing is sent
     *[Control(f'feedback.category.{name}', 'feedback', 'selects', f'selected:feedback.category.{name}') for name in CATEGORIES],
@@ -242,13 +244,14 @@ CONTROLS = [
     toggle('guide.chargeLimit', 'guide.display', 'system.ChargeLimit'),
     toggle('guide.deepSleep', 'guide.display', 'system.AutoDeepSleepOnDisplayOff'),
     toggle('guide.autoRotate', 'guide.display', 'rotated.Locked'),
-    opens('guide.pin', 'guide.unlock', 'touchlock.key1', 'touchlock.cancel touchlock.close'),
-    opens('guide.pattern', 'guide.unlock', 'touchlock.grid', 'touchlock.cancel touchlock.close'),
+    opens('guide.pin', 'guide.unlock', 'touchlock.key1', 'touchlock.cancel close:settings.window'),
+    opens('guide.pattern', 'guide.unlock', 'touchlock.grid', 'touchlock.cancel close:settings.window'),
     leaves('guide.later', 'guide.unlock', 'guide.pin'),
     leaves('guide.start', 'guide.end', 'guide.window'),
 
     # The touch lock
-    toggle('touchlock.native', 'touchlock', 'piano.preferNativeAquaLockScreen'),
+    choose('touchlock.screen.tablet', 'touchlock', 'piano.preferNativeAquaLockScreen', False),
+    choose('touchlock.screen.macos', 'touchlock', 'piano.preferNativeAquaLockScreen', True),
     opens('touchlock.setPin', 'touchlock', 'touchlock.key1', 'touchlock.cancel'),
     opens('touchlock.setPattern', 'touchlock', 'touchlock.grid', 'touchlock.cancel'),
     *[Control(f'touchlock.key{n}', 'touchlock.pin', 'digit', 'label:touchlock.digits') for n in range(10)],
@@ -257,30 +260,31 @@ CONTROLS = [
     Control('touchlock.grid', 'touchlock.pattern', 'draws', want='touchlock.password'),
     types('touchlock.password', 'touchlock.password'),
     leaves('touchlock.cancel', 'touchlock.pin', 'touchlock.key1'),
-    leaves('touchlock.close', 'touchlock', 'touchlock.window'),
     Control('touchlock.confirm', 'touchlock.password', 'sets_lock', 'lock.pinEnabled', True, why=LOCK),
     Control('touchlock.back', 'touchlock', 'lock_page', want='touchlock.setPin', why=LOCK),
     Control('touchlock.off', 'touchlock', 'lock_page', 'lock.authdbEnabled', False, why=LOCK),
     Control('touchlock.on', 'touchlock', 'lock_page', 'lock.authdbEnabled', True, why=LOCK),
-    Control('touchlock.default', 'touchlock', 'lock_default', 'lock.defaultMode', why=LOCK),
+    *[Control(f'touchlock.first.{mode}', 'touchlock', 'lock_page', 'lock.defaultMode', mode, why=LOCK) for mode in ('pattern', 'pin')],
     Control('touchlock.offAutoLogin', 'touchlock', 'lock_page', 'lock.autoLoginEnabled', True, why=LOCK),
     skip('touchlock.clearTries', 'shown only while the lock screen refuses more tries'),
     skip('touchlock.retry', 'shown only while piano-unlockd does not run'),
     skip('face.record', 'recording needs a person in front of the camera'),
     skip('face.start', 'it records the face of whoever sits there; needs a person in front of the camera'),
+    skip('face.password', 'shown only after face.record'),
     skip('face.cancel', 'shown only after face.record'),
+    skip('face.stop', 'shown only while a face is recorded'),
     skip('face.delete', 'shown only with a recorded face, which the check could not put back'),
     skip('face.deleteConfirm', 'it deletes the recorded face, which the check could not put back'),
 
     # Last: the app ends and is opened again
-    Control('menu.quitApp', 'menu', 'quits', 'monitor_pid'),
+    Control('menu.quitApp', 'settings.bar', 'quits', 'monitor_pid'),
 ]
 PLACES['touchlock.password'] = ('touchlock.pin', None, 'touchlock.password')   # Run.password_page types its way there
 ENTRY = {control.id: control for control in CONTROLS}
 DIALOGS = ('boot.cancel', 'upgrade.cancel', 'stageFailed.cancel', 'message.ok')
 # Pressed, or closed, when they stand in the way of the place to go to.
-UNWIND = DIALOGS + ('touchlock.cancel', 'touchlock.back', 'feedback.previewBack', 'feedback.back', 'guide.step.hello', 'cust.done')
-WINDOWS = {'touchlock.window': 'touchlock', 'feedback.window': 'feedback', 'guide.window': 'guide', 'changelog.window': 'changelog'}
+UNWIND = DIALOGS + ('touchlock.cancel', 'touchlock.back', 'feedback.previewBack', 'feedback.back', 'guide.step.hello', 'panel.back')
+WINDOWS = {'settings.window': 'settings', 'feedback.window': 'feedback', 'guide.window': 'guide', 'changelog.window': 'changelog'}
 NO_ANSWER = ('No Answer · Try Again', '没有回应 · 重试')   # PianoUpdateAnswer.failed's button title
 PATTERN = ('0.17,0.17', '0.83,0.17', '0.83,0.83', '0.17,0.83')   # 1-2-3-6-9-8-7 over the grid
 
@@ -386,10 +390,6 @@ class Run:
             there = [p for p in chain if self.present(PLACES[p][2])]
             if place in there:
                 return
-            if self.present('menu.quitApp') and 'menu' not in chain:
-                self.pad.close('menu.quitApp')
-                self.appears('menu.quitApp', gone=True, seconds=2)
-                continue
             markers = {PLACES[p][2] for p in chain}
             area = there[-1].split('.')[0] if there else ''
             blocker = next((id for id in UNWIND if self.present(id) and id not in markers and id.split('.')[0] != area), None)
@@ -397,7 +397,7 @@ class Run:
                 self.press(blocker)
                 self.appears(blocker, gone=True, seconds=2)
                 continue
-            other = next((w for w, home in WINDOWS.items() if w in self.windows and home != chain[-1].split('.')[0]), None)
+            other = next((w for w, home in WINDOWS.items() if w in self.windows and home not in {p.split('.')[0] for p in chain}), None)
             if other:
                 self.pad.close(other)
                 self.appears(other, gone=True, seconds=2)
@@ -426,27 +426,16 @@ class Run:
         changed, now = self.becomes(c.value, lambda v: v != before)
         if not changed:
             raise Fail(f'{c.value} stays {before}')
-        for _ in range(c.want):
-            self.goto(c.place)
-            last = self.get(c.value)
-            if last == before:
-                break
-            self.press(c.id)
-            self.becomes(c.value, lambda v: v != last)
+        self.goto(c.place)
+        self.press(c.id)
         self.must_be_back(c, before)
         return f'{c.value} {before} → {now} → {before}'
 
     def choose(self, c):
         rest = {o.want: o.id for o in CONTROLS if o.do == 'choose' and (o.place, o.value) == (c.place, c.value) and (o is c or self.present(o.id))}
-        return self.each_choice(c, rest, [c.want])
-
-    def segments(self, c):
-        return self.each_choice(c, {want: f'{c.id}#{n}' for n, want in enumerate(c.want)}, c.want)
-
-    def each_choice(self, c, rest, wants):
-        before = self.get(c.value)
-        if len(wants) == 1 and before == wants[0]:   # chosen already: another first, so that the press has something to change
-            wants = [next(w for w in rest if w != before), *wants]
+        before, wants = self.get(c.value), [c.want]
+        if before == c.want:   # chosen already: another first, so that the press has something to change
+            wants.insert(0, next(w for w in rest if w != before))
         for want in wants:
             self.goto(c.place)
             self.press(rest[want])
@@ -467,34 +456,16 @@ class Run:
             raise Fail(f'{c.value} was {before} and is left at {now}')
 
     def opens(self, c):
-        what, known = c.want, set(self.windows)
-        if what == 'window:new':
-            def probe():
-                self.look()
-                return next((w for w in self.windows if w not in known), None)
-            self.press(c.id)
-            new = self.until(probe)
-            if not new:
-                raise Fail('no window opens')
-            self.pad.close(new)
-            what = new
-        else:
-            if self.present(what) and c.id != 'bar.monitor':
-                raise Void(f'{what} is open already')
-            self.press(c.id)
-            if not self.appears(what):
-                raise Fail(f'{what} does not appear')
-            self.leave(c.back)
+        what = c.want
+        if self.present(what) and c.id != 'bar.monitor':
+            raise Void(f'{what} is open already')
+        self.press(c.id)
+        if not self.appears(what):
+            raise Fail(f'{what} does not appear')
+        self.leave(c.back)
         if not self.appears(what, gone=True):
             raise Fail(f'{what} does not go away')
-        return f'{c.want.removeprefix("window:")} opened and closed'
-
-    def drawer(self, c):
-        for gone in (False, True):
-            self.press(c.id)
-            if not self.appears(c.want, gone):
-                raise Fail(f'{c.want} does not {"go away" if gone else "appear"}')
-        return f'{c.want} shown and hidden'
+        return f'{what} opened and closed'
 
     def leaves(self, c):
         self.press(c.id)
@@ -546,7 +517,7 @@ class Run:
                     self.leave(back)
                     return 'leads to the new version'
             if 'panel.update' not in self.nodes:
-                self.goto('panel')
+                self.goto('settings.help')
             now = self.nodes['panel.update'].get('label')
             seen.append(now)
             if self.get(c.value) != before:
@@ -589,7 +560,7 @@ class Run:
             self.becomes(c.value, lambda v: v is not None)
         self.press(c.id)
         came, now = self.becomes(c.value, lambda v: v is None)
-        for name in [o.value for o in CONTROLS if o.place == 'customize' and o.value.startswith('pref.')]:
+        for name in [o.value for o in CONTROLS if o.place == 'settings.bar' and o.value.startswith('pref.')]:
             self.restore(name, before.get(name, DEFAULTS.get(name)))
         if not came:
             raise Fail(f'{c.value} is still {now}')
@@ -667,7 +638,7 @@ class Run:
             raise answer
         return answer
 
-    sets_lock = lock_page = lock_default = lock_row
+    sets_lock = lock_page = lock_row
 
     def confirm(self, name, want):
         """Type the password where it is asked for, and wait for the service."""
@@ -711,18 +682,19 @@ class Run:
                 self.confirm('lock.authdbEnabled', on)
                 rows[now] = f'the login rule shows the touch lock: {on}'
                 self.leave('touchlock.back')
-            now = 'touchlock.default'
+            now = 'touchlock.first.pattern'
             self.goto('touchlock.pattern')
             for _ in range(2):
                 self.pad.pointer('touchlock.grid', *PATTERN)
                 self.sleep(0.6)
             self.confirm('lock.patternEnabled', True)
             self.leave('touchlock.back')
-            for n, mode in ((0, 'pin'), (1, 'pattern')):   # a new pattern is shown first
-                self.press(f'{now}#{n}')
+            for mode in ('pin', 'pattern'):   # a new pattern is shown first
+                now = f'touchlock.first.{mode}'
+                self.press(now)
                 if not self.becomes('lock.defaultMode', lambda v: v == mode)[0]:
                     raise Fail(f'lock.defaultMode is not {mode}')
-            rows[now] = 'lock.defaultMode became pin, pattern'
+                rows[now] = f'lock.defaultMode became {mode}'
             now = 'touchlock.offAutoLogin'
             if auto:
                 self.end_with_auto_login()
@@ -749,16 +721,15 @@ class Run:
     def restore(self, name, wanted):
         """Bring a value back through a control that sets it."""
         for c in CONTROLS:
-            if c.value != name or c.do not in ('toggle', 'choose', 'segments') or c.place.startswith('bar.') or self.get(name) == wanted:
+            if c.value != name or c.do not in ('toggle', 'choose') or c.place.startswith('bar.') or self.get(name) == wanted:
                 continue
-            if c.do == 'choose' and c.want != wanted or c.do == 'segments' and wanted not in c.want:
+            if c.do == 'choose' and c.want != wanted:
                 continue
-            for _ in range(c.want if c.do == 'toggle' else 1):
-                self.goto(c.place)
-                last = self.known(name)
-                self.press(f'{c.id}#{c.want.index(wanted)}' if c.do == 'segments' else c.id)
-                if self.becomes(name, lambda v: v != last)[1] == wanted:
-                    return True
+            self.goto(c.place)
+            last = self.known(name)
+            self.press(c.id)
+            if self.becomes(name, lambda v: v != last)[1] == wanted:
+                return True
         return self.get(name) == wanted
 
     def row(self, c):
@@ -780,7 +751,7 @@ class Run:
 
     def all(self, only=(), told=lambda row: None):
         self.get('front')
-        shared = sorted({c.value for c in CONTROLS if c.value and ':' not in c.value and c.do in ('toggle', 'choose', 'segments')})
+        shared = sorted({c.value for c in CONTROLS if c.value and ':' not in c.value and c.do in ('toggle', 'choose')})
         before = {name: self.known(name) for name in shared}
         rows = []
         for c in CONTROLS:

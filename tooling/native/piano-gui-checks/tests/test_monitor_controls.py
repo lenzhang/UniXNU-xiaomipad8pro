@@ -21,10 +21,13 @@ import verify_monitor_controls as check
 # ---------------------------------------------------------------------------------------------------- the controls in the sources
 # A SwiftUI view that takes input, and a tap or drag put on another view.
 SWIFT_CONTROL = re.compile(r'(?<![\w.])(?:Button|Toggle|Picker|TextField|TextEditor|SecureField|Slider|Stepper|Menu|Link|DatePicker|ColorPicker|'
-                           r'PianoPatternGridView)\s*(?=[({])|\.(?:onTapGesture|onLongPressGesture|gesture|simultaneousGesture|'
+                           r'PianoPatternGridView|PianoTile|PianoSwitchRow|PianoChoiceRow|PianoLinkRow|PianoPill)\s*(?=[({])|\.(?:onTapGesture|onLongPressGesture|gesture|simultaneousGesture|'
                            r'highPriorityGesture|onDrag)\s*(?=[({])')
+# The app's own rows and buttons take their name as the first argument.
+SWIFT_ID = re.compile(r'\(\s*id: ("[^"]*"|\w+)')
 # identifier prefix: the enum whose raw values end it
-SWIFT_NAMES = {'osk.': 'PianoOskLayoutMode', 'rate.': 'PianoRefreshPreset', 'guide.osk.': 'PianoOskLayoutMode', 'guide.rate.': 'PianoRefreshPreset',
+SWIFT_NAMES = {'osk.': 'PianoOskLayoutMode', 'rate.': 'PianoRefreshPreset', 'settings.osk.': 'PianoOskLayoutMode', 'settings.rate.': 'PianoRefreshPreset',
+               'settings.tab.': 'PianoSettingsSection', 'guide.osk.': 'PianoOskLayoutMode', 'guide.rate.': 'PianoRefreshPreset',
                'guide.touchMode.': 'PianoTouchMode', 'guide.step.': 'PianoOnboardingStep', 'feedback.category.': 'PianoFeedbackCategory'}
 
 
@@ -88,7 +91,10 @@ def swift_controls(text):
     """(line, identifier source or None) of every control, comments left out."""
     text = re.sub(r'^\s*//[^\n]*', '', text, flags=re.M)
     for m in SWIFT_CONTROL.finditer(text):
-        names = [a[1:-1] for n, a in modifiers(text, m.end()) if n == 'accessibilityIdentifier']
+        if re.findall(r'^struct \w+: (\w+)', text[:m.start()], re.M)[-1:] == ['ToggleStyle']:
+            continue   # how a Toggle looks: the Toggle has the name
+        own = SWIFT_ID.match(text, m.end())
+        names = [own[1]] if own else [a[1:-1] for n, a in modifiers(text, m.end()) if n == 'accessibilityIdentifier']
         yield text.count('\n', 0, m.start()) + 1, names[0] if names else None, m.start(), text
 
 
@@ -109,24 +115,34 @@ def expand_swift(source, at, text, where):
     if source.startswith('"') and '\\(' not in source:
         return [source.strip('"')]
     if re.fullmatch(r'\w+', source):   # the parameter of a helper: every call gives a literal
-        head = [m for m in re.finditer(r'func (\w+)\(', text[:at])][-1]
-        calls = [text[m.end() - 1:closing(text, m.end() - 1)] for m in re.finditer(rf'(?<!func )\b{head[1]}\(', text)]
-        given = [re.search(rf'\b{source}: "([^"]+)"', c) for c in calls]
-        assert calls and all(given), f'{where}: a call of {head[1]} gives no literal {source}'
+        name, view = [m for m in re.finditer(r'func (\w+)\(|struct (\w+)', text[:at])][-1].groups()
+        if view:   # one of the views of SWIFT_ID: where it is used, its name is read
+            assert re.search(rf'struct {view}: View {{\s*let {source}: String\n', text), f'{where}: {source} is not the first argument of {view}'
+            return []
+        calls = [text[m.end() - 1:closing(text, m.end() - 1)] for m in re.finditer(rf'(?<!func )(?<!\.)\b{name}\(', text)]
+        unnamed = re.search(rf'func {name}\(_ {source}:', text)
+        given = [re.search(r'^\("([^"]+)"' if unnamed else rf'\b{source}: "([^"]+)"', c) for c in calls]
+        assert calls and all(given), f'{where}: a call of {name} gives no literal {source}'
         return [g[1] for g in given]
+    if ' ? ' in source:
+        return re.findall(r'"([^"]+)"', source)
     prefix = source.strip('"').split('\\(')[0]
     if prefix == 'touchlock.key':
         return [f'touchlock.key{n}' for n in range(10)]
-    if prefix == 'torch.':
-        return [f'torch.{ma}' for ma in re.findall(r'^\s*\((\d+), PianoL10n', text, re.M)]
+    if prefix == 'cust.refresh.':
+        return [prefix + n for n in re.search(r'ForEach\(\[([\d, ]+)\][^\n]*\n[^\n]*\n\s*PianoChoiceRow\(id: "cust\.refresh', text)[1].split(', ')]
+    if prefix == 'cust.place.bar.':
+        return [prefix + name for name in switch_names()]
+    if prefix == 'panel.boot.':
+        return [prefix + name for name in boot_names()]
     assert prefix in SWIFT_NAMES, f'{where}: say in SWIFT_NAMES what {source} becomes'
     return [prefix + value for value in enum_values(SWIFT_NAMES[prefix])]
 
 
-def shown_swift():
-    services = (APP / 'Panel/PianoServices.swift').read_text()
-    assert 'var actionsView: NSView? { nil }' in services, 'PianoActions.swift is shown again: read its controls too'
-    return [p for p in sorted(APP.glob('**/*.swift')) if 'tests' not in p.parts and p.name != 'PianoActions.swift']
+def boot_names():
+    """The systems a tablet can start: each has a row when it is installed."""
+    profile = (APP / 'Panel/status-profile.json5').read_text()
+    return re.findall(r'\bid: "([^"]+)"', re.search(r'targets: \[(.*?)\n    \]', profile, re.S)[1])
 
 
 def switch_names():
@@ -138,15 +154,8 @@ def switch_names():
 def expand_objc(source, text, where):
     if source.startswith('@"'):
         return [source[2:-1]]
-    if source == 'boxes[i].label':
-        tables = re.findall(r'ErhaiFlagBox k\w+Boxes\[\] = {(.*?)\n};', text, re.S)
-        return re.findall(r'@"([^"]+)"', ' '.join(tables))
-    if 'cust.place' in source:
-        return [f'cust.place.{place}.{name}' for place in ('bar', 'panel') for name in switch_names()]
     if source.startswith('[@"bar.control." '):
         return [f'bar.control.{name}' for name in switch_names()]
-    if source.startswith('[@"menu." '):
-        return ['menu.' + name for name in re.findall(r'\badd\(.*@selector\((\w+):\)', text)]
     raise AssertionError(f'{where}: say here what {source} becomes')
 
 
@@ -157,16 +166,9 @@ def objc_controls(path):
         where = f'{path.name}:{i + 1}'
         if line.lstrip().startswith(('//', '-', '@property', '#define')):
             continue
-        drawn = re.match(r'\s*([\w.]+)\.on(?:Action|Click) = \^', line)
-        native = re.search(r'\baction:(?:@selector|action\b)|\.action = @selector|checkboxWithTitle:', line)
-        if drawn:
-            near = lines[max(0, i - 2):i]
-            name = next((m for s in near if (m := re.match(rf'\s*{re.escape(drawn[1])}\.accessibilityIdentifier = (.*);', s))), None)
-        elif native and 'segmentedControlWithLabels' not in text[text.rfind('\n- (', 0, len('\n'.join(lines[:i]))):len('\n'.join(lines[:i + 1]))]:
-            near = lines[i:i + 9]
-            name = next((m for s in near if (m := re.search(r'\.accessibilityIdentifier = (.*);', s))), None)
-        else:
+        if not re.search(r'\baction:(?:@selector|action\b)|\.action = @selector|checkboxWithTitle:', line):
             continue
+        name = next((m for s in lines[i:i + 9] if (m := re.search(r'\.accessibilityIdentifier = (.*);', s))), None)
         yield where, expand_objc(name[1], text, where) if name else None
     alerts, named = text.count('[[NSAlert alloc] init]'), re.findall(r'nameDialog\(\w+, @"(\w+)", (.*)\);', text)
     if alerts != len(named):
@@ -177,7 +179,7 @@ def objc_controls(path):
 
 def controls_in_the_sources():
     found, nameless = {}, []
-    for path in shown_swift():
+    for path in sorted(p for p in APP.glob('**/*.swift') if 'tests' not in p.parts):
         for line, source, at, text in swift_controls(path.read_text()):
             where = f'{path.name}:{line}'
             if source is None:
@@ -191,12 +193,13 @@ def controls_in_the_sources():
             else:
                 found.update(dict.fromkeys(names, where))
     # The password goes into AppKit's own field, made by a representable.
-    assert 'box.field.setAccessibilityIdentifier("touchlock.password")' in (APP / 'TouchLock/PianoTouchLockView.swift').read_text()
-    found['touchlock.password'] = 'PianoTouchLockView.swift'
     # The digits are the lock screen's pad, which names its keys itself.
     assert 'PianoPinDigitPad(' in (APP / 'TouchLock/PianoTouchLockView.swift').read_text()
     assert '.accessibilityIdentifier("touchlock.key\\(digit)")' in (APP.parent / 'piano-unlock/Plugin/PianoPinPadView.swift').read_text()
     found.update({f'touchlock.key{n}': 'PianoPinPadView.swift' for n in range(10)})
+    for name, path in (('touchlock.password', 'TouchLock/PianoTouchLockView.swift'), ('face.password', 'FaceUnlock/PianoFaceView.swift')):
+        assert f'box.field.setAccessibilityIdentifier("{name}")' in (APP / path).read_text()
+        found[name] = path
     return found, nameless
 
 
@@ -214,10 +217,12 @@ class Table(unittest.TestCase):
         self.assertEqual(nameless, [None, None])
         named = [s for _, s, *_ in swift_controls('Button { go() } label: { Text("}") } // {\n  .buttonStyle(.plain)\n  .accessibilityIdentifier("new.one")\n  .padding()\n}')]
         self.assertEqual(named, ['"new.one"'])
+        rows = 'struct Page {\n  func flag(_ id: String) { PianoSwitchRow(id: id, title: "x") { } }\n  var body { flag("a.one"); flag("a.two"); PianoPill(id: "a.three", title: "y") { } }\n}'
+        self.assertEqual([expand_swift(s, at, text, '') for _, s, at, text in swift_controls(rows)], [['a.one', 'a.two'], ['a.three']])
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / 'View.m'
-            source.write_text('    _a.accessibilityIdentifier = @"a.b";\n    _a.onAction = ^{ };\n    _c.onClick = ^{ };\n    x.action = @selector(go:);\n')
-            self.assertEqual([names for _, names in objc_controls(source)], [['a.b'], None, None])
+            source.write_text('    x.action = @selector(go:);\n' + '\n' * 9 + '    b.action = @selector(go:);\n    b.accessibilityIdentifier = @"a.b";\n')
+            self.assertEqual([names for _, names in objc_controls(source)], [None, ['a.b']])
 
     def test_every_entry_says_what_must_happen(self):
         for c in check.CONTROLS:
@@ -238,8 +243,8 @@ class Table(unittest.TestCase):
     def test_the_values_are_those_of_the_app(self):
         prefs = (APP / 'Panel/Prefs.m').read_text()
         flags = dict(re.findall(r'\[(\w+)\] = { @"(\w+)"', prefs))
-        boxes = dict(re.findall(r'{ (\w+), @"(cust\.\w+\.\w+)" }', (APP / 'Panel/StatusPopoverView.m').read_text()))
-        self.assertEqual(check.MONITOR_FLAGS, {label: flags[flag] for flag, label in boxes.items()})
+        rows = re.findall(r'flag\("(cust\.\w+\.\w+)", \.(\w+),', (APP / 'Panel/PianoSettingsPages.swift').read_text())
+        self.assertEqual(check.MONITOR_FLAGS, {label: flags[flag] for label, flag in rows})
         self.assertEqual(set(check.SWITCHES), set(switch_names()))
         keys = re.search(r'ps_key_names\[PS_NKEYS\] = {(.*?)}', (TOOLS.parent / 'piano-power-settings/PowerSettingsModel.h').read_text(), re.S)[1]
         used = {c.value.partition('.')[2] for c in check.CONTROLS if c.value.startswith('system.')}
@@ -254,14 +259,14 @@ class Table(unittest.TestCase):
 # ------------------------------------------------------------------------------------------------------------- the runner, simulated
 class FakePad:
     """The app as its table describes it. FAULTS: 'dead:ID' does nothing, 'gone:ID' is not shown, 'grey:ID' is greyed out."""
-    PARENT = {'packs': 'panel', 'telemetry': 'panel', 'about': 'panel'}
+    TABS = {f'settings.tab.{page}': 'touchlock' if page == 'lock' else f'settings.{page}' for page in check.PAGES}
 
     def __init__(self, *faults, **values):
         self.faults = set(faults)
         self.now = 0.0
-        self.popover = self.dialog = self.drawer = self.recorded = None
-        self.menu = self.quit_app = self.chosen = False
-        self.open = {}       # window: page
+        self.popover = self.dialog = self.recorded = None
+        self.quit_app = self.chosen = False
+        self.open, self.page = {}, 'touchlock'   # window: page; the settings window's last one
         self.typed, self.pin, self.drawn, self.clip, self.lock_log = {}, '', 0, ('other', 'sum-of-other'), []
         self.saved = self.clip
         self.v = {'touch_mode': '0', 'panel_hz': '120', 'torch_ma': '0', 'keep_awake': '0', 'smooth': '0', 'monitor_pid': '71', 'reports': '0',
@@ -284,11 +289,11 @@ class FakePad:
             return ['bar', self.dialog]
         found = ['bar'] + [f'bar.{n}' for n in check.SWITCHES if self.v.get(f'pref.BarControl.{n}')]
         if self.popover:
-            found += [self.popover] + ([self.drawer] if self.drawer and self.popover == 'panel' else [])
+            found.append(self.popover)
             if self.popover == 'panel' and self.v['torch_ma'] != '0':
-                found.append('torch')
-        if self.menu:
-            found.append('menu')
+                found.append('panel.lit')
+        if 'settings' in self.open:
+            found += ['settings'] + (['settings.lit'] if self.open['settings'] == 'settings.display' else [])
         return found + list(self.open.values())
 
     def shown(self):
@@ -296,10 +301,12 @@ class FakePad:
         found = {c.id for c in check.CONTROLS if c.place in places and c.do != 'skip'}
         if self.dialog == 'boot':
             found = {'boot.cancel'}
-        page = self.open.get('touchlock')
-        if page and page != 'touchlock':
-            found -= {'touchlock.close'}
-            found |= {'touchlock.cancel'}
+        page = self.open.get('settings')
+        found = {i for i in found if not i.startswith('settings.tab.')} | (set(self.TABS) if page else set())
+        if self.popover in ('panel.keyboard', 'panel.rate'):
+            found.add('panel.back')
+        if page in ('touchlock.pin', 'touchlock.pattern', 'touchlock.again', 'touchlock.password'):
+            found.add('touchlock.cancel')
         if page == 'touchlock.again':
             found |= {f'touchlock.key{n}' for n in range(10)} | {'touchlock.delete'}
         if page == 'touchlock.done':
@@ -308,7 +315,7 @@ class FakePad:
             found |= {'touchlock.password', 'touchlock.confirm'}
         on = self.v['lock.authdbEnabled']
         for id, there in {'touchlock.off': on, 'touchlock.offAutoLogin': on, 'touchlock.on': self.v['lock.vaultPresent'] and not on,
-                          'touchlock.default': self.v['lock.pinEnabled'] and self.v['lock.patternEnabled']}.items():
+                          **dict.fromkeys(('touchlock.first.pin', 'touchlock.first.pattern'), self.v['lock.pinEnabled'] and self.v['lock.patternEnabled'])}.items():
             if not (page == 'touchlock' and there):
                 found.discard(id)
         if page != 'touchlock.done':
@@ -344,34 +351,30 @@ class FakePad:
             nodes['touchlock.digits'] = {'label': f'{len(self.pin)} digits entered'}
         if 'panel.update' in nodes:
             nodes['panel.update']['label'] = getattr(self, 'update_label', 'Check for Updates')
-        windows = [f'{w}.window' if w != 'about box' else 'About Piano Monitor' for w in self.open]
-        return {'nodes': nodes, 'windows': windows}
+        return {'nodes': nodes, 'windows': [f'{w}.window' for w in self.open]}
 
     def values(self):
         return {**self.v, 'clip': self.clip[0], 'clip_sum': self.clip[1]}
 
     def close(self, name):
-        if name == 'menu.quitApp':
-            self.menu = False
-        else:
-            self.open.pop('about box' if name.startswith('About') else name.removesuffix('.window'), None)
+        self.open.pop(name.removesuffix('.window'), None)
 
     def window(self, name, page):
-        self.popover, self.menu = None, False
+        self.popover = None
         self.open[name] = page
 
-    def set(self, c, id):
+    def settings(self, page):
+        self.pin, self.drawn, self.page = '', 0, page
+        self.window('settings', page)
+
+    def set(self, c):
         old = self.v.get(c.value, check.DEFAULTS.get(c.value))
         if c.do == 'choose':
             new = c.want
-        elif c.do == 'segments':
-            new = c.want[int(id.partition('#')[2])]
-        elif id.startswith('touchlock.default'):
-            new = ('pin', 'pattern')[int(id[-1])]
         elif c.value == 'torch_ma':
-            new = {'0': '100', '100': '200', '200': '400', '400': '0'}[old]
+            new = '100' if old == '0' else '0'
         elif c.value.startswith('pref.'):   # Prefs.m keeps no default
-            usual = c.id in check.MONITOR_FLAGS or c.id.startswith('cust.place.panel.')
+            usual = c.id in check.MONITOR_FLAGS
             new = not (usual if old is None else old)
             if new == usual:
                 new = None
@@ -383,7 +386,6 @@ class FakePad:
             self.v[c.value] = new
 
     def press(self, id):
-        whole, id = id, id.partition('#')[0]
         if id not in self.shown():
             return 'monitor-control-missing'
         if not self.tree()['nodes'][id]['enabled']:
@@ -395,41 +397,39 @@ class FakePad:
         steps = {'touch': 'guide.touch', 'keyboard': 'guide.keyboard', 'displayPower': 'guide.display', 'unlock': 'guide.unlock', 'bootOta': 'guide.end', 'hello': 'guide'}
         if c.value.startswith('value:') and id in self.boxes:
             self.boxes[id] ^= 1
-        elif c.do in ('toggle', 'choose', 'segments', 'lock_default') and ':' not in c.value:
-            self.set(c, whole)
+        elif c.do in ('toggle', 'choose') and ':' not in c.value:
+            self.set(c)
+            if self.popover:   # a choice goes back to the tiles
+                self.popover = 'panel'
+        elif id.startswith('touchlock.first.'):
+            self.v['lock.defaultMode'] = c.want
         elif id == 'bar.monitor':
-            self.popover, self.menu = (None if self.popover else 'panel'), False
+            self.popover = None if self.popover else 'panel'
         elif dialog:
-            self.dialog, self.popover = dialog, None
-        elif c.do == 'drawer':
-            name = check.ENTRY[c.want].place
-            self.drawer = None if self.drawer == name else name
-        elif id == 'panel.more':
-            self.menu = True
-        elif id in ('tile.touchLock', 'guide.pin', 'guide.pattern'):
-            self.window('touchlock', {'guide.pin': 'touchlock.pin', 'guide.pattern': 'touchlock.pattern'}.get(id, 'touchlock'))
-            self.pin = ''
-        elif id in ('panel.guide', 'menu.replayOnboardingFromMenu'):
+            self.dialog = dialog
+        elif id in ('tile.keyboard', 'tile.rate', 'panel.back'):
+            self.popover = {'tile.keyboard': 'panel.keyboard', 'tile.rate': 'panel.rate'}.get(id, 'panel')
+        elif id in self.TABS:
+            self.settings(self.TABS[id])
+        elif id in ('panel.settings', 'panel.status', 'tile.torchLevels', 'settings.toCover', 'guide.pin', 'guide.pattern'):
+            self.settings({'panel.settings': self.page, 'panel.status': 'settings.energy', 'tile.torchLevels': 'settings.display', 'settings.toCover': 'settings.cover',
+                           'guide.pin': 'touchlock.pin', 'guide.pattern': 'touchlock.pattern'}[id])
+        elif id == 'settings.close':
+            del self.open['settings']
+        elif id == 'panel.guide':
             self.window('guide', 'guide')
-        elif id in ('panel.report', 'menu.reportProblemFromMenu'):
+        elif id == 'panel.report':
             self.window('feedback', 'feedback')
         elif id == 'menu.showChangelog':
             self.window('changelog', 'changelog')
-        elif id == 'menu.showAbout':
-            self.window('about box', 'about box')
-        elif id == 'menu.openCustomizeFromMenu':
-            self.menu, self.popover = False, 'customize'
         elif id == 'menu.quitApp':
-            self.quit_app, self.v['monitor_pid'], self.popover, self.menu = True, '', None, False
+            self.quit_app, self.v['monitor_pid'], self.popover, self.open = True, '', None, {}
         elif c.do == 'updates':
-            self.menu = False
             if 'offline' in self.faults:
                 self.update_label = check.NO_ANSWER[0]
             else:
                 self.v['pref.LastUpdateCheck.a/b'] += 1
                 self.update_label = 'Up to Date: v1'
-        elif id == 'cust.done':
-            self.popover = 'panel'
         elif id == 'cust.reset':
             self.v = {k: v for k, v in self.v.items() if not k.startswith('pref.') or 'Update' in k}
         elif id in ('boot.cancel', 'upgrade.cancel'):
@@ -465,28 +465,26 @@ class FakePad:
         return None
 
     def lock(self, id):
-        page = self.open['touchlock']
-        if id == 'touchlock.close':
-            del self.open['touchlock']
-        elif id in ('touchlock.setPin', 'touchlock.setPattern'):
+        page = self.open['settings']
+        if id in ('touchlock.setPin', 'touchlock.setPattern'):
             self.pin, self.drawn = '', 0
-            self.open['touchlock'] = {'touchlock.setPin': 'touchlock.pin', 'touchlock.setPattern': 'touchlock.pattern'}[id]
+            self.open['settings'] = {'touchlock.setPin': 'touchlock.pin', 'touchlock.setPattern': 'touchlock.pattern'}[id]
         elif id in ('touchlock.cancel', 'touchlock.back'):
-            self.pin, self.drawn, self.open['touchlock'] = '', 0, 'touchlock'
+            self.pin, self.drawn, self.open['settings'] = '', 0, 'touchlock'
         elif id.startswith('touchlock.key'):
             self.pin += id[-1]
             if page == 'touchlock.again' and len(self.pin) == 4:
-                self.wants, self.open['touchlock'] = 'lock.pinEnabled', 'touchlock.password'
+                self.wants, self.open['settings'] = 'lock.pinEnabled', 'touchlock.password'
         elif id == 'touchlock.delete':
             self.pin = self.pin[:-1]
         elif id == 'touchlock.next':
-            self.pin, self.open['touchlock'] = '', 'touchlock.again'
+            self.pin, self.open['settings'] = '', 'touchlock.again'
         elif id == 'touchlock.offAutoLogin':
-            self.wants, self.open['touchlock'] = 'lock.autoLoginEnabled', 'touchlock.password'
+            self.wants, self.open['settings'] = 'lock.autoLoginEnabled', 'touchlock.password'
         elif id in ('touchlock.off', 'touchlock.on'):
-            self.v['lock.authdbEnabled'], self.open['touchlock'] = id == 'touchlock.on', 'touchlock.done'
+            self.v['lock.authdbEnabled'], self.open['settings'] = id == 'touchlock.on', 'touchlock.done'
         elif id == 'touchlock.confirm' and self.typed.pop('touchlock.password', '') == 'the password':
-            self.v[self.wants], self.open['touchlock'] = True, 'touchlock.done'
+            self.v[self.wants], self.open['settings'] = True, 'touchlock.done'
             if self.wants == 'lock.patternEnabled':
                 self.v['lock.defaultMode'] = 'pattern'
             on = self.wants != 'lock.autoLoginEnabled'
@@ -503,7 +501,7 @@ class FakePad:
         if id == 'touchlock.grid':
             self.drawn += 1
             if self.drawn == 2:
-                self.wants, self.open['touchlock'] = 'lock.patternEnabled', 'touchlock.password'
+                self.wants, self.open['settings'] = 'lock.patternEnabled', 'touchlock.password'
 
     def clip_save(self):
         self.saved = self.clip
@@ -562,8 +560,8 @@ class Runner(unittest.TestCase):
         self.assertTrue(pad.v['lock.autoLoginEnabled'])
 
     def test_a_failed_touch_lock_leaves_the_automatic_login(self):
-        rows, pad = operate('dead:touchlock.default', password='the password', only=['touchlock.default'])
-        self.assertEqual((rows['touchlock.default'][0], pad.lock_log), ('FAIL', ['forget']))
+        rows, pad = operate('dead:touchlock.first.pattern', password='the password', only=['touchlock.first.pattern'])
+        self.assertEqual((rows['touchlock.first.pattern'][0], pad.lock_log), ('FAIL', ['forget']))
         self.assertTrue(pad.v['lock.autoLoginEnabled'])
 
     def test_a_stored_pin_is_never_replaced(self):
@@ -578,7 +576,7 @@ class Runner(unittest.TestCase):
                 self.assertEqual(operate(f'dead:{c.id}', only=[c.id])[0][c.id][0], 'FAIL')
 
     def test_a_control_that_is_not_there_fails(self):
-        for id in ('tile.torch', 'panel.boot.macos', 'touchlock.grid', 'menu.showAbout', 'guide.osk.1'):
+        for id in ('tile.torch', 'panel.boot.macos', 'touchlock.grid', 'settings.tab.boot', 'guide.osk.1'):
             with self.subTest(control=id):
                 self.assertEqual(operate(f'gone:{id}', only=[id])[0][id][0], 'FAIL')
         self.assertEqual(operate('gone:panel.boot.ubuntu', only=['panel.boot.ubuntu'])[0]['panel.boot.ubuntu'][0], 'SKIP')
