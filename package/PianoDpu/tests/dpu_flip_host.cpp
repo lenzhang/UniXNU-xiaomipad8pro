@@ -804,6 +804,7 @@ struct HostHw {
 };
 
 // One whole rig: models, the survey of them, the engine.
+static uint32_t rigFast = 0;   // piano-dpu-fast of the next rigs: 0, the paths v1.3.2 ships
 struct Rig {
   Ram ram;
   SmmuModel smmu;
@@ -816,6 +817,7 @@ struct Rig {
   explicit Rig(int variant = 0, uint32_t sctlr = 0xe0) : smmu(sctlr)
   {
     f.pages = pageList.data();
+    f.cfg.fast = rigFast;
     smmu.ram = &ram;
     dpu.smmu = &smmu;
     bootState(dpu, variant);
@@ -3868,8 +3870,10 @@ static void testWholeTlb()
     CHECK(r.f.mapPages(s, unsigned(surface.pages.size()), &why) && !stale() && r.hw.leafInvalidations == count && r.smmu.tlb.count(dpPage));
     external = false;
     // A sync that is not acknowledged is a failure on either way: the window keeps its pin.
+    // It is given up after the same polls as the way by address, not after a bank enable's.
     r.smmu.syncStuck = true;
-    CHECK(!r.f.unmap(s));
+    const uint64_t stuck = r.hw.now;
+    CHECK(!r.f.unmap(s) && r.hw.now - stuck < 10000);
     r.smmu.syncStuck = false;
     // A cursor window's few pages go by address.
     r.hw.leafInvalidations = 0;
@@ -5558,6 +5562,23 @@ static void testDirectSyncLost()
   }
 }
 
+// v1.3.2's rules for the end of a lease do not depend on how the drain and the invalidation were proven: its own tests, with
+// piano-dpu-fast's bits on. A held window's test refuses a clean that bit 1 would skip.
+static void testDirectLeasesFast()
+{
+  for (const uint32_t fast : {kFastDefault, kFastAll}) {
+    rigFast = fast;
+    testDirectLeaseEnds();
+    testDirectLostStore();
+    testDirectReturnStaysOpen();
+    testDirectReturnFault();
+    testDirectSyncLost();
+    rigFast = fast & ~kFastClean;
+    testDirectHeldLease();
+  }
+  rigFast = 0;
+}
+
 // The producer's lease over a compressed desktop: the surface it drew is the one the pipes decode, from latch to retirement.
 static void testUbwcLease()
 {
@@ -6909,6 +6930,7 @@ int main(int argc, char **argv)
   testDirectReturnFault();
   testDirectHeldLease();
   testDirectSyncLost();
+  testDirectLeasesFast();
   testSharedBankPrimaryRecovery();
   testWholeTlb();
   testDirectCleanEpoch();

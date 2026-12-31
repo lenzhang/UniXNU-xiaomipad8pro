@@ -3521,7 +3521,7 @@ class Flipper {
     const bool whole = wholeTlb(count);
     const uint64_t from = hw.nowUs();
     hw.withTlbLock([&] {
-      synced = whole ? smmu::tlbSync(io, plan.cb)
+      synced = whole ? sharedContext ? smmu::tlbSync(io, plan.cb, smmu::kLeafSyncPolls) : smmu::tlbSync(io, plan.cb)
                      : smmu::invalidateLeaves(io, plan, smmu::windowIova(slot), count + smmu::kGuardPages);
     });
     const uint64_t us = hw.nowUs() - from;

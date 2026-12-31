@@ -364,11 +364,14 @@ bool waitTlb(Io &io, uint32_t cb, unsigned polls)
 }
 
 template <class Io>
-bool tlbSync(Io &io, uint32_t cb)
+bool tlbSync(Io &io, uint32_t cb, unsigned polls = 100000)
 {
   io.wr(cb + kTlbiAll, 0xffffffffu);
-  return waitTlb(io, cb, 100000);
+  return waitTlb(io, cb, polls);
 }
+
+// The polls of a sync on the bank both outputs use, whichever way its entries went: a lost one costs a frame, not the display.
+constexpr unsigned kLeafSyncPolls = 5000;
 
 // IHI 0062D.c: last-level invalidation of a 4 KiB VA or IPA. Upper
 // descriptors must remain linked. AArch64 commands are single 64-bit stores.
@@ -380,7 +383,7 @@ bool invalidateLeaves(Io &io, const BankPlan &p, uint32_t iova, unsigned pages)
   const uint32_t reg = p.cb + (s1 ? kTlbival : kTlbiipas2l);
   for (unsigned i = 0; i < pages; ++i) io.wr64(reg, first + i);
   io.barrier();
-  return waitTlb(io, p.cb, 5000);
+  return waitTlb(io, p.cb, kLeafSyncPolls);
 }
 
 struct EnableResult {
