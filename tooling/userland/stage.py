@@ -208,7 +208,8 @@ BUNDLED_AGENT = re.compile(re.escape(AGENT_DIR) + r'com\.unixnu\.piano-[a-z0-9-]
 STARTUP_UNIT = 'piano-helper'
 STARTUP_SUPERSEDED_UNITS = frozenset(('piano-system-support', 'piano-session-support', 'piano-loginwindow-support',
                                       'piano-startup-aqua-handover', 'piano-coreimage-compat', 'piano-coreimage-restore',
-                                      'piano-login-front', 'piano-aerial-idle-still', 'piano-slim-session'))
+                                      'piano-login-front', 'piano-aerial-idle-still', 'piano-slim-session',
+                                      'piano-pen-rate'))   # its task is piano-panel-rate's (W-509)
 # The Bluetooth runtime of earlier kits: the installed bluetoothd replaces it, and its receipt never brings it back.
 RETIRED_BT = 'piano-bluetooth-path1'
 # White-icon /Applications standalone apps retired in v1.1.0 (PianoRemote held back for redesign; PianoCameraCapture diagnostic bundle
