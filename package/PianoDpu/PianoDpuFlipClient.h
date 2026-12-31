@@ -11,8 +11,8 @@
 //                        < 8.4 ms at 120 Hz; at most piano-dpu-latch ms). kPianoDpuFlipShown: on the panel now, the previous surface
 //                        free. kPianoDpuFlipPaused asks the caller to keep the frame queued for wake. Other refusals use the boot
 //                        framebuffer fallback (the caller copies the frame there and asks for it back with surface = nullptr).
-//   surface == nullptr   back to the boot framebuffer (the caller has just copied a frame there): returns once latched, at once when it
-//                        is on the panel already. kPianoDpuFlipShown.
+//   surface == nullptr   back to the boot framebuffer (the caller has just copied a frame there, or cleared it: what it held before is
+//                        never a picture to show): returns once latched, at once when it is on the panel already. kPianoDpuFlipShown.
 // A missed latch or an underrun costs its frame, not the boot: kPianoDpuFlipLatch (that frame is dropped, the one before it stays)
 // and kPianoDpuFlipUnderrun (only once a streak of them gave flips up) use the boot framebuffer fallback like any refusal, and the
 // next flip is served again. Flips given up answer kPianoDpuFlipOff until a later flip latches again (bounded).
@@ -70,6 +70,10 @@ constexpr uintptr_t kPianoDpuFlipProducerComplete = 1;
 // For a null-surface return to splash (legacy or direct), p4 can request
 // that the mapped DMA4 plane stay up. In this case p3 is a bool output.
 constexpr uintptr_t kPianoDpuFlipKeepCursor = 1;
+// For a null-surface direct request: only the producer's lease ends (p4). The frame stays on the panel as an ordinary flipped
+// surface in PianoDpu's own window, which retains and wires it until a later flush has replaced it. kPianoDpuFlipShown: so it is.
+// Anything else: nothing changed, the caller draws the boot framebuffer and asks for that.
+constexpr uintptr_t kPianoDpuFlipKeepFrame = 2;
 // Optional pointer-sized flag passed in p1 of "PianoDpuSwap": cursor-only swap (keeps idle power awake, counted under cursors=,
 // excluded from frames= / content_frames so composed fps counts only frame presents).
 constexpr uintptr_t kPianoDpuSwapCursorOnly = 1;

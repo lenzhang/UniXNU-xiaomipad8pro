@@ -54,9 +54,11 @@ struct {
     busy = r.flip.surface != nullptr;
     r.flip.result = kPianoDpuFlipShown;
   }
+  unsigned kept = 0;
+  void keepDirect(PianoDpuFlipRequest &r) { ++kept; busy = false; r.result = kPianoDpuFlipShown; }
 } gFlipper;
 ''' + body + r'''
-static uint32_t ask(void *surface, IOReturn want = kIOReturnSuccess)
+static uint32_t ask(void *surface, IOReturn want = kIOReturnSuccess, uintptr_t info = 0)
 {
   PianoDpuDirectRequest r{};
   r.flip.size = sizeof r;
@@ -64,7 +66,8 @@ static uint32_t ask(void *surface, IOReturn want = kIOReturnSuccess)
   r.flip.surface = surface;
   r.flip.result = kPianoDpuFlipResults;
   IOReturn status = -1;
-  assert(flipFunction(&symbol, &r, reinterpret_cast<void *>(kPianoDpuFlipDirect), nullptr, nullptr, &status));
+  assert(flipFunction(&symbol, &r, reinterpret_cast<void *>(kPianoDpuFlipDirect), nullptr,
+                      reinterpret_cast<void *>(info), &status));
   assert(status == want && !gate.held);
   return r.flip.result;
 }
@@ -91,7 +94,11 @@ int main()
   gPanelPaused = false;
   gFlipper.busy = gQuarantined = true;
   assert(ask(nullptr, kIOReturnOffline) == kPianoDpuFlipIndeterminate && gFlipper.asked == 2);
-  puts("flipFunction direct return: off for the boot, panel asleep, quarantined, before the service");
+  // The lease alone: never the shadow, and for a frame (a fence time in the same argument) it means nothing.
+  gQuarantined = false;
+  assert(ask(nullptr, kIOReturnSuccess, kPianoDpuFlipKeepFrame) == kPianoDpuFlipShown && gFlipper.kept == 1 && gFlipper.asked == 2);
+  assert(ask(&surface, kIOReturnSuccess, kPianoDpuFlipKeepFrame) == kPianoDpuFlipShown && gFlipper.kept == 1 && gFlipper.asked == 3);
+  puts("flipFunction direct return: off for the boot, panel asleep, quarantined, before the service, the lease alone");
 }
 '''
 with tempfile.TemporaryDirectory() as work:

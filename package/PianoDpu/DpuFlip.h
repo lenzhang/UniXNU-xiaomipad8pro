@@ -2450,6 +2450,21 @@ class Flipper {
     return r.result;
   }
 
+  // The lease ends and the frame stays (kPianoDpuFlipKeepFrame). No register is written: the pipes go on with the window they have,
+  // and that window's own retain and wiring (surfaceMap) last until a later flush has replaced it, so from here it is an ordinary
+  // flipped frame. Only for a settled one: with a flush unanswered either window can be the one on the panel.
+  uint32_t keepDirect(PianoDpuFlipRequest &r)
+  {
+    r.latchTimeAbs = r.latchSeq = 0;
+    r.latchUs = r.workUs = 0;
+    if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
+    if (!directShown || directUncertain || directFailed || cursorStaged || state != State::ready || rec.suspended() ||
+        slots.shown < 0 || slots.pending >= 0 || !current.surface)
+      return r.result = kPianoDpuFlipOff;
+    directEnded();
+    return r.result = kPianoDpuFlipShown;
+  }
+
   // The flush a producer's lease ends on: drained (waitDirectLatch), none of its stores refused (KernelHw::store: CTL_FLUSH then reads 0
   // with nothing taken), and both pipes read back t's address. The links count on without any of it, and a pipe still scans the window
   // it had: no latch then, for every caller.

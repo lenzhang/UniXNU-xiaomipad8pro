@@ -3217,6 +3217,45 @@ static void testDirectLeaseHandoff()
   CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && a.lease.drops == 1 && b.lease.drops == 1);
 }
 
+// The lease alone ends (kPianoDpuFlipKeepFrame, a refresh-rate change): no register is written, the frame stays on the panel, and its
+// window keeps the surface retained and mapped by itself until a later flush has replaced it. A frame not settled is refused as it is.
+static void testDirectKept()
+{
+  Rig r;
+  CHECK(r.ready());
+  directCrossbar(r);
+  r.f.cfg.directScanout = true;
+  constexpr uint64_t bytes = kSplashStride * kPanelHeight;
+  FakeSurface a(0x8d3000000ull, bytes), b(0x8e3000000ull, bytes), c(0x8d8000000ull, bytes);
+  PianoDpuFlipRequest keep{};
+  CHECK(r.f.keepDirect(keep) == kPianoDpuFlipOff);   // no direct frame: the caller must not take the boot framebuffer for one
+  auto first = directRequest(r, &a), next = directRequest(r, &b), shadow = directRequest(r, nullptr);
+  CHECK(r.f.requestDirect(first) == kPianoDpuFlipShown && a.lease.references == 1);
+  const uint64_t writes = r.dpu.writes.size(), toBoot = r.f.st.toBoot;
+  const auto shown = r.f.current;
+  CHECK(r.f.keepDirect(keep) == kPianoDpuFlipShown && r.dpu.writes.size() == writes && r.f.st.toBoot == toBoot);
+  CHECK(!a.lease.references && a.lease.drops == 1 && !r.f.directBusy() && a.refs == 1);
+  CHECK(shown.surface && flip::sameTarget(shown, r.f.current) && r.f.slots.shown >= 0);
+  CHECK(r.f.keepDirect(keep) == kPianoDpuFlipOff);
+  // The producer has let go of the surface; the pipes go on fetching it without a fault until the next frame is there.
+  for (unsigned i = 0; i < 4; ++i) r.hw.advance(9000);
+  r.f.watch();
+  CHECK(a.refs == 1 && flip::sameTarget(shown, r.f.current) && !r.f.st.withdrawn && r.f.state == flip::State::ready);
+  CHECK(r.f.requestDirect(next) == kPianoDpuFlipShown && b.lease.references == 1 && a.refs == 1);
+  CHECK(r.f.keepDirect(keep) == kPianoDpuFlipShown && !b.lease.references);
+  auto ordinary = req(&c);
+  CHECK(r.f.request(ordinary) == kPianoDpuFlipShown);   // an ordinary flip replaces it as well
+  auto back = req(nullptr);
+  CHECK(r.f.request(back) == kPianoDpuFlipShown && !r.f.current.surface);
+  // A flush with no answer: either window can be on the panel, so both leases stay until the shadow is there.
+  CHECK(r.f.requestDirect(first) == kPianoDpuFlipShown);
+  r.hw.beforeFrame = [&] { b.lease.effective = false; };
+  CHECK(r.f.requestDirect(next) == kPianoDpuFlipIndeterminate);
+  r.hw.beforeFrame = {};
+  CHECK(r.f.keepDirect(keep) == kPianoDpuFlipOff && r.f.directBusy() && a.lease.references == 1 && b.lease.references == 1);
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !a.lease.references && !b.lease.references);
+}
+
 static void testDirectTimeoutAndReset()
 {
   const uint64_t bytes = kSplashStride * kPanelHeight;
@@ -7005,6 +7044,7 @@ int main(int argc, char **argv)
   testDirectScanout();
   testRecoveryDirectVictim();
   testDirectLeaseHandoff();
+  testDirectKept();
   testDirectTimeoutAndReset();
   testDirectFirstEviction();
   testDirectMappingCache();

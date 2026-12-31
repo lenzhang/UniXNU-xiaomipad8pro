@@ -1181,7 +1181,9 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
   auto &timing = gFlipper.presentTiming;
   timing.pending = r->surface && !scale;
   timing.observedUs = reinterpret_cast<uintptr_t>(fenceObservedUs);
-  if (direct)
+  if (retire && reinterpret_cast<uintptr_t>(fenceObservedUs) == kPianoDpuFlipKeepFrame)
+    gFlipper.keepDirect(*r);
+  else if (direct)
     gFlipper.requestDirect(*static_cast<PianoDpuDirectRequest *>(request),
                            cursorVisible ? nullptr : static_cast<PianoDpuCursorRequest *>(directCursor), cursorVisible != nullptr);
   else if (scale)
