@@ -2,7 +2,9 @@
 // Host test of the wake's front-porch wait (DpuPanel.h sendPacket, DpuSlices.h waitLines) on the timed register model, the timing engines
 // running all the time (piano-dpu-panel-engines=0) and no DMA block in the hardware, as on piano:
 //   - the porch window of every rate, in lines and in time;
-//   - at every rate, from every phase of the frame and with sleeps that end late, both wake commands go out in the porch, at the first try.
+//   - at every rate, from every phase of the frame and with sleeps that end late, both wake commands go out in the porch, at the first try;
+//   - one and two missed windows: the same wake tries again and lights the panel;
+//   - no window at all: nothing was sent, the scan-out never stopped, and a later wake works.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. -I../gen dpu_panel_wake_host.cpp -o /tmp/dpu_panel_wake_host && /tmp/dpu_panel_wake_host
 #include "DpuModeSwitch.h"
 #include "dpu_model.h"
@@ -68,9 +70,67 @@ static void testEveryPhase()
   }
 }
 
+static void testMissedWindows()
+{
+  for (const unsigned hz : kRates)
+    for (unsigned missed = 1; missed < panel::kWakeTries; ++missed) {
+      model::Dpu io = asleep(hz);
+      const LivePath p = readPath(io);
+      const uint32_t frames = io.intf[1].frames;
+      const size_t sent = io.dcs.size();
+      io.porchHiddenUntil = io.ns + (uint64_t(missed) * panel::kDmaDoneTimeoutUs + 200) * 1000;
+      const panel::Result r = panel::panelOn(io, p, options(), false, {});
+      CHECK(r.ok && r.tries[0] == missed + 1 && r.tries[1] == 1 && !r.notSent);
+      CHECK(io.dcs.size() == sent + 4 && !io.commandsInFrame && io.lit() && io.intf[1].frames > frames);
+    }
+}
+
+static void testNoWindow()
+{
+  for (const unsigned hz : kRates)
+    for (const bool second : {false, true}) {   // 0x11 not sent, or sent and 0x29 not
+      model::Dpu io = asleep(hz);
+      const LivePath p = readPath(io);
+      const size_t sent = io.dcs.size();
+      const uint64_t start = io.nowUs();
+      if (second) {
+        // the porch goes away once 0x11 went out
+        struct Late : model::Dpu {
+          void sleepMs(uint32_t ms)
+          {
+            if (ms >= 100) porchHiddenUntil = UINT64_MAX;
+            model::Dpu::sleepMs(ms);
+          }
+        } late;
+        static_cast<model::Dpu &>(late) = io;
+        const panel::Result r = panel::panelOn(late, p, options(), false, {});
+        CHECK(!r.ok && r.notSent && r.step == 3 && r.tries[1] == panel::kWakeTries && late.dcs.size() == sent + 2);
+        io = late;
+      } else {
+        io.porchHiddenUntil = UINT64_MAX;
+        const panel::Result r = panel::panelOn(io, p, options(), false, {});
+        CHECK(!r.ok && r.notSent && r.step == 2 && r.tries[0] == panel::kWakeTries && io.dcs.size() == sent);
+        CHECK(io.half[0].sleeping && io.half[1].sleeping);
+        CHECK(io.nowUs() - start < panel::kWakeTries * (panel::kDmaDoneTimeoutUs + 2000));
+      }
+      CHECK(!io.lit() && !io.commandsInFrame && modes::matchesScanout(io, readPath(io), hz));
+      for (unsigned l = 0; l < 2; ++l) CHECK(io.rd(dsiReg(l, kDsiTpgCtrl)) == 0 && io.dsi[l].fifo.empty());
+      io.porchHiddenUntil = 0;
+      const panel::Result again = panel::panelOn(io, p, options(), false, {});
+      CHECK(again.ok && !again.notSent && io.lit());
+    }
+  // A command that was triggered is no longer "not sent", whatever became of it.
+  model::Dpu io = asleep(144);
+  io.dmaHang[1] = true;
+  const panel::Result r = panel::panelOn(io, readPath(io), options(), false, {});
+  CHECK(!r.ok && !r.notSent && r.tries[0] == 1);
+}
+
 int main()
 {
   testEveryPhase();
+  testMissedWindows();
+  testNoWindow();
   if (failures) {
     std::printf("%d failures\n", failures);
     return 1;

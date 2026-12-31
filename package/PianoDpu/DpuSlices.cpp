@@ -1637,6 +1637,9 @@ void logPanel(const char *what, const panel::Result &r)
        r.engines.us[0], r.engines.us[1], r.engines.status[0], r.engines.status[1], r.engines.rate.lockstep ? ", counting in lockstep" : "",
        (unsigned long long)(r.tUs[0] / 1000), (unsigned long long)(r.tUs[1] / 1000), (unsigned long long)(r.tUs[2] / 1000),
        (unsigned long long)(r.tUs[3] / 1000));
+  if (r.tries[0] > 1 || r.tries[1] > 1)
+    note("panel: %s: tries for a front porch: dcs %02x %u, %02x %u (at most %u each)", what, r.dcs[0].command, r.tries[0], r.dcs[1].command,
+         r.tries[1], panel::kWakeTries);
   if (r.replay.attempted)
     note("panel: %s: on-command %u/%u records%s%s; pps %s", what, r.replay.sent, r.replay.wanted,
          r.replay.ok() ? ", all sent" : ", stopped at record: ", r.replay.ok() ? "" : r.replay.fail.why,
@@ -1833,6 +1836,12 @@ bool panelWake()
   logPanel(gEnginesStopped ? "wake (DCS 11/29, bonded route and timing)" : "wake (DCS 11/29)", r);
   ++gPanelWakes;
   if (!r.ok) ++gPanelWakeFails;
+  if (r.notSent) {
+    flipPanelEnd(true);   // The panel is still asleep, as after a refused vote above. Nothing is broken: the next display-on asks again.
+    publish();
+    note("panel: wake not sent: the panel stays dark, its scan-out runs on; the next display-on tries again");
+    return false;
+  }
   gAsleep = false;
   gEnginesStopped = false;
   const bool scanout = r.scanoutRestored && reread("the wake");
@@ -2066,15 +2075,18 @@ void serve()
     }
     if (want >= 0 && gA.panel) {
       IOLockLock(gLock);
-      if (want && !panelOk) gS.panelGate.latchFallback();
+      // A wake that never reached the panel leaves it asleep over a sound scan-out. That is no fault: the gate stays open for the next one.
+      const bool stillAsleep = want && !panelOk && gAsleep && !gPanelUnsafe && !flipPresentationQuarantined();
+      if (want && !panelOk && !stillAsleep) gS.panelGate.latchFallback();
       if (!gS.panelGate.fallback) {
         gS.panelGate.ready = !gPanelBroken;
         gS.panelGate.wakePending = gPanelBroken && !want;
       }
       // Offline: this wake left the flips paused (split or stopped scan-out, panel still asleep), so nothing may light the
-      // panel. IOError on a wake: the panel missed a command over verified scan-out, backlight-only power goes on.
+      // panel. IOError on a wake: the panel missed a command over verified scan-out, backlight-only power goes on. NotReady: still asleep,
+      // NativeGopDisplay keeps the lamps off, the touch parked and its display attached, and asks again at the next display-on.
       const bool dark = want && (flipPanelPaused() || flipPresentationQuarantined());
-      gS.panelResult = panelOk ? kIOReturnSuccess : dark ? kIOReturnOffline : kIOReturnIOError;
+      gS.panelResult = panelOk ? kIOReturnSuccess : stillAsleep ? kIOReturnNotReady : dark ? kIOReturnOffline : kIOReturnIOError;
       gS.panelDone = true;
       IOLockWakeup(gLock, &gS.panelDone, false);
       IOLockUnlock(gLock);

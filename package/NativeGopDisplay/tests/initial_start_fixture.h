@@ -1158,6 +1158,26 @@ void testInternalDisplayOpen()
       }, &d) == kIOReturnSuccess);
       d.fPowerPublishedOn = true;
       assert(d.current() == mode.id && d.timing == mode.id && d.fRefreshHz == mode.hz && d.calls == restoredCalls);
+
+      // A wake whose commands never went out (W-451) leaves the panel asleep and the display attached. WindowServer aborts on any error
+      // here, so it is told the mode in force, and a request succeeds at once and waits for the panel.
+      assert(d.fPanelPower.request(false) && d.fPanelPower.begin(on) && !on);
+      d.fPanelPower.finish(on);
+      d.fPowerPublishedOn = false;
+      assert(d.fPanelPower.request(true) && d.fPanelPower.begin(on) && on);
+      d.fPanelPower.finish(false, true);
+      assert(!d.fPanelPower.canPresent() && !d.fPanelPower.wakeComplete && !d.fPanelPower.offline);
+      const unsigned wanted = mode.id == 1000 ? 1002 : 1000;
+      assert(d.current() == mode.id && iomfb(0x17, 100, d.current()) == kIOReturnSuccess);
+      assert(iomfb(0x17, 100, wanted) == kIOReturnSuccess && d.current() == wanted && d.timing == mode.id);
+      assert(iomfb(0x17, 100, mode.id) == kIOReturnSuccess && d.current() == mode.id);
+      assert(d.calls == restoredCalls && !d.fModeGate->powerWaits && d.online);
+      assert(d.fPanelPower.request(false) && d.fPanelPower.begin(on) && !on);
+      d.fPanelPower.finish(on);
+      assert(d.fPanelPower.request(true) && d.fPanelPower.begin(on) && on);
+      d.fPanelPower.finish(on);
+      assert(d.fPanelPower.canPresent() && d.fPanelPower.wakeComplete);
+      d.fPowerPublishedOn = true;
     }
     assert(d.calls == restoredCalls && d.pauses == restoredCalls - 1 && d.resumes == restoredCalls - 1);
     d.fModeClosing = true;

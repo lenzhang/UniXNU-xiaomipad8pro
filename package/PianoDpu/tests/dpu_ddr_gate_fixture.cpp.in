@@ -50,7 +50,7 @@ struct {
 } gA;
 namespace panel {
 struct TraceRing {};
-struct Result { bool ok = true, scanoutRestored = true; };
+struct Result { bool ok = true, scanoutRestored = true, notSent = false; };
 Result panelOn(int, LivePath, int, bool stopped, int, TraceRing *)
 {
   CHECK(paused);

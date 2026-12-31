@@ -4,6 +4,8 @@
 
 split: the two DSI links disagree after a completed 11/29. The backlight must stay dark, the touch parked and the display offline.
 late: PianoDpu's worker sends 28/10 long after the request. The touch must stay parked until those commands are over.
+missed: one and two front porches missed at a wake. The same wake tries again and ends lit.
+never: no front porch at all. The display stays dark, the touch parked and the display online, and a later wake ends lit.
 normal: 20 sleep and wake cycles end lit with the touch released."""
 
 from argparse import ArgumentParser
@@ -81,14 +83,16 @@ void NativeGopDisplay::jobDone(NativeGopDisplay *display)
     (void)done;
 }
 
-int main(int, char **argv)
+int main(int argc, char **argv)
 {
     using namespace dpu;
     const std::string mode = argv[1];
     gIo = model::modeSwitchFixture();
-    gHz = 30;   // the dark rate, engines retained: the default light sleep
-    CHECK(!modes::switchTiming(gIo, gHz, {.fixedHz = gHz}).why);
+    // The rate the engines keep: the dark rate, or a fixed one (the idle refresh rests at 60, 90 and 144 Hz).
+    gHz = argc > 2 ? unsigned(std::atoi(argv[2])) : 30;
+    if (gHz != 120) CHECK(!modes::switchTiming(gIo, gHz, {.fixedHz = gHz}).why);
     gPath = readPath(gIo);
+    CHECK(countersOn(gIo, gPath));
     gPanelOptions.engines = false;
     NativeGopDisplay d;
     const auto edge = [&](bool on) {
@@ -116,6 +120,35 @@ int main(int, char **argv)
         CHECK(gPanelUnsafe && gPaused);
         CHECK(!d.lit);
         CHECK(!d.online && touchParked && !d.fPanelPower.canPresent());
+    } else if (mode == "missed") {
+        for (unsigned missed = 1; missed <= 2; ++missed) {
+            edge(false);
+            gIo.porchHiddenUntil = gIo.ns + (uint64_t(missed) * panel::kDmaDoneTimeoutUs + 1000) * 1000;
+            edge(true);
+            CHECK(!gAsleep && !touchParked && d.lit && d.online && gIo.lit() && !gPaused && !gIo.commandsInFrame);
+        }
+        CHECK(gPanelWakes == 2 && !gPanelWakeFails && !gPanelBroken && !gPanelUnsafe);
+    } else if (mode == "never") {
+        for (unsigned failed = 1; failed <= 2; ++failed) {
+            edge(false);
+            CHECK(gAsleep && touchParked);
+            for (unsigned again = 0; again < 2; ++again) {   // display on, off and on again without a front porch
+                if (again) edge(false);
+                gIo.porchHiddenUntil = UINT64_MAX;
+                const size_t sent = gIo.dcs.size();
+                edge(true);
+                CHECK(gIo.dcs.size() == sent && !gIo.lit() && !d.lit && touchParked);
+                CHECK(d.online && d.fPanelNeedsWake && !d.fPanelPower.offline && !d.fPanelPower.canPresent());
+                CHECK(gAsleep && gPaused && !gPanelBroken && !gPanelUnsafe && gS.panelGate.ready && !gS.panelGate.fallback);
+                CHECK(modes::matchesScanout(gIo, readPath(gIo), gHz));
+            }
+            edge(false);
+            CHECK(d.online && !d.lit && touchParked);
+            gIo.porchHiddenUntil = 0;
+            edge(true);
+            CHECK(!gAsleep && !touchParked && d.lit && d.online && gIo.lit() && !gPaused && d.fPanelPower.canPresent());
+            CHECK(gPanelWakeFails == 2 * failed);
+        }
     } else {
         workerDelayMs = 100;   // past the 15 ms the 1500 ms reply deadline of s98a takes here
         d.power(false);
@@ -130,7 +163,7 @@ int main(int, char **argv)
         CHECK(!dcsWithTouchRunning);
         CHECK(!gAsleep && gSleeps == 1 && gPanelWakes == 1 && !touchParked && d.lit && gIo.lit());
     }
-    std::printf("panel power %s: ok\n", argv[1]);
+    std::printf("panel power %s, %u Hz: ok\n", argv[1], gHz);
 }
 '''
 
@@ -158,8 +191,8 @@ def main():
             archive = subprocess.run(['git', 'archive', args.revision, *packages], cwd=ROOT, check=True,
                                      stdout=subprocess.PIPE, env=GIT_ENV).stdout
             subprocess.run(['tar', '-xf', '-', '-C', tree], input=archive, check=True)
-            fixture = 'package/NativeGopDisplay/tests/panel_power_fixture.h'
-            (tree / fixture).write_text((ROOT / fixture).read_text())
+            for fixture in ('package/NativeGopDisplay/tests/panel_power_fixture.h', 'package/PianoDpu/tests/dpu_model.h'):
+                (tree / fixture).write_text((ROOT / fixture).read_text())
         subprocess.run([sys.executable, '-B', ROOT / 'tooling/panel/panel-tables.py', 'header', ROOT / 'data/panel',
                         Path(temp) / 'PanelTables.h'], check=True, stdout=subprocess.DEVNULL)
         gop = (tree / 'package/NativeGopDisplay/NativeGopDisplay.cpp').read_text()
@@ -192,7 +225,9 @@ def main():
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-pthread',
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', temp,
                         '-I', tree / 'package/NativeGopDisplay/tests', '-I', tree / 'package/PianoDpu', source, '-o', binary], check=True)
-        return max([subprocess.run([binary, name]).returncode for name in ('normal', 'split', 'late')])
+        cases = [(name,) for name in ('split', 'late')]
+        cases += [(name, hz) for name in ('normal', 'missed', 'never') for hz in ('30', '60', '90', '120', '144')]
+        return max(subprocess.run([binary, *case]).returncode for case in cases)
 
 
 if __name__ == '__main__':
