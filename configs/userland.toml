@@ -561,7 +561,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor"
 mode = "0755"
@@ -585,7 +585,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/PkgInfo"
 mode = "0644"
@@ -604,7 +604,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/_CodeSignature/CodeResources"
 mode = "0644"
@@ -671,7 +671,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/Resources/VERSION"
 staged = "files/piano-monitor-app/Resources/VERSION"
@@ -691,7 +691,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/Resources/NOTICE"
 staged = "files/piano-monitor-app/Resources/NOTICE"
@@ -841,6 +841,20 @@ inputs = ["tooling/native/piano-pen/PenSession.h"]
 arch = "arm64"
 frameworks = ["CoreFoundation", "IOKit"]
 dest = "/usr/local/bin/piano-pen"
+mode = "0755"
+
+[[unit]]
+name = "piano-pen-pair"
+about = "pairs the Focus Pen on the tablet's charger and names the first missing step to a working pen (tooling/native/piano-pen-pair/README.md): status | scan | pair; Piano Monitor's button runs pair; signed ad hoc with com.apple.private.tcc.allow = [kTCCServiceBluetoothAlways], so AMFI runs it only once its CDHash is in the boot's trust cache"
+default_on = true
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-pen-pair/build.sh", "out/piano-pen-pair"]
+output = "out/piano-pen-pair/piano-pen-pair"
+inputs = ["tooling/native/piano-pen-pair/build.sh", "tooling/native/piano-pen-pair/piano-pen-pair.m", "tooling/native/piano-pen-pair/*.h",
+          "tooling/native/piano-pen-pair/piano-pen-pair.entitlements"]
+dest = "/usr/local/bin/piano-pen-pair"
 mode = "0755"
 
 [[unit]]
