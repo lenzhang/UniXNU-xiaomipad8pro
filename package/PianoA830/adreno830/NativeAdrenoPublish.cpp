@@ -3760,7 +3760,7 @@ public:
         using namespace pianodpu::smmu;
         if(!length)return F::lengthZero;
         if(length&4095)return F::lengthAlign;
-        if(length>(kSlotPages-kGuardPages)*4096u)return F::lengthLimit;
+        if(length>(kWidePages-kGuardPages)*4096u)return F::lengthLimit;
         if(const auto reason=surfaceFailure(F::initialSurface,F::initialMemory,F::initialSeed);reason!=F::none)
             return reason;
         const IODirection shared=memory_->getDirection();
