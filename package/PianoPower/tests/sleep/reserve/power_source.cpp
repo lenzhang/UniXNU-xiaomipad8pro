@@ -126,8 +126,11 @@ static void publicationCases() {
     owner.fLink.st.hold = 0;
     publish(22200, 82, 1500, true);
     CHECK(gBattery->isCharging() && gBattery->statusUpdates == chgBase + 2);
+    // Only the current dips: "charging" stands for a minute (33.8), but not at a low battery.
     publish(22300, 82, -1500, true);
-    CHECK(!gBattery->isCharging() && gBattery->statusUpdates == chgBase + 3);
+    CHECK(gBattery->isCharging());
+    publish(22350, 20, -1500, true);
+    CHECK(!gBattery->isCharging());
     // An explicit UCSI disconnect bypasses the debounce.
     owner.fContract.status_valid = 1;
     owner.fContract.updated_ms = 24100;
