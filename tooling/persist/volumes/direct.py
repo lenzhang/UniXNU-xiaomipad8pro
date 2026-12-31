@@ -24,24 +24,32 @@ CHUNK = 128 * MIB   # an APFS chunk of 4 KiB blocks: the container grows by whol
 MARKER = 'scratch.json'   # in the scratch filesystem: the geometry and macOS build it was made for
 BLKDISCARD, BLKZEROOUT = 0x1277, 0x127f
 PIECE = 16 * MIB   # of zero()
+# The kernel sends one ioctl's discards to the device all at once, each with 30 s (sd.c SD_TIMEOUT) to be answered in, the device's own
+# queue included, and says nothing until the last is done. One GiB is at most a few commands.
+DISCARD = GIB
 
 
 def zero(path, start, length, progress=None):
-    """Make [START, START + LENGTH) of the block device read as zeros, and return the bytes written for it. The range is discarded:
-    a UFS unit with thin provisioning type 3 reads zeros there from then on. That is not taken on trust (a type 2 unit may keep the
-    old data, and a device may take no discard): every PIECE is read, and zeros are written over one that holds anything else.
-    PROGRESS(done, LENGTH) follows each piece."""
-    blank, written = bytes(PIECE), 0
+    """Make [START, START + LENGTH) of the block device read as zeros, and return the bytes written for it. The range is discarded,
+    DISCARD at a time: a UFS unit with thin provisioning type 3 reads zeros there from then on. That is not taken on trust (a type 2
+    unit may keep the old data, and a device may take no discard): every PIECE is read, and zeros are written over one that holds
+    anything else. PROGRESS(done, LENGTH) comes first and after each piece."""
+    blank, written, discards = bytes(PIECE), 0, True
+    if progress:
+        progress(0, length)
     fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | getattr(os, 'O_DIRECT', 0))
     try:
         with mmap.mmap(-1, PIECE) as pages, memoryview(pages) as view:   # O_DIRECT wants aligned memory
-            try:
-                fcntl.ioctl(fd, BLKDISCARD, struct.pack('<QQ', start, length))
-            except OSError as error:
-                if error.errno != errno.EOPNOTSUPP:
-                    raise OSError(error.errno, f'{path}: discard of {length} bytes at {start}: {error.strerror}') from error
             for done in range(0, length, PIECE):
                 at, size = start + done, min(PIECE, length - done)
+                if discards and done % DISCARD == 0:
+                    span = min(DISCARD, length - done)
+                    try:
+                        fcntl.ioctl(fd, BLKDISCARD, struct.pack('<QQ', at, span))
+                    except OSError as error:
+                        if error.errno != errno.EOPNOTSUPP:
+                            raise OSError(error.errno, f'{path}: discard of {span} bytes at {at}: {error.strerror}') from error
+                        discards = False
                 try:
                     if os.preadv(fd, [view[:size]], at) != size:
                         raise OSError(errno.EIO, 'short read')
