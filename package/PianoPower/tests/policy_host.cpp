@@ -77,7 +77,7 @@ struct Sim {
   uint32_t generation = 1, wakes = 0;
   uint8_t sleep = PIANO_CHG_AWAKE;
   std::vector<PianoChargeWrite> all;   // every write made
-  unsigned plans = 0;
+  unsigned plans = 0, reads = 0;
 
   Sim() { piano_charge_config_default(&cfg); piano_charge_init(&st); std::memset(&plan, 0, sizeof plan); }
   void temp(int c) { tbatC = c; tWarmDc = c * 10; tCoolDc = c * 10 - 10; }
@@ -127,6 +127,8 @@ struct Sim {
     in.t_chgr_dc = chgrDc;
     in.t_conn1_dc = conn1Dc;
     in.t_conn2_dc = conn2Dc;
+    in.contact_mc[0] = conn1Dc * 100; in.contact_mc[1] = conn2Dc * 100;
+    in.contact_ms[0] = in.contact_ms[1] = now; in.contact_round = uint32_t(++reads);
     if (source && pdosOk && (type == PIANO_CHG_T_PD || type == PIANO_CHG_T_PD_VERIFY || type == PIANO_CHG_T_PPS)) {
       in.valid |= PIANO_CHG_IN_PDOS;
       in.pdos = uint8_t(pdos.size());
@@ -202,9 +204,7 @@ struct Sim {
         CHECK((plan.icl_why == PIANO_CHG_ICL_9V && cfg.strict_contract && cfg.hv_caps && st.hv == PIANO_CHG_HV_ON &&
                w.value <= PIANO_CHG_ICL_ABS_MAX) ||   // strict 9 V buck
               (cfg.rp && cfg.ramp && (plan.icl_why == PIANO_CHG_ICL_RP ||
-              (plan.icl_why == PIANO_CHG_ICL_CONTRACT_5V && cfg.strict_contract &&
-               (!cfg.hv || st.hv == PIANO_CHG_HV_BLOCKED || plan.fallback == PIANO_CHG_FALLBACK_SOURCE ||
-                plan.fallback == PIANO_CHG_FALLBACK_HEALTH) &&   // T-14: a 9 V mode settled at 5 V
+              (plan.icl_why == PIANO_CHG_ICL_CONTRACT_5V && cfg.strict_contract && st.hv != PIANO_CHG_HV_ON &&
                (in.valid & PIANO_CHG_IN_CONTRACT) &&
                ((in.contract_protocol == 1 && in.contract_mv == 5000) ||   // charge/mipps2: or PPS at 5 V on a listed APDO
                 (in.contract_protocol == 2 && in.contract_mv < 6000 &&
@@ -212,9 +212,10 @@ struct Sim {
                w.value <= in.contract_ma))));   // above the cap only a measured 5 V step with source authority
       if (w.property == PIANO_CHG_FCC)   // cfg.hv_caps (charge/pd1): the stock rows only at a 9 V session in force
         CHECK(w.value <= (cfg.strict_contract && cfg.hv_caps && st.hv == PIANO_CHG_HV_ON ? 4000u :
+                          cfg.source_max && cfg.stock_table && cfg.hv_caps ? 3000u :   // the installed profile at 5 V
                           cfg.fcc_cap_ma ? cfg.fcc_cap_ma : PIANO_CHG_FCC_CAP));   // the stock whitelist cap 4000
-      // a stop only from battery health, or as the charging restart's first write (its start, in the plan that starts it)
-      if (w.property == PIANO_CHG_ENABLE && w.value == 0) CHECK(cfg.limit || (cfg.kick && (plan.kick_events & PIANO_CHG_KICK_EV_START)));
+      // a stop only from battery health, the hot connector, or as the charging restart's first write (its start, in the plan that starts it)
+      if (w.property == PIANO_CHG_ENABLE && w.value == 0) CHECK(cfg.limit || st.contact_trip || (cfg.kick && (plan.kick_events & PIANO_CHG_KICK_EV_START)));
       if (plan.kick_events & PIANO_CHG_KICK_EV_START) CHECK(cfg.kick && cfg.writes);
     }
     if (plan.hold_awake) CHECK(cfg.limit && cfg.writes);
@@ -292,24 +293,6 @@ static void testTables()
   CHECK(piano_charge_fcc_thermal(2000, 1, 60) == 500 && piano_charge_fcc_thermal(3500, 1, 49) == 3200);
   CHECK(piano_charge_fcc_thermal(500, 1, 50) == 500 && piano_charge_fcc_thermal(0, 1, 30) == 0);
   CHECK(piano_charge_fcc_thermal(2000, 1, -5) == 500);
-  // the warm band (cfg.warm_fcc, 2026-11-29 thermal envelope): at most 1000 mA from 42 C, the 500 mA floor from 45 C; never a raise
-  CHECK(piano_charge_fcc_warm(2000, 1, 1, 41) == 2000 && piano_charge_fcc_warm(2000, 1, 1, 42) == 1000);
-  CHECK(piano_charge_fcc_warm(2000, 1, 1, 44) == 1000 && piano_charge_fcc_warm(2000, 1, 1, 45) == 500);
-  CHECK(piano_charge_fcc_warm(3500, 1, 1, 50) == 500 && piano_charge_fcc_warm(800, 1, 1, 43) == 800);
-  CHECK(piano_charge_fcc_warm(2000, 0, 1, 44) == 2000 && piano_charge_fcc_warm(2000, 0, 1, 49) == 1700);   // off: as before
-  CHECK(piano_charge_fcc_warm(2000, 1, 0, 44) == 500 && piano_charge_fcc_warm(0, 1, 1, 44) == 0);
-  CHECK(piano_charge_fcc_warm(2000, 1, 1, 14) == 500);
-  for (int32_t t = -10; t <= 70; ++t)
-    for (uint32_t full : {500u, 1000u, 1500u, 2000u, 3500u}) {
-      CHECK(piano_charge_fcc_warm(full, 1, 1, t) <= piano_charge_fcc_thermal(full, 1, t));
-      CHECK(piano_charge_fcc_warm(full, 0, 1, t) == piano_charge_fcc_thermal(full, 1, t));
-    }
-  {   // the default configuration has the band on
-    PianoChargeConfig cd;
-    piano_charge_config_default(&cd);
-    CHECK(cd.warm_fcc == 1);
-  }
-
   // PDOs
   const uint32_t a[][3] = {{5000, 5000, 3000}, {9000, 9000, 2220}, {3300, 11000, 3250}};
   int pps = 0;
@@ -523,7 +506,6 @@ static void testThermal()
 {
   Sim s;
   s.cfg.icl_cap_ma = 2500; s.cfg.fcc_cap_ma = 3500;
-  s.cfg.warm_fcc = 0;   // the derate above 48 C alone (the warm band, cfg.warm_fcc, below)
   s.temp(50);
   s.step();
   CHECK(s.wrote(PIANO_CHG_FCC, 1400));   // 2000 - 2 x 300
@@ -532,16 +514,8 @@ static void testThermal()
   CHECK(s.wrote(PIANO_CHG_FCC, 500));    // down at once
   s.temp(30);
   s.step(10000);
-  CHECK(!s.wrote(PIANO_CHG_FCC));        // up only 30 s after the last change
-  s.step(20000);
-  CHECK(s.wrote(PIANO_CHG_FCC, 800));    // one 300 mA step
-  s.step(29000);
-  CHECK(!s.wrote(PIANO_CHG_FCC));
-  s.step(1000);
-  CHECK(s.wrote(PIANO_CHG_FCC, 1100));
-  for (int i = 0; i < 10; ++i) s.step(30000);
-  CHECK(s.fcc == 2000);
-  s.temp(49);                            // a degree to spare going up: 49 gives 1700 at once going down
+  CHECK(s.wrote(PIANO_CHG_FCC, 2000));   // and back at once: no ramp and no wait of ours
+  s.temp(49);
   s.step();
   CHECK(s.wrote(PIANO_CHG_FCC, 1700));
   s.temp(10);
@@ -557,50 +531,21 @@ static void testThermal()
   // the warmer reading counts: the firmware 30, a pack 49
   Sim u;
   u.cfg.icl_cap_ma = 2500; u.cfg.fcc_cap_ma = 3500;
-  u.cfg.warm_fcc = 0;
   u.tbatC = 30; u.tWarmDc = 495; u.tCoolDc = 300;
   u.step();
   CHECK(u.wrote(PIANO_CHG_FCC, 1700));
-  {   // the same with the warm band on (the default): 500 mA at 49 C
-    Sim v;
-    v.cfg.icl_cap_ma = 2500; v.cfg.fcc_cap_ma = 3500;
-    v.tbatC = 30; v.tWarmDc = 495; v.tCoolDc = 300;
-    v.step();
-    CHECK(v.wrote(PIANO_CHG_FCC, 500));
-  }
-  {   // the warm band (2026-11-29 thermal envelope): 1000 mA from 42 C at once, 500 mA from 45 C, up one 300 mA step per 30 s
-      // with a degree to spare; the input limit does not follow the battery
+  {   // no band of ours below stock's 48 C: 41 to 47 C charge as 30 C does, in both directions
     Sim w;
     w.cfg.icl_cap_ma = 2500; w.cfg.fcc_cap_ma = 3500;
-    w.temp(41);
     w.step();
-    CHECK(w.wrote(PIANO_CHG_FCC, 2000));
-    const uint32_t icl = w.icl;
-    w.temp(42);
-    w.step();
-    CHECK(w.wrote(PIANO_CHG_FCC, 1000) && w.icl == icl);
-    w.temp(44);
-    w.step(30000);
-    CHECK(!w.wrote(PIANO_CHG_FCC));
-    w.temp(45);
-    w.step();
-    CHECK(w.wrote(PIANO_CHG_FCC, 500) && w.icl == icl);
-    w.temp(44);                          // 45 with a degree to spare: still 500
-    w.step(30000);
-    CHECK(!w.wrote(PIANO_CHG_FCC));
-    w.temp(43);                          // 44 with a degree to spare: up to 1000, one step at a time
-    w.step(30000);
-    CHECK(w.wrote(PIANO_CHG_FCC, 800));
-    w.step(30000);
-    CHECK(w.wrote(PIANO_CHG_FCC, 1000));
-    w.temp(41);                          // 42 with a degree to spare: held at 1000
-    w.step(30000);
-    CHECK(!w.wrote(PIANO_CHG_FCC));
-    w.temp(40);
-    for (int i = 0; i < 6; ++i) w.step(30000);
-    CHECK(w.fcc == 2000);
+    const uint32_t icl = w.icl, fcc = w.fcc;
+    CHECK(fcc == 2000);
+    for (int c : {41, 42, 44, 45, 47, 45, 42, 30}) {
+      w.temp(c);
+      w.step();
+      CHECK(!w.plan.writes && w.icl == icl && w.fcc == fcc && w.plan.charge);
+    }
   }
-
   // the float voltage (opt-in), read back from 0x2007
   Sim f;
   f.cfg.full_charge = 1;
@@ -701,6 +646,10 @@ static void testNineVolt()
     s.follows9v = false;
     s.step(100);
     CHECK(s.wrote(PIANO_CHG_PD_FIXED, 9000));
+    // the first time asked again at once, as the Linux port does; a source that does it again gets 15 s, doubling to 480
+    s.source = false; s.step(750);
+    s.source = true; s.step(1100);
+    CHECK(s.wrote(PIANO_CHG_PD_FIXED, 9000));
     for (unsigned wait : {15000u, 30000u, 60000u, 120000u, 240000u, 480000u, 480000u}) {
       s.source = false; s.step(750);
       const unsigned gap = wait == 30000 ? 1925 : 1100;
@@ -721,7 +670,7 @@ static void testNineVolt()
     s.source = true; s.busMv = 5000; s.step(1100);
     CHECK(s.wrote(PIANO_CHG_PD_FIXED, 9000));  // the previous request reached 9 V
   }
-  // a detach while 9 V is asked (a hard reset): not asked again for 60 s
+  // a detach while 9 V is asked (a hard reset): the first is asked again without a wait of ours (the legacy path keeps its 15 s after an attach)
   {
     Sim s;
     s.cfg.hv = 1;
@@ -733,10 +682,8 @@ static void testNineVolt()
     s.source = false; s.step();
     s.source = true;
     bool asked = false;
-    for (int i = 0; i < 10; ++i) { s.step(); asked |= s.wrote(PIANO_CHG_PD_FIXED, 9000); }
-    CHECK(!asked);
-    s.step(15000);
-    CHECK(s.wrote(PIANO_CHG_PD_FIXED, 9000));
+    for (int i = 0; i < 4 && !asked; ++i) { s.step(); asked = s.wrote(PIANO_CHG_PD_FIXED, 9000); }
+    CHECK(asked);
   }
   // never while an authentication runs (#20)
   {
@@ -914,7 +861,7 @@ static void testLimit()
     t.step(1000);
     CHECK(t.st.hold && t.enable == 0 && !t.wrote(PIANO_CHG_ENABLE, 1) && !t.plan.hold_awake);
   }
-  // the mode's hot and cold stops (55 / below 53, below 0 / 2)
+  // the mode's hot and cold stops (55 / below 53, below -9 / -7)
   {
     Sim t;
     t.cfg.limit = 1;
@@ -923,10 +870,10 @@ static void testLimit()
     t.temp(55); t.step(); CHECK((t.plan.events & PIANO_CHG_EV_HOT) && t.wrote(PIANO_CHG_ENABLE, 0) && t.plan.why_off == PIANO_CHG_OFF_HOT);
     t.temp(54); t.step(); CHECK(!t.wrote(PIANO_CHG_ENABLE) && !t.plan.charge);
     t.temp(52); t.step(); CHECK(t.wrote(PIANO_CHG_ENABLE, 1));
-    t.tbatC = 10; t.tWarmDc = 100; t.tCoolDc = -5;
+    t.tbatC = 10; t.tWarmDc = 100; t.tCoolDc = -95;
     t.step(); CHECK((t.plan.events & PIANO_CHG_EV_COLD) && t.wrote(PIANO_CHG_ENABLE, 0));
-    t.tCoolDc = 15; t.step(); CHECK(!t.wrote(PIANO_CHG_ENABLE));
-    t.tCoolDc = 20; t.step(); CHECK(t.wrote(PIANO_CHG_ENABLE, 1));
+    t.tCoolDc = -75; t.step(); CHECK(!t.wrote(PIANO_CHG_ENABLE));
+    t.tCoolDc = -70; t.step(); CHECK(t.wrote(PIANO_CHG_ENABLE, 1));
   }
   // A health stop survives detach, reattach and shutdown.
   {
@@ -1259,9 +1206,7 @@ static void testRpAndBoard()
     u.type = PIANO_CHG_T_CDP;
     u.cfg.rp = 1;
     u.step();
-    CHECK(u.wrote(PIANO_CHG_ICL, 900) && (u.plan.events & PIANO_CHG_EV_RP_WITHHELD));
-    u.step();
-    CHECK(!(u.plan.events & PIANO_CHG_EV_RP_WITHHELD));
+    CHECK(u.wrote(PIANO_CHG_ICL, 1600));   // no connector reading: the source's word stands, as in the Linux port
   }
   // the sag ends the trust at once, for good (a new generation or a wake does not bring it back)
   {
@@ -1282,39 +1227,30 @@ static void testRpAndBoard()
     s.step();
     CHECK(s.icl == 900 && s.st.rp_distrust);
   }
-  // a connector at 60 degC: 100 mA; held while one reading is missing; released below 50 on both
+  // stock's connector rule: 60 degC (without a cooler board reading) stops the charge at 100 mA of input, until a complete pair reads
+  // below 55; a warm connector and a warm charger IC below that change nothing (a rise of 4 degC/s from 35 trips too: contactTrip in
+  // cp_session_host)
   {
     Sim s;
-    s.boardValid = conns;
+    s.boardValid = conns | PIANO_CHG_IN_CHGR;
     s.step();
     CHECK(s.icl == 1500);
-    s.conn2Dc = 1250;
+    s.conn2Dc = 450; s.chgrDc = 1000;
     s.step();
-    CHECK((s.plan.events & PIANO_CHG_EV_CONN_HOT) && s.wrote(PIANO_CHG_ICL, 100) && s.plan.icl_why == PIANO_CHG_ICL_CONN);
-    s.conn2Dc = 400;
-    s.boardValid = PIANO_CHG_IN_CONN1;
+    s.conn2Dc = 599;
     s.step();
-    CHECK(s.plan.writes == 0 && s.icl == 100);
-    s.boardValid = conns;
-    s.conn1Dc = 495;
+    CHECK(s.plan.writes == 0 && s.icl == 1500 && s.enable == 1);
+    s.conn2Dc = 600;
     s.step();
-    CHECK((s.plan.events & PIANO_CHG_EV_CONN_COOL) && s.wrote(PIANO_CHG_ICL, 1500));
-    // the charger at 85: 500 at most; 75 still held; 74.9 released
-    s.boardValid |= PIANO_CHG_IN_CHGR;
-    s.chgrDc = 1250;
+    CHECK((s.plan.events & PIANO_CHG_EV_CONN_HOT) && s.wrote(PIANO_CHG_ICL, 100) && s.plan.icl_why == PIANO_CHG_ICL_CONN &&
+          s.enable == 0 && s.plan.why_off == PIANO_CHG_OFF_FAULT);
+    s.conn2Dc = 550;
     s.step();
-    CHECK((s.plan.events & PIANO_CHG_EV_CHGR_HOT) && s.wrote(PIANO_CHG_ICL, 500));
-    s.boardValid &= ~PIANO_CHG_IN_CHGR;
+    CHECK(s.icl == 100 && s.enable == 0);
+    s.conn2Dc = 549;
     s.step();
-    CHECK(s.st.chgr_hot && s.icl == 500);
-    s.boardValid |= PIANO_CHG_IN_CHGR;
-    s.chgrDc = 750;
-    s.step();
-    CHECK(s.plan.writes == 0);
-    s.chgrDc = 749;
-    s.step();
-    CHECK((s.plan.events & PIANO_CHG_EV_CHGR_COOL) && s.wrote(PIANO_CHG_ICL, 1500));
-    // a 9 V PD source is capped too
+    CHECK((s.plan.events & PIANO_CHG_EV_CONN_COOL) && s.icl == 1500 && s.enable == 1);
+    // at 9 V the same
     Sim t;
     t.cfg.hv = 1;
     t.pd(kPd5and9);
@@ -1323,13 +1259,12 @@ static void testRpAndBoard()
     CHECK(t.icl == 1600);
     t.conn1Dc = 700;
     t.step();
-    CHECK(t.wrote(PIANO_CHG_ICL, 100));
+    CHECK(t.wrote(PIANO_CHG_ICL, 100) && t.enable == 0);
   }
   // the battery thermistor: the warmer reading derates, a gap over 10 degC is noted once per episode
   {
     Sim s;
     s.cfg.icl_cap_ma = 2500; s.cfg.fcc_cap_ma = 3500;
-    s.cfg.warm_fcc = 0;   // the gap's event alone (the warm band would take the current to 500 mA at 45.5 C)
     s.boardValid = PIANO_CHG_IN_NTC;
     s.ntcDc = 405;   // 40.5 degC against packs at 30: below the 48 C warm boundary
     s.step();
@@ -1372,10 +1307,10 @@ static void testRpAndBoard()
       piano_charge_shutdown(&u.cfg, &u.in, &u.st, &u.plan);
       CHECK(u.plan.sleep_ready && !u.wrote(PIANO_CHG_ENABLE, 1));
       u.boardValid = PIANO_CHG_IN_NTC;
-      u.ntcDc = temperature < 0 ? 19 : 530;
+      u.ntcDc = temperature < 0 ? -71 : 530;
       u.step();
       CHECK((temperature < 0 ? u.st.cold : u.st.hot) && !u.wrote(PIANO_CHG_ENABLE, 1));
-      u.ntcDc = temperature < 0 ? 20 : 529;
+      u.ntcDc = temperature < 0 ? -70 : 529;
       u.step();
       CHECK(!u.st.cold && !u.st.hot);
     }
@@ -1497,16 +1432,13 @@ static void testRamp()
     for (int i = 0; i < 20; ++i) u.step();
     CHECK(u.icl == 900 && u.plan.ramp_wait == PIANO_CHG_RAMP_BUS_LOW);
   }
-  // no connector reading: 1500 at most (noted once); with one again the steps go on; Rp 1.5 A: 1500 is the target
+  // no connector reading: the source's 3 A all the same (Linux port: no such rule); Rp 1.5 A: 1500 is the target
   {
     Sim s;
     mac(s);
     s.boardValid = 0;
-    for (int i = 0; i < 20; ++i) s.step();
-    CHECK(s.icl == 1500 && s.plan.ramp_wait == PIANO_CHG_RAMP_TOP && s.plan.ramp_target_ma == 1500);
-    s.boardValid = conns;
-    for (int i = 0; i < 40; ++i) s.step();
-    CHECK(s.icl == 3000);
+    for (int i = 0; i < 60; ++i) s.step();
+    CHECK(s.icl == 3000 && s.plan.ramp_target_ma == 3000);
     Sim t;
     mac(t);
     t.rpMa = 1500;
@@ -1607,13 +1539,11 @@ static void testRandom()
       s.step(rnd(4) ? 5000 : rnd(40000));
       if (s.sleep == PIANO_CHG_WILL_SLEEP) CHECK(!s.plan.hold_awake);
       if (!s.source && s.readsOk) CHECK(!s.plan.hold_awake);
-      // the board holds always win; an Rp limit only with the option, a connector reading below 50 degC and no PD contract
-      if (s.st.conn_hot && s.plan.cls != PIANO_CHG_C_NONE && s.plan.icl_ma) CHECK(s.plan.icl_ma <= 100);
+      // the board holds always win; an Rp limit only with the option and no PD contract
+      if (s.st.contact_trip && s.plan.cls != PIANO_CHG_C_NONE && s.plan.icl_ma) CHECK(s.plan.icl_ma <= 100);
       if (s.plan.icl_why == PIANO_CHG_ICL_RP) {
         CHECK(s.cfg.rp && !s.st.rp_distrust && s.plan.cls != PIANO_CHG_C_PD && s.plan.cls != PIANO_CHG_C_PD_PPS);
         CHECK(s.plan.icl_ma <= piano_charge_icl_max(&s.cfg));
-        // a connector reading for anything from the Rp, except a stepped limit up to 1.5 A
-        if (!(s.cfg.ramp && s.plan.icl_ma <= 1500)) CHECK(s.in.valid & (PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2));
         if (!s.cfg.ramp) CHECK(s.plan.icl_ma <= (s.cfg.icl_cap_ma ? s.cfg.icl_cap_ma : 1600u));
         if (s.cfg.ramp && s.st.ramp_ceiling_ma) CHECK(s.plan.icl_ma <= std::max(s.st.ramp_ceiling_ma, 900u) || s.plan.icl_ma <= 1500);
       }
@@ -1785,7 +1715,7 @@ static void testKick()
     for (int i = 0; i < 20; ++i) s.step();   // 100 s: the row, the steps, 20 s at 0 mA, the restart
     CHECK(s.st.kick_count == 1 && s.enableZeros == 4);
   }
-  // when not: near full, at the float voltage, the input used up, warm, cold, the option or the writes off, the firmware's own 0,
+  // when not: near full, at the float voltage, the input used up, the option or the writes off, the firmware's own 0,
   // battery health holding, no gauge reading; and the packs reading 0 only once (a single reading is no evidence)
   auto none = [&](void (*setup)(Sim &)) {
     Sim s;
@@ -1797,8 +1727,6 @@ static void testKick()
   CHECK(none([](Sim &s) {s.soc = 96;}));
   CHECK(none([](Sim &s) {s.vbat = 4375;}));                 // within 30 mV of 4400
   CHECK(none([](Sim &s) {s.loadBase = 1900; s.cfg.rp_cap_ma = 2000;}));   // 1900 of 2000: 100 mA to spare
-  CHECK(none([](Sim &s) {s.temp(46);}));
-  CHECK(none([](Sim &s) {s.temp(14);}));
   CHECK(none([](Sim &s) {s.cfg.kick = 0;}));
   CHECK(none([](Sim &s) {s.cfg.writes = 0;}));
   CHECK(none([](Sim &s) {s.enable = 0;}));                  // the firmware's own disable: never overridden
@@ -1926,11 +1854,11 @@ struct StrictSim : Sim {
     if (!ackWrites) return;
     for (unsigned i = 0; i < plan.writes; ++i) {
       const auto &w = plan.write[i];
-      // A request must only cross the voltage boundary behind both current ACKs and ICL readback.
+      // A request must only cross the voltage boundary behind the reduced input limit, taken and read back.
       if (w.property == PIANO_CHG_PD_FIXED || (w.property == PIANO_CHG_PPS && st.hv == PIANO_CHG_HV_ASKED)) {
-        CHECK(st.icl_set && st.icl_set <= st.transition_ma && st.fcc_set && st.fcc_set <= 500);
+        CHECK(st.icl_set && st.icl_set <= st.transition_ma && st.transition_ma <= 1600);
         CHECK((in.valid & PIANO_CHG_IN_ICL) && uint32_t(in.icl_ma) <= st.transition_ma);
-        CHECK(!(st.pending & ((1u << PIANO_CHG_S_ICL) | (1u << PIANO_CHG_S_FCC))));
+        CHECK(!(st.pending & (1u << PIANO_CHG_S_ICL)));
       }
       if (refuseFixed5 && w.property == PIANO_CHG_PD_FIXED && w.value == 5000) {
         piano_charge_ack(&st,w.property,w.value,1); continue;
@@ -1945,6 +1873,74 @@ struct StrictSim : Sim {
   void run(unsigned n = 12) {while (n--) step();}
   bool notifyHeld() const {return st.notify_holds > 0;}
 };
+
+static void stockTemperatureRows()
+{
+  {   // the stock rows (cfg.stock_table) on the coolest and the warmest pack, and stock's stops
+    StrictSim q;
+    q.cfg.stock_table = 1; q.cfg.rp = q.cfg.ramp = 1; q.cfg.rp_cap_ma = 3000;
+    q.type = PIANO_CHG_T_TYPEC; q.contractValid = q.sourceValid = false; q.busMv = 5000; q.cfg.hv_caps = q.cfg.source_max = 1; q.loadMa = 3200; q.soc = 40; q.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2;
+    q.run(80);
+    CHECK(q.icl == 3000 && q.fcc == 3000);
+    for (int c : {42, 45, 47}) {q.temp(c); q.step(); CHECK(q.icl == 3000 && q.fcc == 3000 && q.enable == 1);}
+    q.temp(55); q.step(); CHECK(q.enable == 0 && q.st.hot);            // stock's stop at 55, until below 53
+    q.temp(53); q.step(); CHECK(q.enable == 0);
+    q.temp(52); q.run(4); CHECK(q.enable == 1 && !q.st.hot);
+    q.temp(30); q.run(3);
+    q.temp(7); q.step(); CHECK(q.fcc <= 1768 && q.fcc > 880);         // 3..8: 0.2 C
+    q.temp(2); q.step(); CHECK(q.fcc <= 880 && q.enable == 1);        // -9..3
+    q.temp(4); q.step(); CHECK(q.fcc <= 880);                         // 2 C to leave a cold row
+    q.temp(6); q.step(); CHECK(q.fcc > 880);
+    q.temp(-10); q.step(); CHECK(q.enable == 0 && q.st.cold);         // below -9, until -7
+    q.temp(-8); q.step(); CHECK(q.enable == 0);
+    q.temp(-6); q.run(4); CHECK(q.enable == 1);
+  }
+}
+
+// 0x2012 reads 0 on this tablet after a write it took. The source's own 5 V current (a PD contract, a 3 A Rp) goes out with the enable
+// write; until 2026-12-31 it waited 10 s for the read-back and then went up 100 mA every 10 s. The three ways back stay.
+static void source_current_at_once()
+{
+  for (int aicl : {-1, 0, 1}) for (bool pd : {true, false}) {
+    auto start = [&](StrictSim &s) {
+      s.cfg.stock_table = s.cfg.source_max = s.cfg.rp = s.cfg.ramp = 1; s.cfg.rp_cap_ma = 3000; s.cfg.hv_caps = 1;
+      s.pd({{5000, 5000, 3000}}); s.fixed9 = s.pps9 = 0; s.hwAicl = aicl; s.loadMa = 3200; s.soc = 40;
+      if (!pd) {s.type = PIANO_CHG_T_TYPEC; s.contractValid = s.sourceValid = false;}
+      unsigned n = 0;
+      while (s.icl != 3000 && n < 5) {
+        s.step(); ++n;
+        int enable = -1, input = -1;   // the enable leaves ahead of the current
+        for (unsigned i = 0; i < s.plan.writes; ++i) {
+          if (s.plan.write[i].property == PIANO_CHG_AICL_ENABLE) enable = int(i);
+          if (s.plan.write[i].property == PIANO_CHG_ICL && s.plan.write[i].value == 3000) input = int(i);
+        }
+        CHECK(enable < 0 || input < 0 || enable < input);
+        CHECK(aicl != 0 || input < 0 || enable >= 0 || s.st.aicl_enabled);
+      }
+      CHECK(n <= 3 && s.icl == 3000 && s.fcc == 3000 && s.enable == 1);
+    };
+    {   // a measured sag: down at once, up again only in steps below what sagged
+      StrictSim s; start(s);
+      s.busMv = 4490; s.step(); CHECK(s.icl <= 1500 && s.icl >= 100);
+      s.busMv = 5000; s.step(); CHECK(s.icl <= 1600);
+    }
+    {   // the vote refused by the firmware: the steps, never a loop of the same write
+      StrictSim s; start(s);
+      CHECK(!s.st.aicl_collapsed);
+      s.st.want[PIANO_CHG_S_ICL] = 3000; s.st.tries[PIANO_CHG_S_ICL] = 3;
+      s.step(); CHECK(s.st.aicl_collapsed && s.icl <= 1500);
+    }
+    {   // the bus lost within 10 s of the raised vote with the cable in
+      StrictSim s; start(s);
+      s.busMv = 0; s.step(1000); CHECK(s.st.aicl_collapsed && s.plan.icl_ma <= 500);
+      s.busMv = 5000; s.step(1000); CHECK(s.icl <= 1500);
+    }
+    {   // a source that offers less gets no more than that
+      StrictSim s; start(s);
+      if (pd) {s.contractMa = 1200; s.step(); CHECK(s.icl <= 1200);}
+    }
+  }
+}
 
 static void stalePdReads(StrictSim &s)
 {
@@ -2037,7 +2033,7 @@ static void usb_fallback_rp()
     s.rpMa = rp;
     s.firmwareStale = true;
     s.step(0);
-    CHECK(s.st.attached && s.plan.icl_ma == std::min(rp, 1500u) && s.plan.fcc_ma > 0);
+    CHECK(s.st.attached && s.plan.icl_ma == rp && s.plan.fcc_ma > 0);
     CHECK(piano_charge_wedge_deadline(&s.in, &s.st) == 30000);
     s.step(30000);
     CHECK(s.plan.events & PIANO_CHG_EV_WEDGE_RESYNC);
@@ -2086,12 +2082,13 @@ static void usb_fallback_float()
     // a stale gauge reading: the firmware's 4400 at once, the stale stop next; the full float when the gauges read again
     s.bothGauges = false; s.step();
     CHECK(s.wrote(PIANO_CHG_FV, 4400) && s.plan.fv_mv == 4400);
-    s.step(); CHECK(!s.wrote(PIANO_CHG_FV) && s.fv == 4400 && !s.plan.charge);
+    s.step(); CHECK(!s.wrote(PIANO_CHG_FV) && s.fv == 4400 && s.icl == 500 && s.fcc == 500);   // the unknown battery: 500 mA
+    s.run(12); CHECK(!s.plan.charge && s.enable == 0);     // the charge limit (on here) cannot be watched: stopped after a minute
     s.bothGauges = true; s.run(12);
     CHECK(s.fv == 4480 && s.plan.charge && s.enable == 1);
-    // a connector at 60 C holds the input at 100 mA and, as at 9 V, restores the firmware's float; 4480 once it reads below 50
+    // a connector at 60 C holds the input at 100 mA and, as at 9 V, stops the charge; 4480 once it reads below 55
     s.conn1Dc = 600; s.step();
-    CHECK(s.plan.icl_why == PIANO_CHG_ICL_CONN && s.wrote(PIANO_CHG_FV, 4400));
+    CHECK(s.plan.icl_why == PIANO_CHG_ICL_CONN && s.icl == 100 && s.enable == 0);
     s.conn1Dc = 450; s.run(4);
     CHECK(s.fv == 4480 && s.plan.icl_why == PIANO_CHG_ICL_RP);
   }
@@ -2104,28 +2101,28 @@ static void usb_fallback_float()
     CHECK(s.fv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL && s.plan.icl_why == PIANO_CHG_ICL_RP);
     const uint32_t icl = s.icl;
     s.skinDc = 440; s.step();
-    CHECK(s.st.pps_skin_hot && s.fv == 4480 && s.plan.fv_mv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
+    CHECK(s.fv == 4480 && s.plan.fv_mv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
     s.skinDc = 430; s.temp(43); s.run(6);   // the dead band: the latch holds; the packs as on pad2
-    CHECK(s.st.pps_skin_hot && s.fv == 4480 && s.plan.fv_mv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL &&
+    CHECK(s.fv == 4480 && s.plan.fv_mv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL &&
           s.plan.icl_why == PIANO_CHG_ICL_RP && s.icl == icl && s.plan.charge && s.enable == 1);
     // the cells at 48 C: the warm float as before (4060); 4480 again below 46 with the latch still set
     s.temp(48); s.step();
     CHECK(s.fv == 4060 && s.st.term_hot && s.plan.fv_why == PIANO_CHG_FV_WHY_WARM_FLOAT);
     s.temp(45); s.run(4);
-    CHECK(s.fv == 4480 && !s.st.term_hot && s.st.pps_skin_hot && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
+    CHECK(s.fv == 4480 && !s.st.term_hot && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
     // the first false term, named: a stale gauge reading (the stop comes next), a connector hold; the latch released below 42 C
     s.bothGauges = false; s.step();
     CHECK(s.wrote(PIANO_CHG_FV, 4400) && s.plan.fv_why == PIANO_CHG_FV_WHY_GAUGE_STALE);
-    s.step();
+    s.run(13);
     CHECK(!s.plan.charge && s.plan.fv_why == PIANO_CHG_FV_WHY_NO_CHARGE);
     s.bothGauges = true; s.run(12);
     CHECK(s.fv == 4480 && s.plan.charge && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
     s.conn1Dc = 600; s.step();
-    CHECK(s.plan.icl_why == PIANO_CHG_ICL_CONN && s.wrote(PIANO_CHG_FV, 4400) && s.plan.fv_why == PIANO_CHG_FV_WHY_ICL_WHY);
+    CHECK(s.plan.icl_why == PIANO_CHG_ICL_CONN && !s.plan.charge && s.enable == 0 && s.plan.fv_why == PIANO_CHG_FV_WHY_NO_CHARGE);
     s.conn1Dc = 310; s.run(8);
-    CHECK(s.fv == 4480 && s.plan.icl_why == PIANO_CHG_ICL_RP && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL && s.st.pps_skin_hot);
+    CHECK(s.fv == 4480 && s.plan.icl_why == PIANO_CHG_ICL_RP && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
     s.skinDc = 419; s.step();
-    CHECK(!s.st.pps_skin_hot && s.fv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
+    CHECK(s.fv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
   }
   {   // no temperature at all (no pack reading, an implausible 0x202a, no board thermistor): the firmware's 4400, nothing more;
       // a session that never had a temperature writes no float at all
@@ -2143,7 +2140,7 @@ static void usb_fallback_float()
     f.run(20);
     CHECK(!count(f, PIANO_CHG_FV) && f.fv == 4400);
   }
-  {   // a class row (a DCP without an Rp reading): the same; a PD source without a contract keeps the firmware's 4400 at 5 V
+  {   // a class row (a DCP without an Rp reading): the same; and a PD source without a contract
     StrictSim d;
     usb(d, PIANO_CHG_T_DCP);
     d.typecSource = false;
@@ -2153,10 +2150,10 @@ static void usb_fallback_float()
     usb(p, PIANO_CHG_T_PD);
     p.cfg.stock_table = 0;   // its 5 V row within the stage-A cap
     p.run(6);
-    CHECK(p.plan.icl_why == PIANO_CHG_ICL_ROW && !count(p, PIANO_CHG_FV) && p.fv == 4400);
+    CHECK(p.plan.icl_why == PIANO_CHG_ICL_ROW && p.fv == 4480);
     CHECK(piano_charge_path(&p.st, &p.plan, &p.in) == PIANO_CHG_PATH_PD_5V);
   }
-  {   // a QC session (piano-power-qc): 4400 at 5 V, through its 9 V request, as before
+  {   // a QC session (piano-power-qc): the stock float too, at 5 V and at 9 V
     for (bool nonpd : {false, true}) {
       StrictSim q;
       usb(q, PIANO_CHG_T_HVDCP3);
@@ -2164,7 +2161,7 @@ static void usb_fallback_float()
       q.nonpd = nonpd;
       q.run(8);
       CHECK(q.st.hv == (nonpd ? PIANO_CHG_HV_ON : PIANO_CHG_HV_OFF) && q.st.hv_qc == nonpd);
-      CHECK(!count(q, PIANO_CHG_FV) && q.fv == 4400);
+      CHECK(q.fv == 4480);
     }
   }
   {   // without hv-caps the float is never written at 5 V (the allowlist admits no 4480 there); with it, at once
@@ -2278,7 +2275,7 @@ static void testDailyFiveVoltBudget()
     // the advertisement (1500 here, stage-A cap) — never the detach 100 mA; the sag/AICL guards bound the row.
     s.contractValid = false; s.step(); CHECK(s.icl == 1500);
   }
-  for (unsigned gate = 0; gate < 11; ++gate) {
+  for (unsigned gate = 0; gate < 10; ++gate) {
     StrictSim s; dailyPd(s);
     switch (gate) {
     case 0: s.contractValid = false; break;
@@ -2290,16 +2287,17 @@ static void testDailyFiveVoltBudget()
     case 6: s.safe &= ~PIANO_CHG_SAFE_LPD_DRY; break;
     case 7: s.safe &= ~PIANO_CHG_SAFE_DTPT; break;
     case 8: s.conn1Dc = 600; break;
-    case 9: s.chgrDc = 850; s.boardValid |= PIANO_CHG_IN_CHGR; break;
-    case 10: s.cfg.ramp = 0; break;
+    case 9: s.cfg.ramp = 0; break;
     }
-    s.run(20); CHECK(s.icl <= 1500 && s.busMv == 5000);
+    s.run(20); CHECK(s.busMv == 5000);
+    // wet: 5 V charging goes on at the source's current (Linux port); a pack alert arrives as a fault and stops the charge
+    if (gate == 6 || gate == 7) CHECK(s.icl == 3000 && s.enable == 1);
+    else CHECK(s.icl <= (gate == 5 ? 500u : gate == 8 ? 100u : 1500u));
   }
-  {
-    StrictSim s; dailyPd(s); s.boardValid = 0; s.run(20); CHECK(s.icl <= 1500);
+  {   // no connector reading and a warm connector: the source's current all the same
+    StrictSim s; dailyPd(s); s.boardValid = 0; s.run(20); CHECK(s.icl == 3000);
     s.boardValid = PIANO_CHG_IN_CONN1; s.conn1Dc = 510;
-    s.run(20); CHECK(s.icl <= 1500);
-    s.conn1Dc = 310; s.run(20); CHECK(s.icl == 3000);
+    s.run(20); CHECK(s.icl == 3000);
     s.st.ramp_ceiling_ma = 2000; s.st.ramp_retry_ms = s.now + PIANO_CHG_RAMP_RETRY_MS;
     s.step(); CHECK(s.icl == 2000); // retain the failure during its cool-down
   }
@@ -2381,8 +2379,7 @@ static void testAttachedTiers()
     }
     s.step();
     if (gate == 0 || gate == 1) {
-      CHECK(s.icl <= 100);                       // no fresh safety: nothing above the firmware's power-on limit
-      CHECK(!s.plan.charge || s.plan.icl_ma <= 100);
+      CHECK(s.icl == 1500 && s.plan.charge);     // a wet port charges at 5 V; the alert itself is a fault (below)
     } else if (gate == 2) {
       CHECK(s.plan.icl_ma == 100 && s.plan.icl_why == PIANO_CHG_ICL_CONN);
     } else {
@@ -2465,12 +2462,10 @@ static void testBootRampRetry()
     in.rp_ma = 1500;
     for (unsigned i = 0; i < 8; ++i) cycle(retry2 + 13001 + i * 5000, 4844, in.icl_ma - 3);
     CHECK(p.icl_ma == 1500);
-    in.rp_ma = 3000; in.t_conn1_dc = 510;
+    in.rp_ma = 3000; in.t_conn1_dc = 510;   // warm, below the trip
     for (unsigned i = 0; i < 8; ++i) cycle(retry2 + 53001 + i * 5000, 4844, in.icl_ma - 3);
-    CHECK(p.icl_ma == 1500);
-    in.t_conn1_dc = 320; in.t_chgr_dc = 850; cycle(retry2 + 93001);
-    CHECK(p.icl_ma == 500 && p.icl_why == PIANO_CHG_ICL_CHGR);
-    in.t_chgr_dc = 740;
+    CHECK(p.icl_ma == 3000);
+    in.t_conn1_dc = 320; in.t_chgr_dc = 1000;   // the charger IC guards itself
     for (unsigned i = 0; i < 16; ++i) cycle(retry2 + 98001 + i * 5000, 4844, in.icl_ma - 3);
     CHECK(p.icl_ma == 3000 && !s.ramp_ceiling_ma);
     in.soc_min_pct = in.soc_max_pct = 80; cycle(retry2 + 180001);
@@ -2512,32 +2507,32 @@ static void testContractSession()
   {
     StrictSim s; s.busMv = 9000; s.contractMv = 9000; s.safe &= ~PIANO_CHG_SAFE_CP_OFF;
     for (int i = 0; i < 8; ++i) {s.step(); CHECK(!s.wrote(PIANO_CHG_PD_FIXED) && !s.wrote(PIANO_CHG_PPS));}
-    CHECK(s.busMv == 9000 && s.icl <= 500 && s.fcc <= 500 && s.plan.transition);
+    CHECK(s.busMv == 9000 && s.icl <= 1600 && s.plan.transition);
     s.safe |= PIANO_CHG_SAFE_CP_OFF; s.step(); CHECK(s.wrote(PIANO_CHG_PD_FIXED,5000) && s.busMv == 5000);
   }
   {
     StrictSim s; s.run(); s.safe &= ~PIANO_CHG_SAFE_CP_OFF;
     s.step(); CHECK(s.busMv == 9000 && !s.wrote(PIANO_CHG_PD_FIXED));
     s.safe |= PIANO_CHG_SAFE_CP_OFF; s.step();
-    CHECK(s.busMv == 5000 && s.icl <= 500 && s.wrote(PIANO_CHG_PD_FIXED,5000)); // restore obligation survives safety recovery
+    CHECK(s.busMv == 5000 && s.icl <= 1600 && s.wrote(PIANO_CHG_PD_FIXED,5000)); // restore obligation survives safety recovery
   }
   {
     StrictSim s; s.run(); CHECK(s.busMv == 9000);
     s.safe &= ~PIANO_CHG_SAFE_CP_OFF; s.cfg.admin_stop = 1;
     s.step(); CHECK(s.enable == 0 && s.busMv == 9000 && !s.wrote(PIANO_CHG_PD_FIXED));
-    s.run(3); CHECK(s.enable == 0 && s.busMv == 9000 && s.icl <= 500 && s.plan.transition);
+    s.run(3); CHECK(s.enable == 0 && s.busMv == 9000 && s.icl <= 1600 && s.plan.transition);
     s.safe |= PIANO_CHG_SAFE_CP_OFF; s.step(); CHECK(s.busMv == 5000 && s.enable == 0);
   }
   // Cable loss during PPS->fixed cleanup cannot strand a mode-change behind an FCC that rose again on SDP.
   {
     StrictSim s; s.cfg.hv = 2; s.run(); CHECK(s.protocol == 2 && s.busMv == 9000);
     CHECK(piano_charge_config_transaction(&s.cfg,1,80,75,1,0) == 0);
-    s.step(); CHECK(s.st.contract_mode_change && s.icl <= 500);
+    s.step(); CHECK(s.st.contract_mode_change && s.icl <= 1600);
     s.source = false; s.typecSource = false; s.contractValid = false; s.sourceValid = false;
     s.step(); CHECK(!s.st.attached && s.st.contract_mode_change && s.st.volt_want_prop == 0);
     s.source = true; s.typecSource = true; s.type = PIANO_CHG_T_SDP; s.busMv = 5000; s.contractMv = 5000; s.protocol = 1;
-    s.step(); CHECK(s.icl <= 100 && s.fcc <= 500 && s.st.contract_mode_change);
-    s.step(); CHECK(!s.st.contract_mode_change && s.busMv == 5000); // measured5V + explicitACK + current barrier; no fabricatedPD
+    s.step(); CHECK(s.icl <= 500 && s.st.contract_mode_change);
+    s.run(2); CHECK(!s.st.contract_mode_change && s.busMv == 5000); // measured5V + explicitACK + current barrier; no fabricatedPD
     s.type = PIANO_CHG_T_PD; s.contractValid = true; s.sourceValid = true; s.contractGen++;
     s.run(); CHECK(s.st.hv == PIANO_CHG_HV_ON && s.protocol == 1 && s.busMv == 9000);
   }
@@ -2546,7 +2541,7 @@ static void testContractSession()
     StrictSim s; s.cfg.hv = 2; s.run();
     CHECK(piano_charge_config_transaction(&s.cfg,1,80,75,1,0) == 0); s.step();
     s.contractValid = false; s.sourceValid = false; s.busMv = 5000; s.contractMv = 5000; s.protocol = 1;
-    s.refuseFixed5 = true; s.run(5); CHECK(s.st.contract_mode_change && s.icl <= 100 && s.fcc <= 500);
+    s.refuseFixed5 = true; s.run(5); CHECK(s.st.contract_mode_change && s.icl <= 1600);
     CHECK(s.st.tries[PIANO_CHG_S_VOLT] == 3);
     s.refuseFixed5 = false; s.contractValid = true; s.sourceValid = true; s.contractGen++;
     s.run(); CHECK(!s.st.contract_mode_change && s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON);
@@ -2554,21 +2549,21 @@ static void testContractSession()
   // A source reaching5V before the5000 ACK must still hold the lowered current barrier until that ACK arrives.
   {
     StrictSim s; s.run(); s.safe &= ~PIANO_CHG_SAFE_LPD_DRY;
-    s.step(); CHECK(s.icl <= 500);
+    s.step(); CHECK(s.icl <= 1600 && s.plan.transition);
     s.contractMv = 5000; s.busMv = 5000; s.protocol = 1; s.ackWrites = false;
-    s.step(); CHECK(s.wrote(PIANO_CHG_PD_FIXED,5000) && s.fcc <= 500);
+    s.step(); CHECK(s.wrote(PIANO_CHG_PD_FIXED,5000));
     s.safe |= PIANO_CHG_SAFE_LPD_DRY;
-    s.step(); CHECK(s.plan.transition && s.plan.fcc_ma <= 500 && s.plan.icl_ma <= 500);
+    s.step(); CHECK(s.plan.transition && s.plan.icl_ma <= 1600);
     piano_charge_ack(&s.st,PIANO_CHG_PD_FIXED,5000,0); s.ackWrites = true;
     s.run(); CHECK(s.st.hv == PIANO_CHG_HV_ON && s.busMv == 9000);
   }
-  // UCSI temporarily invalidates RDO while rereading after our5->9V request. Observe behind100mA without undoing a valid transition.
+  // UCSI temporarily invalidates RDO while rereading after our5->9V request. Observe behind the barrier without undoing a valid transition.
   {
     StrictSim s;
     for (int i = 0; i < 12 && !s.wrote(PIANO_CHG_PD_FIXED,9000); ++i) s.step();
     CHECK(s.st.hv == PIANO_CHG_HV_ASKED && s.busMv == 9000);
     s.contractValid = false; s.contractObserving = true;
-    s.step(); CHECK(s.st.hv == PIANO_CHG_HV_ASKED && s.icl <= 100 && s.fcc <= 500 && !s.wrote(PIANO_CHG_PD_FIXED,5000));
+    s.step(); CHECK(s.st.hv == PIANO_CHG_HV_ASKED && s.icl <= 1600 && !s.wrote(PIANO_CHG_PD_FIXED,5000));
     s.step(); CHECK(s.st.hv == PIANO_CHG_HV_ASKED && !s.wrote(PIANO_CHG_PD_FIXED));
     s.contractValid = true; s.contractObserving = false; s.contractGen++;
     s.step(); CHECK(s.st.hv == PIANO_CHG_HV_ON && s.icl == 1600 && s.busMv == 9000);
@@ -2578,8 +2573,8 @@ static void testContractSession()
     for (int i = 0; i < 12 && !s.wrote(PIANO_CHG_PD_FIXED,9000); ++i) s.step();
     s.contractValid = false; s.contractObserving = !failed;
     s.run(4);
-    // The lost session withdraws behind the 100 mA barrier, then degrades one tier: the 5 V row while attached.
-    CHECK(s.busMv == 5000 && s.st.hv == PIANO_CHG_HV_BLOCKED && s.icl <= 1500 && !s.wrote(PIANO_CHG_PD_FIXED,9000));
+    // The lost session withdraws behind the barrier, then degrades one tier: the 5 V row while attached.
+    CHECK(s.busMv == 5000 && s.st.hv == PIANO_CHG_HV_OFF && s.icl <= 1500 && !s.wrote(PIANO_CHG_PD_FIXED,9000));
   }
   {
     StrictSim s; s.run();
@@ -2587,8 +2582,8 @@ static void testContractSession()
     CHECK(s.st.contract_generation == s.contractGen);
     s.contractMa = 1200; s.step();
     CHECK(s.icl <= 1200);       // actual RDO current wins over the advertised 3A
-    s.contractGen++; s.step(); CHECK(s.icl <= 500 && s.plan.transition);
-    s.step(); CHECK(s.icl == 1200 && s.st.hv == PIANO_CHG_HV_ON); // current generation revalidated behind low-current barrier
+    s.contractGen++; s.step(); CHECK(s.icl == 1200);  // the input in force is already within the new contract's barrier: no dip
+    s.step(); CHECK(s.icl == 1200 && s.st.hv == PIANO_CHG_HV_ON);
     s.contractMa = 100; s.step(); CHECK(s.icl <= 100);
   }
   {
@@ -2599,29 +2594,28 @@ static void testContractSession()
     s.contractValid = true; s.contractLink = 2; s.run();
     CHECK(s.busMv == 5000 && s.icl == 1500);      // same-looking RDO from another firmware generation denied: tier 4, not 100 mA
     s.contractLink = s.generation; s.contractGen++; s.run(); CHECK(s.busMv == 9000);
-    s.contractValid = false; s.step(); CHECK(s.icl <= 100 && !s.wrote(PIANO_CHG_PD_FIXED,5000));
+    s.contractValid = false; s.step(); CHECK(s.icl <= 1600 && s.plan.transition);
     s.step(); CHECK(s.busMv == 5000);             // new lower-current ACK+readback, then retract
   }
   {
     StrictSim s; s.sourceValid = false; s.run(); CHECK(s.busMv == 5000);
     s.sourceValid = true; s.safe &= ~PIANO_CHG_SAFE_CP_OFF; s.run(); CHECK(s.busMv == 5000);
-    s.safe |= PIANO_CHG_SAFE_CP_OFF; s.fv = 4480; s.run(); CHECK(s.busMv == 5000);
-    s.fv = 4400; s.run(); CHECK(s.busMv == 9000);
+    s.safe |= PIANO_CHG_SAFE_CP_OFF; s.ignoreFv = true; s.fv = 4300; s.run(); CHECK(s.busMv == 5000);   // not a float of ours: the firmware does not take our limits
+    s.ignoreFv = false; s.fv = 4400; s.run(); CHECK(s.busMv == 9000);
     s.safe &= ~PIANO_CHG_SAFE_LPD_DRY; s.run(3); CHECK(s.busMv == 5000);
   }
   {
     StrictSim s; s.iclReadable = false; s.run();
-    CHECK(s.busMv == 5000 && s.plan.transition && s.icl <= 500);  // ACK alone cannot cross the transition
+    CHECK(s.busMv == 5000 && s.plan.transition && s.icl <= 1600);  // ACK alone cannot cross the transition
     s.iclReadable = true; s.contractFollows = false; s.run();
-    CHECK(s.busMv == 5000 || s.icl <= 500);       // voltage ACK / even measured9V without a matching RDO cannot raise ICL
+    CHECK(s.busMv == 5000 || s.icl <= 1600);       // voltage ACK / even measured9V without a matching RDO cannot raise ICL
     CHECK(s.st.hv != PIANO_CHG_HV_ON);
   }
   {
     StrictSim s; s.run();
     CHECK(piano_charge_config_transaction(&s.cfg,1,80,75,2,0) == 0);
-    s.step(); CHECK(s.icl <= 500 && !s.wrote(PIANO_CHG_PPS));
+    s.step(); CHECK(s.icl <= 1600 && !s.wrote(PIANO_CHG_PPS));
     s.step(); CHECK(s.busMv == 5000 && s.protocol == 1);
-    for (int i = 0; i < 3; ++i) {s.step(); CHECK(!s.wrote(PIANO_CHG_PPS));}
     s.run(); CHECK(s.protocol == 2 && s.busMv == 9000 && s.icl <= 1600);
     CHECK(s.st.hv_pps && s.st.hv == PIANO_CHG_HV_ON);
     CHECK(piano_charge_config_transaction(&s.cfg,1,80,75,1,0) == 0);
@@ -2674,20 +2668,21 @@ static void testAtomicHealth()
   f.run(2); CHECK(f.enable == 0 && !f.wrote(PIANO_CHG_ENABLE,1));
   // Repeated lost gauges stop controlled charging and retract HV; no time passage releases known hold.
   StrictSim g; g.run(); g.bothGauges = false; g.step(); CHECK(g.busMv == 9000 || g.icl <= 500);
-  g.step(); CHECK(g.enable == 0 && g.plan.why_off == PIANO_CHG_OFF_STALE);
+  g.step(); CHECK(g.enable == 1 && g.icl <= 500 && g.fcc <= 500);
+  g.step(60000); CHECK(g.enable == 0 && g.plan.why_off == PIANO_CHG_OFF_STALE);   // the limit cannot be watched for a minute
   g.step(360000); CHECK(g.enable == 0 && !g.wrote(PIANO_CHG_ENABLE,1));
   g.bothGauges = true; g.step(); CHECK(g.enable == 1);
-  // Missing critical safety inputs cannot authorize a new FCC/ICL rise at5V; CP absence alone does not alter SDP/Rp.
+  // A wet port keeps 5 V charging (Linux port: no 9 V, no pump); CP absence alone does not alter SDP/Rp.
   StrictSim c; c.type = PIANO_CHG_T_SDP; c.contractValid = false; c.sourceValid = false;
   c.cfg.rp = 1; c.cfg.ramp = 1; c.cfg.rp_cap_ma = 3000; c.loadMa = 3000;
   c.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2;
   c.safe &= ~PIANO_CHG_SAFE_LPD_DRY;
-  c.run(); CHECK(c.fcc <= 500 && c.icl <= 100);
+  c.run(); CHECK(c.fcc == 1500 && c.icl > 1000 && c.busMv == 5000);
   c.safe |= PIANO_CHG_SAFE_LPD_DRY; c.safe &= ~PIANO_CHG_SAFE_CP_OFF;
   c.run(); CHECK(c.fcc == 1500 && c.icl > 1000); // CP unknown denies HV only
-  c.safe &= ~PIANO_CHG_SAFE_DTPT; const auto oldIcl = c.icl;
-  c.run(); CHECK(c.fcc <= 500 && c.icl <= oldIcl);
-  StrictSim p; p.contractValid = false; p.run(); CHECK(p.fcc <= 500);
+  c.faults = 2;                                  // a confirmed pack alert (ChargeLink: v.dtpt)
+  c.step(); CHECK(c.enable == 0 && c.plan.why_off == PIANO_CHG_OFF_FAULT);
+  StrictSim p; p.contractValid = false; p.run(); CHECK(p.fcc == 1500 && p.busMv == 5000);
   // A sleep handover cannot discard admin inhibit or declare success merely because there are no queued writes.
   StrictSim h; h.cfg.hv = 0; h.run(2); h.cfg.admin_stop = 1; h.step();
   h.sleep = PIANO_CHG_WILL_SLEEP; h.step(); CHECK(h.enable == 0 && !h.plan.charge);
@@ -2751,7 +2746,7 @@ static void testRam13GaugeLoss()
     for (uint64_t elapsed = 0; elapsed < 30000; elapsed += 1600) {
       s.step(1600);
       CHECK(s.plan.why_off == PIANO_CHG_OFF_NONE && s.enable == 1 && !s.wrote(PIANO_CHG_ENABLE));
-      CHECK(s.icl == 100 && s.fcc == 500 && !s.wrote(PIANO_CHG_PD_FIXED) && !s.wrote(PIANO_CHG_PPS));
+      CHECK(s.icl == 500 && s.fcc == 500 && !s.wrote(PIANO_CHG_PD_FIXED) && !s.wrote(PIANO_CHG_PPS));
     }
     s.bothGauges = true;
     s.step();
@@ -2791,7 +2786,7 @@ static void testRam13GaugeLoss()
   lost.bothGauges = false;
   lost.step(1000);
   lost.step(59999);
-  CHECK(lost.enable == 1 && lost.icl == PIANO_CHG_ICL_DEFAULT);
+  CHECK(lost.enable == 1 && lost.icl == 500);
   lost.step(1);
   CHECK(lost.enable == 0 && lost.plan.why_off == PIANO_CHG_OFF_STALE);
   lost.bothGauges = true;
@@ -2833,26 +2828,28 @@ static void testT14FiveVoltMax()
       CHECK(maxIcl(s) <= k.want);                                   // never above the row or the Rp current
       CHECK(!s.wrote(PIANO_CHG_PD_FIXED) && !s.wrote(PIANO_CHG_PPS));
     }
-  {   // a 3.0 A Rp without a connector reading: 1.5 A (BC 1.2's current), the 3 A only with a cool connector
+  {   // a 3.0 A Rp without a connector reading: the source's current all the same
     StrictSim s; daily(s, 1);
     s.type = PIANO_CHG_T_SDP; s.contractValid = s.sourceValid = false; s.pdos.clear(); s.boardValid = 0;
-    s.run(40); CHECK(s.icl == 1500 && maxIcl(s) == 1500);
+    s.run(40); CHECK(s.icl == 3000 && maxIcl(s) == 3000);
   }
-  // PD at 5 V with a 9 V mode: the 9 V request not reached (BLOCKED) -> the 5 V contract's current; 0.9 / 1.5 / 2.4 / 3.0 A
+  // PD at 5 V with a 9 V mode: the 9 V request not reached -> the 5 V contract's current until the next try; 0.9 / 1.5 / 2.4 / 3.0 A
   for (uint32_t ma : {900u, 1500u, 2400u, 3000u})
     for (uint8_t hv : {1, 2}) {
       StrictSim s; daily(s, hv);
       s.pd({{5000, 5000, ma}, {9000, 9000, 2000}}); s.contractMa = ma; s.follows9v = false;
       s.run(60);
-      CHECK(s.st.hv == PIANO_CHG_HV_BLOCKED && s.busMv == 5000 && !s.st.contract_transition);
+      for (unsigned i = 0; i < 12 && (s.st.hv != PIANO_CHG_HV_OFF || s.icl != ma); ++i) s.step();
+      CHECK(s.st.hv == PIANO_CHG_HV_OFF && s.busMv == 5000 && !s.st.contract_transition);
       CHECK(s.icl == ma);
       CHECK(maxIcl(s) <= ma);                               // never above the 5 V contract (the barrier's 500 included)
       if (ma > 1500) CHECK(s.plan.icl_why == PIANO_CHG_ICL_CONTRACT_5V);
     }
   // before the fix: the barrier's 500 mA held for the rest of the attach after a 9 V request that was not reached
   {
-    StrictSim s; daily(s, 1); s.follows9v = false; s.boardValid = 0;   // no connector reading: the row, not the barrier
-    s.run(60); CHECK(s.st.hv == PIANO_CHG_HV_BLOCKED && s.icl == 1500 && !s.st.contract_transition);
+    StrictSim s; daily(s, 1); s.follows9v = false; s.boardValid = 0;
+    s.run(60); for (unsigned i = 0; i < 12 && s.icl != 3000; ++i) s.step();
+    CHECK(s.st.hv == PIANO_CHG_HV_OFF && s.icl == 3000 && !s.st.contract_transition);
   }
   // PD 5 V only (no 9 V object: SOURCE) with a 9 V mode: the same
   for (uint32_t ma : {900u, 1500u, 2400u, 3000u}) {
@@ -2901,7 +2898,8 @@ static void testT14FiveVoltMax()
     CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 2500);
     // any concurrent safety stop during s->hold withdraws VBUS back to 5 V immediately
     s.soc = 80; s.run(10); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
-    s.temp(46); s.run(10); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
+    s.temp(46); s.run(10); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);   // 46 C is no safety stop
+    s.temp(55); s.run(10); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
     s.temp(25); s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
     s.faults = 1; s.run(10); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
     s.faults = 0; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
@@ -2919,28 +2917,26 @@ static void testT14FiveVoltMax()
   // The first eligible request follows the current barrier without waiting for demand.
   {
     StrictSim s; daily(s, 1); s.loadMa = 0;
-    s.step(); CHECK(s.icl <= 500 && s.busMv == 5000);
+    s.step(); CHECK(s.icl <= 1600 && s.busMv == 5000);
     s.step(); CHECK(s.wrote(PIANO_CHG_PD_FIXED, 9000));
     s.step(); CHECK(s.icl == 2500 && !s.st.ramp_ma);
   }
-  // held off for a reason that may clear (a pack above 45 C on a 9 V source: SAFETY, still OFF): the row, not the 5 V contract;
-  // cool again -> the 9 V session behind the barrier
+  // a warm pack asks for 9 V as a cool one does (stock and the Linux port have no battery temperature in that decision)
   {
     StrictSim s; daily(s, 1); s.temp(46);
     s.run(40);
-    CHECK(s.st.hv == PIANO_CHG_HV_OFF && s.plan.fallback == PIANO_CHG_FALLBACK_SAFETY && s.busMv == 5000);
-    CHECK(s.icl == 1500 && maxIcl(s) == 1500);
-    s.temp(40); s.run(20);
-    CHECK(s.busMv == 9000 && s.icl == 2500);
+    CHECK(s.st.hv == PIANO_CHG_HV_ON && s.busMv == 9000 && s.icl == 2500);
   }
   // A 5 V PDO is applied directly after a failed 9 V request, even with no IBUS reading.
   {
     StrictSim s; daily(s, 1); s.follows9v = false; s.loadMa = 0;
-    s.run(18); CHECK(s.icl == 3000 && s.st.hv == PIANO_CHG_HV_BLOCKED && !s.st.ramp_ma);
+    s.run(18);
+    for (unsigned i = 0; i < 12 && s.icl != 3000; ++i) s.step();
+    CHECK(s.icl == 3000 && s.st.hv == PIANO_CHG_HV_OFF && !s.st.ramp_ma);
     s.source = false; s.contractValid = s.sourceValid = false; s.step();
     CHECK(s.icl == 100);
     s.source = true; s.contractValid = s.sourceValid = true; s.contractGen++; s.step();
-    CHECK(s.icl <= 500);
+    CHECK(s.icl <= 1600);
     s.run(18); CHECK(s.icl == 1500 && s.st.pd_5v_sag);
     s.source = false; s.contractValid = s.sourceValid = false; s.run(6);
     s.source = true; s.contractValid = s.sourceValid = true; s.contractGen++;
@@ -2961,17 +2957,20 @@ static void testT14FiveVoltMax()
     s.step(1000); CHECK(s.st.hv != PIANO_CHG_HV_BLOCKED);
     s.run(12); CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON);
   }
-  // The same drop with the CC lines unread, or read as still holding a source, is a sag: 9 V stays blocked until 15 s without one.
+  // The same drop with the CC lines unread, or read as still holding a source, is a sag: counted when
+  // the connector still reads the source, and
+  // 9 V asked again at once the first time.
   for (const bool rpStays : {false, true}) {
     StrictSim s; daily(s, 1); s.run(18); CHECK(s.busMv == 9000);
     s.busMv = 0; s.contractValid = s.sourceValid = false;
     if (!rpStays) s.source = false;
     s.step(10); s.step(20);
-    CHECK(s.st.pd_hv_sag);
-    s.step(3000);
+    CHECK(s.st.hv_fails == rpStays && s.st.hv == PIANO_CHG_HV_OFF);
+    s.step(1500);
     s.busMv = 5000; s.contractMv = 5000; s.contractMa = 3000; s.protocol = 1;
     s.source = true; s.contractValid = s.sourceValid = true; s.contractGen++;
-    s.run(12); CHECK(s.busMv == 5000 && s.st.hv == PIANO_CHG_HV_BLOCKED);
+    s.run(4); CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON);
+    s.run(12); CHECK(!s.st.hv_fails);                      // a steady minute forgives it
   }
   // A confirmed cable sag drops the 5 V vote to its row for the attach.
   {
@@ -2979,14 +2978,14 @@ static void testT14FiveVoltMax()
     s.run(80);
     CHECK(s.icl == 1500 && maxIcl(s) == 3000 && s.st.pd_5v_sag);
   }
-  // heat: a connector at 51 C -> 1.5 A; at 60 C -> 100 mA; released below 50 C -> from the row again; the charger at 85 C -> 500 mA
+  // heat: a warm connector and a warm charger change nothing; stock's 60 C trip -> 100 mA and no charge; back below 55 C
   {
-    StrictSim s; daily(s, 1); s.follows9v = false; s.run(60); CHECK(s.icl == 3000);
-    s.conn1Dc = 510; s.run(4); CHECK(s.icl == 1500);
-    s.conn1Dc = 600; s.run(2); CHECK(s.icl == 100);
-    s.conn1Dc = 450; s.step(); CHECK(s.icl == 3000);
-    s.run(60); CHECK(s.icl == 3000);
-    s.chgrDc = 850; s.boardValid |= PIANO_CHG_IN_CHGR; s.run(2); CHECK(s.icl == 500);
+    StrictSim s; daily(s, 1); s.follows9v = false; s.boardValid |= PIANO_CHG_IN_CHGR;
+    auto settle = [&] {for (unsigned i = 0; i < 80 && s.icl != 3000; ++i) s.step(); return s.icl == 3000;};
+    CHECK(settle());
+    for (int dc : {450, 599}) {s.conn1Dc = dc; s.chgrDc = 1000; s.step(); CHECK(settle() && s.enable == 1);}
+    s.conn1Dc = 600; s.run(2); CHECK(s.icl == 100 && s.enable == 0);
+    s.conn1Dc = 450; s.run(2); CHECK(settle() && s.enable == 1);
   }
   // a warm pack: the charge current is derated from 48 C (and the 4060 mV float), the input limit does not follow the battery
   {
@@ -3016,19 +3015,15 @@ static void testT14NineVolt()
     StrictSim s; daily(s); at9(s, 3000, 3000);
     CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500 && s.fcc == 4000 && s.plan.icl_why == PIANO_CHG_ICL_9V);
   }
-  {   // the 9 V PD session keeps the skin latch (2026-12-08; the plain USB 5 V float does not): at 44.0 C the session is withdrawn in
-      // that decision (strict_hv, fallback SAFETY) and no 4480 is planned while the latch holds (fv_why NOT_5V_OR_9V on the PD 5 V
-      // session that follows); 9 V and 4480 again below 42.0 C
+  {   // a hot skin keeps the 9 V and its float: stock's wired row lowers the currents, nothing withdraws the voltage
     StrictSim s; daily(s); at9(s, 3000, 3000);
     CHECK(s.busMv == 9000 && s.fv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
-    s.skinDc = 440; s.step();
-    CHECK(s.st.pps_skin_hot && s.plan.fallback == PIANO_CHG_FALLBACK_SAFETY && s.plan.fv_why != PIANO_CHG_FV_WHY_FULL);
-    s.run(20);
-    CHECK(s.busMv == 5000 && s.fv == 4400 && s.st.pps_skin_hot && s.plan.fv_why == PIANO_CHG_FV_WHY_NOT_5V_OR_9V);
-    s.skinDc = 419;
-    for (unsigned i = 0; i < 80 && s.busMv != 9000; ++i) s.step();
-    s.run(6);
-    CHECK(s.busMv == 9000 && !s.st.pps_skin_hot && s.fv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
+    for (int dc : {440, 450, 470}) {
+      s.skinDc = dc; s.run(4);
+      CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 1200 && s.fv == 4480 && s.plan.charge);
+    }
+    s.skinDc = 300; s.run(4);
+    CHECK(s.busMv == 9000 && s.icl == 2500 && s.fcc == 4000);
   }
   {   // 9 V 2 A (an 18 W charger): the object's 2000, independent 3500 mA CC vote
     StrictSim s; daily(s); at9(s, 2000, 2000);
@@ -3046,24 +3041,24 @@ static void testT14NineVolt()
     StrictSim s; daily(s); at9(s, 1500, 1500);
     CHECK(s.busMv == 9000 && s.icl == 1500 && s.fcc == 3000);
   }
-  {   // no connector reading: the ICL drops to 1600; the stock row min(2 * ICL, 3600) -> 3200 (20261130 parity)
+  {   // no connector reading: the contract's current all the same
     StrictSim s; daily(s); s.boardValid = 0; at9(s, 3000, 3000);
-    CHECK(s.busMv == 9000 && s.icl == 1600 && s.fcc == 3200);
+    CHECK(s.busMv == 9000 && s.icl == 2500 && s.fcc == 4000);
   }
-  {   // heat: a connector at 51 C -> the row; at 60 C -> 100 mA; cool -> 2500 again; the charger at 85 C -> 500
+  {   // heat: a warm connector or charger changes nothing; the connector's 60 C trip -> 100 mA; cool -> 2500 again
     StrictSim s; daily(s); at9(s, 3000, 3000); CHECK(s.icl == 2500);
-    s.conn1Dc = 510; s.run(2); CHECK(s.icl == 1600 && s.fcc == 3200);
-    s.conn1Dc = 600; s.run(2); CHECK(s.icl == 100);
-    s.conn1Dc = 310; s.run(20); CHECK(s.busMv == 9000 && s.icl == 2500);
-    s.chgrDc = 850; s.boardValid |= PIANO_CHG_IN_CHGR; s.run(2); CHECK(s.icl <= 500 && s.fcc <= 1000);
+    for (int dc : {450, 599}) {s.conn1Dc = dc; s.run(2); CHECK(s.icl == 2500 && s.fcc == 4000);}
+    s.conn1Dc = 600; s.run(2); CHECK(s.icl == 100 && s.enable == 0);
+    s.conn1Dc = 310; s.run(20); CHECK(s.busMv == 9000 && s.icl == 2500 && s.enable == 1);
+    s.chgrDc = 1000; s.boardValid |= PIANO_CHG_IN_CHGR; s.run(2); CHECK(s.icl == 2500 && s.fcc == 4000);
   }
-  {   // a gauge DTPT alert: no raise, the charge current to 500
+  {   // a confirmed pack alert: no charge
     StrictSim s; daily(s); at9(s, 3000, 3000);
-    s.safe &= ~PIANO_CHG_SAFE_DTPT; s.run(3); CHECK(s.fcc <= 500 && s.icl <= 3000);
+    s.faults = 2; s.run(3); CHECK(s.enable == 0 && s.plan.why_off == PIANO_CHG_OFF_FAULT);
   }
-  {   // a pack at 46 C: 5 V again (the 45 C rule), stage A currents; the charge current derates from 48 C at 5 V
+  {   // a pack at 42, 45, 47 C: 9 V and the whole current (stock's normal row runs to 48)
     StrictSim s; daily(s); at9(s, 3000, 3000);
-    s.temp(46); s.run(8); CHECK(s.busMv == 5000 && s.fcc <= 1500 && s.icl <= 1600);
+    for (int c : {42, 45, 47}) {s.temp(c); s.run(8); CHECK(s.busMv == 9000 && s.fcc == 4000 && s.icl == 2500);}
   }
   {   // 80/75: hold at 80 % keeps 9 V bypass on with cell charging off; 75 % resumes charging
     StrictSim s; daily(s); at9(s, 3000, 3000);
@@ -3088,13 +3083,13 @@ static void testT14NineVolt()
     StrictSim s; pps9(s, 5000);
     CHECK(s.busMv == 9000 && s.protocol == 2 && s.st.hv_pps && s.icl == 2500 && s.fcc == 4000 && s.plan.icl_why == PIANO_CHG_ICL_9V);
   }
-  {   // no connector reading: the row 1600 (was 2500 before charge/pd2); the stock row min(2 * ICL, 3600) -> 3200 (20261130 parity)
+  {   // no connector reading: the same
     StrictSim s; pps9(s, 5000); s.boardValid = 0; s.run(10);
-    CHECK(s.busMv == 9000 && s.protocol == 2 && s.icl == 1600 && s.fcc == 3200);
+    CHECK(s.busMv == 9000 && s.protocol == 2 && s.icl == 2500 && s.fcc == 4000);
   }
-  {   // a connector at 51 C -> the row; 60 C -> 100 mA; cool -> 2500 again
+  {   // a warm connector: the same; 60 C -> 100 mA; cool -> 2500 again
     StrictSim s; pps9(s, 5000); CHECK(s.icl == 2500);
-    s.conn2Dc = 515; s.run(10); CHECK(s.icl == 1600 && s.fcc == 3200);
+    s.conn2Dc = 450; s.run(5); s.conn2Dc = 599; s.run(5); CHECK(s.icl == 2500 && s.fcc == 4000);
     s.conn2Dc = 600; s.run(2); CHECK(s.icl == 100);
     s.conn2Dc = 300; s.run(20); CHECK(s.busMv == 9000 && s.icl == 2500);
   }
@@ -3220,7 +3215,7 @@ static void testT14NotifyCycle()
     b.s.run(6);
     b.steady = 1600; b.counting = true;
     b.step(4500, false); b.step(200, true); b.step(300, false, true);
-    CHECK(b.minRequested <= 500 && b.readbacks >= 1);
+    CHECK(b.minRequested == 1600);   // the recheck barrier is the 1600 mA in force: no dip
     b.s.run(6); CHECK(b.s.busMv == 9000 && b.s.icl == 1600);
   }
   {   // a notification that stays in flight: held for at most NOTIFY_HOLD_MAX decisions / 3 s, then the contract counts as lost
@@ -3234,7 +3229,7 @@ static void testT14NotifyCycle()
       const uint32_t g = b.s.contractGen; b.s.contractGen = 0;
       b.s.step(500);
       b.s.contractGen = g;
-      if (b.s.plan.icl_ma <= 100) dropped = true;
+      if (b.s.plan.transition) dropped = true;
     }
     CHECK(dropped);
     b.s.contractValid = b.s.sourceValid = true; b.s.notifyPending = false; b.s.run(10);
@@ -3244,9 +3239,9 @@ static void testT14NotifyCycle()
     NotifyBench b; daily(b.s); b.s.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2 | PIANO_CHG_IN_CHGR;
     for (unsigned i = 0; i < 40 && b.s.busMv != 9000; ++i) b.s.step();
     b.s.run(6); CHECK(b.s.icl == 2500);                     // T-14 9 V with a cool connector
-    b.s.conn1Dc = 600; b.step(200, true); CHECK(b.s.plan.icl_ma == 100 && b.s.icl == 100);
+    b.s.conn1Dc = 600; b.step(200, true); CHECK(b.s.plan.icl_ma == 100 && b.s.icl == 100 && b.s.enable == 0);
     b.s.conn1Dc = 310; b.s.run(20); CHECK(b.s.icl == 2500);
-    b.s.busMv = 7500; b.step(200, true); CHECK(b.s.plan.icl_ma <= 500);
+    b.s.busMv = 7500; b.step(200, true); CHECK(b.s.plan.icl_ma <= 1600 && b.s.plan.transition);
   }
   {   // the 80 % stop writes enable=0 immediately even during a notify hold while keeping 9 V bypass on
     NotifyBench b; daily(b.s); b.s.contractMa = 1600;
@@ -3254,9 +3249,9 @@ static void testT14NotifyCycle()
     b.s.run(6);
     b.s.soc = 80; b.step(200, true); CHECK(b.s.enable == 0 && b.s.busMv == 9000 && b.s.notifyHeld());
   }
-  {   // 5 V PD settled (T-14: the 5 V contract, 3 A, the 9 V request not reached) with the same notifications: no dips
-    NotifyBench b; daily(b.s); b.s.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2 | PIANO_CHG_IN_CHGR; b.s.follows9v = false;
-    b.s.run(60); CHECK(b.s.icl == 3000 && b.s.st.hv == PIANO_CHG_HV_BLOCKED);
+  {   // 5 V PD settled (the 5 V contract, 3 A, no 9 V mode) with the same notifications: no dips
+    NotifyBench b; daily(b.s); b.s.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2 | PIANO_CHG_IN_CHGR; b.s.cfg.hv = 0;
+    b.s.run(60); CHECK(b.s.icl == 3000 && b.s.st.hv == PIANO_CHG_HV_OFF);
     b.steady = 3000; b.counting = true;
     for (unsigned i = 0; i < 6; ++i) b.cycle();
     CHECK(b.lowRequests == 0 && b.iclWrites == 0 && b.s.icl == 3000);
@@ -3392,14 +3387,14 @@ static void testShutdownFastChargeTeardown()
     CHECK(s.plan.icl_ma == 0 && s.wrote(PIANO_CHG_ICL, 0) && s.wrote(PIANO_CHG_FCC, 500));
     CHECK(!s.wrote(PIANO_CHG_PD_FIXED) && !s.wrote(PIANO_CHG_PPS) && !s.plan.sleep_ready);
 
-    // Pump stops and hands back its PPS word to the buck barrier: first pass restores the 500 mA buck barrier,
+    // Pump stops and hands back its PPS word to the buck barrier: first pass puts the buck on its barrier,
     // next pass sends 0x21018 = 5000 while VBUS is still bleeding down, final pass sees VBUS < 6000 mV.
     piano_charge_cp_handback(&s.st, (8400u / 20u) << 16 | (5000u / 50u), s.now);
     s.safe |= PIANO_CHG_SAFE_CP_OFF;
     s.contractFollows = false;
     s.busMv = 8400;
     shutdownStep(s, false, 0, 0, false);
-    CHECK(s.wrote(PIANO_CHG_ICL, 500) && !s.wrote(PIANO_CHG_PD_FIXED) && !s.plan.sleep_ready);
+    CHECK(s.icl && s.icl <= 1600 && !s.wrote(PIANO_CHG_PD_FIXED) && !s.plan.sleep_ready);
     s.busMv = 7200;
     shutdownStep(s, false, 0, 0, false);
     CHECK(s.wrote(PIANO_CHG_PD_FIXED, 5000) && !s.plan.sleep_ready);
@@ -3418,7 +3413,7 @@ static void testShutdownFastChargeTeardown()
     s.run(20);
     CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON);
     for (unsigned pass = 0; pass < 6 && !s.plan.sleep_ready; ++pass) shutdownStep(s);
-    CHECK(s.busMv == 5000 && s.icl <= 500 && s.plan.sleep_ready);
+    CHECK(s.busMv == 5000 && s.icl <= 1600 && s.plan.sleep_ready);
   }
 
   // 3. QC 9 V session: barrier first, then 0x2011 = 5000 (PIANO_CHG_QC_VOLT), then VBUS < 6000 mV readback.
@@ -3462,6 +3457,7 @@ int main()
   pd_stale_reads_relink_wedge();
   usb_fallback_rp();
   usb_fallback_float();
+  stockTemperatureRows();
   stale_session_rows();
   testOwnBus();
   testT14FiveVoltMax();
@@ -3469,6 +3465,7 @@ int main()
   testT14NotifyCycle();
   testPdGapFcc();
   testDailyFiveVoltBudget();
+  source_current_at_once();
   testAttachedTiers();
   testBootRampRetry();
   testContractSession();

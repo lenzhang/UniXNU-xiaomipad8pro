@@ -151,18 +151,18 @@ static void unverifiedLadder() {
   unverified(b);
   CHECK(b.toCC());
   b.ticks(300);
-  CHECK(b.s.state == PIANO_CPS_CC && b.s.buck_step == 2 && b.s.sessions == 1 && !b.s.total_errors);
+  CHECK(b.s.state == PIANO_CPS_CC && b.s.buck_step == 0 && b.s.sessions == 1 && !b.s.total_errors);
   CHECK(b.words.size() > 5 && b.s.req_ma == 4100);
   for (uint32_t w : b.words) CHECK((w & 0xffff) * 50 <= 4100);
   CHECK(b.s.ibat_target_ma == 8000);
   Bench relative;
   unverified(relative);
   CHECK(relative.toCC());
-  CHECK(relative.s.initial_ibus_ma == 3400);
-  relative.fault = [](Bench &r) {r.d.adc.ibus_ma = 3900;};
+  CHECK(relative.s.initial_ibus_ma == 3800);
+  relative.fault = [](Bench &r) {r.d.adc.ibus_ma = 4300;};
   relative.tick();
   CHECK(relative.s.state == PIANO_CPS_CC);
-  relative.fault = [](Bench &r) {r.d.adc.ibus_ma = 3901;};
+  relative.fault = [](Bench &r) {r.d.adc.ibus_ma = 4301;};
   relative.tick();
   CHECK(relative.p.exit_reason == PIANO_CPS_EXIT_BUS_HIGH);
   Bench skipped;
@@ -208,24 +208,19 @@ static const Gate kGate[] = {
   {"list not read back", PIANO_CPS_GATE_SOURCE, [](Bench &b) {b.y.mca_entry = b.y.mca_ready = 0;}},
   {"connector event", PIANO_CPS_GATE_SOURCE, [](Bench &b) {b.y.mca_blocked = 1;}},
   {"PPS stops at 8 V", PIANO_CPS_GATE_SOURCE, [](Bench &b) {b.y.apdo_max_mv = 8000;}},
-  {"PPS below 1.5 A", PIANO_CPS_GATE_SOURCE, [](Bench &b) {b.y.apdo_ma = 1450;}},
+  {"PPS below the opening current", PIANO_CPS_GATE_SOURCE, [](Bench &b) {b.y.apdo_ma = 1350;}},
   {"gauges", PIANO_CPS_GATE_GAUGES, [](Bench &b) {b.y.gauges_valid = 0;}},
   {"one pack unread", PIANO_CPS_GATE_GAUGES, [](Bench &b) {b.y.cells_valid = 0;}},
   {"91 %", PIANO_CPS_GATE_SOC, [](Bench &b) {b.y.soc_pct = 91;}},
-  {"health limit entry", PIANO_CPS_GATE_SOC, [](Bench &b) {b.y.soc_entry_max = 77; b.y.soc_pct = 77;}},
   {"cell 3449 mV", PIANO_CPS_GATE_CELL_VOLTS, [](Bench &b) {b.y.vbat_min_mv = 3449;}},
   {"cell 4551 mV", PIANO_CPS_GATE_CELL_VOLTS, [](Bench &b) {b.y.vbat_max_mv = 4551;}},
   {"a cool cell above its 4480 mV float", PIANO_CPS_GATE_CELL_VOLTS, [](Bench &b) {b.y.vbat_max_mv = 4481; b.y.t_cool_dc = 120;}},
   {"battery 7.9 C", PIANO_CPS_GATE_BATTERY_TEMP, [](Bench &b) {b.y.t_cool_dc = 79;}},
-  {"battery 45.0 C", PIANO_CPS_GATE_BATTERY_TEMP, [](Bench &b) {b.y.t_warm_dc = 450;}},
-  {"battery 48.0 C", PIANO_CPS_GATE_BATTERY_TEMP, [](Bench &b) {b.y.t_warm_dc = 480;}},
   {"battery 55.0 C", PIANO_CPS_GATE_BATTERY_TEMP, [](Bench &b) {b.y.t_warm_dc = 550;}},
   {"connector unread", PIANO_CPS_GATE_CONNECTOR, [](Bench &b) {b.y.conn_valid = 0;}},
-  {"connector 49.1 C", PIANO_CPS_GATE_CONNECTOR, [](Bench &b) {b.y.t_conn_dc = 491;}},
   {"die at its start limit", PIANO_CPS_GATE_DIE_TEMP,
    [](Bench &b) {b.d.adc.valid = 1u << PIANO_CP_ADC_TDIE; b.d.adc.tdie_dc = 10 * PIANO_CPS_TDIE_START_MAX;}},
   {"cell 7 A", PIANO_CPS_GATE_CELL_CURRENT, [](Bench &b) {b.y.ibat_a_ma = 7000;}},
-  {"skin 45 C", PIANO_CPS_GATE_TARGET, [](Bench &b) {b.y.t_skin_dc = 450;}},
 };
 
 static void gates() {
@@ -242,8 +237,11 @@ static void gates() {
   }
   // the reference's inclusive ends still start
   for (void (*f)(Bench &) : {+[](Bench &b) {b.y.soc_pct = 90;}, +[](Bench &b) {b.y.vbat_min_mv = 3450; b.y.vbat_max_mv = 3460;},
-                             +[](Bench &b) {b.y.t_cool_dc = 80;}, +[](Bench &b) {b.y.vbat_max_mv = 4550; b.y.vbat_min_mv = 4540;}, +[](Bench &b) {b.y.t_warm_dc = 449;},
-                             +[](Bench &b) {b.y.apdo_ma = 5000;}, +[](Bench &b) {b.y.t_conn_dc = 489;}}) {
+                             +[](Bench &b) {b.y.t_cool_dc = 80;}, +[](Bench &b) {b.y.vbat_max_mv = 4550; b.y.vbat_min_mv = 4540;}, +[](Bench &b) {b.y.t_warm_dc = 549;},
+                             +[](Bench &b) {b.y.apdo_ma = 5000;}, +[](Bench &b) {b.y.apdo_ma = 1500;},
+                             // what stock and the Linux port charge through: a warm battery, a warm connector below its trip, a warm skin
+                             +[](Bench &b) {b.y.t_warm_dc = 450;}, +[](Bench &b) {b.y.t_warm_dc = 480;},
+                             +[](Bench &b) {b.y.t_conn_dc = 599;}, +[](Bench &b) {b.y.t_skin_dc = 450;}, +[](Bench &b) {b.y.skin_valid = 0;}}) {
     Bench b; f(b); CHECK(b.until(PIANO_CPS_ENABLING, 10000));
   }
   // awake for 3 s first
@@ -271,8 +269,8 @@ static void goesFirst() {
   }
 }
 
-enum After {Retry, Replug, Clean, Tail};   // what follows an exit: a new session 30 s after it last carried, the latch until a
-                                           // replug, at once, or after a recharge
+enum After {Retry, Replug, Clean, Tail};   // what follows an exit: a new session at once and one more on the failure count, the latch
+                                           // until a replug, at once and uncounted, or after a recharge
 struct Exit {const char *what; int why; After after; void (*f)(Bench &);};
 static const Exit kExit[] = {
   {"sleep", PIANO_CPS_EXIT_SLEEP, Clean, [](Bench &b) {b.y.sleep_pending = 1;}},
@@ -281,14 +279,11 @@ static const Exit kExit[] = {
   {"gauges lost", PIANO_CPS_EXIT_GAUGE, Retry, [](Bench &b) {b.y.gauges_valid = 0;}},
   {"one pack lost", PIANO_CPS_EXIT_GAUGE, Retry, [](Bench &b) {b.y.cells_valid = 0;}},
   {"pump readings lost", PIANO_CPS_EXIT_GAUGE, Retry, [](Bench &b) {b.d.adc.valid = 0;}},
-  {"battery 45.0 C", PIANO_CPS_EXIT_TBAT, Retry, [](Bench &b) {b.y.t_warm_dc = 450;}},
-  {"battery 48.0 C", PIANO_CPS_EXIT_TBAT, Retry, [](Bench &b) {b.y.t_warm_dc = 480;}},
-  {"battery 55.0 C", PIANO_CPS_EXIT_TBAT, Retry, [](Bench &b) {b.y.t_warm_dc = 550;}},
-  {"battery 7.9 C", PIANO_CPS_EXIT_TBAT, Retry, [](Bench &b) {b.y.t_cool_dc = 79;}},
-  {"connector 49.1 C", PIANO_CPS_EXIT_CONN, Retry, [](Bench &b) {b.y.t_conn_dc = 491;}},
+  {"battery 55.0 C", PIANO_CPS_EXIT_TBAT, Clean, [](Bench &b) {b.y.t_warm_dc = 550;}},
+  {"battery 7.9 C", PIANO_CPS_EXIT_TBAT, Clean, [](Bench &b) {b.y.t_cool_dc = 79;}},
+  {"48 C and a cell above 4060 mV", PIANO_CPS_EXIT_TBAT, Clean, [](Bench &b) {b.y.t_warm_dc = 480; b.y.vbat_max_mv = 4061;}},
   {"connector unread", PIANO_CPS_EXIT_CONN, Retry, [](Bench &b) {b.y.conn_valid = 0;}},
   {"charging prohibited", PIANO_CPS_EXIT_SAFETY, Retry, [](Bench &b) {b.y.safety_stop = 1;}},
-  {"skin 45 C", PIANO_CPS_EXIT_SAFETY, Retry, [](Bench &b) {b.y.t_skin_dc = 450;}},
   {"12401 mA", PIANO_CPS_EXIT_IBAT_HIGH, Retry, [](Bench &b) {b.y.ibat_a_ma = 6200; b.y.ibat_b_ma = 6201;}},
   {"PPS object gone", PIANO_CPS_EXIT_CONTRACT, Retry, [](Bench &b) {b.y.mca_ready = 0;}},
   {"PPS object smaller", PIANO_CPS_EXIT_CONTRACT, Retry, [](Bench &b) {b.y.apdo_ma = 3000;}},
@@ -296,10 +291,13 @@ static const Exit kExit[] = {
   {"I2C", PIANO_CPS_EXIT_I2C, Retry, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_BUS;}},
   {"die 125 C", PIANO_CPS_EXIT_TDIE, Retry, [](Bench &b) {b.d.adc.tdie_dc = 1250;}},
   {"input gone on the pump's ADC", PIANO_CPS_EXIT_SOURCE_LOST, Retry, [](Bench &b) {b.d.adc.vbus_mv = 300;}},
-  {"SC8541 fault", PIANO_CPS_EXIT_PUMP_FAULT, Replug, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_HW;}},
+  {"SC8541 fault", PIANO_CPS_EXIT_PUMP_FAULT, Retry, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_HW;}},
   {"pump stopped by itself, no flag", PIANO_CPS_EXIT_PUMP_FAULT, Retry, [](Bench &b) {b.d.switching = 0;}},
   {"loop deadline missed", PIANO_CPS_EXIT_WATCHDOG, Retry, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_KICK_LATE;}},
-  {"cell 7 A", PIANO_CPS_EXIT_CELL_OCP, Replug, [](Bench &b) {b.y.ibat_b_ma = 7000;}},
+  {"pack A 7 A", PIANO_CPS_EXIT_CELL_OCP, Retry, [](Bench &b) {b.y.ibat_a_ma = 7000;}},
+  {"pack A -7 A", PIANO_CPS_EXIT_CELL_OCP, Retry, [](Bench &b) {b.y.ibat_a_ma = -7000;}},
+  {"pack A above 9 A", PIANO_CPS_EXIT_CELL_OCP, Replug, [](Bench &b) {b.y.ibat_a_ma = 9001;}},
+  {"pack B above 7 A", PIANO_CPS_EXIT_CELL_OCP, Replug, [](Bench &b) {b.y.ibat_b_ma = 7001;}},
   {"relative input", PIANO_CPS_EXIT_BUS_HIGH, Retry, [](Bench &b) {b.d.adc.ibus_ma = 4301;}},
   {"absolute input", PIANO_CPS_EXIT_BUS_HIGH, Replug, [](Bench &b) {b.d.adc.ibus_ma = 7000;}},
   {"bus 11 V", PIANO_CPS_EXIT_BUS_HIGH, Replug, [](Bench &b) {b.d.adc.vbus_mv = 11000;}},
@@ -307,7 +305,7 @@ static const Exit kExit[] = {
   {"authentication gone", PIANO_CPS_EXIT_AUTH_LOST, Replug, [](Bench &b) {b.y.pd_authenticated = 0;}},
   {"verified reads 0", PIANO_CPS_EXIT_AUTH_LOST, Replug, [](Bench &b) {b.d.mipps_verified = 0;}},
   {"VERIFY_PROCESS set", PIANO_CPS_EXIT_AUTH_LOST, Replug, [](Bench &b) {b.y.verify_idle = 0;}},
-  {"11 errors", PIANO_CPS_EXIT_ERRORS, Retry, [](Bench &b) {b.s.total_errors = PIANO_CPS_ERRORS_MAX;}},
+  {"11 errors", PIANO_CPS_EXIT_ERRORS, Retry, [](Bench &b) {b.s.errors = PIANO_CPS_ERRORS_MAX;}},
   {"cell 4551 mV", PIANO_CPS_EXIT_TAPER, Tail, [](Bench &b) {b.y.vbat_max_mv = 4551;}},
   {"cell 3449 mV", PIANO_CPS_EXIT_CELL_LOW, Retry, [](Bench &b) {b.y.vbat_min_mv = 3449;}},
 };
@@ -350,7 +348,8 @@ static void exits() {
     }
     const uint64_t from = e.after == Retry ? ended : b.now;
     CHECKN(b.until(PIANO_CPS_BUCK_HOLD, 40000), e.what);
-    CHECKN(e.after != Retry || (b.now >= from + 28000 && b.now <= from + 31000), e.what);
+    CHECKN(b.s.route.quick == (e.after == Retry), e.what);
+    CHECKN(e.after != Retry || b.now <= from + 4000, e.what);
     CHECKN(e.after != Tail || b.now <= from + 200, e.what);
     CHECKN(e.after != Clean || b.now <= ended + 4000, e.what);
     CHECKN(b.toCC() && b.s.sessions == 2 && b.s.carried == 2, e.what);
@@ -365,27 +364,29 @@ static void exits() {
    b.fault = nullptr; b.d.lost = 0; ++b.y.attach_seq; b.source(); CHECK(b.toCC());}
 }
 
-// A cause that stays: how many sessions one attach may cost, in an hour. Without a delivery the first and three more
-// (ChargePumpRoute.h); a session that carried current comes back every time, 30 s after it did. Chip failures and a hot contact
-// keep their own ends. A replug renews all of it.
+// A cause that stays: how many sessions one attach may cost, in an hour. The first three follow each other at once; then the
+// fixed contract goes first and the tries come from it, 30 s apart at least: eleven in all without a delivery (the Linux port's
+// total budget), without a quota once one carried. Five failures of the chip itself latch, whatever it carried. A replug renews
+// all of it.
 static void bounded() {
   struct Row {const char *what; int why; unsigned most; void (*setup)(Bench &); void (*f)(Bench &);};
   const Row rows[] = {
-    {"11-24: the source gives 100 mA and stays there", PIANO_CPS_EXIT_OPEN_FAIL, 4, [](Bench &b) {b.capMa = 100;}, nullptr},
+    {"11-24: the source gives 100 mA and stays there", PIANO_CPS_EXIT_OPEN_FAIL, 5, [](Bench &b) {b.capMa = 100;}, nullptr},
     {"opens, then falls to 100 mA", PIANO_CPS_EXIT_STALL, 5, nullptr, [](Bench &b) {b.capMa = b.s.state == PIANO_CPS_CC ? 100 : 100000;}},
-    {"the PPS word never taken", PIANO_CPS_EXIT_START_FAIL, 4, [](Bench &b) {b.ack = false;}, [](Bench &b) {if (b.s.state == PIANO_CPS_IDLE) b.y.volt_pending = 0;}},
-    {"the bus never follows the word", PIANO_CPS_EXIT_START_FAIL, 4, [](Bench &b) {b.busFollows = false;}, nullptr},
-    {"the buck never pauses", PIANO_CPS_EXIT_BUCK, 4, [](Bench &b) {b.buckObeys = false;}, nullptr},
-    {"CHG_EN never reads set", PIANO_CPS_EXIT_ENABLE_FAIL, 4, nullptr, [](Bench &b) {b.d.switching = 0; b.d.stop_proven = 1;}},
+    {"the PPS word never taken", PIANO_CPS_EXIT_START_FAIL, 11, [](Bench &b) {b.ack = false;}, [](Bench &b) {if (b.s.state == PIANO_CPS_IDLE) b.y.volt_pending = 0;}},
+    {"the bus never follows the word", PIANO_CPS_EXIT_START_FAIL, 11, [](Bench &b) {b.busFollows = false;}, nullptr},
+    {"the buck never pauses", PIANO_CPS_EXIT_BUCK, 11, [](Bench &b) {b.buckObeys = false;}, nullptr},
+    {"CHG_EN never reads set", PIANO_CPS_EXIT_ENABLE_FAIL, 11, nullptr, [](Bench &b) {b.d.switching = 0; b.d.stop_proven = 1;}},
     {"the bus collapses at every start", PIANO_CPS_EXIT_SOURCE_LOST, 0, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.adc.vbus_mv = 300;}},
-    {"I2C fails in every session", PIANO_CPS_EXIT_I2C, 4, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.faults = PIANO_CP_FAULT_BUS;}},
-    {"the loop misses its deadline every time", PIANO_CPS_EXIT_WATCHDOG, 4, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.faults = PIANO_CP_FAULT_KICK_LATE;}},
-    {"the stage turns itself off every time", PIANO_CPS_EXIT_PUMP_FAULT, 4, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.switching = 0;}},
-    {"a flagged SC8541 fault", PIANO_CPS_EXIT_PUMP_FAULT, 1, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.faults = PIANO_CP_FAULT_HW;}},
+    {"I2C fails in every session", PIANO_CPS_EXIT_I2C, 11, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.faults = PIANO_CP_FAULT_BUS;}},
+    {"the loop misses its deadline every time", PIANO_CPS_EXIT_WATCHDOG, 5, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.faults = PIANO_CP_FAULT_KICK_LATE;}},
+    {"the stage turns itself off every time", PIANO_CPS_EXIT_PUMP_FAULT, 5, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.switching = 0;}},
+    {"a flagged SC8541 fault", PIANO_CPS_EXIT_PUMP_FAULT, 5, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.faults = PIANO_CP_FAULT_HW;}},
     {"the bus rises above the stage every time", PIANO_CPS_EXIT_BUS_HIGH, 0, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.adc.vbus_mv = 2 * 3900 + 1201;}},
     {"gauge lost in every session", PIANO_CPS_EXIT_GAUGE, 0, nullptr, [](Bench &b) {b.y.cells_valid = b.s.state != PIANO_CPS_CC;}},
-    {"battery 45 C in every session", PIANO_CPS_EXIT_TBAT, 0, nullptr, [](Bench &b) {b.y.t_warm_dc = b.s.state == PIANO_CPS_CC ? 450 : 300;}},
-    {"connector 50 C in every session", PIANO_CPS_EXIT_CONN, 3, nullptr, [](Bench &b) {b.y.t_conn_dc = b.s.state == PIANO_CPS_CC ? 500 : 300;}},
+    {"a register read back wrong in a session", PIANO_CPS_EXIT_PUMP_FAULT, 1, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.faults = PIANO_CP_FAULT_READBACK;}},
+    {"pack B above 7 A", PIANO_CPS_EXIT_CELL_OCP, 1, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.y.ibat_b_ma = 7100;}},
+    {"the pump's bus at 7 A", PIANO_CPS_EXIT_BUS_HIGH, 1, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.adc.ibus_ma = 7000;}},
   };
   for (const Row &r : rows) {
     Bench b;
@@ -396,7 +397,7 @@ static void bounded() {
     for (unsigned i = 0; i < 36000; ++i) {
       b.tick();
       if (!(b.p.events & PIANO_CPS_EV_START)) continue;
-      CHECKN(!last || b.now - last >= 30000, r.what);
+      CHECKN(starts < 3 || b.now - last >= 30000, r.what);
       last = b.now; ++starts;
       if (!r.most && starts == 12) break;
     }
@@ -408,7 +409,7 @@ static void bounded() {
     CHECKN((b.s.state == PIANO_CPS_LATCHED || b.s.gate == PIANO_CPS_GATE_EXHAUSTED) && !b.d.switching && b.p.sleep_ready && !b.handbackWhileOn, r.what);
     std::printf("  %-48s %-11s %2u session(s) in an hour\n", r.what, piano_cp_exit_name(r.why), starts);
     b.fault = nullptr; b.ack = b.busFollows = b.buckObeys = true; b.capMa = 100000;
-    b.y.t_warm_dc = 260; b.y.t_conn_dc = 300; b.y.cells_valid = 1;
+    b.y.t_warm_dc = 260; b.y.t_conn_dc = 300; b.y.cells_valid = 1; b.y.ibat_a_ma = b.y.ibat_b_ma = 600;
     ++b.y.attach_seq; b.source();
     CHECKN(b.toCC(), r.what);
   }
@@ -442,15 +443,35 @@ static void batterySteps() {
   Bench b;
   CHECK(b.toCC());
   b.ticks(100);
-  for (int dc = 300; dc < 450; dc += 10) {b.y.t_warm_dc = dc; b.ticks(10); CHECK(b.s.state == PIANO_CPS_CC);}
-  b.y.t_warm_dc = 449; b.ticks(10);
+  const uint32_t full = b.s.ibat_target_ma;
+  for (int dc = 300; dc < 550; dc += 10) {
+    b.y.t_warm_dc = dc; b.ticks(10);
+    CHECK(b.s.state == PIANO_CPS_CC && b.s.ibat_target_ma == (dc < 480 ? full : 4320));   // no step of ours at 42 or 45 C
+  }
+  b.y.t_warm_dc = 549; b.ticks(10);
   CHECK(b.s.state == PIANO_CPS_CC);
-  b.y.t_warm_dc = 450; b.tick();
-  CHECK(b.s.state == PIANO_CPS_STOPPING && b.s.exit_reason == PIANO_CPS_EXIT_TBAT);
-  // no restart from 45 down to 40 (full current alone lifts the reading by 4 C), one below it
-  for (int dc : {450, 449, 440, 430, 429, 400}) {b.y.t_warm_dc = dc; b.ticks(100); CHECK(b.s.state == PIANO_CPS_IDLE && b.s.sessions == 1);}
-  CHECK(b.s.gate == PIANO_CPS_GATE_RETRY);
-  b.y.t_warm_dc = 399; CHECK(b.until(PIANO_CPS_CC, 10000) && b.s.sessions == 2);
+  b.y.t_warm_dc = 550; b.tick();
+  CHECK(b.s.state == PIANO_CPS_STOPPING && b.s.exit_reason == PIANO_CPS_EXIT_TBAT && b.p.out.action == PIANO_CP_ACT_STOP);
+  // stock's hysteresis: no restart from 55 down to 53, one below it
+  for (int dc : {550, 549, 540, 530}) {b.y.t_warm_dc = dc; b.ticks(100); CHECK(b.s.state == PIANO_CPS_IDLE && b.s.sessions == 1);}
+  CHECK(b.s.gate == PIANO_CPS_GATE_BATTERY_TEMP);
+  b.y.t_warm_dc = 529; CHECK(b.until(PIANO_CPS_CC, 10000) && b.s.sessions == 2);
+  // 48-55 C: stock's warm row, 4320 mA through the pump until the cells reach 4060 mV; there until below 46 C
+  {
+    Bench w;
+    w.y.t_warm_dc = 480;
+    CHECK(w.toCC());
+    w.ticks(200);
+    CHECK(w.s.state == PIANO_CPS_CC && w.s.ibat_target_ma == 4320);
+    w.y.vbat_max_mv = 4061; w.tick();
+    CHECK(w.p.exit_reason == PIANO_CPS_EXIT_TBAT && w.p.out.action == PIANO_CP_ACT_STOP);
+    w.y.vbat_max_mv = 4050; w.y.vbat_min_mv = 4040; w.y.t_warm_dc = 470; w.ticks(200);
+    CHECK(w.s.state == PIANO_CPS_IDLE && w.s.gate == PIANO_CPS_GATE_BATTERY_TEMP && w.s.sessions == 1);
+    w.y.t_warm_dc = 459;
+    CHECK(w.toCC() && w.s.sessions == 2 && !w.s.route.quick);
+    w.ticks(200);
+    CHECK(w.s.ibat_target_ma > 8000);
+  }
   // the stock rows below: 18 C 12 A, 13 C 7100 mA, 8 C 4320 mA
   struct Cold {int dc; uint32_t most;};
   for (const Cold &c : {Cold{170, 7100}, Cold{120, 4320}, Cold{85, 4320}}) {
@@ -502,7 +523,7 @@ static void replug() {
       const char *name = piano_cp_state_name(state);
       if (state == PIANO_CPS_STOPPING || state == PIANO_CPS_LATCHED) {
         CHECKN(b.toCC(), name);
-        b.d.faults = PIANO_CP_FAULT_HW; b.run();
+        b.d.faults = PIANO_CP_FAULT_READBACK; b.run();
         if (state == PIANO_CPS_LATCHED) CHECKN(b.until(state), name);
       } else if (state == PIANO_CPS_CV) {
         CHECKN(b.toCC(), name);
@@ -571,7 +592,7 @@ static void packShare() {
     b.tick();
     CHECK(b.handbacks == 1 && !b.handbackWhileOn && !b.p.sleep_ready);
     b.ticks(600);   // past its slot: a slot is not spent on a gate that is closed
-    CHECK(b.s.sessions == 1 && b.s.gate == PIANO_CPS_GATE_RETRY && !b.s.route.recovery);
+    CHECK(b.s.sessions == 1 && b.s.gate == PIANO_CPS_GATE_GAUGES && !b.s.route.recovery);
     b.pumpObeys = true;
     b.y.cells_valid = 1;
     b.fault = nullptr;
@@ -615,13 +636,16 @@ static void derate() {
   CHECK(b.s.state == PIANO_CPS_CC && b.s.derate_ma == 1000 && !b.s.total_errors);
   b.d.adc.tdie_dc = 1140; b.ticks(7);
   CHECK(b.s.derate_ma == 1050);              // back a quarter as fast
-  // one pack 2 A above its share for two polls
+  // one pack far above its share
   Bench o;
   CHECK(o.toCC());
   o.ticks(50);
   o.fault = [](Bench &x) {x.y.ibat_a_ma = 6900; x.y.ibat_b_ma = 100; x.y.t_skin_dc = 390;};
   o.ticks(14);
-  CHECK(o.s.exit_reason == PIANO_CPS_EXIT_CELL_OCP);
+  CHECK(o.s.state == PIANO_CPS_CC && o.s.ibat_target_ma < 8000);   // below 7 A: the share lowers the target, no stop
+  o.fault = [](Bench &x) {x.y.ibat_a_ma = 7000; x.y.ibat_b_ma = 100;};
+  o.tick();
+  CHECK(o.p.exit_reason == PIANO_CPS_EXIT_CELL_OCP && o.p.out.action == PIANO_CP_ACT_STOP);
 }
 
 static void allowlist() {
@@ -690,7 +714,7 @@ static void statusLine() {
   char ask[48];
   std::snprintf(ask, sizeof ask, " ask=%umV/%umA bus=%dmV/%dmA", b.s.req_mv, b.s.req_ma, b.d.adc.vbus_mv, b.d.adc.ibus_ma);
   CHECK(std::strstr(text, ask));
-  b.y.t_warm_dc = 450; b.ticks(10); b.s.exits[PIANO_CPS_EXIT_STALL] = 2;
+  b.y.t_warm_dc = 550; b.ticks(10); b.s.exits[PIANO_CPS_EXIT_STALL] = 2;
   pianopower::pumpStatusText(text, sizeof text, v, b.s, b.p, b.y, b.d);
   CHECK(std::strstr(text, "last=tbat exits=tbat:1,stall:2"));
   // every reason at its widest fits what PianoPower gives it, and a short buffer is cut, not overrun
@@ -721,7 +745,7 @@ static void buckHandback() {
   CHECK(s.contract_transition && s.transition_ma == 500);
   CHECK(s.contract_mode_change);
   CHECK(s.hv == PIANO_CHG_HV_OFF);
-  CHECK(s.hv_retry_ms == 50000 + 15000);
+  CHECK(s.hv_retry_ms == 50000);
 }
 
 // the glue: the system side from the buck's input and state
@@ -749,7 +773,7 @@ static void glue() {
   piano_charge_cp_sys(&c, &in, &s, &y);
   CHECK(y.contract_valid);
   CHECK(y.src_kind == PIANO_CPS_SRC_NONE && !y.apdo_ma);   // the PPS object comes from the codec's observation (CpMcaObservation)
-  CHECK(y.soc_entry_max == 77 && !y.health_hold);
+  CHECK(!y.health_hold);
   CHECK(y.conn_valid && y.t_conn_dc == 330);
   in.valid |= PIANO_CHG_IN_NTC | PIANO_CHG_IN_ENABLE;
   in.enable = 1;
@@ -758,14 +782,10 @@ static void glue() {
   in.t_ntc_dc = 900;
   piano_charge_cp_sys(&c, &in, &s, &y);
   CHECK(y.conn_valid && y.t_conn_dc == 1250 && y.t_warm_dc == 900 && !y.safety_stop);
-  s.chgr_hot = 1;
+  s.contact_trip = 1;   // stock's connector rule tripped
   piano_charge_cp_sys(&c, &in, &s, &y);
   CHECK(y.safety_stop);
-  s.chgr_hot = 0;
-  s.conn_hot = 1;
-  piano_charge_cp_sys(&c, &in, &s, &y);
-  CHECK(y.safety_stop);
-  s.conn_hot = 0;
+  s.contact_trip = 0;
   CHECK(!y.cells_valid);   // the worker's
   CHECK(y.buck_icl_set_ma == 1600);
   in.soc_max_pct = 80;
@@ -883,12 +903,17 @@ int main() {
     b.y.vbat_max_mv = 4100; b.tick(700);
     CHECK(b.s.state == PIANO_CPS_CC && !b.s.buck_step);
   }
-  uint8_t stage = 0;
-  CHECK(piano_skin_level(&stage, 1, 390) == 8);
-  CHECK(piano_skin_level(&stage, 0, 300) == 8);
-  CHECK(piano_skin_level(&stage, 1, 371) == 8);
-  CHECK(piano_skin_level(&stage, 1, 370) == 2);
-  CHECK(piano_skin_level(&stage, 1, 320) == 0);
+  // the looser of stock's game and everyday skin ladders, each with its own release; the last reading stays while none arrives
+  for (int dark : {0, 1}) {
+    PianoSkinStage stage = {};
+    const unsigned at39 = dark ? 3 : 5, at45 = 12;
+    CHECK(piano_skin_level(&stage, 1, 390, dark) == at39);
+    CHECK(piano_skin_level(&stage, 0, 300, dark) == at39);
+    CHECK(piano_skin_level(&stage, 1, 381, dark) == at39);
+    CHECK(piano_skin_level(&stage, 1, 380, dark) == (dark ? 3u : 4u));
+    CHECK(piano_skin_level(&stage, 1, 450, dark) == at45);
+    CHECK(piano_skin_level(&stage, 1, 320, dark) == 0);
+  }
   for (unsigned level = 0; level <= 15; ++level) {
     const unsigned input[] = {3000,1800,1800,1800,1800,1800,1800,1800,1800,1700,1600,1400,1200,1100,1100,1000};
     uint32_t a = 3000, b = 4000, c = 3000, d = 4000;

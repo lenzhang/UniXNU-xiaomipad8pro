@@ -155,7 +155,7 @@ struct Bench {
     port.sourceSeen = port.attached = connected;
     LinkView view;
     view.nowMs = now;
-    view.chargerPdUp = view.safetyFresh = view.dtptValid = true;
+    view.chargerPdUp = view.safetyFresh = true;
     view.cpOff = cpOff;
     view.mippsBusy = verifyBusy;
     view.mippsCurrent = exchangeCurrent;
@@ -283,8 +283,9 @@ struct Bench {
         {
           const bool holdBypass = !link.plan.charge && expectHeld && link.plan.why_off == PIANO_CHG_OFF_LIMIT && !enable;
           CHECK(((link.plan.charge && !expectHeld &&
-                  (fv == (bus == 5000 ? 4400u : 4480u) || (bus == 9000 && !enable && fv == 4400u))) ||
-                 (holdBypass && (fv == 4400u || (bus == 9000 && fv == 4480u)))));
+                  (fv == 4480u || fv == 4400u || fv == 4060u)) ||
+                 link.plan.why_off == PIANO_CHG_OFF_WARM_FV ||   // the cells at the warm float: the system stays on 9 V
+                 (holdBypass && (fv == 4400u || fv == 4480u || fv == 4060u))));
         }
         if (bus == 5000) {checkBarrier(); ++raises;}
         CHECK(!link.cfg.mipps_required || ChargeLink::pdAuthenticated(mca, exchangeCurrent) || (failedExchange && !verifyBusy));
@@ -304,7 +305,7 @@ struct Bench {
           CHECK(!link.cfg.mipps_required || ChargeLink::pdAuthenticated(mca, exchangeCurrent) || (failedExchange && !verifyBusy));
           {
             const bool holdBypass = !link.plan.charge && expectHeld && link.plan.why_off == PIANO_CHG_OFF_LIMIT && !enable;
-            CHECK(((link.plan.charge && !expectHeld) || holdBypass) && fv == 4400u);
+            CHECK(((link.plan.charge && !expectHeld) || holdBypass) && (fv == 4400u || fv == 4480u || fv == 4060u));
           }
           ++fixedAttempts;
           if (refuseFixed) {
@@ -331,7 +332,7 @@ struct Bench {
   }
 
   void checkBarrier() const {
-    CHECK(icl <= 500 && fcc <= 500 && link.in.icl_ma <= 500);
+    CHECK(icl <= 1600 && link.in.icl_ma <= 1600);
   }
 
   void answer(const Reply &reply, bool late = false) {
@@ -387,7 +388,7 @@ static void healthStress(Adapter adapter) {
 
   // Over two hours of ordinary 5 s cycles for each source. Include the full
   // hold band, temperature transitions, and cable loss with a live inhibit.
-  // Cool hold keeps 9 V VSYS buck bypass; heating (>= 48 C) still withdraws to 5 V.
+  // Cool hold keeps 9 V VSYS buck bypass; the hot stop (55 C) withdraws to 5 V.
   for (unsigned i = 0; i < 1500; ++i) {
     b.soc(75, 79 - int(i % 4));
     if (i == 100 || i == 900) b.cable(false);
@@ -401,7 +402,9 @@ static void healthStress(Adapter adapter) {
     if (!b.connected) CHECK(b.bus == 0u);
     else if ((i >= 10 && i < 100) || (i >= 600 && i < 900) || i >= 950)
       CHECK(b.bus == (adapter.hv ? 9000u : 5000u));
-    else if (i >= 210 && i < 500)
+    else if (i >= 210 && i < 300)
+      CHECK(b.bus == (adapter.hv ? 9000u : 5000u));   // 48 C: the hold keeps the system on 9 V
+    else if (i >= 310 && i < 500)
       CHECK(b.bus == 5000u);
     if (i == 250 || i == 350) CHECK(b.fv == 4060);
     if (i == 501) CHECK(b.fv == 4400);
@@ -503,21 +506,22 @@ static void ppsWithdrawal(PpsFault fault, const char *name) {
     }
   }
   const unsigned writes = b.ppsWrites;
+  bool five = false;
   for (unsigned i = 0; i < 15; ++i) {
     b.tick(1000);
-    CHECK(b.ppsWrites == writes && b.raises == 1);
-    if (i >= 4) CHECK(b.bus == 5000 && b.icl > 100);
+    if (!five) CHECK(b.ppsWrites == writes && b.raises == 1);   // 5 V first, whatever follows
+    five |= b.bus == 5000;
+    if (i >= 4) CHECK(five && b.icl > 100);
   }
-  CHECK(b.withdrawals == 1 && b.link.st.hv == PIANO_CHG_HV_BLOCKED);
-  CHECK(b.link.st.volt_set_prop == PIANO_CHG_PD_FIXED && b.link.st.volt_want_prop == PIANO_CHG_PD_FIXED);
-  CHECK(b.enable);
+  CHECK(five && b.withdrawals == 1 && b.enable);
   if (b.vendorFallback) {
     CHECK(b.contract.rdo == vendor5Rdo && b.mca.pdos == 4);
     CHECK((b.link.in.valid & PIANO_CHG_IN_PD_UNMAPPED) && b.link.in.rdo_object == 7);
   }
   b.ticks(60);
-  CHECK(b.bus == 5000 && b.icl == (b.vendorFallback ? 1500u : 3000u));
-  CHECK(b.ppsWrites == writes && b.withdrawals == 1);
+  if (b.vendorFallback) CHECK(b.bus == 5000 && b.icl == 1500 && b.ppsWrites == writes);
+  else CHECK(b.bus == 9000 && b.icl == 2500 && b.raises == 2);   // the source still has it: asked again once, and held
+  CHECK(b.withdrawals == 1);
 }
 
 static void gaugeRecovery() {
@@ -586,13 +590,13 @@ static void hotFloat() {
     b.tick(1000);
   };
   temperature(479);
-  CHECK(b.link.st.hv != PIANO_CHG_HV_ON && b.fv == 4400 && b.enable && !b.link.st.term_hot);
+  CHECK(b.link.st.hv == PIANO_CHG_HV_ON && b.fv == 4480 && b.enable && !b.link.st.term_hot);
   temperature(480);
   CHECK(b.fv == 4060 && !b.enable && b.link.st.term_hot && b.link.st.fv_hold);
   CHECK(b.link.plan.why_off == PIANO_CHG_OFF_WARM_FV);
   warm.regs[kGaugeVoltage] = 3910;
   temperature(460);
-  CHECK(b.fv == 4060 && !b.enable && b.link.st.fv_hold && b.bus == 5000);
+  CHECK(b.fv == 4060 && !b.enable && b.link.st.fv_hold);
   warm.regs[kGaugeVoltage] = 3909;
   temperature(460);
   CHECK(b.fv == 4060 && b.enable && !b.link.st.fv_hold);
@@ -600,7 +604,7 @@ static void hotFloat() {
   temperature(460);
   CHECK(b.fv == 4060 && !b.enable && b.link.st.fv_hold);
   temperature(459);
-  CHECK(b.fv == 4400 && b.enable && !b.link.st.term_hot && !b.link.st.fv_hold && b.bus == 5000);
+  CHECK(b.fv == 4480 && b.enable && !b.link.st.term_hot && !b.link.st.fv_hold);
   temperature(300);
   b.startCharging();
 }
@@ -634,7 +638,7 @@ static void androidPdCapture() {
   b.pdos[2][2] = 3000;
   CHECK(b.icl == 100 && !b.mca.pump && b.mca.pd_mipps);
   b.tick();
-  CHECK(b.aiclEnabled && b.icl <= 500 && b.raises == 0);
+  CHECK(b.aiclEnabled && b.icl == 3000 && b.raises == 0);   // the enable first, the contract's current in the same decision
   b.verifyBusy = true;
   b.ticks(3);
   CHECK(b.link.plan.ladder == PIANO_CHG_LAD_MIPPS && b.icl == 3000 && b.fcc == 3000 &&
@@ -649,8 +653,8 @@ static void androidPdCapture() {
   b.tick();  // Cached type/PD_VERIFIED without this attachment's exchange.
   CHECK(b.raises == 0 && b.link.plan.fallback == PIANO_CHG_FALLBACK_AUTH);
   b.exchangeCurrent = true;
-  b.tick();  // 500 mA before the voltage write.
-  CHECK(b.icl <= 500 && b.fcc <= 500 && b.raises == 0);
+  b.tick();  // 1600 mA before the voltage write.
+  CHECK(b.icl <= 1600 && b.raises == 0);
 
   b.now += 1000;
   b.sample();
@@ -735,10 +739,8 @@ static void sourceCeilings() {
   Bench limited({"3 A Rp CDP", PIANO_CHG_T_CDP, 0, 2, 3000});
   limited.sourceLimit = 1650;
   limited.tick();
-  CHECK(limited.aiclEnabled && limited.icl == 900 && !limited.aiclReruns);
-  limited.tick();
-  CHECK(limited.icl == 3000 && !limited.aiclReruns);
-  limited.tick();
+  CHECK(limited.aiclEnabled && limited.icl == 3000 && !limited.aiclReruns);   // the source's current with the enable
+  limited.ticks(2);
   CHECK(limited.aiclReruns == 1 && limited.aiclResult == 1650);
   limited.bus = 4550;
   limited.ticks(6);
@@ -777,14 +779,14 @@ static void sourceCeilings() {
     CHECK(b.aiclReruns == 1 && !b.raises && b.fcc == 1500);
   }
 
-  scenario = "3 A Rp without a cool connector reading";
+  scenario = "3 A Rp without a connector reading";
   Bench unsensed({"3 A Rp CDP", PIANO_CHG_T_CDP, 0, 2, 3000});
   unsensed.board.valid &= ~((1u << PIANO_BOARD_TEMP_CONNECTOR) | (1u << PIANO_BOARD_TEMP_CONNECTOR2));
   unsensed.ticks(6);
-  CHECK(unsensed.icl == 1500 && unsensed.maxIcl == 1500);
+  CHECK(unsensed.icl == 3000 && unsensed.maxIcl == 3000);
   unsensed.gauges[0].regs[kGaugeTemperature] = 2732 + 420;
   unsensed.tick();
-  CHECK(unsensed.icl == 1500 && unsensed.fcc == 1000);
+  CHECK(unsensed.icl == 3000 && unsensed.fcc == 1500);   // 42 C: no band of ours
 
   scenario = "owner's 2 A Rp cap";
   Bench capped({"3 A Rp CDP", PIANO_CHG_T_CDP, 0, 2, 3000}, true);
@@ -801,7 +803,7 @@ static void sourceCeilings() {
   CHECK(pd.raises == 1 && !pd.ppsWrites && !pd.aiclEnabled);
   pd.board.milli_c[PIANO_BOARD_TEMP_CONNECTOR] = 51000;
   pd.tick();
-  CHECK(pd.icl == 1600 && pd.fcc == 4000);
+  CHECK(pd.icl == 2220 && pd.fcc == 4000);   // a warm connector lowers nothing
 }
 
 static void sourceSag() {
@@ -811,9 +813,14 @@ static void sourceSag() {
     b.aiclStatusReadable = readable;
     b.aiclReportsCurrent = false;
     b.ticks(7);
-    CHECK(b.icl >= 900 && b.icl <= 1100);
-    CHECK(b.maxIcl == (readable ? 3000u : b.icl));
-    CHECK(b.aiclReruns == unsigned(readable));
+    CHECK(b.icl == 3000 && b.maxIcl == 3000);   // no reading of the firmware's holds back what the source advertises
+    b.bus = 4400;                               // a sag does: the class row, then 100 mA steps
+    b.tick();
+    CHECK(b.icl <= 900);
+    b.bus = 4700;
+    b.ticks(6);
+    CHECK(b.icl >= 900 && b.icl <= 1200);
+    const unsigned reruns = b.aiclReruns;
     for (unsigned i = 0; i < 30 && !b.link.plan.ramp_back_why; ++i) {
       b.bus = b.icl > 1200 ? 4400 : 4700;
       b.tick();
@@ -822,7 +829,7 @@ static void sourceSag() {
     CHECK(b.icl == 1200 && b.fcc == 1500);
     b.bus = 4700;
     b.ticks(6);
-    CHECK(b.icl == 1200 && b.aiclReruns == unsigned(readable));
+    CHECK(b.icl == 1200 && b.aiclReruns == reruns);
   }
 
   scenario = "hardware AICL vote collapses VBUS with Rp still present";
@@ -885,7 +892,7 @@ static void pumpFallbackLadder(bool authenticated) {
     b.refusePps = true;  // firmware rejects the initial request or an active lease renewal
     for (unsigned i = 0; i < 200; ++i) b.tick(500);
     CHECK(b.link.st.pps_buck_refused && b.withdrawals && b.fixedAttempts);
-    if (mode.refuseFixed) CHECK(b.bus == 5000 && b.icl >= 500 && b.link.st.hv == PIANO_CHG_HV_BLOCKED);
+    if (mode.refuseFixed) CHECK(b.bus == 5000 && b.icl >= 500 && b.link.st.hv != PIANO_CHG_HV_ON && b.link.st.hv_fails);
     else CHECK(b.bus == 9000 && b.link.in.contract_protocol == 1 && b.icl == 1600 && b.fcc == 3000);
     const auto attempts = b.ppsWrites;
     b.ticks(3);

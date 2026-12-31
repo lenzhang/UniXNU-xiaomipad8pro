@@ -245,8 +245,8 @@ inline bool Sc8541::start(I2cBus &bus, uint32_t busocpMa)
   // sim (fork B): CHG_EN set on the CTRL2 value just verified by two agreeing reads (EN_BYPASS clear), never on a single read
   if (!ctrl2ShadowValid_) {stop(bus, 0x43544c32u); return false;}
   piano_cp_adc adc{};
-  if (!readAdc(bus, &adc) || adc.tdie_dc > (PIANO_CP_TDIE_START_MAX_C - 1) * 10 || !readStatus(bus, stat_)) {
-    if (adc.tdie_dc > (PIANO_CP_TDIE_START_MAX_C - 1) * 10) faults_ |= PIANO_CP_FAULT_HW;
+  if (!readAdc(bus, &adc) || adc.tdie_dc >= PIANO_CP_TDIE_START_MAX_C * 10 || !readStatus(bus, stat_)) {
+    if (adc.tdie_dc >= PIANO_CP_TDIE_START_MAX_C * 10) faults_ |= PIANO_CP_FAULT_HW;
     stop(bus, 0x53544154u);
     return false;
   }

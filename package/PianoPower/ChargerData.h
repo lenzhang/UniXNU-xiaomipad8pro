@@ -10,12 +10,12 @@
 //     0x8       kNotChargingPause     cfg.pause (machdep.piano_power_pause): the charger powers the system, the battery waits
 //     0x01000000  kNotChargingSocHold   the charge limit's SoC hold (ChargePolicy.c stop/resume, 80/75 or the user's limit): bit 24
 //                                     in powerd's BatteryChargingStateManager (PowerValues.h)
-//     0x2       kNotChargingThermal   a temperature stop (battery hot/cold, the warm float hold) or a board thermistor holding the
-//                                     input limit (connector >= 60 degC: 100 mA; charger >= 85 degC: 500 mA)
+//     0x2       kNotChargingThermal   a temperature stop (battery hot/cold, the warm float hold) or the connector's over-heat
+//                                     rule holding the input limit at 100 mA
 //     0x4       kNotChargingRestart   the charging restart (cfg.kick) has the enable at 0 for its stop/resume
 //     0x1       kNotChargingGeneric   anything else (full, a fault, a stale gauge, the firmware's own stop, no policy at all)
 //   SlowChargingReason (charging, with the input limit capped below what the source offers; 0 otherwise)
-//     0x1       kSlowChargingThermal  a board thermistor caps the input limit (CONN_HOT_C / CHGR_HOT_C)
+//     0x1       kSlowChargingThermal  the connector's over-heat rule caps the input limit
 //     0x2       kSlowChargingPort     an SDP computer port: the 500 mA USB 2.0 row
 #ifndef PIANO_POWER_CHARGER_DATA_H
 #define PIANO_POWER_CHARGER_DATA_H
@@ -32,7 +32,7 @@ constexpr uint32_t kSlowChargingNone = 0, kSlowChargingThermal = 0x1, kSlowCharg
 // What the policy's last decision says about a connected source (the publisher's BatteryValues hold flags).
 inline void mapChargerHolds(BatteryValues &v, const PianoChargeState &s, const PianoChargePlan &p)
 {
-  const bool iclThermal = p.icl_why == PIANO_CHG_ICL_CONN || p.icl_why == PIANO_CHG_ICL_CHGR;
+  const bool iclThermal = p.icl_why == PIANO_CHG_ICL_CONN;
   v.holdPause = p.why_off == PIANO_CHG_OFF_PAUSE;
   v.holdSoc = p.why_off == PIANO_CHG_OFF_LIMIT || s.hold;
   v.holdThermal = p.why_off == PIANO_CHG_OFF_HOT || p.why_off == PIANO_CHG_OFF_COLD || p.why_off == PIANO_CHG_OFF_WARM_FV ||

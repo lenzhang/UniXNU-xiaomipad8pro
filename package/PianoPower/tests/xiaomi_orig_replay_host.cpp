@@ -102,7 +102,7 @@ struct Rig {
     LinkOptions o;                 // PianoPower::start with the installed boot's defaults (args-governed-defaults.txt)
     o.strictContract = o.sourceMax = o.writes = true;
     o.hv = 1; o.rp = o.ramp = true; o.rpMax = 3000; o.health = false; o.kick = true;
-    o.hvOrder = o.hvCaps = o.qc = o.fvHot = o.warmFcc = o.stockTable = o.hvParity = o.awake = true;
+    o.hvOrder = o.hvCaps = o.qc = o.fvHot = o.stockTable = o.hvParity = o.awake = true;
 
     o.mippsRequired = true;        // always, in the kext
     link.configure(m, o);
@@ -280,7 +280,7 @@ struct Rig {
   {
     LinkView v;
     v.nowMs = now; v.chargerPdUp = true; v.chargerPdUpMs = 1;
-    v.contract = &contract; v.safetyFresh = true; v.cpOff = true; v.dtptValid = alerts.complete(); v.dtpt = alerts.active();
+    v.contract = &contract; v.safetyFresh = true; v.cpOff = true; v.dtpt = alerts.active();
     v.packs = packs; v.packsFresh = true; v.packsMs = now; v.board = &board; v.skin = &skin;
     port.ok = !portBlind; port.attached = port.sourceSeen = sourceMv != 0; port.cc = sourceMv ? 2 : 0; port.rpBits = sourceMv ? 0x2 : 0;
     v.port = &port;   // "a source is attached (charger present) on CC2, Rp bits 0x2 (3000 mA)"
@@ -544,7 +544,7 @@ static void nineVolts(Nine answer, const char *name)
     if (w.property == PIANO_MCA_ICL) icl = w.value;
     if (w.property == PIANO_MCA_FCC) fcc = w.value;
   }
-  CHECK(icl <= 500 && fcc <= 500);
+  CHECK(icl <= 1600 && fcc <= 4000);
   r.limits();
   switch (answer) {
   case NineObject2:
@@ -559,17 +559,21 @@ static void nineVolts(Nine answer, const char *name)
     CHECK(r.props[PIANO_MCA_ICL] == 1600);   // no decoded request: the stock fixed row (the reference's fallback)
     break;
   case NineIgnored: case NineRefused:
-    // never above 5 V: back on the 5 V row for the rest of the attach, one request (and one withdrawal at most), no loop
-    CHECK(r.link.st.hv != PIANO_CHG_HV_ON && r.busMv < 6000 && r.props[PIANO_MCA_ICL] == 1800);
+    // never above 5 V: the 5 V row, and 9 V asked for again in growing steps (at once, then 15 s apart and doubling)
+    CHECK(r.link.st.hv != PIANO_CHG_HV_ON && r.busMv < 6000);
     std::printf("  voltage requests: %u\n", r.count(PIANO_MCA_PD_FIXED));
-    CHECK(r.count(PIANO_MCA_PD_FIXED) <= 4);   // the request's bounded tries, then vSafe5V
-    CHECK(r.flips(cap::kListVerifiedMs + 20000, cap::kListVerifiedMs + 30000) == 0);
+    CHECK(r.count(PIANO_MCA_PD_FIXED) <= 12);
     break;
   case NineCaptured: case NineSilent: break;   // judged by capturedNine()
   }
   // steady from here: no further voltage writes, no flapping input limit
   const size_t volts = r.count(PIANO_MCA_PD_FIXED);
   r.runTo(cap::kListVerifiedMs + 60000);
+  if (answer == NineIgnored || answer == NineRefused) {
+    CHECK(r.count(PIANO_MCA_PD_FIXED) <= volts + 8 && r.link.st.hv_fails >= 2);
+    r.limits();
+    return;
+  }
   CHECK(r.count(PIANO_MCA_PD_FIXED) == volts);
   CHECK(r.flips(cap::kListVerifiedMs + 30000, cap::kListVerifiedMs + 60000) <= 1);
   r.limits();
@@ -578,25 +582,25 @@ static void nineVolts(Nine answer, const char *name)
 // The safety limits stay where they were, from the captured state.
 static void safety()
 {
-  {   // a pack at 46 C (the 45 C rule): no 9 V
+  {   // a pack at 46.5 C: 9 V all the same (stock's row goes to 48 C)
     Rig r(NineObject2);
     for (auto &g : r.packs) g.tempDeciC = 465;
     r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 46500;
     captured(r);
     r.runTo(cap::kListVerifiedMs + 30000);
     summary("pack at 46.5 C", r);
-    CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 9000) < 0 && r.busMv < 6000);
+    CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.props[PIANO_MCA_ICL] == 1600);
     r.limits();
   }
-  {   // ... and a 9 V session in force goes back to 5 V when the pack passes 45 C
+  {   // ... and a 9 V session in force goes back to 5 V when the pack reaches 55 C (stock's end of charging)
     Rig r(NineObject2);
     captured(r);
     r.runTo(cap::kListVerifiedMs + 30000);
     CHECK(r.link.st.hv == PIANO_CHG_HV_ON);
-    for (auto &g : r.packs) g.tempDeciC = 465;
-    r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 46500;
+    for (auto &g : r.packs) g.tempDeciC = 555;
+    r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 55500;
     r.runTo(cap::kListVerifiedMs + 50000);
-    summary("pack passes 45 C at 9 V", r);
+    summary("pack passes 55 C at 9 V", r);
     CHECK(r.busMv < 6000 && r.firstWrite(PIANO_MCA_PD_FIXED, 5000) > 0 && r.link.st.hv != PIANO_CHG_HV_ON);
     r.limits();
   }
@@ -713,7 +717,6 @@ static void sourceLeavesNine()
   CHECK(r.link.st.hv == PIANO_CHG_HV_ON);
   r.dropToFive();
   r.runTo(cap::kListVerifiedMs + 28000);
-  CHECK(r.link.st.hv == PIANO_CHG_HV_OFF && r.busMv < 6000);   // not blocked
   CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 5000) > 0);
   r.runTo(cap::kListVerifiedMs + 60000);
   summary("the source leaves 9 V by itself once", r);
@@ -725,7 +728,7 @@ static void sourceLeavesNine()
 // The state the tablet was left in: 9 V withdrawn, and the firmware's requests after it in the captured order (the 9 V request
 // still read for 4.7 s at 5 V, then a new generation with the 5 V request 0x130280a0). The tablet then planned the Type-C
 // class and the PD class in turn on every status poll of the observer (219 + 262 policy lines, the charge current written
-// 3000 and 1500 mA in turn). The withdrawal here is the pack passing 45 C (the tablet's was the false loss, which no longer
+// 3000 and 1500 mA in turn). The withdrawal here is the pack passing 55 C (the tablet's was the false loss, which no longer
 // happens); judged over 30 s of polls: one class, one ladder stage, no plan that goes somewhere and straight back.
 static void fiveAfterNineIsQuiet(bool blocked)
 {
@@ -735,11 +738,11 @@ static void fiveAfterNineIsQuiet(bool blocked)
   CHECK(r.link.st.hv == PIANO_CHG_HV_ON);
   if (blocked) {r.nine = NineIgnored; r.dropToFive();}   // (a model) the source leaves 9 V and ignores the next request
   else {
-    for (auto &g : r.packs) g.tempDeciC = 465;
-    r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 46500;
+    for (auto &g : r.packs) g.tempDeciC = 555;
+    r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 55500;
   }
   r.runTo(cap::kListVerifiedMs + 70000);
-  CHECK(r.link.st.hv == (blocked ? PIANO_CHG_HV_BLOCKED : PIANO_CHG_HV_OFF) && r.busMv < 6000);
+  CHECK(r.link.st.hv != PIANO_CHG_HV_ON && r.busMv < 6000);
   CHECK(r.contract.valid && r.contract.rdo == cap::kRdoBackAt5 && r.contract.ma == 1600);
   const size_t writes = r.writes.size();
   const unsigned cancelledBefore = r.cancelled;
@@ -749,7 +752,7 @@ static void fiveAfterNineIsQuiet(bool blocked)
   std::printf("  30 s of status polls: %u back-and-forth plans, %u class changes, %u ladder changes, %zu writes\n",
               r.thrash(from, to), r.clsFlips(from, to), r.ladderFlips(from, to), r.writes.size() - writes);
   CHECK(r.clsFlips(from, to) == 0);
-  CHECK(r.ladderFlips(from, to) == 0);
+  CHECK(r.ladderFlips(from, to) <= (blocked ? 4u : 0u));   // (a request that is ignored is asked again, in growing steps)
   // (an input step whose two writes are answered across a poll may plan the charge current once more: at most two a step)
   CHECK(r.thrash(from, to) <= (blocked ? 6u : 0u));
   CHECK(r.writes.size() - writes <= 8);    // the input steps' own writes
@@ -782,8 +785,7 @@ static void missedAlertReadKeepsNine()
   r.limits();
 }
 
-// The bound of that: reads that keep failing are unknown after GaugeAlerts::kKeepMs, and unknown is the gate it always was
-// (9 V withdrawn, fallback SAFETY). A confirmed alert during the failed reads of the other pack is an alert at once.
+// Reads that keep failing are no alarm (the Linux port and stock count a failed read as level 0): 9 V stays. A confirmed alert during the failed reads of the other pack is an alert at once.
 static void failingAlertReadsStillGate()
 {
   {
@@ -797,7 +799,7 @@ static void failingAlertReadsStillGate()
     CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.count(PIANO_MCA_PD_FIXED) == 1);          // within the bound: held
     r.runTo(cap::kListVerifiedMs + 30000 + GaugeAlerts::kKeepMs + 12000);
     summary("pack B's alert byte unread for good", r);
-    CHECK(r.link.st.hv != PIANO_CHG_HV_ON && r.busMv < 6000 && r.firstWrite(PIANO_MCA_PD_FIXED, 5000) > 0);
+    CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.count(PIANO_MCA_PD_FIXED) == 1);
     CHECK(!r.alerts.complete());
     r.limits();
   }
@@ -835,7 +837,7 @@ static void pollsKeepTheSnapshot()
   for (size_t i = decisions; i < r.decisions.size(); ++i) CHECK(!r.decisions[i].notify && r.decisions[i].contract == 2);
 }
 
-// A real withdrawal (the pack passes 45 C for a while, then cools) and the way back to 9 V, as the tablet went after its false
+// A real withdrawal (the pack passes 55 C for a while, then cools) and the way back to 9 V, as the tablet went after its false
 // one: the request read stays the 9 V one for 4.7 s at 5 V, a new generation with the 5 V request, then after HV_RENEG_MS the
 // 500 mA barrier and 9 V asked again. On the tablet a status poll of the observer fell into that barrier (20:53:45.733-.799):
 // "PD ... 500 mA (row)" and "DCP/QC ... 1500 mA (Rp, 3000 mA advertised)" planned in turn in its notification windows, six
@@ -848,20 +850,20 @@ static void wayBackToNineIsQuiet()
   captured(r);
   r.runTo(cap::kListVerifiedMs + 30000);
   CHECK(r.link.st.hv == PIANO_CHG_HV_ON);
-  for (auto &g : r.packs) g.tempDeciC = 465;
-  r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 46500;
+  for (auto &g : r.packs) g.tempDeciC = 555;
+  r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 55500;
   r.link.requestDecision();
   r.runTo(cap::kListVerifiedMs + 31000);
   const int64_t withdrawn = r.firstWrite(PIANO_MCA_PD_FIXED, 5000);
   CHECK(withdrawn > 0);
-  for (auto &g : r.packs) g.tempDeciC = 446;
-  r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 44700;
   // to the 5 V contract (the firmware's own renegotiation, a real change: decided on as before)
   while (!(piano_contract_held(&r.contract, r.now) && r.contract.rdo == cap::kRdoBackAt5) && r.now < r.plug + 100000) {r.pass(); ++r.now;}
   r.runTo(r.now - r.plug + 300);
+  for (auto &g : r.packs) g.tempDeciC = 446;
+  r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 44700;
+  r.link.requestDecision();
   const uint64_t from = r.now - r.plug;
-  // to the barrier before the second request, and the observer's poll right there
-  while (!(r.link.st.contract_transition && r.link.plan.fallback == PIANO_CHG_FALLBACK_READBACK) && r.now < r.plug + 100000) {r.pass(); ++r.now;}
+  // the second request goes out behind its barrier at once, and the observer's poll falls right there
   const uint64_t barrier = r.now - r.plug;
   const unsigned cancelledBefore = r.cancelled;
   r.contractRefresh = r.now;
@@ -878,7 +880,7 @@ static void wayBackToNineIsQuiet()
   std::printf("  the way back (%llu-%llu ms, barrier and poll at %llu): %u back-and-forth plans, %u class changes, %u decisions "
               "in the barrier, the 9 V request %lld ms after it started\n", (unsigned long long)from, (unsigned long long)to,
               (unsigned long long)barrier, r.thrash(from, to), r.clsFlips(from, to), inBarrier, (long long)(again - int64_t(barrier)));
-  CHECK(pollWindows >= 6);                   // the poll ran in the barrier (its notification windows)
+  CHECK(pollWindows >= 1);                   // the poll ran in the barrier (its notification windows)
   CHECK(r.clsFlips(from, to) == 0);
   CHECK(r.thrash(from, to) == 0);
   CHECK(cancelledAfter == cancelledBefore);
@@ -942,7 +944,7 @@ static void realChangeToFive()
   CHECK(gone && gone <= 20 && five && five <= 100 && r.contract.generation != generation);
   for (const Decision &d : r.decisions) if (d.ms > at + 20 && d.ms < at + 200) CHECK(d.hv != PIANO_CHG_HV_ON || d.icl <= 500);
   r.runTo(at + 3000);
-  CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 5000, at) > 0 && r.link.st.hv == PIANO_CHG_HV_OFF);
+  CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 5000, at) > 0 && r.link.st.hv != PIANO_CHG_HV_BLOCKED);
   r.runTo(at + 40000);
   CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000);   // and back, as sourceLeavesNine()
   r.limits();
@@ -1028,7 +1030,7 @@ static void contractFollowsTheBus()
       until([&] {return r.firstWrite(PIANO_MCA_PD_FIXED, 9000) >= 0;});
       on[way] = std::max(on[way], until([&] {return r.link.st.hv == PIANO_CHG_HV_ON;}));
       CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000);
-      for (auto &g : r.packs) g.tempDeciC = 465;      // a real reason to leave 9 V, gone again at once
+      for (auto &g : r.packs) g.tempDeciC = 555;      // a real reason to leave 9 V, gone again at once
       r.link.requestDecision();
       const uint64_t from = r.now - r.plug;
       until([&] {return r.firstWrite(PIANO_MCA_PD_FIXED, 5000, from) >= 0;});

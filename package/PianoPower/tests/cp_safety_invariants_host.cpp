@@ -106,6 +106,7 @@ struct Bench {
       for (unsigned i = 0; i < mca.pdos; ++i)
         for (unsigned j = 0; j < 3; ++j) mca.pdo[i][j] = pdos[i][j];
     }
+    ++board.rounds;
     auto freshBoard = board;
     // The live CP worker's freshness boundary for board thermistors.
     for (unsigned i = 0; i < 4; ++i)
@@ -114,7 +115,7 @@ struct Bench {
     view.nowMs = plant.now;
     view.contract = &contract;
     view.cpOff = !fetEnabled() && !plan.owns_volt && !plan.handback;
-    view.safetyFresh = view.dtptValid = true;
+    view.safetyFresh = true;
     view.packs = packs;
     view.packsFresh = gaugeAge <= 45000;
     view.packsMs = plant.now > gaugeAge ? plant.now - gaugeAge : 0;
@@ -209,7 +210,7 @@ struct Bench {
           break;
         case PIANO_CHG_FV: fv = w.value; break;
         case PIANO_CHG_PD_FIXED:
-          CHECK(w.value == 5000 && !fetEnabled() && !plan.owns_volt && icl <= 500 && fcc <= 500);
+          CHECK(w.value == 5000 && !fetEnabled() && !plan.owns_volt && icl <= 1600);
           if (plant.attached) {
             ++fixed5Writes;
             plant.mode = cpsim::Plant::Mode::fixed5;
@@ -263,9 +264,10 @@ struct Bench {
   void checkFallback() {
     const unsigned priorFixed5Writes = fixed5Writes;
     const unsigned priorStops = stops;
-    ticks(20);  // guard/readback and buck barrier must finish within two simulated seconds
+    // guard/readback and buck barrier must finish within two simulated seconds; the next session may follow at once
+    for (unsigned i = 0; i < 20 && (i < 2 || plan.owns_volt || plan.handback || plant.set_mv != 5000 || fixed5Writes == priorFixed5Writes); ++i) ticks(1);
     CHECK(!fetEnabled() && !plant.active && !plan.owns_volt && !plan.handback);
-    CHECK(plant.set_mv == 5000 && fixed5Writes == priorFixed5Writes + 1 && icl <= 1500 && fcc <= 1500);
+    CHECK(plant.set_mv == 5000 && fixed5Writes == priorFixed5Writes + 1 && icl <= 1600 && fcc <= 4000);
     CHECK(stops <= priorStops + 1);
   }
 };
@@ -306,7 +308,7 @@ static void unmappedVendorRdo() {
     Bench b;
     b.cfg.hv = 2;
     b.mca.pdos = 4;
-    b.ticks(5);
+    for (unsigned i = 0; i < 5 && !b.contract.valid; ++i) b.ticks(1);
     CHECK(b.contract.valid && b.contract.object == 1 && b.contract.mv == 5000);
     // cp-first2: object 7 appears after the initial 5 V snapshot, with the
     // firmware's four-entry list out of source order. The tablet's exact list was lost.
@@ -360,11 +362,11 @@ static void healthHold() {
   b.ticks(10);
   CHECK(b.buck.hold && !b.enable && !b.fetEnabled());
   b.gaugeAge = 0;
-  b.packs[1].tempDeciC = 450;
+  b.packs[1].tempDeciC = 79;   // below the pump's 8 C, the buck charges on
   b.ticks(200);
   CHECK(!b.buck.hold && b.enable && !b.fetEnabled() && b.starts == 1);
   b.packs[1].tempDeciC = 300;
-  b.board.milli_c[PIANO_BOARD_TEMP_CONNECTOR2] = 50000;
+  b.board.milli_c[PIANO_BOARD_TEMP_CONNECTOR2] = 60000;
   b.ticks(200);
   CHECK(!b.fetEnabled() && b.starts == 1);
   b.board.milli_c[PIANO_BOARD_TEMP_CONNECTOR2] = 30000;
@@ -374,13 +376,13 @@ static void healthHold() {
 
 static void thermalAndSensorStops() {
   {
-    scenario = "45 C entry boundary";
+    scenario = "55 C entry boundary";
     Bench b;
     b.authenticate();
-    b.packs[1].tempDeciC = 450;
+    b.packs[1].tempDeciC = 550;
     b.ticks(200);
     CHECK(b.cp.sessions == 0 && b.starts == 0 && !b.fetEnabled() && b.plant.set_mv == 5000);
-    b.packs[1].tempDeciC = 449;
+    b.packs[1].tempDeciC = 450;
     b.openPump();
   }
 
@@ -390,10 +392,10 @@ static void thermalAndSensorStops() {
     void (*inject)(Bench &);
   };
   const Cutoff cases[] = {
-    {"45 C pack", PIANO_CPS_EXIT_TBAT, [](Bench &b) { b.packs[1].tempDeciC = 450; }},
+    {"55 C pack", PIANO_CPS_EXIT_TBAT, [](Bench &b) { b.packs[1].tempDeciC = 550; }},
     {"48 C pack / 4060 mV float", PIANO_CPS_EXIT_TBAT, [](Bench &b) {
        b.packs[1].tempDeciC = 480;
-       b.packs[1].voltageMv = 4055;
+       b.packs[1].voltageMv = 4065;
      }},
     {"stale connector samples", PIANO_CPS_EXIT_CONN, [](Bench &b) {
        b.board.age_ms[PIANO_BOARD_TEMP_CONNECTOR] = b.board.age_ms[PIANO_BOARD_TEMP_CONNECTOR2] = 1501;
@@ -434,7 +436,7 @@ static void electricalFaults() {
       b.plant.r[vbus] = uint8_t(raw >> 8);
       b.plant.r[vbus + 1] = uint8_t(raw);
     } else {
-      b.packs[1].currentMa = 7000;
+      b.packs[1].currentMa = 7001;
     }
     b.pumpStep();
     b.checkStop(reason);
@@ -527,10 +529,9 @@ static void ppsRefreshTimeout() {
   CHECK(piano_charge_pps_due(&b.buck, b.plant.now) && !piano_charge_pps_expired(&b.buck, b.plant.now));
   ++b.plant.now;
   b.buckStep();
-  CHECK(b.charge.fallback == PIANO_CHG_FALLBACK_TIMEOUT && b.buck.hv == PIANO_CHG_HV_BLOCKED);
-  b.checkFallback();
+  CHECK(b.charge.fallback == PIANO_CHG_FALLBACK_TIMEOUT && b.buck.hv != PIANO_CHG_HV_ON && b.buck.hv_fails == 1);
   b.ticks(200);
-  CHECK(!b.starts && b.ppsWrites == 1 && b.fixed5Writes == 1);
+  CHECK(!b.starts && b.ppsWrites > 1 && b.buck.hv == PIANO_CHG_HV_ON && b.fixed5Writes == 1);   // asked again at once
 }
 
 static void mippsTimeout() {
@@ -540,6 +541,7 @@ static void mippsTimeout() {
   b.ticks(160);
   CHECK(b.buck.ladder == PIANO_CHG_LAD_5V_READY);
   b.cfg.hv = 2;
+  b.cfg.mipps_required = 1;   // as with keys installed: no voltage request before the exchange has ended
   b.plant.src.mipps = cpsim::Mipps::timeout_cmd;
   b.plant.src.mipps_fault_cmd = 1;
   PianoMippsKeys keys{};

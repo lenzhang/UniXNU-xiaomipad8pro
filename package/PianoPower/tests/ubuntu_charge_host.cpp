@@ -198,15 +198,15 @@ void sourceCapability()
     pre.start(5000);
   }
 
-  Pump small(1900);
+  Pump small(1500);
   small.in.t_warm_dc = 419;
   small.in.apdo_max_mv = piano_cp_start_mv(small.in.vbat_max_mv);
-  small.start(1900);
-  Pump closed(1899);
+  small.start(1500);
+  Pump closed(1000);
   closed.tick();
   CHECK(closed.st.state == PIANO_CPS_IDLE);
   closed.in.apdo_ma = 3000;
-  closed.in.t_warm_dc = 450;
+  closed.in.t_warm_dc = 550;
   closed.tick(100);
   CHECK(closed.st.state == PIANO_CPS_IDLE);
 }
@@ -340,7 +340,7 @@ void parallelBuck()
   buck.tick();
   CHECK(buck.writes(PIANO_CHG_ICL, 0) && buck.writes(PIANO_CHG_FCC, 500));
   CHECK(buck.plan.write[0].property == PIANO_CHG_FCC && buck.plan.write[1].property == PIANO_CHG_ICL);
-  pump.in.t_warm_dc = 450;
+  pump.in.t_warm_dc = 550;
   pump.tick(500);
   CHECK(pump.plan.out.action == PIANO_CP_ACT_STOP && pump.plan.out.buck_icl_ma == 0);
   pump.drv.stop_proven = 1;
@@ -377,11 +377,13 @@ void retryAndGuards()
     consecutive.guardedStop(i == 5);
     CHECK(consecutive.st.total_errors == i && consecutive.st.chip_errors == i);
     if (i < 5) {
-      // it carried current: the next one 30 s after that (ChargePumpRoute.h)
-      CHECK(consecutive.st.route.delivered && consecutive.st.route.next_ms > consecutive.in.now_ms);
-      consecutive.tick(unsigned(consecutive.st.route.next_ms - consecutive.in.now_ms) - 1);
-      CHECK(consecutive.st.state == PIANO_CPS_IDLE && consecutive.st.gate == PIANO_CPS_GATE_RETRY);
-      consecutive.in.now_ms++;
+      // the first three again at once; after the third in a row the fixed contract has 30 s first (ChargePumpRoute.h)
+      CHECK(consecutive.st.route.fell_back == (i >= PUMP_ROUTE_QUICK));
+      if (consecutive.st.route.fell_back) {
+        consecutive.tick(unsigned(consecutive.st.route.next_ms - consecutive.in.now_ms) - 1);
+        CHECK(consecutive.st.state == PIANO_CPS_IDLE && consecutive.st.gate == PIANO_CPS_GATE_RETRY);
+        consecutive.in.now_ms++;
+      }
       consecutive.in.vbus_mv = 5000;
     }
   }
@@ -399,8 +401,8 @@ void retryAndGuards()
     total.tick(100);
     total.guardedStop(false);   // each session carried current: no quota, and no source errors kept
     CHECK(total.st.total_errors == 0 && total.st.chip_errors == 0 && total.st.exits[PIANO_CPS_EXIT_I2C] == i);
-    CHECK(total.st.route.next_ms > total.in.now_ms);
-    total.in.now_ms = total.st.route.next_ms;
+    CHECK(total.st.route.fell_back == (i >= PUMP_ROUTE_QUICK));
+    if (total.st.route.fell_back) total.in.now_ms = total.st.route.next_ms;
     total.in.vbus_mv = 5000;
   }
 
@@ -412,14 +414,15 @@ void retryAndGuards()
     CHECK(p.plan.exit_reason == reason && p.plan.out.action == PIANO_CP_ACT_STOP);
     p.guardedStop(terminal);
   };
-  check(PIANO_CPS_EXIT_TBAT, [](Pump &p) {p.in.t_warm_dc = 450;}, false);
-  check(PIANO_CPS_EXIT_CONN, [](Pump &p) {p.in.t_conn_dc = 500;}, false);
+  check(PIANO_CPS_EXIT_TBAT, [](Pump &p) {p.in.t_warm_dc = 550;}, false);
+  check(PIANO_CPS_EXIT_CONN, [](Pump &p) {p.in.conn_valid = 0;}, false);
   check(PIANO_CPS_EXIT_TDIE, [](Pump &p) {p.drv.adc.tdie_dc = 1250;}, false);
-  check(PIANO_CPS_EXIT_CELL_OCP, [](Pump &p) {p.in.ibat_a_ma = 7000;}, true);
-  check(PIANO_CPS_EXIT_CELL_OCP, [](Pump &p) {p.in.ibat_b_ma = -7000;}, true);
+  check(PIANO_CPS_EXIT_CELL_OCP, [](Pump &p) {p.in.ibat_a_ma = 7000;}, false);
+  check(PIANO_CPS_EXIT_CELL_OCP, [](Pump &p) {p.in.ibat_a_ma = 9001;}, true);
+  check(PIANO_CPS_EXIT_CELL_OCP, [](Pump &p) {p.in.ibat_b_ma = -7001;}, true);
   check(PIANO_CPS_EXIT_BUS_HIGH, [](Pump &p) {p.drv.adc.vbus_mv = 11000;}, true);
   check(PIANO_CPS_EXIT_WATCHDOG, [](Pump &p) {p.drv.faults = PIANO_CP_FAULT_KICK_LATE;}, false);
-  check(PIANO_CPS_EXIT_PUMP_FAULT, [](Pump &p) {p.drv.faults = PIANO_CP_FAULT_HW;}, true);
+  check(PIANO_CPS_EXIT_PUMP_FAULT, [](Pump &p) {p.drv.faults = PIANO_CP_FAULT_HW;}, false);
   check(PIANO_CPS_EXIT_LOST, [](Pump &p) {p.drv.lost = 1;}, true);
   check(PIANO_CPS_EXIT_SAFETY, [](Pump &p) {p.in.safety_stop = 1;}, false);
 
@@ -429,11 +432,11 @@ void retryAndGuards()
   brownout.tick(100);
   CHECK(brownout.plan.exit_reason == PIANO_CPS_EXIT_SOURCE_LOST);
   brownout.guardedStop(false);
-  CHECK(brownout.plan.handback_word && brownout.st.route.fell_back && brownout.st.route.delivered);
+  CHECK(brownout.plan.handback_word && brownout.st.route.quick == 1 && brownout.st.route.delivered);
 
   Pump stuck;
   stuck.running();
-  stuck.in.t_conn_dc = 500;
+  stuck.in.safety_stop = 1;
   stuck.tick(100);
   stuck.tick(2100);
   CHECK(stuck.plan.exit_reason == PIANO_CPS_EXIT_STUCK && stuck.plan.owns_volt && !stuck.plan.handback);

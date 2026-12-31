@@ -86,18 +86,18 @@ static void pdSelection()
     auto c = mixed(900, 700, 3000);
     Bench b(c, buck(2));
     CHECK(!piano_charge_config_limit(&b.link.cfg, 1, 85, 79));
-    b.overridePpsMa = 1500;
+    b.overridePpsMa = 1750;
     CHECK(b.untilOn() && b.path() == PIANO_CHG_PATH_PPS_9V);
     CHECK(b.link.in.pps9_object == 3 && b.link.in.contract_object == 3);
-    CHECK(b.icl == 1500 && b.fcc == 3000 && !b.wrote(PIANO_CHG_PD_FIXED, 9000));
+    CHECK(b.icl == 1750 && b.fcc == 3500 && !b.wrote(PIANO_CHG_PD_FIXED, 9000));
     const auto start = b.writes.size();
     b.tick();
     CHECK(b.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, 2500), start));
-    CHECK(b.icl == 1500 && b.fcc == 3000);  // renewal alone grants nothing
+    CHECK(b.icl == 1750 && b.fcc == 3500);  // renewal alone grants nothing
     const auto renewed = b.writes.size();
-    b.ch.fw[2][2] = 1750; // still covers the RDO, no longer covers the request
+    b.ch.fw[2][2] = 1800; // still covers the RDO, no longer covers the request
     b.ticks(2);
-    CHECK(!b.count(PIANO_CHG_PPS, renewed) && b.wrote(PIANO_CHG_PD_FIXED, 5000, renewed));
+    CHECK(!b.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, 2500), renewed) && b.wrote(PIANO_CHG_PD_FIXED, 5000, renewed));
     CHECK(b.bus == 5000 && b.link.st.hv != PIANO_CHG_HV_ON);
 
     // Losing the 9 V range entirely leaves only fixed 9 V.
@@ -257,7 +257,7 @@ int main()
     CHECK(high.icl == 1200 && !high.raises);
     high.bus = 5000;
     high.tick();
-    CHECK(high.icl == 1500 && !high.raises);
+    CHECK(high.icl <= 1600 && high.raises == 1);   // at 5 V: 9 V is asked for at once, behind the barrier
     std::printf("QC buck: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }

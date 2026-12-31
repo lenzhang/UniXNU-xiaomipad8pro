@@ -475,7 +475,7 @@ static void testRenew()
 static void testPhysicalProof()
 {
   Rig hot;
-  hot.cp.regs[PIANO_CP_REG_ADC_BASE + 2 * PIANO_CP_ADC_TDIE + 1] = 230; // 115.0 C
+  hot.cp.regs[PIANO_CP_REG_ADC_BASE + 2 * PIANO_CP_ADC_TDIE + 1] = 250; // 125.0 C
   CHECK(hot.drv.probe(hot.i2c) && !hot.drv.start(hot.i2c, 3500) && !hot.cp.chgEn,
         "hot die refuses physical enable");
   Rig interrupted;

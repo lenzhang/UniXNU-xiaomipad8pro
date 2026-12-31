@@ -641,8 +641,8 @@ static void testChgEn()
         {"full bit", 0x04, 0x07, 0x87, 0, kSchgType, ChgEnMode::restore, [](ChgEnInputs &i) { i.anyFull = true; }, "full"},
         {"100 %", 0x04, 0x07, 0x87, 0, kSchgType, ChgEnMode::restore, [](ChgEnInputs &i) { i.maxSocPct = 100; }, "full"},
         {"float", 0x04, 0x07, 0x87, 0, kSchgType, ChgEnMode::restore, [](ChgEnInputs &i) { i.maxPackMv = 4350; }, "4350"},
-        {"cold", 0x04, 0x07, 0x87, 0, kSchgType, ChgEnMode::restore, [](ChgEnInputs &i) { i.minDeciC = 149; }, "15-45"},
-        {"hot", 0x04, 0x07, 0x87, 0, kSchgType, ChgEnMode::restore, [](ChgEnInputs &i) { i.maxDeciC = 451; }, "15-45"},
+        {"cold", 0x04, 0x07, 0x87, 0, kSchgType, ChgEnMode::restore, [](ChgEnInputs &i) { i.minDeciC = -91; }, "-9 to 48"},
+        {"hot", 0x04, 0x07, 0x87, 0, kSchgType, ChgEnMode::restore, [](ChgEnInputs &i) { i.maxDeciC = 480; }, "-9 to 48"},
     };
     for (const Case &k : cases) {
       ChgPmic p(k.cmd, k.cfg2, k.state, k.owner, k.type);
@@ -1105,8 +1105,8 @@ static void testChgFix()
         {"one pack", nullptr, [](ChgEnInputs &i) { i.packsOk = false; }, true, "both"},
         {"full", nullptr, [](ChgEnInputs &i) { i.anyFull = true; }, true, "full"},
         {"4350", nullptr, [](ChgEnInputs &i) { i.maxPackMv = 4350; }, true, "4350"},
-        {"hot", nullptr, [](ChgEnInputs &i) { i.maxDeciC = 451; }, true, "15-45"},
-        {"cold", nullptr, [](ChgEnInputs &i) { i.minDeciC = 149; }, true, "15-45"},
+        {"hot", nullptr, [](ChgEnInputs &i) { i.maxDeciC = 480; }, true, "-9 to 48"},
+        {"cold", nullptr, [](ChgEnInputs &i) { i.minDeciC = -91; }, true, "-9 to 48"},
         {"dsp", nullptr, [](ChgEnInputs &i) { i.dspOwns = true; }, true, "DSP"},
         {"pin", [](FixPmic &f) { f.U(f.p.chgr)[kChgrCfg2] = 0x87; f.p.mirror(); }, nullptr, true, "bit 7 or 6"},
     };
@@ -2206,6 +2206,7 @@ struct LinkRig {
   {
     const int c[4] = {battery, charger, conn, conn2};
     board.valid = 0;
+    ++board.rounds;   // a new sample: the connector rule counts nothing twice
     for (unsigned i = 0; i < 4; ++i) {
       board.milli_c[i] = c[i] * 1000;
       if (c[i] > -100) board.valid |= 1u << i;   // -100: that channel does not read
@@ -2228,7 +2229,6 @@ struct LinkRig {
     v.shutdown = shutdown;
     if (alerts) {
       v.safetyFresh = v.cpOff = true;
-      v.dtptValid = alerts->complete();
       v.dtpt = alerts->active();
     }
     return v;
@@ -2383,33 +2383,32 @@ static void testGaugeAlertRestore()
       r.link.plan.fcc_ma, r.link.st.fcc_set, r.m.value[McaChargeEnable]);
     CHECK(r.link.plan.charge && r.link.plan.why_off == PIANO_CHG_OFF_NONE);
     CHECK(!(r.link.st.pending & (1u << PIANO_CHG_S_ENABLE)));
-    if (raw[i] == 255) CHECK(!(r.link.in.safety & PIANO_CHG_SAFE_DTPT) && r.link.plan.fcc_ma <= 500);
+    CHECK((r.link.in.safety & PIANO_CHG_SAFE_DTPT) && r.link.plan.fcc_ma == 1500);   // 255 is no level: no limit from it
     r.settle();
     CHECK(r.d.props[PIANO_MCA_CHARGE_ENABLE] == 1 && !r.link.st.pending);
-    CHECK(r.link.st.fcc_set == (raw[i] == 255 ? 500u : 1500u));
+    CHECK(r.link.st.fcc_set == 1500);
   }
   CHECK(r.d.count(PIANO_MCA_CHARGE_ENABLE, 0) == oldStops);
-  // Genuine level3 still exercises exactly the old pending3/FCC500/enable0
-  // transaction, followed by the pending3 resume and independent readback.
+  // A genuine level 3 still stops: enable 0, then the resume and its independent readback.
   alerts.isc[1] = 3; alerts.sampled(0x1e);
   r.now += 60; r.link.requestDecision(); CHECK(r.stepOnce().decided);
-  CHECK(r.link.plan.why_off == PIANO_CHG_OFF_FAULT && r.link.st.pending == 3);
-  r.settle(); CHECK(r.link.st.fcc_set == 500 && !r.m.value[McaChargeEnable]);
+  CHECK(r.link.plan.why_off == PIANO_CHG_OFF_FAULT && (r.link.st.pending & (1u << PIANO_CHG_S_ENABLE)));
+  r.settle(); CHECK(!r.m.value[McaChargeEnable]);
   alerts.isc[1] = 0; alerts.sampled(0x1e);
   r.now += 1278; r.link.requestDecision(); CHECK(r.stepOnce().decided);
-  CHECK(r.link.st.pending == 3 && r.link.st.fcc_set == 500 && !r.m.value[McaChargeEnable]);
+  CHECK((r.link.st.pending & (1u << PIANO_CHG_S_ENABLE)) && !r.m.value[McaChargeEnable]);
   r.settle(); CHECK(r.link.st.fcc_set == 1500 && r.m.value[McaChargeEnable] == 1 && !r.link.st.pending);
-  // Unknown/missing cannot permit new high current; a confirmed alarm on
+  // A missing reading is no alarm and no limit; a confirmed alarm on
   // the other pack must still stop, and persist through invalid readback.
-  alerts.sampled(0); r.period(); CHECK(r.link.plan.fcc_ma <= 500);
+  alerts.sampled(0); r.period(); CHECK(r.link.plan.charge && r.link.plan.fcc_ma == 1500);
   alerts.isc[0] = 3; alerts.sampled(2); r.period();
   CHECK(r.link.plan.why_off == PIANO_CHG_OFF_FAULT && !r.m.value[McaChargeEnable]);
   alerts.isc[0] = 255; alerts.sampled(0x1e); r.period();
   CHECK(r.link.plan.why_off == PIANO_CHG_OFF_FAULT && !r.m.value[McaChargeEnable]);
   alerts.isc[0] = 0; alerts.sampled(0x1e); r.period();
   CHECK(r.link.plan.charge && r.m.value[McaChargeEnable] == 1 && r.link.st.fcc_set == 1500);
-  r.d.props[PIANO_MCA_LPD_STATUS] = 1; r.period();
-  CHECK(r.link.plan.why_off == PIANO_CHG_OFF_FAULT && !r.m.value[McaChargeEnable]);
+  r.d.props[PIANO_MCA_LPD_STATUS] = 1; r.period();   // a wet port: 5 V charging goes on (no 9 V and no pump: policy_host)
+  CHECK(!(r.link.in.safety & PIANO_CHG_SAFE_LPD_DRY) && r.link.plan.charge && r.m.value[McaChargeEnable] == 1);
   CHECK(!r.d.count(PIANO_MCA_PD_FIXED) && !r.d.count(PIANO_MCA_PPS) && r.allAllowed());
 }
 
@@ -2495,14 +2494,14 @@ static void testGaugeReobserve()
   Gauge persistent; persistent.regs[0x70] = 255; I2cBus bus(persistent.io());
   alerts.beginSample(); alerts.sampled(6 | alerts.readPack(bus, 1));
   r.now += 60; r.link.requestDecision(); CHECK(r.stepOnce().decided);
-  CHECK(r.link.plan.why_off == PIANO_CHG_OFF_FAULT && r.link.st.pending == 3);
-  r.settle(); CHECK(r.link.st.fcc_set == 500 && !r.m.value[McaChargeEnable]);
+  CHECK(r.link.plan.why_off == PIANO_CHG_OFF_FAULT && (r.link.st.pending & (1u << PIANO_CHG_S_ENABLE)));
+  r.settle(); CHECK(!r.m.value[McaChargeEnable]);
   // New successful clear, including a prior-alarm all-ones reread, is the
   // only thing that permits the usual FCC then enable recovery.
   persistent.regs[0x70] = 0; persistent.replies[0x70] = {255,0};
   alerts.beginSample(); alerts.sampled(6 | alerts.readPack(bus, 1));
   r.now += 1278; r.link.requestDecision(); CHECK(r.stepOnce().decided);
-  CHECK(r.link.st.pending == 3 && r.link.st.fcc_set == 500 && !r.m.value[McaChargeEnable]);
+  CHECK((r.link.st.pending & (1u << PIANO_CHG_S_ENABLE)) && !r.m.value[McaChargeEnable]);
   r.settle(); CHECK(r.link.st.fcc_set == 1500 && r.m.value[McaChargeEnable] == 1 && !r.link.st.pending);
   CHECK(!r.d.count(PIANO_MCA_PD_FIXED) && !r.d.count(PIANO_MCA_PPS) && r.allAllowed());
 }
@@ -2650,22 +2649,20 @@ static void testLinkRp()
     CHECK(r.d.last(PIANO_MCA_ICL) == 900 && r.link.st.rp_distrust);
     CHECK(r.allAllowed());
   }
-  // no PianoThermal: unknown is never cool, the row and one note
+  // no PianoThermal: the source's current all the same
   {
     LinkRig r(o);
     r.period();
     r.period();
-    CHECK(r.d.last(PIANO_MCA_ICL) == 900 && (r.take() & PIANO_CHG_EV_RP_WITHHELD));
-    r.period();
-    CHECK(!(r.take() & PIANO_CHG_EV_RP_WITHHELD));   // once per attach
+    CHECK(r.d.last(PIANO_MCA_ICL) == 1600);
   }
-  // a warm connector (52 C): the row; one connector channel lost, the other cool: the Rp limit
+  // a warm connector (52 C) or one connector channel lost, the other cool: the Rp limit
   {
     LinkRig r(o);
     r.haveBoard = true;
     r.temps(30, 33, 52, 30);
     r.period();
-    CHECK(r.d.last(PIANO_MCA_ICL) == 900);
+    CHECK(r.d.last(PIANO_MCA_ICL) == 1600);
     r.temps(30, 33, 31, -100);
     r.period();
     CHECK(r.d.last(PIANO_MCA_ICL) == 1600);
@@ -2689,7 +2686,7 @@ static void testLinkRp()
     r.period();
     CHECK(r.d.last(PIANO_MCA_ICL) == 1200 && r.link.plan.icl_why == PIANO_CHG_ICL_ROW);
   }
-  // the source goes twice within 30 s of an Rp limit taking (a port's over-current cut): distrusted
+  // the source goes twice within 30 s of an Rp limit taking: the port's own current is asked for again each time
   {
     LinkRig r(o);
     r.haveBoard = true;
@@ -2700,10 +2697,10 @@ static void testLinkRp()
       r.d.props[PIANO_MCA_BUS_VOLTAGE] = 200000;
       r.period();
     }
-    CHECK((r.take() & PIANO_CHG_EV_RP_DISTRUST) && r.link.st.rp_distrust);
+    CHECK(!(r.take() & PIANO_CHG_EV_RP_DISTRUST) && !r.link.st.rp_distrust);
     r.d.props[PIANO_MCA_BUS_VOLTAGE] = 5200000;
     r.period();
-    CHECK(r.d.last(PIANO_MCA_ICL) == 900);
+    CHECK(r.d.last(PIANO_MCA_ICL) == 1600);
   }
   Gauge ram13;
   ram13.replies[0x72] = {255, 255, 0};
@@ -2854,22 +2851,24 @@ static void testLinkRamp()
     for (int i = 0; i < 30; ++i) r->period();
     CHECK(r->d.last(PIANO_MCA_ICL) == 3000);
   }
-  // no connector reading: 1500 (BC 1.2's current and a 1.5 A Rp), noted once; a warm connector mid-way lowers it at once
+  // no connector reading: up to the source's 3 A; a warm connector mid-way does not lower it
   {
     auto r = rig(o);
     r->haveBoard = false;
-    for (int i = 0; i < 20; ++i) r->period();
-    CHECK(r->d.last(PIANO_MCA_ICL) == 1500 && (r->take() & PIANO_CHG_EV_RP_WITHHELD));
+    for (int i = 0; i < 40; ++i) r->period();
+    CHECK(r->d.last(PIANO_MCA_ICL) == 3000);
     auto w = rig(o);
     for (int i = 0; i < 9; ++i) w->period();
     CHECK(w->d.last(PIANO_MCA_ICL) >= 2000);
     w->temps(30, 33, 52, 30);
     w->period();
-    CHECK(w->d.last(PIANO_MCA_ICL) == 1500);
-    // a hot connector: 100 mA; cool again: the steps start over from the row, never straight back up
+    CHECK(w->d.last(PIANO_MCA_ICL) >= 2000);
+    // a hot connector: 100 mA; cool on two fresh samples: the steps start over from the row, never straight back up
     w->temps(30, 33, 61, 30);
     w->period();
     CHECK(w->d.last(PIANO_MCA_ICL) == 100);
+    w->temps(30, 33, 40, 40);
+    w->period();
     w->temps(30, 33, 40, 40);
     w->period();
     CHECK(w->d.last(PIANO_MCA_ICL) == 900);
@@ -3435,7 +3434,7 @@ static void testLinkThermal()
   r.haveBoard = true;
   r.period();
   CHECK(r.d.last(PIANO_MCA_ICL) == 1600);
-  // a connector at 61 C: 100 mA until both read below 50; one of them lost meanwhile keeps the hold (unknown, never cool)
+  // a connector at 61 C: 100 mA until both read below 55 twice; one of them lost meanwhile keeps the hold (unknown, never cool)
   r.temps(30, 33, 61, 40);
   r.period();
   CHECK((r.take() & PIANO_CHG_EV_CONN_HOT) && r.d.last(PIANO_MCA_ICL) == 100 && r.link.plan.icl_why == PIANO_CHG_ICL_CONN);
@@ -3444,35 +3443,23 @@ static void testLinkThermal()
   CHECK(r.d.last(PIANO_MCA_ICL) == 100);
   r.temps(30, 33, 45, 44);
   r.period();
+  CHECK(r.d.last(PIANO_MCA_ICL) == 100);
+  r.temps(30, 33, 45, 44);
+  r.period();
   CHECK((r.take() & PIANO_CHG_EV_CONN_COOL) && r.d.last(PIANO_MCA_ICL) == 1600);
-  // a charger reading taken before charger_pd came up (the DSP firmware's pin not yet set: queue5 P12) is not used, however hot;
-  // the next one, after it, is
-  r.pdUpMs = r.now;
+  // the charger IC at 86 C: it guards itself (150 C), the input stays
   r.temps(30, 86, 40, 40);
-  r.board.age_ms[PIANO_BOARD_TEMP_CHARGER] = 60000;
   r.period();
-  CHECK(!(r.take() & PIANO_CHG_EV_CHGR_HOT) && r.d.last(PIANO_MCA_ICL) == 1600 && r.link.plan.icl_why != PIANO_CHG_ICL_CHGR);
-  CHECK(!(r.link.in.valid & PIANO_CHG_IN_CHGR) && (r.link.in.valid & PIANO_CHG_IN_CONN1));   // only the charger's is left out
-  // the charger at 86 C: 500 mA at most until below 75
-  r.board.age_ms[PIANO_BOARD_TEMP_CHARGER] = 0;
-  r.period();
-  CHECK((r.take() & PIANO_CHG_EV_CHGR_HOT) && r.d.last(PIANO_MCA_ICL) == 500);
-  r.temps(30, 76, 40, 40);
-  r.period();
-  CHECK(r.d.last(PIANO_MCA_ICL) == 500);
-  r.temps(30, 74, 40, 40);
-  r.period();
-  CHECK((r.take() & PIANO_CHG_EV_CHGR_COOL) && r.d.last(PIANO_MCA_ICL) == 1600);
-  // the battery thermistor at 45 C with the packs at 29: it is noted as apart; under the 48 C warm-cell derating boundary, but at
-  // the warm band's 45 C (piano-power-warm-fcc, default 1, 2026-11-29 thermal envelope): the 500 mA floor, the input limit unchanged
+  CHECK(r.d.last(PIANO_MCA_ICL) == 1600);
+  // the battery thermistor at 45 C with the packs at 29: it is noted as apart; below stock's 48 C nothing changes
   r.temps(45, 33, 31, 30);
   r.period();
-  CHECK((r.take() & PIANO_CHG_EV_NTC_APART) && r.d.last(PIANO_MCA_FCC) == 500 && r.d.last(PIANO_MCA_ICL) == 1600);
-  // PianoThermal gone quiet (no valid bits): the firmware's and the gauges' temperatures still count, back up one step per 30 s
+  CHECK((r.take() & PIANO_CHG_EV_NTC_APART) && r.d.last(PIANO_MCA_FCC) == 900 && r.d.last(PIANO_MCA_ICL) == 1600);
+  // PianoThermal gone quiet (no valid bits): the firmware's and the gauges' temperatures still count
   r.board.valid = 0;
   for (int i = 0; i < 14; ++i) r.period();
   CHECK(r.d.last(PIANO_MCA_FCC) == 900);
-  CHECK(r.d.last(PIANO_MCA_ICL) == 900);   // and no connector reading: no Rp limit
+  CHECK(r.d.last(PIANO_MCA_ICL) == 1600);
   CHECK(r.allAllowed());
 }
 

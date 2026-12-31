@@ -28,7 +28,6 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define REG_STEP_MV 20u
 #define REG_DOWN_MAX_MV 200u
 #define REG_BAND_BELOW_MA 200      /* the bus held within 200 mA below the target */
-#define GUARD_STOP_LIMIT 3u
 #define IBAT_HEADROOM_MA 400
 #define REG_IBUS_PER_STEP_MA 140   /* ~140 mA per 20 mV */
 #define VBUS_STAGE_MARGIN_MV 1200  /* the pump's bus at most 2 x VBAT + 1200 at the stage */
@@ -42,8 +41,6 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define PIANO_CPS_INPUT_LOST_MV 4000   /* the pump's VBUS below this: no source (a detach seen on the pump's own ADC) */
 #define CV_ENTER_MV 40             /* CV from this far below the session's voltage limit */
 #define CV_HOLD_MV 13
-#define CELL_SOFT_MARGIN_MA 2000   /* one pack above half the target plus this, two polls in a row: cell OCP */
-#define CELL_SOFT_STRIKES 2u
 #define DERATE_STEP_MA 200u
 #define DERATE_FLOOR_MA 1000u
 #define DERATE_BACK_MA 50u         /* a quarter as fast */
@@ -83,38 +80,21 @@ uint32_t piano_cp_wired_limit(unsigned level)
     return level < sizeof ma / sizeof ma[0] ? ma[level] : 0;
 }
 
-static void sample_skin(const PianoCpSys *y, PianoCpState *s)
+/* The temperatures with a memory of their own: stock's skin rows, stock's stop at 55 degC until below 53, and the warm row's 4060 mV
+ * (D3496, X: the warm row ends below 46). */
+static void sample_heat(const PianoCpSys *y, PianoCpState *s)
 {
-    piano_skin_level(&s->skin_stage, y->skin_valid, y->t_skin_dc);
+    piano_skin_level(&s->skin_stage, y->skin_valid, y->t_skin_dc, y->display_dark);
+    if (!y->gauges_valid || !y->cells_valid) return;
+    if (y->t_warm_dc >= 10 * PIANO_CPS_TBAT_MAX) s->hot_hold = 1;
+    else if (y->t_warm_dc < 10 * PIANO_CPS_TBAT_RELEASE) s->hot_hold = 0;
+    if (y->t_warm_dc < 460) s->warm_full = 0;
 }
 
 static uint32_t thermal_limit(const PianoCpSys *y, const PianoCpState *s)
 {
-    uint8_t stage = s->skin_stage;
-    unsigned level = piano_skin_level(&stage, 0, 0);
-    /* Independent local contact guard: use wired levels 1 and 5 before the 50 C stop. */
-    if (y->conn_valid && y->t_conn_dc >= 480) level = umax(level, 5);
-    else if (y->conn_valid && y->t_conn_dc >= 450) level = umax(level, 1);
-    return piano_cp_wired_limit(level);
-}
-
-static uint8_t *guard_strikes(PianoCpState *s, int reason)
-{
-    switch (reason) {
-    case PIANO_CPS_EXIT_CONN: return &s->connector_stops;
-    case PIANO_CPS_EXIT_IBAT_HIGH: return &s->battery_current_stops;
-    default: return 0;
-    }
-}
-
-static int restart_margin(const PianoCpSys *y, const PianoCpState *s)
-{
-    if ((s->connector_stops || s->safety_stops) && y->t_conn_dc >= 450) return 0;
-    if ((s->battery_temp_stops || s->safety_stops) && (y->t_cool_dc < 100 || y->t_warm_dc >= 10 * (PIANO_CPS_TBAT_MAX - 2))) return 0;
-    if (s->battery_temp_stops && y->t_warm_dc >= PUMP_ROUTE_COOLED_DC) return 0;
-    if ((s->battery_current_stops || s->safety_stops) &&
-        y->ibat_a_ma + y->ibat_b_ma > (int32_t)PIANO_CPS_IBAT_MAX_MA - IBAT_HEADROOM_MA) return 0;
-    return 1;
+    PianoSkinStage stage = s->skin_stage;
+    return piano_cp_wired_limit(piano_skin_level(&stage, 0, 0, y->display_dark));
 }
 
 void piano_cp_init(PianoCpState *s)
@@ -370,9 +350,13 @@ static void finish(Ctx *x)
     const int replugged = s->active_attach != x->sys->attach_seq;
     const int clean = why == PIANO_CPS_EXIT_SLEEP || why == PIANO_CPS_EXIT_HEALTH || why == PIANO_CPS_EXIT_LOAN ||
                       s->full || (why == PIANO_CPS_EXIT_DETACH && !same_source) || replugged;
-    uint8_t *strikes = guard_strikes(s, why);
+    /* The SC8541's own protection turned the stage off, or the stage turned itself off: X4595-4600, armed again with every
+     * protection on, five times an attach. A register that cannot be trusted is another matter (terminal below). */
     const int chip = s->read_failure == 2 || why == PIANO_CPS_EXIT_OPEN_FAIL || why == PIANO_CPS_EXIT_STALL ||
-                     why == PIANO_CPS_EXIT_WATCHDOG || (why == PIANO_CPS_EXIT_PUMP_FAULT && !s->exit_faults);
+                     why == PIANO_CPS_EXIT_WATCHDOG ||
+                     (why == PIANO_CPS_EXIT_PUMP_FAULT && !(s->exit_faults & ~(uint32_t)PIANO_CP_FAULT_HW));
+    /* the battery left its temperature row, or is full for the warm one: the gate opens again with the temperature */
+    const int heat = why == PIANO_CPS_EXIT_TBAT || (why == PIANO_CPS_EXIT_TAPER && s->warm_full);
     const int total = chip || s->read_failure || why == PIANO_CPS_EXIT_ENABLE_FAIL || why == PIANO_CPS_EXIT_BUCK ||
                       (why == PIANO_CPS_EXIT_START_FAIL && !s->errors) || why == PIANO_CPS_EXIT_SOURCE_LOST ||
                       (why == PIANO_CPS_EXIT_DETACH && same_source);
@@ -380,21 +364,15 @@ static void finish(Ctx *x)
     if (!clean && chip && s->chip_errors < PIANO_CPS_I2C_ERRORS_MAX) ++s->chip_errors;
     /* A session that carried current leaves no source errors behind; the chip's own count stays for the attach. */
     if (s->delivered || why == PIANO_CPS_EXIT_ERRORS) s->total_errors = s->chip_errors;
-    if (same_source && why == PIANO_CPS_EXIT_TBAT) s->battery_temp_stops = 1;
-    if (same_source && why == PIANO_CPS_EXIT_SAFETY) s->safety_stops = 1;
-    int guard_latched = 0;
-    if (same_source && strikes) {
-        if (*strikes < GUARD_STOP_LIMIT) ++*strikes;
-        guard_latched = *strikes >= GUARD_STOP_LIMIT;
-    }
-    const int terminal = !replugged && (guard_latched || s->chip_errors >= PIANO_CPS_I2C_ERRORS_MAX ||
-        why == PIANO_CPS_EXIT_AUTH_LOST || why == PIANO_CPS_EXIT_CELL_OCP ||
-        why == PIANO_CPS_EXIT_LOST || why == PIANO_CPS_EXIT_STUCK ||
-        ((why == PIANO_CPS_EXIT_PUMP_FAULT || why == PIANO_CPS_EXIT_BUS_HIGH) && s->exit_faults));   /* a protection flag, or 11 V */
+    /* X3278, 4366, 4530, 4627: the authorization lost, 7 A or 11 V on the bus, a pack over its stock gauge threshold */
+    const int terminal = !replugged && (s->chip_errors >= PIANO_CPS_I2C_ERRORS_MAX ||
+        why == PIANO_CPS_EXIT_AUTH_LOST || why == PIANO_CPS_EXIT_LOST || why == PIANO_CPS_EXIT_STUCK ||
+        ((why == PIANO_CPS_EXIT_BUS_HIGH || why == PIANO_CPS_EXIT_CELL_OCP) && s->exit_faults) ||
+        (why == PIANO_CPS_EXIT_PUMP_FAULT && (s->exit_faults & ~(uint32_t)PIANO_CP_FAULT_HW)));
     s->req_word = 0; s->prev_req_word = 0; s->req_mv = 0; s->req_ma = 0; s->taper_polls = 0; s->stall_polls = 0;
     s->active_src = PIANO_CPS_SRC_NONE;
     s->mca_authority = s->buck_step = 0;
-    s->start_sent = 0; s->busocp_set = 0; s->busocp_ma = 0; s->tries = 0; s->start_tries = 0; s->ocp_strikes = 0;
+    s->start_sent = 0; s->busocp_set = 0; s->busocp_ma = 0; s->tries = 0; s->start_tries = 0;
     s->ibat_target_ma = s->ibus_target_ma = 0;
     s->derate_ma = PIANO_CPS_STAGE_IBUS_MA;
     if (terminal) {
@@ -403,10 +381,7 @@ static void finish(Ctx *x)
     } else {
         set_state(x, PIANO_CPS_IDLE);
         if (s->full && !replugged) pump_route_full(&s->route, x->sys->soc_pct);
-        else if (!clean) {
-            if (why == PIANO_CPS_EXIT_ENTRY_EXHAUSTED) s->route.exhausted = 1;
-            pump_route_failed(&s->route, x->now);
-        }
+        else if (!clean && !heat) pump_route_failed(&s->route, x->now);
     }
 }
 
@@ -479,25 +454,33 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
     if (!d->present) return PIANO_CPS_EXIT_LOST;
     if (y->health_hold) return PIANO_CPS_EXIT_HEALTH;
     if (y->done) {x->s->full = 1; return PIANO_CPS_EXIT_TAPER;}
-    if (thermal_limit(y, s) <= 1500u) return PIANO_CPS_EXIT_SAFETY;
-    if (y->safety_stop) return PIANO_CPS_EXIT_SAFETY;
-    if (!y->gauges_valid || !y->cells_valid) return PIANO_CPS_EXIT_GAUGE;
-    if (dc_floor(y->t_cool_dc) < PIANO_CPS_TBAT_MIN || y->t_warm_dc >= 10 * PIANO_CPS_TBAT_MAX)
-        return PIANO_CPS_EXIT_TBAT;
-    if (!y->conn_valid || dc_ceil(y->t_conn_dc) >= PIANO_CPS_CONN_MAX_C) return PIANO_CPS_EXIT_CONN;
-    if (iabs(y->ibat_a_ma) >= PIANO_CPS_CELL_OCP_MA || iabs(y->ibat_b_ma) >= PIANO_CPS_CELL_OCP_MA) return PIANO_CPS_EXIT_CELL_OCP;
-    if (y->ibat_a_ma + y->ibat_b_ma > (int32_t)PIANO_CPS_IBAT_MAX_MA) return PIANO_CPS_EXIT_IBAT_HIGH;
-    {
+    if (y->gauges_valid && y->cells_valid) {
+        /* before the policy's own stops: at 55 degC and at the warm float both say so, and the temperature is the reason */
+        if (dc_floor(y->t_cool_dc) < PIANO_CPS_TBAT_MIN || y->t_warm_dc >= 10 * PIANO_CPS_TBAT_MAX) return PIANO_CPS_EXIT_TBAT;
         PianoChargeCpInput ci = {0};
         profile_input(y, s, &ci);
         piano_charge_cp_select_profile(&ci, &x->s->curve);
-        if (y->vbat_max_mv > cell_fv_mv(s)) {x->s->full = 1; return PIANO_CPS_EXIT_TAPER;}
-        if (y->vbat_min_mv < PIANO_CPS_VBAT_MIN_MV) return PIANO_CPS_EXIT_CELL_LOW;
+        if (s->curve.profile == PIANO_CHG_CP_WARM && y->vbat_max_mv > cell_fv_mv(s)) {
+            x->s->warm_full = 1;
+            return PIANO_CPS_EXIT_TBAT;
+        }
     }
-    /* sim (fork B): the gauges' sign checked against the pump: the pump pushing >= 2 A into the cells while they read as a
-     * discharge of more than half of it means the pack currents cannot be trusted (an inverted sign hides the per-pack share) */
-    if (d->switching && adc_has(d, PIANO_CP_ADC_IBAT) && d->adc.ibat_ma >= 2000 && y->cells_valid &&
-        y->ibat_a_ma + y->ibat_b_ma <= -(d->adc.ibat_ma / 2)) return PIANO_CPS_EXIT_GAUGE;
+    if (y->safety_stop) return PIANO_CPS_EXIT_SAFETY;
+    if (!y->gauges_valid || !y->cells_valid) return PIANO_CPS_EXIT_GAUGE;
+    /* The connector from this pass's reading: the policy's own trip (safety_stop) may be a codec cycle behind. */
+    if (!y->conn_valid || piano_contact_hot(y->t_conn_dc * 100, y->board_valid, y->board_mc)) return PIANO_CPS_EXIT_CONN;
+    {
+        /* Both magnitudes, whatever the gauges' sign. X2551-2575: above 9 A either pack, above 7 A pack B (the pump is on pack A's
+         * bus) is stock's gauge over-current and ends the pump for the attach; the rest is tried again. */
+        const int32_t a = iabs(y->ibat_a_ma), b = iabs(y->ibat_b_ma);
+        if (a >= PIANO_CPS_CELL_OCP_MA || b >= PIANO_CPS_CELL_OCP_MA) {
+            if (b > PIANO_CPS_CELL_OCP_MA || a > PIANO_CPS_CELL_FAULT_MA) *faults = PIANO_CP_FAULT_HW;
+            return PIANO_CPS_EXIT_CELL_OCP;
+        }
+    }
+    if (y->ibat_a_ma + y->ibat_b_ma > (int32_t)PIANO_CPS_IBAT_MAX_MA) return PIANO_CPS_EXIT_IBAT_HIGH;
+    if (y->vbat_max_mv > cell_fv_mv(s)) {x->s->full = 1; return PIANO_CPS_EXIT_TAPER;}
+    if (y->vbat_min_mv < PIANO_CPS_VBAT_MIN_MV) return PIANO_CPS_EXIT_CELL_LOW;
     if (adc_has(d, PIANO_CP_ADC_TDIE) && d->adc.tdie_dc >= 10 * PIANO_CPS_TDIE_EXIT) return PIANO_CPS_EXIT_TDIE;
     if (d->faults & PIANO_CP_FAULT_BUS) {*faults = d->faults; return PIANO_CPS_EXIT_I2C;}
     if (s->state >= PIANO_CPS_OPENING) {
@@ -518,7 +501,7 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
         return PIANO_CPS_EXIT_CONTRACT;
     if (s->state >= PIANO_CPS_ENABLING && x->now >= s->pps_confirmed_ms + PIANO_CPS_PPS_EXPIRE_MS) return PIANO_CPS_EXIT_CONTRACT;
     if (y->mipps_cleanup_pending) return PIANO_CPS_EXIT_CONTRACT;
-    if (s->total_errors >= PIANO_CPS_ERRORS_MAX) return PIANO_CPS_EXIT_ERRORS;
+    if (s->errors >= PIANO_CPS_ERRORS_MAX) return PIANO_CPS_EXIT_ERRORS;
     return PIANO_CPS_EXIT_NONE;
 }
 
@@ -529,16 +512,15 @@ static uint8_t cell_gate(const Ctx *x)
     const struct piano_cp_in *d = x->drv;
     const PianoCpState *s = x->s;
     if (!y->gauges_valid || !y->cells_valid) return PIANO_CPS_GATE_GAUGES;
-    const unsigned entry = y->soc_entry_max ? umin(y->soc_entry_max, PIANO_CPS_SOC_ENTRY) : PIANO_CPS_SOC_ENTRY;
-    if (y->soc_pct < 0 || (unsigned)y->soc_pct >= entry) return PIANO_CPS_GATE_SOC;
+    if (y->soc_pct < 0 || (unsigned)y->soc_pct >= PIANO_CPS_SOC_ENTRY) return PIANO_CPS_GATE_SOC;
     if (y->vbat_min_mv < PIANO_CPS_VBAT_MIN_MV || y->vbat_max_mv <= 0 || y->vbat_max_mv > PIANO_CPS_VBAT_START_MAX_MV)
         return PIANO_CPS_GATE_CELL_VOLTS;
-    if (s->cell_zone < PIANO_CPS_TBAT_MIN || y->t_warm_dc >= 10 * PIANO_CPS_TBAT_MAX) return PIANO_CPS_GATE_BATTERY_TEMP;
-    if (!y->conn_valid || dc_ceil(y->t_conn_dc) >= PIANO_CPS_CONN_MAX_C) return PIANO_CPS_GATE_CONNECTOR;
+    if (s->cell_zone < PIANO_CPS_TBAT_MIN || s->hot_hold || s->warm_full) return PIANO_CPS_GATE_BATTERY_TEMP;
+    if (!y->conn_valid || piano_contact_hot(y->t_conn_dc * 100, y->board_valid, y->board_mc)) return PIANO_CPS_GATE_CONNECTOR;
     if (adc_has(d, PIANO_CP_ADC_TDIE) && dc_ceil(d->adc.tdie_dc) >= PIANO_CPS_TDIE_START_MAX) return PIANO_CPS_GATE_DIE_TEMP;
     if (iabs(y->ibat_a_ma) >= PIANO_CPS_CELL_OCP_MA || iabs(y->ibat_b_ma) >= PIANO_CPS_CELL_OCP_MA ||
         y->ibat_a_ma + y->ibat_b_ma > (int32_t)PIANO_CPS_IBAT_MAX_MA) return PIANO_CPS_GATE_CELL_CURRENT;
-    return restart_margin(y, s) ? PIANO_CPS_GATE_OPEN : PIANO_CPS_GATE_RETRY;
+    return PIANO_CPS_GATE_OPEN;
 }
 
 /* the start gates (IDLE -> BUCK_HOLD): the first that does not hold, or PIANO_CPS_GATE_OPEN. The attachment's own history
@@ -561,7 +543,7 @@ static uint8_t input_gate(Ctx *x)
     const uint8_t cell = cell_gate(x);
     if (cell) return cell;
     const uint32_t start = piano_cp_start_mv(y->vbat_max_mv);
-    if (!start || source_ibus_budget(y, d, start) < 500u + SOURCE_HEADROOM_MA + 2u * OPEN_IBUS_MA || y->apdo_min_mv > start || y->apdo_max_mv < start) return PIANO_CPS_GATE_SOURCE;
+    if (!start || source_ibus_budget(y, d, start) < SOURCE_HEADROOM_MA + 2u * OPEN_IBUS_MA || y->apdo_min_mv > start || y->apdo_max_mv < start) return PIANO_CPS_GATE_SOURCE;
     const uint32_t target = piano_cp_ibat_target(y, d, s, 0, start);   /* selects the profile, and with it the cells' float */
     if (y->vbat_max_mv > cell_fv_mv(s)) return PIANO_CPS_GATE_CELL_VOLTS;
     return target > 1500u ? PIANO_CPS_GATE_OPEN : PIANO_CPS_GATE_TARGET;
@@ -640,7 +622,9 @@ static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
     const uint32_t source = request_budget(x, s->req_mv);
     const uint32_t budget = source > SOURCE_HEADROOM_MA ? source - SOURCE_HEADROOM_MA : 0;
     if (y->vbat_max_mv >= 4480) s->parallel_done = 1;
-    const int parallel = !cv && !s->parallel_done && (s->curve.ffc || target >= 9000);
+    /* Beside a third-party source's 4.1 A the buck stays off (E1085-1114: 7.5 A into the cells, 0 on the USB path): its share would
+     * come out of the pump's, at the buck's lower efficiency. */
+    const int parallel = !cv && !s->parallel_done && ((s->curve.ffc && x->drv->mipps_verified) || target >= 9000);
     const uint32_t live = y->buck_ibus_valid && y->buck_ibus_ma > 0 ? (uint32_t)y->buck_ibus_ma : 0;
     const uint32_t pump = x->drv->adc.ibus_ma > 0 ? (uint32_t)x->drv->adc.ibus_ma : 0;
     const uint32_t combined = pump + live;
@@ -701,7 +685,9 @@ static int regulate(Ctx *x, int cv)
     if (!at_cv || ibat < 0 || ibat >= threshold) s->taper_polls = 0;
     else ++s->taper_polls;
     if (target <= 1500 || s->taper_polls >= PIANO_CPS_TAPER_POLLS) {
-        s->full = s->taper_polls >= PIANO_CPS_TAPER_POLLS;
+        const int end = s->taper_polls >= PIANO_CPS_TAPER_POLLS;
+        if (end && s->curve.profile == PIANO_CHG_CP_WARM) s->warm_full = 1;   /* full for 4060 mV, not for the battery */
+        else s->full = (uint8_t)end;
         begin_exit(x, PIANO_CPS_EXIT_TAPER, 0);
         return 0;
     }
@@ -711,13 +697,6 @@ static int regulate(Ctx *x, int cv)
     x->p->ibat_target_ma = target;
     x->p->ibus_target_ma = ibus_target;
     busocp(x, ibus_target);
-    /* one pack well above its share, two polls in a row */
-    const int32_t share = (int32_t)(target / 2u) + CELL_SOFT_MARGIN_MA;
-    if (iabs(y->ibat_a_ma) > share || iabs(y->ibat_b_ma) > share) {   /* sim (fork B): the magnitude, whatever the gauges' sign */
-        if (++s->ocp_strikes >= CELL_SOFT_STRIKES) {begin_exit(x, PIANO_CPS_EXIT_CELL_OCP, 0); return 0;}
-    } else {
-        s->ocp_strikes = 0;
-    }
     /* the current does not rise: the pump switches and carries next to nothing (2026-11-24: a source stuck at 100 mA) */
     if (cv || at_cv || ibus_target < STALL_TARGET_MA || d->adc.ibus_ma >= OPEN_IBUS_MA) s->stall_polls = 0;
     else if (++s->stall_polls >= STALL_POLLS) {begin_exit(x, PIANO_CPS_EXIT_STALL, 0); return 0;}
@@ -775,7 +754,7 @@ int piano_cp_start_gate(const PianoCpSys *sys, const struct piano_cp_in *drv, co
     if (st->state != PIANO_CPS_IDLE) return st->state == PIANO_CPS_LATCHED ? PIANO_CPS_GATE_LATCHED : PIANO_CPS_GATE_RUNNING;
     PianoCpState copy = *st;
     sample_cell_zone(sys, &copy);
-    sample_skin(sys, &copy);
+    sample_heat(sys, &copy);
     PianoCpPlan plan;
     zero(&plan, sizeof plan);
     Ctx x = {sys, drv, &copy, &plan, sys->now_ms};
@@ -795,7 +774,7 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
     Ctx x = {sys, drv, s, p, sys->now_ms};
     const uint64_t now = sys->now_ms;
     sample_cell_zone(sys, s);
-    sample_skin(sys, s);
+    sample_heat(sys, s);
     /* a new attach clears the latch and the fault count */
     if (!s->attach_known || sys->attach_seq != s->attach_seq || !sys->attached || sys->sleep_pending || !sys->awake)
         zero(&s->curve, sizeof s->curve);
@@ -812,7 +791,6 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
         s->attach_known = 1;
         s->attach_seq = sys->attach_seq;
         s->total_errors = s->chip_errors = 0;
-        s->connector_stops = s->battery_temp_stops = s->battery_current_stops = s->safety_stops = 0;
         zero(&s->route, sizeof s->route);
         if (was_latched && !drv->lost) {set_state(&x, PIANO_CPS_IDLE); p->events |= PIANO_CPS_EV_UNLATCHED;}
     }
@@ -838,8 +816,9 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
     }
     if (s->state >= PIANO_CPS_OPENING && s->state <= PIANO_CPS_CV && drv->switching && adc_has(drv, PIANO_CP_ADC_IBUS) &&
         drv->adc.ibus_ma >= PUMP_ROUTE_DELIVER_MA) {
+        if (!s->delivered) s->opened_ms = now;
         s->delivered = 1;
-        pump_route_delivered(&s->route, now);
+        pump_route_delivered(&s->route, now, now >= s->opened_ms + PUMP_ROUTE_STEADY_MS);
     }
     uint32_t faults = 0;
     if (in_session(s->state)) {
@@ -863,11 +842,10 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
         if (s->gate == PIANO_CPS_GATE_OPEN) {
             const uint32_t source[3] = {sys->apdo_min_mv, sys->apdo_max_mv, sys->apdo_ma};
             pump_route_open(&s->route, source);
-            s->battery_temp_stops = s->safety_stops = 0;
             s->rose = s->reenable = s->full = s->delivered = 0;
             s->walk_ms = 0;
             set_state(&x, PIANO_CPS_BUCK_HOLD);
-            s->errors = 0; s->tries = 0; s->start_tries = 0; s->ocp_strikes = 0; s->start_sent = 0;
+            s->errors = 0; s->tries = 0; s->start_tries = 0; s->start_sent = 0;
             s->req_word = 0; s->prev_req_word = 0; s->req_mv = 0; s->exit_reason = 0; s->exit_faults = 0;
             s->active_src = sys->src_kind;
             s->active_attach = sys->attach_seq;
@@ -879,7 +857,9 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
             s->pps_confirmed_ms = s->pps_sent_ms = 0;
             s->derate_ma = PIANO_CPS_STAGE_IBUS_MA;
             const uint32_t budget = source_ibus_budget(sys, drv, piano_cp_start_mv(sys->vbat_max_mv));
-            const uint32_t reserve = 500u + SOURCE_HEADROOM_MA;
+            /* parallel_target takes the buck's real share out of the budget step by step: nothing is reserved for a share that
+             * is not running. */
+            const uint32_t reserve = SOURCE_HEADROOM_MA;
             s->busocp_set = 0;
             s->initial_ibus_ma = umin(PIANO_CPS_STAGE_IBUS_MA, budget > reserve ? budget - reserve : 0);
             busocp(&x, s->initial_ibus_ma);

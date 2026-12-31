@@ -70,7 +70,7 @@ extern "C" {
 #define PIANO_CP_KICK_LATE_MS    2500u   /* a kick later than this is a fault (CHG_EN off) */
 #define PIANO_CP_GUARD_MS         500u   /* CHG_EN read-back latency after a stop */
 #define PIANO_CP_MAX_BUS_ERRORS     3u
-#define PIANO_CP_TDIE_START_MAX_C  115   /* with the session's conservative round-up */
+#define PIANO_CP_TDIE_START_MAX_C  125   /* stock die_temp_max: no lower limit of our own for a start */
 
 /* encoders (the register value of a threshold) */
 #define PIANO_CP_ENC_BATOVP(mv)  ((uint8_t)(((mv) - 3840u) / 10u))

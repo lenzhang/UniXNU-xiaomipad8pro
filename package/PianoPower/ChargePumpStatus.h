@@ -49,7 +49,7 @@ inline void pumpStatusText(char *buf, size_t cap, const PumpStatus &v, const Pia
     }
   if (!any) put("%s", "none");
   // the last failure as the pump measured it, and the next try
-  if (s.route.fell_back || s.route.exhausted)
+  if (s.route.fell_back || pump_route_spent(&s.route))
     put(" fail=%dmV/%dmA@%umV tries=%u%s", s.fail_vbus_mv, s.fail_ibus_ma, s.fail_set_mv, s.route.attempts,
         s.route.delivered ? "(delivered)" : "");
   const uint64_t due = s.route.delivered || s.route.attempts ? s.route.next_ms : s.route.stable_seen ? s.route.stable_ms + PUMP_ROUTE_FIRST_MS : 0;

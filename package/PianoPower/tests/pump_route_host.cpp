@@ -174,16 +174,26 @@ struct Rig : Bench {
   void plug() {plugged = connected = true; port.attached = port.sourceSeen = true; bus = 5000; ++attach; attachedAt = now; if (vendor) rdo = kVendorRdo; else rdo = fixedRdo(1, 3000);}
 };
 
-// The bus falls with the cable in: a source reset. The buck's 9 V carries on, and the pump comes back from it: from a decoded
-// contract directly, from the firmware list's only once that is taken back to 5 V (the pump cannot start from it).
+// The bus falls with the cable in: a source reset. The pump comes back at once, twice; the third in a row leaves the input to the
+// buck's 9 V, and the pump comes back from it: from a decoded contract directly, from the firmware list's only once that is taken
+// back to 5 V (the pump cannot start from it).
 static void droop() {
   for (const bool vendor : {false, true}) {
     scene = vendor ? "droop, 9 V from the list" : "droop, decoded 9 V";
     Rig r(xiaomi67(), vendor);
-    CHECK(r.toCC());
+    size_t from = 0;
+    for (unsigned n = 1; n <= 2; ++n) {
+      CHECK(r.toCC(20000) && r.starts == n);
+      r.run(5000);
+      r.dropped = true; r.step(); r.dropped = false;
+      CHECK(r.s.exit_reason == PIANO_CPS_EXIT_SOURCE_LOST && r.idle());
+      const uint64_t off = r.now;
+      CHECK(r.toCC(20000) && r.startedAt <= off + 6000);   // no wait of ours
+    }
+    CHECK(r.starts == 3);
     r.run(20000);
-    CHECK(r.s.state == PIANO_CPS_CC && r.starts == 1);
-    const size_t from = r.writes.size();
+    CHECK(r.s.state == PIANO_CPS_CC && r.starts == 3);
+    from = r.writes.size();
     r.dropped = true;
     r.step();
     CHECK(r.s.state == PIANO_CPS_STOPPING && r.p.out.action == PIANO_CP_ACT_STOP && r.s.exit_reason == PIANO_CPS_EXIT_SOURCE_LOST);
@@ -191,13 +201,13 @@ static void droop() {
     CHECK(r.idle());
     const uint64_t lost = r.now;
     CHECK(r.until([&] {return r.link.st.hv == PIANO_CHG_HV_ON;}, 25000) && r.bus == 9000);   // no gap: 9 V until the slot
-    CHECK(r.starts == 1 && r.s.gate == PIANO_CPS_GATE_RETRY);
+    CHECK(r.starts == 3 && r.s.gate == PIANO_CPS_GATE_RETRY);
     const uint64_t raised = r.now;
-    CHECK(r.toCC(60000) && r.starts == 2);
-    CHECK(r.startedAt >= lost + 28000 && r.startedAt <= lost + 45000 && r.startedAt > raised);
+    CHECK(r.toCC(60000) && r.starts == 4);
+    CHECK(r.startedAt >= lost + 28000 && r.startedAt <= lost + 60000 && r.startedAt > raised);
     if (vendor) CHECK(r.count(PIANO_CHG_PD_FIXED, from) >= 3 && !r.barrierFails);           // 5 V, 9 V, 5 V
-    r.run(30000);
-    CHECK(r.s.state == PIANO_CPS_CC && r.starts == 2);
+    r.run(70000);
+    CHECK(r.s.state == PIANO_CPS_CC && r.starts == 4 && !r.s.route.quick);   // a steady minute starts the quick tries over
   }
 }
 
@@ -218,22 +228,28 @@ static void unplug() {
   CHECK(r.toCC(30000) && r.starts == 2 && r.startedAt <= at + 15000);
 }
 
-// The battery reaches 45 C again and again. The pump leaves each time, waits until it is under 40 C, and always comes back.
+// The battery reaches 55 C again and again. The pump leaves each time, waits until it is under 53 C, and always comes back; below
+// 55 it never leaves.
 static void warm() {
   scene = "warm hold and cooling";
   Rig r(xiaomi67());
   for (unsigned round = 1; round <= 5; ++round) {
     CHECK(r.toCC(120000) && r.starts == round);
     r.run(3000);
-    r.warmDc = 450;
+    for (int dc : {420, 450, 480, 500, 549}) {
+      r.warmDc = dc;
+      r.run(2000);
+      CHECK(r.s.state == PIANO_CPS_CC && r.starts == round);
+    }
+    r.warmDc = 550;
     r.step();
     CHECK(r.p.out.action == PIANO_CP_ACT_STOP && r.s.exit_reason == PIANO_CPS_EXIT_TBAT);
-    for (int dc : {449, 429, 400}) {
+    for (int dc : {549, 540, 530}) {
       r.warmDc = dc;
       r.run(40000);
       CHECK(r.s.state == PIANO_CPS_IDLE && r.starts == round && !r.d.switching);
     }
-    r.warmDc = 399;
+    r.warmDc = 529;
   }
   CHECK(r.toCC(120000));
   scene = "cold";
@@ -268,29 +284,38 @@ static void recharge() {
   CHECK(r.toCC(30000) && r.starts == 2);
 }
 
-// A source that never carries: the first session and three more, 30, 120 and 480 s after its 9 V was up. Another APDO starts over.
+// A pump that never enables: three sessions at once, then from the 9 V 30, 120, 480 s after it was up and every 480 s, eleven in
+// all. Another APDO starts over.
 static void slots() {
-  scene = "a source that never carries";
+  scene = "a pump that never enables";
   Rig r(xiaomi67());
-  r.sourceMa = 100;
+  r.pumpEnables = false;
   std::vector<uint64_t> at;
   unsigned seen = 0;
   uint64_t up = 0;
   for (const uint64_t end = r.now + 3600000; r.now < end;) {
     r.step();
     if (r.starts != seen) {seen = r.starts; at.push_back(r.now);}
-    if (!up && seen == 1 && r.link.st.hv == PIANO_CHG_HV_ON) up = r.now;
+    if (!up && seen == 3 && r.link.st.hv == PIANO_CHG_HV_ON) up = r.now;
   }
-  CHECK(at.size() == 4 && up);
-  if (at.size() == 4) {
-    const auto near = [&](uint64_t t, uint64_t ms) {return t >= up + ms && t <= up + ms + 25000;};
-    CHECK(near(at[1], 30000) && near(at[2], 120000) && near(at[3], 480000));
+  CHECK(at.size() == 11 && up);
+  if (at.size() == 11) {
+    const auto near = [&](uint64_t t, uint64_t ms) {return t >= up + ms && t <= up + ms + 45000;};
+    CHECK(at[2] - at[0] < 60000 && near(at[3], 30000) && near(at[4], 120000) && near(at[5], 480000));
+    for (unsigned i = 6; i < 11; ++i) CHECK(at[i] - at[i - 1] >= 440000 && at[i] - at[i - 1] <= 520000);
   }
   CHECK(r.s.state == PIANO_CPS_IDLE && r.bus == 9000 && r.link.st.hv == PIANO_CHG_HV_ON && r.s.gate == PIANO_CPS_GATE_EXHAUSTED);
-  r.sourceMa = 6000;
+  r.pumpEnables = true;
   r.ch.fw[5][2] = 3000;
   r.d.mipps_verified = 1;
-  CHECK(r.toCC(120000) && r.starts == 5);
+  CHECK(r.toCC(120000) && r.starts == 12);
+  scene = "a source that stays at 100 mA";
+  Rig low(xiaomi67());
+  low.sourceMa = 100;
+  low.run(1800000);                     // five failures of the stage: latched until a replug, the 9 V charges on
+  CHECK(low.starts == 5 && low.s.state == PIANO_CPS_LATCHED && low.bus == 9000 && low.link.st.hv == PIANO_CHG_HV_ON);
+  low.pull(); low.run(3000); low.sourceMa = 6000; low.plug();
+  CHECK(low.toCC(30000));
 }
 
 // The walk. A cable or a source that reads low gets a higher request, counted and bounded.
@@ -311,10 +336,7 @@ static void walk() {
   low.stuckMv = 7000;
   CHECK(low.until([&] {return low.handbacks == 1;}, 30000) && low.s.exit_reason == PIANO_CPS_EXIT_ENTRY_EXHAUSTED && !low.enables);
   low.stuckMv = 0;
-  low.run(1200000);
-  CHECK(low.starts == 1 && low.bus == 9000);   // not with these capabilities again
-  low.pull(); low.run(3000); low.plug();
-  CHECK(low.toCC(30000));
+  CHECK(low.toCC(30000) && low.starts == 2);   // the bus rises now: the next try is not refused
 }
 
 // An enable that does not take is stopped, proven off and repeated from the window, three times.

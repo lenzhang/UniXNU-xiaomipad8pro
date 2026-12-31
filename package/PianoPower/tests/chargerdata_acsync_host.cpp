@@ -59,6 +59,8 @@ struct Policy {
     in.t_ntc_dc = 300;
     in.t_chgr_dc = chgrDc;
     in.t_conn1_dc = conn1Dc;
+    in.contact_mc[0] = conn1Dc * 100; in.contact_mc[1] = conn2Dc * 100;
+    in.contact_ms[0] = in.contact_ms[1] = now; in.contact_round = uint32_t(now);
     in.t_conn2_dc = conn2Dc;
     in.soc_max_pct = soc;
     in.soc_min_pct = soc > 0 ? soc - 1 : 0;
@@ -201,7 +203,7 @@ static void testChargerHoldsFromPlan()
   p.icl_why = PIANO_CHG_ICL_CONN;
   mapChargerHolds(v, s, p);
   CHECK(v.slowThermal && v.holdThermal);
-  p.icl_why = PIANO_CHG_ICL_CHGR;
+  p.icl_why = PIANO_CHG_ICL_CONN;
   mapChargerHolds(v, s, p);
   CHECK(v.slowThermal && v.holdThermal);
   p.icl_why = PIANO_CHG_ICL_RP;
@@ -257,7 +259,7 @@ static void testChargerDataFromPolicy()
   d = chargerData(p.values());
   CHECK(d.isCharging && d.notChargingReason == 0);
 
-  // a connector at 61 degC: the input at 100 mA. Charging still: SlowChargingReason thermal; not charging: NotChargingReason thermal
+  // a connector at 61 degC: charging off, the input at 100 mA: NotChargingReason thermal
   Policy t;
   t.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2;
   for (int i = 0; i < 4; ++i) t.step();
@@ -267,23 +269,20 @@ static void testChargerDataFromPolicy()
   t.step();
   CHECK(t.plan.icl_why == PIANO_CHG_ICL_CONN && t.icl == 100);
   BatteryValues v = t.values();
-  CHECK(v.charging);
-  d = chargerData(v);
-  CHECK(d.isCharging && d.slowChargingReason == kSlowChargingThermal && d.notChargingReason == 0);
-  v.charging = false;   // 100 mA does not cover the system: the packs take nothing
+  CHECK(!v.charging && !t.enable);   // stock stops the charging on a hot connector
   d = chargerData(v);
   CHECK(!d.isCharging && d.notChargingReason == kNotChargingThermal);
-  // both below 50: released, no reason
+  // both below 55: released, no reason
   t.conn1Dc = 400;
   t.step();
   CHECK(t.plan.icl_why != PIANO_CHG_ICL_CONN);
   CHECK(chargerData(t.values()).slowChargingReason == 0);
-  // the charger at 85 degC: 500 mA at most
+  // the charger at 86 degC guards itself: no limit of ours, no reason
   t.boardValid |= PIANO_CHG_IN_CHGR;
   t.chgrDc = 860;
   t.step();
-  CHECK(t.plan.icl_why == PIANO_CHG_ICL_CHGR && t.icl == 500);
-  CHECK(chargerData(t.values()).slowChargingReason == kSlowChargingThermal);
+  CHECK(t.plan.icl_why != PIANO_CHG_ICL_CONN && t.icl > 500);
+  CHECK(chargerData(t.values()).slowChargingReason == 0);
 
   // an SDP computer port: the 500 mA row, charging slowly for the port's sake
   Policy u;

@@ -8,8 +8,8 @@
 //   2. the skin's touch safety (machdep.piano_cpufreq_skin_policy, root 0/1; boot default piano-cpufreq-skin-policy, 1): 1 = the curve
 //      below as the limiting skin curve in every Energy Mode, instead of the stock comfort scenes (Perf.h SceneCaps: normal steps
 //      from 37 C, nolimits at 51 C); 0 = those scenes exactly as before;
-//   3. the battery (machdep.piano_cpufreq_battery_guard, root 0/1; boot default piano-cpufreq-battery-guard, 1): BatteryGuard below,
-//      after PianoPower's charge-current warm band (ChargePolicy.c piano_charge_fcc_warm: 1000 mA from 42 C, 500 mA from 45 C).
+//   3. the battery (machdep.piano_cpufreq_battery_guard, root 0/1; boot default piano-cpufreq-battery-guard, 1): BatteryGuard below.
+//      It lowers the CPU and the GPU only; the charge current follows the stock battery rows (charging-policy.md, section 33).
 //
 // The skin curve uses the enclosure-side quiet thermistor plus 2 C (Perf.h envelopeSkin):
 //   below 42 C: no skin cap (the whole table: 3532.8 / 4320 MHz, the silicon rule on top);
@@ -76,10 +76,9 @@ class EnvelopeCap {
 // ------------------------------------------------------------------------------------------------- the battery guard
 // The battery's temperature: the warmest fresh reading of PianoThermal's own ADC battery thermistor (the virtual skin's battery input)
 // and PianoPower's PianoCharge BatteryTempDeciC (the warmest of the two packs' gauges, that thermistor and the charger firmware's
-// 0x202a: the reading the charging policy derates by), each in -40..125 C. Li-ion practice (JEITA: the standard charging range ends
-// at 45 C; the stock MCA buck table lowers the float to 4060 mV and the current from 48 C and stops charging at 55 C) and the
-// owner's order "charge current first, then performance":
-//   - 42 C: PianoPower's warm band, charge current at most 1000 mA (500 mA from 45 C); nothing here;
+// 0x202a: the reading the charging policy takes its battery row by), each in -40..125 C. Li-ion practice (JEITA: the standard charging range ends
+// at 45 C; the stock MCA buck table lowers the float to 4060 mV and the current from 48 C and stops charging at 55 C). The guard
+// reads the battery and never writes to the charger, and the charging policy never reads a CPU or GPU limit: no loop between them.
 //   - warm 45 C (left under 43 C): no performance release (ac-strong -> ac-weak, battery-high -> battery-auto: no frequency floor,
 //     the GPU floor with it); the launch pin keeps the skin curve's own rules;
 //   - hot 48 C (left under 45 C): the Low Power cap (machdep.piano_cpufreq_lpm_cap, else the Power Saver caps) in every mode, no

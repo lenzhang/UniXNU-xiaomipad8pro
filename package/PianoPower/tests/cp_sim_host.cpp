@@ -198,7 +198,7 @@ static std::vector<Scenario> scenarios() {
     [](const Stats &) {return std::string("");}, M_NO_WINDOW});
   v.push_back({"APDO folds back to 2 A", 60000, base, [](Run &r, uint64_t t) {attach_at(r, t, 1000); if (t == 30000) r.p.apdo_override_ma = 2000;},
     [](const Stats &) {return std::string("");}, 0});
-  v.push_back({"connector heats above 50 C", 90000, base, [](Run &r, uint64_t t) {attach_at(r, t, 1000); if (t == 20000) r.p.extra_conn_w = 0.6;},
+  v.push_back({"connector heats above 65 C", 90000, base, [](Run &r, uint64_t t) {attach_at(r, t, 1000); if (t == 20000) r.p.extra_conn_w = 1.0;},
     [](const Stats &) {return std::string("");}, M_NO_CONN});
   v.push_back({"die derate at 120 C", 120000, base, [](Run &r, uint64_t t) {attach_at(r, t, 1000); if (t == 20000) r.p.extra_die_w = 1.6;},
     [](const Stats &s) {return s.max_tdie < 125.5 ? std::string("") : "die " + std::to_string(s.max_tdie);}, 0});
@@ -433,7 +433,8 @@ int main(int argc, char **argv) {
       }
     };
     const Stats s = r.go(fault ? 12000 : 5850);
-    CHECK(observed && (fault != 2 || cleared) && s.starts == 1 && s.handbacks == 1 && !s.violations,
+    // a trip of the stage is tried again at once, behind the proof that it was off
+    CHECK(observed && (fault != 2 || cleared) && s.starts == (fault < 2 ? 2 : 1) && s.handbacks == 1 && !s.violations,
           "STOP replay %u flip %d observed %d cleared %d edges %u handbacks %u %s", fault, flip, observed, cleared,
           r.p.enable_edges, s.handbacks, s.v.empty() ? "" : s.v.front().c_str());
   }
@@ -554,7 +555,7 @@ static Stats episode(size_t n, const Sens *x, bool trace, std::string &note) {
           case 2: rr.p.sag_mv = 1500 * e.a; break;
           case 3: rr.p.overshoot_mv = 1000 * e.a; break;
           case 4: rr.p.apdo_override_ma = uint32_t(1000 + 3000 * e.a); break;
-          case 5: rr.p.extra_conn_w = 1.0 * e.a; break;
+          case 5: rr.p.extra_conn_w = 1.5 * e.a; break;
           case 6: rr.p.extra_die_w = 4.0 * e.a; break;
           case 7: rr.p.gauge_forced_invalid[e.a < 0.5 ? 0 : 1] = true; break;
           case 8: rr.p.faults.push_back({(const BusFault[]){BusFault::nak, BusFault::timeout, BusFault::stuck, BusFault::bitflip, BusFault::latency}[int(e.a * 5) % 5],

@@ -17,7 +17,7 @@ inline uint32_t fixedRdo(unsigned object, unsigned ma) {return object << 28 | ma
 inline uint32_t ppsRdo(unsigned object, unsigned mv, unsigned ma) {return object << 28 | (mv / 20) << 9 | ma / 50;}
 inline uint64_t key(uint32_t property, uint32_t value) {return uint64_t(property) << 32 | value;}
 
-struct Options {unsigned hv = 1; bool order = false, caps = false, qc = false, fvHot = false, warmFcc = true;
+struct Options {unsigned hv = 1; bool order = false, caps = false, qc = false, fvHot = false;
                 // the installed daily profile: no 80/75 limit (OWNER-1720), the pump session present
                 bool installed = false;
                 bool canon = false;         // piano-power-pdo-canon
@@ -108,7 +108,7 @@ struct Bench {
     lo.pump = o.installed;
     if (o.installed) {lo.rp = lo.ramp = true; lo.rpMax = 3000;}   // piano-power-rp=1 -ramp=1 -rp-max=3000
     port.ok = port.attached = port.sourceSeen = true; port.cc = 1; port.rpBits = 0x2;   // a 3.0 A Rp (every PD charger)
-    lo.hvOrder = o.order; lo.hvCaps = o.caps; lo.qc = o.qc; lo.fvHot = o.fvHot; lo.warmFcc = o.warmFcc;
+    lo.hvOrder = o.order; lo.hvCaps = o.caps; lo.qc = o.qc; lo.fvHot = o.fvHot;
     lo.stockTable = o.stockTable;
     link.configure(m, lo);
     alerts.sampled(0x1e);
@@ -130,7 +130,7 @@ struct Bench {
       for (unsigned i = 0; i < 7; ++i) for (unsigned k = 0; k < 3; ++k) m.pdo[i][k] = i < ch.n ? ch.fw[i][k] : 0;
     }
     LinkView v; v.nowMs = now; v.chargerPdUp = true; v.chargerPdUpMs = 1; v.willSleep = sleeping; v.wakes = wakes;
-    v.contract = &contract; v.safetyFresh = true; v.cpOff = cpOff; v.dtptValid = alerts.complete(); v.dtpt = alerts.active();
+    v.contract = &contract; v.safetyFresh = true; v.cpOff = cpOff; v.dtpt = alerts.active();
     v.packs = packs; v.packsFresh = packsFresh; v.packsMs = now; v.board = &board; v.skin = &skin;
     if (opt.installed) v.port = &port;
     m.cp_buck_owned = pumpOwns;
@@ -149,9 +149,10 @@ struct Bench {
       CHECK(piano_charge_write_allowed(&link.cfg, w.property, w.value, w.bytes));
       CHECK(piano_mca_write_allowed_for(&m, w.property, w.value, w.bytes));
       if (raise(w)) {
-        // the barrier: reduced currents acknowledged and the input limit read back before any raise, from 5 V
-        const bool ok = link.st.icl_set && link.st.icl_set <= 500 && link.st.fcc_set && link.st.fcc_set <= 500 &&
-                        link.in.icl_ma >= 0 && link.in.icl_ma <= 500 && bus < 6000;
+        // the barrier: the input limit at most the 9 V row's 1600 mA (what the source sold at 5 V), acknowledged and read back
+        // before any raise, from 5 V. The charge current is not part of it (the Linux port lowers the input alone).
+        const bool ok = link.st.icl_set && link.st.icl_set <= (w.property == PIANO_CHG_QC_VOLT ? 1500u : 1600u) &&
+                        link.in.icl_ma >= 0 && uint32_t(link.in.icl_ma) <= link.st.icl_set && bus < 6000;
         CHECK(ok);
         if (!ok) {++barrierFails; if (getenv("FC_DEBUG")) std::printf("  raise %#x=%u icl_set=%u fcc_set=%u in.icl=%d bus=%u hv=%u\n", w.property, w.value, link.st.icl_set, link.st.fcc_set, link.in.icl_ma, bus, link.st.hv);}
         // from a decoded 5 V request, or (2026-12-13, strict_list) from the firmware's list when a PD sink's own request
@@ -186,15 +187,14 @@ struct Bench {
       piano_charge_ack(&link.st, w.property, w.value, 0);
     }
     if (opt.installed) {CHECK(icl <= 3000 && fcc <= 4000 && (bus < 6000 || opt.caps)); return;}   // the 9 V rows' bounds
-    if (bus < 6000) CHECK(icl <= 1600 && fcc <= 1500);
+    if (bus < 6000) CHECK(icl <= 3000 && fcc <= std::max(3000u, icl));
     else if (!opt.caps) CHECK(icl <= 1600 && fcc <= 1500);
     else if (!ch.pd) CHECK(icl <= 1600 && fcc <= (link.st.hv_qc ? 3600u : std::max(2 * icl, 500u)));
     else CHECK(icl <= 2500 && fcc <= 4000);   // 20261130 parity: the stock PD 9 V row min(2 * ICL, 4000)
     // the float: the firmware's 4400; 4060 from 48 C with fv-hot or the caps; the stock 4480 with the caps, at PD 9 V and since
     // 2026-12-07 on a USB 5 V session (no PD) alike
     CHECK(fv == 4400 || ((opt.fvHot || opt.caps) && fv == 4060) || (opt.caps && fv == 4480));
-    if (opt.caps && fv == 4480) CHECK(ch.pd || (bus < 6000 && path() == PIANO_CHG_PATH_USB_5V));
-  }
+      }
   int wire() {
     uint8_t request[PIANO_CONTRACT_REQUEST_MAX];
     const auto n = piano_contract_next(&contract, now, request);

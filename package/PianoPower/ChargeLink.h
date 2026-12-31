@@ -51,7 +51,6 @@ struct LinkOptions {
   bool pump = false;               // the SC8541 answered: the pump session may own the source (cfg.pump)
   bool mippsRequired = false;      // native MiPPS policy requires adapter proof before elevated PD
   bool ownBus = false;             // piano-power-own-bus: our own VBUS (a USB device on the port) is no source (cfg.own_bus)
-  bool warmFcc = true;             // piano-power-warm-fcc: the battery's warm band, 1000 mA from 42 C, 500 mA from 45 C (cfg.warm_fcc)
   bool stockTable = false;         // piano-power-stock-table: v1.6.5's stock tables (cfg.stock_table): the FLOAT 5 V row 1000 mA,
                                    // the JEITA FCC rows, the hot/cold stops without the health mode, the cold float 4500 mV
   bool hvParity = false;           // piano-power-hv-parity: the non-strict fixed 9 V asks on the first qualifying pass
@@ -62,7 +61,8 @@ struct LinkOptions {
 // What the owner knows besides the codec, for one decision.
 struct LinkView {
   const PianoChargeContract *contract = nullptr;
-  bool safetyFresh = false, cpOff = false, dtptValid = false, dtpt = false; // dtpt: a confirmed alert, even if another field is missing
+  bool safetyFresh = false, cpOff = false;   // the pump's control byte: read lately, and off
+  bool dtpt = false;                          // a confirmed pack alarm
   uint64_t nowMs = 0;
   bool chargerPdUp = false;                   // msm/adsp/charger_pd reports up (PianoQrtr.c's servreg listener)
   uint64_t chargerPdUpMs = 0;                 // when it was seen coming up (nowMs's clock; each up again moves it)
@@ -82,6 +82,7 @@ struct LinkView {
   bool mippsCurrent = false;                  // this attachment completed the 5 V exchange and cleanup
   bool cpBuckOwned = false;
   uint16_t cpBuckIclMa = 0, cpBuckFccMa = 0;    // PIANO_CP_REQ_BUCK, while the pump session owns voltage
+  bool displayDark = false;                   // the display is known to be dark (stock's skin rows have a column for it)
 };
 
 struct LinkReadback {
@@ -228,7 +229,6 @@ class ChargeLink {
     cfg.qc = o.strictContract && o.qc ? 1 : 0;
     cfg.fv_hot = o.strictContract && o.fvHot ? 1 : 0;
     cfg.own_bus = o.ownBus ? 1 : 0;
-    cfg.warm_fcc = o.warmFcc ? 1 : 0;
     cfg.stock_table = o.stockTable ? 1 : 0;
     cfg.hv_parity = o.hvParity ? 1 : 0;
     cfg.awake = o.awake ? 1 : 0;
@@ -420,10 +420,11 @@ class ChargeLink {
           (rpMilliamps(v.port->rpBits) == 500 ? PIANO_CHG_T_SDP : PIANO_CHG_T_DCP) : PIANO_CHG_T_FLOAT;
     if (m.board_allowed && m.board_done == 7) x.safety |= PIANO_CHG_SAFE_BOARD;
     if (v.safetyFresh && v.cpOff) x.safety |= PIANO_CHG_SAFE_CP_OFF;
-    if (has(McaLpd) && m.value[McaLpd] == 0) x.safety |= PIANO_CHG_SAFE_LPD_DRY;
-    if (v.safetyFresh && v.dtptValid && !v.dtpt) x.safety |= PIANO_CHG_SAFE_DTPT;
-    if (has(McaLpd) && m.value[McaLpd] != 0) x.faults |= 1;
-    if (v.safetyFresh && v.dtpt) x.faults |= 2;
+    // As the Linux port (xiaomi_mca_wet, its ISC/SOA reads): a wet port and a pack alarm are what a reading says, a reading that failed
+    // is neither. Wet: 5 V charging goes on, no 9 V and no pump. A pack alarm: no charging (2, the policy's faults).
+    if (!has(McaLpd) || m.value[McaLpd] == 0) x.safety |= PIANO_CHG_SAFE_LPD_DRY;
+    if (v.dtpt) x.faults |= 2;   // it stands until a reading clears it (GaugeAlerts.h)
+    else x.safety |= PIANO_CHG_SAFE_DTPT;
     // the gauges only when both packs read (one charger feeds both)
     if (v.packs && v.packsFresh && v.packs[0].ok && v.packs[1].ok) {
       const GaugeReading &a = v.packs[0], &b = v.packs[1];
@@ -501,6 +502,7 @@ class ChargeLink {
         x.t_skin_dc = int16_t(dc);
       }
     }
+    x.display_dark = v.displayDark ? 1 : 0;
   }
 
   // Retain physical edges across missing samples. A generic UCSI command-complete
@@ -816,9 +818,6 @@ class ChargeLink {
       } else {
         const int slot = piano_charge_write_slot(prop);
         if (slot >= 0) st.pending &= uint8_t(~(1u << slot));
-        // An unsent raise of the charge current is no raise in force: the next decision plans the row again, not one
-        // 300 mA thermal step per 30 s from the old value (fcc_target's dwell counts from a write that was planned).
-        if (prop == PIANO_MCA_FCC && m.queue[i].value > st.fcc_set) st.fcc_full = 0;
         // Cancellation is not a firmware refusal. An unsent stop alone
         // creates no right to lift a firmware-owned disable afterwards.
         if (prop == PIANO_CHG_ENABLE && !m.queue[i].value && !disableObligation_) {
@@ -920,11 +919,11 @@ class ChargeLink {
         r.read = m.value[McaChargeEnable];
         r.agrees = r.readable && r.read == int32_t(p.value);
       } else {
-        // the bus voltage request: 9 V counts in 8.0-9.6 V, 5 V below 6 V (the PPS word asks for 9 V)
+        // the bus voltage request: 9 V counts from 7.6 to below 10 V, 5 V below 6 V (the PPS word asks for 9 V)
         r.readable = piano_mca_has(&m, McaBusVoltage) != 0;
         r.read = m.value[McaBusVoltage] / 1000;
         const bool nine = p.property == PIANO_MCA_PPS || p.value == 9000;
-        r.agrees = r.readable && (nine ? r.read >= 8000 && r.read <= 9600 : r.read < 6000);
+        r.agrees = r.readable && (nine ? r.read >= 7600 && r.read < 10000 : r.read < 6000);
       }
       p.armed = false;
     }

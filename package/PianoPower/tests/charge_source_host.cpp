@@ -290,6 +290,7 @@ class PianoPower : public IOService {
   uint32_t fShutdownAsk = 0, fShutdownDone = 0, fPdUpsSeen = 0, fSafetyValid = 1, fConfigRevision = 0, fPsPublishCycles = 0;
   uint64_t fShutdownUntil = 0, fPdUpMs = 0, fPackMs = 0, fCablePoll = 0, fSafetyMs = 0, fChargerEarlyNotedMs = 0, fAcRecheckDue = 0;
   uint8_t fCpCtrl = 0, fCableState = 0xff;
+  struct {const pianodark::Block *block() const {return nullptr;}} fDark;   // the display's state is not known here: lit
   struct Thermal {IOReturn callPlatformFunction(const char *, bool, void *, void *, void *, void *) {return 1;}} *fThermal = nullptr;
   IOPMDriverAssertionID fHoldId = 0;
   uint64_t acknowledged = 0;

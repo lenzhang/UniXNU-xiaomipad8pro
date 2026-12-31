@@ -88,7 +88,6 @@ typedef struct {
     uint32_t service_generation;
     uint8_t attached, physical_sink, awake, sleep_pending;
     uint8_t health_hold;     /* the 80/75 battery-health stop is in force */
-    uint8_t soc_entry_max;   /* the health limit's stop - 3 while it is on (0: 91, the stock gate) */
     /* the source */
     uint8_t src_kind;        /* PIANO_CPS_SRC_* */
     uint32_t apdo_min_mv, apdo_max_mv, apdo_ma;   /* PPS: the APDO the session uses */
@@ -125,10 +124,13 @@ typedef struct {
     uint8_t cells_valid;            /* vbat_min_mv and the two packs' currents read from the gauges (the worker's; the glue
                                      * cannot know them: without them no session starts and a running one ends) */
     int32_t t_cool_dc, t_warm_dc;   /* 0.1 degC */
-    /* the connectors' thermistor (the warmer), 0.1 degC */
+    /* the connectors' thermistors: at least one reads. Stock's own over-heat rule on them, from this pass's reading (piano_contact_hot)
+     * and as the policy holds it (piano_charge_cp_sys: contact_trip, in safety_stop); no other temperature of theirs limits the pump. */
     uint8_t conn_valid;
-    int32_t t_conn_dc;
-    uint8_t skin_valid;
+    uint8_t board_valid;     /* the board's own temperature, for the connector rule */
+    int32_t board_mc;
+    int32_t t_conn_dc;       /* the warmer, for the log */
+    uint8_t skin_valid, display_dark;
     int16_t t_skin_dc;
 } PianoCpSys;
 
@@ -140,8 +142,9 @@ typedef struct {
     uint8_t exit_reason;
     uint32_t exit_faults;
     uint64_t state_ms, next_ms, awake_since_ms, request_ms, stop_ms, walk_ms;
-    uint8_t was_awake, tries, start_tries, ocp_strikes, start_sent, busocp_set;
+    uint8_t was_awake, tries, start_tries, start_sent, busocp_set;
     uint8_t rose, reenable, full, delivered;   /* this session: the bus rose, a stop before another enable, ended full, carried */
+    uint64_t opened_ms;                        /* when this session began to carry current */
     PianoPumpRoute route;                      /* when the next session may start */
     int32_t fail_vbus_mv, fail_ibus_ma;        /* what the pump measured when the last session failed, */
     uint32_t fail_set_mv;                      /* and the voltage asked then */
@@ -158,9 +161,11 @@ typedef struct {
     uint8_t taper_polls;     /* consecutive CV polls with the measured battery current under the taper end */
     uint8_t stall_polls;     /* consecutive CC polls with next to nothing on the bus */
     uint8_t cell_zone, cell_zone_valid, cold_fv;
-    uint8_t skin_stage, parallel_done;
+    PianoSkinStage skin_stage;
+    uint8_t parallel_done;
     uint64_t boost_ms, decrease_ms;
-    uint8_t connector_stops, battery_temp_stops, battery_current_stops, safety_stops;
+    uint8_t hot_hold;        /* 55 degC reached: no pump until below 53, as stock's charging stop */
+    uint8_t warm_full;       /* the cells are at the warm row's 4060 mV: no pump until that row ends (below 46 degC) */
 } PianoCpState;
 
 typedef struct {
@@ -184,9 +189,8 @@ typedef struct {
 #define PIANO_CPS_VBAT_MIN_MV 3450        /* stock min_vbat */
 #define PIANO_CPS_VBAT_START_MAX_MV 4550  /* stock max_vbat */
 #define PIANO_CPS_TBAT_MIN 8              /* the coolest cell's zone from 8 degC (stock: enter >= 8, exit < 8) */
-#define PIANO_CPS_TBAT_MAX 45             /* start below, leave from 45 degC, as the buck's 9 V. Stock goes on to 48 at full current and
-                                           * to 55 at 4520 mA; from 45 our own warm band allows the battery 500 mA */
-#define PIANO_CPS_CONN_MAX_C 50           /* the connectors: our own rule (the buck's above-1.5 A rule) */
+#define PIANO_CPS_TBAT_MAX 55             /* stock's end of charging; up to 48 degC at the full rows, from there the 4520 mA row */
+#define PIANO_CPS_TBAT_RELEASE 53         /* ... and back below this, stock's own release */
 #define PIANO_CPS_TDIE_START_MAX PIANO_CP_TDIE_START_MAX_C
 #define PIANO_CPS_TDIE_DERATE 120         /* from 120 degC: -200 mA a poll, down to 1000 mA */
 #define PIANO_CPS_TDIE_RELEASE 115        /* below: back a quarter as fast */
@@ -195,6 +199,7 @@ typedef struct {
 #define PIANO_CPS_POWER_MW 67000u         /* stock max_power 67000 */
 #define PIANO_CPS_IBAT_MAX_MA 12400u      /* stock ibat_max */
 #define PIANO_CPS_CELL_OCP_MA 7000        /* CP-SPEC cell OCP 7000, one pack, absolute */
+#define PIANO_CPS_CELL_FAULT_MA 9000      /* stock ocp_threshold 9 / 7 A: above it either pack, above 7 A pack B, ends the pump for the attach */
 #define PIANO_CPS_TAPER_IBAT_MA 3000      /* the taper end: measured battery current under this ... */
 #define PIANO_CPS_TAPER_POLLS 4           /* consecutive observations on the final row */
 #define PIANO_CPS_REQ_MIN_MV 6000u
@@ -226,8 +231,8 @@ int piano_cp_goes_first(int gate, uint64_t since_auth_ms);
 static inline int piano_cp_waits(const PianoCpState *s) {return pump_route_waits(&s->route);}
 /* The firmware writes the session may ever make: a PPS word 6000-11000 mV (20 mV steps) at 1000-6000 mA (50 mA steps). */
 int piano_cp_write_allowed(uint32_t property, uint32_t value, uint8_t bytes);
-/* The battery current the session targets: the voltage table of the profile in force (normal, FFC, cold, cool), the skin and
- * connector rows, and the source: twice min(APDO, the budget 6000 verified-and-re-read-after-the-start / 5000 awaiting re-read / 4100 third-party) within 67 W. */
+/* The battery current the session targets: the voltage table of the profile in force (normal, FFC, cold, cool, warm), stock's skin
+ * rows, and the source: twice min(APDO, the budget 6000 verified-and-re-read-after-the-start / 5000 awaiting re-read / 4100 third-party) within 67 W. */
 uint32_t piano_cp_ibat_target(const PianoCpSys *sys, const struct piano_cp_in *drv, PianoCpState *s, int running, uint32_t vbus_mv);
 const char *piano_cp_state_name(int state);
 const char *piano_cp_exit_name(int reason);
@@ -238,8 +243,7 @@ const char *piano_cp_gate_name(int gate);
  * taken, the gauges, the connectors, the health hold; the latch's attach count is the caller's). */
 void piano_charge_cp_sys(const PianoChargeConfig *c, const PianoChargeInput *in, const PianoChargeState *s, PianoCpSys *sys);
 /* The session ended and the pump reads off: the request it left in force is recorded as taken, so the strict buck session's own
- * withdrawal (the reduced-current barrier, then vSafe5V or 5 V QC) runs before anything is raised again, and no 9 V before
- * HV_WAIT_MS. */
+ * withdrawal (the reduced-current barrier, then vSafe5V or 5 V QC) runs before anything is raised again. */
 void piano_charge_cp_handback(PianoChargeState *s, uint32_t word, uint64_t now);
 
 #ifdef __cplusplus

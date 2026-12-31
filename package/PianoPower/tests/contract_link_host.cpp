@@ -48,7 +48,7 @@ struct Integration {
     put(McaType,pd?PIANO_CHG_T_PD:PIANO_CHG_T_SDP);put(McaIcl,iclReadbackOverride<0?int32_t(icl):iclReadbackOverride);put(McaChargeEnable,int32_t(enable));
     put(McaTermVolt,5200);put(McaVerify,0);put(McaTbat,30);put(McaPdState,2);put(McaLpd,0);
     LinkView v;v.nowMs=now;v.chargerPdUp=true;v.chargerPdUpMs=1;
-    v.contract=&contract;v.safetyFresh=true;v.cpOff=true;v.dtptValid=alerts.complete();v.dtpt=alerts.active();
+    v.contract=&contract;v.safetyFresh=true;v.cpOff=true;v.dtpt=alerts.active();
     v.packs=packs;v.packsFresh=true;v.packsMs=now;v.board=&board;
     return v;
   }
@@ -63,7 +63,7 @@ struct Integration {
       if(w.property==PIANO_CHG_PD_FIXED || (w.property==PIANO_CHG_PPS && link.st.hv==PIANO_CHG_HV_ASKED)) {
         if (!(link.st.icl_set && link.st.icl_set<=link.st.transition_ma)) std::fprintf(stderr,"barrier now=%llu prop=%x value=%u hv=%u set=%u transition=%u read=%u pending=%u valid=%u observing=%u bus=%u rdo=%x\n",(unsigned long long)now,w.property,w.value,link.st.hv,link.st.icl_set,link.st.transition_ma,icl,link.st.pending,contract.valid,contract.notify_pending,bus,rdo);
         assert(link.st.icl_set && link.st.icl_set<=link.st.transition_ma);
-        assert(link.st.fcc_set && link.st.fcc_set<=500);
+        assert(link.st.fcc_set);
         assert(link.in.icl_ma>=0 && uint32_t(link.in.icl_ma)<=link.st.transition_ma); // independent readback, not the ACK cache
         assert(!(link.st.pending & ((1u<<PIANO_CHG_S_ICL)|(1u<<PIANO_CHG_S_FCC))));
         ++voltageRequests;
@@ -113,7 +113,7 @@ struct Integration {
       assert(wire()>=0);
       if(duringGap && !piano_contract_fresh(&contract,now)) {
         const auto requests=voltageRequests;decide();
-        assert(icl<=100 && voltageRequests==requests); // no extra 9V or 5V request during bounded validation
+        assert(icl<=1600 && voltageRequests==requests); // no extra 9V or 5V request during bounded validation
       }
     }
     assert(contract.seq==seq+1 && contract.status_valid && bool(contract.valid)==pd);
@@ -405,11 +405,11 @@ int main() {
   Integration unknown; unknown.alerts.isc[1]=255;unknown.alerts.sampled(0x1e);
   unknown.observe();unknown.decide();
   for(unsigned i=0;i<12;++i)unknown.tick();
-  assert(!unknown.voltageRequests && unknown.fcc<=500 && unknown.bus==5000 && unknown.enable==1);
+  assert(unknown.voltageRequests==1 && unknown.bus==9000 && unknown.enable==1);   // 255 is no level: no alarm, no limit
   unknown.alerts.isc[0]=3;unknown.alerts.sampled(2);unknown.tick();
-  assert(!unknown.enable && unknown.link.plan.why_off==PIANO_CHG_OFF_FAULT && !unknown.voltageRequests);
+  assert(!unknown.enable && unknown.link.plan.why_off==PIANO_CHG_OFF_FAULT);
   unknown.alerts.isc[0]=255;unknown.alerts.sampled(0x1e);unknown.tick();
-  assert(!unknown.enable && unknown.alerts.active() && !unknown.voltageRequests);
+  assert(!unknown.enable && unknown.alerts.active());
   Integration sdp;sdp.pd=false;sdp.observe();sdp.decide();
   assert(sdp.contract.connected && sdp.contract.sink && !sdp.contract.pd && !sdp.contract.last_error);
   assert(sdp.link.in.valid & PIANO_CHG_IN_GAUGES);
@@ -426,10 +426,10 @@ int main() {
   Integration s;s.observe();s.fill();
   assert(s.link.in.contract_mv==5000 && s.link.in.contract_ma==3000);
   assert(s.link.in.fixed9_ma==2000 && s.link.in.pps9_ma==3000);
-  s.decide();s.now+=20000;s.observe();s.iclReadbackOverride=1500;s.decide();
-  assert(s.icl<=500 && s.link.st.icl_set<=500 && s.fcc<=500 && !s.voltageRequests);
+  s.decide();s.now+=20000;s.observe();s.iclReadbackOverride=1700;s.decide();
+  assert(s.icl<=1600 && s.link.st.icl_set<=1600 && !s.voltageRequests);
   s.now+=100;s.decide(); // both current ACKs arrived, but the independent ICL readback disagrees
-  assert(s.link.in.icl_ma==1500 && s.bus==5000 && !s.voltageRequests);
+  assert(s.link.in.icl_ma==1700 && s.bus==5000 && !s.voltageRequests);
   s.iclReadbackOverride=-1;
   for(unsigned i=0;i<12 && s.bus!=9000;++i)s.tick();
   assert(s.bus==9000 && s.link.st.hv==PIANO_CHG_HV_ASKED);

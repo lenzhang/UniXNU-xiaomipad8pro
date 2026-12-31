@@ -195,7 +195,7 @@ static void loanNeverMasksFaults()
     CHECK(b.s.state == PIANO_CPS_STOPPING && b.p.out.action == PIANO_CP_ACT_STOP, "the pump stops first");
     b.tick(600);   // the stop proof + the 500 ms guard: finish() strikes and latches
     CHECK(b.s.total_errors == 1, "the fault strike is recorded");
-    CHECK(b.s.state == PIANO_CPS_IDLE && piano_cp_waits(&b.s), "the fault retry delay is in force");
+    CHECK(b.s.state == PIANO_CPS_IDLE && b.s.route.quick == 1 && !piano_cp_waits(&b.s), "counted, and tried again at once");
   }
   // a fault that may be tried again (I2C has five in a row): each loan+fault round strikes and waits its retry
   {
@@ -212,7 +212,7 @@ static void loanNeverMasksFaults()
       CHECK(b.s.total_errors == round + 1 && b.s.exits[PIANO_CPS_EXIT_I2C] == round + 1, "round %u: the strike is recorded", round);
       b.y.source_loan = 0;
       if (round < 4) {
-        CHECK(b.s.state == PIANO_CPS_IDLE && piano_cp_waits(&b.s), "round %u: the fault retry delay is in force", round);
+        CHECK(b.s.state == PIANO_CPS_IDLE && piano_cp_waits(&b.s) == (round >= 2), "round %u: the third in a row waits for its slot", round);
         CHECK(b.until(PIANO_CPS_CC), "round %u: charging re-arms after its fault retry", round);
       } else CHECK(b.s.state == PIANO_CPS_LATCHED, "the fifth in a row latches");
     }
@@ -226,7 +226,7 @@ static void loanNeverMasksFaults()
     Bench b;
     CHECK(b.toCC());
     b.y.source_loan = 1;
-    b.y.ibat_a_ma = b.y.ibat_b_ma = PIANO_CPS_CELL_OCP_MA;
+    b.y.ibat_a_ma = b.y.ibat_b_ma = PIANO_CPS_CELL_OCP_MA + 1;   // pack B above stock's 7 A: the pump ends for the attach
     b.y.now_ms = b.now;
     piano_cp_decide(&b.y, &b.d, &b.s, &b.p);
     CHECK(b.s.exit_reason == PIANO_CPS_EXIT_CELL_OCP, "the loan does not mask the cell overcurrent");
@@ -247,8 +247,8 @@ static void loanNeverMasksFaults()
     CHECK(b.s.exit_reason == PIANO_CPS_EXIT_BUS_HIGH, "the loan does not mask the bus overvoltage");
     if (b.p.out.action == PIANO_CP_ACT_STOP) { b.d.switching = 0; b.d.stop_proven = 1; }
     b.tick(600);
-    CHECK(!b.s.total_errors && b.s.exits[PIANO_CPS_EXIT_BUS_HIGH] == 1 && piano_cp_waits(&b.s),
-          "stage overvoltage delays retry independently of adapter retries");
+    CHECK(!b.s.total_errors && b.s.exits[PIANO_CPS_EXIT_BUS_HIGH] == 1 && b.s.route.quick == 1,
+          "stage overvoltage counts as a failed session, not as an adapter error");
   }
   // and the clean loan is still the exit when only prohibitions stand beside it (no fault anywhere)
   {

@@ -23,7 +23,7 @@
 // the watchdog read off (not armed) at a boot that started with the charger already disabled.
 // The charging enable command (ChargerEnable.h, charging-policy.md §19), at both levels until the DSP runs: piano-power-chgen=1
 // (default) sets CHGR +0x42 bit 0 again when it reads clear while CHGR_CFG2 says the command decides, the charger reads disabled, a
-// source is on the port and both packs are below 4350 mV, not full, 15-45 C (at most five a boot); =2 also pulses an enable that
+// source is on the port and both packs are below 4350 mV, not full, -9 to below 48 C (at most five a boot); =2 also pulses an enable that
 // reads on (bit 0 cleared 2 s, then set; three a boot, two minutes apart); =0 reads only. Every change of CHGR's and MISC's registers
 // between two reports is logged ("chgr: changed since"), and a change of the enable command that is not ours says so.
 // The charger complex (ChargerFix.h, charging-policy.md §20), at both levels: its seven blocks' configuration logged at start, all of
@@ -139,7 +139,6 @@ struct Args {
   uint32_t ramp, rpMax, writeMs, kick, ownBus;
   uint32_t wdog, chgen, chgfix, chgwatch;
   uint32_t hvOrder, hvCaps, qc, fvHot;   // charge/pd1 (charging-policy.md §21), each 0 by default
-  uint32_t warmFcc;                     // piano-power-warm-fcc (2026-11-29 thermal envelope): default 1
   uint32_t stockTable;                  // piano-power-stock-table (20261130 charge-parity): v1.6.5's stock tables, default 0
   uint32_t hvParity;                    // piano-power-hv-parity (20261130 charge-parity): no 15 s wait before the fixed 9 V ask
   uint32_t pauseArmed;                  // piano-power-pause=1: arms machdep.piano_power_pause (the charge pause, default off)
@@ -224,7 +223,6 @@ void readArgs()
   gArgs.hvCaps = bootArg("piano-power-hv-caps", 1) == 1;
   gArgs.qc = bootArg("piano-power-qc", 1) == 1;
   gArgs.fvHot = bootArg("piano-power-fv-hot", 1) == 1;
-  gArgs.warmFcc = bootArg("piano-power-warm-fcc", 1) ? 1 : 0;
   // Stock current tables (xiaomi_mca.c): the FLOAT/unknown 5 V
   // input row 1000 mA, the JEITA charge-current rows instead of the -300 mA/degC ramp, the hot/cold charging stops without the
   // health mode, the cold float 4500 mV (ChargePolicy.h cfg.stock_table)
@@ -1062,26 +1060,24 @@ bool PianoPower::start(IOService *provider)
   if (fPolicyOn) {
     note("piano-power-policy=1: ChargePolicy decides the charger writes%s, after msm/adsp/charger_pd is up and the board "
          "configuration is through: default 5 V input limits SDP 500, CDP 900, DCP 1500 mA; battery current follows the "
-         "charging profile and temperature, a connector at 60 C -> "
-         "100 mA input, the charger at 85 C -> 500 mA; re-sent on a new charger generation and after a wake",
+         "charging profile and temperature; an over-heated connector (stock's rule) stops charging at "
+         "100 mA input; re-sent on a new charger generation and after a wake",
          gArgs.write ? "" : " for the log only (piano-power-write=0: nothing is sent)");
     if (gArgs.b4pd)
       note("piano-power-b4pd=1: fixed PD 0x21018=9000, PPS 0x21017=(9000/20)<<16|(mA/50), and QC3 0x2011=9000 are opt-in; QC3 input <=1600 mA; warm-cell FCC derating starts at 48 C");
     if (gArgs.rp && gArgs.ramp)
-      note("piano-power-rp=1 piano-power-ramp=1: firmware AICL scans up to the source ceiling, %u mA at most for Type-C Rp; "
-           "above 1500 mA requires a connector reading below 50 C. The VBUS fallback tests 100 mA steps and backs off below 4.5 V",
+      note("piano-power-rp=1 piano-power-ramp=1: firmware AICL scans up to the source ceiling, %u mA at most for Type-C Rp. The VBUS fallback tests 100 mA steps and backs off below 4.5 V",
            gArgs.rpMax);
     else
       note("piano-power-rp=%u: %s", gArgs.rp ? 1u : 0u,
-           gArgs.rp ? "a source without PD that advertises 1.5 or 3.0 A on its Rp gets that as its 5 V input limit, at most 1600 mA, "
-                      "while a connector temperature (PianoThermal) reads below 50 C; a bus sag below 4.5 V under it ends the trust "
-                      "(piano-power-ramp=0)"
+           gArgs.rp ? "a source without PD that advertises 1.5 or 3.0 A on its Rp gets that as its 5 V input limit, at most 1600 mA; "
+                      "a bus sag below 4.5 V under it ends the trust for the attachment (piano-power-ramp=0)"
                     : "the Type-C Rp current is not trusted: the class rows (a CDP gets 900 mA whatever its Rp says)");
     note("charger writes: an answer is awaited %u ms (reads 1000 ms); one that comes later is still taken and logged", gArgs.writeMs);
     note("piano-power-kick=%u: %s", gArgs.kick && gArgs.write ? 1u : 0u,
          gArgs.kick && gArgs.write
              ? "the charging restart: when both packs read within 30 mA of 0 on two readings 20 s apart while the bus has 150 mA or "
-               "more to spare under its limit (below 95 %, 30 mV under the float voltage, 15-45 C, the firmware's own enable 1), "
+               "more to spare under its limit (below 95 %, 30 mV under the float voltage, the firmware's own enable 1), "
                "0x2003 = 0 then 1 and the charge current again; three per attach, 2 min apart"
              : "no charging restart (0x2003 is written 0 only by battery health)");
     note("piano-power-health=%u%s; piano-power-hv=%u%s", gArgs.health ? 1u : 0u,
@@ -1412,8 +1408,8 @@ void PianoPower::publishLastCharge()
 
 static const char *iclVote(const PianoChargePlan &p)
 {
-  static const char *const kWhy[] = {"row", "Rp", "9 V row", "connector hot", "charger hot", "5 V RDO"};
-  return kWhy[p.icl_why < 6 ? p.icl_why : 0];
+  static const char *const kWhy[] = {"row", "Rp", "9 V row", "connector hot", "5 V RDO"};
+  return kWhy[p.icl_why < 5 ? p.icl_why : 0];
 }
 
 // Which limit won and how long the charger's side takes to answer: votes and milliseconds only, nothing of the adapter's identity.
@@ -1519,7 +1515,6 @@ void PianoPower::publishCharge(uint64_t now, const piano_board_temps *board)
     if ((x.valid & PIANO_CHG_IN_TBAT) && x.tbat_c > -20 && x.tbat_c < 80 && (!tv || x.tbat_c * 10 > warm)) {warm = x.tbat_c * 10; tv = true;}
     n("BatteryTempValid", tv ? 1 : 0);
     n("BatteryTempDeciC", uint32_t(warm));
-    n("WarmFcc", fLink.cfg.warm_fcc);
     n("StockTable", fLink.cfg.stock_table);
     n("HvParity", fLink.cfg.hv_parity);
     n("Pause", fLink.cfg.pause);
@@ -2596,7 +2591,8 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
       (piano_contract_status_fresh(&fContract, now) && (!fContract.connected || !fContract.sink))) y.attached = 0;
   if (physicalGone || !fWasUp) S.revokedAuthMs = now;
   if (piano_mca_has(&fMca, McaChargeEnable) && fMca.value[McaChargeEnable] != 1) y.safety_stop = 1;
-  if (!fAlerts.complete() || fAlerts.active() || !piano_mca_has(&fMca, McaLpd) || fMca.value[McaLpd]) y.safety_stop = 1;
+  // a pack alarm or a wet port, as read; a reading that failed is neither (the Linux port's rule)
+  if (fAlerts.active() || (piano_mca_has(&fMca, McaLpd) && fMca.value[McaLpd])) y.safety_stop = 1;
   const bool current = fLink.st.generation == fMca.links && S.mca.current(y, fMca.links, fLink.st.attach_ms);
   bool unavailable = false;
   // A command-completion notification can obscure an existing grant
@@ -2671,10 +2667,13 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
     S.budgetMa = S.drv.source_budget_ma;
   }
   y.mipps_cleanup_pending = gMippsActive || piano_mipps_cleanup_pending(&gMipps) || cpMcaAuthPending(now);
+  // since the authentication, or since a session that failed and may be tried again at once
+  uint64_t goesFirstFrom = unavailable ? fLink.st.attach_ms : gMippsDoneMs;
+  if (S.st.route.ended_ms > goesFirstFrom && S.st.route.ended_ms <= now) goesFirstFrom = S.st.route.ended_ms;
   // The pump goes before the buck's 9 V (the Ubuntu port's order), from a mapped 5 V contract or the undecodable 5 V object the
   // firmware sits on after MiPPS.
   gCpFirst = (S.drv.mipps_verified || (standard && CpMcaObservation::offersPps(fMca))) && fLink.st.hv == PIANO_CHG_HV_OFF && now >= gMippsDoneMs &&
-             piano_cp_goes_first(piano_cp_start_gate(&y, &S.drv, &S.st), now - (unavailable ? fLink.st.attach_ms : gMippsDoneMs));
+             piano_cp_goes_first(piano_cp_start_gate(&y, &S.drv, &S.st), now - goesFirstFrom);
   const bool held = S.plan.owns_volt || S.plan.handback || cp.stopPending(), reserved = S.plan.reserve != 0;
   const uint32_t prevIcl = S.plan.out.buck_icl_ma, prevFcc = S.plan.out.buck_fcc_ma;
   IOLockLock(gOfferLock);
@@ -3618,7 +3617,6 @@ void PianoPower::startCharger()
     o.hvCaps = gArgs.hvCaps != 0;
     o.qc = gArgs.qc != 0;
     o.fvHot = gArgs.fvHot != 0;
-    o.warmFcc = gArgs.warmFcc != 0;
     o.stockTable = gArgs.stockTable != 0;
     o.hvParity = gArgs.hvParity != 0;
     o.awake = gArgs.awake != 0;
@@ -4601,7 +4599,7 @@ void PianoPower::policyLine(char *line, size_t size)
            piano_charge_class_name(p.cls), p.icl_ma, iclVote(p), rp, p.fcc_ma, kHv[p.hv < 4 ? p.hv : 0],
            p.charge ? "charging" : "not charging", kOff[p.why_off <= PIANO_CHG_OFF_FULL ? p.why_off : 0], fLink.hold ? "on" : "off", fLink.decisions,
            fLink.queuedTotal, fLink.refusedTotal, fLink.resyncs,
-           !c.rp ? "not trusted" : fLink.st.rp_distrust ? "DISTRUSTED (a sag or quick detaches)" : "trusted",
+           !c.rp ? "not trusted" : fLink.st.rp_distrust ? "DISTRUSTED (a sag)" : "trusted",
            c.limit ? (fLink.st.hold ? "stopped at the limit" : "on") : "off");
 }
 
@@ -4708,13 +4706,15 @@ void PianoPower::logPolicy(const LinkOutcome &o, uint64_t now)
   if (e & PIANO_CHG_EV_HV_ASKED) note("policy: asking the PD source for 9 V (%s)", fLink.st.hv_pps ? "its PPS APDO" : "its fixed 9 V PDO");
   if (e & PIANO_CHG_EV_HV_ON) note("policy: the bus is at %d mV: 9 V on", in.bus_mv);
   if (e & PIANO_CHG_EV_HV_BLOCKED) note("policy: 9 V not reached, lost or refused: 5 V until the source is detached");
-  if (e & PIANO_CHG_EV_HV_RETRY) note("policy: the source went back to 5 V by itself: 9 V asked again in 10 s");
+  if (e & PIANO_CHG_EV_HV_RETRY)
+    note("policy: 9 V lost or not reached (%u in a row): asked again in %u s", fLink.st.hv_fails,
+         unsigned((fLink.st.hv_backoff_until_ms > in.now_ms ? fLink.st.hv_backoff_until_ms - in.now_ms : 0) / 1000));
   if (e & PIANO_CHG_EV_LIMIT_STOP)
     note("policy: battery health: %d %% reached the stop (%u %%): charging stops (0x2003 = 0)", in.soc_max_pct, c.stop_pct);
   if (e & PIANO_CHG_EV_LIMIT_RESUME)
     note("policy: battery health: %d %% is down to the resume (%u %%): charging resumes", in.soc_max_pct, c.resume_pct);
-  if (e & PIANO_CHG_EV_HOT) note("policy: battery health: the battery is at 55 C or more: charging stops until below 53 C");
-  if (e & PIANO_CHG_EV_COLD) note("policy: battery health: the battery is below 0 C: charging stops until 2 C");
+  if (e & PIANO_CHG_EV_HOT) note("policy: the battery is at 55 C or more: charging stops until below 53 C");
+  if (e & PIANO_CHG_EV_COLD) note("policy: the battery is below -9 C: charging stops until -7 C");
   if (e & PIANO_CHG_EV_SOC_LOST)
     note("policy: PianoBuck5VStaleV1: no fresh dual-gauge SOC; hold %u, charge vote %u, off reason %u",
          fLink.st.hold, fLink.plan.charge, fLink.plan.why_off);
@@ -4730,21 +4730,14 @@ void PianoPower::logPolicy(const LinkOutcome &o, uint64_t now)
   if (e & PIANO_CHG_EV_WEDGED) note("policy: WARNING: still no firmware source after two relinks; retrying with backoff");
   if (e & PIANO_CHG_EV_SLEEP) note("policy: the sleep handover began");
   if (e & PIANO_CHG_EV_RP_DISTRUST)
-    note("policy: the Rp limit is not trusted for the rest of the boot (the bus sagged below 4.5 V under it, or the source went "
-         "twice within 30 s of it): the class rows");
-  if (e & PIANO_CHG_EV_RP_WITHHELD)
-    note("policy: the source advertises %u mA on its Rp, but no connector temperature reads below 50 C (%s): %s", in.rp_ma,
-         fThermal ? "PianoThermal's connector channels" : "PianoThermal is not there",
-         fLink.cfg.ramp ? "the input ceiling stays at or below 1500 mA until one does" : "the class row");
+    note("policy: the Rp limit is not trusted on this attachment (the bus sagged below 4.5 V under it): the class rows");
   if (e & PIANO_CHG_EV_NTC_APART)
     note("policy: the battery thermistor (%d C) and the packs (%d C) are more than 10 C apart: the warmer counts", whole(in.t_ntc_dc),
          whole(in.t_warm_dc));
   if (e & PIANO_CHG_EV_CONN_HOT)
-    note("policy: a connector thermistor reads 60 C or more (%d / %d C): input limit 100 mA until both read below 50 C",
+    note("policy: the connector is over-heated (%d / %d C): charging off and the input limit 100 mA until it reads below 55 C",
          (in.valid & PIANO_CHG_IN_CONN1) ? whole(in.t_conn1_dc) : -99, (in.valid & PIANO_CHG_IN_CONN2) ? whole(in.t_conn2_dc) : -99);
-  if (e & PIANO_CHG_EV_CONN_COOL) note("policy: both connector thermistors read below 50 C: the input limit follows the source again");
-  if (e & PIANO_CHG_EV_CHGR_HOT) note("policy: the charger thermistor reads 85 C or more: input limit 500 mA at most until below 75 C");
-  if (e & PIANO_CHG_EV_CHGR_COOL) note("policy: the charger thermistor reads below 75 C: the input limit follows the source again");
+  if (e & PIANO_CHG_EV_CONN_COOL) note("policy: the connector reads below 55 C again: charging resumes, the input limit follows the source");
   // the stepped Rp limit (ChargePolicy.c ramp(), charging-policy.md §15): every step, every step back, each wait reason once a step
   const PianoChargePlan &pl = fLink.plan;
   static const char *const kBack[] = {"?", "the bus sagged below 4.5 V under it", "the source went within 30 s of the step",
@@ -4948,6 +4941,8 @@ void PianoPower::stepPolicy(uint64_t now)
   PortState port;
   piano_board_temps board;
   piano_skin_temps skin{};
+  const pianodark::Block *dark = fDark.block();
+  v.displayDark = dark && pianodark::valid(dark) && pianodark::load(dark->dark);
   if (reachable && fSpmi && fCharger.found && (now >= fCablePoll || fLink.due(fMca, v))) {
     port = readPort(gIo, fCharger);
     v.port = &port;
@@ -4980,7 +4975,6 @@ void PianoPower::stepPolicy(uint64_t now)
     v.cpOff = (cpProvedOff || (((fSafetyValid & 1) || fCpCtrlHeld) && !(fCpCtrl & PIANO_CP_CHG_EN))) &&
               !(gCpSess && (gCpSess->plan.owns_volt || gCpSess->plan.handback)) &&
               !(gCpHook && gCpHook->stopPending());
-    v.dtptValid = fAlerts.complete();
     v.dtpt = fAlerts.active();
     if (boardTemps(board, now)) v.board = &board;
     if (fThermal && fLink.cfg.hv) {

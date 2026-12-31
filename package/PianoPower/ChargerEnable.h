@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The charger's charging-enable command (docs/drivers/charging-policy.md §19): CHGR +0x42 bit 0 set again when it reads clear while
 // CHGR_CFG2 says the command register (not the pin) decides, the charger reads disabled, a source is on the port and both packs are
-// below the float voltage, not full and in 15-45 °C; re-checked with every report, at most five writes a boot. Every change of the
+// below the float voltage, not full and in -9 to below 48 °C (the stock range at the normal float); re-checked with every report, at most five writes a boot. Every change of the
 // charger's registers between two reports is logged (the time window of a stop, and whether the enable command took part in it).
 // piano-power-chgen=1 (default) does that, =0 reads and logs only; =2 also pulses an enable that already reads on (bit 0 cleared for
 // 2 s, then set again: an edge of the command, which may restart the charger's state machine, a hypothesis), at most three a boot,
@@ -29,7 +29,7 @@ namespace pianopower {
 constexpr uint8_t kChgEnableBit = 0x01;                          // CHGR +0x42 bit 0
 constexpr uint8_t kChgEnSrcPin = 0x80, kChgEnPolarity = 0x40;     // CHGR_CFG2 (+0x51) bits 7, 6
 constexpr int kChgEnMaxPackMv = 4350;     // 50 mV under the DSP firmware's 4400 mV float (stock full 4480 mV)
-constexpr int kChgEnMinDeciC = 150, kChgEnMaxDeciC = 450;
+constexpr int kChgEnMinDeciC = -90, kChgEnMaxDeciC = 479;
 constexpr uint32_t kChgEnMaxSets = 5;     // a boot
 constexpr uint32_t kChgEnPulseHoldMs = 2000, kChgEnPulseGapMs = 120000, kChgEnMaxPulses = 3, kChgEnRestoreRetryMs = 1000;
 
@@ -63,7 +63,7 @@ inline const char *chgBatteryGate(const ChgEnInputs &in)
   if (!in.packsOk) return "the packs did not both read";
   if (in.anyFull || in.maxSocPct >= 100) return "a pack reads full";
   if (in.maxPackMv >= kChgEnMaxPackMv) return "a pack is at 4350 mV or above";
-  if (in.minDeciC < kChgEnMinDeciC || in.maxDeciC > kChgEnMaxDeciC) return "a pack is outside 15-45 C";
+  if (in.minDeciC < kChgEnMinDeciC || in.maxDeciC > kChgEnMaxDeciC) return "a pack is outside -9 to 48 C";
   return nullptr;
 }
 

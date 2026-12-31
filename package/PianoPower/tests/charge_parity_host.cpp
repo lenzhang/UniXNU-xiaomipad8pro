@@ -60,6 +60,14 @@ struct Rig {
         st.attached = 1;
         st.type = in.type;
     }
+    // a new sample of the connector thermistors, both at dc
+    void connector(int dc) {
+        now += 1000;
+        in.t_conn1_dc = in.t_conn2_dc = dc;
+        in.contact_mc[0] = in.contact_mc[1] = dc * 100;
+        in.contact_ms[0] = in.contact_ms[1] = now;
+        ++in.contact_round;
+    }
     void step() {
         in.now_ms = now;
         in.icl_ma = int(icl_rb);
@@ -118,7 +126,7 @@ static piano_cp_in cpDrv()
 
 // --------------------------------------------------------------------- the scenarios
 static void jeitaRows()
-{   // the stock rows as data (xiaomi_mca.c xiaomi_mca_jeita_ma), and the warm band still clamping when on
+{   // the stock rows as data (xiaomi_mca.c xiaomi_mca_jeita_ma)
     CHECK(piano_charge_fcc_jeita(8000, 1, 2) == 880);
     CHECK(piano_charge_fcc_jeita(8000, 1, 7) == 1768);
     CHECK(piano_charge_fcc_jeita(8000, 1, 12) == 4520);
@@ -126,8 +134,7 @@ static void jeitaRows()
     CHECK(piano_charge_fcc_jeita(8000, 1, 25) == 8000);
     CHECK(piano_charge_fcc_jeita(8000, 1, 48) == 4520);
     CHECK(piano_charge_fcc_jeita(8000, 0, 25) == 8000);   // no temperature: the current stands
-    CHECK(piano_charge_fcc_band(8000, 1, 42) == 1000);
-    CHECK(piano_charge_fcc_band(8000, 1, 45) == 500);
+    CHECK(piano_charge_fcc_jeita(8000, 1, 42) == 8000 && piano_charge_fcc_jeita(8000, 1, 47) == 8000);   // no band of ours below 48 C
 }
 
 static void stockTable()
@@ -152,9 +159,9 @@ static void stockTable()
         r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = 120;   // 12 degC: the row 4520 is above the stage-A cap
         r.settle();
         CHECK(r.written_fcc == 1500, "the stage-A cap governs under the warmer rows, got %u", r.written_fcc);
-        r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = 500;   // 50 degC: the 4520 row, the warm band's 500 floor on top
+        r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = 500;   // 50 degC: the 4520 row is above the stage-A cap too
         r.now += 30000; r.settle(4);
-        CHECK(r.written_fcc == 500, "the warm band clamps the >= 48 degC row, got %u", r.written_fcc);
+        CHECK(r.written_fcc == 1500, "no band of ours under the >= 48 degC row, got %u", r.written_fcc);
     }
     {   // the general hot stop: >= 55 degC stops charging (enable 0) without the health mode; release below 53
         Rig r;
@@ -378,15 +385,17 @@ static void usbFiveVoltFloat()
         CHECK(r.written_fv == 4480 && r.p.charge, "gauges back: the full float, got %u", r.written_fv);
         r.in.valid &= ~(PIANO_CHG_IN_TBAT | PIANO_CHG_IN_GAUGES | PIANO_CHG_IN_NTC);
         r.settle(2);
-        CHECK(r.written_fv == 4400 && !r.p.charge, "no temperature: the firmware's float, got %u", r.written_fv);
+        CHECK(r.written_fv == 4400 && r.p.charge && r.p.icl_ma <= 500 && r.p.fcc_ma <= 500, "no temperature: the firmware's float and 500 mA, got %u", r.written_fv);
         r.in.valid |= PIANO_CHG_IN_TBAT | PIANO_CHG_IN_GAUGES | PIANO_CHG_IN_NTC;
         r.settle(6);
         CHECK(r.written_fv == 4480 && r.p.charge, "temperature back: the full float, got %u", r.written_fv);
-        // a connector at 60 C holds the input at 100 mA and, as at 9 V, restores the firmware's float; 4480 again below 50 C
-        r.in.t_conn1_dc = 600;
+        // a connector at 60 C holds the input at 100 mA and stops the charge; back below 55 C
+        r.connector(600);
         r.settle(2);
-        CHECK(r.written_fv == 4400 && r.p.icl_why == PIANO_CHG_ICL_CONN, "a board hold: the firmware's float, got %u", r.written_fv);
-        r.in.t_conn1_dc = 300;
+        CHECK(!r.p.charge && r.p.icl_ma == 100 && r.p.icl_why == PIANO_CHG_ICL_CONN, "a board hold: charge %u icl %u", r.p.charge, r.p.icl_ma);
+        r.settle(2);
+        CHECK(r.p.icl_ma == 100, "the same sample again does not release");
+        r.connector(300);
         r.settle(6);
         CHECK(r.written_fv == 4480, "the hold released: the full float, got %u", r.written_fv);
         CHECK(!piano_charge_write_allowed(&r.cfg, 0x2006u, 246, 4), "no termination write");
@@ -403,12 +412,12 @@ static void usbFiveVoltFloat()
         r.in.valid |= PIANO_CHG_IN_SKIN;
         r.in.t_skin_dc = 440;
         r.step();
-        CHECK(r.st.pps_skin_hot && r.p.fv_mv == 4480 && r.p.fv_why == PIANO_CHG_FV_WHY_FULL, "skin latched: the stock float on 5 V, got %u why %s",
+        CHECK(r.p.fv_mv == 4480 && r.p.fv_why == PIANO_CHG_FV_WHY_FULL, "skin latched: the stock float on 5 V, got %u why %s",
               r.p.fv_mv, piano_charge_fv_why_name(r.p.fv_why));
         r.in.t_skin_dc = 430;   // the dead band: held until below 42.0 C
         r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = r.in.t_ntc_dc = 430;
         r.settle(4);
-        CHECK(r.st.pps_skin_hot && r.written_fv == 4480 && r.p.fv_mv == 4480 && r.p.fv_why == PIANO_CHG_FV_WHY_FULL &&
+        CHECK(r.written_fv == 4480 && r.p.fv_mv == 4480 && r.p.fv_why == PIANO_CHG_FV_WHY_FULL &&
                r.p.icl_ma == icl && r.p.icl_why == icl_why && r.p.charge, "packs 43 C, the latch held: fv %u why %s icl %u",
               r.p.fv_mv, piano_charge_fv_why_name(r.p.fv_why), r.p.icl_ma);
         // the cells at 48 C: the warm float as before (4060); 4480 again below 46 with the latch still set
@@ -418,15 +427,16 @@ static void usbFiveVoltFloat()
               r.written_fv, piano_charge_fv_why_name(r.p.fv_why));
         r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = r.in.t_ntc_dc = 455;
         r.settle(2);
-        CHECK(r.written_fv == 4480 && !r.st.term_hot && r.st.pps_skin_hot && r.p.fv_why == PIANO_CHG_FV_WHY_FULL, "below 46 C: the full float, got %u why %s",
+        CHECK(r.written_fv == 4480 && !r.st.term_hot && r.p.fv_why == PIANO_CHG_FV_WHY_FULL, "below 46 C: the full float, got %u why %s",
               r.written_fv, piano_charge_fv_why_name(r.p.fv_why));
-        // the first false term, named: a connector hold (the input limit neither the row nor the Rp current), a stale gauge reading (the
-        // stop, NO_CHARGE, comes next; a pack reading gone is the temperature's too, and the gauge term is read first)
-        r.in.t_conn1_dc = 600;
+        // the first false term, named: a connector hold (no charging), a stale gauge reading
+        r.connector(600);
         r.settle(2);
-        CHECK(r.written_fv == 4400 && r.p.icl_why == PIANO_CHG_ICL_CONN && r.p.fv_why == PIANO_CHG_FV_WHY_ICL_WHY, "a board hold: why %s",
+        CHECK(!r.p.charge && r.p.icl_why == PIANO_CHG_ICL_CONN && r.p.fv_why == PIANO_CHG_FV_WHY_NO_CHARGE, "a board hold: why %s",
               piano_charge_fv_why_name(r.p.fv_why));
-        r.in.t_conn1_dc = 300;
+        r.settle(2);
+        CHECK(r.p.icl_ma == 100, "the same sample again does not release");
+        r.connector(300);
         r.settle(6);
         CHECK(r.written_fv == 4480 && r.p.fv_why == PIANO_CHG_FV_WHY_FULL, "the hold released: the full float, got %u why %s",
               r.written_fv, piano_charge_fv_why_name(r.p.fv_why));
@@ -434,12 +444,13 @@ static void usbFiveVoltFloat()
         r.step();
         CHECK(r.written_fv == 4400 && r.p.fv_why == PIANO_CHG_FV_WHY_GAUGE_STALE, "stale gauges: why %s", piano_charge_fv_why_name(r.p.fv_why));
         r.step();
-        CHECK(r.written_fv == 4400 && r.p.fv_why == PIANO_CHG_FV_WHY_NO_CHARGE, "the stale stop: why %s", piano_charge_fv_why_name(r.p.fv_why));
+        CHECK(r.written_fv == 4400 && r.p.charge && r.p.icl_ma <= 500 && r.p.fcc_ma <= 500, "stale gauges: 500 mA at the firmware's float, no stop: why %s",
+              piano_charge_fv_why_name(r.p.fv_why));
         r.in.valid |= PIANO_CHG_IN_GAUGES;
         r.settle(6);
         r.in.t_skin_dc = 419;
         r.step();
-        CHECK(!r.st.pps_skin_hot && r.written_fv == 4480 && r.p.fv_why == PIANO_CHG_FV_WHY_FULL, "the latch released below 42 C: got %u why %s",
+        CHECK(r.written_fv == 4480 && r.p.fv_why == PIANO_CHG_FV_WHY_FULL, "the latch released below 42 C: got %u why %s",
               r.written_fv, piano_charge_fv_why_name(r.p.fv_why));
     }
     {   // a session that starts without a gauge reading or a temperature writes no float at all (the firmware's 4400)
@@ -457,8 +468,7 @@ static void usbFiveVoltFloat()
         CHECK(r.written_fv == 0 && r.p.fv_mv == 0 && !piano_charge_write_allowed(&r.cfg, PIANO_CHG_FV, 4480, 4),
               "no float without hv-caps, got %u", r.written_fv);
     }
-    {   // a PD source without a contract (its 9 V request is gated on the firmware's 4400, hv_float_matches) and a QC session
-        // (its own rows) keep the firmware's float at 5 V
+    {   // a PD source without a contract and a QC session: the battery's float is the same on every source
         const uint32_t pdos[2][3] = {{5000, 5000, 3000}, {9000, 9000, 3000}};
         Rig p;
         strict(p, PIANO_CHG_T_PD);
@@ -466,18 +476,18 @@ static void usbFiveVoltFloat()
         memcpy(p.in.pdo, pdos, sizeof pdos);
         p.in.valid |= PIANO_CHG_IN_PDOS | PIANO_CHG_IN_VERIFY;
         p.settle(6);
-        CHECK(p.written_fv == 0 && p.p.fv_mv == 0 && p.p.charge && piano_charge_path(&p.st, &p.p, &p.in) == PIANO_CHG_PATH_PD_5V,
-              "PD without a contract: no float write, got %u", p.written_fv);
+        CHECK(p.written_fv == 4480 && p.p.charge && piano_charge_path(&p.st, &p.p, &p.in) == PIANO_CHG_PATH_PD_5V,
+              "PD without a contract: the full float too, got %u", p.written_fv);
         Rig q;
         strict(q, PIANO_CHG_T_HVDCP3);
         q.cfg.qc = 1;
         q.settle(6);
-        CHECK(q.written_fv == 0 && q.p.fv_mv == 0 && q.st.hv == PIANO_CHG_HV_OFF, "a QC session: no float write, got %u", q.written_fv);
+        CHECK(q.written_fv == 4480 && q.p.charge, "a QC session: the full float too, got %u", q.written_fv);
     }
 }
 
 static void pumpParity()
-{   // the session gates: 8 to below 45 degC, start vbat 4550, the APDO floor 1500, the taper end 3000 mA x 4 polls
+{   // the session gates: 8 to below 55 degC, start vbat 4550, the taper end 3000 mA x 4 polls
     const auto gate = [](auto alter, uint32_t ma = 6000) {
         PianoCpState s{};
         piano_cp_init(&s);
@@ -488,11 +498,12 @@ static void pumpParity()
     };
     CHECK(gate([](auto &y) {y.t_cool_dc = 95;}) == PIANO_CPS_GATE_OPEN, "9.5 degC enters");
     CHECK(gate([](auto &y) {y.t_cool_dc = 79;}) == PIANO_CPS_GATE_BATTERY_TEMP, "7.9 degC does not");
-    CHECK(gate([](auto &y) {y.t_warm_dc = 449;}) == PIANO_CPS_GATE_OPEN, "44.9 degC enters");
-    for (int dc : {450, 480, 500, 549, 550})   // stock: 48 to 55 at 4520 mA below 4060 mV; ours ends with the buck's 9 V at 45
-        CHECK(gate([dc](auto &y) {y.t_warm_dc = dc; y.vbat_max_mv = 4060; y.vbat_min_mv = 4050;}) == PIANO_CPS_GATE_BATTERY_TEMP, "%d does not", dc);
-    CHECK(gate([](auto &) {}, 1900) == PIANO_CPS_GATE_OPEN, "a 1900 mA APDO is enough");
-    CHECK(gate([](auto &) {}, 1850) == PIANO_CPS_GATE_SOURCE, "1850 mA is not");
+    for (int dc : {449, 450, 479, 480, 500, 549})   // stock: 48 to 55 at 4520 mA below 4060 mV
+        CHECK(gate([dc](auto &y) {y.t_warm_dc = dc; y.vbat_max_mv = 4050; y.vbat_min_mv = 4040;}) == PIANO_CPS_GATE_OPEN, "%d enters", dc);
+    CHECK(gate([](auto &y) {y.t_warm_dc = 480; y.vbat_max_mv = 4061; y.vbat_min_mv = 4050;}) != PIANO_CPS_GATE_OPEN, "48 degC above 4060 mV does not");
+    CHECK(gate([](auto &y) {y.t_warm_dc = 550; y.vbat_max_mv = 4050; y.vbat_min_mv = 4040;}) == PIANO_CPS_GATE_BATTERY_TEMP, "55 degC does not");
+    CHECK(gate([](auto &) {}, 1500) == PIANO_CPS_GATE_OPEN, "a 1500 mA APDO is enough");
+    CHECK(gate([](auto &) {}, 1000) == PIANO_CPS_GATE_SOURCE, "1000 mA cannot carry the opening current");
     {   // the taper end: at the FFC profile's CV limit with 2900 mA measured, the fourth poll ends the session
         PianoCpState s{};
         piano_cp_init(&s);
@@ -674,16 +685,16 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     y.t_cool_dc = 79;
     CHECK(!start(), "below cell zone 8");
     y.t_cool_dc = 80;
-    y.t_warm_dc = 449;
-    CHECK(start(), "8.0 and 44.9 C are within the entry window");
-    y.t_warm_dc = 450;
-    CHECK(!start(), "cell at 45.0 C");
+    y.t_warm_dc = 549;
+    CHECK(start(), "8.0 and 54.9 C are within the entry window");
+    y.t_warm_dc = 550;
+    CHECK(!start(), "cell at 55.0 C");
     y.t_cool_dc = 285;
     y.t_warm_dc = 297;
     y.soc_pct = 1;
-    y.apdo_ma = 1499;
-    CHECK(!start(), "APDO below 1500 mA");
-    y.apdo_ma = 1900;
+    y.apdo_ma = 1000;
+    CHECK(!start(), "an APDO below the opening current");
+    y.apdo_ma = 1500;
     CHECK(start(), "APDO at the opening floor");
     y.apdo_ma = 6000;
 
@@ -883,7 +894,8 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     stop(PIANO_CPS_EXIT_GAUGE, [](auto &x, auto &, auto &) {x.cells_valid = 0;});
     stop(PIANO_CPS_EXIT_GAUGE, [](auto &, auto &d, auto &) {d.adc.valid = 0;});
     stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {x.vbat_max_mv = 4551;});
-    for (int dc : {450, 480, 550}) stop(PIANO_CPS_EXIT_TBAT, [dc](auto &x, auto &, auto &) {x.t_warm_dc = dc; x.vbat_max_mv = 4100;});
+    stop(PIANO_CPS_EXIT_TBAT, [](auto &x, auto &, auto &) {x.t_warm_dc = 550; x.vbat_max_mv = 4000;});
+    stop(PIANO_CPS_EXIT_TBAT, [](auto &x, auto &, auto &) {x.t_warm_dc = 480; x.vbat_max_mv = 4100;});   // the warm row's 4060 mV
     stop(PIANO_CPS_EXIT_CELL_LOW, [](auto &x, auto &, auto &) {x.vbat_min_mv = 3449;});
     stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &s) {
         s.curve = {};  // no previous FFC admission
@@ -896,7 +908,8 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
         x.t_cool_dc = 120; x.t_warm_dc = 160; x.vbat_max_mv = 4501;
     });
     stop(PIANO_CPS_EXIT_TBAT, [](auto &x, auto &, auto &) {x.t_cool_dc = 79;});
-    stop(PIANO_CPS_EXIT_CONN, [](auto &x, auto &, auto &) {x.t_conn_dc = 500;});
+    stop(PIANO_CPS_EXIT_CONN, [](auto &x, auto &, auto &) {x.t_conn_dc = 600;});   // stock's connector trip, from this pass's reading
+    stop(PIANO_CPS_EXIT_CONN, [](auto &x, auto &, auto &) {x.t_conn_dc = 650; x.board_valid = 1; x.board_mc = 55000;});
     stop(PIANO_CPS_EXIT_CONN, [](auto &x, auto &, auto &) {x.conn_valid = 0;});
     stop(PIANO_CPS_EXIT_CONTRACT, [](auto &x, auto &, auto &) {x.mca_ready = 0;});
     stop(PIANO_CPS_EXIT_LOAN, [](auto &x, auto &, auto &) {x.source_loan = 1;});
@@ -905,7 +918,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     stop(PIANO_CPS_EXIT_CELL_OCP, [](auto &x, auto &, auto &) {x.ibat_b_ma = 7000;});
     stop(PIANO_CPS_EXIT_BUS_HIGH, [](auto &, auto &d, auto &) {d.adc.vbus_mv = PIANO_CPS_REQ_MAX_MV;});
     stop(PIANO_CPS_EXIT_WATCHDOG, [](auto &, auto &d, auto &) {d.faults = PIANO_CP_FAULT_KICK_LATE;});
-    stop(PIANO_CPS_EXIT_ERRORS, [](auto &, auto &, auto &s) {s.total_errors = PIANO_CPS_ERRORS_MAX;});
+    stop(PIANO_CPS_EXIT_ERRORS, [](auto &, auto &, auto &s) {s.errors = PIANO_CPS_ERRORS_MAX;});
     stop(PIANO_CPS_EXIT_LOST, [](auto &, auto &d, auto &) {d.lost = 1;});
     stop(PIANO_CPS_EXIT_SAFETY, [](auto &x, auto &, auto &) {x.safety_stop = 1;});
     stop(PIANO_CPS_EXIT_I2C, [](auto &, auto &d, auto &) {d.faults = PIANO_CP_FAULT_BUS;});
@@ -930,21 +943,20 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
         };
         thermal(350, 300, 10500);
         thermal(370, 300, 9000);
-        thermal(390, 300, 4400);
-        thermal(380, 300, 4400);
-        thermal(370, 300, 9000);
-        thermal(400, 300, 3600);
+        // stock's everyday scene from here (the looser of the two): its rows, no stop of ours above them, and no row for the connector
+        thermal(380, 300, 9000);
+        thermal(390, 300, 6200);
+        thermal(380, 300, 7000);
+        thermal(400, 300, 5500);
+        thermal(420, 300, 3600);
         thermal(440, 300, 2000);
-        thermal(310, 450, 10500);
-        thermal(310, 480, 6200);
-        input.t_skin_dc = 450;
-        piano_cp_decide(&input, &driver, &state, &vote);
-        CHECK(vote.out.action == PIANO_CP_ACT_STOP && vote.exit_reason == PIANO_CPS_EXIT_SAFETY);
+        thermal(450, 300, 2000);
+        thermal(310, 450, 12000);
+        thermal(310, 599, 12000);
 
-        // Each episode goes through admission, a guard stop, its retry slot and
-        // recovery. A hot contact or too much current ends the pump at the third
-        // stop. A hot battery or a prohibition that passed does not.
-        for (int reason : {PIANO_CPS_EXIT_TBAT, PIANO_CPS_EXIT_CONN, PIANO_CPS_EXIT_IBAT_HIGH, PIANO_CPS_EXIT_SAFETY}) {
+        // Each episode goes through admission, a guard stop and recovery. None of these ends the pump for the attachment, however
+        // often: it starts again when the reading is back inside stock's own release.
+        for (int reason : {PIANO_CPS_EXIT_TBAT, PIANO_CPS_EXIT_IBAT_HIGH, PIANO_CPS_EXIT_SAFETY}) {
             input = cpSys(6000);
             input.mca_entry = input.mca_ready = input.verify_idle = input.pd_authenticated = 1;
             input.vbus_mv = 5000;
@@ -956,35 +968,28 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
                 piano_cp_decide(&input, &driver, &state, &vote);
             };
             guardPoll();
-            const bool lockout = reason == PIANO_CPS_EXIT_CONN || reason == PIANO_CPS_EXIT_IBAT_HIGH;
             const auto nextTry = [&] {
                 for (int i = 0; i < 100 && vote.state != PIANO_CPS_BUCK_HOLD; ++i) guardPoll();
                 return vote.state == PIANO_CPS_BUCK_HOLD;
             };
-            for (int strike = 1; strike <= 3; ++strike) {
-                CHECK(nextTry());
-                input.t_warm_dc = reason == PIANO_CPS_EXIT_TBAT ? 450 : 300;
-                input.t_conn_dc = reason == PIANO_CPS_EXIT_CONN ? 500 : 300;
+            for (int round = 1; round <= 6; ++round) {
+                CHECK(nextTry(), "%s: start %d", piano_cp_exit_name(reason), round);
+                input.t_warm_dc = reason == PIANO_CPS_EXIT_TBAT ? 550 : 300;
                 input.ibat_a_ma = input.ibat_b_ma = reason == PIANO_CPS_EXIT_IBAT_HIGH ? 6201 : 500;
                 input.safety_stop = reason == PIANO_CPS_EXIT_SAFETY;
                 guardPoll();
                 CHECK(vote.exit_reason == reason);
+                if (reason == PIANO_CPS_EXIT_TBAT) {
+                    input.t_warm_dc = 531;   // stock's release is below 53
+                    for (int i = 0; i < 100; ++i) guardPoll();
+                    CHECK(vote.state == PIANO_CPS_IDLE);
+                } else for (int i = 0; i < 20; ++i) guardPoll();
+                CHECK(vote.state == PIANO_CPS_IDLE);
                 input.safety_stop = 0;
-                input.t_warm_dc = reason == PIANO_CPS_EXIT_TBAT ? 440 : 300;
-                input.t_conn_dc = reason == PIANO_CPS_EXIT_CONN || reason == PIANO_CPS_EXIT_SAFETY ? 490 : 300;
-                input.ibat_a_ma = input.ibat_b_ma = reason == PIANO_CPS_EXIT_IBAT_HIGH ? 6100 : 500;
-                for (int i = 0; i < 100; ++i) guardPoll();
-                CHECK(vote.state == (strike < 3 || !lockout ? PIANO_CPS_IDLE : PIANO_CPS_LATCHED),
-                      "%s near-limit restart after stop %d", piano_cp_exit_name(reason), strike);
-                input.t_conn_dc = input.t_warm_dc = 300;
+                input.t_warm_dc = 300;
                 input.ibat_a_ma = input.ibat_b_ma = 500;
             }
-            CHECK(nextTry() != lockout);
-            CHECK(!lockout || vote.state == PIANO_CPS_LATCHED);
-            ++input.attach_seq;
-            if (!lockout) guardPoll();   // the session of the old attachment ends first
-            guardPoll();
-            CHECK(vote.state == PIANO_CPS_BUCK_HOLD);
+            CHECK(nextTry());
         }
     }
     // Low IBUS alone asks for a rise. Probe the gauge trim around the 12 A FFC target.

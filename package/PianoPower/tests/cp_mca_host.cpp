@@ -152,7 +152,7 @@ struct Replay {
     LinkView view;
     view.nowMs = now;
     view.contract = &contract;
-    view.safetyFresh = view.dtptValid = view.packsFresh = true;
+    view.safetyFresh = view.packsFresh = true;
     view.cpOff = !held;
     view.dtpt = dtpt;
     view.packs = packs;
@@ -354,8 +354,8 @@ void gatesAndStops() {
     Replay b;
     switch (test) {
     case 0: b.auth.verified = 0; break;
-    case 1: b.temp = 450; break;
-    case 2: b.soc = 77; break;
+    case 1: b.temp = 550; break;
+    case 2: b.soc = 80; break;
     case 3: b.wet = true; b.cycle(); break;
     case 4: b.dtpt = true; break;
     case 5: b.buck.cfg.admin_stop = 1; break;
@@ -380,7 +380,7 @@ void gatesAndStops() {
     case 2: b.buck.cfg.admin_stop = 1; break;
     case 3: b.enable = 0; b.cycle(); break;
     case 4: b.soc = 80; why = PIANO_CPS_EXIT_HEALTH; break;
-    case 5: b.temp = 450; why = PIANO_CPS_EXIT_TBAT; break;
+    case 5: b.temp = 550; why = PIANO_CPS_EXIT_TBAT; break;
     case 6: b.driver.faults = PIANO_CP_FAULT_HW; why = PIANO_CPS_EXIT_PUMP_FAULT; break;
     case 7: ++b.attach; why = PIANO_CPS_EXIT_DETACH; break;
     case 8: piano_mca_link(&b.m, 1); why = PIANO_CPS_EXIT_DETACH; break;
@@ -712,7 +712,7 @@ struct Charger {
     piano_mca_init(&m, 1, 1);
     LinkOptions o;   // PianoPower::start with the installed boot's defaults and the pump
     o.strictContract = o.sourceMax = o.writes = o.rp = o.ramp = o.pump = o.mippsRequired = true;
-    o.hvOrder = o.hvCaps = o.qc = o.fvHot = o.warmFcc = o.stockTable = o.hvParity = o.awake = true;
+    o.hvOrder = o.hvCaps = o.qc = o.fvHot = o.stockTable = o.hvParity = o.awake = true;
     o.health = o.kick = false;
     o.hv = 1;
     o.rpMax = 3000;
@@ -818,7 +818,7 @@ struct Charger {
     LinkView v;
     v.nowMs = now;
     v.contract = &contract;
-    v.safetyFresh = v.dtptValid = v.packsFresh = true;
+    v.safetyFresh = v.packsFresh = true;
     v.cpOff = !plan.owns_volt;
     v.packs = packs;
     v.packsMs = now;
@@ -960,7 +960,7 @@ void unauthenticatedPps() {
   b.run(30);
   CHECK(b.started && !b.asked9 && b.state.state == PIANO_CPS_CC && b.plan.owns_volt && !b.plan.exit_reason);
   CHECK(b.maxMa == 4100 && b.maxMv >= 7900 && b.maxMv <= 11000);
-  CHECK(b.plan.ibat_target_ma == 8000 && b.plan.ibus_target_ma <= 3400);
+  CHECK(b.plan.ibat_target_ma == 8000 && b.plan.ibus_target_ma <= 3800);
 
   const auto proof = [&](bool attached, bool busy, uint64_t after) {
     return b.observation.standardCurrent(b.m, b.contract, b.now, b.buck.st.attach_ms, after, attached, busy);
@@ -1016,7 +1016,7 @@ void unauthenticatedPps() {
   stops(PIANO_CPS_EXIT_TAPER, [](Charger &c) {c.vbat = 4560;});
   stops(PIANO_CPS_EXIT_TBAT, [](Charger &c) {c.temp = 550;});
   stops(PIANO_CPS_EXIT_PUMP_FAULT, [](Charger &c) {c.driver.faults = PIANO_CP_FAULT_HW;});
-  stops(PIANO_CPS_EXIT_CONN, [](Charger &c) {c.conn = 80000;});
+  stops(PIANO_CPS_EXIT_CONN, [](Charger &c) {c.conn = 60000;});   // stock's connector rule, from this pass's reading
   stops(PIANO_CPS_EXIT_AUTH_LOST, [](Charger &c) {c.doneMs = ~0ull;});       // another attachment's result proves nothing
   stops(PIANO_CPS_EXIT_AUTH_LOST, [](Charger &c) {c.state.req_ma = 4150;});  // above the unauthenticated cap
 

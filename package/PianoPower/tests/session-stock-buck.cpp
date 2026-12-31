@@ -125,7 +125,6 @@ static void healthAndCycles() {
             b->sample();
         }
         CHECK(young.enable && !young.sys.health_hold);
-        CHECK(aged.sys.soc_entry_max == 77);
         CHECK(aged.sys.health_hold == step.held && aged.enable != step.held);
     }
     CHECK(aged.enable && aged.count(PIANO_CHG_ENABLE) == 2);

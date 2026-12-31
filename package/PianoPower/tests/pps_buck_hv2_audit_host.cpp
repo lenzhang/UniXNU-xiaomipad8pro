@@ -23,7 +23,7 @@ static const char *scenario;
 constexpr uint32_t fixedRdo(unsigned object, unsigned ma) {return object << 28 | ma / 10 << 10 | ma / 10;}
 constexpr uint32_t ppsRdo(unsigned object, unsigned mv, unsigned ma) {return object << 28 | mv / 20 << 9 | ma / 50;}
 constexpr unsigned adcPeriodMs = 5000;
-constexpr unsigned lowerIcl = 500;
+constexpr unsigned lowerIcl = 1600;   // stock lowers the input to its 1.6 A row before the voltage goes up
 struct Write {uint32_t property, value;};
 using Reply = std::array<uint8_t, PIANO_MCA_RESPONSE_BYTES>;
 
@@ -147,7 +147,7 @@ struct Bench {
     CHECK(adc::fillSkinTemps(adc, now * 1000, &skin));
     LinkView v;
     v.nowMs = now;
-    v.chargerPdUp = v.safetyFresh = v.dtptValid = true;
+    v.chargerPdUp = v.safetyFresh = true;
     v.chargerPdUpMs = 1;
     v.cpOff = cpOff; v.dtpt = dtpt;
     v.packs = packs; v.packsFresh = packsFresh; v.packsMs = now;
@@ -188,13 +188,13 @@ struct Bench {
       const unsigned object = link.st.ladder_obj;
       CHECK(val >> 16 == 450 && ma >= 500 && ma <= 3000);
       CHECK(object && object <= mca.pdos && ma <= mca.pdo[object - 1][2]);
-      if (bus < 6000) CHECK(icl <= lowerIcl && fcc <= 500);
+      if (bus < 6000) CHECK(icl <= lowerIcl);
       bus = 9000;
       rdo = ppsRdo(object, bus, ma);
       break;
     }
     case PIANO_MCA_PD_FIXED:
-      CHECK(cpOff && port.sourceSeen && icl <= lowerIcl && fcc <= 500);
+      CHECK(cpOff && port.sourceSeen && icl <= lowerIcl);
       CHECK(val == 5000 || val == 9000);
       bus = val;
       rdo = bus == 5000 ? fixedRdo(1, 3000) : fixedRdo(2, 2000);
@@ -230,8 +230,8 @@ struct Bench {
   void on(uint32_t ma = 2500) {
     for (unsigned i = 0; i < 30 && (link.st.hv != PIANO_CHG_HV_ON || icl != ma); ++i) cycle();
     if (link.st.hv != PIANO_CHG_HV_ON || bus != 9000 || icl != ma)
-      std::fprintf(stderr, "HV=%u VBUS=%u ICL=%u expected=%u derate=%u sag=%u\n",
-                   link.st.hv, bus, icl, ma, link.st.hv_derate_steps, link.st.pd_hv_sag);
+      std::fprintf(stderr, "HV=%u VBUS=%u ICL=%u expected=%u sag=%u\n",
+                   link.st.hv, bus, icl, ma, link.st.pd_hv_sag);
     CHECK(link.st.hv == PIANO_CHG_HV_ON && bus == 9000 && icl == ma);
     CHECK(!link.st.hold && enable);
     decide();
@@ -312,11 +312,13 @@ static void ownBusBeforeSend() {
   // UCSI still has no fresh status. No new charger cycle has completed.
   b.decide(false);
   // Nothing of the session is left queued. Charge round 3: the notification before the withdrawal no longer clamped the input
-  // to 100 mA (the snapshot is held until its CCI read), so the detach's own 100 mA may still be queued: a lowering, the only
-  // write allowed here.
+  // to 100 mA (the snapshot is held until its CCI read), so the detach's own 100 mA, 500 mA and 4400 mV may still be queued: lowerings, the
+  // only writes allowed here.
   CHECK(b.link.plan.own_bus && !b.link.st.attached && !b.queued(PIANO_MCA_PD_FIXED, 5000));
   for (unsigned i = 0; i < b.mca.queued; ++i)
-    CHECK(b.mca.queue[i].property == PIANO_MCA_ICL && b.mca.queue[i].value == PIANO_CHG_ICL_DEFAULT);
+    CHECK((b.mca.queue[i].property == PIANO_MCA_ICL && b.mca.queue[i].value == PIANO_CHG_ICL_DEFAULT) ||
+          (b.mca.queue[i].property == PIANO_MCA_FCC && b.mca.queue[i].value == PIANO_CHG_FCC_DEFAULT) ||
+          (b.mca.queue[i].property == PIANO_MCA_TERM_VOLT && b.mca.queue[i].value == 4400));   // and the firmware's own float
   const size_t first = b.sent.size();
   b.readCci(0);
   b.run(20);
@@ -559,70 +561,55 @@ static void keepalive() {
       CHECK(piano_charge_pps_expired(&lost.link.st, lost.now));
       lost.decide(false);
     }
-    CHECK(lost.link.st.hv == PIANO_CHG_HV_BLOCKED && lost.link.plan.fallback == PIANO_CHG_FALLBACK_TIMEOUT);
+    CHECK(lost.link.st.hv != PIANO_CHG_HV_ON && lost.link.st.hv_fails == 1 && lost.link.plan.fallback == PIANO_CHG_FALLBACK_TIMEOUT);
     lost.withdraw();
-    const size_t first = lost.sent.size();
     lost.run(20);
-    lost.assertNoVoltage(first);
+    CHECK(lost.link.st.hv == PIANO_CHG_HV_ON && lost.bus == 9000 && lost.icl == 2500);   // asked again, behind the barrier (transmit)
   }
 }
 
 static void thermals() {
-  scenario = "skin at 42 C applies wired level 9 and 44 C latches withdrawal";
+  scenario = "the skin lowers the input by stock's wired row and keeps the PPS contract";
   Bench skin;
   skin.link.cfg.hv_order = 0;
   skin.on();
-  skin.queueRenew();
-  for (auto &t : skin.adc.milliC) t = 42843;
-  skin.decide();
-  CHECK(skin.skin.virtual_milli_c == 42000 && !skin.link.st.pps_skin_hot && skin.icl == 2500);
-  skin.drain();
-  CHECK(skin.icl == 1700);
-  skin.queueRenew();
-  for (auto &t : skin.adc.milliC) t = 44963;
-  skin.decide();
-  CHECK(skin.skin.virtual_milli_c == 44000 && skin.link.st.pps_skin_hot);
-  skin.withdraw();
   const size_t first = skin.sent.size();
-  skin.adcAgeMs = 2 * adcPeriodMs + 1;
-  skin.run(18);
-  CHECK(!skin.skin.virtual_valid && skin.link.st.pps_skin_hot);
-  skin.assertNoVoltage(first);
-  skin.adcAgeMs = 0;
-  for (auto &t : skin.adc.milliC) t = 42841;
-  skin.on(1700);  // the wired stage needs 39 C to clear
-  CHECK(!skin.link.st.pps_skin_hot);
+  for (int mc = 32000; mc <= 44000; mc += 2000) {   // (4 C/s at the connector would be stock's fast-rise trip)
+    for (auto &t : skin.adc.milliC) t = mc;
+    skin.run(1);
+  }
+  for (auto &t : skin.adc.milliC) t = 44963;
+  skin.run(4);
+  CHECK(skin.skin.virtual_milli_c == 44000 && skin.icl == 1200 && skin.link.st.hv == PIANO_CHG_HV_ON);
+  for (size_t i = first; i < skin.sent.size(); ++i) CHECK(skin.sent[i].property != PIANO_MCA_PD_FIXED);
 
-  for (auto role : {PIANO_BOARD_TEMP_CONNECTOR, PIANO_BOARD_TEMP_CONNECTOR2, PIANO_BOARD_TEMP_CHARGER}) {
-    scenario = "connector and charger thresholds, hard hold and stale ADC";
+  for (auto role : {PIANO_BOARD_TEMP_CONNECTOR, PIANO_BOARD_TEMP_CONNECTOR2}) {
+    scenario = "the connector's 60 C trip: no charge, 100 mA, 5 V; held while it does not read, back below 55 C";
     Bench hot;
     hot.link.cfg.hv_order = 0;
-    const bool charger = role == PIANO_BOARD_TEMP_CHARGER;
     hot.on();
+    hot.boardTemp(PIANO_BOARD_TEMP_CHARGER, 100000);   // the charger IC guards itself
+    hot.run(2);
+    CHECK(hot.link.st.hv == PIANO_CHG_HV_ON && hot.icl == 2500);
+    hot.boardTemp(PIANO_BOARD_TEMP_CHARGER, 30000);
     hot.queueRenew();
-    hot.boardTemp(role, charger ? 75000 : 50000);
+    hot.boardTemp(role, 60000);
     hot.decide();
+    CHECK(hot.link.st.contact_trip);
     hot.withdraw();
-    hot.on(1600);
-    hot.queueRenew();
-    hot.boardTemp(role, charger ? 85000 : 60000);
-    hot.decide();
-    CHECK(charger ? hot.link.st.chgr_hot : hot.link.st.conn_hot);
-    hot.withdraw();
-    const size_t first = hot.sent.size();
+    const size_t from = hot.sent.size();
     hot.adcAgeMs = 3 * adcPeriodMs + 1;
     hot.run(20);
-    CHECK(!hot.board.valid && (charger ? hot.link.st.chgr_hot : hot.link.st.conn_hot));
-    CHECK(hot.icl <= (charger ? 500 : 100));
-    hot.assertNoVoltage(first);
+    CHECK(!hot.board.valid && hot.link.st.contact_trip && hot.icl <= 100);
+    hot.assertNoVoltage(from);
     hot.adcAgeMs = 0;
-    hot.boardTemp(role, charger ? 74999 : 49999);
+    hot.boardTemp(role, 54000);
     hot.on();
-    CHECK(!hot.link.st.chgr_hot && !hot.link.st.conn_hot);
+    CHECK(!hot.link.st.contact_trip);
   }
 
   for (unsigned age : {2 * adcPeriodMs + 1, 3 * adcPeriodMs + 1}) {
-    scenario = "stale exported ADC samples revoke the 3 A PPS request";
+    scenario = "stale exported ADC samples: neither the skin nor the connector says anything, the PPS request stays";
     Bench stale;
     stale.on();
     stale.run(18);  // give the ADC clock room for an aged, nonzero timestamp
@@ -631,8 +618,7 @@ static void thermals() {
     stale.decide();
     CHECK(!stale.skin.virtual_valid);
     CHECK(bool(stale.board.valid) == (age <= 3 * adcPeriodMs));
-    stale.withdraw();
-    stale.on(1600);  // fresh pack telemetry suffices for the lower row
+    CHECK(stale.link.st.hv == PIANO_CHG_HV_ON && stale.icl == 2500 && stale.link.st.volt_want_prop == PIANO_MCA_PPS);
   }
 
   for (unsigned source = 0; source < 5; ++source) {
@@ -641,16 +627,16 @@ static void thermals() {
     hot.on();
     hot.queueRenew();
     switch (source) {
-    case 0: hot.packs[0].tempDeciC = 460; break;
-    case 1: hot.packs[1].tempDeciC = 149; break;
+    case 0: hot.packs[0].tempDeciC = 550; break;
+    case 1: hot.packs[1].tempDeciC = -100; break;
     case 2: hot.boardTemp(PIANO_BOARD_TEMP_BATTERY, 55000); break;
     case 3: hot.fwTemp = 55; break;
     case 4: hot.packsFresh = false; break;
     }
     hot.decide();
     hot.withdraw();
-    CHECK(hot.link.st.hot == (source == 2 || source == 3));
-    CHECK(hot.enable == (source != 2 && source != 3 && source != 4));
+    CHECK(hot.link.st.hot == (source == 0 || source == 2 || source == 3) && hot.link.st.cold == (source == 1));
+    CHECK(bool(hot.enable) == (source == 4));   // no pack telemetry: 500 mA on, no stop
   }
 }
 
@@ -686,7 +672,7 @@ static void isolation() {
   b.withdraw();
 
   for (bool wet : {false, true}) {
-    scenario = "LPD or DTPT alert withdraws PPS and inhibits charging";
+    scenario = "a wet port takes the 9 V away and charges on at 5 V; a pack alarm stops the charging";
     Bench fault;
     fault.on();
     fault.queueRenew();
@@ -694,7 +680,10 @@ static void isolation() {
     fault.dtpt = !wet;
     fault.decide();
     fault.withdraw();
-    CHECK(!fault.enable && fault.link.plan.why_off == PIANO_CHG_OFF_FAULT);
+    if (wet) {
+      fault.run(20);
+      CHECK(fault.enable && fault.bus == 5000 && fault.link.st.hv == PIANO_CHG_HV_OFF && fault.icl > 500);
+    } else CHECK(!fault.enable && fault.link.plan.why_off == PIANO_CHG_OFF_FAULT);
   }
 }
 

@@ -115,11 +115,7 @@ static void fullDuringRetry() {
         r.y.done = 0;
         r.y.soc_pct = r.y.soc_high_pct = 89;
         r.cells(4300, 3000);
-        const uint64_t due = r.s.route.next_ms;   // 30 s after it last carried
-        CHECK(due > r.y.now_ms + 25000 && due <= r.y.now_ms + 30000);
-        r.tick(unsigned(due - r.y.now_ms) - 1);
-        CHECK(r.s.gate == PIANO_CPS_GATE_RETRY);
-        r.tick(1);
+        r.tick(100);   // the gauge is back: no wait of ours
         CHECK(r.p.state == PIANO_CPS_BUCK_HOLD);
         CHECK(r.s.curve.profile == (full ? PIANO_CHG_CP_NORMAL : PIANO_CHG_CP_FFC));
         ++r.y.attach_seq;
@@ -153,11 +149,7 @@ static void fullDuringRetry() {
 
 static void entryAndHealth() {
     Pump r;
-    r.y.soc_entry_max = 77; // 80/75 configuration from piano_charge_cp_sys
-    r.y.soc_high_pct = r.y.soc_pct = 78;
-    r.tick(3000);
-    CHECK(r.s.gate == PIANO_CPS_GATE_SOC);
-    r.y.soc_high_pct = r.y.soc_pct = 76;
+    r.y.soc_high_pct = r.y.soc_pct = 78;   // the owner's 80 % limit: the pump charges up to it
     r.open();
     r.y.soc_high_pct = r.y.soc_pct = 79;
     r.tick(700);
@@ -190,34 +182,13 @@ static void splitAndCrossing() {
         r.y.ffc_eligible = fast;
         r.cells(4100, 3000);
         r.open();
-        CHECK(r.s.initial_ibus_ma == 3400 && r.s.curve.ffc == fast);
+        CHECK(r.s.initial_ibus_ma == 3800 && r.s.curve.ffc == fast);
         r.d.adc.ibus_ma = 2200;
         r.tick(700);
-        CHECK(r.p.ibat_target_ma == 8000 && r.p.ibus_target_ma == 3400);
-        CHECK(r.p.out.buck_icl_ma == (fast ? 500u : 0u));
-        // At nominal 2:1 the no-share branch has room for only 6800.
-        // Compare a ceiling with the snapshot, never infer the actual split.
-        if (!fast) CHECK(2 * r.p.ibus_target_ma < 7529);
-        if (fast) {
-            r.y.buck_ibus_ma = 500;
-            r.tick(700); // exactly 2700 combined
-            CHECK(r.p.out.buck_icl_ma == 500 && r.p.out.buck_fcc_ma == 1000);
-            r.d.adc.ibus_ma = 2401;
-            r.tick(700); // wait for room for the new ICL
-            CHECK(r.p.out.buck_icl_ma == 500 && r.p.ibus_target_ma == 2400);
-            r.d.adc.ibus_ma = 2201;
-            r.y.buck_pending = 1;
-            r.tick(700);
-            CHECK(r.p.out.buck_icl_ma == 500);
-            r.y.buck_pending = 0;
-            r.tick(700);
-            CHECK(r.p.out.buck_icl_ma == 1500 && r.p.out.buck_fcc_ma == 2000);
-            CHECK(r.p.ibus_target_ma == 2400); // reserve 1500 before readback
-            r.y.buck_ibus_ma = 900;
-            r.tick(700);
-            CHECK(r.p.ibus_target_ma == 3000); // measured draw, also (8000 - 2000) / 2
-            CHECK(2 * r.p.ibus_target_ma + r.p.out.buck_fcc_ma >= 7529);
-        }
+        // The pump alone carries it, as measured on Android (7504 mA into the cells, nothing on the USB path): the buck's share
+        // would come out of the same 4.1 A.
+        CHECK(r.p.ibat_target_ma == 8000 && r.p.ibus_target_ma == 3800);
+        CHECK(!r.p.out.buck_icl_ma && 2 * r.p.ibus_target_ma >= 7529);
         r.y.soc_pct = r.y.soc_high_pct = 42;
         for (int mv : {4114, 4142, 4144, 4149, 4150}) {
             r.cells(mv, 7529);
@@ -272,8 +243,9 @@ static void scenes() {
     Pump r;
     r.open();
     struct Sample {int dc; unsigned target;};
-    for (auto sample : {Sample{350, 10500}, Sample{360, 10500}, Sample{390, 4400},
-                        Sample{-1, 4400}, Sample{371, 4400}, Sample{370, 9000}, Sample{320, 12000}}) {
+    // the display lit; the looser of the two scenes
+    for (auto sample : {Sample{350, 10500}, Sample{360, 10500}, Sample{390, 6200},
+                        Sample{-1, 6200}, Sample{381, 6200}, Sample{370, 9000}, Sample{320, 12000}}) {
         r.y.skin_valid = sample.dc >= 0;
         r.y.t_skin_dc = sample.dc;
         r.tick(700);

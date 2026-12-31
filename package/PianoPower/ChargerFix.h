@@ -12,7 +12,7 @@
 //    each recovery step; a change of CHGR's state is logged with every status byte that moved within those 2 s.
 // 3. The recovery (level 1 only; piano-power-chgfix=1 or 2, default 0 = none). When CHGR has read DISABLED for 20 s with its
 //    enable command on, the command register in control, and every gate of ChargerEnable's set passing (a source on the port, both
-//    packs read, below 4350 mV, not full, 15-45 C), one step, judged 15 s after its last write by the CHGR state and the packs:
+//    packs read, below 4350 mV, not full, -9 to below 48 C), one step, judged 15 s after its last write by the CHGR state and the packs:
 //      A  the enable command pulsed: CHGR +0x42 bit 0 off for 2 s, then on (ChargerEnable::fixPulse, its allowlist);
 //      B  AICL restarted: MISC +0x44 0x00 -> 0x02 (only when it reads 0x00: a command register at rest);
 //      C  (=2 only) the USB input suspended for 1 s: USBIN +0x40 bit 0 set, then clear (only with USBIN's plug-in status bit set and

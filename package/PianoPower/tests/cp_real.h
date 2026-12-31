@@ -34,6 +34,7 @@ struct RealController final : Controller {
   PianoMippsKeys keys{};
   bool keys_loaded = false, mipps_will_run = false, mipps_running = false, probed = false, sleep_ok = true;
   uint32_t mipps_attach = 0;
+  bool contact_trip = false;
   struct Pending {uint64_t at; uint32_t prop; uint32_t value;};
   std::vector<Pending> q;
   uint32_t pps_taken = 0;
@@ -104,7 +105,6 @@ struct RealController final : Controller {
     y = {};
     y.attach_seq = s.attach_seq; y.attached = s.attached; y.awake = !s.sleep_request; y.sleep_pending = s.sleep_request;
     y.health_hold = s.health_hold;
-    y.soc_entry_max = p.cfg.health_policy ? 77 : 0;   // piano_charge_cp_sys(): the health limit's stop - 3
     y.src_kind = (s.real_type == prop::T_PPS || s.real_type == prop::T_PD_VERIFIED) && s.apdo_max_ma ? PIANO_CPS_SRC_PPS : PIANO_CPS_SRC_NONE;
     y.mca_ready = y.src_kind == PIANO_CPS_SRC_PPS; y.mca_entry = y.mca_ready && !st.mca_authority;
     y.verify_idle = p.verify == 0; y.pd_authenticated = m.verified && s.attach_seq == mipps_attach;
@@ -119,6 +119,9 @@ struct RealController final : Controller {
     y.cells_valid = y.gauges_valid;
     y.t_cool_dc = std::min(s.g[0].temp_c10, s.g[1].temp_c10); y.t_warm_dc = std::max(s.g[0].temp_c10, s.g[1].temp_c10);
     y.conn_valid = 1; y.t_conn_dc = std::max(s.conn_c10, s.conn2_c10);
+    // ChargePolicy's contact rule (stock's: 60 C, until below 55), which the policy hands over as its safety stop
+    if (y.t_conn_dc >= 600) contact_trip = true; else if (y.t_conn_dc < 550) contact_trip = false;
+    y.safety_stop = contact_trip;
   }
   void tick(const Sensors &s, Bus &, Firmware &fw) override {
     const uint64_t now = s.now_ms;
@@ -171,7 +174,7 @@ struct RealController final : Controller {
     sys.vbat_max_mv = fresh.vbat_max_mv; sys.vbat_min_mv = fresh.vbat_min_mv; sys.ibat_a_ma = fresh.ibat_a_ma; sys.ibat_b_ma = fresh.ibat_b_ma;
     // fresh as in the worker (fork C, cp-int): the connector thermistors and the pack temperatures, the health hold (the packs'
     // SOC) and the attachment (the PMIC port) read every pass, not from the codec's snapshot
-    sys.conn_valid = fresh.conn_valid; sys.t_conn_dc = fresh.t_conn_dc;
+    sys.conn_valid = fresh.conn_valid; sys.t_conn_dc = fresh.t_conn_dc; sys.safety_stop = fresh.safety_stop;
     sys.t_cool_dc = fresh.t_cool_dc; sys.t_warm_dc = fresh.t_warm_dc;
     sys.health_hold = fresh.health_hold;
     sys.attached = fresh.attached; sys.attach_seq = fresh.attach_seq;

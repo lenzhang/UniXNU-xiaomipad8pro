@@ -27,7 +27,7 @@
  *   - the charge current of a source whose Type-C current is trusted above its row: the DCP row's (a 1.5 / 3.0 A Rp is a 1.5 / 3 A
  *     source), within the ceiling and the same derating;
  *   - the charging restart (cfg.kick, docs §17): the packs at 0 mA over two gauge readings 20 s apart while the input has current to
- *     spare, below 95 % and the float voltage, 15-45 degC: 0x2003 = 0, then 1, the charge current sent again, and the next reading
+ *     spare, below 95 % and the float voltage: 0x2003 = 0, then 1, the charge current sent again, and the next reading
  *     judges it; three per attach at most, two minutes apart (2026-11-12: every native boot stopped charging at about 40 s of
  *     uptime and the firmware, once started, kept the input on and the battery at 0 mA);
  *   - the one-line balance of each report (piano_charge_balance: input, battery, the system by difference);
@@ -102,12 +102,10 @@ typedef struct {
                             * is not watched while the system sleeps) */
     uint16_t icl_cap_ma, fcc_cap_ma;   /* the owner's allowlist ceilings (0: the defaults above) */
     uint8_t rp;            /* trust the Type-C Rp current (piano-power-rp): a source without a PD contract that advertises 1.5 A or
-                            * 3.0 A gets that as its 5 V input limit, within icl_cap_ma, instead of its class row; only while a
-                            * connector temperature reads and is below 50 degC, and not after the bus sagged under such a limit */
+                            * 3.0 A gets that as its 5 V input limit, within icl_cap_ma, instead of its class row; not after the
+                            * bus sagged under such a limit on this attachment */
     uint8_t ramp;          /* with rp: firmware AICL or a stepped probe in strict mode, steps otherwise (docs §15), within rp_cap_ma;
-                            * up to 1.5 A without a connector reading (BC 1.2's and the 1.5 A Rp's current, as the DCP row), above it
-                            * only while a connector reads below 50 degC; a sag, a quick detach or a refusal lowers the ceiling
-                            * by one step for 60 s, then the guarded steps may retry. 0: the Rp limit at once, within icl_cap_ma,
+                            * a sag, a quick loss of the bus or a refusal lowers the ceiling by one step for 60 s, then the guarded steps may retry. 0: the Rp limit at once, within icl_cap_ma,
                             * and a sag ends the trust */
     uint16_t rp_cap_ma;    /* the stepped Rp limit's ceiling (0: icl_cap_ma; at most PIANO_CHG_RP_ABS_MAX); only with ramp */
     uint8_t strict_contract : 1; /* production buck session: current UCSI contract and safety gates required for HV;
@@ -133,14 +131,10 @@ typedef struct {
     uint8_t pump;          /* the SC8541 session may own the source (ChargePumpSession.h): the zero input vote, the buck's share
                             * beside the pump, and AICL started again after the hand-back. A plain charger is decided the same
                             * with or without it. */
-    uint8_t warm_fcc;      /* piano-power-warm-fcc (2026-11-29 thermal envelope, default 1): the battery's warm band, the charge
-                            * current at most 1000 mA from 42 degC and the 500 mA floor from 45 degC (JEITA's end of the standard
-                            * range), before PianoThermal's battery guard takes performance away (45 / 48 / 55 degC); 0: as before */
     /* charge-parity (20261130): the Ubuntu port v1.6.5's stock current tables (xiaomi_mca.c), off by default: */
     uint8_t stock_table;   /* piano-power-stock-table: the FLOAT/unknown 5 V input row 1000 mA, the JEITA charge-current rows
-                            * 880/1768/4520/7232/full/4520 instead of the -300 mA/degC ramp (the warm band still clamps it when
-                            * on), the battery's hot >= 55 / cold < -9 charging stops (release < 53 / >= -7) without the health
-                            * mode, and the cold float 4500 mV while every sensor reads <= 16 degC (left at 18) */
+                            * 880/1768/4520/7232/full/4520 instead of the -300 mA/degC ramp, the battery's hot >= 55 / cold < -9
+                            * charging stops (release < 53 / >= -7), and the cold float 4500 mV while every sensor reads <= 16 degC (left at 18) */
     uint8_t hv_parity;     /* piano-power-hv-parity: the non-strict fixed-9 V path asks on the first qualifying pass, without the
                             * 15 s attach wait (xiaomi_mca.c: "re-asks the target on its next observation. There is no separate
                             * 10/60 s cooldown"); the never-mid-authentication check, the settle window, the fallback and the
@@ -237,6 +231,7 @@ typedef struct {
     uint8_t pdos;           /* 0x21011: {min mV, max mV, max mA}, fixed when min == max */
     uint8_t pps9_object;    /* position of the selected 9 V APDO in the validated source list */
     int16_t t_skin_dc;      /* validated virtual skin temperature in 0.1 degC */
+    uint8_t display_dark;   /* the display is known to be dark: stock's skin rows have a column for it (0: lit, or not known) */
     uint32_t pdo[7][3];
     /* the two gauges (PIANO_CHG_IN_GAUGES: both packs read) */
     int32_t soc_max_pct, soc_min_pct;   /* the higher and the lower pack's charge */
@@ -269,6 +264,16 @@ typedef struct {
     uint32_t faults;              /* nonzero confirmed prohibited state (wet/ISC/SOA), not missing data */
 } PianoChargeInput;
 
+/* The rungs reached on stock's two skin ladders (piano_skin_level). */
+typedef struct {uint8_t game, normal;} PianoSkinStage;
+
+/* Stock's connector over-heat limits (connector_antiburn): 65 degC, or 60 degC while the board itself is at 50 degC or below, or unread.
+ * The third, 4 degC/s from 35 degC, needs two samples: contacts() in ChargePolicy.c, which also holds the trip until below 55 degC. */
+static inline int piano_contact_hot(int32_t mc, int board_valid, int32_t board_mc)
+{
+    return mc >= 65000 || (mc >= 60000 && (!board_valid || board_mc / 1000 <= 50));
+}
+
 /* the write slots */
 enum {PIANO_CHG_S_ENABLE = 0, PIANO_CHG_S_FCC, PIANO_CHG_S_ICL, PIANO_CHG_S_VOLT, PIANO_CHG_S_FV, PIANO_CHG_S_AICL, PIANO_CHG_S_AICL_RUN, PIANO_CHG_SLOTS};
 enum {PIANO_CHG_HV_OFF = 0, PIANO_CHG_HV_ASKED, PIANO_CHG_HV_ON, PIANO_CHG_HV_BLOCKED};
@@ -292,9 +297,7 @@ typedef struct {
     uint8_t tries[PIANO_CHG_SLOTS];       /* refusals of that value in a row */
     uint8_t mismatch[PIANO_CHG_SLOTS];    /* read-backs in a row that disagree with what was taken */
     uint8_t rewrites[PIANO_CHG_SLOTS];    /* writes repeated because the read-back disagreed */
-    /* the charge current's thermal steps */
-    uint32_t fcc_full;
-    uint64_t fcc_raise_ms;
+    uint8_t fcc_zone;             /* the coolest reading's charge-current row: 1 + its lower edge (3 or 8 degC), 0 not known yet */
     /* 9 V */
     uint8_t hv, hv_pps, hv_qc, hv_renegs, hv_checks;
     /* the 9 V session in force (or being asked for, or withdrawn) stands on the firmware's source list and the measured bus, not on a
@@ -304,15 +307,14 @@ typedef struct {
      * (0: none; the contract must confirm it), and requests refused because they named no advertised object (saturates) */
     uint8_t ladder, ladder_obj, ladder_refused;
     uint32_t hv_ma;
-    uint8_t pps_acked, pps_failed, pps_skin_hot;
-    uint8_t pps_buck_refused; /* after a PPS refusal, only a fresh fixed contract may raise the bus on this attach */
+    uint8_t pps_acked, pps_failed;
+    uint8_t pps_buck_refused; /* after a PPS refusal a source's fixed 9 V goes first on this attach */
     uint8_t pd_5v_high, pd_5v_sag, pd_hv_sag;
-    uint8_t hv_derate_steps;
-    uint64_t hv_derate_due_ms, hv_cool_since_ms, pd_detach_since_ms;
+    uint8_t hv_fails;         /* raised voltages lost or not reached in a row (strict session): the next try's delay follows it */
+    uint64_t hv_on_ms, pd_detach_since_ms;
     /* For PPS, the initial plan time, then the plan time of the last acknowledged write. */
     uint64_t hv_asked_ms, hv_retry_ms;
     uint64_t hv_lost_ms, hv_backoff_until_ms;
-    uint32_t hv_backoff_ms;  /* repeated source resets before the requested voltage arrives */
     /* Preserve Battery Health */
     uint8_t hold, hot, cold, disabled, soc_lost, stop_noted, fw_noted;
     uint64_t soc_lost_ms, off_since_ms;
@@ -338,8 +340,8 @@ typedef struct {
     uint8_t wedge_checks, wedge_resyncs, wedge_reported, stale_withdraw;
     uint64_t wedge_since_ms;
     uint32_t events;              /* from the acknowledgements, handed to the next plan */
-    /* the Type-C Rp current (cfg.rp): distrusted for the boot after a sag or two quick detaches under it */
-    uint8_t rp_distrust, rp_strikes, rp_noted;
+    /* the Type-C Rp current (cfg.rp): distrusted for the attachment after a sag under it */
+    uint8_t rp_distrust;
     uint64_t rp_taken_ms;         /* since when an input limit from the Rp is in force (0: none) */
     /* the stepped Rp limit (cfg.ramp): the step wanted now (0: not stepping), the row it starts from, when the step was taken and
      * the decisions since, when the last step up was planned (a detach within 30 s of it counts against it), the temporary ceiling
@@ -357,8 +359,9 @@ typedef struct {
     uint32_t contact_round;
     uint64_t contact_ms[2];
     int32_t contact_mc[2];
-    uint8_t contact_trip, skin_stage;
-    uint8_t conn_hot, chgr_hot, ntc_apart, ntc_hot, ntc_cold, ntc_term_hot;
+    uint8_t contact_trip;
+    PianoSkinStage skin_stage;
+    uint8_t ntc_apart, ntc_hot, ntc_cold, ntc_term_hot;
     int32_t ntc_last_c;
     /* the charging restart (cfg.kick): the stage (PIANO_CHG_KICK_*), restarts since the attach, when the last began, since when
      * (the gauge reading's time) the packs read 0 mA with everything else in place, when the resume was taken, what judged it */
@@ -390,14 +393,11 @@ enum {
     PIANO_CHG_EV_WEDGE_RESYNC = 1u << 19,  /* the firmware sees no source, the PMIC does: everything sent again (#18) */
     PIANO_CHG_EV_WEDGED = 1u << 20,        /* still so after two re-syncs: replug or reboot */
     PIANO_CHG_EV_SLEEP = 1u << 21,         /* the sleep handover began */
-    PIANO_CHG_EV_RP_DISTRUST = 1u << 22,   /* the bus sagged below 4.5 V under an input limit from the Rp, or the source went twice
-                                            * within 30 s of one: the class rows for the rest of the boot */
-    PIANO_CHG_EV_RP_WITHHELD = 1u << 23,   /* cfg.rp, a 1.5/3.0 A Rp, and no connector temperature below 50 degC: the class row */
+    PIANO_CHG_EV_RP_DISTRUST = 1u << 22,   /* the bus sagged below 4.5 V under an input limit from the Rp: the class rows for this
+                                            * attachment */
     PIANO_CHG_EV_NTC_APART = 1u << 24,     /* the battery thermistor and the packs more than 10 degC apart (the warmer counts) */
-    PIANO_CHG_EV_CONN_HOT = 1u << 25,      /* a connector at or above 60 degC: input limit 100 mA */
-    PIANO_CHG_EV_CONN_COOL = 1u << 26,     /* both connectors read below 50 degC again */
-    PIANO_CHG_EV_CHGR_HOT = 1u << 27,      /* the charger at or above 85 degC: input limit 500 mA at most */
-    PIANO_CHG_EV_CHGR_COOL = 1u << 28,     /* the charger reads below 75 degC again */
+    PIANO_CHG_EV_CONN_HOT = 1u << 25,      /* stock's connector over-heat rule tripped: charging off, input limit 100 mA */
+    PIANO_CHG_EV_CONN_COOL = 1u << 26,     /* released: below 55 degC and not rising */
     PIANO_CHG_EV_RAMP_STEP = 1u << 29,     /* the stepped Rp limit goes up one step (plan.ramp_from_ma -> plan.ramp_ma) */
     PIANO_CHG_EV_RAMP_BACK = 1u << 30,     /* one step back, temporary ceiling lowered (plan.ramp_back_*: a sag, a quick detach, a
                                             * refusal) */
@@ -432,7 +432,7 @@ enum {PIANO_CHG_OFF_NONE = 0, PIANO_CHG_OFF_LIMIT, PIANO_CHG_OFF_HOT, PIANO_CHG_
       PIANO_CHG_OFF_WARM_FV,   /* cfg.fv_hot: 48 degC or more and the higher pack at the 4060 mV warm float */
       PIANO_CHG_OFF_PAUSE, PIANO_CHG_OFF_CELL_FV, PIANO_CHG_OFF_FULL};    /* cfg.pause: the charge pause, the charger powering the system at its contract */
 /* where the input limit came from (plan.icl_why) */
-enum {PIANO_CHG_ICL_ROW = 0, PIANO_CHG_ICL_RP, PIANO_CHG_ICL_9V, PIANO_CHG_ICL_CONN, PIANO_CHG_ICL_CHGR,
+enum {PIANO_CHG_ICL_ROW = 0, PIANO_CHG_ICL_RP, PIANO_CHG_ICL_9V, PIANO_CHG_ICL_CONN,
       PIANO_CHG_ICL_CONTRACT_5V};
 /* why the stock 4480 mV float is not in force (plan.fv_why, the buck-fast line's fv_why): plan_fv reads its own predicate
  * term by term, in its order, and records the first false one (the diagnostic of 2026-12-08: pad2 at 89 % "not charging" on
@@ -441,11 +441,9 @@ enum {PIANO_CHG_FV_WHY_NONE = 0,
       PIANO_CHG_FV_WHY_FULL,               /* the stock float is the plan's target */
       PIANO_CHG_FV_WHY_NO_PD_BUCK,         /* not the PD buck profile (cfg.strict_contract, hv_caps, hv) */
       PIANO_CHG_FV_WHY_NO_CHARGE,          /* the plan does not want charging now */
-      PIANO_CHG_FV_WHY_NOT_5V_OR_9V,       /* neither a 9 V PD session nor a plain USB 5 V one (PD without a contract, QC, ...) */
-      PIANO_CHG_FV_WHY_ICL_WHY,            /* a USB 5 V source, but the input limit is neither the class row nor the Rp current (a board hold) */
-      PIANO_CHG_FV_WHY_CONTRACT_TRANSITION, PIANO_CHG_FV_WHY_HV_QC, PIANO_CHG_FV_WHY_CP_OWNS, PIANO_CHG_FV_WHY_SLEEPING,
+      PIANO_CHG_FV_WHY_NO_BUS,             /* no source on the bus */
+      PIANO_CHG_FV_WHY_SLEEPING,
       PIANO_CHG_FV_WHY_GAUGE_STALE, PIANO_CHG_FV_WHY_TEMP_INVALID, PIANO_CHG_FV_WHY_TERM_HOT,
-      PIANO_CHG_FV_WHY_SKIN_HOT,           /* the 9 V / PPS session only: a plain USB 5 V float has no skin gate */
       PIANO_CHG_FV_WHY_FULL_PATH,          /* cfg.full_charge without the strict contract: its own float table */
       PIANO_CHG_FV_WHY_WARM_FLOAT,         /* 4060 from 48 degC */
       PIANO_CHG_FV_WHY_COLD_FLOAT,         /* 4500, the stock cold row */
@@ -460,7 +458,7 @@ enum {
     PIANO_CHG_LAD_MIPPS,          /* an authentication exchange is running at 5 V */
     PIANO_CHG_LAD_5V_READY,       /* 5 V ready for the pump or a buck 9 V request */
     PIANO_CHG_LAD_9V_ASKED,       /* the 9 V request is out for a listed object, not confirmed yet */
-    PIANO_CHG_LAD_9V,             /* 9 V confirmed: contract on the planned object, the bus 8.0-9.6 V */
+    PIANO_CHG_LAD_9V,             /* 9 V confirmed: contract on the planned object, the bus in 7.6-10 V */
 };
 /* why a request was refused (plan.ladder_refusal) */
 enum {PIANO_CHG_LREF_NONE = 0, PIANO_CHG_LREF_UNLISTED, PIANO_CHG_LREF_ORDER, PIANO_CHG_LREF_OBJECT};
@@ -507,19 +505,29 @@ typedef struct {
     uint8_t notify_held;   /* T-14b: this decision only held the limits in force through a UCSI notification (no new judgment) */
 } PianoChargePlan;
 
-/* Existing cgame/wgame scene (thermal-cgame.conf:21-26). Retain its
- * hysteresis on a missing sample. Other scenes need a measured selector. */
-static inline unsigned piano_skin_level(uint8_t *stage, int valid, int dc)
+/* Stock's wired thermal level from the virtual skin, on its two scenes: cgame/wgame (thermal-cgame.conf:21-26) and the everyday one
+ * (thermal-normal.conf:48-53, a column for the lit and one for the dark display; G102444-57 and G106652-108600 show both). Stock
+ * applies either at the same skin temperature, by the application in front, which we do not know: the looser of the two rows is in
+ * force, so never one that stock does not use at that temperature. Each ladder keeps its hysteresis, also on a missing sample. */
+static inline unsigned piano_skin_level(PianoSkinStage *stage, int valid, int dc, int dark)
 {
-    static const struct {int16_t trip_dc, clear_dc; uint8_t level;} steps[] = {
+    static const struct {int16_t trip_dc, clear_dc; uint8_t level;} game[] = {
         {350, 320, 1}, {370, 350, 2}, {390, 370, 8},
         {400, 390, 9}, {440, 420, 12}, {450, 440, 15}
     };
+    static const struct {int16_t trip_dc, clear_dc; uint8_t lit, dark;} normal[] = {
+        {350, 320, 2, 0}, {360, 350, 3, 1}, {373, 360, 3, 2}, {380, 360, 4, 3}, {390, 380, 5, 3}, {400, 390, 6, 3},
+        {410, 390, 7, 3}, {420, 410, 10, 4}, {430, 420, 12, 5}, {440, 430, 12, 12}, {450, 440, 12, 12}
+    };
     if (valid) {
-        while (*stage < sizeof steps / sizeof steps[0] && dc >= steps[*stage].trip_dc) ++*stage;
-        while (*stage && dc <= steps[*stage - 1].clear_dc) --*stage;
+        while (stage->game < sizeof game / sizeof game[0] && dc >= game[stage->game].trip_dc) ++stage->game;
+        while (stage->game && dc <= game[stage->game - 1].clear_dc) --stage->game;
+        while (stage->normal < sizeof normal / sizeof normal[0] && dc >= normal[stage->normal].trip_dc) ++stage->normal;
+        while (stage->normal && dc <= normal[stage->normal - 1].clear_dc) --stage->normal;
     }
-    return *stage ? steps[*stage - 1].level : 0;
+    const unsigned g = stage->game ? game[stage->game - 1].level : 0;
+    const unsigned n = !stage->normal ? 0 : dark ? normal[stage->normal - 1].dark : normal[stage->normal - 1].lit;
+    return g < n ? g : n;
 }
 
 /* D3828. Level zero withdraws the vote. Divider operation has its own
@@ -587,10 +595,6 @@ uint32_t piano_charge_fcc_thermal(uint32_t full, int t_valid, int32_t t_c);
 /* cfg.stock_table's charge-current rows (xiaomi_mca.c xiaomi_mca_jeita_ma, read as a specification): tbat < 3 degC -> 880 mA,
  * < 8 -> 1768, < 13 -> 4520, < 18 -> 7232, through 48 -> full, from 48 -> 4520; without a temperature the current stands. */
 uint32_t piano_charge_fcc_jeita(uint32_t full, int t_valid, int32_t t_c);
-/* The warm band alone: at most 1000 mA from 42 degC and 500 mA from 45 degC; it never raises a current. */
-uint32_t piano_charge_fcc_band(uint32_t fcc, int t_valid, int32_t t_c);
-/* With the warm band (cfg.warm_fcc): piano_charge_fcc_thermal, then piano_charge_fcc_band; it never raises a current. */
-uint32_t piano_charge_fcc_warm(uint32_t full, int warm_band, int t_valid, int32_t t_c);
 /* The lowest current among the PDOs and APDOs whose range covers 5 V, 0 when none. */
 uint32_t piano_charge_pdo_5v_ma(const uint32_t pdo[][3], unsigned n);
 /* A fixed 9 V PDO's current (>= 100 mA), else with allow_pps the largest APDO current covering 9 V (>= 500, capped at 3000) and
