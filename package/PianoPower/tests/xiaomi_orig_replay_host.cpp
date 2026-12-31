@@ -485,12 +485,15 @@ struct Rig {
   // (ChargeLink::step refuses otherwise), no pump, PPS or QC word, the float one of the buck's, the currents within the caps.
   void limits() const
   {
+    unsigned more = 0;
     for (const Write &w : writes) {
       if (w.property == PIANO_MCA_ICL) CHECK(w.value >= 100 && w.value <= 3000 && (w.busMv < 6000 || w.value <= PIANO_CHG_ICL_ABS_MAX));
       if (w.property == PIANO_MCA_FCC) CHECK(w.value >= 100 && w.value <= 4000);
       if (w.property == PIANO_MCA_PD_FIXED) CHECK(w.value == 5000 || w.value == 9000);
       if (w.property == PIANO_MCA_TERM_VOLT) CHECK(w.value == 4400 || w.value == 4480 || w.value == 4060 || w.value == 4500);
-      CHECK(w.property != PIANO_MCA_PPS && w.property != PIANO_MCA_QC_VOLT && w.property != PIANO_MCA_QC_PULSE &&
+      // the one PPS word: more current from the fixed 9 V in force (33.2), which this replay's firmware does not act on
+      CHECK(w.property != PIANO_MCA_PPS || (w.value == piano_charge_fixed_ma_word(2500) && w.busMv >= 8000 && ++more == 1));
+      CHECK(w.property != PIANO_MCA_QC_VOLT && w.property != PIANO_MCA_QC_PULSE &&
             w.property != PIANO_MCA_CP_STATE && w.property != PIANO_MCA_INPUT_SUSPEND);
     }
     CHECK(!link.refusedTotal);
@@ -550,8 +553,8 @@ static void nineVolts(Nine answer, const char *name)
   case NineObject2:
     CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000 && r.contract.valid && r.contract.mv == 9000 && r.contract.object == 2);
     CHECK(r.count(PIANO_MCA_PD_FIXED) == 1);
-    // The fixed 9 V vote applies even with a decoded 3 A request.
-    CHECK(r.props[PIANO_MCA_ICL] == 1600);
+    // 9 V asked from the firmware's list, as the 5 V request could not be decoded: the 1600 mA row, and no more is asked (33.2)
+    CHECK(r.props[PIANO_MCA_ICL] == 1600 && !r.count(PIANO_MCA_PPS));
     break;
   case NineUnmapped:
     CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000 && !r.contract.valid);

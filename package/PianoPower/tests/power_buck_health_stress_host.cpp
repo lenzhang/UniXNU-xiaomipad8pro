@@ -54,7 +54,8 @@ struct Bench {
   uint32_t pdos[7][3] = {{5000, 5000, 3000}};
   uint64_t now = 1000, packSampleMs = 0;
   uint32_t rdo = fixed5Rdo, bus = 5000, icl = 100, fcc = 500, fv = 4400, enable = 1;
-  unsigned ppsWrites = 0, raises = 0, withdrawals = 0, stops = 0, resumes = 0;
+  uint32_t firmwareFixedMa = 5000;   // 1600: the real firmware's bound on a request by voltage (33.2)
+  unsigned ppsWrites = 0, moreWrites = 0, raises = 0, withdrawals = 0, stops = 0, resumes = 0;
   unsigned maxIcl = 0, sourceLimit = 3000, aiclResult = 0, aiclReruns = 0;
   bool ignoreHvAicl = false, refuseHvAicl = false;
   bool aiclStatusReadable = true, aiclEnabled = false, aiclReportsCurrent = true, pdosReadable = true;
@@ -276,6 +277,12 @@ struct Bench {
         break;
       case PIANO_MCA_PPS: {
         const uint32_t ma = (value & 0xffff) * 50;
+        if (piano_charge_fixed_ma(value)) {   // more current from the fixed object in force
+          CHECK(adapter.type == PIANO_CHG_T_PD && bus == 9000 && rdo >> 28 == 2 && ma > 1600 && ma <= pdos[1][2]);
+          ++moreWrites;
+          rdo = 2u << 28 | (ma / 10) << 10 | ma / 10;
+          break;
+        }
         const auto offer = std::find_if(std::begin(pdos), std::end(pdos), [ma](const auto &pdo) {
           return pdo[0] < 9000 && pdo[1] >= 9000 && ma <= pdo[2];
         });
@@ -322,7 +329,8 @@ struct Bench {
           });
           CHECK(offer != std::end(pdos));
           const auto object = uint32_t(offer - pdos + 1);
-          rdo = object << 28 | ((*offer)[2] / 10) << 10 | (*offer)[2] / 10;
+          const uint32_t ma = std::min(firmwareFixedMa, (*offer)[2]);
+          rdo = object << 28 | (ma / 10) << 10 | ma / 10;
         }
         if (bus == 5000 && vendorFallback) reportVendor5V();
         break;
@@ -633,6 +641,7 @@ static void androidPdCapture() {
   // summary has no PDO payload. Mix in a test APDO to exercise fixed 9 V preference.
   scenario = "Android 5 V AICL and verification before fixed 9 V";
   Bench b({"5 V/3 A and 9 V/3 A PD", PIANO_CHG_T_PD, 1, 2, 3000}, true, true);
+  b.firmwareFixedMa = 1600;
   b.pdos[2][0] = 3300;
   b.pdos[2][1] = 11000;
   b.pdos[2][2] = 3000;
@@ -668,7 +677,7 @@ static void androidPdCapture() {
   b.exchangeCurrent = true;
   b.ticks(6);
   CHECK(b.raises == 1 && b.bus == 9000 && b.link.in.contract_protocol == 1 &&
-        b.link.plan.icl_why == PIANO_CHG_ICL_9V && b.icl == 1600 && b.fcc == 3000);
+        b.link.plan.icl_why == PIANO_CHG_ICL_9V && !b.moreWrites && b.icl == 1600 && b.fcc == 3000);   // type 12: never more (33.2)
 
   scenario = "Android PPS source with a validated APDO at 9 V";
   Bench apdo(pps, true, true);
@@ -687,6 +696,7 @@ static void stuckHvAicl() {
   scenario = "fixed 9 V AICL reads zero after the enable";
   for (bool refuse : {false, true}) {
     Bench b(fixed, true);
+    b.firmwareFixedMa = 1600;
     b.ignoreHvAicl = true;
     b.refuseHvAicl = refuse;
     b.verifyBusy = true;
@@ -700,7 +710,8 @@ static void stuckHvAicl() {
     CHECK(b.icl == 1600);
     for (unsigned i = 0; i < 18; ++i) b.tick(500);
     if (refuse) CHECK(b.link.st.tries[PIANO_CHG_S_AICL] <= 3);
-    CHECK(b.bus == 9000 && b.icl == 1600 && b.fcc == 3000);
+    // by now the object's own current has been asked for and read back (33.2)
+    CHECK(b.bus == 9000 && b.moreWrites == 1 && b.icl == std::min(2500u, b.pdos[1][2] / 50 * 50) && b.fcc == 3000);
   }
 }
 
@@ -879,6 +890,7 @@ static void pumpFallbackLadder(bool authenticated) {
     b.pdos[1][0] = b.pdos[1][1] = 9000;
     b.pdos[1][2] = 3000;
     b.failedExchange = !authenticated;
+    b.firmwareFixedMa = 1600;
     b.exchangeCurrent = b.pdVerified = b.typeVerified = authenticated;
     b.verifyBusy = true;
     b.ticks(3);
@@ -917,8 +929,9 @@ static void fixedOnlyAfterFailedMiPps() {
   b.pdos[1][0] = b.pdos[1][1] = 9000;
   b.pdos[1][2] = 3000;
   b.failedExchange = true;
+  b.firmwareFixedMa = 1600;
   b.ticks(12);
-  CHECK(!b.ppsWrites && b.fixedAttempts == 1 && b.bus == 9000 && b.icl == 1600);
+  CHECK(!b.ppsWrites && b.fixedAttempts == 1 && b.moreWrites == 1 && b.bus == 9000 && b.icl == 2500 && b.fcc == 3000);
 }
 
 int main() {

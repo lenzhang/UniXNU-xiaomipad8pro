@@ -1667,7 +1667,7 @@ K = kernel log, Q = device tree); X = line of the Linux port's `xiaomi_mca.c` (r
 | **Input current** | | | | |
 | 5 V SDP / CDP / float / DCP | 500 / 900 / 1000 / 1500 | the same (B3-18) | DCP and float up to 3000 with AICL | stock's rows; a Type-C Rp of 1.5 / 3 A raises them |
 | 5 V, the source's own 3 A (PD contract, Rp 3 A) | 10 s wait for `0x2012`, then +100 mA every 10 s, because it reads 0 here | firmware AICL | written at once (X2050-2083) | written at once; a sag below 4.5 V, a lost bus or a refusal goes back to at most 1500 mA |
-| 9 V fixed PD | 1600 | 1600 (B33; log `ap_icl 1600`, `adsp_icl 1600`, G30242-48) | contract, at most 2500, else 1600 | **1600** (33.2) |
+| 9 V fixed PD | 1600 | 1600 (B33; log `ap_icl 1600`, `adsp_icl 1600`, G30242-48) | contract, at most 2500, else 1600 | 1600, then the source's own current up to **2500** once the RDO shows it (33.2, above stock) |
 | 9 V PPS, buck | 2500 | 2500 (B34) | 2500 | 2500 |
 | 9 V QC2 / QC3 | 1200 / 1600 | the same (B4, B12) | the same | the same |
 | Pump, no MiPPS (third party) | 4100, of which 700 held back for a buck share (3400 for the pump) | 4100 (Q64-68, D3496-3503); buck share 0 on such a source (E1085-1114, measured) | 4100 | 4100 less 200 of regulation reserve; 3800 through the SC8541; no buck share |
@@ -1710,12 +1710,45 @@ K = kernel log, Q = device tree); X = line of the Linux port's `xiaomi_mca.c` (r
 | Gauge alarm byte unread (255) | 500 mA, no 9 V | not known | ignored | ignored |
 | Gauge alarm confirmed (ISC level 3, SOA) | off | 8/10 of the row | 8/10 of the row | **off (stricter, kept: a sign of an internal short)** |
 
-#### 33.2 Fixed 9 V above 1.6 A
+#### 33.2 Fixed 9 V above 1.6 A (W-492, 2027-01-01)
 
-Checked again: no way that stock uses. `0x21018` carries a voltage and nothing else; the charger firmware forms the request, and that request
-is 1600 mA (RDO `0x230280a0`, measured 2026-12-31 on a 3 A source). Stock's own log has the same 1600 / 1600 (G30242-48). Only a PPS request
-(`0x21017`) carries its current: 9 V at 2.5 A on the buck. A source with a PPS object that covers 2 x cell + 300 mV goes to the pump instead,
-which is more. So a charger that has only a fixed 9 V gives about 14 W, as with Android.
+**Host-tested only; not run on a tablet.** Stock has no such way, and this one goes above two of its numbers: the 1600 mA input row of a plain PD
+source (`in_pd`, B33; log 1600 / 1600, G30242-48) and the same 1600 mA in the charger firmware. It stays within what the source advertises, within
+the 2500 mA stock puts through the same buck at 9 V from a PPS source (B34), and within stock's battery rows (3000 mA, temperature, skin).
+
+**What the charger firmware does** (disassembly of `adsp.b19`, base 0x60000000, of the ROM in `android-ref-20261120`; whether the tablet runs exactly
+this build was not compared):
+
+| Property | Source type | What happens |
+|---|---|---|
+| `0x21018` = 9000 | any PD | `0x60028330`-`0x60028358`: the matching fixed object's current is cut to 1600 mA **in the firmware's copy of the list**, then requested. Hence RDO `0x230280a0` from a 3 A source (measured 2026-12-31) |
+| `0x21017` = mV / 20 << 16 \| mA / 50 | 10, plain PD | `0x600333e8`-`0x6003342c`: first the function of `0x21018` with the word's voltage, then (`0x60028390`) a request at the voltage **in force** with the word's current, at most the object's in the list |
+| the same | 11, 12 | the PPS function (`0x600280d0`), which looks at PPS objects only |
+
+A `0x21017` word for 9 V gains nothing: its first step cuts the list to 1600 mA again. A word whose voltage no object has fails the first step
+without touching the list, and the second step still runs. Reading `0x21011` copies the source's list anew (`0x60028400`) and undoes an earlier cut.
+The request itself is bounded only at 6100 mA (`0x600ae0e4`). The sink capabilities in the firmware's device tree say 9 V / 1.6 A (`snk-caps-pdos`
+`0x0002d0a0`); a source does not have to look at them.
+
+**The Linux port** (`xiaomi_mca.c`, ae345e8) writes `0x21018` in mV only, with neither a current nor an object position (X2266-2275), and then takes its input
+limit from the RDO that UCSI reports: min(object, RDO, 2500), or 1600 without one (X1923-1949, X2473-2476). Its 2.5 A is therefore a ceiling, and with
+this firmware the RDO says 1600. No measurement or power figure was found in that file or its commit messages.
+
+**What we do now** (`ask_fixed_current` in `ChargePolicy.c`):
+
+1. 9 V is requested as before, at 1600 mA.
+2. After it has stood for 10 s (two charger cycles, each reads `0x21011`), and only for type 10 with VERIFY_PROCESS 0 and an object of more than 1600 mA in
+   the firmware's list: `0x21017` = `1 << 16 | mA / 50`, 20 mV with min(object, 2500) mA. Once an attach.
+3. The input limit follows the RDO read back from UCSI, never the answer to the write. A source or a firmware that refuses or ignores it leaves 1600 mA.
+4. The sag rule is the one of every 9 V session: back to 5 V, then 9 V at 1600 mA; the larger current is not asked again before a replug.
+5. The codec lets this word through only for type 10, VERIFY_PROCESS 0, above 1600 and at most 2500 mA.
+
+An RDO above 1600 mA that comes without our asking now counts as well (it was cut to 1600). A session whose 5 V request could not be decoded
+(`strict_list`, 9 V from the firmware's list) stays at 1600 mA and asks nothing, and so does a source of type 11 that is on its fixed 9 V.
+
+**To measure on a tablet first:** a 9 V / 3 A charger without PPS, below 60 %. The RDO should go from `0x230280a0` to `0x2303e8fa` (inferred) about 10 s after
+9 V, `0x20002` should read 9 V throughout, and the bus current should pass 1.6 A with the screen on. What a source does on the second request, and whether
+the first step really leaves 9 V alone, is known from the binary only.
 
 #### 33.3 What power follows
 
@@ -1724,15 +1757,18 @@ below 38 °C. Pump: 2 x min(3800, source - 200), less up to 400 mA of regulation
 
 | Charger | Path | From the plug | Into the cells at 20 % | 50 % | 80 % |
 |---|---|---:|---:|---:|---:|
-| 9 V / 3 A PD, no PPS | buck, 9 V 1.6 A | 14.4 W | 10.5-12 W | 10.5-12 W | 10.5-12 W (stock 3000 mA row: at most 13.3) |
-| Xiaomi charger, no key, PPS not listed | the same | 14.4 W | the same | the same | the same |
+| 9 V / 3 A PD, no PPS, idle | buck, 9 V up to 2.5 A (33.2) | 14-17.5 W | 11.9 W | 12.6 W | 13.3 W (stock's 3000 mA battery row is the limit) |
+| the same, 1.6 A (before W-492, or refused) | buck, 9 V 1.6 A | 14.4 W | 10.5-12 W | 10.5-12 W | 10.5-12 W |
+| Xiaomi charger, no key, PPS not listed | one of the two rows above | 14.4 W or more | the same | the same | the same |
 | Xiaomi charger, no key, PPS listed | pump, 4.1 A | ~32 W | 28-30 W | 30-32 W | 32-33.5 W |
 | PPS 3 A, an object up to 11 V | pump, 2.8 A | ~24 W | 20-22 W | 22-23.5 W | 23-25 W |
 | PPS 5 A (45 W and more) | pump, 3.8 A | ~33 W | 28-30 W | 30-32 W | 32-33.5 W |
 
 The one measured point: Android on a third-party 5 A PPS charger took 7.504 A and 30.8 W into the cells at 42 % (E1085-1114). Before W-485 the pump
 held 700 mA of the source back: 4.6 A (3 A PPS) and 6.8 A (5 A PPS) into the cells, now 5.6 and 7.6 A (calculated). The power of a plain
-9 V charger does **not** change with W-485 while the battery is below 42 °C; what changes is how soon and how long it lasts. At 91 % or more the pump
+9 V charger did **not** change with W-485 while the battery is below 42 °C; what changed is how soon and how long it lasts. W-492 adds 0-1.4 / 0.6-2.1 /
+1.3-2.8 W into the cells at 20 / 50 / 80 % on an idle tablet, because the battery row takes over. In use it adds more: with 6 W for the system at 50 %,
+about 7 W reach the cells at 1.6 A and 12.6 W at 2.5 A. At the plug it is at most 8.1 W more (22.5 against 14.4 W). At 91 % or more the pump
 does not start (stock), and the buck finishes.
 
 #### 33.4 Heat
@@ -1780,6 +1816,7 @@ All in `package/PianoPower/tests`, run by `run-charge-host.sh` unless marked.
 | Limit removed | Test |
 |---|---|
 | Warm band, 15-45 °C window, cold stop | `policy_host` `stockTemperatureRows`, `testThermal`; `fastcharge_host`; `charge_parity_host` |
+| Fixed 9 V at 1600 mA only (33.2) | `qc_buck_host` `fixedMoreCurrent` (followed, ignored, refused, sag, replug, skin, codec bounds); `power_buck_health_stress_host` |
 | 5 V steps and the `0x2012` wait | `policy_host` `source_current_at_once` (fails with the policy before it); `power_buck_health_stress_host` `sourceCeilings`, `sourceSag` |
 | 15 / 60 s before 9 V, "blocked" | `policy_host` `testNineVolt`, `testContractSession`; `pps_buck_hv2_audit_host`; `qc_buck_host` |
 | Captured fallback to 5 V | `xiaomi_orig_replay_host`, `pdo_firmware_host` |

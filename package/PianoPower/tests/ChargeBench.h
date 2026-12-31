@@ -32,6 +32,10 @@ struct Charger {
   int32_t type = PIANO_CHG_T_PD;
   unsigned fixed9Object = 0, ppsObject = 0, fixed9RdoMa = 0;
   uint32_t nineVoltBus = 9000;   // the bus after a 9 V request (a broken source: 10.2 V, or 7.0 V)
+  // The answer to the current alone (piano_charge_fixed_ma_word, 33.2): the firmware of a type 10 source requests it at the voltage in
+  // force, up to the object's own current; ignored; or taken by a source whose bus then falls to this many mV.
+  bool moreCurrent = true;
+  uint32_t sagsTo = 0;
 };
 
 inline Charger xiaomi67() {   // an original-adapter-like list: PD 5/9/12/15/20 V and a 3.3-11 V APDO (6.1 A, read as 5 A)
@@ -175,7 +179,13 @@ struct Bench {
         else if (w.value == 5000 && !ignoreFixed5) {bus = 5000; rdo = fixedRdo(1, 3000);}
         break;
       case PIANO_CHG_PPS:
-        if (ch.ppsObject) {bus = (w.value >> 16) * 20 == 9000 ? ch.nineVoltBus : 5000;
+        if (const uint32_t ma = piano_charge_fixed_ma(w.value)) {
+          CHECK(ch.type == PIANO_CHG_T_PD && bus > 8000 && ch.fixed9Object);
+          if (ch.moreCurrent) {
+            rdo = fixedRdo(ch.fixed9Object, std::min(ma, ch.fw[ch.fixed9Object - 1][2]));
+            if (ch.sagsTo) bus = ch.sagsTo;
+          }
+        } else if (ch.ppsObject) {bus = (w.value >> 16) * 20 == 9000 ? ch.nineVoltBus : 5000;
                            rdo = ppsRdo(ch.ppsObject, overridePpsMv ? overridePpsMv : (w.value >> 16) * 20,
                                         overridePpsMa ? overridePpsMa : (w.value & 0xffff) * 50);}
         break;

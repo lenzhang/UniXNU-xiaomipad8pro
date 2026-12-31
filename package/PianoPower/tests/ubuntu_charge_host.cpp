@@ -488,7 +488,7 @@ void buckModes()
   fixed.in.type = PIANO_CHG_T_PPS;
   fixed.tick();
   fixed.tick();
-  CHECK(fixed.plan.icl_ma == 1600 && fixed.plan.fcc_ma == 3000);
+  CHECK(fixed.plan.icl_ma == 2500 && fixed.plan.fcc_ma == 3000);   // the request's current up to the buck's 2500 (33.2)
 
   // The explicit PPS preference with a weak fixed PDO, and the normal
   // fallback with only 5 V fixed. Both still need the new RDO.

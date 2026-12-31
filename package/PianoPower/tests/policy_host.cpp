@@ -3181,7 +3181,7 @@ static void testPdGapFcc()
     if (getenv("PD_GAP_DEBUG"))
       std::printf("  pd watch=%d: first 9 V fcc=%u (icl %u) bus=%d icl=%u fcc=%u fcc_set=%u hv=%u below=%u\n", watch, firstFcc9,
                   iclAtFirst, s.busMv, s.icl, s.fcc, s.st.fcc_set, s.st.hv, below);
-    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 1600);
+    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500);   // the simulated request is 3 A
     CHECK(firstFcc9 >= 3000);                              // the first 9 V charge current is the row's, not 2 x a held limit
     CHECK(s.fcc >= 3000 && s.st.fcc_set >= 3000 && below == 0);
     CHECK(s.fcc <= PIANO_CHG_FCC_HV_MAX);

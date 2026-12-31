@@ -305,7 +305,8 @@ int piano_mca_queue(PianoMca *m, uint32_t property, uint32_t value, uint8_t byte
 /* The board configuration of this link is through (taken, given up after five cycles, or not allowed): the policy may write. */
 int piano_mca_board_settled(const PianoMca *m);
 /* The allowlist as this codec applies it: piano_mca_write_allowed, and with the external policy 0x2003 = 0 only when stop_allowed,
- * 0x21017 only as the 9 V word (500..3000 mA) when pps_allowed, 0x21018 = 9000 only when hv_allowed, and 0x2011 = 5000/9000
+ * 0x21017 only as the 9 V word (500..3000 mA) when pps_allowed, or as a current alone (above 1600, at most 2500 mA) for a plain PD
+ * source when hv_allowed, 0x21018 = 9000 only when hv_allowed, and 0x2011 = 5000/9000
  * only for qc3_allowed. */
 int piano_mca_write_allowed_for(const PianoMca *m, uint32_t property, uint32_t value, uint8_t bytes);
 uint32_t piano_mca_take_events(PianoMca *m);

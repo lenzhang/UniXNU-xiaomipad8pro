@@ -275,7 +275,8 @@ static inline int piano_contact_hot(int32_t mc, int board_valid, int32_t board_m
 }
 
 /* the write slots */
-enum {PIANO_CHG_S_ENABLE = 0, PIANO_CHG_S_FCC, PIANO_CHG_S_ICL, PIANO_CHG_S_VOLT, PIANO_CHG_S_FV, PIANO_CHG_S_AICL, PIANO_CHG_S_AICL_RUN, PIANO_CHG_SLOTS};
+enum {PIANO_CHG_S_ENABLE = 0, PIANO_CHG_S_FCC, PIANO_CHG_S_ICL, PIANO_CHG_S_VOLT, PIANO_CHG_S_FV, PIANO_CHG_S_AICL, PIANO_CHG_S_AICL_RUN,
+      PIANO_CHG_S_FIXED_MA, PIANO_CHG_SLOTS};
 enum {PIANO_CHG_HV_OFF = 0, PIANO_CHG_HV_ASKED, PIANO_CHG_HV_ON, PIANO_CHG_HV_BLOCKED};
 
 typedef struct {
@@ -309,6 +310,7 @@ typedef struct {
     uint32_t hv_ma;
     uint8_t pps_acked, pps_failed;
     uint8_t pps_buck_refused; /* after a PPS refusal a source's fixed 9 V goes first on this attach */
+    uint8_t fixed_ma_asked;   /* the larger current of the fixed 9 V object: asked, whatever came of it; once an attach */
     uint8_t pd_5v_high, pd_5v_sag, pd_hv_sag;
     uint8_t hv_fails;         /* raised voltages lost or not reached in a row (strict session): the next try's delay follows it */
     uint64_t hv_on_ms, pd_detach_since_ms;
@@ -548,6 +550,7 @@ static inline void piano_wired_buck(unsigned level, int hv, uint32_t *icl, uint3
 
 void piano_charge_init(PianoChargeState *s);
 int piano_charge_write_slot(uint32_t property);
+int piano_charge_slot(uint32_t property, uint32_t value);   /* the same, and the current-only word of 0x21017 its own slot */
 int piano_charge_pps_enabled(const PianoChargeConfig *c);
 int piano_charge_pps_due(const PianoChargeState *s, uint64_t now_ms);
 int piano_charge_pps_expired(const PianoChargeState *s, uint64_t now_ms);
@@ -601,6 +604,10 @@ uint32_t piano_charge_pdo_5v_ma(const uint32_t pdo[][3], unsigned n);
  * *pps = 1; 0 when the source offers no 9 V. */
 uint32_t piano_charge_pdo_9v_ma(const uint32_t pdo[][3], unsigned n, int allow_pps, int *pps);
 uint32_t piano_charge_pps_word(uint32_t mv, uint32_t ma);
+/* 0x21017 for a plain PD source, the current alone (docs/drivers/charging-policy.md 33.2): the firmware first looks for a fixed object of
+ * the word's voltage and caps that object at 1600 mA, then requests the word's current at the voltage in force. 20 mV is no object. */
+static inline uint32_t piano_charge_fixed_ma_word(uint32_t ma) {return 1u << 16 | ma / 50;}
+static inline uint32_t piano_charge_fixed_ma(uint32_t word) {return word >> 16 == 1 ? (word & 0xffffu) * 50 : 0;}   /* 0: another word */
 int piano_charge_is_qc3(int32_t type);
 /* The float voltage target; *term_hot is the hysteresis (no temperature counts as hot). */
 uint32_t piano_charge_fv_target(uint8_t *term_hot, int t_valid, int32_t t_warm_c);

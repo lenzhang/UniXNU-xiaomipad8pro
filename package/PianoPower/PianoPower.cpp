@@ -3810,7 +3810,7 @@ void PianoPower::pumpCharger(uint64_t now)
   const int err = revoked ? 0 : piano_adsp_send(fChannel, out, n);
   IOLockUnlock(gOfferLock);
   if (revoked) {
-    const int slot = piano_charge_write_slot(fMca.sent_property);
+    const int slot = piano_charge_slot(fMca.sent_property, fMca.queue[0].value);
     if (slot >= 0) fLink.st.pending &= uint8_t(~(1u << slot));
     piano_mca_unsent(&fMca, true);
     fLink.requestDecision();
