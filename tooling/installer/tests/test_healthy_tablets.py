@@ -134,6 +134,61 @@ class Healthy(Case):
                 self.assertEqual(self.backup(t), t.triplet)
                 self.assertTrue(t.boot().endswith(t.triplet['boot_a'][-64:]))
 
+    COVER = tablet.MENU_KEYBOARD
+
+    def test_every_installation_and_update_gives_the_start_menu_the_covers_image(self):
+        t = self.installed('android-macos')
+        self.assertEqual(t.files()[self.COVER], b'cover image')
+        # An Android with another image: the new one takes its place, and nothing is left beside it.
+        for number, (mode, layout) in enumerate((('update', None), ('reinstall-macos', None), ('install', 'android-macos'))):
+            with self.subTest(mode=mode):
+                image = b'cover image %d' % number
+                self.app(t, mode, layout, release=Release(t, version=f'0.{number + 3}.0', cover=image)).run()
+                self.assertEqual({name: data for name, data in t.files().items() if 'PianoKeyboard' in name}, {self.COVER: image})
+        # An installation from before this file existed gets it with its next update.
+        (t.data('esp') / self.COVER).unlink()
+        self.app(t, 'update', release=Release(t, version='0.6.0')).run()
+        self.assertEqual(t.files()[self.COVER], b'cover image')
+
+    def test_the_covers_image_is_the_drivers_own_file_at_the_path_the_start_menu_opens(self):
+        repo = tablet.REPO
+        self.assertIn(tablet_files.assembly.COVER, (repo / 'boards/piano/modules.toml').read_text())
+        self.assertIn(self.COVER.replace('/', '\\\\'), (repo / 'firmware/bootmenu/pogo_uefi_platform.h').read_text())
+
+    def test_an_android_without_the_covers_image_installs_and_an_image_already_there_stays(self):
+        t = self.tablet()
+        self.app(t, 'install', 'android-macos', release=Release(t, cover=None)).run()
+        self.assertTrue(t.boot().startswith(b'hook'))
+        self.assertNotIn(self.COVER, t.files())
+        t = self.installed('android-macos')
+        self.app(t, 'update', release=Release(t, version='0.3.0', cover=None)).run()
+        self.assertTrue(t.boot().startswith(b'hook selector uefi0.3.0 |'))
+        self.assertEqual(t.files()[self.COVER], b'cover image')
+
+    def test_a_covers_image_that_cannot_be_written_does_not_stop_the_installation(self):
+        room, put = tablet.TabletInstaller.room, tablet.TabletInstaller.put
+
+        def full(root, files):
+            tablet.need(not any('menu-keyboard' in str(path) for path in files), 'no room', 'room', volume='esp')
+            return room(root, files)
+
+        def broken(app, root, rel, source):
+            if rel == self.COVER:
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / (rel + '.NEW')).write_bytes(b'half')
+                raise OSError(28, 'No space left on device')
+            return put(app, root, rel, source)
+        for change in (dict(room=staticmethod(full)), dict(put=broken)):
+            for mode in ('install', 'update'):
+                with self.subTest(mode=mode, change=list(change)):
+                    t = self.installed('android-macos', release=None) if mode == 'update' else self.tablet()
+                    if mode == 'update':
+                        (t.data('esp') / self.COVER).unlink()
+                    with mock.patch.multiple(tablet.TabletInstaller, **change):
+                        self.app(t, mode, 'android-macos' if mode == 'install' else None, release=Release(t, version='0.3.0')).run()
+                    self.assertTrue(t.boot().startswith(b'hook selector uefi0.3.0 |'))
+                    self.assertFalse([name for name in t.files() if 'MCU_Upgrade' in name])
+
     def test_a_partition_of_android_that_stays_busy_does_not_stop_what_was_read(self):
         shell = types.SimpleNamespace(run=mock.Mock(side_effect=RuntimeError('umount: busy')), path=lambda name: name)
         reader = stock_firmware.Stock(shell)

@@ -54,6 +54,7 @@ PREBUILT = REPO / 'tooling/build/support/prebuilt.py'
 ROLES = ('kernel', 'kexts', 'setup')       # the archives an installation takes; the programs are in the last one, as their package
 SCAN = 'EFI/UniXNU/scan'                   # what an update needs of the installed system: its volumes and the code it trusts
 TRUST_CACHES = ('StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache')   # Apple's, of one macOS
+COVER = 'nanosic/piano/MCU_Upgrade.bin'    # the keyboard cover's controller image, as boards/piano/modules.toml names it
 BOOT_PARTS = dict(selector='selector.bin', uefi=release_files.UEFI)   # of the setup archive: what boot_a gets behind Android's kernel
 
 
@@ -373,6 +374,15 @@ def collection(output, kernelcache, reader, known, status):
     return output / 'collection/kernelcollection.bin'
 
 
+def menu_keyboard(output, out):
+    """The start menu's copy of the controller image collection() read from this tablet's Android, or None where Android has none: the
+    menu then has the volume keys and touch. It is not one of the version's ESP files, which an installation cannot do without."""
+    source = output / 'inputs/firmware' / COVER
+    if not source.is_file() or source.read_bytes() == stock_firmware.ABSENT:
+        return None
+    return shutil.copyfile(source, out / 'menu-keyboard.bin')
+
+
 def driver_files(kc, reader, known, tree):
     """The files the drivers read from the ESP at run time, those the collection's pins name. A pin of one unit's own data has no digest
     a release could know: that file stays what the ESP has. When this tablet's verified known-set binary differs from the build host's
@@ -484,7 +494,7 @@ def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, be
     outputs = {}
     for role in ('selector', 'uefi'):
         outputs[role] = shutil.copyfile(setup / BOOT_PARTS[role], release.out / BOOT_PARTS[role])
-    result = dict(esp=tree, folder=folder, version=version, files=outputs, userland=dict(
+    result = dict(esp=tree, folder=folder, version=version, files=outputs, menu_keyboard=menu_keyboard(output, release.out), userland=dict(
         stage=userland_seed.stage(files), package=shutil.copyfile(setup / userland_seed.PACKAGE, release.out / userland_seed.PACKAGE),
         apply=shutil.copyfile(apply, release.out / userland_seed.APPLY)))
     return result

@@ -385,8 +385,8 @@ def seal_standalone_boot(uefi, output, avb_sources=(), capacity=16384):
 class Release:
     """The parts of a release and of Apple's macOS that the fake assembly makes everything from."""
 
-    def __init__(self, t, version='0.2.0', macos='27.3 (26C1)', system=SYSTEM, records=RECORDS):
-        self.t, self.version, self.macos, self.system, self.records = t, version, macos, system, records
+    def __init__(self, t, version='0.2.0', macos='27.3 (26C1)', system=SYSTEM, records=RECORDS, cover=b'cover image'):
+        self.t, self.version, self.macos, self.system, self.records, self.cover = t, version, macos, system, records, cover
         self.recipes, self.menus = [], []
 
     def boot_tree(self, release, record, before=(), system=None, its_seed=None):
@@ -405,11 +405,17 @@ class Release:
         seed.write_bytes(b'seed')
         reader = types.SimpleNamespace()
 
+        def collection(output, *rest):
+            image = output / 'inputs/firmware' / assembly.COVER   # every module's firmware file, ABSENT's marker where Android has none
+            image.parent.mkdir(parents=True)
+            image.write_bytes(self.cover or assembly.stock_firmware.ABSENT)
+            return kernel
+
         @contextmanager
         def stock(shell):
             yield reader
         files = {'SHA256SUMS': (b'sums ' + self.version.encode(), 0o644)}
-        with mock.patch.multiple(assembly, collection=lambda *a: kernel, driver_files=self.driver_files,
+        with mock.patch.multiple(assembly, collection=collection, driver_files=self.driver_files,
                                  programs=lambda *a: (files, [dict(self.records[0], path='/p', cdhash='22' * 20)])), \
                 mock.patch.multiple(assembly.stock_firmware, stock=stock, installed_set=lambda reader: dict(short_name='os3')), \
                 mock.patch.multiple(assembly.macos_release, release=lambda: self.macos), \
