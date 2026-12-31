@@ -166,7 +166,7 @@ Temperatures readTemperatures(uint64_t now)
   if ((!gThermal || !gBattery) && now >= gNextLookupMs) {
     gNextLookupMs = now + 10000;
     if (!gThermal) gThermal = lookup("PianoThermal", "the flash thermistor, logged only");
-    if (!gBattery) gBattery = lookup("AppleSmartBattery", "the battery temperature, part of the guard");
+    if (!gBattery) gBattery = lookup("AppleSmartBattery", "the battery temperature, logged only");
   }
   Temperatures t;
   if (gThermal) {
@@ -526,7 +526,7 @@ void PianoTorch::serve()
     Torch::Outcome o;
     bool acted = false, polled = false;
     if (r.pending && gTorch.operational()) {
-      o = gTorch.request(now, r.ma, r.seconds, t);
+      o = gTorch.request(now, r.ma, r.seconds);
       releaseTask(gOwner);
       if (o.lit) {
         gOwner = r.console;
@@ -537,7 +537,7 @@ void PianoTorch::serve()
       if (gOwner && callerPrivilege(gOwner) != CallerPrivilege::Console)
         o = gTorch.turnOff(now, Reason::consoleChanged);
       else
-        o = gTorch.poll(now, t);
+        o = gTorch.poll(now);
       polled = true;
     }
     releaseTask(r.console);

@@ -132,12 +132,12 @@ void checkTeardown(FlashPmic &pmic, Torch &torch, const Torch::Outcome &off, Rea
 void checkCurrent(uint64_t rawMa, unsigned configuredMaxMa)
 {
   FlashPmic pmic;
-  Torch torch(pmic.bus(), {}, configuredMaxMa);
+  Torch torch(pmic.bus(), configuredMaxMa);
   const unsigned expectedMax = std::clamp(configuredMaxMa, 10u, kSafetyCeilingMa);
   const uint64_t clamped = std::clamp<uint64_t>(rawMa, 10, expectedMax);
   const unsigned expectedMa = rawMa ? unsigned(clamped / 10) * 10 : 0;
   // setProperties and PianoTorchSet bound the incoming value before narrowing it.
-  const auto out = torch.request(0, boundedRequest(rawMa, kHardMaxMa), 1, {});
+  const auto out = torch.request(0, boundedRequest(rawMa, kHardMaxMa), 1);
   CHECK(torch.maxMa() == expectedMax && out.steps.ok);
   CHECK(out.lit == (expectedMa != 0) && out.ma == expectedMa && torch.ma() == expectedMa);
   CHECK(pmic.currentUa() == expectedMa * 1000 && pmic.peakUa <= expectedMax * 1000);
@@ -169,8 +169,8 @@ void testCurrentBounds()
   }
 
   FlashPmic pmic;
-  Torch torch(pmic.bus(), {}, 500);
-  const auto on = torch.request(0, UINT32_MAX, 1, {});
+  Torch torch(pmic.bus(), 500);
+  const auto on = torch.request(0, UINT32_MAX, 1);
   CHECK(on.lit && on.ma == kSafetyCeilingMa && pmic.currentUa() == kSafetyCeilingUa);
   CHECK(torch.controller().on(60, 60).ok);
   CHECK(pmic.reg[kRegTorchClamp] == 39 && pmic.reg[kRegItarget0] == 39 && pmic.reg[kRegItarget0 + 1] == 39);
@@ -181,69 +181,56 @@ void testCurrentBounds()
 void checkSoftwareDeadline(unsigned seconds, unsigned expectedSeconds)
 {
   FlashPmic pmic;
-  Torch torch(pmic.bus(), {}, kHardMaxMa);
+  Torch torch(pmic.bus(), kHardMaxMa);
   constexpr uint64_t start = uint64_t(1) << 32;
   const uint64_t end = start + uint64_t(expectedSeconds) * 1000;
-  const auto on = torch.request(start, kOnMa, seconds, {});
+  const auto on = torch.request(start, kOnMa, seconds);
   CHECK(on.lit && torch.deadlineMs() == end);
   CHECK(pmic.reg[kRegTimer0] == 0 && pmic.reg[kRegTimer0 + 1] == 0);
-  CHECK(torch.poll(end - 1, {}).lit && pmic.currentUa() == kDefaultCurrentUa);
+  CHECK(torch.poll(end - 1).lit && pmic.currentUa() == kDefaultCurrentUa);
   pmic.runTimers(uint64_t(expectedSeconds) * 1000);
   CHECK(pmic.currentUa() == kDefaultCurrentUa);
-  checkTeardown(pmic, torch, torch.poll(end, {}), Reason::timeout);
+  checkTeardown(pmic, torch, torch.poll(end), Reason::timeout);
   const unsigned writes = pmic.writeAttempts;
-  CHECK(!torch.poll(end + 1000, {}).lit && pmic.writeAttempts == writes);
+  CHECK(!torch.poll(end + 1000).lit && pmic.writeAttempts == writes);
 }
 
 void testFaultCutoffs()
 {
   const struct { uint8_t reg, bits; Reason reason; } cases[] = {
     {kRegStatus2, kSts2Otst1, Reason::pmicThermal}, {kRegStatus2, kSts2Otst2, Reason::pmicThermal},
-    {kRegStatus2, kSts2BobThermOverload, Reason::pmicThermal}, {kRegStatus2, kSts2VphLow, Reason::pmicVoltage},
-    {kRegStatus2, kSts2BclIbat, Reason::pmicCurrent}, {kRegStatus2, kSts2BobIlimS1, Reason::pmicCurrent},
-    {kRegStatus2, kSts2BobIlimS2, Reason::pmicCurrent},
+    {kRegStatus2, kSts2BobThermOverload, Reason::pmicThermal},
     {kRegStatus1, 0x01, Reason::shortCircuit}, {kRegStatus1, 0x04, Reason::shortCircuit},
   };
   for (const auto &[addr, bits, reason] : cases) {
     FlashPmic pmic;
-    Torch torch(pmic.bus(), {}, 400);
+    Torch torch(pmic.bus(), 400);
     CHECK(torch.request(0, 300, 0).lit);
     const uint64_t trip = 1000;
     pmic.reg[addr] = bits;
-    const auto off = torch.poll(trip, {});
+    const auto off = torch.poll(trip);
     CHECK(off.steps.writes == 4 && off.steps.readbacks == 4);
     checkTeardown(pmic, torch, off, reason);
     pmic.reg[addr] = 0;
   }
-
-  const Temperatures below{.batteryValid = true, .batteryCenti = 4499}, at{.batteryValid = true, .batteryCenti = 4500};
-  FlashPmic pmic;
-  Torch torch(pmic.bus(), {}, 400);
-  const auto refused = torch.request(0, 400, 10, at);
-  CHECK(!refused.lit && refused.reason == Reason::batteryHot && pmic.writeAttempts == 0);
-  CHECK(torch.request(0, 300, 0).lit);
-  CHECK(torch.poll(1000, below).lit);
-  const auto off = torch.poll(2000, at);
-  CHECK(off.steps.writes == 4 && off.steps.readbacks == 4);
-  checkTeardown(pmic, torch, off, Reason::batteryHot);
 }
 
 void testSpmiWriteFaults()
 {
   FlashPmic healthy;
-  Torch normal(healthy.bus(), {}, 400);
-  const auto on = normal.request(0, 400, 1, {});
+  Torch normal(healthy.bus(), 400);
+  const auto on = normal.request(0, 400, 1);
   CHECK(on.lit && on.steps.writes == 16);
-  const auto timeout = normal.poll(1000, {});
+  const auto timeout = normal.poll(1000);
   checkTeardown(healthy, normal, timeout, Reason::timeout);
 
   for (const uint32_t status : {0u, kStatusDone | pianospmi::kDenied}) {
     // A timed-out write may still have reached the PMIC, even the final enable.
     for (unsigned step = 1; step <= on.steps.writes; ++step) {
       FlashPmic pmic;
-      Torch torch(pmic.bus(), {}, 400);
+      Torch torch(pmic.bus(), 400);
       pmic.fault = {step, status, status == 0};
-      const auto failed = torch.request(0, 400, 1, {});
+      const auto failed = torch.request(0, 400, 1);
       CHECK(!failed.lit && failed.ma == 0 && failed.reason == Reason::writeFailed);
       CHECK(!failed.steps.ok && pmic.writeFailures == 1);
       if (step <= 4) {
@@ -258,10 +245,10 @@ void testSpmiWriteFaults()
     }
     for (unsigned step = 1; step <= timeout.steps.writes; ++step) {
       FlashPmic pmic;
-      Torch torch(pmic.bus(), {}, 400);
-      CHECK(torch.request(0, 400, 1, {}).lit);
+      Torch torch(pmic.bus(), 400);
+      CHECK(torch.request(0, 400, 1).lit);
       pmic.fault = {pmic.writeAttempts + step, status, status == 0};
-      checkTeardown(pmic, torch, torch.poll(1000, {}), Reason::timeout);
+      checkTeardown(pmic, torch, torch.poll(1000), Reason::timeout);
       CHECK(pmic.writeFailures == 1);
     }
   }
@@ -270,7 +257,7 @@ void testSpmiWriteFaults()
 void testBootOff()
 {
   FlashPmic pmic;
-  Torch torch(pmic.bus(), {}, kHardMaxMa);
+  Torch torch(pmic.bus(), kHardMaxMa);
   const auto boot = torch.checkBootState(0, survey(pmic.bus()));
   CHECK(!boot.lit && boot.ma == 0 && boot.reason == Reason::none && pmic.writeAttempts == 0);
   checkOff(pmic, torch);

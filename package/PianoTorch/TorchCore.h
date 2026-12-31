@@ -5,7 +5,7 @@
 // PianoTorch's portable part (docs/drivers/torch.md section 4): the SPMI write channel, the level 1 survey of the PM8550 flash
 // module, the only writes level 2 makes (an allowlist of registers of that one peripheral, each written read-modify-write
 // under its mask and read back), the torch on/off sequences, and the guard that turns the torch off (time limit, the module's own
-// fault and over-temperature bits, the SoC and battery temperatures other drivers publish, a lost or unreadable state).
+// fault and over-temperature bits, a lost or unreadable state).
 // No I/O of its own: reads and writes go through a Bus the kext (PianoTorch.cpp) or the host test (tests/torch_host.cpp) gives.
 #ifndef PIANO_TORCH_CORE_H
 #define PIANO_TORCH_CORE_H
@@ -132,7 +132,7 @@ inline const char *writeRefusal(const Survey &s, int apid, uint32_t ownerEe)
   if (!s.identity) return "the module did not answer the identity read";
   if (!s.flash) return "TYPE is not 0x18: not a flash LED module";
   if (!s.fourChannel) return "SUBTYPE is not 0x07: not the four-channel layout this driver knows";
-  if (!s.complete) return "part of the survey did not read: the state is not known";
+  if (!s.valid[kRegModuleEn] || !s.valid[kRegChanEn]) return "the enables did not read: the state is not known";
   if (s.chanEn() & uint8_t(~kPianoChannelMask) & 0x0f) return "a channel outside this driver's set is enabled: someone else drives this module";
   return nullptr;
 }
@@ -378,7 +378,7 @@ class Controller {
 
 // ----------------------------------------------------------------------------------------------------------- the guard
 enum class Reason : uint8_t {
-  none, user, consoleChanged, batteryHot, timeout, bootFoundOn, pmicThermal, pmicCurrent, pmicVoltage, shortCircuit, statusUnreadable, lostState, writeFailed,
+  none, user, consoleChanged, timeout, bootFoundOn, pmicThermal, shortCircuit, statusUnreadable, lostState, writeFailed,
   sleep, shutdown
 };
 inline const char *reasonName(Reason r)
@@ -386,13 +386,10 @@ inline const char *reasonName(Reason r)
   switch (r) {
     case Reason::none: return "none";
     case Reason::consoleChanged: return "console user changed";
-    case Reason::batteryHot: return "battery temperature";
     case Reason::user: return "asked";
     case Reason::timeout: return "the time limit";
     case Reason::bootFoundOn: return "found on when the driver started";
     case Reason::pmicThermal: return "the module's over-temperature bits";
-    case Reason::pmicCurrent: return "the module's current-limit bits";
-    case Reason::pmicVoltage: return "the module's low-supply bit";
     case Reason::shortCircuit: return "a channel's short-circuit bit";
     case Reason::statusUnreadable: return "the status could not be read";
     case Reason::lostState: return "the module or channel enables differ from the requested state";
@@ -403,50 +400,26 @@ inline const char *reasonName(Reason r)
   return "?";
 }
 
-struct GuardConfig {
-  int32_t batteryMaxCenti = 4500; // Piano B12: the gauges' battery temperature
-};
-
-// The temperatures other drivers publish (absent when that driver is not running: the time limit and the module's own bits
-// still apply). The processor's says nothing about the lamp and is no limit, as in the stock drivers (UPSTREAM). The flash
-// thermistor is only logged.
+// The temperatures other drivers publish: logged only. Neither stock driver reads one on its torch path (UPSTREAM).
 struct Temperatures {
   bool batteryValid = false, flashValid = false;
   int32_t batteryCenti = 0, flashDeci = 0;
 };
 
-// Why an on request is refused before any write (the battery's temperature), or Reason::none.
-inline Reason refuseOn(const Temperatures &t, const GuardConfig &c)
-{
-  if (t.batteryValid && t.batteryCenti >= c.batteryMaxCenti) return Reason::batteryHot;
-  return Reason::none;
-}
-
-inline Reason supplyFault(uint8_t status2)
-{
-  if (status2 & kSts2Thermal) return Reason::pmicThermal;
-  if (status2 & kSts2Current) return Reason::pmicCurrent;
-  if (status2 & kSts2Voltage) return Reason::pmicVoltage;
-  return Reason::none;
-}
-
 // INT_RT_STS bit 0 also reports an open. Only STATUS1's short bits on the wired sinks trip the lamp.
 inline Reason pmicFault(const Controller::Live &l, uint8_t mask)
 {
+  // Low supply and the current limits are only told (Torch::describe), as in the stock drivers: the module sees to them itself.
   if (l.statusOk) {
-    const Reason supply = supplyFault(l.status2);
-    if (supply != Reason::none) return supply;
+    if (l.status2 & kSts2Thermal) return Reason::pmicThermal;
     const Faults f = decodeFaults(l.status1, l.status2, l.status3, mask);
     if (f.shortCircuit) return Reason::shortCircuit;
   }
   return Reason::none;
 }
 
-inline Reason judge(const Controller::Live &l, unsigned &unreadable, const Temperatures &t, const GuardConfig &c,
-                    uint8_t mask = kPianoChannelMask)
+inline Reason judge(const Controller::Live &l, unsigned &unreadable, uint8_t mask = kPianoChannelMask)
 {
-  const Reason hot = refuseOn(t, c);
-  if (hot != Reason::none) return hot;
   const Reason fault = pmicFault(l, mask);
   if (fault != Reason::none) return fault;
   // STATUS3 timer expiry is diagnostic. Either enable read can establish lost state.
@@ -462,11 +435,10 @@ inline Reason judge(const Controller::Live &l, unsigned &unreadable, const Tempe
 class Torch {
  public:
   Torch() = default;
-  explicit Torch(const Bus &bus, const GuardConfig &c = {}, unsigned maxMa = kHardMaxMa) { configure(bus, c, maxMa); }
-  void configure(const Bus &bus, const GuardConfig &c = {}, unsigned maxMa = kHardMaxMa)
+  explicit Torch(const Bus &bus, unsigned maxMa = kHardMaxMa) { configure(bus, maxMa); }
+  void configure(const Bus &bus, unsigned maxMa = kHardMaxMa)
   {
     ctl_.setBus(bus);
-    cfg_ = c;
     maxMa_ = clampMa(maxMa, kHardMaxMa);
   }
 
@@ -495,23 +467,17 @@ class Torch {
   }
 
   // On at ma (clamped) for seconds (0: until turned off), or off when ma is 0.
-  Outcome request(uint64_t nowMs, unsigned ma, unsigned seconds, const Temperatures &t = {}, Reason offReason = Reason::user)
+  Outcome request(uint64_t nowMs, unsigned ma, unsigned seconds, Reason offReason = Reason::user)
   {
     Outcome o;
     if (!operational()) { o.reason = powerBlock_; return o; }
     if (!ma) return turnOff(nowMs, offReason);
     if (needsOff()) {
-      o = poll(nowMs, t);
+      o = poll(nowMs);
       o.reason = Reason::writeFailed;
       return o;
     }
-    const Reason hot = refuseOn(t, cfg_);
-    if (hot != Reason::none) {
-      if (lit_) return turnOff(nowMs, hot);
-      o.reason = lastReason_ = hot;
-      return o;
-    }
-    if (lit_ && nowMs >= deadlineMs_) return poll(nowMs, t);
+    if (lit_ && nowMs >= deadlineMs_) return poll(nowMs);
 
     // Check at the original thresholds first, including when changing level while lit.
     constexpr uint8_t mask = kPianoChannelMask;
@@ -558,7 +524,7 @@ class Torch {
     if (o.steps.ok) {
       o.live = ctl_.live();
       o.sampled = true;
-      bad = judge(o.live, unreadable, t, cfg_);
+      bad = judge(o.live, unreadable);
       if (bad == Reason::none && !o.live.ok) bad = Reason::statusUnreadable;
     }
     if (bad != Reason::none) {
@@ -574,11 +540,12 @@ class Torch {
     deadlineMs_ = seconds ? deadlineAfter(nowMs, uint64_t(seconds) * 1000) : UINT64_MAX;
     o.lit = true;
     o.ma = ma_;
+    if (o.live.statusOk) faults_ = decodeFaults(o.live.status1, o.live.status2, o.live.status3, mask_);
     return o;
   }
 
   // Check the time limit and the module's state.
-  Outcome poll(uint64_t nowMs, const Temperatures &t = {})
+  Outcome poll(uint64_t nowMs)
   {
     Outcome o;
     if (powerBlock_ != Reason::none || !mask_) return o;
@@ -590,7 +557,7 @@ class Torch {
     }
     o.live = ctl_.live();
     o.sampled = true;
-    const Reason bad = judge(o.live, unreadable_, t, cfg_, mask_);
+    const Reason bad = judge(o.live, unreadable_, mask_);
     if (bad != Reason::none) {
       o.steps = turnOff(nowMs, bad).steps;
       o.reason = bad;
@@ -598,6 +565,7 @@ class Torch {
     }
     o.lit = true;
     o.ma = ma_;
+    if (o.live.statusOk) faults_ = decodeFaults(o.live.status1, o.live.status2, o.live.status3, mask_);
     return o;
   }
 
@@ -652,16 +620,21 @@ class Torch {
     } else {
       snprintf(out, size, "off (%s)", reasonName(lastReason_));
     }
+    if (!lit_ || !faults_.any()) return;
+    char words[80];
+    formatFaults(faults_, words, sizeof words);
+    const size_t at = strlen(out);
+    snprintf(out + at, size - at, "; the module reports %s", words);
   }
 
  private:
   Controller ctl_;
-  GuardConfig cfg_;
   unsigned maxMa_ = kHardMaxMa;
   bool lit_ = false;
   unsigned ma_ = 0, unreadable_ = 0;
   uint8_t itarget_ = 0, mask_ = 0, revision_ = 0;
   uint64_t deadlineMs_ = 0;
+  Faults faults_;   // the last sample of a lit lamp
   Reason lastReason_ = Reason::none, powerBlock_ = Reason::none;
 };
 

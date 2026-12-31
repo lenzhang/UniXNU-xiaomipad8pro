@@ -50,6 +50,10 @@ Specifications only (no code, comment or table copied):
 W-453, behaviour only: the stock tablet's leds-qti-flash.ko and leds-qcom-flash.ko (vendor_dlkm), read as their lists of imported
   symbols and their strings. Neither imports a thermal-zone or temperature-sensor function; leds-qti-flash limits by its own module's
   thermal levels and by the battery. So the processor's temperature is no limit here either.
+W-504, behaviour only: in leds-qti-flash.c (MiCode piano-w-oss) those two limits belong to qti_flash_led_get_max_avail_current, which
+  the camera asks before a flash. The torch path (__qti_flash_led_brightness_set, qti_flash_switch_enable) reads no battery value, no
+  STATUS register and no limit but the current; qti_flash_led_irq_handler only logs the low-supply and open/short bits.
+  leds-qcom-flash.c reports them (qcom_flash_fault_get) and switches nothing off.
 Not read and not used for anything else: any Qualcomm or Xiaomi binary, any Apple binary.
 
 Foreground production port, superseding the historical host-only comparison above:

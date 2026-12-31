@@ -6,7 +6,7 @@
 //   - the on sequence: only the twelve allowlisted registers of PPID 0x1ee, masked read-modify-write (other bits kept), each read
 //     back; 50 mA -> ITARGET 4 on both channels, default clamp 39, 5 mA steps, software strobe, timers off; the hard 400 mA cap;
 //   - off; a read-back mismatch and a denied write (both: off attempted, the state off);
-//   - the guard: the time limit, the module's thermal/current/voltage/short bits, the SoC and battery limits,
+//   - the guard: the time limit, the module's thermal/current/voltage/short bits, no temperature or supply limit of our own,
 //     one unreadable poll tolerated and two not, the enables found off.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoPower torch_host.cpp -o /tmp/torch_host && /tmp/torch_host
 #include "TorchSpmi.h"
@@ -216,13 +216,13 @@ static void testRequestBoundaries()
   Arbiter a;
   piano(a);
   Port p(true);
-  Torch t(p.bus, GuardConfig(), kHardMaxMa);
+  Torch t(p.bus, kHardMaxMa);
   const struct { uint64_t request; unsigned current; } cases[] = {
     {0, 0}, {1, 10}, {9, 10}, {10, 10}, {11, 10}, {99, 90}, {100, 100}, {200, 200}, {399, 390}, {400, 400}, {401, 400},
     {UINT32_MAX, 400}, {1ull << 32, 400}, {(1ull << 32) + 1, 400}, {UINT64_MAX, 400},
   };
   for (const auto &[raw, current] : cases) {
-    const auto o = t.request(0, boundedRequest(raw, kHardMaxMa), boundedRequest(1ull << 32, UINT32_MAX), {});
+    const auto o = t.request(0, boundedRequest(raw, kHardMaxMa), boundedRequest(1ull << 32, UINT32_MAX));
     CHECK(o.steps.ok && o.lit == (current != 0) && t.ma() == current);
     CHECK(t.maxMa() == 400 && !(a.flash(kRegChanEn) & ~kPianoChannelMask));
     if (current) {
@@ -269,7 +269,7 @@ static void testSurvey()
   a.r(kPpid, kRegChanEn) = 0x04;
   Port q4(false);
   CHECK(writeRefusal(survey(q4.bus), 2, 0) != nullptr);
-  // a read that fails: incomplete, refused
+  // a read that fails: told, and refused only when it is the one with the enables (every write reads its register first)
   piano(a);
   Port q5(false);
   a.failReads = 0;
@@ -288,7 +288,9 @@ static void testSurvey()
   Bus flaky = q5.bus;
   flaky.read = Once::read;
   v = survey(flaky);
-  CHECK(!v.complete && v.failures == 1 && writeRefusal(v, 2, 0) != nullptr);
+  CHECK(!v.complete && v.failures == 1 && writeRefusal(v, 2, 0) == nullptr);
+  flaky.read = [](void *ctx, uint8_t reg, uint8_t *value, unsigned bytes) { return reg != 0x48 && portRead(ctx, reg, value, bytes); };
+  CHECK(writeRefusal(survey(flaky), 2, 0) != nullptr);
 }
 
 static void testOnOff()
@@ -299,13 +301,11 @@ static void testOnOff()
   a.r(kPpid, kRegModuleEn) = 0x01;    // a low bit: kept
   a.r(kPpid, kRegItarget0) = 0x80;    // bit 7: kept
   Port p(true);
-  GuardConfig g;
-  Torch t(p.bus, g, kHardMaxMa);
-  Temperatures temps;
+  Torch t(p.bus, kHardMaxMa);
   char line[120];
   t.describe(0, line, sizeof line);
   CHECK(std::strcmp(line, "off") == 0);
-  Torch::Outcome o = t.request(1000, kOnMa, 0, temps);
+  Torch::Outcome o = t.request(1000, kOnMa, 0);
   CHECK(o.lit && o.steps.ok && o.steps.writes == 16 && o.steps.readbacks == 16 && t.ma() == 400 && t.itarget() == 39);
   CHECK(a.flash(kRegModuleEn) == 0x81 && a.flash(kRegChanEn) == 0x03 && a.flash(kRegIres) == 0x07);
   CHECK(a.flash(kRegItarget0) == 0xa7 && a.flash(kRegItarget0 + 1) == 39 && a.flash(kRegTorchClamp) == 39);
@@ -316,29 +316,29 @@ static void testOnOff()
   CHECK(std::strcmp(line, "on 400 mA (2 x 200 mA, itarget 39)") == 0);
 
   a.writes.clear();
-  o = t.request(2000, 0, 0, temps);
+  o = t.request(2000, 0, 0);
   CHECK(!o.lit && o.steps.ok && o.steps.writes == 4 && !t.lit() && t.lastReason() == Reason::user);
   CHECK(a.flash(kRegModuleEn) == 0x01 && a.flash(kRegChanEn) == 0 && a.flash(kRegItarget0) == 0x80 && a.flash(kRegItarget0 + 1) == 0);
   t.describe(2000, line, sizeof line);
   CHECK(std::strcmp(line, "off (asked)") == 0);
 
   // clamped to the configured default cap (400 mA) and lower custom caps
-  o = t.request(3000, 900, 99999, temps);
+  o = t.request(3000, 900, 99999);
   CHECK(o.lit && t.ma() == 400 && t.itarget() == 39 && t.deadlineMs() == 3000 + 99999 * 1000);
-  t.request(3001, 0, 0, temps);
-  Torch ubuntuCap(p.bus, g, kUbuntuTorchMaxMa);
-  o = ubuntuCap.request(3500, 400, 10, temps);
+  t.request(3001, 0, 0);
+  Torch ubuntuCap(p.bus, kUbuntuTorchMaxMa);
+  o = ubuntuCap.request(3500, 400, 10);
   CHECK(o.lit && ubuntuCap.ma() == 100 && a.flash(kRegItarget0 + 1) == 9 && a.flash(kRegTorchClamp) == 9);
-  ubuntuCap.request(3600, 0, 0, temps);
-  Torch low(p.bus, g, 60);
-  o = low.request(4000, 100, 10, temps);
+  ubuntuCap.request(3600, 0, 0);
+  Torch low(p.bus, 60);
+  o = low.request(4000, 100, 10);
   CHECK(o.lit && low.ma() == 60 && a.flash(kRegItarget0 + 1) == 5 && a.flash(kRegTorchClamp) == 5);
-  low.request(4500, 0, 0, temps);
-  Torch oversized(p.bus, g, 500);
-  o = oversized.request(5000, 500, 10, temps);
+  low.request(4500, 0, 0);
+  Torch oversized(p.bus, 500);
+  o = oversized.request(5000, 500, 10);
   CHECK(o.lit && oversized.maxMa() == 400 && oversized.ma() == 400 && oversized.itarget() == 39);
   CHECK((a.flash(kRegItarget0) & kItargetMask) == 39 && a.flash(kRegItarget0 + 1) == 39 && a.flash(kRegTorchClamp) == 39);
-  oversized.request(6000, 0, 0, temps);
+  oversized.request(6000, 0, 0);
   Controller c(p.bus);
   const StepResult capped = c.on(60, 60);
   CHECK(capped.ok && a.flash(kRegItarget0 + 1) == 39 && a.flash(kRegTorchClamp) == 39);
@@ -365,35 +365,33 @@ static void testFailures()
   a.ignoresWrites[uint32_t(kPpid) << 8 | (kRegItarget0 + 1)] = true;
   a.r(kPpid, kRegItarget0 + 1) = 0x11;
   Port p(true);
-  GuardConfig g;
-  Torch t(p.bus, g, 100);
-  Temperatures temps;
-  Torch::Outcome o = t.request(1000, 50, 0, temps);
+  Torch t(p.bus, 100);
+  Torch::Outcome o = t.request(1000, 50, 0);
   CHECK(!o.lit && !t.lit() && o.reason == Reason::writeFailed && o.steps.why && o.steps.failedReg == kRegItarget0 + 1);
   CHECK(o.steps.failedWant == 4 && o.steps.failedGot == 0x11);
   CHECK(a.flash(kRegModuleEn) == 0 && a.flash(kRegChanEn) == 0);   // never enabled, and off ran
-  o = t.request(1000 + 59000, 50, 0, temps);
+  o = t.request(1000 + 59000, 50, 0);
   CHECK(!o.lit && o.reason == Reason::writeFailed && t.needsOff());
   CHECK(a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0);   // still retrying OFF
   a.ignoresWrites.clear();
-  t.poll(1000 + 59500, temps);
-  o = t.request(1000 + 60000, 50, 0, temps);
+  t.poll(1000 + 59500);
+  o = t.request(1000 + 60000, 50, 0);
   CHECK(o.lit);
-  t.request(70000, 0, 0, temps);
+  t.request(70000, 0, 0);
 
   // the arbiter denies (another owner): the first write fails, nothing changes
   piano(a, 3);
   Port q(true);
-  Torch u(q.bus, g, 100);
-  o = u.request(1000, 50, 0, temps);
+  Torch u(q.bus, 100);
+  o = u.request(1000, 50, 0);
   CHECK(!o.lit && o.reason == Reason::writeFailed && a.writes.empty() && q.port.writeFailures >= 1 && (q.port.lastWriteStatus & 0xe));
 
   // a fault the module reports right after on: off again
   piano(a);
   a.r(kPpid, kRegStatus2) = kSts2Otst1;
   Port r(true);
-  Torch w(r.bus, g, 100);
-  o = w.request(1000, 50, 0, temps);
+  Torch w(r.bus, 100);
+  o = w.request(1000, 50, 0);
   CHECK(!o.lit && o.reason == Reason::pmicThermal && a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0);
 }
 
@@ -402,63 +400,58 @@ static void testGuard()
   Arbiter a;
   piano(a);
   Port p(true);
-  GuardConfig g;
-  Torch t(p.bus, g, 100);
-  Temperatures temps;
+  Torch t(p.bus, 100);
   // the time limit
-  CHECK(t.request(0, 50, 5, temps).lit);
-  CHECK(t.poll(4000, temps).lit);
-  Torch::Outcome o = t.poll(5000, temps);
+  CHECK(t.request(0, 50, 5).lit);
+  CHECK(t.poll(4000).lit);
+  Torch::Outcome o = t.poll(5000);
   CHECK(!o.lit && o.reason == Reason::timeout && a.flash(kRegChanEn) == 0);
   // the module's own bits, while on
-  CHECK(t.request(10000, 50, 0, temps).lit);
-  a.r(kPpid, kRegStatus2) = kSts2BobIlimS1;
-  o = t.poll(11000, temps);
-  CHECK(!o.lit && o.reason == Reason::pmicCurrent);
+  CHECK(t.request(10000, 50, 0).lit);
+  // a low supply and the current limits are told, not acted on, as in the stock drivers (W-504)
+  a.r(kPpid, kRegStatus2) = kSts2BobIlimS1 | kSts2BobIlimS2 | kSts2BclIbat | kSts2VphLow;
+  CHECK(t.poll(11000).lit && t.request(11500, 100, 0).lit);
+  char line[128];
+  t.describe(11500, line, sizeof line);
+  CHECK(!strcmp(line, "on 100 mA (2 x 50 mA, itarget 9); the module reports CURRENT-LIMIT LOW-SUPPLY"));
+  CHECK(t.request(11600, 0, 0).steps.ok && t.request(11700, 50, 0).lit);   // and a new press lights the lamp
   a.r(kPpid, kRegStatus2) = 0;
-  CHECK(t.request(12000, 50, 0, temps).lit);
-  CHECK(t.request(71000, 50, 0, temps).lit);
+  t.poll(11800);
+  t.describe(11800, line, sizeof line);
+  CHECK(!strcmp(line, "on 50 mA (2 x 25 mA, itarget 4)"));
+  CHECK(t.request(12000, 50, 0).lit);
+  CHECK(t.request(71000, 50, 0).lit);
   a.r(kPpid, kRegStatus1) = 0x01;   // channel 0 short
-  o = t.poll(72000, temps);
+  o = t.poll(72000);
   CHECK(!o.lit && o.reason == Reason::shortCircuit);
   a.r(kPpid, kRegStatus1) = 0;
-  // the battery's temperature: refused when hot, off when it gets hot
-  temps.batteryValid = true;
-  temps.batteryCenti = 4600;
-  CHECK(t.request(200000, 50, 0, temps).reason == Reason::batteryHot && !t.lit());
-  temps.batteryCenti = 3700;
-  CHECK(t.request(200000, 50, 0, temps).lit);
-  temps.batteryCenti = 4600;
-  o = t.poll(201000, temps);
-  CHECK(!o.lit && o.reason == Reason::batteryHot);
-  temps = Temperatures();
   // one unreadable poll is tolerated, two are not
-  CHECK(t.request(300000, 50, 0, temps).lit);
+  CHECK(t.request(300000, 50, 0).lit);
   a.failReads = 1;
-  CHECK(t.poll(301000, temps).lit);
-  CHECK(t.poll(302000, temps).lit);
+  CHECK(t.poll(301000).lit);
+  CHECK(t.poll(302000).lit);
   // spmiRead retries a failed command four times (SpmiObserver.h), so a single failed command no longer makes a poll unreadable:
   // from here every read fails, the first unreadable poll is tolerated, the second is not
   a.failReads = 1000;
-  CHECK(t.poll(303000, temps).lit);
-  o = t.poll(304000, temps);
+  CHECK(t.poll(303000).lit);
+  o = t.poll(304000);
   CHECK(!o.lit && o.reason == Reason::statusUnreadable);
   a.failReads = 0;
-  CHECK(t.poll(305000, temps).steps.ok && !t.needsOff());
+  CHECK(t.poll(305000).steps.ok && !t.needsOff());
   // someone (or the module) turned the channels off
-  CHECK(t.request(400000, 50, 0, temps).lit);
+  CHECK(t.request(400000, 50, 0).lit);
   a.r(kPpid, kRegChanEn) = 0x01;
-  o = t.poll(401000, temps);
+  o = t.poll(401000);
   CHECK(!o.lit && o.reason == Reason::lostState);
   // sleep and shutdown: off with their reason
-  CHECK(t.request(500000, 50, 0, temps).lit);
+  CHECK(t.request(500000, 50, 0).lit);
   o = t.turnOff(500500, Reason::sleep);
   CHECK(!o.lit && t.lastReason() == Reason::sleep && a.flash(kRegModuleEn) == 0);
   a.r(kPpid, kRegStatus1) = 0x02;
   a.r(kPpid, kRegIntRtSts) = kRtFault;
-  CHECK(t.request(600000, 50, 0, temps).lit && t.poll(601000, temps).lit);
+  CHECK(t.request(600000, 50, 0).lit && t.poll(601000).lit);
   a.r(kPpid, kRegStatus1) |= 0x04;
-  CHECK(t.poll(602000, temps).reason == Reason::shortCircuit && !a.flash(kRegChanEn));
+  CHECK(t.poll(602000).reason == Reason::shortCircuit && !a.flash(kRegChanEn));
   CHECK(onlyFlash(a));
 }
 
@@ -467,33 +460,30 @@ static void testGuardRegressions()
   Arbiter a;
   piano(a);
   Port p(true);
-  Torch t(p.bus, GuardConfig(), kHardMaxMa);
-  Temperatures temps;
+  Torch t(p.bus, kHardMaxMa);
 
-  CHECK(t.request(0, 50, 10, temps).lit);
+  CHECK(t.request(0, 50, 10).lit);
   a.failReads = 1000;
-  temps.batteryValid = true;
-  temps.batteryCenti = 4500;
-  CHECK(t.poll(500, temps).reason == Reason::batteryHot);
+  CHECK(t.poll(250).lit);
+  CHECK(t.poll(500).reason == Reason::statusUnreadable);
   CHECK(a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0);
 
   a.failReads = 0;
-  temps = {};
-  CHECK(t.poll(1000, temps).steps.ok && !t.needsOff());
-  CHECK(t.request(61000, 50, 10, temps).lit);
+  CHECK(t.poll(1000).steps.ok && !t.needsOff());
+  CHECK(t.request(61000, 50, 10).lit);
   a.r(kPpid, kRegIntRtSts) = kRtFault;
-  CHECK(t.poll(61500, temps).lit);
-  CHECK(t.request(61501, 0, 0, temps).steps.ok);
+  CHECK(t.poll(61500).lit);
+  CHECK(t.request(61501, 0, 0).steps.ok);
   CHECK(a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0);
 
   piano(a);
-  Torch retry(p.bus, GuardConfig(), kHardMaxMa);
-  CHECK(retry.request(0, 50, 1, temps).lit);
+  Torch retry(p.bus, kHardMaxMa);
+  CHECK(retry.request(0, 50, 1).lit);
   const uint32_t enable = uint32_t(kPpid) << 8 | kRegChanEn;
   a.ignoresWrites[enable] = true;
-  CHECK(!retry.poll(1000, temps).steps.ok && a.flash(kRegModuleEn) == 0);
+  CHECK(!retry.poll(1000).steps.ok && a.flash(kRegModuleEn) == 0);
   a.ignoresWrites.erase(enable);
-  retry.poll(1500, temps);
+  retry.poll(1500);
   CHECK(a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0);
 }
 
@@ -503,11 +493,11 @@ static void testPartialGuardSample()
     Arbiter a;
     piano(a);
     Port p(true);
-    Torch t(p.bus, GuardConfig(), 100);
-    CHECK(t.request(0, 100, 10, {}).lit);
+    Torch t(p.bus, 100);
+    CHECK(t.request(0, 100, 10).lit);
     a.unreadableRegs[kRegStatus1] = true;
     a.r(kPpid, lost) = lost == kRegChanEn ? 1 : 0;
-    const auto trip = t.poll(1, {});
+    const auto trip = t.poll(1);
     CHECK(trip.sampled && !trip.live.ok && trip.reason == Reason::lostState && !trip.lit && trip.steps.ok);
     CHECK(trip.steps.writes == 4 && a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0);
   }
@@ -521,11 +511,11 @@ static void testActivationSpmiFaults()
       Arbiter a;
       piano(a);
       Port p(true);
-      Torch t(p.bus, GuardConfig(), 100);
+      Torch t(p.bus, 100);
       a.failWriteAt = step;
       a.failedWriteStatus = status;
       a.applyFailedWrite = status == 0;
-      const auto on = t.request(0, 100, 10, {});
+      const auto on = t.request(0, 100, 10);
       CHECK(!on.lit && !on.steps.ok && on.reason == Reason::writeFailed && p.port.writeFailures == 1);
       CHECK(on.steps.writes == step - 1 && on.cleanedUp && on.cleanup.ok && on.cleanup.readbacks == 4);
       CHECK(a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0);
@@ -540,8 +530,8 @@ static void testTeardownRetry()
   Arbiter a;
   piano(a);
   Port p(true);
-  Torch t(p.bus, GuardConfig(), 100);
-  CHECK(t.request(0, 100, 10, {}).lit);
+  Torch t(p.bus, 100);
+  CHECK(t.request(0, 100, 10).lit);
   a.apids[gChApid].owner = 1;   // Neither synchronous OFF attempt can reach the PMIC.
   const auto sleep = t.quiesce(1, Reason::sleep);
   CHECK(!sleep.steps.ok && !t.operational() && t.needsOff() && p.port.writeFailures == 8);
@@ -550,20 +540,20 @@ static void testTeardownRetry()
   t.describe(1, state, sizeof state);
   CHECK(std::strcmp(state, "off unconfirmed (system sleep)") == 0);
   a.apids[gChApid].owner = 0;
-  CHECK(!t.request(2, 100, 10, {}).lit && p.port.writeFailures == 8);
+  CHECK(!t.request(2, 100, 10).lit && p.port.writeFailures == 8);
   t.resume();
   // An ON request arriving before the worker's next poll must service the pending OFF.
-  const auto retry = t.request(3, 100, 10, {});
+  const auto retry = t.request(3, 100, 10);
   CHECK(!retry.lit && retry.reason == Reason::writeFailed && !t.needsOff());
   CHECK(a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0);
-  CHECK(t.request(4, 100, 10, {}).lit);
+  CHECK(t.request(4, 100, 10).lit);
   a.failWriteAt = a.writeAttempts + 1;
   a.failedWriteStatus = 0;
   const auto shutdown = t.quiesce(5, Reason::shutdown);
   CHECK(shutdown.steps.ok && shutdown.steps.writes == 7 && shutdown.steps.readbacks == 7);
   CHECK(a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0 && !t.needsOff());
   t.resume();
-  CHECK(!t.operational() && !t.request(60001, 100, 10, {}).lit);
+  CHECK(!t.operational() && !t.request(60001, 100, 10).lit);
 }
 
 // The write can succeed even when its readback is lost. Do not trust the
@@ -574,12 +564,11 @@ static void testOffReadbackRace()
     Arbiter a;
     piano(a);
     Port p(true);
-    GuardConfig config;
-    Torch t(p.bus, config, kHardMaxMa);
-    CHECK(t.request(1, 100, 2, {}).lit);
-    CHECK(t.poll(2000, {}).lit && t.deadlineMs() == 2001);
+    Torch t(p.bus, kHardMaxMa);
+    CHECK(t.request(1, 100, 2).lit);
+    CHECK(t.poll(2000).lit && t.deadlineMs() == 2001);
     a.unreadableRegs[lost] = true;
-    const auto expiry = t.request(2001, 100, 2, {});
+    const auto expiry = t.request(2001, 100, 2);
     CHECK(expiry.reason == Reason::timeout && !expiry.steps.ok && t.needsOff());
     CHECK(expiry.steps.failedReg == lost && expiry.steps.writes == 8);
     CHECK(a.flash(kRegModuleEn) == 0 && a.flash(kRegChanEn) == 0);
@@ -587,9 +576,9 @@ static void testOffReadbackRace()
     CHECK(!sleep.steps.ok && t.needsOff() && !t.operational());
     a.unreadableRegs.clear();
     t.resume();
-    const auto retry = t.request(2003, 100, 2, {});
+    const auto retry = t.request(2003, 100, 2);
     CHECK(!retry.lit && retry.reason == Reason::writeFailed && !t.needsOff());
-    CHECK(!t.poll(2004, {}).lit && a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0);
+    CHECK(!t.poll(2004).lit && a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0);
   }
 }
 
@@ -603,12 +592,12 @@ static void testBootOff()
     Port p(true);
     Torch t;
     if (asleep) t.quiesce(0, Reason::sleep);
-    t.configure(p.bus, GuardConfig(), 100);
+    t.configure(p.bus, 100);
     const auto boot = t.checkBootState(1, survey(p.bus));
     if (asleep) {
       CHECK(!t.operational() && t.needsOff() && a.writes.empty());
       t.resume();
-      const auto retry = t.poll(2, {});
+      const auto retry = t.poll(2);
       CHECK(retry.steps.ok && retry.steps.readbacks == 4 && retry.reason == Reason::bootFoundOn);
     } else {
       CHECK(boot.steps.ok && boot.steps.readbacks == 4 && boot.reason == Reason::bootFoundOn);

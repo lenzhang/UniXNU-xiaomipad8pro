@@ -24,15 +24,15 @@ registry keys and platform calls. A current change notifies interested clients a
 The 400 mA total is OWNER-0717/0801's two 200 mA sinks, ITARGET and clamp 39.
 The module's lowest-threshold STATUS2 sample uses Linux's four-channel PM8550 sequence
 and restores both threshold fields. Neither temporary derating ceiling reduces Piano's
-400 mA. At normal thresholds a thermal trip, low supply, current limit or wired short
-turns the lamp off. An open indication can accompany the real-time fault bit. It does
+400 mA. At normal thresholds a thermal trip or wired short turns the lamp off. A low supply
+and a current limit are told in `piano-torch-state` ("; the module reports ..."). An open indication can accompany the real-time fault bit. It does
 not prove a short or establish optical output. Lost enables or two unreadable guard
 samples also cause OFF.
 
 PianoThermal supplies `BoardTemperaturesDeciC.flash` (ADC 0x145), which is logged. The flash
 thermistor has no qualified independent cutoff. AppleSmartBattery supplies `Temperature` in
-centidegrees (45 °C trip). The processor's temperature is no limit: stock's flash drivers read
-none, and 85 °C, the former limit, is ordinary use with a cool lamp (W-453).
+centidegrees, logged as well. Neither the battery's (45 °C until W-504) nor the processor's
+temperature (85 °C until W-453) is a limit: stock's flash drivers read none for a torch.
 The driver keeps the PMIC guard when other providers have no sample.
 
 ## Host checks

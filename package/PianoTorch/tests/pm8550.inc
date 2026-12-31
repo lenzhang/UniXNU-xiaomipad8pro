@@ -52,14 +52,14 @@ static void testModule()
   const std::vector<uint8_t> offOrder = {0x4e, 0x46, 0x42, 0x43};
   for (unsigned ch : {0u, 1u}) {
     Fake lamp;
-    Torch torch(lamp.bus(), {}, 400);
+    Torch torch(lamp.bus(), 400);
     lamp.reg[kRegStatus1] = 2u << (2 * ch);
     lamp.reg[kRegIntRtSts] = kRtFault;
-    CHECK(torch.request(1, 400, 0, {}).lit && torch.poll(1000, {}).lit && lamp.reg[kRegChanEn] == 3);
+    CHECK(torch.request(1, 400, 0).lit && torch.poll(1000).lit && lamp.reg[kRegChanEn] == 3);
     CHECK(lamp.writes == onOrder);
     lamp.writes.clear();
     lamp.reg[kRegStatus1] |= 1u << (2 * (1 - ch));
-    CHECK(torch.poll(1001, {}).reason == Reason::shortCircuit && lamp.writes == offOrder);
+    CHECK(torch.poll(1001).reason == Reason::shortCircuit && lamp.writes == offOrder);
     CHECK(!lamp.reg[kRegModuleEn] && !lamp.reg[kRegChanEn]);
   }
 
@@ -68,16 +68,16 @@ static void testModule()
     warm.reg[kRegThermThrsh1] = 0x85;
     warm.reg[kRegThermThrsh2] = 0x44;
     warm.hotAtLowest = rev == 1 ? kSts2Otst1 : kSts2Otst2;
-    Torch torch(warm.bus(), {}, 400);
+    Torch torch(warm.bus(), 400);
     Survey s;
     s.revision = rev;
     torch.checkBootState(0, s);
-    CHECK(torch.request(1, 400, 0, {}).ma == 400 && torch.poll(2000000, {}).lit);
+    CHECK(torch.request(1, 400, 0).ma == 400 && torch.poll(2000000).lit);
     CHECK(warm.thrsh1Lowered == (rev == 1 ? 3 : 0));
     CHECK(warm.writes == onOrder && warm.reg[kRegThermThrsh1] == 0x85 && warm.reg[kRegThermThrsh2] == 0x44);
     warm.writes.clear();
     warm.failSample = true;
-    CHECK(!torch.request(2000001, 100, 1, {}).lit && !warm.reg[kRegChanEn]);
+    CHECK(!torch.request(2000001, 100, 1).lit && !warm.reg[kRegChanEn]);
     CHECK(warm.writes == std::vector<uint8_t>({0x7a, 0x78, 0x7a, 0x78, 0x4e, 0x46, 0x42, 0x43}));
     CHECK(warm.reg[kRegThermThrsh1] == 0x85 && warm.reg[kRegThermThrsh2] == 0x44);
   }

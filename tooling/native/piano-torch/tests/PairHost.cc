@@ -153,7 +153,7 @@ int main() {
   gArgs.level = 2; // Exercise even an older default-disabled handler.
   gLock = &locked;
   gReady = true;
-  gTorch.configure({nullptr, readBus, writeBus}, {}, 400);
+  gTorch.configure({nullptr, readBus, writeBus}, 400);
   caller = &bob;
   CHECK(panel(1) == kIOReturnNotPrivileged && writes.empty());
   caller = &alice;
@@ -207,9 +207,12 @@ int main() {
   CHECK(panel(2) == 0);
   temps = {.batteryValid = true, .batteryCenti = 4500};
   writes.clear();
-  CHECK(panel(4) == 0);
-  checkOff();
+  CHECK(panel(4) == 0 && service.ma == 400);   // a warm battery is no reason to stay dark (W-504)
   temps = {};
+  regs[kRegStatus2] = kSts2VphLow | kSts2BclIbat;
+  dispatch(true);
+  CHECK(panel(0) == 0 && panel(2) == 0 && service.ma == 200);   // nor is a low supply
+  regs[kRegStatus2] = 0;
   char app[] = "piano-torch", on[] = "on", ma[] = "199", seconds[] = "1";
   char *args[] = {app, on, ma, seconds};
   CHECK(panel(1) == 0);
