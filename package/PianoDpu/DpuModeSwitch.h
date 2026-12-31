@@ -183,7 +183,8 @@ const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timin
                 io.rd(dsiReg(l, kDsiCtrl)) == (s.ctrl | kCtrlCommand) &&
                 !(io.rd(dsiReg(l, kDsiIntrCtrl)) & kIntDmaDone);
     if (prepared)
-      for (unsigned i = 0; i < group.count; ++i) prepared &= io.wr(dsiReg(l, kDsiTpgFifo), packets[i]);
+      for (unsigned i = 0; i < (group.count + 1u) / 2 * 2; ++i)   // an odd count ends with a zero word (DpuPanel.h); the length does not count it
+        prepared &= io.wr(dsiReg(l, kDsiTpgFifo), i < group.count ? packets[i] : 0);
   }
   const char *why = prepared ? "no common DSI front porch for the command" : "DSI command setup failed read-back";
   if (prepared) {

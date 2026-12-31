@@ -27,6 +27,9 @@ struct Timing {
 // still-picture rates and stay with the driver.
 constexpr Timing kTimings[] = {{kTimingID, 120}, {kTimingID + 1, 60}, {kTimingID + 2, 144}, {kTimingID + 3, 90}};
 constexpr unsigned kMaxTimings = sizeof kTimings / sizeof kTimings[0];
+// The timings of 50, 48 and 30 Hz that earlier versions offered. WindowServer may still have one saved, and QuartzCore ends it on any
+// error: a saved one selects the preferred rate.
+constexpr unsigned kLastRetiredID = kTimingID + 6;
 
 constexpr unsigned count(bool paired, bool native = false) { return paired ? (native ? kMaxTimings : 2) : 1; }
 constexpr Timing timing(bool paired, unsigned fixedHz, unsigned index)
@@ -44,6 +47,8 @@ constexpr Selection select(bool paired, unsigned activeHz, unsigned color, unsig
 {
     if (color != kColorID)
         return {Action::badColor};
+    if (paired && native && id >= kTimingID + kMaxTimings && id <= kLastRetiredID)
+        id = kTimings[0].id;
     for (unsigned i = 0; i < count(paired, native); ++i) {
         const Timing candidate = timing(paired, activeHz, i);
         if (candidate.id == id)

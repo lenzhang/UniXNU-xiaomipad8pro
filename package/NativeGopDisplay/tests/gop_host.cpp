@@ -2256,6 +2256,11 @@ static void testDigitalModes()
     }
     CHECK(count(true) == 2 && timing(true, 60, 0).hz == 120 && timing(true, 120, 1).hz == 60);
     CHECK(kTimings[0].id == 1000 && kTimings[1].id == 1001);
+    for (unsigned id : {1004u, 1005u, 1006u}) {   // 50, 48 and 30 Hz of earlier versions, saved by WindowServer
+        CHECK(select(true, 60, 100, id, true).action == Action::change && select(true, 60, 100, id, true).index == 0);
+        CHECK(select(true, 120, 100, id, true).action == Action::unchanged && select(true, 120, 100, id).action == Action::badTiming);
+    }
+    CHECK(select(true, 120, 100, 1007, true).action == Action::badTiming);
 
     uint64_t properties[kMaxTimings][kWords]{};
     bool saw90 = false;

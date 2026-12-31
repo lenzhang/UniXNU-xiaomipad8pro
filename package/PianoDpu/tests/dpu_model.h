@@ -414,7 +414,8 @@ struct Dpu {
   {
     Dsi &d = dsi[l];
     const uint32_t ctrl = regs[dsiReg(l, kDsiCtrl)], tpg = regs[dsiReg(l, kDsiTpgCtrl)], dma = regs[dsiReg(l, kDsiCmdDmaCtrl)];
-    if (!(ctrl & 1u) || !(ctrl & 4u) || tpg != 0x30006u || !(dma & (1u << 28)) || !regs[dsiReg(l, kDsiDmaLength)] || d.fifo.empty())
+    if (!(ctrl & 1u) || !(ctrl & 4u) || tpg != 0x30006u || !(dma & (1u << 28)) || !regs[dsiReg(l, kDsiDmaLength)] || d.fifo.empty() ||
+        d.fifo.size() % 2)   // the FIFO is 64 bits wide: an odd word count is not a whole transfer
       return;   // not a FIFO transfer the engine takes: nothing happens
     const uint8_t firstType = uint8_t((d.fifo[0] >> 16) & 0x3fu);
     if ((firstType == 0x39 || firstType == 0x0a) && hangLongAt[l] && ++longsSeen[l] >= hangLongAt[l]) {
