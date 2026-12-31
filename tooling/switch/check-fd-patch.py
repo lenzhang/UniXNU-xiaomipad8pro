@@ -190,7 +190,8 @@ def main():
     pogo_wire_patch = (R / 'firmware/patches/unixnu/0007-UniXNULib-wire-sm8750-pogo-platform.patch').read_text()
     tools_patch = (R / 'firmware/patches/unixnu/0010-UniXNULib-piano-tools-suite.patch').read_text()
     late_patch = (R / 'firmware/patches/unixnu/0016-UniXNULib-the-picker-prepares-the-keyboard.patch').read_text()
-    report_patch = (R / 'firmware/patches/unixnu/0017-UniXNULib-menu-input-in-the-boot-line.patch').read_text()
+    report_patch = (R / 'firmware/patches/unixnu/0017-UniXNULib-the-menus-input-result.patch').read_text()
+    result_patch = (R / 'firmware/patches/darwinboot/0017-DarwinBoot-the-menus-input-result.patch').read_text()
     splash_patch = (R / 'firmware/patches/mu-silicium/0002-minimal-ring-boot-splash.patch').read_text()
     fb_banner_patch = (R / 'firmware/patches/0003-pianoPkg-silent-fastboot-banner.patch').read_text()
     fb_yield_patch = (R / 'firmware/patches/0005-pianoPkg-fastboot-usb-yield.patch').read_text()
@@ -214,8 +215,10 @@ def main():
         ('+  if (!BeginPickerPogo (Config->Volume)) {' in late_patch and '-  if (!UniXNUToolsPreparePogo (Config->Volume)) {' in late_patch and
          'pogo_uefi_session_begin' in late_patch,
          'the picker is drawn before the keyboard controller is prepared'),
-        ('+  Line                   = UniXNUMenuInputArgs (Entry->Args);' in report_patch and '+  if (Length > 1023) {' in report_patch,
-         'the boot line takes the menu\'s touch and keyboard result to macOS, within DarwinBoot\'s 1023 characters'),
+        ('+  UniXNUMenuInputPublish (TRUE);\n   Status = Loader->Boot (Loader, &Request);\n+  UniXNUMenuInputPublish (FALSE);' in report_patch and
+         'PIANO_MENU_GUID' in report_patch and 'PIANO_MENU_GUID' in result_patch and '+      PianoMenuAdt (' in result_patch and
+         'Request.BootArgs' not in report_patch,
+         'the menu\'s touch and keyboard result goes to macOS in /chosen/piano-menu, not in the boot line'),
         ('+  Status = PianoToolsRegister ();' in tools_patch and
          'Status = PianoToolsUnregister ();' in tools_patch and
          'PIANO_FASTBOOT_YIELD_PROTOCOL' in fb_yield_patch and 'FbQuiescePogo ()' in fb_yield_patch,

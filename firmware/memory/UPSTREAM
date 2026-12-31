@@ -27,6 +27,7 @@ boot/darwin/DarwinLoader.c -> PianoGunyahAdt in PianoMemoryAdt.inc and ../patche
     The property is a slot of fixed size like the memory plan's, so the
     tree's prepared size does not depend on it.
 tests/boot/test_dynamic_memory.py -> tests/bootram/test_dynamic_memory.py
+PianoMenuAdt and its slot are our own.
 
 Project-Silicium/Mu-Silicium 44f6c98f76d7e9c0b8458461ce9d5b8b0985f1fc ("Call SCM EBS Callback on EBS")
 Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib/PlatformBootManager.c -> PianoScmExit.h (the idea and the call;

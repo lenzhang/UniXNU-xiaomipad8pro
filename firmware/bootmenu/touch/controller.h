@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 
-// UniXNULog and the boot line's piano-menu= (UniXNULib patch 0017) consume one summary after the picker has released the bus.
+// UniXNULog and /chosen/piano-menu (UniXNULib patch 0017, DarwinBoot patch 0017) consume one summary after the picker has released the bus.
 // No report payloads, coordinates, firmware contents or calibration data.
 struct panel_summary {
     const char *phase;

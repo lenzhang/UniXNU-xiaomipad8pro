@@ -1,0 +1,14 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -1175,6 +1175,11 @@ Boot (
+     }
+     Fdt = MemoryPlanFdt (&FdtAddress, &FdtBytes);
+     PianoGunyahAdt (Expanded, &TreeSize, TreeCapacity, Fdt, Fdt ? (UINTN)FdtBytes : 0);
++    EFI_GUID MenuGuid = PIANO_MENU_GUID;
++    VOID *MenuText;
++    if (!EFI_ERROR (EfiGetSystemConfigurationTable (&MenuGuid, &MenuText))) {
++      PianoMenuAdt (Expanded, &TreeSize, TreeCapacity, MenuText);
++    }
+   }
+   MemoryAdtOffsetsInit (&Memory);
+   WindowSize = 0;

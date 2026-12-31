@@ -120,6 +120,7 @@ int main(int argc, char **argv)
     assert(tree && PianoMemoryAdt(tree, &size, cap));
     const size_t prepared = size;
     PianoGunyahAdt(tree, &size, cap, fdt, n);
+    if (getenv("PIANO_MENU")) PianoMenuAdt(tree, &size, cap, getenv("PIANO_MENU"));
     assert(size == prepared);
     free(fdt);
     MEMORY_ADT_OFFSETS offsets = {0};

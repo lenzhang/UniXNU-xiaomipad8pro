@@ -1,65 +1,45 @@
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Boot.c b/package/UniXNUPkg/Library/UniXNULib/Boot.c
-index b5f11a5..60dbf9a 100644
+index b5f11a5..97ce439 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
-@@ -88,6 +88,7 @@ RunXnu (
-   UNIXNU_LOADER_BOOT_REQUEST     Request;
-   UNIXNU_LOADER_KEXT             *Kexts;
-   UINTN                         KextCount;
-+  CHAR16                        *Line;
- 
-   Status = gBS->LocateProtocol (&gUniXNULoaderProtocolGuid, NULL, (VOID **)&Loader);
-   if (EFI_ERROR (Status)) {
-@@ -116,7 +117,9 @@ RunXnu (
-   ZeroMem (&Request, sizeof (Request));
-   Request.Volume         = Entry->Volume;
-   Request.KernelPath     = Entry->Path;
--  Request.BootArgs       = Entry->Args;
-+  // UniXNU-piano: how touch and the cover's keyboard did in the menu, readable in macOS.
-+  Line                   = UniXNUMenuInputArgs (Entry->Args);
-+  Request.BootArgs       = (Line != NULL) ? Line : Entry->Args;
-   Request.DeviceTree     = Fdt;
-   Request.DeviceTreeSize = FdtSize;
-   Request.Ramdisk        = Ramdisk;
-@@ -126,6 +129,10 @@ RunXnu (
+@@ -125,7 +125,9 @@ RunXnu (
+   Request.KextCount      = KextCount;
    UniXNULog ("xnu: handing off %u staged kext(s) to loader", (UINT32)KextCount);
    (VOID)PianoGhWdtStage (0x13);   // DarwinBoot is called at the loader's Boot
++  UniXNUMenuInputPublish (TRUE);
    Status = Loader->Boot (Loader, &Request);
-+  if (Line != NULL) {
-+    FreePool (Line);
-+  }
-+
++  UniXNUMenuInputPublish (FALSE);
    UniXNUFreeKexts (Kexts, KextCount);
    return Status;
  }
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
-index 6098338..9e19ebd 100644
+index 6098338..6722a31 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
 +++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
 @@ -741,6 +741,12 @@ UniXNUPogoTeardownNotice (
    IN  UINTN   NoticeSize
    );
  
-+// The boot line ARGS with the last graphical menu's input result at its end, from the pool. NULL: no menu, or no room.
-+CHAR16 *
-+UniXNUMenuInputArgs (
-+  IN CONST CHAR16  *Args OPTIONAL
++// The last graphical menu's input result, for DarwinBoot to copy into the tree. Withdrawn when the loader returns.
++VOID
++UniXNUMenuInputPublish (
++  IN BOOLEAN  Publish
 +  );
 +
  BOOLEAN
  UniXNUToolsPreparePogo (
    IN EFI_HANDLE  Volume
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-index 63c621c..a7a53f8 100644
+index 63c621c..3f4272a 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-@@ -237,6 +237,71 @@ UniXNUPickerShutdown (
+@@ -237,6 +237,52 @@ UniXNUPickerShutdown (
    return Status;
  }
  
 +//
 +// What the last graphical menu's touch panel and cover keyboard did, in one
-+// word: for the log, and for macOS in its boot line (docs/uefi-keyboard-input-analysis.md).
++// word: for the log, and for macOS in /chosen/piano-menu (docs/uefi-keyboard-input-analysis.md).
 +// Counts and names of steps only.
 +//
 +STATIC CHAR8  mMenuInput[128];
@@ -74,7 +54,7 @@ index 63c621c..a7a53f8 100644
 +  AsciiSPrint (
 +    mMenuInput,
 +    sizeof (mMenuInput),
-+    "piano-menu=touch:%a,%u,%u,%u,%u,%u,keys:%a,%u,%u,%u,%x",
++    "touch:%a,%u,%u,%u,%u,%u,keys:%a,%u,%u,%u,%x",
 +    (piano_panel_summary.phase != NULL) ? piano_panel_summary.phase : "none",
 +    piano_panel_summary.setup_ms,
 +    piano_panel_summary.reads,
@@ -88,44 +68,25 @@ index 63c621c..a7a53f8 100644
 +    mPogoSession.backend.stop_terms
 +    );
 +  piano_panel_summary.phase = NULL;
-+  UniXNULog ("picker: %a", mMenuInput);
++  UniXNULog ("picker: piano-menu=%a", mMenuInput);
 +}
 +
-+CHAR16 *
-+UniXNUMenuInputArgs (
-+  IN CONST CHAR16  *Args OPTIONAL
++VOID
++UniXNUMenuInputPublish (
++  IN BOOLEAN  Publish
 +  )
 +{
-+  CHAR16  *Line;
-+  UINTN   Length;
++  EFI_GUID  Guid = PIANO_MENU_GUID;
 +
-+  if (mMenuInput[0] == '\0') {
-+    return NULL;
++  if (mMenuInput[0] != '\0') {
++    (VOID)gBS->InstallConfigurationTable (&Guid, Publish ? mMenuInput : NULL);
 +  }
-+
-+  if (Args == NULL) {
-+    Args = L"";
-+  }
-+
-+  // DarwinBoot refuses a longer line, and kern.bootargs ends there.
-+  Length = StrLen (Args) + 1 + AsciiStrLen (mMenuInput);
-+  if (Length > 1023) {
-+    UniXNULog ("picker: %u characters, the boot line has no room for the menu's result", (UINT32)Length);
-+    return NULL;
-+  }
-+
-+  Line = AllocatePool ((Length + 1) * sizeof (CHAR16));
-+  if (Line != NULL) {
-+    UnicodeSPrint (Line, (Length + 1) * sizeof (CHAR16), L"%s %a", Args, mMenuInput);
-+  }
-+
-+  return Line;
 +}
 +
  //
  // UniXNU-piano: the picker's own preparation of the cover's controller. It only
  // loads the firmware here. The picker's loop takes the steps, about 1.6 s of
-@@ -613,16 +678,7 @@ UniXNUPickerMenuRun (
+@@ -613,16 +659,7 @@ UniXNUPickerMenuRun (
               &Action,
               PogoBackend
               );

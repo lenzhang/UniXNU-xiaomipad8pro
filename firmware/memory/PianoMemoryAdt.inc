@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: DarwinBundle.c and DarwinBundle.h. Prepare the copy before
 // DarwinBoot collects offsets. A property insertion moves following children.
-enum { DARWIN_ADT_EXTRA_BYTES = 8192 };
+enum { DARWIN_ADT_EXTRA_BYTES = 8192, PIANO_MENU_BYTES = 128 };
 
 static UINT32 darwin_le32(const UINT8 *p)
 {
@@ -108,7 +108,8 @@ static BOOLEAN PianoMemoryAdt(UINT8 *tree, UINTN *size, UINTN cap)
         {"darwinboot-memory-outside", 16 * MEMORY_PLAN_MAX_OUTSIDE},
         {"darwinboot-memory-outside-kept", 16 * MEMORY_PLAN_MAX_KEPT},
         {"piano-memory-plan", MEMORY_PLAN_SUMMARY_BYTES}, {"piano-inherited-dma", 4},
-        {"gunyah-resource-manager", EM_GUNYAH_RM_BYTES}
+        {"gunyah-resource-manager", EM_GUNYAH_RM_BYTES},
+        {"piano-menu", PIANO_MENU_BYTES}
     };
     static const UINT8 zero[16 * MEMORY_PLAN_MAX_OUTSIDE] = {0};
     UINTN chosen, pram;
@@ -136,4 +137,15 @@ static VOID __attribute__((unused)) PianoGunyahAdt(UINT8 *tree, UINTN *size, UIN
     UINTN chosen;
     if (fdt && em_find_gunyah_rm(fdt, fdt_bytes, queues) && piano_child(tree, *size, "chosen", 7, &chosen) && chosen != MAX_UINTN)
         darwin_adt_set_node_property(tree, size, cap, chosen, "gunyah-resource-manager", queues, sizeof(queues));
+}
+
+// How touch and the cover's keyboard did in the start menu, for macOS (docs/uefi-keyboard-input-analysis.md): UniXNULib's line of
+// text, NUL-terminated. The slot stays zero without a menu. (Unused in the installer, as above.)
+static VOID __attribute__((unused)) PianoMenuAdt(UINT8 *tree, UINTN *size, UINTN cap, const CHAR8 *text)
+{
+    UINT8 line[PIANO_MENU_BYTES] = {0};
+    UINTN chosen;
+    for (UINTN i = 0; i < sizeof(line) - 1U && text[i] >= ' ' && text[i] <= '~'; ++i) line[i] = (UINT8)text[i];
+    if (piano_child(tree, *size, "chosen", 7, &chosen) && chosen != MAX_UINTN)
+        darwin_adt_set_node_property(tree, size, cap, chosen, "piano-menu", line, sizeof(line));
 }

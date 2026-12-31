@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compare the staged SEC map and the production ADT writes to independent Piano geometry."""
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -176,7 +177,7 @@ class DynamicMemoryTest(unittest.TestCase):
         cls.binary = compile_host(cls.root)
         cls.mp = MemoryPlan()
 
-    def handoff(self, fdt):
+    def handoff(self, fdt, menu=None):
         path = self.root / 'tree'
         path.write_bytes(fdt)
         old = self.root / 'old'
@@ -186,7 +187,8 @@ class DynamicMemoryTest(unittest.TestCase):
                           [make_adt_node([('name', b'memory-map\0'), ('TrustCache', bytes(16))])]),
             make_adt_node([('name', b'cpus\0')])]))
         new = self.root / 'new'
-        rows = json.loads(subprocess.check_output([self.binary, path, old, new]))
+        rows = json.loads(subprocess.check_output(
+            [self.binary, path, old, new], env=os.environ | ({} if menu is None else {'PIANO_MENU': menu})))
         if not rows:
             return [], {}
         self.assertEqual(self.mp.prepared_size(old.read_bytes()), new.stat().st_size)
@@ -252,6 +254,17 @@ class DynamicMemoryTest(unittest.TestCase):
                 rows, chosen = self.handoff(blob(banks, banks, extra=(extra,)))
                 self.assertTrue(rows)
                 self.assertEqual(chosen['gunyah-resource-manager'], want)
+                self.assertEqual(chosen['keep-me'], b'preserved\0')
+
+    def test_menu_result_reaches_chosen(self):
+        """One line of ASCII, NUL-terminated in a slot of fixed size; no menu leaves it zero. handoff() checks the tree's size."""
+        banks = ram_profiles.fixture('16g')['ddr_regions']
+        line = 'touch:scanning,1400,14,6,0,1,keys:ready,16,1700,1,0'
+        for menu, want in ((None, ''), ('', ''), (line, line), ('x' * 127, 'x' * 127), ('x' * 500, 'x' * 127), ('ab\ncd', 'ab')):
+            with self.subTest(menu):
+                rows, chosen = self.handoff(blob(banks, banks), menu)
+                self.assertTrue(rows)
+                self.assertEqual(chosen['piano-menu'], want.encode().ljust(128, b'\0'))
                 self.assertEqual(chosen['keep-me'], b'preserved\0')
 
     def test_short_and_missing_adsp_node(self):

@@ -299,15 +299,20 @@ checks after each OS handoff; host analysis alone cannot establish that result.
 ## What the last menu did, read from macOS
 
 The start code's own log (`Piano_Log`) can be read in the menu's Fastboot only
-(`fastboot oem debuglog`). macOS gets one word of it: when the graphical menu
-starts macOS, UniXNULib adds `piano-menu=` to the end of the boot line, if the
-line keeps to DarwinBoot's 1023 characters (a release's line has about 940).
-[0017](../firmware/patches/unixnu/0017-UniXNULib-menu-input-in-the-boot-line.patch)
+(`fastboot oem debuglog`). macOS gets one word of it, in the device tree's
+`/chosen/piano-menu`: UniXNULib hands the text to DarwinBoot in a configuration
+table when the graphical menu starts macOS, and DarwinBoot copies it into a slot of
+128 bytes in the tree it gives to the kernel. The boot line cannot take it: a
+release's line has 1015 of the 1023 characters it may have (measured, 1.3.3).
+[UniXNULib 0017](../firmware/patches/unixnu/0017-UniXNULib-the-menus-input-result.patch),
+[DarwinBoot 0017](../firmware/patches/darwinboot/0017-DarwinBoot-the-menus-input-result.patch)
 
 ```sh
-sysctl -n kern.bootargs | tr ' ' '\n' | grep '^piano-menu='
-piano-menu=touch:scanning,1400,14,6,0,1,keys:ready,16,1700,1,0
+ioreg -a -r -d 1 -p IODeviceTree -n chosen | plutil -extract 0.piano-menu raw - | base64 -d | tr -d '\0'
+touch:scanning,1400,14,6,0,1,keys:ready,16,1700,1,0
 ```
+
+Plain `ioreg -l -p IODeviceTree -n chosen` shows it too, but may print the bytes in hex.
 
 | Field | Meaning |
 | --- | --- |
@@ -318,10 +323,10 @@ piano-menu=touch:scanning,1400,14,6,0,1,keys:ready,16,1700,1,0
 | step, milliseconds | The step it ended in (0 claim, 1 rails, 2 reset, 3 wake, 4 and 5 ROM id, 16 running) and when |
 | cover, stop terms | 1 with a cover attached; what the stop could not verify, in hex (`enum pogo_sm8750_stop_terms`) |
 
-No line at all: the menu was not shown, or the boot line was full. The same text is
-in the start code's log as `picker: piano-menu=...`. It holds counts and names of
-steps, no coordinates, keys or identity. Piano Monitor's diagnostics carry the
-boot line, so they carry this too.
+Nothing printed: the menu was not shown, and the slot is zero. An error of `plutil`:
+the start code is older than this property. The same text is in the start code's log
+as `picker: piano-menu=...`. It holds counts and names of steps, no coordinates, keys
+or identity. Piano Monitor's diagnostics carry it in `sysctls.txt`.
 
 ## Verification and remaining acceptance
 
