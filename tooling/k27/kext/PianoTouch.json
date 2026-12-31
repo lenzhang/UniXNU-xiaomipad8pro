@@ -16,6 +16,13 @@
     "com.unixnu.driver.PianoA830": "1.0.0",
     "com.unixnu.driver.PianoDpu": "1.0.0"
   },
+  "apple_values": {
+    "PianoTouchMultitouchTrackpad": {
+      "bundle": "com.apple.driver.AppleTopCaseHIDEventDriver",
+      "personality": "Trackpad HID Bridge - MT",
+      "keys": ["HIDAccelCurves", "HIDPointerAccelerationTable", "HIDScrollAccelCurves", "HIDScrollAccelerationTable"]
+    }
+  },
   "personalities": {
     "PianoTouch": {
       "CFBundleIdentifier": "com.unixnu.driver.PianoTouch",

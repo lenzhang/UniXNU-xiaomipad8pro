@@ -276,6 +276,17 @@ class OwnedKCTests(unittest.TestCase):
                         self.assertEqual(chains[data_address + 0xd0], (base + 0xe0000, False, 0))
                         self.assertEqual(chains[data_address + 180], (segs['__TEXT_EXEC']['va'], True, 0xe4fe))
 
+    def test_values_of_an_apple_personality_come_from_the_linked_macos(self):
+        take = runpy.run_path(str(HERE / 'kc_prelink.py'))['with_apple_values']
+        apple = [{'CFBundleIdentifier': 'com.apple.pad', 'IOKitPersonalities': {'Built-in': {
+            'Curves': [1, 2], 'IOClass': 'Apple', 'DefaultMultitouchProperties': {'Curves': [3], 'Other': 4}}}}]
+        ours = {'bundle': 'b', 'personalities': {'Pad': {'IOClass': 'Ours', 'DefaultMultitouchProperties': {'rate': 120}}},
+                'apple_values': {'Pad': {'bundle': 'com.apple.pad', 'personality': 'Built-in', 'keys': ['Curves', 'Missing']}}}
+        self.assertEqual(take(ours, apple)['personalities'],
+                         {'Pad': {'IOClass': 'Ours', 'Curves': [1, 2], 'DefaultMultitouchProperties': {'rate': 120, 'Curves': [3]}}})
+        self.assertEqual(take(ours, [])['personalities'], ours['personalities'])    # another macOS without that entry
+        self.assertNotIn('Curves', ours['personalities']['Pad'])
+
     def test_native_placement_tries_a_larger_gap_when_best_fit_runs_out(self):
         placement = runpy.run_path(str(HERE / 'kc-build.py'))['NativePlacement']
         segments = '__TEXT', '__TEXT_EXEC', '__DATA_CONST', '__DATA'

@@ -2,6 +2,7 @@
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 """Build the XML metadata read by XNU's fileset loader."""
 
+import copy
 import hashlib
 import json
 import plistlib
@@ -75,8 +76,28 @@ def descriptor_metadata(spec, segments=None, image_uuid=None):
     return metadata
 
 
+def with_apple_values(spec, original):
+    """SPEC with the values its personalities take from an entry of Apple's own driver ("apple_values": personality -> bundle, personality,
+    keys), top level and DefaultMultitouchProperties alike. They come from the macOS being linked and are in none of our files; an entry or
+    a key this macOS does not have leaves the personality as it is."""
+    wanted = spec.get('apple_values')
+    if not wanted:
+        return spec
+    spec = dict(spec, personalities=copy.deepcopy(spec['personalities']))
+    for name, source in wanted.items():
+        entry = next((row.get('IOKitPersonalities', {}).get(source['personality'], {}) for row in original
+                      if row['CFBundleIdentifier'] == source['bundle']), {})
+        ours = spec['personalities'][name]
+        for mine, theirs in ((ours, entry), (ours.get('DefaultMultitouchProperties'), entry.get('DefaultMultitouchProperties', {}))):
+            if mine is not None:
+                mine.update({key: theirs[key] for key in source['keys'] if key in theirs})
+    return spec
+
+
 def rebuild(info, keep, stand_ins, linked, codeless, shift):
     original = info['_PrelinkInfoDictionary']
+    linked = [(with_apple_values(spec, original), *rest) for spec, *rest in linked]
+    codeless = [with_apple_values(spec, original) for spec in codeless]
     resources = {row['CFBundleIdentifier'] for row in original if row.get('OSKernelResource')}
     patches = {}
     for spec in [*(spec for spec, _, _ in linked), *codeless]:
