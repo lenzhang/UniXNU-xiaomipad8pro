@@ -903,6 +903,8 @@ endlocal & exit /b %EXIT_CODE%
 ::PA: $hasher = New-Object Security.Cryptography.SHA256CryptoServiceProvider
 ::PA: $buf = New-Object byte[] 262144
 ::PA: $live = -not [Console]::IsOutputRedirected
+::PA: # Slower than 100 KB/s, or cut off again and again: the tablet's own Wi-Fi does no worse.
+::PA: $until = [DateTime]::UtcNow.AddMinutes(5)
 ::PA:
 ::PA: function Test-Piece([string]$Path, [long]$Size, [string]$Sha) {
 ::PA:     $info = New-Object IO.FileInfo $Path
@@ -918,7 +920,7 @@ endlocal & exit /b %EXIT_CODE%
 ::PA:     $failed = 0
 ::PA:     $wrong = 0
 ::PA:     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Final))
-::PA:     while ($failed -lt $TriesInVain * $routes.Count -and $wrong -lt 2) {
+::PA:     while ($failed -lt $TriesInVain * $routes.Count -and $wrong -lt 2 -and [DateTime]::UtcNow -lt $until) {
 ::PA:         $at = [long]0
 ::PA:         if ([IO.File]::Exists($part)) { $at = (New-Object IO.FileInfo $part).Length }
 ::PA:         if ($at -ge $size) {
@@ -947,7 +949,7 @@ endlocal & exit /b %EXIT_CODE%
 ::PA:             if ([int]$answer.StatusCode -ne 206 -or -not ([string]$answer.Headers['Content-Range']).StartsWith("bytes $first-$last/")) { throw 'range' }
 ::PA:             $in = $answer.GetResponseStream()
 ::PA:             $out = New-Object IO.FileStream ($part, [IO.FileMode]::Append)
-::PA:             while ($at -lt $size -and ($n = $in.Read($buf, 0, [int][Math]::Min($buf.Length, $size - $at))) -gt 0) {
+::PA:             while ($at -lt $size -and [DateTime]::UtcNow -lt $until -and ($n = $in.Read($buf, 0, [int][Math]::Min($buf.Length, $size - $at))) -gt 0) {
 ::PA:                 $out.Write($buf, 0, $n)
 ::PA:                 $at += $n
 ::PA:                 if ($clock.ElapsedMilliseconds -ge $(if ($live) { 300 } else { 5000 })) {

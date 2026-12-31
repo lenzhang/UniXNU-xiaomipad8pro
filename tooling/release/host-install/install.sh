@@ -892,6 +892,7 @@ socket.getaddrinfo = lambda *args, **options: list({row[0]: row for row in rever
 routes = [urllib.request.build_opener(urllib.request.ProxyHandler({}), ApplesOnly())]
 if urllib.request.getproxies():
     routes.append(urllib.request.build_opener(ApplesOnly()))
+until = time.monotonic() + 300   # slower than 100 KB/s, or cut off again and again: the tablet's own Wi-Fi does no worse
 
 
 def fetch(row, path):
@@ -900,7 +901,7 @@ def fetch(row, path):
     part = path.with_name(path.name + '.part')
     path.parent.mkdir(parents=True, exist_ok=True)
     failed = wrong = 0
-    while failed < TRIES * len(routes) and wrong < 2:
+    while failed < TRIES * len(routes) and wrong < 2 and time.monotonic() < until:
         at = part.stat().st_size if part.is_file() else 0
         if at >= row['bytes']:
             if right(part, row['bytes'], row['sha256']):
@@ -917,7 +918,7 @@ def fetch(row, path):
                 if answer.status != 206 or not (answer.headers.get('Content-Range') or '').startswith(f'bytes {first}-{last}/'):
                     raise ValueError('not the requested range')
                 with open(part, 'ab') as out:
-                    while at < row['bytes'] and (block := answer.read1(min(1 << 18, row['bytes'] - at))):
+                    while at < row['bytes'] and time.monotonic() < until and (block := answer.read1(min(1 << 18, row['bytes'] - at))):
                         out.write(block)
                         at += len(block)
                         if time.monotonic() - told >= 5:
