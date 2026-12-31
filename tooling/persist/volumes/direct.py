@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """In-place Linux maintenance assembly. The caller owns exclusive access and verified member delivery."""
 from contextlib import contextmanager
-import ctypes
 import errno
 import fcntl
 import json
+import mmap
 import os
 from pathlib import Path
 import struct
@@ -22,25 +22,40 @@ SCRATCH = 24 * GIB
 BESIDE = 24 * GIB   # the new system disk beside an installed one: what macOS 27.3's fills, and room for APFS
 CHUNK = 128 * MIB   # an APFS chunk of 4 KiB blocks: the container grows by whole chunks
 MARKER = 'scratch.json'   # in the scratch filesystem: the geometry and macOS build it was made for
-BLKZEROOUT = 0x127f
-PUNCH_HOLE = 0x01 | 0x02   # FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE
+BLKDISCARD, BLKZEROOUT = 0x1277, 0x127f
+PIECE = 16 * MIB   # of zero()
 
 
-def zero(path, start, length):
-    """Make [START, START + LENGTH) of the block device read as zeros: unmapped where the kernel can guarantee the zeros
-    (write-zeroes with unmap), written with zeros otherwise (UFS: no WRITE SAME, so the kernel writes zero pages)."""
-    fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+def zero(path, start, length, progress=None):
+    """Make [START, START + LENGTH) of the block device read as zeros, and return the bytes written for it. The range is discarded:
+    a UFS unit with thin provisioning type 3 reads zeros there from then on. That is not taken on trust (a type 2 unit may keep the
+    old data, and a device may take no discard): every PIECE is read, and zeros are written over one that holds anything else.
+    PROGRESS(done, LENGTH) follows each piece."""
+    blank, written = bytes(PIECE), 0
+    fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | getattr(os, 'O_DIRECT', 0))
     try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_longlong]
-        if libc.fallocate(fd, PUNCH_HOLE, start, length) == 0:
-            return 'unmap'
-        if ctypes.get_errno() not in (errno.EOPNOTSUPP, errno.EINVAL):
-            raise OSError(ctypes.get_errno(), f'{path}: fallocate')
-        fcntl.ioctl(fd, BLKZEROOUT, struct.pack('<QQ', start, length))
-        return 'write'
+        with mmap.mmap(-1, PIECE) as pages, memoryview(pages) as view:   # O_DIRECT wants aligned memory
+            try:
+                fcntl.ioctl(fd, BLKDISCARD, struct.pack('<QQ', start, length))
+            except OSError as error:
+                if error.errno != errno.EOPNOTSUPP:
+                    raise OSError(error.errno, f'{path}: discard of {length} bytes at {start}: {error.strerror}') from error
+            for done in range(0, length, PIECE):
+                at, size = start + done, min(PIECE, length - done)
+                try:
+                    if os.preadv(fd, [view[:size]], at) != size:
+                        raise OSError(errno.EIO, 'short read')
+                    if pages[:size] != blank[:size]:
+                        fcntl.ioctl(fd, BLKZEROOUT, struct.pack('<QQ', at, size))
+                        written += size
+                except OSError as error:
+                    raise OSError(error.errno, f'{path}: {size} bytes at {at}: {error.strerror}') from error
+                if progress:
+                    progress(done + size, length)
     finally:
         os.close(fd)
+    print(f'ZERO {path}: {length} bytes at {start} read as zeros, {written} of them written', flush=True)
+    return written
 
 
 def loop(path, offset, size, read_only=False):
@@ -128,8 +143,8 @@ def make_system(disk, size, grown, directory, tools, members, recipe):
         return build_volumes.system(tools, Path(disk), size, images.get, recipe, tmp=Path(tmp), grown=grown)
 
 
-def assemble(device, window, downloads, build, module, programs, members, recipe, prepare):
-    """Fresh install. prepare scans the finished volumes and stages the matching boot set outside scratch."""
+def assemble(device, window, downloads, build, module, programs, members, recipe, prepare, clearing=None):
+    """Fresh install. prepare scans the finished volumes and stages the matching boot set outside scratch. CLEARING: zero()'s progress."""
     logical = window.pages * PAGE
     first, workspace = workspace_of(window.size, window.pages)
     _, main = system_disk.geometry(logical)
@@ -143,7 +158,7 @@ def assemble(device, window, downloads, build, module, programs, members, recipe
             raise ValueError('partition shorter than the store window')
         window.write(dest.fileno(), 0, bytes(PAGE))
         os.fsync(dest.fileno())
-        zero(device, start, workspace * PAGE)
+        zero(device, start, workspace * PAGE, clearing)
         disk = loop(device, start, logical)
         try:
             with scratch_filesystem(device, start + workspace*PAGE, tail, Path(downloads), dict(macos=build)):
@@ -164,7 +179,8 @@ def assemble(device, window, downloads, build, module, programs, members, recipe
     return final
 
 
-def assemble_beside(device, window, downloads, build, module, programs, members, recipe, prepare, esp, progress=None):
+def assemble_beside(device, window, downloads, build, module, programs, members, recipe, prepare, esp, progress=None,
+                    clearing=None):
     """Reserve two runs in the current checkpoint. Release downloads before relocation and hold the source disk."""
     from .installation import resume
     with open(device, 'r+b', buffering=0) as dest:
@@ -179,7 +195,7 @@ def assemble_beside(device, window, downloads, build, module, programs, members,
         offset, size = window.position(first, blocks*PAGE), blocks*PAGE
         key = dict(macos=build, checkpoint=system.xid)
         with scratch_filesystem(device, window.position(scratch, length*PAGE), length*PAGE, Path(downloads), key):
-            zero(device, offset, size)
+            zero(device, offset, size, clearing)
             disk = loop(device, offset, size)
             try:
                 tools = apfs_vm.Local(downloads, module, programs)

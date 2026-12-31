@@ -130,6 +130,23 @@ class FeedbackTest(unittest.TestCase):
             self.assertNotIn(secret, text)
         self.assertIn('No space left on device', text)
 
+    def test_the_kernel_lines_go_along_without_identity(self):
+        inbox = self.inbox()
+        server, _ = self.server(inbox.url)
+        fault = 'I/O error, dev sda, sector 12345678 op 0x1:(WRITE) flags 0x0 phys_seg 1 prio class 2'
+        sense = 'sd 0:0:0:0: [sda] tag#7 Add. Sense: Write error'
+        server.probe.channel.run = lambda command, **options: (
+            f'321.50\n[  319.1] {sense}\n[  319.2] {fault}\n[  319.3] scsi host0: serialno=77665544aa 02:00:5e:aa:bb:cc zhangsan')   # privacy-scan: ok (made up)
+        server.fail('download', OSError(5, 'Input/output error'))
+        self.press(server)
+        _, headers, data = inbox.requests[0]
+        with tarfile.open(fileobj=io.BytesIO(parts(headers, data)['bundle'])) as tar:
+            log = tar.extractfile('install.log').read().decode()
+        for line in (sense, fault, 'scsi host0'):
+            self.assertIn(line, log)
+        for secret in SECRETS:
+            self.assertNotIn(secret, log)
+
     def test_a_refusal_a_portal_and_a_redirect_are_failures_that_can_be_tried_again(self):
         for answer in ((503, b'{"ok":false}'), (200, b'<html>Log in</html>'), (302, b'')):
             inbox = self.inbox(*answer)

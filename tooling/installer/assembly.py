@@ -573,6 +573,9 @@ class Making:
     before = ()
     copied_bytes = 0
 
+    def clearing(self, done, total):
+        self.release.status('clear', done, total, 'bytes')
+
     def copied(self, pages):
         """Only pages actually written to the replacement system count."""
         self.copied_bytes += pages * PAGE
@@ -604,7 +607,7 @@ def assemble(device, window, recipe, downloads, release):
     making = Making(release, account_seed.load(recipe))
     release.status('scratch')
     record = direct.assemble(device, window, downloads, macos_release.build(), release.module, release.programs,
-                             making.members, making.recipe, making.prepare)
+                             making.members, making.recipe, making.prepare, making.clearing)
     (making.result['esp'] / SCAN / 'disk.json').write_text(json.dumps(record, indent=2) + '\n')
     return making.done()
 
@@ -617,7 +620,7 @@ def assemble_beside(device, window, downloads, release, esp, installed):
     making.before = program_records(esp, installed)
     release.status('scratch')
     direct.assemble_beside(device, window, downloads, macos_release.build(), release.module, release.programs,
-                           making.members, making.recipe, making.prepare, esp, making.copied)
+                           making.members, making.recipe, making.prepare, esp, making.copied, making.clearing)
     return making.done()
 
 

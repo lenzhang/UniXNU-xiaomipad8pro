@@ -102,6 +102,13 @@ class Substeps(unittest.TestCase):
         making.copied(3)
         self.assertEqual(self.events[-1], ('relocate', 13 * assembly.PAGE, None, 'bytes'))
 
+    def test_clearing_the_space_is_shown_in_bytes(self):
+        making = assembly.Making.__new__(assembly.Making)
+        making.release = types.SimpleNamespace(status=self.report)
+        making.clearing(1 << 30, 40 << 30)
+        self.assertEqual(self.events[-1], ('clear', 1 << 30, 40 << 30, 'bytes'))
+        self.assertIn('1024.0 / 40960.0 MiB', progress.labels(*self.events[-1])[1]['en'])
+
     def test_uefi_modules_are_prefetched_during_download_and_built_offline_with_cancel_support(self):
         import hashlib
         import io

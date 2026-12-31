@@ -41,6 +41,7 @@ STATUS = {
     'image': ('安装映像', 'Installer image', '下载并校验安装映像', 'Downloading and verifying the installer'),
     'env_files': ('安装环境', 'Installer', '写入并回读安装文件', 'Writing and verifying installer files'),
     'scratch': ('临时空间', 'Workspace', '检查并挂载临时卷', 'Checking and mounting temporary storage'),
+    'clear': ('系统空间', 'macOS space', '清空并核对 macOS 的写入区域', 'Clearing and checking the space macOS is written to'),
     'archives': ('预编译包', 'Release archives', '获取并校验内核、扩展和安装包', 'Fetching kernel, extensions and setup files'),
     'apple': ('macOS 组件', 'macOS components', '获取并校验系统文件', 'Fetching and verifying system files'),
     'decrypt': ('系统映像', 'System images', '解密并写入 macOS 映像', 'Decrypting and writing macOS images'),

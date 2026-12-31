@@ -39,6 +39,12 @@ HOST_CACHE = '/run/piano/cache'
 HOST_CACHE_DONE = '/run/piano/host-cache-done'
 REBOOT_SECONDS = 10
 MAX_ERROR_DETAIL = 420
+# What the kernel says about the storage and memory: the lines worth a place in a failure's log. An aborted UFS command also dumps its
+# descriptors in hex and lists the events that never happened, several screens of them.
+KERNEL_LINES = 60
+KERNEL = re.compile(r'(?i)\b(?:sd[a-z]*\d*|scsi|ufs\w*|blk_\w+|I/O error|critical \w+ error|read-only block-device|EXT4-fs|FAT-fs|apfs|erofs|'
+                    r'hfsplus|loop\d+|device-mapper|dm-\d+|out of memory|oom[\w-]*|killed process|page allocation failure|blocked for more than)\b')
+KERNEL_NOISE = re.compile(r'command line:|No record of|\b[0-9a-f]{8}: [0-9a-f]{2}')
 SERIAL_RE = re.compile(r'(?i)(serial(?:no)?[=:\s]+)[0-9a-f]{8,}\b')
 
 
@@ -58,6 +64,11 @@ def stopped_by(step, error):
         return log_line('stop', error.check, dict(step=step, **error.seen))
     frames = [frame for frame in traceback.extract_tb(error.__traceback__) if '/tooling/' in frame.filename]
     return log_line('stop', frames[-1].name if frames else '-', dict(step=step, error=type(error).__name__))
+
+
+def kernel_lines(text):
+    lines = [line for line in text.splitlines() if KERNEL.search(line) and not KERNEL_NOISE.search(line)]
+    return lines[-KERNEL_LINES:]
 
 
 class Log(io.TextIOBase):
@@ -529,7 +540,17 @@ class Server(tablet.Events, Network):
     def can_reboot_android(self):
         return self.probe is not None and self.probe.can_reboot_android()
 
+    def report_kernel(self):
+        """The kernel's last lines about the storage and memory, for the log on the ESP and a report: an I/O error alone does not say
+        which command failed, or how. The seconds since the start date them."""
+        try:
+            up, _, text = self.probe.channel.run('cut -d " " -f 1 /proc/uptime; dmesg', timeout=20, quiet=True).partition('\n')
+            self.report(f'KERNEL storage and memory, up {up} s\n' + '\n'.join(kernel_lines(text) or ['(no lines)']))
+        except Exception as fault:
+            self.report(f'KERNEL not read: {fault}')
+
     def fail(self, step, error):
+        self.report_kernel()   # before the error, which stays the end of the log the screen shows
         self.report('ERROR ' + ''.join(traceback.format_exception(error)))
         self.report(stopped_by(step, error))
         try:

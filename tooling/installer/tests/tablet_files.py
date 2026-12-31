@@ -65,6 +65,8 @@ def slots_line(vendor_boot, active='a', android='a', vab=None, whole=None):
 
 
 class Tablet:
+    dmesg = ''
+
     def __init__(self, root):
         self.root = Path(root)
         for path in ('run/piano', 'proc', 'etc', 'dev/disk/by-partlabel', 'store', 'opt/piano'):
@@ -215,6 +217,10 @@ class Shell(LocalSerial):
                 if t.is_held():
                     raise RuntimeError('blockdev: ioctl error on BLKRRPART: Device or resource busy')
                 t.sysfs()
+        elif name == 'cut' and words[-1] == '/proc/uptime':
+            return '321.50'
+        elif name == 'dmesg':
+            return t.dmesg
         elif name == 'sync':
             t.change('sync')
         elif name == 'mkdir':

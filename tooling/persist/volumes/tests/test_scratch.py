@@ -4,8 +4,13 @@
 # Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, tests/image/test_tablet_assembly.py.
 # Changed: this repository's module; the last class.
 """The place of the downloads on the macOS partition, and what a failed attempt leaves there for the next."""
+import contextlib
+import errno
+import io
 import json
+import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -78,6 +83,61 @@ class Place(unittest.TestCase):
             self.assertEqual(states, ['new', 'reused'])
             self.assertFalse((directory / direct.MARKER).exists())
             self.assertEqual([c for c in calls if c[0] == 'losetup'], [['losetup', '--detach', '/dev/loop3']] * 2)
+
+
+class Zeros(unittest.TestCase):
+    """direct.zero() on a file standing for the partition: what the ioctls do to it is the device's kind."""
+    PIECE, START, LENGTH = 4 * direct.PAGE, 2 * direct.PAGE, 10 * direct.PAGE   # two pieces and a half
+
+    def zero(self, discard, held=range(14), fault=None):
+        """(what zero() returned or raised, the pages that are not zero after it, the ranges it wrote, the progress). DISCARD: 'zeros'
+        (provisioning type 3), 'keeps' (type 2) or an errno; HELD: the pages of 14 that hold data; FAULT: the byte a write fails at."""
+        writes, progress = [], []
+
+        def ioctl(fd, request, argument):
+            at, size = struct.unpack('<QQ', argument)
+            if request == direct.BLKDISCARD:
+                self.assertEqual((at, size), (self.START, self.LENGTH))
+                if isinstance(discard, int):
+                    raise OSError(discard, os.strerror(discard))
+                if discard == 'keeps':
+                    return
+            else:
+                self.assertEqual(request, direct.BLKZEROOUT)
+                if at == fault:
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+                writes.append((at, size))
+            os.pwrite(fd, bytes(size), at)
+        with tempfile.NamedTemporaryFile() as disk:
+            disk.write(b''.join((b'x' if page in held else b'\0') * direct.PAGE for page in range(14)))
+            disk.flush()
+            with mock.patch.object(direct.fcntl, 'ioctl', ioctl), mock.patch.object(direct, 'PIECE', self.PIECE), \
+                    mock.patch.object(direct.os, 'O_DIRECT', 0, create=True), contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    result = direct.zero(disk.name, self.START, self.LENGTH, lambda *seen: progress.append(seen))
+                except OSError as error:
+                    result = error
+            data = Path(disk.name).read_bytes()
+        left = [page for page in range(14) if any(data[page * direct.PAGE:(page + 1) * direct.PAGE])]
+        return result, left, writes, progress
+
+    def test_a_device_that_reads_zeros_after_a_discard_is_not_written(self):
+        result, left, writes, progress = self.zero('zeros')
+        self.assertEqual((result, left, writes), (0, [0, 1, 12, 13], []))   # what lies around the range stays
+        self.assertEqual(progress, [(n * direct.PAGE, self.LENGTH) for n in (4, 8, 10)])
+
+    def test_one_that_keeps_its_data_or_takes_no_discard_is_written_where_it_holds_some(self):
+        for discard in ('keeps', errno.EOPNOTSUPP):
+            self.assertEqual(self.zero(discard)[:3], (self.LENGTH, [0, 1, 12, 13], [
+                (2 * direct.PAGE, self.PIECE), (6 * direct.PAGE, self.PIECE), (10 * direct.PAGE, 2 * direct.PAGE)]))
+            self.assertEqual(self.zero(discard, held=(1, 7))[:3], (self.PIECE, [1], [(6 * direct.PAGE, self.PIECE)]))
+
+    def test_a_fault_names_its_place(self):
+        fault = 6 * direct.PAGE
+        error = self.zero('keeps', fault=fault)[0]
+        self.assertEqual((error.errno, f'{self.PIECE} bytes at {fault}' in str(error)), (errno.EIO, True))
+        error = self.zero(errno.EIO)[0]
+        self.assertEqual((error.errno, 'discard' in str(error)), (errno.EIO, True))
 
 
 if __name__ == '__main__':

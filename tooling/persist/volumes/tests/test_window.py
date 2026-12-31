@@ -228,7 +228,7 @@ class Files(unittest.TestCase):
                     patch.object(direct, 'make_system', make):
                 plan = direct.assemble_beside(self.target, self.window, downloads, '27.3.1', 'apfs', self.root,
                                               None, {}, prepare, self.esp)
-            zero.assert_called_once_with(self.target, self.window.position(runs[0][0], 96*P), 96*P)
+            zero.assert_called_once_with(self.target, self.window.position(runs[0][0], 96*P), 96*P, None)
             detach.assert_called_once()
             self.assertEqual(plan['xid'], (1, 2))
             self.assertEqual(self.state()[1][1::2], hashes[1::2])
@@ -269,7 +269,7 @@ class Files(unittest.TestCase):
                 patch.object(sd, 'finish', return_value={w.pages-1}), patch.object(build, 'check'), \
                 patch.object(sd, 'volumes', return_value=record(self.new)), patch.object(build, 'system') as system:
             direct.assemble(self.target, w, downloads, '27.3.1', 'apfs', self.root, members, {}, prepare)
-            zero.assert_called_once_with(self.target, begin, 24 << 30)
+            zero.assert_called_once_with(self.target, begin, 24 << 30, None)
             loop.assert_called_once_with(self.target, begin, w.pages*P)
             detach.assert_called_once_with('loop')
             self.assertEqual(received, [(self.main*P, system.call_args.kwargs['grown'])])
