@@ -221,6 +221,20 @@ class AdhocPackage(unittest.TestCase):
         self.assertEqual(idem.returncode, 0, idem.stdout + idem.stderr)
         self.assertIn("already active", idem.stdout)
 
+        # Until W-515 the seed wrote '' for no team: sysextd ran the extension but told Piano Camera that there is none. Such an entry,
+        # alone or next to the one a user approved because of that, becomes the one right entry.
+        db_path = root / "Library/SystemExtensions/db.plist"
+        self.assertEqual([live_entry["teamID"], live_entry["references"][0]["teamID"]], ["!none", "!none"])
+        old_entry = dict(live_entry, teamID="", references=[dict(live_entry["references"][0], teamID="")])
+        approved = dict(live_entry, uniqueID="22222222-2222-4222-8222-222222222222")
+        for ours in ([old_entry], [old_entry, approved]):
+            db_path.write_bytes(plistlib.dumps(dict(live_db, extensions=[other_entry, *ours])))
+            self.assertEqual(subprocess.run([str(helper), "--check", "--root", str(root)], capture_output=True, timeout=30).returncode, 1)
+            repaired = subprocess.run([str(helper), "--root", str(root), "--no-daemons"], capture_output=True, text=True, timeout=30)
+            self.assertIn("seeded activated_enabled", repaired.stdout)
+            self.assertEqual([(e["identifier"], e["teamID"]) for e in plistlib.loads(db_path.read_bytes())["extensions"]],
+                             [(other_entry["identifier"], "EXAMPLE123"), (cache.EXT, "!none")])
+
         # Symlink at db.plist is refused.
         (root / "Library/SystemExtensions/db.plist").unlink()
         (root / "Library/SystemExtensions/db.plist").symlink_to(self.tmp / "target.plist")

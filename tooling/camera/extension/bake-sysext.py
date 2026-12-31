@@ -57,6 +57,7 @@ ROOT = '/Library/SystemExtensions'
 EXTNAME = EXT + '.systemextension'
 ORIGIN = APP + '/Contents/Library/SystemExtensions/' + EXTNAME
 HEADER_KEYS = {'version', 'extensions', 'extensionPolicies', 'developerMode', 'bootUUID'}
+NO_TEAM = '!none'   # sysextd's own word for code without a Team ID; '' would be a team with an empty name (W-515)
 ENTRY_KEYS = {'uniqueID', 'teamID', 'identifier', 'bundleVersion', 'categories', 'originPath', 'container',
               'stagedBundleURL', 'stagedCdhashes', 'state', 'references', 'relatedKernelExtension',
               'additionalLaunchdPlistEntries', 'containingAppPath', 'stagedCdhash'}
@@ -205,7 +206,7 @@ def synthesize_entry(info, ext_cdhash, host_cdhash, team=None):
     extras = expected_extras(info, team)
     uid = staged_uuid(ext_cdhash, host_cdhash)
     staged_path = f'{ROOT}/{uid}/{EXTNAME}'
-    team_str = team or ''
+    team_str = team or NO_TEAM
     return {
         'uniqueID': uid,
         'teamID': team_str,
@@ -297,7 +298,7 @@ def load_capture(folder, team=_UNSET):
         team = team_id()
     def same_team(value):
         if team is None:
-            return value in ('', None)
+            return value in (NO_TEAM, '', None)
         return value == team
     folder = Path(folder)
     evidence = {}
@@ -339,6 +340,7 @@ def load_capture(folder, team=_UNSET):
     require(isinstance(ref, dict) and set(ref) <= {'appRef', 'teamID', 'appIdentifier'} and
             {'teamID', 'appIdentifier'} <= set(ref), 'invalid reference fields')
     require(same_team(ref['teamID']) and ref['appIdentifier'] == HOST, 'reference identity differs')
+    e['teamID'] = ref['teamID'] = team or NO_TEAM
     require('appRef' not in ref or isinstance(ref['appRef'], str) and ref['appRef'].startswith('file:///'), 'unknown app reference')
     require(isinstance(e['uniqueID'], str), 'invalid staged UUID')
     try:

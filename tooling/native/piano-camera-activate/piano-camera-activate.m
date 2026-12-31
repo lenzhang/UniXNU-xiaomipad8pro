@@ -2,7 +2,7 @@
 // Pre-stage and pre-approve the installed PianoCamera CoreMediaIO system extension in /Library/SystemExtensions/db.plist
 // so Photo Booth, FaceTime and other camera clients discover the front and rear cameras out of the box without manual
 // user approval in System Settings. Zero personal identifiers: CDHash and optional Team ID come solely from the installed
-// /Applications/PianoCamera.app Mach-O CodeDirectories (empty teamID for the shipped ad-hoc package).
+// /Applications/PianoCamera.app Mach-O CodeDirectories (no team for the shipped ad-hoc package).
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <SystemExtensions/SystemExtensions.h>
@@ -27,6 +27,7 @@ static NSString *const kAppPath = @"/Applications/PianoCamera.app";
 static NSString *const kOriginPath = @"/Applications/PianoCamera.app/Contents/Library/SystemExtensions/com.unixnu.PianoCamera.Extension.systemextension";
 static NSString *const kSysextRoot = @"/Library/SystemExtensions";
 static NSString *const kKillSwitch = @"/private/var/db/piano-userland/camera-activate/off";
+static NSString *const kNoTeam = @"!none";   // sysextd's own word for code without a Team ID (27.2, 27.3)
 static NSString *const kZeroBootUuid = @"00000000-0000-0000-0000-000000000000";
 
 static const char *const kSysextdPath = "/System/Library/Frameworks/SystemExtensions.framework/Versions/A/Helpers/sysextd";
@@ -464,6 +465,9 @@ int main(int argc, const char *argv[])
       return 1;
     }
 
+    // An empty string is a team with an empty name to sysextd: the extension runs, but Piano Camera, a client without a team, is told
+    // that there is none ("made properties array, count: 0"), shows no camera and offers to activate it (W-515).
+    NSString *dbTeam = extTeam.length ? extTeam : kNoTeam;
     NSString *uid = computeStagedUuid(extCdhash, hostCdhash);
     NSString *stagedAbsPath = [NSString stringWithFormat:@"%@/%@/%@", kSysextRoot, uid, kExtName];
     NSString *stagedDiskDir = rooted(root, stagedAbsPath);
@@ -484,7 +488,7 @@ int main(int argc, const char *argv[])
         [existingDb[@"extensions"] isKindOfClass:NSArray.class]) {
       for (id item in (NSArray *)existingDb[@"extensions"]) {
         if ([item isKindOfClass:NSDictionary.class] && [item[@"identifier"] isEqual:kExtId]) {
-          dbMatches = checkEntryMatches(item, uid, extTeam, extCdhash, shortVer, bundleVer, stagedAbsPath);
+          dbMatches = checkEntryMatches(item, uid, dbTeam, extCdhash, shortVer, bundleVer, stagedAbsPath);
           break;
         }
       }
@@ -589,7 +593,7 @@ int main(int argc, const char *argv[])
 
     NSDictionary *newEntry = @{
       @"uniqueID": uid,
-      @"teamID": extTeam,
+      @"teamID": dbTeam,
       @"identifier": kExtId,
       @"bundleVersion": @{
         @"CFBundleShortVersionString": shortVer,
@@ -604,7 +608,7 @@ int main(int argc, const char *argv[])
       @"state": @"activated_enabled",
       @"references": @[@{
         @"appRef": [NSString stringWithFormat:@"file://%@/", kAppPath],
-        @"teamID": extTeam,
+        @"teamID": dbTeam,
         @"appIdentifier": kHostId,
       }],
       @"additionalLaunchdPlistEntries": archivedExtras,

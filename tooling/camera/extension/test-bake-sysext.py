@@ -135,7 +135,7 @@ def adhoc_test(root):
     e = plistlib.loads(prepared["tree"][bake.ROOT + "/db.plist"][0])["extensions"][0]
     assert e["stagedCdhash"] == record["executables"][0]["cdhash"]
     assert list(e["stagedCdhashes"]) == [e["stagedCdhash"]]
-    assert e["teamID"] == "" and e["references"][0]["teamID"] == ""
+    assert e["teamID"] == "!none" and e["references"][0]["teamID"] == "!none"   # also from a capture of our own older seed
     bad = copy.deepcopy(db)
     bad["extensions"][0]["teamID"] = "OTHERTEAM1"
     (capture / "sysext-db.xml").write_bytes(plistlib.dumps(bad))
@@ -228,7 +228,7 @@ def synthesize_test(root):
         assert db['bootUUID'] == boot and db['version'] == 1 and db['developerMode'] is False
         entry = db['extensions'][0]
         assert entry['state'] == 'activated_enabled'
-        assert entry['teamID'] == (team or '') and entry['references'][0]['teamID'] == (team or '')
+        assert entry['teamID'] == (team or '!none') and entry['references'][0]['teamID'] == (team or '!none')
         assert entry['stagedCdhash'] == ext_cdhash and list(entry['stagedCdhashes']) == [ext_cdhash]
         assert bake.unarchive(entry['additionalLaunchdPlistEntries']) == bake.expected_extras(info, team)
         mount = root / f'synth-seed-{label}'

@@ -178,7 +178,7 @@ class Programs(Scratch):
         self.assertFalse(db['developerMode'])
         ext = db['extensions'][0]
         self.assertEqual(ext['state'], 'activated_enabled')
-        self.assertEqual(ext['teamID'], '')
+        self.assertEqual([ext['teamID'], ext['references'][0]['teamID']], ['!none', '!none'])   # sysextd's word; '' hides it from Piano Camera
         self.assertEqual(ext['stagedCdhash'], ext_cdhash)
         self.assertNotEqual(ext_cdhash, host_cdhash)
         staged_exec = f"Library/SystemExtensions/{ext['uniqueID']}/com.unixnu.PianoCamera.Extension.systemextension/Contents/MacOS/com.unixnu.PianoCamera.Extension"

@@ -195,6 +195,7 @@ def camera_sysext_entries(files):
     bundle_ver = info.get('CFBundleVersion')
     if not isinstance(short_ver, str) or not short_ver or not isinstance(bundle_ver, str) or not bundle_ver:
         return [], []
+    db_team = team or '!none'   # sysextd's own word; '' would be a team with an empty name, which Piano Camera does not find (W-515)
     uid = str(uuid.uuid5(uuid.NAMESPACE_URL, f'unixnu-piano-camera:{ext_cdhash}:{host_cdhash}')).upper()
     staged_rel = f'{_SYSEXT_ROOT}/{uid}/{_CAMERA_EXT}.systemextension'
     extras = {
@@ -213,7 +214,7 @@ def camera_sysext_entries(files):
         'bootUUID': '00000000-0000-0000-0000-000000000000',
         'extensions': [{
             'uniqueID': uid,
-            'teamID': team,
+            'teamID': db_team,
             'identifier': _CAMERA_EXT,
             'bundleVersion': {'CFBundleShortVersionString': short_ver, 'CFBundleVersion': bundle_ver},
             'categories': ['com.apple.system_extension.cmio'],
@@ -223,7 +224,7 @@ def camera_sysext_entries(files):
             'stagedCdhashes': {ext_cdhash: {'cputype': 16777228, 'cpusubtype': 0}},
             'stagedCdhash': ext_cdhash,
             'state': 'activated_enabled',
-            'references': [{'appRef': f'file://{_CAMERA_APP}/', 'teamID': team, 'appIdentifier': _CAMERA_HOST}],
+            'references': [{'appRef': f'file://{_CAMERA_APP}/', 'teamID': db_team, 'appIdentifier': _CAMERA_HOST}],
             'additionalLaunchdPlistEntries': _archive_cmio_extras(extras),
         }],
     }
