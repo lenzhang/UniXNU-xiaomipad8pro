@@ -22,9 +22,10 @@ W-452 a rate change went back to it without one, and the panel showed the pictur
 | Case | On the panel |
 |---|---|
 | Rate change, last client closed, lease lost while idle | The same frame. Only the lease ends (`kPianoDpuFlipKeepFrame`); PianoDpu's window retains and wires the surface until a later flush replaced it. No copy: it needs the GPU client to decode the tiles in time, and a copy that fails leaves the panel black until the next frame (with the copy, 7 of 13 rate changes were black: tablet 1, 2026-12-31, W-457). After a rate change WindowServer draws its second frame into this surface without waiting for the first to be shown, so `swap_submit` returns only once a frame submitted after the change is on the panel |
+| A scaled desktop whose next picture cannot be scanned out | That picture's packed copy, through the same scaler (`runScaledJob`), with the pointer drawn in it. The next picture is offered again |
 | The same surface drawn again in place | The surface, shown again as an ordinary flip |
 | A new frame whose tiles did not decode (`res=fault`) | The frame before it, put back by PianoDpu. If a job that writes the surface came after the fence the frame was judged finished by, the frame is offered again once that job is done; its swap stays open until then. Else it is composed at once |
-| A swap that completes without its picture (late GPU, changed or unreadable layer) | A copy of the last frame in the boot framebuffer: the producer may draw the old surface again. Black if it cannot be read |
+| A swap that completes without its picture (late GPU, changed or unreadable layer) | A copy of the last frame in the boot framebuffer, stretched by the CPU when it was a scaled desktop: the producer may draw the old surface again. Black if it cannot be read |
 | A flush without an answer | Black: which window the pipes read is unknown, so there is no frame known to be whole to keep or to copy |
 | Display off, driver stop | Black: a wake must not show the desktop of before |
 
@@ -32,6 +33,22 @@ The picture of the start is cleared once WindowServer's first frame is on the pa
 reverts to the boot framebuffer cannot show it either. Autonomous `piano-dpu-refresh=auto` uses the shadow
 path, since its timer can request a timing change outside the display worker. `machdep.piano_dpu_direct_scanout` reports
 confirmed hits and fallback decisions with refusal counts.
+
+### A desktop of another size (W-465)
+
+System Settings offers 3600×2403, 2800×1869, 2400×1602 and 2000×1335 beside the panel's own size. WindowServer draws those as linear
+BGRA rows (`SurfacePixels.h` compresses the panel's own size only). Each such swap used to be composed by the CPU into the boot
+framebuffer with a software pointer. It now takes the path above: the same lease, seed and fence checks, the same release after the
+vblank, the same behaviour at a rate change. What differs:
+
+- The VIG pair reads its two source halves through QSEED3-lite, bilinear, with the steps of Linux's `_dpu_plane_setup_scaler3`.
+- The left half reads one column of the right half where the filter needs it.
+- The pointer stays on DMA4 in panel coordinates, its picture scaled in software as on a native desktop.
+- The first frame after a packed one clears the boot framebuffer: a revert reads it in the panel's own rows.
+- The core clock and the MM0 vote are checked for the source before any register is written. A refusal is `dpu-scale`.
+- After the flip that changes the size, the scaler words are read back. A difference turns the scaler off for this boot.
+
+Host tested, tablet pending.
 
 ### A830 producer lease
 

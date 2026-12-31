@@ -54,12 +54,20 @@ Build: `tooling/k27/build-native-piano-dpu.sh` (all host tests, the objects, the
 ## RGB desktop scaling on bonded DSI
 
 `piano-dpu-scaler=0` disables the feature for the boot. The default is `1` on the serving B1b path. A swap qualifies when layer 0 covers
-its entire source surface and targets the entire 3200×2136 panel. NativeGopDisplay composes the source and cursor into the reserved
-splash buffer using source coordinates, then presents it through VIG0 and VIG1. The left pipe takes `floor(width / 2)` pixels. The
-right pipe takes the remainder. Both pipes keep their inherited panel output rectangles. PianoDpu validates the crossbar, both
+its entire source surface and targets the entire 3200×2136 panel. The surface itself is then scanned out under the producer's lease,
+as a native desktop is (`requestDirect` with a source size): linear 8-bit BGRA, its own pitch, the cursor on DMA4 in panel
+coordinates. A picture that cannot be scanned out (`dpu-scale` and the other refusals in `machdep.piano_dpu_direct_scanout`) goes the
+older way: NativeGopDisplay composes the source and cursor into the reserved splash buffer using source coordinates, then presents
+that copy through the same scaler. The left pipe takes `floor(width / 2)` pixels. The right pipe takes the remainder. The left pipe
+reads one more column where the filter's last sample lies between its half and the right one's (5/8, 6/8 and 7/8 of the panel), so
+the middle has no seam; its phase step is that of its half. Both pipes keep their inherited panel output rectangles. PianoDpu validates the crossbar, both
 half widths and ratios, the pitch, and the reserved backing size before programming either pipe. An unqualified swap uses the
-legacy presentation path. A transition back to native restores the captured firmware words at the latch. Routine native flips
-perform the original address, stride and format writes. The fixed-size v1 shot interface returns `ENOTSUP` while the splash holds
+legacy presentation path. A transition back to native restores the captured firmware words at the latch. Firmware that left the
+scaler on at 1:1 is taken, its words put back as found. Routine native flips
+perform the original address, stride and format writes. The core clock has to carry half a panel
+line on every line of the frame, times source rows over panel rows for a larger desktop (Linux `_dpu_plane_calc_clk`); 3600×2403 at 144 Hz needs about 598 MHz of the 575 MHz voted there and is composed. The
+MM0 vote covers the scaled source and is raised before the flip that needs it. 3600×2403 does not fit a 32 MiB window: a larger
+surface is mapped through the wide view of its slot (`DpuSmmu.h` `kWideBase`), which leaves the addresses of native frames unchanged. The fixed-size v1 shot interface returns `ENOTSUP` while the splash holds
 a scaled composition. With `piano-dpu-snapshot=1`, `sudo sysctl -n machdep.piano_dpu_snapshot` reports live `scaler VIG0` and
 `scaler VIG1` register words on the qualified, awake path.
 

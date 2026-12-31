@@ -89,7 +89,9 @@ the live stream reset the SoC on Linux); the bank itself is reprogrammed in plac
    0x80000000–0xffffffff, read-write as the untranslated bank was (the splash at 0xfc800000 keeps scanning through the switch), L1[1]
    and everything below 0x10000000 invalid, L1[0] → L2 → L3 windows: 4 slots of 32 MiB at 0x10000000 + 32 MiB·n, read-only, each
    surface followed by a 4-page guard on a zeroed 16 KiB scratch page (a fetch burst past the last row reads zeros instead of
-   faulting). One 3200×2136 surface is 6675 pages. The cursor window adds one L3 page, for 67 contiguous table pages, written
+   faulting). One 3200×2136 surface is 6675 pages. A scaled desktop larger than such a window (3600×2403) is mapped at the slot's wide
+   view instead, 4 windows of 40 MiB at 0x32000000 + 40 MiB·n (`kWideBase`); a native frame's address never changes. With the cursor
+   windows there are 98 contiguous table pages, written
    through the cacheable kernel mapping and cleaned by VA (DC CVAC) before every TLB sync (the walker is not coherent:
    TCR IRGN0/ORGN0 = 0, MAIR0 attr 0 = 0x44 normal
    non-cacheable; MAIR0's other attributes and MAIR1 are ours too but unused, MAIR1 is not written). TCR2 PASize = IDR2's output size
@@ -181,7 +183,8 @@ the live stream reset the SoC on Linux); the bank itself is reprogrammed in plac
    `stage<k>-alpha`). Two checks compare what the cursor plane needs rather than the boot's exact words (2026-12-08, after both
    pads refused every cursor request and no log said which check): a VIG QSEED3 scaler left on at 1:1 (source and output one
    size, unity phase steps) is taken, since it passes the VIG pixels unchanged and DMA4 is blended after it, and a mixer stage
-   the plan leaves unused is taken when its selector names no pipe in either byte, not only when it is exactly `0xc0c0`. A
+   the plan leaves unused is taken when its selector names no pipe in either byte, not only when it is exactly `0xc0c0`. Over a scaled desktop
+   (W-465) the QSEED words must be the staged program's. A
    scaler at any other ratio, a pipe staged in any other stage and every other word still refuse, each by name.
 
    The default `native-gop-display-cursor-plane=1` keeps the cursor out of CPU composition while DMA4 can present it.
