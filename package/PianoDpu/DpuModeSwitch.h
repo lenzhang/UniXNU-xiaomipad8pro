@@ -82,6 +82,9 @@ struct Options {
   // the same verified transaction (no rate-group command: the family shares B2/B3).
   bool vfpFamily = false;
   bool initialCadence = false;  // 120 Hz handoff and its 60 Hz recovery transaction
+  // After an unverified change (runtime, with initialCadence): the timing is written also when it reads back as hz, with the rate group
+  // unless the family shares it, and nothing but a verified cadence passes.
+  bool recover = false;
 };
 
 enum class ColorReplay { verified, restored, unverified };
@@ -671,7 +674,7 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
   const Mode *previousListed = modeByHz(r.from);
   const Mode previousMode = o.vfpFamily ? familyMode(r.from) : *previousListed;
   const Mode &previous = previousMode;
-  const bool groupChanges = !sameGroup(previous, *target);
+  const bool groupChanges = !sameGroup(previous, *target) || (o.recover && !o.vfpFamily);
   panel::LinkSaved saved[2];
   if (groupChanges && (!readCommandLink(io, 0, saved[0]) || !readCommandLink(io, 1, saved[1]))) {
     r.why = "DSI command path is not idle in software-triggered video mode";
@@ -693,7 +696,7 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
       r.why = "INTF line counters are not advancing";
       return r;
     }
-    if (r.from == hz) return r;
+    if (r.from == hz && !o.recover) return r;
   } else {
     uint64_t began = o.initialCadence ? io.nowUs() : 0;
     r.counters = initCounters(io, p);
@@ -757,7 +760,7 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
     }
     if ((o.runtime && o.nativeModes) || (raisedHigh && votedHigh)) releaseHighVote(mode);
   };
-  if (r.from == hz) {
+  if (r.from == hz && !o.recover) {
     r.why = verifyRate(io, before[0], r.rate, nullptr, &r.underruns, o.initialCadence ? &r.cadenceAttempts : nullptr, &r.bondedMotion);
     return r;
   }
@@ -796,7 +799,7 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
   // A rate estimate alone must not undo a latched fallback and then quarantine the
   // firmware surface on the same estimate during rollback. Require both counters moving,
   // correct bonded phase, no underrun and the independent timing readback below.
-  if (o.initialCadence && hz == kBootModeHz && r.why == kCadenceRefused &&
+  if (o.initialCadence && !o.recover && hz == kBootModeHz && r.why == kCadenceRefused &&
       r.bondedMotion && !verifyScanHealth(io, after[0], &r.underruns)) {
     r.timingOnly = true;
     r.why = nullptr;
@@ -821,7 +824,8 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
   if (!r.why || !r.timingTouched) {
     // After a verified lower timing, reduce the core clock. A restored 575 MHz
     // clock can continue driving the lower mode if the step to 532 MHz fails.
-    if (!r.why && r.from == kHighModeHz && hz != kHighModeHz) {
+    // After an unverified change from or to 144 Hz the clock may still be up although the timing is not.
+    if (!r.why && (r.from == kHighModeHz || (o.recover && o.nativeModes)) && hz != kHighModeHz) {
       stepDown(*target);
     } else if (r.why && (restoreLowerVote || raisedHigh)) {
       stepDown(previous);

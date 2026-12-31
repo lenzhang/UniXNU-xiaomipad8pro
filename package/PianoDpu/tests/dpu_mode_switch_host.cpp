@@ -954,6 +954,50 @@ void runtimeNativeModes()
   }
 }
 
+// After an unverified change (Options::recover) the registers and the panel prove nothing: a timing that reads back right is written again
+// with its rate group, and the frame cadence has to pass on both links. No fallback on moving counters.
+struct CadenceIo : RuntimeIo {
+  bool wrong = false;   // both halves count two frames in the time of one
+  uint32_t rd(uint64_t pa)
+  {
+    const uint32_t v = RuntimeIo::rd(pa);
+    return wrong && (pa == intfReg(1, kIntfFrameCount) || pa == intfReg(2, kIntfFrameCount)) ? 2 * v : v;
+  }
+};
+
+void recoverWritesAgain()
+{
+  const m::Options native{.fixedHz = 120, .runtime = true, .nativeModes = true, .initialCadence = true, .recover = true};
+  const m::Options family{.fixedHz = 120, .runtime = true, .vfpFamily = true, .initialCadence = true, .recover = true};
+  const auto recover = [](CadenceIo &io, unsigned hz, const m::Options &o) {
+    io.stores.clear();
+    io.dcs.clear();
+    return m::switchRuntime(io, hz, o, [] {}, m::noColorReplay);
+  };
+  CadenceIo io;
+  for (auto &half : io.half) half.b2 = half.b3 = 0;   // a rate group that got lost
+  auto r = recover(io, 120, native);
+  CHECK(!r.why && r.from == 120 && r.timingTouched && !r.timingOnly && r.rate.frames[0] == 20 && r.rate.frames[1] == 20);
+  CHECK(io.storesTo(dsiReg(0, kDsiTotal)) == 1 && io.storesTo(dsiReg(1, kDsiTotal)) == 1 && !io.glitches);
+  checkMode(io, 120);
+  for (const auto &half : io.half) CHECK(half.b2 == m::modeByHz(120)->b2 && half.b3 == m::modeByHz(120)->b3);
+  r = recover(io, 120, family);
+  CHECK(!r.why && r.timingTouched && io.dcs.empty() && io.storesTo(dsiReg(0, kDsiTotal)) == 1);
+  // From 144 Hz, and with the 144 Hz clock left behind under a lower timing: the clock ends at the lower rate's.
+  io.voteModeBandwidth(*m::modeByHz(144));
+  CHECK(io.stepMdpClock(mdpclock::kHighMdpHz).ok);
+  r = recover(io, 120, native);
+  CHECK(!r.why && !r.clockWhy && io.regs[mdpclock::kL] == mdpclock::kInherited.l);
+  // Counters that move at the wrong cadence never pass, whatever the registers say.
+  for (const auto &o : {native, family}) {
+    io.wrong = true;
+    r = recover(io, 120, o);
+    CHECK(r.why && !r.timingOnly && m::outcome(r) == m::ModeOutcome::unverified);
+    io.wrong = false;
+    CHECK(!recover(io, 120, o).why);
+  }
+}
+
 // The display clock gate closes behind the Nth store of a switch.
 struct GateIo : RuntimeIo {
   size_t closeAt = 0;
@@ -1170,6 +1214,7 @@ int main()
   nightShiftAndCleanEpochs();
   runtimeRoundTrips();
   runtimeNativeModes();
+  recoverWritesAgain();
   nativeFaults();
   runtimeRefusalsAndRollback();
   runtimeSettlesPendingFlush();
