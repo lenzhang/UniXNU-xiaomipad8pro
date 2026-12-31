@@ -17,6 +17,7 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh" headers
 . "$D/tooling/k27/probe.sh"
 HID=$K27_HEADER_ROOT/inc-hid
+W=$D/package/PianoPower   # the shared secure-call, FAT and split-image sources, compiled into this bundle as PianoCdsp does
 P=$D/package/PianoKeyboard; O=$D/out/native-kexts/PianoKeyboard
 [ -f "$HID/IOKit/hid/IOHIDDevice.h" ] || { echo "Error: no IOKit/hid headers at $HID" >&2; exit 1; }
 mkdir -p "$O/host-tests" "$O/gen" "$O/firmware" "$D/out/k27/kext"
@@ -64,17 +65,21 @@ fi
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/keyboard_host.cpp" -o "$O/host-tests/keyboard_host"
 "$O/host-tests/keyboard_host" ${PIANO_KEYBOARD_NO_FIRMWARE:+--no-firmware} "$O/firmware/MCU_Upgrade.bin" \
   || { echo "Error: PianoKeyboard host tests failed" >&2; exit 1; }
+python3 "$P/tests/run-devauth-host.py" >&2   # the cover's authentication: QTEE codec, devauth session, image reader, SHM bridges, rounds
 nice -n 19 python3 "$P/tests/continuity_host.py" "$O/host-tests/continuity" >&2
 # W-176: PianoCoverMultitouch binds TopCase's AppleMultitouchTrackpadHIDEventDriver (V2 alone drops report 0x02), its owner kept.
 python3 "$D/tooling/k27/check-cover-trackpad-class.py" --self-test >&2
 python3 "$D/tooling/k27/check-cover-trackpad-class.py" "$D" >&2
-python3 "$D/tooling/k27/build-native-kext.py" PianoKeyboard "$P/PianoKeyboard.cpp" "$D/tooling/k27/NativeKextGlue.cpp" "$GEN" \
-  -I "$P" -I "$HID" -I "$K27_HEADER_ROOT/inc-gfx" -I "$K27_HEADER_ROOT/storage-abi/include" -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 \
+python3 "$D/tooling/k27/build-native-kext.py" PianoKeyboard "$P/PianoKeyboard.cpp" "$P/PianoDevauth.cpp" "$P/QcomTeeMsg.c" "$P/DevauthSession.c" \
+  "$P/DevauthRpmb.c" "$P/DevauthImage.c" "$W/Sm8750Scm.c" "$W/FatVolume.c" "$W/QcomMdt.c" "$D/tooling/k27/NativeKextGlue.cpp" "$GEN" \
+  -I "$P" -I "$W" -I "$HID" -I "$K27_HEADER_ROOT/inc-gfx" -I "$K27_HEADER_ROOT/storage-abi/include" -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 \
   --obj "${K27_OBJ:-k27-native-obj}" >&2
 # IOHIDDevice's symbols and IOHIDSystemActivityTickle (PianoHidActivity.h) come from IOHIDFamily, the DRV-2 owner word from PianoA830
-# and the display-input notification from PianoDpu (libraries of the descriptor), resolved by the KC link.
+# and the display-input notification from PianoDpu (libraries of the descriptor), resolved by the KC link. So do the partition and RPMB
+# reads (NativeUfs) and the secure-call lock and SHM bridge words (PianoA830: docs/scm-lock.md).
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix __ZN11IOHIDDevice \
   --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix _IOHIDSystemActivityTickle \
+  --library-prefix _native_ufs_part_ --library-prefix _native_ufs_rpmb_ --library-prefix _sm8750_scm_ \
   --library-prefix _piano_gpu_contact_begin --library-prefix _piano_dpu_display_input | cut -c1-160 >&2
 python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
   --json "$D/tooling/k27/kext/PianoKeyboard.json" --out "$D/out/k27/kext/PianoKeyboard.json" --out-root "$D/out"

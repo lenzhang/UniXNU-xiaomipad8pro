@@ -175,6 +175,10 @@ package/PianoGunyah/tests/abi_host.cpp                    # ARGS: run by package
 package/PianoGunyah/tests/cpu_qos_host.cpp                # ARGS: run by package/PianoGunyah/tests/run.sh with output directory
 package/PianoGunyah/tests/gunyah_host.cpp                 # ARGS: run by package/PianoGunyah/tests/run.sh with output directory
 package/PianoKeyboard/tests/continuity_host.cpp           # ARGS: run by package/PianoKeyboard/tests/continuity_host.py
+package/PianoKeyboard/tests/devauth_host.c                  # SUITE: package/PianoKeyboard/tests/run-devauth-host.py
+package/PianoKeyboard/tests/qcomtee_host.c                  # SUITE: package/PianoKeyboard/tests/run-devauth-host.py
+package/PianoKeyboard/tests/devauth_image_host.cpp          # SUITE: package/PianoKeyboard/tests/run-devauth-host.py
+package/PianoKeyboard/tests/scm_bridge_host.cpp             # SUITE: package/PianoKeyboard/tests/run-devauth-host.py
 package/PianoPower/tests/full-stats/smc.cpp               # ARGS: run by package/PianoPower/tests/full-stats/host.py
 package/PianoPower/tests/full-stats/telemetry.cpp         # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/full_history_host.cpp            # ARGS: run by package/PianoPower/tests/full_history_host.py

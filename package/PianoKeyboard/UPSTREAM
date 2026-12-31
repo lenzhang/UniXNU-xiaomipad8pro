@@ -106,3 +106,19 @@ synthetic WN8030 data. The host reader compiles the actual driver methods.
 RPMh votes, 2026-12-27 · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (final state), BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and
 contributors. The votes go through package/include/PianoRpmhVote.h (ff2fd8cce231cce2f9a68321705289f26a0d97cf, 3f00ed5f62d8b6eec98f1c7ca7974f389bcbe0ec):
 the kernel owns the APPS RSC (k27 0205). This package's own writes to DRV-2's TCSes are gone.
+
+W-434, 2026-12-31, the cover's authentication · UniXNU/UniXNU-sheng d08f67e108e3a123ad42b42c308fbc417da20951, BSD-2-Clause-Patent,
+Copyright (c) 2026, UniXNU contributors (LICENSE):
+  package/QcomTeeMsg.{h,c} -> QcomTeeMsg.{h,c}, unchanged.
+  package/ShengDevauth.{h,c} -> DevauthSession.{h,c}: renamed; the storage has no write operation.
+  package/ShengRpmb.{h,c} -> DevauthRpmb.{h,c}: read only. One read call takes the request and brings its answer; a WRITE is answered with
+    an error and counted.
+  package/ShengDevauthProbe.cpp -> PianoDevauth.cpp: the order of the steps, the message buffers and their cache maintenance, what a
+    failure may retry. Over this repository's secure-call layer and lock, SHM bridge word and partition reads; the service starts at a
+    cover's request, reads the application from modem_a or modem_b itself, and hands its answer to the worker.
+  package/Wn8030.c (struct wn8030_auth) -> CoverAuth.h: the round (one at a time, its number checked at every step, 5 s without an answer).
+    Added: a request that comes before the service is ready is owed an init; the counters.
+  package/tests/{devauth,qcomtee}_host.c -> tests/devauth_host.c, tests/qcomtee_host.c: adapted to the read-only storage.
+  Not taken: the rebind of the cover after a silence.
+Facts only: Linux drivers/firmware/qcom/{qcom_scm.c,qcom_tzmem.c} and drivers/tee/qcomtee (the SHM bridge calls, package/include/
+PianoScmBridge.h). The devauth application is Xiaomi's: it is read on the user's own tablet and is not part of this repository.

@@ -511,36 +511,43 @@ static void testAndroidQueryReplies()
   CHECK(!versionReply(r[0]) && vendorKind(r[0], &attached) == Vendor::ack);
 }
 
-// The authentication messages: what is answered, what is too short, what carries material that is never logged.
+// The authentication messages: their payload, what is too short for one, and the three answers' frames.
 static void testAuth()
 {
   Report r[24];
   unsigned n = 0;
-  uint8_t wire[kCommandWire];
-  // A request (0x24): the init {0x31, "MIAUTH"} on channel 0x4f.
+  int attached;
   uint8_t f[kFrameBytes];
+  const auto payload = [&] { return authPayload(vendorKind(r[0], &attached), r[0]); };
   pack(f, 1, {unhex("22 31 38 80 24 01 64 94 00 00 00 00 00 00 00 00")});
-  CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && authReply(r[0], wire) == AuthStep::init);
-  CHECK(wire[3] == kChannelAuth && wire[7] == kAuthInit && std::memcmp(wire + 9, "MIAUTH", 6) == 0);
-  // The cover's init reply (0x31, UID at +8) in a 32-byte report: the offline s3t1. In a 16-byte one: too short.
+  CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && vendorKind(r[0], &attached) == Vendor::authRequest && r[0].bytes[6] == 0x64);
+  CHECK(!payload());
+  // The cover's init reply (0x31, UID at +8) in a 32-byte report, and in a 16-byte one: too short.
   std::vector<uint8_t> uid = vendor(0x23, 0x31, {0, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
                                                  0xee, 0xf0, 0x01}, 32);
   pack(f, 2, {uid});
-  CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && authReply(r[0], wire) == AuthStep::s3t1);
-  CHECK(wire[7] == kAuthS3t1 && wire[8] == 20 && wire[12] == 0x02 && wire[13] == 0x80);
+  CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && payload() == r[0].bytes + 8);
+  CHECK(!std::memcmp(payload(), uid.data() + 8, 16));
   pack(f, 3, {vendor(0x22, 0x31, {0, 0, 0x11, 0x22}, 16)});
-  CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && authReply(r[0], wire) == AuthStep::tooShort);
-  // The challenge (0x32, 16 bytes at +22): only a 0x24/0x26 report (to the end of the frame) is long enough; never answered.
+  CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && !payload());
+  // The challenge (0x32, 16 bytes at +22): only a 0x24/0x26 report (to the end of the frame) is long enough.
   std::vector<uint8_t> challenge = vendor(0x24, 0x32, {}, 7);
   challenge.resize(40, 0x5a);
   pack(f, 4, {challenge});
   CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && n == 1 && r[0].length == kFrameBytes - 4);
-  CHECK(authReply(r[0], wire) == AuthStep::challenge);
+  CHECK(payload() == r[0].bytes + 22);
+  r[0].length = 37;
+  CHECK(!payload());
   pack(f, 5, {vendor(0x23, 0x32, {}, 32)});
-  CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && authReply(r[0], wire) == AuthStep::tooShort);
-  // Nothing else is answered.
+  CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && !payload());
   pack(f, 6, {unhex("22 31 38 80 25 01 01 32 00 00 00 00 00 00 00 00")});
-  CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && authReply(r[0], wire) == AuthStep::none);
+  CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && !payload());
+  // The token's frame: channel 0x4f, command 0x33, 16 bytes, the byte sum after them and nothing behind it.
+  uint8_t token[16], wire[kCommandWire];
+  for (unsigned i = 0; i < 16; ++i) token[i] = uint8_t(0xa0 + i);
+  authS5t1(wire, token);
+  CHECK(wire[0] == kRegRuntime && wire[1] == 0x32 && wire[3] == kChannelAuth && wire[4] == 0x31 && wire[5] == 0x80 && wire[6] == 0x38);
+  CHECK(wire[7] == 0x33 && wire[8] == 16 && !std::memcmp(wire + 9, token, 16) && wire[25] == sum8(wire + 3, 22) && !wire[26]);
 }
 
 // Keyboard reports in frames shaped like the captured ones, through the filter that makes what macOS gets.

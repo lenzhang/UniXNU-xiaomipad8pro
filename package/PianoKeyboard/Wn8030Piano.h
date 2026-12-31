@@ -148,10 +148,9 @@ inline bool message(uint8_t out[kCommandWire], uint8_t channel, uint8_t cmd, con
 // A control command of one value byte.
 inline void command(uint8_t out[kCommandWire], uint8_t cmd, uint8_t value) { message(out, kChannelControl, cmd, &value, 1); }
 
-// Authentication, as the Linux driver answers when its userspace helper has /dev/nanosic_auth open (without it, as on piano's Ubuntu
-// v1.1.0, it answers nothing): the cover's request (vendor kind 0x24) gets the init {0x31, "MIAUTH"}; the cover's init reply (0x31,
-// its 16-byte UID at +8) gets {0x32: key meta 00 00 00 02, a fixed 16-byte host challenge} ("offline auth"); the cover's challenge
-// (0x32, 16 bytes at +22) needs a 16-byte token {0x33} that only the helper computes (a secret this driver does not have).
+// Authentication (CoverAuth.h), the frames of the Linux driver: the cover's request (vendor kind 0x24) gets the init {0x31, "MIAUTH"};
+// the cover's init reply (0x31, its 16-byte UID at +8) gets s3t1 {0x32: key meta 00 00 00 02, a fixed 16-byte host challenge} ("offline
+// auth"); the cover's challenge (0x32, 16 bytes at +22) gets s5t1 {0x33: a 16-byte token}, made by the tablet's devauth application.
 enum : uint8_t { kAuthInit = 0x31, kAuthS3t1 = 0x32, kAuthS5t1 = 0x33 };
 inline void authInit(uint8_t out[kCommandWire])
 {
@@ -164,6 +163,8 @@ inline void authS3t1(uint8_t out[kCommandWire])
                                       0x0e, 0x68, 0x1d, 0x3d, 0x6b, 0x32, 0xa5, 0xa6};
   message(out, kChannelAuth, kAuthS3t1, payload, sizeof payload);
 }
+
+inline void authS5t1(uint8_t out[kCommandWire], const uint8_t token[16]) { message(out, kChannelAuth, kAuthS5t1, token, 16); }
 
 struct Command {
   uint8_t cmd, value;
@@ -336,22 +337,12 @@ inline Vendor vendorKind(const Report &r, int *attached)
   default: return Vendor::other;
   }
 }
-// piano-keyboard-auth=1: the answer to an authentication message, as the Linux driver gives it with its helper open. A request
-// (0x24, any value) gets the init; the cover's init reply (0x31, its UID at +8: at least 24 bytes) gets the offline s3t1; the
-// cover's challenge (0x32, 16 bytes at +22: at least 38) would need the helper's token, which is not sent.
-enum class AuthStep : uint8_t { none, init, s3t1, challenge, tooShort };
-inline AuthStep authReply(const Report &r, uint8_t wire[kCommandWire])
+// The 16 bytes an authentication message carries: the UID of an init reply (at +8), the challenge (at +22). Null when the report is too
+// short for them, and for any other message.
+inline const uint8_t *authPayload(Vendor v, const Report &r)
 {
-  int attached;
-  switch (vendorKind(r, &attached)) {
-  case Vendor::authRequest: authInit(wire); return AuthStep::init;
-  case Vendor::authInit:
-    if (r.length < 24) return AuthStep::tooShort;
-    authS3t1(wire);
-    return AuthStep::s3t1;
-  case Vendor::authChallenge: return r.length < 38 ? AuthStep::tooShort : AuthStep::challenge;
-  default: return AuthStep::none;
-  }
+  const unsigned at = v == Vendor::authInit ? 8 : v == Vendor::authChallenge ? 22 : 0;
+  return at && r.length >= at + 16 ? r.bytes + at : nullptr;
 }
 
 // ---------------------------------------------------------------------------------------------------------- the keyboard report

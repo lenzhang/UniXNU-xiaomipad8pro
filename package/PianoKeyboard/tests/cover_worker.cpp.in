@@ -9,6 +9,9 @@
 #include "HidDescriptors.h"
 #include "CoverPower.h"
 #include "CoverAttach.h"
+#if __has_include("CoverAuth.h")
+#include "CoverAuth.h"
+#endif
 #include "HallSim.h"
 using namespace pianokeyboard;
 using event_t=uintptr_t;
@@ -183,6 +186,7 @@ struct PianoKeyboard {
     }
   }
   void backlight(int,const char*){}
+  void authTick(uint64_t){}   // continuity_host.cpp runs the real one
   struct {void disconnect(){}} fPointer;
   bool fHid[2]={true,true}, fMtHid=false;   // published before the worker runs
   bool publish(){return false;}

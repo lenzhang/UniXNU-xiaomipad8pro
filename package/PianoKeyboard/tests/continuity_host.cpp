@@ -3,6 +3,7 @@
 // gestures.cpp and touchpad-wire.cpp from the Erhai keyboard. See UPSTREAM.
 #include "CoverFixture.h"
 #include "BitI2c.h"
+#include "PianoDevauth.h"
 #if __has_include("CoverAttach.h")
 #include "CoverAttach.h"
 #include "TrackpadDelivery.h"
@@ -29,7 +30,34 @@ static void note(const char *, ...) {}
 static const char *hex(const void *, size_t, char *, size_t) { return ""; }
 static uint32_t bootArg(const char *, uint32_t v) { return v; }
 static uint32_t clampArg(uint32_t v, uint32_t a, uint32_t b) { return std::clamp(v,a,b); }
-static uint32_t coverAuthFromDeviceTree() { return 0; }
+static uint32_t coverAuth;   // piano-keyboard-auth
+static uint32_t coverAuthFromDeviceTree() { return coverAuth; }
+// The token service, played by the test: its state, the requests it got, the answer it has.
+namespace pianodevauth {
+static struct Peer {
+  AuthService service = AuthService::off;
+  unsigned starts = 0, submits = 0;
+  uint32_t round = 0;
+  uint8_t uid[16] = {}, challenge[16] = {};
+  bool answered = false, ok = false;
+} peer;
+bool start(void (*)(void *), void *) { ++peer.starts; peer.service = AuthService::starting; return true; }
+AuthService state() { return peer.service; }
+bool submit(uint32_t round, const uint8_t uid[16], const uint8_t challenge[16]) {
+  ++peer.submits;
+  peer.round = round;
+  memcpy(peer.uid,uid,16);
+  memcpy(peer.challenge,challenge,16);
+  return peer.service == AuthService::ready;
+}
+bool take(uint32_t *round, bool *ok, uint8_t token[16]) {
+  if (!std::exchange(peer.answered,false)) return false;
+  *round = peer.round;
+  *ok = peer.ok;
+  for (unsigned i = 0; i < 16; ++i) token[i] = uint8_t(peer.uid[i] ^ peer.challenge[i]);
+  return true;
+}
+}
 static bool screenVeto(void *, uint32_t) { return false; }
 static unsigned starts, failuresLeft, samples, serving, resets;
 static uint8_t piano_keyboard_firmware[kImageCode + 4];
@@ -141,6 +169,7 @@ struct PianoKeyboardMT : PianoKeyboardHID {
 struct HostBus {
   std::deque<WireFrame> frames;
   std::vector<std::pair<int,int>> commands;
+  std::vector<uint8_t> last;
   bool nack = false;
   bool *sleepAfterHeader = nullptr;
   uint8_t cmd = 0, state = kStateIdle;
@@ -162,6 +191,7 @@ struct HostBus {
     }
     CHECK(size == kCommandWire);
     commands.emplace_back(data[7], data[9]);
+    last.assign(data, data + size);
     return std::exchange(nack,false) ? I2c::nackData : I2c::ok;
   }
   I2c writeRead(uint8_t, const uint8_t *, unsigned, uint8_t *data, unsigned size) {
@@ -196,7 +226,8 @@ void PianoKeyboard::armIrq() {}
 bool PianoKeyboard::hallChangedOnArm() { return false; }
 void PianoKeyboard::waitForResume() { fSleepWanted = false; ++fSleeps; }
 void PianoKeyboard::lidNotify(bool) {}
-void PianoKeyboard::authAnswer(const Report &) {}
+void PianoKeyboard::authLog() {}
+void PianoKeyboard::authWake(void *) {}
 void PianoKeyboard::published(const char *) {}
 void PianoKeyboard::ledRequest(void *, uint8_t) {}
 bool PianoKeyboard::eventServicePublished(void *, void *, IOService *, IONotifier *) { return true; }
@@ -234,10 +265,27 @@ static unsigned fieldBit(const Data &d, uint16_t page, uint16_t usage) {
     }
     return 0;
 }
+// The cover's three authentication messages (Wn8030Piano.h), as short as they may be.
+static std::array<uint8_t,16> authAsk(uint8_t value) {
+  std::array<uint8_t,16> r{0x22,0x31,0x38,0x80,0x24,1,value};
+  r[7] = sum8(r.data(),7);
+  return r;
+}
+static std::array<uint8_t,32> authUid() {
+  std::array<uint8_t,32> r{0x23,0x31,0x38,0x80,0x31,18};
+  for (unsigned i = 0; i < 16; ++i) r[8+i] = uint8_t(0x10+i);
+  return r;
+}
+static std::array<uint8_t,63> authChallenge() {   // id 0x24: to the end of the frame
+  std::array<uint8_t,63> r{0x24,0x31,0x38,0x80,0x32,32};
+  for (unsigned i = 0; i < 16; ++i) r[22+i] = uint8_t(0x90+3*i);
+  return r;
+}
 static unsigned cases, failed;
 template<class Test> static void runCase(const char *title, Test test) {
   readArgs();
   failChild = -1;
+  pianodevauth::peer = {};
   now = 1000;
   starts = samples = failuresLeft = serving = resets = 0;
   PianoKeyboard d;
@@ -581,6 +629,76 @@ int main() {
     input(d,{coverState(0x23),KeyReport{5,0,0,1}});
     auto &r = d.fHid[0]->reports;
     return r.size()==4 && r[2]==Data({5,0,0,0,0,0,0,0,0}) && r[3]==Data({6,0,0});
+  });
+  // W-434: a cover without a touchpad stops typing after about eight requests without a token.
+  coverAuth = 1;
+  runCase("a request brings the token service up, and the round ends with the token of this cover's own UID and challenge", [&](auto &d) {
+    auto &p = pianodevauth::peer;
+    attach(d);
+    input(d,{authAsk(1)});
+    CHECK(p.starts == 1 && count(d,kAuthInit,'M') == 0);
+    input(d,{authAsk(1)});
+    d.authTick(now);
+    CHECK(p.starts == 1 && count(d,kAuthInit,'M') == 0);
+    p.service = AuthService::ready;
+    d.authTick(now += 900);
+    d.authTick(now += 1);
+    CHECK(count(d,kAuthInit,'M') == 1);
+    input(d,{authUid()});
+    CHECK(count(d,kAuthS3t1,0) == 1 && !p.submits);
+    input(d,{authChallenge()});
+    CHECK(p.submits == 1 && p.uid[0] == 0x10 && p.uid[15] == 0x1f && p.challenge[0] == 0x90 && p.challenge[15] == 0x90+45);
+    p.answered = p.ok = true;
+    d.authTick(now += 100);
+    const auto &w = d.fBus.last;
+    CHECK(w[3] == kChannelAuth && w[7] == kAuthS5t1 && w[8] == 16);
+    for (unsigned i = 0; i < 16; ++i) CHECK(w[9+i] == uint8_t(p.uid[i] ^ p.challenge[i]));
+    const auto &c = d.fRounds.counters();
+    input(d,{held});
+    return c.requests == 2 && c.tokens == 1 && !c.unanswered && !c.failed && d.fRounds.lastTokenMs() == now && d.fLastKeyMs == now;
+  });
+  runCase("a token for a cover that left, or that sleeps, is not sent", [&](auto &d) {
+    auto &p = pianodevauth::peer;
+    attach(d);
+    p.service = AuthService::ready;
+    input(d,{authAsk(0x64)});
+    input(d,{authUid()});
+    input(d,{authChallenge()});
+    input(d,{coverState(0)});
+    p.answered = p.ok = true;
+    d.authTick(now += 5);
+    CHECK(d.fBus.last[7] != kAuthS5t1 && d.fRounds.counters().stale == 1);
+    input(d,{coverState(0x23)});
+    input(d,{authAsk(1)});
+    input(d,{authUid()});
+    input(d,{authChallenge()});
+    d.applyCover(d.fCover.sleep(true,now++),"sleep");
+    p.answered = true;
+    d.authTick(now += 5);
+    return p.submits == 2 && d.fBus.last[7] != kAuthS5t1 && d.fRounds.counters().failed == 1 && !d.fRounds.counters().tokens;
+  });
+  runCase("a silent cover ends its round after five seconds; a failed service answers nothing more", [&](auto &d) {
+    auto &p = pianodevauth::peer;
+    attach(d);
+    p.service = AuthService::ready;
+    input(d,{authAsk(1)});
+    d.authTick(now += kAuthRoundMs - 1);
+    CHECK(d.fRounds.open());
+    d.authTick(now += 1);
+    CHECK(!d.fRounds.open() && d.fRounds.counters().failed == 1);
+    p.service = AuthService::failed;
+    input(d,{authAsk(0x64)});
+    return count(d,kAuthInit,'M') == 1 && d.fRounds.counters().unanswered == 2;
+  });
+  coverAuth = 0;
+  runCase("piano-keyboard-auth=0 counts the requests and sends nothing", [&](auto &d) {
+    attach(d);
+    const auto sent = d.fBus.commands.size();
+    for (unsigned i = 0; i < 8; ++i) input(d,{authAsk(i < 2 ? 1 : 0x64)});
+    input(d,{authUid()});
+    input(d,{authChallenge()});
+    d.authTick(now += 9000);
+    return d.fBus.commands.size() == sent && d.fRounds.counters().unanswered == 8 && !pianodevauth::peer.starts;
   });
   printf("%u/%u passed, Keys %zu B, Pointer %zu B\n",cases-failed,cases,sizeof(Keys),sizeof(Pointer));
   return failed != 0;

@@ -31,7 +31,7 @@ irq = (root / 'CoverIrq.h').read_text()
 irq = irq[irq.index('struct Earliest {'):irq.index('}  // namespace pianokeyboard')]
 
 # Include the service's fields and prototypes too. Replace only the bus peer.
-parts = [irq, between('struct Args {', 'uint32_t bootArg('), method('readArgs'),
+parts = [irq, between('struct Args {', 'uint32_t bootArg('), method('readArgs'), between('int ageS(', '\n') + '\n',
          method('PianoKeyboardHID::newReportDescriptor'),
          'struct PianoKeyboard : IOService {',
          between('  PianoKeyboardHID *fHid[2]', '\npublic:').replace('BitI2c fBus;', 'HostBus fBus;'),
@@ -39,7 +39,7 @@ parts = [irq, between('struct Args {', 'uint32_t bootArg('), method('readArgs'),
          between('  fGate.configure(', '  note("power: piano-keyboard-blank'), '}',
          '~PianoKeyboard() { delete fHid[0]; delete fHid[1]; delete fMtHid; }', '};']
 names = ('romWrite romRead powerOn loadFirmware step run hallOnly publish send sendMt acceptHall applyCover releaseAll blank unblank '
-         'sendCommand sendAttachCommands coverAttached backlight readFrame dispatch').split()
+         'sendCommand sendAttachCommands coverAttached backlight readFrame dispatch authMessage authDo authTick').split()
 for name in ['releaseTouch', 'releaseMt', 'sendKeys']:
     if 'PianoKeyboard::' + name + '(' in source:
         names.append(name)

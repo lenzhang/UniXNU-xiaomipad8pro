@@ -30,8 +30,9 @@
 //   piano-keyboard-rails=0      no RPMh votes (the rails as the boot stages left them)
 //   piano-keyboard-touchpad=V   the touchpad command's value on attach (default 1; 2: not sent)
 //   piano-keyboard-backlight=P  backlight 0..100 sent on attach (default 50: a visible sign that commands reach the cover; >100 none)
-//   piano-keyboard-auth=1       answer the cover's authentication as Linux does with its helper open (init, offline s3t1; the
-//                               final token needs the helper's secret: not sent). Default 0, as piano's Ubuntu runs
+//   piano-keyboard-auth=1       answer the cover's authentication to its end (CoverAuth.h): init, offline s3t1 and the token, which the
+//                               tablet's own devauth application makes (PianoDevauth.h; started by the first request). 0: requests
+//                               are counted and not answered. Default 1, or the unit pack's /chosen/piano-cover-auth
 //   piano-keyboard-mouse=0      ignore the MCU's own mouse reports (ID 2; used only while no touchpad report has been seen)
 // The touchpad (Wn8030Piano.h Pointer, HidDescriptors.h makeTouchpadDescriptor):
 //   piano-keyboard-dpi=N        the pointer resolution declared to macOS, counts per inch (default 400; the pad sends 865 per inch of
@@ -87,7 +88,9 @@
 // all awake pins, and sets gpio95's latch for k27 0062's keyboard wake (bit 16) only when an acting PianoPolicy
 // says so ("piano-policy-keyboard-wake"), else by the own rule (attached, the cover not read closed); on clears gpio95's latch,
 // puts its INTR_CFG back as found, reads the hall again and serves on. Never gpio97 as a wake.
-// Not done: the authentication token, the backlight/mic LED beyond the boot arguments.
+// machdep.piano_keyboard_auth (read only) says where the authentication stands and when the last key came: a cover without a touchpad
+// that gets no token stops sending keys (docs/drivers/keyboard.md, issue 28).
+// Not done: the backlight/mic LED beyond the boot arguments.
 #include "../include/PianoDriverDefaults.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -119,6 +122,8 @@ extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still
 #include "HallSim.h"                                 // machdep.piano_keyboard_hall_sim (piano-keyboard-hall-sim=1)
 #include "CoverPower.h"                              // the closed-cover gate, gpio95's sleep latch, the MCU following the display
 #include "CoverIrq.h"
+#include "CoverAuth.h"                                // the cover's authentication rounds
+#include "PianoDevauth.h"                            // their token, from the tablet's own devauth application
 #include <PianoRpmhVote.h>                           // the rails' votes through the kernel (k27 0205)
 #include "../PianoBacklight/PianoBacklightClient.h"  // the panel's brightness keys (piano-backlight-keys=1)
 #include "../PianoTouch/PianoTouchClient.h"          // the touch screen's last contact: a cover tap during a screen touch is dropped
@@ -306,6 +311,64 @@ void registerHallSim()
   sysctl_register_oid(&gOidHallSim);
   note("piano-keyboard-hall-sim=1: machdep.piano_keyboard_hall_sim registered (root writes 0 closed, 1 open, -1 the sensor): a "
        "test's cover, published like gpio80's; a system wake gives the cover back to the sensor");
+}
+
+// What a report about a cover that stopped typing needs, in one line of machdep.piano_keyboard_auth: the serving thread's copy, so a
+// reader never touches the driver's own state. No UID, challenge or token is in it.
+struct AuthLog {
+  bool on, attached, running;
+  CoverAuth::Counters count;
+  CoverAuth::Stage stage;
+  uint8_t lastValue;
+  uint32_t keys, touches, accel;
+  uint64_t attachMs, requestMs, tokenMs, keyMs, accelMs;   // nowMs() times, 0: never
+};
+AuthLog gAuthLog;
+IOLock *gAuthLogLock = nullptr;
+struct sysctl_oid gOidAuth;
+
+// Seconds since a time, -1 for never.
+int ageS(uint64_t now, uint64_t then) { return !then ? -1 : now < then ? 0 : int((now - then) / 1000); }
+
+unsigned authText(const AuthLog &a, uint64_t now, char *out, size_t size)
+{
+  const pianodevauth::Status d = pianodevauth::status();
+  const int n = snprintf(out, size,
+      "auth=%u cover=%u running=%u attached_s=%d requests=%u first=%u unanswered=%u last_value=%#x request_s=%d inits=%u challenges=%u "
+      "tokens=%u failed=%u stale=%u stage=\"%s\" token_s=%d keys=%u key_s=%d touches=%u accel=%u accel_s=%d service=\"%s\" step=%s rc=%d "
+      "failed_step=%u result=%d scm=%d bridges=%d image=%u callbacks=%u rpmb_reads=%u rpmb_writes_refused=%u rpmb_errors=%u token_ms=%u",
+      a.on, a.attached, a.running, ageS(now, a.attachMs), a.count.requests, a.count.first, a.count.unanswered, a.lastValue,
+      ageS(now, a.requestMs), a.count.inits, a.count.challenges, a.count.tokens, a.count.failed, a.count.stale, authStageName(a.stage),
+      ageS(now, a.tokenMs), a.keys, ageS(now, a.keyMs), a.touches, a.accel, ageS(now, a.accelMs), authServiceName(d.state),
+      pianodevauth::stepName(d.step), d.rc, d.failedStep, d.result, d.scm, d.bridges, d.imageBytes, d.callbacks, d.rpmbReads, d.rpmbWrites,
+      d.rpmbErrors, d.lastMs);
+  return n < 0 ? 0 : size_t(n) < size ? unsigned(n) : unsigned(size - 1);
+}
+
+int sysctlAuth(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr) return EPERM;
+  IOLockLock(gAuthLogLock);
+  const AuthLog a = gAuthLog;
+  IOLockUnlock(gAuthLogLock);
+  char text[800];
+  const unsigned n = authText(a, nowMs(), text, sizeof text);
+  return SYSCTL_OUT(req, text, n + 1);
+}
+
+void registerAuthLog()
+{
+  gAuthLogLock = IOLockAlloc();
+  if (!gAuthLogLock) return;
+  gOidAuth.oid_parent = &sysctl__machdep_children;   // filled in at run time as gOidHallSim is
+  gOidAuth.oid_number = OID_AUTO;
+  gOidAuth.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidAuth.oid_name = "piano_keyboard_auth";
+  gOidAuth.oid_handler = sysctlAuth;
+  gOidAuth.oid_fmt = "A";
+  gOidAuth.oid_descr = "PianoKeyboard: the cover's authentication, its last key and its token service";
+  gOidAuth.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gOidAuth);
 }
 
 // Explicit ldr/str, as PianoDwc3 does; a barrier after each store, so a bus line has moved before the half-bit wait starts.
@@ -579,6 +642,8 @@ class PianoKeyboard : public IOService {
   uint32_t fReads = 0, fFrames = 0, fEmpty = 0, fReadErrors = 0, fBadFrames = 0, fEdges = 0, fCommands = 0, fCommandErrors = 0;
   uint32_t fKeys = 0, fConsumer = 0, fTouch = 0, fMouse = 0, fVendor = 0, fAccel = 0, fAuth = 0, fAttaches = 0, fSent = 0, fSendErrors = 0;
   uint32_t fKeyReports = 0;
+  CoverAuth fRounds;                                          // the cover's authentication
+  uint64_t fAttachMs = 0, fLastKeyMs = 0, fLastAccelMs = 0;   // for the log: when the cover came, its last key, its last sample
   uint32_t fConsecutiveErrors = 0, fLevelReads = 0, fIrqHigh = 0, fPolls = 0;
   uint32_t fAcks = 0, fStates = 0, fPointerSent = 0, fSumBad = 0;
   bool fIrqWasLow = false;   // gpio97 low at the last wakeup
@@ -628,7 +693,11 @@ class PianoKeyboard : public IOService {
   bool sendAttachCommands(int light, uint8_t state, const char **attachQuery = nullptr);
   bool sendCommand(const Command &cmd, bool log = false);
   bool sendCommand(uint8_t cmd, uint8_t value, const char *what) { return sendCommand({cmd, value, what}); }
-  void authAnswer(const Report &r);
+  void authMessage(Vendor v, const Report &r);
+  void authDo(CoverAuth::Do what);
+  void authTick(uint64_t now);
+  void authLog();
+  static void authWake(void *self);
   IOReturn send(Kind kind, const uint8_t *bytes, unsigned length, Origin origin = Origin::cover);
   void sendMt(const CoverMtFrame &frame, uint64_t now, Origin origin = Origin::cover);
   void backlight(int value, const char *why);
@@ -740,6 +809,7 @@ bool PianoKeyboard::start(IOService *provider)
     gHallWake = &fIrq;
     registerHallSim();
   }
+  registerAuthLog();
   fSleepLock = IOLockAlloc();
   thread_t thread = nullptr;
   if (!fSleepLock || kernel_thread_start(threadMain, this, &thread) != KERN_SUCCESS) {
@@ -1457,31 +1527,105 @@ bool PianoKeyboard::sendAttachCommands(int light, uint8_t state, const char **at
   return sent;
 }
 
-// piano-keyboard-auth=1: the Linux driver's answers (Wn8030Piano.h authReply). The cover's UID and challenge are never logged.
-void PianoKeyboard::authAnswer(const Report &r)
+// An authentication message of the cover. A request's bytes are logged; of an init reply or a challenge only what comes before its
+// payload: the UID and the challenge are never logged, nor is the token.
+void PianoKeyboard::authMessage(Vendor v, const Report &r)
 {
-  uint8_t wire[kCommandWire];
-  const AuthStep a = authReply(r, wire);
-  const char *what = nullptr;
-  switch (a) {
-  case AuthStep::init: what = "auth init (MIAUTH)"; break;
-  case AuthStep::s3t1:
-    note("auth: the cover's init reply carries its 16-byte UID (not logged)");
-    what = "auth s3t1 (offline: key meta 00 00 00 02, fixed host challenge)";
-    break;
-  case AuthStep::challenge:
-    note("auth: the cover's challenge (16 bytes, not logged); the token (s5t1) needs the Linux helper's secret: not sent, "
-         "the exchange ends here");
-    return;
-  case AuthStep::tooShort: note("auth: kind %#04x in a %u-byte report: too short to answer", r.bytes[4], r.length); return;
-  case AuthStep::none: return;
-  }
   char line[60];
+  const uint64_t now = nowMs();
+  ++fAuth;
+  if (v == Vendor::authRequest) {
+    const uint8_t value = r.bytes[6];
+    const CoverAuth::Do next = fRounds.request(value, gArgs.auth, pianodevauth::state(), now);
+    const CoverAuth::Counters &c = fRounds.counters();
+    if (c.requests <= 40 || c.requests % 20 == 0)
+      note("auth request %u (value %#04x, %d s after the cover came, %u without a token): %s: %s", c.requests, value,
+           ageS(now, fAttachMs), c.unanswered, gArgs.auth ? authServiceName(pianodevauth::state()) : "not answered, piano-keyboard-auth=0",
+           hex(r.bytes, 12, line, sizeof line));
+    return authDo(next);
+  }
+  const uint8_t *payload = authPayload(v, r);
+  if (!payload) {
+    note("auth: %s in a %u-byte report: too short to answer", vendorName(v), r.length);
+    return;
+  }
+  note("auth: %s from the cover: %s ... (not logged)", v == Vendor::authInit ? "UID" : "challenge", hex(r.bytes, 8, line, sizeof line));
+  authDo(v == Vendor::authInit ? fRounds.init(payload, gArgs.auth, pianodevauth::state(), now) : fRounds.challenge(payload, now));
+}
+
+void PianoKeyboard::authDo(CoverAuth::Do what)
+{
+  using Do = CoverAuth::Do;
+  uint8_t wire[kCommandWire];
+  const char *name = nullptr;
+  switch (what) {
+  case Do::nothing: return;
+  case Do::startService:
+    note("auth: the token service starts: %s", pianodevauth::start(&PianoKeyboard::authWake, this) ? "ok" : "FAILED");
+    return;
+  case Do::askToken:
+    if (!pianodevauth::submit(fRounds.round(), fRounds.uid(), fRounds.challenge())) fRounds.fail();
+    fRounds.asked();
+    return;
+  case Do::sendInit: authInit(wire); name = "init"; break;
+  case Do::sendS3t1: authS3t1(wire); name = "s3t1"; break;
+  case Do::sendToken: return;   // authTick has the token
+  }
   const I2c rc = fBus.write(kAddress, wire, kCommandWire);
   ++fCommands;
-  if (rc != I2c::ok) ++fCommandErrors;
-  note("auth: sent %s: %s (%s)", what, i2cName(rc), hex(wire + 1, 12, line, sizeof line));
+  if (rc != I2c::ok) {
+    ++fCommandErrors;
+    fRounds.fail();
+  }
+  note("auth: %s sent: %s", name, i2cName(rc));
 }
+
+// Each pass of the serving thread: the token service's state, its answer, a round that stands still.
+void PianoKeyboard::authTick(uint64_t now)
+{
+  if (fCover.running() && fAttached) authDo(fRounds.service(pianodevauth::state(), now));
+  uint32_t round = 0;
+  bool ok = false;
+  uint8_t token[kAuthBytes];
+  if (pianodevauth::take(&round, &ok, token)) {
+    const CoverAuth::Do next = fRounds.token(round, ok);
+    if (next == CoverAuth::Do::sendToken && !(fAttached && fCover.running())) {
+      fRounds.fail();
+      note("auth: a token came while the cover sleeps: not sent");
+    } else if (next == CoverAuth::Do::sendToken) {
+      uint8_t wire[kCommandWire];
+      authS5t1(wire, token);
+      const I2c rc = fBus.write(kAddress, wire, kCommandWire);
+      authWipe(wire, sizeof wire);
+      ++fCommands;
+      if (rc == I2c::ok) {
+        fRounds.tokenSent(nowMs());
+      } else {
+        ++fCommandErrors;
+        fRounds.fail();
+      }
+      note("auth: token sent: %s (%u so far)", i2cName(rc), fRounds.counters().tokens);
+    } else {
+      note("auth: %s", ok ? "a token came for a round that is over: not sent" : "no token for this round");
+    }
+    authWipe(token, sizeof token);
+  }
+  const CoverAuth::Stage stage = fRounds.stage();
+  if (fRounds.tick(now)) note("auth: the round ended at \"%s\" after %u ms without an answer", authStageName(stage), kAuthRoundMs);
+  authLog();
+}
+
+void PianoKeyboard::authLog()
+{
+  if (!gAuthLogLock) return;
+  const AuthLog a = {gArgs.auth != 0, fAttached, fCover.running(), fRounds.counters(), fRounds.stage(), fRounds.lastValue(), fKeys, fTouch,
+                     fAccel, fAttachMs, fRounds.lastRequestMs(), fRounds.lastTokenMs(), fLastKeyMs, fLastAccelMs};
+  IOLockLock(gAuthLogLock);
+  gAuthLog = a;
+  IOLockUnlock(gAuthLogLock);
+}
+
+void PianoKeyboard::authWake(void *self) { static_cast<PianoKeyboard *>(self)->kickServe(); }
 
 // A change of a property other drivers watch: the counter, and a property-change message to the service's interested clients.
 void PianoKeyboard::published(const char *what)
@@ -1513,8 +1657,10 @@ void PianoKeyboard::coverAttached(uint8_t state)
     setProperty("piano-keyboard-attached", uint64_t(next == KeyboardLink::ok), 32);
     published("piano-keyboard-attached");  // observers read both properties at this edge
   }
+  if (on && !fAttached) fAttachMs = nowMs();
   fAttached = on;
   if (!on) {
+    fRounds.detach();
     fPointer.disconnect();
     fAndroidAttachTrace = false;
   }
@@ -1585,6 +1731,7 @@ void PianoKeyboard::dispatch(const Report &r)
   switch (r.id) {
   case kIdKeyboard: {
     ++fKeys;
+    fLastKeyMs = nowMs();
     if (!fGate.pass()) return;   // the cover closed (piano-keyboard-lid-drop=1)
     const uint64_t now = nowMs();
     const bool rollover = fKeyFilter.filter(r.bytes);
@@ -1702,13 +1849,10 @@ void PianoKeyboard::dispatch(const Report &r)
            hex(r.bytes, r.length < 16 ? r.length : 16, line, sizeof line));
     coverAttached(fAttachByte);
   } else if (v == Vendor::accel) {
+    fLastAccelMs = nowMs();
     if (++fAccel <= 3 || fAccel % 500 == 0) note("accelerometer %u: %s", fAccel, hex(r.bytes, r.length < 16 ? r.length : 16, line, sizeof line));
   } else if (v == Vendor::authRequest || v == Vendor::authInit || v == Vendor::authChallenge) {
-    // A request's bytes are logged; an init reply's or a challenge's only up to the payload (the UID / challenge is not).
-    if (++fAuth <= 20 || gArgs.auth || fAndroidAttachTrace)
-      note("%s (%s): %s%s", vendorName(v), gArgs.auth ? "answered as Linux with its helper" : "unanswered: cover auth off",
-           hex(r.bytes, v == Vendor::authRequest ? 12 : 8, line, sizeof line), v == Vendor::authRequest ? "" : " ... (not logged)");
-    if (gArgs.auth) authAnswer(r);
+    authMessage(v, r);
   } else if (v == Vendor::ack) {
     if (++fAcks <= 12 || fAcks % 100 == 0 || fAndroidAttachTrace)
       note("command ack %u: command %#04x status %u", fAcks, r.bytes[6], r.bytes[7]);
@@ -1737,6 +1881,7 @@ void PianoKeyboard::waitForEdge(uint32_t control, PollMode mode)
   if (running && fAttached) {
     due.add(fKeepaliveMs);
     due.add(fBacklight.deadline());
+    due.add(fRounds.deadline());
   }
   due.add(fCover.deadline());
   if (fHall >= 0 && !fIrq.hall.live() && !fHallDebounce.pending()) due.add(fHallNextMs);
@@ -1867,6 +2012,7 @@ void PianoKeyboard::serve()
       fKeepaliveMs = now + 12000;
     }
     backlight(fBacklight.tick(nowMs()), "backlight (idle: off)");
+    authTick(nowMs());
     const uint64_t elapsed = now - fStartMs;
     if (elapsed >= nextDescribe) {
       describe(elapsed / 1000);
@@ -2116,6 +2262,13 @@ void PianoKeyboard::describe(uint64_t seconds)
        seconds, fKeys, fKeyFilter.rollovers(), fConsumer, fTouch, fPointer.gestures(), fPointer.taps(),
        fPointer.vetoes(), fPointer.swipes(), fSwipesSent, fMouse, fVendor, fAccel, fAuth, fAcks, fAttaches, fCommands, fCommandErrors,
        fSent, fSendErrors, unsigned(__atomic_load_n(&fLedRequests, __ATOMIC_ACQUIRE)));
+  const CoverAuth::Counters &c = fRounds.counters();
+  const uint64_t now = nowMs();
+  // -1: never. A cover that no longer types while its accelerometer goes on, after about eight requests without a token, is locked.
+  note("alive at %llu s: cover auth %s: %u requests (%u without a token), %u tokens, %u failed; service %s; seconds since the attach %d, "
+       "request %d, token %d, key %d, accelerometer %d", seconds, gArgs.auth ? "on" : "off", c.requests, c.unanswered, c.tokens, c.failed,
+       authServiceName(pianodevauth::state()), ageS(now, fAttachMs), ageS(now, fRounds.lastRequestMs()), ageS(now, fRounds.lastTokenMs()),
+       ageS(now, fLastKeyMs), ageS(now, fLastAccelMs));
   if (fHallEdge)
     note("hall: gpio80 edge-latched polls %u (both edges, GPIO_ACTIVE_LOW; %u accepted level changes)", fHallEdges, fHallChanges);
   if (fGate.enabled() || fCover.enabled() || fSleeps)
