@@ -2991,7 +2991,14 @@ static uint8_t ladder_stage(const PianoChargeConfig *c, const PianoChargeInput *
 
 void piano_charge_decide(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p)
 {
+    const int raised = s->volt_want_prop && s->volt_want_value != 5000;
     decide_inner(c, in, s, p);
+    if (raised && s->volt_want_prop && s->volt_want_value == 5000) {
+        s->hv_left_ms = in->now_ms;
+        s->hv_left_why = p->fallback;
+        s->hv_left_status = (int8_t)((in->valid & PIANO_CHG_IN_STATUS) ? in->chgr_status : -1);
+        s->hv_left_enable = (int8_t)((in->valid & PIANO_CHG_IN_ENABLE) ? in->enable : -1);
+    }
     if (!s->attached) s->ladder_obj = 0;
     /* a held decision judged nothing: the stage stays (ladder_stage reads the contract, which a notification in flight hides; the
      * log alternated "5 V" and "5 V ready" on every status poll of the observer) */

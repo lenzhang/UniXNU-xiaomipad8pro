@@ -333,7 +333,7 @@ From PianoMca.c's policy today: charge current by type with −300 mA/°C from 4
 float row (was DCP); PD without PDOs 500 (was 900); unknown types no write (was 500); 0x2003 = 1 only to lift our own 0 (was:
 whenever it reads 0, 3 times per attach); timers in ms plus decision counts (were cycles). From Ubuntu: no charge reading → charging
 on after 5 min (Ubuntu stops). Detach lifts stops without a health hold. Demand sleep stops a protected charge and keeps the
-5 V limits (Ubuntu v1.1.0 also keeps the limits). Direct charging from third-party PPS sources remains off (Ubuntu allows 4.1 A).
+5 V limits (Ubuntu v1.1.0 also keeps the limits). Direct charging from third-party PPS sources was off then; since §32 it runs, up to 4.1 A as in Ubuntu.
 
 ### 10. Tests (host, done)
 
@@ -1595,7 +1595,7 @@ buck leaves the 5 V to the pump for at most 15 s after the authentication while 
 
 | Start gate | Value | Stock / Ubuntu port |
 |---|---|---|
-| Adapter | the authentication of this attach has finished and VERIFY_PROCESS = 0. Passed, with PD_VERIFIED = 1: up to 6 A. Failed: up to 5 A, nothing else is lower | the same |
+| Adapter | the authentication of this attach has finished and VERIFY_PROCESS = 0. Passed, with PD_VERIFIED = 1: up to 6 A. Failed or not available: up to 4.1 A at the input and 8 A at the battery (CN `third_pps_ibus_max`, `third_pps_ibat_limit`) | the same |
 | Source | an APDO of at least 1.5 A that covers 2 x cell + 300 mV | the same |
 | State of charge | below 91 % (with the 80/75 limit: below 77 %) | below 91 % |
 | Cells | lowest at least 3450 mV, highest at most 4550 mV and at most the profile's float | the same |
@@ -1631,7 +1631,10 @@ Reading it without a meter: `machdep.piano_power_charge` and the `Pump` string o
 Temperatures are in tenths of a degree. `carried` counts the sessions that really carried current; `exits` counts the ends by reason. After a failure
 `fail=` is the bus and current the pump measured and the voltage asked, `tries=` the retries taken and `next=` the seconds to the next one.
 
-Packaging: without the MiPPS key file no authentication ever runs, so none finishes and the pump never runs. Build with `PIANO_POWER_MIPPS=require`, stage the
+Packaging: without the MiPPS key file no authentication runs. The policy then counts it as not available (`pd_auth_unavailable`), which
+opens the adapter gate like a failed one: a charger whose own list has a usable PPS object is pumped, up to 4.1 A at the input and 8 A at the
+battery (`cp_session_host`, `unverifiedLadder`; not yet seen on a tablet). A Xiaomi charger that lists PPS only after MiPPS stays at the
+`source` gate and on the 9 V buck, 1.6 A. For a build with the key, use `PIANO_POWER_MIPPS=require`, stage the
 file on the ESP, and check with `tooling/k27/check-mipps-packaging.sh KC ESP_IMG`.
 
 Tablet evidence: three attended sessions on 2026-11-28 (40 s, then two ended by faults of ours that are fixed). Not yet run on a

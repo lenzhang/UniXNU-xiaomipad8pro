@@ -145,3 +145,17 @@ the source then stays at 5 V. `buck-source` in `machdep.piano_power_charge` (in
 the feedback bundle) tells the cases apart: `list=0` with `ask=1/N/0` and
 `buck-pdo` lines is a list only UCSI had; `ask=1/N/N` is an empty store; `pd` is
 the firmware's PD state, `volt` the voltage request wanted and the one taken.
+
+`left=why/status/enable/ms` is the last raised voltage that was given up: the reason
+(`PIANO_CHG_FALLBACK_*`), the charger status (`0x2001`) and the enable bit (`0x2003`)
+of that decision, -1 when not read, and its uptime. `fallback=6` (READBACK) in
+`buck-fast` is not a reason of its own then: it is the wait until 5 V is on the bus
+and in the contract (`strict_hv` in `ChargePolicy.c`). Measured on 2026-12-31, bus
+5071 mV with the 9 V contract still in hand for 4.7 s, because the charger announces
+no change of its request and the status poll runs every 5 s. A bus reading that
+contradicts the contract now has the contract read at once.
+
+After our own write of the enable bit the codec calls the bit and the charger status
+unknown until they are read again. A decision in between used to take our own old 0
+for a stop by the firmware and gave 9 V up, for example when the charge limit was
+lifted.

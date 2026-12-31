@@ -621,6 +621,7 @@ static void safety()
     r.props[PIANO_MCA_STATUS] = 7;
     r.runTo(cap::kListVerifiedMs + 90000);
     CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 5000) > 0);
+    CHECK(r.link.st.hv_left_why == PIANO_CHG_FALLBACK_HEALTH && r.link.st.hv_left_status == 7 && r.link.st.hv_left_enable == 1);
     CHECK(r.firstWrite(PIANO_MCA_CHARGE_ENABLE, 0) > r.firstWrite(PIANO_MCA_PD_FIXED, 5000));
     CHECK(r.firstWrite(PIANO_MCA_CHARGE_ENABLE, 1) > r.firstWrite(PIANO_MCA_CHARGE_ENABLE, 0));
     CHECK(!r.link.st.recover_5v && r.link.st.hv == PIANO_CHG_HV_ON);

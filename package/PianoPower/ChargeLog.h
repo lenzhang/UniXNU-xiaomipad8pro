@@ -47,15 +47,16 @@ struct ChargeLog {
          (x.valid & PIANO_CHG_IN_PD_UNMAPPED) ? 1u : 0u, pdoCount);
     // W-432: where a PD source's list is missing. pd = 0x2100d (2: SNK_Ready); list = 0x21011 as read (count, unusable slots << 8; -1 not
     // read) and what this decision used; offers taken/rejected/withdrawn; ask = pdo_ask, unadvertised GET_PDOS sent and without a list;
-    // status = UCSI's word (operation mode 18:16, direction 20, partner 31:29); volt = the voltage request wanted, and the one taken.
+    // status = UCSI's word (operation mode 18:16, direction 20, partner 31:29); volt = the voltage request wanted, and the one taken;
+    // left = the last raised voltage given up: reason (PIANO_CHG_FALLBACK_*), charger status, enable bit, when.
     const int pdState = piano_mca_has(&mca, McaPdState) ? mca.value[McaPdState] : -1;
     const int list = piano_mca_has(&mca, McaPdos) ? mca.value[McaPdos] : -1;
     const bool sourceChange = source.changed(pdState, list, x.pdos, c.pdo_ask, c.pdo_asks != 0, c.pdo_empty != 0, c.pdo_origin, p.cls,
                                              s.volt_want_value);
     line(verbose || sourceChange, "buck-source: pd=%d list=%d used=%u offers=%u/%u/%u ask=%u/%u/%u origin=%u features=%#x status=%#x class=%u why=%u "
-         "rp=%u volt=%#x:%u/%#x:%u hv_ms=%llu", pdState, list, x.pdos, c.offers, c.offer_rejects, c.offer_withdrawals, c.pdo_ask, c.pdo_asks,
+         "rp=%u volt=%#x:%u/%#x:%u hv_ms=%llu left=%u/%d/%d/%llu", pdState, list, x.pdos, c.offers, c.offer_rejects, c.offer_withdrawals, c.pdo_ask, c.pdo_asks,
          c.pdo_empty, c.pdo_origin, c.features, c.status_flags, p.cls, p.icl_why, x.rp_ma, s.volt_want_prop, s.volt_want_value,
-         s.volt_set_prop, s.volt_set_value, s.hv_asked_ms);
+         s.volt_set_prop, s.volt_set_value, s.hv_asked_ms, s.hv_left_why, s.hv_left_status, s.hv_left_enable, s.hv_left_ms);
     for (unsigned i = 0; i < 7; ++i) {
       if (i >= c.pdos) { pdo[i].seen = false; continue; }
       const bool changed = pdo[i].changed(c.generation, c.source_pdo[i]);

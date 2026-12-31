@@ -159,7 +159,7 @@ sha256 `ec5267bc9e40a74e…` (`com.unixnu.driver.PianoPower: linked, header at 0
 
 Fails safe: RAM boot; `piano-reset-after` resets; without `piano-power` nothing is mapped.
 
-MiPPS packaging: no adapter is authenticated, and the charge pump never runs, unless the kext was built with the private key file (`PIANO_POWER_MIPPS_KEYS`, or `PIANO_POWER_MIPPS=require` to make a missing file an error; a git worktree has no `private/` of its own) and the ESP carries `EFI/UniXNU/firmware/PianoPower/mipps-keys.bin` (`build-k273-esp.py --firmware-dir out/firmware`). `tooling/k27/check-mipps-packaging.sh KC ESP_IMG` checks both.
+MiPPS packaging: no adapter is authenticated, and a Xiaomi charger that lists PPS only after MiPPS stays on the 9 V buck, unless the kext was built with the private key file (`PIANO_POWER_MIPPS_KEYS`, or `PIANO_POWER_MIPPS=require` to make a missing file an error; a git worktree has no `private/` of its own) and the ESP carries `EFI/UniXNU/firmware/PianoPower/mipps-keys.bin` (`build-k273-esp.py --firmware-dir out/firmware`). `tooling/k27/check-mipps-packaging.sh KC ESP_IMG` checks both. Without the key the charge pump still runs on a charger whose own list has a usable PPS object, up to 4.1 A at the input (`PIANO_CP_THIRD_IBUS_MA`).
 
 ## 5a. Level 2 hang (2026-11-11 06:22) and the bisecting build
 
