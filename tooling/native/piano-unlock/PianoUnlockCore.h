@@ -728,6 +728,12 @@ inline void setVaultUser(VaultEnvelope &v, const std::string &username) {
     v.username = username;
 }
 
+/// Before a pattern is stored: does the lock screen show it first from now on? Yes for a new one. Beside a PIN it used to stay behind the
+/// number pad, and whoever had just drawn a pattern was asked for digits. A changed pattern keeps the user's choice.
+inline bool newPatternShowsFirst(const VaultEnvelope &v) {
+    return !v.patternSlot.enabled || !v.pinSlot.enabled;
+}
+
 inline bool validateEnrollIterations(uint32_t iterations) {
     return iterations >= kMinEnrollPbkdf2Iters && iterations <= kMaxEnrollPbkdf2Iters;
 }

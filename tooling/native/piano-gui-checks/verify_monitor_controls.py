@@ -718,11 +718,11 @@ class Run:
                 self.sleep(0.6)
             self.confirm('lock.patternEnabled', True)
             self.leave('touchlock.back')
-            for n, mode in ((1, 'pattern'), (0, 'pin')):
+            for n, mode in ((0, 'pin'), (1, 'pattern')):   # a new pattern is shown first
                 self.press(f'{now}#{n}')
                 if not self.becomes('lock.defaultMode', lambda v: v == mode)[0]:
                     raise Fail(f'lock.defaultMode is not {mode}')
-            rows[now] = 'lock.defaultMode became pattern, pin'
+            rows[now] = 'lock.defaultMode became pin, pattern'
             now = 'touchlock.offAutoLogin'
             if auto:
                 self.end_with_auto_login()

@@ -502,6 +502,7 @@ struct PianoUnlockRootView: View {
 
     private func switchToSystemPassword() {
         enteredPin = ""
+        if mode != .nativePassword { status.defaultMode = mode.rawValue }   // the way back leads to the pad it was left from
         mode = .nativePassword
         syncOskForMode(.nativePassword)
     }

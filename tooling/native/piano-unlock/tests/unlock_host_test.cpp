@@ -295,6 +295,14 @@ static void testVaultRoundTripAndTamper() {
     CHECK(encryptSlot(patStr, sampleAccountCred, user, uuid, "pattern", salt2, iv2, kMinPbkdf2Iters, env.patternSlot),
           "encrypt pattern slot");
 
+    CHECK(!newPatternShowsFirst(env), "a changed pattern keeps what the user shows first");
+    env.patternSlot.enabled = false;
+    CHECK(newPatternShowsFirst(env), "a new pattern beside a PIN is shown first");
+    env.patternSlot.enabled = true;
+    env.pinSlot.enabled = false;
+    CHECK(newPatternShowsFirst(env), "a pattern without a PIN is shown first");
+    env.pinSlot.enabled = true;
+
     std::string json = serializeVaultJson(env);
     CHECK(json.find(sampleAccountCred) == std::string::npos, "vault json must not contain plaintext credential");
     CHECK(json.find("258046") == std::string::npos, "vault json must not contain plaintext PIN");

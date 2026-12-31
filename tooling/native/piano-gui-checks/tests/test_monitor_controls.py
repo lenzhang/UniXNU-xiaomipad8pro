@@ -21,7 +21,7 @@ import verify_monitor_controls as check
 # ---------------------------------------------------------------------------------------------------- the controls in the sources
 # A SwiftUI view that takes input, and a tap or drag put on another view.
 SWIFT_CONTROL = re.compile(r'(?<![\w.])(?:Button|Toggle|Picker|TextField|TextEditor|SecureField|Slider|Stepper|Menu|Link|DatePicker|ColorPicker|'
-                           r'PianoPinDigitKey|PianoPatternGridView)\s*(?=[({])|\.(?:onTapGesture|onLongPressGesture|gesture|simultaneousGesture|'
+                           r'PianoPatternGridView)\s*(?=[({])|\.(?:onTapGesture|onLongPressGesture|gesture|simultaneousGesture|'
                            r'highPriorityGesture|onDrag)\s*(?=[({])')
 # identifier prefix: the enum whose raw values end it
 SWIFT_NAMES = {'osk.': 'PianoOskLayoutMode', 'rate.': 'PianoRefreshPreset', 'guide.osk.': 'PianoOskLayoutMode', 'guide.rate.': 'PianoRefreshPreset',
@@ -193,6 +193,10 @@ def controls_in_the_sources():
     # The password goes into AppKit's own field, made by a representable.
     assert 'box.field.setAccessibilityIdentifier("touchlock.password")' in (APP / 'TouchLock/PianoTouchLockView.swift').read_text()
     found['touchlock.password'] = 'PianoTouchLockView.swift'
+    # The digits are the lock screen's pad, which names its keys itself.
+    assert 'PianoPinDigitPad(' in (APP / 'TouchLock/PianoTouchLockView.swift').read_text()
+    assert '.accessibilityIdentifier("touchlock.key\\(digit)")' in (APP.parent / 'piano-unlock/Plugin/PianoPinPadView.swift').read_text()
+    found.update({f'touchlock.key{n}': 'PianoPinPadView.swift' for n in range(10)})
     return found, nameless
 
 
@@ -483,6 +487,8 @@ class FakePad:
             self.v['lock.authdbEnabled'], self.open['touchlock'] = id == 'touchlock.on', 'touchlock.done'
         elif id == 'touchlock.confirm' and self.typed.pop('touchlock.password', '') == 'the password':
             self.v[self.wants], self.open['touchlock'] = True, 'touchlock.done'
+            if self.wants == 'lock.patternEnabled':
+                self.v['lock.defaultMode'] = 'pattern'
             on = self.wants != 'lock.autoLoginEnabled'
             self.v.update({'lock.vaultPresent': True, 'lock.authdbEnabled': on, 'lock.autoLoginEnabled': not on})
 

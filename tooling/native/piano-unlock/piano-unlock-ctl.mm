@@ -597,8 +597,8 @@ int main(int argc, char **argv) {
                 return 1;
             }
             std::string canonical = patternToCanonicalString(normNodes);
+            if (newPatternShowsFirst(env)) env.defaultMode = "pattern";
             ok = encryptSlot(canonical, pass, user, hwUuid, "pattern", salt, iv, kDefaultPbkdf2Iters, env.patternSlot);
-            if (!env.pinSlot.enabled) env.defaultMode = "pattern";
             secureZeroString(canonical);
         }
         secureZeroString(pass);

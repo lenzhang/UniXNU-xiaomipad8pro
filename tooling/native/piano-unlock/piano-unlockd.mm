@@ -600,8 +600,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                 return errJson("invalid_pattern_format");
             }
             std::string canonical = patternToCanonicalString(normNodes);
+            if (newPatternShowsFirst(env)) env.defaultMode = "pattern";
             encOk = encryptSlot(canonical, pass, user, hwUuid, "pattern", salt, iv, iters, env.patternSlot);
-            if (!env.pinSlot.enabled) env.defaultMode = "pattern";
             secureZeroString(canonical);
         }
         secureZeroString(pass);
