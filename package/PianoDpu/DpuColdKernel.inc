@@ -173,7 +173,7 @@ void coldAction(bool wake)
       return;
     }
   } else {
-    if (gS.owner != SliceOwner::idle || gS.panelBusy || !gAsleep || gPanelUnsafe) {
+    if (gS.owner != SliceOwner::idle || gS.panelBusy || !gAsleep || gPanelUnsafe || gTimingHeld.hz) {
       IOLockUnlock(gLock);
       return;
     }
@@ -214,7 +214,7 @@ void coldAction(bool wake)
 bool displayWake()
 {
   if (gCold.phase == cold::Suspend::fault) return false;
-  if (gCold.phase != cold::Suspend::dark) return panelWake();
+  if (gCold.phase != cold::Suspend::dark) return panelWake() && (!gTimingHeld.hz || recoverTiming());
   ++gPanelWakes;
   const bool ok = !flipPresentationQuarantined() && reread("cold wake");
   if (!ok) {

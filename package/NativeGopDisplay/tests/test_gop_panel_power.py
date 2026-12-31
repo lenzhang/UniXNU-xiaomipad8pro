@@ -6,7 +6,13 @@ split: the two DSI links disagree after a completed 11/29. The backlight must st
 late: PianoDpu's worker sends 28/10 long after the request. The touch must stay parked until those commands are over.
 missed: one and two front porches missed at a wake. The same wake tries again and ends lit.
 never: no front porch at all. The display stays dark, the touch parked and the display online, and a later wake ends lit.
-normal: 20 sleep and wake cycles end lit with the touch released."""
+normal: 20 sleep and wake cycles end lit with the touch released.
+rate: 30 -> 120 Hz at the display-on is refused and so is the way back. The display goes dark, the panel's wake writes 120 Hz again and
+checks it as at a start, and the picture is back.
+fault: the same with a scan-out that really runs wrong. It stays dark, with one request per display-on, until a wake finds it right.
+split-rate: the same with two links that no longer agree. It stays dark.
+down: 120 -> 30 Hz of a dark display and the way back are refused. The next display-on lights it.
+mode: a refused change of the selected rate whose way back is refused too: the old rate's timing and panel group are written again."""
 
 from argparse import ArgumentParser
 import os
@@ -24,17 +30,27 @@ CASE = r'''
 #include "DpuModes.h"
 struct SliceArgsDouble {
     bool panel = true, directScanout = false, nightShift = false, panelEngines = false;
-    unsigned pcc = 0, ahbVote = 0;
+    unsigned pcc = 0, ahbVote = 0, refreshDb = 1, modeHz = 120;
     bool modesEnabled() const { return true; }
+    const char *idleRefusal(bool) const { return nullptr; }
 };
 #include "panel_power_fixture.h"
 
-#define CHECK(expr) do { if (!(expr)) { std::printf("FAIL %s line %d: %s\n", argv[1], __LINE__, #expr); std::exit(1); } } while (0)
+#define CHECK(expr) do { if (!(expr)) { std::printf("FAIL %s line %d: %s\n", argv[1], __LINE__, #expr); \
+    for (const auto &line : dpu::notes) std::printf("  %s\n", line.c_str()); std::exit(1); } } while (0)
 
 namespace dpu {
 @REREAD@
+@RATE@
 @SLEEP@
 @WAKE@
+@DISPLAYWAKE@
+// PianoDpuIdleDisplay(on): the worker's way back to 120 Hz, and the answer behind it.
+IOReturn idleDisplayOn()
+{
+  if (gS.idle.armed() && !gS.idle.broken() && gHz != idle::kHighHz) doIdleSwitch(idle::kHighHz, idle::Reason::displayOn);
+  return gTimingHeld.hz ? kIOReturnNotReady : kIOReturnSuccess;
+}
 IOReturn requestPanel(void *p1)
 {
   IOReturn answer = kIOReturnNotReady, *result = &answer;
@@ -55,13 +71,15 @@ void worker()
   IOLockUnlock(gLock);
   std::this_thread::sleep_for(std::chrono::milliseconds(workerDelayMs));
   if (!want && !touchParked) dcsWithTouchRunning = true;
-  const bool panelOk = want ? panelWake() : panelSleep();
+  const bool panelOk = want ? displayWake() : gAsleep || panelSleep();
   if (!want && !touchParked) dcsWithTouchRunning = true;
 @REPLY@
 }
 }  // namespace dpu
 
 @SETPOWER@
+
+@HOLDPANEL@
 
 void NativeGopDisplay::copyWorkerEdge()
 {
@@ -87,7 +105,7 @@ int main(int argc, char **argv)
 {
     using namespace dpu;
     const std::string mode = argv[1];
-    gIo = model::modeSwitchFixture();
+    static_cast<model::Dpu &>(gIo) = model::modeSwitchFixture();
     // The rate the engines keep: the dark rate, or a fixed one (the idle refresh rests at 60, 90 and 144 Hz).
     gHz = argc > 2 ? unsigned(std::atoi(argv[2])) : 30;
     if (gHz != 120) CHECK(!modes::switchTiming(gIo, gHz, {.fixedHz = gHz}).why);
@@ -101,7 +119,97 @@ int main(int argc, char **argv)
         d.run();
         w.join();
     };
-    if (mode == "normal") {
+    // The panel's wake that the display asked for itself.
+    const auto asked = [&] {
+        CHECK(d.fPanelPower.pending);
+        std::thread w(worker);
+        d.run();
+        w.join();
+    };
+    const auto isLit = [&] {
+        return d.lit && d.published && d.online && !touchParked && d.fPanelPower.canPresent() && gIo.lit() && !gPaused && !gStillHeld &&
+               !gQuarantined && gModeFailure == kIOReturnSuccess;
+    };
+    // Dark, attached, no flip and nothing asked for until the next display-on.
+    const auto isHeld = [&] {
+        return !d.lit && !d.published && d.online && !d.fPanelPower.offline && !d.fPanelPower.canPresent() && !d.fPanelPower.pending &&
+               d.fPanelNeedsWake && gPaused && !gQuarantined && gS.panelGate.admit(true, [](const char *) {});
+    };
+    if (mode == "rate" || mode == "fault" || mode == "split-rate") {
+        gS.idle.configure({.bits = 1, .darkHz = gHz, .darkIdleUsesConfiguredRate = true});
+        gS.idle.arm(nowMs());
+        gS.idle.applied(gHz);
+        edge(false);
+        CHECK(gAsleep && touchParked);
+        gIo.fault = mode == "rate" ? FaultIo::apart : FaultIo::wrongCadence;
+        notes.clear();
+        edge(true);
+        CHECK(!gAsleep && !d.lit && !d.published && gPaused);   // the panel is awake, no rate is verified, no lamp
+        CHECK(d.online && !gQuarantined);
+        CHECK(noted("no rate is verified") == 1 && !noted("written again and verified"));
+        if (mode == "rate") {
+            const size_t dcs = gIo.dcs.size();
+            asked();
+            CHECK(isLit() && gHz == 120 && modes::matchesScanout(gIo, readPath(gIo), 120));
+            CHECK(d.repairs == 1 && gIo.dcs.size() == dcs && !gIo.refused.size());
+            CHECK(noted("no rate is verified") == 1 && noted("written again and verified") == 1 && !noted("stays dark"));
+            CHECK(gS.idle.broken() || !gS.idle.armed());   // the idle refresh is off, as after its other failures
+            edge(false);
+            edge(true);
+            CHECK(isLit() && gHz == 120 && d.repairs == 1 && noted("written again and verified") == 1);
+        } else {
+            if (mode == "split-rate") gIo.fault = FaultIo::split;
+            asked();
+            CHECK(isHeld() && noted("stays dark") == 1 && !noted("and verified at the wake"));
+            // A wake that finds the links apart takes the display offline, as without a rate change before it: no further request.
+            for (unsigned again = 2; again < (mode == "fault" ? 4 : 3); ++again) {
+                edge(false);
+                CHECK(!d.lit && !d.published && gPaused);
+                edge(true);
+                CHECK(!d.lit && !d.published && gPaused && !d.fPanelPower.canPresent() && !d.fPanelPower.pending);
+                if (mode == "fault") CHECK(isHeld() && noted("stays dark") == again);
+                else CHECK(!d.online);
+            }
+            CHECK(noted("no rate is verified") == 1 && !d.repairs);
+            if (mode == "fault") {
+                gIo.fault = FaultIo::none;
+                edge(false);
+                edge(true);
+                CHECK(isLit() && gHz == 120 && d.repairs == 1 && noted("written again and verified") == 1);
+            }
+        }
+    } else if (mode == "down") {
+                gIo.fault = FaultIo::apart;
+        d.lit = d.published = false;   // the dark rate, after the lamps
+        CHECK(doIdleSwitch(30, idle::Reason::dark) == IdleOutcome::failed && gPaused && !gQuarantined);
+        gHz = 60;                      // the hold read the timing before it latched
+        edge(false);
+        CHECK(gAsleep && gPaused);
+        edge(true);
+        CHECK(isLit() && gHz == 120 && noted("no rate is verified") == 1 && noted("written again and verified") == 1);
+    } else if (mode == "mode") {
+        const unsigned old = gHz, next = old == 120 ? 90 : 120;
+        for (bool wrong : {false, true}) {
+            notes.clear();
+            gIo.fault = wrong ? FaultIo::wrongCadence : FaultIo::apart;
+            CHECK(doModeSwitch(next, old, false, true) == kIOReturnNotReady && gPaused && !gQuarantined);
+            CHECK(doModeSwitch(next, old, false, true) == kIOReturnNotReady && noted("no rate is verified") == 1);
+            d.holdPanel();   // applyDynamicMode
+            CHECK(!d.lit && !d.published);
+            asked();
+            if (wrong) {
+                CHECK(isHeld() && noted("stays dark") == 1);
+                gIo.fault = FaultIo::none;
+                edge(false);
+                edge(true);
+            }
+            CHECK(isLit() && gHz == old && modes::matchesScanout(gIo, readPath(gIo), old));
+            CHECK(noted("written again and verified") == 1 && d.repairs == 1u + wrong);
+            for (const auto &half : gIo.half) CHECK(half.b2 == modes::modeByHz(old)->b2 && half.b3 == modes::modeByHz(old)->b3);
+        }
+        gIo.fault = FaultIo::none;
+        CHECK(doModeSwitch(next, old, false, true) == kIOReturnSuccess && gHz == next);   // later changes work again
+    } else if (mode == "normal") {
         for (unsigned i = 0; i < 20; ++i) {
             edge(false);
             CHECK(gAsleep && touchParked && !d.lit && !gIo.lit());
@@ -201,6 +309,7 @@ def main():
         matching = 'IOService::serviceMatching(pianotouch::kServiceClass)', 'serviceMatchingDouble()'
         found = 'match ? IOService::copyMatchingService(match) : nullptr', 'match ? &touchService : nullptr'
         done = '\nvoid NativeGopDisplay::jobDoneAction('
+        holds = ' recoverTiming()   //' in dpu
         parts = {
             'RESULT': power,
             'REREAD': method(dpu, 'bool reread('),
@@ -210,6 +319,18 @@ def main():
                                '    IOLockUnlock(gLock);\n    return true;'),
             'REPLY': between(dpu, '\nvoid serve()', '    if (want >= 0 && gA.panel) {\n      IOLockLock(gLock);',
                              '    if (gA.refresh == kRefreshAuto &&'),
+            'RATE': '\n'.join([
+                method(dpu, 'struct HeldTiming {') + ' gTimingHeld;' if holds else 'struct { unsigned hz = 0; } gTimingHeld;',
+                *(method(dpu, name) for name in ('unsigned liveRate(', 'void holdTiming(') if holds),
+                method(dpu, 'IOReturn doModeSwitch('),
+                between(dpu, '\nuint32_t framePeriodUs(', 'uint32_t framePeriodUs(', '\n'),
+                *(method(dpu, name) for name in ('void idleAppliedLocked(', 'void idleDisableLocked(')),
+                between(dpu, '\nenum class IdleOutcome', 'enum class IdleOutcome', '\n'),
+                method(dpu, 'IdleOutcome doIdleSwitch('),
+                method(dpu, '__attribute__((noinline)) bool recoverTiming(') if holds else '',
+                method(dpu, 'void refreshPanelOptions(')]),
+            'DISPLAYWAKE': method((tree / 'package/PianoDpu/DpuColdKernel.inc').read_text(), 'bool displayWake('),
+            'HOLDPANEL': method(gop, 'void NativeGopDisplay::holdPanel(') if holds else 'void NativeGopDisplay::holdPanel() {}',
             'SETPOWER': method(gop, power + ' NativeGopDisplay::setPanelPower(').replace(*matching).replace(*found),
             'EDGE': between(gop, '\nvoid NativeGopDisplay::copyThread', '        if (fPanelPower.begin(on)) {',
                             '        auto &job = '),
@@ -226,8 +347,10 @@ def main():
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', temp,
                         '-I', tree / 'package/NativeGopDisplay/tests', '-I', tree / 'package/PianoDpu', source, '-o', binary], check=True)
         cases = [(name,) for name in ('split', 'late')]
-        cases += [(name, hz) for name in ('normal', 'missed', 'never') for hz in ('30', '60', '90', '120', '144')]
-        return max(subprocess.run([binary, *case]).returncode for case in cases)
+        cases += [(name, hz) for name in ('normal', 'missed', 'never', 'mode') for hz in ('30', '60', '90', '120', '144')
+                  if (name, hz) != ('mode', '30')]
+        cases += [('down', '120')] + [(name, hz) for name in ('rate', 'fault', 'split-rate') for hz in ('30', '60')]
+        return max([abs(subprocess.run([binary, *case], timeout=30).returncode) for case in cases])
 
 
 if __name__ == '__main__':

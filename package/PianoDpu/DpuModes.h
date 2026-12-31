@@ -102,6 +102,7 @@ struct ModeCall {
   bool runtime = false;
   bool dynamicReady = false;
   bool nativeReady = false; // the full Piano timing group is available
+  bool held = false;        // no rate is verified: PianoDpu holds the flips until a PianoDpuPanel wake has written the timing again
   unsigned previousHz = 0;  // runtime caller's last published rate
 };
 static_assert(sizeof(ModeCall) == 8 && __builtin_offsetof(ModeCall, previousHz) == 4, "PianoDpuMode call layout");

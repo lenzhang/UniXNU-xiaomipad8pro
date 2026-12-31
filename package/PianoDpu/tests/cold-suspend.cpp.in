@@ -85,6 +85,8 @@ bool dpOwnsDisplayResources() { return rig->fault == external; }
 uint64_t nowUs() { return rig->m.now; }
 uint64_t nowMs() { return nowUs() / 1000; }
 unsigned gHz = 30, gPanelWakes, gPanelWakeFails;
+struct { unsigned hz; } gTimingHeld;   // no rate change here
+bool recoverTiming() { return false; }
 void IODelay(unsigned us) { rig->m.delayUs(us); }
 uint32_t rd32(uintptr_t a)
 {

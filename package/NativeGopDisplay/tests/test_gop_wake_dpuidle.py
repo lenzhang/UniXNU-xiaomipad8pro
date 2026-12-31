@@ -64,6 +64,7 @@ int main()
     CHECK(restore > dpu && restore < indexOf(obj, "publishDisplayPower(true)"));
     CHECK(restore < indexOf(obj, "backlightCallout(true)"));
     CHECK(dpu < indexOf(obj, "publishDisplayPower(true)") && dpu < indexOf(obj, "backlightCallout(true)"));
+    CHECK(indexOf(obj, "holdPanel") < 0 && indexOf(obj, "queueScanoutRepair") < 0);
     // After the idle window the decision stays in the 120 Hz family: vtotal 2310, not the dark 9240.
     for (uint64_t t : {60000ull, 60500ull, 61200ull, 90000ull}) {
         const auto d = c.decide(t);

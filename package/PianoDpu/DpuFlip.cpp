@@ -925,6 +925,12 @@ void flipQuarantinePresentation()
   gFlipper.quarantine();
 }
 
+void flipHoldPresentation()
+{
+  gPanelPaused = true;
+  ++gPanelEpoch;
+}
+
 void flipRouteChanged()
 {
   gFlipper.routeChanged();

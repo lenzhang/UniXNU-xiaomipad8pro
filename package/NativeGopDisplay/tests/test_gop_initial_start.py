@@ -25,7 +25,7 @@ methods = ['static void publishPanelSizes(', 'bool NativeGopDisplay::start(', 'b
 job_done = driver.index('void NativeGopDisplay::jobDoneAction(')
 wake = driver.index('if (wake) {', job_done)
 idle_restore = driver.index('display->dpuIdleDisplay(true);', wake)
-mode_restore = driver.index('display->restoreDynamicMode();', wake)
+mode_restore = driver.index('display->restoreDynamicMode()', wake)
 power_publish = driver.index('display->publishDisplayPower(true);', wake)
 backlight = driver.index('display->backlightCallout(true);', wake)
 assert idle_restore < mode_restore < power_publish < backlight

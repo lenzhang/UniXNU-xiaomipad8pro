@@ -551,6 +551,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     if (call) {
       if (!call->runtime) ++hardwarePreflights;
       call->nativeReady = nativeReady;
+      call->held = held;
     }
     if (notReady) {
       --notReady;
@@ -590,6 +591,11 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     completed = notify_swap_done_gated(at<uint32_t>(swap, kSwapID), nullptr, nullptr, 0);
     return completed;
   }
+  void holdPanel()
+  {
+    assert(online && pauses == resumes + 1);   // before the worker goes on
+    ++holds;
+  }
   bool presentationOnline() const { return online; }
   struct SwapInfo {
     uint32_t swapID;
@@ -600,7 +606,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   gopframeinfo::Stats fFrameInfoStats;
   IOMFBSwapIORequest *fRelbufInfoSwap = nullptr;
   IOReturn completed = kIOReturnNotReady;
-  bool online = true;
+  bool online = true, held = false;
+  unsigned holds = 0;
   int status = kIOReturnUnsupported;
   unsigned reportedHz = 0, notReady = 0, calls = 0, cleanups = 0, width = 0, height = 0, timing = 0, timingCount = 0;
   unsigned hardwarePreflights = 0, refusedHz = 0;
@@ -1215,6 +1222,14 @@ void testInternalDisplayOpen()
     return static_cast<NativeGopDisplay *>(owner)->restoreDynamicMode();
   }, &d) == kIOReturnSuccess);
   assert(d.refusedHz == 90 && d.fRefreshHz == 120 && d.current() == 1000 && d.online);
+  // A change and its way back that both failed their check: the old rate stays selected and the panel's wake is asked for, once.
+  d.status = kIOReturnNotReady;
+  d.held = d.fVblankArmed = true;
+  assert(d.set_digital_out_mode(100, 1002) == kIOReturnSuccess && d.refusedHz == 144);
+  assert(d.fRefreshHz == 120 && d.current() == 1000 && d.online && d.holds == 1 && !d.fVblankArmed);
+  d.held = false;
+  assert(d.set_digital_out_mode(100, 1002) == kIOReturnSuccess && d.holds == 1);
+  d.status = kIOReturnAborted;
   // The words the framework reads need the whole block.
   unsigned char block[gopmodes::kOutModeSize];
   assert(d.get_block(nullptr, 0x41, 0, nullptr, 0, block, sizeof block - 1) == kIOReturnBadArgument);

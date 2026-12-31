@@ -475,6 +475,11 @@ bool gAsleep, gEnginesStopped, gRefreshBroken, gPanelBroken, gPanelUnsafe, gPccB
 bool gNightShiftVerified;
 pcc::Replay gNightShiftReplay;
 IOReturn gModeFailure = kIOReturnSuccess;
+// A rate change and its way back that both failed their check (W-462): the rate the panel's wake writes again, 0: none.
+struct HeldTiming {
+  unsigned hz = 0;
+  bool nativeModes = false, vfpFamily = false;   // the group the rate was selected from (modes::Options)
+} gTimingHeld;
 panel::Fetch gPanelFetch;
 unsigned gHz = 120;
 uint32_t gInitialWindowRetries;
@@ -797,7 +802,7 @@ void pccUpdate(bool force, const char *why)
 void nightShiftUpdateLocked(bool replay, const char *why, uint32_t timeoutUs = 60000)
 {
   if (replay) gNightShiftReplay.require();
-  if (gPccBroken || gDisplayOff || gAsleep || gPanelUnsafe || flipPresentationQuarantined()) return;
+  if (gPccBroken || gDisplayOff || gAsleep || gPanelUnsafe || gTimingHeld.hz || flipPresentationQuarantined()) return;
   IOLockLock(gLock);
   const bool blankRequested = gS.nightShiftPower == 0;
   const pcc::NightShift state = gS.nightShift;
@@ -856,10 +861,37 @@ void nightShiftUpdate(bool replay, const char *why)
   IOLockUnlock(flipLock);
 }
 
+// The rate the timing words of both links give, `otherwise` when they give none.
+unsigned liveRate(unsigned otherwise)
+{
+  const LivePath live = readPath(gIo, gA.ahbVote == 1);
+  if (!live.ok) return otherwise;
+  const modes::LinkLive words[] = {modes::readTiming(gIo, live.link[0], 0), modes::readTiming(gIo, live.link[1], 1)};
+  if (const unsigned hz = modes::classify(words).hz) return hz;
+  const unsigned vt = live.link[0].vtotal;
+  return vt && modes::kFamilyLinesPerSecond % vt == 0 && modes::vfpRate(modes::kFamilyLinesPerSecond / vt)
+             ? modes::kFamilyLinesPerSecond / vt : otherwise;
+}
+
+// Neither a new rate nor the old one could be verified (caller holds the flip transaction lock). That says nothing against the memory the
+// pipes read: every window stays pinned and the flips wait, as under a sleeping panel, until the panel's wake has written the timing again
+// (recoverTiming). Without panel power control no wake would ever come here: off for the boot.
+void holdTiming(const HeldTiming &selected)
+{
+  if (!gA.panel) {
+    flipQuarantinePresentation();
+    return;
+  }
+  gTimingHeld = selected;
+  flipHoldPresentation();
+  note("mode: no rate is verified: the display goes dark until its wake has written %u Hz again and checked it as at a start", selected.hz);
+}
+
 IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool nativeModes)
 {
   const bool runtime = previousHz != 0;
   if (flipPresentationQuarantined()) return kIOReturnOffline;
+  if (gTimingHeld.hz) return kIOReturnNotReady;
   if (gModeFailure != kIOReturnSuccess) return gModeFailure;
   const bool panelUnavailable = gAsleep || gEnginesStopped || gPanelUnsafe || gDisplayOff;
   const bool colorDeferred = gA.nightShift && !gNightShiftVerified && gNightShiftReplay.pending && !gPccBroken;
@@ -916,9 +948,12 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
   const auto outcome = modes::outcome(r);
   const bool storeFreeRefusal = nativeModes && runtime && r.why && !r.timingTouched &&
                                 !r.clockUnsafe && r.from == previousHz;
-  if ((runtime && outcome == modes::ModeOutcome::unverified && !storeFreeRefusal) ||
-      (preparePair && r.reverted && r.restoreWhy))
+  if (runtime && outcome == modes::ModeOutcome::unverified && !storeFreeRefusal && !r.clockUnsafe) {
+    holdTiming({.hz = previousHz, .nativeModes = nativeModes});
+    gHz = liveRate(gHz);   // the panel's own commands wait for this timing's front porch
+  } else if ((runtime && outcome == modes::ModeOutcome::unverified && !storeFreeRefusal) || (preparePair && r.reverted && r.restoreWhy)) {
     flipQuarantinePresentation();
+  }
   if (outcome == modes::ModeOutcome::committed || outcome == modes::ModeOutcome::rolledBack) {
     gHz = outcome == modes::ModeOutcome::committed ? hz : r.from;
     flipSetFramePeriodUs(gHz == modes::kInheritedModeHz ? 0 : (1000000u + gHz - 1) / gHz);
@@ -961,7 +996,7 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
     if (nativeModes && outcome == modes::ModeOutcome::rolledBack) return kIOReturnAborted;
     if (runtime || r.reverted) {
       gModeFailure = outcome == modes::ModeOutcome::rolledBack ? kIOReturnAborted : kIOReturnOffline;
-      return gModeFailure;
+      return gTimingHeld.hz ? kIOReturnNotReady : gModeFailure;
     }
     return kIOReturnUnsupported;
   }
@@ -1114,16 +1149,11 @@ IdleOutcome doIdleSwitch(unsigned hz, idle::Reason why)
   };
   const modes::Result r = modes::switchRuntime(gIo, hz, options, flipInvalidateCleanEpochs, replay);
   const modes::ModeOutcome outcome = modes::outcome(r);
-  if (r.timingTouched && outcome == modes::ModeOutcome::unverified) flipQuarantinePresentation();
-  // An unverified outcome leaves the rate unknown: read it back from the live timing (0 when it is no family rate).
+  if (r.timingTouched && outcome == modes::ModeOutcome::unverified) holdTiming({.hz = idle::kHighHz, .vfpFamily = true});
+  // An unverified outcome leaves the rate unknown: read it back from the live timing.
   unsigned now = !r.why ? hz : outcome == modes::ModeOutcome::rolledBack ? r.from : from;
-  if (r.timingTouched && outcome == modes::ModeOutcome::unverified) {
-    const LivePath live = readPath(gIo, gA.ahbVote == 1);
-    const unsigned vt = live.ok ? live.link[0].vtotal : 0;
-    now = vt && modes::kFamilyLinesPerSecond % vt == 0 && modes::vfpRate(modes::kFamilyLinesPerSecond / vt)
-              ? modes::kFamilyLinesPerSecond / vt : from;
-  }
-  if (!flipPresentationQuarantined()) flipStillResume(now == idle::kHighHz ? now : 0);
+  if (r.timingTouched && outcome == modes::ModeOutcome::unverified) now = liveRate(from);
+  if (!gTimingHeld.hz && !flipPresentationQuarantined()) flipStillResume(now == idle::kHighHz ? now : 0);
   if (outcome != modes::ModeOutcome::unverified) flipSetFramePeriodUs(framePeriodUs(now));   // under the lock: the next latch waits
   IOLockUnlock(flipLock);
   const uint32_t us = uint32_t(nowUs() - t0);
@@ -1280,7 +1310,7 @@ void darkIdleStep()
 uint64_t idleStep()
 {
   darkIdleStep();
-  if (gIdleRefusal || gAsleep || gEnginesStopped || gPanelUnsafe) return 0;
+  if (gIdleRefusal || gAsleep || gEnginesStopped || gPanelUnsafe || gTimingHeld.hz) return 0;
   uint64_t now = nowMs();
   IOLockLock(gLock);
   if (!gS.idle.armed()) {
@@ -1349,7 +1379,7 @@ uint64_t idleStep()
 // A mode call while the idle refresh holds a lower rate: back to 120 Hz first (the mode call verifies the published rate).
 void idleRestoreForModeCall()
 {
-  if (gIdleRefusal || !gS.idle.armed() || gHz == idle::kHighHz) return;
+  if (gIdleRefusal || !gS.idle.armed() || gHz == idle::kHighHz || gTimingHeld.hz) return;
   for (unsigned k = 0; k < 3 && gHz != idle::kHighHz; ++k)
     if (const IdleOutcome o = doIdleSwitch(idle::kHighHz, idle::Reason::mode); o != IdleOutcome::retry && o != IdleOutcome::rolledBack)
       break;
@@ -1540,7 +1570,7 @@ void registerIdleSysctls()
 IOReturn requestMode(uintptr_t hz, unsigned *verified, modes::ModeCall *call)
 {
   const bool runtime = call && call->runtime;
-  if (call) call->dynamicReady = call->nativeReady = false;
+  if (call) call->dynamicReady = call->nativeReady = call->held = false;
   if (verified) *verified = 0;
   if (!gA.modesEnabled() || (runtime && !modes::selectableRate(call->previousHz, gA.nativeRefresh)) ||
       !modes::admitsRate(hz, gA.modeHz, runtime, gA.nativeRefresh))
@@ -1615,6 +1645,7 @@ IOReturn requestMode(uintptr_t hz, unsigned *verified, modes::ModeCall *call)
     call->dynamicReady = gS.dynamicReady;
     call->nativeReady = gS.nativeReady;
   }
+  if (call) call->held = gTimingHeld.hz != 0;
   if (verified && (status == kIOReturnSuccess || status == kIOReturnAborted)) *verified = gHz;
   gS.owner = SliceOwner::idle;
   IOLockWakeup(gLock, &gS, false);
@@ -1649,6 +1680,7 @@ void logPanel(const char *what, const panel::Result &r)
 // The options of the next transition, from machdep.piano_dpu_panel (live).
 void refreshPanelOptions()
 {
+  if (gTimingHeld.hz) gHz = liveRate(gHz);   // the last timing may have latched after it was given up
   const unsigned mode = __atomic_load_n(&gPanelMode, __ATOMIC_RELAXED);
   gPanelOptions.fullLatch = !(mode & kPanelModeLegacyLatch);
   gPanelOptions.powerRead = (mode & kPanelModeRead) != 0;
@@ -1773,7 +1805,7 @@ bool panelSleep()
   if (!flipPanelBegin(gA.directScanout)) return false;
   const LivePath live = readPath(gIo, gA.ahbVote == 1);
   if (!live.ok || live.ctl != gPath.ctl) {
-    flipPanelEnd(false);
+    flipPanelEnd(gTimingHeld.hz);
     note("panel: sleep refused: scanout path changed (%s, ctl%d)", live.why, live.ctl);
     return false;
   }
@@ -1793,7 +1825,7 @@ bool panelSleep()
     gPanelUnsafe = !r.safeAwake && !r.restored;
     note("panel: sleep off for this boot");
   }
-  flipPanelEnd(gAsleep || gPanelUnsafe);
+  flipPanelEnd(gAsleep || gPanelUnsafe || gTimingHeld.hz);
   publish();
   return r.ok;
 }
@@ -1849,7 +1881,54 @@ bool panelWake()
   gPanelBroken = !ok;
   gPanelUnsafe = !scanout;
   if (ok && gA.pcc) pccUpdate(true, "re-applied at the wake");
-  flipPanelEnd(gPanelUnsafe);
+  flipPanelEnd(gPanelUnsafe || gTimingHeld.hz);
+  publish();
+  return ok;
+}
+
+// The panel's wake after holdTiming, the backlight still off: the selected rate's timing is written once, also when it reads back so, and
+// checked as at a start: five windows of four frames, each link by itself, up to three times. When that
+// passes the scan-out is in the state every rate change starts from and the flips go on. When it does not, the display stays dark and the
+// next display-on comes here again. The idle refresh stays off as after its other failures.
+__attribute__((noinline)) bool recoverTiming()   // its frame is not the worker's
+{
+  const HeldTiming held = gTimingHeld;
+  IOLock *flipLock = flipTransactionLock();
+  if (!flipLock || (held.hz > gHz && voteScanoutDdr(held.hz) != kIOReturnSuccess)) return false;
+  const modes::Options options{.db = refresh::Db(gA.refreshDb), .hwGatedAhb = gA.ahbVote == 1, .fixedHz = gA.modeHz, .runtime = true,
+                               .nativeModes = held.nativeModes, .vfpFamily = held.vfpFamily, .initialCadence = true, .recover = true};
+  const unsigned slowest = gHz && gHz < held.hz ? gHz : held.hz;
+  const auto replay = [slowest] {
+    if (!gA.nightShift) return modes::ColorReplay::verified;
+    return modes::replayModePcc(gIo, readPath(gIo, gA.ahbVote == 1), gNightShiftLast, modes::frameBudgetUs(slowest));
+  };
+  IOLockLock(flipLock);
+  const modes::Result r = modes::switchRuntime(gIo, held.hz, options, flipInvalidateCleanEpochs, replay);
+  if (r.clockUnsafe) flipQuarantinePresentation();
+  gHz = r.why ? liveRate(gHz) : held.hz;
+  const bool ok = reread("the timing was written again") && !r.why;
+  if (ok) {
+    gTimingHeld = {};
+    gModeFailure = kIOReturnSuccess;
+    flipSetFramePeriodUs(gHz == modes::kInheritedModeHz ? 0 : (1000000u + gHz - 1) / gHz);
+    flipStillResume(gHz);
+  }
+  IOLockUnlock(flipLock);
+  unsigned whole, frac;
+  milliHz(r.rate.milliHz, &whole, &frac);
+  if (ok)
+    note("mode: %u Hz written again and verified at the wake, both links %u.%03u Hz (%u/%u frames); the display goes on", gHz, whole, frac,
+         r.rate.frames[0], r.rate.frames[1]);
+  else
+    note("mode: %u Hz written again at the wake, not verified: %s (%u.%03u Hz, %u/%u frames); the display stays dark, the next display-on "
+         "tries again", held.hz, r.why ? r.why : "the path did not read back", whole, frac, r.rate.frames[0], r.rate.frames[1]);
+  if (ok) {
+    ++gSwitches;
+    IOLockLock(gLock);
+    idleAppliedLocked(gHz, nowMs());
+    IOLockUnlock(gLock);
+    flipPanelEnd(false);
+  }
   publish();
   return ok;
 }
@@ -1979,12 +2058,12 @@ void serve()
     const refresh::Policy::Decision d0 = gS.policy.decide(now, gS.idle.pen.steady());
     const bool autoRefresh = gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && !gPanelUnsafe && !gDisplayOff;
     const bool colorRetry = gA.nightShift && !gPccBroken && !gDisplayOff && !gAsleep && !gPanelUnsafe &&
-                            !flipPresentationQuarantined();
+                            !gTimingHeld.hz && !flipPresentationQuarantined();
     if (autoRefresh && d0.nextMs && d0.nextMs < due) due = d0.nextMs;
     if (autoRefresh && d0.hz != gHz && gRefreshRetryMs > now && gRefreshRetryMs < due) due = gRefreshRetryMs;
     if (colorRetry && gNightShiftReplay.due && gNightShiftReplay.due < due) due = gNightShiftReplay.due;
     bool idleNow = false;   // the idle refresh wants another rate now (idleStep below), or at its next decision time
-    if (!gIdleRefusal && !gAsleep && !gEnginesStopped && !gPanelUnsafe && gS.idle.armed()) {
+    if (!gIdleRefusal && !gAsleep && !gEnginesStopped && !gPanelUnsafe && !gTimingHeld.hz && gS.idle.armed()) {
       const idle::Controller::Decision di = gS.idle.decide(now);
       const unsigned want = gS.idle.broken() ? (gIdleRecover ? idle::kHighHz : gHz) : di.hz;
       if (want != gHz) {
@@ -2075,18 +2154,19 @@ void serve()
     }
     if (want >= 0 && gA.panel) {
       IOLockLock(gLock);
-      // A wake that never reached the panel leaves it asleep over a sound scan-out. That is no fault: the gate stays open for the next one.
-      const bool stillAsleep = want && !panelOk && gAsleep && !gPanelUnsafe && !flipPresentationQuarantined();
-      if (want && !panelOk && !stillAsleep) gS.panelGate.latchFallback();
+      // A wake that never reached the panel leaves it asleep over a sound scan-out, and one whose timing is not verified leaves it dark with
+      // the flips held. That is no fault: the gate stays open for the next one.
+      const bool stillDark = want && !panelOk && (gAsleep || gTimingHeld.hz) && !gPanelUnsafe && !flipPresentationQuarantined();
+      if (want && !panelOk && !stillDark) gS.panelGate.latchFallback();
       if (!gS.panelGate.fallback) {
         gS.panelGate.ready = !gPanelBroken;
-        gS.panelGate.wakePending = gPanelBroken && !want;
+        gS.panelGate.wakePending = gPanelBroken && (!want || stillDark);
       }
       // Offline: this wake left the flips paused (split or stopped scan-out, panel still asleep), so nothing may light the
-      // panel. IOError on a wake: the panel missed a command over verified scan-out, backlight-only power goes on. NotReady: still asleep,
+      // panel. IOError on a wake: the panel missed a command over verified scan-out, backlight-only power goes on. NotReady: still dark,
       // NativeGopDisplay keeps the lamps off, the touch parked and its display attached, and asks again at the next display-on.
       const bool dark = want && (flipPanelPaused() || flipPresentationQuarantined());
-      gS.panelResult = panelOk ? kIOReturnSuccess : stillAsleep ? kIOReturnNotReady : dark ? kIOReturnOffline : kIOReturnIOError;
+      gS.panelResult = panelOk ? kIOReturnSuccess : stillDark ? kIOReturnNotReady : dark ? kIOReturnOffline : kIOReturnIOError;
       gS.panelDone = true;
       IOLockWakeup(gLock, &gS.panelDone, false);
       IOLockUnlock(gLock);
@@ -2447,11 +2527,12 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
       if (status == kIOReturnTimeout) ++gS.idleStats.displayOnTimeouts;
       gS.idleStats.lastDisplayOnWaitUs = uint32_t(nowUs() - t0);
     }
+    if (on && gTimingHeld.hz) status = kIOReturnNotReady;   // nothing may light the panel: NativeGopDisplay asks for its wake again
     const unsigned litHz = gS.idle.hz();
     IOLockUnlock(gLock);
     if (darkIdleBack) {
       gDarkIdle.leaveDone();
-      gDarkIdle.did("lit: display on, %u Hz before the backlight (%s)", litHz, status == kIOReturnSuccess ? "verified" : "the wait timed out");
+      gDarkIdle.did("lit: display on, %u Hz before the backlight (%s)", litHz, status == kIOReturnSuccess ? "verified" : status == kIOReturnNotReady ? "no rate is verified" : "the wait timed out");
     }
     *result = status;
     return true;

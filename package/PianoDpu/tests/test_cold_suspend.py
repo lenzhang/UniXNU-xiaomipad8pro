@@ -26,7 +26,7 @@ init = init.split('  thread_deallocate(t);')[1]
 functions = ''.join('bool ' + name + '()' + s.split('bool ' + name + '()')[1].split('\n}')[0] + '\n}\n'
                     for name in ('panelSleep', 'panelWake'))
 readback = s[s.index('bool reread(const char *after)'):s.index('bool doSwitch(')]
-night = s[s.index('void nightShiftUpdateLocked('):s.index('IOReturn doModeSwitch(')]
+night = s[s.index('void nightShiftUpdateLocked('):s.index('\n}\n', s.index('void nightShiftUpdate(bool replay, const char *why)\n{')) + 3]
 panel = g[g.index('bool NativeGopDisplay::setPanelPower('):]
 panel = panel[:panel.index('\n}') + 2]
 worker = g.split('        if (fPanelPower.begin(on)) {')[1].split('            if (fPanelPower.wakeComplete')[0]

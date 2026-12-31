@@ -41,6 +41,13 @@ struct PanelPower {
         wakeComplete = ready && wantedOn && !pending;
     }
 
+    // The panel is awake, but its scan-out is not verified after a rate change: nothing is presented, and its wake is asked for again, once.
+    void hold()
+    {
+        ready = wakeComplete = false;
+        pending = wantedOn;
+    }
+
     bool canPresent() const { return wantedOn && !pending && ready; }
 };
 

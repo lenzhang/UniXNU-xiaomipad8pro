@@ -27,16 +27,20 @@ struct NativeGopDisplay {
     bool fBacklightCallout = true;
     FakeGate *fModeGate = nullptr;
     FakePower fPanelPower;
+    bool fPanelHeld = false;
     std::vector<const char *> calls;
 
     void darkIdleLit() { calls.push_back("darkIdleLit"); }
     // PianoDpuIdleDisplay: the display change goes to the controller, and on returns once the panel runs 120 Hz again.
-    void dpuIdleDisplay(bool on)
+    bool dpuIdleDisplay(bool on)
     {
         calls.push_back(on ? "dpuIdleDisplay(true)" : "dpuIdleDisplay(false)");
         idle.display(on, nowMs);
         if (on) idle.applied(pianodpu::idle::kHighHz);
+        return true;
     }
+    void holdPanel() { calls.push_back("holdPanel"); }
+    void queueScanoutRepair(bool) { calls.push_back("queueScanoutRepair"); }
     int restoreDynamicMode() { calls.push_back("restoreDynamicMode"); return kIOReturnSuccess; }
     bool presentationOnline() const { return true; }
     const char *logTag() const { return ""; }

@@ -57,6 +57,7 @@ bool flipDirectBusy();             // caller holds flipTransactionLock()
 bool flipClearCursor();            // caller holds flipTransactionLock()
 bool flipPresentationQuarantined();
 void flipQuarantinePresentation();  // caller holds flipTransactionLock()
+void flipHoldPresentation();        // caller holds flipTransactionLock(); no flips until flipPanelEnd(false), as under a sleeping panel
 uint32_t flipPendingUnderruns(bool clear);   // underruns acknowledged by the interrupt handler
 
 // The panel worker calls these as a pair after the flip ladder has finished.

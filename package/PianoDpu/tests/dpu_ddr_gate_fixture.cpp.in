@@ -18,6 +18,7 @@ uint64_t clockMs = 100;
 bool gAsleep, gEnginesStopped, gPanelUnsafe, gPanelBroken, gDisplayOff, paused;
 bool gRefreshBroken, gNightShiftVerified, gPccBroken;
 IOReturn gModeFailure;
+struct { unsigned hz; } gTimingHeld;
 struct { bool pending; } gNightShiftReplay;
 unsigned gPanelWakes, gPanelWakeFails;
 uint64_t gRefreshRetryMs;

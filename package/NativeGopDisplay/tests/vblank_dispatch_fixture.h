@@ -298,6 +298,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     void observeTickets() {}
     bool pausePresentation(bool) { return modePaused = true; }
     void resumePresentation() { modePaused = false; }
+    void holdPanel() { assert(false); }
     void disconnectMode(gopmodes::Presentation) { assert(false); }
     IOReturn setPianoDpuMode(unsigned hz, unsigned &verified, pianodpu::modes::ModeCall *call)
     {

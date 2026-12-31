@@ -525,6 +525,8 @@ private:
     uint32_t chosenTimingID() const;
     void commitDynamicMode(unsigned index);
     void disconnectMode(gopmodes::Presentation);
+    void holdPanel();
+    bool fPanelHeld = false;   // work loop: from holdPanel to the next completed wake
     void closeModes();
     gopmodes::Presentation presentationState() const
     {
@@ -1007,7 +1009,7 @@ private:
     bool directProducerReady(const Job &);
     bool directSourcesCurrent(const Job &);
     bool directLeaseCurrent();
-    void __attribute__((noinline)) queueScanoutRepair();
+    void __attribute__((noinline)) queueScanoutRepair(bool always = false);
     bool __attribute__((noinline)) restoreDirect(bool keepCursor = false);
     bool __attribute__((noinline)) endDirectLease();
     bool __attribute__((noinline)) keepDirect(bool keepCursor = false);
@@ -1032,7 +1034,7 @@ private:
     bool fDpuPanel, fDpuSwaps, fDpuIdle;
     IOService *fDpuSlices;            // retained once found (the flip's fDpu is the copy thread's)
     const OSSymbol *fDpuSwapSymbol, *fDpuIdleDisplaySymbol, *fDpuActivitySymbol;
-    void dpuIdleDisplay(bool on);
+    bool dpuIdleDisplay(bool on);
     uint64_t fDpuSlicesLookupNext;
     uint32_t fColorCalls, fColorChanges, fColorSeen;
     uint32_t fColorFunction[kColorFunctions];
@@ -4687,17 +4689,19 @@ IOService *NativeGopDisplay::dpuService(bool now)
 // bounds the wait: 150 ms; from a 10 Hz dark rate, or behind a transaction still in flight, up to ~0.7 s), so the backlight
 // never lights a stretched frame; off only records it (the dark rate follows). Every
 // change is sent, whatever PianoDpu's state: it answers Unsupported at once when its idle refresh cannot run on this boot.
-void NativeGopDisplay::dpuIdleDisplay(bool on)
+// False: the display must stay dark (holdPanel).
+bool NativeGopDisplay::dpuIdleDisplay(bool on)
 {
     if (!fDpuIdle || !fDpuIdleDisplaySymbol)
-        return;
+        return true;
     IOService *dpu = dpuService(on);
     if (!dpu)
-        return;
+        return true;
     const IOReturn status = dpu->callPlatformFunction(fDpuIdleDisplaySymbol, false, reinterpret_cast<void *>(uintptr_t(on)), nullptr,
                                                       nullptr, nullptr);
     if (status == kIOReturnTimeout)
         GOPLOG("display on: PianoDpu's idle refresh was not back at 120 Hz within its wait; the backlight goes on anyway\n");
+    return status != kIOReturnNotReady;
 }
 
 // Every call: "piano-display-power" (PianoPolicy, PianoBacklight, PianoKeyboard read it), and on a change of it a property-change
@@ -6097,10 +6101,10 @@ void NativeGopDisplay::resumePresentation()
 }
 
 // The splash again from the current layers. Its Job stays out of jobDoneAction's frame.
-void NativeGopDisplay::queueScanoutRepair()
+void NativeGopDisplay::queueScanoutRepair(bool always)
 {
     Job repair;
-    if (fPipe.forcedRefreshJob(&repair) && gopgpu::needsRepair(fScanoutMap, true)) {
+    if (fPipe.forcedRefreshJob(&repair) && (gopgpu::needsRepair(fScanoutMap, true) || always)) {
         repair.gpuRepair = true;
         queueRefresh(repair);
     }
@@ -6127,16 +6131,22 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
         display->disconnectMode(gopmodes::Presentation::quarantined);
     if (wake) {
         display->darkIdleLit();   // piano-dark-idle: the drivers back at their lit state before the backlight
-        display->dpuIdleDisplay(true);   // PianoDpu's idle refresh learns the display is on: the panel back at 120 Hz before the backlight
-        const IOReturn restored = display->restoreDynamicMode();
+        const bool redraw = display->fPanelHeld;
+        display->fPanelHeld = false;
+        const bool verified = display->dpuIdleDisplay(true);   // PianoDpu's idle refresh learns the display is on: back at 120 Hz before the backlight
+        if (!verified)
+            display->holdPanel();
+        const IOReturn restored = verified ? display->restoreDynamicMode() : kIOReturnSuccess;
         if (restored != kIOReturnSuccess)
             IOLog("NativeGopDisplay%s: deferred display mode restore failed (%#x)\n", display->logTag(), restored);
-        if (display->presentationOnline()) {
+        if (display->presentationOnline() && !display->fPanelHeld) {   // neither rate change left it held
             display->publishDisplayPower(true);
             if (display->fModeGateAttached)
                 display->fModeGate->commandWakeup(&display->fPanelPower, false);
             if (display->fBacklightCallout)
                 display->backlightCallout(true);
+            if (redraw)   // a frame offered while the flips were held went to the boot framebuffer, not to the panel
+                display->queueScanoutRepair(true);
             if (!done)
                 display->swap_begin_gated();
         }
@@ -10068,11 +10078,13 @@ IOReturn NativeGopDisplay::applyDynamicMode(unsigned index)
     __atomic_store_n(&fTimedVblankStamp, 0ull, __ATOMIC_RELAXED);
     fTimedPhase.reset();
     const unsigned previousHz = __atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED);
+    bool held = false;
     __atomic_store_n(&fChosenMode, index, __ATOMIC_RELAXED);
     const IOReturn result = gopmodes::switchMode(index, previousHz, IOReturn(kIOReturnSuccess), IOReturn(kIOReturnAborted),
-        IOReturn(kIOReturnOffline), IOReturn(kIOReturnNotReady), [this, previousHz](unsigned hz, unsigned &verified) {
+        IOReturn(kIOReturnOffline), IOReturn(kIOReturnNotReady), [this, previousHz, &held](unsigned hz, unsigned &verified) {
             pianodpu::modes::ModeCall call{.runtime = true, .previousHz = previousHz};
             const IOReturn status = setPianoDpuMode(hz, verified, &call);
+            held = call.held;
             return status == kIOReturnBusy ? IOReturn(kIOReturnNotReady) : status;
         }, [this](unsigned selected) { commitDynamicMode(selected); },
         [this](gopmodes::Presentation state) { disconnectMode(state); }, fNativeModes);
@@ -10086,7 +10098,8 @@ IOReturn NativeGopDisplay::applyDynamicMode(unsigned index)
         if (refused) IOLog("NativeGopDisplay: the panel stays at %u Hz: %u Hz refused (PianoDpu's log has the reason)\n", now, refused);
     }
     if (presentationOnline()) {
-        if (rearmVblank && vblankReady()) vblankArm(true);
+        if (held) holdPanel();   // the old rate is wanted again, and is still to be verified
+        else if (rearmVblank && vblankReady()) vblankArm(true);
         resumePresentation();
     }
     return result;
@@ -10111,6 +10124,24 @@ void NativeGopDisplay::closeModes()
     fModeGate->commandWakeup(&fSwapTimeline, false);
     fModeGate->commandWakeup(&fModeActive, false);
     fModeGate->commandWakeup(&fPanelPower, false);
+}
+
+// PianoDpu could verify neither a new rate nor the old one and holds the flips. The display goes dark but stays attached, and the panel's
+// wake is asked for again: it writes the timing and checks it as at a start (PianoDpu's recoverTiming), and a pass ends as every wake does.
+// A refusal leaves the display as after a wake that was not sent: dark, and the next display-on asks again. This one request is made here
+// because the power key cannot make it: with a dark display PianoPolicy asks for a wake, and to macOS the display is on.
+void NativeGopDisplay::holdPanel()
+{
+    GOPLOG("no refresh rate is verified: the display goes dark and the panel's wake is asked for again\n");
+    fPanelHeld = true;
+    publishDisplayPower(false);
+    if (fBacklightCallout)
+        backlightCallout(false);
+    IOLockLock(fCopyLock);
+    fPanelNeedsWake = fPanelNeedsFull = true;
+    fPanelPower.hold();
+    IOLockWakeup(fCopyLock, &fSlot, true);
+    IOLockUnlock(fCopyLock);
 }
 
 void NativeGopDisplay::disconnectMode(gopmodes::Presentation state)
