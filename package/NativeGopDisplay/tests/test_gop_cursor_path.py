@@ -178,8 +178,8 @@ void NativeGopDisplay::testLeaseWait()
     }
     assert(mach_absolute_time() - started <= 20000 + 1000);   // the limit is the frame's, however many waits
     assert(waits.maxUs <= 20000 && waits.us <= 20000);
-    const bool job = c.failure == F::lockedRingBusy;
-    assert(waits.jobs == (job ? c.waits - (c.direct ? 0 : c.givenUp) : 0) && !waits.overtook && waits.expired == c.givenUp);
+    const bool byJob = c.failure == F::lockedRingBusy;
+    assert(waits.jobs == (byJob ? c.waits - (c.direct ? 0 : c.givenUp) : 0) && !waits.overtook && waits.expired == c.givenUp);
     assert(d.scratch.leaseStats.counter(unsigned(c.failure)) == unsigned(!c.direct));
     finish(d);
     if (c.direct) assert(d.restoreDirect());
