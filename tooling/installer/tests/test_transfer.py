@@ -4,6 +4,7 @@
 # Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, tests/installer/test_network.py and tests/image/test_tablet_assembly.py.
 # Changed: this repository's modules and pins, and the cases marked below.
 """Release files, Apple's members and the archives' key over a network that loses connections, ignores ranges or names no length."""
+import contextlib
 import errno
 import hashlib
 import http.client
@@ -26,6 +27,7 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+import macos_release  # noqa: E402
 import progress as shown_progress  # noqa: E402
 import transfer  # noqa: E402
 from transfer import apple_aea  # noqa: E402
@@ -338,6 +340,7 @@ class MemberDownload(unittest.TestCase):
         self.requested, self.failed, self.fail_from = [], [], None
         self.failure, self.failures = OSError('connection reset'), self.RETRIES
         self.server_sha256 = 's'
+        self.faults, self.said, self.repeated = {}, [], 0   # of the tablet; the status lines; the bytes fetched again
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.directory = Path(folder.name)
@@ -363,15 +366,16 @@ class MemberDownload(unittest.TestCase):
             self.shown.append(sample)
             if callback:
                 return callback(*sample)
-        fetch = dict(FETCH, download=observe) if observe else FETCH
         progress = transfer.Progress(show, 'download', self.member.get('compressed', self.member['bytes']))
+        self.log = io.StringIO()
         # run_path returns a copy of the module's globals: patch the ones its functions see.
-        with mock.patch.object(transfer, '_fetch_inputs', lambda: fetch), \
-                mock.patch.dict(FETCH['download'].__globals__, {'request': self.request, 'CHUNK': self.CHUNK,
-                                                                 'time': self.clock}), \
+        with mock.patch.object(transfer, '_fetch_inputs', lambda: FETCH), contextlib.redirect_stdout(self.log), \
+                mock.patch.dict(FETCH['download'].__globals__, {'request': self.request, 'CHUNK': self.CHUNK, 'time': self.clock,
+                                                                 **self.faults, **(dict(download=observe) if observe else {})}), \
                 mock.patch.multiple(apple_aea, RETRIES=self.RETRIES, time=self.clock):
-            final = transfer.download_member(self.source, self.member, self.directory, progress)
-        size = self.member.get('compressed', self.member['bytes'])
+            final = transfer.download_member(self.source, self.member, self.directory, progress,
+                                             status=lambda *said: self.said.append(said))
+        size = self.member.get('compressed', self.member['bytes']) + self.repeated
         self.assertEqual(self.shown[-1], ('download', size, size))
         return final
 
@@ -587,6 +591,185 @@ class MemberDownload(unittest.TestCase):
             images['Cryptex1,SystemOS'].write_bytes(b'plain')
             (cache / member['file']).unlink(missing_ok=True)
             member.update(plain_bytes=5, plain_sha256=hashlib.sha256(b'plain').hexdigest())
+
+
+class MemberPieces(MemberDownload):
+    """The same with the digests of the member's pieces in its pin, and a tablet that changes what it was given."""
+
+    def setUp(self):
+        super().setUp()
+        self.member['pieces'] = self.digests(self.content)
+
+    def digests(self, stored):
+        return [hashlib.sha256(stored[at:at + self.CHUNK]).hexdigest()[:32] for at in range(0, len(stored), self.CHUNK)]
+
+    def change(self, chunk, first=0, last=None):
+        """The storage changes bytes FIRST to LAST of CHUNK in the part."""
+        path = self.directory / 'm.bin.part'
+        data = bytearray(path.read_bytes())
+        start = chunk * self.CHUNK
+        for at in range(start + first, min(len(data), start + (self.CHUNK if last is None else last + 1))):
+            data[at] ^= 0x55
+        path.write_bytes(data)
+
+    def storage(self, *chunks):
+        """Before the Nth check of the whole the storage changes the chunk CHUNKS[N], if there is one."""
+        checks, finish = iter(chunks), FETCH['finish']
+
+        def changed(*args):
+            if (chunk := next(checks, None)) is not None:
+                self.change(chunk)
+            return finish(*args)
+        self.faults = dict(finish=changed)
+
+    def state(self):
+        return json.loads((self.directory / 'm.bin.part.json').read_text())
+
+    # As without the digests, but nothing is thrown away.
+
+    def test_a_member_that_cannot_inflate_is_fetched_again(self):
+        compressed = zlib.compress(self.content, wbits=-15)
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as ipsw:
+            ipsw.writestr('m.bin', self.content)
+        self.ipsw = archive.getvalue()
+        self.source['bytes'], self.data_at = len(self.ipsw), self.ipsw.index(compressed)
+        self.member['pieces'], self.repeated = self.digests(compressed), len(compressed)
+        (self.directory / 'm.bin.part').write_bytes(bytes(len(compressed)))
+        (self.directory / 'm.bin.part.json').write_text(json.dumps(dict(
+            path='m.bin', chunk=self.CHUNK, bytes=len(compressed), start=self.data_at, done=[0])))
+        self.assertEqual(self.download().read_bytes(), self.content)
+        self.assertEqual(self.requested, [0])
+        self.assertEqual([p.name for p in self.directory.iterdir()], ['m.bin'])
+        self.assertIn('1 pages of 4 KiB: 1 wrong as a whole, 1 blank', self.log.getvalue())
+
+    def test_a_resumed_member_that_fails_its_pin_starts_afresh(self):
+        self.fail_from = 6
+        with self.assertRaises(FETCH['Failed']):
+            self.download()
+        self.change(self.state()['done'][0], 7, 7)
+        lacks = set(range(self.CHUNKS)) - set(self.state()['done'])
+        again, self.fail_from, self.requested, self.repeated = self.state()['done'][0], None, [], self.CHUNK
+        self.assertEqual(self.download().read_bytes(), self.content)
+        self.assertEqual(sorted(self.requested), sorted(lacks | {again}))
+
+    # What a tablet does to the bytes.
+
+    def test_a_piece_that_arrives_wrong_is_never_written(self):
+        request, spoilt, written, write = self.request, [], [], os.pwrite
+
+        def corrupt(*args, **kwargs):
+            response = request(*args, **kwargs)
+            if len(args) > 1 and args[1] == self.data_at + 3 * self.CHUNK and 'compressed' in self.member and len(spoilt) < 2:
+                spoilt.append(True)
+                response.data = response.data[:100] + bytes([response.data[100] ^ 4]) + response.data[101:]
+            return response
+        self.request = corrupt
+        with mock.patch.object(os, 'pwrite', lambda fd, data, at: written.append(bytes(data)) or write(fd, data, at)):
+            self.assertEqual(self.download().read_bytes(), self.content)
+        self.assertEqual(sorted(self.requested), sorted([*range(self.CHUNKS), 3, 3]))
+        self.assertEqual(b''.join(sorted(written)), b''.join(sorted(self.content[at:at + self.CHUNK]
+                                                                   for at in range(0, len(self.content), self.CHUNK))))
+        log = self.log.getvalue()
+        self.assertEqual(log.count('PIECE m.bin 3: wrong on arrival'), 2)
+        self.assertIn('PIECE m.bin 3: right now; on arrival 1 bytes (1 bits) from 100 to 100 of 4096, in 1 pages of 4 KiB: '
+                      '0 wrong as a whole, 0 blank', log)
+        self.assertEqual(self.said, [])
+
+    def test_a_piece_that_never_arrives_right_ends_with_plain_words(self):
+        self.member['pieces'][3] = '0' * 32
+        with self.assertRaisesRegex(FETCH['Failed'], f'返回错误的数据.*returned wrong data {self.RETRIES} times'):
+            self.download()
+        self.assertEqual(self.requested.count(3), self.RETRIES)
+        self.assertNotIn(3, self.state()['done'])
+
+    def test_a_page_the_storage_changes_costs_its_piece_and_no_more(self):
+        for changed in ((4,), (4, 8), (4, 4), (2, 9, 5, 0)):
+            with self.subTest(changed=changed):
+                (self.directory / 'm.bin').unlink(missing_ok=True)
+                self.requested, self.said = [], []
+                self.storage(*changed)
+                sizes = [len(self.content[chunk * self.CHUNK:(chunk + 1) * self.CHUNK]) for chunk in changed]
+                self.repeated = sum(sizes)
+                self.assertEqual(self.download().read_bytes(), self.content)
+                self.assertEqual(self.requested[self.CHUNKS:], list(changed))
+                done = [sample[1] for sample in self.shown]
+                self.assertEqual(done, sorted(done))   # what the screen shows never goes back
+                self.assertEqual(self.said[-1], ('again', self.repeated, self.repeated, 'bytes'))
+                log = self.log.getvalue()
+                for chunk, size in zip(changed, sizes):
+                    self.assertIn(f'PIECE m.bin {chunk}: wrong when read back from the storage', log)
+                    self.assertRegex(log, rf'PIECE m\.bin {chunk}: right now; on the storage {size} bytes .* from 0 to {size - 1} of '
+                                          rf'{size}, in 1 pages of 4 KiB: 1 wrong as a whole, 0 blank')
+                self.assertEqual([p.name for p in self.directory.iterdir()], ['m.bin'])
+
+    def test_a_storage_that_goes_on_changing_pages_loses_nothing_that_is_right(self):
+        checks = FETCH['CHECKS']
+        self.storage(*[4] * checks)
+        with self.assertRaisesRegex(FETCH['Failed'], f'已 {checks} 次返回错误的数据.*重试.*returned wrong data {checks} times.*Try again') as caught:
+            self.download()
+        self.assertLess(len(str(caught.exception)), 420)   # setup_server.MAX_ERROR_DETAIL
+        self.assertEqual(self.requested[self.CHUNKS:], [4] * (checks - 1))
+        self.assertEqual((self.state()['done'], self.state()['wrong']), ([n for n in range(self.CHUNKS) if n != 4], [4]))
+        self.faults, self.requested, self.repeated = {}, [], 0
+        self.assertEqual(self.download().read_bytes(), self.content)
+        self.assertEqual(self.requested, [4])
+        self.assertIn('PIECE m.bin 4: right now; on the storage 4096 bytes', self.log.getvalue())
+
+    def test_bytes_that_were_wrong_in_memory_only_cost_nothing(self):
+        def cached(path):
+            data = bytearray(Path(path).read_bytes())
+            data[5000] ^= 1
+            yield bytes(data)
+        self.faults = dict(cached_blocks=cached)
+        with mock.patch.dict(FETCH['finish'].__globals__, self.faults), \
+                mock.patch.object(FETCH['finish'], '__defaults__', (cached,)):
+            self.assertEqual(self.download().read_bytes(), self.content)
+        self.assertEqual(sorted(self.requested), list(range(self.CHUNKS)))
+        self.assertIn('PIECE m.bin: all right on the storage, the wrong bytes were in memory only', self.log.getvalue())
+
+    def test_a_finished_member_is_kept_and_a_damaged_one_fetched_again(self):
+        final = self.directory / 'm.bin'
+        final.write_bytes(self.content)
+        self.download()
+        self.assertEqual(self.requested, [])
+        final.write_bytes(b'\xff' + self.content[1:])   # it was whole, and the storage changed it later
+        self.repeated = self.CHUNK
+        self.assertEqual(self.download().read_bytes(), self.content)
+        self.assertEqual(self.requested, [0])
+        final.write_bytes(self.content[1:])   # another size: not this member
+        self.requested, self.repeated = [], 0
+        self.assertEqual(self.download().read_bytes(), self.content)
+        self.assertEqual(sorted(self.requested), list(range(self.CHUNKS)))
+
+    def test_digests_of_another_layout_change_nothing(self):
+        self.member['pieces'].pop()
+        self.storage(4)
+        with self.assertRaisesRegex(FETCH['Failed'], 'CRC-32 .*removed, run again'):
+            self.download()
+        self.assertEqual(list(self.directory.iterdir()), [])
+
+    def test_the_installer_has_the_digests_of_this_macos(self):
+        _, members = transfer.apple_members(macos_release.build())
+        for component in transfer.ASSEMBLY:
+            member = members[component]
+            pieces = member.get('pieces', [])
+            self.assertEqual(len(pieces), -(-member['bytes'] // FETCH['CHUNK']) if member['file'].endswith('.aea') else 0, component)
+        self.assertFalse(any('pieces' in member for member in FETCH['pins']()['26C60']['members']))
+
+    def test_the_log_tells_damage_apart_and_shows_no_byte(self):
+        right = bytes(range(1, 256)) * 64 + b'\x01' * 64   # four pages
+        self.assertEqual(len(right), 4 * 4096)
+        blank = right[:4096] + bytes(4096) + right[8192:]
+        bits = sum(byte.bit_count() for byte in right[4096:8192])
+        self.assertEqual(FETCH['difference'](blank, right), f'4096 bytes ({bits} bits) from 4096 to 8191 of 16384, in 1 pages of 4 KiB: '
+                                                            '1 wrong as a whole, 1 blank')
+        cells = bytearray(right)
+        cells[10] ^= 1
+        cells[9000] ^= 0x80
+        self.assertEqual(FETCH['difference'](bytes(cells), right), '2 bytes (2 bits) from 10 to 9000 of 16384, in 2 pages of 4 KiB: '
+                                                                   '0 wrong as a whole, 0 blank')
+        self.assertIn('read again, they were right', FETCH['difference'](right, right))
 
 
 class Preflight(unittest.TestCase):
@@ -896,14 +1079,14 @@ class ChinaMirrorAndUsbOffline(unittest.TestCase):
         (folder / 'apple/26C1' / ('KernelCache.im4p' + transfer.RAW)).write_bytes(b'damaged')
         asked = []
 
-        def download(source, wanted, directory, jobs, progress, stop):
+        def obtain(source, wanted, directory, final, jobs, progress, stop, again):
             asked.append(wanted['file'])
             wanted['compressed'] = len(self.content)
             part = directory / (wanted['file'] + '.part')
             part.write_bytes(self.content)
-            return part
+            return part, hashlib.sha256(part.read_bytes()).hexdigest()
 
-        fetch = dict(download=download, finish=lambda wanted, part, final: (part, hashlib.sha256(part.read_bytes()).hexdigest()))
+        fetch = dict(obtain=obtain)
         with mock.patch.object(transfer, '_iter_cache_folders', lambda **kwargs: [folder]), \
                 mock.patch.object(transfer, '_fetch_inputs', lambda: fetch):
             got = transfer.download_member({'build': '26C1'}, member, out, transfer.Progress(None, 'update', len(self.content)))

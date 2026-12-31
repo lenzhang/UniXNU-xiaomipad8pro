@@ -12,7 +12,8 @@ Only the members the build uses are downloaded (about 14 GB of the 26 GB IPSW). 
 member, the IPSW URL and size, the ZIP entry, its size, CRC-32 and the SHA-256 of its content. A member is downloaded in chunks
 over several connections into NAME.part (the chunks done are recorded in NAME.part.json, so an interrupted run resumes where it
 stopped), checked against the ZIP CRC-32 and the pinned SHA-256, and only then renamed to NAME. A member already present with its
-pinned hash is skipped.
+pinned hash is skipped. Where a pin has the digests of the chunks (tooling/repro/pin-pieces.py), each is checked as it arrives, and a
+member that turns out wrong as a whole loses only its wrong chunks (obtain()).
 
 An Apple Encrypted Archive member (*.aea) is decrypted beside it on this host (tooling/linux-build/apple_aea.py; no macOS tools): the
 FCS key its metadata names is fetched from Apple once and kept in CACHE/BUILD/keys/, and the plain image's SHA-256 is pinned too.
@@ -46,11 +47,21 @@ PINS = REPO / 'tooling/repro'
 CHUNK = 32 << 20
 READ = 256 << 10   # match transfer.py
 SMALL = 64 << 20
+PAGE = 4096
+CHECKS = 5   # obtain(): of the whole member in one run, with the wrong chunks fetched again after each that fails
 _DEFAULT_OPENER = OPENER = urllib.request.build_opener(apple_aea.AppleRedirect()).open
 
 
 class Failed(Exception):
     pass
+
+
+class Damaged(Failed):
+    """The member is not the pinned one as a whole, and its pin can tell which chunks are wrong."""
+
+
+class WrongChunk(OSError):
+    """A chunk that is not the pinned one: persistent() asks for it again like for one that was lost."""
 
 
 # --- HTTP -------------------------------------------------------------------------------------------
@@ -70,8 +81,9 @@ def head(url):
         return int(response.headers['Content-Length']), response.headers.get('x-amz-meta-digest-sha256')
 
 
-def get_range(url, start, end, total=None, progress=None, stop=None):
-    """Bytes START to END. PROGRESS(count) hears of what has arrived; STOP, an Event, ends the request at its next read."""
+def get_range(url, start, end, total=None, progress=None, stop=None, check=None):
+    """Bytes START to END. PROGRESS(count) hears of what has arrived; STOP, an Event, ends the request at its next read. CHECK(data)
+    raises an OSError for data to ask for again."""
     def go_on():
         if stop and stop.is_set():
             raise Failed('download interrupted')
@@ -89,6 +101,8 @@ def get_range(url, start, end, total=None, progress=None, stop=None):
                     progress(len(data))
         if len(data) != end - start + 1:
             raise OSError('short range response')
+        if check:
+            check(data)
         return data
 
     try:
@@ -176,8 +190,10 @@ def data_start(url, header, method, total, stop=None):
 def pins(directory=PINS):
     """{build: source} of every pins*.json; a source holds the IPSW's url, bytes, build and identity, and its members."""
     sources = {}
-    for path in sorted(directory.glob('pins*.json')):
-        data = json.loads(path.read_text())
+    documents = [json.loads(path.read_text()) for path in sorted(directory.glob('pins*.json'))]
+    # By content: pins.json names the build of one of the others again, and only that one has the chunks' digests.
+    pieces = {pin['sha256']: pin['pieces'] for data in documents for pin in data['members'] if 'pieces' in pin}
+    for data in documents:
         ipsw = data['ipsw']
         members = []
         for pin in data['members']:
@@ -185,6 +201,8 @@ def pins(directory=PINS):
             member.update(source=ipsw['build'], bytes=pin['size'])
             if plain := pin.get('decrypted'):
                 member.update(plain=plain['file'], plain_bytes=plain['size'], plain_sha256=plain['sha256'])
+            if (found := pieces.get(pin['sha256'])) and found['bytes'] == CHUNK:
+                member['pieces'] = found['sha256_128'].split()
             members.append(member)
         sources[ipsw['build']] = dict(url=ipsw['url'], bytes=ipsw['size'], build=ipsw['build'], identity=ipsw['identity'],
                                       server_sha256=ipsw['server_sha256'], members=members)
@@ -239,9 +257,99 @@ def remember(path, sha256):
         json.dumps({'bytes': stat.st_size, 'mtime_ns': stat.st_mtime_ns, 'sha256': sha256}) + '\n')
 
 
+def digest128(data):
+    return hashlib.sha256(data).hexdigest()[:32]
+
+
+def chunk_digests(member):
+    """The pinned digests of MEMBER's chunks once it is located, or None."""
+    pieces = member.get('pieces')
+    return pieces if pieces and len(pieces) == (member['compressed'] + CHUNK - 1) // CHUNK else None
+
+
+def difference(wrong, right):
+    """How WRONG differs from RIGHT, for the log and without a byte of either: a weak memory cell leaves single bits, a stray or lost
+    write whole pages, one that was never written blank ones. (Of two unrelated pages about 16 bytes agree.)"""
+    count = bits = pages = whole = blank = 0
+    first = last = None
+    for at in range(0, len(right), PAGE):
+        page = wrong[at:at + PAGE]
+        if page == right[at:at + PAGE]:
+            continue
+        other = int.from_bytes(page) ^ int.from_bytes(right[at:at + PAGE])
+        marks = other.to_bytes(PAGE)[-len(page):]
+        here = len(page) - marks.count(0)
+        if first is None:
+            first = at + len(page) - len(marks.lstrip(b'\0'))
+        last = at + len(marks.rstrip(b'\0')) - 1
+        count, bits, pages = count + here, bits + other.bit_count(), pages + 1
+        whole += here >= len(page) * 15 // 16
+        blank += not any(page)
+    if not pages:
+        return 'no difference any more: read again, they were right'
+    return (f'{count} bytes ({bits} bits) from {first} to {last} of {len(right)}, in {pages} pages of 4 KiB: {whole} wrong as a whole, '
+            f'{blank} blank')
+
+
+def forget_pages(fd):
+    """What is read of the written file FD next comes from the storage, not from memory. Its own pages are dropped, but on the tablet
+    that is not enough: the filesystem is on a loop device, which reads the partition through a cache of its own (loop.c without
+    direct I/O). Only the kernel's switch for all clean pages reaches that one (Linux, root)."""
+    if hasattr(os, 'posix_fadvise'):
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    for value in '41':   # 4: no line in the kernel's log for each 1
+        try:
+            with open('/proc/sys/vm/drop_caches', 'w') as switch:
+                switch.write(value)
+        except OSError:
+            return
+
+
+def stored_blocks(path):
+    """The chunks of the file PATH from the storage. Each passes through the same little memory: where some of 24 GB is bad, a file of 10
+    GiB that stays cached, twice, meets it every time."""
+    with open(path, 'rb') as stream:
+        os.fsync(stream.fileno())
+        forget_pages(stream.fileno())
+        while block := stream.read(CHUNK):
+            yield block
+            forget_pages(stream.fileno())
+
+
+def cached_blocks(path):
+    with open(path, 'rb') as stream:
+        while block := stream.read(16 << 20):
+            yield block
+
+
+def read_back(member, part, stop=None):
+    """The chunks of PART which the storage gives back wrong."""
+    wrong = []
+    for index, (pinned, chunk) in enumerate(zip(chunk_digests(member), stored_blocks(part), strict=True)):
+        if stop and stop.is_set():
+            raise Failed('download interrupted')
+        if digest128(chunk) != pinned:
+            wrong.append(index)
+    return wrong
+
+
+def write_state(path, state):
+    temporary = path.with_name(path.name + '.new')
+    temporary.write_text(json.dumps(state))
+    os.replace(temporary, path)
+
+
+def unreliable(member):
+    """What the user is told once fetching again did not help."""
+    count = member['wrong']
+    return Failed(f'这台平板的内存或存储已 {count} 次返回错误的数据（{member["file"]}），重新下载出错的部分后仍然如此。正确的部分都已保留：'
+                  f'点“重试”会从这里继续，不会从头下载。 / This tablet\'s memory or storage returned wrong data {count} times '
+                  f'({member["file"]}), also after the wrong parts were downloaded again. What is right is kept: Try again goes on from here')
+
+
 def download(source, member, directory, jobs, progress=None, stop=None):
     """The member's stored bytes into NAME.part, chunk by chunk; return the part file. PROGRESS(bytes) hears of every read,
-    from the threads that make it; STOP: get_range's."""
+    from the threads that make it; STOP: get_range's. A chunk that is not the pinned one is asked for again and not written."""
     locate(source, member, stop)
     name, total = member['file'], member['compressed']
     part, state_path = directory / (name + '.part'), directory / (name + '.part.json')
@@ -254,7 +362,9 @@ def download(source, member, directory, jobs, progress=None, stop=None):
     if state.get('path') != member['path'] or state.get('chunk') != CHUNK or state.get('bytes') != total:
         state = {}
     chunks = (total + CHUNK - 1) // CHUNK
+    digests = chunk_digests(member)
     done = set(state.get('done', []))
+    stale = set(state.get('wrong', []))   # chunks the storage gave back wrong: still there, to be compared
     missing = [i for i in range(chunks) if i not in done]
     need = sum(min(CHUNK, total - i * CHUNK) for i in missing)
     if shutil.disk_usage(directory).free < need + (1 << 30):
@@ -265,14 +375,21 @@ def download(source, member, directory, jobs, progress=None, stop=None):
     fd = os.open(part, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
 
     def save():
-        temporary = state_path.with_name(state_path.name + '.new')
-        temporary.write_text(json.dumps({'path': member['path'], 'start': start, 'chunk': CHUNK, 'bytes': total,
-                                         'done': sorted(done)}))
-        os.replace(temporary, state_path)
+        write_state(state_path, {'path': member['path'], 'start': start, 'chunk': CHUNK, 'bytes': total, 'done': sorted(done),
+                                 'wrong': sorted(stale)})
 
     arrived = total - need   # with what incomplete chunks have so far, which a retry fetches again
 
     def worker():
+        def check(data):
+            if digest128(data) != digests[index]:
+                arrivals.append(data)
+                del arrivals[1:]   # the first is described
+                with lock:
+                    member['wrong'] = member.get('wrong', 0) + 1
+                print(f'PIECE {name} {index}: wrong on arrival', flush=True)
+                raise WrongChunk(f'chunk {index} arrived wrong')
+
         def advance(count):
             nonlocal arrived, high
             if count > high:
@@ -289,13 +406,19 @@ def download(source, member, directory, jobs, progress=None, stop=None):
                     index = queue.pop(0)
                 first = index * CHUNK
                 length = min(CHUNK, total - first)
-                high = 0
-                written = os.pwrite(fd, get_range(source['url'], start + first, start + first + length - 1,
-                                                  source['bytes'], advance if progress else None, stop), first)
+                high, arrivals = 0, []
+                data = get_range(source['url'], start + first, start + first + length - 1, source['bytes'],
+                                 advance if progress else None, stop, check if digests else None)
+                if arrivals:
+                    print(f'PIECE {name} {index}: right now; on arrival {difference(arrivals[0], data)}', flush=True)
+                if index in stale:
+                    print(f'PIECE {name} {index}: right now; on the storage {difference(os.pread(fd, length, first), data)}', flush=True)
+                written = os.pwrite(fd, data, first)
                 if written != length:
                     raise OSError(f'short write at {first}: {written} of {length} bytes')
                 with lock:
                     done.add(index)
+                    stale.discard(index)
                     received[0] += length
                     save()
         except (Failed, OSError) as error:
@@ -304,6 +427,9 @@ def download(source, member, directory, jobs, progress=None, stop=None):
     try:
         os.ftruncate(fd, total)
         save()
+        if stale:   # a second reading, not what the first left in memory
+            os.fsync(fd)
+            forget_pages(fd)
         if progress:
             progress(arrived)
         threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, min(jobs, len(missing))))]
@@ -320,6 +446,8 @@ def download(source, member, directory, jobs, progress=None, stop=None):
         os.fsync(fd)
     finally:
         os.close(fd)
+    if any(isinstance(error.__cause__, WrongChunk) for error in errors):
+        raise unreliable(member)
     if errors:
         raise Failed(f'{name}: the download keeps failing ({errors[0]}); run again to resume')
     if len(done) != chunks:
@@ -327,9 +455,14 @@ def download(source, member, directory, jobs, progress=None, stop=None):
     return part
 
 
-def finish(member, part, final):
-    """Check the downloaded entry against the ZIP CRC-32; return (path of the content, its sha256)."""
+def finish(member, part, final, blocks=cached_blocks):
+    """Check the downloaded entry, read with BLOCKS, against the ZIP CRC-32; return (path of the content, its sha256). What does not match
+    is removed; where the pin knows the chunks, the part stays for obtain()."""
     def reject(reason):
+        if chunk_digests(member):
+            if content != part:
+                content.unlink(missing_ok=True)
+            raise Damaged(f'{member["file"]}: {reason}')
         for path in {part, content}:
             path.unlink(missing_ok=True)
         part.with_name(part.name + '.json').unlink(missing_ok=True)
@@ -340,8 +473,8 @@ def finish(member, part, final):
         content = final.with_name(final.name + '.inflate')
         engine = zlib.decompressobj(-15)
         try:
-            with open(part, 'rb') as source, open(content, 'wb') as out:
-                while block := source.read(16 << 20):
+            with open(content, 'wb') as out:
+                for block in blocks(part):
                     data = engine.decompress(block)
                     crc, size = zlib.crc32(data, crc), size + len(data)
                     sha.update(data)
@@ -356,15 +489,49 @@ def finish(member, part, final):
             reject(error)
     elif member['method'] == 0:
         content = part
-        with open(part, 'rb') as source:
-            while block := source.read(16 << 20):
-                crc, size = zlib.crc32(block, crc), size + len(block)
-                sha.update(block)
+        for block in blocks(part):
+            crc, size = zlib.crc32(block, crc), size + len(block)
+            sha.update(block)
     else:
         raise Failed(f'{member["file"]}: ZIP method {member["method"]}')
     if size != member['bytes'] or f'{crc:08x}' != member['crc32']:
         reject(f'{size} bytes, CRC-32 {crc:08x}; the ZIP says {member["bytes"]}, {member["crc32"]}')
     return content, sha.hexdigest()
+
+
+def obtain(source, member, directory, final, jobs, progress=None, stop=None, again=None):
+    """download() and finish(). Where the pin knows the chunks and the whole does not match, the chunks are read back from the storage and
+    only the wrong ones are fetched again, CHECKS times at the most; what is right stays for the next run too. AGAIN(bytes) hears of
+    what will be fetched again."""
+    state_path, blocks = directory / (member['file'] + '.part.json'), cached_blocks
+    for _ in range(CHECKS):
+        part = download(source, member, directory, jobs, progress, stop)
+        try:
+            return finish(member, part, final, blocks)
+        except Damaged as error:
+            print(error, flush=True)
+        blocks = stored_blocks
+        wrong = read_back(member, part, stop)
+        member['wrong'] = member.get('wrong', 0) + max(1, len(wrong))
+        if not wrong:
+            print(f'PIECE {member["file"]}: all right on the storage, the wrong bytes were in memory only', flush=True)
+            continue
+        for index in wrong:
+            print(f'PIECE {member["file"]} {index}: wrong when read back from the storage', flush=True)
+        state = json.loads(state_path.read_text())
+        write_state(state_path, dict(state, done=sorted(set(state['done']) - set(wrong)), wrong=wrong))
+        if again:
+            again(sum(min(CHUNK, member['compressed'] - index * CHUNK) for index in wrong))
+    raise unreliable(member)
+
+
+def reopen(member, directory):
+    """A finished member that has its size but no longer its pinned content is a part again with every chunk there: obtain() finds the
+    wrong ones."""
+    part = directory / (member['file'] + '.part')
+    os.replace(directory / member['file'], part)
+    write_state(part.with_name(part.name + '.json'), {'path': member['path'], 'chunk': CHUNK, 'bytes': member['bytes'],
+                                                      'done': list(range(len(member['pieces'])))})
 
 
 def fetch_member(source, member, cache, jobs, verify):
@@ -378,8 +545,8 @@ def fetch_member(source, member, cache, jobs, verify):
             print(f'{member["file"]}: present but not the pinned content; fetching again', flush=True)
         print(f'{member["file"]}: {member["bytes"] >> 20} MiB from {source["build"]}', flush=True)
         began = time.monotonic()
-        part = download(source, member, directory, jobs)
-        content, digest = finish(member, part, final)
+        content, digest = obtain(source, member, directory, final, jobs)
+        part = directory / (member['file'] + '.part')
         if digest != member['sha256']:
             content.unlink()
             part.unlink(missing_ok=True)

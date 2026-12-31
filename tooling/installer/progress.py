@@ -44,6 +44,7 @@ STATUS = {
     'clear': ('系统空间', 'macOS space', '清空并核对 macOS 的写入区域', 'Clearing and checking the space macOS is written to'),
     'archives': ('预编译包', 'Release archives', '获取并校验内核、扩展和安装包', 'Fetching kernel, extensions and setup files'),
     'apple': ('macOS 组件', 'macOS components', '获取并校验系统文件', 'Fetching and verifying system files'),
+    'again': ('macOS 组件', 'macOS components', '平板存下的数据有误，正在重新下载出错的部分', 'Data went wrong on this tablet; downloading those parts again'),
     'decrypt': ('系统映像', 'System images', '解密并写入 macOS 映像', 'Decrypting and writing macOS images'),
     'kernel': ('内核', 'Kernel', '解压内核包', 'Extracting the kernel'),
     'kexts': ('内核扩展', 'Kernel extensions', '解压扩展包', 'Extracting kernel extensions'),

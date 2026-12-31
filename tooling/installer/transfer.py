@@ -81,14 +81,16 @@ class Progress:
         return self.callback(self.step, min(self.done, self.total), self.total)
 
 
-def _have(path, size, sha256):
-    """PATH holds SIZE bytes (None: any) of SHA256; a file that does not is removed."""
+def _have(path, size, sha256, keep=False):
+    """PATH holds SIZE bytes (None: any) of SHA256; a file that does not is removed. KEEP: not one that has its size."""
     path = Path(path)
     if not path.is_file():
         return False
-    if (size is None or path.stat().st_size == size) and digest(path) == sha256:
+    sized = size is None or path.stat().st_size == size
+    if sized and digest(path) == sha256:
         return True
-    path.unlink()
+    if not (keep and sized):
+        path.unlink()
     return False
 
 
@@ -921,12 +923,13 @@ def apple_members(build):
     return source, {m['component']: m for m in source['members'] if m['component'] in ASSEMBLY}
 
 
-def download_member(source, member, directory, progress, mirror=None):
+def download_member(source, member, directory, progress, mirror=None, status=None):
     """One IPSW member into DIRECTORY (its stored bytes, then the inflated or checked content), from Apple's server or, for a
     test, from MIRROR (a directory holding the members by their file names). A member already there is kept when it
-    hashes to its pin; a partial download resumes."""
+    hashes to its pin; a partial download resumes. Where the pin has the digests of the member's pieces, only the wrong ones are fetched
+    again, in this run and the next: STATUS says so meanwhile."""
     final = directory / member['file']
-    if _have(final, member['bytes'], member['sha256']):
+    if _have(final, member['bytes'], member['sha256'], keep=member.get('pieces')):
         progress.add(member.get('compressed', member['bytes']))
         return final
     if mirror:
@@ -936,20 +939,26 @@ def download_member(source, member, directory, progress, mirror=None):
     if hit is not None:
         return hit
     fetch = _fetch_inputs()
+    if final.is_file():
+        fetch['reopen'](member, directory)
     # Piano's pins give the extracted size. The ZIP directory supplies the wire size on the first request.
     estimated = member.get('compressed', member['bytes'])
-    part = directory / (member['file'] + '.part.json')
+    part = directory / (member['file'] + '.part')
     done, stop = threading.Event(), threading.Event()
     result = {}
-    received = 0
+    received = repeated = 0   # REPEATED: the bytes fetched again are more to do, so that the count never goes back
 
     def arrived(count):
         nonlocal received
-        received = count
+        received = count + repeated
+
+    def again(count):
+        nonlocal repeated
+        repeated += count
 
     def run():
         try:
-            result['part'] = fetch['download'](source, member, directory, 4, arrived, stop)
+            result['content'] = fetch['obtain'](source, member, directory, final, 4, arrived, stop, again)
         except BaseException as error:   # noqa: BLE001 - carried to the caller
             result['error'] = error
         done.set()
@@ -959,10 +968,11 @@ def download_member(source, member, directory, progress, mirror=None):
         finished = done.wait(1)
         if finished and 'error' in result:
             raise result['error']
+        extra = repeated
         if 'compressed' in member:
-            progress.total += member['compressed'] - estimated
-            estimated = member['compressed']
-        got = member['compressed'] if finished else received   # repeat stalled counts so the rate falls to zero
+            progress.total += member['compressed'] + extra - estimated
+            estimated = member['compressed'] + extra
+        got = member['compressed'] + extra if finished else received   # repeat stalled counts so the rate falls to zero
         try:
             if progress.add(got - reported) is False:
                 raise InterruptedError('download interrupted')
@@ -971,18 +981,20 @@ def download_member(source, member, directory, progress, mirror=None):
             stop.set()
             done.wait()
             raise
+        if extra and status:
+            status('again', max(0, got - member['compressed']), extra, 'bytes')
         if finished:
             break
         reported = got
-    content, found = fetch['finish'](member, result['part'], final)
+    content, found = result['content']
     if found != member['sha256']:
         # A chunk that resumed wrong would fail every later attempt the same way: the next one starts the member afresh.
-        for path in (content, result['part'], part):
+        for path in (content, part, part.with_name(part.name + '.json')):
             path.unlink(missing_ok=True)
         raise ValueError(f'{member["file"]}: SHA-256 {found}, pinned {member["sha256"]}')
     os.replace(content, final)
-    result['part'].unlink(missing_ok=True)
     part.unlink(missing_ok=True)
+    part.with_name(part.name + '.json').unlink(missing_ok=True)
     return final
 
 
@@ -1031,7 +1043,7 @@ def apple_images(source, members, cache, progress, mirror=None, status=None):
             progress.add(member.get('compressed', member['bytes']))
             images[component] = plain
             continue
-        archive = download_member(source, member, cache, progress, mirror)
+        archive = download_member(source, member, cache, progress, mirror, status)
         if component == 'OS' or plain:
             encrypted.append((member, archive, decryption_key(member, archive, mirror), plain))
             images[component] = plain
