@@ -49,7 +49,7 @@ hypervisor family, "K90" = an SM8750 phone). Every offset is in `package/PianoDp
 | DSI command path | per controller (offsets from its base): CTRL bit 2 command mode (set beside video for a transfer); CMD_DMA_CTRL +0x3c (31 broadcast, 30 master, 28 from buffer/FIFO, 26 low power); DMA length +0x4c; TRIG_CTRL +0x84 (DMA trigger 2:0, 4 = software; bit 12 BLOCK_DMA_WITHIN_FRAME); TRIG_DMA +0x90; STATUS0 bit 1 DMA busy; INTR_CTRL +0x110 (bit 0 DMA done, write-one-to-clear; odd bits enables); TEST_PATTERN_GEN_CTRL +0x15c = 0x30006 makes the DMA read the controller's command FIFO +0x17c (no DMA buffer through the SMMU); +0x390 bit 1 cleared for the transfer; short write = header 0x80000000 \| 0x05 << 16 \| command, a pad word, length 4 | msm dsi.xml, dsi_host.c; UniXNU-sm8750-common PeripheralIO.h | verified (sources); +0x390's meaning, TRIG_CTRL as left: needs-boot (B1e logs them) |
 | DCS mode | the panel's commands go in low power (MIPI_DSI_MODE_LPM), on both links (DSI0 then DSI1) | panel | verified (source) |
 | Panel sleep | off: 0x28, 20 ms, 0x10, 100 ms; on: 0x11, 120 ms, 0x29, 10 ms; the stock term sequence is the same (05 28, FF 14, 05 10, FF 64) | panel, XML | verified (sources) |
-| DSI timing shadow | SunUEFI's working patch: DB mode base + 0x1ec, timing flush + 0x1e8 (msm-relative 0x1e8/0x1e4); downstream's list as the UniXNU ports read it: + 0x1e8 / + 0x1e4, with + 0x1ec the TPG FIFO reset PeripheralIO pulses | SunUEFI, PeripheralIO | **conflicting: needs-boot** (`piano-dpu-refresh-db` selects; default SunUEFI's) |
+| DSI timing shadow | DB mode +0x1e8, flush +0x1e4; +0x1ec is the TPG FIFO reset | Xiaomi's and OnePlus's `dsi_ctrl_reg.h`, the sister tablet port | **settled** (2026-12-31): SunUEFI's +0x1ec / +0x1e8 were 4 bytes off ([why](dpu-m3.md#runtime-60-90-120-and-144-hz)) |
 | macOS's colour inputs | `swap_set_color_matrix`: IOMFBColorFixedMatrix is not a bare 9 × u64: the identity arrives as 0 0 0, 1 0 0, 0 1 0 in its first 72 bytes (pad1, 2026-12-27), so it is logged and not applied; `set_gamma_table`: IOMFBGammaTable taken as 3 × (1 + 256) u32, 0xc0c bytes (iOS night-light tools' layout) | Asahi, GammaThingy (facts) | **inferred: needs-boot (B1d-0 logs the raw bytes)** |
 
 ## 3. Ubuntu as the specification
@@ -376,7 +376,7 @@ stretched (120/60/50/48/30 Hz in the stock list). The idle refresh uses that fam
   `machdep.piano_dpu_idle_hz`, `machdep.piano_dpu_idle_dark_hz`, `machdep.piano_dpu_idle_ms` and `machdep.piano_dpu_idle_deep_ms`
   change it on a running boot. `machdep.piano_dpu_idle_state` reads the rate, the target, the transitions, the last reason, the
   up-switch times and the time at each rate. The external hardware pair and `piano-dpu-panel` refuse idle refresh.
-  The lit idle and content-rate policies require `piano-dpu-dyn-refresh=0` and direct scan-out disabled.
+  The lit idle and content-rate policies require an external presentation without `piano-dpu-dyn-refresh=1` and direct scan-out disabled.
   It is armed only after NativeGopDisplay's first verified 120 Hz mode call.
 - **Failures (2026-11-29, after the first tablet run).** The runtime cadence check measures two line-anchored positions per link
   (frame and line counters read together inside the active lines), so it does not depend on when the polling thread wakes. The
@@ -429,8 +429,8 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-measure=MS` | 1000 | the frame-counter interval (20..10000) |
 | `piano-dpu-delay=S`, `piano-dpu-repeat=S`, `piano-dpu-samples=N` | 0, 0, 3 | wait first; re-measure every S s, N times (after WindowServer starts, across display sleep) |
 | `piano-dpu-refresh=plan\|60\|120\|auto` | off | B1c (needs `piano-dpu` >= 1): plan = the verdict and the twelve stores logged, nothing written; 60/120 = switch once at the start; auto = the idle policy (NativeGopDisplay reports swaps with the same argument) |
-| `piano-dpu-modes=1`, `=120` or `=144` | 0 | M3 verifies one fixed internal timing. `=1` selects 60 Hz. `=144` qualifies 144 Hz after the MM0 vote. Leave `piano-dpu-refresh` unset. `piano-dpu-refresh-db` selects the DSI shadow layout. [M3 qualification](dpu-m3.md) · [MM0 analysis](dpu-m3-bandwidth.md) |
-| `piano-dpu-refresh-db=0\|1\|2` | 1 | the DSI timing shadow: 1 SunUEFI's place (DB + 0x1ec, flush + 0x1e8), 2 downstream's (+ 0x1e8, + 0x1e4), 0 TOTAL written directly |
+| `piano-dpu-modes=1`, `=120` or `=144` | 0 | M3 verifies one fixed internal timing. `=1` selects 60 Hz. `=144` qualifies 144 Hz after the MM0 vote. Leave `piano-dpu-refresh` unset. [M3 qualification](dpu-m3.md) · [MM0 analysis](dpu-m3-bandwidth.md) |
+| `piano-dpu-refresh-db=0\|1` | 1 | the DSI timing shadow: 1 DB mode +0x1e8 and flush +0x1e4, 0 TOTAL written directly |
 | `piano-dpu-refresh-test=N` | 0 | first N round trips 120 → 60 → 120, a second at each rate; stops at an anomaly |
 | `piano-dpu-refresh-idle=MS`, `-burst=N`, `-window=MS`, `-dwell=MS` | 1000, 2, 250, 200 | the policy |
 | `piano-dpu-idle-refresh=N` | 1 with the built-in presentation pair, otherwise 0 | §4.8 idle refresh under `piano-dpu-modes=120`: bit 0 display off → `dark_hz`, bit 1 lit static → `idle_hz`, bit 2 burst rule, bit 3 content rate (60 Hz at <= 60 swaps/s); live through `machdep.piano_dpu_idle_refresh` |
@@ -703,7 +703,7 @@ PianoDpu: slices: serving (refresh fixed, pcc off, panel off)
 ```
 and the survey's repeated samples (add `piano-dpu-repeat=10`) read `60.0.. Hz`. Failure lines: `refresh: 2310 -> 4620 lines (60 Hz,
 ...): ANOMALY: <why>; switched back, verified` then `refresh: off for this boot` (the panel back at 120 Hz): `an INTF underran` or
-`the measured refresh is not the expected one` with the SunUEFI place → the next image adds `piano-dpu-refresh-db=2`; `CTL_FLUSH bit
+`the measured refresh is not the expected one` (those runs drove the DSI shadow at SunUEFI's place, 4 bytes off); `CTL_FLUSH bit
 31 did not clear within 60 ms` → the CTL latch is not what msm says (report the line); `... SWITCHED BACK BUT THAT FAILED TOO` → a
 grey or torn panel until `piano-reset-after`. The touch: with the panel at 60 Hz, `piano-touch=2` keeps reporting (watch it once).
 
@@ -843,8 +843,8 @@ boots, `piano-reset-after`). A startup refusal keeps the boot framebuffer on the
 2. Which pipes, rects, alpha, DSPP in path; INTF compressed width and wide bus? → B1a.
 3. Bank 2: translation on or off, and is it the HLOS's to reprogram under Gunyah (sheng: yes on SM8550)? → B1a survey and B1b startup.
 4. Is TCR2 PASize 36 bits enough, and does the walker accept tables above 4 GiB? → B1b SMMU readback (sheng used 48-bit, tables in RAM).
-5. Exact DSI timing shadow offsets: SunUEFI's patch (base + 0x1ec DB, + 0x1e8 flush) and the downstream list (+ 0x1e8, + 0x1e4,
-   + 0x1ec the TPG FIFO reset) disagree → c0's shadow words, then c1 (`piano-dpu-refresh-db=2` if the default underruns).
+5. Settled 2026-12-31: the DSI timing shadow is + 0x1e8 (DB mode) and + 0x1e4 (flush), + 0x1ec is the TPG FIFO reset; SunUEFI's place was
+   4 bytes off ([dpu-m3.md](dpu-m3.md#runtime-60-90-120-and-144-hz)).
 6. M1 identified the location-9 matrix and correction. The M4 RAM run checks the signed PCC encoding, the white point on both
    halves, and callback delivery on slider and OFF (§8.4).
 7. Does WindowServer accept a refresh change under one advertised timing (frames at 60 while it paces at 120)? → B1c.

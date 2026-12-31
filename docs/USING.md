@@ -36,8 +36,8 @@ installed system predates it and runs the pool).
 - USB debug network TX flow control is enabled with `piano-usb-net-txflow=1`. The transfer test passed 66/66 with exact data.
   Patch 0076 provides the full boot line through `kern.piano_bootargs` for the USB shell and updated helpers.
   [USB TX flow control](drivers/usb-net-reset.md)
-- Display defaults to fixed **120 Hz** (`piano-dpu-modes=120`) with Night Shift routing; 144 Hz stays opt-in and
-  native panel sleep and refresh switching stay off. App presentation at high refresh rates is a known gap
+- Display starts at **120 Hz** (`piano-dpu-modes=120`) with Night Shift routing; System Settings > Displays and Piano Monitor switch the
+  panel to 60, 90 or 144 Hz while it runs (tablet check of `W-439` pending). App presentation at high refresh rates is a known gap
   (Safari video ~90 fps, 2026-12-01). [Refresh profiles](drivers/dpu-m3.md) · [Known issues](known-issues.md)
 
 This guide describes the reference unit. Installing on any other unit is **not supported yet** — the write

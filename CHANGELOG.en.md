@@ -5,6 +5,10 @@
 Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are `MAJOR.MINOR.PATCH`. Each entry says where it was checked: **verified on the tablet** (unit and date), **host / out-of-process only**, or
 **pending tablet verification**. Full notes in `docs/release-notes/`.
 
+## [Unreleased]
+
+- **The refresh rate really changes (`W-439`)**: System Settings and Piano Monitor offer 60, 90, 120 and 144 Hz (120 stays the default) and the panel follows at once. A rate the panel does not take leaves the old one, with a message, and no longer restarts the desktop. Piano Monitor lists only the rates the display has and shows the measured one. **Host only, pending tablet verification**.
+
 ## [v1.3.3] — 2026-12-31
 
 Fix release, recommended for every user (details: [docs/release-notes/v1.3.3.en.md](docs/release-notes/v1.3.3.en.md)):

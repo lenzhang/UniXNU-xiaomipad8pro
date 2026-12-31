@@ -203,19 +203,49 @@ startup with the verified 60 or 120 Hz rate for the single fixed timing. An unve
 | 120 Hz | 159,667,200 Hz | 8.333 ms | `0x0013b6c1` |
 | 144 Hz | 159,667,200 Hz | 6.944 ms | `0x00106da1` |
 
-### Runtime 60/120 Hz pair
+### Runtime 60, 90, 120 and 144 Hz
 
-On IOMFB ABI 2, the built-in panel defaults to a 120/60 Hz presentation pair after a verified `piano-dpu-modes=120`
-startup. Color 100 serves timing 1000 for 120 Hz and 1001 for 60 Hz. A saved 60 Hz selection can be applied before
-panel power is published. Both selections update the refresh properties and cadence under the family gate. The lit
-panel scans at 120 Hz in either mode. At 60 Hz a software timer drives VBL and new swaps enter the work queue at
-most once per 60 Hz period. Selecting 120 Hz restores the hardware VBL path when available. Both modes can use
-direct scanout. Tablet qualification of enumeration, delivered cadence, sleep/wake and saved-mode replay is pending.
+After a verified `piano-dpu-modes=120` startup the built-in panel offers four timings of color 100: 1000 (120 Hz, preferred), 1001
+(60 Hz), 1002 (144 Hz) and 1003 (90 Hz). macOS lists them at every desktop size. A choice changes the panel itself. An old
+`piano-dpu-dyn-refresh=0` on the boot line is ignored for the built-in panel; installed systems between 2026-12-29 and this change had it.
 
-`piano-dpu-dyn-refresh=0` selects the single fixed timing. Presenting the panel as external keeps the hardware pair
-opt-in with `piano-dpu-dyn-refresh=1`. That path requires a supported DSI shadow layout, verified 120 Hz startup, and
-legacy refresh and direct scanout off. QuartzCore 27.3 clears its mode list after a failed selector request. The
-built-in presentation avoids the hardware transaction and its power, latch and rollback failure paths.
+**What changes with the rate.** One link clock (1,197,500,000 bit/s per lane, `qcom,mdss-dsi-panel-clockrate` of every stock timing) and one
+pixel clock (159,667,200 Hz per link) serve all four, for the CSOT (`P81_42_02_0a`) and the BOE (`P81_35_02_0b`) panel alike: their stock
+timings and commands are identical. No PHY, PLL0 of the DSI, lane or DSC setting changes. Per link:
+
+| Rate | HFP | VFP | Rate group on both links (page 0x10, HS): B2 / B3 |
+| --- | ---: | ---: | --- |
+| 60 Hz | 117 | 2378 | 91 / 40 |
+| 90 Hz | 309 | 68 | 00 / 80 |
+| 120 Hz | 117 | 68 | 91 / 40 |
+| 144 Hz | 21 | 68 | 00 / 00 |
+
+Leaving 60 Hz for 90 or 144 Hz sends the stock pen clear (`B2 80`, LP) one frame earlier. Source: the stock device tree of this tablet and
+Xiaomi's `sde_encoder.c` / `dsi_ctrl_reg.h` (order and offsets, facts only).
+
+**Order.** For 144 Hz: MM0 bandwidth vote, DDR vote, MMCX read at NOM_L1, MDP clock 532 → 575 MHz; a vote that fails refuses the switch before any
+store. Then both hosts' double buffer on (`+0x1e8`), TOTAL and porches, their flush (`+0x1e4`), the INTF shadow words with `INTF_CONFIG2` bits
+24 and 28 and `INTF_PROG_DR_START`, the CTL flush, the rate group, and the latch at the next frame. 2 ms later the hosts' flush and double buffer are
+cleared. The new rate is counted on both links, with no underrun in a complete frame, before macOS gets its answer. Votes and clock go down
+only after the slower timing is verified.
+
+**Why it failed before (2026-12-28, 120 → 144 Hz).** The double buffer was driven 4 bytes off: `+0x1ec` is the TPG FIFO reset, `+0x1e8` the mode and
+`+0x1e4` the flush [Xiaomi `dsi_ctrl_reg.h`; the reference]. The hosts then took a new line length at once and the engines at their next frame. 60 Hz
+changes no line length, so it never showed there. That this caused the measured underrun (`0x14000000`) is inferred. An underrun inside the switching
+frame alone is now logged (`underrun status ... in the switch itself`) and does not end the switch.
+
+**A refused rate.** Store-free refusals and verified rollbacks keep the old rate and its published identity, and the selector answers success:
+QuartzCore's `IOMFBDisplay::update_framebuffer_locked` calls `abort()` on any error of a built-in display ([binary] 26B131; the 2026-12-28 reports of
+WindowServer end there), and WindowServer then starts over with the panel's highest rate. `PianoRefreshRefused` (Hz, 0: none) and `PianoRefreshHz` on
+NativeGopDisplay say what happened, `piano-panel-rate` puts macOS back to the rate the panel runs, Piano Monitor tells the user. An unverified
+scanout still answers `kIOReturnOffline`.
+
+**Asleep.** A choice made with the panel off is kept and applied at the wake before the backlight. The wake itself comes back at the rate the
+panel had.
+
+50, 48 and 30 Hz stay internal to idle and dark scanout.
+
+Tablet proof still needed: every directed change among the four rates, its cadence and its log; sleep; Night Shift; full-screen video.
 
 #### External-presentation hardware pair
 
@@ -258,9 +288,7 @@ and count a frame delta greater than one or ring overflow as missing coverage. C
 with the software timer, swap completions and CA/CoreVideo callbacks. Optical continuity also remains a hardware check.
 
 The IOAV timing elements describe the uncompressed framebuffer raster. The fixed clock above is for the compressed, per-link
-timing hardware. The default DSI shadow layout follows SunUEFI's 60/120 Hz path (+0x1ec DB, +0x1e8 flush).
-`piano-dpu-refresh-db=2` selects +0x1e8 DB and +0x1e4 flush, the offsets in the downstream
-[DSI register definitions](https://android.googlesource.com/kernel/msm/+/fb1612bae1aa0107928e17a1add77fa9a83f15c4/drivers/gpu/drm/msm/dsi-staging/dsi_ctrl_reg.h).
+timing hardware. The DSI shadow is +0x1e8 (DB mode) and +0x1e4 (flush); +0x1ec is the TPG FIFO reset.
 M1 read all three words at idle. Qual1 verified the VFP-only latch. The hardware timing of the ordered HS FIFO packets and
 panel acceptance during rate-group changes remain open. [Qualcomm command path](https://android.googlesource.com/kernel/msm-extra/display-drivers/+/e7ab2aa8bd2f6f27b311ccada3722d20dee4bcef/msm/dsi/dsi_ctrl_hw_cmn.c)
 

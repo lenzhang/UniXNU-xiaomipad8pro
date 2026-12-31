@@ -8,3 +8,8 @@ e811cd70ecafd5bc9ebdade7ded7dadfff2ab4d1 Sm8750Dpu/DpuCold.h and tests/cold-path
     Includes the absolute location-9 input semantics from dbd03ea04aea885ebdcd928adf7d45d61f0a16e5.
 359ddc2d445e715b1c49091fbad2e48ef54ed5cd Sm8750Dpu/tests/dpu_flip_host.cpp
     -> tests/dpu_flip_host.cpp. Piano already pins staged cursors and verifies removal separately.
+b3565354a03c48b915dce9fc6b4e486de4445f5e Sm8750Dpu/DpuTiming.h, read at 8ed68e31
+    -> DpuModeSwitch.h, DpuModes.h, DpuRefresh.h: which words make one switch (the hosts' double buffer at 0x1e8 and its flush at 0x1e4,
+    INTF_CONFIG2 bits 24 and 28, the line of INTF_PROG_DR_START) and that the hosts' words are cleared 2 ms after the latch.
+    Not taken: its porches, its 1362553947 bit/s link clock, its DSC, its list of rates and its rule that the panel is told nothing. They
+    belong to another panel; Piano's timings and rate-group commands are this tablet's stock panel data.
