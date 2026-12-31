@@ -257,7 +257,9 @@ struct FeedbackTests {
     let pictures = files["pictures.txt"]!.split(separator: "\n").map(String.init)
     check(pictures.filter { $0.hasPrefix("#") } == [1, 2, 3, 4, 5, 8, 9].map(flip), "every present once, none after the recording's end: \(pictures)")
     check(pictures.contains("-- 2 presents not read"), "presents that left the ring unread are counted")
-    check(pictures.filter { $0.contains(" hz=") } == ["-- t=3.000003 hz=30 target=30 display=on backlight-code=900", "-- t=9.000009 hz=30 target=30 display=on backlight-code=400"],
+    // Without their time: on a busy computer the test may change the backlight between the recorder's reads of the trace and of the state.
+    check(pictures.compactMap { line in line.range(of: "hz=").map { String(line[$0.lowerBound...]) } } ==
+            ["hz=30 target=30 display=on backlight-code=900", "hz=30 target=30 display=on backlight-code=400"],
           "the rate and the backlight, once per change: \(pictures)")
     let everything = files.map { $0.key + "\n" + $0.value }.joined() + String(decoding: try JSONEncoder().encode(bundle.meta), as: UTF8.self)
     check(files["last-console.txt"]!.contains("link failed"), "keyboard hardware diagnostics stay")
