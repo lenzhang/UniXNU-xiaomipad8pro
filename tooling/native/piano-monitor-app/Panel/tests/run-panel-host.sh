@@ -37,7 +37,7 @@ for f in PianoPatternGridView PianoPinPadView; do sed 's/\.glassEffect(/.flatGla
 compile() {   # OUT TEST DIRECTORY-OF-THE-KEYS [OPTION]
   nice -n 19 xcrun swiftc -j 2 -target arm64e-apple-macos26.0 -enable-bare-slash-regex -import-objc-header PianoPanel.h ${4:-} \
     "$monitor/"{MonitorCore,LoginItems}.swift \
-    {PanelBoot,PianoServices,TabletUpdate,PianoReading,PianoControlCenterCore,PianoControlCenterStore,PianoPanelView,PianoSettingsParts,PianoSettingsPages,PianoSettingsWindow}.swift \
+    {PanelBoot,PianoServices,TabletUpdate,PianoReading,PianoControlCenterCore,PianoControlCenterStore,PianoPanelView,PianoSettingsParts,PianoPen,PianoSettingsPages,PianoSettingsWindow}.swift \
     "$monitor/Onboarding/"{PianoOnboardingCore,PianoOnboardingAnimations,PianoOnboardingViews}.swift "$monitor/FaceUnlock/"{PianoFaceClient,PianoFaceView}.swift \
     "$monitor/Feedback/"{PianoLogSanitizer,PianoDiagCore,PianoLogRecorder,PianoFeedbackClient,PianoFeedbackView}.swift "$app.objects/PianoFeedbackEndpoint.swift" \
     "$monitor/TouchLock/"{PianoTouchLockModel,PianoTouchLockView}.swift "$monitor/../piano-unlock/Plugin/PianoLockScreenPolicyCore.swift" "$3/"{PianoPatternGridView,PianoPinPadView}.swift \

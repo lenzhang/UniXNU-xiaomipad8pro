@@ -69,6 +69,7 @@ final class Tablet {
   var sample = Sample(), power = ErhaiPowerSample(), thermal = ProcessInfo.ThermalState.nominal
   var lock: [String: Any] = ["authdbEnabled": false, "pinEnabled": false, "patternEnabled": false]
   var native = false
+  var pen = PianoPenState()
   let store = PianoControlCenterStore(registerNotifications: false)
   let monitor: MonitorModel
   let services: PianoServices
@@ -93,9 +94,12 @@ final class Tablet {
     page = PianoSettingsModel(store: store, monitor: monitor, lock: PianoTouchLockModel(send: { _ in
       PianoTouchLockStatus(Tablet.lockAnswer).map { .status($0) } ?? .noService
     }, native: ({ MainActor.assumeIsolated { me.native } }, { on in MainActor.assumeIsolated { me.native = on }; return true }), defaults: UserDefaults(suiteName: "w445-panel-ui")!),
-                              face: PianoFaceModel(read: { PianoFaceStatus(Tablet.lockAnswer) }))
+                              face: PianoFaceModel(read: { PianoFaceStatus(Tablet.lockAnswer) }), pen: PianoPenModel(defaults: UserDefaults(suiteName: "w481-panel-pen")!))
+    UserDefaults(suiteName: "w481-panel-pen")!.removePersistentDomain(forName: "w481-panel-pen")
     me = self
     page.host = host
+    page.pen.read = { [unowned self] in pen }
+    page.pen.tool = URL(fileURLWithPath: "/nonexistent/piano-pen-pair")
     services.host = host
     page.readPack = { $0 == .metal ? PianoPackInfo(installed: true, detail: "v1.3.4 · ABI 6") : PianoPackInfo(detail: PianoL10n.s(en: "Not installed", zh: "未安装")) }
     store.readTouchMode = { [unowned self] in touch }
@@ -247,6 +251,7 @@ struct PanelUITests {
     }
     panel()
     pages()
+    pen()
     lockPage()
     clock()
     readings()
@@ -322,7 +327,7 @@ struct PanelUITests {
     var closed = 0
     let s = Stage(PianoSettingsView(model: page, store: t.store) { closed += 1 }, PianoSettingsView.size)
     // How many controls each page has; the list at the left has 8 and the close button is one more.
-    let own: [PianoSettingsSection: Int] = [.touch: 7, .display: 9, .energy: 2, .cover: 8, .boot: 4, .help: 9, .bar: 21]
+    let own: [PianoSettingsSection: Int] = [.touch: 8, .display: 9, .energy: 2, .cover: 8, .boot: 4, .help: 9, .bar: 21]
     for section in PianoSettingsSection.allCases where section != .lock {
       s.press("settings.tab.\(section.rawValue)")
       check(page.section == section && s.node("settings.tab.\(section.rawValue)").on, "\(section)")
@@ -388,6 +393,57 @@ struct PanelUITests {
     s.press("cust.launchAtLogin"); check(!host.launchesAtLogin, "login")
     host.calls = []; s.press("cust.reset"); s.press("menu.quitApp"); check(host.calls == ["reset", "quit"], "\(host.calls)")
     print("PASS window: 7 pages, every row pressed and read back, sizes")
+  }
+
+  /// The row "Stylus" with a pairing program that a shell script stands for: it wants the yes and prints piano-pen-pair's lines.
+  @MainActor static func pen() {
+    let t = Tablet(), page = t.page
+    page.section = .touch
+    let s = Stage(PianoSettingsView(model: page, store: t.store) {}, PianoSettingsView.size)
+    func has(_ id: String) -> Bool { s.nodes().contains { $0.id == id } }
+    func text() -> String { s.nodes().map { "\($0.label) \($0.element.accessibilityValue() as? String ?? "")" }.joined(separator: "\n") }
+    func says(_ words: String, line: Int = #line) {
+      let end = Date(timeIntervalSinceNow: 5)
+      while !text().contains(words) && Date() < end { s.settle(0.05) }
+      check(text().contains(words), "'\(words)' is not in \(text())", line: line)
+    }
+    func tool(_ body: String) {
+      let url = FileManager.default.temporaryDirectory.appendingPathComponent("pen-tool-\(UUID().uuidString)")
+      try! ("#!/bin/sh\nsay() { echo \"2026-12-31T20:00:00.000+0800 [1] $1\"; }\n[ \"$1\" = pair ] && read a && [ \"$a\" = y ] || exit 9\nread b && exit 9\n" + body).write(to: url, atomically: true, encoding: .utf8)
+      try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+      page.pen.tool = url
+    }
+    page.pen.refresh()
+    says("未配对")
+    fingers(s, "touch page", atLeast: 9 + 8)
+    s.press("settings.pen.pair"); says("没有安装配对程序")
+    check(has("settings.pen.pair"), "it can be tried again")
+
+    tool("trap 'say \"end: result=cancelled code=6\"; exit 143' TERM\nsay 'phase: radio limit=20'\nsay 'phase: dock limit=120'\nwhile :; do sleep 0.05; done\n")
+    s.press("settings.pen.pair"); says("把笔吸到平板边上")
+    check(has("settings.pen.cancel") && !has("settings.pen.pair"), "one button: it cancels now")
+    s.press("settings.pen.cancel"); says("未配对")
+    check(has("settings.pen.pair") && !page.pen.pairing, "cancelled")
+
+    tool("say 'phase: scan limit=120'\nsay 'end: result=no-pen code=4 in_phase=scan'\nexit 4\n")
+    s.press("settings.pen.pair"); says("蓝牙没有收到这支笔")
+    tool("say 'phase: scan limit=120'\nkill -9 $$\n")
+    s.press("settings.pen.pair"); says("配对程序自己停止了")
+
+    tool("say 'phase: pair limit=40'\nsay 'end: result=done code=0 in_phase=hid'\n")
+    t.pen = PianoPenState(connected: true, battery: 83)
+    s.press("settings.pen.pair"); says("已连接，电量 83%")
+    check(!has("settings.pen.pair") && !has("settings.pen.cancel"), "a connected pen needs no button")
+    t.pen = PianoPenState(); page.pen.refresh()
+    says("已配对，没有连接")
+    check(has("settings.pen.pair"), "it can be paired again")
+    for zh in [true, false] {   // the longest text beside the button on the smallest window
+      PianoL10n.overrideIsChinese = zh
+      let small = Stage(PianoSettingsView(model: page, store: t.store) {}, CGSize(width: 784, height: 488))
+      check(small.node("settings.pen.pair").size.width >= 72, "the button keeps its width")
+    }
+    PianoL10n.overrideIsChinese = true
+    print("PASS stylus: not paired, the steps, cancel, a failure, a crash, no program, connected with its battery, paired but away")
   }
 
   @MainActor static func lockPage() {

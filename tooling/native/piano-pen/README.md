@@ -3,7 +3,7 @@
 - `piano-pen-agent` runs in the user's session (PianoHelper's Aqua task): the panel does not look for the pen while it lies on its charger, and the cursor goes to the panel when the pen comes near it.
 - `piano-pen status|on|off` shows how far the pen got, or keeps the user's choice.
 
-Pairing is macOS's own (System Settings, Bluetooth). `tests/run-tests.sh` runs both over a made-up registry. The driver's side: [stylus.md](../../../docs/drivers/stylus.md).
+Pairing: Piano Monitor, Touch & Keyboard, "Stylus" ([piano-pen-pair](../piano-pen-pair/README.md)). `tests/run-tests.sh` runs both over a made-up registry. The driver's side: [stylus.md](../../../docs/drivers/stylus.md).
 
 ## PEN1 · One annotated Piano observation
 

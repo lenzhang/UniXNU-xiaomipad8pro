@@ -26,6 +26,7 @@ struct PianoTouchPage: View {
         PianoChoiceRow(id: "settings.osk.\(m.rawValue)", title: m.plainTitle, note: m.plainNote, chosen: store.oskMode == m) { store.selectOskMode(m) }
       }
     }
+    PianoPenGroup(pen: model.pen)
     PianoGroup(header: PianoL10n.s(en: "Mouse and trackpad", zh: "鼠标和触控板")) {
       scroll("settings.reverseMouse", "reverse-mouse", PianoL10n.s(en: "Reverse the mouse wheel", zh: "鼠标滚轮反向"))
       PianoLine()

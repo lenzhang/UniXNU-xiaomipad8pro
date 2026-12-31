@@ -11,7 +11,7 @@ static void status(io_service_t touch, io_service_t charger) {
     printf("choice     %s\n", penChosen() ? "on" : "off");
     printf("tablet     pen %s\n", penDocked(charger) ? "attached, scan off" : "not attached");
     io_service_t pen = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPenReports"));
-    printf("bluetooth  %s\n", pen ? "connected" : "no pen connected: pair or wake it in System Settings, Bluetooth");
+    printf("bluetooth  %s\n", pen ? "connected" : "no pen connected: press a side button, or pair it in Piano Monitor, Touch & Keyboard");
     if (pen) IOObjectRelease(pen);
     printf("scan       %s\n", penProperty(touch, CFSTR("PianoPenScan")) ? "on" : "off");
     char line[1024] = "";

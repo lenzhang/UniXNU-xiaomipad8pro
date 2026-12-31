@@ -129,6 +129,7 @@ struct FeedbackTests {
     sources.logs = root.appendingPathComponent("logs", isDirectory: true)
     sources.reports = [reports]
     sources.lastConsole = root.appendingPathComponent("console.log")
+    sources.penPair = root.appendingPathComponent("PianoPenPair.log")
     sources.sysctl = { tablet[$0] }
     sources.menuInput = { kMenuInput }
     sources.run = { tool, arguments, _, _ in tablet.run(tool, arguments) }
@@ -220,6 +221,7 @@ struct FeedbackTests {
       .write(to: sources.reports[0].appendingPathComponent("WeChat-2026-12-21-0609.ips"), atomically: true, encoding: .utf8)
     try "== PANIC of the previous boot, 532 ms after its start ==\npanic(cpu 1 caller 0x1): SMMU fault on CB0\n== end ==\nandroidboot.serialno=9f8e7d6c\nPianoKeyboard: key report privateInput\nPianoKeyboard: link failed\n"
       .write(to: sources.lastConsole, atomically: true, encoding: .utf8)
+    try "2026-12-31T20:00:00.000+0800 [1] end: result=no-pen code=4 in_phase=scan\n".write(to: sources.penPair, atomically: true, encoding: .utf8)
     let bundle = await collect(recorder, note: "  在 Lab 连不上 z@example.com, 198.51.100.7 ", contact: "小王 zhangsan", until: start.addingTimeInterval(42))
     check(bundle.meta.repro_duration_sec == 42, "42 s: \(bundle.meta.repro_duration_sec)")
     check(bundle.meta.panic_count == 1 && bundle.meta.crash_headlines.count == 2, "crashes in the metadata: \(bundle.meta.crash_headlines)")
@@ -227,7 +229,7 @@ struct FeedbackTests {
     let (files, listing) = try unpack(bundle.archive, root.appendingPathComponent("unpacked"))
     check(files.count == bundle.files.count && Set(files.keys) == Set(bundle.files.map(\.name)), "tar reads every file: \(files.keys.sorted())")
     check(files["SUMMARY.md"] == bundle.summary, "the summary shown is the summary sent")
-    for name in ["meta.json", "sysctls.txt", "ring-current.jsonl", "ring-prev-1.jsonl", "ring-prev-2.jsonl", "last-console.txt", "crash-summary.txt", "processes.txt",
+    for name in ["meta.json", "sysctls.txt", "ring-current.jsonl", "ring-prev-1.jsonl", "ring-prev-2.jsonl", "last-console.txt", "pen-pair.txt", "crash-summary.txt", "processes.txt",
                  "repro.txt", "log-repro.txt", "reports/WeChat-2026-12-21-0609.ips"] { check(files[name] != nil, "\(name) is there") }
     check(files["repro.txt"]!.contains("recoveries 1") && files["repro.txt"]!.contains("recoveries 2") && files["repro.txt"]!.contains("WeChat-2026"), "what the recording changed")
     let everything = files.map { $0.key + "\n" + $0.value }.joined() + String(decoding: try JSONEncoder().encode(bundle.meta), as: UTF8.self)

@@ -36,6 +36,8 @@ struct PianoDiagSources {
                  URL(fileURLWithPath: "/Library/Logs/DiagnosticReports", isDirectory: true)]
   /// What the previous boot left (pstore): root reads it, so piano-state copies it here once a boot.
   var lastConsole = URL(fileURLWithPath: "/Library/Logs/PianoLastConsole.log")
+  /// The last pairings of the pen (tooling/native/piano-pen-pair): no address in it.
+  var penPair = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/PianoPenPair.log")
   var sysctl: (String) -> String? = PianoDiagSources.readSysctl
   var menuInput: () -> String? = PianoDiagSources.readMenuInput
   var run: (String, [String], Int, TimeInterval) -> String = PianoDiagSources.runBounded
@@ -288,6 +290,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     }
     let console = Self.withoutInputLines(Self.tail(sources.lastConsole, 128 * 1024))
     add("last-console.txt", console)
+    add("pen-pair.txt", Self.tail(sources.penPair, 64 * 1024))
     let events = (try? FileManager.default.contentsOfDirectory(at: sources.logs.appendingPathComponent("events"), includingPropertiesForKeys: nil)) ?? []
     for event in events.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) { add("events/" + event.lastPathComponent, Self.tail(event, 64 * 1024)) }
 

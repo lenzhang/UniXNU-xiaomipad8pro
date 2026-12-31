@@ -1,7 +1,10 @@
 # Xiaomi Focus Pen / M80p
 
-PianoTouch takes the pen in macOS as a graphics tablet: hover, pressure, tilt, both side buttons. Written 2026-12-27 on the host;
-**not yet run on a tablet** (the first run is in "First run on the tablet"). The analysis of 2026-11-27 below is the background.
+PianoTouch takes the pen in macOS as a graphics tablet: hover, pressure, tilt, both side buttons. Written 2026-12-27 on the host. We own no
+pen. What was seen comes from a user with an M80p on a CSOT tablet and v1.3.2 (pull requests 32 and 35, 2026-12-31): paired, hover, click,
+drag, the hand kept out and the lower side button as a right click work with the controller's bus at 19.2 MHz, now the default
+([touch.md](touch.md) 3.1). At 9.6 MHz no pen packet came through whole. **Nobody has checked yet**: the pressure's course, tilt, all four
+rotations, a long sleep, a BOE tablet. The analysis of 2026-11-27 below is the background.
 
 ## How it works
 
@@ -52,12 +55,31 @@ In this order; stop at the first line that fails.
 |---|---|---|
 | `piano-pen status` with no pen | `scan off`, fingers as before | `frames not reported`: the new kext is not loaded |
 | Start log | no line `this unit's calibration has no numbers for it` | the calibration file needs the pen's numbers (`extract-thp-calibration.py` of piano's Ubuntu) |
-| Pair the pen in System Settings, Bluetooth | `bluetooth connected`, `scan on`; the log has `pen: scan on taken` | connected but `PianoPenReports` absent: read the pen's report map in `ioreg` and compare the IDs above |
+| No USB cable, the pen on the edge; Piano Monitor, Touch & Keyboard, "Stylus", "Pair" ([piano-pen-pair](../../tooling/native/piano-pen-pair/README.md)) | the row says "Connected"; lifted: `bluetooth connected`, `scan on`; the log has `pen: scan on taken` | the row names the step; `piano-pen-pair status` shows it from a shell |
 | Hover, then tap the same corner with a finger and the pen | both in the same corner | mirrored: the orientation rule above is wrong for this panel |
 | Lean the pen right, then towards you, in a drawing app | the brush leans with it, in all four rotations | exchanged axes: the tilt rule above is wrong |
 | Press lightly, then hard | a thin, then a thick line | `penframes` counts but no press: no force report arrives |
 | Write with the hand on the glass | no touch, no scroll | note whether the finger frames go on during the pen's |
 | Close the cover, open it; sleep and wake; dock and lift | no press stays down, the pen works again | the last `pen:` lines of the log |
+
+### What a pen owner sends us
+
+Piano Monitor, "Report a problem" has the pairing's log and the counters. From a shell the same, while the pen writes for a minute:
+
+```sh
+piano-pen status
+piano-pen-pair status
+cat ~/Library/Logs/PianoPenPair.log
+log show --last 15m --predicate 'eventMessage CONTAINS "PianoTouch:"' | grep -E 'pen: |frames at |geni: |firmware: |does not get through'
+```
+
+| Line | Good |
+|---|---|
+| `PianoPenPair.log`: `end: result=` | `done`. Else `stages: ... missing=` names the step |
+| `piano-pen status` | `bluetooth  connected`, `scan       on`, `penframes=` growing |
+| `PianoTouch: geni: SE2 clock` | `GENI divider 1 -> 19200000 Hz`, and no line `does not get through` |
+| `PianoTouch: frames at` | `checksum bad` stays near 0, the mean read about 2.4 ms |
+| `PianoTouch: firmware: lcd-id` | the panel: 1 is BOE, 0 is CSOT |
 
 ---
 

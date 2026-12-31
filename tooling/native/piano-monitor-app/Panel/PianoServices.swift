@@ -167,6 +167,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
       store.refreshLocalControls()
       settings.model.hostChanged()
       if settings.model.section == .boot { host?.refreshBoot() }
+      if settings.model.section == .touch { settings.model.pen.refresh() }
       Task { await tabletUpdate.refresh() }
       sync()
     }
@@ -266,6 +267,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     Self.merge(s.battery, into: &samples.pointee.power)
     guard panelOpen || settings.model.seen else { return }
     if torchService != 0 { refreshTorchLevel() }
+    if settings.model.seen, settings.model.section == .touch { settings.model.pen.refresh() }
     sync()
     guard watching else { return }   // the bar's samples leave out what its item does not show
     let hz = MonitorRead.sysctlString("machdep.piano_dpu_idle_state").flatMap(Self.selectedHz) ?? 0
