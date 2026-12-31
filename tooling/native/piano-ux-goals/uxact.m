@@ -6,7 +6,8 @@
 // holds unsaved work; its path goes out as "R PATH", and the script opens it again at the end.
 //   uxact check                                   may it send events, is the screen locked, the panel's rate
 //   uxact apps LABEL=APP-PATH ...                 each started twice (LABEL finder: a folder, a new Finder window)
-//   uxact scroll LABEL APP-PATH FILE|- SPEED RANGE SECONDS    SPEED points an event, 120 events a second; RANGE points to scroll in
+//   uxact scroll LABEL APP-PATH FILE|- SPEED RANGE SECONDS    SPEED points an event, 120 events a second; RANGE points to scroll in.
+//                                                 SPEED 0: the window stays open so long and nothing is sent (piano-energy's still page)
 //   uxact animations ROUNDS
 //   uxact menus ROUNDS FOLDER
 //   uxact touch SECONDS [finger]                  a window that changes its colour at each touch
@@ -442,7 +443,7 @@ static void scroll(const char *label, NSString *path, NSString *file, double spe
     Win w = {0};
     double seen = 0;
     const char *exec = executable(path);
-    if (!CGPreflightPostEventAccess()) { voided(label, "uxact may not send events (--trust)"); return; }
+    if (speed > 0 && !CGPreflightPostEventAccess()) { voided(label, "uxact may not send events (--trust)"); return; }
     if (!exec) { voided(label, "not installed"); return; }
     const BOOL finder = [path.lastPathComponent isEqual:@"Finder.app"];
     pid_t pid = finder ? finderPid() : 0;
@@ -455,6 +456,7 @@ static void scroll(const char *label, NSString *path, NSString *file, double spe
     if (!pid) { voided(label, "no process within 10 s"); return; }
     if (!finder) started(pid);
     if (!newWindow(&before, pid, 0, 3, 400, 300, 12000, &w, &seen)) voided(label, "no window");
+    else if (speed <= 0) { mark("begin", label); sleepMs(seconds * 1000); mark("end", label); }
     else {
         sleepMs(1800);                                        // loaded and still
         if (finder && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid) key(19, kCGEventFlagMaskCommand);   // as a list
