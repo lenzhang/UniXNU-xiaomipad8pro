@@ -3711,6 +3711,68 @@ static void testSharedBankPrimaryRecovery()
     CHECK(offset == cb + sm::kTlbSync && value == UINT32_MAX);
 }
 
+// piano-dpu-fast bit 2: the acceptance edge is the drain, and only when both links are seen to cross it.
+static void testDirectEdgeDrain()
+{
+  const uint64_t bytes = kSplashStride * kPanelHeight;
+  const auto run = [&](uint32_t fast, auto prepare, unsigned edges, bool shown = true) {
+    Rig r;
+    CHECK(r.ready());
+    directCrossbar(r);
+    r.f.cfg.directScanout = true;
+    r.f.cfg.fast = fast;
+    FakeSurface a(0x8c3000000ull, bytes), b(0x8d3000000ull, bytes);
+    auto qa = directRequest(r, &a), qb = directRequest(r, &b), shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+    r.hw.advance(r.hw.nextFrame - r.hw.now + 1000);   // 1 ms into a frame: the next edge takes the flush
+    prepare(r);
+    uint32_t from = 0;
+    // The outgoing frame's lease must stand for as long as the DPU fetches it.
+    r.hw.afterFrame = [&] { if (r.dpu.lastFetch.front() == a.pages[0]) CHECK(a.lease.references == 1); };
+    r.hw.observeWrite = [&](uint64_t pa, uint32_t v) { if (pa == DpuModel::kFlush && v) from = r.dpu.frameCount; };
+    const uint32_t result = r.f.requestDirect(qb);
+    CHECK(result == (shown ? kPianoDpuFlipShown : kPianoDpuFlipIndeterminate));
+    r.hw.observeWrite = {};
+    if (shown) {
+      CHECK(r.dpu.frameCount - from == edges && r.dpu.lastFetch.front() == b.pages[0]);
+      CHECK(!a.lease.references && b.lease.references == 1 && a.refs == 1);
+    } else {
+      CHECK(a.lease.references == 1 && b.lease.references == 1);   // nothing is let go
+    }
+    r.hw.afterFrame = {};
+    r.dpu.rightStalled = false;
+    r.dpu.stallFrames = 0;
+    // The way back to the shadow unmaps windows: always the further edge.
+    r.hw.advance(1000);
+    r.hw.observeWrite = [&](uint64_t pa, uint32_t v) { if (pa == DpuModel::kFlush && v) from = r.dpu.frameCount; };
+    if (shown) CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && r.dpu.frameCount - from == 2);
+    r.hw.observeWrite = {};
+    r.f.revert("model done");
+  };
+  const auto nothing = [](Rig &) {};
+  CHECK(!(kFastDefault & kFastEdge));   // asked for by name only
+  run(0, nothing, 2);
+  run(kFastDefault, nothing, 2);
+  run(kFastEdge, nothing, 1);
+  // An edge between the write and the counters: they start after it, and a further edge is needed.
+  run(kFastEdge, [](Rig &r) {
+    r.hw.observeRead = [&r, armed = true](uint64_t pa, uint32_t v) mutable {
+      if (armed && r.dpu.pendingFlush && pa == kMdp + kIntfBase + kIntfStride + kIntfFrameCount) {
+        armed = false;
+        r.hw.advance(r.hw.nextFrame - r.hw.now);
+        return r.dpu.frameCount;
+      }
+      return v;
+    };
+  }, 2);
+  // CTL takes the flush some frames late: the counters move without it, and are no proof before CTL_FLUSH clears.
+  run(kFastEdge, [](Rig &r) { r.dpu.stallFrames = 2; }, 3);
+  // A window an older flush can still reach would be let go by this latch: the further edge.
+  run(kFastEdge, [](Rig &r) { r.f.rec.held |= 1u << (sm::kSlots - 1); }, 2);
+  // The slave link does not move: never shown, both leases stay.
+  run(kFastEdge, [](Rig &r) { r.dpu.rightStalled = true; }, 0, false);
+}
+
 // piano-dpu-fast bit 1: a direct frame's backing is cleaned once for each generation of its attributes.
 static void testDirectCleanEpoch()
 {
@@ -6850,6 +6912,7 @@ int main(int argc, char **argv)
   testSharedBankPrimaryRecovery();
   testWholeTlb();
   testDirectCleanEpoch();
+  testDirectEdgeDrain();
   testDirectCursor();
   testCursorGeometry();
   testCursorPositionOnly();

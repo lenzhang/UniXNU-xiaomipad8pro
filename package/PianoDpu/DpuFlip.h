@@ -343,7 +343,11 @@ bool splashIdentity(const SmmuBank &b, Load64 load64, unsigned *walks, uint64_t 
 // piano-dpu-fast's bits.
 constexpr uint32_t kFastTlb = 1;      // a window's whole range leaves the TLB with one TLBIALL instead of a store per page
 constexpr uint32_t kFastClean = 2;    // a direct frame's backing is cleaned once for each generation of its attributes (CleanEpoch)
-constexpr uint32_t kFastAll = kFastTlb | kFastClean;
+constexpr uint32_t kFastEdge = 4;     // a direct frame's acceptance edge is the drain when both links are seen to cross it
+constexpr uint32_t kFastAll = kFastTlb | kFastClean | kFastEdge;
+// Without the argument. kFastEdge is asked for by name: v1.3.2 gives the GPU its buffer back, and lets windows go, on the proof of a
+// frame edge after CTL acceptance. The shorter proof holds on the host model and for Linux's commit-done wait, not measured on a panel.
+constexpr uint32_t kFastDefault = kFastTlb | kFastClean;
 // Each SMMU store goes through the trap path (~10 us on piano, 2026-12-30: 72 ms for a panel's 6.9k pages, the same for a map and an
 // unmap). A cursor window's few pages stay by address.
 constexpr unsigned kTlbAllPages = 64;
@@ -484,6 +488,7 @@ struct Stats {
   uint64_t cleanSkips = 0, cleanInits = 0, cleanRenewed = 0, cleanFailures = 0, cleanCheckUs = 0;
   uint64_t cleanFull = 0, cleanUnderruns = 0;
   // A window's map or unmap in the TLB (Flipper::syncPrimarySlot): with one TLBIALL, or a store per page; the time of both.
+  uint64_t edgeDrains = 0, furtherDrains = 0;   // Flipper::waitDirectLatch: done at the acceptance edge, or one edge later
   uint64_t directCleans = 0, directCleanSkips = 0, directCleanUs = 0;   // Flipper::cleanForDirect
   uint64_t tlbWhole = 0, tlbPages = 0, tlbUs = 0, tlbMaxUs = 0;
   uint64_t cleanReasons[unsigned(CleanReason::count)] = {};
@@ -630,6 +635,7 @@ class Flipper {
   };
   DirectStamp directStamp[smmu::kSlots];
   bool directShown = false, directUncertain = false, directFailed = false;
+  bool directFlip = false;           // requestDirect's own flush is under way and may be proven at its acceptance edge (present)
   bool directCounterVerified = false;
   uint32_t directFlush = 0;
   unsigned directStage = 0;
@@ -1088,7 +1094,17 @@ class Flipper {
     const uint64_t configured = latchLimitUs();
     return frames > configured ? frames : configured;
   }
-  Latch waitDirectLatch(uint64_t limit, uint64_t beforeSeq = 0)
+  // The two links' frame counters, read once the flush is in CTL_FLUSH.
+  struct LinkFrames {
+    bool known = false;
+    uint32_t left = 0, right = 0;
+  };
+  LinkFrames linkFrames() { return {true, frames(), intf(2, kIntfFrameCount)}; }
+  // flushed (piano-dpu-fast bit 2): both counters after the flush was written. CTL_FLUSH clear says the double buffers switched at a
+  // frame start; both links having crossed a frame start since the write says that neither still scans the frame before it. The
+  // two together are the drain, at the acceptance edge itself. An edge between the write and the counters, links that do not
+  // agree or that are out of step: the further edge below, as without it.
+  Latch waitDirectLatch(uint64_t limit, uint64_t beforeSeq = 0, const LinkFrames &flushed = {})
   {
     Latch l;
     const uint64_t start = hw.nowUs();
@@ -1118,6 +1134,19 @@ class Flipper {
           captureEdge(l, beforeSeq);
           l.frame = a;   // the acceptance edge, including counter wrap through zero
           l.acceptedFrame = true;
+          const uint32_t da = a - flushed.left;
+          uint32_t db = b - flushed.right;
+          // The slave may cross the same edge some lines later (bondedDirect allows 12, ~43 us).
+          for (unsigned i = 0; flushed.known && da && db + 1 == da && i < 12; ++i) {
+            hw.delayUs(5);
+            db = intf(2, kIntfFrameCount) - flushed.right;
+          }
+          if (flushed.known && da && da == db && frames() == a && bondedDirect()) {
+            ++st.edgeDrains;
+            l.ok = true;
+            return l;
+          }
+          ++st.furtherDrains;
         }
       }
       if (l.us >= limit) {
@@ -1246,9 +1275,12 @@ class Flipper {
     const uint64_t beforeSeq = hw.lastVsyncSeq();
     hw.wr(path.flushPa(), flush | cursorMask);
     hw.barrier();
+    // A new direct frame only: its outgoing window stays mapped. A return to the shadow unmaps windows and a replaced glyph's
+    // address is used again: both wait for the further edge.
+    const LinkFrames flushed = requireFrame && directFlip && !retire && (cfg.fast & kFastEdge) ? linkFrames() : LinkFrames{};
     still.afterFlush();
     // A second edge drains a replaced glyph before its IOVA can be recycled.
-    Latch l = requireFrame || retire ? waitDirectLatch(scalerStaged ? scalerLatchLimitUs() : latchLimitUs(), beforeSeq)
+    Latch l = requireFrame || retire ? waitDirectLatch(scalerStaged ? scalerLatchLimitUs() : latchLimitUs(), beforeSeq, flushed)
                                     : waitLatch(waitMask, beforeSeq);
     l.flushed = true;
     if (sample) {
@@ -2887,7 +2919,11 @@ class Flipper {
     const uint32_t cursorMask = overlay::cursorFlush(cursorShown, nextCursor, hasCursor);
     const bool moved = overlay::cursorMoved(cursorShown, nextCursor, cursorMask);
     const Target next = submitted[index] = frameTarget(index, r, ubwc);
+    // The early proof only when nothing but the frame shown is out: a window that an older, unanswered flush can still reach can be
+    // unmapped once this latch forgets it (rec.held, slots.pending), and that takes the further edge.
+    directFlip = waiting < 0 && !rec.held;
     const auto l = flushLeased(next, directFlush, &nextCursor, hasCursor ? &cursor->result : nullptr, hasCursor);
+    directFlip = false;
     r.latchUs = l.us;
     r.flushMask = l.mask;
     l.publish(r);

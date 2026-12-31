@@ -1424,13 +1424,14 @@ int presentTimingSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req
       "fence_to_flush_us_<100/250/500/1000/2000/4000/8000/overflow=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "
       "irq_wait_timeouts=%llu irq_missed_edge_waits=%llu "
       "fast=%u tlb_whole=%llu tlb_by_page=%llu tlb_us=%llu tlb_max_us=%llu "
-      "direct_cleans=%llu direct_clean_skips=%llu direct_clean_us=%llu",
+      "direct_cleans=%llu direct_clean_skips=%llu direct_clean_us=%llu edge_drains=%llu further_drains=%llu",
       get(timing.late[0]), get(timing.late[1]), get(timing.late[2]), get(timing.late[3]), get(timing.late[4]),
       get(timing.latchTimeouts), get(timing.fenceToFlush[0]), get(timing.fenceToFlush[1]), get(timing.fenceToFlush[2]),
       get(timing.fenceToFlush[3]), get(timing.fenceToFlush[4]), get(timing.fenceToFlush[5]), get(timing.fenceToFlush[6]),
       get(timing.fenceToFlush[7]), get(gFlipper.irqWaitTimeouts), get(gFlipper.irqMissedEdges),
       gFlipper.cfg.fast, get(gFlipper.st.tlbWhole), get(gFlipper.st.tlbPages), get(gFlipper.st.tlbUs), get(gFlipper.st.tlbMaxUs),
-      get(gFlipper.st.directCleans), get(gFlipper.st.directCleanSkips), get(gFlipper.st.directCleanUs));
+      get(gFlipper.st.directCleans), get(gFlipper.st.directCleanSkips), get(gFlipper.st.directCleanUs),
+      get(gFlipper.st.edgeDrains), get(gFlipper.st.furtherDrains));
   return SYSCTL_OUT(req, report, n + 1);
 }
 
@@ -1500,7 +1501,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (cfg.watchS > 3600) cfg.watchS = 3600;
   cfg.cadenceS = bootArg("piano-dpu-cadence", 0);
   if (cfg.cadenceS > 3600) cfg.cadenceS = 3600;
-  cfg.fast = bootArg("piano-dpu-fast", flip::kFastAll) & flip::kFastAll;
+  cfg.fast = bootArg("piano-dpu-fast", flip::kFastDefault) & flip::kFastAll;
   cfg.dpHoldsScanout = externalScanning;
   registerFlipRing();
   stage(6, "B1b: zero-copy flips (docs/drivers/dpu.md section 8)");
