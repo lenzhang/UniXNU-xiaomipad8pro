@@ -14,7 +14,7 @@ Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions 
 - **The Windows script no longer takes a Xiaomi Pad 8 Pro for another tablet (`W-505`)**: since `v1.2.0` `install.cmd` read the model with a leading blank and stopped every tablet; nothing was written. The Windows bundle of `v1.3.6` was replaced with the corrected script on 01-01. **Verified on Windows 11** (01-01, with a stand-in for fastboot, no tablet connected).
 - **A shorter way when HyperOS is in slot B (`W-502`)**: any official update moves it to slot A; the full package is needed only when no update is offered. The scripts do not switch to slot A while it holds an unfinished update. **Host only, pending tablet verification**.
 
-- **A warm battery or a low charge no longer keeps the flashlight dark (`W-504`).** At 45 °C on the battery, or when the LED module reported a low supply, a current limit, heat or a short, the light was switched off or refused. The stock driver has no such limit, so it is gone. **Host only, pending tablet verification**.
+- **A warm battery or a low charge no longer keeps the flashlight dark (`W-504`).** At 45 °C on the battery, or when the LED module reported a low supply or a current limit, the light was switched off or refused. The stock driver has no such limit, so it is gone. **Host only, pending tablet verification**.
 
 - **The flashlight button says why there is no light (`W-504`).** A press without effect used to say nothing, and without the driver the button could not be pressed. One line under its name now gives the reason, and the feedback bundle holds the flashlight's state. **Host only, pending tablet verification**.
 

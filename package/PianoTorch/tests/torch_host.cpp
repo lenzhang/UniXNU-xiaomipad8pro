@@ -386,13 +386,13 @@ static void testFailures()
   o = u.request(1000, 50, 0);
   CHECK(!o.lit && o.reason == Reason::writeFailed && a.writes.empty() && q.port.writeFailures >= 1 && (q.port.lastWriteStatus & 0xe));
 
-  // over-temperature right after on: the module sees to it itself, as under the stock drivers
+  // a fault the module reports right after on: off again
   piano(a);
   a.r(kPpid, kRegStatus2) = kSts2Otst1;
   Port r(true);
   Torch w(r.bus, 100);
   o = w.request(1000, 50, 0);
-  CHECK(o.lit && w.poll(2000).lit && a.flash(kRegChanEn) == 3);
+  CHECK(!o.lit && o.reason == Reason::pmicThermal && a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0);
 }
 
 static void testGuard()
@@ -422,7 +422,8 @@ static void testGuard()
   CHECK(t.request(12000, 50, 0).lit);
   CHECK(t.request(71000, 50, 0).lit);
   a.r(kPpid, kRegStatus1) = 0x01;   // channel 0 short
-  CHECK(t.poll(72000).lit);
+  o = t.poll(72000);
+  CHECK(!o.lit && o.reason == Reason::shortCircuit);
   a.r(kPpid, kRegStatus1) = 0;
   // one unreadable poll is tolerated, two are not
   CHECK(t.request(300000, 50, 0).lit);
@@ -450,9 +451,7 @@ static void testGuard()
   a.r(kPpid, kRegIntRtSts) = kRtFault;
   CHECK(t.request(600000, 50, 0).lit && t.poll(601000).lit);
   a.r(kPpid, kRegStatus1) |= 0x04;
-  CHECK(t.poll(602000).lit);
-  t.describe(602000, line, sizeof line);
-  CHECK(!strcmp(line, "on 50 mA (2 x 25 mA, itarget 4); the module reports SHORT OPEN"));
+  CHECK(t.poll(602000).reason == Reason::shortCircuit && !a.flash(kRegChanEn));
   CHECK(onlyFlash(a));
 }
 

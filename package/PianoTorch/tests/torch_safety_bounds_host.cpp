@@ -195,24 +195,23 @@ void checkSoftwareDeadline(unsigned seconds, unsigned expectedSeconds)
   CHECK(!torch.poll(end + 1000).lit && pmic.writeAttempts == writes);
 }
 
-// What the module reports never keeps the lamp dark: the stock torch path reads none of these bits.
-void testFaultsAreToldOnly()
+void testFaultCutoffs()
 {
-  const struct { uint8_t reg, bits; const char *word; } cases[] = {
-    {kRegStatus2, kSts2Otst1, "OVER-TEMPERATURE"}, {kRegStatus2, kSts2Otst2, "OVER-TEMPERATURE"},
-    {kRegStatus2, kSts2BobThermOverload, "OVER-TEMPERATURE"}, {kRegStatus2, kSts2VphLow, "LOW-SUPPLY"},
-    {kRegStatus2, kSts2BclIbat, "CURRENT-LIMIT"}, {kRegStatus2, kSts2BobIlimS1, "CURRENT-LIMIT"},
-    {kRegStatus2, kSts2BobIlimS2, "CURRENT-LIMIT"}, {kRegStatus1, 0x01, "SHORT"}, {kRegStatus1, 0x04, "SHORT"},
+  const struct { uint8_t reg, bits; Reason reason; } cases[] = {
+    {kRegStatus2, kSts2Otst1, Reason::pmicThermal}, {kRegStatus2, kSts2Otst2, Reason::pmicThermal},
+    {kRegStatus2, kSts2BobThermOverload, Reason::pmicThermal},
+    {kRegStatus1, 0x01, Reason::shortCircuit}, {kRegStatus1, 0x04, Reason::shortCircuit},
   };
-  for (const auto &[addr, bits, word] : cases) {
+  for (const auto &[addr, bits, reason] : cases) {
     FlashPmic pmic;
     Torch torch(pmic.bus(), 400);
+    CHECK(torch.request(0, 300, 0).lit);
+    const uint64_t trip = 1000;
     pmic.reg[addr] = bits;
-    CHECK(torch.request(0, 300, 0).lit && torch.poll(1000).lit && torch.request(1500, 400, 0).lit);
-    char line[128];
-    torch.describe(2000, line, sizeof line);
-    CHECK(std::strstr(line, word));
-    checkTeardown(pmic, torch, torch.turnOff(3000, Reason::user), Reason::user);
+    const auto off = torch.poll(trip);
+    CHECK(off.steps.writes == 4 && off.steps.readbacks == 4);
+    checkTeardown(pmic, torch, off, reason);
+    pmic.reg[addr] = 0;
   }
 }
 
@@ -276,7 +275,7 @@ int main()
 {
   testCurrentBounds();
   for (unsigned seconds : {1u, 1800u, 1801u, UINT32_MAX}) checkSoftwareDeadline(seconds, seconds);
-  testFaultsAreToldOnly();
+  testFaultCutoffs();
   testSpmiWriteFaults();
   testBootOff();
   if (failures) return 1;

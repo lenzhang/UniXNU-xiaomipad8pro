@@ -340,6 +340,8 @@ enum PianoTorchAnswer {
     if result == kIOReturnNotPrivileged || state.contains("console user changed") {
       return PianoL10n.s(en: "Another user has the screen now", zh: "现在是另一个用户在使用屏幕")
     }
+    if state.contains("over-temperature") { return PianoL10n.s(en: "The light is too hot. Try again in a few minutes", zh: "手电筒过热，请过几分钟再试") }
+    if state.contains("short-circuit") { return PianoL10n.s(en: "The light's chip reports a short circuit", zh: "手电筒芯片报告短路，已关灯") }
     if state.contains("piano-torch=1") { return PianoL10n.s(en: "Switched off by a boot argument", zh: "启动参数关掉了手电筒") }
     if state.hasPrefix("starting") { return PianoL10n.s(en: "Not ready yet, try again shortly", zh: "手电筒还没有准备好，请稍后再试") }
     if state.hasPrefix("unavailable") { return PianoL10n.s(en: "The light's chip did not answer. Restart the tablet", zh: "手电筒芯片没有回应，请重启平板") }

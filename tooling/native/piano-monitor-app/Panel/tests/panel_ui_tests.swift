@@ -322,7 +322,8 @@ struct PanelUITests {
     s.settle()
     for (state, said) in [("unavailable: the flash APID belongs to another execution environment", "手电筒芯片没有回应，请重启平板"), ("starting", "手电筒还没有准备好，请稍后再试"),
                           ("off (a write or its read-back failed)", "手电筒芯片没有接受命令，请再按一次"), ("off unconfirmed (system sleep)", "手电筒芯片没有接受命令，请再按一次"),
-                          ("off (console user changed)", "现在是另一个用户在使用屏幕"), ("off (system sleep)", "灯没有亮，请再按一次"), ("off (asked)", "灯没有亮，请再按一次")] {
+                          ("off (console user changed)", "现在是另一个用户在使用屏幕"),
+                          ("off (the module's over-temperature bits)", "手电筒过热，请过几分钟再试"), ("off (a channel's short-circuit bit)", "手电筒芯片报告短路，已关灯"), ("off (system sleep)", "灯没有亮，请再按一次"), ("off (asked)", "灯没有亮，请再按一次")] {
       check(PianoTorchAnswer.problem(result: KERN_SUCCESS, state: state) == said, "\(state): \(PianoTorchAnswer.problem(result: KERN_SUCCESS, state: state))")
     }
     check(PianoTorchAnswer.problem(result: kIOReturnNotPrivileged, state: "off") == "现在是另一个用户在使用屏幕", "privilege")

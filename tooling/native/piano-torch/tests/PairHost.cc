@@ -201,10 +201,8 @@ int main() {
   dispatch(true);
   CHECK(service.ma == 300 && writes.empty());
   regs[kRegStatus1] |= 1;
-  regs[kRegStatus2] = kSts2Otst2;
   dispatch(true);
-  CHECK(service.ma == 300 && writes.empty());   // told, not acted on, as in the stock drivers (W-504)
-  regs[kRegStatus2] = 0;
+  checkOff();
   regs[kRegStatus1] = regs[kRegIntRtSts] = 0;
   CHECK(panel(2) == 0);
   temps = {.batteryValid = true, .batteryCenti = 4500};
