@@ -43,7 +43,7 @@ inline uint64_t hostTime()
 inline void hostNanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 #define absolutetime_to_nanoseconds hostNanoseconds
 
-inline void *hostAlloc(size_t n) { hostHeap += long(n); return calloc(1, n); }
+inline void *hostAlloc(size_t n) { hostHeap += long(n); void *p = malloc(n); if (p) memset(p, 0xa5, n); return p; }   // as the kernel: not cleared
 inline void hostFree(void *p, size_t n) { hostHeap -= long(n); free(p); }
 #define IOMallocType(T) static_cast<T *>(hostAlloc(sizeof(T)))
 #define IOFreeType(p, T) hostFree(p, sizeof(T))

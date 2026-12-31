@@ -461,6 +461,7 @@ void threadMain(void *, wait_result_t)
   thread_set_thread_name(current_thread(), "PianoKeyboard devauth");
   if (!gWork) {
     gWork = IOMallocType(Work);
+    memset(static_cast<void *>(gWork), 0, sizeof *gWork);   // it starts as the static object it was: nothing says the kernel clears it
     Sm8750ScmInit(&gWork->scm, &kScmOps);
   }
   uint8_t *elf = nullptr;
