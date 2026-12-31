@@ -22,7 +22,7 @@
 
 extern "C" OSStatus AuthorizationPluginCreate(const AuthorizationCallbacks *, AuthorizationPluginRef *, const AuthorizationPluginInterface **);
 
-static int gViews, gModals, gAllowed, gDeactivated;
+static int gViews, gModals, gAllowed, gDeactivated, gKeysAsked;
 static std::string gUser, gPassword, gStatus;
 static void (^gVerifyPin)(NSString *, PianoUnlockVerifyCallback);
 static void (^gVerifyNative)(NSString *, NSString *, PianoUnlockVerifyCallback);
@@ -174,6 +174,8 @@ int main() {
         for (SEL sel : {@selector(makeKeyAndOrderFront:), @selector(orderFrontRegardless), @selector(orderFront:)}) {
             method_setImplementation(class_getInstanceMethod([NSWindow class], sel), imp_implementationWithBlock(^(id, id) {}));
         }
+        // never the real one: the page's panel would take the keyboard of whoever works on this Mac
+        method_setImplementation(class_getInstanceMethod([NSWindow class], @selector(makeKeyWindow)), imp_implementationWithBlock(^(id) { ++gKeysAsked; }));
         method_setImplementation(class_getInstanceMethod([NSApplication class], @selector(activateIgnoringOtherApps:)),
                                  imp_implementationWithBlock(^(id, BOOL) {}));
         method_setImplementation(class_getInstanceMethod([NSAlert class], @selector(runModal)), imp_implementationWithBlock(^NSModalResponse(NSAlert *a) {
@@ -243,6 +245,8 @@ int main() {
         [page cancelOperation:nil];
         (void)pump(0.3, ^{ return false; });
         CHECK(closed == 0 && page.contentView, "Escape does not close it");
+        gKeysAsked = 0;
+        CHECK(pump(4, ^{ return gKeysAsked >= 2; }), "without the keys the page asks for them again and again");
         [NSNotificationCenter.defaultCenter removeObserver:closing];
         gVerifyPin(@"1234", nil);
         CHECK(pump(5, ^{ return gAllowed == 3; }) && gUser == "alice" && gPassword == "p\"w\x01", "PIN: exact credentials");
@@ -289,7 +293,9 @@ int main() {
         gVerifyPin(@"1234", nil);
         gPlugin->MechanismDeactivate(gMech);
         CHECK(pump(5, ^{ return gDeactivated == 1; }), "DidDeactivate");
+        gKeysAsked = 0;
         (void)pump(1.5, ^{ return false; });
+        CHECK(gKeysAsked == 0, "a page that is gone asks for no keys");
         CHECK(gAllowed == before, "no result for a deactivated mechanism");
 
         // 7. Face unlock beside the PIN: the pill follows the service, a tap asks for another look, and a match logs in with exactly what the

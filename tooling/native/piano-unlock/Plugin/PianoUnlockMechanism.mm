@@ -242,14 +242,33 @@ NSRect currentBuiltinDisplayFrame(void) {
 
 } // namespace
 
-// A panel that takes the keyboard without its application being the active one: macOS refuses SecurityAgent's helper the activation
-// while the page comes up, and keys then went nowhere until the first touch (W-486).
+// A panel that takes the keys while loginwindow is the front process, as it is for as long as the page stands (W-486).
 @interface PianoUnlockWindow : NSPanel
 @end
 @implementation PianoUnlockWindow
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return YES; }
 @end
+
+// WindowServer refuses the page the keys while Apple's installer progress is in front, the first second after a restart ("isn't
+// permitted to be in front", 2026-12-31), and loginwindow takes them as it comes to the front some seconds later. This process hears of
+// neither, so the page asks each second for as long as no window here has them. Main thread only; the caller cancels it.
+static dispatch_source_t askForKeys(PianoUnlockWindow *win) {
+    __weak PianoUnlockWindow *weakWin = win;
+    __block BOOL had = win.keyWindow;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 5);
+    dispatch_source_set_event_handler(timer, ^{
+        PianoUnlockWindow *w = weakWin;
+        if (w && !NSApp.keyWindow) [w makeKeyWindow];
+        if (w.keyWindow != had) {
+            had = w.keyWindow;
+            pluginLog("UI keys=%d", had);
+        }
+    });
+    dispatch_resume(timer);
+    return timer;
+}
 
 struct PianoUnlockPluginCtx {
     const AuthorizationCallbacks *callbacks;
@@ -260,6 +279,7 @@ struct PianoUnlockMechCtx {
     AuthorizationEngineRef engine;
     char mechId[64];
     PianoUnlockWindow * __strong window;
+    dispatch_source_t __strong keys;
     id __strong screenObserver;
     std::shared_ptr<std::atomic<bool>> alive;
     std::shared_ptr<PianoFaceWait> face;   // main thread only
@@ -289,6 +309,8 @@ static void teardownUnlockWindow(PianoUnlockMechCtx *m) {
         id obs = m->screenObserver;
         m->window = nil;
         m->screenObserver = nil;
+        if (m->keys) dispatch_source_cancel(m->keys);
+        m->keys = nil;
         if (obs) {
             [[NSNotificationCenter defaultCenter] removeObserver:obs];
         }
@@ -697,6 +719,7 @@ static OSStatus pianoMechInvoke(AuthorizationMechanismRef inMechanism) {
         [NSApp activateIgnoringOtherApps:YES];
         [win makeKeyAndOrderFront:nil];
         [win orderFrontRegardless];
+        m->keys = askForKeys(win);
 
         // Three seconds of a running main loop with the window up: it did not crash and it does not hang.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ reportUiAlive(); });
