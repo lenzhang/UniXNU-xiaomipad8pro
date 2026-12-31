@@ -190,6 +190,9 @@ struct geni_spi {
     int last_cs;
     unsigned poll_limit;                // iterations of the completion poll before cancel/abort
     int (*cancel_requested)(void *ctx);  // optional; called with se.ctx before issuing a command and during polling
+    // Optional, SE DMA only: called with se.ctx and the transfer's length once the engine runs, before the first completion poll, and
+    // with 0 when the polls have ended. The first call may sleep through the time the bytes are known to need on the wire.
+    void (*waiting)(void *ctx, size_t len);
     int caller_recovers;                 // leave abort/reset to the caller, which may need to disconnect its pins first
     int poll_only;                      // 1: switch the engine interrupt outputs off after init (completion polled); 2: leave them on
     uint32_t snap_irq, snap_status, snap_txfs, snap_rxfs;  // registers read just before a timed-out transfer is cancelled

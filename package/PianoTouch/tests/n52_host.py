@@ -21,6 +21,7 @@ def extract(pkg, out):
     # the OS metaclass boilerplate and the public IOKit override declarations.
     fields = section(driver, '  enum class BusKind', '\npublic:')
     (out / 'fields.inc').write_text(fields)
+    (out / 'wait.inc').write_text(section(driver, 'void seDelay(', 'uint32_t smmuRead('))
     (out / 'args.inc').write_text(section(driver, 'struct Args {', 'uint32_t bootArg('))
     current = '#include "TouchWorker.inc"' in driver
     names = ['step', 'busXfer', 'identify', 'firmware', 'startScanning', 'frame', 'contacts',

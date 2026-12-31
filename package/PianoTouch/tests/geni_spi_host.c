@@ -184,6 +184,15 @@ static void inval(void *c, void *v, size_t l) { (void)c; (void)v; (void)l; cache
 
 static void fill(uint8_t *b, size_t n, unsigned seed) { for (size_t i = 0; i < n; i++) b[i] = (uint8_t)(seed + i * 7 + (i >> 3)); }
 
+static unsigned waits;
+static size_t wait_len[2];
+static void waiting(void *ctx, size_t len) {
+    struct sim *m = ctx;
+    CHECK(waits < 2);
+    if (len) CHECK(m->last_cmd0);   // the command has been issued
+    wait_len[waits++] = len;
+}
+
 int main(void) {
     struct sim m; struct geni_spi s;
     // protocol checks
@@ -282,6 +291,14 @@ int main(void) {
             CHECK(m.dma_tx_stat == 0 && m.dma_rx_stat == 0);               // status cleared after each transfer
         }
         CHECK(cache.clean == sizeof dl / sizeof *dl && cache.clean_inval == cache.clean && cache.inval == cache.clean);
+        // the wait hook: once with the length when the engine runs, once with 0 after the last poll, on every end of a transfer
+        s.waiting = waiting;
+        waits = 0;
+        fill(tx, 100, 9); CHECK(geni_spi_transfer(&s, tx, rx, 100, 0) == 0);
+        CHECK(waits == 2 && wait_len[0] == 100 && wait_len[1] == 0);
+        m.stuck = 1; waits = 0;
+        CHECK(geni_spi_transfer(&s, tx, rx, 8, 0) == GENI_ERR_TIMEOUT && waits == 2 && wait_len[0] == 8 && wait_len[1] == 0);
+        m.stuck = 0; s.waiting = 0;
         // TX only and RX only
         fill(tx, 33, 5); CHECK(geni_spi_transfer(&s, tx, 0, 33, 0) == 0 && m.last_cmd0 >> GENI_M_OPCODE_SHIFT == 1 && memcmp(m.seen_tx, tx, 33) == 0);
         memset(rx, 0, 20); CHECK(geni_spi_transfer(&s, 0, rx, 20, 0) == 0 && m.last_cmd0 >> GENI_M_OPCODE_SHIFT == 2);

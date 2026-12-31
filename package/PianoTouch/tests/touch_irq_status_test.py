@@ -17,7 +17,9 @@ class TouchIrqStatus(unittest.TestCase):
         self.assertIn('fPin.open("PianoTouch", 162,', (PACKAGE / "TouchWorker.inc").read_text())
 
         self.assertRegex(status, r'" idle_asks=%u idle_acks=%u idle_errors=%u idle_quiet=%u"')
-        self.assertIn("char line[1536];", driver.split("int sysctlTouchNative(", 1)[1].split("\n}", 1)[0])
+        self.assertRegex(status, r'" cost_frames=%u cost_read_us=%llu cpu_wait_us=%llu cpu_copy_us=%llu cpu_decode_us=%llu"')
+        self.assertRegex(status, r'" wait_sleeps=%u wait_late=%u wait_polls=%llu"')
+        self.assertIn("char line[1792];", driver.split("int sysctlTouchNative(", 1)[1].split("\n}", 1)[0])
 
         irq = (PACKAGE.parent / "common/PianoIrq.h").read_text()
         self.assertRegex(irq, r'uint32_t gen\(\) const \{ return ok \? generation\(&s->gen\[wakeSlot\]\) : 0; \}')

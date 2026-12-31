@@ -53,6 +53,25 @@ static void IOSleep(unsigned ms) {
     clockMs += ms;
 }
 [[maybe_unused]] static void IODelay(unsigned) {}
+// The driver's own wait for a transfer (seDelay, seWaiting). The engine's model is done at once, so the clock stands still in it.
+constexpr unsigned kSpinPolls = 300;
+static unsigned gDelayCalls;
+static bool gDelaySleeps = true;
+static std::vector<uint32_t> slept;   // each sleep, in us
+typedef const void *event_t;
+enum { THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL, TIMEOUT_URGENCY_LEEWAY = 0x20 };
+#ifndef NSEC_PER_USEC
+#define NSEC_PER_USEC 1000ull
+#endif
+static uint64_t thread_get_runtime_self() { return clockMs * 1000000; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+static void assert_wait_timeout_with_leeway(event_t, int, int, uint32_t us, uint32_t leeway, uint32_t scale) {
+    assert(!leeway && scale == NSEC_PER_USEC);
+    slept.push_back(us);
+}
+#define THREAD_CONTINUE_NULL nullptr
+static void thread_block(void *) {}
+#include "wait.inc"
 static void note(const char *, ...) __attribute__((format(printf, 1, 2)));
 static void note(const char *, ...) {}
 static void append(char *, size_t, size_t &, const char *, ...) {}
@@ -60,7 +79,6 @@ static const char *hex(const uint8_t *, unsigned, char *, size_t) { return ""; }
 static bool kUnitCalibrationPresent = false;
 static Calibration kUnitCalibration{};
 static int kUnitInvertYOverride = -1;
-[[maybe_unused]] static unsigned gDelayCalls;
 static bool opened, latched, high, race, early, broken;
 static unsigned opens, waits, samples, arms, writes, fullDuplex, rxOnly, idleResets;
 static uint32_t generationCount;
@@ -279,7 +297,9 @@ bool PianoTouch::gpioUp() { abort(); }
 bool PianoTouch::busUp() { return geniUp(); }
 bool PianoTouch::geniUp() {
     fBus = BusKind::geni;
-    fSpi.se = {nullptr, seRd, seWr, nullptr};
+    fSpi.se = {nullptr, seRd, seWr, seDelay};
+    fSpi.waiting = seWaiting;
+    gWait.khz = 9600;
     fSpi.wrapper = {nullptr, wrapper, nullptr, nullptr};
     fSpi.use_dma = 1;
     fSpi.dma = {nullptr, nullptr, nullptr, nullptr, txDma, rxDma, 1, 2, sizeof txDma};
@@ -622,9 +642,12 @@ static void replay(Scenario scenario) {
                 check("acknowledged, the controller quiet: a frame every 1.5 s, nothing on the bus between", t.fIdleAsks == 1 &&
                       t.fIdleAcks == 1 && !t.fIdleErrors && t.fQuiet.quiet && !t.fReDozes && !scan.active &&
                       t.fReads - before <= (30000 - 10000) / 1500 + 2 && writes == phase + 2 * (t.fReads - before));
+                check("a frame read sleeps once, until 130 us before its last bit; the prefix and the commands do not", slept.size() ==
+                      t.fReads - before && std::all_of(slept.begin(), slept.end(), [&](uint32_t us) { return us == slept[0]; }) &&
+                      slept[0] == (frameBytes(t.fChip) - 1) * 8000 / 9600 - 130 && t.fCost.frames == t.fReads && t.fCost.sleeps == t.fReads);
                 finish();
             }
-            if (!before && clockMs > 10000) before = t.fReads, phase = writes;
+            if (!before && clockMs > 10000) before = t.fReads, phase = writes, slept.clear();
             play(ms);
             break;
         case dozeBetween:   // the second finger lands between the two commands

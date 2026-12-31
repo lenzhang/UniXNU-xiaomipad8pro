@@ -267,6 +267,7 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
         wr(s, SE_DMA_TX_LEN, (uint32_t)len);
     }
     int tx_done = !tx, rx_done = !rx, status = GENI_ERR_TIMEOUT;
+    if (s->waiting) s->waiting(s->se.ctx, len);
     for (unsigned n = 0; n < s->poll_limit; n++) {
         if (cancelled(s)) return GENI_ERR_CANCELLED;
         uint32_t ts = tx ? rd(s, SE_DMA_TX_IRQ_STAT) : 0, rs = rx ? rd(s, SE_DMA_RX_IRQ_STAT) : 0;
@@ -280,6 +281,7 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
         if (tx_done && rx_done) { status = 0; break; }
         if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);
     }
+    if (s->waiting) s->waiting(s->se.ctx, 0);
     s->last_tx_in = tx ? rd(s, SE_DMA_TX_LEN_IN) : 0;
     s->last_rx_in = rx ? rd(s, SE_DMA_RX_LEN_IN) : 0;
     // DONE may arrive for a short receive. Leave the caller's buffer untouched and reset the engine on that path.

@@ -95,6 +95,7 @@ extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still
 #include <libkern/libkern.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include "Nt36532.h"
@@ -129,6 +130,7 @@ namespace { pianoperf::InputNotifier gPerfInput; }   // PianoThermal's input boo
 #endif
 extern "C" {
 #include "GeniSpi.h"
+uint64_t thread_get_runtime_self(void);   // the calling thread's CPU time (mach_absolute_time units), as PianoThermal takes it
 }
 
 using namespace pianotouch;
@@ -345,8 +347,9 @@ void dmaClean(void *, void *p, size_t n) { dmaCache(p, n, 0); }
 void dmaCleanInval(void *, void *p, size_t n) { dmaCache(p, n, 1); }
 void dmaInval(void *, void *p, size_t n) { dmaCache(p, n, 2); }
 
-// The engine's register callbacks. The delay: with SE DMA the first polls of a transfer spin (1 us), later ones sleep (1 ms), so a
-// frame read (2-5 ms) does not hold a CPU. In FIFO mode every poll spins (the FIFO is 64 bytes: the engine waits for each refill).
+// The engine's register callbacks. The wait for a transfer: with SE DMA one sleep for its time on the wire (seWaiting), then polls
+// that spin (1 us and three register reads each), and past kSpinPolls sleep (1 ms). The spinning alone held a CPU for the whole of a
+// frame read (2.3 ms at 19.2 MHz): a poll takes several times its 1 us. In FIFO mode every poll spins (the FIFO is 64 bytes: the engine waits for each refill).
 // poll_limit is set per transfer from its length and the rate (PianoTouch::pollLimit): twice the time on the wire, plus a margin.
 constexpr unsigned kSpinPolls = 300;
 unsigned gDelayCalls;
@@ -361,6 +364,37 @@ void seDelay(void *, unsigned us)
 {
   if (!gDelaySleeps || ++gDelayCalls <= kSpinPolls) IODelay(us);
   else IOSleep(1);
+}
+uint64_t cpuNs()
+{
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(thread_get_runtime_self(), &ns);
+  return ns;
+}
+// The waits of all transfers so far; only the frame thread uses the bus.
+struct EngineWait {
+  uint64_t beganNs = 0, ns = 0;
+  uint32_t khz = 0, sleeps = 0, late = 0, polls = 0;
+  bool slept = false;
+} gWait;
+void seWaiting(void *, size_t len)
+{
+  if (!len) {
+    gWait.ns += cpuNs() - gWait.beganNs;
+    gWait.polls += gDelayCalls;
+    if (gWait.slept && !gDelayCalls) ++gWait.late;
+    return;
+  }
+  gWait.beganNs = cpuNs();
+  gDelayCalls = 0;
+  const uint32_t us = gDelaySleeps ? wireSleepUs(len, gWait.khz) : 0;
+  gWait.slept = us != 0;
+  if (!us) return;
+  ++gWait.sleeps;
+  // A deadline to the microsecond and without coalescing (as PianoNativeUfs waits for its commands); IOSleep's unit is 1 ms.
+  assert_wait_timeout_with_leeway((event_t)&gWait, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_LEEWAY, us, 0,
+                                  NSEC_PER_USEC);
+  thread_block(THREAD_CONTINUE_NULL);
 }
 
 uint32_t smmuRead(uint32_t off) { return rd32(gSmmu.va + off); }
@@ -706,6 +740,7 @@ class PianoTouch : public IOService {
   IdleDoze fIdleDoze;
   IdleDoze::Send fDozeFor = IdleDoze::Send::none;   // whose command fDoze waits for (none: the stale-interrupt path's)
   uint32_t fIdleAsks = 0, fIdleAcks = 0, fIdleErrors = 0;
+  FrameCost fCost;
   uint32_t fRateKhz = 0;   // the SPI rate the GENI divider gives
   bool fRateProven = false;   // the controller's CRC took an image at it
   int fPanel = kPanelUnknown;   // gpio100: the firmware image's panel
@@ -1327,6 +1362,8 @@ bool PianoTouch::geniUp()
   }
   gDelaySleeps = fSpi.use_dma;
   fRateKhz = (c.seHz / div) / 1000;
+  gWait.khz = fRateKhz;
+  fSpi.waiting = seWaiting;
   for (unsigned pass = 0; pass < 2; ++pass) {
     const bool irqOn = gArgs.seirq == 2 || (gArgs.seirq == 0 && pass == 1);
     fSpi.poll_only = irqOn ? 2 : 1;
@@ -1997,6 +2034,14 @@ void PianoTouch::nativeStatus(char *out, size_t size)
   append(out, size, used, " idle_asks=%u idle_acks=%u idle_errors=%u idle_quiet=%u",
          __atomic_load_n(&fIdleAsks, __ATOMIC_RELAXED), __atomic_load_n(&fIdleAcks, __ATOMIC_RELAXED),
          __atomic_load_n(&fIdleErrors, __ATOMIC_RELAXED), __atomic_load_n(&fQuiet.quiet, __ATOMIC_RELAXED) ? 1u : 0u);
+  // What a frame costs (TouchPace.h FrameCost), sums: divide the difference of two readings by that of cost_frames.
+  append(out, size, used, " cost_frames=%u cost_read_us=%llu cpu_wait_us=%llu cpu_copy_us=%llu cpu_decode_us=%llu",
+         __atomic_load_n(&fCost.frames, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&fCost.readUs, __ATOMIC_RELAXED),
+         (unsigned long long)__atomic_load_n(&fCost.waitNs, __ATOMIC_RELAXED) / 1000,
+         (unsigned long long)__atomic_load_n(&fCost.copyNs, __ATOMIC_RELAXED) / 1000,
+         (unsigned long long)__atomic_load_n(&fCost.decodeNs, __ATOMIC_RELAXED) / 1000);
+  append(out, size, used, " wait_sleeps=%u wait_late=%u wait_polls=%llu", __atomic_load_n(&fCost.sleeps, __ATOMIC_RELAXED),
+         __atomic_load_n(&fCost.late, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&fCost.polls, __ATOMIC_RELAXED));
   append(out, size, used, " penframes=%u penrel=%u penbad=%u pengap=%u penlost=%u", fPen.frames, fPen.releases, fStylus.bad,
          fPen.range.longestGapMs, fPen.range.lost);
   append(out, size, used, " touch_mode=%u mode_switches=%u mt_published=%u mt_reports=%u mt_errors=%u",
@@ -2496,7 +2541,7 @@ int sysctlTouchInject(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   PianoTouch *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
   if (!t) return ENOENT;
-  char line[1536];
+  char line[1792];
   t->nativeStatus(line, sizeof line);
   int e = SYSCTL_OUT(req, line, strlen(line) + 1);
   if (e || !req->newptr) return e;
@@ -2516,7 +2561,7 @@ int sysctlTouchNative(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   PianoTouch *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
   if (!t) return ENOENT;
-  char line[1536];
+  char line[1792];
   t->nativeStatus(line, sizeof line);
   int e = SYSCTL_OUT(req, line, strlen(line) + 1);
   if (e || !req->newptr) return e;

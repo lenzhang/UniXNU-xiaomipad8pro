@@ -34,7 +34,7 @@ catalog's QcomGeniSpi lineage), BSD-2-Clause-Patent:
   GeniSpi.c (sha256 2042cfc9647391e24d5a558202046425ac62a05adfc73afe769367b8374e3f91), GeniSpi.h (sha256
   e73891e4571c5323bca27aaf987bafa002856dfa1dcee156ff31b119e2d3ae3c) and Test/geni-spi.c as tests/geni_spi_host.c (sha256
   a5b8a9ab217590064fc8ce701ceee5f2dcfbc0b3f0b0d8907505bae25fb2c113): copied unchanged. The GENI SPI master (FIFO and SE DMA modes,
-  polled), its register model test.
+  polled), its register model test. Changed here since (git log), last the `waiting` hook around the DMA polls (W-490).
 
 Project-SunUEFI (unixnu-research/Project-SunUEFI, main 4ef87402e9d58465af871e4c4f4a5de87599d81c), BSD-2-Clause-Patent (file headers):
   uefi/components/touch-product/PianoTouchService.c (sha256 f1ba8aba2e2e7abd80b32586c5c807fe8d7a7e972c66aa537b8de8dcd2bcead1)

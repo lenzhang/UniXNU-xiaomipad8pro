@@ -2082,6 +2082,22 @@ static void testRearmResample()
 
 // The idle mode asked for again after a touch: the baseline command 3 s after the last use, the mode command 250 ms later, both once
 // when the controller goes quiet; 6, 12, 24, 48 and then 60 s apart while it does not.
+void testWireSleep()
+{
+  // The read of a frame at the two rates in use: 5447 bytes after the prefix, 2269 and 4539 us on the wire.
+  CHECK(wireSleepUs(5447, 19200) == 2139 && wireSleepUs(5447, 9600) == 4409);
+  // Short transfers are polled, and an unknown rate never sleeps.
+  CHECK(!wireSleepUs(2, 9600) && !wireSleepUs(256, 9600) && !wireSleepUs(64, 9600) && !wireSleepUs(5447, 0));
+  // Never within a wake of the end, at any length and rate (1000 is the least piano-touch-khz).
+  unsigned wrong = 0;
+  for (uint32_t khz : {1000u, 9600u, 19200u})
+    for (uint32_t n = 1; n <= 64 * 1024; ++n) {
+      const uint64_t wire = uint64_t(n) * 8000 / khz, us = wireSleepUs(n, khz);
+      wrong += us && (us < kWakeUs || us + kWakeUs != wire);
+    }
+  CHECK(!wrong);
+}
+
 void testIdleDoze()
 {
   using Send = IdleDoze::Send;
@@ -2130,6 +2146,7 @@ int main(int argc, char **argv)
   testStaleIrqDrain();
   testStaleIrqBackoff();
   testStaleIrqReDoze();
+  testWireSleep();
   testIdleDoze();
   testBringUpBits();
   testRealImages(argc, argv);

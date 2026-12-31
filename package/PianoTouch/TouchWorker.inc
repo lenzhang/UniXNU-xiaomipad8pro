@@ -134,9 +134,11 @@ uint32_t PianoTouch::readAnnounced()
     ++fReadsSinceStats;
     const uint64_t since = now - fLastReadMs;
     fLastReadMs = now;
-    const uint64_t t0 = nowUs();
+    const EngineWait wait0 = gWait;
+    const uint64_t t0 = nowUs(), cpu0 = cpuNs();
     const int rc = readFrame(fChip, fFrame, kMaxFrame);
     const uint32_t us = uint32_t(nowUs() - t0);
+    const uint64_t cpu1 = cpuNs(), waited = gWait.ns - wait0.ns;
     fReadUsSum += us;
     if (us > fReadUsMax) fReadUsMax = us;
     // A blank may land between the DMA doorbell and completion. Discard
@@ -144,6 +146,16 @@ uint32_t PianoTouch::readAnnounced()
     if (inputQuiescing()) return 0;
     if (rc) ++fReadErrors;
     const FrameResult result = rc ? FrameResult::invalid : frame(us);
+    if (!rc) {
+      __atomic_add_fetch(&fCost.frames, 1u, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&fCost.readUs, us, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&fCost.waitNs, waited, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&fCost.copyNs, cpu1 - cpu0 - waited, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&fCost.decodeNs, cpuNs() - cpu1, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&fCost.sleeps, gWait.sleeps - wait0.sleeps, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&fCost.late, gWait.late - wait0.late, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&fCost.polls, gWait.polls - wait0.polls, __ATOMIC_RELAXED);
+    }
     fMachine.recovery.observed(result);
     if (fMachine.recovery.pending) {
       quiesce();

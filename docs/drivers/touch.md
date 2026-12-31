@@ -520,12 +520,25 @@ alone after 3 s; it has not measured it.
 - `machdep.piano_touch_native`: `idle_asks` (BF01 sent), `idle_acks` (taken), `idle_errors` (either command not sent or not taken),
   `idle_quiet` (1: the controller announces no stream now). `piano-touch-mode` other than 2 sends nothing.
 
+**What a frame costs** (2027-01-01, W-490; `TouchPace.h` `wireSleepUs`, `PianoTouch.cpp` `seWaiting`; host-tested, not run). Measured
+on tablet 1: 2.8 ms of CPU a frame at 19.2 MHz with a read of 2452 µs (5447 bytes, 2269 µs on the wire); on a user's at 9.6 MHz 4.5 ms.
+On the host, with the kext's flags, the buffer's fill, the copy and the evaluation of a frame are 0.03 ms on a P core and under 0.1 ms
+on an E core, so what is left is the wait (inferred). "300 polls of 1 µs, then 1 ms sleeps" was meant to sleep, but a poll is three
+register reads besides its 1 µs: 300 of them outlast the whole transfer at 19.2 MHz (inferred from the two rates; `wait_polls` tells).
+
+- Now one sleep, to the microsecond and without timer coalescing, until 130 µs before the last bit (the longest exit latency of
+  `ret`, docs/power.md §2.1), then the polls as before. A transfer of less than 260 µs is only polled. Limits and errors are unchanged.
+- `machdep.piano_touch_native`, sums since the start (two readings, divided by the difference of `cost_frames`): `cost_read_us` (a
+  read's duration), the thread's own CPU time `cpu_wait_us` (the wait for the engine), `cpu_copy_us` (the rest of the read),
+  `cpu_decode_us` (checksum, matrix, contacts, reports); `wait_sleeps`, `wait_polls`, and `wait_late` (the transfer was already done at
+  the first poll after the sleep: the wake came too late, the read may have been longer for it).
+
 **SE2's clocks before each transfer.** Every GENI register access needs the QUP1 SE2 clock branches; an access with one off stalls
 the bus, which can hang a CPU until the watchdog resets the tablet (two desktop sessions with touch reset, cause unknown). Before
 each transfer the five branches are read in GCC (always safe); one found off: PianoTouch's votes in 0x52008 again (bits only set,
 under PianoA830's lock word) and the transfer skipped (`geni: a QUP1/SE2 clock branch is off (CBCR ...; vote ... -> ...; N
 times): voted again, the transfer skipped`). Audit of the touch paths for the resets: nothing masks interrupts; the waits are bounded
-(the GENI polls: 300 µs spinning, then 1 ms sleeps, ~110 ms at most a frame; the engine-idle wait 2 ms; the lock word 50 ms, at
+(the GENI polls: one sleep for the time on the wire, 300 spinning polls, then 1 ms sleeps, ~110 ms at most a frame; the engine-idle wait 2 ms; the lock word 50 ms, at
 bring-up only; the SMMU's TLB sync 100 ms, at step 2 only; `setPowerState(off)` 600 ms of 1 ms sleeps); no other driver clears the
 0x52008 bits (PianoA830 votes in 0x52000, PianoWifi only sets bits under the lock); the latency hold is not in the 0059 images. The
 decoder's and the tracker's scratch (~4.5 KiB) moved from the 16 KiB kernel stack into their structures.

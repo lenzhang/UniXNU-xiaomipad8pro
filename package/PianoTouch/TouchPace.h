@@ -8,6 +8,24 @@
 namespace pianotouch {
 
 constexpr uint32_t kHoldMs = 1500, kStallMs = 250;
+// One sleep for a transfer's time on the wire (SE DMA): it ends kWakeUs before the last bit, the polls take the rest. kWakeUs: the
+// longest exit latency of a CPU's `ret` state (130 us, docs/power.md 2.1), so a wake that late still finds the transfer running.
+// The TX direction is done when its last bytes are in the 64-byte FIFO, 53 us before the wire at 9.6 MHz: inside the same margin.
+// 0: too short, a sleep of less than one such wake gains nothing (a host command, the prefix of a read).
+constexpr uint32_t kWakeUs = 130;
+constexpr uint32_t wireSleepUs(uint64_t bytes, uint32_t khz)
+{
+  if (!khz) return 0;
+  const uint64_t us = bytes * 8 * 1000 / khz;
+  return us < 2 * kWakeUs ? 0 : uint32_t(us - kWakeUs);
+}
+// What the frame thread spends on the frames it reads, for machdep.piano_touch_native: its own CPU time in the wait for the engine, in
+// the rest of the read (the buffer's fill, cache maintenance, the copy, the registers) and in the frame's evaluation (checksum, matrix,
+// contacts, reports). Sums since the start: the difference of two readings over the difference of `frames`.
+struct FrameCost {
+  uint32_t frames = 0, sleeps = 0, late = 0;   // late: done at the first poll after the sleep, so the sleep may have been too long
+  uint64_t waitNs = 0, copyNs = 0, decodeNs = 0, polls = 0, readUs = 0;
+};
 // The controller quiet: no edge for kQuietMs (active it announces a frame every ~12.6 ms, or one scan after each read at the rest
 // pace); active again after kActiveEdges edges (an idling one announces a single frame every ~1.5 s).
 constexpr uint32_t kQuietMs = 400, kActiveEdges = 3;
