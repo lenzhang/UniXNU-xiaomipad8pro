@@ -23,8 +23,9 @@ constexpr bool readyPair(bool requested, bool dpuReady, unsigned verifiedHz)
 struct Timing {
     unsigned id, hz;
 };
-constexpr Timing kTimings[] = {{kTimingID, 120}, {kTimingID + 1, 60}, {kTimingID + 2, 144}, {kTimingID + 3, 90},
-                               {kTimingID + 4, 50}, {kTimingID + 5, 48}, {kTimingID + 6, 30}};
+// The rates System Settings and Piano Monitor offer, the preferred one first. The stock group's 50, 48 and 30 Hz are its video and
+// still-picture rates and stay with the driver.
+constexpr Timing kTimings[] = {{kTimingID, 120}, {kTimingID + 1, 60}, {kTimingID + 2, 144}, {kTimingID + 3, 90}};
 constexpr unsigned kMaxTimings = sizeof kTimings / sizeof kTimings[0];
 
 constexpr unsigned count(bool paired, bool native = false) { return paired ? (native ? kMaxTimings : 2) : 1; }
@@ -69,23 +70,27 @@ Status serialize(bool &active, const bool &closing, Status offline, Wait wait, W
     return result;
 }
 
+// QuartzCore calls abort() on any error for a built-in display (IOMFBDisplay::update_framebuffer_locked [binary, 26B131]). WindowServer
+// then starts again, asks for the panel's highest rate and aborts again. With keepOldMode (the built-in panel) a request that left the
+// old mode running and verified therefore answers success; the caller sees from the unchanged rate that it was refused, and publishes it.
 template <class Status, class Latch, class Commit, class Disconnect>
 Status switchMode(unsigned index, unsigned previousHz, Status success, Status aborted, Status offline,
-                  Status notReady, Latch latch, Commit commit, Disconnect disconnect, bool keepVerifiedRollback = false)
+                  Status notReady, Latch latch, Commit commit, Disconnect disconnect, bool keepOldMode = false)
 {
     const unsigned hz = kTimings[index].hz;
     unsigned verified = 0;
     const Status result = latch(hz, verified);
     if (result == notReady)   // power or colour deferred the request before any timing store
-        return result;
+        return keepOldMode ? success : result;
     if (result == success && verified == hz) {
         if (hz != previousHz)
             commit(index);
         return success;
     }
     const bool rolledBack = result == aborted && verified == previousHz;
-    if (!rolledBack || !keepVerifiedRollback)
-        disconnect(rolledBack ? Presentation::disconnected : Presentation::quarantined);
+    if (rolledBack && keepOldMode)
+        return success;
+    disconnect(rolledBack ? Presentation::disconnected : Presentation::quarantined);
     return rolledBack ? aborted : offline;
 }
 

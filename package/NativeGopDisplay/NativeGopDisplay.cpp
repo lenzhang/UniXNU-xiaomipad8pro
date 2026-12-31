@@ -1926,8 +1926,9 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     uint32_t builtin = 1;   // governed default on: the token leaves the line; an explicit =0 still turns it off
     PE_parse_boot_argn("native-gop-display-builtin", &builtin, sizeof(builtin));
     fBuiltin = builtin == 1 && !fExternal;   // D6's second display stays external
-    uint32_t dynamicRefresh = fBuiltin ? 1 : 0;
-    PE_parse_boot_argn("piano-dpu-dyn-refresh", &dynamicRefresh, sizeof(dynamicRefresh));
+    uint32_t dynamicRefresh = 0;   // the built-in panel has all its rates, whatever an older installation's boot line still says
+    if (fBuiltin || !PE_parse_boot_argn("piano-dpu-dyn-refresh", &dynamicRefresh, sizeof(dynamicRefresh)))
+        dynamicRefresh = fBuiltin ? 1 : 0;
     fWidthMM = adtNumber(node, "panel-width-mm", &number) ? static_cast<uint32_t>(number) : 239;
     fHeightMM = adtNumber(node, "panel-height-mm", &number) ? static_cast<uint32_t>(number) : 163;
     [&]() __attribute__((noinline)) {
@@ -2831,7 +2832,7 @@ bool NativeGopDisplay::start_hardware()
                    frameInfo == gopframeinfo::kAbsolute ? "absolute" : "continuous", phaseUs, send);
     }
     if (fNativeModes)
-        GOPLOG("M3: display attributes published (30, 48, 50, 60, 90, 120 and 144 Hz native timings, 8-bit SDR sRGB)\n");
+        GOPLOG("M3: display attributes published (60, 90, 120 and 144 Hz native timings, 8-bit SDR sRGB)\n");
     else if (fDynamicRefresh)
         GOPLOG("M3: display attributes published (120 and 60 Hz, 8-bit SDR sRGB, %s)\n",
                hardwarePair() ? "hardware timing pair" : "software pacing over 120 Hz scanout");
@@ -3464,8 +3465,8 @@ void NativeGopDisplay::observeVblankStamp_gated()
 
 bool NativeGopDisplay::timedVblankEligible() const
 {
-    return fTimedPresent && fFlipMode && fRefreshContract && !hardwarePair() &&
-           fRefreshHz == pianodpu::modes::kInheritedModeHz && fDpuModeHz == fRefreshHz;
+    return fTimedPresent && fFlipMode && fRefreshContract && !hardwarePair() && fDpuModeHz &&
+           (fNativeModes || (fRefreshHz == pianodpu::modes::kInheritedModeHz && fDpuModeHz == fRefreshHz));
 }
 
 bool NativeGopDisplay::cursorVblankEligible() const
@@ -9841,6 +9842,13 @@ IOReturn NativeGopDisplay::applyDynamicMode(unsigned index)
             return status == kIOReturnBusy ? IOReturn(kIOReturnNotReady) : status;
         }, [this](unsigned selected) { commitDynamicMode(selected); },
         [this](gopmodes::Presentation state) { disconnectMode(state); }, fNativeModes);
+    if (fNativeModes) {
+        // 0: the panel runs what was asked. Otherwise the rate it could not take; it runs the one in DPTimingModeId.
+        const unsigned asked = gopmodes::kTimings[index].hz, now = __atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED);
+        const unsigned refused = asked == now ? 0 : asked;
+        setProperty("PianoRefreshRefused", refused, 32);
+        if (refused) IOLog("NativeGopDisplay: the panel stays at %u Hz: %u Hz refused (PianoDpu's log has the reason)\n", now, refused);
+    }
     if (presentationOnline()) {
         if (rearmVblank && vblankReady()) vblankArm(true);
         resumePresentation();

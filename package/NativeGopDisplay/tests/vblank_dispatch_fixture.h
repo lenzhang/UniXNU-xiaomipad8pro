@@ -244,6 +244,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     bool pollDpHead() { return dpDisconnected; }
     IOService *getProvider() { return &dpu; }
     void setProperty(const char *, bool) {}
+    void setProperty(const char *, uint64_t, unsigned) {}
     void messageClients(unsigned, void *) {}
     void darkIdleDark() {}
     void invalidateCursorHoldImage() { assert(fCursorDisplayOff || modePaused); }
@@ -564,12 +565,16 @@ static void testCursorModeChangesAcrossQueueIdle(IOInterruptEventSource &irq)
         display.fTimedPresent = display.fTimedEstimate = false;
         assert(display.vblankArm(true));
 
-        for (unsigned index : {1u, 2u, 0u}) {
-            if (index == 2 && !native)
+        for (unsigned index : {1u, 2u, 3u, 0u}) {
+            if (index >= 2 && !native)
                 continue;
             scanoutEnds = 0;
             assert(display.applyDynamicMode(index) == kIOReturnSuccess);
             assert(scanoutEnds == 1);
+            // Presented times follow the panel at every native rate, and stay off where 60 Hz is only software pacing.
+            display.fTimedPresent = true;
+            assert(display.timedVblankEligible() == native);
+            display.fTimedPresent = false;
             const uint64_t period = goprefresh::periodNs(gopmodes::kTimings[index].hz);
             assert(display.fVblankArmed && !display.fTimedVblankStamp && !display.fTimedPhase.anchor);
             assert(display.fTimedPeriod == period && display.fDpuModeHz == 120);
