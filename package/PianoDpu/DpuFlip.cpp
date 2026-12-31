@@ -1418,15 +1418,21 @@ int presentTimingSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req
   const auto get = [](const uint64_t &counter) {
     return static_cast<unsigned long long>(__atomic_load_n(&counter, __ATOMIC_RELAXED));
   };
-  char report[512];
+  const auto &edge = gFlipper.edgeCounters;
+  const auto lines = get(edge.lines), steps = get(edge.steps);
+  char report[1024];
   const int n = snprintf(report, sizeof report,
       "late_vsyncs_0/1/2/3/4+=%llu/%llu/%llu/%llu/%llu latch_timeouts=%llu "
       "fence_to_flush_us_<100/250/500/1000/2000/4000/8000/overflow=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "
-      "irq_wait_timeouts=%llu irq_missed_edge_waits=%llu",
+      "irq_wait_timeouts=%llu irq_missed_edge_waits=%llu "
+      "edge_at_once=%llu edge_another=%llu edge_late_flush=%llu edge_no_lines/unarmed/left/right/pair=%llu/%llu/%llu/%llu/%llu "
+      "edge_last_no_line=%u/%u edge_last_no_step=%u/%u",
       get(timing.late[0]), get(timing.late[1]), get(timing.late[2]), get(timing.late[3]), get(timing.late[4]),
       get(timing.latchTimeouts), get(timing.fenceToFlush[0]), get(timing.fenceToFlush[1]), get(timing.fenceToFlush[2]),
       get(timing.fenceToFlush[3]), get(timing.fenceToFlush[4]), get(timing.fenceToFlush[5]), get(timing.fenceToFlush[6]),
-      get(timing.fenceToFlush[7]), get(gFlipper.irqWaitTimeouts), get(gFlipper.irqMissedEdges));
+      get(timing.fenceToFlush[7]), get(gFlipper.irqWaitTimeouts), get(gFlipper.irqMissedEdges),
+      get(edge.atOnce), get(edge.another), get(edge.late), get(edge.no[0]), get(edge.no[1]), get(edge.no[2]), get(edge.no[3]), get(edge.no[4]),
+      unsigned(lines >> 32), unsigned(lines), unsigned(steps >> 32), unsigned(steps));
   return SYSCTL_OUT(req, report, n + 1);
 }
 

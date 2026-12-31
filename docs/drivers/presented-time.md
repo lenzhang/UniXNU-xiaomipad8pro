@@ -147,6 +147,9 @@ The previous qualification analysis failed to predict the scale of rejection bec
 
 ## Counter edge versus programmable fetch: offline result
 
+Settled later by the flip ring (tablet, 2026-12-01, 3,995 latches): the flush is taken and the interrupt comes at the fetch start, line
+2243, and the raw counter moves at the wrap. See [the direct frames' proof](dpu.md#6-boot-args). The analysis below was written before that.
+
 The hardware premise must distinguish **raw +0xac**, the timing generator's VSYNC coordinate, programmable fetch, the routed interrupt, and the CPU handler. Calling all five “VSYNC/start-of-active” assumes the relationship being investigated. The retained Linux SM8750 reference was inspected locally at `7f8d6bedde479`; its relevant functions agree with the second retained SM8750 tree. No register specification establishing the exact +0xac increment edge was supplied.
 
 | Check | Status | Read-only evidence / consequence |

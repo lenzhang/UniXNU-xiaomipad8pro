@@ -480,15 +480,30 @@ paragraph). Without it the leases, the pins and the panel's power stay, and the 
 that has the proof ends every lease. PianoDpu answers that return also after flips went off for the boot, and the watch leaves an
 uncertain direct frame to it.
 
-Both links have left the old frame at the edge that takes the new one, if that edge proves it (`DpuFlip.h`, `edgeProof`): right after
-the flush write both line counters were more than 12 lines ahead of the fetch start, `CTL_FLUSH` reads 0, both frame counters have
-moved, and both line counters are past line 12 of a frame, within 12 lines of each other and again ahead of the fetch start. 12 lines
-are the bound of the bonded pair. The fetch start is `INTF_PROG_FETCH_START`, 67 lines before the end of a frame as the firmware left
-it: from there on the pipes read the next frame. A flush written later than that, a pair out of step or a long still frame waits for one
-more edge on both links after the acceptance. Until W-203 every direct frame did. The copy worker and the swap's completion waited with
-it, so no two pictures were less than two refreshes apart: `latch=` in `machdep.native_gop_flip_trace` was never under 8.3 ms, and a
-drag had 60 pictures a second at most. An ordinary flip always completed at the acceptance. What is checked after the wait (translation faults, underruns, UBWC errors) is therefore seen for the new frame's first lines
-only; the rest of that frame is checked with the next flip or by the watch.
+Both links have left the old frame when each is past its programmable fetch start (`DpuFlip.h`, `edgeProof`). The order in a frame,
+measured on the tablet on 2026-12-01 over 3,995 latches: the last line of the picture is 2241, the fetch start (`INTF_PROG_FETCH_START`)
+is in line 2243 of 2310, and there `CTL_FLUSH` clears and the vsync interrupt comes (first reading after it: line 2246 to 2278).
+`FRAME_COUNT` moves only when the lines wrap, 67 lines (0.24 ms at 120 Hz) later, so 3,961 of those latches read an unmoved counter;
+the other 34 were flushed between the fetch start and the wrap. A counter that has not moved therefore says nothing against the edge.
+
+The proof has two halves. After the flush write both links were seen more than 12 lines ahead of the fetch start (12 lines are the
+bound of the bonded pair), so the flush was pending for the whole of the next fetch on both. And with `CTL_FLUSH` at 0 each link is
+past that start: its line is behind it, or its counter has moved and its line is not among the last 12 before the next start. The
+links must be in phase at that look. INTF2 may be up to 12 lines behind INTF1, so the wait looks again after 50 us. A flush written
+just before the fetch start, or behind it, gets its first half at the first lines of the next frame. Only a long still frame has no
+lines to go by; there one more edge on both links after the acceptance is counted.
+
+Until W-203 every direct frame waited for that second edge, and the copy worker and the swap's completion with it: two pictures were
+never less than two refreshes apart. The first form of the proof (`2939c1471b`) asked for a moved counter at the interrupt. That was
+never true, the wait slept to the next interrupt, and a drag stayed at every second refresh (71.7 pictures a second at 144 Hz). One
+flip in flight is enough for a picture at every refresh, because the wait now ends at the edge and the next flush follows about 1 ms
+later. `machdep.piano_dpu_present_timing` counts how the waits end: `edge_at_once`, `edge_another` (waited for a second interrupt),
+`edge_late_flush` (written too close to the fetch start or behind it), and the looks that said no with the reason: `lines` (no lines
+to go by), `unarmed`, `left` and `right` (that link is not past its start), `pair` (the links are not in phase).
+`edge_last_no_line` and `edge_last_no_step` hold both links' line and counter step at the last no.
+
+An ordinary flip always completed at the acceptance. What is checked after the wait (translation faults, underruns, UBWC errors) is
+therefore seen for the first microseconds of the new frame's fetch only; the rest of that frame is checked with the next flip or by the watch.
 
 A request refused before its flush leaves the display as it was: the frame shown is still served. The exception is a surface that
 an older, unanswered ordinary flush can still put on the panel. That window keeps the lease the request brought, and the answer is

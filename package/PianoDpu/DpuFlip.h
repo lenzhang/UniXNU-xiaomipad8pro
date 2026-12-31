@@ -447,6 +447,23 @@ struct PresentTiming {
   }
 };
 
+// How the waits of waitDirectLatch ended and why a look at a taken flush was not enough (machdep.piano_dpu_present_timing).
+struct EdgeCounters {
+  enum No : unsigned { noLines, unarmed, left, right, pair, kNos };
+  uint64_t atOnce = 0, another = 0, late = 0, no[kNos]{};
+  uint64_t lines = 0, steps = 0;   // the last no: INTF1's reading in the high half, INTF2's in the low one
+
+  static void add(uint64_t &counter) { __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED); }
+  void begin(bool armed) { if (!armed) add(late); }
+  void end(bool again) { add(again ? another : atOnce); }
+  void refuse(No why, uint32_t a, uint32_t b, uint32_t da, uint32_t db)
+  {
+    add(no[why]);
+    __atomic_store_n(&lines, uint64_t(a) << 32 | b, __ATOMIC_RELAXED);
+    __atomic_store_n(&steps, uint64_t(da) << 32 | db, __ATOMIC_RELAXED);
+  }
+};
+
 // piano-dpu-cadence: what a period of flips showed (the 120 Hz analysis, private notes GPU-120.md: the interval between two latched
 // flips of new surfaces is the presented cadence; the CPU part before the flush decides whether one period of 8.333 ms is enough).
 struct Cadence {
@@ -570,6 +587,7 @@ class Flipper {
   Hw &hw;
   Config cfg;
   PresentTiming presentTiming;
+  EdgeCounters edgeCounters;
   uint64_t irqWaitTimeouts = 0, irqMissedEdges = 0;
   uint32_t framePeriodUs = 0;   // the running frame period when the idle refresh lowered the rate, else 0 (latchLimitUs)
   uint32_t measuredFramePeriodUs = 0;  // slower of the bonded links at the boot survey
@@ -1076,15 +1094,19 @@ class Flipper {
     const uint64_t configured = latchLimitUs();
     return frames > configured ? frames : configured;
   }
-  // W-203: whether the edge that takes a flush is also the proof that the frame before it has left both links. armed: right after the
-  // flush write both links were still ahead of their fetch start, the last lines of a frame in which the pipes already read the next
-  // one with whatever program they hold. The flush was then pending for the whole of the next fetch, wherever in it the hardware takes
-  // the program. The lines are read before the counters: an edge between the two only makes the proof wait for one edge more.
+  // W-203: whether both links have left the frame before a flush. CTL takes a flush at INTF1's programmable fetch start, 67 lines
+  // before the end of a frame, and raises the vsync interrupt there; FRAME_COUNT moves only when the lines wrap (tablet, 2026-12-01:
+  // 3961 of 3995 latches read an unmoved counter, at lines 2246 to 2278). The last line of a picture lies before that start. So a link
+  // has left the old picture when it is past its fetch start, whatever its counter says.
+  // armed: after the flush write both links were seen ahead of their fetch start. The flush was then pending for the whole of the
+  // next fetch on both, wherever in it the hardware takes the program.
   struct EdgeProof {
     bool armed = false;
-    unsigned fetch = 0;   // the first line that belongs to the next frame's fetch
-    uint32_t left = 0, right = 0;
-    bool ahead(unsigned a, unsigned b) const { return a + kBondedLines < fetch && b + kBondedLines < fetch; }
+    unsigned fetch = 0;   // the line both links begin to read the next frame in; 0: this timing has no such line
+    uint32_t frame[2] = {};
+    bool ahead(unsigned line) const { return line + kBondedLines < fetch; }
+    // The lines just before the fetch start prove nothing in any frame: the other link may have taken the program there already.
+    bool passed(unsigned link, unsigned line, uint32_t count) const { return line > fetch || (count != frame[link] && ahead(line)); }
   };
   static constexpr uint32_t kEdgeLineUs = 50;   // kBondedLines at 120 Hz are 43 us
   EdgeProof edgeProof()
@@ -1092,42 +1114,54 @@ class Flipper {
     EdgeProof p;
     const unsigned h = intf(1, kIntfHsyncCtl) >> 16, period = intf(1, kIntfVsyncPeriod);
     if (still.longFrame() || !h || period % h) return p;
-    p.fetch = period / h;
-    for (unsigned link = 1; link <= 2; ++link)
-      if (intf(link, kIntfConfig) & modes::kIntfConfigProgFetchEn) {
-        const unsigned start = intf(link, kIntfProgFetch) / h;
-        if (start < p.fetch) p.fetch = start;
-      }
+    unsigned start[2];
+    for (unsigned link = 0; link < 2; ++link)
+      start[link] = intf(link + 1, kIntfConfig) & modes::kIntfConfigProgFetchEn ? intf(link + 1, kIntfProgFetch) / h : period / h;
+    if (start[0] != start[1] || start[0] > period / h) return p;
+    p.fetch = start[0];
     const unsigned a = intf(1, kIntfLineCount), b = intf(2, kIntfLineCount);
-    p.armed = p.ahead(a, b);
-    p.left = frames();
-    p.right = intf(2, kIntfFrameCount);
+    p.armed = p.ahead(a) && p.ahead(b);
+    p.frame[0] = frames();
+    p.frame[1] = intf(2, kIntfFrameCount);
     return p;
   }
-  // Both links have started a frame since the flush, and it is the same one: past the lines the pair may be apart, in phase without a
-  // wrap between them, and before the next fetch start (a program that missed an edge can be taken there). early (only with a no): INTF1's edge has come and is that young, the next look is a few lines away.
-  bool edgeProven(const EdgeProof &p, uint32_t left, uint32_t right, bool &early)
+  // CTL_FLUSH reads 0: are both links past the edge that took it? soon (only with a no): the answer is a few lines away.
+  bool edgeProven(const EdgeProof &p, uint32_t left, uint32_t right, bool &soon)
   {
-    early = false;
-    if (!p.armed || left == p.left) return false;
+    soon = false;
     const unsigned a = intf(1, kIntfLineCount), b = intf(2, kIntfLineCount);
-    early = a <= 2 * kBondedLines;
-    return right != p.right && a > kBondedLines && b > kBondedLines && p.ahead(a, b) && (a > b ? a - b : b - a) <= kBondedLines &&
-           bondedDirect();
+    EdgeCounters::No no = EdgeCounters::noLines;
+    if (p.fetch && !p.armed) no = EdgeCounters::unarmed;
+    else if (p.armed) {
+      const bool first = p.passed(0, a, left), second = p.passed(1, b, right);
+      if (first && second) {
+        if (bondedDirect()) return true;
+        no = EdgeCounters::pair;
+      } else {
+        no = first ? EdgeCounters::right : EdgeCounters::left;
+        const auto close = [&](unsigned line) { return !p.ahead(line) || line <= 2 * kBondedLines; };
+        soon = close(a) || close(b);
+      }
+    }
+    edgeCounters.refuse(no, a, b, left - p.frame[0], right - p.frame[1]);
+    return false;
   }
-  // The wait of a flush that ends a lease or replaces a cursor glyph: until no pipe can still read the frame before it. The edge that
-  // takes the program is enough with edgeProof. A flush written too late in a frame for that, or a pair that does not show it, waits
-  // for one more edge on both links after the acceptance, as every one of them did until W-203: 60 pictures/s at most.
+  // The wait of a flush that ends a lease or replaces a cursor glyph: until no pipe can still read the frame before it (edgeProof).
+  // A flush written in the lines from just before the fetch start to the end of the frame is armed at the next frame's first lines.
+  // Only a timing without lines to go by (a long still frame) counts one more edge on both links after the acceptance.
   Latch waitDirectLatch(uint64_t limit, uint64_t beforeSeq = 0)
   {
     Latch l;
     const uint64_t start = hw.nowUs();
-    const EdgeProof proof = edgeProof();
+    EdgeProof proof = edgeProof();
+    edgeCounters.begin(proof.armed);
     const uint32_t irqWait = latchIrqWaitUs();
     LatchPoll poll = latchPoll();
-    bool accepted = false, early = false;
+    bool accepted = false, again = false;
     uint32_t left = 0, right = 0;
     for (;;) {
+      if (!proof.armed) proof = edgeProof();
+      bool soon = false;
       l.flush = hw.rd(path.flushPa());
       const uint64_t now = hw.nowUs();
       l.us = uint32_t(now - start);
@@ -1142,14 +1176,9 @@ class Flipper {
           l.frame = a;   // the acceptance edge, including counter wrap through zero
           l.acceptedFrame = true;
         }
-        if (edgeProven(proof, a, b, early)) {
-          l.ok = true;
-          return l;
-        }
-        // The baseline is taken only after observing CTL acceptance.
-        // A later edge on both links gives the outgoing frame time to drain.
         const uint32_t da = a - left, db = b - right;
-        if (da && da == db && bondedDirect()) {
+        if ((!proof.fetch && da && da == db && bondedDirect()) || edgeProven(proof, a, b, soon)) {
+          edgeCounters.end(again);
           l.ok = true;
           return l;
         }
@@ -1158,12 +1187,15 @@ class Flipper {
         if (poll.clocks) invalidateLatchAnchor();
         return l;
       }
-      if (early) {
+      if (soon || (proof.fetch && !proof.armed)) {
         const uint64_t rest = limit - l.us;
         ++l.slices;
         hw.sleepLatchPollUs(rest < kEdgeLineUs ? uint32_t(rest) : kEdgeLineUs);
       } else if (poll.clocks && !accepted) waitLatchPoll(l, poll, now, limit - l.us);
-      else waitLatchSlice(l, limit - l.us, irqWait);
+      else {
+        again |= accepted;
+        waitLatchSlice(l, limit - l.us, irqWait);
+      }
     }
   }
 
