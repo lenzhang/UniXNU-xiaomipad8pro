@@ -139,15 +139,23 @@ inline bool Sc8541::readAdc(I2cBus &bus, piano_cp_adc *adc)
   if (bus.readBlock(PIANO_CP_ADDRESS, PIANO_CP_REG_ADC_BASE, raw, sizeof raw) != I2cResult::ok) {busError(); return false;}
   busErrors_ = 0;
   int32_t v[PIANO_CP_ADC_CHANNELS];
+  uint32_t valid = 0;
   for (unsigned c = 0; c < PIANO_CP_ADC_CHANNELS; ++c) {
-    const uint32_t r = uint32_t(raw[2 * c]) << 8 | raw[2 * c + 1];
+    uint8_t *const w = raw + 2 * c;
+    // All ones is the bus with nobody driving it, not a measurement (163 A, 245 V, 32767 C). Tablet 1, 2026-12-31: the last channel of
+    // one block among about a hundred, the others right. That channel is read again; all ones once more: no value, and the session's
+    // rule for a missing reading applies.
+    if ((w[0] & w[1]) == 0xff &&
+        bus.readBlock(PIANO_CP_ADDRESS, uint8_t(PIANO_CP_REG_ADC_BASE + 2 * c), w, 2) != I2cResult::ok) {busError(); return false;}
+    const uint32_t r = uint32_t(w[0]) << 8 | w[1];
+    if (r != 0xffff) valid |= 1u << c;
     v[c] = int32_t(uint64_t(r) * kScale[c].num / kScale[c].den);
   }
   adc->ibus_ma = v[PIANO_CP_ADC_IBUS]; adc->vbus_mv = v[PIANO_CP_ADC_VBUS];
   adc->vac1_mv = v[PIANO_CP_ADC_VAC1]; adc->vac2_mv = v[PIANO_CP_ADC_VAC2];
   adc->vout_mv = v[PIANO_CP_ADC_VOUT]; adc->vbat_mv = v[PIANO_CP_ADC_VBAT]; adc->ibat_ma = v[PIANO_CP_ADC_IBAT];
   adc->tsbus_raw = v[PIANO_CP_ADC_TSBUS]; adc->tsbat_raw = v[PIANO_CP_ADC_TSBAT]; adc->tdie_dc = v[PIANO_CP_ADC_TDIE];
-  adc->valid = (1u << PIANO_CP_ADC_CHANNELS) - 1;
+  adc->valid = valid;
   return true;
 }
 

@@ -46,6 +46,8 @@ struct Sc8541Sim : Dev {
   unsigned chgEnLatencyMs = 50;    // CHG_EN reads set this long after it is written
   uint64_t chgEnSetAtMs = 0;
   bool chgEn = false;              // the stage's real state
+  int onesReg = -1;                // the next onesReads reads of it or the register after it give 0xff: nothing drives SDA
+  unsigned onesReads = 0;
   uint8_t ctrl2ReadFlip = 0, ctrl2WriteFlip = 0;   // disturbances on the next read/write
   unsigned flipAt = 1;
   unsigned stopIgnoredCount = 0;   // the next n CHG_EN clears do not take
@@ -74,6 +76,7 @@ struct Sc8541Sim : Dev {
   {
     tick();
     reads++;
+    if (onesReads && (int(r) == onesReg || int(r) == onesReg + 1)) {--onesReads; return 0xff;}
     if (r == PIANO_CP_REG_CTRL2) {
       const bool shown = chgEn && clk->ms() >= chgEnSetAtMs + chgEnLatencyMs;
       const uint8_t flip = ctrl2ReadFlip && --flipAt == 0 ? ctrl2ReadFlip : 0;
@@ -538,6 +541,18 @@ static void testAdc()
   CHECK(r.drv.readAdc(r.i2c, &a), "ADC read");
   CHECK(a.ibus_ma == 4000 && a.vbus_mv == 9000 && a.vbat_mv == 4000 && a.ibat_ma == 8000 && a.tdie_dc == 4500,
         "ADC scales: ibus %d vbus %d vbat %d ibat %d tdie %d", a.ibus_ma, a.vbus_mv, a.vbat_mv, a.ibat_ma, a.tdie_dc);
+  // 2026-12-31, tablet 1: the last channel of one block read came back as 0xffff ("tdie=327675") and ended a session at 36.5 C.
+  put(PIANO_CP_ADC_TDIE, 73);     // 36.5 C
+  r.cp.onesReg = PIANO_CP_REG_ADC_BASE + 2 * PIANO_CP_ADC_TDIE;
+  r.cp.onesReads = 2;
+  CHECK(r.drv.readAdc(r.i2c, &a) && a.tdie_dc == 365 && (a.valid >> PIANO_CP_ADC_TDIE & 1), "one all-ones channel is read again: tdie %d valid %#x",
+        a.tdie_dc, a.valid);
+  r.cp.onesReads = 4;
+  CHECK(r.drv.readAdc(r.i2c, &a) && !(a.valid >> PIANO_CP_ADC_TDIE & 1) && (a.valid >> PIANO_CP_ADC_VBUS & 1) && a.vbus_mv == 9000,
+        "all ones twice: this channel has no value, the others keep theirs (valid %#x)", a.valid);
+  r.cp.onesReads = 0;
+  put(PIANO_CP_ADC_TDIE, 250);    // 125.0 C: a real reading at the limit stays one
+  CHECK(r.drv.readAdc(r.i2c, &a) && a.tdie_dc == 1250 && (a.valid >> PIANO_CP_ADC_TDIE & 1), "125 C is a reading: %d", a.tdie_dc);
   Rig off;
   off.drv.probe(off.i2c);
   piano_cp_adc b{};
