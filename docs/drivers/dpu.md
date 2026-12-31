@@ -290,6 +290,9 @@ wake, and requests the configured Night Shift replay. A failure during an accept
 check recovery.
 In `DpuPanel.h`, the off sequence transmits both DCS commands from the two host FIFOs while timing runs. It uses hardware
 blanking when available and waits for INTF1's front porch otherwise. Each command has a 50 ms DMA completion deadline.
+The porch wait takes the line time of the live timing, sleeps at most once, and polls from there: with 2310 lines the window is lines
+2244..2302, 213 us at 120 Hz, 284 us at 90 and 177 us at 144 (60 and 30 Hz: 8.5 and 25.2 ms), and a blocking sleep can end later than
+that. Until W-451 it slept again after each miss, with the 120 Hz line time, and at 144 Hz once passed seven porches in 50 ms.
 The worker then clears the master request, waits for both effective engines to stop, hands off the CTL to INTF2 and stops
 INTF2. It clears programmable fetch after both counters freeze.
 
@@ -316,6 +319,10 @@ engines running: it sends `0x11`/`0x29` alone whatever the bit says, because no 
 A failed wake aborts an owned DMA in the stopped command path before restoring its saved settings. When the hosts can
 be restored, the driver attempts the bonded video restart. The copy worker waits for each sleep and wake to
 end, without a deadline: until then the touch stays parked and the backlight off (`drm_panel_unprepare` orders it so too).
+With the engines running, a wake command that was not sent (no front porch within 50 ms, a busy host) is tried three times. If it still was
+not sent, nothing reached the panel and the scan-out never stopped: the panel stays asleep, the flips stay paused, and PianoDpu answers
+`kIOReturnNotReady`. NativeGopDisplay then keeps the backlight off and the touch parked but the display attached, so block 0x41 and
+`set_digital_out_mode` go on answering, and the next display-on asks again (W-451). A refused bandwidth vote before the wake ends the same way.
 A wake that missed a command over verified scan-out answers `kIOReturnIOError`: the copy worker releases touch, resumes
 presentation and the backlight, and skips physical panel sleep for the rest of the boot. A wake that cannot verify both links
 (split DSI totals or INTF periods, a stopped engine, an unfinished DMA) leaves the flips paused and answers `kIOReturnOffline`:
