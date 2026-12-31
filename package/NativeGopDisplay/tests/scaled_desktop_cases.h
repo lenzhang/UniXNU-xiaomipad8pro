@@ -78,9 +78,89 @@ static void run(NativeGopDisplay &d, const gopcompose::Job &job)
     CHECK(d.runJob(job, true, true, &flipped, &shown) && shown && !flipped, "%ux%u", job.scaledWidth, job.scaledHeight);
 }
 
+// runDirectJob's composition of a frame that got no lease: its rows, then the pointer's new place.
+static bool composeOverDirect(NativeGopDisplay &d, const gopcompose::Job &frame, bool live = true)
+{
+    auto *base = static_cast<IOSurface *>(const_cast<void *>(frame.base));
+    auto *cursor = static_cast<IOSurface *>(const_cast<void *>(frame.overlay));
+    gopcompose::Overlay overlay;
+    CHECK(d.overlayOf(cursor, frame.x1, frame.y1, &overlay, frame.cursor), "no pointer");
+    auto onPanel = gopcompose::overlayOnPanel(overlay, kWidth, kHeight);
+    d.state.shadow = frame;
+    bool complete = false;
+    d.state.composeCursor.begin(live);
+    const bool aborted = d.compose(gopcompose::fullCopyPlan(gopcompose::panelRect(kWidth, kHeight)), d.state.shadow, base, cursor,
+                                   overlay, onPanel, &complete);
+    CHECK(!d.state.composeCursor.active, "a look after the last row");
+    if (aborted || !complete || !d.redrawMovedCursor(frame, base, cursor, overlay, onPanel)) return false;
+    const auto now = gopcompose::overlayOnPanel({.visible = true, .x = frame.x1, .y = frame.y1, .glyph = {0, 0, 64, 64}}, kWidth, kHeight);
+    CHECK(onPanel == now, "the panel's pointer is not where the plane had it");
+    return true;
+}
+
+static void pointerDuringComposition(Pointer &pointer)
+{
+    Desktop desktop(kWidth, kHeight);
+    const std::vector<std::pair<int32_t, int32_t>> path{{1000, 900}, {1010, 905}, {1400, 30}, {3170, 2100}, {-20, 1200}};
+    const auto drawnAt = [&](int32_t x, int32_t y) {   // the same frame, composed with the pointer there from the start
+        NativeGopDisplay d;
+        std::memset(splash.data(), 0, splash.size());
+        auto frame = job(desktop, &pointer, {x + 10, y + 12});
+        CHECK(composeOverDirect(d, frame, false) && !d.looks, "looked with no direct frame on the panel");
+        return splash;
+    };
+    const auto first = drawnAt(400, 300), last = drawnAt(path.back().first, path.back().second);
+    CHECK(first != last, "the pointer is not in the picture");
+    struct Case { const char *what; unsigned threads, late; };
+    for (const auto &c : {Case{"one thread", 1, 0}, {"three threads", 3, 0}, {"others late", 3, 4}, {"others very late", 4, 40}}) {
+        gCopyThreads = c.threads;
+        lateSleeps = c.late;
+        sleptFor = 0;
+        std::memset(splash.data(), 0, splash.size());
+        NativeGopDisplay d;
+        auto frame = job(desktop, &pointer, {410, 312});
+        d.state.composeCursor.enabled = true;
+        d.moving = &frame;
+        d.places = path;
+        CHECK(composeOverDirect(d, frame) && d.places.empty() && d.looks > path.size(), "%s: %u looks", c.what, d.looks);
+        CHECK(sleptFor >= c.late, "%s: slept %u", c.what, sleptFor);
+        CHECK(splash == last, "%s: not the frame with the pointer at its last place alone", c.what);
+        CHECK(d.state.composeCursor.redrawn == 1 && d.fCopies == 2, "%s: %llu compositions", c.what, (unsigned long long)d.fCopies);
+    }
+    lateSleeps = 0;
+    gCopyThreads = 3;
+    // Nothing moved: the picture is done with its rows. Switched off, or no plane to move: no look, or no second one.
+    // Looks that take long end: the picture does not wait for the pointer.
+    struct Quiet { const char *what; bool enabled, eligible; uint64_t ticks; unsigned looks; };
+    for (const auto &c : {Quiet{"off", false, true, 0, 0}, {"no plane", true, false, 0, 1}, {"slow", true, true, 9000000, 1},
+                          {"two of them", true, true, 5000000, 2}}) {
+        std::memset(splash.data(), 0, splash.size());
+        NativeGopDisplay d;
+        auto frame = job(desktop, &pointer, {410, 312});
+        d.state.composeCursor.enabled = c.enabled;
+        d.eligible = c.eligible;
+        d.lookTicks = c.ticks;
+        CHECK(composeOverDirect(d, frame) && d.looks == c.looks, "%s: %u looks", c.what, d.looks);
+        CHECK(splash == first && !d.state.composeCursor.redrawn && d.fCopies == 1, "%s: composed again", c.what);
+    }
+    // The desktop is written again after its rows were taken: the pointer's rectangles are not mixed into them, and the frame is refused.
+    {
+        std::memset(splash.data(), 0, splash.size());
+        NativeGopDisplay d;
+        auto frame = job(desktop, &pointer, {410, 312});
+        d.fDirectEnabled = true;
+        d.staleFrom = 1;
+        d.state.composeCursor.enabled = true;
+        d.moving = &frame;
+        d.places = path;
+        CHECK(!composeOverDirect(d, frame) && d.sourceChecks == 2 && splash == first, "%u checks", d.sourceChecks);
+    }
+}
+
 int main()
 {
     Pointer pointer;
+    pointerDuringComposition(pointer);
     // An off-centre crop stretches independently of the backing resolution.
     for (bool hardware : {true, false}) {
         Desktop desktop(2400, 1602);

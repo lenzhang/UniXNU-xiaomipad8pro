@@ -28,7 +28,7 @@ METHODS = [N + 'scaleCursor', N + 'compressedFlip', N + 'openDecoded', 'void Nat
            'bool NativeGopDisplay::openSource', 'bool NativeGopDisplay::runJob', 'int NativeGopDisplay::copyBootArtwork', 'bool NativeGopDisplay::coverBootSwap',
            'bool NativeGopDisplay::directProducerReady', 'bool NativeGopDisplay::directSourcesCurrent',
            V + 'recordDirectLeaseFailure', 'gopfence::Acquire NativeGopDisplay::waitDirectFallback', N + 'runOrdinaryFallback', 'void NativeGopDisplay::leaveUndrawn', 'bool NativeGopDisplay::leaveDirectUndrawn',
-           N + 'takeDirectLease', N + 'waitDirectLease', 'bool NativeGopDisplay::runDirectJob',
+           N + 'takeDirectLease', N + 'waitDirectLease', 'bool NativeGopDisplay::runDirectJob', N + 'redrawMovedCursor',
            'gopfence::WorkerAcquire __attribute__((noinline)) NativeGopDisplay::acquireWorkerFence',
            N + 'dpuFlip', N + 'callCursor', 'uint32_t __attribute__((noinline)) NativeGopDisplay::callDirect',
            V + 'traceFlip', V + 'traceCursor', V + 'traceDirect',

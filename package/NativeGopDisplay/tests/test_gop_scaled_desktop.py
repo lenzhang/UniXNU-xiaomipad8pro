@@ -4,7 +4,8 @@
 takes that size or not.
 
 Runs the production job, composition and recovery methods over the panel's real geometry: the desktops of 150 to 250 %, their
-pitches, the reserved framebuffer, and a model of what the DPU scans out of it."""
+pitches, the reserved framebuffer, and a model of what the DPU scans out of it. Also the pointer that moves on its plane while a frame
+of the panel's own size is composed in memory."""
 
 from pathlib import Path
 import os
@@ -16,7 +17,9 @@ TESTS = Path(__file__).resolve().parent
 METHODS = ['bool NativeGopDisplay::runJob(', 'NativeGopDisplay::ScaledResult NativeGopDisplay::runScaledJob(',
            'bool __attribute__((noinline)) NativeGopDisplay::restoreScaled(', 'bool NativeGopDisplay::drawJob(',
            'bool NativeGopDisplay::finishDraw(', 'bool NativeGopDisplay::runNativeRecovery(',
-           'void NativeGopDisplay::composeBands(', 'void NativeGopDisplay::copyBandThreadMain(', 'bool NativeGopDisplay::compose(']
+           'void NativeGopDisplay::composeBands(', 'void NativeGopDisplay::copyBandThreadMain(', 'bool NativeGopDisplay::compose(',
+           'void __attribute__((noinline)) NativeGopDisplay::pollComposeCursor(',
+           'bool __attribute__((noinline)) NativeGopDisplay::redrawMovedCursor(']
 driver = (TESTS.parent / 'NativeGopDisplay.cpp').read_text()
 
 

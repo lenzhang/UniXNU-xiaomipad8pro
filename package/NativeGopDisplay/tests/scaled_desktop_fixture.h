@@ -10,6 +10,7 @@
 #include "../GopVideoPixels.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
 #include <cassert>
+#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -62,10 +63,35 @@ void IOLockWakeup(IOLock *, void *, bool) {}
 IOLock *IOLockAlloc() { return new IOLock; }
 void IOLockFree(IOLock *lock) { delete lock; }
 constexpr int THREAD_UNINT = 0, KERN_SUCCESS = 0, kIOReturnSuccess = 0, kIOReturnOffline = 1;
-void IOLockSleep(IOLock *, void *, int) { std::abort(); }
+uint64_t refreshAbsoluteTime(uint64_t ns) { return ns; }
 using thread_t = void *;
 using wait_result_t = int;
-template <class F> int kernel_thread_start(F run, void *arg, thread_t *) { run(arg, 0); return KERN_SUCCESS; }   // done before it returns
+// A band thread is done before kernel_thread_start returns, or with lateSleeps only after the copy thread slept that often for it.
+unsigned lateSleeps = 0, sleptFor = 0;
+std::vector<std::function<void()>> lateBands;
+void runLateBands()
+{
+    auto bands = std::move(lateBands);
+    lateBands.clear();
+    for (auto &band : bands) band();
+}
+void IOLockSleep(IOLock *, void *, int) { assert(!lateBands.empty()); runLateBands(); }
+int IOLockSleepDeadline(IOLock *, void *, uint64_t deadline, int)
+{
+    assert(!lateBands.empty() && deadline != UINT64_MAX);
+    if (++sleptFor < lateSleeps) {
+        if (clockNow < deadline) clockNow = deadline;
+        return 1;
+    }
+    runLateBands();
+    return 0;
+}
+template <class F> int kernel_thread_start(F run, void *arg, thread_t *)
+{
+    if (lateSleeps) lateBands.push_back([=] { run(arg, 0); });
+    else run(arg, 0);
+    return KERN_SUCCESS;
+}
 void thread_deallocate(thread_t) {}
 thread_t current_thread() { return nullptr; }
 void thread_terminate(thread_t) {}
@@ -117,6 +143,8 @@ struct NativeGopDisplay {
         PianoDpuFlipRequest flip{}, fallbackFlip{};
         gopcopy::Schedule schedule;
         BandWorker workers[gopcopy::kMaxWorkers];
+        gopcompose::ComposeCursor composeCursor;
+        Job shadow;
         struct { struct { void cursorPresented() {} } work; } accounting;
     } state, *fSwapTimeline = &state;
 
@@ -198,7 +226,31 @@ struct NativeGopDisplay {
     int scaleRecovery(PianoDpuScaleRecovery) { scanned = {}; return kIOReturnSuccess; }
     bool coverBootSwap(const Job &, IOSurface *, bool) { return false; }
     bool directLeaseCurrent() { return true; }
-    bool directSourcesCurrent(const Job &) { return true; }
+    unsigned sourceChecks = 0, staleFrom = UINT32_MAX;
+    bool directSourcesCurrent(const Job &) { return sourceChecks++ < staleFrom; }
+    // The pointer's plane while a frame is composed. cursorWaitSlice itself is test_gop_cursor_holds.py's: here a look moves the frame's
+    // pointer to the next place, takes lookTicks and is due again 100 ticks later.
+    Job *moving = nullptr;
+    std::vector<std::pair<int32_t, int32_t>> places;
+    unsigned looks = 0;
+    uint64_t lookTicks = 0;
+    bool eligible = true;
+    uint64_t cursorWaitSlice(uint64_t &deadline)
+    {
+        assert(state.composeCursor.active);
+        ++looks;
+        if (!eligible) return UINT64_MAX;
+        clockNow += lookTicks;
+        if (!places.empty()) {
+            moving->x1 = places.front().first;
+            moving->y1 = places.front().second;
+            places.erase(places.begin());
+        }
+        deadline = clockNow + 100;
+        return 1;
+    }
+    void pollComposeCursor();
+    bool redrawMovedCursor(const Job &, IOSurface *base, IOSurface *cursor, gopcompose::Overlay &, Rect &onPanel);
     bool directProducerReady(const Job &) { return true; }
     bool panelFenceReady() { return true; }
     void noteJobFence(const Job &, bool covered) { fFrameCovered = covered; }

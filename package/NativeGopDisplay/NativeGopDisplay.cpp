@@ -995,6 +995,8 @@ private:
     bool runCursorPosition(const Job &);
     uint64_t cursorWaitSlice(uint64_t &deadline);
     void showWaitingCursor();
+    void pollComposeCursor();
+    bool redrawMovedCursor(const Job &, IOSurface *base, IOSurface *cursor, gopcompose::Overlay &, Rect &onPanel);
     bool cursorCanOutliveBase(const Job &);
     void prepareCursorRetry(Job &);
     bool readDirectFence(pianodisplay::Fence &);
@@ -1127,6 +1129,7 @@ struct NativeGopDisplay::BandWorker {
     const BandWork *work;
     uint8_t *workspace = nullptr;
     uint64_t readNs = 0, convertNs = 0, writeNs = 0;
+    gopcompose::ComposeCursor *pointer = nullptr;   // the copy thread's own bands, while the pointer can move
     unsigned index;
     bool aborted = false;
 };
@@ -1186,6 +1189,7 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     OSObject *cursorTile = nullptr, *tileOwner = nullptr;
     IOMemoryDescriptor *tileBacking = nullptr;
     Job moving, removedMove;   // worker snapshots during a desktop acquire
+    gopcompose::ComposeCursor composeCursor;
     // Serialized by the family work loop. Each successful base completion while lit owes WindowServer two vsyncs; a later one
     // extends the same debt, since those vsyncs follow both. Dark drops the debt; cursor-only completions never take it.
     // taken counts the completions that took the debt (the known positive beside lt2's expected 0), idle those of them that found the
@@ -2283,6 +2287,10 @@ bool NativeGopDisplay::startOnce(IOService *provider)
         uint32_t leaseWaitJob = 1;
         PE_parse_boot_argn("native-gop-display-lease-wait-job", &leaseWaitJob, sizeof(leaseWaitJob));
         fSwapTimeline->leaseWaits.oneJob = leaseWaitJob != 0;
+        // 0: the pointer stands still while the CPU composes a frame that no lease could be had for.
+        uint32_t composeCursor = 1;
+        PE_parse_boot_argn("native-gop-display-compose-cursor", &composeCursor, sizeof(composeCursor));
+        fSwapTimeline->composeCursor.enabled = composeCursor != 0;
     }
     fCopyLock = IOLockAlloc();
     thread_t copier = nullptr;
@@ -7158,7 +7166,7 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
             return restoreDirect();
         const auto width = uint32_t(fVideo.v_width), height = uint32_t(fVideo.v_height);
         const auto whole = gopcompose::panelRect(width, height);
-        const auto onPanel = gopcompose::overlayOnPanel(overlay, width, height);
+        auto onPanel = gopcompose::overlayOnPanel(overlay, width, height);
         auto &shadow = fSwapTimeline->shadow;
         shadow = job;
         shadow.flip = false;
@@ -7173,9 +7181,13 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
             if (!plan.count)
                 return ShadowResult::unsupported;
             bool complete;
-            if (compose(plan, shadow, base, cursor, overlay, onPanel, &complete))
+            auto &pointer = fSwapTimeline->composeCursor;
+            pointer.begin(fDirectNeedsShadow && cursor);
+            const bool aborted = compose(plan, shadow, base, cursor, overlay, onPanel, &complete);
+            pointer.active = false;
+            if (aborted)
                 return ShadowResult::aborted;
-            if (!complete)
+            if (!complete || !redrawMovedCursor(job, base, cursor, overlay, onPanel))
                 return ShadowResult::unsupported;
             __asm__ volatile("dsb sy" ::: "memory");
             fDirectShadowSerial = job.serial;
@@ -7615,16 +7627,62 @@ uint64_t NativeGopDisplay::cursorWaitSlice(uint64_t &deadline)
     return ns ? ns : 1;
 }
 
+// A row of the copy thread's own bands is written, or it waits for the others'. Those rows are in memory: the frame before is whole on
+// the panel, and so is the one in the boot framebuffer, which is not touched before the last row.
+void __attribute__((noinline)) NativeGopDisplay::pollComposeCursor()
+{
+    auto &pointer = fSwapTimeline->composeCursor;
+    const uint64_t before = mach_absolute_time();
+    const bool more = cursorWaitSlice(pointer.at) != UINT64_MAX;
+    const uint64_t ticks = mach_absolute_time() - before;
+    pointer.looked(more, ticks, refreshAbsoluteTime(8000000));
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(ticks, &ns);
+    __atomic_fetch_add(&pointer.us, ns / 1000, __ATOMIC_RELAXED);
+    if (ns / 1000 > pointer.maxUs)
+        __atomic_store_n(&pointer.maxUs, ns / 1000, __ATOMIC_RELAXED);
+}
+
+// The picture has the pointer where it was when its rows were composed, and takes the place of the plane it moved on meanwhile: its old
+// and new rectangles again, for where it is now. False: the desktop changed since, and the picture is no longer the frame's.
+bool __attribute__((noinline)) NativeGopDisplay::redrawMovedCursor(const Job &job, IOSurface *base, IOSurface *cursor,
+                                                                  gopcompose::Overlay &overlay, Rect &onPanel)
+{
+    auto &shadow = fSwapTimeline->shadow;
+    if (job.x1 == shadow.x1 && job.y1 == shadow.y1 && job.cursor == shadow.cursor)
+        return true;
+    shadow.x1 = job.x1;
+    shadow.y1 = job.y1;
+    shadow.cursor = job.cursor;   // the glyph and its revision are those the rows were composed with
+    if (!overlayOf(cursor, job.x1, job.y1, &overlay, job.cursor))
+        return false;
+    auto &plan = fSwapTimeline->glyph;
+    plan = {};
+    gopcompose::addRect(plan, onPanel);
+    onPanel = gopcompose::overlayOnPanel(overlay, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
+    gopcompose::addRect(plan, onPanel);
+    __atomic_fetch_add(&fSwapTimeline->composeCursor.redrawn, 1, __ATOMIC_RELAXED);
+    bool complete = false;
+    return !plan.count || (!compose(plan, shadow, base, cursor, overlay, onPanel, &complete) && complete);
+}
+
 void NativeGopDisplay::showWaitingCursor()
 {
     auto &state = *fSwapTimeline;
     auto &move = state.moving;
+    // A composition is one write for a shot from its first row to its end, and its frame keeps its own latch time.
+    const bool composing = state.composeCursor.active;
+    const uint64_t frameLatch = fRelbufInfoLatch;
     IOLockLock(fCopyLock);
-    const bool take = !fCopyStop && !fDirectBarrier && !state.draining && fPanelPower.canPresent() &&
+    bool take = !fCopyStop && !fDirectBarrier && !state.draining && fPanelPower.canPresent() &&
         state.cursorHoldImage.surface && gopcompose::waitingCursor(fSlot, state.current, move);
+    if (take && !state.composeCursor.allows(move, state.current)) {
+        move = {};
+        take = false;
+    }
     if (take) {
         retainJob(move);
-        if (fShotEnabled) fCapture.beginWrite();
+        if (fShotEnabled && !composing) fCapture.beginWrite();
     }
     IOLockUnlock(fCopyLock);
     if (!take) return;
@@ -7661,10 +7719,13 @@ void NativeGopDisplay::showWaitingCursor()
             IOLockUnlock(fCopyLock);
             releaseJob(state.removedMove);
             state.removedMove = {};
+            if (composing) __atomic_fetch_add(&state.composeCursor.moves, 1, __ATOMIC_RELAXED);
         }
         gFlipTraceJob = saved;
     }
-    if (fShotEnabled) {
+    if (composing)
+        fRelbufInfoLatch = frameLatch;
+    else if (fShotEnabled) {
         IOLockLock(fCopyLock);
         fCapture.finishWrite();
         IOLockUnlock(fCopyLock);
@@ -8581,6 +8642,11 @@ int NativeGopDisplay::directStats(struct sysctl_oid *, void *arg, int, struct sy
     append("lease-", "wait-job", &waits.jobs);
     append("lease-", "wait-job-overtook", &waits.overtook);
     append("lease-", "wait-expired", &waits.expired);
+    const auto &pointer = display->fSwapTimeline->composeCursor;
+    append("compose-", "cursor-moves", &pointer.moves);
+    append("compose-", "cursor-us", &pointer.us);
+    append("compose-", "cursor-max-us", &pointer.maxUs);
+    append("compose-", "cursor-redrawn", &pointer.redrawn);
     return SYSCTL_OUT(req, report, used + 1);
 }
 
@@ -8878,6 +8944,10 @@ void NativeGopDisplay::composeBands(BandWorker &worker)
             absolutetime_to_nanoseconds(now - mark, &ns);
             worker.writeNs += ns;
             mark = now;
+            if (worker.pointer && worker.pointer->due(now)) {
+                pollComposeCursor();
+                mark = mach_absolute_time();
+            }
         }
         return true;
     });
@@ -9036,6 +9106,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
         const BandWork work{this, schedule, haveBase ? &baseRows : nullptr, haveCursor ? &cursorRows : nullptr,
                             o, onPanel, job, destination, size_t(width) * 4, workspaceBytes, stride, !staged, stretched, bandLock, &pending};
         auto &workers = fSwapTimeline->workers;
+        auto &pointer = fSwapTimeline->composeCursor;
         for (unsigned i = 0; i < schedule.workers; ++i)
             workers[i] = {.work = &work, .index = i};
         schedule.runWorkers([&](unsigned i) {
@@ -9060,18 +9131,29 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
             return started;
         }, [&](unsigned i) {
             workers[i].workspace = wideWorkspace;
+            workers[i].pointer = pointer.active ? &pointer : nullptr;
             composeBands(workers[i]);
         }, [&] {
             if (bandLock) {
                 IOLockLock(bandLock);
-                while (pending)
-                    IOLockSleep(bandLock, &pending, THREAD_UNINT);
+                while (pending) {
+                    if (!pointer.active || pointer.at == pointer.kNever)
+                        IOLockSleep(bandLock, &pending, THREAD_UNINT);
+                    else if (!pointer.due(mach_absolute_time()))
+                        IOLockSleepDeadline(bandLock, &pending, pointer.at, THREAD_UNINT);
+                    else {
+                        IOLockUnlock(bandLock);
+                        pollComposeCursor();
+                        IOLockLock(bandLock);
+                    }
+                }
                 IOLockUnlock(bandLock);
                 IOLockFree(bandLock);
             }
         });
         if (wideWorkspace)
             IOFree(wideWorkspace, workspaceBytes);
+        pointer.active = false;   // what is written from here on can be the panel's
     }(haveBase, haveCursor, destination, width, stride, staged, stretched, wideWorkspace, workspaceBytes);
     const auto &schedule = fSwapTimeline->schedule;
     const auto &workers = fSwapTimeline->workers;

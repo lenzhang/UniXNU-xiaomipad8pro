@@ -37,6 +37,7 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'gopfence::Acquire NativeGopDisplay::waitDirectFallback(', 'bool __attribute__((noinline)) NativeGopDisplay::runOrdinaryFallback(',
            'bool NativeGopDisplay::leaveDirectUndrawn(', 'void NativeGopDisplay::leaveUndrawn(',
            'bool NativeGopDisplay::runDirectJob(',
+           'bool __attribute__((noinline)) NativeGopDisplay::redrawMovedCursor(',
            'int NativeGopDisplay::directStats(',
            'gopfence::WorkerAcquire __attribute__((noinline)) NativeGopDisplay::acquireWorkerFence(']
 assert 'fSwapTimeline->bootCover.enabled = keepBootPicture;' in driver
@@ -377,6 +378,8 @@ static void directLeaseDiagnostics()
     const_cast<uint64_t &>(stats.counter(i)) = UINT64_MAX;
   auto &waits = d.scratch.leaseWaits;
   waits.waits = waits.granted = waits.givenUp = waits.us = waits.maxUs = waits.jobs = waits.overtook = waits.expired = UINT64_MAX;
+  auto &pointer = d.scratch.composeCursor;
+  pointer.moves = pointer.us = pointer.maxUs = pointer.redrawn = UINT64_MAX;
   sysctl_req out;
   assert(!d.directStats(nullptr, &d, 0, &out) && out.row.back() == '\0');
   std::istringstream actual(out.row.substr(0, out.row.size() - 1));
@@ -397,7 +400,8 @@ static void directLeaseDiagnostics()
   for (const char *name : {"format", "layout", "width", "height", "stride", "usage"})
     field(std::string("lease-last-") + name);
   for (const char *name : {"lease-waits", "lease-wait-granted", "lease-wait-given-up", "lease-wait-us", "lease-wait-max-us",
-                           "lease-wait-job", "lease-wait-job-overtook", "lease-wait-expired"})
+                           "lease-wait-job", "lease-wait-job-overtook", "lease-wait-expired",
+                           "compose-cursor-moves", "compose-cursor-us", "compose-cursor-max-us", "compose-cursor-redrawn"})
     field(name);
   assert(!(actual >> word));
   gFlipWithheldUncovered = 0;
@@ -687,6 +691,56 @@ static void directDesktopWithCursor()
   assert(d.runDirectJob(job, true, true, flipped, nullptr));
   assert(d.dpu.shadowFrames == 2 && !d.dpu.base && !d.dpu.visible && !a.refs && !a.lease.refs && !d.fDirectNeedsShadow);
   std::puts("NativeGopDisplay direct cursor: 3 leased desktop hits, cursor=0 for valid glyphs, move/hide and both lease owners retired");
+}
+
+// A frame that gets no lease is composed under the direct one before it, and the pointer moves on its plane meanwhile.
+static void pointerDuringFallback()
+{
+  enum What { still, moved, stale, off };
+  for (const What what : {still, moved, stale, off}) {
+    NativeGopDisplay d;
+    d.fDirectEnabled = true;
+    d.scratch.composeCursor.enabled = what != off;
+    IOSurface a{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
+    IOSurface b = a;
+    IOSurface arrow{.width = 64, .height = 64, .rowBytes = 256, .memory = {16384}};
+    a.seed = b.seed = arrow.seed = 3;
+    Job job{};
+    const auto frame = [&](IOSurface &base) {
+      job.kind = Job::kFull;
+      ++job.serial;
+      job.base = &base;
+      job.overlay = &arrow;
+      job.x1 = 400;
+      job.y1 = 300;
+      job.flip = job.overlayChanged = job.scanoutFamilyReady = job.scanoutFullscreen = true;
+      job.scanoutActive = job.scanoutChanged = 3;
+      job.scanout[0] = {d.producer, ioSurfaceMemory(&base), base.seed};
+      job.scanout[1] = {d.producer, ioSurfaceMemory(&arrow), arrow.seed};
+      bool flipped = false, shown = false;
+      assert(d.runDirectJob(job, true, true, flipped, &shown));
+      return shown;
+    };
+    assert(frame(a) && d.dpu.directFrames == 1 && d.fDirectNeedsShadow && !d.copies);
+    d.gpu.refusal = {pianodisplay::LeaseFailure::lockedRingBusy};
+    d.gpu.blocker = 0;
+    d.gpu.refusals = UINT32_MAX;
+    d.staleCopy = what == stale ? 2 : 0;
+    d.moveDuringCopy = [&] {
+      assert(d.dpu.base == &a && d.dpu.visible && !d.dpu.shadowFrames);   // the frame before is still on the panel, with its pointer
+      if (what == still) return;
+      job.x1 = 900;   // showWaitingCursor's
+      job.overlayChanged = false;
+    };
+    const bool shown = frame(b);
+    const bool again = what == moved || what == stale;
+    assert(d.pointerCouldMove == unsigned(what != off) && d.copies == 1u + again && !d.scratch.composeCursor.active);
+    assert(d.scratch.composeCursor.redrawn == unsigned(again) && shown == (what != stale));
+    assert(!d.fDirectNeedsShadow && d.dpu.shadowFrames == 1 && !d.dpu.visible && !a.lease.refs && !b.lease.refs && !d.legacy);
+    if (shown) assert(d.fPanel.cursor == (Rect{what == moved ? 900 : 400, 300, 64, 64}));
+    else assert(!d.fPanel.current);   // the next frame is whole
+  }
+  std::puts("GOP pointer during a fallback: still, moved, written again, off");
 }
 
 static void directBootCover()
@@ -1028,6 +1082,7 @@ int main()
   discardedWriterTakesNoLease();
   shadowFallbackInvalidatesHeldCursor();
   directDesktopWithCursor();
+  pointerDuringFallback();
   directBootCover();
   windowServerLosslessDesktop();
   NativeGopDisplay d;

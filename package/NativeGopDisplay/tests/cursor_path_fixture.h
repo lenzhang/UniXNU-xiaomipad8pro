@@ -307,6 +307,8 @@ struct NativeGopDisplay {
     gopdirect::Layer layer{};
     PianoDpuDirectRequest direct{};
     gopcompose::Job shadow{};
+    gopcompose::ComposeCursor composeCursor{.enabled = true};
+    gopcompose::Plan glyph;
     gopbootcover::State bootCover;
     bool bootCoverInterrupted = false;
     bool needStrictFence = false;
@@ -490,9 +492,19 @@ struct NativeGopDisplay {
     return true;
   }
 #endif
+  unsigned pointerCouldMove = 0, staleCopy = 0;
+  std::function<void()> moveDuringCopy;
+  bool redrawMovedCursor(const Job &, IOSurface *base, IOSurface *cursor, gopcompose::Overlay &, gopcompose::Rect &onPanel);
   bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, IOSurface *, const gopcompose::Overlay &, const Rect &, bool *done)
   {
     ++copies;
+    // The first composition is the frame's, and the pointer moves meanwhile. The next one is that of its new place.
+    pointerCouldMove += scratch.composeCursor.active;
+    if (scratch.composeCursor.active && moveDuringCopy) moveDuringCopy();
+    if (copies == staleCopy) {
+      *done = false;
+      return false;
+    }
     // An import of these tiles is busy until the outstanding display lease ends.
     if (base && base->compression && dpu.lease == &base->lease) return true;
     *done = true;
