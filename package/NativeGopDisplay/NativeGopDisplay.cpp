@@ -519,7 +519,10 @@ private:
     IOReturn setDynamicMode(unsigned index);
     IOReturn applyDynamicMode(unsigned index);
     IOReturn restoreDynamicMode();
-    unsigned fPendingDynamicMode = gopmodes::kMaxTimings;   // family work loop: latest selection while API power is off
+    // The mode macOS chose last, or the one in force after a refused choice (kTimings' index; written on the family work loop). It is
+    // ahead of fRefreshHz while the display is off: the wake completion brings the panel to it.
+    unsigned fChosenMode = 0;
+    uint32_t chosenTimingID() const;
     void commitDynamicMode(unsigned index);
     void disconnectMode(gopmodes::Presentation);
     void closeModes();
@@ -9673,17 +9676,21 @@ IOReturn NativeGopDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttri
     return 1;
 }
 
+uint32_t NativeGopDisplay::chosenTimingID() const
+{
+    if (fPhysical)
+        return fDpMode.generation && fDpMode.timingId ? fDpMode.timingId : pianodp::kFirstExternalTimingId;
+    return fDynamicRefresh ? gopmodes::kTimings[__atomic_load_n(&fChosenMode, __ATOMIC_RELAXED)].id : kTimingID;
+}
+
 IOReturn NativeGopDisplay::publishInitialMode()
 {
     at<uint32_t>(this, kDisplayWidth) = static_cast<uint32_t>(fVideo.v_width);
     at<uint32_t>(this, kDisplayHeight) = static_cast<uint32_t>(fVideo.v_height);
     setProperty("DisplayWidth", fVideo.v_width, 32);
     setProperty("DisplayHeight", fVideo.v_height, 32);
-    uint32_t modeId = kTimingID;
-    if (fPhysical)
-        modeId = fDpMode.generation && fDpMode.timingId ? fDpMode.timingId : pianodp::kFirstExternalTimingId;
     const bool modePublished = fDynamicRefresh ? setProperty(fModeIDKey, fModeIDs->getObject(0)) :
-        setProperty("DPTimingModeId", modeId, 32);
+        setProperty("DPTimingModeId", chosenTimingID(), 32);
     if (!modePublished && (fDpuModeHz || fPhysical))
         return kIOReturnNoResources;
     if (fDpuNightShift)
@@ -9781,6 +9788,7 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
             return kIOReturnOffline;
         if (gopmodes::kTimings[index].hz != fRefreshHz)
             commitDynamicMode(index);
+        __atomic_store_n(&fChosenMode, index, __ATOMIC_RELAXED);
         return kIOReturnSuccess;
     }
 
@@ -9790,7 +9798,7 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
         // WindowServer restores its saved mode before API power-on. Selecting
         // the already verified rate also cancels an older deferred selection.
         if (fNativeModes && gopmodes::kTimings[index].hz == fRefreshHz) {
-            fPendingDynamicMode = gopmodes::kMaxTimings;
+            __atomic_store_n(&fChosenMode, index, __ATOMIC_RELAXED);
             return kIOReturnSuccess;
         }
         // Before the first power notification, the verified boot scanout is
@@ -9805,7 +9813,7 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
         // completion commit the latest request before lighting the backlight.
         // Waiting here returns NotReady after 5 s, which WindowServer aborts on.
         if (fNativeModes) {
-            fPendingDynamicMode = index;
+            __atomic_store_n(&fChosenMode, index, __ATOMIC_RELAXED);
             setProperty("PianoRefreshRefused", uint64_t(0), 32);
             return kIOReturnSuccess;
         }
@@ -9836,6 +9844,7 @@ IOReturn NativeGopDisplay::applyDynamicMode(unsigned index)
     __atomic_store_n(&fTimedVblankStamp, 0ull, __ATOMIC_RELAXED);
     fTimedPhase.reset();
     const unsigned previousHz = __atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED);
+    __atomic_store_n(&fChosenMode, index, __ATOMIC_RELAXED);
     const IOReturn result = gopmodes::switchMode(index, previousHz, IOReturn(kIOReturnSuccess), IOReturn(kIOReturnAborted),
         IOReturn(kIOReturnOffline), IOReturn(kIOReturnNotReady), [this, previousHz](unsigned hz, unsigned &verified) {
             pianodpu::modes::ModeCall call{.runtime = true, .previousHz = previousHz};
@@ -9843,6 +9852,7 @@ IOReturn NativeGopDisplay::applyDynamicMode(unsigned index)
             return status == kIOReturnBusy ? IOReturn(kIOReturnNotReady) : status;
         }, [this](unsigned selected) { commitDynamicMode(selected); },
         [this](gopmodes::Presentation state) { disconnectMode(state); }, fNativeModes);
+    __atomic_store_n(&fChosenMode, gopmodes::indexOf(__atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED)), __ATOMIC_RELAXED);
     if (fNativeModes) {
         // For piano-panel-rate and Piano Monitor: the rate the panel runs, and the asked one it could not take (0: none).
         const unsigned asked = gopmodes::kTimings[index].hz, now = __atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED);
@@ -9862,13 +9872,11 @@ IOReturn NativeGopDisplay::applyDynamicMode(unsigned index)
 // deferred selection is serialized with every selector without another wait.
 IOReturn NativeGopDisplay::restoreDynamicMode()
 {
-    if (fPendingDynamicMode == gopmodes::kMaxTimings)
+    if (!fNativeModes || gopmodes::kTimings[fChosenMode].hz == fRefreshHz)
         return kIOReturnSuccess;
-    const unsigned index = fPendingDynamicMode;
-    fPendingDynamicMode = gopmodes::kMaxTimings;
     if (fModeClosing || isInactive() || !presentationOnline())
         return kIOReturnOffline;
-    return applyDynamicMode(index);
+    return applyDynamicMode(fChosenMode);
 }
 
 void NativeGopDisplay::closeModes()
@@ -10108,6 +10116,17 @@ IOReturn NativeGopDisplay::set_block(task *, unsigned int first, unsigned int se
 IOReturn NativeGopDisplay::get_block(task *, unsigned int first, unsigned int second, unsigned long long const *,
                                      unsigned int scalarCount, unsigned char *payload, unsigned long payloadLen) const
 {
+    if (first == gopmodes::kOutModeBlock) {
+        // WindowServer asks at each display-on, before the panel is lit (update_power_state_locked [binary, 26C91]). Told the mode it
+        // has, it sets none. Unanswered, it sets the preferred one (120 Hz) and goes on showing the user's choice.
+        if (!payload || payloadLen < gopmodes::kOutModeSize)
+            return kIOReturnBadArgument;
+        if (!fPhysical && !presentationOnline())
+            return kIOReturnOffline;
+        const uint32_t words[gopmodes::kOutModeSize / 4] = {0, kColorID, chosenTimingID()};
+        memcpy(payload, words, sizeof words);
+        return kIOReturnSuccess;
+    }
     const gopblock::Gate g = gopblock::gate(fDpuPcc, first, second, scalarCount, payloadLen, payload != nullptr);
     if (g.badArgument)
         return kIOReturnBadArgument;

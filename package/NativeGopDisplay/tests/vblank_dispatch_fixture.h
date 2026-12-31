@@ -168,6 +168,7 @@ struct IOMobileFramebufferLegacy : OSObject {
 };
 struct NativeGopDisplay : IOMobileFramebufferLegacy {
     uint32_t fRefreshHz = pianodpu::modes::kInheritedModeHz, fDpuModeHz = fRefreshHz;
+    unsigned fChosenMode = 0;
     bool fPhysical = false, fFlipMode = true, fRefreshContract = true, fDynamicRefresh = false;
     bool fBuiltin = true, fNativeModes = false;
     bool fTimedPresent = true, fTimedEstimate = true;  // fixed 120 Hz, timed-present mode 2

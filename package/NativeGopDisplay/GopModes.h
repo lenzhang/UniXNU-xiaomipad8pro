@@ -37,6 +37,18 @@ constexpr Timing timing(bool paired, unsigned fixedHz, unsigned index)
     return paired ? kTimings[index] : Timing{kTimingID, fixedHz};
 }
 
+// What IOMobileFramebufferGetDigitalOutMode asks [binary, 26C91]: get_block 0x41, 44 bytes, of which it hands on the word at 4 (colour
+// id) and the one at 8 (timing id), in the order of set_digital_out_mode.
+constexpr unsigned kOutModeBlock = 0x41, kOutModeSize = 44;
+
+constexpr unsigned indexOf(unsigned hz)
+{
+    for (unsigned i = 0; i < kMaxTimings; ++i)
+        if (kTimings[i].hz == hz)
+            return i;
+    return 0;
+}
+
 enum class Action { badColor, badTiming, unchanged, change };
 struct Selection {
     Action action;

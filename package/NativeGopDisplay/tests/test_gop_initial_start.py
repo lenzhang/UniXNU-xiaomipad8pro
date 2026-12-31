@@ -9,6 +9,7 @@ import tempfile
 tests = Path(__file__).resolve().parent
 driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
 methods = ['static void publishPanelSizes(', 'bool NativeGopDisplay::start(', 'bool NativeGopDisplay::start_hardware(', 'IOReturn NativeGopDisplay::last_client_close(',
+           'uint32_t NativeGopDisplay::chosenTimingID(', 'IOReturn NativeGopDisplay::get_block(',
            'bool NativeGopDisplay::createDisplayAttributes(', 'bool NativeGopDisplay::publishLayerLimit(', 'IOReturn NativeGopDisplay::publishInitialMode(',
            'IOReturn NativeGopDisplay::set_digital_out_mode(', 'IOReturn NativeGopDisplay::setDpMode(',
            'void NativeGopDisplay::setDpGeometry(', 'IOReturn NativeGopDisplay::setDynamicMode(',

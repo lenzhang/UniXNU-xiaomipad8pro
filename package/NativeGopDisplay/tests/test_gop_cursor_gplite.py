@@ -10,6 +10,7 @@ tests = Path(__file__).resolve().parent
 driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
 # the same driver bodies as test_gop_initial_start.py (the fixture's frame-info test references the rest of them)
 methods = ['static void publishPanelSizes(', 'bool NativeGopDisplay::start(', 'bool NativeGopDisplay::start_hardware(', 'IOReturn NativeGopDisplay::last_client_close(',
+           'uint32_t NativeGopDisplay::chosenTimingID(',
            'bool NativeGopDisplay::createDisplayAttributes(', 'bool NativeGopDisplay::publishLayerLimit(', 'IOReturn NativeGopDisplay::publishInitialMode(',
            'IOReturn NativeGopDisplay::set_notify_tag_mask_gated(', 'IOReturn NativeGopDisplay::supported_frame_info(',
            'bool NativeGopDisplay::finfo_support_io_shared_queue(', 'IOReturn NativeGopDisplay::set_frame_info_notification_state_gated(',
