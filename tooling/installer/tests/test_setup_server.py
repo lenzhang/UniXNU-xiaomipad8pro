@@ -852,6 +852,53 @@ class Protocol(Case):
         welcome = self.check(sent[-1])
         self.assertEqual((welcome['screen'], welcome.get('host_cached')), ('welcome', True))
 
+    def watched(self, server, sent, screen, seconds=5):
+        """Runs the watcher of a computer's import until SCREEN is shown, or SECONDS."""
+        watch = threading.Thread(target=server.watch_host_handoff, daemon=True)
+        watch.start()
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and self.check(sent[-1])['screen'] != screen:
+            time.sleep(0.05)
+        server.stopping = True
+        watch.join(10)
+        return self.check(sent[-1])['screen']
+
+    def test_a_computer_that_was_there_before_the_interface_does_not_hold_the_tablet(self):
+        # The import can begin before the interface is up: start() then reads nothing of the tablet.
+        t = self.installed()
+        path = Shell(t).path
+        for name in (setup.HOST, setup.HOST_CACHE + '/CACHE-READY'):
+            path(name).parent.mkdir(parents=True, exist_ok=True)
+        path(setup.HOST).touch()
+        server, sent = self.server(t)
+        self.assertEqual((self.check(sent[-1]), server.probe), (dict(screen='host_busy'), None))
+        path(setup.HOST_CACHE + '/CACHE-READY').touch()
+        path(setup.HOST).unlink()
+        path(setup.HOST_CACHE_DONE).touch()
+        self.assertEqual(self.watched(server, sent, 'welcome'), 'welcome')
+        self.assertTrue(self.check(sent[-1])['host_cached'])
+        self.act(server, dict(action='mode', value='update'))
+        self.assertNotEqual(self.check(sent[-1])['screen'], 'error')
+
+    def test_an_import_that_stops_in_the_middle_gives_the_tablet_back(self):
+        for age, cache, screen in ((setup.HOST_IMPORT_SECONDS, True, 'welcome'), (setup.HOST_IMPORT_SECONDS - 5, True, 'host_busy'),
+                                   (900, False, 'host_busy')):   # a session without a cache folder may run one long command
+            with self.subTest(age=age, cache=cache):
+                t = self.installed()
+                server, sent = self.server(t)
+                path = server.probe.path
+                if cache:
+                    path(setup.HOST_CACHE + '/uefi').mkdir(parents=True, exist_ok=True)
+                    path(setup.HOST_CACHE + '/uefi/' + 'a' * 64 + '.part').write_bytes(b'half')
+                for name, text in ((setup.HOST_ACTIVE, '100'), ('/proc/uptime', f'{100 + age}.25 7.00')):
+                    path(name).parent.mkdir(parents=True, exist_ok=True)
+                    path(name).write_text(text)
+                path(setup.HOST).touch()
+                server.watch_host()
+                self.assertEqual(self.check(sent[-1]), dict(screen='host_busy'))
+                self.assertEqual(self.watched(server, sent, 'welcome', 5 if screen == 'welcome' else 1.5), screen)
+                self.assertEqual(path(setup.HOST).exists(), screen == 'host_busy')
+
     def test_single_flow_unattended_auto_update_consumes_intent_once_and_cleans_esp_cache(self):
         # Simulate macOS pre-reboot staging on hidden ESP: EFI/UniXNU/Cache + EFI/UniXNU/Installer/work/auto-update.json.
         t = self.installed('android-macos')

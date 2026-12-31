@@ -37,6 +37,10 @@ MARK = '/bin/installer-mark'
 HOST = '/run/installer-host'
 HOST_CACHE = '/run/piano/cache'
 HOST_CACHE_DONE = '/run/piano/host-cache-done'
+# installer-server writes the uptime here as a computer's command starts and as it ends. The longest one of an import hashes a file of
+# 128 MiB, about a second: after this many seconds without a mark the computer's program has ended or the cable is out.
+HOST_ACTIVE = '/run/installer-active'
+HOST_IMPORT_SECONDS = 30
 REBOOT_SECONDS = 10
 MAX_ERROR_DETAIL = 420
 # What the kernel says about the storage and memory: the lines worth a place in a failure's log. An aborted UFS command also dumps its
@@ -171,9 +175,22 @@ class Server(tablet.Events, Network):
         """Return from host_busy to welcome once the host launcher finishes importing ./cache/ over USB."""
         if self.host_present() or (self.worker and self.worker.is_alive()) or (self.current() or {}).get('screen') == 'done':
             return False
-        if self.probe is not None:
+        if self.probe is None:   # the computer was here before the interface: nothing has been read of the tablet yet
+            self.start()
+        else:
             self.send(self.welcome())
         return True
+
+    def host_import_abandoned(self):
+        """A computer's import of ./cache/ stopped before its end. Its other sessions have no such folder and may run one long command."""
+        shell = self.options.get('shell')
+        cache, active, uptime = (shell.path(p) if shell else Path(p) for p in (HOST_CACHE, HOST_ACTIVE, '/proc/uptime'))
+        if not self.host_present() or not cache.is_dir() or (cache / 'CACHE-READY').exists():
+            return False
+        try:
+            return float(uptime.read_text().split()[0]) - int(active.read_text()) >= HOST_IMPORT_SECONDS
+        except (OSError, ValueError, IndexError):
+            return False
 
     def watch_host(self):
         while not self.host_present():
@@ -184,6 +201,10 @@ class Server(tablet.Events, Network):
         shell = self.options.get('shell')
         done_marker = shell.path(HOST_CACHE_DONE) if shell else Path(HOST_CACHE_DONE)
         while not self.stopping:
+            if self.host_import_abandoned():
+                self.report('The computer stopped its import; the tablet goes on')
+                (shell.path(HOST) if shell else Path(HOST)).unlink(missing_ok=True)
+                done_marker.touch()
             if done_marker.exists() and not self.host_present():
                 try:
                     done_marker.unlink(missing_ok=True)
