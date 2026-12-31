@@ -215,6 +215,12 @@ If you chose a dual-boot or multi-OS layout containing Android, tap **HyperOS** 
 
 </details>
 
+## Report a problem
+
+- **On the tablet (recommended)**: in the menu bar choose **`Piano Monitor → All Settings → Updates & Help → Report a problem`**, pick a kind, write one sentence and press Send Feedback. The logs that help are added and you can look at them first. Serial number, network names, addresses and user name are taken out. Nothing is sent until you press the button, and a report is deleted after 30 days. If the problem can be repeated, record it with the button in the same window.
+- **When an installation or update fails**: press the feedback button on the tablet's error page.
+- **When the system does not start, or to discuss it in public**: open a [GitHub issue](https://github.com/lenzhang/UniXNU-xiaomipad8pro/issues) with the version, the steps and a photo.
+
 ## Acknowledgements
 
 Special thanks to **UniXNU** for the boot framework, **yzddmr6** / **onepluspad-2pro-macos** for shared driver and installer work, **sqlsec** / **Snapdragon-Hackintosh** for work on Snapdragon macOS, **xiaomipad-8pro-mainline** for the tablet’s Linux groundwork, and **Mesa Freedreno / Turnip** for Adreno graphics.

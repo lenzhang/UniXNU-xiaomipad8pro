@@ -215,6 +215,12 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
 
 </details>
 
+## 问题反馈
+
+- **在平板上（推荐）**：菜单栏点 **`Piano Monitor → 所有设置 → 更新与帮助 → 反馈问题`**，选一类、写一句话，再点「提交反馈」。会附上有用的日志，发送前可以先看；序列号、网络名称、地址和用户名会先去掉，不点提交就不会上传，诊断包 30 天后删除。能重现的问题，先点「开始复现录制」，更容易找到原因。
+- **安装或更新出错时**：在平板的报错页点「提交反馈」。
+- **进不了系统，或想公开讨论**：到 [GitHub Issues](https://github.com/lenzhang/UniXNU-xiaomipad8pro/issues) 写明版本号和操作步骤，附上照片。
+
 ## 致谢
 
 特别感谢 **UniXNU** 提供启动框架，感谢 **yzddmr6** / **onepluspad-2pro-macos** 分享驱动和安装器工作，感谢 **sqlsec** / **Snapdragon-Hackintosh** 对骁龙平台运行 macOS 的探索，感谢 **xiaomipad-8pro-mainline** 为本机型的 Linux 移植打下基础，感谢 **Mesa Freedreno / Turnip** 对 Adreno 图形栈的贡献。
