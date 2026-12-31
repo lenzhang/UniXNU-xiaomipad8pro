@@ -78,8 +78,41 @@ static void run(NativeGopDisplay &d, const gopcompose::Job &job)
     CHECK(d.runJob(job, true, true, &flipped, &shown) && shown && !flipped, "%ux%u", job.scaledWidth, job.scaledHeight);
 }
 
+// A desktop of the panel's own size whose tiles did not decode when the pipe took it (W-457).
+static void faulted(const char *what, uint64_t offered, uint64_t drawnBy, std::vector<uint64_t> later, void (*set)(NativeGopDisplay &),
+                    bool settles, bool onPipe, unsigned offers)
+{
+    Desktop desktop(kWidth, kHeight);
+    std::memset(splash.data(), 0, splash.size());
+    NativeGopDisplay d;
+    d.pipeTakes = true;
+    d.fPanel.current = d.fPanel.flipped = true;
+    d.state.acquiredFence = d.gpuDone = offered;
+    d.drawnBy = drawnBy;
+    d.later = later;
+    if (set) set(d);
+    auto j = job(desktop, nullptr, {});
+    j.scaledWidth = j.scaledHeight = 0;
+    j.surfaceAcquire = j.fenced = true;
+    j.fence = uint32_t(j.fenceSequence = offered);
+    bool flipped = false, shown = false;
+    const bool settled = d.runJob(j, true, true, &flipped, &shown);
+    CHECK(settled == settles && shown == settles, "%s: settled %d shown %d", what, settled, shown);
+    CHECK(flipped == onPipe && (d.onPipe == &desktop) == onPipe, "%s: flipped %d", what, flipped);
+    CHECK(d.offers == offers, "%s: %u offers", what, d.offers);
+    CHECK(d.fCopies == (settles && !onPipe), "%s: %llu copies", what, static_cast<unsigned long long>(d.fCopies));
+    if (onPipe) CHECK(d.gpuDone >= d.drawnBy && d.state.acquiredFence == d.drawnBy, "%s: shown before it was whole", what);
+}
+
 int main()
 {
+    faulted("a whole frame", 7, 7, {}, nullptr, true, true, 1);
+    faulted("a job drew it after its fence", 7, 9, {}, nullptr, true, true, 2);
+    faulted("another one while the first was waited for", 7, 9, {12}, nullptr, true, true, 3);
+    faulted("no job explains the fault: composed", 7, 7, {}, [](NativeGopDisplay &d) { d.broken = true; }, true, false, 1);
+    faulted("the job does not end: held", 7, 9, {}, [](NativeGopDisplay &d) { d.hangs = true; }, false, false, 1);
+    faulted("the GPU gave the job up: held", 7, 9, {}, [](NativeGopDisplay &d) { d.discarded = true; }, false, false, 1);
+
     Pointer pointer;
     // An off-centre crop stretches independently of the backing resolution.
     for (bool hardware : {true, false}) {

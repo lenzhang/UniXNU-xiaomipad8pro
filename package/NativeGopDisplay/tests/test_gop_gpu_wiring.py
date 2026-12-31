@@ -40,7 +40,7 @@ def main():
             "kPianoTraceSwapPace, at<uint32_t>(swap, kSwapID), trace.requested, trace.decision",
             "if (!goptimed::deferred(decision))")
     run_job = display.split("bool NativeGopDisplay::runJob(", 1)[1].split("bool NativeGopDisplay::directProducerReady(", 1)[0]
-    ordered(run_job, "runCursorJob(", "if (plan.tryFlip && frameCovered && dpuFlip(base, &request, frameCovered))",
+    ordered(run_job, "runCursorJob(", "if (plan.tryFlip && frameCovered &&\n        (dpuFlip(base, &request, frameCovered) || (!job.refresh && flipOnceWhole(job, base, request))))",
             "if (!*flipped && plan.count)",
             "gopgpu::present(", "copy == gopgpu::Result::gpu", "compose(glyph,",
             "compose(plan,", "dpuFlip(nullptr", "commitJob(")

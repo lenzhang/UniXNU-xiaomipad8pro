@@ -9,6 +9,7 @@
 #include "../GopScale.h"
 #include "../GopVideoPixels.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
+#include "../../PianoA830/adreno830/NativeAdrenoSurfaceFence.h"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -76,6 +77,8 @@ void IOFree(void *p, size_t bytes) { assert(allocated.at(p) == bytes); allocated
 void IOFreeData(void *p, size_t bytes) { IOFree(p, bytes); }
 uint32_t gCopyThreads = 3;
 uint64_t gFlipWithheldUncovered = 0;
+struct { uint32_t swapID = 0; } gFlipTraceJob;
+uint64_t ticketNowUs() { return clockNow; }
 constexpr unsigned kThumbCols = 4, kThumbRows = 4, kSampleStep = 8;
 namespace gopgpu {
 enum class Result { inactive, gpu, fallback, stopped };
@@ -105,7 +108,7 @@ struct NativeGopDisplay {
     struct SwapState {
         goptrace::Shown shown;
         struct { bool enabled = false; uint64_t coveredUs = 0; } bootCover;
-        uint64_t acquiredFence = 0, needFence = 0;
+        uint64_t acquiredFence = 0, needFence = 0, fenceObservedUs = 0;
         bool needFenceExact = false, needStrictFence = false, frameHeld = false;
         gopvideo::Image videoPixels;
         const uint8_t *videoBytes = nullptr;
@@ -130,10 +133,42 @@ struct NativeGopDisplay {
         if (kind == kPianoDpuScalePresent) scanned = {size, stride}, ++presented;
         return kPianoDpuFlipShown;
     }
-    bool dpuFlip(IOSurface *surface, PianoDpuFlipRequest *, bool = false, bool * = nullptr)
+    bool pipeTakes = false;   // only the faulted frames' desktop is the panel's own size
+    unsigned offers = 0;
+    IOSurface *onPipe = nullptr;
+    bool dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool = false, bool * = nullptr)
     {
-        if (surface) return false;   // no desktop here is the panel's own size
+        if (surface) {
+            if (!pipeTakes) return false;
+            ++offers;
+            // Tiles a job still writes do not decode: PianoDpu puts the frame before it back.
+            request->result = gpuDone < drawnBy || broken ? kPianoDpuFlipFault : kPianoDpuFlipShown;
+            if (request->result != kPianoDpuFlipShown) return false;
+            onPipe = surface;
+            return true;
+        }
+        onPipe = nullptr;
         scanned = {};
+        return true;
+    }
+    // The GPU: the jobs that draw the desktop, the last of them, and the last one done.
+    uint64_t drawnBy = 0, gpuDone = 0;
+    std::vector<uint64_t> later, waits;   // writers that come while a wait runs
+    bool broken = false, hangs = false, discarded = false;
+    uint32_t querySurfaceFence(const IOSurface *, NativeAdrenoSurfaceFenceReply &reply)
+    {
+        if (discarded) return NativeAdrenoSurfaceFenceAnswerDiscarded;
+        reply = {drawnBy, gpuDone, drawnBy, drawnBy, 1, 0};
+        return NativeAdrenoSurfaceFenceAnswerReply;
+    }
+    bool surfaceDiscarded(const Job &) { return discarded; }
+    bool waitGpuFence(uint64_t fence, bool *answered, uint64_t, bool)
+    {
+        waits.push_back(fence);
+        *answered = true;
+        if (hangs) return false;
+        gpuDone = fence;
+        if (!later.empty()) drawnBy = later.back(), later.pop_back();
         return true;
     }
     uint32_t screen(int32_t x, int32_t y) const
@@ -232,6 +267,7 @@ struct NativeGopDisplay {
     ScaledResult runScaledJob(const Job &);
     bool restoreScaled();
     bool drawJob(const Job &, bool covered, bool *flipped, bool *shown);
+    bool flipOnceWhole(const Job &, IOSurface *, PianoDpuFlipRequest &);
     bool finishDraw(const Job &, bool *flipped, bool *shown, IOSurface *base, IOSurface *cursor, const gopcompose::Overlay &,
                     const Rect &onPanel, bool frameCovered, uint64_t jobStart);
     bool runNativeRecovery(const Job &, bool retired);

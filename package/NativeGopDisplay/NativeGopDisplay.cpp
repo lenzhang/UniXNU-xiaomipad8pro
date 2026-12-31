@@ -597,6 +597,7 @@ private:
     PianoGpuFrame beginFrame();
     void endFrame(PianoGpuFrame &frame, uint32_t fence);
     __attribute__((noinline)) bool drawJob(const Job &, bool covered, bool *flipped, bool *shown);
+    __attribute__((noinline)) bool flipOnceWhole(const Job &, IOSurface *base, PianoDpuFlipRequest &);
     __attribute__((noinline)) void admitProgrammed(IOMFBSwapIORequest *, const gopcompose::LayerChange &);
     __attribute__((noinline)) bool copyStats(const gopcompose::Plan &, uint64_t began,
                                             uint64_t width, uint64_t height, bool haveBase, bool first, bool thumb, bool refresh);
@@ -6798,6 +6799,39 @@ bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     return drawJob(job, covered, flipped, shown);
 }
 
+// The tiles of the frame did not decode: PianoDpu took it off the panel again, the frame before it is back. A job that writes the
+// surface and came after the fence this frame was judged finished by explains that: the frame is whole once that job is done, and is
+// offered again then. The swap stays open meanwhile, so the frame before it keeps its surface. Without such a job it is not known
+// when the frame is whole: false, and the caller composes it.
+bool __attribute__((noinline)) NativeGopDisplay::flipOnceWhole(const Job &job, IOSurface *base, PianoDpuFlipRequest &request)
+{
+    auto &state = *fSwapTimeline;
+    while (request.result == kPianoDpuFlipFault && job.surfaceAcquire && job.fenceSequence) {
+        NativeAdrenoSurfaceFenceReply reply = {};
+        const uint32_t answer = querySurfaceFence(base, reply);
+        if (answer != NativeAdrenoSurfaceFenceAnswerDiscarded &&
+            (answer != NativeAdrenoSurfaceFenceAnswerReply || !reply.matched || reply.writer <= state.acquiredFence))
+            return false;
+        bool answered = false;
+        if (answer == NativeAdrenoSurfaceFenceAnswerDiscarded ||
+            !waitGpuFence(reply.writer, &answered, mach_absolute_time(), true) || surfaceDiscarded(job)) {
+            state.frameHeld = true;   // known not to be whole: neither shown nor composed, the job asks for its fence again
+            return false;
+        }
+        static unsigned late;
+        if (++late <= 8 || late % 100 == 0)
+            GOPLOG("swap %u was offered at fence %llu, its surface was still written by %llu: offered again (%u so far)\n",
+                   gFlipTraceJob.swapID, state.acquiredFence, reply.writer, late);
+        state.acquiredFence = reply.writer;
+        state.fenceObservedUs = ticketNowUs();
+        if (dpuFlip(base, &request, true))
+            return true;
+        if (state.frameHeld)
+            return false;
+    }
+    return false;
+}
+
 bool NativeGopDisplay::drawJob(const Job &job, bool covered, bool *flipped, bool *shown)
 {
     IOSurface *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
@@ -6860,7 +6894,8 @@ bool NativeGopDisplay::drawJob(const Job &job, bool covered, bool *flipped, bool
     if (plan.tryFlip && !frameCovered && !flipWithheld)
         __atomic_add_fetch(&gFlipWithheldUncovered, 1, __ATOMIC_RELAXED);
     // An uncovered swap is still being written: compose it into the boot framebuffer instead of scanning its live IOSurface.
-    if (plan.tryFlip && frameCovered && dpuFlip(base, &request, frameCovered)) {
+    if (plan.tryFlip && frameCovered &&
+        (dpuFlip(base, &request, frameCovered) || (!job.refresh && flipOnceWhole(job, base, request)))) {
         *flipped = true;
         ++fFlips;
         if (!job.refresh)

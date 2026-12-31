@@ -3,9 +3,13 @@
 """A desktop of another size than the panel shows whole, with the pointer's tip where WindowServer has it, whether the DPU's scaler
 takes that size or not.
 
-Runs the production job, composition and recovery methods over the panel's real geometry: the desktops of 150 to 250 %, their
-pitches, the reserved framebuffer, and a model of what the DPU scans out of it."""
+A desktop of the panel's size whose tiles did not decode is offered again once the job that still drew it is done (W-457).
 
+Runs the production job, composition and recovery methods over the panel's real geometry: the desktops of 150 to 250 %, their
+pitches, the reserved framebuffer, and a model of what the DPU scans out of it.
+--driver runs the same cases on another NativeGopDisplay.cpp."""
+
+from argparse import ArgumentParser
 from pathlib import Path
 import os
 import shlex
@@ -17,7 +21,10 @@ METHODS = ['bool NativeGopDisplay::runJob(', 'NativeGopDisplay::ScaledResult Nat
            'bool __attribute__((noinline)) NativeGopDisplay::restoreScaled(', 'bool NativeGopDisplay::drawJob(',
            'bool NativeGopDisplay::finishDraw(', 'bool NativeGopDisplay::runNativeRecovery(',
            'void NativeGopDisplay::composeBands(', 'void NativeGopDisplay::copyBandThreadMain(', 'bool NativeGopDisplay::compose(']
-driver = (TESTS.parent / 'NativeGopDisplay.cpp').read_text()
+OPTIONAL = ['bool __attribute__((noinline)) NativeGopDisplay::flipOnceWhole(']
+parser = ArgumentParser(description=__doc__)
+parser.add_argument('--driver', type=Path, default=TESTS.parent / 'NativeGopDisplay.cpp', help='read NativeGopDisplay.cpp from this file')
+driver = parser.parse_args().driver.read_text()
 
 
 def body(start):
@@ -31,7 +38,7 @@ def fields(start):   # a production struct's own members
     return driver[at:driver.index('\n};', at)]
 
 
-text = '\n'.join(map(body, METHODS)).replace('__asm__ volatile("dsb sy" ::: "memory");', ';')
+text = '\n'.join(map(body, METHODS + [m for m in OPTIONAL if '\n' + m in driver])).replace('__asm__ volatile("dsb sy" ::: "memory");', ';')
 with tempfile.TemporaryDirectory() as temp:
     temp = Path(temp)
     (temp / 'band_work.inc').write_text(fields('struct NativeGopDisplay::BandWork {') + '\n')
