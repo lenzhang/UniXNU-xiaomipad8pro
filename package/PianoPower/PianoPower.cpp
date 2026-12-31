@@ -2755,6 +2755,11 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
     note("cp session%s: %s -> %s%s%s, faults %#x, battery %d mW: %s", changed ? "" : " (running)", piano_cp_state_name(was),
          piano_cp_state_name(S.st.state), p.events & PIANO_CPS_EV_EXIT ? ", exit " : "",
          p.events & PIANO_CPS_EV_EXIT ? piano_cp_exit_name(p.exit_reason) : "", p.exit_faults, int(packUw / 1000), text);
+    if ((p.events & PIANO_CPS_EV_EXIT) && (p.exit_faults & PIANO_CP_FAULT_HW)) {
+      const uint8_t *const st = S.drv.stat;
+      note("cp session: the pump's registers 0x13: %02x %02x %02x %02x %02x, 0x18: %02x %02x %02x %02x %02x (valid %u), %u blocks read again",
+           st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], S.drv.stat_valid, cp.blockRereads());
+    }
   }
   const bool idle = S.st.state == PIANO_CPS_IDLE || S.st.state == PIANO_CPS_LATCHED;
   if (idle && physicalGone && !p.handback && p.out.action == PIANO_CP_ACT_NONE) cp.disarm(bus);
@@ -2835,8 +2840,7 @@ void PianoPower::filterCpWrites(uint64_t now)
   const bool safe = running && !fLink.cfg.admin_stop && !fLink.cfg.pause &&
                     !S.sys.safety_stop && !fLink.st.hold && !fAlerts.active() && !fHandover.active() && !fShutdownSeen &&
                     busOk && chgEn && lpdOk && mippsQuiet;
-  const bool verified = cpMcaAuthCurrent() && S.mca.current(S.sys, fMca.links, fLink.st.attach_ms) &&
-                        now >= S.mca.sampledMs && now - S.mca.sampledMs <= CpMcaObservation::kFreshMs;
+  const bool verified = cpMcaAuthCurrent() && S.mca.current(S.sys, fMca.links, fLink.st.attach_ms, now);
   fMca.cp_high_current = verified;
   const bool auth = (verified && ChargeLink::pdAuthenticated(fMca, mippsExchangeCurrent())) ||
                     (cpStandardCurrent(now) && S.sys.verify_idle && S.st.req_ma <= PIANO_CP_THIRD_IBUS_MA);

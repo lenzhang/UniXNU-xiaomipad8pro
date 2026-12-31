@@ -93,9 +93,19 @@ inline bool Sc8541::readCtrl2(I2cBus &bus, uint8_t *ctrl2)
 
 inline bool Sc8541::readStatus(I2cBus &bus, uint8_t stat[PIANO_CP_STAT_BYTES])
 {
-  if (bus.readBlock(PIANO_CP_ADDRESS, PIANO_CP_REG_STAT_FIRST, stat, PIANO_CP_STAT_BYTES) != I2cResult::ok) {
-    busError();
-    return false;
+  return readWhole(bus, PIANO_CP_REG_STAT_FIRST, stat, PIANO_CP_STAT_BYTES);
+}
+
+// The bus is clocked by software. A read held up in the middle ends for the chip, which lets SDA go, and every bit after that is a one:
+// the end of the block is all ones, the start is right (tablet 1, 2026-12-31: a die temperature of 0xffff at 36 C, and a protection
+// flag of a pump that carried 2.9 A). A block that ends in 0xff is read once more, whole. A trip is not lost with the first read: the
+// chip clears CHG_EN itself, and the live status bits stay.
+inline bool Sc8541::readWhole(I2cBus &bus, uint8_t reg, uint8_t *out, unsigned n)
+{
+  for (unsigned tries = 0; tries < 2; ++tries) {
+    if (bus.readBlock(PIANO_CP_ADDRESS, reg, out, n) != I2cResult::ok) {busError(); return false;}
+    if (out[n - 1] != 0xff) break;
+    if (!tries) ++blockRereads_;
   }
   busErrors_ = 0;
   return true;
@@ -136,18 +146,12 @@ inline bool Sc8541::readAdc(I2cBus &bus, piano_cp_adc *adc)
   if (!readReg(bus, PIANO_CP_REG_ADC_CTRL1, &ctrl)) return false;
   if (!(ctrl & PIANO_CP_ADC_EN)) return false;                 // not converting: no values (not a fault)
   uint8_t raw[2 * PIANO_CP_ADC_CHANNELS];
-  if (bus.readBlock(PIANO_CP_ADDRESS, PIANO_CP_REG_ADC_BASE, raw, sizeof raw) != I2cResult::ok) {busError(); return false;}
-  busErrors_ = 0;
+  if (!readWhole(bus, PIANO_CP_REG_ADC_BASE, raw, sizeof raw)) return false;
   int32_t v[PIANO_CP_ADC_CHANNELS];
   uint32_t valid = 0;
   for (unsigned c = 0; c < PIANO_CP_ADC_CHANNELS; ++c) {
-    uint8_t *const w = raw + 2 * c;
-    // All ones is the bus with nobody driving it, not a measurement (163 A, 245 V, 32767 C). Tablet 1, 2026-12-31: the last channel of
-    // one block among about a hundred, the others right. That channel is read again; all ones once more: no value, and the session's
-    // rule for a missing reading applies.
-    if ((w[0] & w[1]) == 0xff &&
-        bus.readBlock(PIANO_CP_ADDRESS, uint8_t(PIANO_CP_REG_ADC_BASE + 2 * c), w, 2) != I2cResult::ok) {busError(); return false;}
-    const uint32_t r = uint32_t(w[0]) << 8 | w[1];
+    const uint32_t r = uint32_t(raw[2 * c]) << 8 | raw[2 * c + 1];
+    // all ones is no measurement (163 A, 245 V, 32767 C): no value, and the session's rule for a missing reading applies
     if (r != 0xffff) valid |= 1u << c;
     v[c] = int32_t(uint64_t(r) * kScale[c].num / kScale[c].den);
   }

@@ -48,10 +48,13 @@ struct CpMcaObservation {
       for (unsigned j = 0; j < 3; ++j) pdo[i][j] = m.pdo[i][j];
   }
 
-  bool current(const PianoCpSys &sys, uint32_t links, uint64_t attach) const
+  bool current(const PianoCpSys &sys, uint32_t links, uint64_t attach) const {return current(sys, links, attach, sys.now_ms);}
+
+  // `now`: the caller's own clock. A write leaves right after a cycle ends, when the cycle is newer than the session's last pass.
+  bool current(const PianoCpSys &sys, uint32_t links, uint64_t attach, uint64_t now) const
   {
     return (sys.attached || sys.physical_sink) && link == links && attachMs == attach && sampledMs &&
-           sys.now_ms >= sampledMs && sys.now_ms - sampledMs <= kFreshMs;
+           now >= sampledMs && now - sampledMs <= kFreshMs;
   }
 
   // Bus voltage is the first read of a cycle. Require a whole cycle

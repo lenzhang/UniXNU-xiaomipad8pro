@@ -551,6 +551,21 @@ static void testAdc()
   CHECK(r.drv.readAdc(r.i2c, &a) && !(a.valid >> PIANO_CP_ADC_TDIE & 1) && (a.valid >> PIANO_CP_ADC_VBUS & 1) && a.vbus_mv == 9000,
         "all ones twice: this channel has no value, the others keep theirs (valid %#x)", a.valid);
   r.cp.onesReads = 0;
+  CHECK(r.drv.blockRereads() == 2, "two blocks were read again: %u", r.drv.blockRereads());
+  // the same end of a block in the protection flags (0x18..0x1c): a pump that carried 2.9 A was latched off for the whole attachment
+  (void)r.drv.takeFaults();
+  r.cp.onesReg = PIANO_CP_REG_STAT_FIRST + PIANO_CP_STAT_BYTES - 2;
+  r.cp.onesReads = 2;
+  r.drv.pollSwitching(r.i2c);
+  CHECK(!(r.drv.takeFaults() & PIANO_CP_FAULT_HW), "flags of ones, right the second time: no protection fault");
+  r.cp.onesReads = 4;
+  r.drv.pollSwitching(r.i2c);
+  CHECK(r.drv.takeFaults() & PIANO_CP_FAULT_HW, "ones both times: a fault");
+  r.cp.onesReads = 0;
+  r.cp.regs[PIANO_CP_REG_STAT_FIRST] = 0x80;
+  r.drv.pollSwitching(r.i2c);
+  CHECK(r.drv.takeFaults() & PIANO_CP_FAULT_HW, "a real protection status is a fault at once");
+  r.cp.regs[PIANO_CP_REG_STAT_FIRST] = 0;
   put(PIANO_CP_ADC_TDIE, 250);    // 125.0 C: a real reading at the limit stays one
   CHECK(r.drv.readAdc(r.i2c, &a) && a.tdie_dc == 1250 && (a.valid >> PIANO_CP_ADC_TDIE & 1), "125 C is a reading: %d", a.tdie_dc);
   Rig off;

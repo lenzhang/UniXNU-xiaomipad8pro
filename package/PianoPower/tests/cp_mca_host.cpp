@@ -540,6 +540,21 @@ void wordGate()
     CHECK(!v.send && !std::strcmp(v.why, "mcaSafe"));
   }
 }
+// Tablet 1, 2026-12-31: a renewal queued while a cycle runs leaves when the cycle ends, and that cycle is then newer than the
+// session's last pass. Judged by the pass's clock the reading lay in the future: the word was dropped, and three drops ended the lease.
+void renewalAfterTheCycle()
+{
+  CpMcaObservation o;
+  o.link = 2; o.attachMs = 100; o.sampledMs = 5030;
+  PianoCpSys sys = {};
+  sys.attached = 1; sys.now_ms = 5000;   // the pass that queued the word
+  CHECK(!o.current(sys, 2, 100));        // for that pass itself the later cycle does not exist
+  CHECK(o.current(sys, 2, 100, 5031));   // for the word leaving now it is 1 ms old
+  CHECK(!o.current(sys, 2, 100, 5030 + CpMcaObservation::kFreshMs + 1));
+  CHECK(!o.current(sys, 3, 100, 5031) && !o.current(sys, 2, 101, 5031));
+  sys.attached = 0;
+  CHECK(!o.current(sys, 2, 100, 5031));
+}
 // chgalign round 3 item 2 (2026-12-01): the 6 A budget exists only on a PD_VERIFIED re-read from the firmware completed
 // after THIS session's start. The pre-start cache does not count (the start re-arms the codec list), a 0/absent re-read
 // and a stale or foreign attachment all end it.
@@ -1021,6 +1036,7 @@ int main()
   busOcpTracksLiveCurrent();
   consecutiveStepDownRenewsLease();
   wordGate();
+  renewalAfterTheCycle();
   postStartVerified();
   notificationRestartsAtAnswerBoundary();
   refreshStormStillCompletesCycles();

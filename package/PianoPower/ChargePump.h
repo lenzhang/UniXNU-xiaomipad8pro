@@ -196,6 +196,7 @@ class Sc8541 {
   // Read only: CTRL2 (switching), status/flags 0x13..0x1c, the ADC channels (when ADC_EN reads set).
   bool readCtrl2(I2cBus &bus, uint8_t *ctrl2);
   bool readStatus(I2cBus &bus, uint8_t stat[PIANO_CP_STAT_BYTES]);
+  bool readWhole(I2cBus &bus, uint8_t reg, uint8_t *out, unsigned n);
   bool readAdc(I2cBus &bus, piano_cp_adc *adc);
   void pollSwitching(I2cBus &bus);
 
@@ -225,6 +226,7 @@ class Sc8541 {
   bool lost() const { return lost_; }
   bool switching() const { return switching_; }
   bool stopPending() const { return guardAtMs_ != 0; }
+  uint32_t blockRereads() const { return blockRereads_; }
   uint32_t takeFaults() { const uint32_t f = faults_; faults_ = 0; return f; }
   uint32_t busOcpMa() const { return busocpMa_; }
   uint64_t lastKickMs() const { return lastKickMs_; }
@@ -238,6 +240,7 @@ class Sc8541 {
   uint64_t lastKickMs_ = 0, guardAtMs_ = 0, proofAtMs_ = 0;
   uint8_t ctrl2Shadow_ = 0;          // sim (fork B): CTRL2 verified at the start, without CHG_EN / EN_BYPASS
   bool ctrl2ShadowValid_ = false, cancelEnable_ = false;
+  uint32_t blockRereads_ = 0;                // blocks that ended in 0xff and were read again
   uint8_t stat_[PIANO_CP_STAT_BYTES] = {};   // 0x13..0x1c as read at the last falling CHG_EN
   bool statValid_ = false;
   bool ctrl2Valid_ = false, chgEn_ = false, enabledSeen_ = false, stopProven_ = false;
