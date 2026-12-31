@@ -902,7 +902,7 @@ class SshPad:
                 self.child.wait()
             self.child.stdout.close()
         try:
-            self._root(f'if [ -x {self.remote}/session.sh ]; then {self.session % "cleanup"}; fi; rm -rf {self.upload}')
+            self._root(f'if [ -x {self.remote}/session.sh ]; then {self.session % "cleanup"}; fi; rm -f {self.upload}/gui {self.upload}/session.sh; rmdir {self.upload}')
         except PadError as error:
             print(f'NOTE cleanup on the tablet is unconfirmed: {error}', file=sys.stderr)
 
