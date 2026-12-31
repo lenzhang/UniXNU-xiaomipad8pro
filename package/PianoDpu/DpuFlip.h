@@ -3510,10 +3510,12 @@ class Flipper {
     void delayUs(uint32_t us) { hw.delayUs(us); }
   };
   // Invalidating more than the range is always right (the next fetch walks again) and is acknowledged by the same TLBSYNC. The
-  // external output's fetches share the bank: while it scans, its entries are left alone.
+  // external output's fetches share the bank: while it scans, its entries are left alone. Other banks of this VMID may walk again
+  // too. A stage 2 bank goes by IPA (invalidateLeaves): nothing here shows that its TLBIALL reaches those entries.
   bool wholeTlb(unsigned count) const
   {
-    return !sharedContext || ((cfg.fast & kFastTlb) && count >= kTlbAllPages && !(cfg.dpHoldsScanout && cfg.dpHoldsScanout()));
+    return !sharedContext || (plan.stage == smmu::Stage::s1 && (cfg.fast & kFastTlb) && count >= kTlbAllPages &&
+                              !(cfg.dpHoldsScanout && cfg.dpHoldsScanout()));
   }
   bool syncPrimarySlot(SmmuIo &io, unsigned slot, unsigned count)
   {

@@ -585,10 +585,11 @@ struct HostHw {
     smmu.wr(off, v);
     now += smmuStoreUs;
   }
+  bool stage2 = false;        // the shared bank's: its leaves go by IPA, without an ASID
   void smmuWr64(uint32_t off, uint64_t value)
   {
     const uint64_t page = value & ((1ull << 44) - 1);
-    CHECK(sharedSmmu && off == smmu.cb() + sm::kTlbival && (value >> 48) == smmu.bank);
+    CHECK(sharedSmmu && off == smmu.cb() + (stage2 ? sm::kTlbiipas2l : sm::kTlbival) && (value >> 48) == (stage2 ? 0 : smmu.bank));
     CHECK(page >= (sm::kWindowBase >> 12) && page < (sm::windowIova(sm::kSlots + sm::kCursorSlots) >> 12));
     smmu.tlb.erase(page);
     ++leafInvalidations;
@@ -3869,11 +3870,22 @@ static void testWholeTlb()
     poison();
     CHECK(r.f.mapPages(s, unsigned(surface.pages.size()), &why) && !stale() && r.hw.leafInvalidations == count && r.smmu.tlb.count(dpPage));
     external = false;
+    // A stage 2 bank's window goes by IPA, as without the bit.
+    r.f.plan.stage = sm::Stage::s2;
+    r.hw.stage2 = true;
+    r.hw.leafInvalidations = 0;
+    poison();
+    const uint64_t whole = r.f.st.tlbWhole;
+    CHECK(r.f.mapPages(s, unsigned(surface.pages.size()), &why) && !stale() && r.hw.leafInvalidations == count && r.f.st.tlbWhole == whole);
+    r.f.plan.stage = sm::Stage::s1;
+    r.hw.stage2 = false;
     // A sync that is not acknowledged is a failure on either way: the window keeps its pin.
     // It is given up after the same polls as the way by address, not after a bank enable's.
     r.smmu.syncStuck = true;
     const uint64_t stuck = r.hw.now;
     CHECK(!r.f.unmap(s) && r.hw.now - stuck < 10000);
+    // The boot framebuffer's identity is in the same tables: no window's end touches it, acknowledged or not.
+    CHECK(sm::lookup(r.f.tables, uint32_t(kSplash)).pa == kSplash && !sm::lookup(r.f.tables, sm::slotIova(s)).ok);
     r.smmu.syncStuck = false;
     // A cursor window's few pages go by address.
     r.hw.leafInvalidations = 0;
