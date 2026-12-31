@@ -260,7 +260,8 @@ struct Rig {
     if (!retcode) props[prop] = value;
     // Model the charging response to a successful restart. The fixture
     // supplies the gauge load, but no sequence of charger-status reads.
-    if (!retcode && prop == PIANO_MCA_CHARGE_ENABLE && value) props[PIANO_MCA_STATUS] = 3;
+    // A stop reads 7, disabled (ChargerWdog.h: full-on -> disabled at every stop of ours).
+    if (!retcode && prop == PIANO_MCA_CHARGE_ENABLE) props[PIANO_MCA_STATUS] = value ? 3 : 7;
     put32(r + 16, retcode);
     writes.push_back({now - plug, prop, value, busMv});
     push(now + answerMs(), false, r, sizeof r);
@@ -960,8 +961,45 @@ static void unresolvedNotification()
   r.limits();
 }
 
+// 2026-12-31: a charger plugged in with the 80 % limit's hold in force at 88 %, 9 V already on (the hold keeps it), and the limit
+// lifted. The enable goes 0 -> 1, and the revision that followed 1.6 s later at the latest (rev 3 -> 4) decided again before 0x2003
+// and 0x2001 were read after our write. The policy took the 0 (and the 7, disabled) from before its own write for the
+// firmware's own stop and sent the source back to 5 V. Every phase of the read cycle, every distance of the second decision.
+static void ownResumeKeepsNine()
+{
+  unsigned runs = 0, fell = 0, resumed = 0;
+  for (unsigned phase = 0; phase < 5000; phase += 500)
+    for (unsigned second : {20u, 60u, 200u, 1600u}) {
+      Rig r(NineCaptured);
+      for (auto &g : r.packs) {g.socPct = 88; g.tempDeciC = 316;}
+      r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 31600;
+      r.props[PIANO_MCA_TBAT] = 31;
+      captured(r);
+      r.runTo(cap::kListVerifiedMs + 20000);
+      piano_charge_config_transaction(&r.link.cfg, 1, 80, 75, 1, 0);
+      r.link.requestDecision();
+      r.runTo(cap::kListVerifiedMs + 40000 + phase);
+      CHECK(r.link.st.hold && !r.props[PIANO_MCA_CHARGE_ENABLE] && r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000);
+      const uint64_t lifted = r.now - r.plug;
+      piano_charge_config_transaction(&r.link.cfg, 0, 80, 75, 1, 0);
+      r.link.cancelQueued(r.m);
+      r.link.requestDecision();
+      r.runTo(lifted + second);
+      r.link.requestDecision();
+      r.runTo(lifted + 30000);
+      ++runs;
+      fell += r.firstWrite(PIANO_MCA_PD_FIXED, 5000, lifted) >= 0;
+      resumed += r.props[PIANO_MCA_CHARGE_ENABLE] == 1 && r.count(PIANO_MCA_CHARGE_ENABLE, lifted) == 1 &&
+                 r.link.st.hv == PIANO_CHG_HV_ON && r.props[PIANO_MCA_ICL] == 1600;
+      r.limits();
+    }
+  std::printf("  the limit lifted at 9 V: %u runs, back to 5 V in %u, charging again with one write in %u\n", runs, fell, resumed);
+  CHECK(runs == 40 && !fell && resumed == runs);
+}
+
 int main()
 {
+  if (std::getenv("XR_RESUME")) {ownResumeKeepsNine(); return failures ? 1 : 0;}
   if (std::getenv("XR_ROUND3")) {
     missedAlertReadKeepsNine();
     failingAlertReadsStillGate();
@@ -991,6 +1029,7 @@ int main()
   realDetach();
   realChangeToFive();
   unresolvedNotification();
+  ownResumeKeepsNine();
   std::printf("xiaomi_orig_replay_host: %u checks, %u failures\n", checks, failures);
   return failures ? 1 : 0;
 }

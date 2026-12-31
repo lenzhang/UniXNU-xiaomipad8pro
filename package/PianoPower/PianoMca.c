@@ -932,6 +932,9 @@ static void taken(PianoMca *m, uint32_t property, uint32_t value)
         if (m->board_done == 7) m->events |= McaEvBoardDone;
     }
     if (property == PIANO_MCA_FCC) {m->fcc_set = value; m->fcc_tries = 0;}
+    /* The enable bit and the charger status in hand were read before this write. Until the next cycle reads them again they are
+     * unknown: a decision in between must not take our own old 0 for the firmware's stop, nor its status 7 for a stalled PMIC. */
+    if (property == PIANO_MCA_CHARGE_ENABLE) m->valid &= ~(1u << McaChargeEnable | 1u << McaStatus);
 }
 
 int piano_mca_otg_notify(const uint8_t *data, uint32_t length)
