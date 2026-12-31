@@ -942,7 +942,7 @@ private:
     bool findFlipService();
     // The flip trace (GopFlipTrace.h): every PianoDpu present of the built-in display, and the swap's completion judged. The state is
     // at file scope (gFlipTrace: the class is at its allocation bound); these only build the records, never inlined (frame limits).
-    void __attribute__((noinline)) traceRecord(gopcompose::fliptrace::Present &present) const;
+    void __attribute__((noinline)) traceRecord(gopcompose::fliptrace::Present &present, const void *base = nullptr) const;
     void __attribute__((noinline)) traceFlip(const IOSurface *surface, const PianoDpuFlipRequest &request, bool answered, bool covered) const;
     void __attribute__((noinline)) traceCursor(const PianoDpuCursorRequest &cursor, bool shown, bool armed, uint32_t holdUs) const;
     void __attribute__((noinline)) traceDirect(const PianoDpuDirectRequest &request, const PianoDpuCursorRequest *cursor, bool latched,
@@ -1060,7 +1060,9 @@ private:
     uint64_t fRefreshSkipped;
     bool gpuFence(uint32_t *fence, pianodisplay::Fence *direct = nullptr);
     bool readGpuFences(uint32_t *submitted, uint32_t *retired);
+    static uint64_t surfacePage(const IOSurface *);
     uint32_t querySurfaceFence(const IOSurface *, NativeAdrenoSurfaceFenceReply &);
+    uint64_t surfaceWriter(uint64_t page) const;
     bool surfaceDiscarded(const Job &);
     uint64_t pickSurfaceFence(const Job &);
     bool checkSurfaceFence(const Job &, uint32_t swapID, uint64_t picked, uint64_t &global);
@@ -1240,6 +1242,7 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     bool needFenceExact = false;
     bool needStrictFence = false;
     gopfence::Source acquireSource = gopfence::Source::none;
+    uint64_t tracedPage = 0;      // the first page of the surface on the panel, for the flip trace: no surface is kept for it
     Job current, retry, shadow;
     gopdirect::Layer layer;
     gopvideo::Image videoPixels;
@@ -4064,10 +4067,10 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             GOPLOG("flip trace: %llu presents (%llu base, %llu cursor-only, %llu both, %llu back to the boot framebuffer, %llu hides; "
                    "%llu not shown), %llu swap completions; suspicious: %llu a surface the swap replaced still scanned at its "
                    "completion, %llu a second base latched in one frame, %llu a cursor flush that took the mixer, %llu a layer set "
-                   "change (machdep.native_gop_flip_trace)\n",
+                   "change, %llu a surface written while it was on the panel (machdep.native_gop_flip_trace)\n",
                    c[unsigned(C::presents)], c[unsigned(C::base)], c[unsigned(C::cursorOnly)], c[unsigned(C::both)], c[unsigned(C::boot)],
                    c[unsigned(C::hide)], c[unsigned(C::refused)], c[unsigned(C::completions)], c[unsigned(C::retScanned)],
-                   c[unsigned(C::sameFrame)], c[unsigned(C::cursorMixer)], c[unsigned(C::layersChanged)]);
+                   c[unsigned(C::sameFrame)], c[unsigned(C::cursorMixer)], c[unsigned(C::layersChanged)], c[unsigned(C::written)]);
             if (c[unsigned(C::cursorMerged)] || c[unsigned(C::cursorHeld)])
                 GOPLOG("flip trace cursor: merged=%llu held=%llu hold_us_lt250=%llu lt1000=%llu lt4000=%llu lt8000=%llu ge8000=%llu\n",
                        c[unsigned(C::cursorMerged)], c[unsigned(C::cursorHeld)], c[unsigned(C::heldBelow250)],
@@ -5482,7 +5485,9 @@ uint32_t traceID(const void *surface)
 }
 }  // namespace
 
-void __attribute__((noinline)) NativeGopDisplay::traceRecord(gopcompose::fliptrace::Present &present) const
+// base: the surface offered. A base that latched has replaced the one before it: the last look at that one's writer, before its swap
+// completes and WindowServer gets it back.
+void __attribute__((noinline)) NativeGopDisplay::traceRecord(gopcompose::fliptrace::Present &present, const void *base) const
 {
     if (fExternal || fPhysical)
         return;   // the built-in display's ring
@@ -5490,6 +5495,13 @@ void __attribute__((noinline)) NativeGopDisplay::traceRecord(gopcompose::fliptra
               present.result | (present.latched && !present.cursorArmed ? 1u << 16 : 0u), present.latchUs);
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    auto &shownPage = fSwapTimeline->tracedPage;
+    const uint64_t page = base ? surfacePage(static_cast<const IOSurface *>(base)) : 0;
+    if (present.latched && (base || present.kind == gopcompose::fliptrace::Kind::boot)) {
+        gFlipTrace.replaced(shownPage ? surfaceWriter(shownPage) : 0);
+        shownPage = page;
+    }
+    present.wrote = page ? surfaceWriter(page) : 0;
     gFlipTrace.record(present, gFlipTraceJob, ns);
 }
 
@@ -5510,7 +5522,8 @@ void __attribute__((noinline)) NativeGopDisplay::traceFlip(const IOSurface *surf
     present.result = uint8_t(request.result < kPianoDpuFlipResults ? request.result : 0);
     present.latched = answered && request.result == kPianoDpuFlipShown;
     present.frameCovered = covered;
-    traceRecord(present);
+    present.fence = surface ? fSwapTimeline->acquiredFence : 0;
+    traceRecord(present, surface);
 }
 
 // A cursor request as PianoDpu answered it: the cursor alone, its frame with it (flipFrame), or the plane's removal.
@@ -5533,7 +5546,8 @@ void __attribute__((noinline)) NativeGopDisplay::traceCursor(const PianoDpuCurso
     present.frameCovered = cursor.producerComplete;
     present.cursorArmed = armed;
     present.cursorHoldUs = holdUs;
-    traceRecord(present);
+    present.fence = cursor.flipFrame ? fSwapTimeline->acquiredFence : 0;
+    traceRecord(present, cursor.flipFrame ? cursor.frame.surface : nullptr);
 }
 
 // A direct request (the base from its leased producer, the cursor with it, or the shadow back): callDirect's after the call.
@@ -5558,7 +5572,8 @@ void __attribute__((noinline)) NativeGopDisplay::traceDirect(const PianoDpuDirec
     present.cursorHoldUs = holdUs;
     // callDirectFrame is reached only after directProducerReady and a lease certifying completion of this exact surface revision.
     present.frameCovered = request.flip.surface != nullptr;
-    traceRecord(present);
+    present.fence = request.flip.surface ? request.producer.issued : 0;
+    traceRecord(present, request.flip.surface);
 }
 
 // The swap as WindowServer handed it over (program_hardware_gated, the family's gate): kept in the heap timeline until its job is
@@ -7425,27 +7440,43 @@ bool NativeGopDisplay::gpuFence(uint32_t *fence, pianodisplay::Fence *direct)
 // Ask by the first byte of the retained IOSurface's backing, without taking the GPU's gate. The copy worker asks before the frame's
 // flip or copy, so nobody may have wired a new surface yet, and XNU panics on a physical lookup in unwired memory. The worker holds no
 // lock here: a first prepare can block.
-uint32_t NativeGopDisplay::querySurfaceFence(const IOSurface *surface, NativeAdrenoSurfaceFenceReply &reply)
+uint64_t NativeGopDisplay::surfacePage(const IOSurface *surface)
 {
-    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
-    const OSSymbol *symbol = __atomic_load_n(&gSurfaceFenceSymbol, __ATOMIC_ACQUIRE);
     auto *memory = surface ? ioSurfaceMemory(surface) : nullptr;
-    if (!gpu || !symbol || !memory)
-        return NativeAdrenoSurfaceFenceAnswerNoPage;
+    if (!memory)
+        return 0;
     // A physical lookup only reads: prepare kIODirectionOut (the read direction). An own-direction prepare (kIODirectionNone: InOut
     // for an IOSurface) is refused with XNU's "prepared read only" report while another holder (a kept map) has the memory prepared
     // read-only; kIODirectionOut is accepted then, and wires the memory read-only itself when nobody holds it. complete() names the
     // same direction.
     if (memory->prepare(kIODirectionOut) != kIOReturnSuccess)
-        return NativeAdrenoSurfaceFenceAnswerNoPage;
+        return 0;
     IOByteCount length = 0;
-    uint64_t firstPa = memory->getPhysicalSegment(ioSurfaceBaseOffset(surface), &length, kIOMemoryMapperNone);
+    const uint64_t firstPa = memory->getPhysicalSegment(ioSurfaceBaseOffset(surface), &length, kIOMemoryMapperNone);
     memory->complete(kIODirectionOut);
+    return firstPa;
+}
+
+uint32_t NativeGopDisplay::querySurfaceFence(const IOSurface *surface, NativeAdrenoSurfaceFenceReply &reply)
+{
+    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
+    const OSSymbol *symbol = __atomic_load_n(&gSurfaceFenceSymbol, __ATOMIC_ACQUIRE);
+    uint64_t firstPa = gpu && symbol ? surfacePage(surface) : 0;
     if (!firstPa)
         return NativeAdrenoSurfaceFenceAnswerNoPage;
     const IOReturn status = gpu->callPlatformFunction(symbol, false, &firstPa, &reply, nullptr, nullptr);
     return status == kIOReturnSuccess ? NativeAdrenoSurfaceFenceAnswerReply
          : status == NativeAdrenoAbiFenceDiscarded ? NativeAdrenoSurfaceFenceAnswerDiscarded : NativeAdrenoSurfaceFenceAnswerNotReady;
+}
+
+// The newest job that writes the surface of this page: known from its submit on, before the GPU has run it. 0: not known.
+uint64_t NativeGopDisplay::surfaceWriter(uint64_t page) const
+{
+    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
+    const OSSymbol *symbol = __atomic_load_n(&gSurfaceFenceSymbol, __ATOMIC_ACQUIRE);
+    NativeAdrenoSurfaceFenceReply reply = {};
+    return gpu && symbol && gpu->callPlatformFunction(symbol, false, &page, &reply, nullptr, nullptr) == kIOReturnSuccess &&
+        reply.matched ? reply.writer : 0;
 }
 
 // A recovery gave up the job that wrote the surface. Its fence passes like any other, so ask after the wait.

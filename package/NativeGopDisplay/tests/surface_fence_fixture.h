@@ -82,6 +82,7 @@ struct NativeGopDisplay {
     bool evict = false;
     uint64_t nextOpaque = 0;
     uint64_t ticketNowUs() const { return 1 + clockNs / 1000; }
+    static uint64_t surfacePage(const IOSurface *);
     uint32_t querySurfaceFence(const IOSurface *, NativeAdrenoSurfaceFenceReply &);
     bool surfaceDiscarded(const Job &);
     uint64_t pickSurfaceFence(const Job &);

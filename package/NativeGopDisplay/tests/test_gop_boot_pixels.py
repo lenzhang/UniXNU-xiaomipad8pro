@@ -137,6 +137,26 @@ int main()
     [](NativeGopDisplay &d) { ++a.seed; show(d, a); },
     [](NativeGopDisplay &d) { assert(onPanel(d) == kA && !a.lease.refs && !d.fUnfinished && splashIs(kCleared)); }});
 
+  // The flip trace names it: the jobs that wrote a surface after the fence its frame was judged finished by (W-457).
+  for (const bool direct : {true, false}) {
+    const uint64_t before = gFlipTrace.counts[unsigned(gopcompose::fliptrace::Count::written)];
+    static bool leased;
+    leased = direct;
+    step(direct ? "a surface written while it is on the panel, a direct frame" : "a surface written while it is on the panel, a flip", {
+      [](NativeGopDisplay &d) { d.fDirectEnabled = leased; show(d, a); },
+      [](NativeGopDisplay &d) { d.writers.push_back({d.surfacePage(&a), fences + 7}); show(d, b); },
+      [](NativeGopDisplay &d) { d.writers.push_back({d.surfacePage(&a), fences + 90}); d.writers.push_back({d.surfacePage(&b), fences}); show(d, a); },
+      [](NativeGopDisplay &) {
+        using namespace gopcompose::fliptrace;
+        const uint64_t n = gFlipTrace.total;
+        const auto last = [&](uint64_t back) -> const Entry & { return gFlipTrace.slots[(n - back) & (kCapacity - 1)]; };
+        assert(last(3).fence == fences - 2 && last(3).wrote == 0 && last(3).wroteEnd == fences - 2 + 7);
+        assert(last(2).fence == fences - 1 && last(2).wrote == 0 && last(2).wroteEnd == fences - 1);
+        assert(last(1).fence == fences && last(1).wrote == fences - 1 + 90 && !last(1).wroteEnd);
+      }});
+    assert(gFlipTrace.counts[unsigned(gopcompose::fliptrace::Count::written)] == before + 2);
+  }
+
   step("the lease ends while nothing is drawn", {
     [](NativeGopDisplay &d) { show(d, a); },
     [](NativeGopDisplay &d) { d.gpu.leaseValid = false; d.timeOut = true; },
@@ -189,7 +209,7 @@ int main()
     [](NativeGopDisplay &d) { assert(d.dpu.base == &artwork && splashIs(kBoot)); show(d, a); },
     [](NativeGopDisplay &d) { assert(onPanel(d) == kA && splashIs(kCleared)); }}, true);
 
-  std::puts("NativeGopDisplay boot pixels: 11 scenarios passed");
+  std::puts("NativeGopDisplay boot pixels: 13 scenarios passed");
 }
 '''
 

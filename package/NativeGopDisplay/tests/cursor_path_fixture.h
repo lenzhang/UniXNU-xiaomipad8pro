@@ -323,7 +323,7 @@ struct NativeGopDisplay {
     bool needStrictFence = false;
     uint64_t acquiredFence = 0, needFence = 0, drawAt = 0;
     bool needFenceExact = false;
-    uint64_t fenceObservedUs = 0;
+    uint64_t fenceObservedUs = 0, tracedPage = 0;
     gopfence::Source acquireSource = gopfence::Source::none;
     PianoDpuFlipRequest fallbackFlip{};
 #ifdef GOP_FRAME_REPLAY

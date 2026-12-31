@@ -515,7 +515,7 @@ the `damage:` line's frames from their regions and their mean area, the `period`
 
 **Why.** The wallpaper switch flickered with the hardware cursor plane on (pad1, S36p28b, 2026-12-13) and the period's counters could
 not place it: every swap flipped, 0 copies, 0 boot-framebuffer returns, 0 refusals. What they lack is per present. So the built-in
-display keeps a ring of its last 256 presents to PianoDpu, always on, and counts four suspicious events per period. Diagnostics only:
+display keeps a ring of its last 256 presents to PianoDpu, always on, and counts five suspicious events per period. Diagnostics only:
 nothing of it changes what is presented.
 
 **One entry per PianoDpu call that could latch** (a frame offered, the boot framebuffer asked back, a cursor update, the cursor
@@ -534,12 +534,21 @@ other kinds than the previous swap with layer 0 (a second layer arrived; a curso
 completion the surface it replaced was still the one scanned (what WindowServer gets back to draw in: the candidate of the flicker);
 `O` its own frame was (how a flipped swap completes, by design).
 
+**Who drew the surface (W-457).** Each line of a base ends with three GPU fences: `fence=` the one the frame was judged finished by,
+`wrote=` the newest job that writes the surface, asked once the present returned, and `wrote_end=` the same, asked when the next base
+had replaced it and before WindowServer got it back (0: not known, or the surface is still on the panel). The GPU driver knows a writer from
+its submit on. `wrote` or `wrote_end` above `fence` means that the surface was drawn while the panel showed it, so the pipes could read
+it half drawn; the period line counts it once per frame. If a later line shows the same surface with a `fence` not below that writer,
+WindowServer drew its next frame into a surface still on the panel. If there is none, the frame's own work reached the GPU after the
+frame had been judged finished. A half drawn picture or a `res=fault` line with neither is not a matter of fences.
+
 **Reading it.** `sudo sysctl machdep.native_gop_flip_trace` prints one line per present, oldest first, after a first line with the
 ring's position and the period's counters; the text is formatted from a copy of the ring, under no lock. In the 10 s block:
 ```
 NativeGopDisplay: flip trace: N presents (N base, N cursor-only, N both, N back to the boot framebuffer, N hides; N not shown), N swap completions;
                   suspicious: N a surface the swap replaced still scanned at its completion, N a second base latched in one frame,
-                  N a cursor flush that took the mixer, N a layer set change (machdep.native_gop_flip_trace)
+                  N a cursor flush that took the mixer, N a layer set change,
+                  N a surface written while it was on the panel (machdep.native_gop_flip_trace)
 ```
 A wallpaper switch with the cursor plane on is read as: the `base` entries around it and their `B`/`F`, whether a `cursor` or `hide`
 entry with `C` sits between two bases, a `Y` on the first present of a swap that brought another layer, and any `R`. The ring holds

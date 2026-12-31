@@ -2,7 +2,8 @@
 // Host test of the flip trace (GopFlipTrace.h): the ring and its wrap (the newest records, oldest first, what a reader may have
 // seen reused is dropped), the text's bound (every entry one line under kLineBytes, the whole trace under kTextBytes, a cut text
 // still one line per entry and terminated), each suspicious counter on its own (a replaced surface still scanned at the
-// completion, a second base in one frame, a cursor flush that took the mixer, a layer set change), the jobs' table by serial, and
+// completion, a second base in one frame, a cursor flush that took the mixer, a layer set change, a surface
+// written while it was on the panel), the jobs' table by serial, and
 // the period counters (take zeroes, peek does not).
 //   c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. gop_flip_trace_host.cpp -o /tmp/gop_flip_trace_host && /tmp/gop_flip_trace_host
 #include "GopFlipTrace.h"
@@ -104,6 +105,7 @@ void testFormattingBound()
     e.flags = kLatched | kBaseChanged | kSameFrame | kCursorMixer | kLayersChanged | kRetScanned | kOwnScanned | kFrameCovered;
     e.cursorHoldUs = ~0u;
     e.cursorArmed = e.cursorMerged = true;
+    e.fence = e.wrote = e.wroteEnd = ~0ull;
     char line[kLineBytes];
     const size_t n = formatEntry(line, sizeof line, ~0ull, e);
     check(n < kLineBytes, "the largest entry fits one line");
@@ -340,6 +342,45 @@ void testCursorCommit()
     check(std::strstr(line, "arm=1 merged=0 hold_us=0"), "an immediate arm names its arming frame");
 }
 
+// A surface written while it is on the panel (W-457): who drew it, seen when the present returned and when the next base replaced it.
+void testWritten()
+{
+    Ring r;
+    const auto show = [&](uint32_t id, uint64_t fence, uint64_t wrote, uint64_t before, uint32_t result = kPianoDpuFlipShown) {
+        Present p = frame(id, kBase, id, result);
+        p.fence = fence;
+        p.wrote = wrote;
+        if (p.latched) r.replaced(before);
+        return r.record(p, {}, 1);
+    };
+    uint64_t c[unsigned(Count::count)];
+    const auto written = [&] { r.peek(c); return c[unsigned(Count::written)]; };
+    show(1, 10, 10, 0);
+    show(2, 12, 12, 10);
+    check(written() == 0 && r.slots[0].wroteEnd == 10, "a surface nobody draws while it is shown is not counted");
+    show(3, 14, 15, 13);   // 2 was drawn again before 3 replaced it; 3's own work was still coming
+    check(written() == 2 && r.slots[1].wroteEnd == 13, "drawn while it was shown, and drawn as it came");
+    check(r.slots[2].fence == 14 && r.slots[2].wrote == 15 && !r.slots[2].wroteEnd, "a surface still on the panel has no end yet");
+    r.record(cursor(kOpMove, kCursor, 3), {}, 1);
+    show(4, 16, 17, 0, kPianoDpuFlipFault);
+    check(written() == 2 && !r.slots[2].wroteEnd, "a cursor and a refused frame leave the one before on the panel");
+    show(0, 0, 0, 15);     // the boot framebuffer: no surface
+    check(written() == 2 && r.slots[2].wroteEnd == 15, "one surface is counted once");
+    show(5, 0, 9, 0);
+    show(6, 20, 20, 30);
+    check(written() == 2, "a frame without a fence says nothing");
+    for (uint32_t i = 0; i < kCapacity; ++i) r.record(cursor(kOpMove, kCursor, 6), {}, 1);
+    show(7, 21, 21, 22);
+    check(written() == 3, "counted though the present's own entry was reused");
+    for (const Entry &e : r.slots) check(!e.wroteEnd, "... and no other entry is marked");
+    char line[kLineBytes];
+    Entry e{};
+    e.fence = 14, e.wrote = 15, e.wroteEnd = 16;
+    formatEntry(line, sizeof line, 0, e);
+    check(std::strstr(line, "hold_us=0 fence=14 wrote=15 wrote_end=16\n"), "the fence and the writers end the line");
+    std::puts("written: a surface drawn while it is on the panel, once each");
+}
+
 void testCounters()
 {
     Ring r;
@@ -364,7 +405,7 @@ void testCounters()
 
 int main()
 {
-    static_assert(sizeof(Entry) == 56, "the record the sysctl's text is formatted from");
+    static_assert(sizeof(Entry) == 80, "the record the sysctl's text is formatted from");
     static_assert(kCapacity == 256 && (kCapacity & (kCapacity - 1)) == 0, "a power of two: the ring's mask");
     testWrap();
     testFormattingBound();
@@ -376,6 +417,7 @@ int main()
     testJobTable();
     testFenceCoverage();
     testCursorCommit();
+    testWritten();
     testCounters();
     if (gFailures) {
         std::printf("NativeGopDisplay flip trace host tests: %d FAILED\n", gFailures);

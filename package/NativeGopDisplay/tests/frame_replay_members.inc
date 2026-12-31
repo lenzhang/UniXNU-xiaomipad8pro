@@ -6,7 +6,17 @@ uint32_t callDirect(PianoDpuDirectRequest &, PianoDpuCursorRequest *cursor = nul
 void traceFlip(const IOSurface *, const PianoDpuFlipRequest &, bool, bool) const;
 void traceCursor(const PianoDpuCursorRequest &, bool, bool, uint32_t) const;
 void traceDirect(const PianoDpuDirectRequest &, const PianoDpuCursorRequest *, bool, uint32_t) const;
-void traceRecord(gopcompose::fliptrace::Present &) const;
+void traceRecord(gopcompose::fliptrace::Present &, const void *base = nullptr) const;
+// The jobs that write a surface, by its first page: the newest of them.
+static uint64_t surfacePage(const IOSurface *surface) { return reinterpret_cast<uintptr_t>(surface); }
+std::vector<std::pair<uint64_t, uint64_t>> writers;
+uint64_t surfaceWriter(uint64_t page) const
+{
+  uint64_t newest = 0;
+  for (const auto &[at, fence] : writers)
+    if (at == page) newest = std::max(newest, fence);
+  return newest;
+}
 void traceBegin(uint64_t);
 void traceVsync();
 void copyLoop();

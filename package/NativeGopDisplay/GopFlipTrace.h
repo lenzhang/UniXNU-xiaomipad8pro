@@ -5,10 +5,15 @@
 //   Why: the wallpaper switch flickered with the hardware cursor plane on (pad1, 2026-12-13) and the period's counters could not place
 //   it (every swap flipped, 0 copies, 0 refusals). What they lack is per present: the swap, the base surface, the layers WindowServer
 //   handed over with it, what the cursor did, the bits PianoDpu flushed and the frame that latched, and what was scanned when a swap
-//   completed. One line per present carries those; four of them are counted as suspicious:
+//   completed. One line per present carries those; five of them are counted as suspicious:
 //     ret_scanned   a swap completed while the DPU still scanned a surface that swap replaced (what WindowServer gets back to draw in)
 //     same_frame    a base latched with INTF1's frame counter unchanged since the previous base latch (two bases in one vsync)
 //     cursor_mixer  a cursor-only present or a hide that flushed more than the cursor's own pipe (the mixer stages, the CTL)
+//     written       a job was to write the surface after the fence its frame was judged finished by, while the surface was on the panel:
+//                   the pipes may read tiles half drawn (W-457). fence= is that fence, wrote= the surface's newest writer when the
+//                   present returned, wrote_end= the same when the next base replaced it (0: not known, or still on the panel).
+//                   A later present of the surface with fence >= that writer: it was drawn again while it was shown. No such
+//                   present: the frame's own work came late
 //     layers        two swaps carrying layer 0 in a row whose slots other than the cursor's hold other kinds (a second layer arrived)
 // One writer (the copy thread: record), any number of readers: a reader copies, then drops what the writer may have reused
 // (PianoDpu's DpuFlipRing.h rule). The work loop only adds a completion's flags and timestamp into an entry (complete).
@@ -26,7 +31,7 @@ namespace gopcompose {
 namespace fliptrace {
 
 constexpr uint32_t kCapacity = 256;      // the last 256 presents: seconds of cursor moves, minutes of frames
-constexpr uint32_t kLineBytes = 320;     // a formatted entry never reaches this (the test formats the largest values)
+constexpr uint32_t kLineBytes = 416;     // a formatted entry never reaches this (the test formats the largest values)
 constexpr uint32_t kHeadBytes = 1024;    // the first line (the ring's position and the period's counters)
 constexpr uint32_t kTextBytes = kHeadBytes + kCapacity * kLineBytes;   // the sysctl's text buffer
 constexpr uint64_t kNoEntry = ~0ull;
@@ -68,8 +73,11 @@ struct Entry {
   uint32_t cursorHoldUs;    // deliberate wait for a base before issuing the position, 0 when dispatched without holding
   bool cursorArmed;         // position-only flush returned before latch; frame is the frame at arming
   bool cursorMerged;        // a changed position latched with a base in one flush
+  uint64_t fence;           // the fence the offered frame was judged finished by (0: none, or no base)
+  uint64_t wrote;           // the newest writer of its surface once the call returned
+  uint64_t wroteEnd;        // ... once the next base had replaced it
 };
-static_assert(sizeof(Entry) == 56, "the trace's record");
+static_assert(sizeof(Entry) == 80, "the trace's record");
 
 // What a swap's job carries for the trace: filled when the swap is programmed, read by the copy thread's presents. Not a field of
 // Job (GopCompose.h): a Job sits in the framebuffer's class, which is at its 16 KiB allocation bound. So the jobs' info is a small
@@ -119,11 +127,12 @@ struct Present {
   bool frameCovered = false; // the offered frame's producer fence had retired (a leased direct present is covered by admission)
   bool cursorArmed = false;
   uint32_t cursorHoldUs = 0;
+  uint64_t fence = 0, wrote = 0;   // Entry's
 };
 
 enum class Count : uint8_t {
   presents, base, cursorOnly, both, boot, hide, refused, completions, retScanned, sameFrame, cursorMixer, layersChanged,
-  cursorMerged, cursorHeld, heldBelow250, heldBelow1000, heldBelow4000, heldBelow8000, heldAtLeast8000, count
+  cursorMerged, cursorHeld, heldBelow250, heldBelow1000, heldBelow4000, heldBelow8000, heldAtLeast8000, written, count
 };
 
 constexpr Count cursorHoldBucket(uint32_t us)
@@ -156,6 +165,7 @@ struct Ring {
   uint32_t lastSwapID = 0;       // the copy thread's own
   uint16_t lastLayerSet = 0;
   uint8_t haveSwap = 0;
+  uint64_t shownEntry = kNoEntry, shownFence = 0;   // the copy thread's own: the frame on the panel (shownFence 0: nothing left to count)
 
   void bump(Count c) { __atomic_add_fetch(&counts[unsigned(c)], 1, __ATOMIC_RELAXED); }
   // The period's counters (the 10 s line): each is read and zeroed in one step, so a present that lands meanwhile is one
@@ -167,6 +177,17 @@ struct Ring {
   void peek(uint64_t *out) const
   {
     for (unsigned i = 0; i < unsigned(Count::count); ++i) out[i] = __atomic_load_n(&counts[i], __ATOMIC_RELAXED);
+  }
+
+  // The copy thread, before it records the base that replaced it: the newest writer of the surface that was on the panel.
+  void replaced(uint64_t wrote)
+  {
+    const uint64_t t = __atomic_load_n(&total, __ATOMIC_RELAXED);
+    if (shownEntry != kNoEntry && t - shownEntry < kCapacity)
+      __atomic_store_n(&slots[shownEntry & (kCapacity - 1)].wroteEnd, wrote, __ATOMIC_RELAXED);
+    if (shownFence && wrote > shownFence) bump(Count::written);
+    shownEntry = kNoEntry;
+    shownFence = 0;
   }
 
   // The copy thread: one present into the ring. machNs: mach_absolute_time in ns once the call returned. Returns the entry's sequence.
@@ -212,7 +233,13 @@ struct Ring {
       haveLatch = 1;
       __atomic_store_n(&latchFrameAt, p.latchFrame, __ATOMIC_RELEASE);
       __atomic_store_n(&scannedBase, p.baseID, __ATOMIC_RELEASE);
+      const bool written = p.fence && p.wrote > p.fence;
+      if (written) bump(Count::written);
+      shownEntry = p.baseID ? t : kNoEntry;
+      shownFence = written ? 0 : p.fence;   // counted once
     }
+    e.fence = p.fence;
+    e.wrote = p.wrote;
     if ((p.kind == Kind::cursorOnly || p.kind == Kind::hide) && p.latched && (p.flushMask & ~kPianoDpuCursorPipeFlush))
       e.flags |= kCursorMixer;
     // The layers two swaps with layer 0 brought: compared once per swap (its job may present more than once).
@@ -331,12 +358,15 @@ static inline size_t formatEntry(char *out, size_t size, uint64_t seq, const Ent
   const unsigned long long ms = e.machNs / 1000000ull, us = e.machNs / 1000ull % 1000000ull;
   const unsigned long long completeMs = e.completeNs / 1000000ull, completeUs = e.completeNs / 1000ull % 1000000ull;
   const int n = snprintf(out, size, "#%llu t=%llu.%06u complete=%llu.%06u swap=%u %s base=%08x prev=%08x flush=%08x frame=%u latch=%u "
-                                "layers=%02x kinds=%s op=%s res=%s cur=%s covered=%u flags=%s arm=%u merged=%u hold_us=%u\n",
+                                "layers=%02x kinds=%s op=%s res=%s cur=%s covered=%u flags=%s arm=%u merged=%u hold_us=%u "
+                                "fence=%llu wrote=%llu wrote_end=%llu\n",
                           static_cast<unsigned long long>(seq), ms, unsigned(us), completeMs, unsigned(completeUs), e.swapID,
                           kindName(Kind(e.kind)), e.baseID, e.prevBaseID, e.flushMask, e.latchFrame, e.latchUs, unsigned(e.layers), kinds,
                           op, pianoDpuFlipResultName(e.result),
                           e.cursorResult < unsigned(PianoDpuCursorResult::count) ? kPianoDpuCursorResults[e.cursorResult] : "-",
-                          (e.flags & kFrameCovered) != 0, flags, e.cursorArmed, e.cursorMerged, e.cursorHoldUs);
+                          (e.flags & kFrameCovered) != 0, flags, e.cursorArmed, e.cursorMerged, e.cursorHoldUs,
+                          static_cast<unsigned long long>(e.fence), static_cast<unsigned long long>(e.wrote),
+                          static_cast<unsigned long long>(e.wroteEnd));
   if (n < 0) return 0;
   if (size_t(n) >= size && size >= 2) out[size - 2] = '\n';   // cut: still one line
   return size_t(n);
@@ -354,7 +384,7 @@ static __attribute__((noinline)) size_t formatAll(char *out, size_t size, const 
   int n = snprintf(out + used, size - used, "flip trace: %u presents (first #%llu, %llu written), now %llu.%06u ms; this period: presents=%llu "
                                             "base=%llu cursor=%llu both=%llu boot=%llu hide=%llu not_shown=%llu completions=%llu; suspicious: "
                                             "ret_scanned=%llu same_frame=%llu cursor_mixer=%llu layers=%llu; cursor_merged=%llu "
-                                            "cursor_held=%llu hold_us_lt250=%llu lt1000=%llu lt4000=%llu lt8000=%llu ge8000=%llu\n",
+                                            "cursor_held=%llu hold_us_lt250=%llu lt1000=%llu lt4000=%llu lt8000=%llu ge8000=%llu; written=%llu\n",
                    unsigned(count), static_cast<unsigned long long>(first), static_cast<unsigned long long>(total), ms, unsigned(us),
                    static_cast<unsigned long long>(counts[unsigned(Count::presents)]),
                    static_cast<unsigned long long>(counts[unsigned(Count::base)]),
@@ -374,7 +404,8 @@ static __attribute__((noinline)) size_t formatAll(char *out, size_t size, const 
                    static_cast<unsigned long long>(counts[unsigned(Count::heldBelow1000)]),
                    static_cast<unsigned long long>(counts[unsigned(Count::heldBelow4000)]),
                    static_cast<unsigned long long>(counts[unsigned(Count::heldBelow8000)]),
-                   static_cast<unsigned long long>(counts[unsigned(Count::heldAtLeast8000)]));
+                   static_cast<unsigned long long>(counts[unsigned(Count::heldAtLeast8000)]),
+                   static_cast<unsigned long long>(counts[unsigned(Count::written)]));
   if (n < 0) return 0;
   used = size_t(n) < size ? size_t(n) : size;
   for (uint32_t i = 0; i < count && used < size; ++i) {

@@ -18,7 +18,12 @@ def main():
     parser.add_argument('--revision', help='read the display method from this Git revision')
     parser.add_argument('--plain', action='store_true')
     args = parser.parse_args()
+    source_text = (subprocess.check_output(['git', 'show', f'{args.revision}:package/NativeGopDisplay/NativeGopDisplay.cpp'], env=GIT_ENV,
+                                           cwd=ROOT, text=True)
+                   if args.revision else (ROOT / 'package/NativeGopDisplay/NativeGopDisplay.cpp').read_text())
+    page = ['uint64_t NativeGopDisplay::surfacePage']
     display = list(methods('package/NativeGopDisplay/NativeGopDisplay.cpp',
+                           [name for name in page if '\n' + name in source_text] +
                            ['static void scanoutEvent',
                             'static void __attribute__((noinline)) admitScanout',
                             'static void __attribute__((noinline)) endScanout',
@@ -28,9 +33,6 @@ def main():
                             'bool NativeGopDisplay::checkSurfaceFence',
                             'gopfence::Acquire NativeGopDisplay::waitProducerFence',
                             'gopfence::Acquire NativeGopDisplay::waitJobFence'], args.revision))
-    source_text = (subprocess.check_output(['git', 'show', f'{args.revision}:package/NativeGopDisplay/NativeGopDisplay.cpp'], env=GIT_ENV,
-                                           cwd=ROOT, text=True)
-                   if args.revision else (ROOT / 'package/NativeGopDisplay/NativeGopDisplay.cpp').read_text())
     for needle in (
         'check: early %llu (max distance %llu) advanced %llu unknown %llu',
         'surface fence EARLY prevented: swap %u picked %llu later writer %llu global-at-program %llu',
