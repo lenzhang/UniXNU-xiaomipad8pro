@@ -1546,9 +1546,10 @@ inline AuthDbBackupPlan planConsoleBackup(bool backupExists,
 // macOS Lock Screen Password Grace Period Policy (MobileKeyBag + Screensaver)
 // -----------------------------------------------------------------------------
 // MobileKeyBag lock states returned by MKBGetDeviceLockState(NULL):
-//   0 = Unlocked (active session or inside "Require password after ..." grace window)
+//   0 = Unlocked (active session)
 //   1 = Locked   (grace window expired; password required immediately)
-//   2 = Locking  (transitioning to locked; password required)
+//   2 = Locking  (locked by the display going off, inside the "Require password after ..." grace window: a wake opens the session
+//                 again without a password; a lock the user asks for goes to 1 at once. Read on the tablet, 27.3.1, 2026-12-31)
 //   3 = Disabled (user set "Require password: Never")
 //  -1 = Unknown  (MobileKeyBag unavailable; fall back to configured gracePeriodSec)
 enum class KeybagLockState : int32_t {
@@ -1602,7 +1603,13 @@ inline LockGraceDecision evaluateLockGrace(const LockGraceInput &in) {
     }
 
     bool passwordRequiredNow = false;
-    if (in.keybagState == KeybagLockState::Locked || in.keybagState == KeybagLockState::Locking) {
+    if (in.keybagState == KeybagLockState::Locked) {
+        passwordRequiredNow = true;
+    } else if (in.keybagState == KeybagLockState::Locking) {
+        // The system opens the session by itself at a wake inside the window. The PIN page a second later locked the user out of it.
+        if (in.lockedElapsedSec < in.gracePeriodSec) {
+            return {LockGraceAction::WaitGraceTimer, in.gracePeriodSec - in.lockedElapsedSec};
+        }
         passwordRequiredNow = true;
     } else if (in.keybagState == KeybagLockState::Unlocked) {
         // Inside MobileKeyBag grace window: honor remaining gracePeriodSec before switching.

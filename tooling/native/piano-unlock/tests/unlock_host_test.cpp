@@ -710,6 +710,25 @@ static void testLockScreenGracePeriodPolicy() {
               "inside 300s grace window waits remaining 255s");
     }
 
+    // 3b. The display went off and on again inside the window: the keybag says Locking, and no PIN page comes up over the desktop
+    {
+        LockGraceInput in;
+        in.authdbEnabled = true;
+        in.sessionScreenLocked = true;
+        in.keybagState = KeybagLockState::Locking;
+        in.gracePeriodSec = 300ULL;
+        in.lockedElapsedSec = 5ULL;
+        const auto d = evaluateLockGrace(in);
+        CHECK(d.action == LockGraceAction::WaitGraceTimer && d.remainingSec == 295ULL, "a wake inside the window shows no PIN page");
+        in.lockedElapsedSec = 300ULL;
+        CHECK(evaluateLockGrace(in).action == LockGraceAction::SwitchToLoginWindow, "Locking after the window: the PIN page");
+        in.displayAsleep = true;
+        CHECK(evaluateLockGrace(in).action == LockGraceAction::DeferUntilDisplayWake, "Locking after the window, dark: at the wake");
+        in.displayAsleep = false;
+        in.gracePeriodSec = in.lockedElapsedSec = 0ULL;
+        CHECK(evaluateLockGrace(in).action == LockGraceAction::SwitchToLoginWindow, "Require password immediately: the PIN page");
+    }
+
     // 4. Grace period expired while display is asleep -> DeferUntilDisplayWake (never aborts system sleep)
     {
         LockGraceInput in;
