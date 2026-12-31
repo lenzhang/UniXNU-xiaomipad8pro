@@ -191,6 +191,9 @@ def main():
     tools_patch = (R / 'firmware/patches/unixnu/0010-UniXNULib-piano-tools-suite.patch').read_text()
     late_patch = (R / 'firmware/patches/unixnu/0016-UniXNULib-the-picker-prepares-the-keyboard.patch').read_text()
     report_patch = (R / 'firmware/patches/unixnu/0017-UniXNULib-the-menus-input-result.patch').read_text()
+    engine_patch = (R / 'firmware/patches/unixnu/0018-UniXNULib-touch-through-the-serial-engine.patch').read_text()
+    fields_patch = (R / 'firmware/patches/unixnu/0019-UniXNULib-the-first-bad-report-and-the-cover.patch').read_text()
+    adt = (R / 'firmware/memory/PianoMemoryAdt.inc').read_text()
     result_patch = (R / 'firmware/patches/darwinboot/0017-DarwinBoot-the-menus-input-result.patch').read_text()
     splash_patch = (R / 'firmware/patches/mu-silicium/0002-minimal-ring-boot-splash.patch').read_text()
     fb_banner_patch = (R / 'firmware/patches/0003-pianoPkg-silent-fastboot-banner.patch').read_text()
@@ -219,6 +222,9 @@ def main():
          'PIANO_MENU_GUID' in report_patch and 'PIANO_MENU_GUID' in result_patch and '+      PianoMenuAdt (' in result_patch and
          'Request.BootArgs' not in report_patch,
          'the menu\'s touch and keyboard result goes to macOS in /chosen/piano-menu, not in the boot line'),
+        ('+  PianoPicker/touch/panel_engine.S\n+  PianoPicker/touch/panel_geni.S\n' in engine_patch and
+         '+STATIC CHAR8  mMenuInput[192];' in fields_patch and 'PIANO_MENU_BYTES = 192' in adt,
+         'the serial engine is listed in UniXNULib.inf, and the menu\'s result fits its slot'),
         ('+  Status = PianoToolsRegister ();' in tools_patch and
          'Status = PianoToolsUnregister ();' in tools_patch and
          'PIANO_FASTBOOT_YIELD_PROTOCOL' in fb_yield_patch and 'FbQuiescePogo ()' in fb_yield_patch,

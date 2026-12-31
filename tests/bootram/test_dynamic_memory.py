@@ -259,12 +259,12 @@ class DynamicMemoryTest(unittest.TestCase):
     def test_menu_result_reaches_chosen(self):
         """One line of ASCII, NUL-terminated in a slot of fixed size; no menu leaves it zero. handoff() checks the tree's size."""
         banks = ram_profiles.fixture('16g')['ddr_regions']
-        line = 'touch:scanning,1400,14,6,0,1,keys:ready,16,1700,1,0'
-        for menu, want in ((None, ''), ('', ''), (line, line), ('x' * 127, 'x' * 127), ('x' * 500, 'x' * 127), ('ab\ncd', 'ab')):
+        line = 'touch:scanning,940,31,14,6,1,1,4980,1548,0100000000000000,a502310233020000,keys:ready,16,1700,1,0,2050,2'
+        for menu, want in ((None, ''), ('', ''), (line, line), ('x' * 191, 'x' * 191), ('x' * 500, 'x' * 191), ('ab\ncd', 'ab')):
             with self.subTest(menu):
                 rows, chosen = self.handoff(blob(banks, banks), menu)
                 self.assertTrue(rows)
-                self.assertEqual(chosen['piano-menu'], want.encode().ljust(128, b'\0'))
+                self.assertEqual(chosen['piano-menu'], want.encode().ljust(192, b'\0'))
                 self.assertEqual(chosen['keep-me'], b'preserved\0')
 
     def test_short_and_missing_adsp_node(self):

@@ -76,6 +76,7 @@ struct pogo_sm8750_backend {
     bool degraded;
     enum pogo_sm8750_state prepared; /* How far the preparation got: PREPARING, READY or UNAVAILABLE. A stop keeps it. */
     uint64_t prepared_us;            /* When it was READY or UNAVAILABLE. */
+    uint64_t cover_us;               /* When a cover had first reported itself attached, 0 if none did. A stop keeps it. */
 };
 
 /* Zero-init each session. Passing a platform is the explicit board opt-in.

@@ -36,6 +36,7 @@ static void enqueue_key(struct pogo_uefi_kb *kb, unsigned index)
     entry->event = picker_event_from_uefi_key(key.ScanCode, key.UnicodeChar);
     entry->modifiers = kb->modifiers;
     ++kb->count;
+    ++kb->keys;
 }
 
 static unsigned usage_index(uint8_t usage)
@@ -195,6 +196,7 @@ bool pogo_uefi_kb_start(struct pogo_uefi_kb *kb, const struct pogo_uefi_io *io, 
     kb->last_power_ms = 0;
     kb->power_delay_ms = 0;
     kb->power_deferred = false;
+    kb->keys = 0;
     kb->state = POGO_UEFI_RUNNING;
     return true;
 }

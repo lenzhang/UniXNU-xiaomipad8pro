@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: DarwinBundle.c and DarwinBundle.h. Prepare the copy before
 // DarwinBoot collects offsets. A property insertion moves following children.
-enum { DARWIN_ADT_EXTRA_BYTES = 8192, PIANO_MENU_BYTES = 128 };
+enum { DARWIN_ADT_EXTRA_BYTES = 8192, PIANO_MENU_BYTES = 192 };
 
 static UINT32 darwin_le32(const UINT8 *p)
 {

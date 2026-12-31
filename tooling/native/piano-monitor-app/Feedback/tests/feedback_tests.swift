@@ -34,7 +34,7 @@ func makePanic(_ text: String) -> String {
 }
 
 /// A cover that stopped typing, as PianoKeyboard.cpp authText writes it (no UID, challenge or token is in it).
-private let kMenuInput = "touch:scanning,1400,14,6,0,1,keys:ready,16,1700,1,0"
+private let kMenuInput = "touch:scanning,940,31,14,6,1,1,4980,1548,0100000000000000,a502310233020000,keys:ready,16,1700,1,0,2050,2"
 private let kCoverAuthState = "auth=1 cover=1 running=1 attached_s=1500 requests=8 first=2 unanswered=8 last_value=0x64 request_s=1020 inits=3 challenges=3 tokens=0 failed=3 stale=0 stage=\"idle\" token_s=-1 keys=412 key_s=1015 touches=0 accel=51234 accel_s=0 service=\"FAILED\" step=load rc=-5 failed_step=5 result=-1442840563 scm=0 bridges=1 image=90112 callbacks=9 rpmb_reads=4 rpmb_writes_refused=0 rpmb_errors=0 token_ms=0"
 
 /// The states and tools of a made-up tablet; what was asked of it is kept.

@@ -71,6 +71,7 @@ struct pogo_uefi_kb {
     uint64_t repeat_since[POGO_UEFI_ARROW_KEYS];
     unsigned repeat_delay[POGO_UEFI_ARROW_KEYS];
     unsigned head, count;
+    unsigned keys; /* Presses and repeats taken since start. A stop keeps it. */
     struct pogo_uefi_key queue[POGO_UEFI_QUEUE_CAPACITY];
 };
 

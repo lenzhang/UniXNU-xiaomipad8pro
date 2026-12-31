@@ -145,6 +145,8 @@ static bool sample(void *context, bool *status_high, bool *frame_ready)
         return false;
     b->poll_since = now_us(b);
     b->poll_budget = true;
+    if (b->keyboard.attached && !b->cover_us)
+        b->cover_us = b->poll_since;
     *status_high = (read32(b, gpio(pins[STATUS], GPIO_IO)) & GPIO_INPUT) != 0;
     bool edge = (read32(b, gpio(pins[IRQ], GPIO_IRQ_LATCH)) & 1u) != 0;
     *frame_ready = edge || (read32(b, gpio(pins[IRQ], GPIO_IO)) & GPIO_INPUT);

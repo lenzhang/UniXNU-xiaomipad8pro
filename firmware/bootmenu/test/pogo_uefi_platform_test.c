@@ -773,6 +773,8 @@ static void test_happy_path_and_ebs(void)
     enum picker_action action = PICKER_NO_ACTION;
     assert(run_test_picker(&s.backend, &action) == EFI_SUCCESS && action == PICKER_BOOT_ANDROID);
     assert(s.backend.state == POGO_SM8750_STOPPED && g.handles_open == 0 && g.power_off == 1);
+    /* The stop clears the live state. What the menu saw stays for its result. */
+    assert(!s.backend.keyboard.attached && s.backend.cover_us >= s.backend.prepared_us && s.backend.keyboard.keys == 2);
     for (unsigned i = 0; i < POGO_UEFI_CLOCK_COUNT; ++i)
         assert(g.clock_refs[i] == 0);
     /* Verify reverse restore order: L14B en/mV/mode, then L11B en/mV(1500 preserved!)/mode. */

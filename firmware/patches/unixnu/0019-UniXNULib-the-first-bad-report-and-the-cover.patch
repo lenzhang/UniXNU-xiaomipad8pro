@@ -1,0 +1,68 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+index 3f4272a..3da17a2 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -240,9 +240,25 @@ UniXNUPickerShutdown (
+ //
+ // What the last graphical menu's touch panel and cover keyboard did, in one
+ // word: for the log, and for macOS in /chosen/piano-menu (docs/uefi-keyboard-input-analysis.md).
+-// Counts and names of steps only.
++// Counts, times and names of steps, and two headers of the first report that
++// could not be used.
+ //
+-STATIC CHAR8  mMenuInput[128];
++STATIC CHAR8  mMenuInput[192];
++
++STATIC
++CHAR8 *
++MenuInputHex (
++  OUT CHAR8        Text[17],
++  IN  CONST UINT8  Bytes[8]
++  )
++{
++  UINTN  Index;
++
++  for (Index = 0; Index < 8; Index++) {
++    AsciiSPrint (Text + 2 * Index, 3, "%02x", Bytes[Index]);
++  }
++  return Text;
++}
+ 
+ STATIC
+ VOID
+@@ -250,22 +266,32 @@ RecordMenuInput (
+   VOID
+   )
+ {
++  CHAR8  Report[17];
++  CHAR8  Packet[17];
++
+   pogo_uefi_session_settle (&mPogoSession);
+   AsciiSPrint (
+     mMenuInput,
+     sizeof (mMenuInput),
+-    "touch:%a,%u,%u,%u,%u,%u,keys:%a,%u,%u,%u,%x",
++    "touch:%a,%u,%u,%u,%u,%u,%u,%u,%x,%a,%a,keys:%a,%u,%u,%u,%x,%u,%u",
+     (piano_panel_summary.phase != NULL) ? piano_panel_summary.phase : "none",
+     piano_panel_summary.setup_ms,
+     piano_panel_summary.reads,
+     piano_panel_summary.decoded,
+     piano_panel_summary.bad_checksum,
+     piano_panel_summary.contacts,
++    piano_panel_summary.engine,
++    piano_panel_summary.read_us,
++    piano_panel_summary.bad_bytes,
++    MenuInputHex (Report, piano_panel_summary.bad_report),
++    MenuInputHex (Packet, piano_panel_summary.bad_packet),
+     (mPogoSession.reason != NULL) ? mPogoSession.reason : "none",
+     mPogoSession.backend.phase,
+     (UINT32)(mPogoSession.backend.prepared_us / 1000),
+-    (UINT32)mPogoSession.backend.keyboard.attached,
+-    mPogoSession.backend.stop_terms
++    (UINT32)(mPogoSession.backend.cover_us != 0),   // the stop has cleared the live state
++    mPogoSession.backend.stop_terms,
++    (UINT32)(mPogoSession.backend.cover_us / 1000),
++    mPogoSession.backend.keyboard.keys
+     );
+   piano_panel_summary.phase = NULL;
+   UniXNULog ("picker: piano-menu=%a", mMenuInput);
