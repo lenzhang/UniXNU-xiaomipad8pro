@@ -3,6 +3,7 @@
 // Stands in for piano-facecam in face_host_test: the file "scene" beside it says what is in front of the camera; it notes each start in "runs".
 #include <fcntl.h>
 #include <stdio.h>
+#include <sys/event.h>
 #include <unistd.h>
 #include <fstream>
 #include "../FaceCore.h"
@@ -27,6 +28,14 @@ static void preview() {
     uint8_t rgb[24];
     for (size_t i = 0; i < sizeof(rgb); ++i) rgb[i] = uint8_t(i == 3 ? '\n' : i);
     put(kPacketPreview, &p, sizeof(p), rgb, sizeof(rgb));
+}
+
+// One picture's time, 30 a second. usleep() takes 150 ms instead of 33 on a Mac that saves power on background work; a critical timer does not.
+static void picture() {
+    static const int queue = kqueue();
+    struct kevent64_s timer, fired;
+    EV_SET64(&timer, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_USECONDS | NOTE_CRITICAL, 33000, 0, 0, 0);
+    (void)kevent64(queue, &timer, 1, &fired, 1, 0, nullptr);
 }
 
 int main(int, char **argv) {
@@ -60,6 +69,6 @@ int main(int, char **argv) {
         else if (scene == "slow") { if (i > 20) look(0); }
         else if (scene == "two") look(i > 5), preview();   // somebody else takes over
         else if (scene == "enroll") look(0), preview();
-        usleep(33000);
+        picture();
     }
 }
