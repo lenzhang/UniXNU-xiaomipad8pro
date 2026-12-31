@@ -57,22 +57,33 @@ def _known_digests():
 
 
 def tablet_files(folder):
-    """[(name, bytes)] of pinned stock touch firmware files present in FOLDER."""
-    if not folder:
-        return []
-    folder = Path(folder)
-    if not folder.is_dir():
-        raise ValueError(f'no stock firmware folder {folder}')
+    """[(name, bytes)] of the pinned stock touch firmware in FOLDER, all of it: a file that is not known here cannot be told from this
+    project's own bytes, and would go into a release with them."""
+    if not folder or not Path(folder).is_dir():
+        raise ValueError(f'no folder with the stock touch firmware ({folder or "none given"}): the vendor\'s bytes would go into {OWN}. '
+                         f'Give the one the FD was built with: --stock-firmware DIR or PIANO_TOUCH_FW_DIR')
     known = _known_digests()
     found = []
     for name in TOUCH_FIRMWARE:
-        path = folder / name
-        if path.is_file():
-            data = path.read_bytes()
-            if (name, len(data), sha256(data)) not in known:
-                raise ValueError(f'{name} does not match firmware/known-sets pins')
-            found.append((name, data))
+        path = Path(folder) / name
+        if not path.is_file():
+            raise ValueError(f'{folder} lacks {name}: the vendor\'s bytes would go into {OWN}')
+        data = path.read_bytes()
+        if (name, len(data), sha256(data)) not in known:
+            raise ValueError(f'{name} does not match firmware/known-sets pins')
+        found.append((name, data))
     return found
+
+
+def own_firmware(plain, runs, firmware):
+    """Those of FIRMWARE, [(name, bytes)], that RUNS do not take whole from files: the FD has another one, or a part is an own byte."""
+    own, at = bytearray(len(plain)), 0
+    for number, _, length in runs:
+        if number is None:
+            own[at:at + length] = b'\1' * length
+        at += length
+    places = [(name, plain.find(data), len(data)) for name, data in firmware]
+    return [name for name, start, size in places if start < 0 or own.find(1, start, start + size) >= 0]
 
 
 def sha256(data):
@@ -194,8 +205,8 @@ def leftovers(plain, runs, files=(), vendor_indices=None):
 OPEN = ('GraphicsConsoleDxe',)
 
 
-def make(image, sources, tablet=None):
-    """(recipe, own bytes) of IMAGE. SOURCES: {name: checkout}. TABLET: optional folder holding pinned stock touch firmware."""
+def make(image, sources, tablet):
+    """(recipe, own bytes) of IMAGE. SOURCES: {name: checkout}. TABLET: the folder with the pinned stock touch firmware the FD was built with."""
     names, files = [], []
     for name, folder in SOURCES.items():
         root = Path(sources[name])
@@ -203,7 +214,8 @@ def make(image, sources, tablet=None):
             if path.is_file():
                 names.append((name, path.relative_to(root).as_posix()))
                 files.append(path.read_bytes())
-    for name, data in tablet_files(tablet):
+    firmware = tablet_files(tablet)
+    for name, data in firmware:
         names.append((TABLET_SOURCE, name))
         files.append(data)
     start, end, plain = volume(image)
@@ -212,12 +224,12 @@ def make(image, sources, tablet=None):
     if left := leftovers(plain, runs, vendor_indices=vendor_indices):
         raise ValueError('vendor modules with bytes the published files do not have: ' +
                          ', '.join(f'{name} ({size})' for name, size in left))
+    if left := own_firmware(plain, runs, firmware):
+        raise ValueError(f'the stock touch firmware is not in the FD as {tablet} has it, and {OWN} would hold the vendor\'s bytes: ' + ', '.join(left))
     used = sorted({number for number, *_ in runs if number is not None})
     place = {number: at for at, number in enumerate(used)}
     own = image[:start] + image[end:] + b''.join(plain[at:at + length] for number, at, length in runs if number is None)
-    recipe_sources = {name: base(name) for name in SOURCES}
-    if any(names[n][0] == TABLET_SOURCE for n in used):
-        recipe_sources[TABLET_SOURCE] = TABLET_BASE
+    recipe_sources = {**{name: base(name) for name in SOURCES}, TABLET_SOURCE: TABLET_BASE}
     recipe = dict(format=FORMAT, image=dict(bytes=len(image), sha256=sha256(image)), volume=dict(start=start, end=end, bytes=len(plain)),
                   own=dict(bytes=len(own), sha256=sha256(own)), sources=recipe_sources,
                   files=[dict(source=names[n][0], path=names[n][1], bytes=len(files[n]), sha256=sha256(files[n])) for n in used],
@@ -289,9 +301,11 @@ def problems(directory):
     """What keeps the recipe in DIRECTORY from being a release's; [] for a good one."""
     recipe, own = json.loads((Path(directory) / RECIPE).read_text()), (Path(directory) / OWN).read_bytes()
     found = [] if sha256(own) == recipe['own']['sha256'] else [f'{OWN} is not the one {RECIPE} names']
-    expected = {name: base(name) for name in SOURCES}
-    if recipe['sources'] not in (expected, {**expected, TABLET_SOURCE: TABLET_BASE}):
+    if recipe['sources'] != {**{name: base(name) for name in SOURCES}, TABLET_SOURCE: TABLET_BASE}:
         found.append(f'{RECIPE} names other sources than unixnu.lock')
+    named = {row['path'] for row in recipe['files'] if row['source'] == TABLET_SOURCE}
+    if missing := [name for name in TOUCH_FIRMWARE if name not in named]:
+        found.append(f'{RECIPE} does not name the vendor\'s touch firmware, so {OWN} can hold it: ' + ', '.join(missing))
     try:
         volume(own)
         found.append(f'{OWN} holds the compressed volume')
@@ -300,8 +314,8 @@ def problems(directory):
     return found
 
 
-def local(recipe, sources, tablet=None):
-    """The files of RECIPE in the checkouts SOURCES (and stock touch firmware folder TABLET for tablet entries)."""
+def local(recipe, sources, tablet):
+    """The files of RECIPE in the checkouts SOURCES and the stock touch firmware folder TABLET."""
     out = []
     for row in recipe['files']:
         if row['source'] == TABLET_SOURCE:
@@ -313,7 +327,7 @@ def local(recipe, sources, tablet=None):
     return out
 
 
-def write(directory, image, sources, encoder, tablet=None):
+def write(directory, image, sources, encoder, tablet):
     """The recipe of IMAGE in DIRECTORY, once a restore from it gave the same image."""
     recipe, own = make(image, sources, tablet)
     rebuild(recipe, own, local(recipe, sources, tablet), encoder)
@@ -328,7 +342,7 @@ def main():
     parser.add_argument('input', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--sources', type=Path, required=True)
-    parser.add_argument('--tablet', type=Path, default=None, help='folder with pinned stock touch firmware (novatek_nt36532_piano_fw_*.bin)')
+    parser.add_argument('--tablet', type=Path, default=default_tablet(), help='folder with pinned stock touch firmware (novatek_nt36532_piano_fw_*.bin)')
     args = parser.parse_args()
     sources = {name: args.sources / name for name in SOURCES}
     with tempfile.TemporaryDirectory() as tmp:

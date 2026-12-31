@@ -34,7 +34,8 @@ Three things are left out of the release, and the tablet puts them in ([assembly
 - **Apple's files.** The tablet fetches the members of the IPSW it needs from Apple.
 - **The vendor's firmware.** The drivers' objects have empty places for it, and `installer.img` has none. Both are filled from the tablet's
   own Android partitions, by [known digests](../firmware/known-sets/).
-- **The vendor's UEFI drivers.** `uefi.recipe.json` names 175 files at the commits of `unixnu.lock` in their publishers' repositories, and
+- **The vendor's UEFI drivers.** `uefi.recipe.json` names 175 files at the commits of `unixnu.lock` in their publishers' repositories and
+  the two images of the touch controller, which the tablet takes from its own Android (`release-uefi.py` refuses to go on without them), and
   `uefi.own.bin` has the bytes that are ours. The tablet makes the same image again, byte for byte
   ([uefi_recipe.py](../tooling/firmware/uefi_recipe.py)).
 

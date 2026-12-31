@@ -6,7 +6,8 @@
 
 The recipe is of the image boot_a gets behind the selector: BootShim, the FD and the boot device tree as the kernel of a boot image
 of version 4 without a ramdisk. The vendor's modules are named as files of the commits in unixnu.lock, from the checkouts the FD was built
-from ($UNIXNU_RESEARCH). An FD with private picker sprites is refused."""
+from ($UNIXNU_RESEARCH). The touch firmware in the FD is the vendor's too, and a tablet takes it from its own Android: without the folder it
+came from (--stock-firmware) there is no recipe. An FD with private picker sprites is refused."""
 import argparse
 import os
 from pathlib import Path

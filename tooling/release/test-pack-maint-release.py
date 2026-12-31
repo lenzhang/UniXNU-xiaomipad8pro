@@ -126,7 +126,7 @@ class Built:
         self.write(f'{BUNDLE}/Contents/MacOS/NativeAdrenoMetal', signed(b'NativeAdrenoMetal', 0))
         self.write('selector.bin', b'selector')
         self.write('kernel.adt', test_board_files.release_tree())
-        self.sources = firmware.checkouts(root / 'sources')
+        self.sources, self.stock = firmware.checkouts(root / 'sources'), firmware.stock(root / 'stock')
         modules = firmware.modules()
         sprites = picker.sprite_arrays(picker.PUBLIC.read_text())
         modules['UniXNU'] += b'picker: bundled sprites\0' + b''.join(part for tile in sprites.values() for part in tile.values())
@@ -140,7 +140,7 @@ class Built:
     def pack(self, dist, *steps):
         r = self.root
         arguments = {'dist': dist, 'kernel': r / 'kernel/K.macho', 'kexts': r / 'kexts', 'selector': r / 'selector.bin', 'uefi': r / 'uefi.img',
-                     'adt': r / 'kernel.adt', 'live': r / 'live', 'metal': r / BUNDLE, 'uefi-sources': r / 'sources', 'inputs': r, 'work': r / 'work'}
+                     'adt': r / 'kernel.adt', 'live': r / 'live', 'metal': r / BUNDLE, 'uefi-sources': r / 'sources', 'stock-firmware': r / 'stock', 'inputs': r, 'work': r / 'work'}
         argv = ['pack-maint-release.py', *steps, *(str(part) for key, value in arguments.items() for part in ('--' + key, value))]
 
         def run(command, **options):
@@ -152,7 +152,7 @@ class Built:
             return real(command, **options)
         real = subprocess.run
         with mock.patch.object(maint, 'pinned_bundle', return_value=r / BUNDLE), mock.patch.object(maint.sys, 'argv', argv), mock.patch.object(maint, 'subprocess', types.SimpleNamespace(
-                run=run, check_output=subprocess.check_output)), contextlib.redirect_stdout(io.StringIO()):
+                run=run, check_output=subprocess.check_output)), firmware.pinned(), contextlib.redirect_stdout(io.StringIO()):
             maint.main()
 
 
@@ -342,7 +342,10 @@ class Release(unittest.TestCase):
             path.write_bytes(data)
         release = types.SimpleNamespace(status=lambda *_: None, programs=folder, published=None, progress=None)
         work = self.root / 'work'
-        with mock.patch.object(assembly.transfer, 'get', get):
+        release.shell = None
+        with mock.patch.object(assembly.transfer, 'get', get), \
+                mock.patch.object(assembly.stock_firmware, 'stock', lambda shell: contextlib.nullcontext()), \
+                mock.patch.object(assembly.stock_firmware, 'find', lambda reader, name: firmware.TOUCH[name]):   # this tablet's own
             output = assembly.unpacked(release, self.dist, work)
             assembly.unpacked(release, self.dist, work)   # the second time from the cache
         self.assertEqual(len(fetched), 3)

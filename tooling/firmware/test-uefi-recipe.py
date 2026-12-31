@@ -6,10 +6,10 @@ import json
 from pathlib import Path
 import random
 import struct
-import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -23,6 +23,21 @@ def noise(seed, size):
 VENDOR = {'piano-uefi': {'uefi/Binaries/Vendor/VendorDxe.efi': noise(1, 60000), 'uefi/Binaries/Panel.xml': b'<Panel>' + noise(2, 9000)},
           'Device-Binaries': {'dodge/Other.efi': noise(3, 30000), 'dodge/Unused.efi': noise(4, 5000)},
           'Mu-Silicium': {'Silicon/Silicium/SiliciumPkg/Applications/UFP/ufp.efi': noise(5, 8000)}}
+
+TOUCH = {name: noise(40 + at, 8192) for at, name in enumerate(recipe.TOUCH_FIRMWARE)}   # in the place of the vendor's images
+
+
+def stock(folder):
+    """FOLDER with TOUCH, as the build computer has the vendor's touch firmware."""
+    folder.mkdir(parents=True)
+    for name, data in TOUCH.items():
+        (folder / name).write_bytes(data)
+    return folder
+
+
+def pinned():
+    """TOUCH's files are firmware/known-sets' while this runs."""
+    return mock.patch.object(recipe, '_known_digests', lambda: {(name, len(data), recipe.sha256(data)) for name, data in TOUCH.items()})
 
 
 def module(name, body):
@@ -59,7 +74,7 @@ def checkouts(folder):
 def modules():
     dxe = bytearray(VENDOR['piano-uefi']['uefi/Binaries/Vendor/VendorDxe.efi'])
     dxe[30000:30008] = b'PATCHED!'   # what the build changes in a vendor module
-    return {'UniXNU': noise(9, 20000), 'VendorDxe': bytes(dxe), 'Panel': VENDOR['piano-uefi']['uefi/Binaries/Panel.xml'],
+    return {'UniXNU': noise(9, 20000) + b''.join(TOUCH.values()) + noise(10, 4000), 'VendorDxe': bytes(dxe), 'Panel': VENDOR['piano-uefi']['uefi/Binaries/Panel.xml'],
             'Other': VENDOR['Device-Binaries']['dodge/Other.efi']}
 
 
@@ -70,35 +85,38 @@ class Recipe(unittest.TestCase):
         cls.addClassCleanup(folder.cleanup)
         cls.folder = Path(folder.name)
         cls.encoder, cls.sources = recipe.compile_encoder(cls.folder), checkouts(cls.folder / 'sources')
-        cls.image = firmware(cls.encoder, modules())
+        cls.image, cls.stock = firmware(cls.encoder, modules()), stock(cls.folder / 'stock')
 
     def setUp(self):
+        known = pinned()
+        known.start()
+        self.addCleanup(known.stop)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.output = Path(folder.name)
 
     def test_the_image_comes_back_without_a_vendor_byte_in_the_release(self):
-        made = recipe.write(self.output, self.image, self.sources, self.encoder)
+        made = recipe.write(self.output, self.image, self.sources, self.encoder, self.stock)
         own = (self.output / recipe.OWN).read_bytes()
-        for files in VENDOR.values():
+        for files in (*VENDOR.values(), TOUCH):
             for data in files.values():
                 self.assertFalse([at for at in range(0, len(data) - 64, 64) if data[at:at + 64] in own])
-        self.assertEqual([Path(row['path']).name for row in made['files']], ['Panel.xml', 'VendorDxe.efi', 'Other.efi'])
+        self.assertEqual([Path(row['path']).name for row in made['files']], ['Panel.xml', 'VendorDxe.efi', 'Other.efi', *TOUCH])
         self.assertIn(b'PATCHED!', own)
-        self.assertEqual(recipe.rebuild(made, own, recipe.local(made, self.sources), self.encoder), self.image)
+        self.assertEqual(recipe.rebuild(made, own, recipe.local(made, self.sources, self.stock), self.encoder), self.image)
         self.assertEqual(recipe.problems(self.output), [])
 
     def test_a_vendor_module_nobody_published_is_refused(self):
         more = modules()
         more['VendorDxe'] = more['VendorDxe'][:40000] + noise(77, 20000)
         with self.assertRaisesRegex(ValueError, 'VendorDxe'):
-            recipe.make(firmware(self.encoder, more), self.sources)
+            recipe.make(firmware(self.encoder, more), self.sources, self.stock)
 
     def test_what_changed_on_the_way_is_refused(self):
-        made = recipe.write(self.output, self.image, self.sources, self.encoder)
-        own, files = (self.output / recipe.OWN).read_bytes(), recipe.local(made, self.sources)
+        made = recipe.write(self.output, self.image, self.sources, self.encoder, self.stock)
+        own, files = (self.output / recipe.OWN).read_bytes(), recipe.local(made, self.sources, self.stock)
         with self.assertRaisesRegex(ValueError, 'VendorDxe.efi is not'):
-            recipe.rebuild(made, own, [files[0], files[1][:-1] + b'x', files[2]], self.encoder)
+            recipe.rebuild(made, own, [files[0], files[1][:-1] + b'x', *files[2:]], self.encoder)
         with self.assertRaisesRegex(ValueError, 'uefi.own.bin is not'):
             recipe.rebuild(made, own + b'x', files, self.encoder)
         (self.output / recipe.RECIPE).write_text(json.dumps(dict(made, sources=dict(made['sources'], **{'piano-uefi': 'https://example.invalid'}))))
@@ -106,44 +124,55 @@ class Recipe(unittest.TestCase):
         (self.output / recipe.OWN).write_bytes(self.image)
         self.assertIn('holds the compressed volume', recipe.problems(self.output)[-1])
 
+    def test_the_vendors_touch_firmware_never_goes_into_a_release(self):
+        """No folder, half a folder, another file, or an FD built with another one: no recipe, and nothing written."""
+        half, other = stock(self.output / 'half'), stock(self.output / 'other')
+        (half / recipe.TOUCH_FIRMWARE[1]).unlink()
+        (other / recipe.TOUCH_FIRMWARE[0]).write_bytes(noise(77, 8192))
+        made = self.output / 'made'
+        made.mkdir()
+        for folder, why in ((None, 'none given'), (self.output / 'gone', 'no folder with'), (half, 'lacks ' + recipe.TOUCH_FIRMWARE[1]), (other, 'known-sets')):
+            with self.assertRaisesRegex(ValueError, why):
+                recipe.write(made, self.image, self.sources, self.encoder, folder)
+        name = recipe.TOUCH_FIRMWARE[0]
+        for changed in (noise(78, 8192), TOUCH[name][:4000] + b'!' + TOUCH[name][4001:]):
+            foreign = dict(modules(), UniXNU=modules()['UniXNU'].replace(TOUCH[name], changed))
+            with self.assertRaisesRegex(ValueError, 'uefi.own.bin would hold.*' + name):
+                recipe.write(made, firmware(self.encoder, foreign), self.sources, self.encoder, self.stock)
+        self.assertEqual(list(made.iterdir()), [])
+        # Nor from a recipe that was made before this: a release's check refuses it.
+        good = recipe.write(made, self.image, self.sources, self.encoder, self.stock)
+        self.assertEqual(recipe.problems(made), [])
+        (made / recipe.RECIPE).write_text(json.dumps(dict(good, files=[row for row in good['files'] if row['path'] != name])))
+        self.assertIn('touch firmware', recipe.problems(made)[-1])
+
     def test_the_command_line(self):
-        image, tool = self.output / 'uefi.img', Path(recipe.__file__)
+        image = self.output / 'uefi.img'
         image.write_bytes(self.image)
         for step, source, target in (('make', image, self.output / 'made'), ('restore', self.output / 'made', self.output / 'again')):
-            subprocess.run([sys.executable, '-B', tool, step, source, target, '--sources', self.folder / 'sources'], check=True, capture_output=True)
+            with mock.patch.object(sys, 'argv', ['uefi_recipe.py', step, str(source), str(target), '--sources', str(self.folder / 'sources'),
+                                                 '--tablet', str(self.stock)]), mock.patch('builtins.print'):
+                recipe.main()
         self.assertEqual((self.output / 'again').read_bytes(), self.image)
 
-    def test_tablet_touch_firmware_stripped_and_restored(self):
-        from unittest import mock
-        tablet_dir = self.output / 'tablet'
-        tablet_dir.mkdir()
-        fw_name = recipe.TOUCH_FIRMWARE[0]
-        fw_bytes = noise(42, 8192)
-        (tablet_dir / fw_name).write_bytes(fw_bytes)
-        mods = dict(modules(), UniXNU=noise(9, 10000) + fw_bytes + noise(10, 4000))
-        img = firmware(self.encoder, mods)
-        with mock.patch.object(recipe, '_known_digests', return_value={(fw_name, len(fw_bytes), recipe.sha256(fw_bytes))}):
-            made = recipe.write(self.output / 'made', img, self.sources, self.encoder, tablet_dir) if (self.output / 'made').mkdir() is None else None
-            own = (self.output / 'made' / recipe.OWN).read_bytes()
-            self.assertEqual(made['sources'][recipe.TABLET_SOURCE], recipe.TABLET_BASE)
-            self.assertIn(fw_name, [row['path'] for row in made['files'] if row['source'] == recipe.TABLET_SOURCE])
-            self.assertFalse(any(fw_bytes[at:at + 64] in own for at in range(0, len(fw_bytes) - 64, 64)))
-            self.assertEqual(recipe.rebuild(made, own, recipe.local(made, self.sources, tablet_dir), self.encoder), img)
-            self.assertEqual(recipe.problems(self.output / 'made'), [])
-            # What a later Android has in its place: the volume fits or not, the image keeps its length and every other byte.
-            start, end, plain = recipe.volume(img)
-            at = plain.index(fw_bytes)
-            for other in (None, b'', fw_bytes[:-1], bytes(4096) + fw_bytes[4096:], noise(43, 8192)):
-                files = [other if row['source'] == recipe.TABLET_SOURCE else data
-                         for row, data in zip(made['files'], recipe.local(made, self.sources, tablet_dir))]
-                changed = recipe.rebuild(made, own, files, self.encoder)
-                self.assertEqual((len(changed), changed[:start], changed[end:]), (len(img), img[:start], img[end:]))
-                there = recipe.volume(changed)[2]
-                self.assertIn(there[at:at + 8192], (bytes(8192), other))
-                self.assertEqual((there[:at], there[at + 8192:]), (plain[:at], plain[at + 8192:]))
-            fits = recipe.rebuild(made, own, [bytes(4096) + fw_bytes[4096:] if row['source'] == recipe.TABLET_SOURCE else data
-                                              for row, data in zip(made['files'], recipe.local(made, self.sources, tablet_dir))], self.encoder)
-            self.assertIn(fw_bytes[4096:], recipe.volume(fits)[2])
+    def test_an_android_with_other_touch_firmware(self):
+        """What a later Android has in its place: the volume fits or not, the image keeps its length and every other byte."""
+        made = recipe.write(self.output, self.image, self.sources, self.encoder, self.stock)
+        own, files = (self.output / recipe.OWN).read_bytes(), recipe.local(made, self.sources, self.stock)
+        start, end, plain = recipe.volume(self.image)
+        name, row = recipe.TOUCH_FIRMWARE[0], [row['path'] for row in made['files']].index(recipe.TOUCH_FIRMWARE[0])
+        at = plain.index(TOUCH[name])
+
+        def rebuilt(other):
+            changed = recipe.rebuild(made, own, [*files[:row], other, *files[row + 1:]], self.encoder)
+            self.assertEqual((len(changed), changed[:start], changed[end:]), (len(self.image), self.image[:start], self.image[end:]))
+            there = recipe.volume(changed)[2]
+            self.assertEqual((there[:at], there[at + 8192:]), (plain[:at], plain[at + 8192:]))
+            return there[at:at + 8192]
+        fits = bytes(4096) + TOUCH[name][4096:]
+        for other in (None, b'', TOUCH[name][:-1], noise(43, 8192)):
+            self.assertIn(rebuilt(other), (bytes(8192), other))
+        self.assertEqual(rebuilt(fits), fits)
 
 
 if __name__ == '__main__':

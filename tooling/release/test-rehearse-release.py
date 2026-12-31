@@ -256,13 +256,14 @@ class SyntheticReleaseFactory:
         modules['UniXNU'] += b'picker: bundled sprites\0' + b''.join(part for tile in sprites.values() for part in tile.values())
         encoder = maint_mod.uefi_recipe.compile_encoder(self.work_root)
         uefi_img = v4(uefi_test_mod.firmware(encoder, modules))
-        maint_mod.uefi_recipe.write(
-            self.uefi_dir,
-            uefi_img,
-            {name: sources_root / name for name in maint_mod.uefi_recipe.SOURCES},
-            encoder,
-            maint_mod.uefi_recipe.default_tablet(),
-        )
+        with uefi_test_mod.pinned():
+            maint_mod.uefi_recipe.write(
+                self.uefi_dir,
+                uefi_img,
+                {name: sources_root / name for name in maint_mod.uefi_recipe.SOURCES},
+                encoder,
+                uefi_test_mod.stock(self.work_root / 'uefi-stock'),
+            )
 
         self.src_template = self.work_root / 'src-template'
         for rel in RUNTIME_REPO_PATHS:
