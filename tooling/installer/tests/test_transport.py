@@ -162,9 +162,10 @@ class TransportTest(unittest.TestCase):
             self.assertEqual(transport.installer_ports(), ports)
             ioreg.assert_not_called()
 
+    @unittest.mock.patch.object(transport, 'IOREG_PAUSE', 0)
     def test_macos_registry_errors_explain_the_port_override(self):
         with unittest.mock.patch.object(transport.glob, 'glob',
-                                        lambda p: ['/dev/cu.usbmodemfixture1'] if 'usbmodem' in p else []), \
+                                        lambda p: ['/dev/cu.usbmodemother1'] if 'usbmodem' in p else []), \
                 unittest.mock.patch.object(transport.subprocess, 'check_output') as ioreg:
             ioreg.return_value = b''
             self.assertEqual(transport.installer_ports('fixture'), [])
@@ -179,6 +180,41 @@ class TransportTest(unittest.TestCase):
                     ioreg.side_effect = error
                     with self.assertRaisesRegex(RuntimeError, f'ioreg: {detail}.*--port'):
                         transport.installer_ports('fixture')
+
+    @unittest.mock.patch.object(transport, 'IOREG_PAUSE', 0)
+    def test_a_failing_ioreg_is_asked_again_and_then_the_port_names_decide(self):
+        # 12-31: "can't obtain child", while a camera on the same computer came and went.
+        ram = '/dev/cu.usbmodemdecafbad1'
+        ports = ['/dev/cu.usbmodemPIANODECAFBAD1', ram, '/dev/cu.usbmodemdecafbad11', '/dev/cu.usbmodem14201']
+        broken = subprocess.CalledProcessError(1, 'ioreg', output=b'<plist>', stderr=b"ioreg: error: can't obtain child")
+        registry = plistlib.dumps([usb_device('decafbad', ram)])
+        with unittest.mock.patch.object(transport.glob, 'glob', lambda p: ports if 'usbmodem' in p else []), \
+                unittest.mock.patch.object(transport.subprocess, 'check_output', side_effect=[broken, broken, registry]) as ioreg:
+            self.assertEqual(transport.installer_ports('decafbad'), [ram])
+            self.assertEqual(ioreg.call_count, 3)
+            ioreg.side_effect = broken
+            self.assertEqual(transport.installer_ports('decafbad'), [ram])
+            with self.assertRaisesRegex(RuntimeError, "can't obtain child"):
+                transport.installer_ports('missing')
+
+    @unittest.mock.patch.object(transport, 'IOREG_PAUSE', 0)
+    def test_waiting_for_the_port_outlives_a_failing_ioreg(self):
+        broken = subprocess.CalledProcessError(1, 'ioreg', output=b'', stderr=b"can't obtain child")
+        with unittest.mock.patch.object(transport.glob, 'glob', lambda p: ['/dev/cu.usbmodem14201'] if 'usbmodem' in p else []), \
+                unittest.mock.patch.object(transport.subprocess, 'check_output', side_effect=broken) as ioreg, \
+                unittest.mock.patch.object(transport.time, 'monotonic', side_effect=[0, 1, 2, 3]), \
+                unittest.mock.patch.object(transport.time, 'sleep'):
+            with self.assertRaisesRegex(RuntimeError, "can't obtain child"):
+                Serial(serial='decafbad', timeout=2.5)
+            self.assertEqual(ioreg.call_count, 9)
+
+    def test_macos_installers_are_known_by_their_product(self):
+        pad, debug, camera = usb_device('decafbad', '/dev/cu.usbmodemdecafbad1'), usb_device('PIANODECAFBAD', '/dev/cu.usbmodemX1'), usb_device(None)
+        pad['USB Product Name'], debug['USB Product Name'] = 'Piano RAM installer', 'piano macOS debug'
+        with unittest.mock.patch.object(transport.sys, 'platform', 'darwin'), \
+                unittest.mock.patch.object(transport.glob, 'glob', lambda p: ['/dev/cu.usbmodemdecafbad1']), \
+                unittest.mock.patch.object(transport.subprocess, 'check_output', return_value=plistlib.dumps([camera, debug, pad])):
+            self.assertEqual(transport.installers(), {'decafbad': '/dev/cu.usbmodemdecafbad1'})
 
     def test_macos_serial_waits_past_debug_ports_for_the_ram_installer(self):
         ram = '/dev/cu.usbmodemdecafbad1'

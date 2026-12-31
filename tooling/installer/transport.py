@@ -37,6 +37,8 @@ MODEM_HELP = ('ModemManager is running and would type AT commands into the insta
 CHUNK = 4 << 20
 # How often a piece is asked for before the link counts as broken.
 TRIES = 5
+PRODUCT = 'Piano RAM installer'   # init's and maintenance/usb-diag's
+IOREG_PAUSE = 0.5   # seconds before ioreg is asked again
 
 
 def quote(value):
@@ -102,35 +104,67 @@ def usb_serial(tty):
         return None
 
 
-def macos_serial_ports(serial):
-    """Callouts whose nearest USB device reports the requested serial number."""
+def macos_usb_ports():
+    """(USB serial number, product name, callout) of every USB serial port, each of the nearest USB device above it."""
     hint = 'Select the installer serial port with --port'
     # Include USB subclasses when walking through hubs to the device owning each callout.
     command = ['/usr/sbin/ioreg', '-alir', '-c', 'IOUSBHostDevice']
-    try:
-        output = subprocess.check_output(command, stderr=subprocess.PIPE)
-    except (OSError, subprocess.CalledProcessError) as error:
-        detail = str(error)
-        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
-            detail = error.stderr.decode(errors='replace').strip() or detail
-        raise RuntimeError(f'ioreg: {detail}. {hint}') from None
-    try:
-        roots = plistlib.loads(output) if output else []
-        if not isinstance(roots, list):
-            raise plistlib.InvalidFileException('expected a list of USB devices')
-    except (ExpatError, ValueError) as error:
-        raise RuntimeError(f'ioreg: invalid plist ({error}). {hint}') from None
+    for last in (False, False, True):
+        try:
+            output = subprocess.check_output(command, stderr=subprocess.PIPE)
+            roots = plistlib.loads(output) if output else []
+            if not isinstance(roots, list):
+                raise plistlib.InvalidFileException('expected a list of USB devices')
+            break
+        except (OSError, subprocess.CalledProcessError) as error:
+            detail = str(error)
+            if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+                detail = error.stderr.decode(errors='replace').strip() or detail
+        except (ExpatError, ValueError) as error:
+            detail = f'invalid plist ({error})'
+        # ioreg walks the live registry, and gives up ("can't obtain child") when a device, such as a camera, changes under it.
+        if last:
+            raise RuntimeError(f'ioreg: {detail}. {hint}')
+        time.sleep(IOREG_PAUSE)
 
-    ports = set()
-    pending = [(root, None) for root in roots]
+    ports = []
+    pending = [(root, None, None) for root in roots]
     while pending:
-        entry, owner_serial = pending.pop()
+        entry, serial, product = pending.pop()
         if 'IOUSBHostDevice' in entry['IOObjectInheritance']:
-            owner_serial = entry.get('USB Serial Number', entry.get('kUSBSerialNumberString'))
-        if owner_serial == serial and 'IOCalloutDevice' in entry:
-            ports.add(entry['IOCalloutDevice'])
-        pending.extend((child, owner_serial) for child in entry.get('IORegistryEntryChildren', ()))
+            serial = entry.get('USB Serial Number', entry.get('kUSBSerialNumberString'))
+            product = entry.get('USB Product Name', entry.get('kUSBProductString'))
+        if 'IOCalloutDevice' in entry:
+            ports.append((serial, product, entry['IOCalloutDevice']))
+        pending.extend((child, serial, product) for child in entry.get('IORegistryEntryChildren', ()))
     return ports
+
+
+def macos_serial_ports(serial):
+    """Callouts whose nearest USB device reports the requested serial number."""
+    try:
+        return {port for owner, _, port in macos_usb_ports() if owner == serial}
+    except RuntimeError:
+        # macOS names a callout by the USB serial number and one digit for the interface.
+        name = re.compile(re.escape(f'/dev/cu.usbmodem{serial}') + r'\d', re.I)
+        if ports := {port for port in glob.glob('/dev/cu.usbmodem*') if name.fullmatch(port)}:
+            return ports
+        raise
+
+
+def installers():
+    """{USB serial number: serial port} of the tablets in the RAM installer that this computer sees."""
+    if sys.platform == 'darwin':
+        found = macos_usb_ports() if glob.glob('/dev/cu.usbmodem*') else []
+    else:
+        found = []
+        for port in installer_ports():
+            try:
+                product = Path('/sys/class/tty', Path(port).name, 'device', '..', 'product').read_text().strip()
+            except OSError:
+                continue
+            found.append((usb_serial(Path(port).name), product, port))
+    return {serial or '': port for serial, product, port in found if product == PRODUCT}
 
 
 UDEV = Path('/run/udev/control')  # present while udevd runs: ports are offered once udev is done with them
@@ -157,14 +191,18 @@ class Serial:
     def __init__(self, path=None, timeout=120, serial=None):
         deadline = time.monotonic() + timeout
         while True:
-            paths = [path] if path else installer_ports(serial)
+            unknown = None
+            try:
+                paths = [path] if path else installer_ports(serial)
+            except RuntimeError as error:
+                paths, unknown = [], error   # the registry may answer the next time
             paths = [p for p in paths if Path(p).exists()]
             if len(paths) > 1:
                 raise ValueError('Multiple serial devices; select one with --port')
             if paths:
                 break
             if time.monotonic() >= deadline:
-                raise TimeoutError('Installer USB serial did not appear')
+                raise unknown or TimeoutError('Installer USB serial did not appear')
             time.sleep(1)
         try:
             self.fd = os.open(paths[0], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
