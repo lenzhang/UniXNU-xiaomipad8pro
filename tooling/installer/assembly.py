@@ -468,8 +468,9 @@ def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, be
     keep = adopted.added if adopted else ()
     words, tail = boot_args.fit(line.split(), menu_config.MACOS, extra_tail_keys=keep)
     shipped, _ = boot_args.fit(shipped, menu_config.MACOS, extra_tail_keys=keep)   # the line a menu nobody changed has
-    adt = adopted.adt if adopted else device_tree.personalise((setup / 'kernel.adt').read_bytes(), release.identity, release.hw_serial,
-                                                              record['boot'])
+    template = (setup / 'kernel.adt').read_bytes()
+    adt = (device_tree.with_product(adopted.adt, template) if adopted else
+           device_tree.personalise(template, release.identity, release.hw_serial, record['boot']))
     if tail:
         adt = boot_args.with_set(adt, menu_config.MACOS, tail)
     parts['.adt'] = adt

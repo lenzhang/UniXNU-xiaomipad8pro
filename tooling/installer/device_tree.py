@@ -85,6 +85,17 @@ def personalise(template, values, hw_serial, boot):
     return data
 
 
+def with_product(data, template):
+    """DATA, the device tree of a macOS that is kept (adopted.System), with /product as the release's TEMPLATE has it: the names macOS
+    shows and what it draws for this display. Nothing of one tablet is in that node, and no other part of an update brings it."""
+    root, new = _load(data)[0], child(_load(template)[0], 'product')
+    old = child(root, 'product')
+    if old is None or new is None:
+        return data
+    old[:] = new
+    return boot_args.serialize(root)
+
+
 def blank(data):
     """The device tree DATA as a release has it: no tablet's values, and no volumes."""
     root, chosen = _load(data)

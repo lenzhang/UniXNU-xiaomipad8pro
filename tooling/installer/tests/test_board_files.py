@@ -127,6 +127,22 @@ class DeviceTree(unittest.TestCase):
         self.assertEqual({k: v for k, v in again.items() if k != 'platform-uuid'},
                          {k: v for k, v in values.items() if k != 'platform-uuid'})
 
+    def test_a_kept_system_gets_the_product_of_the_release(self):
+        # tablet 1, 2026-12-31: a macOS a computer installed kept the product values of its first day in every update
+        load, dump = device_tree._load, device_tree.boot_args.serialize
+        def tree(values, own=b''):  # noqa: E306
+            root = load(release_tree())[0]
+            device_tree.put(root, 'serial-number', own or b'PLACEHOLDER\0')
+            root[1].insert(0, node('product', values))
+            return dump(root)
+        kept = tree([('product-name', b'Old\0'), ('gone', b'1')], b'MINE\0')
+        root = load(device_tree.with_product(kept, tree([('product-name', b'New\0'), ('artwork-device-subtype', bytes(4))])))[0]
+        self.assertEqual([(p[0], bytes(p[2])) for p in device_tree.child(root, 'product')[0] if p[0] != 'name'],
+                         [('product-name', b'New\0'), ('artwork-device-subtype', bytes(4))])
+        self.assertEqual(device_tree.get(root, 'serial-number'), b'MINE\0')
+        self.assertEqual(len(root[1]), 3)
+        self.assertEqual(device_tree.with_product(kept, release_tree()), kept)   # a release without the node changes nothing
+
     def test_a_release_without_the_places_is_refused(self):
         with self.assertRaisesRegex(ValueError, 'chip identity'):
             device_tree.personalise(release_tree().replace(b'unique-chip-id', b'unique-chip-xx'), identity.load(identity.generate()),
