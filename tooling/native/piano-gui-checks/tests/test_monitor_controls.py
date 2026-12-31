@@ -266,6 +266,7 @@ class FakePad:
         self.faults = set(faults)
         self.now = 0.0
         self.popover = self.dialog = self.recorded = None
+        self.pairing = False
         self.quit_app = self.chosen = False
         self.open, self.page = {}, 'touchlock'   # window: page; the settings window's last one
         self.typed, self.pin, self.drawn, self.clip, self.lock_log = {}, '', 0, ('other', 'sum-of-other'), []
@@ -324,6 +325,8 @@ class FakePad:
                 found.discard(id)
         if page != 'touchlock.done':
             found.discard('touchlock.back')
+        if 'settings.pen.pair' in found and self.pairing:   # one button: it pairs, and cancels while it runs
+            found = found - {'settings.pen.pair'} | {'settings.pen.cancel'}
         page = self.open.get('feedback')
         if page:
             if page in ('feedback.preview', 'feedback.saved'):
@@ -454,6 +457,8 @@ class FakePad:
             self.v = {k: v for k, v in self.v.items() if not k.startswith('pref.') or 'Update' in k}
         elif id in ('boot.cancel', 'upgrade.cancel'):
             self.dialog = None
+        elif id.startswith('settings.pen.'):
+            self.pairing = id == 'settings.pen.pair'
         elif c.do == 'copies':
             self.clip = (c.want, 'sum-of-' + c.want)
         elif c.do == 'front':
