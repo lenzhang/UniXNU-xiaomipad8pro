@@ -6,7 +6,7 @@
 // past 32 bits sets `overflow`, which rejects the frame and resets the solver as the reference's throw does), the frame's own int16
 // planes are read, the axes live in the object and not on the kernel's stack, the filter's floats are PenFloat.h's, the products by the
 // transition matrix's zeroes are not written out, and the follower multiplies in 64 bits (its products of two distances pass 32).
-// The numbers of the panel are private (PenCalibration, embedded by the build); none is in this file.
+// The numbers of the panel are private (PenCalibration, from this tablet's own Android: PanelNumbers.h); none is in this file.
 #ifndef PIANO_TOUCH_PEN_SOLVER_H
 #define PIANO_TOUCH_PEN_SOLVER_H
 #include <stdint.h>
@@ -50,12 +50,18 @@ struct PenPosition {
 class PenSolver {
 public:
   explicit constexpr PenSolver(const PenCalibration &calibration)
-      : cal(calibration),
-        pitch40((calibration.mapping_40[kPenNodes40 - 1] - calibration.mapping_40[0]) / int32_t(kPenNodes40 - 1) *
-                calibration.coordinate_resolution),
-        pitch60((calibration.mapping_60[kPenNodes60 - 1] - calibration.mapping_60[0]) / int32_t(kPenNodes60 - 1) *
-                calibration.coordinate_resolution)
+      : cal(&calibration), pitch40(pitch(calibration.mapping_40, kPenNodes40, calibration.coordinate_resolution)),
+        pitch60(pitch(calibration.mapping_60, kPenNodes60, calibration.coordinate_resolution))
   {
+  }
+
+  // Another calibration (PanelNumbers.h), which outlives the solver or the next one.
+  void recalibrate(const PenCalibration &calibration)
+  {
+    cal = &calibration;
+    pitch40 = pitch(cal->mapping_40, kPenNodes40, cal->coordinate_resolution);
+    pitch60 = pitch(cal->mapping_60, kPenNodes60, cal->coordinate_resolution);
+    reset();
   }
 
   void reset()
@@ -89,7 +95,7 @@ public:
     tip.energy40 = removeBackground(tip.axis40, 1);
     ring.energy60 = removeBackground(ring.axis60, 3);
     ring.energy40 = removeBackground(ring.axis40, 3);
-    const bool tilted = ring.energy60 > cal.ring_threshold && ring.energy40 > cal.ring_threshold;
+    const bool tilted = ring.energy60 > cal->ring_threshold && ring.energy40 > cal->ring_threshold;
     if (!acceptEdges()) {
       reject();
       return settle();
@@ -129,8 +135,13 @@ private:
     bool active = false, previousActive = false;
   };
 
-  const PenCalibration &cal;
-  const int32_t pitch40, pitch60;
+  static constexpr int32_t pitch(const int32_t *map, unsigned nodes, int32_t resolution)
+  {
+    return (map[nodes - 1] - map[0]) / int32_t(nodes - 1) * resolution;
+  }
+
+  const PenCalibration *cal;
+  int32_t pitch40, pitch60;
   bool overflow = false;
   bool reacquire = false;
   Axes tip{}, ring{};
@@ -266,7 +277,7 @@ private:
   // A pen that was gone needs 1.3 times the threshold to be back.
   bool acceptEnergy()
   {
-    const int64_t threshold = reacquire ? int64_t(cal.up_threshold) * 13 / 10 : cal.up_threshold;
+    const int64_t threshold = reacquire ? int64_t(cal->up_threshold) * 13 / 10 : cal->up_threshold;
     reacquire = tip.energy40 < threshold || tip.energy60 < threshold;
     return !reacquire;
   }
@@ -281,8 +292,8 @@ private:
   }
   bool acceptEdges() const
   {
-    return edgeHolds(tip.axis60, cal.edge_limit_60_left, cal.edge_limit_60_right) &&
-           edgeHolds(tip.axis40, cal.edge_limit_40_left, cal.edge_limit_40_right);
+    return edgeHolds(tip.axis60, cal->edge_limit_60_left, cal->edge_limit_60_right) &&
+           edgeHolds(tip.axis40, cal->edge_limit_40_left, cal->edge_limit_40_right);
   }
 
   template <unsigned N> static void blendAxis(int32_t (&axis)[N], int32_t (&past)[N], int32_t blend, bool copy)
@@ -313,7 +324,7 @@ private:
   template <unsigned N> int32_t tipCoordinate(const int32_t (&axis)[N], const int32_t (&map)[N], int32_t pitch, int32_t slope,
                                               int32_t firstEdge, int32_t lastEdge)
   {
-    const int32_t resolution = cal.coordinate_resolution;
+    const int32_t resolution = cal->coordinate_resolution;
     const unsigned peak = peakOf(axis);
     const int64_t top = axis[peak];
     if (peak > 0 && peak + 1 < N) {
@@ -354,23 +365,23 @@ private:
     for (unsigned n = first; n <= last; ++n) {
       const int64_t weight = most<int64_t>(int64_t(axis[n]) - floor, 0);
       total += weight;
-      weighted += int64_t(map[n]) * cal.coordinate_resolution * weight;
+      weighted += int64_t(map[n]) * cal->coordinate_resolution * weight;
     }
     return total ? narrow(weighted / total) : 0;
   }
 
   int32_t calibrateTip(int32_t coordinate, int32_t apart)
   {
-    const int64_t threshold = int64_t(cal.calibration_threshold) * cal.coordinate_resolution;
-    if (!cal.calibration_enabled || magnitude(apart) <= threshold) return coordinate;
-    return narrow(coordinate - (int64_t(apart) + (apart < 0 ? threshold : -threshold)) / cal.calibration_rate);
+    const int64_t threshold = int64_t(cal->calibration_threshold) * cal->coordinate_resolution;
+    if (!cal->calibration_enabled || magnitude(apart) <= threshold) return coordinate;
+    return narrow(coordinate - (int64_t(apart) + (apart < 0 ? threshold : -threshold)) / cal->calibration_rate);
   }
 
   // The angle of the tip's and the ring's distance, piecewise linear; `apart` is held inside the table.
   int32_t tiltOf(int32_t &apart, bool secondAxis)
   {
-    const int32_t sign = apart < 0 ? -1 : 1, resolution = cal.coordinate_resolution;
-    const int32_t (&steps)[6] = cal.coordinate_differences;
+    const int32_t sign = apart < 0 ? -1 : 1, resolution = cal->coordinate_resolution;
+    const int32_t (&steps)[6] = cal->coordinate_differences;
     int64_t size = magnitude(apart);
     if (size >= int64_t(steps[5]) * resolution) {
       size = (int64_t(steps[5]) - 1) * resolution;
@@ -379,17 +390,17 @@ private:
     }
     unsigned k = 0;
     while (k < 4 && size >= int64_t(steps[k + 1]) * resolution) ++k;
-    const int64_t perUnit = (int64_t(cal.tilt_angles[k + 1]) - cal.tilt_angles[k]) / (int64_t(steps[k + 1]) - steps[k]);
-    const int64_t angle = cal.tilt_angles[k] + (size - int64_t(steps[k]) * resolution) * perUnit / resolution;
+    const int64_t perUnit = (int64_t(cal->tilt_angles[k + 1]) - cal->tilt_angles[k]) / (int64_t(steps[k + 1]) - steps[k]);
+    const int64_t angle = cal->tilt_angles[k] + (size - int64_t(steps[k]) * resolution) * perUnit / resolution;
     return narrow(sign * (angle / 100));
   }
 
   void coordinates(bool tilted, PenPosition &out)
   {
-    out.x = tipCoordinate(tip.axis40, cal.mapping_40, pitch40, cal.tip_slope_40, cal.edge_40_left, cal.edge_40_right);
-    out.y = tipCoordinate(tip.axis60, cal.mapping_60, pitch60, cal.tip_slope_60, cal.edge_60_left, cal.edge_60_right);
+    out.x = tipCoordinate(tip.axis40, cal->mapping_40, pitch40, cal->tip_slope_40, cal->edge_40_left, cal->edge_40_right);
+    out.y = tipCoordinate(tip.axis60, cal->mapping_60, pitch60, cal->tip_slope_60, cal->edge_60_left, cal->edge_60_right);
     if (!tilted) return;
-    const int32_t ringX = ringCoordinate(ring.axis40, cal.mapping_40), ringY = ringCoordinate(ring.axis60, cal.mapping_60);
+    const int32_t ringX = ringCoordinate(ring.axis40, cal->mapping_40), ringY = ringCoordinate(ring.axis60, cal->mapping_60);
     const unsigned peak40 = peakOf(tip.axis40), peak60 = peakOf(tip.axis60);
     Difference &d = difference;
     if (peak40 != 0 && peak40 + 1 != kPenNodes40 && peak60 != 0 && peak60 + 1 != kPenNodes60) {
@@ -402,7 +413,7 @@ private:
       }
     }
     if (d.initialized) {
-      const int64_t jump = int64_t(50) * cal.coordinate_resolution;
+      const int64_t jump = int64_t(50) * cal->coordinate_resolution;
       if (magnitude(int64_t(d.x) - d.previousX) > jump) d.x = d.previousX;
       if (magnitude(int64_t(d.y) - d.previousY) > jump) d.y = d.previousY;
     }
@@ -478,8 +489,8 @@ private:
   int64_t followerLimit(const Follower &f, bool tilt, bool special) const
   {
     if (tilt) return 3;
-    int64_t limit = int64_t(!f.active ? cal.move_lock_dis : f.age >= 18 ? cal.stable_lock_dis : cal.first_lock_dis) *
-                    cal.coordinate_resolution;
+    int64_t limit = int64_t(!f.active ? cal->move_lock_dis : f.age >= 18 ? cal->stable_lock_dis : cal->first_lock_dis) *
+                    cal->coordinate_resolution;
     if (special) limit = limit * 10 / (level + 1);
     return limit;
   }
@@ -510,7 +521,7 @@ private:
       } else if (f.limit == f.previousLimit && f.previousActive) {
         f.offsetX = f.offsetY = 0;
       }
-      const int64_t unit = tilt ? 1 : cal.coordinate_resolution;
+      const int64_t unit = tilt ? 1 : cal->coordinate_resolution;
       easeOffset(f.offsetX, f.averageX, unit);
       easeOffset(f.offsetY, f.averageY, unit);
     } else {
@@ -547,10 +558,10 @@ private:
 
   void filter(bool tilted, bool special, int32_t rate, PenPosition &out)
   {
-    int32_t processDivisor = cal.kalman_q_min, covarianceDivisor = cal.kalman_lambda_min;
+    int32_t processDivisor = cal->kalman_q_min, covarianceDivisor = cal->kalman_lambda_min;
     if (special && level > 0) {
-      processDivisor = cal.kalman_q_max / (level * 2 + 2);
-      covarianceDivisor = cal.kalman_lambda_max / (level * 2 + 2);
+      processDivisor = cal->kalman_q_max / (level * 2 + 2);
+      covarianceDivisor = cal->kalman_lambda_max / (level * 2 + 2);
     }
     const Point at = follow(positionFollower, kalman(positionKalman, {out.x, out.y}, processDivisor, covarianceDivisor), false, special,
                             rate);

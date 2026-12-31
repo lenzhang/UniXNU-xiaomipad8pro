@@ -10,12 +10,18 @@
 #include <IOKit/hidsystem/IOHIDParameter.h>
 #include <IOKit/hidsystem/IOLLEvent.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
+#include "PanelNumbers.h"
 #include "PenEvents.h"
 #include "PenFixture.h"
 #include "TouchInject.h"
@@ -41,15 +47,31 @@ static uint64_t nowMs() { return gNow; }
 static void IOSleep(unsigned ms) { gNow += ms; }
 static uint64_t mach_absolute_time() { return gNow * 1000000; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
-static void note(const char *, ...) {}
+static std::string gLastNote;   // the frame thread's and the tests', not the race's
+static bool gNotes = true;
+static void note(const char *f, ...)
+{
+  if (!gNotes) return;
+  char line[256];
+  va_list a;
+  va_start(a, f);
+  vsnprintf(line, sizeof line, f, a);
+  va_end(a);
+  gLastNote = line;
+}
 static int piano_touch_stage;
 static void stage(int, const char *) {}
 static const char *hex(const uint8_t *, unsigned, char *out, size_t) { return out[0] = 0, out; }
 static const char *command(int) { return ""; }
 
-struct IOLock { bool held = false; };
-static void IOLockLock(IOLock *l) { CHECK(!l->held); l->held = true; }
-static void IOLockUnlock(IOLock *l) { CHECK(l->held); l->held = false; }
+struct IOLock { std::mutex m; };   // a real one: ThreadSanitizer sees what it orders
+static void IOLockLock(IOLock *l) { l->m.lock(); }
+static void IOLockUnlock(IOLock *l) { l->m.unlock(); }
+static std::atomic<int> gBlocks{0};   // allocated and not freed
+static void *IOMallocZeroData(size_t n) { ++gBlocks; return calloc(1, n); }
+static void IOFreeData(void *p, size_t) { --gBlocks; free(p); }
+#define OSTypeAlloc(type) new type
+#define OSSafeReleaseNULL(p) (delete (p), (p) = nullptr)
 
 struct OSObject { virtual ~OSObject() = default; };
 struct OSNumber : OSObject {
@@ -62,6 +84,12 @@ struct OSBoolean : OSObject {
   bool v;
   explicit OSBoolean(bool b) : v(b) {}
   bool isTrue() const { return v; }
+};
+struct OSData : OSObject {
+  std::vector<uint8_t> bytes;
+  explicit OSData(std::vector<uint8_t> b) : bytes(std::move(b)) {}
+  const void *getBytesNoCopy() const { return bytes.data(); }
+  unsigned getLength() const { return unsigned(bytes.size()); }
 };
 struct OSDictionary : OSObject {
   std::map<std::string, OSObject *> all;
@@ -79,6 +107,9 @@ struct IOService : OSObject {
   void messageClients(uint32_t type, void *argument) { CHECK(type == kIOMessageServicePropertyChange); messages.push_back(static_cast<char *>(argument)); }
   unsigned registered = 0;
   void registerService() { ++registered; }
+  bool init() { return true; }
+  bool attach(IOService *) { return true; }
+  void detach(IOService *) {}
   virtual IOService *probe(IOService *, SInt32 *) { return this; }
   virtual bool start(IOService *) { return true; }
   virtual void stop(IOService *) {}
@@ -86,10 +117,10 @@ struct IOService : OSObject {
   virtual IOReturn setProperties(OSObject *) { return kIOReturnUnsupported; }
   uint64_t getRegistryEntryID() const { return 0x1234; }
 };
-static bool gPrivileged = true;
+static bool gPrivileged = true, gRoot = false;   // the console user; root
 enum { kIOClientPrivilegeAdministrator, kIOClientPrivilegeConsoleUser };
 struct IOUserClient {
-  static IOReturn clientHasPrivilege(int, int what) { return gPrivileged && what == kIOClientPrivilegeConsoleUser ? kIOReturnSuccess : kIOReturnNotPrivileged; }
+  static IOReturn clientHasPrivilege(int, int what) { return (gPrivileged && what == kIOClientPrivilegeConsoleUser) || (gRoot && what == kIOClientPrivilegeAdministrator) ? kIOReturnSuccess : kIOReturnNotPrivileged; }
 };
 static int current_task() { return 0; }
 
@@ -190,9 +221,11 @@ struct Panel {
 };
 
 // ------------------------------------------------------------------------------------------------------------------- the driver
-static constexpr const stylus::PenCalibration &kUnitPenCalibration = pensynthetic::kCalibration;
 static constexpr const char *kPenScanProperty = "PianoPenScan", *kPenInUseProperty = "PianoPenInUse";
 static struct { uint32_t level = 2, trace = 0, rotate = 1, baseline = 1, mode = 2, injectMs = 8; } gArgs;
+
+static const stylus::PenCalibration kUnitPenCalibration = pensynthetic::kCalibration, kNoPen{};
+static bool kUnitPenCalibrationPresent = true;   // false: our packages' driver, no numbers built in
 
 class PianoPenService : public IOHIDEventService {
   static constexpr uint32_t kPageAppleVendor = 0xff00, kUsageNXEvent = 0x17;
@@ -209,7 +242,7 @@ public:
 struct PianoTouch : IOService {
   enum class BusKind : uint8_t { none, geni, gpio };
   BusKind fBus = BusKind::geni;
-  IOLock locks[3];
+  IOLock locks[4];
   IOLock *fInjectLock = &locks[0], *fScreenLock = &locks[1], *fPenLock = &locks[2];
   InjectScript scripts[2] = {};
   InjectScript *fInjectNext = &scripts[0], *fInjectPlay = &scripts[1];
@@ -254,6 +287,9 @@ struct PianoTouch : IOService {
   const char *fRotationSource = "none";
   struct { bool ok = true; void mask() {} } fPin;
   stylus::StylusStream fStylus;
+  PanelNumbers *fNumbers = nullptr, *volatile fNumbersNext = nullptr;
+  IOLock *fNumbersLock = &locks[3];
+  int fPanel = kPanelBoe;
   stylus::PenInput fPen{kUnitPenCalibration};
   stylus::PenPanel fPenPanel;
   stylus::PenScan fPenScan;
@@ -267,9 +303,11 @@ struct PianoTouch : IOService {
   Panel panel;
   MatrixConfig mc;
   int display = 1;
-  unsigned wakes = 0, downloads = 0, tips = 0;   // tips: the touches down in the last report
+  unsigned downloads = 0, tips = 0;   // tips: the touches down in the last report
+  std::atomic<unsigned> wakes{0};
 
   bool inputQuiescing() const { return false; }
+  bool liveContact() const;
   void wakeWorker() { ++wakes; }
   int displayState(uint64_t) const { return display; }
   void burst(uint64_t, bool, bool) {}
@@ -299,6 +337,9 @@ struct PianoTouch : IOService {
 
   bool startScanning();
   IOReturn setProperties(OSObject *properties) override;
+  IOReturn numbersFrom(OSData *data);
+  void takeNumbers(MatrixConfig &mc);
+  void publishPen();
   void contacts(uint64_t now);
   void touches(uint64_t now);
   void lost(uint64_t now);
@@ -370,8 +411,14 @@ struct Rig {
   pensynthetic::Random random{0x1234567};
   uint16_t counter = 0;
 
-  explicit Rig(bool learned = true)
+  explicit Rig(bool learned = true, bool numbers = true)
   {
+    if (!numbers) {   // our packages' driver: none built in
+      kUnitPenCalibrationPresent = false;
+      t.fPen.recalibrate(kNoPen);
+      t.fPenService = nullptr;
+      t.publishPen();
+    }
     gEvents.clear();
     gTickles = 0;
     gPrivileged = true;
@@ -390,10 +437,18 @@ struct Rig {
       for (unsigned i = 0; i < kProbeFrames + kRefFrames; ++i) fingers({});
     CHECK(!learned || t.fMatrix->haveReference);
   }
-  // One pass of the frame thread (serve): the power, the scan, a frame when there is one, the pen that stopped.
+  ~Rig()
+  {
+    if (t.fPenService != &t.service) delete t.fPenService;
+    for (PanelNumbers *n : {t.fNumbers, t.fNumbersNext})
+      if (n) IOFreeData(n, sizeof(PanelNumbers));
+    kUnitPenCalibrationPresent = true;
+  }
+  // One pass of the frame thread (serve): root's numbers, the power, the scan, a frame when there is one, the pen that stopped.
   FrameResult pass(const penfixture::FrameBytes *burst, unsigned ms = 4)
   {
     gNow += ms;
+    t.takeNumbers(t.mc);
     t.powerStep(t.fPower.step(false, t.display), t.mc, gNow);
     t.penStep();
     FrameResult result = FrameResult::usable;
@@ -909,8 +964,295 @@ static void testVirtualTrackpadSwitch()
   CHECK(nativeIdle(r.t.fNative) && nativeBalanced(r.t.fNative));
 }
 
-int main()
+// ------------------------------------------------------------------------------------------------ the panel's numbers from root
+// PanelNumbers.h's form, written here a second time.
+static void put(std::vector<uint8_t> &out, int32_t v) { for (int s = 0; s < 32; s += 8) out.push_back(uint8_t(uint32_t(v) >> s)); }
+static std::vector<uint8_t> seal(std::vector<uint8_t> f)
 {
+  put(f, int32_t(numbersCrc(f.data(), f.size())));
+  return f;
+}
+static std::vector<uint8_t> packed(const PanelNumbers &n)
+{
+  std::vector<uint8_t> f;
+  for (char c : std::string("PianoTN1")) f.push_back(uint8_t(c));
+  put(f, 1);
+  put(f, n.hasPen ? 988 : 448);
+  put(f, n.fingers.projectVendorId);
+  put(f, n.hasPen);
+  for (int32_t v : n.fingers.rowMap) put(f, v);
+  for (int32_t v : n.fingers.columnMap) put(f, v);
+  for (int32_t v : {n.fingers.rowMaximum, n.fingers.columnMaximum, n.fingers.edgeBase, n.fingers.edgeSize, n.fingers.edgeGain}) put(f, v);
+  if (n.hasPen) {
+    const stylus::PenCalibration &c = n.pen;
+    put(f, c.coordinate_resolution);
+    for (int32_t v : c.mapping_40) put(f, v);
+    for (int32_t v : c.mapping_60) put(f, v);
+    for (int32_t v : c.coordinate_differences) put(f, v);
+    for (int32_t v : c.tilt_angles) put(f, v);
+    for (int32_t v : {int32_t(c.calibration_enabled), c.calibration_threshold, c.calibration_rate, c.tip_slope_40, c.tip_slope_60,
+                      c.edge_40_left, c.edge_40_right, c.edge_60_left, c.edge_60_right, c.edge_limit_40_left, c.edge_limit_40_right,
+                      c.edge_limit_60_left, c.edge_limit_60_right, c.up_threshold, c.ring_threshold, c.kalman_q_min, c.kalman_q_max,
+                      c.kalman_lambda_min, c.kalman_lambda_max, c.first_lock_dis, c.stable_lock_dis, c.move_lock_dis}) put(f, v);
+  }
+  return seal(f);
+}
+// Made up: electrodes SHIFT pixels further than even ones, so that two deliveries can be told apart.
+static PanelNumbers someNumbers(int shift = 0, bool pen = true, int vendor = kVendorBoe)
+{
+  PanelNumbers n{};
+  n.fingers = {true, {}, {}, 21360, 32000, 2700, 600, 4350, vendor, -1};
+  for (int i = 0; i < 40; ++i) n.fingers.rowMap[i] = 27 + 53 * i + shift;
+  for (int i = 0; i < 60; ++i) n.fingers.columnMap[i] = 25 + 53 * i + shift;
+  if ((n.hasPen = pen)) {
+    n.pen = pensynthetic::kCalibration;
+    for (int32_t &v : n.pen.mapping_40) v += shift;
+    for (int32_t &v : n.pen.mapping_60) v += shift;
+  }
+  return n;
+}
+static bool same(const PanelNumbers &a, const PanelNumbers &b) { return packed(a) == packed(b); }
+static IOReturn deliver(PianoTouch &t, std::vector<uint8_t> bytes)
+{
+  OSData data{std::move(bytes)};
+  OSDictionary d;
+  d.all["PianoTouchNumbers"] = &data;
+  return t.setProperties(&d);
+}
+
+static void testNumbersForm(const char *file)
+{
+  PanelNumbers n;
+  for (bool pen : {true, false})
+    for (int vendor : {kVendorBoe, kVendorCsot}) {
+      const PanelNumbers want = someNumbers(1, pen, vendor);
+      const auto f = packed(want);
+      CHECK(f.size() == (pen ? kNumbersPenBytes : kNumbersBytes) && !readNumbers(f.data(), f.size(), n) && same(n, want) && n.hasPen == pen);
+      // Cut or longer by any amount, and every single bit turned: not taken.
+      for (size_t bytes = 0; bytes < f.size(); ++bytes) {
+        const std::vector<uint8_t> cut(f.begin(), f.begin() + long(bytes));
+        CHECK(readNumbers(cut.data(), cut.size(), n));
+      }
+      auto more = f;
+      more.resize(f.size() + 4);
+      CHECK(readNumbers(more.data(), more.size(), n));
+      for (size_t bit = 0; bit < 8 * f.size(); ++bit) {
+        auto turned = f;
+        turned[bit / 8] ^= uint8_t(1u << bit % 8);
+        CHECK(readNumbers(turned.data(), turned.size(), n));
+      }
+    }
+  CHECK(readNumbers(nullptr, 0, n));
+  // Whole, with a right checksum, and wrong.
+  auto refused = [&](auto change) {
+    PanelNumbers w = someNumbers();
+    change(w);
+    const auto f = packed(w);
+    CHECK(readNumbers(f.data(), f.size(), n));
+  };
+  refused([](PanelNumbers &w) { w.fingers.projectVendorId = 5; });
+  refused([](PanelNumbers &w) { w.fingers.rowMap[5] = w.fingers.rowMap[4]; });
+  refused([](PanelNumbers &w) { w.fingers.rowMap[0] = -1; });
+  refused([](PanelNumbers &w) { w.fingers.columnMap[59] = 3200; });
+  refused([](PanelNumbers &w) { w.fingers.columnMap[59] = INT32_MAX; });
+  refused([](PanelNumbers &w) { w.fingers.rowMaximum = 40000; });
+  refused([](PanelNumbers &w) { w.fingers.edgeSize = 10680; });
+  refused([](PanelNumbers &w) { w.fingers.edgeBase = 0; });
+  refused([](PanelNumbers &w) { w.fingers.edgeGain = INT32_MAX; });
+  refused([](PanelNumbers &w) { w.pen.mapping_40[39] = 2136; });
+  refused([](PanelNumbers &w) { w.pen.mapping_60[7] = w.pen.mapping_60[6]; });
+  refused([](PanelNumbers &w) { w.pen.coordinate_differences[0] = 1; });
+  refused([](PanelNumbers &w) { w.pen.tilt_angles[2] = w.pen.tilt_angles[1]; });
+  refused([](PanelNumbers &w) { w.pen.tip_slope_60 = 16; });
+  refused([](PanelNumbers &w) { w.pen.calibration_threshold = -1; });
+  refused([](PanelNumbers &w) { w.pen.calibration_rate = 0; });
+  refused([](PanelNumbers &w) { w.pen.coordinate_resolution = 1001; });
+  refused([](PanelNumbers &w) { w.pen.kalman_q_min = 0; });
+  refused([](PanelNumbers &w) { w.pen.edge_40_left = INT32_MIN; });
+  // Any word anything: what is accepted all the same must do no harm to the decoder and the solver (UBSan).
+  pensynthetic::Random random{0x5eed5eed};
+  unsigned accepted = 0;
+  for (int i = 0; i < 4000; ++i) {
+    auto f = packed(someNumbers());
+    f.resize(f.size() - 4);
+    const size_t at = 4 * size_t(4 + random.upTo(int(f.size() / 4) - 4));
+    const uint32_t v = random.upTo(2) ? random.next() : uint32_t(random.upTo(4000) - 500);
+    for (int b = 0; b < 4; ++b) f[at + size_t(b)] = uint8_t(v >> 8 * b);
+    f = seal(f);
+    if (readNumbers(f.data(), f.size(), n)) continue;
+    ++accepted;
+    stylus::PenInput pen{n.pen};
+    for (int k = 0; k < 3; ++k) {
+      const Planes planes = pensynthetic::pen(random.upTo(2136), random.upTo(3200), 20, 30, 4000, 2500, 20, random);
+      const auto burst = penfixture::stylusFrame(0, &planes);
+      stylus::StylusFrameInfo info;
+      CHECK(stylus::parseStylusFrame(burst.data() + kTransportBytes, burst.size() - kTransportBytes, info));
+      pen.frame(burst.data() + kTransportBytes, info, 100, 0, 1, {false, true}, 0, 500, [](const stylus::PenEvent &) {});
+    }
+  }
+  CHECK(accepted > 200);
+  // The file the generator and the installer write (run-pen-delivery-host.sh has it made): the same form, the pen's numbers in order.
+  if (file) {
+    std::ifstream in(file, std::ios::binary);
+    const std::vector<uint8_t> f((std::istreambuf_iterator<char>(in)), {});
+    const char *why = readNumbers(f.data(), f.size(), n);
+    CHECK(!why && packed(n) == f && n.hasPen);
+    CHECK(n.fingers.rowMap[1] == 79 && n.fingers.columnMap[59] == 3154 && n.fingers.edgeGain == 4350 && n.fingers.invertY == -1);
+    CHECK(n.pen.coordinate_resolution == 3 && n.pen.calibration_enabled && n.pen.calibration_threshold == 9 && n.pen.edge_40_left == -5 &&
+          n.pen.edge_40_right == 14 && n.pen.up_threshold == 21 && n.pen.move_lock_dis == 29);
+  }
+}
+
+// The driver of our packages and then root's delivery: the pen connected before it writes after it, and the fingers land on the electrodes
+// as they are, with the axes as they were.
+static void testNumbersDelivered()
+{
+  gRoot = false;
+  Rig r(true, false);
+  r.t.mc.flipY = r.t.fMatrix->cfg.flipY = true;   // as serve() has it on both panels
+  r.t.fPenPanel = {false, true};
+  SInt32 score = 0;
+  CHECK(r.pen.probe(&r.interface, &score) == &r.pen && r.pen.start(&r.interface));   // taken from macOS's keyboard driver all the same
+  for (int i = 0; i < 3; ++i) r.pass(nullptr);
+  CHECK(!r.t.fPenService && r.t.panel.commands.empty() && !r.t.properties.count(kPenScanProperty));
+  r.at(1068, 1600);
+  CHECK(r.kinds().empty());
+  auto place = [&](unsigned row, unsigned col) {
+    for (int i = 0; i < 4; ++i) r.fingers({{row, col}});
+    CHECK(r.t.fMatrix->pointCount == 1);
+    const std::pair<int, int> at{r.t.fMatrix->points[0].x, r.t.fMatrix->points[0].y};
+    for (int i = 0; i < 6; ++i) r.fingers({});
+    return at;
+  };
+  const Peak spots[] = {{1, 1}, {1, 58}, {38, 1}, {38, 58}, {20, 30}};
+  std::vector<std::pair<int, int>> linear;
+  for (const Peak &s : spots) linear.push_back(place(s.row, s.col));
+  CHECK(!r.t.fMatrix->calibrated);
+
+  const PanelNumbers first = someNumbers(), second = someNumbers(3);
+  CHECK(deliver(r.t, packed(first)) == kIOReturnNotPrivileged && !r.t.fNumbersNext);   // the console user is not root
+  gRoot = true;
+  OSDictionary odd;
+  OSBoolean notData{true};
+  odd.all["PianoTouchNumbers"] = &notData;
+  CHECK(r.t.setProperties(&odd) == kIOReturnBadArgument);
+  auto damaged = packed(first);
+  damaged[100] ^= 4;
+  CHECK(deliver(r.t, damaged) == kIOReturnBadArgument && gLastNote.find("checksum") != std::string::npos);
+  CHECK(deliver(r.t, packed(someNumbers(0, true, kVendorCsot))) == kIOReturnSuccess);   // the other panel's
+  r.pass(nullptr);
+  CHECK(!r.t.fNumbersNext && !r.t.mc.cal && !r.t.fPenService && gLastNote.find("CSOT panel, this one is BOE") != std::string::npos);
+
+  // With a finger down nothing changes until it is gone; what root sent last is what is taken.
+  for (int i = 0; i < 4; ++i) r.fingers({{20, 30}});
+  const unsigned wakes = r.t.wakes;
+  CHECK(deliver(r.t, packed(second)) == kIOReturnSuccess && deliver(r.t, packed(first)) == kIOReturnSuccess && r.t.wakes == wakes + 2);
+  r.fingers({{20, 30}});
+  CHECK(r.t.fNumbersNext && !r.t.fMatrix->calibrated);
+  for (int i = 0; i < 6; ++i) r.fingers({});
+  CHECK(!r.t.fNumbersNext && r.t.fMatrix->calibrated && r.t.mc.cal == &r.t.fNumbers->fingers && same(*r.t.fNumbers, first));
+  CHECK(r.t.fPenService && r.t.fPenScan.applied && r.t.panel.scanning && r.t.panel.model == 1 && r.inUse());
+  for (size_t i = 0; i < linear.size(); ++i) {
+    const auto [x, y] = place(spots[i].row, spots[i].col);
+    const Calibration &c = first.fingers;
+    CHECK(std::abs(x - linear[i].first) <= 40 && std::abs(y - linear[i].second) <= 40);   // some pixels, never the other side
+    if (spots[i].row == 20) CHECK(std::abs(x - c.columnMap[30]) <= 1 && std::abs(y - (2135 - c.rowMap[20])) <= 1);
+  }
+  r.stroke();
+  // Delivered or built in: the same pen in the same place, between two electrodes.
+  std::vector<NXEventExt> late, builtIn;
+  Rig other(true, false), whole;
+  CHECK(deliver(other.t, packed(first)) == kIOReturnSuccess);
+  for (Rig *one : {&other, &whole}) {
+    gPenTouch = &one->t;
+    one->connect();
+    for (int i = 0; i < 6; ++i) one->at(1083, 1622, 20, 30);
+    one->kinds(one == &other ? &late : &builtIn);
+  }
+  CHECK(late.size() == 7 && builtIn.size() == 7);
+  for (size_t i = 0; i < late.size(); ++i)
+    CHECK(late[i].payload.location.x == builtIn[i].payload.location.x && late[i].payload.location.y == builtIn[i].payload.location.y);
+  gPenTouch = &r.t;
+  // A second delivery while the pen writes waits until it has left; it is then used, by the same service.
+  PianoPenService *const service = r.t.fPenService;
+  CHECK(deliver(r.t, packed(second)) == kIOReturnSuccess);
+  r.at(1068, 1600);
+  CHECK(r.t.fNumbersNext && same(*r.t.fNumbers, first));
+  r.empty();
+  r.pass(nullptr);
+  CHECK(!r.t.fNumbersNext && same(*r.t.fNumbers, second) && r.t.fPenService == service);
+  r.kinds();
+  r.stroke();
+  r.empty();
+  r.kinds();
+  // Fingers only: the pen keeps what it has.
+  CHECK(deliver(r.t, packed(someNumbers(1, false))) == kIOReturnSuccess);
+  r.pass(nullptr);
+  CHECK(r.t.fNumbers->hasPen && r.t.fNumbers->pen.mapping_40[0] == second.pen.mapping_40[0] && r.t.fNumbers->fingers.rowMap[0] == 28);
+  // Sent while the display is off: taken then, and there after the controller was loaded again.
+  r.t.display = 0;
+  r.pass(nullptr);
+  CHECK(deliver(r.t, packed(first)) == kIOReturnSuccess);
+  r.pass(nullptr);
+  r.t.panel.scanning = r.t.panel.keeps = false;
+  r.t.display = 1;
+  r.pass(nullptr);
+  for (unsigned i = 0; i < kProbeFrames + kRefFrames; ++i) r.fingers({});
+  CHECK(r.t.downloads == 1 && r.t.fMatrix->calibrated && same(*r.t.fNumbers, first) && r.t.mc.flipY && r.t.fMatrix->cfg.flipY);
+  const auto [x, y] = place(20, 30);
+  CHECK(std::abs(x - first.fingers.columnMap[30]) <= 1 && std::abs(y - (2135 - first.fingers.rowMap[20])) <= 1);
+  r.stroke();
+  gRoot = false;
+}
+
+// Root's process against the frame thread (run-pen-delivery-host.sh builds this with ThreadSanitizer too): whatever the order, the thread
+// has one delivery whole, and every block is freed.
+static void testNumbersRace()
+{
+  const int before = gBlocks;
+  {
+    Rig r(true, false);
+    gRoot = true;
+    gNotes = false;
+    const PanelNumbers a = someNumbers(), b = someNumbers(3);
+    std::atomic<bool> done{false};
+    std::atomic<unsigned> sent{0};
+    auto root = [&](unsigned from) {
+      const auto fa = packed(a), fb = packed(b), broken = std::vector<uint8_t>(fa.begin(), fa.end() - 8);
+      for (unsigned i = from; i < 3000; ++i) {
+        const IOReturn want = i % 5 == 4 ? kIOReturnBadArgument : kIOReturnSuccess;
+        sent += deliver(r.t, i % 5 == 4 ? broken : i & 1 ? fa : fb) == want;
+      }
+    };
+    std::thread one(root, 0u), two(root, 1u), both([&] { one.join(); two.join(); done = true; });
+    unsigned taken = 0, torn = 0, n = 0;
+    bool last = false;
+    do {
+      last = done;
+      const bool had = r.t.fNumbers;
+      if (n++ % 3) r.fingers({}); else r.pass(nullptr);
+      taken += r.t.fNumbers && !had;
+      torn += r.t.fNumbers && !same(*r.t.fNumbers, a) && !same(*r.t.fNumbers, b);
+    } while (!last);
+    both.join();
+    r.pass(nullptr);
+    gNotes = true;
+    CHECK(sent == 5999 && taken == 1 && !torn && !r.t.fNumbersNext && r.t.fMatrix->calibrated);
+    gRoot = false;
+  }
+  CHECK(gBlocks == before);
+}
+
+int main(int argc, char **argv)
+{
+  if (argc > 1 && !strcmp(argv[1], "race")) {
+    testNumbersRace();
+    printf("pen_delivery_host race: %u checks, %u failures\n", checks, failures);
+    return failures != 0;
+  }
+  testNumbersForm(argc > 1 ? argv[1] : nullptr);
+  testNumbersDelivered();
+  testNumbersRace();
   testConnection();
   testAllowed();
   testHover();

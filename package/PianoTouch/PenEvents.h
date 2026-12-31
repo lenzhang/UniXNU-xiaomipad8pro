@@ -135,6 +135,7 @@ public:
   }
   // The frames before and after are not of one stream: a sleep, the controller's restart, another connection.
   void restart() { solver.reset(); }
+  void recalibrate(const PenCalibration &calibration) { solver.recalibrate(calibration); }
 
   PenRange range;
   uint32_t frames = 0, releases = 0;

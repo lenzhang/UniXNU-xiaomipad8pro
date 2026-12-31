@@ -9,8 +9,11 @@ never a value of the unit's maps.
 import copy
 import importlib.util
 import json
+import struct
+import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -105,6 +108,26 @@ with tempfile.TemporaryDirectory() as tmp:
     bad_pen({'calibration_enabled': 1}, 'a number for a flag')
     bad_pen({'kalman_q_min': 0}, 'a zero divisor')
     bad_pen({'move_lock_dis': None}, 'a missing number')
+    bad_pen({'coordinate_resolution': 1001}, 'a resolution past the driver\'s')
+    # The form for the running driver (PanelNumbers.h; read by tests/pen_delivery_host.cpp): head, words in order, checksum; no orientation.
+    for with_pen, size in ((got, 988), (None, 448)):
+        data = gen.pack(cal, with_pen)
+        words = struct.unpack(f'<{(size - 8) // 4}i', data[8:])
+        check(len(data) == size and data[:8] == b'PianoTN1' and words[:4] == (1, size, 26, int(bool(with_pen))) and
+              list(words[4:44]) == cal['row_map'] and list(words[44:104]) == cal['column_map'] and
+              struct.unpack('<I', data[-4:])[0] == zlib.crc32(data[:-4]), f'the packed form of {size} bytes')
+    check(gen.pack(dict(cal, invert_y=1), got) == gen.pack(cal, got), 'invert_y is not packed')
+    try:
+        gen.pack(dict(cal, project_vendor_id=-1), None)
+        check(False, 'packed without a panel')
+    except ValueError:
+        pass
+    packed = Path(tmp) / 'numbers.bin'
+    for doc, size in ((dict(synthetic, m80p=pen), 988), (dict(synthetic, m80p=dict(pen, kalman_q_min=0)), 448)):   # a bad pen costs the pen only
+        packed.unlink(missing_ok=True)
+        done = subprocess.run([sys.executable, gen.__file__, '--numbers', packed, write(doc)], capture_output=True, text=True)
+        check(done.returncode == 0 and packed.stat().st_size == size and packed.stat().st_mode & 0o777 == 0o600, f'--numbers {size}')
+        check(not any(str(v) in done.stderr for v in (cal['row_map'][3], cal['column_map'][9])), 'no number in the status line')
     doc = copy.deepcopy(synthetic)
     doc['invert_y'] = True
     check(gen.load(write(doc))['invert_y'] == 1, 'invert_y override')
@@ -130,4 +153,4 @@ else:
 if failures:
     print(f'calibration generator tests: {failures} FAILED')
     sys.exit(1)
-print('PASS: calibration generator (synthetic, 13 invalid kinds, fallback header, the Y override, the pen and 8 invalid kinds of it)')
+print('PASS: calibration generator (synthetic, 13 invalid kinds, fallback header, the Y override, the pen and 9 invalid kinds of it, the packed form)')

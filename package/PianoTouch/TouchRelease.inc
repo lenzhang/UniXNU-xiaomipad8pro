@@ -57,6 +57,8 @@ void PianoTouch::releaseTouch()
     r->va = 0;
   }
   freeFrameBuffers();
+  if (fNumbers) IOFreeData(fNumbers, sizeof(PanelNumbers));
+  fNumbers = nullptr;
 }
 
 void PianoTouch::stop(IOService *provider)

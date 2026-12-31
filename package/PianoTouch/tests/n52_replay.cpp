@@ -11,6 +11,7 @@
 #include "TouchNative.h"
 #include "TouchTrackpad.h"
 #include "TouchInject.h"
+#include "PanelNumbers.h"
 #include "PenEvents.h"
 #include "../common/PianoIrq.h"
 #include <cerrno>
@@ -76,9 +77,10 @@ static void note(const char *, ...) __attribute__((format(printf, 1, 2)));
 static void note(const char *, ...) {}
 static void append(char *, size_t, size_t &, const char *, ...) {}
 static const char *hex(const uint8_t *, unsigned, char *, size_t) { return ""; }
-static bool kUnitCalibrationPresent = false;
+[[maybe_unused]] static bool kUnitCalibrationPresent = false;
 static Calibration kUnitCalibration{};
 static int kUnitInvertYOverride = -1;
+struct OSData;
 static bool opened, latched, high, race, early, broken;
 static unsigned opens, waits, samples, arms, writes, fullDuplex, rxOnly, idleResets;
 static uint32_t generationCount;
@@ -256,6 +258,7 @@ struct PianoPenService {
     void post(const stylus::PenEvent &) {}
 };
 static constexpr stylus::PenCalibration kUnitPenCalibration{};
+[[maybe_unused]] static constexpr bool kUnitPenCalibrationPresent = false;
 constexpr const char *kPenScanProperty = "PianoPenScan", *kPenInUseProperty = "PianoPenInUse";
 namespace pianoperf {
 [[maybe_unused]] constexpr unsigned kTouch = 0;
@@ -310,6 +313,9 @@ bool PianoTouch::geniUp() {
 bool PianoTouch::sendNative(const uint8_t *, const NativeSource &) { __atomic_add_fetch(&fNativeSent, 1u, __ATOMIC_RELAXED); return true; }
 bool PianoTouch::sendTrackpad(const TrackpadFrame &, uint64_t, NativeOrigin) { __atomic_add_fetch(&fMtSent, 1u, __ATOMIC_RELAXED); return true; }
 void PianoTouch::playInject(const MatrixConfig &) { abort(); }
+#if N52_CURRENT
+void PianoTouch::publishPen() {}
+#endif
 
 static unsigned failures, passed;
 static void check(const char *what, bool result) {
@@ -766,8 +772,24 @@ static void replay(Scenario scenario) {
         case startupError: abort();
         }
     };
+#if N52_CURRENT
+    if (scenario == wake) {   // root's numbers of the panel, sent before the frame thread served: still there after the sleep and the reload
+        t.fNumbersLock = IOLockAlloc();
+        t.fNumbersNext = static_cast<PanelNumbers *>(IOMallocZeroData(sizeof(PanelNumbers)));
+        Calibration &c = t.fNumbersNext->fingers = {true, {}, {}, 21360, 32000, 2700, 600, 4350, kVendorCsot, -1};
+        for (int i = 0; i < 40; ++i) c.rowMap[i] = 27 + 53 * i;
+        for (int i = 0; i < 60; ++i) c.columnMap[i] = 25 + 53 * i;
+    }
+#endif
     try { t.run(); } catch (EndPass &) { stopped = true; }
     assert(stopped == (scenario != startupError));
+#if N52_CURRENT
+    if (scenario == wake) {
+        check("the panel's numbers taken once and kept through the sleep and the reload", !t.fNumbersNext && t.fMatrix->calibrated &&
+              t.fNumbers && t.fMatrix->cfg.cal == &t.fNumbers->fingers && t.fMatrix->cfg.flipY && !t.fMatrix->cfg.flipX);
+        IOLockFree(t.fNumbersLock);
+    }
+#endif
     t.fPenService = nullptr;
     IOLockFree(t.fPenLock);
     t.fPenLock = nullptr;

@@ -11,15 +11,15 @@
 //     of its positive 3 x 3 neighbourhood (1/1024 node), widened toward a stronger neighbour's side (centroidWindow, new here);
 //   - the contact nearest the last one (within 400 px) while touching, else the strongest peak;
 //   - panel position: X along the 60 columns (3200 px), Y along the 40 rows (2136 px).
-// The position, with this unit's calibration (Calibration, generated at build time from the private Ubuntu file, never committed):
+// The position, with this unit's calibration (Calibration, from this tablet's own Android: PanelNumbers.h; never committed):
 // piano-thp's (xiaomipad-8pro-mainline device/piano-thp, Apache-2.0, "Modified from xiaomi-sheng-thp by ianchb"; UPSTREAM)
 // domainContact over the peak's 3 x 3 nodes (here centroidWindow's): the average of column_map / row_map (electrode centres,
 // pixels x 10) weighted by max(delta - 25, 0), rounded; then mapEdgeAxis on each axis (the edge stretch: edge_size, edge_gain /
 // edge_base; Y with its low edge bias), then the orientation, then / 10 to pixels. Without one: linear over the matrix (node
 // centres at (i + 1/2) / n).
-// Orientation (piano-thp orientation.hpp, MIT): X never flipped; Y as processor Y on a BOE panel, reversed on a CSOT one, unless
-// the calibration says otherwise (invert_y) or the build gives this unit's own (PIANO_TOUCH_INVERT_Y, before both); the caller
-// picks flipX / flipY (PianoTouch.cpp: piano-touch-flip=auto).
+// Orientation (piano-thp orientation.hpp, MIT): X never flipped; Y reversed on both panels, unless a calibration built in says
+// otherwise (invert_y) or the build gives this unit's own (PIANO_TOUCH_INVERT_Y, before both); the numbers root delivers never
+// change it. The caller picks flipX / flipY (PianoTouch.cpp: piano-touch-flip=auto).
 // The tip on top: down after `confirm` frames in a row with a contact (ShengNovatekTouch confirms on the second scan), up after
 // `hold` frames in a row without one, so a single noisy frame neither clicks nor breaks a drag.
 // Every contact of the frame as well (points, new for the multi-contact tracker TouchTrack.h): the peaks down to lowPercent of the
@@ -201,6 +201,13 @@ inline void matrixReset(Matrix &m, const MatrixConfig &cfg)
   m.cfg = cfg;
   m.refType = -1;
   m.calibrated = cfg.cal && calibrationValid(*cfg.cal);
+}
+
+// Another calibration between two frames, no contact on the glass: what was learned of the frames stays.
+inline void matrixCalibrate(Matrix &m, const Calibration *cal)
+{
+  m.cfg.cal = cal;
+  m.calibrated = cal && calibrationValid(*cal) && (!m.nodes || (m.rows == 40 && m.cols == 60));
 }
 
 // Keep the learned frame type and geometry across a controller SRAM reload, while discarding the

@@ -309,6 +309,7 @@ void PianoTouch::serve()
     // Both generations precede the drain. Pin::wait checks them again
     // after registering the wait, closing the arm/block race.
     const uint32_t control = fWake.now(), edge = fPin.gen();
+    takeNumbers(mc);
     bool armed = false;
     const uint32_t wait = serviceStep(mc, armed);
     const uint64_t now = nowMs();

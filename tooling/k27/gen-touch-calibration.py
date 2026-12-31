@@ -3,6 +3,11 @@
 """Generate PianoTouch's calibration header from this unit's Ubuntu touchscreen calibration (or the linear-map fallback).
 
     gen-touch-calibration.py --out HEADER [--name kUnit] [--invert-y env|none|0|1] [--none | CALIBRATION.json]
+    gen-touch-calibration.py --numbers FILE CALIBRATION.json
+
+--numbers writes the same checked numbers in the form the running driver takes them (pack; package/PianoTouch/PanelNumbers.h): what the
+installer puts on the EFI partition of each tablet out of its own Android (tooling/installer/panel_numbers.py). That file holds the
+vendor's numbers like the header, and stays on the tablet. The Y orientation is not in it.
 
 CALIBRATION.json defaults to PIANO_TOUCH_CALIBRATION from the environment or ~/.config/piano/env (the private file that
 xiaomipad-8pro-mainline tools/extract-thp-calibration.py makes from the vendor piano_nova_<panel>_thp_config.ini). It is checked
@@ -22,7 +27,9 @@ import argparse
 import hashlib
 import json
 import os
+import struct
 import sys
+import zlib
 from pathlib import Path
 
 ROWS, COLUMNS, UNITS = 40, 60, 10
@@ -151,7 +158,24 @@ def load_pen(path):
                 'kalman_lambda_min', 'kalman_lambda_max'):
         if out[key] <= 0:
             raise ValueError(f'm80p {key}: not positive')
+    if out['coordinate_resolution'] > 1000:
+        raise ValueError('m80p coordinate_resolution: out of range')
     return out
+
+
+NUMBERS_MAGIC, NUMBERS_VERSION = b'PianoTN1', 1
+
+
+def pack(cal, pen):
+    """The checked numbers (load, load_pen) as PanelNumbers.h reads them. Raises ValueError for a file that does not name its panel."""
+    if cal['project_vendor_id'] not in PANELS:
+        raise ValueError('project_vendor_id is of no known panel')
+    words = [*cal['row_map'], *cal['column_map'], *(cal[k] for k in ('row_maximum', 'column_maximum', 'edge_base', 'edge_size', 'edge_gain'))]
+    for key, count in PEN_FIELDS if pen else ():
+        words += pen[key] if count > 1 else [int(pen[key])]
+    data = struct.pack(f'<{len(words)}i', *words)
+    head = NUMBERS_MAGIC + struct.pack('<4I', NUMBERS_VERSION, 24 + len(data) + 4, cal['project_vendor_id'], 1 if pen else 0)
+    return head + data + struct.pack('<I', zlib.crc32(head + data))
 
 
 def pen_lines(pen, name):
@@ -184,13 +208,32 @@ def header(cal, sha, name, source, invert=-1, pen=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--out', type=Path, required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument('--out', type=Path)
+    target.add_argument('--numbers', type=Path, help='the numbers of CALIBRATION.json for the running driver')
     parser.add_argument('--name', default='kUnit', help='the generated names\' prefix (kUnit: kUnitCalibration, ...)')
     parser.add_argument('--none', action='store_true', help='no calibration (PIANO_TOUCH_CALIBRATION set empty): the linear map')
     parser.add_argument('--invert-y', choices=('env', 'none', '0', '1'), default='env',
                         help="this unit's Y orientation (env: PIANO_TOUCH_INVERT_Y; none: no override)")
     parser.add_argument('calibration', nargs='?', type=Path)
     args = parser.parse_args()
+    if args.numbers:
+        if not args.calibration:
+            parser.error('--numbers needs CALIBRATION.json')
+        try:
+            cal = load(args.calibration)
+            try:
+                pen = load_pen(args.calibration)
+            except ValueError as error:
+                pen = None
+                print(f'no pen: {error}', file=sys.stderr)
+            data = pack(cal, pen)
+        except ValueError as error:
+            raise SystemExit(f'gen-touch-calibration: {error}')
+        args.numbers.touch(0o600)
+        args.numbers.write_bytes(data)
+        print(f'numbers: {PANELS[cal["project_vendor_id"]]} panel, fingers{" and pen" if pen else ", no pen"}, {len(data)} bytes', file=sys.stderr)
+        return
     path = None if args.none else args.calibration or configured_path()
     cal, sha, pen = None, 'none', None
     if args.none:

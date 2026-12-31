@@ -92,6 +92,7 @@ extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/libkern.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -108,6 +109,7 @@ extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still
 #include "TouchNative.h"
 #include "TouchTrackpad.h"
 #include "Se2Bus.h"
+#include "PanelNumbers.h"
 #include "PianoTouchCalibration.h"   // generated (tooling/k27/gen-touch-calibration.py) into the ignored out/ tree
 #include "SmmuStream.h"
 #include "TouchWake.h"
@@ -718,6 +720,10 @@ class PianoTouch : public IOService {
   // The pen (PenEvents.h). The Bluetooth side (PianoPenReports) fills fPenForce under fPenLock and counts fPenLinks; the frame thread
   // does the rest. fPenAllowed: the user's agent, false while the pen lies on its charger or is turned off (PianoPenScan).
   stylus::StylusStream fStylus;
+  // The panel's numbers from root (PanelNumbers.h), in place of what a private build has built in. fNumbers: in use, the frame thread's
+  // alone. fNumbersNext: the last delivery, checked, under fNumbersLock until the frame thread takes it.
+  PanelNumbers *fNumbers = nullptr, *volatile fNumbersNext = nullptr;
+  IOLock *fNumbersLock = nullptr;
   stylus::PenInput fPen{kUnitPenCalibration};
   stylus::PenPanel fPenPanel;
   stylus::PenScan fPenScan;
@@ -803,6 +809,8 @@ class PianoTouch : public IOService {
   void contacts(uint64_t now);
   void touches(uint64_t now);
   void cancelTouches(uint64_t now);
+  IOReturn numbersFrom(OSData *data);
+  void takeNumbers(MatrixConfig &mc);
   void publishPen();
   void penStep();
   void penFrame(const uint8_t *packet, uint64_t now);
@@ -953,7 +961,7 @@ bool PianoTouch::start(IOService *provider)
   else if (kUnitCalibrationPresent)
     note("calibration: unit file (sha256 %s) INVALID: none (linear map)", kUnitCalibrationSha);
   else
-    note("calibration: none (linear map)");
+    note("calibration: none built in: linear map until this tablet's own numbers come (%s)", kNumbersProperty);
   if (kUnitInvertYOverride >= 0)
     note("orientation: this unit's Y %s by the build (PIANO_TOUCH_INVERT_Y=%d): piano-touch-flip=auto takes it; an explicit "
          "piano-touch-flip still wins", kUnitInvertYOverride ? "reversed" : "as the processor gives it", kUnitInvertYOverride);
@@ -987,6 +995,10 @@ bool PianoTouch::start(IOService *provider)
       note("inject: no memory: no injection");
     }
   }
+  fNumbersLock = IOLockAlloc();
+  // The pen's Bluetooth side from here on, with its numbers or not: a pen that connects before they come must not go to macOS's keyboard
+  // driver, which would keep it.
+  if (gArgs.level >= 2 && (fPenLock = IOLockAlloc())) __atomic_store_n(&gPenTouch, this, __ATOMIC_RELEASE);
   publishPen();
   registerTouchSysctls(this);
   fChip.txBytes = 63 * 1024 + 8;
@@ -1609,12 +1621,13 @@ IOReturn PianoTouch::callPlatformFunction(const OSSymbol *name, bool wait, void 
 
 // The same from user space (IORegistryEntrySetCFProperty): "piano-touch-rotation" = 0/90/180/270, from root or the console user (the
 // rotation agent runs as the logged-in user; a user process can choose only among the four rotations). "PianoPenScan" = false keeps the
-// controller from looking for the pen, true lets it while the pen is connected.
+// controller from looking for the pen, true lets it while the pen is connected. "PianoTouchNumbers": root's alone (numbersFrom).
 IOReturn PianoTouch::setProperties(OSObject *properties)
 {
   OSDictionary *d = OSDynamicCast(OSDictionary, properties);
   OSNumber *degrees = d ? OSDynamicCast(OSNumber, d->getObject(PAT_PROPERTY)) : nullptr;
   OSBoolean *scan = d ? OSDynamicCast(OSBoolean, d->getObject(kPenScanProperty)) : nullptr;
+  if (OSObject *numbers = d ? d->getObject(kNumbersProperty) : nullptr) return numbersFrom(OSDynamicCast(OSData, numbers));
   if (!scan && (!degrees || !gArgs.rotate)) return IOService::setProperties(properties);   // as before this override (unsupported)
   if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess &&
       IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeConsoleUser) != kIOReturnSuccess)
@@ -1626,6 +1639,28 @@ IOReturn PianoTouch::setProperties(OSObject *properties)
   }
   if (degrees->unsigned64BitValue() > 270 || !pat_request(&fRotation, degrees->unsigned32BitValue())) return kIOReturnBadArgument;
   __atomic_store_n(&fRotationSource, "setProperties", __ATOMIC_RELAXED);
+  return kIOReturnSuccess;
+}
+
+// Root's numbers of the panel (PanelNumbers.h), checked here, taken by the frame thread (takeNumbers). The last ones count.
+IOReturn PianoTouch::numbersFrom(OSData *data)
+{
+  if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
+  if (!fNumbersLock) return kIOReturnNotReady;
+  PanelNumbers *n = static_cast<PanelNumbers *>(IOMallocZeroData(sizeof(PanelNumbers)));
+  if (!n) return kIOReturnNoMemory;
+  const char *why = data ? readNumbers(static_cast<const uint8_t *>(data->getBytesNoCopy()), data->getLength(), *n) : "not data";
+  if (why) {
+    note("calibration: numbers NOT taken: %s", why);
+    IOFreeData(n, sizeof(PanelNumbers));
+    return kIOReturnBadArgument;
+  }
+  IOLockLock(fNumbersLock);
+  PanelNumbers *before = fNumbersNext;
+  __atomic_store_n(&fNumbersNext, n, __ATOMIC_RELEASE);
+  IOLockUnlock(fNumbersLock);
+  if (before) IOFreeData(before, sizeof(PanelNumbers));
+  wakeWorker();
   return kIOReturnSuccess;
 }
 
@@ -2077,17 +2112,44 @@ void PianoTouch::cancelTouches(uint64_t now)
 }
 
 // ------------------------------------------------------------------------------------------------------------- the pen's frames
-// From start on, as the touch screen: WindowServer finds the service before the first pen. Without this unit's numbers for the pen there
-// is none, and macOS keeps the pen's Bluetooth device to itself.
-void PianoTouch::publishPen()
+// The numbers of the fitted panel, between two frames and with nothing on the glass, so that no contact jumps; the frame thread. A second
+// delivery is the same. Which way the axes go was decided at the start and stays.
+void PianoTouch::takeNumbers(MatrixConfig &mc)
 {
-  if (gArgs.level < 2) return;
-  if (!kUnitPenCalibrationPresent) {
-    note("pen: this unit's calibration has no numbers for it: no pen");
+  if (!__atomic_load_n(&fNumbersNext, __ATOMIC_ACQUIRE) || liveContact() || fPen.near()) return;
+  IOLockLock(fNumbersLock);
+  PanelNumbers *n = fNumbersNext;
+  __atomic_store_n(&fNumbersNext, nullptr, __ATOMIC_RELEASE);
+  IOLockUnlock(fNumbersLock);
+  const bool boe = n->fingers.projectVendorId == kVendorBoe;
+  if (boe != (fPanel == kPanelBoe)) {
+    note("calibration: numbers NOT taken: they are of the %s panel, this one is %s", boe ? "BOE" : "CSOT", boe ? "CSOT" : "BOE");
+    IOFreeData(n, sizeof(PanelNumbers));
     return;
   }
-  fPenLock = IOLockAlloc();
-  PianoPenService *s = fPenLock ? OSTypeAlloc(PianoPenService) : nullptr;
+  note("calibration: this tablet's own numbers taken (%s panel): fingers%s", boe ? "BOE" : "CSOT", n->hasPen ? " and pen" : ", none for the pen");
+  PanelNumbers *before = fNumbers;
+  if (!n->hasPen && before && before->hasPen) {   // the pen keeps what it has
+    n->pen = before->pen;
+    n->hasPen = true;
+  }
+  fNumbers = n;
+  mc.cal = &n->fingers;
+  matrixCalibrate(*fMatrix, mc.cal);
+  if (n->hasPen) fPen.recalibrate(n->pen);
+  if (before) IOFreeData(before, sizeof(PanelNumbers));
+  if (!fPenService) publishPen();
+}
+
+// With the pen's numbers, from the start on or once they came (takeNumbers). Without them there is no pen: it connects, and never writes.
+void PianoTouch::publishPen()
+{
+  if (!fPenLock) return;
+  if (!kUnitPenCalibrationPresent && !(fNumbers && fNumbers->hasPen)) {
+    note("pen: no numbers of this panel for it: no pen until they come");
+    return;
+  }
+  PianoPenService *s = OSTypeAlloc(PianoPenService);
   if (!s || !s->init() || !s->attach(this)) {
     OSSafeReleaseNULL(s);
   } else if (!s->start(this)) {
@@ -2101,7 +2163,6 @@ void PianoTouch::publishPen()
   fPenService = s;
   setProperty(kPenScanProperty, false);
   setProperty(kPenInUseProperty, false);
-  __atomic_store_n(&gPenTouch, this, __ATOMIC_RELEASE);
 }
 
 // The Bluetooth side: a pen connected or went, one of its reports.
