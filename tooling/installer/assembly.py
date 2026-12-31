@@ -16,7 +16,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import runpy
 import shutil
 import struct
@@ -236,24 +235,7 @@ def missing_bytes(*args, **options):
     return None if None in sizes else sum(sizes)
 
 
-KEPT = 'kept'   # in release.out: what tablet.py keep_downloads() leaves in the ESP's cache, under the cache's own names
-
-
-def apple_name(component):
-    build = macos_release.build()
-    return f'apple/{build}/{transfer.apple_members(build)[1][component]["file"]}'
-
-
-def keep_for_next(release, files):
-    """FILES, {name in the ESP's cache: file}, are left on the tablet for the next version (hard links: they take no memory)."""
-    for name, path in files.items():
-        link = Path(release.out) / KEPT / name
-        link.parent.mkdir(parents=True, exist_ok=True)
-        link.unlink(missing_ok=True)
-        try:
-            os.link(path, link)
-        except OSError:
-            shutil.copyfile(path, link)
+KEPT_MODULES = 'uefi-modules'   # in release.out: what tablet.py keep_modules() leaves on the tablet for the next version
 
 
 def prefetch_uefi(release, cache, progress=None):
@@ -345,7 +327,8 @@ def unpacked(release, cache, work):
         unpack(cache, output, (role,))
     release.status('uefi')
     release_files.uefi(output / 'setup', Path(release.programs) / 'lzma-encode', lambda rows: published(release, cache / 'uefi', rows))
-    keep_for_next(release, {f'uefi/{path.name}': path for path in (cache / 'uefi').glob('*') if re.fullmatch('[0-9a-f]{64}', path.name)})
+    if (cache / 'uefi').is_dir():
+        shutil.copytree(cache / 'uefi', Path(release.out) / KEPT_MODULES, dirs_exist_ok=True)
     return output
 
 
@@ -494,8 +477,6 @@ def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, be
     setup = output / 'setup'
     release.status('programs')
     files, records = programs(release, output, work)
-    if kernelcache:
-        keep_for_next(release, {apple_name('KernelCache'): kernelcache})
     with stock_firmware.stock(release.shell) as reader:
         known = stock_firmware.installed_set(reader)
         kc = collection(output, kernelcache, reader, known, release.status)
@@ -708,9 +689,7 @@ def update(esp, installed, downloads, release):
     shutil.rmtree(work, ignore_errors=True)
     try:
         if system:   # first: nothing else is of use when it is another macOS
-            trusted = {name: transfer.download_member(source, members[name], downloads, fetched, release.mirror) for name in TRUST_CACHES}
-            keep_for_next(release, {apple_name(name): path for name, path in trusted.items()})
-            apple = apple_trust(trusted)
+            apple = apple_trust({name: transfer.download_member(source, members[name], downloads, fetched, release.mirror) for name in TRUST_CACHES})
             system.trust(apple, ())
         archives(release, cache, fetched)
         prefetch_uefi(release, cache, fetched)

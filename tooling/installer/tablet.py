@@ -1583,29 +1583,22 @@ class TabletInstaller(Environment):
         except Exception as error:
             note('boot-flag', target=target, error=str(error)[-200:])
 
-    def keep_downloads(self, root):
-        """What this version was made from that the next one needs too stays in the ESP's cache, 41 MB: the UEFI modules, 175 files of
-        GitHub, and Apple's kernel collection. An update by a computer then needs no network (W-470). Without room, or after a stop, only
-        the download comes back."""
-        kept, cache = self.work / 'assembled' / 'kept', root / ESP_CACHE
-        files = {path.relative_to(kept).as_posix(): path for path in sorted(kept.rglob('*')) if path.is_file()}
+    def keep_modules(self, root):
+        """The UEFI modules this version was built from stay on the ESP, 7.6 MB under their SHA-256: the next version, by a computer or by the
+        tablet's own update, needs no GitHub for them (W-469). Without room, or after a stop, only that download comes back."""
+        modules = [path for path in sorted((self.work / 'assembled' / 'uefi-modules').glob('*')) if re.fullmatch('[0-9a-f]{64}', path.name)]
+        kept = root / ESP_CACHE / 'uefi'
         size = lambda path: path.stat().st_size if path.is_file() else -1
-        for path in sorted((cache / 'apple').rglob('*'), reverse=True):   # another macOS's
-            if path.is_dir():
-                if not any(path.iterdir()):
-                    path.rmdir()
-            elif path.relative_to(cache).as_posix() not in files:
-                path.unlink()
-        new = {name: path for name, path in files.items() if size(path) != size(cache / name)}
+        new = [path for path in modules if size(path) != size(kept / path.name)]
         disk = os.statvfs(root)
-        if 8 + sum(-(-size(path) // disk.f_frsize) for path in new.values()) > disk.f_bavail:
+        if not new or 8 + sum(-(-size(path) // disk.f_frsize) for path in new) > disk.f_bavail:
             return
         try:
-            for name, path in new.items():
-                (cache / name).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, cache / name)   # a torn one fails its SHA-256 and is fetched again
+            kept.mkdir(parents=True, exist_ok=True)
+            for path in new:
+                shutil.copyfile(path, kept / path.name)   # a torn one fails its SHA-256 and is fetched again
         except OSError as error:
-            note('keep-downloads', error=str(error)[-200:])
+            note('keep-modules', error=str(error)[-200:])
 
     def finish(self, start):
         # Before the state goes: a stop in between resumes here. Whether or not this run wrote boot_a, its starts have been counted since
@@ -1615,16 +1608,13 @@ class TabletInstaller(Environment):
         self.boot_note = boot_slot.request(self.channel, self.device(ESP_NAME))
         with self.esp(write=True) as root:
             shutil.rmtree(root / SAVED, ignore_errors=True)
-            # uefi/<sha256> stays: the next version's recipe names nearly the same modules (stage_system.py drops the others). apple/ is
-            # keep_downloads()'s.
+            # uefi/<sha256> stays: the next version's recipe names nearly the same modules (stage_system.py drops the others).
             for path in list((root / ESP_CACHE).glob('*')):
-                if path.is_dir() and path.name not in ('uefi', 'apple'):
+                if path.is_dir() and path.name != 'uefi':
                     shutil.rmtree(path, ignore_errors=True)
                 elif not path.is_dir():
                     path.unlink(missing_ok=True)
-            self.keep_downloads(root)
-            if (root / ESP_CACHE / 'apple').is_dir() and not any((root / ESP_CACHE / 'apple').iterdir()):
-                (root / ESP_CACHE / 'apple').rmdir()
+            self.keep_modules(root)
             if (root / ESP_CACHE).is_dir() and not any((root / ESP_CACHE).iterdir()):
                 (root / ESP_CACHE).rmdir()
             (root / STATE).unlink(missing_ok=True)

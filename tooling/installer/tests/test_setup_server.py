@@ -10,7 +10,7 @@ import threading
 import time
 from unittest import mock
 
-from tablet_files import APPLE_KC, MODULES, Case, Fastboot, Release, Shell, sha, tablet
+from tablet_files import MODULES, Case, Fastboot, Release, Shell, sha, tablet
 import account_recipe
 import boot_slot
 import disks
@@ -903,8 +903,8 @@ class Protocol(Case):
         self.assertIn('CHECK note auto-update-other-build', server.log.text())
         self.assertFalse(auto_path.exists(), 'auto-update.json must be deleted on first consumption')
         kept = {'uefi/' + 'a' * 64} | {'uefi/' + sha(data) for data in MODULES}
-        self.assertEqual({p.relative_to(cache).as_posix() for p in cache.rglob('*') if p.is_file()}, {APPLE_KC} | kept,
-                         'EFI/UniXNU/Cache must be deleted after update, but for what the next version needs')
+        self.assertEqual({p.relative_to(cache).as_posix() for p in cache.rglob('*')}, {'uefi'} | kept,
+                         'EFI/UniXNU/Cache must be deleted after update, but for the UEFI modules')
 
     def test_v100_legacy_shared_partition_direct_upgrade_to_v120_bridges_both_esp_and_shared(self):
         # Simulate a v1.0.0 installed tablet that carries legacy 4 GiB empty shared_data on GPT:
