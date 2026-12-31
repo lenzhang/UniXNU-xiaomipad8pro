@@ -120,8 +120,8 @@ contact work runs **in the kext** (`TouchMatrix.h`, Project-SunUEFI's decoder fo
 | Protocol | trim ID `0e .. .. 32 65 03`; cascade: event buffer 0x11c400, poll info 0x1093d8; reset state 0xa0..0xaf, calibrated 0xa3 | SunUEFI, ShengNovatekTouch | verified on piano by SunUEFI (download, idle frames) |
 | Frame | 257-byte transport block + THP packet (checksum, 40 x 60 int16); BOE payload 5192 B (frame 5449 B); 120 Hz | plan §1; Ubuntu | verified (Ubuntu) |
 | Images | `novatek_nt36532_piano_fw_{boe,csot}.bin`, 245,760 B each (sha256 `b7999389…` / `14b30bb7…`) | xiaomipad-8pro-mainline `firmware/piano-input.json` | verified; both download byte-exact into the host model |
-| Orientation | X along the 60 columns (3200 px), Y along the 40 rows (row-major matrix); BOE: panel Y = processor Y (no flip), CSOT: reversed; X never flipped. **This BOE unit: Y reversed** (the owner at level 2, 2026-11-11; piano's Ubuntu needed a per-device invert_y on it too) | piano-thp `frame.cpp`, `orientation.hpp`; attend1 | verified on the tablet: `PIANO_TOUCH_INVERT_Y=1` (§5) |
-| Calibration | per unit, private: electrode centres `row_map[40]`, `column_map[60]` (52-54 px steps, not uniform), maxima 21360 / 32000 (pixels x 10), edge band 600 (60 px), gain 4350 / base 2700; `project_vendor_id` 26 = BOE | the unit's Ubuntu file (§7) | verified (file); its arrays are never written down here |
+| Orientation | X along the 60 columns (3200 px), Y along the 40 rows (row-major matrix); Y reversed on both panels, X never flipped (`piano-touch-flip=auto`; the Linux project has BOE unreversed). **This BOE unit: Y reversed** (the owner at level 2, 2026-11-11; piano's Ubuntu needed a per-device invert_y on it too) | piano-thp `frame.cpp`, `orientation.hpp`; attend1 | verified on the tablet: `PIANO_TOUCH_INVERT_Y=1` (§5) |
+| Calibration | from the tablet's own Android, never in our packages (§7 "The numbers of an installed tablet"): electrode centres `row_map[40]`, `column_map[60]` (52-54 px steps, not uniform), maxima 21360 / 32000 (pixels x 10), edge band 600 (60 px), gain 4350 / base 2700; `project_vendor_id` 26 = BOE | the unit's Ubuntu file (§7) | verified (file); its arrays are never written down here |
 | Frames at rest | nobody touching: ~0.5 gpio162 edges a second, frame type 3, every read with or without an edge had a good checksum (1074 of 1074 in 210 s), peak delta 9-12 at rest | the first level-1 run, 2026-11-11 | verified; the few edges were the loop's own doing (next row) |
 | Frame handshake | active (a finger, a start): gpio162 rises when a frame is ready and the frame waits until the host reads it; the next one is scanned only then: edges = reads, at most ~79 a second under a finger (a 5.1 ms read, ~7.5 ms scan). Idling (op mode 2, nobody touching; about 12 frames after a start): one frame announced every ~1.5 s (39 edges a minute), the event buffer rewritten by the controller in between (the counter advances, reads catch half-written frames). The watchdog state (transport 0xfd/0xfe, the line rising all the time, ~150 a second, no frames until a download) began after reads the controller had not announced, in every run (§13) | attend1, attend2 (2026-11-11), desk1, desk-diag (2026-11-12) | counts verified; the cause **inferred**; §15.2's run tests it. Later logs (both tablets, to 2026-12-31): 119-120 reads a second under a finger, and the frame does not wait: of the logged frames, the 639 with a good checksum were read in 4.5-6.0 ms and the 99 that took longer were all bad |
 
@@ -252,7 +252,7 @@ settings replace the defaults of our personality in them (measured: `Clicking = 
 | `piano-touch-mode=V` | 2 | operating-mode command value (65536: not sent); 2 is the stock driver's idle mode (1 its active one) |
 | `piano-touch-baseline=0` | 1 | no idle-baseline command (default: sent with 1 as the stock driver and Ubuntu; 0 until 2026-11-12) |
 | `piano-touch-threshold=T` | 200 | contact threshold of the decoder |
-| `piano-touch-flip=B` | auto | auto: this unit's Y from the build (`PIANO_TOUCH_INVERT_Y`, §7) if given, else by the panel (BOE none, CSOT Y reversed; the calibration's panel wins over gpio100 here, its `invert_y` over both); 0..3: bit 0 X, bit 1 Y flipped (wins over all of them) |
+| `piano-touch-flip=B` | auto | auto: this unit's Y from the build (`PIANO_TOUCH_INVERT_Y`, §7) if given, else Y reversed on both panels (a built-in calibration's `invert_y` wins over that; numbers that come at run time carry none); 0..3: bit 0 X, bit 1 Y flipped (wins over all of them) |
 | `piano-touch-poll=MS` | 1 | edge polling interval while the panel is busy |
 | `piano-touch-idle=MS` | 50 | at rest the latch looked at once per MS (20..200): an announced frame waits at most that long (§13); 0: every frame at once, never at rest |
 | `piano-touch-irq=0` | 1 | at rest the edge polled (a look per idle period) instead of by the TLMM summary interrupt, waited for one idle period at a time (§13); the default flipped to the interrupt 2026-12-01 (the private evidence notes), `=1` remains the explicit opt-in spelling |
@@ -301,9 +301,25 @@ linear map` when the file is absent, unset (`PIANO_TOUCH_CALIBRATION=` in the en
 contact's position is piano-thp's: the electrode positions weighted by max(delta - 25, 0) over the peak's 3 x 3 nodes (widened toward a stronger neighbour, §14.2), then the
 edge stretch, then the orientation, then / 10 to pixels. Without it, the linear map over node centres.
 
+**The numbers of an installed tablet.** The published driver is built without a calibration, for the vendor's file may not be in our
+packages. Up to v1.3.6 that was all: fingers used the linear map and the Focus Pen could not write. Now each tablet gives its own:
+
+1. At each installation and update the installer reads the fitted panel's file from this tablet's Android (`tooling/installer/panel_numbers.py`),
+   checks it as above and writes `EFI/UniXNU/piano-touch.numbers`: version, panel, length, the numbers, CRC-32 (`PanelNumbers.h`; 988
+   bytes, 448 without the pen's). No such file, or another form of it: a note in the installer's log, the rest goes on.
+2. At each start of macOS `piano-update boot` (root) gives the file to `piano-pen numbers`, which sets the property `PianoTouchNumbers`
+   of `PianoTouch`; so does the end of a live update. This comes before the wait for the desktop.
+3. The driver checks everything again, the panel against gpio100 too, and its frame thread takes the numbers between two frames while
+   nothing is on the glass. With the pen's part the pen's service starts. Nothing is kept across a restart; a second delivery replaces the
+   first; sleep and a new firmware download keep them.
+
+The log says `calibration: this tablet's own numbers taken (BOE panel): fingers and pen`, or `calibration: numbers NOT taken: <why>`, and then
+the linear map stays. The numbers themselves are never logged. **The orientation is no part of the file**: `invert_y` of the vendor's
+file is not carried, and Y stays reversed on both panels as before. Host tests only so far.
+
 **This unit's Y orientation** (`PIANO_TOUCH_INVERT_Y`, in the environment or `~/.config/piano/env`: `1` Y reversed, `0` as the
 processor gives it; private like the calibration, never committed). The first level-2 run showed this BOE unit's Y reversed under
-the panel's default (no flip); piano's Ubuntu needed a per-device invert_y on it as well. The generator writes it as
+the panel's default of that time (no flip; since v1.1.0 the default is Y reversed on both panels); piano's Ubuntu needed a per-device invert_y on it as well. The generator writes it as
 `kUnitInvertYOverride` (with or without a calibration file) and `piano-touch-flip=auto` takes it before the file's `invert_y` and
 the panel; an explicit `piano-touch-flip=0..3` still wins. The build prints `...; Y reversed by PIANO_TOUCH_INVERT_Y=1`, the boot
 `orientation: this unit's Y reversed by the build (PIANO_TOUCH_INVERT_Y=1): ...` and `orientation: flip X 0, Y 1 (this unit: Y
@@ -355,7 +371,7 @@ pointer, and give what §17.2 lists (§17.5 lists the checks).
 | Line | Meaning, next step |
 |---|---|
 | no `PianoTouch: start` | KC without PianoTouch, or no `piano-touch` argument |
-| `calibration: none (linear map)` / `... INVALID: none` | the KC was built without the unit's file (or with an invalid one): positions are linear, the edges fall short |
+| `calibration: none built in: linear map until ...` and no `numbers taken` after it | nothing delivered: `piano-update` in the system log says why (no file on the EFI partition, or refused). Positions are linear, the edges fall short, no pen |
 | `WARNING: lcd-id gpio100 says X but the calibration's project_vendor_id N is Y` | the pin and the file disagree on the panel: orientation follows the file, the firmware image the pin; one of them is wrong (check the panel, re-extract the file) |
 | `smmu: no bypass ...` / `... did not take` | SE DMA impossible this boot; GENI falls back to SPI by hand |
 | `geni: ... branches NOT all on` | the 0x52008 bits do not start the SE2 clocks (inferred bit/branch wrong): fallback |
@@ -415,7 +431,7 @@ New code under BSD-2-Clause-Patent; reused pieces under their own licences as li
 Apache-2.0 source, NOTICE kept). Linux `spi-geni-qcom` (GPL-2.0) was not read for this work; K90's code is facts only. piano's
 stock `nt36xxx` driver and Ubuntu's `nt36532e-thp` transport (GPL-2.0) were read on 2026-11-12 for their behaviour only (§13: the
 read pace, the recovery, the start sequence); no code was taken (`package/PianoTouch/UPSTREAM`).
-The panel images and the unit's calibration stay out of every repository: the calibration is read at build time from the path in
+The panel images and the unit's calibration stay out of every repository: the calibration is read from the tablet itself (§7), or for a private build from the path in
 `PIANO_TOUCH_CALIBRATION` and only its panel and an 8-digit hash prefix are logged.
 
 ### 13. The frame pace: a frame read only when announced (`piano-touch-idle`, `piano-touch-irq`, `piano-touch-noedge`)

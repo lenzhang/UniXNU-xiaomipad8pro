@@ -7,7 +7,7 @@ pointer device and no trackpad are published for the panel. The design, steps an
 PianoTouch.cpp and in docs/drivers/touch.md (§16 the power states, §17 the native touch screen); provenance in UPSTREAM.
 
 Files: Nt36532.h (the controller's protocol), GeniSpi.c/.h (the SPI engine), Se2Bus.h (clocks, SPI by hand), TouchMatrix.h (frames
-to peaks and positions), TouchTrack.h (contacts with stable IDs, hysteresis, palm rejection), TouchNative.h (contacts to the touch
+to peaks and positions), PanelNumbers.h (the panel's numbers as root hands them over at each start), TouchTrack.h (contacts with stable IDs, hysteresis, palm rejection), TouchNative.h (contacts to the touch
 screen's slots), TouchScreenHid.h (its descriptor and reports), TouchPace.h (the frame pace: a frame read only when announced; the
 CPU latency hold of a burst), MtHid.h (the cover trackpad's multitouch model, PianoKeyboard),
 TouchPower.h (suspend and the display off). Build: tooling/k27/build-native-piano-touch.sh (host tests, the pinned panel images

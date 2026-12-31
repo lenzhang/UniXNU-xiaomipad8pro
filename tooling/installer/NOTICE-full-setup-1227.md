@@ -39,7 +39,7 @@ names its source; the licence texts are in `LICENSES/`.
 
 Fetched by pin at build time, not in this repository: LVGL 9.6.1 (MIT), cJSON (MIT) and Noto Sans CJK SC (OFL-1.1), whose licences
 `ui/build` puts beside the program; the Linux port's packages and Ubuntu's, whose copyright files the environment carries. This
-repository's own files, `board.py`, `device_tree.py`, `stock_firmware.py`, `userland_seed.py`, `release_files.py`, `touch.py`,
+repository's own files, `board.py`, `device_tree.py`, `stock_firmware.py`, `userland_seed.py`, `release_files.py`, `touch.py`, `panel_numbers.py`,
 `../build/support/data_object.py` and the tests not named above, are not from there.
 
 ## Revisions taken

@@ -110,7 +110,7 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
 | ✅ | Adreno 830 与 [DirectMetal v1.3.3](docs/directmetal-directinfer.md) | 原生四环 PM4 直提、独立进程并行着色器编译、`256×8` 表面栅栏表与 SMMU 映射（SMMU 故障为零）；支持 Metal 3 / Metal 4 核心路径（Argument Buffers Tier 2、含 VS/FS/CS 32 位纹理原子的 Read-Write Textures Tier 2、ICB、Mesh/Object 着色器、64 KiB 稀疏纹理与 Placement Sparse、`CompactResidentTable` + `EARLY_Z`/LRZ）及计算阶段光线追踪，全面兼容照片、预览、Photo Booth、WPS 与剪映。 |
 | ✅ | [触控](docs/drivers/touch.md)、虚拟触控板与 [iPad 风格软键盘](docs/on-screen-keyboard.md) | 京东方（BOE）与华星（CSOT）面板自动匹配 Y 轴校准，120 Hz 触控（8.33 ms 采样）、四指双击秒切全屏原生虚拟触控板、选字水滴拉杆/复制粘贴条、全屏三指下滑退出、可选液态玻璃大按钮 PIN/九宫格手势锁屏；毛玻璃软键盘 `TouchBoard` 支持双指捏合迷你悬浮、横屏双拇指分体、字母下滑快输数字/符号与边缘唤醒胶囊。 |
 | ✅ | [Pogo 键盘与触控板](docs/drivers/keyboard.md) | 磁吸打字、亮度快捷键、触控板 6 ms 平滑帧率、息屏唤醒与外接显示器合盖休眠内屏触控防误触均已验证。 |
-| 🟡 | [小米 Focus Pen](docs/drivers/stylus.md) | 已实现悬停、压感、倾斜、双侧键及 BOE/CSOT 坐标同步翻转，待手写笔真机复测。 |
+| 🟡 | [小米 Focus Pen](docs/drivers/stylus.md) | `v1.3.6` 及更早的发布版不能书写（驱动缺少屏幕参数）。下一版从平板自己的澎湃 OS 读取参数；悬停、压感、倾斜和双侧键已实现，待真机验证。 |
 
 ### 影音、连接与电源
 

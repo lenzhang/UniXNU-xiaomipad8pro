@@ -22,7 +22,7 @@ flowchart LR
 
 | Part | Where | What it does |
 |---|---|---|
-| Position and tilt | `StylusFrame.h`, `PenSolver.h` | A type-29 packet has four capacitance planes, no coordinates. The solver is piano's Ubuntu's, frame for frame the same result, in integers. Its numbers are this unit's own, from the calibration file the build reads (`tooling/k27/gen-touch-calibration.py`) |
+| Position and tilt | `StylusFrame.h`, `PenSolver.h` | A type-29 packet has four capacitance planes, no coordinates. The solver is piano's Ubuntu's, frame for frame the same result, in integers. Its numbers are this tablet's own: the installer takes them from its Android and root hands them to the driver at each start ([touch.md](touch.md) §7), or a private build has them compiled in |
 | Force and side buttons | `PianoPenReports`, `PenFrame.h` `PenForce` | The pen is an ordinary Bluetooth HID device (VID 0x0022, PID 0x4d80) that macOS pairs and connects. Report 5: force, 0..8191. Report 2: 0x4e the lower button, 0x4b the upper. A force older than 100 ms is none |
 | Scanning | `Nt36532.h` `setPenScan`, `PianoTouch.cpp` `penStep` | `BF 04=1`, then `7b 1` (the M80p) while a pen is connected and not on its charger; `BF 04=0` otherwise. Sent again after the display's return and after a firmware download |
 | Tablet events | `PenEvents.h`, `PianoPenService` | Proximity, moves, presses and drags as a tablet driver posts them. The lower side button held at the press makes it a right one. WindowServer turns the position with the display; the driver turns the tilt |
@@ -37,7 +37,7 @@ PianoTouch's registry entry carries `PianoPenScan` (writable by root and the con
 a restart (#37: CSOT panel, Focus Pen M80p). No command found in Xiaomi's driver sets a pen scan rate, so `piano-panel-rate` runs the panel
 at 120 Hz while a pen is in use and 144 Hz was chosen. The change is for the running system only: macOS keeps the user's rate, which comes
 back when the pen is on its charger or gone, or when the program ends. 60, 90 and 120 Hz stay as they are.
-A build whose calibration file has no pen numbers has no pen: the start log says so, and macOS keeps the pen's Bluetooth device.
+Without the panel's numbers for a pen there is no pen: the log says so, `piano-pen status` shows `numbers MISSING`, and Piano Monitor says it in the row "Stylus". **So it was on every tablet installed from our packages up to v1.3.6**: the published driver had no numbers and nothing delivered them. The driver takes the pen's Bluetooth reports from its start on, so its side buttons are never keys.
 
 Taken from the OnePlus Pad 2 Pro port (`yzddmr6/onepluspad-2pro-macos`), which has the events, the arbitration and the session; its
 controller reports finished coordinates, so the solver and the Bluetooth force come from piano's Ubuntu. Files and commits:
@@ -59,7 +59,7 @@ In this order; stop at the first line that fails.
 | Check | Pass | Fails or missing |
 |---|---|---|
 | `piano-pen status` with no pen | `scan off`, fingers as before | `frames not reported`: the new kext is not loaded |
-| Start log | no line `this unit's calibration has no numbers for it` | the calibration file needs the pen's numbers (`extract-thp-calibration.py` of piano's Ubuntu) |
+| Log | `calibration: this tablet's own numbers taken (... panel): fingers and pen` | `fingers` only: this Android's file has no numbers for the pen; no line: see [touch.md](touch.md) §7 |
 | No USB cable, the pen on the edge; Piano Monitor, Touch & Keyboard, "Stylus", "Pair" ([piano-pen-pair](../../tooling/native/piano-pen-pair/README.md)) | the row says "Connected"; lifted: `bluetooth connected`, `scan on`; the log has `pen: scan on taken` | the row names the step; `piano-pen-pair status` shows it from a shell |
 | Hover, then tap the same corner with a finger and the pen | both in the same corner | mirrored: the orientation rule above is wrong for this panel |
 | 144 Hz chosen, then lift the pen | after about a second the panel runs 120 Hz and the pen writes; on the charger again: 144 Hz, and no change while it lies there | `piano-panel-rate` is not running, or `Docked` in PianoPenCharger is wrong |
