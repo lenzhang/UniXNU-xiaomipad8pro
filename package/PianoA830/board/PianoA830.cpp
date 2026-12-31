@@ -750,6 +750,10 @@ volatile uint32_t sm8750_scm_owner = 0;
 // waiter's 30 s bound counts quiet time since the last beat, so a long legitimate secure call keeps its lock.
 extern "C" volatile uint32_t sm8750_scm_beat;
 volatile uint32_t sm8750_scm_beat = 0;
+// Nonzero once SHM bridges are on (package/include/PianoScmBridge.h): from then on a secure call's buffer needs a bridge. Set by
+// PianoKeyboard's devauth client and read by the callers that name a buffer, both under the lock above.
+extern "C" volatile uint32_t sm8750_scm_bridged;
+volatile uint32_t sm8750_scm_bridged = 0;
 namespace {
 PIANO_SCM_KERNEL_LOCK(gScmLock, PianoScmTagA830, "PianoA830");
 }  // namespace

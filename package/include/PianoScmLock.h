@@ -49,6 +49,7 @@ enum {
     PianoScmTagPower = 0x504f5752u,   // "POWR"
     PianoScmTagVideo = 0x56494445u,   // "VIDE"
     PianoScmTagCdsp = 0x43445350u,    // "CDSP" (PianoCdsp: PAS 18 and 0x25, NPU lane S2)
+    PianoScmTagKeyboard = 0x4b425244u, // "KBRD" (PianoKeyboard: QTEE object calls for the cover's token, SHM bridges)
     PianoScmLockDefaultBoundMs = 30000,
     PianoScmLockReportMs = 1000,
 };

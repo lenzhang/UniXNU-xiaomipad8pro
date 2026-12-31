@@ -71,6 +71,7 @@ extern "C" {
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "Sm8750Scm.h"
+#include <PianoScmBridge.h>
 #include "PianoAdsp.h"
 #include "AdspHealth.h"
 }
@@ -1683,7 +1684,13 @@ extern "C" int piano_adsp_assign_audio_heap(void) {
     adsp_audio_assignment(a, phys, regs);
     cleanToPoc(a, sizeof *a);
     Sm8750SmcResult result = {};
-    const auto status = Sm8750ScmCallIndirect(&gScm, ADSP_AUDIO_ASSIGN_FID, ADSP_AUDIO_ASSIGN_ARGS, regs, &result);
+    uint64_t bridge = 0;   // stays with the page
+    piano_scm_kernel_take(&gScmShared);
+    const bool bridged = !piano_scm_bridge_begin(&gScm, &sm8750_scm_bridged, phys, 4096, &bridge);
+    const auto status = bridged ? Sm8750ScmCallIndirect(&gScm, ADSP_AUDIO_ASSIGN_FID, ADSP_AUDIO_ASSIGN_ARGS, regs, &result)
+                                : Sm8750ScmError;
+    piano_scm_kernel_give(&gScmShared);
+    if (!bridged) say("audio-pd: the argument page has no SHM bridge: not assigned");
     say("audio-pd: remote heap assignment status %d x0 %lld x1 %llu", (int)status, (long long)result.x0,
         (unsigned long long)result.x1);
     return status == Sm8750ScmOk ? 0 : -6;
