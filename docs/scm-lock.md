@@ -21,7 +21,7 @@ and MP_VIDEO_VAR (`drivers/video.md` §4.3).
 |---|---|
 | Word | `sm8750_scm_owner`, 32 bits, defined by PianoA830 (`board/PianoA830.cpp`), next to its DRV-2 word `sm8750_rpmh_drv2_owner`: PianoA830 links before every user (`configs/k27-native-kexts.txt`), each user's descriptor names `com.unixnu.driver.PianoA830` as a library, so the KC resolves every import to this one copy. 0 free, else the holder's tag |
 | Beat | `sm8750_scm_beat`, 32 bits, beside it (same file, same import rule); the holder bumps it through `piano_scm_lock_beat(l)` while it owns the word: the `Sm8750Scm` `alive` op calls it at every INTERRUPTED resume of a yielding call and every WAITQ wait slice |
-| Tags | `A830` 0x41383330, `POWR` 0x504f5752, `VIDE` 0x56494445, `CDSP` 0x43445350 (`PianoScmTag*`) |
+| Tags | `A830` 0x41383330, `POWR` 0x504f5752, `VIDE` 0x56494445, `CDSP` 0x43445350, `KBRD` 0x4b425244 (`PianoScmTag*`) |
 | Take | compare-exchange 0 → tag. A kext that already holds it (its own sequence, or another of its threads in a call) only counts one more hold: the count is the kext's, under its own hold mutex, held while waiting, so its threads queue behind its first waiter |
 | Wait | 1 ms sleeps (callers are in thread context; yielding SCM calls already sleep); one line at the first wait, every second and when it comes free (`<kext>: secure-call lock (sm8750_scm_owner, ours ...): held by ... `) |
 | Bound | 30 s without a beat, then the waiter **takes the word over** (a line, counted): the bound restarts whenever the beat word or the owner changed since the waiter's last look, so a call legitimately still inside the secure world (INTERRUPTED resumes, a WAITQ wait with no deadline) keeps its lock, and only a holder that shows no sign of life (leaked lock; the Gunyah watchdog resets a stuck board soon anyway) is taken over; taking over keeps the system running and gives no caller a new failure path |
@@ -41,12 +41,24 @@ one that never beats behaves as before.
 | PianoPower | `scmLock`/`scmUnlock` in `PianoAdsp.cpp` | `startImage` (DTB PAS 36, then DSP PAS 1: metadata, init_image, mem_setup, segments, auth_and_reset) |
 | PianoVideo | level 3+: `scmLock`/`scmUnlock` in `PianoVideo.cpp`, its own `Sm8750Scm` (the shared `package/PianoPower/Sm8750Scm.c`) | `KernelHw::scmHold` around `VideoFirmware.h`'s PAS 9 init_image .. mem_setup .. segments .. auth_and_reset .. MP_VIDEO_VAR (and a failure's PAS shutdown) as one section; PAS shutdown and SET_REMOTE_STATE (collapse, resume) alone |
 | PianoCdsp | `scmLock`/`scmUnlock` in `PianoCdsp.cpp` (builds PianoPower's shared SCM and protocol sources and takes the common lock with tag `CDSP`) | `startImage` (DTB PAS 0x25, then DSP PAS 18) and the stop's PAS shutdowns (DSP first, then DTB) |
+| PianoKeyboard | `scmLock`/`scmUnlock` in `PianoDevauth.cpp`: the QTEE object calls for a cover's token, each call and each callback response alone, as Linux does | the SHM bridge enable and the bridges of its three buffers |
 
 Without contention a take is one compare-exchange, so nothing else changes. A new user: define `PIANO_SCM_LOCK_KERNEL`, include
 `<PianoScmLock.h>`, declare `PIANO_SCM_KERNEL_LOCK(name, tag, "Label")` with a tag of its own, name PianoA830 as a library in its
 descriptor, list it after PianoA830, and add `--library-prefix _sm8750_scm_owner --library-prefix _sm8750_scm_beat` to its build script's import check.
 
+## SHM bridges (W-434)
+
+`package/include/PianoScmBridge.h`. QTEE object calls need the secure world's SHM bridges on, and that switch is global: from then on
+every secure call that names a buffer outside PAS needs a bridge for it. PianoKeyboard turns them on when a cover first asks for a
+token and then sets PianoA830's word `sm8750_scm_bridged`, both under one hold of the lock. The two other callers that pass a buffer
+(PianoPower's audio heap assignment, PianoCdsp's global-sync) look at the word and make their bridge under one hold too. While the
+word is 0 they make no extra call. PAS metadata gets no bridge from us: the hypervisor makes it (Linux `qcom_scm_pas_init_image`). A new
+caller that passes a buffer uses `piano_scm_bridge_begin`/`_end` and adds `--library-prefix _sm8750_scm_bridged`.
+
 ## Tests
+
+`package/PianoKeyboard/tests/scm_bridge_host.cpp` (run by `run-devauth-host.py`): the bridge calls' words, refusals, and no call while off.
 
 `package/include/tests/run.sh` (run by the PianoA830, PianoPower and PianoVideo build scripts): nesting, waits and
 their reports, the bound and the take-over (also the liveness beat: a holder that beats is never taken over, a holder that stops is

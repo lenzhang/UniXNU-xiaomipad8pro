@@ -63,7 +63,7 @@ pins it), and the newer port with the touchpad made at attach (embedded in Proje
   `Pointer` does that and makes a relative mouse (macOS has no driver for a third-party touchpad's finger collections).
   Linux sends no mode command but the touchpad enable (21); its transport has no feature reports.
 - **auth**: 24 (request, value 00/01 first, 64 repeated) → init "MIAUTH" only with the helper open; 31 (UID) → offline s3t1;
-  32 (challenge) → the helper's token. Ubuntu runs without the helper, so nothing is answered by default.
+  32 (challenge) → the helper's token. Here the driver does all of it (§11).
 - **hall**: Linux turns input off while SW_LID is closed (touchpad 0, LEDs off, reports dropped). Not done here.
 
 ### 4. UniXNU template
@@ -86,7 +86,7 @@ which are unchanged.
 |---|---|---|
 | `piano-keyboard` | 2 | Native HID devices and bounded status logs. Set 0 to disable. |
 | `piano-keyboard-stop=N` | 0 | stop before step N (2: the read-only survey; the hall sensor is still polled) |
-| `piano-keyboard-auth=1` | 0 | answer the authentication as Linux with its helper (init, s3t1); UID and challenge never logged |
+| `piano-keyboard-auth=0` | 1 | do not answer the cover's authentication requests (they are still counted). 1: the whole exchange with the token of the tablet's own devauth application (§11); UID, challenge and token never logged. Without the argument `/chosen/piano-cover-auth` decides, and without that property it is 1 |
 | `piano-keyboard-fnrow=1` | 0 | Right Ctrl + 1..0 - = are F1..F12 |
 | `piano-keyboard-hall=0` | 1 | do not read gpio80 |
 | `piano-keyboard-hall-pull=1\|3` | 0 | opt-in TLMM pull override for gpio80 (1 down, 3 up); 0 preserves the DT value (the cover3 probe uses 3) |
@@ -295,9 +295,10 @@ published on Piano Keyboard Cover: macOS has it` (and on the Touchpad), `key rep
 `pointer report 1 to macOS: handleReport ok`, `touch gesture` lines, and the desktop appearing. With the GPU: `rails: ldob11:
 DRV-2 lock taken (tag 'KBRD') after N waits` (a wait for `0x41383330 ('A830')` is fine).
 
-**(c) auth.** `auth request (answered as Linux with its helper)`, `auth: sent auth init (MIAUTH): ok`; if the cover goes on:
-`auth init ... (not logged)`, `auth: sent auth s3t1 ...`, `auth challenge ...`, `auth: the cover's challenge ...: not sent`.
-Pass = keys and pointer still work after it (the exchange ends unanswered).
+**(c) auth.** `auth request 1 (value 0x01, ...)`, `auth: the token service starts: ok`, `devauth: application read from modem_a`,
+`devauth: SHM bridges on`, `devauth: ready in ... ms`, `auth: init sent: ok`, `auth: UID from the cover ...`, `auth: s3t1 sent: ok`,
+`auth: challenge from the cover ...`, `devauth: token 1 made in ... ms (... 0 writes refused ...)`, `auth: token sent: ok`. Pass = no
+further request in the next ten minutes and the keys work after them (§11).
 
 **(d) the touchpad features** (in (b), or an image with `piano-keyboard-gestures=1` added to (b)'s `PIANO_EXTRA_ARGS`): the
 start line `touchpad: 400 dpi declared (1 counts per pointer count), scroll 5 counts per wheel count at 90 per inch, natural
@@ -339,7 +340,7 @@ volume/power keys (PianoInput). A hang is a reset (`piano-reset-after`, the Guny
 ### 10. Open questions
 
 1. Key and touchpad reports on the wire (shape, type byte, contact count): tonight's (a).
-2. Whether the cover needs authentication for anything (backlight?): (c).
+2. Answered by issue 28: a cover without a touchpad stops typing without it (§11).
 3. The hall sensor's level and polarity, and whether a closed folio presses keys: (a).
 4. Kinds a4, 28, 01 and bit 1 of the attach byte: more captures.
 5. Clamshell (`piano-keyboard-lid`) and Linux's input-off-while-closed policy: PianoPolicy owns the clamshell; the input gate is
@@ -402,4 +403,45 @@ slots for the PianoInput and PianoKeyboard HID vtables.
 
 ### Cover compatibility policy
 
-The one-byte `/chosen/piano-cover-auth` ADT property takes the value 1 for a unit pack that enables the cover authentication replies. Unset properties and other values use the standard attach policy. `piano-keyboard-auth=0|1` remains an explicit diagnostic override. The driver publishes the resolved value as `piano-cover-auth-effective`. Neither the unit serial nor the pad name selects an attach sequence. Retry and Android-compatible link recovery follow the bridge's reported attach state.
+The one-byte `/chosen/piano-cover-auth` ADT property decides whether the driver finishes the cover's authentication (§11): 1 or no property means yes, any other value no. `piano-keyboard-auth=0|1` remains an explicit diagnostic override. The driver publishes the resolved value as `piano-cover-auth-effective`. Neither the unit serial nor the pad name selects an attach sequence. Retry and Android-compatible link recovery follow the bridge's reported attach state.
+
+### 11. The cover's authentication (W-434, issue 28)
+
+Each claim says where it comes from: *measured* (our logs, a touchpad cover), *stock* (Android captures of this tablet, a touchpad
+cover) or *reference* (UniXNU-sheng pull request 145: the Pad 6S Pro, the same WN8030, a cover without a touchpad).
+
+- The cover asks from the moment it is attached: `24 01 01` twice, then `24 01 64` about every 61 s, about eight requests in all, the
+  last about 425 s after the attach (*measured*, 135 starts).
+- Without a valid token a cover **without a touchpad** then stops sending keyboard reports. Its accelerometer, its command replies and
+  the I2C link go on (*reference*: after 7.5 to 8 minutes; the numbers of issue 28 fit). Answering nothing ends the same way, so
+  `piano-keyboard-auth=0` is no cure. A cover **with** a touchpad sends the same series and keeps typing (*measured*, 15 to 36 minutes).
+- After the token the requests stop, and the cover typed for more than 40 minutes (*reference*). HyperOS sends the token about 14 s
+  after the first request, once, and does not repeat it at a display off and on (*stock*).
+
+The exchange: request 24 → init 31 → the cover's UID → s3t1 32 → its challenge → the token as s5t1 33. The token is made by devauth, a
+trusted application of Xiaomi's that only the secure world (QTEE) runs. The driver reads `image/devauth.*` from the tablet's own `modem_a`
+(or `modem_b`) when a cover first asks, loads it with the calls Linux's qcomtee uses, and hands it the UID and the challenge. The file is
+not in this repository or in a build, and nothing is taken out of it.
+
+| Part | File |
+|---|---|
+| rounds, counters, time limit (portable) | `CoverAuth.h` |
+| service thread: steps, buffers, SMC glue | `PianoDevauth.cpp` |
+| QTEE message codec, session, RPMB listener (from UniXNU-sheng) | `QcomTeeMsg.c`, `DevauthSession.c`, `DevauthRpmb.c` |
+| the application from the FAT partition | `DevauthImage.c` |
+| RPMB frames, read only | `package/NativeUfs/RootRpmb.h` |
+| SHM bridges | `package/include/PianoScmBridge.h`, `docs/scm-lock.md` |
+
+Limits kept: RPMB writes are answered with an error and counted, and NativeUfs sends only a counter read or a data read whoever asks; no
+partition is written; the UID, the challenge and the token are wiped after use and never logged.
+
+Risks to watch on a tablet: SHM bridges are switched on for the whole system at the first request, so the audio heap and the CDSP's
+global-sync call must still work after it; an RPMB command that never completes is handled as a lost disk command.
+
+When a cover stops typing, `sysctl machdep.piano_keyboard_auth` (also in the feedback bundle) tells the cases apart:
+
+| Reading | Meaning |
+|---|---|
+| `unanswered` 8 or more, `key_s` large, `accel_s` small | locked for want of a token: `service`, `step`, `rc`, `failed_step`, `result`, `scm` say why there was none |
+| `tokens` 1 or more, `unanswered` 0, `key_s` large, `accel_s` small | the token did not help: a different fault |
+| `accel_s` large too, or `running=0` | the MCU or the link is silent: power, hall or I2C |
