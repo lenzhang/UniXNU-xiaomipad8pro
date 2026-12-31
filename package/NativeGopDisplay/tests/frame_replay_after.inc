@@ -16,7 +16,7 @@ int IOLockSleepDeadline(IOLock *, void *, uint64_t deadline, int)
 {
   if (replaying->scene < replaying->script.size() || !replaying->fSlot.busy) {
     replaying->idle();
-    return 0;
+    return std::exchange(replaying->timeOut, false) ? THREAD_TIMED_OUT : 0;
   }
   replayAdvance(deadline);
   return THREAD_TIMED_OUT;

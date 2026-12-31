@@ -31,7 +31,7 @@ bool drawJob(const Job &job, bool covered, bool *flipped, bool *shown)
 gopcompose::Busy fBusy;
 gopcompose::PanelPower fPanelPower;
 struct { unsigned kicks = 0; void interruptOccurred(void *, void *, int) { ++kicks; } } jobDone, *fJobDone = &jobDone;
-bool fCopyStop = false, fDirectBarrier = false, fDirectBarrierDone = false, fDirectBarrierOK = false, fPanelNeedsFull = false;
+bool fCopyStop = false, fDirectBarrier = false, fDirectBarrierDone = false, fDirectBarrierOK = false, fDirectBarrierDark = false, fPanelNeedsFull = false;
 bool fWakeFrameSync = false, fCopyThreadDone = false, fPanelNeedsWake = false, fDpuPanel = false, fLastFlipped = false;
 uint32_t fPanelSystem = 0, fPanelAPI = 0, *fDirectShadowPixels = nullptr;
 OSObject *fPanelTouch = nullptr;
@@ -47,6 +47,7 @@ static void releaseJob(const Job &) {}
 // The family's gate offers the worker one job at a time; the copy loop sleeps here when it has none.
 std::vector<void (*)(NativeGopDisplay &)> script;
 size_t scene = 0;
+bool timeOut = false;   // the sleep a script step stood in for ran to its deadline
 void idle()
 {
   // The gate completes each swap whose job is over, in order.

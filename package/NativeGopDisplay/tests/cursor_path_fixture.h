@@ -217,6 +217,8 @@ struct DpuModel {   // PianoDpu's DMA4 answer: a flush per shown request, a move
   void *base = nullptr;
   OSObject *lease = nullptr;
   unsigned directFrames = 0, shadowFrames = 0;
+  unsigned keptFrames = 0;     // leases ended with their frame left on the panel
+  bool uncertain = false;      // a direct flush had no answer: only the shadow settles it
   bool holdDirect = false, stallShadow = false;
   unsigned scanoutReads = 0, bootFlips = 0;
 #ifdef GOP_FRAME_REPLAY
@@ -250,11 +252,32 @@ struct DpuModel {   // PianoDpu's DMA4 answer: a flush per shown request, a move
     return kIOReturnSuccess;
   }
   std::function<bool(PianoDpuCursorRequest &)> *cursorCall = nullptr;
+  int keepFrame(PianoDpuDirectRequest &request, void *selector, void *info)
+  {
+    assert(reinterpret_cast<uintptr_t>(selector) == kPianoDpuFlipDirect && !request.flip.surface && !request.lease);
+    assert(reinterpret_cast<uintptr_t>(info) == kPianoDpuFlipKeepFrame);
+    request.flip.result = kPianoDpuFlipOff;
+    if (!lease || uncertain) return kIOReturnSuccess;
+    ++keptFrames;
+    OSSafeReleaseNULL(lease);   // the scan and the pointer's plane stay
+    request.flip.result = kPianoDpuFlipShown;
+    return kIOReturnSuccess;
+  }
+#ifndef GOP_FRAME_REPLAY
+  int callPlatformFunction(const void *, bool, PianoDpuDirectRequest *request, void *selector, void *, void *info)
+  {
+    return keepFrame(*request, selector, info);
+  }
+#endif
   int callPlatformFunction(const char *, bool, PianoDpuScanoutRequest *request, void *, void *, void *)
   {
     ++scanoutReads;
     const auto *surface = static_cast<const IOSurface *>(base);
-    assert(surface && !lease);
+    assert(!lease);
+    if (!surface) {   // the boot framebuffer itself is scanned
+      request->error = request->read(request->context, nullptr, nullptr, 0, 12800);
+      return kIOReturnSuccess;
+    }
     if (scanned.plane.modifier) {
       const auto &p = scanned.plane;
       auto *object = const_cast<IOSurface *>(surface);
@@ -353,7 +376,12 @@ struct NativeGopDisplay {
   int32_t fCursorX = 0, fCursorY = 0;
   uint32_t fRefreshPolicy = gopcompose::kRefreshOff, fGpuFenceWaitMs = 0;
   uint64_t fRefreshSkipped = 0, fUnfinishedJobs = 0;
-  uint8_t *fScanout = nullptr;
+  static uint8_t *bootFramebuffer()
+  {
+    static std::vector<uint8_t> pixels(size_t(12800) * 2136);
+    return pixels.data();
+  }
+  uint8_t *fScanout = bootFramebuffer();
   uint64_t fDirectLastAttempt = 0, fDirectClosedThrough = 0, fDirectShadowSerial = 0, fDirectHits = 0, fDirectFallbacks = 0, fFlips = 0;
   uint64_t fDirectRefused[unsigned(gopdirect::Reason::count)] = {}, fDirectDpuRefused[kPianoDpuFlipResults] = {};
   struct { uint32_t v_width = 3200, v_height = 2136, v_rowBytes = 12800; } fVideo;
@@ -389,6 +417,12 @@ struct NativeGopDisplay {
                                 const gopdirect::Surface *);
   static int directStats(sysctl_oid *, void *, int, sysctl_req *);
   bool restoreDirect(bool keepCursor = false);
+  bool endDirectLease();
+  bool keepDirect(bool keepCursor = false);
+  bool releasePanelSurface(bool keepCursor = false, bool dark = false);
+  bool copyPanelPicture();
+  bool fCopyAnyPicture = false, fBootPixels = true;
+  void clearScanout();
   bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence = false);
   void leaveUndrawn(const Job &);
   bool leaveDirectUndrawn(const Job &, bool covered);
@@ -493,6 +527,7 @@ struct NativeGopDisplay {
     } else {
       ++dpu.shadowFrames;
       if (dpu.stallShadow) return request.flip.result = kPianoDpuFlipIndeterminate;
+      dpu.uncertain = false;
       if (cursorVisible) *cursorVisible = dpu.visible;
       else dpu.visible = false;
     }
@@ -500,7 +535,8 @@ struct NativeGopDisplay {
     dpu.lease = static_cast<OSObject *>(request.lease);
     if (dpu.lease) dpu.lease->retain();
     dpu.scan(request.flip, request.plane);
-    return request.flip.result = request.flip.surface && dpu.holdDirect ? kPianoDpuFlipIndeterminate : kPianoDpuFlipShown;
+    dpu.uncertain = request.flip.surface && dpu.holdDirect;
+    return request.flip.result = dpu.uncertain ? kPianoDpuFlipIndeterminate : kPianoDpuFlipShown;
   }
 #endif
   bool fGpuPresenterActive = false;

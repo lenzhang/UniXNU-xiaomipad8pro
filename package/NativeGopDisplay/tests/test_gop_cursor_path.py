@@ -26,6 +26,9 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'uint32_t NativeGopDisplay::callDirectFrame(',
            # caaf54b29 marked the definition noinline; the anchor must carry the attribute
            'bool __attribute__((noinline)) NativeGopDisplay::restoreDirect(',
+           'bool __attribute__((noinline)) NativeGopDisplay::endDirectLease(', 'bool __attribute__((noinline)) NativeGopDisplay::keepDirect(',
+           'bool __attribute__((noinline)) NativeGopDisplay::releasePanelSurface(', 'bool __attribute__((noinline)) NativeGopDisplay::copyPanelPicture(',
+           'void __attribute__((noinline)) NativeGopDisplay::clearScanout(',
            'bool NativeGopDisplay::panelFenceReady(', 'void NativeGopDisplay::noteJobFence(', 'bool NativeGopDisplay::runJob(',
            'static gopbootcover::Picture bootPicture(', 'int NativeGopDisplay::copyBootArtwork(',
            'int NativeGopDisplay::saveBootArtwork(', 'int NativeGopDisplay::decodeBootArtwork(',
@@ -212,7 +215,8 @@ static void directLeaseDiagnostics()
   submit();
   assert(stats.counter(unsigned(LeaseFailure::cursorCurrent)) == 1);
   assert(d.fDirectFallbacks == unsigned(LeaseFailure::count) - 1 && d.fDirectRefused[lease] == d.fDirectFallbacks);
-  assert(!base.lease.refs && d.dpu.shadowFrames == 1);
+  // The lease is over and the swap done: a copy of the frame is on the panel, not whatever the boot framebuffer held.
+  assert(!base.lease.refs && d.dpu.keptFrames == 1 && !d.dpu.shadowFrames && d.dpu.bootFlips == 1);
   submit();
   assert(stats.counter(unsigned(LeaseFailure::cursorCurrent)) == 1);
   assert(d.fDirectFallbacks == unsigned(LeaseFailure::count) - 1); // awaiting a new base
@@ -530,7 +534,7 @@ static void directDesktopWithCursor()
   d.fDirectClosedThrough = job.serial;  // the GPU's detach closes this producer's swap stream
   bool flipped = false;
   assert(d.runDirectJob(job, true, true, flipped, nullptr));
-  assert(d.dpu.shadowFrames == 2 && !d.dpu.base && !d.dpu.visible && !a.refs && !a.lease.refs && !d.fDirectNeedsShadow);
+  assert(d.dpu.shadowFrames == 1 && d.dpu.keptFrames == 1 && d.dpu.base == &a && !a.lease.refs && !d.fDirectNeedsShadow);   // the frame stays
   std::puts("NativeGopDisplay direct cursor: 3 leased desktop hits, cursor=0 for valid glyphs, move/hide and both lease owners retired");
 }
 
@@ -680,6 +684,10 @@ static void uncoveredCombinedFrame()
     shown.fCopyLock = &lock;
     shown.fDirectEnabled = shown.fDirectNeedsShadow = direct;
     shown.fPanel.flipped = shown.fCursorPlaneShown = shown.dpu.visible = true;
+    if (direct) {
+      shown.dpu.lease = &desktop.lease;
+      desktop.lease.retain();
+    }
     shown.dpu.surface = &arrow;
     shown.dpu.seed = arrow.seed;
     shown.scratch.cursorHoldImage = {&arrow, &arrow.memory, arrow.seed, {0, 0, 64, 64}};
@@ -689,7 +697,7 @@ static void uncoveredCombinedFrame()
     assert(direct ? shown.runDirectJob(job, false, false, flipped, nullptr)
                   : shown.runJob(job, false, false, &flipped, nullptr));
     assert(!flipped && shown.fCursorPlaneShown && shown.dpu.visible && shown.scratch.cursorHoldImage.surface == &arrow);
-    assert((direct ? shown.dpu.shadowFrames : shown.dpu.bootFlips) == 1);
+    assert(shown.dpu.bootFlips == 1 && !shown.dpu.shadowFrames);
     auto move = job;
     move.kind = Job::kCursor;
     assert(shown.runCursorPosition(move) && shown.dpu.x == move.x1 && shown.dpu.y == move.y1 && shown.dpu.visible);

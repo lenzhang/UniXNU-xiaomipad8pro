@@ -24,7 +24,7 @@ METHODS = [N + 'scaleCursor', N + 'compressedFlip', N + 'openDecoded', 'void Nat
            'void NativeGopDisplay::recordCursor', 'void NativeGopDisplay::recordLatch', 'void NativeGopDisplay::traceFence', V + 'traceShown', V + 'traceVsync', 'void NativeGopDisplay::invalidateCursorHoldImage',
            N + 'runCursorPosition', V + 'prepareCursorRetry', 'bool NativeGopDisplay::cursorCanOutliveBase',
            'bool NativeGopDisplay::runCursorJob', 'void NativeGopDisplay::cursorRefusal', 'uint32_t NativeGopDisplay::callDirectFrame',
-           N + 'restoreDirect', 'bool NativeGopDisplay::panelFenceReady', 'void NativeGopDisplay::noteJobFence',
+           N + 'restoreDirect', N + 'endDirectLease', N + 'keepDirect', N + 'releasePanelSurface', N + 'copyPanelPicture', V + 'clearScanout', 'bool NativeGopDisplay::panelFenceReady', 'void NativeGopDisplay::noteJobFence',
            'bool NativeGopDisplay::openSource', 'bool NativeGopDisplay::runJob', 'int NativeGopDisplay::copyBootArtwork', 'bool NativeGopDisplay::coverBootSwap',
            'bool NativeGopDisplay::directProducerReady', 'bool NativeGopDisplay::directSourcesCurrent',
            V + 'recordDirectLeaseFailure', 'gopfence::Acquire NativeGopDisplay::waitDirectFallback', N + 'runOrdinaryFallback', 'void NativeGopDisplay::leaveUndrawn', 'bool NativeGopDisplay::leaveDirectUndrawn',
@@ -324,7 +324,7 @@ def main():
     figures('gpu_render_ms', 4, 14 - 11.2, 1, 16)    # fence 1 follows 0xffffffff
     # Frame 1 waits for the picture's own fence, done already; 2 until 14.000 ms; 3's lease has the answer at once; 4 gives up after 5 ms.
     figures('fence_wait_ms', 0.010, 1.910, 0, 5.010)
-    figures('dpu_latch_us', 8353 - 6110, 16686 - 14010, 58351 - 50110, 66684 - 64510)   # 4 puts the boot picture back
+    figures('dpu_latch_us', 8353 - 6110, 16686 - 14010, 58351 - 50110, 66684 - 64510)   # 4 puts a copy of the last frame there
     # Swap 2 changed the pointer with its frame; four moves of the pointer alone, none of them a frame.
     assert summary['pointer_updates'] == 5 and summary['held_swaps'] == 2 and summary['gpu_retire_irq'] == 5, summary
     figures('pointer_ms', 17.010 - shown[1], 25.110 - 17.010, 33.410 - 25.110, 41.810 - 33.410)

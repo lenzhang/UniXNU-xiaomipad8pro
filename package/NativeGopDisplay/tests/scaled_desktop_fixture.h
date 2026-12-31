@@ -188,6 +188,8 @@ struct NativeGopDisplay {
         return true;
     }
     bool restoreDirect() { return true; }
+    bool keepDirect() { return true; }
+    bool releasePanelSurface(bool = false) { return true; }
     bool clearCursorPlane() { return true; }
     bool cursorPlaneEnabled() { return false; }
     bool cursorCanOutliveBase(const Job &) { return false; }

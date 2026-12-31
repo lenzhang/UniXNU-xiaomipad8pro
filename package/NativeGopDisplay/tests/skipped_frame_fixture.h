@@ -200,6 +200,8 @@ struct NativeGopDisplay {
     }
     bool ensureBuffers() { return true; }
     bool restoreDirect() { fDirectNeedsShadow = false; return fDirectAwaitingBase = true; }
+    bool keepDirect() { fDirectNeedsShadow = false; return true; }
+    bool releasePanelSurface(bool = false) { return keepDirect(); }
     bool restoreScaled() { return true; }
     bool clearCursorPlane() { return true; }
     bool cursorPlaneEnabled() { return false; }

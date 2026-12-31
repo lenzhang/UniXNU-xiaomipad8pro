@@ -87,6 +87,7 @@ public:
     static int copyBootArtwork(void *, const OSObject *, IOMemoryMap *, uint64_t, uint32_t);
     static int decodeBootArtwork(void *, OSObject *, OSObject *, const PianoDpuCompressed &) { std::abort(); }   // linear artwork here
     int saveBootArtwork(IOMemoryMap *, uint64_t, uint32_t);
+    bool fCopyAnyPicture = false;
 };
 
 inline void paint(IOSurface &surface, unsigned left, unsigned top, unsigned right, unsigned bottom, uint8_t grey)

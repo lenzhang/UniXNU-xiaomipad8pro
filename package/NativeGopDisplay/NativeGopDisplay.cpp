@@ -972,6 +972,7 @@ private:
     bool fDirectNeedsShadow = false;                   // includes an indeterminate first flip
     bool fDirectAwaitingBase = false;                  // worker, a retired surface cannot feed refresh copies
     bool fDirectBarrier = false, fDirectBarrierDone = false, fDirectBarrierOK = false;  // fCopyLock
+    bool fDirectBarrierDark = false;                                                   // fCopyLock: the panel goes off
     uint8_t *fDirectShadowPixels = nullptr;           // worker staging, never scanned by the DPU
     uint64_t fDirectShadowSerial = 0;                 // the completed shadow for a job retrying its latch
     uint64_t fDirectLastAttempt = 0;
@@ -1006,7 +1007,14 @@ private:
     bool directLeaseCurrent();
     void __attribute__((noinline)) queueScanoutRepair();
     bool __attribute__((noinline)) restoreDirect(bool keepCursor = false);
-    bool pausePresentation(bool keepParkedOnFailure = false);
+    bool __attribute__((noinline)) endDirectLease();
+    bool __attribute__((noinline)) keepDirect(bool keepCursor = false);
+    bool __attribute__((noinline)) releasePanelSurface(bool keepCursor = false, bool dark = false);
+    bool __attribute__((noinline)) copyPanelPicture();
+    void __attribute__((noinline)) clearScanout();
+    bool fCopyAnyPicture = false;   // copy worker: copyBootArtwork takes any frame, not the boot artwork alone
+    bool fBootPixels = true;        // copy worker: the boot framebuffer can still hold the picture of the start
+    bool pausePresentation(bool keepParkedOnFailure = false, bool dark = false);
     void resumePresentation();
     // The PianoDpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
     //   piano-dpu-pcc=1         swap_set_color_matrix logged (its raw bytes); ColorSync's ICC blocks handed to PianoDpu's PCC
@@ -4555,7 +4563,7 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
         else
             GOPLOG("display %s: Night Shift power notification failed (%#x)\n", on ? "on" : "off", status);
     }
-    if (fDirectEnabled && !on && !pausePresentation())
+    if (fDirectEnabled && !on && !pausePresentation(false, true))
         return kIOReturnIOError;
     if (fDpuPanel || fDirectEnabled) {
         if (!on) {
@@ -5681,8 +5689,9 @@ bool __attribute__((noinline)) NativeGopDisplay::restoreDirect(bool keepCursor)
 {
     if (!fDirectNeedsShadow)
         return true;
-    // Present the last complete shadow image. A reset, a seed check or a
-    // retained IOSurface gives no authority to reread the old producer.
+    // Present the boot framebuffer. The caller has just completed a picture
+    // there or cleared it (keepDirect, releasePanelSurface): nothing else
+    // draws it while direct frames are on the panel.
     PianoDpuDirectRequest request{};
     bool cursorVisible = false;
     if (callDirect(request, nullptr, keepCursor ? &cursorVisible : nullptr) != kPianoDpuFlipShown)
@@ -5701,6 +5710,94 @@ bool __attribute__((noinline)) NativeGopDisplay::restoreDirect(bool keepCursor)
     fDirectAwaitingBase = true;
     fPanel = {};  // a subsequent partial copy needs a fresh shadow composition
     return true;
+}
+
+// PianoDpu ends the producer's lease and goes on scanning the frame. Its window retains and wires the surface until a later flush
+// has replaced it. Nothing is flushed, so there is no present to trace.
+bool __attribute__((noinline)) NativeGopDisplay::endDirectLease()
+{
+    if (!findFlipService())
+        return false;
+    PianoDpuDirectRequest request{};
+    request.flip.size = sizeof request;
+    request.flip.version = kPianoDpuDirectVersion;
+    const auto status = fDpu->callPlatformFunction(fDpuFlipSymbol, false, &request, reinterpret_cast<void *>(kPianoDpuFlipDirect),
+                                                   nullptr, reinterpret_cast<void *>(kPianoDpuFlipKeepFrame));
+    if (status == kIOReturnOffline)
+        markScaleTerminal();
+    return status == kIOReturnSuccess && request.flip.result == kPianoDpuFlipShown;
+}
+
+// The producer gets its lease back and its frame stays on the panel until the next one is ready, as any flipped surface does
+// (fPanel.flipped). A flush without an answer leaves it unknown which window the pipes read: no picture is known to be whole, so
+// the panel goes black then. False: the panel still needs the lease.
+bool __attribute__((noinline)) NativeGopDisplay::keepDirect(bool keepCursor)
+{
+    if (!fDirectNeedsShadow)
+        return true;
+    if (!endDirectLease()) {
+        clearScanout();
+        return restoreDirect(keepCursor);
+    }
+    fDirectNeedsShadow = false;
+    for (auto &entry : fSurfaceMaps) {
+        if (entry.surface && reinterpret_cast<OSObject *>(entry.surface) == fDirectSurface)
+            dropSurfaceMap(entry);
+    }
+    // fDirectSurface stays: runDirectJob knows by it a swap that draws this very surface again.
+    OSSafeReleaseNULL(fDirectLease);
+    fDirectAwaitingBase = false;
+    fPanel = {};
+    fPanel.flipped = true;
+    return true;
+}
+
+// A swap completes without its picture, so the surface on the panel goes back to its producer, which may draw it again. Its picture
+// is copied to the boot framebuffer while PianoDpu's window still holds it (after the lease: a decoder cannot import leased tiles).
+// Black when it cannot be read, or when the panel goes off (dark): a wake must not show the desktop of before.
+bool __attribute__((noinline)) NativeGopDisplay::releasePanelSurface(bool keepCursor, bool dark)
+{
+    const bool direct = fDirectNeedsShadow;
+    if (direct && dark) {
+        clearScanout();
+        return restoreDirect(keepCursor);
+    }
+    if (!keepDirect(keepCursor))
+        return false;
+    if (!fPanel.flipped)
+        return true;
+    if (dark || !copyPanelPicture())
+        clearScanout();
+    if (!keepCursor && !clearCursorPlane())
+        return false;
+    bool cursorVisible = false;
+    if (!dpuFlip(nullptr, &fSwapTimeline->fallbackFlip, false, keepCursor ? &cursorVisible : nullptr))
+        return false;
+    if (keepCursor && !cursorVisible) {
+        fCursorPlaneShown = false;
+        invalidateCursorHoldImage();
+    }
+    fPanel = {};
+    fDirectAwaitingBase |= direct;
+    return true;
+}
+
+// The frame on the panel, as rows in the boot framebuffer. True too when the boot framebuffer itself is on the panel.
+bool __attribute__((noinline)) NativeGopDisplay::copyPanelPicture()
+{
+    if (!findFlipService())
+        return false;
+    PianoDpuScanoutRequest read{copyBootArtwork, this, ENXIO, decodeBootArtwork};
+    fCopyAnyPicture = true;
+    const auto status = fDpu->callPlatformFunction(kPianoDpuScanoutFunction, false, &read, nullptr, nullptr, nullptr);
+    fCopyAnyPicture = false;
+    return status == kIOReturnSuccess && !read.error;
+}
+
+void __attribute__((noinline)) NativeGopDisplay::clearScanout()
+{
+    memset(fScanout, 0, size_t(fVideo.v_rowBytes) * fVideo.v_height);
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 bool NativeGopDisplay::directLeaseCurrent()
@@ -5842,7 +5939,7 @@ NativeGopDisplay::ScaledResult NativeGopDisplay::runScaledJob(const Job &job)
         }
         return ScaledResult::fallback;
     };
-    if (!restoreDirect()) return ScaledResult::retry;
+    if (!keepDirect()) return ScaledResult::retry;
     const uint32_t stride = pianodpu::overlay::scaledStride(size);
     const uint32_t prepared = callScaler(size, stride, kPianoDpuScalePrepare);
     if (prepared == kPianoDpuFlipPaused || prepared == kPianoDpuFlipIndeterminate)
@@ -5900,13 +5997,15 @@ NativeGopDisplay::ScaledResult NativeGopDisplay::runScaledJob(const Job &job)
 
 // Wait for the worker to park, including any direct-to-shadow handoff.
 // The worker never needs a family swap completion to answer this request.
-bool NativeGopDisplay::pausePresentation(bool keepParkedOnFailure)
+// The frame on the panel stays there, unless the panel goes off (dark).
+bool NativeGopDisplay::pausePresentation(bool keepParkedOnFailure, bool dark)
 {
     if (!fCopyLock)
         return false;
     IOLockLock(fCopyLock);
     fDirectBarrier = true;
     fDirectBarrierDone = false;
+    fDirectBarrierDark = dark;
     fCapture.invalidate();
     IOLockWakeup(fCopyLock, &fSlot, true);
     uint64_t deadline;
@@ -6651,17 +6750,10 @@ bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
             fPanel.current = false;   // the next job composes the whole panel
             fUnfinishedJobs++;
             if (fPanel.flipped) {     // flip mode: the swap completes, so the surface the DPU scans must not stay on the panel
-                auto &request = fSwapTimeline->fallbackFlip;
-                request = {};
-                bool cursorVisible = false;
-                dpuFlip(nullptr, &request, false, keepCursor ? &cursorVisible : nullptr);
-                if (keepCursor && !cursorVisible) {
-                    fCursorPlaneShown = false;
-                    invalidateCursorHoldImage();
-                }
+                releasePanelSurface(keepCursor);
                 fPanel.flipped = false;
                 fPanel.cursor = Rect();
-                GOPLOG("flip mode: the boot framebuffer (an older frame) is back until the GPU finishes the frame\n");
+                GOPLOG("flip mode: a copy of the last frame is on the panel until the GPU finishes the next one\n");
             }
             static unsigned undrawn;
             if (++undrawn <= 8 || undrawn % 100 == 0)
@@ -6923,12 +7015,12 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     using namespace gopdirect;
     const uint64_t closed = __atomic_load_n(&fDirectClosedThrough, __ATOMIC_ACQUIRE);
     if (closed && job.serial <= closed)
-        return restoreDirect();
+        return keepDirect();
     if (job.refresh) {
         return fDirectNeedsShadow || fDirectAwaitingBase || (closed && fDirectLastAttempt <= closed) || runOrdinaryFallback(job, retired, covered, flipped, shown, deferFence);
     }
     if (fDirectNeedsShadow && job.fenced && !retired && cursorCanOutliveBase(job))
-        return restoreDirect(true) && leaveDirectUndrawn(job, covered);
+        return releasePanelSurface(true) && leaveDirectUndrawn(job, covered);
     if (fDirectAwaitingBase && !(job.scanoutChanged & 1u))
         return true;
 
@@ -6940,7 +7032,7 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     if (ready && surfaceDiscarded(job)) {
         fSwapTimeline->acquiredFence = NativeAdrenoSurfaceFenceNever;
         if (fDirectNeedsShadow)
-            return restoreDirect() && leaveDirectUndrawn(job, false);
+            return releasePanelSurface() && leaveDirectUndrawn(job, false);
         fDirectAwaitingBase = false;
         return runOrdinaryFallback(job, false, false, flipped, shown, false);
     }
@@ -6961,7 +7053,9 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     auto *memory = base ? ioSurfaceMemory(base) : nullptr;
     const bool sameBacking = fDirectSurface && base &&
         (reinterpret_cast<OSObject *>(base) == fDirectSurface || memory == fDirectBacking);
-    if (sameBacking && (job.scanoutChanged & 1u) && !restoreDirect())
+    // The surface on the panel was drawn again in place. A lease needs a window of its own: it is shown again as an ordinary frame.
+    const bool again = sameBacking && (job.scanoutChanged & 1u);
+    if (again && !keepDirect())
         return false;
     if (fDirectNeedsShadow && !unsupported && !stale && ready) {
         const auto scaled = runScaledJob(job);
@@ -7120,17 +7214,17 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
         __atomic_add_fetch(&fDirectFallbacks, 1, __ATOMIC_RELAXED);
         return false;
     };
-    if (!cover.enabled && job.serial != fDirectLastAttempt && tryDirect()) {
+    if (!cover.enabled && !again && job.serial != fDirectLastAttempt && tryDirect()) {
         if (wasCovering)
             __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
         return true;
     }
 
     // The DPU may still lease this very frame. Importing its UBWC tiles for composition can then wait for the
-    // shadow that composition would submit. Use the last complete shadow first, including on a retry of this serial
-    // (tryDirect runs once and restoreDirect uses a separate request).
+    // shadow that composition would submit. The lease ends first, including on a retry of this serial
+    // (tryDirect runs once and the return uses a separate request).
     if (fDirectNeedsShadow && fSwapTimeline->direct.flip.result == kPianoDpuFlipIndeterminate)
-        return restoreDirect() && leaveDirectUndrawn(job, covered);
+        return releasePanelSurface() && leaveDirectUndrawn(job, covered);
 
     // Outside a direct handoff the normal flip, hardware cursor and copy
     // paths own the frame. A live direct window has to retire through shadow.
@@ -7141,7 +7235,7 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     // An unsupported slot, stale backing or failed producer can only keep a
     // known image. Never read the previous direct allocation as a recovery source.
     if (unsupported || stale || !ready || updateRefusal == Reason::lease) {
-        if (!restoreDirect())
+        if (!releasePanelSurface())
             return false;
         // The swap's own frame, late or written again: the retry reads it once its fence has passed.
         return (!stale && (!job.fenced || retired)) || leaveDirectUndrawn(job, covered);
@@ -7149,7 +7243,7 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     return [&]() __attribute__((noinline)) {
         gopcompose::Overlay overlay;
         if (cursor && !overlayOf(cursor, job.x1, job.y1, &overlay, job.cursor))
-            return restoreDirect();
+            return releasePanelSurface();
         const auto width = uint32_t(fVideo.v_width), height = uint32_t(fVideo.v_height);
         const auto whole = gopcompose::panelRect(width, height);
         const auto onPanel = gopcompose::overlayOnPanel(overlay, width, height);
@@ -7175,7 +7269,8 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
             fDirectShadowSerial = job.serial;
             return ShadowResult::complete;
         }, [&] {
-            return restoreDirect() && (fDirectShadowSerial != job.serial || restoreScaled());
+            // Only a completed composition is a picture to show.
+            return fDirectShadowSerial == job.serial ? restoreDirect() && restoreScaled() : releasePanelSurface();
         }, [&] {
             fDirectAwaitingBase = false;
             gopcompose::commitJob(fPanel, plan, false, onPanel);
@@ -7208,9 +7303,7 @@ bool NativeGopDisplay::leaveDirectUndrawn(const Job &job, bool covered)
 bool NativeGopDisplay::skipChangedFrame(const Job &job)
 {
     // Retire the previous panel fetch before releasing the serial.
-    if (fDirectNeedsShadow && !restoreDirect()) return false;
-    if (!clearCursorPlane() || !restoreScaled()) return false;
-    if (fPanel.flipped && !dpuFlip(nullptr, &fSwapTimeline->fallbackFlip)) return false;
+    if (!releasePanelSurface() || !clearCursorPlane() || !restoreScaled()) return false;
     fPanel = {};
     leaveUndrawn(job);
     return true;
@@ -7226,8 +7319,7 @@ bool NativeGopDisplay::runVideoJob(const Job &job, bool covered, bool &shown)
     if ((job.refresh ? !panelFenceReady() : job.fenced && !covered) || (job.underlay.surface && !job.underlay.ready) ||
         (fDirectEnabled && !directSourcesCurrent(job)))
         return skipChangedFrame(job);
-    if (fDirectNeedsShadow && !restoreDirect()) return false;
-    if (!clearCursorPlane()) return false;
+    if (!keepDirect() || !clearCursorPlane()) return false;
 
     auto *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
     auto *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
@@ -7816,10 +7908,14 @@ void NativeGopDisplay::copyLoop()
                 IOLockSleep(fCopyLock, &fSlot, THREAD_UNINT);
                 continue;
             }
+            const bool dark = fDirectBarrierDark;
             if (fShotEnabled)
                 fCapture.beginWrite();
             IOLockUnlock(fCopyLock);
-            const bool ready = restoreDirect();
+            const bool released = dark ? releasePanelSurface(false, true) : keepDirect();
+            const bool ready = released || !fDirectNeedsShadow;   // the lease has to end, a late flip is PianoDpu's to settle
+            if (ready)
+                clearCursorPlane();   // the mode change hides it
             IOLockLock(fCopyLock);
             if (fShotEnabled)
                 fCapture.finishWrite();
@@ -7853,7 +7949,7 @@ void NativeGopDisplay::copyLoop()
                 continue;
             }
             // A writer, producer exit or reset may arrive without a swap.
-            // Release only after the worker confirms the return to shadow.
+            // PianoDpu then holds the frame on the panel by itself.
             uint64_t deadline;
             clock_interval_to_deadline(16, kMillisecondScale, &deadline);
             if (IOLockSleepDeadline(fCopyLock, &fSlot, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
@@ -7865,7 +7961,7 @@ void NativeGopDisplay::copyLoop()
                     if (fShotEnabled)
                         fCapture.beginWrite();
                     IOLockUnlock(fCopyLock);
-                    restoreDirect();
+                    keepDirect();
                     IOLockLock(fCopyLock);
                     if (fShotEnabled)
                         fCapture.finishWrite();
@@ -7942,6 +8038,12 @@ void NativeGopDisplay::copyLoop()
             const bool finished = runJob(job, retired, covered, &flipped, &drawn);
             settled = finished || (!job.scaledWidth && !fScaledPixels && !fSwapTimeline->frameHeld);
         }
+        // WindowServer's first frame is on the panel and the boot cover is over. From here every way back to the boot framebuffer,
+        // PianoDpu's own reverts included, finds black or a later picture there, never the one of the start.
+        if (flipped && fBootPixels && !fPhysical && !fExternal && !fSwapTimeline->bootCover.enabled) {
+            clearScanout();
+            fBootPixels = false;
+        }
         fSwapTimeline->fenceObservedUs = 0;
         IOLockLock(fCopyLock);
         if (fShotEnabled)
@@ -8012,7 +8114,7 @@ void NativeGopDisplay::copyLoop()
     clearCursorPlane();
     dropDecoded();
     if (fDirectEnabled) {
-        restoreDirect();
+        releasePanelSurface(false, true);
         // PianoDpu still holds the wired backing if scanout is indeterminate.
         OSSafeReleaseNULL(fDirectSurface);
         OSSafeReleaseNULL(fDirectLease);
@@ -8108,7 +8210,7 @@ int NativeGopDisplay::copyBootArtwork(void *context, const OSObject *surface, IO
 {
     auto *display = static_cast<NativeGopDisplay *>(context);
     if (!surface)
-        return ENXIO;
+        return display->fCopyAnyPicture ? 0 : ENXIO;   // the boot framebuffer is on the panel already
     const auto *iosurface = reinterpret_cast<const IOSurface *>(surface);
     const uint32_t format = ioSurfacePixelFormat(iosurface);
     if ((format != gopcompose::kFormatBGRA && format != gopcompose::kFormatBGRALossless) ||
@@ -8125,7 +8227,8 @@ int NativeGopDisplay::saveBootArtwork(IOMemoryMap *map, uint64_t offset, uint32_
         return ENXIO;
     const auto *pixels = reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) + offset;
     const bool cached = (map->getMapOptions() & kIOMapCacheMask) == kIOMapCopybackCache;
-    if (bootPicture({pixels, stride, width, height, gopcompose::kFormatBGRA}, cached) != gopbootcover::Picture::artwork)
+    if (!fCopyAnyPicture &&
+        bootPicture({pixels, stride, width, height, gopcompose::kFormatBGRA}, cached) != gopbootcover::Picture::artwork)
         return ENOENT;
     for (uint32_t y = 0; y < height; ++y) {
         const auto *row = pixels + uint64_t(y) * stride;

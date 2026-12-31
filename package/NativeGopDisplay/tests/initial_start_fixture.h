@@ -429,7 +429,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     ++pauses;
     return canRetire;
   }
-  bool pausePresentation(bool)
+  bool pausePresentation(bool, bool = false)
   {
     assert((fModeGate && fModeGate->inGate) || getWorkLoop()->inGate);
     ++pauses;
