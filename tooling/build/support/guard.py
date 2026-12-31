@@ -16,11 +16,11 @@ import zlib
 
 REPO = Path(__file__).resolve().parents[3]
 SETS = REPO / 'firmware/known-sets'
-# Parts of a path no member has: Apple's files and what is made of them, then the vendor's firmware, then a unit's own data.
+# Parts of a path no member has: Apple's files (.deflate: as they lie in the IPSW) and what is made of them, then the vendor's firmware, then a unit's own data.
 NAMES = ('kernelcollection', 'kernelcache', 'boot.bin', 'boot.img', 'disk.img', 'disk.sparse', 'esp.fat', 'apple.trustcache', 'macosx',
          'iphoneos', 'kernel_debug_kit', 'command_line_tools', 'cltools', 'libclang_rt', 'iomobileframebufferabi', 'originalusbxhciabi',
          'novatek_nt', 'mcu_upgrade', 'vpu35_4v', 'amss', 'gngbt', 'gen80000_', 'mipps-keys', 'touch-calibration', 'mac-identity', 'identity.toml')
-SUFFIXES = ('.dmg', '.ipsw', '.xip', '.pkg', '.aea', '.fcs.pem', '.mbn', '.mdt', '.fd', '.im4p', '.kc', '.mobileprovision', '.p12')
+SUFFIXES = ('.dmg', '.ipsw', '.xip', '.pkg', '.aea', '.fcs.pem', '.mbn', '.mdt', '.fd', '.im4p', '.kc', '.mobileprovision', '.p12', '.deflate')
 # File types of the vendor's firmware as the kernel asks for it, below the environment's firmware folder.
 FIRMWARE = 'usr/lib/firmware/'
 # The debug path in Qualcomm's UEFI drivers, as its own builds have it (modules built from source are below Build/pianoPkg), and in

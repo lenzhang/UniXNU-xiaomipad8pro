@@ -190,7 +190,8 @@ def seal(dist, revision):
     manifest = dict(format=MANIFEST_FORMAT, version=_version(), commit=revision, os_profile=board['CONFIG']['board']['os_profile'],
                     archives={role: dict(filename=name, bytes=(dist / name).stat().st_size, sha256=sha256_file(dist / name))
                               for role, name in ARCHIVE_NAMES.items()},
-                    remote_uefi=remote_uefi)
+                    remote_uefi=remote_uefi,
+                    remote_apple=_module('apple_pieces', 'tooling/build/support/apple_pieces.py').rows())   # ranges of Apple's IPSW, no bytes
     (dist / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
     return write_sums(dist)
 

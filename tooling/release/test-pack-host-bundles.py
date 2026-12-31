@@ -187,6 +187,7 @@ class PackHostBundlesTest(unittest.TestCase):
         bad_injections = [
             ('cache/com.apple.kernel', maint_test.signed(b'com.apple.kernel', 1), 'Apple'),
             ('cache/wifi/amss20.bin', b'VENDOR_BLOB', 'firmware'),
+            ('cache/apple/26C91/x.trustcache.deflate', b'raw', r'forbidden type \(\.deflate\)'),
             (f'cache/uefi/{unpinned_sha}', unpinned_uefi, 'unpinned UEFI'),
             ('cache/note.txt', home_leak, 'home path'),
             ('cache/proxy.txt', lan_leak, 'LAN address'),

@@ -1,0 +1,32 @@
+{
+ "comment": "Raw byte ranges of the IPSW, made by tooling/build/support/apple_pieces.py --update. Metadata only.",
+ "build": "26C91",
+ "url": "https://updates.cdn-apple.com/2026FallFCS/b4fd2908-58c9-4027-b19b-0a631089ba22/UniversalMac_27.3.1_26C91_Restore.ipsw",
+ "server_sha256": "92b0957141a4685d6beed7c9b8c58b2384ca18c28c3bac627b0aa9e0c45845e8",
+ "pieces": {
+  "KernelCache": {
+   "offset": 25611496389,
+   "bytes": 32697793,
+   "sha256": "ded0bf0d038e01e5469479ee4abf3777880b71f971e37392f86684afac00a381",
+   "file_sha256": "321f5be074bcac6e00c3f75574d43b8a0a00aa1582df569610c5b574d8633652"
+  },
+  "StaticTrustCache": {
+   "offset": 24021042137,
+   "bytes": 400437,
+   "sha256": "56a55ef903bc5583c8d812ba59e8ba3f52053ac565297f693e01d250d74a3f71",
+   "file_sha256": "24f64ad4ac053b40ed244c3db3f40dd0e86254f24448c67351f910b39feb50e8"
+  },
+  "Cryptex1,SystemTrustCache": {
+   "offset": 23942656432,
+   "bytes": 3197,
+   "sha256": "6a50e47bb225a56328611bb8a149de8b727698471274053b23e204ee3b669721",
+   "file_sha256": "3cbee5c51211d7da87dd1aafd4b8988501ffa38ff81b004677cdeec7396a7996"
+  },
+  "Cryptex1,AppTrustCache": {
+   "offset": 23941601041,
+   "bytes": 1993,
+   "sha256": "27de8404d67401530450e098c05be2faf548db9b0715f24f7a0a116d1181fcae",
+   "file_sha256": "96c0c299ed764814e1c5a3c526105ff9691c36058411edc9e2eddefc9bfe1165"
+  }
+ }
+}

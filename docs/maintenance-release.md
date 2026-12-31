@@ -31,7 +31,10 @@ The same kernel, initramfs, device tree and command line stay on the ESP in `EFI
 
 Three things are left out of the release, and the tablet puts them in ([assembly.py](../tooling/installer/assembly.py)):
 
-- **Apple's files.** The tablet fetches the members of the IPSW it needs from Apple.
+- **Apple's files.** The tablet fetches the members of the IPSW it needs from Apple. The four an update needs (31 MiB) come from Apple
+  through the computer: `install.sh` and `install.cmd` fetch their raw byte ranges, which `prebuilt-manifest.json` names (`remote_apple`),
+  and the tablet inflates and checks them. The ranges are in `tooling/repro/apple-pieces.json`. After `pins.json` has gone to another
+  macOS, `tooling/build/support/apple_pieces.py --update` makes that file again; until then the build stops.
 - **The vendor's firmware.** The drivers' objects have empty places for it, and `installer.img` has none. Both are filled from the tablet's
   own Android partitions, by [known digests](../firmware/known-sets/).
 - **The vendor's UEFI drivers.** `uefi.recipe.json` names 175 files at the commits of `unixnu.lock` in their publishers' repositories and
