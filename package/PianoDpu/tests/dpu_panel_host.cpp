@@ -66,7 +66,7 @@ static void testPacket()
       if (len && paneltables::kOnCommand[at] == c) inTable = true;
       at += len ? len : 2;
     }
-    CHECK(dcsAllowed(c, true) == (inTable || c == kDcsDisplayOff || c == kDcsSleepIn || c == kDcsSleepOut || c == kDcsDisplayOn));
+    CHECK(dcsAllowed(c, PanelKind::Boe) == (inTable || c == kDcsDisplayOff || c == kDcsSleepIn || c == kDcsSleepOut || c == kDcsDisplayOn));
     CHECK(dcsAllowed(c) == (c == kDcsDisplayOff || c == kDcsSleepIn || c == kDcsSleepOut || c == kDcsDisplayOn));
   }
 }
@@ -424,6 +424,30 @@ static void testVideoDisplayOn()
 // the bit no vendor byte leaves.
 static void testReplay()
 {
+  {   // Full CSOT replay on both stopped video links, plus module isolation.
+    CHECK(dcsAllowed(0xc4, PanelKind::Csot) && !dcsAllowed(0xc4, PanelKind::Boe));
+    CHECK(!dcsAllowed(0xc4) && !dcsAllowed(0xc4, PanelKind::Unknown));
+    model::Dpu m = wakeFixture();
+    Options o;
+    o.kind = panelKind(0);
+    o.replay = true;
+    o.rateHz = 120;
+    LivePath p = readPath(m);
+    const Result off = panelOff(m, p, o);
+    CHECK(off.ok && off.enginesStopped);
+    const Result on = panelOn(m, p, o, off.enginesStopped, off.fetch);
+    CHECK(on.ok && on.replay.ok() && on.replay.sent == 102 && on.pps.ok);
+    CHECK(m.lit() && !m.glitches && clean(m));
+    CHECK(m.longWrites.size() == 204 && m.ppsPackets.size() == 2);
+    for (unsigned link : {0u, 1u}) {
+      const auto packet = [&](size_t n) { return m.longWrites.at(2*n + link).bytes; };
+      CHECK(packet(3) == std::vector<uint8_t>({0xd1, 0x20}));
+      CHECK(packet(81) == std::vector<uint8_t>({0xc4, 0x82}));
+      CHECK(packet(88) == std::vector<uint8_t>({0xc4, 0x06}));
+      CHECK(packet(100) == std::vector<uint8_t>({0xb3, 0x40}));
+      CHECK(packet(101) == std::vector<uint8_t>({0xb2, 0x91}));
+    }
+  }
   {   // the control: no bit, no vendor byte, no PPS
     model::Dpu m = wakeFixture();
     LivePath p = readPath(m);
@@ -435,6 +459,7 @@ static void testReplay()
   {   // the full replay: every record on both links in the table's order, the PPS after 0x29 on both links
     model::Dpu m = wakeFixture();
     Options o;
+    o.kind = PanelKind::Boe;
     o.replay = true;
     LivePath p = readPath(m);
     const Result off = panelOff(m, p, o);
@@ -496,6 +521,7 @@ static void testReplay()
   {   // the rate group of the live rate: a wake at 90 Hz programs the 90 Hz bytes, not the table's 120 Hz ones
     model::Dpu m = wakeFixture();
     Options o;
+    o.kind = PanelKind::Boe;
     o.replay = true;
     o.rateHz = 90;
     LivePath p = readPath(m);
@@ -510,6 +536,7 @@ static void testReplay()
     model::Dpu m = wakeFixture();
     Options o;
     o.engines = false;
+    o.kind = PanelKind::Boe;
     o.replay = true;
     m.hangLongAt[1] = hang;
     LivePath p = readPath(m);
@@ -523,6 +550,7 @@ static void testReplay()
   {   // a hung record: the replay stops there, the hosts are reset and restored, the wake stands without the PPS
     model::Dpu m = wakeFixture();
     Options o;
+    o.kind = PanelKind::Boe;
     o.replay = true;
     m.hangLongAt[0] = 40;   // DSI0's 40th long packet: replay record 39 (0-based)
     LivePath p = readPath(m);
@@ -538,6 +566,7 @@ static void testReplay()
   {   // a hung PPS: taken back by the stopped hosts' reset; the wake stands and reports it
     model::Dpu m = wakeFixture();
     Options o;
+    o.kind = PanelKind::Boe;
     o.replay = true;
     m.hangLongAt[1] = 96;   // DSI1's 96th long packet: the PPS (the 95 records before it)
     LivePath p = readPath(m);

@@ -333,7 +333,7 @@ void edge(bool wake)
   CHECK(handled && !result);
 }
 
-void scenario(Fault f)
+void scenario(Fault f, bool csot)
 {
   Rig r(f);
   rig = &r;
@@ -361,7 +361,7 @@ void scenario(Fault f)
   b.set(m, kMdp + kCtlBase + kCtlPipeActive, 0x30000);
   b.set(m, kMdp + kCtlBase + kCtlFetchActive, 0x30000);
   b.set(m, kMdp + kTopIntrEn, 1u << 27);
-  m.reg[pinIo(kPanelIdGpio)] = 1;
+  m.reg[pinIo(kPanelIdGpio)] = csot ? 0 : 1;
   for (unsigned i = 0; i < 2; ++i) {
     b.set(m, slices::intfReg(i+1, kIntfHsyncCtl), (576u << 16) | 16);
     b.set(m, slices::intfReg(i+1, kIntfVsyncPeriod), 576 * 9240);
@@ -464,6 +464,13 @@ void scenario(Fault f)
     if (f == none || f == lateByte || f == vote || f == holder) {
       CHECK(r.starts == 2 && r.hz == gHz && gCold.phase == Suspend::dark);
       CHECK(!differences(m, b, false));
+      CHECK(gCold.image.kind == (csot ? panel::PanelKind::Csot : panel::PanelKind::Boe));
+      for (const auto &stream : m.dcs) {
+        const size_t count = csot ? 105 : 98; // prefix, sleep-out, display-on and PPS
+        CHECK(stream.size() >= count);
+        if (stream.size() >= count)
+          CHECK(stream[stream.size() - count + 3] == Bytes({0xd1, uint8_t(csot ? 0x20 : 0)}));
+      }
       if (f == lateByte) CHECK(r.late && m.now > r.late);
     }
     if (f == none)
@@ -497,12 +504,12 @@ void scenario(Fault f)
 
 int main()
 {
-  for (unsigned f = none; f <= superseded; ++f) {
+  for (bool csot : {false, true}) for (unsigned f = none; f <= superseded; ++f) {
     const unsigned before = gFailures;
-    scenario(Fault(f));
-    if (gFailures != before) std::fprintf(stderr, "scenario %u failed\n", f);
+    scenario(Fault(f), csot);
+    if (gFailures != before) std::fprintf(stderr, "%s scenario %u failed\n", csot ? "CSOT" : "BOE", f);
   }
   std::printf("cold-suspend: %u scenarios, %u checks, %u failures, %zu bytes of state\n",
-              unsigned(superseded) + 1, gChecks, gFailures, sizeof(Suspend));
+              2 * (unsigned(superseded) + 1), gChecks, gFailures, sizeof(Suspend));
   return gFailures != 0;
 }

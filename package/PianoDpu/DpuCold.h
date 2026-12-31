@@ -330,7 +330,8 @@ struct Snapshot {
   bool valid = false;
   unsigned depth = 0;
   unsigned rateHz = 0;
-  bool sleeping = false, b3First = false;
+  bool sleeping = false;
+  panel::PanelKind kind = panel::PanelKind::Unknown;
   uint32_t pinCfg[3] = {};
   uint32_t dsi[2][kDsiWordCount] = {};
   uint32_t dsiCheck[2][kDsiCheckCount] = {};    // kDsiCheckWords as read (depth 2 and 3)
@@ -377,6 +378,8 @@ bool capture(Io &io, unsigned depth, Snapshot &s, const char **why)
   __builtin_memset(&s, 0, sizeof s);
   s.ccRefused = -1;
   s.depth = depth;
+  s.kind = panel::panelKind(io.rd(pinIo(kPanelIdGpio)));
+  if (s.kind == panel::PanelKind::Unknown) return *why = "panel ID unavailable", false;
   for (unsigned i = 0; i < 3; ++i) {
     s.pinCfg[i] = io.rd(pinCfg(kPins[i]));
     if ((s.pinCfg[i] & (kPinFunc | kPinOe)) != kPinOe) return *why = "a panel pin (reset, VSP or VSN) is not a GPIO output", false;
@@ -613,7 +616,7 @@ struct Run {
     at("on-commands");
     panel::Options o;
     o.rateHz = s.rateHz;
-    o.b3First = s.b3First;
+    o.kind = s.kind;
     const panel::Replay replay = panel::sendOnCommand(io, o);
     r.stores += replay.stores;
     r.dcsSent += replay.sent;

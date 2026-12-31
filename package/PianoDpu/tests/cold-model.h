@@ -313,6 +313,7 @@ constexpr uint32_t kAhbOnXo = 0x00000000, kAhbOnPll1 = 0x41f;   // XO; PLL1 main
 static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
 {
   Boot b;
+  m.reg[pinIo(kPanelIdGpio)] = 1;  // BOE reference fixture
   const bool pll1 = ccPllOf(false, ahbCfg) == 1;
   for (unsigned g : kPins) {
     m.reg[pinCfg(g)] = kPinOe | 0x1c0u;   // GPIO, output, 16 mA

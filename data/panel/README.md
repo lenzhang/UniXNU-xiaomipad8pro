@@ -27,8 +27,20 @@ calibration data. Only the data is here: no function, comment, structure or othe
 is copied. The C-side RC arithmetic in `package/PianoDpu/DpuDsc.h` is written from the VESA DSC 1.1/1.2
 specification's field list and formulas (its results are checked byte-for-byte against `packed128` in the host
 tests). Nothing here is per-unit: the on-command and the PPS are the same for every piano panel of this variant.
-The CSOT 42-02-0a twin panel's bytes (a different ESD D1, a different vendor block, B3 before B2) are not
-carried; this unit's panel is the BOE 35-02-0b.
+## CSOT P81 42-02-0a
+
+The second table, `nt36532-csot-on-command.tbl`, records the vendor-specific DCS payloads for
+GPIO100 low. Source: the stock piano OS4.0.6.0.XPYCNXM device tree, node
+`qcom,mdss_dsi_p81_42_02_0a_dualdsi_dsc_vid`, timing@120, property
+`qcom,mdss-dsi-on-command`. Its source digest covers that property only. No per-unit calibration is used.
+The two modules have different ESD D1 values, vendor pages and final B2/B3 order. Keep the runtime
+rate switch separate from full initialization. The original BOE data and shared DSC configuration stay unchanged.
+
+The cold-path model checks both links. For an independent payload comparison, build its test with
+`-DPIANO_DUMP_PANEL_DCS`, redirect stdout to a trace, then run
+`python3 tooling/panel/check-p81-trace.py /path/to/stock/dtbo.img /path/to/trace`.
+This checks each payload in order at 90, 120 and 144 Hz. It does not check DSI transport headers, board
+power sequencing or real hardware. Keep the DTBO local. No physical wake result is claimed.
 
 ## Format
 

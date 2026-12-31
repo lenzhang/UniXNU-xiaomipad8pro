@@ -1766,6 +1766,15 @@ void publishPanelTrace()
 bool panelSleep()
 {
   if (gAsleep || gPanelBroken) return false;
+  // Latch even in fixed-Hz mode, where the mode switcher never samples GPIO100.
+  // Replay can be enabled between sleep and wake. Do not stop a panel we cannot identify.
+  if (gPanelOptions.engines) {
+    gPanelOptions.kind = panel::panelKind(gIo.rd(kTlmm + uint64_t(kPanelIdGpio) * kTlmmStride + 4));
+    if (gPanelOptions.kind == panel::PanelKind::Unknown) {
+      note("panel: sleep refused: panel ID unavailable");
+      return false;
+    }
+  }
   if (!flipPanelBegin(gA.directScanout)) return false;
   const LivePath live = readPath(gIo, gA.ahbVote == 1);
   if (!live.ok || live.ctl != gPath.ctl) {

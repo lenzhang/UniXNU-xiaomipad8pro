@@ -47,7 +47,7 @@ struct Suspend {
     // A failed capture leaves all supplies up and only the timing engines
     // stopped. Resume owns precisely the mask we stopped.
     if (!capture(io, kMdssDepth, image, &why)) return true;
-    image.b3First = !(io.rd(pinIo(kPanelIdGpio)) & 1u);
+    // capture() latched the complete panel variant before removing power.
     image.rateHz = hz;
     image.sleeping = phase == retained;
     io.wr(kMdp + kTopIntrEn, 0);

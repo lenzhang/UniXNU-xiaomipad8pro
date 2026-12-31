@@ -82,17 +82,38 @@ struct RequestGate {
   }
 };
 
-// The sleep commands always; with the replay on (bit 4), every command byte the committed on-command prefix starts
-// a packet with (the vendor page selects and parameters of data/panel/nt36532-on-command.tbl). Without the bit no
-// live path can send a vendor byte.
-inline bool dcsAllowed(uint8_t c, bool replay = false)
+// GPIO100 is sampled while the panel is up. A failed MMIO read is not a BOE ID.
+enum class PanelKind : uint8_t { Unknown, Boe, Csot };
+constexpr PanelKind panelKind(uint32_t id)
+{
+  return id == UINT32_MAX ? PanelKind::Unknown : (id & 1u) ? PanelKind::Boe : PanelKind::Csot;
+}
+
+struct ReplayTable {
+  const uint8_t *data;
+  unsigned bytes, writes;
+};
+
+constexpr ReplayTable replayTable(PanelKind kind)
+{
+  using namespace paneltables;
+  if (kind == PanelKind::Csot)
+    return {kCsotOnCommand, kCsotOnCommandReplayBytes, kCsotOnCommandReplayWrites};
+  if (kind == PanelKind::Boe)
+    return {kOnCommand, kOnCommandReplayBytes, kOnCommandReplayWrites};
+  return {nullptr, 0, 0};
+}
+
+// Outside replay only the four standard sleep commands are legal. During replay
+// use the selected module's own prefix, never the union of both vendor tables.
+inline bool dcsAllowed(uint8_t c, PanelKind kind = PanelKind::Unknown)
 {
   if (c == kDcsDisplayOff || c == kDcsSleepIn || c == kDcsSleepOut || c == kDcsDisplayOn) return true;
-  if (!replay) return false;
-  for (unsigned at = 0; at < paneltables::kOnCommandReplayBytes;) {
-    const unsigned len = paneltables::kOnCommand[at++];
-    if (len && paneltables::kOnCommand[at] == c) return true;
-    at += len ? len : 2;   // a delay record: len 0 and two bytes
+  const ReplayTable table = replayTable(kind);
+  for (unsigned at = 0; at < table.bytes;) {
+    const unsigned len = table.data[at++];
+    if (len && table.data[at] == c) return true;
+    at += len ? len : 2;
   }
   return false;
 }
@@ -124,7 +145,7 @@ struct Options {
   bool powerRead = false;      // DCS 0x0a (get power mode) on DSI0 before 0x11 and after 0x29 in the stopped command window (bit 2)
   bool videoDisplayOn = false; // 0x29 once more in video mode after the scan-out restart (bit 3)
   bool replay = false;         // the M5 grey wake replay (bit 4): the on-command before 0x11, the PPS after 0x29; stopped engines only
-  bool b3First = false;        // GPIO100 low (CSOT P81) reverses the final rate pair
+  PanelKind kind = PanelKind::Unknown;
   unsigned rateHz = 0;         // with replay: the live rate's panel-side group replaces the table's boot-time B2/B3 bytes
 };
 
@@ -356,13 +377,19 @@ Replay sendOnCommand(Io &io, const Options &o)
 {
   Replay rp;
   rp.attempted = true;
-  rp.wanted = paneltables::kOnCommandReplayWrites;
+  const ReplayTable table = replayTable(o.kind);
+  if (!table.data) {
+    rp.failedAt = 0;
+    rp.fail.why = "panel ID unavailable";
+    return rp;
+  }
+  rp.wanted = table.writes;
   unsigned at = 0, index = 0;
   uint8_t payload[kMaxPacketWords * 4];
-  while (at < paneltables::kOnCommandReplayBytes) {
-    const unsigned len = paneltables::kOnCommand[at++];
+  while (at < table.bytes) {
+    const unsigned len = table.data[at++];
     if (!len) {   // a delay in milliseconds, high byte first
-      io.sleepMs(unsigned(paneltables::kOnCommand[at]) << 8 | paneltables::kOnCommand[at + 1]);
+      io.sleepMs(unsigned(table.data[at]) << 8 | table.data[at + 1]);
       at += 2;
       continue;
     }
@@ -371,20 +398,16 @@ Replay sendOnCommand(Io &io, const Options &o)
       rp.fail.why = "a record longer than the packet buffer";
       return rp;
     }
-    for (unsigned i = 0; i < len; ++i) payload[i] = paneltables::kOnCommand[at + i];
-    // The table ends with the BOE B2/B3 pair. Other pages can use the
+    for (unsigned i = 0; i < len; ++i) payload[i] = table.data[at + i];
+    // The final pair is B2/B3 for BOE and B3/B2 for CSOT. Other pages can use the
     // same command numbers and must stay byte-for-byte unchanged.
-    const bool rate = len == 2 && at + len + 3 >= paneltables::kOnCommandReplayBytes &&
+    const bool rate = len == 2 && at + len + 3 >= table.bytes &&
                       (payload[0] == 0xb2 || payload[0] == 0xb3);
-    if (rate && o.b3First) {
-      payload[0] ^= 1;
-      payload[1] = payload[0] == 0xb2 ? kModes[1].b2 : kModes[1].b3;
-    }
     // The live rate's group replaces the table's boot-time (120 Hz) B2/B3 bytes when the caller sets a rate.
     if (rate && o.rateHz)
       for (const Mode &m : modes::kPanelModes)
         if (m.hz == o.rateHz) payload[1] = payload[0] == 0xb2 ? m.b2 : m.b3;
-    if (!dcsAllowed(payload[0], true)) {
+    if (!dcsAllowed(payload[0], o.kind)) {
       rp.failedAt = int(index);
       rp.fail.why = "a record outside the widened dcsAllowed";
       return rp;

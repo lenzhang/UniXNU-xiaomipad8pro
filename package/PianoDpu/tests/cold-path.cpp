@@ -231,30 +231,72 @@ static void refusals()
   }
 }
 
+// Compare both links to a BOE golden sequence with the independently
+// specified CSOT differences applied. The missing ID path must never cut power.
+static void variantCycles()
+{
+  {
+    Model m;
+    boot(m);
+    m.reg[pinIo(kPanelIdGpio)] = UINT32_MAX;
+    Snapshot s;
+    const char *why = "";
+    CHECK(!capture(m, kMdssDepth, s, &why) && !s.valid && why);
+    CHECK(m.stored.empty() && m.vddioOn);
+    CHECK(!panel::sendOnCommand(m, panel::Options()).ok());
+    CHECK(m.dcs[0].empty() && m.dcs[1].empty() && m.stored.empty());
+    noViolations(m);
+  }
+  for (bool csot : {false, true}) {
+    for (unsigned hz : {60u, 90u, 120u, 144u}) {
+      Model m;
+      boot(m);
+      m.reg[pinIo(kPanelIdGpio)] = csot ? 0 : 1;
+      Snapshot s;
+      const char *why = "";
+      CHECK(capture(m, kMdssDepth, s, &why));
+      CHECK(s.kind == (csot ? panel::PanelKind::Csot : panel::PanelKind::Boe));
+      s.rateHz = hz;
+      CHECK(powerOff(m, s).ok);
+      m.collapseMmcx();
+      m.reg[pinIo(kPanelIdGpio)] = UINT32_MAX; // use the saved ID during wake
+      for (auto &commands : m.dcs) commands.clear();
+      const auto restored = powerOn(m, s, kMdssDepth);
+      CHECK(restored.ok && !restored.refused && !restored.dcsFailed);
+      auto want = expectedOn();
+      if (csot) {
+        CHECK(want.at(3) == Bytes({0xd1, 0x00}) && want.at(81) == Bytes({0xbc, 0x77, 0x07}));
+        want[3] = {0xd1, 0x20};
+        want.erase(want.begin() + 81);
+        want.insert(want.begin() + 81, {{0xc4, 0x82}, {0xff, 0x26}, {0xfb, 0x01}, {0x3b, 0x06},
+                                      {0x4b, 0x06}, {0xff, 0x22}, {0xfb, 0x01}, {0xc4, 0x06}});
+      }
+      const Bytes b2{0xb2, uint8_t(hz == 60 || hz == 120 ? 0x91 : 0)};
+      const Bytes b3{0xb3, uint8_t(hz == 90 ? 0x80 : hz == 144 ? 0 : 0x40)};
+      want[want.size() - 5] = csot ? b3 : b2;
+      want[want.size() - 4] = csot ? b2 : b3;
+      CHECK(want.size() == (csot ? 105 : 98));
+      for (unsigned link : {0u, 1u}) {
+        CHECK(m.dcs[link] == want);
+#ifdef PIANO_DUMP_PANEL_DCS
+        // Final packet is DSC PPS, verified above separately from the DCS stream.
+        for (size_t i = 0; i + 1 < m.dcs[link].size(); ++i) {
+          std::printf("DCS %s %u %u ", csot ? "CSOT" : "BOE", hz, link);
+          for (auto byte : m.dcs[link][i]) std::printf("%02x", unsigned(byte));
+          std::printf("\n");
+        }
+#endif
+      }
+      noViolations(m);
+    }
+  }
+}
+
 int main()
 {
   packets();
   guard();
-  // CSOT order on a non-default panel rate. Only the final pair changes.
-  {
-    Model m;
-    boot(m);
-    Snapshot s;
-    const char *why = "";
-    CHECK(capture(m, kMdssDepth, s, &why));
-    s.rateHz = 90;
-    s.b3First = true;
-    CHECK(powerOff(m, s).ok);
-    m.collapseMmcx();
-    for (auto &commands : m.dcs) commands.clear();
-    const auto restored = powerOn(m, s, kMdssDepth);
-    CHECK(restored.ok);
-    auto want = expectedOn();
-    want[want.size() - 5] = {0xb3, 0x80};
-    want[want.size() - 4] = {0xb2, 0x00};
-    for (auto &commands : m.dcs) CHECK(commands == want);
-    noViolations(m);
-  }
+  variantCycles();
   for (unsigned depth : {kPanel, kLink, kMdssDepth}) cycle(depth);
   cycle(kMdssDepth, kAhbOnPll1);
   slavePll();
