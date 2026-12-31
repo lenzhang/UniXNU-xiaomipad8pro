@@ -180,6 +180,7 @@ struct OnboardingAndControlCenterTests {
 
   static func testProMotionModeSelection() {
     precondition(PianoProMotionCore.nearestPreset(forRefreshHz: 60.0) == .power60)
+    precondition(PianoProMotionCore.nearestPreset(forRefreshHz: 90.02) == .smooth90)
     precondition(PianoProMotionCore.nearestPreset(forRefreshHz: 119.98) == .balanced120)
     precondition(PianoProMotionCore.nearestPreset(forRefreshHz: 144.0) == .max144)
 
@@ -211,6 +212,15 @@ struct OnboardingAndControlCenterTests {
       currentPixelWidth: 3200, currentPixelHeight: 2136,
       targetHz: 144
     ) == 0)
+    // One button for each rate at the current size, and none for a rate only another size has.
+    func presets(_ m: [PianoDisplayModeCandidate], _ w: Int, _ h: Int) -> [PianoRefreshPreset] {
+      PianoProMotionCore.presets(candidates: m, currentWidth: w, currentHeight: h, currentPixelWidth: 2 * w, currentPixelHeight: 2 * h)
+    }
+    precondition(presets(modes, 1600, 1068) == [.power60, .balanced120, .max144])
+    precondition(presets(modes, 1280, 854) == [.balanced120])
+    let ninety = PianoDisplayModeCandidate(width: 1600, height: 1068, pixelWidth: 3200, pixelHeight: 2136, refreshRate: 90.0)
+    precondition(presets(modes + [ninety], 1600, 1068) == [.power60, .smooth90, .balanced120, .max144])
+    precondition(presets([], 1600, 1068).isEmpty)
   }
 
   static func testTouchOskAndUnlockModels() {

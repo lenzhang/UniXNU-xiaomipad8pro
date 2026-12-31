@@ -183,6 +183,7 @@ final class PianoControlCenterStore: ObservableObject {
   @Published var oskMode: PianoOskLayoutMode = .docked
   @Published var unlockStatus: PianoUnlockSnapshot = PianoUnlockSnapshot()
   @Published var refreshPreset: PianoRefreshPreset = .balanced120
+  @Published var refreshPresets: [PianoRefreshPreset] = []   // the panel's rates at the current size: one button each
   @Published var measuredRefreshHz: Double = 120.0
 
   @Published var powerSettingsAvailable: Bool = false
@@ -218,6 +219,7 @@ final class PianoControlCenterStore: ObservableObject {
   var writeSmoothFirst: (Bool) -> Bool = PianoReduceTransparencyBridge.write
   var openSmoothFirstSettings: () -> Void = { PianoReduceTransparencyBridge.openSettings() }
   private var keepAwakeAssertion: IOPMAssertionID = 0
+  private var refreshCheck: Task<Void, Never>?
 
   init(registerNotifications: Bool = true) {
     refreshLocalControls()
@@ -355,6 +357,8 @@ final class PianoControlCenterStore: ObservableObject {
     let hz = PianoProMotionBridge.readCurrentRefreshHz(fallbackLiveHz: fallbackLiveHz)
     measuredRefreshHz = hz
     refreshPreset = PianoProMotionCore.nearestPreset(forRefreshHz: hz)
+    let rates = PianoProMotionBridge.availablePresets()
+    if refreshPresets != rates { refreshPresets = rates }
   }
 
   func syncFromLiveState(_ ls: PianoLiveState) {
@@ -410,28 +414,36 @@ final class PianoControlCenterStore: ObservableObject {
 
   func selectRefreshPreset(_ preset: PianoRefreshPreset, showHUD: Bool = true) {
     guard PianoProMotionBridge.applyPreset(preset) else {   // no such mode at this size, or macOS refused: show the rate in force
-      syncRefreshRate(fallbackLiveHz: 0)
-      if showHUD {
-        hud.show(PianoHUDContent(
-          icon: "exclamationmark.triangle.fill",
-          title: PianoL10n.s(en: "\(preset.rawValue) Hz not available", zh: "无法切换到 \(preset.rawValue)Hz"),
-          subtitle: PianoL10n.s(en: "The display keeps its current rate", zh: "屏幕保持当前刷新率")
-        ))
-      }
-      onStateMutated?()
+      refreshPresetRefused(preset)
       return
     }
-    withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
-      refreshPreset = preset
-      measuredRefreshHz = Double(preset.rawValue)
+    withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) { refreshPreset = preset }
+    onStateMutated?()
+    // The driver changes the panel within a few frames of macOS's answer and then says what it measured, or that the old rate stayed.
+    refreshCheck?.cancel()
+    refreshCheck = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 600_000_000)
+      guard let self, !Task.isCancelled else { return }
+      if PianoProMotionBridge.panelRefused(preset) {
+        self.refreshPresetRefused(preset)
+        return
+      }
+      self.syncRefreshRate(fallbackLiveHz: 0)
+      if showHUD {
+        self.hud.show(PianoHUDContent(icon: preset.symbolName, title: preset.fullTitle, subtitle: preset.subtitle))
+      }
+      self.onStateMutated?()
     }
-    if showHUD {
-      hud.show(PianoHUDContent(
-        icon: preset.symbolName,
-        title: preset.fullTitle,
-        subtitle: preset.subtitle
-      ))
-    }
+  }
+
+  private func refreshPresetRefused(_ preset: PianoRefreshPreset) {
+    syncRefreshRate(fallbackLiveHz: 0)
+    PianoProMotionBridge.persistPresetChoice(refreshPreset)   // the rate in force is the one to come back to
+    hud.show(PianoHUDContent(
+      icon: "exclamationmark.triangle.fill",
+      title: PianoL10n.s(en: "\(preset.rawValue) Hz not available", zh: "无法切换到 \(preset.rawValue)Hz"),
+      subtitle: PianoL10n.s(en: "The display keeps its current rate", zh: "屏幕保持当前刷新率")
+    ))
     onStateMutated?()
   }
 
@@ -825,7 +837,7 @@ struct PianoLiquidGlassControlCenterView: View {
           .background(kPianoBlue.opacity(0.14), in: Capsule())
       }
       HStack(spacing: 5) {
-        ForEach(PianoRefreshPreset.allCases) { p in
+        ForEach(store.refreshPresets) { p in
           let sel = store.refreshPreset == p
           Button {
             store.selectRefreshPreset(p)
@@ -836,6 +848,7 @@ struct PianoLiquidGlassControlCenterView: View {
               Text(p.shortTitle)
                 .font(.system(size: 10.5, weight: .semibold))
                 .lineLimit(1)
+                .minimumScaleFactor(0.7)
             }
             .foregroundStyle(sel ? .white : .primary.opacity(0.85))
             .frame(maxWidth: .infinity, minHeight: 26, maxHeight: 26)

@@ -513,10 +513,11 @@ public enum PianoUnlockBridge {
   }
 }
 
-// MARK: - 4. ProMotion Refresh Rate Presets (60Hz / 120Hz / 144Hz + piano-panel-rate sync)
+// MARK: - 4. ProMotion Refresh Rate Presets (60 / 90 / 120 / 144 Hz + piano-panel-rate sync)
 
 public enum PianoRefreshPreset: Int, CaseIterable, Identifiable, Sendable {
   case power60 = 60
+  case smooth90 = 90
   case balanced120 = 120
   case max144 = 144
 
@@ -525,6 +526,7 @@ public enum PianoRefreshPreset: Int, CaseIterable, Identifiable, Sendable {
   public var shortTitle: String {
     switch self {
     case .power60: return PianoL10n.s(en: "Saver 60Hz", zh: "省电 60Hz")
+    case .smooth90: return PianoL10n.s(en: "Light 90Hz", zh: "轻快 90Hz")
     case .balanced120: return PianoL10n.s(en: "Adaptive 120Hz", zh: "均衡 120Hz")
     case .max144: return PianoL10n.s(en: "Max 144Hz", zh: "满血 144Hz")
     }
@@ -533,6 +535,7 @@ public enum PianoRefreshPreset: Int, CaseIterable, Identifiable, Sendable {
   public var fullTitle: String {
     switch self {
     case .power60: return PianoL10n.s(en: "Power Saver 60Hz", zh: "省电 60Hz")
+    case .smooth90: return PianoL10n.s(en: "Light 90Hz", zh: "轻快 90Hz")
     case .balanced120: return PianoL10n.s(en: "Balanced Adaptive 120Hz", zh: "均衡自适应 120Hz")
     case .max144: return PianoL10n.s(en: "Full Speed 144Hz", zh: "满血 144Hz")
     }
@@ -541,6 +544,7 @@ public enum PianoRefreshPreset: Int, CaseIterable, Identifiable, Sendable {
   public var subtitle: String {
     switch self {
     case .power60: return PianoL10n.s(en: "Extended battery endurance", zh: "静态阅读与超长续航")
+    case .smooth90: return PianoL10n.s(en: "Smoother scrolling, modest power", zh: "滚动更顺，耗电不多")
     case .balanced120: return PianoL10n.s(en: "Smooth daily ProMotion", zh: "日常丝滑与功耗均衡")
     case .max144: return PianoL10n.s(en: "3.2K 144Hz peak responsiveness", zh: "3.2K 满帧极致跟手")
     }
@@ -549,6 +553,7 @@ public enum PianoRefreshPreset: Int, CaseIterable, Identifiable, Sendable {
   public var symbolName: String {
     switch self {
     case .power60: return "leaf.fill"
+    case .smooth90: return "wind"
     case .balanced120: return "sparkles"
     case .max144: return "bolt.horizontal.fill"
     }
@@ -574,9 +579,21 @@ public struct PianoDisplayModeCandidate: Equatable, Sendable {
 public enum PianoProMotionCore {
   public static func nearestPreset(forRefreshHz hz: Double) -> PianoRefreshPreset {
     if hz <= 0 { return .balanced120 }
-    if hz < 90.0 { return .power60 }
+    if hz < 75.0 { return .power60 }
+    if hz < 105.0 { return .smooth90 }
     if hz < 132.0 { return .balanced120 }
     return .max144
+  }
+
+  /// The rates a button may stand for: those macOS has at the current size.
+  public static func presets(
+    candidates: [PianoDisplayModeCandidate],
+    currentWidth: Int, currentHeight: Int, currentPixelWidth: Int, currentPixelHeight: Int
+  ) -> [PianoRefreshPreset] {
+    PianoRefreshPreset.allCases.filter {
+      selectModeIndex(candidates: candidates, currentWidth: currentWidth, currentHeight: currentHeight,
+                      currentPixelWidth: currentPixelWidth, currentPixelHeight: currentPixelHeight, targetHz: $0.rawValue) != nil
+    }
   }
 
   public static func selectModeIndex(
@@ -620,7 +637,7 @@ public enum PianoProMotionBridge {
     "piano-panel-rate" as CFString,
   ]
   public static let preferredRateKey: CFString = "PreferredRefreshRate" as CFString
-  public static let displaysSeenKey: CFString = "DisplaysSeen" as CFString
+  public static let displaysSeenKey: CFString = "DisplaysWithRate" as CFString
   public static let notifyName = "com.unixnu.piano-panel-rate.changed"
 
   public static func resolveBuiltinDisplayID() -> CGDirectDisplayID {
@@ -654,21 +671,55 @@ public enum PianoProMotionBridge {
     return uuidStrings.joined()
   }
 
+  /// A number the display drivers publish; the class can have an instance for an external output without it.
+  private static func driverNumber(_ className: String, _ key: String) -> Double? {
+    var it: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(className), &it) == KERN_SUCCESS else { return nil }
+    defer { IOObjectRelease(it) }
+    var found: Double?
+    while case let service = IOIteratorNext(it), service != 0 {
+      if let n = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber {
+        found = n.doubleValue
+      }
+      IOObjectRelease(service)
+    }
+    return found
+  }
+
+  /// True when the panel could not take this rate and kept the one it had.
+  public static func panelRefused(_ preset: PianoRefreshPreset) -> Bool {
+    driverNumber("NativeGopDisplay", "PianoRefreshRefused") == Double(preset.rawValue)
+  }
+
+  private static func modesOfPanel() -> (panel: CGDirectDisplayID, current: CGDisplayMode, modes: [CGDisplayMode],
+                                         candidates: [PianoDisplayModeCandidate])? {
+    let panel = resolveBuiltinDisplayID()
+    let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
+    guard let cur = CGDisplayCopyDisplayMode(panel),
+          let modes = CGDisplayCopyAllDisplayModes(panel, opts) as? [CGDisplayMode], !modes.isEmpty else { return nil }
+    let candidates = modes.map {
+      PianoDisplayModeCandidate(width: $0.width, height: $0.height, pixelWidth: $0.pixelWidth, pixelHeight: $0.pixelHeight,
+                                refreshRate: $0.refreshRate)
+    }
+    return (panel, cur, modes, candidates)
+  }
+
+  /// The rates of the built-in panel at its current size.
+  public static func availablePresets() -> [PianoRefreshPreset] {
+    guard let p = modesOfPanel() else { return [] }
+    return PianoProMotionCore.presets(candidates: p.candidates, currentWidth: p.current.width, currentHeight: p.current.height,
+                                      currentPixelWidth: p.current.pixelWidth, currentPixelHeight: p.current.pixelHeight)
+  }
+
+  /// The rate the driver counted on the panel's frames after its last change; macOS's own number only where there is none.
   public static func readCurrentRefreshHz(fallbackLiveHz: Double = 0) -> Double {
+    if let mhz = driverNumber("PianoDpu", "piano-dpu-refresh-mhz"), mhz >= 30_000 { return mhz * 0.001 }
     let panel = resolveBuiltinDisplayID()
     if let mode = CGDisplayCopyDisplayMode(panel), mode.refreshRate >= 30.0 {
       return mode.refreshRate
     }
     if fallbackLiveHz >= 30.0 {
       return fallbackLiveHz
-    }
-    let dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoDpu"))
-    if dpu != 0 {
-      defer { IOObjectRelease(dpu) }
-      if let num = IORegistryEntryCreateCFProperty(dpu, "piano-dpu-refresh-mhz" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber {
-        let hz = num.doubleValue * 0.001
-        if hz >= 30.0 { return hz }
-      }
     }
     for dom in panelRateDomains {
       CFPreferencesAppSynchronize(dom)
@@ -697,28 +748,15 @@ public enum PianoProMotionBridge {
     notify_post(notifyName)
   }
 
+  /// Asks macOS for the rate at the current size and stores the choice once macOS took it. What the panel made of it: panelRefused().
   @discardableResult
   public static func applyPreset(_ preset: PianoRefreshPreset) -> Bool {
-    persistPresetChoice(preset)
-    let panel = resolveBuiltinDisplayID()
-    guard let cur = CGDisplayCopyDisplayMode(panel) else {
+    guard let (panel, cur, modes, candidates) = modesOfPanel() else {
       return false
     }
     if abs(cur.refreshRate - Double(preset.rawValue)) < 1.0 {
+      persistPresetChoice(preset)
       return true
-    }
-    let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
-    guard let modes = CGDisplayCopyAllDisplayModes(panel, opts) as? [CGDisplayMode], !modes.isEmpty else {
-      return false
-    }
-    let candidates = modes.map {
-      PianoDisplayModeCandidate(
-        width: $0.width,
-        height: $0.height,
-        pixelWidth: $0.pixelWidth,
-        pixelHeight: $0.pixelHeight,
-        refreshRate: $0.refreshRate
-      )
     }
     guard let idx = PianoProMotionCore.selectModeIndex(
       candidates: candidates,
@@ -739,7 +777,9 @@ public enum PianoProMotionBridge {
       CGCancelDisplayConfiguration(cfg)
       return false
     }
-    return CGCompleteDisplayConfiguration(cfg, .permanently) == .success
+    guard CGCompleteDisplayConfiguration(cfg, .permanently) == .success else { return false }
+    persistPresetChoice(preset)
+    return true
   }
 }
 

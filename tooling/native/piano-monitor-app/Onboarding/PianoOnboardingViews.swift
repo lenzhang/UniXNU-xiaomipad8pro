@@ -879,9 +879,9 @@ private struct PianoDisplayPowerStepView: View {
           .pianoStaggered(1)
       }
 
-      // 3 ProMotion Refresh Rate Cards
+      // One card for each rate the panel has
       HStack(spacing: 12) {
-        ForEach(PianoRefreshPreset.allCases) { p in
+        ForEach(store.refreshPresets) { p in
           let sel = store.refreshPreset == p
           Button {
             store.selectRefreshPreset(p, showHUD: false)
