@@ -44,11 +44,12 @@ Do the kexts of a release fit at all? The link of the installer, with its checks
 K273_KC=APPLE_COLLECTION K27_KERNEL=RELEASE_KERNEL python3 tooling/kc/check-kexts-fit.py KEXTDIR
 ```
 
-`KEXTDIR` holds every kext, as `out/native-kexts` or the unpacked kexts archive does. The check prints the ten largest `__DATA` users
-and the room left per segment. It exits 1 with the builder's words when a kext does not fit, and 2 when the collection, the kernel or
-a kext is missing. On 2026-12-31 a release was built that the installer could not link: PianoKeyboard had grown by 0x5b60 bytes of
-`__bss`, and the error named NativeGopDisplay, which only came after the last large gap was taken. Room left in `__DATA` with
-26C91's collection after the fix: 0x259d3 bytes, the largest gap 0x41e0. A buffer above some 0x400 bytes belongs on the heap.
+`KEXTDIR` holds every kext, as `out/native-kexts` or the unpacked kexts archive does. The check prints the ten largest `__DATA`
+users and the room left per segment. It exits 1 with the builder's words when a kext does not fit, and 2 when the collection, the
+kernel or a kext is missing. On 2026-12-31 a release was built that the installer could not link: PianoKeyboard had grown by 0x5b60
+bytes of `__DATA` (nearly all `__bss`), and the error named NativeGopDisplay, which only came after the last large gap was taken.
+Room left in `__DATA` with 26C91's collection after the fix: 0x259d3 bytes, the largest gap 0x41e0. A buffer above some 0x400 bytes
+belongs on the heap.
 
 ## 3. Main's collection today (471197c, k27 0059 kernel, 21 native kexts)
 
