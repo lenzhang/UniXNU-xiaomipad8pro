@@ -54,7 +54,7 @@ The writing slices' facts (specifications only, nothing copied):
     through): the layout taken for IOMFBColorFixedMatrix (DpuPcc.h), to be confirmed by B1d-0's log.
   The iOS gamma table layout (3 x 257 32-bit words, 0xc0c bytes, channels at words 0x001/0x102/0x203) as public open-source iOS
     night-light tools (GammaThingy) wrote it, from memory of their published code, not re-read: the layout
-    NativeGopDisplay builds for PianoDpuGammaTable from the ICC curve; macOS's own unsized table is never read.
+    PianoDpuGammaTable takes. Nobody calls it (W-513); macOS's own unsized table is never read.
 
 Specifications only (no code, comment or table copied; GPL-2.0): the Ubuntu piano kernel (unixnu-research/ubuntu-ref/kernel, branch
 piano/dev, 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01): drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_12_0_sm8750.h (sha256

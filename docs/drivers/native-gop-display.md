@@ -97,7 +97,7 @@ relaunched 6 times in 240 s. Without it and without a display, WindowServer laun
 | `native-gop-display-thumb=N` | 30 | a thumbnail of the frame on the panel (see §5) on the first frame and then every N s; 0: none |
 | `piano-backlight=2` | off | (PianoBacklight's argument) each display power change is also handed to PianoBacklight ([backlight.md](backlight.md)) |
 | `piano-gop-swapinfo-hold=0\|1` | 1 | On IOMFB ABI 1, hold the internal panel's swap-info notifications during display sleep and replay up to five on wake. Set 0 for the previous immediate dispatch. ABI 2 keeps immediate dispatch. See [display sleep verification](#display-sleep-verification). |
-| `piano-dpu-pcc=1` | off | (PianoDpu's, [dpu.md](dpu.md) §4.4) `swap_set_color_matrix` logs each new matrix (raw words) and does not apply it: its layout is not a bare 3x3. `set_gamma_table` always stays one: its table has no size, so it is not read. Since 2026-12-02 also ColorSync's ICC block transport (user client selector 0x4e, GopColorBlock.h): `set_block` 0x33 (the 0x40-byte ICC matrix, 3 scalars) decodes 16 s15Fixed16 and hands the top-left 3x3 to `PianoDpuColorMatrix` in its own slot 15, `set_block` 0x34 (the 0x290-byte TRC curve, 4 scalars) interpolates its 163 samples into the 771-word table and hands it to `PianoDpuGammaTable` (a real tone curve is refused there); `get_block` / `get_block_size` (slots 333 / 339) read them back. Off, an unknown block command and a malformed length answer the family stub's Unsupported |
+| `piano-dpu-pcc=1` | off | (PianoDpu's, [dpu.md](dpu.md) §4.4) `swap_set_color_matrix` logs each new matrix (raw words) and does not apply it: its layout is not a bare 3x3. `set_gamma_table` always stays one: its table has no size, so it is not read. The ICC blocks (`set_block` 0x33 / 0x34) are declined ([§5f](#5f-icc-blocks-w-513)) |
 | `piano-dpu-panel=0\|1` | on | The copy worker drains the active job before the panel sleep, holds queued swaps and waits for PianoDpu before unblanking. See [DPU §4.5](dpu.md). |
 | `piano-dpu-refresh=auto` | off | (PianoDpu's, §4.3) each frame shown is reported to PianoDpu (`PianoDpuSwap`: its 60/120 Hz policy) |
 | `piano-dp=1` + `piano-dp-fake=S` / `piano-dp-fake-boot=1` | off | (PianoDp's D6, [displayport.md](displayport.md) §8.1) the nub reports 2 display ports and a second instance (`NativeGopDisplayExternal`, lines `NativeGopDisplay-ext:`) with a RAM surface, hot-plugged S s after its start (or connected from it); `-unplug`, `-cycles`, `-mode`, `-mm`, `-primary` shape it. No hardware, no `piano-display-power` of its own; the panel's instance is unchanged. Drivers that find this display by class may find the second one: D6 runs without them |
@@ -608,6 +608,35 @@ requested interval classes at the 120 Hz ProMotion rates 24/30/40/48/60/80/120, 
 the copy thread's loop, the GPU fence and interrupt code and `piano-bench`, end to end over a few scripted frames), `test_gop_swap_wait.py`,
 `test_gop_rate_change.py`,
 `test_gop_vblank_dispatch.py`, and PianoA830's `test_a830clock`, `test_client`, `test_a830dcvs`.
+
+## 5f. ICC blocks (W-513)
+
+The driver publishes `IOMFBSupportsICC` = false for the panel and the USB-C display. QuartzCore takes a missing key as true
+(`AppleDisplay::update_display_limits` 0x18def6b4c, read at 0x18def79ac) and then sends its colour conversions as blocks with the
+frames, `set_block` 0x33 (matrix) and 0x34 (curve). All addresses are the 27.3 shared cache's.
+
+| Block | Payload | Builder |
+|---|---|---|
+| 0x33 matrix | 0x40 bytes: a version word (1), then 15 **floats**: 3 offsets before, a row-major 3x3, 3 offsets after. Scalars: swap, location, layer | `_IOMobileFramebufferSwapSetICCMatrix` 0x1b5ed5b24 |
+| 0x34 curve | 0x290 bytes: a version word (1), the type at +8, then its floats (parametric, or a table; types 8 and 9 hold user-space pointers). Scalars: swap, location, channel mask, layer | `_IOMobileFramebufferSwapSetICCCurve` 0x1b5ed5bcc |
+
+- Up to W-513 the driver read them as s15.16 words. Every real block was refused (the float 1.0 is far outside ±4.0), and
+  WindowServer logged each one: 1,910 lines in 1.76 s after an unlock (one log of 2027-01-01). A matrix with nine zero coefficients
+  would have passed, as a black panel.
+- A refusal only makes a log line. QuartzCore does not convert the colour on the GPU instead; the conversion was lost.
+- The blocks are a pipeline of 8 matrices with curves between them; two matrices are per layer, before the blend. The DPU's PCC is one
+  matrix after the blend, with no offsets, and belongs to Night Shift. The per-layer steps need each pipe's own colour block, the
+  curves need the DSPP's gamma block through REGDMA. Neither is built. When they are, publish true.
+- Night Shift and True Tone do not use the blocks while the key is false: they come through `set_matrix` location 9
+  (`update_color_matrix` 0x18e1e54cc) and `setBrightnessCorrection`.
+- Still missing, as before: an app's own gamma ramp (`CGSetDisplayTransferBy...`; `set_cg_curve` 0x18e21044c logs that the display does
+  not support ICC), and the conversion of a layer shown without the compositor. The profile chosen in System Settings stays the
+  display's colour space (`mig_set_color_profile_and_transfer_for_display` 0x182af884c).
+- A half-float `RGhA` layer is no longer detached (0x18def99d4 asks for ICC): it is composed on the GPU.
+
+The key and its default come from yzddmr6/onepluspad-2pro-macos `01f0001a` ([NOTICE](../../NOTICE.md)).
+Test: `tests/test_gop_icc_blocks.py`. **Host tested only.** On a tablet, look for `ICC Support Enabled: NO` in WindowServer's log, no
+`Failed to set ICC` lines, and check the pointer and Night Shift.
 
 ## 6. Risks
 

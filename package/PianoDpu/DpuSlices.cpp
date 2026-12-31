@@ -13,8 +13,7 @@
 //   piano-dpu-refresh-db=0               DSI TOTAL written directly, no mode switching (default 1: through the timing's double buffer)
 //   piano-dpu-refresh-test=N             first N round trips 120 -> 60 -> 120, one second at each rate (stops at an anomaly)
 //   piano-dpu-refresh-idle=MS, -burst=N, -window=MS, -dwell=MS   the policy (1000, 2, 250, 200)
-//   piano-dpu-pcc=1                      the PCC as found (the identity, normally) written once at the start, then ColorSync's
-//                                        ICC matrix and curve (NativeGopDisplay forwards set_block), fitted
+//   piano-dpu-pcc=1                      the PCC as found (the identity, normally) written once at the start
 //   piano-dpu-pcc-encode=0               matrices as macOS sends them (default: from linear light to the encoded values)
 //   piano-dpu-pcc-negative=1             negative coefficients as two's complement S3.15 (default: clamped to 0)
 //   piano-dpu-pcc-test=R,G,B             a diagonal in thousandths written as the PCC's values after the start (e.g. 1000,1000,500)
@@ -43,8 +42,8 @@
 //   "PianoDpuMode"          p1 = requested Hz, p2 = optional unsigned * for verified Hz, p3 = optional modes::ModeCall *
 //                           returns Aborted for a verified restore or Offline if recovery failed
 //   "PianoDpuColorMatrix"   p1 = the 72 bytes of an IOMFBColorFixedMatrix (9 uint64_t), p2 = its IOMFBColorMatrixFunction, p3 = the
-//                           call's third argument (logged)
-//   "PianoDpuGammaTable"    p1 = the table's 32-bit words, p2 = how many (fitted from 771 words on)
+//                           call's third argument (logged). Nobody calls it: NativeGopDisplay declines the ICC blocks (W-513)
+//   "PianoDpuGammaTable"    p1 = the table's 32-bit words, p2 = how many (fitted from 771 words on). Nobody calls it either
 //   "PianoDpuPanel"         p1 = on (0 / 1): with piano-dpu-panel=1 synchronous, from NativeGopDisplay's copy thread (M5a: display
 //                           sleep, then the PCC / Night Shift replay inside the wake); Night Shift alone: a notify (M4). A sleep the
 //                           gate does not want (machdep.piano_dpu_panel, piano-dark-idle bit 0) answers NotReady at once

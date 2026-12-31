@@ -6,12 +6,12 @@
 // +0x1c.., B at +0x28..; enable +0 bit 0), applied to the blended picture before the gamma block, latched with the frame by
 // CTL_DSPP_n_FLUSH bit 4 + CTL_FLUSH bit 29. Both halves of the panel (LM0 -> DSPP0, LM1 -> DSPP1) get the same matrix.
 //
-// What macOS sends (ColorSync's set_block; NativeGopDisplay forwards it with piano-dpu-pcc=1). swap_set_color_matrix (slot 343) is not
-// forwarded: IOMFBColorFixedMatrix is not a bare 3x3 (NativeGopDisplay.cpp).
-//   set_block 0x33, the ICC matrix, decoded by GopColorBlock.h into 3x3 64-bit S31.32 words, row-major [output][input], 1.0 = 1 << 32.
+// What macOS sends is set_matrix (Night Shift). swap_set_color_matrix (slot 343) is not forwarded: IOMFBColorFixedMatrix is not a bare
+// 3x3 (NativeGopDisplay.cpp). The ICC blocks are declined (W-513), so the two platform functions below have no caller:
+//   PianoDpuColorMatrix: 3x3 64-bit S31.32 words, row-major [output][input], 1.0 = 1 << 32.
 //     A word's sign is two's complement or sign-magnitude, whichever puts it within the PCC's +-4; a word that is neither refuses
 //     the matrix. One matrix is kept per function (< 16), and the PCC gets their product (in function order).
-//   set_block 0x34, the ICC curve, decoded by GopColorBlock.h into 3 channels of (1 word + 256 32-bit entries), 771 words, the iOS
+//   PianoDpuGammaTable: 3 channels of (1 word + 256 32-bit entries), 771 words, the iOS
 //     gamma table layout open-source night-light tools wrote (GammaThingy's data[j + 0x001/0x102/0x203]). Three
 //     ramps that are scaled copies of each other are a PCC diagonal exactly (scale of the brightest channel = 1.0).
 // The matrix is linear light (a display pipeline applies it between de-gamma and re-gamma) and the PCC works on the encoded values:
