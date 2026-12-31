@@ -6,6 +6,7 @@
 #include <ColorSync/ColorSync.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
+#include <IOKit/IOKitLib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -16,7 +17,8 @@ enum { PANEL = 1, DESK = 2, TV = 3 };
 static uint32_t online[4], onlineCount;
 static struct mode *current, *picked;
 static CFMutableDictionaryRef store;
-static int configured, open_, refuse, listed;
+static int configured, open_, refuse, listed, onlyRate;
+static int refusedHz, panelHz;   // NativeGopDisplay's two properties (0: not published)
 static CGDisplayReconfigurationCallBack callback;
 static void *callbackContext;
 static CFRunLoopTimerCallBack fire;
@@ -41,7 +43,8 @@ static CFArrayRef t_modes(CGDirectDisplayID id, CFDictionaryRef options)
 {
     listed += id == PANEL && CFDictionaryGetValue(options, kCGDisplayShowDuplicateLowResolutionModes) == kCFBooleanTrue;
     CFMutableArrayRef a = CFArrayCreateMutable(NULL, 0, NULL);
-    for (unsigned i = 0; i < sizeof modes / sizeof *modes; ++i) CFArrayAppendValue(a, &modes[i]);
+    for (unsigned i = 0; i < sizeof modes / sizeof *modes; ++i)
+        if (!onlyRate || modes[i].rate == onlyRate) CFArrayAppendValue(a, &modes[i]);
     return a;
 }
 static CGError t_begin(CGDisplayConfigRef *c) { *c = NULL; ++open_; return 0; }
@@ -81,6 +84,15 @@ static CFRunLoopTimerRef t_timer(CFAllocatorRef a, CFAbsoluteTime at, CFTimeInte
 static void t_add(CFRunLoopRef l, CFRunLoopTimerRef t, CFRunLoopMode m) { (void)l, (void)t, (void)m; }
 static void t_again(CFRunLoopTimerRef t, CFAbsoluteTime at) { (void)t; armed = at > CFAbsoluteTimeGetCurrent(); }
 static void t_run(void) {}
+static kern_return_t t_services(mach_port_t p, CFDictionaryRef m, io_iterator_t *it) { (void)p; CFRelease(m); *it = 2; return 0; }
+static io_object_t t_next(io_iterator_t it) { static int n; (void)it; return n++ % 3 < 2 ? 7 + (n - 1) % 3 : 0; }   // the external output's, then the panel's
+static CFTypeRef t_property(io_registry_entry_t s, CFStringRef key, CFAllocatorRef a, IOOptionBits o)
+{
+    (void)o;
+    const int *v = CFEqual(key, CFSTR("PianoRefreshRefused")) ? &refusedHz : CFEqual(key, CFSTR("PianoRefreshHz")) ? &panelHz : NULL;
+    return s == 8 && v && panelHz ? CFNumberCreate(a, kCFNumberIntType, v) : NULL;
+}
+static kern_return_t t_drop(io_object_t o) { (void)o; return 0; }
 
 #define CGGetOnlineDisplayList t_online
 #define CGDisplayIsBuiltin t_builtin
@@ -104,6 +116,10 @@ static void t_run(void) {}
 #define CFRunLoopAddTimer t_add
 #define CFRunLoopTimerSetNextFireDate t_again
 #define CFRunLoopRun t_run
+#define IOServiceGetMatchingServices t_services
+#define IOIteratorNext t_next
+#define IORegistryEntryCreateCFProperty t_property
+#define IOObjectRelease t_drop
 #define main agent_main
 #include "../piano-panel-rate.c"
 #undef main
@@ -129,7 +145,7 @@ static void rest(void)
 }
 static CFIndex seen(void)
 {
-    CFTypeRef v = CFDictionaryGetValue(store, CFSTR("DisplaysSeen"));
+    CFTypeRef v = CFDictionaryGetValue(store, CFSTR("DisplaysWithRate"));
     return v && CFGetTypeID(v) == CFArrayGetTypeID() ? CFArrayGetCount(v) : 0;
 }
 static void login(void) { gRate = 120; armed = 0; CHECK(agent_main() == 0 && callback && armed); }
@@ -182,7 +198,7 @@ int main(void)
     rest();
     CHECK(current == &modes[1] && seen() == 1);
     // a store of the wrong type is replaced
-    CFDictionarySetValue(store, CFSTR("DisplaysSeen"), CFSTR("junk"));
+    CFDictionarySetValue(store, CFSTR("DisplaysWithRate"), CFSTR("junk"));
     displays(PANEL, 0, 120);
     rest();
     CHECK(seen() == 1);
@@ -202,6 +218,40 @@ int main(void)
     displays(PANEL, DESK, 144);
     rest();
     CHECK(current == &modes[0] && seen() == 2);
+    // a system that had one rate only: nothing is remembered; the first login with four rates starts at the rate Piano Monitor stored
+    CFDictionaryRemoveAllValues(store);
+    CFDictionarySetValue(store, CFSTR("PreferredRefreshRate"), CFNumberCreate(NULL, kCFNumberIntType, &pref60));
+    onlyRate = 120;
+    online[0] = PANEL, onlineCount = 1, current = &modes[1];
+    login();
+    rest();
+    CHECK(current == &modes[1] && seen() == 0);
+    onlyRate = 0;
+    current = &modes[0];
+    login();
+    rest();
+    CHECK(current == &modes[2] && seen() == 1);
+    // the user picks 144 and the panel keeps 60: macOS goes back to 60 and stays there
+    refusedHz = 144, panelHz = 60;
+    const int before = configured;
+    displays(PANEL, 0, 144);
+    rest();
+    CHECK(current == &modes[2] && configured == before + 1);
+    displays(PANEL, 0, 60);
+    rest();
+    CHECK(current == &modes[2] && configured == before + 1);
+    // the next request is taken
+    refusedHz = 0, panelHz = 144;
+    displays(PANEL, 0, 144);
+    rest();
+    CHECK(current == &modes[0] && configured == before + 1);
+    // a new display starts at a rate the panel refuses: back at the one it runs, and that is remembered for the pair
+    refusedHz = 144, panelHz = 120;
+    displays(PANEL, DESK, 144);
+    rest();
+    displays(PANEL, DESK, 120);
+    rest();
+    CHECK(current == &modes[1] && seen() == 2);
     printf("panel_rate_host: %d of %d checks passed\n", checks - failures, checks);
     return failures != 0;
 }

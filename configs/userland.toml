@@ -923,14 +923,14 @@ mode = "0644"
 
 [[unit]]
 name = "piano-panel-rate"
-about = "the built-in panel's refresh rate where macOS has no choice of the user's: WindowServer starts every new combination of displays at the panel's highest rate (144 Hz), this agent starts it at 120 Hz or at the rate the panel had when a display came or went, once per combination; a rate picked in System Settings stays (from the sister tablet port, tooling/native/piano-panel-rate/UPSTREAM)"
+about = "the built-in panel's refresh rate where macOS has no choice of the user's: WindowServer starts every new combination of displays at the panel's highest rate (144 Hz), this agent starts it at 120 Hz or at the rate the panel had when a display came or went, once per combination; a rate picked in System Settings stays, one the panel refused goes back to the rate it runs (from the sister tablet port, tooling/native/piano-panel-rate/UPSTREAM)"
 default_on = true
 
 [[unit.file]]
 source = "tooling/native/piano-panel-rate/piano-panel-rate.c"
 build = "cc"
 arch = "arm64"
-frameworks = ["CoreFoundation", "CoreGraphics", "ColorSync"]
+frameworks = ["CoreFoundation", "CoreGraphics", "ColorSync", "IOKit"]
 dest = "/usr/local/libexec/piano-panel-rate"
 mode = "0755"
 

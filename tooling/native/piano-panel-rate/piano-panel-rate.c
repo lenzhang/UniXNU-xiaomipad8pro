@@ -5,13 +5,16 @@
 // The built-in panel's refresh rate where macOS has no choice of the user's to go by. macOS keeps a choice per combination of displays
 // and starts a new one at the panel's highest rate, whatever the driver prefers. This agent starts it at 120 Hz (or the rate picked in Piano Monitor), or at the rate the
 // panel had when a display came or went. What the user then picks in System Settings stays theirs: each combination is touched once.
+// A rate the panel refused (PianoRefreshRefused) is not left standing in macOS: it goes back to the one the panel runs.
 // PianoHelper starts it in each desktop session (tooling/userland/startup-jobs/tasks.h).
 #include <ColorSync/ColorSync.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
+#include <IOKit/IOKitLib.h>
 #include <stdlib.h>
 
-#define SEEN CFSTR("DisplaysSeen")
+// Not DisplaysSeen: the releases that offered 120 Hz alone filled that one without anybody having chosen a rate.
+#define SEEN CFSTR("DisplaysWithRate")
 #define PREFERRED_RATE CFSTR("PreferredRefreshRate")
 #define MONITOR_RATE_DOMAIN CFSTR("com.unixnu.piano-panel-rate")
 static double gRate = 120;
@@ -72,10 +75,30 @@ static bool isRate(CGDisplayModeRef mode, double rate)
     return d > -1 && d < 1;
 }
 
-// The same size at gRate, kept by macOS as a choice in System Settings is.
+// The rate NativeGopDisplay kept on the panel because it could not take the one asked last (0: it took it).
+static double keptRate(void)
+{
+    double kept = 0;
+    io_iterator_t it;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("NativeGopDisplay"), &it)) return 0;
+    for (io_service_t s; (s = IOIteratorNext(it)); IOObjectRelease(s)) {
+        double value[2] = {0, 0};
+        const CFStringRef names[2] = {CFSTR("PianoRefreshRefused"), CFSTR("PianoRefreshHz")};
+        for (int i = 0; i < 2; ++i) {
+            CFTypeRef v = IORegistryEntryCreateCFProperty(s, names[i], NULL, 0);
+            if (!v) continue;
+            if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberDoubleType, &value[i]);
+            CFRelease(v);
+        }
+        if (value[0] > 0) kept = value[1];
+    }
+    IOObjectRelease(it);
+    return kept;
+}
+
+// The same size at gRate, kept by macOS as a choice in System Settings is. False also where the size has no second rate: nothing chosen.
 static bool setRate(CGDirectDisplayID panel, CGDisplayModeRef now)
 {
-    if (isRate(now, gRate)) return true;
     const void *key = kCGDisplayShowDuplicateLowResolutionModes, *yes = kCFBooleanTrue;
     CFDictionaryRef options =
         CFDictionaryCreate(NULL, &key, &yes, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -83,13 +106,19 @@ static bool setRate(CGDirectDisplayID panel, CGDisplayModeRef now)
     CFRelease(options);
     if (!modes) return false;
     bool done = false;
+    const bool there = isRate(now, gRate);
     for (CFIndex i = 0; i < CFArrayGetCount(modes) && !done; ++i) {
         CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         CGDisplayConfigRef config;
-        if (!isRate(m, gRate) || CGDisplayModeGetWidth(m) != CGDisplayModeGetWidth(now) ||
+        if (isRate(m, gRate) == there || CGDisplayModeGetWidth(m) != CGDisplayModeGetWidth(now) ||
             CGDisplayModeGetPixelWidth(m) != CGDisplayModeGetPixelWidth(now) ||
-            CGDisplayModeGetPixelHeight(m) != CGDisplayModeGetPixelHeight(now) || CGBeginDisplayConfiguration(&config))
+            CGDisplayModeGetPixelHeight(m) != CGDisplayModeGetPixelHeight(now))
             continue;
+        if (there) {
+            done = true;
+            break;
+        }
+        if (CGBeginDisplayConfiguration(&config)) continue;
         if (CGConfigureDisplayWithDisplayMode(config, panel, m, NULL)) CGCancelDisplayConfiguration(config);
         else done = !CGCompleteDisplayConfiguration(config, kCGConfigurePermanently);
     }
@@ -104,6 +133,13 @@ static void settled(CFRunLoopTimerRef timer, void *context)
     CGDirectDisplayID panel;
     CFStringRef displays = copyDisplays(&panel);
     CGDisplayModeRef now = displays && panel ? CGDisplayCopyDisplayMode(panel) : NULL;
+    const double kept = now ? keptRate() : 0;
+    if (kept && !isRate(now, kept)) {
+        gRate = kept;
+        setRate(panel, now);   // its own change comes back through changed()
+        CGDisplayModeRelease(now);
+        now = NULL;
+    }
     if (now) {
         CFPropertyListRef old = CFPreferencesCopyAppValue(SEEN, kCFPreferencesCurrentApplication);
         CFMutableArrayRef seen = old && CFGetTypeID(old) == CFArrayGetTypeID() ? CFArrayCreateMutableCopy(NULL, 0, old)
