@@ -194,6 +194,27 @@ refused with `ENODEV`. The tap's limits are for a hand, not for four fingers in 
 
 Repeated 4-finger chords played that fast in a music app look the same and switch too.
 
+**Its taps click** (W-444, 2026-12-31, host-tested, not run on a tablet). Glass cannot be pressed, and macOS's "Tap to click" cannot be
+had for this device alone: MultitouchHID reads a device's `TrackpadUserPreferences`, then its `MultitouchPreferences`, and the user's
+settings replace the defaults of our personality in them (measured: `Clicking = 0` over a default of 1). So the driver clicks itself
+(`VirtualTrackpad`), and the cover's trackpad keeps the user's setting:
+
+| Touch | macOS gets |
+|---|---|
+| one finger, at most 260 ms and 64 px (4.7 mm) | a primary click |
+| two fingers, at most 540 ms and 64 px each | a secondary click, whatever System Settings says |
+| a tap, then within 300 ms and 128 px one finger that stays or moves | the primary button held until the glass is clear: a drag |
+| anything else | the fingers, from where they are when the touch stops being a possible tap |
+
+- Until then nothing is sent, so the pointer is still where it was when the click comes, and "Tap to click", when it is on, has no tap to
+  click a second time. The price: a stroke moves the pointer after its first 4.7 mm, a finger that rests after 260 ms, a scroll likewise
+  (540 ms at rest). Two quick two-finger taps are two secondary clicks, not smart zoom.
+- The report (from the 27.3 kernel's `AppleMultitouchTrackpadHIDEventDriver::handleInterruptReport` and the 27.2.1 MultitouchHID): the
+  buttons in header byte 1 are read only while bit 1 of byte 7 is clear; they reach `dispatchPointingEvent` as the device's own buttons
+  (2 is the secondary one as it is), and the next report with the bit set releases them. `mtFrame` always sets it, so the cover's button
+  bit still reaches nothing.
+- While a drag holds the button, MultitouchHID may log `No change in device button state` for each frame (from the binary).
+
 ### 6. Boot args
 
 | Argument | Default | Meaning |

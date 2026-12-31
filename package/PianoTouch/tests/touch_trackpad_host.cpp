@@ -4,6 +4,8 @@
 //   - Integer Q10 sub-pixel 1-Euro pointer stabilization (stationary jitter suppression vs fast motion tracking, diagonal isotropy)
 //   - Rotation-aware coordinate mapping across all 4 orientations (0, 90, 180, 270 CW: screen-right -> +mtX, screen-up -> +mtY)
 //   - VirtualTrackpad 1..10 finger lifecycle (Start -> Touching -> 3-frame Lift/Gone/Empty, partial lifts, palm cancellation, retry delivery)
+//   - Taps (W-444): the click's reports as macOS's driver reads them, one and two fingers, nothing sent before it, what is no tap, a drag
+//     after a tap, a refused release, and no click left over from a cancel
 //   - FourFingerDoubleTap detector (valid 4-finger double-tap toggle, rejection of 4-finger swipe, symmetric 4-finger pinch/spread,
 //     3-finger / 5-finger taps, long holds, long gaps, and intervening touches), and a hand's double-tap: fingers landing and lifting one
 //     after another, ring and little finger rolling, against staggered swipes, pinches and rotations.
@@ -130,7 +132,10 @@ static void testVirtualTrackpadLifecycleAndRetry()
   VirtualTrackpad tp;
   TrackpadOut out;
 
-  // 1-finger land -> Start(3), move -> Touching(4), lift -> 3-frame Lift(7)/Gone(0)/Empty
+  // 1-finger land and leave a tap's travel -> Start(3), move -> Touching(4), lift -> 3-frame Lift(7)/Gone(0)/Empty
+  stepTracker(tr, {pt(1500, 1168)}, 100);
+  tp.frame(tr, 0, 100, true, out);
+  CHECK(!tp.idle() && tp.open() == 0 && out.frameCount == 0);
   stepTracker(tr, {pt(1600, 1068)}, 108);
   tp.frame(tr, 0, 108, true, out);
   CHECK(!tp.idle() && tp.open() == 1 && out.frameCount == 1 && out.origin == NativeOrigin::finger);
@@ -150,6 +155,8 @@ static void testVirtualTrackpadLifecycleAndRetry()
   CHECK(out.frames[2].n == 0 && out.frames[2].dtMs == 20);
 
   // 2-finger gesture where second followed finger expands into a palm -> 3-frame driver cancel and blocked until clear glass.
+  stepTracker(tr, {pt(1100, 1000), pt(1400, 1000)}, 292);
+  tp.frame(tr, 0, 292, true, out);
   stepTracker(tr, {pt(1200, 1000), pt(1500, 1000)}, 300);
   tp.frame(tr, 0, 300, true, out);
   CHECK(tp.open() == 2 && out.frameCount == 1 && out.frames[0].n == 2);
@@ -170,11 +177,13 @@ static void testVirtualTrackpadLifecycleAndRetry()
   auto send = [&](const TrackpadFrame &fr, uint64_t now, NativeOrigin) {
     if (!accept) return false;
     uint8_t buf[kMtMaxReport] = {};
-    const unsigned len = mtFrame(fr.f, fr.n, fr.button, clk.next(now, fr.dtMs), buf);
+    const unsigned len = trackpadReport(fr, clk.next(now, fr.dtMs), buf);
     wireLengths.push_back(len);
     return true;
   };
-  stepTracker(tr, {pt(400, 400)}, 1000);
+  stepTracker(tr, {pt(400, 400)}, 700);
+  tp.frame(tr, 0, 700, true, out);
+  stepTracker(tr, {pt(400, 400)}, 1000);   // held longer than a tap
   tp.frame(tr, 0, 1000, true, out);
   clk.beginFrame(1000);
   del.submit(out, 1000, send);
@@ -191,6 +200,8 @@ static void testVirtualTrackpadLifecycleAndRetry()
 
   // A release refused after its lift was taken: the whole release goes out again, so the gone and the empty frame are never lost.
   stepTracker(tr, {}, 1100);
+  stepTracker(tr, {pt(300, 400)}, 1192);
+  tp.frame(tr, 0, 1192, true, out);
   stepTracker(tr, {pt(400, 400)}, 1200);
   tp.frame(tr, 0, 1200, true, out);
   del.submit(out, 1200, send);
@@ -202,6 +213,179 @@ static void testVirtualTrackpadLifecycleAndRetry()
   CHECK(del.retry && del.deliveredCount == 1 && wireLengths.size() == 6);   // the lift only
   del.flush(1220, send);
   CHECK(!del.retry && del.deliveredCount == 0 && wireLengths.size() == 9 && wireLengths.back() == kMtHeaderBytes);
+}
+
+// macOS's side of the reports, from AppleMultitouchTrackpadHIDEventDriver::handleInterruptReport (27.3): the header's buttons count only
+// while bit 1 of byte 7 is clear, and the first report that has it set again lets them go.
+struct MacTrackpad {
+  bool ignored = true, refuse = false;
+  uint8_t held = 0;
+  std::vector<uint8_t> presses;     // each change of the held buttons, 0 = up
+  std::vector<unsigned> contacts;   // the contacts of each report
+  void report(const uint8_t *b, unsigned length)
+  {
+    const bool ignore = b[7] & 2;
+    if (!ignore) set(b[1]);
+    else if (!ignored) set(0);
+    ignored = ignore;
+    contacts.push_back((length - kMtHeaderBytes) / kMtFingerBytes);
+  }
+  void set(uint8_t buttons)
+  {
+    if (buttons != held) presses.push_back(buttons);
+    held = buttons;
+  }
+};
+
+struct TapRig {
+  Tracker tr{};
+  VirtualTrackpad tp;
+  VirtualTrackpadDelivery del;
+  TrackpadClock clk;
+  TrackpadOut out;
+  MacTrackpad mac;
+  uint64_t now = 1000;
+  TapRig()
+  {
+    trackerReset(tr, TrackConfig{});   // as the driver configures it: 2 frames to confirm, a lift seen up to 40 ms late
+    step({});
+  }
+  void send(uint64_t at)
+  {
+    if (!out.frameCount) return;
+    clk.beginFrame(at);
+    del.submit(out, at, [&](const TrackpadFrame &fr, uint64_t t, NativeOrigin) { return take(fr, t); });
+  }
+  bool take(const TrackpadFrame &fr, uint64_t t)
+  {
+    if (mac.refuse && !fr.button) return false;
+    uint8_t b[kMtMaxReport];
+    mac.report(b, trackpadReport(fr, clk.next(t, fr.dtMs), b));
+    return true;
+  }
+  void step(std::initializer_list<MatrixPoint> pts, bool accepting = true)
+  {
+    now += 8;
+    stepTracker(tr, pts, now);
+    tp.frame(tr, 0, now, accepting, out);
+    send(now);
+  }
+  void hold(std::initializer_list<MatrixPoint> pts, unsigned ms)
+  {
+    for (unsigned t = 0; t < ms; t += 8) step(pts);
+  }
+  void lift(unsigned ms = 80) { hold({}, ms); }
+  bool sentFinger() const
+  {
+    return std::any_of(mac.contacts.begin(), mac.contacts.end(), [](unsigned n) { return n != 0; });
+  }
+};
+using Presses = std::vector<uint8_t>;
+
+static void testTaps()
+{
+  {   // one finger, drifting as fingers do on this glass: a primary click and nothing else, so the pointer stays where it was
+    TapRig r;
+    r.hold({pt(1000, 1000)}, 60);
+    r.hold({pt(1030, 1040)}, 40);
+    CHECK(r.mac.contacts.empty() && !r.tp.idle());
+    r.lift();
+    CHECK((r.mac.presses == Presses{1, 0}) && !r.sentFinger() && r.tp.idle());
+    r.hold({pt(1010, 1000)}, 60);   // again: the second click of a double click
+    r.lift();
+    CHECK((r.mac.presses == Presses{1, 0, 1, 0}) && !r.sentFinger());
+  }
+  {   // two fingers that land and lift one after another: a secondary click
+    TapRig r;
+    r.hold({pt(1000, 1000)}, 40);
+    r.hold({pt(1000, 1000), pt(1300, 980)}, 80);
+    r.hold({pt(1300, 980)}, 48);
+    r.lift();
+    CHECK((r.mac.presses == Presses{2, 0}) && !r.sentFinger() && r.tp.idle());
+  }
+  {   // no taps: a move, a long rest, a scroll, three fingers; each reaches macOS as fingers and presses nothing
+    TapRig r;
+    for (int i = 0; i < 15; ++i) r.step({pt(1000 + 20 * i, 1000)});
+    r.lift();
+    CHECK(r.mac.presses.empty() && r.sentFinger() && r.tp.idle());
+    r = TapRig();
+    r.hold({pt(1000, 1000)}, 320);
+    CHECK(r.sentFinger());
+    r.lift();
+    CHECK(r.mac.presses.empty());
+    r = TapRig();
+    for (int i = 0; i < 15; ++i) r.step({pt(1000, 1000 + 20 * i), pt(1300, 1000 + 20 * i)});
+    CHECK(r.mac.contacts.back() == 2);
+    r.lift();
+    CHECK(r.mac.presses.empty());
+    r = TapRig();
+    r.hold({pt(1000, 1000), pt(1300, 980), pt(1600, 1000)}, 60);
+    CHECK(r.mac.contacts.back() == 3);
+    r.lift();
+    CHECK(r.mac.presses.empty() && r.tp.idle());
+  }
+  {   // a tap, then the finger down again and moving: the button is held from before the first movement to the lift
+    TapRig r;
+    r.hold({pt(1000, 1000)}, 60);
+    r.lift();
+    const size_t before = r.mac.contacts.size();
+    r.hold({pt(1020, 1000)}, 40);
+    CHECK(r.mac.contacts.size() == before);
+    for (int i = 1; i < 30; ++i) r.step({pt(1020 + 20 * i, 1000)});
+    CHECK((r.mac.presses == Presses{1, 0, 1}) && r.mac.held == 1 && r.sentFinger());
+    r.lift();
+    CHECK((r.mac.presses == Presses{1, 0, 1, 0}) && r.tp.idle());
+    // The drag is over: the next stroke moves the pointer only. So does one long after a tap, or far from it.
+    for (int i = 0; i < 15; ++i) r.step({pt(1000 + 20 * i, 1000)});
+    r.lift();
+    CHECK(r.mac.held == 0 && r.mac.presses.size() == 4);
+    r = TapRig();
+    r.hold({pt(1000, 1000)}, 60);
+    r.lift(400);
+    for (int i = 0; i < 15; ++i) r.step({pt(1000 + 20 * i, 1000)});
+    r.lift();
+    CHECK((r.mac.presses == Presses{1, 0}));
+    r.hold({pt(1000, 1000)}, 60);
+    r.lift();
+    for (int i = 0; i < 15; ++i) r.step({pt(1500 + 20 * i, 1000)});
+    CHECK((r.mac.presses == Presses{1, 0, 1, 0}));
+  }
+  {   // the click's release refused: sent again, the button never stays down
+    TapRig r;
+    r.hold({pt(1000, 1000)}, 60);
+    r.mac.refuse = true;
+    r.lift();
+    CHECK(r.mac.held == 1 && r.del.retry);
+    r.mac.refuse = false;
+    r.del.flush(r.now, [&](const TrackpadFrame &fr, uint64_t t, NativeOrigin) { return r.take(fr, t); });
+    CHECK((r.mac.presses == Presses{1, 0}) && !r.del.retry);
+  }
+  {   // a mode switch, a palm or a touch that is no longer accepted during a tap or a drag: no click, and the button is up
+    TapRig r;
+    r.hold({pt(1000, 1000)}, 60);
+    r.tp.cancel(r.out);
+    r.send(r.now);
+    CHECK(r.tp.idle() && r.out.frameCount == 0);
+    r = TapRig();
+    r.hold({pt(1000, 1000)}, 40);
+    r.hold({pt(1000, 1000, 60, 1200, 4)}, 40);
+    r.lift();
+    CHECK(r.mac.presses.empty() && r.tp.idle());
+    r = TapRig();
+    r.hold({pt(1000, 1000)}, 100);
+    for (int i = 0; i < 40; ++i) r.step({pt(1000, 1000)}, false);
+    r.hold({pt(1000, 1000)}, 40);   // accepted again under a finger that was down all along
+    r.lift();
+    CHECK(r.mac.presses.empty() && r.tp.idle());
+    r = TapRig();
+    r.hold({pt(1000, 1000)}, 60);
+    r.lift();
+    r.hold({pt(1000, 1000)}, 320);
+    CHECK(r.mac.held == 1);
+    r.tp.cancel(r.out);
+    r.send(r.now);
+    CHECK(r.mac.held == 0 && r.tp.idle());
+  }
 }
 
 // A hand: four fingers (index to little) that land and lift each at their own time, sampled every 8 ms by the tracker as the driver
@@ -441,6 +625,7 @@ int main()
   testOneEuroFilter();
   testRotationsAndIsotropy();
   testVirtualTrackpadLifecycleAndRetry();
+  testTaps();
   testFourFingerDoubleTap();
   testHumanDoubleTap();
   testTrackpadGpuBoost();

@@ -10,6 +10,9 @@
 // sysctl machdep.piano_touch_mode (0 = Direct Touch, 1 = Virtual Trackpad) atomically finishes active contacts and
 // hot-switches between Direct Touch and Virtual Trackpad.
 //
+// The driver clicks itself (W-444): glass cannot be pressed, and "Tap to click" is the user's preference for every trackpad (macOS writes
+// it over a personality's defaults), off by default. See VirtualTrackpad.
+//
 // Integer-only (-mgeneral-regs-only safe), no heap allocation, header-only. A TrackpadOut is about 1.6 KiB with the router's scratch
 // arrays: PianoTouch keeps one (TrackpadBuffers), so that none of it is on the 16 KiB kernel stack that IOHIDFamily and the multitouch
 // driver need too.
@@ -150,16 +153,31 @@ struct TrackpadClock {
 
 constexpr unsigned kTrackpadMaxFrames = 4;
 
+constexpr uint8_t kTrackpadPrimary = 1, kTrackpadSecondary = 2;
+
 struct TrackpadFrame {
   MtFinger f[kMtMaxFingers] = {};
   unsigned n = 0;
-  uint8_t button = 0;
+  uint8_t button = 0;   // held in this frame (kTrackpadPrimary, kTrackpadSecondary)
   uint32_t dtMs = 0;
 };
+
+// The frame's report. AppleMultitouchTrackpadHIDEventDriver (27.3) takes the buttons, header byte 1, only while bit 1 of header byte 7 is
+// clear, and releases them itself at the next report that has it set. mtFrame always sets it: the cover's buttons go another way.
+inline unsigned trackpadReport(const TrackpadFrame &fr, uint32_t ms, uint8_t out[kMtMaxReport])
+{
+  const unsigned length = mtFrame(fr.f, fr.n, 0, ms, out);
+  if (fr.button) {
+    out[1] = fr.button;
+    out[7] &= uint8_t(~2u);
+  }
+  return length;
+}
 
 struct TrackpadOut {
   NativeOrigin origin = NativeOrigin::driver;
   unsigned frameCount = 0;
+  bool landed = false;   // a touch began that may be a tap: nothing to send yet, but the GPU can wake
   TrackpadFrame frames[kTrackpadMaxFrames] = {};
   // VirtualTrackpad::frame()'s scratch, nothing to send.
   MtFinger lifted[kMtMaxFingers] = {}, next[kMtMaxFingers] = {};
@@ -170,6 +188,7 @@ struct TrackpadOut {
   {
     origin = NativeOrigin::driver;
     frameCount = 0;
+    landed = false;
     for (TrackpadFrame &fr : frames) {
       fr.n = 0;
       fr.button = 0;
@@ -186,16 +205,27 @@ struct TrackpadBuffers {
 };
 
 // Virtual Trackpad router: maps 1..10 followed non-palm fingers through OneEuro2D + rotation onto MtHid frames.
+//
+// Taps: a touch of one or two fingers is kept back while it may still be a tap. If it is one, macOS gets the click alone (one finger the
+// primary button, two the secondary): the pointer cannot move before it, and macOS's own tap to click, when the user has it on, sees no
+// tap to click a second time. Otherwise the fingers land for macOS where they are by then. A finger that lands where and soon after a
+// one-finger tap was, and stays or moves, holds the primary button until the glass is clear: a drag.
 class VirtualTrackpad {
  public:
+  // 64 px (4.7 mm): on this glass taps ended 6 to 70 px from where they landed (docs/drivers/touch.md, 2026-11-12). The times are the
+  // cover's 220 ms, and 500 ms for two fingers (taps of 517 to 526 ms were seen), with the 40 ms the tracker may see a lift late.
+  static constexpr int32_t kTapTravelPx = 64;
+  static constexpr uint64_t kTapMs = 260, kTwoFingerTapMs = 540;
+  static constexpr uint64_t kDragGapMs = 300;
   void reset()
   {
     clearSlots();
+    forgetTaps();
     blocked_ = false;
     framesSent_ = cancels_ = palms_ = 0;
   }
 
-  bool idle() const { return count_ == 0 && !blocked_; }
+  bool idle() const { return count_ == 0 && tapFingers_ == 0 && !blocked_; }
   unsigned open() const { return count_; }
   uint32_t framesSent() const { return framesSent_; }
   uint32_t cancels() const { return cancels_; }
@@ -233,6 +263,7 @@ class VirtualTrackpad {
   {
     out.clear();
     blocked_ = false;
+    forgetTaps();
     if (!count_) return;
     cancels_ += count_;
     makeEndSequence(fingers_, count_, NativeOrigin::driver, out);
@@ -262,6 +293,7 @@ class VirtualTrackpad {
       return;
     }
     if (palmOnGlass) {
+      forgetTaps();
       if (count_ > 0) {
         ++palms_;
         cancels_ += count_;
@@ -271,6 +303,16 @@ class VirtualTrackpad {
       }
       blocked_ = activeTotal > 0;
       return;
+    }
+
+    if (count_ == 0) {
+      if (activeNonPalm == 0) {
+        if (tapFingers_) click(nowMs, out);
+        return;
+      }
+      if (mayBeTap(active, activeNonPalm, nowMs, out)) return;
+      drag_ = nextDrags_ && tapFingers_ == 1 && activeNonPalm == 1;
+      forgetTaps();
     }
 
     // Identify previously tracked contacts that lifted in this frame.
@@ -287,13 +329,11 @@ class VirtualTrackpad {
       if (!stillHere[i]) lifted[liftedCount++] = fingers_[i];
     }
 
-    // All fingers lifted: emit the 3-frame Lift -> Gone -> Empty sequence immediately so Tap-to-Click and gestures complete.
+    // All fingers lifted: emit the 3-frame Lift -> Gone -> Empty sequence immediately so gestures complete (and a drag's button is up).
     if (activeNonPalm == 0) {
-      if (count_ > 0) {
-        makeEndSequence(fingers_, count_, NativeOrigin::finger, out);
-        framesSent_ += out.frameCount;
-        clearSlots();
-      }
+      makeEndSequence(fingers_, count_, NativeOrigin::finger, out);
+      framesSent_ += out.frameCount;
+      clearSlots();
       return;
     }
 
@@ -357,13 +397,72 @@ class VirtualTrackpad {
       }
       for (unsigned i = 0; i < nextCount; ++i) fr.f[fr.n++] = fingers_[i];
     }
+    if (drag_)
+      for (unsigned i = 0; i < out.frameCount; ++i) out.frames[i].button = kTrackpadPrimary;
     framesSent_ += out.frameCount;
   }
 
  private:
+  struct Landing {
+    uint8_t id = 0;
+    int32_t x = 0, y = 0;
+  };
+  static bool within(int32_t dx, int32_t dy, int32_t limit)
+  {
+    return int64_t(dx) * dx + int64_t(dy) * dy <= int64_t(limit) * limit;
+  }
+  bool inTapTime(uint64_t nowMs) const { return nowMs <= tapDownMs_ + (tapFingers_ == 1 ? kTapMs : kTwoFingerTapMs); }
+
+  // The fingers down, none of them sent yet: still a tap?
+  bool mayBeTap(const Track *const *active, unsigned n, uint64_t nowMs, TrackpadOut &out)
+  {
+    if (!tapFingers_) {
+      const Track &first = *active[0];
+      tapDownMs_ = first.downMs;   // not nowMs: a finger that was down before the mode or the display let it count is no tap
+      nextDrags_ = clicked_ && first.downMs <= clickMs_ + kDragGapMs &&
+                   within(first.rawX - tap_[0].x, first.rawY - tap_[0].y, 2 * kTapTravelPx);
+      clicked_ = false;
+      out.landed = true;
+    }
+    for (unsigned j = 0; j < n; ++j) {
+      const Track &t = *active[j];
+      unsigned i = 0;
+      while (i < tapFingers_ && tap_[i].id != t.id) ++i;
+      if (i < tapFingers_) {
+        if (!within(t.rawX - tap_[i].x, t.rawY - tap_[i].y, kTapTravelPx)) return false;
+      } else {
+        if (tapFingers_ == 2) return false;
+        tap_[tapFingers_++] = {t.id, t.rawX, t.rawY};
+        if (t.downMs < tapDownMs_) tapDownMs_ = t.downMs;
+      }
+    }
+    return inTapTime(nowMs);
+  }
+
+  void click(uint64_t nowMs, TrackpadOut &out)
+  {
+    if (inTapTime(nowMs)) {
+      out.origin = NativeOrigin::finger;
+      out.frameCount = 2;   // pressed, then an empty frame: up
+      out.frames[0].button = tapFingers_ == 1 ? kTrackpadPrimary : kTrackpadSecondary;
+      out.frames[1].dtMs = 10;
+      framesSent_ += out.frameCount;
+      clicked_ = tapFingers_ == 1;
+      clickMs_ = nowMs;
+    }
+    tapFingers_ = 0;
+  }
+
+  void forgetTaps()
+  {
+    tapFingers_ = 0;
+    clicked_ = nextDrags_ = false;
+  }
+
   void clearSlots()
   {
     count_ = 0;
+    drag_ = false;
     for (unsigned i = 0; i < kMtMaxFingers; ++i) {
       trackIds_[i] = 0;
       fingers_[i] = {};
@@ -401,20 +500,28 @@ class VirtualTrackpad {
   OneEuro2D filters_[kMtMaxFingers] = {};
   unsigned count_ = 0;
   bool blocked_ = false;
+  Landing tap_[2] = {};        // a touch not sent yet: its fingers' landings; after a click, where it was
+  unsigned tapFingers_ = 0;    // how many it has had
+  uint64_t tapDownMs_ = 0, clickMs_ = 0;
+  bool clicked_ = false;       // the last touch was a one-finger tap, at clickMs_
+  bool nextDrags_ = false;     // this touch follows one: it drags if it is no tap
+  bool drag_ = false;
   uint32_t framesSent_ = 0, cancels_ = 0, palms_ = 0;
 };
 
 // Retryable delivery wrapper for VirtualTrackpad reports: if handleReport fails while contacts were delivered down,
 // latches `retry = true` and flushes the 3-frame Lift -> Gone -> Empty release before accepting subsequent reports.
-// The contacts count as delivered until the empty frame was taken: a release refused after its lift is sent again whole.
+// The contacts count as delivered until the empty frame was taken: a release refused after its lift is sent again whole. So does a button.
 struct VirtualTrackpadDelivery {
   MtFinger delivered[kMtMaxFingers] = {};
   unsigned deliveredCount = 0;
+  bool pressed = false;
   bool retry = false;
 
   void reset()
   {
     deliveredCount = 0;
+    pressed = false;
     retry = false;
   }
 
@@ -422,7 +529,7 @@ struct VirtualTrackpadDelivery {
   void flush(uint64_t nowMs, Send &&send)
   {
     if (!retry) return;
-    if (!deliveredCount) {
+    if (!deliveredCount && !pressed) {
       retry = false;
       return;
     }
@@ -432,6 +539,7 @@ struct VirtualTrackpadDelivery {
       if (!send(fr, nowMs, NativeOrigin::driver)) return;
     }
     deliveredCount = 0;
+    pressed = false;
     retry = false;
   }
 
@@ -445,9 +553,10 @@ struct VirtualTrackpadDelivery {
     for (unsigned i = 0; i < out.frameCount; ++i) {
       const TrackpadFrame &fr = out.frames[i];
       if (!send(fr, nowMs, out.origin)) {
-        retry = deliveredCount > 0;
+        retry = deliveredCount > 0 || pressed;
         return;
       }
+      pressed = fr.button != 0;
       unsigned down = 0;
       for (unsigned j = 0; j < fr.n; ++j) {
         if (fr.f[j].state == kMtStateStart || fr.f[j].state == kMtStateTouching)
@@ -611,6 +720,7 @@ class FourFingerDoubleTap {
 inline bool trackpadGpuBoost(pianogpuboost::ContactBoost<kScreenSlots> &contacts, const TrackpadOut &o, uint64_t nowMs)
 {
   static_assert(kScreenSlots == kMtMaxFingers, "shared ContactBoost slot capacity");
+  if (o.landed) return true;
   if (o.origin != NativeOrigin::finger) {
     contacts.ended();
     return false;

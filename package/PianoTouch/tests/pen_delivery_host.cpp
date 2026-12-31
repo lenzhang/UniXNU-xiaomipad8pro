@@ -867,14 +867,24 @@ static void testVirtualTrackpadSwitch()
   CHECK(r.t.properties[kTouchModeProperty] == kTouchModeTrackpad);
   CHECK(nativeIdle(r.t.fNative) && nativeBalanced(r.t.fNative) && r.t.fTrackpad.idle());
 
+  // A tap (W-444): nothing for macOS while it lasts, the GPU asked at its landing, then the click's two reports (pressed, up).
+  const uint32_t tapBefore = r.t.fMtSent;
+  const unsigned tapBoosts = contactBoosts;
+  for (int i = 0; i < 12; ++i) r.fingers({{20, 30}});
+  CHECK(!r.t.fTrackpad.idle() && r.t.fMtSent == tapBefore && contactBoosts == tapBoosts + 1);
+  for (int i = 0; i < 6; ++i) r.fingers({});
+  CHECK(r.t.fTrackpad.idle() && r.t.fMtSent == tapBefore + 2);
+  for (int i = 0; i < 50; ++i) r.fingers({});   // past the time in which the next touch would drag
+
   // 1-finger stroke and drag in Virtual Trackpad mode delivers to fMt without opening direct touch contacts,
   // and signals piano_gpu_contact_begin() at onset + 64 ms drag renewals (not on stationary holds or mode-switch cancels).
   const uint32_t directDowns = r.t.fNative.downs, mtBefore = r.t.fMtSent;
   const unsigned boostsBefore = contactBoosts;
-  for (int i = 0; i < 12; ++i) r.fingers({{20, 30}});   // stationary after onset (~96 ms)
-  CHECK(r.t.fNative.downs == directDowns && !r.t.fTrackpad.idle() && r.t.fMtSent > mtBefore);
+  for (int i = 0; i < 12; ++i) r.fingers({{20, 30}});   // stationary after onset (~96 ms): may still be a tap
+  CHECK(r.t.fNative.downs == directDowns && !r.t.fTrackpad.idle() && r.t.fMtSent == mtBefore);
   CHECK(contactBoosts == boostsBefore + 1);
   for (int i = 1; i <= 25; ++i) r.fingers({{20, uint16_t(30 + (i % 20))}});   // ~200 ms active drag
+  CHECK(r.t.fMtSent > mtBefore);
   CHECK(contactBoosts >= boostsBefore + 3 && contactBoosts <= boostsBefore + 5);
 
   // Hot-switch back to Direct Touch via sysctl WHILE finger is held on glass:

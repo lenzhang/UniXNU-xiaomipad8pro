@@ -1725,7 +1725,7 @@ bool PianoTouch::sendTrackpad(const TrackpadFrame &fr, uint64_t nowMs, NativeOri
   gPerfInput.notify(pianoperf::kTouch);
   piano_dpu_display_input();
   const uint32_t ts = fMtClock.next(nowMs, fr.dtMs);
-  fMtReport->setLength(mtFrame(fr.f, fr.n, fr.button, ts, static_cast<uint8_t *>(fMtReport->getBytesNoCopy())));   // kMtMaxReport bytes
+  fMtReport->setLength(trackpadReport(fr, ts, static_cast<uint8_t *>(fMtReport->getBytesNoCopy())));   // kMtMaxReport bytes
   const IOReturn rc = fMt->handleReport(fMtReport);
   if (rc == kIOReturnSuccess) {
     __atomic_add_fetch(&fMtSent, 1, __ATOMIC_RELAXED);
@@ -1739,6 +1739,7 @@ bool PianoTouch::sendTrackpad(const TrackpadFrame &fr, uint64_t nowMs, NativeOri
       const int32_t moveX = int32_t((int64_t(kActivityMovePx) * 2 * kMtMaxX) / kPanelW);
       const int32_t moveY = int32_t((int64_t(kActivityMovePx) * 2 * kMtMaxY) / kPanelW);
       fMt->fContacts.user(down, n, moveX, moveY, [this] { return fMt->fActivity.tickle(fMt); });
+      if (fr.button && !fr.n) fMt->fActivity.tickle(fMt);   // a tap's click: its fingers were never sent
     } else {
       fMt->fContacts.driver();
     }
