@@ -5764,8 +5764,13 @@ bool __attribute__((noinline)) NativeGopDisplay::releasePanelSurface(bool keepCu
     }
     if (!keepDirect(keepCursor))
         return false;
-    if (!fPanel.flipped)
+    if (!fPanel.flipped) {
+        if (dark) {   // a copy or a composition is on the panel: black too, and the next frame draws all of it
+            clearScanout();
+            fPanel.current = false;
+        }
         return true;
+    }
     if (dark || !copyPanelPicture())
         clearScanout();
     if (!keepCursor && !clearCursorPlane())
@@ -5997,7 +6002,7 @@ NativeGopDisplay::ScaledResult NativeGopDisplay::runScaledJob(const Job &job)
 
 // Wait for the worker to park, including any direct-to-shadow handoff.
 // The worker never needs a family swap completion to answer this request.
-// The frame on the panel stays there, unless the panel goes off (dark).
+// A copy of the frame on the panel stays there, black when the panel goes off (dark).
 bool NativeGopDisplay::pausePresentation(bool keepParkedOnFailure, bool dark)
 {
     if (!fCopyLock)
@@ -7912,7 +7917,9 @@ void NativeGopDisplay::copyLoop()
             if (fShotEnabled)
                 fCapture.beginWrite();
             IOLockUnlock(fCopyLock);
-            const bool released = dark ? releasePanelSurface(false, true) : keepDirect();
+            // WindowServer draws its surfaces again in place after a mode change. A surface left on the panel is then read half
+            // written (2 UBWC decode errors in 11 changes, tablet 1, 2026-12-31): a copy of its picture stays there instead.
+            const bool released = releasePanelSurface(false, dark);
             const bool ready = released || !fDirectNeedsShadow;   // the lease has to end, a late flip is PianoDpu's to settle
             if (ready)
                 clearCursorPlane();   // the mode change hides it

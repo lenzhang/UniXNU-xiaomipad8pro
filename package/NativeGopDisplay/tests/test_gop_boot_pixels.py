@@ -82,7 +82,7 @@ int main()
     std::fill_n(logo.data() + y * 3200 + 3200 / 2 - 64, 128, 0xfff0f0f0u);
   goptrace::sink = [](uint64_t, uint32_t, uint32_t, uint32_t, uint32_t) {};
 
-  step("refresh-rate change: the frame stays, its lease ends, the next frame is direct again", {
+  step("refresh-rate change: a copy of the frame stays, its lease ends, the next frame is direct again", {
     [](NativeGopDisplay &d) { assert(onPanel(d) == kBoot); show(d, a); },
     [](NativeGopDisplay &d) {
       assert(onPanel(d) == kA && a.lease.refs);
@@ -99,9 +99,12 @@ int main()
   step("refresh-rate change, then the same surface drawn again", {
     [](NativeGopDisplay &d) { show(d, a); },
     [](NativeGopDisplay &d) { park(d, false); },
-    [](NativeGopDisplay &d) { d.fDirectBarrier = false; ++a.seed; show(d, a); },
     [](NativeGopDisplay &d) {
-      assert(onPanel(d) == kA && !a.lease.refs && !d.fUnfinished && d.dpu.directFrames == 1 && splashIs(kCleared));   // no copy between
+      assert(!d.dpu.base && !a.lease.refs && splashIs(kA) && "a copy: WindowServer draws its surface again in place");
+      d.fDirectBarrier = false; ++a.seed; show(d, a);
+    },
+    [](NativeGopDisplay &d) {
+      assert(onPanel(d) == kA && !a.lease.refs && !d.fUnfinished && d.dpu.directFrames == 1);
       show(d, b);
     },
     [](NativeGopDisplay &d) { assert(onPanel(d) == kB && b.lease.refs && d.dpu.directFrames == 2); }});
@@ -132,7 +135,7 @@ int main()
     [](NativeGopDisplay &d) { assert(d.dpu.base == &a); d.ordinaryReady = false; show(d, b, 50000); },
     [](NativeGopDisplay &d) { assert(d.fUnfinished && !d.dpu.base && onPanel(d) == kA); }});
 
-  step("the display goes off, from a direct frame and from a kept one: black", {
+  step("the display goes off, from a direct frame and from a copy: black", {
     [](NativeGopDisplay &d) { show(d, a); },
     [](NativeGopDisplay &d) { park(d, true); },
     [](NativeGopDisplay &d) {
