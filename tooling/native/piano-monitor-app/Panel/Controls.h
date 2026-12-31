@@ -9,7 +9,7 @@ NS_ASSUME_NONNULL_BEGIN
 typedef NS_ENUM(NSInteger, ErhaiControlState) {
     ErhaiControlOff = 0,
     ErhaiControlOn,
-    ErhaiControlNeedsAuthorization,
+    ErhaiControlNeedsAuthorization,   // switched on, and without effect until macOS allows it
 };
 
 @interface ErhaiControl : NSObject

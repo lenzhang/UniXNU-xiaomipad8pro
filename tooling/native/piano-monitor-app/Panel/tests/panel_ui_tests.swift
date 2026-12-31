@@ -12,12 +12,12 @@ func check(_ ok: Bool, _ what: @autoclosure () -> String, line: Int = #line) {
 
 final class Control: ErhaiControl {
   let name: String, title: String
-  var on: ErhaiControlState = .off
+  var on: ErhaiControlState = .off, allowed = true
   init(_ name: String, _ title: String) { (self.name, self.title) = (name, title) }
   override var identifier: String { name }
   override var label: String { title }
   override var state: ErhaiControlState { on }
-  override func toggle() { on = on == .on ? .off : .on }
+  override func toggle() { on = on != .off ? .off : allowed ? .on : .needsAuthorization }
 }
 
 @MainActor
@@ -335,6 +335,15 @@ struct PanelUITests {
     s.press("settings.touch.trackpad"); check(t.touch == .trackpad && s.node("settings.touch.trackpad").on, "trackpad row")
     s.press("settings.osk.1"); check(t.osk == .split, "keyboard row")
     s.press("settings.reverseMouse"); check(host.controls[2].state == .on && s.node("settings.reverseMouse").on, "reverse mouse")
+    check(!s.nodes().contains { $0.id == "settings.allowScroll" }, "nothing is missing")
+    // Without the permission: the switch shows the choice, a line says what is missing, and a second press takes the choice back.
+    let trackpad = host.controls[3] as! Control
+    trackpad.allowed = false
+    s.press("settings.reverseTrackpad")
+    check(s.node("settings.reverseTrackpad").on && s.node("settings.reverseTrackpad").label.contains("还没有生效") && !s.node("settings.reverseMouse").label.contains("还没有生效"), "chosen, not allowed")
+    host.calls = []; s.press("settings.allowScroll"); check(host.calls == ["open"], "the way to the permission: \(host.calls)")
+    s.press("settings.reverseTrackpad")
+    check(trackpad.state == .off && !s.node("settings.reverseTrackpad").on && !s.nodes().contains { $0.id == "settings.allowScroll" }, "taken back")
     page.section = .display; s.settle()
     t.store.toggleTorch()
     s.press("torch.200"); check(t.store.torchLevelMa == 200 && s.node("torch.200").on, "a light that is on follows the level")
@@ -581,6 +590,7 @@ struct Pictures {
       t.page.leaveLock(); t.page.face.start(); window(t, "lock-face-password-\(l)")
       t.page.leaveLock()
       for s in PianoSettingsSection.allCases where s != .lock { section(t, s); window(t, "\(s.rawValue)-\(l)") }
+      (t.host.controls[2] as! Control).on = .needsAuthorization; section(t, .touch); t.page.hostChanged(); window(t, "touch-scroll-not-allowed-\(l)")
       t.host.bootState!.pending = "HyperOS"; section(t, .boot); t.page.hostChanged(); window(t, "boot-pending-\(l)")
       t.store.powerSettingsAvailable = false; t.store.chargeLimitAvailable = false; section(t, .cover); window(t, "cover-no-service-\(l)")
     }

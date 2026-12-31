@@ -26,18 +26,24 @@ struct PianoTouchPage: View {
         PianoChoiceRow(id: "settings.osk.\(m.rawValue)", title: m.plainTitle, note: m.plainNote, chosen: store.oskMode == m) { store.selectOskMode(m) }
       }
     }
-    PianoGroup(header: PianoL10n.s(en: "Mouse and trackpad", zh: "鼠标和触控板"),
-               footer: asks ? PianoL10n.s(en: "macOS asks once whether Piano Monitor may do this: allow it under Accessibility.", zh: "第一次打开时 macOS 会询问：请在「辅助功能」里允许 Piano Monitor。") : nil) {
+    PianoGroup(header: PianoL10n.s(en: "Mouse and trackpad", zh: "鼠标和触控板")) {
       scroll("settings.reverseMouse", "reverse-mouse", PianoL10n.s(en: "Reverse the mouse wheel", zh: "鼠标滚轮反向"))
       PianoLine()
       scroll("settings.reverseTrackpad", "reverse-trackpad", PianoL10n.s(en: "Reverse trackpad scrolling", zh: "触控板滚动反向"))
+      if ["reverse-mouse", "reverse-trackpad"].contains(where: { model.control($0)?.state == .needsAuthorization }) {
+        PianoLine()
+        PianoLinkRow(id: "settings.allowScroll", title: PianoL10n.s(en: "Allow it in System Settings…", zh: "去「系统设置」里允许…"),
+                     note: PianoL10n.s(en: "Switch on Piano Monitor under Accessibility", zh: "在「辅助功能」里打开 Piano Monitor"), symbol: "arrow.up.forward") {
+          model.host?.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+        }
+      }
     }
   }
 
-  private var asks: Bool { model.control("reverse-mouse")?.state == .needsAuthorization }
-
   private func scroll(_ id: String, _ name: String, _ title: String) -> some View {
-    PianoSwitchRow(id: id, title: title, isOn: model.control(name)?.state == .on) { _ in
+    let state = model.control(name)?.state ?? .off
+    return PianoSwitchRow(id: id, title: title, note: state == .needsAuthorization ? PianoL10n.s(en: "No effect yet: macOS has not allowed it", zh: "还没有生效：macOS 还没有允许") : nil,
+                          isOn: state != .off) { _ in
       model.control(name)?.toggle()
       model.hostChanged()
     }

@@ -28,6 +28,9 @@ frameworks=(-lc++ -framework AppKit -framework CoreServices -framework QuartzCor
 nice -n 19 xcrun clang -target arm64e-apple-macos26.0 -fmodules -fobjc-arc -fblocks -I. tests/panel_events.m "${objects[@]}" \
   "${frameworks[@]}" -o "$work/events"
 nice -n 19 "$work/events"
+nice -n 19 xcrun clang -target arm64e-apple-macos26.0 -fmodules -fobjc-arc -fblocks -Wall -Wextra -I. tests/scroll_control.m "$app.objects/"{Registry,Profile}.o \
+  "${frameworks[@]}" -o "$work/scroll"
+nice -n 19 "$work/scroll"
 # The app without its main file, once for each of the two tests, side by side. A picture made without the window server loses what is below
 # glass: the keys of the lock screen are flat in the test of the views.
 for f in PianoPatternGridView PianoPinPadView; do sed 's/\.glassEffect(/.flatGlass(/' "$monitor/../piano-unlock/Plugin/$f.swift" > "$work/$f.swift"; done

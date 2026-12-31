@@ -65,8 +65,8 @@ def opens(id, place, what, back, why=''):
     return Control(id, place, 'opens', '', what, back, why)
 def leaves(id, place, what='', why=''):   # it closes WHAT
     return Control(id, place, 'leaves', '', what or id, '', why)
-def front(id, place, app=''):             # another app comes to the front
-    return Control(id, place, 'front', 'front', app)
+def front(id, place, app='', why=''):     # another app comes to the front
+    return Control(id, place, 'front', 'front', app, why=why)
 def copies(id, place, kind):
     return Control(id, place, 'copies', 'clip', kind)
 def updates(id, place):
@@ -148,6 +148,7 @@ CONTROLS = [
     *[choose(f'settings.osk.{n}', 'settings.touch', 'osk.LayoutMode', mode) for n, mode in OSK.items()],
     toggle('settings.reverseMouse', 'settings.touch', SWITCHES['reverse-mouse']),
     toggle('settings.reverseTrackpad', 'settings.touch', SWITCHES['reverse-trackpad']),
+    front('settings.allowScroll', 'settings.touch', 'com.apple.systempreferences', 'shown only while macOS has not allowed a scroll direction that is switched on'),
 
     # Display and flashlight
     *[choose(f'settings.rate.{hz}', 'settings.display', 'panel_hz', str(hz), RATE) for hz in RATES],
