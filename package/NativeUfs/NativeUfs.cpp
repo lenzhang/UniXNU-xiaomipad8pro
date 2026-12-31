@@ -419,6 +419,7 @@ static void hostRecoverIrq (bool restore);
 static void hostRecoverAhitChanged (uint64_t idleUs);
 #include "RootRecover.h"
 #include "RootShutdown.h"
+#include "RootRpmb.h"
 #endif
 
 // ---- Completion interrupt (UniXNU-piano, native-ufs-irq=1; CompletionIrq.h) ---------------------------------------------------------
@@ -2145,6 +2146,16 @@ extern "C" int native_ufs_export_write (uint64_t rel, uint32_t blocks, const voi
 extern "C" int native_ufs_query_desc (uint8_t idn, uint8_t index, void *dst, uint32_t maxBytes, uint32_t *actualBytes)
 {
   return hostQueryReadDesc (idn, index, static_cast<uint8_t *> (dst), maxBytes, actualBytes) == kIOReturnSuccess ? 0 : -1;
+}
+
+// The RPMB unit for a trusted application's own state, read only (RootRpmb.h). Off with ufs-rpmb=0, like the descriptor read above.
+extern "C" int native_ufs_rpmb_info (uint32_t *sectors512, uint32_t *framesPerCommand)
+{
+  return hostRpmbInfo (sectors512, framesPerCommand) == kIOReturnSuccess ? 0 : -1;
+}
+extern "C" int native_ufs_rpmb_read (const uint8_t *request, void *answer, uint32_t frames)
+{
+  return hostRpmbRead (request, answer, frames) == kIOReturnSuccess ? 0 : -1;
 }
 
 static struct sysctl_oid gRuntimeQueryOid;

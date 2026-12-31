@@ -64,6 +64,10 @@ struct Model {
   std::array<std::vector<uint8_t>, 16> descriptors {};
   bool descriptorEcho = false;
   std::vector<std::string> queries;            // "r3:02", "r5:0e", "s6:0e" ... in order
+  // UniXNU-piano 2026-12-31 (RootRpmb.h): the RPMB unit. It gets each command's CDB and data area and returns the SCSI status; its
+  // first rpmbAttention commands are answered with UNIT ATTENTION instead.
+  std::function<uint8_t (const uint8_t *cdb, uint8_t *data)> onRpmb;
+  unsigned rpmbAttention = 0;
   // UniXNU-piano 2026-11-29 (ufs-ahit): the host controller enable, the link start-up, UniPro attributes (local and the device's),
   // the vendor registers the boot firmware set, the device's init and unit attentions, the doorbells a recovery clears.
   unsigned faultLeft = 0;                      // faults of the kinds above still to inject (0 with such a fault: always)
@@ -313,6 +317,8 @@ static void doorbell (uint32_t value)
   std::fill (rsp, rsp + 512, 0);
   const bool scsi = cmd[0] == 1, nop = cmd[0] == 0;
   const bool sync = scsi && cmd[16] == 0x35, write = scsi && cmd[16] == 0x2a, read = scsi && cmd[16] == 0x28;
+  const bool rpmb = scsi && cmd[2] == 0xc4 && m.onRpmb;
+  uint8_t rpmbStatus = 0;
   if (nop) {
     ++m.nops;
     m.events.push_back ("nop");
@@ -364,7 +370,8 @@ static void doorbell (uint32_t value)
     }
   } else {
     auto *data = dmaData (gSlotGeom[slot].dataPhys, kDataMax, true);
-    memset (data, 0x7b + slot, kDataMax);
+    if (rpmb) rpmbStatus = m.rpmbAttention ? 2 : m.onRpmb (cmd + 16, data);
+    else memset (data, 0x7b + slot, kDataMax);
     if (sync && m.onBlockCommand) m.onBlockCommand (cmd[2], cmd + 16, data);
   }
   *reinterpret_cast<uint32_t *> (utrd + 8) = m.fault == Fault::Ocs ? 2 : 0;
@@ -410,6 +417,11 @@ static void doorbell (uint32_t value)
   if ((m.fault == Fault::Busy || m.fault == Fault::TaskSetFull) && m.busyLeft) { --m.busyLeft; rsp[7] = m.fault == Fault::Busy ? 0x08 : 0x28; }
   const bool unitAttention = scsi && cmd[2] < 8 && (m.uaPending >> cmd[2] & 1);
   if (unitAttention) { m.uaPending &= ~(1U << cmd[2]); ++m.uaReported; if (read || write) m.events.push_back ("ua-on-data"); }
+  if (rpmbStatus) {
+    rsp[7] = rpmbStatus; rsp[11] = 20; rsp[33] = 18; rsp[34] = 0x70;
+    rsp[36] = m.rpmbAttention ? 6 : 5;
+    if (m.rpmbAttention) --m.rpmbAttention;
+  }
   if (m.fault == Fault::SpuriousUhes) { reg (0x20) |= 0x40; reg (0x30) &= ~0x700U; }
   if (m.fault == Fault::CheckCondition || (m.fault == Fault::SyncCheck && sync) || unitAttention) {
     rsp[7] = 2; rsp[11] = 20; rsp[33] = 18; rsp[34] = 0x70;

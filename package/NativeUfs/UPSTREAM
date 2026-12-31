@@ -36,3 +36,8 @@ N14, 2026-12-27, yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f33145
 drivers/soc/ufs/{NativeUfs.cpp,RootCommands.h,RootLayout.h,RootUnmap.h}. BSD-2-Clause-Patent.
 Adapt the root decision event, dedicated partition and SCSI discard to Piano's existing store window and command queue.
 RootUnmap.h is kept with its consumer in package/NativeRamBlock. Retain the blu-sharky licence in this directory.
+
+W-434, 2026-12-31, UniXNU/ShengUfs d9cdb02c RootCommands.h (hostRpmbInfo, hostRpmbTransfer; BSD-2-Clause, Copyright (c) 2026 blu-sharky)
+-> RootRpmb.h: the RPMB logical unit's size from its descriptors, UNIT ATTENTION, and one request with its answer, none of which
+quarantines the root disk when the unit refuses. Changed: read only (the two request types that change nothing, checked on the frame
+that is sent), one call for the request and its answer, a slot from the pool with Piano's wait and recovery rules.
