@@ -17,6 +17,8 @@ using namespace pianodevauth;
 
 std::atomic<unsigned> hostSleptMs, hostAllocations, hostFailAllocation, hostFailData;
 std::atomic<long> hostHeap;
+std::atomic<size_t> hostFailSize;
+static constexpr long kIdle = sizeof(Work), kServing = kIdle + long(PIANO_RPMB_REQUESTS);   // what the service keeps
 volatile uint32_t sm8750_scm_owner, sm8750_scm_beat, sm8750_scm_bridged;
 Sm8750ScmWaitq sm8750_scm_waitq;   // PianoA830's, one for all kexts
 static std::atomic<int> latencyHolds;
@@ -97,10 +99,10 @@ static struct {
   uint8_t uid[32] = {}, challenge[16] = {};
 } world;
 static struct { uint64_t pa, bytes; } bridge[8];
-static unsigned cleaned;          // bits: gIn, gOut, gRpmb since the last secure call
+static unsigned cleaned;          // bits: kIn, kOut, kRpmb since the last secure call
 void hostToPoc(const void *start, size_t length)
 {
-  for (unsigned i = 0; i < 3; ++i) if (start == kShared[i]->va && length >= kShared[i]->bytes) cleaned |= 1u << i;
+  for (unsigned i = 0; i < 3; ++i) if (start == gWork->shared[i].va && length >= gWork->shared[i].bytes) cleaned |= 1u << i;
 }
 static uint32_t get(const uint8_t *p, unsigned at) { uint32_t v; memcpy(&v, p + at, 4); return v; }
 static void set(uint8_t *p, unsigned at, uint32_t v) { memcpy(p + at, &v, 4); }
@@ -308,7 +310,7 @@ static void tokens()
   EVENTUALLY(status().tokens == 3 && gWakes == 5);                // one for ready, one for each answer
   const Status t = status();
   CHECK(t.tokens == 3 && t.failures == 1 && t.rpmbReads == 4 && gRpmbReads == 4 && world.reads == 4 && t.rpmbWrites == 0);
-  CHECK(gRpmbInfos == 1 && world.enables == 1 && hostHeap == 0);
+  CHECK(gRpmbInfos == 1 && world.enables == 1 && hostHeap == kServing);
   nothingSecret();
 }
 static void secondPartition()   // modem_a has no devauth
@@ -326,13 +328,13 @@ static void noBridges()
 static void readErrors()   // a disk that answers late, then one that does not answer in time: off, and the next request starts again
 {
   gReadErrors = 7;
-  CHECK(start(woke, &gWakes) && settle() == AuthService::ready && hostSleptMs >= kImagePauseMs && hostHeap == 0);
+  CHECK(start(woke, &gWakes) && settle() == AuthService::ready && hostSleptMs >= kImagePauseMs && hostHeap == kServing);
 }
 static void readErrorsForLong()
 {
   gReadErrors = ~0u;
   CHECK(start(woke, &gWakes) && settle() == AuthService::off && status().rc == DevauthImageRead && status().step == Step::image);
-  CHECK(!world.creates && !world.enables && !hostAllocations && hostHeap == 0);
+  CHECK(!world.creates && !world.enables && !hostAllocations && hostHeap == kIdle);
   EVENTUALLY(gWakes == 1);
   gReadErrors = 0;
   CHECK(start(woke, &gWakes) && settle() == AuthService::ready);
@@ -343,7 +345,7 @@ static void noApplication()
   for (Volume *&v : gModem) { delete v; v = new Volume({{"KEYMINT MBN", application()}}); }
   CHECK(start(woke, &gWakes) && settle() == AuthService::failed && status().rc == DevauthImageMissing && !hostSleptMs);
   uint8_t none[16] = {};
-  CHECK(!submit(1, none, none) && !world.enables && hostHeap == 0);
+  CHECK(!submit(1, none, none) && !world.enables && hostHeap == kIdle);
   CHECK(start(woke, &gWakes) && state() == AuthService::failed && world.probes == 1);   // not tried again
 }
 static void noObjectCalls()
@@ -354,11 +356,26 @@ static void noObjectCalls()
 static void noMemory()   // the third buffer: the first two are given back and the next request tries again
 {
   hostFailAllocation = 3;
-  CHECK(start(woke, &gWakes) && settle() == AuthService::off && !world.enables && !gIn.memory && !gOut.memory);
+  CHECK(start(woke, &gWakes) && settle() == AuthService::off && !world.enables && !gWork->shared[kIn].memory && !gWork->shared[kOut].memory);
   for (auto *m : IOBufferMemoryDescriptor::all) CHECK(!m);
-  EVENTUALLY(hostHeap == 0);
+  EVENTUALLY(hostHeap == kIdle);
   hostFailAllocation = 0;
   CHECK(start(woke, &gWakes) && settle() == AuthService::ready);
+}
+static void noRequestRoom()   // the listener's own buffer: the same, and the next thread's is not the one the last thread gives back
+{
+  for (unsigned i = 0; i < 20; ++i) {
+    hostFailSize = PIANO_RPMB_REQUESTS;
+    CHECK(start(woke, &gWakes) && settle() == AuthService::off && status().rc == -ENOMEM && !hostFailSize && !world.enables && !hostAllocations);
+  }
+  CHECK(logged("no memory for the messages"));
+  hostFailAllocation = 1;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::off && !gWork->requests);
+  hostFailAllocation = 0;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::ready && gWork->requests);
+  EVENTUALLY(hostHeap == kServing);
+  ask(1, true);
+  CHECK(world.reads == 1 && gWork->requests);
 }
 // One slot has no application, the other has it but cannot be read (or memory is short): never "missing", the next request tries again.
 static void oneSlotUnreadable()
@@ -368,7 +385,7 @@ static void oneSlotUnreadable()
     delete gModem[other];
     gModem[other] = new Volume({{"KEYMINT MBN", application()}});
     gUnreadable = bad;
-    CHECK(start(woke, &gWakes) && settle() == AuthService::off && status().rc == DevauthImageRead && hostHeap == 0);
+    CHECK(start(woke, &gWakes) && settle() == AuthService::off && status().rc == DevauthImageRead && hostHeap == kIdle);
     EVENTUALLY(gWakes == unsigned(bad + 1));
     delete gModem[other];
     gModem[other] = new Volume({{"DEVAUTH MBN", application()}});
@@ -390,8 +407,8 @@ static void bridgesRefused()   // an answer: the old mode still holds for the ot
 {
   world.enable = 1;
   CHECK(start(woke, &gWakes) && settle() == AuthService::failed && status().bridges == -1 && status().step == Step::bridge);
-  CHECK(world.enables == 1 && !world.creates && !world.invokes && sm8750_scm_bridged == PianoScmBridgeOff && !gIn.memory && !gRpmb.memory);
-  EVENTUALLY(hostHeap == 0);
+  CHECK(world.enables == 1 && !world.creates && !world.invokes && sm8750_scm_bridged == PianoScmBridgeOff && !gWork->shared[kIn].memory && !gWork->shared[kRpmb].memory);
+  EVENTUALLY(hostHeap == kIdle);
   CHECK(start(woke, &gWakes) && state() == AuthService::failed && world.probes == 1);
 }
 static void bridgesUnanswered()   // no answer: the others are told that the mode is not known
@@ -473,7 +490,7 @@ static void lostWakeOf(uint32_t queues)
   CHECK(queues >= 2 ? waited == 0 : waited > 100 && waited < 2 * kCallLimitUs / 1000);
   CHECK(settle() == AuthService::failed && status().step == Step::load && status().failedStep == 5 && status().scm == -ETIMEDOUT);
   CHECK(status().abandoned == 1 && status().parked == 1 && world.invokes == 5 && !world.resumed && logged("given up"));
-  CHECK(!sm8750_scm_owner && !latencyHolds && gIn.memory && gOut.memory && gRpmb.memory && gIn.memory->prepared == 1);
+  CHECK(!sm8750_scm_owner && !latencyHolds && gWork->shared[kIn].memory && gWork->shared[kOut].memory && gWork->shared[kRpmb].memory && gWork->shared[kIn].memory->prepared == 1);
   CHECK(start(woke, &gWakes) && state() == AuthService::failed && world.probes == 1);   // no further attempt
   CHECK(gpuCall() == 0);
 }
@@ -491,21 +508,21 @@ static void stuckCall()   // INTERRUPTED for ever: the same
   gpuCall();
   CHECK(answered(&round, &ok, got) && !ok && zero(got, 16));
   EVENTUALLY(state() == AuthService::failed);
-  CHECK(status().abandoned == 1 && status().scm == -ETIMEDOUT && !sm8750_scm_owner && gIn.memory && gpuCall() == 0);
+  CHECK(status().abandoned == 1 && status().scm == -ETIMEDOUT && !sm8750_scm_owner && gWork->shared[kIn].memory && gpuCall() == 0);
   nothingSecret();
 }
 static void bridgeRefused()   // one buffer refused: no object call may name it, and no buffer goes back to the system
 {
   world.refuseBridge = 2;
   CHECK(start(woke, &gWakes) && settle() == AuthService::failed && !world.invokes && status().step == Step::bridge);
-  CHECK(gIn.memory && gOut.memory && gRpmb.memory && !sm8750_scm_owner);
+  CHECK(gWork->shared[kIn].memory && gWork->shared[kOut].memory && gWork->shared[kRpmb].memory && !sm8750_scm_owner);
 }
 static void loadFails()
 {
   world.failInvoke = 5;
   CHECK(start(woke, &gWakes) && settle() == AuthService::failed && status().failedStep == 5 && status().step == Step::load);
-  CHECK(status().scm != 0 && gIn.memory && !sm8750_scm_owner);
-  EVENTUALLY(hostHeap == 0);
+  CHECK(status().scm != 0 && gWork->shared[kIn].memory && !sm8750_scm_owner);
+  EVENTUALLY(hostHeap == kIdle);
 }
 static void tokenCallFails()   // the secure call itself fails: the session is over, the driver is told
 {
@@ -525,7 +542,7 @@ int main()
   static const struct { const char *name; void (*run)(); } cases[] = {
       {"tokens", tokens}, {"the second partition", secondPartition}, {"no SHM bridges", noBridges}, {"late disk", readErrors},
       {"dead disk, then a new start", readErrorsForLong}, {"no application", noApplication}, {"no object calls", noObjectCalls},
-      {"no memory, then a new start", noMemory}, {"a bridge refused", bridgeRefused}, {"one slot unreadable", oneSlotUnreadable}, {"an empty slot", emptySlot},
+      {"no memory, then a new start", noMemory}, {"no room for the RPMB requests", noRequestRoom}, {"a bridge refused", bridgeRefused}, {"one slot unreadable", oneSlotUnreadable}, {"an empty slot", emptySlot},
       {"bridges refused", bridgesRefused}, {"no answer to the bridge enable", bridgesUnanswered}, {"a call that sleeps", sleepingCall}, {"asleep beside the GPU", sleepingBesideTheGpu},
       {"a lost wake", lostWake}, {"a lost wake, one queue", lostWakeOneQueue}, {"a call that never ends", stuckCall}, {"load fails", loadFails},
       {"token call fails", tokenCallFails}};

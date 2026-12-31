@@ -47,7 +47,13 @@ inline void *hostAlloc(size_t n) { hostHeap += long(n); return calloc(1, n); }
 inline void hostFree(void *p, size_t n) { hostHeap -= long(n); free(p); }
 #define IOMallocType(T) static_cast<T *>(hostAlloc(sizeof(T)))
 #define IOFreeType(p, T) hostFree(p, sizeof(T))
-inline void *hostAllocData(size_t n) { if (hostFailData) { --hostFailData; return nullptr; } return hostAlloc(n); }
+extern std::atomic<size_t> hostFailSize;   // the next IOMallocData of this size fails
+inline void *hostAllocData(size_t n)
+{
+  if (hostFailData) { --hostFailData; return nullptr; }
+  if (hostFailSize == n) { hostFailSize = 0; return nullptr; }
+  return hostAlloc(n);
+}
 #define IOMallocData hostAllocData
 #define IOFreeData hostFree
 

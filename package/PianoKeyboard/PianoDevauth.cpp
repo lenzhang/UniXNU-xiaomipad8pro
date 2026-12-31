@@ -76,8 +76,27 @@ void toPoc(const void *start, size_t length)   // clean and invalidate
 }
 #endif
 
+// ---- what a session needs ----
+// All of it is allocated when a cover first asks for a token: the kernel collection has little room left for the kexts' own data
+// (tooling/kc/check-kexts-fit.py), and a tablet without such a cover needs none of this.
+struct Shared { IOBufferMemoryDescriptor *memory; uint8_t *va; uint64_t pa; uint32_t bytes; };   // memory the secure world sees
+enum { kIn, kOut, kRpmb, kSharedCount };
+struct Work {
+  Sm8750Scm scm;
+  piano_devauth session;
+  Shared shared[kSharedCount];         // once the secure world has seen a buffer it stays for good
+  uint8_t *requests;                   // PIANO_RPMB_REQUESTS bytes for the listener (DevauthRpmb.h), while a session lives
+  uint32_t parked, abandoned;          // wait-queue sleeps and calls given up; written by the thread, published under gLock
+  uint32_t rpmbSectors, rpmbFrames;    // the RPMB unit, asked for once: devauth's listener wants it before every read
+  char text[384];                      // scmLog's, serialized by the secure-call lock
+};
+Work *gWork;   // made by the first thread, never freed: with a session that failed it still names the buffers that must stay
+// IOMallocType never returns null up to this size: IOMallocTypeImpl (iokit/Kernel/IOLib.cpp:1170) allocates with Z_WAITOK | Z_NOFAIL
+// unless the type comes from the VM, above KALLOC_SAFE_ALLOC_SIZE (osfmk/kern/kalloc.h:80).
+constexpr size_t kSafeAlloc = 16 * 1024;
+static_assert(sizeof(Work) <= kSafeAlloc, "IOMallocType may return null above KALLOC_SAFE_ALLOC_SIZE");
+
 // ---- secure calls: this kext's only user of them is the service's thread ----
-Sm8750Scm gScm;
 PIANO_SCM_KERNEL_LOCK(gScmShared, PianoScmTagKeyboard, "PianoKeyboard");
 void scmLock(void *) { piano_scm_kernel_take(&gScmShared); }
 int scmTryLock(void *) { return piano_scm_kernel_try(&gScmShared); }
@@ -85,16 +104,12 @@ void scmUnlock(void *) { piano_scm_kernel_give(&gScmShared); }
 void scmAlive(void *) { piano_scm_lock_beat(&gScmShared.lock); }
 void scmLog(void *, const char *event, const Sm8750SmcResult *r)
 {
-  static char text[384];   // serialized by the lock
-  Sm8750ScmFormatEvent(text, sizeof text, event, r);
-  IOLog("PianoKeyboard: devauth: %s\n", text);
+  Sm8750ScmFormatEvent(gWork->text, sizeof gWork->text, event, r);
+  IOLog("PianoKeyboard: devauth: %s\n", gWork->text);
 }
 const Sm8750ScmOps kScmOps = {nullptr, Sm8750ScmSmcInstruction, nowUs, sleepUs, scmLock, scmUnlock, nullptr, nullptr, scmLog, scmAlive};
 
-// ---- memory shared with the secure world: once it has seen a buffer the buffer stays for good ----
-struct Shared { IOBufferMemoryDescriptor *memory; uint8_t *va; uint64_t pa; uint32_t bytes; };
-Shared gIn, gOut, gRpmb;
-Shared *const kShared[] = {&gIn, &gOut, &gRpmb};
+// ---- memory shared with the secure world ----
 bool allocate(Shared &s, uint32_t bytes)
 {
   for (uint64_t mask : kMasks) {
@@ -118,27 +133,34 @@ void release(Shared &s)   // only before the secure world was told of it
   if (s.memory) { s.memory->complete(); s.memory->release(); }
   s = {};
 }
+void releaseAll() { for (Shared &s : gWork->shared) release(s); }
+// When the session is over or never began: QTEE calls back only from a call of ours. Always before setState, since after "off" the next
+// thread may already be at work.
+void freeRequests()
+{
+  if (gWork->requests) IOFreeData(gWork->requests, PIANO_RPMB_REQUESTS);
+  gWork->requests = nullptr;
+}
 
 // ---- the session's transport, storage and clock ----
-piano_devauth gSession;
-uint32_t gParked, gAbandoned;   // wait-queue sleeps and calls given up; written by the thread, published under gLock
 void countCall(const Sm8750SmcResult &r, Sm8750ScmStatus status)
 {
-  gParked += r.waitq;
+  gWork->parked += r.waitq;
   if (status != Sm8750ScmTimeout) return;
-  ++gAbandoned;
+  ++gWork->abandoned;
   say("a secure call did not end in %u s (%u SMCs, %u interrupted, %u wait-queue sleeps, x0 %lld, wait queue %u, call %#x): given up until "
       "the next restart", kCallLimitUs / 1000000, r.calls, r.interrupted, r.waitq, (long long)r.x0, r.wq_ctx, r.call_ctx);
 }
 int teeCall(void *, int callbackResponse, uint64_t *type, int64_t *result)
 {
-  const uint64_t invoke[4] = {gIn.pa, gIn.bytes, gOut.pa, gOut.bytes}, answer[4] = {gOut.pa, gOut.bytes, 0, 0};
-  for (const Shared *s : kShared) toPoc(s->va, s->bytes);
+  const Shared &in = gWork->shared[kIn], &out = gWork->shared[kOut];
+  const uint64_t invoke[4] = {in.pa, in.bytes, out.pa, out.bytes}, answer[4] = {out.pa, out.bytes, 0, 0};
+  for (const Shared &s : gWork->shared) toPoc(s.va, s.bytes);
   Sm8750SmcResult r = {};
   const Sm8750ScmStatus status = callbackResponse
-      ? Sm8750ScmCall(&gScm, kFidCallbackResponse, SM8750_SCM_ARGS(2, kRw, kValue, 0, 0), answer, &r)
-      : Sm8750ScmCall(&gScm, kFidInvoke, SM8750_SCM_ARGS(4, kRw, kValue, kRw, kValue), invoke, &r);
-  for (const Shared *s : kShared) toPoc(s->va, s->bytes);
+      ? Sm8750ScmCall(&gWork->scm, kFidCallbackResponse, SM8750_SCM_ARGS(2, kRw, kValue, 0, 0), answer, &r)
+      : Sm8750ScmCall(&gWork->scm, kFidInvoke, SM8750_SCM_ARGS(4, kRw, kValue, kRw, kValue), invoke, &r);
+  for (const Shared &s : gWork->shared) toPoc(s.va, s.bytes);
   countCall(r, status);
   if (status == Sm8750ScmTimeout) return -ETIMEDOUT;
   if (status != Sm8750ScmOk) return r.x0 < 0 && r.x0 >= INT32_MIN ? int(r.x0) : -EIO;
@@ -146,16 +168,14 @@ int teeCall(void *, int callbackResponse, uint64_t *type, int64_t *result)
   *result = int64_t(r.x2);
   return 0;
 }
-// The size comes from the device's descriptors: asked once. devauth's listener wants it before every read.
-uint32_t gRpmbSectors, gRpmbFrames;
 int rpmbInfo(void *, uint32_t *sectors512, uint32_t *framesPerCommand)
 {
-  if (!gRpmbSectors && native_ufs_rpmb_info(&gRpmbSectors, &gRpmbFrames)) {
-    gRpmbSectors = 0;
+  if (!gWork->rpmbSectors && native_ufs_rpmb_info(&gWork->rpmbSectors, &gWork->rpmbFrames)) {
+    gWork->rpmbSectors = 0;
     return -EIO;
   }
-  *sectors512 = gRpmbSectors;
-  *framesPerCommand = gRpmbFrames;
+  *sectors512 = gWork->rpmbSectors;
+  *framesPerCommand = gWork->rpmbFrames;
   return 0;
 }
 int rpmbRead(void *, const uint8_t request[PIANO_RPMB_FRAME], uint8_t *to, uint32_t frames)
@@ -187,9 +207,7 @@ int partitionRead(void *context, uint64_t offset, void *to, size_t length)
 }
 
 struct Reader { Partition partition; FatVolume volume; piano_devauth_image image; uint8_t scratch[kScratchBytes]; };
-// IOMallocType never returns null up to this size: IOMallocTypeImpl (iokit/Kernel/IOLib.cpp:1170) allocates with Z_WAITOK | Z_NOFAIL
-// unless the type comes from the VM, above KALLOC_SAFE_ALLOC_SIZE (osfmk/kern/kalloc.h:80).
-static_assert(sizeof(Reader) <= 16 * 1024, "IOMallocType may return null above KALLOC_SAFE_ALLOC_SIZE");
+static_assert(sizeof(Reader) <= kSafeAlloc, "IOMallocType may return null above KALLOC_SAFE_ALLOC_SIZE");
 // The application's bytes, from the first of the two firmware partitions that has it. The caller frees *elf (*bytes long). Without
 // it: DevauthImageRead when a partition could not be read or memory was short (a later try may do better), else what is wrong with the
 // file that is there, else DevauthImageMissing: every partition there is was read and has none.
@@ -243,7 +261,7 @@ void step(Step s)
 }
 void publish()   // the session's counters
 {
-  const piano_devauth &d = gSession;
+  const piano_devauth &d = gWork->session;
   IOLockLock(gLock);
   gStatus.callbacks = d.qtee.callbacks;
   gStatus.rpmbReads = d.rpmb_stats.reads;
@@ -251,8 +269,8 @@ void publish()   // the session's counters
   gStatus.rpmbErrors = d.rpmb_stats.errors;
   gStatus.tokens = d.tokens;
   gStatus.failures = d.token_failures;
-  gStatus.parked = gParked;
-  gStatus.abandoned = gAbandoned;
+  gStatus.parked = gWork->parked;
+  gStatus.abandoned = gWork->abandoned;
   gStatus.failedStep = d.failed_step;
   gStatus.result = d.last_result;
   gStatus.scm = d.last_scm;
@@ -278,14 +296,14 @@ bool probe()
   // As Qualcomm's driver: with a firmware that tells of its wait queues, a sleeping object call does not keep other callers out. One
   // queue would not do: another caller's call may have to sleep as well.
   uint32_t queues = 0, intid = 0;
-  if (Sm8750ScmWaitqInfo(&gScm, &queues, &intid, nullptr) != Sm8750ScmOk) queues = 0;
-  Sm8750ScmSetLimit(&gScm, kCallLimitUs, queues >= 2 ? scmTryLock : nullptr);
+  if (Sm8750ScmWaitqInfo(&gWork->scm, &queues, &intid, nullptr) != Sm8750ScmOk) queues = 0;
+  Sm8750ScmSetLimit(&gWork->scm, kCallLimitUs, queues >= 2 ? scmTryLock : nullptr);
   IOLockLock(gLock);
   gStatus.queues = queues;
   IOLockUnlock(gLock);
   const uint64_t none[4] = {0, 0, 0, 0};
   Sm8750SmcResult r = {};
-  const Sm8750ScmStatus status = Sm8750ScmCall(&gScm, kFidInvoke, SM8750_SCM_ARGS(4, kRw, kValue, kRw, kValue), none, &r);
+  const Sm8750ScmStatus status = Sm8750ScmCall(&gWork->scm, kFidInvoke, SM8750_SCM_ARGS(4, kRw, kValue, kRw, kValue), none, &r);
   if (int32_t(r.x0) != -1 && (status == Sm8750ScmOk || status == Sm8750ScmError)) return true;   // any answer but "no such call"
   countCall(r, status);
   publish();
@@ -320,11 +338,12 @@ bool memory(uint32_t imageBytes)
 {
   step(Step::memory);
   const uint32_t in = (imageBytes + kMessageSlack + kPage - 1) & ~(kPage - 1);
-  if (!allocate(gIn, in) || !allocate(gOut, kOutBytes) || !allocate(gRpmb, kRpmbBytes)) {
-    release(gIn);
-    release(gOut);
-    release(gRpmb);
-    say("no contiguous memory for the messages (%u, %u and %u bytes)", in, kOutBytes, kRpmbBytes);
+  Shared *const shared = gWork->shared;
+  gWork->requests = static_cast<uint8_t *>(IOMallocData(PIANO_RPMB_REQUESTS));
+  if (!gWork->requests || !allocate(shared[kIn], in) || !allocate(shared[kOut], kOutBytes) || !allocate(shared[kRpmb], kRpmbBytes)) {
+    releaseAll();
+    say("%s for the messages (%u, %u and %u bytes)", gWork->requests ? "no contiguous memory" : "no memory", in, kOutBytes, kRpmbBytes);
+    freeRequests();
     setState(AuthService::off, -ENOMEM);
     return false;
   }
@@ -333,8 +352,8 @@ bool memory(uint32_t imageBytes)
   uint64_t handle = 0;
   int made = 0;
   piano_scm_kernel_take(&gScmShared);   // no call that names a buffer may run between the enable and the word that tells of it
-  const int bridges = piano_scm_bridge_enable(&gScm, &sm8750_scm_bridged, &r);
-  if (bridges >= 0) for (const Shared *s : kShared) if (!made) made = piano_scm_bridge_begin(&gScm, &sm8750_scm_bridged, s->pa, s->bytes, &handle);
+  const int bridges = piano_scm_bridge_enable(&gWork->scm, &sm8750_scm_bridged, &r);
+  if (bridges >= 0) for (const Shared &s : gWork->shared) if (!made) made = piano_scm_bridge_begin(&gWork->scm, &sm8750_scm_bridged, s.pa, s.bytes, &handle);
   piano_scm_kernel_give(&gScmShared);
   IOLockLock(gLock);
   gStatus.bridges = bridges;
@@ -343,14 +362,14 @@ bool memory(uint32_t imageBytes)
       (unsigned long long)r.x1, made ? "; one of the buffers was refused: no token" : bridges < 0 ? ": no token" : "");
   if (bridges < 0) {   // refused or no answer: no buffer may be named to the secure world, and none has been
     countCall(r, Sm8750ScmStatus(r.status));
-    release(gIn);
-    release(gOut);
-    release(gRpmb);
+    releaseAll();
+    freeRequests();
     publish();
     setState(AuthService::failed, -EPERM);
     return false;
   }
   if (!made) return true;
+  freeRequests();
   setState(AuthService::failed, -EPERM);   // the buffers stay: the bridges that were made name them
   return false;
 }
@@ -358,7 +377,7 @@ bool memory(uint32_t imageBytes)
 bool failedSession(const char *what, int rc)
 {
   publish();
-  const piano_devauth &d = gSession;
+  const piano_devauth &d = gWork->session;
   say("%s FAILED: rc %d, step %u, result %d (%#x), scm %d, %u callbacks, RPMB %u reads, %u writes refused, %u errors", what, rc,
       unsigned(d.failed_step), d.last_result, unsigned(d.last_result), d.last_scm, d.qtee.callbacks, d.rpmb_stats.reads, d.rpmb_stats.writes,
       d.rpmb_stats.errors);
@@ -368,6 +387,7 @@ bool failedSession(const char *what, int rc)
     const qtee_callback_record &c = d.qtee.log[i];
     say("callback %u: object %x op %x counts %x answer %d", i + 1, c.cxt, c.op, c.counts, c.answer);
   }
+  freeRequests();
   setState(AuthService::failed, rc);
   return false;
 }
@@ -375,16 +395,16 @@ bool failedSession(const char *what, int rc)
 bool session(const uint8_t *elf, uint32_t bytes)
 {
   step(Step::session);
-  piano_devauth &d = gSession;
-  d.qtee.in = gIn.va;
-  d.qtee.in_size = gIn.bytes;
-  d.qtee.out = gOut.va;
-  d.qtee.out_size = gOut.bytes;
+  piano_devauth &d = gWork->session;
+  d.qtee.in = gWork->shared[kIn].va;
+  d.qtee.in_size = gWork->shared[kIn].bytes;
+  d.qtee.out = gWork->shared[kOut].va;
+  d.qtee.out_size = gWork->shared[kOut].bytes;
   d.qtee.smc = teeCall;
-  d.storage = {nullptr, rpmbInfo, rpmbRead};
-  d.rpmb = gRpmb.va;
-  d.rpmb_size = gRpmb.bytes;
-  d.rpmb_pa = gRpmb.pa;
+  d.storage = {nullptr, rpmbInfo, rpmbRead, gWork->requests, PIANO_RPMB_REQUESTS};
+  d.rpmb = gWork->shared[kRpmb].va;
+  d.rpmb_size = gWork->shared[kRpmb].bytes;
+  d.rpmb_pa = gWork->shared[kRpmb].pa;
   d.sleep_ms = sleepMs;
   piano_devauth_init(&d);
   const uint64_t began = nowUs(nullptr);
@@ -413,7 +433,7 @@ void serve()
     IOLockUnlock(gLock);
     Answer a = {r.round, false, {}};
     const uint64_t began = nowUs(nullptr);
-    const int rc = piano_devauth_token(&gSession, r.uid, r.challenge, a.token);
+    const int rc = piano_devauth_token(&gWork->session, r.uid, r.challenge, a.token);
     const uint32_t ms = uint32_t((nowUs(nullptr) - began) / 1000);
     authWipe(&r, sizeof r);
     a.ok = !rc;
@@ -423,12 +443,12 @@ void serve()
     gStatus.lastMs = ms;
     IOLockUnlock(gLock);
     authWipe(&a, sizeof a);
-    if (rc && gSession.stage != DevauthLoaded) {   // a secure call failed: QTEE's state is not known, the session is over
+    if (rc && gWork->session.stage != DevauthLoaded) {   // a secure call failed: QTEE's state is not known, the session is over
       failedSession("token", rc);
       return;
     }
     publish();
-    const piano_devauth &d = gSession;
+    const piano_devauth &d = gWork->session;
     if (rc) say("token refused: rc %d, result %d (%#x), %u ms", rc, d.last_result, unsigned(d.last_result), ms);
     else say("token %u made in %u ms (RPMB %u reads, %u writes refused, %u errors)", d.tokens, ms, d.rpmb_stats.reads,
              d.rpmb_stats.writes, d.rpmb_stats.errors);
@@ -439,7 +459,10 @@ void serve()
 void threadMain(void *, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "PianoKeyboard devauth");
-  Sm8750ScmInit(&gScm, &kScmOps);
+  if (!gWork) {
+    gWork = IOMallocType(Work);
+    Sm8750ScmInit(&gWork->scm, &kScmOps);
+  }
   uint8_t *elf = nullptr;
   uint32_t bytes = 0;
   bool ready = false;

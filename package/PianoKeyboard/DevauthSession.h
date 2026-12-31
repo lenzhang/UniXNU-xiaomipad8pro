@@ -6,8 +6,8 @@
  * yield, sleep), the RPMB listener (serve a request with piano_rpmb_dispatch), and the listener memory and its mapping objects, which
  * take only RELEASE and RETAIN (any other op on them is refused, as Linux refuses it). Every object sent to QTEE has an id of its own,
  * as Linux gives each object it sends a fresh id. Plain C shared by the kernel and the host tests; the SMC, the shared
- * memory and the storage belong to the caller. Not re-entrant: the 0x2020 buffers and
- * the RPMB dispatcher's cache are file-scope, so one session on one thread (the devauth thread). */
+ * memory and the storage belong to the caller. Not re-entrant: one session on one thread (the devauth thread). The session's state is
+ * all in struct piano_devauth: nothing here takes room in the kext's own data, of which the kernel collection has little left. */
 #ifndef PIANO_DEVAUTH_H
 #define PIANO_DEVAUTH_H
 #include <stdint.h>
@@ -32,6 +32,7 @@
 #define PIANO_DEVAUTH_CLIENT_APP_LOADER 122u
 #define PIANO_DEVAUTH_OFFLINE_TOKEN 0x2020u
 #define PIANO_DEVAUTH_FS_UNAVAILABLE 0xaa00000du
+#define PIANO_DEVAUTH_MESSAGE 128u   /* the 0x2020 request and response */
 enum piano_devauth_stage {DevauthNone, DevauthClientEnv, DevauthListener, DevauthLoaded, DevauthFailed};
 struct piano_devauth {
     struct qtee_session qtee;                 /* in/out buffers, smc set by the caller; dispatch set by piano_devauth_init */
@@ -47,6 +48,8 @@ struct piano_devauth {
     uint32_t next_map;                        /* the next mapping object id */
     uint32_t map_refusals;                    /* MAP_REGION answers refused because the mapping ids ran out (never reclaimed) */
     uint8_t probe_tried; int32_t probe_result; int probe_scm;   /* the probe registration: tried, QTEE's result, qtee_invoke's error */
+    /* The command's and the loader's buffers (a kernel thread's stack is small); the first three are wiped after each token. */
+    uint8_t request[PIANO_DEVAUTH_MESSAGE], request_out[PIANO_DEVAUTH_MESSAGE], response_out[PIANO_DEVAUTH_MESSAGE], dist_name[256];
 };
 
 /* Sets qtee.dispatch and qtee.ctx = d (so smc and sleep_ms are called with d) and clears the session state: objects, stage, the

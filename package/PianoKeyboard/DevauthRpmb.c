@@ -36,9 +36,6 @@ static void rw_response(uint8_t *buf, uint32_t cmd, uint32_t version, int32_t st
     stats->last_status = status;
 }
 
-/* Request frames of a multi-batch READ whose request area overlaps the response data. File scope: the kernel thread's stack is small. */
-static uint8_t req_cache[(PIANO_RPMB_BUF_LEN - RSP_HDR) / PIANO_RPMB_FRAME * PIANO_RPMB_FRAME];
-
 /* READ: the secure world supplies one request frame per batch, back to back at req_buff_offset (as the Linux listener consumes them);
  * each batch is one storage read of that frame's up to rel frames into the response data. */
 static int32_t do_read(const struct piano_rpmb_storage *st, uint8_t *buf, uint32_t len, uint32_t num, uint32_t off)
@@ -54,9 +51,9 @@ static int32_t do_read(const struct piano_rpmb_storage *st, uint8_t *buf, uint32
     /* The response overwrites the request in place. Within a batch the request is taken first, so only later batches' frames are at risk. */
     const uint8_t *req = buf + off;
     if (batches > 1 && off < rsp_end && RSP_HDR < req_end) {
-        if ((size_t)batches * PIANO_RPMB_FRAME > sizeof req_cache) return -1;
-        memcpy(req_cache, req, (size_t)batches * PIANO_RPMB_FRAME);
-        req = req_cache;
+        if (!st->requests || (uint64_t)batches * PIANO_RPMB_FRAME > st->requests_size) return -1;
+        memcpy(st->requests, req, (size_t)batches * PIANO_RPMB_FRAME);
+        req = st->requests;
     }
 
     uint32_t done = 0;

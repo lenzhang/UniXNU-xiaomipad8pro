@@ -12,14 +12,11 @@ enum {PrimordialMapRegion = 0, PrimordialYield = 1, PrimordialSleep = 2};
 enum {ListenerRequest = 0, ListenerWait = 1};
 #define MAPPING_INFO 20u   /* {u64 pa, u64 len, u32 perms}, packed */
 #define PERM_RW 6u         /* QTEE's read 4 | write 2 */
-#define REQ_LEN 128u
-#define DIST_NAME 256u
+#define REQ_LEN PIANO_DEVAUTH_MESSAGE
 
 static uint32_t le32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
 static void put_le(uint8_t *p, uint64_t v, unsigned n) {for (unsigned i = 0; i < n; ++i) p[i] = (uint8_t)(v >> (8 * i));}
 
-/* The loader's and the 0x2020 command's buffers: file scope, the kernel thread's stack is small. */
-static uint8_t request[REQ_LEN], request_out[REQ_LEN], response_out[REQ_LEN], dist_name[DIST_NAME];
 static const uint8_t zero_rsp[REQ_LEN];
 static const uint8_t app_name[8] = "devauth";   /* 8 bytes with the NUL: the loader is given the size of a pointer */
 #define TOKEN_END 24u   /* rsp_out holds the status at [0..3] and the token at [8..23] */
@@ -170,10 +167,10 @@ int piano_devauth_load(struct piano_devauth *d, const uint8_t *elf, uint32_t siz
 {
     if (!d || d->stage != DevauthListener || !elf || !size) return -22;
     if (open_service(d, StepLoader, PIANO_DEVAUTH_CLIENT_APP_LOADER, &d->loader)) return -5;
-    memset(dist_name, 0, sizeof dist_name);
+    memset(d->dist_name, 0, sizeof d->dist_name);
     /* loadFromBuffer(in elf, in name, out dist_name) → app controller; qtee_build_invoke copies elf, never writes it. */
     struct qtee_arg a[4] = {{QteeIB, (void *)(uintptr_t)elf, size, 0}, {QteeIB, (void *)(uintptr_t)app_name, sizeof app_name, 0},
-                            {QteeOB, dist_name, sizeof dist_name, 0}, {QteeOO, NULL, 0, 0}};
+                            {QteeOB, d->dist_name, sizeof d->dist_name, 0}, {QteeOO, NULL, 0, 0}};
     if (step(d, StepLoad, d->loader, LoaderLoadFromBuffer, a, 4, &d->app)) return -5;
     d->stage = DevauthLoaded;
     return 0;
@@ -197,25 +194,25 @@ int piano_devauth_token(struct piano_devauth *d, const uint8_t uid[16], const ui
     uint8_t is64[4];
     int err, ok;
     if (!d || d->stage != DevauthLoaded || !uid || !challenge || !token) return -22;
-    piano_devauth_request(uid, challenge, request);
-    memset(request_out, 0, sizeof request_out);
-    memset(response_out, 0, sizeof response_out);
+    piano_devauth_request(uid, challenge, d->request);
+    memset(d->request_out, 0, sizeof d->request_out);
+    memset(d->response_out, 0, sizeof d->response_out);
     put_le(is64, 1, 4);
     /* sendRequest(in req, in rsp, in embeddedBufOffsets, in is64, out req, out rsp, 4 NULL memory objects) */
     struct qtee_arg a[10] = {
-        {QteeIB, request, REQ_LEN, 0}, {QteeIB, (void *)(uintptr_t)zero_rsp, REQ_LEN, 0},
+        {QteeIB, d->request, REQ_LEN, 0}, {QteeIB, (void *)(uintptr_t)zero_rsp, REQ_LEN, 0},
         {QteeIB, NULL, 0, 0}, {QteeIB, is64, 4, 0},
-        {QteeOB, request_out, REQ_LEN, 0}, {QteeOB, response_out, REQ_LEN, 0},
+        {QteeOB, d->request_out, REQ_LEN, 0}, {QteeOB, d->response_out, REQ_LEN, 0},
         {QteeIO, NULL, 0, QTEE_OBJ_NULL}, {QteeIO, NULL, 0, QTEE_OBJ_NULL},
         {QteeIO, NULL, 0, QTEE_OBJ_NULL}, {QteeIO, NULL, 0, QTEE_OBJ_NULL},
     };
     err = qtee_invoke(&d->qtee, d->app, AppSendRequest, a, 10, &result);
     /* a[5].size is what QTEE reported for rsp_out (qtee_read_invoke sets it after a 0 result). */
     int whole = !err && !result && a[5].size >= TOKEN_END;
-    uint32_t status = whole ? le32(response_out) : 0;
+    uint32_t status = whole ? le32(d->response_out) : 0;
     ok = whole && (status == 0 || status == PIANO_DEVAUTH_FS_UNAVAILABLE);
     if (ok) {
-        memcpy(token, response_out + 8, 16);
+        memcpy(token, d->response_out + 8, 16);
         ++d->tokens;
     } else {
         memset(token, 0, 16);
@@ -224,9 +221,9 @@ int piano_devauth_token(struct piano_devauth *d, const uint8_t uid[16], const ui
          * loaded. A short response is recorded with result and scm 0, a refused status as last_result. */
         fail(d, StepToken, result ? result : (int32_t)status, err, err != 0);
     }
-    memset(request, 0, sizeof request);
-    memset(request_out, 0, sizeof request_out);
-    memset(response_out, 0, sizeof response_out);
+    memset(d->request, 0, sizeof d->request);
+    memset(d->request_out, 0, sizeof d->request_out);
+    memset(d->response_out, 0, sizeof d->response_out);
     if (d->qtee.in) memset(d->qtee.in, 0, d->qtee.in_size);
     return ok ? 0 : -5;
 }

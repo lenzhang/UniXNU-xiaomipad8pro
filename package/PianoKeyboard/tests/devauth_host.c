@@ -45,7 +45,8 @@ static int fake_read(void *ctx, const uint8_t request[PIANO_RPMB_FRAME], uint8_t
     return 0;
 }
 
-static struct piano_rpmb_storage storage(struct fake *f) {return (struct piano_rpmb_storage){f, fake_info, fake_read};}
+static uint8_t requests[PIANO_RPMB_REQUESTS];
+static struct piano_rpmb_storage storage(struct fake *f) {return (struct piano_rpmb_storage){f, fake_info, fake_read, requests, sizeof requests};}
 static void fake_init(struct fake *f) {memset(f, 0, sizeof *f); f->sectors = 4096; f->rel = 2; f->next_in = 0x40;}
 
 static uint8_t buf[PIANO_RPMB_BUF_LEN];
@@ -124,6 +125,27 @@ static void read_overlapping_request(void)
     CHECK(piano_rpmb_dispatch(&st, buf, sizeof buf, &s) == 0);
     CHECK(f.n == 1 && f.log[0].first == 0x23 && f.log[0].frames == 2);
     CHECK(get32(buf, 4) == 0 && get32(buf, 8) == 2 * 512 && buf[20] == 0x40 && buf[20 + 512] == 0x41);
+}
+
+/* Without room for the request frames a READ that needs it is refused before the device is asked; the others go on. */
+static void read_without_room(void)
+{
+    static const uint32_t rooms[] = {0, 512, 1023, 1024};
+    for (unsigned i = 0; i < 4; ++i) {
+        struct fake f; fake_init(&f);
+        struct piano_rpmb_storage st = storage(&f);
+        struct piano_rpmb_stats s = {0};
+        st.requests_size = rooms[i];
+        if (!rooms[i]) st.requests = NULL;
+        memset(buf, 0, sizeof buf);
+        read_req(buf, 4, 24, 2);              /* two commands: two frames of 512 bytes */
+        CHECK(piano_rpmb_dispatch(&st, buf, sizeof buf, &s) == 0);
+        CHECK(rooms[i] < 1024 ? (int32_t)get32(buf, 4) == -1 && !get32(buf, 8) && !f.n && s.errors == 1 : !get32(buf, 4) && f.n == 2);
+        read_req(buf, 2, 24, 2);              /* one command, and three without an overlap */
+        CHECK(piano_rpmb_dispatch(&st, buf, sizeof buf, &s) == 0 && !get32(buf, 4));
+        read_req(buf, 5, 4096, 2);
+        CHECK(piano_rpmb_dispatch(&st, buf, sizeof buf, &s) == 0 && !get32(buf, 4));
+    }
 }
 
 static void read_full_buffer(void)
@@ -829,6 +851,7 @@ int main(void)
     init_v1_v2();
     read_in_batches();
     read_overlapping_request();
+    read_without_room();
     read_full_buffer();
     write_is_refused();
     partition();
