@@ -52,6 +52,7 @@ tooling/native/piano-brightness-sync/tests/run-sync-host.sh  # Apple's toolchain
 tooling/native/piano-keepawake/tests/run-keepawake-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-launch-probe/tests/run-tests.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-ux-goals/tests/run-tests.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
+tooling/native/piano-ux-goals/tests/test_ux_goals.py  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-mic-check/run-tests.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-mic-check/test_mic_gate.py  # function names with /bin/sh as bash (dash there)
 tooling/native/piano-mic-probe/tests/test-mic-analysis.py  # Apple's toolchain (xcrun, arm64 Mach-O)

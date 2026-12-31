@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host tests of piano-ux-goals: uxtrace's arithmetic on recorded flip traces (W-203, 2026-12-31) and on made ones, and the script
-against stubs. Usage: test_ux_goals.py FOLDER-OF-BUILD.SH (run-tests.sh builds it). No tablet, no window, no event."""
+against stubs. Usage: test_ux_goals.py [FOLDER-OF-BUILD.SH] [TEST...]
+(run-tests.sh builds it once for all; without the folder, as scripts/ci/self-tests.py starts it, it is built here). No tablet, no window, no event."""
+import atexit
 import os
 import re
 import shutil
@@ -14,7 +16,12 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-OUT = Path(sys.argv.pop(1)).resolve()
+if len(sys.argv) > 1 and Path(sys.argv[1]).is_dir():
+    OUT = Path(sys.argv.pop(1)).resolve()
+else:
+    OUT = Path(tempfile.mkdtemp()).resolve()
+    atexit.register(shutil.rmtree, OUT)
+    subprocess.run(['bash', str(HERE.parent / 'build.sh'), str(OUT)], check=True, stdout=subprocess.DEVNULL)
 UXT = str(OUT / 'uxtrace')
 
 
