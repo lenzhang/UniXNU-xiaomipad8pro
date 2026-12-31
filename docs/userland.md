@@ -461,7 +461,9 @@ Seed mode can place GPU bundle files at their final `/Library/GPUBundles` paths 
 before the independent boot installer runs; replacing the executable later with `install -S` leaves that process using its old
 mapping. The staged and final copies share APFS extents, and `userland.json` lists these files under `seed_early_files`. A delta
 bundle preserves omitted backend files. Other userland files still use the boot installer; live layers keep the existing rollback
-behavior. The three startup plists, PianoHelper and the recovery shell are placed the same way, because launchd reads the plists
+behavior. The tablet's own installer (`tooling/installer/userland_seed.py`) puts every file and link of the package in place in a new
+Data volume. The links matter as much: `/private/var/ngpu/addons/<name>.bundle/Contents/MacOS` holds nothing else, and without them
+WindowServer finds no Metal device, waits 30 s and aborts until `install.sh --boot` reaches those rows, its last (W-464). The three startup plists, PianoHelper and the recovery shell are placed the same way, because launchd reads the plists
 before any installer runs. The RAM image's final GPU path and trust cache must be verified together before submission.
 
 ## 3a. Background items and first login
