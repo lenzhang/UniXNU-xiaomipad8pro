@@ -52,12 +52,16 @@ ESP_FILES = ('Image', 'initramfs.img', 'piano.dtb', 'cmdline')   # environment.p
 ADDRESSES = (0x8000, 0x1000000, 0x100, 0x1f00000)
 # The kernel's drivers this environment needs that are modules, in the order init loads them, each after what it depends on: the volume Shared and a USB stick with an update; the reboot reason and the clock; the DSP, which has the battery and USB-C; Wi-Fi.
 # The display driver binds only once its DisplayPort half has the USB-C port behind it: pmic_glink waits for the PMIC's ADC, and the port for
-# its switch (fsa4480). Until then the panel, which that driver has reset, stays black.
+# its switch (fsa4480). Its first step resets the panel, so it starts only with the DSP's driver (DISPLAY_AFTER), which is after these.
 STORAGE = ('dm-mod', 'erofs')   # Android's partitions, which hold the firmware the others load
 MODULES = ('hfsplus', 'exfat', 'nvmem_qcom-spmi-sdam', 'nvmem-reboot-mode', 'rtc-pm8xxx', 'socinfo', 'qcom_glink_smem',
            'qcom-spmi-adc5-gen3', 'fsa4480', 'qcom-cpucp-mbox', 'qrtr-smd', 'qcom_pd_mapper', 'pmic_glink', 'qcom_battmgr', 'ucsi_glink', 'pmic_glink_altmode', 'qcom_q6v5_pas', 'xiaomi_mca',
            'qcomtee', 'hid-nanosic-wn8030',
            'phy-qcom-qmp-pcie', 'pci-pwrctrl-pwrseq', 'qrtr-mhi', 'ccm', 'gcm', 'ath12k_wifi7')
+# The display driver resets the panel as it starts, and shows a picture again only once everything above is there: 9 s of black. The device
+# tree therefore makes it wait for the DSP's driver (qcom_q6v5_pas), as Linux waits for any supplier a device tree names (fw_devlink); until
+# then the bootloader's picture stays. The DSP needs nothing of the display. Without that driver the interface uses the bootloader's framebuffer.
+DISPLAY, DISPLAY_AFTER = '/soc@0/display-subsystem@ae00000', '/soc@0/remoteproc@6800000'
 # The firmware those drivers and the touch controller's load, under usr/lib/firmware of the firmware package. It is the vendor's, and the
 # tablet's own Android has it: stage-firmware copies it from there. Only --vendor-firmware puts it in, for an image that is not published.
 FIRMWARE = ('ath12k/WCN7860', 'piano-region-gl', 'novatek/piano', 'nanosic/piano', 'qcom/sm8750/piano/adsp*')
@@ -290,10 +294,26 @@ def extract_sysroot(work):
                 rust_archive(path, work / tree / 'rust')
 
 
+def device_tree(source, target):
+    """SOURCE, the Linux port's DTB, as TARGET with the display driver waiting for DISPLAY_AFTER's (fdtput stops at a path that is missing)."""
+    text = subprocess.run(['dtc', '-q', '-I', 'dtb', '-O', 'dts', source], check=True, capture_output=True, text=True).stdout
+    for node in (DISPLAY, DISPLAY_AFTER):
+        subprocess.run(['fdtget', '-p', source, node], check=True, stdout=subprocess.DEVNULL)
+    known = subprocess.run(['fdtget', '-t', 'u', '-d', '0', source, DISPLAY_AFTER, 'phandle'], check=True, capture_output=True, text=True)
+    phandle = int(known.stdout) or max(int(n, 16) for n in re.findall(r'\bphandle = <(0x[0-9a-f]+)>', text)) + 1
+    shutil.copyfile(source, target)
+    for node, name, value in ((DISPLAY_AFTER, 'phandle', phandle), (DISPLAY_AFTER, '#access-controller-cells', 0),
+                              (DISPLAY, 'access-controllers', phandle)):
+        subprocess.run(['fdtput', '-t', 'u', target, node, name, str(value)], check=True)
+
+
 def linux(work):
-    """The Linux port's kernel, its DTB for this tablet, and its modules by name."""
+    """The Linux port's kernel, its DTB for this tablet (device_tree), and its modules by name."""
     packages = work / 'linux-packages'
-    (kernel,), (dtb,) = packages.glob('boot/vmlinuz-*'), packages.glob('usr/lib/linux-image-*/piano-boot.dtb')
+    (kernel,), (source,) = packages.glob('boot/vmlinuz-*'), packages.glob('usr/lib/linux-image-*/piano-boot.dtb')
+    dtb = work / 'piano.dtb'
+    if not dtb.is_file():
+        device_tree(source, dtb)
     return kernel, dtb, {p.stem.replace('-', '_'): p for p in packages.glob('usr/lib/modules/*/kernel/**/*.ko')}
 
 

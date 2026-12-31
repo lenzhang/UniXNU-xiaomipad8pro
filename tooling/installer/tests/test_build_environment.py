@@ -37,16 +37,59 @@ class Environment(unittest.TestCase):
 
     def test_a_busy_processor_does_not_restart_the_tablet_and_the_log_holds_a_storm(self):
         # The release rehearsal builds its own environments: they start as the real one does.
-        lines = {}
-        for name in ('installer/build-environment', 'release/rehearse-release.py', 'release/test-rehearse-release.py'):
+        words, lines = BUILD['CMDLINE'].split(), {}
+        for name in ('release/rehearse-release.py', 'release/test-rehearse-release.py'):
             text = (HERE.parents[1] / name).read_text()
             start = text.index("'rdinit=/init ")
             lines[name] = ''.join(re.findall(r"'([^']*)'", text[start:text.index('piano.initrd_sha256', start) + 60])).split()[:-1]   # the digest is each file's own
-        words = lines['installer/build-environment']
         self.assertNotIn('softlockup_panic=1', words)
         self.assertLessEqual({'console=tty0', 'panic=10', 'log_buf_len=2M', 'cpuidle.off=1'}, set(words))
         for name, other in lines.items():
             self.assertEqual(other, words, name)
+
+    def test_the_command_line_keeps_text_off_the_start_picture_and_every_message_in_the_logs(self):
+        line = BUILD['CMDLINE'].split()
+        for word in ('rdinit=/init', 'piano.installer=1', 'console=tty0', 'fbcon=map:1', 'vt.global_cursor_default=0', 'panic=10',
+                     'log_buf_len=2M', 'deferred_probe_timeout=-1'):
+            self.assertEqual(line.count(word), 1, word)
+        self.assertEqual([word for word in line if word.startswith('console=')], ['console=tty0'])
+        # A level on the command line would cut what pstore keeps too: it is one for all consoles.
+        self.assertFalse([word for word in line if word.split('=')[0] in ('quiet', 'loglevel', 'ignore_loglevel', 'initcall_blacklist')])
+        # What boot-hook.py accepts for the vendor's loader, with the digest pack() adds.
+        self.assertLess(len(f'{BUILD["CMDLINE"]} piano.initrd_sha256={"0" * 64}'), 512)
+
+    def test_the_picture_is_kept_from_the_first_step_to_the_interface(self):
+        init = (HERE.parent / 'init').read_text()
+        self.assertLess(init.index('\nkeep-picture '), init.index('/etc/piano-modules-storage'))
+        self.assertLess(init.index('piano-setup $code </dev/null'), init.index('keep-picture --text'))
+        self.assertEqual(BUILD['PROBES']['keep-picture'], (['--help'], 'usage: keep-picture'))
+        # The interface gives the consoles back the level that keep-picture lowered.
+        self.assertIn('klogctl(8 ', (HERE.parent / 'ui/main.c').read_text())
+
+    def test_the_driver_the_display_waits_for_comes_after_what_the_display_needs(self):
+        order = BUILD['MODULES']
+        for name in ('qcom-spmi-adc5-gen3', 'fsa4480', 'pmic_glink', 'ucsi_glink', 'pmic_glink_altmode'):
+            self.assertLess(order.index(name), order.index('qcom_q6v5_pas'), name)
+
+    @unittest.skipUnless(shutil.which('dtc') and shutil.which('fdtput'), 'needs dtc and fdtput')
+    def test_the_display_driver_waits_for_the_dsps(self):
+        tree = """/dts-v1/; / { soc@0 { clocks { phandle = <0x1f>; };
+            display-subsystem@ae00000 { compatible = "qcom,sm8750-mdss"; clocks = <0x1f>; };
+            remoteproc@6800000 { compatible = "qcom,sm8750-adsp-pas"; %s }; }; };"""
+        for given, phandle in (('', '32'), ('phandle = <0x7>;', '7')):
+            source, target = self.folder / 'source.dtb', self.folder / 'target.dtb'
+            subprocess.run(['dtc', '-q', '-O', 'dtb', '-o', source], input=tree % given, text=True, check=True)
+            BUILD['device_tree'](source, target)
+
+            def read(node, name):
+                return subprocess.run(['fdtget', '-t', 'u', target, node, name], check=True, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(read(BUILD['DISPLAY'], 'access-controllers'), phandle)
+            self.assertEqual(read(BUILD['DISPLAY_AFTER'], 'phandle'), phandle)
+            self.assertEqual(read(BUILD['DISPLAY_AFTER'], '#access-controller-cells'), '0')
+            self.assertEqual(read(BUILD['DISPLAY'], 'clocks'), '31')
+        subprocess.run(['dtc', '-q', '-O', 'dtb', '-o', source], input='/dts-v1/; / { soc@0 { }; };', text=True, check=True)
+        with self.assertRaises(subprocess.CalledProcessError):
+            BUILD['device_tree'](source, target)
 
     def test_a_module_comes_after_what_it_needs(self):
         needs = dict(wifi='cfg,mhi', cfg='', mhi='bus', bus='', usb='bus')
