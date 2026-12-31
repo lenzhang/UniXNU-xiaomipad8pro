@@ -189,6 +189,8 @@ def main():
     sm8750_patch = (R / 'firmware/patches/unixnu/0006-UniXNULib-include-sm8750-pogo-backend.patch').read_text()
     pogo_wire_patch = (R / 'firmware/patches/unixnu/0007-UniXNULib-wire-sm8750-pogo-platform.patch').read_text()
     tools_patch = (R / 'firmware/patches/unixnu/0010-UniXNULib-piano-tools-suite.patch').read_text()
+    late_patch = (R / 'firmware/patches/unixnu/0016-UniXNULib-the-picker-prepares-the-keyboard.patch').read_text()
+    report_patch = (R / 'firmware/patches/unixnu/0017-UniXNULib-menu-input-in-the-boot-line.patch').read_text()
     splash_patch = (R / 'firmware/patches/mu-silicium/0002-minimal-ring-boot-splash.patch').read_text()
     fb_banner_patch = (R / 'firmware/patches/0003-pianoPkg-silent-fastboot-banner.patch').read_text()
     fb_yield_patch = (R / 'firmware/patches/0005-pianoPkg-fastboot-usb-yield.patch').read_text()
@@ -209,6 +211,11 @@ def main():
          '+  Status = uefi_picker_run (' in picker_patch and
          '+  Status = uefi_picker_run_with_sm8750 (' in pogo_wire_patch,
          'picker and SM8750 Pogo platform wired into the UniXNU entry loop'),
+        ('+  if (!BeginPickerPogo (Config->Volume)) {' in late_patch and '-  if (!UniXNUToolsPreparePogo (Config->Volume)) {' in late_patch and
+         'pogo_uefi_session_begin' in late_patch,
+         'the picker is drawn before the keyboard controller is prepared'),
+        ('+  Line                   = UniXNUMenuInputArgs (Entry->Args);' in report_patch and '+  if (Length > 1023) {' in report_patch,
+         'the boot line takes the menu\'s touch and keyboard result to macOS, within DarwinBoot\'s 1023 characters'),
         ('+  Status = PianoToolsRegister ();' in tools_patch and
          'Status = PianoToolsUnregister ();' in tools_patch and
          'PIANO_FASTBOOT_YIELD_PROTOCOL' in fb_yield_patch and 'FbQuiescePogo ()' in fb_yield_patch,

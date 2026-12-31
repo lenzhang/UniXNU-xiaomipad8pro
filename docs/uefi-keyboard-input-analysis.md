@@ -132,9 +132,9 @@ supplies -> exclusive TLMM/I2C ownership -> reset + ROM RAM firmware load
 | Board description and MMIO windows | **ours-OK** | [Keyboard hardware facts](drivers/keyboard.md#2-hardware-facts), PianoKeyboard and SunUEFI agree on the board. Pinned `MemoryMapLib.c` maps QUP and TLMM as `NS_DEVICE`; mappings alone do not confer hardware ownership. |
 | Clock references and rail votes | **ours-OK (host)** | Native UEFI owner ([`pogo_uefi_platform.c`](../firmware/bootmenu/pogo_uefi_platform.c)) dynamically locates `EFI_CLOCK_PROTOCOL` (`0x1000b`), `RpmhDxe` (`0x10001`), and `CmdDbDxe` (`0x10000`), initializes/holds the five QUP1/SE6 clocks, votes L11B 1.8 V then L14B 3.296 V preserving prior DRV-2 votes, and restores in reverse order. On one tablet the controller came up both with a cover and without one (`pogo: ready`, 2026-12-01). |
 | Pin and transport configuration | **ours-OK (host)** | TLMM and GENI PIO use ordered MMIO (`MmioRead32`/`MmioWrite32` + `MemoryFence()`). The backend checks for idle I2C firmware, FIFO capability and clean IRQ/FIFO state before programming SE6. The tablet state is **unknown**. |
-| ROM bring-up and MCU image delivery | **ours-OK (host)** | Staged reset, wake, ROM ID/state, checksummed header, chunk upload, verification and boot pass against a synthetic MCU. Runtime ESP loader reads `\EFI\UniXNU\firmware\PianoKeyboard\MCU_Upgrade.bin` from `Config->Volume` (or GPT ESP fallback) with graceful `ConIn`-only fallback if absent. The installer and every update write that file from the tablet's own Android (`put_menu_keyboard`, [`tablet.py`](../tooling/installer/tablet.py)). An image of the stock size (83,436 bytes, 50,668 of code) takes 1.43 s before the menu is drawn, a controller that does not answer 0.57 s (host mock at 1 MHz, without the MMIO reads' real cost). The controller sits in the tablet, so the time is the same with no cover attached. |
+| ROM bring-up and MCU image delivery | **ours-OK (host)** | Staged reset, wake, ROM ID/state, checksummed header, chunk upload, verification and boot pass against a synthetic MCU. Runtime ESP loader reads `\EFI\UniXNU\firmware\PianoKeyboard\MCU_Upgrade.bin` from `Config->Volume` (or GPT ESP fallback) with graceful `ConIn`-only fallback if absent. The installer and every update write that file from the tablet's own Android (`put_menu_keyboard`, [`tablet.py`](../tooling/installer/tablet.py)). An image of the stock size (83,436 bytes, 50,668 of code) takes 1.43 s, a controller that does not answer 0.57 s (host mock at 1 MHz, without the MMIO reads' real cost). The controller sits in the tablet, so the time is the same with no cover attached, and only the controller knows whether there is one. The graphical menu therefore draws first and takes these steps in its loop: ready 1.6 s into the 3 s countdown, which ends on time (same mock). Tools and the full menu still wait for it. |
 | Packed-frame codec | **ours-OK** | Host tests validate exact lengths and report boundaries, the inferred trailer sum, attachment and rollover. [UEFI decoder](../firmware/bootmenu/pogo_uefi_kb.c) · [macOS codec](../package/PianoKeyboard/Wn8030Piano.h) |
-| EFI key queue / menu polling | **ours-OK (host)** | Fake GENI FIFO bytes reach `picker_handle()` through the platform owner, backend, decoder and picker glue. Wired into `UniXNULib/Menu.c` via [`0007-UniXNULib-wire-sm8750-pogo-platform.patch`](../firmware/patches/unixnu/0007-UniXNULib-wire-sm8750-pogo-platform.patch) with a 4 s prepare bound and graceful `ConIn` fallback. |
+| EFI key queue / menu polling | **ours-OK (host)** | Fake GENI FIFO bytes reach `picker_handle()` through the platform owner, backend, decoder and picker glue. Wired into `UniXNULib/Menu.c` via [`0007-UniXNULib-wire-sm8750-pogo-platform.patch`](../firmware/patches/unixnu/0007-UniXNULib-wire-sm8750-pogo-platform.patch) with graceful `ConIn` fallback. [0016](../firmware/patches/unixnu/0016-UniXNULib-the-picker-prepares-the-keyboard.patch) moves the preparation into the picker's loop; where a menu waits for it (Tools, the full menu) it ends after 4 s. |
 | Pre-handoff stop/reset and OS reacquisition | **ours-OK (host)** | `STOP_FAILED` clears the action and blocks auto-boot, and is left for one case: SE6 still runs a command, its clocks stayed on and its pads were not given back. Any other term the stop cannot verify is logged (`pogo: stop terms ..., goes on`), the start goes on, and a later menu of the same boot runs without the cover. Host tests verify register and pin restoration, IRQ quiet, reverse-order rail/clock release, and `ExitBootServices` sealing via a module-lifetime notification. Physical release and reacquisition remain **unknown**. |
 
 ### Board and transport contract
@@ -225,8 +225,9 @@ the pinned image identity, ordered MMIO, monotonic timing, an exclusive
 clock/pin claim, and reversible native rail operations. The cold-start claim
 requires both MCU rails off. `pogo_sm8750_step()` advances a single operation
 at a time, with deadlines for the reset pulse, boot-ROM wake, ROM command gaps
-and runtime settle. Pump it ahead of the picker at `TPL_APPLICATION` and retire
-failed or abandoned preparation with `pogo_sm8750_stop()`.
+and runtime settle. The graphical picker takes one step in each pass of its
+loop, and `pogo_uefi_session_prepare()` takes them all for the menus that wait.
+Retire failed or abandoned preparation with `pogo_sm8750_stop()`.
 [Board backend contract](../firmware/bootmenu/pogo_sm8750_backend.h)
 
 The poll samples status GPIO95 and reads the GPIO97 raw latch and input with
@@ -236,14 +237,14 @@ Detach clears held usages, modifiers and pending input. Each poll can drain
 up to four 68-byte frames and uses a 100 ms fallback read for missed edges.
 SM8750 budgets 4 ms of bus work per picker poll, including recovery. When
 the remaining budget is too short, pending reads and keepalives resume on
-the next poll. ROM transfers use their own pre-picker deadlines. Rollover,
+the next poll. ROM transfers use their own deadlines. Rollover,
 malformed frames and I/O errors pause arrow repeat until a trustworthy report
 arrives. Confirm and Back are press-edge events.
 
-`uefi_picker_run_with_sm8750()` polls an already-ready backend alongside
-`ConIn` at `TPL_APPLICATION`. The picker runs on `ConIn` while preparation
-is absent, incomplete or unavailable and retires any owned session before
-returning. A detached cover produces no input, while the running MCU can
+`uefi_picker_run_with_sm8750()` prepares a begun backend and polls a ready one
+alongside `ConIn`. The picker runs on `ConIn` and touch while preparation
+is absent, incomplete or unavailable, never waits for it, and retires any
+owned session before returning, also one that is not ready yet. A detached cover produces no input, while the running MCU can
 still report a later attach. The picker clock starts after its first paint
 and includes poll time. Default UniXNULib wiring remains `ConIn` only.
 [Picker adapter](../firmware/bootmenu/uefi_picker_glue.c) ·
@@ -294,6 +295,33 @@ own input path. Preserve that fresh-start assumption and its boot arguments;
 do not make the kext inherit a UEFI queue, protocol, firmware pointer or RPMh
 owner. Zero regression requires later attended typing/trackpad and detach/reattach
 checks after each OS handoff; host analysis alone cannot establish that result.
+
+## What the last menu did, read from macOS
+
+The start code's own log (`Piano_Log`) can be read in the menu's Fastboot only
+(`fastboot oem debuglog`). macOS gets one word of it: when the graphical menu
+starts macOS, UniXNULib adds `piano-menu=` to the end of the boot line, if the
+line keeps to DarwinBoot's 1023 characters (a release's line has about 940).
+[0017](../firmware/patches/unixnu/0017-UniXNULib-menu-input-in-the-boot-line.patch)
+
+```sh
+sysctl -n kern.bootargs | tr ' ' '\n' | grep '^piano-menu='
+piano-menu=touch:scanning,1400,14,6,0,1,keys:ready,16,1700,1,0
+```
+
+| Field | Meaning |
+| --- | --- |
+| `touch:` step | Where the touch controller stood when the menu ended: `event`, `image` (the start code has no firmware for this panel), `engine`, `trim-reset`, `trim`, `reset`, `banks`, `sram`, `auto-copy`, `boot`, `reset-state`, `calibration`, `command`, `command-ack`, `scanning` (it runs) |
+| milliseconds | From the drawn menu to the first wait for a frame, or to the end if it never got there |
+| frames read, decoded, bad checksums, contacts | A finger counts as one contact. Bad checksums that grow with a finger on the glass: the SPI driven by hand reads a frame slower than the controller renews it |
+| `keys:` result | `ready`, `unavailable` (the controller did not answer), `unfinished` (the menu ended first), else why there was no attempt: `firmware-missing`, `firmware-invalid`, `no-clock-proto`, `clock-rate`, `prior-stop-unverified` ... |
+| step, milliseconds | The step it ended in (0 claim, 1 rails, 2 reset, 3 wake, 4 and 5 ROM id, 16 running) and when |
+| cover, stop terms | 1 with a cover attached; what the stop could not verify, in hex (`enum pogo_sm8750_stop_terms`) |
+
+No line at all: the menu was not shown, or the boot line was full. The same text is
+in the start code's log as `picker: piano-menu=...`. It holds counts and names of
+steps, no coordinates, keys or identity. Piano Monitor's diagnostics carry the
+boot line, so they carry this too.
 
 ## Verification and remaining acceptance
 
