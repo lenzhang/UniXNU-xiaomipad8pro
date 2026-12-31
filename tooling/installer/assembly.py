@@ -227,6 +227,9 @@ def offline_ready(mode, esp_has_env=False, adopted_system=False, change=False, s
     return True
 
 
+KEPT_MODULES = 'uefi-modules'   # in release.out: what tablet.py keep_modules() leaves on the tablet for the next version
+
+
 def prefetch_uefi(release, cache, progress=None):
     """Pre-fetch remote UEFI recipe modules into CACHE/uefi during the download step (while 'Change network or proxy'
     is active), so unpacked() at 65% builds uefi.img completely offline."""
@@ -316,6 +319,8 @@ def unpacked(release, cache, work):
         unpack(cache, output, (role,))
     release.status('uefi')
     release_files.uefi(output / 'setup', Path(release.programs) / 'lzma-encode', lambda rows: published(release, cache / 'uefi', rows))
+    if (cache / 'uefi').is_dir():
+        shutil.copytree(cache / 'uefi', Path(release.out) / KEPT_MODULES, dirs_exist_ok=True)
     return output
 
 

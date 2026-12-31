@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 import tablet_files
-from tablet_files import NEXT_SYSTEM, Case, Release, Stop, System, assembly, identity, tablet
+from tablet_files import MODULES, NEXT_SYSTEM, Case, Release, Stop, System, assembly, identity, tablet
 from tooling.adt import boot_args
 import disks
 import layout
@@ -104,6 +104,30 @@ class Transactions(Case):
                 except AssertionError as error:
                     raise AssertionError(f'cut {cut} of {count} at {stopped.exception}: {error}') from error
         return count
+
+    def test_the_uefi_modules_stay_on_the_tablet_for_the_next_version(self):
+        """W-469: an update by a computer asked GitHub for all 175 again, and stopped where GitHub cannot be reached."""
+        def kept(t):
+            return {name.rsplit('/', 1)[1]: data for name, data in t.files().items() if name.startswith(tablet.ESP_CACHE + '/uefi/')}
+        modules = {tablet_files.sha(data): data for data in MODULES}
+        t = self.installed()
+        self.assertEqual(kept(t), modules)
+        self.app(t, 'update', release=Release(t, version='0.3.0')).run()
+        self.assertEqual(kept(t), modules)
+        app, root = self.app(t, 'update'), self.folder / 'full-esp'
+        root.mkdir()
+        app.keep_modules(root)   # after a stop there is nothing to keep, and nothing to stop for
+        shutil.copytree(self.modules_folder(MODULES), app.work / 'assembled' / assembly.KEPT_MODULES)
+        with mock.patch.object(tablet.os, 'statvfs', lambda path: types.SimpleNamespace(f_frsize=4096, f_bavail=9)):
+            app.keep_modules(root)   # no room: only the next download comes back
+        self.assertEqual(list(root.iterdir()), [])
+
+    def modules_folder(self, modules):
+        folder = self.folder / 'modules'
+        folder.mkdir()
+        for data in modules:
+            (folder / tablet_files.sha(data)).write_bytes(data)
+        return folder
 
     def test_esp_repaired_once_before_writes_only(self):
         t = self.installed()

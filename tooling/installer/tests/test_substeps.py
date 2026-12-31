@@ -152,7 +152,7 @@ class Substeps(unittest.TestCase):
 
         # 2) Normal prefetch populates cache/uefi during download, then unpacked() at 65% runs 100% offline.
         prog = assembly.transfer.Progress(None, 'download', 100)
-        rel = types.SimpleNamespace(published=str(pub), shell=None, status=self.report, progress=None, programs=self.root)
+        rel = types.SimpleNamespace(published=str(pub), shell=None, status=self.report, progress=None, programs=self.root, out=self.root / 'out')
         assembly.prefetch_uefi(rel, cache, prog)
         self.assertEqual((prog.total, prog.done), (100 + len(blob), len(blob)))
         self.assertEqual((cache / 'uefi' / blob_sha).read_bytes(), blob)
@@ -177,6 +177,7 @@ class Substeps(unittest.TestCase):
                                   lambda r, own, files, enc: v4(own + b''.join(files))):
             out = assembly.unpacked(rel, cache, self.root / 'work')
         self.assertEqual((out / 'setup' / assembly.release_files.UEFI).read_bytes(), v4(b'own' + blob + blob + stock_blob))
+        self.assertEqual((rel.out / assembly.KEPT_MODULES / blob_sha).read_bytes(), blob)
 
     def test_one_lost_file_among_many_is_asked_for_again_and_what_arrived_stays(self):
         """W-469: one reset connection among 175 small files ended an update after 17 minutes."""

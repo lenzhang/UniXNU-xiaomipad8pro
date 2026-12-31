@@ -1145,6 +1145,7 @@ endlocal & exit /b %EXIT_CODE%
 ::PY: PAGE, READ_CHUNK, RANGE_CHUNK = 4096, 256 << 10, 32 << 20
 ::PY: GITHUB_PREFIXES = ('https://github.com/', 'https://raw.githubusercontent.com/')
 ::PY: GITHUB_MIRRORS = ('https://ghfast.top', 'https://gh-proxy.com', 'https://ghproxy.net')
+::PY: COMMIT_MIRRORS = ('https://fastly.jsdelivr.net', 'https://gcore.jsdelivr.net', 'https://cdn.jsdelivr.net')
 ::PY: ARCHIVE_NAMES = ('piano-prebuilt-kernel.tar.zst', 'piano-prebuilt-kexts.tar.zst', 'piano-prebuilt-setup.tar.zst', 'piano-prebuilt-userland.tar.zst')
 ::PY: UPDATE_APPLE = ('KernelCache', 'StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache')
 ::PY: FULL_APPLE = ('OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS', 'StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache', 'KernelCache')
@@ -1201,6 +1202,8 @@ endlocal & exit /b %EXIT_CODE%
 ::PY:         os.replace(part, dest)
 ::PY:         return dest
 ::PY:     cands = [str(url), *(f'{p.rstrip("/")}/{url}' for p in GITHUB_MIRRORS)] if str(url).startswith(GITHUB_PREFIXES) else [str(url)]
+::PY:     pinned = re.fullmatch(r'https://raw[.]githubusercontent[.]com/([^/]+/[^/]+)/([0-9a-f]{40})/([^?]+)', str(url))
+::PY:     cands += [f'{p}/gh/{pinned[1]}@{pinned[2]}/{pinned[3]}' for p in COMMIT_MIRRORS] if pinned else []
 ::PY:     has_px = any(os.environ.get(k, '').strip() for k in ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY'))
 ::PY:     last_err = None
 ::PY:     for idx, cand in enumerate(cands):

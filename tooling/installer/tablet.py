@@ -1583,6 +1583,23 @@ class TabletInstaller(Environment):
         except Exception as error:
             note('boot-flag', target=target, error=str(error)[-200:])
 
+    def keep_modules(self, root):
+        """The UEFI modules this version was built from stay on the ESP, 7.6 MB under their SHA-256: the next version, by a computer or by the
+        tablet's own update, needs no GitHub for them (W-469). Without room, or after a stop, only that download comes back."""
+        modules = [path for path in sorted((self.work / 'assembled' / 'uefi-modules').glob('*')) if re.fullmatch('[0-9a-f]{64}', path.name)]
+        kept = root / ESP_CACHE / 'uefi'
+        size = lambda path: path.stat().st_size if path.is_file() else -1
+        new = [path for path in modules if size(path) != size(kept / path.name)]
+        disk = os.statvfs(root)
+        if not new or 8 + sum(-(-size(path) // disk.f_frsize) for path in new) > disk.f_bavail:
+            return
+        try:
+            kept.mkdir(parents=True, exist_ok=True)
+            for path in new:
+                shutil.copyfile(path, kept / path.name)   # a torn one fails its SHA-256 and is fetched again
+        except OSError as error:
+            note('keep-modules', error=str(error)[-200:])
+
     def finish(self, start):
         # Before the state goes: a stop in between resumes here. Whether or not this run wrote boot_a, its starts have been counted since
         # it was first written. Delete temporary pre-staged caches on ESP and legacy Shared immediately once finished.
@@ -1597,6 +1614,7 @@ class TabletInstaller(Environment):
                     shutil.rmtree(path, ignore_errors=True)
                 elif not path.is_dir():
                     path.unlink(missing_ok=True)
+            self.keep_modules(root)
             if (root / ESP_CACHE).is_dir() and not any((root / ESP_CACHE).iterdir()):
                 (root / ESP_CACHE).rmdir()
             (root / STATE).unlink(missing_ok=True)

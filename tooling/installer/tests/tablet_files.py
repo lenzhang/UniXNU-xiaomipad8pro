@@ -388,6 +388,9 @@ def seal_standalone_boot(uefi, output, avb_sources=(), capacity=16384):
 '''
 
 
+MODULES = b'Usb.efi', b'Panel.xml'   # of the UEFI, fetched for it
+
+
 class Release:
     """The parts of a release and of Apple's macOS that the fake assembly makes everything from."""
 
@@ -402,6 +405,9 @@ class Release:
         shutil.rmtree(work, ignore_errors=True)
         (output / 'setup').mkdir(parents=True)
         work.mkdir()
+        (release.out / assembly.KEPT_MODULES).mkdir(exist_ok=True)
+        for data in MODULES:
+            (release.out / assembly.KEPT_MODULES / sha(data)).write_bytes(data)
         for name, data in (('selector.bin', b'selector'), ('uefi.img', b'uefi' + self.version.encode()), ('apply-update.sh', b'apply ' + self.version.encode()),
                            ('userland-update.tar', b'programs ' + self.version.encode()), ('kernel.adt', test_board_files.release_tree())):
             (output / 'setup' / name).write_bytes(data)
@@ -547,4 +553,4 @@ class Case(unittest.TestCase):
         return t
 
 
-__all__ = ['Case', 'NEXT_SYSTEM', 'Release', 'Stop', 'System', 'Tablet', 'identity', 'importlib', 'slots_line', 'tablet', 'assembly', 'sha']
+__all__ = ['Case', 'MODULES', 'NEXT_SYSTEM', 'Release', 'Stop', 'System', 'Tablet', 'identity', 'importlib', 'slots_line', 'tablet', 'assembly', 'sha']

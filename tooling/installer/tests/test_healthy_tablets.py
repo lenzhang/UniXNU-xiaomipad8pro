@@ -234,7 +234,6 @@ class Healthy(Case):
             if asked[-1]:
                 raise ValueError('which has 0 MiB free')
         cached = t.data('esp') / tablet.ESP_CACHE / 'uefi/00'
-        cached.parent.mkdir(parents=True)
         cached.write_bytes(b'module')
         with mock.patch.object(tablet.TabletInstaller, 'room', staticmethod(room)):
             app.run()

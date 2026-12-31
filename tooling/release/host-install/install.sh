@@ -18,6 +18,7 @@ SKIP_SHA256=0
 PREFETCH=0
 PREFETCH_APPLE=0
 PREFETCH_ONLY=0
+NO_PREFETCH=0
 NO_USB_CACHE=0
 
 print_banner() {
@@ -38,6 +39,7 @@ usage() {
       --cache-dir DIR   指定本地安装依赖缓存目录（默认：installer.img 同目录下的 cache/）
       --prefetch        启动前在电脑上预下载并 SHA-256 校验全部 GitHub 依赖包、UEFI 模块及内核缓存到 cache/
       --prefetch-apple  在电脑上预下载全部安装文件（含约 13.5 GB Apple macOS 系统镜像与解密密钥到 cache/apple/）
+      --no-prefetch     不在电脑上预取启动固件文件（缺少的由平板联网获取）
       --prefetch-only   仅在电脑上完成预下载与 SHA-256 校验（无需连接平板），可用于提前准备离线包或 U 盘
       --no-usb-cache    跳过 fastboot boot 后通过 USB 自动向平板导入 cache/ 缓存
       --usb-port PORT   指定维护环境 USB 串口路径（默认按序列号自动识别）
@@ -120,6 +122,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --prefetch)
       PREFETCH=1
+      shift
+      ;;
+    --no-prefetch)
+      NO_PREFETCH=1
       shift
       ;;
     --prefetch-apple)
@@ -259,6 +265,7 @@ READ_CHUNK = 256 << 10
 RANGE_CHUNK = 32 << 20
 GITHUB_PREFIXES = ('https://github.com/', 'https://raw.githubusercontent.com/')
 GITHUB_MIRRORS = ('https://ghfast.top', 'https://gh-proxy.com', 'https://ghproxy.net')
+COMMIT_MIRRORS = ('https://fastly.jsdelivr.net', 'https://gcore.jsdelivr.net', 'https://cdn.jsdelivr.net')
 ARCHIVE_NAMES = (
     'piano-prebuilt-kernel.tar.zst',
     'piano-prebuilt-kexts.tar.zst',
@@ -327,7 +334,9 @@ def mirror_urls(url):
     text = str(url)
     if not text.startswith(GITHUB_PREFIXES):
         return [text]
-    return [text, *(f'{p.rstrip("/")}/{text}' for p in GITHUB_MIRRORS)]
+    pinned = re.fullmatch(r'https://raw[.]githubusercontent[.]com/([^/]+/[^/]+)/([0-9a-f]{40})/([^?]+)', text)
+    at_commit = [f'{p}/gh/{pinned[1]}@{pinned[2]}/{pinned[3]}' for p in COMMIT_MIRRORS] if pinned else []
+    return [text, *(f'{p.rstrip("/")}/{text}' for p in GITHUB_MIRRORS), *at_commit]
 
 
 def has_env_proxy():
@@ -727,6 +736,107 @@ print(f'      预下载完成：共校验 {len(cache_records)} 个缓存文件 -
 PY
 }
 
+# The 175 UEFI modules of other people's public repositories (7.6 MB, not in the zip) are fetched here, before the tablet starts: an
+# installation must not wait for GitHub (W-469). Answers 0: all are in the cache; 3: some are not.
+fetch_uefi_modules() {
+  PIANO_HOST_CACHE="$CACHE_DIR" "$PY_BIN" - <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import threading
+import urllib.request
+
+CACHE = Path(os.environ['PIANO_HOST_CACHE'])
+MIRRORS = ('https://ghfast.top', 'https://gh-proxy.com', 'https://ghproxy.net')
+COMMIT_MIRRORS = ('https://fastly.jsdelivr.net', 'https://gcore.jsdelivr.net', 'https://cdn.jsdelivr.net')
+WAIT = 8
+lock, first, done = threading.Lock(), [None], [0]
+
+
+def right(path, row):
+    return path.is_file() and path.stat().st_size == row['bytes'] and hashlib.sha256(path.read_bytes()).hexdigest() == row['sha256']
+
+
+def routes(url):
+    by_name = {'': url, **{m: f'{m}/{url}' for m in MIRRORS}}
+    pinned = re.fullmatch(r'https://raw[.]githubusercontent[.]com/([^/]+/[^/]+)/([0-9a-f]{40})/([^?]+)', url)
+    if pinned:
+        by_name.update({m: f'{m}/gh/{pinned[1]}@{pinned[2]}/{pinned[3]}' for m in COMMIT_MIRRORS})
+    return sorted(by_name.items(), key=lambda route: route[0] != first[0])   # the one that worked last, then in this order
+
+
+def fetch(row):
+    path = CACHE / 'uefi' / row['sha256']
+    for name, address in routes(row['url']):
+        # A mirror is asked without the proxy, which may be the broken part.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if name else urllib.request.build_opener()
+        try:
+            with opener.open(urllib.request.Request(address, headers={'User-Agent': 'piano-host-prefetch/1.3'}), timeout=WAIT) as answer:
+                data = answer.read(row['bytes'] + 1)
+        except (OSError, http.client.HTTPException, ValueError):
+            continue
+        if len(data) == row['bytes'] and hashlib.sha256(data).hexdigest() == row['sha256']:
+            part = path.with_name(path.name + '.part')
+            part.write_bytes(data)
+            os.replace(part, path)
+            with lock:
+                first[0], done[0] = name, done[0] + 1
+                if done[0] % 25 == 0:
+                    print(f'      已取 {done[0]}/{len(rows)}', flush=True)
+            return None
+    return row
+
+
+rows = list({row['sha256']: row for row in json.loads((CACHE / 'prebuilt-manifest.json').read_text('utf-8')).get('remote_uefi', [])
+             if re.fullmatch('[0-9a-f]{64}', row['sha256'])}.values())
+(CACHE / 'uefi').mkdir(exist_ok=True)
+missing = [row for row in rows if not right(CACHE / 'uefi' / row['sha256'], row)]
+done[0] = len(rows) - len(missing)
+if missing:
+    print(f'      还缺 {len(missing)}/{len(rows)} 个启动固件文件，正在从公开仓库获取（共约 8 MB）...', flush=True)
+for workers in (8, 1):
+    if missing:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            missing = [row for row in pool.map(fetch, missing) if row]
+if missing:
+    print(f'      还有 {len(missing)}/{len(rows)} 个没有取到，已取到的会保留。', flush=True)
+    sys.exit(3)
+print(f'      启动固件文件齐全（{len(rows)} 个，SHA-256 校验通过）。', flush=True)
+PY
+}
+
+prepare_uefi_modules() {
+  [ "$NO_PREFETCH" -eq 0 ] && [ -f "$CACHE_DIR/prebuilt-manifest.json" ] || return 0
+  printf '\n[预取] 在电脑上取好启动固件文件，安装时就不用再连 GitHub...\n'
+  while :; do
+    PY_BIN=$(find_python3)
+    if [ -z "$PY_BIN" ]; then
+      printf '      这台电脑没有 python3，不能预取，也不能通过 USB 把安装包传给平板，平板要自己联网下载。\n'
+      printf '      No python3 here: the tablet would have to download everything itself. macOS: xcode-select --install; Linux: install python3.\n'
+    elif fetch_uefi_modules; then
+      return 0
+    else
+      printf '      连不上 GitHub 和备用线路。平板还没有写入任何内容。可以打开代理或换一个网络再试。\n'
+      printf '      GitHub and its mirrors cannot be reached. Nothing was written to the tablet: turn on a proxy or use another network.\n'
+    fi
+    if [ ! -t 0 ]; then
+      printf '      没有可以回答的终端，继续安装，缺少的由平板联网获取。\n'
+      return 0
+    fi
+    printf '      按回车重试；输入 c 继续（由平板联网获取）；输入 q 退出：'
+    read -r answer || answer=c
+    case "$answer" in
+      c|C) return 0 ;;
+      q|Q) printf '      已退出，没有写入任何内容。 Nothing was written to the tablet.\n'; exit 1 ;;
+    esac
+  done
+}
+
 run_usb_cache_push() {
   PY_BIN=$(find_python3)
   if [ -z "$PY_BIN" ]; then
@@ -1056,6 +1166,8 @@ check_installer_image
 
 if [ "$PREFETCH" -eq 1 ]; then
   run_host_prefetch
+else
+  prepare_uefi_modules
 fi
 
 # [3/5] Connected Fastboot device check
