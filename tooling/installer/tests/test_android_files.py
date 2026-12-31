@@ -367,6 +367,9 @@ class Android(unittest.TestCase):
                     built = panel_numbers.build(self.shell, target)
                 self.assertEqual((built and target.stat().st_size, target.exists()), (size, size is not None))
                 self.assertIn('touch-numbers', said.call_args.args[0])
+        with mock.patch.object(panel_numbers.generator, 'load', side_effect=AttributeError('not foreseen')):
+            self.put(place, thp_configuration(vendor))
+            self.assertIsNone(panel_numbers.build(self.shell, target))   # an installation never stops here
 
     def test_slot_b_super_and_modem_extract_touch_wifi_keyboard_sensors_and_kext_firmware(self):
         """Even after fastboot --set-active=a on a Slot-B OTA tablet (where odm_a/vendor_a have 0 extents and odm_b/vendor_b/modem_b

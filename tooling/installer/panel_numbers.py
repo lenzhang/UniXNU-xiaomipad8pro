@@ -48,8 +48,8 @@ def build(shell, target):
         data = generator.pack(fingers, pen)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
-    except (ValueError, KeyError, RuntimeError, OSError, subprocess.SubprocessError) as error:
-        note('touch-numbers', panel=panel, taken='none', error=str(error)[:200])
+    except Exception as error:   # whatever a later Android's file does to the readers: an installation never stops here
+        note('touch-numbers', panel=panel, taken='none', error=f'{type(error).__name__}: {error}'[:200])
         return None
     note('touch-numbers', panel=panel, taken='fingers+pen' if pen else 'fingers', **({} if pen else dict(error=why[:200])))
     return target
