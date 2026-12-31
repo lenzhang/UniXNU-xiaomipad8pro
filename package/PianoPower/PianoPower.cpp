@@ -3821,7 +3821,7 @@ void PianoPower::pumpMca(uint64_t now)
 {
   uint8_t out[PIANO_CONTRACT_REQUEST_MAX];
   if (fPolicyOn && gArgs.ucsi) {
-    if (now >= fContractRefresh) {piano_contract_refresh(&fContract); fContractRefresh = now + 5000;}
+    if (now >= fContractRefresh || fLink.contractBehindBus(fMca, fContract)) {piano_contract_refresh(&fContract); fContractRefresh = now + 5000;}
     const uint32_t n = piano_contract_next(&fContract, now, out);
     if (n && piano_adsp_send(fChannel, out, n)) { fContract.timeout_layer = 1; piano_contract_timeout(&fContract, now); }
     // A bounded first-init trace distinguishes a silent transport from an

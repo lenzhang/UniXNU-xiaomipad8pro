@@ -17,6 +17,7 @@
 #include "../ChargeLink.h"
 #include "../GaugeAlerts.h"
 #include "fixtures/xiaomi_orig_pad1_20261213.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,7 +36,9 @@ static void put32(uint8_t *p, uint32_t v) {p[0] = uint8_t(v); p[1] = uint8_t(v >
 // The firmware's answer to 0x21018 = 9000 from the object-7 state (a model: see the header).
 // NineCaptured is no model: the answer as the second capture of 2026-12-13 holds it (the bus at 9 V with the request the
 // observer reads unchanged, a connector change 4 s later, then the fixed 9 V request 0x230280a0).
-enum Nine {NineObject2, NineUnmapped, NineIgnored, NineRefused, NineCaptured};
+// NineSilent: a third-party charger on 2026-12-31 (0 port notifications). The request changes with the bus and nothing announces
+// it: a status poll 0.3 s after the 5 V request already read 0x130280a0.
+enum Nine {NineObject2, NineUnmapped, NineIgnored, NineRefused, NineCaptured, NineSilent};
 
 struct Decision {uint64_t ms; uint32_t icl, fcc; uint8_t hv, ladder, fallback, contract, unmapped, notify, cls;};
 struct Write {uint64_t ms; uint32_t property, value, busMv;};
@@ -67,6 +70,7 @@ struct Rig {
   Nine nine = NineObject2;
   uint64_t renegAt = 0;   // NineCaptured: the firmware's own later renegotiation
   uint32_t renegRdo = 0;
+  bool pollOnly = false;  // the worker before 2026-12-31: the contract read by the 5 s status poll alone
   bool proven = true;
   // While the exchange ran the tablet completed no read cycle and sent no write (captured: 6533 -> 6536 cycles and 55 -> 56
   // writes between 16:49:18 and 16:49:48, all three cycles and the write after the verification). Why is not in the capture;
@@ -242,6 +246,8 @@ struct Rig {
       else if (nine == NineCaptured) {
         sourceMv = 9000;
         renegAt = now + answerMs() + cap::kNineRenegAfterMs; renegRdo = cap::kRdoFixed9;
+      } else if (nine == NineSilent) {
+        sourceMv = 9000; rdo = cap::kRdoFixed9;
       } else if (nine != NineIgnored) {
         sourceMv = 9000;
         // NineObject2 (a model): the source's fixed 9 V object is wire object 2, asked for with the list's 3000 mA, as the
@@ -252,6 +258,8 @@ struct Rig {
     } else if (prop == PIANO_MCA_PD_FIXED && value == 5000 && sourceMv == 9000 && nine == NineCaptured) {
       sourceMv = 5000;
       renegAt = now + answerMs() + cap::kFiveRenegAfterMs; renegRdo = cap::kRdoBackAt5;
+    } else if (prop == PIANO_MCA_PD_FIXED && value == 5000 && sourceMv == 9000 && nine == NineSilent) {
+      sourceMv = 5000; rdo = cap::kRdoBackAt5;
     } else if (prop == PIANO_MCA_PD_FIXED && value == 5000 && sourceMv == 9000) {
       sourceMv = 5000;
       connector(true, true, cap::kRdoFixed5, 0x60);
@@ -340,7 +348,7 @@ struct Rig {
     if (now >= cycleDue) {cycleStarted = now; piano_mca_refresh(&m); cycleDue = now + 5000;}
     stepPolicy();
     uint8_t out[PIANO_CONTRACT_REQUEST_MAX];
-    if (now >= contractRefresh) {piano_contract_refresh(&contract); contractRefresh = now + 5000;}
+    if (now >= contractRefresh || (!pollOnly && link.contractBehindBus(m, contract))) {piano_contract_refresh(&contract); contractRefresh = now + 5000;}
     const uint32_t n = piano_contract_next(&contract, now, out);
     if (n) ppm(out, n);
     const unsigned before = m.queued;
@@ -557,7 +565,7 @@ static void nineVolts(Nine answer, const char *name)
     CHECK(r.count(PIANO_MCA_PD_FIXED) <= 4);   // the request's bounded tries, then vSafe5V
     CHECK(r.flips(cap::kListVerifiedMs + 20000, cap::kListVerifiedMs + 30000) == 0);
     break;
-  case NineCaptured: break;   // judged by capturedNine()
+  case NineCaptured: case NineSilent: break;   // judged by capturedNine()
   }
   // steady from here: no further voltage writes, no flapping input limit
   const size_t volts = r.count(PIANO_MCA_PD_FIXED);
@@ -997,9 +1005,47 @@ static void ownResumeKeepsNine()
   CHECK(runs == 40 && !fell && resumed == runs);
 }
 
+// 2026-12-31: a plain PD charger (5 V 3 A and 9 V 3 A, no PPS), a build without the MiPPS keys. The charger announces no change of
+// its request. The time from the 9 V request to 9 V in force, and from a withdrawal's 5 V on the bus to the next 9 V request, was
+// the rest of the observer's 5 s poll: now the bus reading that contradicts the contract has it read.
+static void contractFollowsTheBus()
+{
+  uint64_t on[2] = {}, back[2] = {};   // the worst phase: [0] poll only, [1] as the worker does it
+  for (unsigned way = 0; way < 2; ++way)
+    for (unsigned phase = 0; phase < 5000; phase += 500) {
+      Rig r(NineSilent);
+      r.pollOnly = !way;
+      for (auto &g : r.packs) g.tempDeciC = 316;
+      r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 31600;
+      r.props[PIANO_MCA_TBAT] = 31;
+      r.idle();
+      r.attach();
+      r.contractRefresh = r.now + phase;
+      r.mippsBusy = false; r.mippsFailed = true;
+      r.link.requestDecision();
+      const auto until = [&](auto done) {const uint64_t t = r.now; while (!done() && r.now < t + 40000) {r.pass(); ++r.now;} return r.now - t;};
+      until([&] {return r.firstWrite(PIANO_MCA_PD_FIXED, 9000) >= 0;});
+      on[way] = std::max(on[way], until([&] {return r.link.st.hv == PIANO_CHG_HV_ON;}));
+      CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000);
+      for (auto &g : r.packs) g.tempDeciC = 465;      // a real reason to leave 9 V, gone again at once
+      r.link.requestDecision();
+      const uint64_t from = r.now - r.plug;
+      until([&] {return r.firstWrite(PIANO_MCA_PD_FIXED, 5000, from) >= 0;});
+      for (auto &g : r.packs) g.tempDeciC = 316;
+      back[way] = std::max(back[way], until([&] {return r.firstWrite(PIANO_MCA_PD_FIXED, 9000, from) >= 0;}));
+      r.runTo(r.now - r.plug + 40000);
+      CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.props[PIANO_MCA_ICL] == 1600 && r.count(PIANO_MCA_PD_FIXED) == 3);
+      r.limits();
+    }
+  std::printf("  9 V in force after the request: %llu ms at worst (%llu with the poll alone); asked again after a withdrawal: %llu ms "
+              "(%llu)\n", (unsigned long long)on[1], (unsigned long long)on[0], (unsigned long long)back[1], (unsigned long long)back[0]);
+  CHECK(on[0] > 4000 && back[0] > 4000);
+  CHECK(on[1] < 1000 && back[1] < 1000);
+}
+
 int main()
 {
-  if (std::getenv("XR_RESUME")) {ownResumeKeepsNine(); return failures ? 1 : 0;}
+  if (std::getenv("XR_RESUME")) {ownResumeKeepsNine(); contractFollowsTheBus(); return failures ? 1 : 0;}
   if (std::getenv("XR_ROUND3")) {
     missedAlertReadKeepsNine();
     failingAlertReadsStillGate();
@@ -1030,6 +1076,7 @@ int main()
   realChangeToFive();
   unresolvedNotification();
   ownResumeKeepsNine();
+  contractFollowsTheBus();
   std::printf("xiaomi_orig_replay_host: %u checks, %u failures\n", checks, failures);
   return failures ? 1 : 0;
 }

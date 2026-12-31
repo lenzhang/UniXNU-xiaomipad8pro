@@ -653,6 +653,19 @@ class ChargeLink {
                        plan.why_off != PIANO_CHG_OFF_ADMIN && plan.why_off != PIANO_CHG_OFF_PAUSE);
   }
 
+  // The bus follows our fixed voltage request within milliseconds, and this PPM announces nothing: the contract in hand is then the
+  // one from before it, and the policy waits on it. True once for each charger read cycle that shows the difference; the owner
+  // reads the contract then and not at its next status poll, up to 5 s later (2026-12-31: 5 s at 5 V, 5 s at 500 mA after an ask).
+  bool contractBehindBus(const PianoMca &m, const PianoChargeContract &c)
+  {
+    if (m.cycles == behindCycles_ || !c.valid || c.protocol != 1 || !piano_mca_has(&m, McaBusVoltage)) return false;
+    if (st.volt_set_prop != PIANO_CHG_PD_FIXED || st.volt_set_value != st.volt_want_value) return false;
+    const int32_t bus = m.value[McaBusVoltage] / 1000;
+    if (bus < 4000 || (bus >= 6000) == (c.mv >= 6000)) return false;
+    behindCycles_ = m.cycles;
+    return true;
+  }
+
   // Check before sending, and on every UCSI reply during mode 2 PPS. A
   // notification and its CCI read can arrive before the next decision.
   bool checkContract(PianoMca &m, const PianoChargeContract &c, uint64_t now)
@@ -879,7 +892,7 @@ class ChargeLink {
   struct Pending {uint32_t property = 0, value = 0, cycle = 0; bool armed = false;};
   struct Shown {uint8_t cls = 0xff, hv = 0xff, charge = 0xff, why = 0xff, hold = 0xff; uint32_t icl = 0, fcc = 0;};
   uint32_t lastCycles_ = 0, answersAtDecision_ = 0, boardLinks_ = 0;
-  uint32_t contractGeneration_ = 0;
+  uint32_t contractGeneration_ = 0, behindCycles_ = 0;
   bool contractWasFresh_ = false, ppsContractRevoked_ = false;
   bool force_ = false, disableObligation_ = false;
   int8_t cableCc_ = -1, cableVbus_ = -1, ucsiSink_ = -1;
