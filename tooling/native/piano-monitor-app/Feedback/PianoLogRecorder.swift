@@ -77,7 +77,7 @@ struct PianoDiagSources {
 
   /// The backlight as its driver last wrote it, in one line.
   static func readBacklight() -> String? {
-    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBacklight"))
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleARMBacklight"))
     guard service != 0 else { return nil }
     defer { IOObjectRelease(service) }
     return ["code", "primary-code", "secondary-code", "lit", "auto-active"].map { key in
