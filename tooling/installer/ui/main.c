@@ -25,6 +25,7 @@
 #ifdef PIANO_UI_DEVICE
 #include <linux/kd.h>
 #include <sys/ioctl.h>
+#include <sys/klog.h>
 #include <sys/stat.h>
 #include <linux/input.h>
 #endif
@@ -796,6 +797,8 @@ static void device_init(void)
     int tty = open("/dev/tty0", O_RDWR | O_CLOEXEC);
     if (tty >= 0)
         ioctl(tty, KDSETMODE, KD_GRAPHICS);
+    /* No text is drawn from here on, so the consoles may take every message again (keep-picture.c held them back). */
+    klogctl(8 /* SYSLOG_ACTION_CONSOLE_LEVEL */, NULL, 7);
 
     disp = lv_linux_fbdev_create();
     if (!disp || lv_linux_fbdev_set_file(disp, getenv("PIANO_UI_FB") ? getenv("PIANO_UI_FB") : "/dev/fb0") != LV_RESULT_OK) {

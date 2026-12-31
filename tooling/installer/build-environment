@@ -35,6 +35,7 @@ import product_cache  # noqa: E402
 # This repository's files the environment runs or reads, at their paths under /opt/piano/src.
 SOURCES = ('VERSION', 'LICENSE', 'NOTICE.md', 'board.toml', 'feeds.toml', 'pins', 'boards', 'configs', 'data/usb-xhci', 'firmware/known-sets',
            'package/PianoA830/adreno830/NativeAdrenoABI.h', 'package/PianoSensors/tools', 'tooling/adt',
+           'tooling/audio/spk-dolby-extract.py', 'tooling/audio/spk-prot-extract.py',
            'tooling/bootimg/build-ram-images.py', 'tooling/bootmenu/picker_assets.py', 'tooling/build', 'tooling/feedback/endpoint', 'tooling/firmware', 'tooling/identity',
            'tooling/installer',
            'tooling/k27', 'tooling/k273', 'tooling/kc', 'tooling/linux-build', 'tooling/persist', 'tooling/repro', 'tooling/switch',
@@ -56,12 +57,19 @@ ADDRESSES = (0x8000, 0x1000000, 0x100, 0x1f00000)
 STORAGE = ('dm-mod', 'erofs')   # Android's partitions, which hold the firmware the others load
 MODULES = ('hfsplus', 'exfat', 'nvmem_qcom-spmi-sdam', 'nvmem-reboot-mode', 'rtc-pm8xxx', 'socinfo', 'qcom_glink_smem',
            'qcom-spmi-adc5-gen3', 'fsa4480', 'qcom-cpucp-mbox', 'qrtr-smd', 'qcom_pd_mapper', 'pmic_glink', 'qcom_battmgr', 'ucsi_glink', 'pmic_glink_altmode', 'qcom_q6v5_pas', 'xiaomi_mca',
-           'qcomtee', 'hid-nanosic-wn8030',
+           'qcomtee', 'hid-nanosic-wn8030', 'qcom_stats',
            'phy-qcom-qmp-pcie', 'pci-pwrctrl-pwrseq', 'qrtr-mhi', 'ccm', 'gcm', 'ath12k_wifi7')
 # The display driver resets the panel as it starts, and shows a picture again only once everything above is there: 9 s of black. The device
 # tree therefore makes it wait for the DSP's driver (qcom_q6v5_pas), as Linux waits for any supplier a device tree names (fw_devlink); until
 # then the bootloader's picture stays. The DSP needs nothing of the display. Without that driver the interface uses the bootloader's framebuffer.
 DISPLAY, DISPLAY_AFTER = '/soc@0/display-subsystem@ae00000', '/soc@0/remoteproc@6800000'
+# fbcon=map:1 keeps the text console off the bootloader's framebuffer (fb0), which it would clear: keep-picture gives it to the display
+# driver's. There is no loglevel: it would also cut what pstore keeps. Deep idle stays off in this session so the hypervisor does not
+# freeze the watchdog while the guest idles. A processor that is busy for 20 s (soft lockup) is only reported: it may come back, and the
+# Gunyah watchdog restarts a kernel that does not. The kernel's log has the size the Linux port gives it: a storage error prints some
+# 200 lines, and the default 128 KiB hold eight.
+CMDLINE = ('rdinit=/init piano.installer=1 console=tty0 fbcon=map:1 vt.global_cursor_default=0 panic=10 log_buf_len=2M cpuidle.off=1 '
+           'deferred_probe_timeout=-1')
 # The firmware those drivers and the touch controller's load, under usr/lib/firmware of the firmware package. It is the vendor's, and the
 # tablet's own Android has it: stage-firmware copies it from there. Only --vendor-firmware puts it in, for an image that is not published.
 FIRMWARE = ('ath12k/WCN7860', 'piano-region-gl', 'novatek/piano', 'nanosic/piano', 'qcom/sm8750/piano/adsp*')
@@ -87,7 +95,7 @@ LINKS = {'mkfs.ext4': 'mke2fs', 'fsck.ext4': 'e2fsck', 'mkfs.vfat': 'mkfs.fat', 
 APPLETS = ('sh mount umount mkdir ln cat sed head tail tr awk sleep sync stty watchdog blockdev dd base64 gzip gunzip '
            'sha256sum stat cp mv rm printf reboot poweroff insmod rmmod lsmod readlink ls ip udhcpc date chown du '
            'env grep cut wc kill ps pidof dmesg chmod touch mktemp unxz timeout hexdump find sort uniq df free seq '
-           'od tee basename dirname rmdir true false id uname').split()
+           'od tee basename dirname rmdir true false id uname setsid').split()
 # Kconfig symbols that record a capability of the build host, not of the kernel, and may differ in the module tree:
 # CC_CAN_LINK (the cross compiler links a user program; only samples and user programs depend on it) and
 # OPENSSL_SUPPORTS_ML_DSA (the host's openssl makes ML-DSA keys; only module signing, which the kernel has off).
@@ -110,6 +118,7 @@ PROBES = {
     'openssl': (['version'], 'OpenSSL 3.'), 'bash': (['--version'], 'GNU bash'), 'dmsetup': (['--help'], 'Usage'), 'mkfs.hfsplus': ([], 'usage'),
     'fsck.hfsplus': ([], 'usage'), 'piano-thp-live': ([], 'Usage'),
     'piano-keyboard-auth': None,   # opens /dev/nanosic_auth and /dev/tee0 immediately
+    'keep-picture': (['--help'], 'usage: keep-picture'),
     'reboot-bootloader': None,   # it only restarts the machine it runs on
 }
 # What the backend loads before its first write, as Python on the tablet starts it: the server, the installation, the assembly with
@@ -384,7 +393,7 @@ def modules(work):
 
 def programs(work):
     """What is compiled for the environment, static arm64, in WORK/programs: mkapfs, apfsck (the pinned apfsprogs with apfs_vm.py's
-    patches), macho-inventory and lzma-encode for the assembly, and reboot-bootloader."""
+    patches), macho-inventory and lzma-encode for the assembly, keep-picture for init, and reboot-bootloader."""
     sysroot = work / 'build-sysroot'
     flags = f'--sysroot={sysroot} -O2'
     out = work / 'programs'
@@ -396,6 +405,8 @@ def programs(work):
         shutil.copy2(work / 'apfsprogs' / tool / tool, out / tool)
     subprocess.run(['aarch64-linux-gnu-gcc', *flags.split(), '-static', REPO / 'tooling/linux-build/macho_inventory.c', '-o',
                     out / 'macho-inventory'], check=True)
+    subprocess.run(['aarch64-linux-gnu-gcc', *flags.split(), '-Wall', '-Werror', '-static', HERE / 'keep-picture.c', '-o',
+                    out / 'keep-picture'], check=True)
     encoder = REPO / 'tooling/firmware/lzma'
     subprocess.run(['aarch64-linux-gnu-gcc', *flags.split(), '-static', '-D_7ZIP_ST', *sorted(encoder.glob('*.c')), '-o', out / 'lzma-encode'],
                    check=True)
@@ -502,7 +513,8 @@ def tree(work):
             shutil.copyfile(source, place / source.name)
     for name in ('mkapfs', 'apfsck', 'macho-inventory', 'lzma-encode'):
         shutil.copy2(work / 'programs' / name, root / 'opt/piano/bin' / name)
-    shutil.copy2(work / 'programs/reboot-bootloader', root / 'bin/reboot-bootloader')
+    for name in ('keep-picture', 'reboot-bootloader'):
+        shutil.copy2(work / 'programs' / name, root / 'bin' / name)
     # The interface finds its face beside itself.
     (root / 'opt/piano/ui').mkdir()
     for name in ('piano-installer-ui', FACE):
@@ -514,6 +526,7 @@ def tree(work):
                            ('installer-mark', 'bin/installer-mark'), ('udhcpc.script', 'etc/udhcpc.script')]:
         shutil.copy2(HERE / source, root / target)
     (root / 'bin/stage-firmware').symlink_to('../opt/piano/src/tooling/installer/stage-firmware')
+    (root / 'bin/installer-log').symlink_to('../opt/piano/src/tooling/installer/tablet_log.py')
     # tooling/kc writes its digests with macOS's program.
     (root / 'bin/shasum').write_text('#!/bin/sh\n[ "$1" = -a ] && shift 2\nexec sha256sum "$@"\n')
     (root / 'bin/shasum').chmod(0o755)
@@ -551,11 +564,7 @@ def pack(work):
     (work / 'initramfs.cpio').unlink()
     (work / 'initramfs.list').write_text('\n'.join(str(p.relative_to(root)) for p in sorted(root.rglob('*'))) + '\n')
     initramfs_sha = hashlib.sha256(initramfs).hexdigest()
-    # Deep idle stays off in this session so the hypervisor does not freeze the watchdog while the guest idles. A processor that is
-    # busy for 20 s (soft lockup) is only reported: it may come back, and the Gunyah watchdog restarts a kernel that does not. The
-    # kernel's log has the size the Linux port gives it: a storage error prints some 200 lines, and the default 128 KiB hold eight.
-    cmdline = ('rdinit=/init piano.installer=1 console=tty0 panic=10 log_buf_len=2M cpuidle.off=1 '
-               f'deferred_probe_timeout=-1 piano.initrd_sha256={initramfs_sha}').encode()
+    cmdline = f'{CMDLINE} piano.initrd_sha256={initramfs_sha}'.encode()
     hook = runpy.run_path(str(HERE / 'boot-hook.py'))
     payload = hook['write_v2_boot'](kernel_gz, initramfs, dtb, cmdline, 0, ADDRESSES)
     sealed = work / 'installer.img'

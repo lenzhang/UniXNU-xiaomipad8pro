@@ -17,6 +17,8 @@ mount -t tmpfs tmpfs /dev/shm
 mkdir -p /run/piano
 ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || :
 exec </dev/console >/dev/console 2>&1
+# The bootloader's picture stays on the panel until the interface's first screen, also when the display driver takes the panel over.
+keep-picture </dev/null 2>/run/piano/keep-picture.log &
 . /etc/installer-board
 # The session ends once neither the host nor the on-screen installer has marked activity for SESSION_SECONDS,
 # or one host command has run that long: installer-server marks as each command starts and ends, piano-setup
@@ -167,7 +169,12 @@ until [ -e /sys/class/graphics/fb0 ] && set -- /sys/class/drm/card*-DSI-1 && [ -
 done
 python3 /opt/piano/src/tooling/installer/touch.py </dev/null >/run/piano/touch.log 2>&1 &
 # The on-screen installer: it starts the interface and drives Wi-Fi, download and the disk.
-python3 /opt/piano/src/tooling/installer/piano-setup </dev/null >/run/piano/setup.log 2>&1 &
+# It never ends on its own; when it does, its last words go on the panel.
+{
+    python3 /opt/piano/src/tooling/installer/piano-setup </dev/null >/run/piano/setup.log 2>&1
+    keep-picture --text
+    echo 'The installer has stopped:'; tail -n 40 /run/piano/setup.log
+} &
 mount -t configfs configfs /sys/kernel/config
 g=/sys/kernel/config/usb_gadget/piano-installer
 mkdir -p "$g"
