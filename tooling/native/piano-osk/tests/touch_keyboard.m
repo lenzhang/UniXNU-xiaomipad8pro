@@ -332,6 +332,8 @@ static unsigned keyOf(unsigned usage) {
 }
 
 static void pass(NSTimeInterval seconds) { [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]]; }
+// Until the slide has taken the window away: a computer may hold back the timers of background work by more than the slide takes.
+static void passSlide(void) { for (int i = 0; onScreen && i < 100; ++i) pass(0.05); }
 
 // The text the reports since the last call give on the layout; < for delete, arrows as ( and ).
 static NSString *typed(NSData *layout) {
@@ -448,7 +450,7 @@ static void testModesFocusAndScreenshot(Keyboard *k, NSData *abc) {
     sendMode(OSK_ALWAYS);
     assert(onScreen && k.isAtTop);
     sendMode(OSK_MANUAL);
-    pass(kSlide + 0.1);
+    passSlide();
     assert(!onScreen);
     sendMode(OSK_ALWAYS);
     assert(onScreen && k.isAtTop);
