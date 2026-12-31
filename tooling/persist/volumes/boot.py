@@ -57,7 +57,7 @@ def arguments(window):
             args.append(exec_env)
         elif name not in dropped:
             args.append(word)
-    args += ['acm_fastsim=1', 'piano-cpuidle=0', 'piano-cpuidle-period=0', 'piano-dpu-dyn-refresh=0',
+    args += ['acm_fastsim=1', 'piano-cpuidle=0', 'piano-cpuidle-period=0',
              'native-ufs-pool-only=1', 'data-persist=2', 'data-store-part=' + window.partition]
     if window.bound_lba:
         args.append(f'data-store-lba={window.bound_lba}')

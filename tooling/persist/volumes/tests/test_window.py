@@ -395,14 +395,13 @@ class Files(unittest.TestCase):
         args = boot.arguments(inst.Window('macos_data', 0, 33816576, 90472434))
         names = {boot_args.name_of(w) for w in args}
         for absent in ('-v', 'piano-reset-after', 'piano-reset-to',
-                       'union-hide-lower', 'droidvm-utc', 'native-ufs-root-part'):
+                       'union-hide-lower', 'droidvm-utc', 'native-ufs-root-part', 'piano-dpu-dyn-refresh'):
             self.assertNotIn(absent, names)
         self.assertNotIn('piano-cpuidle=1', args)
         for present in ('validation_disables=0x800', 'amfi_unrestrict_task_for_pid=1',
                         '-apfs_shared_datavolume', 'sheng-gpu-addon=1',
                         'panic_on_crash_disabled=1', 'acm_fastsim=1', 'cs-native4k-skip=1',
                         'piano-boot-guard=180', 'piano-cpuidle=0', 'piano-cpuidle-period=0',
-                        'piano-dpu-dyn-refresh=0',
                         'piano-rtc=1', 'piano-gpu-daily=1', 'piano-gpu-dcvs-max=1100',
                         'piano-sleep=1', 'piano-sleep-state=3', 'piano-cdsp=1', 'piano-fastrpc=1',
                         'native-ufs-pool-only=1', 'data-persist=2',
