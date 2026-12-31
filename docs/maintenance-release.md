@@ -51,6 +51,31 @@ A macOS that a computer installed (`tooling/persist`, the pipeline) is updated t
 the programs and the boot partition become the release's. Apple's trust caches must all be in the installed one, which tells that it is the
 macOS of the release. Any other one is refused, with macOS unchanged. The entry of its boot menu becomes `macos`.
 
+## Working in it from a computer
+
+`tooling/persist/maint-shell.py` runs commands and copies files over the USB cable (macOS and Linux):
+
+```sh
+P=tooling/persist/maint-shell.py
+python3 $P run 'cat /proc/partitions'      # output, and the command's exit status; --timeout SECONDS, -i for standard input
+python3 $P push FILE /run/FILE             # and: pull /run/FILE FILE
+python3 $P screen screen.png               # what the tablet shows
+```
+
+The environment starts with its serial port alone, as `install.sh` and `install.cmd` expect it. The first call switches the USB
+network on ([net_shell.py](../tooling/installer/net_shell.py)): the gadget is bound again once, with a network function (NCM) behind the
+serial one, and the serial port comes back with the same identity. Do not do this while `install.sh` or `install.cmd` copies files. It
+lasts until the tablet restarts. It is not the default because Windows 10 has no driver of its own for NCM
+([Microsoft's list](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/supported-usb-classes) has one from Windows 11 on)
+and every computer would get a second network connection.
+
+Each tablet's link is a `/30` in `10.81.0.0/16`, and its MACs are its own; both come from a digest of the serial number. The computer
+gets its address by DHCP, without a router or a DNS server. The shell on port 2323 has no login, like the serial port. Its socket is
+bound to the USB interface, so it does not answer on Wi-Fi. When the network does not come up, everything goes over the serial port.
+`--serial-only` leaves the network alone, and `--tablet ADDRESS` chooses between two tablets.
+
+Host test: `tooling/installer/tests/test_net_shell.py`.
+
 ## Making one
 
 CI makes it in [build.yml](../.github/workflows/build.yml), in the jobs `fd`, `kernel-kexts` and `maint-release`. On one computer, after a
