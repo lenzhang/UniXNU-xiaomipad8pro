@@ -7,10 +7,15 @@ Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions 
 
 ## [Unreleased]
 
+## [v1.3.5] — 2026-12-31
+
+A repair release; every user should update (see [docs/release-notes/v1.3.5.en.md](docs/release-notes/v1.3.5.en.md)). The GPU driver is still DirectMetal `v1.3.3`.
+
 - **An update by a computer needs no Wi-Fi on the tablet (`W-476`).** Apple's kernel file (about 31 MiB) is fetched by the computer too, from Apple's server, and goes to the tablet over USB with the other files. When it cannot be fetched nothing stops: the tablet downloads it from Apple itself. Windows needs no Python for it. **Verified on a tablet** (16 GB, 12-31).
 - **After the computer has sent its files the tablet always goes on (`W-482`).** When the computer connected before the tablet's interface was up, or the transfer stopped in the middle (cable out, window closed), the tablet stayed on "a computer is working on this tablet". It now goes on at the end of the transfer, and in the second case is back at the first page after about 30 seconds with the files it already has. **Host only, not checked on the tablet yet.**
 - **System Settings offers larger and smaller desktops again (`W-478`).** 3600×2403, 2800×1869, 2400×1602 and 2000×1335 were missing: their list was installed where the system does not look. **Verified on a tablet** (16 GB, 12-31).
 - **A scaled resolution is as smooth as the native one (`W-465`, #29).** With a resolution in System Settings larger or smaller than the panel, the processor drew every whole picture again, pointer included; one user saw 21 pictures a second at rest, for 60 % of a core. The display controller now reads the desktop's own picture and enlarges or shrinks it, and shows the pointer by itself. When one picture cannot be shown that way, only that one takes the old way. An exception: 3600×2403 at 144 Hz is beyond the display controller's clock and stays with the old way. Dragging a window at 2800×1869 and 120 Hz: every picture is shown directly, and the kernel's processor use falls from 180 % to 27 %. **Verified on a tablet** (16 GB, 12-31).
+- **One pause less when a window appears (`W-480`, from public pull request #33, from the community).** Each new surface given to the panel had its address cache cleared page by page, about 6,700 times: 71 ms, eight pictures at 120 Hz. It is now cleared once. Work sent to the GPU also no longer waits while the display driver compares memory. **Host only, not checked on the tablet yet.**
 - **The CSOT panel has its own command table (`W-479`, public pull request #31, from the community).** When the driver lights the panel up itself it sends the commands of the panel it has; the table equals the stock device tree byte for byte. The normal start and wake send neither table, so nothing changes there. **Host only, not checked on the tablet yet.**
 
 ## [v1.3.4] — 2026-12-31
