@@ -282,7 +282,8 @@ public:
                 CHECK(int32_t(seen-payload[3])>=0);    /* on the hardware it would wait for ever: nothing else runs on this ring */
             }
             if(opcode==A8XX_PM4_CP_EVENT_WRITE7 && payload[0]&A8XX_CP_EVENT_WRITE7_WRITE_ENABLED) {
-                std::memcpy(cpu(address(1)),&payload[3],4);
+                /* One store, as the CP's: the fence line reads it from any thread. */
+                __atomic_store_n(reinterpret_cast<uint32_t *>(cpu(address(1))),payload[3],__ATOMIC_RELEASE);
                 if(!(payload[0]&A8XX_CP_EVENT_WRITE7_IRQ))continue;
                 CHECK(address(1)==buffers_[GpuBufferMemptrs+loaded_].iova+A830_MEMPTRS_FENCE);
                 __atomic_store_n(&shadow[0],at,__ATOMIC_RELEASE);

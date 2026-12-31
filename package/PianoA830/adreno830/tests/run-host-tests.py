@@ -28,7 +28,7 @@ TESTS = ROOT / 'tests'
 FLAGS = ['-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined']
 # The tests that are also built with TSan, which ASan excludes, and run with --threads.
 THREAD_FLAGS = ['-O1', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=thread']
-THREADED = {'test_places', 'test_vmlocks', 'test_a830fence', 'test_frameledger', 'test_fenceline'}   # test_vmlocks: the VM's table and records locks; test_a830fence: the waiters against the watchdog's catch-up (W-025)
+THREADED = {'test_places', 'test_vmlocks', 'test_a830fence', 'test_frameledger', 'test_fenceline', 'test_leaserace'}   # test_vmlocks: the VM's table and records locks; test_a830fence: the waiters against the watchdog's catch-up (W-025)
 # ArmSmmu4K (the static builder) and ArmSmmu4KPaged (the on-demand tables, GPU-PAGED P0a): test_pagedvm compares them.
 SMMU_HOST = ['ArmSmmu4KContext', 'ArmSmmu4KProgram', 'ArmSmmu4KLive', 'ArmSmmu4KStreams', 'ArmSmmu4K', 'ArmSmmu4KPaged']
 CORE = ['NativeAdrenoMemory.cpp', 'NativeAdrenoSmmuMemory.cpp']

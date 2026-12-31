@@ -362,8 +362,8 @@ public:
      * front and returns their count. */
     IOReturn holdJobs(const uint64_t *handles,size_t count,size_t *held);
     size_t retireJobs(uint64_t *handles,size_t count,uint32_t fence);
-    /* Ring issue must remain locked from the drained fence sample through
-     * acquisition. A live mapping pins the BO while its display lease exists.
+    /* Taken without Ring, which no wait for the table lock and no page walk may hold. The caller asks the unfinished jobs about the BO
+     * (NativeAdrenoSubmit::writerOpen) under Ring once the lease stands. A live mapping pins the BO while its display lease exists.
      * preparation: what stands for the memory's wired pages, a value of this one preparation and no other (0: nothing does). The pages
      * are then compared at the first lease alone, until the memory is prepared anew, the BO is mapped anew or some page becomes shared. */
     NativeAdrenoMemory *beginDisplayLease(IOMemoryDescriptor *,pianodisplay::LeaseDiagnostic * = nullptr,uint64_t preparation=0,
@@ -371,7 +371,8 @@ public:
     void endDisplayLease(NativeAdrenoMemory *);
     /* Whether a job that holds these mappings may write a buffer the display scans out; that lease is then asked to end. written: the
      * first page of every BO the job writes, null when the job does not tell (it may then write whatever it holds). A job that only
-     * reads the buffer, or does not name it, never waits for the display. Ring locked, as for the acquisition. */
+     * reads the buffer, or does not name it, never waits for the display. Ring locked, in the hold that gives the job
+     * its fence: writerOpen under Ring then finds the job, or the job has found the lease. */
     bool requestDisplayRetire(const uint64_t *handles,size_t count,const uint64_t *written,size_t writes);
     /* Only a scheduler's actual successful GPU completion may call this.
      * A timeout, interrupt bit alone or CPU-written timestamp is insufficient. */

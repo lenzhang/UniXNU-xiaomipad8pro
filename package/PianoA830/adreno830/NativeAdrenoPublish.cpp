@@ -3776,23 +3776,24 @@ public:
          * IOMultiMemoryDescriptor's, which outlives its parts' wiring: compared page by page at every lease. */
         uint64_t preparation=OSDynamicCast(IOGeneralMemoryDescriptor,memory_)?memory_->getPreparationID():0;
         if(preparation<=kIOPreparationIDAlwaysPrepared)preparation=0;
+        /* Without Ring: this waits for the VM's table lock, behind another process's map, and a new wiring has 6,832 pages compared.
+         * Every submission would wait with it. */
+        vm_=g.vm;
+        uint64_t handle=0;
+        bo_=vm_->beginDisplayLease(memory_,&diagnostic,preparation,&handle);
+        if(!bo_)return diagnostic.failure;
+        /* The lease stands, now the question that decides. A submission looks for leases and gets its fence in one hold of Ring: it did
+         * both before this hold, and its job is found here, or it finds the lease and marks it (effectiveFailure). A refusal's
+         * lease goes with the object. */
         NativeAdrenoSubmitGuard ring(g.submit,NativeAdrenoSubmitLockRing);
         pianodisplay::Fence now;
         if(const auto reason=leaseFenceFailure(now,F::lockedFenceUnpublished);reason!=F::none)return reason;
         if(const auto reason=adrenodisplay::coverageFailure(now,producer_,F::lockedProducer,F::lockedCoverage);
             reason!=F::none)return reason;
-        vm_=g.vm;
-        uint64_t handle=0;
-        bo_=vm_->beginDisplayLease(memory_,&diagnostic,preparation,&handle);
         /* WindowServer draws the next frame while this one is handed over, so the ring is seldom empty in a drag. Waiting for that cost
          * a composed copy of the whole panel each time, 140 to 180 ms (W-203). Only this buffer has to be out of the GPU's hands. */
-        if(bo_ && g.submit->writerOpen(handle,bo_->spans()[0].physical,
-                                       __atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE))) {
-            vm_->endDisplayLease(bo_);
-            bo_=nullptr;
-            return F::lockedRingBusy;
-        }
-        return diagnostic.failure;
+        return g.submit->writerOpen(handle,bo_->spans()[0].physical,
+                                    __atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE))?F::lockedRingBusy:F::none;
     }
 
     LeaseFailure effectiveFailure(const PianoDpuDirectRequest *r) const

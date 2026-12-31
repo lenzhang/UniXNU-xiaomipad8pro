@@ -8,7 +8,7 @@
 namespace adrenodisplay {
 
 /* The swap's own fence, and all before it. A later job can write the buffer again: NativeAdrenoSubmit::writerOpen, asked under the issue
- * lock in the hold that publishes the BO's exclusion. */
+ * lock once the BO's exclusion stands. */
 inline pianodisplay::LeaseFailure coverageFailure(const pianodisplay::Fence &now,const pianodisplay::Fence &target,
     pianodisplay::LeaseFailure producer,pianodisplay::LeaseFailure coverage)
 {

@@ -482,7 +482,7 @@ public:
     /* Whether a recovery or a cancellation gave this job up; its fence passed all the same. Without a lock when none of its age was. */
     bool discarded(uint64_t sequence) const;
     /* Whether an unfinished job may still write the BO: one that names it, unless its complete write set left the first page out, which
-     * is what submit() asks of a job when the BO is already on the panel. The caller holds the Ring lock (a display lease begins). */
+     * is what submit() asks of a job when the BO is already on the panel. The caller holds the Ring lock, and its display lease stands. */
     bool writerOpen(uint64_t handle,uint64_t first_page,const NativeAdrenoSurfaceFenceTable *) const;
     uint32_t lastSubmitted() const {return line_.lastSubmitted();}
     /* The fence of the job at the head of the ring the CP is on; 0: none. */

@@ -57,9 +57,13 @@ It prepares the descriptor, matches its physical pages to one writable imported 
 page comparison is done once and holds while four things stand: the descriptor, its preparation ID (XNU gives each wiring a new
 one), the BO's mapping handle (never reused) and the VM's count of pages mapped a second time. The VM keeps the last four results.
 The BO's import state, its quarantine, the length, the first page's owner and the write permission are checked at every lease. A
-descriptor that is no `IOGeneralMemoryDescriptor` is compared every time. With the
-ring issue lock held, it requires a current producer and reset epoch, completion covering the swap, and no unfinished job that
-may write this BO. The VM marks the BO leased before submissions can issue again.
+descriptor that is no `IOGeneralMemoryDescriptor` is compared every time. The VM then marks the BO leased. None of this holds the
+ring issue lock: the VM's table lock can be behind another process's map, and every submission would wait with the lease.
+
+With the BO leased and the ring issue lock held, it requires a current producer and reset epoch, completion covering the swap, and no
+unfinished job that may write this BO; otherwise the lease ends again. A submission looks for leases and gets its fence in one hold of
+that lock, so a writer is either found here or has found the lease and marked it, which the last check refuses
+(`tests/test_leaserace.cpp`).
 
 A later job may write the BO when it names it, unless its complete manifest left the BO's first page out
 (`NativeAdrenoSubmit::writerOpen`, the surface fence table of `NativeAdrenoSurfaceFence.h`). A job without a complete manifest, or a

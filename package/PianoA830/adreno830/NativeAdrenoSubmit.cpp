@@ -652,7 +652,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         return poison();
     };
     if(status)return rollback(status);
-    // A display lease is acquired under Ring. It keeps writers off the buffer on the panel and nobody else: a client draws its
+    // A display lease is decided under Ring. It keeps writers off the buffer on the panel and nobody else: a client draws its
     // next frame, and the copy the display itself waits for, while its last one is shown. The job names every BO it uses.
     if(vm_->requestDisplayRetire(handles,held,writes && writes->complete?writes->pages:nullptr,writes?writes->count:0)) {
         ++stats_.retries;noteRetry(NativeAdrenoRetryLease);
