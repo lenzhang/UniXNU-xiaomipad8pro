@@ -27,6 +27,7 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+import assembly  # noqa: E402
 import macos_release  # noqa: E402
 import progress as shown_progress  # noqa: E402
 import transfer  # noqa: E402
@@ -770,6 +771,58 @@ class MemberPieces(MemberDownload):
         self.assertEqual(FETCH['difference'](bytes(cells), right), '2 bytes (2 bits) from 10 to 9000 of 16384, in 2 pages of 4 KiB: '
                                                                    '0 wrong as a whole, 0 blank')
         self.assertIn('read again, they were right', FETCH['difference'](right, right))
+
+
+class WrittenImages(unittest.TestCase):
+    """assembly.Making.members() twice: the storage gives an image back wrong the first time (W-517)."""
+
+    def test_the_next_attempt_writes_the_image_again_and_downloads_nothing(self):
+        for damaged in ('OS', 'Cryptex1,SystemOS'):
+            with self.subTest(damaged=damaged), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                mirror, disk, scratch, kept = (root / name for name in ('mirror', 'disk', 'scratch', 'kept'))
+                (mirror / 'keys').mkdir(parents=True)
+                kept.mkdir()
+                disk.touch()
+                pinned, members = transfer.apple_members('26C60')
+                for component, member in members.items():
+                    data = component.encode()
+                    (mirror / member['file']).write_bytes(data)
+                    member.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+                    if member.get('plain'):
+                        (mirror / 'keys' / (member['file'] + '.fcs.pem')).write_bytes(b'pem')
+                        member.update(plain_bytes=6 + len(data), plain_sha256=hashlib.sha256(b'plain ' + data).hexdigest())
+                making = assembly.Making.__new__(assembly.Making)
+                making.release = types.SimpleNamespace(progress=None, source='https://release.example', names=['kernel'], archive_sizes=None,
+                                                       mirror=mirror, status=lambda *a: None)
+                making.settings, making.source, making.pins, making.kept = None, pinned, members, kept
+                written = []
+
+                def decrypt(archive, target, key, offset, progress, workers):
+                    data = b'plain ' + archive.read_bytes()
+                    written.append(archive.name)
+                    if archive.name == members[damaged]['file'] and written.count(archive.name) == 1:
+                        data = b'wrong ' + archive.read_bytes()
+                    with apple_aea._open_output(target) as out:
+                        out.seek(offset)
+                        out.write(data)
+                    return len(data), hashlib.sha256(data).hexdigest()
+
+                said = io.StringIO()
+                with mock.patch.multiple(assembly, archives=mock.DEFAULT, prefetch_uefi=mock.DEFAULT, unpacked=mock.DEFAULT, apple_trust=mock.DEFAULT), \
+                        mock.patch.multiple(apple_aea, metadata=lambda path: (0, b'', path), archive_key=lambda values, pem: pem, decrypt=decrypt), \
+                        contextlib.redirect_stdout(said):
+                    with self.assertRaisesRegex(ValueError, '内存或存储.*重试.* / .*memory or storage.*Try again') as caught:
+                        making.members(scratch, disk, 512, 1 << 20)
+                    for member in members.values():
+                        (mirror / member['file']).unlink()   # nothing can be fetched any more
+                    with mock.patch.object(transfer, '_fetch_inputs', side_effect=AssertionError('downloads again')):
+                        images = making.members(scratch, disk, 512, 1 << 20)
+                self.assertLess(len(str(caught.exception)), 420)   # setup_server.MAX_ERROR_DETAIL
+                self.assertRegex(said.getvalue(), f'{members[damaged]["plain"]}: .*SHA-256 [0-9a-f]{{64}}; pinned')
+                self.assertEqual(written.count(members[damaged]['file']), 2)
+                self.assertEqual(disk.read_bytes()[512:], b'plain OS')
+                self.assertEqual(images['Cryptex1,SystemOS'].read_bytes(), b'plain Cryptex1,SystemOS')
 
 
 class Preflight(unittest.TestCase):

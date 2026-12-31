@@ -381,14 +381,16 @@ class Files(unittest.TestCase):
         def collect(tools, name, script, disks, log, **kw):
             jobs.append((name, script, disks, kw))
         layout = record(self.new)
+        self.target.touch()
         with patch.object(apfs_vm, 'job', collect), patch.object(sd, 'assemble', return_value={'main': dict(offset=5, size=30)}):
             build.system(backend, self.target, 24 << 30, lambda c: None if c=='OS' else c, {}, grown=25)
         self.assertIn('readwrite,vol=2', jobs[0][1])
         self.assertIn('Cryptexes/App', jobs[0][1])
         self.assertIn('Cryptexes/OS', jobs[0][1])
-        self.assertIn('readwrite,vol=1', jobs[1][1])
-        self.assertIn('ro,vol=0', jobs[1][1])
-        self.assertEqual(jobs[0][3]['ranges'], {0: (5, 25)})
+        self.assertIn('ro,vol=2', jobs[1][1])   # the copy, compared
+        self.assertIn('readwrite,vol=1', jobs[2][1])
+        self.assertIn('ro,vol=0', jobs[2][1])
+        self.assertEqual([job[3]['ranges'] for job in jobs[:3]], [{0: (5, 25)}] * 3)
         self.assertEqual(build.boot_properties(layout)['boot-uuid'], build.UUID['Data'])
 
     def test_daily_boot_arguments_and_fit(self):

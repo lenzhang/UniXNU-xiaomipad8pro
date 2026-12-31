@@ -286,6 +286,15 @@ class AppleAeaTests(unittest.TestCase):
             stream.seek(offset)
             self.assertEqual(hashlib.sha256(stream.read(window)).hexdigest(), digest.hexdigest())
 
+    def test_a_page_that_is_right_in_memory_only_shows_in_the_digest(self):
+        """forget_pages stands for a storage that holds another page than the memory does (W-517)."""
+        data = bytes(range(256)) * 64
+        target = self.write(data)
+        with open(target, 'r+b') as out, mock.patch.multiple(
+                apple_aea, READ_BACK=4096, forget_pages=lambda fd: os.pwrite(fd, b'\xff' * 4096, 8192)):
+            digest = apple_aea._window_digest(out, 0, len(data))
+        self.assertEqual(digest.hexdigest(), hashlib.sha256(data[:8192] + b'\xff' * 4096 + data[12288:]).hexdigest())
+
     def test_window_digest_refuses_a_short_window(self):
         target = self.write(b'\x01' * 16)
         with open(target, 'r+b') as out:

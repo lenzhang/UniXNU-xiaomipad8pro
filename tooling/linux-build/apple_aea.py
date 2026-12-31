@@ -41,6 +41,7 @@ from pathlib import Path
 PROFILE_SYMMETRIC = 1
 CHECKSUM_BYTES = {0: 0, 1: 8, 2: 32}
 ZERO_BLOCK = 64 * 1024
+READ_BACK = 32 << 20
 RETRIES = 12
 
 
@@ -254,14 +255,30 @@ def _zero(out, at, length):
     out.write(b"\0" * length)
 
 
+def forget_pages(fd):
+    """What is read of the written file or disk FD next comes from the storage, not from memory. Its own pages are dropped, but on the tablet
+    that is not enough: the filesystem is on a loop device, which reads the partition through a cache of its own (loop.c without
+    direct I/O). Only the kernel's switch for all clean pages reaches that one (Linux, root)."""
+    if hasattr(os, 'posix_fadvise'):
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    for value in '41':   # 4: no line in the kernel's log for each 1
+        try:
+            with open('/proc/sys/vm/drop_caches', 'w') as switch:
+                switch.write(value)
+        except OSError:
+            return
+
+
 def _window_digest(out, offset, size):
     """The digest of the actually written file window, read back from TARGET: a stale byte or a skipped
-    block can never yield a "correct" digest over corrupted output."""
+    block can never yield a "correct" digest over corrupted output, nor a page that is right in memory only.
+    What was read is dropped again, so that all of it passes through the same little memory."""
     digest = hashlib.sha256()
     out.seek(offset)
     remaining = size
     while remaining:
-        want = min(1 << 20, remaining)
+        forget_pages(out.fileno())
+        want = min(READ_BACK, remaining)
         chunk = out.read(want)
         if len(chunk) != want:
             raise Invalid("AEA output window readback is short")

@@ -2,12 +2,17 @@
 """Build the Piano system disk from the verified IPSW members and the desktop owner's Data seed."""
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 
 from . import packed_ramdisk, system_disk
-from .apfs_vm import HERE, Local, job, q, volume_job
+from .apfs_vm import HERE, Failed, Local, job, q, volume_job
+
+sys.path.append(str(HERE.parents[1] / 'linux-build'))
+from apple_aea import forget_pages  # noqa: E402
 
 UUID = {'Data': '8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6', 'Preboot': '0BAB6062-B9B4-4F63-BA6D-B774C1509568',
         'VM': '94D9A681-30FD-4E05-A25B-CCC880E223F4', 'xART': 'BEAD0774-B5B1-4340-AA3E-281CFF2E0EF1',
@@ -68,10 +73,32 @@ ls -ld Library/Apple Users Volumes private/var
                inputs={k: v for k, v in inputs.items() if k == 'overlay'}, writable=False)
 
 
+def unreliable(name):
+    """What the user is told when NAME, written from a download that was right, does not come back as it was."""
+    return (f'这台平板的内存或存储返回了错误的数据（{name}）：写入后读出来不一样。已下载的都保留：点“重试”会重新写入，不会重新下载。 / '
+            f"This tablet's memory or storage returned wrong data ({name}): it reads back differently from what was written. "
+            'The downloads are kept: Try again writes it again and does not download it again')
+
+
 def cryptexes(tools, container, system_cryptex, app_cryptex):
+    """The cryptexes' files into Preboot; then each file there is compared with the cryptex's, both read from the storage."""
     script = ARCHIVE_OPTIONS + (HERE / 'system-cryptex.sh').read_text()
-    inputs = {'app': (app_cryptex, 'apfs'), 'os': (system_cryptex, 'apfs')}
+    inputs = {'App': (app_cryptex, 'apfs'), 'OS': (system_cryptex, 'apfs')}
     volume_job(tools, 'cryptex', container, VOLUME['Preboot'], script, tools.work.parent/'cryptex.log', inputs=inputs)
+    with open(container[0], 'rb') as disk:
+        os.fsync(disk.fileno())   # goes down through every loop device; what is not written yet would stay in memory
+        forget_pages(disk.fileno())
+    # Four at a time: Apple's files are compressed, and one processor takes most of a minute to unpack them.
+    verify = 'cd Cryptexes\nfind . -type f -print0 | xargs -0 -P 4 -I{} /bin/busybox cmp {} /in/{}\n'
+    log = tools.work.parent/'cryptex-verify.log'
+    try:
+        volume_job(tools, 'cryptex-verify', container, VOLUME['Preboot'], verify, log, inputs=inputs, writable=False)
+    except Failed as error:
+        first = re.search(r'\./(.*?) /in/.*', log.read_text(errors='replace'))   # "./PATH /in/./PATH differ: char N, line N"
+        if not first:
+            raise
+        print(f'CRYPTEX {first[0]}', flush=True)
+        raise ValueError(unreliable(Path(first[1]).name)) from error
 
 
 def check(tools, disk, layout, work=None):

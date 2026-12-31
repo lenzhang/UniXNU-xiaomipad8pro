@@ -291,29 +291,15 @@ def difference(wrong, right):
             f'{blank} blank')
 
 
-def forget_pages(fd):
-    """What is read of the written file FD next comes from the storage, not from memory. Its own pages are dropped, but on the tablet
-    that is not enough: the filesystem is on a loop device, which reads the partition through a cache of its own (loop.c without
-    direct I/O). Only the kernel's switch for all clean pages reaches that one (Linux, root)."""
-    if hasattr(os, 'posix_fadvise'):
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    for value in '41':   # 4: no line in the kernel's log for each 1
-        try:
-            with open('/proc/sys/vm/drop_caches', 'w') as switch:
-                switch.write(value)
-        except OSError:
-            return
-
-
 def stored_blocks(path):
     """The chunks of the file PATH from the storage. Each passes through the same little memory: where some of 24 GB is bad, a file of 10
     GiB that stays cached, twice, meets it every time."""
     with open(path, 'rb') as stream:
         os.fsync(stream.fileno())
-        forget_pages(stream.fileno())
+        apple_aea.forget_pages(stream.fileno())
         while block := stream.read(CHUNK):
             yield block
-            forget_pages(stream.fileno())
+            apple_aea.forget_pages(stream.fileno())
 
 
 def cached_blocks(path):
@@ -429,7 +415,7 @@ def download(source, member, directory, jobs, progress=None, stop=None):
         save()
         if stale:   # a second reading, not what the first left in memory
             os.fsync(fd)
-            forget_pages(fd)
+            apple_aea.forget_pages(fd)
         if progress:
             progress(arrived)
         threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, min(jobs, len(missing))))]

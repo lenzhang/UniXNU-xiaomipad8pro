@@ -11,13 +11,14 @@ import json
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
-from tooling.persist.volumes import direct  # noqa: E402
+from tooling.persist.volumes import apfs_vm, build_volumes, direct  # noqa: E402
 
 
 class ScratchReuse(unittest.TestCase):
@@ -148,6 +149,49 @@ class Zeros(unittest.TestCase):
         self.assertEqual((error.errno, f'{self.PIECE} bytes at {fault}' in str(error)), (errno.EIO, True))
         error = self.zero(errno.EIO)[0]
         self.assertEqual((error.errno, 'discard' in str(error)), (errno.EIO, True))
+
+
+class Cryptexes(unittest.TestCase):
+    """build_volumes.cryptexes() over directories standing for the volumes; its scripts run with this computer's tools."""
+    FILES = {'OS/System/Library/dyld/dyld_shared_cache_arm64e': b'arm' * 5000, 'OS/usr/lib/a b.dylib': b'lib' * 3000, 'App/Applications/x': b'app',
+             'OS/System/Library/dyld/dyld_shared_cache_x86_64': b'not copied'}
+
+    def copy(self, storage):
+        """STORAGE(the volume): what the storage makes of the copy, seen once memory is dropped. self.printed: what was printed."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, data in self.FILES.items():
+                (root / 'in' / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / 'in' / name).write_bytes(data)
+            (root / 'm').mkdir()
+            (root / 'disk').touch()
+
+            def job(tools, name, container, volume, script, log, inputs, writable=True):
+                self.assertEqual(({key: kind for key, (_, kind) in inputs.items()}, volume), ({'App': 'apfs', 'OS': 'apfs'}, 2))
+                script = script.replace('/in/', f'{root}/in/').replace('/bin/busybox ', '').replace('/usr/bin/tar', 'tar')
+                run = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], cwd=root / 'm', stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                log.write_text(run.stdout.replace(f'{root}/in/', '/in/'))
+                if run.returncode:
+                    raise apfs_vm.Failed(name)
+            self.printed = io.StringIO()
+            with mock.patch.multiple(build_volumes, volume_job=job, forget_pages=lambda fd: storage(root / 'm')), \
+                    contextlib.redirect_stdout(self.printed):
+                build_volumes.cryptexes(mock.Mock(work=root / 'tools'), (root / 'disk', 0, 1), root / 'os.dmg', root / 'app.dmg')
+            self.assertEqual({str(p.relative_to(root / 'm/Cryptexes')) for p in (root / 'm').rglob('*') if p.is_file()},
+                             {name for name in self.FILES if 'x86_64' not in name})
+
+    def test_a_right_copy_passes_without_the_files_left_out(self):
+        self.copy(lambda volume: None)
+        self.assertEqual(self.printed.getvalue(), '')
+
+    def test_a_file_the_storage_gives_back_wrong_fails_with_its_name(self):
+        def change(volume):
+            path = volume / 'Cryptexes/OS/usr/lib/a b.dylib'
+            path.write_bytes(path.read_bytes()[:4096] + b'?' + path.read_bytes()[4097:])
+        with self.assertRaisesRegex(ValueError, r'内存或存储.*（a b\.dylib）.*重试.* / .*memory or storage.*\(a b\.dylib\)') as caught:
+            self.copy(change)
+        self.assertLess(len(str(caught.exception)), 420)   # setup_server.MAX_ERROR_DETAIL
+        self.assertRegex(self.printed.getvalue(), r'\ACRYPTEX \./OS/usr/lib/a b\.dylib .*differ')
 
 
 if __name__ == '__main__':

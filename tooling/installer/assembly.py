@@ -631,7 +631,8 @@ def decrypt(member, archive, key, target, offset, progress):
 
     size, digest = transfer.apple_aea.decrypt(archive, target, key, offset=offset, progress=report, workers=min(4, os.cpu_count() or 1))
     if (size, digest) != (member['plain_bytes'], member['plain_sha256']):
-        raise ValueError(f'{member["plain"]}: {size} bytes, SHA-256 {digest}; pinned {member["plain_bytes"]}, {member["plain_sha256"]}')
+        print(f'{member["plain"]}: {size} bytes, SHA-256 {digest}; pinned {member["plain_bytes"]}, {member["plain_sha256"]}', flush=True)
+        raise ValueError(build_volumes.unreliable(member['plain']))
 
 
 def assemble(device, window, recipe, downloads, release):
