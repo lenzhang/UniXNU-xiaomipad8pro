@@ -159,6 +159,7 @@ class ManifestContracts(unittest.TestCase):
                     data_file = (dest == USB_HELPER or dest.startswith('/usr/local/share/piano/wallpaper/')
                                  or dest == LIBEXEC + 'piano-spotlight-plist.pl'
                                  or dest in (LIBEXEC + 'piano-disabled-jobs', LIBEXEC + 'piano-restored-jobs', stage.NPU_SKEL)
+                                 or dest in (LIBEXEC + 'piano-unlock/face.model', LIBEXEC + 'piano-unlock/face.NOTICE')
                                  or (dest.startswith(LIBEXEC + 'piano-update/') and dest != LIBEXEC + 'piano-update/piano-esp-fat')
                                  or dest.startswith(('/private/etc/', '/Library/Displays/', '/Library/Preferences/', '/usr/local/include/'))
                                  or stage.BUNDLED_AGENT.fullmatch(dest)
