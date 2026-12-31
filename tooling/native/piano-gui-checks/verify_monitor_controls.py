@@ -33,6 +33,7 @@ from verify_w403_batch import LOCK_ROOT, LockError, pad_lock
 
 HERE = Path(__file__).resolve().parent
 WAIT_S = 6            # a control's effect is there after this time
+SLOW = {'feedback.previewBack': 60, 'feedback.done': 60}   # the report's log is read first: 5 s on a quiet tablet, longer right after 100 other controls
 UPDATE_WAIT_S = 45    # GitHub, then the mirrors
 SERVICE_WAIT_S = 70   # piano-unlockd changes the login rights
 ANSWERS = {'touch_mode': 'machdep.piano_touch_mode', 'panel_hz': 'machdep.piano_dpu_idle_state selected_hz', 'torch_ma': 'ioreg PianoTorch piano-torch-ma',
@@ -426,7 +427,7 @@ class Run:
                 self.password_page()
             else:
                 self.press(opener)
-            if not self.appears(marker):
+            if not self.appears(marker, seconds=SLOW.get(marker, WAIT_S)):
                 if self.present('message.ok'):
                     self.press('message.ok')
                     raise Void(f'{opener} was refused with a message')
@@ -482,7 +483,7 @@ class Run:
         if self.present(what) and c.id != 'bar.monitor':
             raise Void(f'{what} is open already')
         self.press(c.id)
-        if not self.appears(what):
+        if not self.appears(what, seconds=SLOW.get(what, WAIT_S)):
             raise Fail(f'{what} does not appear')
         self.leave(c.back)
         if not self.appears(what, gone=True):
