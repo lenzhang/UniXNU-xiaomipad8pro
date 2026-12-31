@@ -133,6 +133,7 @@ constexpr int kRefreshAuto = 1;
 constexpr bool gRefreshBroken = false, gAsleep = false, gPanelUnsafe = false, gDisplayOff = false;
 constexpr bool gEnginesStopped = false;
 constexpr bool gPccBroken = false, gIdleRecover = false;
+struct {{ unsigned hz = 0; }} gTimingHeld;
 bool flipPresentationQuarantined() {{ return false; }}
 const char *gIdleRefusal = "idle disabled";
 void *gLock = nullptr;
@@ -456,6 +457,9 @@ int main() {
     sliceWait();
     assert(fakeClock.timeouts == 1 && fakeClock.now == 450);
     ++tests;
+    gTimingHeld.hz = 60;   // an unverified rate change is held: no colour replay is due
+    minute("DPU slices with a held timing", 600000, sliceWait, 570000);
+    gTimingHeld.hz = 0;
 
     auto reclaim = [] { reclaimWait(gWake.now()); };
     minute("DWC3 handed off", 60000, reclaim);
