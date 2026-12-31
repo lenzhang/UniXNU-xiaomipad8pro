@@ -34,6 +34,7 @@ namespace pianodpu {
 namespace modes {
 
 constexpr uint64_t kPixelClockHz = 159667200;   // 576 x 2310 x 120, the same for every mode
+constexpr uint32_t lineNs(unsigned htotal) { return uint32_t(1000000000ull * htotal / kPixelClockHz); }   // htotal per link
 // The 60/120 profiles use the VFP-only path. Fixed 144 needs the MM0 bandwidth vote.
 constexpr unsigned kBootModeHz = 60, kInheritedModeHz = 120, kHighModeHz = 144;
 

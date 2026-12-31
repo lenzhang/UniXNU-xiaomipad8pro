@@ -159,8 +159,8 @@ static void testPollBounds()
   CHECK(waitFlush(io, kCtlCount, UINT32_MAX, 2000) == -1 && io.now == io.start);
   CHECK(waitFlush(io, 0, UINT32_MAX, 2000) == 1000 && io.now - io.start == 1000);
   io.now = io.start;
-  CHECK(!waitLines(io, 1900, 2000, 2310, 1200) && io.now - io.start == 1200);
-  CHECK(!waitLines(io, 0, 2310, 2310, 1));
+  CHECK(!waitLines(io, 1900, 2000, 2310, 1200, kLineNs) && io.now - io.start == 1200);
+  CHECK(!waitLines(io, 0, 2310, 2310, 1, kLineNs));
 }
 
 static void testAnomalies()

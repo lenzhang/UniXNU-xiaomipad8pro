@@ -298,13 +298,17 @@ Rate measureRate(Io &io, uint32_t ms, const Poll &poll = {})
   return r;
 }
 
-// INTF1's line counter inside [lo, hi] (a frame start is then at least vtotal - hi lines away and lo lines behind). Sleeps while
+// INTF1's line counter inside [lo, hi] (a frame start is then at least vtotal - hi lines away and lo lines behind). Sleeps once while
 // far, spins when near. False when the window did not come within timeoutUs (a counter that does not move).
+// lineNs is the live timing's (modes::lineNs). A blocking sleep ends late by up to a millisecond or more and a front porch can be 177 us
+// long (144 Hz): a sleep that ran past the window is followed by polling up to the next one. Sleeping again would run past that one too,
+// for as long as the lateness and the frame stay in step (W-451: 50 ms, seven frames, without one hit).
 template <class Io, class Poll = PlainPoll>
-bool waitLines(Io &io, unsigned lo, unsigned hi, unsigned vtotal, uint32_t timeoutUs, uint32_t lineNs = kLineNs, const Poll &poll = {})
+bool waitLines(Io &io, unsigned lo, unsigned hi, unsigned vtotal, uint32_t timeoutUs, uint32_t lineNs, const Poll &poll = {})
 {
   if (lo > hi || hi >= vtotal || !lineNs) return false;
   const uint64_t start = io.nowUs();
+  bool slept = false;
   for (;;) {
     const uint64_t pa = intfReg(1, kIntfLineCount);
     const uint32_t line = io.rd(pa);
@@ -317,7 +321,8 @@ bool waitLines(Io &io, unsigned lo, unsigned hi, unsigned vtotal, uint32_t timeo
     const uint64_t lines = line < lo ? lo - line : (line < vtotal ? vtotal - line : 0) + lo;
     const uint64_t us = lines * lineNs / 1000;
     const uint32_t remaining = timeoutUs - uint32_t(elapsed);
-    if (us > 2500 && remaining >= 1000) {
+    if (!slept && us > 2500 && remaining >= 1000) {
+      slept = true;
       const uint64_t ms = (us - 1500) / 1000;
       poll.pause(io, uint32_t(ms < remaining / 1000 ? ms : remaining / 1000) * 1000, true, {pa, line});
     } else {

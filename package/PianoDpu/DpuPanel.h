@@ -277,7 +277,7 @@ Sent sendPacket(Io &io, const Packet &pk, uint8_t command, const Options &o, boo
     const uint32_t ht = io.rd(intfReg(1, kIntfHsyncCtl)) >> 16;
     const uint32_t vt = ht ? io.rd(intfReg(1, kIntfVsyncPeriod)) / ht : 0;
     s.waitedBlanking = true;
-    if (vt <= kVActiveEnd + 16 || !waitLines(io, kVActiveEnd + 2, vt - 8, vt, kDmaDoneTimeoutUs)) {
+    if (vt <= kVActiveEnd + 16 || !waitLines(io, kVActiveEnd + 2, vt - 8, vt, kDmaDoneTimeoutUs, modes::lineNs(ht))) {
       s.why = "INTF1's line counter never reached the front porch";
       // nothing triggered: restore below as after a finished transfer
       for (unsigned l = 0; l < 2; ++l) s.done[l] = used(l);

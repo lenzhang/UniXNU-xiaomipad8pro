@@ -70,6 +70,8 @@ struct Dpu {
   bool handleUnderrunIrq = false;
   uint32_t irqUnderruns = 0;
   bool resetPccOnTimingChange = false;
+  uint32_t oversleepUs = 0;             // every blocking sleep ends this much late (IOSleep's own latency)
+  uint64_t porchHiddenUntil = 0;        // until then no read of INTF1's line counter falls in the front porch (every window missed)
   unsigned lateDmas = 0;               // delay this many DMA completions past a short front porch
   bool countEnableIgnored[2] = {false, false};   // COUNT_EN writes do not change the readback or live counters
   bool ctlResetStuck = false;
@@ -460,7 +462,10 @@ struct Dpu {
     for (unsigned i = 1; i <= 2; ++i) {
       if (pa == intfReg(i, kIntfStatus)) return intf[i].on ? 1u : 0u;
       if (pa == intfReg(i, kIntfFrameCount)) return intf[i].frames;
-      if (pa == intfReg(i, kIntfLineCount)) return intf[i].counting ? line(i) : 0;
+      if (pa == intfReg(i, kIntfLineCount)) {
+        if (i == 1 && ns < porchHiddenUntil && line(i) >= kVActiveEnd) return kVActiveEnd - 1;
+        return intf[i].counting ? line(i) : 0;
+      }
       if (pa == intfReg(i, kIntfVsyncPeriod)) return intf[i].shadow;
       if (pa == intfReg(i, kIntfEn)) return regs[pa];
     }
@@ -664,7 +669,7 @@ struct Dpu {
     return true;
   }
   void delayUs(uint32_t us) { tick(uint64_t(us) * 1000); }
-  void sleepMs(uint32_t ms) { tick(uint64_t(ms) * 1000000); }
+  void sleepMs(uint32_t ms) { tick(uint64_t(ms) * 1000000 + (ms ? uint64_t(oversleepUs) * 1000 : 0)); }
   // K11 #6: the slices' Io::waitEdge — one wait of the vsync (the next INTF1 frame start) within us. True: the model
   // reached the edge (the frame counter moved); false: the budget ran out first (or no engine runs): the caller's spin.
   bool waitEdge(uint32_t us)

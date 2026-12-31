@@ -130,7 +130,7 @@ const char *stage(Io &io, const LivePath &p, unsigned vtotal, const Options &o, 
   };
   bool inWindow = false;
   for (s.tries = 1; s.tries <= 3 && !inWindow; ++s.tries) {
-    if (!waitLines(io, kWindowLo, kWindowHi, from, 3 * from * kLineNs / 1000)) return "INTF1's line counter never reached the window";
+    if (!waitLines(io, kWindowLo, kWindowHi, from, 3 * from * kLineNs / 1000, kLineNs)) return "INTF1's line counter never reached the window";
     const uintptr_t irq = io.irqOff();
     const uint32_t line = io.rd(intfReg(1, kIntfLineCount));
     inWindow = line >= kWindowLo && line <= kWindowHi;

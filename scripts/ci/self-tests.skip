@@ -114,6 +114,7 @@ tooling/k27/test-arm64-nojop-unwind.py                 # INPUT: takes a local re
 package/PianoDpu/tests/dpu_idle_host.cpp                # HEADER: DpuDsc.h includes the generated PanelTables.h (tooling/panel/panel-tables.py over data/panel); a standalone host build does not run the generator
 package/PianoDpu/tests/dpu_mode_switch_host.cpp         # HEADER: DpuDsc.h includes the generated PanelTables.h (see dpu_idle_host.cpp)
 package/PianoDpu/tests/dpu_panel_host.cpp               # HEADER: DpuDsc.h includes the generated PanelTables.h (see dpu_idle_host.cpp)
+package/PianoDpu/tests/dpu_panel_wake_host.cpp          # HEADER: DpuDsc.h includes the generated PanelTables.h (see dpu_idle_host.cpp)
 package/PianoDpu/tests/dpu_slice_interactions_host.cpp  # HEADER: DpuDsc.h includes the generated PanelTables.h (see dpu_idle_host.cpp)
 package/PianoDpu/tests/dpu_snapshot_host.cpp            # HEADER: DpuDsc.h includes the generated PanelTables.h (see dpu_idle_host.cpp)
 package/NativeGopDisplay/tests/gop_power_shot_model_host.cpp  # HEADER: DpuDsc.h (via DpuPanel.h) includes the generated PanelTables.h (see package/PianoDpu/tests/dpu_idle_host.cpp)

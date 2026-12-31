@@ -63,9 +63,6 @@ bool readCommandLink(Io &io, unsigned l, panel::LinkSaved &s)
          !(io.rd(dsiReg(l, kDsiStatus0)) & kStatusDmaBusy);
 }
 
-constexpr uint32_t lineNs(unsigned htotal) { return uint32_t(1000000000ull * htotal / kPixelClockHz); }
-
-
 inline bool sameCommandConfig(const panel::LinkSaved &a, const panel::LinkSaved &b)
 {
   return a.ctrl == b.ctrl && a.dma == b.dma && a.dma1 == b.dma1 && a.length == b.length && a.trig == b.trig &&
