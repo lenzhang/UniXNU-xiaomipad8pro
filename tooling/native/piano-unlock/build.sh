@@ -115,6 +115,7 @@ xcrun --sdk macosx clang++ "${CXX_FLAGS[@]}" \
   -framework Security \
   -framework IOKit \
   -framework CoreFoundation \
+  -framework SystemConfiguration \
   -o "$OUT_DIR/piano-unlockd"
 
 # 2b. Face unlock: the camera helper (no GPU, no Neural Engine, no runtime library) and its networks

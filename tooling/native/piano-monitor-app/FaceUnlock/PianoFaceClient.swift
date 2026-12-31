@@ -257,6 +257,7 @@ final class PianoFaceModel {
     case "camera": return PianoL10n.s(en: "The front camera did not start. Close other camera apps and try again.", zh: "前置摄像头没有启动。请关闭其他使用摄像头的应用后再试。")
     case "not_seen": return PianoL10n.s(en: "No clear face in one minute. Nothing was stored.", zh: "一分钟内没有看清面容，没有保存任何内容。")
     case "cancelled": return PianoL10n.s(en: "The screen went off, so the recording stopped. Nothing was stored.", zh: "屏幕关闭，录入已停止，没有保存任何内容。")
+    case "user_changed": return PianoL10n.s(en: "The user or the PIN or pattern changed during the recording. Nothing was stored.", zh: "录入过程中切换了用户，或更改了 PIN 或手势，没有保存任何内容。")
     case "busy": return PianoL10n.s(en: "The camera is in use for face unlock. Try again in a moment.", zh: "面容解锁正在使用摄像头，请稍后再试。")
     case "not_saved": return PianoL10n.s(en: "The face could not be stored.", zh: "面容数据没能保存。")
     case "unauthorized": return PianoL10n.s(en: "The unlock service refused this app. Open Piano Monitor from the Applications folder.", zh: "解锁服务拒绝了请求，请从“应用程序”文件夹打开 Piano Monitor。")

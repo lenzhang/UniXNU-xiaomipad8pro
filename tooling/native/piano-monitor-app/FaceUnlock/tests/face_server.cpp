@@ -25,7 +25,8 @@ int main(int argc, char **argv) {
         return p == std::string(std::istreambuf_iterator<char>(in), {}) ? PasswordIs::Right : PasswordIs::Wrong;
     };
     h.lockedOut = [] { return false; };
-    h.vaultUser = [=](std::string &u) { u = "owner"; return access((dir + "/pin").c_str(), F_OK) == 0; };
+    h.vault = [=](VaultState &now) { now = {"owner", ""}; return access((dir + "/pin").c_str(), F_OK) == 0; };
+    h.consoleUser = [] { return std::string("owner"); };
     h.changed = [] {};
     FaceService service(h);
     const Caller monitor = {piano_unlock::peerRights(501, "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor"), true, "owner"};
@@ -43,8 +44,8 @@ int main(int argc, char **argv) {
             char b[4096];
             for (ssize_t n; request.find('\n') == std::string::npos && (n = read(c, b, sizeof(b))) > 0;) request.append(b, size_t(n));
             if (!service.serve(c, request, monitor)) {
-                std::string user;
-                const std::string status = std::string("{\"ok\":true,\"pinEnabled\":") + (h.vaultUser(user) ? "true" : "false") + service.statusJson() + "}\n";
+                VaultState now;
+                const std::string status = std::string("{\"ok\":true,\"pinEnabled\":") + (h.vault(now) ? "true" : "false") + service.statusJson() + "}\n";
                 (void)!write(c, status.data(), status.size());
             }
             close(c);

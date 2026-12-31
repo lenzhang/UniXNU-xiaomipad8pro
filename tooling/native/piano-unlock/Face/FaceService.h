@@ -15,7 +15,11 @@
 //   {"cmd":"face_delete"}
 //
 // The Mac password is never written for this. It is kept in locked memory from the last PIN, pattern or password on, and wiped when face
-// unlock pauses, when the face is deleted, when it stops being the account's password and when the service ends.
+// unlock pauses, when the face is deleted, when it stops being the account's password and when the service ends. It belongs to one account
+// and one state of the vault: another user's login, another owner, and a PIN or pattern that is changed or deleted wipe it as well.
+//
+// A match belongs to one session: one login window, one stretch of an awake system with the display on, one password. Whatever ends any of
+// these raises session_, and nothing that began under an earlier number releases anything.
 #pragma once
 
 #include <errno.h>
@@ -65,6 +69,7 @@ public:
         size_ = s.size();
         return true;
     }
+    bool is(const std::string &s) const { return page_ && size_ == s.size() && memcmp(page_, s.data(), size_) == 0; }
     std::string copy() const { return std::string(page_ ? page_ : "", size_); }
     void wipe() {
         if (page_) piano_unlock::secureZero(page_, kSize);
@@ -80,6 +85,12 @@ private:
 
 enum class PasswordIs { Right, Wrong, Unknown };
 
+// Whose vault it is, and what its PIN and pattern slots are now. The seal only says "another one".
+struct VaultState {
+    std::string user, seal;
+    bool operator==(const VaultState &o) const { return user == o.user && seal == o.seal; }
+};
+
 // What the service supplies. None of these may call back into FaceService.
 struct Hooks {
     std::string helper;                                                   // piano-facecam's path
@@ -88,7 +99,8 @@ struct Hooks {
     std::function<void()> remove;
     std::function<PasswordIs(const std::string &user, const std::string &password)> verify;
     std::function<bool()> lockedOut;                                      // the PIN's lock-out is on
-    std::function<bool(std::string &user)> vaultUser;                     // false without a PIN or pattern
+    std::function<bool(VaultState &now)> vault;                           // false without a PIN or pattern
+    std::function<std::string()> consoleUser;                             // who sits at the console now; "" for the login window
     std::function<void()> changed;                                        // the status is another one
 };
 
@@ -130,17 +142,45 @@ public:
         return true;
     }
 
-    // A PIN, a pattern or the Mac password was right, whoever asked.
+    // A PIN, a pattern or the Mac password was right, whoever asked. It never waits for the camera helper.
     void secretAccepted(const std::string &user, const std::string &password) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!policy_.enrolled || user != templates_.username) return;
-        if (password_.set(password)) policy_.secretAccepted();
+        if (!policy_.enrolled) return;
+        VaultState now;
+        if (user != templates_.username || !hooks_.vault(now) || now.user != user || !password_.set(password)) return endSecret();
+        ++session_;
+        vault_ = std::move(now);
+        policy_.secretAccepted();
+    }
+
+    // Somebody logged in, or sits at the console now: another one than the face's ends its secret, and a recording ends with its user.
+    // "": nobody, the login window.
+    void consoleIs(const std::string &user) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!recording_.empty() && user != recording_) {
+            userLeft_ = true;
+            interrupt();
+        }
+        if (!user.empty() && user != templates_.username) endSecret();
+    }
+
+    // The vault was written. (Whatever else changes it is noticed at the next use.)
+    void vaultChanged() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        (void)armed();
+    }
+
+    // The Mac password is another one than the vault's.
+    void passwordChanged() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        endSecret();
     }
 
     // The panel went on or off. Off ends the camera at once.
     void displayWent(bool on) {
         std::unique_lock<std::mutex> lock(mutex_);
         if (on == policy_.displayOn) return;
+        ++session_;
         policy_.displayWent(on, nowMs());
         if (!on) cancel(lock);
         else if (waiter_ >= 0) maybeLook(false);
@@ -148,19 +188,20 @@ public:
 
     void willSleep() {
         std::unique_lock<std::mutex> lock(mutex_);
+        ++session_;
         cancel(lock);
     }
 
     void stop() {
         std::unique_lock<std::mutex> lock(mutex_);
-        policy_.armed = false;
-        password_.wipe();
+        endSecret();
         cancel(lock);
         idle_.wait_for(lock, std::chrono::seconds(3), [&] { return !busy_; });
     }
 
     std::string statusJson() {
         std::lock_guard<std::mutex> lock(mutex_);
+        (void)armed();
         auto b = [](bool v) { return v ? "true" : "false"; };
         return std::string(",\"faceEnrolled\":") + b(policy_.enrolled) + ",\"faceReady\":" + b(policy_.ready()) + ",\"facePaused\":" + b(policy_.paused());
     }
@@ -184,13 +225,38 @@ private:
         (void)send(fd, line.data(), line.size());
     }
 
+    // ---- whose password it is (mutex_ held) --------------------------------------------------------------------------------------------
+    // Nothing waits here. A check that runs is for nobody now.
+    void endSecret() {
+        ++session_;
+        const bool had = policy_.armed;
+        policy_.armed = false, policy_.matchedAt = 0;
+        password_.wipe();
+        vault_ = {};
+        if (checking_) interrupt();
+        if (had && waiter_ >= 0) (void)event(waiter_, "off");
+    }
+
+    // Is there a password, and is the vault still the one it came with?
+    bool armed() {
+        if (!policy_.armed) return false;
+        VaultState now;
+        if (hooks_.vault(now) && now == vault_) return true;
+        endSecret();
+        return false;
+    }
+
     // ---- the camera helper: one at a time ------------------------------------------------------------------------------------------
     // Before allowing the panel or the system to go down: the helper is gone, or a second has passed.
     void cancel(std::unique_lock<std::mutex> &lock) {
         if (!busy_) return;
-        cancelled_ = true;
+        interrupt();
+        idle_.wait_for(lock, std::chrono::seconds(1), [&] { return !helperLives_; });
+    }
+
+    void interrupt() {   // mutex_ held; no waiting
+        if (busy_) cancelled_ = true;
         if (helper_ > 0) (void)kill(helper_, SIGKILL);
-        idle_.wait_for(lock, std::chrono::seconds(1), [&] { return helper_ <= 0; });
     }
 
     static bool receive(int fd, void *data, size_t size, uint64_t deadline) {
@@ -229,14 +295,21 @@ private:
         posix_spawnattr_setsigdefault(&attr, &all);
         posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
         std::string quarters;
-        pid_t pid = -1;
+        bool wanted;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             quarters = std::to_string(quarters_ & 3);
-            char *argv[] = {const_cast<char *>(hooks_.helper.c_str()), const_cast<char *>(mode), quarters.data(), nullptr};
-            char *env[] = {nullptr};
-            if (!cancelled_ && posix_spawn(&pid, hooks_.helper.c_str(), &files, &attr, argv, env) == 0) helper_ = pid;
-            else pid = -1;
+            wanted = helperLives_ = !cancelled_;
+        }
+        // Neither the start nor the end of a process may hold the lock: a PIN would wait for it.
+        pid_t pid = -1;
+        char *argv[] = {const_cast<char *>(hooks_.helper.c_str()), const_cast<char *>(mode), quarters.data(), nullptr};
+        char *env[] = {nullptr};
+        if (!wanted || posix_spawn(&pid, hooks_.helper.c_str(), &files, &attr, argv, env) != 0) pid = -1;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            helper_ = pid;
+            if (pid > 0 && cancelled_) (void)kill(pid, SIGKILL);
         }
         posix_spawn_file_actions_destroy(&files);
         posix_spawnattr_destroy(&attr);
@@ -262,10 +335,17 @@ private:
                 if (!started || !each(head.kind, body, nowMs() - started)) break;
             }
             piano_unlock::secureZero(body.data(), body.size());
-            std::lock_guard<std::mutex> lock(mutex_);   // so cancel() never signals a pid that is somebody else's by then
-            (void)kill(pid, SIGKILL);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                (void)kill(pid, SIGKILL);
+                helper_ = -1;   // not reaped yet, so nobody signals a pid that is somebody else's by then
+            }
+            // A process that hangs in the camera's driver does not die before the driver lets go. Only this thread waits for that.
             while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
-            helper_ = -1;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            helperLives_ = false;
             idle_.notify_all();
         }
         close(pair[0]);
@@ -284,16 +364,20 @@ private:
         (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &second, sizeof(second));
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (!policy_.ready()) {
+            if (!armed() || !policy_.ready()) {
                 (void)event(fd, "off");
                 return;
             }
             if (waiter_ >= 0) (void)shutdown(waiter_, SHUT_RDWR);   // authd started the mechanism again: the new one counts
             waiter_ = fd;
-            if (busy_) (void)event(fd, "looking");
-            else maybeLook(false);
+            ++session_;   // what the camera saw for the last one is not for this one
+            if (checking_) {
+                again_ = !cancelled_;   // check() starts the next one and says so
+                interrupt();
+            } else {
+                maybeLook(false);
+            }
         }
-        release();   // a match that came just before
         char buf[64];
         for (ssize_t n; (n = read(fd, buf, sizeof(buf))) != 0;) {
             if (n < 0 && errno == EINTR) continue;
@@ -305,11 +389,15 @@ private:
         std::unique_lock<std::mutex> lock(mutex_);
         if (waiter_ != fd) return;
         waiter_ = -1;
+        ++session_;
+        again_ = false;
         if (checking_) cancel(lock);   // the login window is gone: nobody needs the camera
     }
 
     // mutex_ held, nothing running. A tap, or the display that just went on; locking alone does not start it, or it would unlock again.
     void maybeLook(bool asked) {
+        const bool had = policy_.armed;
+        if (!armed() && had) return;   // it has said "off"
         if (busy_ || !policy_.mayStart(hooks_.lockedOut()) || !(asked || policy_.wakePending(nowMs()))) {
             if (!busy_) (void)event(waiter_, policy_.ready() ? "ready" : "off");
             return;
@@ -317,7 +405,7 @@ private:
         policy_.started();
         busy_ = checking_ = true;
         try {
-            std::thread(&FaceService::check, this, centre_).detach();
+            std::thread(&FaceService::check, this, centre_, session_).detach();
         } catch (const std::system_error &) {
             busy_ = checking_ = false;
             return;
@@ -325,7 +413,7 @@ private:
         (void)event(waiter_, "looking");
     }
 
-    void check(Embedding enrolled) {
+    void check(Embedding enrolled, uint64_t session) {
         const uint64_t begun = nowMs();
         Check check(enrolled);
         Verdict verdict = Verdict::Going;
@@ -343,9 +431,11 @@ private:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             // A check that was cut short opens nothing. Its wrong faces count: the power button must not make them free.
-            if (cancelled_ && verdict == Verdict::Match) verdict = Verdict::Nobody;
+            const bool stale = cancelled_ || session != session_;
+            if (stale && verdict == Verdict::Match) verdict = Verdict::Nobody;
             if (quarters) quarters_ = quarters & 3;
             if (policy_.finished(verdict, nowMs())) {
+                ++session_;
                 password_.wipe();
                 os_log(OS_LOG_DEFAULT, "[piano-unlockd] face: paused until the next PIN, pattern or password");
                 hooks_.changed();
@@ -355,21 +445,30 @@ private:
                    nowMs() - begun);
             checking_ = false;
             rest();
-            if (verdict != Verdict::Match && waiter_ >= 0) (void)event(waiter_, policy_.ready() ? "ready" : "off");
+            const bool again = again_;
+            again_ = false;
+            if (again && waiter_ >= 0) maybeLook(true);
+            else if (verdict != Verdict::Match && waiter_ >= 0) (void)event(waiter_, policy_.ready() ? "ready" : "off");
         }
-        release();
+        if (verdict == Verdict::Match) release(session);
     }
 
-    // A fresh match, a login window that waits, and a password that still is the account's.
-    void release() {
+    // Everything that must be true for the password to go out. Before OpenDirectory is asked, and again after it: it takes its time.
+    bool mayRelease(uint64_t session) { return session == session_ && waiter_ >= 0 && policy_.displayOn && !hooks_.lockedOut() && armed() && policy_.ready(); }
+
+    void release(uint64_t session) {
         std::string user, password;
-        int to;
+        uint64_t matched;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (waiter_ < 0 || hooks_.lockedOut() || !policy_.takeMatch(nowMs())) return;
-            user = templates_.username, password = password_.copy(), to = waiter_;
+            matched = policy_.matchedAt;
+            if (!mayRelease(session) || !policy_.takeMatch(nowMs())) {
+                if (waiter_ >= 0 && !busy_) (void)event(waiter_, policy_.ready() ? "ready" : "off");
+                return;
+            }
+            user = templates_.username, password = password_.copy();
         }
-        const PasswordIs is = hooks_.verify(user, password);   // OpenDirectory takes its time: not under the lock
+        const PasswordIs is = hooks_.verify(user, password);   // not under the lock
         std::string line;
         if (is == PasswordIs::Right) {
             std::string escaped = piano_unlock::json_detail::escape(password);
@@ -379,14 +478,13 @@ private:
             line += "\"}\n";
             piano_unlock::secureZeroString(escaped);
         }
-        piano_unlock::secureZeroString(password);
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (is == PasswordIs::Wrong) policy_.armed = false, password_.wipe();
-        // policy_.ready(): the face was not deleted, and nothing paused it, while OpenDirectory looked.
-        if (waiter_ >= 0 && waiter_ == to) {
-            if (is == PasswordIs::Right && policy_.ready() && policy_.displayOn) (void)send(waiter_, line.data(), line.size());
-            else (void)event(waiter_, policy_.ready() ? "ready" : "off");
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (is == PasswordIs::Wrong && password_.is(password)) endSecret();   // not a newer one that came meanwhile
+            else if (is == PasswordIs::Right && mayRelease(session) && nowMs() - matched < kMatchHoldMs) (void)send(waiter_, line.data(), line.size());
+            else if (waiter_ >= 0 && !busy_) (void)event(waiter_, policy_.ready() ? "ready" : "off");
         }
+        piano_unlock::secureZeroString(password);
         piano_unlock::secureZeroString(line);
     }
 
@@ -394,14 +492,16 @@ private:
     void enroll(int fd, const Caller &caller, const std::string &password) {
         // The cheap questions first: a stranger's process does not even get its guess at the password looked at.
         if (!mayAsk(Ask::Enroll, caller.may, caller.consoleUser, true)) return refuse(fd, "unauthorized");
-        std::string vault;
-        if (!hooks_.vaultUser(vault) || vault != caller.username) return refuse(fd, "pin_first");
+        VaultState vault;
+        if (!hooks_.vault(vault) || vault.user != caller.username) return refuse(fd, "pin_first");
         if (!mayAsk(Ask::Enroll, caller.may, caller.consoleUser, hooks_.verify(caller.username, password) == PasswordIs::Right))
             return refuse(fd, "invalid_macos_password");
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (busy_ || !policy_.displayOn) return refuse(fd, "busy");
+            if (hooks_.consoleUser() != caller.username) return refuse(fd, "user_changed");
             busy_ = true;
+            recording_ = caller.username, userLeft_ = false;
         }
         Enrolment enrolment;
         bool done = false, open = event(fd, "looking");
@@ -428,15 +528,20 @@ private:
         const char *error = !camera ? "camera" : !done ? "not_seen" : nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (cancelled_) error = "cancelled";
+            // The recording took up to a minute: the one it is stored for must still be the console's user and the vault's owner.
+            VaultState now;
+            if (userLeft_ || hooks_.consoleUser() != caller.username || !hooks_.vault(now) || !(now == vault)) error = "user_changed";
+            else if (cancelled_) error = "cancelled";
             Templates next = {caller.username, enrolment.faces()};
             Embedding mean;
             if (!error && !(centre(next.faces, mean) && hooks_.save(serializeTemplates(next)))) error = "not_saved";
             if (!error) {
                 templates_ = std::move(next), centre_ = mean;
                 policy_.enrolled = true;
-                if (password_.set(password)) policy_.secretAccepted();
+                endSecret();   // the last face's
+                if (password_.set(password)) vault_ = vault, policy_.secretAccepted();
             }
+            recording_.clear();
             rest();
         }
         os_log(OS_LOG_DEFAULT, "[piano-unlockd] face: %{public}s", error ? "recording ended without a face" : "a face was recorded");
@@ -447,13 +552,11 @@ private:
 
     void forget() {
         std::unique_lock<std::mutex> lock(mutex_);
+        endSecret();
         cancel(lock);
         hooks_.remove();
         templates_ = {}, centre_ = {};
-        policy_.enrolled = policy_.armed = false;
-        policy_.failures = 0, policy_.matchedAt = 0;
-        password_.wipe();
-        if (waiter_ >= 0) (void)event(waiter_, "off");
+        policy_.enrolled = false, policy_.failures = 0;
         os_log(OS_LOG_DEFAULT, "[piano-unlockd] face: deleted");
         hooks_.changed();
     }
@@ -464,12 +567,18 @@ private:
     Policy policy_;
     Templates templates_;
     Embedding centre_{};
-    LockedSecret password_;
+    LockedSecret password_;        // of templates_.username, while policy_.armed
+    VaultState vault_;             // the vault it came with
+    uint64_t session_ = 0;
     int waiter_ = -1;              // the login window's connection; its own thread closes it
-    pid_t helper_ = -1;
+    pid_t helper_ = -1;            // to be killed; -1 from then on
+    bool helperLives_ = false;     // until it is reaped: then the camera is off
     bool busy_ = false;            // a check or a recording runs
     bool checking_ = false;
     bool cancelled_ = false;       // it was told to stop
+    bool again_ = false;           // a new login window came during a check: it gets a check of its own
+    std::string recording_;        // whose face is being recorded
+    bool userLeft_ = false;        // the console went to somebody else meanwhile
     uint32_t quarters_ = 0;
 };
 

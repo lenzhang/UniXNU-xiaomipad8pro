@@ -2,13 +2,14 @@
 // Copyright (c) 2026, UniXNU contributors. All rights reserved.
 //
 // When the panel goes on and off and when the system goes to sleep, for FaceService. The same signals as piano-sleepd: NativeGopDisplay's
-// piano-display-power, with a message per change, and the root power domain. No polling.
+// piano-display-power, with a message per change, and the root power domain. Who sits at the console: SystemConfiguration. No polling.
 #pragma once
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
+#include <SystemConfiguration/SystemConfiguration.h>
 #include <dispatch/dispatch.h>
 
 #include "../../piano-sleepd/SleepPolicy.h"
@@ -32,6 +33,16 @@ public:
         IONotificationPortRef power = nullptr;
         root_ = IORegisterForSystemPower(this, &power, &FaceWatch::system, &rootNotifier_);
         if (root_ && power) IONotificationPortSetDispatchQueue(power, queue_);
+
+        SCDynamicStoreContext context = {0, this, nullptr, nullptr, nullptr};
+        store_ = SCDynamicStoreCreate(nullptr, CFSTR("com.unixnu.piano.face"), &FaceWatch::console, &context);
+        if (!store_) return;
+        CFStringRef key = SCDynamicStoreKeyCreateConsoleUser(nullptr);
+        CFArrayRef keys = CFArrayCreate(nullptr, reinterpret_cast<const void **>(&key), 1, &kCFTypeArrayCallBacks);
+        (void)SCDynamicStoreSetNotificationKeys(store_, keys, nullptr);
+        (void)SCDynamicStoreSetDispatchQueue(store_, queue_);
+        CFRelease(keys);
+        CFRelease(key);
     }
 
 private:
@@ -75,6 +86,15 @@ private:
     static void changed(void *self, io_service_t, natural_t type, void *) {
         if (type == kIOMessageServicePropertyChange) static_cast<FaceWatch *>(self)->read();
     }
+    static void console(SCDynamicStoreRef store, CFArrayRef, void *self) {
+        uid_t uid = 0;
+        char name[256] = "";
+        if (CFStringRef user = SCDynamicStoreCopyConsoleUser(store, &uid, nullptr)) {
+            if (uid >= piano_unlock::kFirstPersonUid) (void)CFStringGetCString(user, name, sizeof(name), kCFStringEncodingUTF8);
+            CFRelease(user);
+        }
+        static_cast<FaceWatch *>(self)->service_.consoleIs(name);
+    }
     static void system(void *self, io_service_t, natural_t type, void *arg) {
         FaceWatch *me = static_cast<FaceWatch *>(self);
         if (type == kIOMessageSystemWillSleep) me->service_.willSleep();
@@ -89,6 +109,7 @@ private:
     io_object_t interest_ = IO_OBJECT_NULL, rootNotifier_ = IO_OBJECT_NULL;
     io_connect_t root_ = IO_OBJECT_NULL;
     bool messages_ = false;
+    SCDynamicStoreRef store_ = nullptr;
 };
 
 } // namespace piano_face

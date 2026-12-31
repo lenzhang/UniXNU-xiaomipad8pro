@@ -3,16 +3,27 @@
 //
 // Face unlock without a camera, a login window or root: the pure decisions of FaceCore.h, then the real FaceService between socket pairs
 // (as the plug-in and Piano Monitor), a fake camera helper and a fake OpenDirectory.
-//   face_host_test DIRECTORY   (with fake_facecam in it)
+//   face_host_test DIRECTORY [CASE]   (with fake_facecam in it)
+//   face_host_test list
 #include <stdio.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <atomic>
 #include <fstream>
 #include <memory>
 #include <set>
 #include <sstream>
 
+// A helper that hangs in the camera's driver: SIGKILL has been sent, and it is not gone.
+static std::atomic<bool> gStuck{false};
+static pid_t reap(pid_t pid, int *status, int options) {
+    while (gStuck) usleep(5000);
+    return waitpid(pid, status, options);
+}
+#define waitpid reap
 #include "../FaceService.h"
+#undef waitpid
 
 using namespace piano_face;
 using piano_unlock::PeerRights;
@@ -164,7 +175,8 @@ static void storage() {
 // ---- the service -------------------------------------------------------------------------------------------------------------------------
 static std::string gDir;
 static std::mutex gFake;
-static std::string gStored, gPassword = "p\"w\\\x01 é", gVault = "owner";
+static std::string gStored, gPassword = "p\"w\\\x01 é", gVault = "owner", gSeal = "1", gConsole = "owner";
+static std::atomic<bool> gHold{false}, gAsked{false};   // OpenDirectory takes its time, and has been asked
 static std::atomic<bool> gLockedOut{false}, gNoDirectory{false};
 static std::atomic<int> gVerified{0}, gChanged{0};
 
@@ -188,6 +200,8 @@ static bool until(double seconds, const std::function<bool()> &f) {
     return true;
 }
 
+static void set(std::string &what, const std::string &to) { std::lock_guard<std::mutex> l(gFake); what = to; }
+
 static Hooks hooks() {
     Hooks h;
     h.helper = gDir + "/fake_facecam";
@@ -196,11 +210,14 @@ static Hooks hooks() {
     h.remove = [] { std::lock_guard<std::mutex> l(gFake); gStored.clear(); };
     h.verify = [](const std::string &u, const std::string &p) {
         ++gVerified;
+        gAsked = true;
+        while (gHold) usleep(2000);
         std::lock_guard<std::mutex> l(gFake);
         return gNoDirectory ? PasswordIs::Unknown : u == "owner" && p == gPassword ? PasswordIs::Right : PasswordIs::Wrong;
     };
     h.lockedOut = [] { return gLockedOut.load(); };
-    h.vaultUser = [](std::string &u) { std::lock_guard<std::mutex> l(gFake); u = gVault; return !u.empty(); };
+    h.vault = [](VaultState &now) { std::lock_guard<std::mutex> l(gFake); now = {gVault, gSeal}; return !gVault.empty(); };
+    h.consoleUser = [] { std::lock_guard<std::mutex> l(gFake); return gConsole; };
     h.changed = [] { ++gChanged; };
     return h;
 }
@@ -212,17 +229,24 @@ static const Caller kOtherApp = {peerRights(501, "/Applications/Other.app/Conten
 
 // One connection: what the service writes, as lines, with the pictures cut out.
 struct Client {
-    int fd = -1;
+    int fd = -1, far = -1;   // the service's end is far
     std::thread server;
     std::string buffer;
     size_t pictures = 0;
 
-    Client(FaceService &s, const Caller &who, const std::string &request) {
+    // AS: the number the service's end gets, as when the last one was closed and its number is free again
+    Client(FaceService &s, const Caller &who, const std::string &request, int as = -1) {
         int pair[2];
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) abort();
         int one = 1;
         for (int f : pair) setsockopt(f, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
         fd = pair[0];
+        if (as >= 0 && pair[1] != as) {
+            if (fd == as) fd = dup(fd);
+            if (dup2(pair[1], as) != as) abort();
+            close(pair[1]), pair[1] = as;
+        }
+        far = pair[1];
         server = std::thread([&s, who, request, f = pair[1]] { if (!s.serve(f, request, who)) abort(); close(f); });
     }
     ~Client() { hangUp(); server.join(); }
@@ -283,9 +307,9 @@ static void service() {
     { Client c(s, {kMonitor.may, false, "owner"}, enrollRequest(gPassword)); CHECK(c.next() == "error" && c.field("error") == "unauthorized"); }
     { Client c(s, kMonitor, enrollRequest("wrong")); CHECK(c.next() == "error" && c.field("error") == "invalid_macos_password"); }
     { Client c(s, {kMonitor.may, true, "guest"}, enrollRequest(gPassword)); CHECK(c.next() == "error" && c.field("error") == "pin_first"); }
-    gVault = "";
+    set(gVault, "");
     { Client c(s, kMonitor, enrollRequest(gPassword)); CHECK(c.next() == "error" && c.field("error") == "pin_first"); }
-    gVault = "owner";
+    set(gVault, "owner");
     CHECK(runs().empty() && gStored.empty());   // none of them turned the camera on
     scene("broken");
     { Client c(s, kMonitor, enrollRequest(gPassword)); CHECK(c.next() == "looking" && c.next() == "error" && c.field("error") == "camera"); }
@@ -460,12 +484,187 @@ static void service() {
     CHECK(again.statusJson() == ",\"faceEnrolled\":false,\"faceReady\":false,\"facePaused\":false");
 }
 
+// ---- whose password it is ----------------------------------------------------------------------------------------------------------------
+static const std::string kReady = ",\"faceEnrolled\":true,\"faceReady\":true,\"facePaused\":false", kNoSecret = ",\"faceEnrolled\":true,\"faceReady\":false,\"facePaused\":false";
+
+// The owner's face is recorded and a PIN was right: a match would unlock.
+struct Armed : FaceService {
+    static Hooks prepared() {
+        set(gStored, serializeTemplates({"owner", {along(0)}}));
+        set(gVault, "owner"), set(gSeal, "1"), set(gConsole, "owner");
+        gHold = gStuck = gLockedOut = false;
+        scene("me");
+        return hooks();
+    }
+    Armed() : FaceService(prepared()) {
+        secretAccepted("owner", gPassword);
+        CHECK(statusJson() == kReady);
+    }
+};
+
+// What ended the password ended it for good: not for the login window that waits, not for a new one, and not when all is as it was before.
+static void ended(FaceService &s, Client &waiting) {
+    CHECK(waiting.next() == "off");
+    set(gVault, "owner"), set(gSeal, "1");
+    const size_t before = runs().size();
+    waiting.tap();
+    CHECK(waiting.next() == "off");
+    wake(s);
+    Client c(s, kWindow, kWait);
+    CHECK(c.next() == "off" && runs().size() == before && s.statusJson() == kNoSecret);
+    s.secretAccepted("owner", gPassword);
+    CHECK(s.statusJson() == kReady);
+}
+template <class What> static void ends(What &&what) {
+    Armed s;
+    s.displayWent(false);
+    Client c(s, kWindow, kWait);
+    CHECK(c.next() == "ready");
+    what(static_cast<FaceService &>(s));
+    ended(s, c);
+}
+static void otherLogin() { ends([](FaceService &s) { s.secretAccepted("guest", "x"); }); }
+static void otherLoginOfVault() { ends([](FaceService &s) { set(gVault, "guest"); s.secretAccepted("guest", "x"); }); }
+static void otherConsole() {
+    ends([](FaceService &s) {
+        s.consoleIs(""), s.consoleIs("owner");   // the login window and the owner end nothing
+        CHECK(s.statusJson() == kReady);
+        s.consoleIs("guest");
+    });
+}
+static void otherOwner() { ends([](FaceService &s) { set(gVault, "guest"); s.vaultChanged(); }); }
+static void otherPin() { ends([](FaceService &s) { set(gSeal, "2"); s.vaultChanged(); }); }
+static void noPin() { ends([](FaceService &s) { set(gVault, ""); s.vaultChanged(); }); }
+static void otherPassword() { ends([](FaceService &s) { s.passwordChanged(); }); }
+static void unannounced() {   // the vault's file is another one and nobody said so
+    for (std::string *what : {&gVault, &gSeal}) {
+        Armed s;
+        wake(s);
+        set(*what, "other");
+        const size_t before = runs().size();
+        Client c(s, kWindow, kWait);
+        CHECK(c.next() == "off" && runs().size() == before);
+        set(gVault, "owner"), set(gSeal, "1");
+        CHECK(s.statusJson() == kNoSecret);
+    }
+}
+static void duringCheck() {   // the check that runs for the last password ends, and does not hold up the login that ended it
+    Armed s;
+    scene("slow");
+    wake(s);
+    Client c(s, kWindow, kWait);
+    CHECK(c.next() == "looking" && until(1, helperAlive));
+    s.secretAccepted("guest", "x");
+    CHECK(until(0.5, [] { return !helperAlive(); }));
+    for (std::string e; (e = c.next(1)) != "closed";) CHECK(e == "off");
+}
+
+// ---- one session ---------------------------------------------------------------------------------------------------------------------------
+// A match, OpenDirectory is slow, and WHAT happens meanwhile: the password goes nowhere.
+template <class What> static void stale(What &&what) {
+    Armed s;
+    wake(s);
+    gAsked = false, gHold = true;
+    Client c(s, kWindow, kWait);
+    CHECK(c.next() == "looking" && until(3, [] { return gAsked.load(); }));
+    what(static_cast<FaceService &>(s), c);
+    gHold = false;
+    if (c.fd >= 0) for (std::string e; (e = c.next(0.5)) != "closed";) CHECK(e != "match");
+}
+static void staleSleep() { stale([](FaceService &s, Client &) { s.willSleep(); }); }
+static void staleDisplay() {
+    stale([](FaceService &s, Client &) { s.displayWent(false); });
+    stale([](FaceService &s, Client &) { scene("nobody"); wake(s); });   // on again: a new look, which sees nobody
+}
+static void staleOther() { stale([](FaceService &s, Client &) { s.secretAccepted("guest", "x"); }); }
+static void staleVault() { stale([](FaceService &, Client &) { set(gSeal, "2"); }); }
+static void staleLockout() { stale([](FaceService &, Client &) { gLockedOut = true; }); gLockedOut = false; }
+static void staleDeleted() { stale([](FaceService &s, Client &) { Client d(s, kMonitor, "{\"cmd\":\"face_delete\"}\n"); CHECK(d.next() == "done"); }); }
+static void staleAge() { stale([](FaceService &, Client &) { usleep((kMatchHoldMs + 100) * 1000); }); }
+static void staleWindow(bool closedFirst) {   // another login window, on a descriptor with the same number
+    std::unique_ptr<Client> next;
+    stale([&](FaceService &s, Client &c) {
+        const int number = c.far;
+        if (closedFirst) {
+            c.hangUp();
+            CHECK(until(2, [&] { return fcntl(number, F_GETFD) < 0; }));   // its own thread closed it; the matching one still has the number
+        }
+        next = std::make_unique<Client>(s, kWindow, kWait, closedFirst ? number : -1);
+        CHECK(next->next() == "ready");
+        gHold = false;
+        for (std::string e; (e = next->next(0.5)) != "closed";) CHECK(e != "match");
+        next.reset();
+    });
+}
+static void staleClosed() { staleWindow(true); }
+static void staleReplaced() { staleWindow(false); }
+
+// ---- a recording is for who began it ---------------------------------------------------------------------------------------------------------
+template <class What> static void switched(What &&what, bool soon) {
+    Armed s;
+    set(gStored, "");
+    scene("enroll");
+    Client c(s, kMonitor, enrollRequest(gPassword));
+    CHECK(c.next() == "looking" && c.next() == "kept");
+    what(static_cast<FaceService &>(s));
+    std::string e;
+    int kept = 1;
+    while ((e = c.next()) == "kept") ++kept;
+    CHECK(e == "error" && c.field("error") == "user_changed" && gStored.empty() && !helperAlive());
+    CHECK(!soon || kept <= 2);
+}
+static void switchedUser() { switched([](FaceService &) { set(gConsole, "guest"); }, false); }
+static void switchedToWindow() { switched([](FaceService &) { set(gConsole, ""); }, false); }
+static void switchedAndBack() { switched([](FaceService &s) { s.consoleIs("guest"), s.consoleIs("owner"); }, true); }   // at once, and not undone
+static void switchedOwner() { switched([](FaceService &) { set(gVault, "guest"); }, false); }
+static void switchedPin() { switched([](FaceService &) { set(gSeal, "2"); }, false); }
+
+// ---- a helper that does not go away ------------------------------------------------------------------------------------------------------------
+static void stuckHelper() {
+    Armed s;
+    scene("stranger");   // the check is over soon, its process is not
+    wake(s);
+    gStuck = true;
+    Client c(s, kWindow, kWait);
+    CHECK(c.next() == "looking" && until(3, helperAlive));
+    usleep(700000);      // ten faces have been seen: the service waits for the helper's end
+    std::atomic<bool> done{false};
+    const uint64_t t0 = nowMs();
+    std::thread pin([&] { s.secretAccepted("owner", gPassword); (void)s.statusJson(); done = true; });
+    const bool free = until(0.5, [&] { return done.load(); });
+    CHECK(free && nowMs() - t0 < 500);
+    pin.join();
+    for (int i = 0; i < 2; ++i) {   // sleep and the display wait a second for the camera, not longer
+        const uint64_t t = nowMs();
+        i ? s.willSleep() : s.displayWent(false);
+        CHECK(nowMs() - t < 1500);
+    }
+    gStuck = false;
+    CHECK(until(2, [] { return !helperAlive(); }));
+}
+
 int main(int argc, char **argv) {
-    if (argc != 2) return 2;
+    if (argc < 2) return 2;
     gDir = argv[1];
+    const bool list = !strcmp(argv[1], "list");   // their names, to run them side by side in folders of their own
     signal(SIGPIPE, SIG_IGN);
-    matching(), limits(), callers(), storage();
-    const int pure = gChecks;
-    service();
-    printf("PASS: face_host_test (%d checks: matching, limits, callers and storage; %d checks: the service with a fake camera)\n", pure, gChecks - pure);
+    const struct { const char *name; void (*run)(); } cases[] = {
+        {"matching", matching}, {"limits", limits}, {"callers", callers}, {"storage", storage}, {"service", service},
+        {"otherLogin", otherLogin}, {"otherLoginOfVault", otherLoginOfVault}, {"otherConsole", otherConsole}, {"otherOwner", otherOwner},
+        {"otherPin", otherPin}, {"noPin", noPin}, {"otherPassword", otherPassword}, {"unannounced", unannounced}, {"duringCheck", duringCheck},
+        {"staleSleep", staleSleep}, {"staleDisplay", staleDisplay}, {"staleOther", staleOther}, {"staleVault", staleVault}, {"staleLockout", staleLockout},
+        {"staleDeleted", staleDeleted}, {"staleAge", staleAge}, {"staleClosed", staleClosed}, {"staleReplaced", staleReplaced},
+        {"switchedUser", switchedUser}, {"switchedToWindow", switchedToWindow}, {"switchedAndBack", switchedAndBack}, {"switchedOwner", switchedOwner},
+        {"switchedPin", switchedPin}, {"stuckHelper", stuckHelper}};
+    int ran = 0;
+    for (const auto &c : cases) {
+        if (argc > 2 && strcmp(argv[2], c.name) != 0) continue;
+        list ? (void)puts(c.name) : c.run();
+        ++ran;
+    }
+    if (list) return 0;
+    if (!ran) return fprintf(stderr, "no case %s\n", argv[2]), 2;
+    printf("PASS: face_host_test (%d cases, %d checks: decisions, storage, and the service with a fake camera)\n", ran, gChecks);
+    fflush(stdout);
+    _exit(0);
 }

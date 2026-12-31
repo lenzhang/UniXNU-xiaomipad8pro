@@ -14,12 +14,16 @@ A third way beside the PIN and the pattern, for the login window that `PianoUnlo
 5. The password goes to `SecurityAgentHelper` alone, on the connection it holds open (`face_wait`). The peer is known by its audit token:
    a program on the sealed system with a system uid.
 6. Recording needs Piano Monitor's path, the console's user, that user's Mac password, and a PIN or pattern of the same account. The path
-   alone is weak (the app is signed ad hoc), so the password is the gate.
-7. The password is not stored a second time. After a PIN, pattern or password it stays in one locked page of the service's memory.
+   alone is weak (the app is signed ad hoc), so the password is the gate. User, owner and vault are compared again when the recording is
+   stored; if somebody else comes to the console before that, it ends and nothing is stored.
+7. The password is not stored a second time. After a PIN, pattern or password it stays in one locked page of the service's memory. It
+   belongs to one account and one state of the vault: another user's login, another owner, a PIN or pattern that is changed or deleted, and
+   a Mac password that turns out to be another one wipe it.
 8. So after a restart the first unlock takes the PIN, the pattern or the password, as on a phone.
 9. Five wrong faces in a row wipe it; the next PIN, pattern or password brings face unlock back. The PIN's lock-out holds for the face too.
 10. A check starts when the display wakes under a waiting login window, or by a tap on the pill; not by locking. Before it is given out,
-    the password is checked with OpenDirectory once more.
+    the password is checked with OpenDirectory once more. A match belongs to one session: sleep, the display going off, a login window
+    that closes or is replaced, and a new or ended password raise a number that is compared right before the send.
 
 Limits (`FaceCore.h`): 4 s, 10 faces, 120 pictures a check; two matching pictures in a row; cosine 0.45 (measured below).
 

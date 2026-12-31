@@ -67,6 +67,12 @@ void storeLockout(const LockoutState &st) {
 piano_face::FaceService *gFace = nullptr;
 constexpr char kFacePath[] = "/private/var/db/piano-unlock/face.json";
 
+std::string accountName(uid_t uid) {
+    struct passwd pw = {}, *found = nullptr;
+    char names[4096];
+    return getpwuid_r(uid, &pw, names, sizeof(names), &found) == 0 && found ? pw.pw_name : "";
+}
+
 piano_face::Hooks faceHooks() {
     using piano_face::PasswordIs;
     piano_face::Hooks h;
@@ -79,11 +85,15 @@ piano_face::Hooks faceHooks() {
         return is == PasswordCheck::Match ? PasswordIs::Right : is == PasswordCheck::Mismatch ? PasswordIs::Wrong : PasswordIs::Unknown;
     };
     h.lockedOut = [] { return !evaluateLockout(currentLockout(), static_cast<int64_t>(std::time(nullptr))).allowed; };
-    h.vaultUser = [](std::string &user) {
+    h.vault = [](piano_face::VaultState &now) {
         VaultEnvelope env;
         if (!loadVault(env) || !(env.pinSlot.enabled || env.patternSlot.enabled)) return false;
-        user = env.username;
+        now = {env.username, json_detail::serializeSlot(env.pinSlot) + json_detail::serializeSlot(env.patternSlot)};
         return true;
+    };
+    h.consoleUser = []() -> std::string {
+        struct stat st = {};
+        return stat("/dev/console", &st) == 0 && st.st_uid >= kFirstPersonUid ? accountName(st.st_uid) : "";
     };
     h.changed = [] { (void)notify_post(kChangedNotifyName); };
     return h;
@@ -399,6 +409,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         recordSuccessfulAuth(lst, now);
         storeLockout(lst);
         os_log(OS_LOG_DEFAULT, "[piano-unlockd] try_boot_autologin OK for user=%{public}s", user.c_str());
+        gFace->consoleIs(user);
 
         return credentialJson(user, plainPass, true);
     }
@@ -479,6 +490,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
         if (!verifyMacOSPassword(env.username, plainPass)) {
             secureZeroString(plainPass);
+            gFace->passwordChanged();
             os_log(OS_LOG_DEFAULT, "[piano-unlockd] Vault decrypted OK but macOS password has changed");
             return "{\"ok\":false,\"error\":\"system_password_changed\",\"forceNativePassword\":true}";
         }
@@ -598,6 +610,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!encOk || !saveVault(env)) {
             return errJson("vault_save_failed");
         }
+        gFace->vaultChanged();
         LockoutState lst = currentLockout();
         recordSuccessfulAuth(lst, now);
         storeLockout(lst);
@@ -735,12 +748,7 @@ void handleClient(int cfd, PeerInfo peer) {
     }
     secureZero(buf, sizeof(buf));
 
-    piano_face::Caller caller = {peer.may, peer.isConsoleUser, ""};
-    if (peer.isConsoleUser) {
-        struct passwd pw = {}, *found = nullptr;
-        char names[4096];
-        if (getpwuid_r(peer.uid, &pw, names, sizeof(names), &found) == 0 && found) caller.username = pw.pw_name;
-    }
+    const piano_face::Caller caller = {peer.may, peer.isConsoleUser, peer.isConsoleUser ? accountName(peer.uid) : ""};
     if (gFace->serve(cfd, req, caller)) {
         secureZeroString(req);
         close(cfd);

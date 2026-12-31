@@ -90,7 +90,7 @@ import SwiftUI
     await model.delete()
     check(model.status?.enrolled == false && model.problem == nil && stored() == nil, "deleted")
 
-    for word in ["invalid_macos_password", "pin_first", "camera", "not_seen", "cancelled", "busy", "not_saved", "unauthorized"] {
+    for word in ["invalid_macos_password", "pin_first", "camera", "not_seen", "cancelled", "user_changed", "busy", "not_saved", "unauthorized"] {
       check(PianoFaceModel.text(word) != PianoFaceModel.text("?"), "a text for \(word)")
     }
     print("PASS: face_tests (\(checks) checks against the real service with a fake camera)")

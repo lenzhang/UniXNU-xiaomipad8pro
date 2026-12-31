@@ -41,14 +41,24 @@ xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 -g -Wall -Wextra -Werror -m
   -framework Cocoa -framework Security -o "$TMP/plugin_host_test"
 "$TMP/plugin_host_test"
 
-# 1c. Face unlock. Each sanitizer has its own folder: the fake camera is told its scene by a file beside it. They run beside the rest.
+# 1c. Face unlock. Each case has its own folder: the fake camera is told its scene by a file beside it. They run beside the rest.
 FACE="$UNLOCK_DIR/Face"
+cat > "$TMP/face-case" <<'EOF'
+#!/bin/sh
+mkdir "$1/$2" && cp "$1/fake_facecam" "$1/$2/" && "$1/face_host_test" "$1/$2" "$2" > "$1/$2/log" 2>&1 && exit 0
+echo "FAIL: face_host_test $1 $2" >&2
+cat "$1/$2/log" >&2
+exit 1
+EOF
 face_host() {
-  mkdir -p "$TMP/face-$1"
-  xcrun --sdk macosx clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -I"$UNLOCK_DIR" "$FACE/tests/fake_facecam.cpp" -o "$TMP/face-$1/fake_facecam"
+  local dir="$TMP/face-$1" names
+  mkdir -p "$dir"
+  xcrun --sdk macosx clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -I"$UNLOCK_DIR" "$FACE/tests/fake_facecam.cpp" -o "$dir/fake_facecam"
   xcrun --sdk macosx clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror "-fsanitize=$1" -fno-sanitize-recover=all -I"$UNLOCK_DIR" \
-    "$FACE/tests/face_host_test.cpp" -o "$TMP/face-$1/face_host_test"
-  "$TMP/face-$1/face_host_test" "$TMP/face-$1"
+    "$FACE/tests/face_host_test.cpp" -o "$dir/face_host_test"
+  names="$("$dir/face_host_test" list)"
+  printf '%s\n' "$names" | xargs -P 4 -n 1 sh "$TMP/face-case" "$dir"
+  echo "PASS: face_host_test ($1: $(printf '%s\n' "$names" | wc -l | tr -d ' ') cases, $(cat "$dir"/*/log | sed -n 's/.*cases, \([0-9]*\) checks.*/\1/p' | paste -sd+ - | bc) checks)"
 }
 face_host address,undefined &
 FACE_ASAN=$!
