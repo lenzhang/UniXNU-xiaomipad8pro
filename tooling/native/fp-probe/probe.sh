@@ -8,7 +8,7 @@
 #   PIANO_MAINT_ARGS   more arguments for maint-shell.py, such as --tablet ADDRESS
 #
 # What the answers mean (exit status, RESULT line):
-#   0  chip id 0x05020231, status 1    The Goodix gf3656 answered. Supply, reset, secure SPI and loading a fingerprint app from outside
+#   0  chip id 0x05050201, status 1    The Goodix gf3656 answered. Supply, reset, secure SPI and loading a fingerprint app from outside
 #                                      Android all work: gfpia is the next question.
 #   1  another id, status 1            SPI ran. 0x00000000 or 0xffffffff: nobody drove the line, so the reader had no supply or stayed in
 #                                      reset (look at "supply on" and gpio73). Any other value: another reader than stock's table says.

@@ -9,6 +9,8 @@
  *   +0x10 u32 only logged, as "cmdlen"; mfp-daemon sends 1                                 [4a68]
  *   answer +0x18 u64 the id; +0x20 u32 1 once an id was read, untouched otherwise          [4b80, 4b84]
  * The handler returns nothing: a failed SPI transfer shows only as status 0.
+ * The id is register 0 of the reader, all four bytes as the wire has them (05 05 02 01), first byte highest; no mask, and stock compares
+ * all 64 bits. gfpia reads the same register as two halves, low half first, and knows it as 0x02010505 (GF3656ZS1).
  * mfp-daemon (CheckSensorID_GOODIX) sends one 56-byte buffer as both request and answer, so the answer starts as the request.
  */
 #ifndef FP_MESSAGE_H
@@ -21,7 +23,7 @@
 #define FPAPP_SHA256 "6269d3c63447469a6fb87167cb509cf646c6c25454d8ec0d3c5c90c840521dd9"
 #define FP_MESSAGE_SIZE 56
 #define FP_COMMAND_GOODIX 1
-#define FP_CHIP_GF3656 0x05020231u   /* mfp-daemon's table: device tree p81_n1_142 -> goodix, gf3656 */
+#define FP_CHIP_GF3656 0x05050201u   /* mfp-daemon's table, key 142: device tree p81_n1_142 -> goodix, gf3656 */
 
 struct fp_message {
     uint8_t id_bytes;

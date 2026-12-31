@@ -17,7 +17,7 @@ HEADER = Path(__file__).resolve().parents[1] / 'fp_message.h'
 INIT, HANDLER = 0x4910, 0x49d0
 STUBS, STACK, HEAP, DATA, END = 0x100000, 0x200000, 0x300000, 0x400000, 0x1ff000
 REGS = [getattr(reg, f'UC_ARM64_REG_X{n}') for n in range(8)]
-CHIP = bytes.fromhex('05020231')
+CHIP = bytes.fromhex('05050201')
 # All that the chip-id command may use: the bus, its chip select, memory, the log and time.
 ALLOWED = {'qsee_spi_open', 'qsee_spi_close', 'qsee_spi_full_duplex', 'qsee_tlmm_get_gpio_id', 'qsee_tlmm_config_gpio_id',
            'qsee_tlmm_select_gpio_id_mode', 'qsee_tlmm_gpio_id_out', 'qsee_tlmm_release_gpio_id', 'qsee_realloc', 'qsee_free',
@@ -104,7 +104,7 @@ def main():
 
     app = App(image)
     answer = app.command(request)
-    assert struct.unpack_from('<Q', answer, 0x18)[0] == 0x05020231 and struct.unpack_from('<I', answer, 0x20)[0] == 1
+    assert struct.unpack_from('<Q', answer, 0x18)[0] == 0x05050201 and struct.unpack_from('<I', answer, 0x20)[0] == 1
     assert answer[:0x18] == request[:0x18] and answer[0x24:] == request[0x24:]
     assert [(bus, sent[0], len(sent)) for bus, sent in app.sent] == [(4, 0xf0, 5), (4, 0xf1, 5)], app.sent
     assert set(app.calls) <= ALLOWED, set(app.calls) - ALLOWED

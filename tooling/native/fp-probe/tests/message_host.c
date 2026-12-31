@@ -16,7 +16,7 @@ int main(void)
 
     CHECK(fp_judge(&a, 56) == FP_NO_READ);                 /* untouched: the SPI open or transfer failed */
     a.status = 1;
-    a.chip_id = 0x05020231;
+    a.chip_id = 0x05050201;
     CHECK(fp_judge(&a, 56) == FP_GF3656);
     CHECK(fp_judge(&a, 0x20) == FP_BAD_ANSWER && fp_judge(&a, 0) == FP_BAD_ANSWER);
     a.chip_id = 0;

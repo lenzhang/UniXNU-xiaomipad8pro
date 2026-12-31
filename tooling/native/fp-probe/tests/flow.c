@@ -209,7 +209,7 @@ int main(void)
 
 #define START "root client open load "
 #define BACK "low off pin-back "
-    expect("the reader answers", 0, START "on low high send " BACK "unload ", "RESULT chip id 0x05020231, status 1");
+    expect("the reader answers", 0, START "on low high send " BACK "unload ", "RESULT chip id 0x05050201, status 1");
     answer_message.chip_id = 0xffffffff;
     expect("another id", 1, START "on low high send " BACK "unload ", "not the expected reader");
     answer_message.chip_id = 0;

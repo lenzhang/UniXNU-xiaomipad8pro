@@ -2,7 +2,11 @@
 
 The first experiment of W-448. It asks the stock trusted app `fpapp` for the reader's chip id from Maintenance Linux
 (`fastboot boot installer.img`), so no kext is needed for the answer. `probe.sh` pushes, runs and pulls the log; what each answer
-means is at its top. **It has not run on a tablet yet.**
+means is at its top.
+
+**It ran on tablet 1 on 2026-12-31 (Linux 7.4.0-rc2-piano113): chip id 0x05050201, status 1, everything put back.** That is the Goodix
+gf3656 of stock's table. The program said "not the expected reader" then because the expected value here was wrong (0x05020231: one
+instruction of mfp-daemon's table was misread); it is corrected. L9 was off before (0 mV), gpio73 an input with pull-down.
 
 It is here and not beside `piano-keyboard-auth` because that daemon's source is in the Linux port's repository and is shipped by it. This is
 a one-time experiment of this repository, pushed into RAM by this repository's `maint-shell.py`, and no image contains it. It links the
