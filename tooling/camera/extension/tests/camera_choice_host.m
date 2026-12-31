@@ -4,6 +4,7 @@
 // first question, so nothing is read from or written to the user's preferences, and no camera is started.
 #define PIANO_CAMERA_DEFAULT_HOST_TEST 1
 #include "../camera-default.m"
+#include "../PianoPreview.m"
 #include <assert.h>
 
 static NSMutableDictionary *store;
@@ -53,6 +54,14 @@ static void put(NSString *key, id value)
   void (^changed)(NSString *, id) = observers[key];
   if (changed) changed(key, value);
 }
+
+// Piano Camera's Front / Rear menu, without a window.
+@interface Menu : NSObject
+@property NSInteger indexOfSelectedItem;
+@end
+@implementation Menu
+- (void)selectItemAtIndex:(NSInteger)index { self.indexOfSelectedItem = index; }
+@end
 
 static NSArray *entry(id device)   // as AVFoundation records it
 {
@@ -117,5 +126,31 @@ int main(void)
     put(historyKey(@"com.apple.PhotoBooth"), entry(front)); assert(opens() == front);
     put(historyKey(@"com.apple.PhotoBooth"), entry(rear)); assert(opens() == rear);
     puts("camera-choice AVFoundation built-in/streamed/switch/chosen-before/chosen-after PASS");
+
+    // Piano Camera (PianoPreview.m) opens with the present default and takes the user's choice after that. AVFoundation is asked for
+    // the camera and answers none, so nothing starts.
+    [store removeAllObjects];
+    for (NSString *key in observers) ((void (^)(NSString *, id))observers[key])(key, nil);
+    __block NSString *asked = nil;
+    replace(AVCaptureDevice.class, "deviceWithUniqueID:", ^id(id s, NSString *identifier) { asked = identifier; return nil; });
+    PianoPreview *preview = [PianoPreview alloc];
+    dispatch_queue_t queue = dispatch_queue_create("preview", DISPATCH_QUEUE_SERIAL);
+    Menu *menu = [Menu new];
+    [preview setValue:queue forKey:@"_queue"]; [preview setValue:[PianoPreviewFrames new] forKey:@"_frames"];
+    [preview setValue:menu forKey:@"_sensor"];
+    NSString *(^shows)(id) = ^NSString *(id sender) {
+      asked = nil; [preview switchCamera:sender];
+      dispatch_sync(queue, ^{});
+      __block BOOL drained = NO; dispatch_async(dispatch_get_main_queue(), ^{ drained = YES; });
+      while (!drained) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+      return asked;
+    };
+    assert([shows(nil) isEqual:PIANO_FRONT_ID] && menu.indexOfSelectedItem == 0);   // never chosen: the front
+    menu.indexOfSelectedItem = 1; assert([shows(menu) isEqual:PIANO_REAR_ID]);
+    streamed(rear); assert(opens() == rear);   // what the running session records: the default of every app without a choice
+    menu.indexOfSelectedItem = 0; assert([shows(nil) isEqual:PIANO_REAR_ID] && menu.indexOfSelectedItem == 1);   // the next launch
+    menu.indexOfSelectedItem = 0; assert([shows(menu) isEqual:PIANO_FRONT_ID]);
+    streamed(front); assert(opens() == front && [shows(nil) isEqual:PIANO_FRONT_ID] && menu.indexOfSelectedItem == 0);
+    puts("camera-choice PianoCamera never-chosen/rear/next-launch/front PASS");
   }
 }

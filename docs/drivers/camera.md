@@ -642,6 +642,19 @@ Research of 2026-11-12 (public documentation and developer reports, sources at t
   camera-default.plist` with `streamed`). No camera starts, and no chosen camera is written. An app whose camera menu does not call
   `setUserPreferredCamera:` (FaceTime: no call found) leaves only a streamed entry, so its earlier rear is switched once as well.
   QuickTime's own saved camera is left alone. `--check` prints AVFoundation's present default and what each app would open.
+- **Piano Camera's Front / Rear menu chooses that default (W-515).** Its picture is an ordinary capture session, so the camera it shows
+  goes first in the streamed list: apps without a chosen camera open it, also after a restart. Until W-515 the app always opened with the
+  front and so made the front the default again; now it opens with the present default (`rearIsDefault`, `PianoPreview.m`). It writes no
+  app's own choice: a camera chosen in Photo Booth's Camera menu stays, and a line under the picture says so. The list is "used last":
+  another app that streams the other camera changes the default as well.
+- **Piano Camera may ask for the camera (W-515).** The host is in the trust cache, and `tccd` gives such a program no Camera prompt
+  ("CS_PLATFORM_BINARY set but not AppleSigned; prompt policy is Deny", 27.x `promptingPolicyForIdentity:`), so its session could not
+  start. The entitlement `com.apple.private.tcc.allow-prompting` = `[kTCCServiceCamera]` lets it ask; the user answers as in any app.
+  Not yet seen on a tablet. The app also reads the extension's state again when it comes back to the front, so the picture and the menu
+  appear after the extension is switched on in Settings (before: only with the next launch).
+- **Both cameras or none (W-515).** `PianoCameraExtension.m` adds the front and the rear without asking a sensor and exits when either
+  is refused, so there is no state with only the rear. A sensor is opened at a stream's start, never at the extension's, and a camera in
+  use elsewhere hides nothing. An app that shows only the rear picture has the rear as its default.
 - **The device.** Names "Front Camera" / "Rear Camera", model "Xiaomi Pad 8 Pro", transport as above, fixed device UUIDs; formats
   `420v`/`420f` and BGRA (QuickTime wanted BGRA listed) at 1280×960 and 1920×1440 (4:3, the sensors' aspect; 1280×720 cropped for
   apps that ask), frame durations 1/30..1/15 s, host-time clock; samples sent with `send(_:discontinuity:hostTimeInNanoseconds:)`

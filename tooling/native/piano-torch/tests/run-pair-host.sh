@@ -25,7 +25,8 @@ priv = driver/'CallerPrivilege.h'
     part('struct Request {','// The temperatures other') +
     part('void temperatureText(', '// ----') +
     part('void logOutcome(', '}  // namespace') +
-    part('void PianoTorch::serve()', 'void PianoTorch::stop(') +
+    part('const char *PianoTorch::surveyHardware()', '// This kext') +
+    part('void PianoTorch::run()', 'void PianoTorch::stop(') +
     s[s.index('IOReturn PianoTorch::setProperties('):])
 for name in ('piano-torch.c', 'piano-torch-client.h'):
     code = (client/name).read_text().replace('#include <IOKit/IOKitLib.h>', '#include "RegistryStandIn.h"')

@@ -49,6 +49,14 @@ static AVCaptureDeviceFormat *nativePreviewFormat(AVCaptureDevice *device)
   return best;
 }
 
+// What an app without a camera of its own opens: AVFoundation's default. A running session puts its camera first in the list that decides
+// it, so the camera shown here is that default, and stays it after a restart (docs/drivers/camera.md, "The default camera").
+static BOOL rearIsDefault(void)
+{
+  NSString *identifier = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo].uniqueID;
+  return identifier && [identifier caseInsensitiveCompare:PIANO_REAR_ID] == NSOrderedSame;
+}
+
 @implementation PianoPreview {
   dispatch_queue_t _queue;
   AVCaptureSession *_session;  // Capture queue only.
@@ -78,17 +86,24 @@ static AVCaptureDeviceFormat *nativePreviewFormat(AVCaptureDevice *device)
   _status = [NSTextField labelWithString:@""];
   _status.lineBreakMode = NSLineBreakByTruncatingMiddle;
   NSStackView *controls = [NSStackView stackViewWithViews:@[_sensor, _photo, _status]];
+  NSTextField *where = [NSTextField wrappingLabelWithString:
+      @"Apps without a camera choice of their own open the camera selected here. Photo Booth keeps its own: change it "
+       "there, in the menu bar under Camera."];
+  where.textColor = NSColor.secondaryLabelColor;
   NSSize size = column.frame.size;
   CGFloat width = size.width - column.edgeInsets.left - column.edgeInsets.right;
   CGFloat height = width * 9 / 16; // Front and hardware preview aspect.
+  where.preferredMaxLayoutWidth = width;
   [column addArrangedSubview:view];
   [column addArrangedSubview:controls];
+  [column addArrangedSubview:where];
   [NSLayoutConstraint activateConstraints:@[
     [view.widthAnchor constraintEqualToConstant:width],
     [view.heightAnchor constraintEqualToConstant:height],
-    [controls.widthAnchor constraintEqualToConstant:width]
+    [controls.widthAnchor constraintEqualToConstant:width],
+    [where.widthAnchor constraintEqualToConstant:width]
   ]];
-  size.height += height + controls.fittingSize.height + 2 * column.spacing;
+  size.height += height + controls.fittingSize.height + where.fittingSize.height + 3 * column.spacing;
   [window setContentSize:size];
   [window center];
   __weak PianoPreview *weakSelf = self;
@@ -120,7 +135,8 @@ static AVCaptureDeviceFormat *nativePreviewFormat(AVCaptureDevice *device)
 - (void)switchCamera:(id)sender
 {
   [self stopWithCompletion:nil];
-  NSString *identifier = _sensor.indexOfSelectedItem ? PIANO_REAR_ID : PIANO_FRONT_ID;
+  // Nobody chose at the start (sender nil): show the present default instead of making the front the default again.
+  const BOOL chosen = sender != nil, chosenRear = _sensor.indexOfSelectedItem == 1;
   _status.stringValue = @"Starting camera…";
   AVCaptureVideoDataOutput *output = [AVCaptureVideoDataOutput new];
   _frames.output = output;
@@ -129,7 +145,11 @@ static AVCaptureDeviceFormat *nativePreviewFormat(AVCaptureDevice *device)
   dispatch_async(_queue, ^{
     @autoreleasepool {
       NSError *error = nil;
-      AVCaptureDevice *device = [AVCaptureDevice deviceWithUniqueID:identifier];
+      const BOOL rear = chosen ? chosenRear : rearIsDefault();
+      if (!chosen) dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_frames.output == output) [self->_sensor selectItemAtIndex:rear];
+      });
+      AVCaptureDevice *device = [AVCaptureDevice deviceWithUniqueID:rear ? PIANO_REAR_ID : PIANO_FRONT_ID];
       AVCaptureDeviceFormat *format = nativePreviewFormat(device);
       AVCaptureDeviceInput *input = format ? [AVCaptureDeviceInput deviceInputWithDevice:device error:&error] : nil;
       AVCaptureSession *session = [AVCaptureSession new];

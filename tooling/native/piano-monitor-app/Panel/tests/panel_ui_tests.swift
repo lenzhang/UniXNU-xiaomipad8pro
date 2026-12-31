@@ -337,11 +337,21 @@ struct PanelUITests {
     store.torchAvailable = true
     store.onSetTorchLevel = light
     s.settle()
-    for (state, said) in [("unavailable: the flash APID belongs to another execution environment", "手电筒芯片没有回应，请重启平板"), ("starting", "手电筒还没有准备好，请稍后再试"),
+    for (state, said) in [("unavailable: the flash APID belongs to another execution environment (owner EE is not 0): the arbiter refuses our writes", "暂不支持这台平板的手电筒，请提交反馈"),
+                          ("unavailable: SUBTYPE is not 0x07: not the four-channel layout this driver knows", "暂不支持这台平板的手电筒，请提交反馈"),
+                          ("unavailable: the flash module is not in the SPMI arbiter's APID map", "暂不支持这台平板的手电筒，请提交反馈"),
+                          ("unavailable: not the SPMI arbiter v7 this driver knows", "暂不支持这台平板的手电筒，请提交反馈"),
+                          ("unavailable: the module did not answer the identity read", "手电筒芯片没有回应，请重启平板"), ("unavailable: no write channel", "手电筒芯片没有回应，请重启平板"),
+                          ("starting", "手电筒还没有准备好，请稍后再试"),
                           ("off (a write or its read-back failed)", "手电筒芯片没有接受命令，请再按一次"), ("off unconfirmed (system sleep)", "手电筒芯片没有接受命令，请再按一次"),
                           ("off (console user changed)", "现在是另一个用户在使用屏幕"),
                           ("off (the module's over-temperature bits)", "手电筒过热，请过几分钟再试"), ("off (a channel's short-circuit bit)", "手电筒芯片报告短路，已关灯"), ("off (system sleep)", "灯没有亮，请再按一次"), ("off (asked)", "灯没有亮，请再按一次")] {
       check(PianoTorchAnswer.problem(result: KERN_SUCCESS, state: state) == said, "\(state): \(PianoTorchAnswer.problem(result: KERN_SUCCESS, state: state))")
+    }
+    // Lit by the registers and dark to the eye: only the chip's open circuit is worth a line
+    check(PianoTorchAnswer.warning(state: "on 100 mA (2 x 50 mA, itarget 9), off in 299 s; the module reports OPEN LOW-SUPPLY") == "已打开，但芯片检测不到灯珠", "open")
+    for state in [nil, "on 100 mA (2 x 50 mA, itarget 9), off in 300 s", "on 100 mA (2 x 50 mA, itarget 9); the module reports CURRENT-LIMIT", "off (asked)"] {
+      check(PianoTorchAnswer.warning(state: state) == nil, state ?? "no state")
     }
     check(PianoTorchAnswer.problem(result: kIOReturnNotPrivileged, state: "off") == "现在是另一个用户在使用屏幕", "privilege")
     check(PianoTorchAnswer.problem(result: kIOReturnUnsupported, state: "unavailable: read-only survey (piano-torch=1)") == "启动参数关掉了手电筒", "boot argument")

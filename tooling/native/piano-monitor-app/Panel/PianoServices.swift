@@ -221,12 +221,12 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     if kr == KERN_SUCCESS { refreshTorchLevel() } else { store.torchProblem = PianoTorchAnswer.problem(result: kr, state: torchState()) }
     changed()
     guard kr == KERN_SUCCESS, milliamps > 0 else { return }
-    // The driver says yes first and lights the lamp then: what is dark after a second had no effect.
+    // The driver says yes first and lights the lamp then, and looks at it once a second: what is dark after that had no effect.
     torchCheck = Task { [weak self] in
-      try? await Task.sleep(for: .seconds(1))
+      try? await Task.sleep(for: .milliseconds(1500))
       guard let self, !Task.isCancelled, torchService != 0 else { return }
       refreshTorchLevel()
-      if torchLevelMa <= 0 { store.torchProblem = PianoTorchAnswer.problem(result: kr, state: torchState()) }
+      store.torchProblem = torchLevelMa > 0 ? PianoTorchAnswer.warning(state: torchState()) : PianoTorchAnswer.problem(result: kr, state: torchState())
       sync()
     }
   }
@@ -335,6 +335,12 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
 enum PianoTorchAnswer {
   static var noDriver: String { PianoL10n.s(en: "The flashlight driver is not running", zh: "手电筒驱动没有运行") }
 
+  /// The current is on, but the chip finds no lamp on it: the driver leaves it on and says so (torch.md, "Guard").
+  static func warning(state: String?) -> String? {
+    guard let state, state.hasPrefix("on "), let told = state.range(of: "the module reports "), state[told.upperBound...].contains("OPEN") else { return nil }
+    return PianoL10n.s(en: "On, but the chip finds no lamp connected", zh: "已打开，但芯片检测不到灯珠")
+  }
+
   static func problem(result: kern_return_t, state: String?) -> String {
     let state = state ?? "starting"
     if result == kIOReturnNotPrivileged || state.contains("console user changed") {
@@ -344,6 +350,10 @@ enum PianoTorchAnswer {
     if state.contains("short-circuit") { return PianoL10n.s(en: "The light's chip reports a short circuit", zh: "手电筒芯片报告短路，已关灯") }
     if state.contains("piano-torch=1") { return PianoL10n.s(en: "Switched off by a boot argument", zh: "启动参数关掉了手电筒") }
     if state.hasPrefix("starting") { return PianoL10n.s(en: "Not ready yet, try again shortly", zh: "手电筒还没有准备好，请稍后再试") }
+    // Another processor's chip, another chip or another layout (PianoTorch's survey): a restart changes none of them.
+    if state.hasPrefix("unavailable"), ["another execution environment", "TYPE is not", "APID map", "arbiter v7"].contains(where: state.contains) {
+      return PianoL10n.s(en: "Not supported on this tablet yet. Send feedback", zh: "暂不支持这台平板的手电筒，请提交反馈")
+    }
     if state.hasPrefix("unavailable") { return PianoL10n.s(en: "The light's chip did not answer. Restart the tablet", zh: "手电筒芯片没有回应，请重启平板") }
     if ["unconfirmed", "failed", "could not be read", "enables differ"].contains(where: state.contains) {
       return PianoL10n.s(en: "The light's chip did not take it. Press again", zh: "手电筒芯片没有接受命令，请再按一次")

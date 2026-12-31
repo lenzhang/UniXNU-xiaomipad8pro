@@ -12,7 +12,8 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g \
 # The same policy against this Mac's own AVFoundation, over stand-in cameras and an in-memory preference store.
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g \
   -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -Wno-multichar -fobjc-arc \
-  camera_choice_host.m -o "$work/camera-choice-host" -framework Foundation -framework AVFoundation
+  camera_choice_host.m -o "$work/camera-choice-host" -framework Foundation -framework AVFoundation -framework AppKit \
+  -framework CoreImage -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework QuartzCore
 "$work/camera-choice-host"
 # Compile the production entry point too; this never runs its app preference writer.
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror \

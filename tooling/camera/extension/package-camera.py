@@ -55,6 +55,9 @@ SANDBOX = "com.apple.security.app-sandbox"
 IOKIT = "com.apple.security.temporary-exception.iokit-user-client-class"
 TRANSPORT = "com.unixnu.piano-camera.client"
 CAMERA = "com.apple.security.device.camera"
+# The host is trust-cached (system-extension.install needs it), so tccd counts it as a platform binary and refuses its Camera prompt
+# ("CS_PLATFORM_BINARY set but not AppleSigned; prompt policy is Deny", 27.x tccd). This lets it ask; the user still answers.
+PROMPT = "com.apple.private.tcc.allow-prompting"
 
 
 def group(team):
@@ -68,7 +71,7 @@ def service(team):
 def entitlements(team):
     members = group(team)
     return {
-        HOST: {INSTALL: True, CAMERA: True, GROUPS: [members]},
+        HOST: {INSTALL: True, CAMERA: True, PROMPT: ["kTCCServiceCamera"], GROUPS: [members]},
         EXT: {SANDBOX: True, GROUPS: [members], IOKIT: ["PianoCameraUserClient"], TRANSPORT: True},
         CAPTURE: {CAMERA: True},
     }

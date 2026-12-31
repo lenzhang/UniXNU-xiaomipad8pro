@@ -171,8 +171,24 @@ static const char *launcher;
 #include <assert.h>
 #include "CameraPreferencesFixture.h"
 #define main pianoCameraMain
+#define PianoPreview TestPreview
 #include "../PianoCameraApp.m"
+#undef PianoPreview
 #undef main
+
+static unsigned previews;
+@implementation TestPreview
+- (instancetype)initWithWindow:(NSWindow *)window { CHECK(window); ++previews; return [super init]; }
+- (void)stopWithCompletion:(dispatch_block_t)completion { completion(); }
+@end
+
+@interface TestExtension : NSObject
+@property BOOL isEnabled, isAwaitingUserApproval, isUninstalling;
+@end
+@implementation TestExtension
+- (NSString *)bundleShortVersion { return @"1.1"; }
+- (NSString *)bundleVersion { return @"2"; }
+@end
 
 int main(void)
 {
@@ -224,10 +240,14 @@ int main(void)
     CHECK(handoffs == 1 && !app.isActive);
     [panel request:(id)panel.request foundProperties:@[]];
     CHECK(panel.state.stringValue.length && window.orders == initial && !app.isActive);
+    CHECK(!panel.request);
     app.active = YES;
     [panel applicationDidBecomeActive:note];
-    CHECK(window.orders == initial + 1);
-    puts("PASS inactive completion and active return");
+    CHECK(window.orders == initial + 1 && submissions == 2);
+    [panel applicationDidBecomeActive:note];   // that read is still open: no second one
+    CHECK(window.orders == initial + 2 && submissions == 2);
+    initial = window.orders - 1;
+    puts("PASS inactive completion and active return, which reads the state again");
 
     window.isMiniaturized = YES;
     window.isVisible = NO;
@@ -240,7 +260,7 @@ int main(void)
     [panel applicationDidBecomeActive:note];
     CHECK(!window.isMiniaturized && window.isVisible && window.orders == initial + 2);
     CHECK(![panel applicationShouldHandleReopen:(id)app hasVisibleWindows:YES]);
-    CHECK(panel.window == window && window.orders == initial + 3 && submissions == 1);
+    CHECK(panel.window == window && window.orders == initial + 3 && submissions == 2);
     CHECK(app.activations == activations);
     puts("PASS minimize and repeated reopen reuse one window");
 
@@ -260,9 +280,11 @@ int main(void)
     [panel activateExtension:nil];
     TestRequest *pending = panel.request;
     NSString *status = panel.state.stringValue;
-    CHECK(submissions == 2 && pending.delegate == panel && !panel.activate.enabled);
+    CHECK(submissions == 3 && pending.delegate == panel && !panel.activate.enabled);
     [panel request:(id)old foundProperties:@[]];
     CHECK([panel.state.stringValue isEqual:status] && !panel.activate.enabled);
+    [panel applicationDidBecomeActive:note];   // back from Settings: the approval's own answer is still to come
+    CHECK(submissions == 3 && panel.request == pending && window.orders == initial + 5);
     [quit.target terminate:quit];
     CHECK(!app.running && !pending.delegate && !panel.request);
     [panel request:(id)pending didFinishWithResult:OSSystemExtensionRequestCompleted];
@@ -270,7 +292,7 @@ int main(void)
     [panel request:(id)pending didFailWithError:[NSError errorWithDomain:@"fixture" code:1 userInfo:nil]];
     [panel request:(id)pending foundProperties:@[]];
     [panel applicationDidBecomeActive:note];
-    CHECK([panel.state.stringValue isEqual:status] && submissions == 2 && window.orders == initial + 4);
+    CHECK([panel.state.stringValue isEqual:status] && submissions == 3 && window.orders == initial + 5);
     puts("PASS Quit with activation pending ignores late callbacks");
 
     launcher = "com.unixnu.PianoCamera";
@@ -289,6 +311,28 @@ int main(void)
     [app terminate:nil];
     CHECK(!pending.delegate && !app.running);
     puts("PASS app launch, close during initial read and last-window termination");
+
+    // The extension is off when the app opens and is switched on in Settings: the camera comes on the return, not on the next launch.
+    CHECK(pianoCameraMain(1, opened) == 0 && app.running);
+    panel = app.delegate;
+    [panel applicationDidFinishLaunching:note];
+    TestExtension *extension = [TestExtension new];
+    [panel request:(id)panel.request foundProperties:(id)@[extension]];
+    CHECK(!previews && !panel.preview);
+    extension.isEnabled = YES;
+    [panel applicationDidBecomeActive:note];
+    CHECK(panel.request);
+    [panel request:(id)panel.request foundProperties:(id)@[extension]];
+    CHECK(previews == 1 && panel.preview);
+    [panel applicationDidBecomeActive:note];
+    CHECK(!panel.request && previews == 1);
+    // A failed request leaves nothing open either.
+    panel.preview = nil;
+    [panel applicationDidBecomeActive:note];
+    [panel request:(id)panel.request didFailWithError:[NSError errorWithDomain:@"fixture" code:1 userInfo:nil]];
+    CHECK(!panel.request);
+    [app terminate:nil];
+    puts("PASS extension switched on in Settings: camera and switch on return");
 
     app = [TestApp new];
     unsigned before = submissions;

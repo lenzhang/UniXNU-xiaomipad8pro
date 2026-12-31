@@ -63,6 +63,14 @@ namespace pianopower {
 constexpr int kOff = 0, kOn = 1, kAckNow = 0;
 bool canceled;
 void cancelSystemSleep(const char *, const char *) { canceled = true; }
+// The tablet the survey finds: this one, unless a test says otherwise.
+struct Arbiter { bool v7; unsigned version, count; };
+struct Apid { int apid; unsigned owner; };
+constexpr int kSpmiCore = 0, kSpmiCoreBytes = 0, kSpmiCnfg = 0, kSpmiCnfgBytes = 0, kSpmiObsv = 0, kSpmiObsvBytes = 0;
+Arbiter foundArbiter{true, 0x70000000, 256};
+Apid foundApid{3, 0};
+Arbiter spmiArbiter(int) { return foundArbiter; }
+Apid spmiFindApid(int, const Arbiter &, unsigned) { return foundApid; }
 }
 struct IOService {
   int ma = 0, notifications = 0;
@@ -71,6 +79,7 @@ struct IOService {
   void setProperty(const char *name, unsigned value, int) { assert(!strcmp(name, kPropertyMa)); ma = value; }
   void setProperty(const char *name, bool value) { assert(!strcmp(name, kPropertyLit)); lit = value; }
   void setProperty(const char *name, const char *value) {
+    if (!strcmp(name, kPropertySurvey)) return;
     assert(!strcmp(name, kPropertyState));
     strlcpy(state, value, sizeof state);
   }
@@ -82,6 +91,8 @@ struct IOService {
   int callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) { return -1; }
 };
 struct PianoTorch : IOService {
+  const char *surveyHardware();
+  void run();
   void serve();
   void offNow(Reason, const char *);
   void systemWillShutdown(IOOptionBits);
@@ -89,6 +100,19 @@ struct PianoTorch : IOService {
   int setProperties(OSObject *);
   int callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *);
 } service;
+bool mapped = true;
+int gCore, gCnfg, gObsv, gChnl, gIo, gChnlIo;
+bool mapRegion(int &, uint64_t, uint64_t) { return mapped; }
+void stage(int, const char *) {}
+pianopower::Arbiter gArbiter;
+pianopower::Apid gApid;
+Survey gSurvey;
+struct { int *io, *chnl, apid; unsigned reads, readFailures; } gPort;
+bool readBus(void *, uint8_t, uint8_t *, unsigned);
+bool writeBus(void *, uint8_t, uint8_t);
+Bus portBus(decltype(gPort) &) { return {nullptr, readBus, writeBus}; }
+void reportSurvey(const Survey &) {}
+void summary(const Survey &, const char *, char *out, unsigned) { *out = 0; }
 #include "service.inc"
 
 void dispatch(bool guard = false) {
@@ -152,6 +176,37 @@ int main() {
   CHECK(gArgs.level == 2);
   gArgs.level = 2; // Exercise even an older default-disabled handler.
   gLock = &locked;
+  gPowerJoined = true;
+  // A tablet whose light this driver cannot reach says so. Until W-515 the first three left "starting" for ever and no property.
+  const auto survey = [](const char *said) {
+    service.state[0] = 0;
+    try { service.run(); } catch (Asleep &) { IOLockUnlock(gLock); }
+    CHECK(!gReady && strstr(service.state, said) == service.state && !strcmp(service.state, gState) && writes.empty());
+    CHECK(panel(1) == kIOReturnNotReady);
+  };
+  caller = &alice;
+  mapped = false;
+  survey("unavailable: the SPMI arbiter windows do not map");
+  mapped = true;
+  pianopower::foundArbiter.v7 = false;
+  survey("unavailable: not the SPMI arbiter v7");
+  pianopower::foundArbiter.v7 = true;
+  pianopower::foundApid.apid = -1;
+  survey("unavailable: the flash module is not in the SPMI arbiter's APID map");
+  pianopower::foundApid = {3, 1};
+  regs[kRegType] = kTypeFlash;
+  regs[kRegSubtype] = kSubtype4ch;
+  survey("unavailable: the flash APID belongs to another execution environment");
+  pianopower::foundApid.owner = 0;
+  regs[kRegSubtype] = 0x06;
+  survey("unavailable: SUBTYPE is not 0x07");
+  regs[kRegType] = 0;
+  survey("unavailable: TYPE is not 0x18");
+  gStopping = true;
+  service.state[0] = 0;
+  service.run();
+  CHECK(!service.state[0]);
+  gStopping = false;
   gReady = true;
   gTorch.configure({nullptr, readBus, writeBus}, 400);
   caller = &bob;
@@ -199,7 +254,7 @@ int main() {
   regs[kRegIntRtSts] = 1;
   writes.clear();
   dispatch(true);
-  CHECK(service.ma == 300 && writes.empty());
+  CHECK(service.ma == 300 && writes.empty() && strstr(service.state, "; the module reports OPEN"));   // the tile's word for it
   regs[kRegStatus1] |= 1;
   dispatch(true);
   checkOff();

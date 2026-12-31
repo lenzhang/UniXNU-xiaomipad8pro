@@ -204,9 +204,12 @@ static BOOL saveAntiBanding(NSNumber *number)
   [window makeKeyAndOrderFront:nil];
 }
 
+// Back from Settings the extension may be on: without this the camera and its switch came only with the next launch. An open request
+// (an activation that waits for the approval) is left alone; its answer reads the state itself.
 - (void)applicationDidBecomeActive:(NSNotification *)note
 {
   [self restoreWindow];
+  if (self.window && !self.preview && !self.request) [self readState];
 }
 
 - (void)windowDidEndSheet:(NSNotification *)note
@@ -264,6 +267,7 @@ static BOOL saveAntiBanding(NSNumber *number)
 - (void)request:(OSSystemExtensionRequest *)request didFinishWithResult:(OSSystemExtensionRequestResult)result
 {
   if (!self.window || request != self.request) return;
+  self.request = nil;
   self.activate.enabled = YES;
   if (result == OSSystemExtensionRequestCompleted) [self readState];
   else [self show:@"The extension will be active after a restart."];
@@ -272,6 +276,7 @@ static BOOL saveAntiBanding(NSNumber *number)
 - (void)request:(OSSystemExtensionRequest *)request didFailWithError:(NSError *)error
 {
   if (!self.window || request != self.request) return;
+  self.request = nil;
   self.activate.enabled = YES;
   [self show:[NSString stringWithFormat:@"The request failed: %@ %ld (%@).", error.domain, (long)error.code, error.localizedDescription]];
 }
@@ -279,6 +284,7 @@ static BOOL saveAntiBanding(NSNumber *number)
 - (void)request:(OSSystemExtensionRequest *)request foundProperties:(NSArray<OSSystemExtensionProperties *> *)properties
 {
   if (!self.window || request != self.request) return;
+  self.request = nil;
   if (!properties.count) {
     [self show:@"The camera extension is not installed yet. Activate it to add the cameras."];
     return;

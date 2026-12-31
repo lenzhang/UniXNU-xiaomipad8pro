@@ -311,7 +311,7 @@ class PianoTorch : public IOService {
   OSDeclareDefaultStructors(PianoTorch)
   bool ownsLock_ = false;
   void run();
-  bool surveyHardware();
+  const char *surveyHardware();
   void serve();
   void offNow(Reason why, const char *what);
   static void thread(void *self, wait_result_t);
@@ -398,34 +398,35 @@ void PianoTorch::thread(void *self, wait_result_t)
   thread_terminate(current_thread());
 }
 
-bool PianoTorch::surveyHardware()
+// Null once the module's registers are read, else why they cannot be.
+const char *PianoTorch::surveyHardware()
 {
   stage(1, "SPMI: the arbiter and the flash module's APID (read only)");
   using namespace pianopower;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
       !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes)) {
     stage(-1, "the SPMI arbiter windows do not map");
-    return false;
+    return "the SPMI arbiter windows do not map";
   }
   gArbiter = spmiArbiter(gIo);
   if (!gArbiter.v7) {
     note("spmi: arbiter version %#x, %u APIDs: not the v7 layout", gArbiter.version, gArbiter.count);
     stage(-1, "not the SPMI arbiter v7; nothing read");
-    return false;
+    return "not the SPMI arbiter v7 this driver knows";
   }
   gApid = spmiFindApid(gIo, gArbiter, kPpid);
   note("spmi: arbiter %#x, %u APIDs; flash PPID %#x: APID %d, owner EE %u%s", gArbiter.version, gArbiter.count, kPpid, gApid.apid,
        gApid.owner, gApid.apid < 0 ? " (NOT in the map)" : gApid.owner == 0 ? " (this processor: writes possible)" : " (another EE: our writes would be refused)");
   if (gApid.apid < 0) {
     stage(-1, "the flash module is not in the APID map");
-    return false;
+    return "the flash module is not in the SPMI arbiter's APID map";
   }
   gPort.io = &gIo;
   gPort.apid = gApid.apid;
 
   stage(2, "the flash module's registers over the observer channel (read only)");
   gSurvey = survey(portBus(gPort));
-  return true;
+  return nullptr;
 }
 
 // This kext's one SPMI lock, on the shared words with its tag (PianoSpmi.h declares it: under -fapple-kext the header's `inline`
@@ -436,9 +437,12 @@ void PianoTorch::run()
 {
   IOLockLock(gLock);
   while (!gStopping && !gTorch.operational()) IOLockSleep(gLock, &gReq, THREAD_UNINT);
-  const bool surveyed = !gStopping && surveyHardware();
+  const bool stopping = gStopping;
+  const char *missing = stopping ? nullptr : surveyHardware();
+  if (missing) snprintf(gState, sizeof gState, "unavailable: %s", missing);
   IOLockUnlock(gLock);
-  if (!surveyed) return;
+  if (missing) publishState(this);
+  if (stopping || missing) return;
   reportSurvey(gSurvey);
   const char *refusal = writeRefusal(gSurvey, gApid.apid, gApid.owner);
   if (!refusal && gArgs.level >= 2 && !gPowerJoined) refusal = "could not register for synchronous power-off";
