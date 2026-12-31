@@ -974,6 +974,22 @@ dest = "/usr/local/libexec/piano-mic-probe"
 mode = "0755"
 
 [[unit]]
+name = "piano-pen-pair"
+about = "pairs the Focus Pen on the tablet's charger and names the first missing step to a working pen (tooling/native/piano-pen-pair/README.md): status | scan | pair | system; signed ad hoc with com.apple.private.tcc.allow = [kTCCServiceBluetoothAlways], so AMFI runs it only once its CDHash is in the boot's trust cache"
+default_on = true
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-pen-pair/build.sh", "image", "out/piano-pen-pair"]
+output = "out/piano-pen-pair/piano-pen-pair"
+inputs = ["tooling/native/piano-pen-pair/build.sh", "tooling/native/piano-pen-pair/piano-pen-pair.m",
+          "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-pen-pair/PenLog.h",
+          "tooling/native/piano-pen-pair/PenSystem.h", "tooling/native/piano-pen-pair/PenRun.h",
+          "tooling/native/piano-pen-pair/PenWindow.h", "tooling/native/piano-pen-pair/image.entitlements"]
+dest = "/usr/local/bin/piano-pen-pair"
+mode = "0755"
+
+[[unit]]
 name = "piano-bt-probe"
 about = "Bluetooth from a shell: --status, --power 0|1, --scan SECONDS, --paired, --pair ADDR, --connect ADDR, --unpair ADDR, --le-connect NAME-OR-ID, --tone HZ SECONDS [ADDR], and the test-peer modes (docs/drivers/bluetooth.md 8.9 and 8.10); signed ad hoc with com.apple.private.tcc.allow = [kTCCServiceBluetoothAlways, kTCCServiceListenEvent], so AMFI runs it only once its CDHash is in the boot's trust cache"
 default_on = true

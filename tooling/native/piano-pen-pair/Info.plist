@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleDisplayName</key><string>Piano Pen Pair</string>
+	<key>CFBundleExecutable</key><string>piano-pen-pair</string>
+	<key>CFBundleIdentifier</key><string>com.unixnu.piano.pen.pair</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>Piano Pen Pair</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>1.1.1</string>
+	<key>CFBundleVersion</key><string>3</string>
+	<key>LSMinimumSystemVersion</key><string>14.0</string>
+	<key>NSBluetoothAlwaysUsageDescription</key><string>Finds and pairs the pen that lies on this tablet's charger.</string>
+</dict>
+</plist>

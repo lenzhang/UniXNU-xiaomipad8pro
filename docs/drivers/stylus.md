@@ -52,7 +52,7 @@ In this order; stop at the first line that fails.
 |---|---|---|
 | `piano-pen status` with no pen | `scan off`, fingers as before | `frames not reported`: the new kext is not loaded |
 | Start log | no line `this unit's calibration has no numbers for it` | the calibration file needs the pen's numbers (`extract-thp-calibration.py` of piano's Ubuntu) |
-| Pair the pen in System Settings, Bluetooth | `bluetooth connected`, `scan on`; the log has `pen: scan on taken` | connected but `PianoPenReports` absent: read the pen's report map in `ioreg` and compare the IDs above |
+| No cable, the pen on the edge; System Settings, Bluetooth, or, when it lists no pen, `piano-pen-pair pair` ([README](../../tooling/native/piano-pen-pair/README.md)) | `bluetooth connected`, `scan on`; the log has `pen: scan on taken` | connected but `PianoPenReports` absent: read the pen's report map in `ioreg` and compare the IDs above |
 | Hover, then tap the same corner with a finger and the pen | both in the same corner | mirrored: the orientation rule above is wrong for this panel |
 | Lean the pen right, then towards you, in a drawing app | the brush leans with it, in all four rotations | exchanged axes: the tilt rule above is wrong |
 | Press lightly, then hard | a thin, then a thick line | `penframes` counts but no press: no force report arrives |
