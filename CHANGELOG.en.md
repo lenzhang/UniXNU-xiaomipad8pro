@@ -7,6 +7,10 @@ Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions 
 
 ## [Unreleased]
 
+## [v1.3.4] — 2026-12-31
+
+Smoother, and made for fingers; every user should update (see [docs/release-notes/v1.3.4.en.md](docs/release-notes/v1.3.4.en.md)). The GPU driver is still DirectMetal `v1.3.3`.
+
 - **Piano Monitor has a new interface made for fingers (`W-445`)**: the panel keeps six large buttons (trackpad mode, auto-rotate, on-screen keyboard, refresh rate, keep display on, flashlight) and one line on how the tablet is. They answer the touch at once and show the state that was read back; keyboard and refresh rate are chosen from full rows inside the panel, not from a small menu. Everything else is in one window, "All Settings", with eight pages: Touch Lock; Touch & Keyboard; Display & Flashlight; Battery & Speed; Cover & Power Key; Start a System; Updates & Help; Menu Bar. It opens in front of everything, also of System Settings and a full screen app. When the tablet is hot, the panel says in one sentence what it does about it. The old panel, the gear menu and the separate touch lock window are gone. **Verified on the tablet** (12-31).
 - **Touch lock settings that explain themselves (`W-445`)**: the top says which ways to unlock are on, with one switch for all of them; "Prefer the macOS lock screen" is now a choice between the tablet lock screen and the macOS lock screen; that automatic login ends is said before anything is set. **Host only, pending tablet verification**.
 - **The "Cover & Power Button" page in System Settings is gone (`W-445`)**: it stayed blank when opened a second time, because of how macOS loads settings pages of the old kind. Its choices are now a page of Piano Monitor and keep their values; an update removes the old page. **Verified on the tablet** (12-31).
