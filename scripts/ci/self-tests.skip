@@ -76,6 +76,7 @@ package/PianoPower/PenCharger/tests/pen_worker_host.cpp # SUITE: package/PianoPo
 package/PianoPower/PenCharger/tests/pin_wake_host.cpp  # SUITE: package/PianoPower/PenCharger/tests/run-pen-host.sh
 package/PianoPower/tests/ports_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/power_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/scm_waitq_host.c            # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/pps_buck_hv2_audit_host.cpp # HEADER: PianoMca.c includes the generated PianoFwSets.h (see fwset_mca_host.cpp); run by package/PianoPower/tests/run-charge-host.sh
 package/PianoPower/tests/trace_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/ubuntu_charge_host.cpp      # SUITE: package/PianoPower/tests/run-charge-host.sh

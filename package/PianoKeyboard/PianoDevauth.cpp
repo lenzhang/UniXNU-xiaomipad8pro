@@ -80,6 +80,7 @@ void toPoc(const void *start, size_t length)   // clean and invalidate
 Sm8750Scm gScm;
 PIANO_SCM_KERNEL_LOCK(gScmShared, PianoScmTagKeyboard, "PianoKeyboard");
 void scmLock(void *) { piano_scm_kernel_take(&gScmShared); }
+int scmTryLock(void *) { return piano_scm_kernel_try(&gScmShared); }
 void scmUnlock(void *) { piano_scm_kernel_give(&gScmShared); }
 void scmAlive(void *) { piano_scm_lock_beat(&gScmShared.lock); }
 void scmLog(void *, const char *event, const Sm8750SmcResult *r)
@@ -278,7 +279,7 @@ bool probe()
   // queue would not do: another caller's call may have to sleep as well.
   uint32_t queues = 0, intid = 0;
   if (Sm8750ScmWaitqInfo(&gScm, &queues, &intid, nullptr) != Sm8750ScmOk) queues = 0;
-  Sm8750ScmSetLimit(&gScm, kCallLimitUs, queues >= 2);
+  Sm8750ScmSetLimit(&gScm, kCallLimitUs, queues >= 2 ? scmTryLock : nullptr);
   IOLockLock(gLock);
   gStatus.queues = queues;
   IOLockUnlock(gLock);

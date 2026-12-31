@@ -28,8 +28,8 @@ TESTS = {
 KERNEL_HEADERS = ['IOKit/IOLib.h', 'IOKit/IOBufferMemoryDescriptor.h', 'kern/clock.h', 'kern/thread.h', 'libkern/libkern.h']
 
 
-# As in the kernel, both copies of Sm8750Scm.c count the wakes in one array.
-SHARED_WAKES = '-DSM8750_SCM_SHARED_WAKES'
+# As in the kernel, both copies of Sm8750Scm.c use one set of wait queues.
+SHARED_WAITQ = '-DSM8750_SCM_SHARED_WAITQ'
 
 
 def compile_one(source, out, extra=()):
@@ -46,7 +46,7 @@ def main():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('')
         for name, sources in TESTS.items():
-            objects = [compile_one(s, Path(tmp) / f'{name}.{s.name}.o', [SHARED_WAKES] if 'service' in name else []) for s in [HERE / name, *sources]]
+            objects = [compile_one(s, Path(tmp) / f'{name}.{s.name}.o', [SHARED_WAITQ] if 'service' in name else []) for s in [HERE / name, *sources]]
             binary = Path(tmp) / name.replace('.', '-')
             subprocess.run([os.environ.get('CXX', 'c++'), '-fsanitize=address,undefined', *objects, '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True)

@@ -99,6 +99,25 @@ static void testTakeGive()
   piano_scm_lock_give(nullptr);   // no crash
 }
 
+// Taking it without a wait: free, or our own already; another kext's is left alone at once.
+static void testTry()
+{
+  volatile uint32_t word = 0;
+  Model a(&word, PianoScmTagA830), k(&word, PianoScmTagKeyboard);
+  CHECK(piano_scm_lock_try(&k.lock) == 1 && word == PianoScmTagKeyboard && k.lock.holds == 1 && k.lock.takes == 1 && k.held == 1);
+  CHECK(piano_scm_lock_try(&k.lock) == 1 && k.lock.holds == 2 && k.held == 1 && k.lock.takes == 1);
+  CHECK(piano_scm_lock_try(&a.lock) == 0 && word == PianoScmTagKeyboard && !a.lock.holds && !a.held && !a.lock.contended);
+  piano_scm_lock_give(&k.lock);
+  piano_scm_lock_give(&k.lock);
+  CHECK(word == 0 && k.held == 0 && k.heldOff == 1 && !k.lock.unbalanced);
+  CHECK(piano_scm_lock_take(&a.lock) == PianoScmLockOk && piano_scm_lock_try(&k.lock) == 0 && word == PianoScmTagA830);
+  piano_scm_lock_give(&a.lock);
+  CHECK(!k.slept && !a.slept && k.events.empty() && a.events.empty() && !k.mutexDepth && !k.heldUnlocked);
+  PianoScmLock bad = k.lock;
+  bad.tag = 0;
+  CHECK(!piano_scm_lock_try(nullptr) && !piano_scm_lock_try(&bad) && word == 0);
+}
+
 // The optional held callback: 1 on the kext's first hold, 0 on its last give, both under the hold mutex; nested holds only count;
 // a lost give after a takeover still releases the old holder's hold; a take that still finds its own tag holds once; NULL works.
 static void testHeld()
@@ -345,6 +364,7 @@ static void testThreads()
 int main()
 {
   testTakeGive();
+  testTry();
   testHeld();
   testWait();
   testBound();

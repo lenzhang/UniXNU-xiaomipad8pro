@@ -207,7 +207,7 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P
   --library-prefix __ZN10IOHIDEvent16temperatureEvent --library-prefix __ZN10IOHIDEvent10powerEvent \
   --library-prefix _piano_log_verbose \
   --library-prefix _native_ufs_part_ --library-prefix _sm8750_scm_owner --library-prefix _sm8750_scm_beat \
-  --library-prefix _sm8750_scm_bridged --library-prefix _sm8750_scm_wakes \
+  --library-prefix _sm8750_scm_bridged --library-prefix _sm8750_scm_waitq \
   --library-prefix _piano_spmi_words \
   --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbBcm \
   --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhAdspIcc | cut -c1-160 >&2

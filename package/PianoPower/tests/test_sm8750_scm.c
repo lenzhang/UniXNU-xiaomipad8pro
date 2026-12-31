@@ -41,7 +41,7 @@ struct Model {
     uint64_t now;
     uint32_t smc_cost_us;
     int held, max_held, locks;
-    int parked;              /* Sm8750ScmSetLimit with park: the wait of a parked call runs without the lock */
+    int parked;              /* Sm8750ScmSetLimit with a trylock: the wait of a parked call runs without the lock */
     uint32_t lock_cost_us;   /* time another holder keeps us waiting */
     int lockless;            /* ops without lock/unlock: the caller serialises, nothing to check */
     int refuse_at;           /* the smc op fails (cannot issue) at this SMC (1-based), 0 = never */
@@ -159,6 +159,12 @@ static void model_lock(void *cookie)
     m->locks++;
     if (m->held > m->max_held)
         m->max_held = m->held;
+}
+
+static int model_trylock(void *cookie)
+{
+    model_lock(cookie);
+    return 1;
 }
 
 static void model_unlock(void *cookie)
@@ -1256,20 +1262,20 @@ int main(void)
     {
         m = interrupted_script(&model, 0, 1000);
         m->lock_cost_us = 60000;                /* the wait for the lock does not count */
-        Sm8750ScmSetLimit(&g_scm, 50000, 0);
+        Sm8750ScmSetLimit(&g_scm, 50000, NULL);
         s = Sm8750ScmPasMemSetup(&g_scm, 13, 0x9d200000, 0x1900000, &r);
         CHECK(s == Sm8750ScmTimeout && r.status == Sm8750ScmTimeout && r.interrupted == 50 && m->held == 0, "limit: %d after %u", s,
               r.interrupted);
         m = interrupted_script(&model, 40, 1000);
         m->lock_cost_us = 60000;
-        Sm8750ScmSetLimit(&g_scm, 50000, 0);
+        Sm8750ScmSetLimit(&g_scm, 50000, NULL);
         CHECK(Sm8750ScmPasMemSetup(&g_scm, 13, 0x9d200000, 0x1900000, &r) == Sm8750ScmOk, "a call within the limit: %d", r.status);
     }
     /* A wait-queue sleep without a wake: the same, with the lock held or (parked) free during the wait. */
     for (int park = 0; park < 2; park++) {
         m = reset(&model);
         m->parked = park;
-        Sm8750ScmSetLimit(&g_scm, 50000, park);
+        Sm8750ScmSetLimit(&g_scm, 50000, park ? model_trylock : NULL);
         answer(expect(m, 0x42000205, 1, 13, 0, 0, 0), Sm8750ScmX0WaitqSleep, 1, 0x77, 0);
         answer(expect(m, 0xc2002403, 0, 0, 0, 0, 0), -1, 0, 0, 0)->repeat = 1;
         s = Sm8750ScmPasAuthAndReset(&g_scm, 13, &r);
@@ -1281,7 +1287,7 @@ int main(void)
     m = reset(&model);
     m->parked = 1;
     m->lock_cost_us = 60000;
-    Sm8750ScmSetLimit(&g_scm, 50000, 1);
+    Sm8750ScmSetLimit(&g_scm, 50000, model_trylock);
     for (unsigned i = 0; i < 2; i++) {
         answer(i ? expect(m, 0x42002402, 1, 0x77, 0, 0, 0) : expect(m, 0x42000205, 1, 13, 0, 0, 0), Sm8750ScmX0WaitqSleep, 1, 0x77, 0);
         answer(expect(m, 0xc2002403, 0, 0, 0, 0, 0), 0, 1, Sm8750ScmWakeOne, 0);

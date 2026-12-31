@@ -64,10 +64,10 @@ int main()
 
   // No answer: nobody may believe in the old mode. The next enable makes no second call, and a buffer needs a bridge that is made.
   w.enableX0 = 1;
-  Sm8750ScmSetLimit(&scm, 1000, 0);
+  Sm8750ScmSetLimit(&scm, 1000, nullptr);
   assert(piano_scm_bridge_enable(&scm, &sm8750_scm_bridged, &r) == -1 && r.status == Sm8750ScmTimeout);
   assert(sm8750_scm_bridged == PianoScmBridgeUnknown);
-  Sm8750ScmSetLimit(&scm, 0, 0);
+  Sm8750ScmSetLimit(&scm, 0, nullptr);
   w.enableX0 = 0;
   const unsigned unanswered = w.enables;
   assert(piano_scm_bridge_enable(&scm, &sm8750_scm_bridged, &r) == -1 && w.enables == unanswered);
@@ -119,9 +119,9 @@ int main()
   assert(!around());
   w.remove = 0;
   w.removeX0 = 1;                                                                                 // or never answers
-  Sm8750ScmSetLimit(&scm, 1000, 0);
+  Sm8750ScmSetLimit(&scm, 1000, nullptr);
   assert(!around());
-  Sm8750ScmSetLimit(&scm, 0, 0);
+  Sm8750ScmSetLimit(&scm, 0, nullptr);
   w.removeX0 = 0;
   w.handle = 0;                                                                                   // a bridge that cannot be named
   assert(!around() && called);

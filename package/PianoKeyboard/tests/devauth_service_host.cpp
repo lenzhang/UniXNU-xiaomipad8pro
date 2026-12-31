@@ -18,7 +18,7 @@ using namespace pianodevauth;
 std::atomic<unsigned> hostSleptMs, hostAllocations, hostFailAllocation, hostFailData;
 std::atomic<long> hostHeap;
 volatile uint32_t sm8750_scm_owner, sm8750_scm_beat, sm8750_scm_bridged;
-uint32_t sm8750_scm_wakes[Sm8750ScmWaitqContexts];   // PianoA830's, one for all kexts
+Sm8750ScmWaitq sm8750_scm_waitq;   // PianoA830's, one for all kexts
 static std::atomic<int> latencyHolds;
 int piano_cpuidle_latency_hold(uint32_t) { return ++latencyHolds; }
 void piano_cpuidle_latency_release(int) { --latencyHolds; }
@@ -84,6 +84,7 @@ static struct {
   unsigned sleepInvoke = 0;       // the 1-based invocation that sleeps in a wait queue
   unsigned stuckInvoke = 0;       // the one that is INTERRUPTED for ever
   std::atomic<unsigned> asleep{0}, wake{0};   // a call is parked; its wake waits to be fetched by GET_WQ_CTX
+  std::atomic<unsigned> gpuAsleep{0};         // PianoA830's call: 1 asleep, 2 resumed
   std::atomic<bool> handlerFirst{false};      // only a caller with a cookie, PianoA830's, is told
   unsigned resumed = 0;
   uint64_t after = 0;             // x1 of the parked call's answer
@@ -175,7 +176,7 @@ static void answer(const uint8_t *o)
   world.phase = 0;
 }
 
-constexpr uint32_t kSleepingCall = 0x55, kSleepQueue = 1;
+constexpr uint32_t kSleepingCall = 0x55, kGpuCall = 0x66, kSleepQueue = 1;
 extern "C" int hostSmc(void *cookie, uint64_t x[8])
 {
   if (uint32_t(x[0]) == 0xc2002404) { x[0] = 0; x[1] = world.queues; x[2] = 994; x[3] = 0; return 0; }
@@ -184,7 +185,14 @@ extern "C" int hostSmc(void *cookie, uint64_t x[8])
     x[0] = 0; x[1] = kSleepQueue; x[2] = wake; x[3] = 0;
     return 0;
   }
-  CHECK(sm8750_scm_owner == PianoScmTagKeyboard && latencyHolds == 1);
+  if (cookie) {   // PianoA830's own call: it sleeps once in the same queue
+    CHECK(sm8750_scm_owner == PianoScmTagA830 && latencyHolds == 1);
+    if (uint32_t(x[0]) == 0x42002402) { CHECK(x[2] == kGpuCall && world.gpuAsleep == 1); world.gpuAsleep = 2; x[0] = x[1] = 0; return 0; }
+    x[0] = 2; x[1] = kSleepQueue; x[2] = kGpuCall;
+    world.gpuAsleep = 1;
+    return 0;
+  }
+  CHECK((sm8750_scm_owner == PianoScmTagKeyboard || (sm8750_scm_owner == PianoScmTagA830 && world.gpuAsleep == 1)) && latencyHolds == 1);
   const uint32_t fid = uint32_t(x[0]);
   const uint64_t info = x[1], a = x[2], b = x[3], c = x[4], d = x[5];
   x[0] = x[1] = x[2] = x[3] = 0;
@@ -396,6 +404,7 @@ static void bridgesUnanswered()   // no answer: the others are told that the mod
 // ---- a secure call that sleeps or never ends, and PianoA830 beside it ----
 extern "C" void gpu_Sm8750ScmInit(Sm8750Scm *, const Sm8750ScmOps *);
 extern "C" void gpu_Sm8750ScmWaitqIrq(void *);
+extern "C" Sm8750ScmStatus gpu_Sm8750ScmGpuInitRegs(Sm8750Scm *, uint32_t, Sm8750SmcResult *);
 static Sm8750Scm gGpu;
 static PIANO_SCM_KERNEL_LOCK(gGpuLock, PianoScmTagA830, "PianoA830");
 static const Sm8750ScmOps kGpuOps = {&gGpu, hostSmc, nowUs, sleepUs, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
@@ -423,6 +432,36 @@ static void sleepingCall()   // a load that sleeps: the lock is free, and the wa
   CHECK(settle() == AuthService::ready && world.resumed == 1 && status().queues == 2 && !status().abandoned);
   ask(1, true);
   EVENTUALLY(status().parked == 1);
+}
+static void gpuTake(void *) { CHECK(piano_scm_kernel_take(&gGpuLock) == PianoScmLockOk); }
+static void gpuGive(void *) { piano_scm_kernel_give(&gGpuLock); }
+static void *gpuSleeper(void *answer)
+{
+  *static_cast<Sm8750ScmStatus *>(answer) = gpu_Sm8750ScmGpuInitRegs(&gGpu, 9, nullptr);
+  return nullptr;
+}
+static void sleepingBesideTheGpu()   // both asleep in one queue, the GPU's with the lock held: the first wake is the keyboard's, and its load
+{                                    // goes on to the end under the GPU's hold; the second is the GPU's
+  static Sm8750ScmOps ops = kGpuOps;
+  ops.lock = gpuTake, ops.unlock = gpuGive;
+  gpu_Sm8750ScmInit(&gGpu, &ops);
+  world.sleepInvoke = 5;
+  CHECK(start(woke, &gWakes));
+  EVENTUALLY(world.asleep == 1 && !sm8750_scm_owner);
+  pthread_t gpu;
+  Sm8750ScmStatus done = Sm8750ScmError;
+  CHECK(!pthread_create(&gpu, nullptr, gpuSleeper, &done));
+  EVENTUALLY(world.gpuAsleep == 1);
+  usleep(20000);
+  world.wake = Sm8750ScmWakeOne;
+  gpu_Sm8750ScmWaitqIrq(&gGpu);
+  CHECK(settle() == AuthService::ready && world.resumed == 1 && !status().abandoned);
+  CHECK(world.gpuAsleep == 1 && sm8750_scm_owner == PianoScmTagA830);
+  world.wake = Sm8750ScmWakeOne;
+  gpu_Sm8750ScmWaitqIrq(&gGpu);
+  CHECK(!pthread_join(gpu, nullptr) && done == Sm8750ScmOk && world.gpuAsleep == 2);
+  EVENTUALLY(!sm8750_scm_owner && !latencyHolds);
+  ask(1, true);
 }
 static void lostWakeOf(uint32_t queues)
 {
@@ -487,7 +526,7 @@ int main()
       {"tokens", tokens}, {"the second partition", secondPartition}, {"no SHM bridges", noBridges}, {"late disk", readErrors},
       {"dead disk, then a new start", readErrorsForLong}, {"no application", noApplication}, {"no object calls", noObjectCalls},
       {"no memory, then a new start", noMemory}, {"a bridge refused", bridgeRefused}, {"one slot unreadable", oneSlotUnreadable}, {"an empty slot", emptySlot},
-      {"bridges refused", bridgesRefused}, {"no answer to the bridge enable", bridgesUnanswered}, {"a call that sleeps", sleepingCall},
+      {"bridges refused", bridgesRefused}, {"no answer to the bridge enable", bridgesUnanswered}, {"a call that sleeps", sleepingCall}, {"asleep beside the GPU", sleepingBesideTheGpu},
       {"a lost wake", lostWake}, {"a lost wake, one queue", lostWakeOneQueue}, {"a call that never ends", stuckCall}, {"load fails", loadFails},
       {"token call fails", tokenCallFails}};
   unsigned failed = 0;

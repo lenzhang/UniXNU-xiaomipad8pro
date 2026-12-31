@@ -136,33 +136,140 @@ static void bump(uint32_t *p)
     __atomic_fetch_add(p, 1, __ATOMIC_RELEASE);
 }
 
-/* Every wake of the boot, whoever fetched it. GET_WQ_CTX hands a wake to one caller only, and each kext has an Sm8750Scm of its own:
- * PianoA830's handler of INTID 994 fetches at once, the others poll (the line has one handler). A waiter looks here, so a wake
- * another one fetched still ends its wait. This file is compiled into each kext, so the counters must be one array of the whole
- * kernel, PianoA830's beside the lock's words (board/PianoA830.cpp): with a copy in each kext a wake that PianoA830's handler took
- * was lost to every other kext's parked call, for ever. */
-#if defined(KERNEL) || defined(SM8750_SCM_SHARED_WAKES)
-extern uint32_t sm8750_scm_wakes[Sm8750ScmWaitqContexts];
-#define all_wakes sm8750_scm_wakes
+/* The wait queues of the secure world as all kexts see them. This file is compiled into each kext, and GET_WQ_CTX tells a wake once, to
+ * whoever asks first (PianoA830's handler of INTID 994, or a polling waiter), so the state is one object of the whole kernel, PianoA830's
+ * beside the lock's words (board/PianoA830.cpp).
+ * A queue is one word, changed by compare-exchange only, so the interrupt handler needs no lock. A call that goes to sleep draws a
+ * ticket. WAKE_ONE serves the oldest ticket still waiting, WAKE_ALL all of them (complete and complete_all in Qualcomm's
+ * scm_waitq_flag_handler). A call that gives up marks its ticket gone, and a later wake skips it. A wake that finds nobody asleep is
+ * for the call that is in the secure world just now, if any: there is one at most (the lock or its loan), and it compares `early` with
+ * the value from before its SMC. Nobody else ever looks at that wake. */
+#if defined(KERNEL) || defined(SM8750_SCM_SHARED_WAITQ)
+extern Sm8750ScmWaitq sm8750_scm_waitq;
+#define wait_queues sm8750_scm_waitq
 #else
-static uint32_t all_wakes[Sm8750ScmWaitqContexts];
+static Sm8750ScmWaitq wait_queues;
 #endif
+
+typedef union {
+    uint64_t word;
+    struct {
+        uint16_t next, served;   /* tickets: [served, next) wait; the one at served is never gone */
+        uint16_t early;          /* counts the wakes that found nobody asleep, and every WAKE_ALL */
+        uint16_t gone;           /* bit i: ticket served + i gave up */
+    };
+} Queue;
+_Static_assert(sizeof(Queue) == sizeof(uint64_t), "a queue is one atomic word");
+enum { QueueTickets = 16, LoanNone = 0, LoanOffered = 1, LoanTaken = 2 };
+
+static Queue queue_load(uint32_t context)
+{
+    return (Queue){.word = __atomic_load_n(&wait_queues.queue[context], __ATOMIC_ACQUIRE)};
+}
+
+/* On failure *was is the present value. */
+static int queue_change(uint32_t context, Queue *was, Queue now)
+{
+    return __atomic_compare_exchange_n(&wait_queues.queue[context], &was->word, now.word, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static void queue_skip_gone(Queue *q)
+{
+    for (; q->gone & 1; q->gone >>= 1)
+        q->served++;
+}
+
+static void queue_wake(uint32_t context, int all)
+{
+    Queue was = queue_load(context), now;
+    do {
+        now = was;
+        if (all) {
+            now.served = now.next;
+            now.gone = 0;
+            now.early++;
+        } else if (now.served == now.next) {
+            now.early++;
+        } else {
+            now.served++;
+            now.gone >>= 1;
+            queue_skip_gone(&now);
+        }
+    } while (!queue_change(context, &was, now));
+}
+
+/* 1: asleep, with a ticket. 0: the wake came first. -1: no ticket left (each Sm8750Scm has one call at a time, and there are five). */
+static int queue_join(uint32_t context, uint16_t early, uint16_t *ticket)
+{
+    Queue was = queue_load(context), now;
+    do {
+        if (was.early != early)
+            return 0;
+        if ((uint16_t)(was.next - was.served) >= QueueTickets)
+            return -1;
+        now = was;
+        *ticket = now.next++;
+    } while (!queue_change(context, &was, now));
+    return 1;
+}
+
+static int queue_served(Queue q, uint16_t ticket)
+{
+    return (int16_t)(uint16_t)(q.served - ticket) > 0;
+}
+
+/* The sleeper gives up. Nonzero: a wake was given to it before that, and nobody else will get it, so the call must go on. */
+static int queue_leave(uint32_t context, uint16_t ticket)
+{
+    Queue was = queue_load(context), now;
+    do {
+        if (queue_served(was, ticket))
+            return 1;
+        now = was;
+        now.gone |= (uint16_t)(1u << (uint16_t)(ticket - now.served));
+        queue_skip_gone(&now);
+    } while (!queue_change(context, &was, now));
+    return 0;
+}
 
 static int ops_valid(const Sm8750ScmOps *ops)
 {
     return ops && ops->smc && ops->now_us && ops->sleep_us && !ops->lock == !ops->unlock && !ops->wait == !ops->wake;
 }
 
-static void lock(const Sm8750Scm *scm)
+static int loan_change(uint32_t from, uint32_t to)
 {
-    if (scm->ops->lock)
-        scm->ops->lock(scm->ops->cookie);
+    return __atomic_compare_exchange_n(&wait_queues.loan, &from, to, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
-static void unlock(const Sm8750Scm *scm)
+/* The right to enter the secure world: the lock, or for a caller with a trylock (Sm8750ScmSetLimit) also the loan of a holder that is
+ * asleep in a wait queue. That holder may be waiting for the very call this caller has to resume or answer: with the lock alone both
+ * would wait for ever. Past Sm8750ScmLockTryUs the plain lock decides (it takes over from a holder that shows no life). */
+static void lock(Sm8750Scm *scm)
 {
-    if (scm->ops->unlock)
+    const Sm8750ScmOps *ops = scm->ops;
+    if (scm->trylock)
+        for (uint32_t waited = 0; waited < Sm8750ScmLockTryUs; waited += Sm8750ScmWaitqPollUs) {
+            if (scm->trylock(ops->cookie))
+                return;
+            if (loan_change(LoanOffered, LoanTaken)) {
+                scm->borrowed = 1;
+                return;
+            }
+            ops->sleep_us(ops->cookie, Sm8750ScmWaitqPollUs);
+        }
+    if (ops->lock)
+        ops->lock(ops->cookie);
+}
+
+static void unlock(Sm8750Scm *scm)
+{
+    if (scm->borrowed) {
+        scm->borrowed = 0;
+        (void)loan_change(LoanTaken, LoanOffered);
+    } else if (scm->ops->unlock) {
         scm->ops->unlock(scm->ops->cookie);
+    }
 }
 
 /* One request plus its INTERRUPTED continuations (Linux __scm_smc_do_quirk): x0 = 1 and the returned x6,
@@ -243,12 +350,12 @@ static void note_wake(Sm8750Scm *scm, uint32_t context, uint32_t flags)
     else if (context >= Sm8750ScmWaitqContexts)
         bump(&scm->wq_bad_ctx);
     else {
-        bump(&all_wakes[context]);
+        queue_wake(context, flags == Sm8750ScmWakeAll);
         bump(&scm->wakes[context]);
     }
 }
 
-/* GET_WQ_CTX (fast) until nothing more is pending, bumping the woken contexts. A failing or empty
+/* GET_WQ_CTX (fast) until nothing more is pending, passing each wake on. A failing or empty
  * GET_WQ_CTX only counts as an error. Returns nonzero if an SMC could not be issued. */
 static __attribute__((noinline)) int drain_wq(Sm8750Scm *scm, Sm8750SmcResult *r)
 {
@@ -269,16 +376,15 @@ static __attribute__((noinline)) int drain_wq(Sm8750Scm *scm, Sm8750SmcResult *r
     return 0;
 }
 
-/* Sleep until the wait-queue context we were parked on has been woken (Linux
+/* Sleep until a wake of the wait queue is ours (our ticket is served; Linux
  * qcom_scm_wait_for_wq_completion waits without a timeout), by the interrupt handler or by polling GET_WQ_CTX
- * ourselves. No deadline: it keeps waiting until the context is woken. With the interrupt attached we poll only
+ * ourselves. No deadline: it keeps waiting until then. With the interrupt attached we poll only
  * once the wait is Sm8750ScmWaitqIrqGraceUs old: an attach that succeeded does not prove that INTID 994 is
  * delivered, and a lost edge is never repeated. GET_WQ_CTX from both sides is safe: every wake it reports is
- * counted once, by whoever fetched it, also in another Sm8750Scm (all_wakes). At ages of Sm8750ScmDefaultBudgetUs
+ * passed on once, by whoever fetched it, also in another Sm8750Scm (sm8750_scm_waitq). At ages of Sm8750ScmDefaultBudgetUs
  * and doubling it calls ops->log(SM8750_SCM_EVENT_WAITQ_STALL, r) with the wait's age and poll count; it does not
  * end the call. Only until (Sm8750ScmSetLimit; 0: none) does. */
-static Sm8750ScmStatus wait_wake(Sm8750Scm *scm, uint32_t context, const uint32_t seen[Sm8750ScmWaitqContexts],
-                                 Sm8750SmcResult *r, uint64_t until)
+static Sm8750ScmStatus wait_wake(Sm8750Scm *scm, uint32_t context, uint16_t ticket, Sm8750SmcResult *r, uint64_t until)
 {
     const Sm8750ScmOps *ops = scm->ops;
     const int interrupt = load32(&scm->irq_attached) && ops->wait;
@@ -289,7 +395,7 @@ static Sm8750ScmStatus wait_wake(Sm8750Scm *scm, uint32_t context, const uint32_
     for (;;) {
         if (ops->alive)
             ops->alive(ops->cookie);
-        if (load32(&all_wakes[context]) != seen[context])
+        if (queue_served(queue_load(context), ticket))
             return Sm8750ScmOk;
         const uint64_t age = ops->now_us(ops->cookie) - start;
         if (age >= stall_age) {
@@ -309,12 +415,12 @@ static Sm8750ScmStatus wait_wake(Sm8750Scm *scm, uint32_t context, const uint32_
             polls++;
             scm->polls++;
             if (drain_wq(scm, r))
-                return Sm8750ScmIoError;
-            if (load32(&all_wakes[context]) != seen[context])
+                return queue_leave(context, ticket) ? Sm8750ScmOk : Sm8750ScmIoError;
+            if (queue_served(queue_load(context), ticket))
                 return Sm8750ScmOk;
         }
         if (until && start + age >= until)
-            return Sm8750ScmTimeout;
+            return queue_leave(context, ticket) ? Sm8750ScmOk : Sm8750ScmTimeout;
         if (interrupt)
             ops->wait(ops->cookie, scm->wakes, Sm8750ScmWaitqPollUs);
         else
@@ -322,18 +428,28 @@ static Sm8750ScmStatus wait_wake(Sm8750Scm *scm, uint32_t context, const uint32_
     }
 }
 
-/* The wait of a parked call. With scm->park the lock is given back for its length (Sm8750ScmSetLimit), and taken again before the
- * resume; the time that takes is another caller's and does not count against the limit. */
-static Sm8750ScmStatus wait_wq(Sm8750Scm *scm, uint32_t context, const uint32_t seen[Sm8750ScmWaitqContexts],
-                               Sm8750SmcResult *r, uint64_t *until)
+/* The wait of a sleeping call: draw a ticket while nobody else can be in the secure world, then let others in for the length of the sleep.
+ * With a trylock (Sm8750ScmSetLimit) the lock is given back. Every other caller keeps it, since it may be inside a sequence, and only
+ * lends it to those with a trylock. Getting it back is another caller's time and does not count against the limit. */
+static Sm8750ScmStatus wait_wq(Sm8750Scm *scm, uint32_t context, uint16_t early, Sm8750SmcResult *r, uint64_t *until)
 {
     const Sm8750ScmOps *ops = scm->ops;
-    if (!scm->park)
-        return wait_wake(scm, context, seen, r, *until);
-    unlock(scm);
-    const Sm8750ScmStatus s = wait_wake(scm, context, seen, r, *until);
+    uint16_t ticket = 0;
+    const int asleep = queue_join(context, early, &ticket);
+    if (asleep <= 0)
+        return asleep ? Sm8750ScmWaitqError : Sm8750ScmOk;
+    const int lend = !scm->trylock && ops->lock;
+    if (scm->trylock)
+        unlock(scm);
+    else if (lend)
+        (void)loan_change(LoanNone, LoanOffered);
+    const Sm8750ScmStatus s = wait_wake(scm, context, ticket, r, *until);
     const uint64_t before = ops->now_us(ops->cookie);
-    lock(scm);
+    if (scm->trylock)
+        lock(scm);
+    else if (lend)
+        while (!loan_change(LoanOffered, LoanNone))   /* no beat: a borrower that never comes back is a dead holder to the others */
+            ops->sleep_us(ops->cookie, Sm8750ScmWaitqPollUs);
     if (*until)
         *until += ops->now_us(ops->cookie) - before;
     return s;
@@ -344,13 +460,13 @@ static Sm8750ScmStatus wait_wq(Sm8750Scm *scm, uint32_t context, const uint32_t 
 static __attribute__((noinline)) Sm8750ScmStatus attempt(Sm8750Scm *scm, const uint64_t request[8], Sm8750SmcResult *r)
 {
     uint64_t current[8], regs[8];
-    uint32_t seen[Sm8750ScmWaitqContexts];
+    uint16_t early[Sm8750ScmWaitqContexts];
     uint64_t until = scm->limit_us ? scm->ops->now_us(scm->ops->cookie) + scm->limit_us : 0;   /* the lock is held: its wait is over */
     for (unsigned i = 0; i < 8; i++)
         current[i] = request[i];
     for (;;) {
         for (unsigned i = 0; i < Sm8750ScmWaitqContexts; i++)
-            seen[i] = load32(&all_wakes[i]);
+            early[i] = queue_load(i).early;
         Sm8750ScmStatus s = smc_quirk(scm, current, regs, r, 0, 1, until);
         if (s)
             return s;
@@ -368,7 +484,7 @@ static __attribute__((noinline)) Sm8750ScmStatus attempt(Sm8750Scm *scm, const u
                 scm->ops->log(scm->ops->cookie, SM8750_SCM_EVENT_WAITQ_CTX, r);
             return Sm8750ScmWaitqError;
         }
-        if ((s = wait_wq(scm, r->wq_ctx, seen, r, &until)))
+        if ((s = wait_wq(scm, r->wq_ctx, early[r->wq_ctx], r, &until)))
             return s;
         const uint64_t resume[8] = {SM8750_SCM_WAITQ_RESUME, SM8750_SCM_ARGS(1, 0, 0, 0, 0), r->call_ctx};
         for (unsigned i = 0; i < 8; i++)
@@ -456,12 +572,12 @@ void Sm8750ScmInit(Sm8750Scm *scm, const Sm8750ScmOps *ops)
     scm->budget_us = Sm8750ScmDefaultBudgetUs;
 }
 
-void Sm8750ScmSetLimit(Sm8750Scm *scm, uint32_t limit_us, int park)
+void Sm8750ScmSetLimit(Sm8750Scm *scm, uint32_t limit_us, int (*trylock)(void *cookie))
 {
     if (!scm)
         return;
     scm->limit_us = limit_us;
-    scm->park = park && scm->ops && scm->ops->unlock;
+    scm->trylock = scm->ops && scm->ops->lock ? trylock : NULL;
 }
 
 void Sm8750ScmSetIrqAttached(Sm8750Scm *scm, int attached)
