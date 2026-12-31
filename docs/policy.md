@@ -581,7 +581,7 @@ clock (`nowMs` 0) gets today's rule. Line: `power key: short press (N ms), displ
 the press began (motion, the cover, a key): a wake key only wakes`. Host test: `settingsPowerKeyWakeKey`.
 
 **Automatic brightness (`AutomaticBrightness`, claude/sensors-b3; host-tested, not run on the tablet).** A fourth choice in the same
-plist, `on` (default) / `off`, the "Brightness" group of the pane. It is not a PianoPolicy sysctl: the daemon compares it with
+plist, `on` (default) / `off`, Piano Monitor's "Brightness" group. It is not a PianoPolicy sysctl: the daemon compares it with
 PianoBacklight's `piano-backlight-auto-requested` and, only where they differ, sets `piano-backlight-auto` (1/0) on the PianoBacklight
 service as root (`IORegistryEntrySetCFProperties`, the property `piano-brightness-control --auto` uses). `on` against a driver in
 automatic mode (every boot's default) writes nothing, so a plist without the key, or with `on`, leaves today's behaviour untouched. The
@@ -596,20 +596,14 @@ and after how long, is the owner's setting in System Settings › Lock Screen ("
 `com.apple.screensaver` `askForPassword`, `askForPasswordDelay`). The daemon does not read or write it. Until 2026-12-09 it wrote
 `askForPassword = 1` and `askForPasswordDelay = 0` for the console user at every start, apply, login and key press while the key choice
 was displayOff (`launchctl asuser UID sudo -u #UID defaults write`), which put "immediately" back over the owner's own choice (for
-example "after 5 minutes") at the next boot. The pane always said "Locking follows Lock Screen settings", and its button opens that pane.
+example "after 5 minutes") at the next boot. Piano Monitor says "Locking follows Lock Screen settings", and its button opens that page.
 A tablet updated from an earlier layer keeps the values the old daemon wrote last: they are ordinary preferences now, and the owner
 changes them once in System Settings if they are not what they want. `piano-power-settings --check` prints `console_uid` and no
 `screen_lock` line any more. Host test: `run-power-settings-host.sh` section 2 (the installed build carries neither `/usr/bin/defaults`
 nor the domain nor its two keys) and section 4 (a start, a login, four applies and a key press with uid 501 logged in and the key on
 displayOff: pmset alone, no Lock Screen line in the daemon's log).
 
-**The pane is fat arm64e+arm64, the app is staged (combined13).** On the tablet, System Settings refused the arm64-only
-`PianoTablet.prefPane` (`legacyLoader-arm64`: `dlopen(...PianoTablet) ... incompatible architecture (have 'arm64', need 'arm64e')`).
-`configs/userland.toml` now builds the pane's Mach-O for both architectures (`arch = "arm64e+arm64"`: `stage.py` compiles each
-slice, `lipo -create`, one ad hoc `codesign` over the fat file; `trust = false`, a fat file has no single CDHash; the pane already ran
-outside the trust cache). The fallback app (same view, arm64) is no longer planned: `/Applications/PianoTabletSettings.app`, shown as
-"Piano Tablet Settings" through its bundle display name (the staging path rules allow no space in a file name). It talks to the same
-daemon, so the settings are reachable even if 27.3 refuses third-party arm64e code in the legacy loader as well.
+**The settings moved into Piano Monitor (W-445).** Open **Piano Monitor > 所有设置 > 合盖与电源键** (English: **All Settings > Cover & Power Key**). Apple's legacy preference-pane host showed the old page the first time and left it blank on a return visit, so the pane and its fallback app are retired. The `piano-power-settings` daemon and its Mach service are unchanged.
 
 ### 14. Scheduled wakes: the PM settings controller (2026-11-29, `piano-sleep-sched=1`; host-tested, not run on the tablet)
 

@@ -58,7 +58,12 @@ import userland_seed  # noqa: E402
 
 PAGE = 4096
 EM_AARCH64 = 183
-RETIRED_APPS = ('PianoTabletSettings.app', 'PianoRemote.app', 'PianoCameraCapture.app')
+RETIRED_APPS = (
+    '/Applications/PianoTabletSettings.app',
+    '/Applications/PianoRemote.app',
+    '/Applications/PianoCameraCapture.app',
+    '/Library/PreferencePanes/PianoTablet.prefPane',
+)
 MANDATORY_BINS = (
     'bin/piano-self-image',
     'bin/installer-server',
@@ -699,10 +704,9 @@ def gate_g5_userland_camera_wallpaper_sip(rel):
                         elif sha256_bytes(files[staged][0]) != sha:
                             problems.append(f'manifest.tsv {unit} ({dest}) sha256 {sha} != staged file digest')
 
-                for app in RETIRED_APPS:
-                    prefix = f'/Applications/{app}'
+                for prefix in RETIRED_APPS:
                     if any(d == prefix or d.startswith(prefix + '/') for d in active_dests):
-                        problems.append(f'retired white-icon app {app} is still staged under /Applications (W-378)')
+                        problems.append(f'retired desktop bundle {prefix} is still staged (W-378/W-445)')
 
                 required_dests = (
                     '/usr/local/libexec/piano-camera-activate',

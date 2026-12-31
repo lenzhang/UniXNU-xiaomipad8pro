@@ -185,11 +185,14 @@ def make_userland_package(
             make_signed_macho('piano-esp-fat'),
         ))
     if include_retired_app:
-        staged_entries.append((
-            'piano-legacy', 'files/PianoTabletSettings',
-            '/Applications/PianoTabletSettings.app/Contents/MacOS/PianoTabletSettings',
-            '0755', b'retired',
-        ))
+        staged_entries.extend([
+            ('piano-legacy', 'files/PianoTabletSettings',
+             '/Applications/PianoTabletSettings.app/Contents/MacOS/PianoTabletSettings',
+             '0755', b'retired'),
+            ('piano-tablet-settings-pane', 'files/piano-tablet-settings-pane/PianoTablet',
+             '/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet',
+             '0755', b'retired'),
+        ])
 
     if broken_fd9_lock:
         install_body = b'#!/bin/sh\n/usr/local/bin/piano-update housekeeping --delayed >/dev/null 2>&1 &\nexit 0\n'
@@ -593,6 +596,7 @@ class RehearseReleaseTest(unittest.TestCase):
         self.assertTrue(any('PIANO_TOUCH_INVERT_Y' in p for p in g3_problems), g3_problems)
         self.assertTrue(any('check-gpu-abi-match' in p for p in g4_problems), g4_problems)
         self.assertTrue(any('PianoTabletSettings.app' in p for p in g5_problems), g5_problems)
+        self.assertTrue(any('PianoTablet.prefPane' in p for p in g5_problems), g5_problems)
         self.assertTrue(any('piano-esp-fat' in p for p in g5_problems), g5_problems)
         self.assertTrue(any('exec 9>&-' in p for p in g5_problems), g5_problems)
         self.assertTrue(any('UFS 4.0 EFI' in p for p in g5_problems), g5_problems)
