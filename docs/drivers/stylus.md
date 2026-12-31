@@ -1,7 +1,10 @@
 # Xiaomi Focus Pen / M80p
 
 PianoTouch takes the pen in macOS as a graphics tablet: hover, pressure, tilt, both side buttons. Written 2026-12-27 on the host;
-**not yet run on a tablet** (the first run is in "First run on the tablet"). The analysis of 2026-11-27 below is the background.
+basic cursor, click, drag, palm rejection, and lower-button right-click were verified on a CSOT tablet running **UniXNU v1.3.2 C2**
+with `piano-touch-khz=19200` on 2026-12-31 (see [SPI bus rate and first CSOT hardware verification](#spi-bus-rate-piano-touch-khz19200-and-first-csot-hardware-verification)).
+Pressure linearity, tilt angles, all rotations, sleep/wake, long-term stability, BOE panels, and live runs on `v1.3.3`/`v1.3.4` remain unverified.
+The analysis of 2026-11-27 below is the background.
 
 ## How it works
 
@@ -58,6 +61,64 @@ In this order; stop at the first line that fails.
 | Press lightly, then hard | a thin, then a thick line | `penframes` counts but no press: no force report arrives |
 | Write with the hand on the glass | no touch, no scroll | note whether the finger frames go on during the pen's |
 | Close the cover, open it; sleep and wake; dock and lift | no press stays down, the pen works again | the last `pen:` lines of the log |
+
+## SPI bus rate (`piano-touch-khz=19200`) and first CSOT hardware verification
+
+### Root cause
+
+`PianoTouch` defaults to `piano-touch-khz=9600` (`GENI divider 2` on the 19.2 MHz SE2 clock). At 9.6 MHz a frame read averages
+**5.236 ms** (`max 8744 us`), which is longer than the ~4.17 ms period of 240 Hz active-stylus scanning. On a CSOT tablet with the
+M80p pen active, that produced `checksum BAD` bursts, SRAM firmware reloads, and zero decoded type-29 packets.
+
+Setting `piano-touch-khz=19200` selects `GENI divider 1` and runs the NT36532E **SPI bus** at 19.2 MHz (this is the touch-controller
+SPI clock, **not** the display refresh rate), cutting mean frame read time to **2.409 ms** (`max 3545 us`).
+
+### Configuration and 9.6 MHz fallback
+
+- The kernel already accepts `piano-touch-khz=1000..19200` (`package/PianoTouch/PianoTouch.cpp`).
+- `configs/profiles/piano-120hz-v2.toml` already includes `"piano-touch-khz=19200"`.
+- The driver's built-in fallback default intentionally remains `9600` because `geniUp()` (step 3) configures the SPI divider before
+  `firmware()` (step 5) reads `GPIO100` (`kLcdId`, panel vendor), and **BOE panels have not yet been verified at 19.2 MHz**.
+- **Fallback**: omit `piano-touch-khz` or pass `piano-touch-khz=9600` to return to the 9.6 MHz bus rate.
+
+To inspect SPI clock, loopback, per-minute checksum/reload deltas, and type-29 counters without printing coordinates or Bluetooth
+addresses, run `python3 tooling/native/piano-pen/pen-spi-log.py <kernel.log>`.
+
+### CSOT hardware test results (2026-12-31, UniXNU v1.3.2 C2)
+
+Test setup: Xiaomi Pad 8 Pro (`piano`), **CSOT** panel, Xiaomi Focus Pen **M80p**, **UniXNU v1.3.2 C2**, macOS 27 Build `26C91`,
+`PianoPenPair v1.1.2`. These measurements are from `v1.3.2 C2`, **not** a live run of `v1.3.3` or `v1.3.4`.
+
+- Verified working: `SPI 19200000 Hz wanted, GENI divider 1 -> 19200000 Hz`, loopback `64/64`, firmware download and calibration,
+  Bluetooth auto-reconnect, HID takeover, hover cursor, click, drag, palm rejection, lower side button right-click, and finger
+  recovery after lifting the pen.
+- Finger-only phase (~5 min): 146 downs / 146 ups, 15,020 touch reports, 0 report errors.
+- Pen-active phase (through `686 s`): 196 finger downs / 194 ups / 2 cancels (unbalanced 0), 16,084 total touch reports, 0 errors.
+- Per-minute sanitized counters: [`data/stylus-csot-spi-19200-20261231.csv`](data/stylus-csot-spi-19200-20261231.csv).
+
+| Metric | 9.6 MHz baseline (6893 s) | 19.2 MHz run (686 s) |
+| --- | ---: | ---: |
+| Mean read time since boot | 5.236 ms | 2.409 ms |
+| Max read time since boot | 8.744 ms | 3.545 ms |
+| Outer checksum bad (cumulative) | 917 | 1 (none added in 386–686 s) |
+| Total firmware reloads (cumulative) | 29 | 1 (pre-pen by 86 s; +0 during pen test) |
+| Type-29 packets | 0 | 15,559 |
+| Valid / invalid type-29 packets | — | 15,552 / 7 (99.955% valid) |
+| Effective pen position frames | 0 | 10,678 |
+| Pen 100 ms timeouts | — | 0 |
+| Longest in-range frame gap | — | 9 ms |
+
+Methodology caveats:
+- The 9.6 MHz and 19.2 MHz runs came from separate boots and different sampling durations (6893 s vs 686 s), not identical
+  side-by-side strokes; the results support SPI read latency as a key factor but do not isolate it as the sole cause.
+- When USB is plugged in while the pen is docked, `PianoPenCharger` can remain in `wait-ready` (`attached=0`), leaving `scan_on=1`.
+
+### Not yet verified & known observations
+
+- **Not yet verified**: pressure curve linearity, tilt angles, all four screen rotations, long sleep/wake cycles, long-term
+  stability, **BOE** panel compatibility, and live hardware execution on `v1.3.3`/`v1.3.4`.
+- **Known driver observation**: `PianoPenReports::start()` does not call `registerService()`, so `ioreg` shows the active service
+  as `!registered` and `IOServiceGetMatchingService("PianoPenReports")` misses it (affecting `piano-pen status`).
 
 ---
 

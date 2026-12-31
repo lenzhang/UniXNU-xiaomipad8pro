@@ -222,7 +222,7 @@ settings replace the defaults of our personality in them (measured: `Clicking = 
 | `piano-touch=N` | 2 (the daily line; `pianoboot::kDefaultTouchLevel`) | 0: inert (probe declines, nothing mapped); 1: steps 1-7, statistics and contacts in the log, nothing for macOS; 2: the same plus the native touch screen, every finger a touch of it (§17). At 2 positions are not logged (taps on an on-screen keyboard at the login window would spell a password) unless `piano-touch-trace=1` |
 | `piano-touch-stop=N` | 0 | stop before step N (2: survey only; 4: bus up and self-tested, controller untouched) |
 | `piano-touch-bus=N` | 0 | 0 GENI, else SPI by hand; 1 GENI only; 2 SPI by hand only (no SMMU access then) |
-| `piano-touch-khz=K` | 9600 | GENI SPI rate, 1000..19200 |
+| `piano-touch-khz=K` | 9600 | GENI SPI bus rate, 1000..19200 (not display refresh rate). `19200` (`GENI divider 1`) cuts read latency to ~2.41 ms vs ~5.24 ms at `9600` and enables reliable Focus Pen M80p input on verified CSOT panels (`v1.3.2 C2`); default stays `9600` as fallback because BOE is untested ([stylus.md](stylus.md#spi-bus-rate-piano-touch-khz19200-and-first-csot-hardware-verification)) |
 | `piano-touch-seirq=N` | 2 | engine interrupt outputs while polled: 2 on (13T and K90 keep them on, their status bits follow them; ArmCpu keeps unused SPIs disabled at the GIC); 1 off; 0 off, then on if the DMA loopback times out |
 | `piano-touch-smmu=0` | 1 | do not write the SMMU (read only) |
 | `piano-touch-loopback=0` | 1 | skip the engine's loopback self-test |
@@ -367,7 +367,7 @@ without SE DMA. Input meanwhile: the keyboard cover, or the Mac's keyboard and m
 1. Does SE DMA run on SE2 with the FIFO disabled, and do its status bits latch with the interrupt outputs off? (step 3's loopback)
 2. Are the inferred clock facts right (vote bit 24, branch 0x1827c, the rate)? (step 3 lines)
 3. The orientation and the edge mapping natively (the verification step): Ubuntu's BOE no-flip and edge stretch, not yet seen here.
-4. Frame rate and checksum rate at 9.6 vs 19.2 MHz; CPU cost of the polled thread.
+4. Frame rate and checksum rate at 9.6 vs 19.2 MHz; CPU cost of the polled thread. (CSOT `v1.3.2 C2` measured 5.236 ms avg read at 9.6 MHz with 0 type-29 frames vs 2.409 ms avg at 19.2 MHz with 99.955% valid type-29 packets, see [stylus.md](stylus.md#spi-bus-rate-piano-touch-khz19200-and-first-csot-hardware-verification); BOE and CPU cost remain open.)
 5. Multi-touch: answered by the native touch screen (§17, §18). macOS's own direct-touch path takes every finger, and the
    multitouch trackpad detour of 2026-12-02 was deleted on 2026-12-24.
 6. Charger noise (USB cable always in): the stock driver and Ubuntu send the external-power state after every start (host

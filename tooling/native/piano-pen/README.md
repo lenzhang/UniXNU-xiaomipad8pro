@@ -5,6 +5,17 @@
 
 Pairing is macOS's own (System Settings, Bluetooth). `tests/run-tests.sh` runs both over a made-up registry. The driver's side: [stylus.md](../../../docs/drivers/stylus.md).
 
+## `pen-spi-log.py`
+
+Summarizes a kernel log's `PianoTouch` lines into per-boot SPI clock, GENI loopback, `pen:` status/type-29 packet summaries, `FAILED at step`, and per-minute checksum/reload deltas — printing counts and timings only (no coordinates or Bluetooth addresses):
+
+```sh
+python3 tooling/native/piano-pen/pen-spi-log.py kernel.log
+python3 tooling/native/piano-pen/pen-spi-log.py - < kernel.log
+```
+
+Unit tests: `python3 tooling/native/piano-pen/tests/test_pen_spi_log.py -v`.
+
 ## PEN1 · One annotated Piano observation
 
 [pen1.svg](pen1.svg) is a 3200 × 2136 target in **physical panel pixels**, top edge up with the cover docked. It contains no scripts, external assets or capture code. Use it in a blank drawing layer with a known canvas-to-panel transform. Record the actual viewport, scale, offset and display rotation. A resized screenshot by itself supplies no absolute reference.
