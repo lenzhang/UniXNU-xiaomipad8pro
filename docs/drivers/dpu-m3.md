@@ -241,11 +241,19 @@ NativeGopDisplay say what happened, `piano-panel-rate` puts macOS back to the ra
 scanout still answers `kIOReturnOffline`.
 
 **Asleep.** A choice made with the panel off is kept and applied at the wake before the backlight. The wake itself comes back at the rate the
-panel had.
+panel had. At each display-on WindowServer first asks for the mode in force: `IOMobileFramebufferGetDigitalOutMode` is `get_block`
+(selector 0x4f, slot 333) with type 0x41 and 44 bytes, of which it reads the colour id at +4 and the timing id at +8 [binary, 26C91].
+NativeGopDisplay answers with the mode chosen last, an external display with its own. Until 2026-12-31 the answer was
+`kIOReturnUnsupported`; WindowServer then set the preferred timing (120 Hz) and went on showing the user's choice.
+
+**The two halves in step.** The check after a change compares the halves' periods over two position readings. What the readings can make of it
+is the longer time one of them took (six registers, interrupts off) and two lines; anything above that is a real disagreement. The log of a
+refusal has both numbers (`halves A of B ns apart`).
 
 50, 48 and 30 Hz stay internal to idle and dark scanout.
 
-Tablet proof still needed: every directed change among the four rates, its cadence and its log; sleep; Night Shift; full-screen video.
+Tablet, 2026-12-31 (build aaba6da0): the four rates change, 12 changes verified. Still needed: the chosen rate after display off and on and
+after a restart, Night Shift, full-screen video.
 
 #### External-presentation hardware pair
 
