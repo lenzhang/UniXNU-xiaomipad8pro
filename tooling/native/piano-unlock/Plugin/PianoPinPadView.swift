@@ -942,7 +942,7 @@ struct PianoUnlockRootView: View {
         }
         // Drawn below the pad without a place of its own in the layout, so that no key moves for it.
         .overlay(alignment: .bottom) {
-            Text(status.keyboardCoverAttached ? "点按、一笔划过数字，或用键盘输入" : "可以点按，也可以一笔划过数字")
+            Text("可以点按，也可以一笔划过数字")
                 .font(.system(size: 13, weight: .medium, design: .rounded))
                 .foregroundStyle(.white.opacity(0.72))
                 .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
