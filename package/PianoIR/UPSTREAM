@@ -2,7 +2,7 @@ PianoIR is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE): piano's IR tra
 takes from other work, and from where:
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
-  package/PianoTouch/GeniSpi.c / GeniSpi.h (sha256 4bfbd324cefe70898e3d776bbef7a3dffa602cfe6436e6b80f950288020c753d / 91a5d357e9b3ac770e915711cdebee29e07e449a2dc1df943c6a8878d93db783; refreshed 2026-12-27 for geni_spi_write_read, an added function PianoIR does not call; before that 2026-12-01 after 1bcdcbb8's 2026-11-28 hardening - the older 2042cfc9/e73891e4 pins predate it):
+  package/PianoTouch/GeniSpi.c / GeniSpi.h (sha256 38e9697664aa99403e7552f765b18594dedee954dc0f3b6810454033d8444521 / 5c1dc76a7d2850783006e25c1f7b64a8a9f9389d4c6f47866d1671cef1c7b9b6; refreshed 2027-01-01 for the optional waiting hook of the SE DMA path, which PianoIR leaves empty and never takes, and 2026-12-27 for geni_spi_write_read, an added function PianoIR does not call; before that 2026-12-01 after 1bcdcbb8's 2026-11-28 hardening - the older 2042cfc9/e73891e4 pins predate it):
     compiled into the kext unchanged, not copied (the GENI SPI engine: SE DMA, the FIFO path, the clock divider; PianoIR
     drives only its FIFO path - build-native-piano-ir.sh pins this hash).
   package/PianoDwc3/SmmuStream.h (sha256 8f566938f259730d15407aa2d84abb3f6ec3b06c7bf3dabaef78c7e7fbb930a3): included, not copied (the stream-0x423
