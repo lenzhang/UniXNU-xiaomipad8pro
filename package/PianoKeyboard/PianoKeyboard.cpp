@@ -1861,6 +1861,8 @@ void PianoKeyboard::dispatch(const Report &r)
       releaseTouch();
     if (++fStates <= 12 || fStates % 100 == 0 || fAndroidAttachTrace)
       note("command state %u: command %#04x = %02x", fStates, r.bytes[4], r.bytes[6]);
+  } else if (r.length > 4 && r.bytes[4] == kAuthS5t1) {   // the cover's answer to the token: its bytes are nobody's business
+    note("auth: the cover answered the token (%u bytes, not logged)", r.length);
   } else if (fAndroidAttachTrace) {
     const char *reply = versionReply(r);
     note("%s reply: %u bytes: %s", reply ? reply : "vendor", r.length, hex(r.bytes, r.length, line, sizeof line));
