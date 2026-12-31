@@ -182,6 +182,7 @@ final class PianoControlCenterStore: ObservableObject {
 
   @Published var torchAvailable: Bool = false
   @Published var torchLevelMa: Int32 = 0
+  @Published var torchProblem: String?        // why the last press had no effect
   @Published var torchChoiceMa: Int32 = 100   // the level the light is switched on with
   @Published var keepAwakeOn: Bool = false
   @Published var lidSleepOnBattery: Bool = true
@@ -376,6 +377,7 @@ final class PianoControlCenterStore: ObservableObject {
     sayWayBack = false
     refreshProblem = nil
     touchProblem = nil
+    torchProblem = nil
   }
 
   // MARK: - User Actions
@@ -501,8 +503,8 @@ final class PianoControlCenterStore: ObservableObject {
     }
   }
 
+  /// Also without the driver: the answer then says so.
   func toggleTorch() {
-    guard torchAvailable else { return }
     onSetTorchLevel?(torchLevelMa > 0 ? 0 : torchChoiceMa)   // the driver's answer sets torchLevelMa
   }
 

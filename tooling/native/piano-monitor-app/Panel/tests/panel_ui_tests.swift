@@ -4,6 +4,7 @@
 // enough for a finger, and does what it says. panel_ui_tests [zh|en DIR [WALLPAPER]]: writes pictures of
 // every page and state in that language to DIR instead.
 import AppKit
+import IOKit
 import SwiftUI
 
 func check(_ ok: Bool, _ what: @autoclosure () -> String, line: Int = #line) {
@@ -308,6 +309,24 @@ struct PanelUITests {
     check(!t.rotate && !s.node("tile.autoRotate").on, "auto-rotate")
     s.press("tile.keepAwake")
     check(t.host.controls[1].state == .on && s.node("tile.keepAwake").label.contains("屏幕不会自己关"), s.node("tile.keepAwake").label)
+    // A press without light says why, in one line; the tile can always be pressed
+    let light = store.onSetTorchLevel
+    store.torchAvailable = false
+    store.onSetTorchLevel = { [unowned t] in t.services.setTorchLevel($0) }   // the real one: this Mac has no torch driver
+    s.settle(); s.press("tile.torch")
+    check(store.torchLevelMa == 0 && s.node("tile.torch").label.contains("手电筒驱动没有运行"), s.node("tile.torch").label)
+    store.panelOpens(); s.settle()
+    check(!s.node("tile.torch").label.contains("驱动"), "the reason goes with the next look")
+    store.torchAvailable = true
+    store.onSetTorchLevel = light
+    s.settle()
+    for (state, said) in [("unavailable: the flash APID belongs to another execution environment", "手电筒芯片没有回应，请重启平板"), ("starting", "手电筒还没有准备好，请稍后再试"),
+                          ("off (a write or its read-back failed)", "手电筒芯片没有接受命令，请再按一次"), ("off unconfirmed (system sleep)", "手电筒芯片没有接受命令，请再按一次"),
+                          ("off (console user changed)", "现在是另一个用户在使用屏幕"), ("off (system sleep)", "灯没有亮，请再按一次"), ("off (asked)", "灯没有亮，请再按一次")] {
+      check(PianoTorchAnswer.problem(result: KERN_SUCCESS, state: state) == said, "\(state): \(PianoTorchAnswer.problem(result: KERN_SUCCESS, state: state))")
+    }
+    check(PianoTorchAnswer.problem(result: kIOReturnNotPrivileged, state: "off") == "现在是另一个用户在使用屏幕", "privilege")
+    check(PianoTorchAnswer.problem(result: kIOReturnUnsupported, state: "unavailable: read-only survey (piano-torch=1)") == "启动参数关掉了手电筒", "boot argument")
     s.press("tile.torch")
     check(store.torchLevelMa == 100 && s.node("tile.torch").label.contains("已打开"), "torch")
     fingers(s, "panel with the light on", atLeast: 9)

@@ -160,11 +160,10 @@ struct PianoPanelView: View {
     return HStack(spacing: 0) {
       Button { store.toggleTorch() } label: {
         PianoTileLabel(symbol: on ? "flashlight.on.fill" : "flashlight.off.fill", title: PianoL10n.s(en: "Flashlight", zh: "手电筒"),
-                       state: !store.torchAvailable ? PianoL10n.s(en: "Not available", zh: "现在用不了") : on ? PianoL10n.s(en: "On", zh: "已打开") : PianoL10n.s(en: "Off", zh: "已关闭"), on: on)
+                       state: store.torchProblem ?? (!store.torchAvailable ? PianoL10n.s(en: "Not available", zh: "现在用不了") : on ? PianoL10n.s(en: "On", zh: "已打开") : PianoL10n.s(en: "Off", zh: "已关闭")), problem: store.torchProblem != nil, on: on)
       }
       .buttonStyle(PianoPressStyle(radius: 22))
       .accessibilityIdentifier("tile.torch")
-      .disabled(!store.torchAvailable)
       if on {
         Button { store.openSettings(.display) } label: {
           Image(systemName: "slider.horizontal.3").font(.system(size: 17, weight: .semibold)).foregroundStyle(.secondary)
@@ -175,7 +174,7 @@ struct PianoPanelView: View {
         .accessibilityIdentifier("tile.torchLevels")
       }
     }
-    .pianoCard(on: on).opacity(store.torchAvailable ? 1 : 0.5)
+    .pianoCard(on: on).opacity(store.torchAvailable || store.torchProblem != nil ? 1 : 0.5)
   }
 
   private var settings: some View {

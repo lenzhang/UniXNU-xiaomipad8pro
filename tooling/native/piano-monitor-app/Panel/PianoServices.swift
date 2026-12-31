@@ -25,6 +25,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   private var torchLevelMa: Int32 = -1
   private var torchNews: IONotificationPortRef?
   private var torchInterest: io_object_t = 0
+  private var torchCheck: Task<Void, Never>?
   private var powerSettingsToken: Int32 = -1
   private var panelOpen = false
   private let hosting: PianoPanelController
@@ -209,11 +210,29 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   }
 
   func setTorchLevel(_ milliamps: Int32) {
+    torchCheck?.cancel()
+    store.torchProblem = nil
     if torchService == 0 { openTorch() }
-    guard torchService != 0 else { return }
+    guard torchService != 0 else {
+      store.torchProblem = PianoTorchAnswer.noDriver
+      return
+    }
     let kr = TorchCommands.set(torchService, milliamps)
-    if kr == KERN_SUCCESS { refreshTorchLevel() }
+    if kr == KERN_SUCCESS { refreshTorchLevel() } else { store.torchProblem = PianoTorchAnswer.problem(result: kr, state: torchState()) }
     changed()
+    guard kr == KERN_SUCCESS, milliamps > 0 else { return }
+    // The driver says yes first and lights the lamp then: what is dark after a second had no effect.
+    torchCheck = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(1))
+      guard let self, !Task.isCancelled, torchService != 0 else { return }
+      refreshTorchLevel()
+      if torchLevelMa <= 0 { store.torchProblem = PianoTorchAnswer.problem(result: kr, state: torchState()) }
+      sync()
+    }
+  }
+
+  private func torchState() -> String? {
+    IORegistryEntryCreateCFProperty(torchService, "piano-torch-state" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
   }
 
   func checkMaintUpgradeReady(withBatteryPercent percent: Int32, hasBattery: Bool, onAC: Bool) -> String? {
@@ -309,5 +328,24 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     if let system = b.sysWatts { power.loadW = system }
     if let v = b.vbusMv { power.inputMv = UInt32(clamping: Int(v)) }
     if let a = b.ibusMa { power.inputMa = UInt32(clamping: Int(a)) }
+  }
+}
+
+/// Why a press on the flashlight had no effect, in one line. STATE is the driver's own line, piano-torch-state (package/PianoTorch).
+enum PianoTorchAnswer {
+  static var noDriver: String { PianoL10n.s(en: "The flashlight driver is not running", zh: "手电筒驱动没有运行") }
+
+  static func problem(result: kern_return_t, state: String?) -> String {
+    let state = state ?? "starting"
+    if result == kIOReturnNotPrivileged || state.contains("console user changed") {
+      return PianoL10n.s(en: "Another user has the screen now", zh: "现在是另一个用户在使用屏幕")
+    }
+    if state.contains("piano-torch=1") { return PianoL10n.s(en: "Switched off by a boot argument", zh: "启动参数关掉了手电筒") }
+    if state.hasPrefix("starting") { return PianoL10n.s(en: "Not ready yet, try again shortly", zh: "手电筒还没有准备好，请稍后再试") }
+    if state.hasPrefix("unavailable") { return PianoL10n.s(en: "The light's chip did not answer. Restart the tablet", zh: "手电筒芯片没有回应，请重启平板") }
+    if ["unconfirmed", "failed", "could not be read", "enables differ"].contains(where: state.contains) {
+      return PianoL10n.s(en: "The light's chip did not take it. Press again", zh: "手电筒芯片没有接受命令，请再按一次")
+    }
+    return PianoL10n.s(en: "The light did not come on. Press again", zh: "灯没有亮，请再按一次")
   }
 }
