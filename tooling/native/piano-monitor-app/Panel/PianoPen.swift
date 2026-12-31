@@ -2,7 +2,7 @@
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // The row "Stylus": the Focus Pen's state from the registry, and the button that has piano-pen-pair pair it. The button is the user's yes: the
 // tool then waits for a pen on the tablet's edge and pairs it by itself. Its texts are PenPair.h's (tooling/native/piano-pen-pair).
-import Foundation
+import AppKit
 import IOKit
 import SwiftUI
 
@@ -30,6 +30,7 @@ final class PianoPenModel {
   @ObservationIgnored var tool = URL(fileURLWithPath: "/usr/local/bin/piano-pen-pair")
   @ObservationIgnored private let defaults: UserDefaults
   @ObservationIgnored private var process: Process?
+  @ObservationIgnored private var quitting: NSObjectProtocol?
   private static let known = "pen.paired"      // macOS keeps the bond; that there is one is remembered here
 
   struct PianoPenText: Equatable {
@@ -73,6 +74,8 @@ final class PianoPenModel {
     }
     process = p
     pairing = true
+    let pid = p.processIdentifier      // the app that opens next could neither show this run nor cancel it
+    quitting = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in kill(pid, SIGTERM) }
     step = PianoPenText(penPhaseText(kPhaseRadio))
     try? input.fileHandleForWriting.write(contentsOf: Data("y\n".utf8))   // this button is the yes; the end of the input says no to any later question
     try? input.fileHandleForWriting.close()
@@ -108,6 +111,8 @@ final class PianoPenModel {
   private func finished(_ ended: Bool) {
     process = nil
     pairing = false
+    if let quitting { NotificationCenter.default.removeObserver(quitting) }
+    quitting = nil
     if !ended { step = PianoPenText(en: "The pairing program stopped by itself. Please report this", zh: "配对程序自己停止了。请反馈这个问题") }
     refresh()
   }

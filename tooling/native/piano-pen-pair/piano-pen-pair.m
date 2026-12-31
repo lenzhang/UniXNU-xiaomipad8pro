@@ -88,7 +88,6 @@ int main(int argc, const char *argv[]) {
         }
         setvbuf(stdout, NULL, _IOLBF, 0);
         if (verbs[at].verb == kStatus) return status();
-        signal(SIGPIPE, SIG_IGN);       // Piano Monitor may quit; the pairing it asked for goes on
         penLogOpen(penLogDirectory());
         char build[32] = "?";
         size_t size = sizeof build;
@@ -97,9 +96,9 @@ int main(int argc, const char *argv[]) {
 
         static PenRun *run;
         run = [[PenRun alloc] initWithVerb:verbs[at].verb seconds:seconds];
-        static dispatch_source_t signals[3];
-        const int ends[] = {SIGHUP, SIGINT, SIGTERM};
-        for (int i = 0; i < 3; ++i) {
+        static dispatch_source_t signals[4];
+        const int ends[] = {SIGHUP, SIGINT, SIGTERM, SIGPIPE};   // SIGPIPE: who asked for it is gone
+        for (int i = 0; i < 4; ++i) {
             const int number = ends[i];
             signal(number, SIG_IGN);
             signals[i] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)number, 0, dispatch_get_main_queue());

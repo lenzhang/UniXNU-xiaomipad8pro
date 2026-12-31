@@ -438,6 +438,10 @@ struct PanelUITests {
     check(has("settings.pen.cancel") && !has("settings.pen.pair"), "one button: it cancels now")
     s.press("settings.pen.cancel"); says("未配对")
     check(has("settings.pen.pair") && !page.pen.pairing, "cancelled")
+    s.press("settings.pen.pair"); says("把笔吸到平板边上")
+    NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+    for _ in 0..<100 where page.pen.pairing { s.settle(0.05) }
+    check(!page.pen.pairing && text().contains("未配对"), "the app that quits takes its pairing along")
 
     tool("say 'phase: scan limit=120'\nsay 'end: result=no-pen code=4 in_phase=scan'\nexit 4\n")
     s.press("settings.pen.pair"); says("蓝牙没有收到这支笔")

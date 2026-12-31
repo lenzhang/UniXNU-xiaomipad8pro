@@ -109,7 +109,8 @@ static void attachHid(void) {
     self.isScanning = YES;
     if (is("radio-off")) after(0.2, ^{ [self become:CBManagerStatePoweredOff]; });
     if (is("signal")) after(0.2, ^{ kill(getpid(), SIGTERM); });
-    if (!is("no-pen") && !is("signal") && !is("swapped") && !is("connected-pen")) after(0.5, ^{ [self advertise]; });
+    if (is("reader-gone")) after(0.2, ^{ kill(getpid(), SIGPIPE); });
+    if (!is("no-pen") && !is("signal") && !is("reader-gone") && !is("swapped") && !is("connected-pen")) after(0.5, ^{ [self advertise]; });
 }
 - (void)stopScan { self.isScanning = NO; }
 - (NSArray *)retrieveConnectedPeripheralsWithServices:(NSArray *)services {
