@@ -28,6 +28,7 @@ struct pogo_uefi_vote {
 };
 
 enum pogo_uefi_prep_status {
+    POGO_UEFI_PREP_PENDING,     /* Begun: uefi_picker_run_with_sm8750 takes the steps while the menu is up. */
     POGO_UEFI_PREP_READY,       /* Backend is READY and safe to pass to uefi_picker_run_with_sm8750. */
     POGO_UEFI_PREP_FALLBACK,    /* Unavailable / missing FW or protocol, hardware clean -> ConIn-only. */
     POGO_UEFI_PREP_STOP_FAILED  /* SE6 still drives the bus after the stop -> block boot. */
@@ -51,6 +52,7 @@ struct pogo_uefi_session {
     EFI_EVENT ebs_event;
     bool ebs_registered;
     bool ebs_sealed;
+    uint8_t *image; /* The controller's firmware, while a preparation can still read it. */
     const char *reason;
 };
 
@@ -58,12 +60,22 @@ struct pogo_uefi_session {
  * Returns an AllocatePool(EfiBootServicesData) buffer on success; caller frees with gBS->FreePool. */
 bool pogo_uefi_load_firmware(EFI_HANDLE preferred_volume, uint8_t **data, size_t *bytes);
 
-/* Prepare a static-lifetime SM8750 Pogo session before entering the graphical picker.
- * Discovers Clock/RPMh/CmdDb protocols, loads ESP firmware, runs a bounded
- * pogo_sm8750_step() loop, and frees the firmware buffer before returning.
- * Registers a single ExitBootServices notification on `session`.
- * On FALLBACK, any partial hardware state has already been stopped, and the
- * menu runs on ConIn (volume keys, power) and touch. */
+/* Begin a static-lifetime SM8750 Pogo session for the graphical picker: discovers
+ * the Clock/RPMh/CmdDb protocols and loads the ESP firmware. No hardware is
+ * touched and nothing waits. Registers a single ExitBootServices notification
+ * on `session`. PENDING: give session->backend to the picker, then call settle.
+ * Else there is no session, and the menu runs on ConIn (volume keys, power) and touch. */
+enum pogo_uefi_prep_status pogo_uefi_session_begin(struct pogo_uefi_session *session,
+                                                   EFI_HANDLE preferred_volume);
+
+/* After the picker: frees the firmware and leaves in session->reason how the
+ * preparation ended ("ready", "unavailable", or "unfinished" when the menu was
+ * left first). Safe to call repeatedly. */
+void pogo_uefi_session_settle(struct pogo_uefi_session *session);
+
+/* Begin, a bounded pogo_sm8750_step() loop, and settle, for the menus that wait
+ * for their keyboard (Tools, the full menu): about 1.4 s with the stock image.
+ * On FALLBACK, any partial hardware state has already been stopped. */
 enum pogo_uefi_prep_status pogo_uefi_session_prepare(struct pogo_uefi_session *session,
                                                      EFI_HANDLE preferred_volume);
 

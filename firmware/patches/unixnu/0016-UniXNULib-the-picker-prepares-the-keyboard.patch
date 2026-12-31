@@ -1,0 +1,49 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+index 8ccacfa..63c621c 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -237,6 +237,26 @@ UniXNUPickerShutdown (
+   return Status;
+ }
+ 
++//
++// UniXNU-piano: the picker's own preparation of the cover's controller. It only
++// loads the firmware here. The picker's loop takes the steps, about 1.6 s of
++// them, while the menu is on the screen and its countdown runs.
++//
++STATIC
++BOOLEAN
++BeginPickerPogo (
++  IN EFI_HANDLE  Volume
++  )
++{
++  if (!mPogoActive) {
++    mPogoPreparing = TRUE;
++    mPogoActive    = (pogo_uefi_session_begin (&mPogoSession, Volume) == POGO_UEFI_PREP_PENDING);
++    mPogoPreparing = FALSE;
++  }
++
++  return !UniXNUPogoFailed ();
++}
++
+ BOOLEAN
+ UniXNUToolsPreparePogo (
+   IN EFI_HANDLE  Volume
+@@ -561,7 +581,7 @@ UniXNUPickerMenuRun (
+     }
+   }
+ 
+-  if (!UniXNUToolsPreparePogo (Config->Volume)) {
++  if (!BeginPickerPogo (Config->Volume)) {
+     *Countdown = FALSE;
+     UniXNUPogoTeardownNotice (Ui->Notice, sizeof (Ui->Notice));
+     return FALSE;
+@@ -601,6 +621,8 @@ UniXNUPickerMenuRun (
+       );
+     piano_panel_summary.phase = NULL;
+   }
++  pogo_uefi_session_settle (&mPogoSession);
++  UniXNULog ("pogo: %a", (mPogoSession.reason != NULL) ? mPogoSession.reason : "?");
+   mPogoActive = FALSE;
+   if (UniXNUPogoFailed ()) {
+     PogoLogStopTerms (FALSE);

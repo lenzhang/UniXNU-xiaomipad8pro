@@ -537,7 +537,7 @@ bool pogo_sm8750_begin(struct pogo_sm8750_backend *b, const struct pogo_sm8750_p
     b->code_bytes = bytes;
     b->code_sum = word_sum;
     b->source_hz = source_hz;
-    b->state = POGO_SM8750_PREPARING;
+    b->state = b->prepared = POGO_SM8750_PREPARING;
     return true;
 }
 
@@ -682,20 +682,32 @@ enum pogo_sm8750_state pogo_sm8750_step(struct pogo_sm8750_backend *b)
         }
         if (ok) {
             b->image = NULL;
-            b->state = POGO_SM8750_READY;
+            b->state = b->prepared = POGO_SM8750_READY;
+            b->prepared_us = now_us(b);
             return b->state;
         }
         break;
     }
     if (!ok) {
         b->image = NULL;
-        b->state = POGO_SM8750_UNAVAILABLE;
+        b->state = b->prepared = POGO_SM8750_UNAVAILABLE;
+        b->prepared_us = now_us(b);
     } else {
         b->phase = next;
         b->delay_us = delay;
         b->phase_since = now_us(b);
     }
     return b->state;
+}
+
+unsigned pogo_sm8750_delay(struct pogo_sm8750_backend *b, unsigned limit_us)
+{
+    if (b->sealed || b->state != POGO_SM8750_PREPARING)
+        return limit_us;
+    uint64_t since = now_us(b) - b->phase_since;
+    if (since >= b->delay_us)
+        return 0;
+    return b->delay_us - since < limit_us ? (unsigned)(b->delay_us - since) : limit_us;
 }
 
 bool pogo_sm8750_lid_closed(struct pogo_sm8750_backend *b, bool *closed)

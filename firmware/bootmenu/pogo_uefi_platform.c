@@ -22,7 +22,8 @@ enum {
     RPMH_DRV_WALK_LIMIT = 16,
     CLK_19P2_MHZ = 19200000,
     CLK_32_MHZ = 32000000,
-    PREPARE_STALL_STEP_US = 1000
+    PREPARE_STALL_STEP_US = 1000,
+    REENTRY_SETTLE_US = 150000
 };
 
 typedef struct {
@@ -498,8 +499,19 @@ static void EFIAPI pogo_ebs_notify(EFI_EVENT event, void *context)
     (void)pogo_sm8750_exit_boot_services(&session->backend);
 }
 
-enum pogo_uefi_prep_status pogo_uefi_session_prepare(struct pogo_uefi_session *session,
-                                                     EFI_HANDLE preferred_volume)
+void pogo_uefi_session_settle(struct pogo_uefi_session *session)
+{
+    if (!session || !session->image)
+        return;
+    gBS->FreePool(session->image);
+    session->image = NULL;
+    if (!session->reason)
+        session->reason = session->backend.prepared == POGO_SM8750_READY ? "ready" :
+                          session->backend.prepared == POGO_SM8750_UNAVAILABLE ? "unavailable" : "unfinished";
+}
+
+enum pogo_uefi_prep_status pogo_uefi_session_begin(struct pogo_uefi_session *session,
+                                                   EFI_HANDLE preferred_volume)
 {
     if (!session)
         return POGO_UEFI_PREP_FALLBACK;
@@ -526,10 +538,8 @@ enum pogo_uefi_prep_status pogo_uefi_session_prepare(struct pogo_uefi_session *s
         session->reason = "prior-stop-unverified";
         return POGO_UEFI_PREP_FALLBACK;
     }
-    /* When re-entering the picker after a prior stop, give the Pogo MCU rails time to discharge. */
-    if (session->ebs_registered) {
-        (void)gBS->Stall(150000);
-    }
+    pogo_uefi_session_settle(session);
+    bool again = session->ebs_registered;
 
     zero_bytes(&session->backend, sizeof session->backend);
     zero_bytes(&session->ctx, sizeof session->ctx);
@@ -562,6 +572,19 @@ enum pogo_uefi_prep_status pogo_uefi_session_prepare(struct pogo_uefi_session *s
         session->reason = "firmware-invalid";
         return POGO_UEFI_PREP_FALLBACK;
     }
+    session->image = fw_data;
+    /* After a prior stop the MCU's rails need time to discharge, before the first step. */
+    if (again)
+        session->backend.delay_us = REENTRY_SETTLE_US;
+    return POGO_UEFI_PREP_PENDING;
+}
+
+enum pogo_uefi_prep_status pogo_uefi_session_prepare(struct pogo_uefi_session *session,
+                                                     EFI_HANDLE preferred_volume)
+{
+    enum pogo_uefi_prep_status status = pogo_uefi_session_begin(session, preferred_volume);
+    if (status != POGO_UEFI_PREP_PENDING)
+        return status;
 
     uint64_t prep_start = uefi_now_us(&session->ctx);
     while (session->backend.state == POGO_SM8750_PREPARING) {
@@ -573,27 +596,18 @@ enum pogo_uefi_prep_status pogo_uefi_session_prepare(struct pogo_uefi_session *s
             session->reason = "prepare-timeout";
             break;
         }
-        uint64_t since = now - session->backend.phase_since;
-        if (since < session->backend.delay_us) {
-            uint64_t remain = session->backend.delay_us - since;
-            UINTN step_us = remain > PREPARE_STALL_STEP_US ? PREPARE_STALL_STEP_US : (UINTN)remain;
-            if (gBS->Stall(step_us) != EFI_SUCCESS) {
-                session->reason = "stall-failed";
-                break;
-            }
+        unsigned step_us = pogo_sm8750_delay(&session->backend, PREPARE_STALL_STEP_US);
+        if (step_us && gBS->Stall(step_us) != EFI_SUCCESS) {
+            session->reason = "stall-failed";
+            break;
         }
     }
 
-    if (session->backend.state == POGO_SM8750_READY) {
-        gBS->FreePool(fw_data);
-        session->reason = "ready";
+    bool ready = session->backend.state == POGO_SM8750_READY;
+    bool stopped = ready || pogo_sm8750_stop(&session->backend);
+    pogo_uefi_session_settle(session);
+    if (ready)
         return POGO_UEFI_PREP_READY;
-    }
-
-    if (!session->reason)
-        session->reason = "unavailable";
-    bool stopped = pogo_sm8750_stop(&session->backend);
-    gBS->FreePool(fw_data);
     if (!stopped) {
         session->reason = "stop-failed";
         return POGO_UEFI_PREP_STOP_FAILED;
@@ -606,6 +620,7 @@ bool pogo_uefi_session_stop(struct pogo_uefi_session *session)
     if (!session)
         return true;
     bool stopped = pogo_sm8750_stop(&session->backend);
+    pogo_uefi_session_settle(session);
     if (!stopped) {
         session->reason = "stop-failed";
     } else if (session->backend.degraded) {
@@ -624,7 +639,7 @@ void pogo_uefi_session_shutdown(struct pogo_uefi_session *session)
     if (!session)
         return;
     if (!session->ebs_sealed)
-        (void)pogo_sm8750_stop(&session->backend);
+        (void)pogo_uefi_session_stop(session);
     if (session->ebs_registered && !session->ebs_sealed && gBS && gBS->CloseEvent) {
         (void)gBS->CloseEvent(session->ebs_event);
         session->ebs_event = NULL;

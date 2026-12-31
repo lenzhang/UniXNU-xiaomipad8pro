@@ -32,8 +32,11 @@ EFI_STATUS uefi_picker_run_with_pogo(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
                                      uint32_t countdown_ms, enum picker_action *action,
                                      struct pogo_uefi_kb *pogo);
 
-/* Optional SM8750 session. Only an already-ready MCU can feed keys.
- * Retires prepared or partially prepared hardware on every exit. */
+/* Optional SM8750 session, ready or just begun (pogo_uefi_session_begin). A begun
+ * one is prepared by the menu's loop, one step a pass, and feeds keys from the
+ * pass it is ready in. The countdown does not wait for it, and a menu that ends
+ * first ends the preparation. Retires prepared or partially prepared hardware
+ * on every exit. */
 EFI_STATUS uefi_picker_run_with_sm8750(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
                                       enum picker_item preferred, unsigned available_mask, unsigned option_actions,
                                       uint32_t countdown_ms, enum picker_action *action,

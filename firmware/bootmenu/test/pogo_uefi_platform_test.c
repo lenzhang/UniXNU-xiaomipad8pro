@@ -739,6 +739,8 @@ static void add_frame(int attach, uint8_t key1, uint8_t key2)
     g.tlmm[IRQ][LATCH] = 1;
 }
 
+static uint32_t test_countdown_ms = 3000;
+
 static EFI_STATUS run_test_picker(struct pogo_sm8750_backend *b, enum picker_action *action)
 {
     static uint8_t pixels[320 * 232 * 4];
@@ -746,7 +748,7 @@ static EFI_STATUS run_test_picker(struct pogo_sm8750_backend *b, enum picker_act
     EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE mode = {&info, (uintptr_t)pixels, sizeof pixels};
     EFI_GRAPHICS_OUTPUT_PROTOCOL gop = {&mode};
     return uefi_picker_run_with_sm8750(&gop, PICKER_MACOS, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS,
-                                       3000, action, b);
+                                       test_countdown_ms, action, b);
 }
 
 static void test_happy_path_and_ebs(void)
@@ -885,7 +887,7 @@ static void test_graceful_fallbacks(void)
 
 /* The stock image, by size: 83,436 bytes with 50,668 bytes of code (HyperOS
  * 3.0.303 and 4.0.5, firmware/known-sets). It passes the loader's limits, and
- * this is what it costs before the menu is drawn. The mock charges each wire
+ * this is what it costs a menu that waits for it. The mock charges each wire
  * byte 9 us (1 MHz), so the times are the real ones without the MMIO reads. */
 static void test_stock_image_time(void)
 {
@@ -914,6 +916,19 @@ static void test_stock_image_time(void)
     uint64_t stop = g.us - start;
     assert(ready > 1000000 && ready < 2000000 && stop < 50000);
 
+    /* The same in the menu's loop: a pass may wait 10 ms, the countdown still ends on time. */
+    g.running = false;
+    g.rom_state = 0;
+    g.loaded = g.blocks = 0;
+    enum picker_action action;
+    start = g.us;
+    assert(pogo_uefi_session_begin(&s, &g.vol_esp) == POGO_UEFI_PREP_PENDING && g.us == start);
+    assert(run_test_picker(&s.backend, &action) == EFI_SUCCESS && action == PICKER_BOOT_MACOS);
+    assert(g.us - start < 3040000 && s.backend.prepared == POGO_SM8750_READY && s.backend.prepared_us < 2500000);
+    printf("pogo in the menu: ready after %llu ms, menu left after %llu ms\n",
+           (unsigned long long)s.backend.prepared_us / 1000, (unsigned long long)(g.us - start) / 1000);
+    assert(pogo_uefi_session_stop(&s));
+
     /* A controller that does not answer costs the reset and wake waits only. */
     reset_hw();
     memset(&s, 0, sizeof s);
@@ -933,6 +948,75 @@ static void test_stock_image_time(void)
     printf("pogo prepare: ready %llu ms, stop %llu ms, no answer %llu ms\n", (unsigned long long)ready / 1000,
            (unsigned long long)stop / 1000, (unsigned long long)silent / 1000);
     free(image);
+}
+
+/* The menu is drawn first and its countdown ends on time, whatever the cover's
+ * controller does meanwhile: ready, not answering, slow, or not done yet. */
+static void test_prepare_in_the_menu(void)
+{
+    struct pogo_uefi_session s = {0};
+    enum picker_action action;
+
+    /* Nobody presses anything: beginning costs no time, and the menu is left after its 3 s, not 4.4. */
+    reset_hw();
+    uint64_t start = g.us;
+    assert(pogo_uefi_session_begin(&s, &g.vol_ram) == POGO_UEFI_PREP_PENDING);
+    assert(g.us == start && !g.vote_log_count && g.allocs_live == 1 && s.image);
+    assert(run_test_picker(&s.backend, &action) == EFI_SUCCESS && action == PICKER_BOOT_MACOS);
+    assert(g.running && s.backend.prepared == POGO_SM8750_READY && s.backend.prepared_us < 1000000);
+    assert(g.us - start >= 3000000 && g.us - start < 3040000);
+    assert(s.backend.state == POGO_SM8750_STOPPED && !s.backend.degraded && g.handles_open == 0);
+    pogo_uefi_session_settle(&s);
+    assert(!strcmp(s.reason, "ready") && !s.image && g.allocs_live == 0);
+
+    /* The keys of a cover count from the moment its controller runs. Again, after a stop: the rails' 150 ms are a wait
+     * of the first step, not of the menu. */
+    g.running = false;
+    g.rom_state = 0;
+    g.loaded = g.blocks = 0;
+    start = g.us;
+    assert(pogo_uefi_session_begin(&s, &g.vol_esp) == POGO_UEFI_PREP_PENDING && g.us == start);
+    add_frame(1, 0x4f, 0x28);
+    g.tlmm[IRQ][LATCH] = 0; /* the controller has no power yet: its first read finds the frame */
+    assert(run_test_picker(&s.backend, &action) == EFI_SUCCESS && action == PICKER_BOOT_ANDROID);
+    assert(g.us - start > 700000 && g.us - start < 1200000);
+    assert(pogo_uefi_session_stop(&s) && g.allocs_live == 0 && !strcmp(s.reason, "ready"));
+
+    /* No answer: the controller is put away, the menu and its countdown go on. */
+    reset_hw();
+    memset(&s, 0, sizeof s);
+    g.nack_rom = true;
+    start = g.us;
+    assert(pogo_uefi_session_begin(&s, &g.vol_esp) == POGO_UEFI_PREP_PENDING);
+    assert(run_test_picker(&s.backend, &action) == EFI_SUCCESS && action == PICKER_BOOT_MACOS);
+    assert(g.us - start < 3040000 && s.backend.prepared == POGO_SM8750_UNAVAILABLE && s.backend.prepared_us < 700000);
+    for (unsigned i = 0; i < POGO_UEFI_CLOCK_COUNT; ++i)
+        assert(g.clock_refs[i] == 0);
+    pogo_uefi_session_settle(&s);
+    assert(!strcmp(s.reason, "unavailable") && g.allocs_live == 0 && g.handles_open == 0);
+
+    /* The countdown is over first: the start does not wait, and nothing stays on. */
+    reset_hw();
+    memset(&s, 0, sizeof s);
+    assert(pogo_uefi_session_begin(&s, &g.vol_esp) == POGO_UEFI_PREP_PENDING);
+    start = g.us;
+    test_countdown_ms = 300;
+    assert(run_test_picker(&s.backend, &action) == EFI_SUCCESS && action == PICKER_BOOT_MACOS);
+    test_countdown_ms = 3000;
+    assert(g.us - start < 330000 && s.backend.state == POGO_SM8750_STOPPED);
+    assert(!(g.tlmm[SLEEP][IO] & 2) && !(g.tlmm[RESET][IO] & 2) && g.handles_open == 0);
+    for (unsigned i = 0; i < POGO_UEFI_CLOCK_COUNT; ++i)
+        assert(g.clock_refs[i] == 0);
+    pogo_uefi_session_settle(&s);
+    assert(!strcmp(s.reason, "unfinished") && g.allocs_live == 0);
+
+    /* No firmware file: no session, no time. */
+    reset_hw();
+    memset(&s, 0, sizeof s);
+    g.vol_esp.has_fw = false;
+    start = g.us;
+    assert(pogo_uefi_session_begin(&s, &g.vol_esp) == POGO_UEFI_PREP_FALLBACK && g.us == start);
+    assert(!strcmp(s.reason, "firmware-missing") && g.allocs_live == 0);
 }
 
 /* A READY session whose runtime frame read fails softly must end degraded:
@@ -1004,6 +1088,7 @@ int main(void)
     test_happy_path_and_ebs();
     test_graceful_fallbacks();
     test_stop_terms();
+    test_prepare_in_the_menu();
     test_stock_image_time();
     puts("PASS: UEFI SM8750 Pogo platform protocols, ESP firmware load, bring-up, fallbacks and EBS teardown");
     return 0;

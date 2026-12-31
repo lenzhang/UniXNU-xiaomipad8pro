@@ -74,6 +74,8 @@ struct pogo_sm8750_backend {
     bool claimed, rails_attempted, irq_changed, irq_armed;
     bool poll_budget, command_owned, bus_held, broken, sealed;
     bool degraded;
+    enum pogo_sm8750_state prepared; /* How far the preparation got: PREPARING, READY or UNAVAILABLE. A stop keeps it. */
+    uint64_t prepared_us;            /* When it was READY or UNAVAILABLE. */
 };
 
 /* Zero-init each session. Passing a platform is the explicit board opt-in.
@@ -82,10 +84,13 @@ struct pogo_sm8750_backend {
  * Serialize all calls at TPL_APPLICATION. No callback may reenter. */
 bool pogo_sm8750_begin(struct pogo_sm8750_backend *b, const struct pogo_sm8750_platform *platform,
                        void *context, uint32_t source_hz, const uint8_t *image, size_t image_bytes);
-/* Advance one operation outside the picker countdown. Waits between ROM
- * operations are deadlines, so callers can service other boot work. On
- * UNAVAILABLE call stop before handing off, even after partial preparation. */
+/* Advance one operation. Waits between ROM operations are deadlines with no
+ * upper limit, so the picker takes a step in each pass of its loop and the
+ * preparation costs no time before the menu. On UNAVAILABLE call stop before
+ * handing off, even after partial preparation. */
 enum pogo_sm8750_state pogo_sm8750_step(struct pogo_sm8750_backend *b);
+/* Microseconds until the next step can do something, at most limit_us. */
+unsigned pogo_sm8750_delay(struct pogo_sm8750_backend *b, unsigned limit_us);
 
 /* Hall is active-low lid on GPIO80. Attachment comes from WN8030 vendor
  * reports and is available in keyboard.attached once the core is running. */
