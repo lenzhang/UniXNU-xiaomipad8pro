@@ -24,12 +24,20 @@ void replayGpuRetire(uint32_t) {}
 
 constexpr uint32_t kBoot = 0xff777777, kCleared = 0, kA = 0xff0000aa, kB = 0xff00bb00;
 constexpr size_t kPixels = size_t(3200) * 2136;
-static std::vector<uint32_t> splash(kPixels), imageA(kPixels, kA), imageB(kPixels, kB), logo(kPixels);
+static std::vector<uint32_t> splash(kPixels), imageA(kPixels, kA), imageB(kPixels, kB), logo(kPixels), tiles;
 static IOSurface picture(std::vector<uint32_t> &image)
 {
   return {.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {image.size() * 4, reinterpret_cast<const uint8_t *>(image.data())}};
 }
 static IOSurface a, b, artwork;
+// The same picture as WindowServer's own desktop: compressed tiles of the native size.
+static void compress(IOSurface &surface, std::vector<uint32_t> &image)
+{
+  tiles.assign(27983872 / 4, image[0]);
+  surface = {.format = gopcompose::kFormatBGRALossless, .width = 3200, .height = 2136, .rowBytes = 12800,
+             .memory = {tiles.size() * 4, reinterpret_cast<const uint8_t *>(tiles.data())}, .planes = 1, .compression = 2,
+             .plane = {3200, 2136, 0, 12800, 4}};
+}
 static uint32_t fences;
 
 // What the panel shows, one colour over all of it.
@@ -82,7 +90,10 @@ int main()
     std::fill_n(logo.data() + y * 3200 + 3200 / 2 - 64, 128, 0xfff0f0f0u);
   goptrace::sink = [](uint64_t, uint32_t, uint32_t, uint32_t, uint32_t) {};
 
-  step("refresh-rate change: a copy of the frame stays, its lease ends, the next frame is direct again", {
+  goptiles::desktop.want(true);
+  goptiles::desktop.connected(1);
+
+  step("refresh-rate change: the frame stays, its lease ends, the next frame is direct again", {
     [](NativeGopDisplay &d) { assert(onPanel(d) == kBoot); show(d, a); },
     [](NativeGopDisplay &d) {
       assert(onPanel(d) == kA && a.lease.refs);
@@ -100,7 +111,7 @@ int main()
     [](NativeGopDisplay &d) { show(d, a); },
     [](NativeGopDisplay &d) { park(d, false); },
     [](NativeGopDisplay &d) {
-      assert(!d.dpu.base && !a.lease.refs && splashIs(kA) && "a copy: WindowServer draws its surface again in place");
+      assert(d.dpu.base == &a && !a.lease.refs && !d.dpu.scanoutReads && "the frame itself, no copy");
       d.fDirectBarrier = false; ++a.seed; show(d, a);
     },
     [](NativeGopDisplay &d) {
@@ -108,6 +119,18 @@ int main()
       show(d, b);
     },
     [](NativeGopDisplay &d) { assert(onPanel(d) == kB && b.lease.refs && d.dpu.directFrames == 2); }});
+
+  // The copy of a compressed frame needs the GPU client. It did not answer in time at 7 of 13 changes (tablet 1, W-457).
+  step("refresh-rate change of a compressed frame while no GPU client answers", {
+    [](NativeGopDisplay &d) { compress(a, imageA); show(d, a); },
+    [](NativeGopDisplay &d) { assert(d.dpu.scanned.plane.modifier && !gGpu.rows); park(d, false); },
+    [](NativeGopDisplay &d) {
+      assert(onPanel(d) == kA && "the last frame stays, never black");
+      assert(d.fDirectBarrierOK && !a.lease.refs && !gGpu.offers);
+      d.fDirectBarrier = false;
+      show(d, b);
+    },
+    [](NativeGopDisplay &d) { assert(onPanel(d) == kB); }});
 
   step("the surface on the panel drawn again under its lease", {
     [](NativeGopDisplay &d) { show(d, a); },
@@ -135,7 +158,7 @@ int main()
     [](NativeGopDisplay &d) { assert(d.dpu.base == &a); d.ordinaryReady = false; show(d, b, 50000); },
     [](NativeGopDisplay &d) { assert(d.fUnfinished && !d.dpu.base && onPanel(d) == kA); }});
 
-  step("the display goes off, from a direct frame and from a copy: black", {
+  step("the display goes off, from a direct frame and from a kept one: black", {
     [](NativeGopDisplay &d) { show(d, a); },
     [](NativeGopDisplay &d) { park(d, true); },
     [](NativeGopDisplay &d) {
@@ -166,7 +189,7 @@ int main()
     [](NativeGopDisplay &d) { assert(d.dpu.base == &artwork && splashIs(kBoot)); show(d, a); },
     [](NativeGopDisplay &d) { assert(onPanel(d) == kA && splashIs(kCleared)); }}, true);
 
-  std::puts("NativeGopDisplay boot pixels: 10 scenarios passed");
+  std::puts("NativeGopDisplay boot pixels: 11 scenarios passed");
 }
 '''
 

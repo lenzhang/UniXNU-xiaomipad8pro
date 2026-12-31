@@ -5798,7 +5798,13 @@ bool __attribute__((noinline)) NativeGopDisplay::copyPanelPicture()
     fCopyAnyPicture = true;
     const auto status = fDpu->callPlatformFunction(kPianoDpuScanoutFunction, false, &read, nullptr, nullptr, nullptr);
     fCopyAnyPicture = false;
-    return status == kIOReturnSuccess && !read.error;
+    if (status == kIOReturnSuccess && !read.error)
+        return true;
+    static unsigned failures;
+    if (++failures <= 8 || failures % 100 == 0)
+        GOPLOG("the last frame could not be copied (%#x, error %d): the panel is black until the next one (%u so far)\n", status,
+               int(read.error), failures);
+    return false;
 }
 
 void __attribute__((noinline)) NativeGopDisplay::clearScanout()
@@ -6004,7 +6010,7 @@ NativeGopDisplay::ScaledResult NativeGopDisplay::runScaledJob(const Job &job)
 
 // Wait for the worker to park, including any direct-to-shadow handoff.
 // The worker never needs a family swap completion to answer this request.
-// A copy of the frame on the panel stays there, black when the panel goes off (dark).
+// The frame on the panel stays there, black when the panel goes off (dark).
 bool NativeGopDisplay::pausePresentation(bool keepParkedOnFailure, bool dark)
 {
     if (!fCopyLock)
@@ -7919,9 +7925,11 @@ void NativeGopDisplay::copyLoop()
             if (fShotEnabled)
                 fCapture.beginWrite();
             IOLockUnlock(fCopyLock);
-            // The swap is over, so WindowServer may draw the surface on the panel again: a copy of its picture stays there instead.
-            // (The half drawn frame about 0.3 s after some changes is another matter, it came with this copy too: W-457.)
-            const bool released = releasePanelSurface(false, dark);
+            // The panel keeps the frame itself, no copy of it: a copy needs the GPU client to decode the tiles in time, and when it
+            // fails the panel is black until the next frame (with the copy, 7 of 13 changes were: tablet 1, 2026-12-31, W-457).
+            // PianoDpu's window holds the surface until a later flush has replaced it. WindowServer draws another one next (20 of
+            // 20 changes traced).
+            const bool released = dark ? releasePanelSurface(false, true) : keepDirect();
             const bool ready = released || !fDirectNeedsShadow;   // the lease has to end, a late flip is PianoDpu's to settle
             if (ready)
                 clearCursorPlane();   // the mode change hides it
