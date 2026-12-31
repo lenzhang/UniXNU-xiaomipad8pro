@@ -290,7 +290,7 @@ def main():
                         'EFI/UniXNU/Payloads/k273/rollback/ and add the fallback id="macos-rollback" entry in unixnu.toml')
     p.add_argument('--pogo-fw', type=Path, metavar='FILE',
                    help='stage WN8030 Pogo keyboard firmware (MCU_Upgrade.bin) at EFI/UniXNU/firmware/PianoKeyboard/MCU_Upgrade.bin '
-                        'for UEFI picker cover input (marked private in the build record; hash never recorded)')
+                        'for UEFI picker cover input (marked private in the build record; hash never recorded; default: the base\'s)')
     p.add_argument('--maint-from', type=Path, metavar='BOOTIMG_OR_DIR',
                    help='stage self-contained Maintenance Linux (boot-ram-maintenance.img v2 or dir with Image/initrd.gz/piano.dtb) '
                         'at EFI/UniXNU/Payloads/maint/ and add id="maint-linux" in unixnu.toml (launched from Tools; main picker stays 3-tile)')
@@ -596,11 +596,17 @@ def build(a, base_json, base, base_img, image):
                 raise SystemExit(f'{a.entry}\'s collection pins {path}, which {base_img.name} lacks')
             if len(files[path]) != pin['size'] or h(files[path]) != pin['sha256']:
                 raise SystemExit(f'{path}: the base\'s file is not the one {a.entry}\'s collection pins')
+        # No collection pins the keyboard controller's image: the start menu reads it. The base's stays, unless --pogo-fw brings one.
+        pogo_fw_path = f'{firmware.ESP_DIR}/PianoKeyboard/MCU_Upgrade.bin'
         for path in sorted(files):
             if path in payload.values() or path == TOML:
                 continue
             if path in pinned:
                 carried[path] = path
+            elif path == pogo_fw_path:
+                if a.pogo_fw is None:
+                    carried[path] = path
+                    private_paths.add(path)
             elif path.startswith(PAYLOADS) or path.startswith(firmware.ESP_DIR + '/'):
                 dropped.append(path)
             else:
@@ -611,7 +617,6 @@ def build(a, base_json, base, base_img, image):
         for path, data in added.items():   # --firmware-dir: never over a base file (only paths the base lacks)
             (stage / path).parent.mkdir(parents=True, exist_ok=True)
             (stage / path).write_bytes(data)
-        pogo_fw_path = f'{firmware.ESP_DIR}/PianoKeyboard/MCU_Upgrade.bin'
         pogo_fw_data = None
         if a.pogo_fw is not None:
             pogo_fw_data = a.pogo_fw.read_bytes()

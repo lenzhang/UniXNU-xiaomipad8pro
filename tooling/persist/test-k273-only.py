@@ -157,7 +157,7 @@ ACTIONS = ('[[entry]]\nid = "reset"\ntitle = "Restart"\ntype = "action"\naction 
            '[[entry]]\nid = "tools"\ntitle = "Tools"\ntype = "action"\naction = "tools"\n')
 
 
-def make_dual(out, name, line, inputs=None):
+def make_dual(out, name, line, inputs=None, more=None):
     """A synthetic dual ESP and its record in OUT. Returns (record, the payload inputs)."""
     if inputs is None:
         fsm = os.urandom(4348)
@@ -184,7 +184,7 @@ def make_dual(out, name, line, inputs=None):
              'EFI/UniXNU/Payloads/k273/kernel.macho': inputs['kc273'], 'EFI/UniXNU/Payloads/k273/kernel.macho.adt': inputs['adt273'],
              'EFI/UniXNU/Payloads/k273/kernel.macho.trustcache': inputs['trust273'],
              'EFI/UniXNU/Payloads/k273/scratch-data.img': inputs['seed273'],
-             'EFI/UniXNU/firmware/PianoAudio/fs19xx.fsm': inputs['fsm'], 'EFI/UniXNU/firmware/Old/old.bin': inputs['old_fw']}
+             'EFI/UniXNU/firmware/PianoAudio/fs19xx.fsm': inputs['fsm'], 'EFI/UniXNU/firmware/Old/old.bin': inputs['old_fw'], **(more or {})}
     image = out / f'{name}.img'
     make_esp(image, files)
     with tempfile.TemporaryDirectory() as scratch:
@@ -324,7 +324,11 @@ def test_builder_firmware_dir(tmp):
               'trust273': os.urandom(3000), 'seed273': make_seed(24 << 30, 3),
               'kc': make_kc(markers[:1] + [b'data-store-replace'], [pin('PianoAudio/fs19xx.fsm', fsm), pin('Old/old.bin', old_fw)]),
               'adt': make_adt(WINDOW13), 'trust': os.urandom(2000), 'seed': make_seed(12 << 30, 2)}
-    make_dual(out, 'esp-dualfw', line_273(), inputs)
+    # The start menu's keyboard file, as an installer on the tablet left it: no collection pins it.
+    mcu = bytearray(os.urandom(50000))
+    mcu[0x7fc0:0x7fc7] = b'NANO IC'
+    menu_keys = fw + 'PianoKeyboard/MCU_Upgrade.bin'
+    make_dual(out, 'esp-dualfw', line_273(), inputs, {menu_keys: bytes(mcu)})
 
     def fwdir(name, **files):
         d = tmp / name
@@ -349,6 +353,13 @@ def test_builder_firmware_dir(tmp):
           files.get(fw + 'PianoTest/public.bin') == pub and files.get(fw + 'PianoAudio/fs19xx.fsm') == fsm and
           fw + 'Old/old.bin' not in files, 'the image: the three added byte for byte, the base\'s pinned file carried, the unpinned dropped')
     recf = rec.get('files', {})
+    check(files.get(menu_keys) == mcu and recf.get(menu_keys) == 'private' and menu_keys not in rec.get('dropped', [menu_keys]),
+          'the start menu\'s keyboard file of the base stays, private in the record')
+    other = tmp / 'other-mcu.bin'
+    other.write_bytes(mcu[:40000])
+    rc, log = build(out, 'esp-dualfw', '--firmware-dir', str(good), '--pogo-fw', str(other), '--name', 'esp-mcu')
+    brought = common.fat32_read(out / 'esp-mcu.img')['files'] if rc == 0 else {}
+    check(brought.get(menu_keys) == mcu[:40000], f'--pogo-fw brings another one ({log.strip()[-80:]})')
     check(recf.get(fw + 'PianoAudio/spk-prot.bin') == 'private' and recf.get(fw + 'PianoAudio/spk-re25.bin') == 'private' and
           recf.get(fw + 'PianoTest/public.bin') == sha(pub), 'the record\'s files: the private two \'private\', the public one its hash')
     fwrec = {f['path']: f for f in rec.get('firmware', {}).get('files', [])}
