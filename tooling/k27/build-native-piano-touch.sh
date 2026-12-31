@@ -6,7 +6,8 @@
 # states, the clock decoding, the frame pace; tests/touch_native_host.cpp: the native touch screen, its routing, ten contacts, the
 # power cancels and the test injection; tests/mt_hid_host.cpp: MtHid.h, the cover trackpad's model; tests/touch_stress_host.cpp:
 # THP bursts through SE DMA, the decoder, the tracker and the native router; tests/pen_solver_host.cpp, stylus_hid_host.cpp and
-# pen_delivery_host.cpp: the pen's solver, its parts and its whole path, the last compiled out of PianoTouch.cpp), then
+# pen_delivery_host.cpp: the pen's solver, its parts and its whole path, the last compiled out of PianoTouch.cpp;
+# tests/bus_rate_host.cpp: the SPI rate at the first start), then
 # the panel images staged and embedded, then the objects in
 # out/native-kexts/PianoTouch for tooling/k27/kext/PianoTouch.json. Prints out/k27/kext/PianoTouch.json (resolved) last.
 # Inert without the boot argument piano-touch (package/PianoTouch/PianoTouch.cpp, docs/drivers/touch.md).
@@ -108,6 +109,7 @@ for SUITE in touch_native_host mt_hid_host touch_trackpad_host pen_solver_host s
   "$HOST/$SUITE" >&2
 done
 "$P/tests/run-pen-delivery-host.sh" >&2
+"$P/tests/run-bus-rate-host.sh" >&2
 # The CPU latency hold of a read burst (k27 0061's piano_cpuidle_latency_hold, docs/power.md §2) is compiled in only when the kernel
 # the KC links exports it: the KC linker takes no weak imports, so a call into a kernel without it would not link.
 HOLD=0

@@ -108,7 +108,7 @@ contact work runs **in the kext** (`TouchMatrix.h`, Project-SunUEFI's decoder fo
 | Item | Value | Source | State |
 |---|---|---|---|
 | Controller | NT36532E, a TDDI (drives the panel too), THP: no flash for the touch firmware, no coordinate mode | DT `touchscreen@0` `novatek,nt36532e` with `panel = <&panel>`; original bring-up plan §1 | verified |
-| Bus | QUP1 SE2 `spi@a88000` (0x4000), CS0, `spi-max-frequency` 19.2 MHz, mode 0 | DT | verified |
+| Bus | QUP1 SE2 `spi@a88000` (0x4000), CS0, `spi-max-frequency` 19.2 MHz, mode 0 | DT; the stock driver's own line on a BOE and on a CSOT tablet: `nvt_ts_probe: mode=0, max_speed_hz=19200000` | verified |
 | SE firmware | SPI protocol, FIFO interface disabled ("GSI only"): SE DMA or GPI DMA, no FIFO | SunUEFI `docs/devel/boot/uefi-console.md`; plan §1 | verified elsewhere; read again in step 1 |
 | SE DMA with the FIFO off | works on SM8750 QUP1 SE4 (OnePlus 13T) | UniXNU-Odin3 `PaganiInput.cpp` | **needs-boot** on SE2 |
 | Pins | GPIO40 MISO, 41 MOSI, 42 CLK, 43 CS; function `qup1_se2` (1), 6 mA, no bias | DT `qup-spi2-*-state` | verified (function number inferred) |
@@ -141,6 +141,29 @@ with its DMA (`docs/results-2026-12-01.md`). So the menu uses a report that was 
 one, and only the sum over all of them is wrong (`mend` in `firmware/bootmenu/touch/controller.cpp`). Its reference is the second frame,
 and a node that falls far below it is corrected at once: a finger was in it. `make -C firmware/bootmenu test` replays this against the
 controller's own clock; on a tablet it is still to be seen.
+
+### 3.1 The SPI rate
+
+A frame is 5449 bytes: 4.5 ms on the wire at 9.6 MHz, 2.3 ms at 19.2 MHz. With a pen the controller has a frame every 4.17 ms, so at
+9.6 MHz it renews the frame while it is read, and the sum over it is wrong. The stock driver runs both panels at 19.2 MHz.
+
+| | 9.6 MHz | 19.2 MHz |
+|---|---|---|
+| A frame read, average / longest | 5.2 / 8.7 ms | 2.4 / 3.5 ms |
+| Bad checksums | 917 of 594,000 | 1 of 88,700 |
+| Firmware loaded again | 29 times | once, before the pen was used |
+| Pen packets | 0 | 15,559, of them 7 bad |
+| Frames a second, a finger down | 119-120 | 119-120 |
+
+Measured by opufaperuxu06-a11y on a CSOT tablet with v1.3.2 (pull request #35, two boots of 6893 s and 686 s). Our own logs at 9.6 MHz
+agree: 5.2 ms, and every frame that took longer than 6 ms was bad (§2). For a finger nothing changes but the time: a touch arrives 2.8 ms
+earlier, the interrupts stay one per frame, and the read thread, which sleeps in steps of 1 ms while the DMA runs, wakes about twice
+for a frame instead of five times (inferred from the two times). At rest there is one frame every 1.5 s either way.
+
+The engine's loopback does not leave the engine, so it passes at any rate. What shows whether the wires carry it is the trim ID and the
+CRC the controller checks its firmware with. When one of them fails at the first start, the bus comes up again at 9.6 MHz
+(`halfRate`, `tests/bus_rate_host.cpp`), and only after that SPI by hand. Once an image was taken the rate is not doubted any more: a
+reload that fails later has another reason.
 
 ### 4. Components reused (provenance in `package/PianoTouch/UPSTREAM`)
 
@@ -222,7 +245,7 @@ settings replace the defaults of our personality in them (measured: `Clicking = 
 | `piano-touch=N` | 2 (the daily line; `pianoboot::kDefaultTouchLevel`) | 0: inert (probe declines, nothing mapped); 1: steps 1-7, statistics and contacts in the log, nothing for macOS; 2: the same plus the native touch screen, every finger a touch of it (§17). At 2 positions are not logged (taps on an on-screen keyboard at the login window would spell a password) unless `piano-touch-trace=1` |
 | `piano-touch-stop=N` | 0 | stop before step N (2: survey only; 4: bus up and self-tested, controller untouched) |
 | `piano-touch-bus=N` | 0 | 0 GENI, else SPI by hand; 1 GENI only; 2 SPI by hand only (no SMMU access then) |
-| `piano-touch-khz=K` | 9600 | GENI SPI rate, 1000..19200 |
+| `piano-touch-khz=K` | 19200 | the SPI rate, 1000..19200. 19200 is the device tree's maximum and what the stock driver runs on both panels (§3.1); 9600 until v1.3.4. When the first start's identification or firmware does not get through, it goes on at 9600 |
 | `piano-touch-seirq=N` | 2 | engine interrupt outputs while polled: 2 on (13T and K90 keep them on, their status bits follow them; ArmCpu keeps unused SPIs disabled at the GIC); 1 off; 0 off, then on if the DMA loopback times out |
 | `piano-touch-smmu=0` | 1 | do not write the SMMU (read only) |
 | `piano-touch-loopback=0` | 1 | skip the engine's loopback self-test |
@@ -344,12 +367,13 @@ pointer, and give what §17.2 lists (§17.5 lists the checks).
 | `identify (GENI): NO NT36532 ... id ff ff ...` (or `00 ...`) then `identify (by hand)` | the engine does not reach the controller (pins, rate, CS) |
 | `FAILED at step 4: identify ...` | no answer by hand either: controller unpowered or not on these pins |
 | `firmware: lcd-id gpio100 = 0: CSOT` | unexpected for this unit: check the pin before trusting the image choice |
-| `firmware: download N FAILED: attempt 3, stage S (rc R)` | stage 1/2/4 with rc -5: transfers fail; 5: auto copy never ends; 8: reset state never 0xa0..0xaf (CRC mismatch, data corrupted: try `piano-touch-khz=4800`) |
+| `firmware: download N FAILED: attempt 3, stage S (rc R)` | stage 1/2/4 with rc -5: transfers fail; 5: auto copy never ends; 8: reset state never 0xa0..0xaf (CRC mismatch, data corrupted). At 19200 kHz the next line is the one below |
+| `geni: the controller does not get through at 19200 kHz: 9600 kHz from here on` | the first start only: no trim ID came back, or the controller's CRC refused the image. Touch works, a pen will not (§3.1): send the lines from `PianoTouch: start` on |
 | `stylus off NOT taken` / `baseline command (1) NOT taken` / `mode 2 NOT taken (continuing)` | the firmware did not clear the command byte; frames may still come (SunUEFI sends no baseline command): look at the frame lines |
 | `geni: transfer N: the engine is still busy` | a command still running 2 ms after the previous DMA completed: the engine hangs |
 | no `first gpio162 edge`, `0 on an edge`, no frames read at all, also under a finger | GPIO162 does not latch: nothing announces a frame, so nothing is read (§13). Every run so far latched its edges; `piano-touch-noedge=50` reads without them (the rules that ended in the watchdog loop) |
 | `frames: no frame for N ms with a contact or a gesture on (K times): taken as the lift` | an active controller stopped announcing under a finger (an edge lost?): the contact ended as a lift, the touch comes back with the next edge |
-| many `checksum BAD` | reads not synced to the edge, or slower than a frame: `piano-touch-khz=19200`; reads without an announced frame (B > 0) catch half-written frames |
+| many `checksum BAD` | reads not synced to the edge, or slower than a frame (`GENI divider 2` in the `geni: SE2 clock` line: §3.1); reads without an announced frame (B > 0) catch half-written frames |
 | `frames: 11 watchdog frames in a row (state S); the first read X, T ms after the read before it (...); N frames since the last start, M ms ago`, then `watchdog (state S, N frames in a row): the download again (K for the watchdog...)` | the controller's watchdog state (0xfd; 0xfe: idled first, swrst <- 0xaa): downloaded again at once, then every 10 s while it comes back, never given up. The first line says what preceded it (X: on an edge, on the line still high, or without either): `without either` means a read the controller had not announced (§13, B > 0: `piano-touch-noedge` set?); `on an edge` with B = 0 would refute §13's inference (record the line, the `frames: reads` line and what was going on) |
 | `geni: a QUP1/SE2 clock branch is off ...` | someone cleared PianoTouch's 0x52008 votes or the branch stopped: voted again, that transfer skipped (an SE2 access then would have stalled the bus) |
 | `FAILED at step 7: frames: 50 frame reads in a row failed` | the transport died mid-run |
@@ -367,7 +391,7 @@ without SE DMA. Input meanwhile: the keyboard cover, or the Mac's keyboard and m
 1. Does SE DMA run on SE2 with the FIFO disabled, and do its status bits latch with the interrupt outputs off? (step 3's loopback)
 2. Are the inferred clock facts right (vote bit 24, branch 0x1827c, the rate)? (step 3 lines)
 3. The orientation and the edge mapping natively (the verification step): Ubuntu's BOE no-flip and edge stretch, not yet seen here.
-4. Frame rate and checksum rate at 9.6 vs 19.2 MHz; CPU cost of the polled thread.
+4. The checksum rate at 19.2 MHz on a BOE panel, and the CPU cost of the polled thread (§3.1).
 5. Multi-touch: answered by the native touch screen (§17, §18). macOS's own direct-touch path takes every finger, and the
    multitouch trackpad detour of 2026-12-02 was deleted on 2026-12-24.
 6. Charger noise (USB cable always in): the stock driver and Ubuntu send the external-power state after every start (host

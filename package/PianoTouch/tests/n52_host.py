@@ -32,6 +32,7 @@ def extract(pkg, out):
     methods = [section(driver, 'TrackConfig trackConfig()', 'void note('),
                section(driver, 'static const char *command(', 'bool PianoTouch::startScanning()')]
     if current:
+        names.append('halfRate')
         methods += ['#include "TouchDisplay.inc"', '#include "TouchWorker.inc"', '#include "TouchRelease.inc"']
     else:
         names += ['run', 'latchIrq', 'clearLatch', 'armIrq', 'serve', 'displayKick', 'displayState',

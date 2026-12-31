@@ -33,7 +33,8 @@
 //   piano-touch-cpu-hold=US  the CPU latency hold while the panel is busy (default 2000; 0: none)
 //   piano-touch-stop=N       stop before step N (2: the read-only survey alone; 4: the bus up and tested, the controller untouched)
 //   piano-touch-bus=N        0 GENI, falling back to SPI by hand (default); 1 GENI only; 2 SPI by hand only
-//   piano-touch-khz=K        the SPI rate (default 9600; 1000..19200, the DT's maximum)
+//   piano-touch-khz=K        the SPI rate (default 19200, the DT's maximum and the stock driver's rate on both panels; 1000..19200). A
+//                            start whose identification or firmware does not get through goes on at 9600
 //   piano-touch-seirq=N      the engine's interrupt outputs while polled: 2 on (default: the 13T's SE DMA code and K90's driver on
 //                            this SE keep them on, their status bits follow them; ArmCpu leaves every unused SPI disabled at the
 //                            GIC); 1 off; 0 off, then on if the DMA loopback times out
@@ -155,6 +156,10 @@ struct Args {
 };
 Args gArgs;
 
+// The stock driver's rate on both panels (nvt_ts_probe: max_speed_hz=19200000): a frame takes 2.4 ms. At half of it 5.2 ms, longer than
+// the 4.17 ms between two frames with a pen.
+constexpr uint32_t kStockKhz = 19200, kHalfKhz = kStockKhz / 2;
+
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
   uint32_t v = fallback;
@@ -168,7 +173,7 @@ void readArgs()
   gArgs.level = bootArg("piano-touch", pianoboot::kDefaultTouchLevel);
   gArgs.stop = bootArg("piano-touch-stop", 0);
   gArgs.bus = clampArg(bootArg("piano-touch-bus", 0), 0, 2);
-  gArgs.khz = clampArg(bootArg("piano-touch-khz", 9600), 1000, 19200);
+  gArgs.khz = clampArg(bootArg("piano-touch-khz", kStockKhz), 1000, kStockKhz);
   gArgs.seirq = clampArg(bootArg("piano-touch-seirq", 2), 0, 2);
   gArgs.smmu = bootArg("piano-touch-smmu", 1);
   gArgs.loopback = bootArg("piano-touch-loopback", 1);
@@ -699,6 +704,7 @@ class PianoTouch : public IOService {
 
   uint32_t fReDozes = 0, fReDozeAcks = 0, fReDozeErrors = 0;
   uint32_t fRateKhz = 0;   // the SPI rate the GENI divider gives
+  bool fRateProven = false;   // the controller's CRC took an image at it
   int fPanel = kPanelUnknown;   // gpio100: the firmware image's panel
   // The display's rotation (piano-touch-rotate=1): requested by callPlatformFunction / setProperties, taken by the frame thread at a
   // touch-down (TouchRotation.h). With piano-touch-rotate=0 it stays 0.
@@ -723,6 +729,7 @@ class PianoTouch : public IOService {
   bool geniClocks();
   bool se2Clocked();
   bool geniLoopback();
+  bool halfRate();
   bool engineIdle();
   unsigned pollLimit(uint32_t len) const;
   bool gpioUp();
@@ -1347,6 +1354,17 @@ bool PianoTouch::geniUp()
   return true;
 }
 
+// The loopback stays inside the engine: whether the wires carry the rate shows in the first answer of the controller and in the CRC it
+// checks the firmware with. When one of them fails at the first start, the bus comes up again at half the rate and keeps it. False: no
+// slower rate to try, or the rate has carried an image before, so that it is not the reason.
+bool PianoTouch::halfRate()
+{
+  if (fBus != BusKind::geni || fRateProven || gArgs.khz <= kHalfKhz) return false;
+  note("geni: the controller does not get through at %u kHz: %u kHz from here on", gArgs.khz, kHalfKhz);
+  gArgs.khz = kHalfKhz;
+  return geniUp();
+}
+
 void PianoTouch::pinsToGpio()
 {
   // As Project-SunUEFI's GPIO SPI: all four GPIO inputs (6 mA, pull-down) first, CS high / CLK and MOSI low, then the outputs on
@@ -1383,7 +1401,7 @@ bool PianoTouch::gpioUp()
 // ------------------------------------------------------------------------------------------------------------- step 4-6
 bool PianoTouch::identify()
 {
-  for (unsigned round = 0; round < 2; ++round) {
+  for (;;) {
     const uint64_t t0 = nowMs();
     const int rc = pianotouch::identify(fChip);
     char id[40];
@@ -1391,7 +1409,9 @@ bool PianoTouch::identify()
          rc ? "NO NT36532" : "NT36532", fChip.tries, (unsigned long long)(nowMs() - t0), hex(fChip.id, 6, id, sizeof id), fChip.table,
          rc ? "" : fChip.e ? " (E)" : " (not E)", rc ? "" : fChip.cascade ? ", cascade" : ", single", fChip.eventBuf, fChip.pollInfo);
     if (!rc) return true;
-    if (inputQuiescing() || round || fBus != BusKind::geni || gArgs.bus != 0) break;
+    if (inputQuiescing()) break;
+    if (halfRate()) continue;
+    if (fBus != BusKind::geni || gArgs.bus != 0) break;
     note("identify: no answer over GENI: SPI by hand on the same pins");
     if (!gpioUp()) return false;
   }
@@ -1422,16 +1442,20 @@ bool PianoTouch::firmware()
       return false;
     }
   }
-  const uint64_t t0 = nowMs();
-  const int rc = download(fChip, fImage, fFw, fFwBytes);
-  ++fDownloads;
-  note("firmware: download %u %s: attempt %u, stage %u (rc %d), %u bytes written, %llu ms; reset state %#04x after %u polls%s",
-       fDownloads, rc ? "FAILED" : "done", fChip.attempt, fChip.stage, fChip.stageRc, fChip.written, (unsigned long long)(nowMs() - t0),
-       fChip.resetState, fChip.polls, fImage.cascade2nd ? "" : " (no auto copy)");
+  int rc;
+  do {
+    const uint64_t t0 = nowMs();
+    rc = download(fChip, fImage, fFw, fFwBytes);
+    ++fDownloads;
+    note("firmware: download %u %s: attempt %u, stage %u (rc %d), %u bytes written, %llu ms; reset state %#04x after %u polls%s",
+         fDownloads, rc ? "FAILED" : "done", fChip.attempt, fChip.stage, fChip.stageRc, fChip.written, (unsigned long long)(nowMs() - t0),
+         fChip.resetState, fChip.polls, fImage.cascade2nd ? "" : " (no auto copy)");
+  } while (rc && !inputQuiescing() && halfRate());
   if (rc) {
     stage(-5, "firmware: the controller did not boot the image (reset state never 0xa0..0xaf)");
     return false;
   }
+  fRateProven = true;
   // The edges latched until now were the old firmware's (or its watchdog state's): the new one's first announced frame comes next.
   fPin.clear();
   fQuiet.started(nowMs());
