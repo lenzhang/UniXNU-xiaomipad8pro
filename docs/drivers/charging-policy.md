@@ -1631,7 +1631,8 @@ How a session ends:
 
 "Final" lasts until the next plug-in, never until the next boot. After every end the pump is proven off before the voltage goes back to 5 V,
 and the buck continues from there. A retry starts from the decoded 9 V. After MiPPS the 9 V may be one nobody can decode (the firmware's
-list): that one goes back to 5 V for the retry. Each state change is one log line.
+list): that one goes back to 5 V for the retry. Each state change is one log line. A session without a verified adapter has no authorization to
+lose: a proof that is missing or a firmware exchange ends it as `contract` at most, with the pump again by the first row ([§33](#33-charging-as-fast-as-stock-allows-w-485-2026-12-31)).
 
 Reading it without a meter: `machdep.piano_power_charge` and the `Pump` string of `PianoCharge` carry one line:
 `pump state= gate= adapter= auth= rung= ask= bus= buck= batt= cell= tbat= tconn= tskin= tdie= sessions= carried= errors= last= exits=`.
@@ -1640,7 +1641,7 @@ Temperatures are in tenths of a degree. `carried` counts the sessions that reall
 
 Packaging: without the MiPPS key file no authentication runs. The policy then counts it as not available (`pd_auth_unavailable`), which
 opens the adapter gate like a failed one: a charger whose own list has a usable PPS object is pumped, up to 4.1 A at the input and 8 A at the
-battery (`cp_session_host`, `unverifiedLadder`; not yet seen on a tablet). A Xiaomi charger that lists PPS only after MiPPS stays at the
+battery (`cp_session_host`, `unverifiedLadder`; seen on tablet 2 for a few seconds, 2026-12-31, §33.5). A Xiaomi charger that lists PPS only after MiPPS stays at the
 `source` gate and on the 9 V buck, 1.6 A. For a build with the key, use `PIANO_POWER_MIPPS=require`, stage the
 file on the ESP, and check with `tooling/k27/check-mipps-packaging.sh KC ESP_IMG`.
 
@@ -1702,6 +1703,8 @@ K = kernel log, Q = device tree); X = line of the Linux port's `xiaomi_mca.c` (r
 | 80/75 setting | the user's | not compared | none | the same: it is the user's choice, off by default |
 | **Distrust** | | | | |
 | Rp after a sag | off for the attach | not known | cap for the attach | steps again after the cool-down |
+| Pump without MiPPS, a part of the source's proof missing for a moment | final for the attach (`auth-lost`) | not known | no such check: the authorization is read only above the standard current (X4509-4528) | the pump goes on and asks nothing meanwhile; missing for 8 s, or the PPS lease of 8 s over: `contract`, tried again |
+| Pump without MiPPS, VERIFY_PROCESS set (an exchange of the firmware's own) | final for the attach | not known | no such check | ends in order as `contract`; the pump again once it reads 0 |
 | Wet port | charging off | not known | 5 V, no pump, the buck goes on | as the Linux port |
 | Gauge silent | charge off | not known | 500 mA, float 4400 | as the Linux port; with the 80 % setting on, off after 60 s |
 | Gauge alarm byte unread (255) | 500 mA, no 9 V | not known | ignored | ignored |
@@ -1754,6 +1757,21 @@ does not start (stock), and the buck finishes.
    (5 V charging goes on during both, at up to 1600 mA during the first).
 6. The restart of a stuck charger: three an attach, two minutes apart.
 7. The paths of old boot arguments (no strict contract) keep their waits. The product does not take them.
+8. A pump session that began verified and loses that is final for the attach, as in the Linux port (X3278).
+
+**The evidence for the two `contract` rows.** Tablet 2, v1.3.4 without a key, a Xiaomi charger straight in the port, 84 %, 24 °C, 2026-12-31 21:55
+(measured): seconds after the plug `sessions=1 carried=1 batt=3173mA bus=9388mV list=3 adapter=PD PPS`, then `state=latched last=auth-lost
+exits=auth-lost:1` and no pump until the replug; the buck gave 9 V 1.6 A, 11 W into the cells. So this charger lists PPS without a key and the pump
+runs on it. Which reading was missing was not logged. From the code, each of these ended the session in one pass:
+
+| Reading | When it is missing |
+|---|---|
+| UCSI status | from a connector change until the next status answers. Captured 2026-12-13 (§30): about 4 s after a voltage change, for 32 ms. The most likely one here (inferred) |
+| PD state `0x2100d` | reads other than 2 while a request is in transition (inferred, not captured), or one read fails |
+| VERIFY_PROCESS, the list, the bus | one read times out or fails; the next cycle has it again |
+| Bus older than 8 s | no cycle finished for 8 s. The PPS lease ends at the same time, so this one ends the session, now as `contract` |
+
+The session logs the missing one: `cp session: the source's proof is missing: ...`, once per reason.
 
 #### 33.6 Tests
 
@@ -1767,6 +1785,7 @@ All in `package/PianoPower/tests`, run by `run-charge-host.sh` unless marked.
 | Captured fallback to 5 V | `xiaomi_orig_replay_host`, `pdo_firmware_host` |
 | Pump stop at 45 °C, connector ladder, skin latch, strikes | `cp_session_host` `gates`, `exits`, `bounded`; `cp_sim_host`; `session-stock` |
 | Pump retry slots | `pump_route_host` |
+| `auth-lost` of an unverified session | `cp_session_host` `proofGap`; `cp_mca_host` `unauthenticatedPps` (each reading in turn; both fail without the change) |
 
 | Protection kept | Test that it trips |
 |---|---|
@@ -1776,6 +1795,7 @@ All in `package/PianoPower/tests`, run by `run-charge-host.sh` unless marked.
 | Die derate and stop | `cp_session_host` `derate` |
 | Pump off before the voltage falls, stuck pump | `cp_session_host` `stuck`, `buckHandback`; `cp_sim_host` (30000 random episodes run alone, 3000 in the suite) |
 | 5 V sag, lost bus, refused current | `policy_host` `source_current_at_once`, `testDailyFiveVoltBudget` |
+| The electrical guards while the proof is missing; a verified session that loses it | `cp_session_host` `proofGap` |
 | Gauge alarm, silent gauge | `power_buck_health_stress_host`; `policy_host` `stale_session_rows` |
 
 #### 33.7 For the second reviewer

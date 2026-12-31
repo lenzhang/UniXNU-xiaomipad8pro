@@ -98,6 +98,7 @@ typedef struct {
     uint8_t raised_list;     /* ... from the firmware's list, with no decoded contract a session could start from */
     uint8_t mipps_cleanup_pending;   /* ChargeMipps.h: no voltage request while set */
     uint8_t verify_idle, pd_authenticated;
+    uint8_t verify_busy;     /* VERIFY_PROCESS read as not 0: the firmware runs an exchange of its own (not: it was not read) */
     uint8_t pd_auth_failed, pd_auth_unavailable;  /* clean failure or no exchange, with fresh proof */
     /* the firmware's bus reading */
     uint8_t bus_valid;
@@ -158,6 +159,8 @@ typedef struct {
     uint64_t pps_sent_ms, pps_confirmed_ms;
     uint32_t active_attach, active_service;
     uint8_t active_src, mca_authority;
+    uint8_t began_verified;  /* the authorization this session began with: only such a session has one to lose */
+    uint64_t proof_ms;       /* the last call on which the source's proof (auth_finished) was complete */
     uint8_t taper_polls;     /* consecutive CV polls with the measured battery current under the taper end */
     uint8_t stall_polls;     /* consecutive CC polls with next to nothing on the bus */
     uint8_t cell_zone, cell_zone_valid, cold_fv;
@@ -208,6 +211,7 @@ typedef struct {
 #define PIANO_CPS_WAKE_SETTLE_MS 3000u    /* awake this long before a session may start (and after every wake) */
 #define PIANO_CPS_PPS_REFRESH_MS 4000u
 #define PIANO_CPS_PPS_EXPIRE_MS 8000u
+#define PIANO_CPS_PROOF_MS 8000u          /* an unverified session's proof may be missing this long (CpMcaObservation::kFreshMs) */
 #define PIANO_CPS_ERRORS_MAX 11u          /* Ubuntu: total errors >= 11 end the session */
 #define PIANO_CPS_I2C_ERRORS_MAX 5u       /* stock: this many chip failures end the pump for the attach */
 

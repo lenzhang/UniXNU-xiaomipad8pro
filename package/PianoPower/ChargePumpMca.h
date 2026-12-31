@@ -13,6 +13,7 @@ namespace pianopower {
 // between cycles, so a cycle after the ACK measures the setting made by that write.
 struct CpMcaObservation {
   static constexpr uint64_t kFreshMs = 8000;
+  static_assert(kFreshMs == PIANO_CPS_PROOF_MS);
   uint64_t busMs = 0, sampledMs = 0, attachMs = 0;
 
   static bool boardFresh(const piano_board_temps &board, bool ok, uint32_t boardAge, unsigned i)
@@ -68,6 +69,25 @@ struct CpMcaObservation {
            piano_mca_has(&m, McaPdState) && m.value[McaPdState] == 2 &&
            !c.connector_event && c.connected && c.sink && c.pd &&
            (holding ? piano_contract_status_held(&c, now) : piano_contract_status_fresh(&c, now));
+  }
+
+  // VERIFY_PROCESS: idle, busy (an exchange of the firmware's own), or not read (neither).
+  static void verifyState(PianoCpSys &sys, const PianoMca &m)
+  {
+    const bool read = piano_mca_has(&m, McaVerify) != 0;
+    sys.verify_idle = read && !m.value[McaVerify];
+    sys.verify_busy = read && m.value[McaVerify];
+  }
+
+  // Which term of standardCurrent (holding) does not stand, for the log.
+  const char *missing(const PianoMca &m, const PianoChargeContract &c, uint64_t now) const
+  {
+    return !piano_mca_has(&m, McaVerify) ? "VERIFY_PROCESS not read" : m.value[McaVerify] ? "VERIFY_PROCESS set" :
+           c.connector_event ? "a connector event" : !piano_contract_status_held(&c, now) ? "no current UCSI status" :
+           !(c.connected && c.sink && c.pd) ? "the UCSI status is no PD sink" :
+           !piano_mca_has(&m, McaPdState) ? "the PD state not read" : m.value[McaPdState] != 2 ? "the PD state is not ready" :
+           !ready ? "the last cycle was not complete" : !busMs ? "the bus not read" :
+           now - busMs > kFreshMs ? "the bus reading is old" : "the attachment's own proof";
   }
 
   static bool offersPps(const PianoMca &m)

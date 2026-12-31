@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 using namespace pianopower;
 
@@ -862,9 +863,11 @@ struct Charger {
     sys.cells_valid = 1;
     sys.vbat_min_mv = vbat - 20;
     sys.ibat_a_ma = sys.ibat_b_ma = 2000;
-    sys.verify_idle = auth.state == PIANO_MIPPS_DONE;
+    CpMcaObservation::verifyState(sys, m);
+    sys.verify_idle &= auth.state == PIANO_MIPPS_DONE;
     sys.pd_authenticated = ChargeLink::pdAuthenticated(m, auth.verified && auth.cleared);
-    sys.pd_auth_failed = failed();
+    sys.pd_auth_failed = failed() && observation.standardCurrent(m, contract, now, buck.st.attach_ms, doneMs, true, false,
+                                                                state.mca_authority);   // PianoPower::cpStandardCurrent
     sys.mipps_cleanup_pending = auth.state != PIANO_MIPPS_DONE || !(failed() || passed());
     piano_mipps_fill_cp_in(&auth, 1, &driver);
     const bool current = observation.current(sys, m.links, buck.st.attach_ms);
@@ -1017,8 +1020,50 @@ void unauthenticatedPps() {
   stops(PIANO_CPS_EXIT_TBAT, [](Charger &c) {c.temp = 550;});
   stops(PIANO_CPS_EXIT_PUMP_FAULT, [](Charger &c) {c.driver.faults = PIANO_CP_FAULT_HW;});
   stops(PIANO_CPS_EXIT_CONN, [](Charger &c) {c.conn = 60000;});   // stock's connector rule, from this pass's reading
-  stops(PIANO_CPS_EXIT_AUTH_LOST, [](Charger &c) {c.doneMs = ~0ull;});       // another attachment's result proves nothing
+  stops(PIANO_CPS_EXIT_CONTRACT, [](Charger &c) {c.doneMs = ~0ull;});        // another attachment's result proves nothing
   stops(PIANO_CPS_EXIT_AUTH_LOST, [](Charger &c) {c.state.req_ma = 4150;});  // above the unauthenticated cap
+
+  // Each reading of the proof missing for one pass, as the worker can meet it: the pump goes on. Missing for good: CONTRACT in time.
+  struct Term {const char *what; void (*f)(Charger &);};
+  std::vector<const char *> named;
+  const Term terms[] = {
+    {"a connector event (captured 2026-12-13, seconds after a voltage request): the status is invalid until the next one answers",
+     [](Charger &c) {c.contract.connector_event = 1; piano_contract_invalidate(&c.contract, PIANO_CONTRACT_CHANGED, 1);}},
+    {"a notification older than its grace", [](Charger &c) {c.contract.notify_pending = 1; c.contract.notify_ms = c.now - 1001;}},
+    {"the status older than 15 s", [](Charger &c) {c.contract.updated_ms = c.now - PIANO_CONTRACT_FRESH_MS - 1;}},
+    {"the bus read failed", [](Charger &c) {c.observation.busMs = 0;}},
+    {"the bus read older than 8 s", [](Charger &c) {c.observation.busMs = c.now - 8001;}},
+    {"VERIFY_PROCESS not read", [](Charger &c) {c.m.valid &= ~(1u << McaVerify);}},
+    {"the PD state not read", [](Charger &c) {c.m.valid &= ~(1u << McaPdState);}},
+    {"the PD state in a transition", [](Charger &c) {c.m.value[McaPdState] = 5; c.observation.ready = false;}},
+    {"a status without PD", [](Charger &c) {c.contract.pd = 0;}},
+    {"a cycle without the list", [](Charger &c) {c.observation.ready = false; c.observation.count = 0;}},
+  };
+  for (const Term &t : terms) {
+    const auto pass = [&](Charger &c) {c.now += 199; c.cycle(); c.publish(); t.f(c); c.step();};
+    Charger c(kOpenPps, 3, 0x7301f464, false);
+    c.run(20);
+    CHECK(c.state.state == PIANO_CPS_CC);
+    for (unsigned i = 0; i < 5; ++i) {
+      pass(c);
+      if (!i) named.push_back(c.observation.missing(c.m, c.contract, c.now));
+      CHECK(!c.sys.pd_auth_failed && c.state.state == PIANO_CPS_CC && !c.plan.exit_reason && c.driver.switching);
+      CHECK(!(c.plan.out.req_valid & PIANO_CP_REQ_PPS));
+      c.contract.connector_event = c.contract.notify_pending = 0;
+      c.run(2);
+      CHECK(c.state.state == PIANO_CPS_CC && c.state.sessions == 1 && c.driver.switching);
+    }
+    const uint64_t from = c.now;
+    while (c.state.state == PIANO_CPS_CC && c.now < from + 20000) {pass(c); c.contract.connector_event = c.contract.notify_pending = 0;}
+    if (c.plan.exit_reason != PIANO_CPS_EXIT_CONTRACT) std::printf("  %s: exit %s\n", t.what, piano_cp_exit_name(c.plan.exit_reason));
+    CHECK(c.plan.exit_reason == PIANO_CPS_EXIT_CONTRACT && !c.driver.switching && c.now - from <= PIANO_CPS_PROOF_MS + 200);
+  }
+  const char *const expect[] = {"a connector event", "no current UCSI status", "no current UCSI status", "the bus not read", "the bus reading is old",
+                                "VERIFY_PROCESS not read", "the PD state not read", "the PD state is not ready", "the UCSI status is no PD sink",
+                                "the last cycle was not complete"};
+  CHECK(named.size() == 10);
+  for (unsigned i = 0; i < named.size(); ++i) CHECK(!std::strcmp(named[i], expect[i]));
+  stops(PIANO_CPS_EXIT_AUTH_LOST, [](Charger &c) {c.state.began_verified = 1;  c.doneMs = ~0ull;});
 
   // a PD charger without a PPS object: the buck's fixed 9 V, never the pump
   Charger plain(kBefore, 2, 0x1304b12c, false);

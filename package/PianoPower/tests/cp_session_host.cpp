@@ -172,9 +172,9 @@ static void unverifiedLadder() {
   CHECK(skipped.toCC());
   skipped.ticks(200);
   CHECK(skipped.s.req_ma == 4100 && skipped.s.ibat_target_ma == 8000);
-  skipped.y.verify_idle = 0;
+  skipped.y.verify_idle = 0; skipped.y.verify_busy = 1;   // the firmware's own exchange: an orderly end, no latch (proofGap)
   skipped.tick();
-  CHECK(skipped.p.exit_reason == PIANO_CPS_EXIT_AUTH_LOST);
+  CHECK(skipped.p.exit_reason == PIANO_CPS_EXIT_CONTRACT && skipped.p.out.action == PIANO_CP_ACT_STOP);
   Bench cable;
   unverified(cable);
   cable.y.apdo_ma = 3000;
@@ -184,6 +184,133 @@ static void unverifiedLadder() {
   b.s.req_ma = 4150;                            // above the unverified cap: over at once
   b.tick();
   CHECK(b.p.exit_reason == PIANO_CPS_EXIT_AUTH_LOST && b.p.out.action == PIANO_CP_ACT_STOP);
+}
+
+// Tablet, 2026-12-31 21:55 (v1.3.4 without a key, a Xiaomi charger that lists PPS): carried=1, then auth-lost within seconds and
+// latched until the replug. An unverified session's proof is a set of readings; one of them missing for a pass is not an end.
+struct Gap {const char *what; void (*f)(Bench &);};
+static const Gap kGap[] = {
+  {"VERIFY_PROCESS not read", [](Bench &b) {b.y.verify_idle = 0;}},
+  {"the UCSI status away, the list still there", [](Bench &b) {b.y.pd_auth_failed = b.y.pd_auth_unavailable = 0; b.y.mca_blocked = 1;}},
+  {"the whole observation away", [](Bench &b) {
+     b.y.pd_auth_failed = b.y.pd_auth_unavailable = b.y.mca_ready = b.y.bus_valid = b.y.src_kind = 0;
+     b.y.apdo_min_mv = b.y.apdo_max_mv = b.y.apdo_ma = 0;}},
+};
+static void proved(Bench &b, bool skipped) {
+  b.source();
+  unverified(b);
+  b.y.pd_auth_failed = !skipped; b.y.pd_auth_unavailable = skipped;
+  b.y.mca_blocked = b.y.verify_busy = 0;
+}
+// the source's readings back, the session's own request and the buck's votes as they are
+static void answered(Bench &b, bool skipped) {
+  const auto was = b.y;
+  const uint32_t bus = b.onBusMv;
+  proved(b, skipped);
+  b.y.vbus_mv = was.vbus_mv; b.y.buck_icl_set_ma = was.buck_icl_set_ma; b.y.buck_fcc_set_ma = was.buck_fcc_set_ma;
+  b.y.pps_taken_word = was.pps_taken_word; b.y.pps_ack_ms = was.pps_ack_ms; b.y.pps_bus_ms = was.pps_bus_ms; b.onBusMv = bus;
+}
+static void proofGap() {
+  for (const bool skipped : {false, true}) for (const Gap &g : kGap) {
+    // one pass without it, in every state of a session: it goes on, and nothing is asked meanwhile
+    for (int state = PIANO_CPS_BUCK_HOLD; state <= PIANO_CPS_CC; ++state) {
+      Bench b;
+      proved(b, skipped);
+      CHECKN(b.until(state), g.what);
+      const size_t words = b.words.size(), actions = b.actions.size();
+      g.f(b);
+      b.tick();
+      CHECKN(b.s.state == state && b.p.owns_volt && !b.p.exit_reason && b.words.size() == words && b.actions.size() == actions, g.what);
+      answered(b, skipped);
+      CHECKN(b.toCC(), g.what);
+      b.ticks(300);
+      CHECKN(b.s.state == PIANO_CPS_CC && b.s.sessions == 1 && !b.s.total_errors && b.s.ibus_target_ma == 3800, g.what);
+    }
+    // a pass in every ten, for five minutes (a connector event at each request)
+    Bench often;
+    proved(often, skipped);
+    CHECKN(often.toCC(), g.what);
+    for (unsigned i = 0; i < 300; ++i) {g.f(often); often.tick(); answered(often, skipped); often.ticks(9);}
+    CHECKN(often.s.state == PIANO_CPS_CC && often.s.sessions == 1, g.what);
+    // away for good: over within the freshness limit, not final, and the next session starts once the proof is back
+    Bench gone;
+    proved(gone, skipped);
+    CHECKN(gone.toCC(), g.what);
+    gone.ticks(100);
+    g.f(gone);
+    const uint64_t from = gone.now;
+    CHECKN(gone.until(PIANO_CPS_STOPPING, 9000), g.what);
+    CHECKN(gone.p.exit_reason == PIANO_CPS_EXIT_CONTRACT && gone.now - from <= PIANO_CPS_PROOF_MS + 100 && gone.now - from > 3000, g.what);
+    gone.ticks(200);
+    CHECKN(gone.s.state == PIANO_CPS_IDLE && gone.s.sessions == 1 && gone.handbacks == 1 && !gone.handbackWhileOn, g.what);
+    proved(gone, skipped);
+    CHECKN(gone.toCC() && gone.s.sessions == 2 && gone.s.carried == 2, g.what);
+    // before the enable no PPS lease runs: the limit is the proof's own
+    Bench early;
+    proved(early, skipped);
+    early.buckObeys = false;
+    CHECKN(early.until(PIANO_CPS_BUCK_HOLD), g.what);
+    g.f(early);
+    early.ticks(79);
+    CHECKN(early.s.state == PIANO_CPS_BUCK_HOLD, g.what);
+    early.ticks(2);
+    CHECKN(early.s.exits[PIANO_CPS_EXIT_CONTRACT] == 1 && early.s.state != PIANO_CPS_LATCHED, g.what);
+    // every guard still acts in the gap, at once
+    struct Guard {int why; void (*f)(Bench &);};
+    static const Guard kGuard[] = {
+      {PIANO_CPS_EXIT_BUS_HIGH, [](Bench &b) {b.d.adc.ibus_ma = 7000;}},
+      {PIANO_CPS_EXIT_BUS_HIGH, [](Bench &b) {b.d.adc.vbus_mv = 11000;}},
+      {PIANO_CPS_EXIT_CELL_OCP, [](Bench &b) {b.y.ibat_b_ma = 7001;}},
+      {PIANO_CPS_EXIT_GAUGE, [](Bench &b) {b.y.cells_valid = 0;}},
+      {PIANO_CPS_EXIT_GAUGE, [](Bench &b) {b.d.adc.valid = 0;}},
+      {PIANO_CPS_EXIT_SOURCE_LOST, [](Bench &b) {b.d.adc.vbus_mv = 300;}},
+      {PIANO_CPS_EXIT_SOURCE_LOST, [](Bench &b) {b.y.attached = 0;}},
+      {PIANO_CPS_EXIT_DETACH, [](Bench &b) {b.y.attached = b.y.physical_sink = 0;}},
+      {PIANO_CPS_EXIT_SAFETY, [](Bench &b) {b.y.safety_stop = 1;}},
+      {PIANO_CPS_EXIT_CONN, [](Bench &b) {b.y.t_conn_dc = 650;}},
+      {PIANO_CPS_EXIT_TBAT, [](Bench &b) {b.y.t_warm_dc = 550;}},
+      {PIANO_CPS_EXIT_TDIE, [](Bench &b) {b.d.adc.tdie_dc = 1250;}},
+      {PIANO_CPS_EXIT_TAPER, [](Bench &b) {b.y.vbat_max_mv = 4551;}},
+      {PIANO_CPS_EXIT_PUMP_FAULT, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_HW;}},
+      {PIANO_CPS_EXIT_PUMP_FAULT, [](Bench &b) {b.d.switching = 0;}},
+      {PIANO_CPS_EXIT_CONTRACT, [](Bench &b) {b.y.mipps_cleanup_pending = 1;}},
+      {PIANO_CPS_EXIT_AUTH_LOST, [](Bench &b) {b.s.req_ma = 4150;}},
+    };
+    for (const Guard &x : kGuard) {
+      Bench b;
+      proved(b, skipped);
+      CHECKN(b.toCC(), g.what);
+      b.ticks(30);
+      g.f(b);
+      b.tick();
+      b.fault = x.f;
+      b.tick();
+      CHECKN(b.p.exit_reason == x.why && b.p.out.action == PIANO_CP_ACT_STOP, piano_cp_exit_name(x.why));
+    }
+  }
+  // the firmware's own exchange: over at once, no start while it runs, the next session after it
+  Bench busy;
+  proved(busy, true);
+  CHECK(busy.toCC());
+  busy.ticks(100);
+  busy.y.verify_idle = 0; busy.y.verify_busy = 1; busy.y.pd_auth_unavailable = 0;
+  busy.tick();
+  CHECK(busy.p.exit_reason == PIANO_CPS_EXIT_CONTRACT && busy.p.out.action == PIANO_CP_ACT_STOP);
+  busy.ticks(600);
+  CHECK(busy.s.state == PIANO_CPS_IDLE && busy.s.sessions == 1 && busy.s.gate == PIANO_CPS_GATE_AUTH);
+  proved(busy, true);
+  CHECK(busy.toCC() && busy.s.sessions == 2);
+  // a session that began verified has an authorization to lose: one pass, final (X3278)
+  for (const auto lose : {+[](Bench &b) {b.d.mipps_verified = b.y.pd_authenticated = 0; b.y.pd_auth_failed = 1;},
+                          +[](Bench &b) {b.y.pd_authenticated = 0;}, +[](Bench &b) {b.y.verify_idle = 0;}}) {
+    Bench b;
+    CHECK(b.toCC());
+    lose(b);
+    b.tick();
+    CHECK(b.p.exit_reason == PIANO_CPS_EXIT_AUTH_LOST);
+    b.ticks(50);
+    CHECK(b.s.state == PIANO_CPS_LATCHED);
+  }
 }
 
 struct Gate {const char *what; int gate; void (*f)(Bench &);};
@@ -928,6 +1055,7 @@ int main() {
   }
   ladder();
   unverifiedLadder();
+  proofGap();
   gates();
   goesFirst();
   exits();

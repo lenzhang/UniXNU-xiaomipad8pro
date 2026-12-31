@@ -131,6 +131,15 @@ static int auth_finished(const PianoCpSys *y, const struct piano_cp_in *d)
                                               y->pd_auth_failed || y->pd_auth_unavailable);
 }
 
+/* A session that began without a verified adapter has no authorization to lose: its ceiling is the third-party 4.1 A all the time. Its
+ * proof is a set of readings, and any of them can be missing for a moment: a connector change a few seconds after a voltage
+ * request empties the UCSI status until the next one answers (captured 2026-12-13: 32 ms), a read fails, the PD state is in a
+ * transition. On 2026-12-31 one such pass ended the pump for the attach (auth-lost). While the proof is missing nothing is asked, started or regulated; every stop below still acts. */
+static int proof_missing(const PianoCpSys *y, const struct piano_cp_in *d, const PianoCpState *s)
+{
+    return !s->began_verified && !auth_finished(y, d);
+}
+
 static uint32_t source_budget(const struct piano_cp_in *d)
 {
     /* chgalign B2: the verified budget needs a PD_VERIFIED re-read from the firmware taken after the session's start
@@ -495,9 +504,11 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
         if (d->adc.vbus_mv >= (int32_t)PIANO_CPS_REQ_MAX_MV) *faults = PIANO_CP_FAULT_HW;
         return PIANO_CPS_EXIT_BUS_HIGH;
     }
-    if (!auth_finished(y, d) || (!d->mipps_verified && s->req_ma > PIANO_CP_THIRD_IBUS_MA)) return PIANO_CPS_EXIT_AUTH_LOST;
+    const int missing = proof_missing(y, d, s);
+    if ((!missing && !auth_finished(y, d)) || (!d->mipps_verified && s->req_ma > PIANO_CP_THIRD_IBUS_MA)) return PIANO_CPS_EXIT_AUTH_LOST;
+    if (missing && (y->verify_busy || x->now >= s->proof_ms + PIANO_CPS_PROOF_MS)) return PIANO_CPS_EXIT_CONTRACT;
     if (s->active_src == PIANO_CPS_SRC_NONE) return PIANO_CPS_EXIT_CONTRACT;
-    if (!y->mca_ready || (s->req_word && (s->req_mv < y->apdo_min_mv || s->req_mv > y->apdo_max_mv || s->req_ma > y->apdo_ma)))
+    if ((!y->mca_ready && !missing) || (y->mca_ready && s->req_word && (s->req_mv < y->apdo_min_mv || s->req_mv > y->apdo_max_mv || s->req_ma > y->apdo_ma)))
         return PIANO_CPS_EXIT_CONTRACT;
     if (s->state >= PIANO_CPS_ENABLING && x->now >= s->pps_confirmed_ms + PIANO_CPS_PPS_EXPIRE_MS) return PIANO_CPS_EXIT_CONTRACT;
     if (y->mipps_cleanup_pending) return PIANO_CPS_EXIT_CONTRACT;
@@ -821,9 +832,11 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
         pump_route_delivered(&s->route, now, now >= s->opened_ms + PUMP_ROUTE_STEADY_MS);
     }
     uint32_t faults = 0;
+    if (auth_finished(sys, drv)) s->proof_ms = now;
     if (in_session(s->state)) {
         const uint8_t why = stop_reason(&x, &faults);
         if (why) begin_exit(&x, why, faults);
+        else if (proof_missing(sys, drv, s)) goto held;   /* what runs keeps running as it was asked */
     }
 
     switch (s->state) {
@@ -851,6 +864,7 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
             s->active_attach = sys->attach_seq;
             s->active_service = sys->service_generation;
             s->mca_authority = 1;
+            s->began_verified = drv->mipps_verified;
             s->parallel_done = 0;
             s->boost_ms = s->decrease_ms = 0;
             s->buck_step = s->taper_polls = s->stall_polls = 0;
@@ -1034,6 +1048,7 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
             (void)ask_pps(&x, s->req_mv, s->req_ma > cap ? cap : s->req_ma);
         }
     }
+held:
     if (s->state == PIANO_CPS_LATCHED) s->gate = PIANO_CPS_GATE_LATCHED;
     else if (s->state != PIANO_CPS_IDLE) s->gate = PIANO_CPS_GATE_RUNNING;
     p->state = s->state;

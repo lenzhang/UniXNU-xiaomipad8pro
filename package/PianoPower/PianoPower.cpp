@@ -703,6 +703,7 @@ struct CpSession {
   uint32_t ppsWord = 0, ppsTaken = 0;
   uint32_t buckCycle = 0;
   uint64_t busReadMs = 0, attachMs = 0, revokedAuthMs = 0;
+  const char *missingShown = nullptr;   // the missing part of an unverified session's proof last logged
   uint64_t sessionStartMs = 0;    // chgalign B2: this session's EV_START; the post-start verified re-read is newer than it
   uint32_t budgetMa = 0;          // the budget the log last showed (each step up/down logs once)
   CpMcaObservation mca;
@@ -2647,7 +2648,13 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   // MiPPS: done/verified/budget from the engine; not eligible (off, no key, not a PD source above 5 V, a start refused) = done,
   // unverified, CN third-party ceiling
   const bool mippsOn = gArgs.mipps && gMippsKeys.count;
-  y.verify_idle = piano_mca_has(&fMca, McaVerify) && fMca.value[McaVerify] == 0;
+  CpMcaObservation::verifyState(y, fMca);
+  // an unverified session waits while its proof is missing (ChargePumpSession.c proof_missing): say once per reason what is missing
+  if (was >= PIANO_CPS_BUCK_HOLD && was <= PIANO_CPS_CV && !S.st.began_verified && !standard) {
+    const char *const why = S.mca.missing(fMca, fContract, now);
+    if (why != S.missingShown) note("cp session: the source's proof is missing: %s", why);
+    S.missingShown = why;
+  }
   y.pd_authenticated = ChargeLink::pdAuthenticated(fMca, mippsExchangeCurrent());
   const bool tried = gMippsTriedSeq == gMippsAttachSeq && gMippsAttachSeq;
   const bool willRun = mippsOn && (gMippsActive || (tried && gMipps.state == PIANO_MIPPS_DONE) || (!tried && mippsEligibleNow(now)));
@@ -2689,6 +2696,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   const PianoCpPlan &p = S.plan;
   if (p.events & PIANO_CPS_EV_START) {
     S.powerLogMs = 0;
+    S.missingShown = nullptr;
     fLink.cancelQueued(fMca);
     S.sessionStartMs = now;   // chgalign B2: the post-start verified re-read must be newer than this
     S.budgetMa = S.drv.source_budget_ma;
