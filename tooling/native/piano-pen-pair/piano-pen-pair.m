@@ -109,7 +109,7 @@ int main(int argc, const char *argv[]) {
         size_t size = sizeof build;
         sysctlbyname("kern.osversion", build, &size, NULL, 0);
         const bool terminal = isatty(STDIN_FILENO);
-        say(@"open: piano-pen-pair 1.1.1 %s macos=%s %s", name, build, terminal ? "terminal" : "window");
+        say(@"open: piano-pen-pair 1.1.2 %s macos=%s %s", name, build, terminal ? "terminal" : "window");
 
         // Hidden behind another window an application is slowed down; a pairing cannot wait for that.
         static id activity;

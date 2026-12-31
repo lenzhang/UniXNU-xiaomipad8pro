@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026 Leo Zhang.
-# What piano-pen-pair decides (pen_pair_host.c); the program with its window over a made-up Bluetooth (pen_pair_app.m), one process for each
+# What piano-pen-pair decides (pen_pair_host.c); what it reads from the registry (pen_system_host.m); the program with its window over a made-up Bluetooth (pen_pair_app.m), one process for each
 # scenario; both builds. Needs macOS on Apple silicon and a logged-in desktop: windows open and are clicked, about three minutes in all.
 set -euo pipefail
 [ "$(uname)" = Darwin ] || { echo "SKIP: needs macOS"; exit 0; }
@@ -13,6 +13,9 @@ xcrun clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -
 flags=(-arch arm64 -mmacosx-version-min=14.0 -fobjc-arc -fblocks -O1 -g -Wall -Wextra -Werror)
 frameworks=(-framework AppKit -framework CoreBluetooth -framework IOKit)
 xcrun clang "${flags[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all "$P/pen_pair_app.m" "${frameworks[@]}" -o "$T/app-test"
+xcrun clang "${flags[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all "$P/pen_system_host.m" "${frameworks[@]}" -o "$T/system-host"
+"$T/system-host"
+
 failed=0
 # scenario NAME EXIT-CODE RESULT [line that must be in the log | !line that must not]...
 scenario() {

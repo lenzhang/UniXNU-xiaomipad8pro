@@ -46,6 +46,12 @@ value read from the pen is written, and of an error only its domain and code.
 Exit status: 0 done, 2 usage, 3 no radio, 4 a step is missing, 5 Bluetooth not allowed, 6 cancelled or not answered, 70 the run loop does
 not stay, 128 and up a signal.
 
+## The driver's check mark
+
+Up to v1.3.3 `PianoPenReports` does not register itself, so `ioreg` shows it as `!registered` and matching by class does not find it. The
+tool then looks for it under the pen's HID device and says once `driver: under the HID device, not registered`. The mark means that the
+driver opened the pen's reports, not that the panel sees the pen: that is `penframes=` in `sysctl machdep.piano_touch_native`.
+
 ## Why the question is no NSAlert
 
 Version 1.0 ran an `NSAlert` from a timer inside `CFRunLoopRun()`. The end of a modal session leaves a stop for the run loop; it ended the
