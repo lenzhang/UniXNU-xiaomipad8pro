@@ -81,9 +81,10 @@ static EFI_STATUS read_picker_event(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *input, struc
     return EFI_SUCCESS;
 }
 
-/* Only borrow an existing screen-aligned provider. No device reset, event
- * ownership or controller state to unwind. Revalidate before using an interface
- * across a stall or a wait-notify callback. Never switch sources mid-gesture. */
+/* A provider of the system, borrowed when the panel of our own does not open. No
+ * device reset, event ownership or controller state to unwind. Revalidate before
+ * using an interface across a stall or a wait-notify callback. Never switch
+ * sources mid-gesture. */
 static EFI_ABSOLUTE_POINTER_PROTOCOL *absolute_pointer(void)
 {
     static EFI_GUID guid = EFI_ABSOLUTE_POINTER_PROTOCOL_GUID;
@@ -123,11 +124,13 @@ static int pixel_index(uint64_t value, uint64_t low, uint64_t high, int size)
 
 static void contact_start(struct contact *c, const struct picker_surface *surface, bool resume)
 {
-    EFI_ABSOLUTE_POINTER_PROTOCOL *p = absolute_pointer();
-    if (!p) {
-        p = piano_pointer_open(surface->height > surface->width, resume);
-        c->owned = p != NULL;
-    }
+    /* Our own panel first. ConSplitterDxe publishes this protocol for its virtual
+     * console at every start, with or without a device behind it: asked first, it
+     * hides the panel and never reports a finger. */
+    EFI_ABSOLUTE_POINTER_PROTOCOL *p = piano_pointer_open(surface->height > surface->width, resume);
+    c->owned = p != NULL;
+    if (!p)
+        p = absolute_pointer();
     if (!p || !p->Mode || !p->GetState || !p->WaitForInput || !gBS->CheckEvent ||
         p->Mode->AbsoluteMaxX <= p->Mode->AbsoluteMinX || p->Mode->AbsoluteMaxY <= p->Mode->AbsoluteMinY)
         return;

@@ -276,6 +276,7 @@ panel_result scan(uint64_t now, panel_sample &sample, unsigned *wait)
         sample.contact = PANEL_CONFLICT;
         trackerCancel(tracker);
     }
+    if (sample.contact == PANEL_DOWN && s.last.contact == PANEL_UP) ++piano_panel_summary.contacts;
     if (sample.contact != s.last.contact || sample.x != s.last.x || sample.y != s.last.y) {
         s.last = sample;
         return PANEL_CHANGED;
@@ -335,8 +336,8 @@ int panel_open(int portrait, int resume, uint32_t *max_x, uint32_t *max_y)
 panel_result panel_step(uint64_t now, panel_sample *sample, unsigned *wait)
 {
     static const char *const stages[] = {
-        "engine", "trim reset", "trim", "reset", "banks", "SRAM", "auto copy", "boot",
-        "reset state", "calibration", "command", "command ack", "scanning"
+        "engine", "trim-reset", "trim", "reset", "banks", "sram", "auto-copy", "boot",
+        "reset-state", "calibration", "command", "command-ack", "scanning"
     };
     static_assert(sizeof stages / sizeof *stages == Scan + 1);
     piano_panel_summary.phase = stages[s.phase];

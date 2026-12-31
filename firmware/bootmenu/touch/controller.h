@@ -5,11 +5,11 @@
 extern "C" {
 #endif
 
-// UniXNULog consumes one summary after the picker has released the bus.
+// UniXNULog and the boot line's piano-menu= (UniXNULib patch 0016) consume one summary after the picker has released the bus.
 // No report payloads, coordinates, firmware contents or calibration data.
 struct panel_summary {
     const char *phase;
-    uint32_t setup_ms, reads, decoded, bad_checksum;
+    uint32_t setup_ms, reads, decoded, bad_checksum, contacts;
 };
 extern struct panel_summary piano_panel_summary;
 

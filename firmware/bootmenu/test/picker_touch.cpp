@@ -126,8 +126,26 @@ static EFI_STATUS signal(EFI_EVENT event)
     signalled = true;
     return EFI_SUCCESS;
 }
+
+// ConSplitterDxe as it is in our start code: its virtual console always has an
+// AbsolutePointer, with these axes, and nothing behind it ever answers.
+static EFI_STATUS splitterState(EFI_ABSOLUTE_POINTER_PROTOCOL *, EFI_ABSOLUTE_POINTER_STATE *)
+{
+    return EFI_NOT_READY;
+}
+static EFI_ABSOLUTE_POINTER_MODE splitterMode = {0, 0, 0, 0x10000, 0x10000, 0, 0};
+static EFI_ABSOLUTE_POINTER_PROTOCOL splitter = {nullptr, splitterState, &splitterMode, &splitterMode};
+static EFI_STATUS locate(EFI_GUID *guid, void *, void **out)
+{
+    static const EFI_GUID expected = EFI_ABSOLUTE_POINTER_PROTOCOL_GUID;
+    assert(!memcmp(guid, &expected, sizeof expected));
+    *out = &splitter;
+    return EFI_SUCCESS;
+}
+
 static EFI_STATUS check(EFI_EVENT event)
 {
+    if (event == splitter.WaitForInput) return EFI_NOT_READY;
     assert(event == &chip);
     signalled = false;
     notify(event, nullptr);
@@ -200,6 +218,7 @@ static bool replay(Scenario which)
     services.CloseEvent = close_event;
     services.CheckEvent = check;
     services.SignalEvent = signal;
+    services.LocateProtocol = locate;
     const bool tall = which == portrait || which == invert || which == csot;
     unsigned w = (tall ? kPanelH : kPanelW) / 4;
     unsigned h = (tall ? kPanelW : kPanelH) / 4;
@@ -241,6 +260,7 @@ static bool replay(Scenario which)
               status == (error ? EFI_DEVICE_ERROR : EFI_SUCCESS) && action == expected && pings;
     ok &= piano_panel_summary.reads == frames;
     if (which == corrupt) ok &= piano_panel_summary.bad_checksum == 1;
+    if (which <= drag) ok &= piano_panel_summary.contacts == 1;
     if (selects) ok &= piano_panel_summary.decoded > 0 && piano_panel_summary.setup_ms > 0;
     if (which == simultaneous) ok &= nextKey && frames == 17 && signals == 3;
     if (which == absent) ok &= chip.bootloaderResets == 15 && !windows && !signals;
