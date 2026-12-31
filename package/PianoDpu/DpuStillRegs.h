@@ -11,5 +11,7 @@ constexpr unsigned kStillHz = 30;   // the bottom of Piano's stock DFPS group
 constexpr uint32_t kStillClocks = modes::kPixelClockHz / kStillHz;
 }
 constexpr uint32_t kIntfAvrMode = 0x274, kIntfAvrVtotal = 0x27c;
+// INTF_CONFIG2 (sde_hw_intf_setup_timing_engine for DPU 12): the peripherals latch with the flush, and at INTF_PROG_DR_START's line.
+constexpr uint32_t kIntfDynamicRefresh = 1u << 24 | 1u << 28, kIntfProgDrStart = 0x420;
 constexpr uint32_t kDsiVidAvr = 1u << 29;   // VID_CFG0, Qualcomm dsi_ctrl_hw_cmn_setup_avr(): wait for a late frame
 }

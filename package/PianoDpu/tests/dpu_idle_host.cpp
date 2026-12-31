@@ -424,7 +424,7 @@ struct SettleIo : RuntimeIo {
     }
     if (intf[1].cur != targetVtotal * 576) return;   // the family timing is gone (the rollback re-latched): the offset freezes
     const unsigned frame = f - latchedFrame + 1u;    // the frame of the new timing (the latch edge starts frame 1)
-    offsetLines = frame > settleFrames ? 0 : (frame % 2 ? 2 : -2);
+    offsetLines = frame > settleFrames ? 0 : (frame % 2 ? 3 : -3);   // over the one-line rule even after a line of rounding
     if (wrongCadence && frame > 2) extraFrames = frame - 2;
   }
   uint32_t rd(uint64_t pa)

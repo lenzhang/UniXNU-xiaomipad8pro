@@ -68,17 +68,17 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
     else if (!strcmp(s, "60")) args.refresh = 60;
     else if (!strcmp(s, "120")) args.refresh = 120;
   }
-  const unsigned refreshDb = argNumber("piano-dpu-refresh-db", 1, 0, UINT32_MAX);
-  args.refreshDb = refreshDb > 2 ? 2 : refreshDb;
+  args.refreshDb = argNumber("piano-dpu-refresh-db", 1, 0, 1);
   // absent default 120 (the installed fixed rate); explicit 0 still means no mode switching (bootModeHz(0) = 0)
   args.modeHz = modes::bootModeHz(argNumber("piano-dpu-modes", 120, 0, UINT32_MAX));
   const unsigned direct = argNumber("piano-dpu-direct-scanout", kPianoDpuDirectDefault, 0, UINT32_MAX);
   const bool builtin = argNumber("native-gop-display-builtin", 1, 0, UINT32_MAX) == 1;
-  const unsigned dynamic = argNumber("piano-dpu-dyn-refresh", builtin ? 1 : 0, 0, UINT32_MAX);
+  // The built-in panel has all its rates, whatever an older installation's boot line still says.
+  const unsigned dynamic = builtin ? 1 : argNumber("piano-dpu-dyn-refresh", 0, 0, UINT32_MAX);
   const bool pair = dynamic == 1 && args.modeHz == modes::kInheritedModeHz && args.modesEnabled();
-  args.dynamicRefresh = pair && !builtin && refreshDb <= 2;
+  args.dynamicRefresh = pair && !builtin;
   args.presentationRefresh = pair && builtin;
-  args.nativeRefresh = pair && refreshDb <= 2;
+  args.nativeRefresh = pair;
   args.directScanout = pianoDpuDirectEnabled(direct, args.refresh == kRefreshAuto, !builtin && dynamic == 1);
   args.refreshTest = argNumber("piano-dpu-refresh-test", 0, 0, 1000);
   args.policy.idleMs = argNumber("piano-dpu-refresh-idle", 1000, 100, 60000);

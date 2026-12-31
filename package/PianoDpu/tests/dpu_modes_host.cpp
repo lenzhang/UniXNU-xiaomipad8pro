@@ -225,16 +225,21 @@ void testRateGroup()
   const Mode &m144 = *modeByHz(144), &m120 = *modeByHz(120), &m90 = *modeByHz(90), &m60 = *modeByHz(60);
   check(sameGroup(m120, m60), "60 and 120 share the panel's rate group (no DCS for a VFP switch)");
   check(!sameGroup(m120, m144) && !sameGroup(m120, m90) && !sameGroup(m144, m90), "144, 120 and 90 are three groups");
-  const RateGroup boe = rateGroup(m144, true);   // this unit: p81 35-02-0b, ID pin high
-  checkEq(boe.count, 4, "four DCS writes");
-  check(boe.w[0].command == 0xff && boe.w[0].param == 0x10 && boe.w[1].command == 0xfb && boe.w[1].param == 0x01,
+  const RateGroup fast = rateGroup(m144);
+  checkEq(fast.count, 4, "four DCS writes");
+  check(fast.w[0].command == 0xff && fast.w[0].param == 0x10 && fast.w[1].command == 0xfb && fast.w[1].param == 0x01,
         "command page 0x10 selected first (FF 10, FB 01)");
-  check(boe.w[2].command == 0xb2 && boe.w[2].param == 0x00 && boe.w[3].command == 0xb3 && boe.w[3].param == 0x00, "BOE 144: B2 00, B3 00");
-  const RateGroup csot = rateGroup(m90, false);
-  check(csot.w[2].command == 0xb3 && csot.w[2].param == 0x80 && csot.w[3].command == 0xb2 && csot.w[3].param == 0x00, "CSOT 90: B3 80, B2 00");
-  const RateGroup back = rateGroup(m120, true);
-  check(back.w[2].param == 0x91 && back.w[3].param == 0x40, "BOE 120: B2 91, B3 40");
-  // The survey's ID-pin decode and this module order agree.
+  // qcom,mdss-dsi-timing-switch-video-command, the same in both modules' stock nodes: B2 then B3.
+  check(fast.w[2].command == 0xb2 && fast.w[2].param == 0x00 && fast.w[3].command == 0xb3 && fast.w[3].param == 0x00, "144: B2 00, B3 00");
+  const RateGroup slow = rateGroup(m90);
+  check(slow.w[2].command == 0xb2 && slow.w[2].param == 0x00 && slow.w[3].command == 0xb3 && slow.w[3].param == 0x80, "90: B2 00, B3 80");
+  const RateGroup back = rateGroup(m120);
+  check(back.w[2].param == 0x91 && back.w[3].param == 0x40, "120: B2 91, B3 40");
+  check(clearsPen(m60, m144) && clearsPen(m60, m90) && !clearsPen(m60, m120) && !clearsPen(m120, m144) && !clearsPen(m90, m144),
+        "only 60 Hz to 90 or 144 takes the pen clear first");
+  check(kLeave60.count == 3 && kLeave60.w[0].command == 0xff && kLeave60.w[0].param == 0x10 && kLeave60.w[1].command == 0xfb &&
+        kLeave60.w[1].param == 1 && kLeave60.w[2].command == 0xb2 && kLeave60.w[2].param == 0x80, "the pen clear: FF 10, FB 01, B2 80");
+  // The survey's ID-pin decode and the modules' init order.
   check(std::strcmp(rateOrder(1), "B2 then B3") == 0 && std::strcmp(panelModule(1), "p81 35-02-0b") == 0, "ID pin high = BOE, B2 first");
 }
 

@@ -158,9 +158,9 @@ void restoreDcsLink(Io &io, unsigned l, const LinkSaved &k, bool clearFifo, Writ
   wr(dsiReg(l, kDsiIntrCtrl), (k.intr & kIntEnables) | kIntDmaDone);
   wr(dsiReg(l, kDsiTpgCtrl), 0);
   if (clearFifo) {
-    wr(dsiReg(l, kDsiShadow[2]), 1);
+    wr(dsiReg(l, kDsiFifoReset), 1);
     io.delayUs(1);
-    wr(dsiReg(l, kDsiShadow[2]), 0);
+    wr(dsiReg(l, kDsiFifoReset), 0);
   }
   wr(dsiReg(l, kDsiCmdDmaCtrl), k.dma);
   wr(dsiReg(l, kDsiDmaCtrl1), k.dma1);

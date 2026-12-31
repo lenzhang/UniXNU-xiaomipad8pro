@@ -9,8 +9,8 @@
 //                                        swaps (it calls PianoDpuSwap when it has the same argument)
 //   piano-dpu-modes=1|60|120|144            M3 fixed 60/120 Hz or the 144 Hz bandwidth qualification profile
 //                         (absent default 120, the installed rate; 0: no mode switching)
-//   piano-dpu-dyn-refresh=1             opt in to the hardware M3 pair when the panel is presented as external
-//   piano-dpu-refresh-db=0|1|2           the DSI timing shadow: 1 SunUEFI's place (default), 2 downstream's, 0 none (TOTAL directly)
+//   piano-dpu-dyn-refresh=1             opt in to the hardware M3 pair when the panel is presented as external (built in: always all rates)
+//   piano-dpu-refresh-db=0               DSI TOTAL written directly, no mode switching (default 1: through the timing's double buffer)
 //   piano-dpu-refresh-test=N             first N round trips 120 -> 60 -> 120, one second at each rate (stops at an anomaly)
 //   piano-dpu-refresh-idle=MS, -burst=N, -window=MS, -dwell=MS   the policy (1000, 2, 250, 200)
 //   piano-dpu-pcc=1                      the PCC as found (the identity, normally) written once at the start, then ColorSync's
@@ -475,7 +475,6 @@ bool gAsleep, gEnginesStopped, gRefreshBroken, gPanelBroken, gPanelUnsafe, gPccB
 bool gNightShiftVerified;
 pcc::Replay gNightShiftReplay;
 IOReturn gModeFailure = kIOReturnSuccess;
-bool gBoe;
 panel::Fetch gPanelFetch;
 unsigned gHz = 120;
 uint32_t gInitialWindowRetries;
@@ -892,7 +891,7 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
     IOLockUnlock(flipLock);
     return kIOReturnNotReady;
   }
-  const modes::Options options{.db = refresh::Db(gA.refreshDb), .boe = gBoe, .hwGatedAhb = gA.ahbVote == 1,
+  const modes::Options options{.db = refresh::Db(gA.refreshDb), .hwGatedAhb = gA.ahbVote == 1,
                                .panelUnavailable = panelUnavailable, .fixedHz = gA.modeHz, .runtime = runtime,
                                .nativeModes = nativeModes, .previousHz = previousHz};
   const auto replay = [] {
@@ -940,6 +939,7 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
       note("mode: runtime flip exclusion %llu us, no complete target period observed", (unsigned long long)heldUs);
   }
   if (r.clockWhy) note("mode: %u -> %u Hz: resource release: %s", r.from, hz, r.clockWhy);
+  if (r.transitionUnderruns) note("mode: %u -> %u Hz: underrun status %#x in the switch itself", r.from, hz, r.transitionUnderruns);
   if (r.why) {
     if (!runtime && panelUnavailable) {
       note("mode: %u Hz refused: %s", hz, r.why);
@@ -947,7 +947,7 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
     }
     ++gSwitchFailures;
     modes::logFailure(r, hz, note);
-    if (hz == modes::kHighModeHz && r.underruns) note("mode: 144 Hz verification INTF underrun mask %#x", r.underruns);
+    if (r.underruns) note("mode: %u Hz verification INTF underrun mask %#x", hz, r.underruns);
     if (r.restoreTransitionUnderruns)
       note("mode: underrun status before restored-mode verification: %#x", r.restoreTransitionUnderruns);
     if (r.firmwareOnly && !r.restoreWhy) {
@@ -977,6 +977,7 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
     publish();
     return kIOReturnSuccess;
   }
+  if (gService) gService->setProperty("piano-dpu-refresh-mhz", r.rate.milliHz, 64);   // measured on the new timing's frames; PianoDpu.cpp writes the boot rate
   unsigned whole, frac;
   milliHz(r.rate.milliHz, &whole, &frac);
   note("mode: %u -> %u Hz verified, both links, %u.%03u Hz (%u/%u frames); switch %u",
@@ -1103,7 +1104,7 @@ IdleOutcome doIdleSwitch(unsigned hz, idle::Reason why)
     IOLockUnlock(gLock);
     return IdleOutcome::retry;
   }
-  const modes::Options options{.db = refresh::Db(gA.refreshDb), .boe = gBoe, .hwGatedAhb = gA.ahbVote == 1,
+  const modes::Options options{.db = refresh::Db(gA.refreshDb), .hwGatedAhb = gA.ahbVote == 1,
                                .panelUnavailable = false, .fixedHz = gA.modeHz, .runtime = true, .previousHz = from,
                                .vfpFamily = true};
   const unsigned slowest = hz < from ? hz : from;   // the PCC latch waits one frame of the slower of the two timings
@@ -2151,10 +2152,9 @@ void worker(void *, wait_result_t)
     if (id != UINT32_MAX) {
       const modes::LinkLive live[] = {modes::readTiming(gIo, gPath.link[0], 0), modes::readTiming(gIo, gPath.link[1], 1)};
       gHz = modes::classify(live).hz;
-      gBoe = (id & 1u) != 0;
       modeReady = true;
-      note("mode: piano-dpu-modes=%u, %s, %s, DSI timing shadow %s",
-           gA.modeHz == modes::kBootModeHz ? 1u : gA.modeHz, panelModule(id), rateOrder(id),
+      note("mode: piano-dpu-modes=%u, %s, DSI timing %s",
+           gA.modeHz == modes::kBootModeHz ? 1u : gA.modeHz, panelModule(id),
            refresh::dbName(refresh::Db(gA.refreshDb)));
     } else {
       note("mode: panel ID unavailable; switching off");

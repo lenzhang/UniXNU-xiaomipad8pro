@@ -66,6 +66,7 @@ constexpr uint32_t kDsiSwReset = 0x118;   // dsi.xml RESET 0x114, with the 6G re
 constexpr uint32_t kDsiResetClocks = 0x23f | (1u << 8) | (1u << 11) | (1u << 21);
 constexpr uint32_t kDsiCmdDmaCtrl = 0x03c, kDsiDmaLength = 0x04c, kDsiAckErr = 0x068, kDsiTrigCtrl = 0x084, kDsiTrigDma = 0x090,
                    kDsiTpgCtrl = 0x15c, kDsiTpgFifo = 0x17c, kDsiDmaCtrl1 = 0x390, kDsiShadow[3] = {0x1e4, 0x1e8, 0x1ec};
+constexpr uint32_t kDsiTimingFlush = kDsiShadow[0], kDsiTimingDb = kDsiShadow[1], kDsiFifoReset = kDsiShadow[2];
 // The read path of a DCS read (msm dsi.xml RDBK 0x068 array and RDBK_DATA_CTRL 0x1d0, +4 here; dsi_host.c msm_dsi_host_cmd_rx: CLR, then
 // the read with the BTA flag, the reply in RDBK_DATA0 big-endian: data type, value, 0, ECC).
 constexpr uint32_t kDsiRdbkData0 = 0x06c, kDsiRdbkCtrl = 0x1d4;
@@ -92,7 +93,8 @@ inline bool storeAllowed(uint64_t pa, uint32_t v, bool modeTiming = false, int p
     if (modeTiming) {
       if (pa == intfReg(i, kIntfAvrMode)) return v == 0;
       if (pa == intfReg(i, kIntfAvrVtotal)) return v == idle::kStillClocks;
-      const uint32_t timing[] = {kIntfHsyncCtl, kIntfVsyncWidth, kIntfDispVStart, kIntfDispVEnd};
+      if (pa == intfReg(i, kIntfConfig2)) return (v & kIntfDynamicRefresh) == kIntfDynamicRefresh;
+      const uint32_t timing[] = {kIntfHsyncCtl, kIntfVsyncWidth, kIntfDispVStart, kIntfDispVEnd, kIntfProgDrStart};
       for (uint32_t off : timing)
         if (pa == intfReg(i, off)) return v != 0;
     }

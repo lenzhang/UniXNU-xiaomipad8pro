@@ -242,14 +242,12 @@ void fastModeAbortRestoresClock()
 
 void allPairs()
 {
-  for (bool boe : {true, false}) {
-    m::Options options = kAllTimings;
-    options.boe = boe;
-    options.db = boe ? refresh::Db::sunuefi : refresh::Db::downstream;
+  // Both modules take the same words and the same commands (the stock device tree's two P81 nodes differ in neither).
+  {
+    const m::Options options = kAllTimings;
     for (const auto &from : kModes) {
       for (const auto &to : kModes) {
         auto io = model::modeSwitchFixture();
-        if (!boe) io.dbHw = model::DbHw::downstream;
         CHECK(switchOk(io, from.hz, options));
         io.dcs.clear();
         const size_t fetchWrites = io.storesTo(intfReg(1, kIntfProgFetch));
@@ -260,15 +258,31 @@ void allPairs()
         CHECK(io.storesTo(intfReg(1, kIntfProgFetch)) == fetchWrites + anyChange);
         if (!anyChange) CHECK(io.stores.size() == priorStores);
         const bool group = !m::sameGroup(from, to);
-        CHECK(io.dcs.size() == (group ? 8u : 0u));
-        if (group && io.dcs.size() == 8) {
+        const unsigned pen = m::clearsPen(from, to) ? 6 : 0;
+        CHECK(pen == (from.hz == 60 && (to.hz == 90 || to.hz == 144) ? 6u : 0u));
+        CHECK(io.dcs.size() == pen + (group ? 8u : 0u));
+        uint64_t cleared = 0;
+        if (pen && io.dcs.size() == 14)
           for (unsigned l = 0; l < 2; ++l) {
-            const auto *cmd = &io.dcs[l * 4];
+            const auto *cmd = &io.dcs[l * 3];
+            CHECK(cmd[0].command == 0xff && cmd[0].parameter == 0x10 && cmd[1].command == 0xfb && cmd[1].parameter == 1);
+            CHECK(cmd[2].command == 0xb2 && cmd[2].parameter == 0x80);
+            for (unsigned j = 0; j < 3; ++j) CHECK(cmd[j].lowPower && cmd[j].link == l);
+            cleared = cmd[2].ns;
+          }
+        if (group && io.dcs.size() == pen + 8) {
+          uint64_t latched = 0;   // DB mode dropped behind the latch
+          for (size_t n = priorStores; n < io.stores.size(); ++n)
+            if (io.stores[n].pa == dsiReg(0, kDsiTimingDb) && !io.stores[n].v) latched = io.stores[n].ns;
+          for (unsigned l = 0; l < 2; ++l) {
+            const auto *cmd = &io.dcs[pen + l * 4];
             CHECK(cmd[0].command == 0xff && cmd[0].parameter == 0x10);
             CHECK(cmd[1].command == 0xfb && cmd[1].parameter == 1);
-            CHECK(cmd[2].command == (boe ? 0xb2 : 0xb3) && cmd[2].parameter == (boe ? to.b2 : to.b3));
-            CHECK(cmd[3].command == (boe ? 0xb3 : 0xb2) && cmd[3].parameter == (boe ? to.b3 : to.b2));
+            CHECK(cmd[2].command == 0xb2 && cmd[2].parameter == to.b2);
+            CHECK(cmd[3].command == 0xb3 && cmd[3].parameter == to.b3);
             for (unsigned j = 0; j < 4; ++j) CHECK(!cmd[j].lowPower && cmd[j].link == l && cmd[j].ns == cmd[0].ns);
+            CHECK(cmd[0].ns < latched);                                  // ahead of the frame that takes the timing
+            CHECK(!pen || cmd[0].ns > cleared + 1000000000ull / 61);   // a frame behind the pen clear
           }
         }
         CHECK(io.glitches == 0 && io.commandsInFrame == 0 && io.refused.empty());
@@ -295,7 +309,7 @@ void refusals()
   auto io = model::modeSwitchFixture();
   bool transmitted = false;
   const auto timing = m::plan(m::geometry(m::readTiming(io, readPath(io).link[0], 0)), *m::modeByHz(120));
-  CHECK(m::sendRateGroup(io, m::rateGroup(*m::modeByHz(144), true), {}, transmitted));
+  CHECK(m::sendRateGroup(io, m::rateGroup(*m::modeByHz(144)), {}, transmitted));
   CHECK(m::sendRateGroup(io, {}, timing, transmitted));
   CHECK(!transmitted && io.stores.empty());
   CHECK(m::switchTiming(io, 75, kAllTimings).why);
@@ -390,7 +404,7 @@ void commandClockWrap()
   const auto path = readPath(io);
   const auto timing = m::plan(m::geometry(m::readTiming(io, path.link[0], 0)), mode);
   bool transmitted = false;
-  CHECK(!m::sendRateGroup(io, m::rateGroup(mode, true), timing, transmitted));
+  CHECK(!m::sendRateGroup(io, m::rateGroup(mode), timing, transmitted));
   CHECK(transmitted && io.dcs.size() == 8 && io.commandsInFrame == 0);
 }
 
@@ -402,7 +416,6 @@ void rollback()
   io.dropCount = 1;
   auto r = m::switchTiming(io, 144, kAllTimings);
   CHECK(r.why && r.reverted && !r.restoreWhy);
-  CHECK(io.dcs.empty());  // timing read-back failed before the command
   checkMode(io, 120);
 
   io = model::modeSwitchFixture();
@@ -415,8 +428,13 @@ void rollback()
 
   io = model::modeSwitchFixture();
   CHECK(switchOk(io, 144));
-  io.underrunAfterDma = 1;   // both halves accepted the new group before the timing check failed
+  io.underrunAfterDma = 1;   // in the switch itself: told, and the mode stays
   io.handleUnderrunIrq = true;
+  r = m::switchTiming(io, 90, kAllTimings);
+  CHECK(!r.why && !r.reverted && r.transitionUnderruns == kUnderrunBits && !r.underruns && !io.modeUnderruns());
+  checkMode(io, 90);
+  CHECK(switchOk(io, 144));
+  io.dsiTimingDelay[1] = 1;   // both halves accepted the new group before the timing check failed
   r = m::switchTiming(io, 90, kAllTimings);
   CHECK(r.why && r.reverted && !r.restoreWhy);
   checkMode(io, 144);
@@ -440,7 +458,24 @@ void rollback()
   io.flushStuck = true;
   r = m::switchTiming(io, 90, kAllTimings);
   CHECK(r.why && r.reverted && r.restoreWhy);
-  CHECK(io.dcs.empty());
+  CHECK(io.half[0].b2 == 0x91 && io.half[0].b3 == 0x40 && io.half[1].b2 == 0x91 && io.half[1].b3 == 0x40);   // the panel runs the old rate
+
+  // The pen clear is out and the switch behind it fails: the 60 Hz group is back on both halves.
+  for (unsigned fault = 0; fault < 3; ++fault) {
+    io = model::modeSwitchFixture();
+    CHECK(switchOk(io, 60, {}));
+    if (fault == 0) io.dsiTimingDelay[0] = 1;
+    if (fault == 1) {
+      io.dropStore = intfReg(2, kIntfProgFetch);
+      io.dropValue = 0x106da1;
+      io.dropCount = 1;
+    }
+    if (fault == 2) io.minFetchLineNs = 3300;
+    r = m::switchTiming(io, 144, kAllTimings);
+    CHECK(r.why && r.from == 60 && r.reverted && !r.restoreWhy);
+    checkMode(io, 60);
+    CHECK(!io.commandsInFrame && io.refused.empty());
+  }
 }
 
 void qual1Underrun()
@@ -474,7 +509,7 @@ void qual1Underrun()
   CHECK(r.from == 60 && r.reverted && r.timingTouched && r.rate.lockstep);
   CHECK(r.why && std::strcmp(r.why, "an INTF underran") == 0);
   CHECK(r.restoreTransitionUnderruns == kUnderrunBits && !r.restoreWhy && !io.modeUnderruns());
-  CHECK(io.dcs.size() == 16 && io.glitches == 0);
+  CHECK(io.dcs.size() == 22 && io.glitches == 0);
   checkMode(io, 60);
 
   // Also exercise an accepted VFP-only boot switch with a missing latch on one link.
@@ -630,7 +665,7 @@ void fixed144Boot()
     if (!io.bandwidthVotes.empty())
       for (size_t n = start; n < io.bandwidthVotes.front(); ++n)
         CHECK(io.stores[n].pa == intfReg(1, kIntfCountEn) || io.stores[n].pa == intfReg(2, kIntfCountEn));
-    CHECK(io.dcs.size() == 8 && !io.glitches && io.refused.empty());
+    CHECK(io.dcs.size() == (from == 60 ? 14u : 8u) && !io.glitches && io.refused.empty());
     checkMode(io, 144);
 
     const auto path = readPath(io);
@@ -650,9 +685,10 @@ void fixed144Boot()
 
 void sleepAndFetch()
 {
+  for (unsigned hz : {60u, 90u, 120u, 144u})
   for (bool stopEngines : {true, false}) {
     auto io = model::modeSwitchFixture();
-    CHECK(switchOk(io, 90));
+    CHECK(switchOk(io, hz));
     const auto path = readPath(io);
     panel::Options options;
     options.engines = stopEngines;
@@ -662,7 +698,8 @@ void sleepAndFetch()
     m::Options modeOptions;
     modeOptions.panelUnavailable = off.ok;
     const auto unexpected = [] { CHECK(false); };
-    const auto blocked = m::switchTo(io, 60, modeOptions, unexpected, unexpected);
+    const unsigned other = hz == 60 ? 90 : 60;
+    const auto blocked = m::switchTo(io, other, modeOptions, unexpected, unexpected);
     CHECK(blocked.why && !blocked.timingTouched && !blocked.reverted);
     CHECK(io.stores.size() == stores && io.dcs.size() == commands);
     for (unsigned i = 1; i <= 2; ++i) {
@@ -671,10 +708,10 @@ void sleepAndFetch()
       CHECK(io.intf[i].on == !stopEngines);
     }
     CHECK(panel::panelOn(io, path, options, off.enginesStopped, off.fetch).ok);
-    checkMode(io, 90);
+    checkMode(io, hz);
     for (unsigned i = 1; i <= 2; ++i) CHECK(io.rd(intfReg(i, kIntfConfig)) & kIntfConfigProgFetch);
-    CHECK(switchOk(io, 144));
-    checkMode(io, 144);
+    CHECK(switchOk(io, other));   // the choice made while it slept, taken after the wake
+    checkMode(io, other);
     CHECK(!io.glitches && !io.desync && !io.commandsInFrame && io.refused.empty());
   }
 }
@@ -737,7 +774,7 @@ void nightShiftAndCleanEpochs()
   for (unsigned i = 0; i < smmu::kSlots; ++i) CHECK(prepare(i) == Action::initialized);
   CHECK(prepare(0) == Action::skipped);
 
-  io.underrunAfterDma = 1;
+  io.dsiTimingDelay[0] = 1;
   const auto failed = m::switchTo(io, 90, kAllTimings, invalidate, replay);
   CHECK(failed.why && failed.reverted && !failed.restoreWhy);
   CHECK(invalidations == 2 && replays == 2);
@@ -761,6 +798,7 @@ struct RuntimeIo : model::Dpu {
       intf[i].fetch = regs[intfReg(i, kIntfProgFetch)] = (2310 - fetchLines) * 576 + 1;
       intf[i].counting = true;
       regs[intfReg(i, kIntfCountEn)] = 3;
+      regs[intfReg(i, kIntfConfig2)] |= kIntfDynamicRefresh;
     }
   }
   void sleepMs(uint32_t ms)
@@ -786,9 +824,9 @@ void runtimeRoundTrips()
     kMdp + kTopIntrClear,
     dsiReg(0, db.mode), dsiReg(0, kDsiTotal), dsiReg(0, db.flush),
     dsiReg(1, db.mode), dsiReg(1, kDsiTotal), dsiReg(1, db.flush),
-    intfReg(1, kIntfProgFetch), intfReg(1, kIntfVsyncPeriod),
-    intfReg(2, kIntfProgFetch), intfReg(2, kIntfVsyncPeriod),
-    ctlReg(0, kCtlIntfFlush), ctlReg(0, kCtlFlush), dsiReg(0, db.mode), dsiReg(1, db.mode)
+    intfReg(1, kIntfProgFetch), intfReg(1, kIntfVsyncPeriod), intfReg(1, kIntfProgDrStart),
+    intfReg(2, kIntfProgFetch), intfReg(2, kIntfVsyncPeriod), intfReg(2, kIntfProgDrStart),
+    ctlReg(0, kCtlIntfFlush), ctlReg(0, kCtlFlush), dsiReg(0, db.flush), dsiReg(0, db.mode), dsiReg(1, db.flush), dsiReg(1, db.mode)
   };
   for (unsigned fetchLines : {67u, 24u}) {
     RuntimeIo io(fetchLines);
@@ -837,11 +875,8 @@ void runtimeNativeModes()
   auto options = kRuntime;
   options.nativeModes = true;
   options.previousHz = 120;
-  for (bool boe : {true, false}) {
+  {
     RuntimeIo io;
-    options.boe = boe;
-    options.db = boe ? refresh::Db::sunuefi : refresh::Db::downstream;
-    if (!boe) io.dbHw = model::DbHw::downstream;
     io.minFetchLineNs = 3300;
     io.votedMinFetchLineNs = 2900;
     options.previousHz = 120;
@@ -882,8 +917,6 @@ void runtimeNativeModes()
     checkMode(io, 90);
   }
 
-  options.boe = true;
-  options.db = refresh::Db::sunuefi;
   options.previousHz = 120;
   for (unsigned fault = 0; fault < 5; ++fault) {
     RuntimeIo io;
@@ -919,6 +952,72 @@ void runtimeNativeModes()
     CHECK(io.bandwidthVotes.size() == 1);   // the high vote is retained until the clock is safe
     if (lockFailures == 1) checkMode(io, 120);
   }
+}
+
+// The display clock gate closes behind the Nth store of a switch.
+struct GateIo : RuntimeIo {
+  size_t closeAt = 0;
+  bool wr(uint64_t pa, uint32_t v)
+  {
+    const bool ok = RuntimeIo::wr(pa, v);
+    if (closeAt && stores.size() == closeAt) regs[kDispCc + kCcMdssGdsc] = 0;
+    return ok;
+  }
+};
+
+// Each way a switch can fail, on all twelve directed pairs of the four published rates. What the panel can be put back from ends at the
+// old rate, verified, and the same request then succeeds; what it cannot is told as unverified.
+void nativeFaults()
+{
+  auto options = kRuntime;
+  options.nativeModes = true;
+  enum Fault { dsiLate, ctlLate, storeLost, underruns, ctlStuck, commandHangs, gateCloses, faults };
+  unsigned restored = 0, unverified = 0;
+  for (unsigned from : {60u, 90u, 120u, 144u})
+    for (unsigned to : {60u, 90u, 120u, 144u})
+      for (unsigned fault = 0; from != to && fault < faults; ++fault) {
+        GateIo io;
+        io.handleUnderrunIrq = true;
+        options.previousHz = 120;
+        CHECK(from == 120 || !m::switchRuntime(io, from, options, [] {}, m::noColorReplay).why);
+        options.previousHz = from;
+        const bool lineChanges = !(from + to == 180 && (from == 60 || from == 120));
+        if (fault == dsiLate) io.dsiTimingDelay[1] = 1;
+        if (fault == ctlLate) io.timingFlushDelay = 1;
+        if (fault == storeLost) {
+          io.dropStore = intfReg(2, kIntfProgFetch);
+          io.dropValue = to == 144 ? 0x106da1 : to == 120 ? 0x13b6c1 : to == 90 ? 0x1a4901 : 0x280441;
+          io.dropCount = 1;
+        }
+        if (fault == underruns) {
+          if (to != 144) continue;   // the one rate whose line needs more than the boot votes
+          io.minFetchLineNs = 3300;
+          io.votedMinFetchLineNs = 3200;
+        }
+        if (fault == ctlStuck) io.flushStuck = true;
+        if (fault == commandHangs) {
+          if (!lineChanges) continue;   // 60 and 120 share the rate group: no command
+          io.dmaHang[1] = true;
+        }
+        if (fault == gateCloses) io.closeAt = io.stores.size() + 8;
+        const auto r = m::switchRuntime(io, to, options, [] {}, m::noColorReplay);
+        CHECK(r.why && r.from == from && r.timingTouched);
+        if (fault < ctlStuck) {
+          CHECK(m::outcome(r) == m::ModeOutcome::rolledBack && !r.restoreWhy && !r.clockUnsafe);
+          checkMode(io, from);
+          CHECK(!io.modeUnderruns() && !io.commandsInFrame);
+          CHECK((io.regs[mdpclock::kL] == mdpclock::kHigh.l) == (from == 144));
+          io.votedMinFetchLineNs = 0;
+          io.minFetchLineNs = 0;
+          CHECK(m::outcome(m::switchRuntime(io, to, options, [] {}, m::noColorReplay)) == m::ModeOutcome::committed);
+          checkMode(io, to);
+          ++restored;
+        } else {
+          CHECK(m::outcome(r) == m::ModeOutcome::unverified && r.restoreWhy);
+          ++unverified;
+        }
+      }
+  std::printf("native faults: %u put back and repeated, %u told as unverified\n", restored, unverified);
 }
 
 void runtimeRefusalsAndRollback()
@@ -1071,6 +1170,7 @@ int main()
   nightShiftAndCleanEpochs();
   runtimeRoundTrips();
   runtimeNativeModes();
+  nativeFaults();
   runtimeRefusalsAndRollback();
   runtimeSettlesPendingFlush();
   runtimePccProof();

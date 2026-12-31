@@ -9,7 +9,7 @@
 //   1. INTF1's line counter inside a window well away from a frame start (lines 200..2000 of 2310 or 4620);
 //   2. with nothing in between: on DSI0 (the clock master) then DSI1: timing DB mode = 1, TOTAL = (vtotal - 1) << 16 | (htotal - 1),
 //      timing flush = 1; on INTF1 then INTF2: VSYNC_PERIOD_F0 = vtotal * htotal; CTL_INTF_FLUSH = INTF1|INTF2, CTL_FLUSH = bit 31;
-//   3. CTL_FLUSH bit 31 reads 0 again (latched at the frame start), then DB mode = 0 on DSI0 then DSI1;
+//   3. CTL_FLUSH bit 31 reads 0 again (latched at the frame start), then timing flush = 0 and DB mode = 0 on DSI0 then DSI1;
 //   4. verified: both periods read back, the refresh measured edge to edge on the frame counters (60.0 or 120.0 Hz within 2 %),
 //      INTF2 counting the same frames as INTF1 (the halves in lockstep), no underrun bit (DPU TOP0 26/28, cleared first).
 // Any anomaly (a refused store, no window, no latch, a period, rate or lockstep that is wrong, an underrun) switches back the same
@@ -17,10 +17,11 @@
 // fetch start line would have to move with the VFP (SunUEFI keeps it off for the same reason; piano's 106 lines of VSYNC + VBP leave
 // the 24-line worst case without it).
 //
-// Where the DSI timing shadow lives is open (dpu.md §10.5): SunUEFI's patch writes msm-relative 0x1e8 (DB mode) and 0x1e4 (flush),
-// i.e. base + 0x1ec / + 0x1e8 (msm's DSI registers are 4 bytes in from the base); downstream Qualcomm's register list as other
-// UniXNU ports read it (PeripheralIO.h's TPG FIFO reset at base + 0x1ec) puts DB mode at + 0x1e8 and the flush at + 0x1e4. The
-// default is SunUEFI's, the one that switched this panel; piano-dpu-refresh-db=2 selects the other, 0 writes TOTAL directly.
+// The DSI timing shadow is at base + 0x1e8 (DSI_DSI_TIMING_DB_MODE) and + 0x1e4 (DSI_DSI_TIMING_FLUSH): MiCode's piano-w-oss
+// msm/dsi/dsi_ctrl_reg.h, whose offsets count from the base as DpuHw.h's do (DSI_CTRL 0x4), and the reference port
+// (yzddmr6/onepluspad-2pro-macos DpuTiming.h) on the same SoC. Until 2026-12-31 the default was SunUEFI's pair four bytes on, + 0x1ec
+// and + 0x1e8: that held the command FIFO's reset (DSI_TPG_DMA_FIFO_RESET), wrote TOTAL into the running frame, then left DB mode on
+// with nothing flushed. piano-dpu-refresh-db=0 writes TOTAL directly.
 //
 // The policy (piano-dpu-refresh=auto): 60 Hz once no burst of swaps came for idleMs, 120 Hz at the next burst (burstSwaps swaps within
 // burstWindowMs): a blinking cursor (two swaps a second) is no burst and runs at 60, scrolling or an animation is one. The asymmetry
@@ -32,21 +33,21 @@ namespace pianodpu {
 namespace refresh {
 using namespace slices;
 
-enum class Db : uint8_t { direct = 0, sunuefi = 1, downstream = 2 };
+enum class Db : uint8_t { direct = 0, shadow = 1 };
 struct DbWords {
   uint32_t mode, flush;
 };
 constexpr DbWords dbWords(Db d)
 {
-  return d == Db::sunuefi ? DbWords{kDsiShadow[2], kDsiShadow[1]} : d == Db::downstream ? DbWords{kDsiShadow[1], kDsiShadow[0]} : DbWords{0, 0};
+  return d == Db::shadow ? DbWords{kDsiTimingDb, kDsiTimingFlush} : DbWords{0, 0};
 }
-inline const char *dbName(Db d) { return d == Db::sunuefi ? "SunUEFI's" : d == Db::downstream ? "downstream's" : "none (direct)"; }
+inline const char *dbName(Db d) { return d == Db::shadow ? "double-buffered" : "none (direct)"; }
 
 constexpr unsigned kWindowLo = 200, kWindowHi = 2000;
 constexpr uint32_t kLatchTimeoutUs = 60000;
 
 struct Options {
-  Db db = Db::sunuefi;
+  Db db = Db::shadow;
   uint32_t measureMs = 250;       // the rate check after a switch
   uint32_t toleranceMilli = 20;   // 2 %
 };
@@ -94,7 +95,7 @@ struct Store {
 struct Plan {
   Store frame[10];
   unsigned frameCount = 0;
-  Store after[2];
+  Store after[4];
   unsigned afterCount = 0;
 };
 inline Plan plan(const LivePath &p, unsigned vtotal, Db d)
@@ -109,8 +110,11 @@ inline Plan plan(const LivePath &p, unsigned vtotal, Db d)
   for (unsigned i = 0; i < 2; ++i) r.frame[r.frameCount++] = {intfReg(i + 1, kIntfVsyncPeriod), vtotal * p.link[i].htotal};
   r.frame[r.frameCount++] = {ctlReg(unsigned(p.ctl), kCtlIntfFlush), kIntfFlushDsi};
   r.frame[r.frameCount++] = {ctlReg(unsigned(p.ctl), kCtlFlush), kFlushIntf};
-  if (db.mode)   // after the latch (SunUEFI: at the commit's completion)
-    for (unsigned l = 0; l < 2; ++l) r.after[r.afterCount++] = {dsiReg(l, db.mode), 0};
+  if (db.mode)   // after the latch (dsi_ctrl_timing_db_update)
+    for (unsigned l = 0; l < 2; ++l) {
+      r.after[r.afterCount++] = {dsiReg(l, db.flush), 0};
+      r.after[r.afterCount++] = {dsiReg(l, db.mode), 0};
+    }
   return r;
 }
 

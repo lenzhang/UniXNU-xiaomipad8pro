@@ -73,8 +73,7 @@ inline bool sameCommandConfig(const panel::LinkSaved &a, const panel::LinkSaved 
 }
 
 struct Options {
-  refresh::Db db = refresh::Db::sunuefi;
-  bool boe = true;
+  refresh::Db db = refresh::Db::shadow;
   bool hwGatedAhb = false;
   bool panelUnavailable = false;
   bool allowUnqualified = false;  // host model exercise of all hardware timings
@@ -117,6 +116,7 @@ struct Result {
   int ctl = -1;
   uint32_t pendingFlush = 0;
   uint32_t underruns = 0, restoreTransitionUnderruns = 0;
+  uint32_t transitionUnderruns = 0;   // up to the end of the first frame of another line length: told, no failure
   CounterInit counters;
   Rate rate;
   unsigned cadenceAttempts = 0;
@@ -136,19 +136,20 @@ void logFailure(const Result &r, unsigned hz, Log log)
         c.lastLine[0], c.lastLine[1], unsigned(c.lineMoved[0]), unsigned(c.lineMoved[1]));
   } else {
     log("mode: %u -> %u Hz: %s; %s%s", r.from, hz, r.why,
-        r.restoreWhy ? "scanout unverified: " : r.reverted ? "old mode restored; switching disabled" : "refused",
+        r.restoreWhy ? "scanout unverified: " : r.reverted ? "old mode restored" : "refused",
         r.restoreWhy ? r.restoreWhy : "");
   }
 }
 
-// Use one bonded FIFO transfer of four short packets. The final header owns the last-packet flag.
+// Use one bonded FIFO transfer of the group's short packets. The final header owns the last-packet flag.
 // Check both line counters again with local interrupts off, including when firmware has enabled the DMA block.
+// timing: the running mode, or porch() of it and the one staged behind it.
 template <class Io>
-const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timing, bool &transmitted, bool restoring = false)
+const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timing, bool &transmitted, bool restoring = false,
+                          bool lowPower = false)
 {
   using namespace panel;
   constexpr unsigned lo = kVActiveEnd + 4, kLeadLines = 8, kTailLines = 24;
-  transmitted = false;
   if (!group.count || group.count > sizeof group.w / sizeof group.w[0]) return "invalid DSI rate group";
   if (!timing.htotal || timing.htotal > UINT16_MAX || timing.vtotal < lo + kLeadLines + kTailLines)
     return "no common DSI front porch for the command";
@@ -168,7 +169,7 @@ const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timin
   for (unsigned l = 0; l < 2; ++l) {
     if (!ready[l]) continue;
     const auto &s = saved[l];
-    const uint32_t dma = (s.dma & ~(kDmaBroadcast | kDmaMaster | kDmaLowPower)) | kDmaFromBuffer;
+    const uint32_t dma = (s.dma & ~(kDmaBroadcast | kDmaMaster | kDmaLowPower)) | kDmaFromBuffer | (lowPower ? kDmaLowPower : 0);
     prepared &= io.wr(dsiReg(l, kDsiIntrCtrl), (s.intr & kIntEnables) | kIntDmaDone);
     prepared &= io.wr(dsiReg(l, kDsiCtrl), s.ctrl | kCtrlCommand);
     prepared &= io.wr(dsiReg(l, kDsiTpgCtrl), kTpgFifo);
@@ -200,7 +201,7 @@ const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timin
       }
       io.irqRestore(irq);
       if (blank) {
-        transmitted = triggered[0] || triggered[1];
+        transmitted |= triggered[0] || triggered[1];
         why = triggered[0] && triggered[1] ? nullptr : "a DSI DMA trigger was refused";
         if (!ready[0] || !ready[1]) why = "panel restore incomplete: a DSI command engine stayed busy";
         break;
@@ -234,26 +235,37 @@ const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timin
       why = "DSI rate-group command reported an error";
     bool restored = io.wr(dsiReg(l, kDsiIntrCtrl), (s.intr & kIntEnables) | kIntDmaDone);
     restored &= io.wr(dsiReg(l, kDsiTpgCtrl), 0);
-    // Same FIFO cleanup as the SM8750 command path. The timing transaction has already released DB mode.
-    restored &= io.wr(dsiReg(l, kDsiShadow[2]), 1);
+    // Same FIFO cleanup as the SM8750 command path. The timing's double buffer is not touched.
+    restored &= io.wr(dsiReg(l, kDsiFifoReset), 1);
     io.delayUs(1);
-    restored &= io.wr(dsiReg(l, kDsiShadow[2]), 0);
+    restored &= io.wr(dsiReg(l, kDsiFifoReset), 0);
     restored &= io.wr(dsiReg(l, kDsiCmdDmaCtrl), s.dma);
     restored &= io.wr(dsiReg(l, kDsiDmaCtrl1), s.dma1);
     restored &= io.wr(dsiReg(l, kDsiDmaLength), s.length);
     restored &= io.wr(dsiReg(l, kDsiCtrl), s.ctrl);
     LinkSaved after;
-    if (!restored || io.rd(dsiReg(l, kDsiShadow[2])) != 0 ||
+    if (!restored || io.rd(dsiReg(l, kDsiFifoReset)) != 0 ||
         !readCommandLink(io, l, after) || !sameCommandConfig(s, after))
       why = "DSI command restore failed read-back";
   }
   return why;
 }
 
-template <class Io>
+// The front porch both timings have: every mode's picture ends on the same line, so the shorter frame of shorter lines is in the other.
+inline LinkWords porch(const LinkWords &a, const LinkWords &b)
+{
+  LinkWords w = a.hz > b.hz ? a : b;
+  w.htotal = a.htotal < b.htotal ? a.htotal : b.htotal;
+  w.vtotal = a.vtotal < b.vtotal ? a.vtotal : b.vtotal;
+  return w;
+}
+
+// command: what the panel is told about the timing, sent as the stock driver does behind the flush and ahead of the frame that takes
+// it (sde_encoder.c); nullptr when it went out or there is none. The latch is waited for either way: the timing is staged.
+template <class Io, class Command>
 const char *stageTiming(Io &io, const LivePath &p, const LinkWords from[2], const LinkWords to[2],
                         const refresh::DbWords &db, const LinkWords &window, bool &touched,
-                        bool runtime, bool &timedOut, bool clearUnderruns = false, bool *windowMissed = nullptr)
+                        bool runtime, bool &timedOut, Command command, bool clearUnderruns = false, bool *windowMissed = nullptr)
 {
   const unsigned ctl = unsigned(p.ctl);
   const uint32_t windowBudget = runtime ? frameBudgetUs(window.hz) : 55000;
@@ -295,11 +307,19 @@ const char *stageTiming(Io &io, const LivePath &p, const LinkWords from[2], cons
     if (old.dispVEnd != w.dispVEnd) ok &= io.wr(intfReg(i, kIntfDispVEnd), w.dispVEnd);
     if (old.progFetch != w.progFetch) ok &= io.wr(intfReg(i, kIntfProgFetch), w.progFetch);
     if (old.period != w.period) ok &= io.wr(intfReg(i, kIntfVsyncPeriod), w.period);
+    // The hosts take their words on the line the fetch of the next frame starts on (sde setup_prog_dynref; the reference port found
+    // that a line earlier the engines follow a frame after the hosts).
+    const uint32_t config2 = io.rd(intfReg(i, kIntfConfig2));
+    if ((config2 & kIntfDynamicRefresh) != kIntfDynamicRefresh) ok &= io.wr(intfReg(i, kIntfConfig2), config2 | kIntfDynamicRefresh);
+    ok &= io.wr(intfReg(i, kIntfProgDrStart), w.drStart);
   }
   if (ok) ok = io.wr(ctlReg(ctl, kCtlIntfFlush), kIntfFlushDsi) && io.wr(ctlReg(ctl, kCtlFlush), kFlushIntf);
-  const uint32_t storedFrame = io.rd(intfReg(1, kIntfFrameCount));   // inside the window: the latch belongs to the next edge
+  uint32_t storedFrame = io.rd(intfReg(1, kIntfFrameCount));   // inside the window: the latch belongs to the next edge
   io.irqRestore(irq);
   if (!ok) return "a timing store or the DSI DB mode read-back failed";
+  const char *commandWhy = command();
+  // A command that had to wait for a second porch went out behind the latch.
+  if (!(io.rd(ctlReg(ctl, kCtlFlush)) & kFlushIntf)) storedFrame = io.rd(intfReg(1, kIntfFrameCount));
   // Runtime: the latch must be the first frame edge after the stores. Judged by INTF1's frame counter, not by when the poll saw the
   // flush clear: a poll that wakes late (timer coalescing, deep CPU idle) is no anomaly as long as it looks before the second edge.
   // (2026-11-29 pw10-1723: the elapsed-time rule left the down-switch 2.7..5.6 ms of wake-up slack.)
@@ -310,11 +330,13 @@ const char *stageTiming(Io &io, const LivePath &p, const LinkWords from[2], cons
     timedOut = true;
     return latch < 0 ? "CTL did not latch the new timing" : "CTL latched the new timing late (not at the first frame edge)";
   }
+  io.sleepMs(2);   // dsi_ctrl_timing_db_update()'s longest wait for the hosts
   for (unsigned l = 0; l < 2; ++l) {
+    ok &= io.wr(dsiReg(l, db.flush), 0);
     ok &= io.wr(dsiReg(l, db.mode), 0);
     ok &= io.rd(dsiReg(l, db.mode)) == 0;
   }
-  return ok ? nullptr : "DSI timing DB mode did not clear";
+  return !ok ? "DSI timing DB mode did not clear" : commandWhy;
 }
 
 template <class Io>
@@ -627,10 +649,6 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
     }
   }
   r.from = before[0].hz;
-  if (io.rd(dsiReg(0, db.mode)) != 0 || io.rd(dsiReg(1, db.mode)) != 0) {
-    r.why = "DSI timing DB mode is already in use";
-    return r;
-  }
   if (o.previousHz && r.from != o.previousHz) {
     r.why = "live rate differs from the published mode";
     return r;
@@ -742,10 +760,30 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
     return r;
   }
   bool commandTriggered = false;
-  r.why = stageTiming(io, p, before, after, db, before[0], r.timingTouched, o.runtime, r.timedOut, o.runtime, &r.windowMissed);
+  const LinkWords commandPorch = porch(before[0], after[0]);
+  // One frame ahead of the switch: stageTiming waits for the next frame's picture.
+  if (groupChanges && clearsPen(previous, *target)) {
+    r.why = sendRateGroup(io, kLeave60, before[0], commandTriggered, false, true);
+    r.timingTouched = commandTriggered;
+    Frames edge;
+    if (!r.why && !waitFrameEdge(io, 2 * frameBudgetUs(r.from), &edge)) r.why = "no frame followed the command that ends 60 Hz";
+  }
+  if (!r.why)
+    r.why = stageTiming(io, p, before, after, db, before[0], r.timingTouched, o.runtime, r.timedOut, [&]() -> const char * {
+      return groupChanges ? sendRateGroup(io, rateGroup(*target), commandPorch, commandTriggered) : nullptr;
+    }, o.runtime, &r.windowMissed);
   if (!r.why) r.why = verifyTiming(io, p, after, o.hwGatedAhb);
-  if (!r.why && groupChanges)
-    r.why = sendRateGroup(io, rateGroup(*target, o.boe), after[0], commandTriggered);
+  // The lines change their length between two frames and the panel its rate group: an underrun up to the end of the new timing's first
+  // frame says nothing about the rate it then runs at. The stock and the reference driver do not look at all; here it is logged, and every
+  // later one refuses the mode.
+  const bool lineChanges = before[0].htotal != after[0].htotal;
+  const auto settle = [&](const LinkWords &mode, uint32_t &seen) -> const char * {
+    Frames edge;
+    if (lineChanges && !waitFrameEdge(io, 2 * frameBudgetUs(mode.hz), &edge)) return "no frame followed the new timing";
+    seen = io.modeUnderruns();
+    return !seen || io.clearModeUnderruns() ? nullptr : "could not clear INTF underrun status on the new timing";
+  };
+  if (!r.why && lineChanges) r.why = settle(after[0], r.transitionUnderruns);
   if (!r.why) r.why = verifyRate(io, after[0], r.rate, o.runtime ? &r.runtimeEdges : nullptr, &r.underruns,
                                o.initialCadence ? &r.cadenceAttempts : nullptr, &r.bondedMotion);
   // A rate estimate alone must not undo a latched fallback and then quarantine the
@@ -800,13 +838,11 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
   }
   const auto &window = recovery.link[0].period == before[0].period ? before[0] : after[0];
   bool restoreTimedOut = false;
-  r.restoreWhy = stageTiming(io, p, after, before, db, window, r.timingTouched, o.runtime, restoreTimedOut);
-  // If the command was triggered, a partial transfer may have changed either panel half.
-  // Restore the panel group after the old timing has latched, even when some read-back words are still wrong.
-  if (!r.restoreWhy && commandTriggered) {
+  // If the command was triggered, a partial transfer may have changed either panel half: the old group goes out with the old timing.
+  r.restoreWhy = stageTiming(io, p, after, before, db, window, r.timingTouched, o.runtime, restoreTimedOut, [&]() -> const char * {
     bool restoredCommand = false;
-    r.restoreWhy = sendRateGroup(io, rateGroup(previous, o.boe), before[0], restoredCommand, true);
-  }
+    return commandTriggered ? sendRateGroup(io, rateGroup(previous), commandPorch, restoredCommand, true) : nullptr;
+  });
   if (!r.restoreWhy) r.restoreWhy = verifyTiming(io, p, before, o.hwGatedAhb);
   if (!r.restoreWhy && groupChanges) {
     for (unsigned l = 0; l < 2; ++l) {
@@ -819,11 +855,8 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
 
   // The failed mode may still underrun up to the old timing latch and panel command.
   // Start the recovery observation only after old timing and command state read back.
-  r.restoreTransitionUnderruns = io.modeUnderruns();
-  if (!io.clearModeUnderruns()) {
-    r.restoreWhy = "could not clear INTF underrun status on the restored timing";
-    return r;
-  }
+  r.restoreWhy = settle(before[0], r.restoreTransitionUnderruns);
+  if (r.restoreWhy) return r;
   Rate restoredRate;
   Frames restoredEdges[2];
   unsigned restoreAttempts = 0;

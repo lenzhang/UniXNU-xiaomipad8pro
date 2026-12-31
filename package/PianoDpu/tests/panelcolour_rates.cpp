@@ -40,10 +40,9 @@ void verify(model::Dpu &io, Timing t)
   CHECK(!io.irqDepth && io.refused.empty());
 }
 
-m::Result change(model::Dpu &io, bool boe, Timing from, Timing to)
+m::Result change(model::Dpu &io, Timing from, Timing to)
 {
-  const m::Options opt{.db = boe ? refresh::Db::sunuefi : refresh::Db::downstream, .boe = boe,
-                       .fixedHz = 120, .runtime = true, .nativeModes = true, .previousHz = from.hz};
+  const m::Options opt{.fixedHz = 120, .runtime = true, .nativeModes = true, .previousHz = from.hz};
   pcc::PanelPcc last;
   CHECK(pcc::capturePanelPcc(io, readPath(io), last));
   return m::switchRuntime(io, to.hz, opt, [] {}, [&] {
@@ -51,12 +50,10 @@ m::Result change(model::Dpu &io, bool boe, Timing from, Timing to)
   });
 }
 
-void transition(bool boe, Timing from, Timing to)
+void transition(Timing from, Timing to)
 {
   auto io = model::modeSwitchFixture();
-  if (!boe) io.dbHw = model::DbHw::downstream;
-  const m::Options boot{.db = boe ? refresh::Db::sunuefi : refresh::Db::downstream, .boe = boe,
-                        .fixedHz = m::bootModeHz(from.hz)};
+  const m::Options boot{ .fixedHz = m::bootModeHz(from.hz)};
   CHECK(!m::switchTiming(io, from.hz, boot).why);
   verify(io, from);
   io.resetPccOnTimingChange = true;
@@ -64,8 +61,8 @@ void transition(bool boe, Timing from, Timing to)
     io.pccActive[l][0] = io.pccShadow[l][0] = 1;
     io.pccActive[l][4] = io.pccShadow[l][4] = 0x8000 - l;
   }
-  const auto first = io.dcs.size();
-  const auto r = change(io, boe, from, to);
+  auto first = io.dcs.size();
+  const auto r = change(io, from, to);
   if (r.why) std::fprintf(stderr, "%u -> %u: %s\n", from.hz, to.hz, r.why);
   CHECK(m::outcome(r) == m::ModeOutcome::committed && r.from == from.hz && r.timingTouched);
   CHECK(!r.clockWhy && !r.underruns && r.rate.lockstep && r.rate.frames[0] == 1 && r.rate.frames[1] == 1);
@@ -73,13 +70,17 @@ void transition(bool boe, Timing from, Timing to)
   verify(io, to);
   for (unsigned l = 0; l < 2; ++l) CHECK(io.pccActive[l][0] == 1 && io.pccActive[l][4] == 0x8000 - l);
   const bool group = from.b2 != to.b2 || from.b3 != to.b3;
+  if (group && from.hz == 60) {   // the pen clear: three low-power writes a link ahead of the group
+    for (unsigned i = 0; i < 6; ++i) CHECK(io.dcs.at(first + i).lowPower);
+    first += 6;
+  }
   CHECK(io.dcs.size() == first + (group ? 8 : 0));
   unsigned seen[2]{};
   for (auto i = first; i < io.dcs.size(); ++i) {
     const auto &cmd = io.dcs[i];
     CHECK(cmd.link < 2 && !cmd.lowPower);
     const unsigned n = seen[cmd.link]++;
-    CHECK(cmd.command == (n == 0 ? 0xff : n == 1 ? 0xfb : (n == 2) == boe ? 0xb2 : 0xb3));
+    CHECK(cmd.command == (n == 0 ? 0xff : n == 1 ? 0xfb : n == 2 ? 0xb2 : 0xb3));
     CHECK(cmd.parameter == (n == 0 ? 0x10 : n == 1 ? 1 : cmd.command == 0xb2 ? to.b2 : to.b3));
   }
   CHECK(seen[0] == seen[1] && !io.glitches && !io.desync && !io.commandsInFrame);
@@ -90,25 +91,25 @@ void failures()
   auto io = model::modeSwitchFixture();
   CHECK(!m::switchTiming(io, 120, {.fixedHz = 120}).why);
   const auto slow = timings[6], high = timings[2];
-  CHECK(!change(io, true, timings[0], slow).why);
+  CHECK(!change(io, timings[0], slow).why);
   for (unsigned l : {0u, 1u}) {
     io.dsiTimingDelay[l] = 1;
-    const auto r = change(io, true, slow, high);
+    const auto r = change(io, slow, high);
     CHECK(m::outcome(r) == m::ModeOutcome::rolledBack && !r.clockUnsafe);
     CHECK(io.regs[mdpclock::kL] == mdpclock::kInherited.l && io.regs[mdpclock::kAlpha] == mdpclock::kInherited.alpha);
     verify(io, slow);
   }
   io.pllLockFailures = 1;
-  const auto pll = change(io, true, slow, high);
+  const auto pll = change(io, slow, high);
   CHECK(pll.why && !pll.timingTouched && !pll.clockUnsafe);
   verify(io, slow);
-  CHECK(!change(io, true, slow, high).why);
+  CHECK(!change(io, slow, high).why);
   verify(io, high);
   io.dsiTimingDelay[1] = 1;
-  CHECK(m::outcome(change(io, true, high, slow)) == m::ModeOutcome::rolledBack);
+  CHECK(m::outcome(change(io, high, slow)) == m::ModeOutcome::rolledBack);
   CHECK(io.regs[mdpclock::kL] == mdpclock::kHigh.l);
   verify(io, high);
-  CHECK(!change(io, true, high, slow).why);
+  CHECK(!change(io, high, slow).why);
   verify(io, slow);
 }
 } // namespace
@@ -126,10 +127,9 @@ int main()
   for (unsigned bad : {0u, 24u, 49u, 59u, 145u, UINT32_MAX})
     CHECK(!m::modeByHz(bad) && !m::selectableRate(bad, true));
   CHECK(!m::selectableRate((uintptr_t(1) << 32) + 30, true));
-  for (bool boe : {true, false})
-    for (auto from : timings)
-      for (auto to : timings)
-        if (to.hz != from.hz) transition(boe, from, to);
+  for (auto from : timings)
+    for (auto to : timings)
+      if (to.hz != from.hz) transition(from, to);
   // A second startup verifier can find the selected timing already active.
   for (auto t : timings) {
     auto io = model::modeSwitchFixture();
@@ -140,5 +140,5 @@ int main()
     CHECK(!again.why && !again.timingTouched && again.rate.lockstep);
   }
   failures();
-  std::printf("panelcolour rates: 84 directed transitions, %u checks passed\n", checks);
+  std::printf("panelcolour rates: 42 directed transitions, %u checks passed\n", checks);
 }

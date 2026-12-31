@@ -191,8 +191,8 @@ void testDynamicStartup()
   CHECK(boot.slices().idle.bits == 0);
   boot.numbers.erase("piano-dpu-idle-refresh");
   boot.numbers["piano-dpu-dyn-refresh"] = 0;
-  const auto fixed = boot.slices();
-  CHECK(fixed.idle.bits == 0 && !fixed.idleRefusal() && !fixed.nativeRefresh);
+  const auto installed = boot.slices();   // a boot line written before 2026-12-31: every rate all the same
+  CHECK(installed.idle.bits == idle::kBitDark && !installed.idleRefusal() && installed.nativeRefresh && installed.presentationRefresh);
   boot.numbers.erase("piano-dpu-dyn-refresh");
   boot.numbers["piano-dpu-direct-scanout"] = 0;
   CHECK(!boot.slices().idleRefusal());   // dark-idle can still run when the flip path permits it
@@ -207,7 +207,7 @@ void testDynamicStartup()
         for (const char *legacy : {static_cast<const char *>(nullptr), "0", "auto", "plan", "60", "120", "other"}) {
           boot.refresh = legacy;
           const auto args = boot.slices();
-          CHECK(args.dynamicRefresh == (option == 1 && hz == 120 && (db == 1 || db == 2) && (!legacy || !std::strcmp(legacy, "0") || !std::strcmp(legacy, "other"))));
+          CHECK(args.dynamicRefresh == (option == 1 && hz == 120 && db && (!legacy || !std::strcmp(legacy, "0") || !std::strcmp(legacy, "other"))));
           CHECK(!args.presentationRefresh && args.allowsIdleBits(idle::kBitsAll));
           CHECK(args.nativeRefresh == args.dynamicRefresh);
           for (uintptr_t target : {uintptr_t(60), uintptr_t(90), uintptr_t(120), uintptr_t(144), UINTPTR_MAX}) {

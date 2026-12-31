@@ -79,10 +79,10 @@ static void testSwitch()
   CHECK((m.dsi[0].total >> 16) == 4619 && (m.dsi[1].total >> 16) == 4619 && (m.dsi[0].total & 0xffff) == 575);
   CHECK(!m.dsi[0].db && !m.dsi[1].db);                 // DB mode off again after the latch
   CHECK(m.glitches == 0 && m.midFrameTotal == 0 && m.topStatus == 0);
-  // The stores, in order: DSI0 DB/TOTAL/flush, DSI1 DB/TOTAL/flush, INTF1, INTF2 periods, CTL_INTF_FLUSH, CTL_FLUSH; then DB off x2.
-  const uint64_t expect[] = {dsiReg(0, 0x1ec), dsiReg(0, kDsiTotal), dsiReg(0, 0x1e8), dsiReg(1, 0x1ec), dsiReg(1, kDsiTotal),
-                             dsiReg(1, 0x1e8), intfReg(1, kIntfVsyncPeriod), intfReg(2, kIntfVsyncPeriod), ctlReg(0, kCtlIntfFlush),
-                             ctlReg(0, kCtlFlush), dsiReg(0, 0x1ec), dsiReg(1, 0x1ec)};
+  // The stores, in order: DSI0 DB/TOTAL/flush, DSI1 DB/TOTAL/flush, INTF1, INTF2 periods, CTL_INTF_FLUSH, CTL_FLUSH; then flush and DB off on each.
+  const uint64_t expect[] = {dsiReg(0, 0x1e8), dsiReg(0, kDsiTotal), dsiReg(0, 0x1e4), dsiReg(1, 0x1e8), dsiReg(1, kDsiTotal),
+                             dsiReg(1, 0x1e4), intfReg(1, kIntfVsyncPeriod), intfReg(2, kIntfVsyncPeriod), ctlReg(0, kCtlIntfFlush),
+                             ctlReg(0, kCtlFlush), dsiReg(0, 0x1e4), dsiReg(0, 0x1e8), dsiReg(1, 0x1e4), dsiReg(1, 0x1e8)};
   CHECK(m.stores.size() - before == sizeof expect / sizeof expect[0]);
   for (size_t k = 0; k < sizeof expect / sizeof expect[0] && before + k < m.stores.size(); ++k) CHECK(m.stores[before + k].pa == expect[k]);
   CHECK(m.stores[before + 1].v == (4619u << 16 | 575) && m.stores[before + 6].v == 4620 * 576 && m.stores[before + 8].v == 0x6 &&
@@ -92,9 +92,9 @@ static void testSwitch()
     CHECK(m.stores[before + k].line >= kWindowLo && m.stores[before + k].line <= kWindowHi);
   }
   CHECK(m.stores[before + 10].frame > m.stores[before].frame);   // DB mode dropped after the frame start that latched
-  CHECK(s.stores == 12);
-  const Plan pl = plan(path(m), kVtotal120, Db::sunuefi);   // the logged plan is the list written
-  CHECK(pl.frameCount == 10 && pl.afterCount == 2 && pl.frame[1].v == (2309u << 16 | 575) && pl.frame[9].v == kFlushIntf);
+  CHECK(s.stores == 14);
+  const Plan pl = plan(path(m), kVtotal120, Db::shadow);   // the logged plan is the list written
+  CHECK(pl.frameCount == 10 && pl.afterCount == 4 && pl.frame[1].v == (2309u << 16 | 575) && pl.frame[9].v == kFlushIntf);
   for (unsigned k = 0; k < 10; ++k) CHECK(pl.frame[k].pa == expect[k]);
   CHECK(plan(path(m), kVtotal60, Db::direct).frameCount == 6 && plan(path(m), kVtotal60, Db::direct).afterCount == 0);
   // and back
@@ -116,14 +116,7 @@ static void testSwitch()
   // nothing outside the guard's registers, never TLMM, never a pipe or an LM
   CHECK(!m.anyStoreIn(kTlmm, 0x200000) && !m.anyStoreIn(kMdp + 0x4000, 0x8000) && !m.anyStoreIn(kMdp + 0x24000, 0xc000) &&
         !m.anyStoreIn(kMdp + kLmBase, 0x8000));
-  // the downstream layout on hardware that has it
-  model::Dpu d;
-  d.dbHw = model::DbHw::downstream;
-  d.sleepMs(2);
-  Options od;
-  od.db = Db::downstream;
-  CHECK(switchTo(d, path(d), kVtotal60, od).ok && switchTo(d, path(d), kVtotal120, od).ok && d.glitches == 0);
-  CHECK(d.storesTo(dsiReg(0, 0x1e4)) == 2 && d.storesTo(dsiReg(0, 0x1ec)) == 0);
+  CHECK(m.storesTo(dsiReg(0, 0x1ec)) == 0 && m.storesTo(dsiReg(1, 0x1ec)) == 0);   // the command FIFO's reset is no timing word
 }
 
 static void testCounters()
@@ -172,16 +165,6 @@ static void testPollBounds()
 
 static void testAnomalies()
 {
-  {   // SunUEFI's words on hardware with the downstream layout: the TOTAL lands mid-frame (an underrun), and the way back
-      // stays in a shadow nothing flushes: reverted, and the revert reports its own failure.
-    model::Dpu m;
-    m.dbHw = model::DbHw::downstream;
-    m.sleepMs(4);
-    const Switch s = switchTo(m, path(m), kVtotal60, Options());
-    CHECK(!s.ok && s.reverted && std::strstr(s.why, "underran"));
-    CHECK(!s.revertOk);
-    CHECK(m.intf[1].period == 2310 * 576);   // the INTFs went back
-  }
   {   // a CTL that never latches: no switch, the way back cannot latch either
     model::Dpu m;
     m.flushStuck = true;

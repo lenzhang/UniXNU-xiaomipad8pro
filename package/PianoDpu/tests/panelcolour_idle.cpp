@@ -45,7 +45,7 @@ int main()
   }
   CHECK(!startup({{"piano-dpu-panel", 0}}).panel);
   {
-    const auto fixedPanel = startup({{"piano-dpu-dyn-refresh", 0}, {"piano-dpu-direct-scanout", 1}});
+    const auto fixedPanel = startup({{"native-gop-display-builtin", 0}, {"piano-dpu-direct-scanout", 1}});
     CHECK(fixedPanel.panel && !fixedPanel.panelEngines && !fixedPanel.presentationRefresh && !fixedPanel.idleRefusal());
     CHECK(fixedPanel.idle.darkIdleUsesConfiguredRate);
     idle::Controller c;
@@ -57,7 +57,7 @@ int main()
     CHECK(darkHz == 30 && !panel::panelSleepDecline(fixedPanel.panelMode, 1, darkHz));
   }
   {
-    const auto noPanel = startup({{"piano-dpu-panel", 0}, {"piano-dpu-dyn-refresh", 0}});
+    const auto noPanel = startup({{"piano-dpu-panel", 0}, {"native-gop-display-builtin", 0}});
     CHECK(!noPanel.panel && !noPanel.presentationRefresh && !noPanel.idle.darkIdleUsesConfiguredRate);
     idle::Controller c;
     c.configure(noPanel.idle);

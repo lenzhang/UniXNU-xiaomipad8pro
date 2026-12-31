@@ -6,7 +6,7 @@
 //     VSYNC_PERIOD_F0 is a shadow taken at a CTL INTF flush;
 //   - the CTL: FLUSH bits latch at INTF1's frame start. A stopped CTL consumes a route change after SW_RESET and START.
 //   - the DSPPs' PCC words: shadows taken at a CTL DSPP flush (CTL_DSPP_n_FLUSH bit 4);
-//   - each DSI controller's video TOTAL with its timing shadow (DB mode, flush) at one of the two candidate places (DbHw), latched at
+//   - each DSI controller's video TOTAL with its timing shadow (DB mode + 0x1e8, flush + 0x1e4), latched at
 //     its INTF's frame start; a frame whose DSI and INTF totals differ, or a TOTAL that changes inside a frame, is a glitch and sets
 //     the INTF's underrun bit in DPU TOP0 (cleared by INTR_CLEAR);
 //   - each DSI controller's command DMA from its FIFO: TRIG_DMA sends the FIFO's packet in the next vertical blanking (or at once when
@@ -28,7 +28,6 @@ namespace model {
 using namespace pianodpu;
 using namespace pianodpu::slices;
 
-enum class DbHw : uint8_t { sunuefi, downstream };   // where the hardware's DSI timing DB mode / flush really are
 constexpr uint32_t kHtotal = 576;
 
 struct Store {
@@ -51,7 +50,6 @@ struct LongPacket {
 
 struct Dpu {
   // ---- configuration (set before use)
-  DbHw dbHw = DbHw::sunuefi;
   bool blockDma = true;                 // TRIG_CTRL bit 12 as the boot stages left it
   bool dmaHang[2] = {false, false};     // a link's command DMA never finishes
   bool retainBusyVideo[2] = {};         // losing the INTF input can strand the host video FSM
@@ -223,6 +221,11 @@ struct Dpu {
           intf[i].period = intf[i].shadow;
           intf[i].htotal = regs[intfReg(i, kIntfHsyncCtl)] >> 16;
           intf[i].fetch = regs[intfReg(i, kIntfProgFetch)];
+          // The hosts take a mode's words on the line of the front porch the fetch starts on, or an engine runs a frame without them.
+          if (timingChanged && modeWrites &&
+              ((regs[intfReg(i, kIntfConfig2)] & kIntfDynamicRefresh) != kIntfDynamicRefresh ||
+               regs[intfReg(i, kIntfProgDrStart)] != (intf[i].fetch - 1) / intf[i].htotal))
+            ++glitches;
         }
     if (timingChanged && resetPccOnTimingChange) {
       for (unsigned d = 0; d < 2; ++d)
@@ -477,13 +480,11 @@ struct Dpu {
         return (dsi[l].dmaPending ? 2u : 0u) | (video || dsi[l].videoStuck ? 8u : 0u);
       }
       if (pa == dsiReg(l, kDsiTrigCtrl)) return 4u | (blockDma ? 1u << 12 : 0u);
-      if (pa == dsiReg(l, dbModeWord())) return dsi[l].db ? 1u : 0u;
+      if (pa == dsiReg(l, kDsiTimingDb)) return dsi[l].db ? 1u : 0u;
     }
     auto it = regs.find(pa);
     return it == regs.end() ? 0 : it->second;
   }
-  uint32_t dbModeWord() const { return dbHw == DbHw::sunuefi ? kDsiShadow[2] : kDsiShadow[1]; }
-  uint32_t dbFlushWord() const { return dbHw == DbHw::sunuefi ? kDsiShadow[1] : kDsiShadow[0]; }
   bool wr(uint64_t pa, uint32_t v, int panelCtl = -1)
   {
     tick(150);
@@ -630,12 +631,12 @@ struct Dpu {
         }
         return true;
       }
-      if (pa == dsiReg(l, dbModeWord())) {
+      if (pa == dsiReg(l, kDsiTimingDb)) {
         if (!v && d.armed) ++glitches;   // DB mode dropped before the latch
         d.db = v & 1u;
         return true;
       }
-      if (pa == dsiReg(l, dbFlushWord())) {
+      if (pa == dsiReg(l, kDsiTimingFlush)) {
         if (v & 1u && d.db) d.armed = true;
         return true;
       }
@@ -652,8 +653,9 @@ struct Dpu {
         if (v & 1u) trigger(l);
         return true;
       }
-      if (dbHw == DbHw::downstream && pa == dsiReg(l, kDsiShadow[2])) {   // the TPG FIFO reset there
+      if (pa == dsiReg(l, kDsiFifoReset)) {   // held: the FIFO takes no command
         if (v & 1u) d.fifo.clear();
+        regs[pa] = v;
         return true;
       }
     }
