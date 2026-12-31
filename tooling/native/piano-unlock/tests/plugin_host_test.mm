@@ -253,7 +253,12 @@ int main() {
 
         // 4b. The page's words for the keyboard, in their order, and none after the secret was accepted.
         {
+            // The words go out one after another, and on a slow Mac the first secrets' own (1, 2) can still be on their way: until it is quiet.
             CHECK(pump(5, ^{ return !pageWords().empty() && pageWords().back() == 'a'; }), "accepted is said");
+            for (int i = 0; i < 10; ++i) {
+                const size_t heard = pageWords().size();
+                if (!pump(1, ^{ return pageWords().size() != heard; })) break;
+            }
             std::lock_guard<std::mutex> lock(gServerMutex);
             gPageWords.clear();
         }
