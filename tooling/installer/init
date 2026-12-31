@@ -71,6 +71,20 @@ until has_partitions super modem_a persist boot_a init_boot_a vendor_boot_a; do
     i=$((i+1)); [ "$i" -lt 60 ] || break
     sleep 1
 done
+# A UFS device queues bQueueDepth commands in all and refuses one more (TASK SET FULL, which this controller reports as OCS 4): a
+# refused command is tried again at once and fails after the fifth time. The driver works out this limit (ufshcd.c, cmd_per_lun: the
+# device's depth less the command it keeps for itself) and then gives every unit the controller's 64 (ufshcd_lu_init): too many for
+# a UFS 3.1 part. A depth of 0 means a queue for each unit, which the driver does respect.
+limit_queues() {
+    for depth in "$1"/bus/platform/drivers/ufshcd-qcom/*/device_descriptor/queue_depth; do
+        n=$(($(cat "$depth" 2>/dev/null || echo 0)))
+        [ "$n" -gt 1 ] || continue
+        for unit in "${depth%/device_descriptor/*}"/host*/target*/*/queue_depth; do
+            [ "$(cat "$unit")" -lt "$n" ] || echo "$((n - 1))" >"$unit"
+        done
+    done
+}
+limit_queues /sys
 for entry in /sys/class/block/*/uevent; do
     name=$(sed -n 's/^PARTNAME=//p' "$entry")
     dev=$(sed -n 's/^DEVNAME=//p' "$entry")
