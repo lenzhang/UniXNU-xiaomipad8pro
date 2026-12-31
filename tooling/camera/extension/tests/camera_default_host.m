@@ -38,9 +38,9 @@ int main(void)
       assert(camera == front && [targetDomains() containsObject:domain]); ++writes;
       map[historyKey(domain)] = history(PIANO_FRONT_ID); return YES;
     };
-    assert([historyKey(@"com.apple.PhotoBooth") isEqual:@"camera-history/preferred-camera-history/com-apple-PhotoBooth"]);
-    assert([historyKey(@"com.apple.QuickTimePlayerX") isEqual:@"camera-history/preferred-camera-history/com-apple-QuickTimePlayerX"]);
-    assert([historyKey(@"ryo.RecognizeMe") isEqual:@"camera-history/preferred-camera-history/ryo-RecognizeMe"]);
+    assert([historyKey(@"com.apple.PhotoBooth") isEqual:@"camera-history/com-apple-PhotoBooth/preferred-camera-history"]);
+    assert([historyKey(@"com.apple.QuickTimePlayerX") isEqual:@"camera-history/com-apple-QuickTimePlayerX/preferred-camera-history"]);
+    assert([historyKey(@"ryo.RecognizeMe") isEqual:@"camera-history/ryo-RecognizeMe/preferred-camera-history"]);
     const unsigned targets = (unsigned)targetDomains().count;
     assert(targets == 3 && [targetDomains() containsObject:@"ryo.RecognizeMe"]);
 

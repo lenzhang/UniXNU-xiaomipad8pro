@@ -36,9 +36,11 @@ static BOOL receiptValid(id value)
   return receiptSchemaValid(value) && [value[@"targets"] isEqual:targetDomains()];
 }
 
+// The camera chosen in one app (setUserPreferredCamera:). The app's domain is the middle part: 27.2 and 27.3 (_userPreferredCamera-
+// HistoryKeyForClientPreferencesDomain:).
 static NSString *historyKey(NSString *domain)
 {
-  return [@"camera-history/preferred-camera-history/" stringByAppendingString:
+  return [NSString stringWithFormat:@"camera-history/%@/preferred-camera-history",
       [domain stringByReplacingOccurrencesOfString:@"." withString:@"-"]];
 }
 
