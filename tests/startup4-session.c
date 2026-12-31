@@ -38,8 +38,18 @@ static struct {
     {.program = "piano-store-apps"},
     {.program = "piano-pen-rate"},
     {.program = "piano-pen-agent"},
+    {.program = "PianoTouchKeyboard"},
+    {.program = "piano-panel-rate"},
+    {.program = "piano-unlock-ctl"},
+    {.program = "piano-wallpaper-sync"},
 };
-enum { CAMERA, OSK, POLICY, ROTATION, LOGIN, CLOUD, STORE, PENRATE, PEN };
+enum { CAMERA, OSK, POLICY, ROTATION, LOGIN, CLOUD, STORE, PENRATE, PEN, KEYBOARD, PANELRATE, UNLOCK, WALLPAPER, RUNS };
+
+// Runs until its session ends.
+static int stays(size_t i)
+{
+    return i == ROTATION || i == OSK || i >= PENRATE;
+}
 
 static int state(char *identity, size_t size)
 {
@@ -74,25 +84,25 @@ static int launch(pid_t *pid, const char *path)
     while (i < sizeof(runs) / sizeof(*runs) && strcmp(strrchr(path, '/') + 1, runs[i].program))
         i++;
     assert(i < sizeof(runs) / sizeof(*runs) && !runs[i].pid && !exiting);
-    assert(user || i == OSK || i == ROTATION);
+    assert(user || i == OSK || i == ROTATION || i == KEYBOARD);
     assert(!opt_out || i >= LOGIN);
     assert(++runs[i].calls < 20);  // a looping retry must fail the fixture
     if (late && i == CAMERA && runs[i].calls == 1)
         return EAGAIN;
     *pid = runs[i].pid = (pid_t)i + 40;
-    const unsigned seconds[] = {11, 61, 16, 62, 0, 30, 0, 61, 61};
+    const unsigned seconds[RUNS] = {11, 61, 16, 62, 0, 30, 0, 61, 61, 61, 61, 61, 61};
     if (late && now < seconds[i] * UINT64_C(1000000000))
         runs[i].status = i == ROTATION ? SIGABRT : 1 << 8;
     else {
         assert(++runs[i].successes == 1);
-        runs[i].status = i == ROTATION || i == OSK || i == PENRATE || i == PEN ? -1 : 0;
+        runs[i].status = stays(i) ? -1 : 0;
     }
     return 0;
 }
 
 static int terminate(pid_t pid, int sig)
 {
-    assert(exiting && sig == SIGTERM && (pid == 40 + ROTATION || pid == 40 + OSK || pid == 40 + PENRATE || pid == 40 + PEN));
+    assert(exiting && sig == SIGTERM && pid >= 40 && pid < 40 + RUNS && stays((size_t)pid - 40));
     assert(runs[pid - 40].pid == pid);
     runs[pid - 40].status = sig;
     return 0;
@@ -100,7 +110,7 @@ static int terminate(pid_t pid, int sig)
 
 static pid_t collect(pid_t pid, int *status, int flags)
 {
-    assert(flags == WNOHANG && pid >= 40 && pid <= 40 + PEN);
+    assert(flags == WNOHANG && pid >= 40 && pid < 40 + RUNS);
     assert(runs[pid - 40].pid == pid);
     if (runs[pid - 40].status < 0)
         return 0;
@@ -163,8 +173,8 @@ static void session(uid_t uid, int slow, int restart)
     now = exiting = 0;
     assert(supervise(user ? AQUA : LOGINWINDOW) == 0 && exiting);
     for (size_t i = 0; i < COUNT(runs); i++) {
-        bool daemon = i == ROTATION || i == OSK;
-        bool every_session = i == CLOUD || i == PENRATE || i == PEN;  // the account state is its receipt; the pen's tasks run for the session
+        bool daemon = i == ROTATION || i == OSK || i == KEYBOARD;
+        bool every_session = i == CLOUD || stays(i);  // the account state is its receipt; the others run for the session
         bool expected = opt_out ? i >= LOGIN : daemon || (user && (!restart || every_session));
         assert(!runs[i].pid && runs[i].successes == (unsigned)expected);
         if (slow && expected && i != LOGIN && i != STORE)
