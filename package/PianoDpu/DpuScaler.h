@@ -95,7 +95,7 @@ struct Snapshot {
 constexpr Registers rgb(overlay::PipeRect rect, uint32_t opMode)
 {
   const uint32_t src = rect.srcSize(), out = rect.outSize();
-  const uint32_t x = phaseStep(uint32_t(rect.src.w), uint32_t(rect.dst.w));
+  const uint32_t x = phaseStep(uint32_t(rect.src.w - rect.overlap), uint32_t(rect.dst.w));
   const uint32_t y = phaseStep(uint32_t(rect.src.h), uint32_t(rect.dst.h));
   // Integer origins, RGB without subsampling, 4/2 preload, no LUT upload
   // or detail enhancement. Pixel extension requests exactly the source.

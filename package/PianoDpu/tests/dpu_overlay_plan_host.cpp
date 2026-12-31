@@ -140,8 +140,13 @@ static void scaledBase()
                               {2700, 1800}, {3600, 2400}, {2701, 1801}, {3201, 2136}, {12800, 534}, {800, 8544}}) {
     const auto plan = makePlan(path, 0, nullptr, size);
     assert(plan.ok && scaledStride(size) && plan.flush == native.flush && plan.fetchActive == native.fetchActive);
-    assert(plan.base[0].src.x == 0 && plan.base[0].src.w == int32_t(size.width / 2));
-    assert(plan.base[0].src.right() == plan.base[1].src.x);
+    // The right half starts at the middle; the left one ends there too, or takes the one column after it that its last pixels' filter reads.
+    const int32_t middle = int32_t(size.width / 2);
+    const uint64_t step = (uint64_t(middle) << 21) / kSeam, last = step * (kSeam - 1);
+    const int32_t reads = int32_t(last >> 21) + (last % (1u << 21) ? 2 : 1);
+    assert(plan.base[0].src.x == 0 && plan.base[0].src.w == (reads > middle ? middle + 1 : middle));
+    assert(plan.base[0].overlap == plan.base[0].src.w - middle && reads <= plan.base[0].src.w);
+    assert(plan.base[1].src.x == middle && !plan.base[1].overlap);
     assert(plan.base[1].src.right() == size.width);
     for (unsigned side = 0; side < 2; ++side) {
       const auto &rect = plan.base[side];
@@ -158,6 +163,9 @@ static void scaledBase()
   for (const BaseSize invalid : {BaseSize{799, 534}, {800, 533}, {12801, 534}, {800, 8545}, {0, 1800},
                                  {UINT32_MAX, 1800}, {3200, 2136}})
     assert(!makePlan(path, 0, nullptr, invalid).ok && !scaledStride(invalid));
+  assert(baseRect(0, {3600, 2403}).src.w == 1800 && baseRect(0, {2800, 1869}).src.w == 1401);
+  assert(baseRect(0, {2400, 1602}).src.w == 1201 && baseRect(0, {2000, 1335}).src.w == 1001);
+  assert(baseRect(0, {1920, 1080}, true).src.w == 960);   // a video's half: whole chroma samples
   assert(validBaseSize({12800, 8544}) && !scaledStride({12800, 8544}));
   assert(scaledStride({2700, 1800}) == 12800 && scaledStride({3600, 2400}) == 14464);
 }
@@ -170,7 +178,7 @@ static void yuvProgram()
   constexpr uint32_t op = 0x10;
   // 1920x1080 -> 3200x2136: each pipe takes one 960-wide half of the source to one 1600-wide half of the panel.
   for (unsigned side = 0; side < 2; ++side) {
-    const PipeRect rect = baseRect(side, {1920, 1080});
+    const PipeRect rect = baseRect(side, {1920, 1080}, true);
     const auto p = scaler::yuv(rect, op, planes);
     const auto &r = p.scaler;
     assert(scaler::value(r, kSrcSize) == (1080u << 16 | 960u) && scaler::value(r, kSrcXy) == (side ? 960u : 0u));
@@ -198,7 +206,7 @@ static void yuvProgram()
   }
   // Native size: the scaler stays on at unity for luma and at half steps for chroma (a chroma sample covers two output pixels).
   for (unsigned side = 0; side < 2; ++side) {
-    const auto p = scaler::yuv(baseRect(side, {3200, 2136}), op, planes);
+    const auto p = scaler::yuv(baseRect(side, {3200, 2136}, true), op, planes);
     assert(scaler::value(p.scaler, scaler::kStepX) == scaler::kUnityStep && scaler::value(p.scaler, scaler::kStepY) == scaler::kUnityStep);
     assert(scaler::value(p.scaler, scaler::kBlock + 0x18) == scaler::kUnityStep / 2 && scaler::value(p.scaler, scaler::kBlock + 0x1c) == scaler::kUnityStep / 2);
     assert(scaler::value(p.scaler, kSrcSize) == (2136u << 16 | 1600u) && scaler::value(p.scaler, scaler::kBlock + 0x44) == (1068u << 16 | 800u));

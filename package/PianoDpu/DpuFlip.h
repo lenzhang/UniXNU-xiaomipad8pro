@@ -645,7 +645,7 @@ class Flipper {
   unsigned decoderTold = 0;
   bool ubwcStaged = false;           // UBWC may be active or pending until a linear restore latches
   uint32_t videoVotedKBps = 0;       // the video's or scaled desktop's fetch the MM0 vote holds now (0: the base vote alone)
-  uint64_t *pages = nullptr;   // kSlotPages entries, the caller's (64 KiB: not in the kext's __DATA, which the KC has little room for)
+  uint64_t *pages = nullptr;   // smmu::kWidePages entries, the caller's (80 KiB: not in the kext's __DATA, which the KC has little room for)
   // The cursor plane's route refusals by their first failing check (overlay::RouteRefusal): a check's first reason is noted once
   // with its words (noteRoute) and every refusal of that check is counted; the side or stage seen first names it.
   struct RouteCount {
@@ -1484,7 +1484,7 @@ class Flipper {
   {
     if (!smmu::mapSlot(tables, s, pages, count, guardPa, [&](const void *p, size_t n) { hw.clean(p, n); }, why)) return false;
     SmmuIo io{hw};
-    const uint32_t iova = smmu::windowIova(s);
+    const uint32_t iova = smmu::mappingIova(s, count);
     const Walk first = smmu::lookup(tables, iova), last = smmu::lookup(tables, iova + (count - 1) * 4096u + 4092u);
     const Walk guard = smmu::lookup(tables, iova + count * 4096u);
     const bool synced = syncPrimarySlot(io, s, count);
@@ -1507,7 +1507,7 @@ class Flipper {
     if (quarantined()) return false;
     st.windowStartUs = hw.nowUs();
     if (!pages) {
-      hw.note("B1b: no page list (%u entries)", smmu::kSlotPages);
+      hw.note("B1b: no page list (%u entries)", smmu::kWidePages);
       return false;
     }
     if (!setup(s)) return false;
@@ -1581,7 +1581,7 @@ class Flipper {
   // the whole base plan's when the video starts or ends (the program words, the scaler and the CSC change with it).
   uint32_t transitionFlush(const Target &t) const
   {
-    return t.video == current.video ? 0 : overlay::makePlan({true, 0}).flush;
+    return t.video == current.video && t.scale == current.scale ? 0 : overlay::makePlan({true, 0}).flush;
   }
   bool linearProgram(const Target &t)
   {
@@ -1638,18 +1638,22 @@ class Flipper {
     for (unsigned i = 0; i < smmu::kSlots; ++i) {
       if (int(i) != slots.shown && int(i) != slots.pending && !(rec.held & (1u << i))) continue;
       if (slots.slot[i].key2 != memory) continue;
-      // Two full panel frames cannot be disjoint in one 32 MiB window.
+      // Two full frames cannot be disjoint in one window.
       if (readsDifferently(submitted[i], next)) return true;
     }
     return false;
   }
 
-  static Target frameTarget(unsigned slot, const PianoDpuFlipRequest &r, const UbwcFrame *ubwc)
+  // The address of the mapping in a slot, by its pages (DpuSmmu.h mappingIova).
+  uint32_t slotBase(unsigned slot) const { return smmu::mappingIova(slot, slots.slot[slot].pages); }
+
+  // scale: a desktop of another size than the panel (empty: the panel's own).
+  Target frameTarget(unsigned slot, const PianoDpuFlipRequest &r, const UbwcFrame *ubwc, overlay::BaseSize scale = {}) const
   {
-    Target t{smmu::slotIova(slot) + uint32_t(r.offset), uint32_t(r.rowBytes), true};
+    Target t{slotBase(slot) + uint32_t(r.offset), uint32_t(r.rowBytes), true, scale};
     if (!ubwc) return t;
     t.ubwc = true;
-    t.base1 = smmu::slotIova(slot) + uint32_t(ubwc->metaOffset);
+    t.base1 = slotBase(slot) + uint32_t(ubwc->metaOffset);
     t.stride1 = uint32_t(ubwc->metaStride);
     t.compressed = {uint32_t(r.width), uint32_t(r.height), ubwc->seed, uint32_t(r.offset), t.stride,
                     uint32_t(ubwc->dataBytes), uint32_t(ubwc->metaOffset), t.stride1, uint32_t(ubwc->metaBytes)};
@@ -1742,7 +1746,7 @@ class Flipper {
     Target t = frameTarget(unsigned(s), r, ubwc);
     if (video) {
       t.video = {uint32_t(r.width), uint32_t(r.height)};
-      t.base1 = smmu::slotIova(unsigned(s)) + uint32_t(video->offset1);
+      t.base1 = slotBase(unsigned(s)) + uint32_t(video->offset1);
       t.stride1 = uint32_t(video->rowBytes1);
       t.matrix = video->matrix;
     }
@@ -2040,7 +2044,8 @@ class Flipper {
   // QSEED3 scaler left on at 1:1 (source and output one size, unity phase steps) passes the VIG pixels unchanged and DMA4 is
   // blended after it, and a mixer stage the plan leaves unused may select nothing in other words than 0xc0c0
   // (overlay::matchesSingleBase). why (optional) receives the first failing check with the read word and the word it wanted:
-  // the pads refused every cursor request and the check was never named (private ROOT-CAUSE-cursor.md).
+  // the pads refused every cursor request and the check was never named (private ROOT-CAUSE-cursor.md). Over a scaled desktop the
+  // halves and the QSEED3 words are the ones programFrame wrote for its size.
   bool cursorRoute(overlay::RouteRefusal *why = nullptr)
   {
     using C = PianoDpuRouteCheck;
@@ -2070,7 +2075,7 @@ class Flipper {
     if (s2cr != plan.bank) return fail(C::smmuS2cr, 0, s2cr, plan.bank);
     const uint32_t smr = io.rd(smmu::smrOffset(plan.group));
     if (!smrCovers(smr, kStreamDpu)) return fail(C::smmuSmr, 0, smr, kStreamDpu);
-    auto base = cursorBase;
+    auto base = sizedBase(current.scale);
     if (cursorShown.visible()) overlay::addCursorStage(base);
     for (unsigned side = 0; side < 2; ++side) {
       const auto &p = path.pipe[side];
@@ -2086,6 +2091,13 @@ class Flipper {
           const uint32_t got = hw.rd(b + reg), want = scaler::value(yuv.scaler, reg);
           if (got != want) return fail(C::pipeQseed, side, got, want);
         }
+      } else if (current.scale.scaled()) {
+        const auto want = scaler::rgb(overlay::baseRect(side, current.scale), p.opMode);
+        constexpr uint32_t desktop[] = {scaler::kMode, scaler::kStepX, scaler::kStepY, scaler::kPreload};
+        for (const uint32_t reg : desktop) {
+          const uint32_t mask = scaler::rgbRegisterMask(reg), got = hw.rd(b + reg) & mask;
+          if (got != (scaler::value(want, reg) & mask)) return fail(C::pipeQseed, side, got, scaler::value(want, reg) & mask);
+        }
       } else if (hw.rd(b + scaler::kMode) & scaler::kEnabled) {
         // The firmware's scaler at 1:1: the size it takes is the size it gives, in unit steps.
         const uint32_t src = hw.rd(b + kSrcSize), out = hw.rd(b + kOutSize);
@@ -2099,7 +2111,8 @@ class Flipper {
       const uint32_t unpack = hw.rd(b + kUnpack);
       if (unpack != wantUnpack) return fail(C::pipeUnpack, side, unpack, wantUnpack);
       // A compressed base holds the decoder program (programFrame): BWC_EN and the UBWC frame format.
-      const uint32_t wantOp = yuvBase.on ? scaler::value(yuv.scaler, kOpMode) : p.opMode | (current.ubwc ? kOpBwcEnable : 0u);
+      const uint32_t wantOp = yuvBase.on ? scaler::value(yuv.scaler, kOpMode) : p.opMode | (current.ubwc ? kOpBwcEnable : 0u) |
+                                                (current.scale.scaled() ? scaler::kPixelExtensionOverride : 0u);
       const uint32_t opMode = hw.rd(b + kOpMode);
       if (opMode != wantOp) return fail(C::pipeOpMode, side, opMode, wantOp);
       if (yuvBase.on) {   // the colour conversion is on, with the matrix the video staged
@@ -2252,11 +2265,13 @@ class Flipper {
     return r.result = CursorResult::off;
   }
 
-  CursorResult prepareCursor(PianoDpuCursorRequest &r, overlay::CursorTarget &next, bool positionOnly = false)
+  // withBase: the frame under the cursor goes out in the same flush. The packed desktop in the boot framebuffer has the pointer drawn
+  // into its pixels, so no plane shows one over it.
+  CursorResult prepareCursor(PianoDpuCursorRequest &r, overlay::CursorTarget &next, bool positionOnly = false, bool withBase = false)
   {
     using R = CursorResult;
     if (!cursorDisplayOn || quarantined() || needsNativeCopy()) return R::paused;
-    if (current.scale.scaled() || scalerStaged) return R::scaled;
+    if ((current.scale.scaled() || scalerStaged) && !current.surface && !withBase) return R::scaled;
     if (state != State::ready || !smmuOn) return R::off;
     // A suspended engine (giveUp) shows no cursor before its quiet time passed.
     if (rec.suspended() && !rearmDue(hw.nowUs())) return R::off;
@@ -2529,6 +2544,15 @@ class Flipper {
     return r.result = kept ? kPianoDpuFlipIndeterminate : reason;
   }
 
+  // The surveyed desktop's plan with the firmware's blend words, its halves those of a desktop of the given size.
+  overlay::Plan sizedBase(overlay::BaseSize size) const
+  {
+    auto base = cursorBase;
+    if (size.scaled())
+      for (unsigned side = 0; side < 2; ++side) base.base[side] = overlay::baseRect(side, size);
+    return base;
+  }
+
   overlay::Plan directBasePlan(uint32_t allowedPending = 0)
   {
     if (!directCounterVerified || !path.ok || path.ctl < 0 || path.count != 2 || cfg.flush || !bondedDirect()) return {};
@@ -2553,19 +2577,29 @@ class Flipper {
       ++stage;
     }
     // The plan the pipes and mixers must hold: the staged video's (its source-split geometry), or the BGRA base.
-    auto base = yuvBase.on && yuvBase.plan.baseStage == stage ? yuvBase.plan
-                                                               : overlay::makePlan({true, stage}, 0, nullptr, current.scale);
     const bool liveCursor = cursorShown.visible() && !pendingCursor;
     const uint32_t reserved = liveCursor || pendingCursor ? overlay::kCursorFetch : 0;
-    if (liveCursor) overlay::addCursorStage(base);
-    if (!overlay::matchesSingleBase(base, unsigned(path.ctl), read, allowedPending, reserved, nullptr, reserved != 0)) {
+    const auto held = [&](overlay::BaseSize size) -> overlay::Plan {
+      auto plan = yuvBase.on && yuvBase.plan.baseStage == stage ? yuvBase.plan : overlay::makePlan({true, stage}, 0, nullptr, size);
+      if (liveCursor) overlay::addCursorStage(plan);
+      if (overlay::matchesSingleBase(plan, unsigned(path.ctl), read, allowedPending, reserved, nullptr, reserved != 0)) return plan;
       // The surveyed desktop can use the opaque blend words already
       // qualified for DMA4. Still reject a staged source in any idle slot.
-      if (yuvBase.on || current.scale.scaled() || stage != cursorBase.baseStage) return {};
-      base = cursorBase;
-      if (liveCursor) overlay::addCursorStage(base);
-      if (!overlay::matchesSingleBase(base, unsigned(path.ctl), read, allowedPending, reserved, nullptr, true)) return {};
-    }
+      if (yuvBase.on || stage != cursorBase.baseStage) return {};
+      plan = sizedBase(size);
+      if (liveCursor) overlay::addCursorStage(plan);
+      return overlay::matchesSingleBase(plan, unsigned(path.ctl), read, allowedPending, reserved, nullptr, true) ? plan : overlay::Plan{};
+    };
+    auto base = held(current.scale);
+    // current advances only with a latch: a flush without its answer has left the pipes the halves of the frame it staged, and a return
+    // that did not latch either the boot framebuffer's.
+    if (!base.ok && pendingBase && slots.pending >= 0 && submitted[slots.pending].scale != current.scale)
+      base = held(submitted[slots.pending].scale);
+    if (!base.ok && pendingBase && current.scale.scaled()) base = held({});
+    if (!base.ok) return {};
+    // The scaler's bit of the op mode then goes with those halves.
+    const uint32_t anyOp = pendingBase && (current.scale.scaled() || (slots.pending >= 0 && submitted[slots.pending].scale.scaled()))
+                               ? scaler::kPixelExtensionOverride : 0;
     for (unsigned i = 0; i < 2; ++i) {
       const auto &p = path.pipe[i];
       const uint64_t b = kMdp + kPipes[i].base;
@@ -2575,17 +2609,17 @@ class Flipper {
                             : current.ubwc ? p.ubwcFormat()
                             : p.format[0] & ~(current.surface && path.alpha ? kFormatAlphaEnable : 0);
       const uint32_t op = yuvBase.on ? scaler::value(yuv.scaler, kOpMode)
-                                     : p.opMode | (current.scale.scaled() ? scaler::kPixelExtensionOverride : 0) |
-                                       (current.ubwc ? kOpBwcEnable : 0);
+                                     : (p.opMode | (current.scale.scaled() ? scaler::kPixelExtensionOverride : 0) |
+                                        (current.ubwc ? kOpBwcEnable : 0)) & ~anyOp;
       if (p.pipe != i || p.multirect || p.offset[0]) return {};
-      const auto unpack = read(b + kUnpack), liveOp = read(b + kOpMode);
+      const uint32_t unpack = read(b + kUnpack), liveOp = read(b + kOpMode) & ~(yuvBase.on ? 0u : anyOp);
       // current advances only after the bonded drain. While retiring an unanswered flush the pipes can already
       // contain the pending UBWC program, or the linear program written by a previous shadow attempt.
       if (pendingBase && ubwcStaged && slots.pending >= 0 && submitted[slots.pending].ubwc &&
-          unpack == kTileUnpack && liveOp == (p.opMode | kOpBwcEnable)) continue;
+          unpack == kTileUnpack && liveOp == ((p.opMode | kOpBwcEnable) & ~anyOp)) continue;
       const bool linearPending = current.ubwc && pendingBase && unpack == p.unpack;
       if (!linearPending && unpack != (yuvBase.on ? yuv.unpack : current.ubwc ? kTileUnpack : p.unpack)) return {};
-      const bool pendingLinearOp = current.ubwc && pendingBase && liveOp == (p.opMode & ~kOpBwcEnable);
+      const bool pendingLinearOp = current.ubwc && pendingBase && liveOp == (p.opMode & ~(kOpBwcEnable | anyOp));
       if (liveOp != op && !pendingLinearOp) return {};
       if (!pendingBase && (read(b + kSrc0Addr) != current.base || read(b + kSrcFormat) != format ||
                               (read(b + kYStride0) & 0xffffu) != current.stride)) return {};
@@ -2700,15 +2734,9 @@ class Flipper {
     }
     if (!videoStaged) {
       // The first frame saves the inherited QSEED words for the way back; a scaler the firmware left on is not ours to restore.
-      if (!scalerSaved) {
-        for (unsigned side = 0; side < 2; ++side)
-          if (hw.rd(kMdp + kPipes[side].base + scaler::kMode) & scaler::kEnabled) return refuseVideo(kPianoDpuFlipPlan);
-        for (unsigned side = 0; side < 2; ++side) {
-          const auto words = scaler::read(hw, side);
-          inheritedScaler[side] = current.ubwc ? rgbScalerWords(side, words, false) : words;
-        }
-        scalerSaved = true;
-      }
+      for (unsigned side = 0; !scalerSaved && side < 2; ++side)
+        if (hw.rd(kMdp + kPipes[side].base + scaler::kMode) & scaler::kEnabled) return refuseVideo(kPianoDpuFlipPlan);
+      saveScaler();
       underruns();
     }
     // Up before the flip that stages it (or grows it).
@@ -2716,6 +2744,38 @@ class Flipper {
     if (kbps > videoVotedKBps && !voteVideo(kbps)) return refuseVideo(kPianoDpuFlipPlan);
     const uint32_t result = flipSurface(r, v.producerComplete, nullptr, nullptr, &frame);
     return result == kPianoDpuFlipShown ? result : refuseVideo(result);
+  }
+
+  // The scaler's words as the firmware left them, for the way back, before the first program of ours. One it left on at 1:1 passes the
+  // pixels unchanged (cursorRoute takes it too) and is put back like that. False: it scales something, which is not ours to replace.
+  bool saveScaler()
+  {
+    if (scalerSaved) return true;
+    for (unsigned side = 0; side < 2; ++side) {
+      const uint64_t b = kMdp + kPipes[side].base;
+      if ((hw.rd(b + scaler::kMode) & scaler::kEnabled) &&
+          (hw.rd(b + kSrcSize) != hw.rd(b + kOutSize) || hw.rd(b + scaler::kStepX) != scaler::kUnityStep ||
+           hw.rd(b + scaler::kStepY) != scaler::kUnityStep)) return false;
+    }
+    for (unsigned side = 0; side < 2; ++side) {
+      const auto words = scaler::read(hw, side);
+      inheritedScaler[side] = current.ubwc ? rgbScalerWords(side, words, false) : words;
+    }
+    return scalerSaved = true;
+  }
+
+  // Both pipes hold the scaler program of a desktop of that size.
+  bool scalerReads(overlay::BaseSize size)
+  {
+    for (unsigned side = 0; side < 2; ++side) {
+      const auto got = scaler::read(hw, side), want = scaler::rgb(overlay::baseRect(side, size), path.pipe[side].opMode);
+      unsigned bad = 0;
+      if (!scaler::rgbMatches(got, want, &bad)) {
+        hw.note("RGB scaler VIG%u readback reg %#x got %08x want %08x", side, scaler::kRegisters[bad], got.value[bad], want.value[bad]);
+        return false;
+      }
+    }
+    return true;
   }
 
   uint32_t requestScale(PianoDpuFlipRequest &r, bool prepare)
@@ -2762,15 +2822,7 @@ class Flipper {
     const auto base = directBasePlan();
     if (!base.ok)
       return reject("unqualified bonded VIG0/VIG1 crossbar");
-    if (!scalerSaved) {
-      for (unsigned side = 0; side < 2; ++side) {
-        if (hw.rd(kMdp + kPipes[side].base + scaler::kMode) & scaler::kEnabled)
-          return reject("firmware scaler already enabled");
-        const auto words = scaler::read(hw, side);
-        inheritedScaler[side] = current.ubwc ? rgbScalerWords(side, words, false) : words;
-      }
-      scalerSaved = true;
-    }
+    if (!saveScaler()) return reject("the firmware's scaler is not at 1:1");
     if (prepare) return r.result = kPianoDpuFlipShown;
 
     // Up before the flip that needs it.
@@ -2786,25 +2838,19 @@ class Flipper {
     }
     slots.shown = -1;
     ++st.toBoot;
+    if (!scalerReads(size)) {
+      // Only disable the scaler for this boot and restore inherited 1:1 pipe state so direct desktop UBWC flips stay active;
+      // escalate to revert only if restoring the hardware state fails to latch cleanly.
+      const Latch restore = flushTo(Target{}, base.flush);
+      if (restore.ok && !scalerStaged && settleFault("at the RGB scaler restore")) {
+        cfg.scaler = false;
+        return reject("the RGB scaler register readback differed");
+      }
+      revert("the RGB scaler register readback differed");
+      return r.result = scalerStaged ? kPianoDpuFlipIndeterminate : kPianoDpuFlipPlan;
+    }
     for (unsigned side = 0; side < 2; ++side) {
       const auto got = scaler::read(hw, side);
-      const auto want = scaler::rgb(overlay::baseRect(side, size), path.pipe[side].opMode);
-      unsigned badIdx = 0;
-      if (!scaler::rgbMatches(got, want, &badIdx)) {
-        hw.note("RGB scaler VIG%u readback reg %#x got %08x want %08x", side, scaler::kRegisters[badIdx],
-                got.value[badIdx], want.value[badIdx]);
-        // Only disable the scaler for this boot and restore inherited 1:1 pipe state so direct desktop UBWC flips stay active;
-        // escalate to revert only if restoring the hardware state fails to latch cleanly.
-        if (scalerSaved) {
-          const Latch restore = flushTo(Target{}, base.flush);
-          if (restore.ok && !scalerStaged && settleFault("at the RGB scaler restore")) {
-            cfg.scaler = false;
-            return reject("the RGB scaler register readback differed");
-          }
-        }
-        revert("the RGB scaler register readback differed");
-        return r.result = scalerStaged ? kPianoDpuFlipIndeterminate : kPianoDpuFlipPlan;
-      }
       hw.note("RGB scaler VIG%u: SRC_SIZE=%08x SRC_XY=%08x OUT_SIZE=%08x OUT_XY=%08x PHASE=%08x/%08x OP=%08x",
               side, got.value[0], got.value[1], got.value[2], got.value[3],
               hw.rd(kMdp + kPipes[side].base + scaler::kStepX), hw.rd(kMdp + kPipes[side].base + scaler::kStepY),
@@ -2820,6 +2866,14 @@ class Flipper {
     }
     latchClean();
     return r.result = kPianoDpuFlipShown;
+  }
+
+  // The size of a frame the scaler brings to the panel's; empty for one of the panel's own, or one no scaler takes.
+  static overlay::BaseSize directScale(const PianoDpuFlipRequest &r)
+  {
+    if (r.width > overlay::kVigMaxLineWidth || r.height > overlay::kVigMaxLineWidth) return {};
+    const overlay::BaseSize size{uint32_t(r.width), uint32_t(r.height)};
+    return overlay::validBaseSize(size) ? size : overlay::BaseSize{};
   }
 
   static DirectStamp directStampOf(const PianoDpuDirectRequest &request, const UbwcFrame *ubwc, uint64_t length)
@@ -2871,19 +2925,28 @@ class Flipper {
     if (!overlay::singleBaseSwap(request.activeSlots, request.changedSlots, hasCursor)) return r.result = kPianoDpuFlipPlan;
     if (hasCursor && (!cursor || !cursor->glyph.surface)) return r.result = kPianoDpuFlipCursorRefused;
     const UbwcFrame *ubwc = request.plane.modifier ? &request.plane : nullptr;
-    const Need need = checkSurface(r, kPianoDpuDirectVersion, ubwc);
+    // A desktop of another size is its rows through the pipes' scaler, which has no tiles to read: WindowServer compresses the panel's
+    // own size alone.
+    const overlay::BaseSize scale = directScale(r);
+    if (scale.scaled() && ubwc) return r.result = kPianoDpuFlipFormat;
+    const Need need = checkSurface(r, kPianoDpuDirectVersion, ubwc,
+                                   scale.scaled() ? Extent{scale.width, scale.height, smmu::kWideBytes} : Extent{});
     if (need.result != kPianoDpuFlipShown) return r.result = need.result;
-    if (r.width != kPanelWidth || r.height != kPanelHeight) return r.result = kPianoDpuFlipSize;
+    if (!scale.scaled() && (r.width != kPanelWidth || r.height != kPanelHeight)) return r.result = kPianoDpuFlipSize;
+    // Asked of a size already on the panel too: the rate can have changed under it.
+    if (scale.scaled() && (!cfg.scaler || !scaleClockOk(scale))) return r.result = kPianoDpuFlipScale;
     const auto base = directBasePlan();
     if (!base.ok) return r.result = kPianoDpuFlipPlan;
+    if (scale.scaled() && !saveScaler()) return r.result = kPianoDpuFlipScale;
+    const unsigned most = (scale.scaled() ? smmu::kWidePages : smmu::kSlotPages) - smmu::kGuardPages;
     // The verified route this frame's retirement goes back by, before anything can be in flight or a refusal has to ask for it.
     directFlush = overlay::transition({}, base).flush;
     directStage = base.baseStage;
-    if (conflictsWithLiveLayout(r.memory, frameTarget(0, r, ubwc))) return rejectDirect(request, -1, kPianoDpuFlipFormat);
+    if (conflictsWithLiveLayout(r.memory, frameTarget(0, r, ubwc, scale))) return rejectDirect(request, -1, kPianoDpuFlipFormat);
     if (!hw.surfaceDirectCurrent(r, request.seed)) return rejectDirect(request, -1, kPianoDpuFlipStale);
 
     const uint64_t t0 = hw.nowUs(), length = hw.surfaceLength(r);
-    if (need.offset + need.bytes > length || length > uint64_t(smmu::kSlotPages - smmu::kGuardPages) * 4096)
+    if (need.offset + need.bytes > length || length > uint64_t(most) * 4096)
       return rejectDirect(request, -1, kPianoDpuFlipSize);
     const int old = slots.shown;
     if (old >= 0 && (slots.slot[old].key == r.surface || slots.slot[old].key2 == r.memory))
@@ -2921,7 +2984,7 @@ class Flipper {
     overlay::CursorTarget nextCursor;
     if (hasCursor) {
       resetCursorOutcome(*cursor);
-      cursor->result = prepareCursor(*cursor, nextCursor);
+      cursor->result = prepareCursor(*cursor, nextCursor, false, true);
       if (cursor->result != CursorResult::shown) return rejectDirect(request, -1, kPianoDpuFlipCursorRefused);
     }
     const auto index = unsigned(s);
@@ -2931,7 +2994,7 @@ class Flipper {
       unsigned count = 0;
       void *cookie = nullptr;
       const char *why = nullptr;
-      if (!hw.surfaceMap(r, pages, smmu::kSlotPages - smmu::kGuardPages, &count, &cookie, &why))
+      if (!hw.surfaceMap(r, pages, most, &count, &cookie, &why))
         return rejectDirect(request, -1, kPianoDpuFlipMemory);
       if (uint64_t(count) * 4096 < length) {
         hw.surfaceRelease(cookie);
@@ -2963,6 +3026,9 @@ class Flipper {
       return rejectDirect(request, s, kPianoDpuFlipCursorRefused);
     }
     if (ubwc && !pianodpu::ubwc::programDecoder(hw, decoderTold)) return rejectDirect(request, s, kPianoDpuFlipFormat);
+    const Target next = frameTarget(index, r, ubwc, scale), before = current;
+    // Up before the flip that needs it, down after the flip that no longer does (flushTo).
+    if (fetchKBps(next) > videoVotedKBps && !voteVideo(fetchKBps(next))) return rejectDirect(request, s, kPianoDpuFlipScale);
     // Nothing below refuses before the flush but a cursor word that does not read back. The caller holds the lease through this call;
     // the window holds it from here to the latch of the frame after it, or of the shadow.
     const int waiting = slots.pending;
@@ -2971,7 +3037,7 @@ class Flipper {
     r.workUs = uint32_t(hw.nowUs() - t0);
     const uint32_t cursorMask = overlay::cursorFlush(cursorShown, nextCursor, hasCursor);
     const bool moved = overlay::cursorMoved(cursorShown, nextCursor, cursorMask);
-    const Target next = submitted[index] = frameTarget(index, r, ubwc);
+    submitted[index] = next;
     const auto l = flushLeased(next, directFlush, &nextCursor, hasCursor ? &cursor->result : nullptr, hasCursor);
     r.latchUs = l.us;
     r.flushMask = l.mask;
@@ -2982,6 +3048,15 @@ class Flipper {
     }
     if (!l.ok || !settleFault("at a direct flip", s) || (ubwc && ubwcError()) || underruns() || !hw.surfaceDirectProducer(request))
       return holdDirect(r);
+    if (scale.scaled() && !sameProgram(before, next)) {
+      if (!scalerReads(scale)) {   // the shadow, and the caller composes from here on
+        cfg.scaler = false;
+        hw.note("RGB scaler off for the boot: a desktop's program did not read back");
+        return holdDirect(r);
+      }
+      hw.note("RGB scaler scans the desktop out: %ux%u pitch %u window %d iova %#x, fetch vote +%u kB/s, %u us", scale.width, scale.height,
+              next.stride, s, next.base, videoVotedKBps, l.us);
+    }
 
     slots.shown = s;
     slots.pending = -1;
@@ -3539,7 +3614,7 @@ class Flipper {
   {
     bool synced = false;
     hw.withTlbLock([&] {
-      synced = sharedContext ? smmu::invalidateLeaves(io, plan, smmu::windowIova(slot), count + smmu::kGuardPages)
+      synced = sharedContext ? smmu::invalidateLeaves(io, plan, smmu::mappingIova(slot, count), count + smmu::kGuardPages)
                              : smmu::tlbSync(io, plan.cb);
     });
     return synced;

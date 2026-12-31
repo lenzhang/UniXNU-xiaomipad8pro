@@ -150,6 +150,7 @@ enum PianoDpuFlipResult : uint32_t {
   kPianoDpuFlipStale,         // the backing or seed changed since the handoff
   kPianoDpuFlipIndeterminate, // retain both backings; only a confirmed shadow handoff can retire them
   kPianoDpuFlipCursorRefused, // slot 1 could not be presented by the hardware cursor
+  kPianoDpuFlipScale,         // a frame of another size than the panel: the scaler, its clock at this rate or its vote does not take it
   kPianoDpuFlipResults
 };
 
@@ -372,7 +373,7 @@ inline const char *pianoDpuFlipResultName(uint32_t r)
 {
   static const char *const names[kPianoDpuFlipResults] = {"shown", "off", "format", "planes", "size", "stride", "align", "memory",
                                                            "slots", "clean", "latch", "fault", "underrun", "version", "paused",
-                                                           "plan", "fence", "stale", "indeterminate", "cursor"};
+                                                           "plan", "fence", "stale", "indeterminate", "cursor", "scale"};
   return r < kPianoDpuFlipResults ? names[r] : "?";
 }
 

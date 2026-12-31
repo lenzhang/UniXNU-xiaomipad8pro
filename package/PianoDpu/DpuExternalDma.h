@@ -26,7 +26,8 @@ constexpr Pool kPools[] = {kSurfaces, kCursors};
 constexpr unsigned kDmaTables = kSurfaces.tables() + kCursors.tables();
 constexpr uint32_t kDmaTableBytes = kDmaTables * kDmaPage;
 constexpr bool externalIova(uint64_t va) { return va >= kSurfaces.base && va < kCursors.end(); }
-static_assert(smmu::windowIova(smmu::kSlots + smmu::kCursorSlots) <= kSurfaces.base && kSurfaces.end() <= kCursors.base);
+static_assert(smmu::windowIova(smmu::kSlots + smmu::kCursorSlots) <= kSurfaces.base && kSurfaces.end() <= kCursors.base &&
+              kCursors.end() <= smmu::kWideBase);
 static_assert(((kCursors.end() - 1) >> 30) == 0, "every window under L1[0]");
 
 class Windows {

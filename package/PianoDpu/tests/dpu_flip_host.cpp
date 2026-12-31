@@ -806,7 +806,7 @@ struct Rig {
   Survey s;
   SmmuSurvey m;
   Flipper<HostHw> f{hw};
-  std::vector<uint64_t> pageList = std::vector<uint64_t>(sm::kSlotPages);
+  std::vector<uint64_t> pageList = std::vector<uint64_t>(sm::kWidePages);
   explicit Rig(int variant = 0, uint32_t sctlr = 0xe0) : smmu(sctlr)
   {
     f.pages = pageList.data();
@@ -895,8 +895,8 @@ static void testTables()
     CHECK(sm::mapSlot(t, 0, upper, 2, 0x8c2000000ull, [&](const void *p, size_t n) { ram.clean(p, n); }, &why));
     CHECK(sm::lookup(t, sm::slotIova(0)).pa == upper[0]);
     CHECK(sm::lookup(t, sm::slotIova(0) + 4096).pa == upper[1]);
-    std::vector<uint64_t> many(sm::kSlotPages, 0x8d0000000ull);
-    CHECK(!sm::mapSlot(t, 0, many.data(), sm::kSlotPages - sm::kGuardPages + 1, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
+    std::vector<uint64_t> many(sm::kWidePages, 0x8d0000000ull);
+    CHECK(!sm::mapSlot(t, 0, many.data(), sm::kWidePages - sm::kGuardPages + 1, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
     CHECK(sm::mapSlot(t, 0, many.data(), sm::kSlotPages - sm::kGuardPages, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
     CHECK(!sm::mapSlot(t, 0, many.data(), 4, 0x8c2001000ull, [&](const void *, size_t) {}, &why));
     CHECK(!sm::mapSlot(t, sm::kSlots + sm::kCursorSlots, many.data(), 4, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
@@ -910,7 +910,7 @@ static void testTables()
     sm::unmapSlot(t, sm::kSlots, [&](const void *p, size_t n) { ram.clean(p, n); });
     CHECK(!sm::lookup(t, sm::windowIova(sm::kSlots)).ok && sm::lookup(t, sm::windowIova(sm::kSlots + 1)).ok);
   }
-  CHECK(sm::kTablePages == 82 && sm::slotIova(3) == 0x16000000u && sm::kSlotPages == 8192);
+  CHECK(sm::kTablePages == 98 && sm::slotIova(3) == 0x16000000u && sm::kSlotPages == 8192);
   CHECK(sm::kTcrS1 == 0x00800020u && sm::tcr2S1(5) == 0x00038005u && sm::tcrS2(5) == 0x00050060u);
 }
 
@@ -2773,7 +2773,7 @@ static void testRgbScaler()
         CHECK(std::find_if(r.dpu.writes.begin() + writes, flush, [&](auto word) { return word.first == base + offset; }) != flush);
     }
     CHECK(r.f.current.scale == size && r.f.current.stride == q.rowBytes && !r.f.current.surface && r.f.watching());
-    CHECK(r.dpu.act(0, kSrcSize) == (size.height << 16 | leftW));
+    CHECK(r.dpu.act(0, kSrcSize) == (size.height << 16 | (leftW + overlay::baseRect(0, size).overlap)));
     CHECK(r.dpu.act(1, kSrcSize) == (size.height << 16 | rightW));
     CHECK(r.dpu.act(0, kSrcXy) == 0 && r.dpu.act(1, kSrcXy) == leftW);
     CHECK(r.dpu.act(0, kOutSize) == 0x08580640 && r.dpu.act(1, kOutSize) == 0x08580640);
@@ -3055,8 +3055,11 @@ static void testDirectScanout()
   invalid.lease = nullptr;
   reject(invalid, kPianoDpuFlipFence);
   invalid = direct(&bad);
-  invalid.flip.width += 1;
+  invalid.flip.width = overlay::kVigMaxLineWidth * 2;
   reject(invalid, kPianoDpuFlipSize);
+  invalid = direct(&bad);
+  invalid.flip.height -= 1;
+  reject(invalid, kPianoDpuFlipScale);   // a desktop of another size, with the scaler off
   invalid = direct(&bad);
   invalid.flip.rowBytes += 4;
   reject(invalid, kPianoDpuFlipStride);
@@ -5357,6 +5360,37 @@ static PianoDpuDirectRequest directTiles(Rig &r, FakeSurface &surface)
   return q;
 }
 
+// The panel's own size through every native path of a desktop frame: rows and tiles under a lease with the cursor, a kept frame, the
+// ordinary flips of both, and the way back to the boot framebuffer.
+static uint64_t nativeSessionHash()
+{
+  Rig r;
+  CHECK(readyCursor(r, true));
+  r.f.cfg.directScanout = true;
+  r.f.cfg.scaler = true;
+  FakeSurface a(0x8c3000000ull, 12800ull * 2136), b(0x8d3000000ull, 12800ull * 2136), t(0x8e3000000ull, kUbwcBytes),
+      u(0x8e8000000ull, kUbwcBytes), glyph(kXnuDramBase + 0x6000000, 65536);
+  r.dpu.writes.clear();
+  auto cursor = cursorReq(&glyph, 1577);
+  auto qa = directRequest(r, &a), qb = directRequest(r, &b), qt = directTiles(r, t), qu = directTiles(r, u);
+  auto shadow = directRequest(r, nullptr);
+  qa.activeSlots = qa.changedSlots = qt.activeSlots = qt.changedSlots = 3;
+  CHECK(r.f.requestDirect(qa, &cursor) == kPianoDpuFlipShown && r.f.requestDirect(qt, &cursor) == kPianoDpuFlipShown);
+  auto move = cursorReq(&glyph, 1701, 101);
+  CHECK(r.f.requestCursor(move) == PianoDpuCursorResult::shown);
+  CHECK(r.f.requestDirect(shadow, nullptr, true) == kPianoDpuFlipShown && r.f.clearCursor());
+  CHECK(r.f.requestDirect(qu) == kPianoDpuFlipShown);
+  PianoDpuFlipRequest keep{};
+  CHECK(r.f.keepDirect(keep) == kPianoDpuFlipShown);
+  CHECK(r.f.requestDirect(qb) == kPianoDpuFlipShown && r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+  auto rows = req(&a);
+  auto tiles = ubwcRequest(&t);
+  CHECK(r.f.request(rows) == kPianoDpuFlipShown && r.f.requestUbwc(tiles) == kPianoDpuFlipShown);
+  auto boot = req(nullptr);
+  CHECK(r.f.request(boot) == kPianoDpuFlipShown);
+  return traceHash(r.dpu.writes);
+}
+
 // The shadow is linear. A cached UBWC flip out of it can reach CTL acceptance without the later edge on both links.
 // Once the links advance again, display-off must be able to flush the shadow over those staged tiles.
 static void testDirectDisplayOff()
@@ -7007,11 +7041,383 @@ static void testScaledChoices()
   std::printf("PianoDpu scaled desktops: %u sizes and rates on the scaler, %u left to the caller\n", shown, refused);
 }
 
+// ------------------------------------------------------------------------------------- a desktop of another size, scanned out (W-465)
+// Its own rows through the scaler of the base pair, under the producer's lease.
+constexpr overlay::BaseSize kDesktops[] = {{3600, 2403}, {2800, 1869}, {2400, 1602}, {2000, 1335}};   // 9/8, 7/8, 6/8, 5/8 of the panel
+static uint64_t desktopStride(overlay::BaseSize size) { return (uint64_t(size.width) * 4 + 63) & ~63ull; }
+static uint64_t desktopBytes(overlay::BaseSize size) { return (desktopStride(size) * size.height + 0x3fff) & ~0x3fffull; }
+static PianoDpuDirectRequest scaledRequest(Rig &r, FakeSurface *surface, overlay::BaseSize size)
+{
+  auto q = directRequest(r, surface);
+  q.flip.width = size.width;
+  q.flip.height = size.height;
+  q.flip.rowBytes = desktopStride(size);
+  return q;
+}
+// The pads' crossbar with the firmware's own blend words, and the scaler as it may have left it: on at 1:1, or off.
+static void scaledRig(Rig &r, bool scalerOn = true)
+{
+  CHECK(readyCursor(r, scalerOn));
+  gVoteRig = &r;
+  gVotes.clear();
+  gVoteOk = true;
+  r.f.cfg.directScanout = r.f.cfg.scaler = true;
+  r.f.cfg.videoVote = videoVoteHook;
+}
+
+// Linux's arithmetic, on its own (drivers/gpu/drm/msm/disp/dpu1): dpu_plane.c _dpu_plane_setup_scaler3 and mult_frac, _dpu_plane_calc_clk
+// and _dpu_plane_calc_bw with a fractional scale factor; dpu_hw_util.c dpu_hw_setup_scaler3's words; dpu_hw_sspp.c's rectangles.
+namespace linuxdpu {
+constexpr uint32_t multFrac(uint32_t x, uint32_t n, uint32_t d) { return x / d * n + uint32_t(uint64_t(x % d) * n / d); }
+constexpr uint32_t step(uint32_t src, uint32_t dst) { return multFrac(1u << 21, src, dst); }
+constexpr uint64_t planeClk(uint32_t srcH, uint32_t dstW, uint32_t dstH, uint32_t vtotal, uint32_t fps)
+{
+  const uint64_t clk = uint64_t(dstW) * vtotal * fps;
+  return srcH > dstH ? clk * srcH / dstH : clk;
+}
+constexpr uint64_t planeBw(uint32_t srcW, uint32_t srcH, uint32_t dstH, uint32_t vtotal, uint32_t fps)
+{
+  const uint64_t bytes = uint64_t(srcW) * vtotal * fps * 4;
+  return srcH > dstH ? bytes * srcH / dstH : bytes;
+}
+}
+
+// Main's own sources write the same (dpu_flip_host hash of 8e045c5ff6): nothing of the panel's own size changed.
+static void testNativeWrites()
+{
+  CHECK(bgraSessionHash() == 0xdb82d5311a2e884bull);
+  CHECK(nativeSessionHash() == 0xdcf231725d29b594ull);
+}
+
+static void checkScaledPipes(Rig &r, FakeSurface &a, overlay::BaseSize size)
+{
+  const uint32_t half = size.width / 2, x = linuxdpu::step(half, 1600), y = linuxdpu::step(size.height, 2136);
+  const uint32_t base = r.f.current.base;
+  for (unsigned side = 0; side < 2; ++side) {
+    const uint32_t src = size.height << 16 | (side ? size.width - half : half + (size.width == 3600 ? 0 : 1));
+    CHECK(r.dpu.act(side, kSrcSize) == src && r.dpu.act(side, kSrcXy) == (side ? half : 0));
+    CHECK(r.dpu.act(side, kOutSize) == (2136u << 16 | 1600u) && r.dpu.act(side, kOutXy) == side * 1600);
+    CHECK(r.dpu.act(side, 0xa10) == x && r.dpu.act(side, 0xa14) == y);                    // QSEED3_PHASE_STEP_Y_H/V
+    for (uint32_t init : {0xa90u, 0xa94u, 0x100u, 0x104u}) CHECK(r.dpu.act(side, init) == 0);   // phase init, no extension
+    CHECK(r.dpu.act(side, 0xa20) == 0x02040204 && r.dpu.act(side, 0xa40) == src && r.dpu.act(side, 0xa48) == (2136u << 16 | 1600u));
+    CHECK(r.dpu.act(side, 0x108) == src);                                                 // SW_PIX_EXT_C0_REQ_PIXELS
+    CHECK(r.dpu.act(side, 0xa04) == (1u | 1u << 14 | 3u << 16 | 1u << 31));               // enable, an alpha format's bit, bilinear, blend_cfg
+    CHECK(r.dpu.act(side, kSrc0Addr) == base && (r.dpu.act(side, kYStride0) & 0xffff) == desktopStride(size));
+    CHECK((r.dpu.act(side, kOpMode) & (kOpBwcEnable | 1u << 31)) == 1u << 31);
+    CHECK(!(r.dpu.act(side, kSrcFormat) & (kFormatAlphaEnable | kFormatFrameMask)) && r.dpu.act(side, kUnpack) == r.f.path.pipe[side].unpack);
+    // What the pixels at the ends of its half read, in 1/2^21 of a column: the picture's own positions across the middle, inside the
+    // columns this pipe fetches.
+    const uint64_t first = uint64_t(r.dpu.act(side, kSrcXy)) << 21, last = first + 1599ull * x;
+    const uint64_t needs = (last >> 21) + (last & 0x1fffff ? 1 : 0);
+    if (!side) CHECK(needs <= (src & 0xffff) - 1);   // the right half's last columns meet the picture's own edge
+    if (!side) CHECK((uint64_t(half) << 21) - 1600ull * x < 1600);
+  }
+  // The first and the last pixel of both halves come from the surface's own pages.
+  const auto page = [&](uint64_t offset) { return a.pages[offset / 4096] + offset % 4096; };
+  CHECK(r.dpu.lastFetch.size() >= 4 && r.dpu.lastFetch[0] == page(0) && r.dpu.lastFetch[2] == page(half * 4ull));
+  CHECK(r.dpu.lastFetch[3] == page((size.height - 1) * desktopStride(size) + size.width * 4ull - 1) && !r.f.fsr());
+}
+
+static void testScaledDirect()
+{
+  using R = PianoDpuCursorResult;
+  for (unsigned n = 0; n < 8; ++n) {
+    const auto size = kDesktops[n / 2];
+    const bool scalerOn = n % 2;
+    Rig r;
+    scaledRig(r, scalerOn);
+    FakeSurface a(0x8c3000000ull, desktopBytes(size)), b(0x8d3000000ull, desktopBytes(size)), t(0x8e3000000ull, kUbwcBytes);
+    auto qa = scaledRequest(r, &a, size), qb = scaledRequest(r, &b, size), shadow = directRequest(r, nullptr);
+    auto qt = directTiles(r, t);
+    CHECK(r.f.requestDirect(qt) == kPianoDpuFlipShown && r.f.current.ubwc);   // the native desktop before it
+    const uint32_t before[] = {r.dpu.act(0, kSrcSize), r.dpu.act(1, kSrcXy), r.dpu.act(0, scaler::kMode), r.dpu.act(1, kOpMode)};
+    CHECK(gVotes.empty());
+    for (unsigned frame = 0; frame < 4; ++frame) {
+      auto &q = frame % 2 ? qb : qa;
+      auto &shown = frame % 2 ? b : a, &old = frame % 2 ? a : b;
+      const auto flushes = r.dpu.flushWrites;
+      CHECK(r.f.requestDirect(q) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes + 1 && r.f.current.scale == size);
+      CHECK(shown.lease.references == 1 && !old.lease.references && r.f.directBusy());
+      checkScaledPipes(r, shown, size);
+    }
+    // A frame the 32 MiB window cannot hold is reached through the wide view of the same slot; every other one where it always was.
+    const bool wide = desktopBytes(size) > sm::kSlotBytes - 4 * 4096;
+    CHECK(wide == (size.width == 3600));
+    const unsigned slot = unsigned(r.f.slots.shown);
+    CHECK(r.f.current.base == (wide ? 0x32000000u + slot * (40u << 20) : sm::slotIova(slot)) && sm::windowAt(r.f.current.base) == int(slot));
+    CHECK(!r.dpu.blackFrames && r.f.st.maps <= 3);   // the two frames are mapped once each
+    // The fetch beyond the native desktop's is voted before the first of them, once.
+    CHECK(gVotes.size() == (wide ? 1u : 0u) && (gVotes.empty() || gVotes[0].kbps > 0));
+    // The panel's own size again: the inherited words, the vote gone.
+    CHECK(r.f.requestDirect(qt) == kPianoDpuFlipShown && r.f.current.ubwc && !r.f.current.scale.scaled() && !r.f.videoVotedKBps);
+    CHECK(r.dpu.act(0, kSrcSize) == before[0] && r.dpu.act(1, kSrcXy) == before[1] && r.dpu.act(0, scaler::kMode) == before[2] &&
+          r.dpu.act(1, kOpMode) == before[3]);
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy() && !a.lease.references && !a.refs && !r.f.scalerStaged);
+    CHECK(flip::sameTarget(r.f.current, Target{}) && r.dpu.act(0, kSrcSize) == before[0] && r.dpu.act(0, scaler::kMode) == before[2]);
+    r.f.revert("model done");
+    CHECK(!r.hw.liveCookies);
+  }
+  {   // A fault of a wide mapping is its frame's; the pages past the frame are the guard's.
+    Rig r;
+    scaledRig(r);
+    const auto size = kDesktops[0];
+    FakeSurface a(0x8c3000000ull, desktopBytes(size));
+    auto qa = scaledRequest(r, &a, size), shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+    const uint32_t base = r.f.current.base, end = base + uint32_t(a.pages.size()) * 4096;
+    CHECK(sm::lookup(r.f.tables, base).pa == a.pages[0] && sm::lookup(r.f.tables, end - 4096).pa == a.pages.back());
+    CHECK(sm::lookup(r.f.tables, end).pa == r.f.guardPa && !sm::lookup(r.f.tables, end + 4 * 4096).ok);
+    r.smmu.fault(base + 0x2010000, 3, 2);
+    r.f.watch();
+    CHECK(r.f.directUncertain && r.f.st.faults[0] == 1);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !a.refs && !r.f.directBusy());
+  }
+  // What is refused leaves the picture and says which of them it was.
+  const auto size = kDesktops[1];
+  Rig r;
+  scaledRig(r);
+  FakeSurface a(0x8c3000000ull, desktopBytes(size)), b(0x8d3000000ull, desktopBytes(size)), glyph(testram::kWindowStretch + 0x6000000, 65536);
+  auto qa = scaledRequest(r, &a, size), qb = scaledRequest(r, &b, size);
+  CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+  const auto writes = r.dpu.writes.size();
+  const auto refused = [&](PianoDpuDirectRequest q, uint32_t why) {
+    CHECK(r.f.requestDirect(q) == why && r.dpu.writes.size() == writes && r.f.directBusy() && a.lease.references == 1 && !b.refs);
+  };
+  auto bad = qb;
+  bad.plane = {0, 256, kQcomCompressed, 4096, 4096, 1};
+  refused(bad, kPianoDpuFlipFormat);
+  bad = qb;
+  bad.flip.rowBytes += 32;
+  refused(bad, kPianoDpuFlipStride);
+  bad = qb;
+  bad.flip.width = 700;
+  refused(bad, kPianoDpuFlipSize);
+  bad = qb;
+  bad.flip.offset = 16384;   // its last rows would lie behind the surface
+  refused(bad, kPianoDpuFlipSize);
+  b.mapFails = true;
+  refused(qb, kPianoDpuFlipMemory);
+  b.mapFails = false;
+  r.f.cfg.scaler = false;
+  refused(qb, kPianoDpuFlipScale);
+  r.f.cfg.scaler = true;
+  auto oversized = cursorReq(&glyph, 100, 100);
+  oversized.glyph.width = 1024;
+  auto withCursor = qb;
+  withCursor.activeSlots = withCursor.changedSlots = 3;
+  CHECK(r.f.requestDirect(withCursor, &oversized) == kPianoDpuFlipCursorRefused && oversized.result == R::size && !b.refs);
+  CHECK(r.f.requestDirect(qb) == kPianoDpuFlipShown && b.lease.references == 1);
+  std::puts("PianoDpu scaled scanout: the four sizes' registers against Linux's arithmetic, the middle, the wide window, the vote, refusals");
+}
+
+static void testScaledDirectRates()
+{
+  unsigned shown = 0, composed = 0;
+  for (const Mode &mode : modes::kPanelModes)
+    for (const auto size : kDesktops) {
+      Rig r;
+      scaledRig(r);
+      r.f.framePeriodUs = (1000000 + mode.hz / 2) / mode.hz;
+      FakeSurface a(0x8c3000000ull, desktopBytes(size));
+      auto qa = scaledRequest(r, &a, size);
+      const uint64_t clk = linuxdpu::planeClk(size.height, 1600, 2136, modeVtotal(mode), mode.hz);
+      const bool fits = clk <= (mode.hz == 144 ? 575000000ull : 532000000ull);
+      const auto writes = r.dpu.writes.size();
+      const uint32_t got = r.f.requestDirect(qa);
+      CHECK(got == (fits ? kPianoDpuFlipShown : kPianoDpuFlipScale));
+      if (!fits) {
+        ++composed;
+        CHECK(size.width == 3600 && mode.hz == 144 && clk / 1000000 == 598 && r.dpu.writes.size() == writes && gVotes.empty() && !a.refs);
+        continue;
+      }
+      ++shown;
+      checkScaledPipes(r, a, size);
+      // Base vote and addition together: this picture's fetch and 20 %, and never less than the panel's own.
+      const uint64_t want = linuxdpu::planeBw(size.width, size.height, 2136, modeVtotal(mode), mode.hz) * 120 / 100 / 1000;
+      const uint64_t voted = uint64_t(modes::scanoutAvgKBps(mode)) + r.f.videoVotedKBps;
+      CHECK(voted + 1 >= want && (size.width < 3200 ? !r.f.videoVotedKBps : voted <= want + 1));
+    }
+  CHECK(shown == 27 && composed == 1);
+
+  // A rate chosen with a scaled desktop on the panel: its lease ends and it stays (keepDirect), the links change, the next one is shown
+  // at the new rate; the 9/8 one is composed at 144 Hz, and scanned out again after it.
+  for (const auto size : kDesktops) {
+    Rig r;
+    scaledRig(r);
+    r.f.framePeriodUs = 8333;
+    FakeSurface a(0x8c3000000ull, desktopBytes(size)), b(0x8d3000000ull, desktopBytes(size));
+    auto qa = scaledRequest(r, &a, size), qb = scaledRequest(r, &b, size), shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+    PianoDpuFlipRequest keep{};
+    const auto writes = r.dpu.writes.size();
+    CHECK(r.f.keepDirect(keep) == kPianoDpuFlipShown && !a.lease.references && r.dpu.writes.size() == writes);
+    r.f.framePeriodUs = 6944;
+    r.f.routeChanged();
+    for (unsigned i = 0; i < 4; ++i) r.hw.advance(9000);
+    CHECK(a.refs == 1 && !r.f.fsr() && r.f.current.scale == size);
+    checkScaledPipes(r, a, size);
+    if (size.width == 3600) {
+      CHECK(r.f.requestDirect(qb) == kPianoDpuFlipScale && !b.refs && a.refs == 1);
+      auto boot = req(nullptr);   // the caller's own copy
+      CHECK(r.f.request(boot) == kPianoDpuFlipShown && !r.f.current.scale.scaled() && !r.f.scalerStaged && !r.f.videoVotedKBps);
+      r.f.framePeriodUs = 8333;
+    }
+    CHECK(r.f.requestDirect(qb) == kPianoDpuFlipShown && b.lease.references == 1);
+    checkScaledPipes(r, b, size);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy() && !b.lease.references);
+  }
+  {   // A vote that is not acknowledged: nothing is staged on it.
+    Rig r;
+    scaledRig(r);
+    FakeSurface a(0x8c3000000ull, desktopBytes(kDesktops[0]));
+    auto qa = scaledRequest(r, &a, kDesktops[0]);
+    gVoteOk = false;
+    const auto writes = r.dpu.writes.size();
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipScale && r.dpu.writes.size() == writes && !a.refs && !a.lease.references);
+    gVoteOk = true;
+  }
+  std::printf("PianoDpu scaled scanout: %u sizes and rates on the pipes, %u composed (its core clock), a rate change under each\n", shown, composed);
+}
+
+static void testScaledDirectReturns()
+{
+  for (const auto size : kDesktops) {
+    // To the composed picture and back: the packed desktop in the boot framebuffer uses the same scaler.
+    Rig r;
+    scaledRig(r);
+    FakeSurface a(0x8c3000000ull, desktopBytes(size)), b(0x8d3000000ull, desktopBytes(size));
+    auto qa = scaledRequest(r, &a, size), qb = scaledRequest(r, &b, size), shadow = directRequest(r, nullptr);
+    PianoDpuFlipRequest packed{};
+    packed.size = sizeof packed;
+    packed.version = kPianoDpuScaleVersion;
+    packed.width = size.width;
+    packed.height = size.height;
+    packed.rowBytes = overlay::scaledStride(size);
+    for (unsigned n = 0; n < 3; ++n) {
+      CHECK(r.f.requestDirect(n % 2 ? qb : qa) == kPianoDpuFlipShown);
+      CHECK(r.f.requestScale(packed, false) == kPianoDpuFlipPlan && r.f.current.surface);   // the lease first
+      CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy());
+      CHECK(r.f.requestScale(packed, false) == kPianoDpuFlipShown && !r.f.current.surface && r.f.current.scale == size);
+      CHECK(r.dpu.act(0, kSrc0Addr) == kSplash);
+    }
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);   // straight over the packed one
+    checkScaledPipes(r, a, size);
+    // An ordinary frame of the panel's own size over a kept one.
+    PianoDpuFlipRequest keep{};
+    CHECK(r.f.keepDirect(keep) == kPianoDpuFlipShown);
+    FakeSurface native(0x8e3000000ull, 12800ull * 2136);
+    auto rows = req(&native);
+    CHECK(r.f.request(rows) == kPianoDpuFlipShown && !r.f.current.scale.scaled() && !r.f.scalerStaged && r.dpu.act(1, kSrcXy) == 1600);
+    r.f.revert("model done");
+    CHECK(!r.hw.liveCookies);
+  }
+  // The flush of a scaled frame is not taken: the pipes' words are the new frame's, the panel's the old one's. Nothing is let go until
+  // the return has latched, from the native desktop, from another scaled one and from the boot framebuffer.
+  for (unsigned under : {0u, 1u, 2u})
+    for (bool again : {false, true}) {
+      Rig r;
+      scaledRig(r);
+      const auto size = kDesktops[3];
+      FakeSurface a(0x8c3000000ull, desktopBytes(size)), b(0x8d3000000ull, desktopBytes(kDesktops[2])), t(0x8e3000000ull, kUbwcBytes);
+      auto qa = scaledRequest(r, &a, size), qb = scaledRequest(r, &b, kDesktops[2]), shadow = directRequest(r, nullptr);
+      auto qt = directTiles(r, t);
+      if (under) CHECK(r.f.requestDirect(under == 1 ? qt : qb) == kPianoDpuFlipShown);
+      r.dpu.latchNever = true;
+      CHECK(r.f.requestDirect(qa) == kPianoDpuFlipIndeterminate && r.f.directBusy() && a.lease.references == 1);
+      if (again) CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipIndeterminate && a.lease.references == 1);   // the return's own flush too
+      r.dpu.latchNever = false;
+      CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !r.f.directBusy() && !windowLeases(r) && scansSplash(r));
+      CHECK(!r.f.scalerStaged && r.f.state == State::ready && r.dpu.act(1, kSrcXy) == 1600);
+      CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+      checkScaledPipes(r, a, size);
+      // And the native desktop's flush over a scaled one.
+      r.dpu.latchNever = true;
+      CHECK(r.f.requestDirect(qt) == kPianoDpuFlipIndeterminate && t.lease.references == 1 && a.lease.references == 1);
+      if (again) CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipIndeterminate);
+      r.dpu.latchNever = false;
+      CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !windowLeases(r) && scansSplash(r) && !r.f.current.ubwc);
+    }
+  {   // A scaler word that does not read back: the shadow, then the caller composes for the rest of the boot; the native desktop goes on.
+    Rig r;
+    scaledRig(r, false);
+    const auto size = kDesktops[2];
+    FakeSurface a(0x8c3000000ull, desktopBytes(size)), t(0x8e3000000ull, kUbwcBytes);
+    auto qa = scaledRequest(r, &a, size), shadow = directRequest(r, nullptr);
+    auto qt = directTiles(r, t);
+    r.hw.observeRead = [&](uint64_t reg, uint32_t val) {
+      return reg == kMdp + kPipes[1].base + scaler::kStepY && (r.dpu.act(1, scaler::kMode) & 1u) ? val ^ 0x10u : val;
+    };
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipIndeterminate && !r.f.cfg.scaler && a.lease.references == 1);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && scansSplash(r) && !a.lease.references && r.f.state == State::ready);
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipScale && r.f.requestDirect(qt) == kPianoDpuFlipShown);
+  }
+  {   // The firmware's scaler at another ratio than 1:1: not ours to put back, so never taken.
+    Rig r;
+    scaledRig(r);
+    r.dpu.regs[kMdp + kPipes[1].base + scaler::kStepX] = 0x180000;
+    FakeSurface a(0x8c3000000ull, desktopBytes(kDesktops[2]));
+    auto qa = scaledRequest(r, &a, kDesktops[2]);
+    const auto writes = r.dpu.writes.size();
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipScale && r.dpu.writes.size() == writes && !a.refs);
+  }
+  std::puts("PianoDpu scaled scanout: composed and back, flushes without an answer, a word that does not read back");
+}
+
+static void testScaledDirectCursor()
+{
+  using R = PianoDpuCursorResult;
+  for (const auto size : kDesktops) {
+    Rig r;
+    scaledRig(r);
+    FakeSurface a(0x8c3000000ull, desktopBytes(size)), b(0x8d3000000ull, desktopBytes(size)), glyph(testram::kWindowStretch + 0x6000000, 65536);
+    auto qa = scaledRequest(r, &a, size), qb = scaledRequest(r, &b, size), shadow = directRequest(r, nullptr);
+    qa.activeSlots = qa.changedSlots = qb.activeSlots = qb.changedSlots = 3;
+    auto show = cursorReq(&glyph, 1577);
+    CHECK(r.f.requestDirect(qa, &show) == kPianoDpuFlipShown && show.result == R::shown && r.f.cursorVisible());
+    checkCursorStage(r, true);
+    checkScaledPipes(r, a, size);
+    // The pointer alone: its own pipe's flush, over the frame that stays.
+    for (int32_t x = 1590; x < 1610; x += 4) {
+      auto move = cursorReq(&glyph, x, 101);
+      const auto flushes = r.dpu.flushWrites;
+      CHECK(r.f.requestCursor(move, x % 8 == 0) == R::shown && move.moved && r.dpu.flushWrites == flushes + 1);
+      CHECK(r.dpu.writes.back().second == overlay::kCursorFlush || !r.dpu.pendingFlush);
+      CHECK(r.dpu.act(overlay::kCursorPipe, kOutXy) == move.y * 65536u + move.x && a.lease.references == 1);
+    }
+    auto move = cursorReq(&glyph, 40, 60);
+    CHECK(r.f.requestDirect(qb, &move) == kPianoDpuFlipShown && b.lease.references == 1 && !a.lease.references);
+    checkScaledPipes(r, b, size);
+    PianoDpuFlipRequest keep{};
+    CHECK(r.f.keepDirect(keep) == kPianoDpuFlipShown && r.f.requestCursor(show) == R::shown);   // over a kept one too
+    CHECK(r.f.requestDirect(qa, &move) == kPianoDpuFlipShown);
+    // The return keeps it up as over the native desktop; the packed desktop has it in its pixels and takes it down.
+    CHECK(r.f.requestDirect(shadow, nullptr, true) == kPianoDpuFlipShown && r.f.cursorVisible());
+    PianoDpuFlipRequest packed{};
+    packed.size = sizeof packed;
+    packed.version = kPianoDpuScaleVersion;
+    packed.width = size.width;
+    packed.height = size.height;
+    packed.rowBytes = overlay::scaledStride(size);
+    CHECK(r.f.requestScale(packed, false) == kPianoDpuFlipShown && !r.f.cursorVisible());
+    CHECK(r.f.requestCursor(show) == R::scaled);
+    CHECK(r.f.requestDirect(qa, &show) == kPianoDpuFlipShown && show.result == R::shown && r.f.cursorVisible());
+    checkScaledPipes(r, a, size);
+    // Another block's word: the plane is refused with the check that failed.
+    r.dpu.regs[kMdp + kPipes[1].base + scaler::kStepX] ^= 0x100;
+    r.f.routeChanged();
+    auto foreign = cursorReq(&glyph, 300, 300);
+    CHECK(r.f.requestCursor(foreign) == R::route && foreign.routeReason == pianoDpuRouteReason(PianoDpuRouteCheck::pipeQseed, 1));
+  }
+  std::puts("PianoDpu scaled scanout: the hardware pointer over it, alone and with a frame, kept, returned and refused");
+}
+
 int main(int argc, char **argv)
 {
   testram::bind();   // the probed PA domain, before any page is offered to a window
   if (argc > 1 && !std::strcmp(argv[1], "hash")) {   // the BGRA session's register-write hash (compared against main's sources)
-    std::printf("bgra-session-writes %016llx\n", (unsigned long long)bgraSessionHash());
+    std::printf("bgra-session-writes %016llx\nnative-session-writes %016llx\n", (unsigned long long)bgraSessionHash(),
+                (unsigned long long)nativeSessionHash());
     return failures != 0;
   }
   testTables();
@@ -7041,6 +7447,11 @@ int main(int argc, char **argv)
   testDirectEdge();
   testRgbScaler();
   testScaledChoices();
+  testNativeWrites();
+  testScaledDirect();
+  testScaledDirectRates();
+  testScaledDirectReturns();
+  testScaledDirectCursor();
   testDirectScanout();
   testRecoveryDirectVictim();
   testDirectLeaseHandoff();

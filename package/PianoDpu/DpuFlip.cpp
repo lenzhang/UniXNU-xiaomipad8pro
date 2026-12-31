@@ -509,7 +509,7 @@ class KernelHw {
     const auto *io = reinterpret_cast<const IOSurface *>(surface);
     return io && ioSurfaceMemory(io) == r.memory;
   }
-  bool surfaceCleanPhysical(const uint64_t *ptes, uint64_t offset, uint64_t bytes, uint64_t window = smmu::kSlotBytes)
+  bool surfaceCleanPhysical(const uint64_t *ptes, uint64_t offset, uint64_t bytes, uint64_t window = smmu::kWideBytes)
   {
     if (offset > window || bytes > window - offset) return false;
     // Use the same wired pages the DPU sees. The DRAM aperture is used solely for maintenance.
@@ -807,7 +807,7 @@ IOReturn scanoutRead(PianoDpuScanoutRequest *request, PianoDpuScanoutDiagnostics
   if (settled && target.surface && (!target.ubwc || request->decode) && state == flip::State::ready && unsigned(shown) < smmu::kSlots)
     cookie = static_cast<Cookie *>(gFlipper.slots.slot[shown].cookie);
   if (cookie) {
-    offset = target.base - smmu::slotIova(unsigned(shown));
+    offset = target.base - gFlipper.slotBase(unsigned(shown));
     __atomic_add_fetch(&cookie->references, 1, __ATOMIC_RELAXED);
   }
   const bool boot = settled && flip::sameTarget(target, flip::Target{});
@@ -1569,7 +1569,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     return;
   }
   __atomic_store_n(&gSymbol, symbol, __ATOMIC_RELEASE);
-  gFlipper.pages = static_cast<uint64_t *>(IOMalloc(smmu::kSlotPages * sizeof(uint64_t)));   // kept for the boot
+  gFlipper.pages = static_cast<uint64_t *>(IOMalloc(smmu::kWidePages * sizeof(uint64_t)));   // kept for the boot
   if (reserveDp) gExternal.pages = static_cast<uint64_t *>(IOMalloc(external::kSurfaces.slotPages() * sizeof(uint64_t)));
   stage(7, "B1b step 4: the DPU's SMMU bank in place and flips for NativeGopDisplay");
   IOLockLock(lock);
