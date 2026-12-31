@@ -123,7 +123,10 @@
 "product-soc-name" = "Snapdragon 8 Elite"
 
 ["adt"."product"."u32"]
-"artwork-device-subtype" = 0
+# The screen shape macOS draws its own Dynamic Island for (the shape Eraserhead_1986 of SystemAppearance.bundle): the values of the
+# real Mac17,11, as sqlsec/Snapdragon-Hackintosh tools/stage1-kernel/build_x1e_adt.py (MIT) sets them on the Yoga Slim 7x.
+"artwork-device-subtype" = 1986
+"partially-occluded-display" = 1
 "artwork-scale-factor" = 2
 "has-virtualization" = 1
 "thin-bezel" = 1
