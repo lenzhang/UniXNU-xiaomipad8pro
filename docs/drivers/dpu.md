@@ -480,6 +480,12 @@ reused without listing pages or invalidating the TLB. A superseded window keeps 
 bounded LRU skips shown, pending and held windows. Replacement and eviction release the pin only after unmapping and TLB
 synchronization.
 
+A stage 1 range larger than a cursor window (512 pages) is invalidated with one `TLBIALL`, on both outputs, when it is mapped and when
+it goes. A smaller one, and stage 2, go page by page. Each of those stores takes the hypervisor's trap, about 10 us: a panel
+window's 6,679 pages took 71 ms, and 119 to 134 ms when another window had to go first (both tablets, 2026-12-31), between the GPU's
+fence and the flush. The other windows' entries go with the `TLBIALL` and are walked again. `window_maps` and `window_map_us` of
+`machdep.piano_dpu_present_timing` count the panel windows mapped since boot and the time they took, the evictions included.
+
 The clean of a direct frame follows the policy of every flip (the clean, section 4.2 step 3): a write-combined backing is cleaned as
 a whole once for each generation of its attributes, then a frame needs the DSB alone. An ordinary flip and a direct frame of one
 window share that knowledge. This work lies between the GPU's fence and the flush, so each microsecond of it is taken from the

@@ -291,6 +291,7 @@ struct Hw {
     CHECK(tlbDepth == 1);
     if (off == Display::kCb + smmu::kFsr) d.smmu[off] &= ~v;
     else if (off == Display::kCb + smmu::kTlbSync) ++d.syncs;
+    else if (off == Display::kCb + smmu::kTlbiAll) d.tlb.clear();
     else CHECK(!"a bank register that is the panel's");
   }
   void smmuWr64(uint32_t off, uint64_t v)

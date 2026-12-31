@@ -76,8 +76,8 @@ enum class Stage : uint8_t { s1, s2 };
 constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
 constexpr uint64_t kDescValid = 1, kDescTable = 3, kDescBlock = 1, kDescPage = 3;
 constexpr uint64_t kAf = 1ull << 10, kXn = 1ull << 54;
-// Stage 1 (PianoSmmuLeaf.h: not-global, accessed): AttrIndx 0 (MAIR0 attribute 0), read-write or read-only, never executable. The
-// DP path invalidates by address (invalidateLeaves), which MMU-500 does not apply to a global entry (erratum 752357). Stage 2:
+// Stage 1 (PianoSmmuLeaf.h: not-global, accessed): AttrIndx 0 (MAIR0 attribute 0), read-write or read-only, never executable. A
+// small range is invalidated by address (invalidateLeaves), which MMU-500 does not apply to a global entry (erratum 752357). Stage 2:
 // MemAttr 0101 (Normal outer and inner non-cacheable), S2AP 11 read-write / 01 read-only, AF, XN.
 constexpr uint64_t leafAttrs(Stage stage, bool writable)
 {
@@ -390,13 +390,21 @@ bool tlbSync(Io &io, uint32_t cb)
 
 // IHI 0062D.c: last-level invalidation of a 4 KiB VA or IPA. Upper
 // descriptors must remain linked. AArch64 commands are single 64-bit stores.
+// Each of them takes the hypervisor's trap, about 10 us: 71 ms for the 6,679 pages of a panel window, when it is mapped and again when
+// it goes (both tablets, 2026-12-31). A stage 1 range larger than a cursor window leaves with one TLBIALL. That takes the entries
+// of the other windows and of the other output along: they are walked again, from tables that did not change. Stage 2 stays by IPA: nothing
+// shows that a stage 2 bank's TLBIALL reaches those entries.
 template <class Io>
 bool invalidateLeaves(Io &io, const BankPlan &p, uint32_t iova, unsigned pages)
 {
   const bool s1 = p.stage == Stage::s1;
-  const uint64_t first = s1 ? pianosmmu::tlbiVa(iova, p.bank) : iova >> 12;
-  const uint32_t reg = p.cb + (s1 ? kTlbival : kTlbiipas2l);
-  for (unsigned i = 0; i < pages; ++i) io.wr64(reg, first + i);
+  if (s1 && pages > kCursorPages) {
+    io.wr(p.cb + kTlbiAll, 0xffffffffu);
+  } else {
+    const uint64_t first = s1 ? pianosmmu::tlbiVa(iova, p.bank) : iova >> 12;
+    const uint32_t reg = p.cb + (s1 ? kTlbival : kTlbiipas2l);
+    for (unsigned i = 0; i < pages; ++i) io.wr64(reg, first + i);
+  }
   io.barrier();
   return waitTlb(io, p.cb, 5000);
 }

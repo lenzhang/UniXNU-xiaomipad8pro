@@ -551,7 +551,10 @@ struct HostHw {
   std::vector<std::string> cleanEvents;
   bool traceClean = false;
   bool sharedSmmu = false;
-  unsigned leafInvalidations = 0;
+  unsigned leafInvalidations = 0, wholeInvalidations = 0;   // by address (or IPA), and one TLBIALL
+  unsigned invalidations() const { return leafInvalidations + wholeInvalidations; }
+  uint32_t smmuStoreUs = 0;   // what the trap of one SMMU store takes
+  bool stage2 = false;        // the shared bank's leaves go by IPA, without an ASID
   HostHw(DpuModel &d, SmmuModel &s, Ram &r) : dpu(d), smmu(s), ram(r) {}
 
   uint64_t refusedStores = 0, refuseOnce = 0;   // KernelHw::store: the next store to refuseOnce does not go out, and is counted
@@ -579,14 +582,20 @@ struct HostHw {
     ++reads;
     return smmu.rd(off);
   }
-  void smmuWr(uint32_t off, uint32_t v) { smmu.wr(off, v); }
+  void smmuWr(uint32_t off, uint32_t v)
+  {
+    smmu.wr(off, v);
+    wholeInvalidations += off == smmu.cb() + sm::kTlbiAll;
+    now += smmuStoreUs;
+  }
   void smmuWr64(uint32_t off, uint64_t value)
   {
     const uint64_t page = value & ((1ull << 44) - 1);
-    CHECK(sharedSmmu && off == smmu.cb() + sm::kTlbival && (value >> 48) == smmu.bank);
+    CHECK(sharedSmmu && off == smmu.cb() + (stage2 ? sm::kTlbiipas2l : sm::kTlbival) && (value >> 48) == (stage2 ? 0 : smmu.bank));
     CHECK(page >= (sm::kWindowBase >> 12) && page < (sm::windowIova(sm::kSlots + sm::kCursorSlots) >> 12));
     smmu.tlb.erase(page);
     ++leafInvalidations;
+    now += smmuStoreUs;
   }
   uint64_t nowUs() { return now; }
   void tick()   // one frame start: the DPU, then the interrupt when live
@@ -3389,14 +3398,14 @@ static void testDirectMappingCache()
     CHECK(a.lease.drops == 1 && b.lease.drops == 1 && c.lease.drops == 0);
     CHECK(a.md.wired == 1 && b.md.wired == 1 && c.md.wired == 1);
     const uint64_t maps = r.f.st.maps, evictions = r.f.st.evictions;
-    const unsigned invalidations = r.hw.leafInvalidations;
+    const unsigned invalidations = r.hw.invalidations();
     for (unsigned n = 0; n < 30; ++n) {
       const unsigned i = n % 3;
       auto request = directRequest(r, surfaces[i]);
       CHECK(r.f.requestDirect(request) == kPianoDpuFlipShown);
       CHECK(surfaces[i]->refs == 1 && surfaces[i]->lease.references == 1);
       CHECK(a.lease.references + b.lease.references + c.lease.references == 1);
-      CHECK(r.f.st.maps == maps && r.f.st.evictions == evictions && r.hw.leafInvalidations == invalidations);
+      CHECK(r.f.st.maps == maps && r.f.st.evictions == evictions && r.hw.invalidations() == invalidations);
       CHECK(r.hw.liveCookies == 3 && r.f.slots.shown >= 0 &&
             sm::lookup(r.f.tables, sm::slotIova(unsigned(r.f.slots.shown))).pa == surfaces[i]->pages[0]);
       CHECK(a.md.wired == 1 && b.md.wired == 1 && c.md.wired == 1);
@@ -3420,14 +3429,13 @@ static void testDirectMappingCache()
     FakeSurface a(0x8c3000000ull, allocation), b(0x8d3000000ull, allocation);
     show(r, &a);
     show(r, &b);
-    const unsigned window = unsigned(a.pages.size()) + sm::kGuardPages;
     const uint64_t maps = r.f.st.maps, evictions = r.f.st.evictions;
-    const unsigned invalidations = r.hw.leafInvalidations;
+    const unsigned invalidations = r.hw.invalidations();
     auto resized = directRequest(r, &a);
     resized.flip.rowBytes = 12864;
     CHECK(r.f.requestDirect(resized) == kPianoDpuFlipShown && r.f.current.stride == 12864);
     CHECK(r.f.st.maps == maps + 1 && r.f.st.evictions == evictions + 1);
-    CHECK(r.hw.leafInvalidations == invalidations + 2 * window);   // unmap the old window, map the new layout
+    CHECK(r.hw.invalidations() == invalidations + 2);   // unmap the old window, map the new layout
     CHECK(a.refs == 1 && b.refs == 1 && a.lease.references == 1 && !b.lease.references && a.md.wired == 1);
     CHECK(sm::lookup(r.f.tables, r.f.current.base).pa == a.pages[0] && r.dpu.lastFetch.front() == a.pages[0]);
     r.f.revert("model done");
@@ -3442,20 +3450,18 @@ static void testDirectMappingCache()
     FakeSurface a(0x8c3000000ull, bytes), b(0x8d3000000ull, bytes);
     show(r, &a);
     show(r, &b);
-    const unsigned oldWindow = unsigned(a.pages.size()) + sm::kGuardPages;
     a.memoryAlt = &a.memoryAlt;
     const uint64_t newLength = bytes + 65536, newBase = 0x8f8000000ull;
     a.length = newLength;
     a.pages.clear();
     for (uint64_t pa = newBase, end = newBase + newLength; pa < end; pa += 4096) a.pages.push_back(pa);
-    const unsigned newWindow = unsigned(a.pages.size()) + sm::kGuardPages;
     const uint64_t maps = r.f.st.maps, evictions = r.f.st.evictions;
-    const unsigned invalidations = r.hw.leafInvalidations;
+    const unsigned invalidations = r.hw.invalidations();
     auto reallocated = directRequest(r, &a);
     reallocated.flip.memory = a.memoryAlt;
     CHECK(r.f.requestDirect(reallocated) == kPianoDpuFlipShown);
     CHECK(r.f.st.maps == maps + 1 && r.f.st.evictions == evictions + 1);
-    CHECK(r.hw.leafInvalidations == invalidations + oldWindow + newWindow);
+    CHECK(r.hw.invalidations() == invalidations + 2);
     CHECK(r.f.slots.find(&a, &a.length) == -1 && r.f.slots.find(&a, a.memoryAlt) >= 0);
     CHECK(r.f.slots.slot[r.f.slots.shown].key == &a && r.f.slots.slot[r.f.slots.shown].key2 == a.memoryAlt);
     CHECK(r.f.slots.slot[r.f.slots.shown].pages == unsigned(a.pages.size()));
@@ -3473,25 +3479,24 @@ static void testDirectMappingCache()
     FakeSurface a(0x8c3000000ull, bytes), b(0x8d3000000ull, bytes), c(0x8e3000000ull, bytes), d(0x8f3000000ull, bytes),
                e(0x903000000ull, bytes), f(0x913000000ull, bytes);
     FakeSurface *surfaces[6] = {&a, &b, &c, &d, &e, &f};
-    const unsigned window = unsigned(a.pages.size()) + sm::kGuardPages;
     for (unsigned i = 0; i < 4; ++i) show(r, surfaces[i]);
     CHECK(r.f.st.maps == 4 && r.f.st.evictions == 0 && r.hw.liveCookies == 4);
     CHECK(a.refs == 1 && b.refs == 1 && c.refs == 1 && d.refs == 1);
     CHECK(a.lease.references == 0 && b.lease.references == 0 && c.lease.references == 0 && d.lease.references == 1);
-    unsigned invalidations = r.hw.leafInvalidations;
+    unsigned invalidations = r.hw.invalidations();
     show(r, &e);
     CHECK(!a.refs && b.refs == 1 && c.refs == 1 && d.refs == 1 && e.refs == 1 && r.hw.liveCookies == 4);
-    CHECK(r.f.st.maps == 5 && r.f.st.evictions == 1 && r.hw.leafInvalidations == invalidations + 2 * window);
+    CHECK(r.f.st.maps == 5 && r.f.st.evictions == 1 && r.hw.invalidations() == invalidations + 2);
     CHECK(e.lease.references == 1 && d.lease.references == 0 && b.lease.references == 0 && c.lease.references == 0);
-    invalidations = r.hw.leafInvalidations;
+    invalidations = r.hw.invalidations();
     show(r, &f);
     CHECK(!a.refs && !b.refs && c.refs == 1 && d.refs == 1 && e.refs == 1 && f.refs == 1 && r.hw.liveCookies == 4);
-    CHECK(r.f.st.maps == 6 && r.f.st.evictions == 2 && r.hw.leafInvalidations == invalidations + 2 * window);
+    CHECK(r.f.st.maps == 6 && r.f.st.evictions == 2 && r.hw.invalidations() == invalidations + 2);
     CHECK(f.lease.references == 1 && c.lease.references == 0 && d.lease.references == 0 && e.lease.references == 0);
-    invalidations = r.hw.leafInvalidations;
+    invalidations = r.hw.invalidations();
     show(r, nullptr);
     CHECK(!f.refs && c.refs == 1 && d.refs == 1 && e.refs == 1 && r.hw.liveCookies == 3);
-    CHECK(r.f.st.evictions == 3 && r.hw.leafInvalidations == invalidations + window);
+    CHECK(r.f.st.evictions == 3 && r.hw.invalidations() == invalidations + 1);
     CHECK(!c.lease.references && !d.lease.references && !e.lease.references && !f.lease.references);
     r.f.revert("model done");
     CHECK(!a.refs && !b.refs && !c.refs && !d.refs && !e.refs && !f.refs && !r.hw.liveCookies);
@@ -3594,7 +3599,7 @@ static void testDirectCacheHeldRejection()
     r.hw.advance(9000);   // frames flow: the settle's program latches, software still holds the slot until a request sees it
     CHECK(r.dpu.pendingFlush == 0 && r.f.rec.held == 2 && r.f.slots.pending == 1 && b.refs == 1);
     const uint32_t iova = sm::slotIova(unsigned(slot));
-    const unsigned invalidations = r.hw.leafInvalidations;
+    const unsigned invalidations = r.hw.invalidations();
     const uint64_t evictions = r.f.st.evictions, maps = r.f.st.maps;
     if (refusal == Refusal::clean) r.hw.failCleanBytes = UINT64_MAX;
     if (refusal == Refusal::fence) r.hw.duringDirectClean = [&] { b.lease.effective = false; };
@@ -3606,7 +3611,7 @@ static void testDirectCacheHeldRejection()
     CHECK(r.f.rec.held == 2 && r.f.slots.pending == 1 && r.f.directBusy() && !r.f.directFailed);
     CHECK(sm::lookup(r.f.tables, iova).pa == b.pages[0]);
     CHECK(a.refs == 1 && b.refs == 1 && r.hw.liveCookies == 2);
-    CHECK(r.f.st.evictions == evictions && r.f.st.maps == maps && r.hw.leafInvalidations == invalidations);
+    CHECK(r.f.st.evictions == evictions && r.f.st.maps == maps && r.hw.invalidations() == invalidations);
     CHECK(b.lease.references == 1);
     r.hw.duringDirectClean = {};
     r.hw.failCleanBytes = 0;
@@ -3643,7 +3648,7 @@ static void testDirectCacheHeldRejection()
     const int slot = r.f.slots.find(&b, qb.memory);
     CHECK(slot == 1 && a.refs == 1 && b.refs == 1 && c.refs == 1 && b.lease.references == 0);
     const uint32_t iova = sm::slotIova(unsigned(slot));
-    const unsigned invalidations = r.hw.leafInvalidations;
+    const unsigned invalidations = r.hw.invalidations();
     const uint64_t evictions = r.f.st.evictions, maps = r.f.st.maps;
     r.hw.failCleanBytes = UINT64_MAX;
     auto direct = directRequest(r, &b);
@@ -3652,7 +3657,7 @@ static void testDirectCacheHeldRejection()
     CHECK(r.f.rec.held == 6 && r.f.slots.pending == 2 && r.f.slots.shown == 0 && r.f.directBusy());
     CHECK(sm::lookup(r.f.tables, iova).pa == b.pages[0]);
     CHECK(a.refs == 1 && b.refs == 1 && c.refs == 1 && r.hw.liveCookies == 3);
-    CHECK(r.f.st.evictions == evictions && r.f.st.maps == maps && r.hw.leafInvalidations == invalidations);
+    CHECK(r.f.st.evictions == evictions && r.f.st.maps == maps && r.hw.invalidations() == invalidations);
     CHECK(b.lease.references == 1);
     r.hw.failCleanBytes = 0;
     auto shadow = directRequest(r, nullptr);
@@ -3998,11 +4003,11 @@ static void testSharedBankPrimaryRecovery()
   const uint64_t dpPage = external::kSurfaces.iova(0) >> 12;
   r.smmu.tlb[dpPage] = 0x8c1000;
   r.smmu.writes.clear();
+  const unsigned whole = r.hw.wholeInvalidations;
   FakeSurface surface(0x8c3000000ull, kSplashStride * kPanelHeight);
   auto flip = req(&surface);
   CHECK(r.f.request(flip) == kPianoDpuFlipShown);
-  const auto count = unsigned(surface.pages.size()) + sm::kGuardPages;
-  CHECK(r.hw.leafInvalidations == count);
+  CHECK(r.hw.wholeInvalidations == whole + 1);
   const auto panel = r.ram.cpu;
   r.smmu.fault(external::kSurfaces.iova(0), 3, 1u << 1);
   // The external output's fault: the panel's next frame is whole, the fault is the external output's, both go on.
@@ -4020,10 +4025,66 @@ static void testSharedBankPrimaryRecovery()
   r.smmu.fault(sm::slotIova(0), 3, 1u << 1); // MULTI means attribution is ambiguous
   CHECK(!r.f.externalHealthy() && faultPending(r));
   r.f.watch();
-  CHECK(r.f.state == State::failed && r.f.smmuOn && !surface.refs && r.hw.leafInvalidations == 2 * count);
-  CHECK(r.smmu.tlb.at(dpPage) == 0x8c1000);
+  CHECK(r.f.state == State::failed && r.f.smmuOn && !surface.refs && r.hw.wholeInvalidations == whole + 2);
+  CHECK(!r.smmu.tlb.count(dpPage) && !r.hw.leafInvalidations);   // walked again, from the external output's own unchanged tables
   for (const auto &[offset, value] : r.smmu.writes)
-    CHECK(offset == cb + sm::kTlbSync && value == UINT32_MAX);
+    CHECK((offset == cb + sm::kTlbSync || offset == cb + sm::kTlbiAll) && value == UINT32_MAX);
+}
+
+// A panel window in the shared bank: 6,679 stores through the trap were 71 ms at every map and again at every unmap. One TLBIALL leaves
+// no more of the window behind, in either of its views.
+static void testWindowInvalidation()
+{
+  Rig r;
+  CHECK(r.ready());
+  r.f.sharedContext = r.hw.sharedSmmu = true;
+  r.hw.smmuStoreUs = 10;
+  const unsigned s = 0;
+  const char *why = nullptr;
+  const auto put = [&](unsigned pages) {
+    for (unsigned i = 0; i < pages; ++i) r.f.pages[i] = 0x8c3000000ull + 4096ull * i;
+    r.f.slots.slot[s].pages = pages;
+    return pages;
+  };
+  // Entries of what the window held before, all of them stale once its tables change.
+  const auto poison = [&](unsigned pages) {
+    for (unsigned i = 0; i < pages + sm::kGuardPages; ++i) r.smmu.tlb[(sm::mappingIova(s, pages) >> 12) + i] = 0xbad;
+  };
+  const auto stale = [&] { return std::any_of(r.smmu.tlb.begin(), r.smmu.tlb.end(), [](const auto &e) { return e.second == 0xbad; }); };
+  for (const unsigned size : {unsigned(kSplashStride * kPanelHeight / 4096), sm::kWidePages - sm::kGuardPages}) {
+    const unsigned pages = put(size), whole = r.hw.wholeInvalidations;
+    poison(pages);
+    const uint64_t from = r.hw.now;
+    CHECK(r.f.mapPages(s, pages, &why) && !stale());
+    poison(pages);
+    CHECK(r.f.unmap(s) && !stale() && !sm::lookup(r.f.tables, sm::mappingIova(s, pages)).ok);
+    CHECK(r.hw.wholeInvalidations == whole + 2 && !r.hw.leafInvalidations && r.hw.now - from < 200);
+  }
+  // A cursor window's worth of pages goes by address and leaves the others' entries alone; one page more does not.
+  const uint64_t dpPage = external::kSurfaces.iova(0) >> 12;
+  r.smmu.tlb[dpPage] = 0x8c1000;
+  unsigned pages = put(sm::kCursorPages - sm::kGuardPages);
+  poison(pages);
+  CHECK(r.f.mapPages(s, pages, &why) && !stale() && r.hw.leafInvalidations == sm::kCursorPages && r.smmu.tlb.at(dpPage) == 0x8c1000);
+  pages = put(pages + 1);
+  poison(pages);
+  CHECK(r.f.mapPages(s, pages, &why) && !stale() && r.hw.leafInvalidations == sm::kCursorPages && !r.smmu.tlb.count(dpPage));
+  // A stage 2 bank goes by IPA, whatever the size.
+  r.f.plan.stage = sm::Stage::s2;
+  r.hw.stage2 = true;
+  r.hw.leafInvalidations = 0;
+  pages = put(unsigned(kSplashStride * kPanelHeight / 4096));
+  const unsigned whole = r.hw.wholeInvalidations;
+  poison(pages);
+  CHECK(r.f.mapPages(s, pages, &why) && !stale() && r.hw.leafInvalidations == pages + sm::kGuardPages && r.hw.wholeInvalidations == whole);
+  r.f.plan.stage = sm::Stage::s1;
+  r.hw.stage2 = false;
+  // Without an acknowledgement neither a map nor an unmap counts, and the wait for one is short.
+  r.smmu.syncStuck = true;
+  const uint64_t from = r.hw.now;
+  CHECK(!r.f.unmap(s) && r.hw.now - from < 10000);
+  CHECK(!r.f.mapPages(s, pages, &why) && r.f.slots.slot[s].quarantined && !sm::lookup(r.f.tables, sm::slotIova(s)).ok);
+  CHECK(sm::lookup(r.f.tables, uint32_t(kSplash)).pa == kSplash);
 }
 
 static uint64_t cursorStagePa(unsigned side)
@@ -5412,13 +5473,13 @@ static void testDirectDisplayOff()
   CHECK(a.refs == 1 && !a.lease.references && !b.refs);
 
   const auto maps = r.f.st.maps;
-  const unsigned invalidations = r.hw.leafInvalidations;
+  const unsigned invalidations = r.hw.invalidations();
   r.f.presentTiming.pending = true;
   r.dpu.rightStalled = true;
   CHECK(r.f.requestDirect(qa, &cursor) == kPianoDpuFlipIndeterminate);
   CHECK(r.f.directUncertain && r.f.ubwcStaged && !r.f.current.ubwc && r.f.slots.pending >= 0);
   CHECK(r.f.presentTiming.late[0] == 1 && !r.f.presentTiming.latchTimeouts);
-  CHECK(r.f.st.maps == maps && r.hw.leafInvalidations == invalidations && a.lease.references == 1);
+  CHECK(r.f.st.maps == maps && r.hw.invalidations() == invalidations && a.lease.references == 1);
   CHECK(r.f.requestUbwc(ordinary) == kPianoDpuFlipPaused && !r.f.clearCursor());
   r.dpu.rightStalled = false;
   const auto flushes = r.dpu.flushWrites;
@@ -7486,6 +7547,7 @@ int main(int argc, char **argv)
   testDirectHeldLease();
   testDirectSyncLost();
   testSharedBankPrimaryRecovery();
+  testWindowInvalidation();
   testDirectCursor();
   testCursorGeometry();
   testCursorPositionOnly();

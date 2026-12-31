@@ -38,8 +38,8 @@ int main()
   };
   for (unsigned i = 0; i < 16; ++i) CHECK(show(i) == R::shown);
   CHECK(r.hw.liveCookies == 16);
-  const auto invalidations = r.hw.leafInvalidations;
-  CHECK(show(0) == R::shown && r.hw.leafInvalidations == invalidations);
+  const auto invalidations = r.hw.invalidations();
+  CHECK(show(0) == R::shown && r.hw.invalidations() == invalidations);
   CHECK(show(16) == R::shown && images[0].refs && !images[1].refs && images[2].refs);
   FakeSurface glyph(testram::kWindowStretch + 0xa000000, 65536);
   auto c = cursorReq(&glyph);
