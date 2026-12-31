@@ -3777,7 +3777,7 @@ class NativeAdrenoDisplayLease final : public OSObject {
     NativeAdrenoVm *vm_=nullptr;
     uint32_t seed_=0;
     pianodisplay::Fence producer_{};
-    bool prepared_=false;
+    bool prepared_=false,idle_=false;   /* idle_: nothing was unfinished when the lease was cleared */
     IODirection direction_=kIODirectionNone;
 
     LeaseFailure surfaceFailure(LeaseFailure type,LeaseFailure memory,LeaseFailure seed) const
@@ -3812,17 +3812,18 @@ class NativeAdrenoDisplayLease final : public OSObject {
             const LeaseRingTime held{};
             pianodisplay::Fence now;
             if(const auto reason=leaseFenceFailure(now,F::lockedFenceUnpublished);reason!=F::none)return reason;
-            if(const auto reason=adrenodisplay::coverageFailure(now,lease.producer_,F::lockedProducer,F::lockedCoverage);reason!=F::none)
+            if(const auto reason=adrenodisplay::coverageFailure(now,lease.producer_,F::lockedProducer,F::lockedCoverage);reason!=F::none) {
+                if(reason==F::lockedCoverage)blocker=uint32_t(lease.producer_.issued);
                 return reason;
-            const bool idle=now.completed==now.issued;
-            const uint64_t blocking=idle?0:g.submit->displayLeaseBlocker(handle,page,
+            }
+            lease.idle_=now.completed==now.issued;
+            const uint64_t blocking=lease.idle_?0:g.submit->displayLeaseBlocker(handle,page,
                 __atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE));
             if(blocking) {
                 blocker=blocking;
                 __atomic_fetch_add(&gLeaseBlocked,1,__ATOMIC_RELAXED);
                 return F::lockedRingBusy;
             }
-            if(lease.bo_)__atomic_fetch_add(idle?&gLeaseIdle:&gLeaseOpen,1,__ATOMIC_RELAXED);
             return F::none;
         }
         LeaseFailure begin()
@@ -3882,12 +3883,13 @@ public:
         __atomic_fetch_add(&gLeaseBuilt,1,__ATOMIC_RELAXED);
         bo_=vm_->beginDisplayLease(memory_,&diagnostic);
         if(!bo_)return diagnostic.failure;
-        if(now.completed==now.issued) {__atomic_fetch_add(&gLeaseIdle,1,__ATOMIC_RELAXED);return F::none;}
+        idle_=now.completed==now.issued;
+        if(idle_)return F::none;
         /* The lease stands and Ring is held: work submitted from here on meets it. What is unfinished has to answer the same. */
         uint64_t handle=0,page=0;
         const uint64_t blocking=vm_->displayLeaseNames(bo_,&handle,&page)?g.submit->displayLeaseBlocker(handle,page,
             __atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE)):g.submit->line().issuedSequence();
-        if(!blocking) {__atomic_fetch_add(&gLeaseOpen,1,__ATOMIC_RELAXED);return F::none;}
+        if(!blocking)return F::none;
         __atomic_fetch_add(&gLeaseRevoked,1,__ATOMIC_RELAXED);
         vm_->endDisplayLease(bo_);
         bo_=nullptr;
@@ -3895,6 +3897,8 @@ public:
         __atomic_fetch_add(&gLeaseBlocked,1,__ATOMIC_RELAXED);
         return F::lockedRingBusy;
     }
+
+    bool besideWork() const {return !idle_;}
 
     LeaseFailure effectiveFailure(const PianoDpuDirectRequest *r) const
     {
@@ -3914,7 +3918,8 @@ public:
 OSDefineMetaClassAndStructors(NativeAdrenoDisplayLease,OSObject)
 
 /* blocker (optional): what the refusal waits for, where a later try can succeed once it passed, else 0. lockedRingBusy: the sequence of
- * the newest job that may write the buffer (that job alone, native_adreno_job_over). preRingBusy, preCoverage: a fence, with all before it. */
+ * the newest job that may write the buffer (that job alone, native_adreno_job_over). preRingBusy, preCoverage, lockedCoverage: a fence,
+ * with all before it. */
 extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *r,pianodisplay::LeaseDiagnostic *out,uint64_t *blocker)
 {
     using F=LeaseFailure;
@@ -3934,7 +3939,12 @@ extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *r,pianodispla
         auto *lease=new NativeAdrenoDisplayLease;
         if(!lease)return F::allocation;
         auto reason=lease->acquire(*r,diagnostic,waits);
-        if(reason==F::none)reason=lease->effectiveFailure(r);
+        if(reason==F::none) {
+            /* A writer that met the lease before it was cleared has marked it: it goes again, and is not one the display got. */
+            reason=lease->effectiveFailure(r);
+            uint64_t &count=reason!=F::none?gLeaseRevoked:lease->besideWork()?gLeaseOpen:gLeaseIdle;
+            __atomic_fetch_add(&count,1,__ATOMIC_RELAXED);
+        }
         if(reason!=F::none) {
             lease->release();
             return reason;

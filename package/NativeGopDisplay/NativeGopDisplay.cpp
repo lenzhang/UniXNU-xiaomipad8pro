@@ -7503,7 +7503,7 @@ bool __attribute__((noinline)) NativeGopDisplay::waitDirectLease(const Job &job,
     absolutetime_to_nanoseconds(mach_absolute_time() - before, &ns);
     waits.note(ns);
     uint64_t issued = 0, allBefore = 0;
-    if (!retired && spent + ns >= waits.limitNs)
+    if (!retired && answered && spent + ns >= waits.limitNs)   // a GPU that does not answer is not a late one
         waits.end(waits.expired);
     else if (retired && alone) {
         waits.end(waits.jobs);

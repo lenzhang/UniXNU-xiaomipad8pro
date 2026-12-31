@@ -219,6 +219,7 @@ void NativeGopDisplay::testLeaseWait()
     d.gpu.refusal = {F::lockedRingBusy};
     d.gpu.blocker = 7;
     d.gpu.refusals = 1;
+    if (what == 4) d.gpuBusyUs = UINT32_MAX;             // to the limit, but it is not the limit that ends it
     d.duringWait = [&] {
       if (what == 0) ++base.seed;                      // WindowServer draws into it again
       if (what == 1) d.producer.reset += 2;            // a GPU recovery
@@ -229,6 +230,7 @@ void NativeGopDisplay::testLeaseWait()
     bool flipped = false, shown = false;
     d.runDirectJob(job, true, true, flipped, &shown);
     assert(!d.dpu.directFrames && d.gpu.asked == 1 && d.leaseWaits == 1 && d.scratch.leaseWaits.givenUp == 1 && !d.gpu.acquisitions && !base.lease.refs);
+    assert(!d.scratch.leaseWaits.expired);
     finish(d);
   }
   {  // the pointer moves meanwhile and gets another picture: the frame goes up with that one, not with the one let go

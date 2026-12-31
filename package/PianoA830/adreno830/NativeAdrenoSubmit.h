@@ -121,8 +121,8 @@ enum NativeAdrenoSubmitRetryReason : uint8_t {
 struct NativeAdrenoSubmitRetryInfo {
     uint64_t reasons[NativeAdrenoRetryReasons];
     uint64_t lease_idle,lease_open,lease_blocked;   /* display leases taken on an idle ring, beside unfinished work, refused for it */
-    /* Leases whose pages were all checked, those of them that ended at once for work in their way (blocked less revoked: refused before
-     * that check), and how long leases held the submissions' lock, in all and at most. */
+    /* Leases whose pages were all checked, those of them that ended at once, for work in their way, a writer that met them or a frame
+     * that changed (they count neither as idle nor as open), and how long leases held the submissions' lock, in all and at most. */
     uint64_t lease_built,lease_revoked,lease_ring_us,lease_ring_max_us;
     uint64_t transient_bytes,transient_peak,limit;
     uint32_t pressure;   /* NativeAdrenoPressure*; Critical without a pressure feed */

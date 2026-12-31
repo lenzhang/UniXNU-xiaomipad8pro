@@ -538,7 +538,7 @@ bool NativeAdrenoVm::displayLeaseCandidate(IOMemoryDescriptor *memory,uint64_t *
     uint32_t owner;
     if(poisoned_ || phys_index_degraded_ || !physicalOwner(first>>12,owner) || owner>=high_)return false;
     const Mapping &mapping=mappings_[owner];
-    if(!mapping.handle || !mapping.memory)return false;
+    if(!mapping.handle || !mapping.memory || !mapping.memory->spanCount())return false;
     *handle=mapping.handle;
     *page=mapping.memory->spans()[0].physical&~uint64_t(4095);
     return true;
