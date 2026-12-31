@@ -342,7 +342,8 @@ bool splashIdentity(const SmmuBank &b, Load64 load64, unsigned *walks, uint64_t 
 // --------------------------------------------------------------------------------------------------------------- the engine
 // piano-dpu-fast's bits.
 constexpr uint32_t kFastTlb = 1;      // a window's whole range leaves the TLB with one TLBIALL instead of a store per page
-constexpr uint32_t kFastAll = kFastTlb;
+constexpr uint32_t kFastClean = 2;    // a direct frame's backing is cleaned once for each generation of its attributes (CleanEpoch)
+constexpr uint32_t kFastAll = kFastTlb | kFastClean;
 // Each SMMU store goes through the trap path (~10 us on piano, 2026-12-30: 72 ms for a panel's 6.9k pages, the same for a map and an
 // unmap). A cursor window's few pages stay by address.
 constexpr unsigned kTlbAllPages = 64;
@@ -483,6 +484,7 @@ struct Stats {
   uint64_t cleanSkips = 0, cleanInits = 0, cleanRenewed = 0, cleanFailures = 0, cleanCheckUs = 0;
   uint64_t cleanFull = 0, cleanUnderruns = 0;
   // A window's map or unmap in the TLB (Flipper::syncPrimarySlot): with one TLBIALL, or a store per page; the time of both.
+  uint64_t directCleans = 0, directCleanSkips = 0, directCleanUs = 0;   // Flipper::cleanForDirect
   uint64_t tlbWhole = 0, tlbPages = 0, tlbUs = 0, tlbMaxUs = 0;
   uint64_t cleanReasons[unsigned(CleanReason::count)] = {};
   // Per-frame recovery (Recovery): frames dropped for a latch that did not come (cursorDrops of them the cursor's own requests),
@@ -2866,8 +2868,7 @@ class Flipper {
       ++st.maps;
     }
     const unsigned count = slots.slot[index].pages;
-    if (!hw.surfaceDirectClean(tables.slotL3(index), count, length))
-      return rejectDirect(request, s, kPianoDpuFlipClean);
+    if (!cleanForDirect(index, count, length)) return rejectDirect(request, s, kPianoDpuFlipClean);
     if (!hw.surfaceDirectProducer(request))
       return rejectDirect(request, s, kPianoDpuFlipFence);
     if (!hw.surfaceDirectCurrent(r, request.seed))
@@ -3399,6 +3400,33 @@ class Flipper {
   {
     if ((current.scale.scaled() || current.video.scaled()) && !blankMixers()) return;
     giveUp(why);
+  }
+
+  // A direct frame's clean. The lease was taken on a frame whose producer had finished (surfaceDirectProducer), so the ordinary
+  // flips' rule holds: once the whole backing was cleaned under attributes that are write-combined on every page, no CPU cache
+  // line of it can hide what the GPU wrote until an attribute changes (another generation). Anything else is cleaned whole for
+  // each frame, as every direct frame was.
+  bool cleanForDirect(unsigned s, unsigned count, uint64_t length)
+  {
+    const uint64_t *ptes = tables.slotL3(s);
+    const uint64_t from = hw.nowUs();
+    bool ok;
+    if (cfg.fast & kFastClean) {
+      void *cookie = slots.slot[s].cookie;
+      const uint64_t generation = hw.surfaceWimgGeneration(cookie);   // first: CleanEpoch::prepare
+      const CleanReason reason = cleanEligibility(true, hw.surfaceCacheMode(cookie), generation);
+      const auto result = cleanEpochs[s].prepare(
+          reason, generation, [&] { return hw.surfaceAttributes(ptes, count).allWriteCombined(); },
+          [&](bool) { return hw.surfaceDirectClean(ptes, count, length); }, [&] { hw.barrier(); });
+      ok = result.action != CleanEpoch::Action::refused;
+      if (result.action == CleanEpoch::Action::skipped) ++st.directCleanSkips;
+      else ++st.directCleans;
+    } else {
+      ok = hw.surfaceDirectClean(ptes, count, length);
+      ++st.directCleans;
+    }
+    st.directCleanUs += hw.nowUs() - from;
+    return ok;
   }
 
   CleanEpoch::Action cleanForFlip(unsigned s, const PianoDpuFlipRequest &r, const Need &need, bool producerComplete, bool mapped)

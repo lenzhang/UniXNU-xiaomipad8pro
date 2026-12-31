@@ -1423,12 +1423,14 @@ int presentTimingSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req
       "late_vsyncs_0/1/2/3/4+=%llu/%llu/%llu/%llu/%llu latch_timeouts=%llu "
       "fence_to_flush_us_<100/250/500/1000/2000/4000/8000/overflow=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "
       "irq_wait_timeouts=%llu irq_missed_edge_waits=%llu "
-      "fast=%u tlb_whole=%llu tlb_by_page=%llu tlb_us=%llu tlb_max_us=%llu",
+      "fast=%u tlb_whole=%llu tlb_by_page=%llu tlb_us=%llu tlb_max_us=%llu "
+      "direct_cleans=%llu direct_clean_skips=%llu direct_clean_us=%llu",
       get(timing.late[0]), get(timing.late[1]), get(timing.late[2]), get(timing.late[3]), get(timing.late[4]),
       get(timing.latchTimeouts), get(timing.fenceToFlush[0]), get(timing.fenceToFlush[1]), get(timing.fenceToFlush[2]),
       get(timing.fenceToFlush[3]), get(timing.fenceToFlush[4]), get(timing.fenceToFlush[5]), get(timing.fenceToFlush[6]),
       get(timing.fenceToFlush[7]), get(gFlipper.irqWaitTimeouts), get(gFlipper.irqMissedEdges),
-      gFlipper.cfg.fast, get(gFlipper.st.tlbWhole), get(gFlipper.st.tlbPages), get(gFlipper.st.tlbUs), get(gFlipper.st.tlbMaxUs));
+      gFlipper.cfg.fast, get(gFlipper.st.tlbWhole), get(gFlipper.st.tlbPages), get(gFlipper.st.tlbUs), get(gFlipper.st.tlbMaxUs),
+      get(gFlipper.st.directCleans), get(gFlipper.st.directCleanSkips), get(gFlipper.st.directCleanUs));
   return SYSCTL_OUT(req, report, n + 1);
 }
 

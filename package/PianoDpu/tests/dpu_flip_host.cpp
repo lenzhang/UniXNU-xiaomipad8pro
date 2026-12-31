@@ -3711,6 +3711,55 @@ static void testSharedBankPrimaryRecovery()
     CHECK(offset == cb + sm::kTlbSync && value == UINT32_MAX);
 }
 
+// piano-dpu-fast bit 1: a direct frame's backing is cleaned once for each generation of its attributes.
+static void testDirectCleanEpoch()
+{
+  const uint64_t bytes = kSplashStride * kPanelHeight;
+  for (const uint32_t fast : {0u, kFastClean}) {
+    Rig r;
+    CHECK(r.ready());
+    directCrossbar(r);
+    r.f.cfg.directScanout = true;
+    r.f.cfg.fast = fast;
+    FakeSurface a(0x8c3000000ull, bytes), b(0x8d3000000ull, bytes);
+    const auto show = [&](FakeSurface *s) {
+      auto q = directRequest(r, s);
+      const uint64_t cleans = r.f.st.directCleans, skips = r.f.st.directCleanSkips;
+      r.hw.cleanBytes = 0;
+      CHECK(r.f.requestDirect(q) == kPianoDpuFlipShown && r.dpu.lastFetch.front() == s->pages[0]);
+      const bool cleaned = r.f.st.directCleans == cleans + 1;
+      CHECK(cleaned != (r.f.st.directCleanSkips == skips + 1));
+      CHECK(r.hw.cleanBytes == (cleaned ? bytes : 0));   // the whole backing or nothing
+      return cleaned;
+    };
+    CHECK(show(&a) && show(&b));                  // a new window: always
+    for (int i = 0; i < 3; ++i) CHECK(show(&a) == !fast && show(&b) == !fast);
+    a.setCacheable(100, 1, true);                 // one page a CPU may write back later: every frame again
+    CHECK(show(&a) && show(&b) == !fast && show(&a) && show(&b) == !fast);
+    a.setCacheable(100, 1, false);                // another generation: once
+    CHECK(show(&a) && show(&b) == !fast && show(&a) == !fast);
+    show(&b);
+    a.generation = 0;                             // the kernel cannot say: every frame
+    CHECK(show(&a) && show(&b) == !fast && show(&a));
+    show(&b);
+    a.generation = ++FakeSurface::lastGeneration;
+    a.cacheMode = 0x100;                          // a surface that did not ask for write-combined memory: every frame
+    CHECK(show(&a) && show(&b) == !fast && show(&a));
+    show(&b);
+    a.cacheMode = kSurfaceWriteCombined;
+    r.hw.failCleanBytes = UINT64_MAX;             // a refused clean refuses the frame and leaves nothing known
+    auto q = directRequest(r, &a);
+    CHECK(r.f.requestDirect(q) == kPianoDpuFlipClean);
+    r.hw.failCleanBytes = 0;
+    CHECK(show(&a));
+    auto shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+    CHECK(show(&a));                              // mapped again: cleaned again
+    r.f.revert("model done");
+    CHECK(!a.refs && !b.refs && !r.hw.liveCookies);
+  }
+}
+
 // piano-dpu-fast bit 0: a panel window in the shared bank. 6.9k stores through the trap path were 72 ms at every map and every unmap
 // (Codex's frames of 2026-12-30); one TLBIALL leaves no more of the window behind, and the external output's pages stay by address.
 static void testWholeTlb()
@@ -6800,6 +6849,7 @@ int main(int argc, char **argv)
   testDirectSyncLost();
   testSharedBankPrimaryRecovery();
   testWholeTlb();
+  testDirectCleanEpoch();
   testDirectCursor();
   testCursorGeometry();
   testCursorPositionOnly();
