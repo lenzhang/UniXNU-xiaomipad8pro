@@ -7,6 +7,19 @@ Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions 
 
 ## [Unreleased]
 
+## [v1.3.6] — 2027-01-01
+
+Every user should update (see [docs/release-notes/v1.3.6.en.md](docs/release-notes/v1.3.6.en.md)). The GPU driver is still DirectMetal `v1.3.3`.
+
+- **The PIN on the lock page can be typed on a keyboard (`W-486`).** The page only knew fingers. Now the digits work right after a restart, before anything has touched the screen, and the delete key takes one back. There were two causes: the page did nothing with keys, and after a restart the system's own installation process stands in front, so the page never got the keyboard. **Verified on a tablet** (16 GB, 12-31).
+- **Apple's old Accessibility Keyboard no longer covers the PIN page (`W-487`).** This project's on-screen keyboard does not use it any more. Where we had switched it on, it is switched off once; after that the system's switch is yours. No on-screen keyboard appears on the PIN and pattern pages; "use the system password" brings this project's own keyboard. **Host only, not checked on the tablet yet.**
+- **No charging limit stricter than stock (`W-485`).** Fast charging starts at once, without the 15 seconds of waiting; the current goes down when the battery is at 48 °C (before: in steps from 42 °C, and no fast charging from 45 °C); a fast charge that was interrupted starts again by itself, without a replug. The ceilings of current and voltage, no charging at 55 °C and the protection of a hot connector are stock's. A charger with only a fixed 9 V still gives about 14 W, as with stock; one with PPS is faster.
+- **The Xiaomi Focus Pen can be paired in Piano Monitor (`W-481`, from public pull request #32, from the community).** Put the pen on the tablet's side, open All Settings → Touch & Keyboard, and choose Pair. **Host only, not checked on the tablet yet** (no such pen here).
+- **The touch controller's bus runs at the stock 19.2 MHz (`W-481`, from public pull request #35, from the community).** Reading a frame took 5.2 ms and a pen has one every 4.17 ms, so its data could not be read whole. When the controller does not start at that speed, the driver goes back to 9.6 MHz by itself. **Host only, not checked on the tablet yet.**
+- **Safer external displays (`W-483`).** When the display controller's address cache is not cleared in time, a picture's memory is kept until that is certain. **Host only, not checked on the tablet yet.**
+- **The notice of a new version shows what changed (`W-484`).** Piano Monitor's notice and its update page have a button for it. **Verified on a tablet** (16 GB, 12-31).
+- **The tablet's installer goes on by itself when the computer has left (`W-488`).** After a complete transfer and one more connection by the computer it stayed on "a computer is working on this tablet". It is now back at the first page about 30 seconds after the computer left. **Verified on a tablet** (16 GB, 12-31).
+
 ## [v1.3.5] — 2026-12-31
 
 A repair release; every user should update (see [docs/release-notes/v1.3.5.en.md](docs/release-notes/v1.3.5.en.md)). The GPU driver is still DirectMetal `v1.3.3`.
