@@ -533,6 +533,24 @@ void NativeAdrenoSubmit::keepJobLocked(Job &job,const uint64_t *handles,size_t k
     job.preparing=false;
     --preparing_jobs_;
 }
+uint64_t NativeAdrenoSubmit::displayLeaseBlocker(uint64_t handle,uint64_t page,const NativeAdrenoSurfaceFenceTable *table) const
+{
+    const uint64_t writer=table?table->writerBound(page):UINT64_MAX;
+    uint64_t blocker=0;
+    line_.eachUnfinished([&](uint64_t sequence) {
+        if(sequence<=blocker)return;
+        for(const Job &job:jobs_) {
+            if(!job.active || job.sequence!=sequence)continue;
+            const uint64_t *names=job.extended?job.extended->data():job.handles;
+            bool named=false;
+            for(uint32_t i=0;i<job.count && !named;++i)named=names[i]==handle;
+            if(named && !(job.declared && sequence>writer))blocker=sequence;
+            return;
+        }
+        blocker=sequence;   /* work without a job (the driver's own): what it touches is not known here */
+    });
+    return blocker;
+}
 IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size_t count,uint32_t queue,uint32_t *fence,
     uint32_t *retry_fence,uint32_t context,uint32_t source
 #ifdef ADRENO830_MACOS
@@ -687,6 +705,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     static_assert(uint32_t(NativeAdrenoFenceLine::Entries)>uint32_t(NativeAdrenoSubmitJobs)+8,"every job slot has its entry, and the driver's own");
     if(!value)return SUBMIT_REFUSE(Other,rollback(poison()));
     keepJobLocked(*job,handles,held,sequence,storage);
+    job->declared=writes && writes->complete && (writes->pages || !writes->count) && writes->count<=NativeAdrenoSurfaceFenceMaxWrites;
     job->owner=owner;   /* W-097: charged this job's GPU time when it retires (chargeLocked) */
     if(owner)owner->noteIssued(sequence);
     chargeTransientLocked(*job,transient_bytes);   /* W-002: held until the job retires */

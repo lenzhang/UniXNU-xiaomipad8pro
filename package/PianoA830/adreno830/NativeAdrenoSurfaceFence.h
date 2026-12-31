@@ -155,6 +155,28 @@ struct NativeAdrenoSurfaceFenceTable {
         add(&stats.contended, 1);
     }
 
+    /* No submit that declared its writes in full and has a fence newer than the answer wrote this page: the page's newest declared
+     * writer or, for a page the table does not hold, the newest its set ever lost. UINT64_MAX: not known. */
+    uint64_t writerBound(uint64_t firstPa, uint32_t ring = 0) const
+    {
+        const uint64_t pa = firstPa & ~UINT64_C(4095);
+        if (!pa || ring >= NativeAdrenoSurfaceFenceRings) return UINT64_MAX;
+        const Set &s = set[setFor(pa)];
+        for (uint32_t tries = 0; tries < NativeAdrenoSurfaceFenceReadTries; ++tries) {
+            const uint64_t v = __atomic_load_n(&s.version, __ATOMIC_ACQUIRE);
+            if (v & 1) continue;
+            uint64_t fence = __atomic_load_n(&s.evicted[ring], __ATOMIC_RELAXED);
+            for (uint32_t w = 0; w < NativeAdrenoSurfaceFenceWays; ++w)
+                if (__atomic_load_n(&s.slot[w].pa, __ATOMIC_RELAXED) == pa) {
+                    fence = __atomic_load_n(&s.slot[w].fence[ring], __ATOMIC_RELAXED);
+                    break;
+                }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&s.version, __ATOMIC_RELAXED) == v) return fence;
+        }
+        return UINT64_MAX;
+    }
+
     uint64_t lastSubmitted(uint32_t ring = 0) const {return __atomic_load_n(&last_submitted[ring], __ATOMIC_ACQUIRE);}
     uint64_t unmanifestedHigh(uint32_t ring = 0) const {return __atomic_load_n(&unmanifested[ring], __ATOMIC_ACQUIRE);}
 
@@ -186,7 +208,7 @@ private:
         if (!use) {
             use = oldest;   /* a full set: every way is occupied, so oldest is set */
             for (uint32_t r = 0; r < NativeAdrenoSurfaceFenceRings; ++r)
-                s.evicted[r] = NativeAdrenoSurfaceFenceMax(s.evicted[r], use->fence[r]);
+                __atomic_store_n(&s.evicted[r], NativeAdrenoSurfaceFenceMax(s.evicted[r], use->fence[r]), __ATOMIC_RELAXED);
             add(&stats.evictions, 1);
         }
         if (!hit) {

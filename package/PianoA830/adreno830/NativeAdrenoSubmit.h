@@ -120,20 +120,22 @@ enum NativeAdrenoSubmitRetryReason : uint8_t {
 /* The counters with the ring-wide transient state: the charge now, its peak since boot, the budget at the pressure now. */
 struct NativeAdrenoSubmitRetryInfo {
     uint64_t reasons[NativeAdrenoRetryReasons];
+    uint64_t lease_idle,lease_open,lease_blocked;   /* display leases taken on an idle ring, beside unfinished work, refused for it */
     uint64_t transient_bytes,transient_peak,limit;
     uint32_t pressure;   /* NativeAdrenoPressure*; Critical without a pressure feed */
 };
 /* machdep.piano_adreno_submit_retry's fields in order, "name=value" each, one space apart: the five reasons, then the transient state. */
-static constexpr unsigned NativeAdrenoSubmitRetryFields=NativeAdrenoRetryReasons+4;
+static constexpr unsigned NativeAdrenoSubmitRetryFields=NativeAdrenoRetryReasons+7;
 static inline const char *NativeAdrenoSubmitRetryField(const NativeAdrenoSubmitRetryInfo &info,unsigned field,uint64_t &value)
 {
     static constexpr const char *names[NativeAdrenoSubmitRetryFields]={"transient","slot","power","recovery","lease",
-        "transient_bytes","transient_peak","limit","pressure"};
+        "transient_bytes","transient_peak","limit","pressure","lease_idle","lease_open","lease_blocked"};
     static_assert(NativeAdrenoRetryReasons==5,"a new reason needs its sysctl name");
     if(field>=NativeAdrenoSubmitRetryFields)return nullptr;
     if(field<NativeAdrenoRetryReasons)value=info.reasons[field];
     else {
-        const uint64_t state[]={info.transient_bytes,info.transient_peak,info.limit,info.pressure};
+        const uint64_t state[]={info.transient_bytes,info.transient_peak,info.limit,info.pressure,
+            info.lease_idle,info.lease_open,info.lease_blocked};
         value=state[field-NativeAdrenoRetryReasons];
     }
     return names[field];
@@ -247,12 +249,13 @@ class NativeAdrenoSubmit final {
         uint64_t leave[NativeAdrenoSubmitMaxBuffers/64]={};    /* those the CP may leave in the middle */
         /* cancelled: runs nothing more, its fence is discarded. stood: the GPU stood in it at a recovery that blamed nobody. */
         bool cancelled=false,cache_barrier=false,placed=false,stood=false;
+        bool declared=false;          /* its manifest names every buffer it writes (NativeAdrenoSurfaceFence.h's "complete") */
         uint8_t ring=0;
         uint32_t number=0,turn=0;     /* on that ring; which of the processes the ring had since the start (turns_) */
         uint64_t after[2]={};         /* the job slots whose jobs have to be over first, or before it on its ring */
         void clear() {
             active=false;count=0;sequence=0;fence=0;queue=0;word_count=0;context=0;source=0;owner=nullptr;transient_bytes=0;
-            cancelled=cache_barrier=placed=stood=false;ring=0;number=turn=0;after[0]=after[1]=0;
+            cancelled=cache_barrier=placed=stood=declared=false;ring=0;number=turn=0;after[0]=after[1]=0;
         }
         /* UniXNU-piano (2026-12-23, W-097): the submitting connection's status (submit()'s owner), charged the job's GPU time when it
          * retires (chargeLocked). The connection's core is torn down only once no job of its context is active (waitRange), so the
@@ -401,6 +404,10 @@ public:
     void transientInfo(bool render_server,struct NativeAdrenoAbiTransientInfo &info) const;
     /* One Busy / NativeAdrenoSubmitRetry answer for reason (relaxed: from any thread, with or without Ring). */
     void noteRetry(NativeAdrenoSubmitRetryReason reason) {__atomic_fetch_add(&retry_reasons_[reason],1,__ATOMIC_RELAXED);}
+    /* The newest unfinished work that may write the display's buffer (its VM handle, its first page), 0: none. Ring lock held, so what is
+     * submitted later meets the lease (requestDisplayRetire), and this is its rule for the work before it: a job that does not name
+     * the buffer, or whose complete manifest does not have it among its writes, leaves it alone. */
+    uint64_t displayLeaseBlocker(uint64_t handle,uint64_t page,const NativeAdrenoSurfaceFenceTable *table) const;
     /* The counters and the transient state (takes Ring for the transient fields, as transientInfo). */
     void retryInfo(NativeAdrenoSubmitRetryInfo &info) const;
     /* Enable before serving clients. Every possible GPU write invalidates all imported physical ranges. */

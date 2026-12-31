@@ -119,6 +119,8 @@ public:
         eachOpen(issued,[&](uint64_t) {++open;});
         return uint32_t(issued)-open;
     }
+    /* Each issued sequence that has not passed, in no order. */
+    template<class F> void eachUnfinished(F f) const {eachOpen(issuedSequence(),f);}
     /* Where its job is: false when it passed or still waits for a ring. */
     bool on(uint32_t fence,unsigned *ring,uint32_t *number) const
     {

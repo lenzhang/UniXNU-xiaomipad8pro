@@ -516,6 +516,18 @@ NativeAdrenoMemory *NativeAdrenoVm::beginDisplayLease(IOMemoryDescriptor *memory
     return bo;
 }
 
+bool NativeAdrenoVm::displayLeaseNames(const NativeAdrenoMemory *bo,uint64_t *handle,uint64_t *page) const
+{
+    RECORDS_LOCKED;
+    for(const auto *mapping:display_leases_) {
+        if(!mapping || mapping->memory!=bo)continue;
+        *handle=mapping->handle;
+        *page=bo->spans()[0].physical&~uint64_t(4095);
+        return true;
+    }
+    return false;
+}
+
 void NativeAdrenoVm::endDisplayLease(NativeAdrenoMemory *bo)
 {
     VM_LOCKED;

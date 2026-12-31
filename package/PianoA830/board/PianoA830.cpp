@@ -2728,7 +2728,7 @@ void run(void *, wait_result_t)
 extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 extern "C" bool native_adreno_display_fence(pianodisplay::Fence *);
 struct PianoDpuDirectRequest;
-extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *,pianodisplay::LeaseDiagnostic *);
+extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *,pianodisplay::LeaseDiagnostic *,uint32_t *blocker);
 extern "C" bool native_adreno_display_lease_current(OSObject *,const PianoDpuDirectRequest *);
 
 
@@ -3038,7 +3038,7 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
     return native_adreno_display_fence(static_cast<pianodisplay::Fence *>(param1)) ? kIOReturnSuccess : kIOReturnNotReady;
   if (functionName && functionName->isEqualTo("native-adreno-display-lease"))
     return native_adreno_display_lease(static_cast<PianoDpuDirectRequest *>(param1),
-                                      static_cast<pianodisplay::LeaseDiagnostic *>(param2)) ? kIOReturnSuccess : kIOReturnNotReady;
+                                      static_cast<pianodisplay::LeaseDiagnostic *>(param2), static_cast<uint32_t *>(param3)) ? kIOReturnSuccess : kIOReturnNotReady;
   if (functionName && functionName->isEqualTo("native-adreno-display-lease-current"))
     return native_adreno_display_lease_current(static_cast<OSObject *>(param1),nullptr) ? kIOReturnSuccess : kIOReturnNotReady;
   // Both display wait functions accept an optional completion cause in param3.

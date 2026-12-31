@@ -3,6 +3,7 @@
  * which ring is test_preempt.cpp's, what a hang costs test_isolation.cpp's.
  * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp A830Rings.cpp NativeAdrenoSubmit.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
 #include "SubmitRig.h"
+#include "NativeAdrenoSurfaceFence.h"
 #include "NativeAdrenoKopt.h"
 #include <atomic>
 #include <string>
@@ -28,6 +29,174 @@ struct Pauses {SubmitRig &rig;unsigned count=0;};
 NativeAdrenoRingClock clockOf(Pauses &pauses)
 {
     return {&pauses,[](void *) {return a830Now()/1000;},[](void *c) {auto &p=*static_cast<Pauses *>(c);++p.count;p.rig.cp.pass(1000000);return 0;}};
+}
+
+/* The rule for work that was on the rings before the lease (displayLeaseBlocker): what may write the display's buffer is in its way,
+ * and nothing else is; no knowledge is in its way too. */
+void displayLeaseBesideWork()
+{
+    const auto savedKopt=native_adreno_kopt;
+    NativeAdrenoMemory::setKopt(savedKopt|NativeAdrenoKoptImportPreflight);
+    SubmitRig p;
+    NativeAdrenoSubmit &submit=*p.submit;
+    auto table=std::make_unique<NativeAdrenoSurfaceFenceTable>();
+    std::memset(static_cast<void *>(table.get()),0,sizeof(*table));
+    NativeAdrenoMemory front,back;   /* on the panel next; what the render server draws into meanwhile */
+    constexpr uint64_t frontVa=SubmitRig::FreeVa,backVa=SubmitRig::FreeVa+0x2000;
+    void *task=reinterpret_cast<void *>(2);
+    CHECK(!front.importTask(task,0x4000,8192,40,8192) && !back.importTask(task,0xa000,8192,40,8192));
+    auto *surface=IOMemoryDescriptor::withAddressRange(0x4000,8192,kIODirectionInOut|kIOMemoryMapperNone,task);
+    CHECK(surface && !surface->prepare());
+    surface->physical_base=front.spans()[0].physical;
+    uint64_t frontHandle=0,backHandle=0;
+    CHECK(!p.vm.map(&front,0,frontVa,3,0,2,&frontHandle) && !p.vm.map(&back,0,backVa,3,0,2,&backHandle));
+    const uint64_t frontPage=front.spans()[0].physical,backPage=back.spans()[0].physical;
+    enum Manifest {None,Partial,Complete};
+    const auto job=[&](std::vector<uint64_t> names,std::vector<uint64_t> written,Manifest manifest,uint32_t range=0) {
+        std::vector<NativeAdrenoSubmitBuffer> ib;
+        for(const uint64_t name:names)ib.push_back({name,name==frontHandle?frontVa:name==backHandle?backVa:uint64_t(SubmitRig::Va),64});
+        const NativeAdrenoSurfaceWrites writes{table.get(),written.data(),uint32_t(written.size()),manifest==Complete};
+        uint32_t fence=0;
+        const IOReturn status=submit.submit(ib.data(),ib.size(),range*NativeAdrenoSubmitRangeQueues,&fence,nullptr,100+range,
+            range?NativeAdrenoRingSourceExternal:NativeAdrenoRingSourceRender,
+#ifdef ADRENO830_MACOS
+            nullptr,
+#endif
+            nullptr,manifest==None?nullptr:&writes);
+        CHECK(!status && fence);
+        return fence;
+    };
+    /* As the shell's acquire(): the lease first, then the question, all under Ring. */
+    const auto blocker=[&](const NativeAdrenoSurfaceFenceTable *with) {
+        NativeAdrenoSubmitGuard ring(&submit,NativeAdrenoSubmitLockRing);
+        CHECK(p.vm.beginDisplayLease(surface)==&front);
+        uint64_t handle=0,page=0;
+        CHECK(p.vm.displayLeaseNames(&front,&handle,&page) && handle==frontHandle && page==frontPage);
+        const uint64_t answer=submit.displayLeaseBlocker(handle,page,with);
+        p.vm.endDisplayLease(&front);
+        CHECK(!p.vm.displayLeaseNames(&front,&handle,&page));
+        return answer;
+    };
+    const auto finish=[&] {p.cp.run();p.retire();CHECK(!submit.outstanding());};
+    CHECK(!blocker(table.get()));                                                   /* an idle ring */
+    const uint32_t drawn=job({p.handle,frontHandle},{frontPage},Complete);
+    CHECK(blocker(table.get())==drawn);                                             /* the frame itself is not finished */
+    finish();
+    CHECK(!blocker(table.get()));
+    /* The stutter of 2026-12-30: the next frame, in the other buffer, is on the ring. The old rule refuses, this one does not. */
+    const uint32_t next=job({p.handle,backHandle},{backPage},Complete);
+    CHECK(submit.line().passedSequence()!=submit.line().issuedSequence() && !blocker(table.get()));
+    /* One that names the buffer to read it, and says so in full. */
+    (void)job({p.handle,frontHandle,backHandle},{backPage},Complete,1);
+    CHECK(!blocker(table.get()));
+    CHECK(blocker(nullptr)==next+1);                                                /* no table: nothing is known of the buffer */
+    /* A manifest with holes, or none, is in the way only of a buffer it names. */
+    (void)job({p.handle,backHandle},{},Partial,1);
+    (void)job({p.handle},{},None,2);
+    CHECK(!blocker(table.get()));
+    const uint32_t partial=job({p.handle,frontHandle},{backPage},Partial,1);
+    CHECK(blocker(table.get())==partial);
+    finish();
+    const uint32_t none=job({p.handle,frontHandle},{},None);
+    CHECK(blocker(table.get())==none);
+    finish();
+    /* A writer of the buffer after others and before others: the answer is that writer, until it passed. */
+    (void)job({p.handle,backHandle},{backPage},Complete);
+    const uint32_t writer=job({p.handle,frontHandle},{frontPage},Complete,1);
+    const uint32_t reader=job({p.handle,frontHandle},{backPage},Complete,2);
+    CHECK(reader==writer+1 && blocker(table.get())==writer);
+    finish();
+    CHECK(!blocker(table.get()));
+    /* The page left the table: its set's high water stands for its writer, so an older reader blocks and a newer one does not. */
+    const uint32_t early=job({p.handle,frontHandle},{backPage},Complete);
+    std::vector<uint64_t> crowd;
+    for(uint64_t pa=0x100000000;crowd.size()<NativeAdrenoSurfaceFenceWays;pa+=4096)
+        if(NativeAdrenoSurfaceFenceTable::setFor(pa)==NativeAdrenoSurfaceFenceTable::setFor(frontPage) && pa!=frontPage && pa!=backPage)crowd.push_back(pa);
+    const uint64_t lost=table->writerBound(frontPage);
+    CHECK(lost==writer);
+    const uint32_t crowding=job({p.handle,backHandle},crowd,Complete,1);
+    NativeAdrenoSurfaceFenceReply reply{};
+    table->query(frontPage,99,&reply);
+    CHECK(!reply.matched && table->writerBound(frontPage)==lost && !blocker(table.get()) && crowding>early);
+    for(auto &pa:crowd)pa+=uint64_t(1)<<40;
+    std::vector<uint64_t> second;
+    for(uint64_t pa=0x200000000;second.size()<NativeAdrenoSurfaceFenceWays;pa+=4096)
+        if(NativeAdrenoSurfaceFenceTable::setFor(pa)==NativeAdrenoSurfaceFenceTable::setFor(frontPage) && pa!=frontPage)second.push_back(pa);
+    (void)job({p.handle,backHandle},second,Complete,1);
+    CHECK(table->writerBound(frontPage)==crowding && blocker(table.get())==early);
+    /* A set in the middle of a write is not an answer. */
+    auto &set=table->set[NativeAdrenoSurfaceFenceTable::setFor(frontPage)];
+    ++set.version;
+    CHECK(table->writerBound(frontPage)==UINT64_MAX);
+    --set.version;
+    CHECK(table->writerBound(0)==UINT64_MAX);
+    finish();
+    /* The driver's own fence without a job slot. */
+    {
+        NativeAdrenoSubmitGuard ring(&submit,NativeAdrenoSubmitLockRing);
+        const uint64_t own=submit.line().issue();
+        CHECK(own && submit.displayLeaseBlocker(frontHandle,frontPage,table.get())==own);
+        submit.line().done(own);
+        CHECK(!submit.displayLeaseBlocker(frontHandle,frontPage,table.get()));
+    }
+    /* Against a model that knows what each job writes: never an answer of "nobody" while an unfinished job writes the buffer, and
+     * no refusal for work that declared in full that it does not. */
+    {
+        struct Truth {uint64_t fence;bool names,writes,declared;};
+        std::vector<Truth> truth;
+        uint32_t seed=0x20261230;
+        const auto dice=[&](uint32_t n) {seed=seed*1664525u+1013904223u;return (seed>>16)%n;};
+        unsigned beside=0,refused=0,idle=0;
+        for(unsigned round=0;round<20000;++round) {
+            if(submit.outstanding()<4 && dice(3)) {
+                Truth now{0,!dice(2),false,!!dice(5)};
+                now.writes=now.names && !dice(3);
+                std::vector<uint64_t> names{p.handle},written;
+                if(now.names)names.push_back(frontHandle);
+                if(dice(2)) {names.push_back(backHandle);written.push_back(backPage);}
+                if(now.writes && now.declared)written.push_back(frontPage);
+                for(uint32_t extra=dice(4);extra;--extra)written.push_back(uint64_t(0x300000000)+4096*dice(6000));
+                now.fence=job(names,written,now.declared?Complete:dice(2)?Partial:None,dice(3));
+                truth.push_back(now);
+            } else if(!p.cp.stepped())p.cp.pass(100000);
+            if(!dice(16))p.retire();
+            uint64_t must=0,may=0;
+            bool open=false;
+            const uint64_t answer=[&] {
+                NativeAdrenoSubmitGuard ring(&submit,NativeAdrenoSubmitLockRing);
+                for(const Truth &job:truth) {
+                    if(submit.line().passedAt(job.fence))continue;
+                    open=true;
+                    if(job.writes)must=job.fence;
+                    if(job.names)may=job.fence;
+                }
+                return blocker(table.get());
+            }();
+            CHECK(answer>=must && (!answer || may));   /* a writer always; only for work that names the buffer */
+            for(const Truth &job:truth)if(job.fence==answer)CHECK(job.names);
+            if(!open)++idle;else if(answer)++refused;else ++beside;
+            truth.erase(std::remove_if(truth.begin(),truth.end(),[&](const Truth &job) {return submit.line().passedAt(job.fence);}),truth.end());
+        }
+        CHECK(idle>100 && refused>1000 && beside>1000);
+        finish();
+    }
+    /* With the lease standing, work submitted later meets it by the same rule. */
+    CHECK(p.vm.beginDisplayLease(surface)==&front);
+    (void)job({p.handle,frontHandle},{backPage},Complete);
+    const uint64_t page=frontPage;
+    const NativeAdrenoSurfaceWrites writes{table.get(),&page,1,true};
+    const NativeAdrenoSubmitBuffer ib[]={{p.handle,SubmitRig::Va,64},{frontHandle,frontVa,64}};
+    uint32_t fence=0,retry=0;
+    CHECK(submit.submit(ib,2,0,&fence,&retry,0,NativeAdrenoRingSourceRender,
+#ifdef ADRENO830_MACOS
+        nullptr,
+#endif
+        nullptr,&writes)==NativeAdrenoSubmitRetry && !fence);
+    p.vm.endDisplayLease(&front);
+    finish();
+    CHECK(!p.vm.unmap(frontHandle) && !p.vm.unmap(backHandle) && !front.release() && !back.release() && !surface->complete());
+    surface->release();
+    NativeAdrenoMemory::setKopt(savedKopt);
 }
 
 void displayLeaseBlocksWriters()
@@ -156,7 +325,8 @@ void retryFields()
         CHECK(name);
         line+=(field?" ":"")+std::string(name)+"="+std::to_string(value);
     }
-    CHECK(line=="transient=10 slot=11 power=12 recovery=13 lease=14 transient_bytes=20 transient_peak=21 limit=22 pressure=2");
+    CHECK(line=="transient=10 slot=11 power=12 recovery=13 lease=14 transient_bytes=20 transient_peak=21 limit=22 pressure=2 "
+        "lease_idle=0 lease_open=0 lease_blocked=0");
     CHECK(!NativeAdrenoSubmitRetryField(info,NativeAdrenoSubmitRetryFields,value));
     /* The shell's own answers (a power transition, a recovery in progress) count through noteRetry. */
     NativeAdrenoSubmit submit;
@@ -519,7 +689,7 @@ void locking()
 
 int main()
 {
-    displayLeaseBlocksWriters();retryFields();transientOverlap();one();refusals();slots();ranges();history();locking();
+    displayLeaseBlocksWriters();displayLeaseBesideWork();retryFields();transientOverlap();one();refusals();slots();ranges();history();locking();
     const unsigned cases=extInflight();
     std::printf("PASS: execbuf over four rings: display lease, transient memory, one submission's words, references and spans, refusals before "
         "any effect, job slots and the bounded retry, teardown waits, whose jobs a ring had, locks; %u in-flight limits\n",cases);
