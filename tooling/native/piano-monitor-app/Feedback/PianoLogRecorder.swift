@@ -37,6 +37,7 @@ struct PianoDiagSources {
   /// What the previous boot left (pstore): root reads it, so piano-state copies it here once a boot.
   var lastConsole = URL(fileURLWithPath: "/Library/Logs/PianoLastConsole.log")
   var sysctl: (String) -> String? = PianoDiagSources.readSysctl
+  var menuInput: () -> String? = PianoDiagSources.readMenuInput
   var run: (String, [String], Int, TimeInterval) -> String = PianoDiagSources.runBounded
   var version = PianoDiagSources.releaseVersion()
 
@@ -47,6 +48,17 @@ struct PianoDiagSources {
     var bytes = [UInt8](repeating: 0, count: length)
     guard sysctlbyname(name, &bytes, &length, nil, 0) == 0 else { return nil }
     return String(decoding: bytes.prefix(length).prefix { $0 != 0 }, as: UTF8.self)
+  }
+
+  /// How touch and the cover's keyboard did in the start menu (docs/uefi-keyboard-input-analysis.md). Only this property:
+  /// others of /chosen name the tablet.
+  static func readMenuInput() -> String? {
+    let chosen = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/chosen")
+    guard chosen != 0 else { return nil }
+    defer { IOObjectRelease(chosen) }
+    guard let data = IORegistryEntryCreateCFProperty(chosen, "piano-menu" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Data else { return nil }
+    let text = String(decoding: data.prefix { $0 != 0 }, as: UTF8.self)
+    return text.isEmpty ? nil : text
   }
 
   static func releaseVersion() -> String {
@@ -269,7 +281,8 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     }
 
     let states = readSysctls()
-    add("sysctls.txt", Self.render(Self.systemSysctls.compactMap { name in sources.sysctl(name).map { (name, $0) } } + states))
+    let menu = sources.menuInput().map { [("piano-menu", $0)] } ?? []
+    add("sysctls.txt", Self.render(Self.systemSysctls.compactMap { name in sources.sysctl(name).map { (name, $0) } } + menu + states))
     for name in ["ring-current.jsonl", "ring-prev-1.jsonl", "ring-prev-2.jsonl"] {
       add(name, Self.tail(sources.logs.appendingPathComponent(name), Self.maxRing))
     }
