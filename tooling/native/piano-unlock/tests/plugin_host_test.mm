@@ -225,6 +225,25 @@ int main() {
         answer(healthy);
         CHECK(invoke() < 1.0 && pump(5, ^{ return gViews == 4; }), "healthy daemon: the UI at once");
         CHECK(pump(6, ^{ return gUiOk.load() > 0; }), "the UI reports itself alive");
+
+        // The window takes keys while another application is the active one, and Escape does not close it
+        NSPanel *page = nil;
+        for (NSWindow *w in NSApp.windows) {
+            if ([NSStringFromClass(w.class) isEqualToString:@"PianoUnlockWindow"]) page = (NSPanel *)w;
+        }
+        CHECK([page isKindOfClass:[NSPanel class]] && (page.styleMask & NSWindowStyleMaskNonactivatingPanel) && page.canBecomeKeyWindow &&
+              !page.becomesKeyOnlyIfNeeded && !page.hidesOnDeactivate, "the window can be the key window of an application that is not active");
+        __block int closed = 0;
+        id closing = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification object:page queue:nil
+                                                                 usingBlock:^(NSNotification *) { ++closed; }];
+        for (NSEventType type : {NSEventTypeKeyDown, NSEventTypeKeyUp}) {
+            [page sendEvent:[NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:page.windowNumber
+                                              context:nil characters:@"\u001b" charactersIgnoringModifiers:@"\u001b" isARepeat:NO keyCode:53]];
+        }
+        [page cancelOperation:nil];
+        (void)pump(0.3, ^{ return false; });
+        CHECK(closed == 0 && page.contentView, "Escape does not close it");
+        [NSNotificationCenter.defaultCenter removeObserver:closing];
         gVerifyPin(@"1234", nil);
         CHECK(pump(5, ^{ return gAllowed == 3; }) && gUser == "alice" && gPassword == "p\"w\x01", "PIN: exact credentials");
 

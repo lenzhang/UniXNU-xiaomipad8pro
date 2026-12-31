@@ -242,7 +242,9 @@ NSRect currentBuiltinDisplayFrame(void) {
 
 } // namespace
 
-@interface PianoUnlockWindow : NSWindow
+// A panel that takes the keyboard without its application being the active one: macOS refuses SecurityAgent's helper the activation
+// while the page comes up, and keys then went nowhere until the first touch (W-486).
+@interface PianoUnlockWindow : NSPanel
 @end
 @implementation PianoUnlockWindow
 - (BOOL)canBecomeKeyWindow { return YES; }
@@ -489,7 +491,7 @@ static OSStatus pianoMechInvoke(AuthorizationMechanismRef inMechanism) {
 
         PianoUnlockWindow *win = [[PianoUnlockWindow alloc]
             initWithContentRect:scrFrame
-                      styleMask:NSWindowStyleMaskBorderless
+                      styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                         backing:NSBackingStoreBuffered
                           defer:NO];
         win.backgroundColor = [NSColor blackColor];
@@ -701,10 +703,10 @@ static OSStatus pianoMechInvoke(AuthorizationMechanismRef inMechanism) {
 
         uint32_t effScale = 0u;
         snapshotLiveScaleMilliAndHz(mainDisp, &effScale, nullptr);
-        pluginLog("UI SHOWN scr=%s rot=%u effScale=%u",
+        pluginLog("UI SHOWN scr=%s rot=%u effScale=%u key=%d active=%d",
                   [NSStringFromRect(scrFrame) UTF8String],
                   readLiveDisplayRotationDeg(mainDisp),
-                  effScale);
+                  effScale, win.keyWindow, NSApp.active);
         } @catch (NSException *ex) {
             pluginLog("UI exception (%s) -> plain password prompt", [[ex reason] UTF8String] ?: "unknown");
             runPlainPasswordPrompt(m, fallbackUser);
