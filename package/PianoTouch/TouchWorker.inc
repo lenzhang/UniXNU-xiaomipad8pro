@@ -217,7 +217,10 @@ uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
     nativeSwitch();
     IOLockUnlock(fScreenLock);
   }
-  if (fMachine.phase == WakePhase::Active && !inputQuiescing()) penStep();
+  // The controller has one command register, and what fDoze waits for may still be in it: the pen's scan (synchronous, setPenScan)
+  // waits for that answer, 110 ms at most. A download comes after quiesce(), which drops it.
+  const bool commandOut = fDoze.pending();
+  if (fMachine.phase == WakePhase::Active && !inputQuiescing() && !commandOut) penStep();
 
   struct Ops {
     PianoTouch &t;
@@ -265,6 +268,7 @@ uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
     if (ack == StormDoze::Ack::failed) __atomic_add_fetch(storm ? &fReDozeErrors : &fIdleErrors, 1u, __ATOMIC_RELAXED);
   }
   if (fDoze.pending()) wakeBy(wait, pass, fDoze.pollMs);
+  else if (commandOut) wait = 0;   // a pen's scan may be due
   penPass(pass);
   if (fQuiet.quiet && !fMatrix->haveReference) matrixSettle(*fMatrix);
   const StallAction stall = fStall.action(liveContact(), pass);

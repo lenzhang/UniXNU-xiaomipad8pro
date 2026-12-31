@@ -333,7 +333,7 @@ static bool bound(IOService *s, const char *uuid) {
 }
 
 enum Scenario { idle, first, darkBoot, drop, storm, midRead, levelHigh, wake, coalesced, lostImage, retry, watchdog, interrupted, late, replace, coverClamshell,
-    dozeTouch, dozeBetween, dozeUnder, dozePen, dozeDeaf, dozeRefused, dozeDark, startupError };
+    dozeTouch, dozeBetween, dozeUnder, dozePen, dozeDeaf, dozeRefused, dozeDark, dozePenBaseline, dozePenMode, dozePenLate, startupError };
 static void replay(Scenario scenario) {
     contactBoosts = 0;
     host_iokit::reset();
@@ -381,7 +381,8 @@ static void replay(Scenario scenario) {
     t.fFrame = static_cast<uint8_t *>(malloc(kMaxFrame));
     if (scenario == startupError) broken = true;
     PianoPenService penService;
-    if (scenario == dozePen) t.fPenService = &penService;
+    if (scenario == dozePen || (scenario >= dozePenBaseline && scenario <= dozePenLate)) t.fPenService = &penService;
+    t.fPenLock = IOLockAlloc();
     auto power = [&](bool lit) {
         panel.setProperty(pianodisplay::kPowerKey, lit);
         panel.messagePropertyChange(pianodisplay::kPowerKey);
@@ -729,12 +730,47 @@ static void replay(Scenario scenario) {
                 finish();
             } else play(ms);
             break;
+        case dozePenBaseline: case dozePenMode: case dozePenLate: {
+            // The pen connects while the baseline (dozePenBaseline) or the mode command waits in the register. The chip takes that command
+            // 60 ms later, or never (dozePenLate).
+            const size_t out = scenario == dozePenBaseline ? 1 : 2;
+            uint8_t &reg = chip.mem[chip.eventBuf() + kEvHostCmd];
+            if (!phase) chip.takeCommands = chip.hostCmds.size() < 3 + out - 1;
+            if (!phase && chip.hostCmds.size() == 3 + out) {
+                ++phase;
+                before = unsigned(clockMs);
+                t.fPenLinks = 1;
+                chip.takeCommands = scenario == dozePenLate;
+            } else if (phase == 1 && scenario != dozePenLate && clockMs >= before + 60) {
+                ++phase;
+                darkIdle = reg == 0xbf && chip.hostCmds.size() == 3 + out;   // still the idle command
+                reg = 0;
+                chip.takeCommands = true;
+            }
+            if (!recovered && t.fPenScan.applied) recovered = unsigned(clockMs);
+            if (clockMs > 9000) {
+                const auto &c = commands;
+                const bool late = scenario == dozePenLate;
+                const unsigned answered = before + (late ? 110 : 60);
+                check(late ? "a pen while the idle mode is never taken: the poll ends, an error, then the pen's scan" :
+                      out == 1 ? "a pen while the baseline command waits: taken first, then the pen's scan, then the idle mode" :
+                                 "a pen while the idle mode waits: taken and acknowledged first, then the pen's scan",
+                      (late || darkIdle) && c.size() == 3 && c[0].cmd == kCmdIdleBaseline && c[out].cmd == kCmdStylus && c[out].value == 1 &&
+                      c[3 - out].cmd == kCmdOpMode && t.fIdleAsks == 1 && t.fIdleAcks == !late && t.fIdleErrors == late &&
+                      recovered >= answered + 35 && recovered <= answered + 105 && t.fQuiet.quiet);
+                finish();
+            }
+            play(ms);
+            break;
+        }
         case startupError: abort();
         }
     };
     try { t.run(); } catch (EndPass &) { stopped = true; }
     assert(stopped == (scenario != startupError));
     t.fPenService = nullptr;
+    IOLockFree(t.fPenLock);
+    t.fPenLock = nullptr;
 #if N52_CURRENT
     t.releaseTouch();
 #else

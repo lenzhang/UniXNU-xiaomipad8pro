@@ -110,6 +110,7 @@ struct ChipModel {
       hostCmds.push_back({in[2], uint16_t(in[4] | in[5] << 8)});
       if (takeCommands) mem[eventBuf() + kEvHostCmd] = 0;   // taken
     }
+    if (a == eventBuf() + kEvHostCmd && v == kPenModelCommand && takeCommands) mem[a] = 0;
     if (a == kBootRdy && v == 1) boot();
   }
   uint32_t crcAt(uint32_t des, uint32_t len)

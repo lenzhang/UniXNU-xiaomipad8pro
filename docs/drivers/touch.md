@@ -516,6 +516,8 @@ alone after 3 s; it has not measured it.
   250 ms later BF01 = 2, on the frame thread; the answer is looked for every 10 ms for 110 ms, never waited for.
 - A point in a frame drops what is left of it, the answer too: nothing of it is on the bus under a finger. A finger that lands after
   BF01 finds an idling controller, as before the first touch.
+- One command at a time in the register (event + 0x50): the pen's scan (BF04) waits until the idle command is answered or its 110 ms
+  are over. The stale-frame path sends only when none waits; a download starts after `quiesce()` has dropped it.
 - Still active afterwards: asked again after 6, 12, 24, 48 s, then once a minute. Quiet, a touch or the display off start it anew.
 - `machdep.piano_touch_native`: `idle_asks` (BF01 sent), `idle_acks` (taken), `idle_errors` (either command not sent or not taken),
   `idle_quiet` (1: the controller announces no stream now). `piano-touch-mode` other than 2 sends nothing.
