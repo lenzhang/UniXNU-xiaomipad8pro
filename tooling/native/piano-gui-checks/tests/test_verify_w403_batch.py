@@ -247,6 +247,29 @@ class Variations(unittest.TestCase):
             self.assertEqual(statuses[step], 'VOID', step)
 
 
+class LaneClock:
+    """Simulated seconds. Each lane of collect() has a time of its own, from the main thread's when the lanes start; the main thread,
+    which joins them, reads the latest. The host's speed is not in it. A lane waits for the others at its first reading, so lanes
+    that do not run at the same time fail here (BrokenBarrierError) and are not counted as if they did."""
+    def __init__(self, lanes):
+        self.main, self.guard = threading.current_thread(), threading.Lock()
+        self.times, self.together = {self.main: 0.0}, threading.Barrier(lanes, timeout=60)
+
+    def __call__(self):
+        me = threading.current_thread()
+        if me is self.main:
+            with self.guard:
+                self.times[me] = max(self.times.values())
+        elif me not in self.times:
+            with self.guard:
+                self.times[me] = self.times[self.main]
+            self.together.wait()
+        return self.times[me]
+
+    def sleep(self, seconds):
+        self.times[threading.current_thread()] += seconds
+
+
 class Limits(unittest.TestCase):
     def test_a_script_cut_off_in_trackpad_mode_puts_direct_touch_back(self):
         pad = mock.MockPad(['slow'])      # each nap takes 3 s: the limit of 4 s falls into mode 1
@@ -261,23 +284,23 @@ class Limits(unittest.TestCase):
             pad.close()
 
     def test_a_tablet_that_hangs_everywhere_stays_in_the_budget(self):
-        scale, order, guard = 50, [], threading.Lock()
+        # Real sleeps at 1/50 used to stand here: they counted 100 ms of a busy runner as 5 s (120.197 s in CI, 2026-12-31).
+        clock, order = LaneClock(len(runner.LANES)), []
 
         class Hanging:
             def step(self, name, timeout):
-                with guard:
-                    order.append(name)
+                order.append(name)
                 if name == 'base':
                     return 0, '@@console\n501\n@@rc console 0\n'
-                time.sleep(timeout / scale)
+                clock.sleep(timeout)
                 return None, ''
 
             def put_clips(self, timeout):
                 return True
 
-        began = time.monotonic()
-        steps, notes, _ = runner.collect(Hanging(), clock=lambda: time.monotonic() * scale)
-        self.assertLess((time.monotonic() - began) * scale, 120)
+        steps, notes, _ = runner.collect(Hanging(), clock=clock)
+        self.assertLessEqual(clock(), runner.BUDGET_S)
+        self.assertGreater(clock(), max(runner.LIMITS.values()))   # the hanging steps were counted
         self.assertEqual(order[-1], 'end')
         self.assertEqual(notes['U6'], 'no time left')
         self.assertEqual({r['status'] for r in runner.grade(steps, notes)}, {'VOID'})
