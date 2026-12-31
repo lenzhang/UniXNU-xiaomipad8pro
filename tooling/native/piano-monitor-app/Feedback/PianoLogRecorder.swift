@@ -119,7 +119,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
   private static let maxRing = 1024 * 1024
   private static let maxEvents = 5
 
-  /// Read-only text states: GPU, its clocks and fences, CPU and heat, display, video, storage, Wi-Fi, Bluetooth, sleep. Named one by one:
+  /// Read-only text states: GPU, its clocks and fences, CPU and heat, display, video, storage, Wi-Fi, Bluetooth, the cover's authentication, sleep. Named one by one:
   /// some machdep.piano_* reads touch registers (piano_dpu_snapshot, piano_sdam_survey) or tell of networks (piano_wifi_join*).
   static let sysctls = [
     "piano_gpu_state", "piano_gpu_limits", "piano_gpu_recovery", "piano_gpu_refusals", "piano_gpu_busy", "piano_gpu_ifpc",
@@ -133,7 +133,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     "piano_wifi_ends", "piano_wifi_conn_monitor", "piano_wifi_sae_state", "piano_wifi_aspm_state", "piano_wifi_reg_11d_state",
     "piano_bt_poll_state", "piano_bt_firmware",
     "piano_audio_spk_state", "piano_audio_mic_route_state", "piano_power_crit_state",
-    "piano_power_charge",
+    "piano_power_charge", "piano_keyboard_auth",
     "piano_sleep", "piano_sleep_sched", "piano_boot_guard", "piano_last_halt", "piano_mem",
   ].map { "machdep." + $0 }
   private static let systemSysctls = ["kern.version", "kern.osversion", "kern.osproductversion", "kern.bootargs", "hw.model"]

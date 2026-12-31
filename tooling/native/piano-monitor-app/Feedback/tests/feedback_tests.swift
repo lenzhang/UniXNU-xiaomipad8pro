@@ -33,11 +33,14 @@ func makePanic(_ text: String) -> String {
   "{\"bug_type\":\"210\"}\n" + String(decoding: try! JSONSerialization.data(withJSONObject: ["build": "macOS 27.3", "panicString": text]), as: UTF8.self)
 }
 
+/// A cover that stopped typing, as PianoKeyboard.cpp authText writes it (no UID, challenge or token is in it).
+private let kCoverAuthState = "auth=1 cover=1 running=1 attached_s=1500 requests=8 first=2 unanswered=8 last_value=0x64 request_s=1020 inits=3 challenges=3 tokens=0 failed=3 stale=0 stage=\"idle\" token_s=-1 keys=412 key_s=1015 touches=0 accel=51234 accel_s=0 service=\"FAILED\" step=load rc=-5 failed_step=5 result=-1442840563 scm=0 bridges=1 image=90112 callbacks=9 rpmb_reads=4 rpmb_writes_refused=0 rpmb_errors=0 token_ms=0"
+
 /// The states and tools of a made-up tablet; what was asked of it is kept.
 final class FakeTablet: @unchecked Sendable {
   private let lock = NSLock()
   private var values: [String: String] = ["kern.bootsessionuuid": "BOOT-1", "kern.osversion": "26C62", "machdep.piano_gpu_recovery": "recoveries 0 replays 0",
-                                          "machdep.piano_last_halt": "clean", "machdep.piano_wifi_ends": "peer 02:00:5e:aa:bb:cc"]  // privacy-scan: ok (made up)
+                                          "machdep.piano_last_halt": "clean", "machdep.piano_keyboard_auth": kCoverAuthState, "machdep.piano_wifi_ends": "peer 02:00:5e:aa:bb:cc"]  // privacy-scan: ok (made up)
   private var commands: [[String]] = []
   subscript(name: String) -> String? {
     get { lock.withLock { values[name] } }
@@ -227,6 +230,7 @@ struct FeedbackTests {
     check(files["repro.txt"]!.contains("recoveries 1") && files["repro.txt"]!.contains("recoveries 2") && files["repro.txt"]!.contains("WeChat-2026"), "what the recording changed")
     let everything = files.map { $0.key + "\n" + $0.value }.joined() + String(decoding: try JSONEncoder().encode(bundle.meta), as: UTF8.self)
     check(files["last-console.txt"]!.contains("link failed"), "keyboard hardware diagnostics stay")
+    check(files["sysctls.txt"]!.contains(kCoverAuthState), "the cover's authentication state is in the bundle, whole")
     check(PianoLogRecorder.logPredicate.contains("/Input Methods/"), "exclude third-party input method processes")
     for secret in secrets + ["9f8e7d6c", "privateInput", "PianoTouchKeyboard", "renamed.ips"] { check(!everything.lowercased().contains(secret.lowercased()), "\(secret) is in the bundle") }
     check(!listing.contains(NSUserName()) && listing.contains(" 0 "), "no owner in the archive")
