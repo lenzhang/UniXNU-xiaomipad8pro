@@ -574,6 +574,7 @@ private:
     static int copyBootArtwork(void *, const OSObject *, IOMemoryMap *, uint64_t offset, uint32_t stride);
     static int decodeBootArtwork(void *, OSObject *, OSObject *, const PianoDpuCompressed &);
     int saveBootArtwork(IOMemoryMap *, uint64_t offset, uint32_t stride);
+    int saveStretched(IOMemoryMap *, uint64_t offset, uint32_t stride, pianodpu::overlay::BaseSize);
     bool ensureBuffers();
     struct ScaledCopy {
         pianodpu::overlay::BaseSize size;
@@ -3688,7 +3689,7 @@ void NativeGopDisplay::dropFailedSwaps_gated(const gophold::Failure &failure)
 bool __attribute__((noinline)) NativeGopDisplay::cursorHoldIndependent(IOMFBSwapIORequest *swap)
 {
     if (fMaxLayers <= 1 || fExternal || fPhysical || !fFlipMode || !fCursorMode || !cursorPlaneEnabled() ||
-        fModeActive || fModeClosing || (fPowerPublished && !fPowerPublishedOn) || fPipe.layers.scaledWidth ||
+        fModeActive || fModeClosing || (fPowerPublished && !fPowerPublishedOn) ||
         !fPipe.layers.surface[0] || fRoles.role(fRoles.baseSlot) != gopcompose::SlotKind::base ||
         fPipe.videoSlot < gopcompose::kLayers || (at<uint32_t>(swap, kSwapDropReasons) & ~8u))
         return false;
@@ -5176,7 +5177,8 @@ void NativeGopDisplay::prepareProgrammed(IOMFBSwapIORequest *swap, uint8_t rawCh
             const auto *bytes = reinterpret_cast<const uint8_t *>(swap);
             memcpy(&src, bytes + kSwapLayerSourceRect, sizeof src);
             memcpy(&dst, bytes + kSwapLayerDestRect, sizeof dst);
-            job.scanoutFullscreen = gopdirect::fullPanel(src) && gopdirect::fullPanel(dst);
+            // A desktop of another size was found to be all of its surface on all of the panel (scaledBase, program_hardware_gated).
+            job.scanoutFullscreen = job.scaledWidth || (gopdirect::fullPanel(src) && gopdirect::fullPanel(dst));
         }
     }
     if (job.video) {
@@ -6058,6 +6060,8 @@ NativeGopDisplay::ScaledResult NativeGopDisplay::runScaledJob(const Job &job)
     if (shown != kPianoDpuFlipShown)
         return fallback(pianoDpuFlipResultName(shown));
     fPanel = {}; // a later panel-sized copy must establish its own damage history
+    OSSafeReleaseNULL(fDirectSurface);   // kept until this flush (keepDirect): its next frame may be leased again
+    fDirectBacking = nullptr;
     if (cursorShown) {
         fCursorX = job.x1;
         fCursorY = job.y1;
@@ -6674,7 +6678,7 @@ void __attribute__((noinline)) NativeGopDisplay::prepareCursorRetry(Job &job)
 
 bool NativeGopDisplay::cursorCanOutliveBase(const Job &job)
 {
-    if (job.kind != Job::kFull || !job.base || !job.overlay || job.video || job.scaledWidth || job.scaledHeight ||
+    if (job.kind != Job::kFull || !job.base || !job.overlay || job.video ||
         (job.overlayChanged && !job.cursorPositionOnly) || !fCursorPlaneShown || !fPanel.cursor.empty())
         return false;
     IOLockLock(fCopyLock);
@@ -6846,6 +6850,12 @@ bool NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
         break;
     }
     if (job.scaledWidth || job.scaledHeight) {
+        // The desktop's own surface is still what the pipes stretch: only the pointer's plane moves over it.
+        if (job.kind == Job::kCursor && !job.refresh && job.overlay && fPanel.flipped && !fScaledPixels && runCursorPosition(job)) {
+            fSwapTimeline->accounting.work.cursorPresented();
+            if (shown) *shown = true;
+            return true;
+        }
         if (cursorPlaneEnabled() && fCursorMode && !job.refresh && (job.overlay || job.overlayChanged || fCursorPlaneShown))
             cursorRefusal(PianoDpuCursorResult::scaled);
         if (!clearCursorPlane()) return false;
@@ -7168,13 +7178,6 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     const bool again = sameBacking && (job.scanoutChanged & 1u);
     if (again && !keepDirect())
         return false;
-    if (fDirectNeedsShadow && !unsupported && !stale && ready) {
-        const auto scaled = runScaledJob(job);
-        if (scaled != ScaledResult::fallback) {
-            if (shown) *shown = scaled == ScaledResult::shown;
-            return scaled == ScaledResult::shown;
-        }
-    }
 
     const bool hardwareCursor = cursorPlaneEnabled() && fCursorMode;
     const bool cursorUpdate = fDirectNeedsShadow && hardwareCursor && !unsupported &&
@@ -7210,7 +7213,9 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
         if (refusal == Reason::none)
             refusal = job.scanoutActive == 3 && !admitCursor ? Reason::cursor :
                       unsupported ? Reason::slotMove : Reason::roles;
-        if (!fScaledPixels && base && job.scanoutFullscreen &&
+        // A packed desktop in the boot framebuffer gives way to a frame through the same scaler; one of the panel's size is composed first.
+        const bool scaledJob = job.scaledWidth || job.scaledHeight;
+        if ((!fScaledPixels || scaledJob) && base && job.scanoutFullscreen &&
             pianodpu::overlay::singleBaseSwap(job.scanoutActive, job.scanoutChanged, admitCursor)) {
             auto &layer = fSwapTimeline->layer;
             layer = {};
@@ -7218,8 +7223,9 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
             s = ioSurfacePackedRgb(base, memory);
             s.fence = ready ? Fence::retired : job.fenced ? Fence::pending : Fence::missing;
             const bool lossless = __atomic_load_n(&gFlipLossless, __ATOMIC_ACQUIRE) != 0;
-            // program_hardware_gated established full native source and destination rectangles.
+            // program_hardware_gated established that all of the desktop is on all of the panel.
             layer.src = layer.dst = {0, 0, kPanelWidth, kPanelHeight};
+            if (scaledJob) layer.src = {0, 0, int32_t(job.scaledWidth), int32_t(job.scaledHeight)};
             layer.color = Color::matchingSdr;
             layer.identityTransform = true;
             if (stale)
@@ -7290,6 +7296,10 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
                         fDirectAwaitingBase = false;
                         fPanel = {};
                         fPanel.flipped = true;
+                        if (fScaledPixels) {   // a return to the boot framebuffer reads the panel's own rows: black, not a packed desktop
+                            clearScanout();
+                            __atomic_store_n(&fScaledPixels, false, __ATOMIC_RELEASE);
+                        }
                         __atomic_add_fetch(&fDirectHits, 1, __ATOMIC_RELAXED);
                         ++fFlips;
                         if (s.fourcc == gopcompose::kFormatBGRALossless)
@@ -7336,6 +7346,17 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     // (tryDirect runs once and the return uses a separate request).
     if (fDirectNeedsShadow && fSwapTimeline->direct.flip.result == kPianoDpuFlipIndeterminate)
         return releasePanelSurface() && leaveDirectUndrawn(job, covered);
+
+    // This picture of a scaled desktop could not be scanned out itself: the scaler takes a packed copy of it.
+    if (fDirectNeedsShadow && job.scaledWidth && !unsupported && !stale && ready && updateRefusal != Reason::lease) {
+        if (!clearCursorPlane())
+            return false;   // the copy carries its own pointer
+        const auto scaled = runScaledJob(job);
+        if (scaled != ScaledResult::fallback) {
+            if (shown) *shown = scaled == ScaledResult::shown;
+            return scaled == ScaledResult::shown;
+        }
+    }
 
     // Outside a direct handoff the normal flip, hardware cursor and copy
     // paths own the frame. A live direct window has to retire through shadow.
@@ -7737,7 +7758,7 @@ uint64_t NativeGopDisplay::cursorWaitSlice(uint64_t &deadline)
 {
     const auto &frame = fSwapTimeline->current;
     if (fExternal || !fCursorPlaneShown || !fPanel.flipped || frame.kind != Job::kFull ||
-        frame.ordered || frame.refresh || frame.video || !frame.overlay || frame.scaledWidth)
+        frame.ordered || frame.refresh || frame.video || !frame.overlay)
         return UINT64_MAX;
     const uint64_t margin = refreshAbsoluteTime(1000000);
     uint64_t now = mach_absolute_time();
@@ -8344,10 +8365,43 @@ int NativeGopDisplay::copyBootArtwork(void *context, const OSObject *surface, IO
         return display->fCopyAnyPicture ? 0 : ENXIO;   // the boot framebuffer is on the panel already
     const auto *iosurface = reinterpret_cast<const IOSurface *>(surface);
     const uint32_t format = ioSurfacePixelFormat(iosurface);
-    if ((format != gopcompose::kFormatBGRA && format != gopcompose::kFormatBGRALossless) ||
-        ioSurfaceWidth(iosurface) != display->fVideo.v_width || ioSurfaceHeight(iosurface) != display->fVideo.v_height)
+    if (format != gopcompose::kFormatBGRA && format != gopcompose::kFormatBGRALossless)
         return ENOTSUP;
+    const pianodpu::overlay::BaseSize size{uint32_t(ioSurfaceWidth(iosurface)), uint32_t(ioSurfaceHeight(iosurface))};
+    if (size.width != display->fVideo.v_width || size.height != display->fVideo.v_height)
+        return display->fCopyAnyPicture && pianodpu::overlay::validBaseSize(size) ? display->saveStretched(map, offset, stride, size)
+                                                                                  : ENOTSUP;
     return display->saveBootArtwork(map, offset, stride);
+}
+
+// A scaled desktop leaves the panel (releasePanelSurface): its picture in the panel's own pixels.
+int __attribute__((noinline)) NativeGopDisplay::saveStretched(IOMemoryMap *map, uint64_t offset, uint32_t stride,
+                                                              pianodpu::overlay::BaseSize size)
+{
+    const uint32_t width = uint32_t(fVideo.v_width), height = uint32_t(fVideo.v_height);
+    const size_t rowBytes = size_t(size.width) * 4;
+    if (!map || !map->getVirtualAddress() || !gopcompose::surfaceRowsFit(map->getLength(), offset, stride, rowBytes, size.height))
+        return ENXIO;
+    if (!ensureBuffers())
+        return ENOMEM;
+    const size_t bytes = gopscale::Stretch::bytes(size.width, width);
+    auto *workspace = static_cast<uint8_t *>(IOMallocData(bytes));
+    if (!workspace)
+        return ENOMEM;
+    const gopcompose::RowSource source{reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) + offset, stride, size.width,
+                                       size.height, gopcompose::kFormatBGRA};
+    if ((map->getMapOptions() & kIOMapCacheMask) == kIOMapCopybackCache)
+        for (uint32_t y = 0; y < size.height; ++y)
+            invalidateForRead(source.bytes + uint64_t(y) * stride, rowBytes);
+    gopscale::Stretch stretch;
+    stretch.init(workspace, source, width, height);
+    for (uint32_t y = 0; y < height; ++y) {
+        stretch.draw(fLine, y, 0, width, source, *fTables);
+        memcpy(fScanout + uint64_t(y) * fVideo.v_rowBytes, fLine, size_t(width) * 4);
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    IOFreeData(workspace, bytes);
+    return 0;
 }
 
 int NativeGopDisplay::saveBootArtwork(IOMemoryMap *map, uint64_t offset, uint32_t stride)
@@ -8535,8 +8589,10 @@ int NativeGopDisplay::shotRead(void *context, const OSObject *surface, IOMemoryM
     uint32_t format = GOP_SHOT_BGRA8;
     if (surface) {
         if (!read->decoded) format = ioSurfacePixelFormat(reinterpret_cast<const IOSurface *>(surface));
-        if (format != GOP_SHOT_BGRA8 && format != GOP_SHOT_BGA)
-            return ENOTSUP;
+        const auto *shown = reinterpret_cast<const IOSurface *>(surface);
+        if ((format != GOP_SHOT_BGRA8 && format != GOP_SHOT_BGA) ||
+            (!read->decoded && (ioSurfaceWidth(shown) != GOP_SHOT_WIDTH || ioSurfaceHeight(shown) != GOP_SHOT_HEIGHT)))
+            return ENOTSUP;   // a scaled desktop has no picture of the shot's size, scanned out or packed (shotCheckLocked)
     } else {
         if (display->fVideo.v_width != GOP_SHOT_WIDTH || display->fVideo.v_height != GOP_SHOT_HEIGHT ||
             display->fVideo.v_rowBytes > UINT16_MAX)

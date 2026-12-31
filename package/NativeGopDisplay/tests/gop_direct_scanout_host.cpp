@@ -637,6 +637,52 @@ static void scaledSwapSnapshots()
   assert(pipe.forcedRefreshJob(&slot.job) && !slot.job.scaledWidth && !slot.job.scaledHeight);
 }
 
+// The desktops System Settings offers beside the panel's own, as WindowServer draws them: rows, padded to 64 bytes.
+static constexpr Layer scaledDesktop(uint32_t w, uint32_t h)
+{
+  Layer l = fullscreen();
+  l.surface.width = w;
+  l.surface.height = h;
+  l.surface.rowBytes = (w * 4 + 63) & ~63u;
+  l.surface.allocation = l.surface.rowBytes * h;
+  l.src = {0, 0, int32_t(w), int32_t(h)};
+  return l;
+}
+static void scaledDesktopHandoff()
+{
+  for (const auto size : {dpu::BaseSize{3600, 2403}, {2800, 1869}, {2400, 1602}, {2000, 1335}}) {
+    const Layer good = scaledDesktop(size.width, size.height);
+    const auto ask = [](const Layer &l) { return compositorHandoff(true, 3, 1, l, true, true); };
+    assert(ask(good) == Reason::none && validatePixels(good, true) == Reason::none);
+    assert(validatePixels(good, false) == Reason::geometry);   // never an overlay
+    Layer l = good; l.surface.fourcc = gopcompose::kFormatBGRALossless; l.surface.planes = 1;
+    assert(ask(l) == Reason::none);                            // rows under CA's lossless tag
+    l.surface.layout = Layout::compressed;
+    assert(ask(l) == Reason::format);
+    l = good; l.surface.fourcc = gopcompose::kFormatRGhA; l.surface.bytesPerElement = 8;
+    assert(ask(l) == Reason::format);
+    l = good; l.src.w -= 2;
+    assert(ask(l) == Reason::geometry);                        // a part of it
+    l = good; l.dst.x = 2; l.dst.w -= 2;
+    assert(ask(l) == Reason::geometry);                        // on a part of the panel
+    l = good; l.surface.allocation--;
+    assert(ask(l) == Reason::bounds);
+    l = good; l.surface.rowBytes += 4;
+    assert(ask(l) == Reason::bounds);
+    l = good; l.surface.allocation = pianodpu::smmu::kWideBytes;   // its guard pages
+    assert(ask(l) == Reason::bounds);
+    l = good; l.surface.fence = Fence::pending;
+    assert(ask(l) == Reason::pendingFence);
+  }
+  // 3600x2403 is larger than a window of the panel's own frames, which keep their limit.
+  assert(scaledDesktop(3600, 2403).surface.allocation > pianodpu::smmu::kSlotBytes);
+  Layer own = fullscreen();
+  own.surface.allocation = pianodpu::smmu::kSlotBytes;
+  assert(validatePixels(own, true) == Reason::bounds);
+  // Beyond the scaler's ratios.
+  assert(validatePixels(scaledDesktop(13000, 534), true) == Reason::geometry);
+}
+
 static void scaledCopyKeepsSourceEdges()
 {
   using namespace gopcompose;
@@ -756,7 +802,7 @@ static void yuvSurfaces()
   // Every existing call keeps its behaviour: the default refuses the video, multi-plane BGRA, and the live handoff never admits it.
   static_assert(validatePixels(v, true) != Reason::none && validate(v, true) != Reason::none);
   assert(compositorHandoff(true, 1, 1, v) != Reason::none);
-  refusal(admit(Layers{{v}}, single, panel), Reason::geometry);
+  refusal(admit(Layers{{v}}, single, panel), Reason::format);   // a size the scaler takes, but not its pixels
   Layer twoPlane = fullscreen();
   twoPlane.surface.planes = 2;
   assert(validatePixels(twoPlane, true) == Reason::format && validatePixels(twoPlane, true, true) == Reason::format);
@@ -839,6 +885,7 @@ int main()
   windowServerLosslessLayout();
   desktopUbwcGuard();
   scaledSwapSnapshots();
+  scaledDesktopHandoff();
   scaledCopyKeepsSourceEdges();
   idleWatchdogRecovery();
   yuvSurfaces();

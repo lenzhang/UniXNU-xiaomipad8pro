@@ -20,6 +20,7 @@ SOURCES = ['uint32_t traceID', 'uint8_t traceCursorOp', 'static gopdirect::Layou
            'static bool ioSurfaceUbwcInitialized', 'static gopdirect::Surface ioSurfacePackedRgb', 'static gopbootcover::Picture bootPicture',
            'static PackedRows __attribute__((noinline)) readPackedRows', 'static OSObject *decodeFrame', 'template <class Read>\nstatic int readDecoded']
 METHODS = [N + 'scaleCursor', N + 'compressedFlip', N + 'openDecoded', 'void NativeGopDisplay::dropDecoded', 'int NativeGopDisplay::saveBootArtwork',
+           'int __attribute__((noinline)) NativeGopDisplay::saveStretched',
            'int NativeGopDisplay::decodeBootArtwork', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip', 'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph',
            'void NativeGopDisplay::recordCursor', 'void NativeGopDisplay::recordLatch', 'void NativeGopDisplay::traceFence', V + 'traceShown', V + 'traceVsync', 'void NativeGopDisplay::invalidateCursorHoldImage',
            N + 'runCursorPosition', V + 'prepareCursorRetry', 'bool NativeGopDisplay::cursorCanOutliveBase',

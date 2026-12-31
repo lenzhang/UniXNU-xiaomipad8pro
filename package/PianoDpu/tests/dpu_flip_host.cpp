@@ -7303,8 +7303,17 @@ static void testScaledDirectReturns()
     }
     CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);   // straight over the packed one
     checkScaledPipes(r, a, size);
-    // An ordinary frame of the panel's own size over a kept one.
+    // The lease ends with the frame on the panel, as the display does it before a packed one (NativeGopDisplay::keepDirect). Once
+    // that one is shown, the frame's surface is its producer's, and may be leased again.
     PianoDpuFlipRequest keep{};
+    CHECK(r.f.keepDirect(keep) == kPianoDpuFlipShown && !r.f.directBusy() && r.dpu.act(0, kSrc0Addr) != kSplash);
+    checkScaledPipes(r, a, size);
+    CHECK(r.f.requestScale(packed, true) == kPianoDpuFlipShown);
+    checkScaledPipes(r, a, size);
+    CHECK(r.f.requestScale(packed, false) == kPianoDpuFlipShown && r.dpu.act(0, kSrc0Addr) == kSplash && !r.f.current.surface);
+    CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown);
+    checkScaledPipes(r, a, size);
+    // An ordinary frame of the panel's own size over a kept one.
     CHECK(r.f.keepDirect(keep) == kPianoDpuFlipShown);
     FakeSurface native(0x8e3000000ull, 12800ull * 2136);
     auto rows = req(&native);

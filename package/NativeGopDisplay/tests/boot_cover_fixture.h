@@ -2,6 +2,7 @@
 #pragma once
 #include "../GopBootCover.h"
 #include "../GopCompose.h"
+#include "../../PianoDpu/DpuOverlayPlan.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
 #include <algorithm>
 #include <cassert>
@@ -87,6 +88,7 @@ public:
     static int copyBootArtwork(void *, const OSObject *, IOMemoryMap *, uint64_t, uint32_t);
     static int decodeBootArtwork(void *, OSObject *, OSObject *, const PianoDpuCompressed &) { std::abort(); }   // linear artwork here
     int saveBootArtwork(IOMemoryMap *, uint64_t, uint32_t);
+    int saveStretched(IOMemoryMap *, uint64_t, uint32_t, pianodpu::overlay::BaseSize) { std::abort(); }   // the panel's own size here
     bool fCopyAnyPicture = false;
 };
 

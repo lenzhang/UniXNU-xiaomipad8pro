@@ -26,10 +26,12 @@
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 goptiles::Desktop goptiles::desktop;
@@ -144,6 +146,8 @@ uint64_t mach_absolute_time() { return clockUs; }
 uint64_t mach_continuous_time() { return clockUs + 500; }
 uint64_t ticketNowUs() { return clockUs; }
 void invalidateForRead(const uint8_t *, uint64_t) {}
+void *IOMallocData(size_t bytes) { return std::malloc(bytes); }
+void IOFreeData(void *p, size_t) { std::free(p); }
 constexpr int kIOReturnSuccess = 0, kIOReturnUnsupported = 1, kIOReturnOffline = 2;
 using IOReturn = int;
 class OSSymbol {};
@@ -220,6 +224,7 @@ struct DpuModel {   // PianoDpu's DMA4 answer: a flush per shown request, a move
   unsigned keptFrames = 0;     // leases ended with their frame left on the panel
   bool uncertain = false;      // a direct flush had no answer: only the shadow settles it
   bool holdDirect = false, stallShadow = false;
+  uint32_t refuseDirect = 0;   // PianoDpu's answer to the next direct frame
   unsigned scanoutReads = 0, bootFlips = 0;
 #ifdef GOP_FRAME_REPLAY
 #include "frame_replay_dpu.inc"
@@ -391,13 +396,31 @@ struct NativeGopDisplay {
   struct SurfaceMap { IOSurface *surface = nullptr; } fSurfaceMaps[1];
   unsigned copies = 0, legacy = 0;
   enum class ScaledResult { fallback, retry, shown };
-  ScaledResult runScaledJob(const Job &) { return ScaledResult::fallback; }
+  // The packed copy of a scaled desktop, through the same scaler. Off: a scene without it.
+  bool scalerTakes = false;
+  unsigned packed = 0;
+  ScaledResult runScaledJob(const Job &job)
+  {
+    if (!scalerTakes || !job.scaledWidth) return ScaledResult::fallback;
+    if (!keepDirect()) return ScaledResult::retry;
+    assert(!dpu.lease && !fCursorPlaneShown);
+    ++packed;
+    std::memset(fScanout, 0x5a, size_t(fVideo.v_rowBytes) * fVideo.v_height);
+    fScaledPixels = true;
+    dpu.base = nullptr;
+    dpu.visible = false;
+    OSSafeReleaseNULL(fDirectSurface);
+    fDirectBacking = nullptr;
+    fPanel = {};
+    fUnfinished = false;
+    return ScaledResult::shown;
+  }
   int scaleRecovery(PianoDpuScaleRecovery what)
   {
     return what == PianoDpuScaleRecovery::status ? kIOReturnSuccess : kIOReturnUnsupported;
   }
   void testDeferredAcquire();
-  bool restoreScaled() { return true; }
+  bool restoreScaled() { fScaledPixels = false; return true; }
   void dropSurfaceMap(SurfaceMap &entry) { entry = {}; }
   bool readDirectFence(pianodisplay::Fence &out) { out = producer; return true; }
   bool panelFenceReady();
@@ -478,6 +501,16 @@ struct NativeGopDisplay {
   static int copyBootArtwork(void *, const OSObject *, IOMemoryMap *, uint64_t, uint32_t);
   static int decodeBootArtwork(void *, OSObject *, OSObject *, const PianoDpuCompressed &);
   int saveBootArtwork(IOMemoryMap *, uint64_t, uint32_t);
+  int saveStretched(IOMemoryMap *, uint64_t, uint32_t, pianodpu::overlay::BaseSize);
+  std::vector<uint32_t> line;
+  uint32_t *fLine = nullptr;
+  gopcompose::Tables tables, *fTables = &tables;
+  bool ensureBuffers()
+  {
+    line.resize(fVideo.v_width);
+    fLine = line.data();
+    return true;
+  }
 #ifndef GOP_FRAME_REPLAY
   bool drawJob(const Job &job, bool, bool *flipped, bool *shown)
   {
@@ -510,8 +543,10 @@ struct NativeGopDisplay {
     if (request.flip.surface) {
       assert(request.activeSlots == 1 || request.activeSlots == 3);
       assert((request.activeSlots == 3) == bool(cursor));
-      assert(request.flip.width == 3200 && request.flip.height == 2136 &&
+      const auto *frame = static_cast<const IOSurface *>(request.flip.surface);
+      assert(request.flip.width == frame->width && request.flip.height == frame->height &&
              request.flip.format == (request.plane.modifier ? gopcompose::kFormatBGRALossless : gopcompose::kFormatBGRA));
+      if (dpu.refuseDirect) return request.flip.result = std::exchange(dpu.refuseDirect, 0u);   // nothing on the panel changed
       if (cursor) {
         if (cursor->glyph.width > 512 || cursor->glyph.height > 512) {
           cursor->result = PianoDpuCursorResult::size;

@@ -31,7 +31,8 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'void __attribute__((noinline)) NativeGopDisplay::clearScanout(',
            'bool NativeGopDisplay::panelFenceReady(', 'void NativeGopDisplay::noteJobFence(', 'bool NativeGopDisplay::runJob(',
            'static gopbootcover::Picture bootPicture(', 'int NativeGopDisplay::copyBootArtwork(',
-           'int NativeGopDisplay::saveBootArtwork(', 'int NativeGopDisplay::decodeBootArtwork(',
+           'int NativeGopDisplay::saveBootArtwork(', 'int __attribute__((noinline)) NativeGopDisplay::saveStretched(',
+           'int NativeGopDisplay::decodeBootArtwork(',
            'bool NativeGopDisplay::coverBootSwap(',
            'bool NativeGopDisplay::directProducerReady(', 'bool NativeGopDisplay::directSourcesCurrent(',
            'void __attribute__((noinline)) NativeGopDisplay::recordDirectLeaseFailure(',
@@ -240,7 +241,7 @@ static void directLeaseDiagnostics()
   std::istringstream old("hits fallbacks flip-withheld-uncovered disabled layers roles z-order detach geometry color format "
     "bounds missing-fence pending-fence visibility hardware in-flight serial cursor slot-move seed lease "
     "dpu-off dpu-format dpu-planes dpu-size dpu-stride dpu-align dpu-memory dpu-slots dpu-clean dpu-latch dpu-fault "
-    "dpu-underrun dpu-version dpu-paused dpu-plan dpu-fence dpu-stale dpu-indeterminate dpu-cursor");
+    "dpu-underrun dpu-version dpu-paused dpu-plan dpu-fence dpu-stale dpu-indeterminate dpu-cursor dpu-scale");
   std::string word;
   while (old >> word)
     field(word);
@@ -536,6 +537,117 @@ static void directDesktopWithCursor()
   assert(d.runDirectJob(job, true, true, flipped, nullptr));
   assert(d.dpu.shadowFrames == 1 && d.dpu.keptFrames == 1 && d.dpu.base == &a && !a.lease.refs && !d.fDirectNeedsShadow);   // the frame stays
   std::puts("NativeGopDisplay direct cursor: 3 leased desktop hits, cursor=0 for valid glyphs, move/hide and both lease owners retired");
+}
+
+// A desktop of another size than the panel (150 % and so on): its own surface on the pipes, the pointer on its plane.
+static void scaledDesktopDirect()
+{
+  constexpr uint32_t kPitch = 12800, kRows = 2136;
+  const auto geometryRefused = unsigned(gopdirect::Reason::geometry), formatRefused = unsigned(gopdirect::Reason::format);
+  for (const auto [w, h] : {std::pair{3600u, 2403u}, {2800u, 1869u}, {2400u, 1602u}, {2000u, 1335u}}) {
+    const uint64_t pitch = (w * 4 + 63) & ~63u;
+    std::vector<uint8_t> image(pitch * h), boot(size_t(kPitch) * kRows, 0x77);
+    for (uint32_t y = 0; y < h; ++y)
+      for (uint32_t x = 0; x < w; ++x) {
+        const uint32_t p = 0xff000020u | (x * 255 / (w - 1)) << 16 | (y * 255 / (h - 1)) << 8;
+        std::memcpy(image.data() + y * pitch + x * 4, &p, 4);
+      }
+    IOSurface a{.width = w, .height = h, .rowBytes = pitch, .memory = {image.size(), image.data()}}, b = a, c = a, arrow;
+    NativeGopDisplay d;
+    IOLock lock;
+    d.fCopyLock = &lock;
+    d.fDirectEnabled = d.scalerTakes = true;
+    d.fScanout = boot.data();
+    d.tables.init();
+    const auto black = [&] { return std::all_of(boot.begin(), boot.end(), [](uint8_t v) { return !v; }); };
+    Job job{};
+    bool flipped = false, shown = false;
+    const auto frame = [&](IOSurface &base, int32_t x) {
+      job = {};
+      job.kind = Job::kFull;
+      job.serial = d.fDirectLastAttempt + 1;
+      job.base = &base;
+      job.overlay = &arrow;
+      job.x1 = x;
+      job.y1 = 40;
+      job.fence = 1;
+      job.scaledWidth = w;
+      job.scaledHeight = h;
+      job.flip = job.fenced = job.scanoutFamilyReady = job.scanoutFullscreen = job.overlayChanged = true;
+      job.scanoutActive = job.scanoutChanged = 3;
+      job.scanout[0] = {d.producer, &base.memory, base.seed};
+      job.scanout[1] = {d.producer, &arrow.memory, arrow.seed};
+      flipped = shown = false;
+    };
+    const auto move = [&](int32_t x) {
+      ++job.serial;
+      job.kind = Job::kCursor;
+      job.scanoutChanged = 2;
+      job.scanoutFullscreen = false;
+      job.x1 = x;
+      flipped = shown = false;
+    };
+    const auto run = [&] { return d.runDirectJob(job, true, true, flipped, &shown); };
+
+    // One picture after another, and the pointer between them.
+    frame(a, 1577);
+    assert(run() && flipped && shown && d.dpu.base == &a && d.dpu.x == 1577 && d.dpu.visible && a.lease.refs == 2);
+    assert(d.dpu.scanned.format == kFormatBGRA && d.dpu.scanned.rowBytes == pitch && !d.dpu.scanned.plane.modifier);
+    move(1701);
+    assert(run() && !flipped && shown && d.dpu.x == 1701 && d.dpu.base == &a && d.fPlaneMoves == 1);
+    frame(b, 1702);
+    assert(run() && flipped && d.dpu.base == &b && !a.lease.refs && d.fDirectHits == 2 && !d.packed && !d.copies && !d.fDirectFallbacks);
+
+    // PianoDpu refuses one: that one is packed and says why, the next one is on the pipes again.
+    frame(a, 1703);
+    d.dpu.refuseDirect = kPianoDpuFlipScale;
+    assert(run() && !flipped && shown && d.packed == 1 && !b.lease.refs && !a.lease.refs && d.fScaledPixels && !d.fCursorPlaneShown);
+    assert(d.fDirectDpuRefused[kPianoDpuFlipScale] == 1 && d.fDirectFallbacks == 1 && d.fDirectHits == 2 && !d.copies);
+    move(1704);
+    assert(run() && shown && d.packed == 2 && !d.dpu.base);   // no surface on the pipes: the copy again, with the pointer
+    frame(b, 1705);
+    assert(run() && flipped && d.dpu.base == &b && d.dpu.visible && !d.fScaledPixels && d.fDirectHits == 3 && d.packed == 2);
+    assert(black() && "a revert reads the boot framebuffer in the panel's own rows");
+
+    // Other pixels than the scaler reads, and a part of the panel: packed, under their own names.
+    frame(a, 1706);
+    a.format = 'RGhA';
+    assert(run() && d.packed == 3 && d.fDirectRefused[formatRefused] == 1);
+    a.format = kFormatBGRA;
+    frame(a, 1707);
+    assert(run() && flipped && d.fDirectHits == 4 && !d.fDirectRefused[geometryRefused]);
+
+    // A change of the rate: the lease ends and the frame stays, the pointer still moves on its plane, the next frame is direct.
+    assert(d.keepDirect() && d.dpu.base == &a && !a.lease.refs && d.fPanel.flipped);
+    move(1800);
+    job.scanout[0].seed = a.seed;
+    assert(run() && shown && !flipped && d.dpu.x == 1800 && d.dpu.base == &a && d.packed == 3);
+    d.fRefreshPolicy = kRefreshOff;
+    frame(c, 1801);
+    assert(run() && flipped && d.dpu.base == &c && d.fDirectHits == 5 && d.packed == 3);
+
+    // A frame the GPU has not finished: its producer gets the surface on the panel back, whose picture stays, in the panel's pixels.
+    assert(d.releasePanelSurface() && !c.lease.refs && !d.dpu.base && !d.fPanel.flipped);
+    for (uint32_t y : {0u, 700u, 1400u, kRows - 1})
+      for (uint32_t x : {0u, 1599u, 1600u, 3199u}) {
+        const uint8_t *p = boot.data() + size_t(y) * kPitch + x * 4;
+        assert(std::abs(int(p[2]) - int(x * 255 / 3199)) <= 2 && std::abs(int(p[1]) - int(y * 255 / (kRows - 1))) <= 2 && p[0] == 0x20);
+      }
+    d.fDirectAwaitingBase = false;
+    // The desktop goes back to the panel's own size while a packed one is shown: composed once, then direct.
+    d.fScaledPixels = true;
+    IOSurface own{.width = 3200, .height = 2136, .rowBytes = kPitch, .memory = {size_t(kPitch) * kRows}};
+    frame(own, 1802);
+    job.scaledWidth = job.scaledHeight = 0;
+    const auto hits = d.fDirectHits;
+    assert(run() && d.fDirectHits == hits);
+    d.fScaledPixels = false;
+    frame(own, 1803);
+    job.scaledWidth = job.scaledHeight = 0;
+    assert(run() && flipped && d.fDirectHits == hits + 1 && d.dpu.base == &own);
+    assert(d.restoreDirect());
+  }
+  std::puts("NativeGopDisplay scaled desktops: 4 sizes direct with the pointer's plane, one refused frame packed and back, rate change, unfinished frame");
 }
 
 static void directBootCover()
@@ -880,6 +992,7 @@ int main()
   discardedWriterTakesNoLease();
   shadowFallbackInvalidatesHeldCursor();
   directDesktopWithCursor();
+  scaledDesktopDirect();
   directBootCover();
   windowServerLosslessDesktop();
   NativeGopDisplay d;

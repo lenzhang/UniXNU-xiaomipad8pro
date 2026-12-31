@@ -124,6 +124,7 @@ struct NativeGopDisplay {
         gopcompose::ScanoutSource sources[2] = {};
         gopcompose::VideoInput underlay[gopcompose::kLayers];
         gopbootcover::State bootCover;
+        struct { struct { void cursorPresented() {} } work; } accounting;
         uint64_t acquiredFence = 0, needFence = 0;
         bool needFenceExact = false, needStrictFence = false, frameHeld = false, conversionStale = false;   // conversionStale: --revision
         gopvideo::Image videoPixels;
@@ -206,6 +207,7 @@ struct NativeGopDisplay {
     bool clearCursorPlane() { return true; }
     bool cursorPlaneEnabled() { return false; }
     bool cursorCanOutliveBase(const Job &) { return false; }
+    bool runCursorPosition(const Job &) { std::abort(); }
     void invalidateCursorHoldImage() {}
     void cursorRefusal(PianoDpuCursorResult) {}
     unsigned fCursorMode = 1;

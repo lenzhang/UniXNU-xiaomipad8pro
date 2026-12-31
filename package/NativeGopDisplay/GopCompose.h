@@ -697,10 +697,9 @@ inline bool takeJob(Slot &slot, Busy &busy, Job *job)
 inline bool waitingCursor(const Slot &slot, const Job &frame, Job &move)
 {
   if (frame.kind != Job::kFull || !frame.base || !frame.overlay || frame.video ||
-      frame.refresh || frame.ordered || frame.scaledWidth || frame.scaledHeight) return false;
+      frame.refresh || frame.ordered) return false;
   const Job &next = slot.busy && slot.job.overlayChanged ? slot.job : frame;
-  if (!next.overlayChanged || !next.overlay || next.ordered || next.video || next.scaledWidth || next.scaledHeight)
-    return false;
+  if (!next.overlayChanged || !next.overlay || next.ordered || next.video) return false;
   move = next;
   move.serial = next.cursorSerial;
   move.kind = Job::kCursor;

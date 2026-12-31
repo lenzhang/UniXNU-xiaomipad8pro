@@ -204,15 +204,18 @@ constexpr Reason validatePixels(const Layer &l, bool base, bool allowYuv = false
 {
   if (allowYuv && yuvFourcc(l.surface.fourcc)) return validateYuvPixels(l, base);
   const Surface &s = l.surface;
-  if (!l.identityTransform || !dpu::valid(geometry(l)) ||
-      (base && (!fullPanel(l.src) || s.width != kPanelWidth || s.height != kPanelHeight)))
+  // The base is a whole desktop on the whole panel: one to one, or of a size the pipes' scaler takes there.
+  const auto size = scaledBase(l.src, l.dst, s.width, s.height);
+  const bool scaled = base && size.scaled() && dpu::validBaseSize(size);
+  if (!l.identityTransform || (!scaled && (!dpu::valid(geometry(l)) ||
+      (base && (!fullPanel(l.src) || s.width != kPanelWidth || s.height != kPanelHeight)))))
     return Reason::geometry;
   if (l.color != Color::matchingSdr) return Reason::color;
-  if (!bgraFetchFormat(s)) return Reason::format;
+  if (!bgraFetchFormat(s) || (scaled && s.ubwc.compressed())) return Reason::format;   // the scaler reads rows (PianoDpu's plan)
 
-  // Same 64-byte pitch/offset policy and guarded 32 MiB window as the current flip.
+  // Same 64-byte pitch/offset policy and guarded window as the current flip: 32 MiB, PianoDpu's wide view for a scaled desktop.
   constexpr uint64_t guardGranule = 4096;
-  constexpr uint64_t window = pianodpu::smmu::kSlotBytes - pianodpu::smmu::kGuardPages * guardGranule;
+  const uint64_t window = (scaled ? pianodpu::smmu::kWideBytes : pianodpu::smmu::kSlotBytes) - pianodpu::smmu::kGuardPages * guardGranule;
   const uint64_t rowPixels = uint64_t(s.width) * 4;
   if (s.ubwc.compressed()) {
     if (!base) return Reason::format;   // only the VIG pair decodes

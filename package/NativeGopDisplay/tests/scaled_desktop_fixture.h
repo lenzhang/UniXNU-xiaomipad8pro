@@ -75,6 +75,7 @@ void *IOMalloc(size_t bytes) { void *p = std::malloc(bytes); allocated[p] = byte
 void *IOMallocData(size_t bytes) { return IOMalloc(bytes); }
 void IOFree(void *p, size_t bytes) { assert(allocated.at(p) == bytes); allocated.erase(p); std::free(p); }
 void IOFreeData(void *p, size_t bytes) { IOFree(p, bytes); }
+template <class T> void OSSafeReleaseNULL(T *&object) { object = nullptr; }
 uint32_t gCopyThreads = 3;
 uint64_t gFlipWithheldUncovered = 0;
 struct { uint32_t swapID = 0; } gFlipTraceJob;
@@ -183,6 +184,7 @@ struct NativeGopDisplay {
 
     gopcompose::PanelState fPanel;
     gopcompose::Tables *fTables = nullptr;
+    IOMemoryDescriptor *fDirectSurface = nullptr, *fDirectBacking = nullptr;   // no lease here
     struct { uint64_t v_width = kWidth, v_height = kHeight, v_rowBytes = kStride; } fVideo;
     IOMemoryMap native{splash.data(), uint64_t(kStride) * kHeight}, *fScanoutMap = &native, *fScaledMap = nullptr;
     uint64_t fVideoPhys = pianodpu::kSplash;
@@ -228,6 +230,7 @@ struct NativeGopDisplay {
     bool clearCursorPlane() { return true; }
     bool cursorPlaneEnabled() { return false; }
     bool cursorCanOutliveBase(const Job &) { return false; }
+    bool runCursorPosition(const Job &) { std::abort(); }   // no surface of a scaled desktop is on the pipes here
     void invalidateCursorHoldImage() {}
     void cursorRefusal(PianoDpuCursorResult) {}
     bool presentationOnline() const { return true; }
