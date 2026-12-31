@@ -201,6 +201,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     }
     btn.target = self;
     btn.action = @selector(togglePopover:);
+    btn.accessibilityIdentifier = @"bar.monitor";
     [btn sendActionOn:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)];
 
     self.popover = [[NSPopover alloc] init];
@@ -218,6 +219,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     NSMenuItem *(^add)(NSString *, SEL, NSString *) = ^NSMenuItem *(NSString *title, SEL action, NSString *key) {
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:key];
         item.target = self;
+        item.accessibilityIdentifier = [@"menu." stringByAppendingString:[NSStringFromSelector(action) stringByReplacingOccurrencesOfString:@":" withString:@""]];
         [self.moreMenu addItem:item];
         return item;
     };
@@ -252,6 +254,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
             item.button.toolTip = control.label;
             item.button.target = control;
             item.button.action = @selector(toggle);
+            item.button.accessibilityIdentifier = [@"bar.control." stringByAppendingString:control.identifier];
             _controlItems[control.identifier] = item;
         } else if (!wanted && item) {
             [[NSStatusBar systemStatusBar] removeStatusItem:item];
@@ -599,12 +602,23 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [self prefsChanged];
 }
 
+// A dialog and its buttons, in their order, are found by these names (piano-gui-checks/verify_monitor_controls.py).
+static void nameDialog(NSAlert *alert, NSString *name, NSArray<NSString *> *buttons) {
+    alert.window.accessibilityIdentifier = [@"dialog." stringByAppendingString:name];
+    [buttons enumerateObjectsUsingBlock:^(NSString *button, NSUInteger i, BOOL *stop) {
+        *stop = i + 1 >= alert.buttons.count;
+        if (i < alert.buttons.count) alert.buttons[i].accessibilityIdentifier = [NSString stringWithFormat:@"%@.%@", name, button];
+    }];
+}
+
 - (void)showAlert:(NSString *)title text:(NSString *)text {
     if (self.popover.shown) [self.popover performClose:nil];
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleWarning;
     alert.messageText = title;
     alert.informativeText = text ?: @"";
+    [alert layout];   // makes its OK button
+    nameDialog(alert, @"message", @[ @"ok" ]);
     [NSApp activateIgnoringOtherApps:YES];
     [alert runModal];
 }
@@ -649,6 +663,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     }
     [alert addButtonWithTitle:L(@"switch.cancelButton")];
     if (target.presentKey) [alert addButtonWithTitle:[NSString stringWithFormat:L(@"switch.default"), target.label]];
+    nameDialog(alert, @"boot", target.presentKey ? @[ @"once", @"cancel", @"default" ] : @[ @"once", @"cancel" ]);
     [NSApp activateIgnoringOtherApps:YES];
     NSModalResponse response = [alert runModal];
     if (response != NSAlertFirstButtonReturn && response != NSAlertThirdButtonReturn) return;
@@ -750,6 +765,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     alert.informativeText = question[1];
     [alert addButtonWithTitle:question[2]];
     [alert addButtonWithTitle:L(@"switch.cancelButton")];
+    nameDialog(alert, @"upgrade", @[ @"start", @"cancel" ]);
     int sharedGib = 0;
     BOOL defaultKeepShared = YES;
     NSButton *keepSharedBox = nil;
@@ -757,6 +773,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         NSString *cbTitle = [NSString stringWithFormat:L(@"upgrade.keepSharedCheckbox"), sharedGib];
         keepSharedBox = [NSButton checkboxWithTitle:cbTitle target:nil action:nil];
         keepSharedBox.state = defaultKeepShared ? NSControlStateValueOn : NSControlStateValueOff;
+        keepSharedBox.accessibilityIdentifier = @"upgrade.keepShared";
         [keepSharedBox sizeToFit];
         alert.accessoryView = keepSharedBox;
     }
@@ -784,6 +801,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         fallback.informativeText = [NSString stringWithFormat:L(@"upgrade.stageFailedBody"), stageErr ?: @""];
         [fallback addButtonWithTitle:L(@"upgrade.stageFallbackBtn")];
         [fallback addButtonWithTitle:L(@"switch.cancelButton")];
+        nameDialog(fallback, @"stageFailed", @[ @"restart", @"cancel" ]);
         [NSApp activateIgnoringOtherApps:YES];
         if ([fallback runModal] == NSAlertFirstButtonReturn) {
             NSString *err = [strongSelf.services performMaintUpgrade];

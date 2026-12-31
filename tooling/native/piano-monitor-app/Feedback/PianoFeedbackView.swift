@@ -162,18 +162,21 @@ struct PianoFeedbackView: View {
           }
           .buttonStyle(.plain)
           .accessibilityAddTraits(model.category == item ? .isSelected : [])
+          .accessibilityIdentifier("feedback.category.\(item.rawValue)")
         }
       }
       TextField(PianoL10n.s(en: "What happened? One sentence is enough", zh: "发生了什么？一句话就够"), text: $model.note, axis: .vertical).lineLimit(2...5)
+        .accessibilityIdentifier("feedback.note")
       TextField(PianoL10n.s(en: "Nickname, so we can reach you (optional)", zh: "联系昵称（选填，方便我们找到你）"), text: $model.contact)
+        .accessibilityIdentifier("feedback.contact")
       recordingRow
       Text(PianoL10n.s(
         en: "Sent only when you press Send. Serial numbers, network names, addresses and user names are removed first, and nothing you type on a keyboard is included. Bundles are deleted after 30 days.",
         zh: "只有点「提交反馈」才会上传。上传前会去掉序列号、网络名称、地址和用户名，不含任何键盘输入。诊断包 30 天后删除。"))
         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       HStack {
-        Button(PianoL10n.s(en: "Preview", zh: "预览脱敏摘要")) { Task { await model.showPreview() } }.disabled(!model.ready)
-        Button(PianoL10n.s(en: "Save to Desktop", zh: "存到桌面")) { Task { await model.saveToDesktop() } }.disabled(!model.ready)
+        Button(PianoL10n.s(en: "Preview", zh: "预览脱敏摘要")) { Task { await model.showPreview() } }.disabled(!model.ready).accessibilityIdentifier("feedback.preview")
+        Button(PianoL10n.s(en: "Save to Desktop", zh: "存到桌面")) { Task { await model.saveToDesktop() } }.disabled(!model.ready).accessibilityIdentifier("feedback.save")
         Spacer()
         if model.busy { ProgressView().controlSize(.small) }
         sendButton
@@ -187,7 +190,7 @@ struct PianoFeedbackView: View {
   private var sendButton: some View {
     Button(model.phase == .collecting ? PianoL10n.s(en: "Collecting…", zh: "正在整理…")
       : model.phase == .sending ? PianoL10n.s(en: "Sending…", zh: "正在提交…") : PianoL10n.s(en: "Send Feedback", zh: "提交反馈")) { Task { await model.submit() } }
-      .buttonStyle(.borderedProminent).disabled(!model.ready)
+      .buttonStyle(.borderedProminent).disabled(!model.ready).accessibilityIdentifier("feedback.send")
   }
 
   @ViewBuilder private var recordingRow: some View {
@@ -196,17 +199,17 @@ struct PianoFeedbackView: View {
         Image(systemName: "record.circle").foregroundStyle(.red)
         Text("\(PianoL10n.s(en: "Recording: make the problem happen now", zh: "正在录制，请现在重现问题"))  \(Text(start, style: .timer).monospacedDigit())")
         Spacer()
-        Button(PianoL10n.s(en: "Stop", zh: "结束录制")) { model.stopRecording() }
+        Button(PianoL10n.s(en: "Stop", zh: "结束录制")) { model.stopRecording() }.accessibilityIdentifier("feedback.recordStop")
       } else if let start = model.recordedFrom, let end = model.recordedTo {
         Image(systemName: "checkmark.circle").foregroundStyle(.green)
         Text(PianoL10n.s(en: "Recorded \(max(1, Int(end.timeIntervalSince(start)))) s", zh: "已录制 \(max(1, Int(end.timeIntervalSince(start)))) 秒"))
         Spacer()
-        Button(PianoL10n.s(en: "Discard", zh: "不用这段")) { model.dropRecording() }
+        Button(PianoL10n.s(en: "Discard", zh: "不用这段")) { model.dropRecording() }.accessibilityIdentifier("feedback.recordDrop")
       } else {
         Text(PianoL10n.s(en: "Can you make it happen again? Record it.", zh: "能重现吗？录下这段时间的日志更容易找到原因"))
           .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         Spacer()
-        Button(PianoL10n.s(en: "Start Recording", zh: "开始复现录制")) { model.startRecording() }
+        Button(PianoL10n.s(en: "Start Recording", zh: "开始复现录制")) { model.startRecording() }.accessibilityIdentifier("feedback.record")
       }
     }
     .padding(12)
@@ -221,7 +224,7 @@ struct PianoFeedbackView: View {
       }
       .frame(height: 380)
       HStack {
-        Button(PianoL10n.s(en: "Back", zh: "返回")) { model.hidePreview() }
+        Button(PianoL10n.s(en: "Back", zh: "返回")) { model.hidePreview() }.accessibilityIdentifier("feedback.previewBack")
         Text(PianoL10n.s(en: "Upload size: ", zh: "上传大小：") + ByteCountFormatter.string(fromByteCount: Int64(bundle.archive.count), countStyle: .file))
           .font(.callout).foregroundStyle(.secondary)
         Spacer()
@@ -237,9 +240,9 @@ struct PianoFeedbackView: View {
       Text(title).font(.title3.weight(.semibold)).multilineTextAlignment(.center)
       if !detail.isEmpty { Text(detail).foregroundStyle(.secondary) }
       HStack {
-        if let file { Button(PianoL10n.s(en: "Show in Finder", zh: "在访达中显示")) { NSWorkspace.shared.activateFileViewerSelecting([file]) } }
-        if model.phase != .sent { Button(PianoL10n.s(en: "Back", zh: "返回")) { model.edit() } }
-        Button(PianoL10n.s(en: "Done", zh: "完成")) { model.edit(); close() }.buttonStyle(.borderedProminent)
+        if let file { Button(PianoL10n.s(en: "Show in Finder", zh: "在访达中显示")) { NSWorkspace.shared.activateFileViewerSelecting([file]) }.accessibilityIdentifier("feedback.show") }
+        if model.phase != .sent { Button(PianoL10n.s(en: "Back", zh: "返回")) { model.edit() }.accessibilityIdentifier("feedback.back") }
+        Button(PianoL10n.s(en: "Done", zh: "完成")) { model.edit(); close() }.buttonStyle(.borderedProminent).accessibilityIdentifier("feedback.done")
       }
       .padding(.top, 6)
     }
@@ -262,6 +265,7 @@ final class PianoFeedbackWindow {
       let made = NSWindow(contentViewController: host)
       made.title = PianoL10n.s(en: "Report a Problem", zh: "问题反馈")
       made.styleMask = [.titled, .closable, .miniaturizable]
+      made.setAccessibilityIdentifier("feedback.window")
       made.isReleasedWhenClosed = false
       made.center()
       window = made

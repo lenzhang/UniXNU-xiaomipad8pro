@@ -103,3 +103,22 @@ With `--out DIR`, the runner saves `result.json` and `result.md`. Only graded me
 ```sh
 python3 tooling/native/piano-gui-checks/tests/test_verify_w403_batch.py
 ```
+
+## Every control of Piano Monitor
+
+`verify_monitor_controls.py` operates each control of the app, reads back what it must change, and brings the state before back through the same controls. The table `CONTROLS` has one entry a control: its accessibility identifier, the place it is shown in, the action, and the system value, window or other control that must follow.
+
+```sh
+python3 tooling/native/piano-gui-checks/verify_monitor_controls.py --list     # the table, no device
+bash tooling/native/piano-gui-checks/build.sh out/piano-gui-checks/gui
+PIPE_SECRET=FILE python3 tooling/native/piano-gui-checks/verify_monitor_controls.py --pad pad1 --out out/w440-pad1
+PIPE_SECRET=FILE python3 tooling/native/piano-gui-checks/verify_monitor_controls.py --pad pad1 --only panel.update --only tile.torch
+```
+
+- **PASS**: the action changed what it must, and the state before is back. **FAIL**: the control is missing, does nothing, does something else, or could not be taken back. **VOID**: not measured, for example because the control is greyed out. **SKIP**: not operated, with the reason. The exit status is 0, 1 with a FAIL, 3 with a VOID and no FAIL, 2 when the run did not start.
+- The transport, `PIPE_SECRET`, `PIPE_PSSH`, `/tmp/padN.lock`, `--assume-locked` and `--lock-owner` are those of the W-403 batch. The SSH account must be the user at the unlocked screen. `session.sh` gives the SSH wrapper Accessibility for the run and takes it away again.
+- Buttons are pressed through Accessibility, so none is found by its place on the screen. A press does not show that a finger or the pointer reaches the button. The pattern and the two animations of the welcome guide are drawn with pointer events.
+- Dialogs that restart the tablet are opened and cancelled. No report is sent. The app is ended and opened again at the end.
+- `--set-lock` stores a PIN and a pattern in piano-unlockd with the password in `PIPE_SECRET`, switches the touch lock off and on, and removes both. It does nothing on a tablet that has a PIN or a pattern already. Without the option these rows are SKIP.
+
+`tests/test_monitor_controls.py` reads the controls from the app's sources and fails when one has no identifier or no entry here, or when an entry's control is gone. It also runs the table against a simulated app.

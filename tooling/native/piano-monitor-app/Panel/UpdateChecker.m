@@ -395,6 +395,7 @@ NSArray<NSString *> *ErhaiUpgradeQuestion(ErhaiUpdateState state, BOOL offered, 
     _panel.title = [NSString stringWithFormat:L(@"changelog.title"), _title];
     _panel.minSize = NSMakeSize(420, 320);
     _panel.releasedWhenClosed = NO;
+    _panel.accessibilityIdentifier = @"changelog.window";
 
     NSView *root = _panel.contentView;
     const CGFloat footerH = 68.0;
@@ -442,6 +443,7 @@ NSArray<NSString *> *ErhaiUpgradeQuestion(ErhaiUpdateState state, BOOL offered, 
                                                   target:self
                                                   action:@selector(triggerOnlineUpgrade:)];
         upgradeBtn.bezelStyle = NSBezelStyleRounded;
+        upgradeBtn.accessibilityIdentifier = @"changelog.upgrade";
         if (@available(macOS 11.0, *)) {
             upgradeBtn.bezelColor = [NSColor controlAccentColor];
         }
@@ -458,6 +460,7 @@ NSArray<NSString *> *ErhaiUpgradeQuestion(ErhaiUpdateState state, BOOL offered, 
                                                 target:self
                                                 action:@selector(openUpgradeGuide:)];
         guideBtn.bezelStyle = NSBezelStyleRounded;
+        guideBtn.accessibilityIdentifier = @"changelog.guide";
         [guideBtn sizeToFit];
         guideBtn.frame = NSMakeRect(buttonX, 10, guideBtn.frame.size.width + 8, 24);
         guideBtn.autoresizingMask = NSViewMaxXMargin | NSViewMaxYMargin;
@@ -469,6 +472,7 @@ NSArray<NSString *> *ErhaiUpgradeQuestion(ErhaiUpdateState state, BOOL offered, 
                                                target:self
                                                action:@selector(openReleasesPage:)];
     releasesBtn.bezelStyle = NSBezelStyleRounded;
+    releasesBtn.accessibilityIdentifier = @"changelog.releases";
     [releasesBtn sizeToFit];
     releasesBtn.frame = NSMakeRect(buttonX, 10, releasesBtn.frame.size.width + 8, 24);
     releasesBtn.autoresizingMask = NSViewMaxXMargin | NSViewMaxYMargin;

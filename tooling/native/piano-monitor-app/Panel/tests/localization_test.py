@@ -25,10 +25,10 @@ class LocalizationTest(unittest.TestCase):
         for key in en:
             self.assertEqual(re.findall(r'%[a-z@]', en[key]), re.findall(r'%[a-z@]', zh[key]), key)
 
-        # Any string literal shaped like a key in one of the tables' namespaces names a key.
+        # Any string literal shaped like a key in one of the tables' namespaces names a key, but for the identifiers of controls.
         namespaces = {key.split('.')[0] for key in en}
         literals = {literal for source in [*MENU.glob('*.m'), *MENU.glob('*.h')]
-                    for literal in re.findall(r'@"([^"\\]*)"', source.read_text())}
+                    for literal in re.findall(r'(?<!accessibilityIdentifier = )@"([^"\\]*)"', source.read_text())}
         named = {literal for literal in literals if KEY.fullmatch(literal) and literal.split('.')[0] in namespaces}
         self.assertTrue(named)
         self.assertEqual(named - en.keys(), set())

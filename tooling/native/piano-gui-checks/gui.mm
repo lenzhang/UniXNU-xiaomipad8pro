@@ -635,6 +635,155 @@ static int energyUI(NSString *op, NSString *token, NSString *source, int before,
                                     @"pressed_us": @(pressed), @"status": @(status), @"mode": @(after)});
 }
 
+// MARK: Piano Monitor (verify_monitor_controls.py). Its controls carry identifiers, so none is found by its place on the screen.
+
+static id monitorApp()
+{
+    NSArray<NSRunningApplication *> *apps =
+        [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.unixnu.piano-monitor"];
+    if (apps.count != 1) return nil;
+    id app = CFBridgingRelease(AXUIElementCreateApplication(apps.firstObject.processIdentifier));
+    // A press that opens a dialog or a menu answers only when that closes.
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app, 1.5);
+    return app;
+}
+
+static NSString *identifierOf(id node)
+{
+    id identifier = attribute(node, kAXIdentifierAttribute);
+    return [identifier isKindOfClass:NSString.class] && [identifier length] ? identifier : nil;
+}
+
+// Every element of the app but its own menu bar, windows first. An open menu hangs below the focused element.
+static void monitorWalk(id app, void (^visit)(id node, BOOL *stop))
+{
+    NSMutableOrderedSet *nodes = [NSMutableOrderedSet orderedSetWithArray:children(app, kAXWindowsAttribute)];
+    id extras = attribute(app, CFSTR("AXExtrasMenuBar"));
+    if (extras) [nodes addObject:extras];
+    for (id child in children(app, kAXChildrenAttribute))
+        if (!role(child, @"AXMenuBar")) [nodes addObject:child];
+    id focused = attribute(app, kAXFocusedUIElementAttribute);
+    for (unsigned depth = 0; focused && depth < 3; ++depth, focused = attribute(focused, kAXParentAttribute))
+        if (role(focused, @"AXMenu")) [nodes addObject:focused];
+    BOOL stop = NO;
+    for (NSUInteger i = 0; i < nodes.count && i < 4000 && !stop; i++) {
+        visit(nodes[i], &stop);
+        [nodes addObjectsFromArray:children(nodes[i], kAXChildrenAttribute)];
+    }
+}
+
+static NSArray *segments(id node)
+{
+    return matching(children(node, kAXChildrenAttribute), ^BOOL(id child) { return role(child, @"AXRadioButton"); });
+}
+
+static int monitorTree(id app)
+{
+    NSMutableDictionary *found = [NSMutableDictionary dictionary];
+    monitorWalk(app, ^(id node, BOOL *) {
+        NSString *name = identifierOf(node);
+        if (!name || found[name]) return;
+        NSString *kind = attribute(node, kAXRoleAttribute) ?: @"";
+        NSMutableDictionary *line = [@{@"role": kind} mutableCopy];
+        id value = attribute(node, kAXValueAttribute);
+        // What was typed stays on the tablet; only its length is told.
+        if ([value isKindOfClass:NSString.class])
+            line[@"value"] = [kind hasPrefix:@"AXText"] ? @([value length]) : value;
+        else if ([value isKindOfClass:NSNumber.class]) line[@"value"] = value;
+        if ([attribute(node, kAXSelectedAttribute) boolValue]) line[@"selected"] = @YES;
+        if (id enabled = attribute(node, kAXEnabledAttribute)) line[@"enabled"] = enabled;
+        if (NSString *label = labels(node).firstObject) line[@"label"] = label;
+        NSArray *parts = segments(node);
+        for (NSUInteger i = 0; i < parts.count; i++)
+            if ([attribute(parts[i], kAXValueAttribute) boolValue]) line[@"value"] = @(i);
+        found[name] = line;
+    });
+    NSMutableArray *windows = [NSMutableArray array];
+    for (id window in children(app, kAXWindowsAttribute))
+        [windows addObject:identifierOf(window) ?: attribute(window, kAXTitleAttribute) ?: @""];
+    return emit(@{@"nodes": found, @"windows": windows});
+}
+
+static CGRect frameOf(id node)
+{
+    CGPoint origin = CGPointZero;
+    CGSize size = CGSizeZero;
+    id position = attribute(node, kAXPositionAttribute), extent = attribute(node, kAXSizeAttribute);
+    if (!position || !extent || !AXValueGetValue((__bridge AXValueRef)position, kAXValueTypeCGPoint, &origin) ||
+        !AXValueGetValue((__bridge AXValueRef)extent, kAXValueTypeCGSize, &size)) return CGRectNull;
+    return CGRectMake(origin.x, origin.y, size.width, size.height);
+}
+
+// The pointer goes along points given as x,y in fractions of the element: one is a click, more are a drag.
+static BOOL pointer(CGRect frame, int count, const char *const *points)
+{
+    CGPoint at = CGPointZero;
+    for (int i = 0; i < count; i++) {
+        double x, y;
+        if (sscanf(points[i], "%lf,%lf", &x, &y) != 2 || x < 0 || x > 1 || y < 0 || y > 1) return NO;
+        const CGPoint next = CGPointMake(frame.origin.x + x * frame.size.width, frame.origin.y + y * frame.size.height);
+        for (int step = i ? 1 : 8; step <= 8; step++) {   // small steps: a fast drag would jump over a dot
+            const CGPoint p = CGPointMake(at.x + (next.x - at.x) * step / 8, at.y + (next.y - at.y) * step / 8);
+            CGEventRef event = CGEventCreateMouseEvent(nullptr, i ? kCGEventLeftMouseDragged : kCGEventLeftMouseDown, p, kCGMouseButtonLeft);
+            CGEventPost(kCGHIDEventTap, event);
+            CFRelease(event);
+            [NSThread sleepForTimeInterval:0.015];
+        }
+        at = next;
+    }
+    CGEventRef up = CGEventCreateMouseEvent(nullptr, kCGEventLeftMouseUp, at, kCGMouseButtonLeft);
+    CGEventPost(kCGHIDEventTap, up);
+    CFRelease(up);
+    return YES;
+}
+
+static int monitorUI(NSString *op, int count, const char *const *arguments)
+{
+    id app = monitorApp();
+    if (!app) return fail(@"monitor-process");
+    if ([op isEqual:@"monitor-tree"]) return monitorTree(app);
+    if (count < 1) return fail(@"usage");
+    NSArray<NSString *> *parts = [@(arguments[0]) componentsSeparatedByString:@"#"];   // "name#2": the third segment
+    NSString *name = parts[0];
+    __block id target = nil;
+    const BOOL closing = [op isEqual:@"monitor-close"];
+    if (closing)
+        for (id window in children(app, kAXWindowsAttribute))
+            if ([name isEqual:identifierOf(window) ?: attribute(window, kAXTitleAttribute)]) target = attribute(window, kAXCloseButtonAttribute);
+    if (!target)
+        monitorWalk(app, ^(id node, BOOL *stop) {
+            if ([name isEqual:identifierOf(node)]) { target = node; *stop = YES; }
+        });
+    if (target && closing && role(target, @"AXMenuItem")) {   // the menu it stands in, without choosing anything
+        const AXError status = AXUIElementPerformAction((__bridge AXUIElementRef)attribute(target, kAXParentAttribute), kAXCancelAction);
+        return emit(@{@"action": op, @"status": @(status)}, status ? 2 : 0);
+    }
+    if (target && parts.count == 2) {
+        NSArray *choices = segments(target);
+        const NSUInteger index = (NSUInteger)parts[1].integerValue;
+        target = index < choices.count ? choices[index] : nil;
+    }
+    if (!target) return fail(@"monitor-control-missing");
+    id enabled = attribute(target, kAXEnabledAttribute);
+    if (enabled && ![enabled boolValue]) return fail(@"monitor-control-disabled");
+    if ([op isEqual:@"monitor-pointer"]) {
+        const CGRect frame = frameOf(target);
+        if (count < 2 || CGRectIsNull(frame) || !pointer(frame, count - 1, arguments + 1)) return fail(@"monitor-pointer");
+        return emit(@{@"action": op});
+    }
+    AXError status;
+    if ([op isEqual:@"monitor-type"]) {
+        NSData *typed = [NSFileHandle.fileHandleWithStandardInput readDataToEndOfFile];   // never an argument
+        NSString *text = [[NSString alloc] initWithData:typed encoding:NSUTF8StringEncoding];
+        if (!text) return fail(@"monitor-text");
+        status = AXUIElementSetAttributeValue((__bridge AXUIElementRef)target, kAXValueAttribute, (__bridge CFStringRef)text);
+    } else {
+        status = press(target);
+        if (status == kAXErrorCannotComplete) status = kAXErrorSuccess;   // it opened something and is still busy with it
+    }
+    return emit(@{@"action": op, @"status": @(status)}, status ? 2 : 0);
+}
+
 int main(int argc, const char *argv[])
 {
     @autoreleasepool {
@@ -688,6 +837,7 @@ int main(int argc, const char *argv[])
             }
             return energyUI(op, @(argv[2]), source, before, target);
         }
+        if ([op hasPrefix:@"monitor-"]) return monitorUI(op, argc - 2, argv + 2);
         id app = controlCenter();
         if (!app) return fail(@"control-center-process");
         if ([@[@"wifi-menu", @"wifi-off", @"wifi-on"] containsObject:op] && argc == 2)

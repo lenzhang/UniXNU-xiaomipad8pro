@@ -69,6 +69,71 @@ energy_finish() {
     [[ $blocked == 0 && $closed == true && $restored == true ]]
 }
 
+# What the controls of Piano Monitor change, one value a line; whole preference files are base64. No output leaves the check.
+vault=/private/var/db/piano-unlock/vault.json
+monitor_values() {
+    printf 'touch_mode %s\n' "$(sysctl -n machdep.piano_touch_mode)"
+    printf 'panel_hz %s\n' "$(sysctl -n machdep.piano_dpu_idle_state | sed -n 's/.*selected_hz=\([0-9]*\).*/\1/p' | head -1)"
+    printf 'torch_ma %s\n' "$(ioreg -rc PianoTorch -d1 -w0 | sed -n 's/.*"piano-torch-ma" = \([0-9]*\).*/\1/p')"
+    printf 'keep_awake %s\n' "$(pmset -g assertions | grep -c 'PianoMonitor Keep Awake')"
+    printf 'monitor_pid %s\n' "$(pgrep -u "$uid" -x PianoMonitor | head -1)"
+    printf 'reports %s\n' "$(find "$home/Desktop" -maxdepth 1 -name 'piano-feedback-*.tar.gz' -newer "$dir/monitor-start" 2>/dev/null | wc -l | tr -d ' ')"
+    printf 'plist:system %s\n' "$(plutil -convert xml1 -o - /Library/Preferences/com.unixnu.piano.plist 2>/dev/null | /usr/bin/base64)"
+    printf 'json:lock %s\n' "$(/usr/local/bin/piano-unlock-ctl status 2>/dev/null | /usr/bin/base64)"
+    # shellcheck disable=SC2016
+    launchctl asuser "$uid" /usr/bin/sudo -n -u "#$uid" -- /bin/bash -c '
+        for domain in com.unixnu.piano com.unixnu.piano-monitor com.unixnu.piano.TouchKeyboard com.unixnu.piano-panel-rate com.unixnu.piano-rotated; do
+            printf "plist:%s %s\n" "$domain" "$(defaults export "$domain" - 2>/dev/null | /usr/bin/base64)"
+        done
+        printf "smooth %s\n" "$(defaults read com.apple.universalaccess reduceTransparency 2>/dev/null)"
+        printf "front %s\n" "$(lsappinfo info -only bundleid "$(lsappinfo front)" | cut -d\" -f4)"
+        printf "apps %s\n" "$(lsappinfo list | sed -n "s/.*bundleID=\"\([^\"]*\)\".*/\1/p" | tr "\n" " ")"
+        text=$(pbpaste)
+        case $text in *"--pack directmetal"*) kind=metal ;; *"--pack directinfer"*) kind=inference ;; "Device: Xiaomi Pad 8 Pro"*) kind=diagnostics ;; "") kind=empty ;; *) kind=other ;; esac
+        printf "clip %s\nclip_sum %s\n" "$kind" "$(printf %s "$text" | /usr/bin/shasum | cut -d" " -f1)"'
+}
+
+# One request a line on stdin; the answer ends with "MONITOR_DONE status". What is typed comes as base64 and is never an argument.
+monitor_requests() {
+    local verb name rest rc user home pid points
+    local as=(launchctl asuser "$uid" /usr/bin/sudo -n -u "#$uid" --)
+    user=$(id -un "$uid")
+    home=$(dscl . -read "/Users/$user" NFSHomeDirectory | cut -d' ' -f2-)
+    umask 077
+    : > "$dir/monitor-start"
+    [[ -e $vault ]] || : > "$dir/monitor-no-vault"
+    while IFS=' ' read -r verb name rest; do
+        rc=0
+        case $verb in
+            tree) asuser monitor-tree < /dev/null || rc=$? ;;
+            # A window without an identifier goes by its title, which can have spaces.
+            press|close) asuser "monitor-$verb" "$name${rest:+ $rest}" < /dev/null || rc=$? ;;
+            pointer) read -ra points <<< "$rest"; asuser monitor-pointer "$name" "${points[@]}" < /dev/null || rc=$? ;;
+            type) printf '%s' "$rest" | /usr/bin/base64 -D | asuser monitor-type "$name" || rc=$? ;;
+            values) monitor_values < /dev/null || rc=$? ;;
+            clip-save)
+                "${as[@]}" /usr/bin/pbpaste < /dev/null > "$dir/clip" || rc=$?
+                # Something that is not text cannot be put back by pbcopy.
+                if [[ ! -s "$dir/clip" && -n $("${as[@]}" /usr/bin/osascript -e 'clipboard info' < /dev/null 2>/dev/null) ]]; then rc=3; fi ;;
+            clip-restore) "${as[@]}" /usr/bin/pbcopy < "$dir/clip" || rc=$?; rm -f "$dir/clip" ;;
+            quit)   # an app this check opened
+                pid=$("${as[@]}" /usr/bin/lsappinfo info -only pid "$name" < /dev/null | sed -n 's/.*=\([0-9][0-9]*\).*/\1/p') || pid=
+                if [[ -z $pid ]] || ! kill "$pid"; then rc=1; fi ;;
+            relaunch) "${as[@]}" /usr/bin/open -b com.unixnu.piano-monitor < /dev/null || rc=$? ;;
+            drop-reports) find "$home/Desktop" -maxdepth 1 -name 'piano-feedback-*.tar.gz' -newer "$dir/monitor-start" -delete || rc=$? ;;
+            forget-lock)   # only a PIN or pattern that this check made
+                if [[ -e "$dir/monitor-no-vault" ]]; then
+                    /usr/local/bin/piano-unlock-ctl disable-authdb > /dev/null < /dev/null || rc=$?
+                    if [[ $rc == 0 ]]; then rm -f "$vault" "${vault%/*}/lockout.json" || rc=$?; fi
+                else
+                    rc=3
+                fi ;;
+            *) rc=2 ;;
+        esac
+        printf '\nMONITOR_DONE %s\n' "$rc"
+    done
+}
+
 case $op in
     seed|cleanup|energy-begin|energy-open|energy-select|energy-finish)
         # A lost reply can leave a mutation running. Cleanup takes the same lock.
@@ -106,7 +171,8 @@ if [[ $op == cleanup-locked ]]; then
         exit 2  # Keep the original preferences and helper so cleanup can be retried.
     fi
     rm -f "$dir/gui" "$dir/seed-owner" "$dir/seed-existing" "$dir/session.sh" "$dir/session-lock" "$dir"/req.* \
-          "$dir/energy-original" "$dir/energy-original.incoming" "$dir/energy-opened" "$dir/energy-finished"
+          "$dir/energy-original" "$dir/energy-original.incoming" "$dir/energy-opened" "$dir/energy-finished" \
+          "$dir/monitor-start" "$dir/monitor-no-vault" "$dir/clip"
     rmdir "$dir"
     [[ $restart_failed == 0 ]]
     echo GUI_CLEANUP_OK
@@ -189,6 +255,9 @@ SQL
             [[ -e "$dir/energy-opened" ]]
         fi
         asuser "${op%-locked}" "$@"
+        ;;
+    monitor)
+        monitor_requests
         ;;
     display-sample)
         asuser "$op"

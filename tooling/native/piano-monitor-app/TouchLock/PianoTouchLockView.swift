@@ -104,9 +104,9 @@ struct PianoTouchLockView: View {
     if let status = model.status {
       HStack(spacing: 10) {
         methodButton("circle.grid.3x3.fill", status.pin ? PianoL10n.s(en: "Change PIN", zh: "更改 PIN") : PianoL10n.s(en: "Set a PIN", zh: "设置 PIN"),
-                     "touchlock.setPin") { model.start(.pin) }
+                     identifier: "touchlock.setPin") { model.start(.pin) }
         methodButton("point.topleft.down.to.point.bottomright.curvepath", status.pattern ? PianoL10n.s(en: "Change Pattern", zh: "更改手势") : PianoL10n.s(en: "Set a Pattern", zh: "设置手势"),
-                     "touchlock.setPattern") { model.start(.pattern) }
+                     identifier: "touchlock.setPattern") { model.start(.pattern) }
       }
       if status.passwordOnly || status.wait > 0 {
         Button(PianoL10n.s(en: "End the Lock-Out…", zh: "解除锁定…")) { model.clearTries() }.accessibilityIdentifier("touchlock.clearTries")
@@ -155,7 +155,7 @@ struct PianoTouchLockView: View {
     Button(PianoL10n.s(en: "Done", zh: "完成")) { close() }.keyboardShortcut(.cancelAction).accessibilityIdentifier("touchlock.close")
   }
 
-  private func methodButton(_ symbol: String, _ text: String, _ identifier: String, action: @escaping () -> Void) -> some View {
+  private func methodButton(_ symbol: String, _ text: String, identifier: String, action: @escaping () -> Void) -> some View {
     Button(action: action) {
       Label(text, systemImage: symbol).font(.system(size: 14, weight: .semibold)).frame(maxWidth: .infinity, minHeight: 34)
     }
@@ -216,6 +216,7 @@ struct PianoTouchLockView: View {
       .frame(height: 20)
       .accessibilityElement()
       .accessibilityLabel(PianoL10n.s(en: "\(model.digits) digits entered", zh: "已输入 \(model.digits) 位"))
+      .accessibilityIdentifier("touchlock.digits")
       LazyVGrid(columns: Array(repeating: GridItem(.fixed(66), spacing: 18), count: 3), spacing: 12) {
         ForEach(1..<10, id: \.self) { key("\($0)", letters[$0 - 1]) }
         Color.clear.frame(width: 66, height: 66)

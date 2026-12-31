@@ -365,6 +365,19 @@ static void drawTinted(NSImage *image, NSRect rect, NSColor *color) {
 }
 @end
 
+// The controls drawn here are buttons to VoiceOver, and to the check that operates each one by its identifier
+// (piano-gui-checks/verify_monitor_controls.py).
+#define ERHAI_BUTTON_ACCESSIBILITY(ACTION, ENABLED, LABEL, PRESS) \
+- (BOOL)isAccessibilityElement { return (ACTION) != nil; } \
+- (NSAccessibilityRole)accessibilityRole { return NSAccessibilityButtonRole; } \
+- (BOOL)isAccessibilityEnabled { return (ENABLED); } \
+- (NSString *)accessibilityLabel { return (LABEL); } \
+- (BOOL)accessibilityPerformPress { \
+    if (!(ACTION) || !(ENABLED)) return NO; \
+    PRESS; \
+    return YES; \
+}
+
 @interface ErhaiBentoCardView : NSView
 @property (nonatomic, copy, nullable) void (^onClick)(void);
 @property (nonatomic, assign) BOOL drawerStyle;
@@ -375,6 +388,7 @@ static void drawTinted(NSImage *image, NSRect rect, NSColor *color) {
     BOOL _hovered;
     BOOL _pressed;
 }
+ERHAI_BUTTON_ACCESSIBILITY(_onClick, YES, [super accessibilityLabel], _onClick())
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(NSPoint)point {
     NSView *hit = [super hitTest:point];
@@ -431,6 +445,7 @@ static void drawTinted(NSImage *image, NSRect rect, NSColor *color) {
     BOOL _hovered;
     BOOL _pressed;
 }
+ERHAI_BUTTON_ACCESSIBILITY(_onAction, YES, self.toolTip, _onAction(self))
 - (BOOL)isFlipped { return YES; }
 - (instancetype)initWithFrame:(NSRect)frame symbolName:(NSString *)symbolName pointSize:(CGFloat)ptSize {
     self = [super initWithFrame:frame];
@@ -520,6 +535,8 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
     BOOL _hovered;
     BOOL _pressed;
 }
+
+ERHAI_BUTTON_ACCESSIBILITY(_onAction, _enabled, _text, _onAction())
 
 - (instancetype)initWithSize:(ErhaiPillSize)size style:(ErhaiPillStyle)style {
     self = [super initWithFrame:NSZeroRect];
@@ -763,6 +780,7 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
     BOOL _hovered;
     BOOL _pressed;
 }
+ERHAI_BUTTON_ACCESSIBILITY(_onAction, _enabled, _titleText, _onAction())
 - (BOOL)isFlipped { return YES; }
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
@@ -908,6 +926,7 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
     BOOL _hovered;
     BOOL _pressed;
 }
+ERHAI_BUTTON_ACCESSIBILITY(_onAction, YES, L(@"cc.brand.name"), _onAction())
 - (BOOL)isFlipped { return YES; }
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
@@ -1217,6 +1236,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     __weak typeof(self) weakSelf = self;
     _versionPill = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleGreenSoft];
     _versionPill.hidden = _model.platformVersion == nil;
+    _versionPill.accessibilityIdentifier = @"panel.version";
     _versionPill.onAction = ^{
         [weakSelf toggleDrawer:ErhaiDrawerPacks];
     };
@@ -1226,6 +1246,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
                                                  symbolName:@"gearshape"
                                                   pointSize:13.0];
     _moreBtn.toolTip = L(@"header.more.tip");
+    _moreBtn.accessibilityIdentifier = @"panel.more";
     _moreBtn.onAction = ^(NSView *sender) { [weakSelf.delegate popoverRequestShowMoreMenuFromView:sender]; };
     [_headerRow addSubview:_moreBtn];
 }
@@ -1249,6 +1270,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     // Conditional update / warning banner
     _alertBanner = [[ErhaiAlertBannerView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 48.0)];
     _alertBanner.hidden = YES;
+    _alertBanner.actionBtn.accessibilityIdentifier = @"panel.alert";
     _alertBanner.actionBtn.onAction = ^{
         ErhaiStatusPopoverController *s = weakSelf;
         if (!s) return;
@@ -1275,6 +1297,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _rotateTile.symbolName = @"rotate.right";
     _rotateTile.titleText = L(@"cc.tile.rotate");
     _rotateTile.activeColor = [NSColor systemBlueColor];
+    _rotateTile.accessibilityIdentifier = @"legacy.rotate";
     _rotateTile.onAction = ^{
         [[weakSelf controlWithID:@"auto-rotate"] toggle];
         [weakSelf refreshQuickTiles];
@@ -1285,6 +1308,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _limitTile.symbolName = @"shield.checkered";
     _limitTile.titleText = L(@"cc.tile.limit");
     _limitTile.activeColor = [NSColor systemGreenColor];
+    _limitTile.accessibilityIdentifier = @"legacy.limit";
     _limitTile.onAction = ^{
         ErhaiStatusPopoverController *s = weakSelf;
         if (!s || !s->_piano.chargeLimitAvailable) return;
@@ -1301,6 +1325,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _torchTile.symbolName = @"flashlight.off.fill";
     _torchTile.titleText = L(@"cc.tile.torch");
     _torchTile.activeColor = [NSColor systemOrangeColor];
+    _torchTile.accessibilityIdentifier = @"legacy.torch";
     _torchTile.onAction = ^{
         ErhaiStatusPopoverController *s = weakSelf;
         if (!s || !s->_piano.torchAvailable) return;
@@ -1318,6 +1343,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _awakeTile.symbolName = @"cup.and.saucer";
     _awakeTile.titleText = L(@"cc.tile.awake");
     _awakeTile.activeColor = [NSColor systemBlueColor];
+    _awakeTile.accessibilityIdentifier = @"legacy.awake";
     _awakeTile.onAction = ^{
         [[weakSelf controlWithID:@"keep-awake"] toggle];
         [weakSelf refreshQuickTiles];
@@ -1330,24 +1356,29 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _torchLowBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStylePlain];
     _torchLowBtn.text = L(@"cc.torch.low");
     _torchLowBtn.frame = NSMakeRect(0, 0, tbW, kTorchBarHeight);
+    _torchLowBtn.accessibilityIdentifier = @"legacy.torchLow";
     _torchLowBtn.onAction = ^{ [weakSelf applyTorchLevel:100]; };
     [_torchBar addSubview:_torchLowBtn];
 
     _torchMedBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStylePlain];
     _torchMedBtn.text = L(@"cc.torch.med");
     _torchMedBtn.frame = NSMakeRect(tbW + 6.0, 0, tbW, kTorchBarHeight);
+    _torchMedBtn.accessibilityIdentifier = @"legacy.torchMedium";
     _torchMedBtn.onAction = ^{ [weakSelf applyTorchLevel:200]; };
     [_torchBar addSubview:_torchMedBtn];
 
     _torchHighBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStylePlain];
     _torchHighBtn.text = L(@"cc.torch.high");
     _torchHighBtn.frame = NSMakeRect(2 * (tbW + 6.0), 0, kInnerWidth - 2 * (tbW + 6.0), kTorchBarHeight);
+    _torchHighBtn.accessibilityIdentifier = @"legacy.torchHigh";
     _torchHighBtn.onAction = ^{ [weakSelf applyTorchLevel:400]; };
     [_torchBar addSubview:_torchHighBtn];
     [_dashboardGroup addSubview:_torchBar];
 
     // Card 1: Power & Battery
     _powerCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
+    _powerCard.accessibilityIdentifier = @"panel.power";
+    _powerCard.accessibilityLabel = L(@"cc.power.title");
     _powerCard.onClick = ^{ [weakSelf toggleDrawer:ErhaiDrawerTelemetry]; };
     _powerSymbolView = makeSymbolView(@"battery.100percent", 12.5, [NSColor systemGreenColor]);
     _powerSymbolView.frame = NSMakeRect(kInset, 10.0, 16.0, 16.0);
@@ -1369,6 +1400,8 @@ static const ErhaiFlagBox kPanelBoxes[] = {
 
     // Card 2: Performance & Thermal
     _perfCard = [[ErhaiBentoCardView alloc] initWithFrame:NSZeroRect];
+    _perfCard.accessibilityIdentifier = @"panel.performance";
+    _perfCard.accessibilityLabel = L(@"cc.perf.title");
     _perfCard.onClick = ^{ [weakSelf toggleDrawer:ErhaiDrawerTelemetry]; };
     _perfSymbolView = makeSymbolView(@"cpu", 12.5, [NSColor controlAccentColor]);
     _perfSymbolView.frame = NSMakeRect(kInset, 10.0, 16.0, 16.0);
@@ -1402,6 +1435,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _pendingLabel = addLabel(_pendingBanner, textFont(10.5, NSFontWeightSemibold), softBlueFg(), NSTextAlignmentLeft, NSZeroRect);
     _pendingCancelPill = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleBlueSoft];
     _pendingCancelPill.text = L(@"panel.switch.cancel");
+    _pendingCancelPill.accessibilityIdentifier = @"panel.boot.cancelPending";
     _pendingCancelPill.onAction = ^{ [weakSelf.delegate popoverRequestCancelPendingBoot]; };
     [_pendingBanner addSubview:_pendingCancelPill];
     _pendingBanner.hidden = YES;
@@ -1409,27 +1443,32 @@ static const ErhaiFlagBox kPanelBoxes[] = {
 
     _bootHyperBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleNeutral];
     _bootHyperBtn.text = L(@"cc.boot.hyperos");
+    _bootHyperBtn.accessibilityIdentifier = @"panel.boot.android";
     _bootHyperBtn.onAction = ^{ [weakSelf triggerBootID:@"android"]; };
     [_switchCard addSubview:_bootHyperBtn];
 
     _bootUbuntuBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleNeutral];
     _bootUbuntuBtn.text = L(@"cc.boot.ubuntu");
+    _bootUbuntuBtn.accessibilityIdentifier = @"panel.boot.ubuntu";
     _bootUbuntuBtn.onAction = ^{ [weakSelf triggerBootID:@"ubuntu"]; };
     [_switchCard addSubview:_bootUbuntuBtn];
 
     _bootMacBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleNeutral];
     _bootMacBtn.text = L(@"cc.boot.macos");
+    _bootMacBtn.accessibilityIdentifier = @"panel.boot.macos";
     _bootMacBtn.onAction = ^{ [weakSelf triggerBootID:@"macos"]; };
     [_switchCard addSubview:_bootMacBtn];
 
     _bootFastbootBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleNeutral];
     _bootFastbootBtn.text = L(@"cc.boot.fastboot");
+    _bootFastbootBtn.accessibilityIdentifier = @"panel.boot.fastboot";
     _bootFastbootBtn.onAction = ^{ [weakSelf triggerBootID:@"fastboot"]; };
     [_switchCard addSubview:_bootFastbootBtn];
 
     _bootUpgradeBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleAccentSubtle];
     _bootUpgradeBtn.symbolName = @"icloud.and.arrow.down";
     _bootUpgradeBtn.text = L(@"cc.boot.upgrade");
+    _bootUpgradeBtn.accessibilityIdentifier = @"panel.upgrade";
     _bootUpgradeBtn.onAction = ^{
         ErhaiStatusPopoverController *s = weakSelf;
         if (!s) return;
@@ -1452,6 +1491,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _packsToggleBtn.text = L(@"cc.drawer.packs");
     _packsToggleBtn.symbolName = @"shippingbox";
     _packsToggleBtn.frame = NSMakeRect(0, 0, half, kDrawerToggleHeight);
+    _packsToggleBtn.accessibilityIdentifier = @"panel.packs";
     _packsToggleBtn.onAction = ^{ [weakSelf toggleDrawer:ErhaiDrawerPacks]; };
     [_drawerToggleRow addSubview:_packsToggleBtn];
 
@@ -1459,6 +1499,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _telemetryToggleBtn.text = L(@"cc.drawer.telemetry");
     _telemetryToggleBtn.symbolName = @"waveform.path.ecg";
     _telemetryToggleBtn.frame = NSMakeRect(half + kGap, 0, kInnerWidth - half - kGap, kDrawerToggleHeight);
+    _telemetryToggleBtn.accessibilityIdentifier = @"panel.telemetry";
     _telemetryToggleBtn.onAction = ^{ [weakSelf toggleDrawer:ErhaiDrawerTelemetry]; };
     [_drawerToggleRow addSubview:_telemetryToggleBtn];
     [_dashboardGroup addSubview:_drawerToggleRow];
@@ -1496,6 +1537,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _lidSleepBtn.symbolName = @"moon.zzz.fill";
     _lidSleepBtn.text = L(@"cc.policy.lidSleep");
     _lidSleepBtn.frame = NSMakeRect(segX, 32.0, segW, 24.0);
+    _lidSleepBtn.accessibilityIdentifier = @"panel.lid.sleep";
     _lidSleepBtn.onAction = ^{ [weakSelf selectLidSleepOnBattery:YES]; };
     [_tabletPolicyCard addSubview:_lidSleepBtn];
 
@@ -1503,6 +1545,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _lidScreenOffBtn.symbolName = @"display";
     _lidScreenOffBtn.text = L(@"cc.policy.lidScreenOff");
     _lidScreenOffBtn.frame = NSMakeRect(segX + segW + 6.0, 32.0, seg2W, 24.0);
+    _lidScreenOffBtn.accessibilityIdentifier = @"panel.lid.displayOff";
     _lidScreenOffBtn.onAction = ^{ [weakSelf selectLidSleepOnBattery:NO]; };
     [_tabletPolicyCard addSubview:_lidScreenOffBtn];
 
@@ -1520,6 +1563,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _keyLockBtn.symbolName = @"lock.fill";
     _keyLockBtn.text = L(@"cc.policy.keyLock");
     _keyLockBtn.frame = NSMakeRect(segX, 84.0, segW, 24.0);
+    _keyLockBtn.accessibilityIdentifier = @"panel.key.displayOff";
     _keyLockBtn.onAction = ^{ [weakSelf selectPowerKeyDisplayOff:YES]; };
     [_tabletPolicyCard addSubview:_keyLockBtn];
 
@@ -1527,6 +1571,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _keySleepBtn.symbolName = @"moon.fill";
     _keySleepBtn.text = L(@"cc.policy.keySleep");
     _keySleepBtn.frame = NSMakeRect(segX + segW + 6.0, 84.0, seg2W, 24.0);
+    _keySleepBtn.accessibilityIdentifier = @"panel.key.sleep";
     _keySleepBtn.onAction = ^{ [weakSelf selectPowerKeyDisplayOff:NO]; };
     [_tabletPolicyCard addSubview:_keySleepBtn];
 
@@ -1535,6 +1580,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
 
     _lockPrefsBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleBlueSoft];
     _lockPrefsBtn.text = L(@"cc.policy.lockPrefs");
+    _lockPrefsBtn.accessibilityIdentifier = @"panel.lockSettings";
     _lockPrefsBtn.onAction = ^{
         ErhaiStatusPopoverController *s = weakSelf;
         if (!s) return;
@@ -1555,6 +1601,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _brightAutoBtn.symbolName = @"sun.max.fill";
     _brightAutoBtn.text = L(@"cc.policy.brightAuto");
     _brightAutoBtn.frame = NSMakeRect(segX, 136.0, segW, 24.0);
+    _brightAutoBtn.accessibilityIdentifier = @"panel.brightness.auto";
     _brightAutoBtn.onAction = ^{ [weakSelf selectAutoBrightness:YES]; };
     [_tabletPolicyCard addSubview:_brightAutoBtn];
 
@@ -1562,6 +1609,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _brightManualBtn.symbolName = @"slider.horizontal.3";
     _brightManualBtn.text = L(@"cc.policy.brightManual");
     _brightManualBtn.frame = NSMakeRect(segX + segW + 6.0, 136.0, seg2W, 24.0);
+    _brightManualBtn.accessibilityIdentifier = @"panel.brightness.manual";
     _brightManualBtn.onAction = ^{ [weakSelf selectAutoBrightness:NO]; };
     [_tabletPolicyCard addSubview:_brightManualBtn];
 
@@ -1580,6 +1628,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _sysPackSub = addLabel(_packsDrawer, captionFont(), [NSColor secondaryLabelColor], NSTextAlignmentLeft,
                            NSMakeRect(kInset, 25.0, w - 84.0, 14.0));
     _sysPackBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleAccentSolid];
+    _sysPackBtn.accessibilityIdentifier = @"packs.system";
     _sysPackBtn.onAction = ^{
         ErhaiStatusPopoverController *s = weakSelf;
         if (!s) return;
@@ -1601,6 +1650,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _metalPackSub = addLabel(_packsDrawer, captionFont(), [NSColor secondaryLabelColor], NSTextAlignmentLeft,
                              NSMakeRect(kInset, 67.0, w - 92.0, 14.0));
     _metalPackBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleAccentSubtle];
+    _metalPackBtn.accessibilityIdentifier = @"packs.metal";
     _metalPackBtn.onAction = ^{ [weakSelf copyPackCommand:kPackMetalCmd isMetal:YES]; };
     [_packsDrawer addSubview:_metalPackBtn];
 
@@ -1613,6 +1663,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _inferPackSub = addLabel(_packsDrawer, captionFont(), [NSColor secondaryLabelColor], NSTextAlignmentLeft,
                              NSMakeRect(kInset, 109.0, w - 92.0, 14.0));
     _inferPackBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleAccentSubtle];
+    _inferPackBtn.accessibilityIdentifier = @"packs.inference";
     _inferPackBtn.onAction = ^{ [weakSelf copyPackCommand:kPackInferCmd isMetal:NO]; };
     [_packsDrawer addSubview:_inferPackBtn];
 
@@ -1664,6 +1715,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _copyDiagBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleNeutral];
     _copyDiagBtn.symbolName = @"doc.on.doc";
     _copyDiagBtn.text = L(@"cc.diag.copy");
+    _copyDiagBtn.accessibilityIdentifier = @"telemetry.copy";
     _copyDiagBtn.onAction = ^{ [weakSelf copyRedactedDiagnostics]; };
     [_telemetryDrawer addSubview:_copyDiagBtn];
 
@@ -1701,6 +1753,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     ErhaiPillView *repoBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillSmall style:ErhaiPillStyleBlueSoft];
     repoBtn.text = @"github.com/lenzhang/UniXNU-xiaomipad8pro";
     repoBtn.frame = NSMakeRect(kInset, 76.0, 234.0, 18.0);
+    repoBtn.accessibilityIdentifier = @"about.project";
     repoBtn.onAction = ^{
         NSURL *url = [NSURL URLWithString:kRepoURLString];
         if ([weakSelf.delegate respondsToSelector:@selector(popoverRequestOpenURL:)]) {
@@ -1723,6 +1776,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     [_dashboardGroup addSubview:_aboutDrawer];
 
     _brandFooter = [[ErhaiBrandFooterView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, kBrandBarHeight)];
+    _brandFooter.accessibilityIdentifier = @"panel.brand";
     _brandFooter.onAction = ^{ [weakSelf toggleDrawer:ErhaiDrawerAbout]; };
     [_dashboardGroup addSubview:_brandFooter];
 }
@@ -1736,6 +1790,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
         NSButton *box = [NSButton checkboxWithTitle:L(boxes[i].label) target:self action:@selector(onFlagBox:)];
         box.font = bodyFont();
         box.tag = (NSInteger)boxes[i].flag;
+        box.accessibilityIdentifier = boxes[i].label;
         box.frame = NSMakeRect(kInset + (i % 2) * (columnW + 6.0), 30.0 + (i / 2) * 22.0,
                                last ? kInnerWidth - 2 * kInset : columnW, 18.0);
         [card addSubview:box];
@@ -1780,6 +1835,7 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     _segNetStyle = [self addSegments:@[L(@"cust.bar.netSingle"), L(@"cust.bar.netDual")] to:_barPrefCard
                                frame:NSMakeRect(106.0, y + 8.0, kInnerWidth - kInset - 106.0, 22.0)
                               action:@selector(onNetStyle:)];
+    _segNetStyle.accessibilityIdentifier = @"cust.netStyle";
     _barPrefCard.frame = NSMakeRect(0, 0, kInnerWidth, y + 38.0);
 
     _panelPrefCard = [self addPrefCard:@"cust.panel.section"];
@@ -1801,6 +1857,8 @@ static const ErhaiFlagBox kPanelBoxes[] = {
         for (NSUInteger bar = 0; bar < 2; ++bar) {
             NSButton *box = [NSButton checkboxWithTitle:@"" target:self action:@selector(onPlaceControl:)];
             box.tag = (NSInteger)i;
+            box.accessibilityIdentifier = [NSString stringWithFormat:@"cust.place.%@.%@", bar ? @"bar" : @"panel", _model.controls[i].identifier];
+            box.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", _model.controls[i].label, bar ? L(@"cust.controls.bar") : L(@"cust.controls.panel")];
             box.frame = NSMakeRect(bar ? kInnerWidth - 58.0 : kInnerWidth - 134.0, y, 18.0, 18.0);
             [_controlsPrefCard addSubview:box];
             [bar ? _chkControlBar : _chkControlPanel addObject:box];
@@ -1817,11 +1875,13 @@ static const ErhaiFlagBox kPanelBoxes[] = {
     }
     _segRefresh = [self addSegments:choices to:_refreshCard frame:NSMakeRect(kInset, 31.0, kInnerWidth - 2 * kInset, 24.0)
                              action:@selector(onRefresh:)];
+    _segRefresh.accessibilityIdentifier = @"cust.refresh";
     y = 64.0;
     if (_model.showsLaunchAtLogin) {
         _chkLaunchAtLogin = [NSButton checkboxWithTitle:L(@"cust.launchAtLogin") target:self
                                                  action:@selector(onLaunchAtLogin:)];
         _chkLaunchAtLogin.font = bodyFont();
+        _chkLaunchAtLogin.accessibilityIdentifier = @"cust.launchAtLogin";
         _chkLaunchAtLogin.frame = NSMakeRect(kInset, 62.0, kInnerWidth - 2 * kInset, 18.0);
         [_refreshCard addSubview:_chkLaunchAtLogin];
         y = 88.0;
@@ -1830,10 +1890,12 @@ static const ErhaiFlagBox kPanelBoxes[] = {
 
     _resetBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleCard];
     _resetBtn.text = L(@"cust.reset");
+    _resetBtn.accessibilityIdentifier = @"cust.reset";
     _resetBtn.onAction = ^{ [weakSelf.delegate popoverDidResetPrefs]; };
     [_customizeGroup addSubview:_resetBtn];
     _doneBtn = [[ErhaiPillView alloc] initWithSize:ErhaiPillButton style:ErhaiPillStyleAccentSolid];
     _doneBtn.text = L(@"cust.done");
+    _doneBtn.accessibilityIdentifier = @"cust.done";
     _doneBtn.onAction = ^{ weakSelf.customizeMode = NO; };
     [_customizeGroup addSubview:_doneBtn];
 }

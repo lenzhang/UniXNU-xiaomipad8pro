@@ -597,6 +597,7 @@ struct PianoLiquidGlassControlCenterView: View {
       // Row 1: Touch Mode (Direct <-> Trackpad) + Touch Lock Screen (piano-unlock)
       HStack(spacing: 8) {
         featureTile(
+          identifier: "tile.touchMode",
           active: store.touchMode == .trackpad,
           enabled: true,
           accent: kPianoBlue,
@@ -608,6 +609,7 @@ struct PianoLiquidGlassControlCenterView: View {
         }
 
         featureTile(
+          identifier: "tile.touchLock",
           active: store.unlockStatus.isActive,
           enabled: true,
           accent: Color(red: 0.20, green: 0.78, blue: 0.44),
@@ -635,6 +637,7 @@ struct PianoLiquidGlassControlCenterView: View {
       ) {
         // 80% Charge Limit
         featureTile(
+          identifier: "tile.chargeLimit",
           active: store.chargeLimitAvailable && store.chargeLimitOn,
           enabled: store.chargeLimitAvailable,
           accent: .green,
@@ -653,6 +656,7 @@ struct PianoLiquidGlassControlCenterView: View {
 
         // Screen-Off Auto Deep Sleep (piano-sleepd)
         featureTile(
+          identifier: "tile.deepSleep",
           active: store.autoDeepSleepOn,
           enabled: store.powerSettingsAvailable,
           accent: Color(red: 0.42, green: 0.46, blue: 0.96),
@@ -667,6 +671,7 @@ struct PianoLiquidGlassControlCenterView: View {
 
         // Automatic Brightness
         featureTile(
+          identifier: "tile.autoBrightness",
           active: store.autoBrightnessOn,
           enabled: store.powerSettingsAvailable,
           accent: .orange,
@@ -681,6 +686,7 @@ struct PianoLiquidGlassControlCenterView: View {
 
         // Auto-Rotate
         featureTile(
+          identifier: "tile.autoRotate",
           active: store.autoRotateOn,
           enabled: true,
           accent: kPianoBlue,
@@ -695,6 +701,7 @@ struct PianoLiquidGlassControlCenterView: View {
 
         // Flashlight (PianoTorch)
         featureTile(
+          identifier: "tile.torch",
           active: store.torchAvailable && store.torchLevelMa > 0,
           enabled: store.torchAvailable,
           accent: .yellow,
@@ -707,6 +714,7 @@ struct PianoLiquidGlassControlCenterView: View {
 
         // Keep Awake
         featureTile(
+          identifier: "tile.keepAwake",
           active: store.keepAwakeOn,
           enabled: true,
           accent: .cyan,
@@ -722,6 +730,7 @@ struct PianoLiquidGlassControlCenterView: View {
 
       // Smoothness First: the whole row, so its long name fits
       featureTile(
+        identifier: "tile.smoothFirst",
         active: store.smoothFirstOn,
         enabled: true,
         accent: Color(red: 0.10, green: 0.70, blue: 0.72),
@@ -756,6 +765,7 @@ struct PianoLiquidGlassControlCenterView: View {
   }
 
   private func featureTile(
+    identifier: String,
     active: Bool,
     enabled: Bool,
     accent: Color,
@@ -792,6 +802,7 @@ struct PianoLiquidGlassControlCenterView: View {
     }
     .buttonStyle(PianoTouchSpringButtonStyle(pressedScale: 0.97))
     .disabled(!enabled)
+    .accessibilityIdentifier(identifier)
     .pianoLiquidGlassCard(
       cornerRadius: 13,
       activeTint: active ? accent.opacity(0.16) : nil
@@ -839,6 +850,7 @@ struct PianoLiquidGlassControlCenterView: View {
             }
           }
           .buttonStyle(.plain)
+          .accessibilityIdentifier("osk.\(m.rawValue)")
         }
       }
     }
@@ -896,6 +908,7 @@ struct PianoLiquidGlassControlCenterView: View {
             }
           }
           .buttonStyle(.plain)
+          .accessibilityIdentifier("rate.\(p.rawValue)")
         }
       }
     }
@@ -925,6 +938,7 @@ struct PianoLiquidGlassControlCenterView: View {
             .background(sel ? Color.yellow : Color.primary.opacity(0.08), in: Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("torch.\(item.ma)")
       }
     }
   }
@@ -944,6 +958,7 @@ struct PianoLiquidGlassControlCenterView: View {
       .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
     }
     .buttonStyle(PianoTouchSpringButtonStyle(pressedScale: 0.97))
+    .accessibilityIdentifier("panel.report")
     .pianoLiquidGlassCard(cornerRadius: 10)
   }
 
@@ -974,6 +989,7 @@ struct PianoLiquidGlassControlCenterView: View {
         .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
       }
       .buttonStyle(PianoTouchSpringButtonStyle(pressedScale: 0.97))
+      .accessibilityIdentifier("panel.update")
       .pianoLiquidGlassCard(cornerRadius: 10)
 
       Button {
@@ -990,6 +1006,7 @@ struct PianoLiquidGlassControlCenterView: View {
         .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
       }
       .buttonStyle(PianoTouchSpringButtonStyle(pressedScale: 0.97))
+      .accessibilityIdentifier("panel.guide")
       .pianoLiquidGlassCard(cornerRadius: 10)
     }
   }
