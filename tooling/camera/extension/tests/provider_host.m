@@ -457,7 +457,9 @@ static void metadata(void)
       CMIOExtensionPropertyState *manufacturer =
           deviceProperties.propertiesDictionary[CMIOExtensionPropertyDeviceManufacturer];
       assert([manufacturer.value hasPrefix:@"Apple"]);
-      assert(deviceProperties.transportType.unsignedIntValue == (uint32_t)'bltn');
+      // Both are built-in to AVFoundation, and only the front is its default where nobody chose a camera (W-504).
+      const BOOL front = [device.device.localizedName isEqualToString:PIANO_FRONT_NAME];
+      assert(deviceProperties.transportType.unsignedIntValue == (front ? (uint32_t)'bltn' : (uint32_t)'pci '));
       assert([deviceProperties.model isEqualToString:@"Xiaomi Pad 8 Pro"]);
     } else {
       puts("SKIP device manufacturer checks: CMIOExtensionPropertyDeviceManufacturer is not exported by this macOS");

@@ -17,6 +17,8 @@ Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions 
 
 - **The flashlight button says why there is no light (`W-504`).** A press without effect used to say nothing, and without the driver the button could not be pressed. One line under its name now gives the reason, and the feedback bundle holds the flashlight's state. **Host only, pending tablet verification**.
 
+- **A new user starts with the front camera in Photo Booth and other apps (`W-504`).** An account that had never chosen a camera got the rear one. A choice already made stays. To change it, use the "Camera" menu in the menu bar at the top of the screen. **Host only, pending tablet verification**.
+
 ## [v1.3.6] — 2027-01-01
 
 Every user should update (see [docs/release-notes/v1.3.6.en.md](docs/release-notes/v1.3.6.en.md)). The GPU driver is still DirectMetal `v1.3.3`.

@@ -1,14 +1,14 @@
 {
   "format": 1,
-  "input_digest": "e3f458cf5f895f9741da86aab8904a8b506de7651a86673e213ec9dc3f16d83b",
+  "input_digest": "5f1ccf22ee458624805dfceaabd3f1b391dd14fd8eeb334129e69349c34693b7",
   "members": {
     "camera/com.unixnu.PianoCamera.Extension.systemextension/Contents/Info.plist": {
       "bytes": 1117,
       "sha256": "b45058d5260734a2943a8a298e0888e04a86f4ca8e4f38b8d78401165fb9c986"
     },
     "camera/com.unixnu.PianoCamera.Extension.systemextension/Contents/MacOS/com.unixnu.PianoCamera.Extension": {
-      "bytes": 130608,
-      "sha256": "85f82527bddfa5b048d097642157a3c1122c33a773ef4d686943ffd0e78f35e7"
+      "bytes": 130560,
+      "sha256": "dcf3641757b10d08601bd0d65bec5ccb892fb5e00a1cdd96f33d22fdf1438383"
     },
     "camera/com.unixnu.PianoCamera.Extension.systemextension/Contents/_CodeSignature/CodeResources": {
       "bytes": 2200,
@@ -88,7 +88,7 @@
         "tooling/camera/extension/Devices.h": "c20319e5e86e9ee51579514c07617dca51daabd6c899dd2da5a2ddbe9ea4a878",
         "tooling/camera/extension/PianoCameraApp.m": "d7092d005fdfa1cab63a4a5bddaf25fae60bf177ddc2d718c18d31884e82dd57",
         "tooling/camera/extension/PianoCameraCapture.m": "2f2553b7a2cc672ffb06b54730611d2240c819e58a95b3ac3a335dd1c5823a6c",
-        "tooling/camera/extension/PianoCameraExtension.m": "c96ef1347641d33ca6c61561350deabcfef20500ceb2e5a7309cda214e2c58f1",
+        "tooling/camera/extension/PianoCameraExtension.m": "4134b71b969044528b4cd502353ee59d70dd270b0b1e808ef8817bed8523bddc",
         "tooling/camera/extension/PianoPreview.h": "5a19a129fe3a2f9ad860b070a08a1a03b580efa4f4d117cb272532aed59df888",
         "tooling/camera/extension/PianoPreview.m": "93b5f91488f78d63d793d86e7f7899e5534a8f385c14f1430697535244e89893",
         "tooling/camera/extension/camera_icon.py": "4b2d8e519c12ba383eca66b886d91c133e9cdd794c35ea5263f81edbe2ab2b45",

@@ -900,11 +900,14 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
                         width:(int32_t)width height:(int32_t)height;
 @end
 
-@implementation PianoDeviceSource
+@implementation PianoDeviceSource {
+  uint32_t _sensor;
+}
 - (instancetype)initWithName:(NSString *)name identifier:(NSString *)identifier sensor:(uint32_t)sensor
                         width:(int32_t)width height:(int32_t)height
 {
   if (!(self = [super init])) return nil;
+  _sensor = sensor;
   NSUUID *deviceID = [[NSUUID alloc] initWithUUIDString:identifier];
   NSString *streamIdentifier = [identifier stringByReplacingOccurrencesOfString:@"50494E4F00" withString:@"50494E4F01"];
   NSUUID *streamID = [[NSUUID alloc] initWithUUIDString:streamIdentifier];
@@ -940,7 +943,10 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
       [properties containsObject:CMIOExtensionPropertyDeviceManufacturer])
     [p setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:@"Apple"]
             forProperty:CMIOExtensionPropertyDeviceManufacturer];
-  if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType]) p.transportType = @((uint32_t)'bltn');   // built-in classification transport
+  // Its default camera, where nobody chose one, is the first 'bltn' of a list in no useful order (the values of a dictionary): only
+  // the front says 'bltn', so every app starts with it; the rear stays built-in as 'pci ' (W-504, docs/drivers/camera.md).
+  if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType])
+    p.transportType = @(_sensor == kPianoCameraFront ? (uint32_t)'bltn' : (uint32_t)'pci ');
   if ([properties containsObject:CMIOExtensionPropertyDeviceModel]) p.model = @"Xiaomi Pad 8 Pro";
   return p;
 }

@@ -20,7 +20,7 @@ tablet qualification. [Hardware backlog, B10 and B11](../BACKLOG-hardware.md#2-b
 (`Signature=adhoc`, `TeamIdentifier=not set`), its application group is `com.unixnu.PianoCamera` and its Mach service
 `com.unixnu.PianoCamera.Extension.service`. `prebuilt/mac/manifest.json` fixes every source and member SHA-256; the CDHash
 XNU's trust cache uses is computed from the binary's SHA-256 CodeDirectory
-(`package-camera.py`'s `macho_cdhash`, 20 bytes truncated; the prebuilt file is `edd0662fc2279fca9d64baa97afcd6ecac5c524a`).
+(`package-camera.py`'s `macho_cdhash`, 20 bytes truncated; the prebuilt file is `7ff4598efcc9c39955c38f085ce854a3bb4ed3b7`).
 `package-camera.py --adhoc` packages exactly those bytes (checked against the manifest) with ad-hoc host and capture apps;
 with no `PIANO_CAMERA_TEAM` configured, plain `package-camera.py` also builds the ad-hoc package. Its `cdhashes.json` records
 `"team": null` and the exact CDHashes; `--verify-adhoc` prints them (`CDHASH <identifier> <40 hex>`). `stage.py` passes
@@ -618,7 +618,12 @@ Research of 2026-11-12 (public documentation and developer reports, sources at t
   ring (N RAW slots, each with a sequence number, the start-of-frame `mach_absolute_time`, exposure, gain, Bayer order, stride),
   mapped with `IOConnectMapMemory64`; frame-ready as an async notification (no polling); AE controls (exposure, gain, frame length);
   the torch through PianoTorch's `PianoTorchSet`.
-- **The device.** Names "Front Camera" / "Rear Camera", model "Xiaomi Pad 8 Pro", transport built-in, fixed device UUIDs; formats
+- **The default camera (W-504).** An app without a recorded choice gets AVFoundation's fallback: the first awake camera with transport
+  `'bltn'`. The list it walks is `allValues` of a dictionary keyed by device, so the provider's order is lost: with our two UUIDs the
+  rear always came first. The front alone says `'bltn'` now; the rear says `'pci '`, which AVFoundation also counts as built-in
+  (`-[AVCaptureDALDevice deviceType]`: `bltn`, `usb `, `pci `). A recorded choice comes before the fallback and stays. In Photo Booth
+  the user changes the camera in the menu bar: Camera (摄像头).
+- **The device.** Names "Front Camera" / "Rear Camera", model "Xiaomi Pad 8 Pro", transport as above, fixed device UUIDs; formats
   `420v`/`420f` and BGRA (QuickTime wanted BGRA listed) at 1280×960 and 1920×1440 (4:3, the sensors' aspect; 1280×720 cropped for
   apps that ask), frame durations 1/30..1/15 s, host-time clock; samples sent with `send(_:discontinuity:hostTimeInNanoseconds:)`
   from an IOSurface-backed pool. There is no position property: Front/Back come from the names only (`AVCaptureDevice.position` stays

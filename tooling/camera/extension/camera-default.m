@@ -120,8 +120,8 @@ static NSString *appChoiceKey(NSString *domain)
 }
 
 // What each app opens: its own saved choice first (QuickTime), else the front history entry. No recorded choice at all means the
-// app takes the discovery order, which lists the front first (the provider adds Front, then Rear; with the pattern camera off):
-// ready, reported as such. Any recorded choice of another camera, or an unreadable history layout, is not ready.
+// app takes AVFoundation's default, the one camera with built-in transport: the front (PianoCameraExtension.m, W-504). Ready, and
+// reported as such. Any recorded choice of another camera, or an unreadable history layout, is not ready.
 static BOOL checkTargets(PianoHistoryReader read, PianoAppReader app)
 {
   BOOL ready = YES;
