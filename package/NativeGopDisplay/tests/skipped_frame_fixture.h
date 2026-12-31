@@ -78,6 +78,7 @@ IOLock *IOLockAlloc() { return new IOLock; }
 void IOLockFree(IOLock *lock) { delete lock; }
 constexpr int THREAD_UNINT = 0, KERN_SUCCESS = 0;
 void IOLockSleep(IOLock *, void *, int) { std::abort(); }
+int IOLockSleepDeadline(IOLock *, void *, uint64_t, int) { std::abort(); }
 using thread_t = void *;
 template <class F> int kernel_thread_start(F, void *, thread_t *) { return 1; }
 void thread_deallocate(thread_t) {}
@@ -114,6 +115,7 @@ struct NativeGopDisplay {
         const BandWork *work;
         uint8_t *workspace = nullptr;
         uint64_t readNs = 0, convertNs = 0, writeNs = 0;
+        gopcompose::ComposeCursor *pointer = nullptr;
         unsigned index;
         bool aborted = false;
     };
@@ -136,6 +138,7 @@ struct NativeGopDisplay {
         PianoDpuFlipRequest fallbackFlip{};
         gopcopy::Schedule schedule;
         BandWorker workers[gopcopy::kMaxWorkers];
+        gopcompose::ComposeCursor composeCursor;
     } state, *fSwapTimeline = &state;
 
     // The GPU: what it handed out and what it retired. Not answering: a device loss.
@@ -264,9 +267,10 @@ struct NativeGopDisplay {
     bool runVideoJob(const Job &, bool covered, bool &shown);
     bool openVideo(const Job &);
     void composeBands(BandWorker &);
+    void pollComposeCursor() { std::abort(); }   // no direct frame here
     bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, IOSurface *cursor, const gopcompose::Overlay &,
                  const Rect &onPanel, bool *complete = nullptr, const ScaledCopy *scaled = nullptr, bool recovering = false,
-                 bool *frameCopied = nullptr, bool leasedShadow = false);
+                 bool *frameCopied = nullptr, bool leasedShadow = false, bool deferPublish = false);
     void queueRefresh(const Job &, bool nativeRecovery = false);
     void drainFenceCursor_gated() {}
     void retryTick();

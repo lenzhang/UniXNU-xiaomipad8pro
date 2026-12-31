@@ -708,6 +708,34 @@ inline bool waitingCursor(const Slot &slot, const Job &frame, Job &move)
   return true;
 }
 
+// The pointer while the copy thread composes a frame into memory: the direct frame before it is still on the panel with the pointer on
+// its own plane, so that plane can go on moving. The copy thread's alone.
+struct ComposeCursor {
+  static constexpr uint64_t kNever = UINT64_MAX;
+  bool enabled = false;
+  bool active = false;   // the bands read the frame's glyph: it may move, another picture has to wait
+  uint64_t at = 0;       // when the plane is looked at next (cursorWaitSlice's deadline)
+  uint64_t spent = 0;    // on this composition's looks, in the clock's ticks
+  uint64_t moves = 0, us = 0, maxUs = 0, redrawn = 0;   // since boot; redrawn: pictures that got the pointer's new place
+
+  void begin(bool possible)
+  {
+    active = enabled && possible;
+    at = spent = 0;
+  }
+  bool due(uint64_t now) const { return active && now >= at; }
+  // A look is over. The picture is not held up for more than limit in all, but for the look that passes it.
+  void looked(bool more, uint64_t ticks, uint64_t limit)
+  {
+    spent += ticks;
+    if (!more || spent > limit) at = kNever;
+  }
+  bool allows(const Job &move, const Job &frame) const
+  {
+    return !active || (move.cursorPositionOnly && move.overlay == frame.overlay);
+  }
+};
+
 // Transfer the snapshot's reference to the frame. A newer job may already
 // occupy the slot. Only remove the exact cursor-only job we presented.
 inline bool acceptCursor(Slot &slot, Busy &busy, Job &frame, Job &move, Job &removed)
@@ -756,6 +784,7 @@ struct Plan {
   bool bootBack = false;     // then ask the DPU for the boot framebuffer back (flip mode)
   bool cursorForced = false; // the composition fallback has a visible cursor
 };
+inline constexpr Plan kNoRows{};
 
 enum class CursorWork { legacy, frame, update, shadow };
 inline CursorWork cursorWork(bool enabled, const PanelState &panel, const Job &job, bool cursorRequested)
