@@ -9,7 +9,6 @@ final class TabletUpdate {
   private(set) var state = UpdateState()
   private(set) var busy = false
   @ObservationIgnored var onChange: (() -> Void)?
-  @ObservationIgnored var onRequest: (() -> Void)?   // the button: the panel asks for a confirmation, then calls install()
   @ObservationIgnored private let read: @Sendable () -> UpdateState
   @ObservationIgnored private let send: @Sendable () -> BootFlagReply
 
