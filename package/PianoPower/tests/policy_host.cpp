@@ -3165,7 +3165,7 @@ static void testPdGapFcc()
     s.cfg.hv_order = s.cfg.hv_caps = s.cfg.qc = s.cfg.fv_hot = 1; s.cfg.stock_table = 1;
     s.loadMa = 3200; s.soc = 74; s.contractGen = 20;
     s.pd({{5000, 5000, 3000}, {9000, 9000, 3000}});
-    if (watch) s.hwAicl = 0;   // the firmware's AICL has not run at 9 V yet: the watch holds the 9 V row at the limit in force
+    if (watch) s.hwAicl = 0;   // the firmware's AICL has not run at 9 V yet
     uint32_t firstFcc9 = 0;
     for (unsigned i = 0; i < 60 && !firstFcc9; ++i) {
       s.step(i ? 1000 : 5000);

@@ -2260,7 +2260,8 @@ static void detached(const PianoChargeConfig *c, const PianoChargeInput *in, Pia
     s->charging_done = s->recharged = s->cell_hold = 0;
     s->aicl_collapsed = s->aicl_enabled = s->restart_aicl = 0;
     s->aicl_floor = s->aicl_ran_ma = 0;
-    s->hv_aicl_deadline_ms = s->aicl_watch_ms = 0;
+    s->hv_aicl_asked = 0;
+    s->aicl_watch_ms = 0;
     s->hv_ma = 0;
     s->pd_5v_high = 0;
     if (warm_float(c) || (s->touched & (1u << PIANO_CHG_S_FV))) {
@@ -2848,24 +2849,20 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     }
     /* the charge current: the class's; a source whose Type-C current the steps follow above its row is a 1.5 / 3 A source, so the
      * DCP row's (2000, within the ceiling: 1500 at stage A); the derating is the same, and the input limit still governs the input */
-    /* the 9 V row's input limit before the AICL watch below may hold the request at the limit in force: the stock 9 V charge
-     * current (2 x the row) follows the row, never a transient hold (pad2 2026-12-06 20:57: the row 1600 held at 100 for the
-     * watch gave fcc 200, and every later raise was dropped behind the decisions of an unresolved UCSI snapshot) */
-    const uint32_t row_icl = icl;
     if (!pd_hv || ((in->valid & PIANO_CHG_IN_HW_AICL) && in->hw_aicl == 1))
-        s->hv_aicl_deadline_ms = 0;
+        s->hv_aicl_asked = 0;
     if (pd_hv && stock_pd(c) && piano_charge_source_aicl(c) && input_hv_ok && !cp_buck_owns(in) &&
         !s->contract_transition && (in->valid & PIANO_CHG_IN_HW_AICL)) {
         if (in->hw_aicl != 1 && icl > s->icl_set) {
             const unsigned slot = PIANO_CHG_S_AICL;
-            if (!s->hv_aicl_deadline_ms) {
-                s->hv_aicl_deadline_ms = now + AICL_WATCH_MS;
+            /* The enable goes out ahead of the input vote, and the vote does not wait for it: the reference has no AICL step at
+             * 9 V at all (xiaomi_mca.c:2492-2494 only below 6 V, 2513 writes the row at once), and 0x2012 reads 0 on this tablet
+             * after a write it took. A 10 s wait of ours kept the input at 100 mA after every change to 9 V (2026-12-31). */
+            if (!s->hv_aicl_asked) {
+                s->hv_aicl_asked = 1;
                 s->aicl_enabled = 0;  /* an ACK at 5 V cannot confirm the 9 V enable */
             }
-            if (s->tries[slot] < TRIES && now < s->hv_aicl_deadline_ms) {
-                if (!s->aicl_enabled) plan_write(c, s, p, now, slot, PIANO_CHG_AICL_ENABLE, 1, 1);
-                icl = s->icl_set ? s->icl_set : PIANO_CHG_ICL_DEFAULT;
-            }
+            if (s->tries[slot] < TRIES && !s->aicl_enabled) plan_write(c, s, p, now, slot, PIANO_CHG_AICL_ENABLE, 1, 1);
         } else if (in->hw_aicl == 1 && icl == s->icl_set && s->aicl_ran_ma != icl &&
                    !(s->pending & (1u << PIANO_CHG_S_ICL)) && (in->valid & PIANO_CHG_IN_ICL) &&
                    in->icl_ma == (int32_t)icl && !s->restart_aicl) {
@@ -2876,7 +2873,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     if (!hv_on && ramped(c) && p->icl_why == PIANO_CHG_ICL_RP) full = umax(full, piano_charge_fcc_full(PIANO_CHG_C_DCP, 0));
     /* ICL/AICL limits source draw. The PMIC allocates the remaining power after system load to battery CC/CV. */
     const int fast = hv_on && hv_caps(c);
-    const uint32_t pd_fcc = stock_pd(c) ? umin(s->hv_pps ? 3500u : 3000u, 2 * umax(icl, row_icl)) :
+    const uint32_t pd_fcc = stock_pd(c) ? umin(s->hv_pps ? 3500u : 3000u, 2 * icl) :
                             c->source_max ? 4000u : umin(4000u, 2 * icl);
     if (fast && s->hv_qc) full = piano_charge_qc_fcc_9v(s->type);
     if (pd_hv) full = pd_fcc;

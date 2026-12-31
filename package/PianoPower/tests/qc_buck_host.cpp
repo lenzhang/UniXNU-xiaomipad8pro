@@ -129,11 +129,17 @@ static void aicl()
     b.link.syncPpsOption(b.m);
     b.hwAicl = 0;
     CHECK(b.untilOn());
-    CHECK(b.icl <= 500 && b.wrote(PIANO_CHG_AICL_ENABLE, 1));
+    // enabled ahead of the input vote, which does not wait for the read-back
+    size_t enable = 0, vote = 0;
+    for (size_t i = 0; i < b.writes.size(); ++i) {
+        if (b.writes[i].property == PIANO_CHG_AICL_ENABLE) enable = i + 1;
+        if (b.writes[i].property == PIANO_CHG_ICL && b.writes[i].value == 700) vote = i + 1;
+    }
+    CHECK(b.icl == 700 && enable && vote > enable);
     const auto start = b.writes.size();
     b.hwAicl = 1;
     b.tick();
-    CHECK(b.icl == 700 && !b.count(PIANO_CHG_RERUN_AICL, start));
+    CHECK(b.icl == 700 && b.count(PIANO_CHG_RERUN_AICL, start) == 1);
     b.tick();
     CHECK(b.count(PIANO_CHG_RERUN_AICL, start) == 1);
     b.m.valid |= 1u << McaAiclStatus;

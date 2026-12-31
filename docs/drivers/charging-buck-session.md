@@ -153,7 +153,9 @@ of that decision, -1 when not read, and its uptime. `fallback=6` (READBACK) in
 and in the contract (`strict_hv` in `ChargePolicy.c`). Measured on 2026-12-31, bus
 5071 mV with the 9 V contract still in hand for 4.7 s, because the charger announces
 no change of its request and the status poll runs every 5 s. A bus reading that
-contradicts the contract now has the contract read at once.
+contradicts the contract now has the contract read at once. The input then goes to the
+9 V row in the same decision; a wait of ours for `0x2012`, which reads 0 on this tablet
+after a write it took, had kept it at 100 mA for 10 s (402.5-412.6 s in that recording).
 
 After our own write of the enable bit the codec calls the bit and the charger status
 unknown until they are read again. A decision in between used to take our own old 0

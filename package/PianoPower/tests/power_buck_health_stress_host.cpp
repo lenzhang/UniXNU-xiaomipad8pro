@@ -691,12 +691,11 @@ static void stuckHvAicl() {
     b.verifyBusy = false;
     while (b.bus == 5000 && b.now < 60000) b.tick(500);
     CHECK(b.bus == 9000);
-    b.tick(500);
-    CHECK(b.icl < 1600);
-    for (unsigned i = 0; i < 7; ++i) b.tick(500);
-    if (refuse) CHECK(b.link.st.tries[PIANO_CHG_S_AICL] == 3 && b.icl == 1600);
-    else CHECK(b.icl < 1600);
-    for (unsigned i = 0; i < 14; ++i) b.tick(500);
+    // the row at once, as the reference; until 2026-12-31 the input stood still for 10 s here
+    for (unsigned i = 0; i < 4; ++i) b.tick(500);
+    CHECK(b.icl == 1600);
+    for (unsigned i = 0; i < 18; ++i) b.tick(500);
+    if (refuse) CHECK(b.link.st.tries[PIANO_CHG_S_AICL] <= 3);
     CHECK(b.bus == 9000 && b.icl == 1600 && b.fcc == 3000);
   }
 }
