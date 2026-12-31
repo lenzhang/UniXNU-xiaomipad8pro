@@ -463,6 +463,13 @@ reused without listing pages or invalidating the TLB. A superseded window keeps 
 bounded LRU skips shown, pending and held windows. Replacement and eviction release the pin only after unmapping and TLB
 synchronization.
 
+The clean of a direct frame follows the policy of every flip (the clean, section 4.2 step 3): a write-combined backing is cleaned as
+a whole once for each generation of its attributes, then a frame needs the DSB alone. An ordinary flip and a direct frame of one
+window share that knowledge. This work lies between the GPU's fence and the flush, so each microsecond of it is taken from the
+GPU's part of the refresh. Until GitHub #29 every direct frame cleaned all of its 27 MB there: `fence_to_flush_us` of
+`machdep.piano_dpu_present_timing` read 2 to 8 ms and more for as many frames as `machdep.piano_dpu_direct_scanout` counted hits.
+Nothing in that interval waits for the panel; the wait for the latch comes after the flush. The `clean:` lines count direct frames too.
+
 A window holds a producer lease from the flush that stages it to the flush that replaces it, and that flush ends the lease only
 with proof: none of its stores was refused, both pipes read back the new address, and both links passed a frame boundary after CTL
 acceptance. Without it the leases, the pins and the panel's power stay, and the caller asks again. The next return to the shadow

@@ -3249,6 +3249,77 @@ static void testDirectMappingCache()
   }
 }
 
+// The clean of a direct frame (GitHub #29): between the GPU's fence and the flush, so its time is taken from the frame. A backing
+// whose pages stay write-combined is cleaned once, as in an ordinary flip and with the same epoch. Everything else as before: whole.
+static void testDirectCleanOnce()
+{
+  const uint64_t bytes = kSplashStride * kPanelHeight;
+  Rig r;
+  CHECK(r.ready());
+  directCrossbar(r);
+  r.f.cfg.directScanout = true;
+  r.f.sharedContext = r.hw.sharedSmmu = true;
+  FakeSurface a(0x8c3000000ull, bytes), b(0x8d3000000ull, bytes), c(0x8e3000000ull, bytes);
+  FakeSurface *surfaces[3] = {&a, &b, &c};
+  uint64_t frames = 0;
+  // One frame of the swapchain; what it took from the fence to the flush.
+  const auto show = [&](FakeSurface *target) {
+    auto request = directRequest(r, target);
+    CHECK(r.f.requestDirect(request) == kPianoDpuFlipShown);
+    CHECK(r.f.st.flips == ++frames && frames == r.f.st.cleanInits + r.f.st.cleanSkips + r.f.st.cleanFull);
+    return request.flip.workUs;
+  };
+  uint32_t first = 0;
+  for (FakeSurface *s : surfaces) first = show(s);
+  CHECK(r.f.st.cleans == 3 && r.f.st.cleanInits == 3 && r.hw.walks == 3 && r.hw.cleanBytes == bytes && !r.hw.cleanOffset);
+  const uint64_t cleanUs = r.f.st.cleanUs;
+  CHECK(cleanUs >= 300 && first >= 100);   // the model's clean is 100 us
+  for (unsigned n = 0; n < 30; ++n) CHECK(show(surfaces[n % 3]) < 100);
+  CHECK(r.f.st.cleans == 3 && r.f.st.cleanSkips == 30 && r.hw.walks == 3 && r.f.st.cleanUs == cleanUs);
+
+  // The kernel changed an attribute: that window is mapped anew, read once and cleaned whole, the others are not.
+  a.setCacheable(0, 1, true);
+  a.setCacheable(0, 1, false);
+  for (unsigned n = 0; n < 6; ++n) show(surfaces[n % 3]);
+  CHECK(r.f.st.cleans == 4 && r.f.st.cleanInits == 4 && r.f.st.cleanSkips == 35 && r.hw.walks == 4);
+  // One cacheable page: cleaned whole for every frame, read once.
+  a.setCacheable(7, 1, true);
+  for (unsigned n = 0; n < 6; ++n) show(surfaces[n % 3]);
+  CHECK(r.f.st.cleans == 6 && r.f.st.cleanInits == 5 && r.f.st.cleanFull == 1 && r.f.st.cleanSkips == 39 && r.hw.walks == 5);
+  CHECK(r.hw.cleanBytes == bytes && r.f.st.cleanReasons[unsigned(CleanReason::attributes)] == 1);
+  // No answer from the kernel, or another cache mode: nothing is known of the window, cleaned for every frame.
+  const uint64_t generation = b.generation;
+  for (unsigned i = 0; i < 2; ++i) {
+    if (i) b.cacheMode = 0;
+    else b.generation = 0;
+    const uint64_t cleans = r.f.st.cleans, full = r.f.st.cleanFull;
+    for (unsigned n = 0; n < 3; ++n) {
+      show(&b);
+      show(&c);
+    }
+    CHECK(r.f.st.cleans == cleans + 3 && r.f.st.cleanFull == full + 3);
+    b.generation = generation;
+  }
+  b.cacheMode = kSurfaceWriteCombined;
+  show(&b);   // known again only after a clean of its own
+  CHECK(r.f.st.cleanInits == 6);
+  // An ordinary flip and a direct frame of the same window share what is known of it.
+  auto shadow = directRequest(r, nullptr);
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+  const uint64_t cleans = r.f.st.cleans;
+  auto ordinary = req(&c);
+  CHECK(r.f.request(ordinary, true) == kPianoDpuFlipShown);
+  ++frames;
+  CHECK(r.f.st.cleans == cleans);
+  show(&b);   // the return to the shadow let go of b's window: mapped and cleaned again
+  show(&c);
+  CHECK(r.f.st.cleans == cleans + 1);
+  r.f.revert("model done");
+  CHECK(!a.refs && !b.refs && !c.refs && !r.hw.liveCookies);
+  printf("PianoDpu direct clean: a write-combined backing once, %llu of %llu frames with the barrier alone\n",
+         (unsigned long long)r.f.st.cleanSkips, (unsigned long long)frames);
+}
+
 // A direct cache hit on a window still pending or held by an ordinary flip's unanswered flush: any refusal keeps the window
 // mapped and pinned (no eviction, no unmap) as that flip left it, with the lease the request brought, and asks for the shadow. The
 // shadow's drain ends the lease and the marks.
@@ -3636,6 +3707,7 @@ static void testDirectRefusedBeforeFlush()
       FakeSurface a(0x8c3000000ull, bytes), b(0x8d3000000ull, bytes), c(0x8e3000000ull, bytes);
       auto qa = directRequest(r, &a), qb = directRequest(r, &b), qc = directRequest(r, &c), shadow = directRequest(r, nullptr);
       if (refusal == Refusal::clean || refusal == Refusal::fence || refusal == Refusal::stale) {   // b cached
+        b.cacheMode = 0;   // cleaned for every frame: the refusal comes at that clean
         auto cached = req(&b);
         CHECK(shown ? r.f.requestDirect(qb) == kPianoDpuFlipShown : r.f.request(cached) == kPianoDpuFlipShown);
       } else if (refusal == Refusal::evict) {   // b cached with another backing: it goes before the new one is mapped
@@ -6720,6 +6792,7 @@ int main(int argc, char **argv)
   testDirectTimeoutAndReset();
   testDirectFirstEviction();
   testDirectMappingCache();
+  testDirectCleanOnce();
   testDirectCacheHeldRejection();
   testModeQuarantineHoldsScanout();
   testFaultCostsItsFrame();

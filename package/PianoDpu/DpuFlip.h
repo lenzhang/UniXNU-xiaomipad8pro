@@ -2854,8 +2854,9 @@ class Flipper {
       st.mapUs += hw.nowUs() - t0;
       ++st.maps;
     }
-    const unsigned count = slots.slot[index].pages;
-    if (!hw.surfaceDirectClean(tables.slotL3(index), count, length))
+    // As for any flip: a backing whose pages stayed write-combined since its whole clean needs the barrier alone.
+    const auto action = cleanForFlip(index, r, need, true, !cached, true);
+    if (action == CleanEpoch::Action::refused)
       return rejectDirect(request, s, kPianoDpuFlipClean);
     if (!hw.surfaceDirectProducer(request))
       return rejectDirect(request, s, kPianoDpuFlipFence);
@@ -2898,6 +2899,7 @@ class Flipper {
     }
     latchClean();
     ++st.flips;
+    st.recordCleanShown(action);
     return r.result = kPianoDpuFlipShown;
   }
 
@@ -3390,7 +3392,9 @@ class Flipper {
     giveUp(why);
   }
 
-  CleanEpoch::Action cleanForFlip(unsigned s, const PianoDpuFlipRequest &r, const Need &need, bool producerComplete, bool mapped)
+  // leased: a direct frame's clean is of its whole backing and refuses a page that is neither write-back nor write-combined.
+  CleanEpoch::Action cleanForFlip(unsigned s, const PianoDpuFlipRequest &r, const Need &need, bool producerComplete, bool mapped,
+                                  bool leased = false)
   {
     const smmu::Slot &slot = slots.slot[s];
     const uint64_t *ptes = tables.slotL3(s);
@@ -3410,7 +3414,8 @@ class Flipper {
     };
     const auto clean = [&](bool wholeBacking) {
       const uint64_t from = hw.nowUs();
-      const bool ok = hw.surfaceCleanPhysical(ptes, wholeBacking ? 0 : need.offset, wholeBacking ? backingBytes[s] : need.bytes);
+      const bool ok = leased ? hw.surfaceDirectClean(ptes, slot.pages, backingBytes[s])
+                             : hw.surfaceCleanPhysical(ptes, wholeBacking ? 0 : need.offset, wholeBacking ? backingBytes[s] : need.bytes);
       st.cleanUs += hw.nowUs() - from;
       if (ok) ++st.cleans;
       else ++st.cleanFailures;

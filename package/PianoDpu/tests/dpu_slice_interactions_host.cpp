@@ -698,6 +698,7 @@ struct DailyFlipIo {
     barrier();
     return true;
   }
+  bool surfaceDirectClean(const uint64_t *ptes, unsigned, uint64_t bytes) { return surfaceCleanPhysical(ptes, 0, bytes); }
   void note(const char *, ...) {}
 };
 
