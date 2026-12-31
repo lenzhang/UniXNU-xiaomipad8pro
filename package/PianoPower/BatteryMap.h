@@ -188,16 +188,17 @@ inline BatteryValues mapBattery(const GaugeReading *packs, unsigned n, const Pac
 
 // What macOS is shown as "charging" (docs/drivers/charging-policy.md 33.8). Near full the battery takes little, and a short load above the
 // charger's power takes even that: the word follows at once when charging starts or may not go on, and a minute late when only the
-// current dips. A low battery gets no such minute: its warnings must not wait (BatteryReserve.h).
+// current dips. A low battery gets no such minute: its warnings must not wait (BatteryReserve.h). Nor does a plug that the hardware no
+// longer sees, while the firmware or the AC debounce still holds the power source.
 constexpr int kChargingShownMa = 50;
 constexpr uint64_t kChargingHeldMs = 60000;
 constexpr unsigned kChargingHeldPercent = 20;
 struct ChargingShown {
   bool on = false;
   uint64_t takenMs = 0;   // the battery last took current
-  bool step(bool allowed, bool taking, unsigned percent, uint64_t now) {
+  bool step(bool allowed, bool taking, bool plugged, unsigned percent, uint64_t now) {
     if (allowed && taking) takenMs = now;
-    return on = allowed && (taking || (on && percent > kChargingHeldPercent && now - takenMs < kChargingHeldMs));
+    return on = allowed && (taking || (on && plugged && percent > kChargingHeldPercent && now - takenMs < kChargingHeldMs));
   }
 };
 

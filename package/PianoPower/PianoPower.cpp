@@ -3146,7 +3146,8 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
     // The buck enable does not describe charge through the pump. Keep a limit hold
     // visible while the disable is in flight and the gauge still shows positive current.
     v.charging = gChargingShown.step(v.external && !v.full && !v.holdSoc && (enable || adc),
-                                     fBattery.charging && fBattery.currentMa >= pianopower::kChargingShownMa, v.percent, v.sampleMs);
+                                     fBattery.charging && fBattery.currentMa >= pianopower::kChargingShownMa,
+                                     !v.acHeld && (!fCxHave || usbInPlugged), v.percent, v.sampleMs);
     if (!v.charging) v.timeToFull = v.timeRemaining = kTimeUnknown;
   } else {
     debounceExternal(v, published, acGone, t);

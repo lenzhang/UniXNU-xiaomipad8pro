@@ -91,7 +91,7 @@ struct Tablet : Bench {
         power(1);
         tick(1000);
         const bool full = combinePacks(packs, 2).full;
-        const bool now_shown = status.step(connected && !full && !link.st.hold && enable, battMa >= kChargingShownMa, unsigned(percent()), now);
+        const bool now_shown = status.step(connected && !full && !link.st.hold && enable, battMa >= kChargingShownMa, connected, unsigned(percent()), now);
         if (now_shown != shown) ++flips;
         shown = now_shown;
         if (battMa < -20) ++drains;
@@ -321,10 +321,11 @@ static void fixed()
 static void shownWords()
 {
     ChargingShown s;
-    CHECK(!s.step(true, false, 98, 1000) && s.step(true, true, 98, 2000));
-    CHECK(s.step(true, false, 98, 61999) && !s.step(true, false, 98, 62000) && !s.step(true, false, 98, 62001));
-    CHECK(s.step(true, true, 98, 70000) && !s.step(false, true, 98, 70001) && !s.step(true, false, 98, 70002));   // not allowed: at once
-    CHECK(s.step(true, true, 20, 80000) && !s.step(true, false, 20, 80001));                                         // low battery: at once
+    CHECK(!s.step(true, false, true, 98, 1000) && s.step(true, true, true, 98, 2000));
+    CHECK(s.step(true, false, true, 98, 61999) && !s.step(true, false, true, 98, 62000) && !s.step(true, false, true, 98, 62001));
+    CHECK(s.step(true, true, true, 98, 70000) && !s.step(false, true, true, 98, 70001) && !s.step(true, false, true, 98, 70002));   // not allowed: at once
+    CHECK(s.step(true, true, true, 20, 80000) && !s.step(true, false, true, 20, 80001));                                         // low battery: at once
+    CHECK(s.step(true, true, true, 98, 90000) && !s.step(true, false, false, 98, 90001) && !s.step(true, false, true, 98, 90002));   // the plug is gone, the firmware still says AC
 }
 
 int main()
