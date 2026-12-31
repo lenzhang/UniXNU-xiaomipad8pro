@@ -7,6 +7,7 @@ Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions 
 
 ## [Unreleased]
 
+- **One line over the PIN's digits unlocks (`W-447`).** On the number pad of the lock screen and of the Touch Lock window the finger goes down on the first digit and slides over the others; tapping works as before and the PIN stays the same. "Hide trace" hides this line too. A 3x3 pattern set beside a PIN is now what the lock screen shows first; it used to show the number pad. **Host-verified only, awaiting a tablet.**
 - **A fresh installation no longer writes 40 GiB of zeros first (`W-442`).** One user's installation stopped there with a write error. The old data is now discarded, the space is read back piece by piece, and zeros are written only where something is left, with the progress shown. A failed installation's log and report carry the kernel's last 60 lines about storage and memory, redacted like the rest before they are sent. **Host-verified only, awaiting a tablet.**
 - **A restart in the first minute after a start no longer ends in Fastboot (`W-450`).** The count that catches a tablet failing to start again and again was cleared only when the desktop was there or after 60 seconds, so an ordinary restart before that looked like a failed start. Restart and Shut Down now clear it first. **Pending tablet verification**.
 - **The start shows the project's picture again (`W-446`).** Public versions never carried it and showed an Apple logo. The Xiaomi logo before it is drawn by the tablet's own boot loader and stays. **Pending tablet verification**.

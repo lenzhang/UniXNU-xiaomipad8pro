@@ -102,6 +102,103 @@ public enum PianoDisplayGeometry {
     }
 }
 
+/// Where the PIN pad's keys are: three columns and four rows, 0 in the middle of the last one. The view places the keys by these
+/// numbers and PianoPinSlide finds them by the same ones.
+public struct PianoPinPadLayout: Equatable, Sendable {
+    /// A sliding finger enters a key inside this circle, a quarter of the way to the next key (30 of 120 pt, 4.4 mm, at 1600x1068).
+    /// The lane between two neighbours is then as wide as a circle, for 1->3 in an arc; the straight lines 1->6 and 1->8 pass the
+    /// keys beside them at 0.45 of the way, 1->0 at 0.32.
+    public static let innerShare: CGFloat = 0.25
+
+    public let keyDiameter: CGFloat
+    public let columnGap: CGFloat
+    public let rowGap: CGFloat
+
+    public init(keyDiameter: CGFloat, columnGap: CGFloat, rowGap: CGFloat) {
+        self.keyDiameter = keyDiameter
+        self.columnGap = columnGap
+        self.rowGap = rowGap
+    }
+
+    public static func lockScreen(for size: CGSize) -> PianoPinPadLayout {
+        let gap: CGFloat = size.width >= size.height ? 18 : 22
+        return PianoPinPadLayout(keyDiameter: PianoDisplayGeometry.pinKeyDiameter(for: size), columnGap: gap, rowGap: gap)
+    }
+
+    public var size: CGSize {
+        CGSize(width: 3 * keyDiameter + 2 * columnGap, height: 4 * keyDiameter + 3 * rowGap)
+    }
+
+    public var innerRadius: CGFloat { (keyDiameter + min(columnGap, rowGap)) * Self.innerShare }
+
+    public func center(column: Int, row: Int) -> CGPoint {
+        CGPoint(x: keyDiameter / 2 + CGFloat(column) * (keyDiameter + columnGap),
+                y: keyDiameter / 2 + CGFloat(row) * (keyDiameter + rowGap))
+    }
+
+    public func center(of digit: Int) -> CGPoint {
+        digit == 0 ? center(column: 1, row: 3) : center(column: (digit - 1) % 3, row: (digit - 1) / 3)
+    }
+}
+
+/// One finger on the PIN pad, from the digit it went down on to its lift: a tap, or one line over the PIN's digits.
+public struct PianoPinSlide: Equatable, Sendable {
+    public let start: CGPoint                      // where the finger went down
+    public private(set) var digits: [Int] = []     // entered by this finger, in order
+    public private(set) var finger: CGPoint
+    public private(set) var held: Int?             // the key it is on; it counts again only after the finger left the whole key
+    public private(set) var spent = false          // the PIN is full or input was refused: nothing more until the finger lifts
+
+    public init(start: CGPoint) {
+        self.start = start
+        finger = start
+    }
+
+    /// The finger went down on a key, which counts at once. `room`: how many digits may still be entered, 0 while input is refused.
+    public mutating func down(on digit: Int, room: Int) -> [Int] {
+        enter([digit], room: room)
+    }
+
+    /// The finger moved in a straight line since the last sample. Returns the digits whose inner circle it met on the way, in order.
+    public mutating func move(to point: CGPoint, room: Int, on pad: PianoPinPadLayout) -> [Int] {
+        let from = finger
+        finger = point
+        guard !spent else { return [] }
+        let met = (0...9).compactMap { digit -> (at: CGFloat, digit: Int)? in
+            guard digit != held, let at = Self.entry(from, point, pad.center(of: digit), pad.innerRadius) else { return nil }
+            return (at, digit)
+        }
+        let entered = enter(met.sorted { $0.at < $1.at }.map(\.digit), room: room)
+        if let key = held {
+            let center = pad.center(of: key)
+            if hypot(point.x - center.x, point.y - center.y) > pad.keyDiameter / 2 { held = nil }
+        }
+        return entered
+    }
+
+    private mutating func enter(_ met: [Int], room: Int) -> [Int] {
+        let entered = Array(met.prefix(max(0, room)))
+        digits += entered
+        spent = entered.count >= room
+        held = spent ? nil : entered.last ?? held
+        return entered
+    }
+
+    /// How far along a->b (0...1) the line comes into the circle; nil when it does not.
+    private static func entry(_ a: CGPoint, _ b: CGPoint, _ center: CGPoint, _ radius: CGFloat) -> CGFloat? {
+        let dx = b.x - a.x, dy = b.y - a.y
+        let ax = a.x - center.x, ay = a.y - center.y
+        let outside = ax * ax + ay * ay - radius * radius
+        if outside <= 0 { return 0 }
+        let length = dx * dx + dy * dy
+        let toward = -(ax * dx + ay * dy)
+        let root = toward * toward - length * outside
+        guard toward > 0, root >= 0 else { return nil }
+        let at = (toward - root.squareRoot()) / length
+        return at <= 1 ? at : nil
+    }
+}
+
 /// Verified snapshot of the current Aqua CGSession lock state.
 public enum PianoSessionLockSnapshot: Equatable, Sendable {
     case valid(onConsole: Bool, screenIsLocked: Bool)

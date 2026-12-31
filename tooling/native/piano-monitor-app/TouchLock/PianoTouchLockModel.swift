@@ -167,6 +167,8 @@ final class PianoTouchLockModel {
   var hasSecret: Bool { status.map { $0.pin || $0.pattern } ?? false }
   var canRestoreAutoLogin: Bool { defaults.bool(forKey: Self.endedAutoLogin) }
   var pinReady: Bool { Self.pinDigits.contains(digits) }
+  /// How many digits the keypad may still enter.
+  var pinRoom: Int { (step == .again(.pin) ? first.count : Self.pinDigits.upperBound) - digits }
 
   // MARK: The start page
 

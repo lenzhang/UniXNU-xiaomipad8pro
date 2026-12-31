@@ -4,7 +4,7 @@
 //
 // PianoPinPadView — Fullscreen Dark Clear Liquid Glass PIN, 3x3 Pattern & System Password
 // Unlock UI for Xiaomi Pad 8 Pro (piano, 11.2" 3200x2136 Retina display, macOS 27.3.1 arm64e):
-//   - Large touch-friendly 4/6-digit (4..8) PIN buttons & 3x3 gesture pattern grid
+//   - Large touch-friendly 4/6-digit (4..8) PIN buttons, tapped or crossed in one line, & 3x3 gesture pattern grid
 //   - Left / Center / Right one-handed offset layout for landscape & portrait
 //   - Interactive hidden-trace privacy toggle (persisted live to vault preferences)
 //   - One-tap fallback button "使用系统密码" (raises piano-osk PianoTouchKeyboard and focuses
@@ -182,19 +182,16 @@ struct PianoFocusableSecureField: NSViewRepresentable {
 // MARK: - Zero-Latency Touch-Down Circular Liquid Glass Digit Key
 
 struct PianoPinDigitKey: View {
-    let digit: String
-    let letters: String
+    let digit: Int
     let diameter: CGFloat
-    let hideTrace: Bool
-    let disabled: Bool
-    let onTouchDown: () -> Void
+    let lit: Bool
 
-    @State private var isPressed = false
+    private static let letters = ["", "", "ABC", "DEF", "GHI", "JKL", "MNO", "PQRS", "TUV", "WXYZ"]
 
     var body: some View {
-        let showHighlight = isPressed && !hideTrace
+        let letters = Self.letters[digit]
         VStack(spacing: 1) {
-            Text(digit)
+            Text(String(digit))
                 .font(.system(size: diameter * 0.40, weight: .regular, design: .rounded))
                 .foregroundStyle(.white)
                 .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
@@ -207,30 +204,102 @@ struct PianoPinDigitKey: View {
         }
         .frame(width: diameter, height: diameter)
         .background(
-            Circle().fill(showHighlight ? Color.white.opacity(0.28) : Color.clear)
+            Circle().fill(lit ? Color.white.opacity(0.28) : Color.clear)
         )
         .contentShape(Circle())
         .glassEffect(.clear.tint(.black.opacity(0.18)).interactive(), in: Circle())
         .overlay(
             Circle()
                 .strokeBorder(
-                    Color.white.opacity(showHighlight ? 0.65 : 0.22),
-                    lineWidth: showHighlight ? 1.5 : 0.75
+                    Color.white.opacity(lit ? 0.65 : 0.22),
+                    lineWidth: lit ? 1.5 : 0.75
                 )
         )
-        .scaleEffect(showHighlight ? 0.94 : 1.0)
-        .animation(.easeOut(duration: 0.08), value: showHighlight)
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    guard !disabled, !isPressed else { return }
-                    isPressed = true
-                    onTouchDown()
+        .scaleEffect(lit ? 0.94 : 1.0)
+        .animation(.easeOut(duration: 0.08), value: lit)
+    }
+}
+
+// MARK: - The digits, tapped one by one or crossed in one line (the lock screen's pad and the setup window's)
+
+struct PianoPinDigitPad<Leading: View, Trailing: View>: View {
+    let layout: PianoPinPadLayout
+    let hideTrace: Bool
+    let isError: Bool
+    let room: () -> Int            // digits that may still be entered; 0 while input is refused
+    let onDigit: (Int) -> Void
+    @ViewBuilder let leading: Leading     // left and right of the 0
+    @ViewBuilder let trailing: Trailing
+
+    // One per finger, by the key it went down on. That key's gesture keeps the finger wherever it goes, so two thumbs that overlap
+    // both count, and a slide never reaches the keys beside the 0.
+    @State private var slides: [Int: PianoPinSlide] = [:]
+    @State private var flashes: [Int: Int] = [:]
+    @State private var flashCount = 0
+
+    private static var space: String { "PianoPinDigitPad" }
+
+    var body: some View {
+        ZStack {
+            if !hideTrace {
+                Path { path in
+                    for slide in slides.values where slide.digits.count > 1 || slide.held == nil {   // a tap draws nothing
+                        path.addLines(slide.digits.map(layout.center(of:)) + (slide.spent ? [] : [slide.finger]))
+                    }
                 }
-                .onEnded { _ in
-                    isPressed = false
-                }
-        )
+                .stroke(isError ? Color.red.opacity(0.85) : Color.white.opacity(0.88),
+                        style: StrokeStyle(lineWidth: 5.5, lineCap: .round, lineJoin: .round))
+                .allowsHitTesting(false)
+            }
+            ForEach(0..<10, id: \.self) { digit in
+                PianoPinDigitKey(digit: digit, diameter: layout.keyDiameter, lit: isLit(digit))
+                    .gesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.space))
+                            .onChanged { follow($0, from: digit) }
+                            .onEnded { _ in slides[digit] = nil }
+                    )
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(String(digit))
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityIdentifier("touchlock.key\(digit)")
+                    .accessibilityAction { if room() > 0 { onDigit(digit) } }
+                    .position(layout.center(of: digit))
+            }
+            leading.position(layout.center(column: 0, row: 3))
+            trailing.position(layout.center(column: 2, row: 3))
+        }
+        .frame(width: layout.size.width, height: layout.size.height)
+        .coordinateSpace(.named(Self.space))
+    }
+
+    private func isLit(_ digit: Int) -> Bool {
+        !hideTrace && (flashes[digit] != nil || slides.values.contains { $0.held == digit })
+    }
+
+    private func follow(_ value: DragGesture.Value, from digit: Int) {
+        var slide: PianoPinSlide
+        var entered: [Int] = []
+        if let known = slides[digit], known.start == value.startLocation {
+            slide = known
+        } else {   // a new finger, also when the last one's end was never told
+            slide = PianoPinSlide(start: value.startLocation)
+            entered = slide.down(on: digit, room: room())
+        }
+        entered += slide.move(to: value.location, room: room() - entered.count, on: layout)
+        slides[digit] = slide
+        for digit in entered {
+            flash(digit)
+            onDigit(digit)
+        }
+    }
+
+    private func flash(_ digit: Int) {
+        flashCount += 1
+        let mine = flashCount
+        flashes[digit] = mine
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+            if flashes[digit] == mine { flashes[digit] = nil }
+        }
     }
 }
 
@@ -448,10 +517,14 @@ struct PianoUnlockRootView: View {
         }
     }
 
-    private func handleDigit(_ d: String) {
-        guard !isVerifying, !isUnlocked, cooldownSec <= 0, !forceNative else { return }
-        guard enteredPin.count < status.pinLength else { return }
-        enteredPin.append(d)
+    private var pinRoom: Int {
+        guard !isVerifying, !isUnlocked, cooldownSec <= 0, !forceNative else { return 0 }
+        return max(0, status.pinLength - enteredPin.count)
+    }
+
+    private func handleDigit(_ d: Int) {
+        guard pinRoom > 0 else { return }
+        enteredPin.append(String(d))
         if enteredPin.count == status.pinLength {
             submitPin(enteredPin)
         }
@@ -551,8 +624,6 @@ struct PianoUnlockRootView: View {
     var body: some View {
         GeometryReader { geo in
             let isLandscape = geo.size.width >= geo.size.height
-            let btnDia = PianoDisplayGeometry.pinKeyDiameter(for: geo.size)
-            let keyGap: CGFloat = isLandscape ? 18 : 22
 
             ZStack {
                 if let img = backdrop {
@@ -574,9 +645,9 @@ struct PianoUnlockRootView: View {
                 if mode == .nativePassword {
                     nativePasswordScreenLayout(geo: geo)
                 } else if isLandscape {
-                    landscapeLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
+                    landscapeLayout(geo: geo)
                 } else {
-                    portraitLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
+                    portraitLayout(geo: geo)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -599,7 +670,7 @@ struct PianoUnlockRootView: View {
     }
 
     @ViewBuilder
-    private func portraitLayout(geo: GeometryProxy, btnDia: CGFloat, keyGap: CGFloat) -> some View {
+    private func portraitLayout(geo: GeometryProxy) -> some View {
         VStack(spacing: 0) {
             clockHeader(compact: false)
                 .padding(.top, max(48, geo.size.height * 0.06))
@@ -609,7 +680,7 @@ struct PianoUnlockRootView: View {
             HStack(spacing: 0) {
                 if handedness == .right || handedness == .center { Spacer(minLength: 0) }
 
-                unlockCluster(geo: geo, btnDia: btnDia, keyGap: keyGap)
+                unlockCluster(geo: geo)
 
                 if handedness == .left || handedness == .center { Spacer(minLength: 0) }
             }
@@ -623,7 +694,7 @@ struct PianoUnlockRootView: View {
     }
 
     @ViewBuilder
-    private func landscapeLayout(geo: GeometryProxy, btnDia: CGFloat, keyGap: CGFloat) -> some View {
+    private func landscapeLayout(geo: GeometryProxy) -> some View {
         VStack(spacing: 0) {
             Spacer(minLength: 18)
             HStack(alignment: .center, spacing: 36) {
@@ -631,10 +702,10 @@ struct PianoUnlockRootView: View {
                     clockHeader(compact: true)
                         .frame(maxWidth: geo.size.width * 0.40)
                     Spacer(minLength: 16)
-                    unlockCluster(geo: geo, btnDia: btnDia, keyGap: keyGap)
+                    unlockCluster(geo: geo)
                         .padding(.trailing, 44)
                 } else if handedness == .left {
-                    unlockCluster(geo: geo, btnDia: btnDia, keyGap: keyGap)
+                    unlockCluster(geo: geo)
                         .padding(.leading, 44)
                     Spacer(minLength: 16)
                     clockHeader(compact: true)
@@ -644,7 +715,7 @@ struct PianoUnlockRootView: View {
                     clockHeader(compact: true)
                         .frame(maxWidth: geo.size.width * 0.36)
                     Spacer(minLength: 24)
-                    unlockCluster(geo: geo, btnDia: btnDia, keyGap: keyGap)
+                    unlockCluster(geo: geo)
                     Spacer(minLength: 12)
                 }
             }
@@ -668,11 +739,7 @@ struct PianoUnlockRootView: View {
 
             clockHeader(compact: true)
 
-            unlockCluster(
-                geo: geo,
-                btnDia: PianoDisplayGeometry.pinKeyDiameter(for: geo.size),
-                keyGap: 18
-            )
+            unlockCluster(geo: geo)
 
             Spacer(minLength: 14)
 
@@ -730,7 +797,7 @@ struct PianoUnlockRootView: View {
     }
 
     @ViewBuilder
-    private func unlockCluster(geo: GeometryProxy, btnDia: CGFloat, keyGap: CGFloat) -> some View {
+    private func unlockCluster(geo: GeometryProxy) -> some View {
         VStack(spacing: 16) {
             if !bannerMessage.isEmpty || cooldownSec > 0 {
                 HStack(spacing: 7) {
@@ -764,7 +831,7 @@ struct PianoUnlockRootView: View {
                 .padding(.vertical, 24)
                 .glassEffect(.clear.tint(.black.opacity(0.18)), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
             } else if mode == .pin {
-                pinPadContent(btnDia: btnDia, keyGap: keyGap)
+                pinPadContent(layout: .lockScreen(for: geo.size))
             } else if mode == .pattern {
                 patternContent(geo: geo)
             } else {
@@ -775,7 +842,7 @@ struct PianoUnlockRootView: View {
     }
 
     @ViewBuilder
-    private func pinPadContent(btnDia: CGFloat, keyGap: CGFloat) -> some View {
+    private func pinPadContent(layout: PianoPinPadLayout) -> some View {
         VStack(spacing: 20) {
             HStack(spacing: 18) {
                 ForEach(0..<status.pinLength, id: \.self) { i in
@@ -799,56 +866,36 @@ struct PianoUnlockRootView: View {
             }
             .padding(.bottom, 4)
 
-            let rows: [[(String, String)]] = [
-                [("1", ""), ("2", "ABC"), ("3", "DEF")],
-                [("4", "GHI"), ("5", "JKL"), ("6", "MNO")],
-                [("7", "PQRS"), ("8", "TUV"), ("9", "WXYZ")],
-            ]
-
-            VStack(spacing: keyGap) {
-                ForEach(0..<3, id: \.self) { r in
-                    HStack(spacing: keyGap) {
-                        ForEach(0..<3, id: \.self) { c in
-                            let item = rows[r][c]
-                            PianoPinDigitKey(
-                                digit: item.0,
-                                letters: item.1,
-                                diameter: btnDia,
-                                hideTrace: hidePattern,
-                                disabled: isVerifying || cooldownSec > 0 || forceNative
-                            ) {
-                                handleDigit(item.0)
-                            }
-                        }
+            PianoPinDigitPad(
+                layout: layout,
+                hideTrace: hidePattern,
+                isError: isErrorState,
+                room: { pinRoom },
+                onDigit: handleDigit
+            ) {
+                if status.patternEnabled {
+                    iconCircleKey(symbol: "point.3.connected.trianglepath.dotted", diameter: layout.keyDiameter) {
+                        enteredPin = ""
+                        mode = .pattern
+                        onUpdatePrefs("pattern", handedness.rawValue, hidePattern)
                     }
                 }
-                HStack(spacing: keyGap) {
-                    if status.patternEnabled {
-                        iconCircleKey(symbol: "point.3.connected.trianglepath.dotted", diameter: btnDia) {
-                            enteredPin = ""
-                            mode = .pattern
-                            onUpdatePrefs("pattern", handedness.rawValue, hidePattern)
-                        }
-                    } else {
-                        Color.clear.frame(width: btnDia, height: btnDia)
-                    }
-
-                    PianoPinDigitKey(
-                        digit: "0",
-                        letters: "",
-                        diameter: btnDia,
-                        hideTrace: hidePattern,
-                        disabled: isVerifying || cooldownSec > 0 || forceNative
-                    ) {
-                        handleDigit("0")
-                    }
-
-                    iconCircleKey(symbol: "delete.left", diameter: btnDia) {
-                        if !enteredPin.isEmpty { enteredPin.removeLast() }
-                    }
-                    .opacity(enteredPin.isEmpty ? 0.45 : 1.0)
+            } trailing: {
+                iconCircleKey(symbol: "delete.left", diameter: layout.keyDiameter) {
+                    if !enteredPin.isEmpty { enteredPin.removeLast() }
                 }
+                .opacity(enteredPin.isEmpty ? 0.45 : 1.0)
             }
+        }
+        // Drawn below the pad without a place of its own in the layout, so that no key moves for it.
+        .overlay(alignment: .bottom) {
+            Text("可以点按，也可以一笔划过数字")
+                .font(.system(size: 13, weight: .medium, design: .rounded))
+                .foregroundStyle(.white.opacity(0.72))
+                .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
+                .fixedSize()
+                .alignmentGuide(.bottom) { $0[.top] - 12 }
+                .allowsHitTesting(false)
         }
     }
 

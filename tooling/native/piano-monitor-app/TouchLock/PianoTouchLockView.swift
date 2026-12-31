@@ -207,8 +207,7 @@ struct PianoTouchLockView: View {
   }
 
   private var keypad: some View {
-    let letters = ["", "ABC", "DEF", "GHI", "JKL", "MNO", "PQRS", "TUV", "WXYZ"]
-    return VStack(spacing: 14) {
+    VStack(spacing: 14) {
       HStack(spacing: 12) {
         ForEach(0..<max(4, model.digits), id: \.self) { i in
           Circle().strokeBorder(.white.opacity(0.7), lineWidth: 1.2).background(Circle().fill(i < model.digits ? .white : .clear)).frame(width: 13, height: 13)
@@ -218,17 +217,16 @@ struct PianoTouchLockView: View {
       .accessibilityElement()
       .accessibilityLabel(PianoL10n.s(en: "\(model.digits) digits entered", zh: "已输入 \(model.digits) 位"))
       .accessibilityIdentifier("touchlock.digits")
-      LazyVGrid(columns: Array(repeating: GridItem(.fixed(66), spacing: 18), count: 3), spacing: 12) {
-        ForEach(1..<10, id: \.self) { key("\($0)", letters[$0 - 1]) }
-        Color.clear.frame(width: 66, height: 66)
-        key("0", "")
+      PianoPinDigitPad(layout: PianoPinPadLayout(keyDiameter: 66, columnGap: 18, rowGap: 12), hideTrace: false, isError: false,
+                       room: { model.pinRoom }, onDigit: { model.type(UInt8(ascii: "0") + UInt8($0)) }) {} trailing: {
         Button { model.deleteDigit() } label: {
           Image(systemName: "delete.left").font(.system(size: 22)).foregroundStyle(.white).frame(width: 66, height: 66).contentShape(Circle())
         }
         .buttonStyle(.plain).disabled(model.digits == 0)
         .accessibilityLabel(PianoL10n.s(en: "Delete", zh: "删除")).accessibilityIdentifier("touchlock.delete")
       }
-      .frame(width: 66 * 3 + 36)
+      Text(PianoL10n.s(en: "Tap the digits, or slide over them in one line", zh: "可以点按，也可以一笔划过数字"))
+        .font(.callout).foregroundStyle(.white.opacity(0.72))
     }
     .focusable()
     .focusEffectDisabled()
@@ -238,15 +236,6 @@ struct PianoTouchLockView: View {
       model.type(digit)
       return .handled
     }
-  }
-
-  private func key(_ digit: String, _ letters: String) -> some View {
-    PianoPinDigitKey(digit: digit, letters: letters, diameter: 66, hideTrace: false, disabled: false) { model.type(digit.utf8.first!) }
-      .accessibilityElement(children: .ignore)
-      .accessibilityLabel(digit)
-      .accessibilityAddTraits(.isButton)
-      .accessibilityIdentifier("touchlock.key\(digit)")
-      .accessibilityAction { model.type(digit.utf8.first!) }
   }
 
   // MARK: The password, the wait and the result

@@ -122,8 +122,9 @@ struct TouchLockTests {
     pin("99"); model.deleteDigit(); model.deleteDigit(); pin("4")
     model.next()
     precondition(model.step == .again(.pin) && model.digits == 0)
+    precondition(model.pinRoom == 4)   // a slide over the digits ends with the PIN's last one
     pin("1235")
-    precondition(model.step == .enter(.pin) && model.problem!.contains("不一样") && model.shakes == 1)
+    precondition(model.pinRoom == 8 && model.step == .enter(.pin) && model.problem!.contains("不一样") && model.shakes == 1)
     pin("1234"); model.next(); pin("1234")
     precondition(model.step == .password(.set(.pin)))
     precondition(model.submit(password: "".utf8) == nil)

@@ -5,7 +5,8 @@
 #
 # Host verification suite for Xiaomi Pad 8 Pro (piano) Liquid Glass PIN & 3x3 Pattern Unlock:
 #   1. C++17 ASan + UBSan crypto, vault, exponential-lockout, 3200x2136 display, AuthDB & grace tests
-#   2. Swift real-source policy & 3200x2136 Retina touch-geometry tests
+#   2. Swift real-source policy, 3200x2136 Retina touch-geometry & PIN slide tests; the real view with a pointer on its PIN pad
+#      (run-unlock-host.sh PICTURE.png also writes the pad with a half drawn line)
 #   3. Hermetic < 1s emergency recovery test of restore_authdb.sh (pristine backup + synthesized fallback)
 #   1c. Face unlock: decisions, limits, callers, storage and the service with a fake camera (ASan/UBSan and TSan), the camera's picture formats
 #   4. Full arm64e build + strict codesign verification + symbol & policy audit
@@ -31,6 +32,15 @@ xcrun --sdk macosx clang++ \
   "$TESTS_DIR/unlock_host_test.cpp" \
   -o "$TMP/unlock_host_test"
 "$TMP/unlock_host_test"
+
+# 2b. The lock screen's own view, in a window outside every display (12 s, beside the rest)
+{
+  xcrun swiftc -parse-as-library -target arm64e-apple-macos26.0 -sdk "$SDK" \
+    "$UNLOCK_DIR/Plugin/"{PianoLockScreenPolicyCore,PianoPatternGridView,PianoPinPadView}.swift \
+    "$TESTS_DIR/pin_pad_view_test.swift" -o "$TMP/pin_pad_view_test"
+  "$TMP/pin_pad_view_test" "$@"
+} &
+PIN_PAD=$!
 
 # 1b. The real login mechanism between a fake authd and a fake daemon (its socket path must fit sun_path, so not in $TMP)
 SOCK_DIR="$(mktemp -d /tmp/piano-unlock-sock.XXXXXX)"
@@ -290,6 +300,7 @@ for runtime_file in \
   fi
 done
 
+wait "$PIN_PAD"
 wait "$FACE_ASAN"
 wait "$FACE_TSAN"
 
