@@ -322,15 +322,25 @@ echo [警告] 当前活动槽位为 B（读取到的 current-slot: %SLOT_RAW%）
 echo        注意：仅用 fastboot 切换活动槽位并不会把 HyperOS 移到 A 槽，直接装双系统会导致 HyperOS 无法启动！
 if "%FIX_SLOT_A%"=="1" goto :do_set_slot_a
 echo [错误] 当前活动槽位为 B，为保护 HyperOS 可正常启动，已中止启动。
-echo        Slot B is active: HyperOS is in slot B after a system update. Nothing was written to the tablet. To keep HyperOS, start it and install the full package of its latest version once in System update, which moves it to slot A. Only for macOS alone, run this again with --fix-slot-a: HyperOS will not start afterwards.
+echo        Slot B is active: HyperOS is in slot B after a system update. Nothing was written to the tablet. To keep HyperOS, run fastboot reboot and install one official update in System update: any update moves it to slot A, the full package is needed only when no update is offered. Wait 5 minutes on the desktop, then run this again. Only for macOS alone, run this again with --fix-slot-a: HyperOS will not start afterwards.
 echo        请根据你的安装需求选择以下方式之一：
-echo        ① 保留 HyperOS 双系统：运行 fastboot reboot 回到 HyperOS，在“系统更新”中手动选择并本地刷入一次最新完整 ROM 包，使 HyperOS 落到 A 槽后再运行本脚本；
+echo        ① 保留 HyperOS 双系统：运行 fastboot reboot 回到 HyperOS，在“系统更新”里装一次官方更新，任何一次更新都会把 HyperOS 换到 A 槽；没有新版本时才本地刷入完整包。更新后在桌面等 5 分钟，再运行本脚本；
 echo        ② 仅安装独立单系统 macOS（不保留 HyperOS，之后它无法启动），或确认 HyperOS 已移至 A 槽：运行 install.cmd --fix-slot-a （自动执行 fastboot --set-active=a 切换到槽位 A）；
 echo        ③ 若此前误切过槽位想直接回到 Android / HyperOS：运行 fastboot --set-active=b ^&^& fastboot reboot
 set "EXIT_CODE=1"
 goto :cleanup
 
 :do_set_slot_a
+rem Android marks the slot an update goes to before it writes there: until that update ends, slot A may hold half of its boot firmware.
+call :getvar slot-unbootable:a A_UNBOOTABLE
+if /i "%A_UNBOOTABLE%"=="yes" (
+    echo [错误] A 槽里是没有完成的系统更新（slot-unbootable:a = yes），没有切换槽位。
+    echo        Slot A holds an unfinished system update. Nothing was written to the tablet: run fastboot reboot to start HyperOS, let the update in System update end, or install the full package there if none is offered, wait 5 minutes on the desktop, then run this again.
+    echo        现在切到 A 槽，平板可能无法启动。请运行 fastboot reboot 回到 HyperOS，在“系统更新”里把更新装完并重启；没有新版本时才本地刷入完整包。
+    echo        更新后在桌面等 5 分钟，再重新运行本脚本。
+    set "EXIT_CODE=1"
+    goto :cleanup
+)
 echo       已指定 --fix-slot-a，正在切换到槽位 A ^(fastboot --set-active=a^)...
 if defined SELECTED_SERIAL (
     "%FASTBOOT%" -s "%SELECTED_SERIAL%" --set-active=a >"%TMP_OUT%" 2>&1
@@ -653,7 +663,15 @@ if /i "%GVL_K:~0,13%"=="(bootloader) " (
     call :trim GVL_K
 )
 call :trim GVL_V
+rem The name slot-unbootable:a has a colon of its own: its last letter is at the start of the value.
+if /i "%GVL_K%:%GVL_V:~0,1%"=="%GV_KEY%" goto :gv_slot_value
 if /i "%GVL_K%"=="%GV_KEY%" set "GV_VAL=%GVL_V%"
+goto :eof
+
+:gv_slot_value
+set "GVL_V=%GVL_V:~2%"
+call :trim GVL_V
+set "GV_VAL=%GVL_V%"
 goto :eof
 
 :trim

@@ -1350,19 +1350,14 @@ get_var() {
   printf '%s\n' "$gv_raw" | tr -d '\r' | awk -v k="$(to_lower "$gv_name")" '
     {
       line = $0
-      idx = index(line, ":")
-      if (idx > 0) {
-        key = tolower(substr(line, 1, idx - 1))
-        sub(/^[ \t]+/, "", key)
-        sub(/[ \t]+$/, "", key)
-        sub(/^\(bootloader\)[ \t]*/, "", key)
-        if (key == k) {
-          val = substr(line, idx + 1)
-          sub(/^[ \t]+/, "", val)
-          sub(/[ \t]+$/, "", val)
-          print val
-          exit
-        }
+      sub(/^[ \t]+/, "", line)
+      sub(/^\(bootloader\)[ \t]*/, "", line)
+      # The name first: that of slot-unbootable:a has a colon of its own.
+      val = substr(line, length(k) + 1)
+      if (tolower(substr(line, 1, length(k))) == k && sub(/^[ \t]*:[ \t]*/, "", val)) {
+        sub(/[ \t]+$/, "", val)
+        print val
+        exit
       }
     }
   '
@@ -1408,11 +1403,20 @@ if [ "$SLOT" = "b" ]; then
 
   if [ "$FIX_SLOT_A" -ne 1 ]; then
     die "当前活动槽位为 B，为保护 HyperOS 可正常启动，已中止启动。" \
-        "Slot B is active: HyperOS is in slot B after a system update. Nothing was written to the tablet. To keep HyperOS, start it and install the full package of its latest version once in System update, which moves it to slot A. Only for macOS alone, run this again with --fix-slot-a: HyperOS will not start afterwards." \
+        "Slot B is active: HyperOS is in slot B after a system update. Nothing was written to the tablet. To keep HyperOS, run fastboot reboot and install one official update in System update: any update moves it to slot A (the full package only when no update is offered). Wait 5 minutes on the desktop, then run this again. Only for macOS alone, run this again with --fix-slot-a: HyperOS will not start afterwards." \
         "请根据你的安装需求选择以下方式之一：" \
-        "① 保留 HyperOS 双系统：运行 fastboot reboot 回到 HyperOS，在“系统更新”中手动选择并本地刷入一次最新完整 ROM 包，使 HyperOS 落到 A 槽后再运行本脚本；" \
+        "① 保留 HyperOS 双系统：运行 fastboot reboot 回到 HyperOS，在“系统更新”里装一次官方更新，任何一次更新都会把 HyperOS 换到 A 槽；没有新版本时才本地刷入完整包。更新后在桌面等 5 分钟，再运行本脚本；" \
         "② 仅安装独立单系统 macOS（不保留 HyperOS，之后它无法启动），或确认 HyperOS 已移至 A 槽：运行 ./install.sh --fix-slot-a （自动执行 fastboot --set-active=a 切换到槽位 A）；" \
         "③ 若此前误切过槽位想直接回到 Android / HyperOS：运行 fastboot --set-active=b && fastboot reboot"
+  fi
+
+  # Android marks the slot an update goes to before it writes there: until that update ends, slot A may hold half of its boot firmware.
+  A_UNBOOTABLE=$(to_lower "$(get_var slot-unbootable:a)")
+  if [ "$A_UNBOOTABLE" = "yes" ]; then
+    die "A 槽里是没有完成的系统更新（slot-unbootable:a = yes），没有切换槽位。" \
+        "Slot A holds an unfinished system update. Nothing was written to the tablet: run fastboot reboot to start HyperOS, let the update in System update end (if none is offered, install the full package there), wait 5 minutes on the desktop, then run this again." \
+        "现在切到 A 槽，平板可能无法启动。请运行 fastboot reboot 回到 HyperOS，在“系统更新”里把更新装完并重启；没有新版本时才本地刷入完整包。" \
+        "更新后在桌面等 5 分钟，再重新运行本脚本。"
   fi
 
   printf '      已指定 --fix-slot-a，正在切换到槽位 A (fastboot --set-active=a)...\n'

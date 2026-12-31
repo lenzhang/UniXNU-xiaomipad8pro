@@ -68,7 +68,7 @@ if args[0] == 'getvar' and len(args) == 2:
     props = devs.get(serial, devs.get('*', {}))
     if var in props:
         # Real fastboot prints getvar output to stderr.
-        sys.stderr.write(f'{var}: {props[var]}\\n')
+        sys.stderr.write(f'{state.get("prefix", "")}{var}: {props[var]}\\n')
     else:
         sys.stderr.write(f'getvar:{var} FAILED (remote: unknown)\\n')
     sys.stderr.write('Finished. Total time: 0.001s\\n')
@@ -344,6 +344,41 @@ class HostInstallTest(unittest.TestCase):
         failed_verify = self.run_sh('--fix-slot-a')
         self.assertNotEqual(failed_verify.returncode, 0)
         self.assertFalse(any('boot' in entry for entry in self.read_log()))
+
+    def test_09b_slot_a_with_an_unfinished_update_is_not_made_active(self):
+        stop = 'Slot A holds an unfinished system update. Nothing was written to the tablet: run fastboot reboot to start HyperOS'
+        whole = {'product': 'piano', 'unlocked': 'yes', 'current-slot': 'b'}
+        for given, stopped in (({'slot-unbootable:a': 'yes'}, True), ({'slot-unbootable:a': 'YES '}, True), ({'slot-unbootable:a': 'no'}, False),
+                               ({'slot-unbootable:a': ''}, False), ({}, False)):
+            for prefix in ('', '(bootloader) '):
+                with self.subTest(given=given, prefix=prefix):
+                    self.set_state({'devices': ['TESTDEV1'], 'prefix': prefix, 'props': {'*': {**whole, **given}}})
+                    result = self.run_sh('--fix-slot-a')
+                    log = self.read_log()
+                    self.assertIn(['-s', 'TESTDEV1', 'getvar', 'slot-unbootable:a'], log)
+                    self.assertEqual((result.returncode != 0, stop in result.stderr), (stopped, stopped), result.stderr)
+                    self.assertEqual([['-s', 'TESTDEV1', *words] in log for words in (['--set-active=a'], ['boot', str(self.image)])],
+                                     [not stopped] * 2)
+        # It is asked only where the slot is about to be changed.
+        for props, args in ((whole, ()), ({**whole, 'current-slot': 'a'}, ('--fix-slot-a',))):
+            self.set_state({'devices': ['TESTDEV1'], 'props': {'*': {**props, 'slot-unbootable:a': 'yes'}}})
+            self.run_sh(*args)
+            self.assertNotIn(['-s', 'TESTDEV1', 'getvar', 'slot-unbootable:a'], self.read_log())
+        text = INSTALL_CMD.read_bytes().decode('utf-8').replace('\r\n', '\n')
+        steps = ['\n:do_set_slot_a\n', 'call :getvar slot-unbootable:a A_UNBOOTABLE\nif /i "%A_UNBOOTABLE%"=="yes" (\n', stop,
+                 '    goto :cleanup\n)\n', '" --set-active=a >"%TMP_OUT%"']
+        at = [0]
+        for step in steps:
+            at.append(text.index(step, at[-1]))
+        # fastboot's answer is cut at the first colon, which is inside this name.
+        self.assertIn('if /i "%GVL_K%:%GVL_V:~0,1%"=="%GV_KEY%" goto :gv_slot_value\n', text)
+
+    def test_09c_both_scripts_say_that_any_update_moves_hyperos_to_slot_a(self):
+        self.set_state({'devices': ['TESTDEV1'], 'props': {'*': {'product': 'piano', 'unlocked': 'yes', 'current-slot': 'b'}}})
+        for name, said in (('install.sh', self.run_sh().stderr), ('install.cmd', INSTALL_CMD.read_text('utf-8'))):
+            for words in ('any update moves it to slot A', 'only when no update is offered', 'Wait 5 minutes on the desktop, then run this again',
+                          '任何一次更新都会把 HyperOS 换到 A 槽；没有新版本时才本地刷入完整包', '在桌面等 5 分钟，再运行本脚本'):
+                self.assertIn(words, said, name)
 
     def test_10_happy_path_and_custom_image(self):
         alt_dir = self.root / 'alt'
@@ -701,7 +736,7 @@ class HostInstallTest(unittest.TestCase):
                                          ('install.cmd', INSTALL_CMD.read_text(), r'echo \[错误\]', '--prefetch|预下载|选项 |未知参数')):
             lines = text.splitlines()
             refusals = [i for i, line in enumerate(lines) if re.search(start, line) and not re.search(other, line)]
-            self.assertEqual(len(refusals), 16, name)
+            self.assertEqual(len(refusals), 17, name)
             self.assertEqual([lines[i] for i in refusals if not written.search(lines[i + 1])], [], name)
 
     def cmd_block(self, prefix):
