@@ -32,6 +32,7 @@
 
 #include "PianoUnlockCore.h"
 #include "PianoUnlockSystem.h"
+#include "Face/FaceWatch.h"
 
 using namespace piano_unlock;
 using namespace piano_unlock_sys;
@@ -60,6 +61,32 @@ void storeLockout(const LockoutState &st) {
     gLockoutUnsaved = !saveLockout(st);
     gLockoutKept = st;
     if (gLockoutUnsaved) os_log_error(OS_LOG_DEFAULT, "[piano-unlockd] lockout.json could not be written; kept in memory");
+}
+
+// Face unlock (Face/FaceService.h). Made in main before the first client; it is never destroyed.
+piano_face::FaceService *gFace = nullptr;
+constexpr char kFacePath[] = "/private/var/db/piano-unlock/face.json";
+
+piano_face::Hooks faceHooks() {
+    using piano_face::PasswordIs;
+    piano_face::Hooks h;
+    h.helper = "/usr/local/libexec/piano-unlock/piano-facecam";
+    h.load = [](std::string &json) { return readTextFile(kFacePath, json); };
+    h.save = [](const std::string &json) { return writeTextFileAtomic(kFacePath, json, 0600); };
+    h.remove = [] { (void)unlink(kFacePath); };
+    h.verify = [](const std::string &user, const std::string &password) {
+        const PasswordCheck is = checkMacOSPassword(user, password);
+        return is == PasswordCheck::Match ? PasswordIs::Right : is == PasswordCheck::Mismatch ? PasswordIs::Wrong : PasswordIs::Unknown;
+    };
+    h.lockedOut = [] { return !evaluateLockout(currentLockout(), static_cast<int64_t>(std::time(nullptr))).allowed; };
+    h.vaultUser = [](std::string &user) {
+        VaultEnvelope env;
+        if (!loadVault(env) || !(env.pinSlot.enabled || env.patternSlot.enabled)) return false;
+        user = env.username;
+        return true;
+    };
+    h.changed = [] { (void)notify_post(kChangedNotifyName); };
+    return h;
 }
 
 // The stock login window comes back when the plugin cannot do its work. Its touch keyboard is raised with it: the plugin had
@@ -202,6 +229,7 @@ std::string buildStatusJson() {
     resp += ",\"displayScaleMilli\":" + std::to_string(dstPresent ? dst.scaleMilli : kPianoDefaultScaleMilli);
     resp += ",\"autoRotateEnable\":" + jsonBool(dstPresent ? dst.autoRotateEnable : true);
     resp += ",\"rotationLocked\":" + jsonBool(dstPresent ? dst.rotationLocked : false);
+    resp += gFace->statusJson();
     resp += "}";
     return resp;
 }
@@ -461,6 +489,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
         // Someone is in now: a cold-boot login that was not used by this moment must not open a later lock.
         (void)markBootAutoLoginDone();
+        gFace->secretAccepted(env.username, plainPass);
         // The password goes to the verified SecurityAgentHelper alone; root's ctl only learns that the secret is right.
         return credentialJson(env.username, plainPass, peer.may.lockScreen);
     }
@@ -476,6 +505,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return errJson("bad_request");
         }
         const PasswordCheck verdict = checkMacOSPassword(user, pass);
+        if (verdict == PasswordCheck::Match) gFace->secretAccepted(user, pass);
         secureZeroString(pass);
         if (verdict == PasswordCheck::Unavailable) return errJson("verify_unavailable");
         if (verdict == PasswordCheck::Match) {
@@ -705,6 +735,19 @@ void handleClient(int cfd, PeerInfo peer) {
     }
     secureZero(buf, sizeof(buf));
 
+    piano_face::Caller caller = {peer.may, peer.isConsoleUser, ""};
+    if (peer.isConsoleUser) {
+        struct passwd pw = {}, *found = nullptr;
+        char names[4096];
+        if (getpwuid_r(peer.uid, &pw, names, sizeof(names), &found) == 0 && found) caller.username = pw.pw_name;
+    }
+    if (gFace->serve(cfd, req, caller)) {
+        secureZeroString(req);
+        close(cfd);
+        --gClients;
+        return;
+    }
+
     std::string resp = handleRequest(req, peer);
     secureZeroString(req);
 
@@ -744,6 +787,8 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, nullptr);
 
     ensureBaseDir();
+    gFace = new piano_face::FaceService(faceHooks());
+    (new piano_face::FaceWatch(*gFace))->start();
     {
         DisplayAlignState bootDst;
         if (loadDisplayState(bootDst)) {
@@ -814,6 +859,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    gFace->stop();   // the camera is off and the password wiped
     close(sfd);
     unlink(kCompatSockPath);
     unlink(kSockPath);

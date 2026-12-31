@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
     }
     signal(SIGPIPE, SIG_IGN);
     // The service kills this process at its own, shorter limit. This one holds if the service is gone.
-    alarm((enroll ? kEnrollMs : kCheckMs) / 1000 + 2);
+    alarm((kStartMs + (enroll ? kEnrollMs : kCheckMs)) / 1000 + 2);
 
     // The camera needs about 0.3 s for its first picture; the model is read in that time.
     FaceNets nets;
@@ -148,7 +148,7 @@ int main(int argc, char **argv) {
         const Picture upright = turned(seen, quarters);
         FaceObservation face;
         const bool found = nets.detect(upright, face) && level(face);
-        LookPacket look = {uint32_t(Look::None), {}};
+        LookPacket look = {uint32_t(Look::None), uint32_t(quarters), {}};
         if (found && nets.describe(upright, face)) {
             look.look = uint32_t(judge(face, true, uint32_t(std::max(upright.width, upright.height))));
             look.embedding = face.embedding;

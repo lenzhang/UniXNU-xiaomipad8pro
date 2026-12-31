@@ -26,6 +26,7 @@ constexpr float kFaceMinScore = 0.65f;        // erhai-face: YuNet's confidence
 constexpr float kFaceMinWidth = 0.12f;        // erhai-face: of the picture's long side
 constexpr float kFaceMinBrightness = 0.08f;   // erhai-face: the aligned face's mean
 constexpr uint32_t kCheckMs = 4000;           // erhai-face: one check's camera time, from the camera's start
+constexpr uint32_t kStartMs = 2500;           // from the helper's start to the camera's: power-up, and reading the model
 constexpr uint32_t kCheckFaces = 10;          // erhai-face: faces compared in one check
 constexpr uint32_t kCheckFrames = 120;        // pictures of any kind in one check: 4 s at the sensor's 30
 constexpr uint32_t kCheckAgree = 2;           // pictures that must match before the check says so
@@ -246,6 +247,7 @@ struct PacketHead {
 };
 struct LookPacket {
     uint32_t look;
+    uint32_t quarters;   // how the picture was turned: the next check starts with this
     Embedding embedding;
 };
 struct PreviewPacket {   // followed by width x height x 3 bytes, RGB
