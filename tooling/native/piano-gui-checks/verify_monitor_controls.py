@@ -266,6 +266,11 @@ CONTROLS = [
     Control('touchlock.offAutoLogin', 'touchlock', 'lock_page', 'lock.autoLoginEnabled', True, why=LOCK),
     skip('touchlock.clearTries', 'shown only while the lock screen refuses more tries'),
     skip('touchlock.retry', 'shown only while piano-unlockd does not run'),
+    skip('face.record', 'recording needs a person in front of the camera'),
+    skip('face.start', 'it records the face of whoever sits there; needs a person in front of the camera'),
+    skip('face.cancel', 'shown only after face.record'),
+    skip('face.delete', 'shown only with a recorded face, which the check could not put back'),
+    skip('face.deleteConfirm', 'it deletes the recorded face, which the check could not put back'),
 
     # Last: the app ends and is opened again
     Control('menu.quitApp', 'menu', 'quits', 'monitor_pid'),

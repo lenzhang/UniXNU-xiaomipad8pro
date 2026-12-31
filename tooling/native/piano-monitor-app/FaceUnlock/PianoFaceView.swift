@@ -116,7 +116,7 @@ struct PianoFaceUnlockView: View {
         if status.enrolled {
           Button(PianoL10n.s(en: "Delete My Face", zh: "删除我的面容"), role: .destructive) { asksToDelete = true }.accessibilityIdentifier("face.delete")
             .confirmationDialog(PianoL10n.s(en: "Delete your face from this tablet?", zh: "从这台平板删除你的面容数据？"), isPresented: $asksToDelete) {
-              Button(PianoL10n.s(en: "Delete", zh: "删除"), role: .destructive) { Task { await model.delete() } }
+              Button(PianoL10n.s(en: "Delete", zh: "删除"), role: .destructive) { Task { await model.delete() } }.accessibilityIdentifier("face.deleteConfirm")
             }
         }
       }

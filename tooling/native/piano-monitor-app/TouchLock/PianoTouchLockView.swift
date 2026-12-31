@@ -119,6 +119,7 @@ struct PianoTouchLockView: View {
         }
         .pickerStyle(.segmented).accessibilityIdentifier("touchlock.default")
       }
+      PianoFaceUnlockView()
       Toggle(isOn: Binding(get: { model.prefersNative }, set: { model.setPrefersNative($0) })) {
         Text(PianoL10n.s(en: "Prefer Apple's lock screen", zh: "优先使用 macOS 自带锁屏"))
         Text(PianoL10n.s(en: "A locked screen then takes the Mac password; the PIN and pattern show at login only.", zh: "打开后，锁屏时用 Mac 密码解锁；PIN 和手势只在开机登录时出现。"))

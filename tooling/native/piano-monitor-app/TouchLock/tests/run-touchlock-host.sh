@@ -18,7 +18,7 @@ nice -n 19 xcrun clang++ -target arm64e-apple-macos26.0 -std=c++17 -fobjc-arc -W
   -DPIANO_UNLOCK_SOCKET_DIR="\"$work\"" -c "$monitor/TouchLock/PianoTouchLockClient.mm" -o "$work/client.o"
 nice -n 19 xcrun swiftc -j 2 -target arm64e-apple-macos26.0 -enable-bare-slash-regex -parse-as-library \
   -import-objc-header "$monitor/TouchLock/PianoTouchLockClient.h" \
-  "$monitor/Panel/PianoControlCenterCore.swift" "$monitor/TouchLock/"{PianoTouchLockModel,PianoTouchLockView}.swift \
+  "$monitor/Panel/PianoControlCenterCore.swift" "$monitor/TouchLock/"{PianoTouchLockModel,PianoTouchLockView}.swift "$monitor/FaceUnlock/"{PianoFaceClient,PianoFaceView}.swift \
   "$unlock/Plugin/"{PianoLockScreenPolicyCore,PianoPatternGridView,PianoPinPadView}.swift "$here/touchlock_tests.swift" "$work/client.o" \
   -lc++ -framework AppKit -framework IOKit -o "$work/touchlock_tests"
 "$work/touchlock_tests" "$work" "$@"
