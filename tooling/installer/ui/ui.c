@@ -75,7 +75,7 @@ enum {
     S_ETA_LESS, S_PROGRESS_USB_OK, S_PROGRESS_USB_LOW, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
     S_REBOOT_CHARGE_ANDROID, S_REBOOT_HYPEROS, S_REBOOT_MENU, S_REBOOT_IN, S_UNMARKED, S_INACTIVE, S_SLOT_B, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
     S_ERR_HELP_LOG, S_ERR_HELP, S_VIEW_LOG, S_HIDE_LOG, S_FEEDBACK, S_FEEDBACK_HELP,
-    S_FEEDBACK_SENDING, S_FEEDBACK_SENT, S_FEEDBACK_FAILED, S_RETRY, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_USB, S_HOST_BUSY_NOTE, S_COUNT
+    S_FEEDBACK_SENDING, S_FEEDBACK_SENT, S_FEEDBACK_FAILED, S_RETRY, S_STOPPED_TITLE, S_FEEDBACK_WIFI, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_USB, S_HOST_BUSY_NOTE, S_COUNT
 };
 
 static const char *const STR[S_COUNT][2] = {
@@ -240,6 +240,8 @@ static const char *const STR[S_COUNT][2] = {
     [S_FEEDBACK_SENT] = { "✓ 反馈已提交，感谢帮助改进！", "✓ Feedback sent. Thank you for helping!" },
     [S_FEEDBACK_FAILED] = { "反馈没有提交成功。可以再试一次，或拍照反馈到 " REPO_URL "/issues。",
                             "The feedback was not sent. Try again, or include a photo at " REPO_URL "/issues." },
+    [S_STOPPED_TITLE] = { "上次安装中途停止了", "The last installation stopped" },
+    [S_FEEDBACK_WIFI] = { "联网并提交", "Connect and send" },
     [S_RETRY] = { "重试", "Try again" },
     [S_POWEROFF] = { "关机", "Power off" },
     [S_HOST_BUSY_TITLE] = { "电脑正在操作这台平板", "A computer is working on this tablet" },
@@ -2246,7 +2248,8 @@ static void build_error(const cJSON *m)
     lv_obj_set_style_pad_row(card, show_tail ? 20 : 28, 0);
     lv_obj_align(card, LV_ALIGN_CENTER, 0, 10);
     int inner_w = show_tail ? 2072 : 2008;
-    text(card, T(S_ERR_TITLE), F96, C_FG, 0);
+    int stopped = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "stopped"));   // the last run died; nothing failed in this one
+    text(card, T(stopped ? S_STOPPED_TITLE : S_ERR_TITLE), F96, C_FG, 0);
     snprintf(a, sizeof a, T(S_ERR_STEP), name_of(STEP_NAMES, jstr(m, "step")));
     text(card, a, F52, C_AMBER, 0);
     const char *detail = jstr(m, "detail");
@@ -2264,7 +2267,7 @@ static void build_error(const cJSON *m)
         lv_obj_t *ask = stack(card, LV_FLEX_FLOW_ROW, 40);
         lv_obj_add_flag(ask, LV_OBJ_FLAG_OVERFLOW_VISIBLE);   // the focus outline
         text(ask, T(!strcmp(fb, "failed") ? S_FEEDBACK_FAILED : S_FEEDBACK_HELP), F44, C_MUTED, inner_w - 520);
-        button(ask, 480, 150, T(S_FEEDBACK), 0, on_action, "feedback");
+        button(ask, 480, 150, T(!strcmp(fb, "offline") ? S_FEEDBACK_WIFI : S_FEEDBACK), 0, on_action, "feedback");
     }
     if (show_tail) {
         lv_obj_t *log_box = box(card, 0, 0, inner_w, 560, C_WELL, C_BDR, 2, 24);
@@ -2277,7 +2280,7 @@ static void build_error(const cJSON *m)
     }
     box(card, 0, 0, 1, show_tail ? 12 : 40, -1, -1, 0, 0);
     lv_obj_t *row = stack(card, LV_FLEX_FLOW_ROW, 32);
-    lv_obj_t *again = button(row, 420, 150, T(S_RETRY), 1, on_action, "back");
+    lv_obj_t *again = button(row, 420, 150, T(stopped ? S_CONTINUE : S_RETRY), 1, on_action, "back");
     if (input_group)
         lv_group_focus_obj(again);   // Enter tries again: only a press on 提交反馈 itself sends
     if (has_tail)

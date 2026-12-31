@@ -234,6 +234,7 @@ def latest_release(releases_url=RELEASES_API):
 class Network:
     net = 'piano-net'
     latest_release = staticmethod(latest_release)
+    waiting = None   # setup_server.Server's: the page whose report waits for a network
     checking = None   # the thread of the release check the welcome screen waits for
     target_release = None   # what that check found, once the user has asked for it
     last_wifi = None   # {ssid, psk, proxy} connected in this session, for one-shot handoff across update-installer reboot
@@ -305,6 +306,9 @@ class Network:
         self.last_wifi = dict(ssid=ssid, psk=psk, proxy=typed)
         # Back from the next screen shows the list, not the connection that has finished.
         self.history[-1] = self.wifi()
+        if self.waiting:
+            self.send_waiting()
+            return
         if self.mode == 'check-update':
             self.check_for_update()
             return

@@ -183,6 +183,8 @@ def main():
         first['welcome'], {'tap': '中文'},
         errors[2], {'tap': '提交反馈'}, errors[3], {'tap': '正在提交反馈…'}, errors[4], {'tap': '✓ 反馈已提交，感谢帮助改进！'},
         errors[5], {'tap': '查看日志'}, {'tap': '提交反馈'},
+        # The last run died: its own title, and its report before there is a network.
+        errors[6], {'tap': '上次安装中途停止了'}, {'tap': '联网并提交'}, errors[7], {'tap': '✓ 反馈已提交，感谢帮助改进！'}, {'tap': '继续'},
         host_busy, {'tap': FOOTER}, {'tap': '小红书'}, {'tap': BRAND},
         {'tap': '电脑正在操作这台平板'}, {'tap': '请勿拔下 USB 数据线，也不要关机或重启'},
         {'tap': '电脑正通过 USB 操作这台平板，请在电脑上查看进度，完成后会自动继续。'},
@@ -215,7 +217,7 @@ def main():
         {'action': 'reboot'}, {'action': 'reboot'},
         {'action': 'back'}, {'action': 'reboot_android'}, {'action': 'poweroff'},
         {'action': 'lang', 'value': 'en'}, {'action': 'reboot_android'}, {'action': 'lang', 'value': 'zh'},
-        {'action': 'feedback'}, {'action': 'feedback'},
+        {'action': 'feedback'}, {'action': 'feedback'}, {'action': 'feedback'}, {'action': 'back'},
     ]
     if run.returncode or got != want:
         sys.exit(f'exit {run.returncode}\n{run.stderr}\ngot  {got}\nwant {want}')

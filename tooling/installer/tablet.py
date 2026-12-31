@@ -29,7 +29,9 @@ import shlex
 import shutil
 import struct
 import tarfile
+import sys
 import tempfile
+import threading
 import time
 import tomllib
 
@@ -57,6 +59,7 @@ TRIPLET = ('boot_a', 'init_boot_a', 'vendor_boot_a')
 BACKUP, SAVED = environment.KEEP
 STATE = DIR + '/state.json'
 LOG = DIR + '/install.log'
+RECORD_MOUNT = '/run/record-esp'   # the ESP for record(), while the transaction does not have it mounted
 MENU = menu_config.MENU
 MENU_KEYBOARD = 'EFI/UniXNU/firmware/PianoKeyboard/MCU_Upgrade.bin'   # where the start menu looks (firmware/bootmenu/pogo_uefi_platform.h)
 SCAN = 'EFI/UniXNU/scan'
@@ -279,6 +282,10 @@ class TabletInstaller(Environment):
         self.state = {}
         self.resumed = False
         self.esp_checked = False
+        # record() writes from another thread. ESP_TURN is held while the ESP is mounted, unmounted and written by it.
+        self.esp_turn = threading.RLock()
+        self.esp_root, self.esp_mounts = None, 0   # where a transaction has it mounted for writing; its mounts of any kind
+        self.record_alone = False   # whether record() may mount it itself: only where nothing else wants the ESP or the partition table
         serial = self.fb.variable('serialno')
         self._own_work = work is None
         if work is None:
@@ -431,7 +438,7 @@ class TabletInstaller(Environment):
         device = self.device(ESP_NAME, table)
         if write:
             self.open_esp(device)
-        with self.mounted(device, ESP_MOUNT, 'vfat', '-w -o dirsync' if write else '-o ro') as root:
+        with self.shown(self.mounted(device, ESP_MOUNT, 'vfat', '-w -o dirsync' if write else '-o ro'), write) as root:
             if write:
                 self.need_writable(root)
             try:
@@ -439,6 +446,68 @@ class TabletInstaller(Environment):
             finally:
                 if write:
                     self.need_writable(root)   # include the kernel's reason if FAT turned read-only during use
+
+    @contextmanager
+    def shown(self, mount, write):
+        """MOUNT of the ESP, made and undone while record() is not at it."""
+        with self.esp_turn:
+            root, outer = mount.__enter__(), self.esp_root
+            self.esp_root, self.esp_mounts = root if write else None, self.esp_mounts + 1
+        try:
+            yield root
+        finally:
+            with self.esp_turn:
+                self.esp_root, self.esp_mounts = outer, self.esp_mounts - 1
+                mount.__exit__(*sys.exc_info())
+
+    def record(self, data):
+        """Put DATA in the log on the ESP while a transaction runs, from any thread. Returns False where the ESP cannot take it now."""
+        with self.esp_turn:
+            if self.esp_root is not None:
+                return self.write_record(self.esp_root, data)
+            if self.esp_mounts or not self.record_alone or not self.esp_checked:
+                return False
+            self.channel.run(f'mkdir -p {RECORD_MOUNT} && mount -t vfat -w -o dirsync {self.device(ESP_NAME)} {RECORD_MOUNT}', quiet=True)
+            try:
+                return self.write_record(self.path(RECORD_MOUNT), data)
+            finally:
+                self.channel.run('umount ' + RECORD_MOUNT, quiet=True)   # no sync: it would wait for gigabytes of the system disk
+
+    @staticmethod
+    def write_record(root, data):
+        """Not put_bytes(): its staged file in WORK is the transaction's."""
+        target = root / LOG
+        if not target.parent.is_dir():
+            return False
+        staged = target.with_name(target.name + '.NEW')
+        with staged.open('wb') as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        staged.replace(target)
+        return True
+
+    def last_log(self):
+        """The log the last run left on the ESP, '' where there is none."""
+        if not self.has_esp():
+            return ''
+        try:
+            with self.esp() as root:
+                return (root / LOG).read_text(errors='replace') if (root / LOG).is_file() else ''
+        except (OSError, RuntimeError):
+            return ''
+
+    def last_console(self):
+        """The kernel's console of the start before this one, as pstore kept it, or None when that was not this environment: HyperOS uses
+        the same memory, so a start of it in between leaves its own there."""
+        for path in sorted(self.path('/sys/fs/pstore').glob('console-ramoops*')):
+            try:
+                text = path.read_text(errors='replace')
+            except OSError:
+                continue
+            if 'piano.installer=1' in text:
+                return text
+        return None
 
     def shared(self, table=None):
         """Shared, writable: a volume macOS did not put away cleanly mounts read-only until it is checked."""
@@ -1856,6 +1925,8 @@ class TabletInstaller(Environment):
             with self.esp(table=table) as root:
                 shipped = fields(root / (menu_config.macos_folder(text) or '-') / 'VERSION').get('args', '')
         recipe = self.work / 'recipe.toml'
+        with self.esp(table=table) as root:   # the downloads look for that folder on the ESP by a mount of their own: never in their way
+            self.record_alone = not (root / ESP_CACHE).is_dir()
         try:
             account_recipe.save_private(recipe, account_recipe.recipe(self.region, **self.account))
             self.channel.run('blockdev --setrw ' + CFG['disk'])
@@ -1864,6 +1935,8 @@ class TabletInstaller(Environment):
                 release=self.release(self.out(), self.menu_for(text, shipped)))
         finally:
             recipe.unlink(missing_ok=True)
+            with self.esp_turn:
+                self.record_alone = False
         self.outputs.update(self.assembled['files'])
 
     def write_esp_files(self, table):

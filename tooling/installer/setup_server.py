@@ -22,7 +22,7 @@ from board import REPO
 import account_recipe
 import feedback
 from network import Network, parse_version
-from progress import NOMINAL_BYTES, STEPS, Progress, nominal_rate
+from progress import NOMINAL_BYTES, STATUS, STEPS, Progress, nominal_rate
 import tablet
 from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, log_line, note, plan, shares, unrecognised
 
@@ -43,12 +43,23 @@ HOST_ACTIVE = '/run/installer-active'
 HOST_IMPORT_SECONDS = 30
 REBOOT_SECONDS = 10
 MAX_ERROR_DETAIL = 420
+ERROR_STEPS = {step for steps in STEPS.values() for step in steps}
 # What the kernel says about the storage and memory: the lines worth a place in a failure's log. An aborted UFS command also dumps its
 # descriptors in hex and lists the events that never happened, several screens of them.
 KERNEL_LINES = 60
 KERNEL = re.compile(r'(?i)\b(?:sd[a-z]*\d*|scsi|ufs\w*|blk_\w+|I/O error|critical \w+ error|read-only block-device|EXT4-fs|FAT-fs|apfs|erofs|'
-                    r'hfsplus|loop\d+|device-mapper|dm-\d+|out of memory|oom[\w-]*|killed process|page allocation failure|blocked for more than)\b')
+                    r'hfsplus|loop\d+|device-mapper|dm-\d+|out of memory|oom[\w-]*|killed process|page allocation failure|blocked for more than|'
+                    r'usb \d[\d.-]*|xhci[\w-]*|exfat[\w-]*|ntfs3|rcu|SError|Internal error|Kernel panic|soft lockup)\b')
 KERNEL_NOISE = re.compile(r'command line:|No record of|\b[0-9a-f]{8}: [0-9a-f]{2}')
+# While a transaction runs, the log on the ESP ends with a block that starts with RUNNING, written again at every step, at every new line
+# under it and every RECORD_SECONDS. One that ends, in any way, writes the log without it: the block found at a start is the last sign of
+# life of a run that the tablet did not survive (a panic, the watchdog, the power button).
+RUNNING = 'RUNNING, not ended:'
+RECORD_SECONDS = 5
+OTHER_NETWORK = 'The download stopped for another network'
+MEMORY = re.compile(r'(MemFree|MemAvailable|Dirty|Writeback|Slab|Shmem):')
+CONSOLE_LINES = 150   # of the dead run's kernel console: a panic and its trace are its end
+LAST_LOG = 512 << 10   # of the dead run's log
 SERIAL_RE = re.compile(r'(?i)(serial(?:no)?[=:\s]+)[0-9a-f]{8,}\b')
 
 
@@ -73,6 +84,20 @@ def stopped_by(step, error):
 def kernel_lines(text):
     lines = [line for line in text.splitlines() if KERNEL.search(line) and not KERNEL_NOISE.search(line)]
     return lines[-KERNEL_LINES:]
+
+
+def stopped_run(text, state):
+    """(step, status) at which the run of the log TEXT died, or None when it ended. A version before RUNNING copied its log at each step:
+    there STATE, which an installation leaves until it is finished, and no error after the last step say the same."""
+    if RUNNING in text:
+        words = dict(word.split('=', 1) for word in text.rsplit(RUNNING, 1)[1].splitlines()[0].split() if '=' in word)
+        step, status = words.get('step'), words.get('status')
+    else:
+        steps = list(re.finditer(r'^\d\d:\d\d:\d\d STEP (\S+)$', text, re.M))
+        if not state or not steps or re.search(rf'^\d\d:\d\d:\d\d (ERROR |{OTHER_NETWORK})', text[steps[-1].end():], re.M):
+            return None
+        step, status = steps[-1][1], None
+    return (step if step in ERROR_STEPS else 'check'), (status if status in STATUS else None)
 
 
 class Log(io.TextIOBase):
@@ -123,6 +148,14 @@ class Server(tablet.Events, Network):
         self.esp_ready = False
         self.probe = None
         self.stopping = False
+        self.installer = None
+        self.log_turn = threading.Lock()   # one writer of the log on the ESP at a time
+        self.over = threading.Event()   # no transaction runs
+        self.over.set()
+        self.recorded = set()   # the status lines this transaction has written the log for
+        self.count = ''
+        self.stopped_shown = False
+        self.waiting = None   # the page of a run that died, whose log is sent once a network is there
         self.mark = mark or (lambda: subprocess.run([MARK]))
 
     # Messages.
@@ -233,13 +266,64 @@ class Server(tablet.Events, Network):
                 self.esp_ready = bool(self.esp)
                 self.stopped = self.esp.get('state') or {}
                 self.region = self.stopped.get('region', self.region)
+                stopped = self.take_stopped_run()
                 if self.esp.get('auto_update') and self._resume_auto_update():
                     return
-                self.send(self.welcome())
+                if stopped:
+                    self.show_stopped_run(*stopped)
+                else:
+                    self.send(self.welcome())
             except Exception as error:
                 if getattr(self.probe, 'slots_line', '') and self.probe.slots_line not in self.log.text():
                     self.report(self.probe.slots_line)
                 self.fail('check', error)
+
+    # A run the tablet did not survive.
+
+    def take_stopped_run(self):
+        """(step, status) of the last run when the tablet died in it. Its log, and the kernel's console of that start where the memory still
+        has it, go in front of this session's: into every copy on the ESP from now on, and into a report."""
+        if self.stopped_shown:
+            return None
+        text = self.probe.last_log()
+        found = stopped_run(text, self.stopped)
+        if not found:
+            return None
+        self.stopped_shown = True
+        console = self.probe.last_console()
+        kernel = '(gone: another system has started since)' if console is None else '\n'.join(
+            [line for line in console.splitlines() if not KERNEL_NOISE.search(line)][-CONSOLE_LINES:])
+        self.log.write('==== The last run, which stopped without an end ====\n' + text[-LAST_LOG:].replace(RUNNING, 'LAST SIGN OF LIFE:') +
+                       f'\n==== Its kernel console ====\n{kernel}\n==== This session ====\n')
+        self.report(log_line('note', 'stopped-run', dict(step=found[0], status=found[1] or '-', console=console is not None)))
+        return found
+
+    def show_stopped_run(self, step, status):
+        """Said before the welcome screen, which 继续 leads to."""
+        self.history = [self.welcome()]
+        what_zh, what_en = (f'{STATUS[status][0]} · {STATUS[status][2]}', STATUS[status][3]) if status else ('', '')
+        self.problem_detail = f'The last run stopped without an error: {step} / {status or "-"}'
+        self.send(dict(screen='error', step=step, stopped=True, log=tablet.LOG, can_reboot_android=bool(self.can_reboot_android()),
+                       detail=('上次运行时平板突然重启或断电，没有留下错误信息。' + (f'最后在做：{what_zh}。' if status else '') + '点「继续」可以接着安装。 / '
+                               'The tablet restarted or lost power during the last run, without an error message. ' +
+                               (f'Last operation: {what_en}. ' if status else '') + "Tap 'Continue' to go on."),
+                       log_tail=redact_log_tail(self.log.text()) or None, **self.stopped_feedback()))
+
+    def stopped_feedback(self):
+        """At a start there is mostly no network yet: 'offline' has the interface say so, and the button leads to the Wi-Fi screen first."""
+        try:
+            if not feedback.endpoint():
+                return {}
+        except Exception:
+            return {}
+        return dict(feedback='ready' if self.online() else 'offline')
+
+    def send_waiting(self):
+        """The user asked for the report of a dead run, and the network is there now."""
+        page, self.waiting = self.waiting, None
+        self.history = [self.welcome()]
+        self.problem = dict(page, feedback='ready')
+        self.start_feedback()
 
     def _resume_auto_update(self):
         """Consume one-shot EFI/UniXNU/Installer/work/auto-update.json and automatically continue the single-flow upgrade."""
@@ -467,7 +551,11 @@ class Server(tablet.Events, Network):
     def status(self, key, done=0, total=None, unit=None):
         changed = key != self.progress.status_key
         self.progress.status(key, done, total, unit)
+        self.count = f' done={done} total={total}' if done or total else ''
         self.refresh(changed or (total is not None and done == total))
+        if key not in self.recorded:   # before what it names begins: that may be what the tablet does not survive
+            self.recorded.add(key)
+            self.record()
 
     def refresh(self, force=False):
         now = time.monotonic()
@@ -476,9 +564,50 @@ class Server(tablet.Events, Network):
             self.mark()
             self.show_progress()
 
+    def masks(self):
+        """(value, mask) of what this session was given and what the tablet is known by: feedback.sanitize's KNOWN."""
+        wifi, account = self.last_wifi or {}, self.account or {}
+        known = [(account.get('user'), '<user>'), (account.get('password'), '<REDACTED>'), (wifi.get('psk'), '<REDACTED>'),
+                 (wifi.get('ssid'), '<SSID>'), (wifi.get('proxy'), '<IP>'),
+                 *((network.get('ssid'), '<SSID>') for screen in list(self.history) for network in screen.get('networks') or [])]
+        serial = getattr(getattr(self.probe, 'args', None), 'serial', None)  # may have come from the ESP
+        if isinstance(serial, str):
+            known.append((serial, '<SERIAL>'))
+        return known
+
+    def log_file(self, running):
+        """The log as the ESP gets it, with what a dead tablet cannot be asked any more at its end while a transaction runs."""
+        text = self.log.text()
+        if running:
+            progress = self.progress
+            text += (f'{time.strftime("%H:%M:%S")} {RUNNING} step={progress.current} status={progress.status_key}{self.count} mode={self.mode} '
+                     f'version={self.release.get("version")}\n')
+            meminfo = self.probe.path('/proc/meminfo')
+            if meminfo.is_file():
+                text += '; '.join(' '.join(line.split()) for line in meminfo.read_text().splitlines() if MEMORY.match(line)) + '\n'
+            battery, charging = self.probe.power()
+            text += f'battery={battery} charging={charging}\n' + self.kernel_report() + '\n'
+        return feedback.sanitize(text, self.masks()).encode()
+
+    def record(self):
+        """The log on the ESP as it is now, while a transaction runs. It never stops one: what cannot be written now waits for the next time."""
+        if not self.log_turn.acquire(blocking=False):
+            return
+        try:
+            if not self.over.is_set() and self.installer is not None:
+                self.installer.record(self.log_file(True))
+        except Exception:
+            pass
+        finally:
+            self.log_turn.release()
+
+    def keep_record(self, over):
+        while not over.wait(RECORD_SECONDS):
+            self.record()
+
     def flush_log(self, in_transaction=False):
         """Copy the log to the ESP once it holds the installer's directory."""
-        installer = getattr(self, 'installer', None)
+        installer = self.installer
         # Logging must never authorize the first write (before power checks or while replacing the partition table).
         if installer is None or not installer.esp_checked:
             return
@@ -486,9 +615,9 @@ class Server(tablet.Events, Network):
         if not (state.get('esp') or self.esp_ready):
             return
         try:
-            with installer.esp(write=True) as root:
+            with self.log_turn, installer.esp(write=True) as root:
                 if (root / tablet.DIR).is_dir():
-                    installer.put_bytes(root, tablet.LOG, self.log.text().encode())
+                    installer.put_bytes(root, tablet.LOG, self.log_file(in_transaction and not self.over.is_set()))
                     self.esp_ready = True
         except Exception as error:
             self.report(f'Log not copied to the ESP: {error}')
@@ -525,12 +654,20 @@ class Server(tablet.Events, Network):
                             handoff['wifi'] = self.last_wifi
                         options['auto_continue'] = handoff
                 self.installer = self.make(self.mode, **options)
-                self.installer.run()
+                self.over, self.recorded = threading.Event(), set()
+                threading.Thread(target=self.keep_record, args=(self.over,), daemon=True).start()
+                try:
+                    self.installer.run()
+                finally:
+                    self.over.set()
             self.flush_log()
         except InterruptedError as error:
             if not self.network_change.is_set():
                 self.fail(self.active_step(), error)
                 return
+            self.report(OTHER_NETWORK)
+            with contextlib.suppress(Exception):
+                self.flush_log()   # an end like any other
             # The installer has released its mounts and restored read-only access. Require a new confirmation.
             self.installer.esp_checked = False
             self.progress = None
@@ -562,17 +699,17 @@ class Server(tablet.Events, Network):
     def can_reboot_android(self):
         return self.probe is not None and self.probe.can_reboot_android()
 
-    def report_kernel(self):
+    def kernel_report(self):
         """The kernel's last lines about the storage and memory, for the log on the ESP and a report: an I/O error alone does not say
         which command failed, or how. The seconds since the start date them."""
         try:
             up, _, text = self.probe.channel.run('cut -d " " -f 1 /proc/uptime; dmesg', timeout=20, quiet=True).partition('\n')
-            self.report(f'KERNEL storage and memory, up {up} s\n' + '\n'.join(kernel_lines(text) or ['(no lines)']))
+            return f'KERNEL storage and memory, up {up} s\n' + '\n'.join(kernel_lines(text) or ['(no lines)'])
         except Exception as fault:
-            self.report(f'KERNEL not read: {fault}')
+            return f'KERNEL not read: {fault}'
 
     def fail(self, step, error):
-        self.report_kernel()   # before the error, which stays the end of the log the screen shows
+        self.report(self.kernel_report())   # before the error, which stays the end of the log the screen shows
         self.report('ERROR ' + ''.join(traceback.format_exception(error)))
         self.report(stopped_by(step, error))
         try:
@@ -599,13 +736,7 @@ class Server(tablet.Events, Network):
     def start_feedback(self):
         # Freeze the inputs under turn. Back, retry and a different network can all follow immediately.
         problem = dict(self.problem, feedback='sending')
-        wifi, account = self.last_wifi or {}, self.account or {}
-        known = [(account.get('user'), '<user>'), (account.get('password'), '<REDACTED>'), (wifi.get('psk'), '<REDACTED>'),
-                 (wifi.get('ssid'), '<SSID>'), (wifi.get('proxy'), '<IP>'),
-                 *((network.get('ssid'), '<SSID>') for screen in self.history for network in screen.get('networks') or [])]
-        serial = getattr(getattr(self.probe, 'args', None), 'serial', None)  # may have come from the ESP
-        if isinstance(serial, str):
-            known.append((serial, '<SERIAL>'))
+        known = self.masks()
         device = next((m['device'] for m in self.history if m['screen'] == 'welcome'), {})
         meta = dict(source='installer', category='install', failed_step=problem['step'], crash_headlines=[self.problem_detail], note='',
                     piano_version=self.release.get('version') or '', macos_build=self.release.get('macos') or '',
@@ -658,6 +789,8 @@ class Server(tablet.Events, Network):
         if self.yield_to_host():
             return
         self.checking = None   # any other action leaves the welcome screen, or asks anew
+        if kind not in ('wifi_scan', 'wifi_connect'):
+            self.waiting = None
         if kind == 'default_system' and screen == 'welcome':
             boot = (self.current()['installed'] or {}).get('boot')
             target = action.get('value')
@@ -729,6 +862,10 @@ class Server(tablet.Events, Network):
         elif kind == 'feedback':
             if self.problem and self.problem.get('feedback') in ('ready', 'failed'):
                 self.start_feedback()
+            elif self.problem and self.problem.get('feedback') == 'offline':
+                page = self.problem
+                self.send(self.wifi(networks=self.scan()))
+                self.waiting = page
         elif kind in ('back', 'retry'):
             self.back()
         elif kind == 'reboot_android' and not self.stopping:

@@ -57,8 +57,9 @@ class Protocol(Case):
             if 'fraction' in message:
                 self.assertEqual(message['percent'], int(message['fraction'] * 100 + 1e-9))
         elif screen == 'error':
-            allowed = {'screen', *self.SCREENS[screen], 'log_tail', 'feedback'}
-            self.assertIn(message.get('feedback', 'ready'), {'ready', 'sending', 'sent', 'failed'})
+            allowed = {'screen', *self.SCREENS[screen], 'log_tail', 'feedback', 'stopped'}   # stopped: the last run died (test_stopped_run.py)
+            self.assertIs(message.get('stopped', True), True)
+            self.assertIn(message.get('feedback', 'ready'), {'ready', 'sending', 'sent', 'failed', *(['offline'] if 'stopped' in message else [])})
             self.assertTrue({'screen', *self.SCREENS[screen]} <= set(message) <= allowed, line)
             if 'log_tail' in message:
                 self.assertIsInstance(message['log_tail'], (str, NONE), 'error.log_tail')
@@ -803,7 +804,7 @@ class Protocol(Case):
         self.assertIn('Input/output error', self.check(sent[-1])['log_tail'])
         # A kernel log that cannot be read is no second failure.
         with mock.patch.object(server.probe.channel, 'run', side_effect=RuntimeError('dmesg: not permitted')):
-            server.report_kernel()
+            server.report(server.kernel_report())
         self.assertIn('KERNEL not read: dmesg: not permitted', server.log.text())
 
     def test_offline_ready_skips_wifi_completely_for_update_and_install(self):
