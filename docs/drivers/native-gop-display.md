@@ -542,6 +542,22 @@ it half drawn; the period line counts it once per frame. If a later line shows t
 WindowServer drew its next frame into a surface still on the panel. If there is none, the frame's own work reached the GPU after the
 frame had been judged finished. A half drawn picture or a `res=fault` line with neither is not a matter of fences.
 
+**Swaps that were never shown.** A swap number missing between two lines ended without a picture. The next swap's line names the last
+such swap: `dropped=` its number, `drop_base=` the surface it brought, `drop_t=` when it ended, on the clock of `t=` (`dropped=0`: none).
+
+**A rate change (W-457, tablet 1, 2026-12-31).** Measured at 13 changes: WindowServer draws its first frame into another surface and the
+second into the one the panel still shows, and does not wait for the first to be shown. At 11 changes that surface was written while it
+was on the panel, and 6 ended in a UBWC decode error (`res=fault`), after which PianoDpu put the half drawn frame back. Why WindowServer
+takes the surface for free is not known. Two rules in the driver:
+- `swap_submit` returns only once a frame submitted after the change completed (`SwapChainTimeline::noteRateChange`). WindowServer
+  draws the next frame after that, and the old one is off the panel. The GPU fence wait's guard bounds the wait, once per change. There
+  is none with the display off or before WindowServer's first frame.
+- `clean_queue_gated` lets the family drop no-op swaps only while no swap is in flight. The family compares with the last completed swap,
+  so the second frame, in the surface of the picture before the one in flight, was dropped as a no-op (17 frames in the 13 changes). The
+  dropped swap's wait then ended with the queue idle, and WindowServer drew into the frame on the panel.
+
+Host test: `tests/test_gop_rate_change.py` (`--revision cfab5a44f7` shows both).
+
 **Reading it.** `sudo sysctl machdep.native_gop_flip_trace` prints one line per present, oldest first, after a first line with the
 ring's position and the period's counters; the text is formatted from a copy of the ring, under no lock. In the 10 s block:
 ```
@@ -590,6 +606,7 @@ requested interval classes at the 120 Hz ProMotion rates 24/30/40/48/60/80/120, 
 
 **Host tests.** `tests/gop_frame_trace_host.cpp` (which presentations are new), `tests/test_gop_frame_trace.py` (the presenter, the hold,
 the copy thread's loop, the GPU fence and interrupt code and `piano-bench`, end to end over a few scripted frames), `test_gop_swap_wait.py`,
+`test_gop_rate_change.py`,
 `test_gop_vblank_dispatch.py`, and PianoA830's `test_a830clock`, `test_client`, `test_a830dcvs`.
 
 ## 6. Risks

@@ -31,7 +31,7 @@ namespace gopcompose {
 namespace fliptrace {
 
 constexpr uint32_t kCapacity = 256;      // the last 256 presents: seconds of cursor moves, minutes of frames
-constexpr uint32_t kLineBytes = 416;     // a formatted entry never reaches this (the test formats the largest values)
+constexpr uint32_t kLineBytes = 496;     // a formatted entry never reaches this (the test formats the largest values)
 constexpr uint32_t kHeadBytes = 1024;    // the first line (the ring's position and the period's counters)
 constexpr uint32_t kTextBytes = kHeadBytes + kCapacity * kLineBytes;   // the sysctl's text buffer
 constexpr uint64_t kNoEntry = ~0ull;
@@ -76,8 +76,10 @@ struct Entry {
   uint64_t fence;           // the fence the offered frame was judged finished by (0: none, or no base)
   uint64_t wrote;           // the newest writer of its surface once the call returned
   uint64_t wroteEnd;        // ... once the next base had replaced it
+  uint64_t droppedNs;       // JobInfo's
+  uint32_t droppedID, droppedBase;
 };
-static_assert(sizeof(Entry) == 80, "the trace's record");
+static_assert(sizeof(Entry) == 96, "the trace's record");
 
 // What a swap's job carries for the trace: filled when the swap is programmed, read by the copy thread's presents. Not a field of
 // Job (GopCompose.h): a Job sits in the framebuffer's class, which is at its 16 KiB allocation bound. So the jobs' info is a small
@@ -88,6 +90,9 @@ struct JobInfo {
   uint32_t ownID = 0;       // layer 0's surface the swap brings (0: it does not carry layer 0)
   uint8_t layers = 0;       // the swap's layer mask as handed over
   uint16_t slotKinds = 0;   // 3 bits per slot (Entry::slotKinds)
+  uint32_t droppedID = 0;   // the last swap that ended without a picture since the swap before this one (0: none)
+  uint32_t droppedBase = 0; // ... layer 0's surface it brought
+  uint64_t droppedNs = 0;   // ... when, on machNs' clock
 };
 struct JobTable {
   static constexpr uint32_t kEntries = 8;   // eight swaps admitted while a job runs before its entry is reused (then: no info, never wrong)
@@ -203,6 +208,9 @@ struct Ring {
     e.swapID = job.swapID;
     e.layers = job.layers;
     e.slotKinds = job.slotKinds;
+    e.droppedNs = job.droppedNs;
+    e.droppedID = job.droppedID;
+    e.droppedBase = job.droppedBase;
     e.kind = uint8_t(p.kind);
     e.cursorOp = p.cursorOp;
     e.result = p.result;
@@ -347,6 +355,18 @@ static inline void flagsText(uint8_t flags, char *out)
   out[n] = 0;
 }
 
+// The end of an entry's line, after its first used characters. Its own function: the kernel bounds a stack frame.
+static __attribute__((noinline)) size_t formatDropped(char *out, size_t size, size_t used, const Entry &e)
+{
+  const size_t at = used < size ? used : size ? size - 1 : 0;
+  const int n = snprintf(out + at, size - at, " dropped=%u drop_base=%08x drop_t=%llu.%06u\n", e.droppedID, e.droppedBase,
+                         static_cast<unsigned long long>(e.droppedNs / 1000000ull), unsigned(e.droppedNs / 1000ull % 1000000ull));
+  if (n < 0) return 0;
+  used += size_t(n);
+  if (used >= size && size >= 2) out[size - 2] = '\n';   // cut: still one line
+  return used;
+}
+
 // One entry as one line, the columns in a fixed order. Writes at most size - 1 characters and the terminator; returns the length
 // as snprintf would (a line that does not fit is cut and ends with a newline: a reader never sees two lines joined).
 static inline size_t formatEntry(char *out, size_t size, uint64_t seq, const Entry &e)
@@ -359,7 +379,7 @@ static inline size_t formatEntry(char *out, size_t size, uint64_t seq, const Ent
   const unsigned long long completeMs = e.completeNs / 1000000ull, completeUs = e.completeNs / 1000ull % 1000000ull;
   const int n = snprintf(out, size, "#%llu t=%llu.%06u complete=%llu.%06u swap=%u %s base=%08x prev=%08x flush=%08x frame=%u latch=%u "
                                 "layers=%02x kinds=%s op=%s res=%s cur=%s covered=%u flags=%s arm=%u merged=%u hold_us=%u "
-                                "fence=%llu wrote=%llu wrote_end=%llu\n",
+                                "fence=%llu wrote=%llu wrote_end=%llu",
                           static_cast<unsigned long long>(seq), ms, unsigned(us), completeMs, unsigned(completeUs), e.swapID,
                           kindName(Kind(e.kind)), e.baseID, e.prevBaseID, e.flushMask, e.latchFrame, e.latchUs, unsigned(e.layers), kinds,
                           op, pianoDpuFlipResultName(e.result),
@@ -368,8 +388,7 @@ static inline size_t formatEntry(char *out, size_t size, uint64_t seq, const Ent
                           static_cast<unsigned long long>(e.fence), static_cast<unsigned long long>(e.wrote),
                           static_cast<unsigned long long>(e.wroteEnd));
   if (n < 0) return 0;
-  if (size_t(n) >= size && size >= 2) out[size - 2] = '\n';   // cut: still one line
-  return size_t(n);
+  return formatDropped(out, size, size_t(n), e);
 }
 
 // The whole trace as text: the first line (where the ring is, the period's counters as they stand: the 10 s line resets them), then

@@ -21,7 +21,7 @@ W-452 a rate change went back to it without one, and the panel showed the pictur
 
 | Case | On the panel |
 |---|---|
-| Rate change, last client closed, lease lost while idle | The same frame. Only the lease ends (`kPianoDpuFlipKeepFrame`); PianoDpu's window retains and wires the surface until a later flush replaced it. No copy: it needs the GPU client to decode the tiles in time, and a copy that fails leaves the panel black until the next frame (with the copy, 7 of 13 rate changes were black: tablet 1, 2026-12-31, W-457) |
+| Rate change, last client closed, lease lost while idle | The same frame. Only the lease ends (`kPianoDpuFlipKeepFrame`); PianoDpu's window retains and wires the surface until a later flush replaced it. No copy: it needs the GPU client to decode the tiles in time, and a copy that fails leaves the panel black until the next frame (with the copy, 7 of 13 rate changes were black: tablet 1, 2026-12-31, W-457). After a rate change WindowServer draws its second frame into this surface without waiting for the first to be shown, so `swap_submit` returns only once a frame submitted after the change is on the panel |
 | The same surface drawn again in place | The surface, shown again as an ordinary flip |
 | A new frame whose tiles did not decode (`res=fault`) | The frame before it, put back by PianoDpu. If a job that writes the surface came after the fence the frame was judged finished by, the frame is offered again once that job is done; its swap stays open until then. Else it is composed at once |
 | A swap that completes without its picture (late GPU, changed or unreadable layer) | A copy of the last frame in the boot framebuffer: the producer may draw the old surface again. Black if it cannot be read |

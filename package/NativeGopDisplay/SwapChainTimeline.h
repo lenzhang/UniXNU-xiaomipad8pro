@@ -80,6 +80,18 @@ struct SwapChainTimeline {
         uint64_t waits = 0, latched = 0, idle = 0, timedOut = 0;
     } droppedWaits;
 
+    // After a change of the refresh rate WindowServer draws its first frame into another surface and its second one into the
+    // surface the panel had (tablet 1, 2026-12-31: 13 of 13 changes, at 11 before the first was shown, W-457). Set until a
+    // frame submitted after the change completed, which took the old one off the panel: a submit returns only then.
+    bool rateChanged = false;
+    uint32_t rateChangedAt = 0;   // the last swap submitted before the change
+
+    constexpr void noteRateChange()
+    {
+        rateChanged = hasCompleted;   // before its first frame the panel has none of its surfaces
+        rateChangedAt = submittedSwapID;
+    }
+
     constexpr bool isAborted(uint32_t id) const
     {
         for (auto aborted : abortedIDs)
@@ -111,6 +123,8 @@ struct SwapChainTimeline {
     {
         noteFinished(id, stamp);
         if (!id) return;
+        if (rateChanged && seqAfter(id, rateChangedAt))
+            rateChanged = false;
         if (!hasCompleted || seqAfter(id, completedSwapID)) {
             completedSwapID = id;
             hasCompleted = true;

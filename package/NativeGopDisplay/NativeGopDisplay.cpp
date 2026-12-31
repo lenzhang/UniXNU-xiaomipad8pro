@@ -947,6 +947,7 @@ private:
     void __attribute__((noinline)) traceCursor(const PianoDpuCursorRequest &cursor, bool shown, bool armed, uint32_t holdUs) const;
     void __attribute__((noinline)) traceDirect(const PianoDpuDirectRequest &request, const PianoDpuCursorRequest *cursor, bool latched,
                                                uint32_t holdUs) const;
+    void __attribute__((noinline)) traceDrop(IOMFBSwapIORequest *swap);
     void __attribute__((noinline)) traceSwap(uint32_t swapID, const gopcompose::SwapLayers &layers, const gopcompose::SlotKind *kinds);
     void __attribute__((noinline)) traceJob(const Job &job, const gopcompose::LayerChange &change);
     void __attribute__((noinline)) traceBegin(uint64_t serial);
@@ -1211,7 +1212,7 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     // The flip trace: what each job's swap handed over, by the job's serial (GopFlipTrace.h JobTable). Written under the gate when
     // the job is programmed, read by the copy thread once it took the job; traceInfo is the swap being programmed.
     gopcompose::fliptrace::JobTable trace;
-    gopcompose::fliptrace::JobInfo traceInfo;
+    gopcompose::fliptrace::JobInfo traceInfo, traceDropped;   // traceDropped: only the dropped* fields
     gopcompose::Admission admission;
     gopcompose::SwapLayers layers, composed, composedJob;
     uint64_t refused[unsigned(PianoDpuCursorResult::count)];
@@ -2291,7 +2292,7 @@ bool NativeGopDisplay::startOnce(IOService *provider)
         if (!__atomic_compare_exchange_n(&gFlipTrace, &none, ring, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             delete ring;   // the other display was first
     }
-    fSwapTimeline = gFlipTrace ? new SwapState : nullptr;
+    fSwapTimeline = gFlipTrace ? []() __attribute__((noinline)) { return new SwapState; }() : nullptr;   // not in this stack frame
     if (fSwapTimeline)
         fSwapTimeline->bootCover.enabled = keepBootPicture;
     fCopyLock = IOLockAlloc();
@@ -3617,8 +3618,12 @@ bool NativeGopDisplay::clean_queue_gated()
     path = Path::obsolete;
     const auto empty = dropObsoleteSwaps_gated();
     if (!empty) {
+        // The family takes a swap for a no-op when its layers equal the ones of the last completed swap. With a swap in flight
+        // that is the picture before it: a new frame drawn into that surface was dropped, and its wait then gave WindowServer
+        // the surface on the panel to draw in (W-457: 17 of 17 dropped frames).
         path = Path::noop;
-        dropNoOpSwaps_gated();
+        if (fSwapTimeline->flight.empty())
+            dropNoOpSwaps_gated();
         path = Path::marked;
         dropAbortedSwaps_gated(false);
         path = Path::dummy;
@@ -3646,6 +3651,7 @@ void NativeGopDisplay::dropHeldSwap_gated(IOMFBSwapIORequest *swap, IOMFBSwapIOR
     const uint32_t swapID = at<uint32_t>(swap, kSwapID);
     fSwapTimeline->hold.expired++;
     fSwapTimeline->accounting.queue.local(swap);
+    traceDrop(swap);
     // Retire like the family's obsolete swaps: abort and release the queued request without advancing last-completed.
     IOMobileFramebufferLegacy::abort_swap_gated(swap, head, static_cast<IOMFBSwapCompletionState>(8));
     reinterpret_cast<OSObject *>(swap)->release();
@@ -4331,6 +4337,7 @@ IOReturn NativeGopDisplay::swap_cancel_all(GopCancelCutoff cutoff)
 IOReturn NativeGopDisplay::dropSwap_gated(IOMFBSwapIORequest *swap, bool complete)
 {
     fSwapTimeline->accounting.queue.drop(swap);
+    traceDrop(swap);
     const uint32_t id = swap ? at<uint32_t>(swap, kSwapID) : 0;
     const auto status = IOMobileFramebufferLegacy::dropSwap_gated(swap, complete);
     swapChanged_gated(id);
@@ -4344,6 +4351,7 @@ IOReturn NativeGopDisplay::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapI
 {
     const uint32_t id = swap ? at<uint32_t>(swap, kSwapID) : 0;
     fSwapTimeline->accounting.queue.aborted(swap, unsigned(state), current_thread());
+    traceDrop(swap);
     IOMobileFramebufferLegacy::abort_swap_gated(swap, head, state);
     if (at<IOMFBSwapIORequest *>(this, kCurrentSwap) != swap)
         swapChanged_gated(id);
@@ -4532,6 +4540,15 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
             tl.noteSubmit(*reply);
         }
         d->swapChanged_gated();
+        // The first frame after a rate change: WindowServer draws the next one, into the surface still on the panel, once this
+        // returns. The latch ends the wait (the sleep opens the gate); a GPU that hangs ends it at the fence wait's guard, once.
+        if (status == kIOReturnSuccess && submitted && tl.rateChanged) {
+            uint64_t deadline = 0;
+            nanoseconds_to_absolutetime(uint64_t(d->fGpuFenceWaitMs ? d->fGpuFenceWaitMs : 1000) * 1000000ull, &deadline);
+            if (d->waitForSwap_gated(reply && *reply ? *reply : submitted, gopswap::kSwapWaitCompleted,
+                                     mach_absolute_time() + deadline) == kIOReturnTimeout)
+                tl.rateChanged = false;
+        }
         return status;
     }, rec, client, out, &id);
 }
@@ -4555,6 +4572,8 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
     bool on = at<uint32_t>(this, kSystemPowerState) && at<uint32_t>(this, kAPIPowerState);
     if (!on && fDisplayOn && fSwapTimeline)
         __atomic_store_n(&fSwapTimeline->bootCoverInterrupted, true, __ATOMIC_RELEASE);
+    if (!on && fSwapTimeline)
+        fSwapTimeline->rateChanged = false;   // the panel lets go of the frame, and a swap may wait for the next wake
     if (!on || on != fDisplayOn) {
         __atomic_store_n(&fTimedVblankStamp, 0ull, __ATOMIC_RELAXED);
         fTimedPhase.reset();
@@ -5583,13 +5602,25 @@ void __attribute__((noinline)) NativeGopDisplay::traceDirect(const PianoDpuDirec
     traceRecord(present, request.flip.surface);
 }
 
+// A swap that ends without a picture (dropped by the family or by this driver, cancelled): the next swap's line names it.
+void __attribute__((noinline)) NativeGopDisplay::traceDrop(IOMFBSwapIORequest *swap)
+{
+    if (!swap || fExternal || fPhysical)
+        return;
+    gopcompose::fliptrace::JobInfo &info = fSwapTimeline->traceDropped;
+    info.droppedID = at<uint32_t>(swap, kSwapID);
+    info.droppedBase = (at<uint8_t>(swap, kSwapLayers) & 1) ? traceID(at<IOSurface *>(swap, kSwapMainSurface)) : 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &info.droppedNs);
+}
+
 // The swap as WindowServer handed it over (program_hardware_gated, the family's gate): kept in the heap timeline until its job is
 // known (traceJob), then in the jobs' table by the job's serial.
 void __attribute__((noinline)) NativeGopDisplay::traceSwap(uint32_t swapID, const gopcompose::SwapLayers &layers, const gopcompose::SlotKind *kinds)
 {
     using namespace gopcompose;
     fliptrace::JobInfo &info = fSwapTimeline->traceInfo;
-    info = {};
+    info = fSwapTimeline->traceDropped;
+    fSwapTimeline->traceDropped = {};
     info.swapID = swapID;
     info.layers = uint8_t(layers.mask);
     info.ownID = (layers.mask & 1) ? traceID(layers.surface[0]) : 0;
@@ -8000,8 +8031,8 @@ void NativeGopDisplay::copyLoop()
             IOLockUnlock(fCopyLock);
             // The panel keeps the frame itself, no copy of it: a copy needs the GPU client to decode the tiles in time, and when it
             // fails the panel is black until the next frame (with the copy, 7 of 13 changes were: tablet 1, 2026-12-31, W-457).
-            // PianoDpu's window holds the surface until a later flush has replaced it. WindowServer draws another one next (20 of
-            // 20 changes traced).
+            // PianoDpu's window holds the surface until a later flush has replaced it. WindowServer draws its first frame into
+            // another one, its second into this one: swap_submit holds it back until the first is shown (noteRateChange).
             const bool released = dark ? releasePanelSurface(false, true) : keepDirect();
             const bool ready = released || !fDirectNeedsShadow;   // the lease has to end, a late flip is PianoDpu's to settle
             if (ready)
@@ -10113,6 +10144,8 @@ void NativeGopDisplay::commitDynamicMode(unsigned index)
     // both replacements and the work-loop gate covers the timer and slot 423.
     const unsigned hz = gopmodes::kTimings[index].hz;
     endScanout(__atomic_load_n(&fGpu, __ATOMIC_ACQUIRE), fExternal);
+    if (!fExternal && (!fPowerPublished || fPowerPublishedOn))
+        fSwapTimeline->noteRateChange();
     __atomic_store_n(&fTimedVblankStamp, 0ull, __ATOMIC_RELAXED);
     fTimedPhase.reset();
     runPropertyAction([](OSObject *owner, void *value, void *, void *, void *) {

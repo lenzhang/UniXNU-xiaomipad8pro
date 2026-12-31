@@ -105,7 +105,8 @@ void testFormattingBound()
     e.flags = kLatched | kBaseChanged | kSameFrame | kCursorMixer | kLayersChanged | kRetScanned | kOwnScanned | kFrameCovered;
     e.cursorHoldUs = ~0u;
     e.cursorArmed = e.cursorMerged = true;
-    e.fence = e.wrote = e.wroteEnd = ~0ull;
+    e.fence = e.wrote = e.wroteEnd = e.droppedNs = ~0ull;
+    e.droppedID = e.droppedBase = ~0u;
     char line[kLineBytes];
     const size_t n = formatEntry(line, sizeof line, ~0ull, e);
     check(n < kLineBytes, "the largest entry fits one line");
@@ -377,7 +378,11 @@ void testWritten()
     Entry e{};
     e.fence = 14, e.wrote = 15, e.wroteEnd = 16;
     formatEntry(line, sizeof line, 0, e);
-    check(std::strstr(line, "hold_us=0 fence=14 wrote=15 wrote_end=16\n"), "the fence and the writers end the line");
+    check(std::strstr(line, "hold_us=0 fence=14 wrote=15 wrote_end=16 dropped=0 "), "the fence and the writers");
+    JobInfo after = swap(42, 1, kindAt(0, 1));
+    after.droppedID = 41, after.droppedBase = 7, after.droppedNs = 12345678000ull;
+    formatEntry(line, sizeof line, 0, r.slots[r.record(frame(5, kBase, 9), after, 1) & (kCapacity - 1)]);
+    check(std::strstr(line, " dropped=41 drop_base=00000007 drop_t=12345.345678\n"), "the swap that ended unshown before this one ends the line");
     std::puts("written: a surface drawn while it is on the panel, once each");
 }
 
@@ -405,7 +410,7 @@ void testCounters()
 
 int main()
 {
-    static_assert(sizeof(Entry) == 80, "the record the sysctl's text is formatted from");
+    static_assert(sizeof(Entry) == 96, "the record the sysctl's text is formatted from");
     static_assert(kCapacity == 256 && (kCapacity & (kCapacity - 1)) == 0, "a power of two: the ring's mask");
     testWrap();
     testFormattingBound();

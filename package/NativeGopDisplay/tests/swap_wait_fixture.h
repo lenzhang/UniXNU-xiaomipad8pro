@@ -149,6 +149,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     void familyComplete(bool shown);
     void dropSwap_gated(IOMFBSwapIORequest *, bool shown);
     void observeTickets();
+    void traceDrop(IOMFBSwapIORequest *) {}
     bool cursorHoldIndependent(IOMFBSwapIORequest *) const { return false; }   // ordinary desktop requests in this fixture
     void dropHeldSwap_gated(IOMFBSwapIORequest *, IOMFBSwapIORequestHeadName *);
     void dropFailedSwaps_gated(const gophold::Failure &);
