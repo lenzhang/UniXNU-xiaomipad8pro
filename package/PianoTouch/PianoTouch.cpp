@@ -836,6 +836,7 @@ bool PianoPenReports::start(IOService *provider)
   }
   fInterface = interface;
   gPenTouch->penLink(true);
+  registerService();   // user space looks for it: its being there is "the pen is connected"
   return true;
 }
 

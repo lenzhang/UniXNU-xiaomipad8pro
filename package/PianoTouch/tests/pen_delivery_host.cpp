@@ -77,6 +77,8 @@ struct IOService : OSObject {
   void setProperty(const char *key, bool v) { properties[key] = v; }
   void setProperty(const char *key, uint64_t v, unsigned) { properties[key] = v; }
   void messageClients(uint32_t type, void *argument) { CHECK(type == kIOMessageServicePropertyChange); messages.push_back(static_cast<char *>(argument)); }
+  unsigned registered = 0;
+  void registerService() { ++registered; }
   virtual IOService *probe(IOService *, SInt32 *) { return this; }
   virtual bool start(IOService *) { return true; }
   virtual void stop(IOService *) {}
@@ -440,7 +442,8 @@ struct Rig {
   void connect()
   {
     SInt32 score = 0;
-    CHECK(pen.probe(&interface, &score) == &pen && pen.start(&interface));
+    const unsigned before = pen.registered;
+    CHECK(pen.probe(&interface, &score) == &pen && pen.start(&interface) && pen.registered == before + 1);
     pass(nullptr);
     CHECK(t.fPenScan.applied && t.panel.scanning && t.panel.model == 1);
   }
@@ -494,7 +497,7 @@ static void testConnection()
   CHECK(!r.pen.probe(&r.interface, &score));   // no service for the pen: macOS keeps the device
   gPenTouch = &r.t;
   r.interface.refuses = true;
-  CHECK(!r.pen.start(&r.interface) && !r.t.fPenLinks);
+  CHECK(!r.pen.start(&r.interface) && !r.t.fPenLinks && !r.pen.registered);
   r.interface.refuses = false;
   r.connect();
   const std::vector<std::pair<uint8_t, unsigned>> on = {{0x04, 1}, {0x7b, 1}}, off = {{0x04, 0}};
