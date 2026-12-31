@@ -256,14 +256,22 @@ def add(overlay, files):
             entry.type = tarfile.DIRTYPE
             entry.mode, entry.uid, entry.gid, entry.size = mode, uid, gid, 0
             tar.addfile(entry)
+        def put_link(name, target, mode, uid, gid):
+            entry = tarfile.TarInfo(name)
+            entry.type, entry.linkname = tarfile.SYMTYPE, target
+            entry.mode, entry.uid, entry.gid = mode, uid, gid
+            tar.addfile(entry)
         for name, (data, mode) in sorted(files.items()):
             put(f'{STAGE}/{name}', data, mode)
         has_fastrpc = False
         for unit, kind, on, mode, owner, group, sha256, staged, destination, _ in rows(files):
             if unit == 'piano-fastrpc-tools' and on == '1':
                 has_fastrpc = True
-            if on == '1' and kind != 'link' and {owner, group} <= owners.keys():
-                put(destination.lstrip('/'), files[staged][0], int(mode, 8), owners[owner], owners[group])
+            if on == '1' and {owner, group} <= owners.keys():
+                # A link too: the Metal plugin's programs are links (stage.py gpu_app2_layer), and without them WindowServer finds no
+                # Metal device at the first start, waits 30 s and aborts, until install.sh has made them (W-464).
+                place, content = (put_link, files[staged][0].decode()) if kind == 'link' else (put, files[staged][0])
+                place(destination.lstrip('/'), content, int(mode, 8), owners[owner], owners[group])
         if has_fastrpc:
             put_dir('usr/local/lib/piano-dsp', 0o775, owners['root'], owners['admin'])
         sysext_dirs, sysext_files = camera_sysext_entries(files)

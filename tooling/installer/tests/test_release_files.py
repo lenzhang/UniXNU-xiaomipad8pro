@@ -62,12 +62,15 @@ class Programs(Scratch):
                     tar.addfile(tarfile.TarInfo('private/var/db/first'), io.BytesIO(b''))
                 seed.add(overlay, files)
                 with tarfile.open(overlay) as tar:
-                    entries = {m.name: (m.mode, m.uid, m.gid, tar.extractfile(m).read()) for m in tar}
+                    link = tar.getmember('usr/local/bin/link')
+                    entries = {m.name: (m.mode, m.uid, m.gid, tar.extractfile(m).read()) for m in tar if m.isfile()}
                 self.assertIn('private/var/db/first', entries)
                 self.assertEqual(entries['usr/local/bin/agent'], (0o755, 0, 80, b'agent'))
                 self.assertEqual(entries['Library/LaunchDaemons/agent.plist'], (0o644, 0, 0, b'<plist/>'))
                 self.assertEqual(entries[f'{seed.STAGE}/install.sh'][0], 0o755)
-                self.assertFalse({'usr/local/bin/link', 'usr/local/bin/off'} & entries.keys())
+                self.assertNotIn('usr/local/bin/off', entries)
+                self.assertTrue(link.issym())
+                self.assertEqual((link.linkname, link.mode, link.uid, link.gid), ('agent', 0o755, 0, 0))
                 job = plistlib.loads(entries[seed.BOOTSTRAP][3])
                 self.assertEqual(job['ProgramArguments'][2], f'sh /{seed.STAGE}/install.sh --boot')
 
