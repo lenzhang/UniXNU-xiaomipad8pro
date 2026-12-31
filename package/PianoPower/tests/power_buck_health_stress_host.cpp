@@ -415,7 +415,7 @@ static void healthStress(Adapter adapter) {
     else if (i >= 310 && i < 500)
       CHECK(b.bus == 5000u);
     if (i == 250 || i == 350) CHECK(b.fv == 4060);
-    if (i == 501) CHECK(b.fv == 4400);
+    if (i == 501) CHECK(b.fv == (adapter.hv ? 4480u : 4400u));   // the hold keeps the ordinary float, so the system stays on the charger
   }
   CHECK(adapter.hv ? b.withdrawals >= 1u : b.withdrawals == 0u);
   b.expectHeld = false;

@@ -1700,6 +1700,7 @@ K = kernel log, Q = device tree); X = line of the Linux port's `xiaomi_mca.c` (r
 | Pump after a wake | 3 s | not known | none | 3 s (the gauges and the bus have to be read first) |
 | **State of charge** | | | | |
 | Pump start | < 91 %; with the 80 % setting on < 77 %; after a taper again 3 points lower | < 91 % | < 91 % | < 91 %; after a taper the same |
+| Full: 9 V, float, charge again | 5 V, 4400, from 97 % | 5 V, from 97 % (Linux port X3009-22, X3842-3911) | as stock | 9 V and 4480 stay, from 99 % (33.8) |
 | 80/75 setting | the user's | not compared | none | the same: it is the user's choice, off by default |
 | **Distrust** | | | | |
 | Rp after a sag | off for the attach | not known | cap for the attach | steps again after the cool-down |
@@ -1839,6 +1840,7 @@ All in `package/PianoPower/tests`, run by `run-charge-host.sh` unless marked.
 |---|---|
 | Warm band, 15-45 °C window, cold stop | `policy_host` `stockTemperatureRows`, `testThermal`; `fastcharge_host`; `charge_parity_host` |
 | 1600 / 2500 mA at 9 V (33.2) | `qc_buck_host` `fixedMoreCurrent` (followed, ignored, refused, sag by steps and the whole again, replug, skin, codec bounds), `pdSelection` (which object, PPS refused), `pumpHandover`; `power_buck_health_stress_host` |
+| 5 V and the 4400 float at full; the drain in a hold (33.8) | `direct_supply_host` (fails with the policy before it) |
 | 5 V steps and the `0x2012` wait | `policy_host` `source_current_at_once` (fails with the policy before it); `power_buck_health_stress_host` `sourceCeilings`, `sourceSag` |
 | 15 / 60 s before 9 V, "blocked" | `policy_host` `testNineVolt`, `testContractSession`; `pps_buck_hv2_audit_host`; `qc_buck_host` |
 | Captured fallback to 5 V | `xiaomi_orig_replay_host`, `pdo_firmware_host` |
@@ -1869,3 +1871,52 @@ All in `package/PianoPower/tests`, run by `run-charge-host.sh` unless marked.
 
 Second reader (Kimi, 2026-12-31): one finding, fixed: at the hand-over from the pump to the buck the policy decided from its own gauge sample,
 up to 5 s old; it now gets the pump session's (temperature, voltage and current of both packs).
+
+#### 33.8 Near full, full and held: the charger runs the tablet (W-495, 2027-01-01)
+
+**Host-tested only; not run on a tablet.** Owner's rule: while it charges, the battery keeps taking current through changes of the load until it is full;
+then, or at the user's limit, the charger supplies the tablet and the battery rests; plugged in, the percentage does not fall.
+
+**What was measured** (tablet 1, v1.3.6, Xiaomi charger, 2027-01-01): after the pump's taper the buck had fixed 9 V at 1.6 A, cells 4.39-4.45 V, load 9-14 W.
+"Charging" and "not charging" changed every 15-40 s at 98 %. With the limit switched on at 99 % the battery gave 1.1-1.3 A while the buck gave 0-34 mA;
+only a load peak drew 1369 mA from the charger.
+
+**Causes:**
+
+1. *The tail:* 1.6 A x 9 V x 90 % is 13 W, less than the peaks of the load (calculated). And "charging" was simply "50 mA or more in this sample".
+2. *The hold:* with the charge off, the float went back to the firmware's 4400 mV. That is below cells at 4.39-4.45 V, so they fed the system rail, and the
+   buck began only when a peak pulled them under it (**inferred**; it fits all three readings, and explains why nobody saw it at 80 %, 4.2 V).
+3. *Full:* the same, and 9 V was given back for 5 V, 13.5 W at the most, until the battery had fallen to 97 %.
+
+It was not a lack of voltage at 9 V. The two packs are in **parallel** (one cell of 4.4-4.5 V for the buck, `Gauge.h`); 9 V is twice that. A PPS request of 10 V would
+carry the same current with more loss in the buck, so the request stays 9 V.
+
+**Now:**
+
+| State | Contract | Float | Charge switch | Battery |
+|---|---|---|---|---|
+| Tail | the source's PPS object at 9 V, 2.8 A of 3 A (about 23 W for the system and the battery); else fixed 9 V as in 33.2 | 4480 | on | what the load leaves, more than 0 |
+| Full; held at the limit; a cell above its ceiling | the same | **4480** (was 4400) | off | 0; it helps only above the charger's power |
+| Full, then 99.0 % raw or less | the same | 4480 | on again (was 97 %) | takes back what a peak took |
+
+`direct_supply` in `ChargePolicy.c` is the one condition: the charge is off for one of these three reasons and nothing else is wrong. A hot or cold battery, a
+confirmed gauge alarm, a hot connector, a silent gauge and an administrator's stop withdraw 9 V and the float as before; the 4060 mV float from 48 °C is unchanged,
+also when that lets a fuller battery run down to it. The ceilings are unchanged: with the charge switch off the float is the voltage of the system rail, not a charge.
+PPS is renewed every 4 s; when it stops: 5 V, fixed 9 V at 1600 mA, and 5 V when that goes too (33.2). The pump comes back by its own rules.
+
+**macOS's "charging"** (`ChargingShown`, `BatteryMap.h`) starts at once and ends at once for full, the limit, a charge switched off and an unplug.
+When only the current dips it ends after 60 s. At 20 % or less there is no such minute, because the low-battery warnings read the same word.
+
+**Why ours differs from stock and the Linux port**, which go to 5 V while full or held: 5 V x 3 A is 13.5 W at the system, and this tablet takes 9-14 W with macOS
+on the screen and more under load. The Linux port accepts the fall to 97 %; the owner does not.
+
+**What stays open:**
+
+- At the limit, what a peak above the charger's power takes is not put back before 75 %: the limit forbids it.
+- A plain 9 V charger that gives only 1.6 A carries 13 W. Loads above it still take from the battery; the status does not flip for less than a minute.
+- 12 V: not possible (33.2).
+
+**To read on a tablet:** (a) charger in at 97-99 %, the pump ended: rung `PPS 9 V`, `icl=2800`, `fv=4480`, battery current above 0 in every line, one change of the status, to
+full. (b) The limit on at 99 %: `hold=1`, `fv=4480`, battery within about ±50 mA, the buck's input x 9 V x 0.9 about the system's power, the percentage the same after
+30 minutes. If the battery still gives current there, cause 2 is wrong: note `0x2007` and `0x2008` as read back. (c) A heavy load for 30 s, then idle: negative
+during it, back to 0 or above within some seconds. (d) Unplug in the tail: "not charging" at once.

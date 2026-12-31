@@ -186,6 +186,21 @@ inline BatteryValues mapBattery(const GaugeReading *packs, unsigned n, const Pac
   return v;
 }
 
+// What macOS is shown as "charging" (docs/drivers/charging-policy.md 33.8). Near full the battery takes little, and a short load above the
+// charger's power takes even that: the word follows at once when charging starts or may not go on, and a minute late when only the
+// current dips. A low battery gets no such minute: its warnings must not wait (BatteryReserve.h).
+constexpr int kChargingShownMa = 50;
+constexpr uint64_t kChargingHeldMs = 60000;
+constexpr unsigned kChargingHeldPercent = 20;
+struct ChargingShown {
+  bool on = false;
+  uint64_t takenMs = 0;   // the battery last took current
+  bool step(bool allowed, bool taking, unsigned percent, uint64_t now) {
+    if (allowed && taking) takenMs = now;
+    return on = allowed && (taking || (on && percent > kChargingHeldPercent && now - takenMs < kChargingHeldMs));
+  }
+};
+
 // After AC debounce, use the same held UCSI snapshot for rating, menu and selection.
 // A buck limit is not a measurement. MCA reports micro-units. During a PPS pump
 // session the SC8541 ADC and the buck report separate shares of the input.

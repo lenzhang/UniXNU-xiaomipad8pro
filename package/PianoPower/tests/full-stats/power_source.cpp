@@ -14,6 +14,7 @@ static uint64_t nowMs() { return tick; }
 static uint64_t sessionTimeMs() { return tick; }
 static uint32_t gPackCalendarSec = 0;
 static pianopower::GaugeOwner gGaugeOwner;
+static pianopower::ChargingShown gChargingShown;
 static pianopower::GaugeShown gGaugeShown = pianopower::GaugeShown::complete;
 static void note(const char *, ...) {}
 static void *gChargeLogLock;

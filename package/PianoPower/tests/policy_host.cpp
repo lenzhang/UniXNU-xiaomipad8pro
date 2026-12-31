@@ -2901,11 +2901,11 @@ static void testT14FiveVoltMax()
     s.temp(46); s.run(10); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);   // 46 C is no safety stop
     s.temp(55); s.run(10); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
     s.temp(25); s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
-    s.faults = 1; s.run(10); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
+    s.faults = 1; s.run(10); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0 && s.fv == 4400);
     s.faults = 0; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
     s.cfg.admin_stop = 1; s.run(10); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
     s.cfg.admin_stop = 0; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
-    s.st.cell_hold = 1; s.run(10); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
+    s.st.cell_hold = 1; s.run(10); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);   // a cell at its ceiling only rests
     s.st.cell_hold = 0; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);
     s.temp(48); s.vbat = 4060; s.run(10); CHECK(s.busMv == 5000 && s.st.hold && s.enable == 0);
     s.temp(25); s.vbat = 3900; s.run(20); CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0);

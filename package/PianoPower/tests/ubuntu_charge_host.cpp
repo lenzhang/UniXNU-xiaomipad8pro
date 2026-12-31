@@ -626,10 +626,10 @@ int main()
     b.in.both_full = gauge;
     b.tick();
     CHECK(b.link.st.charging_done && !b.in.enable);
-    b.in.raw_soc_bp = 9701; b.tick();
+    b.in.raw_soc_bp = 9901; b.tick();
     CHECK(!b.in.enable);
     b.in.valid &= ~PIANO_CHG_IN_RAW_SOC;
-    b.in.raw_soc_bp = 9700; b.tick();
+    b.in.raw_soc_bp = 9900; b.tick();
     CHECK(!b.in.enable);
     b.in.valid |= PIANO_CHG_IN_RAW_SOC;
     b.in.vbat_max_mv = 4481; b.tick();

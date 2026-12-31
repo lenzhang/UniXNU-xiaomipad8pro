@@ -35,6 +35,7 @@
 #define NOTIFY_HOLD_MAX 3u        /* for at most this many decisions in a row; then the contract counts as lost */
 #define HV_PD_ROW_MA 1600u       /* stock in_pd, and the most the firmware requests for a fixed 9 V by voltage (0x21018) */
 #define HV_FIXED_MORE_MS 10000u  /* a fixed 9 V stands this long before more current is asked: two charger cycles read its list anew */
+#define RECHARGE_BP 9900         /* after full, what a load above the charger took is put back from here (X: 9700) */
 #define HV_CUT_STEP_MA 500u      /* a 9 V that sags gives this much less the next time, never below 1600, */
 #define HV_CUT_MS 480000u        /* and the whole current is tried again after this */
 #define FCC_TBAT_MIN 15
@@ -1880,6 +1881,29 @@ static void plan_enable(const PianoChargeConfig *c, const PianoChargeInput *in, 
     plan_write(c, s, p, now, PIANO_CHG_S_ENABLE, PIANO_CHG_ENABLE, value, 1);
 }
 
+static int limit_on(const PianoChargeConfig *c) {return c->limit && c->stop_pct < 100;}
+
+/* Without the gauges the charge limit cannot be watched: with it on, charging stops after a minute. Without a limit it goes on at
+ * the 500 mA of an unknown battery on the firmware's own float (X: three missed readings, then 500 mA). */
+static int stale_soc_stop(const PianoChargeConfig *c, const PianoChargeInput *in, const PianoChargeState *s)
+{
+    return limit_on(c) && s->soc_failures >= SOC_FAILURES_STOP &&
+           (in->now_ms < s->soc_lost_ms || in->now_ms - s->soc_lost_ms >= SOC_5V_HEALTH_GRACE_MS);
+}
+
+/* The battery has what it should have (the user's limit, full, or a cell at its ceiling) and nothing else stops the charge: the
+ * charger runs the tablet and the battery rests (docs/drivers/charging-policy.md 33.8). A stop for a protection is none of these. */
+static int input_sound(const PianoChargeConfig *c, const PianoChargeInput *in, const PianoChargeState *s)
+{
+    return !s->contact_trip && !c->pause && !s->hot && !s->cold && !c->admin_stop && !in->faults && !stale_soc_stop(c, in, s) &&
+           !(c->strict_contract && s->fw_block) && gauge_fresh(in, in->now_ms);
+}
+static int direct_supply(const PianoChargeConfig *c, const PianoChargeInput *in, const PianoChargeState *s, const PianoChargePlan *p)
+{
+    return (p->why_off == PIANO_CHG_OFF_LIMIT || p->why_off == PIANO_CHG_OFF_FULL || p->why_off == PIANO_CHG_OFF_CELL_FV) &&
+           !s->fv_hold && !warm_fv_unproved(c, in, s) && input_sound(c, in, s);
+}
+
 static void plan_fv(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p,
                     uint64_t now, const Temps *t)
 {
@@ -1887,10 +1911,12 @@ static void plan_fv(const PianoChargeConfig *c, const PianoChargeInput *in, Pian
     /* Stock's normal float, 4480 mV, on every source and at every voltage, beside the pump too (X: one target for all of them; with the
      * firmware's 4400 the gauges stay short of Full: 4371 mV rest, 2026-12-07 at 94 %, 2026-12-08 at 89 %). The cells' own
      * temperature picks the warm and the cold float below; without a fresh gauge reading or a temperature, and with no source, the
-     * firmware's own is restored. The first false term is plan.fv_why (the buck-fast line's fv_why). */
+     * firmware's own is restored. The first false term is plan.fv_why (the buck-fast line's fv_why).
+     * In direct supply the float stays too: with the charge off it is what the buck holds the system at, and at 4400 the fuller cells
+     * run the tablet while the charger idles (measured 2027-01-01 at 99 %: 1.1-1.3 A out of the battery, 0-34 mA through the buck). */
     uint8_t fv_why = PIANO_CHG_FV_WHY_NONE;
     if (!piano_charge_pd_buck(c)) fv_why = PIANO_CHG_FV_WHY_NO_PD_BUCK;
-    else if (!p->charge) fv_why = PIANO_CHG_FV_WHY_NO_CHARGE;
+    else if (!p->charge && !direct_supply(c, in, s, p)) fv_why = PIANO_CHG_FV_WHY_NO_CHARGE;
     else if (!s->attached || !(in->valid & PIANO_CHG_IN_BUS) || in->bus_mv < ONLINE_MV) fv_why = PIANO_CHG_FV_WHY_NO_BUS;
     else if (s->sleeping) fv_why = PIANO_CHG_FV_WHY_SLEEPING;
     else if (!gauge_fresh(in, now)) fv_why = PIANO_CHG_FV_WHY_GAUGE_STALE;
@@ -1935,16 +1961,6 @@ static void expire_pending(PianoChargeState *s, uint64_t now)
             s->pending &= (uint8_t)~(1u << i);
             if (s->sleeping) s->handover_fault = 1;
         }
-}
-
-static int limit_on(const PianoChargeConfig *c) {return c->limit && c->stop_pct < 100;}
-
-/* Without the gauges the charge limit cannot be watched: with it on, charging stops after a minute. Without a limit it goes on at
- * the 500 mA of an unknown battery on the firmware's own float (X: three missed readings, then 500 mA). */
-static int stale_soc_stop(const PianoChargeConfig *c, const PianoChargeInput *in, const PianoChargeState *s)
-{
-    return limit_on(c) && s->soc_failures >= SOC_FAILURES_STOP &&
-           (in->now_ms < s->soc_lost_ms || in->now_ms - s->soc_lost_ms >= SOC_5V_HEALTH_GRACE_MS);
 }
 
 /* cfg.awake (v1.6.5's wake source, xiaomi_mca.c): a hold while any charger that is not an SDP/CDP computer port is attached,
@@ -2020,7 +2036,7 @@ static int protection(const PianoChargeConfig *c, const PianoChargeInput *in, Pi
         if (!full && (in->valid & PIANO_CHG_IN_STATUS)) s->recharged = 0;
         if (full && !s->recharged && (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= ONLINE_MV)
             s->charging_done = 1;
-        if (s->charging_done && (in->valid & PIANO_CHG_IN_RAW_SOC) && in->raw_soc_bp <= 9700) {
+        if (s->charging_done && (in->valid & PIANO_CHG_IN_RAW_SOC) && in->raw_soc_bp <= RECHARGE_BP) {
             s->charging_done = 0;
             s->recharged = 1;
         }
@@ -2571,13 +2587,9 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
             reset_tries(s);
         }
     }
-    /* The voltage stays up for the system while the health limit, or the warm float (its write not read back yet, or the cells at
-     * it), holds only the charge. */
-    const int hv_bypass_ok = ((s->hold && p->why_off == PIANO_CHG_OFF_LIMIT && !s->fv_hold && !warm_fv_unproved(c, in, s)) ||
-                              p->why_off == PIANO_CHG_OFF_WARM_FV) &&
-                             !s->contact_trip && !c->pause && !s->hot && !s->cold && !s->cell_hold &&
-                             !c->admin_stop && !in->faults && !stale_soc_stop(c, in, s) &&
-                             !(c->strict_contract && s->fw_block) && gauge_fresh(in, now);
+    /* The voltage stays up for the system in direct supply, and while the warm float (its write not read back yet, or the cells at
+     * it) holds only the charge. 5 V x 3 A does not carry this tablet under load. */
+    const int hv_bypass_ok = direct_supply(c, in, s, p) || (p->why_off == PIANO_CHG_OFF_WARM_FV && input_sound(c, in, s));
     const int input_hv_ok = charge_ok || hv_bypass_ok;
     if (notify_hold(c, in, s, &t, now, input_hv_ok)) {
         /* T-14b: the limits in force stay; only a board hold may act in this decision. The burst's start is latched as strict_hv

@@ -532,6 +532,7 @@ bool gWakeOnPlugRegistered = false;
 
 // The battery publication's gauge half (GaugeOwner.h). Globals: PianoPower's instance is at its size cap; PianoPower's thread only.
 pianopower::GaugeOwner gGaugeOwner;
+pianopower::ChargingShown gChargingShown;
 pianopower::GaugeShown gGaugeShown = pianopower::GaugeShown::complete;   // the last one, for the log
 uint32_t gPackCalendarSec = 0;                                          // when fPack was sampled (0: the calendar was not up)
 
@@ -3144,7 +3145,8 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
     mapChargerHolds(v, s, fLink.plan);
     // The buck enable does not describe charge through the pump. Keep a limit hold
     // visible while the disable is in flight and the gauge still shows positive current.
-    v.charging = v.external && !v.full && !v.holdSoc && fBattery.charging && (enable || adc) && fBattery.currentMa >= 50;
+    v.charging = gChargingShown.step(v.external && !v.full && !v.holdSoc && (enable || adc),
+                                     fBattery.charging && fBattery.currentMa >= pianopower::kChargingShownMa, v.percent, v.sampleMs);
     if (!v.charging) v.timeToFull = v.timeRemaining = kTimeUnknown;
   } else {
     debounceExternal(v, published, acGone, t);
