@@ -498,7 +498,20 @@ struct PanelUITests {
       check(small.node("settings.pen.pair").size.width >= 72, "the button keeps its width")
     }
     PianoL10n.overrideIsChinese = true
-    print("PASS stylus: not paired, the steps, cancel, a failure, a crash, no program, connected with its battery, paired but away")
+    t.pen = PianoPenState(numbersMissing: true); page.pen.refresh()
+    says("缺少这块屏幕的参数")
+    check(!text().contains("侧键"), "a side button does not help a tablet without its panel's numbers")
+    for zh in [true, false] {
+      PianoL10n.overrideIsChinese = zh
+      let small = Stage(PianoSettingsView(model: page, store: t.store) {}, CGSize(width: 784, height: 488))
+      check(small.node("settings.pen.pair").size.width >= 72, "the button keeps its width")
+    }
+    PianoL10n.overrideIsChinese = true
+    t.pen = PianoPenState(connected: true, battery: 83, numbersMissing: true); page.pen.refresh()
+    says("笔还不能书写")
+    t.pen = PianoPenState(connected: true, battery: 83); page.pen.refresh()
+    says("已连接，电量 83%")
+    print("PASS stylus: not paired, the steps, cancel, a failure, a crash, no program, connected with its battery, paired but away, no numbers of the panel")
   }
 
   @MainActor static func lockPage() {

@@ -10,7 +10,19 @@ struct PianoPenState: Equatable {
   var connected = false      // PianoPenReports has the pen's reports
   var battery: Int? = nil    // per cent, which the charger reads while the pen lies on it
 
+  var numbersMissing = false // the touch driver runs without the numbers of this tablet's panel: no pen can write
+
   static func read() -> PianoPenState {
+    var state = readPen()
+    let touch = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoTouch"))
+    guard touch != 0 else { return state }
+    defer { IOObjectRelease(touch) }
+    // The driver has the property only with the numbers (PianoTouch::publishPen).
+    state.numbersMissing = IORegistryEntryCreateCFProperty(touch, "PianoPenScan" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() == nil
+    return state
+  }
+
+  private static func readPen() -> PianoPenState {
     let reports = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPenReports"))
     if reports != 0 { IOObjectRelease(reports) }
     let charger = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPenCharger"))
@@ -51,6 +63,10 @@ final class PianoPenModel {
 
   var note: String {
     if let step { return step.text }
+    if state.numbersMissing {
+      return PianoL10n.s(en: "The pen cannot write: the numbers of this tablet's screen are missing. Install the update again; if this stays, please report it",
+                         zh: "笔还不能书写：缺少这块屏幕的参数。请重新安装一次更新；如果还是这样，请反馈")
+    }
     let charge = state.battery.map { PianoL10n.s(en: ", battery \($0)%", zh: "，电量 \($0)%") } ?? ""
     if state.connected { return PianoL10n.s(en: "Connected", zh: "已连接") + charge }
     if defaults.bool(forKey: Self.known) {
