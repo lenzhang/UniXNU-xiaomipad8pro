@@ -12,6 +12,10 @@ struct PianoPinPadViewTest {
 
     static func pump(_ seconds: Double = 0.03) { RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds)) }
 
+    // As PianoUnlockWindow. It never is the key window here: the state the page is in when it has just come up on the tablet, where
+    // the system took the first touch for itself unless the view under it accepts it (W-468).
+    final class KeyableWindow: NSWindow { override var canBecomeKey: Bool { true } }
+
     @MainActor final class Screen {
         let window: NSWindow
         let host: NSView
@@ -25,10 +29,10 @@ struct PianoPinPadViewTest {
                 onVerifyPin: { pin, done in checked.append(pin); answer = done },
                 onVerifyPattern: { _, _ in }, onVerifyNative: { _, _, _ in }, onUpdatePrefs: { _, _, _ in }, onFetchStatus: { _ in },
                 onSetOskVisible: { _, _ in })
-            host = NSHostingView(rootView: root)
+            host = PianoFirstTouchHostingView(rootView: root)
             host.appearance = NSAppearance(named: .darkAqua)
             // Far outside every display: nothing shows on this Mac
-            window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -20000, y: -20000), size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+            window = KeyableWindow(contentRect: CGRect(origin: CGPoint(x: -20000, y: -20000), size: size), styleMask: [.borderless], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = host
             window.orderBack(nil)

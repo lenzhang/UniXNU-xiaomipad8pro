@@ -405,6 +405,12 @@ struct PianoFallbackTouchKeyboard: View {
 
 // MARK: - Main Fullscreen Liquid Glass Unlock View
 
+// The page takes the first touch itself. It comes up while another process is in front, so its window is often not the key window
+// yet, and macOS then spends the first touch on making it so: the first line or digit was lost (W-468).
+final class PianoFirstTouchHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 struct PianoUnlockRootView: View {
     let initialStatus: PianoUnlockStatusModel
     let onVerifyPin: (String, @escaping (Bool, String?, UInt32, UInt32, UInt32, Bool) -> Void) -> Void
@@ -1131,7 +1137,7 @@ public func PianoCreateUnlockRootView(
             }
         }
     )
-    let hv = NSHostingView(rootView: root)
+    let hv = PianoFirstTouchHostingView(rootView: root)
     hv.appearance = NSAppearance(named: .darkAqua)
     return Unmanaged.passRetained(hv)
 }

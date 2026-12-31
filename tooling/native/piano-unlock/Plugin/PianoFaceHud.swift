@@ -64,7 +64,7 @@ struct PianoFaceHud: View {
 
     init(look: @escaping () -> Void) {
         super.init(frame: NSRect(origin: .zero, size: Self.size))
-        let hosting = NSHostingView(rootView: PianoFaceHud(model: model, look: look))
+        let hosting = PianoFirstTouchHostingView(rootView: PianoFaceHud(model: model, look: look))
         hosting.sizingOptions = []
         hosting.frame = bounds
         hosting.autoresizingMask = [.width, .height]
