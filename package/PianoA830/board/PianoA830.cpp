@@ -2741,7 +2741,8 @@ void run(void *, wait_result_t)
 extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 extern "C" bool native_adreno_display_fence(pianodisplay::Fence *);
 struct PianoDpuDirectRequest;
-extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *,pianodisplay::LeaseDiagnostic *);
+extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *,pianodisplay::LeaseDiagnostic *,uint64_t *blocker=nullptr);
+extern "C" bool native_adreno_job_over(uint64_t sequence, bool *over);
 extern "C" bool native_adreno_display_lease_current(OSObject *,const PianoDpuDirectRequest *);
 
 
@@ -3051,7 +3052,8 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
     return native_adreno_display_fence(static_cast<pianodisplay::Fence *>(param1)) ? kIOReturnSuccess : kIOReturnNotReady;
   if (functionName && functionName->isEqualTo("native-adreno-display-lease"))
     return native_adreno_display_lease(static_cast<PianoDpuDirectRequest *>(param1),
-                                      static_cast<pianodisplay::LeaseDiagnostic *>(param2)) ? kIOReturnSuccess : kIOReturnNotReady;
+                                      static_cast<pianodisplay::LeaseDiagnostic *>(param2),
+                                      static_cast<uint64_t *>(param3)) ? kIOReturnSuccess : kIOReturnNotReady;
   if (functionName && functionName->isEqualTo("native-adreno-display-lease-current"))
     return native_adreno_display_lease_current(static_cast<OSObject *>(param1),nullptr) ? kIOReturnSuccess : kIOReturnNotReady;
   // Both display wait functions accept an optional completion cause in param3.
@@ -3086,6 +3088,11 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
   if (functionName && functionName->isEqualTo("native-adreno-scanout")) {
     NativeAdrenoSurfaceScanout(param1, uint32_t(uintptr_t(param2)));
     return kIOReturnSuccess;
+  }
+  // One job by its sequence (a lease's blocker), not everything before it.
+  if (functionName && functionName->isEqualTo("native-adreno-job-over")) {
+    if (!param1 || !param2) return kIOReturnBadArgument;
+    return native_adreno_job_over(*static_cast<const uint64_t *>(param1), static_cast<bool *>(param2)) ? kIOReturnSuccess : kIOReturnNotReady;
   }
   if (functionName && functionName->isEqualTo("native-adreno-fence-sequence"))
     return native_adreno_fence_sequence(static_cast<uint64_t *>(param1), static_cast<uint64_t *>(param2))

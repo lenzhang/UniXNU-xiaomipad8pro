@@ -320,19 +320,27 @@ bool NativeAdrenoSubmit::discarded(uint64_t sequence) const
     NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
     return discardedLocked(sequence);
 }
-bool NativeAdrenoSubmit::writerOpen(uint64_t handle,uint64_t first_page,const NativeAdrenoSurfaceFenceTable *table) const
+bool NativeAdrenoSubmit::writerOpen(uint64_t handle,uint64_t first_page,const NativeAdrenoSurfaceFenceTable *table,uint64_t *blocker) const
 {
+    if(blocker)*blocker=0;
     const uint64_t issued=line_.issuedSequence();
     NativeAdrenoSurfaceFenceReply written{};   /* target: the newest job that wrote the page or did not say what it
                                                 * writes; every job for a page the table does not know */
     NativeAdrenoSurfaceFenceQuery(table,first_page,issued,&written);
+    uint64_t newest=0;
     for(const auto &job:jobs_) {
         if(!job.active || line_.passedAt(job.sequence))continue;
         if(job.recorded && job.sequence>written.target)continue;
         const uint64_t *handles=job.extended?job.extended->data():job.handles;
-        for(uint32_t i=0;i<job.count;++i)if(handles[i]==handle)return true;
+        for(uint32_t i=0;i<job.count;++i) {
+            if(handles[i]!=handle)continue;
+            if(!blocker)return true;
+            if(job.sequence>newest)newest=job.sequence;
+            break;
+        }
     }
-    return false;
+    if(blocker)*blocker=newest;
+    return newest!=0;
 }
 /* A job that passed. */
 IOReturn NativeAdrenoSubmit::retireLocked(Job &job)

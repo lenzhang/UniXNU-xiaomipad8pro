@@ -72,4 +72,34 @@ public:
     const uint64_t &counter(unsigned index) const { return counters_[index]; }
 };
 
+// The refusals that end by themselves: work in front of the producer's fence or that may still write the buffer.
+constexpr bool leaseWaitable(LeaseFailure failure)
+{
+    return failure == LeaseFailure::preRingBusy || failure == LeaseFailure::preCoverage ||
+        failure == LeaseFailure::lockedRingBusy || failure == LeaseFailure::lockedCoverage;
+}
+
+// Of those, the one whose blocker is a single job that may write the buffer. The others name a fence and mean all work up to it.
+constexpr bool leaseBlockedByJob(LeaseFailure failure) { return failure == LeaseFailure::lockedRingBusy; }
+
+// Default OFF (0 ms) until real-device latency evidence justifies enabling it by default; opt in via
+// native-gop-display-lease-wait-ms=N (clamped 0..100).
+constexpr uint32_t kDefaultLeaseWaitMs = 0;
+
+// The copy worker is the only writer.
+struct LeaseWaits {
+    uint64_t limitNs = 0;
+    uint64_t waits = 0, granted = 0, givenUp = 0, us = 0, maxUs = 0;   // granted and givenUp count frames, waits their waits
+    uint64_t jobs = 0, overtook = 0, expired = 0;   // waits ended by the job they were for, while older work went on; by the limit
+
+    void note(uint64_t ns)
+    {
+        end(waits);
+        __atomic_add_fetch(&us, ns / 1000, __ATOMIC_RELAXED);
+        if (ns / 1000 > maxUs)
+            __atomic_store_n(&maxUs, ns / 1000, __ATOMIC_RELAXED);
+    }
+    static void end(uint64_t &counter) { __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED); }
+};
+
 } // namespace gopdirect

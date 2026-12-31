@@ -3646,6 +3646,23 @@ extern "C" bool native_adreno_fence_sequence(uint64_t *issued,uint64_t *complete
     return reset==g.displayEpoch.read() && !lost() && !g.rings->failed();
 }
 
+/* Whether that one job is over, whatever older ones on other rings still do; a job that a recovery or its client gave up is over, too.
+ * It says nothing about a buffer: another job may write it as well, and only a lease asks them all (writerOpen). false: no answer now,
+ * for the reasons above. */
+extern "C" bool native_adreno_job_over(uint64_t sequence,bool *over)
+{
+    if(!over)return false;
+    *over=false;
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || lost())return false;
+    const auto reset=g.displayEpoch.read();
+    if((reset&1u) || recovering() || g.rings->failed())return false;
+    const bool passed=g.submit->line().passedAt(sequence);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if(reset!=g.displayEpoch.read() || lost() || g.rings->failed())return false;
+    *over=passed;
+    return true;
+}
+
 /* UniXNU-piano (2026-12-15, per-surface GPU fence; NativeAdrenoSurfaceFence.h): the fence of the work that wrote ONE surface, not of
  * everything the ring handed out. `firstPa` is the physical address of the surface's first page (the display's own view of the
  * pages WindowServer renders into). On success the reply carries 64-bit issued and retired sequences, and
@@ -3745,7 +3762,7 @@ class NativeAdrenoDisplayLease final : public OSObject {
     }
 
 public:
-    LeaseFailure acquire(const PianoDpuDirectRequest &r,pianodisplay::LeaseDiagnostic &diagnostic)
+    LeaseFailure acquire(const PianoDpuDirectRequest &r,pianodisplay::LeaseDiagnostic &diagnostic,uint64_t &blocker)
     {
         using F=LeaseFailure;
         if(!OSObject::init())return F::initialization;
@@ -3788,12 +3805,19 @@ public:
         NativeAdrenoSubmitGuard ring(g.submit,NativeAdrenoSubmitLockRing);
         pianodisplay::Fence now;
         if(const auto reason=leaseFenceFailure(now,F::lockedFenceUnpublished);reason!=F::none)return reason;
-        if(const auto reason=adrenodisplay::coverageFailure(now,producer_,F::lockedProducer,F::lockedCoverage);
-            reason!=F::none)return reason;
+        if(const auto reason=adrenodisplay::coverageFailure(now,producer_,F::lockedProducer,F::lockedCoverage);reason!=F::none) {
+            if(reason==F::lockedCoverage)blocker=uint32_t(producer_.issued);
+            return reason;
+        }
         /* WindowServer draws the next frame while this one is handed over, so the ring is seldom empty in a drag. Waiting for that cost
          * a composed copy of the whole panel each time, 140 to 180 ms (W-203). Only this buffer has to be out of the GPU's hands. */
-        return g.submit->writerOpen(handle,bo_->spans()[0].physical,
-                                    __atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE))?F::lockedRingBusy:F::none;
+        uint64_t blocking=0;
+        if(g.submit->writerOpen(handle,bo_->spans()[0].physical,
+                                __atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE),&blocking)) {
+            blocker=blocking;
+            return F::lockedRingBusy;
+        }
+        return F::none;
     }
 
     LeaseFailure effectiveFailure(const PianoDpuDirectRequest *r) const
@@ -3813,20 +3837,26 @@ public:
 };
 OSDefineMetaClassAndStructors(NativeAdrenoDisplayLease,OSObject)
 
-extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *r,pianodisplay::LeaseDiagnostic *out)
+/* blocker (optional): what the refusal waits for, where a later try can succeed once it passed, else 0. lockedRingBusy: the sequence of
+ * the newest job that may write the buffer (that job alone, native_adreno_job_over). preRingBusy, preCoverage, lockedCoverage: a fence,
+ * with all before it. */
+extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *r,pianodisplay::LeaseDiagnostic *out,uint64_t *blocker)
 {
     using F=LeaseFailure;
     pianodisplay::LeaseDiagnostic diagnostic;
+    uint64_t waits=0;
     const auto acquire=[&]() -> F {
         if(!r)return F::requestNull;
         if(const auto reason=pianoDpuLeaseRequestFailure(*r);reason!=F::none)return reason;
         pianodisplay::Fence now;
         if(const auto reason=leaseFenceFailure(now,F::preFenceUnpublished);reason!=F::none)return reason;
-        if(const auto reason=adrenodisplay::coverageFailure(now,r->producer,F::preProducer,F::preCoverage);
-            reason!=F::none)return reason;
+        if(const auto reason=adrenodisplay::coverageFailure(now,r->producer,F::preProducer,F::preCoverage);reason!=F::none) {
+            if(reason==F::preCoverage)waits=uint32_t(r->producer.issued);
+            return reason;
+        }
         auto *lease=new NativeAdrenoDisplayLease;
         if(!lease)return F::allocation;
-        auto reason=lease->acquire(*r,diagnostic);
+        auto reason=lease->acquire(*r,diagnostic,waits);
         if(reason==F::none)reason=lease->effectiveFailure(r);
         if(reason!=F::none) {
             lease->release();
@@ -3836,6 +3866,7 @@ extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *r,pianodispla
         return F::none;
     };
     diagnostic.failure=acquire();
+    if(blocker)*blocker=diagnostic.failure==F::none?0:waits;
     if(out)*out=diagnostic;
     return diagnostic.failure==F::none;
 }

@@ -176,10 +176,15 @@ struct IOService {
   unsigned acquisitions = 0;
   bool leaseValid = true;
   bool failPlatform = false, emptyLease = false;
+  uint64_t blocker = 0;              // the refusal's job or fence, while refusals lasts
+  unsigned refusals = UINT32_MAX, asked = 0;
   pianodisplay::LeaseDiagnostic refusal{};
-  int callPlatformFunction(const char *name, bool, void *arg, void *output, void *, void *)
+  pianodisplay::LeaseFailure refused{};   // the last answer
+  int callPlatformFunction(const char *name, bool, void *arg, void *output, void *waitsFor, void *)
   {
     assert(!std::strcmp(name, "native-adreno-display-lease"));
+    ++asked;
+    if (refusal.failure != pianodisplay::LeaseFailure::none && !refusals) refusal = {};
     auto &request = *static_cast<PianoDpuDirectRequest *>(arg);
     if (failPlatform)
       return kIOReturnUnsupported;
@@ -188,8 +193,12 @@ struct IOService {
     if (invalid != pianodisplay::LeaseFailure::none)
       diagnostic = {invalid};
     *static_cast<pianodisplay::LeaseDiagnostic *>(output) = diagnostic;
-    if (diagnostic.failure != pianodisplay::LeaseFailure::none)
+    refused = diagnostic.failure;
+    if (diagnostic.failure != pianodisplay::LeaseFailure::none) {
+      if (refusals != UINT32_MAX) --refusals;
+      if (waitsFor) *static_cast<uint64_t *>(waitsFor) = diagnostic.failure == refusal.failure ? blocker : 0;
       return kIOReturnUnsupported;
+    }
     if (emptyLease)
       return kIOReturnSuccess;
     auto *base = static_cast<IOSurface *>(request.flip.surface);
@@ -313,6 +322,7 @@ struct NativeGopDisplay {
     gopaccount::Accounting accounting;
     goptrace::Shown shown;
     gopdirect::LeaseStats leaseStats;
+    gopdirect::LeaseWaits leaseWaits{};   // default off (limitNs == 0)
     PianoDpuCursorRequest planeCursor{}, directCursor{};
     gopcompose::CursorHoldImage cursorHoldImage;
     // Copy worker only. The DPU independently pins each submitted tile.
@@ -434,6 +444,7 @@ struct NativeGopDisplay {
     return what == PianoDpuScaleRecovery::status ? kIOReturnSuccess : kIOReturnUnsupported;
   }
   void testDeferredAcquire();
+  void testLeaseWait();
   bool restoreScaled() { fScaledPixels = false; return true; }
   void dropSurfaceMap(SurfaceMap &entry) { entry = {}; }
   bool readDirectFence(pianodisplay::Fence &out) { out = producer; return true; }
@@ -468,6 +479,27 @@ struct NativeGopDisplay {
   bool runOrdinaryFallback(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence);
   bool gpuRetired(uint32_t, bool = false) { return true; }
   gopfence::Acquire waitDirectFallback(const Job &);
+  bool waitDirectLease(const Job &, uint64_t blocker, uint64_t started, bool alone);
+  bool takeDirectLease(const Job &, IOService *, PianoDpuDirectRequest &, pianodisplay::LeaseDiagnostic &, bool &stale);
+  // The fence passes gpuBusyUs from now, or not within the limit; what else happens meanwhile is the test's.
+  uint64_t gpuBusyUs = 0;
+  unsigned leaseWaits = 0;
+  std::function<void()> duringWait;
+  bool waitGpuFence(uint64_t fence, bool *answered, uint64_t started, bool exact, uint64_t limitNs, bool alone)
+  {
+    ++leaseWaits;
+    assert(fence == gpu.blocker && !exact && limitNs == scratch.leaseWaits.limitNs);
+    assert(alone == gopdirect::leaseBlockedByJob(gpu.refused));
+    if (fShotEnabled) assert(fCapture.check(fCapture.epoch, true) == 0);   // a shot can be taken
+    uint64_t spent = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - started, &spent);
+    assert(spent < limitNs);
+    const uint64_t left = (limitNs - spent) / 1000;
+    clockUs += gpuBusyUs < left ? gpuBusyUs : left;
+    if (duringWait) duringWait();
+    *answered = gpuAnswers;
+    return gpuAnswers && gpuBusyUs <= left;
+  }
   gopfence::WorkerAcquire acquireWorkerFence(const Job &, gopfence::Route);
   unsigned ordinaryAcquires = 0, globalAcquires = 0;
   bool ordinaryReady = true;

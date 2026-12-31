@@ -75,6 +75,18 @@ struct Rig : SubmitRig {
         return certified;
     }
     void endLease() {certified=false;vm.endDisplayLease(&front);}
+    /* As native_adreno_display_lease() does on a refusal: returns the newest unfinished matching writer's 64-bit sequence, or 0 if granted. */
+    uint64_t shortLease()
+    {
+        uint64_t named=0,blocking=0;
+        CHECK(vm.beginDisplayLease(surface,nullptr,0,&named)==&front && named==frontHandle);
+        {
+            NativeAdrenoSubmitGuard ring(submit.get(),NativeAdrenoSubmitLockRing);
+            certified=!submit->writerOpen(named,frontPage,table.get(),&blocking);
+        }
+        if(!certified)vm.endDisplayLease(&front);
+        return blocking;
+    }
 };
 
 /* A writer of the buffer at both places where a lease being taken leaves the lock free: it is found, or it finds the lease. */
@@ -113,6 +125,59 @@ void writersBetween()
     CHECK(refusals && rig.ok(first) && rig.ok(second) && rig.ok(third));
     rig.endLease();
     rig.cp.work();
+}
+
+/* What the display does with a refusal: it waits for the job named, alone, and asks again. Jobs pass in any order over the rings, and
+ * the fences go around 2^32 meanwhile. A lease never stands beside an unfinished writer, whoever was waited for. */
+void waitsForOneJob()
+{
+    constexpr uint32_t clients[]={0,2,3};
+    unsigned overtook=0;
+    for(uint32_t seed=1;seed<=64;++seed) {
+        std::mt19937 random(seed);
+        Rig rig;
+        if(seed%2)rig.submit->line().skip((uint64_t(seed)<<32)-1-random()%4);
+        /* A program's older, long job that has nothing to do with the buffer (the CP may leave it), then up to three that write it. */
+        uint32_t fence=0;
+        rig.cp.lasts[SubmitRig::Tag+1]=40000000;
+        CHECK(!rig.trySubmit(1,0,1,&fence));
+        const uint64_t older=rig.submit->line().issuedSequence();
+        std::vector<uint64_t> writers;
+        for(uint32_t n=0;n<1+seed%3;++n) {
+            const uint32_t client=clients[(n+seed)%3];
+            rig.cp.lasts[SubmitRig::Tag+2+n]=1000+random()%3000000;
+            CHECK(!rig.draw(client,n%2,2+n,true,false,true,Manifest(random()%3),&fence));
+            writers.push_back(rig.submit->line().issuedSequence());
+        }
+        const auto &line=rig.submit->line();
+        uint64_t blocker=0;
+        for(unsigned tries=0;(blocker=rig.shortLease());++tries) {
+            CHECK(tries<8 && std::find(writers.begin(),writers.end(),blocker)!=writers.end());   /* never the older one */
+            for(unsigned looks=0;!line.passedAt(blocker);++looks) {
+                CHECK(looks<100000);
+                if(!rig.cp.stepped())rig.cp.pass(100000);
+            }
+            /* That one is over. The others may not be, and then the next try says so. */
+        }
+        for(const uint64_t at:writers)CHECK(line.passedAt(at));
+        overtook+=!line.passedAt(older) && line.passedSequence()<writers.front();
+        rig.endLease();
+        rig.cp.work();
+        CHECK(rig.settled());
+    }
+    CHECK(overtook);   /* leases that a wait for everything up to the blocker would still be waiting for */
+    /* A recovery between the wait and the next try: the writer runs again, and is found again until it is over. */
+    Rig rig;
+    uint32_t fence=0;
+    CHECK(!rig.draw(1,0,1,true,false,true,Complete,&fence));
+    const uint64_t blocker=rig.shortLease();
+    CHECK(blocker==fence);
+    (void)rig.recover(false);
+    CHECK(rig.submit->line().passedAt(blocker) || rig.shortLease()==blocker);
+    rig.cp.work();
+    CHECK(rig.submit->line().passedAt(blocker) && !rig.shortLease());
+    rig.endLease();
+    std::printf("waits for one job: 64 seeds, %u leases before older work was over\n",overtook);
 }
 
 struct Totals {unsigned taken=0,beside=0,refused=0,writersStopped=0,hangs=0,recoveries=0,exits=0,wrapped=0;} totals;
@@ -262,6 +327,7 @@ int main(int argc,char **argv)
     NativeAdrenoMemory::setKopt(native_adreno_kopt|NativeAdrenoKoptImportPreflight);
     if(!threaded) {
         writersBetween();
+        waitsForOneJob();
         for(unsigned run=0;run<runs;++run)model(seed+run,run%2);
         std::printf("%u seeds: %u leases (%u beside work), %u refusals, %u writers held back, %u recoveries (%u hangs), %u exits, "
             "%u times across 2^32\n",runs,totals.taken,totals.beside,totals.refused,totals.writersStopped,

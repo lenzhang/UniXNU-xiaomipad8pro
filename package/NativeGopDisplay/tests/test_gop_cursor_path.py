@@ -36,6 +36,8 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'bool NativeGopDisplay::coverBootSwap(',
            'bool NativeGopDisplay::directProducerReady(', 'bool NativeGopDisplay::directSourcesCurrent(',
            'void __attribute__((noinline)) NativeGopDisplay::recordDirectLeaseFailure(',
+           'bool __attribute__((noinline)) NativeGopDisplay::takeDirectLease(',
+           'bool __attribute__((noinline)) NativeGopDisplay::waitDirectLease(',
            'gopfence::Acquire NativeGopDisplay::waitDirectFallback(', 'bool __attribute__((noinline)) NativeGopDisplay::runOrdinaryFallback(',
            'bool NativeGopDisplay::leaveDirectUndrawn(', 'void NativeGopDisplay::leaveUndrawn(',
            'bool NativeGopDisplay::runDirectJob(',
@@ -45,6 +47,12 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'int NativeGopDisplay::directStats(',
            'gopfence::WorkerAcquire __attribute__((noinline)) NativeGopDisplay::acquireWorkerFence(']
 assert 'fSwapTimeline->bootCover.enabled = keepBootPicture;' in driver
+# start() writes the state it allocates only after it did (the copy thread starts later still).
+start_once = driver[driver.index('bool NativeGopDisplay::startOnce(IOService *provider)'):]
+start_once = start_once[:start_once.index('\n}\n')]
+allocated = start_once.index('fSwapTimeline = ')
+assert 'fSwapTimeline->' not in start_once[:allocated]
+assert allocated < start_once.index('leaseWaits.limitNs =') < start_once.index('kernel_thread_start(copyThreadMain')
 worker = driver.split('void NativeGopDisplay::copyLoop()', 1)[1]
 assert worker.index('retryCursor = !runCursorPosition(job)') < worker.index('prepareCursorRetry(job)')
 acquire_start = worker.index('acquireWorkerFence(job, fenceRoute)')
@@ -114,6 +122,154 @@ void NativeGopDisplay::testDeferredAcquire()
   assert(d.fCapture.epoch & 1);
   d.fCapture.finishWrite();
   assert(d.fCapture.check(d.fCapture.epoch, true) == 0);
+}
+
+// Opt-in lease wait (default off, limitNs == 0): when enabled, waits for the blocker within the frame budget.
+void NativeGopDisplay::testLeaseWait()
+{
+  using F = pianodisplay::LeaseFailure;
+  struct Case {
+    const char *name;
+    F failure;
+    uint64_t blocker;
+    unsigned refusals;
+    uint64_t busyUs;
+    bool direct;
+    unsigned asked, waits, granted, givenUp;
+  };
+  const Case cases[] = {
+    {"over in time", F::lockedRingBusy, 7, 1, 6800, true, 2, 1, 1, 0},
+    {"twice", F::preCoverage, 7, 2, 6800, true, 3, 2, 1, 0},
+    {"locked coverage", F::lockedCoverage, 7, 1, 6800, true, 2, 1, 1, 0},
+    {"one after another past the limit", F::lockedRingBusy, 7, 9, 6800, false, 3, 3, 0, 1},
+    {"never", F::lockedCoverage, 7, UINT32_MAX, UINT32_MAX, false, 1, 1, 0, 1},
+    {"no fence to wait for", F::lockedRingBusy, 0, UINT32_MAX, 0, false, 1, 0, 0, 0},
+    {"a refusal time does not mend", F::firstAlias, 7, UINT32_MAX, 0, false, 1, 0, 0, 0},
+    {"the buffer is on the panel", F::bufferHeld, 7, UINT32_MAX, 0, false, 1, 0, 0, 0},
+  };
+  const auto frame = [](NativeGopDisplay &d, IOSurface &base) {
+    Job job{};
+    job.kind = Job::kFull;
+    job.base = &base;
+    job.flip = job.fenced = job.surfaceAcquire = job.scanoutFamilyReady = job.scanoutFullscreen = true;
+    job.scanoutActive = job.scanoutChanged = 1;
+    job.serial = job.fence = 1;
+    base.seed = 1;
+    job.scanout[0] = {d.producer, ioSurfaceMemory(&base), base.seed};
+    d.fDirectEnabled = d.fShotEnabled = true;
+    d.fCapture.beginWrite();
+    return job;
+  };
+  const auto finish = [](NativeGopDisplay &d) {
+    assert(d.fCapture.epoch & 1);
+    d.fCapture.finishWrite();
+    assert(d.fCapture.check(d.fCapture.epoch, true) == 0);
+  };
+  for (const Case &c : cases) {
+    NativeGopDisplay d;
+    d.scratch.leaseWaits.limitNs = 20000000;
+    IOSurface base{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
+    const Job job = frame(d, base);
+    d.gpu.refusal = {c.failure};
+    d.gpu.blocker = c.blocker;
+    d.gpu.refusals = c.refusals;
+    d.gpuBusyUs = c.busyUs;
+    bool flipped = false, shown = false;
+    const uint64_t started = mach_absolute_time();
+    assert(d.runDirectJob(job, true, true, flipped, &shown) && flipped && shown);
+    const auto &waits = d.scratch.leaseWaits;
+    if (d.dpu.directFrames != unsigned(c.direct) || d.legacy != unsigned(!c.direct) || d.gpu.asked != c.asked ||
+        waits.waits != c.waits || d.leaseWaits != c.waits || waits.granted != c.granted || waits.givenUp != c.givenUp) {
+      std::printf("lease wait '%s': direct %u copied %u asked %u waits %llu granted %llu given up %llu\n", c.name, d.dpu.directFrames,
+                  d.legacy, d.gpu.asked, (unsigned long long)waits.waits, (unsigned long long)waits.granted, (unsigned long long)waits.givenUp);
+      std::abort();
+    }
+    assert(mach_absolute_time() - started <= 20000 + 1000);   // the limit is the frame's, however many waits
+    assert(waits.maxUs <= 20000 && waits.us <= 20000);
+    const bool isJob = c.failure == F::lockedRingBusy;
+    assert(waits.jobs == (isJob ? c.waits - (c.direct ? 0 : c.givenUp) : 0) && !waits.overtook && waits.expired == c.givenUp);
+    assert(d.scratch.leaseStats.counter(unsigned(c.failure)) == unsigned(!c.direct));
+    finish(d);
+    if (c.direct) assert(d.restoreDirect());
+  }
+  {  // single job overtaking older work on another ring (full 64-bit sequence)
+    NativeGopDisplay d;
+    d.scratch.leaseWaits.limitNs = 20000000;
+    IOSurface base{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
+    const Job job = frame(d, base);
+    d.gpu.refusal = {F::lockedRingBusy};
+    d.gpu.blocker = 0x100000007ull;
+    d.gpu.refusals = 1;
+    d.gpuBusyUs = 3000;
+    d.sequenceRetired = 0x100000002ull;
+    bool flipped = false, shown = false;
+    assert(d.runDirectJob(job, true, true, flipped, &shown) && flipped && d.dpu.directFrames == 1);
+    const auto &waits = d.scratch.leaseWaits;
+    assert(waits.granted == 1 && waits.jobs == 1 && waits.overtook == 1 && !waits.expired);
+    finish(d);
+    assert(d.restoreDirect());
+  }
+  {  // default off: the refusal copies at once, as before
+    NativeGopDisplay d;
+    assert(gopdirect::kDefaultLeaseWaitMs == 0 && d.scratch.leaseWaits.limitNs == 0);
+    IOSurface base{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
+    const Job job = frame(d, base);
+    d.gpu.refusal = {F::lockedRingBusy};
+    d.gpu.blocker = 7;
+    bool flipped = false, shown = false;
+    assert(d.runDirectJob(job, true, true, flipped, &shown) && d.legacy == 1 && !d.leaseWaits && d.gpu.asked == 1);
+    finish(d);
+  }
+  for (int what = 0; what < 5; ++what) {  // the frame is not the one to show any more when the wait ends: no second try
+    NativeGopDisplay d;
+    d.scratch.leaseWaits.limitNs = 20000000;
+    IOSurface base{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
+    const Job job = frame(d, base);
+    d.gpu.refusal = {F::lockedRingBusy};
+    d.gpu.blocker = 7;
+    d.gpu.refusals = 1;
+    if (what == 4) d.gpuBusyUs = UINT32_MAX;   // reaches limit, but unanswered GPU must not count as expired
+    d.duringWait = [&] {
+      if (what == 0) ++base.seed;                      // WindowServer draws into it again
+      if (what == 1) d.producer.reset += 2;            // a GPU recovery
+      if (what == 2) d.fDirectClosedThrough = 1;       // the display is being taken away
+      if (what == 3) d.fScaleTerminal = true;
+      if (what == 4) d.gpuAnswers = false;
+    };
+    bool flipped = false, shown = false;
+    d.runDirectJob(job, true, true, flipped, &shown);
+    assert(!d.dpu.directFrames && d.gpu.asked == 1 && d.leaseWaits == 1 && d.scratch.leaseWaits.givenUp == 1 && !d.gpu.acquisitions && !base.lease.refs);
+    assert(!d.scratch.leaseWaits.expired);
+    finish(d);
+  }
+  {  // the pointer moves meanwhile and gets another picture: the frame goes up with that one, not with the one let go
+    NativeGopDisplay d;
+    d.scratch.leaseWaits.limitNs = 20000000;
+    IOSurface base{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
+    std::unique_ptr<IOSurface> arrow(new IOSurface{.width = 64, .height = 64, .rowBytes = 256, .memory = {16384}});
+    IOSurface hand{.width = 64, .height = 64, .rowBytes = 256, .memory = {16384}};
+    Job job = frame(d, base);
+    arrow->seed = hand.seed = 3;
+    job.overlay = arrow.get();
+    job.overlayChanged = true;
+    job.scanoutActive = job.scanoutChanged = 3;
+    job.scanout[1] = {d.producer, ioSurfaceMemory(arrow.get()), 3};
+    d.gpu.refusal = {F::lockedRingBusy};
+    d.gpu.blocker = 7;
+    d.gpu.refusals = 1;
+    d.duringWait = [&] {
+      job.overlay = &hand;
+      job.x1 = 900;
+      job.scanout[1] = {d.producer, ioSurfaceMemory(&hand), 3};
+      arrow.reset();
+    };
+    bool flipped = false, shown = false;
+    assert(d.runDirectJob(job, true, true, flipped, &shown) && flipped && shown);
+    assert(d.dpu.directFrames == 1 && d.dpu.surface == &hand && d.dpu.x == 900 && !d.legacy);
+    finish(d);
+    assert(d.restoreDirect());
+  }
+  std::puts("GOP lease wait: 16 scenarios passed (default off, lockedCoverage, single job overtook, unanswered not expired, bounded, stale, recovery, teardown, pointer)");
 }
 
 static void deferredCapture()
@@ -233,6 +389,8 @@ static void directLeaseDiagnostics()
   stats.record(LeaseFailure::noService, {{UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX}});
   for (unsigned i = 1; i < unsigned(LeaseFailure::count); ++i)
     const_cast<uint64_t &>(stats.counter(i)) = UINT64_MAX;
+  auto &waits = d.scratch.leaseWaits;
+  waits.waits = waits.granted = waits.givenUp = waits.us = waits.maxUs = waits.jobs = waits.overtook = waits.expired = UINT64_MAX;
   auto &pointer = d.scratch.composeCursor;
   pointer.moves = pointer.us = pointer.maxUs = pointer.redrawn = UINT64_MAX;
   sysctl_req out;
@@ -254,6 +412,9 @@ static void directLeaseDiagnostics()
     field(std::string("lease-") + kLeaseFailureNames[i]);
   for (const char *name : {"format", "layout", "width", "height", "stride", "usage"})
     field(std::string("lease-last-") + name);
+  for (const char *name : {"lease-waits", "lease-wait-granted", "lease-wait-given-up", "lease-wait-us", "lease-wait-max-us",
+                           "lease-wait-job", "lease-wait-job-overtook", "lease-wait-expired"})
+    field(name);
   for (const char *name : {"compose-cursor-moves", "compose-cursor-us", "compose-cursor-max-us", "compose-cursor-redrawn"})
     field(name);
   assert(!(actual >> word));
@@ -1091,6 +1252,7 @@ int main()
   scaledArrow();
   deferredOrdinaryAcquire();
   deferredCapture();
+  NativeGopDisplay().testLeaseWait();
   retiredDesktopAfterGpuLoss();
   directLeaseDiagnostics();
   uncoveredCombinedFrame();

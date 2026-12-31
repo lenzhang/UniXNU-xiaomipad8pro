@@ -35,12 +35,22 @@ struct IOService {
     unsigned watches = 0, events = 0;
     uint64_t longestSlice = 0;
     uint64_t olderAt = 0;                   // an older job of another program, on another ring
+    unsigned jobLooks = 0;
+    uint64_t silentFrom = UINT64_MAX;       // a recovery: no answers about jobs from here on
 
     IOReturn callPlatformFunction(const char *name, bool, void *arg1, void *arg2, void *arg3, void *)
     {
         if (std::strcmp(name, "fences") == 0) {
             *static_cast<uint32_t *>(arg1) = 7;
             *static_cast<uint32_t *>(arg2) = now >= completesAt ? 7 : 6;
+            return kIOReturnSuccess;
+        }
+        if (std::strcmp(name, "native-adreno-job-over") == 0) {
+            ++jobLooks;
+            if (now >= silentFrom)
+                return kIOReturnUnsupported;
+            assert(*static_cast<uint64_t *>(arg1) == 7);
+            *static_cast<bool *>(arg2) = now >= completesAt;
             return kIOReturnSuccess;
         }
         const bool targeted = std::strcmp(name, "native-adreno-display-fence-watch") == 0;
@@ -90,7 +100,7 @@ struct NativeGopDisplay {
         return true;
     }
     uint64_t cursorWaitSlice(uint64_t &) { return UINT64_MAX; }
-    bool waitGpuFence(uint64_t sequence, bool *answered, uint64_t acquireStarted, bool exact = false);
+    bool waitGpuFence(uint64_t sequence, bool *answered, uint64_t acquireStarted, bool exact = false, uint64_t limitNs = 0, bool alone = false);
 };
 
 int main()
@@ -155,6 +165,16 @@ int main()
     check(!guarded.waitGpuFence(7, &answered, mach_absolute_time()) && answered && now == ms && guarded.fGpuTimeouts == 1 &&
           guarded.fGpuEventWakes == 0 && guarded.fGpuSliceWakes == 0, "hang guard does not count an unfinished fence as retired");
 
+    /* A lease's own, shorter limit (waitDirectLease): its end is no hang, and the cause of a wake is told as ever. */
+    IOService leased{2 * ms};
+    now = 0;
+    NativeGopDisplay limited{&leased};
+    limited.fGpuFenceWaitMs = 1000;
+    check(!limited.waitGpuFence(7, &answered, mach_absolute_time(), false, ms) && answered && now == ms && !limited.fGpuTimeouts &&
+          limited.fGpuWaits == 1, "a caller's limit ends the wait and is not the hang guard's");
+    check(limited.waitGpuFence(7, &answered, mach_absolute_time(), false, 5 * ms) && answered && now < 3 * ms && !limited.fGpuTimeouts,
+          "and a fence within it is seen");
+
     IOService secondFence{2 * ms};
     now = ms / 2;
     NativeGopDisplay sharedGuard{&secondFence};
@@ -199,7 +219,33 @@ int main()
         // The event says "over" at once from then on: the worker sleeps between two looks at the older job.
         check(pollSleeps >= 190 && pollSleeps <= 200, "a wait for an older job on another ring sleeps");
     }
+    // The same rings for a lease's blocker, asked for by itself: the older program is not waited for.
+    for (const bool irq : {true, false}) {
+        IOService rings{2 * ms, irq};
+        rings.olderAt = 200 * ms;
+        now = pollSleeps = 0;
+        NativeGopDisplay display{&rings};
+        check(display.waitGpuFence(7, &answered, now, false, 20 * ms, true) && answered && now >= 2 * ms && now <= 17 * ms && rings.jobLooks,
+              "a wait for one job ends with that job");
+        check(!display.fGpuTimeouts, "and is no hang");
+    }
+    {
+        IOService rings{30 * ms};
+        now = 0;
+        NativeGopDisplay display{&rings};
+        check(!display.waitGpuFence(7, &answered, 0, false, 20 * ms, true) && answered && now == 20 * ms, "nor does it pass the limit");
+        // What is left of a frame's limit after an earlier wait, not a new one.
+        now = 15 * ms;
+        check(!display.waitGpuFence(7, &answered, 0, false, 20 * ms, true) && now == 20 * ms, "nor begin it again");
+    }
+    {
+        IOService rings{5 * ms, false, false, false};
+        rings.silentFrom = 2 * ms;
+        now = 0;
+        NativeGopDisplay display{&rings};
+        check(!display.waitGpuFence(7, &answered, 0, false, 20 * ms, true) && now < 4 * ms, "a recovery ends it without a yes");
+    }
     if (!failures)
-        std::puts("GOP fence wait: 17 cases passed");
+        std::puts("GOP fence wait: 20 cases passed");
     return failures ? 1 : 0;
 }

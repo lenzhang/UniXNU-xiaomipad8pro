@@ -47,9 +47,9 @@ void displayLeaseSeesWriters()
     if(named) {CHECK(named==shown);p.vm.endDisplayLease(&surface);}
     const uint64_t page=surface.spans()[0].physical,next=other.spans()[0].physical;
     auto table=std::make_unique<NativeAdrenoSurfaceFenceTable>();
-    const auto open=[&](const NativeAdrenoSurfaceFenceTable *with) {
+    const auto open=[&](const NativeAdrenoSurfaceFenceTable *with,uint64_t *blocker=nullptr) {
         NativeAdrenoSubmitGuard ring(&submit,NativeAdrenoSubmitLockRing);
-        return submit.writerOpen(shown,page,with);
+        return submit.writerOpen(shown,page,with,blocker);
     };
     const NativeAdrenoSubmitBuffer ib{p.handle,SubmitRig::Va,4096},uses[3]={ib,{shown,SubmitRig::FreeVa,4096},{drawn,SubmitRig::FreeVa+0x2000,4096}};
     enum What {Reads,Writes,Unsaid,NoRecord};
@@ -65,12 +65,19 @@ void displayLeaseSeesWriters()
         return fence;
     };
     const auto finish=[&] {p.cp.run();CHECK(!submit.retireCompleted() && !submit.outstanding());};
-    CHECK(!open(table.get()) && !open(nullptr));
+    uint64_t blocker=99;
+    CHECK(!open(table.get(),&blocker) && !blocker && !open(nullptr));
     /* Drawn, over, and shown while the next frame is drawn over it: the case of every frame of a drag. */
-    (void)job(3,Writes);
-    CHECK(open(table.get()) && open(nullptr));
+    const uint32_t first=job(3,Writes);
+    const uint64_t firstSeq=submit.line().issuedSequence();
+    CHECK(open(table.get(),&blocker) && blocker==firstSeq && uint32_t(blocker)==first && open(nullptr));
+    const uint32_t second=job(3,Writes);
+    const uint64_t secondSeq=submit.line().issuedSequence();
+    CHECK(open(table.get(),&blocker) && blocker==secondSeq && uint32_t(blocker)==second);
+    (void)job(1,Reads);   /* does not name the surface: must not replace the newest writer's sequence */
+    CHECK(open(table.get(),&blocker) && blocker==secondSeq);
     finish();
-    CHECK(!open(table.get()));
+    CHECK(!open(table.get(),&blocker) && !blocker);
     (void)job(3,Reads);
     CHECK(submit.outstanding() && !open(table.get()));
     CHECK(open(nullptr));   /* without the table a job that names it can be its writer */
