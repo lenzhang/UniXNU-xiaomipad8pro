@@ -72,9 +72,12 @@ energy_finish() {
 # What the controls of Piano Monitor change, one value a line; whole preference files are base64. No output leaves the check.
 vault=/private/var/db/piano-unlock/vault.json
 monitor_values() {
+    local torch
+    torch=$(ioreg -rc PianoTorch -d1 -w0)
     printf 'touch_mode %s\n' "$(sysctl -n machdep.piano_touch_mode)"
     printf 'panel_hz %s\n' "$(sysctl -n machdep.piano_dpu_idle_state | sed -n 's/.*selected_hz=\([0-9]*\).*/\1/p' | head -1)"
-    printf 'torch_ma %s\n' "$(ioreg -rc PianoTorch -d1 -w0 | sed -n 's/.*"piano-torch-ma" = \([0-9]*\).*/\1/p')"
+    printf 'torch_ma %s\n' "$(sed -n 's/.*"piano-torch-ma" = \([0-9]*\).*/\1/p' <<< "$torch")"
+    printf 'torch_state %s\n' "$(sed -n 's/.*"piano-torch-state" = "\(.*\)".*/\1/p' <<< "$torch")"
     printf 'keep_awake %s\n' "$(pmset -g assertions | grep -c 'PianoMonitor Keep Awake')"
     printf 'monitor_pid %s\n' "$(pgrep -u "$uid" -x PianoMonitor | head -1)"
     printf 'reports %s\n' "$(find "$home/Desktop" -maxdepth 1 -name 'piano-feedback-*.tar.gz' -newer "$dir/monitor-start" 2>/dev/null | wc -l | tr -d ' ')"
@@ -86,7 +89,8 @@ monitor_values() {
             printf "plist:%s %s\n" "$domain" "$(defaults export "$domain" - 2>/dev/null | /usr/bin/base64)"
         done
         printf "smooth %s\n" "$(defaults read com.apple.universalaccess reduceTransparency 2>/dev/null)"
-        printf "front %s\n" "$(lsappinfo info -only bundleid "$(lsappinfo front)" | cut -d\" -f4)"
+        # macOS 27 answers with several lines, the name on the second; before, it was one: "CFBundleIdentifier"="NAME".
+        printf "front %s\n" "$(lsappinfo info -only bundleid "$(lsappinfo front)" | sed -n "s/.*undleI[Dd][a-z]*\"*=\"\([^\"]*\)\".*/\1/p")"
         printf "apps %s\n" "$(lsappinfo list | sed -n "s/.*bundleID=\"\([^\"]*\)\".*/\1/p" | tr "\n" " ")"
         text=$(pbpaste)
         case $text in *"--pack directmetal"*) kind=metal ;; *"--pack directinfer"*) kind=inference ;; "Device: Xiaomi Pad 8 Pro"*) kind=diagnostics ;; "") kind=empty ;; *) kind=other ;; esac
@@ -117,8 +121,12 @@ monitor_requests() {
                 if [[ ! -s "$dir/clip" && -n $("${as[@]}" /usr/bin/osascript -e 'clipboard info' < /dev/null 2>/dev/null) ]]; then rc=3; fi ;;
             clip-restore) "${as[@]}" /usr/bin/pbcopy < "$dir/clip" || rc=$?; rm -f "$dir/clip" ;;
             quit)   # an app this check opened
-                pid=$("${as[@]}" /usr/bin/lsappinfo info -only pid "$name" < /dev/null | sed -n 's/.*=\([0-9][0-9]*\).*/\1/p') || pid=
+                pid=$("${as[@]}" lsappinfo info -only pid "$name" < /dev/null | sed -n 's/.*pid"* *= *\([0-9][0-9]*\).*/\1/p') || pid=
                 if [[ -z $pid ]] || ! kill "$pid"; then rc=1; fi ;;
+            pref)   # a choice of the app, which does not run now: KEY absent, or KEY -TYPE VALUE
+                read -ra points <<< "$rest"
+                if [[ $rest == absent ]]; then "${as[@]}" defaults delete com.unixnu.piano-monitor "$name" < /dev/null || rc=$?
+                else "${as[@]}" defaults write com.unixnu.piano-monitor "$name" "${points[@]}" < /dev/null || rc=$?; fi ;;
             relaunch) "${as[@]}" /usr/bin/open -b com.unixnu.piano-monitor < /dev/null || rc=$? ;;
             drop-reports) find "$home/Desktop" -maxdepth 1 -name 'piano-feedback-*.tar.gz' -newer "$dir/monitor-start" -delete || rc=$? ;;
             forget-lock)   # only a PIN or pattern that this check made

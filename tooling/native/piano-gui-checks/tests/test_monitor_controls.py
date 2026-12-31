@@ -258,7 +258,8 @@ class Table(unittest.TestCase):
 
 # ------------------------------------------------------------------------------------------------------------- the runner, simulated
 class FakePad:
-    """The app as its table describes it. FAULTS: 'dead:ID' does nothing, 'gone:ID' is not shown, 'grey:ID' is greyed out."""
+    """The app as its table describes it. FAULTS: 'dead:ID' does nothing, 'gone:ID' is not shown, 'grey:ID' is greyed out, 'once:ID' works
+    only the first time; 'hot' refuses the light, 'warm' puts it out after 3 presses, 'slow' leaves an app without its name for 5 s, 'stays' keeps opened apps open."""
     TABS = {f'settings.tab.{page}': 'touchlock' if page == 'lock' else f'settings.{page}' for page in check.PAGES}
 
     def __init__(self, *faults, **values):
@@ -269,7 +270,8 @@ class FakePad:
         self.open, self.page = {}, 'touchlock'   # window: page; the settings window's last one
         self.typed, self.pin, self.drawn, self.clip, self.lock_log = {}, '', 0, ('other', 'sum-of-other'), []
         self.saved = self.clip
-        self.v = {'touch_mode': '0', 'panel_hz': '120', 'torch_ma': '0', 'keep_awake': '0', 'smooth': '0', 'monitor_pid': '71', 'reports': '0',
+        self.pressed, self.lit_for, self.named_at, self.written, self.closed = set(), 0, 0.0, [], []
+        self.v = {'touch_mode': '0', 'panel_hz': '120', 'torch_ma': '0', 'torch_state': 'off', 'keep_awake': '0', 'smooth': '0', 'monitor_pid': '71', 'reports': '0',
                   'front': 'com.unixnu.piano-monitor', 'apps': 'com.apple.finder com.unixnu.piano-monitor', 'system.ChargeLimit': 'on',
                   'osk.LayoutMode': 'split', 'pref.LastUpdateCheck.a/b': 100.0, 'lock.vaultPresent': False, 'lock.vaultCorrupt': False,
                   'lock.pinEnabled': False, 'lock.patternEnabled': False, 'lock.authdbEnabled': False, 'lock.autoLoginEnabled': True,
@@ -283,6 +285,8 @@ class FakePad:
         self.now += seconds
 
     def places(self):
+        if self.v['torch_ma'] != '0' and ('hot' in self.faults or 'warm' in self.faults and self.lit_for >= 3):
+            self.v.update(torch_ma='0', torch_state='off (battery temperature)')
         if self.quit_app:
             return []
         if self.dialog:
@@ -354,7 +358,8 @@ class FakePad:
         return {'nodes': nodes, 'windows': [f'{w}.window' for w in self.open]}
 
     def values(self):
-        return {**self.v, 'clip': self.clip[0], 'clip_sum': self.clip[1]}
+        self.places()
+        return {**self.v, 'clip': self.clip[0], 'clip_sum': self.clip[1], **({'front': ''} if self.now < self.named_at else {})}
 
     def close(self, name):
         self.open.pop(name.removesuffix('.window'), None)
@@ -369,10 +374,15 @@ class FakePad:
 
     def set(self, c):
         old = self.v.get(c.value, check.DEFAULTS.get(c.value))
-        if c.do == 'choose':
+        if c.value == 'torch_ma':
+            if c.do == 'choose':   # the level to switch on with; a light that is on follows
+                self.v['pref.TorchLevel'] = int(c.want)
+            new = '0' if (old == '0') == (c.do == 'choose') else str(self.v.get('pref.TorchLevel', 100))
+            if old == '0' != new:
+                self.lit_for = 0
+            self.v['torch_state'] = 'off (asked)' if new == '0' else f'on {new} mA'
+        elif c.do == 'choose':
             new = c.want
-        elif c.value == 'torch_ma':
-            new = '100' if old == '0' else '0'
         elif c.value.startswith('pref.'):   # Prefs.m keeps no default
             usual = c.id in check.MONITOR_FLAGS
             new = not (usual if old is None else old)
@@ -390,8 +400,10 @@ class FakePad:
             return 'monitor-control-missing'
         if not self.tree()['nodes'][id]['enabled']:
             return 'monitor-control-disabled'
-        if f'dead:{id}' in self.faults:
+        if f'dead:{id}' in self.faults or f'once:{id}' in self.faults and id in self.pressed:
             return None
+        self.pressed.add(id)
+        self.lit_for += 1
         c = check.ENTRY[id]
         dialog = {'panel.upgrade': 'upgrade'}.get(id, 'boot' if id.startswith('panel.boot.') else None)
         steps = {'touch': 'guide.touch', 'keyboard': 'guide.keyboard', 'displayPower': 'guide.display', 'unlock': 'guide.unlock', 'bootOta': 'guide.end', 'hello': 'guide'}
@@ -438,6 +450,8 @@ class FakePad:
             self.clip = (c.want, 'sum-of-' + c.want)
         elif c.do == 'front':
             self.v['front'] = c.want or 'com.apple.Safari'
+            self.v['apps'] += ' ' + self.v['front']
+            self.named_at = self.now + 5 if 'slow' in self.faults else 0.0
         elif c.do == 'selects':
             self.chosen = id
         elif id.startswith('feedback.'):
@@ -512,7 +526,21 @@ class FakePad:
         return True
 
     def quit(self, bundle):
-        self.v['front'] = 'com.unixnu.piano-monitor'
+        self.closed.append(bundle)
+        if bundle == 'com.unixnu.piano-monitor':
+            self.quit_app, self.v['monitor_pid'], self.v['keep_awake'], self.popover, self.open = True, '', '0', None, {}
+        elif 'stays' not in self.faults:
+            self.v['front'] = 'com.unixnu.piano-monitor'
+            self.v['apps'] = ' '.join(a for a in self.v['apps'].split() if a != bundle)
+        return True
+
+    def set_pref(self, key, value):
+        assert self.quit_app, 'the app keeps its choices in memory'
+        self.written.append(key)
+        if value is None:
+            self.v.pop('pref.' + key, None)
+        else:
+            self.v['pref.' + key] = value
         return True
 
     def relaunch(self):
@@ -544,7 +572,7 @@ class Runner(unittest.TestCase):
         rows, pad = operate()
         self.assertEqual(self.wrong(rows), {})
         self.assertEqual(set(rows), set(check.ENTRY) | {'END'})
-        moved = {'monitor_pid', 'front', 'apps', 'pref.LastUpdateCheck.a/b'}
+        moved = {'monitor_pid', 'torch_state', 'front', 'apps', 'pref.LastUpdateCheck.a/b'}
         now = {k: v for k, v in pad.v.items() if k not in moved and v not in (None, False, check.DEFAULTS.get(k))}
         self.assertEqual(now, {k: v for k, v in before.items() if k not in moved and v not in (None, False, check.DEFAULTS.get(k))})
         self.assertEqual(pad.clip[0], 'other')
@@ -586,6 +614,41 @@ class Runner(unittest.TestCase):
         self.assertEqual(operate('picture', only=['packs.metal'])[0]['packs.metal'][0], 'VOID')
         self.assertEqual(operate(only=['rate.60'], panel_hz='75')[0]['rate.60'][0], 'VOID')
 
+    def test_a_light_that_went_out_says_why(self):
+        for fault, only in (('hot', ['torch.100']), ('hot', ['tile.torch']), ('warm', ['tile.torchLevels', 'torch.200', 'torch.400'])):
+            with self.subTest(fault=fault, only=only):
+                rows, pad = operate(fault, only=only)
+                self.assertEqual((rows[only[-1]], rows['END'][0]), (('FAIL', "the light is off; the driver's last reason: battery temperature"), 'PASS'))
+                self.assertEqual((pad.v['torch_ma'], pad.v.get('pref.TorchLevel', 100)), ('0', 100))
+        # Its page is open from the row before, and the light was never on: it is switched on first.
+        rows, _ = operate(only=['tile.smoothFirst', 'torch.100'])
+        self.assertEqual(self.wrong(rows), {})
+
+    def test_an_app_that_starts_slowly_is_waited_for(self):
+        for id in ('panel.lockSettings', 'changelog.guide'):
+            with self.subTest(control=id):
+                rows, pad = operate('slow', only=[id])
+                self.assertEqual((rows[id][0], len(pad.closed)), ('PASS', 1))
+
+    def test_what_a_row_left_changed_is_put_back(self):
+        # Its own control does not bring it back: written into the preferences while the app is closed. What ended with the app is back too.
+        for before in (None, True):
+            with self.subTest(before=before):
+                rows, pad = operate('once:settings.reverseMouse', 'gone:bar.control.reverse-mouse', only=['settings.reverseMouse'], keep_awake='1',
+                                    **({} if before is None else {'pref.ReverseMouseScroll': before}))
+                self.assertEqual(rows['settings.reverseMouse'][0], 'FAIL')
+                self.assertEqual(rows['END'][0], 'PASS')
+                self.assertIn('put back at the end: pref.ReverseMouseScroll', rows['END'][1])
+                self.assertEqual((pad.v.get('pref.ReverseMouseScroll'), pad.v['keep_awake'], pad.written, pad.quit_app), (before, '1', ['ReverseMouseScroll'], False))
+        # A value of the system that no control brings back is named.
+        rows, _ = operate('once:tile.touchMode', 'gone:settings.touch.direct', 'gone:guide.touchMode.0', only=['tile.touchMode'])
+        self.assertEqual(rows['END'], ('FAIL', 'not as before: touch_mode'))
+        # An app that does not close.
+        rows, _ = operate('stays', only=['panel.lockSettings'])
+        self.assertEqual(rows['END'], ('FAIL', 'not as before: com.apple.systempreferences'))
+        # Nothing to say.
+        self.assertNotIn('put back', operate(only=['tile.touchMode'])[0]['END'][1])
+
     def test_no_answer_from_the_network_must_be_said(self):
         self.assertIn('no answer', operate('offline', only=['panel.update'])[0]['panel.update'][1])
 
@@ -605,23 +668,30 @@ class Transport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             tools = Path(folder) / 'tools'
             tools.mkdir()
-            for name, text in {'defaults': 'echo 1', 'lsappinfo': 'echo \'"CFBundleIdentifier"="com.apple.finder"\'', 'pbpaste': 'printf words'}.items():
+            # lsappinfo as macOS 27.2 prints it, asked for the bundle identifier or the process
+            app = ('case "$*" in front) echo "ASN:0x0-0xf00f:" ;; list) ;; *) echo "[ NULL ]  ASN:0x0-0xf00f: (in front) "\n'
+                   'case "$*" in *pid*) echo "    bundleID=[ NULL ] "; echo "    pid = 4711 !cgsConnection !signalled type=[ NULL ] " ;;\n'
+                   '*) echo "    bundleID=\\"com.apple.finder\\""; echo "    bundle path=[ NULL ] " ;; esac ;; esac')
+            for name, text in {'defaults': 'case $1 in write|delete) echo "defaults $*" ;; *) echo 1 ;; esac', 'lsappinfo': app, 'pbpaste': 'printf words'}.items():
                 (tools / name).write_text(f'#!/bin/bash\n{text}\n')
                 (tools / name).chmod(0o755)
             stubs = ('set -euo pipefail\nuid=501 dir=$1\nasuser() { printf "gui"; printf " <%s>" "$@"; printf "\\n"; if [[ $1 == monitor-type ]]; then cat; fi; }\n'
                      'launchctl() { shift 7; "$@"; }\ndscl() { echo "NFSHomeDirectory: $dir/home"; }\nid() { echo user; }\nsysctl() { echo "a=1 selected_hz=120 b=2"; }\n'
-                     'ioreg() { echo \'  | "piano-torch-ma" = 100\'; }\npmset() { echo none; }\npgrep() { echo 71; }\n')
-            requests = 'tree\npress a.b#2\nclose About Piano Monitor\npointer grid 0.1,0.2 0.3,0.4\ntype f cGlhbm8gMQ==\nnonsense\nvalues\n'
+                     'ioreg() { printf \'%s\\n\' \'  | "piano-torch-ma" = 0\' \'  | "piano-torch-state" = "off (battery temperature)"\'; }\nkill() { echo "kill $*"; }\npmset() { echo none; }\npgrep() { echo 71; }\n')
+            requests = ('tree\npress a.b#2\nclose About Piano Monitor\npointer grid 0.1,0.2 0.3,0.4\ntype f cGlhbm8gMQ==\nnonsense\nvalues\n'
+                        'quit com.apple.finder\npref BarControl.keep-awake -bool true\npref TorchLevel absent\n')
             done = subprocess.run(['/bin/bash', '-c', stubs + body + '\nmonitor_requests', 'bash', folder], input=requests, capture_output=True, text=True,
                                   env={'PATH': f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': folder}, timeout=30)
         self.assertEqual((done.returncode, done.stderr), (0, ''))
         answers = re.split(r'\nMONITOR_DONE (\d+)\n', done.stdout)
         self.assertEqual([a.strip() for a in answers[:-1:2]][:6], ['gui <monitor-tree>', 'gui <monitor-press> <a.b#2>', 'gui <monitor-close> <About Piano Monitor>',
                                                                    'gui <monitor-pointer> <grid> <0.1,0.2> <0.3,0.4>', 'gui <monitor-type> <f>\npiano 1', ''])
-        self.assertEqual(answers[1:-1:2], ['0', '0', '0', '0', '0', '2', '0'])
+        self.assertEqual(answers[1:-1:2], ['0', '0', '0', '0', '0', '2', '0', '0', '0', '0'])
+        self.assertEqual([a.strip() for a in answers[14:-1:2]], ['kill 4711', 'defaults write com.unixnu.piano-monitor BarControl.keep-awake -bool true',
+                                                                 'defaults delete com.unixnu.piano-monitor TorchLevel'])
         read = check.parse_values(answers[12])
-        self.assertEqual({k: read[k] for k in ('panel_hz', 'torch_ma', 'keep_awake', 'monitor_pid', 'reports', 'smooth', 'front', 'clip')},
-                         {'panel_hz': '120', 'torch_ma': '100', 'keep_awake': '0', 'monitor_pid': '71', 'reports': '0', 'smooth': '1',
+        self.assertEqual({k: read[k] for k in ('panel_hz', 'torch_ma', 'torch_state', 'keep_awake', 'monitor_pid', 'reports', 'smooth', 'front', 'clip')},
+                         {'panel_hz': '120', 'torch_ma': '0', 'torch_state': 'off (battery temperature)', 'keep_awake': '0', 'monitor_pid': '71', 'reports': '0', 'smooth': '1',
                           'front': 'com.apple.finder', 'clip': 'other'})
 
     def test_one_connection(self):
@@ -638,6 +708,10 @@ class Transport(unittest.TestCase):
             pad = check.SshPad('pad1', str(ssh), secret, helper)
             try:
                 self.assertEqual((pad.tree()['nodes'], pad.press('b'), pad.values()['touch_mode'], pad.clip_save()), ({'a': {}}, 'monitor-control-missing', '1', True))
+                asked = []
+                pad.ask = lambda request: asked.append(request) or ('', 0)
+                self.assertTrue(pad.set_pref('a', None) and pad.set_pref('b', False) and pad.set_pref('c', 200) and pad.set_pref('d', 5.0))
+                self.assertEqual(asked, ['pref a absent', 'pref b -bool false', 'pref c -int 200', 'pref d -float 5.0'])
             finally:
                 pad.end()
             sent = Path(f'{ssh}.log').read_text()

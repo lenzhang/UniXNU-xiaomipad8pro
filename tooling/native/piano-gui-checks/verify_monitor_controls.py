@@ -4,8 +4,8 @@
 
 CONTROLS has one entry for each control of the app. An entry names the control by its accessibility identifier, the place where
 it is shown, the action, and what must come of it: a system value, a window, or another control. Afterwards the state before is
-put back through the same controls. tests/test_monitor_controls.py reads the controls from the app's sources and fails when one
-has no entry here.
+put back through the same controls; what a row changed and left so is put back at the end, and the row END names it.
+tests/test_monitor_controls.py reads the controls from the app's sources and fails when one has no entry here.
 
 PASS    the action changed what it must, and the state before is back
 FAIL    the control is not there, does nothing, does something else, or its change could not be taken back
@@ -40,7 +40,7 @@ ANSWERS = {'touch_mode': 'machdep.piano_touch_mode', 'panel_hz': 'machdep.piano_
            'reports': '~/Desktop/piano-feedback-*.tar.gz', 'clip': 'the clipboard', 'front': 'the frontmost app'}
 DEFAULTS = {'system.LidCloseOnBattery': 'sleep', 'system.PowerKeyShortPress': 'displayOff', 'system.AutomaticBrightness': 'on', 'system.ChargeLimit': 'off',
             'system.AutoDeepSleepOnDisplayOff': 'on', 'osk.LayoutMode': 'docked', 'rotated.Locked': False, 'smooth': '0',
-            'pref.BarNetDualStacked': False, 'pref.closedPollIntervalSeconds': 5.0, 'piano.preferNativeAquaLockScreen': False}
+            'pref.BarNetDualStacked': False, 'pref.closedPollIntervalSeconds': 5.0, 'pref.TorchLevel': 100, 'piano.preferNativeAquaLockScreen': False}
 DOMAINS = {'com.unixnu.piano': 'piano', 'com.unixnu.piano-monitor': 'pref', 'com.unixnu.piano.TouchKeyboard': 'osk',
            'com.unixnu.piano-panel-rate': 'rate', 'com.unixnu.piano-rotated': 'rotated', 'system': 'system'}
 
@@ -308,6 +308,7 @@ class Run:
         self.pad, self.password, self.clock, self.sleep = pad, password, clock, sleep
         self.nodes, self.windows, self.read = {}, [], {}
         self.lock_rows = None
+        self.owed, self.opened = {}, set()   # what a row has not brought back yet: a control's state, an app it opened
 
     # What is there now
     def look(self):
@@ -338,6 +339,13 @@ class Run:
         if kind == 'enabled':
             return bool(self.nodes.get(id, {}).get('enabled'))
         return what in self.nodes or what in self.windows
+
+    def dark(self, name):
+        """The driver's last reason, when NAME is the light and it went out, or stayed out, without being asked to."""
+        if name != 'torch_ma' or self.get(name) != '0':
+            return ''
+        why = re.search(r'\((?!asked\))(.+)\)$|^unavailable: (.+)', self.read.get('torch_state') or '')
+        return f'the light is off; the driver\'s last reason: {why[1] or why[2]}' if why else ''
 
     def until(self, probe, seconds=WAIT_S):
         end = self.clock() + seconds
@@ -417,7 +425,7 @@ class Run:
                 if self.present('message.ok'):
                     self.press('message.ok')
                     raise Void(f'{opener} was refused with a message')
-                raise Fail(f'{opener} does not open {marker}')
+                raise Fail(self.dark(ENTRY[opener].value if opener else '') or f'{opener} does not open {marker}')
         raise Fail(f'{place} cannot be reached')
 
     # One method for each kind of action. Each returns what it saw; what it changed is as before.
@@ -426,13 +434,21 @@ class Run:
         self.press(c.id)
         changed, now = self.becomes(c.value, lambda v: v != before)
         if not changed:
-            raise Fail(f'{c.value} stays {before}')
+            raise Fail(self.dark(c.value) or f'{c.value} stays {before}')
+        if ':' in c.value:
+            self.owed[c] = before
         self.goto(c.place)
         self.press(c.id)
         self.must_be_back(c, before)
+        self.owed.pop(c, None)
         return f'{c.value} {before} → {now} → {before}'
 
     def choose(self, c):
+        if c.value == 'torch_ma' and self.get(c.value) == '0':   # its page can be open without the light
+            if self.dark(c.value):
+                raise Fail(self.dark(c.value))
+            self.goto('panel.lit')
+            self.goto(c.place)
         rest = {o.want: o.id for o in CONTROLS if o.do == 'choose' and (o.place, o.value) == (c.place, c.value) and (o is c or self.present(o.id))}
         before, wants = self.get(c.value), [c.want]
         if before == c.want:   # chosen already: another first, so that the press has something to change
@@ -442,7 +458,7 @@ class Run:
             self.press(rest[want])
             came, now = self.becomes(c.value, lambda v: v == want)
             if not came:
-                raise Fail(f'{rest[want]}: {c.value} is {now}, not {want}')
+                raise Fail(self.dark(c.value) or f'{rest[want]}: {c.value} is {now}, not {want}')
         if before not in rest:
             raise Void(f'{c.value} was {before}, which no control here brings back')
         if before != wants[-1]:
@@ -454,7 +470,7 @@ class Run:
     def must_be_back(self, c, before):
         back, now = self.becomes(c.value, lambda v: v == before)
         if not back:
-            raise Fail(f'{c.value} was {before} and is left at {now}')
+            raise Fail(self.dark(c.value) or f'{c.value} was {before} and is left at {now}')
 
     def opens(self, c):
         what = c.want
@@ -479,13 +495,26 @@ class Run:
         before, running = self.read.get('front'), self.read.get('apps', '').split()
         self.press(c.id)
         came, now = self.becomes('front', lambda v: v == c.want if c.want else v not in (before, 'com.unixnu.piano-monitor', None, ''), 15)
+        app = now if came else c.want   # one that comes too late is closed as well
+        if app and app not in running:
+            self.opened.add(app)
+            self.close_app(app)
         if not came:
             if before == now != 'com.unixnu.piano-monitor' and c.want in ('', before):
                 raise Void(f'{now} was in front already')
-            raise Fail(f'{now} is in front, not {c.want or "a browser"}')
-        if now not in running:
-            self.pad.quit(now)
+            raise Fail(f'{now or "an app without a name"} is in front, not {c.want or "a browser"}')
         return f'{now} came to the front'
+
+    def close_app(self, app):
+        def gone():
+            self.get('front')
+            return app not in self.read.get('apps', '').split()
+        if not gone():
+            self.pad.quit(app)
+            if not self.until(gone):
+                return False
+        self.opened.discard(app)
+        return True
 
     def copies(self, c):
         self.get('clip')
@@ -733,6 +762,44 @@ class Run:
                 return True
         return self.get(name) == wanted
 
+    def put_back(self, before, stored):
+        """What the rows changed and left so. A choice of the app that its controls do not bring back is written into its preferences
+        while it does not run: it keeps them in memory. Give (what is back, what is not)."""
+        def astray():
+            self.get('front')
+            return [name for name, value in before.items() if self.known(name) != value]
+
+        def through_the_controls():
+            for name in astray():
+                try:
+                    self.restore(name, before[name])
+                except (Fail, Void):
+                    pass
+        back, left = [], []
+        for c, value in self.owed.items():
+            try:
+                self.goto(c.place)
+                if self.get(c.value) == value:
+                    continue
+                self.press(c.id)
+                (back if self.becomes(c.value, lambda v: v == value)[0] else left).append(c.id)
+            except (Fail, Void):
+                left.append(c.id)
+        changed = astray()
+        through_the_controls()
+        choices = [name for name in astray() if name.startswith('pref.')]
+        if choices and self.pad.quit('com.unixnu.piano-monitor') and self.becomes('monitor_pid', lambda v: not v)[0]:
+            for name in choices:
+                self.pad.set_pref(name.removeprefix('pref.'), stored.get(name))
+        if not self.get('monitor_pid'):
+            self.pad.relaunch()
+            self.appears('bar.monitor', seconds=20)
+            through_the_controls()   # what ended with the app: the display kept on
+        for app in sorted(self.opened):
+            (back if self.close_app(app) else left).append(app)
+        wrong = astray()
+        return back + [name for name in changed if name not in wrong], left + wrong
+
     def row(self, c):
         if c.do == 'skip':
             return 'SKIP', c.why
@@ -753,7 +820,7 @@ class Run:
     def all(self, only=(), told=lambda row: None):
         self.get('front')
         shared = sorted({c.value for c in CONTROLS if c.value and ':' not in c.value and c.do in ('toggle', 'choose')})
-        before = {name: self.known(name) for name in shared}
+        before, stored = {name: self.known(name) for name in [*shared, 'pref.TorchLevel']}, self.read
         rows = []
         for c in CONTROLS:
             if only and c.id not in only:
@@ -764,19 +831,14 @@ class Run:
                          'seconds': round(self.clock() - began, 1)})
             told(rows[-1])
         self.pad.drop_reports()
-        left = []
-        for name, value in before.items():
-            try:
-                if self.get(name) != value and not self.restore(name, value):
-                    left.append(name)
-            except (Fail, Void):
-                left.append(name)
+        back, left = self.put_back(before, stored)
         try:
             self.goto('bar')
         except (Fail, Void):
             pass
         rows.append({'control': 'END', 'action': '', 'changes': '', 'status': 'FAIL' if left else 'PASS', 'seconds': 0,
-                     'detail': 'not as before: ' + ', '.join(left) if left else f'{len(before)} system values are as before'})
+                     'detail': ('not as before: ' + ', '.join(left) if left else f'{len(before)} system values are as before')
+                               + ('; put back at the end: ' + ', '.join(back) if back else '')})
         told(rows[-1])
         return rows
 
@@ -921,6 +983,10 @@ class SshPad:
 
     def quit(self, bundle):
         return self.ask(f'quit {bundle}')[1] == 0
+
+    def set_pref(self, key, value):
+        kind = {bool: '-bool', int: '-int', float: '-float'}.get(type(value))
+        return self.ask(f'pref {key} absent' if value is None else f'pref {key} {kind} {str(value).lower()}')[1] == 0
 
     def relaunch(self):
         return self.ask('relaunch')[1] == 0
