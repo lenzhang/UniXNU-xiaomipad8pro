@@ -58,6 +58,9 @@ SHA-256 has been checked. The xHCI build finds the ABI data of the collection by
 Set `PIANO_KC_ONLY=1` to build the collection before the matching root and Data seed are ready, and `PIANO_KC_OUT` to place the
 collection and its link records on a separate volume.
 The RC (26C60) pins are in `tooling/repro/pins-26c60.json`, those of macOS 27.3.1 (26C91) in `tooling/repro/pins-26c91.json`.
+`python3 tooling/repro/pin-pieces.py tooling/repro/pins-BUILD.json IPSW` adds the digests of the 32 MiB pieces of a build's large
+archives, from the IPSW on this computer. With them the installer fetches only the wrong pieces of an archive again; without them it
+fetches the whole archive again.
 Images built with these pins target the windowed root on `linux_rootfs` by default. Nobody has built the SystemOS volume of 26C91
 yet, so its file manifest is not pinned: the `systemos` step prints the digest and leaves it in `root/systemos.manifest.json`. Pass `--root-record PATH/root.json` to the RAM verifier to check that the packed ADT names both windows.
 

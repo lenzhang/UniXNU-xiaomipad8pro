@@ -103,6 +103,13 @@ class FeedbackTest(unittest.TestCase):
         for text in VECTORS['keeps']:
             self.assertEqual(feedback.sanitize(text), text)
 
+    def test_what_the_downloads_say_about_wrong_pieces_is_kept(self):
+        for line in ('PIECE 141-78788-090.dmg.aea 217: wrong on arrival',
+                     'PIECE 141-78788-090.dmg.aea 217: wrong when read back from the storage',
+                     'PIECE 141-78788-090.dmg.aea 217: right now; on the storage 4096 bytes (16302 bits) from 28311552 to 28315647 of '
+                     '33554432, in 1 pages of 4 KiB: 1 wrong as a whole, 0 blank'):
+            self.assertEqual(feedback.sanitize(line), line)
+
     def test_known_names_do_not_split_addresses_and_common_passwords_are_still_private(self):
         known = [('alice', '<user>'), ('3fa9', '<SSID>'), ('admin', '<REDACTED>')]
         self.assertEqual(feedback.sanitize('alice@example.com fe80::3fa9%en0 admin', known), '<EMAIL> <IPV6> <REDACTED>')

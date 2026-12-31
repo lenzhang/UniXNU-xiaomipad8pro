@@ -9,7 +9,7 @@ source; the licence texts are in `LICENSES/`.
 | `piano-net` | `boot/installer/erhai-net` | BSD-2-Clause-Patent | names; the unit's address from `persist`, since the radio firmware reports zeros |
 | `piano-self-image` | `boot/installer/erhai-self-image` | BSD-2-Clause-Patent | names |
 | `udhcpc.script` | `boot/installer/udhcpc.script` | as its header | none |
-| `fetch-inputs.py` | `tools/fetch-inputs.py` | GPL-2.0-only | this repository's pins; places in the IPSW read from the server |
+| `fetch-inputs.py` | `tools/fetch-inputs.py` | GPL-2.0-only | this repository's pins; places in the IPSW read from the server; pinned digests of the pieces, and only the wrong ones fetched again |
 | `transfer.py` | `tools/build-support/tablet.py` | BSD-2-Clause-Patent | the download half as a file; no FCS key digest (the archive authenticates its key and the plain image is pinned) |
 | `inputs.py` | `tools/build` (`stage_file`, `checkout`) | BSD-2-Clause-Patent | files come through `transfer.py` |
 | `progress.py`, `network.py` | `tools/installer/setup_server.py`, `tools/installer/tablet.py` (`latest_release`) | BSD-2-Clause-Patent | bases of the server; preview versions |

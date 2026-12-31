@@ -53,6 +53,7 @@ vm = load('volume_manifest', R / 'volume-manifest.py')
 vr = load('verify_root', R / 'verify-root.py')
 up = load('unit_profile', R / 'unit-profile.py')
 dtb = load('boot_dtb', R / 'boot-dtb.py')
+pin_pieces = load('pin_pieces', R / 'pin-pieces.py')
 repo_manifest = load('repo_manifest', D / 'scripts/repo_manifest.py')
 
 
@@ -158,6 +159,51 @@ class Pins(unittest.TestCase):
             text = (R / name).read_text()
             self.assertIsNone(re.search(r'[A-Za-z0-9+/=]{100,}', text), name)
             self.assertNotIn('base64:', text, name)
+
+
+    def test_pieces_of_the_large_members(self):
+        for name, pins in BUILDS.items():
+            for m in pins['members']:
+                if 'pieces' not in m:
+                    continue
+                with self.subTest(pins=name, member=m['file']):
+                    self.assertTrue(m['file'].endswith('.aea'))   # stored in the IPSW as they are, so their size counts the pieces
+                    self.assertEqual(m['pieces']['bytes'], pin_pieces.CHUNK)
+                    digests = m['pieces']['sha256_128'].split(' ')
+                    self.assertEqual(len(digests), -(-m['size'] // pin_pieces.CHUNK))
+                    for digest in digests:
+                        self.assertRegex(digest, r'\A[0-9a-f]{32}\Z')
+        self.assertEqual([m['component'] for m in BUILDS['pins-26c91.json']['members'] if 'pieces' in m],
+                         [m['component'] for m in BUILDS['pins-26c91.json']['members'] if m['size'] > 1 << 30])
+
+
+class PinPieces(unittest.TestCase):
+    def test_pieces_come_from_the_stored_bytes_of_the_pinned_content(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            ipsw, path = Path(tmp) / 'test.ipsw', Path(tmp) / 'pins.json'
+            stored, small, packed = os.urandom(2500), b'small', os.urandom(1500)
+            with zipfile.ZipFile(ipsw, 'w') as sink:
+                sink.writestr('a/stored.aea', stored)
+                sink.writestr('small', small)
+                sink.writestr('packed', packed, zipfile.ZIP_DEFLATED)
+            members = [dict(path=name, file=Path(name).name, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+                       for name, data in (('a/stored.aea', stored), ('small', small), ('packed', packed))]
+            path.write_text(json.dumps({'members': members}))
+            whole, pin_pieces.CHUNK = pin_pieces.CHUNK, 1000
+            try:
+                pin_pieces.main(path, ipsw)
+                found = json.loads(path.read_text())['members']
+                self.assertEqual(found[0]['pieces'], {'bytes': 1000, 'sha256_128': ' '.join(
+                    hashlib.sha256(stored[at:at + 1000]).hexdigest()[:32] for at in range(0, 2500, 1000))})
+                self.assertNotIn('pieces', found[1])
+                self.assertEqual(len(found[2]['pieces']['sha256_128'].split()), 2)
+                members[0]['sha256'] = '0' * 64
+                path.write_text(json.dumps({'members': members}))
+                with self.assertRaisesRegex(ValueError, 'pinned 0{64}'):
+                    pin_pieces.main(path, ipsw)
+                self.assertNotIn('pieces', path.read_text())
+            finally:
+                pin_pieces.CHUNK = whole
 
 
 class LocalIpsw(unittest.TestCase):
