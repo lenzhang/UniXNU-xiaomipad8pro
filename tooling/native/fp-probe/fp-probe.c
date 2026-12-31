@@ -16,61 +16,17 @@
  * 4 reset or supply could not be put back (restart the tablet).
  */
 #define _GNU_SOURCE
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
-#include <linux/gpio.h>
-#include <poll.h>
-#include <signal.h>
-#include <stdbool.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/ioctl.h>
-#include <sys/prctl.h>
-#include <sys/stat.h>
-#include <sys/syscall.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
 
 #include "IClientEnv.h"
 #include "IQSEEComCompat.h"
 #include "IQSEEComCompatAppLoader.h"
 #include "MinkCom.h"
+#include "board.h"
 #include "fp_message.h"
 
 #define APP_LOADER_SERVICE 122   /* the QSEECom-compatible loader, as piano-keyboard-auth opens it */
 #define APP_NAME "fpapp"         /* stock passes the name without its NUL */
-#define TLMM "f100000.pinctrl"
-#define RESET_LINE 73
-#define SUPPLY "piano_fp_l9"
-
-static volatile sig_atomic_t stopped;
-
-static void stop(int number)
-{
-    (void)number;
-    stopped = 1;
-}
-
-static int64_t now_ms(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-
-static void pause_ms(unsigned ms)
-{
-    struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000};
-    while (nanosleep(&t, &t) && errno == EINTR)
-        ;
-}
-
-#ifndef SECOND
-#define SECOND 1000   /* the flow test shortens it */
-#endif
 
 /* ---- the secure calls, in their own process ---- */
 
@@ -222,14 +178,6 @@ static bool start_secure(const void *image, size_t size)
     return secure > 0;
 }
 
-static bool ended(pid_t pid, int limit_ms)
-{
-    for (int64_t end = now_ms() + limit_ms; now_ms() < end; pause_ms(10))
-        if (waitpid(pid, NULL, WNOHANG) == pid)
-            return true;
-    return false;
-}
-
 static void end_secure(void)
 {
     close(to_secure);
@@ -240,176 +188,7 @@ static void end_secure(void)
         printf("NOTE  that process is still inside the kernel: restart the tablet before anything else uses QTEE\n");
 }
 
-/* ---- the supply: a module that is on while loaded ---- */
-
-/* RPMh requests end by themselves after 10 s; the limit is for a controller that takes none. */
-static int module_call(const char *path)
-{
-    int pipe_ends[2], error = ETIMEDOUT;
-    if (pipe2(pipe_ends, O_CLOEXEC))
-        return errno;
-    fflush(stdout);
-    pid_t pid = fork();
-    if (pid < 0) {
-        error = errno;
-        close(pipe_ends[0]);
-        close(pipe_ends[1]);
-        return error;
-    }
-    if (pid == 0) {
-        int file = path ? open(path, O_RDONLY | O_CLOEXEC) : -1;
-        long r = path ? syscall(SYS_finit_module, file, "", 0) : syscall(SYS_delete_module, SUPPLY, O_NONBLOCK);
-        int e = r ? errno : 0;
-        _exit(write(pipe_ends[1], &e, sizeof e) != sizeof e);
-    }
-    close(pipe_ends[1]);
-    struct pollfd p = {.fd = pipe_ends[0], .events = POLLIN};
-    int64_t end = now_ms() + 12 * SECOND;
-    int ready;
-    do
-        ready = poll(&p, 1, end > now_ms() ? (int)(end - now_ms()) : 0);
-    while (ready < 0 && errno == EINTR);
-    if (ready > 0 && read(pipe_ends[0], &error, sizeof error) != sizeof error)
-        error = EIO;
-    close(pipe_ends[0]);
-    if (error == ETIMEDOUT)
-        kill(pid, SIGKILL);
-    ended(pid, 1000);
-    return error;
-}
-
-static int supply_value(const char *name)
-{
-    char path[128], text[32] = "";
-    snprintf(path, sizeof path, "/sys/module/" SUPPLY "/parameters/%s", name);
-    FILE *f = fopen(path, "re");
-    if (!f)
-        return -1;
-    int value = fgets(text, sizeof text, f) ? atoi(text) : -1;
-    fclose(f);
-    return value;
-}
-
-/* ---- the reset line ---- */
-
-static int reset_fd = -1;
-static uint64_t reset_flags_before;
-static int reset_level_before;
-
-/* The pin as the controller has it. The character device tells neither the function nor the pull. */
-static bool pin_state(char *text, size_t size)
-{
-    FILE *f = fopen("/sys/kernel/debug/gpio", "re");
-    char line[256];
-    bool inside = false, found = false;
-    if (!f)
-        return false;
-    while (!found && fgets(line, sizeof line, f)) {
-        if (!strncmp(line, "gpiochip", 8))
-            inside = strstr(line, TLMM) != NULL;
-        char *at = inside ? strstr(line, "gpio73 ") : NULL;
-        if (at) {
-            at[strcspn(at, "\n")] = 0;
-            snprintf(text, size, "%s", at);
-            found = true;
-        }
-    }
-    fclose(f);
-    return found;
-}
-
-static int reset_config(uint64_t flags, int level)
-{
-    struct gpio_v2_line_config c = {.flags = flags};
-    if (flags & GPIO_V2_LINE_FLAG_OUTPUT) {
-        c.num_attrs = 1;
-        c.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
-        c.attrs[0].attr.values = level;
-        c.attrs[0].mask = 1;
-    }
-    return ioctl(reset_fd, GPIO_V2_LINE_SET_CONFIG_IOCTL, &c);
-}
-
-static int reset_put(int level)   /* stock: 2 mA, no pull, driven */
-{
-    return reset_config(GPIO_V2_LINE_FLAG_OUTPUT | GPIO_V2_LINE_FLAG_BIAS_DISABLED, level);
-}
-
-/* Take the line as it is, and remember how it was. */
-static bool reset_take(void)
-{
-    char state[128];
-    DIR *dev = opendir("/dev");
-    struct dirent *entry;
-    int chip = -1;
-
-    if (!pin_state(state, sizeof state)) {
-        printf("FAIL  gpio73: /sys/kernel/debug/gpio does not show it\n");
-        if (dev)
-            closedir(dev);
-        return false;
-    }
-    printf("      gpio73 before: %s\n", state);
-    if (!strstr(state, " func0 ")) {
-        printf("FAIL  gpio73 has another function here: not touched\n");
-        if (dev)
-            closedir(dev);
-        return false;
-    }
-    while (dev && chip < 0 && (entry = readdir(dev))) {
-        struct gpiochip_info info = {0};
-        if (strncmp(entry->d_name, "gpiochip", 8))
-            continue;
-        chip = openat(dirfd(dev), entry->d_name, O_RDWR | O_CLOEXEC);
-        if (chip >= 0 && (ioctl(chip, GPIO_GET_CHIPINFO_IOCTL, &info) || strcmp(info.label, TLMM) || info.lines <= RESET_LINE)) {
-            close(chip);
-            chip = -1;
-        }
-    }
-    if (dev)
-        closedir(dev);
-    if (chip < 0) {
-        printf("FAIL  gpio73: no controller " TLMM "\n");
-        return false;
-    }
-    struct gpio_v2_line_info line = {.offset = RESET_LINE};
-    struct gpio_v2_line_request request = {.offsets = {RESET_LINE}, .consumer = "fp-probe", .num_lines = 1};
-    bool ok = !ioctl(chip, GPIO_V2_GET_LINEINFO_IOCTL, &line) && !(line.flags & GPIO_V2_LINE_FLAG_USED) &&
-              !ioctl(chip, GPIO_V2_GET_LINE_IOCTL, &request);
-    if (ok)
-        reset_fd = request.fd;
-    else
-        printf("FAIL  gpio73: %s\n", line.flags & GPIO_V2_LINE_FLAG_USED ? "in use" : strerror(errno));
-    close(chip);
-    reset_flags_before = strstr(state, ": out") ? GPIO_V2_LINE_FLAG_OUTPUT : GPIO_V2_LINE_FLAG_INPUT;
-    reset_flags_before |= strstr(state, "pull down") ? GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN
-                          : strstr(state, "pull up") ? GPIO_V2_LINE_FLAG_BIAS_PULL_UP
-                                                     : GPIO_V2_LINE_FLAG_BIAS_DISABLED;
-    reset_level_before = strstr(state, " high") != NULL;   /* of an output, its output bit */
-    return ok;
-}
-
 /* ---- */
-
-static void *read_file(const char *path, size_t *size)
-{
-    struct stat st;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    char *data = NULL;
-    if (fd >= 0 && !fstat(fd, &st) && st.st_size > 0 && st.st_size <= 1 << 20 && (data = malloc(st.st_size)))
-        for (*size = 0; *size < (size_t)st.st_size;) {
-            ssize_t n = read(fd, data + *size, st.st_size - *size);
-            if (n <= 0) {
-                free(data);
-                data = NULL;
-                break;
-            }
-            *size += n;
-        }
-    if (fd >= 0)
-        close(fd);
-    return data;
-}
 
 int main(int argc, char **argv)
 {
@@ -418,14 +197,14 @@ int main(int argc, char **argv)
     struct fp_message message = {0};
     size_t size = 0, length = 0;
     bool loaded = false, on = false, sent = false, back = true, late = false;
-    int error;
+    struct pin reset = {.line = RESET_LINE};
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc != 3) {
         fprintf(stderr, "usage: fp-probe FPAPP.mbn SUPPLY.ko\n");
         return 2;
     }
-    void *image = read_file(argv[1], &size);
+    void *image = read_file(argv[1], &size, 1 << 20);
     if (!image) {
         printf("FAIL  %s: %s\n", argv[1], strerror(errno));
         return 2;
@@ -439,7 +218,7 @@ int main(int argc, char **argv)
     sigaction(SIGHUP, &action, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    if (!reset_take())
+    if (!pin_take(&reset))
         return 2;
     if (!start_secure(image, size)) {
         printf("FAIL  second process: %s\n", strerror(errno));
@@ -450,20 +229,15 @@ int main(int argc, char **argv)
         printf("      it registered as \"%s\"\n", a.app);
     }
     if (loaded && !stopped) {
-        error = module_call(argv[2]);
+        int error = supply_on(argv[2]);
         late = error == ETIMEDOUT;
         on = !error || late;
-        if (error) {
-            printf("%s  supply on (RPMh ldob9): %s\n", late ? "HUNG" : "FAIL", strerror(error));
-        } else {
-            printf("ok    supply on (RPMh ldob9): on %d, %d mV, mode %d; before: on %d, %d mV, mode %d\n", supply_value("now_on"),
-                   supply_value("now_mv"), supply_value("now_mode"), supply_value("before_on"), supply_value("before_mv"),
-                   supply_value("before_mode"));
-            if (reset_put(0)) {
+        if (!error) {
+            if (reset_put(&reset, 0)) {
                 printf("FAIL  reset low: %s\n", strerror(errno));
             } else {
                 pause_ms(10);
-                if (reset_put(1)) {
+                if (reset_put(&reset, 1)) {
                     printf("FAIL  reset high: %s\n", strerror(errno));
                 } else {
                     pause_ms(10);
@@ -480,23 +254,17 @@ int main(int argc, char **argv)
     /* Back, in stock's order: reset low, supply, then the app. */
     if (on) {
         char state[128] = "?";
-        if (reset_put(0))
+        if (reset_put(&reset, 0))
             printf("FAIL  reset low: %s\n", strerror(errno));
-        error = module_call(NULL);
-        if (error && error != ENOENT) {
-            back = false;
-            printf("FAIL  supply back: %s\n", strerror(error));
-        } else {
-            printf("ok    supply back (the kernel log has what it reads)\n");
-        }
-        if (reset_config(reset_flags_before, reset_level_before)) {
+        back = supply_back();
+        if (pin_back(&reset)) {
             back = false;
             printf("FAIL  gpio73 back: %s\n", strerror(errno));
         }
-        pin_state(state, sizeof state);
+        pin_state(RESET_LINE, state, sizeof state);
         printf("      gpio73 after:  %s\n", state);
     }
-    close(reset_fd);
+    close(reset.fd);
     if (loaded && !hung)
         ask(UNLOAD, &a);
     end_secure();

@@ -22,7 +22,7 @@ PORT=${PIANO_LINUX_PORT:-$REPO/../xiaomipad-8pro-mainline}; AUTH=$PORT/device/ke
 mkdir -p "$OUT"
 W=fp-probe-build
 there() { $BUILD_SHELL sh -c "$1"; }
-COPYFILE_DISABLE=1 tar --no-xattrs -C "$HERE" -cf - fp-probe.c fp_message.h l9 check-abi.sh tests/flow.c | there "rm -rf ~/$W && mkdir ~/$W && tar -xf - -C ~/$W"
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$HERE" -cf - fp-probe.c fp_message.h board.h l9 check-abi.sh tests/{fake_board.h,flow.c} | there "rm -rf ~/$W && mkdir ~/$W && tar -xf - -C ~/$W"
 COPYFILE_DISABLE=1 tar --no-xattrs -C "$AUTH" -cf - generated include lib minkipc/libminkadaptor/include | there "mkdir ~/$W/auth && tar -xf - -C ~/$W/auth"
 there "cat >~/$W/Image" <"$KERNEL_IMAGE"
 there "set -e; cd ~/$W
