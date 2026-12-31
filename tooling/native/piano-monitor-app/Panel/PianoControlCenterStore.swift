@@ -163,6 +163,7 @@ final class PianoControlCenterStore: ObservableObject {
   @Published var refreshPreset: PianoRefreshPreset = .balanced120
   @Published var refreshPresets: [PianoRefreshPreset] = []   // the panel's rates at the current size: one button each
   @Published var measuredRefreshHz: Double = 120.0
+  @Published private(set) var loweredForPen = false                // refreshPreset is the choice, the panel runs at 120 Hz
   @Published private(set) var refreshWish: PianoRefreshPreset?     // asked for, and not answered yet
   @Published private(set) var refreshProblem: String?              // why the last wish did not take
   @Published private(set) var touchProblem: String?
@@ -223,6 +224,7 @@ final class PianoControlCenterStore: ObservableObject {
   var applyRate: (PianoRefreshPreset) -> Bool = PianoProMotionBridge.applyPreset
   var rateRefused: (PianoRefreshPreset) -> Bool = PianoProMotionBridge.panelRefused
   var readRate: (Double) -> Double = { PianoProMotionBridge.readCurrentRefreshHz(fallbackLiveHz: $0) }
+  var readRateBeforePen: (Double) -> PianoRefreshPreset? = PianoProMotionBridge.rateBeforePen
   var readRates: () -> [PianoRefreshPreset] = PianoProMotionBridge.availablePresets
   var answerTime = Duration.milliseconds(600)   // the driver and PianoTouch have answered by then
   static let torchChoiceKey = "TorchLevel"
@@ -366,7 +368,9 @@ final class PianoControlCenterStore: ObservableObject {
   func syncRefreshRate(fallbackLiveHz: Double) {
     let hz = readRate(fallbackLiveHz)
     measuredRefreshHz = hz
-    refreshPreset = PianoProMotionCore.nearestPreset(forRefreshHz: hz)
+    let chosen = readRateBeforePen(hz)
+    if loweredForPen != (chosen != nil) { loweredForPen = chosen != nil }
+    refreshPreset = chosen ?? PianoProMotionCore.nearestPreset(forRefreshHz: hz)
     let rates = readRates()
     if refreshPresets != rates { refreshPresets = rates }
   }
@@ -429,6 +433,7 @@ final class PianoControlCenterStore: ObservableObject {
 
   /// showHUD: a refusal is said in the capsule too, where no tile shows it (the guide).
   func selectRefreshPreset(_ preset: PianoRefreshPreset, showHUD: Bool = false) {
+    if loweredForPen && preset == refreshPreset { return }   // chosen already: it comes back with the pen put away
     refreshCheck?.cancel()
     refreshProblem = nil
     guard applyRate(preset) else {   // no such mode at this size, or macOS refused: show the rate in force

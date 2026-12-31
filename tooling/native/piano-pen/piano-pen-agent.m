@@ -24,14 +24,17 @@ static void cursorToPanel(void) {
 }
 
 static io_service_t touch, charger;
+static bool docked;
 
+// A pen on its charger is docked at once, and lifted once the magnets say so a second later too: they can lose it for a moment while it
+// charges (public issue 37), and each time the scan and the panel's rate would go on and off with them.
 static void chargerMessage(void *context, io_service_t service, natural_t type, void *argument) {
     (void)context, (void)service, (void)type, (void)argument;
-    static int docked = -1;
-    const int now = penDocked(charger);
+    const bool now = penDocked(charger);
     if (now == docked) return;   // its battery and coil change without the pen being lifted
     docked = now;
-    penApply(touch, charger);
+    if (now) penApply(touch, charger);
+    else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ penApply(touch, charger); });
 }
 
 static void watchDock(void) {
@@ -41,7 +44,8 @@ static void watchDock(void) {
     IONotificationPortSetDispatchQueue(port, dispatch_get_main_queue());
     static io_object_t interest;
     IOServiceAddInterestNotification(port, charger, kIOGeneralInterest, chargerMessage, NULL, &interest);
-    chargerMessage(NULL, charger, 0, NULL);
+    docked = penDocked(charger);
+    penApply(touch, charger);
 }
 
 int main(void) {

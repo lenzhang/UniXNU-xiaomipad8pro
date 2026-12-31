@@ -216,7 +216,6 @@ package/SoftwareAES/tests/native_aes_host.cpp             # HEADER: tooling/k27/
 tooling/firmware/tests/full-bootbar-1227/handoff.c        # ARGS: run by tooling/firmware/tests/full-bootbar-1227/run.py
 tooling/k27/tests/full_launch_1227.c                      # ARGS: run by tooling/k27/tests/full_launch_1227.py
 tooling/metal/direct-a830/tests/mesh-functions/mesh_tests.cpp # INPUT: needs DirectMetal headers from the standalone DirectMetal repository
-tooling/native/piano-pen/tests/replay.c                   # ARGS: run by package/PianoDpu/penrate/tests/replay.py
 tooling/native/piano-vm/tests/devices_host.c              # ARGS: run by tooling/native/piano-vm/tests/run.sh with output directory
 tooling/native/piano-vm/tests/virtio_host.c               # ARGS: run by tooling/native/piano-vm/tests/run.sh with output directory
 tooling/native/npu/anehelper/proof/tests/anecore_sim.c    # SUITE: tooling/native/npu/anehelper/proof/tests/run-anehelper-host.sh

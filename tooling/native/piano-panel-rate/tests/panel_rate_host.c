@@ -7,6 +7,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/IOMessage.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -24,6 +25,11 @@ static CGDisplayReconfigurationCallBack callback;
 static void *callbackContext;
 static CFRunLoopTimerCallBack fire;
 static int armed;
+enum { TOUCH = 20, CHARGER, DPU };
+static bool linked, docked, identified, scanning, inUse;   // the pen: Bluetooth, the magnets, the coil's answer; the touch driver's two properties
+static int appOnly, restored, holds;
+static IOServiceInterestCallback says;
+static void *saysContext;
 
 // WindowServer's store. set: the combination's configuration is there; ours: WindowServer made it itself.
 struct kept { char key[16]; int set, ours; double rate; };
@@ -83,11 +89,24 @@ static CGError t_complete(CGDisplayConfigRef c, CGConfigureOption o)
 {
     (void)c;
     --open_;
-    if (o != kCGConfigurePermanently) return 1;
+    if (o != kCGConfigurePermanently && o != kCGConfigureForAppOnly) return 1;
     current = picked;
+    if (o == kCGConfigureForAppOnly) {   // macOS's store keeps the user's
+        ++appOnly;
+        callback(PANEL, kCGDisplaySetModeFlag, callbackContext);
+        return 0;
+    }
     choice(false);
     ++configured;
     return 0;
+}
+static struct mode *at(double rate);
+static void t_restore(void)   // also what macOS does when the program that changed it ends
+{
+    ++restored;
+    if (current == at(slot()->rate)) return;
+    current = at(slot()->rate);
+    if (callback) callback(PANEL, kCGDisplaySetModeFlag, callbackContext);
 }
 static CGError t_register(CGDisplayReconfigurationCallBack cb, void *context) { callback = cb, callbackContext = context; return 0; }
 static CFPropertyListRef t_get(CFStringRef key, CFStringRef app)
@@ -151,10 +170,48 @@ static io_object_t t_next(io_iterator_t it) { static int n; (void)it; return n++
 static CFTypeRef t_property(io_registry_entry_t s, CFStringRef key, CFAllocatorRef a, IOOptionBits o)
 {
     (void)o;
+    if (s == TOUCH) {
+        if (CFEqual(key, CFSTR("PianoPenInUse"))) return CFRetain(inUse ? kCFBooleanTrue : kCFBooleanFalse);
+        return NULL;
+    }
+    if (s == CHARGER) {
+        const void *names[] = {CFSTR("Docked"), CFSTR("Attached")};
+        const void *states[] = {docked ? kCFBooleanTrue : kCFBooleanFalse, docked && identified ? kCFBooleanTrue : kCFBooleanFalse};
+        return CFEqual(key, CFSTR("PenCharger")) ? CFDictionaryCreate(a, names, states, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+    }
     const int *v = CFEqual(key, CFSTR("PianoRefreshRefused")) ? &refusedHz : CFEqual(key, CFSTR("PianoRefreshHz")) ? &panelHz : NULL;
     return s == 8 && v && panelHz ? CFNumberCreate(a, kCFNumberIntType, v) : NULL;
 }
 static kern_return_t t_drop(io_object_t o) { (void)o; return 0; }
+static io_service_t t_service(mach_port_t p, CFDictionaryRef m)
+{
+    (void)p;
+    CFStringRef name = CFDictionaryGetValue(m, CFSTR(kIOProviderClassKey));
+    const io_service_t s = CFEqual(name, CFSTR("PianoTouch")) ? TOUCH : CFEqual(name, CFSTR("PianoPenCharger")) ? CHARGER : CFEqual(name, CFSTR("PianoDpu")) ? DPU : 0;
+    CFRelease(m);
+    return s;
+}
+static kern_return_t t_tell(io_registry_entry_t s, CFStringRef key, CFTypeRef v)
+{
+    if (s == TOUCH && CFEqual(key, CFSTR("PianoPenScan"))) scanning = v == kCFBooleanTrue;
+    return 0;
+}
+static kern_return_t t_interest(IONotificationPortRef p, io_service_t s, const io_name_t type, IOServiceInterestCallback call, void *context, io_object_t *out)
+{
+    (void)p, (void)type, (void)out;
+    if (s == TOUCH) says = call, saysContext = context;
+    return 0;
+}
+static kern_return_t t_hold(io_service_t s, task_port_t task, uint32_t type, io_connect_t *out)
+{
+    (void)task;
+    if (s != DPU || type != 0x70656e72) return kIOReturnUnsupported;
+    ++holds;
+    *out = 30;
+    return 0;
+}
+static kern_return_t t_letGo(io_connect_t c) { holds -= c == 30; return 0; }
+static void t_source(CFRunLoopRef l, CFRunLoopSourceRef s, CFRunLoopMode m) { (void)l, (void)s, (void)m; }
 
 #define CGGetOnlineDisplayList t_online
 #define CGDisplayIsBuiltin t_builtin
@@ -184,6 +241,13 @@ static kern_return_t t_drop(io_object_t o) { (void)o; return 0; }
 #define IOIteratorNext t_next
 #define IORegistryEntryCreateCFProperty t_property
 #define IOObjectRelease t_drop
+#define IOServiceGetMatchingService t_service
+#define IORegistryEntrySetCFProperty t_tell
+#define IOServiceAddInterestNotification t_interest
+#define IOServiceOpen t_hold
+#define IOServiceClose t_letGo
+#define CFRunLoopAddSource t_source
+#define CGRestorePermanentDisplayConfiguration t_restore
 #define main agent_main
 #include "../piano-panel-rate.c"
 #undef main
@@ -237,12 +301,165 @@ static void note(int hz)
     CFRelease(n);
 }
 static void login(void) { armed = 0; CHECK(agent_main() == 0 && callback && armed); }
+// The pen's side changed: piano-pen-agent tells the touch driver whether to scan (its own penApply), and the driver, whose scan also needs
+// the connection, tells its clients when that changed.
+static void penMoves(bool bluetooth, bool magnets, bool coil)
+{
+    linked = bluetooth, docked = magnets, identified = coil;
+    penApply(TOUCH, CHARGER);
+    const bool now = linked && scanning;
+    if (now == inUse) return;
+    inUse = now;
+    says(saysContext, TOUCH, kIOMessageServicePropertyChange, NULL);
+}
+static void quiet(void) { while (armed) rest(); }
+// The program ended, which gives back its hold and its own change of the rate, and starts again.
+static void again(void)
+{
+    callback = NULL;
+    t_restore();
+    lowered = unwilling = false;
+    hold = IO_OBJECT_NULL;
+    holds = 0;
+    login();
+}
 static void fresh(void)
 {
     memset(kept, 0, sizeof kept);
     CFDictionaryRemoveAllValues(store);
     callback = NULL;
     configured = 0;
+}
+
+static void pen(void)
+{
+    // the user's 144; the pen on its charger, connected: nothing
+    fresh();
+    refusedHz = panelHz = 0;
+    meet(PANEL, 0);
+    take(144);
+    login();
+    penMoves(true, true, true);
+    quiet();
+    CHECK(current == at(144) && !inUse && !holds && !appOnly && noted() == 144);
+    // its coil's supply pauses: the magnets hold it all the time
+    for (int i = 0; i < 3; ++i) {
+        penMoves(true, true, false);
+        penMoves(true, true, true);
+        quiet();
+    }
+    CHECK(current == at(144) && !inUse && !holds && !appOnly && !restored && !configured);
+    // before piano-pen-agent has said a word the driver scans for a connected pen on its charger: nothing either
+    inUse = true;
+    says(saysContext, TOUCH, kIOMessageServicePropertyChange, NULL);
+    quiet();
+    CHECK(current == at(144) && !holds && !appOnly);
+    penMoves(true, true, true);
+    quiet();
+
+    // lifted: 120 at once, the user's rate kept, and macOS's word about the change starts nothing
+    penMoves(true, false, false);
+    CHECK(current == at(120) && appOnly == 1 && holds == 1 && slot()->rate == 144);
+    quiet();
+    CHECK(current == at(120) && appOnly == 1 && !configured && noted() == 144);
+    // other messages of the driver
+    says(saysContext, TOUCH, kIOMessageServiceIsTerminated, NULL);
+    says(saysContext, TOUCH, kIOMessageServicePropertyChange, NULL);
+    CHECK(!armed && appOnly == 1 && holds == 1);
+    // laid down: one change back
+    penMoves(true, true, false);
+    CHECK(current == at(144) && restored == 1);
+    penMoves(true, true, true);
+    quiet();
+    CHECK(current == at(144) && restored == 1 && !holds && !configured && noted() == 144);
+
+    // off its charger and gone from Bluetooth
+    penMoves(true, false, false);
+    quiet();
+    penMoves(false, false, false);
+    quiet();
+    CHECK(current == at(144) && appOnly == 2 && restored == 2 && !holds);
+
+    // the user picks another rate with the pen in hand: it stays, now and after
+    penMoves(true, false, false);
+    quiet();
+    take(60);
+    quiet();
+    CHECK(current == at(60) && appOnly == 3 && holds == 1 && noted() == 60);
+    penMoves(true, true, true);
+    quiet();
+    CHECK(current == at(60) && slot()->rate == 60 && !configured);
+    // and 144 with the pen in hand: saved, and there once it is put away
+    penMoves(true, false, false);
+    quiet();
+    CHECK(current == at(60) && appOnly == 3 && holds == 1);
+    take(144);
+    quiet();
+    CHECK(current == at(120) && appOnly == 4 && noted() == 144 && slot()->rate == 144);
+    penMoves(true, true, true);
+    quiet();
+    CHECK(current == at(144) && !configured);
+    // 60, 90 and 120 are the pen's too
+    const double fine[] = {60, 90, 120};
+    for (int i = 0; i < 3; ++i) {
+        take(fine[i]);
+        quiet();
+        const int changes = appOnly, backs = restored;
+        penMoves(true, false, false);
+        quiet();
+        CHECK(current == at(fine[i]) && holds == 1);
+        penMoves(true, true, true);
+        quiet();
+        CHECK(current == at(fine[i]) && appOnly == changes && restored == backs && !holds && noted() == (int)fine[i]);
+    }
+
+    // the agent dies while the rate is lowered: macOS gives 144 back, the next one lowers it again and gives it back
+    take(144);
+    quiet();
+    penMoves(true, false, false);
+    quiet();
+    again();
+    CHECK(current == at(144) && slot()->rate == 144);
+    quiet();
+    CHECK(current == at(120) && holds == 1 && noted() == 144);
+    // it died, and the pen was put away before the next one came
+    inUse = scanning = false;
+    docked = identified = true;
+    again();
+    const int changes = appOnly;
+    quiet();
+    CHECK(current == at(144) && appOnly == changes && !holds && !configured);
+
+    // a display met with the pen in hand starts at the user's rate, and the pen has its own meanwhile
+    penMoves(true, false, false);
+    quiet();
+    meet(PANEL, DESK);
+    quiet();
+    CHECK(current == at(120) && noted() == 144);
+    meet(PANEL, 0);
+    quiet();
+    penMoves(true, true, true);
+    quiet();
+    CHECK(current == at(144) && noted() == 144);
+
+    // the panel keeps 144: macOS goes back to it, and is asked once for each pen
+    penMoves(true, false, false);
+    refusedHz = 120, panelHz = 144;
+    rest();
+    CHECK(current == at(144) && configured == 1 && slot()->rate == 144);
+    refusedHz = 0;
+    const int asked = appOnly;
+    callback(PANEL, kCGDisplaySetModeFlag, callbackContext);
+    quiet();
+    CHECK(current == at(144) && appOnly == asked && noted() == 144);
+    penMoves(true, true, true);
+    quiet();
+    penMoves(true, false, false);
+    quiet();
+    CHECK(current == at(120) && appOnly == asked + 1);
+    penMoves(true, true, true);
+    quiet();
+    CHECK(current == at(144) && !holds);
 }
 
 int main(void)
@@ -382,6 +599,7 @@ int main(void)
     take(144);
     rest();
     CHECK(current == at(144) && configured == 1 && noted() == 144);
+    pen();
     printf("panel_rate_host: %d of %d checks passed\n", checks - failures, checks);
     return failures != 0;
 }

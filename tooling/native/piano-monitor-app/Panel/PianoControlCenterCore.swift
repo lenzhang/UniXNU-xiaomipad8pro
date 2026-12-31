@@ -615,6 +615,11 @@ public enum PianoProMotionCore {
     return .max144
   }
 
+  /// The rate chosen, when the pen alone is why the panel runs at 120 Hz.
+  public static func rateBeforePen(inUse: Bool, measuredHz: Double, chosenHz: Int?) -> PianoRefreshPreset? {
+    inUse && chosenHz == PianoRefreshPreset.max144.rawValue && nearestPreset(forRefreshHz: measuredHz) == .balanced120 ? .max144 : nil
+  }
+
   /// The rates a button may stand for: those macOS has at the current size.
   public static func presets(
     candidates: [PianoDisplayModeCandidate],
@@ -729,6 +734,15 @@ public enum PianoProMotionBridge {
     return 120.0
   }
 
+  private static let rateAgent = "com.unixnu.piano-panel-rate" as CFString, chosenRate = "PreferredRefreshRate" as CFString
+
+  /// The user's rate while piano-panel-rate has the panel at 120 Hz for the pen, which the touch screen does not find at 144 Hz; else nil.
+  public static func rateBeforePen(measuredHz: Double) -> PianoRefreshPreset? {
+    CFPreferencesAppSynchronize(rateAgent)
+    let chosen = CFPreferencesCopyAppValue(chosenRate, rateAgent) as? Int
+    return PianoProMotionCore.rateBeforePen(inUse: driverNumber("PianoTouch", "PianoPenInUse") == 1, measuredHz: measuredHz, chosenHz: chosen)
+  }
+
   /// Asks macOS for the rate at the current size. macOS keeps the choice and piano-panel-rate notes it for displays not met before, as
   /// it does with one from System Settings. What the panel made of it: panelRefused().
   @discardableResult
@@ -736,7 +750,8 @@ public enum PianoProMotionBridge {
     guard let (panel, cur, modes, candidates) = modesOfPanel() else {
       return false
     }
-    if abs(cur.refreshRate - Double(preset.rawValue)) < 1.0 { return true }
+    let lowered = rateBeforePen(measuredHz: cur.refreshRate) != nil
+    if !lowered, abs(cur.refreshRate - Double(preset.rawValue)) < 1.0 { return true }
     guard let idx = PianoProMotionCore.selectModeIndex(
       candidates: candidates,
       currentWidth: cur.width,
@@ -757,6 +772,10 @@ public enum PianoProMotionBridge {
       return false
     }
     guard CGCompleteDisplayConfiguration(cfg, .permanently) == .success else { return false }
+    if lowered {   // 120 Hz is what the agent sees already: it would not know that it is a choice now
+      CFPreferencesSetAppValue(chosenRate, preset.rawValue as CFNumber, rateAgent)
+      CFPreferencesAppSynchronize(rateAgent)
+    }
     notify_post(notifyName)
     return true
   }

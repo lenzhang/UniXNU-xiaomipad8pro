@@ -9,8 +9,8 @@
 #include <sys/sysctl.h>
 
 enum { kTouch = 1, kCharger, kReports };
-static bool hasTouch = true, hasCharger = true, connected, refused;
-static int attached = -1, choice = -1;   // -1: no such dictionary or preference
+static bool hasTouch = true, hasCharger = true, connected, refused, coil = true;
+static int onEdge = -1, choice = -1;   // -1: no such dictionary or preference
 static int scan = -1, writes;            // what the touch driver was told last, and how often
 
 static io_service_t fakeMatch(mach_port_t port, CFDictionaryRef matching) {
@@ -24,8 +24,8 @@ static io_service_t fakeMatch(mach_port_t port, CFDictionaryRef matching) {
 }
 static CFTypeRef fakeRead(io_registry_entry_t entry, CFStringRef key, CFAllocatorRef a, IOOptionBits o) {
     (void)a, (void)o;
-    if (entry == kCharger && CFEqual(key, CFSTR("PenCharger")) && attached >= 0)
-        return CFBridgingRetain(@{@"Attached": attached ? @YES : @NO, @"Battery": @50});
+    if (entry == kCharger && CFEqual(key, CFSTR("PenCharger")) && onEdge >= 0)
+        return CFBridgingRetain(@{@"Docked": onEdge ? @YES : @NO, @"Attached": onEdge == 1 && coil ? @YES : @NO});
     if (entry == kTouch && CFEqual(key, CFSTR("PianoPenScan")) && scan >= 0) return CFRetain(scan ? kCFBooleanTrue : kCFBooleanFalse);
     return NULL;
 }
@@ -37,6 +37,8 @@ static kern_return_t fakeWrite(io_registry_entry_t entry, CFStringRef key, CFTyp
     return KERN_SUCCESS;
 }
 #ifdef PIANO_PEN_AGENT
+static dispatch_block_t later;   // what the agent put off for a second
+static void second(void) { dispatch_block_t due = later; later = nil; if (due) due(); }
 static IOServiceInterestCallback charged;
 static kern_return_t fakeInterest(IONotificationPortRef port, io_service_t s, const io_name_t type, IOServiceInterestCallback call, void *c,
                                   io_object_t *out) {
@@ -73,6 +75,7 @@ static int fakeSysctl(const char *name, void *out, size_t *size, void *in, size_
 #define main program
 
 #ifdef PIANO_PEN_AGENT
+#define dispatch_after(when, queue, block) ((void)(when), later = (block))
 #include "../piano-pen-agent.m"
 #undef main
 static void change(void) { charged(NULL, kCharger, 0, NULL); }
@@ -80,7 +83,7 @@ int main(int argc, char **argv) {
     (void)argv;
     (void)program;   // it would open the session's event loop: watchDock is all of it but the cursor
     hasCharger = argc < 2;
-    attached = 1;
+    onEdge = 1;
     watchDock();
     if (!hasCharger) {   // a tablet without the charger's driver: the pen is never docked
         assert(scan == 1 && writes == 1 && !charged);
@@ -90,15 +93,34 @@ int main(int argc, char **argv) {
     assert(scan == 0 && writes == 1);   // docked at login
     change();
     assert(writes == 1);                // its battery changed
-    attached = 0;
+    coil = false;
     change();
+    coil = true;
+    change();
+    assert(scan == 0 && writes == 1);   // the coil's supply paused: the pen lies there all the same
+    for (int i = 0; i < 3; ++i) {       // the magnets lose it for a moment (public issue 37): the scan never goes on
+        onEdge = 0;
+        change();
+        assert(scan == 0 && later);
+        onEdge = 1;
+        change();
+        assert(scan == 0);
+        second();
+        assert(scan == 0);
+    }
+    writes = 1;
+    onEdge = 0;
+    change();
+    assert(scan == 0 && writes == 1);
+    second();
     assert(scan == 1 && writes == 2);   // lifted
-    attached = 1;
+    onEdge = 1;
     change();
-    assert(scan == 0 && writes == 3);
+    assert(scan == 0 && writes == 3 && !later);   // docked: at once
     choice = 0;                         // the user turned the pen off
-    attached = 0;
+    onEdge = 0;
     change();
+    second();
     assert(scan == 0 && writes == 4);
     puts("piano-pen-agent PASS");
 }
@@ -118,7 +140,7 @@ int main(void) {
     assert(call("status") == 0 && !writes && choice < 0);
     assert(call("off") == 0 && choice == 0 && scan == 0);
     assert(call("on") == 0 && choice == 1 && scan == 1);
-    attached = 1;
+    onEdge = 1;
     assert(call("on") == 0 && choice == 1 && scan == 0);   // docked: the choice is kept for later
     connected = true;
     assert(call("status") == 0);

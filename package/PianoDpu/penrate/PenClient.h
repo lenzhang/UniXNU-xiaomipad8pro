@@ -38,7 +38,7 @@ OSDefineMetaClassAndStructors(PianoPenRateClient, IOUserClient)
 
 IOReturn PianoDpu::newUserClient(task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **out)
 {
-  if (type != 0x70656e72)  // 'penr', piano-pen-rate.c
+  if (type != 0x70656e72)  // 'penr', piano-panel-rate.c
     return IOService::newUserClient(task, security, type, properties, out);
   *out = nullptr;
   if (IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) != kIOReturnSuccess &&

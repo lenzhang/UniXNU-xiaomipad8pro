@@ -4,21 +4,16 @@ Adapted from **yzddmr6/onepluspad-2pro-macos** at
 `8ba1bacd308cd8c9f370867ffa0f331450a854c4`, BSD-2-Clause-Patent.
 Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 Copyright (c) 2026, Leo Zhang. All rights reserved.
-See `package/PianoDpu/penrate/LICENSE`, `LICENSE.Dpu`, `LICENSE.Touch` and
-`tooling/native/piano-pen/LICENSE.penrate`.
+See `package/PianoDpu/penrate/LICENSE`, `LICENSE.Dpu` and `LICENSE.Touch`.
 
 - `drivers/common/include/Sm8750DpuSteady.h`, `drivers/board/erhai/touch/Nt36536.cpp`,
   and `drivers/soc/display/Sm8750Dpu/{Sm8750Dpu.cpp,DpuFlip.cpp,DpuFlip.h,DpuFlipKernel.h,tests/dpu_flip_host.cpp}`
   → `package/PianoDpu/penrate/{PenClient.h,PenDemand.h,tests/}` and the
   `PianoDpu.cpp`, `DpuIdle.h`, `DpuRefresh.h`, `DpuSlices.cpp` integration. The request lasts
   for the connection. Piano uses its bonded timing latch at frame start.
-- `userland/stylus/{ErhaiPen.m,PenSession.h,tests/pen_session.cpp}` and
-  `userland/panel-rate/{erhai-panel-rate.c,org.erhai.panel-rate.plist}`
-  → `tooling/native/piano-pen/{piano-pen-rate.c,tests/}`,
-  `configs/userland.toml` and `tooling/userland/startup-jobs/tasks.h`.
-  Subscribe to the built-in pen's HID range, use app-only mode changes for
-  measured conflicts and run as a PianoHelper Aqua task. No OnePlus rate
-  restriction or Bluetooth commands.
+- `userland/panel-rate/erhai-panel-rate.c`
+  → `tooling/native/piano-panel-rate/piano-panel-rate.c`: 120 Hz in place of
+  144 Hz while the pen is in use, as an app-only mode change.
 - Source revisions (selected hunks only) are
   `00e7d4614fbc5d455597e74ea7f40854e27b6fac` (session),
   `00d408a6f5abbe0b86a834854471387dba3e5d9d` (rate agent),

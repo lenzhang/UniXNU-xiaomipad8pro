@@ -63,6 +63,10 @@ struct PianoDisplayPage: View {
         PianoChoiceRow(id: "settings.rate.\(p.rawValue)", title: "\(p.rawValue) Hz", note: p.plainNote, chosen: store.refreshPreset == p) { store.selectRefreshPreset(p) }
       }
     }
+    if store.loweredForPen {
+      PianoNote(text: PianoL10n.s(en: "120 Hz while the pen is in use: at 144 Hz the screen does not find it. 144 Hz comes back when the pen is put away",
+                                  zh: "用触控笔时为 120 Hz：144 Hz 下屏幕感应不到笔。把笔收好后恢复 144 Hz"))
+    }
     if let problem = store.refreshProblem { PianoNote(text: problem, symbol: "exclamationmark.triangle.fill", color: PianoPanelColor.warning) }
     PianoGroup {
       PianoSwitchRow(id: "tile.autoRotate.row", title: PianoL10n.s(en: "Auto-rotate", zh: "自动旋转"),

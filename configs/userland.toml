@@ -807,19 +807,6 @@ dest = "/usr/local/libexec/piano-brightness-sync"
 mode = "0755"
 
 [[unit]]
-name = "piano-pen-rate"
-about = "Keep the selected panel rate during built-in pen proximity. PianoHelper runs this in the desktop session."
-default_on = true
-
-[[unit.file]]
-source = "tooling/native/piano-pen/piano-pen-rate.c"
-build = "cc"
-arch = "arm64"
-frameworks = ["CoreFoundation", "CoreGraphics", "IOKit"]
-dest = "/usr/local/libexec/piano-pen-rate"
-mode = "0755"
-
-[[unit]]
 name = "piano-pen"
 about = "the Focus Pen in the desktop (tooling/native/piano-pen/README.md): piano-pen-agent, a task of PianoHelper, tells the touch screen whether the pen lies on its charger and brings the cursor to the panel when the pen comes near it; piano-pen shows how far the pen got and keeps the user's choice"
 default_on = true
@@ -915,11 +902,12 @@ mode = "0644"
 
 [[unit]]
 name = "piano-panel-rate"
-about = "the built-in panel's refresh rate where macOS has no choice of the user's: WindowServer starts every new combination of displays at the panel's highest rate (144 Hz), this agent starts it at 120 Hz or at the rate the panel had when a display came or went, once per combination; a rate picked in System Settings stays, one the panel refused goes back to the rate it runs (from the sister tablet port, tooling/native/piano-panel-rate/UPSTREAM)"
+about = "the built-in panel's refresh rate where macOS has no choice of the user's: WindowServer starts every new combination of displays at the panel's highest rate (144 Hz), this agent starts it at 120 Hz or at the rate the panel had when a display came or went, once per combination; a rate picked in System Settings stays, one the panel refused goes back to the rate it runs; 144 Hz is 120 Hz while the Focus Pen is in use, for the running system only (from the sister tablet port, tooling/native/piano-panel-rate/UPSTREAM)"
 default_on = true
 
 [[unit.file]]
 source = "tooling/native/piano-panel-rate/piano-panel-rate.c"
+inputs = ["tooling/native/piano-pen/PenSession.h"]
 build = "cc"
 arch = "arm64"
 frameworks = ["CoreFoundation", "CoreGraphics", "ColorSync", "IOKit"]

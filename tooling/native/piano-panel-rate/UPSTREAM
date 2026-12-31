@@ -1,12 +1,12 @@
 Origin: yzddmr6/onepluspad-2pro-macos, userland/panel-rate/erhai-panel-rate.c
-Commit: 00d408a6f5abbe0b86a834854471387dba3e5d9d
+Commit: 00d408a6f5abbe0b86a834854471387dba3e5d9d; the pen's rate from b72876d1bfd75c59c6f1eef31f7c83d7c3530713
 Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 SPDX-License-Identifier: BSD-2-Clause-Patent
 Licence text in LICENSES/BSD-2-Clause-Patent.txt at the repository root.
 
-piano-panel-rate.c is that file with three changes: macOS's own store says whether a combination of displays has a choice of the user's
+piano-panel-rate.c is that file with these changes: macOS's own store says whether a combination of displays has a choice of the user's
 (the origin remembers the combinations it has met), the rate chosen last outlives the session, and macOS goes back to the rate the panel
 runs after a refused one. The launchd job of the origin is one row of
-tooling/userland/startup-jobs/tasks.h here. The later 120 Hz rule while the pen is in hand
-(b72876d1bfd75c59c6f1eef31f7c83d7c3530713) belongs to the pen and is not taken here.
+tooling/userland/startup-jobs/tasks.h here. The pen: only 144 Hz is lowered (the origin takes every rate to 120 Hz), a pen on its charger
+is asked about too, a refusing panel is asked once, and the hold of PianoDpu's still picture is a connection of this program.
 tests/panel_rate_host.c and tests/run-panel-rate-host.sh are Piano's.

@@ -31,10 +31,11 @@ static inline bool penChosen(void) {
     return on;
 }
 
-// PianoPenCharger's: the pen lies on the tablet's edge (package/PianoPower/PenCharger). False without the charger's driver.
+// PianoPenCharger's: the magnets say that the pen lies on the tablet's edge (package/PianoPower/PenCharger), as the stock touch driver is
+// told. Not "Attached", which ends with each pause of the coil's supply. False without the charger's driver.
 static inline bool penDocked(io_service_t charger) {
     CFTypeRef state = IORegistryEntryCreateCFProperty(charger, CFSTR("PenCharger"), NULL, 0);
-    const bool docked = state && CFGetTypeID(state) == CFDictionaryGetTypeID() && penFlag(CFDictionaryGetValue(state, CFSTR("Attached")), false);
+    const bool docked = state && CFGetTypeID(state) == CFDictionaryGetTypeID() && penFlag(CFDictionaryGetValue(state, CFSTR("Docked")), false);
     if (state) CFRelease(state);
     return docked;
 }

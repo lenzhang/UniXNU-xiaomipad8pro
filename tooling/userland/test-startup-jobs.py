@@ -57,7 +57,6 @@ DELETED = {f'com.unixnu.piano-{name}' for name in ('aerial-idle-still', 'coreima
 NEW = {   # tasks no earlier layout had
     'com.unixnu.piano-battery-history',
     'com.unixnu.piano-camera-activate',
-    'com.unixnu.piano-pen-rate',
     'com.unixnu.piano-pen',
     'com.unixnu.piano-icloud',
     'com.unixnu.piano-store-apps',

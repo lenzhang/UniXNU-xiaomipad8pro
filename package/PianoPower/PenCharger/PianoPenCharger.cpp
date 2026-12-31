@@ -228,9 +228,10 @@ void PianoPenCharger::telemetry(uint64_t now)
     t.irqLive = irqs[kChipPin].live();
     t.i2cErrors = bus.errors;
     t.i2cLast = bus.last;
-    const bool attachChanged = !hasPublished || t.status.attached != published.status.attached;
+    // Lifted, laid down or identified: told at once. The rest waits its turn.
+    const bool penMoved = !hasPublished || t.status.docked != published.status.docked || t.status.attached != published.status.attached;
     publishPending = !hasPublished || t != published;
-    if (!publishPending || (!attachChanged && now < publishedAt + kTelemetryMs)) return;
+    if (!publishPending || (!penMoved && now < publishedAt + kTelemetryMs)) return;
     const Status &s = t.status;
     Props p;
     p.text("Phase", phaseName(s.phase));
@@ -259,7 +260,7 @@ void PianoPenCharger::telemetry(uint64_t now)
     publishedAt = now;
     hasPublished = true;
     publishPending = false;
-    if (attachChanged) messageClients(kIOMessageServicePropertyChange, const_cast<char *>("PenCharger"));
+    if (penMoved) messageClients(kIOMessageServicePropertyChange, const_cast<char *>("PenCharger"));
 }
 
 void PianoPenCharger::ackSleepIfReady()

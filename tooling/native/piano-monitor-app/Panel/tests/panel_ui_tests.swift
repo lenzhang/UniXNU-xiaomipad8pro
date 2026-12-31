@@ -66,7 +66,7 @@ final class Host: NSObject, @preconcurrency PianoPanelHost {
 @MainActor
 final class Tablet {
   var touch = PianoTouchMode.direct, touchAnswers = true
-  var osk = PianoOskLayoutMode.docked, rotate = true, hz = 120.0, refuses: Int?, wanted = 120
+  var osk = PianoOskLayoutMode.docked, rotate = true, hz = 120.0, refuses: Int?, wanted = 120, penInUse = false
   var settings = PowerSettingsSnapshot(ok: true, kernelOk: true)
   var sample = Sample(), power = ErhaiPowerSample(), thermal = ProcessInfo.ThermalState.nominal
   var lock: [String: Any] = ["authdbEnabled": false, "pinEnabled": false, "patternEnabled": false]
@@ -112,6 +112,7 @@ final class Tablet {
     store.readAutoRotate = { [unowned self] in rotate }
     store.writeAutoRotate = { [unowned self] in rotate = $0 }
     store.readRate = { [unowned self] _ in hz }
+    store.readRateBeforePen = { [unowned self] hz in penInUse && hz == 120 ? .max144 : nil }
     store.readRates = { [.power60, .smooth90, .balanced120, .max144] }
     store.applyRate = { [unowned self] p in wanted = p.rawValue; if refuses != p.rawValue { hz = Double(p.rawValue) }; return true }
     store.rateRefused = { [unowned self] p in refuses == p.rawValue }
@@ -303,6 +304,22 @@ struct PanelUITests {
     store.panelOpens()
     s.settle()
     check(s.node("tile.rate").label.contains("60 Hz"), "the panel opens on its first page, with the rate in force")
+
+    // The pen has a panel set to 144 at 120: the tile says why, the choice stays 144 and its row does nothing
+    (t.refuses, t.hz, t.penInUse) = (0, 120, true)
+    store.refreshLocalControls()
+    s.settle()
+    check(s.node("tile.rate").label.contains("用触控笔时为 120 Hz") && store.refreshPreset == .max144, "the pen: " + s.node("tile.rate").label)
+    s.press("tile.rate")
+    check(s.node("rate.144").on && !s.node("rate.120").on, "the pen: 144 stays chosen")
+    t.wanted = 0
+    s.press("rate.144")
+    s.settle(0.2)
+    check(t.wanted == 0 && t.hz == 120, "the pen: 144 is chosen already")
+    (t.hz, t.penInUse) = (144, false)
+    store.refreshLocalControls()
+    s.settle()
+    check(s.node("tile.rate").label.contains("144 Hz") && !store.loweredForPen, "the pen is put away: " + s.node("tile.rate").label)
 
     // The other tiles; the panel stays open for all of them
     s.press("tile.autoRotate")

@@ -116,7 +116,7 @@ with seconds between starts where fixed. Desktop one-shots run once per Aqua ses
 | icloud | D failure 60 | one line on whether what iCloud needs is ready ([README](../tooling/userland/icloud/README.md)) |
 | osk-watch | D failure adaptive | decides when the on-screen keyboard is there on the desktop and lock screen ([on-screen-keyboard.md](on-screen-keyboard.md)) |
 | touchkeyboard | D always adaptive | `PianoTouchKeyboard` on the desktop and lock screen |
-| panel-rate | D failure adaptive | the panel starts at 120 Hz, or at the rate it had, in each combination of displays macOS has no choice for; it touches each once |
+| panel-rate | D failure adaptive | the panel starts at 120 Hz, or at the rate it had, in each combination of displays macOS has no choice for; it touches each once. 144 Hz is 120 Hz while the pen is in use |
 | passd-policy | D load | the Wallet daemon (uid 501): stock where the keystore and nfcd are there, held where one is absent; records what it reads in `passd-policy/status` |
 | pen | D failure adaptive | the Focus Pen: no pen scan while it charges, and the cursor on the panel ([README](../tooling/native/piano-pen/README.md)) |
 | rotated | D failure adaptive | rotation in the desktop |

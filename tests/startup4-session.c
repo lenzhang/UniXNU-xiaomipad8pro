@@ -36,19 +36,18 @@ static struct {
     {.program = "notifyutil"},
     {.program = "piano-icloud"},
     {.program = "piano-store-apps"},
-    {.program = "piano-pen-rate"},
     {.program = "piano-pen-agent"},
     {.program = "PianoTouchKeyboard"},
     {.program = "piano-panel-rate"},
     {.program = "piano-unlock-ctl"},
     {.program = "piano-wallpaper-sync"},
 };
-enum { CAMERA, OSK, POLICY, ROTATION, LOGIN, CLOUD, STORE, PENRATE, PEN, KEYBOARD, PANELRATE, UNLOCK, WALLPAPER, RUNS };
+enum { CAMERA, OSK, POLICY, ROTATION, LOGIN, CLOUD, STORE, PEN, KEYBOARD, PANELRATE, UNLOCK, WALLPAPER, RUNS };
 
 // Runs until its session ends.
 static int stays(size_t i)
 {
-    return i == ROTATION || i == OSK || i >= PENRATE;
+    return i == ROTATION || i == OSK || i >= PEN;
 }
 
 static int state(char *identity, size_t size)
@@ -90,7 +89,7 @@ static int launch(pid_t *pid, const char *path)
     if (late && i == CAMERA && runs[i].calls == 1)
         return EAGAIN;
     *pid = runs[i].pid = (pid_t)i + 40;
-    const unsigned seconds[RUNS] = {11, 61, 16, 62, 0, 30, 0, 61, 61, 61, 61, 61, 61};
+    const unsigned seconds[RUNS] = {11, 61, 16, 62, 0, 30, 0, 61, 61, 61, 61, 61};
     if (late && now < seconds[i] * UINT64_C(1000000000))
         runs[i].status = i == ROTATION ? SIGABRT : 1 << 8;
     else {

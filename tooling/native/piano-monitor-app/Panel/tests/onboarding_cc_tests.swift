@@ -183,6 +183,11 @@ struct OnboardingAndControlCenterTests {
     precondition(PianoProMotionCore.nearestPreset(forRefreshHz: 90.02) == .smooth90)
     precondition(PianoProMotionCore.nearestPreset(forRefreshHz: 119.98) == .balanced120)
     precondition(PianoProMotionCore.nearestPreset(forRefreshHz: 144.0) == .max144)
+    // The pen alone is why a panel set to 144 runs at 120
+    precondition(PianoProMotionCore.rateBeforePen(inUse: true, measuredHz: 119.98, chosenHz: 144) == .max144)
+    for (inUse, hz, chosen) in [(false, 119.98, 144), (true, 119.98, 120), (true, 119.98, nil), (true, 143.9, 144), (true, 60.0, 144)] as [(Bool, Double, Int?)] {
+      precondition(PianoProMotionCore.rateBeforePen(inUse: inUse, measuredHz: hz, chosenHz: chosen) == nil)
+    }
 
     let modes: [PianoDisplayModeCandidate] = [
       // 1600x1068 HiDPI (2.0x of 3200x2136)

@@ -2032,7 +2032,7 @@ def live_tests(tmp):
                               '/usr/local/libexec/piano-login-readiness', '/usr/local/libexec/piano-wifi-controls',
                               '/usr/local/libexec/piano-mic-probe', '/usr/local/libexec/piano-bt-probe', '/usr/local/libexec/piano-keepawake',
                               '/usr/local/bin/piano-vm', '/usr/local/libexec/piano-sleepd', '/usr/local/libexec/piano-power-settings', '/usr/local/libexec/piano-store-apps',
-                              '/usr/local/bin/piano-top', '/usr/local/libexec/piano-osk', '/usr/local/libexec/piano-pen-rate',
+                              '/usr/local/bin/piano-top', '/usr/local/libexec/piano-osk',
                               '/usr/local/libexec/piano-pen-agent', '/usr/local/bin/piano-pen', '/usr/local/bin/piano-pen-pair',
                               '/usr/local/libexec/piano-thermald', '/usr/local/libexec/piano-panel-rate', '/usr/local/bin/boot-switch',
                               '/usr/local/libexec/piano-update/piano-esp-fat',

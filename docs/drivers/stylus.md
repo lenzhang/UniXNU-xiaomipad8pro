@@ -28,10 +28,15 @@ flowchart LR
 | Tablet events | `PenEvents.h`, `PianoPenService` | Proximity, moves, presses and drags as a tablet driver posts them. The lower side button held at the press makes it a right one. WindowServer turns the position with the display; the driver turns the tilt |
 | The hand | `PianoTouch.cpp` `penHere` | When the pen comes near, the touches going on are cancelled and no new one begins. A hand that stays on the glass after the pen left is no touch until the glass was clear |
 | The end | `penGone`, `penPass` | The display off, sleep, the controller's restart, the pen disconnected or docked, or 100 ms without a frame: the press ends, then the pen leaves |
-| The user's session | `tooling/native/piano-pen` | `piano-pen-agent`: no scan while the pen lies on its charger, the cursor to the panel when the pen comes near. `piano-pen status\|on\|off` |
+| The user's session | `tooling/native/piano-pen` | `piano-pen-agent`: no scan while the pen lies on its charger (`Docked`, the magnets; a lift counts after a second), the cursor to the panel when the pen comes near. `piano-pen status\|on\|off` |
 
 PianoTouch's registry entry carries `PianoPenScan` (writable by root and the console user: false keeps the scan off) and
 `PianoPenInUse` (the scan is on: what the panel's refresh rate follows; its clients get `kIOMessageServicePropertyChange`).
+
+**The pen needs 120 Hz or less.** With the panel at 144 Hz the controller sends no type-29 packet at all; back at 120 Hz it does, without
+a restart (#37: CSOT panel, Focus Pen M80p). No command found in Xiaomi's driver sets a pen scan rate, so `piano-panel-rate` runs the panel
+at 120 Hz while a pen is in use and 144 Hz was chosen. The change is for the running system only: macOS keeps the user's rate, which comes
+back when the pen is on its charger or gone, or when the program ends. 60, 90 and 120 Hz stay as they are.
 A build whose calibration file has no pen numbers has no pen: the start log says so, and macOS keeps the pen's Bluetooth device.
 
 Taken from the OnePlus Pad 2 Pro port (`yzddmr6/onepluspad-2pro-macos`), which has the events, the arbitration and the session; its
@@ -57,6 +62,7 @@ In this order; stop at the first line that fails.
 | Start log | no line `this unit's calibration has no numbers for it` | the calibration file needs the pen's numbers (`extract-thp-calibration.py` of piano's Ubuntu) |
 | No USB cable, the pen on the edge; Piano Monitor, Touch & Keyboard, "Stylus", "Pair" ([piano-pen-pair](../../tooling/native/piano-pen-pair/README.md)) | the row says "Connected"; lifted: `bluetooth connected`, `scan on`; the log has `pen: scan on taken` | the row names the step; `piano-pen-pair status` shows it from a shell |
 | Hover, then tap the same corner with a finger and the pen | both in the same corner | mirrored: the orientation rule above is wrong for this panel |
+| 144 Hz chosen, then lift the pen | after about a second the panel runs 120 Hz and the pen writes; on the charger again: 144 Hz, and no change while it lies there | `piano-panel-rate` is not running, or `Docked` in PianoPenCharger is wrong |
 | Lean the pen right, then towards you, in a drawing app | the brush leans with it, in all four rotations | exchanged axes: the tilt rule above is wrong |
 | Press lightly, then hard | a thin, then a thick line | `penframes` counts but no press: no force report arrives |
 | Write with the hand on the glass | no touch, no scroll | note whether the finger frames go on during the pen's |
@@ -539,8 +545,10 @@ SC96231's own, reported by its interrupts.
 
 The driver publishes a `PenCharger` dictionary on its IOService (`Phase`, `Docked`,
 `Attached`, `Charging`, `Full`, `StopReason`, `StopIrq`, `PenSOC`, `BleMacAddress`
-and error counts) and sends `kIOMessageServicePropertyChange` when a pen is attached
-or gone. `BleMacAddress` identifies a person's pen: keep it out of public evidence.
+and error counts) and sends `kIOMessageServicePropertyChange` when a pen is seated,
+identified or gone. `Docked` is the magnets (Hall sensors), `Attached` the pen's own
+answer over the coil: it goes and returns whenever charging starts again, so only
+`Docked` says where the pen is. `BleMacAddress` identifies a person's pen: keep it out of public evidence.
 **Host tests only so far; nothing here has run on a tablet.** Files and origins:
 [UPSTREAM](../../package/PianoPower/PenCharger/UPSTREAM).
 

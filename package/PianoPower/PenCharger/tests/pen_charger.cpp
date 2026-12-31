@@ -267,6 +267,7 @@ void lostSupply()
     r.ready = false;                                   // a cable: PianoPower takes the rail itself
     r.run(2);
     CHECK(!r.chip.transmitting && !r.chip.enable && !r.s.status().attached && r.s.status().phase == Phase::WaitReady);
+    CHECK(r.s.status().docked);                        // still on the edge: what the touch side goes by (piano-pen/PenSession.h)
     r.run(600000);
     CHECK((r.log == Log{"rail lost", "enable 0"}));
     r.log.clear();
@@ -326,10 +327,12 @@ void sleep()
     r.dock(false);                                     // moves while asleep are not acted on
     r.dock(true);
     r.run(1000);
-    CHECK(!r.chip.railMv);
+    CHECK(!r.chip.railMv && r.s.status().docked);
     r.log.clear();
     r.s.resume();
     r.woken = true;
+    r.run(1);
+    CHECK(r.s.status().docked && !r.s.status().attached);   // no moment without the dock in the first look after a sleep
     r.run(100);
     CHECK((r.log == Log{"rail on", "enable 1", "tx on"}));
     // Without a rail there is nothing to wait for.
