@@ -345,8 +345,8 @@ bool session(const uint8_t *elf, uint32_t bytes)
   rc = piano_devauth_load(&d, elf, bytes);
   if (rc) return failedSession("application load", rc);
   publish();
-  say("ready in %llu ms: application loaded, %u callbacks, RPMB %u reads, %u writes refused, %u errors", (nowUs(nullptr) - began) / 1000,
-      d.qtee.callbacks, d.rpmb_stats.reads, d.rpmb_stats.writes, d.rpmb_stats.errors);
+  say("ready in %llu ms: application loaded, %u callbacks, RPMB %u reads, %u writes refused, %u errors",
+      (unsigned long long)(nowUs(nullptr) - began) / 1000, d.qtee.callbacks, d.rpmb_stats.reads, d.rpmb_stats.writes, d.rpmb_stats.errors);
   return true;
 }
 

@@ -257,6 +257,10 @@ reports, Caps Lock LED commands, clickpad gestures, and input release on detach,
 exercise the three primary slots and the ignored continuation. Strict additive-checksum rejection, coordinate clamping and
 UART-style resynchronization of replayed I²C frames are policies of the offline fixture.
 
+The same command runs [the authentication suite](../../package/PianoKeyboard/tests/run-devauth-host.py): the codec, the session, the
+image reader, the bridges, the cover's rounds, and `PianoDevauth.cpp` itself against a modelled secure world (§11). It uses made-up
+images and tokens; that the tablet's own devauth accepts the exchange can only be seen on a tablet.
+
 Goal 3 hardware verification remains **HOLD** for the physical brightness keys, Caps Lock LED and hall fold state pending
 hands-on checks. Daily boot defaults are unchanged.
 

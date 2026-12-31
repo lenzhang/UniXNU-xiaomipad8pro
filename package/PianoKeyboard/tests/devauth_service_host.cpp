@@ -5,6 +5,7 @@
 // service's state is that of one start of the tablet. Run by run-devauth-host.py.
 #include "DevauthKernel.h"
 #define PIANO_DEVAUTH_HOST 1
+extern "C" int hostSmc(void *cookie, uint64_t regs[8]);
 #define Sm8750ScmSmcInstruction hostSmc   // the secure world below, in place of the SMC instruction
 #include "../PianoDevauth.cpp"
 #include "DevauthVolume.h"

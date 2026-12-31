@@ -32,7 +32,12 @@ __attribute__((format(printf, 1, 2))) inline void IOLog(const char *fmt, ...)
 }
 inline void IOSleep(unsigned ms) { hostSleptMs += ms; usleep(ms * 10); }
 inline void IODelay(unsigned) {}
-inline uint64_t hostTime() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+inline uint64_t hostTime()
+{
+  timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return uint64_t(t.tv_sec) * 1000000000 + uint64_t(t.tv_nsec);
+}
 #define mach_absolute_time hostTime
 inline void hostNanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 #define absolutetime_to_nanoseconds hostNanoseconds
@@ -64,7 +69,7 @@ inline void IOLockWakeup(IOLock *l, void *, bool) { pthread_cond_broadcast(&l->e
 
 using HostThread = pthread_t;
 #define thread_t HostThread
-#define THREAD_NULL nullptr
+#define THREAD_NULL HostThread{}
 #define wait_result_t int
 #define KERN_SUCCESS 0
 struct HostThreadStart { void (*entry)(void *, int); void *context; };
