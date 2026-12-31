@@ -73,7 +73,7 @@ struct PianoLockScreenPolicySwiftTest {
         check(PianoDisplayGeometry.nativeLongPx == 3200.0 && PianoDisplayGeometry.nativeShortPx == 2136.0,
               "Xiaomi Pad 8 Pro native 3200x2136 constants")
 
-        // All 5 DisplayProductID-8750 exact-eighth HiDPI logical modes in landscape & portrait
+        // All 5 DisplayProductID-756e6b6e exact-eighth HiDPI logical modes in landscape & portrait
         let modes: [(CGFloat, CGFloat)] = [
             (1800, 1202),
             (1600, 1068),

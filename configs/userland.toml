@@ -102,9 +102,9 @@ about = "Add the five exact-eighth HiDPI backings to the built-in panel's macOS 
 default_on = true
 
 [[unit.file]]
-source = "tooling/userland/display/DisplayProductID-8750"
+source = "tooling/userland/display/DisplayProductID-756e6b6e"
 build = "copy"
-dest = "/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-61a9/DisplayProductID-8750"
+dest = "/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-756e6b6e"
 mode = "0644"
 
 [[unit]]

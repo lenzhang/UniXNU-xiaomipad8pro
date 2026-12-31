@@ -569,8 +569,8 @@ class Rig:
 
 
 def display_scale_tests(tmp, plan):
-    """Install the real manifest unit into a scratch Data volume and read it by the panel's IOAV identity."""
-    vendor, product = 0x61a9, 0x8750
+    """Install the real manifest unit into a scratch Data volume and read it by the identity CoreGraphics gives a built-in panel."""
+    vendor, product = 0x610, 0x756e6b6e
     dest = f'/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}'
     tree = stage.staging_tree(plan, stage.build_all(plan, tmp / 'build'))
     rows = [s.split('\t') for s in tree['manifest.tsv'][0].decode().splitlines() if s and not s.startswith('#')]

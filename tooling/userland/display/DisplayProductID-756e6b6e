@@ -2,10 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <!-- The panel is published as built in. CoreGraphics gives such a panel Apple's vendor number (0x610) and the
+         product 0x756e6b6e ('unkn'), not the driver's own XMI numbers: only an override at this path is read. -->
     <key>DisplayVendorID</key>
-    <integer>25001</integer>
+    <integer>1552</integer>
     <key>DisplayProductID</key>
-    <integer>34640</integer>
+    <integer>1970170734</integer>
     <!-- GopModes.h panel eighths, in backing pixels. Leave IOGFlags unset
          so WindowServer keeps the generated modes alongside these sizes. -->
     <key>scale-resolutions</key>

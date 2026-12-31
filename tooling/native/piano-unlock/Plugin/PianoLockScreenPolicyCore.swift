@@ -69,7 +69,7 @@ public struct PianoUnlockCardPresentation: Equatable, Sendable {
 }
 
 /// Xiaomi Pad 8 Pro 11.2-inch 3200x2136 (3:2, 345 PPI) Retina touch sizing across all five
-/// DisplayProductID-8750 exact-eighth HiDPI modes (1800x1202, 1600x1068, 1400x935, 1200x801, 1000x668)
+/// DisplayProductID-756e6b6e exact-eighth HiDPI modes (1800x1202, 1600x1068, 1400x935, 1200x801, 1000x668)
 /// in both landscape and portrait orientations.
 public enum PianoDisplayGeometry {
     public static let nativeLongPx: CGFloat = 3200.0
