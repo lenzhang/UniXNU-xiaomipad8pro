@@ -531,8 +531,10 @@ def pack(work):
     (work / 'initramfs.cpio').unlink()
     (work / 'initramfs.list').write_text('\n'.join(str(p.relative_to(root)) for p in sorted(root.rglob('*'))) + '\n')
     initramfs_sha = hashlib.sha256(initramfs).hexdigest()
-    # Deep idle stays off in this session so the hypervisor does not freeze the watchdog while the guest idles.
-    cmdline = ('rdinit=/init piano.installer=1 console=tty0 panic=10 softlockup_panic=1 cpuidle.off=1 '
+    # Deep idle stays off in this session so the hypervisor does not freeze the watchdog while the guest idles. A processor that is
+    # busy for 20 s (soft lockup) is only reported: it may come back, and the Gunyah watchdog restarts a kernel that does not. The
+    # kernel's log has the size the Linux port gives it: a storage error prints some 200 lines, and the default 128 KiB hold eight.
+    cmdline = ('rdinit=/init piano.installer=1 console=tty0 panic=10 log_buf_len=2M cpuidle.off=1 '
                f'deferred_probe_timeout=-1 piano.initrd_sha256={initramfs_sha}').encode()
     hook = runpy.run_path(str(HERE / 'boot-hook.py'))
     payload = hook['write_v2_boot'](kernel_gz, initramfs, dtb, cmdline, 0, ADDRESSES)

@@ -4,6 +4,7 @@
 the check of its programs."""
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import subprocess
@@ -33,6 +34,19 @@ class Environment(unittest.TestCase):
         init = (HERE.parent / 'init').read_text()
         self.assertIn('xiaomi_mca/parameters/', init)
         self.assertIn('echo 500 >"$g/configs/c.1/MaxPower"', init)
+
+    def test_a_busy_processor_does_not_restart_the_tablet_and_the_log_holds_a_storm(self):
+        # The release rehearsal builds its own environments: they start as the real one does.
+        lines = {}
+        for name in ('installer/build-environment', 'release/rehearse-release.py', 'release/test-rehearse-release.py'):
+            text = (HERE.parents[1] / name).read_text()
+            start = text.index("'rdinit=/init ")
+            lines[name] = ''.join(re.findall(r"'([^']*)'", text[start:text.index('piano.initrd_sha256', start) + 60])).split()[:-1]   # the digest is each file's own
+        words = lines['installer/build-environment']
+        self.assertNotIn('softlockup_panic=1', words)
+        self.assertLessEqual({'console=tty0', 'panic=10', 'log_buf_len=2M', 'cpuidle.off=1'}, set(words))
+        for name, other in lines.items():
+            self.assertEqual(other, words, name)
 
     def test_a_module_comes_after_what_it_needs(self):
         needs = dict(wifi='cfg,mhi', cfg='', mhi='bus', bus='', usb='bus')

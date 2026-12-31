@@ -2415,7 +2415,7 @@ def _synthesize_prev_dist(cur_rel, out_dir):
         cpio_p.unlink()
         initrd_sha = sha256_bytes(ramdisk)
         cmdline = (
-            'rdinit=/init piano.installer=1 console=tty0 panic=10 softlockup_panic=1 '
+            'rdinit=/init piano.installer=1 console=tty0 panic=10 log_buf_len=2M '
             f'cpuidle.off=1 deferred_probe_timeout=-1 piano.initrd_sha256={initrd_sha}'
         ).encode()
         payload = boot_hook['write_v2_boot'](
