@@ -28,8 +28,13 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <spawn.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #else
 #include <glob.h>
 #include <linux/input.h>
@@ -1473,6 +1478,111 @@ static int cmd_modes(const char *want) {
 }
 #endif
 
+#ifdef __APPLE__
+/* What a page fault, a system call and a process start cost (W-456): the same rows on the tablet and on a Mac. */
+extern char **environ;
+
+enum { FAULT_ROUNDS = 5, FAULT_PAGE = 16384, FAULT_PAGES = 2000 };
+
+static int by_value(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static pid_t start_true(int spawn) {
+    static char *const argv[] = {"true", NULL};
+    pid_t pid = -1;
+    if (spawn) return posix_spawn(&pid, "/usr/bin/true", NULL, NULL, argv, environ) ? -1 : pid;
+    pid = fork();
+    if (pid == 0) {
+        execve("/usr/bin/true", argv, environ);
+        _exit(127);
+    }
+    return pid;
+}
+
+/* One round of a row, in microseconds for each time; negative when it failed. */
+static double fault_round(int row) {
+    int times = row == 0 ? 10 * FAULT_PAGES : row == 1 ? 200000 : 60;
+    double start = now_sec();
+    for (int i = 0; i < times; i++) {
+        if (row == 0) {
+            size_t bytes = (size_t)FAULT_PAGES * FAULT_PAGE;
+            char *m = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+            if (m == MAP_FAILED) return -1;
+            memset(m, 'a', bytes);
+            __asm__ volatile("" : : "r"(m) : "memory");
+            munmap(m, bytes);
+            i += FAULT_PAGES - 1;
+        } else if (row == 1) {
+            (void)getppid();
+        } else {
+            pid_t pid = row == 2 ? fork() : start_true(1);
+            if (pid == 0) _exit(0);
+            int status;
+            if (pid < 0 || waitpid(pid, &status, 0) != pid || status) return -1;
+        }
+    }
+    return (now_sec() - start) * 1e6 / times;
+}
+
+/* The kernel answers from a copy when it is asked more often than once a second (host_statistics). */
+static int vm_counts(double out[3]) {
+    sleep_ms_exact(1200);
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &n) != KERN_SUCCESS) return 1;
+    out[0] = (double)vm.faults;
+    out[1] = (double)vm.cow_faults;
+    out[2] = (double)vm.zero_fill_count;
+    return 0;
+}
+
+static int cmd_faults(void) {
+    static const struct { const char *name, *unit; double scale; } rows[] = {
+        {"first touch of a new page", "us", 1}, {"getppid", "us", 1}, {"fork + exit + wait", "ms", 1e-3},
+        {"posix_spawn /usr/bin/true", "ms", 1e-3},
+    };
+    int fill;
+    size_t len = sizeof fill;
+    if (!sysctlbyname("vm.piano_user_page_fill", &fill, &len, NULL, 0)) printf("vm.piano_user_page_fill %d\n", fill);
+    for (int row = 0; row < 4; row++) {
+        double t[FAULT_ROUNDS];
+        for (int i = 0; i < FAULT_ROUNDS; i++) {
+            if ((t[i] = fault_round(row)) < 0) {
+                fprintf(stderr, "%s: failed\n", rows[row].name);
+                return 1;
+            }
+        }
+        qsort(t, FAULT_ROUNDS, sizeof *t, by_value);
+        printf("%-52s %8.3f %s (%.3f to %.3f)\n", rows[row].name, t[FAULT_ROUNDS / 2] * rows[row].scale, rows[row].unit,
+               t[0] * rows[row].scale, t[FAULT_ROUNDS - 1] * rows[row].scale);
+    }
+    /* The counters are the whole machine's, and others only add to them: the round with the fewest is ours. */
+    enum { STARTS = 200, COUNT_ROUNDS = 3 };
+    double least[4] = {0}, a[3], b[3];
+    if (vm_counts(a)) return 1;
+    for (int round = 0; round < COUNT_ROUNDS; round++) {
+        double n[4] = {0};
+        for (int i = 0; i < STARTS; i++) {
+            struct rusage usage;
+            int status;
+            pid_t pid = start_true(0);
+            if (pid < 0 || wait4(pid, &status, 0, &usage) != pid || status) return 1;
+            n[3] += (double)usage.ru_minflt;
+        }
+        if (vm_counts(b)) return 1;
+        for (int i = 0; i < 3; i++) n[i] = b[i] - a[i];
+        memcpy(a, b, sizeof a);
+        for (int i = 0; i < 4; i++) if (round == 0 || n[i] < least[i]) least[i] = n[i];
+    }
+    printf("%-52s %.0f / %.0f / %.0f\n", "faults / copy-on-write / zero-filled for each true", least[0] / STARTS,
+           least[1] / STARTS, least[2] / STARTS);
+    printf("%-52s %.0f\n", "page reclaims of true itself", least[3] / STARTS);
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc < 2) goto usage;
     if (!strcmp(argv[1], "freq") && argc == 2) return cmd_frequency();
@@ -1541,6 +1651,7 @@ int main(int argc, char **argv) {
         return cmd_telemetry((unsigned)secs);
     }
 #ifdef __APPLE__
+    if (!strcmp(argv[1], "faults") && argc == 2) return cmd_faults();
     if (!strcmp(argv[1], "modes") && argc <= 3) return cmd_modes(argc == 3 ? argv[2] : NULL);
 #endif
 #ifndef __APPLE__
@@ -1560,7 +1671,7 @@ usage:
             "       trace <on|off|dump|capture|analyze> ... | touchlat [samples=50] [settle_ms=150] [x y dx [pen|hover]] |\n"
             "       telemetry [s=10]"
 #ifdef __APPLE__
-            " | modes [WxH]"
+            " | faults | modes [WxH]"
 #else
             " | drmframes [s=10] [crtc=-1] [hz=120]"
 #endif

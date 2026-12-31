@@ -240,6 +240,10 @@ asks for them; while off, a trace point is one relaxed load and a branch. Origin
 - `piano-bench touchlat [samples=50] [settle_ms=150] [x y dx [pen|hover]]` (root): from the injected move to the
   first presentation after it, for a finger, the pen on the glass (`pen`) or above it (`hover`). A pointer that was only flushed counts
   from the next vsync.
+- `piano-bench faults` (under 15 s, no root): what new memory, a system call and a process start cost, the same rows on the tablet and on a
+  Mac; the middle of five rounds with the lowest and highest. Every round of the first row maps fresh memory. A loop in perl does not:
+  malloc keeps large blocks, and on a Mac 18 of 20 rounds touched old pages (0.33 us a page; 1.2 us with `MallocLargeCache=0`). The
+  counts are the machine's, the lowest of three rounds: run it at rest.
 - `piano-bench cpu|freq|wakeup|stream|storage|telemetry|modes`: as `piano-bench` without arguments lists them. On Ubuntu:
   `gcc -O2 -pthread piano-bench.c -o piano-bench`, with `drmframes` in place of the live trace.
 
