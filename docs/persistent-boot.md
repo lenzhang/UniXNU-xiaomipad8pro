@@ -442,7 +442,8 @@ not part of this install (level 2 is not in any ESP profile). What was measured 
 USB-C port): at 99 % the battery current read 0 mA ("idle"): the system ran from the USB input without draining the pack. Whether a
 partly discharged pack charges without the DSP is unmeasured. Note also:
 
-- a powered-off tablet that is plugged in boots `boot_a`, i.e. macOS, not Android's off-mode charger;
+- a tablet switched off from macOS charges in HyperOS's off-mode charger when it is plugged in, if HyperOS is whole in slot A; otherwise
+  it boots `boot_a`, i.e. macOS ([off-charging.md](drivers/off-charging.md));
 - check the pack from ABL with `fastboot getvar battery-voltage`; Android (§7) remains the charging path until level 2 is done;
 - `--arg piano-power=1` in an ESP build logs the gauges (voltage, %, current) without writing anything.
 

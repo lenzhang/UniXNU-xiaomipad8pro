@@ -387,6 +387,7 @@ specification (the auto-hibernate error rule, the UIC error classes, the error h
 | `machdep.native_ufs_recover` | 0..3 as `native-ufs-recover` |
 | `machdep.native_ufs_recover_test` | write 1: the link tier now; 2: a host reset now. The doorbells are held until nothing is in flight (up to 1 s, else EBUSY); not counted by the stop rule |
 | `machdep.native_ufs_ah8_clk` | 1: `UFS_AH8_CFG` (0xfc) bits 2-5 (ufs-qcom's hardware clock control: system, ICE, UniPro and aux clock requests gated in Hibern8); 0: as the boot firmware left it. Kept across a host reset |
+| `machdep.native_ufs_off_charge` | the installer's number, handed over at each start: HyperOS charges the tablet when it is switched off; 0: a charger starts macOS ([off-charging.md](off-charging.md)) |
 | `machdep.native_ufs_ahit_stats` | one line: `ahit_ms ahit ah8_cfg ah8_clk tx` (TX lane 0 FSM read now, 1 = HIBERN8) `h8_enter h8_exit ah8_errors uic_errors uic_broken ah8_count_only recover armed snapshot recoveries healed link_ok reset_ok failed requeued repolled auto_off tests last last_why last_us last_is last_hcs last_db last_tx last_uec cold cold_mean_us cold_max_us warm warm_mean_us` |
 
 **Detection** (at every poll of a command, only while armed): IS.UHES / UHXS (the controller's own Hibern8 enter / exit) are counted
