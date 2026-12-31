@@ -1,0 +1,1 @@
+live: turns=103705 wakes=95379 clock=3162 scans=3 irqs=89398 lost=0 (run 0) late=1 mhi=165 ce=7240 dp=82010; line on delivered=89398 strays=0 unassigned=0 (0) last=0x200; receiver open; msi on; last lost: none

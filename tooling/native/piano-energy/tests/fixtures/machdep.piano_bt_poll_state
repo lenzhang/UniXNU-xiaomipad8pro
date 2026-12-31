@@ -1,0 +1,1 @@
+max=10 cur=2 base=1 wakeups/s=259 backoffs=34376 resets=13744 kicks=48296 turns=2292193 links=0 idle=poll rx-irqs=71 holds=0 held-writes=0 hold-expires=0
