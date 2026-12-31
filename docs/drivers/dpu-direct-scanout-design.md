@@ -14,8 +14,21 @@ attributes, and cleans the backing before the flush. The live CTL, mixers and so
 
 The departing backing remains wired through the next confirmed frame latch. If latch state is unknown, both windows stay pinned
 and the copy worker holds swap completion until the shadow latches. A supported fallback draws the current layers into the
-shadow. If an unsupported slot move or an unreadable layer prevents that, the last complete image stays visible. Blanking,
-panel sleep and the explicit 60/120 Hz mode selector settle to shadow first. Autonomous `piano-dpu-refresh=auto` uses the shadow
+shadow. If an unsupported slot move or an unreadable layer prevents that, the last complete image stays visible.
+
+The boot framebuffer (the shadow) is a picture to show only when a composition or a copy has just been completed there. Until
+W-452 a rate change went back to it without one, and the panel showed the picture of the start. The ways out of a direct frame are now:
+
+| Case | On the panel |
+|---|---|
+| Rate change, last client closed, lease lost while idle | The same frame. Only the lease ends (`kPianoDpuFlipKeepFrame`); PianoDpu's window retains and wires the surface until a later flush replaced it |
+| The same surface drawn again in place | The surface, shown again as an ordinary flip |
+| A swap that completes without its picture (late GPU, changed or unreadable layer) | A copy of the last frame in the boot framebuffer: the producer may draw the old surface again. Black if it cannot be read |
+| A flush without an answer | Black: which window the pipes read is unknown, so there is no frame known to be whole to keep or to copy |
+| Display off, driver stop | Black: a wake must not show the desktop of before |
+
+The picture of the start is cleared once WindowServer's first frame is on the panel and the boot cover is over, so PianoDpu's own
+reverts to the boot framebuffer cannot show it either. Autonomous `piano-dpu-refresh=auto` uses the shadow
 path, since its timer can request a timing change outside the display worker. `machdep.piano_dpu_direct_scanout` reports
 confirmed hits and fallback decisions with refusal counts.
 
@@ -40,10 +53,10 @@ refusal under a direct frame cost a composed copy of the whole panel, 140 to 180
 A SubmitJob record names every BO its job uses, and a complete manifest names the ones it writes. Only a job that names the
 leased BO and may write it (listed as written, or no complete manifest) retries until retirement. The rest of its window goes
 on: the next frame, a read of the shown one, and the compressed copy the display worker waits for while it holds the lease.
-New aliases, unmapping and cache-mode changes are blocked while leased. A pending writer asks the display worker to return
-to shadow. The worker also detects producer close, WindowServer exit, and reset while swaps are idle. The DPU rechecks the retained lease after wiring and after the latch.
-Final release clears the exclusion once the old window can no longer fetch. Last display-client close, blanking, mode transitions, and stop use the
-same shadow handoff. Ordinary flip and copy remain available for refused frames outside an active direct handoff.
+New aliases, unmapping and cache-mode changes are blocked while leased. A pending writer asks the display worker to end the
+lease. The worker also detects producer close, WindowServer exit, and reset while swaps are idle. The DPU rechecks the retained lease after wiring and after the latch.
+Final release clears the exclusion once the old window can no longer fetch. Last display-client close and mode transitions
+end the lease and keep the frame; blanking and stop go to a black shadow. Ordinary flip and copy remain available for refused frames outside an active direct handoff.
 
 Detached app surfaces and hardware overlays need the additional evidence and fallback support in the design below. The host
 tests exercise simulated frame latches and DMA backing ownership. Tablet qualification remains open.
