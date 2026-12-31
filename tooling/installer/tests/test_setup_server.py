@@ -14,6 +14,7 @@ from tablet_files import MODULES, Case, Fastboot, Release, Shell, sha, tablet
 import account_recipe
 import boot_slot
 import disks
+import feedback
 from layout import LAYOUT_SYSTEMS, LEAST_GIB, shares
 import setup_server as setup
 
@@ -806,6 +807,37 @@ class Protocol(Case):
         with mock.patch.object(server.probe.channel, 'run', side_effect=RuntimeError('dmesg: not permitted')):
             server.report(server.kernel_report())
         self.assertIn('KERNEL not read: dmesg: not permitted', server.log.text())
+
+    def test_the_log_names_the_storage_part_once_and_no_identity(self):
+        t = self.tablet()
+        host = t.root / 'sys/devices/platform/soc@0/1d84000.ufs'
+        unit = host / 'host0/target0:0:0/0:0:0:0'
+        for place, text in {
+                unit / 'vendor': 'SKhynix ', unit / 'model': 'HN8T05DEHKX073  ', unit / 'rev': 'A042', unit / 'queue_depth': '31',
+                unit / 'wwid': 'naa.fixture', unit / 'scsi_disk/0:0:0:0/provisioning_mode': 'unmap',
+                unit / 'block/sda/queue/discard_max_bytes': '4294967296', unit / 'block/sda/queue/discard_granularity': '1048576',
+                unit / 'block/sda/mq/0/nr_tags': '63', unit / 'block/sda/mq/1/nr_tags': '63',
+                host / 'device_descriptor/specification_version': '0x0310', host / 'device_descriptor/queue_depth': '0x20',
+                host / 'string_descriptors/serial_number': 'fixture-serial', host / 'auto_hibern8': '150000',
+                host / 'power_info/gear': 'HS_GEAR4', host / 'power_info/lane': '2', host / 'power_info/rate': 'HS_RATE_B',
+                t.root / 'sys/module/ufshcd_core/parameters/use_mcq_mode': 'Y'}.items():
+            place.parent.mkdir(parents=True, exist_ok=True)
+            place.write_text(text + '\n')
+        (unit / 'block/sda/device').symlink_to(unit)
+        (t.root / 'sys/class/block/sda').symlink_to(unit / 'block/sda')
+        whole = t.root / 'dev/disk/internal'
+        whole.unlink(missing_ok=True)
+        (t.root / 'dev/sda').touch()
+        whole.symlink_to(t.root / 'dev/sda')
+        line = setup.storage_line(lambda name: t.root / name.lstrip('/'))
+        self.assertEqual(line, 'CHECK note storage vendor=SKhynix model=HN8T05DEHKX073 rev=A042 spec=0x0310 device_queue=0x20 queue=31 '
+                               'hw_queues=2 mcq=Y gear=HS_GEAR4 lane=2 rate=HS_RATE_B auto_hibern8=150000 provisioning=unmap '
+                               'discard_max_bytes=4294967296 discard_granularity=1048576')
+        self.assertEqual(feedback.sanitize(line, []), line)   # a report keeps it
+        # What the kernel does not say is a dash, and the session goes on.
+        server, sent = self.server(self.tablet())
+        server.start()
+        self.assertEqual(server.log.text().count('CHECK note storage vendor=- '), 1)
 
     def test_offline_ready_skips_wifi_completely_for_update_and_install(self):
         # 1) Offline update when Shared/RAM cache holds 100% of verified artifacts: no Wi-Fi prompt, no piano-net invocation!

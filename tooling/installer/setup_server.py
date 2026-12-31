@@ -86,6 +86,28 @@ def kernel_lines(text):
     return lines[-KERNEL_LINES:]
 
 
+def storage_line(path):
+    """The storage part and how the kernel drives it, for the log: only what a model has in common, no serial number or other identity.
+    PATH maps a name of the tablet to a file."""
+    def read(place):
+        try:
+            return '_'.join(place.read_text().split()) or '-'
+        except OSError:
+            return '-'
+    block = path('/sys/class/block') / path(tablet.CFG['disk']).resolve().name
+    unit = (block / 'device').resolve()
+    host = unit.parents[2]
+    seen = {name: read(unit / name) for name in ('vendor', 'model', 'rev')}
+    seen |= dict(spec=read(host / 'device_descriptor/specification_version'), device_queue=read(host / 'device_descriptor/queue_depth'),
+                 queue=read(unit / 'queue_depth'), hw_queues=len(list(block.glob('mq/[0-9]*'))),
+                 mcq=read(path('/sys/module/ufshcd_core/parameters/use_mcq_mode')))
+    seen |= {name: read(host / 'power_info' / name) for name in ('gear', 'lane', 'rate')}
+    seen |= dict(auto_hibern8=read(host / 'auto_hibern8'),
+                 provisioning=next(map(read, unit.glob('scsi_disk/*/provisioning_mode')), '-'))
+    seen |= {name: read(block / 'queue' / name) for name in ('discard_max_bytes', 'discard_granularity')}
+    return log_line('note', 'storage', seen)
+
+
 def stopped_run(text, state):
     """(step, status) at which the run of the log TEXT died, or None when it ended. A version before RUNNING copied its log at each step:
     there STATE, which an installation leaves until it is finished, and no error after the last step say the same."""
@@ -259,6 +281,8 @@ class Server(tablet.Events, Network):
                     self.probe.cleanup()
                     self.probe = None
                 self.probe = self.make('install', **self.options)
+                if 'CHECK note storage ' not in self.log.text():
+                    self.report(storage_line(self.probe.path))
                 self.probe.connect()
                 if getattr(self.probe, 'slots_line', '') and self.probe.slots_line not in self.log.text():
                     self.report(self.probe.slots_line)
