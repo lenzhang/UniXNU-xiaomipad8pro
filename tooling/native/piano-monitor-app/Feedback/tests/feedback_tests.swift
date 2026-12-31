@@ -265,6 +265,10 @@ struct FeedbackTests {
     check(files["sysctls.txt"]!.contains("=== PianoTorch ===\n" + kTorch + "\n"), "the flashlight's state and survey are in the bundle, whole")
     check(files["sysctls.txt"]!.contains(kCoverAuthState), "the cover's authentication state is in the bundle, whole")
     check(PianoLogRecorder.logPredicate.contains("/Input Methods/"), "exclude third-party input method processes")
+    // W-510: the display drivers' lines, without the two lines per frame that would fill a recording's log.
+    let display = PianoDiagCore.unifiedLogPredicate().components(separatedBy: ") AND NOT (")
+    check(display[0].contains("BEGINSWITH \"NativeGopDisplay\"") && display[0].contains("BEGINSWITH \"PianoBacklight\""), "the display drivers' lines")
+    check(display.contains { $0.hasPrefix("eventMessage BEGINSWITH \"NativeGopDisplay: set_block\"") }, "not a line per refused colour block")
     for secret in secrets + ["9f8e7d6c", "privateInput", "PianoTouchKeyboard", "renamed.ips"] { check(!everything.lowercased().contains(secret.lowercased()), "\(secret) is in the bundle") }
     check(!listing.contains(NSUserName()) && listing.contains(" 0 "), "no owner in the archive")
     recorder.cancelRepro()

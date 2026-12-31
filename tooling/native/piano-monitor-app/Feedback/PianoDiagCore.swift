@@ -27,7 +27,8 @@ struct PianoDiagSummaryBundle {
 
 enum PianoDiagCore {
     /// Errors and faults, the kernel, the display's drivers, and the GPU driver's client side; without the lines that would fill a bounded read by
-    /// themselves (WindowServer's touch events, powerd's battery health, per-flow TCP / UDP).
+    /// themselves (WindowServer's touch events, powerd's battery health, per-flow TCP / UDP, the display driver's line per refused colour block:
+    /// WindowServer logs each of those as an error too).
     static func unifiedLogPredicate() -> String {
         return "eventType == logEvent AND ("
             + "messageType >= 16 OR senderImagePath CONTAINS \"kernel\" "
@@ -39,6 +40,8 @@ enum PianoDiagCore {
             + "process == \"powerd\" AND subsystem == \"com.apple.powerd\" AND (category == \"batteryHealth\" OR category == \"battery\")"
             + ") AND NOT ("
             + "(subsystem == \"com.apple.xnu.net.tcp\" OR subsystem == \"com.apple.xnu.net.udp\") AND messageType < 16"
+            + ") AND NOT ("
+            + "eventMessage BEGINSWITH \"NativeGopDisplay: set_block\""
             + ")"
     }
 
