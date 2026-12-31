@@ -23,8 +23,10 @@ struct Status {
   int32_t rc;                // of the step that failed: DevauthImage.h's code, an errno, or DevauthSession.h's -5 / -22
   uint32_t failedStep;       // DevauthSession.h failed_step
   int32_t result, scm;       // QTEE's result and the secure call's error there
-  int32_t bridges;           // 1 on, 0 the secure world has none, -1 refused, -2 not tried
+  int32_t bridges;           // 1 on, 0 the secure world has none, -1 refused or no answer, -2 not tried
   uint32_t imageBytes, callbacks, rpmbReads, rpmbWrites, rpmbErrors, tokens, failures, lastMs;   // rpmbWrites: asked for and refused
+  uint32_t queues;           // the secure world's wait queues; 2 or more: a sleeping call gives the secure-call lock back
+  uint32_t parked, abandoned;   // wait-queue sleeps, and calls that did not end in time (at most one: the service ends with it)
 };
 
 // Starts the thread if the service is off (never started, or it stopped before the secure world was involved). wake is called without

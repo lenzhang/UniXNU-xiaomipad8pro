@@ -15,10 +15,11 @@ extern "C" int hostSmc(void *cookie, uint64_t regs[8]);
 using namespace pianodevauth;
 #define CHECK(x) do { if (!(x)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); fflush(stdout); _exit(1); } } while (0)
 
-std::atomic<unsigned> hostSleptMs, hostAllocations, hostFailAllocation;
+std::atomic<unsigned> hostSleptMs, hostAllocations, hostFailAllocation, hostFailData;
 std::atomic<long> hostHeap;
 volatile uint32_t sm8750_scm_owner, sm8750_scm_beat, sm8750_scm_bridged;
-static int latencyHolds;
+uint32_t sm8750_scm_wakes[Sm8750ScmWaitqContexts];   // PianoA830's, one for all kexts
+static std::atomic<int> latencyHolds;
 int piano_cpuidle_latency_hold(uint32_t) { return ++latencyHolds; }
 void piano_cpuidle_latency_release(int) { --latencyHolds; }
 
@@ -35,6 +36,7 @@ static bool logged(const char *what)
 
 // ---- the disk: modem_a and modem_b, and the RPMB unit ----
 static Volume *gModem[2];
+static std::atomic<int> gUnreadable = -1;   // this partition cannot be read
 static unsigned gReadErrors, gFinds, gPartReads, gRpmbInfos, gRpmbReads;
 static const char *const kModem[] = {"modem_a", "modem_b"};
 extern "C" int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
@@ -55,6 +57,7 @@ extern "C" int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks,
   CHECK(lun == 4 && blocks == 1 && lba >= 1000 && !sm8750_scm_owner);
   ++gPartReads;
   if (gReadErrors) { --gReadErrors; return 0; }
+  if (int((lba - 1000) / 100000) == gUnreadable) return 0;
   const Volume &v = *gModem[(lba - 1000) / 100000];
   const size_t at = (lba - 1000) % 100000 * 4096;
   CHECK(at < v.disk.size());
@@ -76,6 +79,14 @@ enum : uint32_t { ClientEnv = 0x11, Register = 0x22, Loader = 0x33, App = 0x44 }
 static struct {
   int64_t probe = -2;             // x0 of the call without buffers
   uint64_t available = 1, enable = 0;
+  int64_t enableX0 = 0;           // 1: the enable call is INTERRUPTED for ever
+  uint32_t queues = 2;
+  unsigned sleepInvoke = 0;       // the 1-based invocation that sleeps in a wait queue
+  unsigned stuckInvoke = 0;       // the one that is INTERRUPTED for ever
+  std::atomic<unsigned> asleep{0}, wake{0};   // a call is parked; its wake waits to be fetched by GET_WQ_CTX
+  std::atomic<bool> handlerFirst{false};      // only a caller with a cookie, PianoA830's, is told
+  unsigned resumed = 0;
+  uint64_t after = 0;             // x1 of the parked call's answer
   unsigned refuseBridge = 0;      // the 1-based create that is refused
   unsigned failInvoke = 0;        // the 1-based invocation whose SMC fails
   uint32_t taStatus = 0xaa00000d;
@@ -164,15 +175,28 @@ static void answer(const uint8_t *o)
   world.phase = 0;
 }
 
-extern "C" int hostSmc(void *, uint64_t x[8])
+constexpr uint32_t kSleepingCall = 0x55, kSleepQueue = 1;
+extern "C" int hostSmc(void *cookie, uint64_t x[8])
 {
+  if (uint32_t(x[0]) == 0xc2002404) { x[0] = 0; x[1] = world.queues; x[2] = 994; x[3] = 0; return 0; }
+  if (uint32_t(x[0]) == 0xc2002403) {   // GET_WQ_CTX, from any kext and without the lock: a wake is told once
+    const unsigned wake = cookie || !world.handlerFirst ? world.wake.exchange(0) : 0;
+    x[0] = 0; x[1] = kSleepQueue; x[2] = wake; x[3] = 0;
+    return 0;
+  }
   CHECK(sm8750_scm_owner == PianoScmTagKeyboard && latencyHolds == 1);
   const uint32_t fid = uint32_t(x[0]);
   const uint64_t info = x[1], a = x[2], b = x[3], c = x[4], d = x[5];
   x[0] = x[1] = x[2] = x[3] = 0;
   switch (fid) {
   case 0x42000601: CHECK((a & 0xffff) == 0x0c1c); x[1] = world.available; return 0;
-  case 0x42000c1c: ++world.enables; x[1] = world.enable; return 0;
+  case 0x42000c1c: ++world.enables; x[0] = uint64_t(world.enableX0); x[1] = world.enable; return 0;
+  case 1: x[0] = 1; return 0;   // the resume of an INTERRUPTED call
+  case 0x42002402:
+    CHECK(info == 1 && a == kSleepingCall && world.asleep.exchange(0));
+    ++world.resumed;
+    x[1] = world.after;
+    return 0;
   case 0x42000c1e: {
     CHECK(info == 4 && a == b && (a & 0xfff) == 6 && (c & 0xfff) == 0x200 && d == 3 && world.creates < 8);
     if (++world.creates == world.refuseBridge) { x[1] = 2; return 0; }
@@ -188,7 +212,13 @@ extern "C" int hostSmc(void *, uint64_t x[8])
     CHECK(b > world.loaded.size() && d == kOutBytes);
     cleaned = 0;
     if (++world.invokes == world.failInvoke) { x[0] = uint64_t(int64_t(-2)); return 0; }
+    if (world.invokes == world.stuckInvoke) { x[0] = 1; return 0; }
     x[1] = invoke(shared(a, b), shared(c, d)) ? QTEE_RESULT_CALLBACK : 0;
+    if (world.invokes == world.sleepInvoke) {
+      world.after = x[1];
+      x[0] = 2; x[1] = kSleepQueue; x[2] = kSleepingCall;
+      world.asleep = 1;
+    }
     return 0;
   case 0x72000601:
     CHECK(info == 0x22 && a == world.out && b == kOutBytes && world.phase && cleaned == 7);
@@ -210,7 +240,7 @@ static void woke(void *context)
 }
 static AuthService settle()
 {
-  for (unsigned i = 0; i < 10000; ++i, usleep(500)) if (state() != AuthService::starting) return state();
+  for (unsigned i = 0; i < 20000; ++i, usleep(500)) if (state() != AuthService::starting) return state();
   CHECK(!"the service hangs");
 }
 static bool answered(uint32_t *round, bool *ok, uint8_t token[16])
@@ -258,7 +288,7 @@ static void tokens()
   CHECK(start(woke, &gWakes) && start(woke, &gWakes));            // the second one changes nothing
   CHECK(settle() == AuthService::ready && world.probes == 1 && world.loaded == application());
   const Status s = status();
-  CHECK(s.step == Step::serving && s.bridges == 1 && s.imageBytes == application().size() && world.creates == 3 && sm8750_scm_bridged);
+  CHECK(s.step == Step::serving && s.bridges == 1 && s.imageBytes == application().size() && world.creates == 3 && sm8750_scm_bridged == PianoScmBridgeOn);
   CHECK(!sm8750_scm_owner && !latencyHolds);
   ask(1, true);
   ask(2, true);
@@ -322,6 +352,109 @@ static void noMemory()   // the third buffer: the first two are given back and t
   hostFailAllocation = 0;
   CHECK(start(woke, &gWakes) && settle() == AuthService::ready);
 }
+// One slot has no application, the other has it but cannot be read (or memory is short): never "missing", the next request tries again.
+static void oneSlotUnreadable()
+{
+  for (int bad : {0, 1}) {
+    const int other = 1 - bad;
+    delete gModem[other];
+    gModem[other] = new Volume({{"KEYMINT MBN", application()}});
+    gUnreadable = bad;
+    CHECK(start(woke, &gWakes) && settle() == AuthService::off && status().rc == DevauthImageRead && hostHeap == 0);
+    EVENTUALLY(gWakes == unsigned(bad + 1));
+    delete gModem[other];
+    gModem[other] = new Volume({{"DEVAUTH MBN", application()}});
+  }
+  delete gModem[1];
+  gModem[1] = new Volume({{"KEYMINT MBN", application()}});
+  gUnreadable = -1;
+  hostFailData = 3;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::ready && !hostFailData && logged("application read from modem_a"));
+}
+static void emptySlot()   // zeroes in modem_a, nothing in modem_b: both were read, so it is missing for good
+{
+  std::fill(gModem[0]->disk.begin(), gModem[0]->disk.end(), 0);
+  delete gModem[1];
+  gModem[1] = new Volume({{"KEYMINT MBN", application()}});
+  CHECK(start(woke, &gWakes) && settle() == AuthService::failed && status().rc == DevauthImageMissing && !hostSleptMs);
+}
+static void bridgesRefused()   // an answer: the old mode still holds for the others, and nothing of ours is named to the secure world
+{
+  world.enable = 1;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::failed && status().bridges == -1 && status().step == Step::bridge);
+  CHECK(world.enables == 1 && !world.creates && !world.invokes && sm8750_scm_bridged == PianoScmBridgeOff && !gIn.memory && !gRpmb.memory);
+  EVENTUALLY(hostHeap == 0);
+  CHECK(start(woke, &gWakes) && state() == AuthService::failed && world.probes == 1);
+}
+static void bridgesUnanswered()   // no answer: the others are told that the mode is not known
+{
+  world.enableX0 = 1;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::failed && status().bridges == -1 && status().abandoned == 1);
+  CHECK(!world.creates && !world.invokes && sm8750_scm_bridged == PianoScmBridgeUnknown && !sm8750_scm_owner && !latencyHolds);
+}
+
+// ---- a secure call that sleeps or never ends, and PianoA830 beside it ----
+extern "C" void gpu_Sm8750ScmInit(Sm8750Scm *, const Sm8750ScmOps *);
+extern "C" void gpu_Sm8750ScmWaitqIrq(void *);
+static Sm8750Scm gGpu;
+static PIANO_SCM_KERNEL_LOCK(gGpuLock, PianoScmTagA830, "PianoA830");
+static const Sm8750ScmOps kGpuOps = {&gGpu, hostSmc, nowUs, sleepUs, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+// The GPU's secure call at a wake: how long it waits for the lock, in ms.
+static uint32_t gpuCall()
+{
+  gGpuLock.lock.max_wait_ms = 0;
+  CHECK(piano_scm_kernel_take(&gGpuLock) == PianoScmLockOk);
+  CHECK(sm8750_scm_owner == PianoScmTagA830);
+  usleep(2000);   // no call of ours may run meanwhile: hostSmc checks the owner
+  piano_scm_kernel_give(&gGpuLock);
+  return gGpuLock.lock.max_wait_ms;
+}
+static void sleepingCall()   // a load that sleeps: the lock is free, and the wake that PianoA830's handler fetches ends the sleep
+{
+  gpu_Sm8750ScmInit(&gGpu, &kGpuOps);
+  world.sleepInvoke = 5;
+  CHECK(start(woke, &gWakes));
+  EVENTUALLY(world.asleep == 1 && !sm8750_scm_owner);
+  CHECK(gpuCall() == 0 && world.asleep == 1 && state() == AuthService::starting);
+  world.handlerFirst = true;   // the interrupt: the handler gets the wake, not a poll of the keyboard's
+  world.wake = Sm8750ScmWakeOne;
+  gpu_Sm8750ScmWaitqIrq(&gGpu);
+  CHECK(gGpu.wakes[kSleepQueue] == 1);
+  CHECK(settle() == AuthService::ready && world.resumed == 1 && status().queues == 2 && !status().abandoned);
+  ask(1, true);
+  EVENTUALLY(status().parked == 1);
+}
+static void lostWakeOf(uint32_t queues)
+{
+  world.queues = queues;
+  world.sleepInvoke = 5;
+  CHECK(start(woke, &gWakes));
+  EVENTUALLY(world.asleep == 1);
+  const uint32_t waited = gpuCall();
+  CHECK(queues >= 2 ? waited == 0 : waited > 100 && waited < 2 * kCallLimitUs / 1000);
+  CHECK(settle() == AuthService::failed && status().step == Step::load && status().failedStep == 5 && status().scm == -ETIMEDOUT);
+  CHECK(status().abandoned == 1 && status().parked == 1 && world.invokes == 5 && !world.resumed && logged("given up"));
+  CHECK(!sm8750_scm_owner && !latencyHolds && gIn.memory && gOut.memory && gRpmb.memory && gIn.memory->prepared == 1);
+  CHECK(start(woke, &gWakes) && state() == AuthService::failed && world.probes == 1);   // no further attempt
+  CHECK(gpuCall() == 0);
+}
+static void lostWake() { lostWakeOf(2); }
+static void lostWakeOneQueue() { lostWakeOf(1); }   // the lock is held then, but not for ever
+static void stuckCall()   // INTERRUPTED for ever: the same
+{
+  world.stuckInvoke = 6;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::ready);
+  uint8_t challenge[16] = {1}, got[16];
+  uint32_t round;
+  bool ok = true;
+  CHECK(submit(9, kUid, challenge));
+  EVENTUALLY(world.invokes == 6);
+  gpuCall();
+  CHECK(answered(&round, &ok, got) && !ok && zero(got, 16));
+  EVENTUALLY(state() == AuthService::failed);
+  CHECK(status().abandoned == 1 && status().scm == -ETIMEDOUT && !sm8750_scm_owner && gIn.memory && gpuCall() == 0);
+  nothingSecret();
+}
 static void bridgeRefused()   // one buffer refused: no object call may name it, and no buffer goes back to the system
 {
   world.refuseBridge = 2;
@@ -353,7 +486,9 @@ int main()
   static const struct { const char *name; void (*run)(); } cases[] = {
       {"tokens", tokens}, {"the second partition", secondPartition}, {"no SHM bridges", noBridges}, {"late disk", readErrors},
       {"dead disk, then a new start", readErrorsForLong}, {"no application", noApplication}, {"no object calls", noObjectCalls},
-      {"no memory, then a new start", noMemory}, {"a bridge refused", bridgeRefused}, {"load fails", loadFails},
+      {"no memory, then a new start", noMemory}, {"a bridge refused", bridgeRefused}, {"one slot unreadable", oneSlotUnreadable}, {"an empty slot", emptySlot},
+      {"bridges refused", bridgesRefused}, {"no answer to the bridge enable", bridgesUnanswered}, {"a call that sleeps", sleepingCall},
+      {"a lost wake", lostWake}, {"a lost wake, one queue", lostWakeOneQueue}, {"a call that never ends", stuckCall}, {"load fails", loadFails},
       {"token call fails", tokenCallFails}};
   unsigned failed = 0;
   for (const auto &c : cases) {

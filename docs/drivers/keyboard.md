@@ -439,6 +439,10 @@ not in this repository or in a build, and nothing is taken out of it.
 Limits kept: RPMB writes are answered with an error and counted, and NativeUfs sends only a counter read or a data read whoever asks; no
 partition is written; the UID, the challenge and the token are wiped after use and never logged.
 
+No secure call may hold up the tablet for the keyboard's sake: each has 5 s (HyperOS needs 1.1 s for the load and both answers together,
+*stock*), and while one sleeps in a wait queue other drivers' secure calls go on (`docs/scm-lock.md`). After a call that did not end the
+service stays off until the next restart and its buffers stay wired. "No application" is final only when every modem partition was read.
+
 Risks to watch on a tablet: SHM bridges are switched on for the whole system at the first request, so the audio heap and the CDSP's
 global-sync call must still work after it; an RPMB command that never completes is handled as a lost disk command.
 
@@ -448,4 +452,5 @@ When a cover stops typing, `sysctl machdep.piano_keyboard_auth` (also in the fee
 |---|---|
 | `unanswered` 8 or more, `key_s` large, `accel_s` small | locked for want of a token: `service`, `step`, `rc`, `failed_step`, `result`, `scm` say why there was none |
 | `tokens` 1 or more, `unanswered` 0, `key_s` large, `accel_s` small | the token did not help: a different fault |
+| `abandoned` 1 | a secure call did not end in 5 s; `parked` 1 or more: it slept in a wait queue whose wake never came; `queues` is what the firmware tells |
 | `accel_s` large too, or `running=0` | the MCU or the link is silent: power, hall or I2C |

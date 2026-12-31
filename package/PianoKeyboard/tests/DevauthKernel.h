@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // What ../PianoDevauth.cpp uses of the kernel, for devauth_service_host.cpp: threads and locks are pthreads, a contiguous buffer has a
-// made-up physical address the test can look up, and time passes a hundred times faster in IOSleep.
+// made-up physical address the test can look up, and time passes kHostSpeed times faster.
 #ifndef DEVAUTH_KERNEL_H
 #define DEVAUTH_KERNEL_H
 #include <pthread.h>
@@ -16,9 +16,10 @@
 #include <strings.h>
 #include <unistd.h>
 
+constexpr unsigned kHostSpeed = 20;
 void hostLog(const char *line);
 void hostToPoc(const void *start, size_t length);
-extern std::atomic<unsigned> hostSleptMs, hostAllocations, hostFailAllocation;   // hostFailAllocation: the 1-based contiguous allocation that fails
+extern std::atomic<unsigned> hostSleptMs, hostAllocations, hostFailAllocation, hostFailData;   // hostFailData: IOMallocData calls still to fail; hostFailAllocation: the 1-based contiguous allocation that fails
 extern std::atomic<long> hostHeap;                                  // bytes of IOMalloc not given back
 
 __attribute__((format(printf, 1, 2))) inline void IOLog(const char *fmt, ...)
@@ -30,13 +31,13 @@ __attribute__((format(printf, 1, 2))) inline void IOLog(const char *fmt, ...)
   va_end(ap);
   hostLog(line);
 }
-inline void IOSleep(unsigned ms) { hostSleptMs += ms; usleep(ms * 10); }
+inline void IOSleep(unsigned ms) { hostSleptMs += ms; usleep(ms * 1000 / kHostSpeed); }
 inline void IODelay(unsigned) {}
 inline uint64_t hostTime()
 {
   timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
-  return uint64_t(t.tv_sec) * 1000000000 + uint64_t(t.tv_nsec);
+  return (uint64_t(t.tv_sec) * 1000000000 + uint64_t(t.tv_nsec)) * kHostSpeed;
 }
 #define mach_absolute_time hostTime
 inline void hostNanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
@@ -46,7 +47,8 @@ inline void *hostAlloc(size_t n) { hostHeap += long(n); return calloc(1, n); }
 inline void hostFree(void *p, size_t n) { hostHeap -= long(n); free(p); }
 #define IOMallocType(T) static_cast<T *>(hostAlloc(sizeof(T)))
 #define IOFreeType(p, T) hostFree(p, sizeof(T))
-#define IOMallocData hostAlloc
+inline void *hostAllocData(size_t n) { if (hostFailData) { --hostFailData; return nullptr; } return hostAlloc(n); }
+#define IOMallocData hostAllocData
 #define IOFreeData hostFree
 
 struct IOLock { pthread_mutex_t mutex; pthread_cond_t event; };

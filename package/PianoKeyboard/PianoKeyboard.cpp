@@ -336,12 +336,13 @@ unsigned authText(const AuthLog &a, uint64_t now, char *out, size_t size)
   const int n = snprintf(out, size,
       "auth=%u cover=%u running=%u attached_s=%d requests=%u first=%u unanswered=%u last_value=%#x request_s=%d inits=%u challenges=%u "
       "tokens=%u failed=%u stale=%u stage=\"%s\" token_s=%d keys=%u key_s=%d touches=%u accel=%u accel_s=%d service=\"%s\" step=%s rc=%d "
-      "failed_step=%u result=%d scm=%d bridges=%d image=%u callbacks=%u rpmb_reads=%u rpmb_writes_refused=%u rpmb_errors=%u token_ms=%u",
+      "failed_step=%u result=%d scm=%d bridges=%d image=%u callbacks=%u rpmb_reads=%u rpmb_writes_refused=%u rpmb_errors=%u token_ms=%u "
+      "queues=%u parked=%u abandoned=%u",
       a.on, a.attached, a.running, ageS(now, a.attachMs), a.count.requests, a.count.first, a.count.unanswered, a.lastValue,
       ageS(now, a.requestMs), a.count.inits, a.count.challenges, a.count.tokens, a.count.failed, a.count.stale, authStageName(a.stage),
       ageS(now, a.tokenMs), a.keys, ageS(now, a.keyMs), a.touches, a.accel, ageS(now, a.accelMs), authServiceName(d.state),
       pianodevauth::stepName(d.step), d.rc, d.failedStep, d.result, d.scm, d.bridges, d.imageBytes, d.callbacks, d.rpmbReads, d.rpmbWrites,
-      d.rpmbErrors, d.lastMs);
+      d.rpmbErrors, d.lastMs, d.queues, d.parked, d.abandoned);
   return n < 0 ? 0 : size_t(n) < size ? unsigned(n) : unsigned(size - 1);
 }
 
@@ -351,7 +352,7 @@ int sysctlAuth(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   IOLockLock(gAuthLogLock);
   const AuthLog a = gAuthLog;
   IOLockUnlock(gAuthLogLock);
-  char text[800];
+  char text[900];
   const unsigned n = authText(a, nowMs(), text, sizeof text);
   return SYSCTL_OUT(req, text, n + 1);
 }
