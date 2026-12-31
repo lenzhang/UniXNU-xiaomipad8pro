@@ -131,7 +131,7 @@ static void callers() {
         for (bool password : {false, true}) {
             CHECK(mayAsk(Ask::Enroll, monitor, console, password) == (console && password));
             CHECK(mayAsk(Ask::Delete, monitor, console, password) == console);
-            for (const PeerRights &r : {window, peerRights(501, "/tmp/PianoMonitor"), peerRights(501, "/Users/x/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor")})
+            for (const PeerRights &r : {window, peerRights(501, "/tmp/PianoMonitor"), peerRights(501, "/Volumes/x/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor")})
                 CHECK(!mayAsk(Ask::Enroll, r, console, password) && !mayAsk(Ask::Delete, r, console, password));
         }
     CHECK(mayAsk(Ask::Delete, peerRights(0, "/bin/sh"), false, false) && !mayAsk(Ask::Enroll, peerRights(0, "/bin/sh"), true, true));

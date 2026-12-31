@@ -77,8 +77,8 @@ import SwiftUI
 
     file("scene", "two")
     model.start(); model.record(password: Array(secret.utf8))
-    await until(6, "two people") { model.problem != nil }
-    check(model.step == .recording, "it goes on when one of them leaves")
+    await until(6, "somebody else") { model.problem != nil }
+    check(model.step == .recording, "it goes on: the first one can come back")
     model.cancel()
     await until(2, "off") { !cameraRuns() }
     file("scene", "broken")

@@ -58,7 +58,7 @@ int main(int, char **argv) {
         else if (scene == "nobody") look(0, Look::None);
         else if (scene == "away") look(0, Look::Turned);
         else if (scene == "slow") { if (i > 20) look(0); }
-        else if (scene == "two") look(i & 1), preview();   // two people take turns
+        else if (scene == "two") look(i > 5), preview();   // somebody else takes over
         else if (scene == "enroll") look(0), preview();
         usleep(33000);
     }
