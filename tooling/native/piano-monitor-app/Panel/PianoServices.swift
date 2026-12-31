@@ -52,6 +52,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   // The flight recorder writes to this tablet only; the feedback window is the one place that sends (Feedback/).
   let recorder = PianoLogRecorder()
   lazy var feedbackWindow = PianoFeedbackWindow(recorder: recorder)
+  lazy var touchLockWindow = PianoTouchLockWindow()
   lazy var onboardingController = PianoOnboardingWindowController(store: controlCenterStore)
   var forceInitialOnboardingStep: PianoOnboardingStep? = nil
 
@@ -88,6 +89,11 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     }
     controlCenterStore.onReportProblem = { [weak self] in
       self?.presentFeedback()
+    }
+    controlCenterStore.onOpenTouchLock = { [weak self] method in
+      guard let self else { return }
+      self.touchLockWindow.model.onChange = { [weak self] in self?.controlCenterStore.refreshUnlockStatusAsync() }
+      self.touchLockWindow.present(method.flatMap(PianoTouchLockModel.Method.init))
     }
     controlCenterStore.onStateMutated = { [weak self] in
       self?.monitor.onSample?()

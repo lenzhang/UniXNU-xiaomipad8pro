@@ -17,16 +17,20 @@ endpoint=$(tr -d '[:space:]' < "$root/tooling/feedback/endpoint")
 printf 'let kPianoFeedbackEndpoint = "%s"\n' "$endpoint" > "$objects/PianoFeedbackEndpoint.swift"
 for name in Registry Prefs Profile SystemMetrics Controls BootSwitch UpdateChecker MenuBarRenderer StatusPopoverView main; do
   files+=("$objects/$name.o")
-  xcrun clang -target arm64e-apple-macos14.0 -O2 -fobjc-arc -fblocks -fmodules -Wall -Wextra \
+  xcrun clang -target arm64e-apple-macos26.0 -O2 -fobjc-arc -fblocks -fmodules -Wall -Wextra \
     -c "$panel/$name.m" -o "$objects/$name.o"
 done
-xcrun swiftc -j 2 -O -target arm64e-apple-macos14.0 -enable-bare-slash-regex \
+files+=("$objects/PianoTouchLockClient.o")
+xcrun clang++ -target arm64e-apple-macos26.0 -O2 -std=c++17 -fobjc-arc -Wall -Wextra \
+  -c "$monitor/TouchLock/PianoTouchLockClient.mm" -o "$objects/PianoTouchLockClient.o"
+xcrun swiftc -j 2 -O -target arm64e-apple-macos26.0 -enable-bare-slash-regex \
   -import-objc-header "$panel/PianoPanel.h" "$monitor/"{PianoMonitorApp,MonitorCore,LoginItems}.swift \
   "$panel/"{PanelBoot,PianoServices,PianoActions,PianoControlCenterCore,PianoLiquidGlassControlCenter}.swift \
   "$monitor/Onboarding/"{PianoOnboardingCore,PianoOnboardingAnimations,PianoOnboardingViews}.swift \
   "$monitor/Feedback/"{PianoLogSanitizer,PianoDiagCore,PianoLogRecorder,PianoFeedbackClient,PianoFeedbackView}.swift "$objects/PianoFeedbackEndpoint.swift" \
+  "$monitor/TouchLock/"{PianoTouchLockModel,PianoTouchLockView}.swift "$monitor/../piano-unlock/Plugin/"{PianoLockScreenPolicyCore,PianoPatternGridView,PianoPinPadView}.swift \
   "$monitor/../piano-torch/"{TorchCommands,TorchPanel}.swift "$startup/"{BootFlagBridge,BootTargetProbe}.swift "${files[@]}" \
-  -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework CoreServices -framework QuartzCore \
+  -lc++ -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework CoreServices -framework QuartzCore \
   -framework ApplicationServices -framework IOKit -framework ServiceManagement -framework SystemConfiguration \
   -o "$app/Contents/MacOS/PianoMonitor"
 cp "$panel/AppIcon.icns" "$panel/status-profile.json5" "$panel/xiaohongshu-avatar.png" "$panel/follow-xiaohongshu.png" "$resources/"
@@ -40,4 +44,4 @@ fi
 for locale in en zh-Hans; do
   cp "$panel/$locale.lproj/Localizable.strings" "$resources/$locale.lproj/"
 done
-cat "$panel/NOTICE.full-panelui-1227.md" "$panel/LICENSE" > "$resources/NOTICE"
+cat "$panel/NOTICE.full-panelui-1227.md" "$monitor/../piano-unlock/NOTICE" "$panel/LICENSE" > "$resources/NOTICE"

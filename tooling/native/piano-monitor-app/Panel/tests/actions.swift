@@ -233,6 +233,14 @@ struct Actions {
     cc.toggleSmoothFirst()
     precondition(!cc.smoothFirstOn && opened == 1 && dismissed == 1)
     print("PASS Smoothness First on, changed elsewhere, refused")
+    // Touch Lock: the tile and the guide open the app's own window, the guide at the method it shows
+    var opens: [String?] = []
+    cc.onOpenTouchLock = { opens.append($0) }
+    cc.openTouchUnlockSettings()
+    cc.openTouchUnlockSettings(preferredMode: "pattern")
+    precondition(opens == [nil, "pattern"] && dismissed == 3)
+    precondition(PianoTouchLockModel.Method(rawValue: "pin") == .pin && PianoTouchLockModel.Method(rawValue: "pattern") == .pattern)
+    print("PASS Touch Lock opens the app's own window")
     // Check for updates: the button shows where the check is, and only a check the user asked for is said aloud
     var said: [String] = [], asked = 0
     cc.say = { said.append($0.title) }

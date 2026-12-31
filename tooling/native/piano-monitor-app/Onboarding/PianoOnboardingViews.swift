@@ -1031,7 +1031,7 @@ private struct PianoUnlockStepView: View {
       HStack(spacing: 16) {
         // Numeric PIN Card
         Button {
-          PianoUnlockBridge.openSettings(preferredMode: "pin")
+          store.openTouchUnlockSettings(preferredMode: "pin")
           onFeedback(
             PianoL10n.s(en: "Opening PIN Unlock Setup", zh: "已打开 PIN 锁屏设置"),
             PianoL10n.s(en: "Supports 4- or 6-digit large touch keys", zh: "支持 4 位或 6 位防误触大按键")
@@ -1079,7 +1079,7 @@ private struct PianoUnlockStepView: View {
 
         // 3x3 Pattern Card
         Button {
-          PianoUnlockBridge.openSettings(preferredMode: "pattern")
+          store.openTouchUnlockSettings(preferredMode: "pattern")
           onFeedback(
             PianoL10n.s(en: "Opening Pattern Unlock Setup", zh: "已打开九宫格手势设置"),
             PianoL10n.s(en: "Unlock smoothly with one swipe", zh: "连点成线，一滑解锁")

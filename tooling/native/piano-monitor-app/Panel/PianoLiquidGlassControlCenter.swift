@@ -210,6 +210,7 @@ final class PianoControlCenterStore: ObservableObject {
   var onReplayOnboarding: (() -> Void)?
   var onCheckWirelessOTA: (() -> Void)?
   var onReportProblem: (() -> Void)?
+  var onOpenTouchLock: ((String?) -> Void)?   // "pin" or "pattern": straight to its setup
   var onDismissPopover: (() -> Void)?
   var onStateMutated: (() -> Void)?
 
@@ -424,7 +425,7 @@ final class PianoControlCenterStore: ObservableObject {
 
   func openTouchUnlockSettings(preferredMode: String? = nil) {
     onDismissPopover?()
-    PianoUnlockBridge.openSettings(preferredMode: preferredMode)
+    onOpenTouchLock?(preferredMode)
   }
 
   func selectRefreshPreset(_ preset: PianoRefreshPreset, showHUD: Bool = true) {

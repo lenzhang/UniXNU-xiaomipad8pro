@@ -8,6 +8,7 @@
 #import "PanelLayout.h"
 #import "UpdateChecker.h"
 #import "../../piano-torch/piano-torch-client.h"
+#import "../TouchLock/PianoTouchLockClient.h"
 
 NS_ASSUME_NONNULL_BEGIN
 @protocol PianoPanelServices <NSObject>

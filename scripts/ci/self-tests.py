@@ -98,6 +98,7 @@ ESTIMATED_SECONDS = {
     'tooling/native/piano-usbnet-address/test_piano_usbnet_address.py': 55,
     'tooling/native/piano-monitor-app/Feedback/tests/run-feedback-host.sh': 40,
     'tooling/native/piano-monitor-app/tests/run-monitor-app-host.sh': 55,
+    'tooling/native/piano-monitor-app/TouchLock/tests/run-touchlock-host.sh': 13,
     'tooling/native/piano-monitor-app/test-smappservice-association.py': 20,
     'tooling/pool/test-pool-device.sh': 52,
     'tooling/native/test-usb-console-wait.py': 1,

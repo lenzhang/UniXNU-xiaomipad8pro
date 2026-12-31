@@ -453,13 +453,6 @@ public enum PianoUnlockBridge {
     "/Library/Preferences/com.unixnu.piano-unlock.plist",
     "/Library/Preferences/org.unixnu.piano-unlock.plist",
   ]
-  public static let appCandidates = [
-    "/Applications/PianoUnlock.app",
-    "/Applications/PianoUnlockSettings.app",
-  ]
-  public static let prefPaneCandidates = [
-    "/Library/PreferencePanes/PianoUnlock.prefPane",
-  ]
   public static let daemonCandidates = [
     "/usr/local/libexec/piano-unlockd",
     "/usr/local/libexec/piano-unlock",
@@ -467,7 +460,7 @@ public enum PianoUnlockBridge {
   ]
 
   public static func isInstalled(fileManager fm: FileManager = .default) -> Bool {
-    for p in appCandidates + prefPaneCandidates + daemonCandidates + socketPaths {
+    for p in daemonCandidates + socketPaths {
       if Darwin.access(p, F_OK) == 0 || fm.fileExists(atPath: p) { return true }
     }
     return false
@@ -547,27 +540,6 @@ public enum PianoUnlockBridge {
       }
     }
     return PianoUnlockSnapshot(installed: installed)
-  }
-
-  @MainActor
-  public static func openSettings(preferredMode: String? = nil) {
-    let fm = FileManager.default
-    for appPath in appCandidates where fm.fileExists(atPath: appPath) {
-      let cfg = NSWorkspace.OpenConfiguration()
-      cfg.activates = true
-      if let mode = preferredMode {
-        cfg.arguments = ["--mode", mode]
-      }
-      NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: cfg, completionHandler: nil)
-      return
-    }
-    for panePath in prefPaneCandidates where fm.fileExists(atPath: panePath) {
-      NSWorkspace.shared.open(URL(fileURLWithPath: panePath))
-      return
-    }
-    if let url = URL(string: "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension") {
-      NSWorkspace.shared.open(url)
-    }
   }
 }
 

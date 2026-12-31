@@ -194,7 +194,7 @@ struct PianoFeedbackView: View {
     HStack(spacing: 10) {
       if model.recording, let start = model.recordedFrom {
         Image(systemName: "record.circle").foregroundStyle(.red)
-        Text(PianoL10n.s(en: "Recording: make the problem happen now", zh: "正在录制，请现在重现问题")) + Text("  ") + Text(start, style: .timer).monospacedDigit()
+        Text("\(PianoL10n.s(en: "Recording: make the problem happen now", zh: "正在录制，请现在重现问题"))  \(Text(start, style: .timer).monospacedDigit())")
         Spacer()
         Button(PianoL10n.s(en: "Stop", zh: "结束录制")) { model.stopRecording() }
       } else if let start = model.recordedFrom, let end = model.recordedTo {

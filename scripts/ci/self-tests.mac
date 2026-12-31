@@ -56,6 +56,7 @@ tooling/native/piano-mic-check/test_mic_gate.py  # function names with /bin/sh a
 tooling/native/piano-mic-probe/tests/test-mic-analysis.py  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-monitor-app/test-smappservice-association.py  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-monitor-app/Feedback/tests/run-feedback-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
+tooling/native/piano-monitor-app/TouchLock/tests/run-touchlock-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-monitor-app/tests/run-monitor-app-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-osk/tests/run-osk-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-unlock/tests/run-unlock-host.sh  # Apple's toolchain (xcrun, arm64e Mach-O and SwiftUI)
