@@ -1418,15 +1418,17 @@ int presentTimingSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req
   const auto get = [](const uint64_t &counter) {
     return static_cast<unsigned long long>(__atomic_load_n(&counter, __ATOMIC_RELAXED));
   };
-  char report[512];
+  char report[1024];
   const int n = snprintf(report, sizeof report,
       "late_vsyncs_0/1/2/3/4+=%llu/%llu/%llu/%llu/%llu latch_timeouts=%llu "
       "fence_to_flush_us_<100/250/500/1000/2000/4000/8000/overflow=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "
-      "irq_wait_timeouts=%llu irq_missed_edge_waits=%llu",
+      "irq_wait_timeouts=%llu irq_missed_edge_waits=%llu "
+      "fast=%u tlb_whole=%llu tlb_by_page=%llu tlb_us=%llu tlb_max_us=%llu",
       get(timing.late[0]), get(timing.late[1]), get(timing.late[2]), get(timing.late[3]), get(timing.late[4]),
       get(timing.latchTimeouts), get(timing.fenceToFlush[0]), get(timing.fenceToFlush[1]), get(timing.fenceToFlush[2]),
       get(timing.fenceToFlush[3]), get(timing.fenceToFlush[4]), get(timing.fenceToFlush[5]), get(timing.fenceToFlush[6]),
-      get(timing.fenceToFlush[7]), get(gFlipper.irqWaitTimeouts), get(gFlipper.irqMissedEdges));
+      get(timing.fenceToFlush[7]), get(gFlipper.irqWaitTimeouts), get(gFlipper.irqMissedEdges),
+      gFlipper.cfg.fast, get(gFlipper.st.tlbWhole), get(gFlipper.st.tlbPages), get(gFlipper.st.tlbUs), get(gFlipper.st.tlbMaxUs));
   return SYSCTL_OUT(req, report, n + 1);
 }
 
@@ -1496,6 +1498,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (cfg.watchS > 3600) cfg.watchS = 3600;
   cfg.cadenceS = bootArg("piano-dpu-cadence", 0);
   if (cfg.cadenceS > 3600) cfg.cadenceS = 3600;
+  cfg.fast = bootArg("piano-dpu-fast", flip::kFastAll) & flip::kFastAll;
   cfg.dpHoldsScanout = externalScanning;
   registerFlipRing();
   stage(6, "B1b: zero-copy flips (docs/drivers/dpu.md section 8)");

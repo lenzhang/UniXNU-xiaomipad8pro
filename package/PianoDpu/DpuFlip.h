@@ -340,6 +340,13 @@ bool splashIdentity(const SmmuBank &b, Load64 load64, unsigned *walks, uint64_t 
 }
 
 // --------------------------------------------------------------------------------------------------------------- the engine
+// piano-dpu-fast's bits.
+constexpr uint32_t kFastTlb = 1;      // a window's whole range leaves the TLB with one TLBIALL instead of a store per page
+constexpr uint32_t kFastAll = kFastTlb;
+// Each SMMU store goes through the trap path (~10 us on piano, 2026-12-30: 72 ms for a panel's 6.9k pages, the same for a map and an
+// unmap). A cursor window's few pages stay by address.
+constexpr unsigned kTlbAllPages = 64;
+
 struct Config {
   bool irq = true;            // piano-dpu-irq: the vsync interrupt (else CTL_FLUSH polled every ~1 ms)
   bool directScanout = false;
@@ -356,6 +363,8 @@ struct Config {
   uint32_t detailFlips = 8;   // flips logged one by one
   uint32_t cadenceS = 0;      // piano-dpu-cadence=S (default 0 off): a "cadence N:" line every S s of flips (DpuCadence.h)
   bool latch2Stage = false;   // piano-dpu-latch-2stage=1: adaptive polling when the vsync IRQ is unavailable
+  // piano-dpu-fast (bits, kFast*; 0: the paths as they were): the cheaper ways of the same proofs, each on its own.
+  uint32_t fast = 0;
   // The external output scans (DpuFlip.cpp): its frames and the panel's share the bank, so several faults at once name no one read.
   bool (*dpHoldsScanout)() = nullptr;
   // A frame the hardware did not take (Recovery below; fixed policy, not a boot argument). missStreak drops in a row, the last one
@@ -473,6 +482,8 @@ struct Stats {
   // cleanRenewed: a mapped window whose attributes changed (another generation); cleanCheckUs: the mode, the generation, the walk
   uint64_t cleanSkips = 0, cleanInits = 0, cleanRenewed = 0, cleanFailures = 0, cleanCheckUs = 0;
   uint64_t cleanFull = 0, cleanUnderruns = 0;
+  // A window's map or unmap in the TLB (Flipper::syncPrimarySlot): with one TLBIALL, or a store per page; the time of both.
+  uint64_t tlbWhole = 0, tlbPages = 0, tlbUs = 0, tlbMaxUs = 0;
   uint64_t cleanReasons[unsigned(CleanReason::count)] = {};
   // Per-frame recovery (Recovery): frames dropped for a latch that did not come (cursorDrops of them the cursor's own requests),
   // frames that latched with an underrun and stayed, the settle attempts that latched and that did not, the give-ups and the re-arms.
@@ -3434,13 +3445,25 @@ class Flipper {
     void barrier() { hw.barrier(); }
     void delayUs(uint32_t us) { hw.delayUs(us); }
   };
+  // Invalidating more than the range is always right (the next fetch walks again) and is acknowledged by the same TLBSYNC. The
+  // external output's fetches share the bank: while it scans, its entries are left alone.
+  bool wholeTlb(unsigned count) const
+  {
+    return !sharedContext || ((cfg.fast & kFastTlb) && count >= kTlbAllPages && !(cfg.dpHoldsScanout && cfg.dpHoldsScanout()));
+  }
   bool syncPrimarySlot(SmmuIo &io, unsigned slot, unsigned count)
   {
     bool synced = false;
+    const bool whole = wholeTlb(count);
+    const uint64_t from = hw.nowUs();
     hw.withTlbLock([&] {
-      synced = sharedContext ? smmu::invalidateLeaves(io, plan, smmu::windowIova(slot), count + smmu::kGuardPages)
-                             : smmu::tlbSync(io, plan.cb);
+      synced = whole ? smmu::tlbSync(io, plan.cb)
+                     : smmu::invalidateLeaves(io, plan, smmu::windowIova(slot), count + smmu::kGuardPages);
     });
+    const uint64_t us = hw.nowUs() - from;
+    ++(whole ? st.tlbWhole : st.tlbPages);   // under the transaction lock, as every count here
+    st.tlbUs += us;
+    if (us > st.tlbMaxUs) st.tlbMaxUs = us;
     return synced;
   }
   static const char *routeName(Route r)

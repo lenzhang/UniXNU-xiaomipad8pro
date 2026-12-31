@@ -579,7 +579,12 @@ struct HostHw {
     ++reads;
     return smmu.rd(off);
   }
-  void smmuWr(uint32_t off, uint32_t v) { smmu.wr(off, v); }
+  uint32_t smmuStoreUs = 0;   // the trap path of each SMMU store
+  void smmuWr(uint32_t off, uint32_t v)
+  {
+    smmu.wr(off, v);
+    now += smmuStoreUs;
+  }
   void smmuWr64(uint32_t off, uint64_t value)
   {
     const uint64_t page = value & ((1ull << 44) - 1);
@@ -587,6 +592,7 @@ struct HostHw {
     CHECK(page >= (sm::kWindowBase >> 12) && page < (sm::windowIova(sm::kSlots + sm::kCursorSlots) >> 12));
     smmu.tlb.erase(page);
     ++leafInvalidations;
+    now += smmuStoreUs;
   }
   uint64_t nowUs() { return now; }
   void tick()   // one frame start: the DPU, then the interrupt when live
@@ -3705,6 +3711,62 @@ static void testSharedBankPrimaryRecovery()
     CHECK(offset == cb + sm::kTlbSync && value == UINT32_MAX);
 }
 
+// piano-dpu-fast bit 0: a panel window in the shared bank. 6.9k stores through the trap path were 72 ms at every map and every unmap
+// (Codex's frames of 2026-12-30); one TLBIALL leaves no more of the window behind, and the external output's pages stay by address.
+static void testWholeTlb()
+{
+  static bool external;
+  uint64_t spent[2] = {};
+  for (const uint32_t fast : {0u, kFastTlb}) {
+    external = false;
+    Rig r;
+    CHECK(r.ready());
+    r.f.cfg.fast = fast;
+    r.f.cfg.dpHoldsScanout = [] { return external; };
+    r.f.sharedContext = r.hw.sharedSmmu = true;
+    r.hw.smmuStoreUs = 10;
+    const uint64_t dpPage = pianodpu::external::kSurfaces.iova(0) >> 12;
+    r.smmu.tlb[dpPage] = 0x8c1000;
+    FakeSurface surface(0x8c3000000ull, kSplashStride * kPanelHeight);
+    const auto count = unsigned(surface.pages.size()) + sm::kGuardPages;
+    unsigned s = 0;
+    const char *why = nullptr;
+    const auto stale = [&] {
+      for (unsigned i = 0; i < count; ++i)
+        if (r.smmu.tlb.count((sm::slotIova(s) >> 12) + i)) return true;
+      return false;
+    };
+    const auto poison = [&] { for (unsigned i = 0; i < count; ++i) r.smmu.tlb[(sm::slotIova(s) >> 12) + i] = 0xbad; };
+    for (size_t i = 0; i < surface.pages.size(); ++i) r.f.pages[i] = surface.pages[i];
+    r.f.slots.slot[s].pages = unsigned(surface.pages.size());
+    poison();
+    const uint64_t from = r.hw.now;
+    CHECK(r.f.mapPages(s, unsigned(surface.pages.size()), &why) && !stale());
+    spent[fast != 0] = r.hw.now - from;
+    poison();
+    CHECK(r.f.unmap(s) && !stale());
+    CHECK(r.hw.leafInvalidations == (fast ? 0 : 2 * count));
+    CHECK(r.f.st.tlbWhole == (fast ? 2u : 0u) && r.f.st.tlbPages == (fast ? 0u : 2u));
+    CHECK(r.smmu.tlb.count(dpPage) == !fast);
+    if (!fast) continue;
+    // While the external output scans, its entries stay: by address, as the driver was.
+    external = true;
+    r.smmu.tlb[dpPage] = 0x8c1000;
+    r.hw.leafInvalidations = 0;
+    poison();
+    CHECK(r.f.mapPages(s, unsigned(surface.pages.size()), &why) && !stale() && r.hw.leafInvalidations == count && r.smmu.tlb.count(dpPage));
+    external = false;
+    // A sync that is not acknowledged is a failure on either way: the window keeps its pin.
+    r.smmu.syncStuck = true;
+    CHECK(!r.f.unmap(s));
+    r.smmu.syncStuck = false;
+    // A cursor window's few pages go by address.
+    r.hw.leafInvalidations = 0;
+    CHECK(r.f.mapPages(s, kTlbAllPages - 1, &why) && r.hw.leafInvalidations == kTlbAllPages - 1 + sm::kGuardPages);
+  }
+  CHECK(spent[0] > 60000 && spent[1] < 1000);
+}
+
 static uint64_t cursorStagePa(unsigned side)
 {
   return kMdp + kLmBase + side * kLmStride + lmStage(overlay::kCursorStage);
@@ -6737,6 +6799,7 @@ int main(int argc, char **argv)
   testDirectHeldLease();
   testDirectSyncLost();
   testSharedBankPrimaryRecovery();
+  testWholeTlb();
   testDirectCursor();
   testCursorGeometry();
   testCursorPositionOnly();
