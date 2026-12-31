@@ -30,9 +30,9 @@ static void testSchema()
     unsigned count = 9, flags = 9;
     char name[64];
     std::memset(name, 'x', sizeof name);
-    CHECK(enumerate(0, &count, name, &flags) && count == 5 && flags == 0 && !std::strcmp(name, "Presentation_time"));
+    CHECK(enumerate(0, &count, name, &flags) && count == 6 && flags == 0 && !std::strcmp(name, "Presentation_time"));
     CHECK(enumerate(1, &count, name, &flags) && !std::strcmp(name, "Presentation_delta"));
-    CHECK(!enumerate(5, &count, name, &flags) && count == 5 && name[0] == 0);
+    CHECK(!enumerate(6, &count, name, &flags) && count == 6 && name[0] == 0);
     CHECK(!enumerate(0, nullptr, name, &flags) && !enumerate(0, &count, nullptr, &flags) && !enumerate(0, &count, name, nullptr));
 
 }
@@ -58,31 +58,31 @@ static void testHandoff()
 static void testRelbufInfo()
 {
     constexpr uint64_t presented = 0x1234567890ull, requested = 0xfedcba9876ull, latch = 0x9034567890ull;
-    const char *names[] = {"Presentation_time", "Presentation_delta", "Requested_presentation", "Flags", "CA_mode"};
-    for (unsigned index = 0; index < 6; ++index) {
+    const char *names[] = {"Presentation_time", "Presentation_delta", "Requested_presentation", "Flags", "CA_mode", "Min_FrameTime"};
+    for (unsigned index = 0; index < 7; ++index) {
         unsigned count = 0, flags = 9;
         char name[64];
         std::memset(name, 'x', sizeof name);
-        CHECK(enumerate(index, &count, name, &flags) == (index < 5));
-        CHECK(count == 5 && flags == 0);
+        CHECK(enumerate(index, &count, name, &flags) == (index < 6));
+        CHECK(count == 6 && flags == 0);
         char expected[64] = {};
-        if (index < 5)
+        if (index < 6)
             std::strcpy(expected, names[index]);
         CHECK(std::memcmp(name, expected, sizeof name) == 0);
     }
-    for (unsigned mask = 0; mask < 32; ++mask) {
+    for (unsigned mask = 0; mask < 64; ++mask) {
         for (unsigned split : {0u, kSplit}) {
-            const uint64_t values[] = {presented, 200000, requested, 42, 0};
-            uint64_t expected[12] = {mask | split, 21};
+            const uint64_t values[] = {presented, 200000, requested, 42, 0, presented + 400000};
+            uint64_t expected[14] = {mask | split, 21};
             unsigned count = 2;
-            for (unsigned bit = 0; bit < 5; ++bit) {
+            for (unsigned bit = 0; bit < 6; ++bit) {
                 if (mask & (1u << bit)) {
                     if (!split) { expected[count++] = values[bit]; continue; }
                     expected[count++] = uint32_t(values[bit]);
                     expected[count++] = values[bit] >> 32;
                 }
             }
-            const auto packet = pack(mask | split, 21, presented, presented - 200000, requested, 42);
+            const auto packet = pack(mask | split, 21, presented, presented - 200000, requested, 42, 0, 400000);
             CHECK(packet.count == count);
             CHECK(std::memcmp(packet.args, expected, count * sizeof(uint64_t)) == 0);
         }
@@ -94,6 +94,54 @@ static void testRelbufInfo()
     swap = {21, presented, latch};
     CHECK(swap.take(20, &absolute) == 0 && absolute == 0);
     CHECK(swap.take(21, &absolute) == 0 && absolute == 0);
+}
+
+// What the Metal plugin's free wakeup makes of our packets. QuartzCore: minimumFrameTime = Min_FrameTime - Presentation_time, 0
+// without the key. The plugin (DirectMetal, patch 0019, wakeRefreshOf and wakeNext): 0 is taken for 1/120 s; before the last update's
+// start + a refresh - 0.5 ms it answers the earlier of that and the refresh grid, later the least that is 1.25 refreshes + 1 ms past the
+// start. SkyLight adds 0.5 ms and draws when the last start is 1.25 of the mode's frames before that, else asks again then.
+static double wokenEvery(uint32_t hz, bool &onGrid)
+{
+    const uint64_t period = 24000000ull / hz, presented = 0x1234567890ull;
+    Pending swap{7, presented, presented, period};
+    uint64_t kept = 0, minimum = 0;
+    CHECK(swap.take(7, nullptr, &kept) == presented && kept == period && !swap.period);
+    const Packet p = pack(kTags, 7, presented, presented - period, 0, 0, 0, kept);
+    for (unsigned index = 0, count = 0, flags = 0; index < kCount; ++index) {
+        char name[64];
+        CHECK(enumerate(index, &count, name, &flags) && std::strcmp(name, "Max_FrameTime"));
+        if (!std::strcmp(name, "Min_FrameTime"))
+            minimum = p.args[2 + index] - presented;
+    }
+    const double refresh = minimum ? minimum / 24e6 : 1.0 / 120, frame = 1.0 / hz, wake = 0.0005, first = 100 + wake;
+    double start = first, now = start + 0.001;
+    unsigned updates = 0;
+    onGrid = true;
+    while (updates < 2000) {
+        const double grid = 100 + (std::floor((now - 100) / frame) + 1) * frame, due = start + refresh - wake;
+        const double answer = now < due ? std::fmin(due, grid) : std::fmax(now, start + 1.25 * refresh + 0.001);
+        if (start < answer + wake - 1.25 * frame) {
+            start = now;
+            now += 0.001;
+            ++updates;
+            onGrid = onGrid && std::fabs(std::remainder(start - 100 - wake, frame)) < 0.0002;
+        } else {
+            now = std::fmax(answer + wake, now) + 0.00005;   // the timer's own latency
+        }
+    }
+    return (start - first) / updates;
+}
+
+static void testFreeWakeup()
+{
+    for (uint32_t hz : {60u, 90u, 120u, 144u}) {
+        bool onGrid = false;
+        CHECK(std::fabs(wokenEvery(hz, onGrid) * hz - 1) < 0.001);   // one update a refresh at every rate of the panel
+        CHECK(onGrid);
+    }
+    CHECK(!pack(kTags, 1, 5000, 0).args[2 + 5]);   // no period, no minimum
+    CHECK(!pack(kTags, 1, 0, 0, 0, 0, 0, 200000).args[2 + 5]);
+    static_assert(2 + 2 * kCount <= 16, "IOKit's kMaxAsyncArgs");
 }
 
 static void testStamp()
@@ -315,6 +363,7 @@ int main()
     testPacket();
     testHandoff();
     testRelbufInfo();
+    testFreeWakeup();
     testStamp();
     testPhaseLock();
     testProMotionRates();

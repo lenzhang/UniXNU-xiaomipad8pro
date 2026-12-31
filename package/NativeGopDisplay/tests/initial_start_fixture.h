@@ -672,8 +672,9 @@ void testFrameInfoNotifications()
   assert(at<io_user_reference_t>(&subscriber, kNotifyAsyncReference) == 0x1001);
   assert(at<io_user_reference_t>(&subscriber, kNotifyAsyncCallback) == 0x2000);
   assert(at<io_user_reference_t>(&subscriber, kNotifyAsyncRefcon) == 0x3000);
-  assert(d.supported_frame_info(4, &count, &key, &flags) == kIOReturnSuccess && count == 5 && !std::strcmp(key, "CA_mode"));
-  assert(d.set_notify_tag_mask_gated(3, &subscriber, 0x4000001f) == kIOReturnSuccess);
+  assert(d.supported_frame_info(4, &count, &key, &flags) == kIOReturnSuccess && count == 6 && !std::strcmp(key, "CA_mode"));
+  assert(d.supported_frame_info(5, &count, &key, &flags) == kIOReturnSuccess && !std::strcmp(key, "Min_FrameTime"));
+  assert(d.set_notify_tag_mask_gated(3, &subscriber, 0x4000003f) == kIOReturnSuccess);
   assert(d.set_notify_tag_mask_gated(3, &subscriber, 3) == kIOReturnSuccess);
   assert(d.set_frame_info_notification_state_gated(&subscriber, false) == kIOReturnSuccess);
   assert(at<uint32_t>(&subscriber, kNotifyMask) == 3);
@@ -696,16 +697,16 @@ void testFrameInfoNotifications()
   assert(!d.finfo_support_io_shared_queue());
   modelFrameInfoAddNotification(&d);
   assert(at<io_user_reference_t>(&subscriber, kNotifyAsyncReference) == 0x1001);
-  assert(d.supported_frame_info(2, &count, &key, &flags) == kIOReturnSuccess && count == 5 && !flags);
+  assert(d.supported_frame_info(2, &count, &key, &flags) == kIOReturnSuccess && count == 6 && !flags);
   assert(!std::strcmp(key, "Requested_presentation"));
-  assert(d.set_notify_tag_mask_gated(3, &subscriber, 0x8000001fu) == kIOReturnSuccess);
+  assert(d.set_notify_tag_mask_gated(3, &subscriber, 0x8000003fu) == kIOReturnSuccess);
   assert(d.set_frame_info_notification_state_gated(&subscriber, true) == kIOReturnSuccess);
-  assert(at<uint32_t>(&subscriber, kNotifyMask) == 0x8000001fu && at<uint64_t>(&subscriber, kNotifyLastTime) == 0);
+  assert(at<uint32_t>(&subscriber, kNotifyMask) == 0x8000003fu && at<uint64_t>(&subscriber, kNotifyLastTime) == 0);
   at<uint32_t>(&request, kSwapInfoB) = 42;
-  d.fFrameInfoPending = {7, 200, 220};
+  d.fFrameInfoPending = {7, 200, 220, 400000};  // shown at 60 Hz: the next frame is due 400000 ticks later
   d.completeDisplaySwap_gated(&request);
   assert((d.completed == kIOReturnSuccess && relbufCalls == 1 && relbufPacket == std::vector<uint64_t>{7, 220, 220}));
-  assert((frameInfoPacket == std::vector<uint64_t>{0x8000001f, 7, 200, 0, 0, 0, 0x23456789, 1, 42, 0, 0, 0}));
+  assert((frameInfoPacket == std::vector<uint64_t>{0x8000003f, 7, 200, 0, 0, 0, 0x23456789, 1, 42, 0, 0, 0, 400200, 0}));
   assert(d.notify_swap_done_gated(7, nullptr, nullptr, 0) == kIOReturnNotReady);
   assert(relbufCalls == 1);
   at<uint32_t>(&request, kSwapID) = 8;

@@ -6227,7 +6227,7 @@ bool NativeGopDisplay::completeInFlight()
             const bool send = __atomic_load_n(&fFrameInfoSend, __ATOMIC_ACQUIRE) != 0;
             if (!send && e.result.time)
                 ++fFrameInfoStats.held;
-            fFrameInfoPending = {e.id, gopframeinfo::reported(send, e.result.time, period, phase), e.result.absolute};
+            fFrameInfoPending = {e.id, gopframeinfo::reported(send, e.result.time, period, phase), e.result.absolute, period};
         }
         if (!fFrameInfoMode && fRelbufInfo)
             fFrameInfoPending = {e.id, 0, e.result.absolute};
@@ -10611,8 +10611,8 @@ IOReturn NativeGopDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInf
     if (!presentationOnline())
         return kIOReturnOffline;
     IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
-    uint64_t absoluteLatch = 0;
-    const uint64_t presented = (fFrameInfoMode || fRelbufInfo) ? fFrameInfoPending.take(swapID, fRelbufInfo ? &absoluteLatch : nullptr) : 0;
+    uint64_t absoluteLatch = 0, period = 0;
+    const uint64_t presented = (fFrameInfoMode || fRelbufInfo) ? fFrameInfoPending.take(swapID, fRelbufInfo ? &absoluteLatch : nullptr, &period) : 0;
     if (!swap)
         return kIOReturnUnsupported;
     if (at<uint32_t>(swap, kSwapDropReasons))
@@ -10635,7 +10635,7 @@ IOReturn NativeGopDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInf
             GOPLOG("frame info: first swap reported with its latch (swap %u)\n", swapID);
     }
     SwapInfo *info = fSwapInfo.next();
-    *info = {swapID, {fFrameInfoMode ? presented : at<uint64_t>(this, kSwapInfoTime), 0,
+    *info = {swapID, {fFrameInfoMode ? presented : at<uint64_t>(this, kSwapInfoTime), fFrameInfoMode ? period : 0,
                      at<uint64_t>(swap, kSwapInfoA), at<uint32_t>(swap, kSwapInfoB), 0}};
     if (gopswapinfo::held<NATIVE_GOP_IOMFB_ABI>(this)) {
         const bool dropped = fSwapInfo.hold();
@@ -10675,7 +10675,7 @@ IOReturn NativeGopDisplay::do_swap_info_notify_gated(IOMFBNotifyRequest *request
         return kIOReturnSuccess;
     }
     const auto packet = gopframeinfo::pack(mask, info->swapID, info->words[0], last,
-                                           info->words[2], info->words[3], info->words[4]);
+                                           info->words[2], info->words[3], info->words[4], info->words[1]);
     at<uint64_t>(request, kNotifyLastTime) = info->words[0];
     io_user_reference_t args[2 + 2 * gopframeinfo::kCount];
     for (unsigned i = 0; i < packet.count; ++i)
