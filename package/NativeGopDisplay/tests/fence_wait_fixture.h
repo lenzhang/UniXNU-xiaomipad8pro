@@ -90,7 +90,7 @@ struct NativeGopDisplay {
         return true;
     }
     uint64_t cursorWaitSlice(uint64_t &) { return UINT64_MAX; }
-    bool waitGpuFence(uint64_t sequence, bool *answered, uint64_t acquireStarted, bool exact = false);
+    bool waitGpuFence(uint64_t sequence, bool *answered, uint64_t acquireStarted, bool exact = false, uint64_t limitNs = 0);
 };
 
 int main()
@@ -154,6 +154,16 @@ int main()
     bool answered = false;
     check(!guarded.waitGpuFence(7, &answered, mach_absolute_time()) && answered && now == ms && guarded.fGpuTimeouts == 1 &&
           guarded.fGpuEventWakes == 0 && guarded.fGpuSliceWakes == 0, "hang guard does not count an unfinished fence as retired");
+
+    /* A lease's own, shorter limit (waitDirectLease): its end is no hang, and the cause of a wake is told as ever. */
+    IOService leased{2 * ms};
+    now = 0;
+    NativeGopDisplay limited{&leased};
+    limited.fGpuFenceWaitMs = 1000;
+    check(!limited.waitGpuFence(7, &answered, mach_absolute_time(), false, ms) && answered && now == ms && !limited.fGpuTimeouts &&
+          limited.fGpuWaits == 1, "a caller's limit ends the wait and is not the hang guard's");
+    check(limited.waitGpuFence(7, &answered, mach_absolute_time(), false, 5 * ms) && answered && now < 3 * ms && !limited.fGpuTimeouts,
+          "and a fence within it is seen");
 
     IOService secondFence{2 * ms};
     now = ms / 2;

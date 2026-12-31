@@ -1057,7 +1057,9 @@ private:
     gopfence::Acquire waitDirectFallback(const Job &);
     gopfence::WorkerAcquire acquireWorkerFence(const Job &, gopfence::Route);
     bool readGpuFenceSequence(uint64_t *issued, uint64_t *retired);
-    bool waitGpuFence(uint64_t fence, bool *answered, uint64_t acquireStarted, bool exact = false);
+    bool waitGpuFence(uint64_t fence, bool *answered, uint64_t acquireStarted, bool exact = false, uint64_t limitNs = 0);
+    bool waitDirectLease(const Job &, uint32_t blocker, uint64_t started);
+    bool takeDirectLease(const Job &, IOService *gpu, PianoDpuDirectRequest &, pianodisplay::LeaseDiagnostic &, bool &stale);
     bool panelFenceReady();
     bool gpuRetired(uint32_t fence, bool requireAnswer = false);
     gopswapinfo::Ring<SwapInfo, kSwapInfoRing> fSwapInfo;
@@ -1135,6 +1137,7 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     uint64_t colorLast[kColorFunctions][9]{};   // leave class space for per-job cursor geometry
     gopaccount::Accounting accounting;
     gopdirect::LeaseStats leaseStats;
+    gopdirect::LeaseWaits leaseWaits;
     gopbootcover::State bootCover; // copy worker, initialized before it starts
     bool bootCoverInterrupted = false; // a real display-off, published by the family gate
     // The boot displayed surface (docs/results-2026-11-16.md, W-257): borrowed as displayed layer 0 until the first ready,
@@ -2269,8 +2272,14 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     fShotRegistered = false;
     fShotBusy = {};
     fSwapTimeline = new SwapState;
-    if (fSwapTimeline)
+    if (fSwapTimeline) {
         fSwapTimeline->bootCover.enabled = keepBootPicture;
+        // How long a frame ready for the panel waits, in all, for GPU work that may still write its buffer, before it is copied
+        // (waitDirectLease). 0: it does not wait.
+        uint32_t leaseWaitMs = gopdirect::kLeaseWaitMs;
+        PE_parse_boot_argn("native-gop-display-lease-wait-ms", &leaseWaitMs, sizeof(leaseWaitMs));
+        fSwapTimeline->leaseWaits.limitNs = uint64_t(leaseWaitMs > 100 ? 100 : leaseWaitMs) * 1000000ull;
+    }
     fCopyLock = IOLockAlloc();
     thread_t copier = nullptr;
     if (!fSwapTimeline || !fCopyLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
@@ -7040,17 +7049,14 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
                 const auto outcome = leasedHandoff(job.scanoutActive, job.scanoutChanged, layer,
                     [&] {
                         leasePixels = &s;
-                        leaseDiagnostic = {};
                         if (!gpu) {
                             leaseDiagnostic.failure = F::noService;
                             return false;
                         }
-                        if (gpu->callPlatformFunction("native-adreno-display-lease", false, &request,
-                                                      &leaseDiagnostic, nullptr, nullptr) != kIOReturnSuccess) {
-                            if (leaseDiagnostic.failure == F::none)
-                                leaseDiagnostic.failure = F::platform;
+                        const bool leased = takeDirectLease(job, gpu, request, leaseDiagnostic, stale);
+                        cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));   // a move shown meanwhile brings its own
+                        if (!leased)
                             return false;
-                        }
                         if (!request.lease) {
                             leaseDiagnostic.failure = F::emptyToken;
                             return false;
@@ -7395,6 +7401,68 @@ gopfence::Acquire NativeGopDisplay::waitDirectFallback(const Job &job)
     return acquire;
 }
 
+// The lease of the frame's buffer. The work in its way is mostly over within a refresh, and a copy of the whole panel takes
+// several: a refusal that ends by itself is asked again (waitDirectLease). stale: the frame was drawn into meanwhile.
+bool __attribute__((noinline)) NativeGopDisplay::takeDirectLease(const Job &job, IOService *gpu, PianoDpuDirectRequest &request,
+    pianodisplay::LeaseDiagnostic &diagnostic, bool &stale)
+{
+    auto &waits = fSwapTimeline->leaseWaits;
+    const uint64_t started = mach_absolute_time(), before = waits.waits;
+    for (;;) {
+        uint32_t blocker = 0;
+        diagnostic = {};
+        if (gpu->callPlatformFunction("native-adreno-display-lease", false, &request, &diagnostic, &blocker, nullptr) == kIOReturnSuccess) {
+            if (waits.waits != before)
+                waits.end(waits.granted);
+            return true;
+        }
+        if (diagnostic.failure == pianodisplay::LeaseFailure::none)
+            diagnostic.failure = pianodisplay::LeaseFailure::platform;
+        const bool again = blocker && gopdirect::leaseWaitable(diagnostic.failure) && waitDirectLease(job, blocker, started);
+        stale = stale || !directSourcesCurrent(job);
+        if (!again || stale) {
+            if (waits.waits != before)
+                waits.end(waits.givenUp);
+            return false;
+        }
+    }
+}
+
+// A lease was refused for unfinished GPU work, fence blocker the newest of it. True when that has passed within the limit, counted from
+// started over all of a frame's waits, and the frame can still be shown: the caller asks again. The last frame stays on the
+// panel and the cursor moves (cursorWaitSlice), and as in waitDirectFallback a shot can be taken meanwhile.
+bool __attribute__((noinline)) NativeGopDisplay::waitDirectLease(const Job &job, uint32_t blocker, uint64_t started)
+{
+    auto &waits = fSwapTimeline->leaseWaits;
+    if (!waits.limitNs)
+        return false;
+    const uint64_t before = mach_absolute_time();
+    uint64_t spent = 0;
+    absolutetime_to_nanoseconds(before - started, &spent);
+    if (spent >= waits.limitNs)
+        return false;
+    if (fShotEnabled) {
+        IOLockLock(fCopyLock);
+        fCapture.finishWrite();
+        IOLockUnlock(fCopyLock);
+    }
+    bool answered = false;
+    const bool retired = waitGpuFence(blocker, &answered, started, false, waits.limitNs);
+    if (fShotEnabled) {
+        IOLockLock(fCopyLock);
+        fCapture.beginWrite();
+        IOLockUnlock(fCopyLock);
+    }
+    if (fSwapTimeline->drawAt)
+        fSwapTimeline->drawAt = mach_absolute_time();
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - before, &ns);
+    waits.note(ns);
+    const uint64_t closed = __atomic_load_n(&fDirectClosedThrough, __ATOMIC_ACQUIRE);
+    return retired && answered && !(closed && job.serial <= closed) && !__atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE) &&
+        presentationOnline() && directProducerReady(job);
+}
+
 gopfence::Acquire NativeGopDisplay::waitJobFence(const Job &job, bool ordinary, uint64_t acquireStarted)
 {
     PianoGpuFrame frame = beginFrame();
@@ -7593,7 +7661,7 @@ void NativeGopDisplay::showWaitingCursor()
 
 // The copy thread waits for retirement for at most fGpuFenceWaitMs. True when the GPU
 // retired it; *answered false when the GPU does not answer (no fence to go by: the job is drawn as without fences).
-bool NativeGopDisplay::waitGpuFence(uint64_t sequence, bool *answered, uint64_t acquireStarted, bool exact)
+bool NativeGopDisplay::waitGpuFence(uint64_t sequence, bool *answered, uint64_t acquireStarted, bool exact, uint64_t limitNs)
 {
     *answered = false;
     IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
@@ -7602,7 +7670,7 @@ bool NativeGopDisplay::waitGpuFence(uint64_t sequence, bool *answered, uint64_t 
     const uint64_t start = mach_absolute_time();
     const uint32_t mode = __atomic_load_n(&fGpuFencePollMode, __ATOMIC_ACQUIRE);
     const bool deadline = mode == gopfence::Deadline;
-    const uint64_t budget = fGpuFenceWaitMs * 1000000ull;
+    const uint64_t budget = limitNs ? limitNs : fGpuFenceWaitMs * 1000000ull;
     using pianodisplay::FenceWake;
     FenceWake wake = FenceWake::Ready;
     bool watch = !fExternal;
@@ -7710,7 +7778,7 @@ bool NativeGopDisplay::waitGpuFence(uint64_t sequence, bool *answered, uint64_t 
         IOLockUnlock(fCopyLock);
     }
     *answered = result.answered;
-    if (result.timedOut)
+    if (result.timedOut && !limitNs)   // the hang guard's
         fGpuTimeouts++;
     fGpuWaits++;
     fGpuWaitNs += waited;
@@ -8456,7 +8524,7 @@ int NativeGopDisplay::directStats(struct sysctl_oid *, void *arg, int, struct sy
     if (req->newptr)
         return EPERM;
     auto *display = static_cast<NativeGopDisplay *>(arg);
-    PianoTemporary<char[6144]> reportStorage;
+    PianoTemporary<char[6400]> reportStorage;
     if(!reportStorage)return ENOMEM;
     auto &report=reportStorage.get();
     unsigned used = 0;
@@ -8485,6 +8553,12 @@ int NativeGopDisplay::directStats(struct sysctl_oid *, void *arg, int, struct sy
     const auto facts = leaseStats.last();
     for (unsigned i = 0; i < sizeof gopdirect::kLeaseBufferNames / sizeof gopdirect::kLeaseBufferNames[0]; ++i)
         append("lease-last-", gopdirect::kLeaseBufferNames[i], &facts.values[i]);
+    const auto &waits = display->fSwapTimeline->leaseWaits;
+    append("lease-", "waits", &waits.waits);
+    append("lease-", "wait-granted", &waits.granted);
+    append("lease-", "wait-given-up", &waits.givenUp);
+    append("lease-", "wait-us", &waits.us);
+    append("lease-", "wait-max-us", &waits.maxUs);
     return SYSCTL_OUT(req, report, used + 1);
 }
 

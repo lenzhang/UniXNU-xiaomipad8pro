@@ -6,7 +6,6 @@ uint64_t gFlipTraceDoneEntry = gopcompose::fliptrace::kNoEntry;
 using IOReturn = int;
 constexpr int THREAD_UNINT = 0, THREAD_TIMED_OUT = 1;
 constexpr uint32_t kMillisecondScale = 1000;
-void absolutetime_to_nanoseconds(uint64_t us, uint64_t *ns) { *ns = us * 1000; }
 void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *out) { *out = clockUs + uint64_t(n) * scale; }
 void IOFreeData(void *, uint64_t) { assert(false); }
 uint64_t refreshAbsoluteTime(uint64_t ns) { return ns / 1000; }

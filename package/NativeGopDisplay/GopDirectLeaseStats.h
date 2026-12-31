@@ -72,4 +72,30 @@ public:
     const uint64_t &counter(unsigned index) const { return counters_[index]; }
 };
 
+// The refusals that end by themselves: work in front of the producer's fence or that may still write the buffer.
+constexpr bool leaseWaitable(LeaseFailure failure)
+{
+    return failure == LeaseFailure::preRingBusy || failure == LeaseFailure::preCoverage ||
+        failure == LeaseFailure::lockedRingBusy || failure == LeaseFailure::lockedCoverage;
+}
+
+// All waits of one frame. The captures of 2026-12-30 had the ring idle again within 19.5 ms at most (median 6.8), while a copied
+// frame came 100 ms late or more.
+constexpr uint32_t kLeaseWaitMs = 20;
+
+// The copy worker is the only writer.
+struct LeaseWaits {
+    uint64_t limitNs = 0;
+    uint64_t waits = 0, granted = 0, givenUp = 0, us = 0, maxUs = 0;   // granted and givenUp count frames, waits their waits
+
+    void note(uint64_t ns)
+    {
+        end(waits);
+        __atomic_add_fetch(&us, ns / 1000, __ATOMIC_RELAXED);
+        if (ns / 1000 > maxUs)
+            __atomic_store_n(&maxUs, ns / 1000, __ATOMIC_RELAXED);
+    }
+    static void end(uint64_t &counter) { __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED); }
+};
+
 } // namespace gopdirect

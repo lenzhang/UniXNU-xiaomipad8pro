@@ -29,6 +29,7 @@
 #include <cstring>
 #include <map>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -141,6 +142,7 @@ uint64_t gFlipWithheldUncovered = 0;
 bool cursorPlaneEnabled() { return gEnabled; }
 uint64_t clockUs = 10000000;
 uint64_t mach_absolute_time() { return clockUs; }
+inline void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks * 1000; }   // a tick is a microsecond here
 uint64_t mach_continuous_time() { return clockUs + 500; }
 uint64_t ticketNowUs() { return clockUs; }
 void invalidateForRead(const uint8_t *, uint64_t) {}
@@ -171,10 +173,14 @@ struct IOService {
   unsigned acquisitions = 0;
   bool leaseValid = true;
   bool failPlatform = false, emptyLease = false;
+  uint32_t blocker = 0;              // the refusal's fence, while refusals lasts
+  unsigned refusals = UINT32_MAX, asked = 0;
   pianodisplay::LeaseDiagnostic refusal{};
-  int callPlatformFunction(const char *name, bool, void *arg, void *output, void *, void *)
+  int callPlatformFunction(const char *name, bool, void *arg, void *output, void *waitsFor, void *)
   {
     assert(!std::strcmp(name, "native-adreno-display-lease"));
+    ++asked;
+    if (refusal.failure != pianodisplay::LeaseFailure::none && !refusals) refusal = {};
     auto &request = *static_cast<PianoDpuDirectRequest *>(arg);
     if (failPlatform)
       return kIOReturnUnsupported;
@@ -183,8 +189,11 @@ struct IOService {
     if (invalid != pianodisplay::LeaseFailure::none)
       diagnostic = {invalid};
     *static_cast<pianodisplay::LeaseDiagnostic *>(output) = diagnostic;
-    if (diagnostic.failure != pianodisplay::LeaseFailure::none)
+    if (diagnostic.failure != pianodisplay::LeaseFailure::none) {
+      if (refusals != UINT32_MAX) --refusals;
+      if (waitsFor) *static_cast<uint32_t *>(waitsFor) = diagnostic.failure == refusal.failure ? blocker : 0;
       return kIOReturnUnsupported;
+    }
     if (emptyLease)
       return kIOReturnSuccess;
     auto *base = static_cast<IOSurface *>(request.flip.surface);
@@ -284,6 +293,7 @@ struct NativeGopDisplay {
     gopaccount::Accounting accounting;
     goptrace::Shown shown;
     gopdirect::LeaseStats leaseStats;
+    gopdirect::LeaseWaits leaseWaits{.limitNs = 20000000};
     PianoDpuCursorRequest planeCursor{}, directCursor{};
     gopcompose::CursorHoldImage cursorHoldImage;
     // Copy worker only. The DPU independently pins each submitted tile.
@@ -369,6 +379,7 @@ struct NativeGopDisplay {
     return what == PianoDpuScaleRecovery::status ? kIOReturnSuccess : kIOReturnUnsupported;
   }
   void testDeferredAcquire();
+  void testLeaseWait();
   bool restoreScaled() { return true; }
   void dropSurfaceMap(SurfaceMap &entry) { entry = {}; }
   bool readDirectFence(pianodisplay::Fence &out) { out = producer; return true; }
@@ -395,6 +406,26 @@ struct NativeGopDisplay {
   bool runOrdinaryFallback(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence);
   bool gpuRetired(uint32_t, bool = false) { return true; }
   gopfence::Acquire waitDirectFallback(const Job &);
+  bool waitDirectLease(const Job &, uint32_t blocker, uint64_t started);
+  bool takeDirectLease(const Job &, IOService *, PianoDpuDirectRequest &, pianodisplay::LeaseDiagnostic &, bool &stale);
+  // The fence passes gpuBusyUs from now, or not within the limit; what else happens meanwhile is the test's.
+  uint64_t gpuBusyUs = 0;
+  unsigned leaseWaits = 0;
+  std::function<void()> duringWait;
+  bool waitGpuFence(uint64_t fence, bool *answered, uint64_t started, bool exact, uint64_t limitNs)
+  {
+    ++leaseWaits;
+    assert(fence == gpu.blocker && !exact && limitNs == scratch.leaseWaits.limitNs);
+    if (fShotEnabled) assert(fCapture.check(fCapture.epoch, true) == 0);   // a shot can be taken
+    uint64_t spent = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - started, &spent);
+    assert(spent < limitNs);
+    const uint64_t left = (limitNs - spent) / 1000;
+    clockUs += gpuBusyUs < left ? gpuBusyUs : left;
+    if (duringWait) duringWait();
+    *answered = gpuAnswers;
+    return gpuAnswers && gpuBusyUs <= left;
+  }
   gopfence::WorkerAcquire acquireWorkerFence(const Job &, gopfence::Route);
   unsigned ordinaryAcquires = 0, globalAcquires = 0;
   bool ordinaryReady = true;
