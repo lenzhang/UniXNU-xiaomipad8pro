@@ -113,6 +113,9 @@ driver's firmware empty by its symbol and refuses a touch driver with one tablet
 
 ## Preflight and virtual tablet rehearsal
 
+Before the kexts are packed, link them once with the collection the tablets have: `python3 tooling/kc/check-kexts-fit.py KEXTDIR`
+([Space](kc-space.md#2-the-measuring-tool-toolingk27kc-spacepy)). A release whose kexts do not fit stops the installer on every tablet.
+
 Before publishing or testing a packed `DIST` directory on hardware, run
 [rehearse-release.py](../tooling/release/rehearse-release.py):
 

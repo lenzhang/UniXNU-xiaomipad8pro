@@ -441,7 +441,8 @@ partition is written; the UID, the challenge and the token are wiped after use a
 
 No secure call may hold up the tablet for the keyboard's sake: each has 5 s (HyperOS needs 1.1 s for the load and both answers together,
 *stock*), and while one sleeps in a wait queue other drivers' secure calls go on (`docs/scm-lock.md`). After a call that did not end the
-service stays off until the next restart and its buffers stay wired. "No application" is final only when every modem partition was read.
+service stays off until the next restart and its buffers stay wired. All buffers are on the heap, not in the kext: the collection has
+little room for `__DATA` (`docs/kc-space.md`). "No application" is final only when every modem partition was read.
 
 Risks to watch on a tablet: SHM bridges are switched on for the whole system at the first request, so the audio heap and the CDSP's
 global-sync call must still work after it; an RPMB command that never completes is handled as a lost disk command.
