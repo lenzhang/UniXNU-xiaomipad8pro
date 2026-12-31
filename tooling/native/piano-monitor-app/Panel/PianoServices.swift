@@ -23,6 +23,8 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   private var clocks = MenuLabel.fallback
   private var torchService: io_service_t = 0
   private var torchLevelMa: Int32 = -1
+  private var torchNews: IONotificationPortRef?
+  private var torchInterest: io_object_t = 0
   private var powerSettingsToken: Int32 = -1
   private var panelOpen = false
   private let hosting: PianoPanelController
@@ -100,6 +102,8 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
 
   deinit {
     if powerSettingsToken != -1 { notify_cancel(powerSettingsToken) }
+    if torchInterest != 0 { IOObjectRelease(torchInterest) }
+    if let torchNews { IONotificationPortDestroy(torchNews) }
   }
 
   var barText: String { clocks.text }
@@ -117,9 +121,23 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     guard torchService == 0 else { return }
     torchService = pianoTorchOpen()
     refreshTorchLevel()
+    // The driver lights the lamp after its answer and then says so: a second press must know that the light is on by now.
+    guard torchService != 0, let news = IONotificationPortCreate(kIOMainPortDefault) else { return }
+    torchNews = news
+    IONotificationPortSetDispatchQueue(news, .main)
+    IOServiceAddInterestNotification(news, torchService, kIOGeneralInterest, { context, _, type, _ in
+      guard let context else { return }
+      let services = Unmanaged<PianoServices>.fromOpaque(context).takeUnretainedValue()
+      MainActor.assumeIsolated {
+        if type == pianoTorchTerminated { services.closeTorch() } else { services.refreshTorchLevel() }
+        services.sync()
+      }
+    }, Unmanaged.passUnretained(self).toOpaque(), &torchInterest)
   }
 
   private func closeTorch() {
+    if torchInterest != 0 { IOObjectRelease(torchInterest); torchInterest = 0 }
+    if let news = torchNews { IONotificationPortDestroy(news); torchNews = nil }
     if torchService != 0 {
       IOObjectRelease(torchService)
       torchService = 0
@@ -128,7 +146,6 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   }
 
   private func refreshTorchLevel() {
-    if torchService == 0 { torchService = pianoTorchOpen() }
     torchLevelMa = torchService != 0 ? Int32(pianoTorchLevel(torchService)) : -1
   }
 
