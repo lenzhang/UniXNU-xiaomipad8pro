@@ -250,7 +250,7 @@ struct NativeGopDisplay {
         return 1;
     }
     void pollComposeCursor();
-    bool redrawMovedCursor(const Job &, IOSurface *base, IOSurface *cursor, gopcompose::Overlay &, Rect &onPanel);
+    gopdirect::ShadowResult redrawMovedCursor(const Job &, IOSurface *base, IOSurface *cursor, gopcompose::Overlay &, Rect &onPanel);
     bool directProducerReady(const Job &) { return true; }
     bool panelFenceReady() { return true; }
     void noteJobFence(const Job &, bool covered) { fFrameCovered = covered; }
@@ -266,14 +266,23 @@ struct NativeGopDisplay {
         gopcompose::placeCursor(*overlay, geometry);
         return true;
     }
-    bool openSource(IOSurface *surface, gopcompose::RowSource *source, Mapped *mapped, bool)
+    unsigned opened = 0, heldAt = 0;   // the desktop's pixels cannot be had for the composition with this number
+    bool openSource(IOSurface *surface, gopcompose::RowSource *source, Mapped *mapped, bool base)
     {
+        if (base && ++opened == heldAt) {
+            state.frameHeld = true;
+            return false;
+        }
         *source = {surface->memory.bytes.data(), surface->pitch, surface->width, surface->height, gopcompose::kFormatBGRA};
         *mapped = {&surface->memory, true};
         return true;
     }
     bool openVideo(const Job &) { std::abort(); }
-    void sampleRow(const uint32_t *, const uint8_t *, unsigned, uint64_t, uint64_t, uint64_t, FrameStats &, bool) {}
+    const uint8_t *sampled = nullptr;   // the last row that statistics were taken of
+    void sampleRow(const uint32_t *row, const uint8_t *, unsigned, uint64_t, uint64_t, uint64_t, FrameStats &, bool)
+    {
+        sampled = reinterpret_cast<const uint8_t *>(row);
+    }
     void auditDamage(const gopcompose::Plan &, const gopcompose::RowSource &, bool, const Rect &) {}
     bool copyStats(const gopcompose::Plan &, uint64_t, uint64_t, uint64_t, bool, bool, bool, bool) { ++fCopies; return false; }
     static void copyBandThreadMain(void *, wait_result_t);
@@ -288,5 +297,5 @@ struct NativeGopDisplay {
     void composeBands(BandWorker &);
     bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, IOSurface *cursor, const gopcompose::Overlay &,
                  const Rect &onPanel, bool *complete = nullptr, const ScaledCopy *scaled = nullptr, bool recovering = false,
-                 bool *frameCopied = nullptr, bool leasedShadow = false);
+                 bool *frameCopied = nullptr, bool leasedShadow = false, bool deferPublish = false);
 };

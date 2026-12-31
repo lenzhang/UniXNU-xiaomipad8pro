@@ -19,7 +19,7 @@ METHODS = ['bool NativeGopDisplay::runJob(', 'NativeGopDisplay::ScaledResult Nat
            'bool NativeGopDisplay::finishDraw(', 'bool NativeGopDisplay::runNativeRecovery(',
            'void NativeGopDisplay::composeBands(', 'void NativeGopDisplay::copyBandThreadMain(', 'bool NativeGopDisplay::compose(',
            'void __attribute__((noinline)) NativeGopDisplay::pollComposeCursor(',
-           'bool __attribute__((noinline)) NativeGopDisplay::redrawMovedCursor(']
+           'gopdirect::ShadowResult __attribute__((noinline)) NativeGopDisplay::redrawMovedCursor(']
 driver = (TESTS.parent / 'NativeGopDisplay.cpp').read_text()
 
 

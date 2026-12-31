@@ -26,6 +26,7 @@
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <functional>
@@ -348,7 +349,11 @@ struct NativeGopDisplay {
   DpuModel dpu, *fDpu = &dpu;
   std::function<bool(PianoDpuCursorRequest &)> combined = [this](PianoDpuCursorRequest &c) { return callCursor(c); };
   NativeGopDisplay() { dpu.cursorCall = &combined; }
-  ~NativeGopDisplay() { dropDecoded(); }
+  ~NativeGopDisplay()
+  {
+    dropDecoded();
+    std::free(fDirectShadowPixels);
+  }
 #ifndef GOP_FRAME_REPLAY
   const OSSymbol *fDpuFlipSymbol = nullptr;
 #endif
@@ -367,7 +372,9 @@ struct NativeGopDisplay {
   int32_t fCursorX = 0, fCursorY = 0;
   uint32_t fRefreshPolicy = gopcompose::kRefreshOff, fGpuFenceWaitMs = 0;
   uint64_t fRefreshSkipped = 0, fUnfinishedJobs = 0;
-  uint8_t *fScanout = nullptr;
+  uint8_t *fScanout = nullptr, *fDirectShadowPixels = nullptr;
+  uint64_t fWriteNs = 0;
+  std::vector<uint8_t> panelRows;   // the boot framebuffer of a test that brings none
   uint64_t fDirectLastAttempt = 0, fDirectClosedThrough = 0, fDirectShadowSerial = 0, fDirectHits = 0, fDirectFallbacks = 0, fFlips = 0;
   uint64_t fDirectRefused[unsigned(gopdirect::Reason::count)] = {}, fDirectDpuRefused[kPianoDpuFlipResults] = {};
   struct { uint32_t v_width = 3200, v_height = 2136, v_rowBytes = 12800; } fVideo;
@@ -492,23 +499,37 @@ struct NativeGopDisplay {
     return true;
   }
 #endif
-  unsigned pointerCouldMove = 0, staleCopy = 0;
-  std::function<void()> moveDuringCopy;
-  bool redrawMovedCursor(const Job &, IOSurface *base, IOSurface *cursor, gopcompose::Overlay &, gopcompose::Rect &onPanel);
-  bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, IOSurface *, const gopcompose::Overlay &, const Rect &, bool *done)
+  unsigned pointerCouldMove = 0, staleCopy = 0, abortCopy = 0;
+  std::function<void()> moveDuringCopy, afterCopy;
+  gopdirect::ShadowResult redrawMovedCursor(const Job &, IOSurface *base, IOSurface *cursor, gopcompose::Overlay &, gopcompose::Rect &onPanel);
+  // Every byte of a composition's rectangles is its number: in the staged rows, or, published at once, in the boot framebuffer.
+  bool compose(const gopcompose::Plan &plan, const Job &, IOSurface *base, IOSurface *, const gopcompose::Overlay &, const Rect &, bool *done,
+               const void * = nullptr, bool = false, bool * = nullptr, bool = false, bool deferPublish = false)
   {
     ++copies;
     // The first composition is the frame's, and the pointer moves meanwhile. The next one is that of its new place.
     pointerCouldMove += scratch.composeCursor.active;
     if (scratch.composeCursor.active && moveDuringCopy) moveDuringCopy();
-    if (copies == staleCopy) {
-      *done = false;
-      return false;
-    }
     // An import of these tiles is busy until the outstanding display lease ends.
     if (base && base->compression && dpu.lease == &base->lease) return true;
-    *done = true;
-    return false;
+    const size_t stride = fVideo.v_rowBytes, bytes = stride * fVideo.v_height;
+    if (!fScanout) {
+      panelRows.assign(bytes, 0);
+      fScanout = panelRows.data();
+    }
+    if (deferPublish && !fDirectShadowPixels) {
+      fDirectShadowPixels = static_cast<uint8_t *>(std::malloc(bytes));
+      assert(fDirectShadowPixels);
+    }
+    const bool refused = copies == staleCopy || copies == abortCopy;
+    if (deferPublish || !refused)
+      for (unsigned i = 0; i < plan.count; ++i)
+        for (int64_t y = plan.rect[i].y; y < plan.rect[i].bottom(); ++y)
+          std::memset((deferPublish ? fDirectShadowPixels : fScanout) + size_t(y) * stride + size_t(plan.rect[i].x) * 4, int(copies),
+                      size_t(plan.rect[i].w) * 4);
+    *done = !refused;
+    if (afterCopy) afterCopy();
+    return copies == abortCopy;
   }
   bool overlayOf(IOSurface *glyph, int32_t x, int32_t y, gopcompose::Overlay *overlay, const gopcompose::CursorGeometry &geometry = {})
   {

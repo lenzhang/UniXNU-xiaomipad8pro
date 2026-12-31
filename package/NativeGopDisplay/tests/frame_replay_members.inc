@@ -33,7 +33,7 @@ gopcompose::PanelPower fPanelPower;
 struct { unsigned kicks = 0; void interruptOccurred(void *, void *, int) { ++kicks; } } jobDone, *fJobDone = &jobDone;
 bool fCopyStop = false, fDirectBarrier = false, fDirectBarrierDone = false, fDirectBarrierOK = false, fPanelNeedsFull = false;
 bool fWakeFrameSync = false, fCopyThreadDone = false, fPanelNeedsWake = false, fDpuPanel = false, fLastFlipped = false;
-uint32_t fPanelSystem = 0, fPanelAPI = 0, *fDirectShadowPixels = nullptr;
+uint32_t fPanelSystem = 0, fPanelAPI = 0;
 OSObject *fPanelTouch = nullptr;
 uint64_t fDoneSerial = 0, fWaitSerial = 0, fCopyRequestTime = 0, fWakeLate = 0, fWakeMaxNs = 0, fWakeFrameAt = 0;
 uint64_t fTimedVblankStamp = 0, fVblankIrqTicks = 0;

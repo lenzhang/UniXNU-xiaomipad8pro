@@ -7,7 +7,7 @@ using IOReturn = int;
 constexpr int THREAD_UNINT = 0, THREAD_TIMED_OUT = 1;
 constexpr uint32_t kMillisecondScale = 1000;
 void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *out) { *out = clockUs + uint64_t(n) * scale; }
-void IOFreeData(void *, uint64_t) { assert(false); }
+void IOFreeData(void *rows, uint64_t bytes) { assert(rows && bytes == 2136 * 12800); std::free(rows); }   // the staged rows alone
 uint64_t refreshAbsoluteTime(uint64_t ns) { return ns / 1000; }
 NativeGopDisplay *replaying;
 void IOLockSleep(IOLock *, void *, int) { replaying->idle(); }

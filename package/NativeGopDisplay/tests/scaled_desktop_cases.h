@@ -78,9 +78,11 @@ static void run(NativeGopDisplay &d, const gopcompose::Job &job)
     CHECK(d.runJob(job, true, true, &flipped, &shown) && shown && !flipped, "%ux%u", job.scaledWidth, job.scaledHeight);
 }
 
-// runDirectJob's composition of a frame that got no lease: its rows, then the pointer's new place.
-static bool composeOverDirect(NativeGopDisplay &d, const gopcompose::Job &frame, bool live = true)
+// runDirectJob's composition of a frame that got no lease: its rows, then the pointer's new place, and only then the framebuffer.
+using gopdirect::ShadowResult;
+static ShadowResult composeOverDirect(NativeGopDisplay &d, const gopcompose::Job &frame, bool live = true)
 {
+    const auto before = splash;
     auto *base = static_cast<IOSurface *>(const_cast<void *>(frame.base));
     auto *cursor = static_cast<IOSurface *>(const_cast<void *>(frame.overlay));
     gopcompose::Overlay overlay;
@@ -89,13 +91,28 @@ static bool composeOverDirect(NativeGopDisplay &d, const gopcompose::Job &frame,
     d.state.shadow = frame;
     bool complete = false;
     d.state.composeCursor.begin(live);
-    const bool aborted = d.compose(gopcompose::fullCopyPlan(gopcompose::panelRect(kWidth, kHeight)), d.state.shadow, base, cursor,
-                                   overlay, onPanel, &complete);
+    const bool deferred = d.state.composeCursor.active;
+    const auto plan = gopcompose::fullCopyPlan(gopcompose::panelRect(kWidth, kHeight));
+    const bool aborted = d.compose(plan, d.state.shadow, base, cursor, overlay, onPanel, &complete, nullptr, false, nullptr, false, deferred);
+    if (aborted) {
+        d.state.composeCursor.active = false;
+        return ShadowResult::aborted;
+    }
     CHECK(!d.state.composeCursor.active, "a look after the last row");
-    if (aborted || !complete || !d.redrawMovedCursor(frame, base, cursor, overlay, onPanel)) return false;
+    if (!complete) return ShadowResult::unsupported;
+    const uint8_t *rows = deferred ? d.fDirectShadowPixels : d.fScanout;
+    CHECK(d.sampled >= rows && d.sampled < rows + size_t(kStride) * kHeight, "statistics of another picture, deferred %d", deferred);
+    if (deferred) {
+        CHECK(splash == before, "rows on the framebuffer before the pointer has its place");
+        const auto pointerDrawn = d.redrawMovedCursor(frame, base, cursor, overlay, onPanel);
+        CHECK(splash == before, "the pointer on the framebuffer before its frame");
+        if (pointerDrawn != ShadowResult::complete) return pointerDrawn;
+        if (!gopdirect::publishShadow(plan, d.fScanout, d.fDirectShadowPixels, kStride, [&] { return d.directSourcesCurrent(d.state.shadow); }))
+            return ShadowResult::unsupported;
+    }
     const auto now = gopcompose::overlayOnPanel({.visible = true, .x = frame.x1, .y = frame.y1, .glyph = {0, 0, 64, 64}}, kWidth, kHeight);
     CHECK(onPanel == now, "the panel's pointer is not where the plane had it");
-    return true;
+    return ShadowResult::complete;
 }
 
 static void pointerDuringComposition(Pointer &pointer)
@@ -106,7 +123,7 @@ static void pointerDuringComposition(Pointer &pointer)
         NativeGopDisplay d;
         std::memset(splash.data(), 0, splash.size());
         auto frame = job(desktop, &pointer, {x + 10, y + 12});
-        CHECK(composeOverDirect(d, frame, false) && !d.looks, "looked with no direct frame on the panel");
+        CHECK(composeOverDirect(d, frame, false) == ShadowResult::complete && !d.looks, "looked with no direct frame on the panel");
         return splash;
     };
     const auto first = drawnAt(400, 300), last = drawnAt(path.back().first, path.back().second);
@@ -122,7 +139,7 @@ static void pointerDuringComposition(Pointer &pointer)
         d.state.composeCursor.enabled = true;
         d.moving = &frame;
         d.places = path;
-        CHECK(composeOverDirect(d, frame) && d.places.empty() && d.looks > path.size(), "%s: %u looks", c.what, d.looks);
+        CHECK(composeOverDirect(d, frame) == ShadowResult::complete && d.places.empty() && d.looks > path.size(), "%s: %u looks", c.what, d.looks);
         CHECK(sleptFor >= c.late, "%s: slept %u", c.what, sleptFor);
         CHECK(splash == last, "%s: not the frame with the pointer at its last place alone", c.what);
         CHECK(d.state.composeCursor.redrawn == 1 && d.fCopies == 2, "%s: %llu compositions", c.what, (unsigned long long)d.fCopies);
@@ -140,20 +157,28 @@ static void pointerDuringComposition(Pointer &pointer)
         d.state.composeCursor.enabled = c.enabled;
         d.eligible = c.eligible;
         d.lookTicks = c.ticks;
-        CHECK(composeOverDirect(d, frame) && d.looks == c.looks, "%s: %u looks", c.what, d.looks);
+        CHECK(composeOverDirect(d, frame) == ShadowResult::complete && d.looks == c.looks, "%s: %u looks", c.what, d.looks);
         CHECK(splash == first && !d.state.composeCursor.redrawn && d.fCopies == 1, "%s: composed again", c.what);
     }
-    // The desktop is written again after its rows were taken: the pointer's rectangles are not mixed into them, and the frame is refused.
-    {
-        std::memset(splash.data(), 0, splash.size());
+    // The desktop is written again under its rows, before the pointer's rectangles are drawn again, or before all of it is published; or
+    // its pixels cannot be had for the rows or for the rectangles. The framebuffer keeps the picture it had, every pixel of it.
+    struct Refused { const char *what; unsigned staleFrom, heldAt, checks; ShadowResult result; };
+    for (const auto &c : {Refused{"written under the rows", 0, 0, 1, ShadowResult::unsupported},
+                          {"written again", 1, 0, 2, ShadowResult::unsupported}, {"written at the last", 2, 0, 3, ShadowResult::unsupported},
+                          {"no rows", UINT32_MAX, 1, 0, ShadowResult::aborted}, {"no rectangles", UINT32_MAX, 2, 1, ShadowResult::aborted}}) {
+        for (size_t i = 0; i < splash.size(); ++i) splash[i] = uint8_t(i * 7 + 5);
+        const auto old = splash;
         NativeGopDisplay d;
         auto frame = job(desktop, &pointer, {410, 312});
         d.fDirectEnabled = true;
-        d.staleFrom = 1;
+        d.staleFrom = c.staleFrom;
+        d.heldAt = c.heldAt;
         d.state.composeCursor.enabled = true;
         d.moving = &frame;
         d.places = path;
-        CHECK(!composeOverDirect(d, frame) && d.sourceChecks == 2 && splash == first, "%u checks", d.sourceChecks);
+        const auto result = composeOverDirect(d, frame);
+        CHECK(result == c.result && d.sourceChecks == c.checks, "%s: result %d, %u checks", c.what, int(result), d.sourceChecks);
+        CHECK(splash == old, "%s: the last picture is gone", c.what);
     }
 }
 

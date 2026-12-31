@@ -266,7 +266,7 @@ struct NativeGopDisplay {
     void pollComposeCursor() { std::abort(); }   // no direct frame here
     bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, IOSurface *cursor, const gopcompose::Overlay &,
                  const Rect &onPanel, bool *complete = nullptr, const ScaledCopy *scaled = nullptr, bool recovering = false,
-                 bool *frameCopied = nullptr, bool leasedShadow = false);
+                 bool *frameCopied = nullptr, bool leasedShadow = false, bool deferPublish = false);
     void queueRefresh(const Job &, bool nativeRecovery = false);
     void drainFenceCursor_gated() {}
     void retryTick();
