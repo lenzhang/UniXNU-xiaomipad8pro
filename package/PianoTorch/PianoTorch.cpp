@@ -12,7 +12,6 @@
 #include "CallerPrivilege.h"
 #include "LogLine.h"
 #include <libkern/libkern.h>
-#include <libkern/c++/OSCollectionIterator.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/task.h>
@@ -153,12 +152,12 @@ char gState[128] = "starting";
 IOService *gThermal, *gBattery;
 uint64_t gNextLookupMs;
 
-IOService *lookup(const char *name)
+IOService *lookup(const char *name, const char *use)
 {
   OSDictionary *matching = IOService::serviceMatching(name);
   IOService *s = matching ? IOService::copyMatchingService(matching) : nullptr;
   OSSafeReleaseNULL(matching);
-  if (s) note("found %s (its temperature is part of the guard)", name);
+  if (s) note("found %s (%s)", name, use);
   return s;
 }
 
@@ -166,27 +165,13 @@ Temperatures readTemperatures(uint64_t now)
 {
   if ((!gThermal || !gBattery) && now >= gNextLookupMs) {
     gNextLookupMs = now + 10000;
-    if (!gThermal) gThermal = lookup("PianoThermal");
-    if (!gBattery) gBattery = lookup("AppleSmartBattery");
+    if (!gThermal) gThermal = lookup("PianoThermal", "the flash thermistor, logged only");
+    if (!gBattery) gBattery = lookup("AppleSmartBattery", "the battery temperature, part of the guard");
   }
   Temperatures t;
   if (gThermal) {
-    OSObject *o = gThermal->copyProperty("TemperaturesDeciC");   // retained: PianoThermal replaces the dictionary each update
-    if (OSDictionary *d = OSDynamicCast(OSDictionary, o)) {
-      if (OSCollectionIterator *it = OSCollectionIterator::withCollection(d)) {
-        while (OSSymbol *key = OSDynamicCast(OSSymbol, it->getNextObject())) {
-          OSNumber *n = OSDynamicCast(OSNumber, d->getObject(key));
-          if (!n) continue;
-          const int32_t deci = int32_t(n->unsigned32BitValue());
-          if (!t.socValid || deci > t.socDeci) t.socDeci = deci;
-          t.socValid = true;
-        }
-        it->release();
-      }
-    }
-    OSSafeReleaseNULL(o);
-    // B6's PMIC ADC publishes the flash thermistor separately from the TSENS hottest-per-controller map.
-    o = gThermal->copyProperty("BoardTemperaturesDeciC");
+    // B6's PMIC ADC publishes the flash thermistor. Retained: PianoThermal replaces the dictionary each update.
+    OSObject *o = gThermal->copyProperty("BoardTemperaturesDeciC");
     if (OSDictionary *d = OSDynamicCast(OSDictionary, o)) {
       if (OSNumber *n = OSDynamicCast(OSNumber, d->getObject("flash"))) {
         t.flashDeci = int32_t(n->unsigned32BitValue());
@@ -206,12 +191,10 @@ Temperatures readTemperatures(uint64_t now)
   return t;
 }
 
-void temperatureText(const Temperatures &t, char *flash, char *soc, char *battery, unsigned size)
+void temperatureText(const Temperatures &t, char *flash, char *battery, unsigned size)
 {
   if (t.flashValid) snprintf(flash, size, "%d.%dC", t.flashDeci / 10, t.flashDeci % 10);
   else strlcpy(flash, "none", size);
-  if (t.socValid) snprintf(soc, size, "%d.%dC", t.socDeci / 10, t.socDeci % 10);
-  else strlcpy(soc, "none", size);
   if (t.batteryValid) snprintf(battery, size, "%d.%02dC", t.batteryCenti / 100, t.batteryCenti % 100);
   else strlcpy(battery, "none", size);
 }
@@ -568,9 +551,9 @@ void PianoTorch::serve()
       char what[96];
       snprintf(what, sizeof what, "%s, %u mA %u s", r.source, r.ma, r.seconds);
       logOutcome(what, o, r.ma);
-      char flash[24], soc[24], battery[24];
-      temperatureText(t, flash, soc, battery, sizeof flash);
-      note("temperatures: flash %s, SoC %s, battery %s", flash, soc, battery);
+      char flash[24], battery[24];
+      temperatureText(t, flash, battery, sizeof flash);
+      note("temperatures: flash %s, battery %s", flash, battery);
       lastLogMs = now;
       lastStatus[0] = o.live.status1;
       lastStatus[1] = o.live.status2;
@@ -580,9 +563,10 @@ void PianoTorch::serve()
         logOutcome("guard", o, 0);
       } else if (now - lastLogMs >= 30000 || o.live.status1 != lastStatus[0] || o.live.status2 != lastStatus[1] ||
                  o.live.status3 != lastStatus[2]) {
-        note("lit: %s; status %02x %02x %02x rt %02x enables %02x %02x; SoC %d.%d C battery %d.%02d C", state, o.live.status1,
-             o.live.status2, o.live.status3, o.live.rt, o.live.moduleEn, o.live.chanEn, t.socValid ? t.socDeci / 10 : 0,
-             t.socValid ? t.socDeci % 10 : 0, t.batteryValid ? t.batteryCenti / 100 : 0, t.batteryValid ? t.batteryCenti % 100 : 0);
+        char flash[24], battery[24];
+        temperatureText(t, flash, battery, sizeof flash);
+        note("lit: %s; status %02x %02x %02x rt %02x enables %02x %02x; flash %s battery %s", state, o.live.status1,
+             o.live.status2, o.live.status3, o.live.rt, o.live.moduleEn, o.live.chanEn, flash, battery);
         lastLogMs = now;
         lastStatus[0] = o.live.status1;
         lastStatus[1] = o.live.status2;

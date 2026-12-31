@@ -378,7 +378,7 @@ class Controller {
 
 // ----------------------------------------------------------------------------------------------------------- the guard
 enum class Reason : uint8_t {
-  none, user, consoleChanged, socHot, batteryHot, timeout, bootFoundOn, pmicThermal, pmicCurrent, pmicVoltage, shortCircuit, statusUnreadable, lostState, writeFailed,
+  none, user, consoleChanged, batteryHot, timeout, bootFoundOn, pmicThermal, pmicCurrent, pmicVoltage, shortCircuit, statusUnreadable, lostState, writeFailed,
   sleep, shutdown
 };
 inline const char *reasonName(Reason r)
@@ -386,7 +386,6 @@ inline const char *reasonName(Reason r)
   switch (r) {
     case Reason::none: return "none";
     case Reason::consoleChanged: return "console user changed";
-    case Reason::socHot: return "SoC temperature";
     case Reason::batteryHot: return "battery temperature";
     case Reason::user: return "asked";
     case Reason::timeout: return "the time limit";
@@ -405,21 +404,20 @@ inline const char *reasonName(Reason r)
 }
 
 struct GuardConfig {
-  int32_t socMaxDeci = 850;       // Piano B12: the hottest TSENS controller (PianoThermal's warm level)
   int32_t batteryMaxCenti = 4500; // Piano B12: the gauges' battery temperature
 };
 
 // The temperatures other drivers publish (absent when that driver is not running: the time limit and the module's own bits
-// still apply).
+// still apply). The processor's says nothing about the lamp and is no limit, as in the stock drivers (UPSTREAM). The flash
+// thermistor is only logged.
 struct Temperatures {
-  bool socValid = false, batteryValid = false, flashValid = false;
-  int32_t socDeci = 0, batteryCenti = 0, flashDeci = 0;
+  bool batteryValid = false, flashValid = false;
+  int32_t batteryCenti = 0, flashDeci = 0;
 };
 
-// Why an on request is refused before any write (the temperatures), or Reason::none.
+// Why an on request is refused before any write (the battery's temperature), or Reason::none.
 inline Reason refuseOn(const Temperatures &t, const GuardConfig &c)
 {
-  if (t.socValid && t.socDeci >= c.socMaxDeci) return Reason::socHot;
   if (t.batteryValid && t.batteryCenti >= c.batteryMaxCenti) return Reason::batteryHot;
   return Reason::none;
 }

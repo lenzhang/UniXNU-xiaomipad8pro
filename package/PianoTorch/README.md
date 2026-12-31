@@ -29,9 +29,10 @@ turns the lamp off. An open indication can accompany the real-time fault bit. It
 not prove a short or establish optical output. Lost enables or two unreadable guard
 samples also cause OFF.
 
-PianoThermal supplies the hottest TSENS reading (85 °C trip) and the separate
-`BoardTemperaturesDeciC.flash` reading (ADC 0x145). The flash thermistor has no qualified
-independent cutoff. AppleSmartBattery supplies `Temperature` in centidegrees (45 °C trip).
+PianoThermal supplies `BoardTemperaturesDeciC.flash` (ADC 0x145), which is logged. The flash
+thermistor has no qualified independent cutoff. AppleSmartBattery supplies `Temperature` in
+centidegrees (45 °C trip). The processor's temperature is no limit: stock's flash drivers read
+none, and 85 °C, the former limit, is ordinary use with a cool lamp (W-453).
 The driver keeps the PMIC guard when other providers have no sample.
 
 ## Host checks

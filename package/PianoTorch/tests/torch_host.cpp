@@ -422,13 +422,12 @@ static void testGuard()
   o = t.poll(72000, temps);
   CHECK(!o.lit && o.reason == Reason::shortCircuit);
   a.r(kPpid, kRegStatus1) = 0;
-  // temperatures: refused when hot, off when it gets hot
-  temps.socValid = true;
-  temps.socDeci = 900;
-  CHECK(t.request(200000, 50, 0, temps).reason == Reason::socHot && !t.lit());
-  temps.socDeci = 500;
-  CHECK(t.request(200000, 50, 0, temps).lit);
+  // the battery's temperature: refused when hot, off when it gets hot
   temps.batteryValid = true;
+  temps.batteryCenti = 4600;
+  CHECK(t.request(200000, 50, 0, temps).reason == Reason::batteryHot && !t.lit());
+  temps.batteryCenti = 3700;
+  CHECK(t.request(200000, 50, 0, temps).lit);
   temps.batteryCenti = 4600;
   o = t.poll(201000, temps);
   CHECK(!o.lit && o.reason == Reason::batteryHot);

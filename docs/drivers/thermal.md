@@ -812,7 +812,7 @@ of the older ones found. CPU idle and cluster power collapse do not touch the TS
   None reaches PianoThermal today, and none is added here (a ledger row): an open neural-processor session (PianoFastrpc,
   PianoCdsp), a streaming camera (PianoCamera), an active video decode (PianoVideo calls `piano-thermal-skin-temps` on
   PianoThermal's messages and on a 5 s tick while its cap is open, a call PianoA830 and PianoPower make too, without the session's
-  state), the torch (PianoTorch only reads `TemperaturesDeciC`), the modem and Wi-Fi.
+  state), the torch (PianoTorch only reads `BoardTemperaturesDeciC`), the modem and Wi-Fi.
 - `test_thermal_stall.py` with `thermal_stall.cpp`, and `stall_watch_host.cpp`: the thread stopped at every place of a pass (§18).
 - `test_thermal_events.py --mutants`: one fault at a time (a scheduler event that brings a sweep, no guard, a window that does not
   move, no heartbeat, ...); each must be found.

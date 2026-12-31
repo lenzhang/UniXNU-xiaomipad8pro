@@ -205,7 +205,7 @@ int main() {
   checkOff();
   regs[kRegStatus1] = regs[kRegIntRtSts] = 0;
   CHECK(panel(2) == 0);
-  temps = {.socValid = true, .socDeci = 850};
+  temps = {.batteryValid = true, .batteryCenti = 4500};
   writes.clear();
   CHECK(panel(4) == 0);
   checkOff();

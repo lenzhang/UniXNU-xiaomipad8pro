@@ -216,21 +216,16 @@ void testFaultCutoffs()
     pmic.reg[addr] = 0;
   }
 
-  const struct { Temperatures below, at; Reason reason; } temperatures[] = {
-    {{.socValid = true, .socDeci = 849}, {.socValid = true, .socDeci = 850}, Reason::socHot},
-    {{.batteryValid = true, .batteryCenti = 4499}, {.batteryValid = true, .batteryCenti = 4500}, Reason::batteryHot},
-  };
-  for (const auto &[below, at, reason] : temperatures) {
-    FlashPmic pmic;
-    Torch torch(pmic.bus(), {}, 400);
-    const auto refused = torch.request(0, 400, 10, at);
-    CHECK(!refused.lit && refused.reason == reason && pmic.writeAttempts == 0);
-    CHECK(torch.request(0, 300, 0).lit);
-    CHECK(torch.poll(1000, below).lit);
-    const auto off = torch.poll(2000, at);
-    CHECK(off.steps.writes == 4 && off.steps.readbacks == 4);
-    checkTeardown(pmic, torch, off, reason);
-  }
+  const Temperatures below{.batteryValid = true, .batteryCenti = 4499}, at{.batteryValid = true, .batteryCenti = 4500};
+  FlashPmic pmic;
+  Torch torch(pmic.bus(), {}, 400);
+  const auto refused = torch.request(0, 400, 10, at);
+  CHECK(!refused.lit && refused.reason == Reason::batteryHot && pmic.writeAttempts == 0);
+  CHECK(torch.request(0, 300, 0).lit);
+  CHECK(torch.poll(1000, below).lit);
+  const auto off = torch.poll(2000, at);
+  CHECK(off.steps.writes == 4 && off.steps.readbacks == 4);
+  checkTeardown(pmic, torch, off, Reason::batteryHot);
 }
 
 void testSpmiWriteFaults()

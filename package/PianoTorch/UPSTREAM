@@ -47,7 +47,10 @@ Specifications only (no code, comment or table copied):
     shared green privacy LED) are calibration/behaviour data only; no Ubuntu source was copied. The source project's MIT notice is
     `LICENSE` (Copyright (c) 2026 yzddmr6); its permission/disclaimer remains the provenance notice for these facts. The V4L2 close
     behaviour remains a required explicit-off guard.
-Not read and not used for anything: any Qualcomm or Xiaomi binary, any Apple binary.
+W-453, behaviour only: the stock tablet's leds-qti-flash.ko and leds-qcom-flash.ko (vendor_dlkm), read as their lists of imported
+  symbols and their strings. Neither imports a thermal-zone or temperature-sensor function; leds-qti-flash limits by its own module's
+  thermal levels and by the battery. So the processor's temperature is no limit here either.
+Not read and not used for anything else: any Qualcomm or Xiaomi binary, any Apple binary.
 
 Foreground production port, superseding the historical host-only comparison above:
   yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
