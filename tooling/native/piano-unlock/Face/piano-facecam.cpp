@@ -6,7 +6,7 @@
 // front camera at the driver (PianoCamera's user client, root only), so no application is between the sensor and the comparison and no
 // camera permission is involved; then it gives up root. It knows no template and no password, and writes no file.
 //
-//   piano-facecam check|enroll QUARTERS     (QUARTERS: how often the picture is first turned by 90 degrees; it tries the others itself)
+//   piano-facecam check|enroll QUARTERS     (QUARTERS: the last known way up, in quarter turns; for a picture without a face)
 #include <IOKit/IOKitLib.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -91,12 +91,6 @@ struct Camera {
     const uint8_t *slot(const PianoCameraLiveFrame &f) const { return reinterpret_cast<const uint8_t *>(ring) + size_t(f.slot) * kPianoCameraSlotBytes; }
 };
 
-// A sideways face is found now and then, with points that are not where they belong.
-static bool level(const FaceObservation &f) {
-    const float ex = f.points[2] - f.points[0], ey = f.points[3] - f.points[1];
-    return ex > 0 && fabsf(ey) < ex;
-}
-
 static bool preview(const Picture &p, const FaceObservation &f, Look look) {
     PreviewPacket head = {};
     const int side = std::max(p.width, p.height);
@@ -145,9 +139,9 @@ int main(int argc, char **argv) {
         if (!camera.giveBack(f)) return fail(kCameraStopped);
         ++frames;
         if (!good) continue;
-        const Picture upright = turned(seen, quarters);
+        Picture upright;
         FaceObservation face;
-        const bool found = nets.detect(upright, face) && level(face);
+        const bool found = nets.find(seen, quarters, upright, face);
         LookPacket look = {uint32_t(Look::None), uint32_t(quarters), {}};
         if (found && nets.describe(upright, face)) {
             look.look = uint32_t(judge(face, true, uint32_t(std::max(upright.width, upright.height))));
@@ -155,8 +149,6 @@ int main(int argc, char **argv) {
         }
         if (!packet(kPacketLook, &look, sizeof(look))) return 0;
         if (enroll && !preview(upright, face, Look(look.look))) return 0;
-        // The other way up first, then the two sides.
-        if (!found) quarters = (quarters + ((frames & 1) ? 2 : 1)) & 3;
     }
     return 0;
 }

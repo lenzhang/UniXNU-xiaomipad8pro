@@ -213,10 +213,10 @@ def manifest_tests(tmp):
     unlock_inside = [f'{unlock_bundle}/Contents/{name}' for name in ('Info.plist', 'MacOS/PianoUnlock', '_CodeSignature/CodeResources')]
     check(unlock['on'] and sorted(f['dest'] for f in unlock['files']) == sorted([
         *unlock_inside, '/usr/local/bin/piano-unlock-ctl', '/usr/local/libexec/piano-unlock/restore_authdb.sh',
-        '/usr/local/libexec/piano-unlockd']) and all(stage.dest_kind(d) == 'file' for d in unlock_inside) and
+        '/usr/local/libexec/piano-unlock/piano-facecam', '/usr/local/libexec/piano-unlock/face.model', '/usr/local/libexec/piano-unlockd']) and all(stage.dest_kind(d) == 'file' for d in unlock_inside) and
         not any(map(stage.dest_kind, ('/Library/Security/SecurityAgentPlugins/x', f'{unlock_bundle}/x',
                                       f'{unlock_bundle}/Contents/../Info.plist'))),
-        'piano-unlock: AuthorizationPlugin bundle, daemon, CLI and emergency recovery script staged')
+        'piano-unlock: AuthorizationPlugin bundle, daemon, CLI, camera helper, face networks and emergency recovery script staged')
     scoped = dict(plan, units=[unlock])
     tree = stage.staging_tree(scoped, stage.build_all(scoped, tmp))
     unlock_root = tmp / 'unlock-root'
@@ -2030,7 +2030,7 @@ def live_tests(tmp):
                               '/usr/local/libexec/piano-pen-agent', '/usr/local/bin/piano-pen',
                               '/usr/local/libexec/piano-thermald', '/usr/local/libexec/piano-panel-rate', '/usr/local/bin/boot-switch',
                               '/usr/local/libexec/piano-update/piano-esp-fat',
-                              '/usr/local/bin/piano-unlock-ctl', '/usr/local/libexec/piano-unlockd',
+                              '/usr/local/bin/piano-unlock-ctl', '/usr/local/libexec/piano-unlockd', '/usr/local/libexec/piano-unlock/piano-facecam',
                               '/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/MacOS/PianoUnlock',
                               '/usr/local/libexec/piano-wallpaper-sync',
                               '/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard',
@@ -2071,6 +2071,7 @@ def live_tests(tmp):
                   '/usr/local/libexec/piano-update/piano-esp-fat',
                   '/usr/local/bin/piano-unlock-ctl',
                   '/usr/local/libexec/piano-unlockd',
+                  '/usr/local/libexec/piano-unlock/piano-facecam',
                   '/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/MacOS/PianoUnlock',
                   '/usr/local/libexec/piano-sleepd',
                   '/usr/local/libexec/piano-osk',

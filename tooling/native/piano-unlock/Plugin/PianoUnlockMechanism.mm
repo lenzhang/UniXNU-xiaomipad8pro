@@ -34,6 +34,7 @@
 #include "PianoUnlockClient.h"
 #include "PianoUnlockCore.h"
 #include "PianoUnlockBridge.h"
+#include "PianoFaceWait.h"
 
 using namespace piano_unlock;
 
@@ -245,6 +246,7 @@ struct PianoUnlockMechCtx {
     PianoUnlockWindow * __strong window;
     id __strong screenObserver;
     std::shared_ptr<std::atomic<bool>> alive;
+    std::shared_ptr<PianoFaceWait> face;   // main thread only
     std::atomic<bool> completed{false};
     std::atomic<bool> deactivated{false};
     DisplayAlignState targetDisplayState;
@@ -265,6 +267,8 @@ static std::shared_ptr<std::string> makeSecureSecretPtr(std::string &&secret) {
 static void teardownUnlockWindow(PianoUnlockMechCtx *m) {
     if (!m) return;
     void (^closeBlock)(void) = ^{
+        if (m->face) m->face->stop();
+        m->face = nullptr;
         PianoUnlockWindow *win = m->window;
         id obs = m->screenObserver;
         m->window = nil;
@@ -647,7 +651,9 @@ static OSStatus pianoMechInvoke(AuthorizationMechanismRef inMechanism) {
             onUpdatePrefs, onFetchStatus, onSetOskVisible);
         rootView.frame = NSMakeRect(0, 0, scrFrame.size.width, scrFrame.size.height);
         rootView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        win.contentView = rootView;
+        NSView *content = [[NSView alloc] initWithFrame:rootView.frame];
+        [content addSubview:rootView];
+        win.contentView = content;
         m->window = win;
 
         std::shared_ptr<std::atomic<bool>> mechAlive = m->alive;
@@ -664,6 +670,19 @@ static OSStatus pianoMechInvoke(AuthorizationMechanismRef inMechanism) {
             [w setFrame:f display:YES];
             w.contentView.frame = NSMakeRect(0, 0, f.size.width, f.size.height);
         }];
+
+        // Face unlock, beside the PIN and the pattern: the service looks, and answers with the credentials.
+        __block std::weak_ptr<PianoFaceWait> looker;
+        NSView *hud = PianoCreateFaceHud(^{
+            if (auto face = looker.lock()) face->look();
+        });
+        hud.frame = NSMakeRect(round((scrFrame.size.width - hud.frame.size.width) / 2),
+                               scrFrame.size.height - hud.frame.size.height - 12, hud.frame.size.width, hud.frame.size.height);
+        hud.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMinYMargin;
+        [content addSubview:hud];
+        m->face = PianoFaceWait::start(^(int32_t state) { PianoSetFaceHud(hud, state); },
+                                       ^(const std::string &user, std::string &password) { completeUnlock(m, user, password, "face"); });
+        looker = m->face;
 
         [NSApp activateIgnoringOtherApps:YES];
         [win makeKeyAndOrderFront:nil];

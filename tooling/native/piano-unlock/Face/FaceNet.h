@@ -334,6 +334,23 @@ public:
         return best > 0.f;
     }
 
+    // The clearest face of the four ways the tablet can be held. Four looks, not the first that finds one: YuNet also finds upside-down
+    // faces and gives them points as if they were upright, which describe nobody, but it is less sure of them than of the upright one.
+    bool find(const Picture &seen, int &quarters, Picture &upright, FaceObservation &out) {
+        int best = -1;
+        FaceObservation f;
+        for (int q = 0; q < 4; ++q) {
+            Picture p = turned(seen, q);
+            if (!detect(p, f)) continue;
+            const float ex = f.points[2] - f.points[0], ey = f.points[3] - f.points[1];
+            if (!(ex > 0 && fabsf(ey) < ex) || (best >= 0 && f.score <= out.score)) continue;
+            best = q, out = f, upright = std::move(p);
+        }
+        if (best < 0) upright = turned(seen, quarters);
+        else quarters = best;
+        return best >= 0;
+    }
+
     // The face of OUT.points, upright at 112 x 112, and its 128 numbers. False when it cannot be computed.
     bool describe(const Picture &p, FaceObservation &out) {
         float a, b, tx, ty;

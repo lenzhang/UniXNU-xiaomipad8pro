@@ -7,6 +7,8 @@
 #   - piano-unlock-ctl   (arm64e CLI + event-driven Aqua Lock Screen grace-period watcher)
 #   - piano-unlockd      (arm64e privileged LaunchDaemon / PianoHelper system service)
 #   - PianoUnlock.bundle (arm64e AuthorizationPlugin loaded by SecurityAgentHelper-arm64)
+#   - piano-facecam and face.model (face unlock: the service's camera helper and its two networks; Face/make-face-model.py
+#     downloads those once, by pinned SHA-256, into out/face-models, or takes them from $PIANO_FACE_MODELS)
 #
 # Usage:
 #   bash tooling/native/piano-unlock/build.sh [OUT_DIR] [--force]
@@ -48,12 +50,20 @@ INPUT_STAMP="$(
       "$SRC_DIR/Plugin/PianoUnlockMechanism.mm" \
       "$SRC_DIR/Plugin/PianoLockScreenPolicyCore.swift" \
       "$SRC_DIR/Plugin/PianoPatternGridView.swift" \
-      "$SRC_DIR/Plugin/PianoPinPadView.swift"
+      "$SRC_DIR/Plugin/PianoPinPadView.swift" \
+      "$SRC_DIR/Plugin/PianoFaceWait.h" \
+      "$SRC_DIR/Plugin/PianoFaceHud.swift" \
+      "$SRC_DIR"/Face/*.* \
+      "$REPO_ROOT/tooling/camera/CameraLiveIsp.h" \
+      "$REPO_ROOT/tooling/native/piano-sleepd/SleepPolicy.h" \
+      "$REPO_ROOT/package/PianoCamera/PianoCameraABI.h" \
+      "$REPO_ROOT/package/PianoCamera/CameraIsp.h"
   } | /usr/bin/shasum -a 256 | awk '{print $1}'
 )"
 
 if [ "$FORCE_BUILD" -eq 0 ] && [ -f "$STAMP_FILE" ] && [ "$(cat "$STAMP_FILE")" = "$INPUT_STAMP" ] &&
    [ -x "$OUT_DIR/piano-unlock-ctl" ] && [ -x "$OUT_DIR/piano-unlockd" ] &&
+   [ -x "$OUT_DIR/piano-facecam" ] && [ -f "$OUT_DIR/face.model" ] &&
    [ -x "$BUNDLE_DIR/Contents/MacOS/PianoUnlock" ] &&
    [ -f "$BUNDLE_DIR/Contents/Info.plist" ] &&
    [ -f "$BUNDLE_DIR/Contents/_CodeSignature/CodeResources" ] &&
@@ -107,6 +117,16 @@ xcrun --sdk macosx clang++ "${CXX_FLAGS[@]}" \
   -framework CoreFoundation \
   -o "$OUT_DIR/piano-unlockd"
 
+# 2b. Face unlock: the camera helper (no GPU, no Neural Engine, no runtime library) and its networks
+xcrun --sdk macosx clang -arch arm64e -isysroot "$SDK" -mmacosx-version-min=26.0 -O3 -Wall -Wextra -Werror \
+  -c "$SRC_DIR/Face/FaceIsp.c" -o "$WORK/FaceIsp.o"
+xcrun --sdk macosx clang++ "${CXX_FLAGS[@]}" -O3 \
+  "$SRC_DIR/Face/piano-facecam.cpp" "$WORK/FaceIsp.o" \
+  -framework IOKit \
+  -framework CoreFoundation \
+  -o "$OUT_DIR/piano-facecam"
+python3 "$SRC_DIR/Face/make-face-model.py" "$OUT_DIR/face.model"
+
 # 3. Build PianoUnlock.bundle (arm64e AuthorizationPlugin + SwiftUI Liquid Glass)
 if [ -d "$BUNDLE_DIR" ]; then
   rm -f "$BUNDLE_DIR/Contents/MacOS/PianoUnlock" \
@@ -131,6 +151,7 @@ xcrun swiftc \
   "$SRC_DIR/Plugin/PianoLockScreenPolicyCore.swift" \
   "$SRC_DIR/Plugin/PianoPatternGridView.swift" \
   "$SRC_DIR/Plugin/PianoPinPadView.swift" \
+  "$SRC_DIR/Plugin/PianoFaceHud.swift" \
   -o "$WORK/PianoUnlockSwiftUI.o"
 
 xcrun swiftc \
@@ -154,9 +175,10 @@ install -m 0644 "$SRC_DIR/Plugin/Info.plist" "$BUNDLE_DIR/Contents/Info.plist"
 # 4. Ad-hoc sign & verify strict seals (stage.py reads CDHashes from staged Mach-Os)
 codesign --force --sign - --identifier com.unixnu.piano.unlock-ctl --pagesize 4096 "$OUT_DIR/piano-unlock-ctl" 2>/dev/null
 codesign --force --sign - --identifier com.unixnu.piano.unlockd --pagesize 4096 "$OUT_DIR/piano-unlockd" 2>/dev/null
+codesign --force --sign - --identifier com.unixnu.piano.facecam --pagesize 4096 "$OUT_DIR/piano-facecam" 2>/dev/null
 codesign --force --sign - --identifier com.unixnu.PianoUnlock --pagesize 4096 "$BUNDLE_DIR" 2>/dev/null
 
-for target in "$OUT_DIR/piano-unlock-ctl" "$OUT_DIR/piano-unlockd" "$BUNDLE_DIR"; do
+for target in "$OUT_DIR/piano-unlock-ctl" "$OUT_DIR/piano-unlockd" "$OUT_DIR/piano-facecam" "$BUNDLE_DIR"; do
   codesign --verify --strict "$target"
 done
 

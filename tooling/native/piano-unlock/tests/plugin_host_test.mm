@@ -39,10 +39,20 @@ NSView *PianoCreateUnlockRootView(NSString *status, void (^pin)(NSString *, Pian
     return [[NSView alloc] init];
 }
 
+static std::vector<int32_t> gFace;   // what the pill was told
+static void (^gLook)(void);
+NSView *PianoCreateFaceHud(void (^look)(void)) {
+    gLook = look;
+    return [[NSView alloc] init];
+}
+void PianoSetFaceHud(NSView *, int32_t state) { gFace.push_back(state); }
+
 // The fake daemon
 static std::mutex gServerMutex;
 static std::function<std::string(const std::string &)> gAnswer;   // an empty answer: silence until the client gives up
 static std::atomic<int> gUiOk{0};
+static std::atomic<int> gFaceConnection{-1}, gFaceLooks{0};   // while the plug-in waits for a face
+static std::atomic<bool> gFaceService{false};                 // false: a service from before face unlock
 
 static void serve() {
     const int s = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -64,6 +74,17 @@ static void serve() {
                 std::string cmd, reply;
                 (void)piano_unlock::json_detail::findJsonString(req, "cmd", cmd);
                 if (cmd == "ui_ok") ++gUiOk;
+                if (cmd == "face_wait") {
+                    if (!gFaceService) {
+                        (void)write(c, "{\"ok\":false,\"error\":\"unknown_cmd\"}\n", 36);
+                    } else {
+                        gFaceConnection = c;
+                        while (read(c, buf, sizeof(buf)) > 0) ++gFaceLooks;
+                        gFaceConnection = -1;
+                    }
+                    close(c);
+                    return;
+                }
                 {
                     std::lock_guard<std::mutex> lock(gServerMutex);
                     reply = gAnswer(cmd);
@@ -217,17 +238,54 @@ int main() {
         (void)pump(1.5, ^{ return false; });
         CHECK(gAllowed == before, "no result for a deactivated mechanism");
 
-        // 7. The crash guard tripped: the plain prompt, no SwiftUI
+        // 7. Face unlock beside the PIN: the pill follows the service, a tap asks for another look, and a match logs in with exactly what the
+        //    service sent, in pieces as it may come. When the login window goes, so does the connection (and with it the camera).
+        answer(healthy);
+        gFaceService = true;
+        auto say = [](const std::string &text) { (void)write(gFaceConnection, text.data(), text.size()); };
+        gFace.clear();
+        (void)invoke();
+        CHECK(pump(5, ^{ return gFaceConnection.load() >= 0; }), "the plug-in waits for a face");
+        say("{\"ok\":true,\"event\":\"ready\"}\n{\"ok\":true,\"event\":\"looking\"}\n");
+        CHECK(pump(2, ^{ return gFace == std::vector<int32_t>({1, 2}); }), "ready, looking");
+        say("{\"ok\":true,\"event\":\"ready\"}\n");
+        CHECK(pump(2, ^{ return gFace.size() == 3 && gFace[2] == 1; }) && gAllowed == before, "a wrong face changes nothing");
+        gLook();
+        CHECK(pump(2, ^{ return gFaceLooks == 1; }), "a tap asks for another look");
+        say("{\"ok\":true,\"event\":\"match\",\"username\":\"alice\",\"pass");
+        (void)pump(0.2, ^{ return false; });
+        CHECK(gAllowed == before, "half a line is nothing");
+        say("word\":\"f\\\"p\\u0001\"}\n");
+        CHECK(pump(2, ^{ return gAllowed == before + 1; }) && gUser == "alice" && gPassword == "f\"p\x01" && gFace.back() == 3, "a face: exact credentials");
+        CHECK(pump(2, ^{ return gFaceConnection.load() < 0; }), "one match ends the wait");
+
+        (void)invoke();
+        CHECK(pump(5, ^{ return gFaceConnection.load() >= 0; }), "invoked again: it waits again");
+        gPlugin->MechanismDeactivate(gMech);
+        CHECK(pump(5, ^{ return gDeactivated == 2 && gFaceConnection.load() < 0; }), "deactivated: the connection ends");
+        // A match without a password, or a refusal, is no login.
+        for (const char *odd : {"{\"ok\":true,\"event\":\"match\",\"username\":\"alice\"}\n", "{\"ok\":false,\"event\":\"match\",\"username\":\"alice\",\"password\":\"x\"}\n",
+                                "{\"ok\":false,\"event\":\"error\",\"error\":\"unauthorized\"}\n", "not json\n"}) {
+            (void)invoke();
+            CHECK(pump(5, ^{ return gFaceConnection.load() >= 0; }), "wait");
+            gFace.clear();
+            say(odd);
+            CHECK(pump(2, ^{ return gFace == std::vector<int32_t>({0}); }) && gAllowed == before + 1, odd);
+        }
+        gFaceService = false;
+        const int faces = gAllowed;
+
+        // 8. The crash guard tripped: the plain prompt, no SwiftUI
         answer([](const std::string &cmd) { return cmd == "ui_begin" ? std::string("{\"ok\":true,\"plainPrompt\":true}\n") : healthy(cmd); });
         const int views = gViews;
         (void)invoke();
-        CHECK(pump(5, ^{ return gModals == 1 && gAllowed == before + 1; }) && gViews == views && gUser == "alice" && gPassword == "typed",
+        CHECK(pump(5, ^{ return gModals == 1 && gAllowed == faces + 1; }) && gViews == views && gUser == "alice" && gPassword == "typed",
               "plain prompt logs in without the SwiftUI view");
 
         gPlugin->MechanismDestroy(gMech);
         (void)pump(0.2, ^{ return false; });
         unlink(piano_unlock_client::kSocketPaths[0]);
-        printf("PASS: piano-unlock plugin_host_test (7/7: no daemon, invoked again, wedged daemon, PIN, fail-open, deactivated, crash guard)\n");
+        printf("PASS: piano-unlock plugin_host_test (8/8: no daemon, invoked again, wedged daemon, PIN, fail-open, deactivated, face, crash guard)\n");
         fflush(stdout);
         _exit(0);
     }
