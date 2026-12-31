@@ -173,9 +173,10 @@ struct IOService {
   unsigned acquisitions = 0;
   bool leaseValid = true;
   bool failPlatform = false, emptyLease = false;
-  uint32_t blocker = 0;              // the refusal's fence, while refusals lasts
+  uint64_t blocker = 0;              // the refusal's job or fence, while refusals lasts
   unsigned refusals = UINT32_MAX, asked = 0;
   pianodisplay::LeaseDiagnostic refusal{};
+  pianodisplay::LeaseFailure refused{};   // the last answer
   int callPlatformFunction(const char *name, bool, void *arg, void *output, void *waitsFor, void *)
   {
     assert(!std::strcmp(name, "native-adreno-display-lease"));
@@ -189,9 +190,10 @@ struct IOService {
     if (invalid != pianodisplay::LeaseFailure::none)
       diagnostic = {invalid};
     *static_cast<pianodisplay::LeaseDiagnostic *>(output) = diagnostic;
+    refused = diagnostic.failure;
     if (diagnostic.failure != pianodisplay::LeaseFailure::none) {
       if (refusals != UINT32_MAX) --refusals;
-      if (waitsFor) *static_cast<uint32_t *>(waitsFor) = diagnostic.failure == refusal.failure ? blocker : 0;
+      if (waitsFor) *static_cast<uint64_t *>(waitsFor) = diagnostic.failure == refusal.failure ? blocker : 0;
       return kIOReturnUnsupported;
     }
     if (emptyLease)
@@ -293,7 +295,7 @@ struct NativeGopDisplay {
     gopaccount::Accounting accounting;
     goptrace::Shown shown;
     gopdirect::LeaseStats leaseStats;
-    gopdirect::LeaseWaits leaseWaits{.limitNs = 20000000};
+    gopdirect::LeaseWaits leaseWaits{.limitNs = 20000000, .oneJob = true};
     PianoDpuCursorRequest planeCursor{}, directCursor{};
     gopcompose::CursorHoldImage cursorHoldImage;
     // Copy worker only. The DPU independently pins each submitted tile.
@@ -406,16 +408,18 @@ struct NativeGopDisplay {
   bool runOrdinaryFallback(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence);
   bool gpuRetired(uint32_t, bool = false) { return true; }
   gopfence::Acquire waitDirectFallback(const Job &);
-  bool waitDirectLease(const Job &, uint32_t blocker, uint64_t started);
+  bool waitDirectLease(const Job &, uint64_t blocker, uint64_t started, bool alone);
   bool takeDirectLease(const Job &, IOService *, PianoDpuDirectRequest &, pianodisplay::LeaseDiagnostic &, bool &stale);
   // The fence passes gpuBusyUs from now, or not within the limit; what else happens meanwhile is the test's.
   uint64_t gpuBusyUs = 0;
   unsigned leaseWaits = 0;
   std::function<void()> duringWait;
-  bool waitGpuFence(uint64_t fence, bool *answered, uint64_t started, bool exact, uint64_t limitNs)
+  bool waitGpuFence(uint64_t fence, bool *answered, uint64_t started, bool exact, uint64_t limitNs, bool alone)
   {
     ++leaseWaits;
     assert(fence == gpu.blocker && !exact && limitNs == scratch.leaseWaits.limitNs);
+    // One job only where the refusal names one: a fence of the coverage stands for everything before it.
+    assert(alone == (scratch.leaseWaits.oneJob && gpu.refused == pianodisplay::LeaseFailure::lockedRingBusy));
     if (fShotEnabled) assert(fCapture.check(fCapture.epoch, true) == 0);   // a shot can be taken
     uint64_t spent = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - started, &spent);

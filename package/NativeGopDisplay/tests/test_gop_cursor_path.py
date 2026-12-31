@@ -177,9 +177,28 @@ void NativeGopDisplay::testLeaseWait()
     }
     assert(mach_absolute_time() - started <= 20000 + 1000);   // the limit is the frame's, however many waits
     assert(waits.maxUs <= 20000 && waits.us <= 20000);
+    const bool job = c.failure == F::lockedRingBusy;
+    assert(waits.jobs == (job ? c.waits - (c.direct ? 0 : c.givenUp) : 0) && !waits.overtook && waits.expired == c.givenUp);
     assert(d.scratch.leaseStats.counter(unsigned(c.failure)) == unsigned(!c.direct));
     finish(d);
     if (c.direct) assert(d.restoreDirect());
+  }
+  for (const bool oneJob : {true, false}) {   // older work goes on after the job; off, the wait is for that, too
+    NativeGopDisplay d;
+    IOSurface base{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
+    const Job job = frame(d, base);
+    d.gpu.refusal = {F::lockedRingBusy};
+    d.gpu.blocker = 0x100000007ull;   // the whole sequence, not its fence
+    d.gpu.refusals = 1;
+    d.gpuBusyUs = 3000;
+    d.sequenceRetired = 0x100000002ull;
+    d.scratch.leaseWaits.oneJob = oneJob;
+    bool flipped = false, shown = false;
+    assert(d.runDirectJob(job, true, true, flipped, &shown) && flipped && d.dpu.directFrames == 1);
+    const auto &waits = d.scratch.leaseWaits;
+    assert(waits.granted == 1 && waits.jobs == unsigned(oneJob) && waits.overtook == unsigned(oneJob) && !waits.expired);
+    finish(d);
+    assert(d.restoreDirect());
   }
   {  // switched off: the refusal copies at once, as before
     NativeGopDisplay d;
@@ -237,7 +256,7 @@ void NativeGopDisplay::testLeaseWait()
     finish(d);
     assert(d.restoreDirect());
   }
-  std::puts("GOP lease wait: 14 scenarios passed (granted in time, bounded over all waits, off, stale, recovery, teardown, pointer)");
+  std::puts("GOP lease wait: 16 scenarios passed (granted in time, bounded over all waits, one job or all work, off, stale, recovery, teardown, pointer)");
 }
 
 static void deferredCapture()
@@ -357,7 +376,7 @@ static void directLeaseDiagnostics()
   for (unsigned i = 1; i < unsigned(LeaseFailure::count); ++i)
     const_cast<uint64_t &>(stats.counter(i)) = UINT64_MAX;
   auto &waits = d.scratch.leaseWaits;
-  waits.waits = waits.granted = waits.givenUp = waits.us = waits.maxUs = UINT64_MAX;
+  waits.waits = waits.granted = waits.givenUp = waits.us = waits.maxUs = waits.jobs = waits.overtook = waits.expired = UINT64_MAX;
   sysctl_req out;
   assert(!d.directStats(nullptr, &d, 0, &out) && out.row.back() == '\0');
   std::istringstream actual(out.row.substr(0, out.row.size() - 1));
@@ -377,7 +396,8 @@ static void directLeaseDiagnostics()
     field(std::string("lease-") + kLeaseFailureNames[i]);
   for (const char *name : {"format", "layout", "width", "height", "stride", "usage"})
     field(std::string("lease-last-") + name);
-  for (const char *name : {"lease-waits", "lease-wait-granted", "lease-wait-given-up", "lease-wait-us", "lease-wait-max-us"})
+  for (const char *name : {"lease-waits", "lease-wait-granted", "lease-wait-given-up", "lease-wait-us", "lease-wait-max-us",
+                           "lease-wait-job", "lease-wait-job-overtook", "lease-wait-expired"})
     field(name);
   assert(!(actual >> word));
   gFlipWithheldUncovered = 0;

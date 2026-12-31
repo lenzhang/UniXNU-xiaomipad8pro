@@ -3654,6 +3654,22 @@ extern "C" bool native_adreno_fence_sequence(uint64_t *issued,uint64_t *complete
     return reset==g.displayEpoch.read() && !lost() && !g.rings->failed();
 }
 
+/* Whether that one job is over, whatever older ones on other rings still do; a job that a recovery or its client gave up is over, too.
+ * It says nothing about a buffer: another job may write it as well, and only a lease asks them all (displayLeaseBlocker). false: no
+ * answer now, for the reasons above. */
+extern "C" bool native_adreno_job_over(uint64_t sequence,bool *over)
+{
+    *over=false;
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || lost())return false;
+    const auto reset=g.displayEpoch.read();
+    if((reset&1u) || recovering() || g.rings->failed())return false;
+    const bool passed=g.submit->line().passedAt(sequence);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if(reset!=g.displayEpoch.read() || lost() || g.rings->failed())return false;
+    *over=passed;
+    return true;
+}
+
 /* UniXNU-piano (2026-12-15, per-surface GPU fence; NativeAdrenoSurfaceFence.h): the fence of the work that wrote ONE surface, not of
  * everything the ring handed out. `firstPa` is the physical address of the surface's first page (the display's own view of the
  * pages WindowServer renders into). On success the reply carries 64-bit issued and retired sequences, and
@@ -3785,7 +3801,7 @@ class NativeAdrenoDisplayLease final : public OSObject {
     struct Steps {
         NativeAdrenoDisplayLease &lease;
         pianodisplay::LeaseDiagnostic &diagnostic;
-        uint32_t &blocker;
+        uint64_t &blocker;
         uint64_t handle=0,page=0;
 
         bool names() {return lease.vm_->displayLeaseCandidate(lease.memory_,&handle,&page);}
@@ -3802,7 +3818,7 @@ class NativeAdrenoDisplayLease final : public OSObject {
             const uint64_t blocking=idle?0:g.submit->displayLeaseBlocker(handle,page,
                 __atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE));
             if(blocking) {
-                blocker=uint32_t(blocking);
+                blocker=blocking;
                 __atomic_fetch_add(&gLeaseBlocked,1,__ATOMIC_RELAXED);
                 return F::lockedRingBusy;
             }
@@ -3825,7 +3841,7 @@ class NativeAdrenoDisplayLease final : public OSObject {
     };
 
 public:
-    LeaseFailure acquire(const PianoDpuDirectRequest &r,pianodisplay::LeaseDiagnostic &diagnostic,uint32_t &blocker)
+    LeaseFailure acquire(const PianoDpuDirectRequest &r,pianodisplay::LeaseDiagnostic &diagnostic,uint64_t &blocker)
     {
         using F=LeaseFailure;
         if(!OSObject::init())return F::initialization;
@@ -3870,12 +3886,12 @@ public:
         /* The lease stands and Ring is held: work submitted from here on meets it. What is unfinished has to answer the same. */
         uint64_t handle=0,page=0;
         const uint64_t blocking=vm_->displayLeaseNames(bo_,&handle,&page)?g.submit->displayLeaseBlocker(handle,page,
-            __atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE)):uint64_t(now.issued);
+            __atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE)):g.submit->line().issuedSequence();
         if(!blocking) {__atomic_fetch_add(&gLeaseOpen,1,__ATOMIC_RELAXED);return F::none;}
         __atomic_fetch_add(&gLeaseRevoked,1,__ATOMIC_RELAXED);
         vm_->endDisplayLease(bo_);
         bo_=nullptr;
-        blocker=uint32_t(blocking);
+        blocker=blocking;
         __atomic_fetch_add(&gLeaseBlocked,1,__ATOMIC_RELAXED);
         return F::lockedRingBusy;
     }
@@ -3897,12 +3913,13 @@ public:
 };
 OSDefineMetaClassAndStructors(NativeAdrenoDisplayLease,OSObject)
 
-/* blocker (optional): the fence the refusal waits for, where one does: a later try can succeed once it passed. Else 0. */
-extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *r,pianodisplay::LeaseDiagnostic *out,uint32_t *blocker)
+/* blocker (optional): what the refusal waits for, where a later try can succeed once it passed, else 0. lockedRingBusy: the sequence of
+ * the newest job that may write the buffer (that job alone, native_adreno_job_over). preRingBusy, preCoverage: a fence, with all before it. */
+extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *r,pianodisplay::LeaseDiagnostic *out,uint64_t *blocker)
 {
     using F=LeaseFailure;
     pianodisplay::LeaseDiagnostic diagnostic;
-    uint32_t waits=0;
+    uint64_t waits=0;
     const auto acquire=[&]() -> F {
         if(!r)return F::requestNull;
         if(const auto reason=pianoDpuLeaseRequestFailure(*r);reason!=F::none)return reason;

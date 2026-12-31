@@ -79,6 +79,9 @@ constexpr bool leaseWaitable(LeaseFailure failure)
         failure == LeaseFailure::lockedRingBusy || failure == LeaseFailure::lockedCoverage;
 }
 
+// Of those, the one whose blocker is a single job that may write the buffer. The others name a fence and mean all work up to it.
+constexpr bool leaseBlockedByJob(LeaseFailure failure) { return failure == LeaseFailure::lockedRingBusy; }
+
 // All waits of one frame. The captures of 2026-12-30 had the ring idle again within 19.5 ms at most (median 6.8), while a copied
 // frame came 100 ms late or more.
 constexpr uint32_t kLeaseWaitMs = 20;
@@ -86,7 +89,9 @@ constexpr uint32_t kLeaseWaitMs = 20;
 // The copy worker is the only writer.
 struct LeaseWaits {
     uint64_t limitNs = 0;
+    bool oneJob = false;   // a refusal that names a job waits for that job, not for every older one on the other rings
     uint64_t waits = 0, granted = 0, givenUp = 0, us = 0, maxUs = 0;   // granted and givenUp count frames, waits their waits
+    uint64_t jobs = 0, overtook = 0, expired = 0;   // waits ended by the job they were for, while older work went on; by the limit
 
     void note(uint64_t ns)
     {
