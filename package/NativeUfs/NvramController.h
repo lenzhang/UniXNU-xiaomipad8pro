@@ -12,11 +12,11 @@ namespace {
 
 class NvramLease {
 public:
-  enum class Purpose { Nvram, Guard };
-  explicit NvramLease (StoreWindow window, Purpose purpose = Purpose::Nvram) : window (window)
+  enum class Purpose { Nvram, Guard, OffCharge };   // OffCharge: a header to read and the one block to write (OffCharge.h)
+  explicit NvramLease (StoreWindow window, Purpose purpose = Purpose::Nvram) : window (window), purpose (purpose)
   {
-    held = window.blocks == (purpose == Purpose::Guard ? BOOT_GUARD_SLOTS : PN_BLOCKS) && gStoreGeometryValid && gHost.ready &&
-           !gHost.poisoned && !hostShuttingDown () && hostSlotTryTake (&slot);
+    held = window.blocks == (purpose == Purpose::Guard ? BOOT_GUARD_SLOTS : purpose == Purpose::OffCharge ? 2U : PN_BLOCKS) &&
+           gStoreGeometryValid && gHost.ready && !gHost.poisoned && !hostShuttingDown () && hostSlotTryTake (&slot);
   }
 
   ~NvramLease () { if (held) hostSlotGive (slot, true); }
@@ -27,12 +27,13 @@ public:
 private:
   UfsSlot slot {};
   StoreWindow window;
+  Purpose purpose;
   bool held = false;
 
   bool transfer (unsigned rel, unsigned count, void *dst, const void *src)
   {
     if (!held || !window.contains (rel, count) || !gHost.ready || hostShuttingDown () ||
-        gHost.poisoned || (!src && !dst)) return false;
+        gHost.poisoned || (!src && !dst) || (src && purpose == Purpose::OffCharge && rel != 1)) return false;
     const uint64_t lba = window.first + rel;
     if (!ufsRangeFitsRead10 (lba, count) || count > unsigned (kDataMax) / PN_BLOCK) return false;
     if (src) {

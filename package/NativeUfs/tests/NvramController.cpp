@@ -11,7 +11,8 @@ static bool gStoreGeometryValid = true, gPoolOnly = true;
 static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
 static struct { uint64_t first, alternateLba; } gStoreGeometry;
 static const char *gStorePartition = "macos_data";
-static unsigned storeMode () { return 2; }
+static unsigned gStoreMode = 2;
+static unsigned storeMode () { return gStoreMode; }
 static uint64_t reserveBlocks () { return 1024 * 256; }
 static bool shutdownContextSafe () { return !gHostPanic; }
 static int native_ufs_part_read (unsigned, pn64, unsigned, void *) { abort (); }
@@ -91,6 +92,15 @@ struct IONVRAMController : IOService {
   virtual void sync () = 0;
 };
 #include "../NvramController.h"
+struct SHA256_CTX {};                                      // RootLayout.h's checksum and byte order only; its walk is StoreDerived's test
+static void SHA256_Init (SHA256_CTX *) { abort (); }
+static void SHA256_Update (SHA256_CTX *, const void *, size_t) { abort (); }
+static void SHA256_Final (uint8_t *, SHA256_CTX *) { abort (); }
+static void rootStage (const char *) {}
+#include "../RootLayout.h"
+constexpr uint32_t kIOMessageSystemWillPowerOff = 0xe0000250, kIOMessageSystemWillRestart = 0xe0000310;
+static int findTypedPartition (const char *, const uint8_t *, uint32_t *, uint64_t *, uint64_t *);
+#include "../OffCharge.h"
 
 static pn8 media[PN_REGION], mapBytes[PN_HANDOFF], bank[PN_BANK], readback[PN_BANK];
 static constexpr StoreWindow aperture {1048576, PN_BLOCKS};
@@ -107,8 +117,135 @@ static void snapshot (const char *marker, bool policy = false)
   pn_put32 (bank + 16, pn_adler (bank));
 }
 
+// ---- OffCharge.h: "super" at block 5000, "charger" at 54016 (its header, then the word) ----
+static uint8_t super[8 * PN_BLOCK], charger[4 * PN_BLOCK];
+static const char *gMissing = "";
+static int findTypedPartition (const char *name, const uint8_t *, uint32_t *lun, uint64_t *first, uint64_t *blocks)
+{
+  if (!strcmp (name, gMissing)) return 0;
+  *lun = 0;
+  *first = !strcmp (name, "super") ? 5000 : 54016;
+  *blocks = !strcmp (name, "super") ? 1 << 20 : 256;
+  assert (!strcmp (name, "super") || !strcmp (name, "charger"));
+  return 1;
+}
+static void put32 (uint8_t *at, uint32_t v) { memcpy (at, &v, 4); }
+static unsigned gWord () { return charger[PN_BLOCK]; }
+
+static void offCharge ()
+{
+  unsigned writes = 0;
+  bool spoil = false;
+  auto fresh = [&] (Fault f = Fault::None) {
+    reset (f);
+    m.onBlockCommand = [&] (uint8_t lun, const uint8_t *cdb, uint8_t *data) {
+      if (cdb[0] == 0x35 || cdb[0] == 0x1b) return;
+      const uint64_t lba = loadBe32 (cdb + 2);
+      const unsigned n = cdb[7] * 256 + cdb[8];
+      const bool inSuper = lba >= 5000 && lba + n <= 5000 + sizeof super / PN_BLOCK;
+      assert (!lun && (inSuper || (lba >= 54016 && lba + n <= 54018)));
+      auto *p = inSuper ? super + (lba - 5000) * PN_BLOCK : charger + (lba - 54016) * PN_BLOCK;
+      if (cdb[0] == 0x28) { memcpy (data, p, n * PN_BLOCK); return; }
+      assert (cdb[0] == 0x2a && cdb[1] == 8 && lba == 54017 && n == 1);   // the one block, through the device's cache
+      assert (!gShutdownStarted);                                        // before the last flush
+      ++writes;
+      memcpy (p, data, PN_BLOCK);
+      if (spoil) p[100] ^= 1;
+    };
+    memset (super, 0, sizeof super);
+    put32 (super + PN_BLOCK, kSuperMagic);
+    put32 (super + PN_BLOCK + 40, 2 * PN_BLOCK);
+    put32 (super + PN_BLOCK + 44, 3);
+    memset (super + 5 * PN_BLOCK, 0x5b, PN_BLOCK);                        // slot B's table: 3 blocks, then slot A's 2
+    memset (charger, 0x77, sizeof charger);
+    const uint32_t header[] = { kOffChargeMagic, 2, 0, 1 }, word[] = { 2, 0, 0x12345678 };
+    memcpy (charger, header, sizeof header);
+    memcpy (charger + PN_BLOCK, word, sizeof word);
+    writes = 0;
+    spoil = false;
+    gStoreMode = 2;
+    gMissing = "";
+  };
+  fresh ();
+  assert (rootCrc32 (reinterpret_cast<const uint8_t *> ("123456789"), 9) == 0xcbf43926);   // zlib.crc32, the installer's
+  const uint32_t sum = (rootCrc32 (super + 5 * PN_BLOCK, PN_BLOCK) & 0x7fffffff) ?: 1;
+  auto before = [&] { return std::vector<uint8_t> (charger, charger + sizeof charger); };
+
+  offChargeAtPowerOff (kIOMessageSystemWillPowerOff);                    // nobody allowed it: no command at all
+  assert (!m.doorbells && !gOffChargeAllowed);
+  assert (!offChargeAllow (sum) && gOffChargeAllowed == sum && !writes);
+  const unsigned bells = m.doorbells;
+  offChargeAtPowerOff (kIOMessageSystemWillRestart);                     // a restart: no command at all
+  assert (m.doorbells == bells && gWord () == 2);
+  auto expected = before ();
+  expected[PN_BLOCK] = 1;
+  offChargeAtPowerOff (kIOMessageSystemWillPowerOff);
+  assert (writes == 1 && before () == expected && linesContain ("HyperOS's charging picture") && !gSlotsBusy);
+  offChargeAtPowerOff (kIOMessageSystemWillPowerOff);                    // it says 1 already
+  assert (writes == 1);
+  assert (!offChargeAllow (0) && !gOffChargeAllowed);                    // turned off again
+  charger[PN_BLOCK] = 2;
+  offChargeAtPowerOff (kIOMessageSystemWillPowerOff);
+  assert (writes == 1 && gWord () == 2);
+
+  // Refused at the start: then a power-off writes nothing.
+  auto refused = [&] (const char *part, std::function<void ()> change) {
+    fresh ();
+    change ();
+    const char *why = offChargeAllow (sum);
+    assert (why && strstr (why, part) && !gOffChargeAllowed);
+    offChargeAtPowerOff (kIOMessageSystemWillPowerOff);
+    assert (!writes);
+  };
+  refused ("updated", [] { super[5 * PN_BLOCK + 9] ^= 1; });
+  refused ("super has", [] { super[PN_BLOCK] ^= 1; });
+  refused ("super has", [] { put32 (super + PN_BLOCK + 40, 5000); });
+  refused ("super has", [] { put32 (super + PN_BLOCK + 44, 1); });
+  refused ("no partition super", [] { gMissing = "super"; });
+  refused ("no partition charger", [] { gMissing = "charger"; });
+  refused ("writes nothing", [] { gStoreMode = 1; });
+  for (unsigned at : { 0U, 4U, 8U, 12U }) refused ("another form", [at] { put32 (charger + at, 5); });
+  for (unsigned value : { 0U, 3U, 0x102U }) refused ("another form", [value] { put32 (charger + PN_BLOCK, value); });
+
+  // The form changed since, a read-back that differs, a storage that stays busy, a panic: the power-off goes on.
+  fresh ();
+  assert (!offChargeAllow (sum));
+  put32 (charger + 4, 3);
+  offChargeAtPowerOff (kIOMessageSystemWillPowerOff);
+  assert (!writes && linesContain ("will start macOS: not the form"));
+  fresh ();
+  assert (!offChargeAllow (sum));
+  spoil = true;
+  offChargeAtPowerOff (kIOMessageSystemWillPowerOff);
+  assert (writes == 1 && linesContain ("read-back differs"));
+  fresh ();
+  assert (!offChargeAllow (sum));
+  std::vector<UfsSlot> taken;
+  for (UfsSlot slot; hostSlotTryTake (&slot);) taken.push_back (slot);
+  const auto start = m.now;
+  offChargeAtPowerOff (kIOMessageSystemWillPowerOff);
+  assert (!writes && linesContain ("storage busy") && m.now - start < 300000);
+  for (UfsSlot slot : taken) hostSlotGive (slot, true);
+  gHostPanic = true;
+  const auto panic = m.now;
+  offChargeAtPowerOff (kIOMessageSystemWillPowerOff);
+  gHostPanic = false;
+  assert (!writes && m.now - panic < 1000);                              // and no waiting either
+  {
+    NvramLease lease ({ 54016, 2 }, NvramLease::Purpose::OffCharge);     // the header can never be written
+    auto io = lease.io ();
+    assert (lease && !io.write (io.context, 0, 1, bank) && !io.write (io.context, 0, 2, bank) && !writes);
+  }
+  hostShutdown (true);
+  offChargeAtPowerOff (kIOMessageSystemWillPowerOff);                    // the storage is closed
+  assert (!writes);
+  gOffCharge = {};
+  puts ("Charging while off: one byte at a power-off, nothing at a restart, nothing on any other form, storage or HyperOS");
+}
+
 int main ()
 {
+  offCharge ();
   reset ();
   snapshot (nullptr);
   for (unsigned i = 0; i < PN_SLOTS; ++i) {

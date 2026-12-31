@@ -3606,6 +3606,7 @@ static bool shutdownContextSafe ()
 }
 
 static IOReturn pianoJournal (int op);
+static void offChargeAtPowerOff (uint32_t message);   // OffCharge.h
 
 IOReturn NativeUfs::callPlatformFunction (const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d)
 {
@@ -3623,6 +3624,7 @@ IOReturn NativeUfs::callPlatformFunction (const OSSymbol *name, bool wait, void 
 void NativeUfs::systemWillShutdown (IOOptionBits message)
 {
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+  offChargeAtPowerOff (message);
   if (fPowerJoined && (message == kIOMessageSystemWillRestart || message == kIOMessageSystemWillPowerOff))
     hostShutdown (shutdownContextSafe ());
 #endif
@@ -4034,6 +4036,22 @@ bool NativeUfs::startRoot (IOService *provider)
 }
 
 #include "NvramController.h"
+#include "OffCharge.h"
+
+// machdep.native_ufs_off_charge: tooling/update/piano-update.sh writes the installer's checksum at each start (0: no); it reads back what
+// is in force.
+static struct sysctl_oid gOffChargeOid;
+static int offChargeSysctl (struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  int value = static_cast<int> (gOffChargeAllowed);
+  const int error = sysctl_handle_int (&gOffChargeOid, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (!kauth_cred_issuser (kauth_cred_get ())) return EPERM;
+  if (value < 0) return EINVAL;
+  const char *why = offChargeAllow (static_cast<uint32_t> (value));
+  IOLog ("NativeUfs: charging while switched off: %s\n", why ?: value ? "on" : "off");
+  return why ? ENOTSUP : 0;
+}
 
 namespace {
 struct JournalLease {
@@ -4116,6 +4134,14 @@ void NativeUfs::finishRootStart (uint64_t espFirst, uint64_t espBlocks, StoreWin
   if (storeMode () == 2 && !gNvramLifecycle) gNvramLifecycle = IOLockAlloc ();
   gStoreGeometryValid = true;
   if (openBootJournal ()) publishResource (PIANO_BOOT_STORE, this);
+  gOffChargeOid.oid_parent = &sysctl__machdep_children;
+  gOffChargeOid.oid_number = OID_AUTO;
+  gOffChargeOid.oid_kind = static_cast<int> (CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOffChargeOid.oid_name = "native_ufs_off_charge";
+  gOffChargeOid.oid_handler = offChargeSysctl;
+  gOffChargeOid.oid_fmt = "I";
+  gOffChargeOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid (&gOffChargeOid);
   runtimeQueryStart ();
   if (espFirst && espBlocks && StoreWindow::canWrite (storeMode ())) {
     IOLockLock (gHost.lock);
@@ -4160,6 +4186,11 @@ void NativeUfs::finishRootStart (uint64_t espFirst, uint64_t espBlocks, StoreWin
 
 void NativeUfs::stop (IOService *provider)
 {
+  if (gOffChargeOid.oid_name) {
+    sysctl_unregister_oid (&gOffChargeOid);
+    gOffChargeOid.oid_name = nullptr;
+  }
+  gOffCharge = {};
   runtimeQueryStop ();
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
   if (fResetPublished) {
