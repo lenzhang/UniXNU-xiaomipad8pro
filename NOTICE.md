@@ -629,6 +629,9 @@ decision of 2026-11-12); they keep their GPL-2.0-only terms
   repository's `a8333dca` and `475653ff`; no code of theirs is in that file.
   The changes are in `package/PianoThermal/UPSTREAM` and
   `package/NativeUfs/UPSTREAM`.
+- `data/panel/nt36532-csot-on-command.tbl`, the choice of the panel's table by its ID pin in `package/PianoDpu/{DpuPanel.h,DpuCold.h}` with
+  its host tests, and the reader of the Android DT table in `tooling/panel/check-stock-dtbo.py` are by opufaperuxu06-a11y
+  (pull request #31); they carry this repository's licences (GPL-2.0-or-later, `package/PianoDpu` as its files say).
 - `scripts/fetch-pins.py` was first written by SorasakiHinaHusband (pull request #2); it carries this repository's licence (GPL-2.0-or-later).
 - `tooling/camera/extension/` is our code based on UniXNU-piano `87bc68f2` (BSD-2-Clause-Patent); it carries this repository's GPL-2.0-or-later.
 - Camera clock ownership, live anti-banding and standby reopen are adapted from

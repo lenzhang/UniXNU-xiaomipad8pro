@@ -2011,6 +2011,8 @@ void panelStart()
   gPanelOptions.lowPower = !gA.panelHs;
   gPanelOptions.engines = gA.panelEngines != 0;
   gPanelOptions.videoOnly = gA.panelVideoOnly;
+  // Once, while the panel is as the boot loader lit it: the module does not change, and its ID pin says nothing sure without the supplies.
+  gPanelOptions.kind = panel::panelKind(gIo.rd(kTlmm + uint64_t(kPanelIdGpio) * kTlmmStride + 4));
   __atomic_store_n(&gPanelMode, gA.panelMode, __ATOMIC_RELAXED);
   refreshPanelOptions();
   registerPanelSysctls();

@@ -26,7 +26,7 @@ bool ml_set_interrupts_enabled(bool) { return true; }
 
 enum Fault { none, blank, stop, captureClock, railDown, halt, vote, activeVote, ccPll, domain, ahb,
              phy0, phy1, linkPll, byte1, lateByte, railUp, vendor, sleepOut, displayOn, pps, bandwidth,
-             start, timing, colour, external, holder, lampNack, lampRead, resleep, superseded };
+             start, timing, colour, external, holder, lampNack, lampRead, resleep, panelId, superseded };
 struct Rig {
   Model m;
   Fault fault;
@@ -133,7 +133,8 @@ void wr32(uintptr_t a, uint32_t v)
         for (unsigned i = 0; i < 2; ++i) {
           CHECK(m.get(kDsi[i] + kDsiCtrl) == kCtrlVideo);
           CHECK(m.get(kDsi[i] + kDsiTotal) == rig->saved.words.at(kDsi[i] + kDsiTotal));
-          CHECK(m.dcs[i].size() >= expectedOn().size() && m.dcs[i].back() == expectedOn().back());
+          if (rig->fault != panelId)   // that panel kept its supplies and its configuration
+            CHECK(m.dcs[i].size() >= expectedOn().size() && m.dcs[i].back() == expectedOn().back());
           CHECK(m.get(kDsiPhy[i] + kPhyRbuf) == 1);
         }
         for (unsigned d = 0; d < kDsppCount; ++d) {
@@ -335,7 +336,7 @@ void edge(bool wake)
   CHECK(handled && !result);
 }
 
-void scenario(Fault f)
+void scenario(Fault f, bool csot)
 {
   Rig r(f);
   rig = &r;
@@ -363,7 +364,7 @@ void scenario(Fault f)
   b.set(m, kMdp + kCtlBase + kCtlPipeActive, 0x30000);
   b.set(m, kMdp + kCtlBase + kCtlFetchActive, 0x30000);
   b.set(m, kMdp + kTopIntrEn, 1u << 27);
-  m.reg[pinIo(kPanelIdGpio)] = 1;
+  m.reg[pinIo(kPanelIdGpio)] = f == panelId ? UINT32_MAX : csot ? 0 : 1;
   for (unsigned i = 0; i < 2; ++i) {
     b.set(m, slices::intfReg(i+1, kIntfHsyncCtl), (576u << 16) | 16);
     b.set(m, slices::intfReg(i+1, kIntfVsyncPeriod), 576 * 9240);
@@ -441,7 +442,8 @@ void scenario(Fault f)
       return;
     }
     CHECK(gEnginesStopped && !r.hz);
-    if (f == captureClock || f == railDown || f == halt) {
+    if (f == panelId) CHECK(m.dcs[0].empty() && m.dcs[1].empty() && !gCold.image.valid && gCold.why == "panel ID unavailable"sv);
+    if (f == captureClock || f == railDown || f == halt || f == panelId) {
       CHECK(m.gdscOn() && m.vddioOn && !r.armed);
     } else {
       CHECK(!m.gdscOn() && !m.vddioOn);
@@ -463,9 +465,18 @@ void scenario(Fault f)
       CHECK(!r.active && r.starts == 2 && gCold.phase == Suspend::retained);
       return;
     }
+    // The module is not known: the panel kept its supplies and its configuration, and the scan-out runs again for the ordinary wake.
+    if (f == panelId) CHECK(r.starts == 2 && gCold.phase == Suspend::retained && m.dcs[0].empty() && m.dcs[1].empty());
     if (f == none || f == lateByte || f == vote || f == holder) {
       CHECK(r.starts == 2 && r.hz == gHz && gCold.phase == Suspend::dark);
       CHECK(!differences(m, b, false));
+      CHECK(gCold.image.kind == (csot ? panel::PanelKind::Csot : panel::PanelKind::Boe));
+      for (const auto &stream : m.dcs) {
+        const size_t count = csot ? 105 : 98; // prefix, sleep-out, display-on and PPS
+        CHECK(stream.size() >= count);
+        if (stream.size() >= count)
+          CHECK(stream[stream.size() - count + 3] == Bytes({0xd1, uint8_t(csot ? 0x20 : 0)}));
+      }
       if (f == lateByte) CHECK(r.late && m.now > r.late);
     }
     if (f == none)
@@ -473,7 +484,8 @@ void scenario(Fault f)
                   cycle, gCold.stores, (unsigned long long)gCold.us, r.starts, r.lit);
     if (cycle + 1 < cycles) CHECK(lampBarrier(true));
   }
-  const bool shouldLight = f == none || f == vote || f == holder || f == lateByte || f == halt || f == railDown || f == lampNack || f == resleep;
+  const bool shouldLight = f == none || f == vote || f == holder || f == lateByte || f == halt || f == railDown || f == lampNack || f == resleep ||
+                           f == panelId;
   if (f >= activeVote && f <= bandwidth && f != lateByte) CHECK(!r.starts);
   if (f == timing) m.reg[kDsi[1] + kDsiTotal] ^= 1;
   if (f == colour) m.reg[slices::ctlReg(0, kCtlFlush)] = slices::kFlushIntf;
@@ -494,17 +506,19 @@ void scenario(Fault f)
     CHECK(r.lit == 2 && gPccApplies == 1 && !r.paused);
     for (unsigned i = 0; i < 2; ++i) CHECK(m.get(slices::pccReg(i, kPccCoef[2][2])) == 0x4000);
   } else CHECK(!r.lit);
+  if (f == panelId)
+    for (const auto &stream : m.dcs) CHECK(stream == std::vector<Bytes>({{0x11}, {0x29}}));
   noViolations(m);
 }
 
 int main()
 {
-  for (unsigned f = none; f <= superseded; ++f) {
+  for (bool csot : {false, true}) for (unsigned f = none; f <= superseded; ++f) {
     const unsigned before = gFailures;
-    scenario(Fault(f));
-    if (gFailures != before) std::fprintf(stderr, "scenario %u failed\n", f);
+    scenario(Fault(f), csot);
+    if (gFailures != before) std::fprintf(stderr, "%s scenario %u failed\n", csot ? "CSOT" : "BOE", f);
   }
   std::printf("cold-suspend: %u scenarios, %u checks, %u failures, %zu bytes of state\n",
-              unsigned(superseded) + 1, gChecks, gFailures, sizeof(Suspend));
+              2 * (unsigned(superseded) + 1), gChecks, gFailures, sizeof(Suspend));
   return gFailures != 0;
 }

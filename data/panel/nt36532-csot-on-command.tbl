@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# NT36532 (Xiaomi Pad 8 Pro, P81) panel on-command in boot order, CSOT module 42-02-0a (GPIO100 low). Hardware data only.
+# Provenance, comparison and format: README.md. The source line has the SHA-256 of the stock timing@120 property.
+panel NT36532-CSOT-42-02-0a
+source piano-42-02-0a/timing@120/qcom,mdss-dsi-on-command debf5ae14d04c30106377f6a587bb9917501fcbe7cf060777df102e78b14438c
+rates 144 b3=00 b2=00 | 120 b3=40 b2=91 | 90 b3=80 b2=00 | 60 uses the 120 bytes (B3 first)
+W ff 27
+W fb 01
+W d0 31
+W d1 20
+W d2 38
+W de 43
+W df 02
+W ff 23
+W fb 01
+W 00 80
+W 01 84
+W 05 2d
+W 06 00
+W 11 04
+W 12 2c
+W 15 9e
+W 16 16
+W 29 0a
+W 30 ff
+W 31 fe
+W 32 fd
+W 33 fb
+W 34 f8
+W 35 f5
+W 36 f3
+W 37 f2
+W 38 f2
+W 39 f2
+W 3a ef
+W 3b ec
+W 3d e9
+W 3f e5
+W 40 e5
+W 41 e5
+W 2a 13
+W 45 ff
+W 46 f4
+W 47 e7
+W 48 da
+W 49 cd
+W 4a c0
+W 4b b3
+W 4c b1
+W 4d b1
+W 4e b1
+W 4f 95
+W 50 79
+W 51 5c
+W 52 58
+W 53 58
+W 54 58
+W 2b 0e
+W 58 ff
+W 59 fb
+W 5a f7
+W 5b f3
+W 5c ef
+W 5d e3
+W 5e d8
+W 5f d6
+W 60 d6
+W 61 d6
+W 62 c8
+W 63 b7
+W 64 aa
+W 65 a8
+W 66 a8
+W 67 a8
+W ff 10
+W fb 01
+W 51 0f ff
+W 53 24
+W ff 25
+W fb 01
+W 0f 20
+W ff 27
+W fb 01
+W 13 00
+W 14 11
+W ff 2a
+W fb 01
+W c4 82
+W ff 26
+W fb 01
+W 3b 06
+W 4b 06
+W ff 22
+W fb 01
+W c4 06
+W ff f0
+W fb 01
+W fa 05
+W 76 16
+W ff 10
+W fb 01
+W 3b 03 6a 44 04 04 00
+W 90 03
+W 91 ab a8 00 18 d2 00 00 00 02 9f 00 0b 04 86 02 dc
+W 92 10 f0
+W 9d 01
+W b3 40
+W b2 91
+W 11
+D 120
+W 29
