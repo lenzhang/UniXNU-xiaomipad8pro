@@ -381,7 +381,12 @@ bool failedSession(const char *what, int rc)
   say("%s FAILED: rc %d, step %u, result %d (%#x), scm %d, %u callbacks, RPMB %u reads, %u writes refused, %u errors", what, rc,
       unsigned(d.failed_step), d.last_result, unsigned(d.last_result), d.last_scm, d.qtee.callbacks, d.rpmb_stats.reads, d.rpmb_stats.writes,
       d.rpmb_stats.errors);
-  if (d.probe_tried) say("another listener id: result %d, scm %d", d.probe_result, d.probe_scm);
+  if (d.probe_tried)
+    say("listener %#x, UEFI's other one: result %d, scm %d%s", PIANO_DEVAUTH_PROBE_LISTENER, d.probe_result, d.probe_scm,
+        d.last_result != PIANO_DEVAUTH_BUSY || d.probe_scm        ? ""
+        : d.probe_result == PIANO_DEVAUTH_BUSY ? ": the start code (FD) kept its listeners, it needs an update"
+        : !d.probe_result                      ? ": free, so not UEFI but something else holds 0x2000"
+                                               : "");
   const unsigned n = d.qtee.callbacks < QTEE_CALLBACK_LOG ? d.qtee.callbacks : QTEE_CALLBACK_LOG;
   for (unsigned i = 0; i < n; ++i) {
     const qtee_callback_record &c = d.qtee.log[i];

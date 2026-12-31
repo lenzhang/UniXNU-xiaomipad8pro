@@ -23,9 +23,11 @@
  * QTEE refused the registration with 1 after one callback. */
 #define PIANO_DEVAUTH_RPMB_MAP 0x80000003u
 #define PIANO_DEVAUTH_MAP_END 0x80000100u
-/* The probe registration (piano_devauth_open): an unused listener id, with a callback object and the same memory under ids of
- * their own. The probe's callback object answers wait and serves no request. */
-#define PIANO_DEVAUTH_PROBE_LISTENER 0x2fffu
+/* The probe registration (piano_devauth_open): the GPT listener, with a callback object and the same memory under ids of their own.
+ * UEFI's UFSDxe registers it together with 0x2000, so QTEE's answer tells whether the start code let go of its listeners
+ * (firmware/memory/PianoScmExit.h). The probe's callback object answers wait and serves no request. */
+#define PIANO_DEVAUTH_PROBE_LISTENER 0x2001u
+#define PIANO_DEVAUTH_BUSY (-99)   /* QTEE's Object_ERROR_BUSY: the listener id is registered already */
 #define PIANO_DEVAUTH_PROBE_CBO 0x80000101u
 #define PIANO_DEVAUTH_PROBE_MEM 0x80000102u
 #define PIANO_DEVAUTH_CLIENT_REGISTER_LISTENER 87u
@@ -65,9 +67,9 @@ void piano_devauth_init(struct piano_devauth *d);
  * application's status for 6) and last_scm (qtee_invoke's error) say how.
  * Success with a NULL object where one is due, or a token response shorter than 24 bytes, fails with result and scm 0.
  * When QTEE refuses the registration with a result (not an SMC failure), open registers PIANO_DEVAUTH_PROBE_LISTENER once and keeps
- * what came back in probe_*: QTEE taking it says listener 0x2000 itself is refused (registered already, by firmware before this
- * kernel, say). The same refusal points at the registration path, or at the memory: QTEE may still hold it, mapped, from the refused
- * attempt (it releases what it was given in its own time; qtee.releases counts what it released). Diagnostic only: the session
+ * what came back in probe_*. After BUSY for 0x2000: BUSY again says UEFI's two listeners were never taken back (an FD without
+ * PianoScmExit.h, or its call failed); QTEE taking it says somebody else holds 0x2000. Any other pair of refusals points at the
+ * registration path, or at the memory (qtee.releases counts what QTEE released of it). Diagnostic only: the session
  * stays failed with step 3's record. A failure moves the stage to DevauthFailed, except a token that QTEE or the application
  * refused or answered short: the application stays loaded and takes the next challenge. */
 int piano_devauth_open(struct piano_devauth *d);                                   /* ROOT op 5 → client_env; listener registration */

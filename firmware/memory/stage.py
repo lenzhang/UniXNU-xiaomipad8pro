@@ -72,7 +72,7 @@ def stage_loader(driver):
         if count != 1:
             raise ValueError(f'Expected the superseded {name} in {source}')
     source.write_text(text)
-    for name in ('PianoMemoryFdt.h', 'PianoMemoryFdt.c', 'PianoBoard.h', 'PianoMemoryAdt.inc', 'MemoryPlan.h'):
+    for name in ('PianoMemoryFdt.h', 'PianoMemoryFdt.c', 'PianoBoard.h', 'PianoMemoryAdt.inc', 'MemoryPlan.h', 'PianoScmExit.h'):
         shutil.copyfile(SOURCE / name, driver / name)
 
 

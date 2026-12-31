@@ -129,7 +129,7 @@ static int open_service(struct piano_devauth *d, uint8_t which, uint32_t id, uin
     return step(d, which, d->client_env, ClientOpen, a, 2, out);
 }
 
-/* After QTEE refused the RPMB listener's registration with a result (DevauthSession.h): one registration of an unused id. */
+/* After QTEE refused the RPMB listener's registration with a result (DevauthSession.h): one registration of UEFI's other id. */
 static void probe_registration(struct piano_devauth *d)
 {
     uint8_t id[4];

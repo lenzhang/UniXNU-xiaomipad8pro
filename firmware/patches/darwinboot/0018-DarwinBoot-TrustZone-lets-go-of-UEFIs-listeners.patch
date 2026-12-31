@@ -1,0 +1,67 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -14,6 +14,7 @@
+ #include <Protocol/LoadedImage.h>
+ #include <Protocol/GraphicsOutput.h>
+ #include <Protocol/SimpleFileSystem.h>
++#include <Protocol/EFIScm.h>
+ #include "BootArgs.h"
+ #include "piano_gh_wdt.h"
+ #include "PrelinkXml.h"
+@@ -27,6 +28,7 @@
+ #include "MemoryPlan.h"
+ #include "PianoMemoryAdt.inc"
+ #include "PianoNvramEfi.h"
++#include "PianoScmExit.h"
+ #include "PianoInventory.h"
+ 
+ extern EFI_GUID gSiliciumEntryArgHobGuid;
+@@ -1417,6 +1419,7 @@
+             Low ? Plan.low[Low - 1].base : 0, Low ? Plan.low[Low - 1].size : 0, Low ? "extra" : "plain",
+             CleanCount, CleanBytes >> 20));
+   }
++  PianoScmExitArm ();   // before the map: TrustZone lets go of the listeners of UEFI's UFS driver at ExitBootServices
+   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   DEBUG ((DEBUG_INFO, "DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
+@@ -1460,6 +1463,7 @@
+     if (!EFI_ERROR (Status)) {
+       MEMORY_PLAN_RANGE FastrpcDma = {0, 0};
+       (VOID)PianoGhWdtStage (0x30);   // ExitBootServices returned; the XNU jump follows
++      DEBUG ((DEBUG_ERROR, "DARWINBOOT: TrustZone let go of UEFI's listeners: %r\n", mPianoScmExitStatus));
+       // No boot service or console output below (DEBUG writes the Piano_Log RAM ring only): filter the map this successful
+       // call took, publish outside/kept, then enter XNU.
+       if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0)) {
+@@ -1527,6 +1531,7 @@
+   CpuDeadLoop ();
+   return EFI_ABORTED;
+ Fail:
++  PianoScmExitDisarm ();
+   if (Root != NULL) { Root->Close (Root); }
+   if (Image != NULL) { FreePool (Image); }
+   if (Tree != NULL) { FreePool (Tree); }
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -20,9 +20,11 @@
+   PianoMemoryFdt.c
+   PianoMemoryFdt.h
+   PianoBoard.h
++  PianoScmExit.h
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
++  QcomPkg/QcomPkg.dec
+   SiliciumPkg/SiliciumPkg.dec
+   UniXNUPkg/UniXNUPkg.dec
+ 
+@@ -47,8 +49,10 @@
+   gEfiGraphicsOutputProtocolGuid ## CONSUMES
+   gEfiBlockIoProtocolGuid ## CONSUMES
+   gEfiPartitionInfoProtocolGuid ## CONSUMES
++  gQcomScmProtocolGuid ## SOMETIMES_CONSUMES
+ 
+ [Guids]
+   gEfiFileInfoGuid
++  gEfiEventExitBootServicesGuid
+   gEfiPartTypeSystemPartGuid
+   gSiliciumEntryArgHobGuid

@@ -444,6 +444,13 @@ No secure call may hold up the tablet for the keyboard's sake: each has 5 s (Hyp
 service stays off until the next restart and its buffers stay wired. All buffers are on the heap, not in the kext: the collection has
 little room for `__DATA` (`docs/kc-space.md`). "No application" is final only when every modem partition was read.
 
+The listener 0x2000 belongs to UEFI's UFS driver first. Qualcomm's `UFSDxe` registers it and 0x2001 (GPT) at every start, with buffers of
+0x23000 and 0x41000 bytes in boot services memory, which macOS uses after the start. `ScmDxeCompat` can take them back, but nothing in our
+FD asked it to (*measured*, tablet 1: the registration was refused with -99, busy). DarwinBoot now does so in ExitBootServices
+([PianoScmExit.h](../../firmware/memory/PianoScmExit.h)), as Mu-Silicium does since 44f6c98f76 and `AndroidBoot.c` before Android. The
+kernel does not take back what it did not register: Qualcomm's `qseecom.c` does so only for its own listeners. After a refusal it asks
+once for 0x2001: busy too means the FD let go of nothing; free means somebody else holds 0x2000.
+
 Risks to watch on a tablet: SHM bridges are switched on for the whole system at the first request, so the audio heap and the CDSP's
 global-sync call must still work after it; an RPMB command that never completes is handled as a lost disk command.
 
@@ -452,6 +459,7 @@ When a cover stops typing, `sysctl machdep.piano_keyboard_auth` (also in the fee
 | Reading | Meaning |
 |---|---|
 | `unanswered` 8 or more, `key_s` large, `accel_s` small | locked for want of a token: `service`, `step`, `rc`, `failed_step`, `result`, `scm` say why there was none |
+| `failed_step` 3, `result` -99 | the start code (FD in `boot_a`) kept the RPMB listener 0x2000: update it. The log's next line tells about 0x2001, below |
 | `tokens` 1 or more, `unanswered` 0, `key_s` large, `accel_s` small | the token did not help: a different fault |
 | `abandoned` 1 | a secure call did not end in 5 s; `parked` 1 or more: it slept in a wait queue whose wake never came; `queues` is what the firmware tells |
 | `accel_s` large too, or `running=0` | the MCU or the link is silent: power, hall or I2C |

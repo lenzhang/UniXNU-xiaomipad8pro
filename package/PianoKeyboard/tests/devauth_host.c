@@ -333,7 +333,7 @@ static void expect_invoke(const struct msg *m)
     static uint8_t want[128], rsp[128];
     CHECK(seq <= 16);
     fq.log[seq - 1][0] = m->cxt, fq.log[seq - 1][1] = m->op, fq.log[seq - 1][2] = m->counts;
-    if (seq == 4 && fq.fail_at == 3) {   /* QTEE refused the registration: the probe registration of an unused id, own objects */
+    if (seq == 4 && fq.fail_at == 3) {   /* QTEE refused the registration: the probe registration of UEFI's other id, own objects */
         CHECK(m->cxt == REGISTER && m->op == 0 && m->counts == 0x0201 && ib32(m, 0) == PIANO_DEVAUTH_PROBE_LISTENER);
         CHECK(io_at(m, 0) == PIANO_DEVAUTH_PROBE_CBO && io_at(m, 1) == PIANO_DEVAUTH_PROBE_MEM);
         fq.probe_seen = 1;
@@ -688,8 +688,8 @@ static void map_region_gives_the_listener_memory(void)
     CHECK(dv.qtee.callbacks == 6 && r[6].cxt == 0 && r[7].cxt == 0);
 }
 
-/* As on hardware: QTEE maps the listener memory during the registration, then refuses it with a result. The session probes an unused
- * listener id once; an SMC failure leaves QTEE's state unknown and is not followed by a probe. */
+/* As on hardware: QTEE maps the listener memory during the registration, then refuses it with a result. The session probes UEFI's
+ * other listener id once; an SMC failure leaves QTEE's state unknown and is not followed by a probe. */
 static void a_refused_registration_is_probed(void)
 {
     session(0);
@@ -705,6 +705,9 @@ static void a_refused_registration_is_probed(void)
     session(0);
     fq.fail_at = 3, fq.fail_result = 1;
     CHECK(piano_devauth_open(&dv) == -5 && fq.invokes == 4 && dv.probe_tried && dv.probe_result == 0 && dv.last_result == 1);
+    session(0);                                     /* tablet 1, 2026-12-31: UEFI's two listeners are still registered */
+    fq.fail_at = 3, fq.fail_result = PIANO_DEVAUTH_BUSY, fq.probe_result = PIANO_DEVAUTH_BUSY;
+    CHECK(piano_devauth_open(&dv) == -5 && dv.last_result == -99 && dv.probe_tried && dv.probe_result == -99 && fq.invokes == 4);
     session(0);
     fq.scm_fail_at = 3, fq.scm_err = -5;
     CHECK(piano_devauth_open(&dv) == -5 && fq.invokes == 3 && !dv.probe_tried);
