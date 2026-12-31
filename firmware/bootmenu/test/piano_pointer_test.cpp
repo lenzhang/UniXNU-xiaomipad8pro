@@ -242,7 +242,8 @@ static unsigned cases;
 enum class Input { touch, absent, key_on_lift };
 
 static void pick(std::initializer_list<Frame> frames, picker_action expected, unsigned at_ms,
-                 unsigned reports, unsigned deadline = 200, Input input_mode = Input::touch)
+                 unsigned reports, unsigned deadline = 200, Input input_mode = Input::touch,
+                 unsigned option_actions = 0)
 {
     run = {};
     run.next = frames.begin();
@@ -258,7 +259,7 @@ static void pick(std::initializer_list<Frame> frames, picker_action expected, un
     EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE mode = {&info, uintptr_t(pixels), sizeof pixels};
     EFI_GRAPHICS_OUTPUT_PROTOCOL gop = {&mode};
     picker_action action;
-    assert(uefi_picker_run(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL, 0, deadline, &action) == EFI_SUCCESS);
+    assert(uefi_picker_run(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL, option_actions, deadline, &action) == EFI_SUCCESS);
     assert(action == expected && run.ms == at_ms && run.pings == at_ms / 10);
     assert(run.reports == reports && run.keys == (run.simultaneous_key ? 2u : 0u));
     assert(panel.pending == EFI_NOT_READY);
@@ -268,6 +269,44 @@ static void pick(std::initializer_list<Frame> frames, picker_action expected, un
         assert(run.next == frames.begin() && !run.checks && run.lookups == 1);
     run.next = run.end = nullptr;
     ++cases;
+}
+
+// The Options pills are 24 lines of the 1068 above and below y = 545, not the
+// middle: a mirrored Y still finds the tall cards of the first page and misses
+// these. Electrode row 19 is y = 547 where Y is reversed, 521 where it is not.
+static void options_tests()
+{
+    picker_state state;
+    const picker_surface surface = {nullptr, 0, 0, 1600, 1068};
+    static uint8_t none[4];
+    picker_surface grid = surface;
+    grid.pixels = none;
+    grid.stride_bytes = 1600 * 4;
+    grid.bytes = grid.stride_bytes * 1068;
+    // The electrode column in the middle of the card or pill INDEX.
+    auto column = [&](int index) {
+        int first = -1, last = -1;
+        for (int col = 0; col < 60; ++col)
+            if (picker_hit_test(&grid, &state, (2 * col + 1) * 1600 / 120, 547) == index) {
+                first = first < 0 ? col : first;
+                last = col;
+            }
+        assert(first >= 0);
+        return (first + last) / 2;
+    };
+    picker_init(&state, PICKER_ANDROID, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0);
+    const int options = column(PICKER_OPTIONS);
+    state.selected = PICKER_OPTIONS;
+    assert(picker_handle(&state, PICKER_CONFIRM, 0) == PICKER_NO_ACTION && state.in_options);
+
+    const picker_action actions[] = {PICKER_FASTBOOT, PICKER_TOOLS, PICKER_SHUTDOWN, PICKER_RESTART};
+    for (int glass : {kPanelBoe, kPanelCsot})
+        for (unsigned i = 0; i < 4; ++i) {
+            const int pill = column(int(i));
+            panel.start(glass, 0);
+            pick({{20, options, 19}, {100}, {300, pill, 19}, {400}}, actions[i], 400, 4, 200,
+                 Input::touch, PICKER_ALL_OPTIONS);
+        }
 }
 
 static void menu_tests()
@@ -319,5 +358,6 @@ int main()
     protocol_test();
     puts("PASS: synthetic Piano matrix to normalized EFI down, motion and lift");
     menu_tests();
+    options_tests();
     printf("PASS: %u matrix-to-picker cases with mock EFI and watchdog\n", cases);
 }
