@@ -45,9 +45,9 @@ Use an unlocked Xiaomi Pad 8 Pro (`piano`, SM8750) with a working stock HyperOS 
 
 | Host OS | Direct Download (includes pre-packaged `cache/`) | Size |
 | --- | --- | --- |
-| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.4-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.4/UniXNU-piano-1.3.4-windows.zip) | 157.8 MiB |
-| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.4-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.4/UniXNU-piano-1.3.4-macos.zip) | 157.8 MiB |
-| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.4-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.4/UniXNU-piano-1.3.4-linux.zip) | 157.8 MiB |
+| **Windows (x64 / ARM64)** | [**UniXNU-piano-1.3.4-windows.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.4/UniXNU-piano-1.3.4-windows.zip) | 193.3 MiB |
+| **macOS (Apple Silicon / Intel)** | [**UniXNU-piano-1.3.4-macos.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.4/UniXNU-piano-1.3.4-macos.zip) | 193.3 MiB |
+| **Linux (x86_64 / arm64)** | [**UniXNU-piano-1.3.4-linux.zip**](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.4/UniXNU-piano-1.3.4-linux.zip) | 193.3 MiB |
 
 Release bundles contain zero Apple payloads, vendor firmware blobs or unit-specific calibration data (small UEFI boot modules are fetched automatically via built-in mirrors and macOS is pulled directly from Apple's official CDN; you can also run `./install.sh --prefetch-apple` beforehand to cache Apple's OS payload onto a USB drive for a 100% offline install).
 

@@ -78,12 +78,12 @@ class Recorded(Case):
         self.assertEqual(f'{pauses} gaps' in line, pauses > 0)
 
     def test_every_second_refresh_at_144(self):
-        self.check('drag-every-144.p', 144, 71.8, 0)
+        self.check('drag-every-144.txt', 144, 71.8, 0)
 
     def test_pauses_at_120(self):
-        r = [x for x in rows(HERE / 'fixtures/drag-every-120.p') if x['pic']]
+        r = [x for x in rows(HERE / 'fixtures/drag-every-120.txt') if x['pic']]
         d = [y['t'] - x['t'] for x, y in zip(r, r[1:])]
-        self.check('drag-every-120.p', 120, len(d) * 1000 / sum(d), sum(x >= 80 for x in d))
+        self.check('drag-every-120.txt', 120, len(d) * 1000 / sum(d), sum(x >= 80 for x in d))
         self.assertGreater(sum(x >= 80 for x in d), 3)
 
     def test_readings_of_the_sysctl(self):
