@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // Receipt schema check: Snapdragon8Elite-Hackintosh tooling/camera/extension/camera-default.m (MIT).
-// Initialize the two stock camera apps and the optional Face ID add-on through their own AVFoundation histories.
-// No AVCaptureSession, device input, or camera acquisition is created here.
+// The front camera for whoever has not chosen one (docs/drivers/camera.md, "The default camera"): at login, once per account, the
+// front goes first in AVFoundation's list of streamed cameras. A choice is another record, comes before it and is never touched.
+// --set-front selects it in the two stock camera apps and the optional Face ID add-on. No camera is started or opened here.
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 #import <objc/message.h>
@@ -16,6 +17,10 @@
 
 typedef id (^PianoHistoryReader)(NSString *key);
 typedef BOOL (^PianoCameraSetter)(id camera, NSString *domain);
+
+// One list per account for every app, ten entries, latest first. AVFoundation puts a camera there whenever a session starts it, and
+// takes the first one present for an app without a chosen camera (AVCaptureDALDevice, step 4 of _defaultDeviceWithDeviceType:).
+static NSString *const streamedKey = @"camera-history/system-wide/streaming-camera-history";
 
 static NSArray<NSString *> *targetDomains(void)
 {
@@ -31,13 +36,19 @@ static BOOL receiptSchemaValid(id value)
   return YES;
 }
 
+// A receipt without "streamed" is of v1.3.6 or older, which left the streamed cameras alone: its account gets the one switch too.
+static NSDictionary *receiptValue(void)
+{
+  return @{@"format":@1, @"frontUID":PIANO_FRONT_ID, @"targets":targetDomains(), @"streamed":@YES};
+}
+
 static BOOL receiptValid(id value)
 {
-  return receiptSchemaValid(value) && [value[@"targets"] isEqual:targetDomains()];
+  return receiptSchemaValid(value) && [value[@"streamed"] isEqual:@YES];
 }
 
 // The camera chosen in one app (setUserPreferredCamera:). The app's domain is the middle part: 27.2 and 27.3 (_userPreferredCamera-
-// HistoryKeyForClientPreferencesDomain:).
+// HistoryKeyForClientPreferencesDomain:), checked against AVFoundation itself by tests/camera_choice_host.m.
 static NSString *historyKey(NSString *domain)
 {
   return [NSString stringWithFormat:@"camera-history/%@/preferred-camera-history",
@@ -57,6 +68,15 @@ static BOOL methodMatches(Class type, SEL selector, const char *result, unsigned
   return valid;
 }
 
+static BOOL streamedMethodMatches(Class type)
+{
+  Method method = class_getInstanceMethod(type, NSSelectorFromString(@"updateStreamingDeviceHistory"));
+  if (!method || method_getNumberOfArguments(method) != 2) return NO;
+  char *value = method_copyReturnType(method);
+  BOOL valid = value && !strcmp(value, "v"); free(value);
+  return valid;
+}
+
 // 27.3 stores at most three camera-info dictionaries, compared by CreatorID+DeviceUID.
 // Unknown layouts are never interpreted as absence or permission to replace a choice.
 static BOOL validHistory(id value)
@@ -71,11 +91,14 @@ static BOOL validHistory(id value)
   return YES;
 }
 
-static BOOL historyIsFront(id value)
+static BOOL frontIsFirst(id value)
 {
-  return validHistory(value) && [value count] &&
-      [value[0][@"DeviceUID"] caseInsensitiveCompare:PIANO_FRONT_ID] == NSOrderedSame;
+  if (![value isKindOfClass:NSArray.class] || ![value count] || ![value[0] isKindOfClass:NSDictionary.class]) return NO;
+  id identifier = value[0][@"DeviceUID"];
+  return [identifier isKindOfClass:NSString.class] && [identifier caseInsensitiveCompare:PIANO_FRONT_ID] == NSOrderedSame;
 }
+
+static BOOL historyIsFront(id value) { return validHistory(value) && frontIsFirst(value); }
 
 static void report(NSString *domain, const char *action)
 {
@@ -83,27 +106,25 @@ static void report(NSString *domain, const char *action)
   fflush(stdout);
 }
 
-// --set-front is a deliberate selection. Automatic login policy only changes
-// a recognized empty/synthetic history and preserves every real-camera choice.
-static BOOL applyTargets(id front, BOOL explicitSelection, PianoHistoryReader read, PianoCameraSetter set)
+// The automatic step. The read-back also proves that the preference service answered, so a receipt is only written for work done.
+static BOOL applyStreamed(id front, PianoHistoryReader read, void (^streamed)(id camera))
+{
+  if (!front) { puts("CMIO_CAMERA_DEFAULT_NO_FRONT_CAMERA"); return NO; }
+  if (frontIsFirst(read(streamedKey))) { report(@"not-chosen", "front-ready"); return YES; }
+  streamed(front);
+  BOOL done = frontIsFirst(read(streamedKey));
+  report(@"not-chosen", done ? "front-first" : "readback-failed");
+  return done;
+}
+
+// --set-front: a deliberate selection, over any earlier one.
+static BOOL applyTargets(id front, PianoHistoryReader read, PianoCameraSetter set)
 {
   if (!front) { puts("CMIO_CAMERA_DEFAULT_NO_FRONT_CAMERA"); return NO; }
   BOOL complete = YES;
   for (NSString *domain in targetDomains()) {
     NSString *key = historyKey(domain);
-    id before = read(key);
-    if (historyIsFront(before)) { report(domain, "front-ready"); continue; }
-    if (!explicitSelection) {
-      if (!validHistory(before)) {
-        // Apple's nil reader conflates missing preferences with an unavailable
-        // backend. Defer instead of silently overwriting an unreadable choice.
-        report(domain, before ? "deferred-unknown-layout" : "deferred-unavailable-or-absent");
-        complete = NO; continue;
-      }
-      if ([before count] && [before[0][@"DeviceUID"] caseInsensitiveCompare:PIANO_PATTERN_ID] != NSOrderedSame) {
-        report(domain, "retained-real-choice"); continue;
-      }
-    }
+    if (historyIsFront(read(key))) { report(domain, "front-ready"); continue; }
     if (!set(front, domain)) { report(domain, "setter-failed"); complete = NO; continue; }
     if (!historyIsFront(read(key))) { report(domain, "readback-failed"); complete = NO; continue; }
     report(domain, "front-selected");
@@ -121,12 +142,13 @@ static NSString *appChoiceKey(NSString *domain)
       @"MGDeviceRecordingDocumentViewControllerVideoDeviceSelectionUniqueID" : nil;
 }
 
-// What each app opens: its own saved choice first (QuickTime), else the front history entry. No recorded choice at all means the
-// app takes AVFoundation's default, the one camera with built-in transport: the front (PianoCameraExtension.m, W-504). Ready, and
-// reported as such. Any recorded choice of another camera, or an unreadable history layout, is not ready.
+// What each app opens: its own saved choice first (QuickTime), else its chosen camera, else the last streamed one, else the one
+// camera with built-in transport: the front (PianoCameraExtension.m, W-504). An unreadable history layout is not ready.
 static BOOL checkTargets(PianoHistoryReader read, PianoAppReader app)
 {
   BOOL ready = YES;
+  id streamed = read(streamedKey);
+  const BOOL frontByDefault = !streamed || ([streamed isKindOfClass:NSArray.class] && ![streamed count]) || frontIsFirst(streamed);
   for (NSString *domain in targetDomains()) {
     id history = read(historyKey(domain));
     NSString *key = appChoiceKey(domain);
@@ -141,7 +163,7 @@ static BOOL checkTargets(PianoHistoryReader read, PianoAppReader app)
     } else if (historyIsFront(history)) {
       front = YES; action = "front-ready";
     } else if (!history || (validHistory(history) && ![history count])) {
-      front = YES; action = "front-ready-default-order";
+      front = frontByDefault; action = front ? "front-ready-not-chosen" : "other-camera-streamed-last";
     } else {
       action = validHistory(history) ? "front-not-selected" : "unknown-layout";
     }
@@ -206,6 +228,16 @@ static AVCaptureDevice *discoverFront(void)
   return nil;
 }
 
+// AVFoundation's own answer for an app that has chosen nothing. It asks only; no camera starts.
+static void reportAppleDefault(void)
+{
+  AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+  NSString *identifier = device.uniqueID;
+  const char *camera = !identifier ? "none" : [identifier caseInsensitiveCompare:PIANO_FRONT_ID] == NSOrderedSame ? "front" :
+      [identifier caseInsensitiveCompare:PIANO_REAR_ID] == NSOrderedSame ? "rear" : "other";
+  printf("CMIO_CAMERA_DEFAULT apple-default=%s\n", camera);
+}
+
 static NSString *receiptPath(void)
 {
   return [NSHomeDirectory() stringByAppendingPathComponent:
@@ -215,8 +247,7 @@ static NSString *receiptPath(void)
 static BOOL saveReceipt(NSString *path)
 {
   NSData *data = [NSPropertyListSerialization dataWithPropertyList:
-      @{@"format":@1, @"frontUID":PIANO_FRONT_ID, @"targets":targetDomains()}
-      format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
+      receiptValue() format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
   return data && [data writeToFile:path options:NSDataWritingAtomic error:NULL] &&
       [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions:@0600} ofItemAtPath:path error:NULL];
 }
@@ -259,6 +290,8 @@ int main(int argc, const char **argv)
       return YES;
     };
     @try {
+      // AVFoundation learns the history keys here, on its first question for a default; updateStreamingDeviceHistory needs them.
+      reportAppleDefault();
       if (check) {
         PianoAppReader app = ^id(NSString *domain, NSString *key) {
           return CFBridgingRelease(CFPreferencesCopyAppValue((__bridge CFStringRef)key, (__bridge CFStringRef)domain));
@@ -267,7 +300,11 @@ int main(int argc, const char **argv)
         return ready ? 0 : 1;
       }
       AVCaptureDevice *front = discoverFront();
-      BOOL complete = applyTargets(front, explicitSelection, read, set);
+      if (front && !streamedMethodMatches(object_getClass(front))) { puts("CMIO_CAMERA_DEFAULT_UNSUPPORTED_ABI"); return 1; }
+      BOOL complete = applyStreamed(front, read, ^(id camera) {
+        ((void (*)(id, SEL))objc_msgSend)(camera, NSSelectorFromString(@"updateStreamingDeviceHistory"));
+      });
+      if (front && explicitSelection) complete &= applyTargets(front, read, set);
       if (!complete) { puts("CMIO_CAMERA_DEFAULT_DEFERRED"); return explicitSelection ? 1 : 0; }
       if (!saveReceipt(path)) { puts("CMIO_CAMERA_DEFAULT_RECEIPT_FAILED"); return 1; }
       puts("CMIO_CAMERA_DEFAULT_APPLIED"); return 0;

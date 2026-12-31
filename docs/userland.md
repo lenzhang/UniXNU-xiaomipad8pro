@@ -76,7 +76,7 @@ The manifest also defines these units. It records each destination, owner, mode 
 
 | Area | Units and defaults |
 | --- | --- |
-| Camera | `piano-camera-default` on to choose the front camera while preserving an existing choice. `piano-camera-runtime` is an installed CDHash-check command. `piano-camera-grab` is staged by default and its boot job requires the camera and capture boot arguments. |
+| Camera | `piano-camera-default` on: once per account it makes the front camera the default and leaves a chosen camera alone. `piano-camera-runtime` is an installed CDHash-check command. `piano-camera-grab` is staged by default and its boot job requires the camera and capture boot arguments. |
 | Session | `piano-slim-session` on. `piano-login-readiness` is the installed secure-field readiness helper. |
 | Wi-Fi | `piano-wifi-controls`, `piano-wifi-supplicant`, `piano-wifi-join` and `piano-airportd-kick` on. |
 | Bluetooth | `piano-bt-probe` is an installed command in `/usr/local/libexec`: power, pairing, connections and link diagnostics from a shell ([drivers/bluetooth.md](drivers/bluetooth.md) sections 8.9 and 8.10). It carries a private TCC entitlement, so it runs only from the trust cache. |
@@ -434,7 +434,7 @@ its files enter this repository. An owner builds it elsewhere and names the resu
 - **Links**: a framework's own relative links are kept. `install.sh` takes a relative target only there, and only without `..`.
 - **A later layer** needs the same option, `--carry-unit recognizeme` or `--drop recognizeme`.
 
-`piano-camera-default` gives `ryo.RecognizeMe` the front camera. Host tests: `test-stage.py` part 7d, on a synthetic app.
+`piano-camera-default --set-front` chooses the front camera for `ryo.RecognizeMe` too; the login step only sets the default. Host tests: `test-stage.py` part 7d, on a synthetic app.
 
 ### Historical staging measurements (2026-11-11)
 

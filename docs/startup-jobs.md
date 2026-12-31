@@ -112,7 +112,7 @@ with seconds between starts where fixed. Desktop one-shots run once per Aqua ses
 | osk-watch-loginwindow | L failure adaptive | decides when the on-screen keyboard is there at the login window |
 | touchkeyboard-loginwindow | L always adaptive | `PianoTouchKeyboard` above the login window |
 | rotated-loginwindow | L failure adaptive | rotation at the login window |
-| camera-default | D load | front camera as default |
+| camera-default | D load | the front camera for an account that chose none, once ([camera.md](drivers/camera.md)) |
 | icloud | D failure 60 | one line on whether what iCloud needs is ready ([README](../tooling/userland/icloud/README.md)) |
 | osk-watch | D failure adaptive | decides when the on-screen keyboard is there on the desktop and lock screen ([on-screen-keyboard.md](on-screen-keyboard.md)) |
 | touchkeyboard | D always adaptive | `PianoTouchKeyboard` on the desktop and lock screen |

@@ -89,8 +89,9 @@ and waits for the active sequence to unwind.
 
 Host tests cover those paths and exercise the CMIO stream's malformed frame checks and overlapping start and stop callbacks.
 Camera CI runs the provider with local CoreVideo buffers. The full provider runner also tests retained IOSurface samples
-and movie files on a host with the corresponding macOS services. The default selector keeps existing real-camera preferences
-during automatic login and checks QuickTime's own saved choice before AVFoundation history. Synthetic approval tests verify
+and movie files on a host with the corresponding macOS services. The default selector never writes a chosen camera
+during automatic login and checks QuickTime's own saved choice before AVFoundation history. `camera_choice_host.m` runs the host's own
+AVFoundation over stand-in cameras and an in-memory preference store. Synthetic approval tests verify
 malformed records and seed write ordering. Tablet timing and stock application behavior still require hardware verification.
 
 ### B11 offline switch and client teardown suite
@@ -621,8 +622,26 @@ Research of 2026-11-12 (public documentation and developer reports, sources at t
 - **The default camera (W-504).** An app without a recorded choice gets AVFoundation's fallback: the first awake camera with transport
   `'bltn'`. The list it walks is `allValues` of a dictionary keyed by device, so the provider's order is lost: with our two UUIDs the
   rear always came first. The front alone says `'bltn'` now; the rear says `'pci '`, which AVFoundation also counts as built-in
-  (`-[AVCaptureDALDevice deviceType]`: `bltn`, `usb `, `pci `). A recorded choice comes before the fallback and stays. In Photo Booth
-  the user changes the camera in the menu bar: Camera (摄像头).
+  (`-[AVCaptureDALDevice deviceType]`: `bltn`, `usb `, `pci `). In Photo Booth the user changes the camera in the menu bar: Camera
+  (摄像头).
+- **What comes before the fallback.** `_defaultDeviceWithDeviceType:...` takes the first camera that is present and awake from: (1) the
+  app's chosen cameras, if they are newer than an override; (2) the override (a camera put in front for all apps, such as an iPhone);
+  (3) the app's chosen cameras; (4) the cameras that streamed, latest first; (5) the built-in fallback above; (6) any other.
+  `systemPreferredCamera` (Photo Booth on automatic, FaceTime, Safari) and `defaultDeviceWithMediaType:` (QuickTime without its own
+  saved camera) both walk this list. The records are per account, kept by `com.apple.cmio.registerassistantservice` in
+  `~/Library/Group Containers/group.com.apple.secure-control-center-preferences`, preferences `….av`:
+
+  | Key | Entries | Written when |
+  | --- | --- | --- |
+  | `camera-history/<app, dots as dashes>/preferred-camera-history` | 3 | an app calls `setUserPreferredCamera:`; Photo Booth does so only from its Camera menu |
+  | `camera-history/system-wide/streaming-camera-history` | 10 | any app starts a capture session with the camera; one list for all apps |
+
+- **The one switch to the front.** Up to v1.3.6 the rear was the fallback, so the first use of any app put it in the streamed list, where
+  it stays the default although nobody chose it. `piano-camera-default --apply`, at login, puts the front first in that list with
+  AVFoundation's own `updateStreamingDeviceHistory`, once per account (receipt `~/Library/Application Support/PianoCamera/
+  camera-default.plist` with `streamed`). No camera starts, and no chosen camera is written. An app whose camera menu does not call
+  `setUserPreferredCamera:` (FaceTime: no call found) leaves only a streamed entry, so its earlier rear is switched once as well.
+  QuickTime's own saved camera is left alone. `--check` prints AVFoundation's present default and what each app would open.
 - **The device.** Names "Front Camera" / "Rear Camera", model "Xiaomi Pad 8 Pro", transport as above, fixed device UUIDs; formats
   `420v`/`420f` and BGRA (QuickTime wanted BGRA listed) at 1280×960 and 1920×1440 (4:3, the sensors' aspect; 1280×720 cropped for
   apps that ask), frame durations 1/30..1/15 s, host-time clock; samples sent with `send(_:discontinuity:hostTimeInNanoseconds:)`
