@@ -165,6 +165,13 @@ class NativeAdrenoVm final {
     void unindexMapping(const Mapping &);
     Mapping *display_leases_[2]{};   // shown and pending: changed under both locks, read under either
     unsigned display_lease_count_=0;
+    /* The last leases' page walks that passed (beginDisplayLease), under the table lock: one per frame of a swapchain and a spare. */
+    struct DisplayProof {
+        const IOMemoryDescriptor *memory=nullptr;
+        uint64_t handle=0,preparation=0,shared=0;
+        bool operator==(const DisplayProof &) const = default;
+    } display_proofs_[4]{};
+    unsigned display_proof_next_=0;
     bool displayBackingBusy(const NativeAdrenoMemory &) const;
     size_t import_spans_[16]{};   /* the imported mappings' ranges per alias class */
     uint32_t maintained_head_=UINT32_MAX;
@@ -356,8 +363,10 @@ public:
     IOReturn holdJobs(const uint64_t *handles,size_t count,size_t *held);
     size_t retireJobs(uint64_t *handles,size_t count,uint32_t fence);
     /* Ring issue must remain locked from the drained fence sample through
-     * acquisition. A live mapping pins the BO while its display lease exists. */
-    NativeAdrenoMemory *beginDisplayLease(IOMemoryDescriptor *,pianodisplay::LeaseDiagnostic * = nullptr);
+     * acquisition. A live mapping pins the BO while its display lease exists.
+     * preparation: what stands for the memory's wired pages, a value of this one preparation and no other (0: nothing does). The pages
+     * are then compared at the first lease alone, until the memory is prepared anew, the BO is mapped anew or some page becomes shared. */
+    NativeAdrenoMemory *beginDisplayLease(IOMemoryDescriptor *,pianodisplay::LeaseDiagnostic * = nullptr,uint64_t preparation=0);
     void endDisplayLease(NativeAdrenoMemory *);
     /* Whether a job that holds these mappings may write a buffer the display scans out; that lease is then asked to end. written: the
      * first page of every BO the job writes, null when the job does not tell (it may then write whatever it holds). A job that only

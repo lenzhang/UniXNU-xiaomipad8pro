@@ -1026,6 +1026,7 @@ The meter line's `lk` gains a fifth figure: connection / Ring / Memory / VM tabl
   over the interval gives invalidates per second by kind. A map adds none.
 - `sysctl machdep.piano_gpu_busy`: the `gap:` row. `slice_wakes` counts the fence-timer fires and stays flat while 332 is live;
   `event_wakes` counts IRQ wakes; `irq_missed` counts the watchdog's finds.
+  The `lease pages:` row counts display leases by whether the surface's pages were known or compared ([dpu.md](dpu.md)).
 - `sysctl machdep.piano_gpu_cp_timing`: `gmu_hfi_irqs= gmu_ao_irqs= hfi_wakes= hfi_irq_waits= hfi_polls= gmu_irq_missed=
   gmu_irq_silent=`. If 336 works: `hfi_polls` stays flat after boot and `gmu_irq_missed` and `gmu_irq_silent` stay at 0. If
   336 is silent: `gmu_irq_missed=3 gmu_irq_silent=1`, the console has `PianoA830: GMU IRQ 336 silent: polling` once, and

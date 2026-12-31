@@ -69,6 +69,20 @@ void displayLeaseBlocksWriters()
     fixture.next_physical=surface->physical_base;
     CHECK(alias.importTask(task,0xa000,bytes,40,bytes)==kIOReturnSuccess);
     fixture.next_physical=nextPhysical;
+    /* Compared once for one wiring, until another range of the VM takes one of the pages (the index of a VM without paged tables). */
+    for(unsigned frame=0;frame<3;++frame) {
+        const auto compared=native_adreno_lease_pages[1];
+        CHECK(p.vm.beginDisplayLease(surface,nullptr,7)==&backing && native_adreno_lease_pages[1]-compared==!frame);
+        p.vm.endDisplayLease(&backing);
+    }
+    NativeAdrenoMemory last;   /* the surface's second page alone */
+    fixture.next_physical=backing.spans()[1].physical;
+    CHECK(last.importTask(task,0xc000,4096,40,4096)==kIOReturnSuccess);
+    fixture.next_physical=nextPhysical;
+    CHECK(p.vm.map(&last,0,aliasIova,3,0,2,&aliasHandle)==kIOReturnSuccess);
+    pianodisplay::LeaseDiagnostic shared;
+    CHECK(!p.vm.beginDisplayLease(surface,&shared,7) && shared.failure==F::pageAlias);
+    CHECK(p.vm.unmap(aliasHandle)==kIOReturnSuccess);
     CHECK(p.vm.map(&alias,0,aliasIova,3,0,2,&aliasHandle)==kIOReturnSuccess);
     refusal(F::firstAlias);  // somebody else can reach these pages
     CHECK(p.vm.unmap(aliasHandle)==kIOReturnSuccess);

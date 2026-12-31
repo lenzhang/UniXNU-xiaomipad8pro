@@ -65,6 +65,7 @@ struct MemoryFixture {
     unsigned cache_fail_call=0;
     uint64_t next_physical=0x30000000;
     size_t contiguous_limit=0;   /* nonzero: physically contiguous requests above this many bytes fail (a fragmented tablet) */
+    size_t wrong_import_page=0;   /* nonzero: a user range's descriptor names another frame for this page */
     unsigned imported=0,imports_live=0;
     unsigned physical_calls=0;size_t physical_bytes=0;   /* NativeAdrenoMaintainPhysicalPages doubles */
     void (*zero_physical)(uint64_t,size_t)=nullptr;
@@ -333,7 +334,8 @@ public:
     uint64_t getLength() {return bytes;}
     uint64_t getPhysicalSegment(size_t offset,size_t *length,unsigned options) {
         if((offset&4095) || offset>=bytes || options!=kIOMemoryMapperNone)std::abort();
-        ++fixture.segment_calls;*length=4096;return physical_base+2*offset;
+        ++fixture.segment_calls;*length=4096;
+        return physical_base+2*offset+(fixture.wrong_import_page && offset==fixture.wrong_import_page*4096?UINT64_C(1)<<32:0);
     }
 };
 #endif

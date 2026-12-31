@@ -16,6 +16,7 @@ class NativeAdrenoPhysPageIndex final {
     enum : size_t { FirstSize = 256 };
     uint64_t *cells_ = nullptr;
     size_t size_ = 0, count_ = 0;
+    uint64_t shared_ = 0;
 
     static constexpr uint64_t kPfnMask = (UINT64_C(1) << 36) - 1;
     static constexpr unsigned kSlotShift = 36;
@@ -65,6 +66,7 @@ public:
     static constexpr uint32_t kSlotUnknown = 0xFFFFFu;
 
     size_t count() const { return count_; }
+    uint64_t shared() const { return shared_; }   /* NativeAdrenoPagedAliases::shared */
 
     void release() {
         if (cells_) NativeAdrenoDeleteMeta(cells_, uint64_t, size_);
@@ -111,6 +113,7 @@ public:
             }
             if (pfnOf(cell) != pfn4) continue;
             const uint32_t cnt = countOf(cell);
+            ++shared_;
             if (cnt >= 254u) return false;
             cells_[i] = pack(pfn4, slotOf(cell), cnt + 1u);
             return true;

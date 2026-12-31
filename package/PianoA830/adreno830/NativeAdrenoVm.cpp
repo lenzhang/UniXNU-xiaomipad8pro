@@ -466,7 +466,9 @@ bool NativeAdrenoVm::physicalOwner(uint64_t page,uint32_t &owner) const
     return paged_?pg_->aliases.findPage(page,owner):phys_index_.findPage(page,owner);
 }
 
-NativeAdrenoMemory *NativeAdrenoVm::beginDisplayLease(IOMemoryDescriptor *memory,pianodisplay::LeaseDiagnostic *diagnostic)
+uint64_t native_adreno_lease_pages[2]={};
+NativeAdrenoMemory *NativeAdrenoVm::beginDisplayLease(IOMemoryDescriptor *memory,pianodisplay::LeaseDiagnostic *diagnostic,
+    uint64_t preparation)
 {
     using F=pianodisplay::LeaseFailure;
     const auto fail=[&](F reason) -> NativeAdrenoMemory * {
@@ -497,11 +499,17 @@ NativeAdrenoMemory *NativeAdrenoVm::beginDisplayLease(IOMemoryDescriptor *memory
     if(!bo)return fail(F::mappingBuffer);
     if(diagnostic)diagnostic->usage=mapping.permissions;
     if(!(mapping.permissions&ArmSmmu4KWrite))return fail(F::mappingWritable);
-    const F backing=bo->displayBackingFailure(memory);
+    /* 27 MB are 6,832 pages in 5,000 to 6,000 runs, and this is between the GPU's fence and the flush (W-203): 1 to 2 ms a frame. What
+     * the walk proves holds until one of the four changes: the BO's pages while it is mapped (the handle, never used again), the
+     * memory's while it stays prepared, and one owner for each page until a page that has one gets another. */
+    const DisplayProof proof{memory,mapping.handle,preparation,paged_?pg_->aliases.shared():phys_index_.shared()};
+    bool known=false;
+    for(const auto &one:display_proofs_)known|=preparation && one==proof;
+    const F backing=bo->displayBackingFailure(memory,!known);
     if(backing!=F::none)return fail(backing);
     // Each page must belong uniquely to this mapping. A second alias could
     // be used by another connection or have different cache attributes.
-    for(size_t i=0;i<bo->spanCount();++i) {
+    for(size_t i=0;!known && i<bo->spanCount();++i) {
         const auto &span=bo->spans()[i];
         for(uint64_t page=span.physical>>12,end=page+span.bytes/4096;page<end;++page) {
             uint32_t mapped;
@@ -509,6 +517,8 @@ NativeAdrenoMemory *NativeAdrenoVm::beginDisplayLease(IOMemoryDescriptor *memory
             if(mapped!=owner)return fail(F::pageAlias);
         }
     }
+    if(!known && preparation)display_proofs_[display_proof_next_++%4]=proof;
+    __atomic_fetch_add(&native_adreno_lease_pages[!known],1u,__ATOMIC_RELAXED);
     RECORDS_LOCKED;   /* the submit path reads the leases under it */
     if(!bo->displayLease().begin())return fail(F::bufferHeld);
     *slot=&mapping;

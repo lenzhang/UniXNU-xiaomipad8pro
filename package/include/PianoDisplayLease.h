@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+// The leases whose pages an earlier one had compared, and those that compared every page (NativeAdrenoVm::beginDisplayLease,
+// machdep.piano_gpu_busy).
+extern "C" uint64_t native_adreno_lease_pages[2];
+
 namespace pianodisplay {
 
 // First failure from native-adreno-display-lease, returned through its optional

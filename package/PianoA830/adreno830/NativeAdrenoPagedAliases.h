@@ -22,6 +22,7 @@ class NativeAdrenoPagedAliases final {
     struct Directory { AliasBucket *buckets[512]; };
     struct Region { Directory *dirs[512]; };
     Region *regions_[512]{};
+    uint64_t shared_=0;
     static_assert(sizeof(AliasBucket)==4096, "one 4 KiB leaf");
 
     template<class T> T *ensure(T *&link) {
@@ -89,8 +90,12 @@ public:
         owner=((e&refsMask)>>3)==1?uint32_t(e>>ownerShift):UINT32_MAX;
         return e!=0;
     }
+    // Pages mapped while something else had them mapped. A page with one owner keeps it for as long as this stands still and the
+    // owner's mapping lives.
+    uint64_t shared() const {return shared_;}
     void changePage(uint64_t pfn,uint32_t slot,unsigned cls,bool add) {
         Entry &e=lookup(pfn)->page[pfn&511];
+        shared_+=add && e;
         e^=uint64_t(slot)<<ownerShift;
         if(add)e=(e+8)|cls;
         else e=((e&refsMask)>>3)==1?0:e-8;

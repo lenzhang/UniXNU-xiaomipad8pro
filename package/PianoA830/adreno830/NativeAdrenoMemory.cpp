@@ -612,7 +612,7 @@ IOReturn NativeAdrenoMemory::importDevice(IOMemoryDescriptor *scanout,uint64_t o
     __atomic_fetch_add(&liveImports,1u,__ATOMIC_RELAXED);__atomic_fetch_add(&importBytes,bytes,__ATOMIC_RELAXED);live_import_=true;
     return kIOReturnSuccess;
 }
-pianodisplay::LeaseFailure NativeAdrenoMemory::displayBackingFailure(IOMemoryDescriptor *memory) const
+pianodisplay::LeaseFailure NativeAdrenoMemory::displayBackingFailure(IOMemoryDescriptor *memory,bool pages) const
 {
     using F=pianodisplay::LeaseFailure;
     if(!memory)return F::vmMemory;
@@ -621,7 +621,7 @@ pianodisplay::LeaseFailure NativeAdrenoMemory::displayBackingFailure(IOMemoryDes
     if(!prepared_)return F::importPrepared;
     if(quarantined_)return F::importQuarantined;
     if(memory->getLength()!=bytes_)return F::importLength;
-    if(memory==imported_)return F::none;
+    if(memory==imported_ || !pages)return F::none;
 
     // NAM's task-range import normally has a different descriptor. Compare
     // every wired page so that matching endpoints cannot certify an alias.

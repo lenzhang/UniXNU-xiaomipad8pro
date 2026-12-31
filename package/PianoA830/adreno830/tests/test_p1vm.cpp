@@ -1732,6 +1732,86 @@ static void panelKeepsWritersOnly()
     down(q.p);
 }
 
+/* Every page of the desktop is compared once, not at every frame (W-203), and again as soon as anything the comparison spoke of may be
+ * other: the memory's wiring, the mapping, the pages' owners. What a comparison refuses is not remembered. */
+static void leaseKnowsItsPages()
+{
+    using F=pianodisplay::LeaseFailure;
+    constexpr uint64_t base=UINT64_C(0x100000000);
+    constexpr size_t pages=64,bytes=pages*4096;
+    Paged p;
+    CHECK(up(p,config())==kIOReturnSuccess);
+    void *task=reinterpret_cast<void *>(0x57);
+    NativeAdrenoMemory bo[3],alias;
+    uint64_t handle[3]{},wired[3]{};
+    IOMemoryDescriptor *surface[3]{};
+    uint64_t preparation=100;
+    for(unsigned i=0;i<3;++i) {
+        CHECK(!bo[i].importTask(task,0x20000000+i*0x100000,bytes,40,bytes));
+        CHECK(!p.vm.mapClient(&bo[i],base+i*bytes,3,0,2,&handle[i]));
+        surface[i]=IOMemoryDescriptor::withAddressRange(0x40000000+i*0x100000,bytes,kIODirectionInOut|kIOMemoryMapperNone,task);
+        CHECK(surface[i] && !surface[i]->prepare());
+        surface[i]->physical_base=bo[i].spans()[0].physical;
+        wired[i]=++preparation;
+    }
+    const auto known=[] {return native_adreno_lease_pages[0];};
+    const auto compared=[] {return native_adreno_lease_pages[1];};
+    /* A lease, and whether it looked at the pages. */
+    const auto lease=[&](unsigned i,uint64_t value,bool looks) {
+        const auto before=known(),after=compared();
+        const auto calls=fixture.segment_calls;
+        pianodisplay::LeaseDiagnostic why;
+        CHECK(p.vm.beginDisplayLease(surface[i],&why,value)==&bo[i] && why.failure==F::none);
+        CHECK(fixture.segment_calls-calls==(looks?1+pages:1));
+        CHECK(known()-before==!looks && compared()-after==looks);
+        p.vm.endDisplayLease(&bo[i]);
+    };
+    const auto refused=[&](unsigned i,uint64_t value,F reason) {
+        pianodisplay::LeaseDiagnostic why;
+        OK(!p.vm.beginDisplayLease(surface[i],&why,value) && why.failure==reason);
+    };
+    for(unsigned frame=0;frame<120;++frame)lease(frame%3,wired[frame%3],frame<3);
+    for(unsigned frame=0;frame<6;++frame)lease(frame%3,0,true);   /* nothing stands for the wiring */
+    lease(0,wired[0],false);
+    /* Wired anew, on the same pages and on others: a value of its own both times. */
+    wired[0]=++preparation;
+    lease(0,wired[0],true);
+    lease(0,wired[0],false);
+    wired[0]=++preparation;
+    fixture.wrong_import_page=pages-1;
+    refused(0,wired[0],F::importPage);
+    refused(0,wired[0],F::importPage);
+    fixture.wrong_import_page=0;
+    lease(0,wired[0],true);
+    /* Mapped anew. */
+    CHECK(!p.vm.unmap(handle[1]));
+    refused(1,wired[1],F::firstUnmapped);
+    CHECK(!p.vm.mapClient(&bo[1],base+bytes,3,0,2,&handle[1]));
+    lease(1,wired[1],true);
+    lease(1,wired[1],false);
+    lease(2,wired[2],false);
+    /* The last page alone becomes somebody else's too, then no longer. */
+    const auto next=fixture.next_physical;
+    fixture.next_physical=surface[2]->physical_base+2*(bytes-4096);
+    CHECK(!alias.importTask(task,0x60000000,4096,40,4096));
+    fixture.next_physical=next;
+    uint64_t second=0;
+    CHECK(!p.vm.mapClient(&alias,base+4*bytes,3,0,2,&second));
+    refused(2,wired[2],F::pageAlias);
+    refused(2,wired[2],F::pageAlias);
+    CHECK(!p.vm.unmap(second));
+    lease(2,wired[2],true);
+    lease(2,wired[2],false);
+    /* The BO's own state and the length are asked at every lease. */
+    surface[2]->bytes=bytes-4096;
+    refused(2,wired[2],F::importLength);
+    surface[2]->bytes=bytes;
+    bo[2].quarantine();
+    refused(2,wired[2],F::importQuarantined);
+    for(auto *memory:surface) {CHECK(!memory->complete());memory->release();}
+    scrap();
+}
+
 /* A table page whose publication fails poisons the VM (no later map, every reference kept). */
 static void publishFailure()
 {
@@ -1921,6 +2001,7 @@ int main(int argc,char **argv)
     freeDuringASubmission();
     pipelinedRetirement();
     panelKeepsWritersOnly();
+    leaseKnowsItsPages();
     const unsigned replayed=replay(false);
     std::printf("PASS: paged GPU VM (GPU-PAGED P1): %u checks: the paged root encodes the live pool's image but TTBR0; leaves from each BO's "
         "spans, no SMMU register per map, one record per mapping (findAddress, handleAt, locate, holes); unmaps never unlink a table "

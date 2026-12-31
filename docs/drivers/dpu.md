@@ -469,6 +469,10 @@ window share that knowledge. This work lies between the GPU's fence and the flus
 GPU's part of the refresh. Until GitHub #29 every direct frame cleaned all of its 27 MB there: `fence_to_flush_us` of
 `machdep.piano_dpu_present_timing` read 2 to 8 ms and more for as many frames as `machdep.piano_dpu_direct_scanout` counted hits.
 Nothing in that interval waits for the panel; the wait for the latch comes after the flush. The `clean:` lines count direct frames too.
+What then remained, 1 to 2 ms for most direct frames, holds the GPU lease's comparison of 6,832 pages (W-203). PianoA830 now does it
+once for each wiring of a surface ([producer lease](dpu-direct-scanout-design.md#a830-producer-lease)): in
+`machdep.piano_gpu_busy`, `lease pages: known` counts the leases that needed no comparison and `compared` those that did. A drag
+adds three `compared` for a swapchain of three surfaces. Not measured on a tablet yet.
 
 A window holds a producer lease from the flush that stages it to the flush that replaces it, and that flush ends the lease only
 with proof: none of its stores was refused, both pipes read back the new address, and both links passed a frame boundary after CTL

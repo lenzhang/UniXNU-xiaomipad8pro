@@ -3772,13 +3772,17 @@ public:
         if(!prepared_)return F::prepare;
         if(const auto reason=surfaceFailure(F::preparedSurface,F::preparedMemory,F::preparedSeed);reason!=F::none)
             return reason;
+        /* XNU gives each wiring of a descriptor's pages a number of its own and forgets it at the last complete(). Not so an
+         * IOMultiMemoryDescriptor's, which outlives its parts' wiring: compared page by page at every lease. */
+        uint64_t preparation=OSDynamicCast(IOGeneralMemoryDescriptor,memory_)?memory_->getPreparationID():0;
+        if(preparation<=kIOPreparationIDAlwaysPrepared)preparation=0;
         NativeAdrenoSubmitGuard ring(g.submit,NativeAdrenoSubmitLockRing);
         pianodisplay::Fence now;
         if(const auto reason=leaseFenceFailure(now,F::lockedFenceUnpublished);reason!=F::none)return reason;
         if(const auto reason=adrenodisplay::acquireFenceFailure(now,producer_,F::lockedRingBusy,F::lockedProducer,F::lockedCoverage);
             reason!=F::none)return reason;
         vm_=g.vm;
-        bo_=vm_->beginDisplayLease(memory_,&diagnostic);
+        bo_=vm_->beginDisplayLease(memory_,&diagnostic,preparation);
         return diagnostic.failure;
     }
 

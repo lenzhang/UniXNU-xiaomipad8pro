@@ -22,7 +22,11 @@ confirmed hits and fallback decisions with refusal counts.
 ### A830 producer lease
 
 PianoA830 answers the kernel-only `native-adreno-display-lease` request for the current IOSurface descriptor and unlock seed.
-It prepares the descriptor, matches its physical pages to one writable imported BO, and refuses ambiguous aliases. With the
+It prepares the descriptor, matches its physical pages to one writable imported BO, and refuses ambiguous aliases. The page by
+page comparison is done once and holds while four things stand: the descriptor, its preparation ID (XNU gives each wiring a new
+one), the BO's mapping handle (never reused) and the VM's count of pages mapped a second time. The VM keeps the last four results.
+The BO's import state, its quarantine, the length, the first page's owner and the write permission are checked at every lease. A
+descriptor that is no `IOGeneralMemoryDescriptor` is compared every time. With the
 ring issue lock held, it requires a current producer and reset epoch, completion covering the swap, and completion of the
 latest issued fence. The VM marks the BO leased before submissions can issue again. This is a whole-ring proof. The
 per-allocation write targets in upstream Adreno740's `surfaceFenceProgress` are a separate refinement.
