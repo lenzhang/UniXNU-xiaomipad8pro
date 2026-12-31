@@ -29,6 +29,8 @@ and MP_VIDEO_VAR (`drivers/video.md` §4.3).
 | Held | while a kext holds it, idle CPUs stay in WFI: the optional `PianoScmLockOps::held(context, on)` callback is called under the hold mutex with 1 on the kext's first hold and 0 on its last give (also on a lost give after a takeover), so every first hold has its last give. The kernel lock (`PianoScmKernelLock`) always sets it: `piano_cpuidle_latency_hold(1)` on 1 (`k27 0061`, WFI only; 1 us exit limit) and `piano_cpuidle_latency_release(handle)` on 0, so the firmware is not asked to suspend a CPU while a yielding secure call runs (upstream: 2 of 84 boots lost a CPU whose first PSCI suspend fell inside the DSP's ~2 ms authentication; `onepluspad-2pro-macos` `3d363530`). `k27 0214` (cpu0-5 stay in WFI) remains until the tablet confirms `cpuidle=1` is safe |
 | Where | every yielding request: the kext's `Sm8750Scm` `ops->lock`/`unlock` take/give one hold after/before its own SCM mutex (lock order: SCM mutex → hold mutex). Every multi-call sequence: one hold around the whole sequence (the calls inside only count). Fast calls (GET_WQ_CTX in the wait-queue interrupt) take nothing |
 | SCM waits | INTERRUPTED resumes and the WAITQ_SLEEP wait have no deadline (the request budget bounds only the EBUSY retry loop); the holder beats while it waits, so the takeover does not fire on a live call |
+| Limit | opt-in, for calls the system can do without: `Sm8750ScmSetLimit(scm, limit_us, park)`. Only PianoKeyboard's devauth client uses it (5 s). An INTERRUPTED or sleeping call past the limit ends with `Sm8750ScmTimeout`, the lock is free, and the caller keeps its buffers and makes no further call. With `park` the lock is also free while a call sleeps in a wait queue. Never for a PAS sequence. An SMC instruction that does not return cannot be ended; its holder stops beating and is taken over after 30 s |
+| Wakes | `sm8750_scm_wakes[16]`, PianoA830's, beside the words above: the wakes that GET_WQ_CTX told anyone, by wait queue. Every kext compiles its own `Sm8750Scm.c`, PianoA830's interrupt handler (INTID 994) fetches most wakes, and a wake is told once; with counters per kext the parked call of another kext would never have seen it |
 
 Liveness rule, in three lines: (1) the holder beats while it owns the word (`piano_scm_lock_beat`, through `Sm8750Scm`'s `alive`
 op at every INTERRUPTED resume of a yielding call and every WAITQ wait slice); (2) the waiter's 30 s bound restarts whenever the
@@ -51,10 +53,21 @@ descriptor, list it after PianoA830, and add `--library-prefix _sm8750_scm_owner
 
 `package/include/PianoScmBridge.h`. QTEE object calls need the secure world's SHM bridges on, and that switch is global: from then on
 every secure call that names a buffer outside PAS needs a bridge for it. PianoKeyboard turns them on when a cover first asks for a
-token and then sets PianoA830's word `sm8750_scm_bridged`, both under one hold of the lock. The two other callers that pass a buffer
+token and then sets PianoA830's word `sm8750_scm_bridged` (off, on, or unknown while the enable call has no answer), both under one hold
+of the lock. As in Linux, "no such call" and NOTSUPP mean plain addresses; any other refusal ends the attempt (there `qcom_tzmem_enable`
+fails the whole SCM driver's probe). Unless the word is off, a call that names a buffer is made only with a bridge. The two other callers that pass a buffer
 (PianoPower's audio heap assignment, PianoCdsp's global-sync) look at the word and make their bridge under one hold too. While the
 word is 0 they make no extra call. PAS metadata gets no bridge from us: the hypervisor makes it (Linux `qcom_scm_pas_init_image`). A new
-caller that passes a buffer uses `piano_scm_bridge_begin`/`_end` and adds `--library-prefix _sm8750_scm_bridged`.
+caller that passes a buffer uses `piano_scm_bridge_around`, which also says whether the pages may go back to the system (not after a call
+or a bridge deletion without a certain end), and adds `--library-prefix _sm8750_scm_bridged`.
+
+## A sleeping call and the other callers
+
+QTEE object calls are the ones likely to sleep (`WAITQ_SLEEP`). Upstream Linux holds `qcom_scm_lock` through the sleep and waits without a
+timeout (`qcom_scm-smc.c __scm_smc_do`, `qcom_scm.c qcom_scm_wait_for_wq_completion`); on SM8750 and its successor that has hung GPU and
+video opens behind a sleeping QTEE call (qualcomm-linux/kernel issue 1361). Qualcomm's own SM8750 driver marks the object calls
+`multicall_allowed` and, once `WAITQ_GET_INFO` answers, runs them without that mutex. The devauth client takes the smaller step: it gives
+the lock back only while its call sleeps, and only if the firmware tells of two or more queues; else the 5 s limit alone bounds the wait.
 
 ## Tests
 

@@ -95,7 +95,7 @@ open(path, 'w').write(json.dumps(items, indent=1) + '\n')
 PY
 # PianoA830's lock words (the secure-call lock, the shared multimedia votes' lock and state) and NativeUfs's partition reader (the firmware loader's ESP source) come from
 # those kexts (libraries in PianoVideo.json, both linked before PianoVideo in configs/k27-native-kexts.txt), resolved by the KC link.
-[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_scm_owner --library-prefix _sm8750_scm_beat --library-prefix _piano_mm_votes --library-prefix _native_ufs_part_ \
+[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_scm_owner --library-prefix _sm8750_scm_beat --library-prefix _sm8750_scm_wakes --library-prefix _piano_mm_votes --library-prefix _native_ufs_part_ \
   --library-prefix __ZN13IOSurfaceRoot13lookupSurfaceEjP4task --library-prefix __ZNK9IOSurface \
   --library-prefix __ZN9IOSurface7isTiledEv --library-prefix __ZN9IOSurface17deviceLockSurfaceEj --library-prefix __ZN9IOSurface19deviceUnlockSurfaceEj \
   --library-prefix __ZN9IOSurface11lockSurfaceEjPj --library-prefix __ZN9IOSurface13unlockSurfaceEjPj | cut -c1-160 >&2

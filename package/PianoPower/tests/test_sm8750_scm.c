@@ -41,6 +41,8 @@ struct Model {
     uint64_t now;
     uint32_t smc_cost_us;
     int held, max_held, locks;
+    int parked;              /* Sm8750ScmSetLimit with park: the wait of a parked call runs without the lock */
+    uint32_t lock_cost_us;   /* time another holder keeps us waiting */
     int lockless;            /* ops without lock/unlock: the caller serialises, nothing to check */
     int refuse_at;           /* the smc op fails (cannot issue) at this SMC (1-based), 0 = never */
     unsigned busy_sleeps, poll_sleeps, waits, wakes_signalled;
@@ -140,7 +142,7 @@ static void model_sleep(void *cookie, uint32_t us)
               "interrupted window sleep of %u us, lock %d", us, m->held);
         m->window_sleeps++;
     } else {
-        CHECK(us <= Sm8750ScmWaitqPollUs && (m->lockless || m->held == 1), "WAITQ poll sleep of %u us, lock %d", us,
+        CHECK(us <= Sm8750ScmWaitqPollUs && (m->lockless || m->held == !m->parked), "WAITQ poll sleep of %u us, lock %d", us,
               m->held);
         m->poll_sleeps++;
     }
@@ -152,6 +154,7 @@ static void model_lock(void *cookie)
 {
     Model *m = cookie;
     CHECK(m->held == 0, "recursive SCM lock");
+    m->now += m->lock_cost_us;
     m->held++;
     m->locks++;
     if (m->held > m->max_held)
@@ -175,7 +178,7 @@ static void model_wait(void *cookie, const void *event, uint32_t timeout_us)
 {
     Model *m = cookie;
     CHECK(event == (const void *)m->scm->wakes, "wait event");
-    CHECK(m->held == 1, "WAITQ wait without the lock (Linux holds qcom_scm_lock here)");
+    CHECK(m->held == !m->parked, "WAITQ wait: lock %d (upstream Linux holds qcom_scm_lock here)", m->held);
     CHECK(timeout_us > 0 && timeout_us <= Sm8750ScmWaitqPollUs, "wait slice %u", timeout_us);
     m->waits++;
     if (m->irq_on_wait && m->waits == m->irq_on_wait) {
@@ -1248,6 +1251,45 @@ int main(void)
               "a wake the other Sm8750Scm fetched: %d polls %u", s, g_scm.polls);
         done(m);
     }
+
+    /* Sm8750ScmSetLimit. INTERRUPTED for ever ends with Timeout, the lock free; without a limit the scripts above went on. */
+    {
+        m = interrupted_script(&model, 0, 1000);
+        m->lock_cost_us = 60000;                /* the wait for the lock does not count */
+        Sm8750ScmSetLimit(&g_scm, 50000, 0);
+        s = Sm8750ScmPasMemSetup(&g_scm, 13, 0x9d200000, 0x1900000, &r);
+        CHECK(s == Sm8750ScmTimeout && r.status == Sm8750ScmTimeout && r.interrupted == 50 && m->held == 0, "limit: %d after %u", s,
+              r.interrupted);
+        m = interrupted_script(&model, 40, 1000);
+        m->lock_cost_us = 60000;
+        Sm8750ScmSetLimit(&g_scm, 50000, 0);
+        CHECK(Sm8750ScmPasMemSetup(&g_scm, 13, 0x9d200000, 0x1900000, &r) == Sm8750ScmOk, "a call within the limit: %d", r.status);
+    }
+    /* A wait-queue sleep without a wake: the same, with the lock held or (parked) free during the wait. */
+    for (int park = 0; park < 2; park++) {
+        m = reset(&model);
+        m->parked = park;
+        Sm8750ScmSetLimit(&g_scm, 50000, park);
+        answer(expect(m, 0x42000205, 1, 13, 0, 0, 0), Sm8750ScmX0WaitqSleep, 1, 0x77, 0);
+        answer(expect(m, 0xc2002403, 0, 0, 0, 0, 0), -1, 0, 0, 0)->repeat = 1;
+        s = Sm8750ScmPasAuthAndReset(&g_scm, 13, &r);
+        CHECK(s == Sm8750ScmTimeout && r.waitq == 1 && m->held == 0 && m->slept_us >= 45000 && m->slept_us <= 51000,
+              "lost wake: %d after %llu us", s, (unsigned long long)m->slept_us);
+        CHECK(m->locks == 2 + park, "locks %u", m->locks);   /* the call, record(), and the retake after a parked wait */
+    }
+    /* Parked and woken: the lock is taken again before WAITQ_RESUME (model_smc checks it), and waiting for it does not count. */
+    m = reset(&model);
+    m->parked = 1;
+    m->lock_cost_us = 60000;
+    Sm8750ScmSetLimit(&g_scm, 50000, 1);
+    for (unsigned i = 0; i < 2; i++) {
+        answer(i ? expect(m, 0x42002402, 1, 0x77, 0, 0, 0) : expect(m, 0x42000205, 1, 13, 0, 0, 0), Sm8750ScmX0WaitqSleep, 1, 0x77, 0);
+        answer(expect(m, 0xc2002403, 0, 0, 0, 0, 0), 0, 1, Sm8750ScmWakeOne, 0);
+    }
+    answer(expect(m, 0x42002402, 1, 0x77, 0, 0, 0), 0, 0, 0, 0);
+    s = Sm8750ScmPasAuthAndReset(&g_scm, 13, &r);
+    CHECK(s == Sm8750ScmOk && r.waitq == 2 && m->locks == 4, "parked and woken: %d, locks %u", s, m->locks);
+    done(m);
 
 #if defined(__aarch64__)
     /* The real instruction is linked (never executed on the host: SMC traps at EL0). */

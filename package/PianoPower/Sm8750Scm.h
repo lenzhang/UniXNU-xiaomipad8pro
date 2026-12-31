@@ -125,7 +125,7 @@ typedef struct {
      * at all (host models); the kernel passes Sm8750ScmSmcInstruction. */
     int (*smc)(void *cookie, uint64_t regs[8]);
     uint64_t (*now_us)(void *cookie);                       /* monotonic */
-    void (*sleep_us)(void *cookie, uint32_t microseconds);  /* blocks; WAITQ polling and the INTERRUPTED window call it with the lock held */
+    void (*sleep_us)(void *cookie, uint32_t microseconds);  /* blocks; WAITQ polling (unless parked) and the INTERRUPTED window call it with the lock held */
     /* Optional mutex around yielding calls (NULL: the caller serialises all SCM use). The holder may sleep
      * (WAITQ). */
     void (*lock)(void *cookie);
@@ -149,7 +149,7 @@ typedef enum {
     Sm8750ScmIoError,         /* the smc op refused (host models only) */
     Sm8750ScmError,           /* the secure world returned an error in x0 (see x0) */
     Sm8750ScmBusy,            /* still EBUSY after the retries or the budget */
-    Sm8750ScmTimeout,         /* the fast-call call limit (Sm8750ScmFastMaxCalls) */
+    Sm8750ScmTimeout,         /* the fast-call call limit (Sm8750ScmFastMaxCalls), or Sm8750ScmSetLimit's time */
     Sm8750ScmResultError,     /* x0 == 0 but the call's result in x1 is not (PAS) */
     Sm8750ScmWaitqError,      /* WAITQ_SLEEP with a bad context, or WAITQ_SLEEP from a fast call */
 } Sm8750ScmStatus;
@@ -186,6 +186,7 @@ typedef struct {
     const Sm8750ScmOps *ops;
     uint32_t budget_us;                     /* EBUSY retry loop bound per yielding request; 0 = Sm8750ScmDefaultBudgetUs */
     uint32_t irq_attached;                  /* Sm8750ScmSetIrqAttached */
+    uint32_t limit_us, park;                /* Sm8750ScmSetLimit; 0: none, and the lock is held through a WAITQ sleep */
     /* Wait-queue bookkeeping, updated with atomics by the interrupt handler or by GET_WQ_CTX polls. */
     uint32_t wakes[Sm8750ScmWaitqContexts];  /* wakes reported per wait-queue context */
     uint32_t irqs;                           /* wait-queue interrupts taken */
@@ -202,6 +203,14 @@ typedef struct {
 } Sm8750Scm;
 
 void Sm8750ScmInit(Sm8750Scm *scm, const Sm8750ScmOps *ops);
+/* For calls the system can do without (PianoKeyboard's QTEE object calls), from one thread only.
+ *  limit_us: an attempt whose INTERRUPTED resumes or WAITQ sleeps last this long after the lock was taken ends with Sm8750ScmTimeout.
+ *    The secure world may still own the call and its buffers: they stay wired, and the caller makes no further call. Never for a PAS
+ *    sequence (docs/scm-lock.md). An SMC instruction that does not return cannot be ended by anyone.
+ *  park: the lock is given back while a call sleeps in a wait queue, so other callers' SMCs go on. Qualcomm's own SM8750 driver runs
+ *    object calls without the SCM mutex once WAITQ_GET_INFO answers (qcom_scm.c multicall_allowed, qcom_scm_multi_call_allow).
+ *    Upstream Linux keeps its mutex through the sleep, without a timeout. */
+void Sm8750ScmSetLimit(Sm8750Scm *scm, uint32_t limit_us, int park);
 /* Call once armcpu_spi_attach(994, edge, Sm8750ScmWaitqIrq, scm, ...) succeeded. */
 void Sm8750ScmSetIrqAttached(Sm8750Scm *scm, int attached);
 
