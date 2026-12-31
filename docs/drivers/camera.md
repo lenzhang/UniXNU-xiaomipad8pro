@@ -648,9 +648,10 @@ Research of 2026-11-12 (public documentation and developer reports, sources at t
   app's own choice: a camera chosen in Photo Booth's Camera menu stays, and a line under the picture says so. The list is "used last":
   another app that streams the other camera changes the default as well.
 - **Piano Camera may ask for the camera (W-515).** The host is in the trust cache, and `tccd` gives such a program no Camera prompt
-  ("CS_PLATFORM_BINARY set but not AppleSigned; prompt policy is Deny", 27.x `promptingPolicyForIdentity:`), so its session could not
-  start. The entitlement `com.apple.private.tcc.allow-prompting` = `[kTCCServiceCamera]` lets it ask; the user answers as in any app.
-  Not yet seen on a tablet. The app also reads the extension's state again when it comes back to the front, so the picture and the menu
+  ("Platform binary prompting is 'Deny' because: is Platform Binary", pad2, 2026-12-27, for a trusted RecognizeMe), so its session could
+  not start. The entitlement `com.apple.private.tcc.allow-prompting` = `[kTCCServiceCamera]` lets it ask: tccd looks for it before that
+  rule (`promptingPolicyForIdentity:accessingService:withAttributionChain:`, from the binary); the user answers as in any app. Neither
+  is seen with Piano Camera on a tablet yet. The app also reads the extension's state again when it comes back to the front, so the picture and the menu
   appear after the extension is switched on in Settings (before: only with the next launch).
 - **Both cameras or none (W-515).** `PianoCameraExtension.m` adds the front and the rear without asking a sensor and exits when either
   is refused, so there is no state with only the rear. A sensor is opened at a stream's start, never at the extension's, and a camera in

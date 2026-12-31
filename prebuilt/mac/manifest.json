@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "input_digest": "55e9e709572e297e5f3d8174935e6a6e1450513160857e3658dcbdc9af5ec0ba",
+  "input_digest": "ca49d07282652ba82d83781b7e83263222a195a66c894de47ac2517052cd728d",
   "members": {
     "camera/com.unixnu.PianoCamera.Extension.systemextension/Contents/Info.plist": {
       "bytes": 1117,
@@ -92,7 +92,7 @@
         "tooling/camera/extension/PianoPreview.h": "5a19a129fe3a2f9ad860b070a08a1a03b580efa4f4d117cb272532aed59df888",
         "tooling/camera/extension/PianoPreview.m": "8bc3d80f1c2d26019ad97f0a8024bf70025c75b325c971175f375e986bb98d57",
         "tooling/camera/extension/camera_icon.py": "4b2d8e519c12ba383eca66b886d91c133e9cdd794c35ea5263f81edbe2ab2b45",
-        "tooling/camera/extension/package-camera.py": "d58179355ef6b562b7b565ef3cfb9885f37ca53efc4d7dae12d38f202fc4e105"
+        "tooling/camera/extension/package-camera.py": "ed67c038793661b9b48ea6ce3a38e275ba7435c91c63d108e8a8406adfb5559e"
       }
     },
     "iig": {

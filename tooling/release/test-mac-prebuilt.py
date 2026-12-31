@@ -37,6 +37,7 @@ ENTITLEMENTS = {
     'com.unixnu.PianoCamera': {
         'com.apple.developer.system-extension.install': True,
         'com.apple.security.device.camera': True,
+        'com.apple.private.tcc.allow-prompting': ['kTCCServiceCamera'],
         'com.apple.security.application-groups': [GROUP],
     },
     'com.unixnu.PianoCamera.Extension': {

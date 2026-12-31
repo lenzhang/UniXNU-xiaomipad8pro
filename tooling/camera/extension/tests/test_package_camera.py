@@ -67,6 +67,11 @@ class AdhocPackage(unittest.TestCase):
         entitlements = cache.entitlements(None)
         self.assertEqual(entitlements[cache.EXT]["com.apple.security.application-groups"], [cache.HOST])
         self.assertEqual(entitlements[cache.HOST]["com.apple.security.application-groups"], [cache.HOST])
+        # The host is trusted, so tccd lets it ask for the camera only with this; the capture app is not and asks like any app.
+        signed = subprocess.run(["codesign", "-d", "--entitlements", ":-", str(self.package / rows[cache.HOST]["path"])],
+                                capture_output=True, check=True).stdout
+        self.assertEqual(plistlib.loads(signed)["com.apple.private.tcc.allow-prompting"], ["kTCCServiceCamera"])
+        self.assertNotIn("com.apple.private.tcc.allow-prompting", entitlements[cache.CAPTURE])
         for identifier in (cache.HOST, cache.CAPTURE):
             binary = self.package / rows[identifier]["path"]
             self.assertEqual(rows[identifier]["cdhash"], cache.macho_cdhash(binary.read_bytes()))
