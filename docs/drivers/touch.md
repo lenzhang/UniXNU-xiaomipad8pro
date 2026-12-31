@@ -123,7 +123,7 @@ contact work runs **in the kext** (`TouchMatrix.h`, Project-SunUEFI's decoder fo
 | Orientation | X along the 60 columns (3200 px), Y along the 40 rows (row-major matrix); BOE: panel Y = processor Y (no flip), CSOT: reversed; X never flipped. **This BOE unit: Y reversed** (the owner at level 2, 2026-11-11; piano's Ubuntu needed a per-device invert_y on it too) | piano-thp `frame.cpp`, `orientation.hpp`; attend1 | verified on the tablet: `PIANO_TOUCH_INVERT_Y=1` (§5) |
 | Calibration | per unit, private: electrode centres `row_map[40]`, `column_map[60]` (52-54 px steps, not uniform), maxima 21360 / 32000 (pixels x 10), edge band 600 (60 px), gain 4350 / base 2700; `project_vendor_id` 26 = BOE | the unit's Ubuntu file (§7) | verified (file); its arrays are never written down here |
 | Frames at rest | nobody touching: ~0.5 gpio162 edges a second, frame type 3, every read with or without an edge had a good checksum (1074 of 1074 in 210 s), peak delta 9-12 at rest | the first level-1 run, 2026-11-11 | verified; the few edges were the loop's own doing (next row) |
-| Frame handshake | active (a finger, a start): gpio162 rises when a frame is ready and the frame waits until the host reads it; the next one is scanned only then: edges = reads, at most ~79 a second under a finger (a 5.1 ms read, ~7.5 ms scan). Idling (op mode 2, nobody touching; about 12 frames after a start): one frame announced every ~1.5 s (39 edges a minute), the event buffer rewritten by the controller in between (the counter advances, reads catch half-written frames). The watchdog state (transport 0xfd/0xfe, the line rising all the time, ~150 a second, no frames until a download) began after reads the controller had not announced, in every run (§13) | attend1, attend2 (2026-11-11), desk1, desk-diag (2026-11-12) | counts verified; the cause **inferred**; §15.2's run tests it |
+| Frame handshake | active (a finger, a start): gpio162 rises when a frame is ready and the frame waits until the host reads it; the next one is scanned only then: edges = reads, at most ~79 a second under a finger (a 5.1 ms read, ~7.5 ms scan). Idling (op mode 2, nobody touching; about 12 frames after a start): one frame announced every ~1.5 s (39 edges a minute), the event buffer rewritten by the controller in between (the counter advances, reads catch half-written frames). The watchdog state (transport 0xfd/0xfe, the line rising all the time, ~150 a second, no frames until a download) began after reads the controller had not announced, in every run (§13) | attend1, attend2 (2026-11-11), desk1, desk-diag (2026-11-12) | counts verified; the cause **inferred**; §15.2's run tests it. Later logs (both tablets, to 2026-12-31): 119-120 reads a second under a finger, and the frame does not wait: of the logged frames, the 639 with a good checksum were read in 4.5-6.0 ms and the 99 that took longer were all bad |
 
 ### 3. Specification sources
 
@@ -131,7 +131,10 @@ Behaviour only, nothing copied from GPL code: piano's Ubuntu (`nt36532e-thp` ker
 as described in the original bring-up plan and, since 2026-11-12, as its transport's source and README
 and piano's stock driver (MiCode `p81/nt36532`) behave (§13, `package/PianoTouch/UPSTREAM`); Project-SunUEFI's piano touch producer,
 which ran this controller natively in UEFI over GPIO SPI (firmware loaded, idle baseline; touching broke the checksums: GPIO SPI is
-too slow).
+too slow). Our start menu had the same fault on tablet 1 (2026-12-31: 23 reads, 21 bad checksums, 0 decoded). It now loads the
+firmware by hand and reads the reports with SE2, as this driver does (`firmware/bootmenu/touch/engine.cpp`;
+`make -C firmware/bootmenu test` replays both). Its reference is the second good frame: one still open when the finger comes has the
+finger in it.
 
 ### 4. Components reused (provenance in `package/PianoTouch/UPSTREAM`)
 

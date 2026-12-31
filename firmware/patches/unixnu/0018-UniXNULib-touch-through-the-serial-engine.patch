@@ -1,0 +1,13 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+index 844e54d..41a2f16 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -48,6 +48,8 @@
+   PianoPicker/touch/confirm.h
+   PianoPicker/touch/panel_controller.S
+   PianoPicker/touch/panel_bus.S
++  PianoPicker/touch/panel_engine.S
++  PianoPicker/touch/panel_geni.S
+   Toml.c
+   Ui.c
+   Volume.c

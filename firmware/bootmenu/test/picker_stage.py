@@ -46,9 +46,9 @@ class Stage(unittest.TestCase):
         self.assertIn("csot[] = {\n4,8,", text)
         for name in ("controller.h", "confirm.h", "pointer.h", "pointer.c"):
             self.assertEqual((stage.HERE / name).read_bytes(), (dest / name).read_bytes())
-        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_count, 5)
         self.assertIn("--none", run.call_args_list[0].args[0])
-        for unit, call in zip(("bus", "controller"), run.call_args_list[1:]):
+        for unit, call in zip(("bus", "controller", "engine", "geni"), run.call_args_list[1:]):
             assembly = dest / f"panel_{unit}.inc"
             self.assertIn(assembly, call.args[0])
             self.assertIn(str(assembly), (dest / f"panel_{unit}.S").read_text())

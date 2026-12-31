@@ -11,6 +11,8 @@
 namespace {
 using namespace pianotouch;
 constexpr unsigned writeWindow = 512; // PianoTouch::gpioUp
+constexpr unsigned nextEdgeUs = 13000; // a finger's reports are 8.3 to 12.6 ms apart (docs/drivers/touch.md)
+constexpr unsigned engineFaults = 3;
 enum Phase {
     Engine, TrimReset, Trim, Reset, Banks, Upload, AutoCopy, Boot, State,
     Calibrate, Command, Ack, Scan
@@ -31,6 +33,8 @@ struct Session {
     ContactStall stall;
     panel_sample last;
     uint8_t finger;
+    bool engine, engineTried;
+    unsigned faults;
 };
 
 Session s{};
@@ -65,6 +69,40 @@ void claim(PanelBus &bus, bool resume)
     irq[2] = (s.intr & ~(0x1fu | (7u << 8))) | (3u << 8) | 0x16u;
     if (!resume) irq[3] = 0;
     bus.barrier();
+}
+
+// The serial engine reads the reports, as PianoTouch does: one takes 40 ms or
+// more by hand, and the controller writes the next over it after 8.3 ms. Its
+// pins stay GPIO, with chip select high, until the engine has proved itself.
+void startEngine()
+{
+    auto &bus = *s.bus;
+    s.engineTried = true;
+    const unsigned refused = bus.engineOpen();
+    if (refused) {
+        piano_panel_summary.engine = PANEL_BUS_REFUSED + refused;
+        return;
+    }
+    for (unsigned i = kMiso; i <= kCs; ++i)
+        bus.page[i][0] = (input(bus.page[i][0]) & ~0x3ffu) | (kDrive6mA << 6) | (kFunctionQup << 2);
+    bus.barrier();
+    s.engine = true;
+    s.chip.bus.xfer = bus.engineTransfer;
+    piano_panel_summary.engine = PANEL_BUS_ENGINE;
+}
+
+// Back to the pins as claim() left them, then the engine as it was found.
+void stopEngine()
+{
+    if (!s.engine) return;
+    auto &bus = *s.bus;
+    s.engine = false;
+    for (unsigned i = kMiso; i <= kCs; ++i)
+        bus.page[i][0] = (input(bus.page[i][0]) & ~0x3ffu) | (kDrive6mA << 6) |
+                         (i == kMiso ? 1u : (1u << 9) | (i == kCs ? 3u : 1u));
+    bus.barrier();
+    bus.engineClose();
+    s.chip.bus.xfer = bus.transfer;
 }
 
 panel_result next(Phase phase, unsigned *wait, unsigned ms = 0)
@@ -196,13 +234,9 @@ panel_result setup(unsigned *wait)
     return PANEL_FAILED;
 }
 
-FrameResult decode(uint64_t now, bool &decoded)
+FrameResult packet(uint64_t now, bool &decoded)
 {
     auto &c = s.chip;
-    // One page and one contiguous read per edge. Splitting a 5449-byte
-    // BOE report across repeated page selects risks a mid-scan rewrite.
-    ++piano_panel_summary.reads;
-    if (readFrame(c, frame, sizeof frame)) return FrameResult::invalid;
     const auto kind = frameKind(frame, frameBytes(c));
     if (kind == FrameKind::handshake) return FrameResult::handshake;
     if (kind == FrameKind::watchdog) return FrameResult::watchdog;
@@ -218,10 +252,12 @@ FrameResult decode(uint64_t now, bool &decoded)
     if (feed == Feed::skipped || feed == Feed::badChecksum) return FrameResult::invalid;
     s.sequence = seq;
     if (feed == Feed::learning) {
-        // About twelve scans precede idle (docs/drivers/touch.md §13).
-        // Use PianoTouch's short reference for both the type and the
-        // median while that burst lasts. Waiting for 48 misses the menu.
-        matrixSettle(matrix);
+        // About twelve scans precede idle (docs/drivers/touch.md §13), and
+        // not each is caught. A reference that is still open when the finger
+        // comes has the finger in it and never shows it. So the first good
+        // scan gives the type and the next one the reference, as piano-thp
+        // takes its first idle frame. It then follows the panel by 1/8.
+        matrixSettle(matrix, 1);
     } else if (feed == Feed::decoded) {
         ++piano_panel_summary.decoded;
         trackerUpdate(tracker, matrix.points, matrix.pointCount, now);
@@ -231,15 +267,71 @@ FrameResult decode(uint64_t now, bool &decoded)
     return FrameResult::usable;
 }
 
+// What the first unusable report looked like, for macOS to read.
+void keepBad()
+{
+    auto &sum = piano_panel_summary;
+    if (sum.bad_bytes) return;
+    sum.bad_bytes = frameBytes(s.chip) - 1;
+    for (unsigned i = 0; i < sizeof sum.bad_report; ++i) {
+        sum.bad_report[i] = frame[1 + i];
+        sum.bad_packet[i] = frame[kTransportBytes + i];
+    }
+}
+
+FrameResult decode(uint64_t now, bool &decoded)
+{
+    auto &c = s.chip;
+    // One page and one contiguous read per edge. Splitting a 5449-byte
+    // BOE report across repeated page selects risks a mid-scan rewrite.
+    ++piano_panel_summary.reads;
+    const uint64_t start = s.bus->nowUs();
+    const int failed = readFrame(c, frame, sizeof frame);
+    const uint32_t us = uint32_t(s.bus->nowUs() - start);
+    if (us > piano_panel_summary.read_us) piano_panel_summary.read_us = us;
+    if (failed) {
+        // Try the engine again, then finish by hand.
+        stopEngine();
+        piano_panel_summary.engine = PANEL_BUS_LOST;
+        s.engineTried = ++s.faults >= engineFaults;
+        return FrameResult::invalid;
+    }
+    const auto result = packet(now, decoded);
+    if (result == FrameResult::invalid) keepBad();
+    return result;
+}
+
+// The latch does not say how old its edge is, and the menu's loop comes by
+// every 10 ms. A report that was renewed while it was read is given up for the
+// next one, read from its edge on.
+FrameResult report(uint64_t now, bool &decoded)
+{
+    auto &bus = *s.bus;
+    auto *irq = bus.page[kIrq];
+    irq[3] = 0;
+    bus.barrier();
+    auto result = decode(now, decoded);
+    if (result != FrameResult::invalid || !s.engine) return result;
+    irq[3] = 0;
+    bus.barrier();
+    const uint64_t start = bus.nowUs();
+    while (!(irq[3] & 1)) {
+        if (bus.nowUs() - start >= nextEdgeUs) return result;
+        bus.delayUs(20);
+    }
+    irq[3] = 0;
+    bus.barrier();
+    return decode(now, decoded);
+}
+
 panel_result scan(uint64_t now, panel_sample &sample, unsigned *wait)
 {
     auto *irq = s.bus->page[kIrq];
     bool decoded = false;
     sample = s.last;
+    if (!s.engine && !s.engineTried) startEngine();
     if (irq[3] & 1) {
-        irq[3] = 0;
-        s.bus->barrier();
-        const auto result = decode(now, decoded);
+        const auto result = report(now, decoded);
         s.recovery.observed(result);
         if (interruptsContact(result)) {
             trackerCancel(tracker);
@@ -248,6 +340,8 @@ panel_result scan(uint64_t now, panel_sample &sample, unsigned *wait)
         if (s.recovery.due(now, true)) {
             const bool reset = s.recovery.watchdog >= kWatchdogRun && frame[1] == 0xfe;
             if (reset && writeByte(s.chip, kSwrst, 0xaa)) return PANEL_FAILED;
+            stopEngine(); // the download keeps to the pins driven by hand
+            s.engineTried = s.faults >= engineFaults;
             s.chip.attempt = 0;
             next(Reset, wait, reset ? 15 : 0); // PianoTouch::serve, 0xfe reset
         }
@@ -302,6 +396,9 @@ int panel_open(int portrait, int resume, uint32_t *max_x, uint32_t *max_y)
         trackerReset(tracker, {});
         s.stall = {};
         s.recovery = {};
+        s.engineTried = false;
+        s.faults = 0;
+        s.chip.bus.xfer = bus.transfer;
         claim(bus, true);
         return 1;
     }
@@ -351,6 +448,7 @@ panel_result panel_step(uint64_t now, panel_sample *sample, unsigned *wait)
 void panel_close()
 {
     if (!s.bus) return;
+    stopEngine();
     auto &bus = *s.bus;
     auto *irq = bus.page[kIrq];
     irq[3] = 0;
