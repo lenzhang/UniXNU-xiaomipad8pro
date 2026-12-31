@@ -11,7 +11,7 @@ another one and YuNet's and SFace's batch normalisations are folded into the con
                             38,696,353 bytes, SHA-256 0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79
                             Apache-2.0 (Yaoyao Zhong and others, ONNX conversion by Chengrui Wang)
   Upstream                  https://github.com/opencv/opencv_zoo, commit 48b10fa505aeb51fbd127fc60a5c660040e823b7
-                            The cosine 0.363 for "the same person" is from its sface.py. The alignment and the decoder follow OpenCV's
+                            The alignment and the decoder follow OpenCV's
                             FaceRecognizerSF and FaceDetectorYN (Apache-2.0).
 
 Limits and the pill's size, place and motion were taken over from

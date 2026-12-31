@@ -36,12 +36,12 @@ static FaceObservation goodFace() {
 }
 
 static void matching() {
-    // Exactly at, just under and just over the published value; NaN and zero are nobody.
+    // Exactly at, just under and just over the limit; NaN and zero are nobody.
     Embedding probe{}, enrolled = along(0);
-    for (float c : {0.362f, 0.364f, 1.f, 0.f, -1.f}) {
+    for (float c : {0.363f, 0.449f, 0.451f, 1.f, 0.f, -1.f}) {
         probe = {};
         probe[0] = c, probe[1] = sqrtf(1 - c * c);
-        CHECK(sameFace(probe, enrolled) == (c > 0.363f));
+        CHECK(sameFace(probe, enrolled) == (c > 0.45f));
     }
     probe[0] = NAN;
     CHECK(!sameFace(probe, enrolled) && !normalise(probe));

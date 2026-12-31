@@ -21,7 +21,7 @@ A third way beside the PIN and the pattern, for the login window that `PianoUnlo
 10. A check starts when the display wakes under a waiting login window, or by a tap on the pill; not by locking. Before it is given out,
     the password is checked with OpenDirectory once more.
 
-Limits (`FaceCore.h`): 4 s, 10 faces, 120 pictures a check; two matching pictures in a row; cosine 0.363 (OpenCV's own for SFace).
+Limits (`FaceCore.h`): 4 s, 10 faces, 120 pictures a check; two matching pictures in a row; cosine 0.45 (measured below).
 
 ## What it cannot do
 
@@ -38,8 +38,8 @@ looks at the screen.
 
 | cosine | strangers accepted | the same person refused |
 |---|---|---|
-| 0.363 (used) | 1 in 460 | 1.1 % |
-| 0.45 | 1 in 19,000 | 1.1 % |
+| 0.363 (OpenCV's own) | 1 in 460 | 1.1 % |
+| 0.45 (used) | 1 in 19,000 | 1.1 % |
 
 `FaceNet.h` against ONNX Runtime: cosine 0.99999. Detection takes 4 ms for each way up, recognition 23 ms, a RAW picture 9 ms.
 `tests/` has no picture of anybody: a computed pattern and a drawn face. `make-face-model.py` downloads the two networks once, by

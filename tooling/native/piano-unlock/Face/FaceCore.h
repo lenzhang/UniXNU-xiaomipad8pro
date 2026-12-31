@@ -19,8 +19,9 @@ namespace piano_face {
 
 constexpr size_t kFaceDim = 128;
 constexpr char kFaceModel[] = "opencv-sface-2021dec";
-// OpenCV's published cosine for "the same person" with SFace (opencv_zoo sface.py, FaceRecognizerSF's sample): not tuned here.
-constexpr float kFaceCosine = 0.363f;
+// Measured on 2,901 portraits of 1,297 people (README.md): 1 stranger in 19,000 passes and 1.1 % of the right ones are refused. At
+// OpenCV's published 0.363 (opencv_zoo sface.py) it is 1 in 460, with the same 1.1 %.
+constexpr float kFaceCosine = 0.45f;
 
 constexpr float kFaceMinScore = 0.65f;        // erhai-face: YuNet's confidence
 constexpr float kFaceMinWidth = 0.12f;        // erhai-face: of the picture's long side
