@@ -378,7 +378,9 @@ class Protocol(Case):
                  dict(action='default_account'), dict(action='confirm'))
         error = self.check(sent[-1])
         self.assertEqual((error['screen'], error['step'], error['can_reboot_android']), ('error', 'check', False))
-        self.assertIn('fastboot --set-active=b', error['detail'])
+        self.assertEqual(error['detail'], tablet.ON_B)   # all of it: the command for a computer, as there is no button
+        self.assertIn('fastboot --set-active=b && fastboot reboot', error['detail'])
+        self.assertNotIn('重启到澎湃 OS', error['detail'])
         self.assertEqual(t.log, [])
 
         # Restore Android on Slot B finishes with note='slot-b', reboot_in=0, and Reboot goes to reboot-bootloader.
@@ -1107,6 +1109,9 @@ class Protocol(Case):
                     if active == 'b':
                         self.assertEqual(('位于 B 槽' in zh, 'is in slot B' in en), (android == 'b',) * 2)
                         self.assertEqual(('位于 A 槽' in zh, 'is in slot A' in en), (android == 'a',) * 2)
+                    if active == 'b' and android in ('b', 'unknown') and vab == 'none':
+                        self.assertIn('装一次官方更新，会换到 A 槽', zh)
+                        self.assertTrue(en.endswith('macOS only: install script with --fix-slot-a.'), en)   # nothing is cut off
                     if not shown and '--set-active=a' not in zh.split('仅装')[0]:
                         way = ('官方完整包', 'stock full ROM') if (system, active) == ('macos', 'a') else \
                             (f'原厂 boot_{active}', f'stock boot_{active} image') if system == 'no-kernel' else \

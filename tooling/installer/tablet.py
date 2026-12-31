@@ -87,11 +87,14 @@ SYSTEM_SHARED_ENTRIES = frozenset({
 })
 
 # setup_server.fail() shows up to 420 characters on the error screen.
+# Every system update of Android goes to the slot that is not running (update_engine, GetTargetSlot): from B, any of them moves it to A.
+# ON_B: slot A was made active by hand, so the error screen has no button that starts slot B.
 ON_B = (
-    'HyperOS 在 B 槽（未写入任何数据）：运行 fastboot --set-active=b && fastboot reboot 回到 HyperOS，'
-    '在系统更新本地刷入完整包移至 A 槽后再装双系统；或仅装 macOS。 / '
-    'Android is in slot B (nothing written): run fastboot --set-active=b && fastboot reboot, '
-    'install the full ROM locally in Updater to move to slot A, or choose macOS.'
+    '澎湃 OS 在 B 槽，活动槽却是 A（未写入任何数据）。保留双系统：在电脑运行 fastboot --set-active=b && fastboot reboot，'
+    '在「系统更新」装一次官方更新就会换到 A 槽；没有更新才本地刷完整包。更新后在桌面等 5 分钟再安装。或只装 macOS。 / '
+    'Android is in slot B, but A is active (nothing written). To keep it, on a computer: '
+    'fastboot --set-active=b && fastboot reboot. Any update in Updater moves it to slot A; '
+    'if none is offered, use the full ROM. Wait 5 min on the desktop, install again. Or choose macOS only.'
 )
 # {zh} and {en} are one of WAYS_BACK: the messages below name the button only when the error screen shows it.
 UPDATING = (
@@ -136,18 +139,18 @@ ACTIVE_B_UPDATING = (
     'then install the full ROM locally in Updater to move to slot A.'
 )
 ACTIVE_B_UNKNOWN = (
-    '当前活动槽位为 B，无法确认澎湃 OS 在哪个槽位（未写入任何数据）：保留双系统请{zh}，'
-    '若能进入，在「系统更新」本地刷入完整包移至 A 槽后再试；仅装 macOS（澎湃 OS 将无法启动）才运行 fastboot --set-active=a。 / '
-    'Only active slot A is supported (HyperOS slot unknown; nothing written): '
-    '{en}; if it starts, install the full ROM in Updater to move to slot A, '
-    'or, for macOS alone (HyperOS will not start again), run fastboot --set-active=a.'
+    '活动槽为 B，无法确认澎湃 OS 在哪个槽（未写入任何数据）。保留双系统：{zh}；能进入就在「系统更新」装一次官方更新，会换到 A 槽，'
+    '没有更新才本地刷完整包。更新后在桌面等 5 分钟再安装。只装 macOS：安装脚本加 --fix-slot-a。 / '
+    'Slot B is active; HyperOS slot unknown (nothing written): {en}; any update in Updater moves it to slot A; '
+    'if none is offered, use the full ROM. Wait 5 min on the desktop, install again. '
+    'macOS only: install script with --fix-slot-a.'
 )
 ACTIVE_B = (
-    '当前活动槽位为 B，澎湃 OS 位于 B 槽（未写入任何数据）：保留双系统请{zh}，进入系统，'
-    '在「系统更新」本地刷入完整包移至 A 槽后再试；仅装 macOS（澎湃 OS 将无法启动）才运行 fastboot --set-active=a。 / '
-    'Only active slot A is supported (HyperOS is in slot B; nothing written): '
-    '{en}, then install the full ROM locally in Updater to move to slot A, '
-    'or, for macOS alone (HyperOS will not start again), run fastboot --set-active=a.'
+    '活动槽为 B，澎湃 OS 位于 B 槽（未写入任何数据）。保留双系统：{zh}，在「系统更新」装一次官方更新，会换到 A 槽，'
+    '没有更新才本地刷完整包。更新后在桌面等 5 分钟再安装。只装 macOS：安装脚本加 --fix-slot-a。 / '
+    'HyperOS is in slot B (nothing written). To keep it: {en}; any update in Updater moves it to slot A; '
+    'if none is offered, use the full ROM. Wait 5 min on the desktop, install again. '
+    'macOS only: install script with --fix-slot-a.'
 )
 # How to start the Android of the active slot from the error screen, by what is there; {slot} is that slot.
 WAYS_BACK = {

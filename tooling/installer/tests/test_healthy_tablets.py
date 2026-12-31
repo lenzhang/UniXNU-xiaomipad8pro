@@ -434,15 +434,18 @@ class Healthy(Case):
                     self.assertEqual(t.boot().startswith(b'hook'), mode != 'restore-android')
 
     def test_a_refusal_for_the_slot_names_its_check_and_what_it_saw(self):
-        for line, layout, check in (
-                (dict(active='a', android='updating', vab='merging:src_b'), 'android-macos', 'android-updating'),
-                (dict(active='a', android='b'), 'android-macos', 'android-in-slot-b'),
-                (dict(active='b', android='b'), 'macos', 'active-slot-b')):
+        moves = 'ny update in Updater moves it to slot A'
+        for line, layout, check, says in (
+                (dict(active='a', android='updating', vab='merging:src_b'), 'android-macos', 'android-updating', 'has not finished a system update'),
+                (dict(active='a', android='b'), 'android-macos', 'android-in-slot-b', moves),
+                (dict(active='b', android='b'), 'macos', 'active-slot-b', moves),
+                (dict(active='b', android='unknown'), 'android-macos', 'active-slot-b', moves)):
             t = self.tablet()
             t.slots, t.active_slot, t.changes = tablet_files.slots_line(t.triplet['vendor_boot_a'], **line), line['active'], 0
             with self.subTest(check=check), self.assertRaises(tablet.Refusal) as stopped:
                 self.app(t, 'install', layout).run()
             self.assertEqual((stopped.exception.check, stopped.exception.seen['android'], t.changes), (check, line['android'], 0))
+            self.assertIn(says, str(stopped.exception))
 
     def test_restoring_from_a_backup_whose_record_is_damaged_says_what_to_do(self):
         t = self.tablet()

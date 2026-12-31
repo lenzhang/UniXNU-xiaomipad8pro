@@ -562,6 +562,23 @@ class Transactions(Case):
                         app.run()
                         self.check(t, chosen or 'android-macos', '0.3.0' if mode == 'update' else '0.2.0')
 
+    def test_the_way_from_slot_b_to_slot_a_is_any_update_and_names_no_button_that_is_not_there(self):
+        for name, ways in (('ON_B', [('', '')]), ('ACTIVE_B', tablet.WAYS_BACK.values()), ('ACTIVE_B_UNKNOWN', tablet.WAYS_BACK.values())):
+            for zh_way, en_way in ways:
+                with self.subTest(message=name, way=en_way):
+                    said = getattr(tablet, name).format(zh=zh_way.format(slot='b'), en=en_way.format(slot='b'))
+                    zh, en = said.split(' / ')
+                    for part, words in ((zh, ('未写入任何数据', '在「系统更新」装一次官方更新', '换到 A 槽', '没有更新才本地刷完整包', '在桌面等 5 分钟',
+                                              '只装 macOS')),
+                                        (en, ('nothing written', 'ny update in Updater moves it to slot A', 'if none is offered, use the full ROM',
+                                              'Wait 5 min on the desktop, install again', 'macOS only'))):
+                        for word in words:
+                            self.assertIn(word, part)
+                    command = 'fastboot --set-active=b && fastboot reboot'
+                    self.assertEqual((command in zh, command in en), (name == 'ON_B',) * 2)
+                    self.assertNotIn('--set-active=a', said)   # the script reads slot-unbootable:a before it
+                    self.assertEqual(('重启到澎湃 OS' in zh, 'Reboot to Android' in en), ('Reboot to Android' in en_way,) * 2)
+
     def test_only_misc_refuses_a_dual_boot_not_partitions_that_fit_no_slot(self):
         """Feedback 46f8f264 and issue #26: stock HyperOS 4 without a pending update, from slots.py's report to the installation."""
         import test_slots
