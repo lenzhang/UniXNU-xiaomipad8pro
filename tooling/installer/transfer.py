@@ -19,6 +19,7 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
+import zlib
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tooling/linux-build'))
@@ -51,6 +52,7 @@ ESP_CACHE_SUBDIR = 'EFI/UniXNU/Cache'
 FAST_VERIFY_MAX = 128 * MIB
 INSTALLER_ENV_META = Path('/etc/piano-installer.json')
 BUILT_IN_SUMS = Path('/opt/piano/prebuilt.sha256')
+RAW = '.deflate'   # added to an Apple member's name: its raw piece of the IPSW, as install.sh and install.cmd fetch it (W-476)
 
 
 def _fetch_inputs():
@@ -510,6 +512,33 @@ def _apple_member_candidates(folder, build, filename):
     return out
 
 
+def _apple_member_files(folder, build, member):
+    """(path, raw) of the files in FOLDER that may be MEMBER: the file itself, else (RAW) its raw piece of the IPSW, for the small ones."""
+    paths = _apple_member_candidates(folder, build, member['file'])
+    yield from ((path, False) for path in paths)
+    if member['bytes'] <= FAST_VERIFY_MAX and not member['file'].endswith('.aea'):
+        yield from ((path.with_name(path.name + RAW), True) for path in paths)
+
+
+def _member_blocks(path, raw, size):
+    """The content of a cached member. A RAW piece is inflated, never to more than a byte over SIZE, whatever the file holds."""
+    with open(path, 'rb') as stream:
+        if not raw:
+            while block := stream.read(READ):
+                yield block
+            return
+        engine, left = zlib.decompressobj(-15), size + 1
+        try:
+            while left and not engine.eof and (block := engine.unconsumed_tail or stream.read(READ)):
+                data = engine.decompress(block, min(left, READ))
+                left -= len(data)
+                yield data
+            if left and not engine.eof:
+                yield engine.flush()   # at most the rest of one match
+        except zlib.error as error:
+            raise ValueError(f'{path.name}: {error}') from error
+
+
 def _fcs_key_candidates(folder, build, key_name):
     out = []
     if build:
@@ -522,16 +551,17 @@ def _fcs_key_candidates(folder, build, key_name):
 
 def cached_apple_member(build, member, destination, progress, include_internal=True, include_usb=True):
     """Copy and SHA-256-verify an Apple IPSW member from local cache (/run/piano/cache, Shared, ESP, or USB) in a single
-    streaming pass. Corrupt or truncated cache files are skipped cleanly so download_member falls back to network."""
+    streaming pass; its raw piece of the IPSW is inflated on the way. Corrupt or truncated cache files are skipped cleanly so
+    download_member falls back to network."""
     destination = Path(destination)
     expected_bytes = member['bytes']
     expected_sha = member['sha256']
     expected_progress = member.get('compressed', expected_bytes)
     cache_part = destination.with_name(destination.name + '.cache.part')
     for folder in _iter_cache_folders(include_internal=include_internal, include_usb=include_usb):
-        for candidate in _apple_member_candidates(folder, build, member['file']):
+        for candidate, raw in _apple_member_files(folder, build, member):
             try:
-                if not candidate.is_file() or candidate.stat().st_size != expected_bytes:
+                if not candidate.is_file() or not raw and candidate.stat().st_size != expected_bytes:
                     continue
             except OSError:
                 continue
@@ -539,8 +569,8 @@ def cached_apple_member(build, member, destination, progress, include_internal=T
             reported = 0
             hasher = hashlib.sha256()
             try:
-                with open(candidate, 'rb') as stream, open(cache_part, 'wb') as out:
-                    while block := stream.read(READ):
+                with open(cache_part, 'wb') as out:
+                    for block in _member_blocks(candidate, raw, expected_bytes):
                         out.write(block)
                         hasher.update(block)
                         copied += len(block)
@@ -642,10 +672,17 @@ def has_cached_apple_member(build, member, require_key=False, include_internal=T
     expected_bytes = member['bytes']
     expected_sha = member['sha256']
     for folder in _iter_cache_folders(include_internal=include_internal, include_usb=True):
-        for candidate in _apple_member_candidates(folder, build, member['file']):
+        for candidate, raw in _apple_member_files(folder, build, member):
             try:
-                if not candidate.is_file() or candidate.stat().st_size != expected_bytes:
+                if not candidate.is_file() or not raw and candidate.stat().st_size != expected_bytes:
                     continue
+                if raw:
+                    hasher = hashlib.sha256()
+                    for block in _member_blocks(candidate, raw, expected_bytes):
+                        hasher.update(block)
+                    if hasher.hexdigest() != expected_sha:
+                        continue
+                    return True
                 if expected_bytes <= FAST_VERIFY_MAX:
                     if digest(candidate) != expected_sha:
                         continue

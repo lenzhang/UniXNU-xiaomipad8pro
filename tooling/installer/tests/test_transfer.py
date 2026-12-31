@@ -856,6 +856,59 @@ class ChinaMirrorAndUsbOffline(unittest.TestCase):
                 sidecar.write_text(text)
                 self.assertIs(transfer.has_cached_apple_member('26C1', member), found, text)
 
+    def test_a_raw_piece_of_the_ipsw_is_an_apple_member_too(self):
+        """What install.sh and install.cmd fetch on the computer: the member as it lies in the IPSW (W-476)."""
+        folder, out = self.dir / 'cache', self.dir / 'out'
+        out.mkdir()
+        (folder / 'apple/26C1').mkdir(parents=True)
+
+        def deflate(data, level):
+            engine = zlib.compressobj(level, zlib.DEFLATED, -15)
+            return engine.compress(data) + engine.flush()
+
+        for name, data, level in (('text', b'apple kernel collection ' * 60000, 9), ('zeros', bytes(5 << 20), 9),
+                                  ('noise', os.urandom(700_001), 6), ('stored', os.urandom(300_000), 0), ('small', b'x', 9)):
+            member = dict(file=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+            piece, raw = folder / 'apple/26C1' / (name + transfer.RAW), deflate(data, level)
+            broken = bytearray(raw)
+            broken[len(raw) // 2] ^= 0xff
+            bomb = deflate(data + bytes(200 << 20), 9)
+            with mock.patch.object(transfer, '_iter_cache_folders', lambda **kwargs: [folder]), \
+                    mock.patch.object(transfer, '_fetch_inputs', side_effect=AssertionError('no network')):
+                for bad in (bytes(broken), raw[:len(raw) // 2], b'', bomb, b'<html>login</html>'):
+                    piece.write_bytes(bad)
+                    progress = transfer.Progress(None, 'update', len(data))
+                    self.assertFalse(transfer.has_cached_apple_member('26C1', member), name)
+                    self.assertIsNone(transfer.cached_apple_member('26C1', member, out / name, progress), name)
+                    self.assertEqual((progress.done, list(out.iterdir())), (0, []), name)
+                piece.write_bytes(raw)
+                self.assertTrue(transfer.has_cached_apple_member('26C1', member), name)
+                progress = transfer.Progress(None, 'update', len(data))
+                self.assertEqual(transfer.download_member({'build': '26C1'}, member, out, progress).read_bytes(), data, name)
+                self.assertEqual(progress.done, len(data), name)
+                (out / name).unlink()
+
+    def test_a_damaged_raw_piece_is_downloaded_normally(self):
+        folder, out = self.dir / 'cache', self.dir / 'out'
+        out.mkdir()
+        (folder / 'apple/26C1').mkdir(parents=True)
+        member = dict(file='KernelCache.im4p', bytes=len(self.content), sha256=self.sha256)
+        (folder / 'apple/26C1' / ('KernelCache.im4p' + transfer.RAW)).write_bytes(b'damaged')
+        asked = []
+
+        def download(source, wanted, directory, jobs, progress, stop):
+            asked.append(wanted['file'])
+            wanted['compressed'] = len(self.content)
+            part = directory / (wanted['file'] + '.part')
+            part.write_bytes(self.content)
+            return part
+
+        fetch = dict(download=download, finish=lambda wanted, part, final: (part, hashlib.sha256(part.read_bytes()).hexdigest()))
+        with mock.patch.object(transfer, '_iter_cache_folders', lambda **kwargs: [folder]), \
+                mock.patch.object(transfer, '_fetch_inputs', lambda: fetch):
+            got = transfer.download_member({'build': '26C1'}, member, out, transfer.Progress(None, 'update', len(self.content)))
+        self.assertEqual((asked, got.read_bytes()), (['KernelCache.im4p'], self.content))
+
     def test_host_ram_shared_and_esp_caches_hit_and_fallback_cleanly_on_corruption(self):
         host_cache = self.dir / 'host_cache'
         partlabels = self.dir / 'partlabels'
@@ -1073,6 +1126,21 @@ class ChinaMirrorAndUsbOffline(unittest.TestCase):
             for tc in assembly.TRUST_CACHES:
                 (shared_cache / 'apple' / build / fake_members[tc]['file']).write_bytes(fake_members[tc]['_data'])
             self.assertTrue(assembly.offline_ready('update', esp_has_env=True, adopted_system=True, change=False, sums=sums_path))
+            # The same with nothing but the raw pieces the computer brings; any one of them damaged asks for the network again.
+            raw = {}
+            for name in ('KernelCache', *assembly.TRUST_CACHES):
+                path = shared_cache / 'apple' / build / fake_members[name]['file']
+                engine = zlib.compressobj(9, zlib.DEFLATED, -15)
+                raw[name] = path.with_name(path.name + transfer.RAW)
+                raw[name].write_bytes(engine.compress(path.read_bytes()) + engine.flush())
+                path.unlink()
+            for name, path in raw.items():
+                self.assertTrue(assembly.offline_ready('update', esp_has_env=True, adopted_system=True, sums=sums_path))
+                self.assertEqual(assembly.missing_bytes('update', esp_has_env=True, adopted_system=True, sums=sums_path), 0)
+                good = path.read_bytes()
+                path.write_bytes(good[:-6])
+                self.assertFalse(assembly.offline_ready('update', esp_has_env=True, adopted_system=True, sums=sums_path), name)
+                path.write_bytes(good)
             # 4) Corrupting 1 byte in a cached archive causes offline_ready to return False (triggers Wi-Fi fallback).
             (shared_cache / 'piano-prebuilt-kernel.tar.zst').write_bytes(b'corrupted')
             self.assertFalse(assembly.offline_ready('update', esp_has_env=True, adopted_system=False, change=False, sums=sums_path))
