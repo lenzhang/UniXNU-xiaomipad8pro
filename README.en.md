@@ -62,7 +62,7 @@ Release bundles contain zero Apple payloads, vendor firmware blobs or unit-speci
 
    The launcher verifies `installer.img`'s SHA-256, board model, unlock state and active slot A, boots Maintenance Linux in RAM, and imports `./cache/` into tablet RAM over USB ("Cache imported · Safe to unplug").
 3. **Configure on the touchscreen**: Select **Clean install**, pick your OS layout (**Android + macOS** for dual-boot; Ubuntu layouts reserve space for a separate Linux install), storage split, region, administrator account and Wi-Fi, verify **Will be erased** and **Kept**, then **hold the confirm button for 2 seconds** (fresh installs allocate 100% of storage to your OS layout without creating an extra `Shared` partition).
-4. **Assemble and boot**: Keep power connected while the tablet verifies the prebuilt archives, downloads macOS from Apple, extracts device firmware from its stock Android partitions, generates [its own identity](docs/identity.md), verifies written blocks and reboots into macOS (use volume keys + power during the 3-second picker countdown to switch OSes; change the default password immediately if you kept the default account).
+4. **Assemble and boot**: Keep power connected while the tablet verifies the prebuilt archives, downloads macOS from Apple, extracts device firmware from its stock Android partitions, generates [its own identity](docs/identity.md), verifies written blocks and reboots into macOS (during the 3-second start menu, choose another system with the volume keys, the arrow keys of the keyboard cover or a tap; change the default password immediately if you kept the default account).
 
 ### 3. Upgrade, reinstall and recovery at a glance
 
@@ -211,7 +211,7 @@ Public `.zip` bundles and `installer.img` contain only the open-source Maintenan
 <details>
 <summary>How do I boot back into HyperOS or recover an interrupted install?</summary>
 
-If you chose a dual-boot or multi-OS layout containing Android, select **HyperOS** in the 3-second boot menu with the volume keys and press power. Choosing **Restore Android** inside the maintenance installer removes macOS and erases user data. If a disk write was interrupted, preserve your original backups and follow [recovery](docs/INSTALL.en.md#recover) and the [installation FAQ](docs/FAQ.en.md) before modifying slots or partitions.
+If you chose a dual-boot or multi-OS layout containing Android, tap **HyperOS** in the 3-second start menu, or select it with the volume keys (or the arrow keys of the keyboard cover) and press power (or Enter). Choosing **Restore Android** inside the maintenance installer removes macOS and erases user data. If a disk write was interrupted, preserve your original backups and follow [recovery](docs/INSTALL.en.md#recover) and the [installation FAQ](docs/FAQ.en.md) before modifying slots or partitions.
 
 </details>
 

@@ -62,7 +62,7 @@
 
 "switch.confirmTitle" = "要重启到 %@ 吗？";
 "switch.confirmBody" = "请先保存工作。默认系统不变。";
-"switch.choiceBody" = "请先保存工作。\n\n只重启这一次：这次进入 %@，默认系统不变。\n\n以后默认 %@：从现在起，每次开机的启动菜单都会预选 %@，等 3 秒自动进入；按音量键可改选 %@，按电源键确认。";
+"switch.choiceBody" = "请先保存工作。\n\n只重启这一次：这次进入 %@，默认系统不变。\n\n以后默认 %@：从现在起，每次开机的启动菜单都会预选 %@，等 3 秒自动进入；可用音量键、键盘套的方向键或直接点按改选 %@；按键改选后，按电源键或回车键确认。";
 "switch.otherSystem" = "其他系统";
 "switch.onceButton" = "只重启这一次";
 "switch.confirmButton" = "重启";

@@ -12,7 +12,7 @@ Piano adaptation. See upstream/NOTICE-full-guide-1227.md and ../LICENSES/BSD-2-C
 
 **HyperOS is the default and macOS cannot be reached?** Up to `v1.3.2`, "Set Default and Restart" made every start go straight to HyperOS without the start menu, and HyperOS cannot change that setting itself. Either way back leaves your data alone:
 
-- **Update to `v1.3.3` or newer (recommended).** With the tablet off, hold volume-down and power to enter Fastboot, connect the computer, run `install.cmd` or `./install.sh` from the new package and choose the update on the tablet. From then on every start shows the start menu with HyperOS preselected: within 3 seconds the volume keys choose macOS and the power button confirms; with no key pressed HyperOS starts.
+- **Update to `v1.3.3` or newer (recommended).** With the tablet off, hold volume-down and power to enter Fastboot, connect the computer, run `install.cmd` or `./install.sh` from the new package and choose the update on the tablet. From then on every start shows the start menu with HyperOS preselected: within 3 seconds, tap the macOS icon, or choose macOS with the volume keys and confirm with the power button; if you do nothing, HyperOS starts. Versions newer than `v1.3.3` also take the arrow keys and Enter of the keyboard cover.
 - **Only return to macOS.** Download [`back-to-macos.img`](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.2/back-to-macos.img), enter Fastboot the same way and run `fastboot boot back-to-macos.img`. The tablet restarts into macOS by itself, and macOS is the default again.
 
 | Observation | What it means and what to do |

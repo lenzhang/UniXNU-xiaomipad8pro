@@ -12,7 +12,7 @@ Piano adaptation. See upstream/NOTICE-full-guide-1227.md and ../LICENSES/BSD-2-C
 
 **设了默认 HyperOS 以后回不到 macOS？** `v1.3.2` 及更早版本选「设为默认并重启」后，开机不显示启动菜单，每次都直接进 HyperOS，而 HyperOS 自己改不了这个设置。任选一种办法，都不改动个人数据：
 
-- **更新到 `v1.3.3` 或更新版本（推荐）**：平板关机后按住「音量减 + 电源」进入 Fastboot，连上电脑，运行新版整包里的 `install.cmd` 或 `./install.sh`，在平板上选「更新」。以后开机会先显示启动菜单：预选 HyperOS，3 秒内按音量键可改选 macOS，按电源键确认；不按键就进 HyperOS。
+- **更新到 `v1.3.3` 或更新版本（推荐）**：平板关机后按住「音量减 + 电源」进入 Fastboot，连上电脑，运行新版整包里的 `install.cmd` 或 `./install.sh`，在平板上选「更新」。以后开机会先显示启动菜单：预选 HyperOS，3 秒内点按 macOS 图标，或按音量键改选 macOS 再按电源键确认；什么都不做就进 HyperOS。`v1.3.3` 之后的版本还可以用键盘套的方向键和回车键。
 - **只回到 macOS**：下载 [`back-to-macos.img`](https://github.com/lenzhang/UniXNU-xiaomipad8pro/releases/download/v1.3.2/back-to-macos.img)，同样进入 Fastboot 并连上电脑，运行 `fastboot boot back-to-macos.img`。平板会自动重启回 macOS，默认系统也改回 macOS。
 
 | 现象 | 原因与下一步 |

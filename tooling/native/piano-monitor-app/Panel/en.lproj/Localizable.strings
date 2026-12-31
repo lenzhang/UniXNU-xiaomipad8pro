@@ -62,7 +62,7 @@
 
 "switch.confirmTitle" = "Restart to %@?";
 "switch.confirmBody" = "Save your work first. Your default system stays the same.";
-"switch.choiceBody" = "Save your work first.\n\nRestart Only This Once: starts %@ this time; your default system stays the same.\n\nMake %@ the Default: from now on, the start menu preselects %@ and starts it after 3 seconds; the volume keys choose %@, the power button confirms.";
+"switch.choiceBody" = "Save your work first.\n\nRestart Only This Once: starts %@ this time; your default system stays the same.\n\nMake %@ the Default: from now on, the start menu preselects %@ and starts it after 3 seconds; to start %@ instead, tap it, or choose it with the volume keys or the keyboard cover's arrow keys and confirm with the power button or Enter.";
 "switch.otherSystem" = "another system";
 "switch.onceButton" = "Restart Only This Once";
 "switch.confirmButton" = "Restart";
