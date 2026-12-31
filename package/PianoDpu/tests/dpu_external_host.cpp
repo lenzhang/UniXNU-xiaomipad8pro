@@ -58,8 +58,8 @@ struct Display {
   std::vector<std::pair<uint64_t, uint32_t>> stores;
   Memory root{testram::kWindowStretch + 0x1000000, smmu::kTableBytes}, leaves{testram::kWindowStretch + 0x2000000, kDmaTableBytes};
   uint32_t flush1 = 0, frames1 = 0, status = 0, en = 0;
-  unsigned resetReads = 0, syncs = 0;
-  bool running = false, stuck = false, ignoreFlush = false, underrun1 = false, syncStuck = false;
+  unsigned resetReads = 0, syncs = 0, lostSyncs = 0;   // lostSyncs: the next ones do not end, and what they should end stays in the TLB
+  bool running = false, stuck = false, ignoreFlush = false, underrun1 = false, syncing = false;
   uint32_t badPage = 0, across = 0, down = 0;   // the picture's size, from INTF0
   std::set<std::string> problems;
   std::map<std::pair<uint32_t, uint32_t>, uint64_t> shown, pointer;   // the base's and the cursor's pixels: physical addresses, 0 black
@@ -122,6 +122,11 @@ struct Display {
         if (regs[kC + kCtlMerge3dFlush] >> i & 1u) take(kMdp + kMerge3dBase[i], 0x10);
     if (flush1 >> 31 & 1u && regs[kC + kCtlIntfFlush] & 1u) take(kI, 0x300);
     flush1 = 0;
+  }
+  // The TLB still translates to one of s's pages.
+  bool reaches(const FakeSurface &s) const
+  {
+    return std::any_of(tlb.begin(), tlb.end(), [&](auto &e) { return std::count(s.pages.begin(), s.pages.end(), e.second); });
   }
   void wrong(const char *what) { problems.insert(what); }
   void fault(uint32_t iova)
@@ -282,7 +287,7 @@ struct Hw {
   void barrier() {}
   uint32_t smmuRd(uint32_t off)
   {
-    if (off == Display::kCb + smmu::kTlbStatus) return d.syncStuck;
+    if (off == Display::kCb + smmu::kTlbStatus) return d.syncing;
     auto it = d.smmu.find(off);
     return it == d.smmu.end() ? 0 : it->second;
   }
@@ -290,14 +295,19 @@ struct Hw {
   {
     CHECK(tlbDepth == 1);
     if (off == Display::kCb + smmu::kFsr) d.smmu[off] &= ~v;
-    else if (off == Display::kCb + smmu::kTlbSync) ++d.syncs;
-    else if (off == Display::kCb + smmu::kTlbiAll) d.tlb.clear();
+    else if (off == Display::kCb + smmu::kTlbSync) {
+      ++d.syncs;
+      d.syncing = d.lostSyncs != 0;
+      d.lostSyncs -= d.syncing;
+    } else if (off == Display::kCb + smmu::kTlbiAll) {
+      if (!d.lostSyncs) d.tlb.clear();
+    }
     else CHECK(!"a bank register that is the panel's");
   }
   void smmuWr64(uint32_t off, uint64_t v)
   {
     CHECK(tlbDepth == 1 && off == Display::kCb + smmu::kTlbival);
-    d.tlb.erase(uint32_t(v & 0xfffff));
+    if (!d.lostSyncs) d.tlb.erase(uint32_t(v & 0xfffff));
   }
   void clean(const void *p, size_t n) { (d.root.contains(p) ? d.root : d.leaves).clean(p, n); }
   uint64_t nowUs() { return now; }
@@ -338,8 +348,9 @@ struct Hw {
   }
   void surfaceRelease(void *cookie)
   {
-    --static_cast<FakeSurface *>(cookie)->cookies;
+    auto *s = static_cast<FakeSurface *>(cookie);
     --live;
+    if (!--s->cookies) CHECK(!d.reaches(*s));   // its pages are the system's again
   }
   uint32_t surfaceCacheMode(void *cookie) { return static_cast<FakeSurface *>(cookie)->cacheMode; }
   uint64_t surfaceWimgGeneration(void *cookie) { return static_cast<FakeSurface *>(cookie)->generation; }
@@ -663,12 +674,6 @@ static void testTrouble()
   q.producerComplete = false;
   const unsigned before = p.hw.wholeCleans;
   CHECK(p.out.request(q) == kPianoDpuFlipShown && p.out.request(q) == kPianoDpuFlipShown && p.hw.wholeCleans == before + 2);
-  // The TLB does not answer: the surface is not used and nothing of it stays mapped.
-  p.dpu.syncStuck = true;
-  q = frame(&bad, t, t.width * 4);
-  bad.unmappable = false;
-  CHECK(p.out.request(q) == kPianoDpuFlipMemory && !bad.cookies && p.shows(a, t.width * 4));
-  p.dpu.syncStuck = false;
   // Somebody else counts the vsync: the enable is not taken from them.
   p.hw.client = true;
   q = frame(&b, t, t.width * 4);
@@ -681,6 +686,94 @@ static void testTrouble()
   Rig bare;
   Windows none;
   CHECK(!bare.out.start(t, none, bare.bank, Rig::kGuard) && !bare.dpu.frames1);
+}
+
+// The TLB does not answer. No surface is released while the display may still reach it (Hw::surfaceRelease checks each release): its
+// window is out of use, the picture stays, and the next request that wants a window after the TLB answers again puts all of it right.
+static void testUnanswered()
+{
+  constexpr unsigned kNever = ~0u;
+  const Timing &t = k1440p60;
+  const uint32_t row = t.width * 4;
+  const uint64_t base = testram::kWindowStretch + 0x10000000, bytes = uint64_t(row) * t.height;
+  std::vector<FakeSurface> s;
+  for (unsigned i = 0; i < 6; ++i) s.emplace_back(base + i * 0x2000000ull, bytes);
+  const auto show = [&](Rig &p, FakeSurface &f) {
+    auto q = frame(&f, t, row);
+    return p.out.request(q);
+  };
+  const auto notes = [](const Rig &p) {
+    return std::count_if(p.hw.notes.begin(), p.hw.notes.end(), [](auto &n) { return n.find("keeping its pin") != n.npos; });
+  };
+  {   // a window makes room
+    Rig p;
+    CHECK(p.start(t));
+    for (unsigned i = 0; i < 2 * kSurfaceSlots; ++i)   // twice: a new window empties the TLB, a known one leaves the others' entries
+      CHECK(show(p, s[i % kSurfaceSlots]) == kPianoDpuFlipShown && p.shows(s[i % kSurfaceSlots], row));
+    p.dpu.lostSyncs = kNever;
+    CHECK(show(p, s[4]) == kPianoDpuFlipMemory && s[0].cookies == 1 && p.dpu.reaches(s[0]) && !s[4].cookies && p.shows(s[3], row));
+    // Offered again at each vsync: every window but the one shown goes out of use, each told once, and nothing is released.
+    for (unsigned i = 0; i < 6; ++i) CHECK(show(p, s[4]) == (i < 2 ? kPianoDpuFlipMemory : kPianoDpuFlipSlots));
+    CHECK(p.hw.live == 4 && notes(p) == 3 && p.shows(s[3], row) && show(p, s[3]) == kPianoDpuFlipShown);
+    CHECK(show(p, s[0]) == kPianoDpuFlipSlots);   // a window out of use shows nothing, its own surface neither
+    p.dpu.lostSyncs = 0;
+    CHECK(show(p, s[4]) == kPianoDpuFlipShown && p.shows(s[4], row) && p.hw.live == 2 && !s[0].cookies && !s[1].cookies && !s[2].cookies);
+    CHECK(show(p, s[0]) == kPianoDpuFlipShown && p.shows(s[0], row));
+    CHECK(p.out.stop() && p.empty() && !p.hw.live && p.dpu.problems.empty());
+  }
+  {   // a new window
+    Rig p;
+    CHECK(p.start(t) && show(p, s[0]) == kPianoDpuFlipShown);
+    p.dpu.lostSyncs = 1;   // the map's; the cleanup's is answered
+    CHECK(show(p, s[1]) == kPianoDpuFlipMemory && !p.dpu.lostSyncs && !s[1].cookies && p.hw.live == 1 && !notes(p));
+    p.dpu.lostSyncs = 2;   // the cleanup's too
+    CHECK(show(p, s[1]) == kPianoDpuFlipMemory && !p.dpu.lostSyncs && s[1].cookies == 1 && p.hw.live == 2 && notes(p) == 1);
+    const uint64_t *leaf = p.windows.l3(kSurfaces, 1);
+    CHECK(std::all_of(leaf, leaf + kSurfaces.slotPages(), [](uint64_t d) { return !d; }) && p.shows(s[0], row));
+    CHECK(show(p, s[1]) == kPianoDpuFlipShown && p.shows(s[1], row) && s[1].cookies == 1 && p.hw.live == 2);
+    CHECK(p.out.stop() && p.empty() && !p.hw.live && p.dpu.problems.empty());
+  }
+  {   // the pointer's windows: the picture is shown without it until then
+    Rig p;
+    std::vector<FakeSurface> arrows;
+    for (unsigned i = 0; i < kCursorSlots + 2; ++i) arrows.emplace_back(base + 0x10000000 + i * 0x10000ull, 64 * 256);
+    auto q = frame(&s[0], t, row);
+    const auto point = [&](FakeSurface &a) {
+      q.cursor = arrowAt(&a, 100, 100);
+      return p.out.request(q) == kPianoDpuFlipShown ? q.cursor.result : ~0u;
+    };
+    CHECK(p.start(t));
+    CHECK(p.out.request(q) == kPianoDpuFlipShown);
+    p.dpu.lostSyncs = 2;
+    CHECK(point(arrows[0]) == kPianoDpuFlipMemory && arrows[0].cookies == 1 && p.shows(s[0], row) && p.dpu.pointer.empty());
+    for (unsigned i = 0; i < kCursorSlots; ++i) {
+      CHECK(point(arrows[i]) == kPianoDpuFlipShown && arrows[i].cookies == 1);
+      p.run(1);
+    }
+    p.dpu.lostSyncs = 1;
+    CHECK(point(arrows[kCursorSlots]) == kPianoDpuFlipMemory && arrows[0].cookies == 1 && p.dpu.reaches(arrows[0]));
+    CHECK(!arrows[kCursorSlots].cookies && p.shows(s[0], row) && p.dpu.pointer.empty());
+    CHECK(point(arrows[kCursorSlots + 1]) == kPianoDpuFlipShown && !arrows[0].cookies && p.shows(s[0], row));
+    CHECK((p.dpu.pointer[{100, 100}] == arrows[kCursorSlots + 1].pages[0]));
+    CHECK(p.out.stop() && p.empty() && !p.hw.live && p.dpu.problems.empty());
+  }
+  {   // unplugged, or the display's sleep: the pins outlive the output, and the next picture after it is back lets them go
+    Rig p;
+    CHECK(p.start(t) && show(p, s[0]) == kPianoDpuFlipShown && show(p, s[1]) == kPianoDpuFlipShown);
+    p.run(1);
+    p.dpu.lostSyncs = kNever;
+    CHECK(p.out.stop() && !p.out.running() && p.empty() && s[0].cookies == 1 && s[1].cookies == 1);
+    CHECK(show(p, s[0]) == kPianoDpuFlipPaused);
+    CHECK(p.start(t) && p.black() && p.hw.live == 2);
+    CHECK(show(p, s[2]) == kPianoDpuFlipMemory && p.black() && s[2].cookies == 1);
+    p.dpu.lostSyncs = 0;
+    CHECK(show(p, s[0]) == kPianoDpuFlipShown && p.shows(s[0], row) && s[0].cookies == 1 && p.hw.live == 1);
+    // Again, and the TLB answers by the second unplug.
+    p.dpu.lostSyncs = kNever;
+    CHECK(p.out.stop() && s[0].cookies == 1 && p.start(t));
+    p.dpu.lostSyncs = 0;
+    CHECK(p.out.stop() && p.empty() && !p.hw.live && p.dpu.problems.empty());
+  }
 }
 
 static void testWindows()
@@ -713,6 +806,7 @@ int main()
   testCompressed();
   testWideBus5k();
   testTrouble();
+  testUnanswered();
   std::printf(failures ? "%d FAILED\n" : "dpu_external_host: pass\n", failures);
   return failures != 0;
 }

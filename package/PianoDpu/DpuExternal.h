@@ -306,7 +306,8 @@ class Output {
     return true;
   }
 
-  // The output down and every window let go. The pixel clock still runs. False: the timing engine did not stop at a frame's end.
+  // The output down and every window let go; one the TLB does not acknowledge keeps its pin (evict). The pixel clock still runs. False:
+  // the timing engine did not stop at a frame's end.
   bool stop()
   {
     if (!on) return true;
@@ -315,9 +316,9 @@ class Output {
     const bool clean = disconnect(hw, layout, kLatchMs);
     surfaces.shown = surfaces.pending = cursors.shown = cursors.pending = -1;
     for (unsigned i = 0; i < kSurfaceSlots; ++i)
-      if (surfaces.slot[i].key) evict(i);
+      if (surfaces.slot[i].key) evict(kSurfaces, surfaces, i);
     for (unsigned i = 0; i < kCursorSlots; ++i)
-      if (cursors.slot[i].key) evictCursor(i);
+      if (cursors.slot[i].key) evict(kCursors, cursors, i);
     held = 0;
     return clean;
   }
@@ -440,25 +441,33 @@ class Output {
     ++st.refused[why];
     return r.flip.result = why;
   }
-  void evict(unsigned s)
+  // Slot s of a pool unmapped and its surface released. False: the TLB did not acknowledge it, and the pipes could still reach the pages
+  // through an old entry. As for the panel's windows (DpuFlip.h evict) the slot then keeps its pin, out of use, until reclaim.
+  template <class Slots>
+  bool evict(const Pool &pool, Slots &slots, unsigned s)
   {
-    unmap(kSurfaces, s, surfaces.slot[s].pages);
-    hw.surfaceRelease(surfaces.slot[s].cookie);
-    surfaces.clear(s);
-    epochs[s] = {};
-  }
-  void evictCursor(unsigned s)
-  {
-    unmap(kCursors, s, cursors.slot[s].pages);
-    hw.surfaceRelease(cursors.slot[s].cookie);
-    cursors.clear(s);
-  }
-  void unmap(const Pool &pool, unsigned s, unsigned count)
-  {
+    smmu::Slot &slot = slots.slot[s];
+    bool synced = false;
     hw.withTlbLock([&] {
       SmmuIo io{hw};
-      windows->unmap(pool, s, count, bank, io);
+      synced = windows->unmap(pool, s, slot.pages, bank, io);
     });
+    if (!synced) {
+      if (!slot.quarantined)
+        hw.note("external: TLB invalidation timed out for %s window %u; keeping its pin", &pool == &kCursors ? "cursor" : "surface", s);
+      slot.quarantined = true;
+      return false;
+    }
+    hw.surfaceRelease(slot.cookie);
+    slots.clear(s);
+    return true;
+  }
+  // The windows evict had to keep, tried again when a window is wanted. The sync is the whole bank's: one without an answer ends the round.
+  template <class Slots>
+  void reclaim(const Pool &pool, Slots &slots)
+  {
+    for (unsigned i = 0; i < pool.slots; ++i)
+      if (slots.slot[i].quarantined && !evict(pool, slots, i)) return;
   }
   // The surface into slot s of a pool: wired, listed, mapped. 0 pages: why says.
   template <class Slots>
@@ -475,6 +484,7 @@ class Output {
       hw.surfaceRelease(cookie);
       return kPianoDpuFlipSize;
     }
+    slots.take(s, r.surface, r.memory, cookie, count);
     bool mapped = false;
     hw.withTlbLock([&] {
       SmmuIo io{hw};
@@ -482,10 +492,9 @@ class Output {
     });
     if (!mapped) {
       hw.note("external: a %llux%llu surface not mapped into window %u: %s", (unsigned long long)r.width, (unsigned long long)r.height, s, why);
-      hw.surfaceRelease(cookie);
+      evict(pool, slots, s);
       return kPianoDpuFlipMemory;
     }
-    slots.take(s, r.surface, r.memory, cookie, count);
     ++st.maps;
     return kPianoDpuFlipShown;
   }
@@ -506,9 +515,10 @@ class Output {
     s = surfaces.find(f.surface, f.memory);
     if (s >= 0 && length != backing[s]) return kPianoDpuFlipSize;
     if (s < 0) {
+      reclaim(kSurfaces, surfaces);
       s = surfaces.victim(held);
       if (s < 0) return kPianoDpuFlipSlots;
-      if (surfaces.slot[s].key) evict(unsigned(s));
+      if (surfaces.slot[s].key && !evict(kSurfaces, surfaces, unsigned(s))) return kPianoDpuFlipMemory;
       const uint32_t why = mapSurface(kSurfaces, surfaces, f, unsigned(s), need.offset + need.bytes, false);
       if (why != kPianoDpuFlipShown) return why;
       backing[s] = length;
@@ -550,9 +560,10 @@ class Output {
     int at = cursors.find(c.surface, c.memory);
     if (at >= 0 && length != cursorBacking[at]) return kPianoDpuFlipSize;
     if (at < 0) {
+      reclaim(kCursors, cursors);
       at = cursors.victim();
       if (at < 0) return kPianoDpuFlipSlots;
-      if (cursors.slot[at].key) evictCursor(unsigned(at));
+      if (cursors.slot[at].key && !evict(kCursors, cursors, unsigned(at))) return kPianoDpuFlipMemory;
       const uint32_t why = mapSurface(kCursors, cursors, r, unsigned(at), need.offset + need.bytes, true);
       if (why != kPianoDpuFlipShown) return why;
       cursorBacking[at] = length;

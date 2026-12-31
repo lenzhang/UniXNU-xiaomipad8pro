@@ -68,7 +68,8 @@ class Windows {
     return true;
   }
 
-  // count pages and the guard behind them, then the addresses' old translations out of the TLB.
+  // count pages and the guard behind them, then the addresses' old translations out of the TLB. False: the pages may be released only
+  // after an acknowledged unmap.
   template <class Io>
   bool map(const Pool &pool, unsigned slot, const uint64_t *pages, unsigned count, uint64_t guardPa, const smmu::BankPlan &bank, Io &io,
            const char **why)
@@ -88,17 +89,17 @@ class Windows {
     io.clean(pte, (count + smmu::kGuardPages) * sizeof *pte);
     if (smmu::invalidateLeaves(io, bank, pool.iova(slot), count + smmu::kGuardPages)) return true;
     *why = "TLB sync timeout";
-    unmap(pool, slot, count, bank, io);
     return false;
   }
 
+  // False: the TLB did not acknowledge that the window's translations are gone, so the display may still read the pages.
   template <class Io>
-  void unmap(const Pool &pool, unsigned slot, unsigned count, const smmu::BankPlan &bank, Io &io)
+  [[nodiscard]] bool unmap(const Pool &pool, unsigned slot, unsigned count, const smmu::BankPlan &bank, Io &io)
   {
     uint64_t *pte = l3(pool, slot);
     for (unsigned i = 0; i < count + smmu::kGuardPages; ++i) pte[i] = 0;
     io.clean(pte, (count + smmu::kGuardPages) * sizeof *pte);
-    smmu::invalidateLeaves(io, bank, pool.iova(slot), count + smmu::kGuardPages);
+    return smmu::invalidateLeaves(io, bank, pool.iova(slot), count + smmu::kGuardPages);
   }
 
  private:
