@@ -15,6 +15,7 @@ set "SKIP_SHA256=0"
 set "PREFETCH=0"
 set "PREFETCH_APPLE=0"
 set "PREFETCH_ONLY=0"
+set "NO_PREFETCH=0"
 set "NO_USB_CACHE=0"
 set "FASTBOOT="
 set "PY_CMD="
@@ -34,6 +35,7 @@ if /i "%~1"=="--usb-port" goto :arg_usb_port
 if /i "%~1"=="--prefetch" goto :arg_prefetch
 if /i "%~1"=="--prefetch-apple" goto :arg_prefetch_apple
 if /i "%~1"=="--prefetch-only" goto :arg_prefetch_only
+if /i "%~1"=="--no-prefetch" goto :arg_no_prefetch
 if /i "%~1"=="--no-usb-cache" goto :arg_no_usb_cache
 if /i "%~1"=="--fix-slot-a" goto :arg_fix_slot
 if /i "%~1"=="--skip-sha256" goto :arg_skip_sha
@@ -103,6 +105,11 @@ set "PREFETCH_ONLY=1"
 shift
 goto :parse_args
 
+:arg_no_prefetch
+set "NO_PREFETCH=1"
+shift
+goto :parse_args
+
 :arg_no_usb_cache
 set "NO_USB_CACHE=1"
 shift
@@ -128,7 +135,8 @@ echo       --image PATH      指定 installer.img 路径（默认：脚本同目
 echo       --cache-dir DIR   指定本地安装依赖缓存目录（默认：installer.img 同目录下的 cache\）
 echo       --prefetch        启动前在电脑上预下载并 SHA-256 校验全部 GitHub 依赖包、UEFI 模块及内核缓存到 cache\
 echo       --prefetch-apple  在电脑上预下载全部安装文件（含约 13.5 GB Apple macOS 系统镜像与解密密钥到 cache\apple\）
-echo       --prefetch-only   仅在电脑上完成预下载与 SHA-256 校验（无需连接平板），可用于提前准备离线包或 U 盘
+echo       --prefetch-only   仅在电脑上完成预下载与 SHA-256 校验（无需连接平板），可用于提前准备离线包或 U 盘；没有 Python 时只预取 UEFI 模块
+echo       --no-prefetch     不在电脑上预取 UEFI 模块（默认会在启动平板前取好 175 个小文件，共约 7.6 MB），改由平板自己下载
 echo       --no-usb-cache    跳过 fastboot boot 后通过 USB 自动向平板导入 cache\ 缓存
 echo       --usb-port COMx   指定维护环境 USB 串口号（如 COM5，默认按设备序列号自动识别）
 echo       --fix-slot-a      当活动槽位为 B 时强制执行 fastboot --set-active=a（仅限独立单系统 macOS，或确认 HyperOS 已移至 A 槽）
@@ -138,27 +146,40 @@ echo.
 echo 说明:
 echo   本脚本仅在本地调用 fastboot 执行启动前检查，并以 fastboot boot 方式从内存启动
 echo   installer.img（不会直接刷写任何分区）。若同目录存在预下载的 cache\ 目录（如整包 zip），
-echo   启动后会自动通过 Windows 内置 USB 串口驱动将安装依赖包导入平板内存并校验 SHA-256，
-echo   平板端免配代理即可安装。不打印、不上传、不保存任何凭据或私钥。
+echo   会先在电脑上把安装还需要的 UEFI 模块从 GitHub（连不上时换用镜像）取到 cache\uefi\，
+echo   启动后再自动通过 Windows 内置 USB 串口驱动将安装依赖包导入平板内存并校验 SHA-256，
+echo   平板端不必再连 GitHub，免配代理即可安装。电脑上没取到的，平板会自己下载。不打印、不上传、不保存任何凭据或私钥。
 goto :cleanup
 
 :args_done
 call :print_banner
 
-if "%PREFETCH_ONLY%"=="1" (
-    echo.
-    echo [1/2] 检查 installer.img 与 SHA-256 校验...
-    call :check_installer_image
-    if not "%EXIT_CODE%"=="0" goto :cleanup
-    echo.
-    echo [2/2] 预下载并校验安装依赖包...
-    call :run_host_prefetch
-    if not "%EXIT_CODE%"=="0" goto :cleanup
-    echo.
-    echo [完成] 安装依赖包已准备就绪: %CACHE_DIR%
-    goto :cleanup
-)
+if not "%PREFETCH_ONLY%"=="1" goto :step1
+echo.
+echo [1/2] 检查 installer.img 与 SHA-256 校验...
+call :check_installer_image
+if not "%EXIT_CODE%"=="0" goto :cleanup
+echo.
+echo [2/2] 预下载并校验安装依赖包...
+call :run_uefi_prefetch
+if not "%EXIT_CODE%"=="0" goto :cleanup
+call :find_python3
+if not defined PY_CMD if defined UEFI_STATE goto :prefetch_only_uefi
+call :run_host_prefetch
+if not "%EXIT_CODE%"=="0" goto :cleanup
+echo.
+echo [完成] 安装依赖包已准备就绪: %CACHE_DIR%
+goto :cleanup
 
+:prefetch_only_uefi
+echo.
+echo [提示] 这台电脑没有 Python 3.8+，只预取了 UEFI 模块；其余安装依赖的预下载需要 Python。
+echo        Only the UEFI modules were fetched: the other files need Python 3.8 or later on this computer.
+echo        UniXNU-piano-*-windows.zip 整包的 cache\ 已带有安装依赖包，用整包时不需要 Python。
+if not "%UEFI_STATE%"=="all" set "EXIT_CODE=1"
+goto :cleanup
+
+:step1
 rem [1/5] fastboot check
 echo.
 echo [1/5] 检查 fastboot 工具...
@@ -179,6 +200,8 @@ rem [2/5] installer.img and SHA-256 check
 echo.
 echo [2/5] 检查 installer.img 与 SHA-256 校验...
 call :check_installer_image
+if not "%EXIT_CODE%"=="0" goto :cleanup
+call :run_uefi_prefetch
 if not "%EXIT_CODE%"=="0" goto :cleanup
 
 if "%PREFETCH%"=="1" (
@@ -451,6 +474,41 @@ if not errorlevel 1 (
 )
 goto :eof
 
+:run_uefi_prefetch
+rem UEFI_STATE: empty = nothing to do or not done here, all = every module is in the cache, part = some are missing.
+set "UEFI_STATE="
+if "%NO_PREFETCH%"=="1" goto :eof
+if not exist "%CACHE_DIR%\prebuilt-manifest.json" goto :eof
+where powershell.exe >nul 2>nul
+if errorlevel 1 (
+    echo       [提示] 未检测到 PowerShell，跳过在电脑上预取 UEFI 模块（平板会自己下载）。
+    goto :eof
+)
+set "PIANO_CMD_SELF=%~f0"
+set "PIANO_HOST_CACHE=%CACHE_DIR%"
+:uefi_prefetch_try
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$s = (Get-Content -LiteralPath $env:PIANO_CMD_SELF -Encoding UTF8 | Where-Object { $_.StartsWith('::PF: ') } | ForEach-Object { $_.Substring(6) }) -join [char]10; Invoke-Expression $s"
+set "UEFI_RC=%ERRORLEVEL%"
+rem A new PowerShell for every try: it sees a proxy or a network that was switched on meanwhile.
+if "%UEFI_RC%"=="12" goto :uefi_prefetch_try
+set "PIANO_CMD_SELF="
+set "PIANO_HOST_CACHE="
+if "%UEFI_RC%"=="13" goto :eof
+if "%UEFI_RC%"=="0" (
+    set "UEFI_STATE=all"
+    goto :eof
+)
+set "UEFI_STATE=part"
+if "%UEFI_RC%"=="10" goto :eof
+if "%UEFI_RC%"=="11" (
+    echo       已退出，没有向平板写入任何内容。 / Quit. Nothing was written to the tablet.
+    set "EXIT_CODE=1"
+    goto :eof
+)
+echo       [提示] 在电脑上预取 UEFI 模块中断，继续；缺的由平板自己下载。
+echo              Fetching the UEFI modules on the computer stopped early. Going on: the tablet downloads the rest itself.
+goto :eof
+
 :run_host_prefetch
 call :find_python3
 if not defined PY_CMD (
@@ -606,6 +664,214 @@ goto :eof
 :cleanup
 if exist "%TMP_OUT%" del /f /q "%TMP_OUT%" >nul 2>&1
 endlocal & exit /b %EXIT_CODE%
+
+::PF: $ErrorActionPreference = 'Stop'
+::PF: $CacheDir = $env:PIANO_HOST_CACHE
+::PF: $UefiDir = [IO.Path]::Combine($CacheDir, 'uefi')
+::PF: $Workers = 8
+::PF: $ExitGoOn, $ExitQuit, $ExitAgain, $ExitNoList = 10, 11, 12, 13
+::PF:
+::PF: $rows = @{}
+::PF: try {
+::PF:     $manifest = [IO.File]::ReadAllText([IO.Path]::Combine($CacheDir, 'prebuilt-manifest.json')) | ConvertFrom-Json
+::PF:     foreach ($r in @($manifest.remote_uefi | Where-Object { $_ })) {
+::PF:         $name = ([string]$r.sha256).ToLowerInvariant()
+::PF:         if ($name -notmatch '^[0-9a-f]{64}$' -or [string]$r.url -notmatch '^https://[^\s]+$') { throw 'row' }
+::PF:         if (-not $rows.ContainsKey($name)) { $rows[$name] = [pscustomobject]@{ Url = [string]$r.url; Sha = $name; Bytes = [int64]$r.bytes } }
+::PF:     }
+::PF: } catch {
+::PF:     Write-Host '      [警告] cache\prebuilt-manifest.json 读不出 UEFI 模块列表，跳过在电脑上预取（平板会自己下载）。'
+::PF:     Write-Host '             The list of UEFI modules could not be read. The computer skips this step; the tablet downloads them itself.'
+::PF:     exit $ExitNoList
+::PF: }
+::PF: $total = $rows.Count
+::PF: if ($total -eq 0) { exit $ExitNoList }
+::PF:
+::PF: $hasher = New-Object Security.Cryptography.SHA256CryptoServiceProvider
+::PF: $missing = New-Object Collections.Generic.List[object]
+::PF: foreach ($r in $rows.Values) {
+::PF:     $ok = $false
+::PF:     try {
+::PF:         $info = New-Object IO.FileInfo ([IO.Path]::Combine($UefiDir, $r.Sha))
+::PF:         if ($info.Exists -and $info.Length -eq $r.Bytes) {
+::PF:             $ok = [BitConverter]::ToString($hasher.ComputeHash([IO.File]::ReadAllBytes($info.FullName))).Replace('-', '') -eq $r.Sha
+::PF:         }
+::PF:     } catch {}
+::PF:     if (-not $ok) { $missing.Add($r) }
+::PF: }
+::PF: if ($missing.Count -eq 0) {
+::PF:     Write-Host "      $total 个 UEFI 模块已在电脑上（cache\uefi\），不用下载。"
+::PF:     exit 0
+::PF: }
+::PF:
+::PF: Write-Host "      正在电脑上预取 UEFI 模块（共 $total 个，缺 $($missing.Count) 个），平板启动后就不用再连 GitHub..."
+::PF: [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+::PF: [Net.ServicePointManager]::DefaultConnectionLimit = 32
+::PF: $proxy = [Net.WebRequest]::GetSystemWebProxy()
+::PF: foreach ($px in @($env:HTTPS_PROXY, $env:HTTP_PROXY)) {
+::PF:     if (-not $px) { continue }
+::PF:     try {
+::PF:         $pu = [Uri]$(if ($px -match '://') { $px.Trim() } else { 'http://' + $px.Trim() })
+::PF:         if ($pu.Scheme -ne 'http') { continue }
+::PF:         $wp = New-Object Net.WebProxy ('http://{0}:{1}' -f $pu.Host, $pu.Port)
+::PF:         if ($pu.UserInfo) {
+::PF:             $user, $pass = $pu.UserInfo.Split([char[]]':', 2) | ForEach-Object { [Uri]::UnescapeDataString($_) }
+::PF:             $wp.Credentials = New-Object Net.NetworkCredential ($user, [string]$pass)
+::PF:         }
+::PF:         $proxy = $wp
+::PF:         break
+::PF:     } catch {}
+::PF: }
+::PF:
+::PF: $worker = {
+::PF:     param($Queue, $Arrived, $State, $UefiDir, $Proxy, $Index)
+::PF:     $ErrorActionPreference = 'Stop'
+::PF:     $FirstByteMs = 8000
+::PF:     $FailsUntilDown = 3
+::PF:     $hasher = New-Object Security.Cryptography.SHA256CryptoServiceProvider
+::PF:
+::PF:     function Get-Routes([string]$Url) {
+::PF:         $Url
+::PF:         if ($Url -notmatch '^https://(raw\.githubusercontent|github)\.com/') { return }
+::PF:         foreach ($m in 'https://ghfast.top', 'https://gh-proxy.com', 'https://ghproxy.net') { "$m/$Url" }
+::PF:         if ($Url -cmatch '^https://raw\.githubusercontent\.com/([^/]+/[^/]+)/([0-9a-f]{40})/([^?]+)$') {
+::PF:             foreach ($m in 'https://fastly.jsdelivr.net', 'https://gcore.jsdelivr.net', 'https://cdn.jsdelivr.net') { "$m/gh/$($Matches[1])@$($Matches[2])/$($Matches[3])" }
+::PF:         }
+::PF:     }
+::PF:
+::PF:     function Get-Bytes([string]$Url, [int]$Size) {
+::PF:         $req = [Net.WebRequest]::Create($Url)
+::PF:         $req.Proxy = $Proxy
+::PF:         $req.UserAgent = 'piano-host-prefetch/1.2'
+::PF:         $req.Timeout = $FirstByteMs
+::PF:         $req.ReadWriteTimeout = $FirstByteMs
+::PF:         $clock = [Diagnostics.Stopwatch]::StartNew()
+::PF:         $limitMs = 30000 + $Size / 16
+::PF:         $done = $false
+::PF:         try {
+::PF:             $in = $req.GetResponse().GetResponseStream()
+::PF:             $buf = New-Object byte[] ($Size + 1)
+::PF:             $at = 0
+::PF:             while ($at -le $Size -and ($n = $in.Read($buf, $at, $buf.Length - $at)) -gt 0) {
+::PF:                 $at += $n
+::PF:                 if ($clock.ElapsedMilliseconds -gt $limitMs) { throw 'slow' }
+::PF:             }
+::PF:             if ($at -ne $Size) { throw 'size' }
+::PF:             $in.Close()
+::PF:             $done = $true
+::PF:             [Array]::Resize([ref]$buf, $Size)
+::PF:             return , $buf
+::PF:         } finally {
+::PF:             if (-not $done) { $req.Abort() }
+::PF:         }
+::PF:     }
+::PF:
+::PF:     $row = $null
+::PF:     while (-not $State.WriteFailed -and $Queue.TryDequeue([ref]$row)) {
+::PF:         $routes = @(Get-Routes $row.Url | ForEach-Object { [pscustomobject]@{ Url = $_; Site = ([Uri]$_).Host } })
+::PF:         # The route that just worked, else the file's own address, else (it is down) every worker tries another one:
+::PF:         # routes that only hang then cost their 8 seconds side by side.
+::PF:         while ($true) {
+::PF:             $open = @($routes | Where-Object { [int]$State.Fails[$_.Site] -lt $FailsUntilDown })
+::PF:             if ($open.Count -eq 0) { break }
+::PF:             $route = @($open | Where-Object { $_.Site -eq $State.Good })[0]
+::PF:             if (-not $route) { $route = if (-not $State.Spread -and $open[0].Url -eq $row.Url) { $open[0] } else { $open[$Index % $open.Count] } }
+::PF:             $routes = @($routes | Where-Object { $_.Site -ne $route.Site })
+::PF:             $State.Now = $route.Site
+::PF:             $data = $null
+::PF:             try {
+::PF:                 $data = Get-Bytes $route.Url $row.Bytes
+::PF:                 if ([BitConverter]::ToString($hasher.ComputeHash($data)).Replace('-', '') -ne $row.Sha) { $data = $null }
+::PF:             } catch { $data = $null }
+::PF:             if ($null -eq $data) {
+::PF:                 $State.Fails[$route.Site] = 1 + [int]$State.Fails[$route.Site]
+::PF:                 continue
+::PF:             }
+::PF:             $State.Fails[$route.Site] = 0
+::PF:             $State.Good = $route.Site
+::PF:             $final = [IO.Path]::Combine($UefiDir, $row.Sha)
+::PF:             try {
+::PF:                 [IO.File]::WriteAllBytes("$final.part", $data)
+::PF:                 if ([IO.File]::Exists($final)) { [IO.File]::Delete($final) }
+::PF:                 [IO.File]::Move("$final.part", $final)
+::PF:                 $Arrived.Enqueue($row.Sha)
+::PF:             } catch { $State.WriteFailed = $true }
+::PF:             break
+::PF:         }
+::PF:     }
+::PF: }
+::PF:
+::PF: $live = -not [Console]::IsOutputRedirected
+::PF: $have = $total - $missing.Count
+::PF: $shown = $have
+::PF: $state = [hashtable]::Synchronized(@{ Good = ''; Now = ''; WriteFailed = $false; Spread = $false; Fails = $null })
+::PF: try { [void][IO.Directory]::CreateDirectory($UefiDir) } catch { $state.WriteFailed = $true }
+::PF:
+::PF: foreach ($round in 1, 2) {
+::PF:     if ($missing.Count -eq 0 -or $state.WriteFailed) { break }
+::PF:     # Nothing at all came in the first round: a proxy that is set but not running stops every route, so go without it.
+::PF:     if ($round -eq 2 -and -not $state.Good) { $proxy = New-Object Net.WebProxy; $state.Spread = $true }
+::PF:     $state.Fails = [hashtable]::Synchronized(@{})
+::PF:     $queue = New-Object Collections.Concurrent.ConcurrentQueue[object]
+::PF:     foreach ($r in $missing) { $queue.Enqueue($r) }
+::PF:     $arrived = New-Object Collections.Concurrent.ConcurrentQueue[string]
+::PF:     $got = @{}
+::PF:     $jobs = foreach ($i in 0..([Math]::Min($Workers, $missing.Count) - 1)) {
+::PF:         $ps = [PowerShell]::Create().AddScript($worker.ToString()).AddArgument($queue).AddArgument($arrived).AddArgument($state).AddArgument($UefiDir).AddArgument($proxy).AddArgument($i)
+::PF:         [pscustomobject]@{ Shell = $ps; Run = $ps.BeginInvoke() }
+::PF:     }
+::PF:     do {
+::PF:         $busy = @($jobs | Where-Object { -not $_.Run.IsCompleted }).Count -gt 0
+::PF:         $sha = $null
+::PF:         while ($arrived.TryDequeue([ref]$sha)) { $got[$sha] = $true; $have++ }
+::PF:         if ($live) {
+::PF:             Write-Host -NoNewline ("`r      已取 {0}/{1}  {2}" -f $have, $total, ([string]$state.Now).PadRight(28))
+::PF:         } elseif ($have -ge $shown + 25) {
+::PF:             $shown = $have
+::PF:             Write-Host "      已取 $have/$total"
+::PF:         }
+::PF:         if ($busy) { Start-Sleep -Milliseconds 200 }
+::PF:     } while ($busy)
+::PF:     foreach ($j in $jobs) { $j.Shell.Dispose() }
+::PF:     $left = New-Object Collections.Generic.List[object]
+::PF:     foreach ($r in $missing) { if (-not $got.ContainsKey($r.Sha)) { $left.Add($r) } }
+::PF:     $missing = $left
+::PF: }
+::PF: if ($live) { Write-Host '' }
+::PF:
+::PF: if ($missing.Count -eq 0) {
+::PF:     Write-Host "      [完成] 已取 $total/$total，全部通过 SHA-256 校验，保存在 cache\uefi\。"
+::PF:     exit 0
+::PF: }
+::PF:
+::PF: $n = $missing.Count
+::PF: Write-Host ''
+::PF: if ($state.WriteFailed) {
+::PF:     Write-Host "[提示] 还缺 $n/$total 个 UEFI 模块：cache\uefi\ 写不进去（磁盘已满、文件夹只读，或路径太长）。"
+::PF:     Write-Host "       $n of $total UEFI modules are missing: cache\uefi cannot be written (disk full, read-only folder, or path too long)."
+::PF: } else {
+::PF:     Write-Host "[提示] 还缺 $n/$total 个 UEFI 模块：现在从 GitHub 和各个镜像都取不到。"
+::PF:     Write-Host "       $n of $total UEFI modules are missing: neither GitHub nor its mirrors deliver them now."
+::PF: }
+::PF: Write-Host '       没有向平板写入任何内容；已取到的会保留，下次只取缺的。'
+::PF: Write-Host '       Nothing was written to the tablet. What arrived stays; the next try fetches only the rest.'
+::PF: if ([Console]::IsInputRedirected) {
+::PF:     Write-Host '       没有可以回答的控制台，继续；缺的由平板自己下载。 / No console to answer: going on, the tablet downloads the rest itself.'
+::PF:     exit $ExitGoOn
+::PF: }
+::PF: Write-Host '       回车 = 重试（先打开代理，或换一个网络） / Enter = try again, after switching on a proxy or changing to another network'
+::PF: Write-Host '       C    = 继续，缺的由平板自己下载         / C = go on, the tablet downloads the rest itself'
+::PF: Write-Host '       Q    = 退出                             / Q = quit'
+::PF: while ($true) {
+::PF:     Write-Host -NoNewline '       请选择 / Your choice [Enter/C/Q]: '
+::PF:     $answer = [Console]::ReadLine()
+::PF:     if ($null -eq $answer) { exit $ExitGoOn }
+::PF:     switch ($answer.Trim()) {
+::PF:         '' { exit $ExitAgain }
+::PF:         'c' { exit $ExitGoOn }
+::PF:         'q' { exit $ExitQuit }
+::PF:     }
+::PF: }
 
 ::PS: $ErrorActionPreference = 'Stop'
 ::PS: $ImagePath = $env:PIANO_HOST_IMAGE
