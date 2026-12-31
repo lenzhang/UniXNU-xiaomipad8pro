@@ -70,7 +70,7 @@ lasts until the tablet restarts. It is not the default because Windows 10 has no
 ([Microsoft's list](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/supported-usb-classes) has one from Windows 11 on)
 and every computer would get a second network connection.
 
-Each tablet's link is a `/30` in `10.81.0.0/16`, and its MACs are its own; both come from a digest of the serial number. The computer
+Each tablet's link is a `/30` in `NETWORK` of [net_shell.py](../tooling/installer/net_shell.py), and its MACs are its own; both come from a digest of the serial number. The computer
 gets its address by DHCP, without a router or a DNS server. The shell on port 2323 has no login, like the serial port. Its socket is
 bound to the USB interface, so it does not answer on Wi-Fi. When the network does not come up, everything goes over the serial port.
 `--serial-only` leaves the network alone, and `--tablet ADDRESS` chooses between two tablets.

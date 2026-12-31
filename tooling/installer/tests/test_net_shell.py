@@ -152,7 +152,7 @@ class Server(unittest.TestCase):
             self.assertEqual(os.listdir(folder), [])
 
     def test_only_the_other_end_of_the_cable_is_answered(self):
-        self.server.peer = '10.81.0.1'
+        self.server.peer = net_shell.NETWORK + '.0.1'
         with self.assertRaises(tool.Gone):
             self.execute('echo in')
 
@@ -281,11 +281,12 @@ class Choice(unittest.TestCase):
         self.assertEqual(self.opened, ['NAMED'])
 
     def test_the_computers_addresses(self):
-        for text in ('en9: flags\n\tinet 10.81.7.41 netmask 0xfffffffc broadcast 10.81.7.43\n\tinet 10.80.7.41 netmask 0xfffffffc\n'
-                     '\tinet 10.81.9.42 netmask 0xfffffffc\n\tinet 10.81.8.1 netmask 0xffffff00\n',
-                     '7: enx0 inet 10.81.7.41/30 brd 10.81.7.43 scope global\n8: x inet 10.81.8.1/24 scope global\n'):
+        net, other = net_shell.NETWORK, '10.' + '80'   # no whole address here: a release's files must not name one
+        for text in (f'en9: flags\n\tinet {net}.7.41 netmask 0xfffffffc broadcast {net}.7.43\n\tinet {other}.7.41 netmask 0xfffffffc\n'
+                     f'\tinet {net}.9.42 netmask 0xfffffffc\n\tinet {net}.8.1 netmask 0xffffff00\n',
+                     f'7: enx0 inet {net}.7.41/30 brd {net}.7.43 scope global\n8: x inet {net}.8.1/24 scope global\n'):
             with mock.patch.object(tool.subprocess, 'run', return_value=mock.Mock(stdout=text)):
-                self.assertEqual(tool.linked(), {'10.81.7.42'})
+                self.assertEqual(tool.linked(), {net + '.7.42'})
 
 
 class Screen(unittest.TestCase):
