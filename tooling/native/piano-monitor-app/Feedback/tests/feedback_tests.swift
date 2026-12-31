@@ -35,6 +35,7 @@ func makePanic(_ text: String) -> String {
 
 /// A cover that stopped typing, as PianoKeyboard.cpp authText writes it (no UID, challenge or token is in it).
 private let kMenuInput = "touch:scanning,940,31,14,6,1,1,4980,1548,0100000000000000,a502310233020000,keys:ready,16,1700,1,0,2050,2"
+private let kTorch = "piano-torch-ma 0\npiano-torch-state off unconfirmed (a write or its read-back failed)\npiano-torch-survey 4ch rev 01 off; APID 617 owner EE 0; writable"
 private let kCoverAuthState = "auth=1 cover=1 running=1 attached_s=1500 requests=8 first=2 unanswered=8 last_value=0x64 request_s=1020 inits=3 challenges=3 tokens=0 failed=3 stale=0 stage=\"idle\" token_s=-1 keys=412 key_s=1015 touches=0 accel=51234 accel_s=0 service=\"FAILED\" step=load rc=-5 failed_step=5 result=-1442840563 scm=0 bridges=1 image=90112 callbacks=9 rpmb_reads=4 rpmb_writes_refused=0 rpmb_errors=0 token_ms=0"
 
 /// The states and tools of a made-up tablet; what was asked of it is kept.
@@ -132,6 +133,7 @@ struct FeedbackTests {
     sources.penPair = root.appendingPathComponent("PianoPenPair.log")
     sources.sysctl = { tablet[$0] }
     sources.menuInput = { kMenuInput }
+    sources.torch = { kTorch }
     sources.run = { tool, arguments, _, _ in tablet.run(tool, arguments) }
     sources.version = "1.3.1"
     return sources
@@ -235,6 +237,7 @@ struct FeedbackTests {
     let everything = files.map { $0.key + "\n" + $0.value }.joined() + String(decoding: try JSONEncoder().encode(bundle.meta), as: UTF8.self)
     check(files["last-console.txt"]!.contains("link failed"), "keyboard hardware diagnostics stay")
     check(files["sysctls.txt"]!.contains("=== piano-menu ===\n" + kMenuInput + "\n"), "the start menu's touch and keyboard result is in the bundle, whole")
+    check(files["sysctls.txt"]!.contains("=== PianoTorch ===\n" + kTorch + "\n"), "the flashlight's state and survey are in the bundle, whole")
     check(files["sysctls.txt"]!.contains(kCoverAuthState), "the cover's authentication state is in the bundle, whole")
     check(PianoLogRecorder.logPredicate.contains("/Input Methods/"), "exclude third-party input method processes")
     for secret in secrets + ["9f8e7d6c", "privateInput", "PianoTouchKeyboard", "renamed.ips"] { check(!everything.lowercased().contains(secret.lowercased()), "\(secret) is in the bundle") }

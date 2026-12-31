@@ -40,6 +40,7 @@ struct PianoDiagSources {
   var penPair = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/PianoPenPair.log")
   var sysctl: (String) -> String? = PianoDiagSources.readSysctl
   var menuInput: () -> String? = PianoDiagSources.readMenuInput
+  var torch: () -> String? = PianoDiagSources.readTorch
   var run: (String, [String], Int, TimeInterval) -> String = PianoDiagSources.runBounded
   var version = PianoDiagSources.releaseVersion()
 
@@ -61,6 +62,16 @@ struct PianoDiagSources {
     guard let data = IORegistryEntryCreateCFProperty(chosen, "piano-menu" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Data else { return nil }
     let text = String(decoding: data.prefix { $0 != 0 }, as: UTF8.self)
     return text.isEmpty ? nil : text
+  }
+
+  /// The flashlight: what it does or why it is dark, and the survey of its chip at start. Three properties of PianoTorch, no identifier.
+  static func readTorch() -> String? {
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoTorch"))
+    guard service != 0 else { return "no PianoTorch service" }
+    defer { IOObjectRelease(service) }
+    return ["piano-torch-ma", "piano-torch-state", "piano-torch-survey"].map { key in
+      "\(key) \(IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0).map { "\($0.takeRetainedValue())" } ?? "-")"
+    }.joined(separator: "\n")
   }
 
   static func releaseVersion() -> String {
@@ -284,7 +295,8 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
 
     let states = readSysctls()
     let menu = sources.menuInput().map { [("piano-menu", $0)] } ?? []
-    add("sysctls.txt", Self.render(Self.systemSysctls.compactMap { name in sources.sysctl(name).map { (name, $0) } } + menu + states))
+    let torch = sources.torch().map { [("PianoTorch", $0)] } ?? []
+    add("sysctls.txt", Self.render(Self.systemSysctls.compactMap { name in sources.sysctl(name).map { (name, $0) } } + menu + torch + states))
     for name in ["ring-current.jsonl", "ring-prev-1.jsonl", "ring-prev-2.jsonl"] {
       add(name, Self.tail(sources.logs.appendingPathComponent(name), Self.maxRing))
     }
