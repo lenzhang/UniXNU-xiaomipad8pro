@@ -811,7 +811,7 @@ int sysctlBootflag(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 // writes. Safe for the mandatory A0 read-only survey.
 // machdep.piano_bootguard_clear (root): reads whether clear is enabled (piano-bootguard-clear=1); writing 1 clears 0x7100[0x4A] to
 // 0x00 ONLY when piano-bootguard-clear=1 and piano_bootguard_ours(old) is true. When piano-bootguard-clear=1 and
-// piano-bootguard-clear-s > 0 (default 60 s), a one-shot kernel thread also clears 0x4A after that uptime.
+// piano-bootguard-clear-s > 0 (default 60 s), a one-shot kernel thread also clears 0x4A after that uptime. So does an orderly restart.
 uint32_t gBootguardClear;
 uint32_t gBootguardClearSecs;
 
@@ -3325,6 +3325,10 @@ void PianoDwc3::systemWillShutdown(IOOptionBits message)
       (void)gMailbox.next(0, journalRequest, writeFlagLocked);
     IOLockUnlock(gBootflagLock);
   }
+  // An orderly restart is no failed start, however early it comes: the counter still held this start until the desktop was there or
+  // 60 s were over, and the next start stopped in fastboot (W-450). A hang, a panic and a forced power-off do not come through here.
+  if ((message == kIOMessageSystemWillRestart || message == kIOMessageSystemWillPowerOff) && gBootflagLock && gBootguardClear == 1)
+    (void)bootguardClearOnce("orderly restart or shutdown");
   IOService::systemWillShutdown(message);
 }
 

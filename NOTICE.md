@@ -659,6 +659,7 @@ decision of 2026-11-12); they keep their GPL-2.0-only terms
     app controls, capture timestamps, generation cancellation and single-pipeline handover.
     `3449813c67532ff875cd097e7cb79b736eda7c7f` unified the donor ISP.
     Piano retains its existing shared preview and system capture pipeline.
+- The first picture of a start, `firmware/start-picture/avatar.png`, was supplied by the project's maintainer.
 - The boot picker and Startup Disk use artwork from `firmware/bootmenu/icons/`. The macOS, HyperOS, Ubuntu and Windows names and logos are trademarks of their respective owners and identify the corresponding boot targets. The picker's font masks are rasterizations of the Apple system font.
 - Toolchain outputs are built with Apple's Xcode/KDK toolchain; no Apple binary payload is committed to or distributed by this repository.
 ### Piano pen refresh demand (N03)

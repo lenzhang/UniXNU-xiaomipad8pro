@@ -365,6 +365,11 @@ foreign cell (`retry count cell foreign (0x4b 0x..): no retry, next boot: fastbo
 its own reason) and a cell that does not read. The healthy decision clears the cell (ours only, never a foreign byte), and
 `sysctl machdep.piano_boot_guard` gains `; retry 2/1, resets 1` on an installed boot.
 
+**The pre-XNU count and an orderly restart (W-450).** The start code sets `0x7100[0x4A]` to 1 and parks in fastboot when it finds a
+start of its own still counted. `piano-update.sh` clears the count when the desktop session runs, PianoDwc3's timer after 60 s. A restart
+ordered before both looked like a failed start (tablet, 2026-12-31: restart at 53 s, fastboot). `PianoDwc3::systemWillShutdown` now
+clears the count for a restart and a power-off. A panic, a hang and a forced power-off do not pass there and stay counted.
+
 **The count cell.** One byte of the PMIC SDAM next to 0057's reason: `0x7100[0x4B]` (the pre-XNU anti-bootloop guard's count is
 0x4A, 0097's halt trace 0xA4..0xBF, the firmware's site and stage 0x70/0x71, the RTC offset 0x72..0x75). `0x00` clean,
 `0x50 | count` ours, anything else foreign and never written — the 0x4A discipline without its flag bits, so 0x54..0xff are
