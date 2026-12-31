@@ -1854,13 +1854,17 @@ void chargerSwaps()
   charge.hwAicl = 0;
   setCable(charge, true, wall);
   CHECK(charge.untilOn() && charge.bus == 9000 && charge.contract.mv == 9000);
-  CHECK(charge.wrote(PIANO_CHG_FCC, 3000) && charge.icl < 1600);
+  // the 9 V row at once: the policy no longer waits for the AICL enable to read back (8dec3d7680)
+  CHECK(charge.wrote(PIANO_CHG_FCC, 3000) && charge.wrote(PIANO_CHG_AICL_ENABLE, 1) && charge.icl == 1600);
   charge.hwAicl = 1;
   charge.ticks(4);
   CHECK(charge.icl == 1600 && charge.fcc == 3000);
   for (auto &gauge : charge.packs) gauge.tempDeciC = 460;
   charge.ticks(6);
-  CHECK(charge.bus == 5000 && charge.icl <= 1600 && charge.fcc < 3000);
+  CHECK(charge.bus == 9000 && charge.icl == 1600 && charge.enable == 1);   // 46 C: no band of ours (W-485)
+  for (auto &gauge : charge.packs) gauge.tempDeciC = 560;
+  charge.ticks(6);
+  CHECK(charge.bus == 5000 && charge.enable == 0);   // the hot stop at 55 C withdraws 9 V
   for (auto &gauge : charge.packs) gauge.tempDeciC = 300;
   CHECK(charge.untilOn(30));
   for (auto &gauge : charge.packs) gauge.socPct = 80;
