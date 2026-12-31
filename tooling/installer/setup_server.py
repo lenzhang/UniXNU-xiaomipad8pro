@@ -182,10 +182,11 @@ class Server(tablet.Events, Network):
         return True
 
     def host_import_abandoned(self):
-        """A computer's import of ./cache/ stopped before its end. Its other sessions have no such folder and may run one long command."""
+        """The computer that imported ./cache/ is gone: in the middle of it, or it came back after its end (a second start of the launcher,
+        another program that looked for its tablet) and left. A session without that folder may run one long command."""
         shell = self.options.get('shell')
         cache, active, uptime = (shell.path(p) if shell else Path(p) for p in (HOST_CACHE, HOST_ACTIVE, '/proc/uptime'))
-        if not self.host_present() or not cache.is_dir() or (cache / 'CACHE-READY').exists():
+        if not self.host_present() or not cache.is_dir():
             return False
         try:
             return float(uptime.read_text().split()[0]) - int(active.read_text()) >= HOST_IMPORT_SECONDS
@@ -202,7 +203,7 @@ class Server(tablet.Events, Network):
         done_marker = shell.path(HOST_CACHE_DONE) if shell else Path(HOST_CACHE_DONE)
         while not self.stopping:
             if self.host_import_abandoned():
-                self.report('The computer stopped its import; the tablet goes on')
+                self.report('The computer is gone; the tablet goes on')
                 (shell.path(HOST) if shell else Path(HOST)).unlink(missing_ok=True)
                 done_marker.touch()
             if done_marker.exists() and not self.host_present():

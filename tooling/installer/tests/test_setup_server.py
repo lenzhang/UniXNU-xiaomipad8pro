@@ -881,15 +881,19 @@ class Protocol(Case):
         self.assertNotEqual(self.check(sent[-1])['screen'], 'error')
 
     def test_an_import_that_stops_in_the_middle_gives_the_tablet_back(self):
-        for age, cache, screen in ((setup.HOST_IMPORT_SECONDS, True, 'welcome'), (setup.HOST_IMPORT_SECONDS - 5, True, 'host_busy'),
-                                   (900, False, 'host_busy')):   # a session without a cache folder may run one long command
-            with self.subTest(age=age, cache=cache):
+        for age, cache, ready, screen in ((setup.HOST_IMPORT_SECONDS, True, False, 'welcome'),
+                                          (setup.HOST_IMPORT_SECONDS - 5, True, False, 'host_busy'),
+                                          (setup.HOST_IMPORT_SECONDS, True, True, 'welcome'),   # there again after a whole import
+                                          (900, False, False, 'host_busy')):   # a session without a cache folder may run one long command
+            with self.subTest(age=age, cache=cache, ready=ready):
                 t = self.installed()
                 server, sent = self.server(t)
                 path = server.probe.path
                 if cache:
                     path(setup.HOST_CACHE + '/uefi').mkdir(parents=True, exist_ok=True)
                     path(setup.HOST_CACHE + '/uefi/' + 'a' * 64 + '.part').write_bytes(b'half')
+                if ready:
+                    path(setup.HOST_CACHE + '/CACHE-READY').touch()
                 for name, text in ((setup.HOST_ACTIVE, '100'), ('/proc/uptime', f'{100 + age}.25 7.00')):
                     path(name).parent.mkdir(parents=True, exist_ok=True)
                     path(name).write_text(text)
