@@ -37,7 +37,7 @@ Daily Night Shift routing, native panel sleep and refresh switching stay off.
 
 ## Login without a keyboard
 
-With the cover detached the login window and the lock screen have the system's Accessibility Keyboard, and the desktop has its own:
+With the cover detached the login window, the lock screen and the desktop have the on-screen keyboard `PianoTouchKeyboard`:
 [on-screen-keyboard.md](on-screen-keyboard.md).
 
 ## Historical desktop bring-up (2026-11-11 to 2026-11-12)

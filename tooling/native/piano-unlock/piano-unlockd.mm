@@ -5,7 +5,7 @@
 // piano-unlockd — Privileged Root LaunchDaemon for Xiaomi Pad 8 Pro (piano)
 // Liquid Glass Large-Button PIN & 3x3 Pattern Gesture Lock Screen.
 // Owns 0600 root:wheel vault.json + lockout.json under /private/var/db/piano-unlock,
-// coordinates login-window piano-osk visibility, and serves Unix domain socket IPC
+// holds the unlock page's word for the login window's piano-osk, and serves Unix domain socket IPC
 // (/var/run/piano-unlock.sock + /var/run/com.unixnu.piano-unlock.sock) gated by LOCAL_PEERCRED + LOCAL_PEERTOKEN.
 // Adapted from GuangYiDing/OPPO-Pad-Mini-macOS-Release opd-unlockd.mm (see NOTICE).
 
@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "PianoUnlockCore.h"
+#include "PianoUnlockPage.h"
 #include "PianoUnlockSystem.h"
 #include "Face/FaceWatch.h"
 
@@ -99,14 +100,16 @@ piano_face::Hooks faceHooks() {
     return h;
 }
 
-// The stock login window comes back when the plugin cannot do its work. Its touch keyboard is raised with it: the plugin had
-// hidden it for the PIN pad.
+// The page on the login window. Made in main before the first client; it is never destroyed.
+LoginPage *gPage = nullptr;
+
+// The stock login window comes back when the plugin cannot do its work, and with it its touch keyboard.
 void restoreStockLogin(const char *why) {
     std::lock_guard<std::mutex> lock(gStateMutex);
     if (!isAuthDbEnabled()) return;
     std::string err;
     const bool ok = disableAuthDb(false, err);
-    (void)setLoginWindowOskVisible(true);
+    if (ok) gPage->gone();
     os_log_error(OS_LOG_DEFAULT, "[piano-unlockd] stock login restored (%{public}s): ok=%d %{public}s", why, (int)ok, err.c_str());
 }
 
@@ -210,8 +213,7 @@ std::string buildStatusJson() {
     DisplayAlignState dst;
     const bool dstPresent = loadDisplayState(dst);
     const bool authEnabled = isAuthDbEnabled();
-    const bool oskPresent = isLoginTouchKeyboardPresent();
-    const bool coverAttached = isKeyboardCoverAttached();
+    const LoginKeyboard keyboard = loginKeyboard();
 
     std::string resp = "{";
     resp += "\"ok\":true";
@@ -232,8 +234,8 @@ std::string buildStatusJson() {
     resp += ",\"cooldownRemaining\":" + std::to_string(dec.cooldownRemaining);
     resp += ",\"triesUntilNextLock\":" + std::to_string(dec.triesUntilNextLock);
     resp += ",\"forceNativePassword\":" + jsonBool(dec.forceNativePassword);
-    resp += ",\"oskAvailable\":" + jsonBool(oskPresent);
-    resp += ",\"keyboardCoverAttached\":" + jsonBool(coverAttached);
+    resp += ",\"oskAvailable\":" + jsonBool(keyboard.available);
+    resp += ",\"keyboardCoverAttached\":" + jsonBool(keyboard.hardware);
     resp += ",\"displayStatePresent\":" + jsonBool(dstPresent);
     resp += ",\"displayRotationDeg\":" + std::to_string(dstPresent ? dst.rotationDeg : 0u);
     resp += ",\"displayScaleMilli\":" + std::to_string(dstPresent ? dst.scaleMilli : kPianoDefaultScaleMilli);
@@ -301,6 +303,28 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         return buildDisplayStateJson();
     }
 
+    // The page's word, also outside the lock: VISIBLE says whether it asks for the system password, which wants a keyboard.
+    if (cmd == "set_osk_visible" || cmd == "page_gone") {
+        if (!peer.may.lockScreen && !peer.may.root) {
+            return errJson("unauthorized");
+        }
+        bool visible = false, accepted = false;
+        (void)json_detail::findJsonBool(req, "visible", visible);
+        (void)json_detail::findJsonBool(req, "accepted", accepted);
+        if (cmd == "page_gone") {
+            gPage->gone();
+        } else if (accepted) {
+            gPage->accepted();
+        } else if (gPage->stands(visible ? OSK_PAGE_PASSWORD : OSK_PAGE_PAD, peer.pid) && visible) {
+            // piano-osk answers in milliseconds, if it is there.
+            for (int i = 0; i < 25 && loginKeyboardMode() == OSK_MANUAL; ++i) usleep(20000);
+        }
+        const LoginKeyboard keyboard = loginKeyboard();
+        return "{\"ok\":true,\"oskActive\":" + jsonBool(keyboard.active) +
+               ",\"oskAvailable\":" + jsonBool(keyboard.available) +
+               ",\"keyboardCoverAttached\":" + jsonBool(keyboard.hardware) + "}";
+    }
+
     std::lock_guard<std::mutex> lock(gStateMutex);
 
     if (cmd == "ui_begin" || cmd == "ui_ok") {
@@ -317,22 +341,10 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (tripped) {
             // After the answer: authd is in the middle of this very rule.
             std::thread(restoreStockLogin, "the unlock UI did not come up").detach();
+        } else {
+            (void)gPage->stands(OSK_PAGE_PAD, peer.pid);   // it comes up now; a page with another wish says so itself
         }
         return "{\"ok\":true,\"plainPrompt\":" + jsonBool(tripped) + "}";
-    }
-
-    if (cmd == "set_osk_visible") {
-        if (!peer.may.screenControls && !peer.may.root && !peer.may.pianoMonitor && !peer.isConsoleUser) {
-            return errJson("unauthorized");
-        }
-        bool visible = false;
-        (void)json_detail::findJsonBool(req, "visible", visible);
-        const bool active = setLoginWindowOskVisible(visible);
-        const bool present = isLoginTouchKeyboardPresent();
-        const bool cover = isKeyboardCoverAttached();
-        return "{\"ok\":true,\"oskActive\":" + jsonBool(active) +
-               ",\"oskAvailable\":" + jsonBool(present) +
-               ",\"keyboardCoverAttached\":" + jsonBool(cover) + "}";
     }
 
     if (cmd == "sync_display_state") {
@@ -703,6 +715,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         }
         std::string err;
         if (!disableAuthDb(reAuto, err, user)) return errJson("disable_authdb_failed", err);
+        gPage->gone();
         os_log(OS_LOG_DEFAULT, "[piano-unlockd] disable_authdb OK (autoLogin=%d)", (int)reAuto);
         return buildStatusJson();
     }
@@ -795,6 +808,7 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, nullptr);
 
     ensureBaseDir();
+    gPage = new LoginPage;
     gFace = new piano_face::FaceService(faceHooks());
     (new piano_face::FaceWatch(*gFace))->start();
     {

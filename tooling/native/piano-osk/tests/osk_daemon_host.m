@@ -26,8 +26,7 @@
 #define TOUCH_KEYBOARD_APP "/Library/Input Methods/PianoTouchKeyboard.app"
 #define UA "com.apple.universalaccess|"
 #define OWN "com.unixnu.piano|"
-#define AC "com.apple.AssistiveControl|"
-#define LW "com.apple.loginwindow|"
+#define MARK OWN "systemKeyboardTurnedOff"
 #define PINYIN "com.apple.inputmethod.SCIM"
 #undef assert
 #define assert(e) ((e) ? (void)0 : (fprintf(stderr, "osk_daemon_host.m:%d: %s\n", __LINE__, #e), exit(1)))
@@ -35,15 +34,15 @@
 static struct {
     __unsafe_unretained NSString *name;
     uid_t uid;
-    bool locked, switchControl, cover, probing, touchThere, touchShows, running;
-    int panelCalls, refuses, badSyncs;  // so many writes of the switch do nothing, so many synchronizations fail
-    bool lost, slow;  // a write the server never got; the last timer is one of the later ones
+    bool locked, switchControl, cover, probing;
+    int switchReads, switchWrites, refuses, badSyncs;  // of the system keyboard's switch; so many writes do nothing, so many synchronizations fail
     bool denyScreen, denyActivity, denyWakeHid, denyListenAccess;
     bool displayOff, noDisplayService, cgDisplayAsleep, unsealed;
     int screenOpens, screenCloses, wakeOpens, wakeCloses, openWakeDevices, declarations, releases;
     uint64_t nowNs;
     IOHIDValueCallback tip;
-    uint64_t modeState, seenState;
+    uint64_t modeState, pageState;
+    int modePosts;
 } world;
 static NSMutableDictionary<NSString *, id> *prefs;
 static NSMutableArray<NSString *> *writes;
@@ -51,8 +50,7 @@ static NSMutableDictionary<NSNumber *, NSDictionary *> *devices;  // the HID dev
 static NSMutableDictionary<NSString *, NSMutableDictionary *> *sources;
 static NSMutableArray<dispatch_block_t> *later;
 static NSMutableArray<NSNumber *> *iterator;
-static notify_handler_t hostSeenHandler;
-static void (^hostScreenshotHandler)(void);
+static notify_handler_t hostPageHandler;
 static const io_service_t kCover = 1, kDisplay = 2, kRootDomain = 3;
 
 #pragma mark Preferences and Universal Access
@@ -67,24 +65,14 @@ static void setValue(CFStringRef key, CFPropertyListRef value, CFStringRef domai
     prefs[at(key, domain)] = (__bridge id)value;
     [writes addObject:at(key, domain)];
 }
-// While it fails the process reads what it wrote itself; the server never got that.
 static Boolean synchronize(CFStringRef domain) {
-    if (![(__bridge NSString *)domain isEqual:@"com.apple.universalaccess"]) return true;
-    if (world.badSyncs) {
-        --world.badSyncs;
-        world.lost = true;
-        return false;
-    }
-    if (world.lost) {
-        prefs[@UA "virtualKeyboardOnOff"] = @NO;
-        world.running = false;
-    }
-    world.lost = false;
-    return true;
+    if (![(__bridge NSString *)domain isEqual:@"com.apple.universalaccess"] || !world.badSyncs) return true;
+    --world.badSyncs;
+    return false;
 }
 
-static Boolean uaIsEnabled(void) { return [prefs[@UA "virtualKeyboardOnOff"] boolValue]; }
-static Boolean uaIsRunning(void) { return world.running; }
+static bool systemKeyboard(void) { return [prefs[@UA "virtualKeyboardOnOff"] boolValue]; }
+static Boolean uaIsEnabled(void) { ++world.switchReads; return systemKeyboard(); }
 static Boolean uaSwitchControl(void) { return world.switchControl; }
 static int mkbDeviceLockState(CFDictionaryRef options) {
     (void)options;
@@ -92,14 +80,13 @@ static int mkbDeviceLockState(CFDictionaryRef options) {
 }
 // What Apple's function does with its arguments (W-243; the sister port's 486cc9b0).
 static void uaSetEnabled(Boolean enabled, Boolean dwell, Boolean assistiveControl, Boolean dwellToo) {
-    assert(assistiveControl && dwellToo);
-    ++world.panelCalls;
+    assert(assistiveControl && dwellToo && !enabled);
+    ++world.switchWrites;
     if (world.refuses) {
         --world.refuses;
         return;
     }
     setValue(CFSTR("virtualKeyboardOnOff"), enabled ? kCFBooleanTrue : kCFBooleanFalse, CFSTR("com.apple.universalaccess"));
-    world.running = enabled != false;
     const bool change = [prefs[@UA "dwellEnabled"] boolValue] != dwell;
     if (change) setValue(CFSTR("dwellEnabled"), dwell ? kCFBooleanTrue : kCFBooleanFalse, CFSTR("com.apple.universalaccess"));
 }
@@ -107,7 +94,6 @@ static void *openLibrary(const char *path, int mode) { (void)path, (void)mode; r
 static void *symbol(void *library, const char *name) {
     assert(library == &world);
     if (!strcmp(name, "UAVirtualKeyboardIsEnabled")) return (void *)uaIsEnabled;
-    if (!strcmp(name, "_UniversalAccessAssistiveControlIsRunning")) return (void *)uaIsRunning;
     if (!strcmp(name, "UAVirtualKeyboardSetEnabled")) return (void *)uaSetEnabled;
     if (!strcmp(name, "MKBGetDeviceLockState")) return (void *)mkbDeviceLockState;
     assert(!strcmp(name, "UASwitchControlIsEnabled"));
@@ -132,36 +118,34 @@ __unused static OSStatus enableSourceOnly(TISInputSourceRef s) { return setSourc
 __unused static OSStatus disableSource(TISInputSourceRef s) { return setSource(s, kTISPropertyInputSourceIsEnabled, false); }
 static void addSource(NSString *identifier) { sources[identifier] = [@{@"id": identifier} mutableCopy]; }
 
-#pragma mark Darwin notifications and ScreenshotKeys
-
-static void touchKeyboardSeen(void);
+#pragma mark Darwin notifications
 
 static uint32_t hostNotifyCheck(const char *name, int *token) { (void)name; *token = 11; return 0; }
 static uint32_t hostNotifyDispatch(const char *name, int *token, dispatch_queue_t queue, notify_handler_t handler) {
-    (void)name, (void)queue;
+    (void)queue;
+    assert(!world.uid && !strcmp(name, OSK_PAGE_NAME));
     *token = 12;
-    hostSeenHandler = [handler copy];
+    hostPageHandler = [handler copy];
     return 0;
 }
 static uint32_t hostNotifyGetState(int token, uint64_t *state) {
-    *state = (token == 11) ? world.modeState : world.seenState;
+    assert(token == 11 || token == 12);
+    *state = token == 11 ? world.modeState : world.pageState;
     return 0;
 }
+// piano-osk writes its own state and no other.
 static uint32_t hostNotifySetState(int token, uint64_t state) {
     assert(token == 11);
     world.modeState = state;
     return 0;
 }
 static uint32_t hostNotifyPost(const char *name) {
-    (void)name;
-    // When PianoTouchKeyboard is present and shows its window above loginwindow, it answers OSK_ALWAYS with OSK_SEEN_FORMAT.
-    if (world.touchShows && devices[@(1000 + world.uid)] && (world.modeState & OSK_MODE_BITS) == OSK_ALWAYS) {
-        world.seenState = world.modeState;
-        if (hostSeenHandler) dispatch_async(dispatch_get_main_queue(), ^{ hostSeenHandler(12); });
-    }
+    char own[64];
+    snprintf(own, sizeof(own), OSK_MODE_FORMAT, world.uid);
+    assert(!strcmp(name, own));
+    ++world.modePosts;
     return 0;
 }
-static void hostWatchScreenshotKeys(void (^block)(void)) { hostScreenshotHandler = [block copy]; }
 
 #pragma mark The registry
 
@@ -330,7 +314,7 @@ static uid_t userID(void) { return world.uid; }
 static CFDictionaryRef copySession(void) { return CFBridgingRetain(@{@"CGSSessionScreenIsLocked": @(world.locked)}); }
 static void after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t block) {
     (void)queue;
-    world.slow = when > dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC);
+    assert(when > dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
     [later addObject:block];
 }
 
@@ -348,7 +332,6 @@ static void after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t
 #define notify_get_state hostNotifyGetState
 #define notify_set_state hostNotifySetState
 #define notify_post hostNotifyPost
-#define watchScreenshotKeys hostWatchScreenshotKeys
 #define IORegistryEntryCreateCFProperty createProperty
 #define IORegistryEntrySearchCFProperty searchProperty
 #define IORegistryEntryGetRegistryEntryID entryID
@@ -424,9 +407,11 @@ static void deviceGoes(io_service_t entry) {
 }
 static void touchDeviceComes(uid_t uid) { deviceComes(1000 + uid, touchKeyboardDict(uid)); }
 static void touchDeviceGoes(uid_t uid) { deviceGoes(1000 + uid); }
-static void touchKeyboardSeen(void) {
-    world.seenState = world.modeState;
-    if (hostSeenHandler) hostSeenHandler(12);
+// piano-unlockd's word of the page; it stays there for a piano-osk that starts later.
+static void setPage(enum OskPage page) {
+    world.pageState = page;
+    if (hostPageHandler) hostPageHandler(12);
+    pump(0.01);
 }
 static void setCover(bool on) {
     world.probing = false;
@@ -439,18 +424,11 @@ static void setLocked(bool on) {
     lockCallback(NULL, NULL, on ? SCREEN_LOCKED : SCREEN_UNLOCKED, NULL, NULL);
     pump(0.01);
 }
-static bool systemKeyboard(void) { return uaIsEnabled() && world.running; }
 static enum OskMode touchMode(void) { return (enum OskMode)(world.modeState & OSK_MODE_BITS); }
-static bool touchKeyboard(void) { return gTouchDevice != 0 && touchMode() == OSK_AUTO; }
-static bool touchLockKeyboard(void) { return gTouchDevice != 0 && touchMode() == OSK_ALWAYS && world.seenState == world.modeState; }
-
-// The user closes the system's keyboard, or universalaccessd clears its switch and tells nobody.
-static void closeSystemKeyboard(bool tells) {
-    prefs[@UA "virtualKeyboardOnOff"] = @NO;
-    world.running = false;
-    if (!tells) return;
-    uaChangedCallback(NULL, NULL, NULL, NULL, (__bridge CFDictionaryRef)@{@"pid": @1});
-}
+static bool touchKeyboard(void) { return touchMode() == OSK_AUTO; }
+static bool touchLockKeyboard(void) { return touchMode() == OSK_ALWAYS; }
+// Any keyboard on the glass at the login window or on the lock screen.
+static bool anyKeyboard(void) { return systemKeyboard() || (devices[@(1000 + world.uid)] && touchLockKeyboard()); }
 
 static void endSession(void) {
     stopWatchingScreen();
@@ -464,8 +442,8 @@ static void begin(uid_t uid) {
     stopWatchingScreen();
     clearWakeDevices();
     world.uid = uid;
-    world.running = [prefs[@UA "virtualKeyboardOnOff"] boolValue];
-    world.modeState = world.seenState = 0;
+    world.modeState = 0;
+    hostPageHandler = nil;
     gRunning = gLocked = gCoverAttached = gCoverKnown = false;
     gKeybagLocked = true;
     gDisplayOff = gDisplayKnown = gDisplayMarked = false;
@@ -473,20 +451,11 @@ static void begin(uid_t uid) {
     gDisplayService = gDisplayInterest = 0;
     gRootDomainService = gRootDomainInterest = 0;
     gExternalCount = 0;
-    gTouchDevice = 0;
-    gMode = gSeen = 0;
-    gWaiting = gSystemAsked = false;
-    ++gWaitTurn;
+    gMode = -1;
+    gPageToken = NOTIFY_TOKEN_INVALID;
     gWake = (OskWake){0};
-    gSystem = (OskSystem){OSK_LEAVE, true};
-    gTries = 0, gUnconfirmed = gTryDue = false, gActive = true;
-    if (world.touchThere) devices[@(1000 + uid)] = touchKeyboardDict(uid);
-    hostNotifyCheck("", &gModeToken);
-    hostNotifyDispatch("", &gSeenToken, dispatch_get_main_queue(), ^(int token) {
-        hostNotifyGetState(token, &gSeen);
-        if (gRunning) reconcile("touch-keyboard-seen");
-    });
-    hostWatchScreenshotKeys(^{ screenshotKeysPressed(); });
+    gActive = true;
+    openNotifications();
     [iterator addObject:@(kCover)];
     drainCoverIterator(0, false);
     [iterator addObject:@(kDisplay)];
@@ -502,15 +471,14 @@ static void begin(uid_t uid) {
     gRunning = true;
     syncWakeDevices();
     startPolicy();
-    if (atLoginWindow()) settle(15);
+    turnSystemKeyboardOffOnce();
     pump(0.02);
 }
 
-// The switch of the system's keyboard, our own marks and v1.0.0 loginwindow legacy keys: whatever else is written is somebody else's.
+// Our own marks alone, and once the switch of the system's keyboard: whatever else is written is somebody else's.
 static void onlyOurs(void) {
     for (NSString *write in writes)
-        if (![write isEqual:@UA "virtualKeyboardOnOff"] && ![write hasPrefix:@OWN "osk"] &&
-            ![write isEqual:@AC "AccessibilityEnabled"] && ![write isEqual:@LW "accessibilitySettings"]) {
+        if (![write hasPrefix:@OWN "osk"] && ![write isEqual:@MARK] && !([write isEqual:@UA "virtualKeyboardOnOff"] && world.switchWrites)) {
             fprintf(stderr, "%s: an unrelated setting was written: %s\n", world.name.UTF8String, write.UTF8String);
             exit(1);
         }
@@ -518,7 +486,7 @@ static void onlyOurs(void) {
 
 static void fresh(NSString *name) {
     endSession();
-    world = (typeof(world)){.name = name, .touchThere = true, .touchShows = true};
+    world = (typeof(world)){.name = name};
     prefs = [NSMutableDictionary new], writes = [NSMutableArray new], devices = [NSMutableDictionary new], sources = [NSMutableDictionary new];
     later = [NSMutableArray new], iterator = [NSMutableArray new], openWakeByEntry = [NSMutableDictionary new];
     addSource(@PINYIN), addSource(@PINYIN ".ITABC");
@@ -560,25 +528,13 @@ static void rootUserActive(unsigned ms) {
     rootDomainCallback(NULL, kRootDomain, PM_REQUEST_USER_ACTIVE, NULL);
 }
 
-// The timers that run: each once, and what they start after that. How many there were; more than LIMIT is a fault.
-static int runLater(int limit) {
-    int count = 0;
-    for (; later.count; ++count) {
-        assert(count < limit && later.count == 1);  // never two at a time
-        dispatch_block_t next = later.firstObject;
-        [later removeAllObjects];
-        next();
-    }
-    return count;
-}
-
 static void testTouchWake(void) {
     NSDictionary *screen = @{@kIOHIDProductKey: @"Piano Touch Screen (native)", @kIOHIDPrimaryUsagePageKey: @13,
                              @kIOHIDPrimaryUsageKey: @4};
     fresh(@"touch wake at login, including a screen republished during a hold");
     devices[@20] = screen;
     begin(0);
-    assert(world.screenOpens == 1 && !world.declarations && touchLockKeyboard() && !systemKeyboard());
+    assert(world.screenOpens == 1 && !world.declarations && touchLockKeyboard());
     tip(15, true, 0);
     assert(world.declarations == 1 && world.releases == 1);
     tip(32, true, 999);
@@ -609,7 +565,7 @@ static void testTouchWake(void) {
     deviceComes(25, screen);
     tip(15, true, 0);
     setLocked(true);
-    assert(touchLockKeyboard() && !systemKeyboard());
+    assert(touchLockKeyboard());
     [later removeAllObjects];
     tip(15, true, 1000);
     tip(15, false, 1001);
@@ -626,7 +582,7 @@ static void testTouchWake(void) {
     world.denyActivity = false;
     tip(15, false, 2003);
     tip(15, true, 2003);
-    assert(world.declarations == 2 && world.releases == 1 && touchLockKeyboard() && !systemKeyboard());
+    assert(world.declarations == 2 && world.releases == 1 && touchLockKeyboard());
     setLocked(false);
     tip(15, false, 3003);
     tip(15, true, 3003);
@@ -727,6 +683,72 @@ static NSDictionary *bluetoothKeyboard(void) {
              @kIOHIDReportDescriptorKey: [NSData dataWithBytes:keys length:sizeof(keys)]};
 }
 
+// So many seconds pass: every timer there is runs, and none starts another.
+static void timePasses(void) {
+    for (dispatch_block_t next in later.copy) next();
+    [later removeAllObjects];
+    pump(0.01);
+    assert(!later.count);
+}
+
+// W-487: a restart with the touch lock on. The page is up before piano-osk and before PianoTouchKeyboard, and whatever comes or waits, no
+// keyboard of any kind stands on the PIN; only the field for the system password has one.
+static void testUnlockPage(void) {
+    for (int order = 0; order < 2; ++order) {
+        fresh(order ? @"PIN page before piano-osk and PianoTouchKeyboard" : @"PIN page before PianoTouchKeyboard's device");
+        if (order) world.pageState = OSK_PAGE_PAD;
+        world.probing = order;  // nor has the cover reported
+        begin(0);
+        if (!order) setPage(OSK_PAGE_PAD);
+        assert(!anyKeyboard());
+        timePasses();
+        assert(!anyKeyboard());
+        touchDeviceComes(0);
+        timePasses(), timePasses();
+        assert(!anyKeyboard() && touchMode() == OSK_MANUAL && !world.switchWrites);
+        setDisplayPower(false), setDisplayPower(true), lookAgain("wake");
+        touchDeviceGoes(0), touchDeviceComes(0);
+        assert(!anyKeyboard());
+
+        // The system password is chosen, and the PIN again.
+        setPage(OSK_PAGE_PASSWORD);
+        assert(touchLockKeyboard() && anyKeyboard());
+        setPage(OSK_PAGE_PAD);
+        assert(!anyKeyboard());
+        setPage(OSK_PAGE_PASSWORD);
+
+        // The cover, or an external keyboard, types the password.
+        setCover(true);
+        assert(!anyKeyboard() && touchMode() == OSK_HARDWARE);
+        setCover(false);
+        assert(touchLockKeyboard());
+        deviceComes(200, bluetoothKeyboard());
+        assert(!anyKeyboard() && touchMode() == OSK_HARDWARE);
+        deviceGoes(200);
+        assert(touchLockKeyboard());
+
+        // piano-osk starts again beside the password and beside the PIN: the page's word is still there.
+        begin(0);
+        if (order) timePasses();
+        assert(touchLockKeyboard());
+        setPage(OSK_PAGE_PAD);
+        begin(0);
+        timePasses();
+        assert(!anyKeyboard());
+
+        // The page is gone and Apple's login window stands there.
+        setPage(OSK_PAGE_NONE);
+        assert(touchLockKeyboard());
+        onlyOurs();
+    }
+
+    fresh(@"another user's session does not look at the page");
+    world.pageState = OSK_PAGE_PAD;
+    begin(501);
+    setLocked(true);
+    assert(touchLockKeyboard() && !hostPageHandler);
+}
+
 static void testAccessories(void) {
     fresh(@"pen and virtual keyboard, cover and external keyboard");
     const uint8_t button[] = {0x05, 7, 0x19, 0x70, 0x29, 0x70, 0x81, 0};
@@ -748,88 +770,53 @@ static void testAccessories(void) {
                                        @kIOHIDProductIDKey: @20565,
                                        @kIOHIDReportDescriptorKey: bluetoothKeyboard()[@kIOHIDReportDescriptorKey]};
     deviceComes(204, usbDebugKeyboard);
+    touchDeviceComes(501), touchDeviceComes(502);  // ours and another user's: neither is a keyboard beside ours
     setCover(false);  // service present, cover detached
     assert(!gExternalCount && touchKeyboard() && !later.count);
     setCover(true);
-    assert(touchMode() == OSK_MANUAL && !systemKeyboard());
+    assert(touchMode() == OSK_HARDWARE);
     deviceComes(202, bluetoothKeyboard());
     setCover(false);
-    assert(gExternalCount == 1 && touchMode() == OSK_MANUAL && !systemKeyboard());
+    assert(gExternalCount == 1 && touchMode() == OSK_HARDWARE);
     deviceGoes(202);
     assert(!gExternalCount && touchKeyboard() && !later.count);
     setLocked(true);
-    assert(touchLockKeyboard() && !systemKeyboard());
+    assert(touchLockKeyboard());
     onlyOurs();
 }
 
-static void testDesktop(bool dwell) {
-    fresh(dwell ? @"desktop, the user clicks by resting the pointer" : @"desktop");
-    if (dwell) prefs[@UA "dwellEnabled"] = @YES;
+static void testDesktop(void) {
+    fresh(@"desktop and its lock screen");
     begin(501);
-    assert(touchKeyboard() && !systemKeyboard());
-
+    assert(touchKeyboard() && world.modePosts == 1);
+    setCover(false), lookAgain("wake");
+    assert(world.modePosts == 1);  // nothing new, nothing said
     setCover(true);
-    assert(touchMode() == OSK_MANUAL && !systemKeyboard());
+    assert(touchMode() == OSK_HARDWARE);
     setCover(false);
-    assert(touchKeyboard() && !systemKeyboard());
-
-    deviceComes(200, bluetoothKeyboard());
-    assert(touchMode() == OSK_MANUAL);
-    deviceGoes(200);
-    assert(touchKeyboard());
     deviceComes(201, @{@kIOHIDReportDescriptorKey: bluetoothKeyboard()[@kIOHIDReportDescriptorKey],
                        @kIOHIDTransportKey: @"Bluetooth Low Energy", @kIOHIDPrimaryUsagePageKey: @13, @kIOHIDPrimaryUsageKey: @2,
                        @kIOHIDDeviceUsagePairsKey: @[@{@kIOHIDDeviceUsagePageKey: @1, @kIOHIDDeviceUsageKey: @6}]});
     deviceComes(202, @{@kIOHIDReportDescriptorKey: bluetoothKeyboard()[@kIOHIDReportDescriptorKey],
                        @kIOHIDTransportKey: @"USB", @kIOHIDBuiltInKey: @YES, @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @6});
     assert(touchKeyboard() && gExternalCount == 0);
-    assert(world.panelCalls == 0);
 
-    // Lock screen: PianoTouchKeyboard shows at top (OSK_ALWAYS), never touching Universal Access!
+    // Locked, with PianoTouchKeyboard there or not: ours is asked for and nothing else, however long it takes.
     setLocked(true);
-    assert(touchLockKeyboard() && !systemKeyboard() && world.panelCalls == 0);
-    [later removeAllObjects];
+    assert(touchLockKeyboard() && !later.count);
     setCover(true);
-    assert(touchMode() == OSK_MANUAL && !systemKeyboard());
+    assert(touchMode() == OSK_HARDWARE);
     setCover(false);
-    assert(touchLockKeyboard() && !systemKeyboard() && world.panelCalls == 0);
-    [later removeAllObjects];
-
-    // If PianoTouchKeyboard fails to show on the lock screen (5 s timeout), Accessibility Keyboard takes over and preserves dwellEnabled.
-    world.touchShows = false;
-    setCover(true), setCover(false);
-    assert(!systemKeyboard() && later.count == 1);  // waiting 5 s before opening black keyboard
-    assert(runLater(1) == 1 && systemKeyboard());
-    closeSystemKeyboard(true);
-    assert(systemKeyboard());
-    // And Power + Volume-Down toggles even when PianoTouchKeyboard is working.
-    world.touchShows = true;
-    touchKeyboardSeen();
-    assert(!systemKeyboard() && touchLockKeyboard());
-    hostScreenshotHandler();
-    assert(systemKeyboard() && touchMode() == OSK_MANUAL);
-    hostScreenshotHandler();
-    assert(!systemKeyboard() && touchLockKeyboard());
-    [later removeAllObjects];
-
+    assert(touchLockKeyboard());
     setLocked(false);
-    assert(!systemKeyboard() && touchKeyboard());
-    // Screenshot keys on unlocked desktop do NOT toggle Accessibility Keyboard.
-    hostScreenshotHandler();
-    assert(!systemKeyboard() && touchKeyboard());
+    assert(touchKeyboard());
 
-    // The user opens the system's keyboard beside ours: theirs to close.
-    prefs[@UA "virtualKeyboardOnOff"] = @YES;
-    world.running = true;
-    uaChangedCallback(NULL, NULL, NULL, NULL, NULL);
-    assert(systemKeyboard());
-
-    // Next login with lingering v1.0.0 virtualKeyboardOnOff=YES: cleaned up immediately at startup!
-    endSession();
-    prefs[@UA "virtualKeyboardOnOff"] = @YES;
-    begin(501);
-    assert(touchKeyboard() && !systemKeyboard());
-    assert([prefs[@UA "dwellEnabled"] boolValue] == dwell);
+    // Switch Control draws a keyboard of its own.
+    world.switchControl = true;
+    lookAgain("wake");
+    assert(touchMode() == OSK_MANUAL);
+    setLocked(true);
+    assert(touchMode() == OSK_MANUAL && !world.switchWrites);
     onlyOurs();
 }
 
@@ -843,417 +830,147 @@ static void testInputSources(void) {
         setCover(true), setCover(false);
         assert(touchKeyboard());
         for (int i = 0; i < 2; ++i) assert([sources[pinyin[i]][(__bridge id)kTISPropertyInputSourceIsEnabled] boolValue] == has);
-        assert(!prefs[@OWN "oskPinyinProvisioned"]);
         onlyOurs();
     }
 }
 
-static void testLoginWindow(bool cover) {
-    fresh(cover ? @"login window, cover on" : @"login window, PianoTouchKeyboard above loginwindow");
-    world.cover = cover;
-    prefs[@UA "dwellEnabled"] = @YES;
+static void testLoginWindow(void) {
+    fresh(@"Apple's own login window");
     begin(0);
-    assert(!systemKeyboard() && world.panelCalls == 0);
-    assert(cover ? touchMode() == OSK_MANUAL : touchLockKeyboard());
+    assert(touchLockKeyboard() && !later.count);  // asked for before it is there: it reads that when it starts
+    touchDeviceComes(0), touchDeviceGoes(0), touchDeviceComes(0);
+    assert(touchLockKeyboard() && !later.count);
+    setCover(true);
+    assert(touchMode() == OSK_HARDWARE);
     onlyOurs();
-
-    // Fallback when PianoTouchKeyboard is absent at loginwindow: after 5 s wait, system keyboard turns on and settle(15) guards it.
-    fresh(cover ? @"login window fallback, cover on" : @"login window fallback without PianoTouchKeyboard");
-    world.cover = cover;
-    world.touchThere = false;
-    prefs[@UA "dwellEnabled"] = @YES;
-    begin(0);
-    assert(!systemKeyboard());
-    if (!cover) {
-        // later[0] is the 5 s waitForAnswers timer; later[1] is settle(15).
-        assert(later.count == 2);
-        dispatch_block_t wait5s = later.firstObject;
-        [later removeObjectAtIndex:0];
-        wait5s();
-    }
-    assert(systemKeyboard() == !cover);
-    closeSystemKeyboard(true);
-    assert(systemKeyboard() == !cover);
-    int looks = 0;
-    for (; later.count; ++looks) {
-        assert(looks < 15 && later.count == 1);
-        dispatch_block_t look = later.firstObject;
-        [later removeAllObjects];
-        closeSystemKeyboard(false);
-        look();
-        assert(systemKeyboard() == !cover);
-    }
-    assert(looks == 15);
-    setCover(!cover);
-    assert(systemKeyboard() == cover);
-    assert([prefs[@UA "dwellEnabled"] boolValue]);
-    onlyOurs();
-}
-
-static void testCoverProbe(void) {
-    fresh(@"attached before desktop startup");
-    world.cover = true;
-    begin(501);
-    assert(touchMode() == OSK_MANUAL && !systemKeyboard());
-    setCover(false);
-    assert(touchKeyboard());
 
     for (int answer = 0; answer < 3; ++answer) {
-        fresh(@"waiting for first cover report");
+        fresh(@"waiting for the first cover report");
         world.probing = true;
         begin(0);
-        // While probing cover, touch keyboard stays in OSK_MANUAL and zero UA writes occur when already off.
-        assert(!gCoverKnown && touchMode() == OSK_MANUAL && !world.panelCalls && later.count == 2);
-        dispatch_block_t timeout = later.firstObject;
-        [later removeObjectAtIndex:0];
+        assert(!gCoverKnown && touchMode() == OSK_MANUAL && later.count == 1);
         if (answer < 2) {
             setCover(answer);
-            assert(gCoverKnown && !systemKeyboard());
-            assert(answer ? touchMode() == OSK_MANUAL : touchLockKeyboard());
+            assert(gCoverKnown && touchMode() == (answer ? OSK_HARDWARE : OSK_ALWAYS));
         }
-        timeout();
-        assert(gCoverKnown && !systemKeyboard());
-        assert(answer == 1 ? touchMode() == OSK_MANUAL : touchLockKeyboard());
-        if (answer == 1) assert(!world.panelCalls);
+        timePasses();
+        assert(gCoverKnown && touchMode() == (answer == 1 ? OSK_HARDWARE : OSK_ALWAYS));
         setCover(true);
-        assert(touchMode() == OSK_MANUAL && !systemKeyboard());
+        assert(touchMode() == OSK_HARDWARE);
     }
-}
-
-static void testFailures(void) {
-    fresh(@"the touch keyboard is not there after 5 s");
-    world.touchThere = false;
-    begin(501);
-    assert(!systemKeyboard() && later.count == 1);  // waits 5 s first
-    assert(runLater(1) == 1 && systemKeyboard());
-    touchDeviceComes(501);
-    assert(!systemKeyboard() && touchKeyboard() && !later.count);
-    onlyOurs();
-
-    fresh(@"the touch keyboard dies, and PianoHelper starts it again");
-    begin(501);
-    touchDeviceGoes(501);
-    assert(systemKeyboard());
-    touchDeviceComes(501);
-    assert(!systemKeyboard() && touchKeyboard());
-    onlyOurs();
-
-    fresh(@"AssistiveControl setting on without its process, or lingering process without setting");
-    world.touchThere = false;
-    prefs[@UA "virtualKeyboardOnOff"] = @YES;
-    begin(501);
-    world.running = false;  // setting is YES, process died
-    assert(runLater(1) == 1 && systemKeyboard() && world.running);
-    // Now touch keyboard arrives while process lingers with setting NO: stopped cleanly.
-    prefs[@UA "virtualKeyboardOnOff"] = @NO;
-    world.running = true;
-    touchDeviceComes(501);
-    assert(!systemKeyboard() && !world.running && touchKeyboard());
-    onlyOurs();
-
-    fresh(@"Switch Control");
-    world.switchControl = true;
-    prefs[@UA "virtualKeyboardOnOff"] = @YES;
-    begin(501);
-    setCover(true), setCover(false);
-    assert(systemKeyboard() && touchMode() == OSK_MANUAL);
-}
-
-// COUNT tries one after the other that all fail. EITHER: the timer may be from before the last event.
-enum Pace { EITHER, QUICK, SLOW };
-static void runTries(int count, enum Pace pace) {
-    for (int i = 0; i < count; ++i) {
-        assert(later.count == 1 && !systemKeyboard());
-        assert(pace == EITHER || world.slow == (pace == SLOW));
-        dispatch_block_t next = later.firstObject;
-        [later removeAllObjects];
-        next();
-    }
-}
-
-static void expireWait(void) {
-    assert(later.count >= 1);
-    dispatch_block_t wait5s = later.firstObject;
-    [later removeObjectAtIndex:0];
-    wait5s();
-}
-
-// Universal Access does not take the first writes: the fallback keyboard is there, or gone, with one of the next, and then no timer runs.
-static void testRefused(void) {
-    fresh(@"lock screen fallback, the switch refused");
-    world.touchShows = false;
-    begin(501);
-    assert(touchKeyboard() && !later.count);
-    setLocked(true);
-    world.refuses = 1;
-    assert(later.count == 1);  // 5 s wait for touch keyboard to show
-    expireWait();
-    assert(!systemKeyboard() && later.count == 1);  // refused: retry scheduled
-    assert(runLater(1) == 1 && systemKeyboard());
-    // The same on the way off.
-    world.refuses = 2;
-    setLocked(false);
-    assert(systemKeyboard() && touchKeyboard());
-    assert(runLater(2) == 2 && !systemKeyboard());
-    // Then the user's to open.
-    prefs[@UA "virtualKeyboardOnOff"] = @YES;
-    world.running = true;
-    uaChangedCallback(NULL, NULL, NULL, NULL, NULL);
-    assert(systemKeyboard() && !later.count);
-    prefs[@UA "virtualKeyboardOnOff"] = @NO;
-    world.running = false;
-
-    // Refused five times and then taken without a word.
-    setLocked(true);
-    world.refuses = 5;
-    expireWait();
-    runTries(4, QUICK);
-    assert(!world.refuses && !systemKeyboard() && later.count == 1);
-    assert(runLater(1) == 1 && systemKeyboard());
-    // Off is tried four times and then waits for the next event.
-    world.refuses = 1000;
-    setLocked(false);
-    assert(runLater(4) == 4 && systemKeyboard());
-    world.refuses = 0;
-    uaChangedCallback(NULL, NULL, NULL, NULL, NULL);
-    assert(!systemKeyboard() && !later.count);
-    // Refused for long: tried on, less often, one at a time.
-    setLocked(true);
-    world.refuses = 1000;
-    expireWait();
-    runTries(4, QUICK), runTries(30, SLOW);
-    uaChangedCallback(NULL, NULL, NULL, NULL, NULL);
-    runTries(1, SLOW), runTries(3, QUICK), runTries(1, SLOW);
-    world.refuses = 0;
-    setCover(true);
-    assert(runLater(1) == 1 && !systemKeyboard());
-    world.refuses = 1000;
-    setCover(false);
-    expireWait();
-    runTries(6, EITHER);
-    world.refuses = 0;
-    setLocked(false);
-    assert(runLater(1) == 1 && !systemKeyboard() && touchKeyboard());
-    setLocked(true);
-    world.refuses = 1;
-    expireWait();
-    assert(runLater(1) == 1 && systemKeyboard());
-    // Unlocked before the next try: the keyboard is not wanted any more, and the try writes nothing.
-    world.refuses = 1;
-    closeSystemKeyboard(true);
-    assert(!systemKeyboard() && later.count == 1);
-    setLocked(false);
-    const int before = world.panelCalls;
-    assert(runLater(1) == 1 && world.panelCalls == before && !systemKeyboard());
-    onlyOurs();
-
-    fresh(@"login window fallback, the switch refused");
-    world.touchThere = false;
-    begin(0);
-    assert(!systemKeyboard() && later.count == 2);  // 5 s wait + settle
-    world.refuses = 1;
-    dispatch_block_t waitLogin = later.firstObject;
-    [later removeObjectAtIndex:0];
-    waitLogin();
-    assert(!systemKeyboard() && later.count == 2);  // settle + retry
-    dispatch_block_t again = later.lastObject;
-    [later removeLastObject];
-    again();
-    assert(systemKeyboard() && later.count == 1);
-    assert(runLater(15) == 15);
-    world.refuses = 1;
-    setCover(true);
-    assert(systemKeyboard() && runLater(1) == 1 && !systemKeyboard());
-    world.refuses = 1;
-    setCover(false);
-    assert(!systemKeyboard() && runLater(1) == 1 && systemKeyboard());
-    setCover(true);
-    world.refuses = 5;
-    setCover(false);
-    runTries(4, QUICK);
-    assert(!systemKeyboard() && runLater(1) == 1 && systemKeyboard());
-    onlyOurs();
-
-    fresh(@"lock screen fallback, the preferences' server does not answer");
-    begin(501);
-    setLocked(true);
-    [later removeAllObjects];
-    world.badSyncs = 2;
-    hostScreenshotHandler();
-    assert(!world.badSyncs && later.count == 1);
-    assert(runLater(1) == 1 && systemKeyboard() && !world.lost);
-    onlyOurs();
 }
 
 // Waking and the session's turn look at everything again; a session behind another one's does nothing.
 static void testLookAgain(void) {
     fresh(@"awake, before the word of the lock");
-    world.touchThere = false;
     begin(501);
-    assert(runLater(1) == 1 && systemKeyboard());  // fallback active without touchDevice
     setCover(true);
-    assert(!systemKeyboard());
     world.cover = false;
     world.locked = true;
     lookAgain("wake");
-    assert(touchMode() == OSK_ALWAYS && systemKeyboard() && !later.count);
-    prefs[@UA "virtualKeyboardOnOff"] = @NO;
-    world.running = false;
-    world.refuses = 1;
-    lookAgain("wake");
-    assert(!systemKeyboard() && later.count == 1);
-    world.cover = true;
-    lookAgain("wake");
-    assert(runLater(1) == 1 && !systemKeyboard());
-    world.cover = false;
+    assert(touchLockKeyboard());
     // The lock's end is its own notice's.
     world.locked = false;
-    touchDeviceComes(501);
-    world.touchShows = false;
     lookAgain("wake");
-    assert(touchMode() == OSK_ALWAYS);
-    [later removeAllObjects];
+    assert(touchLockKeyboard());
     setLocked(false);
-    assert(!systemKeyboard() && touchKeyboard() && !later.count);
-    onlyOurs();
+    assert(touchKeyboard());
 
-    fresh(@"another user's turn while the switch is refused");
+    fresh(@"another user's turn");
     begin(501);
-    world.refuses = 1000;
-    setLocked(true);
-    [later removeAllObjects];
-    hostScreenshotHandler();
-    runTries(5, EITHER);
     sessionActive(false);
-    const int calls = world.panelCalls;
-    const uint64_t modeBefore = world.modeState;
-    world.refuses = 0;
-    assert(runLater(1) == 1);
-    setCover(true), setCover(false), setLocked(true), uaChangedCallback(NULL, NULL, NULL, NULL, NULL);
-    assert(world.panelCalls == calls && world.modeState == modeBefore && !systemKeyboard() && !later.count);
+    const int posts = world.modePosts;
+    setCover(true), setCover(false), setLocked(true);
+    assert(world.modePosts == posts && touchKeyboard());
     sessionActive(true);
-    assert(touchLockKeyboard() && !systemKeyboard());
-    [later removeAllObjects];
+    assert(touchLockKeyboard());
     setLocked(false);
-    prefs[@UA "virtualKeyboardOnOff"] = @YES;
-    world.running = true;
-    sessionActive(false), sessionActive(true);
-    assert(systemKeyboard() && touchKeyboard());
+    assert(touchKeyboard());
     onlyOurs();
 }
 
-static void testTwoUsers(void) {
-    fresh(@"two users");
-    world.touchThere = false;
-    devices[@1501] = touchKeyboardDict(501);  // another user's PianoTouchKeyboard is in IORegistry, not ours
-    begin(502);
-    assert(gExternalCount == 0 && gTouchDevice == 0 && !systemKeyboard());
-    assert(runLater(1) == 1 && systemKeyboard());  // 502 gets fallback until 502's own touch keyboard starts
-    touchDeviceComes(502);
-    assert(gTouchDevice == 1502 && touchKeyboard() && !systemKeyboard());
-    setCover(true);
-    assert(touchMode() == OSK_MANUAL);
-    setCover(false);
-    deviceGoes(1501);  // loss of the other session's device is irrelevant
-    assert(touchKeyboard() && !systemKeyboard());
-    onlyOurs();
-}
-
-// The earlier watcher's marks and lingering v1.0.0 Accessibility Keyboard flags go; dwellEnabled stays as it is.
-static void testOldMarks(void) {
+// What earlier versions left: their marks go at each start, the system keyboard goes off once, and then its switch is the user's.
+static void testLeftovers(void) {
     static NSString *const old[] = {@"oskSessionProvisioned", @"oskLoginWindowProvisioned", @"oskLoginWindowUnavailable", @"oskPinyinProvisioned",
                                     @"oskAutoToggle", @"oskFloatingButton", @"oskLegacyRestart"};
     for (int run = 0; run < 4; ++run) {
         const uid_t uid = run & 1 ? 501 : 0;
         const bool dwell = !(run & 2);
-        fresh([NSString stringWithFormat:@"after v1.0.0 and earlier watcher, %s, clicking by resting %s", uid ? "desktop" : "login window", dwell ? "on" : "off"]);
+        fresh([NSString stringWithFormat:@"the system keyboard left on, %s, clicking by resting %s", uid ? "desktop" : "login window", dwell ? "on" : "off"]);
         for (size_t i = 0; i < sizeof(old) / sizeof(*old); ++i) prefs[[@OWN stringByAppendingString:old[i]]] = @YES;
         prefs[@UA "dwellEnabled"] = @(dwell);
-        // Simulate lingering v1.0.0 Accessibility Keyboard settings at upgrade!
         prefs[@UA "virtualKeyboardOnOff"] = @YES;
-        if (!uid) {
-            prefs[@AC "AccessibilityEnabled"] = @YES;
-            prefs[@LW "accessibilitySettings"] = @{@"virtualKeyboardOnOff": @YES};
-        }
+        // Refused, and then an answer that did not come from the preferences' server: no mark, and no second try before the next start.
+        world.refuses = 1;
         begin(uid);
-        assert([prefs[@UA "dwellEnabled"] boolValue] == dwell && !systemKeyboard());
-        if (!uid) {
-            assert(!prefs[@AC "AccessibilityEnabled"] && !prefs[@LW "accessibilitySettings"]);
-            assert(touchLockKeyboard());
-        } else {
-            assert(touchKeyboard());
-        }
+        assert(world.switchWrites == 1 && systemKeyboard() && !prefs[@MARK] && !later.count);
+        world.badSyncs = 2;
+        begin(uid);
+        assert(world.switchWrites == 2 && !prefs[@MARK]);
+        begin(uid);
+        assert(!systemKeyboard() && [prefs[@MARK] boolValue] && [prefs[@UA "dwellEnabled"] boolValue] == dwell);
         for (size_t i = 0; i < sizeof(old) / sizeof(*old); ++i) assert(!prefs[[@OWN stringByAppendingString:old[i]]]);
-        setCover(true), setCover(false);
-        assert([prefs[@UA "dwellEnabled"] boolValue] == dwell);
+        assert(touchMode() == (uid ? OSK_AUTO : OSK_ALWAYS));
         onlyOurs();
-        // The next start finds nothing to write.
-        endSession();
+        // The user turns it on. Neither a start nor anything that happens looks at it again.
+        prefs[@UA "virtualKeyboardOnOff"] = @YES;
+        world.switchReads = world.switchWrites = 0;
         [writes removeAllObjects];
         begin(uid);
-        assert(writes.count == 0);
+        setLocked(true), setCover(true), setCover(false), lookAgain("wake"), setLocked(false);
+        setDisplayPower(false), setDisplayPower(true);
+        assert(systemKeyboard() && !world.switchReads && !world.switchWrites && !writes.count);
     }
+
+    fresh(@"an account that never had it: the mark alone");
+    begin(501);
+    assert(!world.switchWrites && [prefs[@MARK] boolValue]);
+
+    fresh(@"Switch Control, whose process draws both, keeps it");
+    world.switchControl = true;
+    prefs[@UA "virtualKeyboardOnOff"] = @YES;
+    begin(501);
+    assert(systemKeyboard() && !world.switchWrites && !prefs[@MARK]);
 }
 
 static void testDarkAndGraceLock(void) {
-    fresh(@"display-dim grace lock never raises any keyboard, and dark lock never pre-spawns behind a dark panel");
-    world.touchThere = false;  // even without PianoTouchKeyboard, fallback AssistiveControl must NOT pre-spawn while dark or in grace dim
+    fresh(@"no keyboard behind a dark panel, nor in the display-dim grace period");
     begin(501);
-    assert(runLater(1) == 1 && systemKeyboard());  // desktop fallback on
-    touchDeviceComes(501);
-    assert(touchKeyboard() && !systemKeyboard());
-    const int baseCalls = world.panelCalls;
-
-    // 1. Screen dims/sleeps within the 5-minute ask-for-password grace window (keybag stays unlocked).
+    // The screen sleeps within the ask-for-password grace window: the keybag stays unlocked.
     world.unsealed = true;
     setDisplayPower(false);
     setLocked(true);
-    assert(touchMode() == OSK_MANUAL && !systemKeyboard() && world.panelCalls == baseCalls);
+    assert(touchMode() == OSK_MANUAL);
     setDisplayPower(true);
-    assert(touchMode() == OSK_MANUAL && !systemKeyboard() && world.panelCalls == baseCalls);
+    assert(touchMode() == OSK_MANUAL);
     setLocked(false);
-    assert(touchKeyboard() && !systemKeyboard() && world.panelCalls == baseCalls);
-
-    // 2. Sleeping past the grace window locks the keybag in the dark: neither keyboard opens while dark;
-    // when lit, PianoTouchKeyboard opens at top (OSK_ALWAYS), and without it AssistiveControl opens only once lit
-    // and closes as soon as the keybag unlocks.
-    touchDeviceGoes(501);
-    assert(systemKeyboard());
-    const int beforeDark = world.panelCalls;
-    world.unsealed = true;
-    setDisplayPower(false);  // turns off fallback behind dark panel!
-    assert(!systemKeyboard() && world.panelCalls == beforeDark + 1);
+    assert(touchKeyboard());
+    // Past it the keybag locks in the dark: up when lit, and gone as soon as it unlocks.
+    setDisplayPower(false);
     setLocked(true);
     world.unsealed = false;
     keybagCallback(NULL, NULL, KEYBAG_LOCK_STATUS, NULL, NULL);
-    assert(!systemKeyboard() && world.panelCalls == beforeDark + 1);
+    assert(touchMode() == OSK_MANUAL);
     setDisplayPower(true);
-    assert(!systemKeyboard() && later.count == 1);  // 5 s wait on display-on
-    assert(runLater(1) == 1 && systemKeyboard());
+    assert(touchLockKeyboard());
     world.unsealed = true;
     keybagCallback(NULL, NULL, KEYBAG_LOCK_STATUS, NULL, NULL);
-    assert(!systemKeyboard());
+    assert(touchMode() == OSK_MANUAL);
     setLocked(false);
-    touchDeviceComes(501);
-    assert(touchKeyboard() && !systemKeyboard() && !later.count);
-    onlyOurs();
+    assert(touchKeyboard() && !later.count);
 }
 
 int main(void) {
     @autoreleasepool {
-        assert(loadUaBackend());
+        loadQuestions();
+        assert(gSwitchControlEnabled && gDeviceLockState);
+        testUnlockPage();
         testAccessories();
-        testDesktop(false);
-        testDesktop(true);
+        testDesktop();
         testInputSources();
-        testLoginWindow(false);
-        testLoginWindow(true);
-        testCoverProbe();
-        testFailures();
-        testRefused();
+        testLoginWindow();
         testLookAgain();
-        testTwoUsers();
-        testOldMarks();
+        testLeftovers();
         testTouchWake();
         testInputWake();
         testDarkAndGraceLock();

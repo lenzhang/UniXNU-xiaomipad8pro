@@ -8,6 +8,7 @@
 #   2. Swift real-source policy, 3200x2136 Retina touch-geometry & PIN slide tests; the real view with a pointer on its PIN pad
 #      (run-unlock-host.sh PICTURE.png also writes the pad with a half drawn line)
 #   3. Hermetic < 1s emergency recovery test of restore_authdb.sh (pristine backup + synthesized fallback)
+#   1d. The page's word to piano-osk, held through starts, ends and crashes
 #   1c. Face unlock: decisions, limits, callers, storage and the service with a fake camera (ASan/UBSan and TSan), the camera's picture formats
 #   4. Full arm64e build + strict codesign verification + symbol & policy audit
 
@@ -50,6 +51,11 @@ xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 -g -Wall -Wextra -Werror -m
   "$TESTS_DIR/plugin_host_test.mm" "$UNLOCK_DIR/Plugin/PianoUnlockMechanism.mm" \
   -framework Cocoa -framework Security -o "$TMP/plugin_host_test"
 "$TMP/plugin_host_test"
+
+# 1d. The page's word to piano-osk
+xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$UNLOCK_DIR" "$TESTS_DIR/page_host_test.mm" -framework Foundation -o "$TMP/page_host_test"
+"$TMP/page_host_test"
 
 # 1c. Face unlock. Each case has its own folder: the fake camera is told its scene by a file beside it. They run beside the rest.
 FACE="$UNLOCK_DIR/Face"
@@ -281,6 +287,7 @@ done
 for runtime_file in \
   "$UNLOCK_DIR/PianoUnlockClient.h" \
   "$UNLOCK_DIR/PianoUnlockCore.h" \
+  "$UNLOCK_DIR/PianoUnlockPage.h" \
   "$UNLOCK_DIR/PianoUnlockSystem.h" \
   "$UNLOCK_DIR/piano-unlockd.mm" \
   "$UNLOCK_DIR/piano-unlock-ctl.mm" \

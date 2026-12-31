@@ -1281,7 +1281,6 @@ struct PeerRights {
     bool root = false;
     bool lockScreen = false;      // SecurityAgentHelper: receives decrypted macOS password for AuthorizationContext
     bool pianoMonitor = false;    // PianoMonitor.app: may enroll/toggle when accompanied by verified macOS password
-    bool screenControls = false;  // system accounts (<500): lockscreen OSK visibility & display alignment
 };
 
 inline PeerRights peerRights(uint32_t uid, const std::string &program) {
@@ -1295,7 +1294,6 @@ inline PeerRights peerRights(uint32_t uid, const std::string &program) {
                    (program.find("SecurityAgent") != std::string::npos ||
                     program.find("authorizationhost") != std::string::npos);
     r.pianoMonitor = (program == kMonitorProgram);
-    r.screenControls = ofSystem;
     return r;
 }
 

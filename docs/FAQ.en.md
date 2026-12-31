@@ -54,8 +54,8 @@ To swap Command and Option, open System Settings → Keyboard → Keyboard Short
 
 ## How do I type and take a screenshot without a keyboard
 
-Tap a text field with a finger or the pen and the on-screen keyboard (`PianoTouchKeyboard`) rises; on the lock screen and at the login window it is always there, at the top of the screen. A click with a mouse does not raise it, and the keyboard icon in the menu bar opens or hides it at any time. In landscape, hold the hide key at the bottom right to split the keyboard into two thumb halves, and hold it again to join them.
+Tap a text field with a finger or the pen and the on-screen keyboard (`PianoTouchKeyboard`) rises; on the lock screen and at the login window it is always there, at the top of the screen (not on the touch lock's page for the PIN or the pattern, where "使用系统密码", the system password, brings it). A click with a mouse does not raise it, and the keyboard icon in the menu bar opens or hides it at any time. In landscape, hold the hide key at the bottom right to split the keyboard into two thumb halves, and hold it again to join them.
 
 Press the power key and the volume-down key beside it together, briefly, for a picture of the whole screen, as ⇧⌘3 does.
 
-If the keyboard on the lock screen or at the login window does not show or does not respond, press the same two keys to get the system's own Accessibility Keyboard instead, and once more to switch back to `PianoTouchKeyboard`.
+The system's own Accessibility Keyboard is up to you: on the desktop in System Settings → Accessibility → Keyboard, at the login window in its accessibility menu.

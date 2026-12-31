@@ -12,10 +12,11 @@ Updates ported from yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, Copyrigh
 yzddMr6 and contributors):
   292fbeccce2211fc42d32bde9c6d43f68ad249a2  double-tapped latched modifier sends release before second press
   fe3b8042a2db45cd47290db3f3e84b2ada8d09dd  one on-screen keyboard for desktop, login window and lock screen
-                                            (SkyLight space level 400, OskMode/OskRise, 5 s fallback to AssistiveControl)
+                                            (SkyLight space level 400, OskMode/OskRise; its fallback to
+                                            AssistiveControl was taken out again)
   ca2a842a7e95b34d5a38b721ca2fb94912dadadf  landscape split thumb mode (6|7, T|Y, G|H, B|N) on hold of hide key,
                                             adapted to Piano's 62-quarter frosted TouchBoard.m and accented forms
-  99d2b9a1c38a434be5ad628b9edae93be050b299  ScreenshotKeys.h, touch_shortcut (⇧⌘3 unlocked) and login/lock fallback toggle
+  99d2b9a1c38a434be5ad628b9edae93be050b299  ScreenshotKeys.h and touch_shortcut (⇧⌘3 unlocked)
 
   TouchKeys.h, tests/touch_keys.cpp   the rows in an iPad's arrangement; split thumb halves;
                                       keys typed for the user (touch_type, touch_shortcut);
@@ -30,8 +31,8 @@ yzddMr6 and contributors):
                                       display-off, keybag grace-shield, USB debug keyboard
                                       exclusion and hardware wake policies preserved
   piano-osk.m                         from erhai-osk.m: this tablet's cover driver, hardware
-                                      wake listeners, dwellEnabled preservation, settle check
-                                      at the login window and legacy mark retirement
+                                      wake listeners, the unlock page's word and legacy mark
+                                      retirement
 
 TouchFocus.h, TouchHands.h, TouchLayout.h, build.sh and the other tests are this
 project's. The look follows an iPad's keyboard as anyone sees it; no artwork, picture

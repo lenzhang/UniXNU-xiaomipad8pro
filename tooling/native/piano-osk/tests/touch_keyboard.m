@@ -106,12 +106,10 @@ static void (^hostTouchMonitor)(void);
 static void (^hostMouseMonitor)(NSEvent *);
 static void (^hostScreenshotMonitor)(void);
 static void hostWatchScreenshotKeys(void (^block)(void)) { hostScreenshotMonitor = [block copy]; }
-static uint64_t hostModeState, hostSeenState, hostUserModeState, hostSetModeState;
-static unsigned hostSeenPosts;
+static uint64_t hostModeState, hostUserModeState, hostSetModeState;
 static void (^hostModeBlock)(int);
 static void (^hostUserModeBlock)(int);
 static void (^hostSetModeBlock)(int);
-static uint32_t hostNotifyCheck(const char *name, int *token) { (void)name; *token = 1; return 0; }
 static uint32_t hostNotifyDispatch(const char *name, int *token, dispatch_queue_t q, notify_handler_t block) {
     (void)q;
     if (name && strcmp(name, "com.unixnu.piano-osk.mode") == 0) {
@@ -129,15 +127,12 @@ static uint32_t hostNotifyDispatch(const char *name, int *token, dispatch_queue_
     return 0;
 }
 static uint32_t hostNotifyGetState(int token, uint64_t *state) {
-    *state = (token == 2) ? hostModeState : (token == 3 ? hostUserModeState : (token == 4 ? hostSetModeState : hostSeenState));
+    *state = (token == 2) ? hostModeState : (token == 3 ? hostUserModeState : hostSetModeState);
     return 0;
 }
-static uint32_t hostNotifySetState(int token, uint64_t state) { assert(token == 1); hostSeenState = state; return 0; }
-static uint32_t hostNotifyPost(const char *name) { (void)name; ++hostSeenPosts; return 0; }
-static NSArray *hostWindows;
 static CFArrayRef hostCopyWindowInfo(CGWindowListOption option, CGWindowID relativeTo) {
     (void)option, (void)relativeTo;
-    return CFBridgingRetain(hostWindows ?: @[]);
+    return CFBridgingRetain(@[]);
 }
 
 @interface NSEvent (NoMonitor)
@@ -160,11 +155,8 @@ static CFArrayRef hostCopyWindowInfo(CGWindowListOption option, CGWindowID relat
 #define TISEnableInputSourceWithOptions hostEnableInputSourceWithOptions
 #define TISSelectInputSource hostSelectInputSource
 #define watchScreenshotKeys hostWatchScreenshotKeys
-#define notify_register_check hostNotifyCheck
 #define notify_register_dispatch hostNotifyDispatch
 #define notify_get_state hostNotifyGetState
-#define notify_set_state hostNotifySetState
-#define notify_post hostNotifyPost
 #define CFPreferencesSetAppValue hostCFPrefsSet
 #define CFPreferencesCopyAppValue hostCFPrefsCopy
 #define CFPreferencesGetAppBooleanValue hostCFPrefsGetBool
@@ -383,7 +375,7 @@ static void checkRelease(Keyboard *k) {
     assert(idle(k) && k.handsNow->kind == TOUCH_NO_HOLD && !k.formsNow);
 }
 
-// A lock (beside a physical keyboard in OSK_MANUAL), sleep and another session, each while the window slides and a finger is on a key.
+// A lock (beside a physical keyboard in OSK_HARDWARE), sleep and another session, each while the window slides and a finger is on a key.
 static void testAway(Keyboard *k, NSData *abc) {
     const unsigned a = keyOf(0x04), b = keyOf(0x05);
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
@@ -392,7 +384,7 @@ static void testAway(Keyboard *k, NSData *abc) {
     void (^const back[])(void) = {^{ tell(NSWorkspaceDidWakeNotification); }, ^{ tell(NSWorkspaceSessionDidBecomeActiveNotification); }};
     rightPanelRef = k.allWindows[1];
     for (NSPanel *p in k.allWindows) object_setClass(p, NotedPanel.class);
-    sendMode(OSK_MANUAL);
+    sendMode(OSK_HARDWARE);
     [k toggle];
     for (int way = 0; way < 2; ++way) {
         for (int down = 0; down < 2; ++down) {
@@ -416,7 +408,7 @@ static void testAway(Keyboard *k, NSData *abc) {
             if (down) [k toggle];
         }
     }
-    // In OSK_MANUAL (physical keyboard attached), locking or waking onto a locked screen drops a manually-raised keyboard immediately.
+    // In OSK_HARDWARE (physical keyboard attached), locking or waking onto a locked screen drops a manually-raised keyboard immediately.
     assert(onScreen);
     [k lock];
     assert(!onScreen && !slides(k));
@@ -452,19 +444,14 @@ static void testModesFocusAndScreenshot(Keyboard *k, NSData *abc) {
     // SkyLight space level 400 (> loginwindow lock screen 300) was configured for both panels at startup.
     assert(skyLightLevel == 400 && skyLightWindowCount == 2);
 
-    // 1. OSK_ALWAYS (login window / lock screen): rises automatically at the TOP of the screen, and confirms via OSK_SEEN_FORMAT
-    //    only when panels[0] stands in front of "loginwindow".
-    hostWindows = @[@{(__bridge id)kCGWindowOwnerName: @"loginwindow", (__bridge id)kCGWindowNumber: @999999},
-                    @{(__bridge id)kCGWindowOwnerName: @"PianoTouchKeyboard", (__bridge id)kCGWindowNumber: @(k.window.windowNumber)}];
-    hostSeenPosts = 0;
+    // 1. OSK_ALWAYS (login window / lock screen): rises automatically at the TOP of the screen. On the page for the PIN it goes.
     sendMode(OSK_ALWAYS);
     assert(onScreen && k.isAtTop);
-    [k tellSeen];
-    assert(hostSeenPosts == 0);  // behind loginwindow: does NOT claim to be seen
-    hostWindows = @[@{(__bridge id)kCGWindowOwnerName: @"PianoTouchKeyboard", (__bridge id)kCGWindowNumber: @(k.window.windowNumber)},
-                    @{(__bridge id)kCGWindowOwnerName: @"loginwindow", (__bridge id)kCGWindowNumber: @999999}];
-    [k tellSeen];
-    assert(hostSeenPosts == 1 && hostSeenState == hostModeState);
+    sendMode(OSK_MANUAL);
+    pass(kSlide + 0.1);
+    assert(!onScreen);
+    sendMode(OSK_ALWAYS);
+    assert(onScreen && k.isAtTop);
 
     // 2. OSK_AUTO (desktop): a mouse click on a text field does NOT raise the keyboard, a finger tap DOES.
     sendMode(OSK_AUTO);

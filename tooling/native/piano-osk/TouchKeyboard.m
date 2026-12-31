@@ -107,7 +107,7 @@ static Keyboard *keyboard;
     IMKServer *server;
     IOHIDUserDeviceRef device;
     id fingers, mice;  // the monitors of presses in other applications
-    int modeToken, seenToken, userModeToken, setModeToken;
+    int modeToken, userModeToken, setModeToken;
     uint64_t lastUserModeState, lastSetModeState;
     NSString *lastPublishedMode;
     TouchHands hands;
@@ -203,7 +203,6 @@ static Keyboard *keyboard;
     [workspace addObserver:self selector:@selector(wake) name:NSWorkspaceDidWakeNotification object:nil];
     [workspace addObserver:self selector:@selector(resign) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
     [workspace addObserver:self selector:@selector(resume) name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
-    [workspace addObserver:self selector:@selector(tellSeen) name:NSWorkspaceScreensDidWakeNotification object:nil];
     [self listen:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged with:@selector(sourceChanged)];
     [self listen:@"com.apple.screenIsLocked" with:@selector(lock)];
     [self listen:@"com.apple.screenIsUnlocked" with:@selector(unlock)];
@@ -226,7 +225,6 @@ static Keyboard *keyboard;
             [self handleUserModeDarwinToken:token lastState:&self->lastUserModeState];
         });
     }
-    notify_register_check([NSString stringWithFormat:@OSK_SEEN_FORMAT, getuid()].UTF8String, &seenToken);
     notify_register_dispatch([NSString stringWithFormat:@OSK_MODE_FORMAT, getuid()].UTF8String, &modeToken, dispatch_get_main_queue(), ^(int token) {
         (void)token;
         [self readMode];
@@ -764,22 +762,6 @@ static Keyboard *keyboard;
     osk_set_mode(&rise, (enum OskMode)(asked & OSK_MODE_BITS));
     [self letGo];
     [self settleAfter:0];
-    // The slide up, and the lock screen's own coming.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self tellSeen]; });
-}
-
-// To piano-osk, which takes the system's keyboard for one that does not show: the window list is in order from the front.
-- (void)tellSeen {
-    uint64_t asked = 0;
-    notify_get_state(modeToken, &asked);
-    if (focus.away || !shown || rise.mode != OSK_ALWAYS || rise.mode != (asked & OSK_MODE_BITS)) return;
-    for (NSDictionary *window in CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID))) {
-        if ([window[(__bridge id)kCGWindowOwnerName] isEqual:@"loginwindow"]) return;
-        if ([window[(__bridge id)kCGWindowNumber] integerValue] != panels[0].windowNumber) continue;
-        notify_set_state(seenToken, asked);
-        notify_post([NSString stringWithFormat:@OSK_SEEN_FORMAT, getuid()].UTF8String);
-        return;
-    }
 }
 
 // The window stands above the lock screen: while asleep or in another user's session it goes at once, without a slide, and takes no touch.
@@ -796,10 +778,9 @@ static Keyboard *keyboard;
     [touchAssist setSessionAway:(focus.away != 0 || screenIsLocked())];
     for (TouchBoard *board in boards) board.deaf = focus.away != 0;
     [self settleAfter:0];
-    if (!focus.away) [self tellSeen];
 }
 
-// Beside a physical keyboard (OSK_MANUAL) or before piano-osk asks for OSK_ALWAYS, a desktop keyboard drops at once on lock.
+// Beside a physical keyboard (OSK_HARDWARE) or before piano-osk asks for OSK_ALWAYS, a desktop keyboard drops at once on lock.
 - (void)lock {
     [touchAssist setSessionAway:YES];
     [quickPill hide];

@@ -859,7 +859,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-osk"
-about = "the on-screen keyboard (docs/on-screen-keyboard.md; from the sister tablet port, tooling/native/piano-osk/NOTICE): without the cover's or an external keyboard PianoTouchKeyboard serves the desktop (as a palette input method raised by a finger or pen in a text field), the login window and the lock screen (in a SkyLight space above loginwindow), with landscape split thumb halves and Power+Volume-Down screenshot/fallback support; piano-osk sets its mode and falls back to the system's Accessibility Keyboard if ours does not start or show within 5 s"
+about = "the on-screen keyboard (docs/on-screen-keyboard.md; from the sister tablet port, tooling/native/piano-osk/NOTICE): without the cover's or an external keyboard PianoTouchKeyboard serves the desktop (as a palette input method raised by a finger or pen in a text field), the login window and the lock screen (in a SkyLight space above loginwindow), with landscape split thumb halves and Power+Volume-Down screenshots on the desktop; piano-osk decides when it is there, and keeps it off the unlock page for the PIN or the pattern"
 default_on = true
 
 [[unit.file]]
@@ -1409,6 +1409,7 @@ build = "script"
 command = ["bash", "tooling/native/piano-unlock/build.sh", "out/piano-unlock"]
 output = "out/piano-unlock/piano-unlock-ctl"
 inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*.h", "tooling/native/piano-unlock/*.mm",
+          "tooling/native/piano-osk/OskPolicy.h",
           "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
           "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist",
           "tooling/native/piano-unlock/Face/*.*", "tooling/camera/CameraLiveIsp.h", "tooling/native/piano-sleepd/SleepPolicy.h",
@@ -1421,6 +1422,7 @@ build = "script"
 command = ["bash", "tooling/native/piano-unlock/build.sh", "out/piano-unlock"]
 output = "out/piano-unlock/piano-unlockd"
 inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*.h", "tooling/native/piano-unlock/*.mm",
+          "tooling/native/piano-osk/OskPolicy.h",
           "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
           "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist",
           "tooling/native/piano-unlock/Face/*.*", "tooling/camera/CameraLiveIsp.h", "tooling/native/piano-sleepd/SleepPolicy.h",
@@ -1433,6 +1435,7 @@ build = "script"
 command = ["bash", "tooling/native/piano-unlock/build.sh", "out/piano-unlock"]
 output = "out/piano-unlock/piano-facecam"
 inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*.h", "tooling/native/piano-unlock/*.mm",
+          "tooling/native/piano-osk/OskPolicy.h",
           "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
           "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist",
           "tooling/native/piano-unlock/Face/*.*", "tooling/camera/CameraLiveIsp.h", "tooling/native/piano-sleepd/SleepPolicy.h",
@@ -1445,6 +1448,7 @@ build = "script"
 command = ["bash", "tooling/native/piano-unlock/build.sh", "out/piano-unlock"]
 output = "out/piano-unlock/face.model"
 inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*.h", "tooling/native/piano-unlock/*.mm",
+          "tooling/native/piano-osk/OskPolicy.h",
           "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
           "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist",
           "tooling/native/piano-unlock/Face/*.*", "tooling/camera/CameraLiveIsp.h", "tooling/native/piano-sleepd/SleepPolicy.h",
@@ -1470,6 +1474,7 @@ build = "script"
 command = ["bash", "tooling/native/piano-unlock/build.sh", "out/piano-unlock"]
 output = "out/piano-unlock/PianoUnlock.bundle/Contents/MacOS/PianoUnlock"
 inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*.h", "tooling/native/piano-unlock/*.mm",
+          "tooling/native/piano-osk/OskPolicy.h",
           "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
           "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist",
           "tooling/native/piano-unlock/Face/*.*", "tooling/camera/CameraLiveIsp.h", "tooling/native/piano-sleepd/SleepPolicy.h",
@@ -1490,6 +1495,7 @@ build = "script"
 command = ["bash", "tooling/native/piano-unlock/build.sh", "out/piano-unlock"]
 output = "out/piano-unlock/PianoUnlock.bundle/Contents/_CodeSignature/CodeResources"
 inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*.h", "tooling/native/piano-unlock/*.mm",
+          "tooling/native/piano-osk/OskPolicy.h",
           "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
           "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist",
           "tooling/native/piano-unlock/Face/*.*", "tooling/camera/CameraLiveIsp.h", "tooling/native/piano-sleepd/SleepPolicy.h",

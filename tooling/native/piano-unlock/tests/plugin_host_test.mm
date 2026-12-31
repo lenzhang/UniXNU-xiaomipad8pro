@@ -26,13 +26,15 @@ static int gViews, gModals, gAllowed, gDeactivated;
 static std::string gUser, gPassword, gStatus;
 static void (^gVerifyPin)(NSString *, PianoUnlockVerifyCallback);
 static void (^gVerifyNative)(NSString *, NSString *, PianoUnlockVerifyCallback);
+static void (^gOsk)(BOOL, PianoUnlockOskCallback);
 
 NSView *PianoCreateUnlockRootView(NSString *status, void (^pin)(NSString *, PianoUnlockVerifyCallback),
                                   void (^)(NSString *, PianoUnlockVerifyCallback),
                                   void (^native)(NSString *, NSString *, PianoUnlockVerifyCallback),
                                   void (^)(NSString *, NSString *, BOOL), void (^)(PianoUnlockStatusCallback),
-                                  void (^)(BOOL, PianoUnlockOskCallback)) {
+                                  void (^osk)(BOOL, PianoUnlockOskCallback)) {
     ++gViews;
+    gOsk = osk;
     gStatus = status.UTF8String;
     gVerifyPin = pin;
     gVerifyNative = native;
@@ -51,6 +53,7 @@ void PianoSetFaceHud(NSView *, int32_t state) { gFace.push_back(state); }
 static std::mutex gServerMutex;
 static std::function<std::string(const std::string &)> gAnswer;   // an empty answer: silence until the client gives up
 static std::atomic<int> gUiOk{0};
+static std::string gPageWords;   // what the page said of itself: p PIN or pattern, s system password, a accepted, g gone
 static std::atomic<int> gFaceConnection{-1}, gFaceLooks{0};   // while the plug-in waits for a face
 static std::atomic<bool> gFaceService{false};                 // false: a service from before face unlock
 
@@ -87,6 +90,11 @@ static void serve() {
                 }
                 {
                     std::lock_guard<std::mutex> lock(gServerMutex);
+                    bool visible = false, accepted = false;
+                    (void)piano_unlock::json_detail::findJsonBool(req, "visible", visible);
+                    (void)piano_unlock::json_detail::findJsonBool(req, "accepted", accepted);
+                    if (cmd == "set_osk_visible") gPageWords += accepted ? 'a' : visible ? 's' : 'p';
+                    if (cmd == "page_gone") gPageWords += 'g';
                     reply = gAnswer(cmd);
                 }
                 if (reply.empty()) {
@@ -104,6 +112,11 @@ static void serve() {
 static void answer(std::function<std::string(const std::string &)> f) {
     std::lock_guard<std::mutex> lock(gServerMutex);
     gAnswer = std::move(f);
+}
+
+static std::string pageWords() {
+    std::lock_guard<std::mutex> lock(gServerMutex);
+    return gPageWords;
 }
 
 static bool pump(double seconds, bool (^until)(void)) {
@@ -214,6 +227,28 @@ int main() {
         CHECK(pump(6, ^{ return gUiOk.load() > 0; }), "the UI reports itself alive");
         gVerifyPin(@"1234", nil);
         CHECK(pump(5, ^{ return gAllowed == 3; }) && gUser == "alice" && gPassword == "p\"w\x01", "PIN: exact credentials");
+
+        // 4b. The page's words for the keyboard, in their order, and none after the secret was accepted.
+        {
+            CHECK(pump(5, ^{ return !pageWords().empty() && pageWords().back() == 'a'; }), "accepted is said");
+            std::lock_guard<std::mutex> lock(gServerMutex);
+            gPageWords.clear();
+        }
+        answer([](const std::string &cmd) {
+            return cmd == "set_osk_visible" ? std::string("{\"ok\":true,\"oskActive\":true,\"oskAvailable\":true,\"keyboardCoverAttached\":false}\n") : healthy(cmd);
+        });
+        gOsk(NO, nil);
+        (void)pump(0.2, ^{ return false; });
+        CHECK(pageWords().empty(), "a page whose secret was accepted says no more");
+        (void)invoke();
+        CHECK(pump(5, ^{ return gViews == 5; }), "UI");
+        __block int heard = 0;
+        for (BOOL wanted : {NO, YES, NO, YES}) gOsk(wanted, ^(BOOL active, BOOL there, BOOL cover) { heard += active && there && !cover; });
+        CHECK(pump(5, ^{ return heard == 4; }) && pageWords() == "psps", "PIN and system password, each in its turn");
+        gPlugin->MechanismDeactivate(gMech);
+        CHECK(pump(5, ^{ return pageWords() == "pspsg"; }), "a page that is taken away says so");
+        CHECK(pump(5, ^{ return gDeactivated == 1; }), "DidDeactivate");
+        gDeactivated = 0;
 
         // 5. Only "wrong_password" holds a system password back
         for (const char *err : {"unauthorized", "verify_unavailable", "wrong_password"}) {

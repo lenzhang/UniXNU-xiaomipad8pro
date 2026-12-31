@@ -7,8 +7,8 @@
 //
 // Runs inside SecurityAgentHelper-arm64 (mechanism: PianoUnlock:pin, replacing loginwindow:login):
 //   - Communicates with root LaunchDaemon piano-unlockd over /var/run/piano-unlock.sock
-//   - Coordinates login-window piano-osk (PianoTouchKeyboard) visibility: hidden during large-button
-//     PIN & 3x3 Pattern entry, raised immediately on one-tap "使用系统密码" fallback
+//   - Says over the same socket that the page stands, and whether it asks for the PIN or pattern or, after
+//     "使用系统密码", for the system password: piano-osk raises PianoTouchKeyboard for the last alone
 //   - Renders fullscreen Dark Clear Liquid Glass NSWindow (canBecomeVisibleWithoutLogin=YES)
 //   - Injects kAuthorizationEnvironmentUsername + kAuthorizationEnvironmentPassword
 //     (kAuthorizationContextFlagExtractable) into AuthorizationContext so builtin:authenticate
@@ -66,6 +66,20 @@ void reportUiAlive() {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         std::string resp;
         (void)daemonRpcWithTimeout("{\"cmd\":\"ui_ok\"}", resp, 2);
+    });
+}
+
+// What the page says of itself goes in order, whichever thread says it.
+dispatch_queue_t pageQueue() {
+    static dispatch_queue_t queue = dispatch_queue_create("com.unixnu.piano-unlock.page",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    return queue;
+}
+
+void pageSays(const char *request) {
+    dispatch_async(pageQueue(), ^{
+        std::string resp;
+        (void)daemonRpcWithTimeout(request, resp, 2);
     });
 }
 
@@ -299,11 +313,7 @@ static void completeUnlock(PianoUnlockMechCtx *m,
     }
 
     reportUiAlive();
-    // Ensure login-window piano-osk is tucked away on successful unlock transition
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        std::string resp;
-        (void)daemonRpcWithTimeout("{\"cmd\":\"set_osk_visible\",\"visible\":false}", resp, 2);
-    });
+    pageSays("{\"cmd\":\"set_osk_visible\",\"visible\":false,\"accepted\":true}");
 
     AuthorizationValue uv = { username.size() + 1, const_cast<char *>(username.c_str()) };
     AuthorizationValue pv = { password.size() + 1, const_cast<char *>(password.c_str()) };
@@ -322,10 +332,7 @@ static void completeUnlock(PianoUnlockMechCtx *m,
 
 // The prompt of last resort, without SwiftUI: an account, a password, a button. Main thread only.
 static void runPlainPasswordPrompt(PianoUnlockMechCtx *m, const std::string &user) {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        std::string resp;
-        (void)daemonRpcWithTimeout("{\"cmd\":\"set_osk_visible\",\"visible\":true}", resp, 2);
-    });
+    pageSays("{\"cmd\":\"set_osk_visible\",\"visible\":true}");
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = @"使用系统密码登录";
     alert.informativeText = @"PIN / 手势界面不可用，请输入 macOS 账户和系统密码。";
@@ -625,7 +632,8 @@ static OSStatus pianoMechInvoke(AuthorizationMechanismRef inMechanism) {
 
         auto onSetOskVisible = ^(BOOL visible, PianoUnlockOskCallback _Nullable done) {
             bool wantVis = visible ? true : false;
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (m->completed.load(std::memory_order_acquire) || m->deactivated.load(std::memory_order_acquire)) return;
+            dispatch_async(pageQueue(), ^{
                 if (!verifyAlive->load(std::memory_order_acquire)) return;
                 std::string req = std::string("{\"cmd\":\"set_osk_visible\",\"visible\":") +
                                   (wantVis ? "true" : "false") + "}";
@@ -711,6 +719,7 @@ static OSStatus pianoMechDeactivate(AuthorizationMechanismRef inMechanism) {
     pluginLog("DEACTIVATE mech=%s", m->mechId);
     m->deactivated.store(true, std::memory_order_release);
     reportUiAlive();
+    if (!m->completed.load(std::memory_order_acquire)) pageSays("{\"cmd\":\"page_gone\"}");
     dispatch_async(dispatch_get_main_queue(), ^{
         teardownUnlockWindow(m);
         m->plugin->callbacks->DidDeactivate(m->engine);

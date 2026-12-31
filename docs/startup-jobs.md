@@ -109,12 +109,12 @@ with seconds between starts where fixed. Desktop one-shots run once per Aqua ses
 | usbnet-address | S failure 30 | the USB network's fixed address |
 | wifi-controls | S failure 10 | hands Wi-Fi to the system after the desktop is up |
 | wifi-supplicant | S failure 10 | the Wi-Fi association helper |
-| osk-watch-loginwindow | L failure adaptive | decides the on-screen keyboard mode and fallback at the login window |
+| osk-watch-loginwindow | L failure adaptive | decides when the on-screen keyboard is there at the login window |
 | touchkeyboard-loginwindow | L always adaptive | `PianoTouchKeyboard` above the login window |
 | rotated-loginwindow | L failure adaptive | rotation at the login window |
 | camera-default | D load | front camera as default |
 | icloud | D failure 60 | one line on whether what iCloud needs is ready ([README](../tooling/userland/icloud/README.md)) |
-| osk-watch | D failure adaptive | decides the on-screen keyboard mode and fallback on the desktop and lock screen ([on-screen-keyboard.md](on-screen-keyboard.md)) |
+| osk-watch | D failure adaptive | decides when the on-screen keyboard is there on the desktop and lock screen ([on-screen-keyboard.md](on-screen-keyboard.md)) |
 | touchkeyboard | D always adaptive | `PianoTouchKeyboard` on the desktop and lock screen |
 | panel-rate | D failure adaptive | the panel starts at 120 Hz, or at the rate it had, in each combination of displays macOS has no choice for; it touches each once |
 | passd-policy | D load | the Wallet daemon (uid 501): stock where the keystore and nfcd are there, held where one is absent; records what it reads in `passd-policy/status` |
@@ -131,8 +131,8 @@ Deleted, not moved (2026-12-26):
 - **aerial-idle-still first-login** used to replace idle video before hardware decoding. `still-wallpaper` covers desktop and login pictures.
 - **coreimage-restore** (and `piano-coreimage-compat`): removed an old Core Image preference; the policy that set it was retired on
   2026-12-19 ([camera.md](drivers/camera.md)).
-- **osk-first-boot**: put the system keyboard into the login window's feature store, which macOS 27.3 refuses; `osk-watch-loginwindow`
-  turns that keyboard on there.
+- **osk-first-boot**: put the system keyboard into the login window's feature store, which macOS 27.3 refuses; `PianoTouchKeyboard`
+  stands there now.
 - **wifi-join job**: see airportd-kick. **org.droidvm.run.0**, the seed's boot job: its three useful steps are the `boot-` rows, its
   other two repeated still-wallpaper and keyboard-type.
 

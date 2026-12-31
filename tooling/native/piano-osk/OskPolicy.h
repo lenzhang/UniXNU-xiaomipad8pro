@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
-// Which on-screen keyboard there is: plain C, so the host tests cover it. From onepluspad-2pro-macos 99d7077f,
+// When the on-screen keyboard is there: plain C, so the host tests cover it. From onepluspad-2pro-macos 99d7077f,
 // userland/osk/OskPolicy.h (NOTICE).
 // Origin: onepluspad-2pro-macos 5a77dded, userland/osk/OskPolicy.h (letter input in a report descriptor).
 #pragma once
@@ -232,18 +232,22 @@ static inline bool osk_types_letters(const uint8_t *d, size_t length) {
     return letters && (!mouse || lights);
 }
 
-enum OskState { OSK_LEAVE, OSK_ON, OSK_OFF };
-
 // What raises PianoTouchKeyboard: its menu bar icon alone, a finger in a text too, or nothing has to, where there is no focus to
-// follow. Two bits.
-enum OskMode { OSK_MANUAL, OSK_AUTO, OSK_ALWAYS };
+// follow. OSK_HARDWARE is OSK_MANUAL because the cover's or an external keyboard is there: the unlock page asks which it is.
+enum OskMode { OSK_MANUAL, OSK_AUTO, OSK_ALWAYS, OSK_HARDWARE };
 enum { OSK_MODE_BITS = 3 };
 
-// The two notifications between piano-osk and PianoTouchKeyboard, of one login session. The state of the first is the mode in the
-// low bits of the time it was set at. PianoTouchKeyboard makes the same number the state of the second once its window shows in
-// that mode.
+// From piano-osk to PianoTouchKeyboard, in one login session: the state of this notification is the mode. piano-osk alone writes it.
 #define OSK_MODE_FORMAT "user.uid.%u.com.unixnu.piano.osk.mode"
-#define OSK_SEEN_FORMAT "user.uid.%u.com.unixnu.piano.osk.seen"
+
+// From piano-unlockd to the login window's piano-osk: the page for the PIN or the pattern that stands on the login window. piano-unlockd
+// alone writes it and holds it for as long as it runs, so it is there for a piano-osk that starts after the page.
+#define OSK_PAGE_NAME "user.uid.0.com.unixnu.piano.unlock.page"
+enum OskPage {
+    OSK_PAGE_NONE,      // Apple's own login window
+    OSK_PAGE_PAD,       // the PIN or the pattern: no keyboard on it
+    OSK_PAGE_PASSWORD,  // its field for the system password
+};
 
 typedef struct {
     bool switchControl;   // it draws a keyboard of its own
@@ -252,26 +256,14 @@ typedef struct {
     bool loginOrLocked;   // no input method runs there
     bool displayOff;      // never raise a keyboard behind a dark panel
     bool lockNeedsInput;  // at loginwindow, or keybag is locked so a password prompt will stand
-    bool touchDevice;     // PianoTouchKeyboard's HID device is there
-    bool touchSeen;       // it answered the present mode
-    bool waiting;         // it still has time to
-    bool systemAsked;     // the screenshot keys were pressed at the login or lock screen
+    bool pad;             // OSK_PAGE_PAD
 } OskFacts;
 
-typedef struct {
-    enum OskMode touch;     // PianoTouchKeyboard
-    enum OskState system;   // the Accessibility Keyboard
-} OskTarget;
-
-static inline OskTarget osk_target(OskFacts now) {
-    if (now.switchControl) return (OskTarget){OSK_MANUAL, OSK_LEAVE};
-    if (now.displayOff || (now.loginOrLocked && !now.lockNeedsInput)) return (OskTarget){OSK_MANUAL, OSK_OFF};
-    if (now.systemAsked && now.loginOrLocked) return (OskTarget){OSK_MANUAL, OSK_ON};
-    if (now.keyboard || now.coverUnknown) return (OskTarget){OSK_MANUAL, OSK_OFF};
-    const enum OskMode touch = now.loginOrLocked ? OSK_ALWAYS : OSK_AUTO;
-    // Without a keyboard a locked tablet stays locked: there only a window that shows will do.
-    const bool works = now.touchDevice && (now.touchSeen || !now.loginOrLocked);
-    return (OskTarget){touch, (works || now.waiting) ? OSK_OFF : OSK_ON};
+static inline enum OskMode osk_mode(OskFacts now) {
+    if (now.keyboard) return OSK_HARDWARE;
+    if (now.switchControl || now.coverUnknown || now.displayOff) return OSK_MANUAL;
+    if (!now.loginOrLocked) return OSK_AUTO;
+    return now.lockNeedsInput && !now.pad ? OSK_ALWAYS : OSK_MANUAL;
 }
 
 // When PianoTouchKeyboard is up: a finger raises it, the focus only says where the text goes.
@@ -301,24 +293,6 @@ static inline void osk_focused(OskRise *k, bool text) {
 // scroll does neither, and a selection is made to be copied.
 static inline void osk_looked(OskRise *k, bool selection, bool moved, bool blank) {
     if (k->mode == OSK_AUTO && k->text && !selection && (moved || blank)) k->up = true;
-}
-
-// The system's keyboard: what was wanted of it last, and whether that has been seen since.
-typedef struct {
-    enum OskState wanted;
-    bool applied;
-} OskSystem;
-
-// With what is wanted now and the switch as it reads, before a write and after it: false, it is not as it should be. KNOWN: the
-// preferences' server gave the reading; without that nothing is confirmed. ENABLED is the setting, RUNNING its process: one can be
-// there without the other. Where it is the only way to type it comes back whenever it is closed; otherwise it is closed once and is
-// then the user's to open.
-static inline bool osk_applied(OskSystem *system, enum OskState wanted, bool known, bool enabled, bool running) {
-    const bool matches = wanted == OSK_ON ? (enabled && running) : (!enabled && !running);
-    if (wanted == OSK_LEAVE || (known && matches)) system->applied = true;
-    else if (wanted == OSK_ON || wanted != system->wanted) system->applied = false;
-    system->wanted = wanted;
-    return system->applied;
 }
 
 #ifdef __cplusplus

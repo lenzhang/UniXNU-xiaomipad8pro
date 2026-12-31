@@ -8,6 +8,8 @@ import SwiftUI
 @main @MainActor
 struct PianoPinPadViewTest {
     static var checked: [String] = []
+    static var keyboard = (active: false, there: false, hardware: false)   // what piano-unlockd answers
+    static var asked: [Bool] = []
     static var answer: ((Bool, String?, UInt32, UInt32, UInt32, Bool) -> Void)?
 
     static func pump(_ seconds: Double = 0.03) { RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds)) }
@@ -28,7 +30,7 @@ struct PianoPinPadViewTest {
                 initialStatus: model,
                 onVerifyPin: { pin, done in checked.append(pin); answer = done },
                 onVerifyPattern: { _, _ in }, onVerifyNative: { _, _, _ in }, onUpdatePrefs: { _, _, _ in }, onFetchStatus: { _ in },
-                onSetOskVisible: { _, _ in })
+                onSetOskVisible: { wanted, done in asked.append(wanted); done(keyboard.active, keyboard.there, keyboard.hardware) })
             host = PianoFirstTouchHostingView(rootView: root)
             host.appearance = NSAppearance(named: .darkAqua)
             // Far outside every display: nothing shows on this Mac
@@ -90,6 +92,42 @@ struct PianoPinPadViewTest {
         guard checked == want else { fputs("FAIL: \(what): \(checked.count) checks, wanted \(want.count)\n", stderr); exit(1) }
         checked = []
     }
+    // The page's own keyboard is the reserve for the system password: there while PianoTouchKeyboard is not, and never beside a real one.
+    static func testReserve() {
+        var here: [Bool] = []
+        let model = PianoUnlockStatusModel.parse(json: "{\"username\":\"macos\",\"pinEnabled\":true,\"pinLength\":4,\"forceNativePassword\":true}")
+        let view = PianoFirstTouchHostingView(rootView: PianoUnlockRootView(
+            initialStatus: model, onVerifyPin: { _, _ in }, onVerifyPattern: { _, _ in }, onVerifyNative: { _, _, _ in },
+            onUpdatePrefs: { _, _, _ in }, onFetchStatus: { _ in },
+            onSetOskVisible: { wanted, done in here.append(wanted); done(keyboard.active, keyboard.there, keyboard.hardware) }))
+        let window = NSWindow(contentRect: CGRect(x: -20000, y: -20000, width: 1600, height: 1068), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.orderBack(nil)
+        func reserve() -> Bool {
+            func find(_ node: AnyObject) -> Bool {
+                if node.accessibilityLabel?() == "空格" { return true }
+                return (node.accessibilityChildren?() ?? []).contains { find($0 as AnyObject) }
+            }
+            return find(view)
+        }
+        func wait(_ want: Bool, _ what: String) {
+            let end = Date(timeIntervalSinceNow: 3)
+            while reserve() != want && Date() < end { pump(0.05) }
+            guard reserve() == want else { fputs("FAIL: the page's own keyboard: \(what)\n", stderr); exit(1) }
+        }
+        for (state, want, what) in [((false, false, false), true, "PianoTouchKeyboard is missing"), ((true, true, false), false, "it starts later"),
+                                    ((false, false, false), true, "it dies"), ((false, true, true), false, "a real keyboard comes"),
+                                    ((false, false, true), false, "a real keyboard and no PianoTouchKeyboard")] {
+            keyboard = state
+            pump(1.2)
+            wait(want, what)
+        }
+        guard here.count > 4 && !here.contains(false) else { fputs("FAIL: the password page asks for a keyboard, again and again\n", stderr); exit(1) }
+        keyboard = (false, false, false)
+        window.contentView = nil
+    }
+
     static func wrong() { answer?(false, "wrong", 1, 0, 4, false); pump(0.7) }
 
     static func main() {
@@ -159,12 +197,14 @@ struct PianoPinPadViewTest {
             refused.slide(1, 3, 9)
             expect([], "a cooldown")
         }
+        guard !asked.isEmpty && !asked.contains(true) else { fputs("FAIL: the PIN page asks for no keyboard\n", stderr); exit(1) }
+        testReserve()
         if CommandLine.arguments.count > 1 {
             let screen = Screen(CGSize(width: 1600, height: 1068), ",\"patternEnabled\":true")
             let pad = screen.pad
             screen.slide([pad.center(of: 1), pad.center(of: 6), CGPoint(x: pad.center(of: 8).x + 34, y: pad.center(of: 8).y - 52)], lift: false)
             screen.picture(CommandLine.arguments[1])
         }
-        print("PASS: piano-unlock pin_pad_view_test (taps, lines, a keyboard, an unfinished line, wrong PIN, delete key, cooldown; 1600x1068 and 1068x1600)")
+        print("PASS: piano-unlock pin_pad_view_test (taps, lines, a keyboard, an unfinished line, wrong PIN, delete key, cooldown, its own keyboard in reserve; 1600x1068 and 1068x1600)")
     }
 }

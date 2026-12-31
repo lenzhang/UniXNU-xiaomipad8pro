@@ -7,13 +7,16 @@ code is `tooling/native/piano-osk`, taken from the sister tablet port (`NOTICE` 
 
 | Where | Keyboard |
 | --- | --- |
-| the cover attached, or a USB or Bluetooth keyboard | manual mode (`OSK_MANUAL`): menu bar toggle on the desktop, no automatic keyboard |
+| the cover attached, or a USB or Bluetooth keyboard | by its menu bar icon alone (`OSK_HARDWARE`) |
 | desktop, no physical keyboard | `PianoTouchKeyboard` (`OSK_AUTO`), in `/Library/Input Methods`, raised by a finger or the pen in a text field |
-| login window, lit password lock screen | `PianoTouchKeyboard` (`OSK_ALWAYS`), at the top of the screen in a space above `loginwindow` |
-| display off, or display-dim grace shield (keybag unlocked) | none: neither keyboard rises behind a dark screen or when no password is asked |
-| `PianoTouchKeyboard` does not start or show within 5 s | the system's Accessibility Keyboard, until ours is back |
-| Power + Volume Down pressed at login window or lock screen | toggles to the system's Accessibility Keyboard, and back on the next press |
-| Switch Control on | left alone: it draws its own |
+| Apple's login window, lit password lock screen | `PianoTouchKeyboard` (`OSK_ALWAYS`), at the top of the screen in a space above `loginwindow` |
+| the touch lock's page for the PIN or the pattern | none |
+| that page after "使用系统密码" | `PianoTouchKeyboard` (`OSK_ALWAYS`); while it is not there, the page's own keyboard |
+| display off, display-dim grace shield (keybag unlocked), or no word of the cover in the first 5 s | none |
+| Switch Control on | none of ours: it draws its own |
+
+The system's Accessibility Keyboard is no part of this. It is the user's, in System Settings and in the accessibility menu of the login
+window.
 
 **`PianoTouchKeyboard.app`** is started by `PianoHelper session` in both `LoginWindow` and `Aqua` sessions (`tasks.h`). On the desktop
 it is an input method of the palette kind as well: it works beside the user's own input method (Pinyin composes as with a real
@@ -64,21 +67,29 @@ the left. At 1600 x 1068 points a letter key is 15 x 12.6 mm whole, or 10.2 x 10
 Every cap and legend is a picture that is drawn once for a size and an appearance; a key press swaps one. At rest nothing runs. The
 window server blurs what is behind the keyboard again when that changes.
 
-**`piano-osk`** decides which mode `PianoTouchKeyboard` runs in (`OSK_MANUAL`, `OSK_AUTO`, `OSK_ALWAYS` via Darwin notification state
-`user.uid.<uid>.com.unixnu.piano.osk.mode`) and whether the fallback system Accessibility Keyboard is needed. It is a task of
-PianoHelper in the desktop session and at the login window ([startup-jobs.md](startup-jobs.md)); its rules are `OskPolicy.h`. At the
-login window and on the lock screen `PianoTouchKeyboard` confirms via `user.uid.<uid>.com.unixnu.piano.osk.seen` once its window stands
-in front of `loginwindow`; if its HID device or that confirmation does not arrive within 5 s, `piano-osk` turns on the system's
-Accessibility Keyboard (`UAVirtualKeyboardIsEnabled` and `_UniversalAccessAssistiveControlIsRunning`). Pressing **Power + Volume Down**
-at the login window or on the lock screen also toggles to the system's Accessibility Keyboard immediately, and back on a second press.
+**`piano-osk`** decides the mode `PianoTouchKeyboard` runs in, and nothing else does: the state of the Darwin notification
+`user.uid.<uid>.com.unixnu.piano.osk.mode`, which `PianoTouchKeyboard` also reads when it starts. It is a task of PianoHelper in the
+desktop session and at the login window ([startup-jobs.md](startup-jobs.md)); its rules are `OskPolicy.h`. Either program may start
+first or start again. When `PianoTouchKeyboard` ends, PianoHelper starts it again: at once, or with 1, 2, 3 ... s between the starts
+when it ends within that time.
 
-**Settings.** It writes the system keyboard's switch (`com.apple.universalaccess` `virtualKeyboardOnOff`, through Apple's
-`UAVirtualKeyboardSetEnabled`), only where the table says that keyboard is needed or was, and its own input source. It
-adds none of the system's and removes none: Pinyin is there where the user has added it in System Settings, Keyboard. Apple's call also takes the user's setting for clicking by resting the pointer
-(`dwellEnabled`) and gets the value that is there. It never changes that setting. The watcher before this one passed 1 each time and
-left no record of whose choice it was: where it is on and nobody wants it, System Settings turns it off (Accessibility, Pointer
-Control, Alternate Control Methods). That watcher's marks and settings (`osk...` in `com.unixnu.piano`) are removed at the first
-start; its round button and the setup script are gone. To do without the keyboard, switch the task off
+**The page for the PIN or the pattern** (`tooling/native/piano-unlock`) tells `piano-unlockd` that it stands on the login window and
+whether it asks for the system password. `piano-unlockd` holds that as the state of `user.uid.0.com.unixnu.piano.unlock.page`
+(`PianoUnlockPage.h`; 0 no page, 1 PIN or pattern, 2 system password), so it does not matter which of the programs comes up first. The
+page repeats it every 5 s, beside the password every second; it ends with the page or its process, and 180 s after an accepted secret,
+when the login is over. The answer to the page is what `piano-osk` decided and whether `PianoTouchKeyboard` is there: while it is not,
+and no physical keyboard is, the page shows its own.
+
+**In a running session** the lock screen is Apple's, with `PianoTouchKeyboard` above it. With the touch lock on, `piano-unlock-ctl
+watch-session` goes to the login window as soon as a password is asked for: a new login window session, with its own `piano-osk` and
+`PianoTouchKeyboard` and the page.
+
+**Settings.** `piano-osk` adds none of the system's input sources and removes none: Pinyin is there where the user has added it in
+System Settings, Keyboard. Up to v1.3 it turned the system's Accessibility Keyboard on when ours did not show, and could leave it on.
+It turns that switch (`com.apple.universalaccess` `virtualKeyboardOnOff`) off once for each account, root's at the login window among
+them, notes that as `systemKeyboardTurnedOff` in `com.unixnu.piano`, and never looks at it again. The user's setting for clicking by
+resting the pointer (`dwellEnabled`) stays as it is, and with Switch Control on nothing is changed. The marks of the watcher before this
+one (`osk...` in `com.unixnu.piano`) are removed at the first start. To do without the keyboard, switch the task off
 ([startup-jobs.md](startup-jobs.md), "Switching a task off").
 
 **Sleep.** While the display is off, at the login window, or in the active locked session, `piano-osk` reports local user

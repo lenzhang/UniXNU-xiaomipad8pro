@@ -9,7 +9,7 @@
 //   - Atomic 0600 root:wheel Vault & Lockout persistence under /private/var/db/piano-unlock
 //   - AuthorizationDB pristine backup, enable, and disable with validation
 //   - Built-in 3200x2136 NativeGopDisplay UUID resolution & WindowServer DisplaySets sync
-//   - Login-window piano-osk (PianoTouchKeyboard) coordination on system-password fallback
+//   - What piano-osk decided about the login window's keyboard (PianoTouchKeyboard)
 //   - MobileKeyBag & com.apple.screensaver Lock Screen password grace-period queries
 // Adapted from GuangYiDing/OPPO-Pad-Mini-macOS-Release OPDUnlockSystem.h (see NOTICE).
 
@@ -39,6 +39,7 @@
 
 #include "PianoUnlockClient.h"
 #include "PianoUnlockCore.h"
+#include "../piano-osk/OskPolicy.h"
 
 namespace piano_unlock_sys {
 
@@ -61,13 +62,6 @@ static constexpr const char *kStockMechanism      = "loginwindow:login";
 static constexpr const char *kNotifyStateName     = "com.unixnu.piano.unlock.state";
 static constexpr const char *kChangedNotifyName   = "com.unixnu.piano-unlock.changed"; // PianoMonitor reads the status again
 static constexpr const char *kPreferNativeKey     = "com.unixnu.piano.unlock.preferNativeAquaLockScreen";
-
-// Login-window piano-osk Darwin notification names (matches tooling/native/piano-osk/OskPolicy.h)
-static constexpr const char *kLoginOskModeNotify  = "user.uid.0.com.unixnu.piano.osk.mode";
-static constexpr const char *kLoginOskSeenNotify  = "user.uid.0.com.unixnu.piano.osk.seen";
-static constexpr uint64_t    kOskModeManual       = 0ULL;
-static constexpr uint64_t    kOskModeAlways       = 2ULL;
-static constexpr uint64_t    kOskModeBits         = 3ULL;
 
 inline std::string defaultConsoleUsername() { return piano_unlock_client::defaultLoginUser(); }
 
@@ -793,7 +787,7 @@ inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg, const std
 }
 
 // -----------------------------------------------------------------------------
-// Login-Window piano-osk (PianoTouchKeyboard) Coordination
+// The Login Window's Keyboard, as It Is (piano-osk alone decides it; the page only says that it stands: PianoUnlockPage.h)
 // -----------------------------------------------------------------------------
 inline bool isKeyboardCoverAttached() {
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoKeyboard"));
@@ -840,46 +834,32 @@ inline bool isLoginTouchKeyboardPresent() {
     return found;
 }
 
-// Coordinate with uid-0 PianoTouchKeyboard at loginwindow:
-//   - visible == false (PIN / Pattern mode): hide PianoTouchKeyboard (OSK_MANUAL) and ack seenToken
-//     so piano-osk does not spawn UniversalAccess AssistiveControl over the PIN/Pattern UI.
-//   - visible == true ("使用系统密码" fallback): raise PianoTouchKeyboard (OSK_ALWAYS) when no
-//     physical keyboard cover is attached. Returns true if PianoTouchKeyboard is running.
-inline bool setLoginWindowOskVisible(bool visible) {
-    const bool coverAttached = isKeyboardCoverAttached();
-    const bool touchKbdPresent = isLoginTouchKeyboardPresent();
-    if (!touchKbdPresent) return false;
+// Read and let go: held here, the mode of one login window would meet the PianoTouchKeyboard of the next.
+inline OskMode loginKeyboardMode() {
+    char name[64];
+    snprintf(name, sizeof(name), OSK_MODE_FORMAT, 0u);
+    int token = NOTIFY_TOKEN_INVALID;
+    uint64_t state = OSK_MANUAL;
+    if (notify_register_check(name, &token) == NOTIFY_STATUS_OK) {
+        (void)notify_get_state(token, &state);
+        (void)notify_cancel(token);
+    }
+    return static_cast<OskMode>(state & OSK_MODE_BITS);
+}
 
-    int modeTok = NOTIFY_TOKEN_INVALID;
-    int seenTok = NOTIFY_TOKEN_INVALID;
-    if (notify_register_check(kLoginOskModeNotify, &modeTok) != NOTIFY_STATUS_OK || modeTok == NOTIFY_TOKEN_INVALID) {
-        return false;
-    }
-    (void)notify_register_check(kLoginOskSeenNotify, &seenTok);
+struct LoginKeyboard {
+    bool active = false;     // PianoTouchKeyboard is there and stands on the login window
+    bool available = false;  // it is there
+    bool hardware = false;   // the cover's or an external keyboard types instead
+};
 
-    uint64_t prev = 0ULL;
-    (void)notify_get_state(modeTok, &prev);
-    if (!visible && seenTok != NOTIFY_TOKEN_INVALID && prev != 0ULL) {
-        // Acknowledge existing OSK_ALWAYS token first so piano-osk's 5s fallback timer clears cleanly.
-        (void)notify_set_state(seenTok, prev);
-        (void)notify_post(kLoginOskSeenNotify);
-    }
-
-    uint64_t stamp = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) & ~kOskModeBits;
-    if (stamp == 0ULL || stamp <= (prev & ~kOskModeBits)) {
-        stamp = (prev & ~kOskModeBits) + 4ULL;
-    }
-    const uint64_t wantMode = (visible && !coverAttached) ? kOskModeAlways : kOskModeManual;
-    const uint64_t nextState = stamp | wantMode;
-    (void)notify_set_state(modeTok, nextState);
-    (void)notify_post(kLoginOskModeNotify);
-    if (seenTok != NOTIFY_TOKEN_INVALID) {
-        (void)notify_set_state(seenTok, nextState);
-        (void)notify_post(kLoginOskSeenNotify);
-        (void)notify_cancel(seenTok);
-    }
-    (void)notify_cancel(modeTok);
-    return !coverAttached;
+inline LoginKeyboard loginKeyboard() {
+    const OskMode mode = loginKeyboardMode();
+    LoginKeyboard is;
+    is.available = isLoginTouchKeyboardPresent();
+    is.active = is.available && mode == OSK_ALWAYS;
+    is.hardware = isKeyboardCoverAttached() || mode == OSK_HARDWARE;
+    return is;
 }
 
 // -----------------------------------------------------------------------------

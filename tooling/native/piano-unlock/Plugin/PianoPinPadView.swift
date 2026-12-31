@@ -7,8 +7,8 @@
 //   - Large touch-friendly 4/6-digit (4..8) PIN buttons, tapped or crossed in one line, & 3x3 gesture pattern grid
 //   - Left / Center / Right one-handed offset layout for landscape & portrait
 //   - Interactive hidden-trace privacy toggle (persisted live to vault preferences)
-//   - One-tap fallback button "使用系统密码" (raises piano-osk PianoTouchKeyboard and focuses
-//     NSSecureTextField, with built-in touch QWERTY fallback if piano-osk is unavailable)
+//   - One-tap fallback button "使用系统密码" (asks for PianoTouchKeyboard and focuses
+//     NSSecureTextField; a touch QWERTY of its own is there while PianoTouchKeyboard is not)
 // Adapted from GuangYiDing/OPPO-Pad-Mini-macOS-Release OPDPinPadView.swift (see NOTICE).
 
 import AppKit
@@ -444,6 +444,7 @@ struct PianoUnlockRootView: View {
     @State private var forceNative: Bool = false
 
     @State private var oskActive: Bool = false
+    @State private var oskAsked: Bool = false   // an answer is on its way
     @State private var showInlineKeyboardOverride: Bool = false
 
     private let clockTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
@@ -503,9 +504,17 @@ struct PianoUnlockRootView: View {
         return f
     }
 
+    // Said again while the page stands: every second beside the password, whose keyboard may come or go, else every fifth.
+    private func repeatOskWord(_ second: Int) {
+        guard !isUnlocked, !oskAsked, mode == .nativePassword || second % 5 == 0 else { return }
+        syncOskForMode(mode)
+    }
+
     private func syncOskForMode(_ targetMode: PianoUnlockMode) {
         let wantOsk = (targetMode == .nativePassword)
+        oskAsked = true
         onSetOskVisible(wantOsk) { active, avail, cover in
+            oskAsked = false
             status.oskAvailable = avail
             status.keyboardCoverAttached = cover
             oskActive = wantOsk && active
@@ -516,6 +525,7 @@ struct PianoUnlockRootView: View {
         enteredPin = ""
         if mode != .nativePassword { status.defaultMode = mode.rawValue }   // the way back leads to the pad it was left from
         mode = .nativePassword
+        oskActive = status.oskAvailable && !status.keyboardCoverAttached   // until the answer
         syncOskForMode(.nativePassword)
     }
 
@@ -694,6 +704,7 @@ struct PianoUnlockRootView: View {
         }
         .onReceive(clockTimer) { t in
             now = t
+            repeatOskWord(Int(t.timeIntervalSince1970))
             if cooldownSec > 0 {
                 cooldownSec -= 1
                 if cooldownSec > 0 {

@@ -622,7 +622,7 @@ static void testPeerRights() {
     const std::string monitor = "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor";
 
     PeerRights r = peerRights(92u, helper);
-    CHECK(r.lockScreen && r.screenControls && !r.root && !r.pianoMonitor,
+    CHECK(r.lockScreen && !r.root && !r.pianoMonitor,
           "_securityagent SecurityAgentHelper-arm64 rights");
     CHECK(mayTrySecret(r) && !mayDisableAuthDb(r, true) && !mayConfigureVault(r, true),
           "SecurityAgentHelper can verify secrets but cannot mutate vault or AuthDB");
@@ -641,7 +641,7 @@ static void testPeerRights() {
 
     // PianoMonitor enrollment / disable requires verified macOS account password
     PeerRights mon = peerRights(501u, monitor);
-    CHECK(mon.pianoMonitor && !mon.root && !mon.screenControls, "PianoMonitor recognized");
+    CHECK(mon.pianoMonitor && !mon.root && !mon.lockScreen, "PianoMonitor recognized");
     CHECK(!mayConfigureVault(mon, false) && mayConfigureVault(mon, true),
           "PianoMonitor vault enrollment gated by OD password verification");
     CHECK(!mayDisableAuthDb(mon, false) && mayDisableAuthDb(mon, true),

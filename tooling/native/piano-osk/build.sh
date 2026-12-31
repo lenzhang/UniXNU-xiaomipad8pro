@@ -1,11 +1,11 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026 Leo Zhang. All rights reserved.
-# The on-screen keyboard (configs/userland.toml unit piano-osk): piano-osk, the task that decides which keyboard there is, and
+# The on-screen keyboard (configs/userland.toml unit piano-osk): piano-osk, the task that decides when it is there, and
 # PianoTouchKeyboard.app, the on-screen keyboard for loginwindow, lock screen and desktop (with floating pinch mini mode, key flicks,
 # quick-restore pill, touch text-selection handles/action bar and 3-finger fullscreen pull). Thin arm64e, macOS 14+, signed ad hoc;
 # AMFI runs a file with one of these entitlements only when its CDHash, which goes to stderr, is in the trust cache:
-#   piano-osk             com.apple.private.accessibility.visuals: Universal Access starts and stops Assistive Control for it;
+#   piano-osk             com.apple.private.accessibility.visuals: Universal Access takes the one switch-off of its keyboard;
 #                         com.apple.private.tcc.allow [kTCCServiceListenEvent]: display-wake HID listener while locked or dark
 #   PianoTouchKeyboard    com.apple.developer.hid.virtual.device: IOHIDUserDevice makes it a keyboard;
 #                         com.apple.private.SkyLight.accessibility.ui: window space above the lock screen (level 400);

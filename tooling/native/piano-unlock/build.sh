@@ -42,7 +42,9 @@ INPUT_STAMP="$(
       "$SRC_DIR/build.sh" \
       "$SRC_DIR/PianoUnlockClient.h" \
       "$SRC_DIR/PianoUnlockCore.h" \
+      "$SRC_DIR/PianoUnlockPage.h" \
       "$SRC_DIR/PianoUnlockSystem.h" \
+      "$REPO_ROOT/tooling/native/piano-osk/OskPolicy.h" \
       "$SRC_DIR/piano-unlockd.mm" \
       "$SRC_DIR/piano-unlock-ctl.mm" \
       "$SRC_DIR/Plugin/Info.plist" \
