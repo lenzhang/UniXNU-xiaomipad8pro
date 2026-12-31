@@ -57,6 +57,9 @@ uint64_t nowUs(void *)
 }
 void sleepUs(void *, uint32_t us) { if (us >= 1000) IOSleep(us / 1000); else IODelay(us); }
 
+#ifdef PIANO_DEVAUTH_HOST   // tests/devauth_service_host.cpp: no cache maintenance outside the kernel, but the calls are checked
+void toPoc(const void *start, size_t length) { hostToPoc(start, length); }
+#else
 void toPoc(const void *start, size_t length)   // clean and invalidate
 {
   uint64_t ctr;
@@ -67,6 +70,7 @@ void toPoc(const void *start, size_t length)   // clean and invalidate
     __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
   __asm__ volatile("dsb sy" ::: "memory");
 }
+#endif
 
 // ---- secure calls: this kext's only user of them is the service's thread ----
 Sm8750Scm gScm;

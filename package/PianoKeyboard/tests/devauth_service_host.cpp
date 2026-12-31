@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host test of the token service (../PianoDevauth.cpp): the real file, with the real secure-call layer, lock, SHM bridge calls, codec,
+// session and image reader, over DevauthKernel.h. The secure world below checks what reaches it: the registers, that each buffer is
+// bridged and its cache lines were cleaned, and that the kernel-wide lock is held. Each case is a process of its own, because the
+// service's state is that of one start of the tablet. Run by run-devauth-host.py.
+#include "DevauthKernel.h"
+#define PIANO_DEVAUTH_HOST 1
+#define Sm8750ScmSmcInstruction hostSmc   // the secure world below, in place of the SMC instruction
+#include "../PianoDevauth.cpp"
+#include "DevauthVolume.h"
+#include <sys/wait.h>
+#define EVENTUALLY(x) do { for (unsigned i_ = 0; i_ < 10000 && !(x); ++i_) usleep(500); CHECK(x); } while (0)   // the thread goes on after its answer
+
+using namespace pianodevauth;
+#define CHECK(x) do { if (!(x)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); fflush(stdout); _exit(1); } } while (0)
+
+std::atomic<unsigned> hostSleptMs, hostAllocations, hostFailAllocation;
+std::atomic<long> hostHeap;
+volatile uint32_t sm8750_scm_owner, sm8750_scm_beat, sm8750_scm_bridged;
+static int latencyHolds;
+int piano_cpuidle_latency_hold(uint32_t) { return ++latencyHolds; }
+void piano_cpuidle_latency_release(int) { --latencyHolds; }
+
+static std::string gLog;
+static pthread_mutex_t gLogLock = PTHREAD_MUTEX_INITIALIZER;
+void hostLog(const char *line) { pthread_mutex_lock(&gLogLock); gLog += line; pthread_mutex_unlock(&gLogLock); }
+static bool logged(const char *what)
+{
+  pthread_mutex_lock(&gLogLock);
+  const bool found = gLog.find(what) != std::string::npos;
+  pthread_mutex_unlock(&gLogLock);
+  return found;
+}
+
+// ---- the disk: modem_a and modem_b, and the RPMB unit ----
+static Volume *gModem[2];
+static unsigned gReadErrors, gFinds, gPartReads, gRpmbInfos, gRpmbReads;
+static const char *const kModem[] = {"modem_a", "modem_b"};
+extern "C" int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
+{
+  CHECK(!sm8750_scm_owner);   // the disk is never asked with the secure-call lock held
+  ++gFinds;
+  for (unsigned i = 0; i < 2; ++i) {
+    if (strcmp(name, kModem[i]) || !gModem[i]) continue;
+    *lun = 4;
+    *first = 1000 + i * 100000;
+    *blocks = (gModem[i]->disk.size() + 4095) / 4096;
+    return 1;
+  }
+  return 0;
+}
+extern "C" int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
+{
+  CHECK(lun == 4 && blocks == 1 && lba >= 1000 && !sm8750_scm_owner);
+  ++gPartReads;
+  if (gReadErrors) { --gReadErrors; return 0; }
+  const Volume &v = *gModem[(lba - 1000) / 100000];
+  const size_t at = (lba - 1000) % 100000 * 4096;
+  CHECK(at < v.disk.size());
+  memset(dst, 0, 4096);
+  memcpy(dst, &v.disk[at], v.disk.size() - at < 4096 ? v.disk.size() - at : 4096);
+  return 1;
+}
+extern "C" int native_ufs_rpmb_info(uint32_t *sectors, uint32_t *frames) { ++gRpmbInfos; *sectors = 32768; *frames = 32; return 0; }
+extern "C" int native_ufs_rpmb_read(const uint8_t *request, void *answer, uint32_t frames)
+{
+  CHECK(!sm8750_scm_owner && request[0] == 0x5a && frames == 1);
+  ++gRpmbReads;
+  memset(answer, 0x3c, 512);
+  return 0;
+}
+
+// ---- the secure world ----
+enum : uint32_t { ClientEnv = 0x11, Register = 0x22, Loader = 0x33, App = 0x44 };
+static struct {
+  int64_t probe = -2;             // x0 of the call without buffers
+  uint64_t available = 1, enable = 0;
+  unsigned refuseBridge = 0;      // the 1-based create that is refused
+  unsigned failInvoke = 0;        // the 1-based invocation whose SMC fails
+  uint32_t taStatus = 0xaa00000d;
+  unsigned probes = 0, enables = 0, creates = 0, invokes = 0, phase = 0, reads = 0;
+  uint64_t in = 0, out = 0, rpmb = 0;
+  Bytes loaded;                   // the application QTEE was given
+  uint8_t uid[32] = {}, challenge[16] = {};
+} world;
+static struct { uint64_t pa, bytes; } bridge[8];
+static unsigned cleaned;          // bits: gIn, gOut, gRpmb since the last secure call
+void hostToPoc(const void *start, size_t length)
+{
+  for (unsigned i = 0; i < 3; ++i) if (start == kShared[i]->va && length >= kShared[i]->bytes) cleaned |= 1u << i;
+}
+static uint32_t get(const uint8_t *p, unsigned at) { uint32_t v; memcpy(&v, p + at, 4); return v; }
+static void set(uint8_t *p, unsigned at, uint32_t v) { memcpy(p + at, &v, 4); }
+static uint8_t *shared(uint64_t pa, uint64_t bytes)
+{
+  bool covered = !sm8750_scm_bridged;
+  for (const auto &b : bridge) covered |= pa >= b.pa && b.bytes && pa + bytes <= b.pa + b.bytes;
+  CHECK(covered);
+  uint8_t *p = IOBufferMemoryDescriptor::at(pa, bytes);
+  CHECK(p);
+  return p;
+}
+static void token(uint8_t out[16], const uint8_t challenge[16]) { for (unsigned i = 0; i < 16; ++i) out[i] = uint8_t(challenge[i] ^ 0xa5); }
+
+static void callback(uint8_t *o, uint32_t object, uint32_t op, uint32_t counts)
+{
+  memset(o, 0, kOutBytes);
+  set(o, 0, 0x55555555), set(o, 4, object), set(o, 8, op), set(o, 12, counts);
+}
+// One invocation; true: QTEE wants a callback answered first.
+static bool invoke(uint8_t *in, uint8_t *o)
+{
+  const uint32_t object = get(in, 0), op = get(in, 4), counts = get(in, 8);
+  auto at = [&](unsigned arg) { return get(in, 12 + 8 * arg); };
+  auto size = [&](unsigned arg) { return get(in, 16 + 8 * arg); };
+  auto give = [&](unsigned arg, uint32_t id) { set(in, 12 + 8 * arg, id); };
+  switch (world.invokes) {
+  case 1: CHECK(object == QTEE_OBJ_ROOT && op == 5 && counts == 0x1100); give(1, ClientEnv); return false;
+  case 2: CHECK(object == ClientEnv && counts == 0x1001 && get(in, at(0)) == 87); give(1, Register); return false;
+  case 3:   // the listener: QTEE asks for its memory while it registers it
+    CHECK(object == Register && counts == 0x0201 && get(in, at(0)) == 0x2000);
+    callback(o, PIANO_DEVAUTH_PRIMORDIAL, 0, 0x1110);
+    set(o, 16, 40), set(o, 20, 20), set(o, 24, PIANO_DEVAUTH_RPMB_MEM);
+    world.phase = 1;
+    return true;
+  case 4: CHECK(object == ClientEnv && counts == 0x1001 && get(in, at(0)) == 122); give(1, Loader); return false;
+  case 5:
+    CHECK(object == Loader && op == 1 && counts == 0x1012);
+    world.loaded.assign(in + at(0), in + at(0) + size(0));
+    set(in, 16 + 8 * 2, 8);
+    give(3, App);
+    return false;
+  default:   // a token; the application reads the RPMB first
+    CHECK(object == App && counts == 0x0424 && size(0) == 128);
+    memcpy(world.uid, in + at(0) + 12, 32);
+    memcpy(world.challenge, in + at(0) + 52, 16);
+    set(in, at(5), world.taStatus), set(in, at(5) + 4, 0x2020);
+    token(in + at(5) + 8, world.challenge);
+    callback(o, PIANO_DEVAUTH_RPMB_CBO, 0, 0x4020);
+    set(o, 16, 64), set(o, 20, 16), set(o, 24, 80), set(o, 28, 4);
+    uint8_t *r = shared(world.rpmb, kRpmbBytes);
+    memset(r, 0, 2048);
+    set(r, 0, 0x102), set(r, 4, 1), set(r, 8, 512), set(r, 12, 1024), set(r, 16, 512), set(r, 20, 2);
+    r[1024] = 0x5a;
+    world.phase = 2;
+    return true;
+  }
+}
+static void answer(const uint8_t *o)
+{
+  CHECK(get(o, 0) == 0);
+  if (world.phase == 1) {
+    uint64_t bytes;
+    memcpy(&world.rpmb, o + 40, 8);
+    memcpy(&bytes, o + 48, 8);
+    CHECK(bytes == kRpmbBytes);
+    shared(world.rpmb, bytes);
+  } else {
+    const uint8_t *r = shared(world.rpmb, kRpmbBytes);
+    CHECK(get(r, 0) == 0x102 && get(r, 4) == 0 && r[get(r, 12)] == 0x3c);
+    ++world.reads;
+  }
+  world.phase = 0;
+}
+
+extern "C" int hostSmc(void *, uint64_t x[8])
+{
+  CHECK(sm8750_scm_owner == PianoScmTagKeyboard && latencyHolds == 1);
+  const uint32_t fid = uint32_t(x[0]);
+  const uint64_t info = x[1], a = x[2], b = x[3], c = x[4], d = x[5];
+  x[0] = x[1] = x[2] = x[3] = 0;
+  switch (fid) {
+  case 0x42000601: CHECK((a & 0xffff) == 0x0c1c); x[1] = world.available; return 0;
+  case 0x42000c1c: ++world.enables; x[1] = world.enable; return 0;
+  case 0x42000c1e: {
+    CHECK(info == 4 && a == b && (a & 0xfff) == 6 && (c & 0xfff) == 0x200 && d == 3 && world.creates < 8);
+    if (++world.creates == world.refuseBridge) { x[1] = 2; return 0; }
+    bridge[world.creates - 1] = {a & ~0xfffull, c & ~0xfffull};
+    x[2] = world.creates;
+    return 0;
+  }
+  case 0x72000602:
+    CHECK(info == 0x224);   // Linux QCOM_SCM_ARGS(4, RW, VAL, RW, VAL): 4, then 2 << 4 and 2 << 8
+    if (!a) { ++world.probes; x[0] = uint64_t(world.probe); return 0; }
+    CHECK(!world.phase && cleaned == 7);
+    world.in = a, world.out = c;
+    CHECK(b > world.loaded.size() && d == kOutBytes);
+    cleaned = 0;
+    if (++world.invokes == world.failInvoke) { x[0] = uint64_t(int64_t(-2)); return 0; }
+    x[1] = invoke(shared(a, b), shared(c, d)) ? QTEE_RESULT_CALLBACK : 0;
+    return 0;
+  case 0x72000601:
+    CHECK(info == 0x22 && a == world.out && b == kOutBytes && world.phase && cleaned == 7);
+    cleaned = 0;
+    answer(shared(a, b));
+    return 0;
+  }
+  CHECK(!"a secure call nobody asked for");
+}
+
+// ---- the driver's side ----
+static std::atomic<unsigned> gWakes;
+static void woke(void *context)
+{
+  CHECK(context == &gWakes);
+  IOLockLock(gLock);   // it is called without the service's lock
+  IOLockUnlock(gLock);
+  ++gWakes;
+}
+static AuthService settle()
+{
+  for (unsigned i = 0; i < 10000; ++i, usleep(500)) if (state() != AuthService::starting) return state();
+  CHECK(!"the service hangs");
+}
+static bool answered(uint32_t *round, bool *ok, uint8_t token[16])
+{
+  for (unsigned i = 0; i < 10000; ++i, usleep(500)) if (take(round, ok, token)) return true;
+  return false;
+}
+static bool zero(const void *p, size_t n) { for (size_t i = 0; i < n; ++i) if (static_cast<const uint8_t *>(p)[i]) return false; return true; }
+
+static Bytes application()   // a joined image: one ELF with one loadable segment (nothing of the vendor's)
+{
+  Bytes e(0x1000 + 5000);
+  for (size_t i = 0x1000; i < e.size(); ++i) e[i] = uint8_t(i * 7 + 1);
+  memcpy(e.data(), "\177ELF\1\1\1", 7);
+  put(e, 16, 2, 2); put(e, 18, 40, 2); put(e, 20, 1, 4); put(e, 28, 52, 4); put(e, 40, 52, 2); put(e, 42, 32, 2); put(e, 44, 1, 2);
+  put(e, 52, 1, 4); put(e, 56, 0x1000, 4); put(e, 68, 5000, 4); put(e, 72, 5000, 4);
+  return e;
+}
+static const uint8_t kUid[16] = {0xde, 0xad, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+static void ask(uint32_t round, bool good)
+{
+  uint8_t challenge[16], want[16], got[16];
+  for (unsigned i = 0; i < 16; ++i) challenge[i] = uint8_t(round * 16 + i);
+  token(want, challenge);
+  CHECK(submit(round, kUid, challenge));
+  uint32_t r = 0;
+  bool ok = !good;
+  CHECK(answered(&r, &ok, got) && r == round && ok == good);
+  CHECK(!memcmp(world.uid, "DEAD0102030405060708090A0B0C0D0E", 32) && !memcmp(world.challenge, challenge, 16));
+  CHECK(good ? !memcmp(got, want, 16) : zero(got, 16));
+  CHECK(!take(&r, &ok, got));                                     // once
+  CHECK(zero(&gAnswer.token, 16) && zero(gRequest.uid, 16) && zero(gRequest.challenge, 16));
+}
+static void nothingSecret()
+{
+  for (const char *s : {"DEAD0102", "dead0102", "de ad 01", "10111213", "10 11 12"}) CHECK(!logged(s));
+}
+
+static void tokens()
+{
+  uint8_t none[16] = {};
+  uint32_t round;
+  bool ok;
+  CHECK(!submit(1, none, none) && !take(&round, &ok, none) && state() == AuthService::off);
+  CHECK(start(woke, &gWakes) && start(woke, &gWakes));            // the second one changes nothing
+  CHECK(settle() == AuthService::ready && world.probes == 1 && world.loaded == application());
+  const Status s = status();
+  CHECK(s.step == Step::serving && s.bridges == 1 && s.imageBytes == application().size() && world.creates == 3 && sm8750_scm_bridged);
+  CHECK(!sm8750_scm_owner && !latencyHolds);
+  ask(1, true);
+  ask(2, true);
+  world.taStatus = 0x12345678;                                    // refused: the service goes on
+  ask(3, false);
+  CHECK(state() == AuthService::ready);
+  world.taStatus = 0;
+  ask(4, true);
+  EVENTUALLY(status().tokens == 3 && gWakes == 5);                // one for ready, one for each answer
+  const Status t = status();
+  CHECK(t.tokens == 3 && t.failures == 1 && t.rpmbReads == 4 && gRpmbReads == 4 && world.reads == 4 && t.rpmbWrites == 0);
+  CHECK(gRpmbInfos == 1 && world.enables == 1 && hostHeap == 0);
+  nothingSecret();
+}
+static void secondPartition()   // modem_a has no devauth
+{
+  delete gModem[0];
+  gModem[0] = new Volume({{"KEYMINT MBN", application()}});
+  CHECK(start(woke, &gWakes) && settle() == AuthService::ready && logged("application read from modem_b"));
+}
+static void noBridges()
+{
+  world.available = 0;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::ready && status().bridges == 0 && !world.creates && !world.enables);
+  ask(1, true);
+}
+static void readErrors()   // a disk that answers late, then one that does not answer in time: off, and the next request starts again
+{
+  gReadErrors = 7;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::ready && hostSleptMs >= kImagePauseMs && hostHeap == 0);
+}
+static void readErrorsForLong()
+{
+  gReadErrors = ~0u;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::off && status().rc == DevauthImageRead && status().step == Step::image);
+  CHECK(!world.creates && !world.enables && !hostAllocations && hostHeap == 0);
+  EVENTUALLY(gWakes == 1);
+  gReadErrors = 0;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::ready);
+  ask(1, true);
+}
+static void noApplication()
+{
+  for (Volume *&v : gModem) { delete v; v = new Volume({{"KEYMINT MBN", application()}}); }
+  CHECK(start(woke, &gWakes) && settle() == AuthService::failed && status().rc == DevauthImageMissing && !hostSleptMs);
+  uint8_t none[16] = {};
+  CHECK(!submit(1, none, none) && !world.enables && hostHeap == 0);
+  CHECK(start(woke, &gWakes) && state() == AuthService::failed && world.probes == 1);   // not tried again
+}
+static void noObjectCalls()
+{
+  world.probe = -1;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::failed && status().step == Step::probe && !gFinds && !world.enables);
+}
+static void noMemory()   // the third buffer: the first two are given back and the next request tries again
+{
+  hostFailAllocation = 3;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::off && !world.enables && !gIn.memory && !gOut.memory);
+  for (auto *m : IOBufferMemoryDescriptor::all) CHECK(!m);
+  EVENTUALLY(hostHeap == 0);
+  hostFailAllocation = 0;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::ready);
+}
+static void bridgeRefused()   // one buffer refused: no object call may name it, and no buffer goes back to the system
+{
+  world.refuseBridge = 2;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::failed && !world.invokes && status().step == Step::bridge);
+  CHECK(gIn.memory && gOut.memory && gRpmb.memory && !sm8750_scm_owner);
+}
+static void loadFails()
+{
+  world.failInvoke = 5;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::failed && status().failedStep == 5 && status().step == Step::load);
+  CHECK(status().scm != 0 && gIn.memory && !sm8750_scm_owner);
+  EVENTUALLY(hostHeap == 0);
+}
+static void tokenCallFails()   // the secure call itself fails: the session is over, the driver is told
+{
+  world.failInvoke = 6;
+  CHECK(start(woke, &gWakes) && settle() == AuthService::ready);
+  uint8_t challenge[16] = {1}, got[16];
+  uint32_t round;
+  bool ok = true;
+  CHECK(submit(9, kUid, challenge) && answered(&round, &ok, got) && round == 9 && !ok && zero(got, 16));
+  for (unsigned i = 0; i < 2000 && state() == AuthService::ready; ++i) usleep(500);
+  CHECK(state() == AuthService::failed && status().failedStep == 6 && !submit(10, kUid, challenge));
+  nothingSecret();
+}
+
+int main()
+{
+  static const struct { const char *name; void (*run)(); } cases[] = {
+      {"tokens", tokens}, {"the second partition", secondPartition}, {"no SHM bridges", noBridges}, {"late disk", readErrors},
+      {"dead disk, then a new start", readErrorsForLong}, {"no application", noApplication}, {"no object calls", noObjectCalls},
+      {"no memory, then a new start", noMemory}, {"a bridge refused", bridgeRefused}, {"load fails", loadFails},
+      {"token call fails", tokenCallFails}};
+  unsigned failed = 0;
+  for (const auto &c : cases) {
+    fflush(stdout);
+    const pid_t child = fork();
+    if (!child) {
+      alarm(60);
+      for (Volume *&v : gModem) v = new Volume({{"DEVAUTH MBN", application()}});
+      c.run();
+      _exit(0);
+    }
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child || status) { ++failed; printf("FAIL: %s (%#x)\n", c.name, unsigned(status)); }
+  }
+  printf("%s: the token service over a modelled secure world: %zu cases, %u failed\n", failed ? "FAIL" : "PASS", sizeof cases / sizeof cases[0], failed);
+  return failed != 0;
+}

@@ -179,6 +179,7 @@ package/PianoKeyboard/tests/devauth_host.c                  # SUITE: package/Pia
 package/PianoKeyboard/tests/qcomtee_host.c                  # SUITE: package/PianoKeyboard/tests/run-devauth-host.py
 package/PianoKeyboard/tests/devauth_image_host.cpp          # SUITE: package/PianoKeyboard/tests/run-devauth-host.py
 package/PianoKeyboard/tests/scm_bridge_host.cpp             # SUITE: package/PianoKeyboard/tests/run-devauth-host.py
+package/PianoKeyboard/tests/devauth_service_host.cpp        # SUITE: package/PianoKeyboard/tests/run-devauth-host.py
 package/PianoPower/tests/full-stats/smc.cpp               # ARGS: run by package/PianoPower/tests/full-stats/host.py
 package/PianoPower/tests/full-stats/telemetry.cpp         # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/full_history_host.cpp            # ARGS: run by package/PianoPower/tests/full_history_host.py
