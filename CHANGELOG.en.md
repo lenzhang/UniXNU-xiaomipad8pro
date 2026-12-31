@@ -7,6 +7,10 @@ Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions 
 
 ## [Unreleased]
 
+- **The touch controller goes back to its idle state when the finger is gone (`W-490`, #29)**: after one touch it used to report at full rate for good, and the kernel took about 40 % of a core on an idle desktop. It now idles 3 seconds after the last touch: 45 frames a minute instead of 7,200, about 7 % of a core; while touching, a frame costs 0.38 ms of processor time instead of 2.8 ms. **Verified on a tablet** (tablet 1, 01-01).
+- **A charger is used up to the current it declares (`W-492`)**: a plain 9 V / 3 A charger used to give 1.6 A (about 14 W); the tablet now asks for the current the charger itself lists, 3 A at most, and steps back when the charger refuses or its voltage sags. The battery's current, voltage and temperature limits are unchanged. **Host-tested only, not yet on a tablet**.
+- **Near full, the charger runs the tablet (`W-495`)**: above 97 % or with the 80 % limit on, "charging" used to flip and the battery gave current while plugged in. The battery now keeps taking a little until it is full; full or at the limit, the charger supplies the tablet and the battery rests. **Host-tested only, not yet on a tablet**.
+
 ## [v1.3.6] — 2027-01-01
 
 Every user should update (see [docs/release-notes/v1.3.6.en.md](docs/release-notes/v1.3.6.en.md)). The GPU driver is still DirectMetal `v1.3.3`.
