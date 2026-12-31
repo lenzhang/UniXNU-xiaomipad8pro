@@ -10,7 +10,7 @@ codesign -d --entitlements - "$out/uxact" 2>/dev/null | grep -q kTCCServicePostE
 if codesign -d --entitlements - "$out/uxact-plain" 2>/dev/null | grep -q kTCC; then echo "uxact-plain has an entitlement"; exit 1; fi
 # Side by side: each test has a folder of its own.
 export PYTHONDONTWRITEBYTECODE=1
-tests=(Recorded Rate Animation Delay Wake App)
+tests=(Recorded Rate Animation Delay Wake App Cpu)
 while read -r name; do tests+=("Script.$name"); done < <(sed -n '/^class Script/,$ s/^    def \(test_[a-z_0-9]*\).*/\1/p' "$here/test_ux_goals.py")
 pids=()
 for t in "${tests[@]}"; do python3 "$here/test_ux_goals.py" "$out" "$t" > "$out/$t.log" 2>&1 & pids+=($!); done

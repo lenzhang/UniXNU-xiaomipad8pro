@@ -156,6 +156,17 @@ class Rate(Case):
         self.assertIn('no flip trace', self.one('VOID', self.args, '', self.marks))
         self.assertIn('set to 60 Hz', self.one('VOID', ['rate', 'x', 110, 50, 60], Trace().run(990, 3010), self.marks))
 
+    def test_a_blinking_cursor_is_no_movement(self):
+        # TextEdit on the tablet, 2026-12-31: the cursor's picture every 92 ms, the first swipe shows after 236 ms.
+        t = Trace()
+        for at in range(700, 1200, 92):
+            t.at(at)
+        line = self.one('MISS', self.args, t.run(1236, 2010).run(2990, 4010), ['M 1000 begin x', 'M 2000 end x', 'M 3000 begin x', 'M 4000 end x'])
+        self.assertRegex(line, r'longest gap 23\d ms .*0\.00 s into movement 1 of 2; first moved after \d ms \(median\), slowest 23\d ms in movement 1')
+
+    def test_where_the_longest_gap_is(self):
+        self.assertIn('the longest gap 0.90 s into movement 1 of 1', self.one('MISS', self.args, Trace().run(990, 1900).run(1960, 3010), self.marks))
+
     def test_a_frozen_list_that_did_scroll_is_a_miss(self):
         self.one('MISS', self.args, Trace().at(900).at(1050).at(2900), self.marks + ['M 3100 moved x yes'])
 
@@ -243,7 +254,39 @@ class App(Case):
         t = Trace().at(1500).at(2420)
         self.assertIn('no window or no picture', self.one('VOID', ['app', 'a', .6, 1.5], t, self.marks))
         self.assertIn('not started twice', self.one('VOID', ['app', 'a', .6, 1.5], t, self.marks[:4]))
-        self.assertIn('is open', self.one('VOID', ['app', 'a', .6, 1.5], t, ['V a the app is open: quit it first']))
+        self.assertIn('is open', self.one('VOID', ['app', 'a', .6, 1.5], t, ['V a the app is open with unsaved work']))
+
+    def test_notes_and_cost(self):
+        marks = [*self.marks, 'M 9401 cost a the app used 0.30 s of processor time', 'M 900 note a it was open and was quit for this', 'M 1 note b another']
+        line = self.one('OK', ['app', 'a', .6, 1.5], Trace().at(1500).at(2420).at(9100).at(9430), marks)
+        self.assertIn('the app used 0.30 s of processor time;', line)
+        self.assertTrue(line.endswith('; it was open and was quit for this'), line)
+
+
+class Cpu(Case):
+    def test_between_two_readings(self):
+        # A recorded reading, and the same after 2 s: cpu6-7 half of it at its lowest level and half at its highest.
+        text = (HERE / '../../piano-top/tests/fixtures/cpufreq-sample1.txt').read_text()
+        lists = re.findall(r'res_ms=(\S+)', text)
+        self.assertEqual(len(lists), 2)
+        levels = [[x.split(':') for x in one.split(',')] for one in lists]
+        levels[1][0][1] = str(int(levels[1][0][1]) + 1000)
+        levels[1][-1][1] = str(int(levels[1][-1][1]) + 1000)
+        levels[0][3][1] = str(int(levels[0][3][1]) + 2000)
+        later = text
+        for old, new in zip(lists, levels):
+            later = later.replace(old, ','.join(':'.join(x) for x in new))
+        later = re.sub(r' launch_boost_ms=(\d+)', lambda m: f' launch_boost_ms={int(m[1]) + 1500}', later)
+        for name, body in (('a', text), ('b', later)):
+            (self.dir / name).write_text(body)
+        r = subprocess.run([UXT, 'cpu', 'cpu:x', str(self.dir / 'a'), str(self.dir / 'b')], capture_output=True, text=True, check=True)
+        self.assertRegex(r.stdout, r'^cpu:x +INFO ')
+        self.assertIn(f'cpu0-5 mean {levels[0][3][0]} of {levels[0][-1][0]} MHz', r.stdout)
+        self.assertIn(f'cpu6-7 mean {(int(levels[1][0][0]) + int(levels[1][-1][0])) / 2:.0f} of {levels[1][-1][0]} MHz', r.stdout)
+        self.assertIn('raised for app starts 1.5 s, for input 0.0 s', r.stdout)
+        self.assertNotIn('nan', r.stdout)
+        r = subprocess.run([UXT, 'cpu', 'cpu:x', str(self.dir / 'none'), str(self.dir / 'b')], capture_output=True, text=True, check=True)
+        self.assertIn('no machdep.piano_cpufreq_state', r.stdout)
 
 
 class Script(Case):
@@ -259,6 +302,7 @@ if os.environ.get('T_HANG'):
     def end(*_): open(os.environ['T_DIR'] + '/told', 'w').close(); sys.exit(143)
     signal.signal(signal.SIGTERM, end); time.sleep(60)
 if op == 'apps':
+    if os.environ.get('T_OPEN'): print('R /Some Where/System Settings.app', flush=True); m('note', 'app:settings', 'it was open and was quit for this')
     for a in sys.argv[2:]:
         l = a.split('=')[0]
         for i in range(2): m('open', l); m('pid', l); m('seen', l); time.sleep(.03)
@@ -298,9 +342,10 @@ while a + i * 8.3333 < now(): print('P', i, '%.3f 0 5 %d %d 1 1' % (a + i * 8.33
         'pgrep': 'exec /usr/bin/pgrep "${@/#^/}"',
         'caffeinate': 'echo $$ >> "$T_DIR/awake"; exec sleep 60',
         'pmset': '',
+        'open': 'echo "$*" >> "$T_DIR/opened"',
         'sysadminctl': 'echo "screenLock delay is 300 seconds"',
         'sysctl': '''case "$*" in *idle_state) echo "state=lit hz=120 selected_hz=${T_HZ:-120} still=0";; *boottime) echo "{ sec = $(( $(date +%s) - 600 )), usec = 1 }";;
-*bootargs) echo "a piano-version=1.2.3 b";; *loadavg) echo "{ 1.0 1.0 1.0 }";; *trustcache_add*) echo "$*" >> "$T_DIR/trusted";; *) exit 1;; esac''',
+*bootargs) echo "a piano-version=1.2.3 b";; *loadavg) echo "{ 1.0 1.0 1.0 }";; *trustcache_add*) echo "$*" >> "$T_DIR/trusted";; *inject=report) [ -z "${T_OLD:-}" ];; *) exit 1;; esac''',
         'drag': 'sleep 1; echo "native_window_drag: elapsed=10.0s step_hz=119.80"',
     }
 
@@ -340,6 +385,28 @@ while a + i * 8.3333 < now(): print('P', i, '%.3f 0 5 %d %d 1 1' % (a + i * 8.33
         self.assertEqual((r.returncode, r.stderr), (2, ''))
         self.assertTrue((self.dir / 'kept/drag.p').exists())
         self.assertNotIn(str(self.dir), r.stdout)
+
+    def test_against_an_earlier_run(self):
+        old = self.dir / 'old'
+        old.write_text('piano-version=1.0 | panel 120 Hz\nmenu:bar           MISS  median 131 ms (<= 100), slowest 140 ms | 5 samples; why\n  before:          OK    9 ms\n')
+        r = self.script('--only', 'menus', '--against', str(old))
+        self.assertIn('before: piano-version=1.0', r.stdout)
+        out = r.stdout.splitlines()
+        at = next(i for i, x in enumerate(out) if x.startswith('menu:bar'))
+        self.assertEqual(out[at + 1], '  before:          MISS  median 131 ms (<= 100), slowest 140 ms')
+        self.assertEqual(out[at + 3], '  before:          not in that run')
+        self.assertIn('1 OK, 0 MISS, 2 VOID', out[-1])
+        self.assertEqual(self.script('--against', str(self.dir / 'none')).returncode, 64)
+
+    def test_an_open_app_is_opened_again(self):
+        r = self.script('--only', 'apps', T_OPEN='1')
+        self.assertEqual((self.dir / 'opened').read_text(), '-g /Some Where/System Settings.app\n')
+        self.assertIn('opened again: System Settings', r.stdout)
+        self.assertRegex(r.stdout, r'app:settings .*; it was open and was quit for this')
+
+    def test_an_older_touch_driver_is_said(self):
+        self.assertIn('slower than by hand', self.script('--only', 'menus', T_OLD='1').stdout)
+        self.assertNotIn('slower than by hand', self.script('--only', 'menus').stdout)
 
     def test_only(self):
         r = self.script('--only', 'drag,menus')

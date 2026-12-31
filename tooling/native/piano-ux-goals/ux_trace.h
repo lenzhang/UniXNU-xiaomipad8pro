@@ -158,6 +158,32 @@ static inline void uxAdd(UxRate *r, const UxTrace *tr, double a, double b, doubl
     if (!prev || tail >= limit) { r->time += tail; uxGap(r, tail, limit); }
 }
 
+// Where a movement begun at `a` first shows: the first picture that another follows within 3 refreshes. A picture alone is the blinking
+// cursor or the clock. 0: no two such pictures by b.
+static inline double uxStart(const UxTrace *tr, double a, double b)
+{
+    const UxPresent *prev = NULL;
+    for (size_t i = 0; i < tr->n && tr->p[i].t <= b; i++) {
+        const UxPresent *e = &tr->p[i];
+        if (!uxPicture(e) || e->t <= a) continue;
+        if (prev && e->frame - prev->frame <= 3) return prev->t;
+        prev = e;
+    }
+    return 0;
+}
+
+// Where in (a, b] the longest gap `gap` begins, in ms after a.
+static inline double uxGapAt(const UxTrace *tr, double a, double b, double gap)
+{
+    double prev = a;
+    for (size_t i = 0; i < tr->n && tr->p[i].t <= b; i++) {
+        if (!uxPicture(&tr->p[i]) || tr->p[i].t <= a) continue;
+        if (prev > a && tr->p[i].t - prev >= gap - 0.001) return prev - a;
+        prev = tr->p[i].t;
+    }
+    return b - prev >= gap - 0.001 && prev > a ? prev - a : 0;
+}
+
 static inline double uxPerSecond(const UxRate *r) { return r->time > 0 ? r->intervals * 1000.0 / r->time : 0; }
 static inline double uxPanelHz(const UxRate *r) { return r->frameTime > 0 ? r->refreshes * 1000.0 / r->frameTime : 0; }
 

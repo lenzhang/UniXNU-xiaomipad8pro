@@ -6,11 +6,13 @@
 //   uxtrace import READINGS FILE           the same from saved readings of the sysctl, one after the other (the first is the start)
 //   uxtrace mark VERB LABEL [TEXT]         one mark, now
 //   uxtrace wake CYCLES                    display off, on, off ...: marks
-//   uxtrace touch SAMPLES X Y              one drag each through machdep.piano_touch_inject (piano-touch-inject=1): marks
+//   uxtrace touch SAMPLES X Y              one drag each through machdep.piano_touch_inject: marks
+//   uxtrace report MARKS                   until SIGTERM: what a finger does to the clocks, for each posted event in this growing file
 //   uxtrace grade rate|anim NAME MIN MAXGAP HZ FILE MARKS [SPAN]
 //   uxtrace grade delay NAME MEDIAN P95 FILE MARKS [still|once]
 //   uxtrace grade wake NAME MAX FILE MARKS
 //   uxtrace grade app NAME SECOND FIRST FILE MARKS [boot]      seconds; boot: the first start is the first since the tablet's start
+//   uxtrace cpu NAME BEFORE AFTER          two readings of machdep.piano_cpufreq_state: how fast the processor ran between them
 // A grade is one line: scene, value and target, OK, MISS or VOID, and where the time went. VOID is what was not measured.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -148,7 +150,8 @@ static int import(const char *readings, const char *path)
 
 // ---- the display off and on
 
-// A Boolean of the first service of this class: -1 without it.
+// A Boolean of the first service of this class: -1 without it. PianoBacklight publishes under Apple's class name (WindowServer's
+// sandbox asks for it: package/PianoBacklight/PianoBacklightClient.h), and sets the flag in the pass that wrote the chips' enable bits.
 static int serviceFlag(const char *class, CFStringRef key)
 {
     io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(class));
@@ -159,7 +162,7 @@ static int serviceFlag(const char *class, CFStringRef key)
     IOObjectRelease(s);
     return on;
 }
-static int lit(void) { return serviceFlag("PianoBacklight", CFSTR("piano-backlight-lit")); }
+static int lit(void) { return serviceFlag("AppleARMBacklight", CFSTR("piano-backlight-lit")); }
 static int waitLit(int want, double ms)
 {
     const double end = nowMs() + ms;
@@ -218,7 +221,7 @@ static int touch(int samples, int x, int y)
     uint64_t moved = 0;
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
-    if (injected(&before, NULL)) { puts("V touch no injection: start the tablet with piano-touch-inject=1, or use --finger"); return 0; }
+    if (injected(&before, NULL)) { puts("V touch no injection in this PianoTouch: use --finger"); return 0; }
     signal(SIGTERM, onStop);
     for (int i = 0; i < samples && !gStop; i++) {
         char script[128];
@@ -235,16 +238,114 @@ static int touch(int samples, int x, int y)
     return 0;
 }
 
+// Posted events pass by the drivers, whose HID reports raise the processor's clocks for 200 ms and end a still picture's 30 Hz. This sends
+// the same notice (PianoTouch, the word "report") every 8 ms while a hand would: a click 100 ms, the fingers of a swipe 400 ms.
+static int report(const char *path)
+{
+    char line[400], word[] = "report";
+    double until = 0;
+    int c;
+    size_t n = 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 1;
+    signal(SIGTERM, onStop);
+    signal(SIGINT, onStop);
+    const pid_t parent = getppid();
+    for (double sent = 0; !gStop && getppid() == parent; sleepMs(2)) {
+        for (clearerr(f); (c = fgetc(f)) != EOF;) {
+            if (c != '\n') { if (n < sizeof line - 1) line[n++] = (char)c; continue; }
+            line[n] = 0;
+            n = 0;
+            double t;
+            char verb[16];
+            if (sscanf(line, "M %lf %15s", &t, verb) != 2) continue;
+            const double hold = !strcmp(verb, "begin") ? 400 : !strcmp(verb, "event") || !strcmp(verb, "go") || !strcmp(verb, "open") ? 100 : 0;
+            until = fmax(until, hold > 0 ? t + hold : 0);
+        }
+        const double now = nowMs();
+        if (now > until || now - sent < 8) continue;
+        if (sysctlbyname(INJECT, NULL, NULL, word, strlen(word))) return 1;
+        sent = now;
+    }
+    return 0;
+}
+
+// ---- how fast the processor ran
+
+static double after(const char *text, const char *key)
+{
+    const char *at = text ? strstr(text, key) : NULL;
+    return at ? atof(at + strlen(key)) : NAN;
+}
+
+// "res_ms=MHz:ms,MHz:ms ..." since the start, one list a cluster.
+static double meanMhz(const char *before, const char *later, double *top)
+{
+    const char *a = before ? strstr(before, " res_ms=") : NULL, *b = later ? strstr(later, " res_ms=") : NULL;
+    double all = 0, work = 0;
+    if (!a || !b) return NAN;
+    for (a += 8, b += 8; *a && *b && *a != ' ' && *b != ' ';) {
+        char *ea, *eb;
+        const double mhz = strtod(a, &ea), then = *ea == ':' ? strtod(ea + 1, &ea) : 0;
+        const double same = strtod(b, &eb), now = *eb == ':' ? strtod(eb + 1, &eb) : 0;
+        if (ea == a || eb == b || mhz != same) return NAN;
+        all += now - then;
+        work += mhz * (now - then);
+        *top = mhz;
+        a = ea + (*ea == ',');
+        b = eb + (*eb == ',');
+    }
+    return all > 0 ? work / all : NAN;
+}
+
+static char *readFile(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    char *text = calloc(1, 65536);
+    if (f && text) (void)!fread(text, 1, 65535, f);
+    if (f) fclose(f);
+    return text;
+}
+
+static int cpu(const char *name, const char *before, const char *later)
+{
+    char *a = readFile(before), *b = readFile(later), mode[32] = "";
+    double top[2] = {0, 0};
+    if (!a || !b || !*a || !*b) { printf("%-18s INFO  no machdep.piano_cpufreq_state\n", name); return 0; }
+    const char *state = strstr(b, " power_state=");
+    if (state) sscanf(state, " power_state=%31s", mode);
+    const double profile = after(b, " profile=");
+    printf("%-18s INFO  %s, %s, skin %.0f C;", name, mode, profile == 3 ? "High Power" : profile == 1 ? "Low Power" : "Automatic", after(b, " skin_mC=") / 1000);
+    const char *ca = a, *cb = b;
+    for (int c = 0; c < 2; c++) {
+        char key[8];
+        snprintf(key, sizeof key, " | c%d ", c);
+        ca = ca ? strstr(ca, key) : NULL;
+        cb = cb ? strstr(cb, key) : NULL;
+        const double mean = meanMhz(ca, cb, &top[c]);
+        printf(" cpu%s mean %.0f of %.0f MHz, allowed at the end %.0f;", c ? "6-7" : "0-5", mean, top[c], after(cb, " ceil_mhz="));
+    }
+    printf(" raised for app starts %.1f s, for input %.1f s\n", (after(b, " launch_boost_ms=") - after(a, " launch_boost_ms=")) / 1000,
+           (after(b, " input_boost_ms=") - after(a, " input_boost_ms=")) / 1000);
+    free(a);
+    free(b);
+    return 0;
+}
+
 // ---- the grades
 
+static const UxMarks *gMarks;
 static int result(const char *name, const char *status, const char *value, const char *format, ...)
 {
-    char why[400];
+    char why[600];
     va_list ap;
     va_start(ap, format);
     vsnprintf(why, sizeof why, format, ap);
     va_end(ap);
-    printf("%-18s %-5s %s%s%s\n", name, status, value, *value && *why ? " | " : "", why);
+    printf("%-18s %-5s %s%s%s", name, status, value, *value && *why ? " | " : "", why);
+    for (size_t i = 0; gMarks && i < gMarks->n; i++)
+        if (!strcmp(gMarks->m[i].verb, "note") && !strcmp(gMarks->m[i].label, name)) printf("; %s", gMarks->m[i].text);
+    putchar('\n');
     return 0;
 }
 
@@ -273,8 +374,11 @@ static void rateCause(const UxRate *r, char *out, size_t size)
 static int gradeRate(const char *mode, const char *name, double min, double maxGap, double hz, const UxTrace *tr, const UxMarks *ms, double span)
 {
     UxRate r = {0};
-    char value[160], why[400];
+    char value[160], why[500];
     unsigned windows = 0, still = 0;
+    UxSet starts = {0};
+    double late = 0, gapAt = 0;
+    unsigned lateIn = 0, gapIn = 0;
     const char *none = whyVoid(ms, name);
     if (none) return result(name, "VOID", "", "%s", none);
     for (size_t i = 0; i < ms->n; i++) {
@@ -289,7 +393,16 @@ static int gradeRate(const char *mode, const char *name, double min, double maxG
             if (!uxAnimation(tr, m->t, span, maxGap, &a, &b)) { still++; windows++; continue; }
         } else continue;
         windows++;
-        uxAdd(&r, tr, a, b, maxGap);
+        const double gap = r.gap, start = !strcmp(mode, "rate") ? uxStart(tr, a, b) : 0;
+        if (start > 0) {
+            const double wait = start - a;
+            uxPut(&starts, wait);
+            if (wait > late) { late = wait; lateIn = windows; }
+            if (wait > UX_HEAD_MS) { r.time += wait; uxGap(&r, wait, maxGap); }
+            r.lost += uxLost(tr, a, start - 0.002);
+        }
+        uxAdd(&r, tr, start > 0 ? start - 0.001 : a, b, maxGap);
+        if (r.gap > gap) { gapAt = uxGapAt(tr, a, b, r.gap); gapIn = windows; }
     }
     const UxMark *moved = uxFind(ms, 0, "moved", name, NULL);
     if (!windows) return result(name, "VOID", "", "the scene did not run");
@@ -302,6 +415,10 @@ static int gradeRate(const char *mode, const char *name, double min, double maxG
     const double rate = uxPerSecond(&r);
     snprintf(value, sizeof value, "%.1f pictures/s (>= %.0f), longest gap %.0f ms (< %.0f)", rate, min, r.gap, maxGap);
     rateCause(&r, why, sizeof why);
+    size_t used = strlen(why);
+    if (r.gap >= maxGap / 2 && r.gap > 20) used += (size_t)snprintf(why + used, sizeof why - used, "; the longest gap %.2f s into movement %u of %u", gapAt / 1000, gapIn, windows);
+    if (windows > 1 && starts.n && used < sizeof why)
+        snprintf(why + used, sizeof why - used, "; first moved after %.0f ms (median), slowest %.0f ms in movement %u", uxRank(&starts, 50), late, lateIn);
     return result(name, rate >= min && r.gap < maxGap ? "OK" : "MISS", value, "%s", why);
 }
 
@@ -370,7 +487,7 @@ static int gradeWake(const char *name, double max, const UxTrace *tr, const UxMa
 static int gradeApp(const char *name, double second, double first, const UxTrace *tr, const UxMarks *ms, int boot)
 {
     double took[2] = {-1, -1};
-    char parts[2][240] = {"", ""}, value[160];
+    char parts[2][380] = {"", ""}, value[160];
     int n = 0;
     const char *none = whyVoid(ms, name);
     for (size_t i = 0; i < ms->n && n < 2; i++) {
@@ -384,7 +501,9 @@ static int gradeApp(const char *name, double second, double first, const UxTrace
             const double own = seen->t - (pid ? pid->t : m->t);
             int used = pid ? snprintf(parts[n], sizeof parts[n], "until the process runs %.2f, ", (pid->t - m->t) / 1000) : 0;
             used += snprintf(parts[n] + used, sizeof parts[n] - (size_t)used, "until its window %.2f, until the picture %.2f", own / 1000, (e->t - seen->t) / 1000);
-            if (input) snprintf(parts[n] + used, sizeof parts[n] - (size_t)used, "; answers input %.2f s after the request", (input->t - m->t) / 1000);
+            if (input) used += snprintf(parts[n] + used, sizeof parts[n] - (size_t)used, "; answers input %.2f s after the request", (input->t - m->t) / 1000);
+            const UxMark *cost = uxFind(ms, i + 1, "cost", name, "open");
+            if (cost && used < (int)sizeof parts[n]) snprintf(parts[n] + used, sizeof parts[n] - (size_t)used, "; %s", cost->text);
         }
         n++;
     }
@@ -418,6 +537,7 @@ static int grade(int c, char **v)
     if (!f) return result(name, "VOID", "", "no marks");
     while (fgets(line, sizeof line, f)) uxMarkLine(&ms, line);
     fclose(f);
+    gMarks = &ms;
     const char *none = whyVoid(&ms, name);
     if (load(&tr, v[at]) || !tr.n) return result(name, "VOID", "", "%s", none ? none : "no flip trace: the kernel has none, or it could not be read");
     const char *extra = c > at + 2 ? v[at + 2] : NULL;
@@ -435,6 +555,8 @@ int main(int c, char **v)
     if (c >= 4 && !strcmp(v[1], "mark")) { printf("M %.3f %s %s %s\n", nowMs(), v[2], v[3], c > 4 ? v[4] : ""); return 0; }
     if (c == 3 && !strcmp(v[1], "wake")) return wake(atoi(v[2]));
     if (c == 5 && !strcmp(v[1], "touch")) return touch(atoi(v[2]), atoi(v[3]), atoi(v[4]));
+    if (c == 3 && !strcmp(v[1], "report")) return report(v[2]);
+    if (c == 5 && !strcmp(v[1], "cpu")) return cpu(v[2], v[3], v[4]);
     if (c >= 7 && !strcmp(v[1], "grade")) {
         const int rc = grade(c - 2, v + 2);
         if (rc != 64) return rc;

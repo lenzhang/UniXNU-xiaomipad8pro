@@ -1,23 +1,25 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # piano-ux-goals.sh: the tablet's everyday speed against fixed targets, one line per scene (README.md). About 3 minutes, on the tablet,
-# as root, a user logged in, the panel lit and unlocked, nobody touching it, the apps of the list closed.
-#   piano-ux-goals.sh [--only NAME[,NAME ...]] [--trust] [--after-boot] [--finger] [--keep FOLDER]
+# as root, a user logged in, the panel lit and unlocked, nobody touching it.
+#   piano-ux-goals.sh [--only NAME[,NAME ...]] [--trust] [--after-boot] [--finger] [--keep FOLDER] [--against FILE]
 #   scenes: apps drag scroll animations touch menus wake unlock
 #   --trust       puts uxact's CDHash in the kernel's run-time trust cache (it stays there until the tablet starts again), so that it may
 #                 send scroll, click and key events. Without it, and without an Accessibility grant, those scenes are VOID.
 #   --after-boot  the first start of each app is the first since the tablet started: it is graded too
-#   --finger      touch: somebody taps the window, instead of the injection that needs piano-touch-inject=1
+#   --finger      touch: somebody taps the window, instead of the injected finger
 #   --keep        the flip traces and marks go to this folder
+#   --against     a print-out of an earlier run (or its --keep folder): under each scene stands what it was then
 # unlock runs only when it is named: somebody has to unlock the screen.
-# It opens and closes its own windows, a folder and five or more apps. An app that is open already is left alone (VOID). No AppleScript, no
-# stack tools, no names or contents of windows. Exit: 0 all OK, 1 a MISS, 2 no MISS but something VOID, 64 usage.
+# It opens and closes its own windows, a folder and five or more apps. An app of the list that is open is asked to quit and opened again
+# at the end; with unsaved work it is left alone (VOID). No AppleScript, no stack tools, no names or contents of windows.
+# Exit: 0 all OK, 1 a MISS, 2 no MISS but something VOID, 64 usage.
 set -u
 PATH=${UX_STUBS:+$UX_STUBS:}/usr/bin:/bin:/usr/sbin:/sbin
 export LC_ALL=C
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-ONLY="" TRUST=0 BOOT="" FINGER=0 KEEP=""
-usage() { sed -n '5,14p' "$0" | cut -c3-; exit 64; }
+ONLY="" TRUST=0 BOOT="" FINGER=0 KEEP="" AGAINST=""
+usage() { sed -n '5,17p' "$0" | cut -c3-; exit 64; }
 while [ $# -gt 0 ]; do
   case $1 in
     --only) ONLY=${2:-}; [ -n "$ONLY" ] || usage; shift ;;
@@ -25,6 +27,7 @@ while [ $# -gt 0 ]; do
     --after-boot) BOOT=boot ;;
     --finger) FINGER=1 ;;
     --keep) KEEP=${2:-}; [ -n "$KEEP" ] || usage; shift ;;
+    --against) AGAINST=${2:-}; [ -d "$AGAINST" ] && AGAINST=$AGAINST/results; [ -r "$AGAINST" ] || { echo "--against: cannot read ${2:-nothing}"; exit 64; }; shift ;;
     *) usage ;;
   esac
   shift
@@ -48,7 +51,7 @@ UXT=$HERE/uxtrace
 
 W=$(mktemp -d /private/var/tmp/piano-ux-goals.XXXXXX) || exit 64
 chmod 755 "$W"
-AWAKE="" REC="" JOB=""
+AWAKE="" REC="" JOB="" FEEL=""
 # By process number: only what runs from this run's own folder, and the drag tool.
 stop_own() { local own; for own in $(pgrep -f "$1"); do kill -TERM "$own" 2>/dev/null; done; }
 finish() {
@@ -57,8 +60,10 @@ finish() {
   stop_own "^$W/uxact"; stop_own "^$DRAGTOOL"
   for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "^$W/uxact" > /dev/null 2>&1 || break; sleep 0.3; done
   local pid
-  for pid in $JOB $REC $AWAKE; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done    # all gone before their folder is
-  if [ -n "$KEEP" ]; then mkdir -p "$KEEP" && cp "$W"/*.p "$W"/*.m "$W"/*.err "$W"/results "$KEEP"/ 2>/dev/null; fi
+  for pid in $JOB $FEEL $REC $AWAKE; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done    # all gone before their folder is
+  # What was open before is opened again, in the background.
+  sed -n 's/^R //p' "$W"/*.m 2>/dev/null | sort -u | while IFS= read -r pid; do session open -g "$pid" < /dev/null && echo "opened again: $(basename "$pid" .app)"; done
+  if [ -n "$KEEP" ]; then mkdir -p "$KEEP" && cp "$W"/*.p "$W"/*.m "$W"/*.err "$W"/*.cpu? "$W"/results "$KEEP"/ 2>/dev/null; fi
   rm -f "$W"/{list,folder,empty}/{.DS_Store,*} "$W"/{.DS_Store,*} 2>/dev/null; rmdir "$W/list" "$W/folder" "$W/empty" "$W" 2>/dev/null   # its own folder, no recursive delete
 }
 DRAGTOOL=${UX_DRAG:-/usr/local/bin/piano-window-drag}
@@ -76,14 +81,32 @@ act() {
   done
   wait "$JOB" 2>/dev/null; JOB=""
 }
+cpustate() { sysctl -n machdep.piano_cpufreq_state > "$1" 2>/dev/null || rm -f "$1"; }
 record() {
   : > "$W/$1.m"
+  cpustate "$W/$1.cpu0"
+  # What a finger does to the clocks comes with the posted events: PianoTouch from 2026-12-31 on.
+  if [ "$FELT" = 1 ]; then "$UXT" report "$W/$1.m" 2>/dev/null & FEEL=$!; fi
   "$UXT" record "$W/$1.p" 2> "$W/$1.err" & REC=$!
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do [ -e "$W/$1.p.ready" ] || ! kill -0 "$REC" 2>/dev/null && break; sleep 0.1; done
   sleep 0.3
 }
-recorded() { sleep 0.2; kill -TERM "$REC" 2>/dev/null; wait "$REC" 2>/dev/null; REC=""; }
-show() { tee -a "$W/results"; }
+recorded() {
+  sleep 0.2
+  kill -TERM "$REC" 2>/dev/null; wait "$REC" 2>/dev/null; REC=""
+  [ -z "$FEEL" ] || { kill -TERM "$FEEL" 2>/dev/null; wait "$FEEL" 2>/dev/null; FEEL=""; }
+  cpustate "$W/$1.cpu1"
+  [ ! -s "$W/$1.cpu0" ] || "$UXT" cpu "cpu:${1#scroll-}" "$W/$1.cpu0" "$W/$1.cpu1" >> "$W/results.cpu"
+}
+# A scene's line, and with --against what it was in the earlier run.
+show() {
+  local name rest
+  while read -r name rest; do
+    printf '%-18s %s\n' "$name" "$rest" | tee -a "$W/results"
+    [ -z "$AGAINST" ] || awk -v n="$name" '$1 == n && $2 ~ /^(OK|MISS|VOID)$/ { sub(/^[^ ]+ +/, ""); sub(/ \| .*/, ""); was = $0 }
+      END { printf "  before:          %s\n", (was == "" ? "not in that run" : was) }' "$AGAINST"
+  done
+}
 grade() { local mode=$1 name=$2; shift 2; "$UXT" grade "$mode" "$name" "$@" | show; }
 
 : > "$W/results"
@@ -101,8 +124,11 @@ CHECK=$(session "$ACT" check 2>/dev/null | grep '^check')
 [ -n "$CHECK" ] || { echo "the session's half does not run as $ID"; exit 64; }
 HZ=$(sysctl -n machdep.piano_dpu_idle_state 2>/dev/null | sed -n 's/.*selected_hz=\([0-9]*\).*/\1/p' | head -1)
 [ -n "$HZ" ] || HZ=${CHECK##*hz=}
+FELT=0; ! sysctl -w machdep.piano_touch_inject=report > /dev/null 2>&1 || FELT=1
 UP=$(( $(date +%s) - $(sysctl -n kern.boottime | sed 's/.*{ sec = \([0-9]*\).*/\1/') ))
 echo "$(sysctl -n kern.bootargs | tr ' ' '\n' | grep '^piano-version=') | panel $HZ Hz | up $((UP / 60)) min | load $(sysctl -n vm.loadavg | awk '{print $2}') |$(pmset -g batt | sed -n "s/.*'\(.*\)'.*/ \1/p" | head -1) | $CHECK"
+[ $FELT = 1 ] || echo "this PianoTouch does not take \"report\": posted clicks and swipes run without the clocks a finger brings, so slower than by hand"
+[ -z "$AGAINST" ] || echo "before: $(grep -m1 '^piano-version=' "$AGAINST" || echo "$AGAINST")"
 case $CHECK in *locked=1*) LOCKED=1 ;; *) LOCKED=0 ;; esac
 [ $LOCKED = 0 ] || [ "$ONLY" = unlock ] || { echo "the screen is locked: unlock it first"; exit 64; }
 if [ -n "$BOOT" ] && [ $UP -gt 1800 ]; then echo "--after-boot: the tablet has been up for $((UP / 60)) min, so the first starts are not graded"; BOOT=""; fi
@@ -119,7 +145,8 @@ apps() {
     "app:terminal=/System/Applications/Utilities/Terminal.app"
   [ -z "$extra" ] || set -- "$@" "app:third-party=$extra"
   list="finder safari settings notes calendar photos terminal third-party"
-  record apps; act 150 "$W/apps.m" apps "$@"; recorded
+  record apps; act 240 "$W/apps.m" apps "$@"; recorded apps
+  [ -z "$extra" ] || echo "M 0 note app:third-party this app is $(basename "$extra" .app)" >> "$W/apps.m"
   [ -n "$extra" ] || echo "V app:third-party none of WPS, Word, Chrome and WeChat is installed" >> "$W/apps.m"
   for label in $list; do
     class=$SMALL; case $label in safari|photos|third-party) class=$BIG ;; esac
@@ -137,7 +164,7 @@ drag() {
   wait "$JOB"; JOB=""
   # The middle of the ten seconds: the window opening and closing are not the drag.
   "$UXT" mark over drag | awk '{ printf "M %.3f begin drag\nM %.3f end drag\n", $2 - 9000, $2 - 700 }' > "$W/drag.m"
-  recorded
+  recorded drag
   steps=$(sed -n 's/.*step_hz=\([0-9.]*\).*/\1/p' "$W/drag.tool" | tail -1)
   [ -n "$steps" ] || echo "V drag the drag tool printed no result" >> "$W/drag.m"
   # shellcheck disable=SC2086
@@ -155,7 +182,7 @@ scroll() {
   chmod 644 "$W/page.html" "$W/text.txt"
   local name path file speed range
   while IFS='|' read -r name path file speed range; do
-    record "scroll-$name"; act 40 "$W/scroll-$name.m" scroll "scroll:$name" "$path" "$file" "$speed" "$range" 4 < /dev/null; recorded
+    record "scroll-$name"; act 40 "$W/scroll-$name.m" scroll "scroll:$name" "$path" "$file" "$speed" "$range" 4 < /dev/null; recorded "scroll-$name"
     # shellcheck disable=SC2086
     grade rate "scroll:$name" $SCROLL "$HZ" "$W/scroll-$name.p" "$W/scroll-$name.m"
   done <<EOF
@@ -168,7 +195,7 @@ EOF
 
 animations() {
   local name
-  record animations; act 60 "$W/animations.m" animations 2; recorded
+  record animations; act 60 "$W/animations.m" animations 2; recorded animations
   for name in mission-in mission-out minimise restore full-in full-out; do
     # shellcheck disable=SC2086
     grade anim "anim:$name" $ANIMATION "$HZ" "$W/animations.p" "$W/animations.m" 1500
@@ -189,11 +216,11 @@ touch_() {
   else
     act 20 "$W/pointer.m" pointer 24
   fi
-  recorded
+  recorded touch
   if [ -s "$W/pointer.m" ]; then
     # shellcheck disable=SC2086
     other=$("$UXT" grade delay touch $TOUCH "$W/touch.p" "$W/pointer.m" still | grep -E '(OK|MISS)' | sed 's/^touch *[A-Z]* *//; s/ (<= [0-9]*)//g; s/ |.*//')
-    echo "V touch no injection (piano-touch-inject=1) and no --finger${other:+; a posted click, without the driver: $other}" > "$W/touch.m"
+    echo "V touch no injection in this PianoTouch and no --finger${other:+; a posted click, without the driver: $other}" > "$W/touch.m"
   fi
   # shellcheck disable=SC2086
   grade delay touch $TOUCH "$W/touch.p" "$W/touch.m" still
@@ -202,7 +229,7 @@ touch_() {
 menus() {
   local name
   mkdir -p "$W/empty"; chown "$ID" "$W/empty"
-  record menus; act 60 "$W/menus.m" menus 5 "$W/empty"; recorded
+  record menus; act 60 "$W/menus.m" menus 5 "$W/empty"; recorded menus
   for name in bar context monitor; do grade delay "menu:$name" $MENU 0 "$W/menus.p" "$W/menus.m"; done
 }
 
@@ -213,12 +240,12 @@ wake() {
   esac
   kill "$AWAKE" 2>/dev/null; wait "$AWAKE" 2>/dev/null
   caffeinate -i -s -t 90 & AWAKE=$!
-  record wake; "$UXT" wake 3 >> "$W/wake.m" & JOB=$!; wait "$JOB"; JOB=""; recorded
+  record wake; "$UXT" wake 3 >> "$W/wake.m" & JOB=$!; wait "$JOB"; JOB=""; recorded wake
   grade wake wake $WAKE "$W/wake.p" "$W/wake.m"
 }
 
 unlock() {
-  record unlock; echo "unlock the screen now (60 s)"; act 70 "$W/unlock.m" unlock 60; recorded
+  record unlock; echo "unlock the screen now (60 s)"; act 70 "$W/unlock.m" unlock 60; recorded unlock
   grade delay unlock $UNLOCK 0 "$W/unlock.p" "$W/unlock.m" once
 }
 
@@ -228,5 +255,6 @@ for s in apps drag scroll animations touch menus wake unlock; do
   case $s in touch) touch_ ;; *) $s ;; esac
 done
 [ -n "$ONLY" ] || echo "unlock             VOID  run --only unlock and unlock the screen by hand" | show
+cat "$W/results.cpu" 2>/dev/null
 grep -h '^V left-open' "$W"/*.m 2>/dev/null | sed 's/^V left-open/NOT CLEAN:/'
 awk -v s=$(( $(date +%s) - T0 )) '{ n[$2]++ } END { printf "%d OK, %d MISS, %d VOID in %d s\n", n["OK"], n["MISS"], n["VOID"], s; exit n["MISS"] ? 1 : n["VOID"] ? 2 : 0 }' "$W/results"
