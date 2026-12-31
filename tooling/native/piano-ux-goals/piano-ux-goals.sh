@@ -49,15 +49,17 @@ UXT=$HERE/uxtrace
 W=$(mktemp -d /private/var/tmp/piano-ux-goals.XXXXXX) || exit 64
 chmod 755 "$W"
 AWAKE="" REC="" JOB=""
+# By process number: only what runs from this run's own folder, and the drag tool.
+stop_own() { local own; for own in $(pgrep -f "$1"); do kill -TERM "$own" 2>/dev/null; done; }
 finish() {
   trap '' INT TERM HUP PIPE
   # The session's half closes what it opened when it is told to stop.
-  pkill -TERM -f "^$W/uxact" 2>/dev/null; pkill -TERM -f "^$DRAGTOOL" 2>/dev/null
+  stop_own "^$W/uxact"; stop_own "^$DRAGTOOL"
   for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "^$W/uxact" > /dev/null 2>&1 || break; sleep 0.3; done
   local pid
   for pid in $JOB $REC $AWAKE; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done    # all gone before their folder is
   if [ -n "$KEEP" ]; then mkdir -p "$KEEP" && cp "$W"/*.p "$W"/*.m "$W"/*.err "$W"/results "$KEEP"/ 2>/dev/null; fi
-  rm -rf "$W"
+  rm -f "$W"/{list,folder,empty}/{.DS_Store,*} "$W"/{.DS_Store,*} 2>/dev/null; rmdir "$W/list" "$W/folder" "$W/empty" "$W" 2>/dev/null   # its own folder, no recursive delete
 }
 DRAGTOOL=${UX_DRAG:-/usr/local/bin/piano-window-drag}
 trap finish EXIT
@@ -70,7 +72,7 @@ act() {
   session "$ACT" "$@" >> "$marks" 2>> "$marks.err" & JOB=$!
   while kill -0 "$JOB" 2>/dev/null; do
     sleep 0.2; n=$((n + 1))
-    if [ $n -gt $((secs * 5)) ]; then pkill -TERM -f "^$W/uxact"; echo "V left-open $1 did not end within $secs s and was stopped" >> "$marks"; break; fi
+    if [ $n -gt $((secs * 5)) ]; then stop_own "^$W/uxact"; echo "V left-open $1 did not end within $secs s and was stopped" >> "$marks"; break; fi
   done
   wait "$JOB" 2>/dev/null; JOB=""
 }
