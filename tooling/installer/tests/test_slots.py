@@ -11,9 +11,12 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
+import zlib
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
+import off_charge  # noqa: E402
 import slots  # noqa: E402
 
 PAGE = slots.PAGE
@@ -230,6 +233,50 @@ class Slots(unittest.TestCase):
         line = slots.report(tablet_files.Shell(t))
         self.assertRegex(line, r'^SLOTS active=a android=updating vendor_boot_a=\S+ vab=merging:src_b whole=a:0,b:0 '
                                r'misfit=a:vendor,b:vendor_dlkm\+mi_product\+system\+product$')
+
+
+
+class OffCharge(unittest.TestCase):
+    """The number the storage driver needs to let HyperOS charge a tablet that is off: only with a whole HyperOS in slot A."""
+    def build(self, change=None, boot='1', **kw):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = write_images(folder, **{'written': '1', **kw})
+        path('vendor_boot_a').write_bytes(vendor_boot(boot))
+        if change:
+            change(path)
+        shell = mock.Mock(path=lambda name: path(name.removeprefix('/dev/disk/by-partlabel/')))
+        target = folder / 'work/off-charge'
+        with mock.patch('builtins.print') as said:
+            self.assertEqual(off_charge.build(shell, target), target)
+        self.assertEqual('charging=HyperOS' in said.call_args.args[0], target.read_text() != '0\n')
+        return target.read_text(), path
+
+    def test_a_whole_hyperos_gives_the_checksum_of_slot_bs_table(self):
+        text, path = self.build()
+        with path('super').open('rb') as disk:
+            disk.seek(3 * PAGE + METADATA)
+            block = disk.read(PAGE)
+        self.assertEqual(block[:4], struct.pack('<I', slots.HEADER_MAGIC))
+        self.assertEqual(text, f'{zlib.crc32(block) & 0x7fffffff}\n')
+        self.assertNotEqual(self.build(empty='b')[0], text)   # an update of HyperOS writes that table: another number
+        with mock.patch.object(zlib, 'crc32', return_value=0x80000000):
+            self.assertEqual(self.build()[0], '1\n')          # 0 means no
+
+    def test_anything_less_is_no(self):
+        def geometry(at, value):
+            def change(path):
+                with path('super').open('r+b') as disk:
+                    for copy in (1, 2):
+                        disk.seek(copy * PAGE + at)
+                        disk.write(struct.pack('<I', value))
+            return change
+        for name, case in {
+                'slot B holds the system': dict(written='2'), 'a system of the user': dict(flags=(2, 0)),
+                'another vendor_boot': dict(boot='2'), 'no vendor_boot': dict(change=lambda path: path('vendor_boot_a').unlink()),
+                'one slot': dict(change=geometry(44, 1)), 'no super': dict(change=lambda path: path('super').unlink()),
+                'no vbmeta': dict(change=lambda path: path('vbmeta_a').write_bytes(bytes(PAGE)))}.items():
+            with self.subTest(name):
+                self.assertEqual(self.build(**case)[0], '0\n')
 
 
 if __name__ == '__main__':

@@ -30,6 +30,8 @@ FAKES = {
       "-w machdep.piano_bootflag=11") [ -e "$PAD/old" ] || echo 176 > "$PAD/flag" ;;
       "-n machdep.piano_bootflag") cat "$PAD/flag" ;;
       "-w machdep.piano_bootguard_clear=1") echo 0 > "$PAD/guard" ;;
+      "-n machdep.native_ufs_off_charge") cat "$PAD/charge" 2>/dev/null ;;
+      "-w machdep.native_ufs_off_charge="*) [ ! -e "$PAD/refuse" ] && echo "${2#*=}" > "$PAD/charge" ;;
       *) exit 1 ;; esac''',
     'pgrep': f'[ "$2" = "{SESSION}" ] || kill $PPID', 'logger': 'exit 0', 'sync': 'exit 0', 'diskutil': 'exit 1',
     'shutdown': 'echo "$*" >> "$PAD/restarts"',
@@ -288,6 +290,35 @@ class Round(unittest.TestCase):
         self.assertIn('did not take the numbers of this tablet\'s panel: refused', said)
         pen.unlink()                                                             # the unit is off
         self.assertEqual(self.tool('boot')[0], 0)
+
+    def test_the_storage_driver_hears_at_each_start_whether_hyperos_charges_a_tablet_that_is_off(self):
+        esp, charge = self.mac / 'Volumes/ESP/EFI/UniXNU', self.root / 'charge'
+        esp.mkdir(parents=True)
+        (esp / 'off-charge').write_text('123456789\n')
+        self.assertNotIn('charging while switched off', self.tool('boot')[1])    # a driver without it
+        self.assertFalse(charge.exists())
+
+        def start(text):
+            (esp / 'off-charge').write_bytes(text) if text is not None else (esp / 'off-charge').unlink()
+            charge.write_text('77')
+            rc, said = self.tool('boot')
+            self.assertEqual(rc, 0)
+            return charge.read_text().strip(), said
+        number, said = start(b'123456789\n')
+        self.assertEqual(number, '123456789')
+        self.assertIn("with HyperOS's charging picture", said)
+        for text in (b'0\n', b'', b'1 2\n', b'-5\n', b'0x10\n', b'12345678901\n', b'\xff\x00\n', None):
+            number, said = start(text)
+            self.assertEqual(number, '0', text)
+            self.assertIn('a charger starts macOS', said)
+        own = self.mac / 'private/var/piano/start-on-charger'                    # the user's own no
+        own.touch()
+        self.assertEqual(start(b'123456789\n')[0], '0')
+        own.unlink()
+        (self.root / 'refuse').touch()
+        number, said = start(b'123456789\n')
+        self.assertEqual(number, '77')
+        self.assertIn('the storage driver refused it', said)
 
     def test_early_boot_apply_skips_second_restart_unless_metal_bundle_changed(self):
         pgrep = self.root / 'bin/pgrep'

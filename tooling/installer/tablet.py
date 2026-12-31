@@ -50,6 +50,7 @@ from local import LocalFastboot, LocalSerial, kernel_name, read_uevent
 import macos_release
 import menu_config
 from network import parse_version
+import off_charge
 import panel_numbers
 import sensors
 import slots
@@ -1958,10 +1959,12 @@ class TabletInstaller(Environment):
             self.put_files(root, {**self.device_files(), **files})
 
     def device_files(self):
-        """This tablet's own ESP files: its identity, its sensor pack when one was built, and its panel's numbers where Android has them."""
+        """This tablet's own ESP files: its identity, its sensor pack when one was built, its panel's numbers where Android has them, and
+        whether it may charge in HyperOS while switched off."""
         pack = self.work / 'sensors/piano-sensors.pack'
         numbers = panel_numbers.build(self.channel, self.work / 'piano-touch.numbers')
-        return {identity.FILE: self.identity_file(), **({sensors.PACK: pack} if pack.is_file() else {}),
+        charge = off_charge.build(self.channel, self.work / 'off-charge')
+        return {identity.FILE: self.identity_file(), off_charge.PATH: charge, **({sensors.PACK: pack} if pack.is_file() else {}),
                 **({panel_numbers.PATH: numbers} if numbers else {})}
 
     def installed_window(self):

@@ -585,6 +585,22 @@ panel_numbers() {
   rm -f "$numbers"
 }
 
+# Switched off from macOS, the tablet charges in HyperOS's own charging mode instead of starting macOS when a charger comes (W-516). The
+# driver takes the installer's number (tooling/installer/off_charge.py) for this start and checks it; $CHARGE_STARTS is the user's own no.
+CHARGE_STARTS=$R/private/var/piano/start-on-charger
+off_charge() {
+  sysctl -n machdep.native_ufs_off_charge >/dev/null 2>&1 && mount_hidden_esp || return 0
+  number=$(mktemp "${TMPDIR:-/tmp}/off-charge.XXXXXXXX") || return 0
+  esp_get EFI/UniXNU/off-charge "$number" 2>/dev/null
+  value=$(head -n 1 "$number" | grep -Ex '[0-9]{1,10}')
+  rm -f "$number"
+  if [ -e "$CHARGE_STARTS" ]; then value=0; fi
+  if ! sysctl -w "machdep.native_ufs_off_charge=${value:=0}" >/dev/null 2>&1; then
+    log "charging while switched off: the storage driver refused it (its reason is in the kernel's log); a charger starts macOS"
+  elif [ "$value" = 0 ]; then log "charging while switched off: not on this tablet, or not wanted; a charger starts macOS"
+  else log "charging while switched off: with HyperOS's charging picture"; fi
+}
+
 boot() {
   # Mount Shared and apply any pending userland update early during system startup, before the user logs into the desktop:
   # unpacking and running install.sh --live after login lags the session, and a restart (when needed) must not interrupt it.
@@ -592,6 +608,7 @@ boot() {
   tries=30      # ESP / legacy Shared may still be checked while the system starts
   until shared || [ -n "$ESP_MNT" ] || [ -d "$R/Volumes/Shared" ]; do tries=$((tries - 1)); [ $tries -gt 0 ] || break; sleep 2; done
   panel_numbers      # first: before the login window is touched
+  off_charge
   if [ -d "$U" ]; then
     checked_early=1
     reconcile_boot
