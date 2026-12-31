@@ -29,8 +29,9 @@ private struct PianoFacePasswordField: NSViewRepresentable {
     box.field.delegate = box
     box.field.stringValue = ""
     box.field.font = .systemFont(ofSize: 18)
-    box.field.controlSize = .extraLarge
-    box.field.bezelStyle = .roundedBezel
+    box.field.isBordered = false
+    box.field.drawsBackground = false
+    box.field.focusRingType = .none
     box.field.placeholderString = PianoL10n.s(en: "Mac login password", zh: "Mac 登录密码")
     box.field.setAccessibilityIdentifier("face.password")
     DispatchQueue.main.async { [field = box.field] in field.window?.makeFirstResponder(field) }
@@ -110,7 +111,7 @@ struct PianoFaceUnlockView: View {
   @ViewBuilder private var password: some View {
     Text(PianoL10n.s(en: "Confirm with the Mac Password", zh: "用 Mac 登录密码确认")).font(.system(size: 20, weight: .semibold))
     Text(Self.caution).font(.system(size: 14)).fixedSize(horizontal: false, vertical: true)
-    PianoFacePasswordField(box: box).frame(maxWidth: 420).frame(height: 44)
+    PianoFacePasswordField(box: box).pianoFieldBox()
       .onAppear { box.submit = { model.record(password: $0) } }
     HStack(spacing: 12) {
       PianoPill(id: "face.cancel", title: PianoL10n.s(en: "Cancel", zh: "取消")) { model.cancel() }

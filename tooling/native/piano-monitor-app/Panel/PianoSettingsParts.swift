@@ -188,3 +188,13 @@ struct PianoValueRow: View {
       .font(.system(size: 15)).padding(.horizontal, 16).frame(minHeight: 40).accessibilityElement(children: .combine)
   }
 }
+
+extension View {
+  /// The box around the one password field of a page, which has the keyboard's focus as long as the page shows. AppKit's own bezel stays 28 pt high.
+  func pianoFieldBox() -> some View {
+    let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+    return padding(.horizontal, 14).frame(maxWidth: 420, minHeight: 44, maxHeight: 44)
+      .background(Color(nsColor: .textBackgroundColor), in: shape)
+      .overlay { shape.strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false) }
+  }
+}

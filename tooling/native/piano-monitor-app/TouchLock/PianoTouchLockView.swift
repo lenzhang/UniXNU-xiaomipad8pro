@@ -31,8 +31,9 @@ private struct PianoMacPasswordField: NSViewRepresentable {
     box.field.delegate = box
     box.field.stringValue = ""
     box.field.font = .systemFont(ofSize: 18)
-    box.field.controlSize = .extraLarge
-    box.field.bezelStyle = .roundedBezel
+    box.field.isBordered = false
+    box.field.drawsBackground = false
+    box.field.focusRingType = .none
     box.field.placeholderString = PianoL10n.s(en: "Mac login password", zh: "Mac 登录密码")
     box.field.setAccessibilityIdentifier("touchlock.password")
     DispatchQueue.main.async { [field = box.field] in field.window?.makeFirstResponder(field) }
@@ -283,7 +284,7 @@ struct PianoTouchLockView: View {
       // The bytes are taken over before this returns; the field's own copy is wiped behind it.
       model.submit(password: bytes)
     }, box: passwordBox)
-    .frame(maxWidth: 420).frame(height: 44)
+    .pianoFieldBox()
     problemLine
     HStack(spacing: 12) {
       cancelButton
