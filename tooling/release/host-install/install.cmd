@@ -392,7 +392,8 @@ goto :cleanup
 
 :check_installer_image
 if not exist "%IMAGE%" (
-    echo [错误] 未找到启动镜像: %IMAGE%
+    rem A folder such as "UniXNU ^(1^)" would close this block: the path stays in quotes until the line runs.
+    for %%P in ("%IMAGE%") do echo [错误] 未找到启动镜像: %%~P
     echo        installer.img was not found. Nothing was written to the tablet: unpack the whole download and start this script from its folder.
     echo        请确认 installer.img 与本脚本在同一目录，或通过 --image PATH 指定。
     set "EXIT_CODE=1"
@@ -417,7 +418,7 @@ if not exist "%SUMS_FILE%" (
 set "EXPECTED_HASH="
 for /f "usebackq tokens=1,*" %%A in ("%SUMS_FILE%") do call :parse_sum_line "%%~A" "%%~B"
 if not defined EXPECTED_HASH (
-    echo [错误] 在 %SUMS_FILE% 中未找到 installer.img 的校验记录。
+    for %%P in ("%SUMS_FILE%") do echo [错误] 在 %%~P 中未找到 installer.img 的校验记录。
     echo        The checksum list has no line for installer.img. Nothing was written to the tablet: download the complete release again.
     echo        请重新下载完整的发布包，或仅在确认镜像可信时使用 --skip-sha256。
     set "EXIT_CODE=1"

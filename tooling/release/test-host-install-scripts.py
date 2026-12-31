@@ -429,6 +429,19 @@ class HostInstallTest(unittest.TestCase):
         self.assertEqual(paren_depth, 0, 'unbalanced parentheses in install.cmd')
         self.assertEqual(sorted(targets - labels), [], 'undefined goto/call label targets in install.cmd')
 
+    def test_11b_no_bare_path_in_a_block_of_install_cmd(self):
+        # cmd puts a variable's text in before it looks for the closing bracket: "...\\UniXNU (1)\\installer.img" ended the block there.
+        depth, bare = 0, []
+        for line in (HOST_INSTALL / 'install.cmd').read_text('utf-8').splitlines():
+            if line.startswith('::') or re.match(r'\s*rem\b', line):
+                continue
+            code = re.sub(r'\^[()]', '', re.sub(r'"[^"]*"', '""', line))
+            if depth and re.search(r'%(IMAGE|IMG_DIR|CACHE_DIR|SUMS_FILE|FASTBOOT|PY_CMD|SCRIPT_DIR|TMP_OUT)%', code):
+                bare.append(line.strip())
+            depth += bool(re.search(r'\(\s*$', code)) - bool(re.match(r'\s*\)', code))
+        self.assertEqual(depth, 0)
+        self.assertEqual(bare, [])
+
     def test_12_pack_maint_release_copies_launchers_without_adding_to_sums(self):
         dist = self.root / 'packed'
         dist.mkdir()
