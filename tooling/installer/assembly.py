@@ -244,7 +244,7 @@ def apple_name(component):
     return f'apple/{build}/{transfer.apple_members(build)[1][component]["file"]}'
 
 
-def keep(release, files):
+def keep_for_next(release, files):
     """FILES, {name in the ESP's cache: file}, are left on the tablet for the next version (hard links: they take no memory)."""
     for name, path in files.items():
         link = Path(release.out) / KEPT / name
@@ -345,7 +345,7 @@ def unpacked(release, cache, work):
         unpack(cache, output, (role,))
     release.status('uefi')
     release_files.uefi(output / 'setup', Path(release.programs) / 'lzma-encode', lambda rows: published(release, cache / 'uefi', rows))
-    keep(release, {f'uefi/{path.name}': path for path in (cache / 'uefi').glob('*') if re.fullmatch('[0-9a-f]{64}', path.name)})
+    keep_for_next(release, {f'uefi/{path.name}': path for path in (cache / 'uefi').glob('*') if re.fullmatch('[0-9a-f]{64}', path.name)})
     return output
 
 
@@ -495,7 +495,7 @@ def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, be
     release.status('programs')
     files, records = programs(release, output, work)
     if kernelcache:
-        keep(release, {apple_name('KernelCache'): kernelcache})
+        keep_for_next(release, {apple_name('KernelCache'): kernelcache})
     with stock_firmware.stock(release.shell) as reader:
         known = stock_firmware.installed_set(reader)
         kc = collection(output, kernelcache, reader, known, release.status)
@@ -709,7 +709,7 @@ def update(esp, installed, downloads, release):
     try:
         if system:   # first: nothing else is of use when it is another macOS
             trusted = {name: transfer.download_member(source, members[name], downloads, fetched, release.mirror) for name in TRUST_CACHES}
-            keep(release, {apple_name(name): path for name, path in trusted.items()})
+            keep_for_next(release, {apple_name(name): path for name, path in trusted.items()})
             apple = apple_trust(trusted)
             system.trust(apple, ())
         archives(release, cache, fetched)

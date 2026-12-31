@@ -389,7 +389,7 @@ def seal_standalone_boot(uefi, output, avb_sources=(), capacity=16384):
 
 
 MODULES = b'Usb.efi', b'Panel.xml'   # of the UEFI, fetched for it
-APPLE_KC = 'apple/26C1/kernelcache'
+APPLE_KC = assembly.apple_name('KernelCache')
 
 
 class Release:
@@ -406,12 +406,11 @@ class Release:
         shutil.rmtree(work, ignore_errors=True)
         (output / 'setup').mkdir(parents=True)
         work.mkdir()
-        (work / 'fetched').write_bytes(b'module')
         for data in MODULES:
             (work / sha(data)).write_bytes(data)
-            assembly.keep(release, {f'uefi/{sha(data)}': work / sha(data)})
-        (work / 'fetched').write_bytes(b'collection ' + self.macos.encode())
-        assembly.keep(release, {APPLE_KC: work / 'fetched'})
+            assembly.keep_for_next(release, {f'uefi/{sha(data)}': work / sha(data)})
+        fetched = work / 'fetched'
+        fetched.write_bytes(b'collection ' + self.macos.encode())
         for name, data in (('selector.bin', b'selector'), ('uefi.img', b'uefi' + self.version.encode()), ('apply-update.sh', b'apply ' + self.version.encode()),
                            ('userland-update.tar', b'programs ' + self.version.encode()), ('kernel.adt', test_board_files.release_tree())):
             (output / 'setup' / name).write_bytes(data)
@@ -436,7 +435,7 @@ class Release:
                 mock.patch.multiple(assembly.stock_firmware, stock=stock, installed_set=lambda reader: dict(short_name='os3')), \
                 mock.patch.multiple(assembly.macos_release, release=lambda: self.macos), \
                 mock.patch.multiple(assembly.trust_gate, make_trust=lambda records, base: json.dumps(records).encode()):
-            return assembly.boot_tree(release, output, work, record, its_seed or seed, self.records, APPLE if system else b'apple', None, before, system)
+            return assembly.boot_tree(release, output, work, record, its_seed or seed, self.records, APPLE if system else b'apple', fetched, before, system)
 
     def driver_files(self, kc, reader, known, tree):
         path = tree / 'EFI/UniXNU/firmware/gpu.bin'
