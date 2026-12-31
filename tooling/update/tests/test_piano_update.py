@@ -258,6 +258,37 @@ class Round(unittest.TestCase):
         self.assertEqual(self.tool('install', '--no-restart')[0], 0)
         self.assertEqual(self.restarts(), 0)
 
+    def test_the_touch_driver_gets_the_panels_numbers_at_each_start(self):
+        esp = self.mac / 'Volumes/ESP/EFI/UniXNU'
+        esp.mkdir(parents=True)
+        pen, got = self.mac / 'usr/local/bin/piano-pen', self.root / 'numbers'
+        pen.parent.mkdir(parents=True)
+        pen.write_text('#!/bin/sh\n[ -z "$(cat "$PAD/refuse" 2>/dev/null)" ] || { echo refused; exit 1; }\n'
+                       'cp "$2" "$PAD/numbers"; cat "$PAD/guard" > "$PAD/guard-then"; echo "$2" > "$PAD/name"\n')
+        pen.chmod(0o755)
+        rc, said = self.tool('boot')
+        self.assertEqual((rc, got.exists()), (0, False))             # an Android without them
+        self.assertIn('no numbers of the touch panel', said)
+        (esp / 'piano-touch.numbers').write_bytes(b'\x00made up')
+        rc, said = self.tool('boot')
+        self.assertEqual((rc, got.read_bytes()), (0, b'\x00made up'))
+        self.assertIn('the touch driver has the numbers', said)
+        self.assertNotIn('made up', said)
+        self.assertEqual((self.root / 'guard-then').read_text().strip(), '0')    # the second start: the guard of the first was cleared
+        (self.root / 'guard').write_text('82')
+        self.tool('boot')
+        self.assertEqual((self.root / 'guard-then').read_text().strip(), '82')   # handed over before the desktop is waited for
+        self.assertFalse(Path((self.root / 'name').read_text().strip()).exists())
+        got.unlink()
+        self.assertEqual(self.tool('housekeeping', '--delayed')[0], 0)           # after a live update from a version without this step
+        self.assertTrue(got.exists())
+        (self.root / 'refuse').write_text('1')
+        rc, said = self.tool('boot')
+        self.assertEqual((rc, (self.root / 'guard').read_text().strip()), (0, '0'))
+        self.assertIn('did not take the numbers of this tablet\'s panel: refused', said)
+        pen.unlink()                                                             # the unit is off
+        self.assertEqual(self.tool('boot')[0], 0)
+
     def test_early_boot_apply_skips_second_restart_unless_metal_bundle_changed(self):
         pgrep = self.root / 'bin/pgrep'
         pgrep.write_text(

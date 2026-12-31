@@ -23,6 +23,13 @@ static inline bool penProperty(io_service_t service, CFStringRef key) {
     return on;
 }
 
+// The touch driver has the numbers of this tablet's panel for a pen: only then it has the property at all (PianoTouch::publishPen).
+static inline bool penNumbers(io_service_t touch) {
+    CFTypeRef value = IORegistryEntryCreateCFProperty(touch, CFSTR("PianoPenScan"), NULL, 0);
+    if (value) CFRelease(value);
+    return value;
+}
+
 static inline bool penChosen(void) {
     CFPreferencesAppSynchronize(kPenApp);
     CFTypeRef value = CFPreferencesCopyAppValue(kPenChoice, kPenApp);

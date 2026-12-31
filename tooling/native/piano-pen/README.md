@@ -1,7 +1,8 @@
 # piano-pen
 
 - `piano-pen-agent` runs in the user's session (PianoHelper's Aqua task): the panel does not look for the pen while it lies on its charger (a lift counts after a second, so a short loss of the magnets changes nothing), and the cursor goes to the panel when the pen comes near it.
-- `piano-pen status|on|off` shows how far the pen got, or keeps the user's choice.
+- `piano-pen status|on|off` shows how far the pen got, or keeps the user's choice. "numbers MISSING": the touch driver has no numbers of this tablet's panel, so the pen cannot write.
+- `piano-pen numbers FILE` (root) hands the touch driver those numbers. `piano-update boot` does it at each start with the file the installer put on the EFI partition ([stylus.md](../../../docs/drivers/stylus.md)).
 
 Pairing: Piano Monitor, Touch & Keyboard, "Stylus" ([piano-pen-pair](../piano-pen-pair/README.md)). `tests/run-tests.sh` runs both over a made-up registry. The driver's side: [stylus.md](../../../docs/drivers/stylus.md).
 

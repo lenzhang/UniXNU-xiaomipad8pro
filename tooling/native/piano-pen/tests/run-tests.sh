@@ -12,6 +12,7 @@ wait $cli
 "$T/cli" > "$T/out" || { cat "$T/out"; exit 1; }
 tail -1 "$T/out"
 grep -q "^frames     penframes=12 penrel=1$" "$T/out"
+[ "$(grep "^numbers " "$T/out" | cut -c1-18 | tr '\n' '|')" = "numbers    MISSING|numbers    of this|" ]
 grep -q "^bluetooth  connected$" "$T/out"
 grep -q "^The pen is attached; this applies once it is lifted.$" "$T/out"
 "$T/agent"

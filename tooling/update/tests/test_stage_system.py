@@ -547,6 +547,7 @@ class StageSystemTest(unittest.TestCase):
             'EFI/UniXNU/Cache/stale-installer.img': b'stale-cache-bytes-' * 2048,
             'EFI/UniXNU/Cache/apple/26C91/KernelCache': b'staged-apple-kernel-' * 1024,
             'EFI/UniXNU/Cache/uefi/' + self.uefi_sha: self.uefi_blob,
+            'EFI/UniXNU/piano-touch.numbers': b'\x01made up\x00' * 90,
             'EFI/UniXNU/Update/1.2.1/apply-update.sh': apply_body,
             'EFI/UniXNU/Update/1.2.1/userland-update.tar': b'raw-fat32-userland-tarball-' * 512,
             'EFI/UniXNU/Update/state.json': json.dumps({
@@ -592,9 +593,14 @@ class StageSystemTest(unittest.TestCase):
             'PIANO_USERLAND_ROOT': str(mac),
             'PIANO_ESP_DEVICE': str(esp_img),
         }
+        pen = mac / 'usr/local/bin/piano-pen'
+        pen.parent.mkdir(parents=True, exist_ok=True)
+        pen.write_text('#!/bin/sh\n[ "$1" = numbers ] && cp "$2" "$PIANO_USERLAND_ROOT/numbers"\n')
+        pen.chmod(0o755)
         boot_res = subprocess.run(['sh', str(TOOL), 'boot'], env=env, capture_output=True, text=True)
         self.assertEqual(boot_res.returncode, 0, boot_res.stdout + boot_res.stderr)
         self.assertEqual((mac / 'private/var/piano/userland/SHA256SUMS').read_bytes(), new_sums)
+        self.assertEqual((mac / 'numbers').read_bytes(), initial_esp_files['EFI/UniXNU/piano-touch.numbers'])
 
         # Read back state.json & healthy directly from the 4096-byte-sector FAT32 image via mcopy AND piano-esp-fat!
         mcopy = shutil.which('mcopy') or '/opt/homebrew/bin/mcopy'

@@ -29,7 +29,13 @@ static CFTypeRef fakeRead(io_registry_entry_t entry, CFStringRef key, CFAllocato
     if (entry == kTouch && CFEqual(key, CFSTR("PianoPenScan")) && scan >= 0) return CFRetain(scan ? kCFBooleanTrue : kCFBooleanFalse);
     return NULL;
 }
+static CFIndex numbersGot;
 static kern_return_t fakeWrite(io_registry_entry_t entry, CFStringRef key, CFTypeRef value) {
+    if (CFEqual(key, CFSTR("PianoTouchNumbers"))) {
+        assert(entry == kTouch && CFGetTypeID(value) == CFDataGetTypeID());
+        numbersGot = CFDataGetLength(value);
+        return refused ? kIOReturnBadArgument : KERN_SUCCESS;
+    }
     assert(entry == kTouch && CFEqual(key, CFSTR("PianoPenScan")));
     ++writes;
     if (refused) return kIOReturnNotPrivileged;
@@ -57,6 +63,8 @@ static void fakeChoose(CFStringRef key, CFPropertyListRef value, CFStringRef app
     assert(CFEqual(key, CFSTR("Scan")) && CFEqual(app, CFSTR("com.unixnu.piano.pen")));
     choice = CFBooleanGetValue(value);
 }
+static int waits;
+static unsigned fakeSleep(unsigned s) { waits += (int)s; if (waits == 3) hasTouch = true; return 0; }
 static int fakeSysctl(const char *name, void *out, size_t *size, void *in, size_t n) {
     assert(!strcmp(name, "machdep.piano_touch_native") && !in && !n);
     strlcpy(out, "published=1 penframes=12 penrel=1", *size);
@@ -72,6 +80,7 @@ static int fakeSysctl(const char *name, void *out, size_t *size, void *in, size_
 #define CFPreferencesCopyAppValue fakePreference
 #define CFPreferencesSetAppValue fakeChoose
 #define sysctlbyname fakeSysctl
+#define sleep fakeSleep
 #define main program
 
 #ifdef PIANO_PEN_AGENT
@@ -133,7 +142,31 @@ static int call(const char *verb) {
     char *argv[] = {name, copy, NULL};
     return program(2, argv);
 }
+static int give(size_t bytes) {
+    char name[] = "piano-pen", verb[] = "numbers", path[] = "/tmp/piano-pen-test.XXXXXX";
+    const int fd = mkstemp(path);
+    assert(fd >= 0 && !ftruncate(fd, (off_t)bytes) && !close(fd));
+    char *argv[] = {name, verb, path, NULL};
+    const int rc = program(3, argv);
+    unlink(path);
+    char *again[] = {name, verb, path, NULL};
+    assert(program(3, again) == 1);   // no such file
+    return rc;
+}
+static void testNumbers(void) {
+    numbersGot = 0;
+    assert(give(0) == 1 && give(4097) == 1 && !numbersGot);
+    assert(give(988) == 0 && numbersGot == 988 && !waits && !writes);
+    hasTouch = false;                 // the driver is there three seconds later
+    assert(give(448) == 0 && numbersGot == 448 && waits == 3);
+    refused = true;
+    assert(give(988) == 1);
+    refused = hasTouch = false;
+    assert(give(988) == 1 && waits == 13);   // never: the start goes on
+    hasTouch = true;
+}
 int main(void) {
+    testNumbers();
     char name[] = "piano-pen";
     char *none[] = {name, NULL};
     assert(program(1, none) == 2 && call("toggle") == 2 && !writes);

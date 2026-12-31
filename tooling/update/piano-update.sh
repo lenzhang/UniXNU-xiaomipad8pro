@@ -570,12 +570,28 @@ reconcile_boot() { # reconcile_boot: check state.json and apply any pending user
   return 0
 }
 
+# The numbers of this tablet's own touch panel, which the installer took from its Android (tooling/installer/panel_numbers.py), to the touch
+# driver: fingers land by them, and the Focus Pen writes only with them. Without them fingers use the linear map, so nothing here is fatal.
+panel_numbers() {
+  [ -x "$R/usr/local/bin/piano-pen" ] && mount_hidden_esp || return 0
+  numbers=$(mktemp "${TMPDIR:-/tmp}/piano-touch.XXXXXXXX") || return 0
+  if ! esp_get EFI/UniXNU/piano-touch.numbers "$numbers" 2>/dev/null; then
+    log "no numbers of the touch panel on the EFI partition: fingers use the linear map, the pen cannot write"
+  elif said=$("$R/usr/local/bin/piano-pen" numbers "$numbers" 2>&1); then
+    log "the touch driver has the numbers of this tablet's panel"
+  else
+    log "the touch driver did not take the numbers of this tablet's panel: $said"
+  fi
+  rm -f "$numbers"
+}
+
 boot() {
   # Mount Shared and apply any pending userland update early during system startup, before the user logs into the desktop:
   # unpacking and running install.sh --live after login lags the session, and a restart (when needed) must not interrupt it.
   applied_live=0 checked_early=0
   tries=30      # ESP / legacy Shared may still be checked while the system starts
   until shared || [ -n "$ESP_MNT" ] || [ -d "$R/Volumes/Shared" ]; do tries=$((tries - 1)); [ $tries -gt 0 ] || break; sleep 2; done
+  panel_numbers      # first: before the login window is touched
   if [ -d "$U" ]; then
     checked_early=1
     reconcile_boot
@@ -613,6 +629,7 @@ housekeeping() {
   if [ "${1:-}" = --delayed ]; then
     sleep 3
     lockf -k "$STATE/install.lock" true 2>/dev/null || :
+    panel_numbers    # installed live by the piano-update before this one, which may know nothing of them
   fi
   post_update_housekeeping "$(running)"
 }
