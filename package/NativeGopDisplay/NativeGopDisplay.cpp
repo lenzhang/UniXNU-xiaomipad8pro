@@ -1367,8 +1367,9 @@ struct RouteRefusalCount {
 RouteRefusalCount gPlaneRouteRefusals[kPlaneRouteRefusals] = {};
 
 // The flip trace (GopFlipTrace.h, 2026-12-14), the built-in display's: file scope like the route refusals above. The copy thread
-// records presents into the ring. The family gate uses the entry saved with each worker result.
-gopcompose::fliptrace::Ring gFlipTrace;
+// records presents into the ring. The family gate uses the entry saved with each worker result. The first display allocates the ring
+// before its copy thread starts, and it stays: 20 KiB of static data has no room left in the kernel collection.
+gopcompose::fliptrace::Ring *gFlipTrace;
 gopcompose::fliptrace::JobInfo gFlipTraceJob;
 struct sysctl_oid gFlipTraceOid;
 bool gFlipTraceRegistered = false;
@@ -2284,7 +2285,13 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     fShotDiagnostics = fShotEnabled && PE_parse_boot_argn("piano-dpu-snapshot", &snapshot, sizeof snapshot) && snapshot == 1;
     fShotRegistered = false;
     fShotBusy = {};
-    fSwapTimeline = new SwapState;
+    if (!__atomic_load_n(&gFlipTrace, __ATOMIC_ACQUIRE)) {
+        auto *ring = new gopcompose::fliptrace::Ring{};
+        gopcompose::fliptrace::Ring *none = nullptr;
+        if (!__atomic_compare_exchange_n(&gFlipTrace, &none, ring, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            delete ring;   // the other display was first
+    }
+    fSwapTimeline = gFlipTrace ? new SwapState : nullptr;
     if (fSwapTimeline)
         fSwapTimeline->bootCover.enabled = keepBootPicture;
     fCopyLock = IOLockAlloc();
@@ -4061,7 +4068,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                 return;
             using C = gopcompose::fliptrace::Count;
             uint64_t c[unsigned(C::count)];
-            gFlipTrace.take(c);
+            gFlipTrace->take(c);
             if (!c[unsigned(C::presents)])
                 return;
             GOPLOG("flip trace: %llu presents (%llu base, %llu cursor-only, %llu both, %llu back to the boot framebuffer, %llu hides; "
@@ -5498,11 +5505,11 @@ void __attribute__((noinline)) NativeGopDisplay::traceRecord(gopcompose::fliptra
     auto &shownPage = fSwapTimeline->tracedPage;
     const uint64_t page = base ? surfacePage(static_cast<const IOSurface *>(base)) : 0;
     if (present.latched && (base || present.kind == gopcompose::fliptrace::Kind::boot)) {
-        gFlipTrace.replaced(shownPage ? surfaceWriter(shownPage) : 0);
+        gFlipTrace->replaced(shownPage ? surfaceWriter(shownPage) : 0);
         shownPage = page;
     }
     present.wrote = page ? surfaceWriter(page) : 0;
-    gFlipTrace.record(present, gFlipTraceJob, ns);
+    gFlipTrace->record(present, gFlipTraceJob, ns);
 }
 
 // A frame offered to the DPU (surface) or the boot framebuffer asked back: dpuFlip's request after PianoDpu answered it, or the
@@ -5620,7 +5627,7 @@ void __attribute__((noinline)) NativeGopDisplay::traceComplete(const gopcompose:
         return;
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    gFlipTrace.complete(info, entry, ns);
+    gFlipTrace->complete(info, entry, ns);
 }
 
 int NativeGopDisplay::flipTraceSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -5637,12 +5644,12 @@ int NativeGopDisplay::flipTraceSysctl(struct sysctl_oid *, void *, int, struct s
     auto *copy = reinterpret_cast<Entry *>(text + kTextBytes);
     // One read of the ring into the copy, under no lock (the writer never waits for a reader); the text is formatted from the copy.
     uint64_t first = 0;
-    const uint32_t n = gFlipTrace.snapshot(copy, kCapacity, &first);
+    const uint32_t n = gFlipTrace->snapshot(copy, kCapacity, &first);
     uint64_t counts[unsigned(Count::count)];
-    gFlipTrace.peek(counts);
+    gFlipTrace->peek(counts);
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    const size_t used = formatAll(text, kTextBytes, copy, n, first, __atomic_load_n(&gFlipTrace.total, __ATOMIC_ACQUIRE), ns, counts);
+    const size_t used = formatAll(text, kTextBytes, copy, n, first, __atomic_load_n(&gFlipTrace->total, __ATOMIC_ACQUIRE), ns, counts);
     const int err = SYSCTL_OUT(req, text, used + 1);
     IOFreeData(text, kTextBytes + kCopyBytes);
     return err;
@@ -7749,7 +7756,7 @@ void NativeGopDisplay::showWaitingCursor()
             }
             work.endCursor(false, true);
             signal = state.flight.finishCursor(move.serial, {true, 0, fRelbufInfoLatch,
-                __atomic_load_n(&gFlipTrace.lastSwapEntry, __ATOMIC_ACQUIRE)});
+                __atomic_load_n(&gFlipTrace->lastSwapEntry, __ATOMIC_ACQUIRE)});
             IOLockUnlock(fCopyLock);
             releaseJob(state.removedMove);
             state.removedMove = {};
@@ -8180,7 +8187,7 @@ void NativeGopDisplay::copyLoop()
         const bool observed = fPhysical ? flipped : (job.onlyCursorPosition() || shown);
         if (!fPhysical && signal)
             fSwapTimeline->flight.finish(done, {observed, flipped ? fFrameInfoFlipTime : 0,
-                observed && fRelbufInfo ? fRelbufInfoLatch : 0, __atomic_load_n(&gFlipTrace.lastSwapEntry, __ATOMIC_ACQUIRE)});
+                observed && fRelbufInfo ? fRelbufInfoLatch : 0, __atomic_load_n(&gFlipTrace->lastSwapEntry, __ATOMIC_ACQUIRE)});
         IOLockUnlock(fCopyLock);
         traceShown(fSwapTimeline->shown.settled(job.kind == Job::kFull, job.refresh, job.overlayChanged, drawn || flipped, flipped));
         releaseJob(job);

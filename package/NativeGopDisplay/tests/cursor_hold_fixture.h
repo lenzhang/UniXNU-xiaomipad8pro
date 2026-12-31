@@ -100,7 +100,7 @@ constexpr int kPEDisableScreen = 0;
 
 static uint64_t refreshAbsoluteTime(uint64_t ns) { return ns / 1000; }
 static uint32_t gFlipTraceJob;
-static struct { uint64_t lastSwapEntry; } gFlipTrace;
+static struct { uint64_t lastSwapEntry; } flipTraceRing, *gFlipTrace = &flipTraceRing;
 struct NativeGopDisplay {
   struct SwapDrain { uint64_t pacedWake = 0; bool waitingForTime = false, waitingForHold = false; };
   struct SwapState : gopswap::SwapChainTimeline {
