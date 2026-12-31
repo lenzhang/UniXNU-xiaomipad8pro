@@ -237,7 +237,7 @@ asks for them; while off, a trace point is one relaxed load and a branch. Origin
   Each distribution has its own sample count `n`, and percentiles do not add. The rings hold the panel only.
 - `piano-bench frames [s=10]`: the new frames and pointer updates counted by the driver itself (`frames-shown` and `pointer-updates` of
   each `NativeGopDisplay`), one line for the panel and one, starting with `external`, for the display on the USB-C port.
-- `piano-bench touchlat [samples=50] [settle_ms=150] [x y dx [pen|hover]]` (root, `piano-touch-inject=1`): from the injected move to the
+- `piano-bench touchlat [samples=50] [settle_ms=150] [x y dx [pen|hover]]` (root): from the injected move to the
   first presentation after it, for a finger, the pen on the glass (`pen`) or above it (`hover`). A pointer that was only flushed counts
   from the next vsync.
 - `piano-bench cpu|freq|wakeup|stream|storage|telemetry|modes`: as `piano-bench` without arguments lists them. On Ubuntu:

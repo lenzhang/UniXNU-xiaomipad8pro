@@ -48,8 +48,8 @@
 //   piano-touch-poll=MS      wait for a busy SE2 when parking the panel (default 1)
 //   piano-wake-log=S         the "idle: N wakeups" line every S seconds (default 60, 0 none; shared with the other drivers)
 //   piano-touch-trace=1      more frame headers, and contact positions at level 2
-//   piano-touch-inject=1     TEST ONLY: root may play scripted frames (TouchInject.h) through machdep.piano_touch_inject; a frame
-//                            period of piano-touch-inject-ms (default 8; 4..50). Never in a daily profile
+//   piano-touch-inject-ms=MS the frame period of the scripts that root plays through machdep.piano_touch_inject for tests
+//                            (TouchInject.h; default 8; 4..50)
 // The native touch screen (TouchScreenHid.h, TouchNative.h; private host-checks 20261122-touch NATIVE-TOUCH.md) is the only device at
 // piano-touch=2: a HID multi-touch Touch Screen that IOHIDEventDriver takes and WindowServer turns into direct touches, every finger
 // in a slot of its own; machdep.piano_touch_native reads its state (root: axes=panel|desktop, uuid=U).
@@ -149,7 +149,7 @@ struct Args {
   uint32_t level, stop, bus, khz, seirq, smmu, loopback, mode, baseline, threshold, flip, pollMs, trace, rotate;
   uint32_t palmNodes, confirm, fastPeak, cpuHoldUs;
   uint32_t pm, display;
-  uint32_t inject, injectMs;
+  uint32_t injectMs;
   uint32_t nativeAxes;
   char nativeUuid[40];
 };
@@ -197,7 +197,6 @@ void readArgs()
   // The power contract (TouchPower.h): the power tree (system sleep, restart), and the display's state.
   gArgs.pm = bootArg("piano-touch-pm", 1);
   gArgs.display = bootArg("piano-touch-display", 1);
-  gArgs.inject = bootArg("piano-touch-inject", 0) ? 1 : 0;
   gArgs.injectMs = clampArg(bootArg("piano-touch-inject-ms", 8), 4, 50);
   gArgs.nativeAxes = bootArg("piano-touch-native-axes", 1) ? 1 : 0;
   // a string boot argument: the display UUID (checked before use: screenUuidValid)
@@ -580,7 +579,7 @@ class PianoTouch : public IOService {
 
   enum class BusKind : uint8_t { none, geni, gpio };
   IONotifier *fPublished = nullptr;   // the touch screen's event service (eventServicePublished)
-  // The test-only injection (piano-touch-inject=1, TouchInject.h): a script written by root, played by the frame thread.
+  // The injection for tests (TouchInject.h): a script written by root, played by the frame thread.
   IOLock *fInjectLock = nullptr;
   InjectScript *fInjectNext = nullptr, *fInjectPlay = nullptr;
   volatile bool fInjectPending = false;
@@ -928,7 +927,7 @@ bool PianoTouch::start(IOService *provider)
     return false;
   }
 
-  if (gArgs.inject) {
+  if (gArgs.level >= 2) {
     fInjectLock = IOLockAlloc();
     fInjectNext = static_cast<InjectScript *>(IOMallocZeroData(sizeof(InjectScript)));
     fInjectPlay = static_cast<InjectScript *>(IOMallocZeroData(sizeof(InjectScript)));
@@ -939,8 +938,7 @@ bool PianoTouch::start(IOService *provider)
       fInjectLock = nullptr;
       fInjectNext = fInjectPlay = nullptr;
       note("inject: no memory: no injection");
-    } else note("inject: TEST ONLY (piano-touch-inject=1): root plays scripted frames through machdep.piano_touch_inject, one every %u ms",
-              gArgs.injectMs);
+    }
   }
   publishPen();
   registerTouchSysctls(this);
@@ -1954,7 +1952,7 @@ void PianoTouch::nativeStatus(char *out, size_t size)
          fNativeUuidSource, fNativeUuidOnService, fNativeRepublishes, fNativeDropped);
 
   if (fScreenLock) IOLockUnlock(fScreenLock);
-  append(out, size, used, " inject=%u played=%u refused=%u last=\"%s\"", gArgs.inject, fInjectPlayed, fInjectRefused, fInjectStatus);
+  append(out, size, used, " inject=%u played=%u refused=%u last=\"%s\"", fInjectNext ? 1u : 0u, fInjectPlayed, fInjectRefused, fInjectStatus);
   // fPin is published before the first upload. Its generation counts GPIO162 interrupts.
   const bool serving = __atomic_load_n(&fServing, __ATOMIC_ACQUIRE);
   append(out, size, used, " irq_events=%u irq_live=%u", serving ? fPin.gen() : 0u, serving && fPin.live() ? 1u : 0u);
@@ -2445,6 +2443,7 @@ void PianoTouch::playInject(const MatrixConfig &mc)
 
 namespace {
 PianoTouch *gTouch = nullptr;
+pianoperf::InputNotifier gInjectReport;   // the sysctl's own: gPerfInput belongs to the frame thread
 struct sysctl_oid gOidTouchInject, gOidTouchNative, gOidTouchMode;
 
 // machdep.piano_touch_mode: 0 = Direct Touch (boot default), 1 = Virtual Trackpad (readable/writable by userland / PianoMonitor).
@@ -2473,7 +2472,8 @@ int sysctlTouchInject(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   char *text = static_cast<char *>(IOMallocZeroData(kInjectMaxText));
   if (!text) return ENOMEM;
   e = SYSCTL_IN(req, text, len);
-  if (!e) e = t->injectWrite(text, unsigned(len));
+  if (!e && !strcmp(text, "report")) gInjectReport.notify(pianoperf::kTouch);   // what a HID report does to the clocks, and no touch
+  else if (!e) e = t->injectWrite(text, unsigned(len));
   IOFreeData(text, kInjectMaxText);
   return e;
 }
@@ -2528,11 +2528,10 @@ void registerTouchSysctls(PianoTouch *t)
   gOidTouchMode.oid_descr = "PianoTouch input mode: 0 = Direct Touch (default), 1 = Virtual Multitouch Trackpad";
   gOidTouchMode.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&gOidTouchMode);
-  if (gArgs.inject)
-    registerOid(gOidTouchInject, "piano_touch_inject", int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchInject,
-                "TEST ONLY (piano-touch-inject=1): root writes a script of touch frames (TouchInject.h); reads the status");
-  note("sysctl: machdep.piano_touch_mode (0=direct, 1=trackpad), machdep.piano_touch_native (root: axes=panel|desktop, uuid=U)%s",
-       gArgs.inject ? " and machdep.piano_touch_inject (root writes a script)" : "");
+  registerOid(gOidTouchInject, "piano_touch_inject", int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchInject,
+              "for tests: root writes a script of touch frames (TouchInject.h) or the word report; reads the status");
+  note("sysctl: machdep.piano_touch_mode (0=direct, 1=trackpad), machdep.piano_touch_native (root: axes=panel|desktop, uuid=U), "
+       "machdep.piano_touch_inject (root: a script, a frame every %u ms)", gArgs.injectMs);
 }
 }  // namespace
 

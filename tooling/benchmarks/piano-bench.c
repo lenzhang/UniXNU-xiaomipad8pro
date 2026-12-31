@@ -1064,7 +1064,7 @@ static int cmd_touchlat(unsigned samples, unsigned settle_ms, int x0, int y0, in
     for (unsigned i = 0; i < samples; ++i) {
         uint64_t played_before = 0;
         if (inject_status(&played_before, NULL) != 0) {
-            fprintf(stderr, "touchlat: machdep.piano_touch_inject unavailable (boot with piano-touch-inject=1)\n");
+            fprintf(stderr, "touchlat: machdep.piano_touch_inject unavailable (no PianoTouch at piano-touch=2, or one from before 2026-12-31 without piano-touch-inject=1)\n");
             free(lat_ms); free(sub_ms);
             return 1;
         }

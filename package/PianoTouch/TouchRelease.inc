@@ -9,7 +9,7 @@ void PianoTouch::releaseTouch()
   __atomic_store_n(&fServing, false, __ATOMIC_RELEASE);
   if (__atomic_load_n(&gTouch, __ATOMIC_ACQUIRE) == this) {
     __atomic_store_n(&gTouch, nullptr, __ATOMIC_RELEASE);
-    if (gArgs.inject) sysctl_unregister_oid(&gOidTouchInject);
+    sysctl_unregister_oid(&gOidTouchInject);
     sysctl_unregister_oid(&gOidTouchMode);
     sysctl_unregister_oid(&gOidTouchNative);
   }

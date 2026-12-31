@@ -236,7 +236,6 @@ settings replace the defaults of our personality in them (measured: `Clicking = 
 | `piano-wake-log=S` | 60 | the `idle: N wakeups in S s` line every S seconds (0 none; shared) |
 | `piano-touch-trace=1` | 0 | more frame headers; contact positions also at level 2 |
 | `piano-touch-rotate=0` | 1 | do not follow the display's rotation (§5). By default `PianoTouchRotation` and `piano-touch-rotation` are taken and contacts mapped from their touch-down; the virtual trackpad (§5) needs it |
-| `piano-touch-inject=1` | 0 | TEST ONLY: `machdep.piano_touch_inject` (root writes a keyframe script, §17.4); never in a daily profile |
 | `piano-touch-inject-ms=MS` | 8 | the injected frames' period (4..50) |
 | `piano-touch-noedge=MS` | 0 | A/B only: also read without an announced frame, as before 2026-11-12 (busy MS after the last read, 25..200; at rest the idle period + 50 ms; the display off every 200 ms; never in the 2 s after a start until its first edge). 0: never (§13) |
 | `piano-touch-palm=N` | 48 | a blob of N nodes or more (at half the threshold) is a palm (8..2400; 0: no palm rejection by size or peaks) |
@@ -774,10 +773,11 @@ Root's words are `axes=panel|desktop` and `uuid=U` (§18.3).
 - `palms` counts palm events.
 - Two fingers used normally leave `cancels` at 0 and `maxfingers` at 2 or more.
 
-#### 17.4 Test-only injection (`piano-touch-inject=1`, `TouchInject.h`)
-Root writes a keyframe script to `machdep.piano_touch_inject`: segments `MS:x,y[,area];x,y ...` in panel pixels. The area is in sensor
+#### 17.4 Injection for tests (`TouchInject.h`)
+The sysctl is always there at `piano-touch=2` (until 2026-12-31 only with `piano-touch-inject=1`); only root can write it. Root writes a keyframe script to `machdep.piano_touch_inject`: segments `MS:x,y[,area];x,y ...` in panel pixels. The area is in sensor
 nodes; 48 or more is a palm. A segment with as many contacts as the one before moves them in a straight line over MS, and `MS:` alone
-means no contact. The frame thread plays it as decoded panel frames (one every `piano-touch-inject-ms`) through the tracker and the
+means no contact. The word `report` instead of a script plays nothing: PianoThermal and PianoDpu get the notice that goes with every HID
+report (the input boost, the end of the still picture's 30 Hz), for tests that post their own events. The frame thread plays it as decoded panel frames (one every `piano-touch-inject-ms`) through the tracker and the
 native screen. It is refused while touch is muted, a finger is on the panel or a touch is going on. Reading the sysctl gives the
 touch screen's status; `last="played N: ... touches down D, up U, cancels C, palms P, native reports R, move_abs=T"` describes the last script.
 T is `mach_absolute_time()` when a contact or the pen first left the place it went down (0: none did); `piano-bench touchlat` measures from it.
