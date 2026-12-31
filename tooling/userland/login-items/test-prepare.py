@@ -56,6 +56,8 @@ class PrepareOverlay(unittest.TestCase):
         helper = '/usr/local/libexec/piano-fixture'
         add(helper, b'#!/bin/sh\nexit 0\n', mode='0755')
         add(daemon, plistlib.dumps({'Label': 'com.unixnu.fixture', 'ProgramArguments': ['/bin/sh', helper]}))
+        pane = '/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet'
+        add(pane, b'the retired legacy pane', mode='0755')
         before = tmp / 'before'
         stage.sync_tree(before, stage.staging_tree({}, staged))
 
@@ -65,6 +67,7 @@ class PrepareOverlay(unittest.TestCase):
         rows, files = stage.read_staging(tmp / 'prepared/staging')
         by_dest = {r[8]: r for r in rows}
         self.assertNotIn(legacy, by_dest)
+        self.assertNotIn(pane, by_dest)
         self.assertNotIn(stage.AGENT_DIR + coreimage + '.plist', by_dest)   # the Core Image apply agent has no job any more
         self.assertEqual([r[8] for r in rows if stage.BUNDLED_AGENT.fullmatch(r[8])], [])   # none is left in the app
         fresh = tmp / 'fresh'

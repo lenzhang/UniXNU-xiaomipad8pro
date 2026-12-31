@@ -105,13 +105,21 @@ class DesktopBundleTests(unittest.TestCase):
 
     def test_desktop_preflight_rejects_missing_required_rows(self):
         self.verify()
-        for dest in (MONITOR, MONITOR_APP + "/Contents/Info.plist", MONITOR_APP + "/" + SEAL,
-                     DESKTOP_BUNDLES["/Library/PreferencePanes/PianoTablet.prefPane"]):
+        for dest in (MONITOR, MONITOR_APP + "/Contents/Info.plist", MONITOR_APP + "/" + SEAL):
             with self.subTest(dest=dest):
                 row = self.entries.pop(dest)
                 with self.assertRaisesRegex(ValueError, "Desktop userland is missing"):
                     self.verify()
                 self.entries[dest] = row
+
+    def test_retired_pane_is_optional_but_an_old_kit_still_verifies_it(self):
+        bundle = "/Library/PreferencePanes/PianoTablet.prefPane"
+        exe = DESKTOP_BUNDLES[bundle]
+        legacy = {dest: self.entries.pop(dest) for dest in list(self.entries) if dest.startswith(bundle + "/")}
+        self.verify()
+        self.entries.update((dest, row) for dest, row in legacy.items() if dest != exe)
+        with self.assertRaisesRegex(ValueError, "Desktop userland is missing"):
+            self.verify()
 
     def test_desktop_preflight_rejects_missing_signed_resource_or_cdhash(self):
         row = self.entries.pop(self.agent)

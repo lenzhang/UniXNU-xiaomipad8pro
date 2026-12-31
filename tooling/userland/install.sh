@@ -1420,12 +1420,12 @@ retire_stale_user_app() {
   say "$user_app: stale per-user copy moved to $backup (revert in $USER_APP_RECEIPT)"
 }
 
-# Clean retired white-icon standalone apps from /Applications on upgrade (v1.1.0: Cover & Power Button lives inside PianoMonitor.app,
-# PianoRemote is held back for redesign, PianoCameraCapture is diagnostic-only), and mark PianoCamera.app (sysextd's container) hidden
-# in Finder so /Applications shows only PianoMonitor.app while sysextd and System Settings keep PianoCamera.app and its AppIcon.icns.
+# Clean retired desktop bundles on upgrade (the white-icon standalone apps and the legacy Cover & Power preference pane; PianoRemote is
+# held back for redesign, PianoCameraCapture is diagnostic-only), and mark PianoCamera.app (sysextd's container) hidden in Finder so
+# /Applications shows only PianoMonitor.app while sysextd and System Settings keep PianoCamera.app and its AppIcon.icns.
 clean_applications_dir() {
   local app
-  for app in /Applications/PianoTabletSettings.app /Applications/PianoCameraCapture.app /Applications/PianoRemote.app; do
+  for app in /Applications/PianoTabletSettings.app /Applications/PianoCameraCapture.app /Applications/PianoRemote.app /Library/PreferencePanes/PianoTablet.prefPane; do
     awk -F '\t' -v p="$app/" '!/^#/ && index($9, p) == 1 {found=1} END {exit !found}' "$MANIFEST" && continue
     [ -e "$R$app" ] || [ -L "$R$app" ] || continue
     if [ "$MODE" = --check ]; then

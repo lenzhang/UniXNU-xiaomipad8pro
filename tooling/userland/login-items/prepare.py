@@ -83,9 +83,10 @@ def prepare(source, output, trust):
     executables = {dest: data for dest, (row, data) in by_dest.items() if row[1] == 'file' and int(row[3], 8) & 0o111}
     scripts = {dest: data.partition(b'\n')[0] for dest, data in executables.items() if data.startswith(b'#!')}
     for dest, (row, data) in by_dest.items():
-        if dest in selected or dest in legacy:
-            continue
         unit, kind, on, mode, user, group, _, staged, _, label = row
+        if dest in selected or dest in legacy or unit in stage.RETIRED_DESKTOP_UNITS or \
+                dest.startswith('/Library/PreferencePanes/PianoTablet.prefPane/'):
+            continue
         if kind in ('daemon', 'file') and re.fullmatch(r'/Library/LaunchDaemons/com\.unixnu\.[\w.-]+\.plist', dest):
             job = plistlib.loads(data)
             argv = job.get('ProgramArguments', [])

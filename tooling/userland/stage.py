@@ -123,7 +123,7 @@ from boot_args import merged_reader_destinations  # noqa: E402
 sys.path.insert(0, str(D / 'tooling/w49-ultimate-installer'))
 from packaged_desktop import AGENT_DIR, MONITOR, MONITOR_APP, desktop_destination, directory_entries, verify_archive, verify_bundles  # noqa: E402
 
-DESKTOP_UNITS = frozenset(('piano-monitor-app', 'piano-tablet-settings-pane', 'piano-first-login'))
+DESKTOP_UNITS = frozenset(('piano-monitor-app', 'piano-first-login'))
 FORMAT = 4   # checksum-bound desktop staging sidecar for a packed seed
 SEED_CHARGE_LIMIT = 'off'   # factory preference; the live installer leaves the owner's setting alone
 INSTALLER = D / 'tooling/userland/install.sh'
@@ -165,9 +165,8 @@ NPU_FILES = ('fastrpc_shell_unsigned_3', 'libc++.so.1', 'libc++abi.so.1')
 NPU_DATA = frozenset(f'{NPU_ROOT}/{name}' for name in NPU_FILES)
 NPU_SKEL = f'{NPU_ROOT}/libpiano_npu_skel.so'   # ours, built from tooling/native/npu/dsp-skel (unit piano-ane-helper), in the same directory
 NPU_SOURCE = Path('xiaomipad-8pro-mainline/firmware/npu')   # the Ubuntu port's clone: source.json and the stock dsp_a files
-# piano-power-settings' settings UI (docs/policy.md section 13): the legacy preference pane (System Settings hosts it through
-# legacyLoader) and, if 27.3 does not host it, the same view as a small app. Contents/Info.plist, MacOS/<file>, Resources/<file>, and the
-# bundle's _CodeSignature/CodeResources seal.
+# Bundle path rules. The preference-pane rule remains for RecognizeMe; the settings-app rule lets an older kit be read while its
+# retired standalone app is cleaned up. Contents/Info.plist, MacOS/<file>, Resources/<file>, and _CodeSignature/CodeResources.
 CODE_RESOURCES = '_CodeSignature/CodeResources'
 PREFPANE_FILE = re.compile(r'/Library/PreferencePanes/[A-Za-z0-9_-]+\.prefPane/Contents/(?:Info\.plist|(?:MacOS|Resources|_CodeSignature)/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)')
 SETTINGS_APP_FILE = re.compile(r'/Applications/PianoTabletSettings\.app/Contents/(?:Info\.plist|MacOS/[A-Za-z0-9_+-][A-Za-z0-9._+-]*|_CodeSignature/CodeResources)')
@@ -212,9 +211,9 @@ STARTUP_SUPERSEDED_UNITS = frozenset(('piano-system-support', 'piano-session-sup
                                       'piano-login-front', 'piano-aerial-idle-still', 'piano-slim-session'))
 # The Bluetooth runtime of earlier kits: the installed bluetoothd replaces it, and its receipt never brings it back.
 RETIRED_BT = 'piano-bluetooth-path1'
-# White-icon /Applications standalone apps retired in v1.1.0 (Cover & Power Button integrated into PianoMonitor.app; PianoRemote
-# held back for redesign; PianoCameraCapture diagnostic bundle dropped from /Applications).
-RETIRED_DESKTOP_UNITS = frozenset(('piano-tablet-settings-app', 'piano-remote-app'))
+# White-icon /Applications standalone apps retired in v1.1.0 (PianoRemote held back for redesign; PianoCameraCapture diagnostic bundle
+# dropped from /Applications), and the legacy Cover & Power preference pane retired when its settings moved into Piano Monitor.
+RETIRED_DESKTOP_UNITS = frozenset(('piano-tablet-settings-app', 'piano-remote-app', 'piano-tablet-settings-pane'))
 # macOS records every plist here and announces it (Background Task Management): with PianoHelper no kit of ours has one.
 OWN_LIBRARY_JOB = re.compile(r'/Library/Launch(?:Daemons|Agents)/com\.unixnu\.piano[a-z0-9.-]*\.plist')
 
@@ -928,7 +927,7 @@ def fat_slices(data):
 
 def fat_cdhashes(dest, data):
     """{arch: CDHash (hex)} of EVERY slice of a fat Mach-O, each thin slice hashed by macho_cdhash (the same code path a thin
-    staged Mach-O uses) — derived from the staged bytes, never carried from a previous build (PANE-PLATFORM-REA section 6)."""
+    staged Mach-O uses) — derived from the staged bytes, never carried from a previous build."""
     slices = fat_slices(data)
     if not slices:
         raise SystemExit(f'{dest}: a fat Mach-O whose header gives no slices (the trust cache takes every slice\'s CDHash)')
@@ -2866,7 +2865,7 @@ def main():
     p.add_argument('--live-sums', metavar='SHA256', help='with --check-rollback: SHA-256 of the live stage\'s SHA256SUMS')
     p.add_argument('--same-record', nargs=2, type=Path, metavar='RECORD', help='whether two image records describe the same image')
     p.add_argument('--desktop-apps', action='store_true',
-                   help='stage the three desktop bundles and their login and power helpers')
+                   help='stage the desktop app and its login and power helpers')
     p.add_argument('--plan', action='store_true', help='check the manifest and print it; build nothing')
     p.add_argument('--gpu-bundle', action='append', default=[], type=Path, metavar='BUNDLE',
                    help='a Metal plugin bundle as one more unit (/Library/GPUBundles/<name>.bundle), its Mach-Os trusted')

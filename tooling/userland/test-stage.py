@@ -54,6 +54,7 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
@@ -396,12 +397,12 @@ def manifest_tests(tmp):
           '/usr/local/share/x', '/usr/local/share/piano/x', '/usr/local/share/piano/wallpaper/sub/x']
     check(all(stage.dest_kind(d) == 'file' for d in ok) and not any(stage.dest_kind(d) for d in no),
           'dest_kind: a bundle\'s Contents/Info.plist, MacOS/ and Resources/ files only; /usr/local/share/piano/wallpaper/ only')
-    pp = '/Library/PreferencePanes/PianoTablet.prefPane/Contents'
+    pp = '/Library/PreferencePanes/RecognizeMe.prefPane/Contents'
     settings = '/Applications/PianoTabletSettings.app/Contents'
     seal = '_CodeSignature/CodeResources'
-    pok = [f'{pp}/Info.plist', f'{pp}/MacOS/PianoTablet', f'{pp}/Resources/icon.icns', f'{pp}/{seal}',
+    pok = [f'{pp}/Info.plist', f'{pp}/MacOS/RecognizeMe', f'{pp}/Resources/icon.icns', f'{pp}/{seal}',
            f'{settings}/Info.plist', f'{settings}/MacOS/PianoTabletSettings', f'{settings}/{seal}']
-    pno = ['/Library/PreferencePanes/PianoTablet.prefPane/Info.plist', '/Library/PreferencePanes/PianoTablet.bundle/Contents/Info.plist',
+    pno = ['/Library/PreferencePanes/RecognizeMe.prefPane/Info.plist', '/Library/PreferencePanes/RecognizeMe.bundle/Contents/Info.plist',
            f'{pp}/MacOS/sub/x', f'{pp}/MacOS/../../x', f'{pp}/MacOS/.hidden', f'{pp}/Other/x', '/Library/PreferencePanes/x',
            '/Applications/PianoTabletSettings.app/Info.plist', '/Applications/Other.app/Contents/Info.plist',
            '/Applications/PianoTabletSettings.app/Contents/Resources/x', '/Applications/PianoTabletSettings.app/Contents/MacOS/sub/x']
@@ -413,18 +414,18 @@ def manifest_tests(tmp):
            '/Applications/Other.app/Contents/MacOS/PianoRemote', f'{ra}/Resources/sub/x', f'{ra}/_CodeSignature/other']
     check(all(stage.dest_kind(d) == 'file' for d in rok) and not any(stage.dest_kind(d) for d in rno),
           'dest_kind: the remote app\'s Info.plist, executable, Resources files and CodeResources')
-    # The real manifest carries the daemon, the preference pane and PianoMonitor.app, while retired white-icon apps are absent.
+    # The real manifest carries the daemon and PianoMonitor.app; the retired settings app, remote app and legacy pane are absent.
     real = stage.load_manifest(stage.D / 'configs/userland.toml')
     units = {u['name']: u for u in real['units']}
-    daemon, pane = units['piano-power-settings'], units['piano-tablet-settings-pane']
-    check('piano-tablet-settings-app' not in units and 'piano-remote-app' not in units,
-          'the manifest: retired white-icon PianoTabletSettings.app and PianoRemote.app are not staged into /Applications')
+    daemon = units['piano-power-settings']
+    check('piano-tablet-settings-app' not in units and 'piano-remote-app' not in units and
+          'piano-tablet-settings-pane' not in units,
+          'the manifest: the retired settings app, PianoRemote.app and legacy preference pane are not staged')
     check((real.get('camera') or {}).get('apps') == ['PianoCamera.app'],
           'the manifest: camera_package stages only PianoCamera.app (diagnostic PianoCameraCapture.app omitted)')
     check(daemon['on'] and not daemon['planned'] and sorted(f['dest'] for f in daemon['files']) ==
           ['/usr/local/libexec/piano-power-settings'], 'the manifest: piano-power-settings is a default-on program')
-    for unit, root, name in ((pane, pp, 'PianoTablet'),
-                             (units['piano-monitor-app'], '/Applications/PianoMonitor.app/Contents', 'PianoMonitor')):
+    for unit, root, name in ((units['piano-monitor-app'], '/Applications/PianoMonitor.app/Contents', 'PianoMonitor'),):
         files = {f['dest']: f for f in unit['files']}
         exe, resource_seal = files[f'{root}/MacOS/{name}'], files[f'{root}/{seal}']
         check(not unit['planned'] and exe['trust'] and exe['mode'] == '0755' and f'{root}/Info.plist' in files and
@@ -731,11 +732,12 @@ def stale_user_app_tests(tmp):
 
 
 def applications_cleanup_tests(tmp):
-    print('2b. /Applications retired white-icon app cleanup and PianoCamera.app Finder hidden flag')
+    print('2b. retired desktop bundle cleanup and PianoCamera.app Finder hidden flag')
     retired = (
         ('piano-tablet-settings-app', '/Applications/PianoTabletSettings.app', 'PianoTabletSettings'),
         ('piano-remote-app', '/Applications/PianoRemote.app', 'PianoRemote'),
         ('piano-camera-apps', '/Applications/PianoCameraCapture.app', 'PianoCameraCapture'),
+        ('piano-tablet-settings-pane', '/Library/PreferencePanes/PianoTablet.prefPane', 'PianoTablet'),
     )
     cam_src = tmp / 'source/PianoCamera.app'
     cam_files = {
@@ -754,7 +756,7 @@ def applications_cleanup_tests(tmp):
     for shell in SHELLS:
         tag = Path(shell).name
         rig = Rig(tmp / tag, shell)
-        # 1) v1.0.0 receipted install containing all 3 retired apps + PianoCamera.app
+        # 1) an old receipted install containing all four retired bundles + PianoCamera.app
         old_units = [
             ('piano-camera-apps', True,
              [('/Applications/PianoCamera.app/' + p, '0755' if '/MacOS/' in p else '0644', data) for p, data in cam_files.items()] +
@@ -766,25 +768,28 @@ def applications_cleanup_tests(tmp):
             ('piano-remote-app', True,
              [('/Applications/PianoRemote.app/Contents/Info.plist', '0644', b'info'),
               ('/Applications/PianoRemote.app/Contents/MacOS/PianoRemote', '0755', b'exe')]),
+            ('piano-tablet-settings-pane', True,
+             [('/Library/PreferencePanes/PianoTablet.prefPane/Contents/Info.plist', '0644', b'info'),
+              ('/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet', '0755', b'exe')]),
         ]
         rig.files(old_units)
         code, output = rig.run('--live')
         check(code == 0 and all(rig.root(app).is_dir() for _, app, _ in retired),
-              f'{tag}: v1.0.0 baseline places the three legacy apps' + (f'\n{output}' if code else ''))
-        # 2) Upgrade to v1.1.0 manifest (only PianoCamera.app remains) -> all 3 retired app directories disappear completely
+              f'{tag}: the old baseline places all four legacy bundles' + (f'\n{output}' if code else ''))
+        # 2) Upgrade to the current manifest (only PianoCamera.app remains) -> all four retired bundle directories disappear
         rig.files([
             ('piano-camera-apps', True,
              [('/Applications/PianoCamera.app/' + p, '0755' if '/MacOS/' in p else '0644', data) for p, data in cam_files.items()]),
         ])
         code, output = rig.run('--live')
         check(code == 0 and all(not rig.root(app).exists() for _, app, _ in retired),
-              f'{tag}: v1.1.0 upgrade removes all three retired app bundle directories' + (f'\n{output}' if code else ''))
+              f'{tag}: the upgrade removes all four retired bundle directories' + (f'\n{output}' if code else ''))
         cam_st = rig.root('/Applications/PianoCamera.app').lstat()
         check(bool(cam_st.st_flags & stat.UF_HIDDEN),
               f'{tag}: PianoCamera.app is marked UF_HIDDEN for Finder while remaining in /Applications')
         code, output = rig.run('--check')
         check(code == 0, f'{tag}: --check passes after retired bundle cleanup' + (f'\n{output}' if code else ''))
-        # 3) Pre-seeded / unreceipted leftover bundles in /Applications are detected by --check and moved aside by --live
+        # 3) Pre-seeded / unreceipted leftover bundles are detected by --check and moved aside by --live
         for _, app, exe in retired:
             write(rig.root(f'{app}/Contents/MacOS/{exe}'), b'unreceipted leftover', 0o755)
         code, output = rig.run('--check')
@@ -1590,11 +1595,11 @@ def cdhash_tests(tmp):
 
 def fat_cdhash_tests(tmp):
     """5b. a fat Mach-O: EVERY slice's CDHash derived from the staged bytes (macho_cdhash per slice), and the emitted trust cache
-    follows a re-sign of either slice — a carried (stale) pin can never ship (PANE-PLATFORM-REA section 6)."""
+    follows a re-sign of either slice — a carried (stale) pin can never ship."""
     print('5b. fat slice cdhash')
     text = '#include <stdio.h>\nint main(void) { puts("hello"); return 0; }\n'
     src = write(tmp / 'hello.c', text)
-    pane = '/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet'
+    dest = '/usr/local/libexec/piano-fat-test'
     thin = {}
     for arch in ('arm64', 'arm64e'):
         out = tmp / f'hello.{arch}'
@@ -1607,7 +1612,7 @@ def fat_cdhash_tests(tmp):
     slices = stage.fat_slices(data)
     check([name for name, _ in slices] == ['arm64', 'arm64e'] and all(b[:4] == b'\xcf\xfa\xed\xfe' for _, b in slices),
           'fat_slices: both slices, in the file\'s order, each a thin Mach-O')
-    hashes = stage.fat_cdhashes(pane, data)
+    hashes = stage.fat_cdhashes(dest, data)
     check(sorted(hashes) == ['arm64', 'arm64e'], f'fat_cdhashes: every slice derived ({", ".join(sorted(hashes))})')
     for arch in ('arm64', 'arm64e'):
         t = tmp / f'x.{arch}'
@@ -1625,9 +1630,9 @@ def fat_cdhash_tests(tmp):
     shutil.copyfile(fat, fat2)
     sh(['xcrun', 'lipo', '-thin', 'arm64', str(fat2), '-output', str(resign)], timeout=60, check=True)
     sh(['xcrun', 'lipo', '-thin', 'arm64e', str(fat2), '-output', str(keep)], timeout=60, check=True)
-    sh(['codesign', '--force', '--sign', '-', '--identifier', 'PianoTablet-resigned', str(resign)], timeout=60, check=True)
+    sh(['codesign', '--force', '--sign', '-', '--identifier', 'fat-test-resigned', str(resign)], timeout=60, check=True)
     sh(['xcrun', 'lipo', '-create', str(resign), str(keep), '-output', str(fat2)], timeout=60, check=True)
-    re_signed = stage.fat_cdhashes(pane, fat2.read_bytes())
+    re_signed = stage.fat_cdhashes(dest, fat2.read_bytes())
     check(re_signed['arm64'] != hashes['arm64'] and re_signed['arm64e'] == hashes['arm64e'],
           'a re-sign of the arm64 slice alone moves exactly that slice\'s CDHash')
     out2, added2 = stage.add_trust(base, [*re_signed.values()])
@@ -2038,14 +2043,8 @@ def live_tests(tmp):
                               '/usr/local/bin/piano-bench', '/usr/local/bin/piano-metal-bench', '/usr/local/bin/piano-mem-bw',
                               '/usr/local/bin/piano-gpu-microbench', '/usr/local/bin/piano-pixel-regression',
                               '/usr/local/bin/piano-mouse-drag', '/usr/local/bin/piano-window-drag', '/usr/local/bin/piano-safari-drag',
-                              '/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor'},   # the fat pane: per-slice CDHashes (slice_cdhashes)
+                              '/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor'},
               'staged Mach-Os with CDHashes: ' + ', '.join(f'{Path(d).name} {h[:12]}' for d, h in sorted(machos.items())))
-        slices = {f['dest']: f['slice_cdhashes'] for f in real['files'] if f.get('slice_cdhashes')}
-        pane_slices = slices.get('/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet') or {}
-        check(sorted(pane_slices) == ['arm64', 'arm64e'] and len(set(pane_slices.values())) == 2 and
-              {bytes.fromhex(h) for h in pane_slices.values()} <=
-              hashes_of((tmp / 'real/live/kernel.macho.trustcache').read_bytes(), tmp),
-              'the fat pane: both slice CDHashes derived from the staged file, both in the emitted ESP trust cache')
         jobs = {}
         for f in real['files']:
             if stage.view_job(f['dest']):
@@ -2096,9 +2095,7 @@ def live_tests(tmp):
               rig.root('/usr/local/include/piano-fastrpc/remote64.h').is_file() and
               rig.root('/usr/local/lib/piano-dsp').is_dir() and
               rig.root('/usr/local/lib/piano-dsp').stat().st_mode & 0o777 == 0o775 and
-              rig.root('/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet').is_file() and
-              rig.root('/Library/PreferencePanes/PianoTablet.prefPane/Contents/Info.plist').is_file() and
-              rig.root('/Library/PreferencePanes/PianoTablet.prefPane').stat().st_mode & 0o777 == 0o755 and
+              not rig.root('/Library/PreferencePanes/PianoTablet.prefPane').exists() and
               rig.root('/usr/local/share/piano/wallpaper/still.png').read_bytes()[:8] == b'\x89PNG\r\n\x1a\n',
               f'the real staging installed on a scratch root ({sorted(rig.loaded() ^ want) or "as wanted"}): expected jobs '
               'loaded, piano-torch and piano-ir in /usr/local/bin, '
@@ -2265,6 +2262,19 @@ def carry_tests(tmp):
               f'the plan installed, the dropped unit removed' + (f' (touched: {touched})' if touched else ''))
         code, out = rig.run('--check')
         check(code == 0, f'{tag}: and install.sh --check passes on the result')
+
+    # An older desktop kit carries the legacy pane. With Piano Monitor in the new plan, the pane is retired automatically rather
+    # than carried into the update or reported as an unexplained prune.
+    old_desktop = tmp / 'desktop-installed'
+    pane_unit = 'piano-tablet-settings-pane'
+    old_rows = [row('piano-monitor-app', '/Applications/PianoMonitor.app/Contents/Info.plist', b'monitor'),
+                row(pane_unit, '/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet', b'pane', '0755')]
+    stage.sync_tree(old_desktop, stage.staging_tree({'staging': '/private/var/piano/userland'}, old_rows))
+    args = SimpleNamespace(carry=old_desktop, no_carry=False, carry_unit=[], drop=[], carry_file=[], carry_dest=[],
+                           keep_loose_agents=False)
+    carried, retired = stage.carry_units(args, {'units': [{'name': 'piano-monitor-app', 'planned': False, 'files': []}]}, [])
+    check(carried == [] and retired['dropped'] == [pane_unit] and not retired['files'],
+          'an update from a desktop kit with the legacy pane drops that unit instead of carrying it')
 
 
 def npu_runtime_tests(tmp):

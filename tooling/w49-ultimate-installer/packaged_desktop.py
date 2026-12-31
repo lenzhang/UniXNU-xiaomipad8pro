@@ -11,15 +11,15 @@ MONITOR_APP = "/Applications/PianoMonitor.app"
 MONITOR = MONITOR_APP + "/Contents/MacOS/PianoMonitor"
 AGENT_DIR = MONITOR_APP + "/Contents/Library/LaunchAgents/"
 SEAL = "Contents/_CodeSignature/CodeResources"
+# The retired settings app and pane stay here: stage.py --verify-desktop-archive,
+# rollback pairing and the W49 gate still verify older kits that carry them.
+# Only Piano Monitor is required in a new desktop kit.
 DESKTOP_BUNDLES = {
     MONITOR_APP: MONITOR,
     "/Applications/PianoTabletSettings.app": "/Applications/PianoTabletSettings.app/Contents/MacOS/PianoTabletSettings",
     "/Library/PreferencePanes/PianoTablet.prefPane": "/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet",
 }
-REQUIRED_DESKTOP_BUNDLES = frozenset((
-    MONITOR_APP,
-    "/Library/PreferencePanes/PianoTablet.prefPane",
-))
+REQUIRED_DESKTOP_BUNDLES = frozenset((MONITOR_APP,))
 MACHO_MAGIC = {
     bytes.fromhex(value) for value in (
         "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "bfbafeca"
