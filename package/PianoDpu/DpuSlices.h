@@ -279,6 +279,7 @@ struct Rate {
   uint32_t frames[2] = {0, 0};
   uint64_t us = 0;
   bool lockstep = false;
+  uint32_t apartNs = 0, apartMaxNs = 0;   // two positions (DpuModeSwitch.h): how far the halves' periods differ, and what the reads can make of it
 };
 template <class Io, class Poll = PlainPoll>
 Rate measureRate(Io &io, uint32_t ms, const Poll &poll = {})

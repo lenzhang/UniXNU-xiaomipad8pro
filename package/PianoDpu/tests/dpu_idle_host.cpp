@@ -424,7 +424,7 @@ struct SettleIo : RuntimeIo {
     }
     if (intf[1].cur != targetVtotal * 576) return;   // the family timing is gone (the rollback re-latched): the offset freezes
     const unsigned frame = f - latchedFrame + 1u;    // the frame of the new timing (the latch edge starts frame 1)
-    offsetLines = frame > settleFrames ? 0 : (frame % 2 ? 3 : -3);   // over the one-line rule even after a line of rounding
+    offsetLines = frame > settleFrames ? 0 : (frame % 2 ? 6 : -6);   // more than any reading error, inside the health limit of 12
     if (wrongCadence && frame > 2) extraFrames = frame - 2;
   }
   uint32_t rd(uint64_t pa)
@@ -445,6 +445,39 @@ struct SettleIo : RuntimeIo {
     return v;
   }
 };
+
+// 2026-12-31, tablet 2, display on: 30 -> 120 Hz refused as "frame counters disagree" at 119844 mHz over 1/1 frames (8344 us for 8333.4).
+// The halves were in step; the reads of the first milliseconds after the dark were slow, now before the one line, now before the other.
+struct SlowReadIo : RuntimeIo {
+  unsigned stallUs = 0, positions = 0;
+  uint32_t rd(uint64_t pa)
+  {
+    if (stallUs && irqDepth && pa == intfReg(positions % 2 ? 1 : 2, kIntfLineCount)) tick(uint64_t(stallUs) * 1000);
+    if (irqDepth && pa == intfReg(2, kIntfLineCount)) ++positions;
+    return RuntimeIo::rd(pa);
+  }
+};
+
+void slowReads()
+{
+  for (unsigned stallUs : {0u, 7u, 14u, 30u}) {
+    SlowReadIo io;
+    unsigned replays = 0, invalidations = 0;
+    CHECK(!familySwitch(io, 120, 30, replays, invalidations).why);
+    io.stallUs = stallUs;
+    const auto r = familySwitch(io, 30, 120, replays, invalidations);
+    if (r.why) std::printf("reads stalled %u us: %s, %u of %u ns apart\n", stallUs, r.why, r.rate.apartNs, r.rate.apartMaxNs);
+    CHECK(!r.why && !r.reverted && r.rate.lockstep && r.rate.apartNs <= r.rate.apartMaxNs);
+    CHECK(r.rate.milliHz > 118000 && r.rate.milliHz < 122000 && atRate(io, 120, 67));
+  }
+  // Half a millisecond in one position is no measurement of a rate at all.
+  SlowReadIo io;
+  const auto mode = m::plan(m::geometry(m::readTiming(io, readPath(io).link[0], 0)), m::familyMode(120));
+  io.stallUs = 500;
+  Rate rate;
+  Frames edges[2];
+  CHECK(m::verifyRate(io, mode, rate, &edges) == m::kCadenceRefused && !rate.lockstep);
+}
 
 void lockstepSettle()
 {
@@ -634,6 +667,7 @@ int main()
   familyTransactions();
   familyRefusals();
   lateWakeups();
+  slowReads();
   lockstepSettle();
   endToEnd();
   latchLimit();

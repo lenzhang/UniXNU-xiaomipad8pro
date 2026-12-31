@@ -388,6 +388,7 @@ struct Position {
   bool ok = false;
   uint32_t frame[2] = {0, 0}, line[2] = {0, 0};
   uint64_t startNs[2] = {0, 0};   // the frame start each link's reading implies
+  uint64_t windowNs = 0;          // how long the six reads took: when in it a line was read is not known
 };
 template <class Io>
 Position readPosition(Io &io, uint64_t linePs)
@@ -404,6 +405,7 @@ Position readPosition(Io &io, uint64_t linePs)
     }
     const uint64_t t1 = io.nowUs();
     io.irqRestore(irq);
+    p.windowNs = (t1 - t0 + 1) * 1000;   // the clock counts whole microseconds
     p.ok = true;
     for (unsigned l = 0; l < 2; ++l) {
       p.ok &= f0[l] == f1[l] && p.line[l] >= kPositionLo && p.line[l] <= kPositionHi;
@@ -469,10 +471,17 @@ Rate measureRuntimePeriod(Io &io, const LinkWords &mode, Frames (&edges)[2], uin
   const uint64_t ns = b.startNs[0] - a.startNs[0];
   r.us = (ns + 500) / 1000;
   r.milliHz = (uint64_t(r.frames[0]) * 1000000000000ull + ns / 2) / ns;
-  // The halves in lockstep: the same frames counted, and each half's period the same to within a line.
+  // The halves in lockstep: the same frames counted, and each half's period the same as far as two positions can tell. In one position the
+  // two lines were read at most its window apart and each counts whole lines, so the halves' frame starts are off against each other by
+  // 0..window and a line either way; between two positions that is the longer window and two lines, over however many frames. (Until
+  // 2026-12-31 it was one line and 2 us: 30 -> 120 Hz at a display-on was refused at 8344 us for 8333.4 us; 10.6 us off means reads of 7 us.)
   const uint64_t other = b.startNs[1] > a.startNs[1] ? b.startNs[1] - a.startNs[1] : 0;
   const uint64_t skew = other > ns ? other - ns : ns - other;
-  r.lockstep = r.frames[0] == r.frames[1] && other && skew <= linePs / 1000 * r.frames[0] + 2000;
+  const uint64_t error = (a.windowNs > b.windowNs ? a.windowNs : b.windowNs) + 2 * linePs / 1000;
+  r.apartNs = uint32_t(skew < UINT32_MAX ? skew : UINT32_MAX);
+  r.apartMaxNs = uint32_t(error < UINT32_MAX ? error : UINT32_MAX);
+  // Reads so slow that they could hide a wrong rate (verifyRate's 2 %) prove nothing.
+  r.lockstep = r.frames[0] == r.frames[1] && other && skew <= error && error * 50 <= ns;
   edges[0] = {{a.frame[0], a.frame[1]}, a.startNs[0] / 1000};
   edges[1] = {{b.frame[0], b.frame[1]}, b.startNs[0] / 1000};
   return r;

@@ -1196,10 +1196,10 @@ IdleOutcome doIdleSwitch(unsigned hz, idle::Reason why)
            frac, transitions);
     publish();
   } else if (r.why && !transient) {
-    note("idle: %u -> %u Hz (%s): %s%s%s (%s; measured %llu mHz over %u/%u frames, %llu us; underruns %#x); now %u Hz; %s", from, hz,
+    note("idle: %u -> %u Hz (%s): %s%s%s (%s; measured %llu mHz over %u/%u frames, %llu us, halves %u of %u ns apart; underruns %#x); now %u Hz; %s", from, hz,
          idle::reasonName(why), r.why, r.restoreWhy ? "; restore: " : "", r.restoreWhy ? r.restoreWhy : "",
          idle::outcomeName(gS.idleStats.fail.outcome), (unsigned long long)r.rate.milliHz, r.rate.frames[0], r.rate.frames[1],
-         (unsigned long long)r.rate.us, r.underruns | r.restoreTransitionUnderruns, gHz,
+         (unsigned long long)r.rate.us, r.rate.apartNs, r.rate.apartMaxNs, r.underruns | r.restoreTransitionUnderruns, gHz,
          result == IdleOutcome::rolledBack ? "retried after a back-off (machdep.piano_dpu_idle_state fail_*)"
                                            : "idle refresh off (machdep.piano_dpu_idle_state fail_*; a write of the bits re-arms)");
     if (!r.timingTouched || outcome == modes::ModeOutcome::rolledBack) publish();
