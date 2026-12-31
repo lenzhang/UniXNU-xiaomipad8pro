@@ -265,7 +265,7 @@ def manifest_tests(tmp):
           all(not f['trust'] and f['mode'] == '0644' for d, f in wall.items() if d.startswith('/usr/local/share/')),
           'piano-still-wallpaper: the boot script, Aqua sync Mach-O and three data files (0644, no CDHash)')
     check(names['piano-wifi']['planned'] and {n for n, u in names.items() if u['planned']} == {'piano-wifi'},
-          'piano-wifi is the planned unit (the settings app, the pane\'s fallback, is staged since combined13)')
+          'piano-wifi is the only planned unit')
     check(all(u['on'] for u in plan['units']), 'every unit is on')
     dests = [f['dest'] for u in plan['units'] for f in u['files']]
     check(len(dests) == len(set(dests)) and all(d.rsplit('/', 1)[0] in stage.DIRS or stage.dest_kind(d) for d in dests),
@@ -397,12 +397,12 @@ def manifest_tests(tmp):
           '/usr/local/share/x', '/usr/local/share/piano/x', '/usr/local/share/piano/wallpaper/sub/x']
     check(all(stage.dest_kind(d) == 'file' for d in ok) and not any(stage.dest_kind(d) for d in no),
           'dest_kind: a bundle\'s Contents/Info.plist, MacOS/ and Resources/ files only; /usr/local/share/piano/wallpaper/ only')
-    pp = '/Library/PreferencePanes/RecognizeMe.prefPane/Contents'
+    pp = '/Library/PreferencePanes/Example.prefPane/Contents'
     settings = '/Applications/PianoTabletSettings.app/Contents'
     seal = '_CodeSignature/CodeResources'
-    pok = [f'{pp}/Info.plist', f'{pp}/MacOS/RecognizeMe', f'{pp}/Resources/icon.icns', f'{pp}/{seal}',
+    pok = [f'{pp}/Info.plist', f'{pp}/MacOS/Example', f'{pp}/Resources/icon.icns', f'{pp}/{seal}',
            f'{settings}/Info.plist', f'{settings}/MacOS/PianoTabletSettings', f'{settings}/{seal}']
-    pno = ['/Library/PreferencePanes/RecognizeMe.prefPane/Info.plist', '/Library/PreferencePanes/RecognizeMe.bundle/Contents/Info.plist',
+    pno = ['/Library/PreferencePanes/Example.prefPane/Info.plist', '/Library/PreferencePanes/Example.bundle/Contents/Info.plist',
            f'{pp}/MacOS/sub/x', f'{pp}/MacOS/../../x', f'{pp}/MacOS/.hidden', f'{pp}/Other/x', '/Library/PreferencePanes/x',
            '/Applications/PianoTabletSettings.app/Info.plist', '/Applications/Other.app/Contents/Info.plist',
            '/Applications/PianoTabletSettings.app/Contents/Resources/x', '/Applications/PianoTabletSettings.app/Contents/MacOS/sub/x']
