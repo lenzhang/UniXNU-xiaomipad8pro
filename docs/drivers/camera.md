@@ -647,19 +647,21 @@ Research of 2026-11-12 (public documentation and developer reports, sources at t
   front and so made the front the default again; now it opens with the present default (`rearIsDefault`, `PianoPreview.m`). It writes no
   app's own choice: a camera chosen in Photo Booth's Camera menu stays, and a line under the picture says so. The list is "used last":
   another app that streams the other camera changes the default as well.
-- **Piano Camera may ask for the camera (W-515).** The host is in the trust cache, and `tccd` gives such a program no Camera prompt
-  ("Platform binary prompting is 'Deny' because: is Platform Binary", pad2, 2026-12-27, for a trusted RecognizeMe), so its session could
-  not start. The entitlement `com.apple.private.tcc.allow-prompting` = `[kTCCServiceCamera]` lets it ask: tccd looks for it before that
-  rule (`promptingPolicyForIdentity:accessingService:withAttributionChain:`, from the binary); the user answers as in any app. Neither
-  is seen with Piano Camera on a tablet yet. The app also reads the extension's state again when it comes back to the front, so the picture and the menu
-  appear after the extension is switched on in Settings (before: only with the next launch).
+- **Piano Camera may ask for the camera (W-515).** The host is in the trust cache, so `tccd` counts it as a platform binary and gives it
+  no Camera prompt (tablet 1, 2027-01-01, installed app: "Platform binary prompting is 'Deny' because: is Platform Binary", "Policy
+  disallows prompt"). The session ran all the same: the extension sent 240 pictures, the window got 0 and said nothing. The entitlement
+  `com.apple.private.tcc.allow-prompting` = `[kTCCServiceCamera]` lets the app ask; tccd looks for it before that rule
+  (`promptingPolicyForIdentity:accessingService:withAttributionChain:`, from the binary), and the user answers as in any app. The app asks
+  before it starts a session and says when the answer is no. The prompt itself is not seen on a tablet yet.
+- **The extension's state is read again on return (W-515).** Piano Camera reads it whenever it comes to the front without a picture, so
+  picture and menu appear after the extension is switched on in Settings (before: only with the next launch).
 - **"No team" is `!none` in sysextd's database (W-515).** `teamID`, of an extension and of its reference, is an enum there: `!none`,
   `!platformBinary` or a Team ID (`init(from:)` / `encode(to:)` in the 27.2 binary). Our seeds (`piano-camera-activate.m`,
   `userland_seed.py`, `bake-sysext.py`) wrote an empty string until W-515, a team with an empty name. The extension was `[activated
   enabled]` and ran, but Piano Camera, a client without a team, got "sysextd knows no com.unixnu.PianoCamera.Extension" (tablet 1,
   2027-01-01; sysextd: "Team ID of <..none..>", "made properties array, count: 0"). It said that the extension was not installed, showed
   no picture and no menu, and its Activate button made a second entry that waits for the approval in Settings. The boot job replaces
-  every entry of ours that differs, so an update repairs a tablet.
+  every entry of ours that differs, so an update repairs a tablet. With `!none` the same query gives "enabled 1" (tablet 1, the new helper run by hand, then undone).
 - **Both cameras or none (W-515).** `PianoCameraExtension.m` adds the front and the rear without asking a sensor and exits when either
   is refused, so there is no state with only the rear. A sensor is opened at a stream's start, never at the extension's, and a camera in
   use elsewhere hides nothing. An app that shows only the rear picture has the rear as its default.

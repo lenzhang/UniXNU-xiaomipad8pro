@@ -62,6 +62,11 @@ static void put(NSString *key, id value)
 @implementation Menu
 - (void)selectItemAtIndex:(NSInteger)index { self.indexOfSelectedItem = index; }
 @end
+@interface Label : NSObject
+@property(copy) NSString *stringValue;
+@end
+@implementation Label
+@end
 
 static NSArray *entry(id device)   // as AVFoundation records it
 {
@@ -133,17 +138,24 @@ int main(void)
     for (NSString *key in observers) ((void (^)(NSString *, id))observers[key])(key, nil);
     __block NSString *asked = nil;
     replace(AVCaptureDevice.class, "deviceWithUniqueID:", ^id(id s, NSString *identifier) { asked = identifier; return nil; });
+    __block void (^answer)(BOOL) = nil;   // the user's, to the camera prompt
+    replace(AVCaptureDevice.class, "requestAccessForMediaType:completionHandler:", ^(id s, id media, void (^done)(BOOL)) { answer = [done copy]; });
     PianoPreview *preview = [PianoPreview alloc];
     dispatch_queue_t queue = dispatch_queue_create("preview", DISPATCH_QUEUE_SERIAL);
     Menu *menu = [Menu new];
+    Label *label = [Label new]; [preview setValue:label forKey:@"_status"];
     [preview setValue:queue forKey:@"_queue"]; [preview setValue:[PianoPreviewFrames new] forKey:@"_frames"];
     [preview setValue:menu forKey:@"_sensor"];
+    void (^settle)(void) = ^{
+      for (unsigned i = 0; i < 2; ++i) {
+        dispatch_sync(queue, ^{});
+        __block BOOL drained = NO; dispatch_async(dispatch_get_main_queue(), ^{ drained = YES; });
+        while (!drained) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+      }
+    };
     NSString *(^shows)(id) = ^NSString *(id sender) {
-      asked = nil; [preview switchCamera:sender];
-      dispatch_sync(queue, ^{});
-      __block BOOL drained = NO; dispatch_async(dispatch_get_main_queue(), ^{ drained = YES; });
-      while (!drained) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
-      return asked;
+      asked = nil; [preview switchCamera:sender]; settle(); assert(!asked);   // nothing starts before the answer
+      answer(YES); settle(); return asked;
     };
     assert([shows(nil) isEqual:PIANO_FRONT_ID] && menu.indexOfSelectedItem == 0);   // never chosen: the front
     menu.indexOfSelectedItem = 1; assert([shows(menu) isEqual:PIANO_REAR_ID]);
@@ -151,6 +163,10 @@ int main(void)
     menu.indexOfSelectedItem = 0; assert([shows(nil) isEqual:PIANO_REAR_ID] && menu.indexOfSelectedItem == 1);   // the next launch
     menu.indexOfSelectedItem = 0; assert([shows(menu) isEqual:PIANO_FRONT_ID]);
     streamed(front); assert(opens() == front && [shows(nil) isEqual:PIANO_FRONT_ID] && menu.indexOfSelectedItem == 0);
-    puts("camera-choice PianoCamera never-chosen/rear/next-launch/front PASS");
+    asked = nil; [preview switchCamera:menu]; answer(NO); settle();
+    assert(!asked && [label.stringValue containsString:@"Settings"]);   // refused: no camera runs, and the window says why
+    [preview switchCamera:menu]; [preview stopWithCompletion:nil]; answer(YES); settle();
+    assert(!asked);   // Quit with the prompt open: a late yes starts nothing
+    puts("camera-choice PianoCamera never-chosen/rear/next-launch/front/refused/quit PASS");
   }
 }

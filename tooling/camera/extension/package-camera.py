@@ -56,7 +56,7 @@ IOKIT = "com.apple.security.temporary-exception.iokit-user-client-class"
 TRANSPORT = "com.unixnu.piano-camera.client"
 CAMERA = "com.apple.security.device.camera"
 # The host is trust-cached (system-extension.install needs it), so tccd counts it as a platform binary and refuses its Camera prompt
-# ("Platform binary prompting is 'Deny'", measured on pad2 for another trusted app). This lets it ask; the user still answers.
+# ("Platform binary prompting is 'Deny'", measured on tablet 1, 2027-01-01). This lets it ask; the user still answers.
 PROMPT = "com.apple.private.tcc.allow-prompting"
 
 

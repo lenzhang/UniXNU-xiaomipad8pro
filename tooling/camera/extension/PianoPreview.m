@@ -142,6 +142,22 @@ static BOOL rearIsDefault(void)
   _frames.output = output;
   output.alwaysDiscardsLateVideoFrames = YES;
   [output setSampleBufferDelegate:_frames queue:dispatch_get_main_queue()];
+  // Ask first: a session without the user's yes runs the sensor and gets no picture (tablet 1, 2027-01-01: 240 sent, 0 received).
+  [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (self->_frames.output != output) return;   // another choice or Quit came before the answer
+      if (granted) {
+        [self start:output chosen:chosen rear:chosenRear];
+        return;
+      }
+      self->_frames.output = nil;
+      self->_status.stringValue = @"Allow the camera in Settings › Privacy";
+    });
+  }];
+}
+
+- (void)start:(AVCaptureVideoDataOutput *)output chosen:(BOOL)chosen rear:(BOOL)chosenRear
+{
   dispatch_async(_queue, ^{
     @autoreleasepool {
       NSError *error = nil;
