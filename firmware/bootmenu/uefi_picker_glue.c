@@ -21,7 +21,7 @@ enum {
     POLL_US = 10000,
     REPAINT_NS = 33000000,
     CONFIRM_QUIET_NS = 600000000, /* UsbKbDxe starts repeating after 500 ms. */
-    TAP_MIN_NS = 50000000,
+    TAP_MIN_NS = 35000000, /* The panel is read by hand in 39 ms: a short tap is down in one read and up in the next. */
     TAP_MAX_NS = 750000000,
     TAP_QUIET_NS = 100000000,
     NS_PER_MS = 1000000

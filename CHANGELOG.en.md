@@ -7,7 +7,7 @@ Format after [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions 
 
 ## [Unreleased]
 
-- **The start menu reads the touch screen through the tablet's own serial engine (`W-437`).** Driven by hand, one report took about 40 ms, while the controller replaces it about every 8 ms under a finger, so a tap did nothing. If the engine cannot be used, the menu falls back to the old way. **Host-verified only, awaiting a tablet.**
+- **A finger can choose in the start menu (`W-437`).** Under a finger the panel renews its data about every 8 ms, while the menu needs about 40 ms to read it. It used to throw away everything that was renewed halfway, so a tap did nothing; now it uses it. The way of reading is the old one: no serial engine, no DMA, no SMMU. **Host-verified only, awaiting a tablet.**
 - **The refresh rate really changes (`W-439`)**: System Settings and Piano Monitor offer 60, 90, 120 and 144 Hz (120 stays the default) and the panel follows at once. A rate the panel does not take leaves the old one, with a message, and no longer restarts the desktop. Piano Monitor lists only the rates the display has and shows the measured one. **Host only, pending tablet verification**.
 
 ## [v1.3.3] — 2026-12-31

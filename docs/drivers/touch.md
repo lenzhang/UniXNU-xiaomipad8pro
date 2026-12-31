@@ -131,10 +131,16 @@ Behaviour only, nothing copied from GPL code: piano's Ubuntu (`nt36532e-thp` ker
 as described in the original bring-up plan and, since 2026-11-12, as its transport's source and README
 and piano's stock driver (MiCode `p81/nt36532`) behave (§13, `package/PianoTouch/UPSTREAM`); Project-SunUEFI's piano touch producer,
 which ran this controller natively in UEFI over GPIO SPI (firmware loaded, idle baseline; touching broke the checksums: GPIO SPI is
-too slow). Our start menu had the same fault on tablet 1 (2026-12-31: 23 reads, 21 bad checksums, 0 decoded). It now loads the
-firmware by hand and reads the reports with SE2, as this driver does (`firmware/bootmenu/touch/engine.cpp`;
-`make -C firmware/bootmenu test` replays both). Its reference is the second good frame: one still open when the finger comes has the
-finger in it.
+too slow). Our start menu had the same fault on tablet 1 (2026-12-31: 23 reads, 21 bad checksums, 0 decoded).
+
+The start menu drives the pins by hand and touches the TLMM only. A start code that read the reports with SE2 as this driver does (SE
+DMA, a stream of its own in the apps SMMU, clocks from the firmware's driver; main `2939c1471b`) **stopped tablet 1 in the menu** on
+2026-12-31, with an exception text on the screen. Which access did it is not proved. SE2's FIFO is no way round: the engine's firmware
+switches it off (`IF_DISABLE 00000001` at all 824 logged starts of both tablets), and the IR engine, set up the same, froze the tablet
+with its DMA (`docs/results-2026-12-01.md`). So the menu uses a report that was renewed while it was read: each value in it is a measured
+one, and only the sum over all of them is wrong (`mend` in `firmware/bootmenu/touch/controller.cpp`). Its reference is the second frame,
+and a node that falls far below it is corrected at once: a finger was in it. `make -C firmware/bootmenu test` replays this against the
+controller's own clock; on a tablet it is still to be seen.
 
 ### 4. Components reused (provenance in `package/PianoTouch/UPSTREAM`)
 

@@ -191,7 +191,7 @@ def main():
     tools_patch = (R / 'firmware/patches/unixnu/0010-UniXNULib-piano-tools-suite.patch').read_text()
     late_patch = (R / 'firmware/patches/unixnu/0016-UniXNULib-the-picker-prepares-the-keyboard.patch').read_text()
     report_patch = (R / 'firmware/patches/unixnu/0017-UniXNULib-the-menus-input-result.patch').read_text()
-    engine_patch = (R / 'firmware/patches/unixnu/0018-UniXNULib-touch-through-the-serial-engine.patch').read_text()
+    touch_units = {p.name: p.read_text() for p in sorted((R / 'firmware/bootmenu/touch').glob('*')) if p.suffix in ('.cpp', '.c', '.h')}
     fields_patch = (R / 'firmware/patches/unixnu/0019-UniXNULib-the-first-bad-report-and-the-cover.patch').read_text()
     adt = (R / 'firmware/memory/PianoMemoryAdt.inc').read_text()
     result_patch = (R / 'firmware/patches/darwinboot/0017-DarwinBoot-the-menus-input-result.patch').read_text()
@@ -222,9 +222,11 @@ def main():
          'PIANO_MENU_GUID' in report_patch and 'PIANO_MENU_GUID' in result_patch and '+      PianoMenuAdt (' in result_patch and
          'Request.BootArgs' not in report_patch,
          'the menu\'s touch and keyboard result goes to macOS in /chosen/piano-menu, not in the boot line'),
-        ('+  PianoPicker/touch/panel_engine.S\n+  PianoPicker/touch/panel_geni.S\n' in engine_patch and
-         '+STATIC CHAR8  mMenuInput[192];' in fields_patch and 'PIANO_MENU_BYTES = 192' in adt,
-         'the serial engine is listed in UniXNULib.inf, and the menu\'s result fits its slot'),
+        ('+STATIC CHAR8  mMenuInput[192];' in fields_patch and 'PIANO_MENU_BYTES = 192' in adt,
+         'the menu\'s result fits its slot'),
+        (touch_units and not any(word in text for text in touch_units.values()
+                                 for word in ('kSe2', 'kQup1', 'kSmmu', 'GeniSpi', 'Smmu', 'dc civac')),
+         'the menu\'s touch code uses the TLMM only: no serial engine, no DMA, no SMMU (it stopped a tablet)'),
         ('+  Status = PianoToolsRegister ();' in tools_patch and
          'Status = PianoToolsUnregister ();' in tools_patch and
          'PIANO_FASTBOOT_YIELD_PROTOCOL' in fb_yield_patch and 'FbQuiescePogo ()' in fb_yield_patch,

@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "pogo_uefi_platform.h"
-#include "touch/controller.h"
 
 #include <Guid/EventGroup.h>
 #include <Guid/FileInfo.h>
@@ -133,19 +132,6 @@ static bool uefi_stall_us(void *context, unsigned us)
     return gBS && gBS->Stall && gBS->Stall((UINTN)us) == EFI_SUCCESS;
 }
 
-static qcom_clock_protocol *locate_clock(void)
-{
-    EFI_GUID guid = {0x241afae6u, 0x885fu, 0x4f6cu, {0xa7, 0xea, 0xc2, 0x8e, 0xab, 0x79, 0xc3, 0xe5}};
-    qcom_clock_protocol *clock = NULL;
-    if (gBS->LocateProtocol(&guid, NULL, (void **)&clock) != EFI_SUCCESS ||
-        !clock || clock->version != CLOCK_PROTO_VERSION ||
-        !clock->get_clock_id || !clock->enable_clock || !clock->disable_clock ||
-        !clock->is_clock_enabled || !clock->is_clock_on ||
-        !clock->set_clock_freq_hz || !clock->get_clock_freq_hz)
-        return NULL;
-    return clock;
-}
-
 static bool disable_held_clocks(struct pogo_uefi_platform_ctx *ctx)
 {
     qcom_clock_protocol *clock = ctx->clock;
@@ -202,68 +188,6 @@ static bool uefi_claim(void *context)
 fail:
     (void)disable_held_clocks(ctx);
     return false;
-}
-
-/* The panel's serial engine, SE2 of the wrapper that also has the keyboard's
- * SE6. The driver counts references. Those of the wrapper's four clocks are
- * taken once and kept: a stop of the touch bus must not take them from under
- * the keyboard, and macOS finds these votes set in any case. Without a rate
- * from the driver, 19.2 MHz: what macOS reads there at each start. */
-static struct {
-    qcom_clock_protocol *clock;
-    UINTN ids[POGO_UEFI_CLOCK_COUNT];
-    unsigned held;
-} touch_clock;
-
-bool piano_touch_clock_on(void)
-{
-    qcom_clock_protocol *clock = touch_clock.clock;
-    for (unsigned i = 0; clock && i < POGO_UEFI_CLOCK_COUNT; ++i) {
-        uint8_t on = 0;
-        if (clock->is_clock_on(clock, touch_clock.ids[i], &on) != EFI_SUCCESS || !on)
-            return false;
-    }
-    return clock != NULL;
-}
-
-uint32_t piano_touch_clock(bool on)
-{
-    enum { SE2_CLOCK = POGO_UEFI_CLOCK_COUNT - 1 };
-    qcom_clock_protocol *clock = touch_clock.clock;
-    if (!on) {
-        if (clock && touch_clock.held == POGO_UEFI_CLOCK_COUNT &&
-            clock->disable_clock(clock, touch_clock.ids[SE2_CLOCK]) == EFI_SUCCESS)
-            --touch_clock.held;
-        return 0;
-    }
-    if (!clock) {
-        clock = locate_clock();
-        if (!clock)
-            return 0;
-        for (unsigned i = 0; i < POGO_UEFI_CLOCK_COUNT; ++i) {
-            const char *name = i == SE2_CLOCK ? "gcc_qupv3_wrap1_s2_clk" : clock_names[i];
-            if (clock->get_clock_id(clock, name, &touch_clock.ids[i]) != EFI_SUCCESS)
-                return 0;
-        }
-        touch_clock.clock = clock;
-    }
-    const UINTN se2 = touch_clock.ids[SE2_CLOCK];
-    uint32_t hz = 0;
-    if (clock->get_clock_freq_hz(clock, se2, &hz) == EFI_NOT_STARTED)
-        (void)clock->set_clock_freq_hz(clock, se2, CLK_19P2_MHZ, CLOCK_FREQ_HZ_EXACT, &hz);
-    while (touch_clock.held < POGO_UEFI_CLOCK_COUNT) {
-        if (clock->enable_clock(clock, touch_clock.ids[touch_clock.held]) != EFI_SUCCESS)
-            return 0;
-        ++touch_clock.held;
-    }
-    if (!piano_touch_clock_on()) {
-        (void)piano_touch_clock(false);
-        return 0;
-    }
-    hz = 0;
-    if (clock->get_clock_freq_hz(clock, se2, &hz) != EFI_SUCCESS || !hz)
-        hz = CLK_19P2_MHZ;
-    return hz;
 }
 
 static bool rpmh_vote(struct pogo_uefi_platform_ctx *ctx, uint32_t address, uint32_t value)
@@ -441,14 +365,19 @@ bool pogo_uefi_load_firmware(EFI_HANDLE preferred_volume, uint8_t **data, size_t
 
 static bool probe_platform(struct pogo_uefi_platform_ctx *ctx, const char **reason)
 {
+    EFI_GUID clock_guid = {0x241afae6u, 0x885fu, 0x4f6cu, {0xa7, 0xea, 0xc2, 0x8e, 0xab, 0x79, 0xc3, 0xe5}};
     EFI_GUID rpmh_guid  = {0xe1d0b573u, 0xf29fu, 0x495du, {0x93, 0x52, 0xca, 0x0d, 0xd4, 0x2a, 0x0a, 0x74}};
     EFI_GUID db_guid    = {0x1c34f691u, 0xd33du, 0x4e14u, {0xb8, 0xf8, 0x32, 0xc6, 0xc0, 0x29, 0xe9, 0x5b}};
 
-    qcom_clock_protocol *clock = locate_clock();
+    qcom_clock_protocol *clock = NULL;
     qcom_rpmh_protocol *rpmh = NULL;
     qcom_cmd_db_protocol *db = NULL;
 
-    if (!clock) {
+    if (gBS->LocateProtocol(&clock_guid, NULL, (void **)&clock) != EFI_SUCCESS ||
+        !clock || clock->version != CLOCK_PROTO_VERSION ||
+        !clock->get_clock_id || !clock->enable_clock || !clock->disable_clock ||
+        !clock->is_clock_enabled || !clock->is_clock_on ||
+        !clock->set_clock_freq_hz || !clock->get_clock_freq_hz) {
         *reason = "no-clock-proto";
         return false;
     }

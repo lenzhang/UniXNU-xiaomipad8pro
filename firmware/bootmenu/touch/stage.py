@@ -51,17 +51,15 @@ def stage(picker):
                     "--out", dest / "PianoTouchCalibration.h", *args], check=True)
 
     # CLANGPDB's EDK source rules take C and .S. Lower just the freestanding
-    # C++ (and GeniSpi.c) used by PianoTouch to the assembler input of that same target.
+    # C++ used by PianoTouch to the assembler input of that same target.
     # Keep the compiler's COFF directives out of the EDK C preprocessor.
-    touch = ROOT / "package/PianoTouch"
-    cxx = ["clang++", "-std=c++17", "-fno-exceptions", "-fno-rtti"]
-    for unit, compiler, source in (("bus", cxx, HERE / "bus.cpp"), ("controller", cxx, HERE / "controller.cpp"),
-                                   ("engine", cxx, HERE / "engine.cpp"), ("geni", ["clang", "-std=c11"], touch / "GeniSpi.c")):
+    for unit in ("bus", "controller"):
         assembly = dest.resolve() / f"panel_{unit}.inc"
-        subprocess.run([*compiler, "--target=aarch64-unknown-windows-msvc",
-                        "-ffreestanding", "-fno-stack-protector",
+        subprocess.run(["clang++", "--target=aarch64-unknown-windows-msvc", "-std=c++17",
+                        "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-fno-stack-protector",
                         "-mgeneral-regs-only", "-mno-implicit-float", "-fno-asynchronous-unwind-tables",
-                        "-O2", "-S", "-I", touch, "-I", dest, source, "-o", assembly], check=True)
+                        "-O2", "-S", "-I", ROOT / "package/PianoTouch", "-I", dest,
+                        HERE / f"{unit}.cpp", "-o", assembly], check=True)
         (dest / f"panel_{unit}.S").write_text(f'.include "{assembly}"\n')
 
 

@@ -49,7 +49,7 @@ index 3f4272a..3da17a2 100644
      piano_panel_summary.decoded,
      piano_panel_summary.bad_checksum,
      piano_panel_summary.contacts,
-+    piano_panel_summary.engine,
++    piano_panel_summary.torn,
 +    piano_panel_summary.read_us,
 +    piano_panel_summary.bad_bytes,
 +    MenuInputHex (Report, piano_panel_summary.bad_report),

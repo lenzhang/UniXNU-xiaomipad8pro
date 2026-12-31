@@ -13,7 +13,7 @@ GLUE_HEADERS = uefi_picker_glue.h apple_picker.h guard/PianoTick.h $(GH_HEADERS)
 DISK_HEADERS = uefi_picker_disk_detect.h $(MOCK_HEADERS)
 POGO_HEADERS = pogo_uefi_kb.h apple_picker.h test/uefi/Uefi.h
 SM8750_HEADERS = pogo_sm8750_backend.h $(POGO_HEADERS)
-PLATFORM_HEADERS = pogo_uefi_platform.h touch/controller.h $(SM8750_HEADERS) $(MOCK_HEADERS)
+PLATFORM_HEADERS = pogo_uefi_platform.h $(SM8750_HEADERS) $(MOCK_HEADERS)
 TOOLS_HEADERS = piano_tools_logic.h ../selector/bootflag.h ../selector/bootguard_sdam.h
 RECORD_HEADERS = uefi_picker_record.h apple_picker.h
 UEFI_SOURCES = apple_picker.c uefi_picker_disk_detect.c uefi_picker_glue.c pogo_uefi_kb.c pogo_sm8750_backend.c pogo_uefi_platform.c piano_tools_logic.c uefi_picker_record.c
@@ -88,13 +88,6 @@ $(OUT)/panel-replay: test/picker_touch.cpp test/picker_controller.h touch/contro
 $(OUT)/panel-spi: test/picker_spi_timing.cpp touch/TouchSpiTiming.h | $(OUT)
 	$(CXX) -Itouch -std=c++17 $(WARN) $(SANITIZE) $< -o $@
 
-# The serial engine against a model of its registers, the SMMU and the clocks.
-$(OUT)/panel-geni.o: ../../package/PianoTouch/GeniSpi.c ../../package/PianoTouch/GeniSpi.h | $(OUT)
-	$(CC) -std=c11 $(WARN) $(SANITIZE) -c $< -o $@
-
-$(OUT)/panel-engine: test/picker_engine.cpp touch/engine.cpp touch/engine.h touch/SmmuBypass.h $(TOUCH_HEADERS) ../../package/PianoTouch/Se2Bus.h $(OUT)/panel-geni.o
-	$(CXX) -I. -I../../package/PianoTouch -std=c++17 $(WARN) $(SANITIZE) $(filter %.cpp %.o,$^) -o $@
-
 $(OUT)/pointer-%.o: %.c $(HEADERS) $(GLUE_HEADERS) $(SM8750_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(MOCK) -I. -std=c11 $(WARN) $(SANITIZE) -c $< -o $@
 
@@ -102,20 +95,19 @@ $(OUT)/piano-pointer-test: test/piano_pointer_test.cpp $(OUT)/pointer-panel.o $(
 	$(CXX) $(CPPFLAGS) $(MOCK) -I. -std=c++17 $(WARN) $(SANITIZE) $< $(filter %.o,$^) -o $@
 
 clean:
-	rm -f $(OUT)/pointer-panel.o $(OUT)/pointer-none.o $(OUT)/panel-replay $(OUT)/panel-spi $(OUT)/panel-engine $(OUT)/panel-geni.o
+	rm -f $(OUT)/pointer-panel.o $(OUT)/pointer-none.o $(OUT)/panel-replay $(OUT)/panel-spi
 	rm -f $(POINTER_OBJS) "$(OUT)/piano-pointer-test"
 	rm -f "$(SPRITE_STAMP)" $(OBJECTS) "$(OUT)/host-preview" "$(OUT)/host-preview-sanitized" \
 	  "$(OUT)/uefi-picker-test" "$(OUT)/pogo-uefi-kb-test" "$(OUT)/pogo-sm8750-test" \
 	  "$(OUT)/pogo-uefi-platform-test" "$(OUT)/piano-tools-test" "$(OUT)/piano-gh-wdt-test"
 
-test: all $(OUT)/panel-replay $(OUT)/panel-spi $(OUT)/panel-engine $(OUT)/piano-pointer-test $(OUT)/host-preview-sanitized check-aarch64 check-no-timer-ping
+test: all $(OUT)/panel-replay $(OUT)/panel-spi $(OUT)/piano-pointer-test $(OUT)/host-preview-sanitized check-aarch64 check-no-timer-ping
 	$(OUT)/host-preview
 	$(OUT)/host-preview-sanitized
 	$(OUT)/uefi-picker-test
 	$(OUT)/piano-pointer-test
 	$(OUT)/panel-replay
 	$(OUT)/panel-spi
-	$(OUT)/panel-engine
 	python3 -B test/picker_stage.py
 	$(OUT)/pogo-uefi-kb-test
 	$(OUT)/pogo-sm8750-test

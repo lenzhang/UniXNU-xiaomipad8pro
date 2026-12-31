@@ -14,6 +14,7 @@ extern "C" {
 }
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 enum Scenario {
@@ -23,7 +24,7 @@ enum Scenario {
     confirmMiddle, confirmRight, confirmCancel, confirmTimeout, count,
     // The controller's own clock: a report every 8.33 ms under a finger, also
     // while one is read. See timed().
-    byHand = count, engine, engineLost, engineStuck, timedEnd
+    byHand = count, restless, timedEnd
 };
 static const char *names[] = {
     "tap", "portrait", "csot", "invert", "drag-return", "silence", "checksum",
@@ -31,7 +32,7 @@ static const char *names[] = {
     "key-in-upload", "event-failure", "bad-image", "crc-failure", "watchdog",
     "stall-error", "key-error", "no-keyboard", "inside-edge", "outside-edge",
     "previous", "confirm", "next", "cancel", "idle-cancel",
-    "timed-by-hand", "timed-engine", "timed-engine-error", "timed-engine-dead"
+    "timed-by-hand", "timed-restless"
 };
 
 static Scenario scenario;
@@ -44,8 +45,6 @@ static ChipModel chip;
 static PanelBus bus;
 static auto boeImage = syntheticImage(true, 9), csotImage = syntheticImage(false, 7);
 
-static bool engineOpen;
-static unsigned engineOpens, engineCloses, engineReads;
 static void advance(uint64_t);
 
 // Bytes leave the event buffer one by one: a report that the controller
@@ -64,22 +63,9 @@ static void timed(const uint8_t *tx, uint8_t *rx, uint32_t n, double usPerByte)
     if (rx && chip.base == kEventCascadeE + kEvHostCmd && chip.hostCmds.size() % 3 == 0) scanning = true;
 }
 
-static int engineTransfer(void *, const uint8_t *tx, uint8_t *rx, uint32_t n)
-{
-    assert(engineOpen && (rx || n <= 513));
-    for (unsigned i = kMiso; i <= kCs; ++i) assert((pins[i][0] & 0x3ff) == 0x84); // as macOS has them
-    ++engineReads;
-    if (scenario == engineStuck || (scenario == engineLost && engineReads == 9)) return -5;
-    // 9.6 MHz, and what the kernel's reads take on top (4.5 of about 5 ms).
-    advance(rx ? 300 : 20);
-    timed(tx, rx, n, 8 / 9.6);
-    return 0;
-}
-
 static int transfer(void *, const uint8_t *tx, uint8_t *rx, uint32_t n)
 {
     if (scenario >= count) {
-        assert(!engineOpen);
         for (unsigned i = kMosi; i <= kCs; ++i) assert((pins[i][0] & 0x23c) == 0x200);
         // Reading MISO behind a clock edge: 0.9 us a bit. Writes are queued.
         timed(tx, rx, n, rx ? 8 * 0.9 : 1.0);
@@ -115,6 +101,8 @@ PanelBus &pianoPanel() { return bus; }
 // The controller under a finger: a burst of twelve scans when it starts, then
 // one every 8.33 ms from the touch until twelve scans after the lift.
 static uint64_t scanStart, nextScan, press = 500000, lift = 620000; // from the first scan
+static uint64_t again = ~0ull; // a second tap of 120 ms
+static unsigned column = 5; // under the finger: 5 macOS, 29 Ubuntu, 41 Windows
 static void advance(uint64_t delay)
 {
     constexpr uint64_t period = 8333;
@@ -123,11 +111,20 @@ static void advance(uint64_t delay)
         if (!scanning) { scanStart = 0; continue; }
         if (!scanStart) scanStart = us, nextScan = us + 3000;
         const uint64_t at = us - scanStart;
-        const bool finger = at >= press && at < lift;
+        // Restless: reports without a pause and without a finger, on a raw
+        // level where a value cut in half is off by 256.
+        const bool second = at >= again && at < again + 120000;
+        const bool finger = scenario != restless && ((at >= press && at < lift) || second);
+        const int level = scenario == restless ? 24 : 0;
         if (us < nextScan) continue;
         nextScan += period;
-        if (at >= 12 * period && !(at >= press && at < lift + 12 * period)) continue;
-        chip.produce(3, [&](int row, int col) { return finger && col == 5 && row == 18 ? 600 : 0; });
+        if (scenario != restless && at >= 12 * period && !(at >= press && at < lift + 12 * period) &&
+            !(at >= again && at < again + 120000 + 12 * period)) continue;
+        // A fingertip covers its node and part of the next ones.
+        chip.produce(3, [&](int row, int col) {
+            const int away = abs(row - 18) + abs(col - int(column));
+            return level + (!finger || away > 1 ? 0 : away ? 200 : 600);
+        });
         ++announced;
         pins[kIrq][3] = 1;
     }
@@ -274,26 +271,11 @@ static bool replay(Scenario which)
     memcpy(saved, pins, sizeof pins);
     bus.barrier = []{};
     bus.delayUs = [](unsigned d){
-        assert(d == 20 && (engineOpen || !(pins[kLcdId][0] & 0x23c)));
+        assert(d == 20 && (!(pins[kLcdId][0] & 0x23c)));
         if (scenario >= count) advance(d); else us += d;
     };
     bus.nowUs = []{ return us; };
     bus.transfer = transfer;
-    engineOpen = false;
-    engineOpens = engineCloses = engineReads = 0;
-    bus.engineOpen = []() -> unsigned {
-        ++engineOpens;
-        // Chip select stays high, and by hand, while the engine is tried.
-        assert((pins[kCs][0] & 0x203) == 0x203 && pins[kCs][1] == 2 && !engineOpen);
-        engineOpen = scenario > byHand;
-        return engineOpen ? 0 : 3;
-    };
-    bus.engineTransfer = engineTransfer;
-    bus.engineClose = []{
-        ++engineCloses;
-        assert(engineOpen && (pins[kCs][0] & 0x23f) == 0x203 && pins[kCs][1] == 2);
-        engineOpen = false;
-    };
     bus.boe = {boeImage.data(), which == badImage ? 0u : unsigned(boeImage.size())};
     bus.csot = {csotImage.data(), unsigned(csotImage.size())};
     bus.invertY = which == invert ? 0 : -1;
@@ -341,22 +323,17 @@ static bool replay(Scenario which)
     }
     if (which >= count) {
         const auto &sum = piano_panel_summary;
-        printf("%s: %u reports, %u reads, %u decoded, %u bad checksums, %u contacts, longest read %u us, bus %u, bad %u bytes %02x%02x...\n",
-               names[which], announced, sum.reads, sum.decoded, sum.bad_checksum, sum.contacts, sum.read_us, sum.engine,
-               sum.bad_bytes, sum.bad_packet[0], sum.bad_packet[1]);
-        bool ok = status == EFI_SUCCESS && !memcmp(saved, pins, sizeof pins) && closes == 1 && !engineOpen;
-        if (which == byHand)
-            // Tablet 1, 12-31 11:42: 23 reads, 0 decoded, 21 bad, 0 contacts.
-            // Only the last report of a burst stays long enough to be read.
-            ok &= action == PICKER_BOOT_ANDROID && !sum.decoded && !sum.contacts && sum.reads > 5 &&
-                  sum.bad_checksum + 2 >= sum.reads && sum.engine == PANEL_BUS_REFUSED + 3 && sum.read_us > 35000 &&
-                  sum.bad_bytes == 256 + chip.payload && sum.bad_packet[0] == 0xa5;
-        else if (which == engineStuck)
-            ok &= action == PICKER_BOOT_ANDROID && engineOpens == 3 && engineCloses == 3 && sum.engine == PANEL_BUS_LOST;
-        else
-            ok &= action == PICKER_BOOT_MACOS && sum.contacts == 1 && sum.decoded >= 5 && sum.engine == PANEL_BUS_ENGINE &&
-                  sum.read_us < 6000 && engineOpens == engineCloses && engineOpens == (which == engineLost ? 2 : 1);
-        printf("%s %s\n", ok ? "PASS" : "FAIL", names[which]);
+        const auto wanted = which == restless ? PICKER_BOOT_ANDROID : column == 5 ? PICKER_BOOT_MACOS :
+                            column == 29 ? PICKER_BOOT_UBUNTU : PICKER_BOOT_WINDOWS;
+        // Tablet 1, 12-31 11:42: 23 reads, 0 decoded, 21 bad, 0 contacts.
+        const bool ok = status == EFI_SUCCESS && !memcmp(saved, pins, sizeof pins) && closes == 1 &&
+                        action == wanted && sum.contacts == (which != restless) && sum.decoded >= 3 &&
+                        sum.torn >= 3 && sum.torn <= sum.bad_checksum && sum.read_us > 35000 && sum.read_us < 50000 &&
+                        sum.bad_bytes == 256 + chip.payload && sum.bad_packet[0] == 0xa5;
+        printf("%s %s: finger %llu ms at %llu, column %u: action %d, %u reports, %u reads, %u decoded, %u bad checksums, "
+               "%u used, %u contacts, longest read %u us\n", ok ? "PASS" : "FAIL", names[which],
+               (unsigned long long)(lift - press) / 1000, (unsigned long long)press / 1000, column, int(action), announced,
+               sum.reads, sum.decoded, sum.bad_checksum, sum.torn, sum.contacts, sum.read_us);
         return ok;
     }
     const bool error = which == stalled || which == keyError;
@@ -366,7 +343,7 @@ static bool replay(Scenario which)
     bool ok = opens == 1 && closes == (which != noEvent) && !memcmp(saved, pins, sizeof pins) &&
               status == (error ? EFI_DEVICE_ERROR : EFI_SUCCESS) && action == expected && pings;
     ok &= piano_panel_summary.reads == frames;
-    if (which == corrupt) ok &= piano_panel_summary.bad_checksum == 1;
+    if (which == corrupt) ok &= piano_panel_summary.bad_checksum == 1 && piano_panel_summary.torn == 1;
     if (which <= drag) ok &= piano_panel_summary.contacts == 1;
     if (selects) ok &= piano_panel_summary.decoded > 0 && piano_panel_summary.setup_ms > 0;
     if (which == simultaneous) ok &= nextKey && frames == 17 && signals >= 2;
@@ -396,14 +373,18 @@ int main()
 {
     int failures = 0;
     for (unsigned i = 0; i < timedEnd; ++i) failures += !replay(Scenario(i));
-    // Any phase of the menu's loop, and a tap as short as the menu takes one.
-    for (unsigned i = 0; i < 40; ++i) {
-        press = 500000 + i * 1700;
-        lift = press + (i % 2 ? 60000 : 300000);
-        failures += !replay(engine);
-    }
-    // A finger already in the controller's first burst.
-    press = 60000, lift = 180000;
-    failures += !replay(engine);
+    // Any phase of the menu's loop against the controller's, on each card.
+    for (unsigned ms : {60, 80, 120, 200, 400})
+        for (unsigned i = 0; i < 36; ++i) {
+            press = 400000 + i * 1700;
+            lift = press + ms * 1000;
+            column = i % 3 == 0 ? 5 : i % 3 == 1 ? 29 : 41;
+            failures += !replay(byHand);
+        }
+    // A finger already in the first burst, and so in the reference. After it
+    // lifts, the next tap counts.
+    press = 20000, lift = 180000, again = 700000, column = 29;
+    failures += !replay(byHand);
+    printf("%d failures\n", failures);
     return failures != 0;
 }

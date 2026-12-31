@@ -9,17 +9,15 @@ struct PanelImage {
 };
 
 // All six TLMM pages are identity mapped in the FD. The pins driven by hand
-// need nothing else: the controller starts that way. The serial engine reads
-// its reports (engine.h).
+// need no clocks, no DMA and no change to an address space. Keep it so: the
+// serial engine with its DMA and the SMMU stopped a tablet in the menu
+// (docs/drivers/touch.md section 3).
 struct PanelBus {
     volatile uint32_t *page[pianotouch::kPins];
     void (*barrier)();
     void (*delayUs)(unsigned);
     uint64_t (*nowUs)();
     int (*transfer)(void *, const uint8_t *, uint8_t *, uint32_t);
-    unsigned (*engineOpen)(); // 0, or the EngineStep that refused it
-    int (*engineTransfer)(void *, const uint8_t *, uint8_t *, uint32_t);
-    void (*engineClose)();
     PanelImage csot, boe;
     const pianotouch::Calibration *calibration;
     int invertY;

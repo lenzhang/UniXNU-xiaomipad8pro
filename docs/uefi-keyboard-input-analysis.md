@@ -252,9 +252,8 @@ How soon the cover can type (tablet 1, 1.3.3): the controller was ready 2.23 s i
 the menu, and a cover reports itself 0.08 to 0.70 s after the controller's start,
 mostly 0.35 s (22 starts in macOS's log). That is about 2.6 s, so a countdown of 3 s
 leaves about 0.4 s for a key. The controller's own steps take 1.58 s in the host
-replay: 0.5 s in the ROM, 101 blocks of firmware, the boot. The rest was the touch
-panel read by hand in the same loop, which the serial engine ends; about 2 s is
-expected then (inferred).
+replay: 0.5 s in the ROM, 101 blocks of firmware, the boot. The rest is the touch
+panel, driven by hand in the same loop (inferred).
 [Picker adapter](../firmware/bootmenu/uefi_picker_glue.c) ·
 [UniXNULib source integration](../firmware/patches/unixnu/0006-UniXNULib-include-sm8750-pogo-backend.patch)
 
@@ -318,7 +317,7 @@ release's line has 1015 of the 1023 characters it may have (measured, 1.3.3).
 
 ```sh
 ioreg -a -r -d 1 -p IODeviceTree -n chosen | plutil -extract 0.piano-menu raw - | base64 -d | tr -d '\0'
-touch:scanning,940,31,14,6,1,1,4980,1548,0100000000000000,a502310233020000,keys:ready,16,1700,1,0,2050,2
+touch:scanning,940,31,14,6,1,5,39900,1548,0100000000000000,a502310233020000,keys:ready,16,2230,1,0,2580,2
 ```
 
 Plain `ioreg -l -p IODeviceTree -n chosen` shows it too, but may print the bytes in hex.
@@ -328,9 +327,9 @@ Plain `ioreg -l -p IODeviceTree -n chosen` shows it too, but may print the bytes
 | `touch:` step | Where the touch controller stood when the menu ended: `event`, `image` (the start code has no firmware for this panel), `engine`, `trim-reset`, `trim`, `reset`, `banks`, `sram`, `auto-copy`, `boot`, `reset-state`, `calibration`, `command`, `command-ack`, `scanning` (it runs) |
 | milliseconds | From the drawn menu to the first wait for a frame, or to the end if it never got there |
 | reports read, decoded, bad checksums, contacts | A finger counts as one contact |
-| bus | What read the reports: 1 the serial engine; 11 to 17 by hand, because the engine was refused at step 1 to 7 (`EngineStep` in `touch/engine.h`: clocks, engine, SMMU plan, SMMU, setup, loopback, rate); 20 the engine failed later; 0 it never came to a report |
-| longest read, µs | About 5000 with the engine; 40000 and more by hand, which is why a finger's reports could not be read that way |
-| first unusable report | Its length in hex (1548: 5448 bytes, BOE), its first 8 bytes, and the first 8 bytes of the packet 256 bytes in: `a5`, a marker, the counter (2), the checksum (2), the words covered (first 2 of 4). All zero: none was unusable. `a5` there and a length that fits: offset and length are right, and the report changed while it was read |
+| reports used all the same | Of the bad checksums, those that were renewed while they were read and still gave a picture of the panel (`mend` in `touch/controller.cpp`) |
+| longest read, µs | About 40000: the pins are driven by hand |
+| first report with a bad checksum | Its length in hex (1548: 5448 bytes, BOE), its first 8 bytes, and the first 8 bytes of the packet 256 bytes in: `a5`, a marker, the counter (2), the checksum (2), the words covered (first 2 of 4). All zero: there was none. `a5` there and a length that fits: offset and length are right, and the report changed while it was read |
 | `keys:` result | `ready`, `unavailable` (the controller did not answer), `unfinished` (the menu ended first), else why there was no attempt: `firmware-missing`, `firmware-invalid`, `no-clock-proto`, `clock-rate`, `prior-stop-unverified` ... |
 | step, milliseconds | The step it ended in (0 claim, 1 rails, 2 reset, 3 wake, 4 and 5 ROM id, 16 running) and when |
 | cover, stop terms | 1 when a cover had reported itself attached; what the stop could not verify, in hex (`enum pogo_sm8750_stop_terms`) |

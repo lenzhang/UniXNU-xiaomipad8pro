@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "pogo_uefi_platform.h"
-#include "touch/controller.h"
 #include "uefi_picker_glue.h"
 
 #include <Guid/EventGroup.h>
@@ -1086,77 +1085,6 @@ static void test_stop_terms(void)
     pogo_uefi_session_shutdown(&s);
 }
 
-/* The panel's serial engine: SE2 beside the keyboard's SE6 in one wrapper. */
-static struct { unsigned refs[POGO_UEFI_CLOCK_COUNT]; bool started, silent; int dead; uint32_t hz; } se2;
-static EFI_STATUS EFIAPI se2_id(void *self, const char *name, UINTN *id)
-{
-    if (strcmp(name, "gcc_qupv3_wrap1_s2_clk") == 0) {
-        *id = 7;
-        return EFI_SUCCESS;
-    }
-    return mock_get_clock_id(self, name, id);
-}
-static unsigned se2_index(UINTN id) { return id == 7 ? 4 : (unsigned)id - 100; }
-static EFI_STATUS EFIAPI se2_enable(void *self, UINTN id) { (void)self; ++se2.refs[se2_index(id)]; return EFI_SUCCESS; }
-static EFI_STATUS EFIAPI se2_disable(void *self, UINTN id)
-{
-    (void)self;
-    assert(id == 7 && se2.refs[4]); /* The wrapper's clocks are the keyboard's too. */
-    --se2.refs[4];
-    return EFI_SUCCESS;
-}
-static EFI_STATUS EFIAPI se2_on(void *self, UINTN id, uint8_t *on)
-{
-    (void)self;
-    *on = se2.refs[se2_index(id)] > 0 && (int)se2_index(id) != se2.dead;
-    return EFI_SUCCESS;
-}
-static EFI_STATUS EFIAPI se2_set(void *self, UINTN id, uint32_t hz, uint32_t match, uint32_t *res)
-{
-    (void)self;
-    assert(id == 7 && match == 3 && hz == 19200000);
-    se2.started = true;
-    *res = se2.hz = hz;
-    return EFI_SUCCESS;
-}
-static EFI_STATUS EFIAPI se2_get(void *self, UINTN id, uint32_t *hz)
-{
-    (void)self;
-    assert(id == 7);
-    if (se2.silent)
-        return EFI_DEVICE_ERROR;
-    *hz = se2.hz;
-    return se2.started ? EFI_SUCCESS : EFI_NOT_STARTED;
-}
-
-static void test_touch_clock(void)
-{
-    reset_hw();
-    g.clock_present = false;
-    assert(!piano_touch_clock(true) && !piano_touch_clock_on()); /* No driver: by hand. */
-    g.clock_present = true;
-    g_clock.get_clock_id = se2_id;
-    g_clock.enable_clock = se2_enable;
-    g_clock.disable_clock = se2_disable;
-    g_clock.is_clock_on = se2_on;
-    g_clock.set_clock_freq_hz = se2_set;
-    g_clock.get_clock_freq_hz = se2_get;
-    se2.dead = 4;
-    assert(!piano_touch_clock(true) && !se2.refs[4]);
-    se2.dead = -1;
-    assert(piano_touch_clock(true) == 19200000 && se2.started && piano_touch_clock_on());
-    for (unsigned round = 0; round < 3; ++round) {
-        assert(piano_touch_clock(false) == 0 && !se2.refs[4] && !piano_touch_clock_on());
-        assert(piano_touch_clock(false) == 0 && !se2.refs[4]);
-        se2.silent = round == 1; /* A driver that knows no rate: what macOS measures there. */
-        assert(piano_touch_clock(true) == 19200000 && se2.refs[4] == 1);
-    }
-    for (unsigned i = 0; i < 4; ++i)
-        assert(se2.refs[i] == 1);
-    se2.dead = 2; /* The wrapper stops under it: no register may be read then. */
-    assert(!piano_touch_clock_on());
-}
-
 int main(void)
 {
     test_happy_path_and_ebs();
@@ -1164,7 +1092,6 @@ int main(void)
     test_stop_terms();
     test_prepare_in_the_menu();
     test_stock_image_time();
-    test_touch_clock();
     puts("PASS: UEFI SM8750 Pogo platform protocols, ESP firmware load, bring-up, fallbacks and EBS teardown");
     return 0;
 }
