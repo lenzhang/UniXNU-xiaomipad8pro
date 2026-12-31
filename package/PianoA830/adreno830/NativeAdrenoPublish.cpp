@@ -3556,7 +3556,7 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     service->registerService();
     return kIOReturnSuccess;
 }
-static uint64_t gLeaseIdle,gLeaseOpen,gLeaseBlocked;   /* NativeAdrenoSubmitRetryInfo's lease_* */
+static uint64_t gLeaseIdle,gLeaseOpen,gLeaseBlocked,gLeaseBuilt,gLeaseRevoked,gLeaseRingUs,gLeaseRingMaxUs;   /* NativeAdrenoSubmitRetryInfo's lease_* */
 /* machdep.piano_adreno_submit_retry (PianoA830.cpp): the per-reason Busy / retry counters and the transient state; zeros before
  * publish (g.submit is set once, before g.published, and never freed). */
 extern "C" void native_adreno_submit_retry_stats(NativeAdrenoSubmitRetryInfo *out)
@@ -3566,6 +3566,10 @@ extern "C" void native_adreno_submit_retry_stats(NativeAdrenoSubmitRetryInfo *ou
     out->lease_idle=__atomic_load_n(&gLeaseIdle,__ATOMIC_RELAXED);
     out->lease_open=__atomic_load_n(&gLeaseOpen,__ATOMIC_RELAXED);
     out->lease_blocked=__atomic_load_n(&gLeaseBlocked,__ATOMIC_RELAXED);
+    out->lease_built=__atomic_load_n(&gLeaseBuilt,__ATOMIC_RELAXED);
+    out->lease_revoked=__atomic_load_n(&gLeaseRevoked,__ATOMIC_RELAXED);
+    out->lease_ring_us=__atomic_load_n(&gLeaseRingUs,__ATOMIC_RELAXED);
+    out->lease_ring_max_us=__atomic_load_n(&gLeaseRingMaxUs,__ATOMIC_RELAXED);
 }
 extern "C" void native_adreno_publish_status(const Adreno830Status *status)
 {
@@ -3720,22 +3724,35 @@ static LeaseFailure leaseFenceFailure(pianodisplay::Fence &out,LeaseFailure firs
     return sample==DisplayFenceSample::ok ? F::none : F(unsigned(first)+unsigned(sample)-1);
 }
 
-/* piano-gpu-lease (1): a lease asks each unfinished job whether it may write the display's buffer
+/* piano-gpu-lease (2): a lease asks each unfinished job whether it may write the display's buffer
  * (NativeAdrenoSubmit::displayLeaseBlocker) instead of for a ring with nothing on it. WindowServer's next frame, in another
  * buffer, is on the ring for most of every busy refresh: 73 of 74 frames copied for it on piano (2026-12-30), each a
- * 100-340 ms gap. 0: the ring has to be idle, as before. */
-static uint32_t leasePerBuffer()
+ * 100-340 ms gap. 0: the ring has to be idle, as before.
+ * 2 holds Ring for that question alone (takeLease); 1 and 0 hold it while the buffer's pages are checked, too. */
+enum : uint32_t {LeaseIdleRing,LeasePerBuffer,LeaseShortRing};
+static uint32_t leaseMode()
 {
     static uint32_t known;   /* 0: not read yet; else the value + 1 */
     uint32_t value=__atomic_load_n(&known,__ATOMIC_RELAXED);
     if(!value) {
-        uint32_t given=1;
+        uint32_t given=LeaseShortRing;
         PE_parse_boot_argn("piano-gpu-lease",&given,sizeof given);
-        value=given?2:1;
+        value=(given<LeaseShortRing?given:uint32_t(LeaseShortRing))+1;
         __atomic_store_n(&known,value,__ATOMIC_RELAXED);
     }
     return value-1;
 }
+/* While a lease holds Ring, every submission waits. */
+struct LeaseRingTime {
+    const uint64_t from=nowUs();
+    ~LeaseRingTime()
+    {
+        const uint64_t us=nowUs()-from;
+        __atomic_fetch_add(&gLeaseRingUs,us,__ATOMIC_RELAXED);
+        uint64_t most=__atomic_load_n(&gLeaseRingMaxUs,__ATOMIC_RELAXED);
+        while(us>most && !__atomic_compare_exchange_n(&gLeaseRingMaxUs,&most,us,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+    }
+};
 class NativeAdrenoDisplayLease final : public OSObject {
     OSDeclareDefaultStructors(NativeAdrenoDisplayLease);
     OSObject *surface_=nullptr;
@@ -3763,6 +3780,49 @@ class NativeAdrenoDisplayLease final : public OSObject {
         if(bo_)vm_->endDisplayLease(bo_);
         OSObject::free();
     }
+
+    /* takeLease's steps for this frame. */
+    struct Steps {
+        NativeAdrenoDisplayLease &lease;
+        pianodisplay::LeaseDiagnostic &diagnostic;
+        uint32_t &blocker;
+        uint64_t handle=0,page=0;
+
+        bool names() {return lease.vm_->displayLeaseCandidate(lease.memory_,&handle,&page);}
+        LeaseFailure clear()
+        {
+            using F=LeaseFailure;
+            NativeAdrenoSubmitGuard ring(g.submit,NativeAdrenoSubmitLockRing);
+            const LeaseRingTime held{};
+            pianodisplay::Fence now;
+            if(const auto reason=leaseFenceFailure(now,F::lockedFenceUnpublished);reason!=F::none)return reason;
+            if(const auto reason=adrenodisplay::coverageFailure(now,lease.producer_,F::lockedProducer,F::lockedCoverage);reason!=F::none)
+                return reason;
+            const bool idle=now.completed==now.issued;
+            const uint64_t blocking=idle?0:g.submit->displayLeaseBlocker(handle,page,
+                __atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE));
+            if(blocking) {
+                blocker=uint32_t(blocking);
+                __atomic_fetch_add(&gLeaseBlocked,1,__ATOMIC_RELAXED);
+                return F::lockedRingBusy;
+            }
+            if(lease.bo_)__atomic_fetch_add(idle?&gLeaseIdle:&gLeaseOpen,1,__ATOMIC_RELAXED);
+            return F::none;
+        }
+        LeaseFailure begin()
+        {
+            __atomic_fetch_add(&gLeaseBuilt,1,__ATOMIC_RELAXED);
+            lease.bo_=lease.vm_->beginDisplayLease(lease.memory_,&diagnostic);
+            if(!lease.bo_)return diagnostic.failure;
+            return lease.vm_->displayLeaseNames(lease.bo_,&handle,&page)?LeaseFailure::none:LeaseFailure::finalNoBuffer;
+        }
+        void end()
+        {
+            __atomic_fetch_add(&gLeaseRevoked,1,__ATOMIC_RELAXED);
+            lease.vm_->endDisplayLease(lease.bo_);
+            lease.bo_=nullptr;
+        }
+    };
 
 public:
     LeaseFailure acquire(const PianoDpuDirectRequest &r,pianodisplay::LeaseDiagnostic &diagnostic,uint32_t &blocker)
@@ -3792,14 +3852,18 @@ public:
         if(!prepared_)return F::prepare;
         if(const auto reason=surfaceFailure(F::preparedSurface,F::preparedMemory,F::preparedSeed);reason!=F::none)
             return reason;
+        vm_=g.vm;
+        const uint32_t mode=leaseMode();
+        if(mode==LeaseShortRing)return adrenodisplay::takeLease(Steps{*this,diagnostic,blocker});
         NativeAdrenoSubmitGuard ring(g.submit,NativeAdrenoSubmitLockRing);
+        const LeaseRingTime held{};
         pianodisplay::Fence now;
         if(const auto reason=leaseFenceFailure(now,F::lockedFenceUnpublished);reason!=F::none)return reason;
-        const bool each=leasePerBuffer();
+        const bool each=mode==LeasePerBuffer;
         if(const auto reason=each?adrenodisplay::coverageFailure(now,producer_,F::lockedProducer,F::lockedCoverage):
                 adrenodisplay::acquireFenceFailure(now,producer_,F::lockedRingBusy,F::lockedProducer,F::lockedCoverage);
             reason!=F::none)return reason;
-        vm_=g.vm;
+        __atomic_fetch_add(&gLeaseBuilt,1,__ATOMIC_RELAXED);
         bo_=vm_->beginDisplayLease(memory_,&diagnostic);
         if(!bo_)return diagnostic.failure;
         if(now.completed==now.issued) {__atomic_fetch_add(&gLeaseIdle,1,__ATOMIC_RELAXED);return F::none;}
@@ -3808,6 +3872,7 @@ public:
         const uint64_t blocking=vm_->displayLeaseNames(bo_,&handle,&page)?g.submit->displayLeaseBlocker(handle,page,
             __atomic_load_n(&native_adreno_surface_fence_table,__ATOMIC_ACQUIRE)):uint64_t(now.issued);
         if(!blocking) {__atomic_fetch_add(&gLeaseOpen,1,__ATOMIC_RELAXED);return F::none;}
+        __atomic_fetch_add(&gLeaseRevoked,1,__ATOMIC_RELAXED);
         vm_->endDisplayLease(bo_);
         bo_=nullptr;
         blocker=uint32_t(blocking);
@@ -3843,7 +3908,7 @@ extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *r,pianodispla
         if(const auto reason=pianoDpuLeaseRequestFailure(*r);reason!=F::none)return reason;
         pianodisplay::Fence now;
         if(const auto reason=leaseFenceFailure(now,F::preFenceUnpublished);reason!=F::none)return reason;
-        if(const auto reason=leasePerBuffer()?adrenodisplay::coverageFailure(now,r->producer,F::preProducer,F::preCoverage):
+        if(const auto reason=leaseMode()?adrenodisplay::coverageFailure(now,r->producer,F::preProducer,F::preCoverage):
                 adrenodisplay::acquireFenceFailure(now,r->producer,F::preRingBusy,F::preProducer,F::preCoverage);
             reason!=F::none) {
             waits=reason==F::preRingBusy?uint32_t(now.issued):reason==F::preCoverage?uint32_t(r->producer.issued):0;

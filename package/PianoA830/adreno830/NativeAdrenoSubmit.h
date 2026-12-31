@@ -121,21 +121,26 @@ enum NativeAdrenoSubmitRetryReason : uint8_t {
 struct NativeAdrenoSubmitRetryInfo {
     uint64_t reasons[NativeAdrenoRetryReasons];
     uint64_t lease_idle,lease_open,lease_blocked;   /* display leases taken on an idle ring, beside unfinished work, refused for it */
+    /* Leases whose pages were all checked, those of them that ended at once for work in their way (blocked less revoked: refused before
+     * that check), and how long leases held the submissions' lock, in all and at most. */
+    uint64_t lease_built,lease_revoked,lease_ring_us,lease_ring_max_us;
     uint64_t transient_bytes,transient_peak,limit;
     uint32_t pressure;   /* NativeAdrenoPressure*; Critical without a pressure feed */
 };
 /* machdep.piano_adreno_submit_retry's fields in order, "name=value" each, one space apart: the five reasons, then the transient state. */
-static constexpr unsigned NativeAdrenoSubmitRetryFields=NativeAdrenoRetryReasons+7;
+static constexpr unsigned NativeAdrenoSubmitRetryFields=NativeAdrenoRetryReasons+11;
 static inline const char *NativeAdrenoSubmitRetryField(const NativeAdrenoSubmitRetryInfo &info,unsigned field,uint64_t &value)
 {
     static constexpr const char *names[NativeAdrenoSubmitRetryFields]={"transient","slot","power","recovery","lease",
-        "transient_bytes","transient_peak","limit","pressure","lease_idle","lease_open","lease_blocked"};
+        "transient_bytes","transient_peak","limit","pressure","lease_idle","lease_open","lease_blocked",
+        "lease_built","lease_revoked","lease_ring_us","lease_ring_max_us"};
     static_assert(NativeAdrenoRetryReasons==5,"a new reason needs its sysctl name");
     if(field>=NativeAdrenoSubmitRetryFields)return nullptr;
     if(field<NativeAdrenoRetryReasons)value=info.reasons[field];
     else {
         const uint64_t state[]={info.transient_bytes,info.transient_peak,info.limit,info.pressure,
-            info.lease_idle,info.lease_open,info.lease_blocked};
+            info.lease_idle,info.lease_open,info.lease_blocked,
+            info.lease_built,info.lease_revoked,info.lease_ring_us,info.lease_ring_max_us};
         value=state[field-NativeAdrenoRetryReasons];
     }
     return names[field];

@@ -28,6 +28,24 @@ inline bool canAcquire(const pianodisplay::Fence &now,const pianodisplay::Fence 
     return acquireFenceFailure(now,target,F::preRingBusy,F::preProducer,F::preCoverage)==F::none;
 }
 
+/* A lease that holds Ring, the lock every submission takes, for its two questions and not for the check of the buffer's pages
+ * between them (thousands, behind the table lock).
+ *   names()  the buffer by its first page alone; false: not known, and begin() says why
+ *   clear()  under Ring: the frame is covered and no unfinished job may write the buffer
+ *   begin()  the whole check and the lease, without Ring
+ *   end()    the lease goes again, without Ring
+ * The first clear() only saves a lease that would not stand. The second decides, with the lease up: a submission looks for leases and
+ * gets its fence in one hold of Ring, so either both were before this one, which finds its job, or it finds the lease. */
+template<class Lease> pianodisplay::LeaseFailure takeLease(Lease &&lease)
+{
+    using F=pianodisplay::LeaseFailure;
+    if(lease.names())if(const F reason=lease.clear();reason!=F::none)return reason;
+    if(const F reason=lease.begin();reason!=F::none)return reason;
+    const F reason=lease.clear();
+    if(reason!=F::none)lease.end();
+    return reason;
+}
+
 class BackingLease {
     bool held_=false;
     bool retiring_=false;

@@ -318,6 +318,7 @@ void retryFields()
     NativeAdrenoSubmitRetryInfo info{};
     for(unsigned i=0;i<NativeAdrenoRetryReasons;++i)info.reasons[i]=10+i;
     info.transient_bytes=20;info.transient_peak=21;info.limit=22;info.pressure=NativeAdrenoPressureUrgent;
+    info.lease_built=30;info.lease_revoked=31;info.lease_ring_us=32;info.lease_ring_max_us=33;
     std::string line;
     uint64_t value=0;
     for(unsigned field=0;field<NativeAdrenoSubmitRetryFields;++field) {
@@ -326,7 +327,7 @@ void retryFields()
         line+=(field?" ":"")+std::string(name)+"="+std::to_string(value);
     }
     CHECK(line=="transient=10 slot=11 power=12 recovery=13 lease=14 transient_bytes=20 transient_peak=21 limit=22 pressure=2 "
-        "lease_idle=0 lease_open=0 lease_blocked=0");
+        "lease_idle=0 lease_open=0 lease_blocked=0 lease_built=30 lease_revoked=31 lease_ring_us=32 lease_ring_max_us=33");
     CHECK(!NativeAdrenoSubmitRetryField(info,NativeAdrenoSubmitRetryFields,value));
     /* The shell's own answers (a power transition, a recovery in progress) count through noteRetry. */
     NativeAdrenoSubmit submit;

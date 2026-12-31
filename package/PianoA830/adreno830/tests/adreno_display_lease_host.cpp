@@ -3,9 +3,45 @@
 #include "../../../PianoDpu/PianoDpuFlipClient.h"
 #include <cassert>
 #include <cstdio>
+#include <string>
+
+/* The steps of a lease that does not hold Ring for the check of its pages, in the order they were taken. */
+struct Steps {
+    using F=pianodisplay::LeaseFailure;
+    bool known;
+    F answers[2],built;
+    std::string order;
+    unsigned asked=0;
+    bool up=false;
+    bool names() {order+='n';return known;}
+    F clear() {order+=up?'C':'c';return up?answers[1]:answers[asked++];}
+    F begin() {order+='b';up=built==F::none;return built;}
+    void end() {order+='e';up=false;}
+};
+static void shortLease()
+{
+    using F=pianodisplay::LeaseFailure;
+    const struct {bool known;F first,built,second,result;const char *order;bool up;} cases[]={
+        {true,F::none,F::none,F::none,F::none,"ncbC",true},
+        {true,F::lockedRingBusy,F::none,F::none,F::lockedRingBusy,"nc",false},          /* nothing is built that would not stand */
+        {true,F::lockedCoverage,F::none,F::none,F::lockedCoverage,"nc",false},
+        {true,F::none,F::pageAlias,F::none,F::pageAlias,"ncb",false},
+        {true,F::none,F::none,F::lockedRingBusy,F::lockedRingBusy,"ncbCe",false},       /* work that came between the two questions */
+        {true,F::none,F::none,F::lockedFenceReset,F::lockedFenceReset,"ncbCe",false},
+        {false,F::lockedRingBusy,F::none,F::none,F::none,"nbC",true},                   /* no hint: the lease itself is asked */
+        {false,F::none,F::firstUnmapped,F::none,F::firstUnmapped,"nb",false},
+        {false,F::none,F::none,F::lockedRingBusy,F::lockedRingBusy,"nbCe",false},
+    };
+    for(const auto &c:cases) {
+        Steps steps{c.known,{c.first,c.second},c.built,{}};
+        assert(adrenodisplay::takeLease(steps)==c.result);
+        assert(steps.order==c.order && steps.up==c.up);
+    }
+}
 
 int main()
 {
+    shortLease();
     using F=pianodisplay::LeaseFailure;
     constexpr uint64_t owner=(1ull<<63)|(1ull<<32);
     const pianodisplay::Fence target{2,owner,0,5,4}, drained{2,owner,0,5,5};

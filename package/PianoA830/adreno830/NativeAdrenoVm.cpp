@@ -528,6 +528,22 @@ bool NativeAdrenoVm::displayLeaseNames(const NativeAdrenoMemory *bo,uint64_t *ha
     return false;
 }
 
+bool NativeAdrenoVm::displayLeaseCandidate(IOMemoryDescriptor *memory,uint64_t *handle,uint64_t *page) const
+{
+    if(!attached_ || !memory || !memory->getLength())return false;
+    IOByteCount length=0;
+    const auto first=memory->getPhysicalSegment(0,&length,kIOMemoryMapperNone);
+    if(!first || (first&4095) || length<4096)return false;
+    VM_LOCKED;
+    uint32_t owner;
+    if(poisoned_ || phys_index_degraded_ || !physicalOwner(first>>12,owner) || owner>=high_)return false;
+    const Mapping &mapping=mappings_[owner];
+    if(!mapping.handle || !mapping.memory)return false;
+    *handle=mapping.handle;
+    *page=mapping.memory->spans()[0].physical&~uint64_t(4095);
+    return true;
+}
+
 void NativeAdrenoVm::endDisplayLease(NativeAdrenoMemory *bo)
 {
     VM_LOCKED;

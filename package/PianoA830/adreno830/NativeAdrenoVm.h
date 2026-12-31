@@ -355,12 +355,15 @@ public:
      * front and returns their count. */
     IOReturn holdJobs(const uint64_t *handles,size_t count,size_t *held);
     size_t retireJobs(uint64_t *handles,size_t count,uint32_t fence);
-    /* Ring issue must remain locked from the drained fence sample through
-     * acquisition. A live mapping pins the BO while its display lease exists. */
+    /* With Ring issue locked from the drained fence sample through the acquisition, or asked again under it once the lease stands
+     * (adrenodisplay::takeLease). A live mapping pins the BO while its display lease exists. */
     NativeAdrenoMemory *beginDisplayLease(IOMemoryDescriptor *,pianodisplay::LeaseDiagnostic * = nullptr);
     void endDisplayLease(NativeAdrenoMemory *);
     /* The leased buffer's mapping handle and first page, as requestDisplayRetire compares them; false: bo has no lease. */
     bool displayLeaseNames(const NativeAdrenoMemory *bo,uint64_t *handle,uint64_t *page) const;
+    /* What displayLeaseNames would say once this surface is leased, from its first page alone: no proof of anything, but enough to ask
+     * whether work is in the lease's way before its pages are checked. */
+    bool displayLeaseCandidate(IOMemoryDescriptor *,uint64_t *handle,uint64_t *page) const;
     /* Whether a job that holds these mappings may write a buffer the display scans out; that lease is then asked to end. written: the
      * first page of every BO the job writes, null when the job does not tell (it may then write whatever it holds). A job that only
      * reads the buffer, or does not name it, never waits for the display. Ring locked, as for the acquisition. */

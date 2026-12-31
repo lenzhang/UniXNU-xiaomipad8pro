@@ -6,9 +6,11 @@
  * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp A830Rings.cpp NativeAdrenoSubmit.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
 #include "SubmitRig.h"
 #include "NativeAdrenoSurfaceFence.h"
+#include "NativeAdrenoDisplayLease.h"
 #include "NativeAdrenoKopt.h"
 #include <atomic>
 #include <cstring>
+#include <functional>
 #include <random>
 #include <thread>
 
@@ -21,6 +23,7 @@ struct Rig : SubmitRig {
     NativeAdrenoMemory front,back;
     IOMemoryDescriptor *surface;
     uint64_t frontHandle=0,backHandle=0,frontPage,backPage;
+    std::atomic<bool> certified{false};   /* the lease stands and its last question was answered, both under Ring */
     Rig()
     {
         std::memset(static_cast<void *>(table.get()),0,sizeof(*table));
@@ -66,9 +69,105 @@ struct Rig : SubmitRig {
         CHECK(vm.displayLeaseNames(&front,&named,&page));
         const uint64_t blocker=submit->displayLeaseBlocker(named,page,table.get());
         if(blocker)vm.endDisplayLease(&front);
+        certified=!blocker;
         return blocker;
     }
+    void endLease() {certified=false;vm.endDisplayLease(&front);}
+    /* The same with Ring held for the questions only (the shell's Steps). between(n) runs where the lock is free: 0 before the first
+     * question, 1 before the lease is built, 2 once it stands and before the question that decides. */
+    struct Steps {
+        using F=pianodisplay::LeaseFailure;
+        Rig &rig;
+        const std::function<void(unsigned)> &between;
+        uint64_t blocker=0,handle=0,page=0;
+        bool up=false;
+        unsigned built=0;
+        void at(unsigned n) const {if(between)between(n);}
+        bool names()
+        {
+            const bool known=rig.vm.displayLeaseCandidate(rig.surface,&handle,&page);
+            CHECK(known && handle==rig.frontHandle && page==rig.frontPage);
+            at(0);
+            return known;
+        }
+        F clear()
+        {
+            if(up)at(2);
+            NativeAdrenoSubmitGuard ring(rig.submit.get(),NativeAdrenoSubmitLockRing);
+            blocker=rig.submit->displayLeaseBlocker(handle,page,rig.table.get());
+            rig.certified=up && !blocker;
+            return blocker?F::lockedRingBusy:F::none;
+        }
+        F begin()
+        {
+            at(1);
+            CHECK(rig.vm.beginDisplayLease(rig.surface)==&rig.front);
+            CHECK(rig.vm.displayLeaseNames(&rig.front,&handle,&page) && handle==rig.frontHandle && page==rig.frontPage);
+            up=true;++built;
+            return F::none;
+        }
+        void end() {rig.vm.endDisplayLease(&rig.front);up=false;}
+    };
+    uint64_t shortLease(const std::function<void(unsigned)> &between={},unsigned *built=nullptr)
+    {
+        Steps steps{*this,between};
+        const auto reason=adrenodisplay::takeLease(steps);
+        CHECK((reason==pianodisplay::LeaseFailure::none)==!steps.blocker && steps.up==!steps.blocker);
+        if(built)*built=steps.built;
+        return steps.blocker;
+    }
 };
+
+/* A writer of the buffer at every place where the short lease lets go of the lock: it is found, or it finds the lease. */
+void writersBetween()
+{
+    for(unsigned place=0;place<3;++place)for(const Manifest manifest:{Complete,Partial,None})for(const uint32_t client:{0u,1u}) {
+        Rig rig;
+        /* One that is not in the way is on another ring all along, and older. */
+        uint32_t other=0,fence=0;
+        CHECK(!rig.draw(2,0,1,false,true,false,Complete,&other));
+        IOReturn status=kIOReturnNotReady;
+        unsigned times=0,built=0;
+        const uint64_t blocker=rig.shortLease([&](unsigned at) {
+            if(at!=place || times++)return;
+            status=rig.draw(client,0,2,true,false,true,manifest,&fence);
+        },&built);
+        CHECK(times==1);
+        if(place<2) {
+            CHECK(!status && blocker==fence && !rig.front.displayLease().held());
+            CHECK(built==(place==1));          /* before the first question nothing is built; after it the lease goes again */
+            rig.cp.work();
+            CHECK(!rig.shortLease());
+        } else {
+            CHECK(status==NativeAdrenoSubmitRetry && !fence && !blocker);
+            CHECK(rig.front.displayLease().held() && !rig.front.displayLease().effective());   /* the shell's last look refuses it */
+        }
+        rig.vm.endDisplayLease(&rig.front);
+        CHECK(!rig.draw(client,0,3,true,false,true,manifest,&fence));   /* nobody waits for a lease that is gone */
+        rig.cp.work();
+        CHECK(rig.settled());
+    }
+    /* More than one writer, on rings of their own, over in the wrong order: each question names one that is left, none is missed. */
+    Rig rig;
+    uint32_t first=0,second=0,third=0;
+    CHECK(!rig.draw(1,0,1,true,false,true,Complete,&first) && !rig.draw(2,0,2,true,false,true,Partial,&second) &&
+          !rig.draw(3,0,3,true,false,true,None,&third));
+    unsigned refusals=0;
+    for(uint64_t blocker;(blocker=rig.shortLease());++refusals) {
+        CHECK(!rig.submit->line().passedAt(blocker) && refusals<10000);
+        if(!rig.cp.stepped())rig.cp.pass(100000);
+    }
+    CHECK(refusals && rig.ok(first) && rig.ok(second) && rig.ok(third));
+    rig.vm.endDisplayLease(&rig.front);
+    /* A surface the VM does not know has no hint, and the lease says why. */
+    uint64_t handle=0,page=0;
+    const uint64_t at=rig.surface->physical_base;
+    rig.surface->physical_base=uint64_t(1)<<38;
+    CHECK(!rig.vm.displayLeaseCandidate(rig.surface,&handle,&page) && !handle && !page);
+    CHECK(!rig.vm.displayLeaseCandidate(nullptr,&handle,&page));
+    rig.surface->physical_base=at;
+    rig.cp.work();
+}
 
 struct Totals {unsigned taken=0,beside=0,refused=0,writersStopped=0,hangs=0,recoveries=0,exits=0,own=0,wrapped=0;} totals;
 
@@ -119,7 +218,7 @@ void model(uint32_t seed,bool wrap)
             uint64_t must=0;
             for(const Job &job:jobs)if(open(job.sequence)) {work=true;if(job.writes)must=std::max(must,job.sequence);}
             for(const uint64_t at:own)must=std::max(must,at);
-            const uint64_t blocker=rig.lease();
+            const uint64_t blocker=step%2?rig.lease():rig.shortLease();
             CHECK(blocker>=must);
             if(blocker) {
                 ++totals.refused;
@@ -189,7 +288,7 @@ void threads(uint32_t seed,unsigned rounds)
                 if(!rig.cp.stepped())rig.cp.pass(100000);
                 for(size_t i=before;i<rig.cp.ran.size();++i) {
                     const uint32_t n=rig.cp.ran[i]-SubmitRig::Tag;   /* past Jobs: the surfaces' own addresses, not a job's tag */
-                    if(n<SubmitRig::Jobs && writer(n)) {++written;CHECK(!rig.front.displayLease().held());}
+                    if(n<SubmitRig::Jobs && writer(n)) {++written;CHECK(!rig.certified);}
                 }
                 if(rig.cp.ran.size()>100000)rig.cp.ran.clear();
             }
@@ -200,14 +299,15 @@ void threads(uint32_t seed,unsigned rounds)
         std::mt19937 random(seed*8+6);
         for(unsigned round=0;round<rounds;++round) {
             const bool busy=rig.submit->line().passedSequence()!=rig.submit->line().issuedSequence();
-            if(rig.lease()) {++refused;std::this_thread::yield();continue;}
+            /* One in four as before, under Ring from end to end. */
+            if(round%4?rig.shortLease():rig.lease()) {++refused;std::this_thread::yield();continue;}
             ++leases;beside+=busy;
             for(unsigned i=random()%64;i;--i)std::this_thread::yield();
             CHECK(rig.front.displayLease().held());
-            if(random()%8) {rig.vm.endDisplayLease(&rig.front);continue;}
+            if(random()%8) {rig.endLease();continue;}
             /* the last reference to it goes under Ring */
             NativeAdrenoSubmitGuard ring(rig.submit.get(),NativeAdrenoSubmitLockRing);
-            rig.vm.endDisplayLease(&rig.front);
+            rig.endLease();
         }
         stop=true;
     });
@@ -228,6 +328,7 @@ int main(int argc,char **argv)
     const unsigned runs=argc>2?unsigned(std::atoi(argv[2])):threaded?3:120;
     NativeAdrenoMemory::setKopt(native_adreno_kopt|NativeAdrenoKoptImportPreflight);
     if(!threaded) {
+        writersBetween();
         for(unsigned run=0;run<runs;++run)model(seed+run,run%2);
         std::printf("%u seeds: %u leases (%u beside work), %u refusals, %u writers held back, %u recoveries (%u hangs), %u exits, "
             "%u fences without a job, %u times across 2^32\n",runs,totals.taken,totals.beside,totals.refused,totals.writersStopped,
