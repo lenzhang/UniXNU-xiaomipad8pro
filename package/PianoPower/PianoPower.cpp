@@ -2744,6 +2744,16 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   if (p.handback) {
     if (S.drv.stop_proven && !cp.idleAdc(bus) && !S.drv.lost)
       note("cp session: ADC idle unconfirmed after stop");
+    // The buck decides at once: from the heat and the voltage the pump stopped for, not from the policy's own sample of 5 s ago.
+    if (packsOk && S.packsMs > fPackMs) {
+      for (unsigned i = 0; i < 2; ++i) {
+        if (!fPack[i].ok) fPack[i] = S.packs[i];
+        fPack[i].tempDeciC = S.packs[i].tempDeciC;
+        fPack[i].voltageMv = S.packs[i].voltageMv;
+        fPack[i].currentMa = S.packs[i].currentMa;
+      }
+      fPackMs = S.packsMs;
+    }
     piano_charge_cp_handback(&fLink.st, p.handback_word, now);
     fLink.st.hv_retry_ms = now;
     fLink.st.restart_aicl = 1;

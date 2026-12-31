@@ -1807,3 +1807,6 @@ All in `package/PianoPower/tests`, run by `run-charge-host.sh` unless marked.
 - The first 9 V retry comes without a wait.
 - 4480 mV on every source, also a 500 mA one.
 - A wet port keeps charging at 5 V.
+
+Second reader (Kimi, 2026-12-31): one finding, fixed: at the hand-over from the pump to the buck the policy decided from its own gauge sample,
+up to 5 s old; it now gets the pump session's (temperature, voltage and current of both packs).
