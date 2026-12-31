@@ -148,6 +148,6 @@ same day) are listed at the bottom.
 ## Closed (verified fixed, shipped on the installed line)
 
 - The tablet now boots with the keyboard cover detached (quiet selector; verified 2026-12-01 03:39).
-- Cover and power-key settings are in **Piano Monitor > 所有设置 > 合盖与电源键** (**All Settings > Cover & Power Key**). The legacy System Settings page was retired because its host left it blank on return visits.
+- Cover and power-key settings are in **Piano Monitor > 所有设置 > 合盖、电源键与电池** (**All Settings > Cover & Power Key**). The legacy System Settings page was retired because its host left it blank on return visits.
 - The November 27 disk-boot failure was root-caused (an IR driver data abort) and rolled back the same day; the
   current line boots from disk.
