@@ -272,9 +272,29 @@ def published(release, cache, rows, progress=None):
             return
         transfer.get(url, path, track, digest)
 
-    if unique_remote:
-        with ThreadPoolExecutor(8) as pool:
-            list(pool.map(fetch_remote, unique_remote.values()))
+    def missing(rows, at_once):
+        """The ROWS that did not arrive, and why the last one did not."""
+        lost, why = [], None
+        with ThreadPoolExecutor(at_once) as pool:
+            for row, future in [(row, pool.submit(fetch_remote, row)) for row in rows]:
+                try:
+                    future.result()
+                except InterruptedError:
+                    pool.shutdown(cancel_futures=True)
+                    raise
+                except (OSError, ValueError) as error:   # not reached, or other bytes than the pinned ones
+                    lost.append(row)
+                    why = error
+        return lost, why
+
+    if unique_remote:   # some 175 small files: one lost connection among them must not end an installation (W-469)
+        lost, why = missing(unique_remote.values(), 8)
+        if lost:
+            print(f'{len(lost)} of {len(unique_remote)} files did not arrive, asking once more one by one: {why}', flush=True)
+            lost, why = missing(lost, 1)
+        if lost:
+            raise OSError(f'{len(lost)} of {len(unique_remote)} files did not arrive; what is here stays, try again or use another network or a '
+                          f'proxy: {why}') from why
 
     result = []
     for url, digest, size in rows:

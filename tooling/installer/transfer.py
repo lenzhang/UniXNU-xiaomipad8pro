@@ -33,6 +33,8 @@ ASSEMBLY = ('OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS', 'StaticTrustCache', 'Cr
             'KernelCache')
 GITHUB_PREFIXES = ('https://github.com/', 'https://raw.githubusercontent.com/')
 GITHUB_MIRRORS = ('https://ghfast.top', 'https://gh-proxy.com', 'https://ghproxy.net')
+# jsDelivr has the files of a public repository at a commit; a branch it may serve days old. Asked after the mirrors above (W-469).
+COMMIT_MIRRORS = ('https://fastly.jsdelivr.net', 'https://gcore.jsdelivr.net', 'https://cdn.jsdelivr.net')
 PROXY_ENVS = ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY')
 PROBE_TIMEOUT, PROBE_TRIES = 15, 2
 DIRECT_PROBE_TIMEOUT, DIRECT_PROBE_TRIES = 5, 1
@@ -167,13 +169,16 @@ def _remember_sticky_mirror(prefix, mirror_prefix):
             _STICKY_MIRRORS.pop(key, None)
 
 
+def _mirrored(url):
+    """{mirror: its address of URL}, in the order they are asked."""
+    addresses = {prefix.rstrip('/'): f'{prefix.rstrip("/")}/{url}' for prefix in GITHUB_MIRRORS}
+    if pinned := re.fullmatch(r'https://raw[.]githubusercontent[.]com/([^/]+/[^/]+)/([0-9a-f]{40})/([^?]+)', url):
+        addresses |= {prefix: f'{prefix}/gh/{pinned[1]}@{pinned[2]}/{pinned[3]}' for prefix in COMMIT_MIRRORS}
+    return addresses
+
+
 def _candidate_mirror_prefix(candidate, original_url):
-    suffix = '/' + original_url
-    for prefix in GITHUB_MIRRORS:
-        clean = prefix.rstrip('/')
-        if candidate == clean + suffix:
-            return clean
-    return None
+    return next((mirror for mirror, address in _mirrored(original_url).items() if address == candidate), None)
 
 
 def mirror_urls(url, allow_mirrors=False):
@@ -186,11 +191,10 @@ def mirror_urls(url, allow_mirrors=False):
     if not allow_mirrors or not origin_prefix:
         return [text]
     preferred = _sticky_mirror_for(origin_prefix)
-    clean_mirrors = tuple(p.rstrip('/') for p in GITHUB_MIRRORS)
-    if preferred and preferred in clean_mirrors:
-        ordered = (preferred, *(m for m in clean_mirrors if m != preferred))
-        return [*(f'{m}/{text}' for m in ordered), text]
-    return [text, *(f'{m}/{text}' for m in clean_mirrors)]
+    mirrors = _mirrored(text)
+    if preferred in mirrors:
+        return [mirrors.pop(preferred), *mirrors.values(), text]
+    return [text, *mirrors.values()]
 
 
 def _usb_enabled():
@@ -800,7 +804,6 @@ def download(url, destination, progress, check):
     told = 0
     last_error = None
     index = 0
-    saw_origin_failure = False
     while index < len(candidates):
         candidate = candidates[index]
         mirror_prefix = _candidate_mirror_prefix(candidate, url_text)
@@ -816,8 +819,6 @@ def download(url, destination, progress, check):
             cause = error.__cause__
             if not is_mirror and isinstance(cause, urllib.error.HTTPError) and cause.code == 404:
                 raise
-            if not is_mirror:
-                saw_origin_failure = True
             index += 1
             continue
         try:
@@ -834,11 +835,8 @@ def download(url, destination, progress, check):
             last_error = error
             index += 1
             continue
-        if allow_mirrors and origin_prefix:
-            if is_mirror and (saw_origin_failure or _sticky_mirror_for(origin_prefix) == mirror_prefix):
-                _remember_sticky_mirror(origin_prefix, mirror_prefix)
-            elif not is_mirror:
-                _remember_sticky_mirror(origin_prefix, None)
+        if allow_mirrors and origin_prefix:   # a mirror answers only after GitHub, or the mirror remembered before, did not
+            _remember_sticky_mirror(origin_prefix, mirror_prefix)
         os.replace(part, destination)
         return destination
     raise last_error

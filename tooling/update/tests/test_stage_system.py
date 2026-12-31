@@ -793,6 +793,13 @@ class StageSystemTest(unittest.TestCase):
         self.assertEqual([url for url, _ in asked], [f'https://raw.githubusercontent.com/o/r/c/{i}' for i in range(5)])
         self.assertEqual(slept, 0)
 
+    def test_11_a_module_at_a_commit_also_comes_from_jsdelivr(self):
+        commit = 'a1501e0c2e642d6ac0d8f52c85a7a1c9c0b0f3d1'
+        url = f'https://raw.githubusercontent.com/o/r/{commit}/dir/m.efi'
+        self.assertEqual([u for u in stage_system.mirror_urls(url, allow_mirrors=True) if 'fastly' in u],
+                         [f'https://fastly.jsdelivr.net/gh/o/r@{commit}/dir/m.efi'])
+        self.assertFalse([u for u in stage_system.mirror_urls(stage_system.RAW_MAIN_VERSION, allow_mirrors=True) if 'jsdelivr' in u])
+
     def test_07_install_sh_closes_fd9_lock_before_background_housekeeping(self):
         """W-402 regression: tooling/userland/install.sh must close FD 9 (install.lock) and reset signal traps
         in the background subshell spawning `piano-update housekeeping --delayed` so it never self-deadlocks."""

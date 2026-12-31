@@ -48,6 +48,7 @@ DEFAULT_RELEASE_BASE = 'https://github.com/lenzhang/UniXNU-xiaomipad8pro/release
 RAW_MAIN_VERSION = 'https://raw.githubusercontent.com/lenzhang/UniXNU-xiaomipad8pro/main/VERSION'
 GITHUB_PREFIXES = ('https://github.com/', 'https://raw.githubusercontent.com/')
 GITHUB_MIRRORS = ('https://ghfast.top', 'https://gh-proxy.com', 'https://ghproxy.net')
+COMMIT_MIRRORS = ('https://fastly.jsdelivr.net', 'https://gcore.jsdelivr.net', 'https://cdn.jsdelivr.net')   # as in the installer's transfer.py
 PROXY_ENVS = ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY')
 GIB = 1 << 30
 STOCK_SHARED_MAX_BYTES = 8 * GIB
@@ -249,18 +250,26 @@ def _note_route(url, proxies, mirror):
             _GOOD_MIRROR.pop(_mirror_key(url, proxies), None)
 
 
+def _mirrored(url):
+    """{mirror: its address of URL}, in the order they are asked; jsDelivr only for a file at a commit (a branch may be days old there)."""
+    addresses = {p.rstrip('/'): f'{p.rstrip("/")}/{url}' for p in GITHUB_MIRRORS}
+    pinned = re.fullmatch(r'https://raw[.]githubusercontent[.]com/([^/]+/[^/]+)/([0-9a-f]{40})/([^?]+)', url)
+    if pinned:
+        addresses.update({p: f'{p}/gh/{pinned[1]}@{pinned[2]}/{pinned[3]}' for p in COMMIT_MIRRORS})
+    return addresses
+
+
 def mirror_urls(url, allow_mirrors=False, proxies=None):
     """The addresses to ask for URL, in order: GitHub, then the mirrors; with a mirror known to work, that one first and GitHub last."""
     text = str(url)
     if not allow_mirrors or not text.startswith(GITHUB_PREFIXES):
         return [text]
-    mirrors = [f'{p.rstrip("/")}/{text}' for p in GITHUB_MIRRORS]
+    mirrors = _mirrored(text)
     with _GOOD_MIRROR_LOCK:
         good = _GOOD_MIRROR.get(_mirror_key(text, proxies))
-    good = f'{good}/{text}' if good else None
     if good in mirrors:
-        return [good, *(m for m in mirrors if m != good), text]
-    return [text, *mirrors]
+        return [mirrors.pop(good), *mirrors.values(), text]
+    return [text, *mirrors.values()]
 
 
 def fetch_bytes(url, proxies=None, timeout=30, allow_mirrors=False, headers=None):
@@ -325,7 +334,7 @@ def download_verified(url, dest, expected_sha256, expected_size=None, proxies=No
     direct_failed = False
     for idx, candidate in enumerate(candidates):
         direct = candidate == str(url)
-        mirror = None if direct else candidate[:-len(str(url)) - 1]
+        mirror = next((m for m, address in _mirrored(str(url)).items() if address == candidate), None)
         use_proxies = {} if (not direct and proxies) else proxies
         opener = build_opener(proxies=use_proxies)
         fast_direct = direct and idx == 0 and len(candidates) > 1 and not proxies
@@ -1455,10 +1464,22 @@ def stage_release(cache_dir, version=None, source=None, esp_root=None, update_es
 
         def fetch_one_uefi(row):
             url, digest_hex, size = row
-            download_verified(url, uefi_dir / digest_hex, digest_hex, expected_size=size, proxies=proxies)
+            try:
+                download_verified(url, uefi_dir / digest_hex, digest_hex, expected_size=size, proxies=proxies)
+            except StageError as error:
+                return row, error
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            list(pool.map(fetch_one_uefi, unique_uefi.values()))
+        lost = list(unique_uefi.values())
+        for workers in (8, 1):   # one lost connection among some 175 small files must not end the update (W-469)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                failed = [result for result in pool.map(fetch_one_uefi, lost) if result]
+            lost = [row for row, _ in failed]
+            if not lost:
+                break
+            log(f'{len(lost)} of {len(unique_uefi)} UEFI modules did not arrive: {failed[-1][1]}')
+        if lost:
+            raise StageError(f'{len(lost)} of {len(unique_uefi)} UEFI modules did not arrive; what is here stays, try again or use another '
+                             f'network or a proxy: {failed[-1][1]}')
         # The folder outlives the update (piano-update.sh, tablet.py): what this recipe does not name goes, or it would only grow.
         for path in uefi_dir.iterdir():
             if path.is_file() and path.name not in unique_uefi:

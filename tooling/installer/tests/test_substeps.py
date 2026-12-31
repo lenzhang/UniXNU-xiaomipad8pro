@@ -178,6 +178,31 @@ class Substeps(unittest.TestCase):
             out = assembly.unpacked(rel, cache, self.root / 'work')
         self.assertEqual((out / 'setup' / assembly.release_files.UEFI).read_bytes(), v4(b'own' + blob + blob + stock_blob))
 
+    def test_one_lost_file_among_many_is_asked_for_again_and_what_arrived_stays(self):
+        """W-469: one reset connection among 175 small files ended an update after 17 minutes."""
+        import hashlib
+        import urllib.error
+        files = [b'module %d' % i for i in range(20)]
+        rows = [(f'https://raw.githubusercontent.com/o/r/c/{i}', hashlib.sha256(b).hexdigest(), len(b)) for i, b in enumerate(files)]
+        release = types.SimpleNamespace(published=None, shell=None, progress=None)
+        asked = []
+
+        def get(broken):
+            def fetch(url, path, track, digest):
+                asked.append(url)
+                if broken(url):
+                    raise urllib.error.URLError(ConnectionResetError(104, 'Connection reset by peer'))
+                path.write_bytes(files[int(url.rsplit('/', 1)[1])])
+            return fetch
+        with mock.patch.object(assembly.transfer, 'get', get(lambda url: url == rows[7][0] and asked.count(url) == 1)):
+            self.assertEqual(assembly.published(release, self.root / 'uefi', rows), files)
+        self.assertEqual((len(asked), asked[-1]), (21, rows[7][0]))
+        asked.clear()
+        with mock.patch.object(assembly.transfer, 'get', get(lambda url: url in (rows[3][0], rows[7][0]))), \
+                self.assertRaisesRegex(OSError, '2 of 20 files did not arrive'):
+            assembly.published(release, self.root / 'second', rows)
+        self.assertEqual(len(list((self.root / 'second').iterdir())), 18)
+
 
 if __name__ == '__main__':
     unittest.main()
