@@ -447,6 +447,20 @@ class HostInstallTest(unittest.TestCase):
         self.assertEqual(depth, 0)
         self.assertEqual(bare, [])
 
+    def test_11c_no_block_of_install_cmd_reads_what_it_has_just_set(self):
+        # cmd puts the values of a whole block in before it runs the first line of it: the trimmed "piano" was still " piano", another tablet.
+        depth, changed, stale = 0, set(), []
+        for line in INSTALL_CMD.read_text('utf-8').splitlines():
+            if line.startswith('::') or re.match(r'\s*rem\b', line):
+                continue
+            if depth:
+                stale += [line.strip() for name in changed if re.search(f'%{name}(:[^%]*)?%', line)]
+                changed |= {name for found in re.findall(r'\bset "(\w+)=|call :trim (\w+)|call :getvar \S+ (\w+)', line) for name in found if name}
+            code = re.sub(r'\^[()]', '', re.sub(r'"[^"]*"', '""', line))
+            depth += bool(re.search(r'\(\s*$', code)) - bool(re.match(r'\s*\)', code))
+            changed = changed if depth else set()
+        self.assertEqual(stale, [])
+
     def test_12_pack_maint_release_copies_launchers_without_adding_to_sums(self):
         dist = self.root / 'packed'
         dist.mkdir()

@@ -652,10 +652,8 @@ if /i "%GVL_K:~0,13%"=="(bootloader) " (
     set "GVL_K=%GVL_K:~13%"
     call :trim GVL_K
 )
-if /i "%GVL_K%"=="%GV_KEY%" (
-    call :trim GVL_V
-    set "GV_VAL=%GVL_V%"
-)
+call :trim GVL_V
+if /i "%GVL_K%"=="%GV_KEY%" set "GV_VAL=%GVL_V%"
 goto :eof
 
 :trim
