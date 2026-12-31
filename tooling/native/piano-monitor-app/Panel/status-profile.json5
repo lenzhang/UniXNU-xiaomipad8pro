@@ -5,7 +5,6 @@
   device: { symbol: "ipad.landscape" },
   platform: {
     github: "lenzhang/UniXNU-xiaomipad8pro",
-    upgrade: { en: "docs/INSTALL.en.md#upgrade", "zh-Hans": "docs/INSTALL.md#升级" },
     manages_app: false,
   },
   hardware: {

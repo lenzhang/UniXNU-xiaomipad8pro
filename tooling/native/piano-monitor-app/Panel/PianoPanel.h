@@ -39,6 +39,7 @@ typedef struct {
 - (void)checkForUpdates;
 - (void)askToUpgrade;
 - (void)showChangelog;
+@property (nonatomic, readonly, copy, nullable) NSString *newVersionHeadline;
 - (void)openURL:(NSURL *)url;
 - (void)quit;
 // The systems installed on this tablet, and Fastboot; none while the power service does not answer.

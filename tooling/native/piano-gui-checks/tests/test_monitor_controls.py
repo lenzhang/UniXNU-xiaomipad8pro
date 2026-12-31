@@ -434,6 +434,14 @@ class FakePad:
             self.window('feedback', 'feedback')
         elif id == 'menu.showChangelog':
             self.window('changelog', 'changelog')
+        elif id == 'upgrade.news':
+            self.dialog = None
+            self.window('changelog', 'changelog.asked')
+        elif id == 'changelog.upgrade':
+            del self.open['changelog']
+            self.dialog = 'upgrade'
+        elif id == 'changelog.close':
+            del self.open['changelog']
         elif id == 'menu.quitApp':
             self.quit_app, self.v['monitor_pid'], self.popover, self.open = True, '', None, {}
         elif c.do == 'updates':
@@ -625,7 +633,7 @@ class Runner(unittest.TestCase):
         self.assertEqual(self.wrong(rows), {})
 
     def test_an_app_that_starts_slowly_is_waited_for(self):
-        for id in ('panel.lockSettings', 'changelog.guide'):
+        for id in ('panel.lockSettings', 'changelog.releases'):
             with self.subTest(control=id):
                 rows, pad = operate('slow', only=[id])
                 self.assertEqual((rows[id][0], len(pad.closed)), ('PASS', 1))

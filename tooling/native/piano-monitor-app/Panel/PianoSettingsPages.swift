@@ -306,11 +306,22 @@ struct PianoHelpPage: View {
   var body: some View {
     let info = model.host?.info
     PianoGroup(header: PianoL10n.s(en: "Version", zh: "版本"), footer: store.updateFailure.map { PianoL10n.s(en: "The last update did not finish: \($0)", zh: "上次更新没有完成：\($0)") }) {
-      PianoRowLabel(title: "UniXNU \(info?.systemVersion ?? "—")", note: info?.macOSLabel) {
-        PianoPill(id: "panel.update", title: store.updateButtonTitle, primary: store.newVersion != nil, enabled: store.updateAnswer != .checking) { store.triggerWirelessOTA() }
+      if let version = store.newVersion {
+        VStack(alignment: .leading, spacing: 0) {
+          PianoRowLabel(title: PianoL10n.s(en: "New version \(version)", zh: "新版本 \(version)"), note: model.host?.newVersionHeadline) { EmptyView() }.lineLimit(2)
+          HStack(spacing: 12) {
+            update
+            PianoPill(id: "menu.showChangelog", title: PianoL10n.s(en: "See what's new", zh: "看更新内容")) { model.host?.showChangelog() }
+          }
+          .padding(.horizontal, 16).padding(.bottom, 14)
+        }
+        PianoLine()
+        PianoRowLabel(title: "UniXNU \(info?.systemVersion ?? "—")", note: info?.macOSLabel) { Text(PianoL10n.s(en: "Installed", zh: "已安装")).font(.system(size: 15)).foregroundStyle(.secondary) }
+      } else {
+        PianoRowLabel(title: "UniXNU \(info?.systemVersion ?? "—")", note: info?.macOSLabel) { update }
+        PianoLine()
+        PianoLinkRow(id: "menu.showChangelog", title: PianoL10n.s(en: "What's new…", zh: "更新日志…")) { model.host?.showChangelog() }
       }
-      PianoLine()
-      PianoLinkRow(id: "menu.showChangelog", title: PianoL10n.s(en: "What's new…", zh: "更新日志…")) { model.host?.showChangelog() }
       PianoLine()
       PianoLinkRow(id: "panel.upgrade", title: PianoL10n.s(en: "Install & Update…", zh: "安装与更新…"),
                    note: PianoL10n.s(en: "Installs the newest version, or the same one again as a repair; your data and apps stay", zh: "安装最新版本，或把当前版本重装一遍来修复；保留个人数据与应用")) { model.host?.askToUpgrade() }
@@ -345,6 +356,10 @@ struct PianoHelpPage: View {
       PianoLine()
       PianoLinkRow(id: "about.notices", title: PianoL10n.s(en: "Third-party notices", zh: "第三方声明"), symbol: "arrow.up.forward") { if let url = info?.noticesURL { model.host?.open(url) } }
     }
+  }
+
+  private var update: some View {
+    PianoPill(id: "panel.update", title: store.updateButtonTitle, primary: store.newVersion != nil, enabled: store.updateAnswer != .checking) { store.triggerWirelessOTA() }
   }
 
   private func pack(_ id: String, _ pack: PianoPack, _ title: String) -> some View {

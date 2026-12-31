@@ -82,7 +82,6 @@ extern NSString *const kErhaiSlotBrightness;
 // of platformVersion, the release this app came with, until piano-update has put the components in place.
 @property (nonatomic, readonly, copy, nullable) NSString *kernelVersion;
 @property (nonatomic, readonly, copy, nullable) NSURL *noticesURL;
-@property (nonatomic, readonly, copy, nullable) NSURL *upgradeURL;
 @property (nonatomic, readonly) BOOL managesApp;
 
 @property (nonatomic, readonly, copy) NSArray<NSString *> *clusterNames;

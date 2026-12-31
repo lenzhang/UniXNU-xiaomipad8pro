@@ -265,15 +265,13 @@ typedef NS_ENUM(uint8_t, ErhaiSourceKind) {
     _deviceSymbol = stringValue(device[@"symbol"]);
 
     NSDictionary *platform = [root[@"platform"] isKindOfClass:[NSDictionary class]] ? root[@"platform"] : @{};
-    warnUnknown(platform, @[@"github", @"directory", @"upgrade", @"manages_app"], @"platform");
+    warnUnknown(platform, @[@"github", @"directory", @"manages_app"], @"platform");
     NSArray<NSString *> *repository = [stringValue(platform[@"github"]) componentsSeparatedByString:@"/"];
     if (repository.count == 2) {
         _platformGithub = platform[@"github"];
         _platformAuthor = repository[0];
         _platformName = repository[1];
         _platformURL = [NSURL URLWithString:[@"https://github.com/" stringByAppendingString:_platformGithub]];
-        NSString *upgrade = stringValue(ErhaiLocalized(platform[@"upgrade"]));
-        if (upgrade) _upgradeURL = [NSURL URLWithString:[NSString stringWithFormat:@"%@/blob/main/%@", _platformURL, upgrade]];
     }
     NSString *directory = stringValue(platform[@"directory"]) ?: path.stringByDeletingLastPathComponent;
     if (directory) {

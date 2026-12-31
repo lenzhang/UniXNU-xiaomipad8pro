@@ -82,14 +82,9 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     if (_profile.platformGithub && _profile.platformVersion) {
         _platformUpdater = [[ErhaiUpdateController alloc] initWithRepository:_profile.platformGithub
                                                               currentVersion:[self installedVersion]
-                                                                       title:_profile.platformName
-                                                                        hint:L(@"changelog.platformHint")
-                                                                  upgradeURL:_profile.upgradeURL];
+                                                                       title:_profile.platformName];
         _platformUpdater.onStateChange = ^{
             [weakSelf refreshUpdateState];
-        };
-        _platformUpdater.onUpgradeAction = ^{
-            [weakSelf askToUpgrade];
         };
     }
 
@@ -496,7 +491,19 @@ static void nameDialog(NSAlert *alert, NSString *name, NSArray<NSString *> *butt
 
 - (void)showChangelog {
     [self closePanel];
-    [_platformUpdater showChangelogPanel];
+    [self showChangelogKeeping:nil offered:self.services.updateOffered];
+}
+
+// The choice travels with this opening of the list: its button asks the question again with it, closing the list drops it like Cancel does.
+- (void)showChangelogKeeping:(NSNumber *)keepShared offered:(BOOL)offered {
+    __weak typeof(self) weakSelf = self;
+    [_platformUpdater showChangelogWithUpgrade:^{
+        [weakSelf askToUpgradeKeeping:keepShared];
+    } offered:offered];
+}
+
+- (NSString *)newVersionHeadline {
+    return _platformUpdater.latestHeadline;
 }
 
 - (void)askToBoot:(ErhaiBootTarget *)target {
@@ -568,7 +575,13 @@ static void nameDialog(NSAlert *alert, NSString *name, NSArray<NSString *> *butt
 }
 
 - (void)askToUpgrade {
+    [self askToUpgradeKeeping:nil];
+}
+
+// keepShared: what was chosen before the list was opened from here, else nil.
+- (void)askToUpgradeKeeping:(NSNumber *)keepShared {
     [self closePanel];
+    [_platformUpdater closeChangelog];   // one of the two at a time
     ErhaiPowerSample power = [_metrics readPowerFull:YES];
     NSString *precheck = [self.services checkMaintUpgradeReadyWithBatteryPercent:power.percent
                                                                       hasBattery:power.valid && power.batteryInstalled
@@ -585,22 +598,27 @@ static void nameDialog(NSAlert *alert, NSString *name, NSArray<NSString *> *butt
     alert.informativeText = question[1];
     [alert addButtonWithTitle:question[2]];
     [alert addButtonWithTitle:L(@"switch.cancelButton")];
-    nameDialog(alert, @"upgrade", @[ @"start", @"cancel" ]);
+    if (_platformUpdater) [alert addButtonWithTitle:L(@"upgrade.newsButton")];
+    nameDialog(alert, @"upgrade", @[ @"start", @"cancel", @"news" ]);
+    for (NSButton *button in alert.buttons) [button.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
     int sharedGib = 0;
     BOOL defaultKeepShared = YES;
     NSButton *keepSharedBox = nil;
     if ([self.services inspectSharedVolumeWithOutGib:&sharedGib outDefaultKeep:&defaultKeepShared]) {
         NSString *cbTitle = [NSString stringWithFormat:L(@"upgrade.keepSharedCheckbox"), sharedGib];
         keepSharedBox = [NSButton checkboxWithTitle:cbTitle target:nil action:nil];
-        keepSharedBox.state = defaultKeepShared ? NSControlStateValueOn : NSControlStateValueOff;
+        keepSharedBox.state = (keepShared ? keepShared.boolValue : defaultKeepShared) ? NSControlStateValueOn : NSControlStateValueOff;
         keepSharedBox.accessibilityIdentifier = @"upgrade.keepShared";
         [keepSharedBox sizeToFit];
+        [keepSharedBox setFrameSize:NSMakeSize(NSWidth(keepSharedBox.frame), 44.0)];
         alert.accessoryView = keepSharedBox;
     }
     [NSApp activateIgnoringOtherApps:YES];
-    if ([alert runModal] != NSAlertFirstButtonReturn) return;
-
+    NSModalResponse answer = [alert runModal];
     NSNumber *keepSharedChoice = keepSharedBox ? @(keepSharedBox.state == NSControlStateValueOn) : nil;
+    if (answer == NSAlertThirdButtonReturn) [self showChangelogKeeping:keepSharedChoice offered:YES];
+    if (answer != NSAlertFirstButtonReturn) return;
+
     NSString *targetVer = _platformUpdater.latestAvailableVersion;
     NSPanel *stagingPanel = [self showStagingProgressPanelForVersion:targetVer];
     __weak typeof(self) weakSelf = self;

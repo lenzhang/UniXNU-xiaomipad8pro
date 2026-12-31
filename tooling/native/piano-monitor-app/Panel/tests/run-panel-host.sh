@@ -28,6 +28,12 @@ frameworks=(-lc++ -framework AppKit -framework CoreServices -framework QuartzCor
 nice -n 19 xcrun clang -target arm64e-apple-macos26.0 -fmodules -fobjc-arc -fblocks -I. tests/panel_events.m "${objects[@]}" \
   "${frameworks[@]}" -o "$work/events"
 nice -n 19 "$work/events"
+news="$work/News.app/Contents"   # a bundle: the list and the question have their texts from it
+mkdir -p "$news/MacOS"
+cp -R "$app/Contents/Resources" "$news/"
+nice -n 19 xcrun clang -target arm64e-apple-macos26.0 -fmodules -fobjc-arc -fblocks -Wall -Wextra -I. tests/whats_new.m "${objects[@]}" \
+  "${frameworks[@]}" -o "$news/MacOS/whats_new"
+for language in zh-Hans en; do nice -n 19 "$news/MacOS/whats_new" "$root/docs/release-notes" -AppleLanguages "($language)"; done
 nice -n 19 xcrun clang -target arm64e-apple-macos26.0 -fmodules -fobjc-arc -fblocks -Wall -Wextra -I. tests/scroll_control.m "$app.objects/"{Registry,Profile}.o \
   "${frameworks[@]}" -o "$work/scroll"
 nice -n 19 "$work/scroll"
@@ -52,6 +58,7 @@ if [ $# -gt 0 ]; then
   mkdir -p "$1"
   "$work/panel_ui" zh "$@" & zh=$!
   "$work/panel_ui" en "$@"
+  for language in zh-Hans en; do "$news/MacOS/whats_new" "$root/docs/release-notes" "$1" -AppleLanguages "($language)"; done
   wait "$zh"
 fi
 nice -n 19 xcrun swiftc -j 2 -target arm64e-apple-macos26.0 -enable-bare-slash-regex \

@@ -16,22 +16,26 @@ typedef NS_ENUM(NSInteger, ErhaiUpdateState) {
 // offered: the home server has an update of its own.
 NSArray<NSString *> *ErhaiUpgradeQuestion(ErhaiUpdateState state, BOOL offered, NSString *_Nullable installed);
 
+// What a release text says of the changes: without its download table, its warnings and how to update. A text in no known frame is
+// returned whole. headline: its bold first line as plain text, or nil.
+NSString *ErhaiReleaseChanges(NSString *body, NSString *_Nullable *_Nullable headline);
+
 @interface ErhaiUpdateController : NSObject
 
 @property (nonatomic, readonly) ErhaiUpdateState state;
 @property (nonatomic, readonly, copy, nullable) NSString *latestAvailableVersion;
+@property (nonatomic, readonly, copy, nullable) NSString *latestHeadline;   // of that version
 @property (nonatomic, copy, nullable) void (^onStateChange)(void);
-@property (nonatomic, copy, nullable) void (^onUpgradeAction)(void);
 
 // repository is "owner/repo"; a development build, without a version, has no updater.
 - (instancetype)initWithRepository:(NSString *)repository
                     currentVersion:(NSString *)currentVersion
-                             title:(NSString *)title
-                              hint:(NSString *)hint
-                        upgradeURL:(nullable NSURL *)upgradeURL;
+                             title:(NSString *)title;
 - (void)checkIfDue;
 - (void)checkNow;
-- (void)showChangelogPanel;
+// The list of what is new. upgrade is what its button does in this opening; the button shows while a newer version is known, or offered.
+- (void)showChangelogWithUpgrade:(void (^)(void))upgrade offered:(BOOL)offered;
+- (void)closeChangelog;
 
 @end
 

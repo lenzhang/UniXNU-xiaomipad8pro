@@ -14,7 +14,6 @@
 "changelog.emptyBody" = "No release notes provided.";
 "changelog.fetchFailed" = "Unable to reach GitHub Releases. Check your network connection and try again.";
 "changelog.notFoundForVersion" = "No release entry found for version %@.";
-"changelog.upgradeGuide" = "Upgrade Guide…";
 "changelog.releasesPage" = "Releases Page…";
 
 "control.keepAwake" = "Keep Awake";
@@ -24,17 +23,18 @@
 "version.devCommit" = "Development · %@";
 "version.componentsPending" = "%@ (sync pending)";
 "version.kernelOlder" = "%@ (older kernel)";
-"changelog.platformHint" = "Update via boot menu Options → Install and update (see Upgrade Guide).";
 
 "login.errorTitle" = "Unable to Change Open at Login";
 "switch.default" = "Make %@ the Default and Restart";
 
-"changelog.restartUpgrade" = "Prepare & Restart into Upgrade Wizard…";
+"changelog.upgrade" = "Upgrade";
+"changelog.close" = "Close";
 "upgrade.precheckTitle" = "Not Ready for Online Upgrade";
 "upgrade.confirmTitle" = "Prepare & Restart to Upgrade?";
 "upgrade.confirmBody" = "macOS will download and SHA-256-verify the new maintenance environment and upgrade packages into the hidden ESP partition (cleaned up automatically after completion), then restart to finish upgrading offline in one pass — keeping all personal data and apps.";
 "upgrade.keepSharedCheckbox" = "Keep Shared volume (%d GB) — uncheck to reclaim & merge into OS storage";
 "upgrade.confirmButton" = "Prepare & Upgrade";
+"upgrade.newsButton" = "See what's new";
 "upgrade.againTitle" = "Install v%@ Again?";
 "upgrade.againBody" = "The installed v%@ is the newest version. Continuing installs the same version again: macOS downloads and verifies the packages, then restarts to install them — keeping all personal data and apps.";
 "upgrade.againButton" = "Install Again";

@@ -104,6 +104,7 @@ PLACES = {
     'boot': ('settings.boot', 'panel.boot.fastboot', 'boot.cancel'),
     'upgrade': ('settings.help', 'panel.upgrade', 'upgrade.cancel'),
     'changelog': ('settings.help', 'menu.showChangelog', 'changelog.window'),
+    'changelog.asked': ('upgrade', 'upgrade.news', 'changelog.upgrade'),
     'feedback': ('settings.help', 'panel.report', 'feedback.window'),
     'feedback.chosen': ('feedback', 'feedback.category.other', 'enabled:feedback.preview'),
     'feedback.recording': ('feedback', 'feedback.record', 'feedback.recordStop'),
@@ -179,6 +180,8 @@ CONTROLS = [
     leaves('boot.cancel', 'boot'),
     leaves('upgrade.cancel', 'upgrade'),
     toggle('upgrade.keepShared', 'upgrade', 'value:upgrade.keepShared'),
+    opens('upgrade.news', 'upgrade', 'changelog.window', 'close:changelog.window'),
+    opens('changelog.upgrade', 'changelog.asked', 'upgrade.cancel', 'upgrade.cancel'),   # back to the question
     skip('boot.once', RESTARTS),
     skip('boot.default', RESTARTS),
     skip('upgrade.start', RESTARTS),
@@ -190,8 +193,7 @@ CONTROLS = [
     # Updates and help
     updates('panel.update', 'settings.help'),
     opens('menu.showChangelog', 'settings.help', 'changelog.window', 'close:changelog.window'),
-    skip('changelog.upgrade', RESTARTS + ' (the same dialog as panel.upgrade)'),
-    front('changelog.guide', 'changelog'),
+    leaves('changelog.close', 'changelog', 'changelog.window'),
     front('changelog.releases', 'changelog'),
     opens('panel.report', 'settings.help', 'feedback.window', 'close:feedback.window'),
     opens('panel.guide', 'settings.help', 'guide.window', 'close:guide.window'),

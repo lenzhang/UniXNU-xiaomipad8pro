@@ -48,6 +48,7 @@ final class Host: NSObject, @preconcurrency PianoPanelHost {
   func checkForUpdates() { calls.append("check") }
   func askToUpgrade() { calls.append("upgrade") }
   func showChangelog() { calls.append("changelog") }
+  var newVersionHeadline: String?
   func open(_ url: URL) { calls.append("open") }
   func quit() { calls.append("quit") }
   func refreshBoot() { calls.append("boot?") }
@@ -380,7 +381,20 @@ struct PanelUITests {
     host.calls = []
     s.press("panel.update"); s.press("menu.showChangelog"); s.press("panel.upgrade")
     check(host.calls == ["check", "changelog", "upgrade"], "\(host.calls)")
+    // A new version: its number, its headline, and one button beside the other in place of the row. Also on the smallest window, in both languages.
+    host.newVersionHeadline = "窗口更流畅 · 安装更可靠"
     t.store.showUpdateAnswer(.available("1.3.5")); s.settle(); s.press("panel.update"); check(host.calls.last == "upgrade", "a found version is offered")
+    fingers(s, "help with a new version", atLeast: 9 + own[.help]!)
+    s.press("menu.showChangelog"); check(host.calls.last == "changelog" && s.node("menu.showChangelog").label == "看更新内容", "what is new is one tap away")
+    check(s.nodes().contains { (($0.element.accessibilityValue() as? String) ?? $0.label).contains("新版本 v1.3.5") } &&
+          s.nodes().contains { (($0.element.accessibilityValue() as? String) ?? $0.label).contains("窗口更流畅 · 安装更可靠") }, "number and headline")
+    for zh in [true, false] {
+      PianoL10n.overrideIsChinese = zh
+      let small = Stage(PianoSettingsView(model: page, store: t.store) {}, CGSize(width: 784, height: 488))
+      let up = small.node("panel.update").element.accessibilityFrame(), new = small.node("menu.showChangelog").element.accessibilityFrame()
+      check(abs(up.midY - new.midY) < 1 && up.maxX < new.minX && new.maxX < small.window.frame.maxX - 24, "\(up) beside \(new)")
+    }
+    PianoL10n.overrideIsChinese = true
     var windows: [String] = []
     page.openFeedback = { windows.append("feedback") }; page.openGuide = { windows.append("guide") }
     s.press("panel.report"); s.press("panel.guide"); check(windows == ["feedback", "guide"], "\(windows)")
@@ -647,6 +661,9 @@ struct Pictures {
       t.page.leaveLock()
       for s in PianoSettingsSection.allCases where s != .lock { section(t, s); window(t, "\(s.rawValue)-\(l)") }
       (t.host.controls[2] as! Control).on = .needsAuthorization; section(t, .touch); t.page.hostChanged(); window(t, "touch-scroll-not-allowed-\(l)")
+      t.host.newVersionHeadline = "拖动窗口跑满 120 Hz · 刷新率可切换到 144 Hz · 新的 Piano Monitor 界面 · PIN 一笔划过解锁"
+      t.store.showUpdateAnswer(.available("1.3.5")); section(t, .help); window(t, "help-new-version-\(l)"); window(t, "help-new-version-dark-\(l)", dark)
+      window(t, "help-new-version-800x534-\(l)", large)
       t.host.bootState!.pending = "HyperOS"; section(t, .boot); t.page.hostChanged(); window(t, "boot-pending-\(l)")
       t.store.powerSettingsAvailable = false; t.store.chargeLimitAvailable = false; section(t, .cover); window(t, "cover-no-service-\(l)")
     }
