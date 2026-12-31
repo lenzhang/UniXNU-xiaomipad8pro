@@ -20,6 +20,9 @@
   sessions are those of November 28.
   [Audit and RAM qualification checklist](#25-b4-9-v-pps-buck-host-audit-and-ram-qualification) · [Hardware backlog, B4](../BACKLOG-hardware.md#2-backlog-b1b15)
 
+- **Limits in force:** [§33](#33-charging-as-fast-as-stock-allows-w-485-2026-12-31) (2026-12-31) has all of them, from the plug to the battery, next
+  to stock's and the Linux port's.
+
 ## Historical charging-policy bring-up
 
 The design, boot-argument defaults, measurements and register notes below describe the builds under test at the time.
@@ -98,10 +101,14 @@ the system). t = the warmest of the firmware's 0x202a (if −20..80 °C) and the
 |---|---:|---:|---:|---:|---:|---:|---|---:|
 | charge current | 500 | full | full − 300 | full − 600 | full − 900 | full − 1200 | −300/°C | 500 |
 
-**Warm band** (`piano-power-warm-fcc`, default 1, 2026-11-29 thermal envelope, [thermal.md](thermal.md) §16): on top of the table, the charge current at most 1000 mA from 42 °C and the 500 mA floor from 45 °C (JEITA's end of the standard charging range), before PianoThermal's battery guard takes performance away at 45 / 48 / 55 °C; the input limit does not follow it. PianoCharge publishes the warmest reading as `BatteryTempDeciC` (`BatteryTempValid`) and the switch as `WarmFcc`.
+The warm band of 2026-11-29 (1000 mA from 42 °C, 500 mA from 45 °C, `piano-power-warm-fcc`) is gone since 2026-12-31: the product follows stock's
+battery rows ([§33](#33-charging-as-fast-as-stock-allows-w-485-2026-12-31)).
 
 Down at once; up one 300 mA step at most every 30 s, and only to the value a degree warmer would give. The firmware's own JEITA
 window (0–55 °C) stays in force.
+
+The next two paragraphs and the waits of §2 are the first design. Since 2026-12-31 the limits in force are those of
+[§33](#33-charging-as-fast-as-stock-allows-w-485-2026-12-31): no connector ladder, no charger-thermistor cap, no wait before 9 V.
 
 **The board thermistors** (PianoThermal's `piano_thermal_board_temps()`, `package/include/PianoBoardTemps.h`, through its platform
 function, so PianoThermal need not be linked, enabled or present; [thermal.md](thermal.md) §12.7). Each counts only with its valid
@@ -1419,19 +1426,19 @@ respectively, subject to the configured Rp ceiling and board temperature.
 Default Rp uses the BC1.2 row, with 500 mA for SDP, 900 mA for CDP, and
 1500 mA for DCP. A valid PD contract takes priority over Rp.
 
-The charger enables AICL through `0x2012` before raising the ICL above
-the BC1.2 row. Once ICL is acknowledged and read back, `0x2013` starts
-the scan. `0x2029` reports the current the PMIC can sustain while
-`0x2008` remains the requested ceiling. When AICL is unavailable or
-fails, the host starts from the BC1.2 row and tests 100 mA steps within
-the ceiling. An increase needs measured demand and at least 4.55 V
-after a settling interval. A drop below 4.50 V lowers the vote and
-delays an upward retry. VBUS collapse with Rp still present returns
-the input to 100 mA before probing resumes.
+The charger enables AICL through `0x2012` and applies the source's current
+in the same decision; it does not wait for the enable to read back, because
+`0x2012` reads 0 on this tablet after a write it took (2026-12-31). When it
+does read 1, `0x2013` starts the scan once ICL is read back. `0x2029` reports
+the current the PMIC can sustain while `0x2008` remains the requested ceiling.
+A bus below 4.50 V, a bus lost under the raised vote or a refused vote starts
+the steps: down to at most 1500 mA, then up by 100 mA with measured demand and
+at least 4.55 V. VBUS collapse with Rp still present returns the input to
+100 mA before probing resumes.
 
 Battery current follows the buck profile and pack temperature
 independently of ICL. The daily fast buck profile allows up to 3000 mA
-at 5 V and up to 4000 mA on the validated 9 V PD path. The firmware
+at 5 V, 3000 mA at fixed 9 V and 3500 mA at 9 V PPS. The firmware
 regulates actual battery current after serving the system load. The
 fixed PD input vote remains bounded by the source object, the selected
 RDO, the thermal cap, and 2500 mA.
@@ -1597,13 +1604,13 @@ buck leaves the 5 V to the pump for at most 15 s after the authentication while 
 |---|---|---|
 | Adapter | the authentication of this attach has finished and VERIFY_PROCESS = 0. Passed, with PD_VERIFIED = 1: up to 6 A. Failed or not available: up to 4.1 A at the input and 8 A at the battery (CN `third_pps_ibus_max`, `third_pps_ibat_limit`) | the same |
 | Source | an APDO of at least 1.5 A that covers 2 x cell + 300 mV | the same |
-| State of charge | below 91 % (with the 80/75 limit: below 77 %) | below 91 % |
+| State of charge | below 91 % | below 91 % |
 | Cells | lowest at least 3450 mV, highest at most 4550 mV and at most the profile's float | the same |
-| Battery | 8 °C or more, below 45 °C (after a temperature stop: 10 °C and below 40.0 °C) | 8 °C to 55 °C, 4520 mA from 48 °C |
-| Connector, die | below 50 °C, below the SC8541 start limit | no connector rule |
+| Battery | 8 °C or more, below 55 °C (after a stop: below 53 °C); 4320 mA from 48 °C | 8 °C to 55 °C, 4520 mA in total from 48 °C |
+| Connector, die | one thermistor reads, no connector trip ([§33](#33-charging-as-fast-as-stock-allows-w-485-2026-12-31)); die below 125 °C | the same trip in stock, none in the port; 125 °C |
 | Cell current | below 7 A on each pack | the same |
 
-Battery current: the stock voltage and temperature tables, the skin and connector rows, 12.4 A in total, 3.8 A of bus current through the
+Battery current: the stock voltage and temperature tables, the skin levels, 12.4 A in total, 3.8 A of bus current through the
 SC8541, 67 W, and the source's own current less 200 mA.
 
 How a session starts: the buck input is paused and read back, PPS is asked at 2 x cell + 300 mV, and the request is walked (2 V, 1 V, 500,
@@ -1616,11 +1623,11 @@ How a session ends:
 |---|---|
 | Detach, sleep, a USB host loan, the 80/75 hold | the buck; the pump again when that is over |
 | Taper (below 3 A for three polls), full | the buck finishes; the pump again once the charge has fallen three points |
-| Battery at 45 °C, or too cold | the buck; the pump again below 40.0 °C and from 10 °C, however often |
-| The bus gone with the cable in, an I²C error, a contract or gauge lost, an enable, opening or start failure, no bus current, the skin or die limit | the buck's 9 V; the pump again 30, 120 and 480 s after that is up. Once the pump has carried 300 mA on this attach there is no quota; else three retries, and another PPS object starts them over |
-| A bus that rises but never reaches the start window | the buck; the pump again with another PPS object or plug-in |
-| The connector limit or the total current, the third time; five failures of the pump itself (I²C while it runs, no current after the enable or while it switches, a missed loop deadline, a stage that switched itself off) | final for the attach |
-| A protection flag of the SC8541, 11 V on the bus, 7 A in a pack, a verified adapter that is no longer verified, a pump that does not stop | final for the attach |
+| Battery at 55 °C, or below 8 °C | the buck (no charge from 55 °C); the pump again below 53 °C and from 8 °C, however often |
+| The bus gone with the cable in, an I²C error, a contract or gauge lost, an enable, opening or start failure, no bus current, the die limit, a current above the target | the pump again at once, three times; then the buck's 9 V first and the pump 30, 120 and 480 s after it is up. Eleven tries without a delivery; no quota once the pump has carried 300 mA on this attach |
+| A hot connector | charge off; the pump again once both thermistors read below 55 °C |
+| Five failures of the chip itself (I²C while it runs, no current, a missed deadline, a stage that switched itself off, a protection flag) | final for the attach |
+| 11 V or 7 A on the bus, above 9 A in a pack or 7 A in pack B, a register that reads back wrong, a verified adapter that is no longer verified, a pump that does not stop | final for the attach |
 
 "Final" lasts until the next plug-in, never until the next boot. After every end the pump is proven off before the voltage goes back to 5 V,
 and the buck continues from there. A retry starts from the decoded 9 V. After MiPPS the 9 V may be one nobody can decode (the firmware's
@@ -1640,3 +1647,143 @@ file on the ESP, and check with `tooling/k27/check-mipps-packaging.sh KC ESP_IMG
 Tablet evidence: three attended sessions on 2026-11-28 (40 s, then two ended by faults of ours that are fixed). Not yet run on a
 tablet with this policy. Host tests: `cp_session_host`, `cp_sim_host`, `cp_mca_host`, `cp_safety_invariants_host`, `cp_driver_host`,
 `charge_parity_host`, `policy_host`, `loan_settle_host`, `pump_route_host`.
+
+### 33. Charging as fast as stock allows (W-485, 2026-12-31)
+
+Owner decision of 2026-12-31: no limit of our own. Where an earlier section names a warm band, a 45 °C stop, a connector ladder, a
+charger-thermistor cap, a distrust rule or a wait, **this section replaces it**. There is no switch for the old behaviour.
+
+What stays: Xiaomi's current and voltage ceilings, stock's battery temperature rows, the protections inside the chips, and the electrical
+order of pump, buck and PPS. Host-tested and compiled; **not run on a tablet**.
+
+Evidence keys: B, D, E, G, J, K, Q = lines of the stock dump analysis (B/J = MCA parameter rows, D = the driver's binary, E/G = Android's log,
+K = kernel log, Q = device tree); X = line of the Linux port's `xiaomi_mca.c` (read for behaviour only). "Not known" = no stock evidence found.
+
+#### 33.1 All limits, from the plug to the battery
+
+| Limit | Before | Stock | Linux port | Now |
+|---|---|---|---|---|
+| **Input current** | | | | |
+| 5 V SDP / CDP / float / DCP | 500 / 900 / 1000 / 1500 | the same (B3-18) | DCP and float up to 3000 with AICL | stock's rows; a Type-C Rp of 1.5 / 3 A raises them |
+| 5 V, the source's own 3 A (PD contract, Rp 3 A) | 10 s wait for `0x2012`, then +100 mA every 10 s, because it reads 0 here | firmware AICL | written at once (X2050-2083) | written at once; a sag below 4.5 V, a lost bus or a refusal goes back to at most 1500 mA |
+| 9 V fixed PD | 1600 | 1600 (B33; log `ap_icl 1600`, `adsp_icl 1600`, G30242-48) | contract, at most 2500, else 1600 | **1600** (33.2) |
+| 9 V PPS, buck | 2500 | 2500 (B34) | 2500 | 2500 |
+| 9 V QC2 / QC3 | 1200 / 1600 | the same (B4, B12) | the same | the same |
+| Pump, no MiPPS (third party) | 4100, of which 700 held back for a buck share (3400 for the pump) | 4100 (Q64-68, D3496-3503); buck share 0 on such a source (E1085-1114, measured) | 4100 | 4100 less 200 of regulation reserve; 3800 through the SC8541; no buck share |
+| Smallest PPS object for the pump | 1900 | not known | 1500 | 1500 |
+| Pump, verified | 5000, 6000 after a second read | up to 6000 | the same | the same |
+| Input during a voltage change | 500 | not known | min(source, 1600) | min(source, 1600) |
+| **Battery current** | | | | |
+| 9 V fixed PD / PPS buck | 3000 / 3500 | 3000 / 3500 (B33-34) | 4000 | stock's |
+| 5 V, a 3 A source | 3000 | follows the input | = input | 3000 |
+| Pump | 12400 → 7230 fast, 8000 → 7230 normal; third party 8000 | the same (K7218-39, Q68) | the same | the same |
+| One pack | from 7000 final for the attach, a soft stop at half the target + 2000 before it | 9000 either pack, 7000 pack B (K, `ocp_threshold`) | the same (X4530, 2551-2575) | stock's latches; pack A at 7000-9000: the session ends and may come back |
+| **Voltage** | | | | |
+| Float, buck | 4400 or 4480 by source and skin | 4480; 4060 from 48 °C; 4500 cold | the same, on every source | 4480 on every source; 4060; 4500 |
+| Pump CV | 4473 normal, 4540 fast | the same (K7218-39) | the same | the same |
+| 9 V accepted as reached | 8000-9600 mV | not known | 7600 to below 10000 mV | 7600-9999 mV |
+| Pump request / bus stop | 11000 mV | 11000 (Q64) | 11000 | the same |
+| Pump, lowest cell at the start | 3450 mV | 3450 | 3450 | the same |
+| **Battery temperature** | | | | |
+| 9 V input by skin and cell | from skin 42.5 °C or cell 44 °C, 250 mA less per 0.5 °C | the skin levels below | none | the skin levels below |
+| Total current by row | from 42 °C 1000 mA, from 45 °C 500 mA, pump off at 45 °C, off outside 15-45 °C for the 9 V | < -9 off; -9..3 880; 3..8 1768; 8..13 4520; 13..18 7232; 18..48 full; 48..55 4520; ≥ 55 off until < 53 (J9-18, K7218-39) | the same | **stock's rows**; pump 4320 (8-13 °C and 48-55 °C) and 7100 (13-18 °C); pump from 8 °C |
+| 9 V asked by battery temperature | 15-45 °C | no such rule found | none | none (off only with the charge itself) |
+| **Other temperatures** | | | | |
+| Skin | latch at 44 °C, pump off until 42 °C | wired levels by scene (D3828, `thermal-normal.conf`:48-53) | none | stock's levels, the looser of the two scenes; never stops the pump. 38 °C 9000, 40 °C 5500, 42 °C 3600, 44 °C and more 2000 mA; 9 V PPS buck input 1800 / 1700 / 1200 |
+| Connector | ladder from 45 / 48 / 50 °C, 60 °C trip | trip ≥ 65 °C, ≥ 60 °C with the board ≤ 50 °C, or ≥ 35 °C rising ≥ 4 °C/s; back < 55 °C; opens the VBUS switch | none | **stock's trip**: charge off, input 100 mA, pump off (we cannot open that switch) |
+| Charger thermistor | 500 mA from 85 °C | not known | none | none |
+| SC8541 die | start ≤ 115 °C, less from 120, stop 125 | 125 (`die_temp_max`) | no start limit, from 120, stop 125 | start < 125, the rest the same |
+| **Time** | | | | |
+| 9 V after an attach / a wake / a failure | 15 s / 60 s / 15 s doubling, "blocked" after three | not known | no wait (X2388-2390) | none; the first retry at once, then 15 s doubling to 480 s, never final |
+| Pump retry | 30, 120, 480 s at once; three tries; final after three connector or five other ends | not known | no timer; 11 errors, 5 of them of the chip, per attach (X3236-3268) | three at once, then 30, 120, 480 s: 11 tries; 5 chip errors are final until the replug |
+| Pump after a wake | 3 s | not known | none | 3 s (the gauges and the bus have to be read first) |
+| **State of charge** | | | | |
+| Pump start | < 91 %; with the 80 % setting on < 77 %; after a taper again 3 points lower | < 91 % | < 91 % | < 91 %; after a taper the same |
+| 80/75 setting | the user's | not compared | none | the same: it is the user's choice, off by default |
+| **Distrust** | | | | |
+| Rp after a sag | off for the attach | not known | cap for the attach | steps again after the cool-down |
+| Wet port | charging off | not known | 5 V, no pump, the buck goes on | as the Linux port |
+| Gauge silent | charge off | not known | 500 mA, float 4400 | as the Linux port; with the 80 % setting on, off after 60 s |
+| Gauge alarm byte unread (255) | 500 mA, no 9 V | not known | ignored | ignored |
+| Gauge alarm confirmed (ISC level 3, SOA) | off | 8/10 of the row | 8/10 of the row | **off (stricter, kept: a sign of an internal short)** |
+
+#### 33.2 Fixed 9 V above 1.6 A
+
+Checked again: no way that stock uses. `0x21018` carries a voltage and nothing else; the charger firmware forms the request, and that request
+is 1600 mA (RDO `0x230280a0`, measured 2026-12-31 on a 3 A source). Stock's own log has the same 1600 / 1600 (G30242-48). Only a PPS request
+(`0x21017`) carries its current: 9 V at 2.5 A on the buck. A source with a PPS object that covers 2 x cell + 300 mV goes to the pump instead,
+which is more. So a charger that has only a fixed 9 V gives about 14 W, as with Android.
+
+#### 33.3 What power follows
+
+**Calculated, not measured**, except where marked. Cell voltage under charge assumed 3.95 / 4.20 / 4.42 V at 20 / 50 / 80 %; battery 18-48 °C, skin
+below 38 °C. Pump: 2 x min(3800, source - 200), less up to 400 mA of regulation band. Buck: 90 % of 14.4 W, less 1-2.5 W for the system.
+
+| Charger | Path | From the plug | Into the cells at 20 % | 50 % | 80 % |
+|---|---|---:|---:|---:|---:|
+| 9 V / 3 A PD, no PPS | buck, 9 V 1.6 A | 14.4 W | 10.5-12 W | 10.5-12 W | 10.5-12 W (stock 3000 mA row: at most 13.3) |
+| Xiaomi charger, no key, PPS not listed | the same | 14.4 W | the same | the same | the same |
+| Xiaomi charger, no key, PPS listed | pump, 4.1 A | ~32 W | 28-30 W | 30-32 W | 32-33.5 W |
+| PPS 3 A, an object up to 11 V | pump, 2.8 A | ~24 W | 20-22 W | 22-23.5 W | 23-25 W |
+| PPS 5 A (45 W and more) | pump, 3.8 A | ~33 W | 28-30 W | 30-32 W | 32-33.5 W |
+
+The one measured point: Android on a third-party 5 A PPS charger took 7.504 A and 30.8 W into the cells at 42 % (E1085-1114). Before W-485 the pump
+held 700 mA of the source back: 4.6 A (3 A PPS) and 6.8 A (5 A PPS) into the cells, now 5.6 and 7.6 A (calculated). The power of a plain
+9 V charger does **not** change with W-485 while the battery is below 42 °C; what changes is how soon and how long it lasts. At 91 % or more the pump
+does not start (stock), and the buck finishes.
+
+#### 33.4 Heat
+
+- **Battery 45 °C:** the charge current stays full (stock's row runs to 48 °C). PianoThermal's battery guard gives no more performance *releases*.
+- **48 °C:** pump 4320 mA and CV 4053 mV, buck float 4060 mV; back to the full rows below 46 °C. PianoThermal: the Low Power cap on CPU and GPU.
+- **55 °C:** charging off until below 53 °C. PianoThermal: the slowest levels.
+- **Hot connector:** charge and pump off, input 100 mA, until both connector thermistors read below 55 °C. The pump session reads them itself
+  about every 0.7 s, the policy every cycle (5 s).
+- **No loop:** the battery guard lowers the CPU and the GPU and never the charge; the charge policy reads temperatures and never a CPU or GPU
+  limit. The one shared input is the skin. A hotter skin lowers both, both take heat away, and each step of either has its own hysteresis
+  (2-3 °C); neither ends the pump, so there is no off/on cycle. More charging power does make the CPU's skin steps (42-45 °C) come earlier
+  under a long load, as with stock.
+
+#### 33.5 Kept although it is ours, and why
+
+1. A confirmed gauge alarm stops the charge (stock: 8/10). A short circuit in a cell is not a speed limit.
+2. The pump needs at least one connector thermistor that reads. Without one, stock's connector trip could not work.
+3. 100 mA in place of stock's open VBUS switch on a hot connector: the nearest we can do.
+4. Above 48 °C the buck charges only after the 4060 mV float has been read back.
+5. The 15 s in which a requested 9 V has to be on the bus, and the 3 s after a wake: they are observations, not pauses at a low current
+   (5 V charging goes on during both, at up to 1600 mA during the first).
+6. The restart of a stuck charger: three an attach, two minutes apart.
+7. The paths of old boot arguments (no strict contract) keep their waits. The product does not take them.
+
+#### 33.6 Tests
+
+All in `package/PianoPower/tests`, run by `run-charge-host.sh` unless marked.
+
+| Limit removed | Test |
+|---|---|
+| Warm band, 15-45 °C window, cold stop | `policy_host` `stockTemperatureRows`, `testThermal`; `fastcharge_host`; `charge_parity_host` |
+| 5 V steps and the `0x2012` wait | `policy_host` `source_current_at_once` (fails with the policy before it); `power_buck_health_stress_host` `sourceCeilings`, `sourceSag` |
+| 15 / 60 s before 9 V, "blocked" | `policy_host` `testNineVolt`, `testContractSession`; `pps_buck_hv2_audit_host`; `qc_buck_host` |
+| Captured fallback to 5 V | `xiaomi_orig_replay_host`, `pdo_firmware_host` |
+| Pump stop at 45 °C, connector ladder, skin latch, strikes | `cp_session_host` `gates`, `exits`, `bounded`; `cp_sim_host`; `session-stock` |
+| Pump retry slots | `pump_route_host` |
+
+| Protection kept | Test that it trips |
+|---|---|
+| Connector 65 / 60 °C, fast rise, fresh release | `cp_session_host` `contactTrip`; `policy_host` `testRpAndBoard` |
+| Battery 55 / 53 °C, -9 / -7 °C, 48 °C row and float | `policy_host` `stockTemperatureRows`; `cp_session_host` `gates`, `exits` |
+| Pack 7 / 9 A, 11 V, 7 A bus, chip flags, 5 chip errors | `cp_session_host` `exits`, `bounded`; `cp_safety_invariants_host` (run by hand) |
+| Die derate and stop | `cp_session_host` `derate` |
+| Pump off before the voltage falls, stuck pump | `cp_session_host` `stuck`, `buckHandback`; `cp_sim_host` (30000 random episodes run alone, 3000 in the suite) |
+| 5 V sag, lost bus, refused current | `policy_host` `source_current_at_once`, `testDailyFiveVoltBudget` |
+| Gauge alarm, silent gauge | `power_buck_health_stress_host`; `policy_host` `stale_session_rows` |
+
+#### 33.7 For the second reviewer
+
+- The skin takes the *looser* of stock's two scenes, because we do not know which one stock would be in.
+- The check of the gauge's current sign and the soft per-pack stop are gone; the stock latches and the SC8541's own trips remain.
+- A trip of the SC8541 itself is retried up to five times an attach (X4595-4600). Bus or pack over-current latches at once.
+- The pump runs across 48 °C on its own 4053 mV CV while the buck's float is still being written.
+- The first 9 V retry comes without a wait.
+- 4480 mV on every source, also a 500 mA one.
+- A wet port keeps charging at 5 V.

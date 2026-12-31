@@ -26,7 +26,8 @@ command are now exposed per pack. The follow-up spec waits within a shared
 75-second budget for a newer valid dual-gauge report; it retains rejected
 attempts and never treats a failed read or an older valid report as fresh.
 
-The first buck profile caps HV input at 1600 mA and battery current at 1500 mA,
+The limits in force are in [charging-policy.md §33](charging-policy.md#33-charging-as-fast-as-stock-allows-w-485-2026-12-31); this section and the next describe the first
+profile. The first buck profile caps HV input at 1600 mA and battery current at 1500 mA,
 requires the existing 4400 mV float setting, and reads SC8541 CTRL2 to confirm the
 pump is off. It never enables the pump. Missing pump state prevents source voltage
 changes. Successful board configuration, fresh dual gauges, temperature, dry LPD,
@@ -88,8 +89,8 @@ restarting the PPM. The bounded `ucsi-message` trace and `UCSIMessageIn0..3`,
 
 `PianoBuckAlertsV5` identifies the gauge alert decoder. ISC level 3 is an
 alarm; bytes outside 0..3 are unknown and clear that field's validity bit.
-Unknown safety inputs forbid new HV and cap FCC at 500 mA. They do not create
-a new stop vote. SOA nonzero remains an alarm, including an all-ones byte.
+Unknown safety inputs limit nothing since 2026-12-31 (a reading that failed is
+no alarm). SOA nonzero remains an alarm, including an all-ones byte.
 A confirmed alarm survives unreadable samples until that field reads clear;
 another missing field cannot hide it. `SafetyValid`, raw `Pack0/1ISC` and
 `Pack0/1SOA`, `DTPT` and `SafetyAlarmMask` distinguish these states.

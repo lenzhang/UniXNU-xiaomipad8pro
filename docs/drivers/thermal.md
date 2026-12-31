@@ -548,7 +548,7 @@ names the channels lost to an error. Lock-free (a sequence count around a copy o
 SPMI access. Linking needs PianoThermal named as a library in PianoPower's descriptor and listed before it (today it is listed
 after); the platform function needs neither.
 
-How B4 takes it (`docs/drivers/charging-policy.md`, `package/PianoPower/ChargePolicy.h`; a proposal for its owner, the numbers
+How B4 took it at first (since 2026-12-31 only the battery and stock's connector trip count, charging-policy.md §33; `docs/drivers/charging-policy.md`, `package/PianoPower/ChargePolicy.h`; a proposal for its owner, the numbers
 below not stock-verified):
 - these readings may only make charging more conservative than the policy without them and the DSP's own JEITA window, never
   less; missing = unknown, never cool (the policy's "none" branch: 500 mA);
@@ -1150,8 +1150,8 @@ stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay
   nolimits scene's free band above 42 C (that scene's own cap comes only at 51 C, above the touch limit).
 - **Battery** (`machdep.piano_cpufreq_battery_guard`, root 0/1, boot default `piano-cpufreq-battery-guard`, 1), on the warmer of
   the ADC battery thermistor and PianoPower's `PianoCharge` `BatteryTempDeciC` (the charging policy's warmest reading: both gauges,
-  that thermistor, the firmware's 0x202a; fresh within 10 s): charge current first (PianoPower's warm band, `piano-power-warm-fcc`,
-  1000 mA from 42 C, 500 mA from 45 C; [charging-policy.md](charging-policy.md) §1), then 45 C (left under 43 C) no performance
+  that thermistor, the firmware's 0x202a; fresh within 10 s): the charge current is not its business
+  (stock's battery rows, [charging-policy.md](charging-policy.md) §33). 45 C (left under 43 C) no performance
   release (no frequency floor: ac-strong is taken as ac-weak, battery-high as battery-auto), 48 C (left under 45 C) the Low Power
   cap in every mode and no bursts or boosts, 55 C (left under 50 C) the slowest levels 384 / 1017.6 MHz. No reading at all is
   never cool: the guard holds at least 45 C's step.
