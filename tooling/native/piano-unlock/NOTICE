@@ -33,6 +33,9 @@ display, macOS 27.3.1 arm64e):
     interactive hidden-trace privacy toggle, and one-tap "使用系统密码" fallback
     paired with piano-osk.
 
+Face unlock (Face/, Plugin/PianoFaceWait.h, Plugin/PianoFaceHud.swift) is new here. Its networks YuNet (MIT) and SFace (Apache-2.0) and
+what comes from erhai-face and glance (MIT) are listed, with the licence texts, in Face/NOTICE, which is installed beside them.
+
 -------------------------------------------------------------------------------
 
 Copyright (c) 2026, UniXNU contributors. All rights reserved.

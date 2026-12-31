@@ -1472,6 +1472,12 @@ mode = "0644"
 trust = false
 
 [[unit.file]]
+source = "tooling/native/piano-unlock/Face/NOTICE"
+build = "copy"
+dest = "/usr/local/libexec/piano-unlock/face.NOTICE"
+mode = "0644"
+
+[[unit.file]]
 source = "tooling/native/piano-unlock/restore_authdb.sh"
 build = "copy"
 dest = "/usr/local/libexec/piano-unlock/restore_authdb.sh"
