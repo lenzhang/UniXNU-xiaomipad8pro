@@ -100,6 +100,8 @@ ESTIMATED_SECONDS = {
     'tooling/native/piano-monitor-app/tests/run-monitor-app-host.sh': 55,
     'tooling/native/piano-monitor-app/TouchLock/tests/run-touchlock-host.sh': 13,
     'tooling/native/piano-monitor-app/test-smappservice-association.py': 20,
+    'tooling/native/piano-monitor-app/FaceUnlock/tests/run-face-host.sh': 13,
+    'tooling/native/piano-unlock/tests/run-unlock-host.sh': 50,
     'tooling/pool/test-pool-device.sh': 52,
     'tooling/native/test-usb-console-wait.py': 1,
 }

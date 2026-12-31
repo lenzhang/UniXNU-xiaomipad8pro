@@ -588,7 +588,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
           "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
-          "tooling/native/piano-monitor-app/Onboarding/*.swift",
+          "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
@@ -612,7 +612,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
           "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
-          "tooling/native/piano-monitor-app/Onboarding/*.swift",
+          "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
@@ -631,7 +631,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
           "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
-          "tooling/native/piano-monitor-app/Onboarding/*.swift",
+          "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
@@ -698,7 +698,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
           "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
-          "tooling/native/piano-monitor-app/Onboarding/*.swift",
+          "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
@@ -718,7 +718,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
           "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
           "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
-          "tooling/native/piano-monitor-app/Onboarding/*.swift",
+          "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
@@ -1469,6 +1469,7 @@ inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*
           "package/PianoCamera/PianoCameraABI.h", "package/PianoCamera/CameraIsp.h"]
 dest = "/usr/local/libexec/piano-unlock/face.model"
 mode = "0644"
+trust = false
 
 [[unit.file]]
 source = "tooling/native/piano-unlock/restore_authdb.sh"

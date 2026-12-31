@@ -60,6 +60,7 @@ tooling/native/piano-monitor-app/TouchLock/tests/run-touchlock-host.sh  # Apple'
 tooling/native/piano-monitor-app/tests/run-monitor-app-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-osk/tests/run-osk-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-unlock/tests/run-unlock-host.sh  # Apple's toolchain (xcrun, arm64e Mach-O and SwiftUI)
+tooling/native/piano-monitor-app/FaceUnlock/tests/run-face-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-power-settings/pane/tests/run-pane-check-host.sh  # /usr/bin/log
 tooling/native/piano-power-settings/pane/tests/run-pane-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/native/piano-power-settings/tests/run-power-settings-host.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
