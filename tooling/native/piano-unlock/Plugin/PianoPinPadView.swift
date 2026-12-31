@@ -228,6 +228,7 @@ struct PianoPinDigitPad<Leading: View, Trailing: View>: View {
     let isError: Bool
     let room: () -> Int            // digits that may still be entered; 0 while input is refused
     let onDigit: (Int) -> Void
+    let onUnfinishedLine: () -> Void      // a finger that crossed two digits or more lifted while more were wanted
     @ViewBuilder let leading: Leading     // left and right of the 0
     @ViewBuilder let trailing: Trailing
 
@@ -256,7 +257,10 @@ struct PianoPinDigitPad<Leading: View, Trailing: View>: View {
                     .gesture(
                         DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.space))
                             .onChanged { follow($0, from: digit) }
-                            .onEnded { _ in slides[digit] = nil }
+                            .onEnded { _ in
+                                guard let slide = slides.removeValue(forKey: digit), slide.digits.count > 1, !slide.spent else { return }
+                                onUnfinishedLine()
+                            }
                     )
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(String(digit))
@@ -535,6 +539,13 @@ struct PianoUnlockRootView: View {
         if enteredPin.count == status.pinLength {
             submitPin(enteredPin)
         }
+    }
+
+    // One line is one whole try. Digits left from a line that missed one would make the next touch complete the PIN and send it.
+    private func handleUnfinishedLine() {
+        let count = enteredPin.count
+        enteredPin = ""
+        triggerErrorShake("只划到 \(count) 位，请一笔划完")
     }
 
     private func submitPin(_ pin: String) {
@@ -878,7 +889,8 @@ struct PianoUnlockRootView: View {
                 hideTrace: hidePattern,
                 isError: isErrorState,
                 room: { pinRoom },
-                onDigit: handleDigit
+                onDigit: handleDigit,
+                onUnfinishedLine: handleUnfinishedLine
             ) {
                 if status.patternEnabled {
                     iconCircleKey(symbol: "point.3.connected.trianglepath.dotted", diameter: layout.keyDiameter) {

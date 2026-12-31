@@ -213,6 +213,15 @@ final class PianoTouchLockModel {
     if step == .again(.pin), digits == first.count { next() }
   }
 
+  /// A line over the digits that ended before the PIN did: the repeat starts over, or its digits would lead the next line. The first
+  /// entry has no length to miss.
+  func unfinishedLine() {
+    guard step == .again(.pin) else { return }
+    fail(PianoL10n.s(en: "The line crossed only \(digits) digits. Draw it again.", zh: "只划到 \(digits) 位，请重新一笔划完。"))
+    entry.wipe()
+    digits = 0
+  }
+
   func deleteDigit() { entry.removeLast(); digits = entry.count }
 
   func draw(_ dots: [Int]) {

@@ -247,7 +247,8 @@ struct PianoTouchLockView: View {
       .accessibilityLabel(PianoL10n.s(en: "\(model.digits) digits entered", zh: "已输入 \(model.digits) 位"))
       .accessibilityIdentifier("touchlock.digits")
       PianoPinDigitPad(layout: PianoPinPadLayout(keyDiameter: 66, columnGap: 18, rowGap: 12), hideTrace: false, isError: false,
-                       room: { model.pinRoom }, onDigit: { model.type(UInt8(ascii: "0") + UInt8($0)) }) {} trailing: {
+                       room: { model.pinRoom }, onDigit: { model.type(UInt8(ascii: "0") + UInt8($0)) },
+                       onUnfinishedLine: { model.unfinishedLine() }) {} trailing: {
         Button { model.deleteDigit() } label: {
           Image(systemName: "delete.left").font(.system(size: 22)).foregroundStyle(.white).frame(width: 66, height: 66).contentShape(Circle())
         }

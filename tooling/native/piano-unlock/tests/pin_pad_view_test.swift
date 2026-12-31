@@ -105,8 +105,15 @@ struct PianoPinPadViewTest {
             let mixed = Screen(size, "")
             mixed.tap(5)
             mixed.slide(1, 6)
+            expect([], "a line that ends too soon is not sent")
             mixed.tap(6)
-            expect(["5166"], "taps and a line")
+            expect([], "and leaves nothing behind that one more touch would complete")
+            for digit in [7, 8, 9] { mixed.tap(digit) }
+            expect(["6789"], "the next digits are a new try")
+            let short = Screen(size, "")
+            short.slide(1, 3)
+            short.slide(1, 3, 9)
+            expect(["1236"], "a line drawn again counts alone")
             let still = Screen(size, "")
             still.slide(1, 3, 9, lift: false)
             expect(["1236"], "the finger is still down")
@@ -118,9 +125,8 @@ struct PianoPinPadViewTest {
             expect(["1458"], "only that slide: the next one counts")
             let keys = Screen(size, "")
             let delete = keys.pad.center(column: 2, row: 3)
-            keys.slide([keys.pad.center(of: 9), delete, keys.pad.center(of: 0), keys.pad.center(of: 8)])
-            keys.tap(1)
-            expect(["9081"], "a slide over the delete key deletes nothing")
+            keys.slide([keys.pad.center(of: 9), delete, keys.pad.center(of: 0), keys.pad.center(of: 8), keys.pad.center(of: 7)])
+            expect(["9087"], "a slide over the delete key deletes nothing")
             let deleting = Screen(size, "")
             deleting.tap(1)
             deleting.slide([delete, delete])
@@ -136,6 +142,6 @@ struct PianoPinPadViewTest {
             screen.slide([pad.center(of: 1), pad.center(of: 6), CGPoint(x: pad.center(of: 8).x + 34, y: pad.center(of: 8).y - 52)], lift: false)
             screen.picture(CommandLine.arguments[1])
         }
-        print("PASS: piano-unlock pin_pad_view_test (taps, lines, both, wrong PIN, delete key, cooldown; 1600x1068 and 1068x1600)")
+        print("PASS: piano-unlock pin_pad_view_test (taps, lines, an unfinished line, wrong PIN, delete key, cooldown; 1600x1068 and 1068x1600)")
     }
 }

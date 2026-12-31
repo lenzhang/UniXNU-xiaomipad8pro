@@ -123,8 +123,11 @@ struct TouchLockTests {
     model.next()
     precondition(model.step == .again(.pin) && model.digits == 0)
     precondition(model.pinRoom == 4)   // a slide over the digits ends with the PIN's last one
+    model.type(UInt8(ascii: "1")); model.type(UInt8(ascii: "2"))
+    model.unfinishedLine()
+    precondition(model.digits == 0 && model.pinRoom == 4 && model.step == .again(.pin) && model.problem!.contains("2 位"))
     pin("1235")
-    precondition(model.pinRoom == 8 && model.step == .enter(.pin) && model.problem!.contains("不一样") && model.shakes == 1)
+    precondition(model.pinRoom == 8 && model.step == .enter(.pin) && model.problem!.contains("不一样") && model.shakes == 2)
     pin("1234"); model.next(); pin("1234")
     precondition(model.step == .password(.set(.pin)))
     precondition(model.submit(password: "".utf8) == nil)
