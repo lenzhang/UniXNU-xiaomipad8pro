@@ -37,6 +37,33 @@ def super_image(partitions):
     return bytes(image)
 
 
+def thp_configuration(vendor):
+    """A made-up file in the form of the vendor's, with the profiles of two pens: no number in it is a real panel's."""
+    nodes = [(r, c) for r in range(40) for c in range(60)]
+    parts = dict(
+        project_infor=dict(project_vendor_id=vendor, super_resolution=100, normal_super_resolution=10),
+        hw=dict(hal_row_num=40, hal_col_num=60, hal_node_num=2400, display_x_resolution=2136, display_y_resolution=3200, x_flip=0, y_flip=0,
+                xy_flip=0),
+        edge=dict(cfg_lcd_base_edge=270, **{f'cfg_lcd_{side}_edge': 60 for side in ('x_l', 'x_r', 'y_u', 'y_d')},
+                  **{f'cfg_k_{side}_edge': 435 for side in ('x_l', 'x_r', 'y_u', 'y_d')}),
+        mapping=dict(default_mapping_x=[27 + 53 * r for r, c in nodes], default_mapping_y=[25 + 53 * c for r, c in nodes]),
+        stylus=dict(stylus_en=1, stylus_num_col1=12, stylus_num_row1=40, stylus_num_col2=60, stylus_num_row2=8, stylus_vendor_id=3,
+                    stylus_2_vendor_id=1, stylus_coor_diff=[0, 1, 2, 3, 4, 5], stylus_2_coor_diff=[0, 2, 4, 6, 8, 10],
+                    stylus_angle=[0, 10, 20, 30, 40, 50], stylus_tilt_calibration_en=1, stylus_tilt_calibration_thd=10,
+                    stylus_tilt_calibration_rate=7, stylus_2_tilt_calibration_rate=11, stylus_tip_slope_rx=9, stylus_tip_slope_tx=9,
+                    **{f'stylus_{key}': 5 for key in (
+                        'rx_l_edge_param', 'rx_r_edge_param', 'tx_l_edge_param', 'tx_r_edge_param', 'limit_rx_start', 'limit_rx_end',
+                        'limit_tx_start', 'limit_tx_end', 'up_threshold', 'ring_threshold', 'kalman_q_div_min', 'kalman_q_div_max',
+                        'kalman_lamda_div_min', 'kalman_lamda_div_max', 'first_jitter_lock_dis', 'stable_jitter_lock_dis',
+                        'move_jitter_lock_dis')}))
+    text = ''
+    for name, values in parts.items():
+        text += name + '\n'
+        for key, value in values.items():
+            text += f'{key}={{{",".join(map(str, value))}}}\n' if isinstance(value, list) else f'{key}={value}\n'
+    return text.encode()
+
+
 class Shell(LocalSerial):
     """The environment's shell over a scratch tree; a mount links the folder that stands for the file system."""
 
@@ -310,6 +337,36 @@ class Android(unittest.TestCase):
             doc = _json.loads(cal_file.read_text())
             self.assertEqual((doc['project_vendor_id'], doc['invert_y']), (vendor_id, True))
             self.assertEqual(cal_file.stat().st_mode & 0o777, 0o600)
+
+    def test_the_panels_numbers_for_macos_come_from_this_tablets_android(self):
+        """The fingers' and the pen's, checked and in the driver's form; nothing where Android has no such file or another form."""
+        import panel_numbers
+        target = self.root / 'work/piano-touch.numbers'
+        self.assertIsNone(panel_numbers.build(self.shell, target))   # no controller
+        node = self.root / 'sys/class/misc/nvt-thp-0'
+        (node / 'device').mkdir(parents=True)
+        for panel, vendor in (('boe', 26), ('csot', 4)):
+            (node / 'device/panel_vendor').write_text(panel + '\n')
+            place = f'odm_a/etc/thp/piano_nova_{panel}_thp_config.ini'
+            self.assertIsNone(panel_numbers.build(self.shell, target))   # no file
+            self.put(place, thp_configuration(vendor))
+            self.assertEqual(panel_numbers.build(self.shell, target), target)
+            data = target.read_bytes()
+            self.assertEqual((data[:8], len(data), struct.unpack_from('<4I', data, 8)), (b'PianoTN1', 988, (1, 988, vendor, 1)))
+            self.assertEqual(struct.unpack_from('<40i', data, 24), tuple(27 + 53 * i for i in range(40)))
+            self.assertEqual(struct.unpack_from('<i', data, 24 + 4 * 105)[0], 100)   # the pen's first
+            # This pen's own profile is taken, not the other vendor's in the same file.
+            rate = struct.unpack_from('<i', data, 24 + 4 * (105 + 1 + 40 + 60 + 6 + 6 + 2))[0]
+            self.assertEqual(rate, 11)
+            for text, size in ((thp_configuration(vendor).replace(b'stylus_en=1', b'stylus_en=0'), 448),   # no pen: the fingers all the same
+                               (thp_configuration(30 - vendor), None), (b'something else', None),
+                               (thp_configuration(vendor).replace(b'hal_row_num=40', b'hal_row_num=41'), None)):
+                target.unlink(missing_ok=True)
+                self.put(place, text)
+                with mock.patch('builtins.print') as said:
+                    built = panel_numbers.build(self.shell, target)
+                self.assertEqual((built and target.stat().st_size, target.exists()), (size, size is not None))
+                self.assertIn('touch-numbers', said.call_args.args[0])
 
     def test_slot_b_super_and_modem_extract_touch_wifi_keyboard_sensors_and_kext_firmware(self):
         """Even after fastboot --set-active=a on a Slot-B OTA tablet (where odm_a/vendor_a have 0 extents and odm_b/vendor_b/modem_b

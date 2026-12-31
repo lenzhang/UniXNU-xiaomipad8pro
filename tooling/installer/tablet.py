@@ -50,6 +50,7 @@ from local import LocalFastboot, LocalSerial, kernel_name, read_uevent
 import macos_release
 import menu_config
 from network import parse_version
+import panel_numbers
 import sensors
 import slots
 import stock_firmware
@@ -1957,9 +1958,11 @@ class TabletInstaller(Environment):
             self.put_files(root, {**self.device_files(), **files})
 
     def device_files(self):
-        """This tablet's own ESP files: its identity, and its sensor pack when one was built."""
+        """This tablet's own ESP files: its identity, its sensor pack when one was built, and its panel's numbers where Android has them."""
         pack = self.work / 'sensors/piano-sensors.pack'
-        return {identity.FILE: self.identity_file(), **({sensors.PACK: pack} if pack.is_file() else {})}
+        numbers = panel_numbers.build(self.channel, self.work / 'piano-touch.numbers')
+        return {identity.FILE: self.identity_file(), **({sensors.PACK: pack} if pack.is_file() else {}),
+                **({panel_numbers.PATH: numbers} if numbers else {})}
 
     def installed_window(self):
         """The store of the installed system, as its record on the ESP has it: one the computer laid out can be smaller than the largest
