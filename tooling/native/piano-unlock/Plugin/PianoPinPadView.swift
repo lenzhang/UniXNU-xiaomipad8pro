@@ -207,7 +207,8 @@ struct PianoPinDigitKey: View {
             Circle().fill(lit ? Color.white.opacity(0.28) : Color.clear)
         )
         .contentShape(Circle())
-        .glassEffect(.clear.tint(.black.opacity(0.18)).interactive(), in: Circle())
+        // Not interactive(): that lights the key a line began on until the finger lifts, also while the trace is hidden
+        .glassEffect(.clear.tint(.black.opacity(0.18)), in: Circle())
         .overlay(
             Circle()
                 .strokeBorder(
@@ -1051,10 +1052,10 @@ struct PianoUnlockRootView: View {
                 .padding(4)
                 .glassEffect(.clear.tint(.black.opacity(0.18)), in: Capsule())
 
-                // Interactive hidden-trace privacy toggle
+                // Says what a tap does, as the buttons beside it: with the state on it, people who wanted to see the line hid it
                 pillButton(
-                    symbol: hidePattern ? "eye.slash.fill" : "eye.fill",
-                    title: hidePattern ? "隐藏轨迹" : "显示轨迹"
+                    symbol: hidePattern ? "eye.fill" : "eye.slash.fill",
+                    title: hidePattern ? "显示轨迹" : "隐藏轨迹"
                 ) {
                     hidePattern.toggle()
                     onUpdatePrefs(mode == .pattern ? "pattern" : "pin", handedness.rawValue, hidePattern)
