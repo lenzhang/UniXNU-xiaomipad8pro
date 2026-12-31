@@ -21,7 +21,7 @@ W-452 a rate change went back to it without one, and the panel showed the pictur
 
 | Case | On the panel |
 |---|---|
-| Rate change, last client closed | A copy of the last frame in the boot framebuffer: WindowServer draws its surfaces again in place afterwards, and a surface left on the panel was read half written (2 UBWC decode errors in 11 changes, tablet 1, 2026-12-31) |
+| Rate change, last client closed | A copy of the last frame in the boot framebuffer: the swap is over, so WindowServer may draw the surface again. The half drawn frame seen about 0.3 s after some changes (2 of 13 filmed, tablet 1, 2026-12-31) comes with the copy too: open, W-457 |
 | Lease lost while idle | The same frame. Only the lease ends (`kPianoDpuFlipKeepFrame`); PianoDpu's window retains and wires the surface until a later flush replaced it |
 | The same surface drawn again in place | The surface, shown again as an ordinary flip |
 | A swap that completes without its picture (late GPU, changed or unreadable layer) | A copy of the last frame in the boot framebuffer: the producer may draw the old surface again. Black if it cannot be read |

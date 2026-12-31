@@ -156,7 +156,17 @@ int main()
     [](NativeGopDisplay &d) { assert(d.dpu.base == &artwork && d.scratch.bootCover.enabled && splashIs(kBoot)); show(d, a); },
     [](NativeGopDisplay &d) { assert(onPanel(d) == kA && !d.scratch.bootCover.enabled && splashIs(kCleared)); }}, true);
 
-  std::puts("NativeGopDisplay boot pixels: 9 scenarios passed");
+  step("the start: WindowServer switches the display off before its first frame, the picture of the start stays", {
+    [](NativeGopDisplay &d) { park(d, true); },
+    [](NativeGopDisplay &d) {
+      assert(d.fDirectBarrierDone && d.fDirectBarrierOK && !d.dpu.base && onPanel(d) == kBoot);
+      d.fDirectBarrier = false;
+      show(d, artwork);
+    },
+    [](NativeGopDisplay &d) { assert(d.dpu.base == &artwork && splashIs(kBoot)); show(d, a); },
+    [](NativeGopDisplay &d) { assert(onPanel(d) == kA && splashIs(kCleared)); }}, true);
+
+  std::puts("NativeGopDisplay boot pixels: 10 scenarios passed");
 }
 '''
 

@@ -5765,7 +5765,9 @@ bool __attribute__((noinline)) NativeGopDisplay::releasePanelSurface(bool keepCu
     if (!keepDirect(keepCursor))
         return false;
     if (!fPanel.flipped) {
-        if (dark) {   // a copy or a composition is on the panel: black too, and the next frame draws all of it
+        // A copy or a composition is on the panel: black too, and the next frame draws all of it. WindowServer switches the display
+        // off once before its first frame: the picture of the start stays then (6 s without the logo otherwise, tablet 1, 2026-12-31).
+        if (dark && (fPanel.current || !fBootPixels)) {
             clearScanout();
             fPanel.current = false;
         }
@@ -7917,8 +7919,8 @@ void NativeGopDisplay::copyLoop()
             if (fShotEnabled)
                 fCapture.beginWrite();
             IOLockUnlock(fCopyLock);
-            // WindowServer draws its surfaces again in place after a mode change. A surface left on the panel is then read half
-            // written (2 UBWC decode errors in 11 changes, tablet 1, 2026-12-31): a copy of its picture stays there instead.
+            // The swap is over, so WindowServer may draw the surface on the panel again: a copy of its picture stays there instead.
+            // (The half drawn frame about 0.3 s after some changes is another matter, it came with this copy too: W-457.)
             const bool released = releasePanelSurface(false, dark);
             const bool ready = released || !fDirectNeedsShadow;   // the lease has to end, a late flip is PianoDpu's to settle
             if (ready)
