@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
-#include "../GopColorBlock.h"
 #include "../GopSwapAccounting.h"
 #include "../GopModes.h"
 #include "../GopPanelPower.h"
@@ -332,7 +331,6 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   uint64_t fVBLDue = 0;
   unsigned fChosenMode = 0;
   uint32_t fDpuPcc = 0;
-  struct Blocks { bool set[2]; unsigned char raw[2][gopblock::kCurvePayloadLen]; } *fBlocks = nullptr;
   uint32_t chosenTimingID() const;
   IOReturn get_block(task *, unsigned, unsigned, const unsigned long long *, unsigned, unsigned char *, unsigned long) const;
   bool deferred() const { return gopmodes::kTimings[fChosenMode].hz != fRefreshHz; }
@@ -499,6 +497,11 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
       assert(!connected && !registered);
       yuvPackedUnsupported = value;
       ++yuvPackedPublications;
+    } else if (!strcmp(key, "IOMFBSupportsICC")) {
+      // QuartzCore reads the limits when the display is registered, and takes a missing key as true.
+      assert(!connected && !registered && !value);
+      if (!acceptIccProperty) return false;
+      ++iccDeclined;
     } else if (!strcmp(key, "IOMFBSupportsGPLite")) {
       // the dedicated cursor plane is advertised exactly with the two-layer policy, before registration
       assert(!connected && !registered && fMaxLayers == 2 && maxLayers == 2 && value);
@@ -619,6 +622,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   unsigned gplitePublications = 0, gpliteRemovals = 0;
   bool yuvSupport = true, yuv420Unsupported = false, yuvPackedUnsupported = false;
   unsigned yuvSupportPublications = 0, yuv420Publications = 0, yuvPackedPublications = 0;
+  bool acceptIccProperty = true;
+  unsigned iccDeclined = 0;
   uint64_t maxLayers = 0;
   unsigned maxLayersBits = 0, layerPublications = 0, fMaxLayers = 1;
 };
@@ -953,6 +958,20 @@ void testGpliteFollowsLayers()
     d.acceptLayerProperty = false;
     assert(!d.start(&nub) && !d.registered && d.gplitePublications == 0 && !d.gplite);
   }
+  // The panel never registers without declining the ICC blocks.
+  {
+    NativeGopDisplay d;
+    d.status = kIOReturnSuccess;
+    d.reportedHz = 120;
+    assert(d.start(&nub) && d.registered && d.iccDeclined == 1);
+  }
+  {
+    NativeGopDisplay d;
+    d.status = kIOReturnSuccess;
+    d.reportedHz = 120;
+    d.acceptIccProperty = false;
+    assert(!d.start(&nub) && !d.registered);
+  }
   // The layer count and the dedicated cursor plane are published before the YUV capability and client attachment.
   policyKeys.clear();
   {
@@ -1021,6 +1040,7 @@ void testDpModePublication()
   lastNativeWidth = lastNativeHeight = 0;
   lastAspect = 0;
   assert(d.createDisplayAttributes());
+  assert(d.iccDeclined == 1);
   assert(elements.size() == 3);
   assert(elements[0].width == 1920 && elements[0].height == 1080 && elements[0].hz == 60 &&
          elements[0].id == hd);
