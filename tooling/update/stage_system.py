@@ -35,6 +35,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from xml.parsers.expat import ExpatError
 import zlib
 
 try:
@@ -942,24 +943,21 @@ def update_esp_installer(esp_root, version, inspected, auto_update=None, esp_fre
     return directory
 
 
+EFI_CONTENT = ('EFI', 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B')
+
+
 def _find_macos_esp_device():
-    """Find the BSD disk identifier (e.g. disk2s1 / disk0s35) of the Piano ESP on running macOS."""
+    """The BSD names (disk0s1) of the EFI partitions, from the kernel's device table. Not diskutil: it asks storagekitd, and when
+    that service loses a disk notification early in a boot, diskutil never answers and the update stands still (W-467)."""
     try:
-        raw = subprocess.check_output(['/usr/sbin/diskutil', 'list', '-plist'], stderr=subprocess.DEVNULL)
-        plist = plistlib.loads(raw)
-    except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException):
-        return None
-    candidates = []
-    for disk in plist.get('AllDisksAndPartitions', ()):
-        for part in disk.get('Partitions', ()):
-            ident = part.get('DeviceIdentifier')
-            content = (part.get('Content') or '').upper()
-            vol = (part.get('VolumeName') or '').lower()
-            if not ident:
-                continue
-            if content in ('EFI', 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B') or vol in ('esp', 'efi', 'pianoesp'):
-                candidates.append(ident)
-    return candidates
+        raw = subprocess.run(['/usr/sbin/ioreg', '-a', '-r', '-c', 'IOMedia', '-d', '1'], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=30, check=True).stdout
+        media = plistlib.loads(raw) if raw.strip() else ()
+    except (OSError, subprocess.SubprocessError, ValueError, ExpatError):
+        return []
+    return [entry['BSD Name'] for entry in media
+            if entry.get('BSD Name') and (str(entry.get('Content', '')).upper() in EFI_CONTENT
+                                          or str(entry.get('IORegistryEntryName', '')).lower() in ('esp', 'efi', 'pianoesp'))]
 
 
 def inspect_macos_shared_volume(userland_root=''):
@@ -1037,8 +1035,8 @@ def relabel_fat32_volume(device_path, new_label='PIANOESP'):
 
 def _mount_esp_nobrowse(ident, mount_dir):
     """Mount /dev/IDENT privately with -o nobrowse so no external drive icon ever appears on the macOS Desktop.
-    Run fsck_msdos -y on the raw slice first so a dirty FAT32 bit left by UEFI boot_slot writes never causes
-    diskutil mount to refuse mounting the ESP on macOS 27.3.1."""
+    Run fsck_msdos -y on the raw slice first: a dirty FAT32 bit left by UEFI boot_slot writes makes a mount refuse.
+    Where the kernel has no FAT driver (27.3.1) this fails and the caller works on the raw partition."""
     fsck = Path('/sbin/fsck_msdos')
     if fsck.is_file():
         try:
@@ -1046,26 +1044,17 @@ def _mount_esp_nobrowse(ident, mount_dir):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
         except (OSError, subprocess.SubprocessError):
             pass
-    for cmd in (
-        ['/sbin/mount_msdos', '-o', 'nobrowse', f'/dev/{ident}', str(mount_dir)],
-        ['/usr/sbin/diskutil', 'mount', 'nobrowse', '-mountPoint', str(mount_dir), f'/dev/{ident}'],
-    ):
-        if Path(cmd[0]).is_file():
-            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-            if res.returncode == 0:
-                return True
-    return False
+    try:
+        return subprocess.run(['/sbin/mount_msdos', '-o', 'nobrowse', f'/dev/{ident}', str(mount_dir)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def _unmount_private(mount_dir):
-    for cmd in (
-        ['/sbin/umount', str(mount_dir)],
-        ['/usr/sbin/diskutil', 'unmount', 'force', str(mount_dir)],
-    ):
-        if Path(cmd[0]).is_file():
-            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-            if res.returncode == 0:
-                return
+    for cmd in (['/sbin/umount', str(mount_dir)], ['/sbin/umount', '-f', str(mount_dir)]):
+        if subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30).returncode == 0:
+            return
 
 
 def _find_esp_fat_tool(userland_root=''):

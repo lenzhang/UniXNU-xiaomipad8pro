@@ -35,7 +35,7 @@ cleanup_mounts() {
     if [ -n "$OWN_ESP_RAW" ]; then
       case $OWN_ESP_MNT in "$P"/.esp-mount.*) rm -rf "$OWN_ESP_MNT" >/dev/null 2>&1 || : ;; esac
     else
-      umount "$OWN_ESP_MNT" >/dev/null 2>&1 || diskutil unmount force "$OWN_ESP_MNT" >/dev/null 2>&1 || :
+      umount "$OWN_ESP_MNT" >/dev/null 2>&1 || umount -f "$OWN_ESP_MNT" >/dev/null 2>&1 || :
       rmdir "$OWN_ESP_MNT" >/dev/null 2>&1 || :
     fi
   fi
@@ -138,6 +138,17 @@ esp_clean_cache() {
     "$OWN_ESP_FAT" rm --recursive "$OWN_ESP_RAW" EFI/UniXNU/Cache >/dev/null 2>&1 || :
 }
 
+# EFI partitions from the kernel's device table. Not diskutil: it asks storagekitd, and when that service loses a disk notification
+# early in a boot, diskutil never answers and the update stands still (W-467).
+esp_partitions() {
+  ioreg -r -c IOMedia -d 1 -w0 -l 2>/dev/null | awk '
+    function out() { if (esp && dev != "") print dev; esp = 0; dev = "" }
+    /^[+]-o / { out(); if (tolower($0) ~ /^[+]-o (esp|efi|pianoesp)(@| )/) esp = 1 }
+    /"Content" = "(EFI|C12A7328-F81F-11D2-BA4B-00A0C93EC93B)"/ { esp = 1 }
+    /"BSD Name" = "/ { dev = $0; sub(/.*"BSD Name" = "/, "", dev); sub(/".*/, "", dev) }
+    END { out() }'
+}
+
 mount_hidden_esp() {
   if [ -n "$ESP_MNT" ] && [ -d "$ESP_MNT/EFI/UniXNU" ]; then
     return 0
@@ -152,7 +163,7 @@ mount_hidden_esp() {
     esp_cands=$PIANO_ESP_DEVICE
   elif [ -z "$R" ]; then
     [ "$(id -u)" = 0 ] || return 1
-    esp_cands=$(diskutil list 2>/dev/null | awk '/EFI|PIANOESP/ {print $NF}')
+    esp_cands=$(esp_partitions)
   else
     return 1
   fi
@@ -173,14 +184,13 @@ mount_hidden_esp() {
         ;;
     esac
     [ -x /sbin/fsck_msdos ] && /sbin/fsck_msdos -y "$raw_dev" >/dev/null 2>&1 || :
-    if [ ! -f "$blk_dev" ] && { mount_msdos -o nobrowse "$blk_dev" "$OWN_ESP_MNT" >/dev/null 2>&1 || \
-       diskutil mount nobrowse -mountPoint "$OWN_ESP_MNT" "$blk_dev" >/dev/null 2>&1; }; then
+    if [ ! -f "$blk_dev" ] && mount_msdos -o nobrowse "$blk_dev" "$OWN_ESP_MNT" >/dev/null 2>&1; then
       if [ -d "$OWN_ESP_MNT/EFI/UniXNU" ]; then
         ESP_MNT=$OWN_ESP_MNT
         OWN_ESP_RAW=''
         return 0
       fi
-      umount "$OWN_ESP_MNT" >/dev/null 2>&1 || diskutil unmount force "$OWN_ESP_MNT" >/dev/null 2>&1 || :
+      umount "$OWN_ESP_MNT" >/dev/null 2>&1 || umount -f "$OWN_ESP_MNT" >/dev/null 2>&1 || :
     fi
     if [ -n "$fat_tool" ] && "$fat_tool" exists "$raw_dev" EFI/UniXNU >/dev/null 2>&1; then
       mkdir -p "$OWN_ESP_MNT/EFI/UniXNU" || break
@@ -257,7 +267,7 @@ grow_macos_container_if_needed() {
   py=$(find_python3) || return 0
   grow_target=$("$py" - <<'PY' 2>/dev/null
 import plistlib, subprocess
-raw = subprocess.check_output(['/usr/sbin/diskutil', 'apfs', 'list', '-plist'], stderr=subprocess.DEVNULL)
+raw = subprocess.check_output(['/usr/sbin/diskutil', 'apfs', 'list', '-plist'], stderr=subprocess.DEVNULL, timeout=60)
 pl = plistlib.loads(raw)
 for c in pl.get('Containers', ()):
     vols = c.get('Volumes', ())
@@ -267,7 +277,7 @@ for c in pl.get('Containers', ()):
     if len(stores) != 1:
         break
     ident = stores[0].get('DeviceIdentifier', '')
-    info = plistlib.loads(subprocess.check_output(['/usr/sbin/diskutil', 'info', '-plist', ident], stderr=subprocess.DEVNULL))
+    info = plistlib.loads(subprocess.check_output(['/usr/sbin/diskutil', 'info', '-plist', ident], stderr=subprocess.DEVNULL, timeout=60))
     part_sz = int(info.get('TotalSize') or info.get('Size') or 0)
     cap_sz = int(c.get('CapacityCeiling') or 0)
     if part_sz > cap_sz + (64 << 20):
