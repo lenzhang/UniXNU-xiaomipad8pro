@@ -249,7 +249,7 @@ Fixes and defaults:
   and asleep. That also kept `cl5` of that cluster and `ss3` from ever being asked for (§3.8). onepluspad-2pro-macos found the cause
   on this SoC: CPUs that are powered on in parallel, as XNU does, can be left without their wake. 0227 starts them one at a time;
   it is not proven on this tablet, so awake cpu0-5 still wait in WFI, and each of them makes its first CPU_SUSPEND before launchd
-  (§3.5). Only when all six are back from it do they use it in a sleep. `machdep.piano_cpuidle` shows `awake WFI only` for them,
+  (§3.5). Only when all eight CPUs are back from theirs do cpu0-5 use it in a sleep. `machdep.piano_cpuidle` shows `awake WFI only` for them,
   `ret off` when they are barred from it in a sleep too; after a boot that lost a CPU `ret off` is on every CPU's line.
 - **Power-down states:** none on this platform (Gunyah hides any physical collapse; the guest's context survives). For the test of
   XNU's path anyway, `piano-cpuidle-pd=1` asks for `ret` with the power-down bit: Gunyah then restarts the vCPU at the reset vector,
@@ -261,7 +261,9 @@ Fixes and defaults:
   experimental path is off until re-qualified; `piano-cpuidle=1` keeps the reference `ret`.
 - **Latency holds:** `piano_cpuidle_latency_hold(max_exit_us)` / `_release(handle)` (8 slots, any context); PianoTouch holds 2000
   around a DMA read, which keeps ss3 out and leaves cl5 (1983 µs). The kernel-wide secure-call lock (`docs/scm-lock.md`) holds
-  1 us (WFI only) from a kext's first take to its last give, so no CPU enters PSCI suspend while a yielding SCM call runs.
+  1 us (WFI only) from a kext's first take to its last give, so no CPU enters PSCI suspend while a yielding SCM call runs. That
+  one alone also counts in a system sleep and at each CPU's first CPU_SUSPEND (0228, §3.5), and before launchd taking it may wait
+  up to 5 ms for the CPU that is in its first.
 - **Counters:** per CPU and state, entries and time (counter ticks); `sysctl machdep.piano_cpuidle` (all of it, with the PSCI
   answers and the RPMh line), `machdep.piano_cpuidle_level` (read-write, 0 .. N: the A/B switch without a reboot); every
   `piano-cpuidle-period` s (60) one console line per CPU and the RPMh line.
@@ -418,12 +420,21 @@ is stamped (recount and the scheduler's snapshots all lie before it).
 - **The first CPU_SUSPEND of each CPU is made at boot (0228).** Every CPU lost so far was lost in its first system sleep. Before
   launchd each CPU enters `ret` alone, one after the other, ended by its own 2 ms timer; after 100 ms an IPI, after 1 s a panic, so
   the cost is one restart at boot and not a session. cpu0, which the boot loader started, is the last, with a CPU that is already
-  back watching it, and only if the others of its cluster are all back. cpu6 and cpu7 would make theirs in ordinary idle moments
-  later anyway. One that returns in under 1 ms has not been asleep and tries again, 8 times at most.
-- **cpu0-5 use CPU_SUSPEND in a sleep only if all six are back.** One that did not get to it (offline, or its thread did not run)
-  keeps the whole cluster in WFI, and with it `ss3` out. The boot's line names them: `piano-sleep: CPUs 0xff came back from their
-  first CPU_SUSPEND (N ms), CPUs 0 did not get to one: cpu0-5 use it in system sleep`, or `: cpu0-5 stay in WFI, no ss3`.
-  `machdep.piano_sleep` ends with the same: `first CPU_SUSPENDs: done (CPUs 0xff back, 0 not)`.
+  back watching it, and only if all others are back. With `piano-cpuidle=0`, as installed, cpu6 and cpu7 had their first one in the
+  first system sleep too. One that returns in under 0.5 ms (into `ret` and out takes 302 µs at most) was ended by an interrupt that
+  was already there, and the CPU tries again for 300 ms: cpu0 takes the storage controller's while the root volume is read.
+- **No driver's latency hold counts there or in a system sleep.** NativeUfs and PianoGunyah hold 44 µs, PianoTouch 2 ms (§2.2). On
+  2027-01-01 the first trial booted with NativeUfs's in force, and no CPU got to its first CPU_SUSPEND (measured on tablet 1). A hold
+  left over at a sleep's entry would likewise have kept every CPU in WFI, or CX on, without a word; it is now printed and ignored.
+  A **secure call's** hold (1 µs, [scm-lock.md](scm-lock.md)) does count: onepluspad-2pro-macos lost a CPU in 2 of 84 boots whose
+  first CPU_SUSPEND fell inside the DSP's authentication call. The boot waits for it, 5 s over all CPUs, and a secure call waits for
+  the CPU that is in its first one. Cut in two by a sleep's freeze it keeps that sleep in WFI, named `secure-call`.
+- **cpu0-5 use CPU_SUSPEND in a sleep only if all eight CPUs are back.** One that did not get to it keeps the first cluster in WFI,
+  and with it `ss3` out, and uses none itself in this boot. The boot's line names them: `piano-sleep: CPUs 0xff came back from their
+  first CPU_SUSPEND (...), CPUs 0 did not get to one: cpu0-5 use it in system sleep`, or `: cpu0-5 stay in WFI, no ss3`, then one
+  line per CPU with the reason. `machdep.piano_sleep` has the same: `first CPU_SUSPENDs: done (CPUs 0xff back, 0 not)`, and at its
+  end for each missing one `cpuN:` and `an interrupt ended each of N, the longest after N us`, `a secure call was running`,
+  `its thread did not run for a second`, `ret is off`, `refused N times`, `off line or without a thread` or `not tried`.
 - **A CPU lost there costs one restart, not a loop.** The PMIC's record (§3.8 item 6) is marked before the first one and restored
   after the last. A loss writes the restart reason normal, so the installed system starts by itself although the boot guard has not
   decided yet. A boot that finds the mark uses CPU_SUSPEND on no CPU, awake or asleep: sleep then is WFI, CX stays on. The mark stays
@@ -560,7 +571,7 @@ reserved is the whole condition.
 **Which vote was up.** `machdep.piano_sleep` (any user) ends with it since 0228, and the console has the same after each sleep:
 
 ```
-first CPU_SUSPENDs: done (CPUs 0xfe back); up at the last entry: display!(0xaf09000:0x80000000) qup(0x52008:0x400);
+first CPU_SUSPENDs: done (CPUs 0xff back, 0 not); up at the last entry: display!(0xaf09000:0x80000000) qup(0x52008:0x400);
 up in 31 sleeps: display 31 qup 31; of the last sleep: aosd 0.0% (0) cxsd 0.0% (0) ddr 0.0% (0); of all sleep: aosd ... cxsd ... ddr ...
 ```
 
