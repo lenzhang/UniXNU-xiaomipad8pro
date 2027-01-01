@@ -1040,8 +1040,8 @@ private struct PianoDisplayPowerStepView: View {
         Text(PianoL10n.s(en: "144Hz ProMotion & Smart Battery Care", zh: "高刷视界与智慧续航"))
           .font(.system(size: 25, weight: .bold, design: .rounded))
           .pianoStaggered(0)
-        Text(PianoL10n.s(en: "3.2K panel presets plus 80% bypass charging and 15-second screen-off deep sleep",
-                         zh: "3.2K 原生高刷档位实时生效，配合 80% 旁路供电与熄屏 15 秒自动深睡"))
+        Text(PianoL10n.s(en: "3.2K panel presets, an optional stop at 80% charge, and deep sleep 15 seconds after the screen goes off",
+                         zh: "3.2K 原生高刷档位实时生效；可选“充到 80% 就停”；熄屏 15 秒自动深睡"))
           .font(.system(size: 13.5))
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
@@ -1104,14 +1104,17 @@ private struct PianoDisplayPowerStepView: View {
           active: store.chargeLimitOn,
           enabled: store.chargeLimitAvailable,
           symbol: "shield.checkered",
-          title: PianoL10n.s(en: "80% Battery Guard", zh: "80% 电池保护")
+          title: PianoL10n.s(en: "Stop charging at 80%", zh: "充到 80% 就停")
         ) {
           store.toggleChargeLimit()
           onFeedback(
             store.chargeLimitOn
-              ? PianoL10n.s(en: "80% Battery Guard On", zh: "80% 电池保护已开启")
-              : PianoL10n.s(en: "Charge to 100%", zh: "已恢复充至 100%"),
-            PianoL10n.s(en: "Adapter powers tablet directly at 80%", zh: "达标后由充电器旁路直供，减少高压老化"),
+              ? PianoL10n.s(en: "Charging stops at 80%", zh: "充到 80% 就停")
+              : PianoL10n.s(en: "Charges to 100%", zh: "充到 100%"),
+            store.chargeLimitOn
+              ? PianoL10n.s(en: "The battery will not get fuller than 80%; above that the charger runs the tablet",
+                            zh: "电量不会超过 80%，之后由充电器直接给平板供电")
+              : PianoL10n.s(en: "The battery fills up, then the charger runs the tablet", zh: "先把电池充满，再由充电器直接给平板供电"),
             "shield.checkered"
           )
         }

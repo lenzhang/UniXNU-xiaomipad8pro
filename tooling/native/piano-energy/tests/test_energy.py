@@ -290,7 +290,7 @@ sleepnow) [ -n "${T_NOSLEEP:-}" ] || { cat "$T_DIR/next" >> "$T_DIR/slept"; } ;;
                 time.sleep(0.05)
             time.sleep(0.5)
             p.send_signal(sig)
-            p.communicate(timeout=20)
+            p.communicate(timeout=120)   # the scene's own end takes about 2 s; a loaded Mac took more than 20
             self.assertEqual(p.returncode, 130)
             self.clean()
             self.assertEqual((self.read('brightness.all'), self.read('auto.all'), self.read('rate.all'), self.read('closed')),

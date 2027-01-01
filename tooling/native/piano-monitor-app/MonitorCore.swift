@@ -91,7 +91,7 @@ struct BatteryState {
 
   var details: String {
     var items = [String]()
-    if let limitPct { items.append(held ? "保持 / Held at \(limitPct)%" : "上限 / Limit \(limitPct)%") }
+    if let limitPct { items.append(held ? "已按设置停在 \(limitPct)% / Stopped at your \(limitPct)% limit" : "充到 \(limitPct)% 就停 / Stops at \(limitPct)%") }
     if let minutes { items.append(charging == true ? "充满 / Full in \(minutes) min" : "剩余 / Left \(minutes) min") }
     if let cycles { items.append("循环 / Cycles \(cycles)") }
     if let healthPct { items.append(String(format: "健康 / Health %.0f%%", healthPct)) }
