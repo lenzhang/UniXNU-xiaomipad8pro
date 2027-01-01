@@ -73,6 +73,9 @@ inline uint64_t decodeMac(const uint8_t raw[8])
     for (unsigned i = 0; i < 6; ++i) mac |= uint64_t(raw[2 + i]) << (8 * i);
     return mac == 0xffffffffffffull ? 0 : mac;
 }
+// The chip has the address as two registers, of its low two bytes and its high four, and fills them one after the other: for about a
+// second only one holds something (the stock driver reads them apart too, and takes no address while the high four are zero).
+inline bool wholeMac(uint64_t mac) { return uint16_t(mac) && mac >> 16; }
 
 struct PenSoc {
     bool valid, full;

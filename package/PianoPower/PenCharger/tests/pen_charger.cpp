@@ -164,6 +164,32 @@ void attach()
     CHECK(r.steps == steps && r.chip.transmitting);    // no time limit on a charge and no wake-up during one
 }
 
+// The address arrives in two parts: half of one would be another pen's (a user's report: the pairing program said "another pen").
+void halfAddress()
+{
+    gCase = "half address";
+    for (const uint64_t half : {kMac & 0xffff, kMac & ~0xffffull}) {
+        Rig r;
+        r.dock(true);
+        r.run(100);
+        r.chip.pen(half, 0);
+        r.irq(kIrqConfig);
+        r.run(1000);
+        CHECK(!r.s.status().attached && !r.s.status().bleMac);
+        r.chip.pen(kMac, 43);
+        r.irq(kIrqBleConnect | kIrqSoc);
+        r.run(30);
+        CHECK(r.s.status().attached && r.s.status().bleMac == kMac && r.s.status().penSoc == 43);
+        Rig zero;                                      // a pen whose address has a zero half charges on all the same
+        zero.dock(true);
+        zero.run(100);
+        zero.chip.pen(half, 43);
+        zero.irq(kIrqBleConnect | kIrqSoc);
+        zero.run(30000);
+        CHECK(zero.s.status().attached && zero.s.status().bleMac == half && zero.chip.transmitting);
+    }
+}
+
 void bounce()
 {
     gCase = "bounce";
@@ -401,7 +427,7 @@ void bridge()
 
 int main()
 {
-    wire(); decoding(); hallRule(); attach(); bounce(); removal(); protection(); full(); noReceiver(); lostSupply(); faults(); sleep(); bridge();
+    wire(); decoding(); hallRule(); attach(); halfAddress(); bounce(); removal(); protection(); full(); noReceiver(); lostSupply(); faults(); sleep(); bridge();
     std::printf("pen_charger: %u checks, %u failures\n", gChecks, gFailed);
     return gFailed != 0;
 }

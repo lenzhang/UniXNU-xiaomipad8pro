@@ -305,11 +305,14 @@ private:
 
     int updatePen(uint64_t nowMs, uint32_t irq)
     {
-        if (!st_.attached && !(irq & kIrqPenData)) return 0;
+        const bool last = nowMs >= startedMs_ + kNoReceiverMs;   // the last look for a pen
+        if (!st_.attached && !(irq & kIrqPenData) && !last) return 0;
         uint8_t raw[8] = {}, soc[4] = {};
         int e = hw_.read(hw_.ctx, kRegPenMac, raw, sizeof raw);
         if (e) return e;
-        if (const uint64_t mac = decodeMac(raw)) {
+        // Half an address names another pen. What is still half by the last look is a pen whose other half is zero.
+        const uint64_t mac = decodeMac(raw);
+        if (wholeMac(mac) || (mac && last)) {
             st_.bleMac = mac;
             st_.attached = true;
         }
