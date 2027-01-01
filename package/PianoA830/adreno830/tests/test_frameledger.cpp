@@ -477,11 +477,11 @@ void threads(unsigned rounds)
         for(unsigned i=0;i<rounds;++i)for(unsigned job=0;job<1+a%2;++job) {ledger.wrote(chains[a][i%3],rows[a],++fence);++writes[a];}
     });
     std::thread compositor([&] {
-        while(!stop) {
+        do {
             const uint32_t f=++fence;
             for(auto &chain:chains)for(auto &s:chain)ledger.read(s,f);
             ++composed;
-        }
+        } while(!stop);   /* once at least: a busy machine may start this thread after the writers have ended */
     });
     std::thread openers([&] {
         while(!stop) {
