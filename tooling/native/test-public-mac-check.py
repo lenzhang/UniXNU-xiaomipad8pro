@@ -88,6 +88,21 @@ class Rows(unittest.TestCase):
                     self.assertEqual(done.returncode, 1, done.stdout)
                     self.assertEqual([row for row, line in rows.items() if line.startswith('FAIL')], [name.strip()], done.stdout)
 
+    def test_a_picture_arrives_wherever_macos_puts_it(self):
+        def click(case):
+            folder, size = case
+            return check(files={f'Users/u/{folder}/there before.mov': 1500 << 10}, launchctl=f'mkdir -p "$ROOT/Users/u/{folder}" && '
+                         f'dd if=/dev/zero of="$ROOT/Users/u/{folder}/a b.mov" bs=1024 count={size} 2>/dev/null')
+        cases = [(folder, size) for size in (1500, 10) for folder in (   # 10 KB is no picture
+            'Library/Application Support/com.apple.wallpaper/aerials/videos',
+            'Library/Containers/com.apple.NeptuneOneExtension/Data/Library/Application Support/Videos',
+            'Library/Containers/com.apple.wallpaper.agent/Data/Library/Application Support/com.apple.wallpaper/aerials/videos')]
+        with ThreadPoolExecutor() as pool:
+            for (folder, size), (done, rows) in zip(cases, pool.map(click, cases)):
+                with self.subTest(folder, size=size):
+                    self.assertEqual(done.returncode, 0 if size > 1000 else 1, done.stdout)
+                    self.assertEqual(f'{folder}/a b.mov' in rows['wallpaper'], size > 1000)
+
     def test_a_row_left_out_is_no_pass(self):
         done, rows = check('0')
         self.assertEqual(done.returncode, 2, done.stdout)

@@ -20,8 +20,17 @@ bad=0 left=0
 row() {   # row STATUS NAME DETAIL: STATUS 0 is a pass
   if [ "$1" = 0 ]; then echo "PASS $2: $3"; else echo "FAIL $2: $3"; bad=$((bad + 1)); fi
 }
-DESKTOP=$R/System/Library/AssetsV2/com_apple_MobileAsset_DesktopPicture
-pictures() { find "$DESKTOP" -type f -path '*.asset/AssetData/*' -size +1000k 2>/dev/null | sort; }
+# Where a clicked picture arrives: a still one as a MobileAsset, an Aerial in the user's Library, a movie of one of Apple's wallpaper
+# extensions (Tahoe: com.apple.NeptuneOneExtension) in that extension's container. 27.3.1 uses the last two.
+pictures() {
+  {
+    find "$R/System/Library/AssetsV2/com_apple_MobileAsset_DesktopPicture" -type f -path '*.asset/AssetData/*' -size +1000k
+    find "$home/Library/Application Support/com.apple.wallpaper/aerials/videos" \
+      "$home/Library/Containers"/com.apple.*/Data/Library/'Application Support'/Videos \
+      "$home/Library/Containers/com.apple.wallpaper.agent/Data/Library/Application Support/com.apple.wallpaper/aerials/videos" \
+      -type f -size +1000k
+  } 2>/dev/null | sort
+}
 
 # ---- what macOS says it is
 says=$(csrutil status 2>&1 | head -1)
@@ -95,7 +104,7 @@ if [ "$WAIT" = 0 ]; then
   left=1
 else
   [ -n "$new" ] && st=0 || st=1
-  row $st wallpaper "${new:-no new picture in $DESKTOP within $waited s}"
+  row $st wallpaper "${new:-no new picture of the system, the user or a wallpaper extension within $waited s}"
 fi
 
 [ "$bad" = 0 ] || { echo "RESULT FAIL ($bad)"; exit 1; }

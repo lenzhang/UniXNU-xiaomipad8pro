@@ -34,7 +34,8 @@ Now the kernel adds that one permission to AMFI's answer, for process 1 and only
   the release's `lp-sip0` and takes `internal-use-only-unit` out.
 - **What to look at:** `csrutil status` must not say "Apple Internal", and `sysctl kern.osvariant_status` must have 2 (no), not 3 (yes),
   in bits 2 and 3. `tooling/native/piano-public-mac-check.sh` does this, as root on the tablet, and waits for one wallpaper that somebody
-  clicks in System Settings.
+  clicks in System Settings, in each folder where macOS may put one (27.3.1 puts a movie in the user's Library or in the container of
+  one of its wallpaper extensions, not in `AssetsV2`).
 - **What an installed tablet keeps from before:** MobileAsset works out its server at each request and stores none, so nothing of it is
   removed. The empty folder `/AppleInternal`, which our installer made, goes at the next boot (`piano-boot-quiet`); new volumes have none.
 - **What changes in macOS:** everything that asked for the bit now behaves as on a sold Mac. None of our programs needed it. Gatekeeper and
