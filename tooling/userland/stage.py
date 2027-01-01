@@ -938,6 +938,21 @@ def fat_cdhashes(dest, data):
     return {arch: macho_cdhash(slice_bytes) for arch, slice_bytes in slices}
 
 
+def add_os_links(rows, files):
+    """The link into the OS cryptex (GPU_OS_LINKS) for every carried plugin bundle that was installed before there was one (W-581),
+    as the last row of its unit: the row gpu_app2_layer writes. Without it the kernel goes on showing the driver in the App cryptex."""
+    have = {r[8] for r in rows}
+    inside = re.compile(re.escape(GPU_ADDONS) + r'/([A-Za-z0-9_-]+)\.bundle/Contents/MacOS/[^/]+')
+    for unit, name in dict.fromkeys((r[0], m[1]) for r in rows if r[1] == 'link' and (m := inside.fullmatch(r[8]))):
+        dest = f'{GPU_APP_LIBRARY}/{GPU_OS_LINKS}/{name}.bundle'
+        if dest in have:
+            continue
+        staged, target = f'files/{unit}/{GPU_LINK_DIR}/{name}.bundle', f'{GPU_OS_POINT}/{GPU_APP_DIR}/{name}.bundle'.encode()
+        files[staged] = target
+        last = max(i for i, r in enumerate(rows) if r[0] == unit)
+        rows.insert(last + 1, [unit, 'link', '1', '0755', 'root', 'wheel', sha(target), staged, dest, '-'])
+
+
 def carry_units(a, plan, built):
     """--carry: the rows [(file, bytes)] of the addon units (plan['addons'] + --carry-unit) from the installed staging copy, byte for
     byte; a plan unit of the same name wins (an addon rebuilt from this commit, e.g. PIANO_CAMERA_PACKAGE). Refuses when an installed
@@ -956,6 +971,7 @@ def carry_units(a, plan, built):
     if a.no_carry:
         raise SystemExit('--carry and --no-carry exclude each other')
     rows, files = read_staging(a.carry)
+    add_os_links(rows, files)
     installed = list(dict.fromkeys(r[0] for r in rows))
     choices = plan.setdefault('choices', {})
     report = {'from_manifest_sha256': sha(files['manifest.tsv']), 'from_sums_sha256': sha((Path(a.carry) / 'SHA256SUMS').read_bytes()),

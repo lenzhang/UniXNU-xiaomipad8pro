@@ -2189,6 +2189,14 @@ def carry_tests(tmp):
     code, text = stage_run(*live, '--live', tmp / 'o/b', '--carry', new)
     check(code == 0 and (tmp / 'o/b/userland-update.tar').read_bytes() == first,
           'idempotent: carried again from the staging it made, the same archive byte for byte')
+    # A driver installed by v1.3.7 has no link into the OS cryptex: the update adds it, as the driver's own build writes it (W-581)
+    before = tmp / 'installed-1.3.7'
+    stage.sync_tree(before, stage.staging_tree({'staging': '/private/var/piano/userland'},
+                                               [x for x in addons + stale if '/FrameworksInOS/' not in x[0]['dest']]))
+    check('/FrameworksInOS/' not in (before / 'manifest.tsv').read_text(), 'the driver of v1.3.7: no link into the OS cryptex')
+    code, text = stage_run(*live, '--live', tmp / 'o/a7', '--carry', before, '--drop', 'stale')
+    check(code == 0 and (tmp / 'o/a7/userland-update.tar').read_bytes() == first,
+          'an update over the driver of v1.3.7 has the link too: the same archive' + ('' if code == 0 else ':\n' + text[-1500:]))
     shutil.copytree(installed, tmp / 'torn')
     (tmp / 'torn/files/diag-t/piano-diag-t').write_bytes(b'torn')
     code, text = stage_run(*live, '--live', tmp / 'o/c', '--carry', tmp / 'torn', '--drop', 'stale')
