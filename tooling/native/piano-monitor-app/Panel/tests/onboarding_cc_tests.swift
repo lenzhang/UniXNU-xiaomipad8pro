@@ -136,17 +136,17 @@ struct OnboardingAndControlCenterTests {
   }
 
   static func testOnboardingNavigatorGeometryAndPersistence() throws {
-    // 6-screen sequence: hello -> touch -> keyboard -> displayPower -> unlock -> bootOta
+    // 6-screen sequence: hello -> unlock -> touch -> keyboard -> displayPower -> bootOta
     var nav = PianoOnboardingNavigator()
     precondition(nav.steps.count == 6)
     precondition(nav.currentStep == .hello && !nav.canGoBack && nav.canGoNext)
-    precondition(nav.goNext() && nav.currentStep == .touch && nav.lastDirection == 1)
+    precondition(nav.goNext() && nav.currentStep == .unlock && nav.currentStep.isOptionalStep && nav.lastDirection == 1)
+    precondition(nav.goNext() && nav.currentStep == .touch)
     precondition(nav.goNext() && nav.currentStep == .keyboard)
     precondition(nav.goNext() && nav.currentStep == .displayPower)
-    precondition(nav.goNext() && nav.currentStep == .unlock && nav.currentStep.isOptionalStep)
     precondition(nav.goNext() && nav.currentStep == .bootOta && !nav.canGoNext)
     precondition(!nav.goNext() && nav.currentStep == .bootOta)
-    precondition(nav.goBack() && nav.currentStep == .unlock && nav.lastDirection == -1)
+    precondition(nav.goBack() && nav.currentStep == .displayPower && nav.lastDirection == -1)
     precondition(nav.jump(to: .touch) && nav.currentStep == .touch && nav.lastDirection == -1)
     precondition(nav.jump(to: .bootOta) && nav.currentStep == .bootOta && nav.lastDirection == 1)
 
@@ -157,6 +157,9 @@ struct OnboardingAndControlCenterTests {
     precondition(PianoOnboardingLaunchPolicy.parseStepArgument("promotion") == .displayPower)
     precondition(PianoOnboardingLaunchPolicy.parseStepArgument("pin") == .unlock)
     precondition(PianoOnboardingLaunchPolicy.parseStepArgument("ota") == .bootOta)
+    precondition((1...6).map { PianoOnboardingLaunchPolicy.parseStepArgument("\($0)") } == PianoOnboardingStep.defaultSequence)
+    // A tablet whose owner finished the guide before the lock moved to its second page does not see it again after an update
+    precondition(PianoOnboardingLaunchPolicy.currentVersion == 1)
 
     // Responsive window geometry in landscape & portrait
     let land = CGRect(x: 0, y: 0, width: 1600, height: 1040)

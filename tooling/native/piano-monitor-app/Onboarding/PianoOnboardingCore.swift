@@ -11,20 +11,20 @@ import Foundation
 
 public enum PianoOnboardingStep: String, CaseIterable, Identifiable, Sendable {
   case hello
+  case unlock
   case touch
   case keyboard
   case displayPower
-  case unlock
   case bootOta
 
   public var id: String { rawValue }
 
   public static let defaultSequence: [PianoOnboardingStep] = [
     .hello,
+    .unlock,
     .touch,
     .keyboard,
     .displayPower,
-    .unlock,
     .bootOta,
   ]
 
@@ -140,10 +140,10 @@ public enum PianoOnboardingLaunchPolicy {
     if key.isEmpty { return nil }
     switch key {
     case "hello", "welcome", "0", "1": return .hello
-    case "touch", "trackpad", "2": return .touch
-    case "keyboard", "osk", "kbd", "3": return .keyboard
-    case "display", "promotion", "power", "battery", "4": return .displayPower
-    case "unlock", "pin", "pattern", "lock", "5": return .unlock
+    case "touch", "trackpad", "3": return .touch
+    case "keyboard", "osk", "kbd", "4": return .keyboard
+    case "display", "promotion", "power", "battery", "5": return .displayPower
+    case "unlock", "pin", "pattern", "lock", "2": return .unlock
     case "boot", "ota", "update", "ready", "done", "6": return .bootOta
     default: return PianoOnboardingStep(rawValue: key)
     }

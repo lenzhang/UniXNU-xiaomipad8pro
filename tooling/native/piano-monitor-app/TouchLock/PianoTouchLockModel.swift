@@ -46,6 +46,7 @@ struct PianoTouchLockStatus: Equatable, Sendable {
   var wait = 0                // seconds until the next try
   var passwordOnly = false    // too many wrong tries: the lock screen takes the Mac password alone
   var damaged = false
+  var publicPassword = false  // after a setup only: the account still has the password the installer shows
 
   init() {}
   init?(_ reply: [String: Any]) {
@@ -58,6 +59,7 @@ struct PianoTouchLockStatus: Equatable, Sendable {
     wait = reply["cooldownRemaining"] as? Int ?? 0
     passwordOnly = reply["forceNativePassword"] as? Bool ?? false
     damaged = reply["vaultCorrupt"] as? Bool ?? false
+    publicPassword = reply["publicPassword"] as? Bool ?? false
   }
 }
 
@@ -138,12 +140,16 @@ final class PianoTouchLockModel {
   @ObservationIgnored private let send: @Sendable (PianoTouchLockRequest) async -> PianoTouchLockReply
   @ObservationIgnored private let native: (read: () -> Bool, write: (Bool) -> Bool)
   @ObservationIgnored private let defaults: UserDefaults
+  /// The welcome guide's: a new PIN or pattern is sent without a password first. The service takes it while the tablet still logs in by
+  /// itself and nothing was ever set (piano-unlockd.mm, takeAutoLoginPassword); otherwise the password is asked as in the settings.
+  @ObservationIgnored private let firstStart: Bool
   @ObservationIgnored private var run = 0   // which request's answer counts
   @ObservationIgnored var onChange: () -> Void = {}
 
   init(send: @escaping @Sendable (PianoTouchLockRequest) async -> PianoTouchLockReply = { await PianoTouchLockModel.ask($0) },
        native: (read: () -> Bool, write: (Bool) -> Bool) = (PianoTouchLockPrefersNative, PianoTouchLockSetPrefersNative),
-       defaults: UserDefaults = .standard) {
+       defaults: UserDefaults = .standard, firstStart: Bool = false) {
+    self.firstStart = firstStart
     self.send = send
     self.native = native
     self.defaults = defaults
@@ -178,6 +184,15 @@ final class PianoTouchLockModel {
     await refresh()
     if let method, status != nil { start(method) }
   }
+
+  /// The guide's page: the board at once, unless a PIN or a pattern is set or the service does not answer.
+  func openGuide() async {
+    guard step != .working else { return }
+    await open()
+    if step == .home, status != nil, !hasSecret { start(.pattern) }
+  }
+  /// The guide went to another page or closed. What the service is doing is left to end.
+  func leaveGuide() { if step != .working { cancel() } }
 
   func refresh() async {
     prefersNative = native.read()
@@ -252,7 +267,12 @@ final class PianoTouchLockModel {
       entry.wipe()
       digits = 0
       problem = nil
-      step = .password(.set(method))
+      if firstStart {
+        step = .working
+        Task { await perform(.set(method)) }
+      } else {
+        step = .password(.set(method))
+      }
     default: break
     }
   }

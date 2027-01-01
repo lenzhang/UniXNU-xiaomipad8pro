@@ -11,7 +11,7 @@ private final class Service: @unchecked Sendable {
   let lock = NSLock()
   var requests: [[String: Any]] = []
   var on = false, pin: String?, pattern: String?, mode = "pin", autoLogin = true, lockedOut = false, trusted = true
-  var pluginLoads = true, silent = false, wait = 0.0, autoLoginComesBack = true
+  var pluginLoads = true, silent = false, wait = 0.0, autoLoginComesBack = true, vouches = false
   private var fd: Int32 = -1
 
   func start(_ path: String) {
@@ -57,7 +57,8 @@ private final class Service: @unchecked Sendable {
     switch r["cmd"] as! String {
     case "status": break
     case "setup_pin", "setup_pattern":
-      guard ok else { return no("invalid_macos_password") }
+      // The automatic login's user sets the first one without a password (piano-unlock/tests/service_host_test.mm)
+      guard ok || (vouches && known == nil && autoLogin && pin == nil && pattern == nil) else { return no("invalid_macos_password") }
       let secret = r["secret"] as! String
       if r["cmd"] as! String == "setup_pin" {
         guard secret.wholeMatch(of: /[0-9]{4,8}/) != nil else { return no("invalid_pin_format") }
@@ -209,6 +210,38 @@ struct TouchLockTests {
     precondition(PianoTouchLockAsk("status", nil, nil, nil, 1, &reply) == .noReply && reply == nil)
     service.silent = false
     print("PASS lock-out ended, plug-in refused, window closed while the service works, no reply in time")
+
+    // The guide's model on the same socket: no password member at all where the service agrees, and the password's page where it does not.
+    // The settings' own model asks for it as ever.
+    for vouches in [true, false] {
+      (service.on, service.pin, service.pattern, service.autoLogin, service.vouches, service.requests) = (false, nil, nil, true, vouches, [])
+      defaults.removePersistentDomain(forName: suite)
+      let guide = PianoTouchLockModel(native: ({ false }, { _ in true }), defaults: defaults, firstStart: true)
+      await guide.openGuide()
+      precondition(guide.step == .enter(.pattern))
+      guide.draw([0, 3, 6, 7]); guide.draw([0, 3, 6, 7])
+      while guide.step == .working { try? await Task.sleep(for: .milliseconds(20)) }
+      let sent = service.lock.withLock { service.requests }
+      precondition(sent.count == 1 && sent[0]["cmd"] as? String == "setup_pattern" && sent[0]["secret"] as? String == "0-3-6-7" && sent[0]["password"] == nil)
+      if vouches {
+        guard case .done(let text) = guide.step else { fatalError("\(guide.step)") }
+        precondition(text.contains("自动登录已随之关闭") && guide.isOn && guide.canRestoreAutoLogin)
+        await guide.openGuide()
+        precondition(guide.step == .home && guide.problem == nil)   // set: nothing to draw
+      } else {
+        precondition(guide.step == .password(.set(.pattern)) && guide.problem == nil && service.pattern == nil)
+        await guide.submit(password: service.password.utf8)?.value
+        precondition(service.pattern == "0-3-6-7" && guide.isOn)
+      }
+      guide.leaveGuide()
+      precondition(guide.step == .home)
+    }
+    (service.on, service.pin, service.pattern, service.autoLogin, service.vouches) = (false, nil, nil, true, true)
+    await model.open(.pin)
+    pin("1234"); model.next(); pin("1234")
+    precondition(model.step == .password(.set(.pin)) && service.pin == nil)
+    model.cancel()
+    print("PASS the guide's first pattern: without a password, or with it when the service wants it; the settings ask as before")
 
     // The buffer: exact, equal, moved and wiped
     let a = PianoSecret(), b = PianoSecret()

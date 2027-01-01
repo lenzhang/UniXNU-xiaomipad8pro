@@ -34,7 +34,16 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   // The flight recorder writes to this tablet only; the feedback window is the one place that sends (Feedback/).
   let recorder = PianoLogRecorder()
   lazy var feedbackWindow = PianoFeedbackWindow(recorder: recorder)
-  lazy var onboardingController = PianoOnboardingWindowController(store: store)
+  /// The guide's own: its first PIN or pattern needs no typed password where the service agrees.
+  lazy var guideLock: PianoTouchLockModel = {
+    let lock = PianoTouchLockModel(firstStart: true)
+    lock.onChange = { [weak self] in
+      self?.store.refreshUnlockStatusAsync()
+      Task { [weak self] in await self?.settings.model.lock.refresh(); await self?.settings.model.face.refresh() }
+    }
+    return lock
+  }()
+  lazy var onboardingController = PianoOnboardingWindowController(store: store, lock: guideLock)
   var forceInitialOnboardingStep: PianoOnboardingStep? = nil
 
   weak var host: PianoPanelHost? {

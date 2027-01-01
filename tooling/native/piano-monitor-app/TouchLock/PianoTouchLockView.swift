@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // 触控锁屏: the state now, a PIN or a pattern set with the lock screen's own keys and grid (../../piano-unlock/Plugin), and the way back. A page of the settings window.
+// The pad, the password's page and the wait are views of their own: the welcome guide (../Onboarding) sets the first PIN or pattern with them.
 import AppKit
 import SwiftUI
 
@@ -42,10 +43,121 @@ private struct PianoMacPasswordField: NSViewRepresentable {
   func updateNSView(_ view: NSSecureTextField, context: Context) { box.submit = submit }
 }
 
+struct PianoTouchLockProblem: View {
+  let model: PianoTouchLockModel
+
+  var body: some View {
+    if let problem = model.problem {
+      Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+        .fixedSize(horizontal: false, vertical: true)
+        .modifier(PianoShakeEffect(animatableData: CGFloat(model.shakes)))
+        .animation(.linear(duration: 0.4), value: model.shakes)
+        .accessibilityIdentifier("touchlock.problem")
+    }
+  }
+}
+
+/// The keys for a new PIN, or the board for a new pattern.
+struct PianoTouchLockPad: View {
+  let model: PianoTouchLockModel
+  let method: PianoTouchLockModel.Method
+  var key: CGFloat = 66
+
+  var body: some View {
+    Group {
+      if method == .pin { keypad } else {
+        PianoPatternGridView(gridSize: 280, hideTrail: false, isDisabled: false, isError: false) { model.draw($0) }
+          .accessibilityIdentifier("touchlock.grid")
+      }
+    }
+    .padding(16)
+    .frame(maxWidth: .infinity)
+    .background(LinearGradient(colors: [Color(red: 0.13, green: 0.17, blue: 0.30), Color(red: 0.05, green: 0.07, blue: 0.13)], startPoint: .top, endPoint: .bottom),
+                in: RoundedRectangle(cornerRadius: 18))
+    .environment(\.colorScheme, .dark)
+  }
+
+  private var keypad: some View {
+    VStack(spacing: 14) {
+      HStack(spacing: 12) {
+        ForEach(0..<max(4, model.digits), id: \.self) { i in
+          Circle().strokeBorder(.white.opacity(0.7), lineWidth: 1.2).background(Circle().fill(i < model.digits ? .white : .clear)).frame(width: 13, height: 13)
+        }
+      }
+      .frame(height: 20)
+      .accessibilityElement()
+      .accessibilityLabel(PianoL10n.s(en: "\(model.digits) digits entered", zh: "已输入 \(model.digits) 位"))
+      .accessibilityIdentifier("touchlock.digits")
+      PianoPinDigitPad(layout: PianoPinPadLayout(keyDiameter: key, columnGap: 18, rowGap: 12), hideTrace: false, isError: false,
+                       room: { model.pinRoom }, onDigit: { model.type(UInt8(ascii: "0") + UInt8($0)) },
+                       onUnfinishedLine: { model.unfinishedLine() }) {} trailing: {
+        Button { model.deleteDigit() } label: {
+          Image(systemName: "delete.left").font(.system(size: 22)).foregroundStyle(.white).frame(width: key, height: key).contentShape(Circle())
+        }
+        .buttonStyle(.plain).disabled(model.digits == 0)
+        .accessibilityLabel(PianoL10n.s(en: "Delete", zh: "删除")).accessibilityIdentifier("touchlock.delete")
+      }
+      Text(PianoL10n.s(en: "Tap the digits, or slide over them in one line", zh: "可以点按，也可以一笔划过数字"))
+        .font(.callout).foregroundStyle(.white.opacity(0.72))
+    }
+    .focusable()
+    .focusEffectDisabled()
+    .onKeyPress(phases: .down) { press in   // the keyboard cover's digits
+      if press.characters == "\u{7f}" { model.deleteDigit(); return .handled }   // not .delete, which is U+0008
+      guard let digit = press.characters.utf8.first, press.characters.utf8.count == 1, digit >= 0x30, digit <= 0x39 else { return .ignored }
+      model.type(digit)
+      return .handled
+    }
+  }
+}
+
+/// The Mac password, for what the service does not do without it.
+struct PianoTouchLockPassword: View {
+  let model: PianoTouchLockModel
+  let job: PianoTouchLockModel.Job
+  let cancel: () -> Void
+  @State private var box = PianoMacPasswordField.Box()
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Text(PianoL10n.s(en: "Confirm with the Mac Password", zh: "用 Mac 登录密码确认")).font(.system(size: 20, weight: .semibold))
+      Text({
+        switch job {
+        case .set: return PianoL10n.s(
+          en: "The unlock service stores it encrypted, so that the PIN or pattern can log you in. This app does not keep it.",
+          zh: "解锁服务会把密码加密保存，这样 PIN 或手势才能替你登录。本应用不会保留它。")
+        case .clearTries, .switchOn, .switchOff: return PianoL10n.s(en: "The unlock service asks for it before it changes how the tablet unlocks.", zh: "更改解锁方式前，解锁服务需要确认是你本人。")
+        }
+      }() as String)
+        .font(.system(size: 14)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      PianoMacPasswordField(submit: { bytes in
+        // The bytes are taken over before this returns; the field's own copy is wiped behind it.
+        model.submit(password: bytes)
+      }, box: box)
+      .pianoFieldBox()
+      PianoTouchLockProblem(model: model)
+      HStack(spacing: 12) {
+        PianoPill(id: "touchlock.cancel", title: PianoL10n.s(en: "Cancel", zh: "取消"), act: cancel).keyboardShortcut(.cancelAction)
+        PianoPill(id: "touchlock.confirm", title: PianoL10n.s(en: "Confirm", zh: "确认"), primary: true) { box.send() }
+      }
+    }
+  }
+}
+
+struct PianoTouchLockWait: View {
+  var body: some View {
+    HStack(spacing: 14) {
+      ProgressView()
+      Text(PianoL10n.s(en: "The unlock service is working. This can take up to a minute.", zh: "解锁服务正在处理，最长可能需要一分钟。"))
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .frame(maxWidth: .infinity, minHeight: 120)
+  }
+}
+
 struct PianoTouchLockView: View {
   let model: PianoTouchLockModel
   let face: PianoFaceModel
-  @State private var passwordBox = PianoMacPasswordField.Box()
 
   var body: some View {
     VStack(alignment: .leading, spacing: model.step == .home ? 20 : 14) {
@@ -54,8 +166,8 @@ struct PianoTouchLockView: View {
         case .home: home
         case .enter(let method): entry(method, again: false)
         case .again(let method): entry(method, again: true)
-        case .password(let job): password(job)
-        case .working: working
+        case .password(let job): PianoTouchLockPassword(model: model, job: job) { model.cancel() }
+        case .working: PianoTouchLockWait()
         case .done(let text): done(text)
         }
       }
@@ -169,15 +281,7 @@ struct PianoTouchLockView: View {
     }
   }
 
-  @ViewBuilder private var problemLine: some View {
-    if let problem = model.problem {
-      Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
-        .fixedSize(horizontal: false, vertical: true)
-        .modifier(PianoShakeEffect(animatableData: CGFloat(model.shakes)))
-        .animation(.linear(duration: 0.4), value: model.shakes)
-        .accessibilityIdentifier("touchlock.problem")
-    }
-  }
+  private var problemLine: some View { PianoTouchLockProblem(model: model) }
 
   // MARK: Entering a PIN or a pattern
 
@@ -186,7 +290,7 @@ struct PianoTouchLockView: View {
       VStack(alignment: .leading, spacing: 14) {
         entryTitle(method, again: again)
         problemLine
-        pad(method)
+        PianoTouchLockPad(model: model, method: method)
         entryButtons(method, again: again)
       }
       HStack(alignment: .top, spacing: 20) {   // a display scaled so far up that the keys and the buttons do not fit above each other
@@ -195,7 +299,7 @@ struct PianoTouchLockView: View {
           problemLine
           entryButtons(method, again: again)
         }
-        pad(method)
+        PianoTouchLockPad(model: model, method: method)
       }
     }
   }
@@ -205,20 +309,6 @@ struct PianoTouchLockView: View {
          ? (again ? PianoL10n.s(en: "Enter the PIN Again", zh: "再输入一次 PIN") : PianoL10n.s(en: "New PIN, 4 to 8 Digits", zh: "输入新 PIN（4 到 8 位）"))
          : (again ? PianoL10n.s(en: "Draw the Pattern Again", zh: "再画一次手势") : PianoL10n.s(en: "Draw a Pattern, at Least 4 Dots", zh: "画出新手势（至少 4 个点）")))
       .font(.system(size: 20, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
-  }
-
-  private func pad(_ method: PianoTouchLockModel.Method) -> some View {
-    Group {
-      if method == .pin { keypad } else {
-        PianoPatternGridView(gridSize: 280, hideTrail: false, isDisabled: false, isError: false) { model.draw($0) }
-          .accessibilityIdentifier("touchlock.grid")
-      }
-    }
-    .padding(16)
-    .frame(maxWidth: .infinity)
-    .background(LinearGradient(colors: [Color(red: 0.13, green: 0.17, blue: 0.30), Color(red: 0.05, green: 0.07, blue: 0.13)], startPoint: .top, endPoint: .bottom),
-                in: RoundedRectangle(cornerRadius: 18))
-    .environment(\.colorScheme, .dark)
   }
 
   private func entryButtons(_ method: PianoTouchLockModel.Method, again: Bool) -> some View {
@@ -235,72 +325,7 @@ struct PianoTouchLockView: View {
     PianoPill(id: "touchlock.cancel", title: PianoL10n.s(en: "Cancel", zh: "取消")) { model.cancel() }.keyboardShortcut(.cancelAction)
   }
 
-  private var keypad: some View {
-    VStack(spacing: 14) {
-      HStack(spacing: 12) {
-        ForEach(0..<max(4, model.digits), id: \.self) { i in
-          Circle().strokeBorder(.white.opacity(0.7), lineWidth: 1.2).background(Circle().fill(i < model.digits ? .white : .clear)).frame(width: 13, height: 13)
-        }
-      }
-      .frame(height: 20)
-      .accessibilityElement()
-      .accessibilityLabel(PianoL10n.s(en: "\(model.digits) digits entered", zh: "已输入 \(model.digits) 位"))
-      .accessibilityIdentifier("touchlock.digits")
-      PianoPinDigitPad(layout: PianoPinPadLayout(keyDiameter: 66, columnGap: 18, rowGap: 12), hideTrace: false, isError: false,
-                       room: { model.pinRoom }, onDigit: { model.type(UInt8(ascii: "0") + UInt8($0)) },
-                       onUnfinishedLine: { model.unfinishedLine() }) {} trailing: {
-        Button { model.deleteDigit() } label: {
-          Image(systemName: "delete.left").font(.system(size: 22)).foregroundStyle(.white).frame(width: 66, height: 66).contentShape(Circle())
-        }
-        .buttonStyle(.plain).disabled(model.digits == 0)
-        .accessibilityLabel(PianoL10n.s(en: "Delete", zh: "删除")).accessibilityIdentifier("touchlock.delete")
-      }
-      Text(PianoL10n.s(en: "Tap the digits, or slide over them in one line", zh: "可以点按，也可以一笔划过数字"))
-        .font(.callout).foregroundStyle(.white.opacity(0.72))
-    }
-    .focusable()
-    .focusEffectDisabled()
-    .onKeyPress(phases: .down) { press in   // the keyboard cover's digits
-      if press.characters == "\u{7f}" { model.deleteDigit(); return .handled }   // not .delete, which is U+0008
-      guard let digit = press.characters.utf8.first, press.characters.utf8.count == 1, digit >= 0x30, digit <= 0x39 else { return .ignored }
-      model.type(digit)
-      return .handled
-    }
-  }
-
-  // MARK: The password, the wait and the result
-
-  @ViewBuilder private func password(_ job: PianoTouchLockModel.Job) -> some View {
-    Text(PianoL10n.s(en: "Confirm with the Mac Password", zh: "用 Mac 登录密码确认")).font(.system(size: 20, weight: .semibold))
-    Text({
-      switch job {
-      case .set: return PianoL10n.s(
-        en: "The unlock service stores it encrypted, so that the PIN or pattern can log you in. This app does not keep it.",
-        zh: "解锁服务会把密码加密保存，这样 PIN 或手势才能替你登录。本应用不会保留它。")
-      case .clearTries, .switchOn, .switchOff: return PianoL10n.s(en: "The unlock service asks for it before it changes how the tablet unlocks.", zh: "更改解锁方式前，解锁服务需要确认是你本人。")
-      }
-    }() as String)
-      .font(.system(size: 14)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-    PianoMacPasswordField(submit: { bytes in
-      // The bytes are taken over before this returns; the field's own copy is wiped behind it.
-      model.submit(password: bytes)
-    }, box: passwordBox)
-    .pianoFieldBox()
-    problemLine
-    HStack(spacing: 12) {
-      cancelButton
-      PianoPill(id: "touchlock.confirm", title: PianoL10n.s(en: "Confirm", zh: "确认"), primary: true) { passwordBox.send() }
-    }
-  }
-
-  private var working: some View {
-    HStack(spacing: 14) {
-      ProgressView()
-      Text(PianoL10n.s(en: "The unlock service is working. This can take up to a minute.", zh: "解锁服务正在处理，最长可能需要一分钟。"))
-        .fixedSize(horizontal: false, vertical: true)
-    }
-    .frame(maxWidth: .infinity, minHeight: 120)
-  }
+  // MARK: The result
 
   @ViewBuilder private func done(_ text: String) -> some View {
     HStack(alignment: .top, spacing: 14) {

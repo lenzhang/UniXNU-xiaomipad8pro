@@ -200,23 +200,6 @@ struct PianoHelloCursiveShape: Shape {
   }
 }
 
-struct PianoPatternPreviewPath: Shape {
-  func path(in rect: CGRect) -> Path {
-    let dx = rect.width / 3.0
-    let dy = rect.height / 3.0
-    func dot(_ col: Int, _ row: Int) -> CGPoint {
-      CGPoint(x: rect.minX + dx * (CGFloat(col) + 0.5),
-              y: rect.minY + dy * (CGFloat(row) + 0.5))
-    }
-    var p = Path()
-    p.move(to: dot(0, 0))
-    p.addLine(to: dot(1, 0))
-    p.addLine(to: dot(2, 1))
-    p.addLine(to: dot(1, 2))
-    return p
-  }
-}
-
 struct PianoTouchRipple: Identifiable {
   let id = UUID()
   let point: CGPoint

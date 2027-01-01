@@ -5,10 +5,10 @@
 // Apple Setup Assistant-inspired 6-Screen Liquid Glass Touch Onboarding for Xiaomi Pad 8 Pro
 // (piano, SM8750):
 //   1. Welcome "hello / 你好"
-//   2. Touch & Virtual Trackpad 4-finger switch
-//   3. Floating / Split / Docked Keyboard & Spacebar cursor
-//   4. 120/144Hz ProMotion & Battery 80% / Screen-Off Auto-Sleep
-//   5. PIN / Pattern Lock Screen
+//   2. The lock screen's pattern or PIN, set here (W-536)
+//   3. Touch & Virtual Trackpad 4-finger switch
+//   4. Floating / Split / Docked Keyboard & Spacebar cursor
+//   5. 120/144Hz ProMotion & Battery 80% / Screen-Off Auto-Sleep
 //   6. Dual-Boot & One-Click Wireless OTA
 // Adapted from GuangYiDing/OPPO-Pad-Mini-macOS-Release tools/tablet/OPDTouchControl/Onboarding/.
 
@@ -24,6 +24,7 @@ import SwiftUI
 @MainActor
 final class PianoOnboardingWindowController: NSObject, NSWindowDelegate {
   private let store: PianoControlCenterStore
+  private let lock: PianoTouchLockModel
   private let navBox = NavBox()
   private var window: NSWindow?
   private var screenObserver: NSObjectProtocol?
@@ -38,8 +39,9 @@ final class PianoOnboardingWindowController: NSObject, NSWindowDelegate {
     window?.isVisible ?? false
   }
 
-  init(store: PianoControlCenterStore) {
+  init(store: PianoControlCenterStore, lock: PianoTouchLockModel) {
     self.store = store
+    self.lock = lock
     super.init()
   }
 
@@ -124,6 +126,7 @@ final class PianoOnboardingWindowController: NSObject, NSWindowDelegate {
 
   func dismiss(markCompleted: Bool = true, showWelcomeHUD: Bool = false) {
     removeMonitors()
+    lock.leaveGuide()
     if markCompleted {
       Self.persistCompletion()
     }
@@ -163,7 +166,7 @@ final class PianoOnboardingWindowController: NSObject, NSWindowDelegate {
     win.setAccessibilityIdentifier("guide.window")
     win.titleVisibility = .hidden
     win.titlebarAppearsTransparent = true
-    win.isMovableByWindowBackground = true
+    win.isMovableByWindowBackground = false   // a pattern is drawn here
     win.isReleasedWhenClosed = false
     win.backgroundColor = .windowBackgroundColor
     win.isOpaque = true
@@ -173,6 +176,7 @@ final class PianoOnboardingWindowController: NSObject, NSWindowDelegate {
 
     let wrapper = WrapperView(
       store: store,
+      lock: lock,
       navBox: navBox,
       onFinish: { [weak self] in
         self?.dismiss(markCompleted: true, showWelcomeHUD: true)
@@ -211,7 +215,8 @@ final class PianoOnboardingWindowController: NSObject, NSWindowDelegate {
     }
     keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] ev in
       guard let self, let win = self.window, win.isKeyWindow else { return ev }
-      if (self.navBox.navigator.currentStep == .keyboard || win.firstResponder is NSTextView) && ev.keyCode != 53 {
+      let step = self.navBox.navigator.currentStep   // a PIN is typed in the lock's step until it is set
+      if (step == .keyboard || step == .unlock && !self.lock.isOn || win.firstResponder is NSTextView) && ev.keyCode != 53 {
         return ev
       }
       switch ev.keyCode {
@@ -251,17 +256,20 @@ final class PianoOnboardingWindowController: NSObject, NSWindowDelegate {
 
   func windowWillClose(_ notification: Notification) {
     removeMonitors()
+    lock.leaveGuide()
     Self.persistCompletion()
   }
 
   private struct WrapperView: View {
     @ObservedObject var store: PianoControlCenterStore
+    let lock: PianoTouchLockModel
     @ObservedObject var navBox: NavBox
     let onFinish: () -> Void
 
     var body: some View {
       PianoOnboardingRootView(
         store: store,
+        lock: lock,
         navigator: $navBox.navigator,
         onFinish: onFinish
       )
@@ -273,6 +281,7 @@ final class PianoOnboardingWindowController: NSObject, NSWindowDelegate {
 
 struct PianoOnboardingRootView: View {
   @ObservedObject var store: PianoControlCenterStore
+  let lock: PianoTouchLockModel
   @Binding var navigator: PianoOnboardingNavigator
   let onFinish: () -> Void
 
@@ -316,10 +325,8 @@ struct PianoOnboardingRootView: View {
       }
     }
     .animation(PianoOnboardingTheme.pageSpring, value: step)
-    .onChange(of: step) { _, newStep in
-      if newStep == .unlock {
-        store.refreshUnlockStatusAsync()
-      }
+    .onChange(of: step, initial: true) { _, newStep in
+      if newStep == .unlock { Task { await lock.openGuide() } } else { lock.leaveGuide() }
     }
     .onDisappear {
       hudDismissTask?.cancel()
@@ -377,9 +384,7 @@ struct PianoOnboardingRootView: View {
         showFeedback(title: title, sub: sub, symbol: sym)
       }
     case .unlock:
-      PianoUnlockStepView(store: store) { title, sub in
-        showFeedback(title: title, sub: sub, symbol: "lock.shield.fill")
-      }
+      PianoUnlockStepView(model: lock, store: store)
     case .bootOta:
       PianoBootOtaStepView(store: store, onStartMacOS: onFinish)
     }
@@ -432,23 +437,22 @@ struct PianoOnboardingRootView: View {
       Spacer()
 
       HStack(spacing: 8) {
-        if step.isOptionalStep {
+        if step.isOptionalStep && !lock.isOn {   // nothing set: the way on says so
           Button {
             withAnimation(PianoOnboardingTheme.pageSpring) {
               _ = navigator.goNext()
             }
           } label: {
-            Text(PianoL10n.s(en: "Set Up Later", zh: "稍后设置"))
-              .font(.system(size: 13, weight: .medium))
-              .foregroundStyle(.secondary)
-              .padding(.horizontal, 10)
-              .frame(height: 38)
+            Text(PianoL10n.s(en: "Later", zh: "以后再说"))
+              .font(.system(size: 13.5, weight: .semibold))
+              .padding(.horizontal, 22)
+              .frame(height: 40)
+              .background(Color.primary.opacity(0.10), in: Capsule())
           }
           .buttonStyle(PianoTouchSpringButtonStyle())
+          .disabled(lock.step == .working)
           .accessibilityIdentifier("guide.later")
-        }
-
-        if step != .bootOta {
+        } else if step != .bootOta {
           Button {
             withAnimation(PianoOnboardingTheme.pageSpring) {
               _ = navigator.goNext()
@@ -583,7 +587,162 @@ private struct PianoHelloStepView: View {
   }
 }
 
-// MARK: - Screen 2: Touch & Virtual Trackpad 4-Finger Switch
+// MARK: - Screen 2: The Lock Screen's Pattern or PIN
+
+/// The board, the keys, the password's page and the wait are the touch lock's own (../TouchLock). Skipping changes nothing.
+private struct PianoUnlockStepView: View {
+  let model: PianoTouchLockModel
+  @ObservedObject var store: PianoControlCenterStore
+  @Environment(\.openURL) private var openURL
+  static let usersPage = URL(string: "x-apple.systempreferences:com.apple.Users-Groups-Settings.extension")!
+
+  var body: some View {
+    Group {
+      switch model.step {
+      case .enter(let method): entry(method, again: false)
+      case .again(let method): entry(method, again: true)
+      case .password(let job):
+        PianoTouchLockPassword(model: model, job: job) { if case .set(let method) = job { model.start(method) } }
+          .frame(maxWidth: 460).frame(maxHeight: .infinity, alignment: .top).padding(.top, 20)   // above the on-screen keyboard
+      case .working: PianoTouchLockWait()
+      case .done(let text): done(text)
+      case .home: home
+      }
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("guide.unlock")
+  }
+
+  private func heading(_ title: String, _ line: String? = nil, center: Bool = true) -> some View {
+    VStack(alignment: center ? .center : .leading, spacing: 6) {
+      Text(title).font(.system(size: 25, weight: .bold, design: .rounded)).accessibilityAddTraits(.isHeader)
+      // What went wrong takes the line's place: the board does not move under the finger.
+      if model.problem != nil { PianoTouchLockProblem(model: model).font(.system(size: 13.5)) } else if let line {
+        Text(line).font(.system(size: 13.5)).foregroundStyle(.secondary)
+      }
+    }
+    .multilineTextAlignment(center ? .center : .leading)
+    .fixedSize(horizontal: false, vertical: true)
+  }
+
+  // MARK: Drawing a pattern or entering a PIN, twice
+
+  private func entry(_ method: PianoTouchLockModel.Method, again: Bool) -> some View {
+    ViewThatFits(in: .vertical) {
+      upright(method, again)
+      if method == .pin { upright(method, again, key: 54) }
+      sideBySide(method, again)
+      if method == .pin { sideBySide(method, again, key: 54) }
+    }
+    .frame(maxWidth: 640)
+  }
+
+  private func upright(_ method: PianoTouchLockModel.Method, _ again: Bool, key: CGFloat = 66) -> some View {
+    VStack(spacing: 14) {
+      entryHeading(method, again, center: true)
+      PianoTouchLockPad(model: model, method: method, key: key)
+      buttons(method, again)
+      consequence.multilineTextAlignment(.center)
+    }
+    .frame(maxWidth: 440)
+  }
+
+  private func sideBySide(_ method: PianoTouchLockModel.Method, _ again: Bool, key: CGFloat = 66) -> some View {
+    HStack(spacing: 28) {
+      VStack(alignment: .leading, spacing: 18) {
+        entryHeading(method, again, center: false)
+        buttons(method, again)
+        consequence
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      PianoTouchLockPad(model: model, method: method, key: key).frame(width: 330)
+    }
+  }
+
+  private func entryHeading(_ method: PianoTouchLockModel.Method, _ again: Bool, center: Bool) -> some View {
+    switch (method, again) {
+    case (.pattern, false):
+      return heading(PianoL10n.s(en: "Draw a Pattern to Unlock", zh: "画一个解锁手势"),
+                     PianoL10n.s(en: "One line that joins at least 4 dots", zh: "一笔连起至少 4 个点"), center: center)
+    case (.pattern, true):
+      return heading(PianoL10n.s(en: "Draw It Again", zh: "再画一次确认"), PianoL10n.s(en: "The same line once more", zh: "和刚才画的一样"), center: center)
+    case (.pin, false):
+      return heading(PianoL10n.s(en: "Choose a PIN", zh: "设一个数字 PIN"), PianoL10n.s(en: "4 to 8 digits", zh: "4 到 8 位数字"), center: center)
+    case (.pin, true):
+      return heading(PianoL10n.s(en: "Enter It Again", zh: "再输入一次确认"), PianoL10n.s(en: "The same digits once more", zh: "和刚才输入的一样"), center: center)
+    }
+  }
+
+  private func buttons(_ method: PianoTouchLockModel.Method, _ again: Bool) -> some View {
+    HStack(spacing: 12) {
+      if method == .pattern {
+        PianoPill(id: "guide.usePin", title: PianoL10n.s(en: "Use a PIN Instead", zh: "改用数字 PIN")) { model.start(.pin) }
+      } else {
+        PianoPill(id: "guide.usePattern", title: PianoL10n.s(en: "Use a Pattern", zh: "改用手势")) { model.start(.pattern) }
+        if !again {
+          PianoPill(id: "touchlock.next", title: PianoL10n.s(en: "Next", zh: "下一步"), primary: true, enabled: model.pinReady) { model.next() }
+            .keyboardShortcut(.defaultAction)
+        }
+      }
+    }
+  }
+
+  private var consequence: some View {
+    Text(PianoL10n.s(en: "After a restart this lock screen comes first, not the desktop. The Mac password works there too.",
+                     zh: "设置后，重启会先到这个锁屏，不再自动进入桌面；Mac 密码也能解锁。"))
+      .font(.system(size: 12.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+  }
+
+  // MARK: Set, set before, or no service
+
+  private func done(_ text: String) -> some View {
+    VStack(spacing: 16) {
+      finished(PianoL10n.s(en: "Your Lock Screen Is Ready", zh: "锁屏设好了"))
+      Text(text).font(.system(size: 14)).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier("touchlock.result")
+      if model.status?.publicPassword == true {
+        VStack(spacing: 12) {
+          Text(model.status?.pattern == true
+               ? PianoL10n.s(en: "This account still has the public default password. Change it, then set the pattern again in Piano Monitor › Touch Lock.",
+                             zh: "这个账户还在用公开的默认密码，建议改掉；改完后，到 Piano Monitor 的“触控锁屏”里重新设置一次手势。")
+               : PianoL10n.s(en: "This account still has the public default password. Change it, then set the PIN again in Piano Monitor › Touch Lock.",
+                             zh: "这个账户还在用公开的默认密码，建议改掉；改完后，到 Piano Monitor 的“触控锁屏”里重新设置一次 PIN。"))
+            .font(.system(size: 13.5)).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+          PianoPill(id: "guide.changePassword", title: PianoL10n.s(en: "Change the Mac Password…", zh: "更改 Mac 密码…")) { openURL(Self.usersPage) }
+        }
+        .padding(16).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+      }
+    }
+    .frame(maxWidth: 460)
+  }
+
+  private func finished(_ title: String) -> some View {
+    VStack(spacing: 12) {
+      Image(systemName: "checkmark.circle.fill").font(.system(size: 46)).foregroundStyle(PianoOnboardingTheme.green)
+      Text(title).font(.system(size: 25, weight: .bold, design: .rounded)).accessibilityAddTraits(.isHeader)
+    }
+  }
+
+  @ViewBuilder private var home: some View {
+    VStack(spacing: 18) {
+      if model.status == nil {
+        if model.problem == nil { ProgressView() } else {
+          heading(PianoL10n.s(en: "The Lock Screen", zh: "锁屏"))
+          PianoPill(id: "guide.retry", title: PianoL10n.s(en: "Try Again", zh: "重试")) { Task { await model.openGuide() } }
+        }
+      } else {
+        if model.isOn { finished(PianoL10n.s(en: "Your Lock Screen Is Set Up", zh: "锁屏已经设好了")) } else {
+          heading(PianoL10n.s(en: "The Lock Screen Is Not On", zh: "触控锁屏没有打开"),
+                  PianoL10n.s(en: "A PIN or a pattern is stored. Switch the touch lock on in the settings.", zh: "PIN 或手势已经保存，可以在设置里打开触控锁屏。"))
+        }
+        PianoPill(id: "guide.lockSettings", title: PianoL10n.s(en: "Touch Lock Settings…", zh: "触控锁屏设置…")) { store.openTouchUnlockSettings() }
+      }
+    }
+    .frame(maxWidth: 460)
+  }
+}
+
+// MARK: - Screen 3: Touch & Virtual Trackpad 4-Finger Switch
 
 private struct PianoTouchStepView: View {
   @ObservedObject var store: PianoControlCenterStore
@@ -734,7 +893,7 @@ private struct PianoTouchStepView: View {
   }
 }
 
-// MARK: - Screen 3: Docked / Split / Floating Keyboard & Spacebar Cursor
+// MARK: - Screen 4: Docked / Split / Floating Keyboard & Spacebar Cursor
 
 private struct PianoKeyboardStepView: View {
   @ObservedObject var store: PianoControlCenterStore
@@ -867,7 +1026,7 @@ private struct PianoKeyboardStepView: View {
   }
 }
 
-// MARK: - Screen 4: 120/144Hz ProMotion & 80% Battery / Screen-Off Auto-Sleep
+// MARK: - Screen 5: 120/144Hz ProMotion & 80% Battery / Screen-Off Auto-Sleep
 
 private struct PianoDisplayPowerStepView: View {
   @ObservedObject var store: PianoControlCenterStore
@@ -1017,151 +1176,6 @@ private struct PianoDisplayPowerStepView: View {
     .buttonStyle(PianoTouchSpringButtonStyle())
     .disabled(!enabled)
     .accessibilityIdentifier(identifier)
-  }
-}
-
-// MARK: - Screen 5: PIN & 3x3 Pattern Touch Lock Screen
-
-private struct PianoUnlockStepView: View {
-  @ObservedObject var store: PianoControlCenterStore
-  let onFeedback: (String, String) -> Void
-
-  @State private var patternTrace: CGFloat = 0.0
-  @State private var activePinDot: Int = 0
-
-  var body: some View {
-    VStack(spacing: 18) {
-      VStack(spacing: 6) {
-        Text(PianoL10n.s(en: "Touch PIN & Pattern Lock Screen", zh: "触控 PIN 与手势锁屏"))
-          .font(.system(size: 25, weight: .bold, design: .rounded))
-          .pianoStaggered(0)
-        Text(PianoL10n.s(en: "Unlock macOS effortlessly with a large numeric PIN keypad or a single 3×3 pattern swipe",
-                         zh: "无需实体键盘，锁屏界面直接通过大按键数字 PIN 或九宫格手势一滑即解"))
-          .font(.system(size: 13.5))
-          .foregroundStyle(.secondary)
-          .multilineTextAlignment(.center)
-          .pianoStaggered(1)
-      }
-
-      HStack(spacing: 16) {
-        // Numeric PIN Card
-        Button {
-          store.openTouchUnlockSettings(preferredMode: "pin")
-          onFeedback(
-            PianoL10n.s(en: "Opening PIN Unlock Setup", zh: "已打开 PIN 锁屏设置"),
-            PianoL10n.s(en: "Supports 4- or 6-digit large touch keys", zh: "支持 4 位或 6 位防误触大按键")
-          )
-        } label: {
-          VStack(spacing: 13) {
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(24), spacing: 8), count: 3), spacing: 8) {
-              ForEach(0..<9, id: \.self) { idx in
-                let lit = idx == activePinDot
-                ZStack {
-                  Circle()
-                    .fill(lit
-                          ? AnyShapeStyle(PianoOnboardingTheme.brandGradient)
-                          : AnyShapeStyle(Color.primary.opacity(0.10)))
-                  Text("\(idx + 1)")
-                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                    .foregroundStyle(lit ? .white : .primary.opacity(0.75))
-                }
-                .frame(width: 24, height: 24)
-                .scaleEffect(lit ? 1.12 : 1.0)
-              }
-            }
-            .frame(height: 88)
-
-            VStack(spacing: 2) {
-              Text(PianoL10n.s(en: "Numeric PIN", zh: "数字 PIN 密码"))
-                .font(.system(size: 15, weight: .semibold))
-              Text(store.unlockStatus.pinEnabled
-                   ? PianoL10n.s(en: "Enabled", zh: "已启用")
-                   : PianoL10n.s(en: "Tap to configure", zh: "点击配置 4/6 位 PIN"))
-                .font(.system(size: 11.5))
-                .foregroundStyle(store.unlockStatus.pinEnabled ? PianoOnboardingTheme.green : .secondary)
-            }
-          }
-          .padding(18)
-          .frame(maxWidth: .infinity)
-          .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-          .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-              .stroke(store.unlockStatus.pinEnabled ? PianoOnboardingTheme.green.opacity(0.7) : Color.primary.opacity(0.14),
-                      lineWidth: 1.4)
-          )
-        }
-        .buttonStyle(PianoTouchSpringButtonStyle())
-        .accessibilityIdentifier("guide.pin")
-
-        // 3x3 Pattern Card
-        Button {
-          store.openTouchUnlockSettings(preferredMode: "pattern")
-          onFeedback(
-            PianoL10n.s(en: "Opening Pattern Unlock Setup", zh: "已打开九宫格手势设置"),
-            PianoL10n.s(en: "Unlock smoothly with one swipe", zh: "连点成线，一滑解锁")
-          )
-        } label: {
-          VStack(spacing: 13) {
-            ZStack {
-              PianoPatternPreviewPath()
-                .trim(from: 0, to: patternTrace)
-                .stroke(
-                  PianoOnboardingTheme.brandGradient,
-                  style: StrokeStyle(lineWidth: 3.2, lineCap: .round, lineJoin: .round)
-                )
-              LazyVGrid(columns: Array(repeating: GridItem(.fixed(24), spacing: 8), count: 3), spacing: 8) {
-                ForEach(0..<9, id: \.self) { idx in
-                  let onPath = (idx == 0 || idx == 1 || idx == 5 || idx == 7)
-                  Circle()
-                    .fill(onPath ? PianoOnboardingTheme.indigo : Color.primary.opacity(0.24))
-                    .frame(width: onPath ? 9 : 7, height: onPath ? 9 : 7)
-                    .frame(width: 24, height: 24)
-                }
-              }
-            }
-            .frame(width: 88, height: 88)
-
-            VStack(spacing: 2) {
-              Text(PianoL10n.s(en: "3×3 Pattern", zh: "九宫格手势"))
-                .font(.system(size: 15, weight: .semibold))
-              Text(store.unlockStatus.patternEnabled
-                   ? PianoL10n.s(en: "Enabled", zh: "已启用")
-                   : PianoL10n.s(en: "Tap to configure", zh: "点击绘制解锁手势"))
-                .font(.system(size: 11.5))
-                .foregroundStyle(store.unlockStatus.patternEnabled ? PianoOnboardingTheme.green : .secondary)
-            }
-          }
-          .padding(18)
-          .frame(maxWidth: .infinity)
-          .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-          .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-              .stroke(store.unlockStatus.patternEnabled ? PianoOnboardingTheme.green.opacity(0.7) : Color.primary.opacity(0.14),
-                      lineWidth: 1.4)
-          )
-        }
-        .buttonStyle(PianoTouchSpringButtonStyle())
-        .accessibilityIdentifier("guide.pattern")
-      }
-      .frame(maxWidth: 480)
-      .pianoStaggered(2)
-    }
-    .onAppear {
-      withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
-        patternTrace = 1.0
-      }
-      Task {
-        let seq = [0, 4, 8, 2, 5]
-        var i = 0
-        while !Task.isCancelled {
-          try? await Task.sleep(nanoseconds: 520_000_000)
-          await MainActor.run {
-            activePinDot = seq[i % seq.count]
-            i += 1
-          }
-        }
-      }
-    }
   }
 }
 
