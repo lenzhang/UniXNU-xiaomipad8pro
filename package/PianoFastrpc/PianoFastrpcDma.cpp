@@ -5,6 +5,7 @@
 // model that walks what cleanTable() published.
 #include "PianoFastrpcDma.h"
 #include "FastrpcSmmu.h"
+#include <sys/errno.h>
 #ifndef PF_DMA_HOST_TEST
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -72,20 +73,23 @@ constexpr uint64_t kRootBytes = fastrpcsmmu::kRootPages * kPage;
 // The caller may already have unmapped its VA. The immutable SMMU leaves name the prepared physical pages.
 // Use their permanent kernel aliases. Keep the CTR read, line operations and completing barrier on the same CPU,
 // re-enabling preemption every 64 pages even for a multi-GiB import. No DMA or process lock is needed.
-void maintainImport(IOBufferMemoryDescriptor *tables, uint64_t bytes, PfCacheOp op) {
-    const auto *leaf = static_cast<const uint64_t *>(tables->getBytesNoCopy());
-    const uint64_t pages = bytes / kPage;
+template <class PageAt>
+void maintainPages(uint64_t pages, PfCacheOp op, PageAt pageAt) {
     for (uint64_t page = 0; page < pages;) {
         disable_preemption();
         const uintptr_t line = cacheLineBytes();
         cacheBarrier();
         for (unsigned run = 0; run < 64 && page < pages; ++run, ++page) {
-            const uintptr_t base = phystokv(leaf[page] & fastrpcsmmu::kOutMask);
+            const uintptr_t base = phystokv(pageAt(page));
             for (uintptr_t off = 0; off < kPage; off += line) cacheLine(op, base + off);
         }
         cacheBarrier();
         enable_preemption();
     }
+}
+void maintainImport(IOBufferMemoryDescriptor *tables, uint64_t bytes, PfCacheOp op) {
+    const auto *leaf = static_cast<const uint64_t *>(tables->getBytesNoCopy());
+    maintainPages(bytes / kPage, op, [leaf](uint64_t page) {return leaf[page] & fastrpcsmmu::kOutMask;});
 }
 
 constexpr uint64_t kSmmuBytes = 0x100000;
@@ -145,6 +149,21 @@ uint64_t mapBlocks(unsigned bank, uint64_t bytes, IOBufferMemoryDescriptor *tabl
     IOLockUnlock(gLock);
     return iova;
 }
+// The blocks of a window: the import's own entries. They were invalid, and the SMMU keeps nothing of an invalid entry, so there
+// is no TLB work, as for every other map.
+uint64_t mapWindow(unsigned bank, const PfReadImport *from, uint64_t block, uint64_t bytes) {
+    const uint32_t blocks = pf_iova_blocks(bytes);
+    IOLockLock(gLock);
+    const uint64_t iova = pf_iova_alloc(&gSpace[bank], bytes);
+    if (iova) {
+        uint64_t *const entry = fastrpcsmmu::blockEntry(gRoots[bank], iova);
+        from->copyEntries(entry, block, blocks);
+        cleanTable(entry, blocks * sizeof *entry);
+        ++gFacts.maps;
+    } else ++gFacts.no_address;
+    IOLockUnlock(gLock);
+    return iova;
+}
 // False when the SMMU did not confirm: a translation can be left, so the run stays taken.
 bool unmapBlocks(unsigned bank, uint64_t iova, uint64_t bytes) {
     SmmuIo io;
@@ -172,6 +191,19 @@ bool chargeBudget(uint64_t cost, uint64_t payload = 0) {
 void returnBudget(uint64_t bytes, bool failed) {
     IOLockLock(gLock);
     pf_dma_budget_return(&gBudget, bytes);
+    if (failed) ++gFacts.failed;
+    IOLockUnlock(gLock);
+}
+bool chargeImport(uint64_t bytes) {
+    IOLockLock(gLock);
+    const bool charged = pf_dma_budget_charge_import(&gBudget, bytes);
+    if (!charged) ++gFacts.failed;
+    IOLockUnlock(gLock);
+    return charged;
+}
+void returnImport(uint64_t bytes, bool failed) {
+    IOLockLock(gLock);
+    pf_dma_budget_return_import(&gBudget, bytes);
     if (failed) ++gFacts.failed;
     IOLockUnlock(gLock);
 }
@@ -323,6 +355,7 @@ PfDmaFacts pf_dma_facts() {
     facts.bytes = gBudget.used;
     facts.high = gBudget.high_water;
     facts.limit = gBudget.limit;
+    facts.read_only = gBudget.imported;
     uint64_t blocks = 0;
     for (unsigned b = 0; b < PF_CLIENTS; ++b) blocks += gSpace[b].used;
     facts.blocks = (unsigned)blocks;
@@ -330,6 +363,141 @@ PfDmaFacts pf_dma_facts() {
     facts.banks = gBanksUp;
     IOLockUnlock(gLock);
     return facts;
+}
+
+// ---- read-only imports ----
+int PfReadImport::make(task_t task, uint64_t address, uint64_t bytes, bool (*stop)(), PfReadImport **out) {
+    // Every block could need a table. What contiguous memory saves goes back at the end.
+    const uint64_t most = pf_dma_read_import_bytes(bytes, pf_import_blocks(bytes));
+    if (!task || !address || (address & (kPage - 1)) || !most || address + bytes < address) return EINVAL;
+    if (!chargeImport(most)) return ENOMEM;
+    PfReadImport *const import = static_cast<PfReadImport *>(IOMallocType(PfReadImport));
+    if (!import) {returnImport(most, true); return ENOMEM;}
+    import->refs = 1;
+    import->payload = bytes;
+    import->cost = most;
+    constexpr uint64_t kPieceBytes = kPieceBlocks * PF_IOVA_BLOCK;
+    Piece **end = &import->first;
+    int rc = 0;
+    for (uint64_t done = 0; !rc && done < bytes; done += kPieceBytes) {
+        if (stop && stop()) {rc = EINTR; break;}
+        const uint64_t left = bytes - done;
+        rc = import->addPiece(task, address + done, left < kPieceBytes ? left : kPieceBytes, end);
+        if (!rc) end = &(*end)->next;
+    }
+    if (rc) {import->destroy(true); return rc;}
+    if (import->contiguous) {
+        import->cost -= import->contiguous * kPage;
+        returnImport(import->contiguous * kPage, false);
+    }
+    *out = import;
+    return 0;
+}
+
+// Links the piece first: destroy() undoes whatever part of it was done.
+__attribute__((noinline)) int PfReadImport::addPiece(task_t task, uint64_t address, uint64_t bytes, Piece **end) {
+    Piece *const piece = static_cast<Piece *>(IOMallocType(Piece));
+    if (!piece) return ENOMEM;
+    *end = piece;
+    piece->bytes = bytes;
+    // kIODirectionOut: the pages are only read. The VM then asks for a readable range, not a writable one, copies nothing and marks
+    // no page dirty. kIOMemoryPersistent keeps the pages' object when the caller unmaps its range.
+    IOMemoryDescriptor *const pages = IOMemoryDescriptor::withAddressRange(
+        address, bytes, static_cast<IOOptionBits>(kIODirectionOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone) |
+                            static_cast<IOOptionBits>(kIOMemoryPersistent), task);
+    if (!pages) return EFAULT;
+    if (pages->getLength() != bytes || pages->prepare(kIODirectionOut) != kIOReturnSuccess) {
+        pages->release();
+        return EFAULT;
+    }
+    piece->pages = pages;
+    const int rc = findBlocks(piece);
+    return rc ? rc : fillTables(piece);
+}
+
+// Checks every page, and makes a block entry of each 2 MiB that is contiguous and aligned in memory.
+__attribute__((noinline)) int PfReadImport::findBlocks(Piece *piece) {
+    constexpr uint64_t kBlockMask = PF_IOVA_BLOCK - 1;
+    for (uint64_t offset = 0; offset < piece->bytes;) {
+        IOByteCount segment = 0;
+        const uint64_t pa = piece->pages->getPhysicalSegment(offset, &segment, kIOMemoryMapperNone);
+        if (!pa || (pa & (kPage - 1)) || segment < kPage) return EFAULT;
+        const uint64_t left = piece->bytes - offset, run = segment < left ? segment & ~(kPage - 1) : left;
+        // phystokv, for the cache, requires a linear mapping. Only RAM has one, so no device can be imported.
+        for (uint64_t at = 0; at < run; at += kPage) if (!pianoram::linearMapped(pa + at)) return EFAULT;
+        for (uint64_t at = (offset + kBlockMask) & ~kBlockMask; at + PF_IOVA_BLOCK <= offset + run; at += PF_IOVA_BLOCK) {
+            if ((pa + (at - offset)) & kBlockMask) break;      // the whole run has this misalignment
+            piece->entries[at / PF_IOVA_BLOCK] = fastrpcsmmu::readOnlyBlock(pa + (at - offset));
+            ++contiguous;
+        }
+        offset += run;
+    }
+    return 0;
+}
+
+// The level-3 tables of the other blocks, and the one clean of the pages.
+__attribute__((noinline)) int PfReadImport::fillTables(Piece *piece) {
+    const uint32_t blocks = pf_iova_blocks(piece->bytes);
+    uint32_t count = 0, next = 0;
+    for (uint32_t b = 0; b < blocks; ++b) count += !piece->entries[b];
+    if (count && !(piece->tables = ::tablePages(count))) return ENOMEM;
+    tablePageCount += count;
+    uint64_t *const leaves = count ? static_cast<uint64_t *>(piece->tables->getBytesNoCopy()) : nullptr;
+    for (uint32_t b = 0; b < blocks; ++b) {
+        const uint64_t from = b * PF_IOVA_BLOCK, left = piece->bytes - from, bytes = left < PF_IOVA_BLOCK ? left : PF_IOVA_BLOCK;
+        if (const uint64_t pa = piece->entries[b] & fastrpcsmmu::kOutMask) {
+            maintainPages(bytes / kPage, PfCacheOp::Clean, [pa](uint64_t page) {return pa + page * kPage;});
+            continue;
+        }
+        uint64_t *const leaf = leaves + next * (kPage / sizeof *leaves);
+        for (uint64_t offset = 0; offset < bytes;) {
+            IOByteCount run = 0;
+            uint64_t pa = piece->pages->getPhysicalSegment(from + offset, &run, kIOMemoryMapperNone);
+            for (; run >= kPage && offset < bytes; run -= kPage, pa += kPage, offset += kPage)
+                leaf[offset / kPage] = fastrpcsmmu::readOnlyPage(pa);
+        }
+        maintainPages(bytes / kPage, PfCacheOp::Clean, [leaf](uint64_t page) {return leaf[page] & fastrpcsmmu::kOutMask;});
+        piece->entries[b] = fastrpcsmmu::tableEntry(pagePa(piece->tables, next++ * kPage));
+    }
+    if (count) cleanTable(leaves, count * kPage);
+    return 0;
+}
+
+void PfReadImport::copyEntries(uint64_t *to, uint64_t block, uint32_t blocks) const {
+    const Piece *piece = first;
+    for (; block >= kPieceBlocks; block -= kPieceBlocks) piece = piece->next;
+    for (uint32_t i = 0; i < blocks; ++i, ++block) {
+        if (block == kPieceBlocks) {piece = piece->next; block = 0;}
+        to[i] = piece->entries[block];
+    }
+}
+
+addr64_t PfReadImport::physical(uint64_t offset, IOByteCount *length) const {
+    const Piece *piece = first;
+    for (; piece && offset >= piece->bytes; piece = piece->next) offset -= piece->bytes;
+    return piece ? piece->pages->getPhysicalSegment(offset, length, kIOMemoryMapperNone) : 0;
+}
+
+void PfReadImport::retain() {__atomic_fetch_add(&refs, 1u, __ATOMIC_RELAXED);}
+void PfReadImport::release() {
+    if (__atomic_sub_fetch(&refs, 1u, __ATOMIC_ACQ_REL) == 0) destroy(false);
+}
+// Nothing to clean or invalidate: no window is left and the DSP never wrote.
+void PfReadImport::destroy(bool failed) {
+    while (Piece *const piece = first) {
+        first = piece->next;
+        if (piece->pages) {
+            piece->pages->complete(kIODirectionOut);
+            piece->pages->release();
+        }
+        if (piece->tables) piece->tables->release();
+        Piece *gone = piece;
+        IOFreeType(gone, Piece);
+    }
+    const uint64_t charged = cost;
+    PfReadImport *gone = this;
+    IOFreeType(gone, PfReadImport);
+    returnImport(charged, failed);
 }
 
 OSDefineMetaClassAndStructors(PfBufferMemory, IOBufferMemoryDescriptor)
@@ -449,6 +617,35 @@ bool PfBufferMemory::initImport(task_t task, uint64_t address, uint64_t bytes) {
     return true;
 }
 
+int PfBufferMemory::window(PfReadImport *from, uint64_t offset, uint64_t bytes, unsigned bank, PfBufferMemory **out) {
+    if (!from || !bytes || ((offset | bytes) & (kPage - 1)) || offset > from->bytes() || bytes > from->bytes() - offset ||
+        bytes > PF_IOVA_BYTES - offset % PF_IOVA_BLOCK || bank >= pf_dma_bank_count()) return EINVAL;
+    if (!chargeBudget(kPage)) return ENOMEM;            // the descriptor's stub: the pages and the tables are the import's
+    PfBufferMemory *memory = new PfBufferMemory;
+    int rc = ENOMEM;
+    if (memory) {
+        memory->bank = bank;
+        rc = memory->initWindow(from, offset, bytes);
+        if (!rc) {*out = memory; return 0;}
+        memory->release();
+    }
+    returnBudget(kPage, true);
+    return rc;
+}
+int PfBufferMemory::initWindow(PfReadImport *from, uint64_t offset, uint64_t bytes) {
+    if (!initWithPhysicalMask(nullptr, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone),
+                              kPage, PF_POOL_ALIGN, 0)) return ENOMEM;
+    const uint64_t lead = offset % PF_IOVA_BLOCK;
+    const uint64_t base = mapWindow(bank, from, offset / PF_IOVA_BLOCK, lead + bytes);
+    if (!base) return ENOSPC;
+    from->retain();
+    source = from;
+    sourceOffset = offset;
+    iova = base + lead;
+    payload = bytes;
+    return 0;
+}
+
 void PfBufferMemory::cleanForDsp() {
     if (imported) maintainImport(tables, payload, PfCacheOp::Clean);
 }
@@ -457,30 +654,41 @@ void PfBufferMemory::invalidateForCpu() {
 }
 
 IOByteCount PfBufferMemory::getLength() const {
-    return imported ? payload : IOBufferMemoryDescriptor::getLength();
+    return imported || source ? payload : IOBufferMemoryDescriptor::getLength();
 }
 addr64_t PfBufferMemory::getPhysicalSegment(IOByteCount offset, IOByteCount *length, IOOptionBits options) {
-    if (!imported) return IOBufferMemoryDescriptor::getPhysicalSegment(offset, length, options);
+    if (!imported && !source) return IOBufferMemoryDescriptor::getPhysicalSegment(offset, length, options);
     if (offset >= payload) return 0;
+    if (source) {
+        IOByteCount run = 0;
+        const addr64_t pa = source->physical(sourceOffset + offset, &run);
+        if (length) *length = run < payload - offset ? run : payload - offset;
+        return pa;
+    }
     return imported->getPhysicalSegment(offset, length, options);
 }
 vm_size_t PfBufferMemory::getCapacity() const {
-    return imported ? payload : IOBufferMemoryDescriptor::getCapacity();
+    return imported || source ? payload : IOBufferMemoryDescriptor::getCapacity();
 }
 void *PfBufferMemory::getBytesNoCopy() {
-    return imported ? nullptr : IOBufferMemoryDescriptor::getBytesNoCopy();
+    return imported || source ? nullptr : IOBufferMemoryDescriptor::getBytesNoCopy();
 }
 
 void PfBufferMemory::free() {
     // The translation goes first, and only once the SMMU confirmed it is gone may a caller's pages be unwired and
     // released (imported) or the driver's pages completed. An unconfirmed unmap keeps everything wired.
-    if (iova && !unmapBlocks(bank, iova, payload)) {
+    const uint64_t lead = iova % PF_IOVA_BLOCK;         // only a window starts inside a block
+    if (iova && !unmapBlocks(bank, iova - lead, lead + payload)) {
         IOLog("PianoFastrpc: buffer at %#llx (bank %u): the SMMU did not confirm the unmap, memory retained\n",
               (unsigned long long)iova, bank);
         pf_dma_unconfirmed();
         return;
     }
-    const uint64_t cost = pf_dma_buffer_bytes(payload, imported != nullptr);
+    const uint64_t cost = source ? kPage : pf_dma_buffer_bytes(payload, imported != nullptr);
+    if (source) {
+        source->release();
+        source = nullptr;
+    }
     if (imported) {
         // A previous reply already returned ownership. Keep any subsequent CPU stores on this final invalidate.
         maintainImport(tables, payload, PfCacheOp::CleanInvalidate);

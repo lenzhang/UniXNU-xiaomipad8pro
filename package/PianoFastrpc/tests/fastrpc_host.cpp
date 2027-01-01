@@ -1049,6 +1049,8 @@ void pf_dma_unconfirmed()
 }
 struct DmaState {
     size_t objects = dmashim::objects.size(), wired = dmashim::wired.size(), tables = dmashim::smmu.dram.size();
+    size_t runs = dmashim::wiredRuns.size(), sources = dmashim::sources;
+    int allocations = dmashim::allocations;
     uint64_t bytes = pf_dma_facts().bytes;
     unsigned blocks = pf_dma_facts().blocks;
     bool operator==(const DmaState &) const = default;
@@ -1058,7 +1060,7 @@ static bool dma_reads_whole(PfBufferMemory *b, uint16_t sid = PF_STREAM_PRIMARY)
 {
     for (uint64_t o = 0; o < b->bytes(); o += 4096) {
         const uint64_t pa = dmashim::smmu.access(sid, b->dsp() + o);
-        if (!pa || pa != b->getPhysicalSegment(o, nullptr, 0) || !dmashim::wired.count(pa)) return false;
+        if (!pa || pa != b->getPhysicalSegment(o, nullptr, 0) || !dmashim::isWired(pa)) return false;
     }
     return true;
 }
@@ -1103,7 +1105,7 @@ static void dma_run()
         CHECK(dma_reads_whole(arena));
         facts = pf_dma_facts();
         pf_dma_state_text(text, sizeof text, &facts);
-        CHECK(!strcmp(text, "dma bytes=51511296 high=51511296 limit=18537897984 failed=0 no_address=0 maps=2 unmaps=0 blocks=25\n"
+        CHECK(!strcmp(text, "dma bytes=51511296 high=51511296 limit=18537897984 failed=0 no_address=0 maps=2 unmaps=0 blocks=25 read_only=0\n"
                             "smmu bank=81 banks=10 faults=0 fsr=0 fsynr0=0 fault_address=0\n"));
         a->retain();                                         // a CPU mapping outlives the handle
         a->release();
@@ -1217,7 +1219,7 @@ static void dma_run()
         facts = pf_dma_facts();
         CHECK(facts.failed == 2 && facts.no_address == 2 && facts.maps == 56 && facts.unmaps == 0);
         pf_dma_state_text(text, sizeof text, &facts);
-        CHECK(!strncmp(text, "dma bytes=3724668928 high=3791908864 limit=18537897984 failed=2 no_address=2 maps=56 unmaps=0 blocks=1773\n", 106));
+        CHECK(!strncmp(text, "dma bytes=3724668928 high=3791908864 limit=18537897984 failed=2 no_address=2 maps=56 unmaps=0 blocks=1773 read_only=0\n", 118));
         for (PfBufferMemory *b : all) CHECK(b->iova >= PF_IOVA_BASE && b->iova + b->bytes() <= PF_IOVA_END);
         CHECK(dma_reads_whole(arena) && dma_reads_whole(all.front()) && dma_reads_whole(all.back()));
         const uint64_t run = all[3]->iova;
@@ -1659,8 +1661,286 @@ static void dma_wired_limit()
     }
 }
 
+// ---- read-only imports: many GB wired and tabled once, windows of them as level-2 entries only ----
+static void dma_read_import()
+{
+    using namespace fastrpcsmmu;
+    using dmashim::Layout;
+    SmmuModel &m = dmashim::smmu;
+    constexpr uint64_t kAddress = 0x7000000000, kBlock = PF_IOVA_BLOCK;
+    uint16_t st[PF_CB_STREAMS];
+    const unsigned nst = pf_compute_cb_streams(pf_compute_cb(2), st);
+    const auto import = [](uint64_t bytes, PfReadImport **out, bool (*stop)() = nullptr) {
+        *out = nullptr;
+        return PfReadImport::make(dmashim::task, kAddress, bytes, stop, out);
+    };
+    const auto window = [](PfReadImport *from, uint64_t offset, uint64_t bytes, unsigned bank = 2) {
+        PfBufferMemory *out = nullptr;
+        const int rc = PfBufferMemory::window(from, offset, bytes, bank, &out);
+        CHECK_EQ(rc == 0, out != nullptr);
+        return out;
+    };
+    // Every page reads through every stream of the bank, and no store goes through, with a cold TLB and a warm one.
+    const auto readsOnly = [&](PfBufferMemory *w) {
+        if (!w || !dma_reads_whole(w, st[0])) return false;
+        for (unsigned k = 0; k < nst; ++k)
+            if (!m.access(st[k], w->dsp()) || m.access(st[k], w->dsp(), true) || m.access(st[k], w->dsp() + w->bytes() - 1, true))
+                return false;
+        return true;
+    };
+    dma_start();
+    CHECK_EQ(pf_dma_start(), 0);
+    const DmaState base;
+
+    // The entries: no stores, no instruction fetch, otherwise the word of every other page.
+    CHECK_EQ(readOnlyPage(0x8a0a62000), pageEntry(0x8a0a62000) | 1ull << 7 | 1ull << 53 | 1ull << 54);
+    CHECK_EQ(readOnlyBlock(0x8a0a00000) & 3, 1);
+
+    {   // a read-only mapping: the old import still refuses it, the new one takes it
+        constexpr uint64_t bytes = 2 * kBlock + 3 * kPage;
+        dmashim::readOnlyRange = true;
+        CHECK(!PfBufferMemory::import(dmashim::task, kAddress, bytes, 2));
+        CHECK(DmaState{} == base);
+        std::vector<uintptr_t> lines;
+        dmashim::atCacheLine = [&](PfCacheOp op, uintptr_t at) {CHECK(op == PfCacheOp::Clean); lines.push_back(at);};
+        PfReadImport *im = nullptr;
+        CHECK_EQ(import(bytes, &im), 0);
+        dmashim::readOnlyRange = false;
+        CHECK(im != nullptr);
+        if (!im) return;
+        std::vector<uintptr_t> aliases;                 // each line of each page, once
+        for (uint64_t o = 0; o < bytes; o += 64) aliases.push_back(phystokv(im->physical(o & ~0xfffull, nullptr)) + (o & 0xfff));
+        CHECK(lines == aliases);
+        CHECK_EQ(im->largeBlocks(), 0);
+        CHECK_EQ(im->tablePages(), 3);
+        PfDmaFacts facts = pf_dma_facts();
+        CHECK_EQ(facts.read_only, bytes + 3 * kPage + kPage);   // the pages, a table per block, the level-2 entries
+        CHECK_EQ(facts.bytes, base.bytes + facts.read_only);
+        CHECK(facts.blocks == 0 && facts.maps == 0);            // no address is taken
+        const DmaState held;
+        // Mapping and unmapping it: no cache work, no wiring, one page of budget, and everything back each time.
+        lines.clear();
+        const unsigned prepares = dmashim::prepares, barriers = dmashim::barriers;
+        for (int round = 0; round < 100; ++round) {
+            PfBufferMemory *w = window(im, 0, bytes);
+            CHECK(w && !w->isImport() && w->shows() == im && !w->getBytesNoCopy());
+            if (!w) return;
+            CHECK_EQ(w->bytes(), bytes);
+            CHECK_EQ(w->getLength(), bytes);
+            CHECK_EQ(w->getCapacity(), bytes);
+            CHECK_EQ(pf_dma_facts().bytes, held.bytes + kPage);
+            CHECK_EQ(pf_dma_facts().blocks, 3);
+            if (round % 50 == 0) CHECK(readsOnly(w));
+            const uint64_t at = w->dsp();
+            CHECK(m.access(st[0], at) != 0);
+            w->cleanForDsp();
+            w->invalidateForCpu();
+            w->release();
+            CHECK_EQ(m.access(st[0], at), 0);           // the warm TLB entry is gone too
+            CHECK(DmaState{} == held);
+        }
+        CHECK(lines.empty());
+        CHECK(dmashim::prepares == prepares && dmashim::barriers == barriers);
+        // A window inside a block: page offsets, and the addresses of whole blocks back at the end.
+        PfBufferMemory *w = window(im, kBlock - 2 * kPage, 5 * kPage, 7);
+        CHECK(w && w->iova % kBlock == kBlock - 2 * kPage);
+        if (w) {
+            uint16_t other[PF_CB_STREAMS];
+            pf_compute_cb_streams(pf_compute_cb(7), other);
+            CHECK(dma_reads_whole(w, other[0]));
+            CHECK_EQ(m.access(other[0], w->dsp()), im->physical(kBlock - 2 * kPage, nullptr));
+            CHECK_EQ(m.access(st[0], w->dsp()), 0);     // another client's bank has nothing there
+            IOByteCount run = 0;
+            w->getPhysicalSegment(4 * kPage, &run);
+            CHECK(run && run <= kPage);                 // not past the window
+            CHECK_EQ(w->getPhysicalSegment(5 * kPage, &run), 0);
+            CHECK_EQ(pf_dma_facts().blocks, 2);
+            w->release();
+        }
+        CHECK(DmaState{} == held);
+        // The client lets the import go while a call still uses a window: wired until the window's fence, then unwired.
+        PfBufferMemory *a = window(im, 0, kBlock), *b = window(im, kBlock, kBlock);
+        CHECK(a && b && a->iova != b->iova);
+        const unsigned completes = dmashim::completes;
+        im->release();
+        CHECK_EQ(dmashim::completes, completes);
+        CHECK(readsOnly(a) && readsOnly(b));
+        a->release();
+        CHECK_EQ(dmashim::completes, completes);
+        CHECK(readsOnly(b));
+        const uint64_t last = b->dsp();
+        dmashim::atComplete = [&] {CHECK_EQ(m.access(st[0], last), 0);};
+        b->release();
+        dmashim::atComplete = nullptr;
+        dmashim::atCacheLine = nullptr;
+        CHECK_EQ(dmashim::completes, completes + 1);
+        CHECK(DmaState{} == base);
+    }
+    {   // contiguous, aligned memory becomes block entries; the same memory one page off does not
+        constexpr uint64_t bytes = 5 * kBlock + kPage;
+        for (const Layout layout : {Layout::Mixed, Layout::Misaligned}) {
+            dmashim::layout = layout;
+            PfReadImport *im = nullptr;
+            CHECK_EQ(import(bytes, &im), 0);
+            if (!im) return;
+            const unsigned large = layout == Layout::Mixed ? 3 : 0;
+            CHECK_EQ(im->largeBlocks(), large);
+            CHECK_EQ(im->tablePages(), 6 - large);
+            CHECK_EQ(pf_dma_facts().read_only, pf_dma_read_import_bytes(bytes, 6 - large));
+            for (const uint64_t offset : {uint64_t(0), uint64_t(kPage), kBlock + 5 * kPage}) {
+                PfBufferMemory *w = window(im, offset, bytes - offset);
+                CHECK(readsOnly(w));
+                if (w) w->release();
+            }
+            im->release();
+            CHECK(DmaState{} == base);
+        }
+    }
+    {   // more than the DSP's whole address space and more than 32 bits of bytes, several pieces
+        constexpr uint64_t bytes = (4ull << 30) + 3 * kBlock, part = 520ull << 20;
+        dmashim::layout = Layout::Contiguous;
+        PfReadImport *im = nullptr;
+        CHECK_EQ(import(bytes, &im), 0);
+        if (!im) return;
+        CHECK_EQ(im->bytes(), bytes);
+        CHECK_EQ(im->largeBlocks(), 2051);
+        CHECK_EQ(im->tablePages(), 0);
+        CHECK_EQ(dmashim::sources, base.sources + 17);                 // 256 MiB each, and the rest
+        const DmaState held;
+        PfBufferMemory *w[3] = {window(im, 0, part), window(im, bytes - part, part), window(im, (1ull << 30) - kPage, part)};
+        for (const PfBufferMemory *each : w) if (!each) return;
+        const uint64_t offsets[3] = {0, bytes - part, (1ull << 30) - kPage};
+        for (unsigned i = 0; i < 3; ++i)
+            for (const uint64_t o : std::initializer_list<uint64_t>{0, part / 2, (256ull << 20) - kPage, 256ull << 20, part - kPage}) {
+                CHECK_EQ(m.access(st[0], w[i]->dsp() + o), im->physical(offsets[i] + o, nullptr));
+                CHECK_EQ(m.access(st[0], w[i]->dsp() + o, true), 0);
+            }
+        PfBufferMemory *none = nullptr;
+        CHECK_S(PfBufferMemory::window(im, 0, 3ull << 30, 2, &none), ENOSPC);   // 3.5 GiB less the three
+        CHECK_S(PfBufferMemory::window(im, 0, PF_IOVA_BYTES + kPage, 2, &none), EINVAL);
+        CHECK_S(PfBufferMemory::window(im, kPage, PF_IOVA_BYTES, 2, &none), EINVAL);
+        CHECK_S(PfBufferMemory::window(im, bytes, kPage, 2, &none), EINVAL);
+        CHECK_S(PfBufferMemory::window(im, bytes - kPage, 2 * kPage, 2, &none), EINVAL);
+        CHECK_S(PfBufferMemory::window(im, ~0xfffull, 2 * kPage, 2, &none), EINVAL);
+        CHECK_S(PfBufferMemory::window(im, 1, kPage, 2, &none), EINVAL);
+        CHECK_S(PfBufferMemory::window(im, 0, 0, 2, &none), EINVAL);
+        CHECK_S(PfBufferMemory::window(im, 0, kPage, PF_CLIENTS, &none), EINVAL);
+        CHECK(!none);
+        for (PfBufferMemory *each : w) each->release();
+        PfBufferMemory *whole = window(im, 0, PF_IOVA_BYTES);
+        CHECK(whole && whole->iova == PF_IOVA_BASE);
+        if (whole) whole->release();
+        CHECK(DmaState{} == held);
+        im->release();
+        CHECK(DmaState{} == base);
+        // The caller dies while the third piece is next: the first two go back.
+        static int asked;
+        asked = 0;
+        const unsigned completes = dmashim::completes;
+        CHECK_S(import(bytes, &im, [] {return ++asked == 3;}), EINTR);
+        CHECK_EQ(dmashim::completes, completes + 2);
+        CHECK(!im && DmaState{} == base);
+    }
+    {   // every step fails once, of the import and of the window
+        dmashim::layout = Layout::Mixed;
+        for (int step = 1, done = 0; !done; ++step) {
+            PfReadImport *im = nullptr;
+            dmashim::failIn = step;
+            const int rc = import((256ull << 20) + 2 * kBlock, &im);
+            done = dmashim::failIn != 0;
+            dmashim::failIn = 0;
+            CHECK_EQ(rc == 0, done);
+            CHECK(rc == 0 || rc == ENOMEM || rc == EFAULT);
+            if (done) CHECK(step > 6);
+            if (im) im->release();
+            CHECK(DmaState{} == base);
+        }
+        PfReadImport *im = nullptr;
+        CHECK_EQ(import(kBlock, &im), 0);
+        if (!im) return;
+        const DmaState held;
+        for (int step = 1, done = 0; !done; ++step) {
+            dmashim::failIn = step;
+            PfBufferMemory *w = nullptr;
+            const int rc = PfBufferMemory::window(im, 0, kBlock, 2, &w);
+            done = dmashim::failIn != 0;
+            dmashim::failIn = 0;
+            CHECK_S(rc, done ? 0 : ENOMEM);
+            if (w) w->release();
+            CHECK(DmaState{} == held);
+        }
+        im->release();
+    }
+    dmashim::layout = Layout::Scattered;
+    PfReadImport *im = nullptr;
+    dmashim::noAlias = true;                            // not RAM: a device's registers in the caller's map
+    CHECK_S(import(kBlock, &im), EFAULT);
+    dmashim::noAlias = false;
+    CHECK_S(PfReadImport::make(dmashim::task, kAddress + 1, kBlock, nullptr, &im), EINVAL);
+    CHECK_S(PfReadImport::make(dmashim::task, 0, kBlock, nullptr, &im), EINVAL);
+    CHECK_S(PfReadImport::make(nullptr, kAddress, kBlock, nullptr, &im), EINVAL);
+    CHECK_S(PfReadImport::make(dmashim::task, ~0xfffull, 2 * kPage, nullptr, &im), EINVAL);
+    CHECK_S(import(kBlock + 1, &im), EINVAL);
+    CHECK_S(import(0, &im), EINVAL);
+    CHECK_S(import(~0xfffull, &im), EINVAL);
+    CHECK_S(import(1ull << 40, &im), ENOMEM);           // over the budget: nothing is even tried
+    CHECK(!im && DmaState{} == base);
+
+    // The SMMU does not confirm an unmap: the whole import stays wired, for its pages could still be read.
+    CHECK_EQ(import(2 * kBlock, &im), 0);
+    PfBufferMemory *w = im ? window(im, 0, kBlock) : nullptr;
+    if (!w) return;
+    const uint64_t at = w->dsp(), pa = m.access(st[0], at);
+    const DmaState held;
+    const unsigned completes = dmashim::completes, unconfirmed = dmashim::unconfirmed;
+    m.syncs = false;
+    w->release();
+    im->release();
+    m.syncs = true;
+    CHECK_EQ(dmashim::unconfirmed, unconfirmed + 1);
+    CHECK_EQ(dmashim::completes, completes);
+    CHECK(DmaState{} == held);
+    CHECK(pa && m.access(st[0], at) == pa);
+    CHECK_EQ(dmashim::errors, 0);
+}
+
 static void dma_budget()
 {
+    {   // a file of 18.6 GB on the 24 GB tablet: 36 MB of tables, and the rest of the driver keeps its own limit
+        PfDmaBudget b{};
+        constexpr uint64_t file = 18600001536ull;
+        static_assert(file % 4096 == 0);
+        pf_dma_budget_init(&b, 24717201408ull);
+        CHECK_EQ(pf_import_blocks(file), 8870);
+        const uint64_t cost = pf_dma_read_import_bytes(file, 8870);
+        CHECK_EQ(cost, file + 8870 * 4096 + 18 * 4096);
+        CHECK_EQ(pf_dma_read_import_bytes(file, 0), file + 18 * 4096);
+        CHECK(!pf_dma_budget_charge(&b, cost));         // as an ordinary buffer it is over the limit, as before
+        CHECK(pf_dma_budget_charge_import(&b, cost));
+        CHECK_EQ(b.used, cost);
+        CHECK_EQ(b.total, (24717201408ull - (4ull << 30)) & ~0xfffull);
+        CHECK(!pf_dma_budget_charge_import(&b, b.total - b.used + 4096));
+        const uint64_t left = b.total - b.used;
+        CHECK(left > 1700ull << 20);                    // the arenas, windows and buffers beside it
+        CHECK(pf_dma_budget_charge(&b, left));
+        CHECK(!pf_dma_budget_charge(&b, 4096));
+        CHECK_EQ(b.high_water, b.total);
+        pf_dma_budget_return_import(&b, cost);
+        CHECK(b.used == left && b.imported == 0);
+        CHECK(pf_dma_budget_charge(&b, b.limit - left));
+        CHECK(!pf_dma_budget_charge(&b, 4096));         // no import: the old limit, to the page
+        CHECK(pf_dma_budget_charge_import(&b, b.total - b.limit));
+        CHECK(!pf_dma_budget_charge_import(&b, 4096));
+        for (const uint64_t ram : {0ull, 4ull << 30, 8ull << 30, 16ull << 30}) {
+            pf_dma_budget_init(&b, ram);
+            CHECK_EQ(b.total, ram > 4ull << 30 ? ram - (4ull << 30) : 0);
+            CHECK(b.total >= b.limit);
+        }
+        CHECK_EQ(pf_dma_read_import_bytes(0, 0), 0);
+        CHECK_EQ(pf_dma_read_import_bytes(4097, 0), 0);
+        CHECK_EQ(pf_dma_read_import_bytes(4096, 2), 0);
+        CHECK_EQ(pf_dma_read_import_bytes(~0xfffull, 0), 0);
+    }
     PfDmaBudget budget{};
     pf_dma_budget_init(&budget, 24717201408ull);        // pad2's hw.memsize
     CHECK_EQ(budget.limit, (24717201408ull * 3 / 4) & ~(uint64_t)(PF_POOL_ALIGN - 1));
@@ -3923,6 +4203,7 @@ int main(int argc, char **argv)
     dma_run();
     dma_banks_run();
     dma_import();
+    dma_read_import();
     dma_wired_limit();
     dma_pool();
     dma_copies();

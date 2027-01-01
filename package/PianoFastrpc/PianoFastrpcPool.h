@@ -46,14 +46,25 @@ uint64_t pf_dma_allocation_bytes(uint64_t bytes);
 /* Whole-page payload plus one leaf per occupied block and the wired descriptor stub for imports.
  * Zero for an empty payload or one that cannot fit in a bank. */
 uint64_t pf_dma_buffer_bytes(uint64_t payload, int imported);
+/* A read-only import: the whole pages, its level-3 tables (one page per 2 MiB that is not one block entry) and its level-2
+ * entries. Any 64-bit payload of whole pages: it takes no addresses. 0: empty, not whole pages, or it wraps. */
+uint64_t pf_dma_read_import_bytes(uint64_t payload, uint64_t tables);
+static inline uint64_t pf_import_blocks(uint64_t bytes) {return bytes / PF_IOVA_BLOCK + !!(bytes % PF_IOVA_BLOCK);}
 typedef struct {
     uint64_t limit, used, high_water;
+    uint64_t total;                        /* the limit of used, read-only imports included */
+    uint64_t imported;                     /* of used: read-only imports */
 } PfDmaBudget;
 /* One budget for all wired DSP memory, including bank roots, buffers with their leaf tables and orphaned CPU
- * mappings. Caller holds the lock of PianoFastrpcDma.cpp. */
+ * mappings. Caller holds the lock of PianoFastrpcDma.cpp.
+ * limit holds for everything but read-only imports, as before they existed. Those are pages of a file that its owner has
+ * normally wired already, so they may also use the rest up to total, all managed RAM but 4 GiB: a file of 18.6 GB fits a
+ * 24 GB tablet, and what the OS keeps is the same 4 GiB as on a 16 GB one. */
 void pf_dma_budget_init(PfDmaBudget *budget, uint64_t managed_bytes);
 int pf_dma_budget_charge(PfDmaBudget *budget, uint64_t bytes);
 void pf_dma_budget_return(PfDmaBudget *budget, uint64_t bytes);
+int pf_dma_budget_charge_import(PfDmaBudget *budget, uint64_t bytes);
+void pf_dma_budget_return_import(PfDmaBudget *budget, uint64_t bytes);
 
 /* Align only the WC side. The other operand can be unaligned. The caller
  * issues the DMA barrier at handoff, after batching all copies/zeroes. */

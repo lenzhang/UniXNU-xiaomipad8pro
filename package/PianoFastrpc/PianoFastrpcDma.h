@@ -26,6 +26,42 @@ PfDmaFacts pf_dma_facts();
 // The driver's: the SMMU did not confirm that a buffer's translation is gone. No lock is held.
 void pf_dma_unconfirmed();
 
+// A caller's range that the DSP may only read (the blocks of a model file): its pages wired for reading, which is all that a
+// read-only mapping allows, and the level-2 entries that map them, read-only and not executable. It belongs to no bank and takes
+// no DSP addresses, so its size is limited by the budget alone. A window (PfBufferMemory::window) copies a span of the entries into a
+// bank. The CPU's caches are cleaned here once: the DSP cannot write these pages, and the CPU must not while they are imported.
+// The client and every window hold a reference; the pages are unwired after the last one, so after every window's SMMU fence.
+class PfReadImport {
+    // One wiring call and one look at the caller's death per piece. IOMemoryDescriptor keeps 8 bytes per page in ONE allocation,
+    // 36 MB for a file of 18.6 GB; for a piece it is 512 KiB.
+    static constexpr uint32_t kPieceBlocks = 128;
+    struct Piece {
+        Piece *next;
+        IOMemoryDescriptor *pages;             // retained and prepared
+        IOBufferMemoryDescriptor *tables;      // a level-3 page per block that is not one contiguous, aligned 2 MiB. Or null
+        uint64_t bytes;
+        uint64_t entries[kPieceBlocks];        // level 2
+    };
+    Piece *first;
+    uint64_t payload, cost;
+    uint32_t refs, contiguous, tablePageCount;
+    int addPiece(task_t task, uint64_t address, uint64_t bytes, Piece **end);
+    int findBlocks(Piece *piece);
+    int fillTables(Piece *piece);
+    void destroy(bool failed);
+public:
+    // [address, address + bytes) of task, whole 4 KiB pages. stop: asked between pieces; true ends the work with EINTR. 0 or an
+    // errno: EINVAL, ENOMEM (the budget, or no memory for the tables), EFAULT (not a readable range, or a page could not be read).
+    static int make(task_t task, uint64_t address, uint64_t bytes, bool (*stop)(), PfReadImport **out);
+    uint64_t bytes() const {return payload;}
+    uint32_t largeBlocks() const {return contiguous;}
+    uint32_t tablePages() const {return tablePageCount;}
+    void copyEntries(uint64_t *to, uint64_t block, uint32_t blocks) const;
+    addr64_t physical(uint64_t offset, IOByteCount *length) const;
+    void retain();
+    void release();
+};
+
 // One DSP buffer: its wired pages (or a caller's imported, wired pages), its level-3 tables, its address and its budget
 // charge. The table slot, every invoke that uses the buffer and every CPU mapping hold a reference, so all four go back
 // together at the last one. bank is the compute-cb index (0..PF_CLIENTS-1); dsp() is (cb reg << 32) | iova.
@@ -33,10 +69,13 @@ class PfBufferMemory : public IOBufferMemoryDescriptor {
     OSDeclareDefaultStructors(PfBufferMemory)
     IOBufferMemoryDescriptor *tables = nullptr;
     IOMemoryDescriptor *imported = nullptr;   // retained and prepared; complete()d only after the SMMU fence
+    PfReadImport *source = nullptr;           // a window: the import it shows, retained until after the SMMU fence
+    uint64_t sourceOffset = 0;
     uint64_t payload = 0;                  // mapped bytes only, excluding tables and any import stub
     bool wired = false;
     bool initDma(uint64_t bytes, bool kernelView);
     bool initImport(task_t task, uint64_t address, uint64_t bytes);
+    int initWindow(PfReadImport *from, uint64_t offset, uint64_t bytes);
 public:
     uint64_t iova = 0;
     unsigned bank = 0;
@@ -50,6 +89,12 @@ public:
     // buffer is their single owner in the budget charge (charged once, returned once on free; kept on an unconfirmed
     // unmap) and never frees them itself.
     static PfBufferMemory *import(task_t task, uint64_t address, uint64_t bytes, unsigned bank = 0);
+    // [offset, offset + bytes) of an import at an address of bank: level-2 entries only. The addresses go back at the last
+    // reference, as every buffer's. Offset and length are whole 4 KiB pages; the table works in 2 MiB blocks, so the DSP can also
+    // read the rest of the first and the last block when that belongs to the import. 0 or an errno: EINVAL, ENOMEM, ENOSPC (no run
+    // of addresses is free).
+    static int window(PfReadImport *from, uint64_t offset, uint64_t bytes, unsigned bank, PfBufferMemory **out);
+    const PfReadImport *shows() const {return source;}
     // Full-page ownership transfers. The DSP may write even a nominal input. WC allocations need only dmaBarrier().
     bool isImport() const {return imported != nullptr;}
     void cleanForDsp();

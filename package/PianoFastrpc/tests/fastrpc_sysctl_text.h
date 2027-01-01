@@ -122,6 +122,7 @@ static inline int pf_transport_state_text(char *out, size_t capacity, unsigned r
 typedef struct {
     uint64_t bytes, high, limit;
     uint64_t failed, no_address, maps, unmaps, faults, fault_address;
+    uint64_t read_only;                    /* of bytes: read-only imports with their tables. They may pass limit (PfDmaBudget) */
     unsigned blocks, bank, banks, fsr, fsynr0;
     unsigned translating;                  /* the compute banks are ours and on */
 } PfDmaFacts;
@@ -130,11 +131,13 @@ typedef struct {
 static inline int pf_dma_state_text(char *out, size_t capacity, const PfDmaFacts *f) {
     if (!f->translating) return snprintf(out, capacity, "dma off\n");
     return snprintf(out, capacity,
-             "dma bytes=%llu high=%llu limit=%llu failed=%llu no_address=%llu maps=%llu unmaps=%llu blocks=%u\n"
+             "dma bytes=%llu high=%llu limit=%llu failed=%llu no_address=%llu maps=%llu unmaps=%llu blocks=%u "
+             "read_only=%llu\n"
              "smmu bank=%u banks=%u faults=%llu fsr=%#x fsynr0=%#x fault_address=%#llx\n",
              (unsigned long long)f->bytes, (unsigned long long)f->high, (unsigned long long)f->limit,
              (unsigned long long)f->failed, (unsigned long long)f->no_address,
              (unsigned long long)f->maps, (unsigned long long)f->unmaps, f->blocks,
+             (unsigned long long)f->read_only,
              f->bank, f->banks, (unsigned long long)f->faults, f->fsr, f->fsynr0, (unsigned long long)f->fault_address);
 }
 

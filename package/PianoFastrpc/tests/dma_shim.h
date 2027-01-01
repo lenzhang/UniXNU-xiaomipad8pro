@@ -12,7 +12,9 @@
 #include <set>
 #include <stdarg.h>
 #include <stdint.h>
+#include <algorithm>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string>
 #include <string.h>
 #include <strings.h>
@@ -31,7 +33,7 @@ struct SmmuModel {
     bool syncs = true;
     uint32_t sctlrBits = ~(1u << 12);                // what a bank's SCTLR keeps; ASIDPNE is dropped, as on the tablet
     std::map<uint64_t, std::vector<uint64_t>> dram;  // the table pages as the SMMU sees them, by physical address
-    std::map<uint64_t, uint64_t> tlb;                // bank << 32 | page number -> physical page
+    std::map<uint64_t, uint64_t> tlb;                // bank << 32 | page number -> physical page, bit 0: writable
     std::set<uint32_t> invalidating;                 // invalidations whose sync has not finished
 
     static uint32_t cb(unsigned bank) {return (128 + bank) * 4096;}
@@ -63,7 +65,7 @@ struct SmmuModel {
     }
 
     // One DSP access: the physical address it reaches, 0 when the SMMU terminates it.
-    uint64_t access(uint16_t sid, uint64_t address) {
+    uint64_t access(uint16_t sid, uint64_t address, bool store = false) {
         using namespace fastrpcsmmu;
         const uint32_t iova = uint32_t(address);
         for (unsigned g = 0; g < 127; ++g) {
@@ -77,12 +79,20 @@ struct SmmuModel {
             if ((fsr & kFsrFaults) && !(sctlr & kSctlrHupcf)) return 0;
             const uint64_t key = uint64_t(route) << 32 | iova >> 12;
             const auto hit = tlb.find(key);
-            if (hit != tlb.end()) return hit->second | (iova & 0xfff);
+            const auto reach = [&](uint64_t entry) -> uint64_t {
+                if (!store || (entry & 1)) return (entry & ~0xfffull) | (iova & 0xfff);
+                fsr |= (fsr & kFsrFaults) ? 1u << 31 : 8;    // permission fault
+                reg[at + kFsynr0] = 0x13;                    // WNR
+                reg[at + kFarLo] = iova;
+                return 0;
+            };
+            if (hit != tlb.end()) return reach(hit->second);
             const uint64_t root = reg[at + kTtbr0Lo] | uint64_t(reg[at + kTtbr0Hi] & 0xffff) << 32;
+            bool writable = false;
             const uint64_t pa = walk(root, iova, [&](uint64_t page) -> const uint64_t * {
                 const auto found = dram.find(page);
                 return found == dram.end() ? nullptr : found->second.data();
-            });
+            }, &writable);
             if (!pa) {
                 if (fsr & kFsrFaults) {fsr |= 1u << 31; return 0;}
                 fsr |= 2;                            // translation fault
@@ -91,8 +101,7 @@ struct SmmuModel {
                 reg[at + kFarHi] = uint32_t(address >> 32);
                 return 0;
             }
-            tlb[key] = pa & ~0xfffull;
-            return pa;
+            return reach(tlb[key] = (pa & ~0xfffull) | writable);
         }
         return 0;
     }
@@ -104,7 +113,9 @@ namespace dmashim {
 inline SmmuModel smmu;
 inline std::string log;
 inline std::set<uint64_t> wired;                     // the physical pages that belong to someone
+inline std::map<uint64_t, uint64_t> wiredRuns;       // base -> bytes: a caller's contiguous range, too large to list its pages
 inline std::set<IOBufferMemoryDescriptor *> objects; // the live descriptors
+inline int allocations;                              // live IOMallocType objects
 inline unsigned unconfirmed, errors;                 // pf_dma_unconfirmed() calls; broken rules
 inline int failIn;                                   // the n-th call that can fail does
 inline uint64_t nextCluster;
@@ -118,6 +129,16 @@ inline std::function<void()> atComplete;             // called inside complete()
 inline const void *task = reinterpret_cast<const void *>(0x7400);
 inline bool fails() {return failIn && --failIn == 0;}
 inline void rule(bool kept, const char *what) {if (!kept) {++errors; printf("dma shim: %s\n", what);}}
+inline bool isWired(uint64_t pa) {
+    auto run = wiredRuns.upper_bound(pa);
+    return wired.count(pa) || (run != wiredRuns.begin() && (--run, pa - run->first < run->second));
+}
+// How a caller's pages lie in memory: in runs of four; each even 2 MiB in one aligned piece; in one piece that starts a page
+// after a 2 MiB boundary; or all in one aligned piece.
+enum class Layout {Scattered, Mixed, Misaligned, Contiguous};
+inline Layout layout;
+inline bool readOnlyRange;                           // the caller's mapping cannot be written
+inline uint64_t nextLarge = 0x1000000000;
 // Runs of four pages, in no order.
 inline std::vector<uint64_t> takePages(uint64_t bytes) {
     std::vector<uint64_t> pages;
@@ -135,7 +156,7 @@ typedef uint32_t IODirection;
 typedef uint32_t IOOptionBits, IOReturn;
 typedef const void *task_t;
 struct IOLock {};
-enum {kIODirectionInOut = 3, kIOMemoryPageable = 0x400, kIOMemoryMapperNone = 0x800,
+enum {kIODirectionIn = 1, kIODirectionOut = 2, kIODirectionInOut = 3, kIOMemoryPageable = 0x400, kIOMemoryMapperNone = 0x800,
       kIOMemoryPersistent = 0x80, kIOMapWriteCombineCache = 0x400000};
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnNoMemory = 0xe00002bd;
 inline const int kKernelTask = 0;
@@ -162,7 +183,7 @@ __attribute__((format(printf, 1, 2))) inline void IOLog(const char *format, ...)
 namespace pianoram {
 struct Gate {uint64_t top;};
 inline Gate gate() {return {SmmuModel::kTop};}
-inline bool linearMapped(uint64_t pa) {return !dmashim::noAlias && dmashim::wired.count(pa);}
+inline bool linearMapped(uint64_t pa) {return !dmashim::noAlias && dmashim::isWired(pa);}
 }
 inline void disable_preemption() {
     dmashim::rule(!dmashim::pinned && !dmashim::lockHeld, "cache maintenance under a lock");
@@ -198,18 +219,44 @@ public:
     IOMemoryDescriptor() {++dmashim::sources;}
     virtual ~IOMemoryDescriptor() {
         dmashim::rule(!prepared, "imported pages released prepared");
-        if (!prepared) for (const uint64_t pa : pages) {dmashim::wired.erase(pa); dmashim::smmu.dram.erase(pa);}
+        if (!prepared) drop();
         --dmashim::sources;
+    }
+    uint64_t run = 0;                                // the base of a contiguous range, instead of pages
+    void drop() {
+        for (const uint64_t pa : pages) {dmashim::wired.erase(pa); dmashim::smmu.dram.erase(pa);}
+        dmashim::wiredRuns.erase(run);
+    }
+    void place() {
+        using namespace dmashim;
+        constexpr uint64_t block = 2 << 20;
+        const auto large = [&](uint64_t bytes) {
+            const uint64_t base = nextLarge;
+            nextLarge += (bytes + block - 1) / block * block;
+            return base;
+        };
+        if (layout == Layout::Contiguous) wiredRuns[run = large(length)] = length;
+        else if (layout == Layout::Scattered) pages = takePages(length);
+        else for (uint64_t at = 0; at < length;) {
+            const bool whole = layout == Layout::Misaligned;
+            const uint64_t bytes = whole ? length : std::min<uint64_t>(length - at, block);
+            if (whole || (at / block % 2 == 0 && bytes == block)) {
+                const uint64_t base = whole ? large(bytes + 4096) + 4096 : large(bytes);
+                for (uint64_t o = 0; o < bytes; o += 4096) wired.insert(pages.emplace_back(base + o));
+            } else for (const uint64_t pa : takePages(bytes)) pages.push_back(pa);
+            at += bytes;
+        }
     }
     bool holds() const {return prepared;}
     static IOMemoryDescriptor *withAddressRange(uint64_t user, uint64_t bytes, IODirection dir, task_t task) {
         if (!user || (user & 4095) || !bytes || (bytes & 4095) || !task) return nullptr;
+        if (dmashim::readOnlyRange && (dir & kIODirectionIn)) return nullptr;
         auto *md = new IOMemoryDescriptor;
         md->address = user;
         md->length = bytes;
         md->direction = dir;
         md->persistent = (dir & kIOMemoryPersistent) != 0;
-        md->pages = dmashim::takePages(bytes);
+        md->place();
         return md;
     }
     IOReturn prepare(IODirection dir) {
@@ -222,22 +269,23 @@ public:
     IOReturn complete(IODirection dir) {
         dmashim::rule(prepared && (dir & 3) == (direction & 3), "bad complete");
         if (dmashim::atComplete) dmashim::atComplete();
-        for (const uint64_t pa : pages) {
-            dmashim::wired.erase(pa);
-            dmashim::smmu.dram.erase(pa);
-        }
+        drop();
         prepared = false;
         ++dmashim::completes;
         return kIOReturnSuccess;
     }
     virtual IOByteCount getLength() const {return length;}
-    virtual addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *run, IOOptionBits) {
+    virtual addr64_t getPhysicalSegment(IOByteCount offset, IOByteCount *segment, IOOptionBits) {
         const uint64_t n = offset / 4096;
+        if (run && prepared && offset < length) {
+            if (segment) *segment = length - offset;
+            return run + offset;
+        }
         if (!prepared || n >= pages.size()) return 0;
-        if (run) {
+        if (segment) {
             uint64_t end = n + 1;
             while (end < pages.size() && pages[end] == pages[end - 1] + 4096) ++end;
-            *run = end * 4096 - offset;
+            *segment = end * 4096 - offset;
         }
         return pages[n] + offset % 4096;
     }
@@ -322,6 +370,14 @@ public:
         delete this;
     }
 };
+inline void *dmashim_alloc(size_t bytes) {
+    dmashim::rule(!dmashim::lockHeld, "allocates with the lock held");
+    if (dmashim::fails()) return nullptr;
+    ++dmashim::allocations;
+    return calloc(1, bytes);
+}
+#define IOMallocType(type) dmashim_alloc(sizeof(type))
+#define IOFreeType(object, type) do {type *&erased = object; --dmashim::allocations; free(erased); erased = nullptr;} while (0)
 #define OSDeclareDefaultStructors(name)
 #define OSDefineMetaClassAndStructors(name, super)
 

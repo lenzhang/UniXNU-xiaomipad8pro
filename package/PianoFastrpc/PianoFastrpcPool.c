@@ -59,6 +59,12 @@ uint64_t pf_dma_buffer_bytes(uint64_t payload, int imported) {
     return payload + (pf_iova_blocks(payload) + !!imported) * PF_POOL_ALIGN;
 }
 
+uint64_t pf_dma_read_import_bytes(uint64_t payload, uint64_t tables) {
+    /* 2^48: what the SMMU can put out, far past any RAM, so nothing below wraps. */
+    if (!payload || payload % PF_POOL_ALIGN || payload >> 48 || tables > pf_import_blocks(payload)) return 0;
+    return payload + tables * PF_POOL_ALIGN + pf_dma_allocation_bytes(pf_import_blocks(payload) * sizeof(uint64_t));
+}
+
 void pf_dma_budget_init(PfDmaBudget *budget, uint64_t managed_bytes) {
     /* Across all banks leave at least 4 GiB and at least a quarter of managed RAM to the OS and other
      * clients. That still allows three full 3.5 GiB windows at 16 GiB and five at 24 GiB. Divide before
@@ -66,11 +72,12 @@ void pf_dma_budget_init(PfDmaBudget *budget, uint64_t managed_bytes) {
     const uint64_t reserve = 4ull << 30;
     const uint64_t available = managed_bytes > reserve ? managed_bytes - reserve : 0;
     const uint64_t cap = managed_bytes / 4 * 3;
-    *budget = (PfDmaBudget){(available < cap ? available : cap) & ~(PF_POOL_ALIGN - 1), 0, 0};
+    *budget = (PfDmaBudget){(available < cap ? available : cap) & ~(PF_POOL_ALIGN - 1), 0, 0,
+                            available & ~(PF_POOL_ALIGN - 1), 0};
 }
 
 int pf_dma_budget_charge(PfDmaBudget *budget, uint64_t bytes) {
-    if (bytes > budget->limit - budget->used) return 0;
+    if (bytes > budget->limit - (budget->used - budget->imported) || bytes > budget->total - budget->used) return 0;
     budget->used += bytes;
     if (budget->used > budget->high_water) budget->high_water = budget->used;
     return 1;
@@ -78,6 +85,19 @@ int pf_dma_budget_charge(PfDmaBudget *budget, uint64_t bytes) {
 
 void pf_dma_budget_return(PfDmaBudget *budget, uint64_t bytes) {
     budget->used -= bytes;
+}
+
+int pf_dma_budget_charge_import(PfDmaBudget *budget, uint64_t bytes) {
+    if (bytes > budget->total - budget->used) return 0;
+    budget->used += bytes;
+    budget->imported += bytes;
+    if (budget->used > budget->high_water) budget->high_water = budget->used;
+    return 1;
+}
+
+void pf_dma_budget_return_import(PfDmaBudget *budget, uint64_t bytes) {
+    budget->used -= bytes;
+    budget->imported -= bytes;
 }
 
 /* The DMA side is accessed through byte buffers and wire records. Keep the

@@ -60,6 +60,12 @@ constexpr uint64_t tableEntry(uint64_t pa) {return (pa & kOutMask) | 3;}
 // nG, AF, outer shareable, read-write, attribute 0, executable (the PD runs code from these pages): io-pgtable-arm.c's word for
 // a non-coherent read-write page. nG ties the TLB entry to our ASID; a global one could answer another bank's lookup.
 constexpr uint64_t pageEntry(uint64_t pa) {return (pa & kOutMask) | 1ull << 11 | 1ull << 10 | 2ull << 8 | 1ull << 6 | 3;}
+// A read-only import's entries: the same word with AP[2] (no stores) and UXN | PXN (no instruction fetch), io-pgtable-arm.c's
+// for a mapping without IOMMU_WRITE and with IOMMU_NOEXEC. A store of the DSP is then a permission fault, not a write.
+constexpr uint64_t kReadOnly = 1ull << 7 | 3ull << 53;
+constexpr uint64_t readOnlyPage(uint64_t pa) {return pageEntry(pa) | kReadOnly;}
+// A level-2 block: 2 MiB of contiguous memory, aligned to 2 MiB, without a level-3 table.
+constexpr uint64_t readOnlyBlock(uint64_t pa) {return readOnlyPage(pa) & ~2ull;}
 
 inline void initRoot(uint64_t *root, const uint64_t pa[kRootPages])
 {
@@ -69,18 +75,25 @@ inline void initRoot(uint64_t *root, const uint64_t pa[kRootPages])
 // The level-2 entry of the 2 MiB block at iova.
 inline uint64_t *blockEntry(uint64_t *root, uint64_t iova) {return root + 512 + (iova >> 21);}
 
-// The address the SMMU translates iova to, 0 when it faults. Table(pa) gives the CPU's view of a table page.
+// The address the SMMU translates iova to, 0 when it faults. Table(pa) gives the CPU's view of a table page. writable: whether
+// a store goes through.
 template <class Table>
-uint64_t walk(uint64_t rootPa, uint64_t iova, Table table)
+uint64_t walk(uint64_t rootPa, uint64_t iova, Table table, bool *writable = nullptr)
 {
+    if (writable) *writable = false;
     if (iova >> 32) return 0;
     const unsigned index[3] = {unsigned(iova >> 30), unsigned(iova >> 21) & 511u, unsigned(iova >> 12) & 511u};
     uint64_t at = rootPa;
     for (unsigned level = 0; level < 3; ++level) {
         const uint64_t *page = table(at);
-        if (!page || (page[index[level]] & 3) != 3) return 0;
-        at = page[index[level]] & kOutMask;
-        if (level == 2 && page[index[2]] != pageEntry(at)) return 0;
+        if (!page) return 0;
+        const uint64_t entry = page[index[level]];
+        at = entry & kOutMask;
+        if (level == 1 && (entry & 3) == 1)
+            return (at & (PF_IOVA_BLOCK - 1)) || entry != readOnlyBlock(at) ? 0 : at | (iova & (PF_IOVA_BLOCK - 1));
+        if ((entry & 3) != 3) return 0;
+        if (level == 2 && entry != pageEntry(at) && entry != readOnlyPage(at)) return 0;
+        if (level == 2 && writable) *writable = entry == pageEntry(at);
     }
     return at | (iova & 0xfff);
 }
