@@ -1082,6 +1082,14 @@ store for the desktop after the login. The choice files name the stock picture e
 the desktop, the lock and the idle screen from its first login on, also after an update. This is a default, not a restriction: any
 wallpaper picked in System Settings, an Aerial included, stays, across restarts and updates.
 
+**The default is a picture of the gallery (2027-01-01, W-530).** System Settings > Wallpaper shows the current wallpaper by looking for an
+equal entry in its gallery: same provider, same files, and a configuration with the same bytes (WallpaperFoundation and the Wallpaper
+settings extension, 27.2.1, read for behaviour). Without one the preview is a question mark. Up to 1.3.7 the store named the hidden
+`/System/Library/Wallpapers/.default/DefaultAerial.jpg`, which no gallery lists. Now `still-wallpaper.sh` keeps a link to that file,
+`/Library/Desktop Pictures/Golden Gate.jpg` (the installer's account seed has it too), and the stores name the link: Apple's own gallery
+loader lists a link in that folder like a picture (run on a Mac against a test folder). An account that still has the hidden file as its
+default gets the link at the next boot; a picture of the user's with that name is left alone. Not yet seen on a tablet.
+
 WallpaperAgent (27.2.1, read for behaviour) stores exactly `AllSpacesAndDisplays`, `SystemDefault`, `Displays` and `Spaces` (each with a
 `Default` and `Displays`). The top-level `Idle` our seed carries is not one of them: the agent drops it whenever it writes the store
 (pad1), and nothing is lost with it. The lock and idle picture is inside a scope: `Type` `linked` is one picture for both, `individual`

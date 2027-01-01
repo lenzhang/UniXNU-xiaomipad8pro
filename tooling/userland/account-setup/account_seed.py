@@ -44,7 +44,9 @@ WALLPAPER_DB = 'private/var/db/Wallpapers'
 WALLPAPER_STORE = 'Library/Application Support/com.apple.wallpaper/Store/Index.plist'
 WALLPAPER_PREFS = 'Library/Preferences/com.apple.wallpaper.plist'
 WALLPAPER_STAMP = 'private/var/db/piano-userland/still-wallpaper-v110-static'
-WALLPAPER_STOCK = 'file://' + quote('/System/Library/Wallpapers/.default/DefaultAerial.jpg')
+# The link that tooling/k27/still-wallpaper.sh keeps, there for the first login already.
+WALLPAPER_LINK = 'Library/Desktop Pictures/Golden Gate.jpg'
+WALLPAPER_STOCK = 'file:///' + quote(WALLPAPER_LINK)
 WALLPAPER_WHEN = datetime.datetime(2026, 11, 12, 0, 0, 0)
 ASSISTANT_PREFS = 'Library/Preferences/com.apple.assistant.support.plist'
 SIRI_PREFS = 'Library/Preferences/com.apple.Siri.plist'
@@ -163,6 +165,7 @@ def files(settings, originals):
             'AutomaticDownload': False, 'AutomaticallyInstallMacOSUpdates': False,
             'ConfigDataInstall': True, 'CriticalUpdateInstall': True})
         still_png, still_meta, still_index = still_wallpaper_assets()
+        yield WALLPAPER_LINK, b'/System/Library/Wallpapers/.default/DefaultAerial.jpg', SYMLINK, 0, 0
         for login_guid in ('FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000', 'FFFFEEEE-DDDD-CCCC-BBBB-AAAA0000005C'):
             yield f'{WALLPAPER_DB}/{login_guid}/Wallpaper.png', still_png, 0o644, 0, 0
             yield f'{WALLPAPER_DB}/{login_guid}/Metadata.plist', still_meta, 0o644, 0, 0

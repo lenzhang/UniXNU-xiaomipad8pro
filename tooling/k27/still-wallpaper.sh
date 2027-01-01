@@ -16,6 +16,8 @@
 #    converted once per boot by sips to the panel's 3200x2136 PNG (scaled to its height, the middle cropped: no stretching). Nothing
 #    from Apple is staged or copied into the repository. The staged one-colour still.png is the fallback when the stock picture is
 #    absent or sips cannot convert it.
+#  - /Library/Desktop Pictures/Golden Gate.jpg, a link to that stock picture, is what the stores name. System Settings > Wallpaper lists
+#    the pictures of that folder, and shows a question mark for a current wallpaper that it does not list, as the hidden file is.
 # An absent choice is written, and our earlier ochre choice (the string "UniXNU Still" in its binary plist) or the current generated
 # choice is replaced. So is, at every boot, a store or login Metadata.plist in which nobody chose anything: only our v1.0.0
 # DefaultDesktop.heic seed or the macOS default. The still picture is the default of an account that never chose a wallpaper. The first
@@ -35,12 +37,18 @@ elif [ -f /System/Library/Wallpapers/.default/DefaultAerial.jpg ]; then
 else
   STOCK=/System/Library/CoreServices/DefaultDesktop.heic
 fi
+PICTURES=${PIANO_WALLPAPER_PICTURES:-}
+[ -n "$PICTURES" ] || [ -n "${PIANO_WALLPAPER_NOCHOWN:-}" ] || PICTURES='/Library/Desktop Pictures'
 DSLOCAL=${PIANO_WALLPAPER_DSLOCAL:-/private/var/db/dslocal/nodes/Default/users}
 STAMP=${PIANO_WALLPAPER_STAMP:-${PIANO_USERLAND_ROOT:-}/private/var/db/piano-userland/still-wallpaper-v110-static}
 RO='-o root -g wheel'
 [ -n "${PIANO_WALLPAPER_NOCHOWN:-}" ] && RO=
 [ -n "$S" ] || { echo "still-wallpaper: no files in ${1:+$1, }/private/var/piano/wallpaper or /usr/local/share/piano/wallpaper"; exit 0; }
 install -d $RO -m 755 "$W" || exit 0
+if [ -n "$PICTURES" ] && [ "${STOCK%.jpg}" != "$STOCK" ] && [ -f "$STOCK" ] && [ ! -e "$PICTURES/Golden Gate.jpg" ]; then
+  { [ -d "$PICTURES" ] || install -d $RO -m 755 "$PICTURES"; } && ln -sfn "$STOCK" "$PICTURES/Golden Gate.jpg" ||
+    echo "still-wallpaper: $PICTURES/Golden Gate.jpg could not be written"
+fi
 MIGRATE=0
 [ -e "$STAMP" ] || MIGRATE=1
 T="$W/.piano-still-wallpaper.$$.png"

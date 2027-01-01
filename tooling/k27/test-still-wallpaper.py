@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Host test of still-wallpaper.py, still-wallpaper.sh, and piano-wallpaper-sync.m on a temporary fake root;
 no Apple files, no host settings modifications, and no tablet access."""
+import base64
 import datetime
 import importlib.util
 import os
@@ -24,7 +25,13 @@ ACCOUNT_SEED = REPO / 'tooling/userland/account-setup/account_seed.py'
 ROOT_ID = 'FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000'
 AGENT_ID = 'FFFFEEEE-DDDD-CCCC-BBBB-AAAA0000005C'
 GUID = 'abcdefab-cdef-4abc-8def-abcdefabcdef'
-STOCK_URL = 'file:///System/Library/Wallpapers/.default/DefaultAerial.jpg'
+STOCK_URL = 'file:///Library/Desktop%20Pictures/Golden%20Gate.jpg'
+HIDDEN_URL = 'file:///System/Library/Wallpapers/.default/DefaultAerial.jpg'   # the default up to 1.3.7
+# The configuration macOS itself makes for that picture (WallpaperFoundation's gallery, 27.2.1). The gallery's items are compared with the
+# current wallpaper by these bytes; without an equal one the preview in System Settings is a question mark.
+GALLERY = base64.b64decode(
+    'YnBsaXN0MDDSAQIDBFR0eXBlU3VybF8QFHN5c3RlbURlc2t0b3BQaWN0dXJl0QUGWHJlbGF0aXZlXxA0ZmlsZTovLy9MaWJyYXJ5L0Rlc2t0b3AlMjBQaWN0dXJl'
+    'cy9Hb2xkZW4lMjBHYXRlLmpwZwgNEhYtMDkAAAAAAAABAQAAAAAAAAAHAAAAAAAAAAAAAAAAAAAAcA==')
 LEGACY_V100_URL = 'file:///System/Library/CoreServices/DefaultDesktop.heic'
 AERIAL_UUID = '4207734D-74FE-4F92-B5E1-6EC8DEE24A15'
 
@@ -37,6 +44,8 @@ def check(choice, expected_url=STOCK_URL):
     configuration = plistlib.loads(choice['Configuration'])
     # As macOS 27.3 writes a picture itself. It cannot read the type imageFile here and played the Aerial on every screen (pad1).
     assert configuration == {'type': 'systemDesktopPicture', 'url': {'relative': expected_url}}, configuration
+    assert choice['Configuration'] == (GALLERY if expected_url == STOCK_URL else
+                                       plistlib.dumps(configuration, fmt=plistlib.FMT_BINARY, sort_keys=True)), choice['Configuration']
     assert choice['Files'] == [], choice['Files']
     assert choice['Provider'] == 'com.apple.wallpaper.choice.image', choice['Provider']
 
@@ -433,11 +442,18 @@ def test_default_is_still(tmp: Path, sync_bin: Path, stage: Path):
     split = {'Desktop': slot('default'), 'Idle': slot('default'), 'Type': 'individual'}
     # What this helper wrote up to 1.3.0, for the same picture.
     unreadable = linked('com.apple.wallpaper.choice.image')
-    unreadable['Linked']['Content']['Choices'][0].update(Files=[{'relative': STOCK_URL}], Configuration=plistlib.dumps(
-        {'type': 'imageFile', 'url': {'relative': STOCK_URL}}, fmt=plistlib.FMT_BINARY))
+    unreadable['Linked']['Content']['Choices'][0].update(Files=[{'relative': HIDDEN_URL}], Configuration=plistlib.dumps(
+        {'type': 'imageFile', 'url': {'relative': HIDDEN_URL}}, fmt=plistlib.FMT_BINARY))
+    # And up to 1.3.7: on the screen, but no picture of the gallery.
+    hidden = linked('com.apple.wallpaper.choice.image')
+    hidden['Linked']['Content']['Choices'][0]['Configuration'] = plistlib.dumps(
+        {'url': {'relative': HIDDEN_URL}, 'type': 'systemDesktopPicture'}, fmt=plistlib.FMT_BINARY, sort_keys=False)
+    hidden_split = {'Desktop': hidden['Linked'], 'Idle': hidden['Linked'], 'Type': 'individual'}
     unchosen = [placeholder,
                 {**placeholder, 'AllSpacesAndDisplays': unreadable, 'SystemDefault': unreadable},
                 {**placeholder, 'AllSpacesAndDisplays': unreadable, 'Displays': {'d': unreadable}},
+                {**placeholder, 'AllSpacesAndDisplays': hidden, 'SystemDefault': hidden, 'Displays': {'d': hidden}},
+                {**placeholder, 'AllSpacesAndDisplays': hidden_split},
                 {**placeholder, 'AllSpacesAndDisplays': split},
                 {'SystemDefault': linked('default'), 'Displays': {}, 'Spaces': {}},
                 {**placeholder, 'Displays': {'d': split}, 'Spaces': {'s': {'Default': split, 'Displays': {'d': linked('default')}}}}]
@@ -626,6 +642,7 @@ done
         system_store = system / 'Store/Index.plist'
         stock = tmp / 'stock DefaultAerial.jpg'
         stock.write_bytes(b'synthetic stock picture')
+        pictures = tmp / 'Desktop Pictures'
         database = tmp / 'Wallpapers'
         v100_stamp = tmp / 'piano-userland/still-wallpaper-v100-static'
         v100_stamp.parent.mkdir(parents=True)
@@ -651,6 +668,7 @@ done
             'PIANO_WALLPAPER_STAMP': str(stamp),
             'PIANO_WALLPAPER_NOCHOWN': '1',
             'PIANO_WALLPAPER_SYSTEM': str(system),
+            'PIANO_WALLPAPER_PICTURES': str(pictures),
             'PIANO_WALLPAPER_SYNC': str(sync_bin),
         }
         account = database / GUID.upper()
@@ -665,6 +683,8 @@ done
         out = boot()
         assert 'uid 501: login picture written, store written' in out
         assert stamp.is_file()
+        link = pictures / 'Golden Gate.jpg'
+        assert link.readlink() == stock
         assert system_store.read_bytes() == (stage / 'Index.plist').read_bytes()
         system_store.write_bytes(b'somebody else\'s')
         assert (account / 'Wallpaper.png').read_bytes() == stock.read_bytes()
@@ -683,8 +703,15 @@ done
         assert args[6] == '--out' and args[7].startswith(str(database))
         assert args[8:11] == ['-c', '2136', '3200'] and args[11] == args[7]
 
+        link.unlink()
+        link.write_bytes(b'a picture of the user')
         out = boot()
         assert 'uid 501: login picture replaced ours, store replaced ours' in out
+        assert link.read_bytes() == b'a picture of the user'
+        link.unlink()
+        link.symlink_to('/nowhere')
+        boot()
+        assert link.readlink() == stock
         assert system_store.read_bytes() == b'somebody else\'s'
         (account / 'Metadata.plist').write_bytes(b'binary plist with our old UniXNU Still choice')
         (account / 'Wallpaper.png').write_bytes(b'old ochre export')
@@ -835,7 +862,7 @@ done
             for done in [pool.submit(test_sync_helper, tmp, sync_bin), pool.submit(test_default_is_still, tmp, sync_bin, stage)]:
                 done.result()
 
-    print('PASS: generated DefaultAerial.jpg static choice; the desktop wallpaper is the idle picture too; '
+    print('PASS: the stock still picture by its gallery link; the desktop wallpaper is the idle picture too; '
           'StoreIndexMigrationVersion=10; v1.1.0 migration from v1.0.0 DefaultDesktop.heic/default + .mov cleanup; '
           'piano-wallpaper-sync Aqua helper; subsequent manual Aerial kept; fallbacks & cleanup')
 

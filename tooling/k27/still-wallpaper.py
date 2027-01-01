@@ -12,7 +12,7 @@ tooling/k27/still-wallpaper.sh installs at boot, written here once, the same byt
   code; macOS 27's console of run 20261112-104004: SecurityAgent "Failed to load wallpaper image for user with UUID ...", ImageIO
   "can't open '/var/db/Wallpapers/...'", then the video's decoder).
 - Metadata.plist: what wallpaperexportd writes beside that picture, the choice it was exported from (an image file choice of the stock
-  Golden Gate still picture on the system volume, avoiding DefaultDesktop.heic which WallpaperAgent's SonomaTransformer remaps to dynamic):
+  Golden Gate still picture, by still-wallpaper.sh's link in the folder System Settings lists, avoiding DefaultDesktop.heic which WallpaperAgent's SonomaTransformer remaps to dynamic):
   UseAsDesktopWallpaperAndScreenSaverWallpaper is True with ImageFormatVersion 1 and IsSystemDefault False so lock/idle export agrees.
   No Apple picture or property list is stored in this repository or staged; the stock picture is read on the tablet at run time.
 - Index.plist: the account's wallpaper store (~/Library/Application Support/com.apple.wallpaper/Store/Index.plist) with the same static
@@ -30,7 +30,7 @@ from urllib.parse import quote
 
 WIDTH, HEIGHT = 3200, 2136
 COLOR = (0x5A, 0x4A, 0x2E)
-PICTURE_PATH = '/System/Library/Wallpapers/.default/DefaultAerial.jpg'
+PICTURE_PATH = '/Library/Desktop Pictures/Golden Gate.jpg'
 PICTURE = 'file://' + quote(PICTURE_PATH)
 # A fixed time for the store's LastSet/LastUse: the staged seed keeps its identity across rebuilds.
 WHEN = datetime.datetime(2026, 11, 12, 0, 0, 0)
@@ -53,7 +53,8 @@ def main():
         raise SystemExit(__doc__)
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
-    # The form macOS 27.3 writes itself. It cannot read the type imageFile here, and plays the default Aerial instead.
+    # The form macOS 27.3 writes itself. It cannot read the type imageFile here, and plays the default Aerial instead. System Settings
+    # compares the configuration byte for byte with its own, whose keys are sorted too.
     choice = {'Configuration': binary({'type': 'systemDesktopPicture', 'url': {'relative': PICTURE}}), 'Files': [],
               'Provider': 'com.apple.wallpaper.choice.image'}
     linked = {'Linked': {'Content': {'Choices': [choice], 'EncodedOptionValues': '$null', 'Shuffle': '$null'},

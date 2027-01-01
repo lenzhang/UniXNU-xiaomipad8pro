@@ -14,7 +14,7 @@
 //
 // Policy:
 //  1. On first v1.1.0 Aqua login (before .piano-static-v110 exists), unless the user already selected a custom non-default
-//     wallpaper, register DefaultAerial.jpg on all active screens via NSWorkspace, set StoreIndexMigrationVersion=10 and
+//     wallpaper, register the stock still picture on all active screens via NSWorkspace, set StoreIndexMigrationVersion=10 and
 //     SonomaFirstRunMigrationPerformed=YES, pin AllSpacesAndDisplays + SystemDefault + Displays + Spaces in Index.plist
 //     to the linked static image choice, unlink pre-cached aerials/videos/*.mov, restart the current user's WallpaperAgent and
 //     WallpaperAerialsExtension by exact PID (proc_listpids + proc_pidpath, never killall/pkill), and write .piano-static-v110.
@@ -87,6 +87,11 @@ static BOOL writeBinaryPlistAtomic(NSDictionary *dict, NSString *path, mode_t mo
   return YES;
 }
 
+// The stock still picture, and still-wallpaper.sh's link to it. System Settings finds the current wallpaper among the pictures it lists:
+// for the hidden file itself it has none, and its preview is a question mark.
+static NSString *const kStockPicture = @"/System/Library/Wallpapers/.default/DefaultAerial.jpg";
+static NSString *const kStockLink = @"/Library/Desktop Pictures/Golden Gate.jpg";
+
 static NSURL *resolveStockWallpaperURL(NSString *testStock) {
   if (testStock.length) {
     if ([[NSFileManager defaultManager] isReadableFileAtPath:testStock]) {
@@ -95,7 +100,8 @@ static NSURL *resolveStockWallpaperURL(NSString *testStock) {
     return nil;
   }
   NSArray<NSString *> *candidates = @[
-    @"/System/Library/Wallpapers/.default/DefaultAerial.jpg",
+    kStockLink,
+    kStockPicture,
     @"/System/Library/Wallpapers/.default/DefaultAerial.heic",
     @"/usr/local/share/piano/wallpaper/still.png",
     @"/private/var/piano/wallpaper/still.png",
@@ -153,11 +159,12 @@ static PianoChoiceKind classifyChoice(NSDictionary *choice, NSString *stockURLSt
   if ([provider isEqualToString:@"com.apple.wallpaper.choice.image"]) {
     NSString *url = extractChoiceURLString(choice) ?: @"";
     if ((stockURLString.length && [url isEqualToString:stockURLString]) ||
-        [url isEqualToString:@"file:///System/Library/Wallpapers/.default/DefaultAerial.jpg"]) {
+        [url isEqualToString:[NSURL fileURLWithPath:kStockLink isDirectory:NO].absoluteString]) {
       // Up to 1.3.0 the type was imageFile: macOS cannot read that and plays the Aerial in its place.
       return [@"systemDesktopPicture" isEqual:choiceConfiguration(choice)[@"type"]] ? PianoChoiceOurCurrentStatic : PianoChoiceLegacyStatic;
     }
-    if ([url isEqualToString:@"file:///System/Library/CoreServices/DefaultDesktop.heic"] ||
+    if ([url isEqualToString:[NSURL fileURLWithPath:kStockPicture isDirectory:NO].absoluteString] ||   // up to 1.3.7
+        [url isEqualToString:@"file:///System/Library/CoreServices/DefaultDesktop.heic"] ||
         [url isEqualToString:@"file:///System/Library/Wallpapers/.default/DefaultAerial.heic"] ||
         [url isEqualToString:@"file:///usr/local/share/piano/wallpaper/still.png"] ||
         [url isEqualToString:@"file:///private/var/piano/wallpaper/still.png"]) {
@@ -211,7 +218,8 @@ static BOOL scopeIsCleanCurrentStatic(NSDictionary *scopeNode, NSString *stockUR
 }
 
 // The choice as macOS 27.3 writes it for NSWorkspace's setDesktopImageURL. With the type imageFile the image extension fails with
-// NSCocoaErrorDomain 4865 ("Failed to create Wallpaper") and the agent plays the default Aerial (pad1, 2026-12-30).
+// NSCocoaErrorDomain 4865 ("Failed to create Wallpaper") and the agent plays the default Aerial (pad1, 2026-12-30). System Settings compares
+// the configuration with its gallery's byte for byte (type before url).
 static NSDictionary *makeStaticLinkedNode(NSString *stockURLString) {
   NSData *cfg = binaryPlist(@{
     @"type": @"systemDesktopPicture",
