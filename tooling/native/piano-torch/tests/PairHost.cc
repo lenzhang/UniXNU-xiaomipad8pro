@@ -113,6 +113,8 @@ bool writeBus(void *, uint8_t, uint8_t);
 Bus portBus(decltype(gPort) &) { return {nullptr, readBus, writeBus}; }
 void reportSurvey(const Survey &) {}
 void summary(const Survey &, const char *, char *out, unsigned) { *out = 0; }
+bool findBob1() { return false; }             // the lamp's supply: torch_host.cpp and bob_vote tests have it
+bool setSupply(void *, bool) { return true; }
 #include "service.inc"
 
 void dispatch(bool guard = false) {
