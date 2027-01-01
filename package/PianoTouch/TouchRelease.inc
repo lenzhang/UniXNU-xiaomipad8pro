@@ -10,6 +10,7 @@ void PianoTouch::releaseTouch()
   if (__atomic_load_n(&gTouch, __ATOMIC_ACQUIRE) == this) {
     __atomic_store_n(&gTouch, nullptr, __ATOMIC_RELEASE);
     sysctl_unregister_oid(&gOidTouchInject);
+    sysctl_unregister_oid(&gOidTouchTrace);
     sysctl_unregister_oid(&gOidTouchMode);
     sysctl_unregister_oid(&gOidTouchNative);
   }
@@ -34,6 +35,8 @@ void PianoTouch::releaseTouch()
   if (fMtBuffers) IOFreeData(fMtBuffers, sizeof(TrackpadBuffers));
   if (fInjectNext) IOFreeData(fInjectNext, sizeof(InjectScript));
   if (fInjectPlay) IOFreeData(fInjectPlay, sizeof(InjectScript));
+  if (fTrace) IOFreeData(fTrace, sizeof(ContactTrace));
+  fTrace = nullptr;
   if (fPin.page) {
     fPin.mask();
     if (fPin.ok) {

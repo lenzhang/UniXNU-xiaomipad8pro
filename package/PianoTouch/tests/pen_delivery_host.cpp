@@ -26,6 +26,7 @@
 #include "PenFixture.h"
 #include "PenMaps.h"
 #include "TouchInject.h"
+#include "TouchTrace.h"
 #include "InjectMove.h"
 #include "TouchNative.h"
 #include "TouchTrackpad.h"
@@ -287,6 +288,7 @@ struct PianoTouch : IOService {
   std::unique_ptr<Matrix> matrix = std::make_unique<Matrix>();
   Matrix *fMatrix = matrix.get();
   Tracker fTracker;
+  ContactTrace trace{}, *fTrace = &trace;
   uint32_t fContactLines = 0;
   FrameRecovery fRecovery;
   TouchPower fPower;

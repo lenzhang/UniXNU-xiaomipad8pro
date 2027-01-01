@@ -11,6 +11,7 @@
 #include "TouchNative.h"
 #include "TouchTrackpad.h"
 #include "TouchInject.h"
+#include "TouchTrace.h"
 #include "PanelNumbers.h"
 #include "PenEvents.h"
 #include "../common/PianoIrq.h"
@@ -287,7 +288,7 @@ static int piano_cpuidle_latency_hold(unsigned) { return 0; }
 static void piano_cpuidle_latency_release(int) {}
 #if N52_CURRENT
 static PianoTouch *gTouch;
-static int gOidTouchInject, gOidTouchNative, gOidTouchMode;
+static int gOidTouchInject, gOidTouchNative, gOidTouchMode, gOidTouchTrace;
 static void sysctl_unregister_oid(int *) {}
 #endif
 #include "caller.inc"

@@ -86,6 +86,7 @@ extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still
 #include <IOKit/IOLocks.h>
 #include <sys/sysctl.h>
 #include <sys/errno.h>
+#include <sys/kauth.h>
 #ifndef kIOClientPrivilegeConsoleUser
 #define kIOClientPrivilegeConsoleUser "console"   // xnu IOKitKeysPrivate.h: the caller's user has the session on the console
 #endif
@@ -102,6 +103,7 @@ extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still
 #include "Nt36532.h"
 #include "TouchMatrix.h"
 #include "TouchTrack.h"
+#include "TouchTrace.h"
 #include "PenEvents.h"   // the pen: its type-29 frames, solver, Bluetooth force and tablet events
 #include "TouchInject.h"
 #include "InjectMove.h"
@@ -674,6 +676,7 @@ class PianoTouch : public IOService {
   const char *fFwName = "none";
   uint8_t *fFrame = nullptr;
   Matrix *fMatrix = nullptr;
+  ContactTrace *fTrace = nullptr;   // at level 2; the frame thread writes, machdep.piano_touch_trace reads
   // The contacts (TouchTrack.h); at level 2 every finger goes to fScreen (TouchNative.h).
   Tracker fTracker;
   NativeDelivery fNativeDelivery;
@@ -842,6 +845,7 @@ public:
   int nativeWrite(const char *text, unsigned len);
   void nativeStatus(char *out, size_t size);
   void penStatus(char *out, size_t size);
+  size_t traceText(char *out, size_t size) const;
   using IOService::callPlatformFunction;
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
@@ -1010,6 +1014,7 @@ bool PianoTouch::start(IOService *provider)
       note("inject: no memory: no injection");
     }
   }
+  if (gArgs.level >= 2) fTrace = static_cast<ContactTrace *>(IOMallocZeroData(sizeof(ContactTrace)));
   fNumbersLock = IOLockAlloc();
   // The pen's Bluetooth side from here on, with its numbers or not: a pen that connects before they come must not go to macOS's keyboard
   // driver, which would keep it.
@@ -2084,6 +2089,22 @@ int PianoTouch::nativeWrite(const char *text, unsigned len)
   return 0;
 }
 
+// A line per frame, the oldest first: frame ms contact still x y rawx rawy peak area load row col and the 9 x 9 nodes.
+size_t PianoTouch::traceText(char *out, size_t size) const
+{
+  size_t used = 0;
+  out[0] = 0;
+  TraceEntry e;
+  for (uint32_t back = kTraceFrames; fTrace && back--;) {
+    if (!traceRead(*fTrace, back, e)) continue;
+    append(out, size, used, "%u %u %u %u %d %d %d %d %d %u %d %u %u ", e.frame, e.ms, e.id, e.still, e.x, e.y, e.rawX, e.rawY, e.peak,
+           e.area, e.load, e.row, e.col);
+    for (int32_t i = 0; i < kTraceSide * kTraceSide; ++i) append(out, size, used, i ? ",%d" : "%d", e.node[i]);
+    append(out, size, used, "\n");
+  }
+  return used;
+}
+
 void PianoTouch::nativeStatus(char *out, size_t size)
 {
   size_t used = 0;
@@ -2516,6 +2537,7 @@ FrameResult PianoTouch::frame(uint32_t readUs)
   const uint64_t now = fLastReadMs;
   fStall.decoded(now, fMatrix->pointCount);
   trackerUpdate(fTracker, fMatrix->points, fMatrix->pointCount, now);
+  if (fTrace) traceFrame(*fTrace, fTracker, fMatrix, now);
   contacts(now);
   touches(now);
   return FrameResult::usable;
@@ -2632,6 +2654,7 @@ void PianoTouch::playInject(const MatrixConfig &mc)
     if (fPen.near()) fPenHand.quiesce();
     if (!fPenHand.report(n)) n = 0;
     trackerUpdate(fTracker, pts, n, now);
+    if (fTrace) traceFrame(*fTrace, fTracker, nullptr, now);
     contacts(now);
     touches(now);
     fStall.decoded(now, n);
@@ -2664,7 +2687,7 @@ void PianoTouch::playInject(const MatrixConfig &mc)
 namespace {
 PianoTouch *gTouch = nullptr;
 pianoperf::InputNotifier gInjectReport;   // the sysctl's own: gPerfInput belongs to the frame thread
-struct sysctl_oid gOidTouchInject, gOidTouchNative, gOidTouchPen, gOidTouchMode;
+struct sysctl_oid gOidTouchInject, gOidTouchNative, gOidTouchPen, gOidTouchMode, gOidTouchTrace;
 
 // machdep.piano_touch_mode: 0 = Direct Touch (boot default), 1 = Virtual Trackpad (readable/writable by userland / PianoMonitor).
 int sysctlTouchMode(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
@@ -2705,6 +2728,21 @@ int sysctlTouchPen(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   char line[512];
   t->penStatus(line, sizeof line);
   return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
+// The first finger's last frames (TouchTrace.h), for root alone.
+int sysctlTouchTrace(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr || !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  PianoTouch *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
+  if (!t) return ENOENT;
+  constexpr size_t kBytes = 24 * 1024;
+  char *text = static_cast<char *>(IOMallocZeroData(kBytes));
+  if (!text) return ENOMEM;
+  const size_t used = t->traceText(text, kBytes);
+  const int e = SYSCTL_OUT(req, text, used + 1);
+  IOFreeData(text, kBytes);
+  return e;
 }
 
 // Reads the native touch screen's status; a write (root) is a word: axes=panel, axes=desktop, uuid=U.
@@ -2761,6 +2799,8 @@ void registerTouchSysctls(PianoTouch *t)
               "the pen: its kind, its Bluetooth reports by ID, its frames");
   registerOid(gOidTouchInject, "piano_touch_inject", int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchInject,
               "for tests: root writes a script of touch frames (TouchInject.h) or the word report; reads the status");
+  registerOid(gOidTouchTrace, "piano_touch_trace", int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchTrace,
+              "for tests, root alone: the first finger's last frames (TouchTrace.h)");
   note("sysctl: machdep.piano_touch_mode (0=direct, 1=trackpad), machdep.piano_touch_native (root: axes=panel|desktop, uuid=U), machdep.piano_touch_pen, "
        "machdep.piano_touch_inject (root: a script, a frame every %u ms)", gArgs.injectMs);
 }
