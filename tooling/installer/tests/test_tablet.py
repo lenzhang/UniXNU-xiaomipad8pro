@@ -322,6 +322,33 @@ class Transactions(Case):
         self.app(t, 'update', release=Release(t, **NEW)).run()
         self.check(t, 'android-macos', '0.3.0')
 
+    def test_an_update_brings_the_speakers_tuning_to_a_tablet_installed_without_it(self):
+        """A tablet of v1.3.7 or before has no such file: the update, which runs in this version's installer, reads it from HyperOS. A later
+        update that finds no data leaves the file, a reinstallation reads it again, and none of them stops for it."""
+        speakers = tablet.speaker_tuning
+        found = [b'first']
+
+        def build(shell, target, serial):
+            self.assertEqual(serial, t.app.args.serial)
+            self.assertTrue(serial)
+            if not found:
+                return None
+            target.write_bytes(found[0])
+            return target
+
+        def run(*arguments, **more):
+            t.app = self.app(t, *arguments, **more)
+            with mock.patch.object(speakers, 'build', build):
+                t.app.run()
+            return self.check(t, 'android-macos', *((more['release'].version,) if more else ()))
+        t = self.installed('android-macos')
+        self.assertNotIn(speakers.PATH, t.files())
+        self.assertEqual(run('update', release=Release(t, **NEW))[speakers.PATH], b'first')
+        found.clear()
+        self.assertEqual(run('update', release=Release(t, **NEW))[speakers.PATH], b'first')
+        found.append(b'second')
+        self.assertEqual(run('reinstall-macos')[speakers.PATH], b'second')
+
     def test_an_update_keeps_the_data_and_not_the_version_before(self):
         def prepare():
             t = self.installed('android-macos')
