@@ -357,14 +357,30 @@ int main() {
         IOExternalMethodArguments h{nullptr, 0, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(sel, &h) == kIOReturnSuccess);
     }
-    // The capability probe (150) takes nothing and writes nothing.
+    // 150 takes nothing and writes nothing. Without room for an output it succeeds; a request for the DSME key is refused (W-575).
     {
         uint8_t extra[4] = {};
         IOExternalMethodArguments scalar{in, 1, nullptr, 0, nullptr, 0}, bytes{nullptr, 0, nullptr, 0, nullptr, 0};
         bytes.structureInput = extra; bytes.structureInputSize = sizeof extra;
         assert(client->externalMethod(150, &scalar) == kIOReturnBadArgument && client->externalMethod(150, &bytes) == kIOReturnBadArgument);
-        IOExternalMethodArguments out{nullptr, 0, outScalar, 1, extra, sizeof extra};
-        assert(client->externalMethod(150, &out) == kIOReturnSuccess && !out.scalarOutputCount && !out.structureOutputSize);
+        IOExternalMethodArguments probe{nullptr, 0, outScalar, 1, extra, 0};
+        assert(client->externalMethod(150, &probe) == kIOReturnSuccess && !probe.scalarOutputCount && !probe.structureOutputSize);
+        // In band, and as libaks asks: 0x4000 bytes, which arrive as the caller's memory. The entitlement changes nothing.
+        MockTask asset{{"com.apple.keystore.dsme_access"}, false};
+        IOUserClient *entitled = nullptr;
+        assert(base->newUserClient(&asset, &asset, 0, nullptr, &entitled) == kIOReturnSuccess && entitled);
+        for (IOUserClient *caller : {client, entitled}) {
+            uint8_t key[32];
+            memset(key, 0xa5, sizeof key);
+            IOExternalMethodArguments inBand{nullptr, 0, nullptr, 0, key, sizeof key}, asked{nullptr, 0, nullptr, 0, nullptr, 0};
+            assert(caller->externalMethod(150, &inBand) == kIOReturnNotPrivileged && !inBand.structureOutputSize);
+            for (uint8_t byte : key) assert(byte == 0xa5);
+            IOMemoryDescriptor ool;
+            ool.length = 0x4000;
+            asked.structureOutputDescriptor = &ool; asked.structureOutputDescriptorSize = 0x4000;
+            assert(caller->externalMethod(150, &asked) == kIOReturnNotPrivileged && !asked.structureOutputDescriptorSize && !ool.prepares);
+        }
+        entitled->release();
     }
     // UniXNU-piano: the bag, lock, password (2..6, 8, 9, 12, 13, 15, 32) and internal state (142) calls need an entitlement this
     // client does not have, and a configuration change (30) its arguments; the SecureToken calls (74..78, 84, 85) do too. fs migration /
@@ -715,6 +731,9 @@ int main() {
                 ("SEQUENCE for SET", [(der, "w.put(0x31); w.len(total);\n    for", "w.put(0x30); w.len(total);\n    for")]),
                 ("non-minimal INTEGER", [(der, "while (start < 7 && raw", "while (start < 6 && raw")]),
                 ("the probe takes inputs", [(driver, "if (args->scalarInputCount || args->structureInputSize || args->structureInputDescriptor) return kIOReturnBadArgument;", "")]),
+                ("an empty DSME key", [(driver, "wantsKey ? kIOReturnNotPrivileged : kIOReturnSuccess", "kIOReturnSuccess")]),
+                ("the probe refused", [(driver, "wantsKey ? kIOReturnNotPrivileged : kIOReturnSuccess", "kIOReturnNotPrivileged")]),
+                ("a large output is a probe", [(driver, "wantsKey = args->structureOutputDescriptor || ", "wantsKey = ")]),
                 ("no prepare", [(io, "IOReturn wired = out->prepare(kIODirectionIn);", "IOReturn wired = kIOReturnSuccess;")]),
                 ("no complete", [(io, "out->complete(kIODirectionIn);", "")]),
                 ("short copy accepted", [(io, "if (written != n) return kIOReturnIOError;", "(void)written;")]),

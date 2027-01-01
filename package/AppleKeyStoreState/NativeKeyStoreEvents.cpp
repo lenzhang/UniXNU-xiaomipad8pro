@@ -25,7 +25,9 @@
 //   0                                          open handshake (libaks closes the connection when it fails)
 //   26, 27, 101                                aks_assert_hold / aks_assert_drop / aks_assert_consume: succeed, no outputs
 //   55, 102                                    succeed, no outputs, as in onepluspad-2pro-macos; 55 unloads session bags, and there are none
-//   150      system capability probe               no inputs; succeeds, no outputs
+//   150      aks_get_dsme_key                      no inputs; struct out: the key of content-encrypted system assets. There is none here:
+//            kIOReturnNotPrivileged, what a Mac tells a caller without com.apple.keystore.dsme_access. Success without bytes made
+//            mobileassetd decrypt with an empty key and crash (W-575). Without room for an output (a probe) it succeeds.
 //   2, 6     aks_create_bag, aks_load_bag          scalar out: handle 1, this connection's staging bag; 6 takes the saved bag
 //   3        aks_save_bag                          scalar in: bag; struct out: the saved bag (KeyStoreUsers.h)
 //   5        aks_set_system                        scalars in: staging bag, uid: registers it as that account's (-uid)
@@ -517,12 +519,14 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         case 0: case 26: case 27: case kSelUnloadSessionBags: case 101: case 102: case kSelCacheFlow:
             args->scalarOutputCount = 0;
             return kIOReturnSuccess;
-        case kSelSystemCapability:
+        case kSelSystemCapability: {
             if (args->scalarInputCount || args->structureInputSize || args->structureInputDescriptor) return kIOReturnBadArgument;
+            const bool wantsKey = args->structureOutputDescriptor || args->structureOutputSize;
             args->scalarOutputCount = 0;
             args->structureOutputSize = 0;
             args->structureOutputDescriptorSize = 0;
-            return kIOReturnSuccess;
+            return wantsKey ? kIOReturnNotPrivileged : kIOReturnSuccess;
+        }
         case kSelCreateBag: case kSelSaveBag: case kSelUnloadBag: case kSelSetSystem: case kSelLoadBag: case kSelUnlockBag: case kSelLockBag:
             return bagCall(selector, args);
         case kSelLockDevice: return lockDevice(args, false);
