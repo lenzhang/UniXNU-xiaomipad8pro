@@ -531,53 +531,53 @@ stop_daemon "$L11"
 # the Dynamic Island -----------------------------------------------------------------------------------------------------------------
 echo '8. the Dynamic Island (DynamicIsland on|off -> piano-update island: the boot menu, then the plist)'
 ISL=$out/island.shown UPD=$out/piano-update UPC=$out/piano-update.calls
-printf '#!/bin/sh\necho "$*" >> %s\nif [ -e %s.refuse ]; then echo first; echo "piano-update: an update is being prepared: try again afterwards" >&2; exit 1; fi\necho "the Dynamic Island is on; $2 from the next restart on"\n' "$UPC" "$UPD" > "$UPD"
+printf '#!/bin/sh\necho "$*" >> %s\nif [ -e %s.refuse ]; then echo first; echo "piano-update: an update is being prepared: try again afterwards" >&2; exit 1; fi\necho "the Dynamic Island is off; $2 from the next restart on"\n' "$UPC" "$UPD" > "$UPD"
 chmod 755 "$UPD"
 upcalls() { if [ -f "$UPC" ]; then wc -l < "$UPC" | tr -d ' '; else echo 0; fi; }
-rm -f "$PL"; : > "$LOG"; echo 1 > "$ISL"
+rm -f "$PL"; : > "$LOG"; echo 0 > "$ISL"
 EXTRA_ENV="<key>PIANO_PS_ISLAND_FILE</key><string>$ISL</string><key>PIANO_PS_UPDATE</key><string>$UPD</string>"
 L12=com.unixnu.test.pps12.$$
 start_daemon "$L12" "$SERVICE.isl" 80 "$out/pmset"
 SERVICE=$SERVICE.isl
 wait_for 'the island daemon answers' client get
-grep -qxF 'DynamicIsland=on' <<< "$(client get)" || fail 'get: DynamicIsland is not on by default'
-client set DynamicIsland off > "$out/set12" || { cat "$out/set12"; fail 'set DynamicIsland off'; }
-grep -qxF 'DynamicIsland=off' "$out/set12" || { cat "$out/set12"; fail 'set: the reply does not show off'; }
-[ "$(cat "$UPC")" = 'island off' ] || { cat "$UPC"; fail 'off: piano-update island off not run once'; }
-[ "$(/usr/libexec/PlistBuddy -c 'Print :DynamicIsland' "$PL")" = off ] || fail 'off: the plist value'
+grep -qxF 'DynamicIsland=off' <<< "$(client get)" || fail 'get: DynamicIsland is not off by default'
+client set DynamicIsland on > "$out/set12" || { cat "$out/set12"; fail 'set DynamicIsland on'; }
+grep -qxF 'DynamicIsland=on' "$out/set12" || { cat "$out/set12"; fail 'set: the reply does not show on'; }
+[ "$(cat "$UPC")" = 'island on' ] || { cat "$UPC"; fail 'on: piano-update island on not run once'; }
+[ "$(/usr/libexec/PlistBuddy -c 'Print :DynamicIsland' "$PL")" = on ] || fail 'on: the plist value'
 client set LidCloseOnBattery displayOff > /dev/null || fail 'set'
 sleep 0.5
 [ "$(upcalls)" = 1 ] || fail 'another setting wrote the boot menu again'
-echo '  ok    off: the boot menu once, then the plist; other settings leave the menu alone'
+echo '  ok    on: the boot menu once, then the plist; other settings leave the menu alone'
 touch "$UPD.refuse"; before=$(shasum "$PL")
-res=$(client set DynamicIsland on || true)
+res=$(client set DynamicIsland off || true)
 grep -qxF 'ok=0' <<< "$res" && grep -qxF 'error=piano-update: an update is being prepared: try again afterwards' <<< "$res" || { printf '%s\n' "$res"; fail 'a refusal is not told'; }
 [ "$(shasum "$PL")" = "$before" ] || fail 'a refusal changed the plist'
-grep -qxF 'DynamicIsland=off' <<< "$(client get)" || fail 'a refusal changed the answer'
+grep -qxF 'DynamicIsland=on' <<< "$(client get)" || fail 'a refusal changed the answer'
 rm -f "$UPD.refuse"
 echo '  ok    a refusal: its reason in the answer, the choice stays'
 stop_daemon "$L12"
 wait_for 'the L12 daemon is gone' bash -c "! launchctl print gui/$UID_/$L12 > /dev/null 2>&1 && ! launchctl print user/$UID_/$L12 > /dev/null 2>&1"
-rm -f "$UPC"   # the next boot still has the island: macOS was installed anew
+rm -f "$UPC"   # the next boot has no island: macOS was installed anew
 L13=com.unixnu.test.pps13.$$
 start_daemon "$L13" "$SERVICE.2" 80 "$out/pmset"
 SERVICE=$SERVICE.2
-wait_for 'a start that does not follow the choice: the menu is written again' bash -c "[ \"\$(cat $UPC)\" = 'island off' ]"
+wait_for 'a start that does not follow the choice: the menu is written again' bash -c "[ \"\$(cat $UPC)\" = 'island on' ]"
 stop_daemon "$L13"
 wait_for 'the L13 daemon is gone' bash -c "! launchctl print gui/$UID_/$L13 > /dev/null 2>&1 && ! launchctl print user/$UID_/$L13 > /dev/null 2>&1"
-rm -f "$UPC"; echo 0 > "$ISL"
+rm -f "$UPC"; echo 1 > "$ISL"
 L14=com.unixnu.test.pps14.$$
 start_daemon "$L14" "$SERVICE.3" 80 "$out/pmset"
 SERVICE=$SERVICE.3
-wait_for 'the daemon of a boot without the island answers' client get
+wait_for 'the daemon of a boot with the island answers' client get
 sleep 0.5
 [ "$(upcalls)" = 0 ] || fail 'a boot that follows the choice wrote the menu'
 echo '  ok    a boot that follows the choice: nothing written'
 stop_daemon "$L14"
-PIANO_PS_UPDATE=$UPD PIANO_PS_ISLAND_FILE=$ISL cli --set DynamicIsland on > "$out/cli12" || { cat "$out/cli12"; fail 'cli --set DynamicIsland on'; }
-[ "$(cat "$UPC")" = 'island on' ] && grep -qxF 'DynamicIsland=on' "$out/cli12" || { cat "$UPC" "$out/cli12"; fail 'cli --set DynamicIsland'; }
+PIANO_PS_UPDATE=$UPD PIANO_PS_ISLAND_FILE=$ISL cli --set DynamicIsland off > "$out/cli12" || { cat "$out/cli12"; fail 'cli --set DynamicIsland off'; }
+[ "$(cat "$UPC")" = 'island off' ] && grep -qxF 'DynamicIsland=off' "$out/cli12" || { cat "$UPC" "$out/cli12"; fail 'cli --set DynamicIsland'; }
 PIANO_PS_ISLAND_FILE=$ISL cli --check > "$out/check12" || true
-grep -qxF 'island.shown=off' "$out/check12" || { cat "$out/check12"; fail '--check: no island line'; }
+grep -qxF 'island.shown=on' "$out/check12" || { cat "$out/check12"; fail '--check: no island line'; }
 echo '  ok    --set DynamicIsland: the menu and the plist; --check tells what this boot has'
 
 echo 'run-power-settings-host: ok'

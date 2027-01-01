@@ -54,7 +54,9 @@ INPUT_STAMP="$(
       "$SRC_DIR/Plugin/PianoUnlockMechanism.mm" \
       "$SRC_DIR/Plugin/PianoLockScreenPolicyCore.swift" \
       "$SRC_DIR/Plugin/PianoPatternGridView.swift" \
+      "$SRC_DIR/Plugin/PianoPinPad.h" \
       "$SRC_DIR/Plugin/PianoPinPadView.swift" \
+      "$REPO_ROOT/tooling/native/piano-island/IslandStrip.h" \
       "$SRC_DIR/Plugin/PianoFaceWait.h" \
       "$SRC_DIR/Plugin/PianoFaceHud.swift" \
       "$SRC_DIR"/Face/*.* \
@@ -155,7 +157,7 @@ xcrun swiftc \
   -O \
   -module-name PianoUnlock \
   -emit-object \
-  -import-objc-header "$SRC_DIR/../piano-osk/TouchKeys.h" \
+  -import-objc-header "$SRC_DIR/Plugin/PianoPinPad.h" \
   "$SRC_DIR/Plugin/PianoLockScreenPolicyCore.swift" \
   "$SRC_DIR/Plugin/PianoPatternGridView.swift" \
   "$SRC_DIR/Plugin/PianoPinPadView.swift" \

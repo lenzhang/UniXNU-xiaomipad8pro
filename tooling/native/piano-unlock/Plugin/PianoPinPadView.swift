@@ -497,6 +497,7 @@ struct PianoUnlockRootView: View {
         _bannerMessage = State(initialValue: initBanner)
     }
 
+    private let island = piano_island_shown()   // in this boot (IslandStrip.h)
     private var liveness: Double { standIn ? 0.45 : 1 }
 
     private var dateFormatter: DateFormatter {
@@ -728,9 +729,9 @@ struct PianoUnlockRootView: View {
     @ViewBuilder
     private func portraitLayout(geo: GeometryProxy) -> some View {
         VStack(spacing: 0) {
-            // Below the face unlock hint, which ends 86 points down at the largest text and 95 at the normal one (IslandStrip.h).
+            // Below the face unlock hint: with macOS's Dynamic Island it ends 86 points down at the largest text, 95 at the normal one.
             clockHeader(compact: false)
-                .padding(.top, max(88, geo.size.height * 0.06))
+                .padding(.top, max(island ? 88 : 48, geo.size.height * 0.06))
 
             Spacer(minLength: 16)
 

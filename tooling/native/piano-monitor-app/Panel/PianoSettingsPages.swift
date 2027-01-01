@@ -105,8 +105,8 @@ struct PianoDisplayPage: View {
     case nil: EmptyView()
     }
     if let problem = store.refreshProblem { PianoNote(text: problem, symbol: "exclamationmark.triangle.fill", color: PianoPanelColor.warning) }
-    PianoGroup(footer: PianoL10n.s(en: "The island changes at the next restart. With it, full-screen apps leave a black strip at the top.",
-                                   zh: "灵动岛下次重启后生效；打开时，全屏应用在屏幕顶部会留一条黑边。")) {
+    PianoGroup(footer: PianoL10n.s(en: "Turning the Dynamic Island on or off counts from the next restart. With it, full-screen apps leave a black strip at the top.",
+                                   zh: "灵动岛打开或关掉，都在下次重启后生效；打开时，全屏应用在屏幕顶部会留一条黑边。")) {
       PianoSwitchRow(id: "tile.smoothFirst", title: PianoL10n.s(en: "Smoothness first", zh: "流畅优先"),
                      note: PianoL10n.s(en: "Windows lose their see-through effect; moving them gets smoother", zh: "关掉窗口的透明效果，拖动和切换更流畅"), isOn: store.smoothFirstOn) { _ in store.toggleSmoothFirst() }
       PianoLine()

@@ -1,20 +1,20 @@
 # macOS's Dynamic Island on the tablet (W-460)
 
 macOS 27.3 has a Dynamic Island of its own for the 14 and 16 inch MacBook Pro. On this tablet it comes up with two values in the device
-tree; nothing of Apple's is changed, and we draw nothing. It is on by default.
+tree; nothing of Apple's is changed, and we draw nothing. It is off by default (W-584), and a switch turns it on.
 
 Marks: **M** measured on tablet 1 (2026-12-31), **D** read from macOS's data or our source, **I** inferred, to be seen on a tablet.
 
 ## 1. What makes it appear
 
-`/product` of the device tree (`configs/k273-adt.toml`), the values of the real Mac17,11, whose identity the tablet has:
+`/product` of the device tree. "On" has the values of the real Mac17,11, whose identity the tablet has:
 
 | Property | On | Off | Who reads it |
 |---|---|---|---|
 | `artwork-device-subtype` | 1986 | 0 | MobileGestalt, then the system's appearance: the picture of the screen's outline, `Eraserhead_1986` (D) |
 | `partially-occluded-display` | 1 | not there | MobileGestalt: the display has something in front of it (D) |
 
-Off is exactly the device tree of `v1.3.7` and before. The first use of these two values on a machine without the camera housing is
+Off is what a release's device tree says (`configs/k273-adt.toml`), the same as in `v1.3.7` and before. The first use of these two values on a machine without the camera housing is
 sqlsec/Snapdragon-Hackintosh's (MIT), for the Yoga Slim 7x.
 
 What shows (M): a pill of 61 x 33 points in the middle, 8.8 to 42.4 points below the top edge. With music it is 147 points wide, with
@@ -26,27 +26,30 @@ Piano Monitor > All Settings > Display & Flashlight > "Dynamic Island". It count
 
 ```sh
 sudo piano-update island          # how it is now, and from the next restart on
-sudo piano-update island off      # or on
+sudo piano-update island on       # or off
 ```
 
-One word of macOS's entry in the boot menu (`EFI/UniXNU/unixnu.toml`) is the choice: `piano-island=0` is off, no word is on.
+One word of macOS's entry in the boot menu (`EFI/UniXNU/unixnu.toml`) is the choice: `piano-island=1` is on, no word is off. "Off" takes the
+word out, also a `piano-island=0` of a test build from before W-584, which means off as well.
 
 1. Piano Monitor asks `piano-power-settings` (key `DynamicIsland`, [policy.md](policy.md)), which runs `piano-update island`.
 2. That writes the menu with `piano-esp-fat`: the new contents first, then one directory sector, then the old contents are freed. A power
    cut leaves the old menu or the new one. One writer at a time; while an update is being prepared it refuses, and the switch says so.
-3. At the next start `ARMPlatformStandIn` finds the word and puts the two values back to "off" before any program runs
-   (`package/include/PianoIsland.h`). `ioreg -rc PianoNvramIdentityStandIn` has the outcome as `PianoIsland`: `on`, `off`, `no-product-node`
-   or `refused`.
+3. At the next start `ARMPlatformStandIn` finds the word and puts the two values of "on" into `/product` before any program runs
+   (`package/include/PianoIsland.h`): both, or none. `ioreg -rc PianoNvramIdentityStandIn` has the outcome as `PianoIsland`: `on`, `off`,
+   `no-product-node` or `refused` (the last two: no island).
 4. An update carries the word over (`boot_args.KEEP`, `menu_config.carry_args`). If a menu comes without it all the same, the daemon
-   sees at its start that this boot does not follow the choice and writes it once more, for the restart after.
+   sees at its start that this boot does not follow the choice and writes it once more, for the restart after. Only a choice somebody made
+   counts: with none in the plist the daemon writes nothing.
 
-The switch needs the kernel collection, the userland and the device tree of the same release. With an older kernel collection the word is ignored
-and the island stays on.
+The switch needs the kernel collection, the userland and the device tree of the same release. An older kernel collection ignores the word, and
+there is no island. What is told as "now" (Piano Monitor, `piano-update island`) is read from the device tree of the running system, not from
+the word, so both say after the restart that the island is not there yet.
 
 ## 3. What of ours is at the top of the screen
 
 The island's size in points goes with the screen's long side. The shared numbers are in `tooling/native/piano-island/IslandStrip.h`: a strip
-of 45 points at 1600 x 1068. Without the island everything is where it was.
+of 45 points at 1600 x 1068. Without the island everything is where it was in `v1.3.7`.
 
 | What | With the island |
 |---|---|
@@ -54,7 +57,7 @@ of 45 points at 1600 x 1068. Without the island everything is where it was.
 | face unlock hint on the unlock page | 6 points below the strip (was 12 below the top edge, under the pill) |
 | three fingers down in a full-screen app: pill and card | 8 points below the strip (were 20 and 36 below the edge) |
 | on-screen keyboard at the top (lock screen, password page) | below the strip where there is no menu bar; else below the menu bar as before |
-| PIN, pattern and password page | the clock and the keys begin below the strip at every scaling. At the largest text in portrait the clock moved down by 11 points, clear of the hint |
+| PIN, pattern and password page | the clock and the keys begin below the strip at every scaling. At the largest text in portrait the clock is 11 points lower, clear of the hint |
 | panel, settings, reports, first start, update notes, floating keyboard, selection bar | inside the area macOS leaves free; nothing to do |
 | notes of the panel, brightness and torch | at the bottom |
 
@@ -77,7 +80,7 @@ Mac17,11 takes the strip away while the island is on (D): the height comes with 
 
 - System Settings > Menu Bar > "Automatically hide and show the menu bar": "Never" keeps the menu bar in the strip instead of black. It gives no room back.
 - An app can draw beside the pill by itself (`NSScreen.safeAreaInsets`, `auxiliaryTopLeftArea`, `auxiliaryTopRightArea`).
-- Whoever wants the 45 points switches the island off.
+- Whoever wants the 45 points leaves the island off.
 
 ## 5. Other screens and scalings
 
@@ -101,4 +104,4 @@ belongs to the built-in panel (D).
 | a power cut in every write, two writers | `tooling/native/piano-esp-fat/tests/test_piano_esp_fat.py` |
 | the daemon | `tooling/native/piano-power-settings/tests/run-power-settings-host.sh` |
 | the switch and the item's width in both languages | `tooling/native/piano-monitor-app/Panel/tests/run-panel-host.sh` |
-| hint, pull cards, keyboard | `tooling/native/piano-unlock/tests/run-unlock-host.sh`, `tooling/native/piano-osk/tests/run-osk-host.sh` |
+| hint, the clock on the PIN page, pull cards, keyboard | `tooling/native/piano-unlock/tests/run-unlock-host.sh`, `tooling/native/piano-osk/tests/run-osk-host.sh` |

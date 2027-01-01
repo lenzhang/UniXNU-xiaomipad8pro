@@ -26,7 +26,7 @@
 // automatic mode (values on | off, applied to its piano-backlight-auto property, see ps_backlight_decide); PS_CHARGE_LIMIT is
 // PianoPower's charge limit (values on | off, applied through its 6-key setProperties transaction, see ps_charge_decide);
 // PS_AUTO_DEEP_SLEEP is piano-sleepd's screen-off auto deep sleep on battery (values on | off, default on). PS_ISLAND is macOS's own
-// Dynamic Island (values on | off, default on), a word of the boot menu that "piano-update island" writes: from the next start on.
+// Dynamic Island (values on | off, default off), a word of the boot menu that "piano-update island" writes: from the next start on.
 enum ps_key { PS_LID_BATTERY, PS_POWER_KEY, PS_AUTO_BRIGHTNESS, PS_CHARGE_LIMIT, PS_AUTO_DEEP_SLEEP, PS_ISLAND, PS_NKEYS };
 #define PS_NPOLICY 2
 enum ps_value { PS_SLEEP = 0, PS_DISPLAY_OFF = 1, PS_NVALUES };
@@ -58,7 +58,8 @@ static inline struct ps_settings ps_defaults(void)
 {
   // ChargeLimit defaults off: a missing key (every install before it existed) charges to 100 %, exactly the behaviour before.
   // AutoDeepSleepOnDisplayOff defaults on: battery screen-off sleeps after piano-sleepd's 15 s grace period unless busy.
-  struct ps_settings s = {{PS_SLEEP, PS_DISPLAY_OFF, PS_AUTO_ON, PS_CHG_OFF, PS_AUTO_ON, PS_AUTO_ON}, 0};
+  // DynamicIsland defaults off: what a release's device tree says.
+  struct ps_settings s = {{PS_SLEEP, PS_DISPLAY_OFF, PS_AUTO_ON, PS_CHG_OFF, PS_AUTO_ON, PS_AUTO_OFF}, 0};
   return s;
 }
 

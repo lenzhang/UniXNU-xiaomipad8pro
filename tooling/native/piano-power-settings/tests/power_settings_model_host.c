@@ -66,12 +66,13 @@ int main(void)
   CHECK(d.v[PS_LID_BATTERY] == PS_SLEEP && d.v[PS_POWER_KEY] == PS_DISPLAY_OFF &&
         d.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_ON && d.v[PS_CHARGE_LIMIT] == PS_CHG_OFF &&
         d.v[PS_AUTO_DEEP_SLEEP] == PS_AUTO_ON);   // a missing key charges to 100 % and auto-sleeps on screen off
-  // the Dynamic Island: on unless chosen otherwise; the menu is written again only for a choice that this boot does not follow
-  CHECK(d.v[PS_ISLAND] == PS_AUTO_ON && !strcmp(ps_value_name(PS_ISLAND, PS_AUTO_ON), "on") && ps_value_parse_for(PS_ISLAND, "off") == PS_AUTO_OFF &&
+  // the Dynamic Island: off unless chosen otherwise; the menu is written again only for a choice that this boot does not follow
+  CHECK(d.v[PS_ISLAND] == PS_AUTO_OFF && !strcmp(ps_value_name(PS_ISLAND, PS_AUTO_ON), "on") && ps_value_parse_for(PS_ISLAND, "off") == PS_AUTO_OFF &&
         ps_value_parse_for(PS_ISLAND, "sleep") < 0);
   struct ps_settings isl = d;
-  CHECK(!ps_island_again(&isl, 0) && !ps_island_again(&isl, 1));   // no choice made: a tablet whose release has no island stays as it is
+  CHECK(!ps_island_again(&isl, 0) && !ps_island_again(&isl, 1));   // no choice made: nothing is written
   isl.given = 1u << PS_ISLAND;
+  isl.v[PS_ISLAND] = PS_AUTO_ON;
   CHECK(ps_island_again(&isl, 0) && !ps_island_again(&isl, 1) && !ps_island_again(&isl, -1));
   isl.v[PS_ISLAND] = PS_AUTO_OFF;
   CHECK(!ps_island_again(&isl, 0) && ps_island_again(&isl, 1) && !ps_island_again(&isl, -1));

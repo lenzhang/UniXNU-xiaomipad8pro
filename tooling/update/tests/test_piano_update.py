@@ -330,41 +330,58 @@ class Round(unittest.TestCase):
         menu.parent.mkdir(parents=True)
         (self.root / 'bin/pgrep').write_text('#!/bin/sh\n[ -e "$PAD/staging" ]\n')
         menu.write_text(fixture.MENU)
-        self.assertEqual(self.tool('island'), (0, 'the Dynamic Island is on\n'))
-        self.assertEqual(self.tool('island', 'on'), (0, 'the Dynamic Island is on\n'))
-        self.assertEqual(menu.read_text(), fixture.MENU)                    # nothing to change: not written
-        self.assertEqual(self.tool('island', 'off'), (0, 'the Dynamic Island is on; off from the next restart on\n'))
-        args = 'args = "data-persist=2 piano-boot-guard=180'
-        self.assertEqual(menu.read_text(), fixture.MENU.replace(args, args + ' piano-island=0'))    # one word of one entry, byte for byte
-        self.assertFalse(menu.with_name('unixnu.toml.new').exists())
-        self.assertEqual(self.tool('island', 'off')[0], 0)                  # once is enough
-        self.assertEqual(menu.read_text().count('piano-island'), 1)
-        (self.root / 'bootargs').write_text('data-persist=2 piano-boot-guard=180 piano-island=0')
+        product = self.root / 'product'                                     # /product of this start's device tree
+        product.write_text('      "artwork-device-subtype" = <00000000>\n')
+        ioreg = self.root / 'bin/ioreg'
+        ioreg.write_text('#!/bin/sh\n[ "$*" = "-p IODeviceTree -r -n product -d 1" ] && cat "$PAD/product"\n')
+        ioreg.chmod(0o755)
         self.assertEqual(self.tool('island'), (0, 'the Dynamic Island is off\n'))
+        written = menu.stat().st_ino, menu.stat().st_mtime_ns
+        self.assertEqual(self.tool('island', 'off'), (0, 'the Dynamic Island is off\n'))
+        self.assertEqual((menu.stat().st_ino, menu.stat().st_mtime_ns), written)    # nothing to change: not written
         self.assertEqual(self.tool('island', 'on'), (0, 'the Dynamic Island is off; on from the next restart on\n'))
+        args = 'args = "data-persist=2 piano-boot-guard=180'
+        self.assertEqual(menu.read_text(), fixture.MENU.replace(args, args + ' piano-island=1'))    # one word of one entry, byte for byte
+        self.assertFalse(menu.with_name('unixnu.toml.new').exists())
+        self.assertEqual(self.tool('island', 'on')[0], 0)                   # once is enough
+        self.assertEqual(menu.read_text().count('piano-island'), 1)
+        # A kernel collection that does not know the word: what this start has is the device tree's word, not the boot line's.
+        (self.root / 'bootargs').write_text('data-persist=2 piano-boot-guard=180 piano-island=1')
+        self.assertEqual(self.tool('island'), (0, 'the Dynamic Island is off; on from the next restart on\n'))
+        product.write_text('      "artwork-device-subtype" = <c2070000>\n      "partially-occluded-display" = <01000000>\n')
+        self.assertEqual(self.tool('island'), (0, 'the Dynamic Island is on\n'))
+        self.assertEqual(self.tool('island', 'off'), (0, 'the Dynamic Island is on; off from the next restart on\n'))
         self.assertEqual(menu.read_text(), fixture.MENU)
+
+        # The "off" of before W-584 is no word of today's: off takes it out, on replaces it.
+        before = fixture.MENU.replace(args, args + ' piano-island=0')
+        for choice, after in (('off', fixture.MENU), ('on', fixture.MENU.replace(args, args + ' piano-island=1'))):
+            menu.write_text(before)
+            self.assertEqual(self.tool('island'), (0, 'the Dynamic Island is on; off from the next restart on\n'))
+            self.assertEqual(self.tool('island', choice)[0], 0)
+            self.assertEqual(menu.read_text(), after)
 
         # Another system starts by itself: macOS's entry all the same.
         other = fixture.MENU.replace('default = "macos-27.3"', 'default = "ubuntu"').replace('id = "macos-27.3"\n', 'id = "macos"\n')
         menu.write_text(other)
-        self.assertEqual(self.tool('island', 'off')[0], 0)
-        self.assertEqual(menu.read_text(), other.replace(args, args + ' piano-island=0'))
+        self.assertEqual(self.tool('island', 'on')[0], 0)
+        self.assertEqual(menu.read_text(), other.replace(args, args + ' piano-island=1'))
 
         # What it cannot change safely stays as it is.
-        full = args + ' ' + 'x' * (1008 - len('data-persist=2 piano-boot-guard=180') - 1 - len(' piano-island=0') + 1)
+        full = args + ' ' + 'x' * (1008 - len('data-persist=2 piano-boot-guard=180') - 1 - len(' piano-island=1') + 1)
         for text, why in ((fixture.MENU.replace(args, full), 'no room'), (fixture.MENU.replace(args, args + r' a=\"b\"'), 'cannot be read'),
                           (fixture.MENU.replace('default = "macos-27.3"', 'default = "ubuntu"'), 'cannot be read'),
                           (fixture.MENU.replace(args + '"', 'args = ""'), 'cannot be read')):
             self.assertNotEqual(text, fixture.MENU)
             menu.write_text(text)
-            rc, said = self.tool('island', 'off')
+            rc, said = self.tool('island', 'on')
             self.assertEqual((rc, menu.read_text()), (1, text), said)
             self.assertIn(why, said)
         menu.write_text(fixture.MENU.replace(args, full[:-1]))
-        self.assertEqual(self.tool('island', 'off')[0], 0)                  # exactly full
+        self.assertEqual(self.tool('island', 'on')[0], 0)                  # exactly full
         menu.write_text(fixture.MENU)
         (self.root / 'staging').touch()                                     # an update is being prepared, from a copy of the menu
-        rc, said = self.tool('island', 'off')
+        rc, said = self.tool('island', 'on')
         self.assertEqual((rc, menu.read_text()), (1, fixture.MENU))
         self.assertIn('try again', said)
         self.assertEqual(self.tool('island', 'maybe')[0], 1)

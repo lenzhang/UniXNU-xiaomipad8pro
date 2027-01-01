@@ -157,6 +157,36 @@ struct PianoPinPadViewTest {
         window.contentView = nil
     }
 
+    // The PIN page's clock is where it was before macOS's Dynamic Island; with the island it is lower only at the largest text in portrait.
+    static func testClockPlace() {
+        func clockTop(_ size: CGSize, _ island: Bool) -> CGFloat {
+            piano_island_host_shown = island
+            defer { piano_island_host_shown = false }
+            let model = PianoUnlockStatusModel.parse(json: "{\"username\":\"macos\",\"pinEnabled\":true,\"pinLength\":4}")
+            let view = PianoFirstTouchHostingView(rootView: PianoUnlockRootView(
+                initialStatus: model, onVerifyPin: { _, _ in }, onVerifyPattern: { _, _ in }, onVerifyNative: { _, _, _ in },
+                onUpdatePrefs: { _, _, _ in }, onFetchStatus: { _ in }, onSetOskVisible: { _, done in done(false, false, false) }))
+            let window = KeyableWindow(contentRect: CGRect(origin: CGPoint(x: -20000, y: -20000), size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = view
+            window.orderBack(nil)
+            pump(0.3)
+            defer { window.contentView = nil }
+            func nodes(_ node: AnyObject) -> [AnyObject] { [node] + (node.accessibilityChildren?() ?? []).flatMap { nodes($0 as AnyObject) } }
+            func words(_ node: AnyObject) -> String { (node.accessibilityLabel?() ?? "") + ((node.accessibilityValue?() as Any?) as? String ?? "") }
+            guard let date = nodes(view).first(where: { words($0).contains("月") && words($0).contains("日") }) else {
+                fputs("FAIL: no date on the PIN page at \(size)\n", stderr); exit(1)
+            }
+            return size.height - window.convertFromScreen(date.accessibilityFrame!()).maxY
+        }
+        for (size, before, moved) in [(CGSize(width: 854, height: 1280), 76.8, 11.2), (CGSize(width: 1068, height: 1600), 96, 0), (CGSize(width: 1600, height: 1068), nil, 0)] as [(CGSize, CGFloat?, CGFloat)] {
+            let without = clockTop(size, false), with = clockTop(size, true)
+            guard abs(with - without - moved) <= 1, before.map({ abs(without - $0) <= 2 }) ?? true else {
+                fputs("FAIL: the PIN page's clock at \(Int(size.width))x\(Int(size.height)): \(without) points down, \(with) with the island\n", stderr); exit(1)
+            }
+        }
+    }
+
     // The password page: clock, field and the way back are whole, between the strip of macOS's Dynamic Island (45 points) and
     // PianoTouchKeyboard across the bottom; also with a message, and with the page's own keyboard opened beside it (W-489).
     static func testPasswordPlace(_ size: CGSize, _ picture: String?) {
@@ -244,7 +274,8 @@ struct PianoPinPadViewTest {
             for size in [CGSize(width: 1600, height: 1068), CGSize(width: 1068, height: 1600)] {
                 testPasswordPlace(size, CommandLine.arguments.count > 2 ? CommandLine.arguments[2] + ".password-\(Int(size.width)).png" : nil)
             }
-            print("PASS: piano-unlock pin_pad_view_test password (clock, field and way back above the keyboard; 1600x1068 and 1068x1600)")
+            testClockPlace()
+            print("PASS: piano-unlock pin_pad_view_test password (clock, field and way back above the keyboard; 1600x1068 and 1068x1600; the PIN page's clock without and with the island)")
             return
         }
         for size in [CGSize(width: 1600, height: 1068), CGSize(width: 1068, height: 1600)] {

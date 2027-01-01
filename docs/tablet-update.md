@@ -20,7 +20,7 @@ sudo piano-update install                # restart, install, restart
 sudo piano-update install --from FILE    # the same from a package file, or from an address typed here
 sudo piano-update previous               # go back to the version before
 piano-update status                      # what runs, how the last update ended
-sudo piano-update island off             # macOS's Dynamic Island from the next restart on (island.md); on, or no word: how it is
+sudo piano-update island on              # macOS's Dynamic Island from the next restart on (island.md); off, or no word: how it is
 ```
 
 A package file (`publish --tar piano-update-NAME.tar`) also works from a USB stick: start the maintenance system in the start

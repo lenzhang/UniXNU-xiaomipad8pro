@@ -40,7 +40,7 @@ ANSWERS = {'touch_mode': 'machdep.piano_touch_mode', 'panel_hz': 'machdep.piano_
            'keep_awake': "pmset -g assertions 'PianoMonitor Keep Awake'", 'monitor_pid': 'pgrep PianoMonitor', 'smooth': 'com.apple.universalaccess reduceTransparency',
            'reports': '~/Desktop/piano-feedback-*.tar.gz', 'clip': 'the clipboard', 'front': 'the frontmost app'}
 DEFAULTS = {'system.LidCloseOnBattery': 'sleep', 'system.PowerKeyShortPress': 'displayOff', 'system.AutomaticBrightness': 'on', 'system.ChargeLimit': 'off',
-            'system.AutoDeepSleepOnDisplayOff': 'on', 'system.DynamicIsland': 'on', 'osk.LayoutMode': 'docked', 'rotated.Locked': False, 'smooth': '0',
+            'system.AutoDeepSleepOnDisplayOff': 'on', 'system.DynamicIsland': 'off', 'osk.LayoutMode': 'docked', 'rotated.Locked': False, 'smooth': '0',
             'pref.BarNetDualStacked': False, 'pref.closedPollIntervalSeconds': 5.0, 'pref.TorchLevel': 100, 'piano.preferNativeAquaLockScreen': False}
 DOMAINS = {'com.unixnu.piano': 'piano', 'com.unixnu.piano-monitor': 'pref', 'com.unixnu.piano.TouchKeyboard': 'osk',
            'com.unixnu.piano-panel-rate': 'rate', 'com.unixnu.piano-rotated': 'rotated', 'system': 'system'}

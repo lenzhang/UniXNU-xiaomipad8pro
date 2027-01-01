@@ -38,9 +38,11 @@ xcrun --sdk macosx clang++ \
 
 # 2b. The lock screen's own view, in a window outside every display (12 s, beside the rest)
 {
-  xcrun swiftc -parse-as-library -target arm64e-apple-macos26.0 -sdk "$SDK" -import-objc-header "$UNLOCK_DIR/../piano-osk/TouchKeys.h" \
+  printf '#include <stdbool.h>\nbool piano_island_host_shown;\n' > "$TMP/island.c"
+  xcrun clang -target arm64e-apple-macos26.0 -isysroot "$SDK" -c "$TMP/island.c" -o "$TMP/island.o"
+  xcrun swiftc -parse-as-library -target arm64e-apple-macos26.0 -sdk "$SDK" -import-objc-header "$UNLOCK_DIR/Plugin/PianoPinPad.h" -Xcc -DPIANO_ISLAND_HOST_TEST \
     "$UNLOCK_DIR/Plugin/"{PianoLockScreenPolicyCore,PianoPatternGridView,PianoPinPadView}.swift \
-    "$TESTS_DIR/pin_pad_view_test.swift" -o "$TMP/pin_pad_view_test"
+    "$TESTS_DIR/pin_pad_view_test.swift" "$TMP/island.o" -framework IOKit -o "$TMP/pin_pad_view_test"
   "$TMP/pin_pad_view_test" password "$@" &
   PASSWORD_PAGE=$!
   "$TMP/pin_pad_view_test" "$@"

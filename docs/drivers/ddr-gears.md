@@ -55,7 +55,7 @@ comments and Android's use; not measured). One gear is asked for in two ways:
 ## How macOS keeps away from a gear (W-540)
 
 **The installer** writes up to two words into the `args` of macOS's entry in the boot menu (`EFI/UniXNU/unixnu.toml`), as the choice
-`piano-island=0` stands there (`menu_config.ddr_gears`):
+`piano-island=1` stands there (`menu_config.ddr_gears`):
 
 | Word | From | Effect |
 | --- | --- | --- |

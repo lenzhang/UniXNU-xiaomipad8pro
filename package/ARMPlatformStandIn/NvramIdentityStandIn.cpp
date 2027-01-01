@@ -7,8 +7,8 @@
 // keep them across boots (package/include/PianoUnitIdentity.h says why), so this service copies them in once per boot, before any
 // daemon asks. It publishes verdicts only: the two registry properties below and one console line, never a value.
 //
-// The same moment serves the user's "no" to macOS's Dynamic Island (docs/island.md, package/include/PianoIsland.h): two values of the
-// device tree, before the first program asks libMobileGestalt for them.
+// The same moment serves the user's "yes" to macOS's Dynamic Island (docs/island.md, package/include/PianoIsland.h): two values of
+// the device tree, before the first program asks libMobileGestalt for them.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include "PianoIsland.h"

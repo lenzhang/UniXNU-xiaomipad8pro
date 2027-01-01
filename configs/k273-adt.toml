@@ -122,11 +122,9 @@
 "product-soc-name" = "Snapdragon 8 Elite"
 
 ["adt"."product"."u32"]
-# The screen shape macOS draws its own Dynamic Island for (the shape Eraserhead_1986 of SystemAppearance.bundle): the values of the
-# real Mac17,11, as sqlsec/Snapdragon-Hackintosh tools/stage1-kernel/build_x1e_adt.py (MIT) sets them on the Yoga Slim 7x.
-# piano-island=0 in the boot menu puts both back at the start (docs/island.md).
-"artwork-device-subtype" = 1986
-"partially-occluded-display" = 1
+# 0, and no "partially-occluded-display": no Dynamic Island. Who wants it has piano-island=1 in the boot menu, and ARMPlatformStandIn
+# puts the real Mac17,11's two values here at the start (docs/island.md, package/include/PianoIsland.h).
+"artwork-device-subtype" = 0
 "artwork-scale-factor" = 2
 "has-virtualization" = 1
 "thin-bezel" = 1

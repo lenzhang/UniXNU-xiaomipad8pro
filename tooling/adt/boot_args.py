@@ -63,7 +63,7 @@ EFI_MAP_AUDIT_BYTES = 32768
 KEEP = ('piano-reset-after', 'piano-reset-to', 'piano-boot-guard', 'piano-extra-ram-stage',
         EFI_MAP_AUDIT, PROP, 'piano-version', 'piano-userland',
         'piano-ddr-skip', 'piano-ddr-max',   # this tablet's own (menu_config.ddr_gears): the next update reads them on the line
-        'piano-island')     # the user's own word (piano-update island off): an update carries it on the line, where it can be taken out again
+        'piano-island')     # the user's own word (piano-update island on): an update carries it on the line, where it can be taken out again
 SET_RE = re.compile(r'[A-Za-z0-9._-]{1,%d}' % SET_MAX)
 
 MERGED_READERS = {

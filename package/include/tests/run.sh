@@ -10,7 +10,7 @@
 # PianoCamera, PianoBluetooth and PianoWifi run it before their own tests (one full image build runs it several times already).
 # PianoUnitMac.h's sibling PianoUnitIdentity.h (the unit's MLB and ROM into NVRAM from the device tree, docs/identity.md section 11)
 # is unit_identity_host. PianoSmmuLeaf.h (the stage-1 leaf and the ASID of every translating bank) is smmu_leaf_host.
-# PianoIsland.h (piano-island=0: the device tree without the Dynamic Island's two values, docs/island.md) is island_host.
+# PianoIsland.h (piano-island=1: the Dynamic Island's two values into the device tree, docs/island.md) is island_host.
 # PianoDisplayEvents.h (the word in NVRAM's boot-args that keeps Core Animation from waiting for the display) is display_events_host.
 # PianoGccBranches.h (the counted branch votes of QUP1 and the I2C master hub, docs/power.md section 3.8) is gcc_branches_host.
 # PianoCallerPrivilege.h (root, the console user or neither: who sets the charge and audio controls) is caller_privilege_host.

@@ -59,13 +59,16 @@ class Menu(unittest.TestCase):
     def test_what_the_user_changed_of_the_arguments_stays(self):
         self.assertEqual(menu_config.carry_args('a=1 b c=3', 'a=9 c=3 mine=1', 'a=2 b c=4 d'), 'a=9 c=4 d mine=1')
 
-    def test_the_dynamic_island_stays_off_over_an_update(self):
-        # piano-update's "island off" adds the word; were it moved to the device tree with the other piano- words, "island on" could not
+    def test_the_dynamic_island_stays_on_over_an_update(self):
+        # piano-update's "island on" adds the word; were it moved to the device tree with the other piano- words, "island off" could not
         # take it out again, and the next update would not know it for the user's.
+        product = tomllib.loads((device_tree.boot_args.DEVICE / 'configs/k273-adt.toml').read_text())['adt']['product']['u32']
+        self.assertEqual(product['artwork-device-subtype'], 0)              # off is what a release's device tree says
+        self.assertNotIn('partially-occluded-display', product)
         shipped = 'data-persist=2 piano-gpu=1'
-        line = menu_config.carry_args(shipped, shipped + ' piano-island=0', 'data-persist=2 piano-gpu=1 piano-dpu=2')
+        line = menu_config.carry_args(shipped, shipped + ' piano-island=1', 'data-persist=2 piano-gpu=1 piano-dpu=2')
         kept, tail = device_tree.boot_args.fit(line.split(), menu_config.MACOS, force=True)
-        self.assertEqual((kept, tail), (['data-persist=2', 'piano-island=0', 'piano-boot-args=macos'], ['piano-gpu=1', 'piano-dpu=2']))
+        self.assertEqual((kept, tail), (['data-persist=2', 'piano-island=1', 'piano-boot-args=macos'], ['piano-gpu=1', 'piano-dpu=2']))
         self.assertNotIn('piano-island', menu_config.carry_args(shipped, shipped, 'data-persist=2'))
 
     def test_the_gears_this_tablet_must_not_use_stay_over_an_update(self):

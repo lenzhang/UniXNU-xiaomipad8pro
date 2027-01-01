@@ -690,7 +690,7 @@ enum BootFlagClient {
         if let v = xpc_dictionary_get_string(a, "AutoDeepSleepOnDisplayOff") {
           s.autoDeepSleep = String(cString: v) != "off"
         }
-        s.dynamicIsland = xpc_dictionary_get_string(a, "DynamicIsland").map { String(cString: $0) != "off" }
+        s.dynamicIsland = xpc_dictionary_get_string(a, "DynamicIsland").map { String(cString: $0) == "on" }
         s.backlightRequested = xpc_dictionary_get_value(a, "backlight") != nil
           ? Int(xpc_dictionary_get_int64(a, "backlight")) : -1
         s.displayOffRequests = xpc_dictionary_get_uint64(a, "requests")

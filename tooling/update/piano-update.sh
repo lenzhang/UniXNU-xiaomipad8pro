@@ -257,15 +257,15 @@ boot_trust() {  # boot_trust FILE: the trust cache the next start of macOS gets,
   esp_get "$kernel.trustcache" "$1"
 }
 
-# macOS's own Dynamic Island (docs/island.md). On is what the device tree of a release says. Off is one word more in the boot menu's macOS
+# macOS's own Dynamic Island (docs/island.md). Off is what the device tree of a release says. On is one word more in the boot menu's macOS
 # entry, which ARMPlatformStandIn reads at the next start (package/include/PianoIsland.h); an update carries what a user added there.
-ISLAND_OFF=piano-island=0
+ISLAND_ON=piano-island=1
 MENU=EFI/UniXNU/unixnu.toml
 LINE_BYTES=1008     # tooling/adt/boot_args.py LONG_LINE_MAX; DarwinBoot takes 1023
 
 # island_menu FILE [on|off]: the menu with that choice; without one, the choice it has. Fails on a menu it cannot change safely.
 island_menu() {
-  LC_ALL=C awk -v word="$ISLAND_OFF" -v want="${2:-}" -v most="$LINE_BYTES" '
+  LC_ALL=C awk -v word="$ISLAND_ON" -v want="${2:-}" -v most="$LINE_BYTES" '
     function string(line) {      # the basic string after "key =": sets before, value, after
       if (!match(line, /^[ \t]*[a-z]+[ \t]*=[ \t]*["\047]/)) return 0
       before = substr(line, 1, RLENGTH); value = substr(line, RLENGTH + 1)
@@ -292,17 +292,17 @@ island_menu() {
     }
     pass == 2 && section == "entry" && n == mine && /^[ \t]*args[ \t]*=/ {
       if (!string($0) || value == "" || value ~ /\\/) { bad = 1; exit }
-      count = split(value, words, " "); kept = ""; off = 0
+      count = split(value, words, " "); kept = ""; on = had = 0
       for (i = 1; i <= count; i++) {
-        if (words[i] ~ /^piano-island(=|$)/) off = (words[i] == word)
+        if (words[i] ~ /^piano-island(=|$)/) { on = (words[i] == word); had = 1 }
         else kept = kept (kept == "" ? "" : " ") words[i]
       }
       found++
-      if (want == "off" && !off) { kept = kept " " word; if (length(kept) > most) { bad = 1; exit } $0 = before kept after }
-      if (want == "on" && off) $0 = before kept after
+      if (want == "on" && !on) { kept = kept " " word; if (length(kept) > most) { bad = 1; exit } $0 = before kept after }
+      if (want == "off" && had) $0 = before kept after
     }
     pass == 2 && want != "" { print }
-    END { if (bad || found != 1) exit 1; if (want == "") print (off ? "off" : "on") }' "$1" "$1"
+    END { if (bad || found != 1) exit 1; if (want == "") print (on ? "on" : "off") }' "$1" "$1"
 }
 
 island() {      # island [on|off]
@@ -314,11 +314,12 @@ island() {      # island [on|off]
   trap 'rm -rf "$tmp"; cleanup_mounts' EXIT
   ESP_BARE=1
   mount_hidden_esp && esp_get "$MENU" "$tmp/menu" && was=$(island_menu "$tmp/menu") || die 'the boot menu cannot be read'
-  now=on
-  [ "$(argument piano-island)" != 0 ] || now=off
-  if [ -n "${1:-}" ] && [ "$1" != "$was" ]; then
+  now=off       # what this start has, as Piano Monitor reads it (tooling/native/piano-island/IslandStrip.h)
+  if ioreg -p IODeviceTree -r -n product -d 1 2>/dev/null | grep -q '"partially-occluded-display"'; then now=on; fi
+  if [ -n "${1:-}" ]; then
     island_menu "$tmp/menu" "$1" > "$tmp/new" && [ "$(island_menu "$tmp/new")" = "$1" ] || die 'the boot menu has no room for the choice'
-    esp_put "$tmp/new" "$MENU" && esp_get "$MENU" "$tmp/back" && cmp -s "$tmp/new" "$tmp/back" || die 'the boot menu could not be written'
+    cmp -s "$tmp/menu" "$tmp/new" || { esp_put "$tmp/new" "$MENU" && esp_get "$MENU" "$tmp/back" && cmp -s "$tmp/new" "$tmp/back"; } ||
+      die 'the boot menu could not be written'
     was=$1
   fi
   if [ "$was" = "$now" ]; then echo "the Dynamic Island is $now"; else echo "the Dynamic Island is $now; $was from the next restart on"; fi
