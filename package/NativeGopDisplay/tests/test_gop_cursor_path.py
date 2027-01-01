@@ -664,28 +664,26 @@ static void pointerDuringFallback()
   enum Outcome { done, refused, aborted };
   const struct Case {
     const char *name;
-    bool on, moves;
+    bool moves;
     unsigned stale, abort, writtenAfter;
     unsigned copies;
     Outcome outcome;
     bool owed;
   } cases[] = {
-    {"still", true, false, 0, 0, 0, 1, done, false},
-    {"moved", true, true, 0, 0, 0, 2, done, false},
-    {"off", false, true, 0, 0, 0, 1, done, false},
-    {"written under the rows", true, true, 1, 0, 1, 1, refused, true},
-    {"a layer that cannot be read", true, true, 1, 0, 0, 1, refused, false},
-    {"written before the pointer's new place", true, true, 2, 0, 0, 2, refused, true},
-    {"written before the picture is shown", true, true, 0, 0, 2, 2, refused, true},
-    {"written before a picture with a still pointer is shown", true, false, 0, 0, 1, 1, refused, true},
-    {"no memory for the rows", true, true, 0, 1, 0, 1, aborted, false},
-    {"no memory for the pointer's new place", true, true, 0, 2, 0, 2, aborted, false},
+    {"still", false, 0, 0, 0, 1, done, false},
+    {"moved", true, 0, 0, 0, 2, done, false},
+    {"written under the rows", true, 1, 0, 1, 1, refused, true},
+    {"a layer that cannot be read", true, 1, 0, 0, 1, refused, false},
+    {"written before the pointer's new place", true, 2, 0, 0, 2, refused, true},
+    {"written before the picture is shown", true, 0, 0, 2, 2, refused, true},
+    {"written before a picture with a still pointer is shown", false, 0, 0, 1, 1, refused, true},
+    {"no memory for the rows", true, 0, 1, 0, 1, aborted, false},
+    {"no memory for the pointer's new place", true, 0, 2, 0, 2, aborted, false},
   };
   constexpr uint8_t last = 0xa5;
   for (const Case &c : cases) {
     NativeGopDisplay d;
     d.fDirectEnabled = true;
-    d.scratch.composeCursor.enabled = c.on;
     std::vector<uint8_t> panel(size_t(2136) * 12800, last);
     const auto untouched = panel;
     d.fScanout = panel.data();
@@ -724,7 +722,7 @@ static void pointerDuringFallback()
       job.overlayChanged = false;
     };
     d.afterCopy = [&] {
-      if (c.on) assert(panel == untouched);
+      assert(panel == untouched);
       if (d.copies == c.writtenAfter) ++b.seed;
     };
     bool settled = frame(b);
@@ -732,7 +730,7 @@ static void pointerDuringFallback()
       std::printf("pointer during a fallback, '%s': %u copies, settled %d, shown %d\n", c.name, d.copies, settled, shown);
       std::abort();
     }
-    assert(d.pointerCouldMove == unsigned(c.on) && !d.scratch.composeCursor.active);
+    assert(d.pointerCouldMove == 1 && !d.scratch.composeCursor.active);
     assert(d.scratch.composeCursor.redrawn == c.copies - 1 && !d.legacy && !b.lease.refs);
     if (c.outcome == aborted) {
       assert(panel == untouched && d.fDirectNeedsShadow && d.dpu.base == &a && d.dpu.visible && !d.dpu.shadowFrames && !d.fUnfinished);
@@ -748,13 +746,13 @@ static void pointerDuringFallback()
       continue;
     }
     assert(!d.fDirectNeedsShadow && d.dpu.shadowFrames == 1 && !d.dpu.visible && !a.lease.refs);
-    const int32_t x = c.on && c.moves ? 900 : 400;
+    const int32_t x = c.moves ? 900 : 400;
     assert(!d.fUnfinished && !d.fDirectAwaitingBase && d.fPanel.current && d.fPanel.cursor == (Rect{x, 300, 64, 64}));
     const auto at = [&](int32_t column) { return panel[size_t(300) * 12800 + size_t(column) * 4]; };
     const uint8_t rows = c.outcome == aborted ? uint8_t(d.copies) : 1, again = c.outcome == done && c.copies == 2 ? 2 : rows;
     assert(panel.front() == rows && panel.back() == rows && at(400) == again && at(900) == again && at(399) == rows && at(964) == rows);
   }
-  std::puts("GOP pointer during a fallback: 10 cases (still, moved, off, written at every step, unreadable, no memory and again)");
+  std::puts("GOP pointer during a fallback: 9 cases (still, moved, written at every step, unreadable, no memory and again)");
 }
 
 static void directBootCover()

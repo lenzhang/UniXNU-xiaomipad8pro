@@ -162,7 +162,6 @@ static void pointerDuringComposition(Pointer &pointer)
         std::memset(splash.data(), 0, splash.size());
         NativeGopDisplay d;
         auto frame = job(desktop, &pointer, {410, 312});
-        d.state.composeCursor.enabled = true;
         d.moving = &frame;
         d.places = path;
         CHECK(composeOverDirect(d, frame) == ShadowResult::complete && d.places.empty() && d.looks > path.size(), "%s: %u looks", c.what, d.looks);
@@ -172,15 +171,13 @@ static void pointerDuringComposition(Pointer &pointer)
     }
     lateSleeps = 0;
     gCopyThreads = 3;
-    // Nothing moved: the picture is done with its rows. Switched off, or no plane to move: no look, or no second one.
+    // Nothing moved: the picture is done with its rows. No plane to move: no second look.
     // Looks that take long end: the picture does not wait for the pointer.
-    struct Quiet { const char *what; bool enabled, eligible; uint64_t ticks; unsigned looks; };
-    for (const auto &c : {Quiet{"off", false, true, 0, 0}, {"no plane", true, false, 0, 1}, {"slow", true, true, 9000000, 1},
-                          {"two of them", true, true, 5000000, 2}}) {
+    struct Quiet { const char *what; bool eligible; uint64_t ticks; unsigned looks; };
+    for (const auto &c : {Quiet{"no plane", false, 0, 1}, {"slow", true, 9000000, 1}, {"two of them", true, 5000000, 2}}) {
         std::memset(splash.data(), 0, splash.size());
         NativeGopDisplay d;
         auto frame = job(desktop, &pointer, {410, 312});
-        d.state.composeCursor.enabled = c.enabled;
         d.eligible = c.eligible;
         d.lookTicks = c.ticks;
         CHECK(composeOverDirect(d, frame) == ShadowResult::complete && d.looks == c.looks, "%s: %u looks", c.what, d.looks);
@@ -199,7 +196,6 @@ static void pointerDuringComposition(Pointer &pointer)
         d.fDirectEnabled = true;
         d.staleFrom = c.staleFrom;
         d.heldAt = c.heldAt;
-        d.state.composeCursor.enabled = true;
         d.moving = &frame;
         d.places = path;
         const auto result = composeOverDirect(d, frame);

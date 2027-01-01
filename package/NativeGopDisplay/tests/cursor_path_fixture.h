@@ -324,7 +324,7 @@ struct NativeGopDisplay {
     gopdirect::Layer layer{};
     PianoDpuDirectRequest direct{};
     gopcompose::Job shadow{};
-    gopcompose::ComposeCursor composeCursor{.enabled = true};
+    gopcompose::ComposeCursor composeCursor;
     gopcompose::Plan glyph;
     struct {
       gopcompose::Overlay overlay;

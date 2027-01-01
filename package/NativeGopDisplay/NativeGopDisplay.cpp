@@ -2297,13 +2297,8 @@ bool NativeGopDisplay::startOnce(IOService *provider)
             delete ring;   // the other display was first
     }
     fSwapTimeline = gFlipTrace ? []() __attribute__((noinline)) { return new SwapState; }() : nullptr;   // not in this stack frame
-    if (fSwapTimeline) {
+    if (fSwapTimeline)
         fSwapTimeline->bootCover.enabled = keepBootPicture;
-        // 0: the pointer stands still while the CPU composes a frame that no lease could be had for.
-        uint32_t composeCursor = 1;
-        PE_parse_boot_argn("native-gop-display-compose-cursor", &composeCursor, sizeof(composeCursor));
-        fSwapTimeline->composeCursor.enabled = composeCursor != 0;
-    }
     fCopyLock = IOLockAlloc();
     thread_t copier = nullptr;
     if (!fSwapTimeline || !fCopyLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {

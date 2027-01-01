@@ -245,9 +245,6 @@ static void movesDuringComposition()
   d.fRelbufInfoLatch = 77;
   d.fCapture.beginWrite();   // the copy thread's, around the job: the fixture stops a second one inside
   pointer.begin(true);
-  assert(!pointer.active);   // the switch
-  pointer.enabled = true;
-  pointer.begin(true);
   for (unsigned id = 2; id <= 40; ++id) {
     auto move = s.move(id, 1200 + int(id) * 40);
     d.submit(move, true);
@@ -297,7 +294,6 @@ static void refusedDuringComposition()
     d.submit(move, true);
     d.drainSwaps_gated(0);
     const int x = d.state.current.x1;
-    pointer.enabled = true;
     pointer.begin(true);
     d.fRelbufInfoLatch = 77;
     d.fCapture.beginWrite();
@@ -311,7 +307,6 @@ static void refusedDuringComposition()
   }
   // Looks end at the limit, and for good once there is no plane to move.
   ComposeCursor p;
-  p.enabled = true;
   p.begin(true);
   assert(p.due(0));
   p.at = 10;

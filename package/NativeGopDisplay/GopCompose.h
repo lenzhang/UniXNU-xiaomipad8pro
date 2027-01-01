@@ -712,7 +712,6 @@ inline bool waitingCursor(const Slot &slot, const Job &frame, Job &move)
 // its own plane, so that plane can go on moving. The copy thread's alone.
 struct ComposeCursor {
   static constexpr uint64_t kNever = UINT64_MAX;
-  bool enabled = false;
   bool active = false;   // the bands read the frame's glyph: it may move, another picture has to wait
   uint64_t at = 0;       // when the plane is looked at next (cursorWaitSlice's deadline)
   uint64_t spent = 0;    // on this composition's looks, in the clock's ticks
@@ -720,7 +719,7 @@ struct ComposeCursor {
 
   void begin(bool possible)
   {
-    active = enabled && possible;
+    active = possible;
     at = spent = 0;
   }
   bool due(uint64_t now) const { return active && now >= at; }
