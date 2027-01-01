@@ -942,7 +942,11 @@ static void mapped_args(void)
     CHECK_EQ(gFake.freeCalls, frees + 1);
     rpcmem_free(m);                            // invalid buffers are ignored
     CHECK_EQ(gFake.freeCalls, frees + 1);
+    // an unmap that fails does not keep the free back: the driver ends the mapping with the connection
+    gFake.buf[1].bytes += 1;
     rpcmem_free(m2);
+    CHECK_EQ(gFake.unmapCalls, unmaps + 2);
+    CHECK_EQ(gFake.freeCalls, frees + 2);
     CHECK_S(remote_handle_close(h), 0);
     rpcmem_deinit();
 }

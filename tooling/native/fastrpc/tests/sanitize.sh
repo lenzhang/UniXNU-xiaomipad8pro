@@ -51,6 +51,10 @@ done
 "$CXX_BIN" -std=c++20 -Wall -Wextra -Werror "${SAN[@]}" -I "$F/include" -I "$F/src" -I "$P" \
     "$F/tests/fastrpc_port_host.cpp" "$F/tests/dspqueue_host.cpp" "$T"/*.o -o "$T/port_host" \
     -framework IOKit -framework CoreFoundation || exit 1
+"$CC_BIN" -std=c11 -Wall -Wextra -Werror "${SAN[@]}" -I "$F/include" -I "$P" "$F/tests/rpcmem_free_host.c" \
+    -o "$T/rpcmem_free_host" -framework IOKit -framework CoreFoundation || exit 1
+"$T/rpcmem_free_host" > "$T/rpcmem_free.log" 2>&1 || bad=1
+sed 's/^/   /' "$T/rpcmem_free.log"
 for i in $(seq 1 "$LOOPS"); do
     "$T/port_host" > "$T/port.$i.log" 2>&1
     rc=$?

@@ -96,7 +96,7 @@ SUITES['package/PianoDp/tests/dp_sm8750_host.cpp'] = ('package/PianoDp/tests/run
 fastrpc = 'package/PianoFastrpc/tests/run-fastrpc-host.sh'
 members(fastrpc, 'package/PianoFastrpc/tests', 'fastrpc_host.cpp')
 SUITES['package/PianoFastrpc/tests/process_host.cpp'] = (fastrpc, 'process-suite.sh')
-members('tooling/native/fastrpc/tests/sanitize.sh', 'tooling/native/fastrpc/tests', 'fastrpc_port_host.cpp dspqueue_host.cpp')
+members('tooling/native/fastrpc/tests/sanitize.sh', 'tooling/native/fastrpc/tests', 'fastrpc_port_host.cpp dspqueue_host.cpp rpcmem_free_host.c')
 for name in ('charge_parity', 'charge_state', 'chargerdata_acsync', 'loan_settle', 'xiaomi_orig_replay',
              'fwset_mca', 'mipps_mca', 'power_buck_health_stress', 'pps_buck_hv2_audit'):
     SUITES[f'package/PianoPower/tests/{name}_host.cpp'] = ('package/PianoPower/tests/run-charge-host.sh', name + '_host')

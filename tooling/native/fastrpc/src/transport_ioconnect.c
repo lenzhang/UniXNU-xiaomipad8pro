@@ -92,7 +92,9 @@ static int tFree(PfTransport *t, int32_t handle) {
     size_t outSize = sizeof out;
     const kern_return_t kr = IOConnectCallMethod((io_connect_t)t->ctx, PF_UC_SEL_FREE, NULL, 0, &in,
                                                  sizeof in, NULL, NULL, &out, &outSize);
-    return krErr(kr);
+    const int rc = krErr(kr);
+    if (rc && traceEnabled()) fprintf(stderr, "fastrpc-user: FREE(handle %d) failed: kr=0x%x errno=%d\n", handle, kr, rc);
+    return rc;
 }
 
 static int tMap(PfTransport *t, int32_t handle, void **addr, uint64_t *bytes) {
@@ -111,10 +113,13 @@ static int tMap(PfTransport *t, int32_t handle, void **addr, uint64_t *bytes) {
 }
 
 static int tUnmap(PfTransport *t, int32_t handle, void *addr, uint64_t bytes) {
-    (void)bytes;
     const kern_return_t kr = IOConnectUnmapMemory64((io_connect_t)t->ctx, (uint32_t)handle,
                                                     mach_task_self(), (mach_vm_address_t)(uintptr_t)addr);
-    return krErr(kr);
+    const int rc = krErr(kr);
+    if (rc && traceEnabled())
+        fprintf(stderr, "fastrpc-user: UNMAP(handle %d, %llu bytes) failed: kr=0x%x errno=%d\n", handle,
+                (unsigned long long)bytes, kr, rc);
+    return rc;
 }
 
 static int tGetInfo(PfTransport *t, uint32_t attribute_id, uint32_t *capability) {

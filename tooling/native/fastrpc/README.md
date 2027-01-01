@@ -33,6 +33,8 @@ with no handle open reports that error once.
 - `tests/fastrpc_port_host.cpp` — the fake user client (the transport ops backed by host mappings) + a fake shell
   answering the wire: the remotectl shapes byte-exact, the calculator round trip, mapped args, the error
   paths.
+- `tests/rpcmem_free_host.c` — `rpcmem_free` over the real transport and a kernel that refuses: with
+  `PIANO_FASTRPC_TRACE=1` a failed unmap or free is one line on stderr.
 - `tests/calculator_skel.c` (+ `calculator_skel.h`, `calculator_skel.ld`) — the DSP-side calculator skel,
   built for Hexagon v75 by `build-calculator-skel.sh` and for the host into the tests, whose fake shell
   calls the same entry points the CDSP shell does.

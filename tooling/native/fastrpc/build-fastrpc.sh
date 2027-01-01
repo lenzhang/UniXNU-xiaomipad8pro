@@ -3,7 +3,7 @@
 # Build the libcdsprpc Darwin port (the NPU lane's S4): the dylib (src/remote_darwin.c + rpcmem_darwin.c +
 # transport_ioconnect.c + the dspqueue port, src/dspqueue_darwin.c + dspqueue_rpc_stub.c, over the
 # PianoFastrpc user client), the piano-fastrpc-hello CLI, the piano-fastrpc-dspqueue probe, and the host
-# tests (tests/fastrpc_port_host.cpp + tests/dspqueue_host.cpp).
+# tests (tests/fastrpc_port_host.cpp + tests/dspqueue_host.cpp, and tests/rpcmem_free_host.c).
 #
 # Usage:
 #   build-fastrpc.sh                             build dylib + CLIs + host tests in out/fastrpc/
@@ -103,6 +103,9 @@ echo "== host tests"
     "$O/calculator_skel_host.o" "$O/htp_iface_stub_host.o" \
     -o "$O/fastrpc_port_host" -framework IOKit -framework CoreFoundation
 "$O/fastrpc_port_host"
+"$CC_BIN" -std=c11 -Wall -Wextra -Werror -O2 -I "$F/include" -I "$P" "$F/tests/rpcmem_free_host.c" \
+    -o "$O/rpcmem_free_host" -framework IOKit -framework CoreFoundation
+"$O/rpcmem_free_host"
 
 echo "== the CLIs without the driver (expected: 'driver is absent', exit 2)"
 set +e
