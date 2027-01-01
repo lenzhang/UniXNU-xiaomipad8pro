@@ -110,6 +110,7 @@ struct NativeGopDisplay {
       uint64_t deferrals = 0, deferredSwaps = 0, cursorBypasses = 0;
     } hold;
     CursorHoldImage cursorHoldImage;
+    ComposeCursor composeCursor;
     BootHandoff bootHandoff;
     InFlight<IOMFBSwapIORequest> flight;
     bool draining = false, completingCursor = false;

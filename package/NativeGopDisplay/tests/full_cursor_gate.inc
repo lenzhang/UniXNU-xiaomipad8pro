@@ -228,11 +228,111 @@ static void movesDuringAcquire()
   assert(d.completeInFlight() && d.completed.back() == 38 && d.state.flight.empty());
 }
 
+// The bands of a frame read its glyph while the pointer goes on. All of it is one write for a shot.
+static void movesDuringComposition()
+{
+  Scene s;
+  auto &d = s.d;
+  auto &pointer = d.state.composeCursor;
+  d.fPanel.flipped = true;
+  d.fDirectNeedsShadow = true;
+  auto base = s.base(1);
+  now = {1000, 1000};
+  d.submit(base, false);
+  d.drainSwaps_gated(0);
+  d.state.current = takeBatch(d);
+  d.fTimedVblankStamp = now.absolute;
+  d.fRelbufInfoLatch = 77;
+  d.fCapture.beginWrite();   // the copy thread's, around the job: the fixture stops a second one inside
+  pointer.begin(true);
+  assert(!pointer.active);   // the switch
+  pointer.enabled = true;
+  pointer.begin(true);
+  for (unsigned id = 2; id <= 40; ++id) {
+    auto move = s.move(id, 1200 + int(id) * 40);
+    d.submit(move, true);
+    d.drainSwaps_gated(0);
+    if (!pointer.at) d.cursorWaitSlice(pointer.at);
+    assert(pointer.at > now.absolute && !pointer.due(now.absolute));
+    now = {pointer.at, pointer.at};
+    assert(pointer.due(now.absolute));
+    d.cursorWaitSlice(pointer.at);
+    assert(d.completeInFlight() && d.completed.back() == id && d.state.current.x1 == move.destination[3].x);
+    assert(d.fCapture.active && d.fRelbufInfoLatch == 77 && d.state.current.overlay == &s.glyph && pointer.moves == id - 1);
+    assert(d.state.isOutstanding(1));
+  }
+  // Another picture would let go of the glyph the bands read. It waits, ready or not, and the frame's own job keeps it.
+  IOSurface replacement{64, 64};
+  auto change = s.move(41);
+  change.surface[3] = &replacement;
+  d.submit(change, true);
+  d.drainSwaps_gated(0);
+  d.readyGlyph = true;
+  const auto presented = d.presented;
+  d.showWaitingCursor();
+  assert(d.presented == presented && !d.completeInFlight() && d.fSlot.busy && d.state.current.overlay == &s.glyph && !d.state.moving.overlay);
+  // The rows are done.
+  pointer.active = false;
+  d.fCapture.finishWrite();
+  d.showWaitingCursor();
+  assert(d.presented == presented + 1 && d.completeInFlight() && d.completed.back() == 41 && d.state.current.overlay == &replacement);
+  assert(!d.fCapture.active && pointer.moves == 39);
+  finishBatch(d, 900000);
+  assert(d.completeInFlight() && d.completed.back() == 1 && d.state.flight.empty());
+}
+
+// A miss leaves the place as it was. A pause, a stop or a drain takes nothing.
+static void refusedDuringComposition()
+{
+  for (unsigned test = 0; test < 4; ++test) {
+    Scene s;
+    auto &d = s.d;
+    auto &pointer = d.state.composeCursor;
+    d.fPanel.flipped = true;
+    auto base = s.base(1), move = s.move(2, 1300);
+    now = {1000, 1000};
+    d.submit(base, false);
+    d.drainSwaps_gated(0);
+    d.state.current = takeBatch(d);
+    d.submit(move, true);
+    d.drainSwaps_gated(0);
+    const int x = d.state.current.x1;
+    pointer.enabled = true;
+    pointer.begin(true);
+    d.fRelbufInfoLatch = 77;
+    d.fCapture.beginWrite();
+    if (test == 0) d.latch = false;
+    if (test == 1) d.fDirectBarrier = true;
+    if (test == 2) d.fCopyStop = true;
+    if (test == 3) d.state.draining = true;
+    d.showWaitingCursor();
+    assert(!d.completeInFlight() && d.fSlot.busy && d.state.current.x1 == x && !pointer.moves && !d.presented);
+    assert(d.fCapture.active && d.fRelbufInfoLatch == 77 && !d.lock.held);
+  }
+  // Looks end at the limit, and for good once there is no plane to move.
+  ComposeCursor p;
+  p.enabled = true;
+  p.begin(true);
+  assert(p.due(0));
+  p.at = 10;
+  p.looked(true, 5, 8);
+  assert(p.active && !p.due(9) && p.due(10));
+  p.looked(true, 4, 8);
+  assert(p.at == ComposeCursor::kNever && !p.due(UINT64_MAX - 1));
+  p.begin(true);
+  p.looked(false, 0, 8);
+  assert(p.at == ComposeCursor::kNever);
+  p.begin(false);
+  assert(!p.due(1));
+}
+
 int main()
 {
   movesDuringAcquire();
+  movesDuringComposition();
+  refusedDuringComposition();
   joined();
   heldAndLate();
   orderedCases();
-  std::puts("N41: 34 early pointer latches, 720 joined triple-buffer frames, wrap, priority, two readers, miss, full ring, shutdown, eleven hold cases");
+  std::puts("N41: 34 early pointer latches, 720 joined triple-buffer frames, wrap, priority, two readers, miss, full ring, shutdown, eleven hold cases, 39 moves during a composition");
 }

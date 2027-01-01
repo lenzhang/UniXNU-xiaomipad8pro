@@ -39,6 +39,9 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'gopfence::Acquire NativeGopDisplay::waitDirectFallback(', 'bool __attribute__((noinline)) NativeGopDisplay::runOrdinaryFallback(',
            'bool NativeGopDisplay::leaveDirectUndrawn(', 'void NativeGopDisplay::leaveUndrawn(',
            'bool NativeGopDisplay::runDirectJob(',
+           'bool __attribute__((noinline)) NativeGopDisplay::planDirectShadow(',
+           'bool __attribute__((noinline)) NativeGopDisplay::composeDirect(',
+           'gopdirect::ShadowResult __attribute__((noinline)) NativeGopDisplay::redrawMovedCursor(',
            'int NativeGopDisplay::directStats(',
            'gopfence::WorkerAcquire __attribute__((noinline)) NativeGopDisplay::acquireWorkerFence(']
 assert 'fSwapTimeline->bootCover.enabled = keepBootPicture;' in driver
@@ -230,6 +233,8 @@ static void directLeaseDiagnostics()
   stats.record(LeaseFailure::noService, {{UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX}});
   for (unsigned i = 1; i < unsigned(LeaseFailure::count); ++i)
     const_cast<uint64_t &>(stats.counter(i)) = UINT64_MAX;
+  auto &pointer = d.scratch.composeCursor;
+  pointer.moves = pointer.us = pointer.maxUs = pointer.redrawn = UINT64_MAX;
   sysctl_req out;
   assert(!d.directStats(nullptr, &d, 0, &out) && out.row.back() == '\0');
   std::istringstream actual(out.row.substr(0, out.row.size() - 1));
@@ -249,6 +254,8 @@ static void directLeaseDiagnostics()
     field(std::string("lease-") + kLeaseFailureNames[i]);
   for (const char *name : {"format", "layout", "width", "height", "stride", "usage"})
     field(std::string("lease-last-") + name);
+  for (const char *name : {"compose-cursor-moves", "compose-cursor-us", "compose-cursor-max-us", "compose-cursor-redrawn"})
+    field(name);
   assert(!(actual >> word));
   gFlipWithheldUncovered = 0;
   std::printf("NativeGopDisplay lease diagnostics: %u causes, legacy sysctl prefix and full-width decimal suffix passed\n",
@@ -650,6 +657,106 @@ static void scaledDesktopDirect()
   std::puts("NativeGopDisplay scaled desktops: 4 sizes direct with the pointer's plane, one refused frame packed and back, rate change, unfinished frame");
 }
 
+// A frame that gets no lease is composed under the direct one before it, and the pointer moves on its plane meanwhile. The boot
+// framebuffer has the last whole picture until the new one is whole, with the pointer in its last place: the panel goes back to it.
+static void pointerDuringFallback()
+{
+  enum Outcome { done, refused, aborted };
+  const struct Case {
+    const char *name;
+    bool on, moves;
+    unsigned stale, abort, writtenAfter;
+    unsigned copies;
+    Outcome outcome;
+    bool owed;
+  } cases[] = {
+    {"still", true, false, 0, 0, 0, 1, done, false},
+    {"moved", true, true, 0, 0, 0, 2, done, false},
+    {"off", false, true, 0, 0, 0, 1, done, false},
+    {"written under the rows", true, true, 1, 0, 1, 1, refused, true},
+    {"a layer that cannot be read", true, true, 1, 0, 0, 1, refused, false},
+    {"written before the pointer's new place", true, true, 2, 0, 0, 2, refused, true},
+    {"written before the picture is shown", true, true, 0, 0, 2, 2, refused, true},
+    {"written before a picture with a still pointer is shown", true, false, 0, 0, 1, 1, refused, true},
+    {"no memory for the rows", true, true, 0, 1, 0, 1, aborted, false},
+    {"no memory for the pointer's new place", true, true, 0, 2, 0, 2, aborted, false},
+  };
+  constexpr uint8_t last = 0xa5;
+  for (const Case &c : cases) {
+    NativeGopDisplay d;
+    d.fDirectEnabled = true;
+    d.scratch.composeCursor.enabled = c.on;
+    std::vector<uint8_t> panel(size_t(2136) * 12800, last);
+    const auto untouched = panel;
+    d.fScanout = panel.data();
+    IOSurface a{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
+    IOSurface b = a;
+    IOSurface arrow{.width = 64, .height = 64, .rowBytes = 256, .memory = {16384}};
+    a.seed = b.seed = arrow.seed = 3;
+    Job job{};
+    bool shown = false;
+    const auto run = [&] {
+      bool flipped = false;
+      shown = false;
+      return d.runDirectJob(job, true, true, flipped, &shown);
+    };
+    const auto frame = [&](IOSurface &base) {
+      job.kind = Job::kFull;
+      ++job.serial;
+      job.base = &base;
+      job.overlay = &arrow;
+      job.x1 = 400;
+      job.y1 = 300;
+      job.flip = job.overlayChanged = job.scanoutFamilyReady = job.scanoutFullscreen = true;
+      job.scanoutActive = job.scanoutChanged = 3;
+      job.scanout[0] = {d.producer, ioSurfaceMemory(&base), base.seed};
+      job.scanout[1] = {d.producer, ioSurfaceMemory(&arrow), arrow.seed};
+      return run();
+    };
+    assert(frame(a) && shown && d.dpu.directFrames == 1 && d.fDirectNeedsShadow && !d.copies);
+    d.gpu.refusal = {pianodisplay::LeaseFailure::lockedRingBusy};
+    d.staleCopy = c.stale;
+    d.abortCopy = c.abort;
+    d.moveDuringCopy = [&] {
+      assert(d.dpu.base == &a && d.dpu.visible && !d.dpu.shadowFrames);
+      if (!c.moves) return;
+      job.x1 = 900;
+      job.overlayChanged = false;
+    };
+    d.afterCopy = [&] {
+      if (c.on) assert(panel == untouched);
+      if (d.copies == c.writtenAfter) ++b.seed;
+    };
+    bool settled = frame(b);
+    if (d.copies != c.copies || settled != (c.outcome != aborted) || shown != (c.outcome == done)) {
+      std::printf("pointer during a fallback, '%s': %u copies, settled %d, shown %d\n", c.name, d.copies, settled, shown);
+      std::abort();
+    }
+    assert(d.pointerCouldMove == unsigned(c.on) && !d.scratch.composeCursor.active);
+    assert(d.scratch.composeCursor.redrawn == c.copies - 1 && !d.legacy && !b.lease.refs);
+    if (c.outcome == aborted) {
+      assert(panel == untouched && d.fDirectNeedsShadow && d.dpu.base == &a && d.dpu.visible && !d.dpu.shadowFrames && !d.fUnfinished);
+      d.abortCopy = 0;
+      settled = run();
+      assert(settled && shown && d.copies == c.copies + 1 && d.scratch.composeCursor.redrawn == c.copies - 1);
+    }
+    if (c.outcome == refused) {
+      // v1.3.6 calls releasePanelSurface() on refusal: bootFlips (not shadowFrames), never showing b's half-made rows (1 or 2).
+      assert(!d.fDirectNeedsShadow && !d.dpu.shadowFrames && d.dpu.bootFlips == 1 && !d.dpu.visible && !a.lease.refs);
+      assert(std::all_of(panel.begin(), panel.end(), [&](uint8_t v) { return v == 0 || v == last; }) && !d.fPanel.current);
+      assert(d.fUnfinished == c.owed && d.fUnfinishedJobs == unsigned(c.owed) && d.fDirectAwaitingBase == !c.owed);
+      continue;
+    }
+    assert(!d.fDirectNeedsShadow && d.dpu.shadowFrames == 1 && !d.dpu.visible && !a.lease.refs);
+    const int32_t x = c.on && c.moves ? 900 : 400;
+    assert(!d.fUnfinished && !d.fDirectAwaitingBase && d.fPanel.current && d.fPanel.cursor == (Rect{x, 300, 64, 64}));
+    const auto at = [&](int32_t column) { return panel[size_t(300) * 12800 + size_t(column) * 4]; };
+    const uint8_t rows = c.outcome == aborted ? uint8_t(d.copies) : 1, again = c.outcome == done && c.copies == 2 ? 2 : rows;
+    assert(panel.front() == rows && panel.back() == rows && at(400) == again && at(900) == again && at(399) == rows && at(964) == rows);
+  }
+  std::puts("GOP pointer during a fallback: 10 cases (still, moved, off, written at every step, unreadable, no memory and again)");
+}
+
 static void directBootCover()
 {
   using gopbootcover::State;
@@ -992,6 +1099,7 @@ int main()
   discardedWriterTakesNoLease();
   shadowFallbackInvalidatesHeldCursor();
   directDesktopWithCursor();
+  pointerDuringFallback();
   scaledDesktopDirect();
   directBootCover();
   windowServerLosslessDesktop();

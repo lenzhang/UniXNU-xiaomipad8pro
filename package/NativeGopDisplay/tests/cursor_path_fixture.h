@@ -143,6 +143,7 @@ uint64_t gFlipWithheldUncovered = 0;
 bool cursorPlaneEnabled() { return gEnabled; }
 uint64_t clockUs = 10000000;
 uint64_t mach_absolute_time() { return clockUs; }
+inline void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks * 1000; }   // a tick is a microsecond here
 uint64_t mach_continuous_time() { return clockUs + 500; }
 uint64_t ticketNowUs() { return clockUs; }
 void invalidateForRead(const uint8_t *, uint64_t) {}
@@ -323,6 +324,13 @@ struct NativeGopDisplay {
     gopdirect::Layer layer{};
     PianoDpuDirectRequest direct{};
     gopcompose::Job shadow{};
+    gopcompose::ComposeCursor composeCursor{.enabled = true};
+    gopcompose::Plan glyph;
+    struct {
+      gopcompose::Overlay overlay;
+      gopcompose::Plan plan;
+      Rect onPanel;
+    } directShadow;
     gopbootcover::State bootCover;
     bool bootCoverInterrupted = false;
     bool needStrictFence = false;
@@ -362,7 +370,11 @@ struct NativeGopDisplay {
   DpuModel dpu, *fDpu = &dpu;
   std::function<bool(PianoDpuCursorRequest &)> combined = [this](PianoDpuCursorRequest &c) { return callCursor(c); };
   NativeGopDisplay() { dpu.cursorCall = &combined; }
-  ~NativeGopDisplay() { dropDecoded(); }
+  ~NativeGopDisplay()
+  {
+    dropDecoded();
+    std::free(fDirectShadowPixels);
+  }
 #ifndef GOP_FRAME_REPLAY
   const OSSymbol *fDpuFlipSymbol = nullptr;
 #endif
@@ -387,6 +399,8 @@ struct NativeGopDisplay {
     return pixels.data();
   }
   uint8_t *fScanout = bootFramebuffer();
+  uint8_t *fDirectShadowPixels = nullptr;
+  uint64_t fWriteNs = 0;
   uint64_t fDirectLastAttempt = 0, fDirectClosedThrough = 0, fDirectShadowSerial = 0, fDirectHits = 0, fDirectFallbacks = 0, fFlips = 0;
   uint64_t fDirectRefused[unsigned(gopdirect::Reason::count)] = {}, fDirectDpuRefused[kPianoDpuFlipResults] = {};
   struct { uint32_t v_width = 3200, v_height = 2136, v_rowBytes = 12800; } fVideo;
@@ -447,6 +461,8 @@ struct NativeGopDisplay {
   bool fCopyAnyPicture = false, fBootPixels = true;
   void clearScanout();
   bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence = false);
+  bool planDirectShadow(const Job &, IOSurface *cursor);
+  bool composeDirect(const Job &, IOSurface *base, IOSurface *cursor, bool covered, bool *shown);
   void leaveUndrawn(const Job &);
   bool leaveDirectUndrawn(const Job &, bool covered);
   bool runOrdinaryFallback(const Job &, bool retired, bool covered, bool &flipped, bool *shown, bool deferFence);
@@ -522,13 +538,33 @@ struct NativeGopDisplay {
     return true;
   }
 #endif
-  bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, IOSurface *, const gopcompose::Overlay &, const Rect &, bool *done)
+  unsigned pointerCouldMove = 0, staleCopy = 0, abortCopy = 0;
+  std::function<void()> moveDuringCopy, afterCopy;
+  gopdirect::ShadowResult redrawMovedCursor(const Job &, IOSurface *base, IOSurface *cursor, gopcompose::Overlay &, gopcompose::Rect &onPanel);
+  // Every byte of a composition's rectangles is its number: in the staged rows, or, published at once, in the boot framebuffer.
+  bool compose(const gopcompose::Plan &plan, const Job &, IOSurface *base, IOSurface *, const gopcompose::Overlay &, const Rect &, bool *done,
+               const void * = nullptr, bool = false, bool * = nullptr, bool = false, bool deferPublish = false)
   {
     ++copies;
+    // The first composition is the frame's, and the pointer moves meanwhile. The next one is that of its new place.
+    pointerCouldMove += scratch.composeCursor.active;
+    if (scratch.composeCursor.active && moveDuringCopy) moveDuringCopy();
     // An import of these tiles is busy until the outstanding display lease ends.
     if (base && base->compression && dpu.lease == &base->lease) return true;
-    *done = true;
-    return false;
+    const size_t stride = fVideo.v_rowBytes, bytes = stride * fVideo.v_height;
+    if (deferPublish && !fDirectShadowPixels) {
+      fDirectShadowPixels = static_cast<uint8_t *>(std::malloc(bytes));
+      assert(fDirectShadowPixels);
+    }
+    const bool refused = copies == staleCopy || copies == abortCopy;
+    if (deferPublish || !refused)
+      for (unsigned i = 0; i < plan.count; ++i)
+        for (int64_t y = plan.rect[i].y; y < plan.rect[i].bottom(); ++y)
+          std::memset((deferPublish ? fDirectShadowPixels : fScanout) + size_t(y) * stride + size_t(plan.rect[i].x) * 4, int(copies),
+                      size_t(plan.rect[i].w) * 4);
+    *done = !refused;
+    if (afterCopy) afterCopy();
+    return copies == abortCopy;
   }
   bool overlayOf(IOSurface *glyph, int32_t x, int32_t y, gopcompose::Overlay *overlay, const gopcompose::CursorGeometry &geometry = {})
   {
