@@ -121,7 +121,10 @@ fault 'a finger that rolls while it lifts types the second character' TouchHands
 fault "the floating keyboard takes a tap's roll for a pull" TouchHands.h 'return way > 30.0f ? way : 30.0f;' 'return way;'
 fault 'a second finger on the same key makes a pull of the first' TouchBoard.m '![(NSObject *)finger isEqual:latest]' 'false'
 fault 'a hand that rests on the keys stops the cursor' TouchBoard.m 'if (shown.kind != TOUCH_CURSOR) {' 'if (true) {'
-fault 'a thumb on one half keeps the other half from the next finger' TouchBoard.m 'self.exclusiveGestureBehavior = NSViewExclusiveGestureBehaviorNotExclusive;' ';'
+# AppKit keeps the next finger from the other half since macOS 27 only: before it (GitHub's machines) there is nothing to find.
+if [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 27 ]; then
+  fault 'a thumb on one half keeps the other half from the next finger' TouchBoard.m 'self.exclusiveGestureBehavior = NSViewExclusiveGestureBehaviorNotExclusive;' ';'
+else echo '  skipped: a thumb on one half keeps the other half from the next finger (not before macOS 27)'; fi
 fault 'a pinch with a finger on each half is none' TouchBoard.m 'if (_part == kTouchRightHalf && self.other)' 'if (false)'
 fault 'a finger on the right half types on the left one' TouchBoard.m 'if (half != self) return [half press:finger point:[self point:p on:half] at:time];' ''
 fault 'a finger whose window went away stays in the count' TouchBoard.m 'if (contactPoints[finger]) contactPoints' 'contactPoints'
