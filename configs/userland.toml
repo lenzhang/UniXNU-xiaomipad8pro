@@ -808,13 +808,13 @@ mode = "0755"
 
 [[unit]]
 name = "piano-pen"
-about = "the Focus Pen in the desktop (tooling/native/piano-pen/README.md): piano-pen-agent, a task of PianoHelper, tells the touch screen whether the pen lies on its charger and brings the cursor to the panel when the pen comes near it; piano-pen shows how far the pen got and keeps the user's choice"
+about = "the Focus Pen in the desktop (tooling/native/piano-pen/README.md): piano-pen-agent, a task of PianoHelper, tells the touch screen whether the pen lies on its charger and brings the cursor to the panel when the pen comes near it and starts the radio setup of a Focus Pen Pro; piano-pen shows how far the pen got and keeps the user's choice"
 default_on = true
 
 [[unit.file]]
 source = "tooling/native/piano-pen/piano-pen-agent.m"
 build = "cc"
-inputs = ["tooling/native/piano-pen/PenSession.h"]
+inputs = ["tooling/native/piano-pen/PenSession.h", "package/PianoTouch/PenKind.h"]
 arch = "arm64"
 cflags = ["-fobjc-arc"]
 frameworks = ["AppKit", "IOKit"]
@@ -824,7 +824,7 @@ mode = "0755"
 [[unit.file]]
 source = "tooling/native/piano-pen/piano-pen.c"
 build = "cc"
-inputs = ["tooling/native/piano-pen/PenSession.h"]
+inputs = ["tooling/native/piano-pen/PenSession.h", "package/PianoTouch/PenKind.h"]
 arch = "arm64"
 frameworks = ["CoreFoundation", "IOKit"]
 dest = "/usr/local/bin/piano-pen"
@@ -832,7 +832,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-pen-pair"
-about = "pairs the Focus Pen on the tablet's charger and names the first missing step to a working pen (tooling/native/piano-pen-pair/README.md): status | scan | pair; Piano Monitor's button runs pair; signed ad hoc with com.apple.private.tcc.allow = [kTCCServiceBluetoothAlways], so AMFI runs it only once its CDHash is in the boot's trust cache"
+about = "pairs the Focus Pen on the tablet's charger and names the first missing step to a working pen (tooling/native/piano-pen-pair/README.md): status | scan | pair | keep; Piano Monitor's button runs pair; signed ad hoc with com.apple.private.tcc.allow = [kTCCServiceBluetoothAlways], so AMFI runs it only once its CDHash is in the boot's trust cache"
 default_on = true
 
 [[unit.file]]
@@ -840,7 +840,7 @@ build = "script"
 command = ["bash", "tooling/native/piano-pen-pair/build.sh", "out/piano-pen-pair"]
 output = "out/piano-pen-pair/piano-pen-pair"
 inputs = ["tooling/native/piano-pen-pair/build.sh", "tooling/native/piano-pen-pair/piano-pen-pair.m", "tooling/native/piano-pen-pair/*.h",
-          "tooling/native/piano-pen-pair/piano-pen-pair.entitlements"]
+          "tooling/native/piano-pen-pair/piano-pen-pair.entitlements", "package/PianoTouch/PenKind.h"]
 dest = "/usr/local/bin/piano-pen-pair"
 mode = "0755"
 
@@ -907,7 +907,7 @@ default_on = true
 
 [[unit.file]]
 source = "tooling/native/piano-panel-rate/piano-panel-rate.c"
-inputs = ["tooling/native/piano-pen/PenSession.h"]
+inputs = ["tooling/native/piano-pen/PenSession.h", "package/PianoTouch/PenKind.h"]
 build = "cc"
 arch = "arm64"
 frameworks = ["CoreFoundation", "CoreGraphics", "ColorSync", "IOKit"]

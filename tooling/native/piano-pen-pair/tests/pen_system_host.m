@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../../../../package/PianoTouch/tests/PenMaps.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } ++checks; } while (0)
 static unsigned checks;
@@ -17,6 +18,8 @@ typedef struct {
     const char *class;
     int vendor, product;        // 0: no such property
     const char *name;
+    const uint8_t *map;
+    size_t mapBytes;
 } Entry;
 static Entry entries[kEntries];
 static int held, next;
@@ -68,6 +71,7 @@ static CFTypeRef fakeRead(io_registry_entry_t handle, CFStringRef key, CFAllocat
     NSString *name = (__bridge NSString *)key;
     if ([name isEqual:@"VendorID"] && entry.vendor) return wrongType ? CFBridgingRetain(@"0x22") : CFBridgingRetain(@(entry.vendor));
     if ([name isEqual:@"ProductID"] && entry.product) return CFBridgingRetain(@(entry.product));
+    if ([name isEqual:@"ReportDescriptor"] && entry.map) return CFDataCreate(NULL, entry.map, (CFIndex)entry.mapBytes);
     if ([name isEqual:@"Product"] && entry.name) return CFBridgingRetain(@(entry.name));
     return NULL;
 }
@@ -86,9 +90,9 @@ static kern_return_t fakeId(io_registry_entry_t entry, uint64_t *out) {
 // The pen as the tablet has it, its driver, and another HID device.
 static void tablet(void) {
     memset(entries, 0, sizeof entries);
-    entries[0] = (Entry){"IOHIDDevice", 0x05ac, 0x0281, "Keyboard"};
-    entries[1] = (Entry){"IOHIDDevice", kPenVendor, kPenProduct, PEN_NAME};
-    entries[2] = (Entry){"PianoPenReports", 0, 0, NULL};
+    entries[0] = (Entry){"IOHIDDevice", 0x05ac, 0x0281, "Keyboard", NULL, 0};
+    entries[1] = (Entry){"IOHIDDevice", kPenVendor, kPenProductM80p, PEN_NAME, NULL, 0};
+    entries[2] = (Entry){"PianoPenReports", 0, 0, NULL, NULL, 0};
     wrongType = false;
 }
 
@@ -109,13 +113,24 @@ int main(void) {
         tablet();
         entries[1].name = NULL;                 // by its IDs, without a name
         CHECK(penHid([NSMutableSet set]) && held == 0);
+        // A pen of the vendor nobody has shown us, without a name: by its report map; a keyboard of the vendor is none.
+        entries[1] = (Entry){"IOHIDDevice", kPenVendor, 0x1234, NULL, kProMap, sizeof kProMap};
+        CHECK(penHid([NSMutableSet set]) && held == 0);
+        entries[1] = (Entry){"IOHIDDevice", kPenVendor, 0x1234, NULL, kKeyboardMap, sizeof kKeyboardMap};
+        CHECK(!penHid([NSMutableSet set]) && held == 0);
+        entries[1] = (Entry){"IOHIDDevice", kPenVendor, kPenProductP81c, NULL, kProMap, sizeof kProMap};
+        CHECK(penHid([NSMutableSet set]) && held == 0);
+        CHECK([hex([NSData dataWithBytes:kProMap length:4]) isEqual:@"05010902"]);
+        tablet();
+        entries[1].name = NULL;
         wrongType = true;
         CHECK(!penHid([NSMutableSet set]) && held == 0);
 
         NSString *phase = nil;
         CHECK(!readDock(&phase).driver && !penScanned() && held == 0);
         sayRadio();
-        (void)penAuthorization, (void)penCentral, (void)penAgentClass, (void)penLogDirectory;
+        sayPen();
+        (void)penHostAddress, (void)penAuthorization, (void)penCentral, (void)penAgentClass, (void)penLogDirectory;
         (void)penLogOpen, (void)penLeave;
     }
     printf("pen_system_host: %u checks passed\n", checks);

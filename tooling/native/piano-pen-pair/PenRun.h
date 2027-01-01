@@ -11,7 +11,7 @@
 #include "PenLog.h"
 #include "PenPair.h"
 
-typedef enum { kStatus, kScan, kPair } Verb;
+typedef enum { kStatus, kScan, kPair, kKeep } Verb;
 
 typedef struct {
     NSTimeInterval radio, ask, scanAgain, connect;
@@ -77,6 +77,7 @@ static bool addressOf(CBCentralManager *central, CBPeripheral *peripheral, uint8
 - (void)start;
 - (void)confirm;        // the user's yes to kPhaseAsk
 - (void)cancel;
+- (void)unanswered;     // nobody is there to say yes or no to kPhaseAsk
 @end
 
 @implementation PenRun {
@@ -86,7 +87,7 @@ static bool addressOf(CBCentralManager *central, CBPeripheral *peripheral, uint8
     CBCentralManager *central;
     CBPeripheral *peer;
     id agent;
-    bool consented, scanning, handed, named, reminded;
+    bool consented, swapped, away, scanning, handed, named, reminded;
     uint8_t charger[6];
     unsigned long reports, addressed;
     NSString *dockPhase;
@@ -168,6 +169,7 @@ static bool addressOf(CBCentralManager *central, CBPeripheral *peripheral, uint8
     const PenResult r = penResult(end);
     say(@"heard: reports=%lu devices=%lu with_address=%lu", reports, (unsigned long)heard.count, addressed);
     sayRadio();
+    sayPen();
     say(@"stages: dock=%d found=%d connected=%d paired=%d hid=%d reports=%d missing=%s", _stages.dock, _stages.found, _stages.connected,
         _stages.paired, _stages.hid, _stages.reports, penStage(_stages));
     say(@"end: result=%s code=%d in_phase=%s after=%.1f next: %s", r.name, r.code, penPhaseName(last), uptime() - phaseSince, r.text.en);
@@ -176,6 +178,7 @@ static bool addressOf(CBCentralManager *central, CBPeripheral *peripheral, uint8
 }
 
 - (void)cancel { [self end:kEndCancelled]; }
+- (void)unanswered { [self end:swapped ? kEndSwapped : kEndCancelled]; }
 
 - (void)confirm {
     if (_phase != kPhaseAsk) return;
@@ -255,13 +258,18 @@ static bool addressOf(CBCentralManager *central, CBPeripheral *peripheral, uint8
         say(@"dock: phase=%@ docked=%d attached=%d address=%s", state, dock.docked, dock.attached, dock.known ? "read" : "none");
     }
     // Kept once read: the charger forgets the pen when it is lifted, and the pairing goes on.
+    if (!dock.known) away = true;
     if (!dock.known || _phase > kPhaseScan || (_stages.dock && !memcmp(charger, dock.address, 6))) return;
-    const bool another = _stages.dock;
+    // Without a moment in between in which the charger had no pen, it is the same one, whose address the charger read in two parts.
+    const bool first = !_stages.dock, another = !first && away;
     memcpy(charger, dock.address, 6);
     _stages.dock = true;
-    if (!another) return;
-    say(@"dock: another pen");
+    away = false;
+    if (first) return;
+    say(@"dock: %@", another ? @"another pen" : @"the same pen, its address corrected");
     _stages.found = false;
+    if (!another) return;
+    swapped = consented;
     consented = false;      // the yes was for the other one
     if (verb == kScan || _phase < kPhaseAsk) return;
     if (scanning) [central stopScan];

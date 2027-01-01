@@ -23,7 +23,7 @@ run() {   # NAME EXIT-CODE RESULT [line that must be in the log | !line that mus
   [ "$code" = "$want" ] || bad="exit $code, not $want"
   grep -q "exit: code=$want reason=$result" "$log" || bad="$bad; no exit line with $result"
   [ "$(stat -f %Lp "$log")" = 600 ] || bad="$bad; the log is not private"
-  if grep -qiE '([0-9a-f]{2}[:-]){5}[0-9a-f]{2}|[0-9a-f]{8}-[0-9a-f]{4}-' "$log" "$T/$name/out"; then bad="$bad; an address or identifier in the log"; fi
+  if grep -qiE '([0-9a-f]{2}[:-]){5}[0-9a-f]{2}|[0-9a-f]{8}-[0-9a-f]{4}-|02a1b2c3d4e5' "$log" "$T/$name/out"; then bad="$bad; an address or identifier in the log"; fi
   for line in "$@"; do
     case $line in
       !*) if grep -q -- "${line#!}" "$log"; then bad="$bad; has '${line#!}'"; fi;;
@@ -37,7 +37,8 @@ scenario() { count=$((count + 1)); run "$@" > "$T/$1.result" & }
 # The yes through a pipe, as Piano Monitor gives it.
 scenario good 0 done "agent=1 address=1" "user: agreed" "scan: begins" "phase: connect" "pairing: bonded" "missing=done" "!phase: dock"
 scenario late-dock 0 done "phase: dock" "user: agreed" "pairing: bonded"
-scenario swapped 6 cancelled "scan: begins" "dock: another pen" "!phase: connect"
+scenario swapped 6 swapped "scan: begins" "dock: another pen" "!phase: connect"
+scenario half-address 0 done "the same pen" "!dock: another pen" "pairing: bonded"
 scenario no-input 6 cancelled "!user: agreed" "!phase: connect"
 scenario nobody 6 no-answer "!scan: begins"
 scenario scan 0 seen "agent=1" "found: by=address" "!phase: ask" "!phase: connect"
@@ -59,6 +60,15 @@ scenario radio-off 3 radio "state=4"
 scenario radio-resets 0 done "state=1" "attempt=2" "pairing: bonded"
 scenario signal 143 "signal 15" "result=cancelled"
 scenario reader-gone 141 "signal 13" "result=cancelled"
+# The radio setup of a Focus Pen Pro (PenKeep.h).
+scenario keep 0 "the pen is gone" "radio setup: done" "!then:"
+scenario keep-read 0 "the pen is gone" "radio setup: done" "!then:"
+scenario keep-no-tap 0 "the pen is gone" "no answer about the double tap" "radio setup: done"
+scenario keep-silent 0 "the pen is gone" "no answer to 31 in step 8" "waits for the pen's next connection" "!setup: done"
+scenario keep-no-slot 0 "the pen is gone" "no free slot" "waits for the pen's next connection" "!setup: done"
+scenario keep-no-service 0 "the pen is gone" "no setup service" "then: give up"
+scenario keep-no-pen 0 "the pen is gone" "no connected pen found" "then: give up"
+scenario keep-no-address 4 no-host-address "host_address=none"
 scenario terminal 0 done "terminal" "user: agreed" "pairing: bonded"
 scenario terminal-no 6 cancelled "!user: agreed" "!phase: connect"
 scenario terminal-nobody 6 no-answer "!user: agreed"
@@ -73,7 +83,7 @@ codesign -d --entitlements - "$tool" 2>/dev/null | grep -q kTCCServiceBluetoothA
 # The program itself needs the trust cache; a copy without the entitlements shows its arguments and a Mac's status.
 cp "$tool" "$T/plain"
 codesign --force --sign - "$T/plain" 2>/dev/null
-for wrong in "" nonsense "scan 5" "status 20" "pair 20 x"; do
+for wrong in "" nonsense "scan 5" "status 20" "keep 20" "pair 20 x"; do
   code=0; "$T/plain" $wrong 2>/dev/null || code=$?
   [ "$code" = 2 ] || { echo "FAIL: '$wrong' exits $code"; exit 1; }
 done

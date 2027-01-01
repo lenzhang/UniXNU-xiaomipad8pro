@@ -6,7 +6,9 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 enum { kTouch = 1, kCharger, kReports };
 static bool hasTouch = true, hasCharger = true, connected, refused, coil = true;
@@ -28,6 +30,12 @@ static CFTypeRef fakeRead(io_registry_entry_t entry, CFStringRef key, CFAllocato
         return CFBridgingRetain(@{@"Docked": onEdge ? @YES : @NO, @"Attached": onEdge == 1 && coil ? @YES : @NO});
     if (entry == kTouch && CFEqual(key, CFSTR("PianoPenScan")) && scan >= 0) return CFRetain(scan ? kCFBooleanTrue : kCFBooleanFalse);
     return NULL;
+}
+static int product = 0x5081;
+static CFTypeRef fakeSearch(io_registry_entry_t entry, const io_name_t plane, CFStringRef key, CFAllocatorRef a, IOOptionBits o) {
+    (void)a;
+    assert(entry == kReports && !strcmp(plane, kIOServicePlane) && CFEqual(key, CFSTR("ProductID")) && o & kIORegistryIterateParents);
+    return CFBridgingRetain(@(product));
 }
 static CFIndex numbersGot;
 static kern_return_t fakeWrite(io_registry_entry_t entry, CFStringRef key, CFTypeRef value) {
@@ -53,6 +61,22 @@ static kern_return_t fakeInterest(IONotificationPortRef port, io_service_t s, co
     if (s) charged = call;
     return s ? KERN_SUCCESS : kIOReturnBadArgument;
 }
+static IOServiceMatchingCallback pens;   // a pen came or went
+static int left;                         // in the one iterator there is
+static kern_return_t fakeWatch(IONotificationPortRef port, const io_name_t type, CFDictionaryRef matching, IOServiceMatchingCallback call, void *c,
+                               io_iterator_t *out) {
+    (void)port, (void)type, (void)c;
+    pens = call;
+    left = 0;
+    *out = 9;
+    return fakeMatch(0, matching) ? KERN_SUCCESS : KERN_SUCCESS;
+}
+static kern_return_t fakeMatchAll(mach_port_t port, CFDictionaryRef matching, io_iterator_t *out) {
+    left = fakeMatch(port, matching) != 0;
+    *out = 9;
+    return KERN_SUCCESS;
+}
+static io_object_t fakeNext(io_iterator_t all) { (void)all; return left ? (left = 0, kReports) : 0; }
 #endif
 static CFPropertyListRef fakePreference(CFStringRef key, CFStringRef app) {
     assert(CFEqual(key, CFSTR("Scan")) && CFEqual(app, CFSTR("com.unixnu.piano.pen")));
@@ -66,14 +90,18 @@ static void fakeChoose(CFStringRef key, CFPropertyListRef value, CFStringRef app
 static int waits;
 static unsigned fakeSleep(unsigned s) { waits += (int)s; if (waits == 3) hasTouch = true; return 0; }
 static int fakeSysctl(const char *name, void *out, size_t *size, void *in, size_t n) {
-    assert(!strcmp(name, "machdep.piano_touch_native") && !in && !n);
-    strlcpy(out, "published=1 penframes=12 penrel=1", *size);
+    assert(!strcmp(name, "machdep.piano_touch_pen") && !in && !n);
+    strlcpy(out, "connected=1 model=3 penframes=12", *size);
     return 0;
 }
 #endif
 #define IOServiceGetMatchingService fakeMatch
 #define IORegistryEntryCreateCFProperty fakeRead
 #define IORegistryEntrySetCFProperty fakeWrite
+#define IORegistryEntrySearchCFProperty fakeSearch
+#define IOServiceAddMatchingNotification fakeWatch
+#define IOServiceGetMatchingServices fakeMatchAll
+#define IOIteratorNext fakeNext
 #define IOServiceAddInterestNotification fakeInterest
 #define IOObjectRelease(x) ((void)(x))
 #define CFPreferencesAppSynchronize(app) ((void)(app))
@@ -88,6 +116,58 @@ static int fakeSysctl(const char *name, void *out, size_t *size, void *in, size_
 #include "../piano-pen-agent.m"
 #undef main
 static void change(void) { charged(NULL, kCharger, 0, NULL); }
+// What the setup program, a shell script here, was told until its input ended.
+static NSString *toldTo(NSString *place, bool ended) {
+    NSString *text = nil;
+    for (int i = 0; i < 400; ++i, usleep(10000)) {
+        text = [NSString stringWithContentsOfFile:place encoding:NSUTF8StringEncoding error:NULL];
+        if ([text hasSuffix:ended ? @"end\n" : @"\n"]) break;
+    }
+    return text;
+}
+static void radioPen(void) {
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString], *got = [folder stringByAppendingPathComponent:@"got"];
+    assert([NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL]);
+    keeperTool = [folder stringByAppendingPathComponent:@"tool"];
+    NSString *script = [NSString stringWithFormat:@"#!/bin/sh\n{ echo \"$*\"; while read line; do echo \"$line\"; done; echo end; } >> '%@'\n", got];
+    assert([script writeToFile:keeperTool atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    assert(!chmod(keeperTool.fileSystemRepresentation, 0755));
+    connected = true;
+    product = 0x4d80;
+    pens(NULL, 9);
+    assert(!keeper);                    // the M80p needs none
+    connected = false;
+    pens(NULL, 9);
+    product = 0x5081;
+    connected = true;
+    pens(NULL, 9);
+    assert(keeper);
+    NSTask *const first = keeper;
+    pens(NULL, 9);
+    assert(keeper == first);            // one for a connection
+    onEdge = 0;
+    change();
+    dark = true;
+    tellKeeper();
+    connected = false;
+    pens(NULL, 9);
+    assert(!keeper && [toldTo(got, true) isEqual:@"keep\nlifted=0 screen=1\nlifted=1 screen=1\nlifted=1 screen=0\nend\n"]);
+    change();                           // nobody listens
+    connected = true;                   // the pen is back: set up anew
+    pens(NULL, 9);
+    assert(keeper && keeper != first);
+    [keeper terminate];
+    [keeper waitUntilExit];
+    tellKeeper();                       // it ended by itself: no signal ends the agent
+    connected = false;
+    pens(NULL, 9);
+    assert(!keeper);
+    later = nil;
+    onEdge = 1;
+    docked = true;
+    dark = false;
+    [NSFileManager.defaultManager removeItemAtPath:folder error:NULL];
+}
 int main(int argc, char **argv) {
     (void)argv;
     (void)program;   // it would open the session's event loop: watchDock is all of it but the cursor
@@ -100,6 +180,9 @@ int main(int argc, char **argv) {
         return 0;
     }
     assert(scan == 0 && writes == 1);   // docked at login
+    radioPen();
+    scan = 0;
+    writes = 1;
     change();
     assert(writes == 1);                // its battery changed
     coil = false;

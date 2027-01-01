@@ -9,6 +9,7 @@
 #define PEN_TEST 1
 #include "../PenLog.h"
 #include "../PenPair.h"
+#include "../PenRadioProtocol.h"
 
 typedef struct {
     bool driver, docked, attached, known;
@@ -35,12 +36,83 @@ static void attachHid(void) {
     if (!is("no-driver")) after(0.6, ^{ taken = true; });
 }
 
+// The Focus Pen Pro's setup service, for the scenarios "keep...".
+static bool keeping(void) { return !strncmp(scenario, "keep", 4); }
+static const uint8_t kTablet[6] = {0x02, 0xa1, 0xb2, 0xc3, 0xd4, 0xe5};
+static NSMutableArray<NSString *> *orders;      // what the pen was told, the opcode and the first byte after the length
+
+@interface FakeValue : NSObject
+@property (nonatomic) CBUUID *UUID;
+@property (nonatomic) CBCharacteristicProperties properties;
+@property (nonatomic) BOOL isNotifying;
+@property (nonatomic) NSData *value;
+@property (nonatomic) NSArray<FakeValue *> *characteristics;    // of a service
+@end
+@implementation FakeValue
++ (FakeValue *)of:(NSString *)uuid properties:(CBCharacteristicProperties)p {
+    FakeValue *v = [FakeValue new];
+    v.UUID = [CBUUID UUIDWithString:uuid];
+    v.properties = p;
+    return v;
+}
+@end
+
 @interface FakePeer : NSObject
 @property (nonatomic) NSUUID *identifier;
 @property (nonatomic) NSString *name;
 @property (nonatomic) NSData *address;
+@property (nonatomic, weak) id<CBPeripheralDelegate> delegate;
+@property (nonatomic) NSArray<FakeValue *> *services;
+@property (nonatomic) BOOL canSendWriteWithoutResponse;
 @end
-@implementation FakePeer
+@implementation FakePeer {
+    FakeValue *write, *notify;
+    unsigned slots;
+}
+- (void)discoverServices:(NSArray<CBUUID *> *)wanted {
+    rule(wanted.count == 1, "only the setup service is looked for");
+    write = [FakeValue of:@PEN_RADIO_WRITE properties:CBCharacteristicPropertyWriteWithoutResponse];
+    notify = [FakeValue of:@PEN_RADIO_NOTIFY properties:CBCharacteristicPropertyNotify | CBCharacteristicPropertyRead];
+    FakeValue *service = [FakeValue of:is("keep-no-service") ? @"180F" : @PEN_RADIO_SERVICE properties:0];
+    service.characteristics = @[write, notify];
+    self.services = @[service];
+    self.canSendWriteWithoutResponse = YES;
+    after(0.01, ^{ [self.delegate peripheral:(id)self didDiscoverServices:nil]; });
+}
+- (void)discoverCharacteristics:(NSArray *)wanted forService:(FakeValue *)service {
+    (void)wanted;
+    after(0.01, ^{ [self.delegate peripheral:(id)self didDiscoverCharacteristicsForService:(id)service error:nil]; });
+}
+- (void)setNotifyValue:(BOOL)on forCharacteristic:(FakeValue *)c {
+    c.isNotifying = on;
+    after(0.01, ^{ [self.delegate peripheral:(id)self didUpdateNotificationStateForCharacteristic:(id)c error:nil]; });
+}
+- (NSUInteger)maximumWriteValueLengthForType:(CBCharacteristicWriteType)type { return type == CBCharacteristicWriteWithoutResponse ? 180 : 512; }
+- (void)writeValue:(NSData *)data forCharacteristic:(FakeValue *)c type:(CBCharacteristicWriteType)type {
+    const uint8_t *b = data.bytes;
+    static bool answering;
+    rule(c == write && type == CBCharacteristicWriteWithoutResponse && !answering, "one command at a time, without a response of the link");
+    rule(data.length >= 2 && data.length == b[1] + 2u && b[0] != 0x6f, "a whole command, and never the reset");
+    if (b[0] == 0x30) rule(data.length == 32 && !memcmp(b + 2, kTablet, 6) && b[9] == slots, "the tablet's address and the pen's own slot");
+    [orders addObject:[NSString stringWithFormat:@"%02x%02x", b[0], data.length > 2 ? b[2] : 0]];
+    static const struct { uint8_t opcode, bytes; } sizes[] = {{0x52, 1}, {0x00, 1}, {0x01, 2}, {0x02, 2}, {0x03, 3}, {0x04, 1}, {0x5f, 1}};
+    uint8_t reply[5] = {b[0] | 0x80, 0, 1, 7, 7};
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) if (sizes[i].opcode == b[0]) reply[1] = sizes[i].bytes;
+    if (b[0] == 0x04) reply[2] = is("keep-no-slot") ? 0xff : (uint8_t)++slots;
+    if (is("keep-no-tap") && b[0] == 0x5f) return;
+    if (is("keep-silent") && b[0] == 0x31) return;
+    NSData *answer = [NSData dataWithBytes:reply length:reply[1] + 2u];
+    notify.value = [NSData dataWithBytes:"\x99" length:1];      // a read too early has something else
+    answering = true;
+    after(0.01, ^{
+        answering = false;
+        self->notify.value = answer;
+        if (!is("keep-read")) [self.delegate peripheral:(id)self didUpdateValueForCharacteristic:(id)self->notify error:nil];
+    });
+}
+- (void)readValueForCharacteristic:(FakeValue *)c {
+    after(0.01, ^{ [self.delegate peripheral:(id)self didUpdateValueForCharacteristic:(id)c error:nil]; });
+}
 @end
 
 @protocol FakeAgentDelegate
@@ -115,10 +187,24 @@ static void attachHid(void) {
 - (void)stopScan { self.isScanning = NO; }
 - (NSArray *)retrieveConnectedPeripheralsWithServices:(NSArray *)services {
     (void)services;
-    return is("connected-pen") ? @[[self peer]] : @[];
+    if (is("connected-pen")) return @[[self peer]];
+    if (!keeping() || is("keep-no-pen")) return @[];
+    static FakePeer *mouse, *pro;
+    if (!pro) {
+        pro = [self peer];
+        pro.name = @PEN_NAME " Pro";
+        mouse = [self peer];
+        mouse.name = @"Mouse";
+    }
+    return @[mouse, pro];
 }
 - (void)connectPeripheral:(FakePeer *)p options:(NSDictionary *)options {
     (void)options;
+    if (keeping()) {
+        rule([p.name hasSuffix:@"Pro"], "the pen and nothing else");
+        after(0.01, ^{ [self.delegate centralManager:(id)self didConnectPeripheral:(id)p]; });
+        return;
+    }
     rule(agreed, "no connection before the user's yes");
     rule([p.address isEqual:[NSData dataWithBytes:kMine length:6]], "only the charger's own pen is connected to");
     static bool reset;
@@ -151,8 +237,11 @@ static Dock readDock(NSString **phase) {
     const double now = NSProcessInfo.processInfo.systemUptime;
     if (!started) started = now;
     const bool on = !is("no-dock") && (!is("late-dock") || now - started > 1.5);
-    Dock dock = {.driver = true, .docked = on, .attached = on, .known = on};
-    memcpy(dock.address, is("swapped") && now - started > 1 ? kOther : kMine, 6);
+    const double since = now - started;
+    const bool between = is("swapped") && since > 1 && since < 1.6, there = on && !between;
+    Dock dock = {.driver = true, .docked = there, .attached = there, .known = there};
+    memcpy(dock.address, is("swapped") && since > 1 ? kOther : kMine, 6);
+    if (is("half-address") && since < 1) memset(dock.address, 0, 4);     // an older charger driver: half of it for a second
     *phase = on ? @"running" : @"wait-ready";
     return dock;
 }
@@ -160,6 +249,8 @@ static bool penHid(NSMutableSet *seen) { (void)seen; return hid; }
 static bool penTaken(void) { return taken; }
 static bool penScanned(void) { return taken; }
 static void sayRadio(void) {}
+static void sayPen(void) {}
+static NSData *penHostAddress(void) { return is("keep-no-address") ? nil : [NSData dataWithBytes:kTablet length:6]; }
 static CBManagerAuthorization penAuthorization(void) { return is("denied") ? CBManagerAuthorizationNotDetermined : CBManagerAuthorizationAllowedAlways; }
 static Class penAgentClass(void) { return is("no-agent") ? Nil : FakeAgent.class; }
 static NSString *penLogDirectory(void) { return @(getenv("PEN_PAIR_LOGS")); }
@@ -205,6 +296,24 @@ static void usePipe(void) {
     close(ends[1]);
 }
 
+// As piano-pen-agent: lifted, then put on the charger and the display off, then the pen is gone.
+static void useAgent(void) {
+    static int ends[2];
+    rule(!pipe(ends) && dup2(ends[0], STDIN_FILENO) == STDIN_FILENO, "a pipe");
+    rule(write(ends[1], "lifted=1 screen=1\n", 18) == 18, "a line");
+    after(3, ^{ rule(write(ends[1], "lifted=0 screen=0\n", 18) == 18, "a line"); });
+    after(4, ^{
+        NSString *all = [orders componentsJoinedByString:@" "];
+        NSString *const setup = @"6101 5200 0000 0100 0200 0300 0400 3002 3101 3201 0400 3002 3102 3202 33";
+        if (is("keep") || is("keep-read") || is("keep-no-tap")) {
+            rule([all hasPrefix:setup] && [all hasSuffix:@" 5101 5f01 5100 6100"] && orders.count == 19, all.UTF8String);
+        } else if (is("keep-silent")) rule([all hasSuffix:@"3002 3101"] && orders.count == 9, "a pen with a slot taken is not set up twice over one link");
+        else if (is("keep-no-slot")) rule([all hasSuffix:@"0300 0400"] && orders.count == 7, all.UTF8String);
+        else rule(!orders.count, all.UTF8String);
+        close(ends[1]);
+    });
+}
+
 int main(int argc, const char *argv[]) {
     if (argc != 2) return 64;
     scenario = argv[1];
@@ -214,6 +323,12 @@ int main(int argc, const char *argv[]) {
     // Not on the main queue: a main thread that is stuck is one of the things to find.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                    ^{ rule(false, "the program ends by itself"); });
+    if (keeping()) {
+        orders = [NSMutableArray array];
+        keepTimes = (PenKeepTimes){.again = 0.2, .step = 1, .reply = 0.3, .read = 0.05};
+        useAgent();
+        return program(2, (const char *[]){"piano-pen-pair", "keep"});
+    }
     if (inTerminal()) useOwnTerminal();
     else usePipe();
     const char *arguments[] = {"piano-pen-pair", is("scan") || is("connected-pen") ? "scan" : "pair", "10"};

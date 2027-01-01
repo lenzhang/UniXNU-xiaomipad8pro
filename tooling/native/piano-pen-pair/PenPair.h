@@ -8,10 +8,10 @@
 #include <stdint.h>
 #include <string.h>
 #include <strings.h>
+#include "../../../package/PianoTouch/PenKind.h"   // which pens the touch driver takes: the driver's own word
 
-// The M80p's name on the air, and its HID identity (package/PianoTouch/PenFrame.h, kPenVendorId and kPenProductId).
+// How the pens' names on the air begin: "Xiaomi Focus Pen", "Xiaomi Focus Pen Pro".
 #define PEN_NAME "Xiaomi Focus Pen"
-enum { kPenVendor = 0x0022, kPenProduct = 0x4d80 };
 
 typedef struct { const char *en, *zh; } PenText;
 
@@ -67,7 +67,7 @@ static inline bool penMayAccept(long type, bool samePeer, bool consented) { retu
 typedef struct {
     bool dock;          // the charger read the pen's address
     bool found, connected, paired;
-    bool hid;           // macOS made a HID device of this kind of pen
+    bool hid;           // macOS made a HID device of the pen
     bool reports;       // PianoPenReports took it
 } PenStages;
 
@@ -107,7 +107,7 @@ static inline PenText penPhaseText(PenPhase p) {
 // ---- how it ends ----
 
 typedef enum {
-    kEndDone, kEndSeen, kEndCancelled, kEndDeclined, kEndRadio, kEndDenied, kEndNoAgent, kEndNoDock, kEndNoPen, kEndNoAddress, kEndConnection,
+    kEndDone, kEndSeen, kEndCancelled, kEndDeclined, kEndSwapped, kEndRadio, kEndDenied, kEndNoAgent, kEndNoDock, kEndNoPen, kEndNoAddress, kEndConnection,
     kEndPairing, kEndHid, kEndDriver, kEndCount
 } PenEnd;
 
@@ -121,6 +121,8 @@ static inline PenResult penResult(PenEnd end) {
         [kEndSeen] = {"seen", kExitDone, {"The pen on the charger is on the air. Nothing was connected.", "收到了这支笔的广播。只是扫描，没有连接。"}},
         [kEndCancelled] = {"cancelled", kExitCancelled, {"Cancelled", "已取消"}},
         [kEndDeclined] = {"no-answer", kExitCancelled, {"Nobody answered, so nothing was paired", "没有人确认，所以没有配对"}},
+        [kEndSwapped] = {"swapped", kExitCancelled, {"Another pen was put on the edge. Try again to pair that one",
+                                                     "中途换了另一支笔。要配对这一支，请再点一次"}},
         [kEndRadio] = {"radio", kExitRadio, {"Bluetooth is off or does not answer. Turn it on and try again", "蓝牙没有打开，或者没有回应。请打开蓝牙再试"}},
         [kEndDenied] = {"denied", kExitDenied, {"macOS does not let the pairing program use Bluetooth. Please report this",
                                                 "macOS 不让配对程序使用蓝牙。请反馈这个问题"}},

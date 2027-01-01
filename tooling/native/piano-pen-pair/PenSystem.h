@@ -4,6 +4,7 @@
 #pragma once
 #import <CoreBluetooth/CoreBluetooth.h>
 #import <IOKit/IOKitLib.h>
+#include <sys/sysctl.h>
 #include "PenLog.h"
 #include "PenPair.h"
 
@@ -32,14 +33,19 @@ static Dock readDock(NSString **phase) {
     return dock;
 }
 
-// The IDs the touch driver takes a pen by (PianoPenReports in tooling/k27/kext/PianoTouch.json).
-static bool penIds(io_service_t device) {
-    NSNumber *vendor = property(device, @"VendorID"), *product = property(device, @"ProductID");
-    return [vendor isKindOfClass:NSNumber.class] && [product isKindOfClass:NSNumber.class] && vendor.intValue == kPenVendor &&
-           product.intValue == kPenProduct;
+static unsigned number(io_service_t service, NSString *key) {
+    NSNumber *value = property(service, key);
+    return [value isKindOfClass:NSNumber.class] ? value.unsignedIntValue : 0;
 }
 
-// The HID devices of the pen. SEEN keeps those already printed. The identity is printed for any pen by name, to show one whose IDs differ.
+static NSString *hex(NSData *data) {
+    NSMutableString *text = [NSMutableString string];
+    for (NSUInteger i = 0; i < data.length && i < 512; ++i) [text appendFormat:@"%02x", ((const uint8_t *)data.bytes)[i]];
+    return text;
+}
+
+// The HID devices of a pen. SEEN keeps those already printed. One the driver would take, or any by name, to show what is missing in it: the
+// report map says all of that, and is the same in every pen of its kind.
 static bool penHid(NSMutableSet<NSNumber *> *seen) {
     io_iterator_t devices = IO_OBJECT_NULL;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &devices)) return false;
@@ -47,19 +53,19 @@ static bool penHid(NSMutableSet<NSNumber *> *seen) {
     io_service_t device;
     while ((device = IOIteratorNext(devices))) {
         NSString *name = property(device, @"Product");
-        const bool ids = penIds(device);
-        if (ids || ([name isKindOfClass:NSString.class] && penNamed(name.UTF8String))) {
+        NSData *map = property(device, @"ReportDescriptor");
+        if (![map isKindOfClass:NSData.class]) map = nil;
+        const unsigned vendor = number(device, @"VendorID"), product = number(device, @"ProductID");
+        const bool takes = penAccepted(vendor, product, map.bytes, map.length);
+        if (takes || ([name isKindOfClass:NSString.class] && penNamed(name.UTF8String))) {
             found = true;
             uint64_t entry = 0;
             IORegistryEntryGetRegistryEntryID(device, &entry);
             if (![seen containsObject:@(entry)]) {
                 [seen addObject:@(entry)];
-                NSData *map = property(device, @"ReportDescriptor");
-                NSNumber *vendor = property(device, @"VendorID"), *product = property(device, @"ProductID");
-                say(@"hid: vid=0x%04x pid=0x%04x ids_match_driver=%d transport=%@ max_input=%@ report_map_bytes=%lu",
-                    [vendor isKindOfClass:NSNumber.class] ? vendor.unsignedIntValue : 0u,
-                    [product isKindOfClass:NSNumber.class] ? product.unsignedIntValue : 0u, ids, property(device, @"Transport"),
-                    property(device, @"MaxInputReportSize"), [map isKindOfClass:NSData.class] ? (unsigned long)map.length : 0ul);
+                say(@"hid: vid=0x%04x pid=0x%04x kind=\"%s\" driver_takes_it=%d transport=%@ max_input=%@ report_map_bytes=%lu report_map=%@",
+                    vendor, product, penKindAt(penKindIndex(product))->name, takes, property(device, @"Transport"),
+                    property(device, @"MaxInputReportSize"), (unsigned long)map.length, hex(map));
             }
         }
         IOObjectRelease(device);
@@ -83,6 +89,14 @@ static bool penScanned(void) {
     return [value isKindOfClass:NSNumber.class] && value.boolValue;
 }
 
+// What the touch driver has of the pen: its kind, its Bluetooth reports counted by ID, its frames on the panel (PianoTouch::penStatus).
+static void sayPen(void) {
+    char line[1024] = "";
+    size_t size = sizeof line;
+    if (!sysctlbyname("machdep.piano_touch_pen", line, &size, NULL, 0) && line[0]) say(@"touch: %s", line);
+    else say(@"touch: no word of a pen from the touch driver");
+}
+
 // The receiver since boot, every device counted (docs/drivers/bluetooth.md, "Radio health"): a deaf radio or one that yields to AirDrop
 // misses a pen that does advertise.
 static void sayRadio(void) {
@@ -91,6 +105,19 @@ static void sayRadio(void) {
     say(@"radio: le_reports=%@ by_strength=%@ airdrop={%@}", property(radio, @"piano-bt-radio-le-reports"),
         property(radio, @"piano-bt-radio-le-rssi"), property(radio, @"piano-bt-wifi-ch6-coex"));
     IOObjectRelease(radio);
+}
+
+// This tablet's Bluetooth address, six octets, most significant first, which PianoBluetooth gave the controller (PianoBluetooth.cpp). The pen
+// listens for it. Never printed.
+static NSData *penHostAddress(void) {
+    const io_registry_entry_t chosen = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/chosen");
+    if (!chosen) return nil;
+    NSData *address = property(chosen, @"mac-address-bluetooth0");
+    IOObjectRelease(chosen);
+    if (![address isKindOfClass:NSData.class] || address.length != 6) return nil;
+    unsigned any = 0;
+    for (unsigned i = 0; i < 6; ++i) any |= ((const uint8_t *)address.bytes)[i];
+    return any ? address : nil;
 }
 
 static CBManagerAuthorization penAuthorization(void) { return CBManager.authorization; }

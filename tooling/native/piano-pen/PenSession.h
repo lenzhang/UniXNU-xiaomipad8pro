@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 // Origin: https://github.com/yzddmr6/onepluspad-2pro-macos commit 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
-// userland/stylus/PenSession.h and what ErhaiPen.m and erhai-pen.c both did with the registry. Adapted for piano: the M80p is an
-// ordinary Bluetooth keyboard-class device that macOS pairs and connects itself, so the donor's vendor GATT commands and scan types
-// have nothing to do here; what is left is when the panel may look for the pen.
+// userland/stylus/PenSession.h and what ErhaiPen.m and erhai-pen.c both did with the registry. Adapted for piano: the pens are
+// ordinary Bluetooth keyboard-class devices that macOS pairs and connects itself, so the donor's vendor GATT commands have nothing to do
+// here; what is left is when the panel may look for the pen, and who the pen is.
 #pragma once
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <stdbool.h>
+#include "../../../package/PianoTouch/PenKind.h"
 
 #define kPenApp CFSTR("com.unixnu.piano.pen")
 #define kPenChoice CFSTR("Scan")   // the user's: absent or true for on
@@ -28,6 +29,16 @@ static inline bool penNumbers(io_service_t touch) {
     CFTypeRef value = IORegistryEntryCreateCFProperty(touch, CFSTR("PianoPenScan"), NULL, 0);
     if (value) CFRelease(value);
     return value;
+}
+
+// The product of the pen that REPORTS, a PianoPenReports, has; -1 without one.
+static inline int penProduct(io_service_t reports) {
+    int product = -1;
+    CFTypeRef value = IORegistryEntrySearchCFProperty(reports, kIOServicePlane, CFSTR("ProductID"), NULL,
+                                                      kIORegistryIterateRecursively | kIORegistryIterateParents);
+    if (value && CFGetTypeID(value) == CFNumberGetTypeID()) CFNumberGetValue(value, kCFNumberIntType, &product);
+    if (value) CFRelease(value);
+    return product;
 }
 
 static inline bool penChosen(void) {
