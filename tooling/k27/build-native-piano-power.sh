@@ -190,7 +190,7 @@ if [ "${PIANO_POWER_MIPPS:-1}" != 0 ] && [ -f "$MIPPS_KEYS" ]; then
     --source "$O/gen/PianoPowerFirmware.c" "$O/mipps/mipps-keys.bin"
   rm -rf "${O:?}/mipps"
   printf '#pragma once\n#define PIANO_POWER_MIPPS_FILE 1\n' > "$O/gen/PianoPowerMippsFile.h"
-  MIPPS_SRC+=("$O/gen/PianoPowerFirmware.c")
+  MIPPS_SRC=("$O/gen/PianoPowerFirmware.c" "${MIPPS_SRC[@]}")   # before the -I: build-native-kext.py takes its sources in one run
   echo "PianoPower: MiPPS's private key file pinned and staged (private: this unit's kext, never published)" >&2
 else
   printf '#pragma once\n#define PIANO_POWER_MIPPS_FILE 0\n' > "$O/gen/PianoPowerMippsFile.h"
