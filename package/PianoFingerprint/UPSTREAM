@@ -1,0 +1,12 @@
+PianoFingerprint is from pull request 50 of lenzhang/UniXNU-xiaomipad8pro (https://github.com/lenzhang/UniXNU-xiaomipad8pro/pull/50),
+written by Bi8boo for this repository: PianoFingerprint.cpp, PianoFingerprintABI.h and README.md, GPL-2.0-or-later (LICENSE). The same
+pull request has tooling/native/piano-touchid/, the finger entry points of package/AppleKeyStoreState/, piano_devauth_rpmb_buffer in
+package/PianoKeyboard/PianoDevauth.cpp, and the copies in third_party/piano-goodix and third_party/qcbor, each with its own UPSTREAM.
+
+Changed here (W-448):
+  No RPMB writes. The pull request forwarded the Gatekeeper's; only reads for the keymaster are left.
+  FingerEvidence.h (new, BSD-2-Clause-Patent): the driver reads from QTEE's own answer whether a finger matched. A program cannot say so.
+  No memory, rail or interrupt before the sensor is used; memory QTEE may still use is not given back; each client has its own objects.
+  Own copies of Sm8750Scm.c and QcomTeeMsg.c are linked in (two kexts export the same functions), compiled from package/PianoPower and
+  package/PianoKeyboard.
+  tests/ (new).

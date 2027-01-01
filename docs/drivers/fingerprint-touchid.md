@@ -1,66 +1,116 @@
-# Fingerprint Sensor & Native macOS Touch ID (`PianoFingerprint` + `piano-biometrickitd`)
+# Fingerprint sensor and Touch ID
 
-Native macOS Touch ID support for the Xiaomi Pad 8 Pro (`piano`, SM8750) using the side-mounted Goodix GF3656 capacitive fingerprint sensor, Qualcomm TrustZone (`gfpia.elf`, device-owned), `AppleCredentialManager` (`acm_fastsim=1`), and `AppleKeyStoreState`.
+`PianoFingerprint` (kernel), `piano-biometrickitd` (service), `piano-touchid` (boot task). Contributed by Bi8boo in
+[#50](https://github.com/lenzhang/UniXNU-xiaomipad8pro/pull/50), changed in W-448.
 
-## 1. Hardware & TrustZone Boundary (Verified Against Stock DT / Linux Reference)
-- **Sensor**: Goodix GF3656 (side power button, Type 49 / Dubai U4) behind Qualcomm TrustZone Secure SPI.
-- **AP-controlled lines**:
-  - Power rail: PMIC `L9B` (`vreg_l9b_3p3`, `3.3 V` HPM) via RPMh/SPMI (`PianoPower` / `PianoA830` owner tag).
-  - Reset: `TLMM GPIO 73` (`ACTIVE_LOW`).
-  - Interrupt: `TLMM GPIO 85` (`ACTIVE_HIGH`, rising-edge IRQ).
-- **Hard safety invariants**:
-  - Never touch TZ-reserved SPI/secure TLMM GPIOs (`36–39, 48–51, 74`).
-  - `NativeUfs` `hostRpmbWrite()` strictly permits only `0x0003` authenticated data writes (+ `0x0005` `RESULT_READ`) with single-shot non-retrying SCSI issue; key programming (`0x0001`), config writes, secure write protect, and purge are hard-refused (`kIOReturnBadArgument`).
-  - No vendor firmware or Apple binaries are included in this repository; `gfpia.elf` and Goodix model blobs are extracted locally from the tablet's own stock HyperOS partitions into `/usr/local/share/piano-goodix/`.
+**State.** The contributor enrolled fingers in System Settings, unlocked the lock screen (about 0.1 to 0.2 s) and used `sudo` on their
+own tablet with macOS 27.3.1. This repository's changed version passed host tests only; the rows in section 7 are open.
 
-## 2. Architecture
-1. **`package/PianoFingerprint` (`com.unixnu.driver.PianoFingerprint`)**
-   - Manages sensor power/reset/IRQ and exposes `PianoFingerprintUserClient` for QTEE `SMCInvoke`, RPMB, and ACM calls.
-   - Pre-allocates 3 contiguous DMA slabs at boot (`1536 KiB`, `1536 KiB`, `12 MiB`) lent via `IOSubMemoryDescriptor::withSubRange`, eliminating `-ENOMEM` when loading the ~11.7 MiB `gfpia.elf` after extended uptime.
-   - Shares the `0x2000` QTEE RPMB listener buffer with `PianoKeyboard` via `piano_devauth_rpmb_buffer` (`package/PianoKeyboard/PianoDevauth.cpp`).
-   - Calls `AppleCredentialManager::ProcessRawCommand` serialized on `acm->getWorkLoop()->runAction(...)` with `kAcmMesaSepPerm` (`0x0000010000000000ULL`):
-     - Registers builtin Touch ID (`AcmSetBiometry`).
-     - Injects exact 305-byte (`0x131`) `kACMCredentialTypeBiometryMatched(3)` payloads on verified hardware fingerprint matches.
-     - For `BKOptionMatchForUnlock = 1` (`unlock_uid != 0`), calls `piano_aks_unlock_with_acm(uid, acm_handle)` in `AppleKeyStoreState`.
-2. **`package/AppleKeyStoreState` (`KeyStoreAcm.h`, `NativeKeyStoreEvents.cpp`)**
-   - Adds `acmHasCredential(handle, type)` (`kACMCommandContainsCredentialType`, command `4`, 32-byte wire frame).
-   - Exports `piano_aks_unlock_with_acm(uint32_t uid, const uint8_t acmHandle[16])` and updates `unlockDevice()` (`scalarInput[3] != 0`) to verify `kAcmBiometryMatched` / `kAcmPassphrase` directly with ACM before calling `unlock(uid)`, allowing Lock Screen `pam_aks.so` (`lastatus`) to pass cleanly.
-3. **`tooling/native/piano-touchid/piano-biometrickitd.mm`**
-   - Subclasses `BiometricKitXPCServer` and publishes Mach service `com.apple.biometrickitd` (100% reversible via `/Library/LaunchDaemons/local.piano.touchid.plist` + `launchctl disable system/com.apple.biometrickitd`, zero `/System` modification).
-   - Implements the exact macOS 27.3.1 `BiometricKit` / `LocalAuthentication` / `BiometricKitUI` wire contracts:
-     - Returns a paired/authorized `BiometricKitAccessory` (`type=2, flags=0x6`) attached to identities (`Mac17,11` requirement).
-     - Returns raw lockout bitmask `0x208` (`Unlocked + UnlockTokenValid`) in `getBioLockoutState` and `BKMatchDetailLockoutState`.
-     - Delivers Stage 1 enrollment progress via `statusMessage: 100..355` (`percentCompleted = ((msg - 100) * 100) / 255`).
-     - Supports Stage 2 extend-enrollment (`BKOptionMatchForExtendEnrollment = 1`, `BKFilterIdentity`) and sends `statusMessage: 99` (`0x63`, `BKOperationEndReasonCancelled`) on owner cancel so `BKUIFingerprintEnrollViewController` invokes `_finishEnrollmentPhaseTwo` and displays the Done button.
+## 1. Who uses what
 
-## 3. Deployment & Rollback (Zero `/System` Modification)
-- Install built binaries to `/usr/local/libexec/piano-biometrickitd` and `/usr/local/bin/piano-fingerprint-ctl`.
-- Disable stock `biometrickitd` and load the LaunchDaemon:
-  ```sh
-  sudo launchctl disable system/com.apple.biometrickitd
-  sudo launchctl bootout system/com.apple.biometrickitd 2>/dev/null || true
-  sudo install -m 644 -o root -g wheel local.piano.touchid.plist /Library/LaunchDaemons/local.piano.touchid.plist
-  sudo launchctl bootstrap system /Library/LaunchDaemons/local.piano.touchid.plist
-  ```
-- Optional `sudo` Touch ID: add `auth sufficient pam_tid.so` to `/etc/pam.d/sudo_local`.
-- **Rollback**:
-  ```sh
-  sudo launchctl bootout system/local.piano.touchid
-  sudo rm -f /Library/LaunchDaemons/local.piano.touchid.plist
-  sudo launchctl enable system/com.apple.biometrickitd
-  ```
+The sensor is a Goodix GF3656 in the power key. Only Qualcomm's secure world reaches its SPI bus: macOS never sees an image or a
+template. The application there, `gfpia`, enrols, keeps the templates (encrypted for this tablet, in files macOS stores for it) and says
+which finger matched.
 
-## 4. Real Tablet Verification Evidence (Xiaomi Pad 8 Pro, macOS 27.3.1 `26C91`)
-- **ACM registration at boot**:
-  `acmSetBiometry(builtin=1, avail=0x1) -> 0x0`
-  `Listening on Mach service com.apple.biometrickitd (ready for Touch ID!)`
-- **Native Lock Screen Touch ID unlock (~91–182 ms)**:
-  `goodix event: FINGER_DOWN -> piano_goodix_verify rc=0 finger=6 -> acmInjectBiometryMatch(scope=1, flags=0x4) -> 0x0 -> DELIVERING matchResult identity='手指3' finger=6 credAdded=1`
-- **Native System Settings → Touch ID & Password enrollment (Stage 1 + Stage 2 → Done button)**:
-  Stage 1 (`statusMessage: 110..355`, 26 Goodix samples saved to TrustZone) → Stage 2 (`BKOptionMatchForExtendEnrollment=1`, `BKFilterIdentity`, `statusMessage: 99` on cancel → `_finishEnrollmentPhaseTwo` → Done) → `bioutil -c` reports `User 501: 2 biometric template(s)` persisting cleanly across cold reboots.
-- **Cold-boot persistence**:
-  Verified after reboot: `local.piano.touchid.plist` persists in `/Library/LaunchDaemons/`, `piano-biometrickitd` auto-starts, `acmSetBiometry` succeeds, and both TrustZone templates remain enrolled and unlock the lock screen.
+| macOS side | |
+| --- | --- |
+| power | rail L9B (3.3 V) |
+| reset, interrupt | TLMM GPIO 73, GPIO 85 |
+| never touched | the secure world's GPIOs 36 to 39, 48 to 51 and 74 |
 
-## 5. Known Hardware Limitations
-- **App Store purchases/installs and Apple Pay fall back to Apple ID password**:
-  Local Touch ID workflows (Lock Screen unlock, System Settings enroll/rename/delete, `bioutil`, `sudo` via `pam_tid.so`, and apps using `LocalAuthentication` / `LAContext` without hardware BAA attestation) work end-to-end. However, App Store and Apple Pay authorization (`amsaccountsd` / `DeviceIdentity` / `PassKit`) requires Apple factory-provisioned Secure Enclave (`SEP`) Basic Attestation Architecture (`BAA`) signatures backed by the hardware System Identity Key (`SIK`, `kid=0`). Because SM8750 runs with `acm_fastsim=1` and software `AppleKeyStoreState` without an Apple SEP `SIK`, `ctkd` returns `0xe00002e2` (`NSOSStatusErrorDomain -25308`) during BAA certificate retrieval and `AMSBiometricsAvailabilityTask` (`AMSErrorDomain code=12`) falls back to the Apple ID password prompt.
+Needed from the tablet's own HyperOS, never in a release: `gfpia.elf` (modem partition) and two model tables (out of `libgf_hal.so`, odm
+partition). The installer reads them at each installation and update and puts them, with `SHA256SUMS`, in
+`EFI/UniXNU/firmware/PianoFingerprint` on the ESP; `piano-touchid boot` copies them to
+`/Library/Application Support/PianoFingerprint/firmware`.
+
+## 2. When it is on
+
+`piano-touchid boot` runs once per start and puts our service in the place of Apple's `com.apple.biometrickitd` when all of this holds:
+
+1. nobody switched it off (`sudo /usr/local/libexec/piano-touchid off`; `on` takes that back);
+2. the driver is there;
+3. the sensor's files are there and have their digests;
+4. `piano-biometrickitd --check` finds every method it replaces in this macOS, in the form it knows.
+
+Otherwise Apple's service stays, or comes back: there is no Touch ID, and nothing else differs. Nothing is disabled for good, so the next
+start is a fresh one. When the service cannot start, or starts for the fourth time within a minute, it hands the place back itself.
+
+Cost: without an enrolled finger there is no process of its own (macOS starts the service when it asks something, as it did Apple's), no
+memory, no rail, no interrupt. With one, the driver holds 15 MiB ready, because `gfpia` needs them in one piece. The sensor has power only
+while macOS waits for a finger, and it is off before the tablet sleeps.
+
+## 3. Who can say "matched"
+
+Only `gfpia`:
+
+- The driver sees every call to QTEE. It notes which object `gfpia` is and reads `gfpia`'s own answer from memory no program can write
+  (`FingerEvidence.h`). Programs see a copy.
+- One match gives one credential, for one account, in the process that ran the sensor, within ten seconds. Without it the driver refuses
+  the request, also root's.
+- The credential goes to the request macOS named, and to no other.
+- A template that is not in the service's list of fingers opens nothing.
+
+## 4. What a finger opens
+
+- **After a start the password (or PIN, pattern or face, which use it) comes first.** A finger opens an account only after its password
+  did since the start, as on a Mac.
+- **Five wrong fingers in a row** and the password is needed. Losing the sensor or a retry counts as no try.
+- Password, PIN, pattern, face unlock and the keyboard cover do not go through any of this.
+- `sudo`: macOS's own way, `auth sufficient pam_tid.so` in `/etc/pam.d/sudo_local`. Nothing here changes that file.
+
+Limits:
+
+- App Store purchases and Apple Pay ask for the password. They need a key Apple puts into a Secure Enclave.
+- This is not a Secure Enclave. A program that runs as root in macOS can read what is unlocked anyway, and can enrol a finger of its own.
+- System Settings asks for the password before it enrols; the service relies on that.
+
+## 5. RPMB: read, never written
+
+RPMB is a small protected area of the storage chip. HyperOS keeps the record of its screen lock there. The pull request let Android's
+Gatekeeper in the secure world write it, for a credential used only to enrol. Those frames are not the sensor's application's, their
+content cannot be seen here, and the record is the one HyperOS uses. So:
+
+- the driver has no write path, answers such a request with a refusal and counts it;
+- enrolment goes without a Gatekeeper credential. `gfpia` takes command 1007 with a token that has no HMAC as long as Keymaster has not
+  given it a key in this session. On a tablet this enrolled all 29 pieces of a finger with no RPMB access. Saving that template with the
+  identifier `gfpia` reports, and matching it later, is open (section 7);
+- a verification does get the key from Keymaster, which may read RPMB.
+
+Fingers enrolled in HyperOS are not used, and those enrolled here are not seen there.
+
+## 6. Logs and files
+
+`/private/var/db/piano-goodix` (root only): `gfpia`'s encrypted files, the list of fingers (name, date, UUID), the mark `enrolled`.
+`log show --predicate 'subsystem == "com.unixnu.piano-touchid"'` has what went wrong, without accounts, names, UUIDs, handles or tokens.
+The boot task writes as `piano-touchid`.
+
+## 7. To be checked on a tablet
+
+Without a finger:
+
+| Step | Expected |
+| --- | --- |
+| update, start, `log show` for `piano-touchid` | "the sensor's files are in place", "Touch ID is there" |
+| `ioreg -rc PianoFingerprint`, start time, password, PIN, pattern, face, cover | `memory-held` and `sensor-powered` are No or missing, everything as in the version before |
+| `piano-touchid off`, restart; `on` | Apple's service, no Touch ID in System Settings; back again |
+| files removed from the ESP and the folder, restart | the same as off |
+| `kill -9` of the service four times within a minute | Apple's service is back, password works |
+
+With a finger:
+
+| Step | Expected |
+| --- | --- |
+| System Settings > Touch ID & Password > add | asks for the password, enrols, finger stays after a restart; `rpmb-writes-refused` is 0 or missing in `ioreg` |
+| lock, touch | opens |
+| restart, touch before the first password | does not open; after the password it does |
+| five touches with another finger | password needed; after it the finger works again |
+| sleep with the lock screen waiting, wake, touch | opens; no wake-ups from the sensor while asleep |
+| delete the finger | does not open; `memory-held` is No |
+| HyperOS afterwards | its own screen lock and fingerprints work as before |
+
+## 8. For work on the service
+
+What macOS 27.3.1 expects, from the contributor's work: the service subclasses `BiometricKitXPCServer`. Each finger has a paired accessory
+(type 2, flags 6). The lockout state is a bit mask: 0x208 ready, 0x20c locked out, 0x210 password needed. Enrolment progress is status 100
+to 355. Status 99 ends the second enrolment step, and System Settings then shows "Done". `acm_fastsim=1` lets the credential manager take
+the credential from the driver.

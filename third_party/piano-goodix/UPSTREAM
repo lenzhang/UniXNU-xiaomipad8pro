@@ -13,5 +13,9 @@ Changes for macOS (`UniXNU-piano`):
     hooks to plug in the macOS `PianoFingerprint` IOUserClient transport
     (`tooling/native/piano-touchid/piano-goodix-{tee,rpmb,controller}-macos.c`) and
     cancel/progress callbacks for `piano-biometrickitd`.
+  - On macOS an enrolment sends command 1007 a token without an HMAC and makes no Gatekeeper credential
+    (`GATEKEEPER`, `enrollment_token()` in `piano-goodix.c`): nothing is written to RPMB. Linux is unchanged.
+  - `goodix_tee_memory_direct()` for the application's image and the listeners' buffers; `goodix_tee_memory()`
+    gives a copy the macOS driver moves. `piano_goodix_firmware_present()`.
   - Original SPDX headers (`BSD-3-Clause`, `BSD-3-Clause-Clear`) and copyright notices
     are preserved verbatim.

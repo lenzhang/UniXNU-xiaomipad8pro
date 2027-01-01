@@ -724,6 +724,7 @@ private:
     IOReturn runTeeLoop(bool startWithCallbackReply, PianoFpTeeReply *reply, bool orphan = false);
     void noteResult();
     void tidyTee();
+    void publish();
     bool freeShm(ContigBuf &b);
 
     IOLock *fSensorLock = nullptr;
@@ -895,6 +896,15 @@ void PianoFingerprint::stop(IOService *provider)
     IOService::stop(provider);
 }
 
+// What ioreg shows: whether anything is taken, and that nothing is written. No account, no finger.
+void PianoFingerprint::publish()
+{
+    setProperty("sensor-powered", fPowered);
+    setProperty("memory-held", gBootSlabs[0].va != nullptr);
+    setProperty("rpmb-reads", fRpmbReads, 32);
+    setProperty("rpmb-writes-refused", fRpmbWritesRefused, 32);
+}
+
 IOReturn PianoFingerprint::sensorOpen(void *owner, uint32_t *outIrqCount)
 {
     IOLockLock(fSensorLock);
@@ -936,6 +946,7 @@ IOReturn PianoFingerprint::sensorOpen(void *owner, uint32_t *outIrqCount)
     }
     if (outIrqCount)
         *outIrqCount = fIrqCount;
+    publish();
     IOLockUnlock(fSensorLock);
     return kIOReturnSuccess;
 }
@@ -954,6 +965,7 @@ IOReturn PianoFingerprint::sensorClose(void *owner)
         fCancelWaiter.kick();
         fSensorOwner = nullptr;
     }
+    publish();
     IOLockUnlock(fSensorLock);
     return kIOReturnSuccess;
 }
@@ -1246,6 +1258,7 @@ IOReturn PianoFingerprint::teeClose(void *owner)
         }
         tidyTee();
     }
+    publish();
     IOLockUnlock(fTeeLock);
     return kIOReturnSuccess;
 }
@@ -1258,6 +1271,7 @@ IOReturn PianoFingerprint::teeReserve(bool keep)
         initBootSlabs();
     else
         dropIdleSlabs();
+    publish();
     IOLockUnlock(fTeeLock);
     return kIOReturnSuccess;
 }

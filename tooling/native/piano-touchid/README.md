@@ -1,21 +1,14 @@
-# `piano-touchid` — Native macOS Touch ID Daemon & CLI
+# piano-touchid
 
-Userland components for native macOS Touch ID on Xiaomi Pad 8 Pro (`piano`), backed by `PianoFingerprint.kext`, Qualcomm TrustZone (`gfpia.elf`, device-owned), `AppleCredentialManager`, and `AppleKeyStoreState`.
+The userland half of Touch ID on piano. How it works and what was checked:
+[docs/drivers/fingerprint-touchid.md](../../../docs/drivers/fingerprint-touchid.md).
 
-## Binaries
-- `piano-biometrickitd`: Native Mach service (`com.apple.biometrickitd`) using `BiometricKitXPCServer` subclassing to serve:
-  - Native macOS Lock Screen Touch ID unlock (`loginwindow` → `coreauthd` → `ACM` → `AppleKeyStoreState` → `pam_aks.so`)
-  - Native System Settings → Touch ID & Password enrollment (Stage 1 `statusMessage: 100..355` + Stage 2 `BKExtendEnrollTouchIDOperation` + cancel `statusMessage: 99`), rename, and delete
-  - `LAContext`, `bioutil`, and `sudo` (`pam_tid.so`)
-- `piano-fingerprint-ctl`: CLI tool for direct TrustZone enrollment, verification, template listing, and deletion (`list`, `enroll`, `verify`, `delete`).
-- `piano-fp-probe`: Low-level diagnostic tool for `PianoFingerprint.kext` IOUserClient.
+| File | Installed as | What it is |
+| --- | --- | --- |
+| `piano-biometrickitd.mm` | `/usr/local/libexec/piano-biometrickitd` | answers `com.apple.biometrickitd`: Apple's own server class with the methods that reach for a Secure Enclave replaced. `--check` says whether this macOS, the driver and the sensor's files are the ones it knows |
+| `piano-touchid.sh` | `/usr/local/libexec/piano-touchid` | `boot` (a PianoHelper task), `back`, `off`, `on` |
+| `com.unixnu.piano-touchid.plist` | `/usr/local/libexec/` | the service's job, loaded by `piano-touchid boot` only |
+| `piano-goodix-*-macos.c` | in the daemon | the library of `third_party/piano-goodix` on the PianoFingerprint driver |
+| `piano-fingerprint-ctl`, `piano-fp-probe` | not installed | commands for work on the driver: `make` builds them |
 
-## Build (macOS arm64)
-```sh
-make
-```
-
-## Runtime Dependencies (Device-Owned, Not Included in Repo)
-Extract the signed Goodix TA (`gfpia.elf`) and model blobs from the tablet's own stock HyperOS partitions into `/usr/local/share/piano-goodix/` (never commit vendor firmware to this repository).
-
-See [docs/drivers/fingerprint-touchid.md](../../../docs/drivers/fingerprint-touchid.md) for architecture, safety invariants, deployment, and rollback instructions.
+`make daemon` builds what is installed. Host test: `python3 test_boot_task.py`.

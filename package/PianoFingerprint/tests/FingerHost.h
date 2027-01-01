@@ -106,6 +106,8 @@ struct IOService : OSObject {
     virtual void stop(IOService *) {}
     void registerService() {}
     void setProperty(const char *, const char *) {}
+    void setProperty(const char *, bool) {}
+    void setProperty(const char *, unsigned long long, unsigned) {}
     IOWorkLoop *getWorkLoop() { static IOWorkLoop w; return &w; }
     static OSDictionary *serviceMatching(const char *) { return new OSDictionary; }
     static OSIterator *getMatchingServices(OSDictionary *);

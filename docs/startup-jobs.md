@@ -191,6 +191,7 @@ with seconds between starts where fixed. Desktop one-shots run once per Aqua ses
 | spotlight-scope | S failure adaptive | Spotlight exclusions of a new store |
 | still-wallpaper | S once | the still stock picture for every account that never chose a wallpaper |
 | swap-vm | S once | the swap volume |
+| touchid-boot | S once | puts the Touch ID service in the place of Apple's when the sensor's driver and files are there ([fingerprint-touchid.md](drivers/fingerprint-touchid.md)) |
 | update | S once | `piano-update boot`: hands the touch driver the numbers of this tablet's panel ([touch.md](drivers/touch.md) §7) and the storage driver whether HyperOS may charge a tablet that is off ([off-charging.md](drivers/off-charging.md)), tells the boot guard that the desktop came, installs the userland of a self-update and undoes one that did not start ([tablet-update.md](tablet-update.md)) |
 | update-notices | S once | no badge, notice or download for a macOS update, which cannot be installed here |
 | usbnet-address | S failure 30 | the USB network's fixed address |
