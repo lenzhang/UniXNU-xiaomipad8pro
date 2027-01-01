@@ -32,7 +32,7 @@ Design, hardware facts, boot arguments, test plan and the Mac-side commands: `do
 | `SmmuStream.h` | SID 0x40 through a VA64 bypass context bank of the apps SMMU |
 | `UsbIdle.h` | the USB thread's waits (interrupt, kick, its own deadlines) and the core interrupt handler's decision, portable (`docs/drivers/usb-device-debug.md` §15) |
 | `UsbSleep.h` | system sleep: the ask between the power tree and the USB thread, the USB clocks and power domains off and on, QSCRATCH writes kept for the wake (§16) |
-| `UsbcPresence.h` | the port's presence word (PianoUsbHost publishes it) and what the gadget does at a confirmed detach |
+| `UsbcPresence.h` | the port's presence word (PianoUsbHost publishes it) and the VBUS/session override that follows it: on for a computer or a charger, off for an empty port and for a device of ours |
 | `UsbHandoff.h` | the controller hand-off to PianoUsbHost's host mode: the platform function's asks and states, the USB thread's decision, portable (`docs/drivers/usb-host.md` §6.6) |
 | `UsbCold.h` | the cold start (`piano-usb-cold`, default auto): the inherited state read and judged, then GDSC/clocks, stop, the rails (RPMh through the kernel), the eUSB2 repeater and the M31 PHY from this driver's own tables; the test hook (`piano-usb-cold-sim`) and the link watch, portable (`docs/drivers/usb-device-debug.md` §17) |
 | `Dwc3Regs.h`, `PianoUsbHw.h` | register facts, with their sources |
@@ -56,6 +56,6 @@ override store re-reads the core's clocks right before it.
 System sleep: the USB thread disconnects, stops the core and closes the USB clocks and power domains; the wake restores all of it.
 PianoUsbHost is a power child of this driver, so its session ends before the clocks stop and starts after they run.
 Normal boot path: the takeover no longer relies on what ABL fastboot leaves. `piano-usb-cold=auto` (default) reads the inherited state
-and runs a cold start when it is not a running device controller, plus a link watch (no host within 15 s: a cold start; at most 3 a
-boot). It takes PianoA830's GCC vote lock word, so PianoA830 is a library of `PianoDwc3.json`. `piano-usb-cold=0` is the
+and runs a cold start when it is not a running device controller, plus a link watch (a computer or a charger on the port and no
+bus reset within 15 s: a cold start; at most 3 a boot). It takes PianoA830's GCC vote lock word, so PianoA830 is a library of `PianoDwc3.json`. `piano-usb-cold=0` is the
 takeover of before.

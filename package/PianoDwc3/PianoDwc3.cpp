@@ -26,9 +26,9 @@
 // The cold start (UsbCold.h, docs/drivers/usb-device-debug.md section 17; piano-usb-cold=0|1|auto, default auto): before the takeover
 // the USB thread reads the inherited state and, when it is not a running device controller (the normal power-on path, no ABL
 // fastboot), brings the GDSC, clocks, rails (RPMh, through the kernel), the eUSB2 repeater and the M31 PHY up from
-// this driver's own tables; after RUN_STOP a link watch runs the cold start when no host resets the device within
-// piano-usb-cold-wait seconds (at most 3 cold starts a boot). piano-usb-cold-sim=MASK first leaves the hardware as the normal path
-// may (a test from ABL fastboot); the monitor's `usb cold [sim MASK]` does the same live.
+// this driver's own tables; after RUN_STOP a link watch runs the cold start when a computer or a charger is on the port and no host
+// resets the device within piano-usb-cold-wait seconds (at most 3 cold starts a boot). piano-usb-cold-sim=MASK first leaves the
+// hardware as the normal path may (a test from ABL fastboot); the monitor's `usb cold [sim MASK]` does the same live.
 // The role rule (C6, docs/forensics-2026-11-11.md section 7.6): no device register while GCTL reads another role, no xHCI register
 // outside the host role. c2 and the takeover's gate leave the core in the device role (the xHCI halted, PRTCAPDIR, then the device
 // soft reset; the block reset when that is not shown done); the gadget refuses outside the device role; coreRd/coreWr refuse too.
@@ -67,7 +67,7 @@
 #include "PianoUsbHw.h"
 #include "PianoPstoreConsole.h"   // package/include: the SoC-fixed pstore-console mailbox (args governance 2026-12-01)
 #include "Dwc3Gadget.h"
-#include "UsbcPresence.h"     // the USB-C port as UCSI confirms it (PianoUsbHost publishes it): a confirmed detach ends the session
+#include "UsbcPresence.h"     // the USB-C port as UCSI confirms it (PianoUsbHost publishes it): the VBUS/session override follows it
 #include "SmmuStream.h"
 #include "ByteRing.h"
 #include "HidInput.h"
@@ -154,8 +154,8 @@ struct Args {
   uint32_t coldSteps; // piano-usb-cold-steps=MASK: the cold start's optional parts (UsbCold.h kStep*, default 0x17)
   uint32_t coldSim;   // piano-usb-cold-sim=MASK: the test hook, before the decision (UsbCold.h kSim*, default 0)
   uint32_t coldWait;  // piano-usb-cold-wait=S: no bus reset this long after RUN_STOP: a cold start (default 15, 0: no link watch)
-  uint32_t ucsiDetach; // piano-usb-ucsi-detach: 1 (default) a UCSI-confirmed USB-C detach ends the device session (UsbcPresence.h;
-                      // inert without PianoUsbHost's word); 0 the VBUS/session override is the takeover's alone, as before
+  uint32_t ucsiDetach; // piano-usb-ucsi-detach: 1 (default) the VBUS/session override follows what UCSI says is on the USB-C port
+                      // (UsbcPresence.h; on without PianoUsbHost's word); 0 it is always on
   uint32_t wedgeSim;  // piano-usb-wedge-sim=N: the test hook of the controller recovery: 5 s after wake N the gadget is marked wedged
                       // as a timed-out endpoint command would mark it (USB-WEDGE.md; default 0, never in the daily arguments)
 };
@@ -1798,9 +1798,9 @@ void selectUtmi()
   note("QSCRATCH general %08x: UTMI clock as PIPE clock", rd32(cfg));
 }
 
-// The Qualcomm glue's VBUS/session override: without it the core sees no attach (Project-SunUEFI test 65 on piano). Set by every
-// takeover; cleared at a UCSI-confirmed USB-C detach and set again at the next partner (UsbcPresence.h UsbcFollow), SS then HS.
-bool sessionValid(bool on = true)
+// The Qualcomm glue's VBUS/session override: without it the core sees no attach (Project-SunUEFI test 65 on piano). It follows the
+// USB-C port (UsbcPresence.h UsbcFollow): written by every takeover and at each change, SS then HS.
+bool sessionValid(bool on)
 {
   using namespace pianohw;
   static_assert(kSessionHsBits == (kQsUtmiOtgVbusValid | kQsSwSessvldSel) && kSessionSsBits == kQsLane0PwrPresent, "the override bits");
@@ -2134,8 +2134,8 @@ UsbRecovery gRecovery;
 
 // ------------------------------------------------------------------------- the USB-C port as UCSI confirms it (UsbcPresence.h)
 // PianoUsbHost, the port's owner, publishes the word on IOResources and wakes the USB thread at each change; this kext only reads it.
-// Until it is published, and without PianoUsbHost, nothing is known and the override stays the takeover's. The USB thread alone runs
-// the follower, between passes, while the gadget owns the controller.
+// Until it is published, and without PianoUsbHost, nothing is known and the override is on. The USB thread alone runs the follower,
+// between passes, while the gadget owns the controller, and in the takeover (which start() may run before that thread).
 UsbcFollow gFollow;
 
 // The port's word, with this thread's wake-up word registered for its next change. False: nothing published.
@@ -2160,27 +2160,38 @@ void followPort(bool writable)
   if (!gFollow.enabled) return;
   uint32_t word = 0;
   const bool current = portWord(&word);
-  // The bus is read (DCTL, DSTS) only when a detach could end the session now.
-  const bool mayEnd = current && gFollow.counted && UsbcPresence::detaches(word) != gFollow.seen && UsbcPresence::empty(word);
+  // The bus is read (DCTL, DSTS) only when the port's word could end the session now.
+  const bool mayEnd = gFollow.on && current &&
+      (UsbcPresence::state(word) == UsbcPresence::kEmpty || UsbcPresence::state(word) == UsbcPresence::kPeripheral);
   const bool live = mayEnd && writable && gGadget.hostDrives();
   const uint32_t deferredBefore = gFollow.deferred;
   bool budgets = false;
-  const FollowDo d = gFollow.step(current, word, live, writable, &budgets);
+  const FollowDo d = gFollow.step(current, word, live, writable, nowNs() / 1000, &budgets);
   if (budgets) followBudgets(word, "seen after the port was in use again (or not known): the session is left as it is");
   if (gFollow.deferred != deferredBefore)
-    gHal.note("USB-C detach %u (UCSI) while a host drives the bus (configured, link ON): not this session's; the override stays",
-              UsbcPresence::detaches(word));
+    gHal.note("USB-C port %s (UCSI) while a host drives the bus (configured, link ON): not this session's; the override stays",
+              UsbcPresence::stateName(word));
   if (d == FollowDo::none) return;
   const bool readback = sessionValid(d == FollowDo::set);
   gFollow.done(d, word, true, &budgets);
   if (d == FollowDo::clear) {
-    gHal.note("USB-C detach %u (UCSI): VBUS/session override cleared (RUN_STOP, events and endpoints left as they are)%s",
-              UsbcPresence::detaches(word), readback ? "" : "; QSCRATCH readback differs");
+    gHal.note("USB-C port %s (UCSI, detach %u): VBUS/session override cleared (RUN_STOP, events and endpoints left as they are)%s",
+              UsbcPresence::stateName(word), UsbcPresence::detaches(word), readback ? "" : "; QSCRATCH readback differs");
     if (budgets) followBudgets(word, "ended the session");
   } else {
     gHal.note("USB-C port %s (UCSI): VBUS/session override set again%s", current ? UsbcPresence::stateName(word) : "not known",
               readback ? "" : "; QSCRATCH readback differs");
   }
+}
+
+// The override a takeover writes: by the port too, so that an empty one is not fed again after a wake or a cold start.
+bool takeoverSession()
+{
+  uint32_t word = 0;
+  const bool current = gFollow.enabled && portWord(&word);
+  const bool on = gFollow.takeOver(current, word, nowNs() / 1000);
+  note("USB-C port %s: VBUS/session override %s", UsbcPresence::stateName(word), on ? "on" : "off (no computer or charger on it)");
+  return sessionValid(on);
 }
 unsigned gWedgeTotal;
 uint64_t gWedgeSimAtMs;
@@ -2295,8 +2306,7 @@ bool takeover(bool coldStart, bool prepared = false, bool restored = false)
          gHal.rd(GTXFIFOSIZ0 + 12), gHal.rd(GTXFIFOSIZ0 + 16), gHal.rd(GTXFIFOSIZ0 + 20), gHal.rd(GTXFIFOSIZ0 + 24), gHal.rd(GTXFIFOSIZ0 + 28),
          gHal.rd(GTXFIFOSIZ0 + 32));
   stage(18, "takeover: VBUS/session override");
-  if (!sessionValid(true)) note("QSCRATCH readback differs (continuing)");
-  gFollow.takenOver();
+  if (!takeoverSession()) note("QSCRATCH readback differs (continuing)");
   stage(19, "takeover: run");
   // From here on the host may be enumerating: notes only through the note thread.
   if (!gGadget.run(50)) {
@@ -2355,10 +2365,10 @@ void usbStatus()
     uint32_t word = 0;
     const UsbcPort *const port = UsbcPort::find();
     if (port) word = port->read();
-    cprintf("USB-C presence (UCSI, PianoUsbHost): %s; detaches %u, acted on %u; override %s by the follower; sessions ended %u, late "
+    cprintf("USB-C presence (UCSI, PianoUsbHost): %s; detaches %u, acted on %u; override %s; sessions ended %u, late "
             "detaches %u, deferred for a live host %u, override set again %u; piano-usb-ucsi-detach=%u\n",
             port ? UsbcPresence::stateName(word) : "no word published",
-            UsbcPresence::detaches(word), gFollow.seen, gFollow.cleared ? "CLEARED" : "not cleared", gFollow.ended, gFollow.stale,
+            UsbcPresence::detaches(word), gFollow.seen, gFollow.on ? "on" : "OFF", gFollow.ended, gFollow.stale,
             gFollow.deferred, gFollow.rearmed, gArgs.ucsiDetach);
   }
   cprintf("wedge: %s; wedges %u, controller recoveries %u (%u in a row, at most %u; %s); piano-usb-wedge-sim=%u\n",
@@ -2815,8 +2825,8 @@ void usbThread(void *prepared, wait_result_t)
     gHal.note("cold: no link watch (%s)", gArgs.cold == cold::Mode::inherited ? "piano-usb-cold=0" : "piano-usb-cold-wait=0");
   } else {
     gWatch.arm(gArgs.coldWait * 1000, nowNs() / 1000000);
-    gHal.note("cold: link watch: no bus reset from a host within %u s: a cold start (the wait doubles; at most %u cold starts this boot, %u "
-              "so far)", gArgs.coldWait, cold::kColdTries, gWatch.colds);
+    gHal.note("cold: link watch: no bus reset within %u s of a computer or a charger on the port: a cold start (the wait doubles; at most "
+              "%u cold starts this boot, %u so far)", gArgs.coldWait, cold::kColdTries, gWatch.colds);
   }
   uint64_t lastReport = nowNs();
   pianoirq::WakeStats wakes = pianoirq::wakeStats(pianoirq::wakeLogMs());
@@ -2830,6 +2840,9 @@ void usbThread(void *prepared, wait_result_t)
       continue;
     }
     const bool clocked = glueClocked();
+    // The USB-C port as UCSI confirms it (UsbcPresence.h): before the link watch, which counts from the override, and before the wedge's
+    // early return, so that a detach gives the recovery its budget back.
+    followPort(clocked && controllerAwake());
     // The monitor's `usb cold` and the link watch (piano-usb-cold=1|auto): a cold start, only while awake. A host seen once ends the
     // watch for the boot; a cold start that does not go through leaves the core alone from then on (parked, as a failed takeover).
     if (gSleep.state() == SleepState::awake) {
@@ -2839,7 +2852,7 @@ void usbThread(void *prepared, wait_result_t)
       if (coldAskDue(ms, &sim)) {
         why = "asked on the console";
       } else if (clocked && gWatch.armed) {
-        const cold::WatchDo d = gWatch.step(ms, gGadget.stats.resets != 0 || gGadget.stats.connects != 0);
+        const cold::WatchDo d = gWatch.step(ms, gGadget.stats.resets != 0 || gGadget.stats.connects != 0, gFollow.session());
         if (d == cold::WatchDo::coldStart) why = "no bus reset from a host since the last run (the link watch)";
         if (d == cold::WatchDo::giveUp)
           gHal.note("cold: link watch: still no host after %u cold starts: given up for this boot (DSTS %08x)", gWatch.colds, gHal.rd(dwc3::DSTS));
@@ -2883,8 +2896,6 @@ void usbThread(void *prepared, wait_result_t)
     gCompletionLine.quiesce(coreInterrupt);
     if (clocked) maskDeviceEvents();
     else gGadget.markWedged("glue clocks off", 0);
-    // A UCSI-confirmed USB-C detach (UsbcPresence.h): before the wedge's early return, so a detach gives the recovery its budget back.
-    followPort(clocked && controllerAwake());
     const unsigned events = clocked && !gGadget.wedged() ? gGadget.poll() : 0;
     if (timedOut) {
       if (events && __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE) == taken) {
@@ -2957,6 +2968,7 @@ void usbThread(void *prepared, wait_result_t)
     if (logAgain && !dwc3::linkSuspended(link)) due.add(now + 1);
     if (const uint64_t tick = gGadget.tickDueUs()) due.add(tick / 1000 + 1);
     due.add(gWatch.dueMs());
+    if (const uint64_t follow = gFollow.dueUs()) due.add(follow / 1000 + 1);
     due.add(gWedgeSimAtMs);
     if (__atomic_load_n(&gColdAsk, __ATOMIC_ACQUIRE)) due.add(__atomic_load_n(&gColdAskAtMs, __ATOMIC_RELAXED));
     taken = __atomic_load_n(&gIrqTaken, __ATOMIC_ACQUIRE);
@@ -3368,8 +3380,9 @@ bool PianoDwc3::start(IOService *provider)
   gSleepLock = IOLockAlloc();   // the sleep guard: QSCRATCH writes (the takeover, a monitor poke) and setPowerState
   gFollow.enabled = gArgs.ucsiDetach != 0;
   note("start: piano-usb-ucsi-detach=%u: %s", gArgs.ucsiDetach, gArgs.ucsiDetach ?
-       "a USB-C detach UCSI confirmed (PianoUsbHost's word) clears the VBUS/session override; a partner or nothing known sets it "
-       "again; never while a host drives the bus; nothing without the word" : "the override is the takeover's alone");
+       "the VBUS/session override follows the USB-C presence (PianoUsbHost's word): on for a computer or a charger, off for an empty "
+       "port and for a device of ours, on until the first answer and after 15 s without one; never off while a host drives the bus" :
+       "the override is always on");
   if (!gLock || !gSleepLock) return false;
   stage(1, "probe: GCC and TCSR (read only)");
   if (!probeClocks()) { stage(-1, "probe: GCC map"); return true; }

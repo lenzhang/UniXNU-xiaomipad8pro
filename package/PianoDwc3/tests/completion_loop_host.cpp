@@ -129,6 +129,7 @@ enum : uint32_t { kAskNone, kAskOff };
 uint32_t gSleepAsk = kAskNone, gColdAsk = 0;
 uint64_t gColdAskAtMs = 0, gWedgeSimAtMs = 0;
 struct { uint64_t dueMs() const { return 0; } } gWatch;
+struct { uint64_t dueUs() const { return 0; } } gFollow;
 uint64_t gIrqTaken, gIrqStrays;
 uint32_t gIrqLate;
 pianoirq::Waiter gWake;
@@ -140,8 +141,6 @@ uint32_t rd32(uintptr_t a) { return gHal.rd(uint32_t(a)); }
 void wr32(uintptr_t a, uint32_t v) { gHal.wr(uint32_t(a), v); }
 void dsb() {}
 bool glueClocked() { return true; }
-bool controllerAwake() { return true; }
-void followPort(bool) {}
 
 #include "interrupt.inc"
 

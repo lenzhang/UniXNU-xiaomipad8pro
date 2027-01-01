@@ -79,7 +79,7 @@ The design, boot arguments, test plans and measurements below describe the build
 > console at `no-host ... link state 3, configuration 0`: on the normal power-on path (no ABL fastboot) the takeover had trusted a
 > state only ABL fastboot leaves. `piano-usb-cold=auto` (default) now reads the inherited state first and, when it is not a running
 > device controller, brings the GDSC/clocks, the rails (RPMh), the eUSB2 repeater and the M31 PHY up from this driver's own tables;
-> a link watch does the same when no host comes within 15 s. `piano-usb-cold-sim=MASK` proves it from ABL fastboot. §17;
+> a link watch does the same when no host comes within 15 s (since v1.3.8 only with a computer or a charger on the port). `piano-usb-cold-sim=MASK` proves it from ABL fastboot. §17;
 > tests C0-C8 in [`../forensics-2026-11-11.md`](../forensics-2026-11-11.md) §7.
 
 
@@ -230,7 +230,7 @@ IOPlatformExpertDevice ── PianoDwc3 (start, matching thread)   read-only pro
 | `piano-usb-wedge-sim=N` | 0 | test hook of the controller recovery (§16.1): 5 s after wake N the gadget is marked wedged as a timed-out endpoint command would mark it; never in daily arguments |
 | `piano-usb-cold=0\|1\|auto` | auto | the cold start (§17): `0` the inherited state only (the takeover of before, no cold start, no link watch; the inherited state is still read and reported), `1` always, `auto` when the inherited state is not a running device controller, plus the link watch |
 | `piano-usb-cold-steps=MASK` | 0x17 | the cold start's optional parts: 0x1 the rails, 0x2 the repeater, 0x4 the M31 PHY, 0x8 the controller's block reset (opt-in), 0x10 the RCG rates, 0x20 the repeater's DT tuning even when it was on (opt-in) |
-| `piano-usb-cold-wait=S` | 15 | the link watch: no bus reset from a host S s after RUN_STOP: a cold start (the wait doubles; 3 cold starts a boot at most); 0 no watch |
+| `piano-usb-cold-wait=S` | 15 | the link watch: no bus reset S s after RUN_STOP with a computer or a charger on the port: a cold start (the wait doubles; 3 cold starts a boot at most); 0 no watch |
 | `piano-usb-cold-sim=MASK` | 0 | test hook (needs `piano-usb=2`): before the decision, leave 0x1 the repeater off, 0x2 the M31 uninitialised, 0x4 the core in the host role, 0x8 the clocks and the GDSC off, 0x10 the rails' votes withdrawn (§17.4) |
 
 On the Mac (no root, standard library only; logs go to `logs/usb-console/`, gitignored):
@@ -846,7 +846,7 @@ The takeover then goes on:
 - 15: the UTMI clock as PIPE clock.
 - 16: the core soft reset. It needs the PHY's UTMI clock, so it is the first proof that the PHY runs.
 - 17: device mode (high speed). The role is already device here; the gadget refuses otherwise and no longer writes PRTCAPDIR itself.
-- 18: the VBUS/session override (QSCRATCH, through the sleep guard).
+- 18: the VBUS/session override (QSCRATCH, through the sleep guard), on or off by what is on the port (§17.9).
 - 19: RUN_STOP.
 
 Not touched: the ADSP (charging, audio and the sensor hub live there), the QMP PHY and the DIO4485 mux (high speed needs neither:
@@ -866,7 +866,8 @@ which keeps one vote per DRV, so a second writer would replace another kext's vo
   restart. That restart stops the device controller, reports the state again, does the cold start and the takeover. Each further
   wait doubles (30, 60 s), and the 3-per-boot limit applies (the boot's first cold start counts). A bus reset ends the watch for the
   boot. A hand-off to PianoUsbHost disarms it. It acts only while the system is awake. If the auto decision took a state as running
-  that was not, the watch catches it. Without a cable it costs at most three cold starts in the first 2 minutes.
+  that was not, the watch catches it. It counts only while the override is on (§17.9): an empty port or a stick starts nothing, and a
+  computer plugged in later gets the whole wait.
 
 #### 17.4 Proving it from ABL fastboot: the test hook and `usb cold`
 
@@ -982,6 +983,27 @@ The DWC3 facts these rest on (Dwc3Regs.h, UsbCold.h):
   role's are C6's.
 - The xHCI: USBCMD.RS (bit 0) and INTE (bit 2) at CAPLENGTH. USBSTS.HCHalted (bit 0) is 1 by default and 0 while it executes.
 - piano's reset value after `USB30_PRIM_BCR` is GCTL `00102004`, the device role (C7).
+
+#### 17.9 The override follows the port (W-585, 2027-01-01; host-tested, not run on a tablet)
+
+The VBUS/session override makes the controller pull D+ up. On an empty port that pull-up reaches the VBUS of a stick without power:
+on the sister tablet it stood at 0.6 to 2.5 V, above the 0.8 V that USB-C takes for "off", so the port never saw the stick, gave no
+5 V and never went to host mode (measured there, onepluspad-2pro-macos 239f0fe48d; on piano inferred from the same circuit). Up to
+v1.3.7 the override went off at a detach, but every takeover (the boot, a wake, the link watch's cold start) set it again.
+
+| On the port (UCSI, PianoUsbHost's word) | Override |
+|---|---|
+| a computer or a charger | on |
+| nothing, or a stick, drive, hub or dock | off |
+| no answer yet since the boot | on |
+| no answer any more | as it was; on after 15 s |
+| any of these while a host drives the bus | never goes off |
+
+The takeover asks the same question before it writes. When UCSI goes silent, its last status expires within 15 s, so the debug
+channel is back after at most 30 s. `piano-usb-ucsi-detach=0` keeps the override on for good. The console's status prints
+`USB-C presence (UCSI, PianoUsbHost): ...; override on|OFF`; the log has `USB-C port ...: VBUS/session override ...` at each
+takeover and each change. Code: `UsbcPresence.h` (`UsbcFollow`); tests: `tests/test_usbc_port.py` runs the driver's own functions
+on a model of the port, with the rule of v1.3.7 as the control that must fail. Row: `tooling/regress/usb-stick.sh`.
 
 ### 18. The console stream on long, busy runs (desk1, 2026-11-12)
 

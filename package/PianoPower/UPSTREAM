@@ -235,6 +235,9 @@ onepluspad-2pro-macos, drivers/soc/power/Sm8750Power/ (BSD-2-Clause-Patent, LICE
 068bb634e6dd96c073d7a3e8a1442e99b5c65325  ChargeContract.h and tests/contract_host.cpp.
 Piano also checks the status and PDOs finally published for a disconnected port.
 
+onepluspad-2pro-macos 806807bac5cf358ffb999017d699f15f761264f5 (BSD-2-Clause-Patent, LICENSE)
+ChargeContract.h: no RDO error while this tablet provides the power; tests/contract_host.cpp checks it.
+
 onepluspad-2pro-macos 5150f9230da7d88c1fbe3c16493464e6e401a131
 drivers/soc/power/{ChargeSupply.h,ChargeModel.h,tests/charge.cpp} ->
 ChargePolicy.c, ChargePolicy.h and tests/{policy_host,fastcharge_host}.cpp.

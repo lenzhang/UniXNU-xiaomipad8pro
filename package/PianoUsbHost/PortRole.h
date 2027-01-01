@@ -16,7 +16,8 @@ inline uint32_t presenceNext(uint32_t word, const PianoUsbcObservation &o, uint6
 {
   const bool known = piano_usbc_observation_fresh(&o, now);
   if (known && (o.host_flags & PIANO_USBC_HOST_STATUS_HELD)) return word;
-  return pianousb::UsbcPresence::next(word, known, pianoucsi::decodeStatus(o.status, o.status_bytes).connected);
+  const pianoucsi::ConnectorStatus status = pianoucsi::decodeStatus(o.status, o.status_bytes);
+  return pianousb::UsbcPresence::next(word, known, status.connected, status.partnerType);
 }
 
 // Linux sets the USB role only from a connector status read after a connector change (ucsi.c ucsi_handle_connector_change ->

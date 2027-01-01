@@ -563,7 +563,8 @@ static inline void piano_contract_publish(PianoChargeContract *c, uint64_t now_m
     c->pdo_origin = valid ? origin : (uint8_t)PIANO_CONTRACT_PDO_NONE;
     c->protocol = valid ? d.protocol : 0; c->object = valid ? d.object : 0;
     c->mv = valid ? d.mv : 0; c->ma = valid ? d.ma : 0; c->source_ma = valid ? d.source_ma : 0;
-    c->last_error = valid || !c->stage_pd ? PIANO_CONTRACT_OK :
+    /* Only a sink asks with an RDO (onepluspad-2pro-macos 806807bac5, BSD-2-Clause-Patent). */
+    c->last_error = valid || !c->stage_pd || !c->stage_sink ? PIANO_CONTRACT_OK :
                     !c->stage_pdos ? PIANO_CONTRACT_NO_PDOS : PIANO_CONTRACT_RDO;
     c->updated_ms = now_ms; ++c->seq; c->stage = PianoContractIdle; c->wire = 0;
 }

@@ -105,6 +105,11 @@ yzddmr6/onepluspad-2pro-macos (files read: BSD-2-Clause-Patent only, each SPDX c
     as a fact (GPL-2.0, not read for this change).
   4a3d40fb64a20c787805637f96000017b3855684 (yzddmr6) "one reader of the USB-C presence word for kernel code": the idea of one
     kernel reader with acquire loads (PianoDwc3.cpp presenceRead/presencePeek); no code taken.
+  239f0fe48dd1a8e0e4a97b1ad2af68800ab1c7cd (yzddmr6) "usb: the VBUS/session override follows what is on the USB-C port", read with `gh api`:
+    UsbcPresence.h (the peripheral state, peripheral(), the follower's want/on and its 15 s without an answer), PianoDwc3.cpp
+    (followPort, takeoverSession), UsbCold.h (the link watch counts from the override). Different here: the override is on from the
+    boot until the first answer, it is never cleared while a host drives the bus, and the 15 s also hold after a peripheral. The word
+    still comes from PianoUsbHost (PortRole.h presenceNext). tests/{usbc_port_host.cpp,test_usbc_port.py} are this repository's own.
   813422ac803f4103bba567cef733316e7fb7825b (yzddmr6) "account interface packet and RX byte stats under Skywalk", read at
     8ba1bacd308cd8c9f370867ffa0f331450a854c4 drivers/soc/usb/Sm8750Dwc3/Sm8750UsbNet.cpp (its path since
     f3a6ef1ff4eaa5c0bf92c8c6051410f3c1a5dd34 and 1005031379c1f384fd4d13e76e45047933ab3ddc): the two statistics blocks of

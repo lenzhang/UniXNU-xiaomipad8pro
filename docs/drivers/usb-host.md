@@ -45,6 +45,7 @@ For the image that carries this driver, PianoXhciHost, PianoDwc3, PianoPower and
 
 | # | Do | Pass | Stop | Missing input |
 |---:|---|---|---|---|
+| 0 | A USB stick into a port that was empty: after a boot without a cable, after a wake, and after the Mac's cable. `tooling/regress/usb-stick.sh pad1` | every row `PASS` | 5 V or host mode missing | - |
 | 1 | A USB 3 drive on a C-to-A adapter, both plug orientations | it mounts; `piano-usbhost-port` shows USB 3; a 1 GB read completes | a reset of the tablet, an SMMU fault line | an adapter that carries SuperSpeed |
 | 2 | A powered dock with a display, a drive and Ethernet | picture, drive and network together, the battery charges | the display's link retrains again and again | a dock with pin assignment D |
 | 3 | Observation 2, then sleep 5 min and wake | picture, drive and network come back without a replug | the wake takes over 10 s, or the port stays dark | - |

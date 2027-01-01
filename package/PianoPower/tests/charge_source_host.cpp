@@ -628,10 +628,11 @@ struct Bench {
     const auto seen = piano_usbc_observe(&p.fContract, 1, 1, gNow);
     arbiter.ucsi(seen, gNow);
     const bool known = piano_contract_status_fresh(&p.fContract, gNow);
-    presenceWord = pianousb::UsbcPresence::next(presenceWord, known, known && p.fContract.connected);
+    presenceWord = pianousb::UsbcPresence::next(presenceWord, known, known && p.fContract.connected,
+                                                p.fContract.status_raw[3] >> 5);
     const uint32_t word = presenceWord;
     bool budgets = false;
-    const auto what = follow.step(true, word, deviceLive, true, &budgets);
+    const auto what = follow.step(true, word, deviceLive, true, gNow * 1000, &budgets);
     sessionsEnded += what == pianousb::FollowDo::clear;
     follow.done(what, word, true, &budgets);
   }
@@ -744,7 +745,8 @@ void dock(int32_t type, bool pd, bool display)
   const uint64_t epoch = b.arbiter.epoch();
   b.run(90000);
   CHECK(b.dataLineWrites() == 0);
-  CHECK(b.arbiter.plan().data == 1 && b.arbiter.epoch() == epoch && b.sessionsEnded == 0);
+  // The gadget's session is off for a dock, written once: its D+ pull-up is for a computer or a charger (UsbcPresence.h).
+  CHECK(b.arbiter.plan().data == 1 && b.arbiter.epoch() == epoch && b.sessionsEnded == 1 && !b.follow.session());
   CHECK(b.icl() == 3000);
   CHECK(gShown.adapter && gShown.adapterMa == 3000 && gShown.power.adapterKind == (pd ? AdapterKind::UsbPd : AdapterKind::TypeC));
 }

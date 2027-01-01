@@ -70,6 +70,16 @@ on the tablet) it opens that app and looks whether it is still there after 10 se
 app that was not (W-581). About 20 seconds. Run it once on the kernel before (v1.3.7) as the control: there `place` and `app` must
 `FAIL` and `agree` must `PASS`. With the new kernel and files every row passes.
 
+## A USB stick
+
+`PIANO_PSSH=<helper that goes over Wi-Fi> tooling/regress/usb-stick.sh pad1` (or `pad2`, or `here` on the tablet) watches the USB-C port
+for 90 seconds while you put a stick in: the port, VBUS, the controller's role, USB devices, disks and volumes, one line a second.
+Then `PASS` or `FAIL` for 5 V within 3 s, host mode within 5 s, device, disk, volume, and 64 MB written and read back in a folder of its
+own, which it removes. The stick needs the port of the debug cable, so the row runs on without a connection: change the cable, put it
+back later and read the result with `usb-stick.sh pad1 log`. VBUS is reported about every 5 s; the row counts 5 V as late only when a
+report made after the 3 s is still low. Take a stick with exFAT or FAT and 80 MB free, and run it three times: after a start with
+nothing in the port, after a wake, and right after the Mac's cable. On v1.3.7 the first two must `FAIL` (the control).
+
 ## Add a row
 
 One tab-separated line, nine columns, no tab or newline inside a field:
