@@ -4,7 +4,7 @@
 come back at boot; awake (the idle loop) they stay in WFI, as with 0196 and 0214. cpu6-7 keep ret.
 
 Applies the series' piano PM files to a scratch directory and compiles the kernel's own setup and picker. --without N leaves
-patch N out: --without 0228 must fail (0214: WFI in system sleep too)."""
+patch N and those after it out: --without 0228 must fail (0214: WFI in system sleep too)."""
 import argparse
 import os
 from pathlib import Path
@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix='first-cluster-') as tmp:
             'osfmk/kern/piano_prime_idle.h')
     for patch in sorted(PATCHES.glob('0*.patch')):
         text = patch.read_text(errors='replace')
-        if patch.name[:4] == skip or not any(f'+++ b/{name}' in text for name in want):
+        if (skip and patch.name[:4] >= skip) or not any(f'+++ b/{name}' in text for name in want):
             continue
         subprocess.run(['git', f'--git-dir={work / ".git"}', 'apply', '--no-index', '--whitespace=nowarn',
                         *('--include=' + name for name in want), patch], cwd=work, check=True, env=ENV, stderr=subprocess.DEVNULL)
@@ -37,6 +37,9 @@ with tempfile.TemporaryDirectory(prefix='first-cluster-') as tmp:
     parts = ['#define AWAKE_LEVEL(pc) (%s)\n' % awake, pm[pm.index('struct piano_idle_cpu {'):pm.index('static struct piano_idle_cpu piano_idle[')]]
     parts += [re.search(r'^[^\n]+\n' + name + r'\(.*?^}', pm, re.M | re.S)[0]
               for name in ('piano_idle_cpu_setup', 'piano_domain_until', 'piano_idle_pick')]
+    # 0228 hands the latency hold in: the idle loop the drivers', the park and the sleep loop only a secure call's.
+    held = 'uint32_t latency_us)' in parts[-1]
+    parts[0] += '#define PICK(...) piano_idle_pick(__VA_ARGS__%s)\n' % (', awake ? piano_latency_us : UINT32_MAX' if held else '')
     (work / 'staged.inc').write_text('\n'.join(parts))
     binary = work / 'test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-fsanitize=address,undefined',

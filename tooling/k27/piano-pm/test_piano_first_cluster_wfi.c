@@ -24,6 +24,7 @@ static ml_topology_info_t topology;
 static bool piano_idle_ready = true, piano_llcc_live;
 __attribute__((unused)) static bool piano_first_cluster_may, piano_idle_barred;
 __attribute__((unused)) static int piano_rehearse_turn;
+__attribute__((unused)) static uint32_t piano_rehearse_missed;
 static int piano_cpuidle_max;
 __attribute__((unused)) static int piano_cpuidle_level(void) { return piano_cpuidle_max; }
 static int piano_llcc_island = 1, piano_llcc_override;
@@ -50,28 +51,33 @@ main(void)
 	}
 	/* the park (no deadline) and the poll and idle loops (100 ms), for every level a boot argument can ask for; before and after
 	 * the CPUs' first CPU_SUSPENDs came back; AWAKE: the level as the idle loop asks for it; while cpu3 has the turn for its first
-	 * one; and after a boot that lost a CPU, where none goes down */
+	 * one; after a boot that lost a CPU, where none goes down; while a driver holds the latency (NativeUfs: 44 us), which counts
+	 * awake and not asleep; and cpu6 without a first one in this boot */
 	const uint64_t until[] = {UINT64_MAX, 100000000};
-	for (int n = 0; n < 4 * 2 * 2 * 2 * 2 * 2; n++) {
+	for (int n = 0; n < 4 * 2 * 2 * 2 * 2 * 2 * 2 * 2; n++) {
 		const int max = n & 3, u = n >> 2 & 1;
-		const bool may = (n & 8) != 0, awake = (n & 16) != 0, turn = (n & 32) != 0, barred = (n & 64) != 0;
+		const bool may = (n & 8) != 0, awake = (n & 16) != 0, turn = (n & 32) != 0, barred = (n & 64) != 0, hold = (n & 128) != 0,
+		    missed = (n & 256) != 0;
 		piano_first_cluster_may = may;
 		piano_rehearse_turn = turn ? 3 : -1;
 		piano_idle_barred = barred;
+		piano_latency_us = hold ? 44 : UINT32_MAX;
+		piano_rehearse_missed = missed ? 1u << 6 : 0;
 		piano_cpuidle_max = max;
 		piano_idle_mask = 0;
 		for (int i = 0; i < MAX_CPUS; i++) {
 			struct piano_idle_cpu *const pc = &idle[i];
 			uint32_t param = 0;
-			const int level = piano_idle_pick(pc, i, awake ? AWAKE_LEVEL(pc) : max, 0, until[u], &param);
-			const bool down = max != 0 && !barred && (i >= 6 || ((may || (turn && i == 3)) && !awake));
+			const int level = PICK(pc, i, awake ? AWAKE_LEVEL(pc) : max, 0, until[u], &param);
+			const bool down = max != 0 && !barred && !(hold && awake) && !(missed && i == 6) && (i >= 6 || ((may || (turn && i == 3)) && !awake));
 			const bool ok = down ? level >= 1 && level <= 3 && param != 0 :
 			    level == 0 && param == 0 && (piano_idle_mask & (1u << i)) == 0;
 			checks++;
 			if (!ok) {
 				failures++;
-				printf("FAIL cpu%d max %d until %d, %s, %s%s%s: level %d param %#x\n", i, max, u, may ? "first ones back" : "not yet",
-				    awake ? "awake" : "asleep", turn ? ", cpu3's turn" : "", barred ? ", barred" : "", level, param);
+				printf("FAIL cpu%d max %d until %d, %s, %s%s%s%s%s: level %d param %#x\n", i, max, u, may ? "first ones back" : "not yet",
+				    awake ? "awake" : "asleep", turn ? ", cpu3's turn" : "", barred ? ", barred" : "",
+				    hold ? ", 44 us held" : "", missed ? ", cpu6 had none" : "", level, param);
 			}
 		}
 	}

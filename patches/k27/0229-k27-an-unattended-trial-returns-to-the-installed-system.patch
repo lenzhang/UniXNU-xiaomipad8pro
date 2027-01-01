@@ -41,7 +41,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
-@@ -2095,6 +2095,7 @@ static uint32_t piano_sleep_test_s, piano_sleep_test_c
+@@ -2132,6 +2132,7 @@ static uint32_t piano_sleep_test_s, piano_sleep_test_c
  static uint32_t piano_sleep_cur_max_s;            /* k27 0082: this suspend's (piano-sleep-max, or once piano_sleep_max_next) */
  static uint32_t piano_sleep_wdt = 1;              /* piano-sleep-wdt */
  static uint32_t piano_sleep_test_s, piano_sleep_test_count = 1;
@@ -49,7 +49,7 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  
  static volatile uint32_t *piano_spmi_core, *piano_spmi_cnfg, *piano_spmi_obsv, *piano_spmi_intr, *piano_spmi_chnls;
  static uint32_t piano_spmi_count;
-@@ -3635,8 +3636,12 @@ piano_sleep_votes_entry(uint32_t n, int level)
+@@ -3783,8 +3784,12 @@ piano_sleep_votes_entry(uint32_t n, int level)
  	if (piano_sleep_state >= 3 && level < 3) {
  		piano_sleep_vote_up(&v, PIANO_SLEEP_UP_ISLAND, 0, 0);
  	}
@@ -63,7 +63,7 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  	if (level > 2 && may < 3) {
  		for (unsigned i = 0; i < PIANO_SLEEP_BARS; i++) {
  			if ((v.up & 1u << i) != 0u) {
-@@ -4730,6 +4735,7 @@ piano_sleep_init(void)
+@@ -4887,6 +4892,7 @@ piano_sleep_init(void)
  	(void)piano_pm_irq_allow_parse(&piano_sleep_irq_allow, wake_irq);
  	PE_parse_boot_argn("piano-sleep-max", &piano_sleep_max_s, sizeof(piano_sleep_max_s));
  	PE_parse_boot_argn("piano-sleep-wdt", &piano_sleep_wdt, sizeof(piano_sleep_wdt));

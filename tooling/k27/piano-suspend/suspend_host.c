@@ -38,6 +38,8 @@ size_t piano_sleep_format(char *buf, size_t len);
 void piano_cpuidle_start(void);
 void piano_cpuidle_enter(cpu_data_t *cdp);
 int piano_cpuidle_set_level(int level);
+int piano_cpuidle_latency_hold(uint32_t max_exit_us);
+void piano_cpuidle_latency_release(int handle);
 bool piano_emergency_on_battery(void);
 void host_startup_piano_cpuidle_init(void);
 void host_startup_piano_sleep_init(void);
@@ -124,8 +126,14 @@ static void lines_changed(void);
 static void
 at(uint64_t when, void (*fn)(uint64_t), uint64_t arg)
 {
-	if (nevents == 64) {
-		broken("too many events", 0);
+	for (unsigned i = 0; nevents == 64; i++) {      /* full: the place of one that is over */
+		if (i == 64) {
+			broken("too many events", 0);
+		}
+		if (events[i].fn == NULL) {
+			events[i] = (struct event){ when, fn, arg };
+			return;
+		}
 	}
 	events[nevents++] = (struct event){ when, fn, arg };
 }
@@ -1254,12 +1262,21 @@ clock_get_calendar_microtime(clock_sec_t *s, clock_usec_t *us)
 	*us = (unsigned)(mach_absolute_time() % FRQ * 1000000 / FRQ);
 }
 
+static int secure_call_in = -1;          /* a driver begins a secure call (PianoScmLock) while this CPU is in its first CPU_SUSPEND */
+static bool secure_call_early;           /* and was let into it although the CPU was still there */
 static uint32_t *holder;                 /* a lock word whose holder sleeps, and runs again only on a CPU that takes interrupts */
 
 void
 delay(int us)
 {
 	go_to(now + US((uint64_t)us));
+	if (me == 0 && secure_call_in >= 0 && other[secure_call_in].state > 1) {
+		const int cpu = secure_call_in;
+		secure_call_in = -1;
+		const int handle = piano_cpuidle_latency_hold(1);
+		secure_call_early = other[cpu].state > 1;
+		piano_cpuidle_latency_release(handle);
+	}
 	if (holder != NULL && interrupts) {
 		*holder = 0;
 		holder = NULL;
@@ -1274,9 +1291,9 @@ boolean_t
 ml_set_interrupts_enabled(boolean_t on)
 {
 	if (me != 0) {
-		static bool others_interrupts[MAX_CPUS];
-		const bool before_it = others_interrupts[me];
-		others_interrupts[me] = on;
+		static bool others_masked[MAX_CPUS];    /* a thread starts with interrupts on */
+		const bool before_it = !others_masked[me];
+		others_masked[me] = !on;
 		if (on) {
 			other[me].ipi = false;          /* taken */
 		}
@@ -2605,7 +2622,7 @@ after_first_lost(int cpu)
 static void s_after_first_lost(void) { after_first_lost(3); }
 static void s_after_prime_lost(void) { after_first_lost(7); }
 
-/* The same of a prime core's ordinary idle, which has its CPU_SUSPEND moments after the boot's rehearsal, whatever that did. */
+/* The same of a prime core's ordinary idle with piano-cpuidle on (the installed line has 0): its CPU_SUSPEND comes moments later. */
 static void
 s_after_prime_lost_idle(void)
 {
@@ -2636,12 +2653,142 @@ not_rehearsed(unsigned cpu)
 	check((per[P_SDAM].reg[0x6f] & 0x80) == 0, "no CPU was lost: no mark");
 	snprintf(name, sizeof(name), "cpu0-5 stay in WFI (CPUs %#x back, %#x not)", 0xfeu & ~(1u << cpu), 1u | 1u << cpu);
 	says(name);
+	snprintf(name, sizeof(name), "; cpu%u: %s", cpu, cpu == 4 ? "its thread did not run for a second" : "off line or without a thread");
+	says(name);
 	says("up at the last entry: cpu0-5");
 }
 
 static void s_late_cpu(void) { eight(); late_cpu = 4; late_until = now + SEC(2); boot(); not_rehearsed(4); }
 static void s_threadless_cpu(void) { eight(); threadless_cpu = 3; boot(); not_rehearsed(3); }
 static void s_offline_cpu(void) { eight(); processors[5].state = PROCESSOR_OFF_LINE; boot(); not_rehearsed(5); }
+
+/* NativeUfs holds the latency at 44 us while the root volume is read (the first trial, 2027-01-01: no CPU got to its first one), and
+ * a driver that never gives its hold back: neither keeps a CPU in WFI, at boot or asleep. */
+static void
+s_driver_hold(void)
+{
+	eight();
+	const int ufs = piano_cpuidle_latency_hold(44);
+	check(piano_cpuidle_latency_hold(2000) >= 0 && ufs >= 0, "the drivers have their holds");
+	boot();
+	says("first CPU_SUSPENDs: done (CPUs 0xff back, 0 not)");
+	votes();
+	sleep_for(60);
+	check(collapsed_ticks > slept / 100 * 90, "CX was off in spite of them");
+	idle_awake(3);
+	piano_cpuidle_latency_release(ufs);
+}
+
+/* A secure call is obeyed: no CPU has its first CPU_SUSPEND while one runs. It is waited for. */
+static int secure_handle;
+static unsigned secure_suspends;
+static void
+e_secure_over(uint64_t v)
+{
+	(void)v;
+	for (unsigned i = 1; i < 8; i++) {
+		secure_suspends += other[i].suspends;
+	}
+	secure_suspends += boot_cpu_suspends;
+	piano_cpuidle_latency_release(secure_handle);
+}
+
+static void
+s_secure_call(void)
+{
+	eight();
+	secure_handle = piano_cpuidle_latency_hold(1);
+	at(now + MS(400), e_secure_over, 0);
+	boot();
+	check(secure_suspends == 0, "no CPU_SUSPEND while the secure call runs");
+	says("first CPU_SUSPENDs: done (CPUs 0xff back, 0 not)");
+	check((per[P_SDAM].reg[0x6f] & 0x80) == 0, "no mark is left");
+}
+
+/* One that never ends: the boot goes on after 5 s, and says why. */
+static void
+s_secure_call_stays(void)
+{
+	eight();
+	(void)piano_cpuidle_latency_hold(1);
+	const uint64_t from = now;
+	boot();
+	check(now - from < SEC(9), "the boot (3 s without it) waits 5 s, not for ever");
+	says("cpu0-5 stay in WFI (CPUs 0 back, 0xff not)");
+	says("; cpu7: a secure call was running, 5000 ms waited");
+	check((per[P_SDAM].reg[0x6f] & 0x80) == 0, "no CPU was lost: no mark");
+	votes();
+	sleep_for(20);
+	check(ss3_entries == 0 && other[7].suspends == 0 && boot_cpu_suspends == 0, "no CPU uses it in the sleep");
+}
+
+/* One that begins while a CPU is in its first CPU_SUSPEND: it waits until that one is back. */
+static void
+s_secure_call_begins(void)
+{
+	eight();
+	secure_call_in = 5;
+	boot();
+	check(secure_call_in == -1 && !secure_call_early, "the secure call waits for the CPU");
+	says("first CPU_SUSPENDs: done (CPUs 0xff back, 0 not)");
+}
+
+/* One the freeze cuts in two: that sleep is WFI, and says so; the next one is as always. */
+static void
+s_secure_call_asleep(void)
+{
+	eight();
+	boot();
+	votes();
+	const int handle = piano_cpuidle_latency_hold(1);
+	sleep_for(30);
+	check(ss3_entries == 0 && cl5_entries == 0, "no CPU_SUSPEND with a secure call open");
+	says("up at the last entry: secure-call");
+	piano_cpuidle_latency_release(handle);
+	sleep_for(60);
+	check(ss3_entries != 0, "the system state again");
+	check(strstr(readout(), "entry: secure-call") == NULL, "and it is not named again");
+	says("secure-call 1");
+}
+
+/* Interrupts that end a CPU's tries at once, as the storage controller's do on the boot CPU: again until one lasts. */
+static uint64_t noise_until;
+static void
+e_noise(uint64_t cpu)
+{
+	other[cpu].ipi = true;
+	if (now < noise_until) {
+		at(now + US(200), e_noise, cpu);
+	}
+}
+
+static void
+s_busy_cpu(void)
+{
+	eight();
+	at(now, e_noise, 4);
+	noise_until = now + MS(100);
+	boot();
+	check(other[4].suspends > 20, "it tried again and again");
+	says("first CPU_SUSPENDs: done (CPUs 0xff back, 0 not)");
+}
+
+static void
+s_busy_cpu_always(void)
+{
+	eight();
+	at(now, e_noise, 6);
+	noise_until = now + SEC(2);
+	boot();
+	says("cpu0-5 stay in WFI (CPUs 0xbe back, 0x41 not)");
+	says("; cpu0: not tried, as another is missing; cpu6: an interrupt ended each of ");
+	check((per[P_SDAM].reg[0x6f] & 0x80) == 0, "no CPU was lost: no mark");
+	votes();
+	now += SEC(3);
+	const unsigned tries = other[6].suspends;
+	sleep_for(20);
+	check(other[6].suspends == tries && ss3_entries == 0, "a prime core without a first one has none in the sleep");
+}
 
 /* Back from the system state, but a CPU does not leave the park: the next boot must hear that this sleep did not end. */
 static void e_stuck(uint64_t cpu) { stuck_cpu = (int)cpu; }
@@ -2792,6 +2939,9 @@ static const struct { const char *name; void (*fn)(void); } scenarios_0228[] = {
 	{ "first-lost-prime", s_first_lost_prime }, { "first-lost-boot-cpu", s_first_lost_boot_cpu }, { "after-prime-lost", s_after_prime_lost },
 	{ "after-prime-lost-idle", s_after_prime_lost_idle }, { "late-cpu", s_late_cpu }, { "threadless-cpu", s_threadless_cpu },
 	{ "offline-cpu", s_offline_cpu }, { "stuck-in-park", s_stuck_in_park },
+	{ "driver-hold", s_driver_hold }, { "secure-call", s_secure_call }, { "secure-call-stays", s_secure_call_stays },
+	{ "secure-call-begins", s_secure_call_begins }, { "secure-call-asleep", s_secure_call_asleep },
+	{ "busy-cpu", s_busy_cpu }, { "busy-cpu-always", s_busy_cpu_always },
 	{ "first-again", s_first_again }, { "no-record", s_no_record }, { "lost-sleep", s_lost_sleep }, { "shallow", s_shallow }, { "display", s_display },
 	{ "display-unread", s_display_unread }, { "devices", s_devices }, { "awake-wfi", s_awake_wfi },
 };
