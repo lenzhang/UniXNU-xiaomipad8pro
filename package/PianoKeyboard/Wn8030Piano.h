@@ -514,7 +514,8 @@ class CoverMt {
   // macOS may still hold the button of a three-finger drag.
   bool mayDrag(uint64_t ms) const { return mayDrag_ && ms - endMs_ < kDragHoldMs; }
 
-  // One finger: the plain pointer's; kept back while it may still be a tap (no device moves); or this device's.
+  // The counted fingers of a touch this device does not have yet: the plain pointer's; kept back while they may still become something
+  // else (a tap, a scroll whose lower finger is undecided: no device moves); or this device's.
   enum class Lone : uint8_t { plain, wait, take };
 
   // This frame's counted contacts (ids with their pad positions, desktop orientation), the left-press bit and the
@@ -526,8 +527,8 @@ class CoverMt {
     o->frameCount = 0;
     switch (mode_) {
     case Mode::idle:
-      if (ignored || !fingers || (fingers < 2 && lone == Lone::plain)) return;
-      if (fingers < 2 && lone == Lone::wait) {
+      if (ignored || !fingers || lone == Lone::plain) return;
+      if (lone == Lone::wait) {
         o->claimed = true;
         return;
       }
@@ -806,10 +807,10 @@ struct MtFrameClock {
 //     the second button is the right one; for `pressSettleMs` after the press changes the fingers move nothing (a clickpad's press
 //     moves the contact). Two fingers more than `secondaryMm` apart press the left button (a finger resting elsewhere, not a
 //     two-finger click).
-//   - a resting thumb (`restingThumb`, 2026-11-12): a contact in the pad's bottom fifth (Y past `kRestY`, the edge nearest the
-//     user) while another contact is above it is not counted at all: it neither makes a press a right click, nor turns one
-//     finger's motion into scrolling, nor moves the fingers' mean. In attend4 9 of 31 presses had two fingers down, all without
-//     motion and several with one at Y 1800-1914: right clicks where left clicks were meant.
+//   - a resting thumb (`restingThumb`, 2026-11-12; decided once per contact since W-582, RestJudge below): a contact that came down in
+//     the pad's bottom fifth (Y past `kRestY`, the edge nearest the user) and lies still beside a finger is not counted at all: it
+//     neither makes a press a right click, nor turns one finger's motion into scrolling, nor moves the fingers' mean. In attend4 9 of
+//     31 presses had two fingers down, all without motion and several with one at Y 1800-1914: right clicks where left ones were meant.
 //   - taps (`tap`): a touch of at most `tapMs` (220; 180 before 2026-11-12), `tapTravel` X counts of travel (150, ~4.4 mm; 85
 //     before) and no press is a click: one finger left, two right, three middle. A tap the `tapVeto` hook refuses (the kext's:
 //     a finger on the touch screen meanwhile, PianoTouchClient.h) sends nothing: attend1's three cover taps (33-56 ms) each came
@@ -831,14 +832,120 @@ struct MtFrameClock {
 //     click" says. Pressed before that, it stays the plain pointer's.
 constexpr unsigned kPointerBytes = 7;
 constexpr int32_t kYNum = 2, kYDen = 3;
-constexpr int32_t kRestY = int32_t(kTouchYMax) * 4 / 5;   // the bottom fifth (after invertY): where a resting thumb lies
+constexpr int32_t kRestY = int32_t(kTouchYMax) * 4 / 5;   // the bottom fifth (after invertY): where a resting thumb comes down
+
+// Which contacts are a resting thumb, decided once per contact (W-582, GitHub #49; before, every frame asked only where it was: a scroll
+// lost its lower finger on the way into the bottom fifth, and one that started there was a pointer move first).
+//   - A contact that comes down above the zone is a finger until it lifts, wherever it goes.
+//   - One that comes down in the zone is open. With nothing above it, it counts (alone, or several together), and leaving the zone makes
+//     it, and the open ones counted with it, fingers.
+//   - Beside a finger an open one is left out until it is decided: a finger once it has gone kRestMove itself; a thumb at a press, once
+//     a finger has gone kRestOther, or kRestTogetherMs after a finger has gone kRestMove. Movement counts from the last landing or lift.
+//   - A thumb stays one until it lifts, also when it is dragged along. Left alone it counts, and is a finger once it leaves the zone.
+//   - An open one and a finger that came down within kRestTogetherMs of each other are the start of a scroll as well as a thumb and a
+//     pointer: `hold()` keeps the pointer still meanwhile. What the finger went in that time is dropped, not made up for by a jump.
+// Numbers and ideas from libinput 1.29.0 (MIT; nothing copied, see UPSTREAM): a second touch is a thumb when the other has gone 4.0 mm and
+// it has not gone 1.5 (tp_gesture_detect_motion_gestures), its verdict stays (THUMB_STATE_SUPPRESSED), a lone one in the zone is freed by
+// leaving it (tp_thumb_needs_jail), fingers landing within 100 ms belong together (THUMB_TIMEOUT). They are a hand's millimetres, not the
+// pad's, so they are not scaled; its zone is the pad's (its lines at 85 and 92 %), and ours stays the fifth: thumbs lay at Y 1800-1914 in
+// attend4, and 85 % is 1815. libinput uses the 100 ms for landing only; waiting that long for the movement too is ours, so that a short
+// movement beside a thumb is not lost. It looks for no thumb at all on a pad under 50 mm high; attend4 needs one on this 42 mm pad.
+constexpr int32_t kXPerMm = 34;                        // X counts; Y comes to them by kYNum / kYDen
+constexpr int32_t kRestMove = kXPerMm * 3 / 2;         // 1.5 mm
+constexpr int32_t kRestOther = kXPerMm * 4;            // 4.0 mm
+constexpr uint32_t kRestTogetherMs = 100;
+class RestJudge {
+ public:
+  // The touching contacts of a frame, and whether the pad is pressed.
+  void frame(const uint8_t *ids, const int32_t *xs, const int32_t *ys, unsigned n, bool press, uint64_t ms)
+  {
+    Contact now[kFingers];
+    bool changed = n != n_, finger = false, open = false;
+    for (unsigned i = 0; i < n; ++i) {
+      const Contact *was = nullptr;
+      for (unsigned j = 0; j < n_ && !was; ++j)
+        if (c_[j].id == ids[i]) was = &c_[j];
+      changed = changed || !was;
+      now[i] = was ? *was : Contact{ids[i], ys[i] < kRestY ? Kind::finger : Kind::open, xs[i], ys[i], ms};
+      finger = finger || now[i].kind == Kind::finger;
+      open = open || now[i].kind == Kind::open;
+    }
+    n_ = n;
+    freed_ = false;
+    if (changed) movedMs_ = 0;
+    for (unsigned i = 0; i < n; ++i) {
+      c_[i] = now[i];
+      if (changed) { c_[i].x0 = xs[i]; c_[i].y0 = ys[i]; }
+    }
+    if (!finger) {
+      const Kind counted = open ? Kind::open : Kind::thumb;
+      bool left = false;
+      for (unsigned i = 0; i < n; ++i) left = left || (c_[i].kind == counted && ys[i] < kRestY);
+      for (unsigned i = 0; i < n && left; ++i)
+        if (c_[i].kind == counted) c_[i].kind = Kind::finger;
+      return;
+    }
+    bool moved = false, far = false;
+    for (unsigned i = 0; i < n; ++i) {
+      if (c_[i].kind != Kind::finger) continue;
+      moved = moved || gone(c_[i], xs[i], ys[i], kRestMove);
+      far = far || gone(c_[i], xs[i], ys[i], kRestOther);
+    }
+    if (moved && !movedMs_) movedMs_ = ms;
+    const bool decide = press || far || (moved && ms - movedMs_ >= kRestTogetherMs);
+    for (unsigned i = 0; i < n; ++i) {
+      if (c_[i].kind != Kind::open) continue;
+      if (gone(c_[i], xs[i], ys[i], kRestMove)) {
+        c_[i].kind = Kind::finger;
+        freed_ = true;
+      } else if (decide) {
+        c_[i].kind = Kind::thumb;
+      }
+    }
+  }
+  // Contact i of that frame is not counted: an open one beside a finger, a thumb beside anything else.
+  bool out(unsigned i) const
+  {
+    for (unsigned j = 0; j < n_; ++j)
+      if (c_[j].kind < c_[i].kind && (c_[i].kind == Kind::thumb || c_[j].kind == Kind::finger)) return true;
+    return false;
+  }
+  bool hold() const
+  {
+    for (unsigned i = 0; i < n_; ++i)
+      for (unsigned j = 0; j < n_; ++j)
+        if (c_[i].kind == Kind::open && c_[j].kind == Kind::finger &&
+            (c_[i].downMs > c_[j].downMs ? c_[i].downMs - c_[j].downMs : c_[j].downMs - c_[i].downMs) < kRestTogetherMs)
+          return true;
+    return false;
+  }
+  bool freed() const { return freed_; }   // that frame made a finger of one that was left out
+
+ private:
+  enum class Kind : uint8_t { finger, open, thumb };
+  struct Contact {
+    uint8_t id;
+    Kind kind;
+    int32_t x0, y0;    // where it was at the last landing or lift
+    uint64_t downMs;
+  };
+  static bool gone(const Contact &c, int32_t x, int32_t y, int32_t far)
+  {
+    const int64_t dx = x - c.x0, dy = int64_t(y - c.y0) * kYNum / kYDen;
+    return dx * dx + dy * dy >= int64_t(far) * far;
+  }
+  Contact c_[kFingers] = {};
+  unsigned n_ = 0;
+  uint64_t movedMs_ = 0;   // when a finger had gone kRestMove (0: none yet)
+  bool freed_ = false;
+};
 struct PointerConfig {
   int32_t divide = 1;          // touchpad X counts per pointer count
   int32_t scrollCounts = 5;    // X counts of finger travel per wheel / AC Pan count
   bool tap = true;
   bool invertX = false, invertY = false, scrollInvert = false, axisLock = true, gestures = false;
   bool mt = false;             // piano-keyboard-mt: two or more counted fingers are the multitouch device's (CoverMt below)
-  bool restingThumb = true;    // a contact in the bottom fifth with another above it is not counted
+  bool restingThumb = true;    // a thumb lying in the bottom fifth beside a finger is not counted (RestJudge)
   uint32_t typingMs = 250, pressSettleMs = 50;
   uint32_t tapMs = 220;        // a tap: at most this long ...
   uint32_t tapTravel = 150;    // ... and this much travel (X counts)
@@ -981,16 +1088,16 @@ class Pointer {
       palmBlocked_ = true;
     }
     const uint8_t switches = palmBlocked_ ? 0 : tp[1];
-    // A resting thumb: in the bottom fifth while another contact is above it; left out of everything below.
-    bool above = false;
-    for (unsigned f = 0; f < seen; ++f) above = above || ys[f] < kRestY;
+    // A resting thumb is left out of everything below.
+    if (cfg_.restingThumb) rest_.frame(ids, xs, ys, seen, (switches & 3) != 0, ms);
+    const bool held = rest_.hold();
     uint8_t resting[kFingers];
     unsigned fingers = 0, restCount = 0, continued = 0;
     bool restoredThumb = false;
     int32_t x = 0, y = 0, fx[2] = {}, fy[2] = {}, mtx[kFingers] = {}, mty[kFingers] = {};
     for (unsigned f = 0; f < seen; ++f) {
       const uint8_t id = ids[f];
-      if (cfg_.restingThumb && above && ys[f] >= kRestY) {
+      if (cfg_.restingThumb && rest_.out(f)) {
         resting[restCount++] = id;
         continue;
       }
@@ -1041,7 +1148,8 @@ class Pointer {
     // fingers, through the end sequence) silences the plain engine's motion, wheel and Control+arrow swipes below (the
     // plugin scrolls, swipes and taps); its physical buttons stay (the frame header's bit reaches nothing under TopCase).
     if (cfg_.mt) {
-      const CoverMt::Lone lone = !afterDrag_ || pressed_ || (switches & 3) ? CoverMt::Lone::plain
+      const CoverMt::Lone lone = held ? CoverMt::Lone::wait : fingers >= 2 ? CoverMt::Lone::take
+                                 : !afterDrag_ || pressed_ || (switches & 3) ? CoverMt::Lone::plain
                                  : tapStill(ms) ? CoverMt::Lone::wait : CoverMt::Lone::take;
       mt_.update(ids, mtx, mty, fingers, (switches & 1) != 0, ignored_, lone, &mo);
       frameClaim_ = mo.claimed;
@@ -1049,6 +1157,7 @@ class Pointer {
     }
     if (fingers) { g_.x1 = x; g_.y1 = y; }
     if (fingers > most_) most_ = uint8_t(fingers);
+    if (rest_.freed()) g_.rested = false;
     if (restCount && touching_) g_.rested = true;
     if (switches & 3) pressed_ = true;
     // The press (button 1): which button it is is decided when it starts; motion settles after each change. Two fingers far
@@ -1076,7 +1185,7 @@ class Pointer {
       swipeY0_ = y;
     } else if (fingers) {
       const int32_t dx = x - x_, dy = y - y_;
-      if (!ignored_ && ms >= settleUntil_) {
+      if (!ignored_ && !held && ms >= settleUntil_) {
         if (threeSwipe) swipe(x, y);   // recognised either way; with gestures on three fingers do nothing else
         if (threeSwipe && cfg_.gestures) {
         } else if (fingers == 1) {
@@ -1257,6 +1366,7 @@ class Pointer {
   }
   PointerConfig cfg_;
   CoverMt mt_;
+  RestJudge rest_;
   uint8_t contacts_[kFingers] = {}, restingIds_[kFingers] = {}, restCount_ = 0;
   int32_t contactX_[kFingers] = {}, contactY_[kFingers] = {};
   pianogpuboost::ContactBoost<kFingers> boost_;

@@ -104,7 +104,7 @@ which are unchanged.
 | `piano-keyboard-gestures=1` | 0 | three-finger swipes as Control + arrow (Mission Control, App Exposé, Spaces) |
 | `piano-keyboard-tap=0` | 1 | no tap-to-click (on: 1 finger left, 2 right, 3 middle; no drag lock) |
 | `piano-keyboard-typing=MS` | 250 | touches starting within MS of a key going down are ignored (0: off) |
-| `piano-keyboard-resting=0` | 1 | count a thumb resting in the bottom fifth (§6a) |
+| `piano-keyboard-resting=0` | 1 | count a thumb lying still in the bottom fifth beside a finger (§6a) |
 | `piano-keyboard-tap-ms=MS` / `-tap-travel=C` | 220 / 150 | the longest tap and its travel in X counts (180 / 85 before 2026-11-12) |
 | `piano-keyboard-tap-veto=0` | 1 | send a tap even while a finger is on the touch screen (§6a) |
 | `piano-keyboard-backlight=P` | 0 | keyboard backlight on attach, 0..100 (over 100: not sent) |
@@ -133,12 +133,51 @@ determineResolution` divides the relative X element's and the Wheel's logical ra
   stays free. No inertia (the risk of a runaway scroll without a way to stop it).
 - **Clicks.** Taps on: one finger left, two right, three middle; a press is left, or right when it starts with two fingers; the
   pad's second button right. No drag lock. 50 ms without motion after a press changes (a clickpad moves under the press).
-- **A resting thumb** (2026-11-12, host-tested, not run): a contact in the pad's bottom fifth (Y past 1708 of 2135, the edge nearest
-  the user) while another contact is above it is not counted at all: a press with it is a left click, one finger moving above it
-  moves the pointer instead of scrolling, and it does not move the fingers' mean. Two fingers pressing more than 45 mm apart are
-  one pressing and one resting: the left button. attend4 had 9 two-finger presses among 31, all without motion and several with a
-  contact at Y 1800-1914: right clicks where left ones were meant ("clicks that did nothing"). `piano-keyboard-resting=0` counts the
-  thumb again.
+- **A resting thumb** (2026-11-12; decided once per contact since W-582, 2027-01-01, host-tested, not run on a tablet). A thumb that lies
+  in the pad's bottom fifth (Y past 1708 of 2135, 8.4 of 42 mm, the edge nearest the user) beside a finger is not counted: a press with
+  it is a left click, one finger moving above it moves the pointer, and it does not move the fingers' mean. Two fingers pressing more
+  than 45 mm apart are one pressing and one resting: the left button. attend4 had 9 two-finger presses among 31, all without motion and
+  several with a contact at Y 1800-1914: right clicks where left ones were meant ("clicks that did nothing").
+  - *The fault* (GitHub #49): every frame asked only where a contact was. A scroll down lost its lower finger on the way into the bottom
+    fifth, and the multitouch device waits for every finger to lift after that; a scroll up that began there was a pointer move until the
+    lower finger had left it (`10 moves ... a resting thumb left out` in 12 of 14 two-finger touches).
+  - *The rule* (`RestJudge` in `Wn8030Piano.h`), once per contact:
+
+    | The contact | is |
+    |---|---|
+    | came down above the bottom fifth | a finger until it lifts, wherever it goes |
+    | came down in it, nothing above | counted, as before; a finger once it leaves it, with the others it was counted with |
+    | came down in it, beside a finger | open and not counted, until it has gone 1.5 mm itself (a finger), or there is a press, or the finger has gone 4 mm, or 0.1 s has passed since the finger had gone 1.5 mm (a thumb) |
+    | was found a thumb | a thumb until it lifts, also when the hand drags it along; left alone it counts, and leaving the bottom fifth makes it a finger |
+
+  - *The first reports.* If the open contact and the finger came down within 0.1 s of each other, the pointer waits for the decision and
+    does not make up for what it missed: no jump before a scroll. A thumb that lay there before, or comes down later, holds nothing up.
+  - *Cost.* A scroll that begins in the bottom fifth starts about 1.5 mm late. Pointing with a thumb that came down together with the finger
+    starts at most 4 mm late, or 0.1 s after the first 1.5 mm; less than 1.5 mm does nothing. That is once per thumb: later strokes beside
+    it start at once. Three fingers of which the lower one lands a report or more after the others are two for the first 1.5 mm. A
+    second finger that lands low more than 0.1 s after the first lets the pointer go up to 1.5 mm before the scroll.
+  - *Source of the numbers*: libinput 1.29.0 (behaviour and numbers; no code). `tp_gesture_detect_motion_gestures`: a second touch under 1.5 mm
+    when the other has gone 4.0 is a thumb; the verdict stays (`THUMB_STATE_SUPPRESSED`); a lone touch in the zone is freed by leaving it
+    (`tp_thumb_needs_jail`); `THUMB_TIMEOUT`, 100 ms, is what lands together. They are a hand's millimetres and are not scaled. Only the
+    zone belongs to the pad: libinput's lines are at 85 and 92 % of the height, the first at Y 1815 here, and attend4's thumbs began at
+    1800, so it stays the fifth. Ours: the 0.1 s for the movement too, or a short movement beside a new thumb would do nothing. libinput
+    looks for no thumb on pads under 50 mm high; attend4 shows that this one needs it. The sister driver (onepluspad-2pro-macos
+    e96b233b, `TrackpadFeatures.h`) has a palm rule and none for a thumb.
+  - The same rule runs before both ways out, the multitouch device and the plain wheel (`piano-keyboard-mt=0`). The pad has three contact
+    slots; four fingers are three here. `piano-keyboard-resting=0` counts every thumb, as before.
+  - *Test*: `tests/cover_rest_host.cpp` (`-v` prints the report's gestures as log lines). The report gives where a touch began and ended;
+    the way between and the lower finger's place (Y 1800) are made up.
+  - **Tablet row** (a person, under a minute, no boot argument). In a long page in Safari: (1) five scrolls up with two fingers, the lower one
+    starting a finger's width from the bottom edge; (2) two slow scrolls down until the lower finger reaches the bottom edge; (3) the thumb
+    at the bottom edge, move the pointer with one finger, then press. Read `PianoKeyboard: touch gesture` in the kernel log:
+
+    | | Before | Now |
+    |---|---|---|
+    | (1) | `2 fingers, ... 10 moves, 0 scrolls, a resting thumb left out` | `2 fingers, ... 0 moves, 0 scrolls`, nothing about a thumb |
+    | (2) | the page stops with the fingers still moving | it goes on to the edge; no thumb in the line |
+    | (3) | `pressed (left)`, `a resting thumb left out` | the same |
+
+    (`0 scrolls` is right: the multitouch device scrolls, the line counts the plain wheel.)
 - **Taps' limits and the screen** (2026-11-12): a tap may take 220 ms and 150 counts (~4.4 mm) of travel (180 ms and 85 before:
   attend4's 181 ms two-finger tap and attend1's 116 ms one with 110 counts were lost). A tap while a finger is on the touch screen,
   or within 60 ms of one, is dropped (`PianoTouchClient.h`, `piano-keyboard-tap-veto=0` keeps it): attend1's three cover taps

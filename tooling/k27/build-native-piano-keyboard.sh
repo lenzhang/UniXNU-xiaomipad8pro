@@ -65,6 +65,8 @@ fi
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/keyboard_host.cpp" -o "$O/host-tests/keyboard_host"
 "$O/host-tests/keyboard_host" ${PIANO_KEYBOARD_NO_FIRMWARE:+--no-firmware} "$O/firmware/MCU_Upgrade.bin" \
   || { echo "Error: PianoKeyboard host tests failed" >&2; exit 1; }
+"${CXX:-c++}" -std=c++20 -O1 -Wall -Wextra -Werror -I "$P" "$P/tests/cover_rest_host.cpp" -o "$O/host-tests/cover_rest_host"
+"$O/host-tests/cover_rest_host" >&2   # a resting thumb or a finger of a scroll (W-582)
 python3 "$P/tests/run-devauth-host.py" >&2   # the cover's authentication: QTEE codec, devauth session, image reader, SHM bridges, rounds
 nice -n 19 python3 "$P/tests/continuity_host.py" "$O/host-tests/continuity" >&2
 # W-176: PianoCoverMultitouch binds TopCase's AppleMultitouchTrackpadHIDEventDriver (V2 alone drops report 0x02), its owner kept.

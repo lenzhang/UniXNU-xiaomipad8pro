@@ -1229,10 +1229,23 @@ static void testRestingThumb()
   }
   {   // a thumb resting, a finger moving above it: the pointer moves (one finger), nothing scrolls
     Pointer p;
+    touchpad(tp, 0, {{kTouch, 1, 1600, 1950}});
+    p.touch(tp, 0, out);
+    touchpad(tp, 0, {{kTouch, 1, 1600, 1950}, {kTouch, 2, 1500, 900}});
+    p.touch(tp, 200, out);
+    touchpad(tp, 0, {{kTouch, 1, 1600, 1950}, {kTouch, 2, 1600, 900}});
+    CHECK(p.touch(tp, 210, out) == 1 && px(out[0]) == 100 && out[0][5] == 0 && out[0][6] == 0);
+  }
+  {   // both came down at once (W-582): the pointer waits for 1.5 mm of the thumb or 4 mm of the finger, and goes on from there
+    Pointer p;
     touchpad(tp, 0, {{kTouch, 1, 1600, 1950}, {kTouch, 2, 1500, 900}});
     p.touch(tp, 0, out);
     touchpad(tp, 0, {{kTouch, 1, 1600, 1950}, {kTouch, 2, 1600, 900}});
-    CHECK(p.touch(tp, 10, out) == 1 && px(out[0]) == 100 && out[0][5] == 0 && out[0][6] == 0);
+    CHECK(p.touch(tp, 10, out) == 0);
+    touchpad(tp, 0, {{kTouch, 1, 1600, 1950}, {kTouch, 2, 1635, 900}});
+    CHECK(p.touch(tp, 20, out) == 0);
+    touchpad(tp, 0, {{kTouch, 1, 1600, 1950}, {kTouch, 2, 1640, 900}});   // 140 counts, past 136: a thumb
+    CHECK(p.touch(tp, 30, out) == 1 && px(out[0]) == 5 && out[0][5] == 0);
   }
   {   // two fingers close together above the edge: a two-finger click, the right button
     Pointer p;

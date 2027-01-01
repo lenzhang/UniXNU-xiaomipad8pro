@@ -44,8 +44,9 @@
 //   piano-keyboard-gestures=1   three-finger swipes as Control + arrow (Mission Control, App Expose, Spaces); default 1
 //   piano-keyboard-tap=0        no tap-to-click (default 1: one finger left, two right, three middle; no drag lock)
 //   piano-keyboard-typing=MS    ignore touches that start within MS of a key going down (default 250; 0 off)
-//   piano-keyboard-resting=0    count a thumb resting in the pad's bottom fifth (default 1: not counted while another finger is
-//                               above it, so a press with it is a left click and one finger's motion is not a scroll; 2026-11-12)
+//   piano-keyboard-resting=0    count a thumb resting in the pad's bottom fifth (default 1: one that came down there and lies still
+//                               beside a finger is not counted, so a press with it is a left click and one finger's motion is not a
+//                               scroll; 2026-11-12, decided once per contact since W-582)
 //   piano-keyboard-tap-ms=MS    the longest tap (default 220; 180 before 2026-11-12)   piano-keyboard-tap-travel=C  its travel in X
 //                               counts (default 150, ~4.4 mm; 85 before)
 //   piano-keyboard-tap-veto=0   send a tap even while a finger is on the touch screen (default 1: dropped, PianoTouchClient.h)
@@ -846,7 +847,7 @@ bool PianoKeyboard::start(IOService *provider)
   note("touchpad: a tap at most %u ms and %u counts of travel, %s; a thumb resting in the bottom fifth %s; two fingers pressing "
        "within 45 mm: the right button, else the left", gArgs.tapMs, gArgs.tapTravel,
        gArgs.tapVeto ? "dropped while a finger is on the touch screen" : "sent whatever the touch screen does",
-       gArgs.resting ? "not counted while another finger is above it" : "counted (piano-keyboard-resting=0)");
+       gArgs.resting ? "not counted while it lies still beside a finger" : "counted (piano-keyboard-resting=0)");
   note("interrupt: gpio97 and gpio80 on TLMM, panel brightness keys %s", pianobacklight::keysEnabled() ? "on" : "off");
   note("multitouch: piano-keyboard-mt=%u (%s): two or more counted fingers go to macOS's own multitouch stack "
        "(AppleTopCaseHIDEventDriver's AppleMultitouchTrackpadHIDEventDriver via the PianoCoverMultitouch personality, "

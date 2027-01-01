@@ -64,6 +64,12 @@ event system's pointer and scroll accelerators (IOHIDPointerScrollFilter, IOHIDA
 behind HidDescriptors.h's makeTouchpadDescriptor and the Pointer defaults. Behaviour only, from libinput's documentation (MIT):
 disable-while-typing and tap button mapping (one, two, three fingers: left, right, middle), as the typing guard and the taps.
 
+W-582, 2027-01-01, the resting thumb (Wn8030Piano.h RestJudge) · libinput 1.29.0 (936cee224267a7d21c87c06203cd866c1572df20), MIT, read as a
+reference, no code copied: src/evdev-mt-touchpad-thumb.c (sha256 39b160983adfacca353eba021c9c394d8fd98a7f31d61936e737242b396c861c: the
+zone's lines, what frees a lone touch, THUMB_TIMEOUT 100 ms, a verdict that stays, no detection under 50 mm of height) and
+src/evdev-mt-touchpad-gestures.c (sha256 321be5c7b238e443375787a148fce24ac9b2a727a2ca19ec5a7157be6ae821cf,
+tp_gesture_detect_motion_gestures: 1.5 and 4.0 mm). docs/drivers/keyboard.md 6a says what differs and why.
+
 The MCU image (MCU_Upgrade.bin, stock OS3.0.303.0 odm_a, 83,436 bytes, sha256
 c03d6b650cb85a983359c6686d831875df10ee1206fd31afc1403baefeb7e407) is Xiaomi/Nanosic's and is never committed: the build copies the
 pinned file into the ignored out/native-kexts/PianoKeyboard/firmware and embeds it from there.
