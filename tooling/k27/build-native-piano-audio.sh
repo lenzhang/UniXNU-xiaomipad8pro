@@ -152,7 +152,7 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoAudio "$P/PianoAudio.cpp" "$P
 # PianoPower, NativeUfs and PianoA830 are listed before PianoAudio. The KC link resolves their imports by name.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
   --library-prefix _piano_adsp_ --library-prefix _piano_qrtr_ --library-prefix _native_ufs_part_ \
-  --library-prefix _sm8750_gcc_vote_owner --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbFind \
+  --library-prefix _sm8750_gcc_vote_owner --library-prefix _sm8750_gcc_branch_users --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbFind \
   --library-prefix _Sm8750CmdDbBcm --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhReadActive \
   --library-prefix _Sm8750RpmhWriteActive | cut -c1-200 >&2
 KC_BASE=${KC_BASE:-$K27_BASE}

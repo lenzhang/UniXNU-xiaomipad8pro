@@ -15,6 +15,12 @@
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); std::abort(); } } while (0)
 #endif
 
+// PianoA830's words: the lock of GCC's vote words and the users of each bit (PianoGccBranches.h).
+extern "C" {
+volatile uint32_t sm8750_gcc_vote_owner;
+volatile uint8_t sm8750_gcc_branch_users[32];
+}
+
 namespace boardmodel {
 using namespace pianousbhost;
 using pianohw::kGcc;
@@ -27,9 +33,9 @@ struct Board {
   uint64_t us = 0;
 
   // ---- the QUP engine and the DIO4485
-  static constexpr uint32_t kOff = 1u << 31, kWrap = 3u << 20, kSe3 = 1u << 25;
+  static constexpr uint32_t kOff = 1u << 31, kWrap = 0xfu << 18, kSe3 = 1u << 25, kOthers = 0x40;
   std::map<uint64_t, uint32_t> regs{
-      {dio4485::kVote, kWrap | 0x40}, {dio4485::kRcg + 4, 0x400}, {dio4485::kProtocol, 0x0301},
+      {dio4485::kVote, kWrap | kOthers}, {dio4485::kRcg + 4, 0x400}, {dio4485::kProtocol, 0x0301},
       {tlmmCfg(kGpioMuxSda), 0x201}, {tlmmCfg(kGpioMuxScl), 0x202}};
   std::array<uint8_t, 256> mux{0xf6, 0, 0, 0, 0x98, 0x18};
   uint32_t geniIrq = 0;
@@ -38,6 +44,7 @@ struct Board {
   bool stretched = false, rxByte = false, nack = false;
   uint64_t sbuOffAt = 0;
   std::function<bool()> gccLocked = [] { return true; };
+  std::function<void()> onMuxByte;   // before each byte to the switch
   Aux sbu() const { return !(mux[4] & 0x60) ? Aux::off : (mux[5] & 0x60) ? Aux::reverse : Aux::normal; }
 
   // ---- the combo PHY
@@ -215,7 +222,7 @@ struct Board {
   {
     using namespace dio4485;
     if (in(pa, kQup, kQupBytes)) CHECK((regs[kVote] & (kWrap | kSe3)) == (kWrap | kSe3));
-    if (pa == kVote) CHECK(gccLocked() && !((regs[pa] ^ v) & ~kSe3));   // the word is shared: only this engine's bit, under the lock
+    if (pa == kVote) CHECK(gccLocked() && !((regs[pa] ^ v) & ~(kSe3 | kWrap)));   // the word is shared: under the lock, no other bit
     if (pa == kRcg) regs[pa] = v & ~1u;
     else if (pa == kMIrqClear) geniIrq &= ~v;
     else if (pa == kMCommand) {
@@ -234,6 +241,7 @@ struct Board {
       }
     } else if (pa == kTxFifo) {
       CHECK(geniCommand == 1);
+      if (onMuxByte) onMuxByte();
       muxIndex = uint8_t(v);
       if (nack) {
         geniIrq = 1u << 10;

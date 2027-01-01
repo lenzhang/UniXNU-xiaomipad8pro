@@ -13,13 +13,14 @@
 #ifndef PIANO_TOUCH_SE2_BUS_H
 #define PIANO_TOUCH_SE2_BUS_H
 #include <stdint.h>
+#include "../include/PianoGccBranches.h"
 
 namespace pianotouch {
 
 constexpr uint64_t kGcc = 0x100000, kGccBytes = 0x60000, kSe2 = 0xa88000, kSe2Bytes = 0x4000, kQup1 = 0xac0000, kQup1Bytes = 0x2000;
 constexpr uint64_t kTlmm = 0x0f100000, kSmmu = 0x15000000, kSmmuBytes = 0x100000;
 constexpr uint16_t kQup1Stream = 0xa3;
-constexpr uint32_t kGccVote = 0x52008, kVoteWrapper = 0xfu << 18, kVoteSe2 = 1u << 24, kVoteBits = kVoteWrapper | kVoteSe2;
+constexpr uint32_t kGccVote = pianogcc::kBranchVote, kVoteBits = pianogcc::kQup1 | pianogcc::qup1Engine(2);
 constexpr uint32_t kGccVoteTag = 0x54434831;   // "TCH1", PianoTouch's tag in the lock word
 constexpr uint32_t kQspiRefRcg = 0x188c0, kSe2Divider = 0x1828c, kClockOff = 1u << 31;
 struct Branch {

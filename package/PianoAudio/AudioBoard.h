@@ -71,6 +71,8 @@ struct BoardArgs {
 void boardSetup(AudioSessionOps &ops, const BoardArgs &args);
 // The longest register transfer on the amplifiers' bus since boardBusMeasure (the live owner's start), in microseconds.
 void boardBusMeasure();
+// The bus's clocks: off once the live owner is parked for a system sleep, on again before it opens a path.
+void boardBusPower(bool on);
 uint32_t boardBusMaxUs();
 // One sample per Fs19xxBus call, including every repeat. Keep the reset subset
 // visible: Linux fs19xx_soft_reset deliberately ignores I2CR and the next read.

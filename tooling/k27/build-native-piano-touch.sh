@@ -7,7 +7,7 @@
 # power cancels and the test injection; tests/mt_hid_host.cpp: MtHid.h, the cover trackpad's model; tests/touch_stress_host.cpp:
 # THP bursts through SE DMA, the decoder, the tracker and the native router; tests/pen_solver_host.cpp, stylus_hid_host.cpp and
 # pen_delivery_host.cpp: the pen's solver, its parts and its whole path, the last compiled out of PianoTouch.cpp;
-# tests/bus_rate_host.cpp: the SPI rate at the first start), then
+# tests/bus_rate_host.cpp: the SPI rate at the first start; tests/bus_clocks_host.cpp: its clocks across a system sleep), then
 # the panel images staged and embedded, then the objects in
 # out/native-kexts/PianoTouch for tooling/k27/kext/PianoTouch.json. Prints out/k27/kext/PianoTouch.json (resolved) last.
 # Inert without the boot argument piano-touch (package/PianoTouch/PianoTouch.cpp, docs/drivers/touch.md).
@@ -110,6 +110,7 @@ for SUITE in touch_native_host mt_hid_host touch_trackpad_host pen_solver_host s
 done
 "$P/tests/run-pen-delivery-host.sh" >&2
 "$P/tests/run-bus-rate-host.sh" >&2
+"$P/tests/run-bus-clocks-host.sh" >&2
 # The CPU latency hold of a read burst (k27 0061's piano_cpuidle_latency_hold, docs/power.md §2) is compiled in only when the kernel
 # the KC links exports it: the KC linker takes no weak imports, so a call into a kernel without it would not link.
 HOLD=0
@@ -128,7 +129,7 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoTouch "$P/PianoTouch.cpp" "$P
   --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix __ZN17IOHIDEventService \
   --library-prefix __ZNK17IOHIDEventService --library-prefix __ZTV17IOHIDEventService --library-prefix __ZN14IOHIDInterface \
   --library-prefix __ZN10IOHIDEvent18vendorDefinedEvent --library-prefix _IOHIDSystemActivityTickle \
-  --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_gpu_contact_begin --library-prefix _piano_dpu_display_input | cut -c1-160 >&2
+  --library-prefix _sm8750_gcc_vote_owner --library-prefix _sm8750_gcc_branch_users --library-prefix _piano_gpu_contact_begin --library-prefix _piano_dpu_display_input | cut -c1-160 >&2
 python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
   --json "$D/tooling/k27/kext/PianoTouch.json" --out "$D/out/k27/kext/PianoTouch.json" --out-root "$D/out"
 echo "$D/out/k27/kext/PianoTouch.json"

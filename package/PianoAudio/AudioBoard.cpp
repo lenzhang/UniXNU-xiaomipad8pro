@@ -47,7 +47,6 @@
 #include <PianoRam.h>
 
 extern "C" {
-extern volatile uint32_t sm8750_gcc_vote_owner;
 // NativeUfs (package/NativeUfs): GPT lookup by name and 4096-byte block reads of any LUN, read only.
 extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
 extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
@@ -276,15 +275,24 @@ struct Bus {
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000;
   }
-  bool vote(uint32_t bits)
+  // The hub's and SE0's branches, counted with the other users of the word (PianoGccBranches.h): taken once, written again when one is
+  // found missing; given back for a system sleep, and with them every hub engine no driver counts on.
+  bool counted;
+  bool vote(uint32_t bits) { return votes(bits, true); }
+  bool votes(uint32_t bits, bool on)
   {
     // Same word and lock budget as PianoTouch::voteSe2Clocks.
+    if (!on && !counted) return true;
     for (unsigned i = 0; i < 5000; ++i) {
       uint32_t free = 0;
       if (__atomic_compare_exchange_n(&sm8750_gcc_vote_owner, &free, 0x41554430u /* AUD0 */, false,
                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         const uint32_t v = gcc(hub::kVote);
-        if (v != UINT32_MAX) setGcc(hub::kVote, v | bits);
+        if (v != UINT32_MAX) {
+          setGcc(hub::kVote, !on ? pianogcc::given(sm8750_gcc_branch_users, v, bits, pianogcc::kHubEngines) :
+                             counted ? v | bits : pianogcc::taken(sm8750_gcc_branch_users, v, bits));
+          counted = on;
+        }
         __atomic_store_n(&sm8750_gcc_vote_owner, 0u, __ATOMIC_RELEASE);
         return v != UINT32_MAX;
       }
@@ -1138,6 +1146,24 @@ void boardMicGainState(char *line, size_t size)
   const uint32_t applied = __atomic_load_n(&gMicGainApplied, __ATOMIC_ACQUIRE);
   snprintf(line, size, "boot %u request %u applied %u (%+d dB) starts %u", audio_va_gain_pick(gArgs.micGain, 0),
            boardMicGainRequest(), applied, applied ? int(applied) - 84 : 0, __atomic_load_n(&gMicGainStarts, __ATOMIC_ACQUIRE));
+}
+
+// The amplifiers' bus across a system sleep, on the live owner's thread with the speaker path closed: as Linux's geni_se_resources_off
+// and _on. While its clocks are off a transfer answers "incomplete" and touches nothing (hub::transfer reads the branches first).
+void boardBusPower(bool on)
+{
+  if (!gBus.usable) return;
+  const uint32_t before = gBus.gcc(hub::kVote);
+  const bool done = gBus.votes(hub::kClocks, on);
+  bool running = !on;
+  for (unsigned i = 0; on && !running && i < 200; ++i) {
+    running = hub::clocked(gBus);
+    if (!running) IODelay(1);
+  }
+  static unsigned told;
+  if (!done || !running || ++told <= 4 || told % 100 == 0)
+    piano_audio_log("bus: system %s: votes %08x -> %08x%s%s", on ? "on" : "off", before, gBus.gcc(hub::kVote),
+                    done ? "" : " (the lock is held elsewhere)", running ? "" : ", the hub's clocks did NOT start");
 }
 
 void boardBusMeasure() { __atomic_store_n(&gBus.maxUs, 0, __ATOMIC_RELAXED); }

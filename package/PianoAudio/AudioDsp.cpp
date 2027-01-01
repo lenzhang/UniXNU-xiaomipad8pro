@@ -1078,6 +1078,7 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
                     piano_audio_log("sleep-contract1: drain gen %u periods %u U %u",gPmGeneration,gLive->periods,gLive->underruns);
                 }
             } else if (gLive->parked && adg_observe(gLive->guard,&o,now)==AdgRun) {
+                pianoaudio::boardBusPower(true);
                 if (audio_live_rearm(gLive) || piano_audio_devices_power(0)) gLive->sleep_failed=1;
                 else {
                     piano_audio_log("sleep-contract1: on-ready gen %u periods %u U %u",gPmGeneration,gLive->periods,gLive->underruns);
@@ -1113,6 +1114,7 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
             if (parked!=0) {
                 if (parked<0) audio_live_sleep_fail(gLive);
                 piano_audio_log("sleep-contract1: %s gen %u periods %u U %u",parked==1?"off-ready":"off-unsafe",gPmGeneration,gLive->periods,gLive->underruns);
+                if (parked==1) pianoaudio::boardBusPower(false);
                 __atomic_store_n(&gPmResult,parked==1?0:-1,__ATOMIC_RELEASE);
                 __atomic_store_n(&gPmAck,request,__ATOMIC_RELEASE); handled=request;
             }

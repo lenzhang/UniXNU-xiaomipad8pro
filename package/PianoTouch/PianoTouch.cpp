@@ -144,8 +144,6 @@ volatile int32_t piano_touch_stage = 0;
 extern const uint8_t piano_touch_firmware_boe[], piano_touch_firmware_csot[];
 extern const uint64_t piano_touch_firmware_boe_size, piano_touch_firmware_csot_size;
 extern const char piano_touch_firmware_boe_sha[], piano_touch_firmware_csot_sha[];
-// PianoA830's lock word of the GCC branch vote registers (Se2Bus.h); PianoA830 links first and is a library of PianoTouch.json.
-extern volatile uint32_t sm8750_gcc_vote_owner;
 }
 
 namespace {
@@ -685,7 +683,8 @@ class PianoTouch : public IOService {
   int fCpuHold = -1;
   uint32_t fCpuHoldFailures = 0;
   TouchWakeMachine fMachine;
-  uint32_t fClockLosses = 0;
+  uint32_t fClockLosses = 0, fClockRests = 0;
+  bool fClocksGiven = false;   // given back for a system sleep: taken again after it
 
   // The power states (TouchPower.h): setPowerState writes fSystemOff and kicks fWake; the frame thread acts on it, parks (fParked)
   // until resumed. Display power and identity arrive by notification.
@@ -772,6 +771,7 @@ class PianoTouch : public IOService {
   bool geniUp();
   bool geniClocks();
   bool se2Clocked();
+  void se2Power(bool on);
   bool geniLoopback();
   bool halfRate();
   bool engineIdle();
@@ -1210,30 +1210,60 @@ bool PianoTouch::busUp()
   return gpioUp();
 }
 
-// Our votes in 0x52008 (the QUP1 wrapper and SE2 branches) under PianoA830's lock word. Bits are only ever set.
+// Our votes in 0x52008 (the QUP1 wrapper and SE2 branches) under PianoA830's lock word, counted there with the word's other users
+// (PianoGccBranches.h). On: ours are taken once, and written again when one is found missing. Off (a system sleep, as Linux's
+// geni_se_resources_off): the count goes, and with it every QUP1 clock no driver counts on.
 struct GccVoteResult {
   uint32_t before, after, waits;
   bool needed, locked;
 };
-static GccVoteResult voteSe2Clocks()
+static bool gVotesCounted;   // the frame thread's (bring-up, transfers, park)
+static GccVoteResult voteSe2Clocks(bool on = true)
 {
-  GccVoteResult r = {0, 0, 0, (gcc(kGccVote) & kVoteBits) != kVoteBits, false};
+  GccVoteResult r = {0, 0, 0, on ? !gVotesCounted || (gcc(kGccVote) & kVoteBits) != kVoteBits : gVotesCounted, false};
   for (; r.needed && r.waits < 5000 && !r.locked; ++r.waits) {
     uint32_t expected = 0;
     r.locked = __atomic_compare_exchange_n(&sm8750_gcc_vote_owner, &expected, kGccVoteTag, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
     if (!r.locked) IODelay(10);
   }
-  r.before = gcc(kGccVote);
-  if (r.locked && (r.before & kVoteBits) != kVoteBits) {
-    wr32(gGcc.va + kGccVote, r.before | kVoteBits);
-    dsb();
+  r.before = r.after = gcc(kGccVote);
+  if (r.locked && r.before != UINT32_MAX) {
+    const uint32_t word = !on ? pianogcc::given(sm8750_gcc_branch_users, r.before, kVoteBits, pianogcc::kQup1Engines) :
+                          gVotesCounted ? r.before | kVoteBits : pianogcc::taken(sm8750_gcc_branch_users, r.before, kVoteBits);
+    gVotesCounted = on;
+    if (word != r.before) {
+      wr32(gGcc.va + kGccVote, word);
+      dsb();
+    }
+    r.after = gcc(kGccVote);
   }
-  r.after = gcc(kGccVote);
-  if (r.needed && r.locked) {
+  if (r.locked) {
     uint32_t expected = kGccVoteTag;
     __atomic_compare_exchange_n(&sm8750_gcc_vote_owner, &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
   }
   return r;
+}
+
+// The engine's clocks across a system sleep, on the frame thread with no transfer running. An engine that still works keeps them.
+void PianoTouch::se2Power(bool on)
+{
+  if (on == gVotesCounted || (on && !fClocksGiven)) return;
+  if (!on && fBus == BusKind::geni && !engineIdle()) {
+    note("geni: the engine is still busy (STATUS %08x): its clocks stay on in this sleep", seRd(&gSe, SE_GENI_STATUS));
+    return;
+  }
+  const GccVoteResult r = voteSe2Clocks(on);
+  fClocksGiven = !gVotesCounted;
+  unsigned us = 0;
+  bool running = !on;
+  for (; on && !running && us < 2000; us += 10) {
+    running = true;
+    for (const Branch &b : kBranches) running = running && branchOn(gcc(b.cbcr));
+    if (!running) IODelay(10);
+  }
+  if (!r.locked || !running || ++fClockRests <= 4 || fClockRests % 100 == 0)
+    note("geni: system %s: votes %08x -> %08x%s%s", on ? "on" : "off", r.before, r.after, r.locked ? "" : " (the lock is held elsewhere)",
+         running ? "" : ", the branches did NOT start");
 }
 
 // Before each GENI transfer: every QUP1/SE2 clock branch still runs (read in GCC, which is always safe). An SE2 register access
@@ -2351,6 +2381,7 @@ void PianoTouch::wakeWorker()
 // The frame thread while the system is off: until setPowerState(on) (the kernel freezes it in between).
 void PianoTouch::park()
 {
+  se2Power(false);
   __atomic_store_n(&fParked, true, __ATOMIC_RELEASE);
   for (;;) {
     const uint32_t seen = fWake.now();
@@ -2358,6 +2389,7 @@ void PianoTouch::park()
     waitParked(seen);
   }
   __atomic_store_n(&fParked, false, __ATOMIC_RELEASE);
+  se2Power(true);
 }
 
 // ------------------------------------------------------------------------------------------------------------- step 7

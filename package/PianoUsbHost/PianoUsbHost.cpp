@@ -53,7 +53,6 @@
 using namespace pianousbhost;
 using pianopower::Window;
 
-extern "C" volatile uint32_t sm8750_gcc_vote_owner;   // PianoA830's: who changes the GCC vote words now
 
 // This kext's one SPMI lock, on the shared words with its tag (PianoSpmi.h).
 constinit PianoSpmiLock piano_spmi_kext_lock = piano_spmi_kext_lock_init();

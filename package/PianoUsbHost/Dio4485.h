@@ -10,10 +10,12 @@
 // https://github.com/yzddmr6/onepluspad-2pro-macos 85505357a899834d96e0d67b8fab71c2ac33dfdf, BSD-2-Clause-Patent, whose board has
 // its switch in the PMIC instead.
 //
-// The Hal is XhciHost.h's (rd, wr, delayUs) plus gccLock()/gccUnlock(): the vote word GCC + 0x52008 is shared with other drivers.
+// The Hal is XhciHost.h's (rd, wr, delayUs) plus gccLock()/gccUnlock(): the vote word GCC + 0x52008 is shared with other drivers, and
+// each bit of it is counted (PianoGccBranches.h): PianoTouch takes the wrapper's clocks off in a system sleep, and never under a setting.
 #pragma once
 #include <stdint.h>
 #include "UsbHostHw.h"
+#include <PianoGccBranches.h>
 
 namespace dio4485 {
 
@@ -26,9 +28,9 @@ constexpr uint8_t selectOf(Aux aux) { return uint8_t(kSelectUsb | (aux == Aux::r
 
 // SM8750 GCC and pinctrl, QUP1 SE3.
 constexpr uint64_t kGcc = pianohw::kGcc, kQup = 0x00a8c000, kQupBytes = 0x4000;
-constexpr uint64_t kVote = kGcc + 0x52008, kRcg = kGcc + 0x182a0, kMasterAhb = kGcc + 0x23140, kSlaveAhb = kGcc + 0x23144,
+constexpr uint64_t kVote = kGcc + pianogcc::kBranchVote, kRcg = kGcc + 0x182a0, kMasterAhb = kGcc + 0x23140, kSlaveAhb = kGcc + 0x23144,
                    kBranch = kGcc + 0x18290;
-constexpr uint32_t kWrapperVotes = (1u << 20) | (1u << 21), kSe3Vote = 1u << 25;
+constexpr uint32_t kVotes = pianogcc::kQup1 | pianogcc::qup1Engine(3), kSe3Vote = pianogcc::qup1Engine(3);
 constexpr uint32_t kRcgMask = 0x371f, kRcgXo = 1;   // dual-edge mode, source and HID divider; TCXO /1
 constexpr uint32_t kPinMask = 0x3ff, kI2cPin = 7;   // function 1, pull up, 2 mA, input
 constexpr uint64_t kIoOutput = kQup + 0x24, kCgc = kQup + 0x28, kSeStatus = kQup + 0x40, kSerialClk = kQup + 0x48,
@@ -51,7 +53,8 @@ template <class Hal> class Switch {
   Switch(const Switch &) = delete;
   Switch &operator=(const Switch &) = delete;
 
-  // Null, or the step that failed. The bus is borrowed for the setting: pins, clocks and the engine's words are as before after it.
+  // Null, or the step that failed. The bus is borrowed for the setting: pins, the clock root and the engine's words are as before after
+  // it, and its clocks are off unless another driver counts on them (the boot chain leaves the engine's on, which nobody needs).
   const char *route(Aux aux)
   {
     if (!give()) return "the bus is still held from the last setting";
@@ -70,6 +73,7 @@ template <class Hal> class Switch {
   Change changes_[20] = {};
   unsigned count_ = 0;
   bool touched_ = false, held_ = false;   // a command ran; it may have left SCL stretched
+  bool voted_ = false;                    // this setting counts on the wrapper's and the engine's clocks
 
   static bool matches(uint32_t word, uint32_t mask, uint32_t value) { return word != UINT32_MAX && (word & mask) == value; }
   static bool votedOn(uint32_t word) { return word != UINT32_MAX && !(word & pianohw::kCbcrClkOff); }
@@ -91,20 +95,30 @@ template <class Hal> class Switch {
   bool set(uint64_t reg, uint32_t mask, uint32_t value, uint64_t rcg = 0)
   {
     if (count_ == sizeof changes_ / sizeof changes_[0]) return false;
-    if (reg == kVote && !h_.gccLock()) return false;
     const uint32_t current = h_.rd(reg);
     const bool changed = current != UINT32_MAX && (current & mask) != value;
     if (changed) {
       changes_[count_++] = {reg, mask, current & mask, rcg};
       h_.wr(reg, (current & ~mask) | value);
     }
-    if (reg == kVote) h_.gccUnlock();
     return current != UINT32_MAX && (!rcg || !changed || updateRcg(rcg)) && matches(h_.rd(reg), mask, value);
   }
   bool clocked()
   {
-    constexpr uint32_t votes = kWrapperVotes | kSe3Vote;
-    return matches(h_.rd(kVote), votes, votes) && votedOn(h_.rd(kMasterAhb)) && votedOn(h_.rd(kSlaveAhb)) && votedOn(h_.rd(kBranch));
+    return matches(h_.rd(kVote), kVotes, kVotes) && votedOn(h_.rd(kMasterAhb)) && votedOn(h_.rd(kSlaveAhb)) && votedOn(h_.rd(kBranch));
+  }
+
+  bool vote(bool on)
+  {
+    if (on == voted_) return true;
+    if (!h_.gccLock()) return false;
+    const uint32_t word = h_.rd(kVote);
+    if (word != UINT32_MAX) {
+      h_.wr(kVote, on ? pianogcc::taken(sm8750_gcc_branch_users, word, kVotes) : pianogcc::given(sm8750_gcc_branch_users, word, kVotes, 0));
+      voted_ = on;
+    }
+    h_.gccUnlock();
+    return word != UINT32_MAX;
   }
 
   bool take()
@@ -112,8 +126,7 @@ template <class Hal> class Switch {
     using namespace pianousbhost;
     // Boot owns the DFS table. Use its XO level if selected, or program the legacy RCG only when DFS is disabled.
     const uint32_t dfs = h_.rd(kRcg + 0x14);
-    if (dfs == UINT32_MAX || !matches(h_.rd(kVote), kWrapperVotes, kWrapperVotes) || !votedOn(h_.rd(kMasterAhb)) ||
-        !votedOn(h_.rd(kSlaveAhb))) return false;
+    if (dfs == UINT32_MAX) return false;
     const unsigned level = (dfs >> 1) & 0xf;
     if ((dfs & 1) && (level >= 8 || !matches(h_.rd(kRcg + 0x1c + 4 * level), kRcgMask, kRcgXo))) return false;
     if (!(dfs & 1)) {
@@ -124,7 +137,8 @@ template <class Hal> class Switch {
           (cfg == UINT32_MAX || !matches(h_.rd(kVote), kSe3Vote, 0) ||
            !matches(h_.rd(kBranch), pianohw::kCbcrClkOff, pianohw::kCbcrClkOff) || !set(kRcg + 4, kRcgMask, kRcgXo, kRcg))) return false;
     }
-    if (!set(kVote, kSe3Vote, kSe3Vote) || !wait(kBranch, pianohw::kCbcrClkOff, 0) || !clocked()) return false;
+    if (!vote(true) || !wait(kMasterAhb, pianohw::kCbcrClkOff, 0) || !wait(kSlaveAhb, pianohw::kCbcrClkOff, 0) ||
+        !wait(kBranch, pianohw::kCbcrClkOff, 0) || !clocked()) return false;
 
     if (!matches(h_.rd(kProtocol), 0xff00, 3u << 8) || !matches(h_.rd(kIfDisable), 1, 0) ||
         !matches(h_.rd(kSeStatus), kSequencersActive, 0) || !matches(h_.rd(kTxCount), kTxWords, 0) ||
@@ -144,16 +158,15 @@ template <class Hal> class Switch {
     while (count_) {
       const Change &c = changes_[count_ - 1];
       if (c.reg >= kQup && c.reg < kQup + kQupBytes && !clocked()) return false;
-      if (c.reg == kRcg + 4 && !wait(kBranch, pianohw::kCbcrClkOff, pianohw::kCbcrClkOff)) return false;
-      if (c.reg == kVote && !h_.gccLock()) return false;
+      // The clock root goes back once the engine's branch has stopped; it was changed before the vote.
+      if (c.reg == kRcg + 4 && (!vote(false) || !wait(kBranch, pianohw::kCbcrClkOff, pianohw::kCbcrClkOff))) return false;
       const uint32_t current = h_.rd(c.reg);
       if (current != UINT32_MAX && (current & c.mask) != c.saved) h_.wr(c.reg, (current & ~c.mask) | c.saved);
       const bool ok = matches(h_.rd(c.reg), c.mask, c.saved) && (!c.rcg || updateRcg(c.rcg));
-      if (c.reg == kVote) h_.gccUnlock();
       if (!ok) return false;
       --count_;
     }
-    return true;
+    return vote(false);
   }
 
   bool command(unsigned opcode, unsigned flags, unsigned length, uint32_t data)

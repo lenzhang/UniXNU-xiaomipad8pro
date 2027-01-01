@@ -293,6 +293,9 @@ static void sysctl_unregister_oid(int *) {}
 #include "caller.inc"
 
 bool PianoTouch::se2Clocked() { return true; }
+#if N52_CURRENT
+void PianoTouch::se2Power(bool) {}   // bus_clocks_host.cpp
+#endif
 bool PianoTouch::engineIdle() { return true; }
 unsigned PianoTouch::pollLimit(uint32_t) const { return 100; }
 void PianoTouch::pinsToGpio() { abort(); }

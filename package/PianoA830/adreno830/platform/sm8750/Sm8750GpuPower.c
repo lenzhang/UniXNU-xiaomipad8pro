@@ -82,6 +82,8 @@ static Sm8750GpuPowerStatus update(Ctx *c, unsigned block, uint32_t offset, uint
  * The weak lock word of SOC kits/Sm8750Platform/PeripheralIO.h, the protocol its 0x52008 users follow: 0 free, else the holder's tag,
  * tried every 10 us for at most 50 ms; a holder that never gives it back does not stop the power sequence, the update then goes ahead. */
 __attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
+/* The users of each bit of 0x52008, under the lock word (package/include/PianoGccBranches.h). */
+__attribute__((weak)) volatile uint8_t sm8750_gcc_branch_users[32];
 enum {GccVoteOwner = 0x41383330, GccVoteSteps = 5000};
 
 static Sm8750GpuPowerStatus gcc_gpll0_vote(Ctx *c, uint32_t value)

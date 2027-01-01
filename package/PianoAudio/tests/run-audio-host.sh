@@ -120,6 +120,18 @@ done
 # The private files that come late, and the speaker file of the tablet's own (AudioSpkOwn.h).
 bash "$P/tests/lateaudio_host.sh"
 
+# The same bus across a system sleep: AudioBoard.cpp's own Bus and boardBusPower.
+python3 -B - "$P/AudioBoard.cpp" "$temp_dir/bus_power.inc" <<'PY'
+import sys
+source = open(sys.argv[1]).read()
+def cut(head, end):
+    at = source.index(head)
+    return source[at:source.index(end, at) + len(end)]
+open(sys.argv[2], 'w').write(cut('struct Bus {\n', '\nBus gBus;\n') + cut('void boardBusPower(bool on)\n', '\n}\n'))
+PY
+"${CXX:-c++}" -std=c++20 "${checks[@]}" -DPIANO_BUS_POWER="\"$temp_dir/bus_power.inc\"" "$P/tests/bus_power_host.cpp" -o "$build_dir/bus_power_host"
+"$build_dir/bus_power_host"
+
 # Match build-esp.py's FAT32 image with 4096-byte sectors, one per cluster.
 "${C[@]}" -I "$P/../PianoPower" "$P/tests/preset_host.c" "$P/AudioPreset.c" "${amps[@]}" "$P/../PianoPower/FatVolume.c" -o "$build_dir/preset_host"
 if command -v mformat >/dev/null && command -v mmd >/dev/null && command -v mcopy >/dev/null; then

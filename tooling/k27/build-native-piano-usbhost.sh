@@ -28,4 +28,4 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoUsbHost "$P/PianoUsbHost.cpp"
 # PianoPower's connector status and port notifications (package/include/{PianoUsbcContract,PianoAdspContract}.h) and PianoA830's GCC vote
 # lock come from kexts listed before PianoUsbHost and named as libraries by the descriptor: the KC link resolves them by name.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _piano_usbc_ \
-  --library-prefix _piano_port_ --library-prefix _piano_spmi_words --library-prefix _sm8750_gcc_vote_owner | cut -c1-200 >&2
+  --library-prefix _piano_port_ --library-prefix _piano_spmi_words --library-prefix _sm8750_gcc_vote_owner --library-prefix _sm8750_gcc_branch_users | cut -c1-200 >&2

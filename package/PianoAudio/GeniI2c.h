@@ -5,11 +5,12 @@
 // Only the engine moves the pins. Each FS19xx message fits one FIFO word.
 #pragma once
 #include "Fs19xx.h"
+#include "../include/PianoGccBranches.h"
 
 namespace pianoaudio::hub {
 constexpr uint64_t kEngine = 0x980000, kGcc = 0x100000;
-constexpr unsigned kVote = 0x52008, kAhb = 0x23000, kCore = 0x23004, kSe0 = 0x17004, kRcg = 0x17008;
-constexpr uint32_t kClocks = (1u << 7) | (1u << 8) | (1u << 10);
+constexpr unsigned kVote = pianogcc::kBranchVote, kAhb = 0x23000, kCore = 0x23004, kSe0 = 0x17004, kRcg = 0x17008;
+constexpr uint32_t kClocks = pianogcc::kHub | pianogcc::hubEngine(0);
 constexpr unsigned kStatus = 0x40, kProtocol = 0x68, kTxLen = 0x26c, kRxLen = 0x270;
 constexpr unsigned kCommand = 0x600, kControl = 0x604, kIrq = 0x610, kClear = 0x618;
 constexpr unsigned kTx = 0x700, kRx = 0x780, kTxCount = 0x800, kRxCount = 0x804, kLines = 0x908, kLength = 0x910;

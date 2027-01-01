@@ -47,7 +47,6 @@ void takeInterrupts()
   }
 }
 extern "C" {
-volatile uint32_t sm8750_gcc_vote_owner;
 PianoSpmiWords piano_spmi_words;
 unsigned gHaltStage;
 void piano_halt_stage(unsigned event) { gHaltStage = event; }
