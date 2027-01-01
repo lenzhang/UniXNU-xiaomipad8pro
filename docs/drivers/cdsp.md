@@ -287,12 +287,14 @@ pieces as the driver gets in 20 ms. File imports are not changed (above), nor is
 `machdep.piano_fastrpc_state` ends with a line that says how the buffers are made up, in bytes (an example):
 
 ```
-pages 2m=12582912 64k=0 4k=489684992 last_2m=12582912 last_64k=0 last_4k=463470592 searches=6 misses=0 paused=0
+pages 2m=12582912 64k=0 4k=489684992 last_2m=12582912 last_64k=0 last_4k=463470592 searches=6 misses=0 paused=0 search_ms=21 last_search_ms=21
 ```
 
 `2m`, `64k` and `4k` are all live buffers of the driver's own, the arenas included (they are in `4k`). `last_*` is the newest buffer
 of 2 MiB or more, of any program. `searches` counts the pieces asked for since the start, `misses` the failed ones, and `paused` the
-buffers that did not ask because of a miss in the last 5 s. Read the line right after an allocation, and keep it with the
+buffers that did not ask because of a miss in the last 5 s. `search_ms` is the time that large pages have cost since the start, and
+`last_search_ms` that of the buffer in `last_*`: the searches and everything each piece needs, the cleaning and the release
+included. It is 0 for a buffer that did not search. Read the line right after an allocation, and keep it with the
 measurement: without large pages in `last_2m` the run says nothing about them.
 
 Not measured yet on a tablet: the gain, the time an allocation takes with the limit, and how many 2 MiB pieces fit into it.

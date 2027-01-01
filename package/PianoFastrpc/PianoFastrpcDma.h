@@ -89,7 +89,7 @@ class PfBufferMemory : public IOBufferMemoryDescriptor {
     uint64_t runBytes = 0;                 // the runs' together
     uint64_t hinted = 0;                   // the bytes behind level-3 entries with the contiguous bit
     uint32_t large = 0;                    // the first blocks, which are level-2 block entries and have no table
-    void takeRuns(uint64_t bytes, PfBatch *batch);
+    uint64_t takeRuns(uint64_t bytes, PfBatch *batch);
     bool addRun(PfBatch *batch, uint64_t want);
     bool keepRun(PfBatch *batch, unsigned count);
     bool takePages(uint64_t bytes, bool kernelView);

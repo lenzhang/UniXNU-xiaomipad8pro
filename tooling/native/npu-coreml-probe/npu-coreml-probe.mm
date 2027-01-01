@@ -242,7 +242,7 @@ static void printFastrpcReady(void) {
 }
 
 static void printFastrpcState(void) {
-    char text[1024];
+    char text[4096];
     size_t size = sizeof text;
     if (sysctlbyname("machdep.piano_fastrpc_state", text, &size, NULL, 0) == 0) {
         text[size ? size - 1 : 0] = 0;

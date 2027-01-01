@@ -207,14 +207,17 @@ void returnBudget(uint64_t bytes, bool failed) {
     IOLockUnlock(gLock);
 }
 // The pages of a buffer of the driver's own, in what maps them.
-void countPages(uint64_t m2, uint64_t k64, uint64_t bytes, bool added) {
+void countPages(uint64_t m2, uint64_t k64, uint64_t bytes, bool added, uint64_t searchUs = 0) {
     const PfDmaFacts::PfDmaPages pages = {m2, k64, bytes - m2 - k64};
     IOLockLock(gLock);
     PfDmaFacts::PfDmaPages &now = gFacts.now;
     now.m2 += added ? pages.m2 : -pages.m2;
     now.k64 += added ? pages.k64 : -pages.k64;
     now.k4 += added ? pages.k4 : -pages.k4;
-    if (added && bytes >= PF_IOVA_BLOCK) gFacts.last = pages;
+    if (added && bytes >= PF_IOVA_BLOCK) {
+        gFacts.last = pages;
+        gFacts.last_search_us = searchUs;
+    }
     IOLockUnlock(gLock);
 }
 bool chargeImport(uint64_t bytes) {
@@ -583,13 +586,14 @@ struct PfBatch {
     uint64_t block[PF_IOVA_BLOCKS];                     // the buffer's level-2 block entries
 };
 
-void PfBufferMemory::takeRuns(uint64_t bytes, PfBatch *batch) {
+// The time it took, in microseconds.
+uint64_t PfBufferMemory::takeRuns(uint64_t bytes, PfBatch *batch) {
     batch->start = uptimeUs();
     IOLockLock(gLock);
     const bool may = !gMissed || batch->start - gMissed >= kMissPauseUs;
     if (!may) ++gFacts.paused;
     IOLockUnlock(gLock);
-    if (!may) return;
+    if (!may) return 0;
     while (bytes - runBytes >= PF_IOVA_BLOCK && addRun(batch, (bytes - runBytes) / PF_IOVA_BLOCK)) {}
     // A piece was zeroed through the CPU's cache, before its pages became write-combined: nothing may write those lines back
     // over the program's data, and the DSP does not see them.
@@ -597,11 +601,13 @@ void PfBufferMemory::takeRuns(uint64_t bytes, PfBatch *batch) {
     const uint64_t now = uptimeUs();
     IOLockLock(gLock);
     gFacts.searches += batch->searches;
+    gFacts.search_us += now - batch->start;
     if (batch->missed) {
         ++gFacts.misses;
         gMissed = now;
     }
     IOLockUnlock(gLock);
+    return now - batch->start;
 }
 // Up to kPieces pieces as one run. False: no more.
 // Each piece comes with a kernel mapping. All of a program's buffers together would fill the kernel's address range that the
@@ -714,15 +720,16 @@ bool PfBufferMemory::fillTables(uint64_t bytes) {
 bool PfBufferMemory::initDma(uint64_t bytes, bool kernelView) {
     // The arena keeps its one kernel view and its pages: the messages in it are small.
     PfBatch *batch = nullptr;
+    uint64_t took = 0;
     if (bytes >= PF_IOVA_BLOCK && !kernelView) batch = static_cast<PfBatch *>(IOMallocType(PfBatch));
-    if (batch) takeRuns(bytes, batch);
+    if (batch) took = takeRuns(bytes, batch);
     const bool ready = takePages(bytes, kernelView) && fillTables(bytes);
     if (ready) iova = mapBlocks(bank, bytes, tables, batch ? batch->block : nullptr, large);
     if (batch) IOFreeType(batch, PfBatch);
     if (!iova) return false;
     payload = bytes;                        // from here on free() returns the charge
     if (large) returnBudget(large * kPage, false);     // the tables that were not needed
-    countPages(large * PF_IOVA_BLOCK, hinted, bytes, true);
+    countPages(large * PF_IOVA_BLOCK, hinted, bytes, true, took);
     return true;
 }
 
