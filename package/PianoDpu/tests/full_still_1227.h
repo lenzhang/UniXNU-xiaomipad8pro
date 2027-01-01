@@ -39,33 +39,34 @@ void gate()
   VERIFY(g.disable() && !g.enabled && g.idleLeft == 0);
 }
 
-// The model samples both periods independently at the frame start. A write
-// that clears AVR in the extended porch would end that scan immediately.
-// Record it at the store, even if a later write hides the shortened frame.
+// The panel in lines: picture, front porch, wrap. Both periods are taken with the flush; AVR_CONTROL decides at the first porch line
+// how long that porch gets. A store that changes it in the porch is what resets the touch controller: counted in cuts.
+// Where the vsync interrupt comes in a long frame is not known for this tablet, so every case runs with each of the three.
+enum class Irq { wrap, lateFetch, nominalFetch };   // the wrap; 67 lines before it; line 2243 whatever the porch
+constexpr Irq kIrqs[] = {Irq::wrap, Irq::lateFetch, Irq::nominalFetch};
+Irq gIrq = Irq::wrap;
+
 struct Panel : Rig {
   static constexpr uint32_t pixelHz = 159667200;
   static constexpr uint32_t longClocks = pixelHz / 30;
+  static constexpr unsigned kLead = 67, kLag = 12;   // INTF2 runs up to 12 lines behind INTF1
   unsigned h = 576, base = 2310;
-  uint32_t lines[2]{}, elapsed[2]{}, live[2]{};
-  uint64_t edge = 0, refuse = 0;
+  uint32_t lines = 2310, elapsed = 2310, live[2]{};   // this frame's lines (known from its porch on), the last frame's
+  uint64_t start_ = 0, refuse = 0;
   unsigned cuts = 0, enters = 0, leaves = 0, irqStarts = 0;
-  bool delayed = false;
 
   explicit Panel(bool irq = true)
   {
     hw.irq = irq;
     VERIFY(readyCursor(*this));
+    hw.events[0].run = [&] { f.still.look(); };
+    hw.events[1].run = [&] { porch(); };
+    hw.events[2].run = [&] { wrap(); };
     setMode(120);
     hw.beforeFrame = [&] {
-      for (unsigned i = 1; i <= 2; ++i) {
-        const unsigned l = i - 1;
-        elapsed[l] = lines[l];
-        dpu.regs[intfReg(i, kIntfLineCount)] = delayed ? base + 1 : 1;
-        if ((dpu.pendingFlush & slices::kFlushIntf) && !dpu.latchNever &&
-            (dpu.rd(ctlReg(0, kCtlIntfFlush)) & (1u << i)))
-          live[l] = dpu.rd(intfReg(i, kIntfAvrVtotal));
-      }
-      edge = hw.nextFrame;
+      for (unsigned i = 1; i <= 2; ++i)
+        if ((dpu.pendingFlush & slices::kFlushIntf) && !dpu.latchNever && (dpu.rd(ctlReg(0, kCtlIntfFlush)) & (1u << i)))
+          live[i - 1] = dpu.rd(intfReg(i, kIntfAvrVtotal));
     };
     hw.delivered = [&](uint32_t bits) {
       if (bits & kVsyncIntf1) {
@@ -73,27 +74,46 @@ struct Panel : Rig {
         f.still.frameStarted();
       }
     };
-    hw.afterFrame = [&] {
-      for (unsigned i = 1; i <= 2; ++i) {
-        const unsigned l = i - 1;
-        const unsigned clocks = dpu.rd(intfReg(i, kIntfAvrControl)) ? live[l] : dpu.rd(intfReg(i, kIntfVsyncPeriod));
-        VERIFY(clocks && clocks % h == 0 && (clocks == h * base || clocks == longClocks));
-        lines[l] = clocks / h;
-      }
-      VERIFY(lines[0] == lines[1]);
-      hw.nextFrame = edge + (uint64_t(lines[0]) * h * 1000000 + pixelHz / 2) / pixelHz;
+    hw.afterFrame = [&] { hw.nextFrame = UINT64_MAX / 2; };   // the porch says when the next one is
+    hw.observeRead = [&](uint64_t pa, uint32_t v) {
+      for (unsigned i = 1; i <= 2; ++i)
+        if (pa == intfReg(i, kIntfLineCount)) return lineOf(i);
+      return v;
     };
     hw.observeWrite = [&](uint64_t pa, uint32_t value) {
       for (unsigned i = 1; i <= 2; ++i) {
-        if (pa != intfReg(i, kIntfAvrControl)) continue;
-        if (value) ++enters;
-        else {
-          ++leaves;
-          if (hw.now != edge && hw.now - edge >= uint64_t(base) * h * 1000000 / pixelHz) ++cuts;
-          if (dpu.rd(intfReg(i, kIntfLineCount)) > base) ++cuts;
-        }
+        if (pa != intfReg(i, kIntfAvrControl) || value == dpu.rd(pa)) continue;
+        ++(value ? enters : leaves);
+        if (lineOf(i) >= slices::kVActiveEnd) ++cuts;
       }
     };
+  }
+  uint64_t lineUs(uint64_t n) const { return (n * h * 1000000 + pixelHz - 1) / pixelHz; }
+  unsigned lineOf(unsigned link) const
+  {
+    const unsigned n = unsigned((hw.now - start_) * pixelHz / h / 1000000);
+    return link == 1 ? n : n >= kLag ? n - kLag : elapsed - kLag + n;
+  }
+  void frameAt(uint64_t at)
+  {
+    start_ = at;
+    hw.events[1].due = at + lineUs(slices::kVActiveEnd);
+    hw.events[2].due = 0;
+    hw.nextFrame = UINT64_MAX / 2;
+  }
+  void porch()
+  {
+    const uint32_t a = dpu.rd(intfReg(1, kIntfAvrControl)), b = dpu.rd(intfReg(2, kIntfAvrControl));
+    VERIFY(a == b && (!a || (live[0] == longClocks && live[1] == longClocks)));
+    lines = a ? longClocks / h : base;
+    hw.events[2].due = start_ + lineUs(lines);
+    if (gIrq != Irq::wrap) hw.nextFrame = start_ + lineUs(gIrq == Irq::nominalFetch ? base - kLead : lines - kLead);
+  }
+  void wrap()
+  {
+    elapsed = lines;
+    frameAt(hw.events[2].due ? hw.events[2].due : hw.now);
+    if (gIrq == Irq::wrap) hw.nextFrame = hw.now;
   }
   void setMode(unsigned hz)
   {
@@ -104,11 +124,9 @@ struct Panel : Rig {
       dpu.regs[intfReg(i, kIntfVsyncPeriod)] = h * base;
       dpu.regs[intfReg(i, kIntfAvrMode)] = 7;
       dpu.regs[dsiReg(i - 1, kDsiVidCfg0)] = 0x41;
-      lines[i - 1] = base;
     }
-    hw.frameUs = (1000000u + hz / 2) / hz;
-    edge = hw.now;
-    hw.nextFrame = edge + hw.frameUs;
+    lines = elapsed = base;
+    frameAt(hw.now);
   }
   uint32_t rd(uint64_t pa) { return dpu.rd(pa); }
   bool wr(uint64_t pa, uint32_t value)
@@ -125,15 +143,28 @@ struct Panel : Rig {
     setMode(hz);
     f.still.resume(hz, [&](unsigned ctl, unsigned rate) { return idle::prepareStill(*this, ctl, rate); });
   }
-  void advance(unsigned frames) { while (frames--) hw.tick(); }
-  void line(unsigned n)
+  void advance(unsigned frames)   // to the n-th next wrap
   {
-    hw.advance(edge + uint64_t(n) * h * 1000000 / pixelHz - hw.now);
-    for (unsigned i = 1; i <= 2; ++i) dpu.regs[intfReg(i, kIntfLineCount)] = n;
+    for (const unsigned from = starts; starts - from < frames;) step();
   }
-  bool longScan() { return rd(intfReg(1, kIntfAvrControl)) == 1 && rd(intfReg(2, kIntfAvrControl)) == 1; }
-  bool normal() { return !rd(intfReg(1, kIntfAvrControl)) && !rd(intfReg(2, kIntfAvrControl)); }
-  void input() { hw.withIntrLock([&] { f.still.activity(); }); }
+  void step()
+  {
+    const uint64_t was = start_;
+    while (start_ == was) hw.advance(100);
+    ++starts;
+  }
+  unsigned starts = 0;
+  void quiet() { advance(16); }   // 12 interrupts, the look, a whole long frame
+  void line(unsigned n)           // that line of this frame, or of the next one
+  {
+    if (lineOf(1) >= n) step();
+    hw.advance(start_ + lineUs(n) - hw.now);
+  }
+  bool longScan() { return rd(intfReg(1, kIntfAvrControl)) == 1 && rd(intfReg(2, kIntfAvrControl)) == 1 && f.still.longFrame(); }
+  bool normal() { return !rd(intfReg(1, kIntfAvrControl)) && !rd(intfReg(2, kIntfAvrControl)) && !f.still.longFrame(); }
+  void activity() { f.still.activity(); }
+  void input() { f.still.input(); }
+  unsigned full() const { return longClocks / h; }
 };
 
 void modesAndInput()
@@ -147,29 +178,90 @@ void modesAndInput()
       VERIFY(p.rd(dsiReg(l, kDsiVidCfg0)) == (0x41u | (1u << 29)));
       VERIFY(p.rd(intfReg(l + 1, kIntfAvrMode)) == 0 && p.live[l] == 5322240);
     }
-    p.advance(11);
+    p.advance(10);
     VERIFY(p.normal() && (p.dpu.en & kVsyncIntf1));
-    p.advance(1);
-    VERIFY(p.longScan() && !(p.dpu.en & kVsyncIntf1) && p.elapsed[0] == p.base);
+    p.advance(6);
+    VERIFY(p.longScan() && !(p.dpu.en & kVsyncIntf1) && p.enters == 2);
     const unsigned irqs = p.irqStarts;
     p.advance(3);
-    VERIFY(p.irqStarts == irqs && p.enters == 2 && p.dpu.flushWrites == before + 1);
-    const unsigned full = p.longClocks / p.h;
-    VERIFY(p.lines[0] == full && p.elapsed[0] == full && p.elapsed[1] == full);
-    p.line(p.base + (full - p.base) / 2);
-    const auto end = p.hw.nextFrame;
-    p.input();
-    VERIFY(p.longScan() && !p.leaves && p.hw.nextFrame == end && p.f.bondedDirect());
+    VERIFY(p.irqStarts == irqs && p.enters == 2 && p.dpu.flushWrites == before + 1 && p.elapsed == p.full());
+
+    // In the porch: that frame goes to its end, and the one after it is an ordinary one.
+    p.line(p.base + (p.full() - p.base) / 2);
+    p.activity();
+    VERIFY(p.longScan() && !p.leaves && p.f.bondedDirect());
     VERIFY(p.f.still.vblank.idleLeft == idle::kQuietFrames && (p.dpu.en & kVsyncIntf1));
-    p.hw.advance(end - p.hw.now - 1);
-    VERIFY(p.longScan());
-    p.hw.advance(1);
-    VERIFY(p.normal() && p.leaves == 2 && !p.cuts && p.elapsed[0] == full && p.elapsed[1] == full);
-    VERIFY(p.lines[0] == p.base && p.lines[1] == p.base && p.rd(intfReg(1, kIntfVsyncPeriod)) == p.h * p.base);
     p.advance(1);
-    VERIFY(p.elapsed[0] == p.base && p.elapsed[1] == p.base);
-    std::printf("still %u Hz: %u clocks/line; lines %u -> %u -> %u; cuts %u\n", hz, p.h, p.base, full, p.elapsed[0], p.cuts);
+    VERIFY(p.elapsed == p.full());
+    p.advance(1);
+    VERIFY(p.normal() && p.leaves == 2 && p.elapsed == p.base && p.rd(intfReg(1, kIntfVsyncPeriod)) == p.h * p.base);
+    VERIFY(p.f.still.stats.exits == 1 && !p.f.still.stats.atOnce && p.f.still.stats.lastUs < 33400 - p.lineUs(p.base));
+
+    // In the picture: at once, and that very frame is an ordinary one.
+    p.quiet();
+    VERIFY(p.longScan());
+    p.line(800);
+    p.activity();
+    VERIFY(p.normal() && p.f.still.stats.atOnce == 1 && p.f.still.stats.exits == 2 && p.f.bondedDirect());
+    p.advance(1);
+    VERIFY(p.elapsed == p.base);
+    VERIFY(!p.cuts && !p.f.still.stats.lost);
+    std::printf("still %u Hz: %u clocks/line; %u lines, long %u; longest wait %u us; cuts %u\n", hz, p.h, p.base, p.full(),
+                p.f.still.stats.maxUs, p.cuts);
   }
+}
+
+// The longest wait for the selected rate over a whole long frame of touches, and that none cuts a porch.
+void everyLine()
+{
+  for (unsigned hz : {144u, 120u, 90u}) {
+    Panel p;
+    p.start(hz);
+    unsigned waited = 0, n = 0;
+    for (unsigned line = 5; line < p.full(); line += 97, ++n) {
+      p.quiet();
+      VERIFY(p.longScan());
+      p.line(line);
+      const uint64_t at = p.hw.now;
+      p.activity();
+      const bool picture = line < idle::kPictureEnd;
+      VERIFY(p.normal() == (picture && line >= Panel::kLag));
+      p.step();
+      if (p.start_ - at > waited) waited = unsigned(p.start_ - at);
+      VERIFY(p.elapsed == (picture ? p.base : p.full()));
+      p.step();
+      VERIFY(p.normal() && p.elapsed == p.base);
+    }
+    VERIFY(!p.cuts && !p.f.still.stats.lost && waited <= 33400 - p.lineUs(idle::kPictureEnd));
+    std::printf("still %u Hz: %u touches over a long frame; the next frame starts within %u us (1 frame: %llu us)\n", hz, n, waited,
+                (unsigned long long)p.lineUs(p.base));
+  }
+}
+
+void inputHolds()
+{
+  Panel p;
+  p.start(120);
+  p.quiet();
+  VERIFY(p.longScan());
+  p.input();
+  VERIFY(p.f.still.vblank.idleLeft == 240);
+  for (unsigned i = 0; i < 10; ++i) {   // a key every 1.5 s: each finds the selected rate
+    p.hw.advance(1500000);
+    VERIFY(p.normal());
+    p.input();
+  }
+  VERIFY(p.f.still.stats.exits == 1);
+  p.activity();                          // a picture does not shorten it
+  VERIFY(p.f.still.vblank.idleLeft == 240);
+  p.hw.advance(1900000);
+  VERIFY(p.normal());
+  p.hw.advance(200000);
+  VERIFY(p.longScan() && !p.cuts);
+  // A picture with no input: a tenth of a second.
+  p.activity();
+  p.hw.advance(190000);
+  VERIFY(p.longScan() && p.f.still.stats.exits == 2 && !p.cuts);
 }
 
 void flushAndCursor()
@@ -178,37 +270,35 @@ void flushAndCursor()
   FakeSurface a(0x8d0000000ull, uint64_t(kSplashStride) * kPanelHeight);
   FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
   p.start(120);
-  p.advance(12);
+  p.quiet();
   p.line(4600);
   p.dpu.writes.clear();
   auto q = req(&a);
   VERIFY(p.f.request(q) == kPianoDpuFlipShown && !p.dpu.pendingFlush);
-  size_t flushed = 0, ended = 0;
-  for (size_t i = 0; i < p.dpu.writes.size(); ++i) {
-    if (p.dpu.writes[i].first == DpuModel::kFlush) flushed = i;
-    if (p.dpu.writes[i].first == intfReg(1, kIntfAvrControl)) ended = i;
-  }
-  VERIFY(flushed && flushed < ended && p.normal() && p.elapsed[0] == 9240 && !p.cuts);
-  VERIFY(p.f.still.vblank.idleLeft == 12);
-  p.advance(11);
-  VERIFY(p.normal());
-  p.advance(1);
+  VERIFY(p.f.still.vblank.idleLeft >= 11);
+  p.advance(2);
+  VERIFY(p.normal() && p.elapsed == p.base && !p.cuts);
+  p.quiet();
   VERIFY(p.longScan());
   auto show = cursorReq(&glyph);
-  VERIFY(p.f.requestCursor(show) == PianoDpuCursorResult::shown && p.normal());
-  p.advance(12);
+  VERIFY(p.f.requestCursor(show) == PianoDpuCursorResult::shown);
+  p.advance(2);
+  VERIFY(p.normal());
+  p.hw.advance(2200000);
   VERIFY(p.longScan());
   p.line(9000);
   auto move = cursorReq(&glyph, 180, 185);
-  const auto t = p.hw.now;
   VERIFY(p.f.requestCursor(move, true) == PianoDpuCursorResult::shown && move.moved && move.flushed);
-  // The worker owns the move until the panel took it: the long scan ends first.
-  VERIFY(p.hw.now > t && p.normal() && p.elapsed[0] == 9240 && !p.dpu.pendingFlush && !p.cuts);
-  p.advance(12);
+  VERIFY(p.f.still.vblank.idleLeft > 200);   // a pointer that moves is input
+  p.advance(2);
+  VERIFY(p.normal() && !p.dpu.pendingFlush && !p.cuts);
+  p.hw.advance(2200000);
   VERIFY(p.longScan());
   p.line(3000);
   auto hide = cursorReq(nullptr);
-  VERIFY(p.f.requestCursor(hide) == PianoDpuCursorResult::shown && p.normal() && !p.cuts);
+  VERIFY(p.f.requestCursor(hide) == PianoDpuCursorResult::shown);
+  p.advance(2);
+  VERIFY(p.normal() && !p.cuts);
 }
 
 void video()
@@ -224,9 +314,9 @@ void video()
       auto q = req(n % 2 ? &a : &b);
       VERIFY(p.f.request(q) == kPianoDpuFlipShown && !p.enters);
     }
-    p.advance(11);
+    p.advance(9);
     VERIFY(p.normal() && !p.enters);
-    p.advance(1);
+    p.advance(7);
     VERIFY(p.longScan() && p.enters == 2);
   }
 }
@@ -237,94 +327,102 @@ void penAndResume()
   p.hw.clientBits = kPianoDpuVsyncIntf0;
   p.f.writeEn(p.hw.clientBits);
   p.start(144);
-  p.advance(12);
+  p.quiet();
   p.line(8500);
   p.f.still.pen(true);
   VERIFY(p.longScan());
   p.advance(20);
   VERIFY(p.normal() && p.leaves == 2 && !p.cuts && p.dpu.en == kPianoDpuVsyncIntf0);
   p.f.still.pen(false);
-  p.advance(11);
-  VERIFY(p.normal());
-  p.advance(1);
+  p.quiet();
   VERIFY(p.longScan());
   p.line(7400);
-  const auto end = p.hw.nextFrame;
-  VERIFY(p.f.still.hold() && p.hw.now >= end && p.normal() && !p.cuts);
+  VERIFY(p.f.still.hold() && p.normal() && !p.cuts);
   p.f.still.pen(true);  // held through sleep
   p.input();
   VERIFY(p.dpu.en == kPianoDpuVsyncIntf0);
   p.live[0] = p.live[1] = 0;
   p.f.still.prepared = false;
   p.start(90);
-  p.advance(15);
+  p.quiet();
   VERIFY(p.normal() && p.live[0] == p.longClocks && p.live[1] == p.longClocks);
   p.f.still.pen(false);
-  p.advance(12);
-  VERIFY(p.longScan() && p.lines[0] == 6930);
-  p.input();
-  p.advance(1);
-  VERIFY(p.normal() && p.elapsed[0] == 6930 && p.lines[0] == 2310 && !p.cuts);
+  p.quiet();
+  VERIFY(p.longScan() && p.full() == 6930 && p.elapsed == 6930);
+  p.activity();
+  p.advance(2);
+  VERIFY(p.normal() && p.elapsed == 2310 && !p.cuts);
 }
 
 void boundaries()
 {
   Panel p;
   p.start(120);
-  p.advance(12);
-  p.input();
-  p.f.still.still(true);  // quiet again before the pending exit
-  p.advance(1);
-  VERIFY(p.longScan() && !p.leaves);
-  p.input();
-  p.delayed = true;
-  p.advance(1);
-  VERIFY(p.longScan() && !p.cuts);
-  p.delayed = false;
-  p.advance(1);
-  VERIFY(p.normal() && !p.cuts);
+  p.quiet();
+  // Quiet again before the long frame under way ended: nothing was written for either.
+  p.line(5000);
+  p.activity();
+  p.f.still.ask(true);
+  p.advance(2);
+  VERIFY(p.longScan() && !p.leaves && p.enters == 2);
+  // The other way round: activity between the last quiet frame and the look.
+  p.line(5000);
+  p.activity();
+  p.advance(2);
+  VERIFY(p.normal());
+  const unsigned enters = p.enters;
+  p.line(slices::kVActiveEnd + 10);
+  p.f.still.ask(true);
+  p.activity();
+  p.hw.advance(5000);
+  VERIFY(p.normal() && p.enters == enters);
   p.f.vsyncOn();
   p.advance(15);
   VERIFY(p.normal() && p.f.still.vblank.idleLeft == 12);
   p.f.vsyncOff();
-  p.advance(12);
+  p.quiet();
   VERIFY(p.longScan());
-  p.line(8000);
+  // hold() needs neither the interrupt nor the thread call, at any line.
+  for (unsigned line : {20u, 1900u, 2000u, 2243u, 2400u, 8000u, 9200u}) {
+    Panel q;
+    q.start(120);
+    q.quiet();
+    q.line(line);
+    q.hw.irqDead = true;
+    q.hw.looksRun = false;
+    VERIFY(q.f.still.hold() && q.normal() && !q.cuts && !q.f.still.stretches);
+  }
+  // Without the interrupt nothing stretches any more, and the long frame under way still ends.
   p.hw.irqDead = true;
-  VERIFY(p.f.still.hold() && !p.cuts && p.normal());
-  p.advance(12);
-  VERIFY(p.enters == 4);
+  p.line(5000);
+  p.activity();
+  p.advance(2);
+  VERIFY(p.normal() && !p.cuts);
+  p.quiet();
+  VERIFY(p.normal());
 }
 
-// pad1, 12-27: at the interrupt a counter still reads the total of the long
-// frame, on either link or both, for less than one line.
-void lineBoundary()
+// Links that never read a picture line (no clock, a hung counter): bounded, counted, and the next activity asks again.
+void noPictureLine()
 {
-  for (unsigned links = 1; links <= 3; ++links) {
-    Panel p;
-    p.start(120);
-    p.advance(12);
-    VERIFY(p.longScan());
-    unsigned left[2] = {};
-    p.hw.observeRead = [&](uint64_t pa, uint32_t v) {
-      for (unsigned l = 0; l < 2; ++l)
-        if (pa == intfReg(l + 1, kIntfLineCount) && left[l]) {
-          --left[l];
-          return p.longClocks / p.h;
-        }
-      return v;
-    };
-    p.line(5000);
-    p.input();
-    for (unsigned l = 0; l < 2; ++l) left[l] = links >> l & 1 ? 5 : 0;
-    p.advance(1);
-    VERIFY(p.normal() && p.leaves == 2 && !p.cuts);
-    VERIFY(p.f.still.exits.boundary == 1 && !p.f.still.exits.late && p.f.still.exits.maxReads == 6);
-    p.advance(12);
-    VERIFY(p.longScan());
-    for (unsigned l = 0; l < 2; ++l) left[l] = links >> l & 1 ? 5 : 0;
-    VERIFY(p.f.still.hold() && p.normal() && !p.cuts);
-  }
+  Panel p;
+  p.start(120);
+  p.quiet();
+  VERIFY(p.longScan());
+  p.line(5000);
+  const auto lines = p.hw.observeRead;
+  p.hw.observeRead = [&](uint64_t pa, uint32_t v) { return pa == intfReg(2, kIntfLineCount) ? UINT32_MAX : lines(pa, v); };
+  p.activity();
+  p.hw.advance(200000);
+  VERIFY(p.longScan() && p.f.still.stats.lost == 1 && !p.f.still.looks && !p.cuts);
+  VERIFY(!p.f.still.hold());
+  p.hw.observeRead = lines;
+  p.f.still.stretches = true;
+  p.line(5000);
+  p.activity();
+  p.advance(2);
+  VERIFY(p.normal() && !p.cuts);
+
   Panel off;
   off.f.still.allowed = false;
   off.start(120);
@@ -362,11 +460,17 @@ static void testFullStill()
 {
   using namespace fullstill;
   run("gate", gate);
-  run("timings and input", modesAndInput);
-  run("flip and cursor", flushAndCursor);
-  run("video", video);
-  run("pen and resume", penAndResume);
-  run("boundaries", boundaries);
-  run("line boundary", lineBoundary);
-  run("unavailable", unavailable);
+  for (const Irq irq : kIrqs) {
+    gIrq = irq;
+    std::printf("still: the vsync interrupt %s\n", irq == Irq::wrap ? "at the wrap" : irq == Irq::lateFetch ? "67 lines before the wrap" : "at line 2243 of every frame");
+    run("timings and input", modesAndInput);
+    run("every line", everyLine);
+    run("input holds", inputHolds);
+    run("flip and cursor", flushAndCursor);
+    run("video", video);
+    run("pen and resume", penAndResume);
+    run("boundaries", boundaries);
+    run("no picture line", noPictureLine);
+    run("unavailable", unavailable);
+  }
 }

@@ -38,12 +38,12 @@ bool flipStillHold();
 void flipStillResume(unsigned hz);
 bool prepareStillTiming(unsigned ctl, unsigned hz);
 void flipActivity();
+void flipInput();                 // an input report: the selected rate for two seconds (DpuStill.h)
 IOReturn steadyFunction(bool on);
 bool flipStillActive();
-void flipStillAllow(bool on);   // piano-dpu-still, before the first resume
 bool flipStillAllowed();
-bool flipStillSwitch(bool on);  // live; false: the panel is paused or a long frame did not end
-void flipStillExits(uint32_t (&words)[6]);   // starts, late, boundary, most reads, the two lines
+bool flipStillSwitch(bool on);  // live; with the panel paused its wake takes it. false: quarantined, or a long frame did not end
+void flipStillStats(uint32_t (&words)[6]);   // enters, exits, at once, lost, last and longest wait in us
 
 // The MM0 bandwidth vote with the fullscreen video's fetch added (DpuSlices.cpp; the flip engine's Config::videoVote).
 bool voteVideoBandwidth(uint32_t hz, uint32_t videoKBps);

@@ -1,5 +1,11 @@
 # Power: the battery picture, CPU idle (k27 0061) and suspend-to-idle (k27 0062)
 
+## A still desktop (W-497, 2027-01-01)
+
+Tablet 1, v1.3.8 test build, battery 85 %, brightness 0.5, nothing running, 40 s each (`piano-energy`): 4231 +-255 mW with the panel at
+120 Hz, 3659 +-165 mW with a still picture at 30 Hz. The 30 Hz are on for every start now. How they begin and end, and what the first
+picture after a pause can cost: [dpu.md 4.9](drivers/dpu.md).
+
 ## Status as of 2026-11-27
 
 **System sleep is partial.** Installed v13.1y12q arms the cover and power-key policy. The November 26 v13.1y12m checks

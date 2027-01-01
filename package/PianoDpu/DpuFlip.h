@@ -2332,6 +2332,7 @@ class Flipper {
     if (prepared != R::shown) return refuseCursor(prepared);
     const uint32_t mask = overlay::cursorFlush(cursorShown, next);
     const bool moved = overlay::cursorMoved(cursorShown, next, mask);
+    if (moved) still.pointerMoved();   // a Bluetooth mouse reaches this driver only here
     r.result = R::shown;
     if (r.flipFrame) {
       auto &base = compressed ? compressed->flip : r.frame;

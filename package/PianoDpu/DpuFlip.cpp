@@ -27,6 +27,7 @@
 #include <kern/clock.h>
 #include <kern/cpu_data.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
@@ -220,6 +221,9 @@ bool listPages(IOMemoryDescriptor *md, uint64_t *pages, unsigned max, unsigned *
 // ------------------------------------------------------------------------------------------------------------- the Hw
 void panelFrameStarted();
 
+thread_call_t gStillLook;   // DpuStill.h's look: made before the interrupt is attached, kept for the boot
+void stillLook(thread_call_param_t, thread_call_param_t);
+
 class KernelHw {
  public:
   // The MDSS block (0xae00000) and the DPU behind it, one mapping: kMdss .. kMdp + kMdpBytes.
@@ -327,10 +331,20 @@ class KernelHw {
     if (gate) IOSimpleLockUnlockEnableInterrupt(gate, irq);
   }
 
+  // A thread call, so the look needs no interrupt and no flip. Any context.
+  void lookIn(uint32_t ms)
+  {
+    uint64_t deadline;
+    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(gStillLook, deadline);
+  }
+
   static void handler(void *context);
   void attachIrq()
   {
     if (!vblankGate()) return;
+    if (!gStillLook) gStillLook = thread_call_allocate_with_options(stillLook, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    if (!gStillLook) return;
     const uint32_t id = pianoirq::intid(flip::kSpiMdss);
     const IOReturn r = line.attach(id, false, &KernelHw::handler, this);
     const uint32_t rb = line.readback;
@@ -711,6 +725,11 @@ void KernelHw::handler(void *context)
 constinit flip::Flipper<KernelHw> gFlipper(gHw);
 void panelFrameStarted() { gFlipper.still.frameStarted(); }
 
+void stillLook(thread_call_param_t, thread_call_param_t)
+{
+  gHw.withIntrLock([] { gFlipper.still.look(); });
+}
+
 IOLock *volatile gLock;
 const OSSymbol *volatile gSymbol;
 volatile bool gServing;            // step 4 ready: requests go to the engine (else refused without the lock)
@@ -949,9 +968,14 @@ void flipActivity()
     gHw.withIntrLock([] { gFlipper.still.activity(); });
 }
 
-// PianoTouch and PianoKeyboard, in their non-sleeping delivery contexts: input is activity like a submitted picture. Re-arm the
-// frame-start interrupt and count twelve quiet frames anew; the long frame under way ends at its own boundary, never cut short.
-extern "C" void piano_dpu_display_input(void) { flipActivity(); }
+void flipInput()
+{
+  if (__atomic_load_n(&gServing, __ATOMIC_ACQUIRE))
+    gHw.withIntrLock([] { gFlipper.still.input(); });
+}
+
+// PianoTouch and PianoKeyboard, in their non-sleeping delivery contexts. Input holds the selected rate for two seconds.
+extern "C" void piano_dpu_display_input(void) { flipInput(); }
 
 IOReturn steadyFunction(bool on)
 {
@@ -962,26 +986,26 @@ IOReturn steadyFunction(bool on)
 
 bool flipStillActive() { return gFlipper.still.longFrame(); }
 bool flipStillHold() { return gFlipper.still.hold(); }
-void flipStillAllow(bool on) { gFlipper.still.allowed = on; }
 bool flipStillAllowed() { return gFlipper.still.allowed; }
 bool flipStillSwitch(bool on)
 {
   IOLock *lock = flipTransactionLock();
   if (!lock) return false;
   IOLockLock(lock);
-  const bool ok = !gPanelPaused && !gFlipper.quarantined() && gFlipper.still.hold();
+  // The panel's pause held the frames already (flipPanelBegin) and its end resumes them: the wake takes the new word.
+  const bool ok = gPanelPaused || (!gFlipper.quarantined() && gFlipper.still.hold());
   if (ok) {
     gFlipper.still.allowed = on;
-    if (gFlipper.still.mode) flipStillResume(gFlipper.still.mode);
+    if (!gPanelPaused && gFlipper.still.mode) flipStillResume(gFlipper.still.mode);
   }
   IOLockUnlock(lock);
   return ok;
 }
-void flipStillExits(uint32_t (&words)[6])
+void flipStillStats(uint32_t (&words)[6])
 {
   gHw.withIntrLock([&] {
-    const auto &x = gFlipper.still.exits;
-    const uint32_t now[6] = {x.starts, x.late, x.boundary, x.maxReads, x.line[0], x.line[1]};
+    const auto &x = gFlipper.still.stats;
+    const uint32_t now[6] = {x.enters, x.exits, x.atOnce, x.lost, x.lastUs, x.maxUs};
     memcpy(words, now, sizeof now);
   });
 }

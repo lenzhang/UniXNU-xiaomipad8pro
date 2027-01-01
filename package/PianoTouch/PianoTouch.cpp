@@ -73,7 +73,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <PianoGpuBoost.h>   // the contacts' floor before HID delivery (TouchNative.h NativeGpuBoost), the per-report hint for the pen
-extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still picture's 30 Hz at the next frame start
+extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still picture's 30 Hz
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
@@ -1755,7 +1755,10 @@ void PianoTouch::contacts(uint64_t now)
 void PianoTouch::touches(uint64_t now)
 {
   const bool activeFingers = trackerActive(fTracker, true) != 0;
-  if (activeFingers) __atomic_store_n(&fLastContactMs, now, __ATOMIC_RELEASE);
+  if (activeFingers) {
+    __atomic_store_n(&fLastContactMs, now, __ATOMIC_RELEASE);
+    piano_dpu_display_input();   // before any report: a weak contact's first one comes a frame later, a resting finger sends none
+  }
   if (!fScreenLock) return;   // piano-touch=1: the contacts are logged, nothing goes to macOS
   bool notifyMode = false;
   IOLockLock(fScreenLock);

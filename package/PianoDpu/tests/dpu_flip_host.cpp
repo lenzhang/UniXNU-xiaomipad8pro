@@ -598,6 +598,26 @@ struct HostHw {
     now += smmuStoreUs;
   }
   uint64_t nowUs() { return now; }
+  // What happens between the frame starts, in time order: the panel's own events and the driver's thread call (DpuStill.h's look).
+  struct Event {
+    uint64_t due = 0;
+    std::function<void()> run{};
+  } events[3];   // the look, then two of the panel model's
+  bool looksRun = true;
+  void lookIn(uint32_t ms) { events[0].due = now + uint64_t(ms) * 1000; }
+  // Every event before the next frame start and up to target. True: the frame start comes next.
+  bool runEvents(uint64_t target)
+  {
+    for (;;) {
+      Event *next = nullptr;
+      for (Event &e : events)
+        if (e.due && e.due <= nextFrame && e.due <= target && (!next || e.due < next->due)) next = &e;
+      if (!next) return nextFrame <= target;
+      if (next->due > now) now = next->due;
+      next->due = 0;
+      if (next->run && (next != events || looksRun)) next->run();
+    }
+  }
   void tick()   // one frame start: the DPU, then the interrupt when live
   {
     if (beforeFrame) beforeFrame();
@@ -621,7 +641,7 @@ struct HostHw {
   void advance(uint64_t us)
   {
     const uint64_t target = now + us;
-    while (nextFrame <= target) tick();
+    while (runEvents(target)) tick();
     now = target;
   }
   void delayUs(uint32_t us) { advance(us); }
@@ -642,7 +662,7 @@ struct HostHw {
       return false;
     }
     const uint64_t target = now + us;
-    while (nextFrame <= target) {
+    while (runEvents(target)) {
       tick();
       if (gen != armed) {
         armed = gen;

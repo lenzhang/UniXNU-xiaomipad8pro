@@ -404,6 +404,33 @@ stretched (120/60/50/48/30 Hz in the stock list). The idle refresh uses that fam
   switch in between), an unverified scanout or a refusal turns the mechanism off. Writing the bits again re-arms it, at most
   three times a boot, and only while presentation and M3 are healthy (EBUSY otherwise).
 
+**4.9 A still picture at 30 Hz (W-497, `DpuStill.h`; on for every start since 2027-01-01).** The timing engines stretch the front porch
+by themselves (`INTF_AVR_CONTROL`, `INTF_AVR_VTOTAL`), from any selected rate of 48 Hz or more. No DCS command and no timing word changes.
+At 120, 60, 50 and 48 Hz the long frame is the stock device tree's own 30 Hz timing (9240 lines); at 144 and 90 Hz it is the same length
+with that mode's line, which the stock system does not use.
+- **When.** Twelve frames with no picture, or two seconds after the last input. Input is every report of PianoTouch (from the first frame
+  with a contact, a resting finger included), PianoKeyboard, PianoDwc3 and PianoInput, and every move of the pointer plane, which is how
+  a Bluetooth mouse is seen. The keys of a Bluetooth keyboard are not seen: each is a picture. A linked pen out of its place keeps the rate.
+- **The way back.** The panel and the touch controller are one chip, the touch firmware scans in the front porch, and the reference
+  counted one touch watchdog reset in 15 porches cut short (`efaf434b`). So the bit changes only while both links read picture lines
+  (up to line 1942). In the first 5.8 to 7 ms of a long frame the change is immediate and that very frame is an ordinary one. Later the
+  long frame runs to its end. From the event to the next frame start that is at most 26.3 ms at 120 Hz and 27.5 ms at 144 Hz (host
+  model), against 8.3 and 6.9 ms of an ordinary frame. Every later frame has the selected rate.
+- **What it can cost.** Only the first picture after two seconds without input. The path from a touch to its picture takes 13 ms at
+  144 Hz and 18 ms at 120 Hz (W-494, medians, the wait for the frame included), so most of the long frame passes meanwhile. Inferred
+  for a picture that is ready 9.5 ms after the touch, at 144 Hz: a wait of 6.6 ms on average and 18 ms at most instead of 3.5 and 6.9; at
+  120 Hz, ready after 14 ms: 5.2 and 12.3 instead of 4.2 and 8.3. With `kStillHz = 60` the waits would be today's, for about two thirds of
+  the gain (inferred: the power is taken as proportional to the frames).
+- **Why it was off.** On 2026-12-27 flips latched after 21 ms on average and the panel refused to sleep ("still frame did not end"). The
+  exit ran in the vsync interrupt and wanted a picture line there. On this tablet that interrupt comes at the programmable fetch start,
+  67 lines before the wrap (W-203), so the exit could miss every time and the panel stayed at 30 Hz (inferred; the fix of that day read
+  the line up to 64 times, which may be shorter than 67 lines). The exit now looks for a picture line with a thread call every 3 ms and
+  needs no interrupt. The host model runs every case with the interrupt at the wrap, 67 lines before it, and at line 2243 of a long frame.
+- **Readings.** `machdep.piano_dpu_idle_state`: `still`, `still_enters`, `still_exits`, `still_at_once` (the change was immediate),
+  `still_last_us` and `still_max_us` (from the event to the change, which can be 3 ms after the frame start), `still_lost` (no picture
+  line in 72 ms: must be 0). `machdep.piano_dpu_still` 0 or 1 is for measurements. Written while the panel sleeps it used to fail with
+  "Resource busy", because nothing may touch the timing then; now the wake takes the new value.
+
 ## 5. IOKit family / ABI
 
 Level 1: `PianoDpu : IOService` on IOPlatformExpertDevice, registers nothing; properties `piano-dpu`, `piano-dpu-survey` (one line),
@@ -452,7 +479,6 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-refresh-test=N` | 0 | first N round trips 120 → 60 → 120, a second at each rate; stops at an anomaly |
 | `piano-dpu-refresh-idle=MS`, `-burst=N`, `-window=MS`, `-dwell=MS` | 1000, 2, 250, 200 | the policy |
 | `piano-dpu-idle-refresh=N` | 1 with the built-in presentation pair, otherwise 0 | §4.8 idle refresh under `piano-dpu-modes=120`: bit 0 display off → `dark_hz`, bit 1 lit static → `idle_hz`, bit 2 burst rule, bit 3 content rate (60 Hz at <= 60 swaps/s); live through `machdep.piano_dpu_idle_refresh` |
-| `piano-dpu-still=1` | 0 | lit still frames: the panel scans at 30 Hz after twelve quiet frames (`DpuStill.h`), live through `machdep.piano_dpu_still`; exits and their first line readings are in `machdep.piano_dpu_idle_state` |
 | `piano-dpu-cold=0` | 1 | 1: system sleep takes the panel's and the MDSS's power (`DpuCold.h`). 0: the panel's sleep commands only, and the kernel then never asks for the system state (k27 0228, [power.md](../power.md) §3.8) |
 | `piano-dpu-idle-hz=HZ`, `-idle-dark-hz=HZ`, `-idle-ms=MS`, `-idle-deep-ms=MS` | 60, 30, 1100, 0 | its parameters (a 120 Hz VFP-family rate 10..120; 100..600000 ms; 0..600000 ms), live through the matching `machdep.piano_dpu_idle_*` |
 | `piano-dpu-pcc=1` | 0 | B1d: the PCC as found written once (`swap_set_color_matrix` is only logged by NativeGopDisplay, the ICC blocks are declined) |

@@ -652,6 +652,7 @@ struct DailyFlipIo {
   }
   void barrier() { events.push_back(FlipEvent::barrier); }
   template <class Fn> void withIntrLock(Fn fn) { fn(); }
+  void lookIn(uint32_t) {}
   void sleepMs(uint32_t ms) { io.sleepMs(ms); }
   void vsyncArm() {}
   bool irqLive() { return false; }

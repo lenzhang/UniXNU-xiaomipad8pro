@@ -99,7 +99,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <PianoGpuBoost.h>   // the trackpad's floor before HID delivery (Pointer::gpuBoost), the per-report hint for keys and a mouse
-extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still picture's 30 Hz at the next frame start
+extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still picture's 30 Hz
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/hid/IOHIDDevice.h>

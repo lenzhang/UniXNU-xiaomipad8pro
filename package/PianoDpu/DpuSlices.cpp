@@ -30,7 +30,7 @@
 //                                        machdep.piano_dpu_panel_state reads the gate, the counts and the last transition
 //   piano-dpu-panel-test=N               standalone level-1 DCS test, 5 s asleep and 5 s awake each
 //   piano-dpu-idle-refresh=N             bit 0 selects the dark transaction. The lit still frames have their own word.
-//   piano-dpu-still=1                    lit still frames at 30 Hz (default 0); live: machdep.piano_dpu_still
+//   no argument: lit still frames at 30 Hz (DpuStill.h); machdep.piano_dpu_still=0 stops them until the next start
 //   piano-dpu-cold=0                     system sleep leaves the MDSS on, the panel gets its sleep commands only (default 1: both lose their power)
 //   piano-dpu-idle-dark-hz=HZ, -idle-ms=MS   dark rate and wake-key hold (30, 1100)
 // Platform functions (IOService::callPlatformFunction on the PianoDpu service, registered when a slice is on; no link dependency):
@@ -1464,10 +1464,10 @@ int idleStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gIdleRefusal ? "refused" : gS.idle.broken() ? "broken" : still ? "still" : "lit", s.bits,
         still ? idle::kStillHz : gS.idle.hz(), d.hz, gS.idle.hz(), unsigned(still), idle::kStillHz, s.darkHz, s.idleMs,
         gS.idle.displayOn() ? "on" : "off", unsigned(gS.idle.armed()));
-    uint32_t exits[6];
-    flipStillExits(exits);
-    add(" still_allowed=%u still_exits=%u late=%u boundary=%u max_reads=%u lines=%u/%u", unsigned(flipStillAllowed()), exits[0], exits[1], exits[2], exits[3],
-        exits[4], exits[5]);
+    uint32_t frames[6];
+    flipStillStats(frames);
+    add(" still_allowed=%u still_enters=%u still_exits=%u still_at_once=%u still_lost=%u still_last_us=%u still_max_us=%u",
+        unsigned(flipStillAllowed()), frames[0], frames[1], frames[2], frames[3], frames[4], frames[5]);
     add(" initial_window_retries=%u", __atomic_load_n(&gInitialWindowRetries, __ATOMIC_RELAXED));
     add(" content_frames=%u", gS.idle.contentFrames(now));   // swaps in the last second (capped at 66)
     add(" dark_idle=%u", unsigned(gS.idle.darkIdle()));   // piano-dark-idle bit 0 holds (machdep.piano_dark_idle_state)
@@ -2253,7 +2253,6 @@ void worker(void *, wait_result_t)
       note("mode: panel ID unavailable; switching off");
     }
   }
-  flipStillAllow(gA.still);
   if (gA.modesEnabled()) {
     gIdleRefusal = !modeReady ? "the M3 mode path is not ready (no panel ID)" : gA.idleRefusal();
     IOLockLock(gLock);
@@ -2476,7 +2475,7 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     return true;
   }
   if (name->isEqualTo("PianoDpuInput")) {   // PianoPerfInput.h: an input report (p1 = its source)
-    flipActivity();
+    flipInput();
     if (gIdleRefusal) {
       *result = kIOReturnUnsupported;
       return true;
