@@ -159,7 +159,7 @@ details. The series at this revision has no 0072 patch file, and no 0084 here: t
 | [0070](../patches/k27/0070-k27-cs-native4k-skip-accepts-only-the-blobs-it-published-review-M4.patch) | Restricts the pre-hash skip to code-signing blobs published by that path. |
 | [0071](../patches/k27/0071-k27-independent-retained-reset-reason.patch) | Added a retained reset reason in a separate CVP reservation. 0175 replaces it. |
 | [0073](../patches/k27/0073-k27-panic-text-on-linear-scanout.patch) | Adds opt-in panic text on the retained linear scanout. |
-| [0074](../patches/k27/0074-k27-gpu-addon-app-cryptex-view.patch) | Adds the read-only App cryptex library view used by the GPU plug-in. |
+| [0074](../patches/k27/0074-k27-gpu-addon-cryptex-views.patch) | Adds the read-only cryptex views: the GPU plug-in in the OS cryptex, our startup jobs in the App cryptex. |
 | [0075](../patches/k27/0075-k27-user-va-47-bit.patch) | Enables 47-bit user VA by default, used by Chrome WebGPU. |
 | [0076](../patches/k27/0076-k27-export-merged-piano-boot-args.patch) | Exports the full merged boot arguments through read-only `kern.piano_bootargs`. |
 
@@ -203,7 +203,7 @@ These are the bring-up and diagnostic switches relevant to the daily profile and
 | `piano-reset-after=<s> piano-reset-to=bootloader` | Timed RAM run | Schedules PSCI reset back to ABL fastboot. An active timer takes over from the boot guard. |
 | `piano-reset-after=<s> piano-reset-to=system` | Timed RAM run with nobody at the tablet | The same timer, but every reset (timer, panic, watchdog) starts the installed system (0229). |
 | `piano-halt-trace=1`, `piano-panic-hold-ms=<ms>`, `piano-panic-text=1` | Opt-in diagnostics | Traces halt/restart phases, delays panic restart, and renders panic text with a hold enabled and the copy display path. [Halt diagnosis](halt.md) · [Panic text diagnostics](../tooling/k27/piano-panic-text/README.md) |
-| `sheng-gpu-addon=1`, `piano-uva47=1` | GPU plug-in and user address space | The add-on switch enables the App cryptex view when its source is present (0074). The 47-bit user VA is the kernel default (0075). [November 26 results](results-2026-11-26.md) |
+| `sheng-gpu-addon=1`, `piano-uva47=1` | GPU plug-in and user address space | The add-on switch enables the cryptex views when their sources are present (0074). The 47-bit user VA is the kernel default (0075). [November 26 results](results-2026-11-26.md) |
 | `piano-dpu-modes=120`, `piano-dpu-modes=144` | RAM qualification | Selects the fixed-rate scanout profiles. Daily stays at 60 Hz. [Refresh profiles](drivers/dpu-m3.md) |
 | `piano-boot-args=NAME` | Split boot arguments | Selects `/chosen/piano-boot-args-NAME`. `=0` skips the tail. With no selector, 0066 looks for `/chosen/piano-boot-args`. |
 

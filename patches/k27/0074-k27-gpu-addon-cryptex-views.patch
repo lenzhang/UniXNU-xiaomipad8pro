@@ -1,0 +1,112 @@
+From 6446cf7390091717bbc30972fcd0390aee0c189a Mon Sep 17 00:00:00 2001
+From: k27 <k27@localhost>
+Date: Wed, 25 Nov 2026 04:49:57 +0800
+Subject: [PATCH] k27 0074: the graphics driver in the OS cryptex, and our startup
+ jobs in the App cryptex: read-only union views of /private/var/ngpu/app-library
+ (sheng-gpu-addon=1, only when the source exists)
+
+Chrome's GPU sandbox maps code only from cryptex paths, and some apps end
+themselves when an image comes from a place that is not the OS's (W-581): the
+App cryptex is not such a place, the OS cryptex is.
+
+---
+ bsd/kern/kern_exec.c | 69 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 69 insertions(+)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 0533eb6..a7b60db 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8318,6 +8318,12 @@ volatile int native_gpu_addon_stage = 0;
+ volatile int native_gpu_addon_status = -1;
+ volatile int native_gpu_addon2_stage = 0;
+ volatile int native_gpu_addon2_status = -1;
++volatile int native_gpu_addon3_stage = 0;
++volatile int native_gpu_addon3_status = -1;
++volatile int native_gpu_os_stage = 0;
++volatile int native_gpu_os_status = -1;
++volatile int native_gpu_os_link_stage = 0;
++volatile int native_gpu_os_link_status = -1;
+ static void
+ native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const char *source, size_t source_size,
+     const char *point, size_t point_size, const char *visible, const char *own, volatile int *stage, volatile int *status)
+@@ -8365,6 +8371,51 @@ native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const
+ 	}
+ 	*status = error;
+ }
++/*
++ * piano 0074: the graphics driver's one place, the OS cryptex. On a Mac the driver is part of the OS. Some apps compare the real path of
++ * every image with the places of the OS and end themselves when one is elsewhere, and the App cryptex is not such a place. The OS
++ * cryptex's System/Library/Frameworks is one for those apps, for dyld and for the browsers' GPU sandboxes.
++ *
++ * Two views, before launchd, so that no program sees another place: the driver's folder over the OS cryptex's Frameworks, and then, over
++ * the Frameworks of the App cryptex's view, a folder with one link per bundle to the first view. Every path to the driver, the links in
++ * /System/Library/Extensions among them, ends there. That link comes with the driver's files (tooling/userland/stage.py
++ * gpu_app2_layer): files from before it keep the place they were made for, the App cryptex. So does a system disk whose OS cryptex is a
++ * link to / (no Preboot volume), and a start whose first view does not show the driver: the second is mounted only after it does.
++ */
++#define NATIVE_GPU_BUNDLE "/NativeAdrenoMetal6.bundle"
++static void
++native_gpu_os_prepare(proc_t p, user_addr_t scratch)
++{
++	static const char files[] = "/private/var/ngpu/app-library/Frameworks", links[] = "/private/var/ngpu/app-library/FrameworksInOS";
++	static const char os_point[] = "/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks";
++	static const char app_point[] = "/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks";
++	vnode_t probe = NULLVP;
++	int folder;
++	if (vnode_lookup("/private/var/ngpu/app-library/FrameworksInOS" NATIVE_GPU_BUNDLE, VNODE_LOOKUP_NOFOLLOW, &probe,
++	    vfs_context_current())) {
++		return;
++	}
++	vnode_put(probe);
++	if (vnode_lookup("/System/Volumes/Preboot/Cryptexes/OS", VNODE_LOOKUP_NOFOLLOW, &probe, vfs_context_current())) {
++		return;
++	}
++	folder = vnode_isdir(probe);
++	vnode_put(probe);
++	if (!folder) {
++		return;
++	}
++	native_gpu_addon_mount(p, scratch, 0x400, files, sizeof(files), os_point, sizeof(os_point),
++	    "/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/WebKit.framework",
++	    "/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks" NATIVE_GPU_BUNDLE "/Contents/Info.plist",
++	    &native_gpu_os_stage, &native_gpu_os_status);
++	if (native_gpu_os_stage != 5) {
++		return;
++	}
++	native_gpu_addon_mount(p, scratch, 0x600, links, sizeof(links), app_point, sizeof(app_point),
++	    "/System/Volumes/Preboot/Cryptexes/App/System/Library/LaunchAgents",
++	    "/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks" NATIVE_GPU_BUNDLE "/Contents/Info.plist",
++	    &native_gpu_os_link_stage, &native_gpu_os_link_status);
++}
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8381,6 +8432,24 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
+ 	    "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
+ 	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
++	/* piano 0074: the same kind of view over the App cryptex's System/Library, only when its source exists: launchd reads our startup jobs
++	 * there. It also shows the driver's code (<source>/Frameworks/<name>.bundle), which the links in the /System/Library/Extensions view
++	 * lead to: Chrome's GPU sandbox maps executable code only from the cryptex paths and matches a symlink's real path. The views of
++	 * native_gpu_os_prepare take that code on to the OS cryptex. A missing source changes nothing (stage 1, ENOENT). The Step 93 line is
++	 * ABI 6, hence NativeAdrenoMetal6. */
++	static const char app_source[] = "/private/var/ngpu/app-library", app_point[] = "/System/Volumes/Preboot/Cryptexes/App/System/Library";
++	native_gpu_addon_mount(p, scratch, 0xa00, app_source, sizeof(app_source), app_point, sizeof(app_point),
++	    "/System/Volumes/Preboot/Cryptexes/App/System/Library/LaunchAgents",
++	    "/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks" NATIVE_GPU_BUNDLE "/Contents/Info.plist",
++	    &native_gpu_addon3_stage, &native_gpu_addon3_status);
++	if (native_gpu_addon3_stage == 5) {
++		native_gpu_os_prepare(p, scratch);
++	}
++	printf("piano-gpu-addon: extensions stage %d status %d; daemons stage %d status %d; app-library stage %d status %d; "
++	    "OS cryptex stage %d status %d, its link stage %d status %d\n",
++	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_addon2_stage, native_gpu_addon2_status,
++	    native_gpu_addon3_stage, native_gpu_addon3_status, native_gpu_os_stage, native_gpu_os_status,
++	    native_gpu_os_link_stage, native_gpu_os_link_status);
+ }
+ 
+ #define NATIVE_OWNER_DATA_POINT "/System/Volumes/Data"   /* see native_owner_firmlinks_prepare */
+-- 
+2.56.1
+

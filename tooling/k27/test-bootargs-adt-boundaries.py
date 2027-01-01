@@ -284,9 +284,9 @@ class PatchGuards(unittest.TestCase):
                 numbers.append(number)
                 patch = path.read_text(encoding='utf-8')
                 # These patches name target OS paths in their mount code/comments.
-                runtime_paths = {74: '/private/var/ngpu/app-library', 79: '/private/var'}
+                runtime_paths = {74: '/private/var/ngpu/app-library(?:/Frameworks(?:InOS)?)?', 79: '/private/var'}
                 if number in runtime_paths:
-                    runtime_path = r'(?<![\w/.-])' + re.escape(runtime_paths[number]) + r'(?=["\s]|$)'
+                    runtime_path = r'(?<![\w/.-])' + runtime_paths[number] + r'(?=["\s]|$)'
                     patch = re.sub(runtime_path, '', patch)
                 self.assertNotIn('private/', patch)
                 diffs = re.split(r'^diff --git ', patch, flags=re.M)[1:]

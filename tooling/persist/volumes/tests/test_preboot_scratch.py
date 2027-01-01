@@ -25,7 +25,8 @@ class Scratch(unittest.TestCase):
         # at 0x400 is in the owner source, the later ones in 0074's text.
         addon, = (ROOT / 'patches/k27').glob('0074-*.patch')
         mounts = [0x400] + [int(m, 16) for m in re.findall(r'native_gpu_addon_mount\(p, scratch, (0x\w+)', addon.read_text())]
-        self.assertEqual(mounts, [0x400, 0x600, 0xa00])
+        # 0074's two into the OS cryptex come after the first two: mount() has read its arguments when it returns, so a place is used again
+        self.assertEqual(sorted(mounts), [0x400, 0x400, 0x600, 0x600, 0xa00])
         for at in mounts:
             self.assertFalse(ours & set(range(at, at + 0x200)), hex(at))
 

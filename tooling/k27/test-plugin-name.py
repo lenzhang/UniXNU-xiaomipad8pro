@@ -196,11 +196,12 @@ const char *names[] = {NATIVE_ADRENO_PLUGIN_NAME, NATIVE_ADRENO_PLUGIN_CLASS_NAM
     def test_kernel_consumers_and_frameworks_probe(self):
         start = (ROOT / 'package/PianoA830/adreno830/Adreno830Start.cpp').read_text()
         board = (ROOT / 'package/PianoA830/board/PianoA830.cpp').read_text()
-        patch = (ROOT / 'patches/k27/0074-k27-gpu-addon-app-cryptex-view.patch').read_text()
+        patch = (ROOT / 'patches/k27/0074-k27-gpu-addon-cryptex-views.patch').read_text()
         self.assertIn('setProperty("MetalPluginName",NATIVE_ADRENO_PLUGIN_NAME)', start)
         self.assertIn('setProperty("MetalPluginClassName",NATIVE_ADRENO_PLUGIN_CLASS_NAME)', start)
         self.assertIn('NATIVE_ADRENO_PLUGIN_NAME,', board)
-        self.assertIn('/Frameworks/NativeAdrenoMetal6.bundle/Contents/Info.plist', patch)
+        self.assertIn('#define NATIVE_GPU_BUNDLE "/NativeAdrenoMetal6.bundle"', patch)
+        self.assertIn('/App/System/Library/Frameworks" NATIVE_GPU_BUNDLE "/Contents/Info.plist', patch)
         self.assertNotIn('/Extensions/NativeAdrenoMetal.bundle/Contents/Info.plist', patch)
 
 
