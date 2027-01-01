@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Fri, 1 Jan 2027 20:00:00 +0800
+Subject: [PATCH] k27 0234: the time accounts without atomic instructions
+
+SPDX-License-Identifier: APSL-2.0
+
+Each context switch and interrupt books the time that has passed to the thread,
+the task and the CPU. Each account has a count that readers use to see whether
+they read in the middle of a change. It was raised by an atomic instruction
+before and after, with two full barriers.
+
+Why a load and a store are enough: a track has one writer at a time. A thread's
+is written by the CPU that runs the thread, and the next CPU to run it has taken
+the run queue or thread lock in between (release, then acquire). A task's and a
+work interval's have one part for each CPU, and a CPU's is its own. All of it
+runs with interrupts off. The figures beside the count were already added to
+without atomic instructions, so this was needed before, too.
+
+Why DMB ISHST is enough for the writer: three groups of stores have to stay in
+order, the odd count, the figures, the even count. DMB ISHST orders stores with
+stores for all observers in the inner shareable domain (ARM ARM, "Data Memory
+Barrier": the ST access type), and all eight CPUs are in it. The writer's loads
+are of data only it writes.
+
+The reader lacked a barrier, in Apple's source too: it read the figures and then
+the count again with a load-acquire, which orders later loads only, not the
+ones before it (ARM ARM, "Load-Acquire, Store-Release"). So it could check the
+count before it had all figures. On the CPUs of a Mac about one read in 20000
+was mixed, with Apple's writer as with this one, and none with an acquire fence
+(DMB ISHLD) before the second look. That fence is added. Only readers pay for
+it. A reader asleep in WFE is woken by a plain store too, as any store to the
+line clears its exclusive monitor.
+
+tooling/k27/test-k27-surface-paths.py runs the functions from this file with
+a writer and readers on several CPUs, with controls.
+
+Gain: here only at context switches and interrupts. The booking at each system
+call, which they gained from, has been off since 0167
+(config_skip_precise_user_kernel_time).
+
+Idle power: none, a few instructions less.
+
+From patches/surface-desktop/
+0027-the-accounts-of-time-without-atomic-instructions.patch of
+teyuu5757/Surface-X2-Hackintosh, commit
+069e8fd2950f99d469ee5ac67f26ace2b77c15e0 (APSL-2.0, 2026 teyuu5757); the fence
+of the reader is ours.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ osfmk/kern/recount.c | 21 ++++++++++++++++++---
+ 1 file changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/osfmk/kern/recount.c b/osfmk/kern/recount.c
+index ea2e2c0..6db5d34 100644
+--- a/osfmk/kern/recount.c
++++ b/osfmk/kern/recount.c
+@@ -260,14 +260,23 @@ OS_ALWAYS_INLINE
+ static bool
+ _seqlock_shared_try_unlock(const uint32_t *lck, uintptr_t on_enter)
+ {
+-	return os_atomic_load(lck, acquire) == on_enter;
++	/* k27 0234: the figures are read before the count is read again; a load-acquire does not hold back the loads before it */
++	os_atomic_thread_fence(acquire);
++	return os_atomic_load(lck, relaxed) == on_enter;
+ }
+ 
++/*
++ * piano (k27 0234): each track has one writer at a time. A thread's own is written by the CPU that runs the thread, a task's has
++ * a part for each CPU, and a CPU's is its own, all with interrupts off. The figures beside the count are added to without atomic
++ * instructions already, so the count needs none either: a load and a store. Readers only load it, and a store to the line
++ * also ends the WFE of a reader in hw_wait_while_equals32() (the store takes the line from its exclusive monitor).
++ */
+ OS_ALWAYS_INLINE
+ static void
+ _seqlock_excl_lock_relaxed(uint32_t *lck)
+ {
+-	__assert_only uintptr_t new = os_atomic_inc(lck, relaxed);
++	const uint32_t new = os_atomic_load(lck, relaxed) + 1;
++	os_atomic_store(lck, new, relaxed);
+ 	assert3u((new & 1), ==, 1);
+ }
+ 
+@@ -275,14 +284,20 @@ OS_ALWAYS_INLINE
+ static void
+ _seqlock_excl_commit(void)
+ {
++#if __arm64__
++	/* k27 0234: only stores have to stay in order: the odd count before the figures, the figures before the even count */
++	__builtin_arm_dmb(DMB_ISHST);
++#else
+ 	os_atomic_thread_fence(release);
++#endif
+ }
+ 
+ OS_ALWAYS_INLINE
+ static void
+ _seqlock_excl_unlock_relaxed(uint32_t *lck)
+ {
+-	__assert_only uint32_t new = os_atomic_inc(lck, relaxed);
++	const uint32_t new = os_atomic_load(lck, relaxed) + 1;
++	os_atomic_store(lck, new, relaxed);
+ 	assert3u((new & 1), ==, 0);
+ }
+ 

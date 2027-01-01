@@ -762,7 +762,7 @@ with `piano-cdsp=0` CX was off for 94.3 % and DDR for 95.6 % of a sleep of 300 s
   which votes of ours stand asleep); an alarm whose second went by while it was written is set again;
   `machdep.piano_sleep_max_next` up to 3600 s; with `piano-sleep-shallow=N` a lost sleep does not bar `ss3` from the next boot. `tooling/k27/test-piano-suspend.py`.
 
-### Shorter ways through the kernel (0231 to 0233)
+### Shorter ways through the kernel (0231 to 0234)
 
 What [teyuu5757/Surface-X2-Hackintosh](https://github.com/teyuu5757/Surface-X2-Hackintosh) at `069e8fd` does in the kernel and this one
 did not, measured against its patches one by one in [kernel-paths.md](../../docs/kernel-paths.md). No switches. None of them changes
@@ -775,3 +775,5 @@ for the tablet: [`tooling/benchmarks/smallwork`](../../tooling/benchmarks/smallw
   one put the thread to sleep, because nobody tells this kernel the latency of an idle CPU.
 - [0233](0233-k27-parent-and-child-copy-pages-without-sleeping.patch): after a fork, a thread that meets the other process copying the same
   page looks again for 16 to 32 us before it sleeps. Needs 0232.
+- [0234](0234-k27-the-time-accounts-without-atomic-instructions.patch): the sequence lock of the time accounts has one writer and needs no
+  atomic instruction. Its reader gets the load fence that Apple's source lacks.
