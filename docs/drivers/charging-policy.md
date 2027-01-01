@@ -1613,7 +1613,8 @@ Owner decision of 2026-12-27. The SC8541 session and MiPPS have no boot argument
 them. `machdep.piano_power_pause=1` ends a running session and holds charging, as before.
 
 The ladder of one attach: 5 V, MiPPS at 5 V, the pump when `piano_cp_start_gate()` is open, else the buck (fixed 9 V, PPS 9 V, 5 V). The
-buck leaves the 5 V to the pump for at most 15 s after the authentication while only an observation is missing.
+buck leaves the 5 V to the pump for at most 15 s after the authentication while only an observation is missing. That is asked once, before
+the buck begins its step to 9 V, and not again during it ([§34](#34-one-decision-at-a-source-and-limits-for-the-battery-alone-w-556-w-558-2027-01-01)).
 
 | Start gate | Value | Stock / Ubuntu port |
 |---|---|---|
@@ -1626,7 +1627,8 @@ buck leaves the 5 V to the pump for at most 15 s after the authentication while 
 | Cell current | below 7 A on each pack | the same |
 
 Battery current: the stock voltage and temperature tables, the skin levels, 12.4 A in total, 3.8 A of bus current through the
-SC8541, 67 W, and the source's own current less 200 mA.
+SC8541, 67 W, and the source's own current less 200 mA. The battery current is the cells' alone: what the tablet takes comes on top at the
+input (§34).
 
 How a session starts: the buck input is paused and read back, PPS is asked at 2 x cell + 300 mV, and the request is walked (2 V, 1 V, 500,
 200 or 100 mV by the error) until the bus is within -200 / +300 mV of that. The pump is then enabled. An enable that does not take is
@@ -1653,8 +1655,8 @@ Reading it without a meter: `machdep.piano_power_charge` and the `Pump` string o
 `pump state= gate= adapter= auth= rung= ask= bus= buck= batt= cell= tbat= tconn= tskin= tdie= sessions= carried= errors= last= exits=`.
 Temperatures are in tenths of a degree. `carried` counts the sessions that really carried current; `exits` counts the ends by reason. After a failure
 `fail=` is the bus and current the pump measured and the voltage asked, `tries=` the retries taken and `next=` the seconds to the next one.
-While the pump holds the source (`W-525`, 2027-01-01) the line adds `want=<battery>mA/<pump>mA by=<limit> chgr=<0x2001>`: the battery
-current the session targets and the pump's share of it, what sets that target (`row` the cells' voltage/temperature row, `source` the
+While the pump holds the source (`W-525`, 2027-01-01) the line adds `want=<battery>mA/<pump>mA load=<mA> by=<limit> chgr=<0x2001>`: the battery
+current the session targets, the pump's input for it, the tablet's own load asked on top at the battery's voltage (`W-558`, §34), what sets that target (`row` the cells' voltage/temperature row, `source` the
 charger's power, `skin` the skin level, `pack-temp` a pack's own row, `pack` one pack's 7 A, `third` another maker's ceiling), and the
 charger chip's state (3 full-on, 4 taper, 5 ended). This is how `W-525` named why tablet 1 took 6.7 A where the row allowed 9: `by=row`
 with the buck's share gone (see §4).
@@ -1958,3 +1960,99 @@ on the screen and more under load. The Linux port accepts the fall to 97 %; the 
 full. `icl=1800` instead means a skin of 35 °C or more; `icl=1600` with a fixed 9 V rung means the PPS request was refused or its RDO did not read 9 V: note the RDO. (b) The limit on at 99 %: `hold=1`, `fv=4480`, battery within about ±50 mA, the buck's input x 9 V x 0.9 about the system's power, the percentage the same after
 30 minutes. If the battery still gives current there, cause 2 is wrong: note `0x2007` and `0x2008` as read back. (c) A heavy load for 30 s, then idle: negative
 during it, back to 0 or above within some seconds. (d) Unplug in the tail: "not charging" at once.
+
+### 34. One decision at a source, and limits for the battery alone (W-556, W-558, 2027-01-01)
+
+Host-tested and compiled; **not run on a tablet**.
+
+#### 34.1 The flip-flop at a third-party PPS charger (W-556)
+
+Tablet 1, 2027-01-01 18:54 (measured): an Anker charger (PPS 5-11 V / 5 A, 5 V / 3 A, 9 V / 3 A), 91 %. Attach at 39.24 s; PPS 9 V at 59.4 s, lost again
+at 59.5 s, back at 60.1 s with 2.8 A.
+
+| Seconds after the attach | What happened |
+|---|---|
+| 0 - 0.65 | board configuration, first UCSI answer, first limits |
+| 0.65 - 1.7 | MiPPS, first try: the first command sent twice, 500 ms each, no answer |
+| 1.7 - 3.7 | the pause before the second try |
+| 3.7 - 4.8 | second try, the same |
+| 4.8 - 8.3 | the proof of ordinary PD at the next cycle, then two cycles of 1.5 s in which nothing was decided |
+| 8.3 - 19.9 | the input limit between 3000 and 1600 mA, 33 times a second |
+| 19.9 - 20.9 | PPS 9 V asked, there, withdrawn after 100 ms, asked again |
+
+**Cause.** Two deciders asked each other. At 91 % the pump cannot start (gate `soc`), so the buck began its step to 9 V: the input down to 1600 mA,
+`contract_transition` set. During such a step the pump's session is not shown the source (`runCpSession` does not call `CpMcaObservation::fill`), so its gate
+turned from `soc` to `source`. `source` is one of the gates that mean "an observation is still to come", for which the pump goes first, so the next
+decision took the buck's step back. Then the source was visible again, the gate said `soc`, and it began anew, until the 15 s were over.
+
+**Now.** Whose turn it is, is asked before the input goes down (`raising` in `ChargePolicy.c`) and holds until that step has ended. A due retry of the
+pump (`cp_reserve`) still ends it. Three waits are gone with it:
+
+- The buck's decision follows at once when the pump does not take the 5 V, not with the charger's next cycle.
+- Ordinary PD whose list has a range that is not the pump's (3.3-5.9 V): the gate is `range`, an answer, and the buck does not wait 15 s. A verified adapter
+  is different: its ranges come into the list after the authentication, and the pump's turn stays.
+- The source's answer to the 9 V request makes UCSI read the connector anew, and the proof of ordinary PD stands on that reading. Missing for 40 ms, it
+  took the 9 V down 100 ms after it came. A session at 9 V now waits for that reading for at most 2 s, at no more than 1600 mA, as the decoded path
+  did before (§30). Everything else ends it at once as before: the bus, the type, the gauges, the temperatures, a refused or expired request.
+
+On the host (`mipps_attach.sh`, case `settles`, the tablet's write and read times): 9 V 4.9 s after the attach, three writes of the input limit, one raise in five
+minutes. At 60 % the pump starts after 5.7 s, as before. The old code on the same case: 105 to 157 changes of direction, 9 V after 10.3 s, **then 5 V and 9 V in
+turn every 10 s without an end**. That loop is the third item above: each raise makes the reading that withdraws it. On the tablet it needs a decision inside
+the 40 ms and was seen once. It may be what users describe as "stays at 5 V" (GitHub #40); that is not shown. Two more ways past 15 s: each pump session
+that fails starts the 15 s anew (at most three quick tries), and so does a charger that resets its link under load.
+
+**MiPPS itself is unchanged.** 4.2 of the 4.8 s are its two tries and the pause. The firmware knows after 30 ms that the adapter did not take the first command
+(state 101 in `0x21012`), and it has the adapter's vendor number in `0x2100f`; the driver reads neither for this. Whether both are reliable with the Xiaomi
+charger has to be read on a tablet first.
+
+#### 34.2 The battery's rows without the tablet's load (W-558)
+
+The tablet runs from the same node as the cells. `parallel_target` asked the pump for half of the row, less the buck's share, so the load came out of the
+battery's current. Now the row is for the cells: `system_load` in `ChargePumpSession.c` finds the load, and the pump's input target rises by half of it.
+
+**How the load is known.** Twice the pump's input plus the buck's battery current is what is given; the gauges show what goes into the cells; the rest is load.
+
+| Error | Rule |
+|---|---|
+| The gauges follow about 1 s late and are read every 0.7 s | the load lies between the least and the most given in the last four steps, less the gauges; the value held moves only when it is outside. A ramp or a step of the loop itself is no load |
+| One gauge reads low | twice the higher pack counts (the packs share within 1 %, measured): one wrong gauge cannot add load |
+| Noise, a short peak | a load counts after 14 steps (10 s), and the least of them: it goes at once and comes slowly |
+| Both gauges read nothing | no load is known, none is asked |
+
+**What does not move:** the row, the pack's 7 A, the voltage steps (the loop cuts on the gauges' sum and on the cells' voltage as before), 3800 mA through the
+pump, the source's current less 200 mA, the pump's trips. The limits a temperature sets are about heat, and the load is part of it: row and load together stay under
+the skin level's current and a pack's own temperature row, and the 8-18 °C and 48-55 °C rows add no load at all. The buck's steps are still chosen by the row alone.
+
+**A load that ends** goes into the cells until the gauges show it and the loop cuts. In the model (12 W end at once, gauges 1 s late, row 9040): at most 10023 mA, 5.0 A
+in a pack, above the row for 4.1 s; with gauges 3 s late 8 s. The bound does not depend on the estimate: pump 2 x 3800 and buck 3000 give 10600 mA together,
+17 % above that row and below the 12400 of the first. It can come back only after another 10 s of steady load. A load that changes every 0.7-1.5 s lifts single
+moments to 9.5 A while the average stays at 8.2-8.4 A. Before, the input alone kept the cells under the row whatever the gauges did; now a fault of **both**
+gauges in the same direction would count as load, up to the same 10600 mA.
+
+Model (`cp_sim_host`, 6 A Xiaomi charger, gauges 1 s late, 30 mA noise; means over 30 s), before -> after:
+
+| Charge, row | Tablet takes | Input | Into the cells | What limits now |
+|---|---:|---:|---:|---|
+| 48 %, 12400 mA to 4144 mV | 2 W | 40.1 -> 40.1 W | 9177 -> 9177 mA | the source: 5.8 A for pump and buck |
+| 48 % | 12 W | 44.6 -> 44.6 W | 7681 -> 7681 mA | the same |
+| 70 %, 9040 mA | 2 W | 40.3 -> 40.8 W | 8535 -> 8637 mA | the row, less the 400 mA regulation band |
+| 70 % | 12 W | 41.6 -> 48.4 W | 6422 -> 7869 mA | 5.8 A of the source, 3800 mA of the pump |
+| 89 %, 7230 mA | 2 W | 31.4 -> 33.2 W | 6210 -> 6577 mA | 3800 mA of the pump (the buck ends at 4480 mV) |
+| 89 % (4476 mV: between 9040 and 7230) | 12 W | 42.4 -> 47.1 W | 6415 -> 7392 mA | the cells' voltage |
+
+Above about 85 % the cells soon reach 4540 mV and the voltage sets the current (tablet 1, 89-91 %: 4.1-5.5 A, measured). There the pump already followed the load,
+and the change shows only in the first seconds or under a heavy load.
+
+**The most this code can take from a charger:** 5.8 A (6000 mA verified, less `SOURCE_HEADROOM_MA` 200) at 2 x cell voltage plus drops, at most about 9.5 V: 50-55 W
+while the buck runs beside the pump; 3.8 A, about 36 W, above 4480 mV, where stock ends the buck's share. 67 W is never reached with a 2:1 pump: at 9.5 V it
+would take 7 A, and the source gives 6.1. `PIANO_CPS_STAGE_IBUS_MA` (3800) is half of the SC8541's 8 A battery-side trip in stock's register table, less 200.
+Stock's device tree allows 12 A through a single pump (by the Linux port's comment), so above 4480 mV this constant holds the input back, not the source. Raising it
+means raising the chip's trip; that is not done here.
+
+**To read on a tablet** (`sysctl machdep.piano_power_charge`, twice a second from before the plug):
+
+- Anker 250 W at 91 % or more: `gate=soc`, one line with the input at 1600 mA, PPS 9 V within 6.5 s of the attach, then 2800 mA without a return to 5 V for 5 minutes. Below
+  85 %: the pump in `cc` within 7 s.
+- Xiaomi charger at 50-70 % with a steady load (screen on, a benchmark): `load=` above 0 after about 10-15 s, `batt=` at most `want=`, and about `load=` higher than in v1.3.7. Load off:
+  `load=0` within 3 s, `batt=` back to `want=` or below within 5 s.
+- The same above 85 %: `load=` 500-1000 idle, then `state=cv`, where `batt=` follows the cells' voltage.

@@ -694,6 +694,87 @@ static void verifiedCurrent() {
   CHECK(b.s.req_ma == 5000 && b.s.state == PIANO_CPS_CC);   // the renewal steps back, the session goes on
 }
 
+// W-558: the row is for the cells. What the system takes beside them, by the pump, the buck and both gauges, is asked on top: after it was
+// there for ten seconds, never more of it than there is, and at once no longer when it ends, when one gauge reads low, or where a
+// temperature sets the limit.
+struct Load {int32_t ma = 0; double b = 1;};
+static void feed(Bench &b, const Load *load) {
+  b.fault = [load](Bench &x) {
+    if (!x.d.switching) return;
+    const int32_t gave = 2 * x.d.adc.ibus_ma + (x.y.buck_icl_set_ma ? int32_t(x.y.buck_fcc_set_ma) : 0);
+    x.y.ibat_a_ma = std::max(0, gave - load->ma) / 2;
+    x.y.ibat_b_ma = int32_t(x.y.ibat_a_ma * load->b);
+  };
+}
+static void systemLoad() {
+  Load load;
+  Bench b;
+  b.y.vbat_max_mv = 4350; b.y.vbat_min_mv = 4340; b.y.soc_pct = 70;
+  feed(b, &load);
+  CHECK(b.toCC());
+  b.ticks(300);
+  CHECK(b.s.ibat_target_ma == 9040 && b.s.load_ma == 0);
+  const uint32_t none = b.s.ibus_target_ma, fcc = b.y.buck_fcc_set_ma;
+  CHECK(none == (9040 - fcc) / 2);
+  load.ma = 1200;                               // begins: nothing for 13 steps, all of it after 17
+  b.ticks(13 * 7 - 1);
+  CHECK(b.s.load_ma == 0 && b.s.ibus_target_ma == none);
+  b.ticks(4 * 7 + 2);
+  CHECK(b.s.load_ma >= 1190 && b.s.load_ma <= 1200 && b.s.ibat_target_ma == 9040 && b.s.ibus_target_ma >= none + 595 && b.s.ibus_target_ma <= none + 600);
+  b.ticks(100);
+  CHECK(b.y.ibat_a_ma + b.y.ibat_b_ma <= 9040 && b.y.ibat_a_ma + b.y.ibat_b_ma >= 9040 - 500 && b.s.load_ma <= 1200);
+  load.ma = 0;                                  // ends: gone with the next step, and the request goes down
+  const uint32_t asked = b.s.req_mv;
+  b.ticks(8);
+  CHECK(b.s.load_ma == 0 && b.s.ibus_target_ma == none && b.s.req_mv < asked);
+  load.ma = 1200; load.b = 1;
+  b.ticks(200);
+  CHECK(b.s.load_ma >= 1190);
+  load.ma = 0;                                  // a gauge that reads low is no load, the lower of both or none
+  for (double low : {0.9, 0.5, 0.1, 0.0}) {load.b = low; b.ticks(200); CHECK(b.s.load_ma == 0);}
+  load.b = 1;
+  load.ma = 20000;                              // both read nothing: nothing is known of a load
+  b.ticks(200);
+  CHECK(b.y.ibat_a_ma == 0 && b.s.load_ma == 0);
+  // short of it for eight seconds in every ten: never counted
+  for (unsigned i = 0; i < 1200; ++i) {load.ma = i % 100 < 80 ? 1200 : 0; b.tick(); CHECK(b.s.load_ma <= 1200 && (i < 100 || b.s.load_ma == 0));}
+  // where a temperature sets the limit the load stays inside it: the board's skin, a warm, a cool and a cold battery
+  for (const auto &hot : {+[](Bench &x) {x.y.t_skin_dc = 430;}, +[](Bench &x) {x.y.t_warm_dc = 490;}, +[](Bench &x) {x.y.t_cool_dc = 170;},
+                          +[](Bench &x) {x.y.t_cool_dc = 120;}, +[](Bench &x) {x.y.pack_temps_valid = 1; x.y.pack_dc[0] = 170; x.y.pack_dc[1] = 250;}}) {
+    Bench h;
+    load.ma = 1200;
+    feed(h, &load);
+    CHECK(h.toCC());
+    h.ticks(300);
+    CHECK(h.s.load_ma >= 1100);
+    hot(h);
+    h.ticks(8);
+    CHECK(h.s.state == PIANO_CPS_CC && h.s.load_ma == 0 && 2 * h.s.ibus_target_ma <= h.s.ibat_target_ma);
+  }
+  // and up to the limit of a skin that is warm, when the row is the lower one
+  unsigned part = 0;
+  for (int dc = 330; dc <= 450; dc += 5) {
+    Bench h;
+    load.ma = 2500;
+    h.y.vbat_max_mv = 4350; h.y.vbat_min_mv = 4340; h.y.t_skin_dc = dc;
+    feed(h, &load);
+    CHECK(h.toCC());
+    h.ticks(400);
+    PianoSkinStage stage{};
+    const uint32_t most = piano_cp_wired_limit(piano_skin_level(&stage, 1, dc, 0));
+    CHECK(h.s.ibat_target_ma <= most && (most == PIANO_CPS_IBAT_MAX_MA || h.s.ibat_target_ma + h.s.load_ma <= most));
+    part += h.s.load_ma && h.s.ibat_target_ma + h.s.load_ma == most;
+  }
+  CHECK(part);
+  // another session starts without the last one's load
+  load.ma = 1200; b.ticks(300);
+  CHECK(b.s.load_ma >= 1190);
+  b.y.sleep_pending = 1; CHECK(b.until(PIANO_CPS_IDLE, 10000));
+  b.y.sleep_pending = 0; CHECK(b.toCC());
+  CHECK(b.s.sessions == 2 && b.s.load_ma == 0);
+  for (unsigned i = 0; i < 90; ++i) {b.tick(); CHECK(b.s.load_ma == 0);}   // its ten seconds begin anew
+}
+
 // Project each measured pack's share before raising the combined vote. Keep the
 // balanced ladder intact and require another valid sample after losing a gauge.
 static void packShare() {
@@ -901,7 +982,7 @@ static void statusLine() {
   std::snprintf(ask, sizeof ask, " ask=%umV/%umA bus=%dmV/%dmA", b.s.req_mv, b.s.req_ma, b.d.adc.vbus_mv, b.d.adc.ibus_ma);
   CHECK(std::strstr(text, ask));
   // what the session wants, what sets it, and the charger chip's state: 6.7 A went in on tablet 1 and no line said why (W-525)
-  std::snprintf(ask, sizeof ask, " want=%umA/%umA by=source chgr=3 batt=", b.s.ibat_target_ma, b.s.ibus_target_ma);
+  std::snprintf(ask, sizeof ask, " want=%umA/%umA load=0mA by=source chgr=3 batt=", b.s.ibat_target_ma, b.s.ibus_target_ma);
   CHECK(std::strstr(text, ask));
   b.y.t_warm_dc = 550; b.ticks(10); b.s.exits[PIANO_CPS_EXIT_STALL] = 2;
   pianopower::pumpStatusText(text, sizeof text, v, b.s, b.p, b.y, b.d);
@@ -1135,6 +1216,7 @@ int main() {
   replug();
   verifiedCurrent();
   packShare();
+  systemLoad();
   stuck();
   derate();
   allowlist();

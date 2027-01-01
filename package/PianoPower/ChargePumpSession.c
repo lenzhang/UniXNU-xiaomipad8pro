@@ -203,15 +203,19 @@ uint32_t piano_cp_ibat_target(const PianoCpSys *sys, const struct piano_cp_in *d
     ci.vbus_mv = vbus_mv;
     uint32_t target = piano_charge_cp_ibat_ma(&ci, &s->curve);
     s->limit = target && target >= 2 * ci.apdo_ma ? PIANO_CPS_LIMIT_SOURCE : PIANO_CPS_LIMIT_ROW;
-    limited(s, &target, thermal_limit(sys, s), PIANO_CPS_LIMIT_SKIN);
+    const uint32_t skin = thermal_limit(sys, s);
+    s->heat_ma = skin < PIANO_CPS_IBAT_MAX_MA ? skin : UINT32_MAX;   /* level zero: no vote */
+    limited(s, &target, skin, PIANO_CPS_LIMIT_SKIN);
     /* J15-18. Project each pack's own JEITA current through its measured
      * share. The absolute per-cell hardware guard remains independent. */
     if (sys->pack_temps_valid && ci.ibat_ma > 0) {
         for (int i = 0; i < 2; ++i) {
             const int32_t dc = sys->pack_dc[i], ma = i ? sys->ibat_b_ma : sys->ibat_a_ma;
             const uint32_t limit = dc < 130 || dc >= 480 ? 2260 : dc < 180 ? 3616 : PIANO_CPS_CELL_OCP_MA;
-            if (ma > 0) limited(s, &target, limit * (uint32_t)ci.ibat_ma / (uint32_t)ma,
-                                limit == PIANO_CPS_CELL_OCP_MA ? PIANO_CPS_LIMIT_PACK : PIANO_CPS_LIMIT_PACK_TEMP);
+            if (ma <= 0) continue;
+            const uint32_t both = limit * (uint32_t)ci.ibat_ma / (uint32_t)ma;
+            if (limit != PIANO_CPS_CELL_OCP_MA) s->heat_ma = umin(s->heat_ma, both);
+            limited(s, &target, both, limit == PIANO_CPS_CELL_OCP_MA ? PIANO_CPS_LIMIT_PACK : PIANO_CPS_LIMIT_PACK_TEMP);
         }
     }
     if (!drv->mipps_verified) limited(s, &target, PIANO_CP_THIRD_IBAT_MA, PIANO_CPS_LIMIT_THIRD);
@@ -641,6 +645,37 @@ static void derate(Ctx *x)
 static const uint16_t kBuckIcl[] = {0, 500, 1500, 2000, 2500};
 static const uint16_t kBuckFcc[] = {500, 1000, 2000, 3000, 4000};
 
+/* W-558: the system runs from the same node as the cells, so it takes its current out of what the pump and the buck give, and a row
+ * counted at the input was shared with it. What the two give and the gauges do not see is that load.
+ *   - The gauges follow about a second late (tablet 1, 2027-01-01 18:52: 3726 mA read at 5400 mA on a ramp). The load lies between the
+ *     least and the most that was given in the 2 s before, less what they read: the value held moves only when it is outside. So
+ *     neither a ramp nor a step of this loop passes for a load that comes or goes.
+ *   - The packs share within 1 %: twice the higher one counts, so one gauge that reads low is no load either.
+ *   - A load counts once it was there for PIANO_CPS_LOAD_STEPS steps, and the least of them: it goes at once and comes back slowly. */
+static uint32_t system_load(Ctx *x, uint32_t target, uint32_t gave_ma)
+{
+    PianoCpState *s = x->s;
+    const int32_t a = x->sys->ibat_a_ma, b = x->sys->ibat_b_ma, hi = a > b ? a : b;
+    const uint32_t cells = hi > 0 ? 2u * (uint32_t)hi : UINT32_MAX;   /* nothing goes in: nothing is known of a load */
+    uint32_t least = gave_ma, most = gave_ma;
+    for (unsigned i = PIANO_CPS_GAVE_STEPS - 1; i; --i) {
+        s->gave_ma[i] = s->gave_ma[i - 1];
+        least = umin(least, s->gave_ma[i]);
+        most = umax(most, s->gave_ma[i]);
+    }
+    s->gave_ma[0] = gave_ma;
+    least = least > cells ? least - cells : 0;
+    most = most > cells ? most - cells : 0;
+    uint32_t load = umax(least, umin(s->short_ma[0], most));
+    for (unsigned i = PIANO_CPS_LOAD_STEPS - 1; i; --i) s->short_ma[i] = s->short_ma[i - 1];
+    s->short_ma[0] = load;
+    for (unsigned i = 1; i < PIANO_CPS_LOAD_STEPS; ++i) load = umin(load, s->short_ma[i]);
+    /* A limit that a temperature sets is about the heat of the whole input: the load stays inside it, and adds nothing to a cold or
+     * warm battery's row. */
+    const int warm = s->curve.profile != PIANO_CHG_CP_NORMAL && s->curve.profile != PIANO_CHG_CP_FFC;
+    return s->load_ma = warm || s->heat_ma <= target ? 0 : umin(load, s->heat_ma - target);
+}
+
 static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
 {
     PianoCpState *s = x->s;
@@ -661,6 +696,7 @@ static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
     uint32_t fcc = y->buck_icl_set_ma ? y->buck_fcc_set_ma : 0;
     if (!confirmed && old) fcc = umax(fcc, kBuckFcc[old]);
     uint32_t stage = umin(s->initial_ibus_ma, s->derate_ma);
+    const uint32_t load = system_load(x, target, 2 * pump + fcc);
     if (!parallel) s->buck_step = 0;
     else if (confirmed) {
         /* X4330-4342,4665-4711. Test actual combined draw. Reserve
@@ -678,6 +714,7 @@ static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
         } else s->buck_step = (uint8_t)want;
     }
     stage = umin(stage, budget > buck ? budget - buck : 0);
+    target += load;
     return umin(stage, target > fcc ? (target - fcc) / 2 : 0);
 }
 
@@ -883,6 +920,9 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
             s->parallel_done = 0;
             s->boost_ms = s->decrease_ms = 0;
             s->buck_step = s->taper_polls = s->stall_polls = 0;
+            zero(s->gave_ma, sizeof s->gave_ma);
+            zero(s->short_ma, sizeof s->short_ma);
+            s->load_ma = 0;
             s->pps_confirmed_ms = s->pps_sent_ms = 0;
             s->derate_ma = PIANO_CPS_STAGE_IBUS_MA;
             const uint32_t budget = source_ibus_budget(sys, drv, piano_cp_start_mv(sys->vbat_max_mv));

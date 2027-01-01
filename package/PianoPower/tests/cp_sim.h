@@ -256,6 +256,8 @@ struct Plant final : Bus, Firmware {
   unsigned cp_txn = 0, cp_err = 0;
   // gauges
   GaugeView gv[2];
+  double gauge_tau_ms = 0, gauge_noise_ma = 0, ipk_seen[2] = {0, 0};   // the gauges' current follows with this time constant (0: at once)
+  double gauge_scale[2] = {1, 1};                                      // a gauge that reads wrong
   unsigned gauge_fail_run[2] = {0, 0};
   bool gauge_forced_invalid[2] = {false, false};
   bool hold = false;
@@ -551,6 +553,7 @@ struct Plant final : Bus, Firmware {
     ipk_ma[0] = (vnode_mv - o0) / pk[0].r_ohm;
     ipk_ma[1] = (vnode_mv - o1) / pk[1].r_ohm;
     for (int k = 0; k < 2; ++k) {
+      ipk_seen[k] = gauge_tau_ms > 0 ? ipk_seen[k] + (ipk_ma[k] - ipk_seen[k]) * std::min(1.0, cfg.dt_ms / gauge_tau_ms) : ipk_ma[k];
       pk[k].soc = std::clamp(pk[k].soc + ipk_ma[k] * dt / 3600 / pk[k].cap_mah, 0.0, 1.0);
       pk[k].temp_c += (ipk_ma[k] * ipk_ma[k] / 1e6 * pk[k].r_ohm * 8 + cfg.ambient_c + 3 - pk[k].temp_c) * dt / 120;
     }
@@ -584,6 +587,11 @@ struct Plant final : Bus, Firmware {
     max_power = std::max(max_power, std::max(0.0, vbus_mv) * ibus_ma / 1000);
     mah_in += (ipk_ma[0] + ipk_ma[1]) * dt / 3600;
   }
+  int32_t seen(int k)
+  {
+    const double noise = gauge_noise_ma > 0 ? std::uniform_real_distribution<double>(-gauge_noise_ma, gauge_noise_ma)(rng) : 0;
+    return int32_t(ipk_seen[k] * gauge_scale[k] + noise);
+  }
   // the gauge worker (every 1 s on the shared bus for pack A)
   void gauge_worker() {
     for (int k = 0; k < 2; ++k) {
@@ -593,7 +601,7 @@ struct Plant final : Bus, Firmware {
         if (stuck_now()) ok = false;
         else {const BusFault f = fault_now(0x55); if (f == BusFault::nak || f == BusFault::timeout) ok = false;}
       }
-      if (ok) {gauge_fail_run[k] = 0; gv[k] = {true, int32_t(vnode_mv), int32_t(ipk_ma[k]), int32_t(pk[k].soc * 100 + 0.5), int32_t(pk[k].temp_c * 10)};}
+      if (ok) {gauge_fail_run[k] = 0; gv[k] = {true, int32_t(vnode_mv), seen(k), int32_t(pk[k].soc * 100 + 0.5), int32_t(pk[k].temp_c * 10)};}
       else if (++gauge_fail_run[k] >= 3) gv[k].valid = false;
     }
   }

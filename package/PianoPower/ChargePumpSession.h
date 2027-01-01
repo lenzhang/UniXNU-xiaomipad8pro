@@ -142,6 +142,11 @@ typedef struct {
     int16_t t_skin_dc;
 } PianoCpSys;
 
+/* the system's load beside the cells (W-558), in regulation steps of 0.7 s: what was given is held for the gauges' delay, and a load counts
+ * once it lasted 10 s (when it ends, what was given for it goes into the cells for up to 4 s: that stays rare) */
+#define PIANO_CPS_GAVE_STEPS 4
+#define PIANO_CPS_LOAD_STEPS 14
+
 typedef struct {
     uint8_t state;
     uint32_t attach_seq;
@@ -174,6 +179,9 @@ typedef struct {
     PianoSkinStage skin_stage;
     uint8_t parallel_done;
     uint8_t limit;           /* PIANO_CPS_LIMIT_*: what sets ibat_target_ma now */
+    uint32_t gave_ma[PIANO_CPS_GAVE_STEPS], short_ma[PIANO_CPS_LOAD_STEPS];   /* the last regulation steps, newest first: battery-side mA given, and of that not seen in the cells */
+    uint32_t heat_ma;        /* the lowest limit a temperature sets now (skin, a pack's own row), in force or not */
+    uint32_t load_ma;        /* the system's load the pump's target carries on top of the cells' (W-558) */
     uint64_t boost_ms, decrease_ms;
     uint8_t hot_hold;        /* 55 degC reached: no pump until below 53, as stock's charging stop */
     uint8_t warm_full;       /* the cells are at the warm row's 4060 mV: no pump until that row ends (below 46 degC) */

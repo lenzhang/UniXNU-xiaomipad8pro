@@ -377,6 +377,89 @@ static void buck_beside_pump() {
   }
 }
 
+// W-558: the battery's rows are about the cells. What the tablet itself takes comes on top at the input, as far as the source and the pump
+// go. The gauges follow a second late, as on tablet 1, and read 30 mA of noise.
+struct Lag {double tau_ms = 1000, noise_ma = 30, scale_b = 1;};
+struct Mean {
+  double in_w = 0, in_ma = 0, cells = 0, buck = 0, pump = 0, top = 0, pack = 0, mv = 0;
+  uint64_t over_ms = 0, run_ms = 0;   // above the row by more than 150 mA: in all, and the longest at a time
+  double rows = 0;                    // the row in force, averaged
+  uint32_t row = 0, load = 0, turns = 0;
+  std::string limit;
+};
+static Mean beside(double soc, double ocv_add_mv, double load_w, uint32_t from, uint32_t to, const Lag &lag = {}, const std::function<void(Plant &, uint64_t)> &each = {}) {
+  Run r;
+  Plant &p = r.p;
+  tablet1(r, soc, ocv_add_mv);
+  p.cfg.sys_mw = load_w * 1000;
+  p.gauge_tau_ms = lag.tau_ms; p.gauge_noise_ma = lag.noise_ma; p.gauge_scale[1] = lag.scale_b;
+  Mean m;
+  unsigned n = 0;
+  uint64_t run = 0;
+  uint32_t ask = 0;
+  int dir = 0;
+  r.events = [&](Run &, uint64_t t) {
+    if (t == 1000) p.attach();
+    if (each) each(p, t);
+    const uint32_t mv = r.real->st.req_mv;
+    if (t >= from && ask && mv != ask) {const int d = mv > ask ? 1 : -1; if (dir && d != dir) ++m.turns; dir = d;}
+    ask = mv;
+    if (t < from || t >= to) return;
+    const double cells = p.ipk_ma[0] + p.ipk_ma[1];
+    m.in_w += p.vbus_mv * p.ibus_ma / 1e6; m.in_ma += p.ibus_ma; m.cells += cells; m.buck += p.buck_in_ma; m.pump += p.cp_ibus_ma; m.rows += r.real->st.ibat_target_ma; ++n;
+    m.top = std::max(m.top, cells); m.pack = std::max({m.pack, p.ipk_ma[0], p.ipk_ma[1]}); m.load = std::max(m.load, r.real->st.load_ma);
+    if (cells > r.real->st.ibat_target_ma + 150.0) {m.over_ms += p.cfg.dt_ms; run += p.cfg.dt_ms;} else run = 0;
+    m.run_ms = std::max(m.run_ms, run);
+  };
+  const Stats s = r.go(to);
+  m.in_w /= n; m.in_ma /= n; m.cells /= n; m.buck /= n; m.pump /= n; m.rows /= n;
+  m.mv = p.vnode_mv; m.row = r.real->st.ibat_target_ma; m.limit = piano_cp_limit_name(r.real->st.limit);
+  CHECK(!s.violations && r.real->st.sessions == 1 && r.real->st.state >= PIANO_CPS_CC && r.real->st.state <= PIANO_CPS_CV, "%s (state %u, %u sessions)",
+        s.v.empty() ? "" : s.v[0].c_str(), r.real->st.state, r.real->st.sessions);
+  return m;
+}
+static void load_beside_cells() {
+  const struct {const char *name; double soc, add, least2, least12;} at[] = {{"48 %", 0.48, 0, 9000, 7500}, {"70 %", 0.70, 180, 8550, 7600}, {"89 %", 0.89, 140, 6400, 6800}};
+  for (const auto &a : at) {
+    for (const double w : {2.0, 12.0}) {
+      const Mean m = beside(a.soc, a.add, w, 40000, 70000);
+      std::printf("  %s, %2.0f W taken by the tablet: %4.1f W in (%4.0f mA: pump %4.0f, buck %4.0f), %4.0f mA into the cells, row %5.0f (%s), cells at %.0f mV, %u turns\n",
+                  a.name, w, m.in_w, m.in_ma, m.pump, m.buck, m.cells, m.rows, m.limit.c_str(), m.mv, m.turns);
+      CHECK(m.cells >= (w < 5 ? a.least2 : a.least12) && m.cells <= m.rows && m.run_ms <= 1500, "%s, %.0f W: %.0f mA, row %.0f, %llu ms over it",
+            a.name, w, m.cells, m.rows, (unsigned long long)m.run_ms);
+    }
+  }
+  // The load ends at once. What was asked for it goes into the cells until the gauges show that and the next steps cut: with the gauges of
+  // the tablet 4 s, under 1 A, and never more than pump and buck can give together.
+  for (const double tau : {0.0, 1000.0, 3000.0}) {
+    for (const auto &a : at) {
+      const Mean m = beside(a.soc, a.add, 12, 40000, 65000, {tau, 30, 1}, [](Plant &p, uint64_t t) {if (t == 45000) p.cfg.sys_mw = 1000;});
+      std::printf("  %s, 12 W end, gauges %.0f s late: at most %5.0f mA, %4.0f in one pack, above the row of %u for %llu ms\n", a.name, tau / 1000, m.top, m.pack, m.row, (unsigned long long)m.run_ms);
+      CHECK(m.top <= 2.0 * PIANO_CPS_STAGE_IBUS_MA + 3000 && m.pack <= 5400 && m.run_ms <= (tau > 1000 ? 9000u : 4500u), "%s, gauges %.0f ms late: %.0f mA, %llu ms", a.name, tau, m.top,
+            (unsigned long long)m.run_ms);
+      if (a.soc == 0.70) CHECK(m.top <= 9040 + 1000, "%.0f mA", m.top);
+    }
+  }
+  // A load that comes and goes: only what stays for ten seconds is asked for. What the gauges average stays under the row.
+  std::mt19937 rng(7);
+  uint64_t next = 0;
+  for (const unsigned half : {700u, 1500u, 2500u, 4000u, 8000u, 0u}) {
+    const Mean m = beside(0.70, 180, 2, 40000, 100000, {}, [&, half](Plant &p, uint64_t t) {
+      if (half) p.cfg.sys_mw = t / half % 2 ? 12000 : 2000;
+      else if (t >= next) {p.cfg.sys_mw = std::uniform_real_distribution<double>(2000, 12000)(rng); next = t + std::uniform_int_distribution<unsigned>(300, 3000)(rng);}
+    });
+    std::printf("  70 %%, 2 and 12 W %s%4u ms: %4.0f mA into the cells, at most %4.0f, above the row %2.0f %% of the time, %llu ms at a time, load at most %u\n", half ? "every " : "at random ", half, m.cells,
+                m.top, m.over_ms / 600.0, (unsigned long long)m.run_ms, m.load);
+    CHECK(m.cells <= 8700 && m.top <= 9700 && m.run_ms <= 3000 && (half < 2500 || !m.over_ms), "%u ms: %.0f mA, at most %.0f", half, m.cells, m.top);
+  }
+  // One gauge that reads low, and noise: not load.
+  for (const Lag &lag : {Lag{1000, 30, 0.9}, Lag{1000, 30, 0.7}, Lag{1000, 30, 0.4}, Lag{1000, 30, 0}, Lag{1000, 300, 1}}) {
+    const Mean m = beside(0.70, 180, 2, 40000, 70000, lag);
+    std::printf("  70 %%, noise %.0f mA, pack B's gauge at %3.0f %%: %4.0f mA into the cells, load at most %u\n", lag.noise_ma, lag.scale_b * 100, m.cells, m.load);
+    CHECK(m.top <= 9040 && m.load <= 700, "%.0f mA, load %u", m.top, m.load);
+  }
+}
+
 int main(int argc, char **argv) {
   unsigned fuzz_n = argc > 1 ? unsigned(std::atoi(argv[1])) : 10000;
   PianoMca codec{};
@@ -384,6 +467,7 @@ int main(int argc, char **argv) {
   plant_tests();
   line_bus_tests();
   buck_beside_pump();
+  load_beside_cells();
   if (std::getenv("CPSIM_BESIDE")) return failures != 0;
   const auto list = scenarios();
   unsigned pass = 0;

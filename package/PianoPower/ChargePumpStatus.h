@@ -39,7 +39,9 @@ inline void pumpStatusText(char *buf, size_t cap, const PumpStatus &v, const Pia
       v.authenticated ? "yes" : "no", owns ? "pump" : v.rung);
   put(" ask=%umV/%umA bus=%dmV/%dmA buck=%dmA", s.req_mv, s.req_ma, adc ? d.adc.vbus_mv : y.vbus_mv, adc ? d.adc.ibus_ma : 0,
       v.buckMa);
-  if (owns) put(" want=%umA/%umA by=%s chgr=%d", s.ibat_target_ma, s.ibus_target_ma, piano_cp_limit_name(s.limit), v.chgrState);
+  // the cells' current and the pump's input for it, and the system's load that input carries on top (W-558)
+  if (owns) put(" want=%umA/%umA load=%umA by=%s chgr=%d", s.ibat_target_ma, s.ibus_target_ma, s.load_ma, piano_cp_limit_name(s.limit),
+                v.chgrState);
   put(" batt=%dmA cell=%d-%dmV tbat=%d tconn=%d tskin=%d tdie=%d", v.battMa, v.cellMinMv, v.cellMaxMv, v.battWarmDc, v.connDc,
       v.skinDc, adc ? d.adc.tdie_dc : 0);
   put(" sessions=%u carried=%u errors=%u last=%s exits=", s.sessions, s.carried, s.total_errors, piano_cp_exit_name(s.exit_reason));
