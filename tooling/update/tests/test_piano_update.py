@@ -476,8 +476,14 @@ class Round(unittest.TestCase):
             staging='/private/var/piano/userland', tar_sha=sha((made / 'userland-update.tar').read_bytes())))
         return made
 
-    def start(self, made, archive=True, lock=0, **more):
-        """A start into the kernel of kit MADE, while the boot job (install.sh --boot) has the install lock for LOCK seconds more."""
+    def boot_job(self):
+        """install.sh --boot, which PianoHelper runs at each start."""
+        env = {**os.environ, 'PATH': f"{self.root / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin", 'PAD': str(self.root),
+               'PIANO_USERLAND_ROOT': str(self.mac), 'PIANO_USERLAND_NOCHOWN': '1'}
+        return subprocess.run(['sh', self.piano / 'userland/install.sh', '--boot'], env=env, capture_output=True).returncode
+
+    def start(self, made, archive=True, lock=0, then='', **more):
+        """A start into the kernel of kit MADE, while another installer has the install lock for LOCK seconds more and does THEN last."""
         home = self.home / made.name
         if archive:
             home.mkdir(exist_ok=True)
@@ -495,7 +501,7 @@ class Round(unittest.TestCase):
         if lock:
             held = self.root / 'held'
             held.unlink(missing_ok=True)
-            job = subprocess.Popen(['/usr/bin/lockf', '-k', self.db / 'install.lock', 'sh', '-c', f'touch "{held}"; sleep {lock}'])
+            job = subprocess.Popen(['/usr/bin/lockf', '-k', self.db / 'install.lock', 'sh', '-c', f'touch "{held}"; sleep {lock}; {then}'])
             while not held.exists():
                 time.sleep(0.02)
         code, said = self.tool('boot', PIANO_USERLAND_NOCHOWN='1', **more)
@@ -585,13 +591,42 @@ class Round(unittest.TestCase):
         self.start(b)
         self.assertEqual((self.piano / 'userland/SHA256SUMS').read_bytes(), (b / 'userland/SHA256SUMS').read_bytes())
         self.assertIn('/usr/local/bin/fixture: symbolic link in destination directory', self.text())
-        self.start(b, archive=False)                                    # install.sh --boot has completed it
+        self.assertEqual(self.boot_job(), 1)                            # the next start cannot do it either
+        self.start(b, archive=False)
+        self.assertIn('/usr/local/bin/fixture: symbolic link in destination directory', self.text())
+        local.unlink()
+        local.with_name('kept').rename(local)
+        self.assertEqual(self.boot_job(), 0)                            # now it can
+        self.start(b, archive=False)
         self.assertEqual(self.text(), 'done')
+
+    def test_a_boot_job_that_hangs_with_the_lock_does_not_stop_the_start(self):
+        a, b = self.kit('A', 'A'), self.kit('B', 'B')
+        self.start(a)
+        self.start(b)
+        (self.root / 'guard').write_text('82')
+        self.start(a, archive=False, lock=5, then=f'cp "{self.root}/guard" "{self.root}/guard-then"', PIANO_USERLAND_LOCK_WAIT='0')
+        self.assertEqual((self.root / 'guard-then').read_text().strip(), '0')       # cleared while the lock was still held
+        self.assertIn('another install', self.text())
+
+    def test_the_ok_of_an_earlier_installer_is_not_ours(self):
+        a, b = self.kit('A', 'A'), self.kit('B', 'B')
+        self.start(a)
+        self.start(b)
+        local = self.mac / 'usr/local/bin'
+        local.rename(local.with_name('kept'))
+        local.symlink_to('kept')
+        log = self.db / 'live.log'                                      # it ends after change has emptied the log
+        self.start(a, archive=False, lock=0.1, then=f'while [ -s "{log}" ]; do sleep 0.05; done; sleep 1; '
+                   f'{{ printf "%04000d\\n" 0; echo "piano-userland: --live done: ok"; }} >> "{log}"')
+        self.assertIn('/usr/local/bin/fixture: symbolic link in destination directory', self.text())
+        self.assertNotIn('--live done: ok', log.read_text())
 
 
 class Serve(Round):
     test_back_to_the_version_before_while_the_boot_job_still_installs = test_a_way_back_that_was_cut_goes_on_at_the_next_start = None
     test_a_damaged_stage_before_this_one = test_a_failed_live_installation_says_why = None
+    test_a_boot_job_that_hangs_with_the_lock_does_not_stop_the_start = test_the_ok_of_an_earlier_installer_is_not_ours = None
     test_update_confirm_and_back = test_a_version_that_hangs = test_a_version_that_hangs_after_its_userland = None
     test_a_userland_changed_on_shared_is_not_installed = test_nothing_to_do_and_no_way_to_ask = None
     test_the_programs_of_a_release_the_installer_put_in_place = None

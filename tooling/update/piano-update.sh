@@ -589,6 +589,7 @@ go_back() {
   (
     exec 9>> "$STATE/install.lock"
     /usr/bin/lockf -s -t "${PIANO_USERLAND_LOCK_WAIT:-300}" 9 || { echo "another install did not give $STATE/install.lock free"; exit 1; }
+    : > "$STATE/live.log"           # an installer that had the lock until now may have written here
     (cd "$P/userland.prev" && shasum -a 256 -c -s SHA256SUMS) || { echo "$P/userland.prev is damaged"; exit 1; }
     rm -f "$P/userland.prev/manifest.packs.tsv"     # a pack may not be trusted by this kernel
     if [ -d "$P/userland" ]; then   # renameatx_np with RENAME_SWAP, as in install.sh: at no moment is there no stage
@@ -632,18 +633,25 @@ live_ready() {  # both stages are full manifests, startup layout did not ask for
 change() {      # change VERSION STAGE [LIVE_OK]: make STAGE the installed userland; restart only when a reboot-only file changed
   trap '' TERM HUP                        # install.sh --live may refresh this task via SIGUSR1 before releasing install.lock
   : > "$STATE/live.log"                   # of this installation, and not of the one before
+  failed=
   if [ "$(stage "$P/userland.prev")" != "$2" ] || ! go_back; then
-    said=$(apply "$1" 2>&1) || echo "${said:-apply-update.sh failed without a word}" >> "$STATE/live.log"
+    if said=$(apply "$1" 2>&1); then      # the installer runs on by itself and holds the lock
+      lockf -k -s -t "${PIANO_USERLAND_LOCK_WAIT:-300}" "$STATE/install.lock" true ||
+        echo 'the installer did not come to its end in time' >> "$STATE/live.log"
+    else
+      failed=1
+      echo "${said:-apply-update.sh failed without a word}" >> "$STATE/live.log"
+    fi
     [ -z "$said" ] || echo "$said"
   fi
-  lockf -k "$STATE/install.lock" true     # the installer runs on by itself and holds this
   if [ "$(stage "$P/userland")" != "$2" ]; then
     log "the userland of $1 could not be installed: $(why)"
     result "the programs of $1 could not be installed: $(why)"
     return 1
   fi
-  if grep -q -- '--live done: ok' "$STATE/live.log"; then cured
-  else      # as after a cut: install.sh --boot completes it at the next start
+  if [ -z "$failed" ] && grep -q -- '--live done: ok' "$STATE/live.log"; then cured
+  else      # as after a cut: install.sh --boot completes it at the next start, and says so in a new last.txt
+    rm -f "$STATE/last.txt"
     log "the userland of $1 is in place, its live installation failed: $(why)"
     result "the programs of $1 are in place, but not everything went well; the next start completes it: $(why)"
   fi
@@ -769,8 +777,9 @@ boot() {
     if [ "$applied_live" = 1 ]; then
       log "$version is healthy (applied live without restart)"
     else
-      cured
       log "$version is healthy"
+      lockf -k -s -t "${PIANO_USERLAND_LOCK_WAIT:-300}" "$STATE/install.lock" true    # install.sh --boot of this start
+      if grep -q -- '--boot done: ok' "$STATE/last.txt" 2>/dev/null; then cured; fi
     fi
   fi
   driver_restart
