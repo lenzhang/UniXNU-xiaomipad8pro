@@ -10,16 +10,34 @@ struct PianoPenState: Equatable {
   var connected = false      // PianoPenReports has the pen's reports
   var battery: Int? = nil    // per cent, which the charger reads while the pen lies on it
 
+  var refused = false        // macOS has a pen of Xiaomi's connected, and the pen driver did not take it
+
   var numbersMissing = false // the touch driver runs without the numbers of this tablet's panel: no pen can write
 
   static func read() -> PianoPenState {
     var state = readPen()
+    state.refused = !state.connected && penIsConnected()
     let touch = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoTouch"))
     guard touch != 0 else { return state }
     defer { IOObjectRelease(touch) }
     // The driver has the property only with the numbers (PianoTouch::publishPen).
     state.numbersMissing = IORegistryEntryCreateCFProperty(touch, "PianoPenScan" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() == nil
     return state
+  }
+
+  /// A HID device of a pen, by the driver's own rule or by its name (PenKind.h, PenPair.h; piano-pen-pair looks the same way).
+  private static func penIsConnected() -> Bool {
+    var devices: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &devices) == KERN_SUCCESS else { return false }
+    defer { IOObjectRelease(devices) }
+    while case let device = IOIteratorNext(devices), device != 0 {
+      defer { IOObjectRelease(device) }
+      func value(_ key: String) -> Any? { IORegistryEntryCreateCFProperty(device, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() }
+      let vendor = value("VendorID") as? Int ?? 0, product = value("ProductID") as? Int ?? 0
+      let map = [UInt8](value("ReportDescriptor") as? Data ?? Data())
+      if penAccepted(UInt32(truncatingIfNeeded: vendor), UInt32(truncatingIfNeeded: product), map, map.count) || penNamed(value("Product") as? String ?? "") { return true }
+    }
+    return false
   }
 
   private static func readPen() -> PianoPenState {
@@ -56,26 +74,33 @@ final class PianoPenModel {
 
   func refresh() {
     let now = read()
-    if now.connected && !defaults.bool(forKey: Self.known) { defaults.set(true, forKey: Self.known) }
+    if now.connected || now.refused { remember() }
     if now.connected && !pairing { step = nil }
     if state != now { state = now }
   }
 
+  private func remember() { if !known { defaults.set(true, forKey: Self.known) } }
+  private var known: Bool { defaults.bool(forKey: Self.known) }
+
+  /// What the button does: macOS's own pairing with this pen may be there already.
+  var verb: String { known ? PianoL10n.s(en: "Pair again", zh: "重新配对") : PianoL10n.s(en: "Pair", zh: "配对") }
+
   var note: String {
     if let step { return step.text }
+    if state.refused { return PianoPenText(penResult(kEndDriver).text).text }
     if state.numbersMissing {
       return PianoL10n.s(en: "The pen cannot write: the numbers of this tablet's screen are missing. Install the update again; if this stays, please report it",
                          zh: "笔还不能书写：缺少这块屏幕的参数。请重新安装一次更新；如果还是这样，请反馈")
     }
     let charge = state.battery.map { PianoL10n.s(en: ", battery \($0)%", zh: "，电量 \($0)%") } ?? ""
     if state.connected { return PianoL10n.s(en: "Connected", zh: "已连接") + charge }
-    if defaults.bool(forKey: Self.known) {
+    if known {
       return PianoL10n.s(en: "Paired, not connected", zh: "已配对，没有连接") + charge + PianoL10n.s(en: ". Press a side button; if that does not help, pair again", zh: "。按一下笔的侧键；没有反应就重新配对")
     }
     return PianoL10n.s(en: "Not paired", zh: "未配对") + charge
   }
 
-  /// The one button: Pair, and Cancel while it runs. A connected pen needs none.
+  /// The one button: Pair, and Cancel while it runs. A pen macOS has connected needs none.
   func press() {
     if let process { process.terminate(); return }
     let p = Process(), input = Pipe(), output = Pipe()
@@ -121,6 +146,7 @@ final class PianoPenModel {
         if String(cString: r.name) == name { step = [kEndDone, kEndCancelled].contains(PenEnd(i)) ? nil : PianoPenText(r.text) }
       }
     }
+    if line.contains(" pairing: bonded") { remember() }
     refresh()
   }
 
@@ -138,10 +164,10 @@ struct PianoPenGroup: View {
   let pen: PianoPenModel
 
   var body: some View {
-    PianoGroup(footer: PianoL10n.s(en: "For the Xiaomi Focus Pen (M80p). Pairing it here may end its pairing with another system.", zh: "用于小米焦点触控笔（M80p）。在这里配对后，它和另一个系统的配对可能会失效。")) {
+    PianoGroup(footer: PianoL10n.s(en: "For the Xiaomi Focus Pen and Focus Pen Pro. Pairing it here may end its pairing with another system.", zh: "用于小米焦点触控笔和焦点触控笔 Pro。在这里配对后，它和另一个系统的配对可能会失效。")) {
       PianoRowLabel(title: PianoL10n.s(en: "Stylus", zh: "触控笔"), note: pen.note) {
         if pen.pairing { PianoPill(id: "settings.pen.cancel", title: PianoL10n.s(en: "Cancel", zh: "取消")) { pen.press() } }
-        else if !pen.state.connected { PianoPill(id: "settings.pen.pair", title: PianoL10n.s(en: "Pair", zh: "配对"), primary: true) { pen.press() } }
+        else if !pen.state.connected && !pen.state.refused { PianoPill(id: "settings.pen.pair", title: pen.verb, primary: true) { pen.press() } }
       }
     }
   }

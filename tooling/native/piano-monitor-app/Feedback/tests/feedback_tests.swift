@@ -52,9 +52,16 @@ final class FakeTablet: @unchecked Sendable {
   func run(_ tool: String, _ arguments: [String]) -> String {
     lock.withLock { commands.append([tool] + arguments) }
     return tool.hasSuffix("log") ? "kernel: PianoWifi joined ssid=\"Lab Wi-Fi 5G\" from 198.51.100.7 on Xiaomi-Pad-8-Pro-3fa9 (3FA9)\n"
-      : tool.hasSuffix("ps") ? "  PID  PPID STAT %CPU %MEM RSS ELAPSED COMM\n  1 0 Ss 0.0 0.1 1000 01:00 /Users/zhangsan/bin/tool\n" : ""  // privacy-scan: ok (made up)
+      : tool.hasSuffix("ps") ? "  PID  PPID STAT %CPU %MEM RSS ELAPSED COMM\n  1 0 Ss 0.0 0.1 1000 01:00 /Users/zhangsan/bin/tool\n"
+      : tool.hasSuffix("piano-pen-pair") && arguments == ["status"] ? kPenHid + "\n" : ""  // privacy-scan: ok (made up)
   }
 }
+
+/// What piano-pen-pair status says with a Focus Pen Pro connected: its report map is 137 bytes of hex on one line.
+let kPenHid = "hid: vid=0x0022 pid=0x5081 kind=\"Focus Pen Pro (P81c)\" driver_takes_it=1 transport=Bluetooth Low Energy max_input=21 report_map_bytes=137 report_map=" +
+  "05010902a1010901a1008501050919012908150025019508750181020501093009311580257f75089502810609381580257f750895018106c0c0052009200903a1" +
+  "018506150026ff00750895148102c005010906a10185020507194b296e154b256e750895018100c00957a101850515002600407510950409578106150025ff7508950609578106c0"
+let kPenState = "connected=1 model=3 scan=3 allowed=1 service=1 scan_failed=0 r0=0 r1=0 r2=4 r5=812 force_refused=0 force_hardest=16383 force_gap_ms=71 penframes=640 kind=\"Focus Pen Pro (P81c)\""
 
 @main
 struct FeedbackTests {
@@ -257,6 +264,7 @@ struct FeedbackTests {
     tablet[PianoPictureLog.trace] = flips(1...3)
     let start = await withCheckedContinuation { (done: CheckedContinuation<Date, Never>) in recorder.startRepro { done.resume(returning: $0) } }
     tablet["machdep.piano_gpu_recovery"] = "recoveries 2 replays 0"
+    tablet["machdep.piano_touch_pen"] = kPenState
     for (file, proc) in [("PianoTouchKeyboard-01.ips", "PianoTouchKeyboard"), ("renamed.ips", "SCIM")] {
       try makeIps(proc: proc, type: "EXC_CRASH", signal: "SIGABRT", image: proc, symbol: "privateInput")
         .write(to: sources.reports[0].appendingPathComponent(file), atomically: true, encoding: .utf8)
@@ -296,6 +304,8 @@ struct FeedbackTests {
     check(files["last-console.txt"]!.contains("link failed"), "keyboard hardware diagnostics stay")
     check(files["sysctls.txt"]!.contains("=== piano-menu ===\n" + kMenuInput + "\n"), "the start menu's touch and keyboard result is in the bundle, whole")
     check(files["sysctls.txt"]!.contains("=== PianoTorch ===\n" + kTorch + "\n"), "the flashlight's state and survey are in the bundle, whole")
+    check(files["pen-pair.txt"]!.hasPrefix(kPenHid + "\n2026-12-31T20:00:00.000+0800 [1] end: result=no-pen"), "the connected pen's identity and report map, whole, then its pairings: \(files["pen-pair.txt"]!)")
+    check(files["sysctls.txt"]!.contains(kPenState), "what the pen sent and the panel saw")
     check(files["sysctls.txt"]!.contains(kCoverAuthState), "the cover's authentication state is in the bundle, whole")
     check(PianoLogRecorder.logPredicate.contains("/Input Methods/"), "exclude third-party input method processes")
     // W-510: the display drivers' lines, without the two lines per frame that would fill a recording's log.
@@ -326,7 +336,7 @@ struct FeedbackTests {
 
     // AGENTS.md: a stack tool can panic the tablet.
     for command in tablet.ran {
-      check(["/bin/ps", "/usr/bin/vm_stat", "/usr/bin/log"].contains(command[0]), "ran \(command[0])")
+      check(["/bin/ps", "/usr/bin/vm_stat", "/usr/bin/log"].contains(command[0]) || command == ["/usr/local/bin/piano-pen-pair", "status"], "ran \(command)")
       check(command[0] != "/bin/ps" || command.contains { $0.hasSuffix(",comm") }, "ps without arguments of the programs")
     }
   }

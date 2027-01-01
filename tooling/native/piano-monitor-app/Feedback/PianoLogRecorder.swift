@@ -36,7 +36,7 @@ struct PianoDiagSources {
                  URL(fileURLWithPath: "/Library/Logs/DiagnosticReports", isDirectory: true)]
   /// What the previous boot left (pstore): root reads it, so piano-state copies it here once a boot.
   var lastConsole = URL(fileURLWithPath: "/Library/Logs/PianoLastConsole.log")
-  /// The last pairings of the pen (tooling/native/piano-pen-pair): no address in it.
+  /// The last pairings and radio setups of the pen (tooling/native/piano-pen-pair): no address in it.
   var penPair = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/PianoPenPair.log")
   var sysctl: (String) -> String? = PianoDiagSources.readSysctl
   var menuInput: () -> String? = PianoDiagSources.readMenuInput
@@ -172,6 +172,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     "piano_bt_poll_state", "piano_bt_firmware",
     "piano_audio_spk_state", "piano_audio_mic_route_state", "piano_power_crit_state",
     "piano_power_charge", "piano_keyboard_auth",
+    "piano_touch_pen",
     "piano_sleep", "piano_sleep_sched", "piano_boot_guard", "piano_last_halt", "piano_mem",
   ].map { "machdep." + $0 }
   private static let systemSysctls = ["kern.version", "kern.osversion", "kern.osproductversion", "kern.bootargs", "hw.model"]
@@ -325,7 +326,8 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     }
     let console = Self.withoutInputLines(Self.tail(sources.lastConsole, 128 * 1024))
     add("last-console.txt", console)
-    add("pen-pair.txt", Self.tail(sources.penPair, 64 * 1024))
+    // Which pen is connected now, its HID report map and whether the driver took it; then the last pairings.
+    add("pen-pair.txt", sources.run("/usr/local/bin/piano-pen-pair", ["status"], 16 * 1024, 3) + Self.tail(sources.penPair, 64 * 1024))
     let events = (try? FileManager.default.contentsOfDirectory(at: sources.logs.appendingPathComponent("events"), includingPropertiesForKeys: nil)) ?? []
     for event in events.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) { add("events/" + event.lastPathComponent, Self.tail(event, 64 * 1024)) }
 

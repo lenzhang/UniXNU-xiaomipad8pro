@@ -559,9 +559,9 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
-          "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-osk/TouchKeys.h", "tooling/native/piano-unlock/NOTICE",
+          "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/PianoPinPad.h", "tooling/native/piano-osk/TouchKeys.h", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h", "package/PianoTouch/PenKind.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor"
 mode = "0755"
@@ -583,9 +583,9 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
-          "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-osk/TouchKeys.h", "tooling/native/piano-unlock/NOTICE",
+          "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/PianoPinPad.h", "tooling/native/piano-osk/TouchKeys.h", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h", "package/PianoTouch/PenKind.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/PkgInfo"
 mode = "0644"
@@ -602,9 +602,9 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
-          "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-osk/TouchKeys.h", "tooling/native/piano-unlock/NOTICE",
+          "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/PianoPinPad.h", "tooling/native/piano-osk/TouchKeys.h", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h", "package/PianoTouch/PenKind.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/_CodeSignature/CodeResources"
 mode = "0644"
@@ -669,9 +669,9 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
-          "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-osk/TouchKeys.h", "tooling/native/piano-unlock/NOTICE",
+          "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/PianoPinPad.h", "tooling/native/piano-osk/TouchKeys.h", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h", "package/PianoTouch/PenKind.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/Resources/VERSION"
 staged = "files/piano-monitor-app/Resources/VERSION"
@@ -689,9 +689,9 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/Onboarding/*.swift", "tooling/native/piano-monitor-app/FaceUnlock/*.swift",
           "tooling/native/piano-monitor-app/Feedback/*.swift", "tooling/feedback/endpoint",
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
-          "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-osk/TouchKeys.h", "tooling/native/piano-unlock/NOTICE",
+          "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/PianoPinPad.h", "tooling/native/piano-osk/TouchKeys.h", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h", "package/PianoTouch/PenKind.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/Resources/NOTICE"
 staged = "files/piano-monitor-app/Resources/NOTICE"
@@ -1223,6 +1223,13 @@ mode = "0644"
 trust = false
 
 [[unit.file]]
+source = "tooling/native/fastrpc/include/fastrpc_import.h"
+build = "copy"
+dest = "/usr/local/include/piano-fastrpc/fastrpc_import.h"
+mode = "0644"
+trust = false
+
+[[unit.file]]
 build = "script"
 command = ["bash", "tooling/native/fastrpc/build-fastrpc.sh", "out/fastrpc-stage/piano-fastrpc-hello", "hello"]
 output = "out/fastrpc-stage/piano-fastrpc-hello"
@@ -1270,25 +1277,13 @@ mode = "0644"
 
 [[unit]]
 name = "piano-diskarbitration"
-about = "macOS 27.3.1 DiskArbitration policy with fskitd disabled (W-402): turns off FSKit filesystem probing in FeatureFlags so diskarbitrationd uses /System/Library/Filesystems/*.fs, and disables false unreadable-disk popups on raw 4K UFS EFI/Shared LUNs"
+about = "DiskArbitration shows no unreadable-disk window for the tablet's own hidden partitions (W-402). FSKit, which mounts exFAT and FAT, keeps Apple's defaults (W-548)"
 default_on = true
 
 [[unit.file]]
 source = "tooling/userland/diskarbitration/com.apple.DiskArbitration.diskarbitrationd.plist"
 build = "copy"
 dest = "/Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist"
-mode = "0644"
-
-[[unit.file]]
-source = "tooling/userland/diskarbitration/DiskArbitration.plist"
-build = "copy"
-dest = "/Library/Preferences/FeatureFlags/Domain/DiskArbitration.plist"
-mode = "0644"
-
-[[unit.file]]
-source = "tooling/userland/diskarbitration/FSKit.plist"
-build = "copy"
-dest = "/Library/Preferences/FeatureFlags/Domain/FSKit.plist"
 mode = "0644"
 
 [[unit]]
