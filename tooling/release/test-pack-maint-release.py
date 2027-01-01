@@ -202,7 +202,7 @@ class Release(unittest.TestCase):
         self.assertEqual((self.dist / 'install.sh').stat().st_mode & 0o777, 0o755)
         self.assertEqual((self.dist / 'install.cmd').stat().st_mode & 0o777, 0o644)
         kexts = self.members('kexts')
-        self.assertEqual(sum(name.endswith('/objects.json') for name in kexts), 33)
+        self.assertEqual(sum(name.endswith('/objects.json') for name in kexts), 34)
         self.assertEqual(set(self.members('setup')), {'setup/' + name for name in (*maint.release_files.NAMES, *maint.release_files.RECIPE)})
         prebuilt.verify_clean_prebuilt(self.dist)
 
