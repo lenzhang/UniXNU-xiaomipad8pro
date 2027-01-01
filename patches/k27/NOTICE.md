@@ -115,6 +115,8 @@ POSSIBILITY OF SUCH DAMAGE.
 - 0211 Resolve virtual member function thunks in `OSMemberFunctionCast`. yzddmr6/onepluspad-2pro-macos [`5c7882b`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/5c7882b42bf1229ce285d9f3b685d128a2216b25), `kernel/patches/xnu-12377.121.6/local/libkern-resolve-virtual-thunks-in-OSMetaClassBase-_ptmf2ptf.patch` (APSL-2.0, 2026 yzddmr6 and contributors).
 - 0215 to 0221 and 0223, 16 KiB pages for 64-bit processes. yzddmr6/onepluspad-2pro-macos `6b9e2943`, `f30a19bc`, `039621fc`, `79329200`, `8b334281`, `8b97e744` and `e6a31a8b` (APSL-2.0, 2026 yzddmr6 and contributors). One row per file in [NOTICE-16k-pages-1228.md](NOTICE-16k-pages-1228.md).
 - 0227 The CPUs start one at a time. yzddmr6/onepluspad-2pro-macos [`d6047ce`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/d6047cebe0b1a6c67625f7049b8ea8469be66189), `patches/local/arm64-start-the-CPUs-one-at-a-time.patch` (APSL-2.0, 2026 yzddmr6 and contributors); the comment is ours.
+- 0231, shorter ways through the kernel. teyuu5757/Surface-X2-Hackintosh [`069e8fd`](https://github.com/teyuu5757/Surface-X2-Hackintosh/commit/069e8fd2950f99d469ee5ac67f26ace2b77c15e0), `kernel/patches/surface-desktop/` (APSL-2.0, 2026-2027 teyuu5757 and the Surface X2 Hackintosh contributors). The comments are ours.
+  - 0231: `0012-a-processor-that-waits-keeps-its-cache.patch`.
 
 yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
 

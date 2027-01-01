@@ -761,3 +761,13 @@ with `piano-cdsp=0` CX was off for 94.3 % and DDR for 95.6 % of a sleep of 300 s
 - [0230](0230-k27-what-of-ours-stays-voted-in-a-system-sleep.patch): the line `own:` of `machdep.piano_rpmh_tcs` (our clock votes, and
   which votes of ours stand asleep); an alarm whose second went by while it was written is set again;
   `machdep.piano_sleep_max_next` up to 3600 s; with `piano-sleep-shallow=N` a lost sleep does not bar `ss3` from the next boot. `tooling/k27/test-piano-suspend.py`.
+
+### Shorter ways through the kernel (0231)
+
+What [teyuu5757/Surface-X2-Hackintosh](https://github.com/teyuu5757/Surface-X2-Hackintosh) at `069e8fd` does in the kernel and this one
+did not, measured against its patches one by one in [kernel-paths.md](../../docs/kernel-paths.md). No switches. None of them changes
+which idle state a CPU takes, or when. Not run on a tablet yet. Host test: `tooling/k27/test-k27-surface-paths.py`; rows and a stress test
+for the tablet: [`tooling/benchmarks/smallwork`](../../tooling/benchmarks/smallwork/README.md).
+
+- [0231](0231-k27-an-idle-cpu-keeps-its-caches.patch): no clean of the data cache by set and way at each idle, and a large range for a
+  device is cleaned by address. The set/way loop read the geometry in the wrong format and never reached the other cluster.

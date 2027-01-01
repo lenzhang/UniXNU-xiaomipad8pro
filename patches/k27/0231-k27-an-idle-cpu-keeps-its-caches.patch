@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Fri, 1 Jan 2027 20:00:00 +0800
+Subject: [PATCH] k27 0231: an idle CPU keeps its caches
+
+SPDX-License-Identifier: APSL-2.0
+
+On a board that is not Apple's, cpu_idle() cleaned the data cache by set and
+way each time a CPU had nothing to do. That was for chips that lose their
+caches in WFI. These do not: WFI and the retention states of CPU_SUSPEND keep
+them, and for a power-down the PSCI firmware cleans them itself (DEN0022,
+CPU_SUSPEND: cache maintenance for a powered-down level is its work).
+
+The loop was wrong here too. It read CCSIDR_EL1 in the 32-bit format, and these
+cores use the 64-bit one (FEAT_CCIDX, k27 0126), so it stopped after the first
+set.
+
+The same loop stood in for a clean of a large range (c_bulksize_op: at least as
+large as the L2). By set and way a CPU reaches its own caches only, never those
+of the other cluster (ARM ARM, "Cache maintenance instructions ... by set/way"
+are not for coherency), so a large buffer for a device was hardly cleaned at
+all. A range is now always cleaned by address, to the point of coherency and
+over the whole inner shareable domain.
+
+Idle power: less work before the wait, the same wait. Nothing changes in which
+state is chosen or when.
+
+Memory order: nothing that runs on another CPU depended on the clean. All
+memory shared between CPUs is Normal Inner Shareable write-back (0165), which
+the hardware keeps coherent.
+
+From patches/surface-desktop/0012-a-processor-that-waits-keeps-its-cache.patch
+of teyuu5757/Surface-X2-Hackintosh, commit
+069e8fd2950f99d469ee5ac67f26ace2b77c15e0 (APSL-2.0, 2026 teyuu5757). Found in
+our own kernel first. They measured no gain from it alone; it is here for the
+devices' buffers and for the work it saves at each idle.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ osfmk/arm/cpuid.c | 9 +++++++++
+ osfmk/arm64/cpu.c | 7 ++++---
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+index 7501a3c..2fafb52 100644
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -593,6 +593,15 @@ do_cacheid(void)
+ 		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_dsize;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/*
++	 * piano (k27 0231): a large range is cleaned by address too, never "the whole cache" instead. That shortcut works by set and
++	 * way: it reaches the caches of the CPU it runs on and no other cluster's, and its loop reads the geometry in the 32-bit
++	 * format, which these cores do not use (FEAT_CCIDX, 0126), so it stopped after the first set.
++	 */
++	cpuid_cache_info_p->c_bulksize_op = 0;
++#endif
++
+ 	if (cpuid_cache_info_p->c_unified == 0) {
+ 		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
+ 		uint32_t i_linesz = 0, i_assoc = 0, i_numsets = 0;
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index d5d1769..c7ad0e2 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -623,9 +623,10 @@ cpu_idle(void)
+ #endif /* CONFIG_CPU_COUNTERS */
+ 
+ 	if (wfi) {
+-#if !defined(APPLE_ARM64_ARCH_FAMILY)
+-		platform_cache_idle_enter();
+-#endif
++		/*
++		 * piano (k27 0231): no cache work here. The caches keep their contents in WFI and in every CPU_SUSPEND state we ask
++		 * for (all retention states; for a power-down the PSCI firmware cleans what is lost), and the other CPUs see them.
++		 */
+ 
+ #if HAS_MTE
+ 		/* Preserve MTE tag generator state across S2R and hibernation */
