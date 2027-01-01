@@ -207,7 +207,7 @@ final class PianoControlCenterStore: ObservableObject {
   var onSetIsland: ((Bool) -> Void)?
   var onCheckWirelessOTA: (() -> Void)?
   var onOpenTouchLock: ((String?) -> Void)?   // "pin" or "pattern": straight to its setup
-  var onOpenSettings: ((PianoSettingsSection?) -> Void)?   // nil: the page shown last
+  var onOpenSettings: ((PianoSettingsSection?, String?) -> Void)?   // the page, nil: the one shown last; the group on it to show
   var onOpenFeedback: (() -> Void)?
   var keepAwake: (isOn: () -> Bool, toggle: () -> Void)?   // Controls.m's, which its own menu bar item drives too
   var onDismissPopover: (() -> Void)?
@@ -532,9 +532,9 @@ final class PianoControlCenterStore: ObservableObject {
     onStateMutated?()
   }
 
-  func openSettings(_ section: PianoSettingsSection? = nil) {
+  func openSettings(_ section: PianoSettingsSection? = nil, at group: String? = nil) {
     onDismissPopover?()
-    onOpenSettings?(section)
+    onOpenSettings?(section, group)
   }
 
   func openFeedback() {

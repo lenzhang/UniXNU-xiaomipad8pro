@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// The users' QQ group on the page 更新与帮助. A group fills up: the one built in is replaced by the feedback server's answer
+// The users' QQ group on the page 帮助与关于. A group fills up: the one built in is replaced by the feedback server's answer
 // (GET /v1/community), which is kept, so that a new group needs no new version and the page needs no network.
 import CoreImage
 import Foundation

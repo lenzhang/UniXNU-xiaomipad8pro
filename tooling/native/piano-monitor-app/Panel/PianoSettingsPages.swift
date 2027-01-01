@@ -51,12 +51,41 @@ struct PianoTouchPage: View {
   }
 }
 
-// MARK: - 显示与手电筒
-
-struct PianoDisplayPage: View {
+/// Above the rows that the power service keeps: why they are grey, or why the last change was not made.
+struct PianoPowerServiceNote: View {
   @ObservedObject var store: PianoControlCenterStore
 
   var body: some View {
+    if !store.powerSettingsAvailable {
+      PianoNote(text: PianoL10n.s(en: "The power service does not answer: what is grey cannot be changed now. Restart the tablet and try again.", zh: "电源服务没有回应，灰色的设置现在改不了。请重启平板再试。"),
+                symbol: "exclamationmark.triangle.fill", color: .red)
+    } else if let error = store.powerSettingsError {
+      PianoNote(text: PianoL10n.s(en: "The last change was not made: \(error)", zh: "上一次改动没有生效：\(error)"), symbol: "exclamationmark.triangle.fill", color: .red)
+    }
+  }
+}
+
+// MARK: - 显示与手电筒
+
+struct PianoDisplayPage: View {
+  let model: PianoSettingsModel
+  @ObservedObject var store: PianoControlCenterStore
+
+  var body: some View {
+    PianoPowerServiceNote(store: store)
+    PianoGroup {
+      PianoSwitchRow(id: "tile.autoBrightness", title: PianoL10n.s(en: "Adjust the brightness by itself", zh: "自动调节亮度"),
+                     note: PianoL10n.s(en: "Follows the light around you; you can still change it yourself", zh: "跟随环境光；仍可随时手动调亮或调暗"),
+                     isOn: store.autoBrightnessOn, enabled: store.powerSettingsAvailable) { _ in store.toggleAutoBrightness() }
+      PianoLine()
+      PianoSwitchRow(id: "tile.autoRotate.row", title: PianoL10n.s(en: "Auto-rotate", zh: "自动旋转"),
+                     note: PianoL10n.s(en: "The picture turns with the tablet", zh: "画面跟着平板转"), isOn: store.autoRotateOn) { _ in store.toggleAutoRotate() }
+      PianoLine()
+      PianoLinkRow(id: "panel.lockSettings", title: PianoL10n.s(en: "When the display turns off and locks…", zh: "多久后关屏和锁定…"),
+                   note: PianoL10n.s(en: "Opens Lock Screen in System Settings", zh: "打开「系统设置」里的「锁屏」"), symbol: "arrow.up.forward") {
+        model.host?.open(URL(string: "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension")!)
+      }
+    }
     PianoGroup(header: PianoL10n.s(en: "Refresh rate", zh: "刷新率")) {
       ForEach(store.refreshPresets) { p in
         if p != store.refreshPresets.first { PianoLine() }
@@ -65,30 +94,24 @@ struct PianoDisplayPage: View {
     }
     switch store.rateLowered {
     case .pen:
-      PianoNote(text: PianoL10n.s(en: "120 Hz while the pen is in use: at 144 Hz the screen does not find it. 144 Hz comes back when the pen is put away",
-                                  zh: "用触控笔时为 120 Hz：144 Hz 下屏幕感应不到笔。把笔收好后恢复 144 Hz"))
+      PianoNote(text: PianoL10n.s(en: "120 Hz while the pen is in use; 144 Hz comes back when it is put away", zh: "用触控笔时为 120 Hz，把笔收好后恢复 144 Hz"))
     case .size:
       let now = Int(store.measuredRefreshHz.rounded()), chosen = store.refreshPreset.rawValue
-      PianoNote(text: PianoL10n.s(en: "\(now) Hz at this display size: it has too many pixels for \(chosen) Hz. \(chosen) Hz comes back when you choose a size with less space",
-                                  zh: "当前显示大小下为 \(now) Hz：像素太多，跑不到 \(chosen) Hz。改选空间小一些的显示大小后恢复 \(chosen) Hz"))
+      PianoNote(text: PianoL10n.s(en: "\(now) Hz at this display size; \(chosen) Hz comes back with a size that has less space",
+                                  zh: "当前显示大小下为 \(now) Hz，改选空间小一些的显示大小后恢复 \(chosen) Hz"))
     case .saver:
       let chosen = store.refreshPreset.rawValue
-      PianoNote(text: PianoL10n.s(en: "60 Hz in Low Power Mode, which saves the battery. \(chosen) Hz comes back when the mode is off",
-                                  zh: "低电量模式下为 60 Hz，更省电。关掉低电量模式后恢复 \(chosen) Hz"))
+      PianoNote(text: PianoL10n.s(en: "60 Hz in Low Power Mode; \(chosen) Hz comes back when the mode is off", zh: "低电量模式下为 60 Hz，关掉后恢复 \(chosen) Hz"))
     case nil: EmptyView()
     }
     if let problem = store.refreshProblem { PianoNote(text: problem, symbol: "exclamationmark.triangle.fill", color: PianoPanelColor.warning) }
-    PianoGroup {
-      PianoSwitchRow(id: "tile.autoRotate.row", title: PianoL10n.s(en: "Auto-rotate", zh: "自动旋转"),
-                     note: PianoL10n.s(en: "The picture turns with the tablet", zh: "画面跟着平板转"), isOn: store.autoRotateOn) { _ in store.toggleAutoRotate() }
-      PianoLine()
+    PianoGroup(footer: PianoL10n.s(en: "The island changes at the next restart. With it, full-screen apps leave a black strip at the top.",
+                                   zh: "灵动岛下次重启后生效；打开时，全屏应用在屏幕顶部会留一条黑边。")) {
       PianoSwitchRow(id: "tile.smoothFirst", title: PianoL10n.s(en: "Smoothness first", zh: "流畅优先"),
                      note: PianoL10n.s(en: "Windows lose their see-through effect; moving them gets smoother", zh: "关掉窗口的透明效果，拖动和切换更流畅"), isOn: store.smoothFirstOn) { _ in store.toggleSmoothFirst() }
-    }
-    PianoGroup(footer: PianoL10n.s(en: "Takes effect at the next restart. With the island on, full-screen apps leave a black strip at the top of the screen.",
-                                   zh: "下次重启后生效。打开灵动岛时，全屏应用在屏幕顶部会留一条黑边。")) {
+      PianoLine()
       PianoSwitchRow(id: "settings.island", title: PianoL10n.s(en: "Dynamic Island", zh: "灵动岛"),
-                     note: PianoL10n.s(en: "The black pill at the top of the screen: it shows what is playing, tap it for the controls", zh: "屏幕顶部的黑色胶囊：显示正在播放的内容，点一下就能控制播放"),
+                     note: PianoL10n.s(en: "Shows what is playing at the top of the screen; tap it for the controls", zh: "在屏幕顶部显示正在播放的内容，点一下就能控制"),
                      isOn: store.islandOn ?? store.islandShown, enabled: store.islandOn != nil && !store.islandBusy) { store.onSetIsland?($0) }
     }
     if let problem = store.islandProblem {
@@ -105,10 +128,11 @@ struct PianoDisplayPage: View {
       PianoLine()
       PianoChoiceRow(id: "torch.400", title: PianoL10n.s(en: "High", zh: "强光"), note: PianoL10n.s(en: "Gets warm, uses more power", zh: "会发热，更耗电"), chosen: store.torchChoiceMa == 400) { store.chooseTorchLevel(400) }
     }
+    .id("torch")
   }
 }
 
-// MARK: - 电量与性能
+// MARK: - 电池与性能
 
 struct PianoEnergyPage: View {
   let model: PianoSettingsModel
@@ -116,7 +140,17 @@ struct PianoEnergyPage: View {
 
   var body: some View {
     let r = store.reading
+    PianoPowerServiceNote(store: store)
     if let sentence = r.heatSentence { PianoNote(text: sentence, symbol: "thermometer.high", color: PianoPanelColor.warning) }
+    PianoGroup {
+      PianoSwitchRow(id: "tile.chargeLimit", title: PianoL10n.s(en: "Stop charging at 80%", zh: "充到 80% 就停"),
+                     note: PianoL10n.s(en: "Spares a battery that is on the charger for long; it starts again at 75%", zh: "长期接着充电器时保护电池；降到 75% 再继续充"),
+                     isOn: store.chargeLimitOn, enabled: store.chargeLimitAvailable) { _ in store.toggleChargeLimit() }
+      PianoLine()
+      PianoSwitchRow(id: "tile.deepSleep", title: PianoL10n.s(en: "Sleep soon after the display goes off", zh: "关屏后自动深睡"),
+                     note: PianoL10n.s(en: "On battery, after 15 seconds; not while sound plays or a download runs", zh: "用电池时，关屏 15 秒后睡眠；正在播放声音或下载时不睡"),
+                     isOn: store.autoDeepSleepOn, enabled: store.powerSettingsAvailable) { _ in store.toggleAutoDeepSleep() }
+    }
     PianoGroup(header: PianoL10n.s(en: "Power", zh: "用电"), footer: r.supplyText) { lines(r.power) }
     PianoGroup(header: PianoL10n.s(en: "Speed and warmth", zh: "速度和温度")) { lines(r.speed) }
     PianoGroup(header: PianoL10n.s(en: "The last 5 minutes", zh: "最近 5 分钟")) {
@@ -135,9 +169,6 @@ struct PianoEnergyPage: View {
       PianoLinkRow(id: "telemetry.copy", title: model.copied == "telemetry" ? PianoL10n.s(en: "Copied", zh: "已复制") : PianoL10n.s(en: "Copy these readings", zh: "复制这些数据"),
                    note: PianoL10n.s(en: "For a question or a report; without serial number, network name or address", zh: "提问或反馈时用；不含序列号、网络名称和地址"),
                    symbol: model.copied == "telemetry" ? "checkmark" : "doc.on.doc") { model.copy(diagnostics, as: "telemetry") }
-      PianoLine()
-      PianoLinkRow(id: "settings.toCover", title: PianoL10n.s(en: "Cover, power key and battery…", zh: "合盖、电源键与电池…"),
-                   note: PianoL10n.s(en: "Stop charging at 80%, sleep with the cover closed, what the power key does", zh: "充到 80% 就停、合盖后睡眠、电源键做什么")) { model.open(.cover) }
     }
   }
 
@@ -208,22 +239,16 @@ struct Sparkline: View {
   }
 }
 
-// MARK: - 合盖、电源键与电池
+// MARK: - 合盖与电源键
 
 struct PianoCoverPage: View {
-  let model: PianoSettingsModel
   @ObservedObject var store: PianoControlCenterStore
 
   var body: some View {
     let on = store.powerSettingsAvailable
-    if !on {
-      PianoNote(text: PianoL10n.s(en: "The power service does not answer, so nothing can be changed here now. Restart the tablet and try again.", zh: "电源服务没有回应，这里的设置现在改不了。请重启平板再试。"),
-                symbol: "exclamationmark.triangle.fill", color: .red)
-    } else if let error = store.powerSettingsError {
-      PianoNote(text: PianoL10n.s(en: "The last change was not made: \(error)", zh: "上一次改动没有生效：\(error)"), symbol: "exclamationmark.triangle.fill", color: .red)
-    }
+    PianoPowerServiceNote(store: store)
     PianoGroup(header: PianoL10n.s(en: "Closing the keyboard cover on battery", zh: "用电池时合上键盘盖"),
-               footer: PianoL10n.s(en: "On the charger macOS decides: it sleeps, or goes on working with an external display.", zh: "接着充电器时由 macOS 决定：睡眠；连着外接显示器则继续工作。")) {
+               footer: PianoL10n.s(en: "On the charger it sleeps too, unless an external display is connected.", zh: "接着充电器时也会睡眠；连着外接显示器则继续工作。")) {
       PianoChoiceRow(id: "panel.lid.sleep", title: PianoL10n.s(en: "Sleep", zh: "睡眠"), note: PianoL10n.s(en: "Saves the most power", zh: "最省电"),
                      chosen: store.lidSleepOnBattery, enabled: on) { store.onSetLidSleep?(true) }
       PianoLine()
@@ -235,25 +260,6 @@ struct PianoCoverPage: View {
       PianoChoiceRow(id: "panel.key.displayOff", title: PianoL10n.s(en: "Turn off the display and lock", zh: "关屏并锁定"), chosen: store.powerKeyDisplayOff, enabled: on) { store.onSetPowerKeyDisplayOff?(true) }
       PianoLine()
       PianoChoiceRow(id: "panel.key.sleep", title: PianoL10n.s(en: "Sleep", zh: "睡眠"), chosen: !store.powerKeyDisplayOff, enabled: on) { store.onSetPowerKeyDisplayOff?(false) }
-    }
-    PianoGroup(header: PianoL10n.s(en: "Battery", zh: "电池")) {
-      PianoSwitchRow(id: "tile.chargeLimit", title: PianoL10n.s(en: "Stop charging at 80%", zh: "充到 80% 就停"),
-                     note: PianoL10n.s(en: "Spares a battery that is on the charger for long; charging starts again at 75%", zh: "长期接着充电器时保护电池；降到 75% 再继续充"),
-                     isOn: store.chargeLimitOn, enabled: store.chargeLimitAvailable) { _ in store.toggleChargeLimit() }
-      PianoLine()
-      PianoSwitchRow(id: "tile.deepSleep", title: PianoL10n.s(en: "Sleep soon after the display goes off", zh: "关屏后自动深睡"),
-                     note: PianoL10n.s(en: "On battery only, after 15 seconds; not while sound plays or a download runs", zh: "只在用电池时：关屏 15 秒后睡眠；正在播放声音或下载时不睡"),
-                     isOn: store.autoDeepSleepOn, enabled: on) { _ in store.toggleAutoDeepSleep() }
-    }
-    PianoGroup(header: PianoL10n.s(en: "Display", zh: "屏幕")) {
-      PianoSwitchRow(id: "tile.autoBrightness", title: PianoL10n.s(en: "Adjust the brightness by itself", zh: "自动调节亮度"),
-                     note: PianoL10n.s(en: "Follows the light around you; the keys and the slider still change it", zh: "跟随环境光；亮度键和滑块仍可随时调亮或调暗"),
-                     isOn: store.autoBrightnessOn, enabled: on) { _ in store.toggleAutoBrightness() }
-      PianoLine()
-      PianoLinkRow(id: "panel.lockSettings", title: PianoL10n.s(en: "When the display turns off and locks…", zh: "多久后关屏和锁定…"),
-                   note: PianoL10n.s(en: "Opens Lock Screen in System Settings", zh: "打开「系统设置」里的「锁屏」"), symbol: "arrow.up.forward") {
-        model.host?.open(URL(string: "x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension")!)
-      }
     }
   }
 }
@@ -284,8 +290,8 @@ struct PianoBootPage: View {
         }
       }
       PianoNote(text: PianoL10n.s(
-        en: "Back to macOS: restart the other system. The start menu waits 3 seconds: choose macOS there. If macOS is the default, it starts by itself.",
-        zh: "怎么回到 macOS：在另一个系统里选「重启」。启动菜单会停 3 秒，在那里点 macOS；如果默认就是 macOS，不用点也会自己进来。"), symbol: "arrow.uturn.backward.circle")
+        en: "Back to macOS: restart the other system and choose macOS within 3 seconds in the start menu.",
+        zh: "回到 macOS：在另一个系统里选「重启」，启动菜单停 3 秒时点 macOS。"), symbol: "arrow.uturn.backward.circle")
     }
   }
 
@@ -295,13 +301,13 @@ struct PianoBootPage: View {
   static func note(_ t: ErhaiBootTarget) -> String {
     switch t.identifier {
     case "macos": PianoL10n.s(en: "Restarts now and comes back here", zh: "马上重启，再回到这里")
-    case "fastboot": PianoL10n.s(en: "Restarts now into Fastboot: only for working on the tablet from a computer. To leave it, run fastboot reboot on the computer", zh: "马上重启到 Fastboot：只在用电脑给平板刷机时需要。离开时在电脑上运行 fastboot reboot")
+    case "fastboot": PianoL10n.s(en: "Only for working on it from a computer; to leave, run fastboot reboot there", zh: "只在用电脑刷机时需要；离开时在电脑上运行 fastboot reboot")
     default: PianoL10n.s(en: "Restarts now into \(t.label)", zh: "马上重启到 \(t.label)")
     }
   }
 }
 
-// MARK: - 更新与帮助
+// MARK: - 更新
 
 enum PianoPack: CaseIterable { case metal, inference }
 
@@ -325,7 +331,7 @@ struct PianoPackInfo {
   }
 }
 
-struct PianoHelpPage: View {
+struct PianoUpdatePage: View {
   let model: PianoSettingsModel
   @ObservedObject var store: PianoControlCenterStore
 
@@ -350,39 +356,13 @@ struct PianoHelpPage: View {
       }
       PianoLine()
       PianoLinkRow(id: "panel.upgrade", title: PianoL10n.s(en: "Install & Update…", zh: "安装与更新…"),
-                   note: PianoL10n.s(en: "Installs the newest version, or the same one again as a repair; your data and apps stay", zh: "安装最新版本，或把当前版本重装一遍来修复；保留个人数据与应用")) { model.host?.askToUpgrade() }
-    }
-    PianoGroup(header: PianoL10n.s(en: "Something does not work?", zh: "哪里不对？")) {
-      PianoLinkRow(id: "panel.report", title: PianoL10n.s(en: "Report a problem…", zh: "反馈问题…"),
-                   note: PianoL10n.s(en: "Say what happened; the logs that help are added, and you see them before anything is sent", zh: "说说发生了什么；会附上有用的日志，发送前你可以先看")) { model.openFeedback() }
-      PianoLine()
-      PianoCommunityRow(model: model, community: model.community)
-      PianoLine()
-      PianoLinkRow(id: "panel.guide", title: PianoL10n.s(en: "Show the welcome guide again…", zh: "重新看一遍新手引导…")) { model.openGuide() }
+                   note: PianoL10n.s(en: "The newest version, or this one again as a repair; your data and apps stay", zh: "装最新版本，或重装当前版本来修复；个人数据和应用都保留")) { model.host?.askToUpgrade() }
     }
     PianoGroup(header: PianoL10n.s(en: "Enhancement packs", zh: "增强包"),
-               footer: PianoL10n.s(en: "Paste the copied command into Terminal to install or update the pack.", zh: "把复制的命令粘贴到「终端」里运行，就会安装或更新。")) {
+               footer: PianoL10n.s(en: "Paste the copied command into Terminal: it installs or updates the pack.", zh: "把复制的命令粘贴到「终端」里运行，就会安装或更新。")) {
       pack("packs.metal", .metal, PianoL10n.s(en: "DirectMetal (graphics)", zh: "DirectMetal（图形加速）"))
       PianoLine()
       pack("packs.inference", .inference, PianoL10n.s(en: "DirectInfer (AI on the NPU)", zh: "DirectInfer（NPU 上的 AI 加速）"))
-    }
-    PianoGroup(header: PianoL10n.s(en: "About", zh: "关于")) {
-      HStack(spacing: 14) {
-        picture("xiaohongshu-avatar").frame(width: 52, height: 52).clipShape(Circle())
-        VStack(alignment: .leading, spacing: 3) {
-          Text("爸爸的魔法工坊").font(.system(size: 15.5))
-          Text(PianoL10n.s(en: "Xiaohongshu ID: 947800577", zh: "小红书号：947800577")).font(.system(size: 13)).foregroundStyle(.secondary)
-          Text("© lenzhang · GPL-2.0-or-later · BSD-2-Clause-Patent").font(.system(size: 13)).foregroundStyle(.secondary)
-        }
-        Spacer()
-        picture("follow-xiaohongshu").frame(width: 96, height: 96).clipShape(RoundedRectangle(cornerRadius: 8))
-          .accessibilityLabel(PianoL10n.s(en: "QR code: follow on Xiaohongshu", zh: "二维码：在小红书关注"))
-      }
-      .padding(16)
-      PianoLine()
-      PianoLinkRow(id: "about.project", title: PianoL10n.s(en: "The project on GitHub", zh: "GitHub 项目主页"), symbol: "arrow.up.forward") { if let url = info?.projectURL { model.host?.open(url) } }
-      PianoLine()
-      PianoLinkRow(id: "about.notices", title: PianoL10n.s(en: "Third-party notices", zh: "第三方声明"), symbol: "arrow.up.forward") { if let url = info?.noticesURL { model.host?.open(url) } }
     }
   }
 
@@ -397,12 +377,41 @@ struct PianoHelpPage: View {
       }
     }
   }
+}
 
-  @ViewBuilder private func picture(_ name: String) -> some View {
-    if let path = Bundle.main.path(forResource: name, ofType: "png"), let image = NSImage(contentsOfFile: path) {
-      Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
-    } else {
-      Color.primary.opacity(0.08)
+// MARK: - 帮助与关于
+
+struct PianoHelpPage: View {
+  let model: PianoSettingsModel
+
+  var body: some View {
+    let info = model.host?.info
+    PianoGroup(header: PianoL10n.s(en: "Something does not work?", zh: "哪里不对？")) {
+      PianoLinkRow(id: "panel.report", title: PianoL10n.s(en: "Report a problem…", zh: "反馈问题…"),
+                   note: PianoL10n.s(en: "Say what happened; you can read the logs before anything is sent", zh: "说说发生了什么；附上的日志，发送前可以先看")) { model.openFeedback() }
+      PianoLine()
+      PianoLinkRow(id: "panel.guide", title: PianoL10n.s(en: "Show the welcome guide again…", zh: "重新看一遍新手引导…")) { model.openGuide() }
+    }
+    PianoGroup(header: PianoL10n.s(en: "The group and the author", zh: "交流群和作者")) {
+      PianoCommunityRow(model: model, community: model.community)
+      PianoLine()
+      HStack(spacing: 14) {
+        PianoPicture(name: "xiaohongshu-avatar").frame(width: 52, height: 52).clipShape(Circle())
+        VStack(alignment: .leading, spacing: 3) {
+          Text(PianoL10n.s(en: "lenzhang · 爸爸的魔法工坊", zh: "爸爸的魔法工坊 · lenzhang")).font(.system(size: 15.5))
+          Text(PianoL10n.s(en: "Xiaohongshu ID: 947800577", zh: "小红书号：947800577")).font(.system(size: 13)).foregroundStyle(.secondary)
+        }
+        Spacer(minLength: 0)
+        PianoPicture(name: "follow-xiaohongshu").frame(width: 96, height: 96).clipShape(RoundedRectangle(cornerRadius: 8))
+          .accessibilityLabel(PianoL10n.s(en: "QR code: follow on Xiaohongshu", zh: "二维码：在小红书关注"))
+      }
+      .padding(16)
+    }
+    .id("author")
+    PianoGroup(header: PianoL10n.s(en: "The project", zh: "项目"), footer: "© lenzhang · GPL-2.0-or-later · BSD-2-Clause-Patent") {
+      PianoLinkRow(id: "about.project", title: PianoL10n.s(en: "The project on GitHub", zh: "GitHub 项目主页"), symbol: "arrow.up.forward") { if let url = info?.projectURL { model.host?.open(url) } }
+      PianoLine()
+      PianoLinkRow(id: "about.notices", title: PianoL10n.s(en: "Third-party notices", zh: "第三方声明"), symbol: "arrow.up.forward") { if let url = info?.noticesURL { model.host?.open(url) } }
     }
   }
 }
@@ -447,8 +456,8 @@ struct PianoBarPage: View {
   var body: some View {
     PianoGroup(header: PianoL10n.s(en: "Shown in the menu bar", zh: "菜单栏上显示"),
                footer: model.store.islandShown ? PianoL10n.s(
-                 en: "Beside the Dynamic Island there is room for some of them only. These are left out first: GPU clock, CPU clock, memory, network speed, temperature, CPU load.",
-                 zh: "灵动岛旁边放不下全部内容，会依次省去：GPU 频率、CPU 频率、内存占用、实时网速、机身温度、CPU 占用。") : nil) {
+                 en: "Beside the Dynamic Island not all of them fit: the clocks go first, then memory and network speed.",
+                 zh: "灵动岛旁边放不下全部内容时，先省去频率，再省去内存和网速。") : nil) {
       flag("cust.bar.cpu", .ErhaiFlagBarCpu, PianoL10n.s(en: "CPU load", zh: "CPU 占用"))
       PianoLine()
       flag("cust.bar.clock", .PianoBarClock, PianoL10n.s(en: "CPU clock", zh: "CPU 频率"))

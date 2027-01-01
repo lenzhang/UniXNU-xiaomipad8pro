@@ -172,7 +172,7 @@ struct PianoPanelView: View {
       .buttonStyle(PianoPressStyle(radius: 22))
       .accessibilityIdentifier("tile.torch")
       if on {
-        Button { store.openSettings(.display) } label: {
+        Button { store.openSettings(.display, at: "torch") } label: {
           Image(systemName: "slider.horizontal.3").font(.system(size: 17, weight: .semibold)).foregroundStyle(.secondary)
             .frame(width: 48, height: 88).contentShape(Rectangle())
         }
@@ -188,8 +188,8 @@ struct PianoPanelView: View {
   private var ways: some View {
     HStack(spacing: 12) {
       way("panel.settings", "gearshape.fill", PianoL10n.s(en: "All Settings", zh: "所有设置"),
-          store.newVersion.map { PianoL10n.s(en: "New version \($0)", zh: "有新版本 \($0)") } ?? PianoL10n.s(en: "Touch, lock screen, updates…", zh: "触控、锁屏、更新…"),
-          new: store.newVersion != nil) { store.openSettings(store.newVersion == nil ? nil : .help) }
+          store.newVersion.map { PianoL10n.s(en: "New version \($0)", zh: "有新版本 \($0)") } ?? PianoL10n.s(en: "Display, touch, battery…", zh: "显示、触控、电池…"),
+          new: store.newVersion != nil) { store.openSettings(store.newVersion == nil ? nil : .update) }
       way("panel.feedback", "exclamationmark.bubble.fill", PianoL10n.s(en: "Report a Problem", zh: "反馈问题"),
           PianoL10n.s(en: "Tell us what went wrong", zh: "哪里不对，告诉我们")) { store.openFeedback() }
     }

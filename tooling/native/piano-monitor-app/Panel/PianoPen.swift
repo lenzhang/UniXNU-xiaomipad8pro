@@ -164,7 +164,7 @@ struct PianoPenGroup: View {
   let pen: PianoPenModel
 
   var body: some View {
-    PianoGroup(footer: PianoL10n.s(en: "For the Xiaomi Focus Pen and Focus Pen Pro. Pairing it here may end its pairing with another system.", zh: "用于小米焦点触控笔和焦点触控笔 Pro。在这里配对后，它和另一个系统的配对可能会失效。")) {
+    PianoGroup(footer: PianoL10n.s(en: "Xiaomi Focus Pen and Focus Pen Pro. Another system may then have to pair it again.", zh: "支持小米焦点触控笔和焦点触控笔 Pro；配对后，另一个系统里可能要再配一次。")) {
       PianoRowLabel(title: PianoL10n.s(en: "Stylus", zh: "触控笔"), note: pen.note) {
         if pen.pairing { PianoPill(id: "settings.pen.cancel", title: PianoL10n.s(en: "Cancel", zh: "取消")) { pen.press() } }
         else if !pen.state.connected && !pen.state.refused { PianoPill(id: "settings.pen.pair", title: pen.verb, primary: true) { pen.press() } }

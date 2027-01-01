@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// What the panel's first card and the page 电量与性能 say, made from one sample. No view, no clock: the words are tested on any Mac.
+// What the panel's first card and the page 电池与性能 say, made from one sample. No view, no clock: the words are tested on any Mac.
 import Foundation
 
 struct PianoReading: Equatable {

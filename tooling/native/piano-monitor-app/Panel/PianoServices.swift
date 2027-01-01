@@ -86,7 +86,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
       if store.newVersion != nil { host?.askToUpgrade() } else { host?.checkForUpdates() }
     }
     store.onOpenFeedback = { [weak self] in self?.presentFeedback() }
-    store.onOpenSettings = { [weak self] section in self?.settings.present(section) }
+    store.onOpenSettings = { [weak self] section, group in self?.settings.present(section, at: group) }
     store.onOpenTouchLock = { [weak self] method in
       self?.settings.present(.lock, method.flatMap(PianoTouchLockModel.Method.init))
     }

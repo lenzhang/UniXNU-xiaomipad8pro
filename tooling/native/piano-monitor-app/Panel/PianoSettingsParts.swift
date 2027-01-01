@@ -180,6 +180,18 @@ struct PianoPill: View {
   }
 }
 
+/// A picture of the app's own.
+struct PianoPicture: View {
+  let name: String
+  var body: some View {
+    if let path = Bundle.main.path(forResource: name, ofType: "png"), let image = NSImage(contentsOfFile: path) {
+      Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+    } else {
+      Color.primary.opacity(0.08)
+    }
+  }
+}
+
 struct PianoValueRow: View {
   let title: String
   let value: String
