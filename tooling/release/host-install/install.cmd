@@ -5,13 +5,23 @@ rem for Xiaomi Pad 8 Pro (piano) macOS Maintenance Linux.
 chcp 65001 >nul
 setlocal EnableExtensions DisableDelayedExpansion
 
-rem A double click in Explorer runs "cmd /c" and closes the window with the last line, so an error was never seen. Then the work runs in
-rem a second cmd and this one waits for a key, whatever ended it. Started with options, or from an open command window: as before.
-if defined PIANO_INSTALL_CHILD goto :main
-if not "%~1"=="" goto :main
+rem cmd finds the next line of a batch file with the code page it was started in. That is 936 on a Chinese Windows, and after a line with Chinese
+rem text it went on in the middle of another one. So everything runs in a cmd that starts in UTF-8, and up to there this file has ASCII only.
+rem A double click in Explorer runs "cmd /c" and closes the window with the last line, so an error was never seen: then a key is waited for.
+if defined PIANO_INSTALL_UTF8 goto :utf8
+set "PIANO_INSTALL_UTF8=1"
+set "PIANO_INSTALL_PAUSE="
+if not "%~1"=="" goto :start_utf8
 set "STARTED_BY=%CMDCMDLINE:"=%"
-if /i "%STARTED_BY:/c=%"=="%STARTED_BY%" goto :main
-set "PIANO_INSTALL_CHILD=1"
+if /i not "%STARTED_BY:/c=%"=="%STARTED_BY%" set "PIANO_INSTALL_PAUSE=1"
+:start_utf8
+cmd.exe /d /c ""%~f0" %*"
+endlocal & exit /b %ERRORLEVEL%
+
+:utf8
+rem With a window to keep open the work has a cmd of its own, and this one waits for a key, whatever ended it.
+if not defined PIANO_INSTALL_PAUSE goto :main
+set "PIANO_INSTALL_PAUSE="
 cmd.exe /d /c ""%~f0""
 set "EXIT_CODE=%ERRORLEVEL%"
 echo.

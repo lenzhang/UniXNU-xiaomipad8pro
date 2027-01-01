@@ -515,11 +515,15 @@ class HostInstallTest(unittest.TestCase):
         # A user's report: "install.cmd flashes and is gone". The window of a double click closed with the error in it.
         text = INSTALL_CMD.read_text('utf-8')
         head, main = text.split('\n:main\n', 1)
-        start = head.index('if defined PIANO_INSTALL_CHILD goto :main')
-        for part in ('if not "%~1"=="" goto :main', 'set "STARTED_BY=%CMDCMDLINE:"=%"', 'set "PIANO_INSTALL_CHILD=1"',
-                     'cmd.exe /d /c ""%~f0""', 'set "EXIT_CODE=%ERRORLEVEL%"', 'pause >nul', 'endlocal & exit /b %EXIT_CODE%'):
+        start = head.index('if defined PIANO_INSTALL_UTF8 goto :utf8')
+        for part in ('set "STARTED_BY=%CMDCMDLINE:"=%"', 'set "PIANO_INSTALL_PAUSE=1"', 'cmd.exe /d /c ""%~f0" %*"', 'endlocal & exit /b %ERRORLEVEL%',
+                     ':utf8', 'if not defined PIANO_INSTALL_PAUSE goto :main', 'cmd.exe /d /c ""%~f0""', 'set "EXIT_CODE=%ERRORLEVEL%"', 'pause >nul',
+                     'endlocal & exit /b %EXIT_CODE%'):
             self.assertGreater(head.index(part, start), start, part)
             start = head.index(part, start)
+        # cmd counts the bytes of a line with the code page it was started in, 936 on a Chinese Windows: `install.cmd --help` ran halves of
+        # its own lines as commands there. Up to the cmd that is started in UTF-8 a line must be ASCII.
+        self.assertTrue(text[:text.index('\n:utf8\n')].isascii())
         self.assertNotIn('pause', main)
         # The files missing beside a script started inside the zip are named before anything is looked for or fetched.
         self.assertLess(main.index('call :say_no_image'), main.index("'where fastboot.exe"))
@@ -562,7 +566,7 @@ class HostInstallTest(unittest.TestCase):
             if line.startswith(':') and not re.match(r'(?:endlocal & )?(?:goto|exit)\b', before, re.I):
                 reached.append(line[1:])
             before = line
-        self.assertEqual(reached, ['parse_args', 'step3', 'product_ok', 'unlocked_ok', 'slot_switch_failed', 'slot_done', 'started',
+        self.assertEqual(reached, ['start_utf8', 'parse_args', 'step3', 'product_ok', 'unlocked_ok', 'slot_switch_failed', 'slot_done', 'started',
                                    'uefi_prefetch_try', 'trim_l', 'trim_r', 'trim_done'])
         text = INSTALL_CMD.read_text('utf-8')
         self.assertIn('\nset "SELECTED_SERIAL=%FIRST_SERIAL%"\ngoto :device_ok\n', text)
