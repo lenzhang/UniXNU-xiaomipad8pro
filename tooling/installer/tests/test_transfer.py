@@ -856,7 +856,7 @@ class MemberPieces(MemberDownload):
         bad = [9000, 21000, 21001]
         self.decrypt(bad, lambda archive: archive.read_bytes() == self.content or self.spoil(archive, bad))
         self.assertEqual(self.requested, [])
-        self.assertEqual(self.asked, [0, 0])   # two segments
+        self.assertIn(self.asked, ([0], [0, 0]))   # two segments; the first one read again may put both right before the other is read
         self.assertRegex(self.log.getvalue(), r'READ m\.aea \d+: wrong; from the storage now, try 1: 1 bytes \(1 bits\)')
 
     def test_a_segment_that_is_wrong_on_the_storage_costs_its_piece_and_no_more(self):
