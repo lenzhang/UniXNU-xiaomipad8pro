@@ -313,6 +313,8 @@ struct FeedbackTests {
     check(display[0].contains("BEGINSWITH \"NativeGopDisplay\"") && display[0].contains("BEGINSWITH \"PianoBacklight\""), "the display drivers' lines")
     // W-546: a report of a noise said nothing about playback.
     check(display[0].contains("BEGINSWITH \"PianoAudio: duplex-obs1\"") && display[0].contains("BEGINSWITH \"PianoAudio: live: \""), "the speaker's lines")
+    // W-555: a report of a dark flashlight did not show whether the press had arrived.
+    check(display[0].contains("BEGINSWITH \"PianoTorch:\""), "the flashlight's lines")
     for name in ["play", "owner_stats", "amps"] { check(PianoLogRecorder.sysctls.contains("machdep.piano_audio_" + name), "piano_audio_\(name) is asked for") }
     check(display.contains { $0.hasPrefix("eventMessage BEGINSWITH \"NativeGopDisplay: set_block\"") }, "not a line per refused colour block")
     for secret in secrets + ["9f8e7d6c", "privateInput", "PianoTouchKeyboard", "renamed.ips"] { check(!everything.lowercased().contains(secret.lowercased()), "\(secret) is in the bundle") }
