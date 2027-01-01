@@ -143,18 +143,31 @@ namespace pianopower {
 struct BenchPump {
   std::function<void(piano_cp_adc *)> sense;
   bool on = false, proven = false;
+  uint32_t faults = 0;
+  uint8_t flag14 = 0;                       // 0x14: IBUS_UCP_FALL
+  std::function<bool()> starved;            // its input is not over twice the cells: the stage switches itself off
   uint64_t guardAt = 0;
   unsigned starts = 0;
   bool stopPending() const {return guardAt != 0;}
   bool switching() const {return on;}
   bool lost() const {return false;}
   bool renew(I2cBus &) {return true;}
-  uint32_t takeFaults() {return 0;}
+  uint32_t takeFaults() {const uint32_t f = faults; faults = 0; return f;}
   uint32_t blockRereads() const {return 0;}
   void pollSwitching(I2cBus &) {if (guardAt && gNow >= guardAt) {guardAt = 0; proven = true;}}
-  bool readAdc(I2cBus &, piano_cp_adc *adc) {sense(adc); return true;}
-  void fill(piano_cp_in *in) const {in->present = in->ctrl2_valid = in->stat_valid = 1; in->lost = 0; in->switching = on; in->stop_proven = proven;}
-  bool start(I2cBus &, uint32_t) {on = true; proven = false; ++starts; return true;}
+  bool readAdc(I2cBus &, piano_cp_adc *adc)
+  {
+    if (on && starved && starved()) {on = false; faults |= PIANO_CP_FAULT_HW; flag14 = 0x20;}
+    sense(adc);
+    return true;
+  }
+  void fill(piano_cp_in *in) const
+  {
+    in->present = in->ctrl2_valid = in->stat_valid = 1; in->lost = 0; in->switching = on; in->stop_proven = proven;
+    for (auto &s : in->stat) s = 0;
+    in->stat[1] = flag14;
+  }
+  bool start(I2cBus &, uint32_t) {on = true; proven = false; flag14 = 0; ++starts; return true;}
   void stop(I2cBus &, uint32_t) {on = false; proven = false; guardAt = gNow + PIANO_CP_GUARD_MS;}
   bool setBusOcp(I2cBus &, uint32_t) {return true;}
   bool idleAdc(I2cBus &) {return true;}
@@ -585,7 +598,9 @@ struct Bench {
     p.serviceMipps(gNow);
     if (gCpSess && p.fWasUp && piano_contract_status_fresh(&p.fContract, gNow) && (!p.fContract.connected || !p.fContract.sink))
       gCpSess->revokedAuthMs = gNow;       // runCpSession's, without its pump
-    if (gCpHook && gNow >= gCpSess->nextMs) {
+    // serviceCp's own condition: a list that changed does not wait for the next turn
+    if (gCpHook && (gNow >= gCpSess->nextMs ||
+                    (gCpSess->plan.owns_volt && gCpSess->st.state < PIANO_CPS_STOPPING && offerFolded()))) {
       const I2cIo io = {};
       I2cBus bus(io);
       p.runCpSession(gNow, bus);

@@ -25,6 +25,7 @@ struct Bench {
   PianoCpPlan p{};
   uint64_t now = 1000000;
   bool ack = true, buckObeys = true, pumpObeys = true, busFollows = true, freeze = false;
+  int32_t dropMv = 60;                          // the cable
   int32_t pumpOffsetMv = 280, capMa = 100000;   // capMa: what the source gives, whatever is asked
   uint32_t onBusMv = 0;                         // the word in force at the source (0: its 5 V)
   std::vector<uint32_t> words;
@@ -55,7 +56,7 @@ struct Bench {
   }
   void model() {
     if (freeze) return;
-    const int32_t vbus = onBusMv ? int32_t(onBusMv) - 60 : 5000;
+    const int32_t vbus = onBusMv ? int32_t(onBusMv) - dropMv : 5000;
     if (y.attached) y.vbus_mv = vbus;
     y.pps_bus_ms = now;
     d.adc.valid = 0;
@@ -88,7 +89,8 @@ struct Bench {
     if (p.handback) {++handbacks; handbackWhileOn += d.switching; onBusMv = 0; y.pps_taken_word = 0; y.pps_ack_ms = 0;}
     if (o.req_valid & PIANO_CP_REQ_PPS) {
       pendingWrites += y.volt_pending || y.mipps_cleanup_pending;
-      aboveCeiling += o.pps_mv > std::min<uint32_t>({y.apdo_max_mv, 2u * uint32_t(y.vbat_max_mv) + 2000u, 11000u});
+      aboveCeiling += o.pps_mv > std::min<uint32_t>({std::max(y.apdo_max_mv, y.apdo_over_mv), 2u * uint32_t(y.vbat_max_mv) + 2000u, 11000u}) ||
+                      !piano_cp_apdo_covers(&y, o.pps_mv, o.pps_ma);
       words.push_back(p.pps_word);
       CHECK(piano_cp_write_allowed(PIANO_CHG_PPS, p.pps_word, 4));
       CHECK(p.pps_word == ((o.pps_mv / 20) << 16 | o.pps_ma / 50));
@@ -397,6 +399,17 @@ static void goesFirst() {
   }
 }
 
+// Tablet 2, 2027-01-01 19:19:41: the source sent another list, the firmware asked it for 5 V, and the stage went off under 10.2 V asked.
+// The pass as the pump's chip gives it: CHG_EN clear, one bit of 0x13..0x1c, VBUS.
+static void fellTo5V(Bench &b, unsigned reg, uint8_t bit, int32_t vbus = 5043) {
+  b.d.faults = PIANO_CP_FAULT_HW;
+  b.d.switching = 0;
+  std::memset(b.d.stat, 0, sizeof b.d.stat);
+  b.d.stat[reg] = bit;
+  b.d.adc.valid |= 1u << PIANO_CP_ADC_VBUS;
+  b.d.adc.vbus_mv = vbus;
+}
+
 enum After {Retry, Replug, Clean, Tail};   // what follows an exit: a new session at once and one more on the failure count, the latch
                                            // until a replug, at once and uncounted, or after a recharge
 struct Exit {const char *what; int why; After after; void (*f)(Bench &);};
@@ -420,6 +433,7 @@ static const Exit kExit[] = {
   {"die 125 C", PIANO_CPS_EXIT_TDIE, Retry, [](Bench &b) {b.d.adc.tdie_dc = 1250;}},
   {"input gone on the pump's ADC", PIANO_CPS_EXIT_SOURCE_LOST, Retry, [](Bench &b) {b.d.adc.vbus_mv = 300;}},
   {"SC8541 fault", PIANO_CPS_EXIT_PUMP_FAULT, Retry, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_HW;}},
+  {"the stage off, the input current gone, the bus at 5 V", PIANO_CPS_EXIT_SOURCE_LOST, Retry, [](Bench &b) {fellTo5V(b, 1, 0x20);}},
   {"pump stopped by itself, no flag", PIANO_CPS_EXIT_PUMP_FAULT, Retry, [](Bench &b) {b.d.switching = 0;}},
   {"loop deadline missed", PIANO_CPS_EXIT_WATCHDOG, Retry, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_KICK_LATE;}},
   {"pack A 7 A", PIANO_CPS_EXIT_CELL_OCP, Retry, [](Bench &b) {b.y.ibat_a_ma = 7000;}},
@@ -541,6 +555,86 @@ static void bounded() {
     ++b.y.attach_seq; b.source();
     CHECKN(b.toCC(), r.what);
   }
+}
+
+// Who gave up, the source or the chip? The stage goes off by itself for both. The source: the flags name the input alone, and VBUS is gone
+// from under a request still in force. Nothing of that is the chip's: no count, no latch however often, the next session as soon as ever.
+static void inputFell() {
+  static const uint8_t protect[] = PIANO_CP_PROTECTION_MASKS, input[] = PIANO_CP_INPUT_FELL_MASKS;
+  // one such end of a session that carried current: why it ended, and how the counts stand
+  const auto end = [](Bench &b, std::function<void(Bench &)> first, std::function<void(Bench &)> later = nullptr) {
+    CHECK(b.toCC());
+    b.ticks(30);
+    b.fault = std::move(first);
+    b.tick();
+    CHECK(b.s.state == PIANO_CPS_STOPPING && b.p.out.action == PIANO_CP_ACT_STOP);   // whoever it was: the pump is told to stop at once
+    b.fault = std::move(later);
+    for (int i = 0; i < 20 && b.s.state == PIANO_CPS_STOPPING; ++i) b.tick();
+    b.fault = nullptr;
+    return int(b.s.exit_reason);
+  };
+  for (unsigned reg = 0; reg < PIANO_CP_STAT_BYTES; ++reg)
+    for (unsigned bit = 0; bit < 8; ++bit) {
+      const uint8_t m = uint8_t(1u << bit);
+      if (!(protect[reg % 5] & m)) continue;
+      const bool source = input[reg % 5] & m;
+      Bench b;
+      const int why = end(b, [=](Bench &x) {fellTo5V(x, reg, m);});
+      CHECK(why == (source ? PIANO_CPS_EXIT_SOURCE_LOST : PIANO_CPS_EXIT_PUMP_FAULT));
+      CHECK(b.s.chip_errors == (source ? 0 : 1) && b.s.total_errors == b.s.chip_errors);
+    }
+  {Bench b; CHECK(end(b, [](Bench &x) {fellTo5V(x, 0, 0);}) == PIANO_CPS_EXIT_SOURCE_LOST && !b.s.chip_errors);}   // no flag left to read
+  // the two bits by their place: IBUS_UCP_FALL in 0x14 and 0x19, VBUS_ERRLO in 0x17 and 0x1c; known in the pass that stops, for the log
+  for (const auto &at : {std::pair{1u, 0x20}, std::pair{6u, 0x20}, std::pair{4u, 0x08}, std::pair{9u, 0x08}}) {
+    Bench b;
+    CHECK(b.toCC());
+    b.ticks(30);
+    b.fault = [&](Bench &x) {fellTo5V(x, at.first, uint8_t(at.second));};
+    b.tick();
+    CHECK((b.p.events & PIANO_CPS_EV_EXIT) && b.p.exit_reason == PIANO_CPS_EXIT_SOURCE_LOST && b.p.exit_faults == PIANO_CP_FAULT_HW);
+  }
+  // a fault of the chip beside them stays one
+  for (const uint32_t f : {uint32_t(PIANO_CP_FAULT_READBACK), uint32_t(PIANO_CP_FAULT_STOP_STUCK)}) {
+    Bench b;
+    CHECK(end(b, [=](Bench &x) {fellTo5V(x, 1, 0x20); x.d.faults |= f;}) != PIANO_CPS_EXIT_SOURCE_LOST && b.s.state == PIANO_CPS_LATCHED);
+  }
+  // the same flags while the source keeps its voltage, a status that was not read, and a reading of VBUS that is not there: the chip's
+  {Bench b; CHECK(end(b, [](Bench &x) {fellTo5V(x, 1, 0x20, 2 * 3900 + 200);}) == PIANO_CPS_EXIT_PUMP_FAULT && b.s.chip_errors == 1);}
+  {Bench b; CHECK(end(b, [](Bench &x) {fellTo5V(x, 1, 0x20); x.d.stat_valid = 0;}) == PIANO_CPS_EXIT_PUMP_FAULT && b.s.chip_errors == 1);}
+  {Bench b; b.fault = nullptr; CHECK(end(b, [](Bench &x) {fellTo5V(x, 1, 0x20); x.d.adc.valid = 0;}) == PIANO_CPS_EXIT_PUMP_FAULT && b.s.chip_errors == 1);}
+  // a tenth under twice the cells is the line: 7020 mV at 3.9 V
+  {Bench b; CHECK(end(b, [](Bench &x) {fellTo5V(x, 1, 0x20, 7019);}) == PIANO_CPS_EXIT_SOURCE_LOST);}
+  {Bench b; CHECK(end(b, [](Bench &x) {fellTo5V(x, 1, 0x20, 7020);}) == PIANO_CPS_EXIT_PUMP_FAULT);}
+  // the stage is off first and the bus seen to fall a pass later: known by the time the session is counted
+  {Bench b;
+   CHECK(end(b, [](Bench &x) {fellTo5V(x, 1, 0x20, 7800);},
+             [](Bench &x) {x.d.adc.valid = 1u << PIANO_CP_ADC_VBUS; x.d.adc.vbus_mv = 5043;}) == PIANO_CPS_EXIT_SOURCE_LOST);
+   CHECK(!b.s.chip_errors && b.s.exits[PIANO_CPS_EXIT_SOURCE_LOST] == 1 && !b.s.exits[PIANO_CPS_EXIT_PUMP_FAULT]);}
+  // ... but a flag of the chip's own stays one, whatever the bus does afterwards
+  {Bench b;
+   CHECK(end(b, [](Bench &x) {fellTo5V(x, 1, 0x80, 7800);},
+             [](Bench &x) {x.d.adc.valid = 1u << PIANO_CP_ADC_VBUS; x.d.adc.vbus_mv = 5043;}) == PIANO_CPS_EXIT_PUMP_FAULT && b.s.chip_errors == 1);}
+  // the plug pulled: the pump sees the bus go first, the connector says so before the session is counted
+  {Bench b;
+   CHECK(end(b, [](Bench &x) {fellTo5V(x, 1, 0x20, 1200);}, [](Bench &x) {x.y.attached = x.y.physical_sink = 0;}) == PIANO_CPS_EXIT_DETACH);
+   CHECK(!b.s.chip_errors && !b.s.total_errors);}
+  // a transfer that failed in the same pass does not latch a source's stop; beside a flag of the chip it does, as before
+  {Bench b; CHECK(end(b, [](Bench &x) {fellTo5V(x, 1, 0x20); x.d.faults |= PIANO_CP_FAULT_BUS;}) == PIANO_CPS_EXIT_SOURCE_LOST && b.s.state == PIANO_CPS_IDLE);}
+  {Bench b; CHECK(end(b, [](Bench &x) {fellTo5V(x, 1, 0x80); x.d.faults |= PIANO_CP_FAULT_BUS;}) == PIANO_CPS_EXIT_PUMP_FAULT && b.s.state == PIANO_CPS_LATCHED);}
+  // a charger that lowers its offer every two minutes, twelve times on one attachment
+  Bench warm;
+  uint64_t slowest = 0;
+  for (unsigned n = 1; n <= 12; ++n) {
+    CHECK(end(warm, [](Bench &x) {fellTo5V(x, 1, 0x20);}) == PIANO_CPS_EXIT_SOURCE_LOST);
+    const uint64_t off = warm.now;
+    CHECK(warm.s.state == PIANO_CPS_IDLE && !warm.s.chip_errors && !warm.s.total_errors && warm.s.exits[PIANO_CPS_EXIT_SOURCE_LOST] == n);
+    CHECK(warm.toCC());
+    slowest = std::max(slowest, warm.now - off);
+    warm.ticks(1200);
+    CHECK(warm.s.state == PIANO_CPS_CC);
+  }
+  CHECK(slowest <= 6000 && warm.s.sessions == 13);
+  std::printf("  another list every two minutes: 12 stops, no count, the pump carries again after %llu ms at most\n", (unsigned long long)slowest);
 }
 
 // 2026-11-24: a source that stays at about 100 mA. In the opening it never reaches 600 mA; in CC 5 s without it end the session.
@@ -886,6 +980,62 @@ static void sleepHandover() {
   CHECK(b.toCC() && !b.s.total_errors);
 }
 
+// Tablet 2, 2027-01-01 from 19:19:49: 3.6-10 V 4.95 A and 3.6-11 V 4.85 A. The session took the first and stood at 10000 mV to the end of
+// the record: 2.3 A on the pump where 2.76 A were wanted, 7 A into the cells where their row allows 9.
+static void climbsIntoTheOtherRow() {
+  struct Row {uint32_t lo, hi, ma;};
+  // the choice CpMcaObservation::fill makes (cp_mca_host: rowAbove)
+  const auto offer = [](Bench &b, Row a, Row c) {
+    b.fault = [=](Bench &x) {
+      const bool in = x.s.req_mv <= a.hi && x.s.req_ma <= a.ma;
+      const Row r = in ? a : c;
+      x.y.apdo_min_mv = r.lo; x.y.apdo_max_mv = r.hi; x.y.apdo_ma = r.ma;
+      x.y.apdo_over_mv = in ? c.hi : 0; x.y.apdo_over_ma = in ? c.ma : 0;
+    };
+  };
+  const auto run = [&](Bench &b, Row a, Row c, int32_t drop) {
+    b.y.vbat_max_mv = 4400; b.y.vbat_min_mv = 4395;
+    offer(b, a, c);
+    CHECK(b.toCC());
+    b.ticks(50);
+    while (b.dropMv < drop) {b.dropMv += 20; b.ticks(20);}        // the cells fill, the cable warms
+    b.ticks(300);
+    CHECK(b.s.state == PIANO_CPS_CC && !b.aboveCeiling && !b.pendingWrites);
+  };
+  const Row ten{3600, 10000, 4950}, eleven{3600, 11000, 4850};
+  const auto words = [](const Bench &b, unsigned from) {
+    unsigned turns = 0;
+    for (size_t i = from + 1; i < b.words.size(); ++i) turns += (b.words[i] >> 16 > 500) != (b.words[i - 1] >> 16 > 500);
+    return turns;
+  };
+  Bench one; run(one, ten, Row{3600, 10000, 4850}, 700);
+  CHECK(one.s.req_mv == 10000 && one.s.req_ma == 4950);
+  const int32_t held = one.d.adc.ibus_ma;
+  Bench b; run(b, ten, eleven, 700);
+  for (size_t i = 1; i < b.words.size(); ++i) CHECK(b.words[i] >> 16 <= 500 || b.words[i - 1] >> 16 >= 500);   // from the row's own end, by 20 mV
+  CHECK(b.s.req_mv > 10000 && b.s.req_mv <= 10500 && b.s.req_ma == 4850 && b.d.adc.ibus_ma > held + 200);
+  CHECK(b.d.adc.ibus_ma <= int32_t(b.p.ibus_target_ma) && b.d.adc.ibus_ma + b.y.buck_ibus_ma <= 4850 - 200);
+  const auto at = unsigned(b.words.size()) - 1;
+  b.ticks(3000);
+  CHECK(b.s.state == PIANO_CPS_CC && words(b, at) == 0 && !b.aboveCeiling);     // and stays there
+  for (uint32_t w : b.words) CHECK((w & 0xffff) * 50 <= ((w >> 16) * 20 > 10000 ? 4850u : 4950u));
+  // less is wanted there: back under 10 V, and at that row's current again
+  const int32_t up = b.d.adc.ibus_ma; const uint32_t upMv = b.s.req_mv;
+  b.dropMv = 300;
+  b.ticks(600);
+  CHECK(b.s.state == PIANO_CPS_CC && b.s.req_mv <= 10000 && b.s.req_ma == 4950);
+  // a row above with too little for what is drawn is none: no step into it and back
+  for (uint32_t ma : {4850u, 4650u, 4500u, 3000u, 1500u}) {
+    Bench c; run(c, ten, Row{3600, 11000, ma}, 700);
+    const uint32_t first = unsigned(c.words.size()) - 1;
+    c.ticks(3000);
+    CHECK(c.s.state == PIANO_CPS_CC && !c.aboveCeiling && words(c, first) == 0);
+    CHECK(c.d.adc.ibus_ma >= held - 150);                                        // never less than without it
+    if (c.s.req_mv > 10000) CHECK(c.d.adc.ibus_ma + c.y.buck_ibus_ma <= int32_t(ma) - 200);
+  }
+  std::printf("  10 V 4.95 A beside 11 V 4.85 A: %d mA on the pump at 10000 mV, %d mA at %u mV\n", held, up, upMv);
+}
+
 static void requestsBounded() {
   for (uint32_t top : {8600u, 9500u, 11000u}) {
     Bench b;
@@ -1210,6 +1360,7 @@ int main() {
   goesFirst();
   exits();
   bounded();
+  inputFell();
   stall();
   batterySteps();
   taper();
@@ -1222,6 +1373,7 @@ int main() {
   allowlist();
   sleepHandover();
   requestsBounded();
+  climbsIntoTheOtherRow();
   freshCells();
   limits();
   statusLine();

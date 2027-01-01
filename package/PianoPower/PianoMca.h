@@ -234,11 +234,17 @@ typedef struct {
 typedef struct {
     uint64_t due_ms;
     uint32_t word, seq, pending;
+    uint32_t list;             /* the offers of the watch's first answer, as one number (0: none yet) */
     uint8_t folded, paused;
 } PianoMcaOfferWatch;
 void piano_mca_watch_set(PianoMcaOfferWatch *w, uint32_t pps_word);
 uint32_t piano_mca_watch_next(PianoMcaOfferWatch *w, uint64_t now, uint8_t out[PIANO_MCA_REQUEST_BYTES]);
 int piano_mca_watch_receive(PianoMcaOfferWatch *w, const uint8_t *data, uint32_t length);
+/* Any message: 1 when it is the firmware's word that the source sent another list; the watch then reads that list with its next
+ * turn instead of up to 100 ms later. */
+int piano_mca_watch_notified(PianoMcaOfferWatch *w, const uint8_t *data, uint32_t length);
+#define PIANO_MCA_NOTIFY_LIST 2u       /* stock MCA_CHARGER_ADT_CAP_CHANGE_NOTIFY: the source sent another list */
+#define PIANO_MCA_NOTIFY_WARM 7u       /* stock MCA_CHARGER_PPS_PTF_NOTIFY: the charger's own temperature flag (1 normal, 2 warning, 3 over) */
 
 void piano_mca_init(PianoMca *m, unsigned policy, int hv_allowed);
 /* The channel came up (a started firmware is on its own defaults: everything is set again) or went down. */

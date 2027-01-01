@@ -97,6 +97,7 @@ typedef struct {
     /* the source */
     uint8_t src_kind;        /* PIANO_CPS_SRC_* */
     uint32_t apdo_min_mv, apdo_max_mv, apdo_ma;   /* PPS: the APDO the session uses */
+    uint32_t apdo_over_mv, apdo_over_ma;   /* another one that holds the session's voltage and reaches higher, at less current; 0: none */
     uint8_t contract_valid;  /* a validated contract now (ChargePolicy's strict contract) */
     uint8_t mca_ready, mca_entry, mca_blocked;  /* current scoped capability, 5 V admission, unresolved observation */
     uint8_t pps_offered;     /* the firmware's list holds a usable APDO (the worker's) */
@@ -153,6 +154,7 @@ typedef struct {
     uint8_t attach_known;
     uint8_t errors, total_errors, chip_errors, read_failure;
     uint8_t exit_reason;
+    uint8_t input_only;              /* that end was a pump fault whose flags name the input alone */
     uint32_t exit_faults;
     uint64_t state_ms, next_ms, awake_since_ms, request_ms, stop_ms, walk_ms;
     uint8_t was_awake, tries, start_tries, start_sent, busocp_set;
@@ -241,6 +243,19 @@ static inline uint32_t piano_cp_start_mv(int32_t vbat_mv)
 }
 /* One call (see above). Repeat while plan.sleep_ready is 0 during a sleep. */
 void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, PianoCpState *s, PianoCpPlan *p);
+
+/* A request above the session's own APDO is one in the other, at that one's current. */
+static inline uint32_t piano_cp_apdo_ma(const PianoCpSys *y, uint32_t mv)
+{
+    return mv > y->apdo_max_mv && y->apdo_over_mv ? (y->apdo_over_ma < y->apdo_ma ? y->apdo_over_ma : y->apdo_ma) : y->apdo_ma;
+}
+
+static inline int piano_cp_apdo_covers(const PianoCpSys *y, uint32_t mv, uint32_t ma)
+{
+    const uint32_t top = y->apdo_over_mv > y->apdo_max_mv ? y->apdo_over_mv : y->apdo_max_mv;
+    return mv >= y->apdo_min_mv && mv <= top && ma <= piano_cp_apdo_ma(y, mv);
+}
+
 /* The gate an idle session stands at now (no state change). */
 int piano_cp_start_gate(const PianoCpSys *sys, const struct piano_cp_in *drv, const PianoCpState *st);
 /* Whether the buck leaves this 5 V to the pump: it would start now, or, for a short time after the authentication, only an observation

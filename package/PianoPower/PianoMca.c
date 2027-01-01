@@ -457,8 +457,18 @@ void piano_mca_watch_set(PianoMcaOfferWatch *w, uint32_t word)
     if (!word) {
         w->pending = w->folded = w->paused = 0;
         w->due_ms = 0;
+        w->list = 0;
     }
     w->word = word;
+}
+
+int piano_mca_watch_notified(PianoMcaOfferWatch *w, const uint8_t *data, uint32_t length)
+{
+    uint32_t id = 0, value = 0;
+    if (!w->word || w->folded || !piano_mca_notify_fields(data, length, &id, &value) || id != PIANO_MCA_NOTIFY_LIST) return 0;
+    w->pending = 0;     /* an answer still on its way may be the list from before */
+    w->due_ms = 0;
+    return 1;
 }
 
 uint32_t piano_mca_watch_next(PianoMcaOfferWatch *w, uint64_t now, uint8_t out[PIANO_MCA_REQUEST_BYTES])
@@ -491,10 +501,21 @@ int piano_mca_watch_receive(PianoMcaOfferWatch *w, const uint8_t *data, uint32_t
     }
     if (le32(data + 8) != PIANO_MCA_OP_READ || le32(data + 12) != mca_wire(PIANO_MCA_PDOS)) return 1;
     const uint32_t mv = (w->word >> 16) * 20u, ma = (w->word & 0xffffu) * 50u;
+    uint32_t list = 2166136261u;
+    int covered = 0;
     for (unsigned i = 0; i < 7; ++i) {
         const uint8_t *p = data + 24 + 12 * i;
         const uint32_t lo = le32(p), hi = le32(p + 4), offer = le32(p + 8);
-        if (lo >= 3300 && lo < hi && hi <= 21000 && lo <= mv && hi >= mv && offer >= ma && offer <= 6350) return 1;
+        if (lo >= 3300 && lo < hi && hi <= 21000 && lo <= mv && hi >= mv && offer >= ma && offer <= 6350) covered = 1;
+        if (lo >= 3300 && lo <= hi && hi <= 21000 && offer)
+            for (unsigned b = 0; b < 12; ++b) list = (list ^ p[b]) * 16777619u;
+    }
+    /* Another list is another contract, also when the request would still fit it: the firmware answers every list of the source with a
+     * request of its own, at 5 V (tablet 2, 2027-01-01: 10.2 V in force, 3.6-11 V offered, PPS 5.0 V 2.6 A asked). */
+    list |= 1u;
+    if (covered && (!w->list || w->list == list)) {
+        w->list = list;
+        return 1;
     }
     w->folded = 1;
     w->due_ms = 0;

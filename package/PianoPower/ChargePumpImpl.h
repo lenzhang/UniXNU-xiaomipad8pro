@@ -24,8 +24,19 @@ inline void Sc8541::fail(uint32_t fault)
   switching_ = false;
 }
 
-inline void Sc8541::busError()
+// A transfer that failed for the first time: it is made again, and only counted.
+inline void Sc8541::again(uint8_t reg, I2cResult r)
 {
+  ++busCount_.repeated;
+  busCount_.reg = reg;
+  busCount_.result = r;
+}
+
+inline void Sc8541::busError(uint8_t reg, I2cResult r)
+{
+  ++busCount_.failed;
+  busCount_.reg = reg;
+  busCount_.result = r;
   faults_ |= PIANO_CP_FAULT_BUS;
   if (++busErrors_ >= PIANO_CP_MAX_BUS_ERRORS) {
     lost_ = true;           // the hardware watchdog ends any switching: no more kicks reach it
@@ -33,14 +44,23 @@ inline void Sc8541::busError()
   }
 }
 
-inline bool Sc8541::readReg(I2cBus &bus, uint8_t reg, uint8_t *value)
+inline bool Sc8541::readOnce(I2cBus &bus, uint8_t reg, uint8_t *value)
 {
-  if (bus.readRegisterByte(PIANO_CP_ADDRESS, reg, value) != I2cResult::ok) {
-    busError();
-    return false;
-  }
+  const I2cResult r = bus.readRegisterByte(PIANO_CP_ADDRESS, reg, value);
+  if (r != I2cResult::ok) {busError(reg, r); return false;}
   busErrors_ = 0;
   return true;
+}
+
+// One failed transfer ended a session at 10.2 A, and the next read was fine (tablet 2, 2027-01-01). The stock driver and the Linux port end
+// theirs at the first failed read too, but on the SoC's I2C controller; this bus is clocked by software, and a worker held up in the middle of
+// a transfer breaks it. The chip's protections and its watchdog do not depend on any of these reads.
+inline bool Sc8541::readReg(I2cBus &bus, uint8_t reg, uint8_t *value)
+{
+  const I2cResult r = bus.readRegisterByte(PIANO_CP_ADDRESS, reg, value);
+  if (r == I2cResult::ok) {busErrors_ = 0; return true;}
+  again(reg, r);
+  return readOnce(bus, reg, value);
 }
 
 inline bool Sc8541::writeChecked(I2cBus &bus, uint8_t reg, uint8_t mask, uint8_t value)
@@ -51,14 +71,28 @@ inline bool Sc8541::writeChecked(I2cBus &bus, uint8_t reg, uint8_t mask, uint8_t
   if (!readReg(bus, reg, &old)) return false;
   // sim (fork B): the bits outside mask come from the register; two agreeing reads first, so a read corrupted on the wire is never
   // written back into another field (a flipped bit 3 of CTRL2 is EN_BYPASS)
+  // A pair that disagrees is read once more, both of it.
   if (mask != 0xff) {
-    uint8_t again = 0;
-    if (!readReg(bus, reg, &again)) return false;
-    if (again != old) {fail(PIANO_CP_FAULT_READBACK); return false;}
+    uint8_t second = 0;
+    if (!readReg(bus, reg, &second)) return false;
+    if (second != old) {
+      again(reg, I2cResult::ok);
+      if (!readReg(bus, reg, &old) || !readReg(bus, reg, &second)) return false;
+      if (second != old) {fail(PIANO_CP_FAULT_READBACK); return false;}
+    }
   }
   const uint8_t next = uint8_t((old & ~mask) | value);
-  if (bus.writeRegisterByte(PIANO_CP_ADDRESS, reg, next) != I2cResult::ok) {busError(); return false;}
+  I2cResult w = bus.writeRegisterByte(PIANO_CP_ADDRESS, reg, next);
+  if (w != I2cResult::ok) {
+    again(reg, w);
+    w = bus.writeRegisterByte(PIANO_CP_ADDRESS, reg, next);   // the same whole value: nothing that depends on how far the first one came
+  }
+  if (w != I2cResult::ok) {busError(reg, w); return false;}
   if (!readReg(bus, reg, &back)) return false;
+  if ((back & mask) != value) {   // the register or the read of it: the register if it says so twice
+    again(reg, I2cResult::ok);
+    if (!readReg(bus, reg, &back)) return false;
+  }
   if ((back & mask) != value) {fail(PIANO_CP_FAULT_READBACK); return false;}
   return true;
 }
@@ -102,10 +136,17 @@ inline bool Sc8541::readStatus(I2cBus &bus, uint8_t stat[PIANO_CP_STAT_BYTES])
 // chip clears CHG_EN itself, and the live status bits stay.
 inline bool Sc8541::readWhole(I2cBus &bus, uint8_t reg, uint8_t *out, unsigned n)
 {
-  for (unsigned tries = 0; tries < 2; ++tries) {
-    if (bus.readBlock(PIANO_CP_ADDRESS, reg, out, n) != I2cResult::ok) {busError(); return false;}
-    if (out[n - 1] != 0xff) break;
-    if (!tries) ++blockRereads_;
+  for (bool failed = false, ones = false;;) {
+    const I2cResult r = bus.readBlock(PIANO_CP_ADDRESS, reg, out, n);
+    if (r != I2cResult::ok) {
+      if (failed) {busError(reg, r); return false;}
+      failed = true;
+      again(reg, r);
+      continue;
+    }
+    if (out[n - 1] != 0xff || ones) break;
+    ones = true;
+    ++blockRereads_;
   }
   busErrors_ = 0;
   return true;
@@ -251,8 +292,10 @@ inline bool Sc8541::start(I2cBus &bus, uint32_t busocpMa)
     return false;
   }
   statValid_ = false;  // the pre-enable read drains historical latched flags
-  if (bus.writeRegisterByte(PIANO_CP_ADDRESS, PIANO_CP_REG_CTRL2, uint8_t(ctrl2Shadow_ | PIANO_CP_CHG_EN)) != I2cResult::ok) {
-    busError();
+  // once: what a failed one left behind is for the stop to settle
+  if (const I2cResult r = bus.writeRegisterByte(PIANO_CP_ADDRESS, PIANO_CP_REG_CTRL2, uint8_t(ctrl2Shadow_ | PIANO_CP_CHG_EN));
+      r != I2cResult::ok) {
+    busError(PIANO_CP_REG_CTRL2, r);
     stop(bus, 0x43484745u /* 'CHGE' */);
     return false;
   }
@@ -272,7 +315,7 @@ inline void Sc8541::stop(I2cBus &bus, uint32_t reason)
 inline bool Sc8541::stopRead(I2cBus &bus, uint8_t &value, bool *retried)
 {
   for (unsigned i = 0; i < PIANO_CP_MAX_BUS_ERRORS; ++i) {
-    if (readCtrl2(bus, &value)) return true;
+    if (readOnce(bus, PIANO_CP_REG_CTRL2, &value)) return true;   // every failed one is seen here: it takes the proof away
     if (retried) *retried = true;
   }
   return false;
@@ -308,13 +351,14 @@ inline void Sc8541::stopWithEvidence(I2cBus &bus, uint32_t reason, bool guardCon
   bool retry = !b;
   if (cancelEnable_ || confirmed || (guardConfirmed && !cleared)) {
     if (!wdOwned_) (void)armWatchdog(bus);  // unexpected ON after disarm: still attempt STOP on failure
-    if (read && bus.writeRegisterByte(PIANO_CP_ADDRESS, PIANO_CP_REG_CTRL2, uint8_t(base & ~stopBits)) == I2cResult::ok) {
+    const I2cResult w = read ? bus.writeRegisterByte(PIANO_CP_ADDRESS, PIANO_CP_REG_CTRL2, uint8_t(base & ~stopBits)) : I2cResult::refused;
+    if (w == I2cResult::ok) {
       cancelEnable_ = false;
       retry = false;
       busErrors_ = 0;
     } else {
       retry = true;
-      busError();
+      busError(PIANO_CP_REG_CTRL2, w);
     }
   }
   // the latched status once per falling CHG_EN (the evidence)

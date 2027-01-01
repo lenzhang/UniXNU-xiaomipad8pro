@@ -129,7 +129,8 @@ inline uint32_t pps_word(uint32_t mv, uint32_t ma) {return (mv / 20) << 16 | (ma
 
 // ---------------------------------------------------------------- injected faults
 enum class BusFault { none, nak, timeout, stuck, bitflip, latency };
-struct BusFaultWindow {BusFault kind = BusFault::none; uint64_t from_ms = 0, to_ms = 0; double prob = 1.0; uint32_t extra_us = 0; uint8_t addr = 0;};
+struct BusFaultWindow {BusFault kind = BusFault::none; uint64_t from_ms = 0, to_ms = 0; double prob = 1.0; uint32_t extra_us = 0; uint8_t addr = 0;
+                       uint32_t hits = ~0u;};   // hits: this many transfers at most
 enum : int { kOk = 0, kNak = -5, kTimeout = -60, kStuck = -16 };
 
 enum class SrcKind { none, pps, fixed_pd, qc2, qc3, qc3b, qc35 };
@@ -441,9 +442,9 @@ struct Plant final : Bus, Firmware {
   BusFault fault_now(uint8_t addr) {
     BusFault got = BusFault::none;
     for (auto &f : faults) {
-      if (now < f.from_ms || now >= f.to_ms || (f.addr && f.addr != addr)) continue;
+      if (!f.hits || now < f.from_ms || now >= f.to_ms || (f.addr && f.addr != addr)) continue;
       if (f.kind == BusFault::stuck) return BusFault::stuck;
-      if (std::uniform_real_distribution<double>(0, 1)(rng) < f.prob) {if (f.kind == BusFault::latency) bus_us += f.extra_us; got = f.kind;}
+      if (std::uniform_real_distribution<double>(0, 1)(rng) < f.prob) {if (f.kind == BusFault::latency) bus_us += f.extra_us; got = f.kind; --f.hits;}
     }
     return got;
   }
@@ -646,7 +647,7 @@ struct LineBus {
     }
   }
   void start_cond() {st = St::addr; nbit = 0; shift = 0; acking = false; reading_ack = false; s_sda_low = false;
-                     p.stuck_now(); txn_fault = p.fault_now(0); if (txn_fault == BusFault::timeout) stretch_until = p.bus_us + 60000;}
+                     p.stuck_now(); txn_fault = p.fault_now(PIANO_CP_ADDRESS); if (txn_fault == BusFault::timeout) stretch_until = p.bus_us + 60000;}
   void stop_cond() {st = St::idle; s_sda_low = false; acking = false; reading_ack = false;}
   void scl_rise() {   // sample SDA
     const bool b = sda_line();

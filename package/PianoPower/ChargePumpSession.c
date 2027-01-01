@@ -156,7 +156,7 @@ static uint32_t source_budget(const struct piano_cp_in *d)
 static uint32_t source_ibus_budget(const PianoCpSys *sys, const struct piano_cp_in *drv, uint32_t mv)
 {
     if (sys->src_kind != PIANO_CPS_SRC_PPS) return 0;
-    uint32_t ma = umin(sys->apdo_ma, source_budget(drv));
+    uint32_t ma = umin(piano_cp_apdo_ma(sys, mv), source_budget(drv));
     ma = umin(ma, PIANO_CPS_POWER_MW * 1000u / umax(mv, PIANO_CPS_REQ_MIN_MV));
     return ma / 50u * 50u;
 }
@@ -247,7 +247,7 @@ static void set_state(Ctx *x, uint8_t st)
 static uint32_t ceiling_mv(const Ctx *x)
 {
     uint32_t top = PIANO_CPS_REQ_MAX_MV;
-    if (x->sys->src_kind == PIANO_CPS_SRC_PPS) top = umin(top, x->sys->apdo_max_mv);
+    if (x->sys->src_kind == PIANO_CPS_SRC_PPS) top = umin(top, umax(x->sys->apdo_max_mv, x->sys->apdo_over_mv));
     if (x->sys->vbat_max_mv > 0) top = umin(top, 2u * (uint32_t)x->sys->vbat_max_mv + VBUS_REQ_MARGIN_MV);
     return top;
 }
@@ -335,13 +335,25 @@ static int up_confirmed(const Ctx *x)
     return x->s->active_src == PIANO_CPS_SRC_PPS && !x->drv->faults && pps_response(x, 1200);
 }
 
+/* How high a step up may go. The APDO with the most current may end before the cells are full, with another that reaches higher at less
+ * (tablet 2, 2027-01-01 19:19:49: 10 V 4.95 A and 11 V 4.85 A; the request stood at 10000 mV and the cells at 7 A of 9): into that one
+ * with the first 20 mV, and only with room for what is drawn now, so that the next step is not back. */
+static uint32_t step_top(const Ctx *x)
+{
+    const uint32_t top = ceiling_mv(x), own = x->sys->apdo_max_mv / REG_STEP_MV * REG_STEP_MV, over = own + REG_STEP_MV;
+    if (x->sys->src_kind != PIANO_CPS_SRC_PPS || top <= x->sys->apdo_max_mv) return top;
+    const int32_t pump = x->drv->adc.ibus_ma, buck = x->sys->buck_ibus_valid ? x->sys->buck_ibus_ma : (int32_t)x->sys->buck_icl_set_ma;
+    const uint32_t drawn = (uint32_t)(pump > 0 ? pump : 0) + (uint32_t)(buck > 0 ? buck : 0);
+    return x->s->req_mv >= own && drawn + SOURCE_HEADROOM_MA + REG_BAND_BELOW_MA <= request_budget(x, over) ? umin(top, over) : own;
+}
+
 /* a step of the regulation: +n up, -n down, 20 mV each */
 static void step(Ctx *x, int dir, unsigned n)
 {
     if (!dir) return;
     if (dir > 0 && !up_confirmed(x)) {x->p->events |= PIANO_CPS_EV_UNCONFIRMED; return;}
     const uint32_t d = REG_STEP_MV * (n ? n : 1u);
-    const uint32_t top = ceiling_mv(x);
+    const uint32_t top = step_top(x);
     const uint32_t mv = dir > 0 ? umin(x->s->req_mv + d, top) :
                                   (x->s->req_mv > d + PIANO_CPS_REQ_MIN_MV ? x->s->req_mv - d : PIANO_CPS_REQ_MIN_MV);
     const uint32_t previous = x->s->req_mv;
@@ -351,6 +363,24 @@ static void step(Ctx *x, int dir, unsigned n)
         if (next > previous) x->s->boost_ms = x->now;
         else x->s->decrease_ms = x->now;
     }
+}
+
+/* The stage goes off by itself when its input falls away, and the chip then flags the input, not a protection of its own. */
+static int input_flags_only(const struct piano_cp_in *d, uint32_t faults)
+{
+    static const uint8_t protect[] = PIANO_CP_PROTECTION_MASKS, input[] = PIANO_CP_INPUT_FELL_MASKS;
+    if (!(faults & PIANO_CP_FAULT_HW) || (faults & ~(uint32_t)(PIANO_CP_FAULT_HW | PIANO_CP_FAULT_BUS)) || !d->stat_valid) return 0;
+    for (unsigned i = 0; i < sizeof protect; ++i)
+        if ((d->stat[i] | d->stat[i + sizeof protect]) & protect[i] & ~input[i]) return 0;
+    return 1;
+}
+
+/* VBUS well under twice the cells while the session's own request, never under that, is still in force: the source gave it up. With the
+ * stage off for a reason of the chip the source keeps its voltage. A tenth is left for the source's error and the cable. */
+static int input_fell(const Ctx *x)
+{
+    return x->s->req_mv && adc_has(x->drv, PIANO_CP_ADC_VBUS) && x->sys->vbat_max_mv > 0 &&
+           x->drv->adc.vbus_mv < x->sys->vbat_max_mv * 2 * 9 / 10;
 }
 
 /* ---- the end of a session ---- */
@@ -423,6 +453,7 @@ static void begin_exit(Ctx *x, uint8_t reason, uint32_t faults)
     s->read_failure = !read_failed ? 0 : s->state >= PIANO_CPS_CC ? 2 : 1;
     s->exit_reason = reason;
     s->exit_faults = faults;
+    s->input_only = reason == PIANO_CPS_EXIT_PUMP_FAULT && input_flags_only(x->drv, faults);
     s->fail_vbus_mv = adc_has(x->drv, PIANO_CP_ADC_VBUS) ? x->drv->adc.vbus_mv : x->sys->vbus_mv;
     s->fail_ibus_ma = adc_has(x->drv, PIANO_CP_ADC_IBUS) ? x->drv->adc.ibus_ma : 0;
     s->fail_set_mv = s->req_mv;
@@ -1064,6 +1095,9 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
         (void)regulate(&x, 1);
         break;
     case PIANO_CPS_STOPPING: {
+        /* The source or the chip? VBUS can be seen to have gone in the pass that stops or a moment later; the request stays in force
+         * until the hand-back. */
+        if (s->exit_reason == PIANO_CPS_EXIT_PUMP_FAULT && s->input_only && input_fell(&x)) s->exit_reason = PIANO_CPS_EXIT_SOURCE_LOST;
         const int proved = drv->stop_proven && drv->ctrl2_valid && !drv->switching;
         if ((drv->faults & PIANO_CP_FAULT_STOP_STUCK) || (!proved && now >= s->stop_ms + STOP_STUCK_MS)) {
             if (s->exit_reason != PIANO_CPS_EXIT_STUCK) p->events |= PIANO_CPS_EV_STUCK;

@@ -587,6 +587,66 @@ bool numbered(Bench &b, bool os4, bool first = true)
          (b.p.events & McaEvIds) && b.p.fMca.ids == (os4 ? McaIdsMoved : McaIdsOs3) && piano_mca_ids_moved() == os4;
 }
 
+// Tablet 2, 2027-01-01 19:19:41. A Xiaomi charger lowers its list, the charger firmware asks it for 5 V by itself, and the bus is gone from
+// under the pump. early: the firmware's word about the list comes that much before the bus falls (not known yet); none: it does not come.
+void newListUnderThePump()
+{
+  const auto notice = [](PpsPlug &b, uint32_t id) {
+    std::vector<uint8_t> m(PIANO_MCA_RESPONSE_BYTES);
+    put32(m.data(), PIANO_MCA_OWNER); put32(&m[4], PIANO_MCA_TYPE_NOTIFY); put32(&m[12], id);
+    b.deliver(m);
+  };
+  for (const int early : {60, 30, 0, -40, -1000}) {
+    gCase = early == -1000 ? "another list, no word of it" : "another list, the word " + std::to_string(early) + " ms before the bus falls";
+    PpsPlug b(true, true);
+    b.keeps = true; b.gives = 5.0; b.ohm = 0.25; b.cellMv = 4370;
+    b.chip.starved = [&] {return b.source / 1000.0 - b.amps() * b.ohm < 2 * b.cellMv / 1000.0;};
+    b.start();
+    b.live(60000);
+    const double before = b.pumpAmps();
+    CHECK(gA.verified == 1 && gSession.st.state == PIANO_CPS_CC && gSession.st.sessions == 1 && before > 2 && b.source > 10000 && gOffer.word);
+    const unsigned total = gSession.st.total_errors;
+    unsigned cleanly = 0;
+    uint64_t slowest = 0;
+    for (unsigned n = 1; n <= 7; ++n) {
+      // in turn lower, as measured, and back up: the request in force is still covered by that one, and the firmware asks for 5 V all the same
+      const auto list = [&] {gFw.list = n & 1 ? decltype(gFw.list){{3600, 10000, 4950}, {3600, 11000, 4850}, {5000, 5000, 3000}, {9000, 9000, 3000}}
+                                              : decltype(gFw.list){{3600, 10000, 5000}, {3600, 11000, 5000}, {5000, 5000, 3000}, {9000, 9000, 3000}};};
+      const auto fall = [&] {b.source = 5000; gFw.rdo = 0x7301f434u; b.change = true;};
+      const unsigned faulted = gSession.st.exits[PIANO_CPS_EXIT_PUMP_FAULT], starts = b.chip.starts;
+      list();
+      if (early >= 0) notice(b, 2);
+      if (early > 0) b.go(uint64_t(early));
+      const bool clean = !b.chip.on;         // the stage is off, and the bus still there
+      fall();
+      if (early < 0 && early > -1000) {b.go(uint64_t(-early)); notice(b, 2);}
+      uint64_t carries = 0;
+      for (unsigned i = 1; i <= 100 && !carries; ++i) {
+        b.live(100);
+        if (b.chip.on && b.chip.starts > starts && b.pumpAmps() > 0.6 && gSession.st.state == PIANO_CPS_CC) carries = i * 100;
+      }
+      cleanly += clean;
+      slowest = std::max(slowest, carries);
+      CHECK(carries && carries <= 8100 && (early < 60 || clean));      // 8.1 s with e784a7036c, too: this bench's charger is a slow one
+      CHECK(!gSession.st.chip_errors && gSession.st.total_errors == total && gSession.st.exits[PIANO_CPS_EXIT_PUMP_FAULT] == faulted);
+      b.live(60000);
+      CHECK(gSession.st.state == PIANO_CPS_CC && gSession.st.sessions == n + 1 && !gOffer.folded && b.pumpAmps() > before - 0.35);
+      CHECK(b.source > 10000);               // above 10 V again, in whichever row carries less
+    }
+    std::printf("  %s: %u of 7 stopped before it fell, exits contract %u source-lost %u pump-fault %u, the pump carries again after %llu ms at most\n",
+                gCase.c_str(), cleanly, unsigned(gSession.st.exits[PIANO_CPS_EXIT_CONTRACT]), unsigned(gSession.st.exits[PIANO_CPS_EXIT_SOURCE_LOST]),
+                unsigned(gSession.st.exits[PIANO_CPS_EXIT_PUMP_FAULT]), (unsigned long long)slowest);
+  }
+  // the charger's temperature flag and the firmware's other words leave a session alone
+  gCase = "other words of the firmware";
+  PpsPlug b(true, true);
+  b.keeps = true; b.gives = 5.0; b.ohm = 0.25; b.cellMv = 4370;
+  b.start();
+  b.live(60000);
+  for (const uint32_t id : {2u, 7u, 5u, 2u}) {notice(b, id); b.live(3000);}
+  CHECK(gSession.st.state == PIANO_CPS_CC && gSession.st.sessions == 1);
+}
+
 void hyperOs4()
 {
   for (const bool pump : {false, true}) {
@@ -829,7 +889,7 @@ int main(int argc, char **argv)
 {
   testKeys();
   const struct {const char *name; void (*run)();} cases[] = {{"passes", passes}, {"fails", fails}, {"recovers", recovers}, {"idle", idle},
-                                                           {"pps", ppsOfUcsiOnly}, {"pump", pumpOnUcsiOnly}, {"os4", hyperOs4}, {"settles", settles},
+                                                           {"pps", ppsOfUcsiOnly}, {"pump", pumpOnUcsiOnly}, {"list", newListUnderThePump}, {"os4", hyperOs4}, {"settles", settles},
                                                            {"rules", settleRules}, {"table", table}};
   bool ran = false;
   for (const auto &c : cases) {

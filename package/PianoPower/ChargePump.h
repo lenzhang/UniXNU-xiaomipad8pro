@@ -16,8 +16,11 @@
 //     kCpGuardMs later that stops it again while it still reads set (the CHG_EN read-back latency).
 //   - Watchdog: the SC8541's own watchdog (CTRL3 WD field) is enabled before CHG_EN and kicked every kCpKickMs from the worker; the
 //     kick runs ahead of any gauge transaction on the shared bus when it is due. The independent timeout on a host stall is unverified.
-//   - Bus: a stuck bus (SDA held low) gets the 9-clock recovery of Gauge.h; if the bus does not come back, or kCpMaxBusErrors
-//     transactions fail in a row, the CP is lost for this attach (no more writes; the session falls back to the buck).
+//   - Bus: a stuck bus (SDA held low) gets the 9-clock recovery of Gauge.h. The bus is clocked by software, so a transfer can fail
+//     without a fault of the chip: a read, and a write that is read back, is made once more at once, and only the second failure is a
+//     bus fault (it ends the session). Never made again by itself: the write that sets CHG_EN and the reads that prove the stage off. If
+//     the bus does not come back, or kCpMaxBusErrors transfers fail in a row, the CP is lost for this attach (no more writes; the
+//     session falls back to the buck).
 #ifndef PIANO_POWER_CHARGE_PUMP_H
 #define PIANO_POWER_CHARGE_PUMP_H
 #include <stdint.h>
@@ -54,6 +57,11 @@ extern "C" {
 #define PIANO_CP_WD_ACTIVE      0x10u   /* the watchdog value Ubuntu v1.4.0 programs (WD_TIMEOUT=2, WD_TIMEOUT_DIS=0) */
 #define PIANO_CP_TSHUT_DISABLE  0x80u
 #define PIANO_CP_ADC_EN         0x80u
+/* The protection bits of the status registers 0x13..0x17 and of their latched flags 0x18..0x1c, without alarms and presence. Two of
+ * them protect nothing but say that the input fell away: its current under the lower limit (0x14 bit 5) and VBUS under what the cells
+ * need (0x17 bit 3); stock names them IBUS_UCP_FALL_FLAG and VBUS_ERRORLO_STAT. */
+#define PIANO_CP_PROTECTION_MASKS {0xb2, 0xa4, 0xc0, 0x5d, 0x18}
+#define PIANO_CP_INPUT_FELL_MASKS {0x00, 0x20, 0x00, 0x00, 0x08}
 #define PIANO_CP_USBOVP_MASK    0xe0u
 #define PIANO_CP_USBOVP_STOCK   0x60u   /* the stock mode table's VAC OVP field (stock DT usb-ovp 14000 mV) */
 
@@ -164,7 +172,7 @@ static inline int piano_cp_buck_changed(const struct piano_cp_out *was, const st
 namespace pianopower {
 
 // Protection status/latched flag bits, excluding alarms and presence indications.
-constexpr uint8_t kCpProtectionMask[] = {0xb2, 0xa4, 0xc0, 0x5d, 0x18};
+constexpr uint8_t kCpProtectionMask[] = PIANO_CP_PROTECTION_MASKS;
 
 // One allowed write: (value & mask) must lie in [lo, hi] (equal for fixed values), the bits outside mask keep what the register reads.
 struct CpAllowedWrite { uint8_t reg, mask, lo, hi; };
@@ -233,6 +241,9 @@ class Sc8541 {
   bool switching() const { return switching_; }
   bool stopPending() const { return guardAtMs_ != 0; }
   uint32_t blockRereads() const { return blockRereads_; }
+  // What the bus cost: transfers made again, transfers given up, and the last one of either (its register, its result).
+  struct BusCount { uint32_t repeated = 0, failed = 0; uint8_t reg = 0; I2cResult result = I2cResult::ok; };
+  const BusCount &busCount() const { return busCount_; }
   uint32_t takeFaults() { const uint32_t f = faults_; faults_ = 0; return f; }
   uint32_t busOcpMa() const { return busocpMa_; }
   uint64_t lastKickMs() const { return lastKickMs_; }
@@ -247,6 +258,7 @@ class Sc8541 {
   uint8_t ctrl2Shadow_ = 0;          // sim (fork B): CTRL2 verified at the start, without CHG_EN / EN_BYPASS
   bool ctrl2ShadowValid_ = false, cancelEnable_ = false;
   uint32_t blockRereads_ = 0;                // blocks that ended in 0xff and were read again
+  BusCount busCount_;
   uint8_t stat_[PIANO_CP_STAT_BYTES] = {};   // 0x13..0x1c as read at the last falling CHG_EN
   bool statValid_ = false;
   bool ctrl2Valid_ = false, chgEn_ = false, enabledSeen_ = false, stopProven_ = false;
@@ -256,7 +268,9 @@ class Sc8541 {
   bool armWatchdog(I2cBus &bus);
   bool writeChecked(I2cBus &bus, uint8_t reg, uint8_t mask, uint8_t value);
   bool readReg(I2cBus &bus, uint8_t reg, uint8_t *value);
-  void busError();
+  bool readOnce(I2cBus &bus, uint8_t reg, uint8_t *value);
+  void again(uint8_t reg, I2cResult r);
+  void busError(uint8_t reg, I2cResult r);
   void fail(uint32_t fault);
 };
 

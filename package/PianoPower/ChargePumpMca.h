@@ -197,6 +197,14 @@ struct CpMcaObservation {
       sys.apdo_max_mv = capped;
       sys.apdo_ma = ma;
     }
+    // A row with less current was left out above. It counts once the voltage has to go over the end of the one in use.
+    for (unsigned i = 0; sys.mca_ready && !entering && i < count; ++i) {
+      const uint32_t capped = pdo[i][1] < PIANO_CPS_REQ_MAX_MV ? pdo[i][1] : PIANO_CPS_REQ_MAX_MV;
+      if (pdo[i][0] < 3300 || pdo[i][0] > low || pdo[i][1] > 21000 || capped <= sys.apdo_max_mv || pdo[i][2] < floor ||
+          pdo[i][2] >= sys.apdo_ma || pdo[i][2] <= sys.apdo_over_ma) continue;
+      sys.apdo_over_mv = capped;
+      sys.apdo_over_ma = pdo[i][2];
+    }
     sys.mca_entry = entering && sys.mca_ready;
     // Ordinary PD only: a verified adapter's ranges come into the list after its authentication.
     sys.pps_unfit = entering && ranges && !sys.mca_ready && (sys.pd_auth_failed || sys.pd_auth_unavailable);

@@ -29,6 +29,7 @@ struct Dev {
   bool ackPhase = false, ackMine = false, masterNack = false;
   // fault injection
   unsigned nackAddrCount = 0;      // the next n address bytes for us are not acknowledged
+  unsigned addrSeen = 0, nackFrom = 0, nackTo = 0;   // the address bytes for us, and the first and last that are not acknowledged
   unsigned stuckClocks = 0;        // SDA held low until this many SCL falls
   bool stuckForever = false;
   uint64_t stretchUntilUs = 0;     // SCL held low until then
@@ -47,7 +48,7 @@ struct Sc8541Sim : Dev {
   uint64_t chgEnSetAtMs = 0;
   bool chgEn = false;              // the stage's real state
   int onesReg = -1;                // the next onesReads reads of it or the register after it give 0xff: nothing drives SDA
-  unsigned onesReads = 0;
+  unsigned onesReads = 0, onesAfter = 0, onesGap = 0;   // so many right ones first, and between two
   uint8_t ctrl2ReadFlip = 0, ctrl2WriteFlip = 0;   // disturbances on the next read/write
   unsigned flipAt = 1;
   unsigned stopIgnoredCount = 0;   // the next n CHG_EN clears do not take
@@ -76,7 +77,10 @@ struct Sc8541Sim : Dev {
   {
     tick();
     reads++;
-    if (onesReads && (int(r) == onesReg || int(r) == onesReg + 1)) {--onesReads; return 0xff;}
+    if (onesReads && (int(r) == onesReg || int(r) == onesReg + 1)) {
+      if (!onesAfter) {--onesReads; onesAfter = onesGap; return 0xff;}
+      --onesAfter;
+    }
     if (r == PIANO_CP_REG_CTRL2) {
       const bool shown = chgEn && clk->ms() >= chgEnSetAtMs + chgEnLatencyMs;
       const uint8_t flip = ctrl2ReadFlip && --flipAt == 0 ? ctrl2ReadFlip : 0;
@@ -172,6 +176,8 @@ struct Bus {
       x.bits = 0;
       if (x.st == Dev::addr) {
         if ((x.shift >> 1) == x.address) {
+          ++x.addrSeen;
+          if (x.addrSeen >= x.nackFrom && x.addrSeen <= x.nackTo) { x.st = Dev::ignore; x.shift = 0; return; }
           if (x.nackAddrCount) { x.nackAddrCount--; x.st = Dev::ignore; x.shift = 0; return; }
           transactions++;
           x.st = (x.shift & 1) ? Dev::tx : Dev::reg;
@@ -365,9 +371,9 @@ static void testNak()
 {
   Rig r;
   r.drv.probe(r.i2c);
-  r.cp.nackAddrCount = 1;
-  CHECK(!r.drv.start(r.i2c, 3500), "start fails on one NAK");
-  CHECK(!r.drv.lost(), "one NAK: not lost");
+  r.cp.nackAddrCount = 2;
+  CHECK(!r.drv.start(r.i2c, 3500), "start fails on a transfer that fails twice");
+  CHECK(!r.drv.lost(), "one transfer: not lost");
   CHECK(r.drv.takeFaults() & PIANO_CP_FAULT_BUS, "bus fault");
   r.advanceMs(PIANO_CP_GUARD_MS + 1);
   r.drv.guard(r.i2c);
@@ -381,6 +387,135 @@ static void testNak()
   q.cp.nackAddrCount = 0;
   const unsigned w = q.cp.writes;
   CHECK(!q.drv.start(q.i2c, 3500) && q.cp.writes == w, "lost after NAKs: no writes");
+}
+
+// A pump that runs, for the transfers of one pass: what the worker does with it every 100 ms, the kick and a new BUSOCP among it.
+struct Pass {
+  Rig r;
+  piano_cp_adc adc{};
+  Pass()
+  {
+    r.drv.probe(r.i2c);
+    r.drv.start(r.i2c, 3500);
+    r.cp.regs[PIANO_CP_REG_ADC_BASE + 2 * PIANO_CP_ADC_VBUS] = 2400 >> 8;
+    r.cp.regs[PIANO_CP_REG_ADC_BASE + 2 * PIANO_CP_ADC_VBUS + 1] = uint8_t(2400);   // 9000 mV
+    r.advanceMs(1000);
+    r.drv.pollSwitching(r.i2c);
+    r.drv.takeFaults();
+  }
+  void run()
+  {
+    r.drv.kick(r.i2c);
+    r.drv.pollSwitching(r.i2c);
+    r.drv.readAdc(r.i2c, &adc);
+    r.drv.setBusOcp(r.i2c, 4500);
+  }
+};
+
+// 2027-01-01, tablet 2: one failed transfer ended a session at 10.2 A. Any transfer of a pass may fail once; twice in a row ends it.
+static void testOneBadTransfer()
+{
+  unsigned transfers = 0;
+  {
+    Pass p;
+    const unsigned before = p.r.cp.addrSeen;
+    p.run();
+    transfers = p.r.cp.addrSeen - before;
+    CHECK(transfers > 20 && !p.r.drv.takeFaults() && p.r.cp.chgEn, "a pass without a failure: %u address bytes", transfers);
+    CHECK(!p.r.drv.busCount().repeated && !p.r.drv.busCount().failed, "nothing repeated");
+  }
+  for (unsigned k = 1; k <= transfers; ++k) {
+    Pass p;
+    const unsigned writes = p.r.cp.writes;
+    p.r.cp.nackFrom = p.r.cp.nackTo = p.r.cp.addrSeen + k;
+    p.run();
+    const auto &b = p.r.drv.busCount();
+    CHECK(!p.r.drv.takeFaults() && !p.r.drv.lost() && p.r.drv.switching() && p.r.cp.chgEn, "address byte %u once: the pump runs on", k);
+    CHECK(p.adc.valid && p.adc.vbus_mv == 9000 && p.r.drv.busOcpMa() == 4500 && p.r.cp.regs[PIANO_CP_REG_BUSOCP] == PIANO_CP_ENC_BUSOCP(4500),
+          "address byte %u once: every reading and both writes are there", k);
+    CHECK(b.repeated == 1 && !b.failed && b.reg && b.result == I2cResult::nackAddress, "address byte %u: counted (%u, %u, %#x)", k, b.repeated, b.failed, b.reg);
+    CHECK(p.r.cp.writes == writes + 2, "address byte %u: the kick and the BUSOCP, once each (%u)", k, p.r.cp.writes - writes);
+  }
+  for (unsigned k = 1; k <= transfers; ++k) {
+    Pass p;
+    p.r.cp.nackFrom = p.r.cp.addrSeen + k;
+    p.r.cp.nackTo = p.r.cp.nackFrom + 1;
+    p.run();
+    CHECK(p.r.drv.takeFaults() & PIANO_CP_FAULT_BUS, "address bytes %u and %u: the transfer failed twice, a bus fault", k, k + 1);
+    CHECK(p.r.drv.busCount().failed == 1 && !p.r.drv.lost(), "one transfer given up, the pump not lost");
+  }
+  {
+    Pass p;
+    p.r.cp.nackFrom = 1;
+    p.r.cp.nackTo = ~0u;
+    for (int i = 0; i < 3; ++i) p.run();
+    CHECK(p.r.drv.lost() && !p.r.drv.switching(), "a bus that stays away: lost, no more kicks");
+    p.r.advanceMs(6000);
+    CHECK(p.r.cp.wdFired && !p.r.cp.chgEn, "and the chip's watchdog ends it");
+  }
+}
+
+// The write that sets CHG_EN is never made again by itself, and the proof that the stage is off takes reads that did not fail.
+static void testNeverRepeated()
+{
+  unsigned transfers = 0;
+  {
+    Rig r;
+    r.drv.probe(r.i2c);
+    const unsigned before = r.cp.addrSeen;
+    CHECK(r.drv.start(r.i2c, 3500), "start");
+    transfers = r.cp.addrSeen - before;
+  }
+  unsigned refused = 0;
+  for (unsigned k = 1; k <= transfers; ++k) {
+    Rig r;
+    r.drv.probe(r.i2c);
+    r.cp.nackFrom = r.cp.nackTo = r.cp.addrSeen + k;
+    if (r.drv.start(r.i2c, 3500)) {CHECK(r.cp.chgEn && !r.drv.takeFaults(), "start goes on after address byte %u", k); continue;}
+    ++refused;
+    CHECK(k == transfers && !r.cp.chgEn && !r.drv.switching() && r.drv.stopPending() && (r.drv.takeFaults() & PIANO_CP_FAULT_BUS),
+          "only the last transfer, CHG_EN itself, refuses the start (address byte %u of %u)", k, transfers);
+  }
+  CHECK(refused == 1, "one of the %u address bytes is CHG_EN's: %u", transfers, refused);
+  for (unsigned k = 1; k <= 4; ++k) {   // the guard's pair of reads
+    Pass p;
+    p.r.drv.stop(p.r.i2c, 7);
+    p.r.advanceMs(PIANO_CP_GUARD_MS + 1);
+    p.r.cp.nackFrom = p.r.cp.nackTo = p.r.cp.addrSeen + k;
+    piano_cp_in in{};
+    CHECK(!p.r.drv.guard(p.r.i2c), "a failed read in the proof (address byte %u): not proven", k);
+    p.r.drv.fill(&in);
+    CHECK(!in.stop_proven && p.r.drv.stopPending(), "the proof starts over");
+    p.r.advanceMs(101);
+    CHECK(p.r.drv.guard(p.r.i2c), "and is complete without one");
+  }
+}
+
+// A read that was cut off ends in ones. In the watchdog's register such a read is neither written back nor the end of the pump.
+static void testOneBadValue()
+{
+  for (unsigned after = 0; after < 3; ++after) {   // the first read, the second, the read back
+    Pass p;
+    const uint8_t had = p.r.cp.regs[PIANO_CP_REG_CTRL3];
+    p.r.cp.onesReg = PIANO_CP_REG_CTRL3;
+    p.r.cp.onesAfter = after;
+    p.r.cp.onesReads = 1;
+    CHECK(p.r.drv.kick(p.r.i2c) && !p.r.drv.takeFaults() && !p.r.drv.lost() && p.r.cp.chgEn, "one wrong read of CTRL3 (%u right before it): kicked", after);
+    CHECK(p.r.cp.regs[PIANO_CP_REG_CTRL3] == had && p.r.drv.busCount().repeated == 1, "the register keeps its other bits: %#x", p.r.cp.regs[PIANO_CP_REG_CTRL3]);
+  }
+  {   // two pairs that disagree: no value to build a write from
+    Pass p;
+    const uint8_t had = p.r.cp.regs[PIANO_CP_REG_CTRL3];
+    p.r.cp.onesReg = PIANO_CP_REG_CTRL3;
+    p.r.cp.onesReads = 2;
+    p.r.cp.onesGap = 1;
+    CHECK(!p.r.drv.kick(p.r.i2c) && (p.r.drv.takeFaults() & PIANO_CP_FAULT_READBACK) && p.r.cp.regs[PIANO_CP_REG_CTRL3] == had,
+          "CTRL3 never read twice the same: nothing written, %#x", p.r.cp.regs[PIANO_CP_REG_CTRL3]);
+  }
+  Pass p;
+  p.r.cp.stuckReg = PIANO_CP_REG_BUSOCP;
+  CHECK(!p.r.drv.setBusOcp(p.r.i2c, 4500) && p.r.drv.lost() && !p.r.cp.chgEn && (p.r.drv.takeFaults() & PIANO_CP_FAULT_READBACK),
+        "a protection that does not hold what was written: off for the attachment, as before");
 }
 
 static void testStuckBus()
@@ -858,6 +993,9 @@ int main()
   testVacOvp();
   testReadback();
   testNak();
+  testOneBadTransfer();
+  testNeverRepeated();
+  testOneBadValue();
   testStuckBus();
   testStopStuck();
   testRenew();

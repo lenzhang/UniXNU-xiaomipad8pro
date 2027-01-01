@@ -460,6 +460,23 @@ static void load_beside_cells() {
   }
 }
 
+// Tablet 2, 2027-01-01 19:07:06: one transfer to the pump's chip failed, and 44 W stopped for 4 s. Every three seconds one fails here, each
+// time another one of a pass: the session goes on, and what goes into the cells stays what it is without them.
+static void one_bad_transfer() {
+  const Mean good = beside(0.70, 180, 2, 30000, 120000);
+  for (const auto &k : {std::pair{BusFault::nak, "not acknowledged"}, std::pair{BusFault::timeout, "timed out"}, std::pair{BusFault::bitflip, "with one wrong bit"}}) {
+    unsigned n = 0;
+    const Mean m = beside(0.70, 180, 2, 30000, 120000, {}, [&](Plant &p, uint64_t t) {
+      if (t < 30000 || t % 3000 != t / 3000 * 37 % 100 * 10) return;
+      p.faults.clear();
+      p.faults.push_back({k.first, t, t + 1000, 1.0, 0, PIANO_CP_ADDRESS, 1});
+      ++n;
+    });
+    std::printf("  70 %%, a transfer %s every 3 s, %u of them: %4.0f mA into the cells, %4.0f without, at most %4.0f\n", k.second, n, m.cells, good.cells, m.top);
+    CHECK(n == 30 && m.cells >= good.cells - 60 && m.top <= good.top + 200, "%s: %.0f mA of %.0f, at most %.0f", k.second, m.cells, good.cells, m.top);
+  }
+}
+
 int main(int argc, char **argv) {
   unsigned fuzz_n = argc > 1 ? unsigned(std::atoi(argv[1])) : 10000;
   PianoMca codec{};
@@ -468,6 +485,7 @@ int main(int argc, char **argv) {
   line_bus_tests();
   buck_beside_pump();
   load_beside_cells();
+  one_bad_transfer();
   if (std::getenv("CPSIM_BESIDE")) return failures != 0;
   const auto list = scenarios();
   unsigned pass = 0;

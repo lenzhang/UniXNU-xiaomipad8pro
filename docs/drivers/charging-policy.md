@@ -1641,9 +1641,9 @@ How a session ends:
 | Detach, sleep, a USB host loan, the 80/75 hold | the buck; the pump again when that is over |
 | Taper (below 3 A for three polls), full | the buck finishes; the pump again once the charge has fallen three points |
 | Battery at 55 °C, or below 8 °C | the buck (no charge from 55 °C); the pump again below 53 °C and from 8 °C, however often |
-| The bus gone with the cable in, an I²C error, a contract or gauge lost, an enable, opening or start failure, no bus current, the die limit, a current above the target | the pump again at once, three times; then the buck's 9 V first and the pump 30, 120 and 480 s after it is up. Eleven tries without a delivery; no quota once the pump has carried 300 mA on this attach |
+| The source gave up its voltage or sent another list with the cable in ([§35](#35-one-failed-transfer-and-another-list-of-the-source-2027-01-01)), an I²C transfer that failed twice in a row, a contract or gauge lost, an enable, opening or start failure, no bus current, the die limit, a current above the target | the pump again at once, three times; then the buck's 9 V first and the pump 30, 120 and 480 s after it is up. Eleven tries without a delivery; no quota once the pump has carried 300 mA on this attach |
 | A hot connector | charge off; the pump again once both thermistors read below 55 °C |
-| Five failures of the chip itself (I²C while it runs, no current, a missed deadline, a stage that switched itself off, a protection flag) | final for the attach |
+| Five failures of the chip itself (I²C while it runs, no current, a missed deadline, a stage that switched itself off while its input was there, a protection flag) | final for the attach |
 | 11 V or 7 A on the bus, above 9 A in a pack or 7 A in pack B, a register that reads back wrong, a verified adapter that is no longer verified, a pump that does not stop | final for the attach |
 
 "Final" lasts until the next plug-in, never until the next boot. After every end the pump is proven off before the voltage goes back to 5 V,
@@ -1660,6 +1660,12 @@ current the session targets, the pump's input for it, the tablet's own load aske
 charger's power, `skin` the skin level, `pack-temp` a pack's own row, `pack` one pack's 7 A, `third` another maker's ceiling), and the
 charger chip's state (3 full-on, 4 taper, 5 ended). This is how `W-525` named why tablet 1 took 6.7 A where the row allowed 9: `by=row`
 with the buck's share gone (see §4).
+
+Two lines follow it since 2027-01-01 (§35):
+`pump-bus: repeated= failed= last=<register>:<result> blocks= trip=<0x13..0x17>/<0x18..0x1c>` counts since boot the transfers to the SC8541 that were made again
+and those given up, names the last one, and shows the chip's status and flags at the last end that came with a protection flag.
+`pump-offer: notices= folds= read_ms=<last>/<most> notice_to_fold_ms= fold_to_stop_ms= stop_bus= warm_flag=` tells how another list of the source reached the pump:
+the firmware's word, the list read, the stop, and the bus the pump measured in that pass (-1: did not happen).
 
 Packaging: without the MiPPS key file no authentication runs. The policy then counts it as not available (`pd_auth_unavailable`), which
 opens the adapter gate like a failed one: a charger whose own list has a usable PPS object is pumped, up to 4.1 A at the input and 8 A at the
@@ -2035,7 +2041,7 @@ Model (`cp_sim_host`, 6 A Xiaomi charger, gauges 1 s late, 30 mA noise; means ov
 |---|---:|---:|---:|---|
 | 48 %, 12400 mA to 4144 mV | 2 W | 40.1 -> 40.1 W | 9177 -> 9177 mA | the source: 5.8 A for pump and buck |
 | 48 % | 12 W | 44.6 -> 44.6 W | 7681 -> 7681 mA | the same |
-| 70 %, 9040 mA | 2 W | 40.3 -> 40.8 W | 8535 -> 8637 mA | the row, less the 400 mA regulation band |
+| 70 %, 9040 mA | 2 W | 40.3 -> 40.8 W | 8535 -> 8637 mA | the row, less the 400 mA regulation band (measured on tablet 2: §35.4) |
 | 70 % | 12 W | 41.6 -> 48.4 W | 6422 -> 7869 mA | 5.8 A of the source, 3800 mA of the pump |
 | 89 %, 7230 mA | 2 W | 31.4 -> 33.2 W | 6210 -> 6577 mA | 3800 mA of the pump (the buck ends at 4480 mV) |
 | 89 % (4476 mV: between 9040 and 7230) | 12 W | 42.4 -> 47.1 W | 6415 -> 7392 mA | the cells' voltage |
@@ -2056,3 +2062,69 @@ means raising the chip's trip; that is not done here.
 - Xiaomi charger at 50-70 % with a steady load (screen on, a benchmark): `load=` above 0 after about 10-15 s, `batt=` at most `want=`, and about `load=` higher than in v1.3.7. Load off:
   `load=0` within 3 s, `batt=` back to `want=` or below within 5 s.
 - The same above 85 %: `load=` 500-1000 idle, then `state=cv`, where `batt=` follows the cells' voltage.
+
+### 35. One failed transfer, and another list of the source (2027-01-01)
+
+Host-tested and compiled; **not run on a tablet**. What it answers was measured: tablet 2, the original Xiaomi charger, 48 % to 76 % in 15 minutes, 50-52 W at the input,
+10.2 A into the cells, and two stops of the pump of about 4 s each.
+
+#### 35.1 One failed transfer (19:07:06, `last=i2c`)
+
+10.2 A, pump die 55.5 °C, battery 43.3 °C: nothing was near a limit. A pass makes four transfers (CTRL2, the ten status bytes, the ADC's control, its twenty bytes) and once a second
+the watchdog's read, read, write and read back. One of them failed; the record does not say which. `pump-bus` and the log line `cp: faults` now do.
+
+Stock (`mca_strategy_quickchg`: a failed current read makes the regulation return -1, the error count goes up, the charging stops) and the Linux port both end the session at the
+first failed read and count it, 5 of the chip and 11 in all. Both use the SoC's I²C controller. Ours is clocked by software, and a worker held up in the middle of a transfer breaks it.
+
+Now a read, and a write that is read back, is made once more at once (`ChargePumpImpl.h`). The second failure in a row is what the first was: the session ends and it is counted. Two
+reads that disagree before a write are read once more as a pair; a read-back that differs is read once more. Never repeated by themselves: the write that sets CHG_EN, and the reads
+that prove the stage off. The chip's own protections, its watchdog and the rule that three failures in a row give the chip up
+(`PIANO_CP_MAX_BUS_ERRORS`) do not depend on any of this.
+
+Model (`cp_sim_host`, 70 %, one failed transfer every 3 s for 90 s): 8638 mA into the cells, 8641 without them. Before: final for the attach after five, 264 mA on average.
+
+#### 35.2 Another list (19:19:41, `last=pump-fault`)
+
+| | Before | After |
+|---|---|---|
+| The source's list | 3.6-10 V / 6 A, 3.6-11 V / 6 A | 3.6-10 V / 4.95 A, 3.6-11 V / 4.85 A |
+| The contract | 10.2 V / 6 A (`0x6303fc78`) | **5.0 V / 2.6 A** (`0x7301f434`) |
+
+**VBUS did not fall because of the lower offer but because of the tablet's own charger firmware.** It answers every new list with a request of its own, and that one is for 5 V
+(`pe_snk_state_evaluate_capabilities_init`), whatever was in force and still offered. The stage then switched itself off, and the chip's flag was counted as a fault of the chip: five
+such lists on one attachment, and the pump was off until the next plug.
+
+- **Who gave up** is decided by two things together: the chip's flags name nothing but the input (`PIANO_CP_INPUT_FELL_MASKS`: its current under the lower limit, VBUS too low), and VBUS
+  is more than a tenth under twice the cells while a request never under that is in force. Then the end is `source-lost`: no count, no latch, the pump again at once. Any other flag, or VBUS
+  still there, is `pump-fault` and counts as before.
+- **What announces it:** the firmware's notification 2 (stock: `MCA_CHARGER_ADT_CAP_CHANGE_NOTIFY`), 4 ms before the new list could be read on tablet 1 (2027-01-01 11:32:44.623). The list is now read at that word instead of with the next 100 ms, and the pump stops in the pass that learns of it. Whether the word comes before VBUS falls is **not known**:
+  `notice_to_fold_ms`, `fold_to_stop_ms` and `stop_bus` show it with the next such change.
+- **Any change of the list ends the session**, also one that still holds the request in force: the firmware asks for 5 V in both cases.
+- The charger's own temperature flag (notification 7, property `0x21025`: 1 normal, 2 warning, 3 over) is logged and shown as `warm_flag`. Stock stops fast charging for as long as it is 2. Here it is
+  not acted on: this charger carried the pump again after 4 s.
+
+Bench (`mipps_attach.sh`, case `list`, seven changes on one attachment): no fault counted, never latched, the pump back after at most 8.1 s, the same as before on that bench (about 4 s on the
+tablet). With the word 60 ms ahead of the fall all seven stops come before it. Before: five faults counted, then latched.
+
+#### 35.3 The list after it: 10 V at 4.95 A, 11 V at 4.85 A
+
+From 19:19:49 to the end of the record the request stood at exactly 10000 mV, and the cells got 7.0-7.7 A of the 9.04 A their row allows. The session had taken the row with the most
+current, and only a row with at least the current already asked could follow: the one that reaches 11 V has 100 mA less. This cost more than both stops.
+
+Now the session climbs into such a row (`apdo_over_*`, `step_top`): from the end of its own, by 20 mV, at that row's current, and only with room for what is drawn (200 mA reserve and the
+200 mA band), so the next step is not back. No request exceeds the current of the row it is made in. Under 10 V it returns to 4.95 A by itself.
+
+#### 35.4 What is missing to the row (8.7 A of 9.04)
+
+Measured over 430 s at `want=9040mA/3020mA`: the pump 2832 mA, the buck 1994 mA at the input and 3000 mA into the cells, the gauges 8706 mA. Twice the pump and the buck's share are 8664 mA: **there was no
+load of the tablet in it**, so `W-558` does not change this case. The 334 mA are the regulation's own band: it raises only when the pump is 200 mA and the cells 400 mA under their
+targets. One step of 20 mV moved the pump by 34 mA and the cells by 67 mA here (26 steps; 139 mA at most), where the regulation assumes 140 and 280.
+
+A band of 140 / 280 mA was tried in the model: 8745 instead of 8637 mA (1.2 %), and after a load that ends the cells stay above their row for 5.7 s instead of 4.1, up to 10150 mA. Not taken.
+
+**To read on a tablet** (original Xiaomi charger, 48 % to 76 %, one block a second):
+
+- `pump-bus`: `failed=0`. `repeated=` may grow; `exits=` without `i2c`, and `state=cc` in the seconds in which it grows.
+- At a change of `source-lists`: `exits=` counts `source-lost` or `contract`, never `pump-fault`; `errors=0`; `state=cc` again within 5 s; `pump-offer` with `folds=1`.
+  `notice_to_fold_ms` of 5-20 and `stop_bus` above 8500 mV: the word comes in time. `stop_bus` near 5000: it does not.
+- Then, with 10 V / 4.95 A and 11 V / 4.85 A and the cells above 4.39 V: `ask=` 10020-10300 mV at 4850 mA, `batt=` 7.8-8.3 A (was 7.0-7.7), input 41-43 W (was 36-40).

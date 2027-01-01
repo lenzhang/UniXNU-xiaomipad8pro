@@ -5,6 +5,7 @@
 #include "ChargeLink.h"
 #include "ChargeMipps.h"
 #include "ChargePumpMca.h"
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -407,6 +408,53 @@ void gatesAndStops() {
   none.step();
   CHECK(none.plan.exit_reason == PIANO_CPS_EXIT_CONTRACT && !(none.plan.out.req_valid & PIANO_CP_REQ_PPS));
   CHECK(none.plan.owns_volt && !none.plan.handback && none.state.state == PIANO_CPS_STOPPING);
+}
+
+// Which row of the list a request is made in, and which one is above it.
+void rowAbove() {
+  Replay b;
+  b.running();
+  const auto list = [&](std::initializer_list<std::array<uint32_t, 3>> rows) {
+    b.observation.count = 0;
+    for (const auto &r : rows) {for (unsigned k = 0; k < 3; ++k) b.observation.pdo[b.observation.count][k] = r[k]; ++b.observation.count;}
+  };
+  const auto at = [&](uint32_t mv, uint32_t ma, bool entering = false) {
+    PianoCpSys y = b.sys;
+    y.mca_ready = 0; y.apdo_min_mv = y.apdo_max_mv = y.apdo_ma = y.apdo_over_mv = y.apdo_over_ma = 0;
+    PianoCpState s = b.state;
+    s.req_mv = mv; s.req_ma = ma; s.mca_authority = !entering;
+    if (entering) b.observation.busMv = 5000;
+    b.observation.fill(y, b.contract, s, true, true);
+    return y;
+  };
+  using A = std::array<uint32_t, 3>;
+  const A ten{3600, 10000, 4950}, eleven{3600, 11000, 4850}, five{5000, 5000, 3000}, nine{9000, 9000, 3000};
+  const auto is = [](const PianoCpSys &y, uint32_t top, uint32_t ma, uint32_t over, uint32_t overMa) {
+    return y.mca_ready && y.apdo_max_mv == top && y.apdo_ma == ma && y.apdo_over_mv == over && y.apdo_over_ma == overMa;
+  };
+  list({ten, eleven, five, nine});
+  CHECK(is(at(9800, 4950), 10000, 4950, 11000, 4850) && is(at(10000, 4950), 10000, 4950, 11000, 4850));
+  CHECK(is(at(10020, 4850), 11000, 4850, 0, 0) && is(at(10000, 4850), 10000, 4950, 11000, 4850));   // and back
+  list({eleven, ten});
+  CHECK(is(at(9800, 4950), 10000, 4950, 11000, 4850));
+  list({A{3600, 10000, 6000}, A{3600, 11000, 6000}});            // the list of a cool charger: the higher row, as ever
+  CHECK(is(at(9800, 6000), 11000, 6000, 0, 0));
+  list({ten, A{3600, 21000, 3000}, A{3300, 16000, 4000}, A{3600, 9900, 4900}});   // the most current of those above, never over 11 V
+  CHECK(is(at(9800, 4950), 10000, 4950, 11000, 4000));
+  list({ten, A{3300, 16000, 4000}, A{3600, 21000, 3000}});
+  CHECK(is(at(9800, 4950), 10000, 4950, 11000, 4000));
+  // none: it does not hold the voltage in force, carries too little to open a pump, is no range, or reaches over what a charger of ours may
+  for (const A &r : {A{9900, 11000, 4850}, A{3600, 11000, PIANO_CPS_APDO_MIN_MA - 50}, A{11000, 11000, 4850}, A{3600, 28000, 4850}, A{3000, 11000, 4850}}) {
+    list({ten, r});
+    CHECK(is(at(9800, 4950), 10000, 4950, 0, 0));
+  }
+  list({ten, eleven});
+  const PianoCpSys in = at(0, 0, true);
+  CHECK(!in.apdo_over_mv);                                      // a session opens in its own row
+  const PianoCpSys y = at(10000, 4950);
+  CHECK(piano_cp_apdo_covers(&y, 10000, 4950) && piano_cp_apdo_covers(&y, 10020, 4850) && piano_cp_apdo_covers(&y, 11000, 4850));
+  CHECK(!piano_cp_apdo_covers(&y, 10020, 4900) && !piano_cp_apdo_covers(&y, 11020, 4850) && !piano_cp_apdo_covers(&y, 3580, 1000) &&
+        !piano_cp_apdo_covers(&y, 10000, 5000));
 }
 
 void failedRenewal() {
@@ -963,6 +1011,62 @@ void offerWatch() {
   CHECK(!piano_mca_watch_next(&w, 500, req));
 }
 
+// 2027-01-01, tablet 2: 3.6-11 V 6 A became 3.6-11 V 4.85 A, and the firmware asked for 5 V. It says so itself (notification 2, in
+// the log of tablet 1: 4 ms before the list); the watch reads the list then, not with its next 100 ms.
+void offerNotified() {
+  const uint32_t word = (10220u / 20 << 16) | 6000u / 50;
+  const uint32_t before[][3] = {{3600, 10000, 6000}, {3600, 11000, 6000}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+  const uint32_t after[][3] = {{3600, 10000, 4950}, {3600, 11000, 4850}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+  PianoMcaOfferWatch w{};
+  uint8_t req[PIANO_MCA_REQUEST_BYTES]{};
+  const auto notice = [](uint32_t id, uint32_t data = 0, uint32_t owner = PIANO_MCA_OWNER) {
+    std::array<uint8_t, 272> n{};
+    piano_contract_put32(n.data(), owner); piano_contract_put32(n.data() + 4, PIANO_MCA_TYPE_NOTIFY);
+    piano_contract_put32(n.data() + 12, id); piano_contract_put32(n.data() + 16, data);
+    return n;
+  };
+  const auto answer = [&](const uint32_t (*list)[3], unsigned n, const uint8_t *to) {
+    uint8_t resp[PIANO_MCA_RESPONSE_BYTES]{};
+    std::memcpy(resp, to, 16);
+    piano_contract_put32(resp + 20, piano_contract_u32(to + 16));
+    for (unsigned i = 0; i < n; ++i) for (unsigned k = 0; k < 3; ++k) piano_contract_put32(resp + 24 + 12 * i + 4 * k, list[i][k]);
+    return piano_mca_watch_receive(&w, resp, sizeof resp);
+  };
+  const auto hears = [&](const std::array<uint8_t, 272> &n) {return piano_mca_watch_notified(&w, n.data(), uint32_t(n.size()));};
+  CHECK(!hears(notice(PIANO_MCA_NOTIFY_LIST)));                     // no session: nothing to do
+  piano_mca_watch_set(&w, word);
+  CHECK(piano_mca_watch_next(&w, 1000, req) && answer(before, 4, req) && !w.folded);
+  CHECK(piano_mca_watch_next(&w, 1100, req) && answer(before, 4, req) && !w.folded);   // the same list: on it goes
+  // the word comes 20 ms into the 100: without it the next read would be at 1200
+  CHECK(!piano_mca_watch_next(&w, 1120, req));
+  for (uint32_t id : {0u, 1u, 3u, 5u, 7u, 8u}) CHECK(!hears(notice(id, 2)) && !piano_mca_watch_next(&w, 1120, req));
+  CHECK(!hears(notice(PIANO_MCA_NOTIFY_LIST, 0, PIANO_MCA_OWNER_UCSI)) && !piano_mca_watch_next(&w, 1120, req));
+  CHECK(hears(notice(PIANO_MCA_NOTIFY_LIST)) && piano_mca_watch_next(&w, 1120, req) && piano_contract_u32(req + 12) == PIANO_MCA_PDOS);
+  CHECK(answer(after, 4, req) && w.folded);
+  CHECK(!hears(notice(PIANO_MCA_NOTIFY_LIST)));                     // folded: the pause is what is due
+  CHECK(piano_mca_watch_next(&w, 1121, req) && piano_contract_u32(req + 8) == PIANO_MCA_OP_WRITE && !piano_contract_u32(req + 20));
+  // an answer already on its way when the word comes is the list from before: it is not taken for the new one
+  piano_mca_watch_set(&w, 0); piano_mca_watch_set(&w, word);
+  uint8_t old[PIANO_MCA_REQUEST_BYTES]{};
+  CHECK(piano_mca_watch_next(&w, 2000, old) && hears(notice(PIANO_MCA_NOTIFY_LIST)) && piano_mca_watch_next(&w, 2003, req));
+  CHECK(answer(before, 4, old) && !w.folded && !w.list && answer(after, 4, req) && w.folded);
+  // ... also when it arrives before the new read went out
+  piano_mca_watch_set(&w, 0); piano_mca_watch_set(&w, word);
+  CHECK(piano_mca_watch_next(&w, 2500, old) && hears(notice(PIANO_MCA_NOTIFY_LIST)) && answer(before, 4, old) && !w.list);
+  CHECK(piano_mca_watch_next(&w, 2501, req) && answer(after, 4, req) && w.folded);
+  // another list that still holds the request is another contract too, and so is the same row at another place
+  const uint32_t more[][3] = {{3600, 10000, 6000}, {3600, 11000, 6100}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+  const uint32_t moved[][3] = {{5000, 5000, 3000}, {9000, 9000, 3000}, {3600, 10000, 6000}, {3600, 11000, 6000}};
+  const uint32_t junk[][3] = {{3600, 10000, 6000}, {3600, 11000, 6000}, {5000, 5000, 3000}, {9000, 9000, 3000}, {0, 7, 9}, {65535, 1, 1}};
+  const struct {const uint32_t (*list)[3]; unsigned n; bool folds;} then[] = {{more, 4, true}, {moved, 4, true}, {before, 3, true}, {junk, 6, false}, {before, 4, false}};
+  for (const auto &t : then) {
+    piano_mca_watch_set(&w, 0); piano_mca_watch_set(&w, word);
+    CHECK(piano_mca_watch_next(&w, 3000, req) && answer(before, 4, req) && !w.folded);
+    piano_mca_watch_set(&w, (9800u / 20 << 16) | 6000u / 50);       // the session's next word: the watch keeps what it knows
+    CHECK(piano_mca_watch_next(&w, 3100, req) && answer(t.list, t.n, req) && bool(w.folded) == t.folds);
+  }
+}
+
 void unauthenticatedPps() {
   // this charger: a pump session within 4100 mA, from its 5 V, the buck's 9 V never in between
   Charger b(kOpenPps, 3, 0x7301f464, false);
@@ -1102,6 +1206,7 @@ int main()
   rangeToCome();
   gatesAndStops();
   failedRenewal();
+  rowAbove();
   boardFreshness();
   busOcpTracksLiveCurrent();
   consecutiveStepDownRenewsLease();
@@ -1111,6 +1216,7 @@ int main()
   notificationRestartsAtAnswerBoundary();
   refreshStormStillCompletesCycles();
   offerWatch();
+  offerNotified();
   unauthenticatedPps();
   std::puts("cp_mca_host: captured object 7, physical-proof gates, scoped PPS renewal, guarded 5 V return, the chgfast word gate, the post-start verified re-read, the mid-cycle owner refresh and its storm cap, the unauthenticated PPS source passed");
 }

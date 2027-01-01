@@ -743,6 +743,7 @@ struct CpSession {
   bool boardOk = false;
   PortState port{};             // the charger PMIC's Type-C block, read with it
   bool portOk = false;
+  uint8_t trip[PIANO_CP_STAT_BYTES] = {};   // the chip's registers 0x13..0x1c at the last end that came with a protection flag
 };
 CpSession *gCpSess = nullptr;
 
@@ -758,6 +759,8 @@ struct TransportTimes {
   uint32_t portMs, portMaxMs;                            // the last answered port request, the slowest
   uint64_t offerAt, foldedAt, zeroAt, ackAt, readAt;     // the offer read in flight; the last foldback and its zero input limit
   uint32_t offerMs, offerMaxMs, folds;
+  uint64_t noticeAt, stopAt;                             // the firmware's word of another list, the pump told to stop for the last foldback
+  uint32_t notices;
 } gTimes;                                                // the offer's under gOfferLock, the port's the worker's own
 void watchOffer(PianoAdspChannel *channel, uint32_t word)
 {
@@ -770,6 +773,16 @@ void watchOffer(PianoAdspChannel *channel, uint32_t word)
   IOLockUnlock(gOfferLock);
   if (start) piano_adsp_wake();
 }
+// The offer the running session stands on was withdrawn or replaced.
+inline bool offerFolded()
+{
+  if (!__atomic_load_n(&gWatching, __ATOMIC_ACQUIRE)) return false;
+  IOLockLock(gOfferLock);
+  const bool folded = gOffer.folded;
+  IOLockUnlock(gOfferLock);
+  return folded;
+}
+uint32_t gSourceWarm = 0;          // the charger's own temperature flag as last notified: 1 normal, 2 warning, 3 over (0: never)
 constexpr size_t kPumpText = 704;   // ChargePumpStatus.h's line
 
 GaugeReading readBus(GaugeBus &b, bool readTimes = false)
@@ -1730,6 +1743,18 @@ void PianoPower::publishCharge(uint64_t now, const piano_board_temps *board)
     char text[kPumpText];
     pumpText(text, sizeof text);
     line(false, "%s", text);
+    // What the pump's bus cost, and how soon another list of the source reached the pump: the firmware's word, the list read, the stop.
+    const auto &b = gCpHook->busCount();
+    const uint8_t *const r = gCpSess->trip;
+    IOLockLock(gOfferLock);
+    const TransportTimes t = gTimes;
+    IOLockUnlock(gOfferLock);
+    const auto after = [](uint64_t at, uint64_t from) {return from && at >= from ? int(at - from) : -1;};   // -1: did not happen
+    line(false, "pump-bus: repeated=%u failed=%u last=%#x:%d blocks=%u trip=%02x%02x%02x%02x%02x/%02x%02x%02x%02x%02x",
+         b.repeated, b.failed, b.reg, int(b.result), gCpHook->blockRereads(), r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9]);
+    line(false, "pump-offer: notices=%u folds=%u read_ms=%u/%u notice_to_fold_ms=%d fold_to_stop_ms=%d stop_bus=%dmV warm_flag=%u",
+         t.notices, t.folds, t.offerMs, t.offerMaxMs, after(t.foldedAt, t.noticeAt), after(t.stopAt, t.foldedAt),
+         gCpSess->st.fail_vbus_mv, gSourceWarm);
   }
   {
     char text[400];
@@ -2389,8 +2414,11 @@ void PianoPower::serviceCp(uint64_t now)
   if (!gCpHook || gSourcePower.gate.ownsHardware()) return;
   pianopower::Sc8541 &fCp = *gCpHook;
   const bool mustStop = fCp.switching() && (fHandover.active() || fShutdownSeen);
+  // A source that sends another list gets a request for 5 V from the firmware, and VBUS falls: the pump stops in the pass that learns
+  // of it, not with the next one of its clock.
+  const bool offerGone = gCpSess && gCpSess->plan.owns_volt && gCpSess->st.state < PIANO_CPS_STOPPING && offerFolded();
   const bool sessionDue = gCpSess && fPolicyOn && fLink.cfg.strict_contract && !fHandover.acked() &&
-                          !(fShutdownSeen && fPolicyEnded) && now >= gCpSess->nextMs;
+                          !(fShutdownSeen && fPolicyEnded) && (now >= gCpSess->nextMs || offerGone);
   if (!mustStop && !fCp.kickDue(now) && !fCp.guardDue(now) && !sessionDue) return;
   if (fHandover.acked() && !mustStop) return;   // the gauges' I2C idle while asleep (docs/power.md 4)
   GaugeBus &b = gBuses[0];
@@ -2409,7 +2437,12 @@ void PianoPower::serviceCp(uint64_t now)
   givePin(b.sda); givePin(b.scl);
   const uint32_t f = fCp.takeFaults();
   if (gCpSess) gCpSess->faultsCarry |= f;   // the session sees every fault, also those of this pass's own writes
-  if (f) {gCpFaults |= f; note("cp: faults %#x (lost %u, switching %u)", f, fCp.lost(), fCp.switching());}
+  if (f) {
+    const auto &b = fCp.busCount();
+    gCpFaults |= f;
+    note("cp: faults %#x (lost %u, switching %u), bus: %u transfers repeated, %u failed, last register %#x %s", f, fCp.lost(),
+         fCp.switching(), b.repeated, b.failed, b.reg, i2cName(b.result));
+  }
 }
 
 // MiPPS authenticates an eligible PD attachment at 5 V before the buck or pump raises PD voltage. Null: it may start now; else what
@@ -2645,7 +2678,9 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   y.pps_taken_word = S.ppsTaken;
   // the packs: pack A on this bus, pack B on its own, every 700 ms while the pump may run, every 5 s otherwise
   const bool pumping = S.st.state >= PIANO_CPS_BUCK_HOLD && S.st.state <= PIANO_CPS_STOPPING;
-  if (fGauges && now >= S.packsMs + (pumping ? 700u : 5000u)) {
+  // The offer is gone: this pass stops the pump, and the slow readings wait for the next one.
+  const bool offerGone = S.plan.owns_volt && S.st.state < PIANO_CPS_STOPPING && offerFolded();
+  if (fGauges && !offerGone && now >= S.packsMs + (pumping ? 700u : 5000u)) {
     S.packs[0] = readGauge(bus);
     S.packs[1] = gBuses[1].sda.page.va && gBuses[1].scl.page.va ? readBus(gBuses[1]) : GaugeReading();
     S.packsMs = now;
@@ -2653,7 +2688,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   // the board thermistors and the port, on the same clock: the connector rule, the attachment and the health hold from readings of
   // this pass, not the policy's (up to one 5 s codec cycle old); the ADC period (clamped >= 5 s in
   // PianoThermal) sets the freshness bound (period + 2.5 s while RUNNING and <= 10 s).
-  if (now >= S.boardMs + (pumping ? 700u : 1000u)) {
+  if (!offerGone && now >= S.boardMs + (pumping ? 700u : 1000u)) {
     if (!y.sleep_pending) sampleSafety(now, &bus);
     S.boardOk = boardTemps(S.board, now);
     S.portOk = false;
@@ -2801,12 +2836,19 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   S.proved = proved;
   const bool held = S.plan.owns_volt || S.plan.handback || cp.stopPending(), reserved = S.plan.reserve != 0;
   const piano_cp_out before = S.plan.out;
-  IOLockLock(gOfferLock);
-  if (gOffer.folded) y.mca_ready = 0;  // normal contract exit, including off proof
-  IOLockUnlock(gOfferLock);
+  const bool folded = offerFolded();
+  if (folded) y.mca_ready = 0;  // normal contract exit, including off proof
   fHistory.pumpInput(y, S.st, S.drv);
   piano_cp_decide(&y, &S.drv, &S.st, &S.plan);
   fHistory.pumpReason(y, S.st);
+  if (S.plan.events & PIANO_CPS_EV_EXIT) {
+    if (folded) {
+      IOLockLock(gOfferLock);
+      gTimes.stopAt = nowMs();
+      IOLockUnlock(gOfferLock);
+    }
+    if ((S.plan.exit_faults & PIANO_CP_FAULT_HW) && S.drv.stat_valid) memcpy(S.trip, S.drv.stat, sizeof S.trip);
+  }
   // The watch reads the firmware's list and takes an empty one for an offer withdrawn, so it starts from a list the firmware has (W-525).
   // Beside the source's own list that one is always empty: a withdrawn offer is then UCSI's to report, and the bus's.
   if (!S.plan.owns_volt || S.st.active_service != fMca.links || !fWasUp || y.source_loan || S.mca.own)
@@ -2846,8 +2888,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   fMca.cp_high_current = S.drv.mipps_verified &&
       S.mca.current(y, fMca.links, fLink.st.attach_ms);
   if (p.out.req_valid & PIANO_CP_REQ_PPS) {
-    const bool covered = y.mca_ready && !y.mca_blocked && p.out.pps_mv >= y.apdo_min_mv &&
-                         p.out.pps_mv <= y.apdo_max_mv && p.out.pps_ma <= y.apdo_ma;
+    const bool covered = y.mca_ready && !y.mca_blocked && piano_cp_apdo_covers(&y, p.out.pps_mv, p.out.pps_ma);
     if (!covered) {
       gLadderRefusedPps++;
       note("ladder: PPS %u mV %u mA refused: no advertised APDO covers it (refusal %u)", p.out.pps_mv, p.out.pps_ma, gLadderRefusedPps);
@@ -3659,9 +3700,14 @@ void PianoPower::channelReceive(void *context, const uint8_t *data, uint32_t len
     if (folded && !before) {
       ++gTimes.folds;
       gTimes.foldedAt = now;
-      gTimes.zeroAt = gTimes.ackAt = gTimes.readAt = 0;
+      gTimes.zeroAt = gTimes.ackAt = gTimes.readAt = gTimes.stopAt = 0;
     }
     if (gOffer.paused && !paused) gTimes.ackAt = now;
+  }
+  // The firmware says so itself: this thread sends the watch's next read before it waits again (piano_power_offer_poll).
+  if (!consumed && piano_mca_watch_notified(&gOffer, data, length)) {
+    ++gTimes.notices;
+    gTimes.noticeAt = nowMs();
   }
   IOLockUnlock(gOfferLock);
   if (consumed) {
@@ -3799,6 +3845,7 @@ void PianoPower::logMcaNotification(const uint8_t *data, uint32_t length)
 {
   uint32_t id = 0, value = 0;
   if (!piano_mca_notify_fields(data, length, &id, &value)) return;
+  if (id == PIANO_MCA_NOTIFY_WARM) gSourceWarm = value;
   const bool otg = id == 3 || id == 4 || id == 10;
   if (!otg && fNotifyLogged >= 256) return;
   if (!otg && ++fNotifyLogged == 256) note("mca: notification log cap reached: further non-OTG notifications are not logged");
