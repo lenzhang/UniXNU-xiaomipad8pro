@@ -29,6 +29,9 @@ static int krErr(kern_return_t kr) {
     case kIOReturnNotReady: return EPIPE;        /* the DSP is not there */
     case kIOReturnNotOpen: return ENOTCONN;
     case kIOReturnAborted: return ECONNRESET;    /* this client's DSP process has ended */
+    case kIOReturnVMError: return EFAULT;        /* a read-only import of a range that cannot be read */
+    case kIOReturnNoSpace: return ENOSPC;        /* a window: no run of DSP addresses is free */
+    case kIOReturnNotPermitted: return EPERM;
     default: return EIO;
     }
 }
@@ -163,6 +166,24 @@ static int tEndProcess(PfTransport *t) {
     return krErr(IOConnectCallMethod((io_connect_t)t->ctx, PF_UC_SEL_END_PROCESS, NULL, 0, NULL, 0, NULL, NULL, &out, &outSize));
 }
 
+/* One structure in, one out. A kernel without the selector answers ENOTTY. */
+static int tCall(PfTransport *t, uint32_t selector, const void *in, size_t inSize, void *out, size_t outBytes) {
+    size_t outSize = outBytes;
+    const int rc = krErr(IOConnectCallMethod((io_connect_t)t->ctx, selector, NULL, 0, in, inSize, NULL, NULL, out, &outSize));
+    return rc ? rc : outSize < outBytes ? EINVAL : 0;
+}
+static int tImportRead(PfTransport *t, const struct PfDspImportReadIn *in, struct PfDspImportReadOut *out) {
+    return tCall(t, PF_UC_SEL_IMPORT_READ, in, sizeof *in, out, sizeof *out);
+}
+static int tImportRelease(PfTransport *t, int32_t import) {
+    const struct PfDspFreeIn in = {import, 0};
+    struct PfDspSimpleOut out = {0, 0};
+    return tCall(t, PF_UC_SEL_IMPORT_RELEASE, &in, sizeof in, &out, sizeof out);
+}
+static int tWindowMap(PfTransport *t, const struct PfDspWindowMapIn *in, struct PfDspWindowMapOut *out) {
+    return tCall(t, PF_UC_SEL_WINDOW_MAP, in, sizeof *in, out, sizeof *out);
+}
+
 static void tClose(PfTransport *t) {
     if (t->ctx) IOServiceClose((io_connect_t)t->ctx);
     t->ctx = 0;
@@ -192,5 +213,8 @@ PfTransport *pf_darwin_open(void) {
     t->mem_unmap = tMemUnmap;
     t->invoke_wait = tInvokeWait;
     t->end_process = tEndProcess;
+    t->import_read = tImportRead;
+    t->import_release = tImportRelease;
+    t->window_map = tWindowMap;
     return t;
 }

@@ -20,6 +20,7 @@ PUBLIC_HEADERS = (
     'dspqueue.h',
     'AEEStdDef.h',
     'AEEStdErr.h',
+    'fastrpc_import.h',
 )
 
 REQUIRED_DLSYM_SYMBOLS = (
@@ -41,6 +42,10 @@ REQUIRED_DLSYM_SYMBOLS = (
     'remote_handle_control',
     'remote_handle64_control',
     'remote_session_control',
+    'fastrpc_import_readonly',
+    'fastrpc_import_release',
+    'fastrpc_window_map',
+    'fastrpc_window_unmap',
 )
 
 
@@ -48,6 +53,7 @@ PROBE_CPP = r"""
 #include <AEEStdDef.h>
 #include <AEEStdErr.h>
 #include <dspqueue.h>
+#include <fastrpc_import.h>
 #include <remote.h>
 #include <remote64.h>
 #include <rpcmem.h>
@@ -134,6 +140,7 @@ PROBE_C = r"""
 #include <AEEStdDef.h>
 #include <AEEStdErr.h>
 #include <dspqueue.h>
+#include <fastrpc_import.h>
 #include <remote.h>
 #include <remote64.h>
 #include <rpcmem.h>

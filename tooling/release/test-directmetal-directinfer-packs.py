@@ -161,6 +161,7 @@ class Packs(unittest.TestCase):
             '/usr/local/include/piano-fastrpc/remote.h', '/usr/local/include/piano-fastrpc/remote64.h',
             '/usr/local/include/piano-fastrpc/rpcmem.h', '/usr/local/include/piano-fastrpc/dspqueue.h',
             '/usr/local/include/piano-fastrpc/AEEStdDef.h', '/usr/local/include/piano-fastrpc/AEEStdErr.h',
+            '/usr/local/include/piano-fastrpc/fastrpc_import.h',
         }.issubset(dests))
         self.assertEqual(set(tools), {'libcdsprpc.dylib', 'piano-fastrpc-hello', 'piano-fastrpc-dspqueue'})
 

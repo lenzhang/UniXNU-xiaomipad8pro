@@ -32,7 +32,7 @@ copy_kext() {   # a copy of the kext's sources and its host test under $1
 }
 build_port() {  # $1: the port copy; builds $1/port_host (no -Werror: a mutant may leave an unused name)
     local F=$1 f
-    for f in remote_darwin rpcmem_darwin transport_ioconnect dspqueue_darwin dspqueue_rpc_stub; do
+    for f in remote_darwin rpcmem_darwin transport_ioconnect dspqueue_darwin dspqueue_rpc_stub import_darwin; do
         "$CC_BIN" -std=c11 -O1 -w -I "$F/include" -I "$F/src" -I "$D/package/PianoFastrpc" -c "$F/src/$f.c" -o "$F/$f.o" || return 1
     done
     "$CC_BIN" -std=c11 -O1 -w -c "$F/tests/calculator_skel.c" -o "$F/calculator_skel_host.o" || return 1

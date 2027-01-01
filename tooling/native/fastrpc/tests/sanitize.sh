@@ -43,7 +43,7 @@ if [ "$have_kext" = 1 ] && (( cpus > 4 )); then
 fi
 
 echo "== port suite under ASan+UBSan"
-for f in remote_darwin rpcmem_darwin transport_ioconnect dspqueue_darwin dspqueue_rpc_stub; do
+for f in remote_darwin rpcmem_darwin transport_ioconnect dspqueue_darwin dspqueue_rpc_stub import_darwin; do
     "$CC_BIN" -std=c11 -Wall -Wextra -Werror "${SAN[@]}" -I "$F/include" -I "$F/src" -I "$P" -c "$F/src/$f.c" -o "$T/$f.o" || exit 1
 done
 "$CC_BIN" -std=c11 -Wall -Wextra -Werror "${SAN[@]}" -c "$F/tests/calculator_skel.c" -o "$T/calculator_skel.o" || exit 1

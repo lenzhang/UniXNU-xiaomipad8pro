@@ -18,6 +18,7 @@
 #include "../include/rpcmem.h"
 #include "../include/cdsprpc_darwin.h"
 #include "../include/AEEStdErr.h"
+#include "../include/fastrpc_import.h"
 #include "../src/transport.h"
 #include "../../piano-fastrpc-hello/hello_module.h"
 #include "calculator_skel.h"
@@ -374,6 +375,32 @@ static int fakeEndProcess(PfTransport *) {
     return 0;
 }
 
+// Read-only imports: the kernel's checks as far as the library must pass them on. A window is a buffer handle, 15 or 16 here.
+static struct {struct PfDspImportReadIn in; int live; int refuse;} gImport;
+static int fakeImportRead(PfTransport *, const struct PfDspImportReadIn *in, struct PfDspImportReadOut *out) {
+    if (gImport.refuse) return gImport.refuse;
+    gImport.in = *in;
+    gImport.live = 1;
+    *out = {0x10000, 7, 9, 0};
+    return 0;
+}
+static int fakeImportRelease(PfTransport *, int32_t import) {
+    if (import != 0x10000 || !gImport.live) return EINVAL;
+    if (gFake.buf[14].used || gFake.buf[15].used) return EBUSY;
+    gImport.live = 0;
+    return 0;
+}
+static int fakeWindowMap(PfTransport *, const struct PfDspWindowMapIn *in, struct PfDspWindowMapOut *out) {
+    if (in->import != 0x10000 || in->flags || in->offset > gImport.in.bytes || in->length > gImport.in.bytes - in->offset) return EINVAL;
+    const int i = gFake.buf[14].used ? 15 : 14;
+    if (gFake.buf[i].used) return ENOSPC;
+    gFake.buf[i].mem = mmap(nullptr, in->length, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+    gFake.buf[i].bytes = in->length;
+    gFake.buf[i].used = 1;
+    *out = {i + 1, 0, 0x140000000ull + in->offset};
+    return 0;
+}
+
 static void fakeClose(PfTransport *) {++gFake.closeCalls;}
 
 static PfTransport gFakeTransport;    // the fake with every op (makeFake fills it)
@@ -381,7 +408,7 @@ static PfTransport gFakeTransport;    // the fake with every op (makeFake fills 
 static PfTransport makeFake() {
     memset(&gFake, 0, sizeof gFake);
     gFakeTransport = {0, fakeInvoke, fakeAlloc, fakeFree, fakeMap, fakeUnmap, fakeGetInfo, fakeClose, fakeMemMap,
-                      fakeMemUnmap, fakeWaitInvoke, fakeEndProcess};
+                      fakeMemUnmap, fakeWaitInvoke, fakeEndProcess, fakeImportRead, fakeImportRelease, fakeWindowMap};
     return gFakeTransport;
 }
 
@@ -1304,6 +1331,61 @@ static void htp_iface_wire(void)
     CHECK_S(remote_handle64_close(h), 0);
 }
 
+// fastrpc_import.h: what reaches the kernel, and that a window goes through fastrpc_mmap like any fd.
+static void read_imports()
+{
+    static const uint8_t file[4096] = {1};              // only its address matters to the fake
+    constexpr uint64_t bytes = 18600001536ull, offset = 16ull << 30, part = 520ull << 20;
+    int import = -1, a = -1, b = -1, c = -1;
+    fastrpc_import_info info = {};
+    uint64_t dsp = 0;
+    for (const int refused : {EFAULT, ENOMEM, EBUSY}) {
+        gImport.refuse = refused;
+        CHECK_S(fastrpc_import_readonly(file, bytes, &import, &info), refused);
+        CHECK_S(import, -1);
+    }
+    gImport.refuse = 0;
+    CHECK_S(fastrpc_import_readonly(nullptr, bytes, &import, &info), EINVAL);
+    CHECK_S(fastrpc_import_readonly(file, 0, &import, &info), EINVAL);
+    CHECK_S(fastrpc_import_readonly(file, bytes, nullptr, &info), EINVAL);
+    CHECK_S(fastrpc_import_readonly(file, bytes, &import, &info), 0);
+    CHECK(gImport.in.address == (uint64_t)(uintptr_t)file && gImport.in.bytes == bytes && gImport.in.flags == 0);
+    CHECK(import == 0x10000 && info.large_blocks == 7 && info.tables == 9);
+    CHECK_S(fastrpc_window_map(import, offset, part, &a, &dsp), 0);      // past 4 GiB: 64 bits all the way
+    CHECK(dsp == 0x140000000ull + offset);
+    CHECK_S(fastrpc_window_map(import, 0, part, &b, nullptr), 0);
+    CHECK(a != b);
+    CHECK_S(fastrpc_window_map(import, 0, part, &c, nullptr), ENOSPC);
+    CHECK_S(fastrpc_window_map(import, bytes, part, &c, nullptr), EINVAL);
+    CHECK_S(fastrpc_window_map(import, 0, 0, &c, nullptr), EINVAL);
+    CHECK_S(c, -1);
+    void *const at = const_cast<uint8_t *>(file);
+    CHECK_S(fastrpc_mmap(CDSP_DOMAIN_ID, a, at, 0, part, FASTRPC_MAP_FD), 0);
+    CHECK(gFake.lastMapFd == a && gFake.lastMapLength == part);
+    void *va = nullptr;
+    size_t size = 0;
+    CHECK_S(fastrpc_buffer_ref(CDSP_DOMAIN_ID, a, 0, &va, &size), 0);    // a queue packet finds the window by its fd
+    CHECK(va == at && size == part);
+    CHECK_S(fastrpc_munmap(CDSP_DOMAIN_ID, a, at, part), 0);
+    CHECK_S(fastrpc_import_release(import), EBUSY);
+    CHECK_S(fastrpc_window_unmap(a), 0);
+    CHECK_S(fastrpc_window_unmap(a), EINVAL);
+    CHECK_S(fastrpc_window_unmap(b), 0);
+    CHECK_S(fastrpc_import_release(import), 0);
+    CHECK_S(fastrpc_import_release(import), EINVAL);
+    // A transport that was built before them.
+    PfTransport old = *pf_transport_override;
+    old.import_read = nullptr;
+    old.import_release = nullptr;
+    old.window_map = nullptr;
+    PfTransport *const now = pf_transport_override;
+    pf_transport_override = &old;
+    CHECK_S(fastrpc_import_readonly(file, bytes, &import, nullptr), ENOTTY);
+    CHECK_S(fastrpc_window_map(import, 0, part, &a, nullptr), ENOTTY);
+    CHECK_S(fastrpc_import_release(import), ENOTTY);
+    pf_transport_override = now;
+}
+
 int main()
 {
     absent_driver();          // first: pins the no-driver path before anything caches a transport
@@ -1323,6 +1405,7 @@ int main()
     rpcmem_errors();
     controls_and_info();
     buffer_maps();
+    read_imports();
     session_controls();
     wait_invoke();
     htp_iface_wire();

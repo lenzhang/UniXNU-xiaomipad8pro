@@ -143,7 +143,7 @@ def manifest_tests(tmp):
     rpc_files = names['piano-fastrpc-tools']['files']
     rpc_links = names['piano-fastrpc-tools']['links']
     rpc_headers = {f'/usr/local/include/piano-fastrpc/{h}' for h in (
-        'remote.h', 'remote64.h', 'rpcmem.h', 'dspqueue.h', 'AEEStdDef.h', 'AEEStdErr.h')}
+        'remote.h', 'remote64.h', 'rpcmem.h', 'dspqueue.h', 'AEEStdDef.h', 'AEEStdErr.h', 'fastrpc_import.h')}
     check(all(f['build'] == 'script' for f in ane_files) and
           {f['dest'] for f in ane_files} == {'/usr/local/libexec/piano-aned-helper', '/usr/local/libexec/piano-ane-cpu',
               '/usr/local/libexec/piano-ane-dsp', '/private/var/piano/npu-dsp/libpiano_npu_skel.so'} and
