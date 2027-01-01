@@ -248,6 +248,48 @@ It prints microseconds for the wiring, and the minimum, median, mean and maximum
 of the DSP process is in the first MEM_MAP, which has a line of its own. It runs no code on the DSP, so it does not show that the
 DSP reads the right bytes.
 
+## Large pages for the driver's own buffers
+
+DirectInfer measured on a tablet that one HMX multiply gets slower the wider its result rows are spread: 2,048 rows of 8 KB take
+6.7 to 6.9 ms within 4 MB, 7.7 ms within 16 MB and 9.8 ms within 64 MB. Their explanation is the SMMU's TLB. So a buffer of 2 MiB
+or more that the driver allocates (`rpcmem_alloc`, and a DSP process's own heap requests) is made of the largest pieces of
+contiguous memory there are. File imports are not changed (above), nor is the process's message arena.
+
+| Piece | What the SMMU reads | One TLB entry can cover |
+| --- | --- | --- |
+| 2 MiB, aligned to 2 MiB | one level-2 block entry, no table | 2 MiB |
+| 64 KiB, aligned to 64 KiB | 16 level-3 entries with the contiguous bit | 64 KiB |
+| 4 KiB, anywhere (as before) | one level-3 entry | 4 KiB |
+
+- **Order.** The driver asks for 2 MiB pieces until the buffer is full or the system has none, then for 64 KiB pieces in the same
+  way, and the rest are ordinary pages. The 2 MiB pieces come first in the buffer. An allocation never fails because memory is
+  fragmented.
+- **What a miss costs.** A failed search for contiguous memory takes about 0.24 s on this kernel and holds up the whole tablet. So
+  the first miss ends the asking for that size: at most two failed searches per buffer, of whatever size. After a miss nobody
+  asks for that size or a larger one for 5 s, as in the GPU driver. A test that frees a buffer and wants large pages again waits
+  5 s first.
+- **Kernel addresses.** A piece comes with a kernel mapping. The driver gives it back at once and keeps the pages through a
+  descriptor of their VM objects, so 2.5 GB of buffers take no lasting room in the kernel's address range, which the GPU's buffers
+  need too. At most 128 MiB are mapped for a moment.
+- **Caches.** XNU zeroes a piece through the CPU's cache before its pages become write-combined, and that change does not clean
+  the cache. The driver cleans and invalidates the pieces before it maps them.
+- **The end.** As for every buffer: the level-2 entries are cleared, the bank's TLB is invalidated, the SMMU confirms, and only
+  then are the pages unwired and the addresses given out again. No valid entry is ever changed into another valid one, which is
+  what the SMMU's break-before-make rule asks for. Without the confirmation everything stays.
+
+`machdep.piano_fastrpc_state` ends with a line that says how the buffers are made up, in bytes:
+
+```
+pages 2m=476053504 64k=0 4k=26214400 last_2m=476053504 last_64k=0 last_4k=0 searches=227 misses=0 paused=0
+```
+
+`2m`, `64k` and `4k` are all live buffers of the driver's own, the arenas included (they are in `4k`). `last_*` is the newest buffer
+of 2 MiB or more, of any program. `searches` counts the pieces asked for since the start, `misses` the failed ones, and `paused` the
+buffers that did not ask for a size because of a miss in the last 5 s. Read the line right after an allocation, and keep it with the
+measurement: without large pages in `last_2m` the run says nothing about them.
+
+Not measured yet on a tablet: the gain, the time an allocation takes, and how many 2 MiB pieces a tablet in use still has.
+
 ## D1: the NPU lane probe (REA 2026-12-16)
 
 The D1 kit is one RAM image and one pad check. What it needs:
