@@ -142,6 +142,7 @@ DIRS = {'/Library/LaunchDaemons': 'daemon', '/Library/LaunchAgents': 'agent', '/
         '/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610': 'file',   # the built-in panel's desktop sizes
         '/Library/Preferences/SystemConfiguration': 'file',   # DiskArbitration system configuration plist (unit piano-diskarbitration)
         '/usr/local/share/piano/wallpaper': 'file',   # the still wallpaper's data files (unit piano-still-wallpaper)
+        '/usr/local/share/piano-touchid': 'file',     # the service's job (unit piano-touchid): launchd loads none from /usr/local/lib*
         **{directory: 'file' for directory in VIEW_JOB_DIRS}}
 # A Metal plugin bundle's files (IOGPU looks for <MetalPluginName>.bundle in /Library/GPUBundles first; docs/data-store.md section 5):
 # Contents/Info.plist, Contents/MacOS/<file>, Contents/Resources/<file>.
