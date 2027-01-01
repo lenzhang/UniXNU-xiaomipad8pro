@@ -612,6 +612,11 @@ drivers work as plain pins) and wrapper 1's engine 7 (the debug UART). No driver
 Linux turns unused clocks off at boot). A branch vote is not a vote on CX: in trial 3 the AOP's list had no `apps` with that word up. It
 costs the clock's own power.
 
+**Open: what does CX off cost the blocks in CX?** After the first sleeps in which it went off (tablet 1, trial 5: 20 and 30 s in `cl5`, 300 s in
+`ss3`) the disk, Wi-Fi, the display, all 8 CPUs and the GPU worked, with no SMMU fault; a sound did not play (four tries of 90 s). The cause is
+not known: nobody had played one before the sleeps or after each, and neither this kernel nor the amplifiers' clock votes that go and come
+back had been tried with sound after a sleep. Touch, the cameras, Bluetooth and the external display were not looked at. Until both are answered, CX off is for trials only.
+
 `machdep.piano_rpmh_tcs` (root, read only) shows the TCSes, the table with both values and the last suspend's verdict;
 `machdep.piano_rpmh_subsys` (PianoPower) the sleep statistics the subsystems publish. The proof of CX collapse is the AOP's `cxsd` count and time
 across a suspend. Tests: `tooling/k27/test-piano-suspend.py` (the kernel file on a model of the tablet), `tooling/k27/test-piano-rtc-set.py`.
