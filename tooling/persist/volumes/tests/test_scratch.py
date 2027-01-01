@@ -165,6 +165,7 @@ class Cryptexes(unittest.TestCase):
             for name, data in self.FILES.items():
                 (root / 'in' / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / 'in' / name).write_bytes(data)
+                os.utime(root / 'in' / name, (1798829099, 1798829099))   # whole seconds: the tar of an older macOS keeps no more
             (root / 'm').mkdir()
             (root / 'disk').touch()
 

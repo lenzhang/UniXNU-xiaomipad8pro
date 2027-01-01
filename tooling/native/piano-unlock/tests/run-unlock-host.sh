@@ -15,6 +15,7 @@
 #   4. Full arm64e build + strict codesign verification + symbol & policy audit
 
 set -euo pipefail
+trap 'echo "FAIL: run-unlock-host.sh line $LINENO: $BASH_COMMAND" >&2' ERR   # a silent step says which one it was
 
 TESTS_DIR="$(cd "$(dirname "$0")" && pwd)"
 UNLOCK_DIR="$(cd "$TESTS_DIR/.." && pwd)"
