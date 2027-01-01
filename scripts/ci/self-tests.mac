@@ -166,3 +166,5 @@ tooling/userland/tests/test-driver-exchange.py  # BSD's stat -f, APFS clones and
 tooling/w49-ultimate-installer/tests/test_gui_probe_shell.py  # macOS tools, headers or an arm64 compiler: fails on the build machine, passes on a Mac
 tooling/native/piano-pen-strokes/tests/test_pen_strokes.py  # xcrun and CoreGraphics
 tooling/native/piano-page-scroll/tests/test_page_scroll.py  # xcrun, AppKit and BSD's base64 -D
+package/PianoFingerprint/tests/test_finger.py  # an arm64 compiler
+tooling/native/piano-touchid/test_boot_task.py  # shasum and the sh of macOS
