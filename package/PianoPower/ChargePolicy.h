@@ -335,6 +335,7 @@ typedef struct {
     uint8_t contract_ok, notify_holds;   /* T-14b: the last decision had a valid contract; notification holds in a row */
     uint8_t contract_cls;                /* ... and the class it planned (what a hold shows; 0 none) */
     uint64_t contract_notify_since;
+    uint64_t contract_gap_ms;            /* the first decision without the contract a raised fixed 9 V stood on; 0: it stands */
     uint32_t transition_ma;
     uint8_t handover_fault;       /* refusal/timeout is not successful hardware handover */
     /* the float voltage; fv_hold: cfg.fv_hot's hold at the warm float (the higher pack within 5 mV of 4060) */

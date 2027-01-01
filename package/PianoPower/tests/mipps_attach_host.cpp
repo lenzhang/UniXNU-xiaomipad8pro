@@ -185,7 +185,7 @@ Floor ordinary(bool ucsiOnly)
   Plug b(a, false);
   b.plugIn();
   b.go(60000);
-  CHECK(gFw.busUv == 9000000 && !gA.exchanges && b.icl() >= 1600 && b.shows("wait=no-key") && b.shows("ordinary_pd=1"));
+  CHECK(gFw.busUv == 9000000 && !gA.exchanges && gA.asked9 == 1 && b.icl() == 3000 && b.shows("wait=no-key") && b.shows("ordinary_pd=1"));
   return {b.icl(), gFw.busUv};
 }
 
@@ -229,7 +229,7 @@ void passes()
   Plug b(a);
   b.plugIn();
   b.go(40000);
-  CHECK(gA.verified == 1 && ChargeLink::pdAuthenticated(b.p.fMca, b.p.mippsExchangeCurrent()) && gFw.busUv == 9000000 && b.icl() >= 1600);
+  CHECK(gA.verified == 1 && ChargeLink::pdAuthenticated(b.p.fMca, b.p.mippsExchangeCurrent()) && gFw.busUv == 9000000 && b.icl() == 3000);
 }
 
 struct Failure {
@@ -272,7 +272,7 @@ void fails()
       b.plugIn();
       b.go(90000);
       // never less than without the exchange, and as soon as it is over
-      CHECK(gFw.busUv == floor.busUv && b.icl() == floor.icl);
+      CHECK(gFw.busUv == floor.busUv && b.icl() == floor.icl && gA.asked9 == 1);
       CHECK(b.nine && b.nine - plugged <= f.within && !b.nineInExchange);
       // a bounded number of exchanges and of the charger's resets
       CHECK((f.exchanges == gA.exchanges || gA.failWrite == 0x21002) && gMippsRuns == f.exchanges && gA.reset == f.resets);

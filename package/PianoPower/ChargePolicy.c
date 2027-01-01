@@ -34,6 +34,7 @@
 #define NOTIFY_HOLD_MS 3000u      /* T-14b: a UCSI notification in flight younger than this holds the limits in force, */
 #define NOTIFY_HOLD_MAX 3u        /* for at most this many decisions in a row; then the contract counts as lost */
 #define HV_PD_ROW_MA 1600u       /* stock in_pd, and the most the firmware requests for a fixed 9 V by voltage (0x21018) */
+#define HV_REREAD_MS 2000u       /* UCSI has this long to read the request of a 9 V in force anew (48 ms on the wire, seen 32 ms) */
 #define HV_FIXED_MORE_MS 10000u  /* a fixed 9 V stands this long before more current is asked: two charger cycles read its list anew */
 #define RECHARGE_BP 9900         /* after full, what a load above the charger took is put back from here (X: 9700) */
 #define HV_CUT_STEP_MA 500u      /* a 9 V that sags gives this much less the next time, never below 1600, */
@@ -1270,6 +1271,7 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
         s->contract_notify_since = in->contract_notify_ms;
     } else if (in->contract_notify_ms < s->contract_notify_since) s->contract_notify_since = in->contract_notify_ms;
     const int contract = strict_contract(in);
+    if (contract || s->hv != PIANO_CHG_HV_ON) s->contract_gap_ms = 0;
     /* charge/mipps2: 5 V confirmed on a fixed contract, or on a PPS contract at 5 V whose APDO the latest list holds (the firmware
      * moved to a verified MiPPS adapter's vendor object by itself): the next stage may then be asked */
     const int at5 = contract && in->contract_mv < HV_5V_MAX_MV && (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv < HV_5V_MAX_MV &&
@@ -1376,7 +1378,14 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
                                      now >= in->contract_notify_ms && now >= s->contract_notify_since &&
                                      now - s->contract_notify_since < 5000 && healthy &&
                                      (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= HV_MIN_MV && in->bus_mv <= HV_MAX_MV;
-        if (notify_observing) {
+        /* W-525: the answer to more current at the 9 V in force (ask_fixed_current) is a new request, and the observer drops the old
+         * one until it has read the new one twice, with a decision in between. That gap took every source that granted 3 A back to
+         * 5 V, then to 9 V at 1600 mA for the rest of the attach. The bus did not move: the session waits for the reading. */
+        if (!s->contract_gap_ms) s->contract_gap_ms = now;
+        const int rereading = in->contract_observing && !in->contract_notify_pending && s->hv == PIANO_CHG_HV_ON && !s->hv_pps &&
+                              s->fixed_ma_asked && now - s->contract_gap_ms < HV_REREAD_MS && healthy &&
+                              (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= HV_MIN_MV && in->bus_mv <= HV_MAX_MV;
+        if (notify_observing || rereading) {
             s->voltage_observe_hold = 1;
             s->contract_transition = 1;
             s->transition_ma = barrier_ma(in, s->hv_ma);
