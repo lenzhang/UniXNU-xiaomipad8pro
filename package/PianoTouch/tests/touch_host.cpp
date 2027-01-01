@@ -743,26 +743,54 @@ void testCalibration()
   CHECK(std::memcmp(kSyntheticCalibration.rowMap, c.rowMap, sizeof c.rowMap) == 0 &&
         std::memcmp(kSyntheticCalibration.columnMap, c.columnMap, sizeof c.columnMap) == 0);
 #endif
-  // The centroid exactly, on an asymmetric blob without noise: the weights are delta - 25 (corners of 30 count 5, not 30).
+  // The centroid exactly, on an asymmetric blob without noise: the weights are delta - 25 (corners of 30 count 5, not 30), a node of
+  // another contact (its signal rises away from the peak, or its peak is as near) none.
   {
-    std::vector<int32_t> d(2400, 0);
-    auto at = [&](int r, int cc) -> int32_t & { return d[size_t(r * 60 + cc)]; };
+    auto m = std::make_unique<Matrix>();
+    MatrixConfig cfg;
+    cfg.cal = &c;
+    matrixReset(*m, cfg);
+    m->rows = 40;
+    m->cols = 60;
+    auto at = [&](int r, int cc) -> int32_t & { return m->delta[r * 60 + cc]; };
     at(10, 45) = 600; at(10, 44) = 300; at(10, 46) = 40; at(9, 45) = at(11, 45) = 200;
     at(9, 44) = at(11, 44) = at(9, 46) = at(11, 46) = 30;
-    int32_t x10 = 0, y10 = 0;
-    calibratedCentroid(c, d.data(), 10, 45, &x10, &y10);
+    at(10, 47) = 25;                      // no more than the offset: not counted, and the end of the contact
+    at(10, 48) = 500;
+    at(12, 45) = 260;                     // 200 then 260: another finger's, not yet a peak of its own
+    m->cand[0] = Matrix::Candidate{10, 45, 600, false};
+    const detail::NodeBox b = detail::contactNodes(*m, 1, 0, 1);
+    CHECK(b.r0 == 9 && b.r1 == 11 && b.c0 == 44 && b.c1 == 46);
     const int64_t wx[3] = {275 + 5 + 5, 575 + 175 + 175, 15 + 5 + 5}, wy[3] = {175 + 5 + 5, 275 + 575 + 15, 175 + 5 + 5};
     int64_t sx = 0, sy = 0, w = 0;
     for (int k = 0; k < 3; ++k) {
+      CHECK(m->colWeight[44 + k] == wx[k] && m->rowWeight[9 + k] == wy[k]);
       sx += wx[k] * c.columnMap[44 + k] * 10;
       sy += wy[k] * c.rowMap[9 + k] * 10;
       w += wx[k];
     }
-    CHECK(x10 == int32_t((2 * sx + w) / (2 * w)) && y10 == int32_t((2 * sy + w) / (2 * w)));
-    at(10, 45) = 20; at(10, 44) = at(10, 46) = at(9, 45) = at(11, 45) = 0;
-    at(9, 44) = at(11, 44) = at(9, 46) = at(11, 46) = 0;
-    calibratedCentroid(c, d.data(), 10, 45, &x10, &y10);
-    CHECK(x10 == c.columnMap[45] * 10 && y10 == c.rowMap[10] * 10);   // nothing above the offset: the peak's own electrode
+    CHECK(axisPosition(m->colWeight, b.c0, b.c1, 60, [&](int32_t i) { return int64_t(c.columnMap[i]) * 10; }) == (2 * sx + w) / (2 * w));
+    CHECK(axisPosition(m->rowWeight, b.r0, b.r1, 40, [&](int32_t i) { return int64_t(c.rowMap[i]) * 10; }) == (2 * sy + w) / (2 * w));
+    // Two peaks two nodes apart: the node between them is nobody's.
+    m->cand[1] = Matrix::Candidate{10, 47, 500, false};
+    at(10, 46) = 300; at(10, 47) = 500;
+    const detail::NodeBox two = detail::contactNodes(*m, 2, 0, 2);
+    CHECK(two.c0 == 44 && two.c1 == 45);
+    // Nothing above the offset: the peak's own electrode.
+    at(10, 45) = 20;
+    const detail::NodeBox none = detail::contactNodes(*m, 1, 0, 3);
+    CHECK(axisPosition(m->colWeight, none.c0, none.c1, 60, [&](int32_t i) { return int64_t(c.columnMap[i]) * 10; }) == c.columnMap[45] * 10);
+  }
+  // At the border: a finger whose half is off the glass counts up to its mirror image; two nodes always do; the other border alike.
+  {
+    const int32_t low[6] = {500, 600, 500, 300, 100, 20};   // centred on node 1: 0, 1, 2 and no more
+    int32_t high[60] = {};
+    for (int i = 0; i < 6; ++i) high[59 - i] = low[i];
+    auto node = [](int32_t i) { return int64_t(i) * 1024; };
+    const int64_t x = axisPosition(low, 0, 5, 60, node), y = axisPosition(high, 54, 59, 60, node);
+    CHECK(x > 1024 - 110 && x < 1024 + 110 && y > 58 * 1024 - 110 && y < 58 * 1024 + 110);
+    const int32_t edge[4] = {700, 300, 60, 5};
+    CHECK(axisPosition(edge, 0, 3, 60, node) == (2 * 300 * 1024 + 1000) / 2000);   // off the glass's edge: the first two nodes
   }
   // Contacts through the matrix with the calibration: interior (no edge mapping), at an edge, reversed Y, and the fallback.
   auto m = std::make_unique<Matrix>();
@@ -1021,7 +1049,7 @@ struct Pipeline {
   bool clean() const { return nativeIdle(nat) && (sent.empty() || !touching(sent.back().report)); }
 };
 static bool near(double a, double b, double tolerance) { return std::fabs(a - b) <= tolerance; }
-// Positions: the 3 x 3 centroid of the linear map lands within about 8 px (0.6 mm) of a Gaussian's centre.
+// Positions: the centroid lands within about 6 px (0.45 mm) of a Gaussian's centre (tests/touch_press_host.cpp has them in mm).
 constexpr double kPx = 12;
 
 // The matrix's points: two fingers apart are two points, a ridge with no dip one, a palm one large blob with its peaks counted, a
@@ -1039,7 +1067,7 @@ static void testPoints()
   CHECK(m.points[0].peak > m.points[1].peak && near(m.points[0].x, nodeX(40), 3) && near(m.points[0].y, nodeY(25), 3));
   CHECK(m.points[0].area >= 5 && m.points[0].area <= 16 && m.points[0].blobPeaks == 1 && m.touching);
   CHECK(near(m.x, nodeX(40), 3));   // the single contact: the strongest
-  // Two fingers three nodes apart (fingertips side by side): still two, neither pulled toward the other by the widened window.
+  // Two fingers three nodes apart (fingertips side by side): still two, neither pulled toward the other.
   CHECK(feed({finger(nodeX(20), nodeY(20)), finger(nodeX(23), nodeY(20))}) && m.pointCount == 2);
   for (uint32_t i = 0; i < m.pointCount; ++i)
     CHECK(near(m.points[i].x, nodeX(20), kPx) || near(m.points[i].x, nodeX(23), kPx));
@@ -1055,7 +1083,7 @@ static void testPoints()
     }
     CHECK(hi - lo <= 3 && yhi - ylo <= 3 && near(lo, nodeX(29.5), kPx) && near(ylo, nodeY(19.5), kPx));
   }
-  // The widened window across a sweep: the position follows the finger monotonically, within the tolerance everywhere.
+  // Across a sweep: the position follows the finger monotonically, within the tolerance everywhere.
   {
     int32_t last = -1;
     bool monotonic = true, close = true;

@@ -8,13 +8,13 @@
 //   - each later frame: delta = raw - reference, then the per-column median and the per-row median removed (line noise);
 //     while no node is near the threshold the reference follows the raw values by 1/8 (drift);
 //   - peaks: nodes >= threshold (200) that no 3 x 3 neighbour beats (ties to the first in scan order), each the weighted centroid
-//     of its positive 3 x 3 neighbourhood (1/1024 node), widened toward a stronger neighbour's side (centroidWindow, new here);
+//     of the contact's own nodes (1/1024 node; contactNodes and axisPosition, new here);
 //   - the contact nearest the last one (within 400 px) while touching, else the strongest peak;
 //   - panel position: X along the 60 columns (3200 px), Y along the 40 rows (2136 px).
 // The position, with this unit's calibration (Calibration, from this tablet's own Android: PanelNumbers.h; never committed):
 // piano-thp's (xiaomipad-8pro-mainline device/piano-thp, Apache-2.0, "Modified from xiaomi-sheng-thp by ianchb"; UPSTREAM)
-// domainContact over the peak's 3 x 3 nodes (here centroidWindow's): the average of column_map / row_map (electrode centres,
-// pixels x 10) weighted by max(delta - 25, 0), rounded; then mapEdgeAxis on each axis (the edge stretch: edge_size, edge_gain /
+// domainContact: the average of column_map / row_map (electrode centres, pixels x 10) over the contact's nodes, weighted by
+// max(delta - 25, 0), rounded; then mapEdgeAxis on each axis (the edge stretch: edge_size, edge_gain /
 // edge_base; Y with its low edge bias), then the orientation, then / 10 to pixels. Without one: linear over the matrix (node
 // centres at (i + 1/2) / n).
 // Orientation (piano-thp orientation.hpp, MIT): X never flipped; Y reversed on both panels, unless a calibration built in says
@@ -85,57 +85,40 @@ inline int32_t mapEdgeAxis(int32_t value, int32_t maximum, bool lowEdgeBias, con
   return value;
 }
 
-// The centroid's window around a peak at (r, c): its 3 x 3 nodes, widened on each axis by one node toward the strictly stronger
-// neighbour when that node is at most half of the neighbour (this contact's own tail, not the flank of another one beside it). A
-// contact between two electrodes, whose peak node flickers between them from frame to frame, so keeps one window and one position
-// (with the plain 3 x 3 window it jumped by about 15 px each time); on a node, and at the matrix's border, the window is the 3 x 3.
-struct CentroidWindow {
-  int32_t r0, r1, c0, c1;
-};
-inline CentroidWindow centroidWindow(const int32_t *delta, int32_t rows, int32_t cols, int32_t r, int32_t c)
+// One axis of a contact's position. weight[first..last]: what its nodes weigh per row (or column), of n on the glass; at(i): where
+// electrode i is, in the caller's unit. The position is their weighted mean. At the matrix's border part of the finger is off the
+// glass, and the mean would move inward as the finger flattens: there only the nodes up to the border's mirror image about the
+// position count (the last one in part), at least two of them (nearer the edge than that, mapEdgeAxis has the rest to do).
+template <class At> inline int64_t axisPosition(const int32_t *weight, int32_t first, int32_t last, int32_t n, At at)
 {
-  auto at = [&](int32_t rr, int32_t cc) { return delta[rr * cols + cc]; };
-  CentroidWindow w{r - 1, r + 1, c - 1, c + 1};
-  if (c > 0 && c + 1 < cols) {
-    const int32_t left = at(r, c - 1), right = at(r, c + 1);
-    if (right > left && c + 2 < cols && 2 * int64_t(at(r, c + 2)) <= right) w.c1 = c + 2;
-    else if (left > right && c >= 2 && 2 * int64_t(at(r, c - 2)) <= left) w.c0 = c - 2;
-  }
-  if (r > 0 && r + 1 < rows) {
-    const int32_t up = at(r - 1, c), down = at(r + 1, c);
-    if (down > up && r + 2 < rows && 2 * int64_t(at(r + 2, c)) <= down) w.r1 = r + 2;
-    else if (up > down && r >= 2 && 2 * int64_t(at(r - 2, c)) <= up) w.r0 = r - 2;
-  }
-  if (w.r0 < 0) w.r0 = 0;
-  if (w.c0 < 0) w.c0 = 0;
-  if (w.r1 >= rows) w.r1 = rows - 1;
-  if (w.c1 >= cols) w.c1 = cols - 1;
-  return w;
-}
-
-// piano-thp's domainContact over the nodes around a peak at (r, c) of a 40 x 60 row-major delta matrix (its 3 x 3 nodes, here in
-// centroidWindow's window): the electrode positions (pixels x 10) weighted by max(delta - 25, 0), rounded to the nearest unit; a
-// peak at or below the offset gives its own electrode. Before the edge mapping and the orientation.
-inline void calibratedCentroid(const Calibration &cal, const int32_t *delta, int32_t r, int32_t c, int32_t *x10, int32_t *y10)
-{
-  int64_t w = 0, sx = 0, sy = 0;
-  const CentroidWindow win = centroidWindow(delta, 40, 60, r, c);
-  for (int32_t rr = win.r0; rr <= win.r1; ++rr)
-    for (int32_t cc = win.c0; cc <= win.c1; ++cc) {
-      if (delta[rr * 60 + cc] <= kCoordinateReduce) continue;
-      const int64_t k = delta[rr * 60 + cc] - kCoordinateReduce;
+  constexpr int64_t kOne = 1024;
+  const bool low = first == 0 && last > 1, high = !low && last == n - 1 && first < n - 2;
+  auto share = [&](int32_t i, int64_t reach) -> int64_t {   // node i's part inside `reach` from the border (1/1024 node)
+    if (!low && !high) return kOne;
+    const int64_t in = reach - (low ? i : n - 1 - i) * kOne;
+    return in < 0 ? 0 : in > kOne ? kOne : in;
+  };
+  int64_t reach = int64_t(n) * kOne;
+  for (unsigned pass = 0; (low || high) && pass < 24; ++pass) {
+    int64_t w = 0, s = 0;
+    for (int32_t i = first; i <= last; ++i) {
+      const int64_t k = weight[i] * share(i, reach);
       w += k;
-      sx += k * cal.columnMap[cc] * kUnits;
-      sy += k * cal.rowMap[rr] * kUnits;
+      s += k * (2 * (low ? i : n - 1 - i) + 1);
     }
-  if (!w) {
-    *x10 = cal.columnMap[c] * kUnits;
-    *y10 = cal.rowMap[r] * kUnits;
-    return;
+    if (!w) break;
+    int64_t next = s * kOne / w;   // twice the distance from the border to the mean
+    if (next < 2 * kOne) next = 2 * kOne;
+    if (next >= reach) break;
+    reach = next;
   }
-  const int64_t x = (2 * sx + w) / (2 * w), y = (2 * sy + w) / (2 * w);
-  *x10 = int32_t(x >= cal.columnMaximum ? cal.columnMaximum - 1 : x);
-  *y10 = int32_t(y >= cal.rowMaximum ? cal.rowMaximum - 1 : y);
+  int64_t w = 0, s = 0;
+  for (int32_t i = first; i <= last; ++i) {
+    const int64_t k = weight[i] * share(i, reach);
+    w += k;
+    s += k * at(i);
+  }
+  return w ? (2 * s + w) / (2 * w) : at(first);
 }
 
 struct MatrixConfig {
@@ -155,6 +138,7 @@ enum class Feed : uint8_t { badChecksum, skipped, learning, otherType, decoded }
 struct MatrixPoint {
   int32_t x, y;               // panel pixels, as the single contact's
   int32_t peak;               // the peak's delta
+  int32_t load;               // what its nodes weigh together: grows as the finger presses, hardly changes as it moves (0: not known)
   uint16_t row, col;          // the peak's node
   uint16_t area;              // nodes of its blob (0xffff at most)
   uint8_t blobPeaks;          // peaks in that blob (after the saddle merge)
@@ -186,6 +170,8 @@ struct Matrix {
   MatrixBlob blobs[kMaxBlobs + 2];
   uint8_t label[kMaxNodes];
   uint16_t queue[kMaxNodes];
+  uint8_t mine[kMaxNodes];                       // contactNodes: the contact (1..) a node was last counted for, 0 none
+  int32_t rowWeight[256], colWeight[256];        // and what its nodes weigh per row and per column
   // matrixFeed's scratch (here, not on a 16 KiB kernel stack): the peak candidates.
   struct Candidate {
     int32_t r, c, v;
@@ -275,6 +261,49 @@ inline void toPanel(const Matrix &m, const Point &p, int32_t *x, int32_t *y)
   *x = clampTo(u, kPanelW);
   *y = clampTo(v, kPanelH);
 }
+// The nodes of the contact whose peak is candidate k (number: 1.. in this frame), weighed into m.rowWeight / m.colWeight: from the
+// peak outward to every neighbour above kCoordinateReduce that is not another contact's: it does not rise by more than a quarter
+// (saddlePercent's dip inside one contact), and no other contact's peak is as near. Each weighs max(delta -
+// kCoordinateReduce, 0), so a node enters and leaves with no weight, and a finger that flattens grows on all sides of one position.
+struct NodeBox {
+  int32_t r0, r1, c0, c1;
+};
+inline NodeBox contactNodes(Matrix &m, uint32_t nc, uint32_t k, uint8_t number)
+{
+  const int32_t R = int32_t(m.rows), C = int32_t(m.cols), pr = m.cand[k].r, pc = m.cand[k].c;
+  for (int32_t i = 0; i < 256; ++i) m.rowWeight[i] = m.colWeight[i] = 0;
+  NodeBox b{pr, pr, pc, pc};
+  uint32_t head = 0, tail = 0;
+  m.queue[tail++] = uint16_t(pr * C + pc);
+  m.mine[pr * C + pc] = number;
+  while (head < tail) {
+    const int32_t node = m.queue[head++], r = node / C, c = node % C, v = m.delta[node];
+    if (v > kCoordinateReduce) {
+      m.rowWeight[r] += v - kCoordinateReduce;
+      m.colWeight[c] += v - kCoordinateReduce;
+      if (r < b.r0) b.r0 = r;
+      if (r > b.r1) b.r1 = r;
+      if (c < b.c0) b.c0 = c;
+      if (c > b.c1) b.c1 = c;
+    }
+    for (int32_t rr = r ? r - 1 : 0; rr <= r + 1 && rr < R; ++rr)
+      for (int32_t cc = c ? c - 1 : 0; cc <= c + 1 && cc < C; ++cc) {
+        const int32_t next = rr * C + cc;
+        if (m.mine[next] == number || m.delta[next] <= kCoordinateReduce || m.delta[next] > v + v / 4) continue;
+        const int32_t d = (rr - pr) * (rr - pr) + (cc - pc) * (cc - pc);
+        bool other = false;
+        for (uint32_t j = 0; j < nc && !other; ++j) {
+          if (j == k || m.cand[j].dropped) continue;
+          const int32_t dr = rr - m.cand[j].r, dc = cc - m.cand[j].c;
+          other = dr * dr + dc * dc <= d;
+        }
+        if (other) continue;
+        m.mine[next] = number;
+        m.queue[tail++] = uint16_t(next);
+      }
+  }
+  return b;
+}
 }  // namespace detail
 
 // p: the THP packet (frame + kTransportBytes), len its bytes. decoded: touching / x / y are this frame's.
@@ -335,7 +364,7 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
   const int32_t low = lowLevel(m.cfg), level = blobLevel(m.cfg);
   m.blobCount = m.blobNodes = 0;
   m.blobs[kMaxBlobs + 1] = MatrixBlob{};
-  for (uint32_t n = 0; n < nodes; ++n) m.label[n] = 0;
+  for (uint32_t n = 0; n < nodes; ++n) m.label[n] = m.mine[n] = 0;
   for (uint32_t n = 0; n < nodes; ++n) {
     if (m.label[n] || m.delta[n] < level) continue;
     const uint8_t id = m.blobCount < kMaxBlobs ? uint8_t(++m.blobCount) : uint8_t(kMaxBlobs + 1);
@@ -422,23 +451,20 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
     const int32_t r = cd.r, c = cd.c, v = cd.v;
     const uint8_t id = m.label[r * C + c];
     if (id && m.blobs[id].taken >= kBlobPoints) continue;
-    int64_t sw = 0, sx = 0, sy = 0;
-    const CentroidWindow win = centroidWindow(m.delta, R, C, r, c);
-    for (int32_t rr = win.r0; rr <= win.r1; ++rr)
-      for (int32_t cc = win.c0; cc <= win.c1; ++cc) {
-        const int32_t w = at(rr, cc);
-        if (w <= 0) continue;
-        sw += w;
-        sx += int64_t(w) * (cc * 1024 + 512);
-        sy += int64_t(w) * (rr * 1024 + 512);
-      }
-    if (sw <= 0) continue;
     if (id) ++m.blobs[id].taken;
-    Point pt{sx / sw, sy / sw, v, 0, 0};
-    if (m.calibrated) calibratedCentroid(*m.cfg.cal, m.delta, r, c, &pt.cx, &pt.cy);
+    const NodeBox box = contactNodes(m, nc, order[k], uint8_t(count + 1));
+    auto centre = [](int32_t i) { return int64_t(i) * 1024 + 512; };
+    Point pt{axisPosition(m.colWeight, box.c0, box.c1, C, centre), axisPosition(m.rowWeight, box.r0, box.r1, R, centre), v, 0, 0};
+    if (m.calibrated) {
+      const Calibration &cal = *m.cfg.cal;
+      pt.cx = clampTo(axisPosition(m.colWeight, box.c0, box.c1, C, [&](int32_t i) { return int64_t(cal.columnMap[i]) * kUnits; }), cal.columnMaximum);
+      pt.cy = clampTo(axisPosition(m.rowWeight, box.r0, box.r1, R, [&](int32_t i) { return int64_t(cal.rowMap[i]) * kUnits; }), cal.rowMaximum);
+    }
     MatrixPoint &mp = m.points[count];
     toPanel(m, pt, &mp.x, &mp.y);
     mp.peak = v;
+    mp.load = 0;
+    for (int32_t i = box.r0; i <= box.r1; ++i) mp.load += m.rowWeight[i];
     mp.row = uint16_t(r);
     mp.col = uint16_t(c);
     mp.strong = v >= m.cfg.threshold;
