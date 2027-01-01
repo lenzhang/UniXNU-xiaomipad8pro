@@ -106,8 +106,9 @@ static void (^hostTouchMonitor)(void);
 static void (^hostMouseMonitor)(NSEvent *);
 static void (^hostScreenshotMonitor)(void);
 static void hostWatchScreenshotKeys(void (^block)(void)) { hostScreenshotMonitor = [block copy]; }
-static uint64_t hostModeState, hostUserModeState, hostSetModeState;
+static uint64_t hostModeState, hostUserModeState, hostSetModeState, hostPageState;
 static void (^hostModeBlock)(int);
+static void (^hostPageBlock)(int);
 static void (^hostUserModeBlock)(int);
 static void (^hostSetModeBlock)(int);
 static uint32_t hostNotifyDispatch(const char *name, int *token, dispatch_queue_t q, notify_handler_t block) {
@@ -122,12 +123,17 @@ static uint32_t hostNotifyDispatch(const char *name, int *token, dispatch_queue_
         hostSetModeBlock = [block copy];
         return 0;
     }
+    if (name && strcmp(name, "user.uid.0.com.unixnu.piano.unlock.page") == 0) {
+        *token = 5;
+        hostPageBlock = [block copy];
+        return 0;
+    }
     *token = 2;
     hostModeBlock = [block copy];
     return 0;
 }
 static uint32_t hostNotifyGetState(int token, uint64_t *state) {
-    *state = (token == 2) ? hostModeState : (token == 3 ? hostUserModeState : hostSetModeState);
+    *state = (token == 2) ? hostModeState : token == 3 ? hostUserModeState : token == 5 ? hostPageState : hostSetModeState;
     return 0;
 }
 static CFArrayRef hostCopyWindowInfo(CGWindowListOption option, CGWindowID relativeTo) {
@@ -268,8 +274,13 @@ static unsigned placed, rightPlaced;
 @end
 @interface TestKeyboard : Keyboard
 @property(strong) TestScreen *testScreen;
+@property BOOL ownLayout;   // the layout of the test stays when this computer's input source changes meanwhile
+@end
+@interface Keyboard (InputSource)
+- (void)sourceChanged;
 @end
 @implementation TestKeyboard
+- (void)sourceChanged { if (!self.ownLayout) [super sourceChanged]; }
 - (NSScreen *)builtinScreen { return (NSScreen *)self.testScreen ?: [super builtinScreen]; }
 @end
 
@@ -854,6 +865,48 @@ static void testLoginWindowAndLockedStart(void) {
     assert(!locked.touchAssistNow.isSelectionBarVisible);
 }
 
+// At the top over Apple's login window, whose field is in the lower half; at the bottom under the unlock page's own password field (W-489).
+static void testLoginWindowPlace(void) {
+    hostUser = 0;
+    hostPageBlock = nil;
+    TestKeyboard *login = [TestKeyboard new];
+    TestScreen *s = login.testScreen = [TestScreen new];
+    void (^const page)(enum OskPage) = ^(enum OskPage now) {
+        hostPageState = now;
+        if (hostPageBlock) hostPageBlock(5);
+    };
+    piano_island_host_shown = true;
+    for (NSValue *size in @[[NSValue valueWithSize:NSMakeSize(1600, 1068)], [NSValue valueWithSize:NSMakeSize(1068, 1600)]]) {
+        s.frame = s.visibleFrame = (NSRect){NSZeroPoint, size.sizeValue};
+        page(OSK_PAGE_NONE);
+        sendMode(OSK_ALWAYS);
+        [login screenChanged];
+        assert(login.isShown && login.isAtTop && NSMaxY(login.visibleKeyboardFrame) == NSMaxY(s.frame) - 45);
+        // The page writes its word before piano-osk changes the mode, and again when the mode stays.
+        page(OSK_PAGE_PAD), sendMode(OSK_MANUAL), finishSlide(login);
+        assert(!login.isShown);
+        page(OSK_PAGE_PASSWORD), sendMode(OSK_ALWAYS);
+        assert(login.isShown && !login.isAtTop && NSMinY(login.visibleKeyboardFrame) == 0);
+        [login screenChanged];
+        assert(!login.isAtTop && NSMinY(login.visibleKeyboardFrame) == 0);
+        // A key is down when the page goes and Apple's login window comes: it lifts.
+        touch(login, @"one", keyOf(0x04));
+        page(OSK_PAGE_NONE);
+        assert(login.isShown && login.isAtTop && !login.handsNow->state.fingers[keyOf(0x04)]);
+    }
+    // The lock screen of a user's session is Apple's, whatever the login window behind it shows.
+    hostUser = 501;
+    hostPageBlock = nil;
+    hostPageState = OSK_PAGE_PASSWORD;
+    TestKeyboard *session = [TestKeyboard new];
+    session.testScreen = s;
+    sendMode(OSK_ALWAYS);
+    assert(session.isShown && session.isAtTop);
+    hostPageState = OSK_PAGE_NONE;
+    piano_island_host_shown = false;
+    [sent removeAllObjects];
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -863,6 +916,7 @@ int main(void) {
         NSData *abc = (__bridge NSData *)TISGetInputSourceProperty((__bridge TISInputSourceRef)all[0], kTISPropertyUnicodeKeyLayoutData);
         TestKeyboard *k = [TestKeyboard new];
         keyboard = k;
+        k.ownLayout = YES;
         [k useLayout:abc composes:NO];
         [k.window setFrame:NSMakeRect(0, 0, 1600, 427) display:NO];
         const NSTimeInterval hold = holdDelay() + 0.1;
@@ -914,6 +968,7 @@ int main(void) {
         testScreenChanges(k);
         testFloatingPinchFlicksAndPill(k, abc);
         testLoginWindowAndLockedStart();
+        testLoginWindowPlace();
         puts("touch keyboard PASS");
     }
     return 0;

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // The real lock screen view with a pointer on its PIN pad: what reaches the PIN check when it taps, slides and does both.
-// pin_pad_view_test [PICTURE.png]   also writes the pad with a half drawn line there
+// pin_pad_view_test [PICTURE.png]            also writes the pad with a half drawn line there
+// pin_pad_view_test password [PICTURE.png]   the password page alone: its parts are clear of the keyboard; a picture of each size
 import AppKit
 import SwiftUI
 
@@ -78,14 +79,16 @@ struct PianoPinPadViewTest {
         }
         func slide(_ digits: Int..., lift: Bool = true) { slide(digits.map(pad.center(of:)), lift: lift) }
 
-        func picture(_ path: String) {
-            // This window as the window server composes it: cacheDisplay leaves the glass and the blur out
-            typealias Capture = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
-            let capture = unsafeBitCast(dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage"), to: Capture.self)
-            pump(0.1)
-            guard let image = capture(.null, 1 << 3, UInt32(window.windowNumber), 1)?.takeRetainedValue() else { fatalError("no picture") }
-            try! NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
-        }
+        func picture(_ path: String) { shoot(window, path) }
+    }
+
+    static func shoot(_ window: NSWindow, _ path: String) {
+        // This window as the window server composes it: cacheDisplay leaves the glass and the blur out
+        typealias Capture = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        let capture = unsafeBitCast(dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage"), to: Capture.self)
+        pump(0.1)
+        guard let image = capture(.null, 1 << 3, UInt32(window.windowNumber), 1)?.takeRetainedValue() else { fatalError("no picture") }
+        try! NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
     }
 
     static func expect(_ want: [String], _ what: String) {
@@ -128,6 +131,77 @@ struct PianoPinPadViewTest {
         window.contentView = nil
     }
 
+    // The password page: clock, field and the way back are whole, between the strip of macOS's Dynamic Island (45 points) and
+    // PianoTouchKeyboard across the bottom; also with a message, and with the page's own keyboard opened beside it (W-489).
+    static func testPasswordPlace(_ size: CGSize, _ picture: String?) {
+        let model = PianoUnlockStatusModel.parse(json: "{\"username\":\"macos\",\"pinEnabled\":true,\"pinLength\":4,\"oskAvailable\":true}")
+        var answer: ((Bool, String?, UInt32, UInt32, UInt32, Bool) -> Void)?
+        keyboard = (true, true, false)
+        let view = PianoFirstTouchHostingView(rootView: PianoUnlockRootView(
+            initialStatus: model, onVerifyPin: { _, _ in }, onVerifyPattern: { _, _ in }, onVerifyNative: { _, _, done in answer = done },
+            onUpdatePrefs: { _, _, _ in }, onFetchStatus: { _ in },
+            onSetOskVisible: { _, done in done(keyboard.active, keyboard.there, keyboard.hardware) }))
+        view.appearance = NSAppearance(named: .darkAqua)
+        let window = KeyableWindow(contentRect: CGRect(origin: CGPoint(x: -20000, y: -20000), size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.orderBack(nil)
+        pump(0.3)
+        func nodes(_ node: AnyObject) -> [AnyObject] { [node] + (node.accessibilityChildren?() ?? []).flatMap { nodes($0 as AnyObject) } }
+        func words(_ node: AnyObject) -> String {
+            let read = NSSelectorFromString("accessibilityValue")
+            let value = node.responds(to: read) ? node.perform(read)?.takeUnretainedValue() : nil
+            return (node.accessibilityLabel?() ?? "") + (value as? String ?? "")
+        }
+        func find(_ what: String, _ matches: (String) -> Bool) -> AnyObject {
+            guard let found = nodes(view).first(where: { matches(words($0)) }) else {
+                fputs("FAIL: no \(what) on the password page at \(size): \(nodes(view).map(words))\n", stderr); exit(1)
+            }
+            return found
+        }
+        func isClock(_ text: String) -> Bool { text.range(of: "^[0-9]{2}:[0-9]{2}$", options: .regularExpression) != nil }
+        func field() -> NSSecureTextField {
+            func look(_ v: NSView) -> NSSecureTextField? { (v as? NSSecureTextField) ?? v.subviews.lazy.compactMap(look).first }
+            guard let found = look(view) else { fputs("FAIL: no password field at \(size)\n", stderr); exit(1) }
+            return found
+        }
+        _ = find("way in", { $0.contains("使用系统密码") }).accessibilityPerformPress?()
+        pump(0.5)
+        let free = (top: CGFloat(45), bottom: size.height - CGFloat(touch_height(Float(size.width), Float(size.height))))
+        func check(_ when: String) {
+            let places = [("date", find("date", { $0.contains("月") && $0.contains("日") }).accessibilityFrame!()), ("clock", find("clock", isClock).accessibilityFrame!()),
+                          ("way back", find("way back", { $0.contains("返回 PIN") }).accessibilityFrame!()),
+                          ("field", window.convertToScreen(field().convert(field().bounds, to: nil)))]
+            var last = free.top
+            for (name, frame) in [places[0], places[1], places[3], places[2]] {
+                let at = window.convertFromScreen(frame), top = size.height - at.maxY, bottom = size.height - at.minY
+                guard top >= last && bottom <= free.bottom && at.minX >= 0 && at.maxX <= size.width else {
+                    fputs("FAIL: \(when), \(Int(size.width))x\(Int(size.height)): the \(name) is \(Int(top)) to \(Int(bottom)) points down, free are \(Int(last)) to \(Int(free.bottom))\n", stderr)
+                    exit(1)
+                }
+                last = bottom
+            }
+        }
+        check("the keyboard is up")
+        if let picture { shoot(window, picture) }
+        _ = find("keyboard button", { $0.lowercased().contains("keyboard") || $0.contains("键盘") }).accessibilityPerformPress?()
+        pump(0.3)
+        _ = find("the page's own keyboard", { $0 == "空格" })
+        check("the page's own keyboard as well")
+        field().stringValue = "x"
+        NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: field())
+        field().delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field()))
+        pump(0.1)
+        _ = find("return key", { $0.lowercased().hasPrefix("return") }).accessibilityPerformPress?()
+        pump(0.1)
+        guard let answer else { fputs("FAIL: the password was not sent\n", stderr); exit(1) }
+        answer(false, "wrong", 1, 0, 0, false)
+        pump(0.7)
+        check("a wrong password")
+        keyboard = (false, false, false)
+        window.contentView = nil
+    }
+
     static func wrong() { answer?(false, "wrong", 1, 0, 4, false); pump(0.7) }
 
     static func main() {
@@ -140,6 +214,13 @@ struct PianoPinPadViewTest {
             _ = AXUIElementCopyAttributeValue(AXUIElementCreateApplication(getpid()), kAXWindowsAttribute as CFString, &windows)
         }
         pump(0.3)
+        if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "password" {
+            for size in [CGSize(width: 1600, height: 1068), CGSize(width: 1068, height: 1600)] {
+                testPasswordPlace(size, CommandLine.arguments.count > 2 ? CommandLine.arguments[2] + ".password-\(Int(size.width)).png" : nil)
+            }
+            print("PASS: piano-unlock pin_pad_view_test password (clock, field and way back above the keyboard; 1600x1068 and 1068x1600)")
+            return
+        }
         for size in [CGSize(width: 1600, height: 1068), CGSize(width: 1068, height: 1600)] {
             let screen = Screen(size, "")
             for digit in [1, 1, 0, 9] { screen.tap(digit) }

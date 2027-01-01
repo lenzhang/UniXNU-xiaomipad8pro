@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // piano-osk decides when PianoTouchKeyboard, the on-screen keyboard, is there, by the rules of OskPolicy.h: by its icon alone beside a
-// physical keyboard, else automatic on the desktop and always at the top of the screen at the login window and on the lock screen, but
+// physical keyboard, else automatic on the desktop and always there at the login window and on the lock screen, but
 // not on the page for the PIN or the pattern. From onepluspad-2pro-macos 99d7077f and fe3b8042, userland/osk/erhai-osk.m (NOTICE).
 //
 // A task of PianoHelper in the desktop session and at the login window (docs/startup-jobs.md), beside PianoTouchKeyboard. Event driven:

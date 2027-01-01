@@ -3,6 +3,7 @@
 // The touch lock window's way to piano-unlockd: the same socket round trip as piano-unlock-ctl and the login plug-in
 // (../../piano-unlock/PianoUnlockClient.h), and the preference the lock watcher reads.
 #import <Foundation/Foundation.h>
+#include "../../piano-osk/TouchKeys.h"   // the page (PianoPinPadView.swift) keeps clear of the on-screen keyboard
 
 NS_ASSUME_NONNULL_BEGIN
 #ifdef __cplusplus

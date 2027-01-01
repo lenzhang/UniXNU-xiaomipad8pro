@@ -136,6 +136,10 @@ fault 'mouse click not recorded as pointer before focus entry' TouchKeyboard.m '
 fault 'screenshot keys type shortcut while screen is locked' TouchKeyboard.m 'if (focus.away || screenIsLocked()) return;' ''
 fault 'the login window has the selection bar and the pill' TouchKeyboard.m 'getuid() >= kTouchFirstUserId' 'true'
 fault 'the selection bar over a lock screen it was started behind' TouchKeyboard.m 'if (screenIsLocked()) [touchAssist setSessionAway:YES];' ''
+fault 'the keyboard over the clock of our password page' TouchKeyboard.m ' && page != OSK_PAGE_PASSWORD' ''
+fault "the keyboard stays at the bottom over Apple's login window" TouchKeyboard.m '(void)token;
+        [self letGo];
+        [self settleAfter:0];' '(void)token;'
 finish
 echo "$count of $count found"
 

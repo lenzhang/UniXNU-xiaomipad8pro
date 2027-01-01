@@ -2,8 +2,8 @@
 
 Without the keyboard cover and without an external keyboard, `PianoTouchKeyboard` serves the desktop, the login window and the lock
 screen: on the desktop a finger or the pen in a text field raises it across the bottom of the screen (a mouse click alone does not);
-at the login window and on the password lock screen it stands at the top of the screen in a SkyLight space above `loginwindow`'s. The
-code is `tooling/native/piano-osk`, taken from the sister tablet port (`NOTICE` there: repository, commits, what was changed).
+at the login window and on the password lock screen it is always there, in a SkyLight space above `loginwindow`'s: at the top of the screen
+over Apple's pages, whose field is in the lower half, and at the bottom over our own password page. The code is `tooling/native/piano-osk`, taken from the sister tablet port (`NOTICE` there: repository, commits, what was changed).
 
 | Where | Keyboard |
 | --- | --- |
@@ -11,7 +11,7 @@ code is `tooling/native/piano-osk`, taken from the sister tablet port (`NOTICE` 
 | desktop, no physical keyboard | `PianoTouchKeyboard` (`OSK_AUTO`), in `/Library/Input Methods`, raised by a finger or the pen in a text field |
 | Apple's login window, lit password lock screen | `PianoTouchKeyboard` (`OSK_ALWAYS`), at the top of the screen in a space above `loginwindow` |
 | the touch lock's page for the PIN or the pattern | none |
-| that page after "使用系统密码" | `PianoTouchKeyboard` (`OSK_ALWAYS`); while it is not there, the page's own keyboard |
+| that page after "使用系统密码" | `PianoTouchKeyboard` (`OSK_ALWAYS`), at the bottom of the screen: the page keeps its clock, the field and the way back to the PIN above it (W-489); while it is not there, the page's own keyboard |
 | display off, display-dim grace shield (keybag unlocked), or no word of the cover in the first 5 s | none |
 | Switch Control on | none of ours: it draws its own |
 
@@ -23,7 +23,7 @@ it is an input method of the palette kind as well: it works beside the user's ow
 keyboard), and the text system tells it when the focus enters or leaves a text. It types as a HID keyboard made with
 `IOHIDUserDevice`, one bit for each key, so several fingers count at once, a held key repeats as the system does it, a tapped
 modifier holds for the next key, and a modifier tapped twice sends a release before its second press (so double-Control shortcuts such
-as Dictation work). When the text would be under it — and always at the login window and on the lock screen — it stands at the top.
+as Dictation work). When the text would be under it, and always over Apple's login window and lock screen, it stands at the top.
 Tapping its hide key at the lower right lowers it; in landscape, **holding** the hide key splits the keyboard at `6|7`, `T|Y`, `G|H`
 and `B|N` into two thumb halves at the screen edges with square keys (remembered across sessions), and holding it again joins them;
 portrait always shows the whole keyboard. On the desktop, tapping inside an already-focused field (when it moves the caret or taps an

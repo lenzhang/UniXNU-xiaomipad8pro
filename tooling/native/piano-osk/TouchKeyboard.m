@@ -109,6 +109,7 @@ static Keyboard *keyboard;
     IOHIDUserDeviceRef device;
     id fingers, mice;  // the monitors of presses in other applications
     int modeToken, userModeToken, setModeToken;
+    int pageToken;  // the unlock page's word, at the login window alone
     uint64_t lastUserModeState, lastSetModeState;
     NSString *lastPublishedMode;
     TouchHands hands;
@@ -226,6 +227,13 @@ static Keyboard *keyboard;
             [self handleUserModeDarwinToken:token lastState:&self->lastUserModeState];
         });
     }
+    pageToken = NOTIFY_TOKEN_INVALID;
+    // The mode stays when Apple's login window takes the place of our password field, and the other way round.
+    if (!desktop) notify_register_dispatch(OSK_PAGE_NAME, &pageToken, dispatch_get_main_queue(), ^(int token) {
+        (void)token;
+        [self letGo];
+        [self settleAfter:0];
+    });
     notify_register_dispatch([NSString stringWithFormat:@OSK_MODE_FORMAT, getuid()].UTF8String, &modeToken, dispatch_get_main_queue(), ^(int token) {
         (void)token;
         [self readMode];
@@ -848,6 +856,13 @@ static void place(NSPanel *panel, NSRect at) {
     [panel setFrame:at display:YES];
 }
 
+// Apple's login window and lock screen have the password in the lower half. Our unlock page has its own above the keyboard.
+- (BOOL)fieldIsLow {
+    uint64_t page = OSK_PAGE_NONE;
+    if (pageToken != NOTIFY_TOKEN_INVALID) notify_get_state(pageToken, &page);
+    return rise.mode == OSK_ALWAYS && page != OSK_PAGE_PASSWORD;
+}
+
 - (void)settleAfter:(NSTimeInterval)delay {
     NSScreen *screen = [self builtinScreen];
     if (screen && NSIsEmptyRect(lastVisibleFrame)) lastVisibleFrame = screen.visibleFrame;
@@ -880,8 +895,8 @@ static void place(NSPanel *panel, NSRect at) {
             const CGFloat across = at.size.width, tall = at.size.height;
             const BOOL halves = split && across > tall;
             at.size.height = touch_height((float)(halves ? tall : across), (float)tall);
-            // Not over the password, which is in the lower half. A caret may have no width, and then intersects nothing.
-            atTop = rise.mode == OSK_ALWAYS ||
+            // Not over the text. A caret may have no width, and then intersects nothing.
+            atTop = [self fieldIsLow] ||
                     (!NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), at));
             // Under the menu bar, and behind the lock screen, where there is none, under macOS's Dynamic Island.
             if (atTop) at.origin.y = MIN(NSMaxY(screen.visibleFrame), NSMaxY(screen.frame) - piano_island_below(0, 0, across, tall)) - at.size.height;

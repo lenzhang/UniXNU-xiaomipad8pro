@@ -774,25 +774,26 @@ struct PianoUnlockRootView: View {
         }
     }
 
-    // Positioned in the lower/center half so login-window piano-osk (PianoTouchKeyboard atTop=YES,
-    // SkyLight space level 400) never obscures the password field.
+    // PianoTouchKeyboard stands across the bottom of the screen here (TouchKeyboard.m fieldIsLow): everything is above it, and below
+    // macOS's Dynamic Island, whose strip is 45 points (IslandStrip.h).
     @ViewBuilder
     private func nativePasswordScreenLayout(geo: GeometryProxy) -> some View {
-        let topClearance: CGFloat = (oskActive && !status.keyboardCoverAttached)
-            ? max(240, geo.size.height * 0.34)
-            : max(48, geo.size.height * 0.08)
+        let keyboard: CGFloat = (oskActive && !status.keyboardCoverAttached)
+            ? CGFloat(touch_height(Float(geo.size.width), Float(geo.size.height)))
+            : 0
 
         VStack(spacing: 18) {
-            Spacer().frame(height: topClearance)
+            // Less when the page's own keyboard is there as well
+            Spacer(minLength: 30).frame(maxHeight: max(48, geo.size.height * 0.08))
 
             clockHeader(compact: true)
 
             unlockCluster(geo: geo)
 
-            Spacer(minLength: 14)
+            Spacer(minLength: 0)
 
             bottomActionBar
-                .padding(.bottom, 26)
+                .padding(.bottom, keyboard > 0 ? keyboard + 12 : 26)
         }
         .padding(.horizontal, 32)
     }
