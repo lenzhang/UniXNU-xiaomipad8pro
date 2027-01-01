@@ -146,6 +146,8 @@ struct Port {
   }
 };
 
+constexpr uint8_t kRtLit = 0x30;   // INT_RT_STS of a lit lamp on both tablets (2026-12-31, 2027-01-01): bit 4, all channels ramped up
+
 static bool inAllowlist(uint8_t reg)
 {
   for (const Writable &w : kWritable)
@@ -401,6 +403,7 @@ static void testGuard()
   piano(a);
   Port p(true);
   Torch t(p.bus, 100);
+  a.r(kPpid, kRegIntRtSts) = kRtLit;
   // the time limit
   CHECK(t.request(0, 50, 5).lit);
   CHECK(t.poll(4000).lit);
@@ -452,6 +455,70 @@ static void testGuard()
   CHECK(t.request(600000, 50, 0).lit && t.poll(601000).lit);
   a.r(kPpid, kRegStatus1) |= 0x04;
   CHECK(t.poll(602000).reason == Reason::shortCircuit && !a.flash(kRegChanEn));
+  CHECK(onlyFlash(a));
+}
+
+// W-555: a level change of a lamp that is up writes the steps and the targets only, as the vendor's driver does. A lamp the
+// module does not call up is set up from the start, and the guard says so.
+static void testLevelChange()
+{
+  Arbiter a;
+  piano(a);
+  Port p(true);
+  Torch t(p.bus, kHardMaxMa);
+  char line[128];
+  const auto written = [&] {
+    std::vector<uint8_t> regs;
+    for (const auto &[ppid, reg, value] : a.writes) regs.push_back(reg);
+    a.writes.clear();
+    return regs;
+  };
+  const std::vector<uint8_t> level = {kRegIres, kRegItarget0, kRegItarget0 + 1};
+
+  CHECK(t.request(0, 400, 0).lit && written().size() == 16);
+  t.describe(0, line, sizeof line);
+  CHECK(!std::strcmp(line, "on 400 mA (2 x 200 mA, itarget 39)"));   // right after an on the ramp is not judged
+  a.r(kPpid, kRegIntRtSts) = kRtLit;
+  CHECK(t.poll(1000).lit && written().empty());
+  for (const unsigned ma : {200u, 100u, 200u, 400u}) {
+    const Torch::Outcome o = t.request(2000, ma, 7);
+    CHECK(o.lit && o.ma == ma && t.ma() == ma && o.steps.writes == 3 && o.steps.readbacks == 3 && written() == level);
+    CHECK(a.flash(kRegItarget0) == itargetForMa(ma) && a.flash(kRegItarget0 + 1) == itargetForMa(ma));
+    CHECK(a.flash(kRegModuleEn) == 0x80 && a.flash(kRegChanEn) == 3 && a.flash(kRegTorchClamp) == 39 && t.deadlineMs() == 9000);
+  }
+  // off, then on: the whole sequence again, whatever the bit still says
+  CHECK(t.request(3000, 0, 0).steps.ok && written().size() == 4);
+  CHECK(t.request(3100, 400, 0).lit && written().size() == 16);
+
+  // on by its registers, but the current never got up
+  a.r(kPpid, kRegIntRtSts) = 0;
+  CHECK(t.poll(4100).lit && written().empty());
+  t.describe(4100, line, sizeof line);
+  CHECK(!std::strcmp(line, "on 400 mA (2 x 200 mA, itarget 39); the module reports NO-RAMP-UP"));
+  CHECK(t.request(5000, 200, 0).lit && written().size() == 16);
+  a.r(kPpid, kRegIntRtSts) = kRtLit;
+  CHECK(t.poll(6000).lit);
+  t.describe(6000, line, sizeof line);
+  CHECK(!std::strcmp(line, "on 200 mA (2 x 100 mA, itarget 19)"));
+
+  // a failed write on the way to another level puts the lamp out, as before
+  for (const unsigned step : {1u, 2u, 3u}) {
+    CHECK(t.request(7000, 200, 0).lit);
+    a.failWriteAt = a.writeAttempts + step;
+    a.failedWriteStatus = kStatusDone | pianospmi::kDenied;
+    const Torch::Outcome o = t.request(7100, 400, 0);
+    CHECK(!o.lit && o.reason == Reason::writeFailed && o.cleanedUp && o.cleanup.ok && !t.needsOff());
+    CHECK(!a.flash(kRegChanEn) && !(a.flash(kRegModuleEn) & kModuleEnBit));
+  }
+  // the longest line still fits the driver's state (128 bytes)
+  CHECK(t.request(8000, 400, UINT32_MAX / 1000).lit);
+  a.r(kPpid, kRegStatus1) = 0x02;
+  a.r(kPpid, kRegStatus2) = kSts2VphLow | kSts2BclIbat;
+  a.r(kPpid, kRegStatus3) = 0x01;
+  a.r(kPpid, kRegIntRtSts) = 0;
+  CHECK(t.poll(8000).lit);
+  t.describe(8000, line, sizeof line);
+  CHECK(!std::strcmp(line, "on 400 mA (2 x 200 mA, itarget 39), off in 4294967 s; the module reports OPEN TIMER-EXPIRED CURRENT-LIMIT LOW-SUPPLY NO-RAMP-UP"));
   CHECK(onlyFlash(a));
 }
 
@@ -619,6 +686,7 @@ int main()
   testOnOff();
   testFailures();
   testGuard();
+  testLevelChange();
   testGuardRegressions();
   testPartialGuardSample();
   testActivationSpmiFaults();

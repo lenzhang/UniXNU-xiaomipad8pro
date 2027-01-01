@@ -497,7 +497,7 @@ void PianoTorch::run()
 void PianoTorch::serve()
 {
   uint64_t lastLogMs = 0;
-  uint8_t lastStatus[3] = {0, 0, 0};
+  uint8_t lastStatus[4] = {0, 0, 0, 0};
   for (;;) {
     IOLockLock(gLock);
     if (!gStopping && !gReq.pending) {
@@ -562,11 +562,12 @@ void PianoTorch::serve()
       lastStatus[0] = o.live.status1;
       lastStatus[1] = o.live.status2;
       lastStatus[2] = o.live.status3;
+      lastStatus[3] = o.live.rt;
     } else if (polled) {
       if (!o.lit) {
         logOutcome("guard", o, 0);
       } else if (now - lastLogMs >= 30000 || o.live.status1 != lastStatus[0] || o.live.status2 != lastStatus[1] ||
-                 o.live.status3 != lastStatus[2]) {
+                 o.live.status3 != lastStatus[2] || o.live.rt != lastStatus[3]) {
         char flash[24], battery[24];
         temperatureText(t, flash, battery, sizeof flash);
         note("lit: %s; status %02x %02x %02x rt %02x enables %02x %02x; flash %s battery %s", state, o.live.status1,
@@ -575,6 +576,7 @@ void PianoTorch::serve()
         lastStatus[0] = o.live.status1;
         lastStatus[1] = o.live.status2;
         lastStatus[2] = o.live.status3;
+        lastStatus[3] = o.live.rt;
       }
     }
     publishState(this, !o.lit && (acted || (polled && o.steps.ok)));

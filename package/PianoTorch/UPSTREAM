@@ -54,6 +54,9 @@ W-504, behaviour only: in leds-qti-flash.c (MiCode piano-w-oss) those two limits
   the camera asks before a flash. The torch path (__qti_flash_led_brightness_set, qti_flash_switch_enable) reads no battery value, no
   STATUS register and no limit but the current; qti_flash_led_irq_handler only logs the low-supply and open/short bits.
   leds-qcom-flash.c reports them (qcom_flash_fault_get) and switches nothing off.
+W-555, behaviour only: in leds-qti-flash.c (MiCode piano-w-oss) a torch that is on gets another brightness by IRESOLUTION and ITARGET
+  alone (qti_flash_led_enable); INT_RT_STS bit 4 is "all ramp up done" (qti_flash_led_irq_handler, which only logs it). Neither that
+  driver nor leds-qcom-flash.c has a suspend or resume step, or a wait between the module's enable and the channels'.
 Not read and not used for anything else: any Qualcomm or Xiaomi binary, any Apple binary.
 
 Foreground production port, superseding the historical host-only comparison above:

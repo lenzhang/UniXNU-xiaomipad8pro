@@ -167,9 +167,9 @@ inline void formatFaults(const Faults &f, char *out, unsigned size)
     return;
   }
   unsigned at = 0;
-  const char *parts[] = {"SHORT", "OPEN", "TIMER-EXPIRED", "OVER-TEMPERATURE", "CURRENT-LIMIT", "LOW-SUPPLY"};
-  const bool have[] = {f.shortCircuit, f.open, f.timeout, f.thermal, f.current, f.voltage};
-  for (unsigned i = 0; i < 6; ++i) {
+  const char *parts[] = {"SHORT", "OPEN", "TIMER-EXPIRED", "OVER-TEMPERATURE", "CURRENT-LIMIT", "LOW-SUPPLY", "NO-RAMP-UP"};
+  const bool have[] = {f.shortCircuit, f.open, f.timeout, f.thermal, f.current, f.voltage, f.noRamp};
+  for (unsigned i = 0; i < 7; ++i) {
     if (!have[i] || at + 1 >= size) continue;
     if (at) out[at++] = ' ';
     at += unsigned(snprintf(out + at, size - at, "%s", parts[i]));
@@ -186,6 +186,7 @@ constexpr unsigned kOnMa = kHardMaxMa;
 // 0) and the total current allowed when the module reports OTST1 or OTST2 at them.
 constexpr uint8_t kRevisionV0p1 = 0x01, kOtst1MinV0p1 = 3, kOtst1Min = 0, kOtst2Min = 0;
 constexpr unsigned kOtst1CeilingMa = 1000, kOtst2CeilingMa = 500;
+static_assert(kHardMaxMa <= kOtst2CeilingMa, "the derating never lowers a torch, so a level change may leave it out");
 inline unsigned clampMa(unsigned ma, unsigned maxMa)
 {
   if (maxMa > kHardMaxMa) maxMa = kHardMaxMa;
@@ -276,6 +277,18 @@ class Controller {
     for (unsigned ch = 0; ok && ch < kChannels4ch; ++ch)
       if (mask & (1u << ch)) ok = put(r, uint8_t(kRegTimer0 + ch), 0xff, 0);
     ok = ok && put(r, kRegModuleEn, kModuleEnBit, kModuleEnBit) && put(r, kRegChanEn, mask, mask);
+    return r;
+  }
+
+  // Another level for a lit lamp, as leds-qti-flash.c does it (qti_flash_led_enable, "dynamic brightness control of Torch LEDs"):
+  // the steps and the targets only. Module, channels, strobe, timer and clamp stand, so the light does not blink.
+  StepResult level(uint8_t itarget, uint8_t mask = kPianoChannelMask)
+  {
+    StepResult r;
+    if (!allowChannels(r, mask)) return r;
+    bool ok = put(r, kRegIres, mask, mask);
+    for (unsigned ch = 0; ok && ch < kChannels4ch; ++ch)
+      if (mask & (1u << ch)) ok = put(r, uint8_t(kRegItarget0 + ch), kItargetMask, itarget);
     return r;
   }
 
@@ -502,8 +515,11 @@ class Torch {
       return o;
     }
     o.ceilingMa = maxMa_;
+    // A lamp whose current the module says is up only gets another target. On by its enables but without that word, it is set up
+    // from the start: after such a level change the owner found the light working again (W-555, docs/drivers/torch.md section 5).
+    const bool steady = lit_ && (o.live.rt & kRtRampUpDone);
     StepResult derate;
-    if (!ctl_.thermalCeiling(revision_, o.ceilingMa, derate)) {
+    if (!steady && !ctl_.thermalCeiling(revision_, o.ceilingMa, derate)) {
       if (lit_) {
         o.cleanup = turnOff(nowMs, Reason::writeFailed).steps;
         o.cleanedUp = true;
@@ -516,7 +532,7 @@ class Torch {
     }
     const uint8_t itarget = itargetForMa(clampMa(ma, o.ceilingMa));
     mask_ = kPianoChannelMask;
-    o.steps = ctl_.on(itarget, clampForMa(maxMa_));
+    o.steps = steady ? ctl_.level(itarget) : ctl_.on(itarget, clampForMa(maxMa_));
     o.steps.writes += derate.writes;
     o.steps.readbacks += derate.readbacks;
     unsigned unreadable = 0;
@@ -566,6 +582,9 @@ class Torch {
     o.lit = true;
     o.ma = ma_;
     if (o.live.statusOk) faults_ = decodeFaults(o.live.status1, o.live.status2, o.live.status3, mask_);
+    // The enables and the targets read right on a dark lamp too. Only this bit speaks of the current itself: 0 right after an on,
+    // set on every lit lamp measured (rt 30, both tablets). Told, not acted on: no dark lamp's value is known yet.
+    if (o.live.rtOk) faults_.noRamp = !(o.live.rt & kRtRampUpDone);
     return o;
   }
 

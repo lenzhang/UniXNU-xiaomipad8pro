@@ -198,7 +198,17 @@ no channel outside the driver's set on (else "someone else drives this module").
 
 Piano Monitor's tile puts the state in one line 1.5 s after a press. A chip of another processor (owner EE), another chip type or layout
 and a missing APID read "not supported on this tablet yet": no restart helps. `on ...; the module reports OPEN` reads "on, but the chip
-finds no lamp connected". A lit register state without any fault bit and without light cannot be told from a lit lamp.
+finds no lamp connected".
+
+**Lit by its registers, dark to the eye (W-555).** The enables, the targets and STATUS1-3 read the same on a lit and on a dark lamp. What
+speaks of the current itself is INT_RT_STS bit 4, "all channels ramped up": 0 right after an on, and `rt 30` on every lit lamp measured
+(tablet 1 on 2026-12-31 at 100 mA, tablet 2 on 2027-01-01 at 400 mA, where the flash thermistor rose from 28.5 to 44.2 °C in 30 s). The
+guard's first look, one second after an on, now logs it (`lit: ... rt ..`), and without bit 4 the state ends in `the module reports
+NO-RAMP-UP`. It is told, not acted on: nobody has read a dark lamp's value yet, so a second attempt by the driver would be a guess.
+
+**Another level while lit** writes IRESOLUTION and the two targets only (3 writes), as the factory's driver does; before, module and
+channels went off and on again. Without bit 4 the whole sequence still runs: on 2027-01-01 the owner found the tile working again after a
+level change (tablet 1, after a deep sleep, charger at 9 V). Whether the lamp was dark before it is not recorded.
 
 **From macOS (chosen: the least invasive, nothing else changes).** `setProperties` accepts `piano-torch-set` (mA, 0 = off, or a
 boolean) and `piano-torch-seconds` from an administrator only (`IOUserClient::clientHasPrivilege`, as PianoBacklight). The tool

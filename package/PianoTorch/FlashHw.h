@@ -151,7 +151,8 @@ inline const char *strobeName(uint8_t strobe)
 // What a set of STATUS bytes means, in words (a static string per class; the raw bytes are logged next to it).
 struct Faults {
   bool shortCircuit = false, open = false, timeout = false, thermal = false, current = false, voltage = false;
-  bool any() const { return shortCircuit || open || timeout || thermal || current || voltage; }
+  bool noRamp = false;   // INT_RT_STS a guard period after an on: the current has not reached its target (Torch::poll)
+  bool any() const { return shortCircuit || open || timeout || thermal || current || voltage || noRamp; }
 };
 inline Faults decodeFaults(uint8_t status1, uint8_t status2, uint8_t status3, uint8_t channelMask)
 {
