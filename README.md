@@ -126,7 +126,8 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
 | ✅ | [USB-C 主机](docs/drivers/usb-host.md)与 [DisplayPort](docs/drivers/displayport.md) | USB-C 扩展坞、键鼠/存储外设、DisplayPort Alt Mode（含 DSC 1.2a 4K 高刷 / 5K 协商）与多屏扩展模式内屏触控绑定均已真机验证。 |
 | 🟡 | [整机睡眠与唤醒](docs/power.md) | 息屏低刷唤醒、合盖休眠与 Wi-Fi/蓝牙协同稳定工作；更深度的 PSCI CPU 电源折叠（对标 Android 待机功耗）持续优化中。 |
 | ✅ | [USB-PD 快充](docs/drivers/charging.md)、电量与[传感器](package/PianoSensors/README.md) | 精准电量与带符号充放电功率显示、直连/扩展坞 9 V PD 快充、80% 电池保护 9 V VSYS 旁路直供、重启/关机前退回 5 V 保护及 6 项 Mac HID 温控/电流/电压传感器均已实测通过。 |
-| ❌ | 指纹识别与 FairPlay DRM | 不支持指纹解锁与受 FairPlay DRM 保护的流媒体播放。 |
+| 🟡 | [指纹（触控 ID）](docs/drivers/fingerprint-touchid.md) | 在系统设置里录入，可解锁屏幕；刚加入，等待平板验证。App Store 购买和 Apple Pay 仍要密码。 |
+| ❌ | FairPlay DRM | 不支持受 FairPlay DRM 保护的流媒体播放。 |
 
 ### 本地 AI 与异构推理
 

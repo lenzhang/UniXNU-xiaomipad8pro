@@ -41,7 +41,7 @@ Older builds and their tables are in Git's history and in the `results-*.md` pag
 | ✅ | On-screen keyboard, touch lock (PIN, pattern) | tablet 1, 12-31 and 01-01 | its new place on the password page is not verified on a tablet yet |
 | 🟡 | Face unlock | since `v1.3.4` | a photo can fool it |
 | 🟡 | Xiaomi Focus Pen | host tests only | waits for a user with the pen |
-| ❌ | Fingerprint | | being worked on |
+| 🟡 | Fingerprint (Touch ID) | the contributor's own tablet, before our changes | our version has passed host checks only |
 
 ## Media and wireless
 

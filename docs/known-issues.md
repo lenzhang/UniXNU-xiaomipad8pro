@@ -76,10 +76,11 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
   tablet yet.
 - **Xiaomi Focus Pen**: since `v1.3.7` it should write. We have no such pen and wait for a user's word.
 - **The display may flicker a few times after unlocking** (one user). Record it once with `Report a Problem`; `v1.3.7` keeps what we need.
+- **Fingerprint unlock** is new in `v1.3.8` and has passed host checks only. It needs one update with the installer. App Store purchases and
+  Apple Pay ask for the password. A photo can fool the face unlock.
 
 ## Not available
 
-- **Fingerprint unlock** (being worked on; PIN, pattern and face unlock work, and a photo can fool the face unlock).
 - **Infrared remote control**: sending is off, because it never worked on a tablet.
 - **Apple's background malware scans (XProtect)**: they need a system component this port does not have.
 - **The NPU for every Core ML model**: Live Text and lifting a subject from its background use it, other models run on the CPU or GPU.

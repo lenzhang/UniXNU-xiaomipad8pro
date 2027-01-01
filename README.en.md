@@ -126,7 +126,8 @@ See the [v1.3.8 release notes](docs/release-notes/v1.3.8.en.md), [changelog](CHA
 | ✅ | [USB-C host](docs/drivers/usb-host.md) and [DisplayPort](docs/drivers/displayport.md) | USB-C docks, USB peripherals/storage, DisplayPort Alt Mode (with DSC 1.2a high-refresh 4K / 5K negotiation) and extended-desktop touch alignment verified on hardware. |
 | 🟡 | [System sleep and wake](docs/power.md) | Display-off wake, clamshell sleep and Wi-Fi/Bluetooth coordination work reliably; deeper PSCI CPU power collapse towards Android standby draw remains in progress. |
 | ✅ | [USB-PD fast charging](docs/drivers/charging.md), battery and [sensors](package/PianoSensors/README.md) | Accurate battery telemetry, signed `±W` power readout, direct/dock 9 V PD fast charging, 80% ChargeLimit 9 V VSYS bypass, 5 V reset teardown protection and 6 Mac HID thermal/power sensors verified on hardware. |
-| ❌ | Fingerprint and FairPlay DRM | Fingerprint unlock and FairPlay DRM-protected streaming playback are unsupported. |
+| 🟡 | [Fingerprint (Touch ID)](docs/drivers/fingerprint-touchid.md) | Enrol in System Settings, unlock the screen. New, pending tablet verification. App Store purchases and Apple Pay still ask for the password. |
+| ❌ | FairPlay DRM | FairPlay DRM-protected streaming playback is unsupported. |
 
 ### Local AI and heterogeneous inference
 
