@@ -23,6 +23,7 @@ W-452 a rate change went back to it without one, and the panel showed the pictur
 |---|---|
 | Rate change, last client closed, lease lost while idle | The same frame. Only the lease ends (`kPianoDpuFlipKeepFrame`); PianoDpu's window retains and wires the surface until a later flush replaced it. No copy: it needs the GPU client to decode the tiles in time, and a copy that fails leaves the panel black until the next frame (with the copy, 7 of 13 rate changes were black: tablet 1, 2026-12-31, W-457). After a rate change WindowServer draws its second frame into this surface without waiting for the first to be shown, so `swap_submit` returns only once a frame submitted after the change is on the panel |
 | A scaled desktop whose next picture cannot be scanned out | That picture's packed copy, through the same scaler (`runScaledJob`), with the pointer drawn in it. The next picture is offered again |
+| A frame that gets no lease, while its pixels are whole and readable | The CPU's copy of it in the boot framebuffer, about 20 ms later. While the rows are copied the pointer moves on its own plane, and it stays there; the copy has none. A frame that brings another image of the pointer, or a swap that sets both layers at once, is copied with the pointer drawn in it, and the pointer stands still meanwhile |
 | The same surface drawn again in place | The surface, shown again as an ordinary flip |
 | A new frame whose tiles did not decode (`res=fault`) | The frame before it, put back by PianoDpu. If a job that writes the surface came after the fence the frame was judged finished by, the frame is offered again once that job is done; its swap stays open until then. Else it is composed at once |
 | A swap that completes without its picture (late GPU, changed or unreadable layer) | A copy of the last frame in the boot framebuffer, stretched by the CPU when it was a scaled desktop: the producer may draw the old surface again. Black if it cannot be read |
@@ -32,7 +33,9 @@ W-452 a rate change went back to it without one, and the panel showed the pictur
 The picture of the start is cleared once WindowServer's first frame is on the panel and the boot cover is over, so PianoDpu's own
 reverts to the boot framebuffer cannot show it either. Autonomous `piano-dpu-refresh=auto` uses the shadow
 path, since its timer can request a timing change outside the display worker. `machdep.piano_dpu_direct_scanout` reports
-confirmed hits and fallback decisions with refusal counts.
+confirmed hits and fallback decisions with refusal counts. `compose-cursor-moves` counts the places the pointer's plane got while the CPU
+copied a frame, `compose-cursor-us` and `compose-cursor-max-us` the time the copy thread spent looking for them (the rows are other
+threads' then; W-506, host tested, tablet pending).
 
 ### A desktop of another size (W-465)
 
