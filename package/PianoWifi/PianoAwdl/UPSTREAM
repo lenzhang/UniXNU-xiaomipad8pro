@@ -35,3 +35,6 @@ Adaptation:
   (90c912a67, 5b9963ce) changed only the build's name in these sources. A collection with another hash fails the gate: the
   manifest is one collection's data.
 - The radio header sits beside the kext; PianoWifi includes it from here.
+- No override of getTxPacketPool / getRxPacketPool (the donor has them for allocBpfResources()): with a pool the family's tap uses a
+  packet without a buffer, a kernel data abort (W-579). awdl-abi.py refuses them. takeActionRx() drops Action frames that come after AWDL
+  is off. tests/awdl_teardown_host.cpp and tests/hostkit are ours.

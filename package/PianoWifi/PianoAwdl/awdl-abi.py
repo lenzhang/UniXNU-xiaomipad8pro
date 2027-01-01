@@ -76,9 +76,8 @@ SUBCLASS_CONTRACTS = {
             22,   # free
             272,  # enable
             273,  # disable
-            445,  # getTxPacketPool (provides Skywalk pool to IO80211VirtualInterface::allocBpfResources)
-            446,  # getRxPacketPool
             492,  # configureIfnet
+            # Not 445/446, getTxPacketPool/getRxPacketPool: the family's tap would use a packet without a buffer (W-579).
         }),
     },
     'PianoAwdlInfra': {
@@ -1516,6 +1515,13 @@ def self_test(abi):
             bad[req_slot] = (base_info['slots'][req_slot][2], bad[req_slot][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
             cases[f'missing required override slot {req_slot}'] = bad
 
+        # 12. A packet pool for the family's BPF tap, which panics on its unprepared packet (W-579)
+        if cls_name == 'PianoAwdlInterface':
+            for pool_slot in (445, 446):
+                bad = dict(good)
+                bad[pool_slot] = (f'__ZN{len(cls_name)}{cls_name}4poolEv', bad[pool_slot][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
+                cases[f'packet pool override slot {pool_slot}'] = bad
+
         for label, entries in cases.items():
             try:
                 check_object(abi, None, cls_name, data=_build_synthetic_macho(vtable_sym, entries))
@@ -1523,7 +1529,7 @@ def self_test(abi):
             except Refused:
                 refused_count += 1
 
-    # 12. Changed KC SHA-256 must be refused
+    # 13. Changed KC SHA-256 must be refused
     with tempfile.NamedTemporaryFile(suffix='.bin') as tmp:
         tmp.write(b'not the pinned 26C5035r kernel collection')
         tmp.flush()
@@ -1533,7 +1539,7 @@ def self_test(abi):
         except Refused:
             refused_count += 1
 
-    # 13. Header generation sanity check
+    # 14. Header generation sanity check
     with tempfile.TemporaryDirectory() as tmpdir:
         ctrl_h, awdl_h, infra_h = write_headers(abi, tmpdir)
         ctrl_txt = ctrl_h.read_text()
@@ -1563,7 +1569,7 @@ def self_test(abi):
         if '__asm__' in ctrl_txt or '__asm__' in awdl_txt or '__asm__' in infra_txt:
             problems.append('header: forbidden __asm__ alias found in generated virtual class header')
 
-    # 14. Multi-segment va_for_offset() with VA gaps and check_imports() bundle/N_PEXT enforcement
+    # 15. Multi-segment va_for_offset() with VA gaps and check_imports() bundle/N_PEXT enforcement
     fake_kc = FilesetKernelcache.__new__(FilesetKernelcache)
     fake_kc.base = 0xfffffe0007000000
     fake_kc.segments = [

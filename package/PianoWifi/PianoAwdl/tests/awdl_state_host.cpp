@@ -542,6 +542,36 @@ void testPeerCacheCap()
   assert(cache.count == 0u && !cache.contains(ninth));
 }
 
+// W-579: with AWDL's sync off the received Action frames still on their way are counted and dropped, and new ones come through
+// after it is on again, the ring's wrap included.
+void testLateActionFrames()
+{
+  State s{};
+  auto *ring = new ActionRxRing{};
+  uint8_t frame[kDot11MgmtHdrBytes + 64u]{0xd0u};
+  uint8_t sync[0x0c]{};
+  uint32_t late = 0u;
+  for (uint32_t waiting = 0u; waiting < 2u * ActionRxRing::kSlots; ++waiting) {
+    const uint32_t frames = waiting % (ActionRxRing::kSlots + 1u);
+    storeU32(sync, 0x08u, 0u);
+    assert(handleSetSyncEnabled(s, sync));
+    for (uint32_t i = 0u; i < frames; ++i) assert(ring->push(frame, sizeof(frame), 6u, -40, i, i));
+    assert(!takeActionRx(s, *ring));
+    late += frames;
+    assert(ring->count == 0u && ring->late == late);
+    storeU32(sync, 0x08u, 1u);
+    assert(handleSetSyncEnabled(s, sync));
+    assert(!takeActionRx(s, *ring));
+    assert(ring->push(frame, sizeof(frame), 6u, -40, 7000u + waiting, 1u));
+    assert(takeActionRx(s, *ring));
+    uint64_t fwTsUs = 0u;
+    memcpy(&fwTsUs, ring->drainScratch.actHdr + 0x18u, sizeof(fwTsUs));
+    assert(fwTsUs == 7000u + waiting);
+    assert(!takeActionRx(s, *ring) && ring->late == late);
+  }
+  delete ring;
+}
+
 void testEthernetAndActionRxHelpers()
 {
   // Ethernet TX parse at exact MTU 1500
@@ -704,6 +734,7 @@ int main()
   testCapabilitiesAndChannelsInfo();
   testAwdlControlIoctlsAndSyncTemplate();
   testPeerCacheCap();
+  testLateActionFrames();
   testEthernetAndActionRxHelpers();
   testDatapathEventTransitions();
   printf("awdl_state_host: PASS\n");

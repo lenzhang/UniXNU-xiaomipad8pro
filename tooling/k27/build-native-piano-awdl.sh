@@ -6,7 +6,7 @@
 #
 # Fails closed on ABI drift, in this order:
 #   1. awdl-abi.py self-test   the gates still refuse a drifted vtable and a changed collection
-#   2. sanitized host test     awdl_state_host
+#   2. sanitized host tests    awdl_state_host, awdl_teardown_host
 #   3. awdl-abi.py check-kc    the Apple collection is the one the manifest pins (SHA-256, slots, diversities, instance sizes)
 #   4. awdl-abi.py header      Apple*26C5035r.h, generated into the output directory, never committed
 #   5. build-native-kext.py    the four sources; then OSMetaClassBase's reserved slot 3 is bound to 27's Dispatch
@@ -22,9 +22,11 @@ ABI=$(python3 "$P/awdl-abi.py" select "$KC")
 abi() { python3 "$P/awdl-abi.py" "$1" --abi "$ABI" "${@:2}"; }
 mkdir -p "$O/host-tests" "$O/gen"
 abi self-test
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I "$P" "$P/tests/awdl_state_host.cpp" -o "$O/host-tests/awdl_state_host"
-"$O/host-tests/awdl_state_host" || { echo "Error: PianoAwdl host test failed (awdl_state_host)" >&2; exit 1; }
+for t in awdl_state_host awdl_teardown_host; do
+  "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I "$P/tests/hostkit" -I "$P" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
+  "$O/host-tests/$t" || { echo "Error: PianoAwdl host test failed ($t)" >&2; exit 1; }
+done
 abi check-kc "$KC"
 abi header --out "$O/gen"
 python3 "$D/tooling/k27/build-native-kext.py" PianoAwdl "$P/PianoAwdlController.cpp" "$P/PianoAwdlInterface.cpp" \

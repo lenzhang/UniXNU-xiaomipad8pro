@@ -100,17 +100,11 @@ IOReturn PianoAwdlInterface::disable(unsigned int flags)
   return rc;
 }
 
-// Slots 445/446: expose Skywalk packet pools so IO80211VirtualInterface::allocBpfResources()
-// succeeds instead of hitting the stock nullptr default on IO80211SkywalkInterface.
-IOSkywalkPacketBufferPool *PianoAwdlInterface::getTxPacketPool()
-{
-  return queues_.txPool();
-}
-
-IOSkywalkPacketBufferPool *PianoAwdlInterface::getRxPacketPool()
-{
-  return queues_.rxPool();
-}
+// Slots 445/446 (getTxPacketPool, getRxPacketPool) stay IO80211SkywalkInterface's, which answer nullptr. The family asks for a pool
+// in one place, allocBpfResources(), for the one packet sendToBpfTap() copies every Action frame into that its AWDL manager
+// turns down: all of them once AWDL is off, and those that find its queue full. It never prepares that packet, and a packet of
+// IOSkywalkPacketBufferPool has no buffer before prepareWithQueue(), so with a pool of ours the first such frame was a kernel
+// data abort in IOSkywalkPacket::getDataVirtualAddress() (W-579). Without a packet sendToBpfTap() returns.
 
 // Slot 492 (PAC 0x11b5): stock IO80211VirtualInterface::peerToPeerConfigureIfnet() only sets MTU
 // 1500 when controller->metaCast("AppleBCMWLANCore") succeeds, defaulting all other controllers
@@ -428,7 +422,7 @@ void PianoAwdlInterface::onRxDrain(OSObject *owner, IOInterruptEventSource *, in
   if (!self->rxLock_ || !self->rxRing_) return;
   for (;;) {
     IOLockLock(self->rxLock_);
-    const bool got = self->rxRing_->pop(self->rxRing_->drainScratch);
+    const bool got = piano_awdl::takeActionRx(self->state_, *self->rxRing_);
     IOLockUnlock(self->rxLock_);
     if (!got) break;
 
@@ -558,9 +552,11 @@ void PianoAwdlInterface::publishDiagnostics()
 {
   if (__atomic_load_n(&retiring_, __ATOMIC_ACQUIRE)) return;
   char ctrlText[160]{};
+  uint32_t late = 0u;
   if (rxLock_) {
     IOLockLock(rxLock_);
     piano_awdl::formatSummary(state_, ctrlText, sizeof(ctrlText));
+    if (rxRing_) late = rxRing_->late;
     IOLockUnlock(rxLock_);
   } else {
     piano_awdl::formatSummary(state_, ctrlText, sizeof(ctrlText));
@@ -568,13 +564,13 @@ void PianoAwdlInterface::publishDiagnostics()
   setProperty("PianoAwdlControl", ctrlText);
 
   const auto qst = queues_.statistics();
-  char dpText[224]{};
+  char dpText[240]{};
   snprintf(dpText, sizeof(dpText),
-           "bsd=%u q_en=%u lnk=%u radio=%u rch=%u cfg=%u tpl=%u mif=%u inj=%u mbuf_err=%u tx=%u/%u rx=%u/%u qtx=%u/%u qrx=%u/%u",
+           "bsd=%u q_en=%u lnk=%u radio=%u rch=%u cfg=%u tpl=%u mif=%u inj=%u late=%u mbuf_err=%u tx=%u/%u rx=%u/%u qtx=%u/%u qrx=%u/%u",
            unsigned(__atomic_load_n(&bsdUp_, __ATOMIC_ACQUIRE)), unsigned(queuesEnabled_), unsigned(linkReportedUp_),
            unsigned(radioAttached_ && __atomic_load_n(&radioReady_, __ATOMIC_ACQUIRE)),
            __atomic_load_n(&radioChannel_, __ATOMIC_ACQUIRE),
-           radioCfgPushed_, radioTplPushed_, radioMifPushed_, rxInjected_, rxMbufFail_,
+           radioCfgPushed_, radioTplPushed_, radioMifPushed_, rxInjected_, late, rxMbufFail_,
            __atomic_load_n(&txDataOk_, __ATOMIC_RELAXED), __atomic_load_n(&txDataDrop_, __ATOMIC_RELAXED),
            __atomic_load_n(&rxDataOk_, __ATOMIC_RELAXED), __atomic_load_n(&rxDataDrop_, __ATOMIC_RELAXED),
            qst.txAccepted, qst.txDropped, qst.rxDelivered, qst.rxDropped);

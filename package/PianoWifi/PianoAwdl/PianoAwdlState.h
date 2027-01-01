@@ -1263,6 +1263,7 @@ struct ActionRxRing {
   ActionRxSlot drainScratch{};  // Heap-resident scratch to avoid 2 KiB kernel stack frames.
   uint32_t head = 0, tail = 0, count = 0;
   uint32_t enqueued = 0, dropped = 0, dropLen = 0, dropFull = 0;
+  uint32_t late = 0;  // came after AWDL was switched off (takeActionRx)
 
   bool push(const uint8_t *frame, uint32_t length, uint32_t channel, int32_t rssiDbm,
             uint64_t fwTsUs, uint64_t hostTsUs)
@@ -1305,6 +1306,19 @@ struct ActionRxRing {
     return true;
   }
 };
+
+// The next received Action frame for the family, in ring.drainScratch. With AWDL's sync off there is none: buildRadioConfig() has
+// told the radio to stop by the same value, and the frames still on their way are of no use to the family and name no new peer.
+inline bool takeActionRx(const State &s, ActionRxRing &ring)
+{
+  if (s.syncEnabled == 0u) {
+    ring.late += ring.count;
+    ring.head = ring.tail;
+    ring.count = 0u;
+    return false;
+  }
+  return ring.pop(ring.drainScratch);
+}
 
 // Event-driven Skywalk queue and BSD link transitions once awdl0 is BSD-attached.
 struct DatapathAction {
