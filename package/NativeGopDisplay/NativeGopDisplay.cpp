@@ -5861,7 +5861,7 @@ NativeGopDisplay::PanelCopy __attribute__((noinline)) NativeGopDisplay::copyPane
         return PanelCopy::done;
     const bool later = status == kIOReturnBusy || (status == kIOReturnSuccess && read.error == EBUSY);
     static unsigned failures;
-    if (++failures <= 8 || failures % 100 == 0)
+    if (++failures <= 8 || failures % 100 == 0 || !later)
         GOPLOG("the last frame could not be copied (%#x, error %d): %s (%u so far)\n", status, int(read.error),
                later ? "it stays on the panel and the swap after it waits" : "the panel is black until the next one", failures);
     return later ? PanelCopy::later : PanelCopy::never;
