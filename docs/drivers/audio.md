@@ -1310,3 +1310,62 @@ FastRPC phase. Stage −3 includes heap assignment, −4 static attachment. The 
 a successful direct retry. The capture-run number counts graph attempts, so an initial setup refusal can yield
 capture run 2 and tap run 1. Verify all three START replies and steady READs, then check the
 [PianoMicNS backend](../../package/PianoMicNS/README.md) in a separate virtual-input recording.
+
+### 18. A short noise now and then while sound plays (W-546, 2027-01-01; host-tested, not yet on the tablet)
+
+A v1.3.7 user heard one. The report could not say why: its state list had nothing about playback, its log filter left out PianoAudio's
+lines, and the driver did not count an empty DSP queue or a late HAL write on the WRITE_DONE path (`underruns` there only means
+that the device gave no period).
+
+**Found and fixed on the host**
+
+- **A long stall tore the sound later.** With the DSP's four periods (40 ms) played out, its clock is late for good, and the clock
+  correction takes back 250 us per 160 ms. After a stall of about 180 ms or more (130 ms with a HAL buffer of 2048 frames) the
+  reader was a lap behind in the 160 ms ring and, creeping back, met the HAL's writes: torn periods for 9 to 32 s (buffers of 256 to
+  2048 frames), starting within 2 s or, after 240 and 430 ms, 40 and 57 s later. `piano_output_catch_up` (AudioPeriod.h) now passes
+  over the periods nobody will hear once the lag exceeds the queue by one period. At most four silent periods remain in the 250 ms
+  after such a stall.
+- **A stall while a start primes did the same.** Answers that came together made the owner ask the device for one period per free slot,
+  so it read up to three periods ahead of the HAL: torn sound for up to 11 s. `fill_period` now asks for one period per period the DSP
+  took after the anchor.
+- **Loud music was clipped before the volume.** The DC blocker raises a limited master's flat tops (2 to 4 dB here) and cut them at 16
+  bits, at every volume and uncounted: an error of -18 to -35 dB on made-up loud mixes. The chain now cuts once, at the ceiling, after the
+  volume. At full volume the ceiling still cuts them; `ceiling-cut` counts it.
+
+Whether one of these is what the user heard is not known: nothing in the report shows a stall.
+
+**`machdep.piano_audio_play`** (since boot; Monitor's report carries it with `piano_audio_owner_stats` and `piano_audio_amps`, before
+and after a recording). A number that grows while the noise is heard names the side:
+
+| Grows | Side |
+| --- | --- |
+| `dsp-empty`, `one-left`, `refill-gap-max-ms` | our refill was late. `rx_to_service_max_us` and `pass_max_us` in the owner's stats tell a late wake from a long pass |
+| `hal-late` | the HAL or its app wrote after the frames were due (HAL buffers over about 2600 frames may count without a fault) |
+| `dsp-clock-gaps` without `dsp-empty` | the DSP's output stopped by itself: its clock, its memory |
+| `stops`, `starts`; the amplifiers' retries and losses | an amplifier or a DSP answer took the speaker down |
+| `ceiling-cut` | the level: peaks cut at -1 dBFS |
+| nothing, with clicks in the recording | after the DSP (the amplifiers' own protection), or before the HAL (the app, its rate conversion) |
+| `periods` does not grow | the sound did not go to the speakers (Bluetooth, AirPlay, a display) |
+
+**Tablet check, 10 minutes.** Two levels, each 150 s idle and 150 s under load. 1060 Hz at -12 dBFS; system volume at 50 %. On the
+host: `python3 tooling/audio/tone-clicks.py make tone.wav`; copy it and `PianoGpuBench.app` (`tooling/native/piano-gpubench/build.sh`)
+to the tablet. A phone's recorder lies 20 cm from a speaker (lossless if it can, no noise reduction), one recording per level. In the
+tablet's desktop session:
+
+```sh
+see() { echo "== $1 $(date +%T)"; sysctl machdep.piano_audio_play machdep.piano_audio_owner_stats machdep.piano_audio_amps; }
+for level in 0.2 0.8; do
+  printf 'start a recording, then Return: '; read -r go
+  see "$level idle"; afplay -v $level tone.wav & sound=$!
+  sleep 150; see "$level load"
+  load=; for i in 1 2 3 4; do dd if=/dev/zero of=/dev/null bs=64m 2>/dev/null & load="$load $!"; done
+  PianoGpuBench.app/Contents/MacOS/PianoGpuBench --bench3d 140 --fps 120 --out bench.txt & load="$load $!"
+  wait $sound; see "$level end"; kill $(echo $load) 2>/dev/null   # echo: zsh does not split $load
+  echo 'stop the recording'
+done
+```
+
+Then for each on the host: `afconvert -f WAVE -d LEI16 phone.m4a rec.wav && python3 tooling/audio/tone-clicks.py find --skip 5 rec.wav`
+(`--skip`: the seconds at both ends without the tone). Pass: no click and no gap, and only `periods`, `with-sound` and `starts` grew.
+A click with a number that grew names its cause by the table; a click with none points past the DSP or at the app. Repeat on
+v1.3.7 (recording only, it has no such counters) if this build is clean. Then play one loud song at 30 % and at 100 %: `ceiling-cut` stays still at 30 %.
