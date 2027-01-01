@@ -370,6 +370,17 @@ class Record(unittest.TestCase):
         self.assertEqual({p: p.stat().st_mtime_ns for p in stamps}, stamps)
         self.assertEqual({uid: pad.table(uid) for uid in (501, 502)}, accounts)
 
+    def test_only_an_empty_apple_internal_folder_goes(self):
+        pad = Tablet(self, TABLET)
+        folder = pad.root / 'System/Volumes/Data/AppleInternal'
+        folder.mkdir(parents=True)
+        self.assertEqual(pad.boot().returncode, 0)
+        self.assertFalse(folder.exists())
+        folder.mkdir()
+        (folder / 'mine').write_text('')
+        self.assertEqual(pad.boot().returncode, 0)
+        self.assertTrue((folder / 'mine').exists())
+
     def test_a_refused_change_is_tried_again(self):
         pad = Tablet(self, [A + 'msrpc.lsarpc'])
         pad.fail(f'enable system/{A}msrpc.lsarpc', f'disable system/{A}prngseedd')

@@ -6,7 +6,7 @@ tab=$(printf '\t')
 # Data volume follows it. What System Integrity Protection keeps for Apple's installers alone (a template path that
 # rootless.conf gives no owner, less the paths in it that it gives a service or leaves open) becomes the template's: new
 # entries added, changed ones replaced, those the template no longer has removed. Everywhere else only what the Data volume has
-# no entry for is copied in, and every firmlink gets its target; what is there stays.
+# no entry for is copied in, and every firmlink but /AppleInternal gets its target; what is there stays.
 build=$(/usr/bin/sw_vers -buildVersion)
 stamp=/private/var/db/piano-data-template
 data=/System/Volumes/Data
@@ -56,6 +56,7 @@ if [ -n "$build" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" != "$build" ]; then
             { /bin/cp -Rp "$template/$path" "$data/$path" && printf 'piano-data-template: added %s\n' "${path#.}"; }
     done
     while IFS="$tab" read -r source target; do
+        [ "$target" = AppleInternal ] && continue   # a Mac has none (image/data-template.sh)
         [ -n "$target" ] && [ ! -e "$data/$target" ] && /bin/mkdir -p "$data/$target" && printf 'piano-data-template: added /%s\n' "$target"
     done < /usr/share/firmlinks
     printf '%s\n' "$build" > "$stamp.new" && /bin/mv -f "$stamp.new" "$stamp"

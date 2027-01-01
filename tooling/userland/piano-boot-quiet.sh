@@ -11,6 +11,8 @@
 #   - The list as last applied is kept (applied.tsv), so a job a later list or a new driver releases is enabled and loaded again.
 #   - A system from before that record gets back, once, what our earlier seeds and policies had off (restored-jobs).
 #   - Everything else in launchd's overrides is the user's and is never written.
+# It also takes away the empty folder /AppleInternal that our installer made up to 1.3.7: a Mac has none, and some of macOS's programs
+# take the folder alone for an Apple test system (W-530).
 # Each override found before the first change is in receipt.tsv, which --rollback puts back.
 # fairplayd and lskdd: the collection keeps FairPlayIOKit, which both open, and SoftwareAES answers its key selectors. Their
 # lines in disabled-jobs name its IOKit class, so they are held only while the kernel publishes no FairPlayIOKit service.
@@ -274,6 +276,7 @@ hold() {
 do_apply() {
   local held previous released applied dom label orig count=0 errs=0 kept=''
   require_root
+  rmdir "$R/System/Volumes/Data/AppleInternal" 2>/dev/null && say 'removed the empty /AppleInternal'   # with something in it, it stays
   acquire_lock
   if [ "$MODE" = --boot ] && [ -f "$STATE/retiring" ]; then
     say 'automatic apply paused for installer rollback'

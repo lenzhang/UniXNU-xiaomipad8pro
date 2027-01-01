@@ -4,9 +4,11 @@
 template=/in/os/System/Library/Templates/Data
 test -d "$template/private/var"
 /usr/bin/tar -C "$template" -cpf - . | /usr/bin/tar -xpf -
-# Every firmlink of the System volume (its /usr/share/firmlinks: source path, tab, path in the Data volume) has its target.
+# Every firmlink of the System volume (its /usr/share/firmlinks: source path, tab, path in the Data volume) has its target. Apple's list
+# is the one of its own test systems too: a Mac has no /AppleInternal, and some of macOS's programs take the folder alone for such a system.
 tab=$(printf '\t')
 while IFS="$tab" read -r source target; do
+    if test "$source" = /AppleInternal; then continue; fi
     if test -e "/in/os$source"; then mkdir -p "$target"; fi
 done < /in/os/usr/share/firmlinks
 for path in tmp log run vm folders db/dslocal/nodes/Default/users; do mkdir -p "private/var/$path"; done
