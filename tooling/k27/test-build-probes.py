@@ -493,7 +493,9 @@ class Case(unittest.TestCase):
                 run = lambda: self.shell(fixture, before, body)
                 self.passed(run())
                 self.broken_tool(fixture, tool, word, run, words='')
-        # The bundle's key: the value is not "true".
+        # The bundle's key: the value is not "true". The tool that reads it is a Mac's.
+        if not os.access('/usr/libexec/PlistBuddy', os.X_OK):
+            return
         fixture = self.fixture()
         plist = fixture.write('PianoMonitor.app/Contents/Info.plist', '{ LSUIElement = false; }')
         body = self.lines(monitor, 'Print :LSUIElement', 'codesign --verify')
