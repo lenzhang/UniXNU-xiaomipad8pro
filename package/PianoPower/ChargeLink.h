@@ -353,7 +353,6 @@ class ChargeLink {
       if (object) {
         x.valid |= PIANO_CHG_IN_PD_UNMAPPED;
         x.rdo_object = uint8_t(object);
-        x.pd_rdo = v.contract->rdo;
       }
     }
     if (v.contract) x.contract_observing = v.contract->linked && !v.contract->quarantined &&
@@ -776,7 +775,7 @@ class ChargeLink {
       const auto &w = m.queue[i];
       if (failedCurrent && piano_mca_has(&m, McaVerify) && !m.value[McaVerify] &&
           ((w.property == PIANO_MCA_PD_FIXED && w.value == 9000) ||
-           (w.property == PIANO_MCA_PPS && ((w.value >> 16) == 9000 / 20 || piano_charge_fixed_ma(w.value)) &&
+           (w.property == PIANO_MCA_PPS && (w.value >> 16) == 9000 / 20 &&
             (w.value & 0xffffu) * 50u <= PIANO_CHG_ICL_ABS_MAX))) continue;
       if ((w.property == PIANO_MCA_PD_FIXED && w.value > 5000) || w.property == PIANO_MCA_PPS) {
         cancelQueued(m);
@@ -817,7 +816,7 @@ class ChargeLink {
       if (prop == PIANO_MCA_CP_STATE || prop == PIANO_MCA_OTG_CFG || prop == PIANO_MCA_CID_CFG) {
         m.queue[dst++] = m.queue[i];
       } else {
-        const int slot = piano_charge_slot(prop, m.queue[i].value);
+        const int slot = piano_charge_write_slot(prop);
         if (slot >= 0) st.pending &= uint8_t(~(1u << slot));
         // Cancellation is not a firmware refusal. An unsent stop alone
         // creates no right to lift a firmware-owned disable afterwards.

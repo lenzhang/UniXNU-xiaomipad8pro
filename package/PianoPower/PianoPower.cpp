@@ -532,7 +532,6 @@ bool gWakeOnPlugRegistered = false;
 
 // The battery publication's gauge half (GaugeOwner.h). Globals: PianoPower's instance is at its size cap; PianoPower's thread only.
 pianopower::GaugeOwner gGaugeOwner;
-pianopower::ChargingShown gChargingShown;
 pianopower::GaugeShown gGaugeShown = pianopower::GaugeShown::complete;   // the last one, for the log
 uint32_t gPackCalendarSec = 0;                                          // when fPack was sampled (0: the calendar was not up)
 
@@ -1100,7 +1099,7 @@ bool PianoPower::start(IOService *provider)
       note("piano-power-pdo-canon=1 [PianoPdoCanonV1]: a firmware list out of source order is read by its fixed objects in voltage "
            "order (vSafe5V lowest; APDO objects never decode): fixed 5 V / 9 V contracts on such a list");
     note("charge/pd1 [PianoFastChargeV1]: piano-power-hv-order=%u piano-power-hv-caps=%u piano-power-qc=%u piano-power-fv-hot=%u "
-         "(order: mode 1 the fixed 9 V PDO else an APDO, mode 2 the APDO else the PDO; caps: 9 V PD/PPS up to 3000 mA buck input, "
+         "(order: mode 1 the fixed 9 V PDO else an APDO, mode 2 the APDO else the PDO; caps: 9 V PD/PPS up to 2500 mA buck input, "
          "battery CC/CV to 4480 mV; QC3 1600/3500, QC2 1200/2600 mA, QC FCC <= 2 x ICL; fv-hot: 4060 mV "
          "from 48 C, held at that float; all within the strict session's gates)", gArgs.hvOrder, gArgs.hvCaps, gArgs.qc, gArgs.fvHot);
     if (gArgs.ownBus)
@@ -3145,9 +3144,7 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
     mapChargerHolds(v, s, fLink.plan);
     // The buck enable does not describe charge through the pump. Keep a limit hold
     // visible while the disable is in flight and the gauge still shows positive current.
-    v.charging = gChargingShown.step(v.external && !v.full && !v.holdSoc && (enable || adc),
-                                     fBattery.charging && fBattery.currentMa >= pianopower::kChargingShownMa,
-                                     !v.acHeld && (!fCxHave || usbInPlugged), v.percent, v.sampleMs);
+    v.charging = v.external && !v.full && !v.holdSoc && fBattery.charging && (enable || adc) && fBattery.currentMa >= 50;
     if (!v.charging) v.timeToFull = v.timeRemaining = kTimeUnknown;
   } else {
     debounceExternal(v, published, acGone, t);
@@ -3813,7 +3810,7 @@ void PianoPower::pumpCharger(uint64_t now)
   const int err = revoked ? 0 : piano_adsp_send(fChannel, out, n);
   IOLockUnlock(gOfferLock);
   if (revoked) {
-    const int slot = piano_charge_slot(fMca.sent_property, fMca.queue[0].value);
+    const int slot = piano_charge_write_slot(fMca.sent_property);
     if (slot >= 0) fLink.st.pending &= uint8_t(~(1u << slot));
     piano_mca_unsent(&fMca, true);
     fLink.requestDecision();

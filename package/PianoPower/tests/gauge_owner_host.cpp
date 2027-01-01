@@ -129,7 +129,7 @@ struct Bench {
     gNotes = 0;
     gArgs = {};
 #ifdef GAUGE_OWNER
-    gGaugeOwner = {}; gChargingShown = {};
+    gGaugeOwner = {};
     gGaugeShown = GaugeShown::complete;
     gPackCalendarSec = 0;
 #endif

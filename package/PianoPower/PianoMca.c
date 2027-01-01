@@ -266,10 +266,6 @@ int piano_mca_write_allowed_for(const PianoMca *m, uint32_t property, uint32_t v
     case PIANO_MCA_QC_VOLT: return bytes == 4 && m->qc3_allowed && (value == 5000 || value == 9000);
     case PIANO_MCA_PPS: {
         const uint32_t mv = (value >> 16) * 20, ma = (value & 0xffffu) * 50;
-        if (piano_charge_fixed_ma(value))   /* the current alone, of a plain PD source's fixed 9 V */
-            return bytes == 4 && m->hv_allowed && m->pd_buck && ma > PIANO_MCA_ICL_MAX_9V && ma <= PIANO_CHG_ICL_ABS_MAX &&
-                   piano_mca_has(m, McaType) && m->value[McaType] == PIANO_MCA_TYPE_PD &&
-                   piano_mca_has(m, McaVerify) && !m->value[McaVerify];
         const int high = m->cp_high_current && piano_mca_has(m, McaPdVerified) && m->value[McaPdVerified] == 1;
         return bytes == 4 && ((m->pps_allowed && mv == 9000 && ma >= 500 &&
                                ma <= (m->pd_buck ? PIANO_CHG_PD_REQUEST_MAX_MA : 2500u)) ||
