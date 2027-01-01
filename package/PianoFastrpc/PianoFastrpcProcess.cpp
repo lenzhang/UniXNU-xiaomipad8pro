@@ -129,6 +129,7 @@ struct PfProcess {
 
 struct PfBuffer {
     PfBufferMemory *memory;
+    IOMemoryDescriptor *view;        // what every mapping of it goes through (viewOf), from the first one on. Or null
     uint64_t remoteVa, remoteBytes;  // MMAP: the DSP's address of it, and the length asked for
     uint64_t mapVa, mapBytes;        // MEM_MAP: the DSP's answer, and the length registered
     bool registered;                 // the DSP process may reach it. The end of the process ends that
@@ -1025,6 +1026,19 @@ void endProcess(PfProcess *p) {
 }
 
 // ---- clients. The client's lock is held in all of these ----
+// The one descriptor through which a program maps the buffer, retained. It has to be the same each time: for an unmap XNU asks
+// clientMemoryForType again and looks for the mapping only among those of the descriptor that it gets (IOUserClient.cpp,
+// is_io_connect_unmap_memory_from_task). With another one the unmap fails, and the mapping keeps the buffer until the connection
+// closes. The handle holds the view, a mapping holds the view, and the view holds the buffer.
+IOMemoryDescriptor *viewOf(PfBuffer *buffer) {
+    if (!buffer->view) buffer->view = buffer->memory->cpuView();
+    if (buffer->view) buffer->view->retain();
+    return buffer->view;
+}
+void dropView(PfBuffer *buffer) {
+    if (buffer->view) buffer->view->release();
+    buffer->view = nullptr;
+}
 // The client has no process any more. Buffers that the DSP may still reach stay with the process, too.
 PfProcess *detachProcess(PfClient *client) {
     PfProcess *const p = client->process;
@@ -1036,8 +1050,11 @@ PfProcess *detachProcess(PfClient *client) {
         p->held[i] = buffer.memory;
         PfBufferMemory *const memory = buffer.remoteBytes ? nullptr : buffer.memory;  // an MMAP buffer was the process's heap
         if (memory) memory->retain();
+        else dropView(&buffer);
+        IOMemoryDescriptor *const view = buffer.view;
         buffer = {};
         buffer.memory = memory;
+        buffer.view = view;
     }
     return p;
 }
@@ -1111,8 +1128,10 @@ int freeBuffer(PfClient *client, int32_t handle) {
         IOLockUnlock(gBigLock);
         if (!dead) return EBUSY;
         client->process->held[handle - 1] = buffer->memory;
+        dropView(buffer);
     } else {
-        buffer->memory->release();       // XNU retains the descriptor while any CPU mapping still exists
+        dropView(buffer);
+        buffer->memory->release();       // a CPU mapping that still exists holds the view, and that the buffer
     }
     *buffer = {};
     return 0;
@@ -1476,6 +1495,7 @@ void pf_uc_close(PfClient *client) {
     client->closed = true;
     endClientProcess(client);
     for (PfBuffer &buffer : client->buffers) {
+        dropView(&buffer);
         if (buffer.memory) buffer.memory->release();
         buffer = {};
     }
@@ -1679,10 +1699,10 @@ int pf_uc_buffer_pin(PfClient *client, int32_t handle, uint64_t length, uint64_t
 }
 IOMemoryDescriptor *pf_uc_buffer_memory(PfClient *client, int32_t handle, bool *imported) {
     ClientLock hold(client, ClientAccess::Pin, handle);
-    const PfBuffer *const buffer = bufferOf(client, handle);
+    PfBuffer *const buffer = bufferOf(client, handle);
     if (!buffer || buffer->memory->shows()) return nullptr;
     if (imported) *imported = buffer->memory->isImport();
-    return buffer->memory->cpuView();
+    return viewOf(buffer);
 }
 int pf_uc_mmap(PfClient *client, uint32_t flags, uint64_t vaddrin, uint64_t bytes, int32_t *handle, uint64_t *dsp) {
     if (flags != PF_MMAP_ADD_PAGES || vaddrin) return EOPNOTSUPP;

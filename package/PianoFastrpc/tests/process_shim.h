@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 #include <sys/errno.h>
+#include <sys/mman.h>
 #include "../PianoFastrpcPool.h"
 #include "../PianoFastrpcPlan.h"
 
@@ -244,6 +245,7 @@ public:
         procshim::writtenBytes += bytes;
         return bytes;
     }
+    virtual uint8_t *pages() {return nullptr;}       // what a program sees that maps it
     void retain() {procshim::rule(references++ > 0, "a dead descriptor is retained");}
     void release() {
         procshim::mayBlock("releases memory under the innermost lock");
@@ -254,6 +256,8 @@ public:
 };
 class PfBufferMemory;
 namespace procshim {
+inline std::atomic<bool> largePages;                 // buffers of 2 MiB or more get 2 MiB pieces: a program maps a view of them
+inline std::atomic<int> views;                       // live ones
 // What the DSP can reach: every live buffer by its bank and address. The DSP's accesses hold this lock, so none sees
 // half a free. Each compute-cb bank has its own 3.5 GiB space and address space, as the kernel's.
 struct Memory {
@@ -317,13 +321,15 @@ class PfBufferMemory : public IOMemoryDescriptor {
     uint64_t sourceOffset = 0;
     bool viewed = false;
     bool ownsHost = true;
+    bool pieces = false;                             // host is from mmap(): zero, and paid for only where it is touched
     std::vector<uint8_t> dram;  // a non-coherent DSP sees only what cleanForDsp published
 public:
     std::atomic<bool> holdInvalidate{false}, invalidating{false};
     std::atomic<unsigned> cleans{0}, invalidations{0};
     bool isImport() const {return !ownsHost;}
     const PfReadImport *shows() const {return source;}
-    IOMemoryDescriptor *cpuView() {retain(); return this;}
+    IOMemoryDescriptor *cpuView();
+    uint8_t *pages() override {return host;}
     uint8_t *device() {return source ? source->dram.data() + sourceOffset : ownsHost ? host : dram.data();}
     void cleanForDsp() {
         if (ownsHost) return;
@@ -364,8 +370,15 @@ public:
         m->size = bytes;
         m->viewed = kernelView;
         m->ordinary = ordinary;
-        if (posix_memalign(reinterpret_cast<void **>(&m->host), 4096, bytes)) abort();
-        memset(m->host, 0, bytes);
+        m->pieces = procshim::largePages && !kernelView && !ordinary && bytes >= PF_IOVA_BLOCK;
+        if (m->pieces) {
+            void *const at = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (at == MAP_FAILED) abort();
+            m->host = static_cast<uint8_t *>(at);
+        } else {
+            if (posix_memalign(reinterpret_cast<void **>(&m->host), 4096, bytes)) abort();
+            memset(m->host, 0, bytes);
+        }
         std::lock_guard<std::mutex> guard(procshim::memory.mutex);
         procshim::memory.at[bank][m->iova] = m;
         procshim::memory.bytes += bytes;
@@ -426,10 +439,24 @@ public:
             procshim::memory.bytes -= size;
         }
         if (source) source->release();                  // after the addresses are gone
+        else if (pieces) munmap(host, size);
         else if (ownsHost) free(host);
         if (procshim::memory.unconfirmed.exchange(false)) pf_dma_unconfirmed();
     }
 };
+// A descriptor over the pieces. As the kernel's, every call makes another, and it holds the buffer.
+class PfBufferView : public IOMemoryDescriptor {
+    PfBufferMemory *const buffer;
+public:
+    explicit PfBufferView(PfBufferMemory *of) : buffer(of) {of->retain(); ++procshim::views;}
+    ~PfBufferView() override {--procshim::views; buffer->release();}
+    uint8_t *pages() override {return buffer->host;}
+};
+inline IOMemoryDescriptor *PfBufferMemory::cpuView() {
+    procshim::mayBlock("makes a view under the innermost lock");
+    if (!pieces) {retain(); return this;}
+    return procshim::fails() ? nullptr : new PfBufferView(this);
+}
 namespace procshim {inline std::atomic<unsigned> faultChecks{0};}
 inline void pf_dma_check_fault() {++procshim::faultChecks;}
 

@@ -122,6 +122,8 @@ public:
     // Full-page ownership transfers. The DSP may write even a nominal input. WC allocations need only dmaBarrier().
     bool isImport() const {return imported != nullptr;}
     // What a program maps: this buffer's pages as one range. Retained; it holds a reference to the buffer. Null: no memory.
+    // Every call can make another one, and XNU unmaps only through the descriptor that was mapped: the owner of the buffer's
+    // handle keeps the first and uses it for every mapping (viewOf in PianoFastrpcProcess.cpp).
     IOMemoryDescriptor *cpuView();
     void cleanForDsp();
     void invalidateForCpu();

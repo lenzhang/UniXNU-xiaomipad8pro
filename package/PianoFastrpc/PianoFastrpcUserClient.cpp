@@ -332,7 +332,8 @@ IOReturn PianoFastrpcUserClient::externalMethod(uint32_t selector, IOExternalMet
                                         target ? target : this, reference);
 }
 
-// The buffer itself, or a view that holds it: either way a CPU mapping keeps the pages wired until unmapped.
+// The buffer itself, or a view that holds it: either way a CPU mapping keeps the pages wired until unmapped. XNU asks here for an
+// unmap too, and needs the descriptor of the map: a handle always answers with the same one.
 IOReturn PianoFastrpcUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
     bool imported = false;
     IOMemoryDescriptor *const descriptor = pf_uc_buffer_memory(fClient, (int32_t)type, &imported);

@@ -291,6 +291,15 @@ pieces as the driver gets in a limited time. File imports are not changed (above
   need too. At most 128 MiB are mapped for a moment.
 - **Caches.** XNU zeroes a piece through the CPU's cache before its pages become write-combined, and that change does not clean
   the cache. The driver cleans and invalidates the pieces before it maps them.
+- **One view per handle.** A program maps such a buffer through a view, a descriptor over its pieces. For an unmap XNU asks the
+  driver for the descriptor again and looks for the mapping only on the one it gets (`is_io_connect_unmap_memory_from_task` in
+  IOUserClient.cpp, `makeMapping` in IOMemoryDescriptor.cpp). v1.3.8 made a new view each time, so no unmap found its mapping:
+  memory and DSP addresses stayed until the process ended, and `rpcmem_free` said nothing (DirectInfer, tablet 2, 2027-01-02). Now
+  the handle keeps the view from the first mapping until it is freed. The handle and each mapping hold the view, and the view holds
+  the buffer, so the last of them gives everything back. All of it happens under the connection's lock.
+- **Unmap before free.** After the free the handle is gone, so a mapping that is still there cannot be unmapped with
+  `IOConnectUnmapMemory64` any more; it keeps its memory until the connection closes. `rpcmem_free` does it in the right order, and
+  with `PIANO_FASTRPC_TRACE=1` it writes one line for an unmap or a free that fails.
 - **The end.** As for every buffer: the level-2 entries are cleared, the bank's TLB is invalidated, the SMMU confirms, and only
   then are the pages unwired and the addresses given out again. No valid entry is ever changed into another valid one, which is
   what the SMMU's break-before-make rule asks for. Without the confirmation everything stays.

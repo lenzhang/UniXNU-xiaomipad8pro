@@ -7,6 +7,7 @@
 #define PF_PROCESS_HOST_TEST
 #include "../PianoFastrpcProcess.cpp"
 #include "fake_dsp.h"
+#include "user_client_maps.h"
 #include <memory>
 #include <random>
 #include <string>
@@ -597,6 +598,187 @@ static void allocFlags() {
         if (memory) memory->release();
         CHECK_EQ(pf_uc_free_buffer(s.uc, handle), 0);
     }
+}
+
+// A buffer of large pieces is mapped through a view. IOConnectUnmapMemory64 asks for the descriptor again and finds the mapping
+// only on the same one, so all mappings of a buffer share one view, and the last of them takes buffer, bytes and addresses along.
+static void largeBufferMaps() {
+    using Maps = UserClientMaps<IOMemoryDescriptor>;
+    struct Program {
+        Client client;
+        Maps maps;
+        uint8_t *map(int32_t handle) {
+            return maps.map([&] {return pf_uc_buffer_memory(client.uc, handle);},
+                            [](IOMemoryDescriptor &shown) {return shown.pages();});
+        }
+        int unmap(int32_t handle) {return maps.unmap([&] {return pf_uc_buffer_memory(client.uc, handle);});}
+        int release(int32_t handle) {return pf_uc_free_buffer(client.uc, handle);}
+    };
+    struct State {                           // the byte count, every bank's addresses, and the views
+        uint64_t bytes = procshim::memoryBytes();
+        std::vector<uint8_t> spaces;
+        int views = procshim::views;
+        State() {
+            std::lock_guard<std::mutex> guard(procshim::memory.mutex);
+            const auto *const from = reinterpret_cast<const uint8_t *>(&procshim::memory.spaces);
+            spaces.assign(from, from + sizeof procshim::memory.spaces);
+        }
+        bool operator==(const State &) const = default;
+    };
+    constexpr uint32_t kBytes = 352u << 20;
+    procshim::largePages = true;
+    const State idle;
+    {
+        Program a, b;
+        // Another process has its own buffer mapped all the time, under the same handle number.
+        const int32_t other = b.client.buffer(6 << 20);
+        uint8_t *const theirs = b.map(other);
+        CHECK(other == 1 && theirs);
+        if (!theirs) return;
+        memset(theirs, 0x5b, 6 << 20);
+        const State before;
+        uint64_t address = 0;
+        for (int round = 0; round < 14; ++round) {
+            const int32_t handle = a.client.buffer(kBytes);
+            CHECK_EQ(handle, 1);
+            if (!handle) break;
+            const uint64_t at = a.client.uc->buffers[0].memory->iova;
+            CHECK(!round || at == address);
+            address = at;
+            uint8_t *const mine = a.map(handle);
+            CHECK(mine && mine == a.client.uc->buffers[0].memory->host);
+            for (uint32_t o = 0; mine && o < kBytes; o += 4096) pf_put32(mine + o, o + (uint32_t)round);
+            CHECK_EQ(a.unmap(handle), 0);
+            CHECK_EQ(a.maps.count(), 0);
+            CHECK_EQ(a.unmap(handle), Maps::kBadArgument);       // it is gone once
+            CHECK_EQ(a.release(handle), 0);
+            CHECK(State{} == before);
+        }
+        // The buffer lives on between its mappings, and a second mapping of it is the first one.
+        int32_t handle = a.client.buffer(4 << 20);
+        uint8_t *mine = a.map(handle);
+        CHECK(mine && a.map(handle) == mine && a.maps.count() == 1 && procshim::views == before.views + 1);
+        if (mine) mine[5] = 0x77;
+        CHECK_EQ(a.unmap(handle), 0);
+        CHECK_EQ(a.maps.count(), 0);
+        mine = a.map(handle);
+        CHECK(mine && mine[5] == 0x77);
+        CHECK_EQ(a.unmap(handle), 0);
+        CHECK_EQ(a.release(handle), 0);
+        CHECK(State{} == before);
+
+        // No memory for the view: no mapping, and the next try works.
+        handle = a.client.buffer(4 << 20);
+        procshim::failIn = 1;
+        CHECK(!a.map(handle));
+        procshim::failIn = 0;
+        CHECK(a.map(handle));
+        // Freed while it is mapped: pages and addresses stay with the mapping. The handle's next buffer is another one, and
+        // its unmap leaves the first mapping alone.
+        const uint64_t held = a.client.uc->buffers[0].memory->iova;
+        CHECK_EQ(a.release(handle), 0);
+        CHECK(procshim::memoryBytes() == before.bytes + (4 << 20) && a.maps.count() == 1);
+        CHECK_EQ(a.unmap(handle), Maps::kBadArgument);
+        const int32_t next = a.client.buffer(4 << 20);
+        CHECK(next == handle && a.client.uc->buffers[0].memory->iova != held);
+        CHECK(a.map(next) && a.maps.count() == 2);
+        CHECK_EQ(a.unmap(next), 0);
+        CHECK_EQ(a.release(next), 0);
+        CHECK(a.maps.count() == 1 && procshim::memoryBytes() == before.bytes + (4 << 20));
+        a.maps.close();
+        CHECK(State{} == before);
+
+        bool intact = true;
+        for (uint32_t o = 0; o < 6 << 20; ++o) intact &= theirs[o] == 0x5b;
+        CHECK(intact);
+        CHECK_EQ(b.unmap(other), 0);
+        CHECK_EQ(b.release(other), 0);
+    }
+    CHECK(State{} == idle);
+
+    // A program dies with buffers mapped. Its driver side or its mappings can go first.
+    for (const bool mapsFirst : {false, true}) {
+        Program a;
+        for (int i = 0; i < 3; ++i) CHECK(a.map(a.client.buffer(4 << 20)));
+        CHECK_EQ(a.release(2), 0);
+        if (mapsFirst) a.maps.close();
+        a.client.kill();
+        CHECK(!a.map(1) && a.unmap(1) == Maps::kBadArgument);
+        a.maps.close();
+        CHECK(State{} == idle);
+    }
+
+    // The DSP process's heap buffer is the process's: a mapping keeps it, the client's table does not. A registered buffer
+    // stays the client's when the process ends, with its mapping.
+    {
+        Program a;
+        CHECK(a.client.open("echo") > 0);
+        uint64_t dsp = 0, va = 0;
+        int32_t heap = 0;
+        CHECK_EQ(pf_uc_mmap(a.client.uc, PF_MMAP_ADD_PAGES, 0, 4 << 20, &heap, &dsp), 0);
+        const int32_t fd = a.client.buffer(4 << 20, &va);
+        uint8_t *const mine = a.map(fd);
+        CHECK(a.map(heap) && mine);
+        CHECK_EQ(pf_uc_end_process(a.client.uc), 0);
+        CHECK(a.maps.count() == 2 && procshim::views == 2);
+        CHECK_EQ(a.unmap(heap), Maps::kBadArgument);
+        CHECK(a.map(fd) == mine && a.maps.count() == 2);
+        CHECK_EQ(a.unmap(fd), 0);
+        CHECK_EQ(a.release(fd), 0);
+        CHECK(a.maps.count() == 1 && procshim::views == 1);
+        // The last mapping takes the heap buffer along while the client lives on.
+        a.maps.close();
+        CHECK(eventually([&] {return State{} == idle;}));
+    }
+    // A registered buffer of a process that died: its handle goes at once, the memory when the DSP is done with the process.
+    {
+        Program a;
+        const int module = a.client.open("echo");
+        uint64_t va = 0;
+        const int32_t fd = a.client.buffer(4 << 20, &va);
+        CHECK(module > 0 && a.map(fd));
+        CHECK_EQ(a.release(fd), EBUSY);
+        CHECK(a.map(fd) && a.maps.count() == 1);             // a refused free changes nothing
+        CHECK_EQ(a.unmap(fd), 0);
+        a.client.plain(module, dsp::DIE);
+        CHECK(eventually([&] {return a.release(fd) == 0;}));
+        CHECK(!procshim::views && a.unmap(fd) == Maps::kBadArgument);
+        CHECK_EQ(pf_uc_end_process(a.client.uc), 0);
+        CHECK(eventually([&] {return State{} == idle;}));
+    }
+
+    // Threads of one program map and unmap one buffer at once. Each ends with an unmap, so the free gives everything back.
+    {
+        Program a;
+        for (int round = 0; round < 40; ++round) {
+            const int32_t handle = a.client.buffer(2 << 20);
+            std::vector<std::thread> threads;
+            for (int t = 0; t < 4; ++t)
+                threads.emplace_back([&] {
+                    for (int i = 0; i < 50; ++i) {CHECK(a.map(handle)); a.unmap(handle);}
+                });
+            for (std::thread &t : threads) t.join();
+            CHECK_EQ(a.maps.count(), 0);
+            CHECK_EQ(a.release(handle), 0);
+            CHECK(State{} == idle);
+        }
+        // And one frees it, and makes the next, in the middle of that. A mapping that lost its handle ends with the connection.
+        std::atomic<bool> done{false};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 3; ++t) threads.emplace_back([&] {while (!done) {a.map(1); a.unmap(1);}});
+        for (int i = 0; i < 400; ++i) {
+            const int32_t handle = a.client.buffer(2 << 20);
+            CHECK_EQ(handle, 1);
+            a.map(1);
+            CHECK_EQ(a.release(handle), 0);
+        }
+        done = true;
+        for (std::thread &t : threads) t.join();
+        a.client.close();
+        a.maps.close();
+        CHECK(State{} == idle);
+    }
+    procshim::largePages = false;
 }
 
 static void importBuffers() {
@@ -1963,7 +2145,8 @@ int main(int argc, char **argv) {
     idleRoot = gRoot->zones.payloads.used_bytes;
     const struct {const char *name; void (*run)();} cases[] = {
         {"wireShape", wireShape},                      // first: it pins sequence numbers, handles and addresses
-        {"lifecycle", lifecycle}, {"capabilities", capabilities}, {"buffers", buffers}, {"allocFlags", allocFlags}, {"importBuffers", importBuffers},
+        {"lifecycle", lifecycle}, {"capabilities", capabilities}, {"buffers", buffers}, {"allocFlags", allocFlags},
+        {"largeBufferMaps", largeBufferMaps}, {"importBuffers", importBuffers},
         {"readImports", readImports}, {"readImportEnds", readImportEnds}, {"together", together}, {"deaths", deaths}, {"frozenRun", frozenRun},
         {"cycles", cycles}, {"replaced", replaced}, {"unconfirmed", unconfirmed}, {"wedged", wedged}, {"lateCreate", lateCreate},
         {"lateAnswers", lateAnswers}, {"fullTable", fullTable}, {"manyQueries", manyQueries}, {"fullDriver", fullDriver},

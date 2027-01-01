@@ -34,6 +34,7 @@ static_assert(PF_UC_SEL_IMPORT_READ == 12 && PF_UC_SEL_IMPORT_RELEASE == 13 && P
 #include "fastrpc_sysctl_text.h"
 #define PF_DMA_HOST_TEST
 #include "../PianoFastrpcDma.h"
+#include "user_client_maps.h"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -1944,6 +1945,37 @@ static void dma_large_pages()
         PfBufferMemory *c = PfBufferMemory::make(3 * M2);
         CHECK(c->dsp() == at && dma_reads_whole(c));
         c->release();
+    }
+    {   // 352 MiB, 14 times: make, map, fill, unmap, free, through one view as the handle table does it (viewOf). The bytes and
+        // the addresses are back each time, the pages only after the SMMU has let go of them
+        constexpr uint64_t size = 352ull << 20;
+        UserClientMaps<IOMemoryDescriptor> maps;
+        fresh(size / M2 - 1);
+        uint64_t at = 0;
+        for (int round = 0; round < 14; ++round) {
+            dmashim::setAvailable(size / M2 - 1);
+            dmashim::now += 5000000;
+            PfBufferMemory *b = PfBufferMemory::make(size);
+            CHECK(b && b->bytes() == size && pf_dma_facts().last.m2 == size - M2);
+            if (!b) break;
+            CHECK(!round || b->iova == at);
+            at = b->iova;
+            IOMemoryDescriptor *const view = b->cpuView();
+            const auto ask = [view] {view->retain(); return view;};
+            const auto last = [](IOMemoryDescriptor &shown) {return shown.getPhysicalSegment(size - K4, nullptr, 0);};
+            const addr64_t page = maps.map(ask, last);
+            CHECK(page && page == m.access(PF_STREAM_PRIMARY, b->dsp() + size - K4));
+            const bool held = round % 3 == 2;                // sometimes the mapping is the last to go
+            if (!held) CHECK_EQ(maps.unmap(ask), 0);
+            const DmaState whole;
+            view->release();
+            b->release();
+            if (held) {
+                CHECK(DmaState{} == whole && dmashim::isWired(page));
+                maps.close();
+            }
+            CHECK(DmaState{} == base && !dmashim::isWired(page) && !maps.count());
+        }
     }
     {   // two views, and no memory for one: the buffer is as it was
         fresh(1);
