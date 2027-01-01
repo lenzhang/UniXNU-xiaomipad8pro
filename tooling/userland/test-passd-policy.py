@@ -377,12 +377,15 @@ class PolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             rig = self.rig(Path(d), '/bin/sh', gui=False)
             missing = [113, 'Bad request.\nCould not find domain for user gui: 501']
-            self.model(rig, reads={'print ' + domain: missing})
-            for mode in ('--boot', '--check'):
-                rc, log = rig.run(mode)
-                self.assertEqual(rc, 0, log)
-                self.assertIn('PENDING gui/501 absent', log)
-                self.assertNotIn('PASS', log)
+            # The second is what 27.3.1 says from its start until the first login (tablet 1, 2027-01-01).
+            for reply in (missing, [125, 'Could not print domain: 125: Domain does not support specified action']):
+                self.model(rig, reads={'print ' + domain: reply})
+                for mode in ('--boot', '--check'):
+                    with self.subTest(reply=reply, mode=mode):
+                        rc, log = rig.run(mode)
+                        self.assertEqual(rc, 0, log)
+                        self.assertIn('PENDING gui/501 absent', log)
+                        self.assertNotIn('PASS', log)
             self.model(rig, gui=True, reads={'print ' + target: [113, 'Could not find service "com.apple.passd" in domain for user gui: 501']})
             self.assertEqual(self.policy(rig, '--apply').returncode, 0)
             self.model(rig, reads={'print ' + target: [3, ''],

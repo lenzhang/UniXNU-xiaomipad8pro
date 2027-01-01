@@ -73,7 +73,8 @@ present() {
     3:|113:|"3:3: No such process") ;;
     3:"Could not find service \"$label\""*|113:"Could not find service \"$label\""*)
       [ "$1" != "$DOMAIN" ] || return 1 ;;
-    3:"Could not find domain "*|113:"Could not find domain "*|125:"Could not find domain "*)
+    3:"Could not find domain "*|113:"Could not find domain "*|125:"Could not find domain "*|\
+    125:"Could not print domain: 125: "*)   # the last one: 27.3.1 from its start until the first login, where nobody has logged in yet
       # The retired agent cannot be loaded outside its domain.
       [ "$1" = "$DOMAIN" ] || [ "$1" = "$AGENT" ] || return 1 ;;
     *)
