@@ -839,7 +839,7 @@ constexpr uint32_t kWmiStatsEventWords = 11, kWmiPdevStatsWords = 44, kWmiPdevSt
 // command or event (the group in bits 23:12, the first of a group is 1), the tags are positions in the firmware's tag list. No
 // code, comment or table of that tree is here.
 enum WmiStaCommand : uint32_t {
-  kWmiCmdVdevStart = 0x05003, kWmiCmdVdevRestart = 0x05004, kWmiCmdVdevUp = 0x05005, kWmiCmdVdevStop = 0x05006, kWmiCmdVdevDown = 0x05007,
+  kWmiCmdVdevStart = 0x05003, kWmiCmdVdevUp = 0x05005, kWmiCmdVdevStop = 0x05006, kWmiCmdVdevDown = 0x05007,
   kWmiCmdVdevSetParam = 0x05008, kWmiCmdVdevInstallKey = 0x05009, kWmiCmdPeerCreate = 0x06001, kWmiCmdPeerDelete = 0x06002,
   kWmiCmdPeerFlushTids = 0x06003, kWmiCmdPeerSetParam = 0x06004, kWmiCmdPeerAssoc = 0x06005, kWmiCmdMgmtTxSend = 0x07008,
   kWmiCmdOffchanDataTxSend = 0x07009, kWmiCmdStaPowersaveMode = 0x09001,

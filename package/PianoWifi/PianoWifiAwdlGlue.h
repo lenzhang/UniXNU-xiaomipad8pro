@@ -211,7 +211,9 @@ __attribute__((noinline)) void awdlPublishProperty(uint64_t now, bool force)
            gDp.st.lastErrDstCode, gDp.st.lastErrDstDecap, gDp.st.lastErrDstLen, gDp.st.lastErrDstInfo13,
            gDp.st.lastErrDstFc, unsigned(gDp.exceptionLinksReturned), unsigned(gDp.exceptionReturnFull), gDp.st.rxEntries);
   gAwdlOwner->setProperty("piano-awdl", line);
-  if (stateChanged) note("level 8: AWDL %s", line);
+  // One line for a link that came up or went away; the steps between are in the property.
+  if (stateChanged && (gAwdlBridge->state == AwdlState::Running || gAwdlBridge->state == AwdlState::Off))
+    note("level 8: AWDL %s", line);
 }
 
 // PianoBluetooth narrows its LE scan while AWDL holds channel 6 (PianoWcnRails.h): both share the 2.4 GHz front end.

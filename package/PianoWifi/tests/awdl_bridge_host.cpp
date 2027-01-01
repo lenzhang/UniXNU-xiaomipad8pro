@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests (ASan+UBSan) for WifiAwdlBridge STA-mode AWDL VDEV bringup, channel switch,
+// Host tests (ASan+UBSan) for WifiAwdlBridge STA-mode AWDL VDEV bringup, channel change,
 // periodic PSF/MIF template stamping (including full 2048 B MIF), WMI Data TX,
 // per-radio HTT RX filter management, send-state timeout guards, and deterministic teardown.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. awdl_bridge_host.cpp -o /tmp/awdl_bridge_host && /tmp/awdl_bridge_host
@@ -333,16 +333,6 @@ static void testFullLifecycleAndData()
     for (unsigned i = 0; i < 6; ++i) p[i] = staAp[i];
     assert(!bridge->onWmiEvent(kWmiEvtPeerStaKickout, ev + kWmiCmdHeaderBytes, elen - kWmiCmdHeaderBytes, t * 1000, &io));
   }
-
-  // Channel switch 149 -> 44 (5220 MHz) via VDEV_DOWN -> VDEV_STOP -> START -> UP.
-  cfg.master_channel = 44;
-  bridge->setDesiredConfig(cfg);
-  stepUntil(AwdlState::WaitingSwitchStop, 6);
-  feedVdevStopped(*bridge, kAwdlVdevId, t * 1000);
-  stepUntil(AwdlState::WaitingSwitchStart, 4);
-  feedVdevStartResp(*bridge, kAwdlVdevId, 0, t * 1000);
-  stepUntil(AwdlState::Running, 4);
-  assert(bridge->state == AwdlState::Running && bridge->activeFreq == 5220u && radio.chanChanges == 2u);
 
   // Deterministic teardown: PeerFlushTids -> PeerDelete -> UNMAP + DELETE_RESP -> VDEV_DELETE.
   bridge->beginShutdown(++t);
@@ -689,18 +679,13 @@ static void testAuditSafetyGuards()
   tick();
   assert(bridge->mgmtSlots[kAwdlActionSlotCount + 1].descId == 0xc001u);
 
-  // WaitingSwitchStart timeout enters TeardownPeers (never Running); VDEV_STOPPED reclaims all orphaned slots.
+  // A new channel takes the link down first; VDEV_STOPPED reclaims all slots, orphaned slot 1 and the data slots too.
   cfg.master_channel = 44;
   bridge->setDesiredConfig(cfg);
-  for (int i = 0; i < 6 && bridge->state != AwdlState::WaitingSwitchStop; ++i) tick();
-  assert(bridge->state == AwdlState::WaitingSwitchStop);
+  for (int i = 0; i < 6 && bridge->state != AwdlState::WaitingTeardownStop; ++i) tick();
+  assert(bridge->state == AwdlState::WaitingTeardownStop);
   feedVdevStopped(*bridge, kAwdlVdevId, t * 1000);
-  // Confirmed VDEV_STOPPED reclaimed ALL slots (including orphaned slot 1 and data slots)!
   for (uint32_t i = 0; i < kAwdlMgmtBufCount; ++i) assert(!bridge->mgmtSlots[i].busy && !bridge->mgmtSlots[i].orphaned);
-  tick();
-  assert(bridge->state == AwdlState::WaitingSwitchStart);
-  tick(kAwdlStepTimeoutMs);
-  assert(bridge->state == AwdlState::TeardownPeers);
 
   delete bridge;
   std::free(mem);
@@ -751,6 +736,109 @@ static void testChannelFollowsTheSchedule()
   bridge->configDirty = false;
   bridge->setStationFreq(5200);
   assert(!bridge->configDirty);
+}
+
+// The firmware picks a peer's rates from its last association: each start of the vdev needs one for the channel it starts on
+// before the vdev comes up.
+static void testChannelChangeAssociatesThePeerAgain()
+{
+  const uint32_t memBytes = 256 * 1024;
+  uint8_t *mem = static_cast<uint8_t *>(std::aligned_alloc(4096, memBytes));
+  std::memset(mem, 0, memBytes);
+  Arena arena;
+  arenaInit(arena, mem, 0x98000000ull, memBytes);
+  auto bridge = std::make_unique<WifiAwdlBridge>();
+  HttRx htt;
+  MockRadio radio;
+  AwdlBridgeIo io{&radio, MockRadio::sendWmi, MockRadio::onChan,
+                  MockRadio::onPeer, nullptr, nullptr, MockRadio::setRxFilter};
+  assert(bridge->initDma(arena));
+  bridge->setRadioReady(true, 2, 0);
+
+  uint64_t t = 1000;
+  size_t answered = 0;
+  uint32_t freq = 0, startMode = 0, peerMode = 0, ups = 0;
+  const auto turn = [&] {
+    ++t;
+    bridge->step(io, t, t * 1000, &htt);
+    for (; answered < radio.wmiCmds.size(); ++answered) {
+      const std::vector<uint8_t> &cmd = radio.wmiPayloads[answered];
+      const uint8_t *body = cmd.data() + 4;
+      const uint32_t bytes = uint32_t(cmd.size()) - 4;
+      uint32_t size = 0;
+      switch (radio.wmiCmds[answered]) {
+      case kWmiCmdPeerCreate: pushHttPeer(htt, false, kAwdlVdevId, 10, 0x100, 0x3, kAwdlDefaultBssid); break;
+      case kWmiCmdVdevStart: {
+        const uint8_t *channel = wmiFind(body, bytes, kWmiTagChannel, &size);
+        assert(channel);
+        freq = wmiGet(channel, 0);
+        startMode = wmiGet(channel, 3) & kWmiChanInfoModeMask;
+        peerMode = ~0u;
+        feedVdevStartResp(*bridge, kAwdlVdevId, 0, t * 1000);
+        break;
+      }
+      case kWmiCmdPeerAssoc: {
+        const uint8_t *assoc = wmiFind(body, bytes, kWmiTagPeerAssocCmd, &size);
+        assert(assoc);
+        peerMode = wmiGet(assoc, 14);
+        break;
+      }
+      case kWmiCmdVdevUp:
+        assert(peerMode == startMode);
+        ++ups;
+        break;
+      case kWmiCmdVdevStop: feedVdevStopped(*bridge, kAwdlVdevId, t * 1000); break;
+      case kWmiCmdPeerDelete:
+        pushHttPeer(htt, true, kAwdlVdevId, 10, 0, 0, kAwdlDefaultBssid);
+        feedPeerDeleteResp(*bridge, kAwdlVdevId, kAwdlDefaultBssid, t * 1000);
+        break;
+      case kWmiCmdVdevDelete: feedVdevDeleteResp(*bridge, kAwdlVdevId, t * 1000); break;
+      }
+    }
+  };
+  const auto runUntilUpOn = [&](uint32_t wanted) {
+    for (int i = 0; i < 80 && !(bridge->rxActive() && bridge->stats.freq_mhz == wanted); ++i) turn();
+    assert(bridge->rxActive() && bridge->stats.freq_mhz == wanted && freq == wanted);
+  };
+
+  const uint8_t selfMac[6] = {0x02, 0x81, 0x82, 0x83, 0x84, 0x85};
+  piano_wifi_awdl_config cfg{};
+  cfg.enabled = 1;
+  cfg.master_channel = 6;
+  cfg.secondary_channel = 149;
+  macCopy(cfg.self_mac, selfMac);
+  bridge->setStationFreq(5825);
+  bridge->setDesiredConfig(cfg);
+  runUntilUpOn(2437);
+  // A transfer moves the schedule to 149, and its end back to 6. A block-ack update still waiting was the old link's: the
+  // new one's queue starts with a window of one and keeps it.
+  bridge->baUpdatePending = true;
+  bridge->baUpdateWin = 64;
+  cfg.slot_count = 16;
+  for (unsigned i = 0; i < 16; ++i) cfg.slots[i] = i < 12 ? 149 : 6;
+  bridge->setDesiredConfig(cfg);
+  runUntilUpOn(5745);
+  for (int i = 0; i < 4; ++i) turn();
+  assert(!bridge->baUpdatePending && bridge->baQueueUpdates == 0u);
+  cfg.slot_count = 0;
+  bridge->setDesiredConfig(cfg);
+  runUntilUpOn(2437);
+  assert(ups == 3u && radio.chanChanges == 3u && bridge->stats.teardowns == 2u);
+
+  // A schedule that comes while the link is still being made costs no second one.
+  cfg.enabled = 0;
+  bridge->setDesiredConfig(cfg);
+  for (int i = 0; i < 80 && bridge->state != AwdlState::Off; ++i) turn();
+  cfg.enabled = 1;
+  bridge->setDesiredConfig(cfg);
+  turn();
+  assert(bridge->state == AwdlState::CreatingVdev);
+  for (unsigned i = 0; i < 16; ++i) cfg.slots[i] = 149;
+  cfg.slot_count = 16;
+  bridge->setDesiredConfig(cfg);
+  runUntilUpOn(5745);
+  assert(ups == 4u && radio.chanChanges == 4u && bridge->stats.teardowns == 3u);
+  std::free(mem);
 }
 
 static void testMifTemplateSchedule()
@@ -1168,6 +1256,7 @@ int main()
   testTwoCreditHtcBudget();
   testAuditSafetyGuards();
   testChannelFollowsTheSchedule();
+  testChannelChangeAssociatesThePeerAgain();
   testMifTemplateSchedule();
   testUnicastNoAckRetryAndAmsduRx();
   testQueuedFramesWithoutAVdev();

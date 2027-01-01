@@ -473,9 +473,9 @@ struct VdevStart {
   bool passive = false, radar = false, pmf = false;
 };
 
-inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start, bool restart)
+inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start)
 {
-  wmiBegin(w, buffer, capacity, restart ? kWmiCmdVdevRestart : kWmiCmdVdevStart);
+  wmiBegin(w, buffer, capacity, kWmiCmdVdevStart);
   uint8_t *cmd = wmiStruct(w, kWmiTagVdevStartCmd, kWmiVdevStartWords);
   if (cmd) {
     wmiPut(cmd, 0, start.vdevId);
@@ -513,11 +513,6 @@ inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t ca
   }
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);   // no notice-of-absence descriptors
   return wmiEnd(w);
-}
-
-inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const VdevStart &start)
-{
-  return assocBuildVdevStartEx(w, buffer, capacity, start, false);
 }
 
 struct VdevStartResp {

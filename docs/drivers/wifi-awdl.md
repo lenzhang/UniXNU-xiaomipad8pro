@@ -26,6 +26,10 @@ Evidence here is source and host tests. Radio behaviour, transfers and sleep are
    registered. NAN stays off.
 3. Enabling `awdl0` wakes the radio thread. The bridge creates virtual device 1, a second *station* device, starts it on AWDL's
    channel and keeps en0's as it is: the firmware shares the radio between the two. No scan, no off-channel visit.
+   When macOS moves AWDL to another channel (usually 6 first, then the access point's or 149), the peer and the device are taken
+   down and made anew there. The peer's association belongs to one band (mode, rates, width). Up to v1.3.7 the device was restarted
+   on the new channel under its old association; on the reference tablet with the same chip the firmware then asserted about 2 s
+   after the start (`cmnos_assert_patched.c:604`), and en0 was gone for 7 to 8 s while the radio restarted.
 4. The PSF and MIF templates `wifip2pd` gives go out by WMI management transmit with a fresh TSF. Received Action frames go up.
 5. Only when a peer is heard does the receive DMA also pass on monitor-direct and monitor-other *data* (on both radios, retried until
    the firmware took it). It is taken back when `awdl0` goes down or the tablet sleeps.
@@ -94,6 +98,7 @@ and refuses another one, builds, and checks vtables and imports of the objects. 
 | Boot, AirDrop off | en0 joins; `networksetup -listallhardwareports` still says Wi-Fi for en0; no AWDL line in the log | en0 is listed as Ethernet, or does not join |
 | AirDrop on | `awdl0` up; log: vdev 1 started; en0 stays joined | firmware assert, en0 leaves |
 | `networksetup -listallhardwareports \| grep -A1 'Port: Wi-Fi$'`, `awdl0` up | one port, `Device: en0` (or `en1`); before this change `Device: awdl0` came first | `awdl0` is listed, or en0 is not |
+| en0 on 5 GHz, AirDrop receiving on, then open Music | the log's `AWDL` line goes from `freq=2437` to a 5 GHz channel with no `crash:` line; `piano-wifi-restarts` and the `radio` count of `machdep.piano_wifi_ends` stay as they were | Wi-Fi gone for about 8 s: the first `crash:` line of the boot names the assert |
 | Another account's device, both ways | listed, asks, the file's SHA-256 is the same | en0 ends, or the hash differs |
 | The same account's device, both ways | listed as one's own | not listed: read `defaults read /Library/Preferences/com.apple.Sharing PINPairingAirDrop` |
 | en0 transfer during an AirDrop | goes on; exception links returned equals consumed | the counters part |
