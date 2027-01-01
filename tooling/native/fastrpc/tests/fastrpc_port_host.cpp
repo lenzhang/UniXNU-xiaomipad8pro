@@ -1339,7 +1339,7 @@ static void read_imports()
     int import = -1, a = -1, b = -1, c = -1;
     fastrpc_import_info info = {};
     uint64_t dsp = 0;
-    for (const int refused : {EFAULT, ENOMEM, EBUSY}) {
+    for (const int refused : {EFAULT, ENOMEM, EBUSY, ENOTSUP}) {
         gImport.refuse = refused;
         CHECK_S(fastrpc_import_readonly(file, bytes, &import, &info), refused);
         CHECK_S(import, -1);

@@ -209,6 +209,30 @@ inline void cacheLine(PfCacheOp op, uintptr_t at) {
 
 // A caller's virtual range, as PianoA830's BoImport pins one: withAddressRange makes it, prepare() wires its pages,
 // getPhysicalSegment walks them, complete() unwires them. Its pages come from the shim's fake physical memory.
+// The caller's address space, as mach_vm_region shows it: one shared region, or the regions a test lists.
+using mach_vm_address_t = uint64_t;
+using mach_vm_size_t = uint64_t;
+using mach_msg_type_number_t = uint32_t;
+using vm_region_info_t = int *;
+struct vm_region_top_info_data_t {unsigned obj_id, ref_count, private_pages_resident, shared_pages_resident; unsigned char share_mode;};
+enum {SM_COW = 1, SM_PRIVATE = 2, SM_EMPTY = 3, SM_SHARED = 4, VM_REGION_TOP_INFO = 12, VM_REGION_TOP_INFO_COUNT = 5, KERN_SUCCESS = 0};
+namespace dmashim {
+struct Region {uint64_t start, size; unsigned char mode;};
+inline std::vector<Region> regions;
+inline unsigned regionCalls;
+}
+inline const void *get_task_map(task_t task) {return task;}
+inline int mach_vm_region(const void *map, mach_vm_address_t *start, mach_vm_size_t *size, int flavor, vm_region_info_t info,
+                          mach_msg_type_number_t *count, void *) {
+    dmashim::rule(map && flavor == VM_REGION_TOP_INFO && *count == VM_REGION_TOP_INFO_COUNT && !dmashim::lockHeld, "bad region query");
+    ++dmashim::regionCalls;
+    auto *const top = reinterpret_cast<vm_region_top_info_data_t *>(info);
+    if (dmashim::regions.empty()) {*start &= ~0xfffffull; *size = 1ull << 40; top->share_mode = SM_SHARED; return KERN_SUCCESS;}
+    for (const dmashim::Region &r : dmashim::regions)
+        if (*start < r.start + r.size) {*start = r.start; *size = r.size; top->share_mode = r.mode; return KERN_SUCCESS;}
+    return 1;
+}
+
 class IOMemoryDescriptor {
 public:
     uint64_t address = 0, length = 0;

@@ -51,7 +51,8 @@ class PfReadImport {
     void destroy(bool failed);
 public:
     // [address, address + bytes) of task, whole 4 KiB pages. stop: asked between pieces; true ends the work with EINTR. 0 or an
-    // errno: EINVAL, ENOMEM (the budget, or no memory for the tables), EFAULT (not a readable range, or a page could not be read).
+    // errno: EINVAL, ENOMEM (the budget, or no memory for the tables), EFAULT (not a readable range, or a page could not be read),
+    // ENOTSUP (a part is copy-on-write, as every MAP_PRIVATE mapping of a file is).
     static int make(task_t task, uint64_t address, uint64_t bytes, bool (*stop)(), PfReadImport **out);
     uint64_t bytes() const {return payload;}
     uint32_t largeBlocks() const {return contiguous;}

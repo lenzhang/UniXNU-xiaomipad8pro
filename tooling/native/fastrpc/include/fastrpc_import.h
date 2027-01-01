@@ -28,7 +28,7 @@ typedef struct fastrpc_import_info {
 
 /* addr and bytes are whole 4 KiB pages; a read-only mapping of a file is enough. Nobody may write the pages, through any mapping or
  * through the file, until the release: the DSP would read old bytes, new ones or both. info may be NULL.
- * EFAULT: the range cannot be read. ENOMEM: over the driver's memory budget. EBUSY: every compute bank is in use. */
+ * ENOTSUP: a part is copy-on-write: map the file with MAP_SHARED, not MAP_PRIVATE. EFAULT: the range cannot be read. ENOMEM: over the driver's memory budget. EBUSY: every compute bank is in use. */
 int fastrpc_import_readonly(const void *addr, uint64_t bytes, int *import, fastrpc_import_info *info);
 /* EBUSY while the import has a window. */
 int fastrpc_import_release(int import);

@@ -75,7 +75,8 @@ int pf_uc_import_buffer(PfClient *client, void *task, uint64_t address, uint64_t
 /* A read-only import: the caller's range, wired for reading, with its tables built. It takes no DSP addresses, so its size is
  * limited by the driver's memory budget only. The DSP reaches it through windows. The CPU must not change the pages until the
  * import is released: the driver cleans the CPU's caches once, here, and never again. Runs without the client's lock, so the
- * client's calls go on meanwhile. EFAULT: the range is not readable memory. EINTR: the caller is exiting. */
+ * client's calls go on meanwhile. EFAULT: the range is not readable memory. ENOTSUP: it is
+ * copy-on-write (MAP_PRIVATE). EINTR: the caller is exiting. */
 int pf_uc_import_read(PfClient *client, void *task, uint64_t address, uint64_t bytes, int32_t *id, uint32_t *large,
                       uint32_t *tables);
 /* EBUSY while the client has a window of it. The pages stay wired until the DSP has answered the last call that uses one. */

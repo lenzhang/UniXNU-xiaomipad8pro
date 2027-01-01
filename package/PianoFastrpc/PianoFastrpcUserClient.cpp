@@ -78,6 +78,7 @@ static IOReturn importReturn(int rc) {
     case EINVAL: return kIOReturnBadArgument;
     case EFAULT: return kIOReturnVMError;
     case ENOSPC: return kIOReturnNoSpace;
+    case ENOTSUP: return kIOReturnUnsupportedMode;
     default: return ioReturn(rc);
     }
 }

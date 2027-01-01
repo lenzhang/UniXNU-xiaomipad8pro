@@ -1700,6 +1700,32 @@ static void dma_read_import()
     CHECK_EQ(readOnlyPage(0x8a0a62000), pageEntry(0x8a0a62000) | 1ull << 7 | 1ull << 53 | 1ull << 54);
     CHECK_EQ(readOnlyBlock(0x8a0a00000) & 3, 1);
 
+    {   // copy-on-write anywhere in the range is refused before anything is charged or wired; so is a hole
+        constexpr uint64_t bytes = 300 * kBlock, half = bytes / 2;
+        PfReadImport *im = nullptr;
+        using Regions = std::vector<dmashim::Region>;
+        const auto prepares = dmashim::prepares;
+        for (const auto &[regions, rc] : std::initializer_list<std::pair<Regions, int>>{
+                 {{{kAddress, bytes, SM_COW}}, ENOTSUP},
+                 {{{kAddress - kPage, half + kPage, SM_SHARED}, {kAddress + half, kPage, SM_COW}, {kAddress + half + kPage, bytes, SM_SHARED}}, ENOTSUP},
+                 {{{kAddress, bytes - kPage, SM_PRIVATE}, {kAddress + bytes - kPage, kBlock, SM_COW}}, ENOTSUP},
+                 {{{kAddress + kPage, bytes, SM_SHARED}}, EFAULT},
+                 {{{kAddress, half, SM_SHARED}, {kAddress + half + kPage, bytes, SM_SHARED}}, EFAULT},
+                 {{{kAddress, half, SM_SHARED}}, EFAULT}}) {
+            dmashim::regions = regions;
+            CHECK_EQ(import(bytes, &im), rc);
+            CHECK(!im && DmaState{} == base && dmashim::prepares == prepares);
+        }
+        // What does not matter: a private mapping right before and after, parts of other kinds, memory never touched.
+        dmashim::regions = {{kAddress - kBlock, kBlock, SM_COW}, {kAddress, half, SM_SHARED}, {kAddress + half, kPage, SM_EMPTY},
+                            {kAddress + half + kPage, half - kPage, SM_PRIVATE}, {kAddress + bytes, kBlock, SM_COW}};
+        dmashim::regionCalls = 0;
+        CHECK_EQ(import(bytes, &im), 0);
+        CHECK_EQ(dmashim::regionCalls, 3);
+        dmashim::regions.clear();
+        if (im) im->release();
+        CHECK(DmaState{} == base);
+    }
     {   // a read-only mapping: the old import still refuses it, the new one takes it
         constexpr uint64_t bytes = 2 * kBlock + 3 * kPage;
         dmashim::readOnlyRange = true;

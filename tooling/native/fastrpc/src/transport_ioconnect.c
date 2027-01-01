@@ -32,6 +32,7 @@ static int krErr(kern_return_t kr) {
     case kIOReturnVMError: return EFAULT;        /* a read-only import of a range that cannot be read */
     case kIOReturnNoSpace: return ENOSPC;        /* a window: no run of DSP addresses is free */
     case kIOReturnNotPermitted: return EPERM;
+    case kIOReturnUnsupportedMode: return ENOTSUP;   /* a read-only import of a copy-on-write mapping */
     default: return EIO;
     }
 }

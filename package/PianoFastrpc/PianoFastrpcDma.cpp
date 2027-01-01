@@ -12,7 +12,10 @@
 #include <string.h>
 #include <PianoRam.h>
 #include <kern/cpu_data.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_region.h>
 extern "C" vm_offset_t phystokv(uint64_t pa);
+extern "C" vm_map_t get_task_map(task_t);
 #endif
 
 namespace {
@@ -366,10 +369,28 @@ PfDmaFacts pf_dma_facts() {
 }
 
 // ---- read-only imports ----
+// ENOTSUP when a part of the range is copy-on-write: a file mapped with MAP_PRIVATE, or the program's own memory after a fork.
+// XNU wires such a page by copying it first (vm_object_iopl_request always faults for writing), so the import would silently
+// take the file's size in memory a second time. A MAP_SHARED mapping is never copy-on-write. The query looks at no page.
+__attribute__((noinline)) static int checkShared(task_t task, uint64_t address, uint64_t bytes) {
+    for (uint64_t at = address; at < address + bytes;) {
+        mach_vm_address_t start = at;
+        mach_vm_size_t size = 0;
+        vm_region_top_info_data_t info = {};
+        mach_msg_type_number_t count = VM_REGION_TOP_INFO_COUNT;
+        if (mach_vm_region(get_task_map(task), &start, &size, VM_REGION_TOP_INFO, reinterpret_cast<vm_region_info_t>(&info),
+                           &count, nullptr) != KERN_SUCCESS || start > at || start + size <= at) return EFAULT;
+        if (info.share_mode == SM_COW) return ENOTSUP;
+        at = start + size;
+    }
+    return 0;
+}
+
 int PfReadImport::make(task_t task, uint64_t address, uint64_t bytes, bool (*stop)(), PfReadImport **out) {
     // Every block could need a table. What contiguous memory saves goes back at the end.
     const uint64_t most = pf_dma_read_import_bytes(bytes, pf_import_blocks(bytes));
     if (!task || !address || (address & (kPage - 1)) || !most || address + bytes < address) return EINVAL;
+    if (const int rc = checkShared(task, address, bytes)) return rc;
     if (!chargeImport(most)) return ENOMEM;
     PfReadImport *const import = static_cast<PfReadImport *>(IOMallocType(PfReadImport));
     if (!import) {returnImport(most, true); return ENOMEM;}
