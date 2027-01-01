@@ -481,7 +481,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool setProperty(const char *key, bool value)
   {
     if (!strcmp(key, "IOMFBRGBSupportsCursorOnSCLregionKey")) {
-      assert(!connected && !registered && fMaxLayers == 2 && maxLayers == 2 && value);
+      assert(!connected && !registered && fMaxLayers == 2 && maxLayers == 1 && value);
       sclCursor = value;
       policyKeys.push_back(key);
     } else if (!strcmp(key, "IOMFBYUVSupportKey")) {
@@ -503,8 +503,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
       if (!acceptIccProperty) return false;
       ++iccDeclined;
     } else if (!strcmp(key, "IOMFBSupportsGPLite")) {
-      // the dedicated cursor plane is advertised exactly with the two-layer policy, before registration
-      assert(!connected && !registered && fMaxLayers == 2 && maxLayers == 2 && value);
+      // the dedicated cursor plane is advertised exactly with the pointer plane, before registration
+      assert(!connected && !registered && fMaxLayers == 2 && maxLayers == 1 && value);
       if (!acceptGpliteProperty) return false;
       gplite = value;
       ++gplitePublications;
@@ -572,7 +572,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool start(IOService *);
   bool start_hardware();
   bool createDisplayAttributes();
-  bool publishLayerLimit(unsigned);
+  void withdrawCursorPlane();
   IOReturn publishInitialMode();
   IOReturn set_digital_out_mode(unsigned colorID, unsigned timingID);
   IOReturn setDpMode(unsigned timingID);
@@ -757,9 +757,10 @@ void testCursorLayerPolicy()
   panel.status = kIOReturnSuccess;
   panel.reportedHz = 120;
   assert(panel.start(&nub) && panel.registered);
-  // The built-in flip path with the DMA4 cursor publishes two layers (QuartzCore 27.3 reads MaxNumLayers only as > 1: the
-  // supports-detaching bit the cursor swap layer needs), a 32-bit number, once, before registration.
-  assert(panel.maxLayers == 2 && panel.maxLayersBits == 32 && panel.fMaxLayers == 2 && panel.layerPublications == 1);
+  // The built-in flip path with the DMA4 cursor publishes one composed layer, a 32-bit number, once, before registration. Any more
+  // is QuartzCore 27.3's supports-detaching bit: beside GPLite it then hands over a window's RGB picture as a plane that nothing
+  // here shows (a black full-screen movie, W-560). The pointer's plane is GPLite's alone.
+  assert(panel.maxLayers == 1 && panel.maxLayersBits == 32 && panel.fMaxLayers == 2 && panel.layerPublications == 1);
   assert(!panel.sclCursor && "the dedicated cursor layer does not implement QuartzCore's separate SCL connection");
   assert(panel.gplite && panel.gplitePublications == 1 && panel.gpliteRemovals == 0);
   assert(panel.yuvSupport && !panel.yuv420Unsupported && panel.yuvPackedUnsupported);
@@ -876,18 +877,12 @@ void testCursorLayerPolicy()
     cursorPlaneAvailable = i != 3;
     rejectJobDone = i == 4;
     assert(d.start(&nub) && d.registered);
-    // Off the built-in DMA4 flip path one composed layer, a 32-bit 1 (republished when flip mode is lost in start_hardware).
-    // The ordinary built-in path (i == 5) publishes two layers through GPLite, and so does the USB-C display (i == 1): its cursor
-    // has a plane of its own.
-    if (i == 5 || i == 1) {
-      assert(!d.sclCursor && d.maxLayers == 2 && d.fMaxLayers == 2 && d.layerPublications == 1);
-    } else {
-      assert(!d.sclCursor && d.maxLayers == 1 && d.fMaxLayers == 1 && d.maxLayersBits == 32);
-      assert(d.layerPublications == (i == 4 ? 2u : 1u));
-    }
-    // The dedicated cursor plane is published exactly with the two layers chosen in createDisplayAttributes (i == 4 and 5),
-    // and i == 4 (no work-loop source: flip mode lost in start_hardware) took it back with the one layer, both before
-    // registration; i == 5 and the USB-C display keep both.
+    // Every display publishes one composed layer, a 32-bit 1, once. The ordinary built-in path (i == 5) and the USB-C display
+    // (i == 1) have a pointer plane besides, which GPLite alone names.
+    assert(!d.sclCursor && d.maxLayers == 1 && d.maxLayersBits == 32 && d.layerPublications == 1);
+    assert(d.fMaxLayers == (i == 5 || i == 1 ? 2 : 1));
+    // The dedicated cursor plane is published exactly where createDisplayAttributes chose one (i == 1, 4 and 5), and i == 4 (no
+    // work-loop source: flip mode lost in start_hardware) took it back, both before registration.
     assert(d.gplite == (i == 5 || i == 1));
     assert(d.gplitePublications == (i >= 4 || i == 1 ? 1u : 0u));
     assert(d.gpliteRemovals == (i == 4 ? 1u : 0u));
@@ -901,8 +896,8 @@ void testCursorLayerPolicy()
 }
 
 // IOMFBSupportsGPLite (QuartzCore 27.3's AppleDisplay constructor stores it into the byte its dedicated_cursor_plane slot
-// returns; with it begin_cursor_update puts the cursor on the hardware branch, mode 5): published exactly with the two-layer
-// policy, once, before registration, never on a single composed plane, and taken back by the start that falls back to one.
+// returns; with it begin_cursor_update puts the cursor on the hardware branch, mode 5): published exactly with the
+// pointer plane, once, before registration, never on a display without one, and taken back by the start that loses it.
 void testGpliteFollowsLayers()
 {
   cursorLimits = 0;
@@ -915,7 +910,7 @@ void testGpliteFollowsLayers()
   // start_hardware creates the hold's kick source and registers it on the work loop (GopDisplayHold.h, 2026-12-14).
   assert(panel.fSwapTimeline->hold.kick && panel.fSwapTimeline->hold.queue.registered);
   assert(cursorLimits == 2);
-  assert(panel.fMaxLayers == 2 && panel.maxLayers == 2 && panel.gplite && panel.gplitePublications == 1 && panel.gpliteRemovals == 0);
+  assert(panel.fMaxLayers == 2 && panel.maxLayers == 1 && panel.gplite && panel.gplitePublications == 1 && panel.gpliteRemovals == 0);
   assert(!panel.sclCursor);
   // Every display that keeps one composed plane registers without the key: the rehearsal display, the USB-C display with the cursor off,
   // the cursor off, no DMA4 cursor plane, flip mode off, the firmware framebuffer, and the built-in panel on the 27.0.1 family layout.
@@ -940,25 +935,25 @@ void testGpliteFollowsLayers()
     assert(!d.gplite && d.gplitePublications == 0 && d.gpliteRemovals == 0 && why[i]);
   }
   cursorPlaneAvailable = true;
-  // No work-loop source for the deferred completions: flip mode is lost after the attributes, so the one composed plane is
-  // republished and the key taken back, both before registration.
+  // No work-loop source for the deferred completions: flip mode is lost after the attributes, so the key is taken
+  // back before registration. The layer count stays as published.
   rejectJobDone = true;
   {
     NativeGopDisplay d;
     d.status = kIOReturnSuccess;
     d.reportedHz = 120;
     assert(d.start(&nub) && d.registered && d.connected);
-    assert(d.fMaxLayers == 1 && d.maxLayers == 1 && d.layerPublications == 2 && !d.fFlipMode);
+    assert(d.fMaxLayers == 1 && d.maxLayers == 1 && d.layerPublications == 1 && !d.fFlipMode);
     assert(d.gplitePublications == 1 && d.gpliteRemovals == 1 && !d.gplite && "the fallback has no dedicated cursor plane");
   }
   rejectJobDone = false;
-  // A refused key fails hardware start like a refused layer count: the two are one contract (two layers with the plane, or neither).
+  // A refused key fails hardware start like a refused layer count: the display does not register with half of its contract.
   {
     NativeGopDisplay d;
     d.status = kIOReturnSuccess;
     d.reportedHz = 120;
     d.acceptGpliteProperty = false;
-    assert(!d.start(&nub) && !d.registered && !d.gplite && d.gplitePublications == 0 && d.maxLayers == 2);
+    assert(!d.start(&nub) && !d.registered && !d.gplite && d.gplitePublications == 0 && d.maxLayers == 1);
   }
   {
     NativeGopDisplay d;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""IOMFBSupportsGPLite against host IOKit doubles: published with the two-layer policy, absent from every single composed plane."""
+"""IOMFBSupportsGPLite against host IOKit doubles: published with the pointer plane and one composed layer, absent without the plane."""
 from pathlib import Path
 import os
 import subprocess
@@ -11,7 +11,7 @@ driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
 # the same driver bodies as test_gop_initial_start.py (the fixture's frame-info test references the rest of them)
 methods = ['static void publishPanelSizes(', 'bool NativeGopDisplay::start(', 'bool NativeGopDisplay::start_hardware(', 'IOReturn NativeGopDisplay::last_client_close(',
            'uint32_t NativeGopDisplay::chosenTimingID(',
-           'bool NativeGopDisplay::createDisplayAttributes(', 'bool NativeGopDisplay::publishLayerLimit(', 'IOReturn NativeGopDisplay::publishInitialMode(',
+           'bool NativeGopDisplay::createDisplayAttributes(', 'void NativeGopDisplay::withdrawCursorPlane(', 'IOReturn NativeGopDisplay::publishInitialMode(',
            'IOReturn NativeGopDisplay::set_notify_tag_mask_gated(', 'IOReturn NativeGopDisplay::supported_frame_info(',
            'bool NativeGopDisplay::finfo_support_io_shared_queue(', 'IOReturn NativeGopDisplay::set_frame_info_notification_state_gated(',
            'void NativeGopDisplay::completeDisplaySwap_gated(', 'void NativeGopDisplay::flushSwapInfo_gated(',
@@ -21,8 +21,8 @@ main = r'''
 int main()
 {
   testGpliteFollowsLayers();
-  std::puts("NativeGopDisplay cursor GPLite: published once with two layers before registration, absent from six single-plane "
-            "displays, taken back by the flip-mode fallback, refused with the layer count; key order passed");
+  std::puts("NativeGopDisplay cursor GPLite: published once beside one composed layer before registration, absent from six "
+            "displays without a pointer plane, taken back by the flip-mode fallback, refused with the layer count; key order passed");
 }
 '''
 with tempfile.TemporaryDirectory() as temp:

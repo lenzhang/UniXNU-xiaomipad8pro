@@ -1,11 +1,12 @@
 // GopLayerRoles.h: IOMFB swap slots -> composition roles (layer 0 the desktop, layer 1 the cursor). Portable (tests/gop_host.cpp).
 //
 // QuartzCore 27.3 (CA::WindowServer::AppleDisplay::update_display_limits) reads IOMFBNumLayers.MaxNumLayers only as "> 1": it is
-// the display's supports-detaching bit (reset_supports_detaching, Display+0x428 bit 9), and IOMFBDisplay::set_cursor_surface /
-// finish_update hand the cursor to the swap as its own layer only with that bit. So a cursor plane needs MaxNumLayers=2, and
-// with it CA may also detach other layers: 20261117-flash2242 swap 1952 cleared slot 0, put the fullscreen '&BGA' desktop on
-// slot 1 and '420v' video on slot 2, and the fixed slot mapping showed black. This resolver keeps the roles fixed whatever slot
-// CA picks: a panel-sized RGB surface is the desktop and a DMA4-sized BGRA glyph can move between slots.
+// the display's supports-detaching bit (reset_supports_detaching, Display+0x428 bit 9). With it CA may take a layer out of the
+// desktop and hand it over in a slot of its own: RGB goes to slot 0, NV12 to slot 2, and the desktop moves to slot 1
+// (20261117-flash2242 swap 1952, report 5e99cf96 swap 202198). No plane here shows such an RGB layer (SlotKind::other), so the
+// driver publishes 1; the cursor's own layer comes from IOMFBSupportsGPLite (dedicated_cursor_plane), which CA asks first. A layer
+// that has the screen to itself can still be detached, so this resolver keeps the roles fixed whatever slot CA picks: a panel-sized
+// RGB surface is the desktop and a DMA4-sized BGRA glyph can move between slots.
 // Slot 1 also carries software-sized BGRA cursors, which must reach composition when DMA4 refuses them.
 // Slots 2 and 3 retain detached NV12 for composition under the desktop.
 #pragma once

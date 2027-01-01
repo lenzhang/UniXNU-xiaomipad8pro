@@ -67,7 +67,7 @@
 #include "GopDirectLeaseStats.h"
 #include "SwapChainTimeline.h"
 #include "../include/PianoTemporary.h"
-#include "GopLayerRoles.h"                     // swap slots -> desktop/cursor roles under MaxNumLayers=2 (tests/gop_host.cpp)
+#include "GopLayerRoles.h"                     // swap slots -> desktop/cursor roles beside a cursor plane (tests/gop_host.cpp)
 #include "GopDpHead.h"
 #include "../PianoDp/DpStream.h"
 #include "GopFence.h"
@@ -632,7 +632,7 @@ private:
     void dropHeldSwap_gated(IOMFBSwapIORequest *, IOMFBSwapIORequestHeadName *);
     void dropFailedSwaps_gated(const gophold::Failure &);
     bool createDisplayAttributes();
-    bool publishLayerLimit(unsigned count);
+    void withdrawCursorPlane();
     void drawBars();
     static void vblFired(OSObject *, IOTimerEventSource *);
     // K11 #6 (audit #37/#38): the DPU's vsync (PianoDpu's SPI 83 line) as the tick source instead of the software vblank
@@ -966,7 +966,7 @@ private:
     uint8_t *fScaledStage = nullptr;   // only for the lease path's producer revalidation
     size_t fScaledStageBytes = 0;
     uint8_t fDirectSlots = 0;                         // work loop, including layers the compositor omits
-    uint8_t fMaxLayers = 1;                           // IOMFBNumLayers.MaxNumLayers as published (fixed before registration)
+    uint8_t fMaxLayers = 1;                           // 2: the pointer has its own plane, slots are role-mapped (fixed before registration)
     gopcompose::LayerRoles fRoles;                    // work loop: CA's slots -> desktop/cursor (fMaxLayers == 2)
     uint8_t fDirectReadySlots = 0;
     OSObject *fDirectSurface = nullptr;               // copy worker, held through the next confirmed latch
@@ -2900,10 +2900,7 @@ bool NativeGopDisplay::start_hardware()
         }
         GOPLOG("no work-loop source for the deferred completions: every swap completes at once, flip mode off\n");
         // No flip, no DMA4 cursor: back to the one composed plane, still before the family registers us.
-        if (fMaxLayers != 1 && !publishLayerLimit(1)) {
-            stop_hardware_gated();
-            return false;
-        }
+        withdrawCursorPlane();
     }
     // The failure sweep needs both queues even if the optional hold kick cannot be installed.
     {
@@ -4899,8 +4896,8 @@ void NativeGopDisplay::program_hardware_gated(bool cursorPositionOnly)
         memcpy(&layers.x1, reinterpret_cast<const uint8_t *>(swap) + kSwapLayer1X, sizeof(layers.x1));
         memcpy(&layers.y1, reinterpret_cast<const uint8_t *>(swap) + kSwapLayer1Y, sizeof(layers.y1));
     }
-    // MaxNumLayers=2 (the cursor's own layer) lets CA detach: whatever slot it uses, layer 0 stays the desktop and layer 1
-    // the cursor (GopLayerRoles.h). One layer: the slots are the roles, as before.
+    // With a cursor plane CA picks the slots: whatever slot it uses, layer 0 stays the desktop and layer 1
+    // the cursor (GopLayerRoles.h). Without one the slots are the roles, as before.
     const bool roleMapped = fMaxLayers > 1;
     gopcompose::SlotKind kinds[kSwapLayerCount] = {};
     if (roleMapped)
@@ -9911,10 +9908,9 @@ bool NativeGopDisplay::createDisplayAttributes()
         const uint32_t scale = fPhysical ? 1 : 4;   // the output's pipes do not scale
         if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", scale) && appendNumber(scalingLimits, "RGBLayer_MaxScale", scale)))
             break;
-        // QuartzCore 27.3 reads MaxNumLayers only as "> 1" (supports detaching); without it the cursor never gets its own swap
-        // layer and WindowServer redraws the desktop for every pointer move (REA r5 row 23). The built-in flip path with the
-        // DMA4 cursor publishes 2 (the slots are mapped back to desktop/cursor roles, GopLayerRoles.h); every other display
-        // keeps one composed plane. start_hardware runs before the family registers us; failing this contract must fail start.
+        // The built-in flip path with the DMA4 cursor has the desktop and a pointer plane (the slots are mapped back to roles,
+        // GopLayerRoles.h); every other display has one composed plane.
+        // start_hardware runs before the family registers us; failing this contract must fail start.
         // The USB-C display's cursor has a plane of its own too (DMA2, DpuExternal.h).
         fMaxLayers = NATIVE_GOP_IOMFB_ABI == 2 && fCursorMode &&
                      (fPhysical || (!fExternal && fFlipMode && cursorPlaneEnabled())) ? 2 : 1;
@@ -9945,7 +9941,13 @@ bool NativeGopDisplay::createDisplayAttributes()
             if (!pipeLimits)
                 break;
         }
-        if (!appendNumber(numLayers, "MaxNumLayers", fMaxLayers, 32) || !setProperty("IOMFBNumLayers", numLayers))
+        // One composed layer, with or without the pointer plane. QuartzCore 27.3 reads MaxNumLayers only as "> 1": it may then take
+        // a window's picture out of the desktop and hand it over as a plane of its own. Beside a dedicated cursor plane it does that
+        // to RGB pictures too (AppleDisplay::detachable_layer_impl, reason 0x21 "avoid detaching rgb" is then skipped). No plane
+        // here shows one: a full-screen movie that its app draws in RGB was black. With 1, WindowServer draws such pictures into the
+        // desktop on the GPU, as it does in a window. The pointer does not need 2: each pointer path that reads the detaching bit asks
+        // for the dedicated cursor plane first.
+        if (!appendNumber(numLayers, "MaxNumLayers", 1, 32) || !setProperty("IOMFBNumLayers", numLayers))
             break;
         // QuartzCore 27.3's AppleDisplay constructor reads this boolean (the AppleDisplay::sub_18def4f68 query at 0x18def5bf0, the
         // branch a real device takes) into the byte its dedicated_cursor_plane slot returns (display+0x7870, read at 0x18e20c588).
@@ -9953,14 +9955,14 @@ bool NativeGopDisplay::createDisplayAttributes()
         // cursor plane) instead of 2; SkyLight then stops compositing the pointer into the desktop, which cost a whole-desktop swap
         // per pointer move (pad2 on r5u9j: mask 0x1 swaps only, plane_moves 0, WindowServer 109 % CPU). The pointer then rides layer 1
         // of the swap record (+984 bit 1, +2952, +97/+101), which program_hardware_gated reads and runCursorJob shows on the DMA4
-        // plane. Published exactly with the two layers, before registration: a single composed plane keeps CA's software cursor,
-        // and the start that loses flip mode takes the key back (publishLayerLimit). Needs live confirmation: the mode word is
+        // plane. Published exactly with that plane, before registration: a display without it keeps CA's software cursor,
+        // and the start that loses flip mode takes the key back (withdrawCursorPlane). Needs live confirmation: the mode word is
         // WindowServer's own.
         // Advertise the dedicated swap layer. QuartzCore's separate SCL connection is chip-gated and has no driver implementation.
         if (fMaxLayers > 1 && !setProperty("IOMFBSupportsGPLite", true))
             break;
-        // Publish at registration. CA caches the limits and can detach a
-        // windowed movie as soon as the second layer is available.
+        // Publish at registration: CA caches the limits. It can still detach a
+        // movie that has the screen to itself.
         const auto yuvKeys = gopcompose::yuvCapability(!fExternal && fMaxLayers > 1);
         if (!setProperty("IOMFBYUVSupportKey", yuvKeys.support) || !setProperty("IOMFBYUV420UnSupported", yuvKeys.unsupported420) ||
             !setProperty("IOMFBYUVPackedUnSupported", yuvKeys.unsupportedPacked))
@@ -10011,27 +10013,21 @@ bool NativeGopDisplay::createDisplayAttributes()
         GOPLOG("createDisplayAttributes failed (%s)\n", done ? "set_digital_out_mode" : "an element or a property");
         return false;
     }
-    GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=%u (32-bit); %s; IOMFBSupportsGPLite=%s; gpuoom-plane1\n", fMaxLayers,
+    GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=1 (32-bit); %s; IOMFBSupportsGPLite=%s; gpuoom-plane1\n",
            fMaxLayers > 1 ? "desktop layer 0, cursor layer 1 (slots role-mapped)" : "single composed plane",
            fMaxLayers > 1 ? "Yes (the dedicated cursor plane)" : "not published");
     return true;
 }
 
-// The layer limit again (start_hardware lost the flip path after createDisplayAttributes): still before registration.
-bool NativeGopDisplay::publishLayerLimit(unsigned count)
+// start_hardware lost the flip path after createDisplayAttributes, so there is no DMA4 cursor: CA's software cursor again. Still before
+// registration.
+void NativeGopDisplay::withdrawCursorPlane()
 {
-    OSDictionary *numLayers = OSDictionary::withCapacity(1);
-    const bool done = numLayers && appendNumber(numLayers, "MaxNumLayers", count, 32) && setProperty("IOMFBNumLayers", numLayers);
-    OSSafeReleaseNULL(numLayers);
-    if (!done) {
-        GOPLOG("layer policy: could not publish MaxNumLayers=%u\n", count);
-        return false;
-    }
-    if (count < 2 && fMaxLayers > 1)   // the dedicated cursor plane goes with the two layers its pointer rides: CA's software cursor again
-        removeProperty("IOMFBSupportsGPLite");
-    fMaxLayers = uint8_t(count);
-    GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=%u (32-bit); single composed plane (no flip path)\n", count);
-    return true;
+    if (fMaxLayers < 2)
+        return;
+    removeProperty("IOMFBSupportsGPLite");
+    fMaxLayers = 1;
+    GOPLOG("layer policy: single composed plane (no flip path); IOMFBSupportsGPLite withdrawn\n");
 }
 
 // IOMobileFramebufferLegacy::get_timing_attributes_gated (27.3 slot 423): the refresh interval range. The family's own (kept with the
