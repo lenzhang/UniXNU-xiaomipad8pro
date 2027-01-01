@@ -3067,8 +3067,9 @@ class Flipper {
         hw.note("RGB scaler off for the boot: a desktop's program did not read back");
         return holdDirect(r);
       }
-      hw.note("RGB scaler scans the desktop out: %ux%u %s pitch %u window %d iova %#x, fetch vote +%u kB/s, %u us", scale.width,
-              scale.height, next.ubwc ? "tiles" : "rows", next.stride, s, next.base, videoVotedKBps, l.us);
+      hw.note("RGB scaler scans the desktop out: %ux%u %s pitch %u in %llu bytes, window %d iova %#x, fetch vote +%u kB/s, %u us",
+              scale.width, scale.height, next.ubwc ? "tiles" : "rows", next.stride, (unsigned long long)length, s, next.base,
+              videoVotedKBps, l.us);
     }
 
     slots.shown = s;
