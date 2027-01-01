@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Fri, 1 Jan 2027 20:00:00 +0800
+Subject: [PATCH] k27 0235: the other CPUs are told only what they need to know
+
+SPDX-License-Identifier: APSL-2.0
+
+Each change of a page table entry told all eight CPUs to forget the address and
+waited for them (TLBI ...IS, DSB ISH). Three cases do not need that.
+
+(a) pmap_protect() of a range without one entry, for example dyld changing the
+    rights of data nobody has touched. A TLB may not hold an entry for a
+    translation that faults (ARM ARM, "TLB maintenance requirements": entries
+    that give a Translation or Access flag fault are never cached). It is the
+    rule pmap_remove() has always had for its own flush. An entry that is there
+    but already has the new rights is still flushed, as another thread may have
+    changed it with the flush still to come. The patch this comes from leaves
+    that flush out.
+
+(b) A page of a program that could be read and may now be written as well: same
+    page, same attributes. Break-before-make is asked for a change of the
+    output address, the block size, the memory type, the shareability or the
+    global bit, not for one of the permissions alone (ARM ARM, "Using
+    break-before-make when updating translation table entries"). So old and new
+    entry may be in use side by side. Another CPU with the old one takes a
+    permission fault on a write. Such an entry may be cached, so that CPU has to
+    drop it itself: arm_fast_fault(), which finds the rights sufficient, and
+    pmap_enter_pte(), which finds the entry already as wanted, now do so with
+    DSB NSHST, TLBI VALE1, DSB NSH, ISB. Without that it would fault for ever.
+    "This CPU" is a real one: vCPU n always runs on CPU n here (0166). Not for
+    an entry of a contiguous run (0158).
+
+(c) A page of a program that had no entry. Nothing to forget, see (a). The DMB
+    and ISB after it go as well. The entry is written by a compare-and-swap with
+    release, so the zeros or the copy are seen before the entry by every CPU
+    that walks the table. This CPU returns by ERET, a context synchronization
+    event (SCTLR_EL1.EOS = 1 in this kernel). If a walk still misses the store,
+    the program faults once more and finds the page there.
+
+Linux does (b) and (c) on arm64 (set_pte() without a barrier for a user entry,
+a local flush for a write fault on a page that is writable already).
+
+As before, and with a wait for every CPU: whatever takes away a right or a
+page, and everything of the kernel's own memory, of the shared region (nested
+tables) and of wired pages.
+
+4 KiB pages: an entry is changed one at a time, so nothing here depends on the
+16 KiB a program sees.
+
+Test on the tablet: pages in tooling/benchmarks/smallwork. Threads on all
+CPUs take, write, copy, protect and give back memory; it checks the contents
+and that a page made read-only takes no more writes from any CPU.
+
+Idle power: fewer interruptions of the other CPUs, nothing else.
+
+From patches/surface-desktop/
+0024-the-other-cores-are-told-only-what-they-need.patch of
+teyuu5757/Surface-X2-Hackintosh, commit
+069e8fd2950f99d469ee5ac67f26ace2b77c15e0 (APSL-2.0, 2026 teyuu5757), changed in
+(a) and for contiguous runs.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ osfmk/arm/pmap/pmap.c | 63 ++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 60 insertions(+), 3 deletions(-)
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index b9fd869..bdeebdc 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -5860,6 +5860,7 @@ pmap_protect_options_internal(
+ 	boolean_t        set_XO = FALSE;
+ 	boolean_t        should_have_removed = FALSE;
+ 	bool             need_strong_sync = false;
++	bool             piano_mapped = false; /* k27 0235: there was an entry in the range */
+ 
+ 	/* Validate the pmap input before accessing its data. */
+ 	validate_pmap_mutable(pmap);
+@@ -5951,6 +5952,7 @@ pmap_protect_options_internal(
+ 			if ((spte == ARM_PTE_EMPTY) || ARM_PTE_IS_COMPRESSED(spte, pte_p)) {
+ 				continue;
+ 			}
++			piano_mapped = true;
+ 
+ 			pmap_paddr_t    pa;
+ 			unsigned int    pai = 0;
+@@ -6087,8 +6089,15 @@ pmap_protect_options_internal(
+ 				pvh_unlock(pai);
+ 			}
+ 		}
+-		FLUSH_PTE_STRONG();
+-		PMAP_UPDATE_TLBS(pmap, start, va, need_strong_sync, true);
++		/*
++		 * piano (k27 0235): a range without one entry (dyld changes the rights of its data before it touches them) has nothing to
++		 * flush: a TLB holds no invalid entry. This is the rule pmap_remove_range_options() has for its own flush. An entry that is there
++		 * and already has the new rights is still flushed: another thread may have changed it and not have flushed yet.
++		 */
++		if (piano_mapped) {
++			FLUSH_PTE_STRONG();
++			PMAP_UPDATE_TLBS(pmap, start, va, need_strong_sync, true);
++		}
+ 	} else {
+ 		va = end;
+ 	}
+@@ -6289,6 +6298,31 @@ pmap_enter(
+ 	return pmap_enter_addr(pmap, v, ((pmap_paddr_t)pn) << PAGE_SHIFT, prot, fault_type, flags, wired);
+ }
+ 
++/*
++ * piano (k27 0235): this CPU alone forgets one address of a program, every other one keeps what it has. Called with the pmap
++ * lock held, so the thread stays on this CPU. vCPU n is always physical CPU n here (0166), so "this CPU" is the one that ran it.
++ */
++static inline void
++piano_forget_here(pmap_t pmap, vm_map_address_t va)
++{
++	const uint64_t entry = tlbi_asid(pmap->hw_asid) | tlbi_addr(va);
++
++	asm volatile ("dsb nshst\n" "tlbi vale1, %0\n" "dsb nsh\n" "isb" : : "r"(entry) : "memory");
++}
++
++/*
++ * piano (k27 0235): the same page with the same attributes, which the program could read and may now write as well. Not for an
++ * entry of a contiguous run (0158), whose sixteen entries have to agree.
++ */
++static inline bool
++piano_only_gains_write(const pt_attr_t *pt_attr, pt_entry_t old_pte, pt_entry_t new_pte)
++{
++	const pt_entry_t may_differ = ARM_PTE_APMASK | ARM_PTE_AF | ARM_PTE_WRITEABLE;
++
++	return ((old_pte ^ new_pte) & ~may_differ) == 0 && !(new_pte & ARM_PTE_HINT) &&
++	       (old_pte & ARM_PTE_APMASK) == pt_attr_leaf_ro(pt_attr) && (new_pte & ARM_PTE_APMASK) == pt_attr_leaf_rw(pt_attr);
++}
++
+ /*
+  * Attempt to commit the pte.
+  * Succeeds iff able to change *pte_p from old_pte to new_pte.
+@@ -6325,10 +6359,29 @@ pmap_enter_pte(pmap_t pmap, pt_entry_t *pte_p, pt_entry_t *old_pte, pt_entry_t n
+ 	}
+ 	__unreachable_ok_pop
+ 
++	/*
++	 * piano (k27 0235): what a program's own, unwired mapping gains needs no word to the other CPUs.
++	 *  - A page that becomes writable: a change of the permissions alone needs no break-before-make (ARM ARM, "Using
++	 *    break-before-make when updating translation table entries"). A CPU that still has the read-only entry takes a permission
++	 *    fault on a write, finds the mapping as it should be (here or in arm_fast_fault()) and forgets its old entry then.
++	 *  - A page that had no entry: a TLB holds no invalid entry. The exchange above releases, so no CPU sees the entry before
++	 *    the contents of the page, and the exception return synchronizes this CPU (SCTLR_EL1.EOS); at worst it faults once more.
++	 * All that takes a right or a page away still tells every CPU and waits for it.
++	 */
++	const bool piano_own = pmap != kernel_pmap && pmap->type == PMAP_TYPE_USER && !((*old_pte | new_pte) & ARM_PTE_WIRED);
++
++	if (success && *old_pte == new_pte && piano_own && pte_is_valid(new_pte)) {
++		piano_forget_here(pmap, v);
++	}
++
+ 	if (success && *old_pte != new_pte) {
+ 		uint64_t amount = pt_attr_page_size(pt_attr) * PAGE_RATIO;
+ 
+-		if (pte_is_valid(*old_pte)) {
++		if (piano_own && pte_is_valid(*old_pte) && piano_only_gains_write(pt_attr, *old_pte, new_pte)) {
++			piano_forget_here(pmap, v);
++		} else if (piano_own && !pte_is_valid(*old_pte)) {
++			/* nothing to flush and nothing to wait for */
++		} else if (pte_is_valid(*old_pte)) {
+ 			bool need_strong_sync = false;
+ 			FLUSH_PTE_STRONG();
+ #if HAS_FEAT_XS
+@@ -9429,6 +9482,10 @@ arm_fast_fault_internal(
+ 		    (!(fault_type & VM_PROT_WRITE) && ((spte & ARM_PTE_APMASK) == ap_ro))) {
+ 			if (!(fault_type & VM_PROT_EXECUTE) || ((spte & ARM_PTE_XMASK) == ap_x)) {
+ 				result = KERN_SUCCESS;
++				/* k27 0235: this CPU may still have the entry from before the program could write, see pmap_enter_pte() */
++				if (pmap != kernel_pmap && pmap->type == PMAP_TYPE_USER) {
++					piano_forget_here(pmap, va & ~(pmap_page_size - 1));
++				}
+ 			}
+ 		}
+ 	}
