@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Loaded by piano-touchid boot, never from a launchd folder: without the sensor's files Apple's own job stays. -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>local.piano.touchid</string>
+    <string>com.unixnu.piano-touchid</string>
     <key>ProgramArguments</key>
     <array>
         <string>/usr/local/libexec/piano-biometrickitd</string>
@@ -13,13 +14,13 @@
         <key>com.apple.biometrickitd</key>
         <true/>
     </dict>
-    <key>RunAtLoad</key>
+    <key>AbandonProcessGroup</key>
     <true/>
-    <key>KeepAlive</key>
+    <key>EnableTransactions</key>
     <true/>
-    <key>StandardOutPath</key>
-    <string>/var/log/piano-biometrickitd.stdout.log</string>
-    <key>StandardErrorPath</key>
-    <string>/var/log/piano-biometrickitd.stderr.log</string>
+    <key>EnablePressuredExit</key>
+    <true/>
+    <key>POSIXSpawnType</key>
+    <string>Interactive</string>
 </dict>
 </plist>

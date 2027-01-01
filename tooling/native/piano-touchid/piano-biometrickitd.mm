@@ -25,6 +25,8 @@
 #import <objc/runtime.h>
 #import <os/lock.h>
 #import <os/log.h>
+#import <crt_externs.h>
+#import <spawn.h>
 #import <signal.h>
 #import <stdarg.h>
 #import <stdio.h>
@@ -1396,6 +1398,37 @@ static int check(void)
     return 0;
 }
 
+// This service cannot work: Apple's gets its place back until the next start, so that nobody waits for an answer of ours. In a session
+// of its own, because launchd ends this process for it.
+static int handBack(void)
+{
+    bklog("handing the service back to Apple's");
+    const char *const arguments[] = {"/bin/sh", "/usr/local/libexec/piano-touchid", "back", nullptr};
+    posix_spawnattr_t attributes;
+    posix_spawnattr_init(&attributes);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID);
+    posix_spawn(nullptr, arguments[0], nullptr, &attributes, const_cast<char *const *>(arguments), *_NSGetEnviron());
+    posix_spawnattr_destroy(&attributes);
+    return 1;
+}
+
+// The fourth start within a minute: something here ends each time.
+static bool startsTooOften(void)
+{
+    uint64_t starts[3] = {};
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / NSEC_PER_SEC + 60;
+    const int fd = open("/private/var/run/piano-touchid.starts", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return false;
+    if (pread(fd, starts, sizeof starts, 0) != sizeof starts)
+        memset(starts, 0, sizeof starts);
+    const bool often = starts[0] && starts[0] <= now && now - starts[0] < 60;
+    const uint64_t next[3] = {starts[1], starts[2], now};
+    pwrite(fd, next, sizeof next, 0);
+    close(fd);
+    return often;
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -1403,18 +1436,20 @@ int main(int argc, char **argv)
             return check();
         signal(SIGPIPE, SIG_IGN);
         umask(077);
+        if (startsTooOften())
+            return handBack();
         Class serverCls = loadServerClass();
         if (!serverCls)
-            return 1;
+            return handBack();
         gGoodixQueue = dispatch_queue_create("com.unixnu.piano-touchid.sensor", DISPATCH_QUEUE_SERIAL);
         if (acmSetBiometry(1 /* Touch ID */, 1 /* available */) != KERN_SUCCESS)
-            return 1;
+            return handBack();
         fingersChanged();
         watchPower();
         id server = [[serverCls alloc] init];
         if (!server) {
             bklog("BiometricKitXPCServer does not start");
-            return 1;
+            return handBack();
         }
         NSXPCListener *listener = [[NSXPCListener alloc] initWithMachServiceName:@"com.apple.biometrickitd"];
         listener.delegate = server;

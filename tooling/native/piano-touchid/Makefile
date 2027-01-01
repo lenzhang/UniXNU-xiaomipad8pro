@@ -7,13 +7,16 @@ QCBOR_DIR := $(ROOT)/third_party/qcbor
 GOODIX_DIR := $(ROOT)/third_party/piano-goodix
 KEXT_DIR := $(ROOT)/package/PianoFingerprint
 COMPAT_DIR := macos_compat
-OBJ_DIR := build/obj
-BIN_DIR := build/bin
+BUILD ?= build
+OBJ_DIR := $(BUILD)/obj
+BIN_DIR := $(BUILD)/bin
+# What is installed (configs/userland.toml, unit piano-touchid) starts on the macOS the other programs are built for.
+MIN_OS := -mmacosx-version-min=14.0
 
-CFLAGS := -arch $(ARCH) -O2 -Wall -Wextra -Wno-unused-parameter -DUSE_QCBOR \
+CFLAGS := -arch $(ARCH) $(MIN_OS) -O2 -Wall -Wextra -Wno-unused-parameter -DUSE_QCBOR \
           -I$(COMPAT_DIR) -I$(QCBOR_DIR)/inc -I$(GOODIX_DIR) -I$(KEXT_DIR) \
           -include $(COMPAT_DIR)/piano_macos_compat.h
-LDFLAGS := -arch $(ARCH) -framework IOKit -framework CoreFoundation -lpthread
+LDFLAGS := -arch $(ARCH) $(MIN_OS) -framework IOKit -framework CoreFoundation -lpthread
 
 QCBOR_SRCS := \
 	$(QCBOR_DIR)/src/UsefulBuf.c \
@@ -41,9 +44,11 @@ MACOS_TRANSPORT_SRCS := \
 CTL_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(notdir $(QCBOR_SRCS) $(PORTABLE_GOODIX_SRCS) $(MACOS_TRANSPORT_SRCS)))
 DAEMON_LIB_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(notdir $(QCBOR_SRCS) $(PORTABLE_GOODIX_LIB_SRCS) $(MACOS_TRANSPORT_SRCS)))
 
-.PHONY: all clean
+.PHONY: all clean daemon
 
 all: $(BIN_DIR)/piano-fingerprint-ctl $(BIN_DIR)/piano-fp-probe $(BIN_DIR)/piano-biometrickitd
+
+daemon: $(BIN_DIR)/piano-biometrickitd
 
 $(OBJ_DIR) $(BIN_DIR):
 	@mkdir -p $@
@@ -66,11 +71,11 @@ $(BIN_DIR)/piano-fp-probe: $(OBJ_DIR)/piano-fp-probe.o | $(BIN_DIR)
 	codesign -s - -f $@
 
 $(OBJ_DIR)/piano-biometrickitd.o: piano-biometrickitd.mm $(KEXT_DIR)/PianoFingerprintABI.h $(GOODIX_DIR)/piano-goodix.h | $(OBJ_DIR)
-	$(CXX) -arch $(ARCH) -std=c++17 -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter \
+	$(CXX) -arch $(ARCH) $(MIN_OS) -std=c++17 -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter \
 	  -I$(GOODIX_DIR) -I$(KEXT_DIR) -c $< -o $@
 
 $(BIN_DIR)/piano-biometrickitd: $(OBJ_DIR)/piano-biometrickitd.o $(DAEMON_LIB_OBJS) | $(BIN_DIR)
-	$(CXX) -arch $(ARCH) $(OBJ_DIR)/piano-biometrickitd.o $(DAEMON_LIB_OBJS) \
+	$(CXX) -arch $(ARCH) $(MIN_OS) $(OBJ_DIR)/piano-biometrickitd.o $(DAEMON_LIB_OBJS) \
 	  -framework Foundation -framework IOKit -framework CoreFoundation -framework SystemConfiguration -lpthread -o $@
 	codesign -s - -f $@
 

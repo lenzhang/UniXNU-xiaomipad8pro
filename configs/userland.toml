@@ -1383,6 +1383,34 @@ dest = "/usr/local/bin/piano-safari-drag"
 mode = "0755"
 
 [[unit]]
+name = "piano-touchid"
+about = "Touch ID with the tablet's own fingerprint sensor (docs/drivers/fingerprint-touchid.md, GitHub #50, W-448): piano-touchid boot, once a boot, lets piano-biometrickitd answer com.apple.biometrickitd in place of Apple's service when the PianoFingerprint driver, the sensor's own files (from this tablet's Android) and a macOS it knows are there; else Apple's service stays. `piano-touchid off|on` for every start"
+default_on = true
+
+[[unit.file]]
+build = "script"
+command = ["make", "-B", "-C", "tooling/native/piano-touchid", "BUILD=../../../out/piano-touchid", "daemon"]
+output = "out/piano-touchid/bin/piano-biometrickitd"
+inputs = ["tooling/native/piano-touchid/Makefile", "tooling/native/piano-touchid/*.mm", "tooling/native/piano-touchid/*.c",
+          "tooling/native/piano-touchid/macos_compat/*.h", "tooling/native/piano-touchid/macos_compat/*/*.h",
+          "third_party/piano-goodix/*.[ch]", "third_party/qcbor/inc/*.h", "third_party/qcbor/inc/*/*.h", "third_party/qcbor/src/*.[ch]",
+          "package/PianoFingerprint/PianoFingerprintABI.h"]
+dest = "/usr/local/libexec/piano-biometrickitd"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-touchid/piano-touchid.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-touchid"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-touchid/com.unixnu.piano-touchid.plist"
+build = "copy"
+dest = "/usr/local/libexec/com.unixnu.piano-touchid.plist"
+mode = "0644"
+
+[[unit]]
 name = "piano-unlock"
 about = "opt-in Liquid Glass large-button 4/6-digit PIN and 3x3 pattern gesture lock screen for Xiaomi Pad 8 Pro (W-403): arm64e AuthorizationPlugin (PianoUnlock.bundle), root vault & piano-osk coordination service (piano-unlockd), management CLI and Aqua Lock Screen password grace-period watcher (piano-unlock-ctl), 1-second emergency AuthorizationDB recovery script (piano-unlock-restore-authdb), and face unlock beside PIN and pattern (W-441: camera helper piano-facecam, networks YuNet and SFace in face.model); zero disruption until enrolled"
 default_on = true
