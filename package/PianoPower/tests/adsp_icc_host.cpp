@@ -314,6 +314,9 @@ int smc(void *, uint64_t regs[8])
     return 0;
 }
 
+// PianoDdrGears.h: the gears this tablet must not use are judged by their own tests; here every gear is allowed.
+void pianoDdrGears(uint32_t, uint32_t, uint16_t) {}
+
 #include "AdspPasSource.inc"
 
 uint32_t waitEvents(uint32_t ms)
