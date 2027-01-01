@@ -65,6 +65,10 @@ inline bool decodeBag(const uint8_t deviceKey[32], const uint8_t *bag, size_t n,
 
 struct StagingBag { bool active = false, open = false; uint32_t uid = 0; };
 struct ScreenState { bool locked, locking, unlockedSinceBoot; };
+// The finger's rules are a Mac's: it never opens an account the password has not opened since the start, and after this many fingers
+// in a row that are not the account's, only the password does.
+constexpr uint8_t kFingerMisses = 5;
+constexpr uint32_t kFingerGrantSeconds = 30;   // from the match to loginwindow's own request with the same context
 
 class UserStates {
     struct Node {
@@ -72,6 +76,8 @@ class UserStates {
         uint64_t deadline;   // continuous time at which a requested lock takes effect; 0 when none is pending
         uint32_t uid;
         bool registered, open, locked, unlockedSinceBoot, notEmpty;
+        uint8_t fingerMisses;
+        uint64_t fingerGrant;   // continuous time until which a matched finger may unlock the screen; 0 for none
         uint8_t notEmptySalt[8];   // the password record last found not to be the empty password's
     };
     IOService *fService = nullptr;
@@ -278,6 +284,7 @@ public:
             if (delay == 0) {
                 n->locked = true;
                 n->deadline = 0;
+                n->fingerGrant = 0;
             } else if (!n->locked && !n->deadline && delay < never) {
                 uint64_t interval = 0;
                 nanoseconds_to_absolutetime((uint64_t)delay * NSEC_PER_SEC, &interval);
@@ -290,7 +297,60 @@ public:
         if (changed) announce(kLockStateChangedMessage);
         arm(next);
     }
-    // The account's password was checked: its keys open and its screen unlocks.
+    // --- the finger ---
+    // Whether a finger may open the account now, and how many misses it has had.
+    bool fingerAllowed(uint32_t uid, uint32_t &misses) const {
+        IOLockLock(fLock);
+        const Node *n = find(uid);
+        misses = n ? n->fingerMisses : 0;
+        const bool allowed = n && n->unlockedSinceBoot && misses < kFingerMisses;
+        IOLockUnlock(fLock);
+        return allowed;
+    }
+    bool unlockedSinceBoot(uint32_t uid) const {
+        IOLockLock(fLock);
+        const Node *n = find(uid);
+        const bool yes = n && n->unlockedSinceBoot;
+        IOLockUnlock(fLock);
+        return yes;
+    }
+    // A finger that is not the account's. Returns how many in a row.
+    uint32_t fingerMissed(uint32_t uid) {
+        IOLockLock(fLock);
+        Node *n = ensure(uid, true);
+        if (n && n->fingerMisses < kFingerMisses) ++n->fingerMisses;
+        const uint32_t misses = n ? n->fingerMisses : kFingerMisses;
+        IOLockUnlock(fLock);
+        return misses;
+    }
+    // The account's finger: the misses before it are forgotten, and for SCREEN its screen may be unlocked for a moment.
+    bool fingerMatched(uint32_t uid, bool screen) {
+        uint64_t interval = 0;
+        nanoseconds_to_absolutetime((uint64_t)kFingerGrantSeconds * NSEC_PER_SEC, &interval);
+        IOLockLock(fLock);
+        Node *n = find(uid);
+        const bool allowed = n && n->unlockedSinceBoot && n->fingerMisses < kFingerMisses;
+        if (allowed) {
+            n->fingerMisses = 0;
+            if (screen) n->fingerGrant = mach_continuous_time() + interval;
+        }
+        IOLockUnlock(fLock);
+        return allowed;
+    }
+    bool fingerGranted(uint32_t uid) const {
+        IOLockLock(fLock);
+        const Node *n = find(uid);
+        const bool granted = n && n->fingerGrant && mach_continuous_time() < n->fingerGrant;
+        IOLockUnlock(fLock);
+        return granted;
+    }
+    // The account's password was right, whatever it was asked for.
+    void passwordProved(uint32_t uid) {
+        IOLockLock(fLock);
+        if (Node *n = find(uid)) n->fingerMisses = 0;
+        IOLockUnlock(fLock);
+    }
+    // The account's password or finger was checked: its keys open and its screen unlocks.
     IOReturn unlock(uint32_t uid) {
         uint64_t next = 0;
         bool changed = false, first = false;

@@ -15,12 +15,12 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # python3 -I
 from host_build import PLAIN, SANITIZED, THREADS, check, shims, survives
 
-PHASES = ("first", "restart", "interrupted", "isolation", "records", "answers", "verify")
+PHASES = ("first", "restart", "interrupted", "isolation", "records", "answers", "verify", "finger")
 
 
 # (name, file, text, replacement)
 MUTANTS = [
-    ("any password unlocks", "NativeKeyStoreEvents.cpp", "if (record.matches(password.bytes(), password.length())) return", "if (record.found) return"),
+    ("any password unlocks", "NativeKeyStoreEvents.cpp", "if (record.matches(password.bytes(), password.length())) {", "if (record.found) {"),
     ("unlock without an entitlement", "NativeKeyStoreEvents.cpp", "IOReturn unlockDevice(IOExternalMethodArguments *args) {\n        if (!may(kCapDevice))",
      "IOReturn unlockDevice(IOExternalMethodArguments *args) {\n        if (false)"),
     ("keys without an entitlement", "NativeKeyStoreEvents.cpp", "may(kCapKeys) ? keyOwner(args->scalarInput[0], uid) : kIOReturnNotPermitted;", "keyOwner(args->scalarInput[0], uid);"),
@@ -28,7 +28,14 @@ MUTANTS = [
     ("closed bag reported undecryptable", "NativeKeyStoreEvents.cpp", "return fUsers->open(uid) ? kIOReturnSuccess : kIOReturnNotPermitted;",
      "return fUsers->open(uid) ? kIOReturnSuccess : kAksError;"),
     ("missing identity reported undecryptable", "NativeKeyStoreEvents.cpp", "if (!key.ok) return kIOReturnNotReady;\n    const uint8_t *blob", "if (!key.ok) return kAksError;\n    const uint8_t *blob"),
-    ("a context counts as a password", "NativeKeyStoreEvents.cpp", "if (count == 4 && args->scalarInput[3]) return kIOReturnNotPermitted;", ""),
+    ("a context counts as a password", "NativeKeyStoreEvents.cpp", "if (count == 4 && args->scalarInput[3]) return unlockWithFinger(uid ? uid : fUsers->console(), args);", ""),
+    ("any context with a match", "NativeKeyStoreEvents.cpp", "!fUsers->fingerGranted(uid) || ", ""),
+    ("a context without a match", "NativeKeyStoreEvents.cpp", " ||\n            !acmHasCredential(context.bytes(), kAcmBiometryMatched))", ")"),
+    ("a finger before the password", "KeyStoreUsers.h", "const bool allowed = n && n->unlockedSinceBoot && n->fingerMisses < kFingerMisses;", "const bool allowed = n && n->fingerMisses < kFingerMisses;"),
+    ("no end to wrong fingers", "KeyStoreUsers.h", "const bool allowed = n && n->unlockedSinceBoot && n->fingerMisses < kFingerMisses;", "const bool allowed = n && n->unlockedSinceBoot;"),
+    ("a match stays good", "KeyStoreUsers.h", "n->fingerGrant && mach_continuous_time() < n->fingerGrant", "n->fingerGrant"),
+    ("a match outlives the lock", "KeyStoreUsers.h", "                n->fingerGrant = 0;\n", ""),
+    ("any match is the screen's", "KeyStoreUsers.h", "if (screen) n->fingerGrant", "n->fingerGrant"),
     ("change with any password", "NativeKeyStoreEvents.cpp", "&& !record.matches(before.bytes(), before.length())", "&& false"),
     ("delay change by any client", "NativeKeyStoreEvents.cpp", ": !may(kCapConfig) && !(change.hasContext && callerIsPlatformBinary()))", ": false)"),
     ("a context from any program", "NativeKeyStoreEvents.cpp", "return process && csproc_get_platform_binary(process);", "return process;"),

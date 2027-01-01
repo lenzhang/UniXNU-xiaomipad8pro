@@ -282,7 +282,8 @@ public:
     virtual IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) { return kIOReturnUnsupported; }
     virtual IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) { return kIOReturnUnsupported; }
 };
-// --- the credential manager: records the commands it gets, and gives the passwords its contexts hold (kCmdContextGetData) ---
+// --- the credential manager: records the commands it gets, gives the passwords its contexts hold (kCmdContextGetData) and says which
+// credentials they hold ---
 struct AcmCall { std::string function; std::vector<uint8_t> command, context; };
 class MockCredentialManager final : public IOService {
 public:
@@ -298,6 +299,18 @@ public:
         const auto *c = static_cast<const uint8_t *>(context);
         calls.push_back({function, {command->bytes, command->bytes + command->length}, {c, c + 32}});
         if (calls.size() == failsAt) return -6;
+        if (command->bytes[4] == 4) {   // whether a context holds a credential of a type
+            assert(reply && reply->direction == kIODirectionIn && command->length == 32 && reply->length >= 4);
+            uint32_t type, purpose;
+            memcpy(&type, command->bytes + 24, 4);
+            memcpy(&purpose, command->bytes + 28, 4);
+            assert(!purpose);
+            const auto held = contexts.find(std::string((const char *)command->bytes + 8, 16));
+            const uint32_t found = held != contexts.end() && held->second.count(type);
+            memcpy(reply->memory, &found, 4);
+            *replyBytes = 4;
+            return kIOReturnSuccess;
+        }
         if (command->bytes[4] != 0x29) { assert(!reply); return kIOReturnSuccess; }
         assert(reply && reply->direction == kIODirectionIn && command->length == 33);
         const auto held = contexts.find(std::string((const char *)command->bytes + 8, 16));

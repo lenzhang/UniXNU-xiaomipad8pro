@@ -32,7 +32,8 @@
 //   4, 13    aks_unload_bag, aks_lock_bag          scalar in: bag: the account's keys close
 //   12       aks_unlock_bag                        succeeds only for a bag that is open; the password comes with 9
 //   8, 32    aks_lock_device, at once              scalar in: bag: the screen locks after the lock delay, or now
-//   9        aks_unlock_device                     scalars in: bag, address and length of the password, whether it is a context
+//   9        aks_unlock_device                     scalars in: bag, address and length of the password, whether it is a context: one in
+//            which a finger of the account has just matched (KeyStoreFinger.h)
 //   15       aks_change_secret                     scalars in: bag, -, -, old and new password (address, length), ...; scalar out 0
 //   14       aks_get_system                        scalar out: the system bag 0 (keybagd then needs no systembag.kb), or -uid
 //   7        aks_get_lock_state                    scalar out: bit 0 = locked, bit 2 = unlocked since boot
@@ -67,6 +68,7 @@
 #include "KeyStoreCrypto.h"
 #include "KeyStoreDer.h"
 #include "KeyStoreFileVault.h"
+#include "KeyStoreFinger.h"
 #include "KeyStorePassword.h"
 #include "KeyStoreRefKey.h"
 #include "KeyStoreUsers.h"
@@ -304,27 +306,23 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         fUsers->lock(uid, delay, kMaxGracePeriod);
         return kIOReturnSuccess;
     }
+    IOReturn unlockWithFinger(uint32_t uid, IOExternalMethodArguments *args) {
+        Secret context;
+        if (context.read(args->scalarInput[1], args->scalarInput[2], kAcmHandleBytes) != kIOReturnSuccess ||
+            context.length() != kAcmHandleBytes || !fUsers->fingerGranted(uid) || !fUsers->unlockedSinceBoot(uid) ||
+            !acmHasCredential(context.bytes(), kAcmBiometryMatched))
+            return kIOReturnNotPermitted;
+        return fUsers->unlock(uid);
+    }
     IOReturn unlockDevice(IOExternalMethodArguments *args) {
         if (!may(kCapDevice)) return kIOReturnNotPermitted;
         const uint32_t count = args->scalarInputCount;
         if ((count != 3 && count != 4) || args->scalarOutputCount != 0) return kIOReturnBadArgument;
         uint32_t uid = 0;
         if (!deviceUser(args->scalarInput[0], uid)) return kAksError;
-        // When scalarInput[3] != 0, loginwindow passed a 16-byte ACM externalized context (Touch ID / LA screen unlock).
-        // Verify directly with AppleCredentialManager that the context holds a genuine BiometryMatched or PasscodeValidated credential.
-        if (count == 4 && args->scalarInput[3]) {
-            Secret ctxHandle;
-            const IOReturn hrc = ctxHandle.read(args->scalarInput[1], args->scalarInput[2], kAcmHandleBytes);
-            if (hrc != kIOReturnSuccess || ctxHandle.length() != kAcmHandleBytes)
-                return kIOReturnNotPermitted;
-            if (acmHasCredential(ctxHandle.bytes(), kAcmBiometryMatched) ||
-                acmHasCredential(ctxHandle.bytes(), kAcmPassphrase)) {
-                IOLog("AppleKeyStoreState: unlockDevice(uid=%u) approved via ACM biometry/passphrase credential\n", uid);
-                return fUsers->unlock(uid);
-            }
-            IOLog("AppleKeyStoreState: unlockDevice(uid=%u) refused: ACM context lacks verified credential\n", uid);
-            return kIOReturnNotPermitted;
-        }
+        // A context instead of a password: only one in which a finger of this account has just matched (piano_aks_finger_matched). A
+        // password in a context stays refused, as before.
+        if (count == 4 && args->scalarInput[3]) return unlockWithFinger(uid ? uid : fUsers->console(), args);
         Secret password;
         const IOReturn rc = password.read(args->scalarInput[1], args->scalarInput[2], kMaxSecretBytes);
         if (rc != kIOReturnSuccess) return rc;
@@ -333,7 +331,10 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         if (!password.length() && fUsers->stayUnlocked(uid)) return kIOReturnSuccess;
         const PasswordRecord record(uid);
         if (!password.length() && record.found && fUsers->knownNotEmpty(uid, record.salt)) return kIOReturnNotPermitted;
-        if (record.matches(password.bytes(), password.length())) return fUsers->unlock(uid);
+        if (record.matches(password.bytes(), password.length())) {
+            fUsers->passwordProved(uid);
+            return fUsers->unlock(uid);
+        }
         if (!password.length() && record.found) fUsers->rememberNotEmpty(uid, record.salt);
         else IOLog("AppleKeyStoreState: unlock refused: %s\n", record.found ? "the password does not match" : "no usable password record");
         return kIOReturnNotPermitted;
@@ -355,6 +356,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         const PasswordRecord record(uid);
         if (!record.found) return kAksNotFound;
         if (!record.matches(request.password.data, request.password.length)) return kAksAuthError;
+        fUsers->passwordProved(uid);
         if (!request.context.length) return kIOReturnSuccess;
         uint8_t uuid[kUuidBytes];
         return keybagUuid(uuid) ? AcmService().addPassphrase(request.context.data, uuid) : kAksError;
@@ -595,7 +597,7 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient)
 
-static UserStates *gAksUsers = nullptr;
+static UserStates *gAksUsers = nullptr;   // of the running service, for PianoFingerprint below
 
 class AppleKeyStore final : public IOService {
     OSDeclareDefaultStructors(AppleKeyStore)
@@ -656,14 +658,20 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleKeyStore, IOService)
 
-extern "C" IOReturn piano_aks_unlock_with_acm(uint32_t uid, const uint8_t acmHandle[16]) {
-    if (!gAksUsers || !uid || !acmHandle)
-        return kIOReturnBadArgument;
-    if (!acmHasCredential(acmHandle, kAcmBiometryMatched)) {
-        IOLog("AppleKeyStoreState: piano_aks_unlock_with_acm(uid=%u) refused: no BiometryMatched in ACM\n", uid);
-        return kIOReturnNotPermitted;
-    }
-    const IOReturn rc = gAksUsers->unlock(uid);
-    IOLog("AppleKeyStoreState: piano_aks_unlock_with_acm(uid=%u) -> 0x%x\n", uid, (unsigned)rc);
-    return rc;
+// For PianoFingerprint, which has the sensor's answer. KeyStoreFinger.h says what each does.
+extern "C" uint32_t piano_aks_finger_state(uint32_t uid) {
+    uint32_t misses = 0;
+    if (!gAksUsers || !isUser(uid)) return PIANO_AKS_FINGER_NEEDS_PASSWORD;
+    const bool allowed = gAksUsers->fingerAllowed(uid, misses);
+    return (gAksUsers->unlockedSinceBoot(uid) ? 0 : PIANO_AKS_FINGER_NEEDS_PASSWORD) |
+           (!allowed && misses >= kFingerMisses ? PIANO_AKS_FINGER_LOCKED_OUT : 0) | misses;
+}
+extern "C" uint32_t piano_aks_finger_missed(uint32_t uid) {
+    if (gAksUsers && isUser(uid)) gAksUsers->fingerMissed(uid);
+    return piano_aks_finger_state(uid);
+}
+extern "C" IOReturn piano_aks_finger_matched(uint32_t uid, bool screen, const uint8_t context[16]) {
+    if (!gAksUsers || !isUser(uid) || !context) return kIOReturnBadArgument;
+    if (!acmHasCredential(context, kAcmBiometryMatched) || !gAksUsers->fingerMatched(uid, screen)) return kIOReturnNotPermitted;
+    return screen ? gAksUsers->unlock(uid) : kIOReturnSuccess;
 }

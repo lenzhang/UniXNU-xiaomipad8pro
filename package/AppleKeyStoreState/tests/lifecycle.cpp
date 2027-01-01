@@ -263,6 +263,63 @@ void answers() {
     assert(secd.unwrap(0, blob) == kIOReturnError);
 }
 
+// The fingerprint driver's side (KeyStoreFinger.h): what a matched finger opens, and when only the password does.
+void finger() {
+    Service service;
+    Client login(service, gLoginWindow, 0), secd(service, gSecd, kAlice), plain(service, gPlain, kAlice), dialog(service, gPlain, kAlice);
+    MockCredentialManager &acm = gCredentialManager;
+    gSessionUid = kAlice;
+    const std::string matched = "a finger matched", typed = "a password typed", nothing = "nothing in there";
+    const auto bytes = [](const std::string &context) { return (const uint8_t *)context.data(); };
+    acm.contexts[matched] = {{3, ""}};
+    acm.contexts[typed] = {{1, ""}, {7, kAlicePassword}};
+    acm.contexts[nothing] = {};
+    constexpr uint32_t kPassword = PIANO_AKS_FINGER_NEEDS_PASSWORD, kOut = PIANO_AKS_FINGER_LOCKED_OUT;
+
+    // Before the first password of this start no finger opens anything, whoever asks.
+    assert(piano_aks_finger_state(kAlice) == kPassword && piano_aks_finger_matched(kAlice, true, bytes(matched)) == kDenied);
+    assert(login.unlock(-3, matched, 1) == kDenied && secd.state(-3) == 1 && service.announced().empty());
+    assert(login.unlock(-3, kAlicePassword) == kOK && piano_aks_finger_state(kAlice) == 0);
+    assert(login.call(8, {u64(-3)}) == kOK && secd.state(-3) == 5);
+
+    // After it: a context with a match is not enough by itself, the driver has to have reported the match, and for the screen.
+    assert(login.unlock(-3, matched, 1) == kDenied && piano_aks_finger_matched(kAlice, false, bytes(matched)) == kOK);
+    assert(login.unlock(-3, matched, 1) == kDenied && secd.state(-3) == 5);
+    for (const std::string &context : {typed, nothing}) assert(piano_aks_finger_matched(kAlice, true, bytes(context)) == kDenied);
+    assert(secd.state(-3) == 5 && piano_aks_finger_matched(kAlice, true, bytes(matched)) == kOK && secd.state(-3) == 4);
+    for (const std::string &context : {typed, nothing, matched + "x", std::string("short")}) assert(login.unlock(-3, context, 1) != kOK);
+    assert(login.unlock(-3, matched, 1) == kOK && login.unlock(-501, matched, 1) == kOK && login.unlock(-502, matched, 1) == kDenied);
+    assert(plain.unlock(-3, matched, 1) == kDenied);
+
+    // It ends with the next lock and after half a minute.
+    assert(login.call(32, {u64(-3)}) == kOK && login.unlock(-3, matched, 1) == kDenied && secd.state(-3) == 5);
+    assert(piano_aks_finger_matched(kAlice, true, bytes(matched)) == kOK);
+    pass(29);
+    assert(login.unlock(-3, matched, 1) == kOK);
+    pass(2, true);
+    assert(login.unlock(-3, matched, 1) == kDenied);
+
+    // Five wrong fingers in a row, then the password. A right one in between starts the count again.
+    for (uint32_t n = 1; n < 5; ++n) assert(piano_aks_finger_missed(kAlice) == n);
+    assert(piano_aks_finger_matched(kAlice, false, bytes(matched)) == kOK && piano_aks_finger_state(kAlice) == 0);
+    for (uint32_t n = 1; n < 5; ++n) assert(piano_aks_finger_missed(kAlice) == n);
+    assert(piano_aks_finger_missed(kAlice) == (kOut | 5) && piano_aks_finger_missed(kAlice) == (kOut | 5));
+    assert(piano_aks_finger_matched(kAlice, true, bytes(matched)) == kDenied && piano_aks_finger_matched(kAlice, false, bytes(matched)) == kDenied);
+    assert(dialog.verify(-3, "wrong") != kOK && piano_aks_finger_state(kAlice) == (kOut | 5));
+    assert(dialog.verify(-3, kAlicePassword) == kOK && piano_aks_finger_state(kAlice) == 0);
+    while (!(piano_aks_finger_missed(kAlice) & kOut)) {}
+    assert(login.call(32, {u64(-3)}) == kOK && login.unlock(-3, kAlicePassword) == kOK && piano_aks_finger_state(kAlice) == 0);
+
+    // Accounts are apart, and what is no account's number has nothing.
+    assert(piano_aks_finger_state(kBob) == kPassword && piano_aks_finger_missed(kBob) == (kPassword | 1) && piano_aks_finger_state(kAlice) == 0);
+    assert(piano_aks_finger_matched(kBob, true, bytes(matched)) == kDenied && secd.state(-502) != 4);
+    for (uint32_t uid : {0u, 88u, 0xffffffffu}) {
+        assert(piano_aks_finger_state(uid) == kPassword && piano_aks_finger_missed(uid) == kPassword);
+        assert(piano_aks_finger_matched(uid, true, bytes(matched)) == kIOReturnBadArgument);
+    }
+    acm.contexts.clear();
+}
+
 // aks_verify_password (42): is this the account's password. The dialogs send it inside a credential-manager context.
 void verify() {
     constexpr IOReturn kWrong = (IOReturn)0xe00002ce, kBad = kIOReturnBadArgument, kUnknown = kIOReturnNotFound;
@@ -421,7 +478,7 @@ int main(int argc, char **argv) {
         together();
     } else {
         const std::map<std::string, std::function<void()>> parts{{"interrupted", interruptedSave}, {"isolation", isolation}, {"records", records}, {"answers", answers},
-                                                                         {"verify", verify}};
+                                                                         {"verify", verify}, {"finger", finger}};
         parts.at(phase)();
     }
     assert(!gVolume.opened && !gAllocated && gCalls.empty());   // every file closed, every allocation, lock and timer returned
