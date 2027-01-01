@@ -434,7 +434,7 @@ class Protocol(Case):
         self.assertEqual((json.loads(sent[-1])['screen'], server.mode, calls), ('wifi', 'check-update', []))
         self.act(server, dict(action='wifi_connect', ssid='home', psk='right', proxy=''))
         self.assertTrue(seen.wait(5))
-        for _ in range(500):   # the answer is sent after `checking` is cleared
+        for _ in range(500):   # its answer comes after SEEN, and server.checking says nothing here
             shown = [line for line in map(self.check, list(sent)) if line['screen'] == 'welcome']
             if shown and shown[-1]['update_check']['state'] != 'checking':
                 break
@@ -755,11 +755,11 @@ class Protocol(Case):
             server.latest_release = flaky_latest
             self.act(server, dict(action='check_update'))
             self.assertTrue(done.wait(5))
-            for _ in range(200):
-                if server.checking is None:
+            for _ in range(500):   # its answer comes after DONE, and server.checking says nothing here
+                err_welcome = self.check(sent[-1])
+                if (err_welcome.get('update_check') or {}).get('state') != 'checking':
                     break
                 time.sleep(0.01)
-            err_welcome = self.check(sent[-1])
             self.assertEqual((err_welcome['screen'], err_welcome['update_check']['state']), ('welcome', 'error'))
 
             # 2) User taps "Change network or proxy" from that failed update check screen, sets proxy, and check reruns into confirm!
