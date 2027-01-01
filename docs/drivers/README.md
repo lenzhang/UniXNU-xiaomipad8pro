@@ -68,7 +68,7 @@ with Night Shift routing and native panel sleep off. Display, EFI memory, batter
   and [USB host2 integration and Phase U qualification](usb-host2-qualification.md).
 - **Background services.** [BTM1 27.3 background-item notification analysis](btm-background-items-analysis.md)
   (host analysis only; fix-image gate HOLD).
-- **Sensors and power.** [Auto-rotate](auto-rotate.md), [charging over the buck path](charging-buck-session.md),
+- **Sensors and power.** [Auto-rotate](auto-rotate.md), [Fingerprint & native Touch ID](fingerprint-touchid.md), [charging over the buck path](charging-buck-session.md),
   [charging compared with stock Android](charging-android-parity.md),
   [Android-reference brightness and CPU ceiling](android-reference-controls.md), [PMK8550 power-on history](pon-history.md) and
   [27.3 BH-2 powerd storage analysis](power-bh2-powerd-analysis.md) (storage fix-image gate HOLD).

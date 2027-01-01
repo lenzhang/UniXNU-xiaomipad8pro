@@ -2157,6 +2157,10 @@ extern "C" int native_ufs_rpmb_read (const uint8_t *request, void *answer, uint3
 {
   return hostRpmbRead (request, answer, frames) == kIOReturnSuccess ? 0 : -1;
 }
+extern "C" int native_ufs_rpmb_write (const uint8_t *frames, uint32_t frameCount, void *resultFrame)
+{
+  return hostRpmbWrite (frames, frameCount, resultFrame) == kIOReturnSuccess ? 0 : -1;
+}
 
 static struct sysctl_oid gRuntimeQueryOid;
 static int runtimeQuerySysctl (struct sysctl_oid *, void *, int, struct sysctl_req *req)

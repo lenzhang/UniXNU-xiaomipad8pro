@@ -119,6 +119,9 @@ same GPL-2.0-or-later terms.
   (`data/LICENSE`); the metadata files are the repository's own.
 - `third_party/irext/` stays MIT; the Flipper-IRDB artifacts stay
   CC0-1.0 (`tooling/ir/licences/ATTRIBUTION.md`).
+- `third_party/piano-goodix/` stays BSD-3-Clause / BSD-3-Clause-Clear
+  (`third_party/piano-goodix/LICENSE`, `BSD-3-Clause-Clear.txt`);
+  `third_party/qcbor/` stays BSD-3-Clause (`third_party/qcbor/LICENSE`).
 
 ## Vendored and derived directories
 
@@ -296,6 +299,8 @@ Every directory with an `UPSTREAM` provenance file:
 | `tooling/persist/slot_mark.py`, `test_slot_mark.py` | BSD-2-Clause-Patent | yzddmr6/onepluspad-2pro-macos `8ba1bacd308cd8c9f370867ffa0f331450a854c4` (`tools/installer/boot_slot.py`; the disk is an object, `boot_b` is on another LUN) |
 | `tooling/persist/boot_hook.py` | BSD-2-Clause-Patent | yzddmr6/onepluspad-2pro-macos `8ba1bacd308cd8c9f370867ffa0f331450a854c4` (`tools/boot-hook.py`; around `tooling/switch/pack-selector.py`) |
 | `third_party/irext/` | MIT | github.com/irext/core `471f9688a6639dab16b74c7be26e02a3dbd359b2` (verbatim copy, `LICENSE.txt` included) |
+| `third_party/piano-goodix/` | BSD-3-Clause; `piano-goodix-storage-protocol.h` BSD-3-Clause-Clear | github.com/FFT-infra/piano-fedora `fada1c9109d86dc38d6eeb522543ab0e2fb81dd2` (portable Goodix QTEE client library; small macOS transport/cancel hooks, original headers & licence texts kept) |
+| `third_party/qcbor/` | BSD-3-Clause | github.com/laurencelundblade/QCBOR `d38b27141766c17f1a2e85747277d5c9af578452` (v1.6.0 minimal `inc/qcbor/*.h` + 5 C sources, verbatim copy, `LICENSE` included) |
 | `tooling/benchmarks/piano-bench.c`, `FrameTraceAnalyze.h`, `metal/`, `tests/test_bench_host.c` | BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors | yzddmr6/onepluspad-2pro-macos `8ba1bacd308cd8c9f370867ffa0f331450a854c4` `userland/bench/` (`erhai-bench.c`, `FrameTraceAnalyze.h`, `metal/`, `tests/test_bench_host.c`); revisions `c10c805b390476d67ac9c52683b7edcd138527bd`, `a942b19cf1a02671626d09460aac2c570fc906dc`, `54e74a1701c963985996d5c29b119a047954f756`, `3be4fafee65f7db8028a54941e79cd1db28661ae`, `0af6ae3fe31cc3fbcfb8051e944fed0ece369783`, `3fe39c5969a990f0136e6fe93811991ce4d9c4d2`, `1fefaf04197a07622a42ac3e3e955639b56b1023`, `f4a63e25a1f74c6737e35157927f9704c860f547`, `e0bc42e5d4f822e2d81f49966401d737a5ec0e44`, `f56aed548fee299276106b0d89a51f53265ce8a3`, `5e4138b1a50a897345a591d7745ae6aef55839c7`. Names, Piano's CPU, battery and touch interfaces, display holds, the external display's counts and the hovering pen adapted. See `tooling/benchmarks/FRAME-TRACE.UPSTREAM`. |
 | `tooling/benchmarks/snapdragon-hackintosh/` | MIT, Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors | sqlsec/Snapdragon-Hackintosh `3563c007c6de461a9c6899f8e0ffe091dbd8e971`, verbatim as yzddmr6/onepluspad-2pro-macos `8ba1bacd308cd8c9f370867ffa0f331450a854c4` `userland/bench/snapdragon-hackintosh/` carries it; revisions `9e32954c97c470f9507f70a8c5d780c2af70adc0`, `fc83b45e7eafa1c785d87881a8370ae8b4d68cbd`. `LICENSE` and `ORIGIN.toml` included. |
 | `tooling/bootimg/darwinboot/` | BSD-2-Clause-Patent | UniXNU/DarwinBoot `8544957e04bdc43e2aac9243764ac16979f15c42` (`packed_ramdisk.py` verbatim) |

@@ -21,8 +21,9 @@ static constexpr uint32_t kRpmbFrame = 512;
 static constexpr uint32_t kRpmbMaxFrames = 64;
 static_assert (kRpmbMaxFrames * kRpmbFrame <= unsigned (kDataMax), "an RPMB answer fits the slot's data area");
 static bool gRpmbBusy = false;             // one request and its answer at a time: the unit has one result register
-static uint32_t gRpmbRefused = 0;          // requests that were not a read
+static uint32_t gRpmbRefused = 0;          // requests that were not allowed
 static uint32_t gRpmbReads = 0;
+static uint32_t gRpmbWrites = 0;
 
 static uint16_t rpmbRequestType (const uint8_t *frame) { return static_cast<uint16_t> ((uint16_t (frame[510]) << 8) | frame[511]); }
 static bool rpmbIsRead (const uint8_t *frame)
@@ -165,6 +166,67 @@ static IOReturn hostRpmbRead (const uint8_t *request, void *answer, uint32_t fra
   if (status == kIOReturnSuccess) {
     memcpy (answer, slot.data, frames * kRpmbFrame);
     __atomic_fetch_add (&gRpmbReads, 1, __ATOMIC_RELAXED);
+  }
+  rpmbEnd (slot, pooled);
+  return status;
+}
+
+// Single-shot SCSI command for authenticated write: never retry an AUTH_WRITE once issued.
+static IOReturn rpmbScsiOnce (const UfsSlot &slot, const uint8_t *cdb, unsigned cdbLength, unsigned direction, uint32_t bytes, uint8_t *key)
+{
+  uint64_t deadline = 0;
+  uint32_t ocs = 0xf, scsi = 0xffff;
+  *key = 0;
+  IOReturn status = hostScsiIssue (slot, kRpmbLun, cdb, cdbLength, direction, bytes, kRpmbTimeoutUs, &deadline, &scsi);
+  if (status == kIOReturnSuccess) status = hostAwait (slot, bytes, deadline, &ocs);
+  if (status == kIOReturnSuccess) status = rpmbAnswer (slot, &scsi, key);
+  return status;
+}
+
+// Scoped authenticated data write (0x0003) + RESULT_READ (0x0005) + 1-frame response.
+// Hard-refuses key programming (0x0001), config write, secure write protect, purge, or mixed frame types.
+static IOReturn hostRpmbWrite (const uint8_t *frames, uint32_t frameCount, void *resultFrame)
+{
+  if (!frames || !resultFrame || !frameCount || frameCount > kRpmbMaxFrames) return kIOReturnBadArgument;
+  const uint16_t addr0 = static_cast<uint16_t> ((uint16_t (frames[504]) << 8) | frames[505]);
+  for (uint32_t i = 0; i < frameCount; ++i) {
+    const uint8_t *f = frames + i * kRpmbFrame;
+    if (rpmbRequestType (f) != 0x0003u) {
+      __atomic_fetch_add (&gRpmbRefused, 1, __ATOMIC_RELAXED);
+      return kIOReturnBadArgument;
+    }
+    const uint16_t addr = static_cast<uint16_t> ((uint16_t (f[504]) << 8) | f[505]);
+    const uint16_t cnt = static_cast<uint16_t> ((uint16_t (f[506]) << 8) | f[507]);
+    if (addr != addr0 || cnt != frameCount || memcmp (f + 500, frames + 500, 4) != 0) {
+      __atomic_fetch_add (&gRpmbRefused, 1, __ATOMIC_RELAXED);
+      return kIOReturnBadArgument;
+    }
+  }
+  UfsSlot slot;
+  bool pooled = false;
+  IOReturn status = rpmbBegin (&slot, &pooled);
+  if (status != kIOReturnSuccess) return status;
+  const auto commandOnce = [&slot] (uint8_t opcode, unsigned direction, uint32_t bytes) {
+    const uint8_t cdb[12] = { opcode, 0xec, 0x00, 0x01, 0, 0, uint8_t (bytes >> 24), uint8_t (bytes >> 16), uint8_t (bytes >> 8),
+                              uint8_t (bytes), 0, 0 };
+    uint8_t key = 0;
+    return rpmbScsiOnce (slot, cdb, sizeof cdb, direction, bytes, &key);
+  };
+  status = rpmbReady (slot);
+  if (status == kIOReturnSuccess) {
+    memcpy (slot.data, frames, frameCount * kRpmbFrame);
+    status = commandOnce (0xb5, 1, frameCount * kRpmbFrame);
+  }
+  if (status == kIOReturnSuccess) {
+    memset (slot.data, 0, kRpmbFrame);
+    slot.data[510] = 0x00;
+    slot.data[511] = 0x05;  // RESULT_READ
+    status = commandOnce (0xb5, 1, kRpmbFrame);
+  }
+  if (status == kIOReturnSuccess) status = commandOnce (0xa2, 2, kRpmbFrame);
+  if (status == kIOReturnSuccess) {
+    memcpy (resultFrame, slot.data, kRpmbFrame);
+    __atomic_fetch_add (&gRpmbWrites, 1, __ATOMIC_RELAXED);
   }
   rpmbEnd (slot, pooled);
   return status;

@@ -310,8 +310,21 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         if ((count != 3 && count != 4) || args->scalarOutputCount != 0) return kIOReturnBadArgument;
         uint32_t uid = 0;
         if (!deviceUser(args->scalarInput[0], uid)) return kAksError;
-        // Only a Secure Enclave can ask the credential manager whether a context holds the password.
-        if (count == 4 && args->scalarInput[3]) return kIOReturnNotPermitted;
+        // When scalarInput[3] != 0, loginwindow passed a 16-byte ACM externalized context (Touch ID / LA screen unlock).
+        // Verify directly with AppleCredentialManager that the context holds a genuine BiometryMatched or PasscodeValidated credential.
+        if (count == 4 && args->scalarInput[3]) {
+            Secret ctxHandle;
+            const IOReturn hrc = ctxHandle.read(args->scalarInput[1], args->scalarInput[2], kAcmHandleBytes);
+            if (hrc != kIOReturnSuccess || ctxHandle.length() != kAcmHandleBytes)
+                return kIOReturnNotPermitted;
+            if (acmHasCredential(ctxHandle.bytes(), kAcmBiometryMatched) ||
+                acmHasCredential(ctxHandle.bytes(), kAcmPassphrase)) {
+                IOLog("AppleKeyStoreState: unlockDevice(uid=%u) approved via ACM biometry/passphrase credential\n", uid);
+                return fUsers->unlock(uid);
+            }
+            IOLog("AppleKeyStoreState: unlockDevice(uid=%u) refused: ACM context lacks verified credential\n", uid);
+            return kIOReturnNotPermitted;
+        }
         Secret password;
         const IOReturn rc = password.read(args->scalarInput[1], args->scalarInput[2], kMaxSecretBytes);
         if (rc != kIOReturnSuccess) return rc;
@@ -582,6 +595,8 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient)
 
+static UserStates *gAksUsers = nullptr;
+
 class AppleKeyStore final : public IOService {
     OSDeclareDefaultStructors(AppleKeyStore)
     UserStates fUsers;
@@ -589,6 +604,7 @@ class AppleKeyStore final : public IOService {
     IOLock *fConfigLock = nullptr;
 
     void destroy() {
+        if (gAksUsers == &fUsers) gAksUsers = nullptr;
         fUsers.destroy();
         fSecret.destroy();
         if (fConfigLock) { IOLockFree(fConfigLock); fConfigLock = nullptr; }
@@ -627,6 +643,7 @@ public:
             IOService::stop(provider);
             return false;
         }
+        gAksUsers = &fUsers;
         registerService();
         return true;
     }
@@ -638,3 +655,15 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(AppleKeyStore, IOService)
+
+extern "C" IOReturn piano_aks_unlock_with_acm(uint32_t uid, const uint8_t acmHandle[16]) {
+    if (!gAksUsers || !uid || !acmHandle)
+        return kIOReturnBadArgument;
+    if (!acmHasCredential(acmHandle, kAcmBiometryMatched)) {
+        IOLog("AppleKeyStoreState: piano_aks_unlock_with_acm(uid=%u) refused: no BiometryMatched in ACM\n", uid);
+        return kIOReturnNotPermitted;
+    }
+    const IOReturn rc = gAksUsers->unlock(uid);
+    IOLog("AppleKeyStoreState: piano_aks_unlock_with_acm(uid=%u) -> 0x%x\n", uid, (unsigned)rc);
+    return rc;
+}
