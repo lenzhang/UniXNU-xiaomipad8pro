@@ -114,7 +114,10 @@ for source in args.sources:
             index += 1
         elif value == '-Xclang' and arguments[index + 1].startswith('-W'):
             index += 1
-        elif value not in ('-MD', '-MMD', '-MP', '-g') and not value.startswith('-W'):
+        elif value == '-D' and arguments[index + 1] == 'BUILT_LTO=1':
+            index += 1
+        # -flto: the kernel's own files are merged at its link (native-make.sh), a kext or a platform library is machine code.
+        elif value not in ('-MD', '-MMD', '-MP', '-g') and not value.startswith(('-W', '-flto')):
             command.append(value)
         index += 1
     for include in args.includes:

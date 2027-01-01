@@ -29,6 +29,10 @@ owner="-DXNU_NATIVE_RAM_BLOCK=1 -DXNU_OWNER_DATA_MOUNT=1 -DXNU_OWNER_CACHE_MOUNT
 warnings="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"
 warnings+=" ${K27_BUILD_WARNING_FLAGS:-}"
 cflags="$warnings -DXNU_VM_GUEST=0 -DXNU_NATIVE_CS_HASH_CACHE=1 $owner -DXNU_ARM_DT_PLATFORM=1 -DXNU_ARMCPU=1 -DXNU_NATIVE_PAN=1 -DXNU_SOURCE_CORECRYPTO14=0 -DXNU_NATIVE_TRUST_CACHE=1"
+# The kernel's own files are merged at the link, so that small functions of one file are built into their callers in another.
+# Xcode's linker does that first step (ld64 here is built without it) and gets none of the other flags, so the platform is
+# named again. All global symbols stay (the empty LDFLAGS_KERNEL_STRIP_LTO below): kexts bind to them by name.
+lto="-miphoneos-version-min=26.0 -Wl,-mllvm,-inline-threshold=50"
 # The link address (k27 0142: the bottom of the kernel window) is tooling/kc/kc_layout.py's LINK_BASE; the layout's
 # -segaddr list is absolute and planned at the same base.
 segments=$(bash "$layout")
@@ -38,7 +42,7 @@ make -C "$xnu" build SDKROOT=iphoneos ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=BCM2837
   DEPLOYMENT_TARGET_FLAGS="-miphoneos-version-min=26.0 -DXNU_TARGET_OS_OSX" \
   DEPLOYMENT_LINKER_FLAGS="-Wl,-ios_version_min,26.0" \
   RC_DARWIN_KERNEL_VERSION=27.0.0 RC_ProjectSourceVersion=12377.121.6 \
-  BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR="${K27_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-10}" \
+  BUILD_LTO=1 LDFLAGS_KERNEL_LTO="$lto" LDFLAGS_KERNEL_STRIP_LTO= BOUND_CHECKS=0 BUILD_WERROR="${K27_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-10}" \
   KDKROOT="$kdk" CFLAGS_EXTRA="$cflags" LD_KERNEL_ARCHIVES="$ld" XNU_EXTERNAL_KERNEL_ARCHIVES="$archives" CCACHE="$piano_ccache" \
   "pe_init.o_CFLAGS_ADD=-DXNU_DT_PANIC_REGION=1" "start.o_SFLAGS_ADD=-DXNU_NATIVE_ARCH_TIMER=1" \
   "copyio.o_CFLAGS_ADD=-march=armv8.1-a" "pcb.o_CFLAGS_ADD=-march=armv8.1-a" "platform_tests.o_CFLAGS_ADD=-march=armv8.1-a" \

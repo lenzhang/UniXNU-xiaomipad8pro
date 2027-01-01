@@ -121,6 +121,7 @@ POSSIBILITY OF SUCH DAMAGE.
   - 0233: `0034-parent-and-child-copy-pages-without-sleeping.patch`; a page in the laundry is excluded as well.
   - 0234: `0027-the-accounts-of-time-without-atomic-instructions.patch`; the reader's fence is ours.
   - 0235: `0024-the-other-cores-are-told-only-what-they-need.patch`; changed for entries that already have the rights and for contiguous runs.
+  - The merge of the kernel's files at the link (`tooling/kernel/native-make.sh`) follows its `kernel/build-xnu-x1e.sh` (two linker options, no text taken).
 
 yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
 
