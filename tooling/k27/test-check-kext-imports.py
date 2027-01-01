@@ -112,6 +112,25 @@ class TestKextImports(unittest.TestCase):
                 self.assertEqual(plain.stderr.encode(), fileset.stderr.encode())
                 self.assertEqual(plain.returncode, fileset.returncode)
 
+    def test_own_class_registration_is_refused(self):
+        # W-569: a kext that calls preModLoad/postModLoad itself takes the two class locks in the wrong order, kernel export or not.
+        names = ['__ZN11OSMetaClass10preModLoadEPKc', '__ZN11OSMetaClass11postModLoadEPv']
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / 'kernel.macho').write_bytes(plain_kernel(['_from_fileset', *names]))
+            (root / 'late.o').write_bytes(object_file(names))
+            (root / 'late.json').write_text(json.dumps([str(root / 'late.o')]))
+            (root / 'manifest.json').write_text(json.dumps([{'name': 'Late', 'objects': [str(root / 'late.o')]}]))
+            one = self.check(root / 'kernel.macho', root / 'late.json')
+            self.assertEqual(one.returncode, 1, one.stdout)
+            self.assertIn('0 unresolved', one.stdout)
+            every = subprocess.run([sys.executable, str(TOOL), '--manifest', str(root / 'manifest.json'),
+                                    '--kernel', str(root / 'kernel.macho')], capture_output=True, text=True, check=False)
+            self.assertEqual(every.returncode, 1, every.stdout)
+            for name in names:
+                self.assertIn(f'  refused {name} (in late.o)', one.stdout)
+                self.assertIn(f'  Late: refused {name} (in late.o)', every.stdout)
+
     def compile_fixture(self, root, source):
         clangxx = shutil.which('clang++') or shutil.which('c++')
         if not clangxx:

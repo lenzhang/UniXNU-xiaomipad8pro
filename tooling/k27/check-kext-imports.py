@@ -10,6 +10,7 @@ A symbol is resolved by the KC builder (tooling/kc/kc-build.py) from the kernel'
 symbol, local or external, if its name is unique), the exports of the kept kexts the descriptor lists as libraries, and the natives
 linked before. This check covers the kernel and the objects themselves; imports of IOGraphicsFamily's classes (IOAccelerator, the
 default --library-prefix) are listed as library imports for the KC link to resolve. Exit 1 when anything else is missing.
+Every mode also refuses a kext that registers classes by itself (REFUSED below), which can hang a start of macOS for good.
 
 --collection is the fast whole-collection cross-kext check: for every kext in configs/k27-native-kexts.txt it builds the kext's
 arm64e objects by reusing its tooling/k27/build-native-*.sh object step (host tests skipped), then fails when an undefined symbol
@@ -40,6 +41,9 @@ N_STAB, N_TYPE, N_EXT, N_SECT, N_UNDF = 0xe0, 0x0e, 0x01, 0x0e, 0x00
 MH_FILESET, LC_SYMTAB, LC_FILESET_ENTRY = 12, 2, 0x80000035
 DEFAULT_LIBRARY_PREFIXES = ('__ZN13IOAccelerator', '__ZTV13IOAccelerator',
                              '__ZNK13IOAccelerator', '__ZN13IOAccelerator10gMetaClassE')
+# OSMetaClass::preModLoad .. postModLoad keep the stalled-classes lock while they wait for sKextLock; a kext load takes the two the
+# other way round. A kext that calls them while another loads hangs both, and with them every later kext and mount (W-569).
+REFUSED = ('__ZN11OSMetaClass10preModLoadEPKc', '__ZN11OSMetaClass11postModLoadEPv')
 PIANO = Path(__file__).resolve().parents[2]
 
 
@@ -83,6 +87,12 @@ def load_objects(paths):
             elif n_type & N_TYPE == N_UNDF and n_type & N_EXT and not n_value:
                 undefined.setdefault(name, set()).add(path.name)
     return defined, undefined, defined_in, weak_in
+
+
+def refused_imports(kext, undefined):
+    """The lines for the imports no kext may have; prefix kext with its separator, '' for a single kext."""
+    return [f'  {kext}refused {name} (in {", ".join(sorted(undefined[name]))}): classes register with the kext\'s own module start'
+            for name in REFUSED if name in undefined]
 
 
 def kernel_symbols(path):
@@ -476,15 +486,19 @@ def analyze(records, kernel_syms):
                 allowed += 1
             else:
                 failures.append((name, symbol, sorted(importing), owners))
-    return names, allowed, failures, defined_in
+    refused = [line for name in names for line in refused_imports(name + ': ', undefined[name])]
+    return names, allowed, failures, defined_in, refused
 
 
 def report(records, kernel_syms, label):
-    names, allowed, failures, defined_in = analyze(records, kernel_syms)
+    names, allowed, failures, defined_in, refused = analyze(records, kernel_syms)
+    if refused:
+        print(f'check-kext-imports: {label}: {len(refused)} refused imports')
+        print('\n'.join(refused))
     if not failures:
         print(f'check-kext-imports: {label}: {len(names)} kexts, {allowed} allowed cross-kext imports, '
               f'0 unresolved cross-kext imports')
-        return 0
+        return 1 if refused else 0
     pretty = demangle([row[1] for row in failures])
     print(f'check-kext-imports: {label}: {len(names)} kexts, {allowed} allowed cross-kext imports, '
           f'{len(failures)} unresolved cross-kext imports')
@@ -576,7 +590,10 @@ def main():
           f'({", ".join(library) if library else "none"}), {len(missing)} unresolved')
     for name in missing:
         print(f'  unresolved {name} (in {", ".join(sorted(undefined[name]))})')
-    return 1 if missing else 0
+    refused = refused_imports('', undefined)
+    for line in refused:
+        print(line)
+    return 1 if missing or refused else 0
 
 
 if __name__ == '__main__':
