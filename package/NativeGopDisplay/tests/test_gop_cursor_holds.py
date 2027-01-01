@@ -16,6 +16,8 @@ methods = (
     "gophold::Verdict NativeGopDisplay::holdDefers(",
     "NativeGopDisplay::SwapDrain __attribute__((noinline)) NativeGopDisplay::drainSwaps_gated(",
     "void NativeGopDisplay::admitProgrammed(",
+    "uint64_t NativeGopDisplay::shownPeriodNs(",
+    "void NativeGopDisplay::stageFrameInfo_gated(",
     "bool NativeGopDisplay::completeInFlight(",
     "void NativeGopDisplay::discardInFlight(",
     "void NativeGopDisplay::finishRequest(",

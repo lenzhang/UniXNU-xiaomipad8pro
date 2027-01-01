@@ -300,6 +300,7 @@ struct DpuModel {   // PianoDpu's DMA4 answer: a flush per shown request, a move
 
 struct NativeGopDisplay {
   struct SwapState {
+    uint64_t dpLatch = 0;
     pianodpu::flip::UbwcRequest compressed{};
     uint64_t compressedShown = 0;
     bool frameHeld = false;

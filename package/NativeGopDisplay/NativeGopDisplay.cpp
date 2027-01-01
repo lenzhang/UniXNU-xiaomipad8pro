@@ -601,6 +601,8 @@ private:
     __attribute__((noinline)) bool copyStats(const gopcompose::Plan &, uint64_t began,
                                             uint64_t width, uint64_t height, bool haveBase, bool first, bool thumb, bool refresh);
     void noteJobFence(const Job &, bool covered);
+    uint64_t shownPeriodNs() const;
+    void stageFrameInfo_gated(uint32_t swapID, uint64_t latch, uint64_t absoluteLatch);
     bool runJob(const Job &, bool retired, bool covered, bool *flipped, bool *shown);
     gopgpu::Frame gpuCopySource(IOSurface *);
     bool overlayOf(IOSurface *, int32_t x, int32_t y, gopcompose::Overlay *, const gopcompose::CursorGeometry & = {});
@@ -1196,6 +1198,7 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
         uint64_t taken = 0, idle = 0, lt2 = 0;
         unsigned left = 0;
     } completionVbl;
+    uint64_t dpLatch = 0;   // the USB-C display's waiting swap: when the output latched its picture, 0 not (under fCopyLock)
     Job refresh, programmed, queued;
     gopcompose::ScanoutSource sources[2] = {}; // work-loop state for unchanged layers
     gopcompose::VideoInput underlay[gopcompose::kLayers];
@@ -2833,13 +2836,14 @@ bool NativeGopDisplay::start_hardware()
         fFrameInfoPhaseUs = phaseUs;
         fFrameInfoSend = send;
         const bool on = gopframeinfo::enabled(frameInfo, NATIVE_GOP_IOMFB_ABI, !fExternal, fDpuModeHz, fRefreshHz, fRefreshContract,
-                                              fFlipMode, fDefer == gopcompose::kDeferAlways, fPairRequested && !fBuiltin);
+                                              fFlipMode, fDefer == gopcompose::kDeferAlways, fPairRequested && !fBuiltin) ||
+                        gopframeinfo::enabledExternal(frameInfo, NATIVE_GOP_IOMFB_ABI, fPhysical, fDefer == gopcompose::kDeferAlways);
         fFrameInfoMode = on ? frameInfo : static_cast<unsigned>(gopframeinfo::kOff);
         if (frameInfo)
             GOPLOG("frame info: native-gop-display-frame-info=%u: %s (five classic frame-info keys; each new-surface "
                    "flip reports its latch on the %s clock, moved by machdep.native_gop_frame_info_phase_us=%d; "
                    "machdep.native_gop_frame_info_send=%u, 0: no time sent, the heartbeat free-runs)\n", frameInfo,
-                   on ? "on" : "off: needs the 27.3 layout, 120 Hz panel scanout and completion at the latch",
+                   on ? "on" : "off: needs the 27.3 layout, a display that scans out at 120 Hz at the start or on USB-C, and completion at the latch",
                    frameInfo == gopframeinfo::kAbsolute ? "absolute" : "continuous", phaseUs, send);
     }
     if (fNativeModes)
@@ -3364,6 +3368,13 @@ bool NativeGopDisplay::runDpJob(const Job &job, bool retired, bool covered)
                                                           nullptr, nullptr);
         shown = status == kIOReturnSuccess && r.flip.result == kPianoDpuFlipShown;
         paused = status == kIOReturnSuccess && r.flip.result == kPianoDpuFlipPaused;
+        if (shown) {
+            // The vsync that took it, while this display's client has one: less than a refresh ago.
+            const uint64_t vsync = __atomic_load_n(&fTimedVblankStamp, __ATOMIC_ACQUIRE);
+            if (r.flip.flushMask && vsync && mach_absolute_time() - vsync < refreshAbsoluteTime(goprefresh::periodNs(fRefreshHz)))
+                r.flip.latchTimeAbs = vsync;
+            recordLatch(r.flip, !r.keepBase);
+        }
         static unsigned refusals;
         if (!shown && !paused && refusals++ < 8)
             GOPLOG("the output refused a frame (%#x, %s): %llux%llu row %llu format %#x%s; tried again at the next vsync\n", status,
@@ -6161,7 +6172,11 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
         }
         IOLockLock(display->fCopyLock);
         display->fWaitSerial = 0;
+        const uint64_t latch = display->fSwapTimeline->dpLatch;
+        display->fSwapTimeline->dpLatch = 0;
         IOLockUnlock(display->fCopyLock);
+        if (swap && display->fFrameInfoMode)
+            display->stageFrameInfo_gated(at<uint32_t>(swap, kSwapID), latch, 0);
         display->finishWaitingSwap(true);
         display->swap_begin_gated();
         return;
@@ -6173,6 +6188,20 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
     display->swap_begin_gated();
     if (display->fJobDone && gopgpu::needsRepair(display->fScanoutMap, false))
         display->fJobDone->interruptOccurred(nullptr, nullptr, 0);
+}
+
+// What notify_swap_done_gated reports for the swap that completes next. latch: 0 when its picture was not flipped.
+void NativeGopDisplay::stageFrameInfo_gated(uint32_t swapID, uint64_t latch, uint64_t absoluteLatch)
+{
+    uint64_t period = 0, micro = 0;
+    nanoseconds_to_absolutetime(shownPeriodNs(), &period);
+    nanoseconds_to_absolutetime(1000, &micro);
+    const int32_t phaseUs = gopframeinfo::ratePhaseUs(__atomic_load_n(&fFrameInfoPhaseUs, __ATOMIC_ACQUIRE), fRefreshHz);
+    const int64_t phase = int64_t(phaseUs) * int64_t(micro ? micro : 1);
+    const bool send = __atomic_load_n(&fFrameInfoSend, __ATOMIC_ACQUIRE) != 0;
+    if (!send && latch)
+        ++fFrameInfoStats.held;
+    fFrameInfoPending = {swapID, gopframeinfo::reported(send, latch, period, phase), absoluteLatch, period};
 }
 
 // Return requests in PROGRAM order except independently latched cursor moves. A reader may span several worker
@@ -6202,17 +6231,8 @@ bool NativeGopDisplay::completeInFlight()
         fDeferNs += waited;
         if (waited > fDeferMaxNs)
             fDeferMaxNs = waited;
-        if (fFrameInfoMode) {
-            uint64_t period = 0, micro = 0;
-            nanoseconds_to_absolutetime(goprefresh::periodNs(fRefreshHz), &period);
-            nanoseconds_to_absolutetime(1000, &micro);
-            const int32_t phaseUs = gopframeinfo::ratePhaseUs(__atomic_load_n(&fFrameInfoPhaseUs, __ATOMIC_ACQUIRE), fRefreshHz);
-            const int64_t phase = int64_t(phaseUs) * int64_t(micro ? micro : 1);
-            const bool send = __atomic_load_n(&fFrameInfoSend, __ATOMIC_ACQUIRE) != 0;
-            if (!send && e.result.time)
-                ++fFrameInfoStats.held;
-            fFrameInfoPending = {e.id, gopframeinfo::reported(send, e.result.time, period, phase), e.result.absolute, period};
-        }
+        if (fFrameInfoMode)
+            stageFrameInfo_gated(e.id, e.result.time, e.result.absolute);
         if (!fFrameInfoMode && fRelbufInfo)
             fFrameInfoPending = {e.id, 0, e.result.absolute};
         traceComplete(e.info, e.result.trace);
@@ -6669,6 +6689,13 @@ bool NativeGopDisplay::cursorCanOutliveBase(const Job &job)
     const bool sameGlyph = fSwapTimeline->cursorHoldImage.surface == job.overlay;
     IOLockUnlock(fCopyLock);
     return sameGlyph;
+}
+
+// How long the display shows one picture: a USB-C display's rate is not a whole number (59.94 Hz).
+uint64_t NativeGopDisplay::shownPeriodNs() const
+{
+    const uint32_t refresh = fPhysical ? fDpMode.mode.refresh16_16 : 0;
+    return refresh ? (1000000000ull << 16) / refresh : goprefresh::periodNs(fRefreshHz);
 }
 
 // Only after the DPU accepted the transaction. A polling completion has
@@ -8305,6 +8332,8 @@ void NativeGopDisplay::copyLoop()
         const bool wakeSwap = gopcompose::finishJob(fBusy, &done, fWaitSerial);
         const bool signal = fPhysical ? wakeSwap : !fSwapTimeline->flight.empty();
         fDoneSerial = done;
+        if (fPhysical && wakeSwap)
+            fSwapTimeline->dpLatch = flipped ? fFrameInfoFlipTime : 0;
         const bool observed = fPhysical ? flipped : (job.onlyCursorPosition() || shown);
         if (!fPhysical && signal)
             fSwapTimeline->flight.finish(done, {observed, flipped ? fFrameInfoFlipTime : 0,
@@ -10489,15 +10518,15 @@ IOReturn NativeGopDisplay::supported_frame_info(unsigned int index, unsigned int
 #if NATIVE_GOP_IOMFB_ABI == 2
 bool NativeGopDisplay::finfo_support_io_shared_queue()
 {
-    // This driver only builds classic OSAsyncReference64 packets. The family must initialise that reference for every internal mode.
-    return fExternal && IOMobileFramebufferLegacy::finfo_support_io_shared_queue();
+    // This driver only builds classic OSAsyncReference64 packets. The family must initialise that reference for the displays that send them.
+    return fExternal && !fFrameInfoMode && IOMobileFramebufferLegacy::finfo_support_io_shared_queue();
 }
 #endif
 IOReturn NativeGopDisplay::factory_portal(void *, task *) {return kIOReturnUnsupported;}
 IOReturn NativeGopDisplay::executeFactoryConfigurations_gated() {return kIOReturnUnsupported;}
 IOReturn NativeGopDisplay::set_frame_info_notification_state_gated(IOMFBNotifyRequest *request, bool enable)
 {
-    if (!fExternal && request) {
+    if ((!fExternal || fFrameInfoMode) && request) {
         at<uint64_t>(request, kNotifyLastTime) = 0;
         if (fRelbufInfo && !enable)
             at<uint32_t>(request, kNotifyMask) = 0;

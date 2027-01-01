@@ -56,6 +56,12 @@ constexpr bool enabled(uint32_t mode, unsigned abi, bool internal, uint32_t mode
     return mode != kOff && validMode(mode) && abi == 2 && internal && modeHz == 120 && publishedHz == 120 && contract && flip &&
            deferred && !hardwarePair;
 }
+// The USB-C display, at its own rate: each of its pictures is WindowServer's surface, and its swap completes once the output latched it
+// (NativeGopDisplay runDpJob). Without this its updates are spaced by the plugin's 1/120 s, whatever the display's rate (W-511).
+constexpr bool enabledExternal(uint32_t mode, unsigned abi, bool physical, bool deferred)
+{
+    return mode != kOff && validMode(mode) && abi == 2 && physical && deferred;
+}
 constexpr uint32_t kTags = (1u << kCount) - 1;
 
 // Selector 74 (supported_frame_info): the count, and the name at index.

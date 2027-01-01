@@ -143,6 +143,9 @@ struct NativeGopDisplay {
   static void traceComplete(unsigned, uint64_t) {}
   void admitProgrammed(IOMFBSwapIORequest *, const LayerChange &);
   bool completeInFlight();
+  struct { struct { uint32_t refresh16_16 = 0; } mode; } fDpMode;
+  uint64_t shownPeriodNs() const;
+  void stageFrameInfo_gated(uint32_t, uint64_t, uint64_t);
   void discardInFlight();
   void finishRequest(IOMFBSwapIORequest *, bool);
   void swap_complete_gated() { assert(false); }

@@ -741,6 +741,11 @@ void testFrameInfoNotifications()
   assert(!d.finfo_support_io_shared_queue());
   d.fExternal = true;
   assert(d.finfo_support_io_shared_queue());
+  d.fFrameInfoMode = gopframeinfo::kContinuous;   // the USB-C display sends the same packets (W-511)
+  assert(!d.finfo_support_io_shared_queue());
+  at<uint64_t>(&subscriber, kNotifyLastTime) = 300;
+  assert(d.set_frame_info_notification_state_gated(&subscriber, true) == kIOReturnSuccess && !at<uint64_t>(&subscriber, kNotifyLastTime));
+  d.fFrameInfoMode = gopframeinfo::kOff;
 }
 
 void testCursorLayerPolicy()
@@ -925,8 +930,12 @@ void testGpliteFollowsLayers()
     cursorPlaneAvailable = i != 3;
     d.fFlipMode = i != 4;
     d.notReady = i == 5 ? 80 : 0;
+    frameInfoArg = gopframeinfo::kContinuous;
     assert(d.start(&nub) && d.registered && why[i]);
     assert(bool(d.fSwapTimeline->dpHeadEvent) == d.fPhysical);
+    // The USB-C display has the frame-info schema from its start, before anything is plugged in; the rehearsal display has no scanout (W-511).
+    if (d.fExternal) assert(d.registeredFrameInfoMode == (d.fPhysical ? gopframeinfo::kContinuous : gopframeinfo::kOff));
+    frameInfoArg = gopframeinfo::kOff;
     assert(d.fMaxLayers == 1 && d.maxLayers == 1 && d.fFirmwareMode == (i == 5));
     assert(!d.gplite && d.gplitePublications == 0 && d.gpliteRemovals == 0 && why[i]);
   }

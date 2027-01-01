@@ -10,6 +10,7 @@
 #include "../GopDirectScanout.h"
 #include "../GopDpHead.h"
 #include "../GopFence.h"
+#include "../GopFrameInfo.h"
 #include "../GopLayerRoles.h"
 #include "../GopSwapAccounting.h"
 #include "../GopTimedPresent.h"
@@ -31,6 +32,8 @@ using IOReturn = int32_t;
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnOffline = -1, kIOReturnNotReady = -2, kIOReturnBusy = -3;
 static uint64_t nowAbs = 1000000000;
 static uint64_t mach_absolute_time() { return nowAbs; }
+constexpr uint64_t kAsleepAbs = 5000;   // the continuous clock is ahead by the time asleep
+static uint64_t mach_continuous_time() { return nowAbs + kAsleepAbs; }
 static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *v) { *v = n; }
 static uint64_t refreshAbsoluteTime(uint64_t n) { return n; }
 namespace goprefresh { static uint64_t periodNs(unsigned hz) { return 1000000000u / hz; } }
@@ -92,9 +95,9 @@ static uint64_t ioSurfaceHeight(const IOSurface *s) { return s->height; }
 struct IOMFBSwapIORequest : OSObject {
   gopcompose::SwapLayers layers;
   bool ready = true;
-  uint32_t fence = 0;
+  uint32_t fence = 0, id = 0;
 };
-constexpr unsigned kCurrentSwap = 1, kSwapQueueFirst = 2, kSwapQueueLast = 3, kSwapNext = 4, kSwapPrev = 5;
+constexpr unsigned kCurrentSwap = 1, kSwapQueueFirst = 2, kSwapQueueLast = 3, kSwapNext = 4, kSwapPrev = 5, kSwapID = 6;
 template <class T> T &at(const void *object, unsigned offset)
 {
   static std::map<std::pair<const void *, unsigned>, uint64_t> words;
@@ -123,6 +126,9 @@ struct IOService : OSObject {
   std::vector<const void *> latched;             // each new picture
   const void *picture = nullptr, *glyph = nullptr;
   int32_t x = 0, y = 0;
+  uint64_t latchAfter = 0;     // this long after the request the vsync takes it, and the worker hears of it 40 later
+  bool sameRegisters = false;   // the output has the picture already: nothing is flushed
+  uint64_t *vsyncStamp = nullptr;
   unsigned refuseFrames = 0;   // the next ones, as a full window table or a latch timeout does
   void (*during)(NativeGopDisplay &) = nullptr;   // while the worker is inside the call
   NativeGopDisplay *display = nullptr;
@@ -154,13 +160,14 @@ struct IOService : OSObject {
     powers.push_back(r.on);
     return powerStatus;
   }
-  IOReturn callPlatformFunction(const OSSymbol *name, bool, void *p1, void *p2, void *, void *)
+  IOReturn callPlatformFunction(const OSSymbol *name, bool, void *p1, void *p2, void *p3, void *)
   {
     if (!strcmp(name->name, kPianoDpuVblankFunction)) {
       auto &r = *static_cast<PianoDpuVblankRequest *>(p1);
       REQUIRE(r.size == sizeof r && r.version == kPianoDpuVblankVersion && r.mask == kPianoDpuVsyncIntf0);
       r.outLive = vsyncLive && head.generation && !head.dark;
       armed = r.arm && r.outLive;
+      vsyncStamp = armed ? static_cast<uint64_t *>(p3) : nullptr;
       return kIOReturnSuccess;
     }
     REQUIRE(!strcmp(name->name, kPianoDpuFlipFunction) && reinterpret_cast<uintptr_t>(p2) == kPianoDpuFlipExternal);
@@ -176,6 +183,7 @@ struct NativeGopDisplay : OSObject {
     gopaccount::Accounting accounting;
     PianoDpuExternalRequest external;
     unsigned dpQuiet = 0;
+    uint64_t dpLatch = 0;
     pianodpd::Request dpHeadQuery, dpHeadConfirm;
     pianodpd::HeadMode dpHeadModes[pianodp::kMaxExternalTimingModes]{};
     struct { pianodpd::HeadMode list[pianodp::kMaxExternalTimingModes]{}; uint32_t count = 0, nativeIndex = 0; uint16_t nativeWidth = 0, nativeHeight = 0; } dpModes;
@@ -219,6 +227,14 @@ struct NativeGopDisplay : OSObject {
   uint64_t fDpGeneration = 0, fWaitSerial = 0, fDoneSerial = 0, fFrames = 0, fDropped = 0, fRetries = 0, fFlips = 0, fVBLDue = 0,
            fTimedVblankStamp = 0, fTimedPeriod = 0, fTimedHorizon = 0, fVblankIrqTicks = 0, fTickRuns = 0, fCopyRequestTime = 0;
   uint64_t gIdleVblankIrqs = 0;
+  uint32_t fFrameInfoMode = gopframeinfo::kContinuous, fFrameInfoSend = 1;
+  int32_t fFrameInfoPhaseUs = 0;
+  uint64_t fFrameInfoFlipTime = 0, fRelbufInfoLatch = 0;
+  bool fRelbufInfo = false;
+  gopframeinfo::Pending fFrameInfoPending;
+  gopframeinfo::Stats fFrameInfoStats;
+  struct Told { uint32_t swap; uint64_t time, period; };
+  std::vector<Told> told;   // what notify_swap_done_gated has for WindowServer, one for each swap completed
   void *fGpu = nullptr;
   struct { void clear() {} } fTickets;
 
@@ -277,6 +293,9 @@ struct NativeGopDisplay : OSObject {
     auto *&current = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
     REQUIRE(current);
     completed.push_back(current);
+    uint64_t period = 0;
+    const uint64_t time = fFrameInfoPending.take(current->id, nullptr, &period);
+    told.push_back({current->id, time, period});
     current = nullptr;
   }
   void finishRequest(IOMFBSwapIORequest *swap, bool complete)
@@ -297,6 +316,7 @@ struct NativeGopDisplay : OSObject {
     auto **first = &at<IOMFBSwapIORequest *>(this, kSwapQueueFirst);
     auto **&last = at<IOMFBSwapIORequest **>(this, kSwapQueueLast);
     if (!last) last = first;
+    at<uint32_t>(&swap, kSwapID) = swap.id;
     at<IOMFBSwapIORequest *>(&swap, kSwapNext) = nullptr;
     *last = &swap;
     last = &at<IOMFBSwapIORequest *>(&swap, kSwapNext);
@@ -334,7 +354,9 @@ struct NativeGopDisplay : OSObject {
     fBusy = fSlot.job;
     fSlot = {};
     const bool retired = !fBusy.fenced || gpuRetired(fBusy.fence);
-    runDpJob(fBusy, retired, fBusy.fenced && retired);
+    fFrameInfoFlipTime = 0;
+    const bool flipped = runDpJob(fBusy, retired, fBusy.fenced && retired);
+    if (fBusy.serial >= fWaitSerial) state.dpLatch = flipped ? fFrameInfoFlipTime : 0;
     fDoneSerial = fBusy.serial;
     releaseJob(fBusy);
     fBusy = {};
@@ -377,6 +399,9 @@ struct NativeGopDisplay : OSObject {
   void queueRefresh(const Job &, bool = false);
   void queueRetry();
   void noteJobFence(const Job &, bool);
+  void recordLatch(const PianoDpuFlipRequest &, bool);
+  uint64_t shownPeriodNs() const;
+  void stageFrameInfo_gated(uint32_t, uint64_t, uint64_t);
   bool panelFenceReady();
 };
 static bool iomfbSetDisplayRefreshProperties(NativeGopDisplay *) { return true; }
@@ -411,6 +436,12 @@ inline IOReturn IOService::flip(PianoDpuExternalRequest &r)
   }
   if (r.cursor.op == PianoDpuExternalCursorOp::show)
     CHECK(pianodpu::external::checkCursor(r.cursor).result == kPianoDpuFlipShown);
+  if (latchAfter) {
+    nowAbs += latchAfter;
+    if (vsyncStamp) *vsyncStamp = nowAbs;
+    nowAbs += 40;
+  }
+  if (!sameRegisters) r.flip.flushMask = r.keepBase ? kPianoDpuCursorPipeFlush : 1;
   if (!r.keepBase) {
     picture = r.flip.surface;
     latched.push_back(picture);

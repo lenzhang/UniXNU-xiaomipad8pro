@@ -29,7 +29,8 @@ whole = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceUbwc
          'static __attribute__((noinline)) IOMemoryDescriptor *fillExternalCursor(', 'void NativeGopDisplay::powerDp(', 'bool NativeGopDisplay::runDpJob(',
          'bool NativeGopDisplay::vblankArm(', 'void NativeGopDisplay::vblFired(', 'void NativeGopDisplay::retainJob(',
          'void NativeGopDisplay::releaseJob(', 'void NativeGopDisplay::queueRefresh(', 'void NativeGopDisplay::queueRetry(', 'void NativeGopDisplay::noteJobFence(',
-         'bool NativeGopDisplay::panelFenceReady(']
+         'bool NativeGopDisplay::panelFenceReady(', 'void NativeGopDisplay::recordLatch(', 'uint64_t NativeGopDisplay::shownPeriodNs(',
+         'void NativeGopDisplay::stageFrameInfo_gated(']
 parts = [body(start) for start in whole]
 # The physical display's share of the functions that serve every display.
 parts.append(cut(body('void NativeGopDisplay::vblankTick('), '    if (!presentationOnline())', '}\n'))
@@ -47,6 +48,7 @@ parts.append('void NativeGopDisplay::jobDonePhysical(NativeGopDisplay *display)\
 # What the worker and the power path hand these functions.
 loop = driver.split('void NativeGopDisplay::copyLoop()', 1)[1]
 assert 'flipped = runDpJob(job, retired, covered);' in loop
+assert 'if (fPhysical && wakeSwap)\n            fSwapTimeline->dpLatch = flipped ? fFrameInfoFlipTime : 0;' in loop
 power = body('IOReturn NativeGopDisplay::do_power_state_change_gated(')
 assert power.index('if (on == fDisplayOn)') < power.index('if (fPhysical)\n        powerDp(on);') < power.index('__atomic_store_n(&fDisplayOn, on')
 
@@ -92,6 +94,7 @@ struct Rig {
     s.layers = layers;
     s.fence = fence;
     s.ready = ready;
+    s.id = uint32_t(swaps.size());
     d.submit(s);
     return s;
   }
@@ -358,8 +361,60 @@ static void late()
   CHECK(r.d.fPlugged && r.d.plugs == std::vector<unsigned>{1});
 }
 
+// WindowServer hears when each picture was on the output and how long the display shows one, at the display's own rate; nothing of a
+// picture that was not (W-511).
+static void frameInfo()
+{
+  for (const auto &[refresh, hz] : {std::pair{60u << 16, 60u}, {3928359u, 60u}, {30u << 16, 30u}, {120u << 16, 120u}, {144u << 16, 144u}}) {
+    Rig r(false);
+    auto mode = kUhd;
+    mode.refresh16_16 = refresh;
+    r.announce(1, mode);
+    r.d.headEvent();
+    REQUIRE(r.d.fPlugged && r.d.fRefreshHz == hz);
+    const uint64_t period = (1000000000ull << 16) / refresh;
+    r.d.dpu.latchAfter = 3000000;
+    uint64_t latch = nowAbs + 3000000 + kAsleepAbs;
+    const auto expected = [&] { return gopframeinfo::stamp(latch, period, int64_t(gopframeinfo::ratePhaseUs(0, hz)) * 1000); };
+    r.show(r.a);
+    r.d.settle();
+    REQUIRE(r.d.told.size() == 1);
+    CHECK(r.d.told[0].swap == 1 && r.d.told[0].time == expected() && r.d.told[0].period == period);
+    // Another picture: a refresh later.
+    latch = nowAbs + 3000000 + kAsleepAbs;
+    r.show(r.b);
+    r.d.settle();
+    CHECK(r.d.told.back().swap == 2 && r.d.told.back().time == expected());
+    // Only the cursor, a picture that is there already, a refused one: no time.
+    r.cursor(&r.arrow, 5, 5);
+    r.d.settle();
+    CHECK(r.d.told.back().swap == 3 && !r.d.told.back().time);
+    r.d.dpu.sameRegisters = true;
+    r.show(r.b);
+    r.d.settle();
+    r.d.dpu.sameRegisters = false;
+    CHECK(r.d.told.back().swap == 4 && !r.d.told.back().time);
+    r.d.dpu.refuseFrames = 1;
+    r.show(r.a);
+    r.d.settle();
+    CHECK(r.d.told.back().swap == 5 && !r.d.told.back().time);
+    // The vsync's client is off or dead: when the worker saw the latch. An old stamp is not this latch's.
+    r.d.dpu.vsyncStamp = nullptr;
+    r.d.fTimedVblankStamp = nowAbs - 2 * period;
+    latch = nowAbs + 3000000 + 40 + kAsleepAbs;
+    r.show(r.c);
+    r.d.settle();
+    CHECK(r.d.told.back().swap == 6 && r.d.told.back().time == expected());
+    r.d.fFrameInfoSend = 0;   // machdep.native_gop_frame_info_send
+    r.show(r.a);
+    r.d.settle();
+    CHECK(!r.d.told.back().time);
+  }
+}
+
 int main()
 {
+  frameInfo();
   frames();
   cursorPlane();
   retries();
@@ -369,7 +424,7 @@ int main()
   unplug();
   replaced();
   late();
-  std::printf("NativeGopDisplay physical display: 9 scenarios, %u checks, %u failures\n", checks, failures);
+  std::printf("NativeGopDisplay physical display: 10 scenarios, %u checks, %u failures\n", checks, failures);
   return failures != 0;
 }
 '''

@@ -24,7 +24,10 @@ static void testSchema()
     CHECK(!enabled(0, 2, true, 120, 120, true, true, true, false));    // off
     CHECK(!enabled(3, 2, true, 120, 120, true, true, true, false));
     CHECK(!enabled(1, 1, true, 120, 120, true, true, true, false));    // 27.0.1 layout
-    CHECK(!enabled(1, 2, false, 120, 120, true, true, true, false));   // second display
+    CHECK(!enabled(1, 2, false, 120, 120, true, true, true, false));   // the display that is only memory (piano-dp-fake)
+    for (uint32_t mode : {1u, 2u}) CHECK(enabledExternal(mode, 2, true, true));   // the USB-C display, whatever its rate (W-511)
+    CHECK(!enabledExternal(0, 2, true, true) && !enabledExternal(3, 2, true, true) && !enabledExternal(1, 1, true, true));
+    CHECK(!enabledExternal(1, 2, false, true) && !enabledExternal(1, 2, true, false));
     CHECK(!enabled(1, 2, true, 60, 60, true, true, true, false) && !enabled(1, 2, true, 120, 60, true, true, true, false));
     CHECK(!enabled(1, 2, true, 120, 120, false, true, true, false));   // no refresh contract
     CHECK(!enabled(1, 2, true, 120, 120, true, false, true, false));   // copies
