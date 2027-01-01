@@ -120,7 +120,12 @@ fault 'a finger that rolls while it lifts types the second character' TouchHands
     return way < 10.0f ? 10.0f : way > 18.0f ? 18.0f : way;'
 fault "the floating keyboard takes a tap's roll for a pull" TouchHands.h 'return way > 30.0f ? way : 30.0f;' 'return way;'
 fault 'a second finger on the same key makes a pull of the first' TouchBoard.m '![(NSObject *)finger isEqual:latest]' 'false'
-fault 'a hand that rests on the keys stops the cursor' TouchBoard.m 'if (shown.kind != TOUCH_CURSOR) latest' 'latest'
+fault 'a hand that rests on the keys stops the cursor' TouchBoard.m 'if (shown.kind != TOUCH_CURSOR) {' 'if (true) {'
+fault 'a finger on the other half has no view, and nobody hears of it' TouchBoard.m ' ?: [board halfAt:[board pointOf:[board convertPoint:context.point fromView:nil]]] ? board : nil;' ';'
+fault 'a finger on the other half types nothing' TouchBoard.m 'if (half && half != self) return [half press:finger point:[self point:p on:half] at:time];' ''
+fault 'the thumb on one space bar moves the cursor of the other' TouchBoard.m 'if (half) half->latest = nil;' ''
+fault 'a key stays down after a pinch on the lock screen' TouchBoard.m '[deferredDownPoints removeObjectForKey:finger];
+        [self lift:finger at:time];' '[deferredDownPoints removeObjectForKey:finger];'
 fault 'the shift of the letter falls on the dead key' TouchKeys.h 's->now.modifiers = strokes[i].modifiers, out' 's->now.modifiers |= strokes[i].modifiers, out'
 fault 'a modifier tapped twice sends no second press' TouchKeys.h 'touch_set(s, &s->now.modifiers, modifier, false, &out);' ''
 fault 'a key smaller than a finger' TouchKeys.h '4, 4, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 5,' '4, 6, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 3,'

@@ -27,7 +27,9 @@ as Dictation work). When the text would be under it, and always over Apple's log
 where the text is it asks when the focus comes and again each time it is raised.
 Tapping its hide key at the lower right lowers it; in landscape, **holding** the hide key splits the keyboard at `6|7`, `T|Y`, `G|H`
 and `B|N` into two thumb halves at the screen edges with square keys (remembered across sessions), and holding it again joins them;
-portrait always shows the whole keyboard. On the desktop, tapping inside an already-focused field (when it moves the caret or taps an
+portrait always shows the whole keyboard. Each half is a window; while a finger is down in one, WindowServer sends that window every
+later finger too, so the boards hand a finger to the half it came down on (`TouchBoard.m`, `halfAt:`), and a pinch can have a finger on
+each. On the desktop, tapping inside an already-focused field (when it moves the caret or taps an
 empty field, not when scrolling or selecting text) raises a lowered keyboard again, and the keyboard symbol in the menu bar raises or
 lowers it at any time. When unlocked on the desktop, pressing **Power + Volume Down** (`PianoInput`'s `"piano-input-screenshots"`)
 types `⇧⌘3` through `PianoTouchKeyboard`'s HID device so the system's screenshot shortcut stays the user's to customize.

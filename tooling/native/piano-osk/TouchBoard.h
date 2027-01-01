@@ -22,6 +22,7 @@
 @property (nonatomic) TouchPart part;
 @property (nonatomic) BOOL floating;
 @property BOOL deaf;  // no finger that comes down is taken
+@property (weak) TouchBoard *other;  // the right half's for the left one, and the other way round
 - (float)keysHeight;
 // UPPER: a second legend above the first, empty for none.
 - (void)showLegends:(NSArray<NSString *> *)legends upper:(NSArray<NSString *> *)upper;
@@ -37,5 +38,9 @@
 - (void)endTouch:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time;
 @end
 
+@interface TouchPanel : NSPanel
+@property (weak) TouchBoard *board;
+@end
+
 // The window, not on the screen yet: its content view has one subview, the backdrop, which has the board.
-NSPanel *touchPanel(TouchBoard *board);
+TouchPanel *touchPanel(TouchBoard *board);

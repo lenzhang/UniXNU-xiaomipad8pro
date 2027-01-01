@@ -205,7 +205,7 @@ bool piano_island_host_shown;   // macOS's Dynamic Island
 static BOOL onScreen, rightOnScreen;
 static NSPanel *rightPanelRef;
 static unsigned placed, rightPlaced;
-@interface NotedPanel : NSPanel
+@interface NotedPanel : TouchPanel
 @end
 @implementation NotedPanel
 - (void)orderFrontRegardless {
@@ -232,6 +232,8 @@ static unsigned placed, rightPlaced;
 - (void)beginTouch:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time;
 - (void)moveTouch:(id<NSCopying>)finger point:(NSPoint)p;
 - (void)endTouch:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time;
+- (void)touches:(NSEvent *)event;
+- (NSPoint)screenPointOfTopLeft:(NSPoint)p;
 @end
 
 @interface Keyboard (Test)
@@ -552,6 +554,155 @@ static void testModesFocusAndScreenshot(Keyboard *k, NSData *abc) {
     assert(onScreen);
 }
 
+// Fingers on the glass as the system brings them (AppKit 27.2.1, -[NSEvent _initDigitizerTouchesFromIOHidEvent:...]): while one is
+// down, every later one comes to the window of the first. That window is asked for the view at its place, and a finger without a view
+// reaches no gesture recognizer.
+@interface GlassTouch : NSObject
+@property(copy) NSString *identity;
+@property NSPoint screen;
+@property NSTouchPhase phase;
+@property(strong) NSView *view;
+@end
+@implementation GlassTouch
+- (NSPoint)locationInView:(NSView *)view {
+    return [view convertPoint:[view.window convertPointFromScreen:self.screen] fromView:nil];
+}
+@end
+@interface GlassEvent : NSObject
+@property NSTimeInterval timestamp;
+@property(copy) NSArray<GlassTouch *> *all;
+@end
+@implementation GlassEvent
+- (NSSet *)touchesMatchingPhase:(NSTouchPhase)phase inView:(NSView *)view {
+    NSMutableSet *found = [NSMutableSet new];
+    for (GlassTouch *t in self.all) if (t.phase & phase && t.view == view) [found addObject:t];
+    return found;
+}
+@end
+@interface NSObject (HitTest)
++ (id)contextWithPoint:(NSPoint)point radius:(CGFloat)radius source:(NSUInteger)source;
+- (NSView *)hitTestForContext:(id)context;
+@end
+static NSMutableDictionary<NSString *, GlassTouch *> *onGlass;
+static TouchBoard *firstBoard;
+static NSTimeInterval glassTime = 100;
+// What FINGER does 20 ms after the last event. True: a key's board hears of it.
+static BOOL glass(Keyboard *k, NSString *finger, NSTouchPhase phase, NSPoint screen) {
+    if (!onGlass) onGlass = [NSMutableDictionary new];
+    for (GlassTouch *t in onGlass.allValues) t.phase = NSTouchPhaseStationary;
+    if (phase == NSTouchPhaseBegan) {
+        if (!onGlass.count) for (TouchBoard *b in k.allBoards) if (NSPointInRect(screen, b.window.frame)) firstBoard = b;
+        GlassTouch *t = onGlass[finger] = [GlassTouch new];
+        t.identity = finger;
+        NSPanel *window = (NSPanel *)firstBoard.window;
+        t.view = [window hitTestForContext:[NSClassFromString(@"NSHitTestContext") contextWithPoint:[window convertPointFromScreen:screen] radius:16 source:2]];
+    }
+    GlassTouch *t = onGlass[finger];
+    t.screen = screen, t.phase = phase;
+    GlassEvent *event = [GlassEvent new];
+    event.timestamp = glassTime += 0.02;
+    event.all = onGlass.allValues;
+    if (phase == NSTouchPhaseEnded) [onGlass removeObjectForKey:finger];
+    if (t.view) [(TouchBoard *)t.view touches:(NSEvent *)event];
+    return t.view != nil;
+}
+// The middle of a key on the glass.
+static NSPoint onKey(TouchBoard *board, unsigned key) {
+    const TouchRect r = touch_rect(key, board.part, (float)NSWidth(board.bounds), [board keysHeight]);
+    assert(r.w > 0);
+    return [board screenPointOfTopLeft:NSMakePoint(r.x + r.w / 2, r.y + r.h / 2)];
+}
+// Two thumbs in turn, each down before the last is up.
+static void thumbs(Keyboard *k, NSString *letters) {
+    NSPoint at[2];
+    for (NSUInteger i = 0; i <= letters.length; ++i) {
+        if (i < letters.length) {
+            const unichar c = [letters characterAtIndex:i];
+            at[i & 1] = onKey(k.allBoards[[@"qwertasdfgzxcvb" rangeOfString:[NSString stringWithCharacters:&c length:1]].length ? 0 : 1], keyOf(c - 'a' + 4));
+            assert(glass(k, i & 1 ? @"two" : @"one", NSTouchPhaseBegan, at[i & 1]));
+        }
+        if (i) glass(k, i & 1 ? @"one" : @"two", NSTouchPhaseEnded, at[(i - 1) & 1]);
+    }
+}
+
+static void testBothHalves(Keyboard *k, NSData *abc) {
+    TouchBoard *left = k.allBoards[0], *right = k.allBoards[1];
+    const NSTimeInterval hold = holdDelay() + 0.1;
+    for (NSString *letters in @[@"alskdjfhgo", @"lakshdjfog", @"asdfg", @"lkjho"]) {
+        thumbs(k, letters);
+        assert([typed(abc) isEqual:letters] && idle(k));
+    }
+    // Shift with one hand, a letter with the other: at once, and after the time in which two fingers may be a pinch.
+    const NSPoint shift = onKey(left, keyOf(0xe1)), n = onKey(right, keyOf(0x11));
+    for (int late = 0; late < 2; ++late) {
+        glass(k, @"one", NSTouchPhaseBegan, shift);
+        glassTime += late;
+        glass(k, @"two", NSTouchPhaseBegan, n), glass(k, @"two", NSTouchPhaseEnded, n);
+        glass(k, @"one", NSTouchPhaseEnded, shift);
+        assert([typed(abc) isEqual:@"N"] && idle(k));
+    }
+    // A letter held on the other half shows its forms there.
+    const unsigned o = keyOf(0x12);
+    const NSPoint s = onKey(left, keyOf(0x16)), oAt = onKey(right, o);
+    glass(k, @"one", NSTouchPhaseBegan, s);
+    glassTime += 1;
+    glass(k, @"two", NSTouchPhaseBegan, oAt), glass(k, @"one", NSTouchPhaseEnded, s);
+    pass(hold);
+    assert(k.formsNow.count > 1);
+    const TouchRect form = touch_form_rect(o, 1, (unsigned)k.formsNow.count, right.part, (float)NSWidth(right.bounds), [right keysHeight]);
+    const NSPoint over = [right screenPointOfTopLeft:NSMakePoint(form.x + form.w / 2, form.y + form.h / 2)];
+    NSString *second = k.formsNow[1];
+    glass(k, @"two", NSTouchPhaseMoved, over), glass(k, @"two", NSTouchPhaseEnded, over);
+    assert([typed(abc) isEqual:[@"so<" stringByAppendingString:second]] && !k.formsNow && idle(k));
+    // A pull downward there, and one that leaves its half: the finger stays the key's.
+    const unsigned q = keyOf(0x14), p = keyOf(0x13);
+    NSPoint at = onKey(left, q), pAt = onKey(right, p);
+    glass(k, @"one", NSTouchPhaseBegan, at);
+    glassTime += 1;
+    glass(k, @"two", NSTouchPhaseBegan, pAt), glass(k, @"one", NSTouchPhaseEnded, at);
+    pAt.y -= 80;
+    glass(k, @"two", NSTouchPhaseMoved, pAt), glass(k, @"two", NSTouchPhaseEnded, pAt);
+    assert([typed(abc) isEqual:@"qp<0"] && idle(k));
+    // Both thumbs on the space bar, which each half has: the later one moves the cursor, the earlier one does nothing to it.
+    const NSPoint spaceLeft = onKey(left, keyOf(kTouchSpace)), spaceRight = onKey(right, keyOf(kTouchSpace));
+    const CGFloat step = [right keysHeight] / kTouchRows / 7;
+    glass(k, @"one", NSTouchPhaseBegan, spaceLeft);
+    glassTime += 1;
+    glass(k, @"two", NSTouchPhaseBegan, spaceRight);
+    pass(hold);
+    assert(k.handsNow->kind == TOUCH_CURSOR);
+    glass(k, @"one", NSTouchPhaseMoved, NSMakePoint(spaceLeft.x + 5 * step, spaceLeft.y));
+    glass(k, @"two", NSTouchPhaseMoved, NSMakePoint(spaceRight.x - 2.5 * step, spaceRight.y));
+    glass(k, @"two", NSTouchPhaseEnded, spaceRight), glass(k, @"one", NSTouchPhaseEnded, spaceLeft);
+    assert([typed(abc) isEqual:@" (("] && idle(k));
+    // Between the halves is the application below.
+    glass(k, @"one", NSTouchPhaseBegan, s);
+    assert(!glass(k, @"two", NSTouchPhaseBegan, NSMakePoint((NSMaxX(left.window.frame) + NSMinX(right.window.frame)) / 2, s.y)));
+    glass(k, @"two", NSTouchPhaseEnded, s), glass(k, @"one", NSTouchPhaseEnded, s);
+    assert([typed(abc) isEqual:@"s"] && idle(k));
+    // A finger on each half, toward each other: the keyboard floats, and what was begun is no letter that stays down. Not on the lock screen.
+    for (int locked = 1; locked >= 0; --locked) {
+        sendMode(locked ? OSK_ALWAYS : OSK_MANUAL);
+        const NSPoint d = onKey(left, keyOf(0x07)), l = onKey(right, keyOf(0x0f));  // it stands elsewhere
+        assert(onScreen && rightOnScreen && glass(k, @"one", NSTouchPhaseBegan, d) && glass(k, @"two", NSTouchPhaseBegan, l));
+        for (int i = 1; i <= 5; ++i) {
+            if (!k.isFloating) glass(k, @"one", NSTouchPhaseMoved, NSMakePoint(d.x + 30 * i, d.y));
+            if (!k.isFloating) glass(k, @"two", NSTouchPhaseMoved, NSMakePoint(l.x - 30 * i, l.y));
+        }
+        assert(k.isFloating == !locked);
+        glass(k, @"two", NSTouchPhaseEnded, l), glass(k, @"one", NSTouchPhaseEnded, d);
+        assert(idle(k));
+        if (locked) {
+            typed(abc);
+            thumbs(k, @"alsk");
+            assert([typed(abc) isEqual:@"alsk"] && idle(k));
+        }
+    }
+    [sent removeAllObjects];
+    [k applyModeCommand:TOUCH_CMD_SPLIT];
+    assert(onScreen && rightOnScreen && k.isSplit && !k.isFloating);
+}
+
 static void testSplit(Keyboard *k, NSData *abc) {
     const unsigned hide = keyOf(kTouchHide), a = keyOf(0x04), n = keyOf(0x11), space = keyOf(kTouchSpace);
     assert(onScreen && !rightOnScreen && !k.isSplit && k.allBoards[0].part == kTouchWhole);
@@ -568,6 +719,7 @@ static void testSplit(Keyboard *k, NSData *abc) {
         touchOn(k.allBoards[1], @"right", n), [k.allBoards[1] lift:@"right" at:20.05];
         touchOn(k.allBoards[1], @"space", space), [k.allBoards[1] lift:@"space" at:20.05];
         assert([typed(abc) isEqual:@"an "]);
+        testBothHalves(k, abc);
         // Holding the hide key on the right half joins the keyboard back into one window.
         touchOn(k.allBoards[1], @"thumb", hide);
         [k.allBoards[1] lift:@"thumb" at:20 + NSEvent.doubleClickInterval + 0.1];

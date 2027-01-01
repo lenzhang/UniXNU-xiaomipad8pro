@@ -160,6 +160,7 @@ static Keyboard *keyboard;
     TouchBoard *right = [[TouchBoard alloc] initWithFrame:NSZeroRect];
     left.hands = right.hands = self;
     right.part = kTouchRightHalf;
+    left.other = right, right.other = left;
     boards = @[left, right];
     panels = @[touchPanel(left), touchPanel(right)];
     putAboveLockScreen(panels);

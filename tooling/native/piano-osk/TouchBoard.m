@@ -475,6 +475,24 @@ static Paint ink(Cap look, BOOL dark) {
     return [self.window convertPointToScreen:[self convertPoint:viewPt toView:nil]];
 }
 
+- (NSPoint)point:(NSPoint)p on:(TouchBoard *)half {
+    return [half pointOf:[half convertPoint:[half.window convertPointFromScreen:[self screenPointOfTopLeft:p]] fromView:nil]];
+}
+
+// While a finger is down on one half, WindowServer gives that half's window every finger that follows, wherever it lands. A finger
+// belongs to the half it came down on until it lifts; what two fingers do together is measured here, where both arrive.
+- (TouchBoard *)halfAt:(NSPoint)p {
+    TouchBoard *half = self.other;
+    if (NSPointInRect(p, self.bounds)) return self;
+    return half && _part != kTouchWhole && half.part != kTouchWhole && NSPointInRect([self point:p on:half], half.bounds) ? half : nil;
+}
+
+// The other half, when it has the finger.
+- (TouchBoard *)halfWith:(id<NSCopying>)finger {
+    TouchBoard *half = self.other;
+    return half && !fingers[finger] && half->fingers[finger] ? half : nil;
+}
+
 - (void)flushDeferredKeysAt:(NSTimeInterval)time {
     if (!deferredDownPoints.count) return;
     NSArray *keys = [deferredDownPoints.allKeys copy];
@@ -486,6 +504,8 @@ static Paint ink(Cap look, BOOL dark) {
 }
 
 - (void)lift:(id<NSCopying>)finger at:(NSTimeInterval)time {
+    TouchBoard *half = [self halfWith:finger];
+    if (half) return [half lift:finger at:time];
     NSNumber *key = fingers[finger];
     if (!key) return;
     [fingers removeObjectForKey:finger];
@@ -494,6 +514,8 @@ static Paint ink(Cap look, BOOL dark) {
 
 - (void)press:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time {
     if (self.deaf) return;
+    TouchBoard *half = [self halfAt:p];
+    if (half && half != self) return [half press:finger point:[self point:p on:half] at:time];
     const float w = (float)NSWidth(self.bounds), h = (float)NSHeight(self.bounds);
     if (_floating && touch_mini_in_bottom_bar((float)p.x, (float)p.y, w, h)) {
         if (touch_mini_in_expand_button((float)p.x, (float)p.y, w, h)) {
@@ -508,11 +530,17 @@ static Paint ink(Cap look, BOOL dark) {
     [self lift:finger at:time];
     if (key == kTouchKeyCount) return;
     fingers[finger] = @(key);
-    if (shown.kind != TOUCH_CURSOR) latest = finger;  // a hand that rests on the keys does not take the cursor over
+    if (shown.kind != TOUCH_CURSOR) {  // a hand that rests on the keys does not take the cursor over
+        half = self.other;
+        if (half) half->latest = nil;
+        latest = finger;
+    }
     [self.hands press:key on:self point:p at:time];
 }
 
 - (void)move:(id<NSCopying>)finger point:(NSPoint)p {
+    TouchBoard *half = [self halfWith:finger];
+    if (half) return [half move:finger point:[self point:p on:half]];
     if (dragBarFinger && [(NSObject *)dragBarFinger isEqual:finger]) {
         const NSPoint nowScreen = [self screenPointOfTopLeft:p];
         const NSPoint delta = NSMakePoint(nowScreen.x - dragLastScreen.x, nowScreen.y - dragLastScreen.y);
@@ -614,7 +642,7 @@ static Paint ink(Cap look, BOOL dark) {
     if (pinchConsumedGesture) {
         if (!contactPoints.count) pinchConsumedGesture = NO;
         [deferredDownPoints removeObjectForKey:finger];
-        [fingers removeObjectForKey:finger];
+        [self lift:finger at:time];
         return;
     }
 
@@ -711,11 +739,28 @@ static Paint ink(Cap look, BOOL dark) {
 }
 @end
 
-NSPanel *touchPanel(TouchBoard *board) {
+// What AppKit asks a window for when a finger comes down, and what it asks with (macOS 27.2.1, _touchTargetViewForPosition).
+@protocol TouchPlace
+- (NSPoint)point;  // in the window
+@end
+@interface NSWindow (TouchPlace)
+- (NSView *)hitTestForContext:(id<TouchPlace>)context;
+@end
+
+@implementation TouchPanel
+// A finger without a view reaches no gesture recognizer. One on the other half is outside this window, which has no view there.
+- (NSView *)hitTestForContext:(id<TouchPlace>)context {
+    TouchBoard *board = self.board;
+    return [super hitTestForContext:context] ?: [board halfAt:[board pointOf:[board convertPoint:context.point fromView:nil]]] ? board : nil;
+}
+@end
+
+TouchPanel *touchPanel(TouchBoard *board) {
     // Borderless and without activation: it can never be the key window, the text keeps the focus.
-    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSZeroRect
-                                                styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                                                  backing:NSBackingStoreBuffered defer:NO];
+    TouchPanel *panel = [[TouchPanel alloc] initWithContentRect:NSZeroRect
+                                                      styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                                        backing:NSBackingStoreBuffered defer:NO];
+    panel.board = board;
     panel.level = kCGAssistiveTechHighWindowLevel;
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
                                NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
