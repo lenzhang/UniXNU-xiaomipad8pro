@@ -168,7 +168,7 @@ void attach()
 void halfAddress()
 {
     gCase = "half address";
-    for (const uint64_t half : {kMac & 0xffff, kMac & ~0xffffull}) {
+    for (const uint64_t half : {kMac & uint64_t{0xffff}, kMac & ~uint64_t{0xffff}}) {
         Rig r;
         r.dock(true);
         r.run(100);
