@@ -35,10 +35,8 @@ enum PianoFpSelector {
     kPianoFpSelTeeCallbackReply = 15, /* structIn = PianoFpTeeCbReply, structOut = PianoFpTeeReply */
 
     /* UFS RPMB (WLUN 0xC4, region 0) scoped transport */
-    kPianoFpSelRpmbInfo         = 20, /* out[0] = sectors512, out[1] = max_frames, [out[2] = hosted_by_keyboard] */
-    kPianoFpSelRpmbRead         = 21, /* in[0] = frames (1..39), structIn = 512B req, structOut = frames*512B */
-    kPianoFpSelRpmbWrite        = 22, /* in[0] = frames (1..39), structIn = frames*512B req, structOut = 512B rsp */
-    kPianoFpSelRpmbSetWriteAllow = 23, /* in[0] = 0/1: enable scoped AUTH_WRITE during Gatekeeper call */
+    kPianoFpSelRpmbInfo         = 20, /* out[0] = sectors512, out[1] = max_frames */
+    /* 21..23 were the draft's RPMB transfers: nothing in userland needs them */
 
     /* AppleCredentialManager (acm_fastsim=1) Route 2 Touch ID bridge */
     kPianoFpSelAcmSetBiometry   = 30, /* in[0] = builtinType (1=TouchID), in[1] = availMask (1=TouchID) */
@@ -90,7 +88,7 @@ struct PianoFpStatus {
     uint32_t rpmb_sectors512;     /* UFS RPMB size in 512-byte sectors (0 if unavailable) */
     uint32_t rpmb_max_frames;     /* UFS RPMB max frames per SECURITY PROTOCOL command */
     uint32_t rpmb_reads;          /* RPMB read calls served */
-    uint32_t rpmb_writes;         /* RPMB authenticated write calls served */
+    uint32_t rpmb_writes_refused; /* RPMB writes a trusted application asked for and did not get */
 };
 
 struct PianoFpTeeArgDesc {

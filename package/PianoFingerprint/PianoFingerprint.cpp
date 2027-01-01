@@ -19,10 +19,9 @@
  *        - Handles QTEE Primordial callbacks (MapRegion, Yield, Sleep) and
  *          kernel SHM RETAIN/RELEASE in-kernel; pauses and yields to userland
  *          for user-hosted callback objects (credentials, IListenerCBO, etc.).
- *   3. Scoped UFS RPMB transport:
- *        - Forwards info & validated read requests to NativeUfs's
- *          native_ufs_rpmb_info / native_ufs_rpmb_read (and bounded
- *          native_ufs_rpmb_write when PIANO_FP_HAS_RPMB_WRITE == 1).
+ *   3. UFS RPMB, read only: PianoKeyboard holds QTEE's one RPMB listener, so a trusted
+ *      application's reads during our calls are answered from here. Writes are always
+ *      refused: that partition also holds the lock screen's records of the tablet's Android.
  */
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -56,9 +55,6 @@ extern bool piano_ram_page_managed(uint32_t ppnum);
 extern int piano_devauth_rpmb_buffer(uint8_t **va, uint64_t *pa, uint32_t *size);
 extern int native_ufs_rpmb_info(uint32_t *sectors512, uint32_t *framesPerCommand);
 extern int native_ufs_rpmb_read(const uint8_t *request, void *answer, uint32_t frames);
-#if defined(PIANO_FP_HAS_RPMB_WRITE) && PIANO_FP_HAS_RPMB_WRITE
-extern int native_ufs_rpmb_write(const uint8_t *request, uint32_t frames, void *answer);
-#endif
 extern int32_t ProcessRawCommand(const void *cmd, size_t cmdLen, void *rsp,
                                  uint32_t *rspLen, uint64_t callerPermissions);
 extern IOReturn piano_aks_unlock_with_acm(uint32_t uid, const uint8_t acmHandle[16]);
@@ -493,7 +489,6 @@ struct TeeWork {
     bool ready;
     bool failed;
     bool callbackPending;
-    bool rpmbWriteAllowed;
     int32_t bridges;
     uint32_t waitqCount;
     uint32_t invokes;
@@ -503,7 +498,6 @@ struct TeeWork {
     uint32_t pendingInvokeNumArgs;
     struct qtee_callback pendingCb;
     uint8_t invokeObScratch[PIANO_FP_TEE_INLINE_BYTES];
-    uint8_t rpmbScratch[kRpmbMaxFrames * kRpmbFrameBytes];
     char logText[256];
 };
 
@@ -624,8 +618,6 @@ public:
     // RPMB API (called by UserClient under fRpmbLock)
     IOReturn rpmbInfo(uint32_t *outSectors, uint32_t *outMaxFrames);
     IOReturn rpmbRead(uint32_t frames, const uint8_t *reqFrame, uint8_t *outFrames, uint32_t outCap);
-    IOReturn rpmbWrite(uint32_t frames, const uint8_t *reqFrames, uint8_t *outFrame, uint32_t outCap);
-    void rpmbSetWriteAllow(bool allow);
 
     // AppleCredentialManager Route 2 Touch ID bridge
     IOReturn acmSetBiometry(uint8_t builtinType, uint8_t availMask);
@@ -660,7 +652,7 @@ private:
     uint32_t fRpmbSectors = 0;
     uint32_t fRpmbMaxFrames = 0;
     uint32_t fRpmbReads = 0;
-    uint32_t fRpmbWrites = 0;
+    uint32_t fRpmbWritesRefused = 0;
 };
 
 OSDefineMetaClassAndStructors(PianoFingerprint, IOService);
@@ -969,7 +961,7 @@ void PianoFingerprint::fillStatus(PianoFpStatus *st)
     st->rpmb_sectors512 = fRpmbSectors;
     st->rpmb_max_frames = fRpmbMaxFrames;
     st->rpmb_reads = fRpmbReads;
-    st->rpmb_writes = fRpmbWrites;
+    st->rpmb_writes_refused = fRpmbWritesRefused;
     IOLockUnlock(fRpmbLock);
 }
 
@@ -1056,7 +1048,6 @@ IOReturn PianoFingerprint::teeOpen(int32_t *outBridges, uint32_t *outQueues)
 
     gTeeWork->ready = true;
     gTeeWork->nextKbdMapId = 0x80000080u;
-    gTeeWork->rpmbWriteAllowed = false;
     *outBridges = bridges;
     *outQueues = queues;
     IOLog("PianoFingerprint: QTEE ready (bridges=%d, waitq=%u, in=%u KiB, out=%u KiB)\n",
@@ -1070,7 +1061,6 @@ IOReturn PianoFingerprint::teeClose(void *owner)
     IOLockLock(fTeeLock);
     if (gTeeWork) {
         gTeeWork->callbackPending = false;
-        gTeeWork->rpmbWriteAllowed = false;
         // Free only this client's SHM buffers cleanly if bridge delete succeeds
         for (uint32_t h = 1u; h <= PIANO_FP_OBJ_SHM_MAX; ++h) {
             ContigBuf &b = gTeeWork->shm[h];
@@ -1285,19 +1275,10 @@ int32_t PianoFingerprint::handlePrimordial(struct qtee_callback *cb)
     }
 }
 
-void PianoFingerprint::rpmbSetWriteAllow(bool allow)
-{
-    IOLockLock(fTeeLock);
-    if (gTeeWork)
-        gTeeWork->rpmbWriteAllowed = allow;
-    IOLockUnlock(fTeeLock);
-}
-
 // Serve QTEE RPMB listener 0x2000 callbacks on PianoKeyboard's registered CBO (0x80000001)
 // when they arrive inside our SMCInvoke session (e.g. Gatekeeper enroll/verify).
 int32_t PianoFingerprint::handleKbdRpmbListener(struct qtee_callback *cb)
 {
-    TeeWork *w = gTeeWork;
     struct qtee_arg *a = cb->args;
     if (cb->op == 1u)  // ListenerWait
         return 0;
@@ -1339,7 +1320,6 @@ int32_t PianoFingerprint::handleKbdRpmbListener(struct qtee_callback *cb)
         const uint32_t bytes = le32(buf + 8u);
         const uint32_t off = le32(buf + 12u);
         const uint32_t ver = le32(buf + 16u);
-        const uint32_t batch = le32(buf + 20u);
         uint32_t sec = 0, maxF = 0;
         int32_t st = -EPERM;
         uint32_t outBytes = 0;
@@ -1362,26 +1342,8 @@ int32_t PianoFingerprint::handleKbdRpmbListener(struct qtee_callback *cb)
                         st = -EIO;
                     }
                 }
-            } else {  // CMD_WRITE (0x103)
-                if (!w->rpmbWriteAllowed) {
-                    IOLog("PianoFingerprint: shared-0x2000 RPMB WRITE refused (window closed)\n");
-                    st = -EPERM;
-                } else if (type == 0x0003u && frames == batch && bytes == frames * kRpmbFrameBytes &&
-                           bytes <= sizeof(w->rpmbScratch) && 20u + kRpmbFrameBytes <= len) {
-                    memcpy(w->rpmbScratch, in, bytes);
-                    uint8_t rspFrame[kRpmbFrameBytes];
-                    const IOReturn wr = rpmbWrite(frames, w->rpmbScratch, rspFrame, sizeof(rspFrame));
-                    if (wr == kIOReturnSuccess && be16(rspFrame, 510u) == 0x0300u) {
-                        memcpy(buf + 20u, rspFrame, kRpmbFrameBytes);
-                        st = 0;
-                        outBytes = kRpmbFrameBytes;
-                    } else {
-                        st = -EIO;
-                    }
-                    IOLog("PianoFingerprint: shared-0x2000 RPMB WRITE frames=%u st=%d\n", frames, st);
-                    bzero(w->rpmbScratch, bytes);
-                    bzero(rspFrame, sizeof(rspFrame));
-                }
+            } else {  // CMD_WRITE: always refused
+                ++fRpmbWritesRefused;
             }
         }
         put32(buf, 0u, cmd);
@@ -1686,30 +1648,6 @@ IOReturn PianoFingerprint::rpmbRead(uint32_t frames, const uint8_t *reqFrame, ui
     return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
 }
 
-IOReturn PianoFingerprint::rpmbWrite(uint32_t frames, const uint8_t *reqFrames, uint8_t *outFrame, uint32_t outCap)
-{
-#if defined(PIANO_FP_HAS_RPMB_WRITE) && PIANO_FP_HAS_RPMB_WRITE
-    if (!frames || frames > kRpmbMaxFrames || !reqFrames || !outFrame || outCap < kRpmbFrameBytes)
-        return kIOReturnBadArgument;
-    // Hard-validate every frame is AUTH_WRITE (0x0003); never allow key programming (0x0001)
-    for (uint32_t i = 0; i < frames; ++i) {
-        const uint8_t *f = reqFrames + i * kRpmbFrameBytes;
-        const uint16_t type = static_cast<uint16_t>((uint16_t(f[510]) << 8) | f[511]);
-        if (type != 0x0003u)
-            return kIOReturnNotPermitted;
-    }
-    IOLockLock(fRpmbLock);
-    const int rc = native_ufs_rpmb_write(reqFrames, frames, outFrame);
-    if (!rc)
-        ++fRpmbWrites;
-    IOLockUnlock(fRpmbLock);
-    return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
-#else
-    (void)frames; (void)reqFrames; (void)outFrame; (void)outCap;
-    return kIOReturnUnsupported;
-#endif
-}
-
 // ---- AppleCredentialManager (acm_fastsim=1) Route 2 Touch ID bridge ----
 
 namespace {
@@ -2000,66 +1938,6 @@ IOReturn PianoFingerprintUserClient::externalMethod(uint32_t selector, IOExterna
                 args->scalarOutput[2] = (piano_devauth_rpmb_buffer(&kva, &kpa, &ksz) == 0) ? 1u : 0u;
             }
         }
-        return r;
-    }
-    case kPianoFpSelRpmbSetWriteAllow: {
-        if (args->scalarInputCount < 1)
-            return kIOReturnBadArgument;
-        fProvider->rpmbSetWriteAllow(args->scalarInput[0] != 0);
-        return kIOReturnSuccess;
-    }
-    case kPianoFpSelRpmbRead: {
-        if (args->scalarInputCount < 1 || !args->structureInput || args->structureInputSize != kRpmbFrameBytes)
-            return kIOReturnBadArgument;
-        const uint32_t frames = static_cast<uint32_t>(args->scalarInput[0]);
-        if (!frames || frames > kRpmbMaxFrames)
-            return kIOReturnBadArgument;
-        const uint32_t need = frames * kRpmbFrameBytes;
-        if (args->structureOutputDescriptor) {
-            if (args->structureOutputDescriptor->getLength() < need || !gTeeWork)
-                return kIOReturnBadArgument;
-            const IOReturn r = fProvider->rpmbRead(frames, static_cast<const uint8_t *>(args->structureInput),
-                                                   gTeeWork->rpmbScratch, sizeof(gTeeWork->rpmbScratch));
-            if (r == kIOReturnSuccess) {
-                args->structureOutputDescriptor->prepare();
-                args->structureOutputDescriptor->writeBytes(0, gTeeWork->rpmbScratch, need);
-                args->structureOutputDescriptor->complete();
-            }
-            return r;
-        }
-        if (!args->structureOutput || args->structureOutputSize < need)
-            return kIOReturnBadArgument;
-        const IOReturn r = fProvider->rpmbRead(frames, static_cast<const uint8_t *>(args->structureInput),
-                                               static_cast<uint8_t *>(args->structureOutput), args->structureOutputSize);
-        if (r == kIOReturnSuccess)
-            args->structureOutputSize = need;
-        return r;
-    }
-    case kPianoFpSelRpmbWrite: {
-        if (args->scalarInputCount < 1 || !args->structureOutput || args->structureOutputSize < kRpmbFrameBytes)
-            return kIOReturnBadArgument;
-        const uint32_t frames = static_cast<uint32_t>(args->scalarInput[0]);
-        if (!frames || frames > kRpmbMaxFrames)
-            return kIOReturnBadArgument;
-        const uint32_t need = frames * kRpmbFrameBytes;
-        if (args->structureInputDescriptor) {
-            if (args->structureInputDescriptor->getLength() < need || !gTeeWork)
-                return kIOReturnBadArgument;
-            args->structureInputDescriptor->prepare();
-            args->structureInputDescriptor->readBytes(0, gTeeWork->rpmbScratch, need);
-            args->structureInputDescriptor->complete();
-            const IOReturn r = fProvider->rpmbWrite(frames, gTeeWork->rpmbScratch,
-                                                    static_cast<uint8_t *>(args->structureOutput), args->structureOutputSize);
-            if (r == kIOReturnSuccess)
-                args->structureOutputSize = kRpmbFrameBytes;
-            return r;
-        }
-        if (!args->structureInput || args->structureInputSize < need)
-            return kIOReturnBadArgument;
-        const IOReturn r = fProvider->rpmbWrite(frames, static_cast<const uint8_t *>(args->structureInput),
-                                                static_cast<uint8_t *>(args->structureOutput), args->structureOutputSize);
-        if (r == kIOReturnSuccess)
-            args->structureOutputSize = kRpmbFrameBytes;
         return r;
     }
     case kPianoFpSelAcmSetBiometry: {
