@@ -425,6 +425,10 @@ def save_coverage(path, plan, results):
     return bool(plan['stale'] or (plan['base'] and set(plan['changed']).intersection(plan['unregistered'])))
 
 
+# 32 (one per thread) took 24 GB there, which its other services need too (2027-01-01).
+BUILD_MACHINE_JOBS = 16
+
+
 def main():
     cpu_count = os.cpu_count() or 2
     ap = argparse.ArgumentParser()
@@ -485,7 +489,7 @@ def main():
             print(stale_message)
         return int(save_coverage(a.coverage, plan, [])) if plan else 0
     there = None if a.shard or a.junit or all(t[1] in mac_only for t in run) else elsewhere(
-        ['python3', 'scripts/ci/self-tests.py', *(f'--only={text}' for text in a.only or ())])
+        ['python3', 'scripts/ci/self-tests.py', f'--jobs={BUILD_MACHINE_JOBS}', *(f'--only={text}' for text in a.only or ())])
     if there is not None:
         run = [t for t in run if t[1] in mac_only]
         print(f'on the build machine: {"failed" if there else "passed"}; {len(run)} tests that need macOS run here', flush=True)
