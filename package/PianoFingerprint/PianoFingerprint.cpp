@@ -264,7 +264,7 @@ static void initBootSlabs()
         if (gBootSlabs[i].mem)
             continue;
         for (uint64_t mask : kDmaMasks) {
-            IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(  // PIANOMEM-CONTIG: QTEE loads gfpia's image and maps the largest buffers as one memory object each, by one physical address.
                 kernel_task,
                 static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
                 kBootSlabCaps[i], mask);
@@ -411,7 +411,7 @@ static bool allocContig(ContigBuf &b, uint32_t bytes, bool requireBelow4G = fals
     b.slabIndex = -1;
     if (requireBelow4G) {
         // Try XNU below-4GiB first; if unavailable, use verified unmanaged 0xa3400000 low pool
-        IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(  // PIANOMEM-CONTIG: QTEE reads and writes the SMCInvoke messages by one physical address below 4 GiB.
             kernel_task,
             static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
             bytes, kDmaMasks[0]);
@@ -443,7 +443,7 @@ static bool allocContig(ContigBuf &b, uint32_t bytes, bool requireBelow4G = fals
         return true;
 
     for (uint64_t mask : kDmaMasks) {
-        IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(  // PIANOMEM-CONTIG: QTEE maps each shared buffer as one memory object, by one physical address and a length.
             kernel_task,
             static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
             bytes, mask);
