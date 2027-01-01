@@ -120,7 +120,7 @@ static struct {
     bool noMemory;
     unsigned memMapCalls, memUnmapCalls, waitInvokeCalls;
     int32_t lastMapFd, lastUnmapFd;             // the MEM_MAP / MEM_UNMAP selectors' arguments
-    uint32_t lastMapFlags;
+    uint32_t lastMapFlags, lastAllocFlags;
     uint64_t lastMapLength, lastUnmapVaddr, lastWaitTimeoutMs;
     int32_t memMapRefuse;                       // nonzero: the fake shell's status for the next MEM_MAP
     int nextTransportError;
@@ -273,7 +273,8 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
 
 static int fakeAlloc(PfTransport *, uint32_t bytes, uint32_t flags, int32_t *handle) {
     ++gFake.allocCalls;
-    if (flags || !bytes) return EINVAL;
+    gFake.lastAllocFlags = flags;
+    if (!bytes) return EINVAL;
     if (gFake.noMemory) return ENOMEM;
     for (unsigned i = 0; i < 16; ++i)
         if (!gFake.buf[i].used) {
@@ -972,6 +973,12 @@ static void reconnect_after_invoke_errors(const PfTransport &server)
 static void rpcmem_errors(void)
 {
     CHECK(!rpcmem_alloc(RPCMEM_HEAP_ID_SECURE, RPCMEM_DEFAULT_FLAGS, 4096));   // the secure heap is refused
+    for (const uint32_t flags : {0u, (uint32_t)RPCMEM_DEFAULT_FLAGS, ~0u & ~0x100u, 0x100u, ~0u}) {   // one flag reaches the driver
+        void *any = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, flags, 4096);
+        CHECK(any);
+        CHECK_EQ(gFake.lastAllocFlags, flags & 0x100u);
+        rpcmem_free(any);
+    }
     CHECK(!rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, 0));
     CHECK(!rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, -4));
     constexpr size_t outputWeightBytes = 9792000;  // stories15M output.weight on pad2

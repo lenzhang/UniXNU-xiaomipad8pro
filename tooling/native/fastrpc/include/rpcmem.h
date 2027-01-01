@@ -12,7 +12,7 @@
  *  @brief APIs used to manage memory allocated by the application processor and shared with the DSP.
  *
  *  Darwin port notes (UniXNU-piano, the NPU lane's S4 — see UPSTREAM for the taken/not-taken split):
- *  allocations use wired DMA buffers with write-combined mappings on both sides, so the heap id and the cached/uncached flags are accepted and ignored, RPCMEM_HEAP_ID_SECURE
+ *  allocations use wired DMA buffers with write-combined mappings on both sides, so the heap id and the flags are accepted and ignored but for RPCMEM_ORDINARY_PAGES, RPCMEM_HEAP_ID_SECURE
  *  is refused (NULL), and the per-allocation ceiling is 8 MiB (the kernel's). rpcmem_to_fd returns the
  *  user client's buffer handle — the value an invoke arg carries in its fd field; there are no dma-buf
  *  fds on this port.
@@ -39,6 +39,12 @@
  * FastRPC methods. Pre-mapped buffers will be unmapped during either buffer free or session close.
  */
 #define RPCMEM_TRY_MAP_STATIC   0x04000000
+
+/**
+ * Darwin port addition: build this buffer from ordinary 4 KiB pages, without the search for contiguous 2 MiB pieces that a
+ * buffer of 2 MiB or more otherwise gets. For comparing the two. Older drivers ignore it.
+ */
+#define RPCMEM_ORDINARY_PAGES   0x00000100
 
 /**
  *  Supported RPCMEM heap IDs.
@@ -179,10 +185,10 @@ void* rpcmem_alloc2(int heapid, uint32_t flags, size_t size);
 
 /**
  * The reference library's internal entry (its rpcmem_internal.h's; Darwin port addition): the same allocation
- * as rpcmem_alloc2, the heap id and the flags (RPCMEM_HEAP_NOREG among them) accepted and ignored as everywhere on
+ * as rpcmem_alloc2, the heap id and the flags (RPCMEM_HEAP_NOREG among them) treated as everywhere on
  * this port, and the mapping page-aligned. dspqueue allocates its process state and queue buffers with it.
  * @param[in] heapid  Heap ID (ignored: every non-secure heap is the kernel's pool).
- * @param[in] flags   Flags (ignored).
+ * @param[in] flags   Flags (RPCMEM_ORDINARY_PAGES, the others are ignored).
  * @param[in] size    Buffer size to allocate.
  * @return            Pointer to the buffer on success; NULL on failure.
  */

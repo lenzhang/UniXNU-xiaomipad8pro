@@ -275,6 +275,9 @@ pieces as the driver gets in 20 ms. File imports are not changed (above), nor is
 - **What a miss costs.** The limit cannot cut short a search under way, and a failed one takes about 0.24 s and holds up the whole
   tablet. So a miss ends the asking, and for 5 s no buffer asks, as in the GPU driver. A test that frees a buffer and wants large
   pages again waits 5 s first. An allocation never fails because memory is fragmented.
+- **A buffer without large pages.** `RPCMEM_ORDINARY_PAGES` (`0x100`) in the flags of `rpcmem_alloc`, `rpcmem_alloc2` or the user
+  client's allocation: no search, 4 KiB pages as before. It is there to measure the gain against a control. Qualcomm's `rpcmem.h`
+  uses bits 0 and 24 to 31, and Android's ION for Qualcomm chips bits 0, 13 and 16 to 31. All other bits are accepted and ignored.
 - **Kernel addresses.** A piece comes with a kernel mapping. The driver gives it back at once and keeps the pages through a
   descriptor of their VM objects, so 2.5 GB of buffers take no lasting room in the kernel's address range, which the GPU's buffers
   need too. At most 128 MiB are mapped for a moment.

@@ -1780,6 +1780,16 @@ static void dma_large_pages()
         b->release();
         CHECK(DmaState{} == base);
     }
+    {   // ordinary pages on request: no search, no pause counted
+        fresh(many);
+        const PfDmaFacts was = pf_dma_facts();
+        PfBufferMemory *b = PfBufferMemory::make(3 * M2 + K4, false, 0, true);
+        is(dma_made(b), 0, 0, 3 * M2 + K4);
+        const PfDmaFacts f = pf_dma_facts();
+        CHECK(!dmashim::searched && f.searches == was.searches && f.paused == was.paused && !f.last_search_us);
+        b->release();
+        CHECK(DmaState{} == base);
+    }
     {   // pieces that are not where they were asked for are not used
         fresh(many);
         dmashim::misplaced = true;

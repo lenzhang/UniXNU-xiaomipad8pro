@@ -347,7 +347,8 @@ public:
     uint64_t bytes() const {return size;}
     uint64_t dsp() const {return pf_dsp_addr(pf_compute_cb(bank)->reg, iova);}
     void *getBytesNoCopy() {return viewed ? host : nullptr;}
-    static PfBufferMemory *make(uint64_t requested, bool kernelView = false, unsigned bank = 0) {
+    bool ordinary = false;                   // what the driver asked for
+    static PfBufferMemory *make(uint64_t requested, bool kernelView = false, unsigned bank = 0, bool ordinary = false) {
         procshim::mayBlock("allocates DSP memory under the innermost lock");
         const uint64_t bytes = pf_dma_allocation_bytes(requested);
         if (!bytes || bank >= PF_CLIENTS || procshim::fails()) return nullptr;
@@ -362,6 +363,7 @@ public:
         m->bank = bank;
         m->size = bytes;
         m->viewed = kernelView;
+        m->ordinary = ordinary;
         if (posix_memalign(reinterpret_cast<void **>(&m->host), 4096, bytes)) abort();
         memset(m->host, 0, bytes);
         std::lock_guard<std::mutex> guard(procshim::memory.mutex);

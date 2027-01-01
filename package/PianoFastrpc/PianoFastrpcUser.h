@@ -66,6 +66,9 @@ int pf_uc_invoke(PfClient *client, uint32_t handle, uint32_t sc, const PfKernArg
  * the DSP confirms release and outstanding invalidations finish. */
 int pf_uc_end_process(PfClient *client);
 
+/* flags: rpcmem's. One bit has a meaning here (RPCMEM_ORDINARY_PAGES in rpcmem.h): no contiguous memory for this buffer. The
+ * others are heap hints, accepted and ignored: DMA memory has one cache mode. */
+#define PF_ALLOC_ORDINARY_PAGES 0x100u
 int pf_uc_alloc_buffer(PfClient *client, uint32_t bytes, uint32_t flags, int32_t *handle);
 /* Zero-copy import of the caller's own wired pages: [address, address + bytes) in task, 4 KiB aligned and a whole
  * number of pages. Give the DSP exclusive access to the whole import during calls using it (including indirect

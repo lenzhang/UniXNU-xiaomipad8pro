@@ -547,7 +547,7 @@ void PfReadImport::destroy(bool failed) {
 
 OSDefineMetaClassAndStructors(PfBufferMemory, IOBufferMemoryDescriptor)
 
-PfBufferMemory *PfBufferMemory::make(uint64_t requested, bool kernelView, unsigned bank) {
+PfBufferMemory *PfBufferMemory::make(uint64_t requested, bool kernelView, unsigned bank, bool ordinary) {
     const uint64_t bytes = pf_dma_allocation_bytes(requested);
     if (bank >= pf_dma_bank_count()) return nullptr;
     const uint64_t cost = pf_dma_buffer_bytes(bytes, false);
@@ -555,7 +555,7 @@ PfBufferMemory *PfBufferMemory::make(uint64_t requested, bool kernelView, unsign
     PfBufferMemory *memory = new PfBufferMemory;
     if (memory) {
         memory->bank = bank;
-        if (memory->initDma(bytes, kernelView)) return memory;
+        if (memory->initDma(bytes, kernelView, ordinary)) return memory;
         memory->release();
     }
     returnBudget(cost, true);
@@ -717,11 +717,11 @@ bool PfBufferMemory::fillTables(uint64_t bytes) {
     return true;
 }
 
-bool PfBufferMemory::initDma(uint64_t bytes, bool kernelView) {
+bool PfBufferMemory::initDma(uint64_t bytes, bool kernelView, bool ordinary) {
     // The arena keeps its one kernel view and its pages: the messages in it are small.
     PfBatch *batch = nullptr;
     uint64_t took = 0;
-    if (bytes >= PF_IOVA_BLOCK && !kernelView) batch = static_cast<PfBatch *>(IOMallocType(PfBatch));
+    if (bytes >= PF_IOVA_BLOCK && !kernelView && !ordinary) batch = static_cast<PfBatch *>(IOMallocType(PfBatch));
     if (batch) took = takeRuns(bytes, batch);
     const bool ready = takePages(bytes, kernelView) && fillTables(bytes);
     if (ready) iova = mapBlocks(bank, bytes, tables, batch ? batch->block : nullptr, large);

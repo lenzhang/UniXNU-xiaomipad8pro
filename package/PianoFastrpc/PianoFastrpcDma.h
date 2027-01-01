@@ -97,7 +97,7 @@ class PfBufferMemory : public IOBufferMemoryDescriptor {
     bool fillLeaves(IOMemoryDescriptor *pages, uint64_t bytes, uint64_t *leaves);
     uint64_t ownSegment(uint64_t offset, IOByteCount *length);
     void maintain(uint64_t bytes, PfCacheOp op);
-    bool initDma(uint64_t bytes, bool kernelView);
+    bool initDma(uint64_t bytes, bool kernelView, bool ordinary);
     bool initImport(task_t task, uint64_t address, uint64_t bytes);
     int initWindow(PfReadImport *from, uint64_t offset, uint64_t bytes);
 public:
@@ -105,8 +105,8 @@ public:
     unsigned bank = 0;
     uint64_t bytes() const {return payload;}
     uint64_t dsp() const {return pf_dsp_addr(pf_compute_cb(bank)->reg, iova);}
-    // The driver's own zero-filled write-combined pages in bank (default 0: compute-cb@1).
-    static PfBufferMemory *make(uint64_t requested, bool kernelView = false, unsigned bank = 0);
+    // The driver's own zero-filled write-combined pages in bank (default 0: compute-cb@1). ordinary: no search for contiguous ones.
+    static PfBufferMemory *make(uint64_t requested, bool kernelView = false, unsigned bank = 0, bool ordinary = false);
     // Zero-copy import of a caller's already-mapped, page-aligned range: the pages are pinned (prepared) here and stay
     // wired until unmap is confirmed; complete() and release() follow the SMMU fence. The caller may unmap its VA
     // meanwhile (kIOMemoryPersistent), as PianoA830's BoImport does. The imported pages belong to the caller: this

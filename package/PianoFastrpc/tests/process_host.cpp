@@ -586,6 +586,19 @@ static void buffers() {
 }
 
 // Zero-copy imported buffers: the caller's aligned pages become a client handle; the DSP reads and writes them in place.
+// The allocation's one flag reaches the memory; every other bit is accepted and means nothing.
+static void allocFlags() {
+    Client s;
+    for (const uint32_t flags : {0u, 1u, ~0u & ~0x100u, 0x100u, ~0u}) {
+        int32_t handle = 0;
+        CHECK_EQ(pf_uc_alloc_buffer(s.uc, 3 << 20, flags, &handle), 0);
+        auto *const memory = static_cast<PfBufferMemory *>(pf_uc_buffer_memory(s.uc, handle));
+        CHECK(memory && memory->ordinary == !!(flags & 0x100));
+        if (memory) memory->release();
+        CHECK_EQ(pf_uc_free_buffer(s.uc, handle), 0);
+    }
+}
+
 static void importBuffers() {
     Client a;
     const int module = a.open("echo");
@@ -1950,7 +1963,7 @@ int main(int argc, char **argv) {
     idleRoot = gRoot->zones.payloads.used_bytes;
     const struct {const char *name; void (*run)();} cases[] = {
         {"wireShape", wireShape},                      // first: it pins sequence numbers, handles and addresses
-        {"lifecycle", lifecycle}, {"capabilities", capabilities}, {"buffers", buffers}, {"importBuffers", importBuffers},
+        {"lifecycle", lifecycle}, {"capabilities", capabilities}, {"buffers", buffers}, {"allocFlags", allocFlags}, {"importBuffers", importBuffers},
         {"readImports", readImports}, {"readImportEnds", readImportEnds}, {"together", together}, {"deaths", deaths}, {"frozenRun", frozenRun},
         {"cycles", cycles}, {"replaced", replaced}, {"unconfirmed", unconfirmed}, {"wedged", wedged}, {"lateCreate", lateCreate},
         {"lateAnswers", lateAnswers}, {"fullTable", fullTable}, {"manyQueries", manyQueries}, {"fullDriver", fullDriver},

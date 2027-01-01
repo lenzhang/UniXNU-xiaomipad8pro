@@ -1076,7 +1076,7 @@ PfBuffer *bufferOf(PfClient *client, int32_t handle) {
     PfBuffer &buffer = client->buffers[handle - 1];
     return buffer.memory ? &buffer : nullptr;
 }
-int allocBuffer(PfClient *client, uint64_t bytes, int32_t *handle) {
+int allocBuffer(PfClient *client, uint64_t bytes, int32_t *handle, bool ordinary = false) {
     if (client->closed) return ENOTCONN;
     const uint64_t size = pf_dma_allocation_bytes(bytes);
     if (!size) return EINVAL;
@@ -1087,7 +1087,7 @@ int allocBuffer(PfClient *client, uint64_t bytes, int32_t *handle) {
     if (bankRc) return bankRc;
     for (unsigned i = 0; i < PF_UC_BUFFERS; ++i) {
         if (client->buffers[i].memory) continue;
-        PfBufferMemory *const memory = PfBufferMemory::make(size, false, bank);
+        PfBufferMemory *const memory = PfBufferMemory::make(size, false, bank, ordinary);
         if (!memory) {
             pf_say("rpcmem: no memory for %llu bytes", (unsigned long long)size);
             return ENOMEM;
@@ -1557,9 +1557,9 @@ int pf_uc_invoke(PfClient *client, uint32_t handle, uint32_t sc, const PfKernArg
     return rc;
 }
 
-int pf_uc_alloc_buffer(PfClient *client, uint32_t bytes, uint32_t, int32_t *handle) {
-    ClientLock hold(client);             // the flags are heap hints: DMA memory has one cache mode
-    return allocBuffer(client, bytes, handle);
+int pf_uc_alloc_buffer(PfClient *client, uint32_t bytes, uint32_t flags, int32_t *handle) {
+    ClientLock hold(client);
+    return allocBuffer(client, bytes, handle, flags & PF_ALLOC_ORDINARY_PAGES);
 }
 // Import the caller's own wired pages as a buffer of its bank: no copy, no new pages. A buffer handle works like an
 // allocated one (invoke args, MEM_MAP, FREE); free unmaps the SMMU translation and only then unwires the caller's pages.

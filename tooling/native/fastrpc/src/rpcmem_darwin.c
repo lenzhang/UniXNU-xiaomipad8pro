@@ -53,13 +53,12 @@ void rpcmem_init(void) {}
 void rpcmem_deinit(void) {}
 
 static void *allocInternal(int heapid, uint32_t flags, size_t size) {
-    (void)flags;                          /* DMA mappings use write combining */
     if (heapid == RPCMEM_HEAP_ID_SECURE) return NULL;
     if (!size || size > UINT32_MAX) return NULL;    /* ALLOC_DMA_BUFF carries a uint32_t size. */
     PfTransport *t = pf_port_transport();
     if (!t || !t->alloc || !t->map) return NULL;
     int32_t handle = -1;
-    if (t->alloc(t, (uint32_t)size, 0, &handle)) return NULL;
+    if (t->alloc(t, (uint32_t)size, flags & RPCMEM_ORDINARY_PAGES, &handle)) return NULL;
     void *addr = NULL;
     uint64_t bytes = 0;
     if (t->map(t, handle, &addr, &bytes)) {
@@ -95,7 +94,7 @@ void *rpcmem_alloc2(int heapid, uint32_t flags, size_t size) {
 
 /* The reference library's internal entry (rpcmem_internal.h's), the one dspqueue allocates its process state and
  * queue buffers with: RPCMEM_HEAP_NOREG says "do not register it with every session", which on this port is the
- * only behaviour there is (a buffer is DSP-reachable from its mapping on, flags are accepted and ignored), and the
+ * only behaviour there is (a buffer is DSP-reachable from its mapping on, the flag is accepted and ignored), and the
  * 4 KiB alignment the queue checks for is the mapping's. */
 void *rpcmem_alloc_internal(int heapid, uint32_t flags, size_t size) {
     return allocInternal(heapid, flags, size);
