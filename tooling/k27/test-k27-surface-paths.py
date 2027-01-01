@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Test the shorter kernel paths of k27 0231 to 0236 with the kernel's own code.
+"""Test the shorter kernel paths of k27 0231 to 0235 with the kernel's own code.
 
 The changed functions are cut out of the patched tree and run on the host: the sequence lock of the time accounts on
 real CPUs (surface-paths/seqlock.c), pmap_enter_pte() over a model of eight CPUs with a TLB each (pmap.c), and the
@@ -125,11 +125,6 @@ class SurfacePaths(unittest.TestCase):
         self.assertNotIn('platform_cache_idle_enter', self.source('osfmk/arm64/cpu.c'))
         text = self.source('osfmk/arm/cpuid.c')
         self.assertLess(text.rindex('c_bulksize_op = cpuid_cache_info_p->'), text.index('cpuid_cache_info_p->c_bulksize_op = 0;'))
-
-    def test_0236_kernel_ssbs(self):
-        self.assertIn('\n#define HAS_ARM_FEAT_SSBS2 1\n', self.source('pexpert/pexpert/arm64/BCM2837.h'))
-        self.assertIn('#if __ARM_ARCH_8_5__ || HAS_ARM_FEAT_SSBS2\n#define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS\n', self.source('osfmk/arm64/proc_reg.h'))
-        self.assertIn('savestate->ssbs = 1;', self.source('osfmk/arm64/pcb.c'))
 
 
 if __name__ == '__main__':

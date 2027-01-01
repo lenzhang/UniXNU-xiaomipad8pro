@@ -21,7 +21,7 @@ effect, not the same text.
 | 0015 | deeper rest after a long wait | more here: 0061, 0162, 0182, 0183, 0209, 0228 |
 | 0016 | self-synchronising clock read | does not apply: `CNTVCTSS_EL0` traps under Gunyah (0160, 0172) |
 | 0017 | `hw.memsize` rounded to what is installed | **missing** on purpose: `hw.memsize` is what the unit has for macOS ([extra-ram.md](extra-ram.md)) |
-| 0018 | SSBS in the kernel | programs 0164, kernel **0236** |
+| 0018 | SSBS in the kernel | programs 0164; in the kernel tried and not taken, see below |
 | 0019, 0020 | sleep, quiet interrupt lines | same: 0062, 0205 to 0209, 0228 |
 | 0021 | `powerChangeDone` override | same: 0211 |
 | 0022 | a workloop's holder is named | same: 0156 |
@@ -57,5 +57,5 @@ Their numbers are from their machine with their kernel at EL2. Before and after 
 | 0233 | more than half of a fork's 1.9 ms | inferred: `fork`, and programs that fork |
 | 0234 | 7 ns of a syscall | inferred: nothing at a syscall, a few ns at each thread switch |
 | 0235 | with 0025, 0026: new memory a fifth faster, one broadcast 0.5 us | inferred: `fault`, `fill`, `fork`, `exec` |
-| 0236 | kernel work -6 to -28 % | inferred: all rows |
+| SSBS in the kernel (their 0018) | kernel work -6 to -28 % | measured on tablet 1, 2027-01-02, the same build but for this change, in processor cycles: `getppid` 616 to 670, `stat` 22,000 to 26,200: slower, so it is not here |
 | 0225, 0226 (W-456) | fork 1.87 to 0.38 ms with 0034 | its own job |
