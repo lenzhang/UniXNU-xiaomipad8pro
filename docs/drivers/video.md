@@ -286,7 +286,10 @@ Measured as `power.md` §6.4: one 1080p30 H.264 and one HEVC clip looped in Quic
 
 `PianoVideo` runs on IOPlatformExpertDevice. Its VT frontend registers `AppleVideoToolboxParavirtualizationDriver` on IOResources (IOUserClientClass
 `AppleVideoToolboxParavirtualizationUserClient`: Apple's names, because the sandbox lets a process open only the user clients it
-names) and the descriptor gains `com.apple.iokit.IOSurface`. The vendored files keep their `droidvm_*` symbol names (the native
+names) and the descriptor gains `com.apple.iokit.IOSurface`. Both classes register with the kext's own module
+start. Until v1.3.7 the driver registered them from `start()` with `OSMetaClass::preModLoad`/`postModLoad`, which takes the
+stalled-classes lock and then `sKextLock`; a kext that loaded at that moment took them the other way round, and the start of macOS hung
+for good (W-569). `check-kext-imports.py` refuses a kext that imports the two functions. The vendored files keep their `droidvm_*` symbol names (the native
 kext rule checks bundle, name and IOClass, not symbols). PianoVideo joins the power contract: off = every session paused and the core
 collapsed, votes dropped; on = nothing until the next session.
 

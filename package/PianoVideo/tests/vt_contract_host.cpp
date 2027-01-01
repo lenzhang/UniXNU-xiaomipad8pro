@@ -608,7 +608,6 @@ int droidvm_vthost_message(void *, const uint8_t *, uint32_t, const uint32_t *, 
   if (TransportScript *script = transportScript.load()) return script->answer();
   return stubHostRc.load();
 }
-void piano_video_late_init_PianoVideoVTParavirt() {}   // the class registration the real module load runs
 }
 
 struct StubTask { int pid; };
@@ -801,7 +800,7 @@ static NoteLines noteLines(const std::vector<std::string> &log) {
 static void refusedNoteTests() {
   const int parkStatus = -12903;   // kBadState: the parked/lease-pending dfrm answer
   // The kernel's own attach: the service is published with its capture region, as a client finds it.
-  CHECK(piano_video_vt_attach() == 0 && capture && captureLock);
+  CHECK(capture && captureLock);   // attachTests() published
   {
     // The burst a parked wallpaper drives: 1000 refused messages from one pid give today's
     // full line once, then one summary line per 60 s carrying the refusals since it.
@@ -1038,7 +1037,20 @@ static void grantListTests() {
   CHECK(!kernelGrantListNames(nullptr));
 }
 
+// The attachment while another thread loads kexts (PianoUsbHost's does, at the same moment of a start): it registers no class by
+// itself, so it cannot meet the loader in the middle. The classes come with the kext's own module start (W-569).
+static void attachTests() {
+  OSMetaClass::loaderRuns = true;
+  CHECK(piano_video_vt_attach() == 0);
+  CHECK(droidvm_vtpv_stage == 2);
+  CHECK(!OSMetaClass::hung && !OSMetaClass::stalledLock);
+  CHECK(OSMetaClass::registrations == 0);
+  CHECK(piano_video_vt_attach() == -1);   // once
+  OSMetaClass::loaderRuns = false;
+}
+
 int main() {
+  attachTests();
   gridWriterTests();
   grantListTests();
   refusedNoteTests();

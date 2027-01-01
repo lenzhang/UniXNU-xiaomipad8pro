@@ -296,11 +296,19 @@ struct SurfacePublisher {
 // carry, so the source itself needs no test branch of its own.
 struct kmod_info_t { char name[64]; };
 inline kmod_info_t g_kernel_kmod_info{{"PianoVideo"}};
-// The kernel's answers to the module load piano_video_vt_attach() runs before it publishes anything: a
-// module handle, then kIOReturnSuccess (an IOReturn, as in the kernel).
+// The two locks of a class registration (libkern/c++/OSMetaClass.cpp, OSKext.cpp): preModLoad() takes the stalled-classes lock and
+// keeps it, postModLoad() looks the kext up under sKextLock and lets go. The kext loader holds sKextLock over all of it, for every
+// kext it starts. Whoever registers classes without sKextLock takes the two the other way round and, met by a loader between two
+// kexts, hangs both for good. loaderRuns: another thread is loading kexts. hung: that meeting happened.
 struct OSMetaClass {
-  static void *preModLoad(const char *){return (void *)1;}
-  static IOReturn postModLoad(void *){return 0;}
+  static inline bool stalledLock=false, loaderRuns=false, hung=false;
+  static inline unsigned registrations=0;
+  static void *preModLoad(const char *){++registrations; stalledLock=true; return (void *)1;}
+  static IOReturn postModLoad(void *){
+    if(loaderRuns)hung=true;   // it has sKextLock and waits for the stalled-classes lock this thread keeps
+    stalledLock=false;
+    return 0;
+  }
 };
 #define OSTypeAlloc(type) new type
 #define OSDeclareDefaultStructors(name)

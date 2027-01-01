@@ -16,7 +16,6 @@
 #include <IOKit/IOSharedDataQueue.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSMetaClass.h>
-#include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
@@ -37,7 +36,6 @@ using pianovideo::frameLogging;
 namespace vtclient = pianovideo::vtclient;
 extern "C" vnode_t proc_getexecutablevnode(proc_t);
 
-extern kmod_info_t g_kernel_kmod_info;
 static IOBufferMemoryDescriptor *capture;
 extern "C" {
 void *droidvm_vthost_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid, vtclient::Identity identity);
@@ -123,7 +121,7 @@ struct droidvm_vtpv_record {
     uint32_t reserved;
     uint8_t payload[64];
 };
-// For the host rig: 1 the class registered, 2 the service published; selector calls by selector; opens; refused messages.
+// For the host rig: 1 the attachment began, 2 the service published; selector calls by selector; opens; refused messages.
 volatile uint32_t droidvm_vtpv_stage, droidvm_vtpv_opens, droidvm_vtpv_messages, droidvm_vtpv_refused, droidvm_vtpv_uuids;
 volatile uint32_t droidvm_vtpv_selectors[8];
 // registerNotificationPort: calls, the last type and result; the step buffers() last failed at (1 the queue, 2 its mapping,
@@ -526,9 +524,6 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
     return result;
 }
 
-#define PIANO_VIDEO_LATE_INIT(file) extern "C" void piano_video_late_init_##file(void) __asm__("__GLOBAL__sub_I_" #file ".cpp");
-PIANO_VIDEO_LATE_INIT(PianoVideoVTParavirt)
-
 // Publishes the service on IOResources, once.
 static int publish(void) {
     if (!droidvm_vthost_available()) return -1;   // no codec to stand for: VideoToolbox keeps its own
@@ -563,14 +558,11 @@ static int droidvm_vtpv_sysctl(struct sysctl_oid *oidp, void *, int, struct sysc
 
 static struct sysctl_oid droidvm_vtpv_oid;
 
-// Registers the classes in their own OSMetaClass module load (the static initializer staged for this call, as the other board
-// classes are) and the sysctl, and publishes the service when the caller enables VT.
+// Registers the sysctl and publishes the service when the caller enables VT. The two classes above register with the kext's own module
+// start, as every kext's do. Never from here (OSMetaClass::preModLoad .. postModLoad): that keeps the stalled-classes lock while it
+// waits for sKextLock, a kext load takes the two the other way round, and a start of macOS hung for good in between (W-569).
 int piano_video_vt_attach(void) {
     if (droidvm_vtpv_stage) return -1;
-    void *module = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if (!module) return -1;
-    piano_video_late_init_PianoVideoVTParavirt();
-    if (OSMetaClass::postModLoad(module)) return -1;
     droidvm_vtpv_stage = 1;
     // The refused-note ledger is shared by every user client: its lock has to exist before publish()
     // below can open the service, so no client can reach refusedNote() without it.
@@ -582,7 +574,7 @@ int piano_video_vt_attach(void) {
     droidvm_vtpv_oid.oid_name = "piano_video_vt";
     droidvm_vtpv_oid.oid_handler = droidvm_vtpv_sysctl;
     droidvm_vtpv_oid.oid_fmt = "I";
-    droidvm_vtpv_oid.oid_descr = "VideoToolbox paravirtualization: 1 classes registered, 2 service published";
+    droidvm_vtpv_oid.oid_descr = "VideoToolbox paravirtualization: 1 attaching, 2 service published";
     droidvm_vtpv_oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&droidvm_vtpv_oid);
     return publish();
