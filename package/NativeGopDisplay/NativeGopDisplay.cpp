@@ -53,6 +53,7 @@
 #include <sys/sysctl.h>
 #include "../PianoDpu/PianoDpuFlipClient.h"   // the zero-copy flip's request
 #include "../PianoDpu/DpuModes.h"
+#include <PianoDisplayEvents.h>
 #include <PianoRam.h>
 #include "../PianoDp/DpFake.h"                 // D6: the second, RAM-backed test display (piano-dp-fake)
 #include "../PianoA830/adreno830/NativeAdrenoABI.h"             // NativeAdrenoAbiFenceDiscarded
@@ -2311,6 +2312,13 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     }
     thread_deallocate(copier);
     GOPLOG("copy thread started\n");
+    if (!fExternal) {
+        // Before WindowServer can find a display: neither this driver nor its family signals a shared event, so Core Animation must
+        // not wait for one. While the screen is mirrored it did, 1.8 s for each picture (PianoDisplayEvents.h).
+        const char *const events = pianodisplayevents::verdictWord(pianodisplayevents::publish());
+        setProperty("PianoSharedEventsOff", events);
+        GOPLOG("Core Animation without display events: %s\n", events);
+    }
     // IOMobileFramebufferLegacy::start waits for IOSurfaceRoot, calls start_hardware, creates the default surface and registers.
     if (!IOMobileFramebufferLegacy::start(provider)) {
         GOPLOG("IOMobileFramebufferLegacy::start failed\n");

@@ -25,6 +25,8 @@ A transaction invalidates the inactive trailer with a checked wear reservation, 
 | Advisory UI hint | `piano-next-boot-target` with `macos`, `linux`, `android` or `windows`. Existing selector behavior still comes from the boot entry and its boot flag. |
 | Qualification | `piano-nvram-qual`, an inert marker of up to 64 printable non-space ASCII bytes. The dispatcher removes it after measuring persistence. |
 
+NativeGopDisplay adds one word for Core Animation, `disable_ca_shared_event=1`, to the running system's NVRAM `boot-args` in each boot ([PianoDisplayEvents.h](../package/include/PianoDisplayEvents.h)). It is never saved and the kernel's boot line is not touched.
+
 The configured boot entry stays authoritative for boot arguments, SIP, nonces and Image4, SEP and AMFI policy. Unknown keys and GUIDs have no disk restore authority. XNU still enforces runtime mutation, entitlement and deletion policy. The checksums detect tears and corruption. A party with direct media access can edit or replay the permitted preference or history values. Restoring `UANVRAM` makes it available to macOS through its early proxy. The UEFI picker runs earlier.
 
 NativeUfs projects the current common variables into stable key order and compares bytes. A CHRP header generation change alone causes no media write. CHRP gets Busy while new reviewed values wait for the worker. Changes outside the reviewed set get Unsupported even when the same call also queues reviewed values. The worker keeps the latest complete reviewed snapshot and records the committed sequence, status and wear diagnostics on the controller. Powerd's own success status is independent of the worker's durable completion.

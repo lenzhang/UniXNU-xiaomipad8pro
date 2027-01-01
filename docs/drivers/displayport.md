@@ -25,6 +25,23 @@ the UPSTREAM records of PianoDpu, PianoDp, NativeGopDisplay, PianoAudio and Pian
 - **AUX.** An access is tried 32 times, 500 us apart, whatever went wrong (Linux `drm_dp_dpcd_access`): the controller has one bit for a
   sink's no and its not yet. An EDID block starts over at its segment and offset.
 
+### Mirroring (`W-580`, 2027-01-01; host-tested, not yet run on the tablet)
+
+With "Mirror for" on, the external display keeps its own mode. WindowServer draws the desktop once more for it, scaled by the GPU, into
+two pictures of its size ("CA Clone Surface"), and hands them over as the whole frame. Our output neither scales nor turns anything, and
+a 3:2 desktop on a 16:9 display has bars at its sides, drawn by WindowServer.
+
+In a user's recording (v1.3.7, 1920 x 1080) mirroring ran for about 35 s, and in that time a picture ended 19 times in the GPU wait
+limit, each 1.8 to 1.9 s after the one before; the external display got one to sixteen pictures in 10 s. No display, link or memory error
+was counted. The cause is a promise nobody keeps: WindowServer gives each picture a shared event and asks the display, with the swap, to
+signal it after the last read (`IOMobileFramebufferSwapSetEventSignal`). Our display is an `IOMobileFramebufferLegacy`, a family without
+shared events. Only the clone surfaces are written again while such a signal is outstanding, so only mirroring waited for it.
+
+Core Animation has a setting for displays without events, which is off by itself on virtual machines with this same family:
+`disable_ca_shared_event=1` in NVRAM's `boot-args`. The built-in display's start adds that word
+([PianoDisplayEvents.h](../../package/include/PianoDisplayEvents.h)); `ioreg -rc NativeGopDisplay` shows `PianoSharedEventsOff` = `set`.
+A surface is then reused when its swap is done, as on those machines, and programs' own events go on working.
+
 The sections below this one that describe a pipe lease shared with the panel, a VBIF halt, bars or `native-gop-display-cursor-plane=0`
 for 4K60 are the record of the earlier design; that path is gone.
 
