@@ -143,7 +143,7 @@ class Log(io.TextIOBase):
 
 class Server(tablet.Events, Network):
     def __init__(self, send, installer=tablet.TabletInstaller, net=None, release=None, reboot=None,
-                 installer_options=None, mark=None, latest_release=None):
+                 installer_options=None, mark=None, latest_release=None, ended=None):
         self.send_line = send
         self.make = installer
         self.options = installer_options or {}
@@ -181,6 +181,12 @@ class Server(tablet.Events, Network):
         self.stopped_shown = False
         self.waiting = None   # the page of a run that died, whose log is sent once a network is there
         self.mark = mark or (lambda: subprocess.run([MARK]))
+        self.ended, self.left = ended, ''   # the code this program ended with a moment ago (init starts it again), and its log up to then
+        if ended is not None:
+            with contextlib.suppress(OSError):
+                self.left = self.kept().read_text(errors='replace')
+            self.log.write(f'==== The installer ended with code {ended}, this was its log ====\n' +
+                           self.left[-LAST_LOG:].replace(RUNNING, 'LAST SIGN OF LIFE:') + '\n==== It has started again ====\n')
 
     # Messages.
 
@@ -197,10 +203,13 @@ class Server(tablet.Events, Network):
             with contextlib.suppress(Exception):
                 self.keep(self.log_file(False))
 
+    def kept(self):
+        shell = self.options.get('shell')
+        return shell.path(tablet_log.LOG) if shell else Path(tablet_log.LOG)
+
     def keep(self, text):
         """The log as it is now, for installer-log: a computer may ask at any page."""
-        shell = self.options.get('shell')
-        place = shell.path(tablet_log.LOG) if shell else Path(tablet_log.LOG)
+        place = self.kept()
         staged = place.with_name(place.name + '.tmp')
         staged.write_bytes(text)
         staged.replace(place)
@@ -319,15 +328,18 @@ class Server(tablet.Events, Network):
     # A run the tablet did not survive.
 
     def take_stopped_run(self):
-        """(step, status) of the last run when the tablet died in it. Its log, and the kernel's console of that start where the memory still
-        has it, go in front of this session's: into every copy on the ESP from now on, and into a report."""
+        """(step, status) of the last run when the tablet, or this program alone, died in it. Its log, and the kernel's console of that start
+        where the memory still has it, go in front of this session's: into every copy on the ESP from now on, and into a report."""
         if self.stopped_shown:
             return None
-        text = self.probe.last_log()
+        text = self.left or self.probe.last_log()
         found = stopped_run(text, self.stopped)
         if not found:
             return None
         self.stopped_shown = True
+        if self.left:
+            self.report(self.kernel_report())   # the same kernel: who was killed for want of memory
+            return found
         console = self.probe.last_console()
         kernel = '(gone: another system has started since)' if console is None else '\n'.join(
             [line for line in console.splitlines() if not KERNEL_NOISE.search(line)][-CONSOLE_LINES:])
@@ -341,9 +353,11 @@ class Server(tablet.Events, Network):
         self.history = [self.welcome()]
         what_zh, what_en = (f'{STATUS[status][0]} · {STATUS[status][2]}', STATUS[status][3]) if status else ('', '')
         self.problem_detail = f'The last run stopped without an error: {step} / {status or "-"}'
+        why_zh, why_en = (('上次运行时平板突然重启或断电，没有留下错误信息。', 'The tablet restarted or lost power during the last run, without an error message.')
+                          if self.ended is None else (f'安装器意外停止（代码 {self.ended}），已经重新启动。',
+                                                      f'The installer stopped unexpectedly (code {self.ended}) and has started again.'))
         self.send(dict(screen='error', step=step, stopped=True, log=tablet.LOG, can_reboot_android=bool(self.can_reboot_android()),
-                       detail=('上次运行时平板突然重启或断电，没有留下错误信息。' + (f'最后在做：{what_zh}。' if status else '') + '点「继续」可以接着安装。 / '
-                               'The tablet restarted or lost power during the last run, without an error message. ' +
+                       detail=(why_zh + (f'最后在做：{what_zh}。' if status else '') + f'点「继续」可以接着安装。 / {why_en} ' +
                                (f'Last operation: {what_en}. ' if status else '') + "Tap 'Continue' to go on."),
                        log_tail=redact_log_tail(self.log.text()) or None, **self.stopped_feedback()))
 
@@ -657,8 +671,18 @@ class Server(tablet.Events, Network):
             self.log_turn.release()
 
     def keep_record(self, over):
+        seen = None
         while not over.wait(RECORD_SECONDS):
             self.record()
+            with contextlib.suppress(OSError):   # a loop device may just go
+                if (work := self.work()) != seen:   # a long check says nothing meanwhile, and init must not take it for a run that hangs
+                    seen = work
+                    self.mark()
+
+    def work(self):
+        """What the loop devices have read and written: all of an assembly goes through them, the log does not."""
+        counts = [stat.read_text().split() for stat in self.probe.path('/sys/block').glob('loop*/stat')]
+        return [(count[2], count[6]) for count in counts]
 
     def flush_log(self, in_transaction=False):
         """Copy the log to the ESP once it holds the installer's directory."""
@@ -999,7 +1023,7 @@ class Server(tablet.Events, Network):
         return not self.offline_ready()
 
 
-def main():
+def main(ended=None):
     release = json.loads(RELEASE.read_text()) if RELEASE.is_file() else {}
     ui = subprocess.Popen([UI], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 
@@ -1007,7 +1031,7 @@ def main():
         ui.stdin.write(line + '\n')
         ui.stdin.flush()
 
-    server = Server(send, release=release)
+    server = Server(send, release=release, ended=ended)
     server.start()
     threading.Thread(target=server.watch_host, daemon=True).start()
     threading.Thread(target=server.watch_host_handoff, daemon=True).start()

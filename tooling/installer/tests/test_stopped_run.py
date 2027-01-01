@@ -74,6 +74,65 @@ class StoppedRun(Protocol):
         _, sent = self.server(t)
         self.assertEqual(self.check(sent[-1])['screen'], 'welcome')
 
+    def test_an_installer_that_was_killed_says_so_as_it_starts_again(self):
+        """GitHub issue #39: the page stayed at the memory test for good. Init starts it again, with the code it ended with."""
+        t = self.tablet()
+        self.dies(t, 'memory')
+        t.dmesg = '[  509.2] Out of memory: Killed process 983 (python3)\n[  510.0] Kernel command line: androidboot.serialno=fixture'
+        server, sent = self.server(t, ended=137)
+        page = self.check(sent[-1])
+        self.assertEqual((page['screen'], page['stopped'], page['step']), ('error', True, 'download'))
+        self.assertIn('安装器意外停止（代码 137），已经重新启动。最后在做：内存', page['detail'])
+        self.assertIn('The installer stopped unexpectedly (code 137) and has started again. Last operation: This tablet returned', page['detail'])
+        self.assertNotIn('lost power', page['detail'])
+        self.assertIn('Killed process 983', page['log_tail'])
+        self.assertIn('LAST SIGN OF LIFE: step=download status=memory', server.log.text())
+        server.online = lambda: True
+        self.act(server, dict(action='back'))
+        self.assertEqual(self.check(sent[-1])['screen'], 'welcome')
+        self.act(server, *INSTALL, dict(action='confirm'))
+        self.assertEqual(self.check(sent[-1])['screen'], 'done')
+        self.assertIn('The installer ended with code 137', t.files()[tablet.LOG].decode())
+
+    def test_an_installer_that_ended_outside_a_run_shows_its_first_page_again(self):
+        t = self.tablet()
+        self.server(t)
+        server, sent = self.server(t, ended=245)
+        self.assertEqual(self.check(sent[-1])['screen'], 'welcome')
+        self.assertIn('The installer ended with code 245', server.log.text())
+
+    def test_what_a_killed_installer_left_mounted_is_taken_away(self):
+        t = self.tablet()
+        installer = tablet.TabletInstaller('install', shell=(shell := self.server(t)[0].options['shell']), work=self.folder / 'w')
+        left, ran = ['/dev/loop1 /run/piano/scratch ext4 rw 0 0', '/dev/sda35 /run/setup-esp vfat rw 0 0'], []
+
+        def run(command, **options):
+            ran.append(command)
+            if command.startswith('umount'):
+                left[:] = [line for line in left if line.split()[1] != command.split()[1]]
+            return 'MODEL=x\nMOUNTS\nproc /proc proc rw 0 0\n' + '\n'.join(left)
+        with mock.patch.object(shell, 'run', run):
+            installer.release_mounts(run('installer-device inspect'))
+        self.assertEqual(ran[1:-1], ['umount /run/setup-esp', 'umount /run/piano/scratch'])
+
+    def test_long_work_without_a_word_is_marked_and_a_hang_is_not(self):
+        t = self.tablet()
+        marks, seen = [], []
+        server, _ = self.server(t, mark=lambda: marks.append(1))
+        place = t.root / 'sys/block/loop3/stat'
+        place.parent.mkdir(parents=True)
+        steps = iter(((8, 0), (16, 0), (16, 99), (16, 200), (24, 1)))   # sectors done, what waits: a hang only waits longer
+
+        def wait(_):
+            seen.append(len(marks))
+            if step := next(steps, None):
+                place.write_text('  1 0 {0} 5 2 0 64 3 {1} {1} {1}\n'.format(*step))
+            return not step
+        marks.clear()
+        with mock.patch.object(server, 'record'):
+            server.keep_record(mock.Mock(wait=wait))
+        self.assertEqual(seen, [0, 1, 2, 2, 2, 3])
+
     def test_a_failure_that_was_shown_is_not_a_dead_run(self):
         t = self.tablet()
         server, sent = self.server(t)

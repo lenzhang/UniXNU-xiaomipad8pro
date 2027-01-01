@@ -34,11 +34,12 @@ installer-mark
         read -r up _ </proc/uptime; read -r last </run/installer-active || last=
         [ -e /run/installer-hold ] || [ -z "$last" ] || [ "$((${up%.*} - last))" -lt "$SESSION_SECONDS" ] || break
     done
-    sync
+    sync &   # not waited for, nor is reboot's own: where a filesystem hangs after a fault of the kernel, neither ever ends
+    sleep 10
     if [ -e /run/installer-host ] || ! pidof piano-installer-ui >/dev/null; then
         reboot-bootloader
     fi
-    reboot -f
+    reboot -n -f
 ) &
 for wd in /sys/class/watchdog/watchdog*; do
     [ -f "$wd/identity" ] || continue
@@ -170,12 +171,26 @@ until [ -e /sys/class/graphics/fb0 ] && set -- /sys/class/drm/card*-DSI-1 && [ -
     sleep 1
 done
 python3 /opt/piano/src/tooling/installer/touch.py </dev/null >/run/piano/touch.log 2>&1 &
-# The on-screen installer: it starts the interface and drives Wi-Fi, download and the disk.
-# It never ends on its own; when it does, its last words go on the panel.
+# The on-screen installer: it starts the interface and drives Wi-Fi, download and the disk. It never ends on its own. Killed for want of
+# memory, or by what a faulty memory did to it or to the interface, it starts again, knows the code it ended with, and its page says what
+# happened (setup_server.py). What it had started ends first: that would go on writing. Of one that ends at once the last words are on the panel.
 {
-    python3 /opt/piano/src/tooling/installer/piano-setup </dev/null >/run/piano/setup.log 2>&1
-    keep-picture --text
-    echo 'The installer has stopped:'; tail -n 40 /run/piano/setup.log
+    code=
+    while :; do
+        read -r began _ </proc/uptime
+        setsid python3 /opt/piano/src/tooling/installer/piano-setup $code </dev/null >>/run/piano/setup.log 2>&1 &
+        wait $!; code=$?
+        kill -9 -- -$! 2>/dev/null
+        /bin/losetup -D   # not the shell's own, which cannot; one that is mounted goes with its mount (tablet.py, release_mounts)
+        read -r ended _ </proc/uptime
+        if [ "$((${ended%.*} - ${began%.*}))" -ge 30 ]; then
+            installer-mark
+        else
+            keep-picture --text
+            echo "The installer has stopped ($code):"; tail -n 40 /run/piano/setup.log
+            sleep 10
+        fi
+    done
 } &
 mount -t configfs configfs /sys/kernel/config
 g=/sys/kernel/config/usb_gadget/piano-installer

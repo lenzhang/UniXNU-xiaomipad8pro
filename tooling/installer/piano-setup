@@ -44,4 +44,4 @@ if __name__ == '__main__':
     tablet = local.LocalSerial()
     if asked(tablet):
         update(tablet)
-    setup_server.main()
+    setup_server.main(*map(int, sys.argv[1:]))
