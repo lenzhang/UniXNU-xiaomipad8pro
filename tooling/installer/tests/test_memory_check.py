@@ -18,6 +18,7 @@ import memory_check  # noqa: E402
 
 BLOCK, PAGE = 1 << 20, 4096
 LIBC = ctypes.CDLL
+PLENTY = 1 << 40
 
 
 class Libc:
@@ -62,7 +63,7 @@ class Libc:
 class FreeMemory(unittest.TestCase):
     def check(self, cells=lambda block, turn: {}, blocks=3, **options):
         """One test, where nothing sets the gear of the DDR: as on a computer."""
-        libc, room = Libc(cells, **options), iter([memory_check.SPARE + 1] * blocks)
+        libc, room = Libc(cells, **options), iter([PLENTY] * blocks)
         said = io.StringIO()
         with mock.patch.multiple(memory_check, BLOCK=BLOCK, SECONDS=0, available=lambda: next(room, memory_check.SPARE),
                                  physical=lambda address: address), \
@@ -87,7 +88,7 @@ class FreeMemory(unittest.TestCase):
         one, two = libc.mapped[1], libc.mapped[2] + 5 * PAGE
         self.assertEqual(sorted(libc.offline), sorted((page, PAGE, 101) for page in (one, two, two + PAGE)))
         self.assertEqual(sorted(libc.freed), sorted(libc.mapped))
-        self.assertIn('3 bad pages of 4 KiB in 2 ranges, 0 blocks kept', said)
+        self.assertIn('3 bad pages of 4 KiB in 2 ranges, taken out of use until the next start; ', said)
         self.assertIn(': 5 wrong lines of 64 bytes, 794.73 per GB written\n', said)
         self.assertIn(f'MEMORY {one:#x} to {one + PAGE - 1:#x}: 1 bytes in 1 lines of 64, wrong in 1 patterns; bits that read 1 for 0: 0x04, '
                       '0 for 1: 0x00\n', said)
@@ -124,7 +125,7 @@ class FreeMemory(unittest.TestCase):
     def test_a_page_the_kernel_will_not_retire_stays_ours(self):
         libc, said = self.check(lambda block, turn: {9: lambda byte: byte ^ 1} if block == 1 else {}, refuse=True)
         self.assertEqual(sorted(libc.freed), sorted([libc.mapped[0], libc.mapped[2]]))
-        self.assertIn('1 bad pages of 4 KiB in 1 ranges, 1 blocks kept', said)
+        self.assertIn('1 bad pages of 4 KiB in 1 ranges, taken out of use until the next start, in 1 places with the 32 MiB around them; ', said)
 
     def test_it_never_ends_the_run_nor_keeps_the_memory(self):
         def breaks(block, turn):
@@ -135,11 +136,27 @@ class FreeMemory(unittest.TestCase):
         self.assertEqual(sorted(libc.freed), sorted(libc.mapped))
         self.assertIn('MEMORY not tested: OSError: no', said)
 
+    def test_pages_of_files_that_are_not_on_the_storage_yet_are_not_free(self):
+        """The tablet of GitHub issue #39 as the kernel killed the installer there: nearly all that MemAvailable names was of that kind."""
+        meminfo = 'MemTotal: 23613240 kB\nMemFree: 130308 kB\nMemAvailable: 1900000 kB\nDirty: 1880324 kB\nWriteback: 37696 kB\nHugePages_Total: 0\n'
+        with mock.patch('builtins.open', mock.mock_open(read_data=meminfo)):
+            self.assertLess(memory_check.available(), 0)
+
+    def test_a_block_is_taken_only_with_room_for_those_of_the_others(self):
+        room = memory_check.SPARE + 4 * BLOCK
+        for free, taken in ((room + 1, 1), (room, 0)):
+            libc, left = Libc(lambda block, turn: {}), iter([free])
+            with mock.patch.multiple(memory_check, BLOCK=BLOCK, SECONDS=0, available=lambda: next(left, 0)), \
+                    mock.patch.object(memory_check.os, 'cpu_count', lambda: 4), \
+                    mock.patch.object(ctypes, 'CDLL', lambda *args, **more: libc), contextlib.redirect_stdout(io.StringIO()):
+                memory_check.test()
+            self.assertEqual(len(libc.mapped), taken)
+
     def test_further_patterns_until_the_time_is_over(self):
         clock = iter(range(0, 1000, 5))
         with mock.patch.object(memory_check, 'time', mock.Mock(monotonic=lambda: next(clock))):
             libc = Libc(lambda block, turn: {})
-            room = iter([memory_check.SPARE + 1])
+            room = iter([PLENTY])
             with mock.patch.multiple(memory_check, BLOCK=BLOCK, available=lambda: next(room, 0)), \
                     mock.patch.object(ctypes, 'CDLL', lambda *args, **more: libc), contextlib.redirect_stdout(io.StringIO()) as said:
                 memory_check.test()

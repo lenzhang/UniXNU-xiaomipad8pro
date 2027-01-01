@@ -253,8 +253,12 @@ def cache_errors():
 
 
 def available():
+    """The bytes that can be taken without waiting for the storage. MemAvailable is free memory and nearly all pages of files
+    (si_mem_available), but one that is not on the storage yet cannot be given up before it is there; and behind a loop device that write
+    needs memory itself. With 1.9 GB of those the kernel killed the installer (GitHub issue #39)."""
     with open('/proc/meminfo') as lines:
-        return next(int(line.split()[1]) << 10 for line in lines if line.startswith('MemAvailable:'))
+        kib = {name: int(rest.split()[0]) for name, rest in (line.split(':') for line in lines)}
+    return kib['MemAvailable'] - kib['Dirty'] - kib['Writeback'] << 10
 
 
 def physical(address):
@@ -276,7 +280,7 @@ def test():
         return ((block // BLOCK + turn // 2) * 37 ^ turn % 2 * 0xff) & 0xff
 
     def take(_):
-        while available() > SPARE:
+        while available() > SPARE + os.cpu_count() * BLOCK:   # each of the others may be about to fill one
             block = libc.mmap(None, BLOCK, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
             if block == ctypes.c_void_p(-1).value:
                 return
@@ -354,8 +358,9 @@ def test():
     if not total:
         return 0
     print(f'MEMORY the wrong lines held: {", ".join(f"{kind} {count}" for kind, count in kinds.most_common())}; {moved} came otherwise when read '
-          f'again later, and {len(once)} more were right at once. {len(bad)} bad pages of 4 KiB in {len(ranges)} ranges, {len(kept)} blocks kept; '
-          f'pages in each GiB of addresses: {", ".join(f"{gib}: {count}" for gib, count in where.items())}', flush=True)
+          f'again later, and {len(once)} more were right at once. {len(bad)} bad pages of 4 KiB in {len(ranges)} ranges, taken out of use '
+          f'until the next start{f", in {len(kept)} places with the 32 MiB around them" if kept else ""}; pages in each GiB of addresses: '
+          f'{", ".join(f"{gib}: {count}" for gib, count in where.items())}', flush=True)
     for last in ranges[:SHOWN]:
         print(f'MEMORY {last["start"]:#x} to {last["end"] - 1:#x}: {last["bytes"]} bytes in {last["lines"]} lines of 64, wrong in '
               f'{last["turns"]} patterns; bits that read 1 for 0: {last["ones"]:#04x}, 0 for 1: {last["zeros"]:#04x}', flush=True)
