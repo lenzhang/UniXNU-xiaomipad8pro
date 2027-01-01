@@ -13,6 +13,7 @@ Older builds and their tables are in Git's history and in the `results-*.md` pag
 | ✅ | Start menu and change between systems | touch, volume keys and the keyboard cover (tablet 2, 12-31) | |
 | ✅ | Mac identity of its own for each tablet | 12-28 | |
 | ✅ | 16 KiB pages for 64-bit apps | Safari, Chrome, Edge, Firefox, VS Code, Discord and Bun start and run (tablet 1, 12-28) | |
+| ❌ | USB sticks and disks with exFAT or FAT | disk images of both formats do not open (tablet 2, 01-01) | the part of macOS that reads them is off |
 | ✅ | Linux virtual machines | 5 of 5 starts with 1 GiB (tablet 1, 12-28) | |
 | ✅ | Clock after a start | right within 24 s in 51 of 52 starts of users' tablets | |
 
@@ -24,6 +25,7 @@ Older builds and their tables are in Git's history and in the `results-*.md` pag
 | ✅ | Display off and on | 80 of 80 (tablet 1, 12-31); no failure in users' reports | |
 | 🟡 | Display sizes | sizes from 5/8 to 9/8 | some are less smooth than the default |
 | ✅ | GPU (DirectMetal) | 1100 MHz kept after 7.5 hours of sleep and after 94 °C; no GPU recovery in any of 23 users' reports | explicit `imageblock` / tile shaders and ray tracing in render passes are off |
+| ❌ | Computing with OpenCL | the test program is not compiled, error -11 (tablet 2, 01-01) | use the CPU or Metal setting if the program has one |
 | 🟡 | External display (USB-C) | picture, touch and extended desktop | frame timing at 60 Hz |
 | ✅ | Brightness, automatic brightness, rotation | confirmed by hand (12-31) | |
 
