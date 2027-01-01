@@ -2692,7 +2692,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   const bool physicalGone = freshStatus ? !fContract.connected || !fContract.sink :
                             S.portOk && !(S.port.attached && S.port.sourceSeen);
   y.physical_sink = physicalSink;
-  y.pps_offered = CpMcaObservation::offersPps(fMca);
+  y.pps_offered = CpMcaObservation::offersPps(fMca, fContract);
   y.service_generation = fMca.links;
   if (!fWasUp || (piano_mca_has(&fMca, McaBusVoltage) && fMca.value[McaBusVoltage] < 4000000) ||
       (piano_contract_status_fresh(&fContract, now) && (!fContract.connected || !fContract.sink))) y.attached = 0;
@@ -2785,7 +2785,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   if (S.st.route.ended_ms > goesFirstFrom && S.st.route.ended_ms <= now) goesFirstFrom = S.st.route.ended_ms;
   // The pump goes before the buck's 9 V (the Ubuntu port's order), from a mapped 5 V contract or the undecodable 5 V object the
   // firmware sits on after MiPPS.
-  gCpFirst = (S.drv.mipps_verified || (standard && CpMcaObservation::offersPps(fMca))) && fLink.st.hv == PIANO_CHG_HV_OFF && now >= gMippsDoneMs &&
+  gCpFirst = (S.drv.mipps_verified || (standard && CpMcaObservation::offersPps(fMca, fContract))) && fLink.st.hv == PIANO_CHG_HV_OFF && now >= gMippsDoneMs &&
              piano_cp_goes_first(piano_cp_start_gate(&y, &S.drv, &S.st), now - goesFirstFrom);
   const bool held = S.plan.owns_volt || S.plan.handback || cp.stopPending(), reserved = S.plan.reserve != 0;
   const piano_cp_out before = S.plan.out;
@@ -2795,9 +2795,11 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   fHistory.pumpInput(y, S.st, S.drv);
   piano_cp_decide(&y, &S.drv, &S.st, &S.plan);
   fHistory.pumpReason(y, S.st);
-  if (!S.plan.owns_volt || S.st.active_service != fMca.links || !fWasUp || y.source_loan)
+  // The watch reads the firmware's list and takes an empty one for an offer withdrawn, so it starts from a list the firmware has (W-525).
+  // Beside the source's own list that one is always empty: a withdrawn offer is then UCSI's to report, and the bus's.
+  if (!S.plan.owns_volt || S.st.active_service != fMca.links || !fWasUp || y.source_loan || S.mca.own)
     watchOffer(nullptr, 0);
-  else if (gArgs.write && fMca.policy && fMca.external && fMca.pump && S.st.state == PIANO_CPS_CC && S.plan.out.buck_icl_ma)
+  else if (S.mca.ready && gArgs.write && fMca.policy && fMca.external && fMca.pump && S.st.state == PIANO_CPS_CC && S.plan.out.buck_icl_ma)
     watchOffer(fChannel, S.st.req_word);
   const PianoCpPlan &p = S.plan;
   if (p.events & PIANO_CPS_EV_START) {
@@ -2910,7 +2912,7 @@ bool PianoPower::cpAnswered(uint64_t now)
 
 bool PianoPower::cpMcaAuthPending(uint64_t now) const
 {
-  return gCpSess && (gMipps.verified || (mippsFailedCurrent() && CpMcaObservation::offersPps(fMca))) &&
+  return gCpSess && (gMipps.verified || (mippsFailedCurrent() && CpMcaObservation::offersPps(fMca, fContract))) &&
          gMipps.cleared && gMippsDoneMs > gCpSess->revokedAuthMs &&
          gMippsLink == fMca.links && gMippsAttachMs == fLink.st.attach_ms && now >= gMippsDoneMs &&
          now - gMippsDoneMs <= CpMcaObservation::kFreshMs && gCpSess->mca.sampledMs <= gMippsDoneMs;
@@ -2979,7 +2981,7 @@ void PianoPower::filterCpWrites(uint64_t now)
   const bool mcaSafe = auth && S.st.mca_authority && S.mca.ready && S.mca.covers(S.st.req_mv, S.st.req_ma) &&
                       !fContract.notify_pending && !fContract.connector_event &&
                       piano_contract_status_fresh(&fContract, now) && fContract.connected && fContract.sink && fContract.pd &&
-                      piano_mca_has(&fMca, McaPdState) && fMca.value[McaPdState] == 2 &&
+                      S.mca.sinkReady(fMca) &&
                       S.mca.sampledMs && now - S.mca.sampledMs <= CpMcaObservation::kFreshMs;
   bool ppsQueued = false;
   unsigned dst = fMca.sent_write ? 1 : 0;
@@ -4345,7 +4347,7 @@ void PianoPower::serviceMca(uint64_t now)
   serviceSource(now);
   stepPolicy(now);
   if (gCpSess && gCpSess->mca.cycle != fMca.cycles) {
-    gCpSess->mca.capture(fMca, now, fLink.st.attach_ms, gCpSess->busReadMs);
+    gCpSess->mca.capture(fMca, now, fLink.st.attach_ms, gCpSess->busReadMs, &fContract);
     // the first look after a failed authentication, before the next decision asks for the buck's 9 V
     if (cpStandardCurrent(now) && gCpSess->st.state == PIANO_CPS_IDLE && fLink.st.hv == PIANO_CHG_HV_OFF) gCpSess->nextMs = now;
   }
@@ -5065,7 +5067,7 @@ void PianoPower::stepPolicy(uint64_t now)
     // Give the pump its first admission pass at 5 V, including the short wake safety settle.
     const bool settling = gCpSess->st.was_awake && now < gCpSess->st.awake_since_ms + PIANO_CPS_WAKE_SETTLE_MS;
     const bool firstProof = !(fLink.in.valid & PIANO_CHG_IN_PD_AUTH) && ChargeLink::pdAuthenticated(fMca, v.mippsCurrent);
-    const bool firstStandard = v.mippsFailed && !(fLink.in.valid & PIANO_CHG_IN_PD_STANDARD) && CpMcaObservation::offersPps(fMca);
+    const bool firstStandard = v.mippsFailed && !(fLink.in.valid & PIANO_CHG_IN_PD_STANDARD) && CpMcaObservation::offersPps(fMca, fContract);
     if (firstProof || firstStandard) gCpSess->nextMs = now;
     v.cpFirst |= gCpSess->attachMs != fLink.st.attach_ms || settling || firstProof || firstStandard || cpMcaAuthPending(now);
   }

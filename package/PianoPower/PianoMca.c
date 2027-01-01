@@ -188,6 +188,7 @@ void piano_mca_link(PianoMca *m, int up)
     piano_mca_pan_cancel(m);
     m->pan_enabled = 0;
     m->ucsi = 0;
+    m->pps5_word = m->pps5_seq = 0;
     m->valid &= m->owned;   /* the owner's fields are not the firmware's to lose */
     m->pdos = 0;
     m->settled = 0;
@@ -474,15 +475,17 @@ uint32_t piano_mca_next(PianoMca *m, uint8_t out[PIANO_MCA_REQUEST_BYTES])
     while (m->queued && m->cursor == NO_CYCLE && !m->source_blocks_writes) {
         const uint32_t property = m->queue[0].property, value = m->queue[0].value;
         const uint8_t bytes = m->queue[0].bytes;
-        const uint32_t wire = mca_wire(property);
+        const int pps5 = property == PIANO_MCA_PD_FIXED && value == 5000 && m->pps5_word;
+        const uint32_t wire = mca_wire(pps5 ? PIANO_MCA_PPS : property);
         if (m->policy && wire && piano_mca_write_allowed_for(m, property, value, bytes)) {
             zero(out, PIANO_MCA_REQUEST_BYTES);
             header(out, PIANO_MCA_OWNER, PIANO_MCA_OP_WRITE);
             put32(out + 12, wire);
             put32(out + 16, next_seq(m));
+            if (pps5) m->pps5_seq = m->seq;
             if (bytes == 1) out[20] = (uint8_t)value;
             else if (bytes == 16) for (unsigned w = 0; w < 4; ++w) put32(out + 20 + 4 * w, kOtgConfig[w]);
-            else put32(out + 20, value);
+            else put32(out + 20, pps5 ? m->pps5_word : value);
             m->sent_property = property;
             m->sent_opcode = PIANO_MCA_OP_WRITE;
             m->in_flight = 1;
@@ -629,6 +632,12 @@ void piano_mca_use_external_policy(PianoMca *m, int stop, int pps, int qc3)
     m->stop_allowed = m->policy && stop;
     m->pps_allowed = m->policy && pps;
     m->qc3_allowed = m->policy && qc3;
+}
+
+void piano_mca_5v_as_pps(PianoMca *m, uint32_t word)
+{
+    const uint32_t ma = (word & 0xffffu) * 50u;
+    m->pps5_word = (word >> 16) * 20u == 5000 && ma >= 500 && ma <= PIANO_CHG_PD_REQUEST_MAX_MA ? word : 0;
 }
 
 void piano_mca_allow_fast(PianoMca *m, int fcc_fast, int fv_hot)
@@ -970,7 +979,9 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
     if (type != PIANO_MCA_TYPE_REQUEST || length != PIANO_MCA_RESPONSE_BYTES) {m->ignored++; return McaIgnored;}
     /* The answer echoes the wire id; everything below (late-write and auxiliary matching, taken(), the ignored_* diagnostics)
      * sees the canonical property, as it always has with os3 on the wire. */
-    const uint32_t property = mca_canon(le32(data + 12)), retcode = le32(data + 16), seq = le32(data + 20);
+    const uint32_t retcode = le32(data + 16), seq = le32(data + 20), answered = mca_canon(le32(data + 12));
+    /* W-525: the 5 V request that left as a PPS word is answered as the 5 V request (piano_mca_5v_as_pps) */
+    const uint32_t property = answered == PIANO_MCA_PPS && seq && seq == m->pps5_seq ? PIANO_MCA_PD_FIXED : answered;
     /* the answer to a write the owner's timer gave up on: taken now (the request in flight, if any, has a later sequence) */
     if (m->late_pending && opcode == PIANO_MCA_OP_WRITE && seq == m->late_seq && property == m->late_property &&
         !(m->in_flight && seq == m->seq)) {

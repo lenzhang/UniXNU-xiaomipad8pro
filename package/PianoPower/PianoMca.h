@@ -192,6 +192,7 @@ typedef struct {
      * 20261130 parity: the stock write whitelist MCA:1245 is 100..4000 mA), fv_hot the float voltage 0x2007 = 4400 or 4060 mV
      * (piano-power-fv-hot: the warm row); both 0 by default */
     uint8_t fcc_fast, fv_hot, fv_cold, pd_buck, pd_mipps;
+    uint32_t pps5_word, pps5_seq;    /* piano_mca_5v_as_pps: the word, and the last request that left with it */
     uint32_t icl_want, fcc_want;     /* what the last cycle wanted (tries restart when it changes) */
     uint32_t icl_set, fcc_set;       /* what the firmware took since its start (0: nothing yet) */
     int32_t ext_tbat_c;              /* the gauges' temperature, from the owner */
@@ -309,6 +310,10 @@ int piano_mca_board_settled(const PianoMca *m);
  * source when hv_allowed, 0x21018 = 9000 only when hv_allowed, and 0x2011 = 5000/9000
  * only for qc3_allowed. */
 int piano_mca_write_allowed_for(const PianoMca *m, uint32_t property, uint32_t value, uint8_t bytes);
+/* W-525: 0x21018 = 5000 leaves as this 0x21017 word, 5 V at 500..3000 mA (0, or any other word: as itself). For a source raised by PPS
+ * out of the list only UCSI has: the firmware looks 0x21018 up in its own copy of the list, which is empty, and refuses it. The queue,
+ * the policy's acknowledgement and the log keep the 5 V request. */
+void piano_mca_5v_as_pps(PianoMca *m, uint32_t word);
 uint32_t piano_mca_take_events(PianoMca *m);
 /* The link's charger generation is configured: a whole cycle ended with no write due or in flight (so the board configuration and the
  * policy's writes are through, or given up) and the port enable was answered or timed out. PianoPower's quiet flag waits for it. */

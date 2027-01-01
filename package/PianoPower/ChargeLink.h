@@ -271,13 +271,21 @@ class ChargeLink {
   static void sourceList(PianoChargeInput &x, const PianoChargeContract &c)
   {
     x.pdos = c.pdos < 7 ? c.pdos : 7;
-    for (unsigned i = 0; i < x.pdos; ++i) {
-      const uint32_t raw = c.source_pdo[i];
-      const bool pps = (raw >> 28) == 12, fixed = !(raw >> 30);
-      x.pdo[i][0] = fixed ? ((raw >> 10) & 1023) * 50 : pps ? ((raw >> 8) & 255) * 100 : 0;
-      x.pdo[i][1] = fixed ? x.pdo[i][0] : pps ? ((raw >> 17) & 255) * 100 : 0;
-      x.pdo[i][2] = fixed ? (raw & 1023) * 10 : pps ? (raw & 127) * 50 : 0;
+    for (unsigned i = 0; i < x.pdos; ++i) piano_contract_source_row(c.source_pdo[i], x.pdo[i]);
+  }
+
+  // W-525: a voltage asked by PPS out of UCSI's list is given back by PPS, for the firmware has no such list and refuses 0x21018
+  // (piano_mca_5v_as_pps). The source's range that holds 5 V is kept while its contract is read again; 0: 0x21018, as for every other source.
+  uint32_t withdrawWord(const PianoMca &m)
+  {
+    if (!st.attached || m.pdos) pps5_ = 0;
+    else if ((in.valid & PIANO_CHG_IN_PDOS) && (in.valid & PIANO_CHG_IN_PDO_UCSI) && in.pdos) {
+      uint32_t ma = 0;
+      for (unsigned i = 0; i < in.pdos && i < 7; ++i)
+        if (in.pdo[i][0] < in.pdo[i][1] && in.pdo[i][0] <= 5000 && in.pdo[i][1] >= 5000 && in.pdo[i][2] > ma) ma = in.pdo[i][2];
+      pps5_ = ma ? piano_charge_pps_word(5000, ma < PIANO_CHG_PD_REQUEST_MAX_MA ? ma : PIANO_CHG_PD_REQUEST_MAX_MA) : 0;
     }
+    return st.hv_pps || st.volt_set_prop == PIANO_CHG_PPS ? pps5_ : 0;
   }
 
   // The live source lists an object above 5 V: in the firmware's list, or in UCSI's own while the firmware's was read and is empty
@@ -639,6 +647,7 @@ class ChargeLink {
       return;
     }
     if (in.physical_detach || plan.own_bus || ((in.valid & PIANO_CHG_IN_BUS) && (!st.attached || st.type >= 0))) naming_ = false;
+    piano_mca_5v_as_pps(&m, withdrawWord(m));
     for (unsigned i = 0; i < plan.writes; ++i) {
       const PianoChargeWrite &w = plan.write[i];
       const int r = piano_mca_queue(&m, w.property, w.value, w.bytes);
@@ -909,6 +918,7 @@ class ChargeLink {
   struct Shown {uint8_t cls = 0xff, hv = 0xff, charge = 0xff, why = 0xff, hold = 0xff; uint32_t icl = 0, fcc = 0;};
   uint32_t lastCycles_ = 0, answersAtDecision_ = 0, boardLinks_ = 0;
   uint32_t contractGeneration_ = 0, behindCycles_ = 0;
+  uint32_t pps5_ = 0;
   bool contractWasFresh_ = false, ppsContractRevoked_ = false;
   bool force_ = false, disableObligation_ = false;
   int8_t cableCc_ = -1, cableVbus_ = -1, ucsiSink_ = -1;

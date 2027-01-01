@@ -885,7 +885,7 @@ struct Charger {
     sys.buck_readback = current && observation.cycle != buckCycle && observation.iclMa >= 0 && observation.iclMa <= 500;
     if (current) ack.fill(sys, observation, 1);
     driver.now_ms = now;
-    first = (driver.mipps_verified || (sys.pd_auth_failed && CpMcaObservation::offersPps(m))) && buck.st.hv == PIANO_CHG_HV_OFF &&
+    first = (driver.mipps_verified || (sys.pd_auth_failed && CpMcaObservation::offersPps(m, contract))) && buck.st.hv == PIANO_CHG_HV_OFF &&
             piano_cp_goes_first(piano_cp_start_gate(&sys, &driver, &state), now - doneMs);
     piano_cp_decide(&sys, &driver, &state, &plan);
     if (plan.events & PIANO_CPS_EV_START) {startMs = now; buckCycle = m.cycles;}

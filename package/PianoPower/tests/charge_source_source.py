@@ -25,4 +25,5 @@ awake = re.search(r"^static IOPMDriverAssertionID gAwakeId;.*?^\}\n", source, re
 # mipps_attach_host.cpp's: the authentication's whole way from the attach to ordinary PD
 (out / "mipps_attach_code.inc").write_text("".join(function(n, True) for n in (
     "mippsWait", "mippsEligibleNow", "mippsFirstTurn", "mippsResultCurrent", "mippsExchangeCurrent", "mippsFailedCurrent", "serviceMipps",
-    "mippsText", "cpMcaAuthPending", "cpMcaAuthCurrent", "cpStandardCurrent", "buckStandardCurrent", "offerFirmwarePdos")))
+    "mippsText", "cpMcaAuthPending", "cpMcaAuthCurrent", "cpStandardCurrent", "buckStandardCurrent", "offerFirmwarePdos",
+    "pumpText", "runCpSession")))

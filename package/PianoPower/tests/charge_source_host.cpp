@@ -23,6 +23,7 @@
 #include "ReverseVbus.h"
 #include "FirmwareSource.h"
 #include "ChargePumpMca.h"
+#include "ChargePumpStatus.h"
 #include "ChargeMipps.h"
 #include "ChargeLink.h"
 #include "ChargeHistory.h"
@@ -112,7 +113,7 @@ __attribute__((format(printf, 1, 2))) void note(const char *fmt, ...)
 }
 // PianoPower.cpp parseArgs's defaults, without the pump and the MiPPS exchange (no SC8541, no keys: a computer has neither).
 struct Args {
-  bool dpLive = false, mipps = false, reverseVbus = false, sourceLease = false, ownBus = true;
+  bool dpLive = false, mipps = false, reverseVbus = false, sourceLease = false, ownBus = true, write = true;
   uint32_t ucsi = 1, writeMs = 3000, ps = 1, psFloor = 0, psInject = 0;
   bool psGuard = true, psFields = true, psHealth = true, psAcSync = true, psAcDebounce = true;
 } gArgs;
@@ -133,6 +134,35 @@ constexpr uint64_t kMippsTurnMs = 10000;
 int gPdoCanon = 1;
 PianoMcaAux gMippsAux;
 void read_random(void *p, size_t n) {for (size_t i = 0; i < n; ++i) static_cast<uint8_t *>(p)[i] = uint8_t(rand());}
+#endif
+#ifdef MIPPS_ATTACH   // the pump's chip for the shipping runCpSession: on and off as told, its ADC from the bench's charger
+constexpr size_t kPumpText = 704;
+uint32_t gLadderRefusedPps, gCpFaults;
+}  // namespace
+namespace pianopower {
+struct BenchPump {
+  std::function<void(piano_cp_adc *)> sense;
+  bool on = false, proven = false;
+  uint64_t guardAt = 0;
+  unsigned starts = 0;
+  bool stopPending() const {return guardAt != 0;}
+  bool switching() const {return on;}
+  bool lost() const {return false;}
+  bool renew(I2cBus &) {return true;}
+  uint32_t takeFaults() {return 0;}
+  uint32_t blockRereads() const {return 0;}
+  void pollSwitching(I2cBus &) {if (guardAt && gNow >= guardAt) {guardAt = 0; proven = true;}}
+  bool readAdc(I2cBus &, piano_cp_adc *adc) {sense(adc); return true;}
+  void fill(piano_cp_in *in) const {in->present = in->ctrl2_valid = in->stat_valid = 1; in->lost = 0; in->switching = on; in->stop_proven = proven;}
+  bool start(I2cBus &, uint32_t) {on = true; proven = false; ++starts; return true;}
+  void stop(I2cBus &, uint32_t) {on = false; proven = false; guardAt = gNow + PIANO_CP_GUARD_MS;}
+  bool setBusOcp(I2cBus &, uint32_t) {return true;}
+  bool idleAdc(I2cBus &) {return true;}
+  void disarm(I2cBus &) {}
+};
+}  // namespace pianopower
+#define Sc8541 BenchPump
+namespace {
 #endif
 Sc8541 *gCpHook;
 void *gIo;
@@ -370,6 +400,12 @@ class PianoPower : public IOService {
   bool cpMcaAuthPending(uint64_t now) const;
   bool cpStandardCurrent(uint64_t now, bool *unavailable = nullptr, bool holding = false, bool buck = false) const;
   bool buckStandardCurrent(uint64_t now) const;
+  void runCpSession(uint64_t now, I2cBus &bus);
+  void pumpText(char *buf, size_t cap) const;
+  struct Pins {struct {struct {bool va = true;} page;} sda, scl;};
+  Pins gBuses[2];
+  GaugeReading readGauge(I2cBus &) const {return fPack[0];}
+  GaugeReading readBus(Pins &) const {return fPack[1];}
 #else
   bool mippsExchangeCurrent() const {return false;}
   bool mippsFailedCurrent() const {return false;}
@@ -380,7 +416,7 @@ class PianoPower : public IOService {
   bool buckStandardCurrent(uint64_t) const {return false;}
 #endif
   void applyChargeRequest(uint64_t) {}
-  void sampleSafety(uint64_t now) {fSafetyMs = now;}
+  void sampleSafety(uint64_t now, I2cBus * = nullptr) {fSafetyMs = now;}
   bool boardTemps(piano_board_temps &b, uint64_t)
   {
     b = {};
@@ -452,7 +488,7 @@ struct Bench {
 
   Bench()
   {
-    gNow = 1000; gFw = {}; gArgs = {}; gSourcePower = {}; gOffer = {}; gCpSess = nullptr; gPort = {}; gPortReads = true;
+    gNow = 1000; gFw = {}; gArgs = {}; gSourcePower = {}; gOffer = {}; gCpSess = nullptr; gCpHook = nullptr; gPort = {}; gPortReads = true;
     gMipps = {}; gMippsActive = false; gRoot = {}; gShown = {}; gWakeReason = "power-key";
     gGaugeOwner = {}; gChargingShown = {}; gGaugeShown = GaugeShown::complete;
     gOfferLock = &gLock;
@@ -539,9 +575,17 @@ struct Bench {
     p.serviceMipps(gNow);
     if (gCpSess && p.fWasUp && piano_contract_status_fresh(&p.fContract, gNow) && (!p.fContract.connected || !p.fContract.sink))
       gCpSess->revokedAuthMs = gNow;       // runCpSession's, without its pump
+    if (gCpHook && gNow >= gCpSess->nextMs) {
+      const I2cIo io = {};
+      I2cBus bus(io);
+      p.runCpSession(gNow, bus);
+      p.serviceMca(gNow);                  // what it queued leaves in this pass, as in the worker's
+    }
+    (void)piano_power_offer_poll();
 #endif
     next = deadline();
 #ifdef MIPPS_ATTACH
+    if (gCpHook) next = std::min(next, gCpSess->nextMs);
     if (gMippsWakeMs && gMippsWakeMs < next) next = gMippsWakeMs;
 #endif
     const auto seen = piano_usbc_observe(&p.fContract, 1, 1, gNow);

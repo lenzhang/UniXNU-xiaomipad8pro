@@ -1312,14 +1312,23 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
         s->hv_retry_ms = now;
         if (s->hv == PIANO_CHG_HV_BLOCKED) s->hv = PIANO_CHG_HV_OFF;
     }
+    /* W-525: the firmware refuses the 5 V request (its own copy of the list is empty or has no such object, adsp.b19 0x60028170-
+     * 0x60028314), and the contract and the bus read 5 V. Nothing is left to withdraw when it never took a raise, or when the last one it
+     * took is older than any raise needs to arrive: with that copy empty it acknowledges a PPS word and does nothing (0x60027570), and a
+     * source may end a raise by itself. Without this the reduced current of the withdrawal stood until the cable was pulled. */
+    const int volt_refused = at5 && s->volt_want_prop == PIANO_CHG_PD_FIXED && s->tries[PIANO_CHG_S_VOLT] >= TRIES &&
+                             (!s->volt_set_prop || (s->volt_want_value == 5000 && now >= s->hv_asked_ms + HV_SETTLE_MS)) &&
+                             s->want[PIANO_CHG_S_VOLT] == s->volt_want_value && !(s->pending & (1u << PIANO_CHG_S_VOLT));
     if (s->contract_mode_change) {
         strict_fallback(in, s, p, PIANO_CHG_FALLBACK_MODE);
         /* The mode-change obligation survives cable loss, including detach clearing the old request and its ACK. */
         s->contract_transition = 1;
         s->transition_ma = barrier_ma(in, 0);
         want_volt(s, PIANO_CHG_PD_FIXED, 5000);
-        if (returned5 && s->volt_set_prop == PIANO_CHG_PD_FIXED && s->volt_set_value == 5000 &&
-            !(s->pending & (1u << PIANO_CHG_S_VOLT)) && strict_barrier(in, s)) {
+        const int refused5 = volt_refused && s->volt_want_value == 5000;
+        if (((returned5 && s->volt_set_prop == PIANO_CHG_PD_FIXED && s->volt_set_value == 5000 &&
+              !(s->pending & (1u << PIANO_CHG_S_VOLT))) || refused5) && strict_barrier(in, s)) {
+            if (refused5) s->volt_want_prop = s->volt_want_value = s->volt_set_prop = s->volt_set_value = 0;
             s->contract_mode_change = s->contract_transition = 0;
             s->hv = PIANO_CHG_HV_OFF;
             s->hv_retry_ms = now;
@@ -1346,13 +1355,6 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
         strict_fallback(in, s, p, PIANO_CHG_FALLBACK_SAFETY);
         return 0;
     }
-    /* W-525: the firmware refuses the 5 V request (its own copy of the list is empty or has no such object, adsp.b19 0x60028170-
-     * 0x60028314), and the contract and the bus read 5 V. Nothing is left to withdraw when it never took a raise, or when the last one it
-     * took is older than any raise needs to arrive: a PPS word goes past that copy, so it can be taken, and then ignored or ended by the
-     * source, where 0x21018 is not. Without this the reduced current of the withdrawal stood until the cable was pulled. */
-    const int volt_refused = at5 && s->volt_want_prop == PIANO_CHG_PD_FIXED && s->tries[PIANO_CHG_S_VOLT] >= TRIES &&
-                             (!s->volt_set_prop || (s->volt_want_value == 5000 && now >= s->hv_asked_ms + HV_SETTLE_MS)) &&
-                             s->want[PIANO_CHG_S_VOLT] == s->volt_want_value && !(s->pending & (1u << PIANO_CHG_S_VOLT));
     if (volt_refused && s->volt_want_value == 5000) {
         s->volt_want_prop = s->volt_want_value = 0;
         s->volt_set_prop = s->volt_set_value = 0;
@@ -3216,7 +3218,7 @@ void piano_charge_cp_handback(PianoChargeState *s, uint32_t word, uint64_t now)
     s->tries[slot] = s->mismatch[slot] = s->rewrites[slot] = 0;
     s->contract_transition = 1;
     s->transition_ma = 500;
-    s->hv_retry_ms = now;
+    s->hv_retry_ms = s->hv_asked_ms = now;   /* asked: the pump's last word is as young as this (volt_refused) */
     if (s->hv != PIANO_CHG_HV_BLOCKED) s->hv = PIANO_CHG_HV_OFF;
     /* the mode-change path: the barrier, vSafe5V, the bus back below 6 V, and only then a new 9 V */
     s->hv_qc = 0; s->hv_pps = 1;

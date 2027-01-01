@@ -56,7 +56,7 @@ struct Bench {
   int flipRdoAfterStatus = -1;    // change the RDO after this many status reads (Verify disagreement)
   std::vector<PianoChargeWrite> writes;
   // W-525: PianoPower's gate for a 9 V request without an authentication (buckStandardCurrent)
-  enum {GateOff, GateStrict, Gate} gate = GateOff;   // GateStrict: as before W-525, the pump's proof alone
+  enum {GateOff, GateStrict, Gate} gate = GateOff;   // GateStrict: as before W-525, from the firmware's list alone
   bool refusesVolt = false;       // 0x21018 and 0x21017 are answered with an error
   uint64_t authDoneMs = 0;        // the end of this attachment's failed MiPPS exchange
   CpMcaObservation observation;
@@ -102,7 +102,7 @@ struct Bench {
     v.packs = packs; v.packsFresh = true; v.packsMs = now; v.board = &board;
     v.mippsPending = mippsPending; v.cpFirst = cpFirst;
     if (gate != GateOff) {
-      observation.capture(m, now, link.st.attach_ms, now);
+      observation.capture(m, now, link.st.attach_ms, now, gate == Gate ? &contract : nullptr);
       const bool holding = link.st.hv == PIANO_CHG_HV_ASKED || link.st.hv == PIANO_CHG_HV_ON;
       v.mippsBusy = verify != 0;
       v.mippsFailed = !mippsPending &&
@@ -840,7 +840,11 @@ static void usbAWithoutFirmwareList() {
   n = b; n.contract.pdo_origin = PIANO_CONTRACT_PDO_FIRMWARE; CHECK(!proof(n, true));
   n = b; n.authDoneMs = n.now; CHECK(!proof(n, true));
   n = b; n.m.links++; CHECK(!proof(n, true));
-  CHECK(!b.observation.standardCurrent(b.m, b.contract, b.now, b.link.st.attach_ms, 0, true, false, true));   // the pump stays out
+  // the pump's proof takes the same list, which has no PPS object here: nothing for it to ask. A firmware list ends it as well.
+  const auto pump = [](const Bench &x) {return x.observation.standardCurrent(x.m, x.contract, x.now, x.link.st.attach_ms, 0, true, false, true);};
+  CHECK(pump(b) && !CpMcaObservation::offersPps(b.m, b.contract) && !pump(was));
+  n = b; n.m.pdos = 2; CHECK(!pump(n));
+  n = b; n.m.valid &= ~(1u << McaPdos); CHECK(!pump(n));
   // the request is taken and nothing follows, or the firmware answers it with an error (its own copy of the list has no 9 V,
   // adsp.b19 0x60028170): 5 V at the full 3 A in between, and at most one short try in eight minutes in the end
   for (const bool refused : {false, true}) {

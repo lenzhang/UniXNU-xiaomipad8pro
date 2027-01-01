@@ -118,6 +118,14 @@ static inline int piano_contract_decode(const uint32_t *pdo, unsigned count, uin
     return 1;
 }
 
+/* One object of the source's own list as an 0x21011 triplet: minimum mV, maximum mV, mA. Another kind than fixed and PPS: an empty slot. */
+static inline void piano_contract_source_row(uint32_t raw, uint32_t row[3]) {
+    const int pps = (raw >> 28) == 12, fixed = !(raw >> 30);
+    row[0] = fixed ? ((raw >> 10) & 1023u) * 50u : pps ? ((raw >> 8) & 255u) * 100u : 0;
+    row[1] = fixed ? row[0] : pps ? ((raw >> 17) & 255u) * 100u : 0;
+    row[2] = fixed ? (raw & 1023u) * 10u : pps ? (raw & 127u) * 50u : 0;
+}
+
 enum {
     PianoContractIdle = 0, PianoContractProbe, PianoContractCapability,
     PianoContractStatus, PianoContractPdos0, PianoContractPdos4,

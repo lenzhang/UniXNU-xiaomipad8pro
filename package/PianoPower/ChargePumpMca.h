@@ -46,9 +46,27 @@ struct CpMcaObservation {
   int32_t busMv = 0, iclMa = -1, buckMa = -1;
   bool verified = false;
   bool ready = false;
+  bool own = false;   // the rows are the source's own list, as UCSI gives it
 
-  void capture(const PianoMca &m, uint64_t now, uint64_t attach, uint64_t busReadMs)
+  // W-525: a whole cycle read the firmware's list as empty and UCSI gave the source's own (ChargeContract.h, pdo_ask). This firmware side
+  // also gives no PD state for such a source (0x2100d reads 1, as with no cable).
+  static bool ownList(const PianoMca &m, const PianoChargeContract &c)
   {
+    return piano_mca_has(&m, McaPdos) && !m.pdos && c.pdo_origin == PIANO_CONTRACT_PDO_UCSI && c.pdo_ask == PIANO_CONTRACT_ASK_YES;
+  }
+
+  // The firmware's side of a PD sink with these rows: its own PD state, or, beside the source's own list, that it still has none.
+  bool sinkReady(const PianoMca &m) const
+  {
+    return own ? piano_mca_has(&m, McaPdos) && !m.pdos : piano_mca_has(&m, McaPdState) && m.value[McaPdState] == 2;
+  }
+
+  // c: where the source's own list would be (none: the firmware's list only)
+  void capture(const PianoMca &m, uint64_t now, uint64_t attach, uint64_t busReadMs, const PianoChargeContract *c = nullptr)
+  {
+    // a contract that is being read again has no list for that time: the last one of this attachment stays
+    const bool listed = c && ownList(m, *c) && piano_contract_held(c, now);
+    own = listed || (c && own && ready && link == m.links && attachMs == attach && !c->valid && piano_mca_has(&m, McaPdos) && !m.pdos);
     cycle = m.cycles;
     link = m.links;
     attachMs = attach;
@@ -58,11 +76,14 @@ struct CpMcaObservation {
     iclMa = piano_mca_has(&m, McaIcl) ? m.value[McaIcl] : -1;
     buckMa = piano_mca_has(&m, McaBusCurrent) ? m.value[McaBusCurrent] / 1000 : -1;
     verified = piano_mca_has(&m, McaPdVerified) && m.value[McaPdVerified] == 1;
-    ready = piano_mca_has(&m, McaPdState) && m.value[McaPdState] == 2 &&
-            piano_mca_has(&m, McaPdos) && m.pdos && piano_mca_has(&m, McaVerify) && !m.value[McaVerify];
-    count = ready && m.pdos <= 7 ? m.pdos : 0;
-    for (unsigned i = 0; i < count; ++i)
-      for (unsigned j = 0; j < 3; ++j) pdo[i][j] = m.pdo[i][j];
+    ready = sinkReady(m) && piano_mca_has(&m, McaPdos) && (own || m.pdos) && piano_mca_has(&m, McaVerify) && !m.value[McaVerify];
+    if (own && !listed) return;
+    const unsigned n = own ? c->pdos : m.pdos;
+    count = ready && n <= 7 ? n : 0;
+    for (unsigned i = 0; i < count; ++i) {
+      if (own) piano_contract_source_row(c->source_pdo[i], pdo[i]);
+      else for (unsigned j = 0; j < 3; ++j) pdo[i][j] = m.pdo[i][j];
+    }
   }
 
   bool current(const PianoCpSys &sys, uint32_t links, uint64_t attach) const {return current(sys, links, attach, sys.now_ms);}
@@ -81,24 +102,21 @@ struct CpMcaObservation {
   {
     return attached && !busy && ready && link == m.links && attachMs == attach &&
            busMs > attach && busMs > after && sampledMs >= busMs && now >= sampledMs && now - busMs <= kFreshMs &&
-           piano_mca_has(&m, McaVerify) && !m.value[McaVerify] &&
-           piano_mca_has(&m, McaPdState) && m.value[McaPdState] == 2 &&
+           piano_mca_has(&m, McaVerify) && !m.value[McaVerify] && sinkReady(m) &&
            !c.connector_event && c.connected && c.sink && c.pd &&
            (holding ? piano_contract_status_held(&c, now) : piano_contract_status_fresh(&c, now));
   }
 
-  // W-525: the buck's proof, and only the buck's, for a PD source whose list the firmware read as empty while UCSI gave the source's
-  // own (ChargeContract.h, pdo_ask). Three users' reports stood at 5 V for good: this firmware side also gives no PD state for such
-  // a source (0x2100d reads 1, as with no cable), so standardCurrent never stood. Here the validated UCSI contract proves the PD
-  // session, and the same whole cycle proves an idle VERIFY_PROCESS and an empty list. The pump needs the firmware's own list.
+  // W-525: the buck's proof for a source's own list (ownList): three users' reports stood at 5 V for good without it. The validated UCSI
+  // contract proves the PD session, and the same whole cycle an idle VERIFY_PROCESS and an empty list. It stands as soon as that contract
+  // does; the pump's (standardCurrent) from the next whole cycle on, whose capture has the rows.
   bool ownListCurrent(const PianoMca &m, const PianoChargeContract &c, uint64_t now,
                       uint64_t attach, uint64_t after, bool attached, bool busy, bool holding = false) const
   {
     return attached && !busy && link == m.links && attachMs == attach &&
            busMs > attach && busMs > after && sampledMs >= busMs && now >= sampledMs && now - busMs <= kFreshMs &&
-           piano_mca_has(&m, McaVerify) && !m.value[McaVerify] && piano_mca_has(&m, McaPdos) && !m.pdos &&
+           piano_mca_has(&m, McaVerify) && !m.value[McaVerify] && ownList(m, c) &&
            !c.connector_event && c.connected && c.sink && c.pd &&
-           c.pdo_origin == PIANO_CONTRACT_PDO_UCSI && c.pdo_ask == PIANO_CONTRACT_ASK_YES &&
            (holding ? piano_contract_held(&c, now) : piano_contract_fresh(&c, now));
   }
 
@@ -116,15 +134,20 @@ struct CpMcaObservation {
     return !piano_mca_has(&m, McaVerify) ? "VERIFY_PROCESS not read" : m.value[McaVerify] ? "VERIFY_PROCESS set" :
            c.connector_event ? "a connector event" : !piano_contract_status_held(&c, now) ? "no current UCSI status" :
            !(c.connected && c.sink && c.pd) ? "the UCSI status is no PD sink" :
-           !piano_mca_has(&m, McaPdState) ? "the PD state not read" : m.value[McaPdState] != 2 ? "the PD state is not ready" :
+           own && !sinkReady(m) ? "the firmware's own list came, or was not read" :
+           !own && !piano_mca_has(&m, McaPdState) ? "the PD state not read" : !sinkReady(m) ? "the PD state is not ready" :
            !ready ? "the last cycle was not complete" : !busMs ? "the bus not read" :
            now - busMs > kFreshMs ? "the bus reading is old" : "the attachment's own proof";
   }
 
-  static bool offersPps(const PianoMca &m)
+  static bool offersPps(const PianoMca &m, const PianoChargeContract &c)
   {
-    for (unsigned i = 0; piano_mca_has(&m, McaPdos) && i < m.pdos && i < 7; ++i)
-      if (m.pdo[i][0] < m.pdo[i][1] && m.pdo[i][2] >= PIANO_CPS_APDO_MIN_MA) return true;
+    const bool ucsi = ownList(m, c);
+    for (unsigned i = 0; piano_mca_has(&m, McaPdos) && i < (ucsi ? c.pdos : m.pdos) && i < 7; ++i) {
+      uint32_t row[3] = {m.pdo[i][0], m.pdo[i][1], m.pdo[i][2]};
+      if (ucsi) piano_contract_source_row(c.source_pdo[i], row);
+      if (row[0] < row[1] && row[2] >= PIANO_CPS_APDO_MIN_MA) return true;
+    }
     return false;
   }
 
