@@ -74,10 +74,17 @@ void displayLeaseSeesWriters()
     (void)job(3,Reads);
     CHECK(submit.outstanding() && !open(table.get()));
     CHECK(open(nullptr));   /* without the table a job that names it can be its writer */
-    /* A job that does not say what it writes and does not name the surface cannot write it; for the reader before it the table no
-     * longer tells the two apart. */
+    /* A job that does not say what it writes and does not name the surface cannot write it, nor does it make a writer of the reader
+     * before it: an app's undeclared job behind WindowServer's next frame, in every scroll of Photos (W-547). */
     (void)job(1,Unsaid);
-    CHECK(open(table.get()));
+    CHECK(!open(table.get()));
+    finish();
+    /* A page the table does not know: every job that names it can be its writer. */
+    (void)job(3,Reads);
+    {
+        auto fresh=std::make_unique<NativeAdrenoSurfaceFenceTable>();
+        CHECK(open(fresh.get()));
+    }
     finish();
     (void)job(1,Unsaid);
     CHECK(submit.outstanding() && !open(table.get()));

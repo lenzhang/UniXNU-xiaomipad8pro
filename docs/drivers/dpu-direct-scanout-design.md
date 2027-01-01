@@ -94,8 +94,11 @@ that lock, so a writer is either found here or has found the lease and marked it
 (`tests/test_leaserace.cpp`).
 
 A later job may write the BO when it names it, unless its complete manifest left the BO's first page out
-(`NativeAdrenoSubmit::writerOpen`, the surface fence table of `NativeAdrenoSurfaceFence.h`). A job without a complete manifest, or a
-page the table does not know, counts as a writer. That is the question submissions are asked once the BO is leased (below). Until
+(`NativeAdrenoSubmit::writerOpen`, the surface fence table of `NativeAdrenoSurfaceFence.h`). A job that names the BO and has no complete
+manifest counts as a writer, and so does every job that names it while the table does not know its page. That is the question
+submissions are asked once the BO is leased (below). Each job answers for itself (W-547): before, one undeclared job of any process made
+writers of all the older ones that name the BO, also of WindowServer's next frame, which only reads the shown one. Photos sends such jobs
+while it scrolls: 27 copies in a minute, each after 75 to 150 ms without a picture (measured in a user's report, v1.3.7). Until
 W-203 the lease wanted an empty ring instead. In a drag WindowServer draws the next frame while this one is handed over, and each
 refusal under a direct frame cost a composed copy of the whole panel, 140 to 180 ms without a picture. The refusal is still counted as
 `lease-locked-ring-busy` in `machdep.piano_dpu_direct_scanout`; `lease-pre-ring-busy` stays 0.

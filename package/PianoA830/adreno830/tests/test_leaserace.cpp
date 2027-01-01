@@ -123,7 +123,9 @@ void model(uint32_t seed,bool wrap)
     Rig rig;
     if(wrap)rig.submit->line().skip((uint64_t(1+seed%3)<<32)-1-random()%60);
     const uint64_t first=rig.submit->line().issuedSequence();
-    struct Job {uint64_t sequence;bool names,writes;};
+    struct Job {uint64_t sequence;bool names,writes,tells;};
+    uint64_t newestWrite=0;   /* the last job that told it writes the buffer: an older one that only reads it is taken for a writer too,
+                                * and every one while the table does not know the buffer's page (0) */
     std::vector<Job> jobs;
     bool held=false,closed[4]={};
     uint32_t n=0;
@@ -154,15 +156,19 @@ void model(uint32_t seed,bool wrap)
             CHECK(!(held && writes));
             const uint64_t sequence=rig.submit->line().issuedSequence();
             CHECK(uint32_t(sequence)==fence);
-            jobs.push_back({sequence,names,writes});
+            jobs.push_back({sequence,names,writes,manifest==Complete});
+            if(writes && manifest==Complete)newestWrite=sequence;
         } else if(what<21) {
             for(unsigned i=random()%4;i;--i)if(!rig.cp.stepped())rig.cp.pass(100000);
         } else if(what<26) {
             if(held)continue;
-            bool work=false,named=false,written=false;
-            for(const Job &job:jobs)if(open(job.sequence)) {work=true;named|=job.names;written|=job.writes;}
+            bool work=false,mayWrite=false,written=false;
+            for(const Job &job:jobs)if(open(job.sequence)) {
+                work=true;written|=job.writes;
+                mayWrite|=job.names && (!job.tells || !newestWrite || job.sequence<=newestWrite);
+            }
             held=rig.lease();
-            CHECK(!(held && written) && (held || named));   /* never refused for another buffer's work */
+            CHECK(!(held && written) && held==!mayWrite);   /* never refused for a reader's sake, or for what another job left unsaid */
             if(held) {++totals.taken;totals.beside+=work;} else ++totals.refused;
         } else if(what<28) {
             if(held)rig.endLease();

@@ -323,12 +323,15 @@ bool NativeAdrenoSubmit::discarded(uint64_t sequence) const
 bool NativeAdrenoSubmit::writerOpen(uint64_t handle,uint64_t first_page,const NativeAdrenoSurfaceFenceTable *table) const
 {
     const uint64_t issued=line_.issuedSequence();
-    NativeAdrenoSurfaceFenceReply written{};   /* target: the newest job that wrote the page or did not say what it
-                                                * writes; every job for a page the table does not know */
-    NativeAdrenoSurfaceFenceQuery(table,first_page,issued,&written);
+    NativeAdrenoSurfaceFenceReply reply{};
+    NativeAdrenoSurfaceFenceQuery(table,first_page,issued,&reply);
+    /* The newest job that wrote the page; for a page the table does not know, any job can be it. Not reply.target: that is raised by every
+     * job that left its writes unsaid, and such a job of Photos made a writer of the WindowServer job before it (W-547). Here each job
+     * answers for itself: one that left them unsaid is a writer of whatever it names. */
+    const uint64_t written=reply.matched?reply.writer:issued;
     for(const auto &job:jobs_) {
         if(!job.active || line_.passedAt(job.sequence))continue;
-        if(job.recorded && job.sequence>written.target)continue;
+        if(job.listed && job.sequence>written)continue;
         const uint64_t *handles=job.extended?job.extended->data():job.handles;
         for(uint32_t i=0;i<job.count;++i)if(handles[i]==handle)return true;
     }
@@ -695,13 +698,13 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         for(size_t slot=0;slot<NativeAdrenoSubmitJobs;++slot)   /* each that has the number, from whichever time around */
             if(jobs_[slot].active && jobs_[slot].fence && jobs_[slot].fence==pins->after[i])job->after[slot/64]|=uint64_t(1)<<slot%64;
     /* A reader of the surfaces that finds this fence issued has to find the record of its writes. */
-    if(writes && writes->table)writes->table->record(writes->pages,writes->count,writes->complete,line_.nextSequence());
+    const bool listed=writes && writes->table && writes->table->record(writes->pages,writes->count,writes->complete,line_.nextSequence());
     const uint64_t sequence=line_.issue();
     const uint32_t value=uint32_t(sequence);
     static_assert(uint32_t(NativeAdrenoFenceLine::Entries)>uint32_t(NativeAdrenoSubmitJobs)+8,"every job slot has its entry, and the driver's own");
     if(!value)return SUBMIT_REFUSE(Other,rollback(poison()));
     keepJobLocked(*job,handles,held,sequence,storage);
-    job->recorded=writes && writes->table;
+    job->listed=listed;
     job->owner=owner;   /* W-097: charged this job's GPU time when it retires (chargeLocked) */
     if(owner)owner->noteIssued(sequence);
     chargeTransientLocked(*job,transient_bytes);   /* W-002: held until the job retires */

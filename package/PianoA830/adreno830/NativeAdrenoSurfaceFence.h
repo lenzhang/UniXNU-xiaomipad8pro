@@ -81,10 +81,10 @@ struct NativeAdrenoSurfaceFenceTable {
 
     /* One submit. `pas` are the pages its manifest declared written (BO pages, any alignment: rounded down here), `complete`
      * the manifest's own verdict that the list names every write (complete with count 0 is a submit that writes no BO). Not
-     * complete, over the cap or a null list with a count: unmanifested. */
-    void record(const uint64_t *pas, uint32_t count, bool complete, uint64_t fence, uint32_t ring = 0)
+     * complete, over the cap or a null list with a count: unmanifested. Answers whether the table knows every page it writes. */
+    bool record(const uint64_t *pas, uint32_t count, bool complete, uint64_t fence, uint32_t ring = 0)
     {
-        if (!fence || ring >= NativeAdrenoSurfaceFenceRings) return;
+        if (!fence || ring >= NativeAdrenoSurfaceFenceRings) return false;
         const bool listed = complete && (pas || !count) && count <= NativeAdrenoSurfaceFenceMaxWrites;
         acquire();
         add(&stats.records, 1);
@@ -96,6 +96,7 @@ struct NativeAdrenoSurfaceFenceTable {
             for (uint32_t i = 0; i < count; ++i) insertLocked(pas[i] & ~UINT64_C(4095), fence, ring);
         }
         release();
+        return listed;
     }
 
     /* A device recovery (the epoch is the device's recovery count): anything issued so far may be a lost or replayed job. */
