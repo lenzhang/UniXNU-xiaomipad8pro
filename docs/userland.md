@@ -195,11 +195,22 @@ job back without a userland update.
   current collection.
 - `com.apple.fairplayd` and `com.apple.lskdd`: held only while `com_apple_driver_FairPlayIOKit` is absent, avoiding their 10 s
   failure loops. A collection with that driver releases both automatically.
-- `com.apple.AppSSODaemon`, `com.apple.security.cryptexd` and `com.apple.filesystems.fskitd`: each ends at every start (pad1,
-  2026-12-28). The login window waits for AppSSODaemon, so the boot logo covered it for about 10 minutes. With fskitd off, FSKit
-  file systems are not available.
+- `com.apple.AppSSODaemon` and `com.apple.security.cryptexd`: each ends at every start (pad1, 2026-12-28). The login window waits for
+  AppSSODaemon, so the boot logo covered it for about 10 minutes.
+- `com.apple.filesystems.fskitd`: held only while `com_apple_filesystems_lifs` is absent (W-548). It mounts exFAT and FAT: macOS 27
+  has no kernel extension for them any more, `fskitd` runs each as an app extension and hands the volume to the kernel's `lifs`
+  (`tooling/kc/README.md`, "File systems"). Without `lifs` it exited 1 at every start (pad1, 2026-12-28). From the collection that
+  carries `lifs` on, the next start gives the job back.
 - `com.apple.SubmitDiagInfo` and `com.apple.powerdatad` (system), `com.apple.ap.adprivacyd` and `com.apple.parsec-fbf` (each
   account): telemetry, ads and search feedback. These are the owner's privacy choices, not hardware workarounds.
+
+**The hidden boot partition and FSKit.** The ESP sits in a partition table that NativeUfs makes up, with the type of an EFI system
+partition. Apple's msdos module lists that type with `autodiskmount` false, so macOS knows the partition and does not mount it, as
+on any Mac. v1.2.1 to v1.3.7 turned FSKit off in `/Library/Preferences/FeatureFlags/Domain` (W-402), because without `fskitd`
+macOS took the partition for an unreadable disk; those two files are gone, an update removes them. `DADisableUnreadableNotification`
+stays: it keeps that window away on a kernel without `lifs` too. Its price: a stick that macOS cannot read at all shows no
+window either; Disk Utility lists it and can erase it. `mount_msdos` works on the boot partition now, but `piano-update` does not use
+it: its files go through `piano-esp-fat`, which orders its writes for a power cut.
 
 `gui/<uid>/com.apple.mediaanalysisd` is no longer held. Its 2026-11-29 Metal-driver crash is fixed and the native Hexagon NPU
 helper is live, so Live Text, Visual Look Up and Photos analysis return to macOS's default. The boot helper's applied record

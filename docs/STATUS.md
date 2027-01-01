@@ -13,7 +13,7 @@ Older builds and their tables are in Git's history and in the `results-*.md` pag
 | ✅ | Start menu and change between systems | touch, volume keys and the keyboard cover (tablet 2, 12-31) | |
 | ✅ | Mac identity of its own for each tablet | 12-28 | |
 | ✅ | 16 KiB pages for 64-bit apps | Safari, Chrome, Edge, Firefox, VS Code, Discord and Bun start and run (tablet 1, 12-28) | |
-| ❌ | USB sticks and disks with exFAT or FAT | disk images of both formats do not open (tablet 2, 01-01) | the part of macOS that reads them is off |
+| ❌ | USB sticks and disks with exFAT or FAT | disk images of both formats do not open (tablet 2, 01-01) | changed for the next version, not verified on a tablet yet |
 | ✅ | Linux virtual machines | 5 of 5 starts with 1 GiB (tablet 1, 12-28) | |
 | ✅ | Clock after a start | right within 24 s in 51 of 52 starts of users' tablets | |
 
