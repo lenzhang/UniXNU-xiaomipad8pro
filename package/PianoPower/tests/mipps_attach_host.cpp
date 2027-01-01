@@ -465,6 +465,18 @@ void ppsOfUcsiOnly()
     b.start();
     b.live(60000);
     CHECK(b.p.fLink.st.hv == PIANO_CHG_HV_ON && b.icl() == 2300 && b.raises == 2 && b.ended == (back == PpsPlug::BackRefused));
+    // The whole current is asked again in place 8 minutes later: kept when the way carries it now, else 500 mA less again. Never for good.
+    for (const double ohm : {0.263, 0.55}) {
+      gCase = gCase.substr(0, gCase.find(';')) + "; asked whole again on " + (ohm < 0.5 ? "a good cable" : "the bad one");
+      b.ohm = ohm;
+      const unsigned raises = b.raises;
+      unsigned nine = 0;
+      for (unsigned i = 0; i < 1200; ++i) {b.live(1000); nine += b.source == 9000 && b.icl() >= 2300;}
+      std::printf("  %s: %u of 1200 s at 9 V with 2300 mA or more, %u mA at the end\n", gCase.c_str(), nine, b.icl());
+      CHECK(b.p.fLink.st.hv_pps && nine >= 1100 && (ohm < 0.5 ? b.icl() == 2800 && b.raises == raises : b.icl() == 2300));
+      b.ohm = 0.55;
+      b.live(60000);
+    }
   }
 }
 

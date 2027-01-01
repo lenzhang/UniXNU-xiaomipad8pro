@@ -1385,10 +1385,11 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
                                      (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= HV_MIN_MV && in->bus_mv <= HV_MAX_MV;
         /* W-525: the answer to more current at the 9 V in force (ask_fixed_current) is a new request, and the observer drops the old
          * one until it has read the new one twice, with a decision in between. That gap took every source that granted 3 A back to
-         * 5 V, then to 9 V at 1600 mA for the rest of the attach. The bus did not move: the session waits for the reading. */
+         * 5 V, then to 9 V at 1600 mA for the rest of the attach. The bus did not move: the session waits for the reading. The same with
+         * a PPS word for the whole current, asked again HV_CUT_MS after a sag: PPS 9 V was given up for the attach. */
         if (!s->contract_gap_ms) s->contract_gap_ms = now;
-        const int rereading = in->contract_observing && !in->contract_notify_pending && s->hv == PIANO_CHG_HV_ON && !s->hv_pps &&
-                              s->fixed_ma_asked && now - s->contract_gap_ms < HV_REREAD_MS && healthy &&
+        const int rereading = in->contract_observing && !in->contract_notify_pending && s->hv == PIANO_CHG_HV_ON &&
+                              (s->hv_pps ? s->hv_cut_ma : s->fixed_ma_asked) && now - s->contract_gap_ms < HV_REREAD_MS && healthy &&
                               (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= HV_MIN_MV && in->bus_mv <= HV_MAX_MV;
         if (notify_observing || rereading) {
             s->voltage_observe_hold = 1;
