@@ -116,6 +116,10 @@ with tempfile.TemporaryDirectory() as tmp:
         check(len(data) == size and data[:8] == b'PianoTN1' and words[:4] == (1, size, 26, int(bool(with_pen))) and
               list(words[4:44]) == cal['row_map'] and list(words[44:104]) == cal['column_map'] and
               struct.unpack('<I', data[-4:])[0] == zlib.crc32(data[:-4]), f'the packed form of {size} bytes')
+    its = gen.load_pen(write(dict(synthetic, m80p=pen, pen=dict(pen, calibration_rate=9))), 'pen')
+    other, first = gen.pack(cal, its, pro=True), gen.pack(cal, got)
+    check(its['calibration_rate'] == 9 and len(other) == len(first) and other[:20] == first[:20] and other[20:24] == b'\2\0\0\0' and
+          gen.load_pen(write(dict(synthetic, m80p=pen)), 'pen') is None, 'the Focus Pen Pro\'s, a form of its own')
     check(gen.pack(dict(cal, invert_y=1), got) == gen.pack(cal, got), 'invert_y is not packed')
     try:
         gen.pack(dict(cal, project_vendor_id=-1), None)

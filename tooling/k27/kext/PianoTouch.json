@@ -46,7 +46,6 @@
       "IOClass": "PianoPenReports",
       "IOProviderClass": "IOHIDInterface",
       "VendorID": 34,
-      "ProductID": 19840,
       "IOProbeScore": 3000
     },
     "PianoTouchMultitouchTrackpad": {

@@ -4,11 +4,12 @@
 // drivers/board/erhai/touch/PenFrame.h (its own origin: lenzhang/UniXNU-xiaomipad8pro 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb).
 // Adapted for piano: the NT36532E gives no finished pen block, so PenSolver.h stands where decodePen stood, the tip's force and the
 // side buttons come from the pen's Bluetooth reports (PenForce, after xiaomipad-8pro-mainline a43f79c27444, device/piano-thp/src/pen.cpp
-// and nvt_stylus_core.cpp report5), and the scan is on or off for one pen, the M80p.
+// and nvt_stylus_core.cpp report5), and the scan is off or for one of the pens' models (PenKind.h).
 #ifndef PIANO_TOUCH_PEN_FRAME_H
 #define PIANO_TOUCH_PEN_FRAME_H
 #include <stddef.h>
 #include <stdint.h>
+#include "PenKind.h"
 #include "PenSolver.h"
 
 namespace pianotouch::stylus {
@@ -84,12 +85,18 @@ struct PenRange {
   }
 };
 
-// The M80p's reports as macOS's Bluetooth stack hands them on, the report ID first: 5, 15 bytes, the tip's force after the ID; 2, two
-// bytes, the side button held (0 none). The usages are a keyboard's Page Down and Page Up.
-constexpr uint16_t kPenVendorId = 0x0022, kPenProductId = 0x4d80;
-constexpr uint8_t kForceReport = 5, kButtonReport = 2;
-constexpr size_t kForceReportBytes = 15, kButtonReportBytes = 2;
-constexpr uint8_t kLowerButtonUsage = 0x4e, kUpperButtonUsage = 0x4b;
+// A pen's reports as macOS's Bluetooth stack hands them on, the report ID first: 5, the tip's force after the ID (15 bytes in all); 2, two
+// bytes, the side button held (0 none). Which usage is which button, and how hard the hardest press is, is the pen's kind (PenKind.h).
+constexpr size_t kForceReportLeast = 3, kButtonReportBytes = 2, kReportHead = 15;   // the last: how much of a report the driver reads
+
+// What came from the pen since the start of macOS, for a report of a problem.
+struct PenCounts {
+  uint32_t byId[8] = {}, other = 0, refused = 0;   // refused: a force past the pen's range
+  int32_t hardest = 0;                             // as the pen sent it
+  uint32_t longestGapMs = 0;                       // between two forces with the tip down
+  uint64_t lastMs = 0;
+  bool down = false;
+};
 
 // Filled by the Bluetooth side, taken by the frame thread, one force a frame: the caller holds a lock.
 struct PenForce {
@@ -102,18 +109,29 @@ struct PenForce {
   unsigned count = 0;
   bool have = false;
   uint8_t buttons = 0;
+  const PenKind *kind = penKindAt(0);
+  PenCounts counts;
 
+  // DATA has the report's first kReportHead bytes, BYTES is its whole length.
   bool report(const uint8_t *data, size_t bytes, uint64_t nowMs)
   {
-    if (bytes == kButtonReportBytes && data[0] == kButtonReport) {
-      buttons = data[1] == kLowerButtonUsage ? kBarrel : data[1] == kUpperButtonUsage ? kUpperBarrel : 0;
+    if (!bytes) return false;
+    ++(data[0] < 8 ? counts.byId[data[0]] : counts.other);
+    if (bytes == kButtonReportBytes && data[0] == kPenButtonReport) {
+      const uint8_t usage = data[1];
+      buttons = !usage ? 0 : usage == kind->lower[0] || usage == kind->lower[1] ? kBarrel :
+                usage == kind->upper[0] || usage == kind->upper[1] ? kUpperBarrel : 0;
       return true;
     }
-    if (bytes != kForceReportBytes || data[0] != kForceReport) return false;
-    const int32_t force = data[1] | data[2] << 8;
-    if (force > kPressureMax) return false;
+    if (bytes < kForceReportLeast || data[0] != kPenForceReport) return false;
+    const int32_t raw = data[1] | data[2] << 8;
+    if (raw > kind->forceMost) return ++counts.refused, false;
+    if (raw > counts.hardest) counts.hardest = raw;
+    if (counts.down && raw && nowMs - counts.lastMs > counts.longestGapMs) counts.longestGapMs = uint32_t(nowMs - counts.lastMs);
+    counts.down = raw;
+    counts.lastMs = nowMs;
     if (count == kQueue) drop();
-    queue[count++] = {nowMs, force};
+    queue[count++] = {nowMs, (raw * kPressureMax + kind->forceMost - 1) / kind->forceMost};   // the lightest touch stays one
     return true;
   }
   // The force at a frame of nowMs. A force that stopped coming is none: the tip lifts, it does not stay down.
@@ -126,7 +144,13 @@ struct PenForce {
     }
     return have && last.ms <= nowMs && nowMs - last.ms <= kPenGoneMs ? last.force : 0;
   }
-  void reset() { *this = {}; }
+  // What is not of the stream of frames stays: whose reports they are, and the counts.
+  void reset()
+  {
+    count = 0;
+    have = false;
+    buttons = counts.down = 0;
+  }
 
 private:
   void drop()
@@ -136,17 +160,18 @@ private:
   }
 };
 
-// Whether the controller scans for a pen, against whether it should. A command it did not take is not sent again until something
-// changes: the fingers go on without the pen.
+// Which model of pen the controller scans for (0: none), against which it should. A command it did not take is not sent again until
+// something changes: the fingers go on without the pen.
 struct PenScan {
-  bool known = false, applied = false, failed = false, tried = false;
+  bool known = false, failed = false;
+  uint8_t applied = 0, tried = 0;
 
-  bool due(bool want)
+  bool due(uint8_t want)
   {
     if (known && applied == want) return failed = false;   // the pen went: its return is a change
     return !(failed && tried == want);
   }
-  void done(bool want, bool ok)
+  void done(uint8_t want, bool ok)
   {
     tried = want;
     failed = !ok;
@@ -161,7 +186,7 @@ struct PenScan {
     failed = false;
     if (downloaded) {
       known = offTaken;
-      applied = false;
+      applied = 0;
     } else if (applied) {
       known = false;
     }

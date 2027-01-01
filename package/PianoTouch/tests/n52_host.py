@@ -25,7 +25,7 @@ def extract(pkg, out):
     (out / 'args.inc').write_text(section(driver, 'struct Args {', 'uint32_t bootArg('))
     current = '#include "TouchWorker.inc"' in driver
     names = ['step', 'busXfer', 'identify', 'firmware', 'startScanning', 'frame', 'contacts',
-             'touches', 'lost', 'cancelTouches', 'penStep', 'penFrame', 'penHere', 'penPass', 'penGone', 'penRestart',
+             'touches', 'lost', 'cancelTouches', 'penCalibrate', 'penStep', 'penFrame', 'penHere', 'penPass', 'penGone', 'penRestart',
              'flushReleases', 'waitParked', 'deliverNative', 'deliverTrackpad', 'publishTrackpad',
              'switchTouchModeLocked', 'publishTouchMode', 'setTouchMode', 'nativeSwitch',
              'nativeCheck', 'touchAccepting', 'inputQuiescing', 'wakeWorker', 'park', 'burst',

@@ -410,16 +410,18 @@ class Android(unittest.TestCase):
     def test_the_panels_numbers_for_macos_come_from_this_tablets_android(self):
         """The fingers' and the pen's, checked and in the driver's form; nothing where Android has no such file or another form."""
         import panel_numbers
-        target = self.root / 'work/piano-touch.numbers'
-        self.assertIsNone(panel_numbers.build(self.shell, target))   # no controller
+        folder = self.root / 'work/numbers'
+        target, pro = folder / 'piano-touch.numbers', folder / 'piano-touch-pro.numbers'
+        both = {panel_numbers.PATH: target, panel_numbers.PRO_PATH: pro}
+        self.assertEqual(panel_numbers.build(self.shell, folder), {})   # no controller
         node = self.root / 'sys/class/misc/nvt-thp-0'
         (node / 'device').mkdir(parents=True)
         for panel, vendor in (('boe', 26), ('csot', 4)):
             (node / 'device/panel_vendor').write_text(panel + '\n')
             place = f'odm_a/etc/thp/piano_nova_{panel}_thp_config.ini'
-            self.assertIsNone(panel_numbers.build(self.shell, target))   # no file
+            self.assertEqual(panel_numbers.build(self.shell, folder), {})   # no file
             self.put(place, thp_configuration(vendor))
-            self.assertEqual(panel_numbers.build(self.shell, target), target)
+            self.assertEqual(panel_numbers.build(self.shell, folder), both)
             data = target.read_bytes()
             self.assertEqual((data[:8], len(data), struct.unpack_from('<4I', data, 8)), (b'PianoTN1', 988, (1, 988, vendor, 1)))
             self.assertEqual(struct.unpack_from('<40i', data, 24), tuple(27 + 53 * i for i in range(40)))
@@ -427,18 +429,25 @@ class Android(unittest.TestCase):
             # This pen's own profile is taken, not the other vendor's in the same file.
             rate = struct.unpack_from('<i', data, 24 + 4 * (105 + 1 + 40 + 60 + 6 + 6 + 2))[0]
             self.assertEqual(rate, 11)
+            # The Focus Pen Pro's in a file of their own: the same fingers, its profile.
+            other = pro.read_bytes()
+            self.assertEqual((len(other), struct.unpack_from('<4I', other, 8)), (988, (1, 988, vendor, 2)))
+            self.assertEqual(other[24:24 + 4 * 105], data[24:24 + 4 * 105])
+            self.assertNotEqual(struct.unpack_from('<i', other, 24 + 4 * (105 + 1 + 40 + 60 + 6 + 6 + 2))[0], rate)
             for text, size in ((thp_configuration(vendor).replace(b'stylus_en=1', b'stylus_en=0'), 448),   # no pen: the fingers all the same
                                (thp_configuration(30 - vendor), None), (b'something else', None),
                                (thp_configuration(vendor).replace(b'hal_row_num=40', b'hal_row_num=41'), None)):
                 target.unlink(missing_ok=True)
+                pro.unlink(missing_ok=True)
                 self.put(place, text)
                 with mock.patch('builtins.print') as said:
-                    built = panel_numbers.build(self.shell, target)
-                self.assertEqual((built and target.stat().st_size, target.exists()), (size, size is not None))
+                    built = panel_numbers.build(self.shell, folder)
+                self.assertEqual({path: file.stat().st_size for path, file in built.items()}, {panel_numbers.PATH: size} if size else {})
+                self.assertEqual((target.exists(), pro.exists()), (size is not None, False))
                 self.assertIn('touch-numbers', said.call_args.args[0])
         with mock.patch.object(panel_numbers.generator, 'load', side_effect=AttributeError('not foreseen')):
             self.put(place, thp_configuration(vendor))
-            self.assertIsNone(panel_numbers.build(self.shell, target))   # an installation never stops here
+            self.assertEqual(panel_numbers.build(self.shell, folder), {})   # an installation never stops here
 
     def test_the_speakers_tuning_and_calibration_come_from_this_tablets_hyperos(self):
         """The stock protection's parameters and the coils' resistance in the driver's one file; nothing, and no stop, where HyperOS has no such

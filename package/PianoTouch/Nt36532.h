@@ -387,15 +387,16 @@ inline int hostCommand(Chip &c, uint8_t cmd, uint16_t value)
   return kErrTimeout;
 }
 
-// The scan for a pen: on, then the pen's model (1, the M80p; Ubuntu's PIANO_TOUCH_SET_PEN and the stock driver send the same two), or
-// off. The model is written again only while the firmware has not taken it up, polled as a host command is.
-constexpr uint8_t kPenModelM80p = 1, kPenModelCommand = 0x7b;
-inline int setPenScan(Chip &c, bool on)
+// The scan for a pen: on, then the pen's model (1 the M80p, 2 the N83P, 3 the P81c; Ubuntu's PIANO_TOUCH_SET_PEN and the stock driver send
+// the same two), or off (0). The model is written again only while the firmware has not taken it up, polled as a host command is.
+constexpr uint8_t kPenModelCommand = 0x7b;
+inline int setPenScan(Chip &c, uint8_t model)
 {
+  const bool on = model != 0;
   if (int r = hostCommand(c, kCmdStylus, on)) return r;
   uint8_t st = 0;
   for (unsigned t = 0; on && t < 5; ++t) {
-    const uint8_t b[2] = {kPenModelCommand, kPenModelM80p};
+    const uint8_t b[2] = {kPenModelCommand, model};
     if (st != kPenModelCommand)
       if (int r = write(c, c.eventBuf + kEvHostCmd, b, sizeof b)) return r;
     sleepMs(c, 20);

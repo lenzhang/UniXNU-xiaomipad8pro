@@ -276,6 +276,10 @@ class Round(unittest.TestCase):
         self.assertEqual((rc, got.read_bytes()), (0, b'\x00made up'))
         self.assertIn('the touch driver has the numbers', said)
         self.assertNotIn('made up', said)
+        (esp / 'piano-touch-pro.numbers').write_bytes(b'the other pen')          # then the Focus Pen Pro's, where the installer put them
+        self.tool('boot')
+        self.assertEqual(got.read_bytes(), b'the other pen')
+        (esp / 'piano-touch-pro.numbers').unlink()
         self.assertEqual((self.root / 'guard-then').read_text().strip(), '0')    # the second start: the guard of the first was cleared
         (self.root / 'guard').write_text('82')
         self.tool('boot')

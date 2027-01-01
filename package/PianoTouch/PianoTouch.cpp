@@ -564,7 +564,7 @@ void PianoPenService::post(const stylus::PenEvent &pen)
   if (pen.kind == PenEvent::Enter || pen.kind == PenEvent::Leave) {
     out.payload.type = NX_TABLETPROXIMITY;
     out.extension.flags = NX_EVENT_EXTENSION_LOCATION_INVALID;
-    data.proximity.vendorID = kPenVendorId;
+    data.proximity.vendorID = kPenVendor;
     data.proximity.tabletID = kTabletId;
     data.proximity.pointerID = data.proximity.deviceID = 1;
     data.proximity.vendorPointerType = kGeneralStylus;
@@ -716,7 +716,7 @@ class PianoTouch : public IOService {
   uint64_t fReadUsSum = 0;
   uint32_t fReadUsMax = 0, fReadsSinceStats = 0, fEdgesSinceStats = 0;
   FrameSequence fSequence;
-  // The pen (PenEvents.h). The Bluetooth side (PianoPenReports) fills fPenForce under fPenLock and counts fPenLinks; the frame thread
+  // The pen (PenEvents.h). The Bluetooth side (PianoPenReports) fills fPenForce under fPenLock and counts the pens in fPenLinks; the frame thread
   // does the rest. fPenAllowed: the user's agent, false while the pen lies on its charger or is turned off (PianoPenScan).
   stylus::StylusStream fStylus;
   // The panel's numbers from root (PanelNumbers.h), in place of what a private build has built in. fNumbers: in use, the frame thread's
@@ -729,7 +729,8 @@ class PianoTouch : public IOService {
   stylus::PenForce fPenForce;
   IOLock *fPenLock = nullptr;
   PianoPenService *fPenService = nullptr;
-  volatile uint32_t fPenLinks = 0;
+  uint32_t fPenLinks[kPenKinds] = {};   // connected, by kind (PenKind.h); under fPenLock
+  volatile uint8_t fPenModel = 0;       // the connected pen's, the last that came; 0: none
   volatile bool fPenAllowed = true;
   bool fPenPublished = false;
   TouchRearm fPenHand;   // the hand that came with the pen stays out until it has left the glass
@@ -813,6 +814,7 @@ class PianoTouch : public IOService {
   void takeNumbers(MatrixConfig &mc);
   void publishPen();
   void penStep();
+  void penCalibrate();
   void penFrame(const uint8_t *packet, uint64_t now);
   void penHere(uint64_t now, bool was);
   void penPass(uint64_t now);
@@ -834,11 +836,12 @@ public:
   bool penReady() const { return fPenService != nullptr; }
   uint32_t touchMode() const { return __atomic_load_n(&fTouchMode, __ATOMIC_ACQUIRE); }
   int setTouchMode(uint32_t mode, const char *why);
-  void penLink(bool connected);
+  void penLink(bool connected, unsigned kind);
   void penReport(const uint8_t *data, size_t bytes);
   int injectWrite(const char *text, unsigned len);
   int nativeWrite(const char *text, unsigned len);
   void nativeStatus(char *out, size_t size);
+  void penStatus(char *out, size_t size);
   using IOService::callPlatformFunction;
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
@@ -853,12 +856,13 @@ OSDefineMetaClassAndStructors(PianoTouch, IOService)
 static PianoTouch *volatile gPenTouch = nullptr;   // the service, once it takes a pen; it never terminates
 constexpr const char *kPenScanProperty = "PianoPenScan", *kPenInUseProperty = "PianoPenInUse";
 
-// The M80p's HID interface, as macOS's Bluetooth stack publishes it for a paired pen: the tip's force and the side buttons, which the
-// controller's frames do not have (PenFrame.h PenForce). Taken in place of macOS's own driver, which would type the side buttons as Page
+// A pen's HID interface, as macOS's Bluetooth stack publishes it for a paired one: the tip's force and the side buttons, which the
+// controller's frames do not have (PenFrame.h PenForce). Any pen of the vendor whose report map has them (PenKind.h). Taken in place of macOS's own driver, which would type the side buttons as Page
 // Up and Page Down. Pairing, encryption and reconnection stay macOS's.
 class PianoPenReports : public IOService {
   OSDeclareDefaultStructors(PianoPenReports)
   IOHIDInterface *fInterface = nullptr;
+  unsigned fKind = 0;
   static void report(OSObject *, AbsoluteTime, IOMemoryDescriptor *report, IOHIDReportType type, UInt32, void *);
 
 public:
@@ -870,7 +874,18 @@ OSDefineMetaClassAndStructors(PianoPenReports, IOService)
 
 IOService *PianoPenReports::probe(IOService *provider, SInt32 *score)
 {
-  return __atomic_load_n(&gPenTouch, __ATOMIC_ACQUIRE) ? IOService::probe(provider, score) : nullptr;
+  if (!__atomic_load_n(&gPenTouch, __ATOMIC_ACQUIRE)) return nullptr;
+  // Both are the HID device's, above the interface.
+  OSData *map = OSDynamicCast(OSData, provider->getProperty(kIOHIDReportDescriptorKey, gIOServicePlane));
+  OSNumber *product = OSDynamicCast(OSNumber, provider->getProperty(kIOHIDProductIDKey, gIOServicePlane));
+  const uint32_t id = product ? product->unsigned32BitValue() : 0;
+  // The personality matched the vendor.
+  if (!penAccepted(kPenVendor, id, map ? static_cast<const uint8_t *>(map->getBytesNoCopy()) : nullptr, map ? map->getLength() : 0)) {
+    note("pen: product 0x%04x NOT taken: its report map has no force and buttons as we read them", id);
+    return nullptr;   // macOS's own drivers keep it
+  }
+  fKind = penKindIndex(id);
+  return IOService::probe(provider, score);
 }
 
 bool PianoPenReports::start(IOService *provider)
@@ -882,7 +897,7 @@ bool PianoPenReports::start(IOService *provider)
     return false;
   }
   fInterface = interface;
-  gPenTouch->penLink(true);
+  gPenTouch->penLink(true, fKind);
   registerService();   // user space looks for it: its being there is "the pen is connected"
   return true;
 }
@@ -892,16 +907,16 @@ bool PianoPenReports::didTerminate(IOService *provider, IOOptionBits options, bo
   if (fInterface) {
     fInterface->close(this);
     fInterface = nullptr;
-    gPenTouch->penLink(false);
+    gPenTouch->penLink(false, fKind);
   }
   return IOService::didTerminate(provider, options, defer);
 }
 
 void PianoPenReports::report(OSObject *, AbsoluteTime, IOMemoryDescriptor *report, IOHIDReportType type, UInt32, void *)
 {
-  uint8_t data[stylus::kForceReportBytes] = {};
-  const IOByteCount bytes = report->getLength();
-  if (type != kIOHIDReportTypeInput || bytes > sizeof data || report->readBytes(0, data, bytes) != bytes) return;
+  uint8_t data[stylus::kReportHead] = {};
+  const IOByteCount bytes = report->getLength(), head = bytes < sizeof data ? bytes : sizeof data;
+  if (type != kIOHIDReportTypeInput || report->readBytes(0, data, head) != head) return;
   gPenTouch->penReport(data, bytes);
 }
 
@@ -1687,6 +1702,7 @@ IOReturn PianoTouch::numbersFrom(OSData *data)
   }
   IOLockLock(fNumbersLock);
   PanelNumbers *before = fNumbersNext;
+  if (before) n->keep(*before);   // the other pen's, not taken yet
   __atomic_store_n(&fNumbersNext, n, __ATOMIC_RELEASE);
   IOLockUnlock(fNumbersLock);
   if (before) IOFreeData(before, sizeof(PanelNumbers));
@@ -2114,6 +2130,27 @@ void PianoTouch::nativeStatus(char *out, size_t size)
          __atomic_load_n(&fMtSent, __ATOMIC_RELAXED), __atomic_load_n(&fMtErrors, __ATOMIC_RELAXED));
 }
 
+// What a problem with a pen is told by: which one, what it sent over Bluetooth, and what of it the panel saw. No address and no name.
+void PianoTouch::penStatus(char *out, size_t size)
+{
+  size_t used = 0;
+  out[0] = 0;
+  if (!fPenLock) return;
+  const uint8_t model = __atomic_load_n(&fPenModel, __ATOMIC_ACQUIRE);
+  IOLockLock(fPenLock);
+  const stylus::PenCounts c = fPenForce.counts;
+  const char *name = fPenForce.kind->name;
+  IOLockUnlock(fPenLock);
+  append(out, size, used, "connected=%u model=%u scan=%u allowed=%u service=%u", model != 0, model, fPenScan.applied, fPenAllowed, fPenService != nullptr);
+  append(out, size, used, " scan_failed=%u", fPenScan.failed);
+  append(out, size, used, " r0=%u r1=%u r2=%u r3=%u r4=%u r5=%u r6=%u r7=%u rother=%u", c.byId[0], c.byId[1], c.byId[2], c.byId[3], c.byId[4],
+         c.byId[5], c.byId[6], c.byId[7], c.other);
+  append(out, size, used, " force_refused=%u force_hardest=%d force_gap_ms=%u", c.refused, c.hardest, c.longestGapMs);
+  append(out, size, used, " penframes=%u penrel=%u penbad=%u pengap=%u penlost=%u", fPen.frames, fPen.releases, fStylus.bad,
+         fPen.range.longestGapMs, fPen.range.lost);
+  append(out, size, used, " kind=\"%s\"", model ? name : "none");
+}
+
 // Frames lost (a read error, the watchdog, a stalled contact), the display off (a closed cover too), a system sleep: every contact ends,
 // every live touch is cancelled (tip + Untouch, then released: IOHIDEventDriver's cancel).
 void PianoTouch::lost(uint64_t now)
@@ -2157,16 +2194,14 @@ void PianoTouch::takeNumbers(MatrixConfig &mc)
     IOFreeData(n, sizeof(PanelNumbers));
     return;
   }
-  note("calibration: this tablet's own numbers taken (%s panel): fingers%s", boe ? "BOE" : "CSOT", n->hasPen ? " and pen" : ", none for the pen");
+  note("calibration: this tablet's own numbers taken (%s panel): fingers%s", boe ? "BOE" : "CSOT",
+       n->hasPro ? " and the Pro pen" : n->hasPen ? " and pen" : ", none for the pen");
   PanelNumbers *before = fNumbers;
-  if (!n->hasPen && before && before->hasPen) {   // the pen keeps what it has
-    n->pen = before->pen;
-    n->hasPen = true;
-  }
+  if (before) n->keep(*before);
   fNumbers = n;
   mc.cal = &n->fingers;
   matrixCalibrate(*fMatrix, mc.cal);
-  if (n->hasPen) fPen.recalibrate(n->pen);
+  penCalibrate();
   if (before) IOFreeData(before, sizeof(PanelNumbers));
   if (!fPenService) publishPen();
 }
@@ -2175,7 +2210,7 @@ void PianoTouch::takeNumbers(MatrixConfig &mc)
 void PianoTouch::publishPen()
 {
   if (!fPenLock) return;
-  if (!kUnitPenCalibrationPresent && !(fNumbers && fNumbers->hasPen)) {
+  if (!kUnitPenCalibrationPresent && !(fNumbers && fNumbers->forPen(0))) {
     note("pen: no numbers of this panel for it: no pen until they come");
     return;
   }
@@ -2196,11 +2231,17 @@ void PianoTouch::publishPen()
 }
 
 // The Bluetooth side: a pen connected or went, one of its reports.
-void PianoTouch::penLink(bool connected)
+void PianoTouch::penLink(bool connected, unsigned kind)
 {
-  if (connected) __atomic_add_fetch(&fPenLinks, 1, __ATOMIC_ACQ_REL);
-  else __atomic_sub_fetch(&fPenLinks, 1, __ATOMIC_ACQ_REL);
-  note("pen: %s over Bluetooth", connected ? "connected" : "gone");
+  IOLockLock(fPenLock);
+  fPenLinks[kind] += connected ? 1 : -1;
+  unsigned now = connected ? kind : fPenModel - 1u;   // of two pens the last that came
+  for (unsigned other = 0; other < kPenKinds && !fPenLinks[now]; ++other)
+    if (fPenLinks[other]) now = other;
+  if (fPenLinks[now]) fPenForce.kind = penKindAt(now);
+  __atomic_store_n(&fPenModel, fPenLinks[now] ? penKindAt(now)->model : uint8_t{0}, __ATOMIC_RELEASE);
+  IOLockUnlock(fPenLock);
+  note("pen: %s %s over Bluetooth", penKindAt(kind)->name, connected ? "connected" : "gone");
   wakeWorker();
 }
 
@@ -2211,21 +2252,29 @@ void PianoTouch::penReport(const uint8_t *data, size_t bytes)
   IOLockUnlock(fPenLock);
 }
 
+// The solver with the numbers for the pen that is there; those built in stay without others.
+void PianoTouch::penCalibrate()
+{
+  const stylus::PenCalibration *c = fNumbers ? fNumbers->forPen(__atomic_load_n(&fPenModel, __ATOMIC_ACQUIRE)) : nullptr;
+  if (c) fPen.recalibrate(*c);
+}
+
 // The frame thread, the controller reachable: the scan follows the pen's connection and the user's agent. The same change is what the
 // panel's refresh rate and the agent hear (PianoPenInUse): the scan is what needs the panel's full rate, before the pen is near.
 void PianoTouch::penStep()
 {
   if (!fPenService || !fPower.reporting()) return;
-  const bool want = __atomic_load_n(&fPenLinks, __ATOMIC_ACQUIRE) && __atomic_load_n(&fPenAllowed, __ATOMIC_ACQUIRE);
+  const uint8_t want = __atomic_load_n(&fPenAllowed, __ATOMIC_ACQUIRE) ? __atomic_load_n(&fPenModel, __ATOMIC_ACQUIRE) : uint8_t{0};
   if (fPenScan.due(want)) {
     const int rc = setPenScan(fChip, want);
     fPenScan.done(want, rc == kOk);
+    if (want) penCalibrate();
     penRestart();
     if (!fPenScan.applied) penGone();
-    note("pen: scan %s %s", want ? "on" : "off", rc ? "NOT taken: no pen until it connects again" : "taken");
+    note("pen: scan %s (model %u) %s", want ? "on" : "off", want, rc ? "NOT taken: no pen until it connects again" : "taken");
   }
-  if (fPenPublished == fPenScan.applied) return;
-  fPenPublished = fPenScan.applied;
+  if (fPenPublished == (fPenScan.applied != 0)) return;
+  fPenPublished = fPenScan.applied != 0;
   setProperty(kPenScanProperty, fPenPublished);
   setProperty(kPenInUseProperty, fPenPublished);
   messageClients(kIOMessageServicePropertyChange, const_cast<char *>(kPenInUseProperty));
@@ -2615,7 +2664,7 @@ void PianoTouch::playInject(const MatrixConfig &mc)
 namespace {
 PianoTouch *gTouch = nullptr;
 pianoperf::InputNotifier gInjectReport;   // the sysctl's own: gPerfInput belongs to the frame thread
-struct sysctl_oid gOidTouchInject, gOidTouchNative, gOidTouchMode;
+struct sysctl_oid gOidTouchInject, gOidTouchNative, gOidTouchPen, gOidTouchMode;
 
 // machdep.piano_touch_mode: 0 = Direct Touch (boot default), 1 = Virtual Trackpad (readable/writable by userland / PianoMonitor).
 int sysctlTouchMode(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
@@ -2647,6 +2696,15 @@ int sysctlTouchInject(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   else if (!e) e = t->injectWrite(text, unsigned(len));
   IOFreeData(text, kInjectMaxText);
   return e;
+}
+
+int sysctlTouchPen(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  PianoTouch *t = __atomic_load_n(&gTouch, __ATOMIC_ACQUIRE);
+  if (!t) return ENOENT;
+  char line[512];
+  t->penStatus(line, sizeof line);
+  return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
 // Reads the native touch screen's status; a write (root) is a word: axes=panel, axes=desktop, uuid=U.
@@ -2699,9 +2757,11 @@ void registerTouchSysctls(PianoTouch *t)
   gOidTouchMode.oid_descr = "PianoTouch input mode: 0 = Direct Touch (default), 1 = Virtual Multitouch Trackpad";
   gOidTouchMode.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&gOidTouchMode);
+  registerOid(gOidTouchPen, "piano_touch_pen", int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchPen,
+              "the pen: its kind, its Bluetooth reports by ID, its frames");
   registerOid(gOidTouchInject, "piano_touch_inject", int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlTouchInject,
               "for tests: root writes a script of touch frames (TouchInject.h) or the word report; reads the status");
-  note("sysctl: machdep.piano_touch_mode (0=direct, 1=trackpad), machdep.piano_touch_native (root: axes=panel|desktop, uuid=U), "
+  note("sysctl: machdep.piano_touch_mode (0=direct, 1=trackpad), machdep.piano_touch_native (root: axes=panel|desktop, uuid=U), machdep.piano_touch_pen, "
        "machdep.piano_touch_inject (root: a script, a frame every %u ms)", gArgs.injectMs);
 }
 }  // namespace

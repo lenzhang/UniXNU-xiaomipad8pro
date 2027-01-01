@@ -748,7 +748,7 @@ static void replay(Scenario scenario) {
             if (!phase && chip.hostCmds.size() == 3 + out) {
                 ++phase;
                 before = unsigned(clockMs);
-                t.fPenLinks = 1;
+                t.fPenModel = 1;
                 chip.takeCommands = scenario == dozePenLate;
             } else if (phase == 1 && scenario != dozePenLate && clockMs >= before + 60) {
                 ++phase;

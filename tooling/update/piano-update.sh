@@ -659,6 +659,10 @@ panel_numbers() {
   else
     log "the touch driver did not take the numbers of this tablet's panel: $said"
   fi
+  # The Focus Pen Pro's. Without them it writes by the other pen's.
+  if esp_get EFI/UniXNU/piano-touch-pro.numbers "$numbers" 2>/dev/null && ! said=$("$R/usr/local/bin/piano-pen" numbers "$numbers" 2>&1); then
+    log "the touch driver did not take the Focus Pen Pro's numbers: $said"
+  fi
   rm -f "$numbers"
 }
 

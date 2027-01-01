@@ -4,6 +4,7 @@
 // https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, without the eraser the M80p has not).
 // The whole path through the driver: pen_delivery_host.cpp.
 // Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. stylus_hid_host.cpp -o /tmp/stylus_hid_host && /tmp/stylus_hid_host
+#include "PenMaps.h"
 #include "PenEvents.h"
 #include "PenFixture.h"
 #include "../PianoAuto/TouchRotation.h"
@@ -132,7 +133,7 @@ static void testForce()
 {
   PenForce f;
   auto force = [&](int v, uint64_t ms) {
-    uint8_t r[kForceReportBytes] = {5, uint8_t(v), uint8_t(v >> 8)};
+    uint8_t r[15] = {5, uint8_t(v), uint8_t(v >> 8)};
     return f.report(r, sizeof r, ms);
   };
   CHECK(f.take(1000) == 0);
@@ -148,6 +149,45 @@ static void testForce()
   CHECK(f.report(lower, 2, 0) && f.buttons == kBarrel && f.report(upper, 2, 0) && f.buttons == kUpperBarrel);
   CHECK(!f.report(other, 2, 0) && !f.report(lower, 1, 0) && !f.report(lower, 0, 0) && f.buttons == kUpperBarrel);
   CHECK(f.report(none, 2, 0) && !f.buttons);
+  CHECK(f.counts.byId[5] == 17 && f.counts.refused == 1 && f.counts.hardest == 8191 && f.counts.byId[2] == 4 && f.counts.byId[3] == 1);
+}
+
+// The Pro's range is twice the M80p's and its usages are others: the same force and buttons come out.
+static void testKinds()
+{
+  CHECK(penMapTaken(kProMap, sizeof kProMap) && !penMapTaken(kKeyboardMap, sizeof kKeyboardMap) && !penMapTaken(nullptr, 9));
+  for (size_t n = 0; n < sizeof kProMap - 20; ++n) CHECK(!penMapTaken(kProMap, n));   // up to the force's own field
+  for (size_t at = 0; at < sizeof kProMap; ++at)      // any byte anything: no read past the end (ASan)
+    for (unsigned v = 0; v < 256; ++v) {
+      std::vector<uint8_t> m(kProMap, kProMap + sizeof kProMap);
+      m[at] = uint8_t(v);
+      (void)penMapTaken(m.data(), m.size());
+    }
+  CHECK(penAccepted(0x22, 0x5081, kProMap, sizeof kProMap) && penAccepted(0x22, 0x4d80, nullptr, 0) && penAccepted(0x22, 0x1234, kProMap, sizeof kProMap));
+  CHECK(!penAccepted(0x22, 0x1234, kKeyboardMap, sizeof kKeyboardMap) && !penAccepted(0x5ac, 0x5081, kProMap, sizeof kProMap));
+  CHECK(penKindAt(penKindIndex(0x4d80))->model == 1 && penKindAt(penKindIndex(0x5081))->model == 3);
+  PenForce f;
+  f.kind = penKindAt(penKindIndex(0x5081));
+  auto force = [&](int v) {
+    uint8_t r[15] = {5, uint8_t(v), uint8_t(v >> 8)};
+    f.reset();
+    return f.report(r, sizeof r, 1000) ? f.take(1000) : -1;
+  };
+  CHECK(force(0) == 0 && force(1) == 1 && force(8192) == 4096 && force(16383) == 8191 && force(16384) == -1);
+  auto button = [&](int usage) {
+    const uint8_t r[] = {2, uint8_t(usage)};
+    return f.report(r, 2, 0) ? f.buttons : 0xff;
+  };
+  CHECK(button(0x6e) == kBarrel && button(0) == 0 && button(0x58) == kUpperBarrel && button(0x61) == 0 && button(0x4e) == 0);
+  f.kind = penKindAt(0);
+  CHECK(button(0x6e) == 0 && button(0x4e) == kBarrel);
+  // The longest pause between two forces of one stroke; a lifted tip is no pause.
+  PenForce g;
+  for (const auto &[v, ms] : std::vector<std::pair<int, uint64_t>>{{5, 1000}, {5, 1090}, {0, 1100}, {5, 9000}, {5, 9020}}) {
+    uint8_t r[15] = {5, uint8_t(v)};
+    g.report(r, sizeof r, ms);
+  }
+  CHECK(g.counts.longestGapMs == 90);
 }
 
 static void testScan()
@@ -157,7 +197,7 @@ static void testScan()
   s.restarted(true, true);   // the start sequence turned it off
   CHECK(!s.due(false) && s.due(true));
   s.done(true, true);
-  CHECK(s.applied && !s.due(true) && s.due(false));
+  CHECK(s.applied && !s.due(true) && s.due(false) && s.due(3));   // another pen's model is another scan
   s.restarted(false, false);   // a sleep the controller kept its state through
   CHECK(s.applied && s.due(true));
   s.done(true, false);
@@ -333,6 +373,7 @@ int main()
   testMap();
   testTurn();
   testForce();
+  testKinds();
   testScan();
   testEvents();
   testUnitFloat();

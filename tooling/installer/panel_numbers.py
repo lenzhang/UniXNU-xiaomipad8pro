@@ -12,7 +12,10 @@ from layout import note
 import stock_firmware
 import touch
 
-PATH = 'EFI/UniXNU/piano-touch.numbers'   # where tooling/update/piano-update.sh reads it at each start of macOS
+# Where tooling/update/piano-update.sh reads them at each start of macOS: the fingers' with the Focus Pen's, and the same with the Focus Pen
+# Pro's. Two files, so that a macOS version kept from before, whose driver knows one pen, still reads the first.
+PATH = 'EFI/UniXNU/piano-touch.numbers'
+PRO_PATH = 'EFI/UniXNU/piano-touch-pro.numbers'
 VENDORS = {'boe': 26, 'csot': 4}
 
 _spec = importlib.util.spec_from_file_location('gen_touch_calibration', REPO / 'tooling/k27/gen-touch-calibration.py')
@@ -21,9 +24,10 @@ _spec.loader.exec_module(generator)
 
 
 def build(shell, target):
-    """TARGET, the checked numbers as package/PianoTouch/PanelNumbers.h reads them; None, with a note, where Android has no such file or one
-    of another form: nothing of an installation depends on it, and what an earlier one put on the ESP stays."""
-    panel = '-'
+    """The files for the ESP, {its path there: the file in the folder TARGET}: the checked numbers as package/PianoTouch/PanelNumbers.h reads
+    them. Empty, with a note, where Android has no such file or one of another form: nothing of an installation depends on it, and what an
+    earlier one put on the ESP stays."""
+    panel, files = '-', {}
     try:
         node = next(iter(sorted(shell.path('/sys/class/misc').glob('nvt-thp-*'))), None)
         if node is None:
@@ -37,19 +41,27 @@ def build(shell, target):
             if done.returncode:
                 raise ValueError(said[-1])
             fingers, pen, why = generator.load(document), None, ''
+            pro = None
             try:
                 pen = generator.load_pen(document)
                 if not pen:
                     why = next((line.partition('UserWarning: ')[2] for line in said if 'UserWarning: ' in line), 'no profile of this pen')
             except ValueError as error:
                 why = str(error)
+            try:
+                pro = generator.load_pen(document, 'pen')
+            except ValueError as error:
+                why = why or str(error)
         if fingers['project_vendor_id'] != VENDORS.get(panel):
             raise ValueError('The file is of another panel')
-        data = generator.pack(fingers, pen)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        target.mkdir(parents=True, exist_ok=True)
+        for path, data in ((PATH, generator.pack(fingers, pen)), (PRO_PATH, pro and generator.pack(fingers, pro, pro=True))):
+            if data:
+                (target / Path(path).name).write_bytes(data)
+                files[path] = target / Path(path).name
     except Exception as error:   # whatever a later Android's file does to the readers: an installation never stops here
         note('touch-numbers', panel=panel, taken='none', error=f'{type(error).__name__}: {error}'[:200])
-        return None
-    note('touch-numbers', panel=panel, taken='fingers+pen' if pen else 'fingers', **({} if pen else dict(error=why[:200])))
-    return target
+        return {}
+    note('touch-numbers', panel=panel, taken='+'.join(['fingers', *['pen'] * bool(pen), *['pro'] * bool(pro)]),
+         **(dict(error=why[:200]) if why else {}))
+    return files

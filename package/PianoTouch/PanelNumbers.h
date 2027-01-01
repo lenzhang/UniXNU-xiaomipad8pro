@@ -6,7 +6,7 @@
 // have none. Everything is checked again here, as the generator checks it; portable, host-tested (tests/pen_delivery_host.cpp).
 //
 // The form, little-endian 32-bit words:
-//    0  magic "PianoTN1"          20  1: the pen's numbers follow the fingers'
+//    0  magic "PianoTN1"          20  1: the M80p's numbers follow the fingers', 2: the P81c's, 0: none
 //    8  version 1                 24  the fingers': Calibration's words from rowMap to edgeGain
 //   12  bytes of the whole form       the pen's: PenCalibration's words, in its order
 //   16  the panel: 26 BOE, 4 CSOT     CRC-32 of all bytes before it
@@ -24,8 +24,21 @@ constexpr const char *kNumbersProperty = "PianoTouchNumbers";   // OSData, writt
 
 struct PanelNumbers {
   Calibration fingers;
-  stylus::PenCalibration pen;
-  bool hasPen;
+  stylus::PenCalibration pen, pro;   // the M80p's, the P81c's: each comes in a form of its own, so that an older driver still reads the first
+  bool hasPen, hasPro;
+
+  // A delivery has one pen's numbers at most: the other's stay.
+  void keep(const PanelNumbers &before)
+  {
+    if (before.fingers.projectVendorId != fingers.projectVendorId) return;
+    if (!hasPen && before.hasPen) pen = before.pen, hasPen = true;
+    if (!hasPro && before.hasPro) pro = before.pro, hasPro = true;
+  }
+  // The numbers for the pen of MODEL (PenKind.h); nullptr without any. They differ in the tilt's correction only: the other pen's will do.
+  const stylus::PenCalibration *forPen(uint8_t model) const
+  {
+    return hasPro && (model == 3 || !hasPen) ? &pro : hasPen ? &pen : nullptr;
+  }
 };
 
 constexpr uint32_t kNumbersVersion = 1, kNumbersHeadWords = 6, kFingerWords = 40 + 60 + 5, kPenWords = 135;
@@ -70,7 +83,7 @@ inline const char *readNumbers(const uint8_t *p, size_t bytes, PanelNumbers &out
   for (unsigned i = 0; i < 8; ++i)
     if (p[i] != uint8_t("PianoTN1"[i])) return "not a file of panel numbers";
   if (word(2) != kNumbersVersion) return "another version";
-  if (word(3) != bytes || word(5) > 1 || (word(5) != 0) != (bytes == kNumbersPenBytes)) return "its length is not what it says";
+  if (word(3) != bytes || word(5) > 2 || (word(5) != 0) != (bytes == kNumbersPenBytes)) return "its length is not what it says";
   if (word(bytes / 4 - 1) != numbersCrc(p, bytes - 4)) return "damaged (checksum)";
   const uint32_t panel = word(4);
   if (panel != uint32_t(kVendorBoe) && panel != uint32_t(kVendorCsot)) return "of no panel we know";
@@ -92,7 +105,7 @@ inline const char *readNumbers(const uint8_t *p, size_t bytes, PanelNumbers &out
   if (!calibrationValid(f)) return "the fingers' maps are not in order";
   if (!word(5)) return nullptr;
 
-  stylus::PenCalibration &c = out.pen;
+  stylus::PenCalibration &c = word(5) == 1 ? out.pen : out.pro;
   c.coordinate_resolution = next();
   for (int32_t &v : c.mapping_40) v = next();
   for (int32_t &v : c.mapping_60) v = next();
@@ -111,7 +124,7 @@ inline const char *readNumbers(const uint8_t *p, size_t bytes, PanelNumbers &out
     if (*v == INT32_MIN) return "a pen's number out of range";
   }
   if (!penNumbersValid(c)) return "the pen's numbers are out of range";
-  out.hasPen = true;
+  (word(5) == 1 ? out.hasPen : out.hasPro) = true;
   return nullptr;
 }
 

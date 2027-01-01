@@ -133,48 +133,49 @@ PEN_FIELDS = (('coordinate_resolution', 1), ('mapping_40', 40), ('mapping_60', 6
               ('first_lock_dis', 1), ('stable_lock_dis', 1), ('move_lock_dis', 1))
 
 
-def load_pen(path):
-    """The checked "m80p" section, None without one, or raises ValueError (the reason, never a value)."""
-    pen = json.loads(Path(path).read_text()).get('m80p')
+def load_pen(path, section='m80p'):
+    """The checked SECTION, "m80p" or "pen" (the Focus Pen Pro, P81c: the vendor file's first profile), None without one, or raises ValueError
+    (the reason, never a value)."""
+    pen = json.loads(Path(path).read_text()).get(section)
     if pen is None:
         return None
     if not isinstance(pen, dict):
-        raise ValueError('m80p: not a JSON object')
+        raise ValueError(f'{section}: not a JSON object')
     out = {}
     for key, count in PEN_FIELDS:
         value = pen.get(key)
         values = value if count > 1 else [value]
         kind = bool if key == 'calibration_enabled' else int
         if not isinstance(values, list) or len(values) != count or any(type(v) is not kind or abs(v) >= 1 << 31 for v in values):
-            raise ValueError(f'm80p {key}: not {count} {kind.__name__}')
+            raise ValueError(f'{section} {key}: not {count} {kind.__name__}')
         out[key] = value
     for key, limit in (('mapping_40', 2136), ('mapping_60', 3200), ('coordinate_differences', None), ('tilt_angles', None)):
         v = out[key]
         if any(b <= a for a, b in zip(v, v[1:])) or v[0] < 0 or (v[-1] >= limit if limit else v[0] != 0):
-            raise ValueError(f'm80p {key}: not increasing inside its bounds')
+            raise ValueError(f'{section} {key}: not increasing inside its bounds')
     if out['calibration_threshold'] < 0 or not all(0 < out[k] < 16 for k in ('tip_slope_40', 'tip_slope_60')):
-        raise ValueError('m80p: a threshold or a slope out of range')
+        raise ValueError(f'{section}: a threshold or a slope out of range')
     for key in ('coordinate_resolution', 'calibration_rate', 'up_threshold', 'ring_threshold', 'kalman_q_min', 'kalman_q_max',
                 'kalman_lambda_min', 'kalman_lambda_max'):
         if out[key] <= 0:
-            raise ValueError(f'm80p {key}: not positive')
+            raise ValueError(f'{section} {key}: not positive')
     if out['coordinate_resolution'] > 1000:
-        raise ValueError('m80p coordinate_resolution: out of range')
+        raise ValueError(f'{section} coordinate_resolution: out of range')
     return out
 
 
 NUMBERS_MAGIC, NUMBERS_VERSION = b'PianoTN1', 1
 
 
-def pack(cal, pen):
-    """The checked numbers (load, load_pen) as PanelNumbers.h reads them. Raises ValueError for a file that does not name its panel."""
+def pack(cal, pen, pro=False):
+    """The checked numbers (load, load_pen) as PanelNumbers.h reads them; PRO: PEN is the P81c's. Raises ValueError for a file that does not name its panel."""
     if cal['project_vendor_id'] not in PANELS:
         raise ValueError('project_vendor_id is of no known panel')
     words = [*cal['row_map'], *cal['column_map'], *(cal[k] for k in ('row_maximum', 'column_maximum', 'edge_base', 'edge_size', 'edge_gain'))]
     for key, count in PEN_FIELDS if pen else ():
         words += pen[key] if count > 1 else [int(pen[key])]
     data = struct.pack(f'<{len(words)}i', *words)
-    head = NUMBERS_MAGIC + struct.pack('<4I', NUMBERS_VERSION, 24 + len(data) + 4, cal['project_vendor_id'], 1 if pen else 0)
+    head = NUMBERS_MAGIC + struct.pack('<4I', NUMBERS_VERSION, 24 + len(data) + 4, cal['project_vendor_id'], 0 if not pen else 2 if pro else 1)
     return head + data + struct.pack('<I', zlib.crc32(head + data))
 
 

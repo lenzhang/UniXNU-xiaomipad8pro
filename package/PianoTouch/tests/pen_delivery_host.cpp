@@ -24,6 +24,7 @@
 #include "PanelNumbers.h"
 #include "PenEvents.h"
 #include "PenFixture.h"
+#include "PenMaps.h"
 #include "TouchInject.h"
 #include "InjectMove.h"
 #include "TouchNative.h"
@@ -58,6 +59,15 @@ static void note(const char *f, ...)
   vsnprintf(line, sizeof line, f, a);
   va_end(a);
   gLastNote = line;
+}
+static void append(char *line, size_t size, size_t &used, const char *fmt, ...)
+{
+  va_list a;
+  va_start(a, fmt);
+  const int n = vsnprintf(line + used, size - used, fmt, a);
+  va_end(a);
+  CHECK(n >= 0 && used + size_t(n) < size);   // the sysctl's line holds all of it
+  used += size_t(n);
 }
 static int piano_touch_stage;
 static void stage(int, const char *) {}
@@ -116,7 +126,12 @@ struct IOService : OSObject {
   virtual bool didTerminate(IOService *, IOOptionBits, bool *) { return true; }
   virtual IOReturn setProperties(OSObject *) { return kIOReturnUnsupported; }
   uint64_t getRegistryEntryID() const { return 0x1234; }
+  std::map<std::string, OSObject *> above;   // what the plane has for it, its provider's too
+  OSObject *getProperty(const char *key, int) const { auto i = above.find(key); return i == above.end() ? nullptr : i->second; }
 };
+static constexpr int gIOServicePlane = 0;
+#define kIOHIDReportDescriptorKey "ReportDescriptor"
+#define kIOHIDProductIDKey "ProductID"
 static bool gPrivileged = true, gRoot = false;   // the console user; root
 enum { kIOClientPrivilegeAdministrator, kIOClientPrivilegeConsoleUser };
 struct IOUserClient {
@@ -296,7 +311,8 @@ struct PianoTouch : IOService {
   stylus::PenForce fPenForce;
   PianoPenService service;
   PianoPenService *fPenService = &service;
-  volatile uint32_t fPenLinks = 0;
+  uint32_t fPenLinks[kPenKinds] = {};
+  volatile uint8_t fPenModel = 0;
   volatile bool fPenAllowed = true;
   bool fPenPublished = false;
 
@@ -344,7 +360,9 @@ struct PianoTouch : IOService {
   void touches(uint64_t now);
   void lost(uint64_t now);
   void cancelTouches(uint64_t now);
-  void penLink(bool connected);
+  void penLink(bool connected, unsigned kind);
+  void penCalibrate();
+  void penStatus(char *out, size_t size);
   void penReport(const uint8_t *data, size_t bytes);
   void penStep();
   void penFrame(const uint8_t *packet, uint64_t now);
@@ -370,6 +388,7 @@ struct PianoTouch : IOService {
 static PianoTouch *volatile gPenTouch = nullptr;
 class PianoPenReports : public IOService {
   IOHIDInterface *fInterface = nullptr;
+  unsigned fKind = 0;
   static void report(OSObject *, AbsoluteTime, IOMemoryDescriptor *report, IOHIDReportType type, UInt32, void *);
 
 public:
@@ -408,6 +427,8 @@ struct Rig {
   PianoTouch &t = *held;
   IOHIDInterface interface;
   PianoPenReports pen;
+  OSNumber product{kPenProductM80p};
+  OSData map{{kProMap, kProMap + sizeof kProMap}};
   pensynthetic::Random random{0x1234567};
   uint16_t counter = 0;
 
@@ -419,6 +440,7 @@ struct Rig {
       t.fPenService = nullptr;
       t.publishPen();
     }
+    interface.above = {{kIOHIDProductIDKey, &product}, {kIOHIDReportDescriptorKey, &map}};
     gEvents.clear();
     gTickles = 0;
     gPrivileged = true;
@@ -495,13 +517,14 @@ struct Rig {
     r[2] = uint8_t(f >> 8);
     send(r);
   }
-  void connect()
+  void connect(uint32_t which = kPenProductM80p, unsigned model = 1)
   {
+    product.v = which;
     SInt32 score = 0;
     const unsigned before = pen.registered;
     CHECK(pen.probe(&interface, &score) == &pen && pen.start(&interface) && pen.registered == before + 1);
     pass(nullptr);
-    CHECK(t.fPenScan.applied && t.panel.scanning && t.panel.model == 1);
+    CHECK(t.fPenScan.applied && t.panel.scanning && t.panel.model == model);
   }
   void disconnect() { bool defer = false; CHECK(pen.didTerminate(&interface, 0, &defer)); }
   // The kinds since the last call: E near, L left, m moved, d g u the tip, D G U with the lower side button.
@@ -553,7 +576,7 @@ static void testConnection()
   CHECK(!r.pen.probe(&r.interface, &score));   // no service for the pen: macOS keeps the device
   gPenTouch = &r.t;
   r.interface.refuses = true;
-  CHECK(!r.pen.start(&r.interface) && !r.t.fPenLinks && !r.pen.registered);
+  CHECK(!r.pen.start(&r.interface) && !r.t.fPenModel && !r.pen.registered);
   r.interface.refuses = false;
   r.connect();
   const std::vector<std::pair<uint8_t, unsigned>> on = {{0x04, 1}, {0x7b, 1}}, off = {{0x04, 0}};
@@ -568,6 +591,102 @@ static void testConnection()
   CHECK(r.t.panel.commands == off && r.kinds() == "uL" && !r.inUse() && r.t.messages.size() == 2);
   r.at(1068, 1600);
   CHECK(r.kinds().empty());
+}
+
+// The Focus Pen Pro (a user's report: paired, and the driver refused it): its model for the controller, its range of force and its
+// gestures, and a pen of the vendor nobody has shown us. A keyboard of the same vendor stays macOS's.
+static std::vector<uint8_t> packed(const PanelNumbers &n);
+static PanelNumbers someNumbers(int shift = 0, bool pen = true, int vendor = kVendorBoe);
+static IOReturn deliver(PianoTouch &t, std::vector<uint8_t> bytes);
+static void testOtherPens()
+{
+  Rig r;
+  r.connect(kPenProductP81c, 3);
+  const std::vector<std::pair<uint8_t, unsigned>> on = {{0x04, 1}, {0x7b, 3}};
+  CHECK(r.t.panel.commands == on && r.inUse());
+  std::vector<NXEventExt> e;
+  for (int f : {1, 8192, 16383}) {
+    r.force(f);
+    r.at(1068, 1600);
+  }
+  r.force(0);
+  r.send({2, 0x6e});   // squeezed
+  r.at(1068, 1600);
+  CHECK(r.kinds(&e) == "Edggu" && pointOf(e[1]).pressure == 8 && pointOf(e[2]).pressure == 32771 && pointOf(e[3]).pressure == 65535);
+  r.force(500);
+  r.at(1068, 1600);
+  r.force(0);
+  r.send({2, 0x58});   // tapped twice
+  r.at(1068, 1600);
+  CHECK(r.kinds(&e) == "DU" && pointOf(e[1]).buttons == NX_TABLET_BUTTON_PENUPPERSIDEMASK);
+  std::vector<uint8_t> sensors(21);
+  sensors[0] = 6;
+  r.send(sensors);
+  char line[512];
+  r.t.penStatus(line, sizeof line);
+  for (const char *has : {"connected=1 model=3 scan=3", " r2=2 ", " r5=6 ", " r6=1 ", "force_refused=0 force_hardest=16383", "penframes=6 ",
+                          "kind=\"Focus Pen Pro (P81c)\""})
+    if (!strstr(line, has)) { CHECK(!"in the status line"); printf("  %s: not in %s\n", has, line); }
+  // The M80p beside it: the last that came is the one scanned for, and the other again once it goes.
+  IOHIDInterface second;
+  OSNumber m80p{kPenProductM80p};
+  second.above = {{kIOHIDProductIDKey, &m80p}};   // no map: a pen we know needs none
+  PianoPenReports its;
+  SInt32 score = 0;
+  CHECK(its.probe(&second, &score) && its.start(&second));
+  r.pass(nullptr);
+  CHECK(r.t.panel.model == 1 && r.t.fPenScan.applied == 1);
+  bool defer = false;
+  CHECK(its.didTerminate(&second, 0, &defer));
+  r.pass(nullptr);
+  CHECK(r.t.panel.model == 3 && r.t.fPenScan.applied == 3 && r.t.panel.scanning && r.inUse());
+  r.disconnect();
+  r.pass(nullptr);
+  CHECK(!r.t.panel.scanning);
+  r.connect(0x1234, 2);
+  r.disconnect();
+  OSData keyboard{{kKeyboardMap, kKeyboardMap + sizeof kKeyboardMap}};
+  r.interface.above[kIOHIDReportDescriptorKey] = &keyboard;
+  CHECK(!r.pen.probe(&r.interface, &score) && gLastNote.find("0x1234 NOT taken") != std::string::npos);
+  r.interface.above.clear();
+  CHECK(!r.pen.probe(&r.interface, &score));
+}
+
+// The Pro's own numbers come in a second form (the first stays what an older driver reads), in either order, and only its solver has them.
+static void testProNumbers()
+{
+  for (bool proFirst : {false, true}) {
+    gRoot = true;
+    Rig r(true, false);
+    PanelNumbers pro = someNumbers(3);
+    std::swap(pro.pen, pro.pro);
+    std::swap(pro.hasPen, pro.hasPro);
+    CHECK(packed(pro).size() == kNumbersPenBytes);
+    CHECK(deliver(r.t, packed(proFirst ? pro : someNumbers())) == kIOReturnSuccess);
+    if (proFirst) r.pass(nullptr);   // taken one by one, or the second before the frame thread came to the first
+    CHECK(deliver(r.t, packed(proFirst ? someNumbers() : pro)) == kIOReturnSuccess);
+    r.pass(nullptr);
+    CHECK(r.t.fNumbers->hasPen && r.t.fNumbers->hasPro && !r.t.fNumbersNext && r.t.fPenService);
+    auto across = [&](uint32_t product, unsigned model) {
+      r.connect(product, model);
+      std::vector<NXEventExt> e;
+      for (int i = 0; i < 6; ++i) r.at(1083, 1622);
+      r.kinds(&e);
+      r.disconnect();
+      r.pass(nullptr);
+      r.kinds();
+      return asFloat(e.back().payload.location.x) * 3200;
+    };
+    const float mine = across(kPenProductM80p, 1), its = across(kPenProductP81c, 3), again = across(kPenProductM80p, 1);
+    CHECK(std::abs(its - mine - 3) < 0.2f && std::abs(again - mine) < 0.01f);
+    PanelNumbers csot = someNumbers(0, false, kVendorCsot);
+    csot.keep(pro);
+    CHECK(!csot.hasPro);   // another panel's
+    gRoot = false;
+  }
+  // Without its own the Pro writes by the M80p's.
+  const PanelNumbers one = someNumbers();
+  CHECK(one.forPen(3) == &one.pen && one.forPen(1) == &one.pen && !someNumbers(0, false).forPen(3));
 }
 
 // The agent's word (the pen lies on its charger, or is turned off): from root or the console user only.
@@ -676,7 +795,7 @@ static void testIdOnly()
   Rig r;
   r.connect();
   r.stroke();
-  for (auto bad : std::vector<std::vector<uint8_t>>{{}, {5}, {2}, {5, 0, 0}, std::vector<uint8_t>(16, 5), {2, 0x4e, 0}}) r.send(bad);
+  for (auto bad : std::vector<std::vector<uint8_t>>{{}, {5}, {2}, {5, 1}, {2, 0x4e, 0}}) r.send(bad);
   r.send({2, 0x4e}, kIOHIDReportTypeOutput);
   std::vector<uint8_t> over(15);
   over[0] = 5;
@@ -977,14 +1096,14 @@ static std::vector<uint8_t> packed(const PanelNumbers &n)
   std::vector<uint8_t> f;
   for (char c : std::string("PianoTN1")) f.push_back(uint8_t(c));
   put(f, 1);
-  put(f, n.hasPen ? 988 : 448);
+  put(f, n.hasPen || n.hasPro ? 988 : 448);
   put(f, n.fingers.projectVendorId);
-  put(f, n.hasPen);
+  put(f, n.hasPen ? 1 : n.hasPro ? 2 : 0);
   for (int32_t v : n.fingers.rowMap) put(f, v);
   for (int32_t v : n.fingers.columnMap) put(f, v);
   for (int32_t v : {n.fingers.rowMaximum, n.fingers.columnMaximum, n.fingers.edgeBase, n.fingers.edgeSize, n.fingers.edgeGain}) put(f, v);
-  if (n.hasPen) {
-    const stylus::PenCalibration &c = n.pen;
+  if (n.hasPen || n.hasPro) {
+    const stylus::PenCalibration &c = n.hasPen ? n.pen : n.pro;
     put(f, c.coordinate_resolution);
     for (int32_t v : c.mapping_40) put(f, v);
     for (int32_t v : c.mapping_60) put(f, v);
@@ -998,7 +1117,7 @@ static std::vector<uint8_t> packed(const PanelNumbers &n)
   return seal(f);
 }
 // Made up: electrodes SHIFT pixels further than even ones, so that two deliveries can be told apart.
-static PanelNumbers someNumbers(int shift = 0, bool pen = true, int vendor = kVendorBoe)
+static PanelNumbers someNumbers(int shift, bool pen, int vendor)
 {
   PanelNumbers n{};
   n.fingers = {true, {}, {}, 21360, 32000, 2700, 600, 4350, vendor, -1};
@@ -1254,6 +1373,8 @@ int main(int argc, char **argv)
   testNumbersDelivered();
   testNumbersRace();
   testConnection();
+  testOtherPens();
+  testProNumbers();
   testAllowed();
   testHover();
   testStroke();
