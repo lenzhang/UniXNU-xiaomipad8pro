@@ -8,6 +8,11 @@
 #import <AppKit/AppKit.h>
 #import "../TouchAssistObjc.h"
 #import "../TouchHands.h"
+
+// The tests use the tablet's screen of 1600 x 1068. AppKit would push their panels down into the screen of the Mac they run on.
+@implementation NSPanel (TabletScreen)
+- (NSRect)constrainFrameRect:(NSRect)frame toScreen:(NSScreen *)screen { (void)screen; return frame; }
+@end
 #undef assert
 #define assert(e) ((e) ? (void)0 : (fprintf(stderr, "osk_u2_u3_host.m:%d: %s\n", __LINE__, #e), exit(1)))
 
