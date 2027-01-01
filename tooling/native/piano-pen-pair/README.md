@@ -1,6 +1,6 @@
 # piano-pen-pair
 
-Pairs the Focus Pen (M80p) that lies on the tablet's charger, and names the first missing step on the way to a working pen.
+Pairs the Focus Pen (M80p) or Focus Pen Pro (P81c) that lies on the tablet's charger, and names the first missing step on the way to a working pen.
 
 System Settings lists only some of the Bluetooth LE devices macOS hears. `piano-pen-pair` hears them all and picks out the one whose
 address the charger's driver read (`PenCharger`, `BleMacAddress`). It connects to no other: a name is not enough. bluetoothd makes the
@@ -14,6 +14,7 @@ the one yes: from then on the program waits for a pen on the charger, 120 s at m
 | `status` | the registry only: charger, HID device, driver. No Bluetooth |
 | `scan [SECONDS]` | what the pen advertises, and whether this macOS has the private calls below. Connects to nothing |
 | `pair [SECONDS]` | asks for a `y` on stdin, then pairs. An end of the input is a no |
+| `keep` | `piano-pen-agent`'s: the radio setup of a connected Focus Pen Pro, then `lifted=0\|1 screen=0\|1` lines from stdin to the pen, until stdin ends |
 
 SECONDS, 10 to 600, is the time to wait for the pen on the charger, and again to find it on the air.
 
@@ -21,12 +22,19 @@ SECONDS, 10 to 600, is the time to wait for the pen on the charger, and again to
 |---|---|---|
 | `radio`: Bluetooth ready | 20 s | ends |
 | `dock`: the charger read a pen | SECONDS | ends |
-| `ask`: the yes; asked again when another pen is put there | 300 s | ends, nothing paired |
+| `ask`: the yes; asked again when another pen is put there. An address that changes while the pen stays on the charger is the same pen's | 300 s | ends, nothing paired |
 | `scan`: found | SECONDS, 30 s on another try | ends |
 | `connect` | 15 s | again, 3 connections in all |
 | `pair` | 40 s for a word of the agent, then 60 s | ends |
 | `hid`: macOS made the HID device | 45 s; at 15 s this program lets go of the link | ends |
 | the driver took it | 10 s after the HID device | ends |
+
+## The radio setup of a Focus Pen Pro
+
+A Pro that is connected is told the tablet's Bluetooth address, two radio slots and the time before it writes on the panel
+([stylus.md](../../../docs/drivers/stylus.md), "The pens"). `PenRadioProtocol.h` has the commands, `PenKeep.h` sends them over the connection
+macOS has. A setup that stops before the pen gave a slot is tried five times, 2 s apart; after that it waits for the pen's next connection.
+Log: `radio setup: begins`, then `radio setup: done, the pen can write`, or the step that failed. The address is never printed.
 
 ## The private calls
 
@@ -50,7 +58,7 @@ stage puts it there.
 
 `~/Library/Logs/PianoPenPair.log`, readable by the user alone, a new file at 512 KB (the last one stays as `PianoPenPair.old.log`). The same
 lines go to stdout. Piano Monitor's "Report a problem" takes the end of it along. Lines to look for: `phase:`, `found:`, `connection:`,
-`pairing:`, `hid:`, `stages: ... missing=`, `end: result=` and `exit:`. A run without an `exit:` line crashed or was killed. No address,
+`pairing:`, `hid:` (the pen's IDs and its whole report map), `touch:`, `radio setup:`, `stages: ... missing=`, `end: result=` and `exit:`. A run without an `exit:` line crashed or was killed. No address,
 peripheral identifier or other device's name is written, and of an error only its domain and code.
 
 Exit status: 0 done, 2 usage, 3 no radio, 4 a step is missing, 5 Bluetooth not allowed, 6 cancelled or not answered, 128 and up a signal.

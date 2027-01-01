@@ -1,10 +1,35 @@
-# Xiaomi Focus Pen / M80p
+# Xiaomi Focus Pen (M80p) and Focus Pen Pro (P81c)
 
 PianoTouch takes the pen in macOS as a graphics tablet: hover, pressure, tilt, both side buttons. Written 2026-12-27 on the host. We own no
 pen. What was seen comes from a user with an M80p on a CSOT tablet and v1.3.2 (pull requests 32 and 35, 2026-12-31): paired, hover, click,
 drag, the hand kept out and the lower side button as a right click work with the controller's bus at 19.2 MHz, now the default
 ([touch.md](touch.md) 3.1). At 9.6 MHz no pen packet came through whole. **Nobody has checked yet**: the pressure's course, tilt, all four
 rotations, a long sleep, a BOE tablet. The analysis of 2026-11-27 below is the background.
+
+The Focus Pen Pro was added on 2027-01-01 (W-538), after a user's report: it paired, and the driver, which knew one product ID, refused it.
+**Everything about the Pro is host tested only**: no Pro has written on a tablet with this driver yet.
+
+## The pens
+
+| | Focus Pen (M80p) | Focus Pen Pro (P81c) | another pen of the vendor |
+|---|---|---|---|
+| Bluetooth ID | 0x0022 / 0x4d80 (a user's pen) | 0x0022 / 0x5081 (a user's report) | 0x0022, any product |
+| Taken when | always | always | its HID report map has report 5 (force, 16 bits first) and report 2 (one byte) |
+| Force, report 5 | 0..8191 | 0..16383 (Ubuntu's driver) | 0..16383 |
+| Report 2 | 0x4e lower button, 0x4b upper; 0x6e a third key, unused | 0x6e squeezed: the lower button; 0x58 tapped twice: the upper; 0x61 and 0x5b, a finger's slide up and down: unused | both pens' |
+| Scan, `7b` | 1 | 3 (Xiaomi's driver, Ubuntu's) | 2, the model Xiaomi names N83P (inferred: the only one left) |
+| The vendor file's profile | vendor 1 | vendor 3; the tilt's correction differs, the electrodes are the same | the M80p's |
+| Setup over Bluetooth | none | at each connection, below | none |
+
+Both pens declare the same range of force and of buttons in their report maps, so the map says that a pen can be read and the product says how.
+`package/PianoTouch/PenKind.h` is the one place for it: the driver, `piano-pen-pair`, `piano-pen` and Piano Monitor use it.
+
+**The Pro's radio setup.** Xiaomi's BluetoothExtension tells the Pro, at each connection and before it writes, the tablet's Bluetooth address,
+two radio slots with their timing and frequencies, and the time, over the GATT service FE10 (write FE11, answers FE12); then "on the charger"
+and "display off" as they change. `piano-pen-agent` starts `piano-pen-pair keep` for it while a Pro is connected
+(`tooling/native/piano-pen-pair/PenKeep.h`). The commands come from Allenwdk/NativeFocusPenPro, which publishes them under
+BSD-2-Clause-Patent; the values in them are the ones Xiaomi's program sends. Not proven on this tablet: whether the pen stays silent on the panel
+without it.
 
 ## How it works
 
@@ -23,12 +48,12 @@ flowchart LR
 | Part | Where | What it does |
 |---|---|---|
 | Position and tilt | `StylusFrame.h`, `PenSolver.h` | A type-29 packet has four capacitance planes, no coordinates. The solver is piano's Ubuntu's, frame for frame the same result, in integers. Its numbers are this tablet's own: the installer takes them from its Android and root hands them to the driver at each start ([touch.md](touch.md) §7), or a private build has them compiled in |
-| Force and side buttons | `PianoPenReports`, `PenFrame.h` `PenForce` | The pen is an ordinary Bluetooth HID device (VID 0x0022, PID 0x4d80) that macOS pairs and connects. Report 5: force, 0..8191. Report 2: 0x4e the lower button, 0x4b the upper. A force older than 100 ms is none |
-| Scanning | `Nt36532.h` `setPenScan`, `PianoTouch.cpp` `penStep` | `BF 04=1`, then `7b 1` (the M80p) while a pen is connected and not on its charger; `BF 04=0` otherwise. Sent again after the display's return and after a firmware download |
+| Force and side buttons | `PianoPenReports`, `PenFrame.h` `PenForce` | The pen is an ordinary Bluetooth HID device that macOS pairs and connects; it is taken by its report map. Report 5: force. Report 2: the buttons ("The pens" above). A force older than 100 ms is none |
+| Scanning | `Nt36532.h` `setPenScan`, `PianoTouch.cpp` `penStep` | `BF 04=1`, then `7b` with the pen's model while a pen is connected and not on its charger; `BF 04=0` otherwise. Sent again after the display's return and after a firmware download |
 | Tablet events | `PenEvents.h`, `PianoPenService` | Proximity, moves, presses and drags as a tablet driver posts them. The lower side button held at the press makes it a right one. WindowServer turns the position with the display; the driver turns the tilt |
 | The hand | `PianoTouch.cpp` `penHere` | When the pen comes near, the touches going on are cancelled and no new one begins. A hand that stays on the glass after the pen left is no touch until the glass was clear |
 | The end | `penGone`, `penPass` | The display off, sleep, the controller's restart, the pen disconnected or docked, or 100 ms without a frame: the press ends, then the pen leaves |
-| The user's session | `tooling/native/piano-pen` | `piano-pen-agent`: no scan while the pen lies on its charger (`Docked`, the magnets; a lift counts after a second), the cursor to the panel when the pen comes near. `piano-pen status\|on\|off` |
+| The user's session | `tooling/native/piano-pen` | `piano-pen-agent`: no scan while the pen lies on its charger (`Docked`, the magnets; a lift counts after a second), the cursor to the panel when the pen comes near, the Pro's radio setup. `piano-pen status\|on\|off` |
 
 PianoTouch's registry entry carries `PianoPenScan` (writable by root and the console user: false keeps the scan off) and
 `PianoPenInUse` (the scan is on: what the panel's refresh rate follows; its clients get `kIOMessageServicePropertyChange`).
@@ -51,7 +76,20 @@ Two places differ from piano's Ubuntu on purpose:
 - **Orientation.** Its pen is mirrored in Y for every panel; its fingers only for CSOT. Both use the same electrodes, so the pen here
   has the fingers' orientation.
 
-Not supported: the Focus Pen Pro (P81c). It needs a radio setup whose parameters may not be redistributed.
+`sysctl machdep.piano_touch_pen` is the driver's word on the pen:
+
+| Field | Meaning |
+|---|---|
+| `connected= model= kind=` | a pen is there, and which (1 M80p, 2 another, 3 the Pro) |
+| `scan= allowed= scan_failed=` | the model the controller looks for (0: none); the agent's leave (0 on the charger or turned off); a command the controller did not take |
+| `r0=` … `r7= rother=` | the pen's Bluetooth reports by ID since the start: `r5` force, `r2` buttons |
+| `force_refused= force_hardest= force_gap_ms=` | forces past the pen's range, the hardest one as sent, the longest pause between two with the tip down. Above 100 ms the line breaks |
+| `penframes= penrel= penbad= pengap= penlost=` | what the panel saw: frames of a pen, its leavings, damaged frames, the longest gap, pens lost by silence |
+
+**"Another pen" for the same pen.** The charger chip has the pen's address in two registers and fills them one after the other. Our driver published
+the first half as an address, for about a second, so the pairing program found the pen "with another address" and asked again; Piano
+Monitor's one yes was spent, and the run ended as cancelled (inferred from the log's times and Xiaomi's driver, which rejects such a half).
+`PianoPenCharger` now waits for both, and the program keeps the yes while the pen has not left the charger.
 
 ## First run on the tablet
 
@@ -59,8 +97,8 @@ In this order; stop at the first line that fails.
 
 | Check | Pass | Fails or missing |
 |---|---|---|
-| `piano-pen status` with no pen | `scan off`, fingers as before | `frames not reported`: the new kext is not loaded |
-| Log | `calibration: this tablet's own numbers taken (... panel): fingers and pen` | `fingers` only: this Android's file has no numbers for the pen; no line: see [touch.md](touch.md) §7 |
+| `piano-pen status` with no pen | `scan off`, fingers as before | `driver not reported`: the new kext is not loaded |
+| Log | `calibration: this tablet's own numbers taken (... panel): fingers and pen`, then the same with `and the Pro pen` | `fingers` only: this Android's file has no numbers for the pen; no line: see [touch.md](touch.md) §7 |
 | No USB cable, the pen on the edge; Piano Monitor, Touch & Keyboard, "Stylus", "Pair" ([piano-pen-pair](../../tooling/native/piano-pen-pair/README.md)) | the row says "Connected"; lifted: `bluetooth connected`, `scan on`; the log has `pen: scan on taken` | the row names the step; `piano-pen-pair status` shows it from a shell |
 | Hover, then tap the same corner with a finger and the pen | both in the same corner | mirrored: the orientation rule above is wrong for this panel |
 | 144 Hz chosen, then lift the pen | after about a second the panel runs 120 Hz and the pen writes; on the charger again: 144 Hz, and no change while it lies there | `piano-panel-rate` is not running, or `Docked` in PianoPenCharger is wrong. At "More Space" it stays at 120 Hz with the pen put away: that is the size's |
@@ -68,6 +106,24 @@ In this order; stop at the first line that fails.
 | Press lightly, then hard | a thin, then a thick line | `penframes` counts but no press: no force report arrives |
 | Write with the hand on the glass | no touch, no scroll | note whether the finger frames go on during the pen's |
 | Close the cover, open it; sleep and wake; dock and lift | no press stays down, the pen works again | the last `pen:` lines of the log |
+
+### What the owner of a Focus Pen Pro does and sees
+
+1. Update with the installer once (not only inside macOS): it reads the Pro's numbers from the tablet's Android. Without them the pen works with
+   the M80p's, and only the tilt is a little off.
+2. Take the USB cable out. A pen that is paired needs no pairing: lift it and press it with two fingers. Piano Monitor, Touch & Keyboard, "Stylus" says
+   "Connected". Otherwise put it on the edge and press "Pair" or "Pair again".
+3. Hold the pen over the glass: the pointer follows. Write lightly, then hard: a thin, then a thick line. Squeeze it and tap: a right click.
+4. Good or bad, send one report: Piano Monitor, "Report a Problem", "Start Recording", write for 20 seconds, "Stop", "Send Feedback". It has all of the lines below.
+
+| In the report | What it says |
+|---|---|
+| `pen-pair.txt`: `hid: vid=0x0022 pid=0x5081 … driver_takes_it=1` | the driver knows the pen; `report_map=` is its whole report map |
+| `pen-pair.txt`: `radio setup: done, the pen can write` | the setup went through. Else the line names the step: `no answer to 30 in step 7` |
+| `sysctls.txt`, `piano_touch_pen`: `connected=1 model=3 scan=3` | the panel looks for a Pro |
+| the same: `r5=` grows, `penframes=0` | Bluetooth works, the panel does not see the pen: the setup or the model |
+| the same: `penframes=` grows, `r5=0` | the pointer follows, no line: no force arrives |
+| the same: `force_gap_ms=` above 100 | the line breaks because Bluetooth pauses |
 
 ### What a pen owner sends us
 
@@ -83,7 +139,7 @@ log show --last 15m --predicate 'eventMessage CONTAINS "PianoTouch:"' | grep -E 
 | Line | Good |
 |---|---|
 | `PianoPenPair.log`: `end: result=` | `done`. Else `stages: ... missing=` names the step |
-| `piano-pen status` | `bluetooth  connected`, `scan       on`, `penframes=` growing |
+| `piano-pen status` | `bluetooth  connected: …`, `scan       on`, `penframes=` and `r5=` growing |
 | `PianoTouch: geni: SE2 clock` | `GENI divider 1 -> 19200000 Hz`, and no line `does not get through` |
 | `PianoTouch: frames at` | `checksum bad` stays near 0, the mean read about 2.4 ms |
 | `PianoTouch: firmware: lcd-id` | the panel: 1 is BOE, 0 is CSOT |

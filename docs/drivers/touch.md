@@ -309,11 +309,11 @@ packages. Up to v1.3.6 that was all: fingers used the linear map and the Focus P
 
 1. At each installation and update the installer reads the fitted panel's file from this tablet's Android (`tooling/installer/panel_numbers.py`),
    checks it as above and writes `EFI/UniXNU/piano-touch.numbers`: version, panel, length, the numbers, CRC-32 (`PanelNumbers.h`; 988
-   bytes, 448 without the pen's). No such file, or another form of it: a note in the installer's log, the rest goes on.
-2. At each start of macOS `piano-update boot` (root) gives the file to `piano-pen numbers`, which sets the property `PianoTouchNumbers`
+   bytes, 448 without the pen's), and the same with the Focus Pen Pro's as `piano-touch-pro.numbers`. No such file, or another form of it: a note in the installer's log, the rest goes on.
+2. At each start of macOS `piano-update boot` (root) gives the files to `piano-pen numbers`, which sets the property `PianoTouchNumbers`
    of `PianoTouch`; so does the end of a live update. This comes before the wait for the desktop.
 3. The driver checks everything again, the panel against gpio100 too, and its frame thread takes the numbers between two frames while
-   nothing is on the glass. With the pen's part the pen's service starts. Nothing is kept across a restart; a second delivery replaces the
+   nothing is on the glass. With a pen's part the pen's service starts; the one part does not replace the other. Nothing is kept across a restart; a second delivery replaces the
    first; sleep and a new firmware download keep them.
 
 The log says `calibration: this tablet's own numbers taken (BOE panel): fingers and pen`, or `calibration: numbers NOT taken: <why>`, and then

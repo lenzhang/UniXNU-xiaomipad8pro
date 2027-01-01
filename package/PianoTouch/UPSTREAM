@@ -11,6 +11,7 @@ a43f79c27444faff59576b1309e125f037448abc, device/piano-thp:
     reports 5 and 2, the queue of ten forces, one a frame, none older than 100 ms; the scan while the pen is connected and not docked.
     Its second exchange of the tilt axes (pen.cpp) is not followed: the solver's origin, xiaomi-sheng-thp 34046210932d, posts them as
     the solver gives them.
+  src/nvt_stylus_core.cpp, input.cpp and live.cpp: facts for PenKind.h: the Focus Pen Pro's range of force and scan model, its usages.
   No panel number is in this repository: the calibration is this unit's own file, read by the build.
 
 The pen as a graphics tablet, from yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, BSD-2-Clause-Patent
@@ -28,6 +29,10 @@ The pen as a graphics tablet, from yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c
     IOKit/hid/IOHIDEvent.h, only vendorDefinedEvent.
   drivers/board/erhai/touch/tests/pen-events.cpp (d1281e476bf7f7822bf24cc655520141b8c87b19): in tests/stylus_hid_host.cpp.
   New here: PianoPenReports (the Bluetooth side), tests/pen_delivery_host.cpp.
+
+The Focus Pen Pro (P81c), from Allenwdk/NativeFocusPenPro 30cd94fb43578dc0f741b6e048b37c74c66763ff, BSD-2-Clause-Patent ("Copyright (c) 2026,
+NativeGeniSpi contributors"): UkePenBleBridge.cpp's report map in tests/PenMaps.h, and the meaning of its report 2 in PenKind.h. The radio setup is
+in tooling/native/piano-pen-pair (NOTICE.md there).
 
 NativeGeniSpi (UniXNU, github.com/Droid-VM/UniXNU, drivers/NativeGeniSpi, b5399b5646c4d7415deec6d887fd51715a97a024; the UniXNU
 catalog's QcomGeniSpi lineage), BSD-2-Clause-Patent:
