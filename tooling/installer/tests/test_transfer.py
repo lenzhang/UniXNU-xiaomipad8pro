@@ -775,14 +775,15 @@ class MemberPieces(MemberDownload):
 
     def test_a_whole_that_never_passes_memory_right_is_right_by_its_pieces(self):
         """11 GB with a wrong byte in each GB: the digest of the whole never comes out, and that of each piece does, sooner or later."""
-        finish, read_back, looks = FETCH['finish'], FETCH['digest128'], []
+        finish, read_back, looks = FETCH['finish'], FETCH['digest128'], {}
 
         def whole(member, part, final, blocks):
             return finish(member, part, final, lambda path: iter([b'?' + self.content[1:]]))
 
         def piece(data):
-            looks.append(True)
-            return read_back(data) if len(looks) % 3 else '0' * 32
+            right = read_back(data)
+            looks[right] = looks.get(right, 0) + 1
+            return right if looks[right] not in (1, 3) else '0' * 32   # of each piece: on arrival, and read back from the storage
         self.faults = dict(finish=whole, digest128=piece)
         with mock.patch.object(self, 'assertEqual'):   # of the bytes fetched again, which are as chance has it
             final = self.download()

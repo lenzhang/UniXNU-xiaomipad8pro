@@ -4,6 +4,7 @@
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -29,14 +30,17 @@ GOOD = {
            "echo 'Catalog download for: com.apple.MobileAsset.DesktopPicture got: 41 assets'",
 }
 
+START = threading.Lock()   # a process that starts while another check writes its commands holds them open: "text file busy" on Linux
+
 
 def check(wait='2', files=None, **changed):
     with tempfile.TemporaryDirectory(prefix='public-mac-') as scratch:
         root, commands = Path(scratch) / 'root', Path(scratch) / 'bin'
         commands.mkdir()
-        for name, text in {**GOOD, **changed}.items():
-            (commands / name).write_text(f'#!/bin/sh\n{text}\n')
-            (commands / name).chmod(0o755)
+        with START:
+            for name, text in {**GOOD, **changed}.items():
+                (commands / name).write_text(f'#!/bin/sh\n{text}\n')
+                (commands / name).chmod(0o755)
         for name, size in {'Library/Desktop Pictures/Golden Gate.jpg': 1, STORE: 1, f'{ASSETS}/old.asset/AssetData/Old.heic': 1500 << 10,
                            **(files or {})}.items():
             path = root / name
@@ -44,7 +48,10 @@ def check(wait='2', files=None, **changed):
             if size is not None:
                 path.write_bytes(size if isinstance(size, bytes) else bytes(size))
         env = {'PATH': f'{commands}:/usr/bin:/bin', 'ROOT': str(root), 'PIANO_CHECK_ROOT': str(root), 'PIANO_CHECK_STEP': '1'}
-        done = subprocess.run(['/bin/sh', str(SCRIPT), wait], env=env, capture_output=True, text=True, timeout=60)
+        with START:
+            run = subprocess.Popen(['/bin/sh', str(SCRIPT), wait], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, err = run.communicate(timeout=60)
+        done = subprocess.CompletedProcess(run.args, run.returncode, out, err)
         rows = {line.split(':')[0].split(' ', 1)[1]: line for line in done.stdout.splitlines() if line.startswith(('PASS ', 'FAIL '))}
         return done, rows
 
