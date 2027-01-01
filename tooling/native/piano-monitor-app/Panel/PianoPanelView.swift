@@ -157,6 +157,7 @@ struct PianoPanelView: View {
     switch store.rateLowered {
     case .pen: return PianoL10n.s(en: "\(now) while the pen is in use", zh: "用触控笔时为 \(now)")
     case .size: return PianoL10n.s(en: "\(now) at this display size", zh: "当前显示大小下为 \(now)")
+    case .saver: return PianoL10n.s(en: "\(now) in Low Power Mode", zh: "低电量模式下为 \(now)")
     case nil: return now
     }
   }

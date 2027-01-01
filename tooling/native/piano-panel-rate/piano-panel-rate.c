@@ -15,13 +15,17 @@
 // carry the CPU composes, about 25 pictures a second. A size too tall for the rate chosen gets the highest one that carries it. This is
 // saved, so that the login window and the next start have it too; the rate chosen is noted here and comes back with a size that carries
 // it. PianoDpu says how many rows each rate carries: no size and no rate is known here. Pen and size hold together: 144 Hz needs both gone.
+// In Low Power Mode the panel runs at 60 Hz at most, as a MacBook's does: an app that draws at every refresh then draws half as often. This
+// too is the program's own and never saved.
 // PianoHelper starts it in each desktop session (tooling/userland/startup-jobs/tasks.h).
 #include <ColorSync/ColorSync.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <notify.h>
 #include <stdlib.h>
 #include "../piano-pen/PenSession.h"
@@ -29,16 +33,18 @@
 #define OWN CFSTR("com.unixnu.piano-panel-rate")
 #define LAST_RATE CFSTR("PreferredRefreshRate")
 #define RATE_SETTLED "com.unixnu.piano-panel-rate.changed"   // Piano Monitor reads the rate and why again
-#define PEN_BLIND 144
-#define PEN_RATE 120
+#define PEN_RATE 120   // 144 Hz is the one rate above it
+#define SAVER_RATE 60
+#define SAVER "com.apple.system.lowpowermode"   // powerd's; its state is 1 in Low Power Mode
 
 static io_service_t touch, charger, dpu;
 static io_connect_t hold;   // while open, PianoDpu keeps the panel at its rate over a still picture too
 static CFRunLoopTimerRef look;
-static bool lowered;        // the panel is at PEN_RATE for the pen
-static bool unwilling;      // the panel refused a rate: none is asked for until the size, the displays or the pen change
-// The last look: these displays, this size, this pen, and the rate it found or set.
-static struct { CFStringRef displays; size_t rows; bool pen; double rate; } last;
+static int saver = NOTIFY_TOKEN_INVALID;
+static double lowered;      // the panel is at this rate for the pen or Low Power Mode (0: it is not)
+static bool unwilling;      // the panel refused a rate: none is asked for until the size, the displays or that limit change
+// The last look: these displays, this size, the most the pen and Low Power Mode allow, and the rate it found or set.
+static struct { CFStringRef displays; size_t rows; double most, rate; } last;
 
 // The rate chosen last, wherever it was chosen: where a combination of displays not met before starts.
 static double lastRate(double fallback)
@@ -179,6 +185,12 @@ static double keptRate(void)
 // The pen is connected and off its charger. The charger is asked too: until piano-pen-agent has spoken, the driver scans for a pen on it.
 static bool penInUse(void) { return penProperty(touch, CFSTR("PianoPenInUse")) && !penDocked(charger); }
 
+static bool savesPower(void)
+{
+    uint64_t on = 0;
+    return !notify_get_state(saver, &on) && on == 1;
+}
+
 static void holdRate(bool on)
 {
     if (!on && hold) {
@@ -259,24 +271,25 @@ static bool setRate(CGDirectDisplayID panel, CGDisplayModeRef now, double rate, 
 // macOS tells a reconfiguration display by display and in more than one step: a second after the last word it is over.
 static void lookSoon(void) { CFRunLoopTimerSetNextFireDate(look, CFAbsoluteTimeGetCurrent() + 1); }
 
-static void panelSettled(CGDirectDisplayID panel, CGDisplayModeRef now, CFStringRef displays, bool pen)
+static void panelSettled(CGDirectDisplayID panel, CGDisplayModeRef now, CFStringRef displays, double most)
 {
     // Each change made here comes back through changed().
     const double rate = CGDisplayModeGetRefreshRate(now), kept = keptRate();
     const bool here = last.displays && CFEqual(last.displays, displays);
-    const bool news = !here || last.rows != rowsOf(now) || last.pen != pen;
+    const bool news = !here || last.rows != rowsOf(now) || last.most != most;
     if (kept && !isRate(now, kept)) {
         unwilling = true;
-        lowered = false;
+        lowered = 0;
         if (setRate(panel, now, kept, kCGConfigurePermanently)) last.rate = kept;
         return;
     }
     if (news) unwilling = false;
-    if (!isRate(now, PEN_RATE)) lowered = false;   // somebody chose since
+    if (!isRate(now, lowered)) lowered = 0;   // somebody chose since
     if (lowered) {
         if (!news) return;   // nobody's choice: nothing to note
-        // The pen is put away, or the size or the displays are others: what macOS keeps is in force again, and is looked at then.
-        lowered = false;
+        // The pen is put away, Low Power Mode is off, or the size or the displays are others: what macOS keeps is in force again, and is
+        // looked at then.
+        lowered = 0;
         CGRestorePermanentDisplayConfiguration();
         lookSoon();
         return;
@@ -292,7 +305,7 @@ static void panelSettled(CGDirectDisplayID panel, CGDisplayModeRef now, CFString
         if (last.displays) CFRelease(last.displays);
         last.displays = CFRetain(displays);
     }
-    last.rows = rowsOf(now), last.pen = pen, last.rate = rate;
+    last.rows = rowsOf(now), last.most = most, last.rate = rate;
 
     // A program's own mode is not saved as if the user had chosen it, and keeps its rate if that is carried.
     const double best = carried(panel, now, found == PASSING ? rate : chosen);
@@ -300,7 +313,7 @@ static void panelSettled(CGDirectDisplayID panel, CGDisplayModeRef now, CFString
         if (!unwilling && setRate(panel, now, best, found == PASSING ? kCGConfigureForAppOnly : kCGConfigurePermanently)) last.rate = best;
         return;
     }
-    if (pen && !unwilling && isRate(now, PEN_BLIND) && (lowered = setRate(panel, now, PEN_RATE, kCGConfigureForAppOnly))) last.rate = PEN_RATE;
+    if (!unwilling && rate > most + 1 && setRate(panel, now, most, kCGConfigureForAppOnly)) last.rate = lowered = most;
 }
 
 static void settled(CFRunLoopTimerRef timer, void *context)
@@ -313,7 +326,7 @@ static void settled(CFRunLoopTimerRef timer, void *context)
     CFStringRef displays = copyDisplays(&panel);
     CGDisplayModeRef now = displays && panel ? CGDisplayCopyDisplayMode(panel) : NULL;
     if (now) {
-        panelSettled(panel, now, displays, pen);
+        panelSettled(panel, now, displays, savesPower() ? SAVER_RATE : pen ? PEN_RATE : HUGE_VAL);
         CGDisplayModeRelease(now);
     }
     if (displays) CFRelease(displays);
@@ -369,6 +382,7 @@ int main(void)
     dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoDpu"));
     touch = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoTouch"));
     charger = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPenCharger"));
+    notify_register_dispatch(SAVER, &saver, dispatch_get_main_queue(), ^(int token) { (void)token; settled(NULL, NULL); });
     IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
     static io_object_t interest;
     IOServiceAddInterestNotification(port, touch, kIOGeneralInterest, touchSays, NULL, &interest);

@@ -438,7 +438,7 @@ final class PianoControlCenterStore: ObservableObject {
 
   /// showHUD: a refusal is said in the capsule too, where no tile shows it (the guide).
   func selectRefreshPreset(_ preset: PianoRefreshPreset, showHUD: Bool = false) {
-    if rateLowered != nil && preset == refreshPreset { return }   // chosen already: it comes back with the pen put away or another size
+    if rateLowered != nil && preset == refreshPreset { return }   // chosen already: it comes back with the pen put away, another size or Low Power Mode off
     refreshCheck?.cancel()
     refreshProblem = nil
     guard applyRate(preset) else {   // no such mode at this size, or macOS refused: show the rate in force

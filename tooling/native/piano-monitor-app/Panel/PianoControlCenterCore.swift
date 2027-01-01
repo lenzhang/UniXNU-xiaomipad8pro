@@ -606,9 +606,10 @@ public struct PianoDisplayModeCandidate: Equatable, Sendable {
   }
 }
 
-/// Why the panel runs at less than the rate chosen: the desktop's size, which the display core cannot scale that often, or the pen.
+/// Why the panel runs at less than the rate chosen: the desktop's size, which the display core cannot scale that often,
+/// the pen, or Low Power Mode.
 public enum PianoRateReason: Equatable, Sendable {
-  case size, pen
+  case size, pen, saver
 }
 
 public struct PianoLoweredRate: Equatable, Sendable {
@@ -626,10 +627,11 @@ public enum PianoProMotionCore {
   }
 
   /// The rate chosen and what keeps the panel below it, as piano-panel-rate decides it. mostRows: what the driver scales at the rate
-  /// chosen (nil: it does not say). The size comes first: with the pen put away it would still hold.
-  public static func lowered(measuredHz: Double, chosenHz: Int?, rows: Int, mostRows: Double?, penInUse: Bool) -> PianoLoweredRate? {
+  /// chosen (nil: it does not say). Low Power Mode's 60 Hz is under the other two; then the size: with the pen put away it would still hold.
+  public static func lowered(measuredHz: Double, chosenHz: Int?, rows: Int, mostRows: Double?, penInUse: Bool, saver: Bool) -> PianoLoweredRate? {
     let measured = nearestPreset(forRefreshHz: measuredHz)
     guard let chosen = chosenHz.flatMap(PianoRefreshPreset.init), chosen.rawValue > measured.rawValue else { return nil }
+    if saver && measured == .power60 { return PianoLoweredRate(chosen: chosen, reason: .saver) }
     if let mostRows, Double(rows) > mostRows { return PianoLoweredRate(chosen: chosen, reason: .size) }
     return penInUse && chosen == .max144 && measured == .balanced120 ? PianoLoweredRate(chosen: chosen, reason: .pen) : nil
   }
@@ -759,7 +761,7 @@ public enum PianoProMotionBridge {
       measuredHz: measuredHz, chosenHz: chosen,
       rows: mode.map { min($0.pixelWidth, $0.pixelHeight) } ?? 0,   // a turned display swaps them
       mostRows: chosen.flatMap { driverNumber("PianoDpu", "piano-dpu-scale-rows-\($0)") },
-      penInUse: driverNumber("PianoTouch", "PianoPenInUse") == 1)
+      penInUse: driverNumber("PianoTouch", "PianoPenInUse") == 1, saver: ProcessInfo.processInfo.isLowPowerModeEnabled)
   }
 
   /// Asks macOS for the rate at the current size. macOS keeps the choice and piano-panel-rate notes it for displays not met before, as

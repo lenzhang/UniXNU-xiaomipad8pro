@@ -184,8 +184,8 @@ struct OnboardingAndControlCenterTests {
     precondition(PianoProMotionCore.nearestPreset(forRefreshHz: 119.98) == .balanced120)
     precondition(PianoProMotionCore.nearestPreset(forRefreshHz: 144.0) == .max144)
     // Why a panel runs at less than the rate chosen: the pen, the size (2307 rows at 144 Hz, 2403 at "More Space"), or neither
-    func why(_ hz: Double, _ chosen: Int?, _ rows: Int = 2136, _ most: Double? = 2307, pen: Bool = false) -> PianoRateReason? {
-      let l = PianoProMotionCore.lowered(measuredHz: hz, chosenHz: chosen, rows: rows, mostRows: most, penInUse: pen)
+    func why(_ hz: Double, _ chosen: Int?, _ rows: Int = 2136, _ most: Double? = 2307, pen: Bool = false, saver: Bool = false) -> PianoRateReason? {
+      let l = PianoProMotionCore.lowered(measuredHz: hz, chosenHz: chosen, rows: rows, mostRows: most, penInUse: pen, saver: saver)
       precondition(l == nil || l?.chosen.rawValue == chosen)
       return l?.reason
     }
@@ -196,6 +196,10 @@ struct OnboardingAndControlCenterTests {
     precondition(why(119.98, 144, 2403) == .size && why(119.98, 144, 2403, pen: true) == .size && why(90, 120, 2403, 2300) == .size)
     precondition(why(119.98, 144, 2307) == nil && why(119.98, 144, 2308) == .size)
     precondition(why(143.9, 144, 2403) == nil && why(119.98, 120, 2403) == nil && why(119.98, nil, 2403) == nil && why(119.98, 144, 2403, nil) == nil)
+
+    // Low Power Mode: its 60 Hz under any other reason; not a 60 of the user's own, nor while the panel is not there yet
+    precondition(why(60, 144, saver: true) == .saver && why(60, 90, saver: true) == .saver && why(60, 144, 2403, pen: true, saver: true) == .saver)
+    precondition(why(60, 60, saver: true) == nil && why(119.98, 120, saver: true) == nil && why(119.98, 144, pen: true, saver: true) == .pen)
 
     let modes: [PianoDisplayModeCandidate] = [
       // 1600x1068 HiDPI (2.0x of 3200x2136)

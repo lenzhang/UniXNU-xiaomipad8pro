@@ -71,6 +71,10 @@ struct PianoDisplayPage: View {
       let now = Int(store.measuredRefreshHz.rounded()), chosen = store.refreshPreset.rawValue
       PianoNote(text: PianoL10n.s(en: "\(now) Hz at this display size: it has too many pixels for \(chosen) Hz. \(chosen) Hz comes back when you choose a size with less space",
                                   zh: "当前显示大小下为 \(now) Hz：像素太多，跑不到 \(chosen) Hz。改选空间小一些的显示大小后恢复 \(chosen) Hz"))
+    case .saver:
+      let chosen = store.refreshPreset.rawValue
+      PianoNote(text: PianoL10n.s(en: "60 Hz in Low Power Mode, which saves the battery. \(chosen) Hz comes back when the mode is off",
+                                  zh: "低电量模式下为 60 Hz，更省电。关掉低电量模式后恢复 \(chosen) Hz"))
     case nil: EmptyView()
     }
     if let problem = store.refreshProblem { PianoNote(text: problem, symbol: "exclamationmark.triangle.fill", color: PianoPanelColor.warning) }

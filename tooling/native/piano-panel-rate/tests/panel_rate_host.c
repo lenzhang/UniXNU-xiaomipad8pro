@@ -8,7 +8,9 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <notify.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -42,6 +44,8 @@ static bool linked, docked, identified, scanning, inUse;   // the pen: Bluetooth
 static int appOnly, restored, holds;
 static IOServiceInterestCallback says;
 static void *saysContext;
+static bool saving;          // Low Power Mode
+static notify_handler_t savingSays;
 
 // WindowServer's store. set: the combination's configuration is there; ours: WindowServer made it itself.
 struct kept { char key[16]; int set, ours; double rate; size_t width; };
@@ -162,6 +166,14 @@ static void t_restore(void)   // also what macOS does when the program that chan
     told();
 }
 static uint32_t t_post(const char *name) { posts += !strcmp(name, "com.unixnu.piano-panel-rate.changed"); return 0; }
+static uint32_t t_listenFor(const char *name, int *token, dispatch_queue_t queue, notify_handler_t call)
+{
+    if (strcmp(name, "com.apple.system.lowpowermode") || queue != dispatch_get_main_queue()) return NOTIFY_STATUS_INVALID_NAME;
+    *token = 5;
+    savingSays = call;   // it holds nothing: no copy
+    return NOTIFY_STATUS_OK;
+}
+static uint32_t t_state(int token, uint64_t *state) { *state = saving; return token == 5 ? NOTIFY_STATUS_OK : NOTIFY_STATUS_INVALID_TOKEN; }
 static CGError t_register(CGDisplayReconfigurationCallBack cb, void *context) { callback = cb, callbackContext = context; return 0; }
 static CFPropertyListRef t_get(CFStringRef key, CFStringRef app)
 {
@@ -325,6 +337,8 @@ static void t_source(CFRunLoopRef l, CFRunLoopSourceRef s, CFRunLoopMode m) { (v
 #define CFRunLoopAddSource t_source
 #define CGRestorePermanentDisplayConfiguration t_restore
 #define notify_post t_post
+#define notify_register_dispatch t_listenFor
+#define notify_get_state t_state
 #define dlsym t_symbol
 #define CFMachPortCreateWithPort t_listen
 #define CFMachPortCreateRunLoopSource t_portSource
@@ -561,6 +575,81 @@ static void pen(void)
     CHECK(current == at(144) && !holds);
 }
 
+static void saves(bool on) { saving = on; savingSays(5); }
+
+// Low Power Mode: 60 Hz at most, the user's rate kept and back with the mode off; the pen's 120 under it.
+static void lowPower(void)
+{
+    const double rates[] = {60, 90, 120, 144};
+    for (int i = 0; i < 4; ++i)
+        for (int used = 0; used < 2; ++used) {
+            const double plain = used && rates[i] == 144 ? 120 : rates[i];
+            fresh();
+            meet(PANEL, 0);
+            take(rates[i]);
+            login();
+            penMoves(true, !used, !used);
+            quiet();
+            saves(true);
+            quiet();
+            CHECK(current == at(60) && slot()->rate == rates[i] && noted() == (int)rates[i] && !configured && holds == used);
+            // macOS says it again, and the display wakes to what macOS keeps
+            const int made = appOnly;
+            saves(true);
+            told();
+            quiet();
+            CHECK(current == at(60) && appOnly == made);
+            t_restore();
+            quiet();
+            CHECK(current == at(60) && noted() == (int)rates[i]);
+            // the pen is lifted or laid down under it
+            penMoves(true, used, used);
+            quiet();
+            CHECK(current == at(60) && holds == !used);
+            penMoves(true, !used, !used);
+            quiet();
+            // the program ends and comes again in the mode
+            again();
+            quiet();
+            CHECK(current == at(60) && slot()->rate == rates[i] && noted() == (int)rates[i]);
+            saves(false);
+            quiet();
+            CHECK(current == at(plain) && slot()->rate == rates[i] && noted() == (int)rates[i] && !configured && holds == used);
+            penMoves(true, true, true);
+            quiet();
+            CHECK(current == at(rates[i]) && !lowered);
+        }
+    // a rate picked in the mode: kept, and in force with the mode off
+    fresh();
+    meet(PANEL, 0);
+    take(144);
+    login();
+    quiet();
+    saves(true);
+    quiet();
+    take(90);
+    quiet();
+    CHECK(current == at(60) && slot()->rate == 90 && noted() == 90);
+    // and a size
+    resize(1400);
+    quiet();
+    CHECK(current == sized(1400, 60) && noted() == 90);
+    saves(false);
+    quiet();
+    CHECK(current == sized(1400, 90) && slot()->rate == 90 && noted() == 90);
+    // the mode is on at the login
+    saving = true;
+    fresh();
+    meet(PANEL, 0);
+    take(120);
+    login();
+    quiet();
+    CHECK(current == at(60) && slot()->rate == 120 && noted() == 120);
+    saves(false);
+    quiet();
+    CHECK(current == at(120) && !lowered);
+}
+
 // What the panel has to run: the highest rate up to the one chosen whose limit the size keeps, and with a pen in use not 144.
 static double due(size_t width, double chosen, bool withPen)
 {
@@ -573,7 +662,7 @@ static double due(size_t width, double chosen, bool withPen)
 #define STANDS(w, chosen, withPen) do { \
         CHECK(current == sized(w, due(w, chosen, withPen)) && noted() == (int)(chosen)); \
         CHECK(slot()->width == (w) && slot()->rate == due(w, chosen, false) && !slot()->ours); \
-        CHECK(lowered == (due(w, chosen, withPen) != due(w, chosen, false)) && holds == (withPen)); \
+        CHECK((lowered != 0) == (due(w, chosen, withPen) != due(w, chosen, false)) && holds == (withPen)); \
     } while (0)
 static void penIs(bool used) { penMoves(true, !used, !used); }
 
@@ -958,6 +1047,7 @@ int main(void)
     rest();
     CHECK(current == at(144) && configured == 1 && noted() == 144);
     pen();
+    lowPower();
     sizeRatePen();
     sizeAlone();
     refusals();
