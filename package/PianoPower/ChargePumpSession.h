@@ -76,6 +76,7 @@ enum {
     PIANO_CPS_GATE_CELL_CURRENT, PIANO_CPS_GATE_TARGET,
     PIANO_CPS_GATE_TAIL,         /* ended full: until a recharge (ChargePumpRoute.h) */
     PIANO_CPS_GATE_EXHAUSTED,    /* this source had its tries: until another APDO or attach */
+    PIANO_CPS_GATE_RANGE,        /* the source's list was read, and none of its PPS ranges can start the pump */
     PIANO_CPS_GATES
 };
 
@@ -99,6 +100,7 @@ typedef struct {
     uint8_t contract_valid;  /* a validated contract now (ChargePolicy's strict contract) */
     uint8_t mca_ready, mca_entry, mca_blocked;  /* current scoped capability, 5 V admission, unresolved observation */
     uint8_t pps_offered;     /* the firmware's list holds a usable APDO (the worker's) */
+    uint8_t pps_unfit;       /* an ordinary PD source whose ranges were read at 5 V, and none holds the start's voltage and current */
     uint8_t raised;          /* the buck's 9 V is up and confirmed */
     uint8_t raised_list;     /* ... from the firmware's list, with no decoded contract a session could start from */
     uint8_t mipps_cleanup_pending;   /* ChargeMipps.h: no voltage request while set */

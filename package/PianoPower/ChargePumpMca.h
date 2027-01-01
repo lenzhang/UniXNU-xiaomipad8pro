@@ -180,8 +180,10 @@ struct CpMcaObservation {
     const uint32_t high = low;
     const uint32_t minMa = state.req_word && !entering && state.req_ma > floor ? state.req_ma : floor;
     if (!low || high > PIANO_CPS_REQ_MAX_MV) return;
+    bool ranges = false;
     for (unsigned i = 0; i < count; ++i) {
       const uint32_t lo = pdo[i][0], hi = pdo[i][1];
+      ranges |= lo < hi;
       const uint32_t cap = authFinished && verified && !sys.pd_auth_failed && !sys.pd_auth_unavailable ?
                            PIANO_CP_BUDGET_VERIFIED_MA : PIANO_CP_THIRD_IBUS_MA;
       const uint32_t ma = pdo[i][2] < cap ? pdo[i][2] : cap;
@@ -196,6 +198,8 @@ struct CpMcaObservation {
       sys.apdo_ma = ma;
     }
     sys.mca_entry = entering && sys.mca_ready;
+    // Ordinary PD only: a verified adapter's ranges come into the list after its authentication.
+    sys.pps_unfit = entering && ranges && !sys.mca_ready && (sys.pd_auth_failed || sys.pd_auth_unavailable);
     sys.mca_blocked = blocked;
     sys.bus_valid = freshBus;
     sys.vbus_mv = busMv;

@@ -182,6 +182,7 @@ struct Firmware {
   std::vector<Write> writes;
   std::map<uint32_t, uint32_t> value;
   bool plugged = false, display = false, pd = false;
+  uint32_t readMs = 20, writeMs = 60;      // the charger firmware's (tablet 1, 2027-01-01: a cycle of 29 reads in 21 ms, a write 2 ms)
   uint32_t ppmMs = 8;                      // the PPM's answer time (measured about 8 ms; a busy one still answers inside 1.5 s)
   int32_t type = 0;
   unsigned partner = 1, mode = 1;          // UCSI: 1 a computer (DFP), 2 a dock (UFP); 1 USB default, 3 PD, 4 1.5 A, 5 3 A
@@ -274,7 +275,7 @@ struct Firmware {
         for (size_t i = 0; i < list.size(); ++i) for (unsigned k = 0; k < 3; ++k) put32(&r[24 + 12 * i + 4 * k], list[i][k]);
         if (pd && list.empty() && own.empty()) for (unsigned k = 0; k < 3; ++k) put32(&r[24 + 4 * k], k < 2 ? 5000 : 3000);
       } else put32(&r[24], read(property));
-      answer(op == PIANO_MCA_OP_WRITE ? 60 : 20, r);
+      answer(op == PIANO_MCA_OP_WRITE ? writeMs : readMs, r);
     }
     return 0;
   }

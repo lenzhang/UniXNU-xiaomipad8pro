@@ -213,6 +213,7 @@ struct ChargeHistory {
     if (s.state == PIANO_CPS_LATCHED || s.exit_reason >= PIANO_CPS_EXIT_FAULT_FIRST) reason(PumpFaulted);
     else if (s.exit_reason == PIANO_CPS_EXIT_TAPER) reason(PumpDone);
     else if (s.gate == PIANO_CPS_GATE_PUMP || s.gate == PIANO_CPS_GATE_SAFETY) reason(PumpBlocked);
+    else if (s.gate == PIANO_CPS_GATE_RANGE) return;   // the buck's decision names what it found
     else if (s.gate == PIANO_CPS_GATE_HEALTH || s.gate >= PIANO_CPS_GATE_GAUGES) reason(CellGate);
     else if (s.gate == PIANO_CPS_GATE_AUTH && y.pd_auth_failed) reason(PumpDeclined);
     else if (s.gate == PIANO_CPS_GATE_RETRY || s.gate == PIANO_CPS_GATE_SETTLE ||

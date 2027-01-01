@@ -1262,7 +1262,7 @@ static void hv_sagged(PianoChargeState *s, uint64_t now)
 /* Bounded buck session. A voltage transition is only planned after the reduced currents are ACKed and ICL is read back;
  * the actual new RDO plus VBUS, not that voltage request's ACK, authorizes the larger input current. */
 static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p,
-                          const Temps *t, uint64_t now, int charge_ok)
+                          const Temps *t, uint64_t now, int charge_ok, int cp_first)
 {
     const int pd_buck = piano_charge_pd_buck(c);
     s->voltage_observe_hold = 0;
@@ -1513,7 +1513,7 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
         return 0;
     }
     /* The pump may take the 5 V session first. Pending MiPPS alone does not reserve it. */
-    if (in->cp_first || in->cp_reserve) {p->ladder_refusal = PIANO_CHG_LREF_ORDER; return 0;}
+    if (cp_first || in->cp_reserve) {p->ladder_refusal = PIANO_CHG_LREF_ORDER; return 0;}
     unsigned object = pps ? in->pps9_object : in->fixed9_object;
     if (!object) object = piano_charge_listed_object(in, pps, HV_MV, pps ? budget : HV_FIXED_MIN_MA);
     if (!pps && in->fixed9_object && (in->valid & PIANO_CHG_IN_PDOS) && !(in->valid & PIANO_CHG_IN_PDO_UCSI) &&
@@ -1529,7 +1529,7 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
     }
     s->transition_ma = barrier_ma(in, budget);
     s->contract_transition = 1;
-    if (!strict_barrier(in, s)) {p->fallback = PIANO_CHG_FALLBACK_READBACK; return 0;}
+    if (!strict_barrier(in, s)) {s->raising = 1; p->fallback = PIANO_CHG_FALLBACK_READBACK; return 0;}
     s->hv = PIANO_CHG_HV_ASKED;
     s->hv_pps = (uint8_t)pps;
     s->hv_qc = 0;
@@ -1604,7 +1604,7 @@ static int list_session(const PianoChargeConfig *c, const PianoChargeInput *in, 
 }
 
 static uint32_t strict_list(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p,
-                            const Temps *t, uint64_t now, int charge_ok)
+                            const Temps *t, uint64_t now, int charge_ok, int cp_first)
 {
     s->voltage_observe_hold = 0;
     if (!in->contract_notify_pending) {s->contract_notify_seen = 0; s->contract_notify_since = 0;}
@@ -1640,11 +1640,25 @@ static uint32_t strict_list(const PianoChargeConfig *c, const PianoChargeInput *
     const uint8_t why = !charge_ok ? PIANO_CHG_FALLBACK_HEALTH : !wanted ? PIANO_CHG_FALLBACK_MODE :
                         !auth ? PIANO_CHG_FALLBACK_AUTH : !healthy ? PIANO_CHG_FALLBACK_SAFETY :
                         ma9 < HV_FIXED_MIN_MA && typed && unmapped ? PIANO_CHG_FALLBACK_SOURCE : PIANO_CHG_FALLBACK_NO_CONTRACT;
+    if (auth || !raised) s->contract_gap_ms = 0;
+    else if (!s->contract_gap_ms) s->contract_gap_ms = now ? now : 1;
     if (raised) {
         const uint32_t asked = pps ? (s->volt_want_value & 0xffffu) * 50 : 0;
         /* no request for 9 V read back in the time of two cycles: not the PPS object's, and the pump could not start from it */
         const int unnamed = s->hv == PIANO_CHG_HV_ON && s->ladder_obj == 0xffu && s->hv_on_ms && now >= s->hv_on_ms + HV_FIXED_MORE_MS;
         const int refused = pps && (s->pps_failed || piano_charge_pps_expired(s, now) || unnamed);
+        /* W-556: the source's answer to this very request makes UCSI read the connector anew, and the proof of ordinary PD stands on that
+         * reading: gone for 40 ms on tablet 1, which took the 9 V down 100 ms after it came, to be asked for again. Nothing else has
+         * changed: the session waits for the reading behind the current of a voltage change, as strict_hv does (rereading). */
+        if (!auth && (in->contract_observing || in->contract_notify_pending) && now - s->contract_gap_ms < HV_REREAD_MS &&
+            wanted && healthy && typed && !refused &&
+            (s->hv == PIANO_CHG_HV_ASKED ? now < s->hv_asked_ms + HV_SETTLE_MS : at9 && !other)) {
+            s->voltage_observe_hold = 1;
+            s->contract_transition = 1;
+            s->transition_ma = barrier_ma(in, s->hv_ma);
+            p->fallback = PIANO_CHG_FALLBACK_AUTH;
+            return 0;
+        }
         if (pps && wanted && healthy && auth && typed && !refused && asked <= ma9) {
             /* The answer to the request and the bus carry this session, as they do the pump's (pps_measured). The input passes the
              * 1600 mA of any 9 V request only once the request read back names 9 V and the current. */
@@ -1705,9 +1719,9 @@ static uint32_t strict_list(const PianoChargeConfig *c, const PianoChargeInput *
         return 0;
     }
     if (!(wanted && healthy && auth && typed && (unmapped || (pps && strict_contract(in))) && ma9 >= HV_FIXED_MIN_MA && at5) ||
-        s->hv != PIANO_CHG_HV_OFF || hv_waiting(s, now, 0) || in->cp_first) {
+        s->hv != PIANO_CHG_HV_OFF || hv_waiting(s, now, 0) || cp_first) {
         /* at 5 V and nothing to ask: the session ends here (the 5 V row of the unmapped state is the decision's) */
-        if (in->cp_first && s->hv == PIANO_CHG_HV_OFF) p->ladder_refusal = PIANO_CHG_LREF_ORDER;
+        if (cp_first && s->hv == PIANO_CHG_HV_OFF) p->ladder_refusal = PIANO_CHG_LREF_ORDER;
         s->hv_list = 0;
         s->contract_transition = 0;
         p->fallback = why;
@@ -1716,7 +1730,7 @@ static uint32_t strict_list(const PianoChargeConfig *c, const PianoChargeInput *
     s->hv_list = 1;
     s->contract_transition = 1;
     s->transition_ma = barrier_ma(in, umin(ma9, umax(list_5v_ma(in), 500)));
-    if (!strict_barrier(in, s)) {p->fallback = PIANO_CHG_FALLBACK_READBACK; return 0;}
+    if (!strict_barrier(in, s)) {s->raising = 1; p->fallback = PIANO_CHG_FALLBACK_READBACK; return 0;}
     s->hv = PIANO_CHG_HV_ASKED;
     s->hv_pps = (uint8_t)pps;
     s->hv_qc = s->pps_acked = s->pps_failed = 0;
@@ -2516,6 +2530,8 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
         else if (in->enable == 1) s->fw_block = 0;
     }
     const int charge_ok = protection(c, in, s, p, &t, now);
+    const int raising = s->raising;   /* ends with this decision, unless it goes on with it */
+    s->raising = 0;
     if (charge_ok != s->charge_ok) {s->charge_ok = (uint8_t)charge_ok; s->off_since_ms = now; s->stop_noted = 0;}
     const int rp_present = typec_source(in);
     const int bus_valid = (in->valid & PIANO_CHG_IN_BUS) != 0;
@@ -2769,10 +2785,13 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     else if (!s->pmic_idle_ms || s->pmic_idle_ms < s->attach_ms) s->pmic_idle_ms = now ? now : 1;
     else if (now >= s->pmic_idle_ms + PIANO_CHG_PMIC_IDLE_MS) s->recover_5v = 1;
     const int allow_hv = input_hv_ok && !s->recover_5v;
+    /* W-556: whose turn it is, the pump's or the buck's 9 V, is asked once, before the buck's input goes down. From then on the pump's
+     * session does not get to see this source, so its "no source yet" is the buck's own doing and no reason to turn back. */
+    const int cp_first = in->cp_first && !raising;
     const uint32_t hv_ma = !c->strict_contract ? hv_step(c, in, s, p, now, cls, input_hv_ok) :
                            qc_session(c, s) ? strict_qc(c, in, s, p, &t, now, allow_hv) :
-                           list_session(c, in, s) ? strict_list(c, in, s, p, &t, now, allow_hv) :
-                                              strict_hv(c, in, s, p, &t, now, allow_hv);
+                           list_session(c, in, s) ? strict_list(c, in, s, p, &t, now, allow_hv, cp_first) :
+                                              strict_hv(c, in, s, p, &t, now, allow_hv, cp_first);
     const int hv_on = s->hv == PIANO_CHG_HV_ON && hv_ma;
     if (!hv_on) s->hv_on_ms = 0;
     else if (!s->hv_on_ms) s->hv_on_ms = now ? now : 1;

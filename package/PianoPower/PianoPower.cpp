@@ -734,6 +734,7 @@ struct CpSession {
   uint32_t budgetMa = 0;          // the budget the log last showed (each step up/down logs once)
   CpMcaObservation mca;
   CpMcaPpsAck ppsAck;
+  bool proved = false;            // the last pass saw this attach's proof, passed or ordinary PD: gCpFirst answers for it
   uint64_t stopAskedMs = 0;       // the driver was told to stop and has not proved it yet
   uint32_t stopProofMs = 0;       // how long the last proof took
   uint64_t reqMs = 0, nextMs = 0, packsMs = 0, boardMs = 0, powerLogMs = 0;
@@ -2791,8 +2792,13 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   if (S.st.route.ended_ms > goesFirstFrom && S.st.route.ended_ms <= now) goesFirstFrom = S.st.route.ended_ms;
   // The pump goes before the buck's 9 V (the Ubuntu port's order), from a mapped 5 V contract or the undecodable 5 V object the
   // firmware sits on after MiPPS.
+  const bool waited = gCpFirst, proved = S.drv.mipps_verified || standard;
   gCpFirst = (S.drv.mipps_verified || (standard && CpMcaObservation::offersPps(fMca, fContract))) && fLink.st.hv == PIANO_CHG_HV_OFF && now >= gMippsDoneMs &&
              piano_cp_goes_first(piano_cp_start_gate(&y, &S.drv, &S.st), now - goesFirstFrom);
+  // W-556: the pump does not take this 5 V: the buck's decision follows at once, not with the charger's next cycle 1.5 s later. Only on
+  // this change, so a decision is not asked for again and again.
+  if (was == PIANO_CPS_IDLE && !gCpFirst && (waited || (proved && !S.proved))) fLink.requestDecision();
+  S.proved = proved;
   const bool held = S.plan.owns_volt || S.plan.handback || cp.stopPending(), reserved = S.plan.reserve != 0;
   const piano_cp_out before = S.plan.out;
   IOLockLock(gOfferLock);
@@ -5083,8 +5089,9 @@ void PianoPower::stepPolicy(uint64_t now)
       gCpSess->st.state == PIANO_CPS_IDLE && !piano_cp_waits(&gCpSess->st)) {
     // Give the pump its first admission pass at 5 V, including the short wake safety settle.
     const bool settling = gCpSess->st.was_awake && now < gCpSess->st.awake_since_ms + PIANO_CPS_WAKE_SETTLE_MS;
-    const bool firstProof = !(fLink.in.valid & PIANO_CHG_IN_PD_AUTH) && ChargeLink::pdAuthenticated(fMca, v.mippsCurrent);
-    const bool firstStandard = v.mippsFailed && !(fLink.in.valid & PIANO_CHG_IN_PD_STANDARD) && CpMcaObservation::offersPps(fMca, fContract);
+    const bool firstProof = !gCpSess->proved && !(fLink.in.valid & PIANO_CHG_IN_PD_AUTH) && ChargeLink::pdAuthenticated(fMca, v.mippsCurrent);
+    const bool firstStandard = !gCpSess->proved && v.mippsFailed && !(fLink.in.valid & PIANO_CHG_IN_PD_STANDARD) &&
+                               CpMcaObservation::offersPps(fMca, fContract);
     if (firstProof || firstStandard) gCpSess->nextMs = now;
     v.cpFirst |= gCpSess->attachMs != fLink.st.attach_ms || settling || firstProof || firstStandard || cpMcaAuthPending(now);
   }

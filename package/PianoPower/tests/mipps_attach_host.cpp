@@ -662,6 +662,157 @@ void hyperOs4()
   }
 }
 
+// W-556: a charger that answers no vendor message and whose list has a range for the pump (Anker, 5-11 V 5 A; tablet 1, 2027-01-01 18:54),
+// at that tablet's tempo. With the cells where the pump does not start, the buck's step from 5 V to 9 V and the pump's turn undid each other
+// 33 times a second, for the 15 s the pump's turn lasts. And the 9 V went back to 5 V and up again: here every 10 s for good, there once.
+struct Settle {const char *name; int soc; bool pump; uint32_t within, ma; void (*set)(PpsPlug &);};
+const Settle kSettles[] = {
+  {"91 %, the pump does not start", 91, false, 6000, 2800, nullptr},
+  {"60 %, the pump starts", 60, true, 7000, 0, nullptr},
+  // 3.3-5.9 V: a range, and none for the pump
+  {"60 %, a 5 V range only", 60, false, 6000, 1600, [](PpsPlug &) {gFw.list = {{3300, 5900, 3000}, {5000, 5000, 3000}, {9000, 9000, 3000}};}},
+  {"60 %, fixed objects only", 60, false, 6000, 1600, [](PpsPlug &) {gFw.list = {{5000, 5000, 3000}, {9000, 9000, 3000}};}},
+};
+
+void settling(PpsPlug &b, const Settle &c, bool os4)
+{
+  gA.answers = false;
+  b.listed(os4);
+  b.gives = 5.0; b.ohm = 0.1; b.keeps = true;
+  gFw.list = {{5000, 11000, 5000}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+  gFw.rdo = 0x7301f42du;
+  if (c.set) c.set(b);
+  gFw.readMs = gFw.writeMs = 1;
+  for (auto &g : b.p.fPack) g.socPct = c.soc;
+  b.start();
+}
+
+void settles()
+{
+  for (const Settle &c : kSettles) {
+    for (const bool os4 : {false, true}) {
+      gCase = std::string("settles, ") + c.name + (os4 ? ", HyperOS 4" : "");
+      PpsPlug b(true, true);
+      settling(b, c, os4);
+      uint64_t up = 0;
+      for (unsigned i = 0; i < 3000; ++i) {
+        b.live(100);
+        if (!up && (c.pump ? gSession.st.state == PIANO_CPS_CC : b.p.fLink.st.hv == PIANO_CHG_HV_ON)) up = gNow - b.at;
+      }
+      unsigned writes = 0, turns = 0;      // of the buck's input limit, and how often its direction changed
+      uint32_t last = 0;
+      int way = 0;
+      for (const auto &w : gFw.writes) {
+        if (w.at < b.at || w.property != PIANO_MCA_ICL) continue;
+        ++writes;
+        if (last && w.value != last) {const int d = w.value > last ? 1 : -1; turns += way && d != way; way = d;}
+        last = w.value;
+      }
+      std::printf("  %s: %s after %.1f s; in 5 minutes %u raise(s), %u writes of the input limit, %u turn(s); %u mA at %u mV\n", gCase.c_str(),
+                  c.pump ? "pump" : "9 V", double(up) / 1000, b.raises, writes, turns, b.icl(), b.source);
+      CHECK(up && up <= c.within && turns <= 2 && b.raises == 1 && !b.ended);
+      CHECK(c.pump ? gSession.st.sessions == 1 && b.pumpAmps() > 2.5 : !gSession.st.sessions && b.source == 9000 && b.icl() == c.ma);
+    }
+  }
+  // One reading of pack B that failed: the pump's turn lasts until the next one, and with it the buck's begins, not a charger's cycle later.
+  for (unsigned ms = 200; ms <= 1400; ms += 200) {
+    gCase = "settles, pack B read " + std::to_string(ms) + " ms after the proof";
+    PpsPlug b(true, true);
+    settling(b, kSettles[0], false);
+    uint64_t proof = 0;
+    for (unsigned i = 0; i < 1000 && (!proof || gNow < proof + ms); ++i) {
+      gSession.packs[1].ok = false; gSession.packsMs = gNow;
+      b.live(10);
+      if (!proof && (b.p.fLink.in.valid & PIANO_CHG_IN_PD_STANDARD)) proof = gNow;
+    }
+    CHECK(proof && gCpFirst && gSession.st.gate == PIANO_CPS_GATE_GAUGES && b.p.fLink.st.hv == PIANO_CHG_HV_OFF);
+    gSession.packsMs = 0;
+    for (unsigned i = 0; i < 25; ++i) b.live(10);
+    CHECK(!gCpFirst && (b.p.fLink.st.raising || b.p.fLink.st.hv != PIANO_CHG_HV_OFF));
+  }
+  // The proof that stays away ends the 9 V as soon as UCSI gave up, and until then no more than 1600 mA is drawn from it. A slow
+  // reading changes nothing else.
+  for (const uint32_t ms : {100u, 1000000u}) {
+    gCase = "settles, UCSI answers after " + std::to_string(ms) + " ms";
+    PpsPlug b(true, true);
+    settling(b, kSettles[0], false);
+    b.live(20000);
+    CHECK(b.source == 9000 && b.icl() == 2800);
+    gFw.ppmMs = ms;
+    gFw.rdo ^= 1;                                 // the source's answer names 50 mA less
+    b.connectorChange(false);
+    uint64_t lost = 0, down = 0;
+    for (unsigned i = 0; i < 1500 && !down; ++i) {
+      b.live(10);
+      const bool gone = !(b.p.fLink.in.valid & PIANO_CHG_IN_PD_STANDARD);
+      if (!lost && gone) lost = gNow;
+      if (b.source == 5000) down = gNow;
+      else if (lost && gone && gNow > lost + 20) CHECK(b.icl() <= 1600);
+    }
+    std::printf("  %s: %s, %lld ms after the proof was gone\n", gCase.c_str(), down ? "back to 5 V" : "9 V stayed", down ? (long long)(down - lost) : 0ll);
+    CHECK(lost && (ms == 100 ? !down && b.icl() == 2800 : down && down - lost <= 2000));
+  }
+}
+
+// The same two rules on the decision itself: whose turn it is, is asked before the input goes down and not after; and the 2 s.
+void settleRules()
+{
+  gCase = "settles, one decision";
+  PpsPlug b(true, true);
+  settling(b, kSettles[0], false);
+  PianoChargeInput in{};
+  PianoChargeState st{};
+  bool begun = false;
+  for (unsigned i = 0; i < 20000 && !begun; ++i) {
+    in = b.p.fLink.in; st = b.p.fLink.st;
+    b.go(10);
+    begun = gFw.busUv > 8000000 || b.icl() == 1600;
+  }
+  CHECK(begun && !st.raising && st.hv == PIANO_CHG_HV_OFF);   // the decision before the one that lowered the input
+  in = b.p.fLink.in;
+  in.icl_ma = 3000;
+  PianoChargePlan plan{};
+  const auto decide = [&](PianoChargeState &s, bool first, bool reserve = false) {
+    in.cp_first = first; in.cp_reserve = reserve; in.now_ms += 20;
+    piano_charge_decide(&b.p.fLink.cfg, &in, &s, &plan);
+    return s.raising != 0;
+  };
+  PianoChargeState turn = st;
+  CHECK(!decide(turn, true) && plan.icl_ma == 3000 && !turn.contract_transition);          // the pump's turn: nothing begins
+  CHECK(decide(turn, false) && plan.icl_ma == 1600 && turn.contract_transition);           // not its turn: the input goes down
+  for (unsigned i = 0; i < 5; ++i) CHECK(decide(turn, true) && plan.icl_ma == 1600);       // and the way is gone to its end
+  PianoChargeState retry = turn;
+  CHECK(!decide(retry, true, true) && !retry.contract_transition && plan.icl_ma == 3000);  // a due retry of the pump still ends it
+  CHECK(!decide(retry, true) && plan.icl_ma == 3000);                                      // and then it is the pump's turn again
+  turn.icl_set = 1600; turn.pending = 0; in.icl_ma = 1600;
+  CHECK(!decide(turn, true) && turn.hv == PIANO_CHG_HV_ASKED && turn.volt_want_prop == PIANO_CHG_PPS);
+
+  gCase = "settles, the proof's 2 s";
+  b.live(20000);
+  // being read; a notification open; nobody reads; the bus gone; a health stop; a request that failed; a source of 1 A, being read
+  for (const int how : {0, 1, 2, 3, 4, 5, 6}) {
+    in = b.p.fLink.in; st = b.p.fLink.st;
+    CHECK(st.hv == PIANO_CHG_HV_ON && st.hv_list);
+    in.valid &= ~uint32_t(PIANO_CHG_IN_PD_STANDARD);
+    in.contract_observing = how != 1 && how != 2; in.contract_notify_pending = how == 1;
+    if (how == 3) in.bus_mv = 7000;
+    if (how == 4) in.safety &= ~uint32_t(PIANO_CHG_SAFE_LPD_DRY);
+    if (how == 5) st.pps_failed = 1;
+    if (how == 6) st.hv_ma = 1000;
+    const uint64_t from = in.now_ms;
+    uint32_t held = 0;
+    for (unsigned i = 0; i < 200; ++i) {
+      in.now_ms += 20;
+      for (auto &ms : st.pending_ms) ms = in.now_ms;
+      piano_charge_decide(&b.p.fLink.cfg, &in, &st, &plan);
+      CHECK(plan.icl_ma <= (how == 6 && st.hv == PIANO_CHG_HV_ON ? 1000u : 1600u));
+      if (st.hv == PIANO_CHG_HV_OFF) {held = uint32_t(in.now_ms - from); break;}
+    }
+    CHECK(how <= 1 || how == 6 ? held >= 2000 && held <= 2040 : held == 20);
+    CHECK(st.volt_want_prop == PIANO_CHG_PD_FIXED && st.volt_want_value == 5000);
+  }
+}
+
 // Pure helpers.
 void table()
 {
@@ -678,7 +829,8 @@ int main(int argc, char **argv)
 {
   testKeys();
   const struct {const char *name; void (*run)();} cases[] = {{"passes", passes}, {"fails", fails}, {"recovers", recovers}, {"idle", idle},
-                                                           {"pps", ppsOfUcsiOnly}, {"pump", pumpOnUcsiOnly}, {"os4", hyperOs4}, {"table", table}};
+                                                           {"pps", ppsOfUcsiOnly}, {"pump", pumpOnUcsiOnly}, {"os4", hyperOs4}, {"settles", settles},
+                                                           {"rules", settleRules}, {"table", table}};
   bool ran = false;
   for (const auto &c : cases) {
     if (argc > 1 && std::strcmp(argv[1], c.name)) continue;

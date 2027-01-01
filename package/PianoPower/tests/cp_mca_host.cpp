@@ -1079,9 +1079,27 @@ void unauthenticatedPps() {
 }
 }  // namespace
 
+// W-556: a list with a range that is not the pump's. From ordinary PD that is the answer, and the buck's 9 V comes at once. A verified adapter's
+// ranges come into the list after its authentication: the pump's turn stays, and it starts when they are there.
+void rangeToCome() {
+  constexpr uint32_t kShort[3][3] = {{3300, 5900, 3000}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+  Charger plain(kShort, 3, 0x1304b12c, false);
+  plain.run(1);
+  CHECK(plain.state.gate == PIANO_CPS_GATE_RANGE && !plain.first);
+  plain.run(4);
+  CHECK(plain.asked9 && !plain.state.sessions);
+  Charger own(kShort, 3, 0x1304b12c, true);
+  own.run(3);
+  CHECK(own.state.gate == PIANO_CPS_GATE_SOURCE && own.first && !own.asked9);
+  own.list = kOpenPps6A;
+  own.run(10);
+  CHECK(own.state.sessions == 1 && own.state.state == PIANO_CPS_CC && !own.asked9);
+}
+
 int main()
 {
   lifecycle();
+  rangeToCome();
   gatesAndStops();
   failedRenewal();
   boardFreshness();

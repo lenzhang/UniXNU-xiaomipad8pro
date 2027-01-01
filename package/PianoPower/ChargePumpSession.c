@@ -119,7 +119,7 @@ const char *piano_cp_limit_name(int limit) {return limit >= 0 && limit < PIANO_C
 static const char *const kGates[PIANO_CPS_GATES] = {
     "open", "running", "latched", "retry", "pump", "detached", "settle", "loan", "health", "safety", "auth", "source", "pending",
     "gauges", "soc", "cell-volts", "battery-temp", "connector", "die-temp", "cell-current", "target",
-    "tail", "exhausted"};
+    "tail", "exhausted", "range"};
 const char *piano_cp_gate_name(int gate) {return gate >= 0 && gate < PIANO_CPS_GATES ? kGates[gate] : "?";}
 
 static int in_session(int state) {return state >= PIANO_CPS_BUCK_HOLD && state <= PIANO_CPS_CV;}
@@ -564,6 +564,7 @@ static uint8_t input_gate(Ctx *x)
     if (y->health_hold || y->done) return PIANO_CPS_GATE_HEALTH;
     if (y->safety_stop) return PIANO_CPS_GATE_SAFETY;
     if (y->mipps_cleanup_pending || y->volt_pending) return PIANO_CPS_GATE_PENDING;
+    if (y->pps_unfit) return PIANO_CPS_GATE_RANGE;    /* an answer, not an observation still to come: the buck need not wait for it */
     if (y->src_kind != PIANO_CPS_SRC_PPS || !y->mca_entry || !y->mca_ready || y->mca_blocked) return PIANO_CPS_GATE_SOURCE;
     const uint8_t cell = cell_gate(x);
     if (cell) return cell;

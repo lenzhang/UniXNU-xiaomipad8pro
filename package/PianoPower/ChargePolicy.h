@@ -218,7 +218,7 @@ typedef struct {
     uint8_t sleep;          /* PIANO_CHG_WILL_SLEEP while the system goes to sleep (repeat until plan.sleep_ready) */
     /* MiPPS status for diagnostics, and the validated contract's object position (0: none). */
     uint8_t mipps_pending, contract_object;
-    uint8_t cp_first;       /* charge/mipps2: the pump starts from this 5 V now: the buck asks no 9 V (Ubuntu: cp first) */
+    uint8_t cp_first;       /* charge/mipps2: the pump starts from this 5 V now: the buck begins no 9 V (Ubuntu: cp first). One begun goes on */
     uint8_t cp_reserve;     /* a pump retry is due: a 9 V taken from the firmware's list goes back to 5 V for it, and no 9 V is asked */
     uint8_t cp_buck_owned;
     uint16_t cp_buck_icl_ma, cp_buck_fcc_ma; /* charge pump's reduced-current request while it owns the source */
@@ -338,6 +338,7 @@ typedef struct {
     uint32_t contract_generation, contract_restore_generation;
     uint8_t contract_mode, contract_transition, contract_mode_change, contract_recheck;
     uint8_t contract_notify_seen, voltage_observe_hold;
+    uint8_t raising;          /* the last decision began the way to 9 V (the input lowered, no request yet): only the next one goes on with it */
     uint8_t contract_ok, notify_holds;   /* T-14b: the last decision had a valid contract; notification holds in a row */
     uint8_t contract_cls;                /* ... and the class it planned (what a hold shows; 0 none) */
     uint64_t contract_notify_since;
