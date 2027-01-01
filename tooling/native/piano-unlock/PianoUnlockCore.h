@@ -1595,7 +1595,7 @@ struct LockGraceInput {
 enum class LockGraceAction {
     Noop,                  // Unconfigured, native-preferred, unlocked, off-console, or password disabled ("Never")
     WaitGraceTimer,        // Still inside macOS Lock Screen password grace period; wait remainingSec
-    DeferUntilDisplayWake, // Grace period expired, but panel is asleep/sleeping; wait for wake so sleep isn't aborted
+    DeferUntilDisplayWake, // Grace period expired, but panel is asleep/sleeping; wait for wake so sleep isn't aborted (LockCover stands)
     SwitchToLoginWindow,   // Grace period satisfied and display is awake -> invoke SACSwitchToLoginWindow()
 };
 
@@ -1649,6 +1649,37 @@ inline LockGraceDecision evaluateLockGrace(const LockGraceInput &in) {
         return {LockGraceAction::DeferUntilDisplayWake, 0ULL};
     }
     return {LockGraceAction::SwitchToLoginWindow, 0ULL};
+}
+
+// -----------------------------------------------------------------------------
+// The cover: what stands above Apple's lock screen from the dark display to our page (W-553)
+// -----------------------------------------------------------------------------
+// The switch to the login window takes 1.6 s and waits for the lit display, and Apple's lock screen was the picture until then. The cover
+// goes up while the display is dark and never over a lit one, so that the message that the display is lit always comes after it.
+enum class LockCover {
+    None,
+    Black,  // the system sleeps inside the grace period: only the wake tells whether the desktop or our page comes next
+    Page,   // a password is due: our page, still without a use
+};
+
+// On the tablet the switch took 1.63 s, and the watcher's order 0.07 s before it (unified log, 27.3.1, 2027-01-01). Twice that, rounded up:
+// then Apple's lock screen is there again, as without the cover. One second later the watcher ends itself, and its windows with it.
+constexpr uint64_t kLockCoverLimitMs = 4000ULL;
+constexpr uint64_t kLockCoverGuardMs = kLockCoverLimitMs + 1000ULL;
+// How long a system sleep may wait for the lock and the dark display, so that the cover stands before it. The kernel waits for 30 s.
+constexpr uint64_t kLockCoverSleepWaitMs = 1000ULL;
+
+// IN as last read, with the lock, the display and the time as they are now. No question to another process: right after a wake those
+// answer late.
+inline LockCover lockCover(const LockGraceInput &in, bool sleepAnnounced, LockCover now) {
+    if (!in.authdbEnabled || in.preferNativeAqua || !in.onConsole || !in.sessionScreenLocked || !in.screensaverAskForPassword ||
+        in.keybagState == KeybagLockState::Disabled) {
+        return LockCover::None;
+    }
+    const bool due = in.keybagState == KeybagLockState::Locked || in.gracePeriodSec == 0ULL ||
+                     (in.keybagState != KeybagLockState::Unlocked && in.lockedElapsedSec >= in.gracePeriodSec);
+    if (due) return in.displayAsleep || now != LockCover::None ? LockCover::Page : LockCover::None;
+    return in.displayAsleep && sleepAnnounced ? LockCover::Black : LockCover::None;
 }
 
 } // namespace piano_unlock

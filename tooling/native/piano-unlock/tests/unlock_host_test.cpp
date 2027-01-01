@@ -659,6 +659,60 @@ static void testPeerRights() {
 // -----------------------------------------------------------------------------
 // Suite 11: macOS Lock Screen Password Grace-Period Policy
 // -----------------------------------------------------------------------------
+// Suite 11b: the cover above Apple's lock screen (W-553)
+static void testLockCover() {
+    LockGraceInput in;
+    in.authdbEnabled = in.sessionScreenLocked = in.displayAsleep = true;
+    in.keybagState = KeybagLockState::Locking;
+    in.gracePeriodSec = 300ULL;
+    const auto at = [&](uint64_t sec, bool dark, bool sleeps, LockCover now) {
+        in.lockedElapsedSec = sec;
+        in.displayAsleep = dark;
+        return lockCover(in, sleeps, now);
+    };
+    CHECK(at(5, true, false, LockCover::None) == LockCover::None, "dark inside the window, awake: nothing to hide");
+    CHECK(at(15, true, true, LockCover::None) == LockCover::Black, "the sleep may outlast the window");
+    CHECK(at(20, false, false, LockCover::Black) == LockCover::None, "a wake inside the window: the desktop");
+    CHECK(at(299, false, false, LockCover::Black) == LockCover::None, "the window's last second");
+    CHECK(at(300, false, false, LockCover::Black) == LockCover::Page, "a wake after the window: our page");
+    CHECK(at(300, true, false, LockCover::None) == LockCover::Page, "the window ends while the display is dark");
+    CHECK(at(300, false, false, LockCover::None) == LockCover::None, "never over a lit display");
+
+    // Everything else: while the display is dark our page stands exactly where the wake will switch, and a lit display never gets a cover.
+    int cases = 0;
+    for (int bits = 0; bits < 64; ++bits)
+        for (const int state : {-1, 0, 1, 2, 3})
+            for (const uint64_t grace : {0ULL, 300ULL})
+                for (const uint64_t elapsed : {0ULL, 299ULL, 300ULL, 379ULL})
+                    for (const LockCover now : {LockCover::None, LockCover::Black, LockCover::Page}) {
+                        LockGraceInput c;
+                        c.authdbEnabled = bits & 1;
+                        c.preferNativeAqua = bits & 2;
+                        c.onConsole = bits & 4;
+                        c.sessionScreenLocked = bits & 8;
+                        c.screensaverAskForPassword = bits & 16;
+                        const bool sleeps = bits & 32;
+                        c.keybagState = classifyKeybagState(state);
+                        c.gracePeriodSec = grace;
+                        c.lockedElapsedSec = elapsed;
+                        c.displayAsleep = false;
+                        const LockGraceAction lit = evaluateLockGrace(c).action;
+                        const LockCover litCover = lockCover(c, sleeps, now);
+                        CHECK(now != LockCover::None || litCover == LockCover::None, "a cover came up over a lit display");
+                        CHECK(litCover != LockCover::Black, "a black cover over a lit display");
+                        CHECK(litCover == LockCover::None || lit == LockGraceAction::SwitchToLoginWindow, "a cover and no switch");
+                        c.displayAsleep = true;
+                        const LockCover dark = lockCover(c, sleeps, now);
+                        CHECK((dark == LockCover::Page) == (lit == LockGraceAction::SwitchToLoginWindow), "our page while dark: where the wake switches");
+                        CHECK(dark != LockCover::Black || sleeps, "a black cover without a sleep");
+                        CHECK(lit != LockGraceAction::Noop || (dark == LockCover::None && litCover == LockCover::None), "a cover that nobody asked for");
+                        ++cases;
+                    }
+    CHECK(cases == 7680, "every case");
+    CHECK(kLockCoverLimitMs >= 2ULL * 1700ULL && kLockCoverGuardMs > kLockCoverLimitMs, "the switch has twice its measured time");
+    ++gPassed;
+}
+
 static void testLockScreenGracePeriodPolicy() {
     CHECK(classifyKeybagState(0) == KeybagLockState::Unlocked, "MKB 0 -> Unlocked");
     CHECK(classifyKeybagState(1) == KeybagLockState::Locked, "MKB 1 -> Locked");
@@ -860,6 +914,7 @@ int main() {
     testAuthDbBackupPlanning();
     testPeerRights();
     testLockScreenGracePeriodPolicy();
+    testLockCover();
     testJsonMembers();
     testNoLockout();
 
@@ -867,7 +922,7 @@ int main() {
         std::fprintf(stderr, "PIANO UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: piano-unlock unlock_host_test (%d/13 suites: SHA256/PBKDF2-150k + AES-256-GCM + PIN + Pattern + Vault + ExpLockout + DevAutoLogin + Piano3200x2136Display + AuthDbBackup + PeerRights + LockGrace + JSON + NoLockout + ASan/UBSan)\n",
+    std::printf("PASS: piano-unlock unlock_host_test (%d/14 suites: SHA256/PBKDF2-150k + AES-256-GCM + PIN + Pattern + Vault + ExpLockout + DevAutoLogin + Piano3200x2136Display + AuthDbBackup + PeerRights + LockGrace + LockCover + JSON + NoLockout + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }
