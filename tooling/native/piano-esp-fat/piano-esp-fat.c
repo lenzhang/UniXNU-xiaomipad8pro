@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * piano-esp-fat: Direct sector-aligned raw-FAT32 reader/writer for the hidden
- * Piano ESP slice (/dev/rdiskXs1 or image file) on macOS 27.3.1 (26C91), where
- * msdosfs.kext / lifs.kext are absent from the base Boot KernelCache.
+ * Piano ESP slice (/dev/rdiskXs1 or image file). It needs no mounted volume, so it
+ * works on a kernel without lifs too, and it orders its writes for a power cut.
  *
  * Every pread/pwrite uses page-aligned buffers (16 KiB) and device-block-aligned
  * (4096-byte-aligned on 4K-sector ESPs and /dev/rdisk* devices) offsets and
