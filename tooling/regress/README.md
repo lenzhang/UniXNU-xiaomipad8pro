@@ -47,6 +47,14 @@ passes from r5u9w on. Its log window starts at the later of now-3m and `kern.boo
 every system whose `piano-boot-quiet` helper still lists the eight R1 jobs, and PASSes from the first boot of the helper
 that re-enables them. The installer integration is in [INTEGRATION.md](INTEGRATION.md).
 
+## exFAT and FAT disks
+
+`tooling/regress/fat-disks.sh pad1` (or `pad2`, or `here`) is a check of its own, because it writes: it makes three small disk
+images (HFS+ as the control, ExFAT, MS-DOS), opens each twice, compares the file it wrote, and deletes them. It also reads
+`fskitd`'s run count and whether the hidden boot partition is mounted. It takes about a minute and prints `RESULT PASS` or
+`RESULT FAIL`. It cannot replace one look with a real stick: put a stick with photos in, open one, copy a file to it, eject it, and
+read it on another computer.
+
 ## Add a row
 
 One tab-separated line, nine columns, no tab or newline inside a field:
