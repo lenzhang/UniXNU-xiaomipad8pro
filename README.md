@@ -89,7 +89,7 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
 
 ✅ 已通过真机实测 · 🟡 部分可用或持续优化中 · ❌ 不支持
 
-版本改动与测试详情见 [v1.3.7 发布说明](docs/release-notes/v1.3.7.md)、[完整更新记录](CHANGELOG.md) 及 [历次实测记录](docs/STATUS.zh-CN.md)。
+版本改动与测试详情见 [v1.3.7 发布说明](docs/release-notes/v1.3.7.md)、[完整更新记录](CHANGELOG.md) 及 [支持状态](docs/STATUS.zh-CN.md)。
 
 ### 系统与存储
 
@@ -135,7 +135,7 @@ sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$
 | ✅ | [Hexagon V79 NPU · FastRPC](docs/drivers/ane.md#8-tests) | 系统内置 Core ML / NPU 桥接与 `libcdsprpc` 运行时；`PianoFastrpc` 原生只读挂载本机 `ext4`/`EROFS` DSP 分区，会话期间自动锁定 `{SH0, MC0, ACV}` 峰值带宽投票，开箱支持苹果实况文本（Live Text）、照片主体抠图与显著性检测（DSP 自检 4/4 通过，0.12 秒），unsigned PD 零拷贝 HVX 实测读带宽达 41 GB/s。 |
 | ✅ | 端侧大模型 · Adreno 830 GPU | 单连接 **`40 GiB` GPU 地址窗口**（24 GB 机型默认共享内存预算 `19,456 MiB`，支持 `machdep.piano_gpu_memory_limit_mib` 动态调节）、按连接**GPU 计算保持租约**（`NativeAdrenoMethodComputeHold`，空闲突发唤醒吞吐从 `2.8–9.5` 提升至 **`33.7–34.6 GB/s`**）、免特权 **DRAM/LLCC 峰值带宽保持租约**（`machdep.piano_dram_hold_ms`）与 `simdgroup_matrix` 8×8 硬件指令；24 GB 真机已实测 14.5 GiB `Qwen4-35B-A3B` `-ngl 99` 全量 GPU 卸载生成零拒绝通过，配合 [DirectInfer](https://github.com/lenzhang/DirectInfer) 支持 CPU + GPU + NPU 混合推理。 |
 
-**当前图形与散热边界：** 驱动为规避硬件不兼容路径，仍关闭显式 `imageblock` / 通用 tile shader 与渲染阶段光线追踪（计算阶段光线追踪可用）；长时间满载运行大型 3D 场景或本地大模型时请注意机身散热。[早期已知问题](docs/known-issues.md)
+**当前图形与散热边界：** 驱动为规避硬件不兼容路径，仍关闭显式 `imageblock` / 通用 tile shader 与渲染阶段光线追踪（计算阶段光线追踪可用）；长时间满载运行大型 3D 场景或本地大模型时请注意机身散热。[已知问题（英文）](docs/known-issues.md)
 
 ## 截图与动图
 

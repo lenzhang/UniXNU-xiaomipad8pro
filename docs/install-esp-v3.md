@@ -7,7 +7,7 @@ and the 200 GiB Data store is on `linux_data`. Both November 27 disk boots reach
 store resumed and verified. Use the second-unit install guide for host preparation, RAM qualification and installation. That
 guide still awaits validation on other units.
 [November 27 results](results-2026-11-27.md) · [27.3 line](k273-line.md#current-line-2026-11-27) ·
-[Support status](STATUS.md#known-gaps) · [Second-unit install guide](../skills/install-piano-macos/SKILL.md)
+[Support status](STATUS.md) · [Second-unit install guide](../skills/install-piano-macos/SKILL.md)
 
 ## Daily update and rollback
 

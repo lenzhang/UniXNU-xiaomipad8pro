@@ -32,7 +32,7 @@ Daily Night Shift routing, native panel sleep and refresh switching stay off.
 | Charge pump / MiPPS | Run the attended Charge Pump retest. It stays off by default. The first attended run held at a 100 mA input limit and the fix awaits this retest. |
 | Wi-Fi and native touch | Join a network from the Wi-Fi menu and verify rejoin when a hotspot returns. Exercise native touch in longer ordinary use. |
 
-[Pending checks](STATUS.md#known-gaps) · [Bluetooth preflight](results-2026-11-27.md#bluetooth-preflight) ·
+[Pending checks](STATUS.md) · [Bluetooth preflight](results-2026-11-27.md#bluetooth-preflight) ·
 [Audio duplex baseline](results-2026-11-27.md#audio-duplex-baseline) · [RAM qualification](results-2026-11-27.md#ram-qualification)
 
 ## Login without a keyboard

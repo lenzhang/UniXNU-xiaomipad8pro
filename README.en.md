@@ -89,7 +89,7 @@ Any other pack is refused, with nothing changed. Restart afterwards. `v1.3.1` an
 
 ✅ Verified on hardware · 🟡 Partial or optimization in progress · ❌ Unsupported
 
-See the [v1.3.7 release notes](docs/release-notes/v1.3.7.en.md), [changelog](CHANGELOG.en.md) and [test history](docs/STATUS.md) for per-build scope and measurements.
+See the [v1.3.7 release notes](docs/release-notes/v1.3.7.en.md), [changelog](CHANGELOG.en.md) and [support status](docs/STATUS.md) for per-build scope and measurements.
 
 ### System and storage
 
@@ -135,7 +135,7 @@ See the [v1.3.7 release notes](docs/release-notes/v1.3.7.en.md), [changelog](CHA
 | ✅ | [Hexagon V79 NPU · FastRPC](docs/drivers/ane.md#8-tests) | Built-in Core ML / NPU bridge and `libcdsprpc` runtime; `PianoFastrpc` mounts on-device `ext4`/`EROFS` DSP partitions read-only out of the box with `{SH0, MC0, ACV}` RPMh peak bandwidth voting during active sessions, powering Apple Live Text, Subject Lift and saliency detection on the DSP (4/4 self-tests in 0.12 s), with 41 GB/s zero-copy HVX read bandwidth measured in unsigned PD. |
 | ✅ | On-device LLMs · Adreno 830 GPU | **`40 GiB` per-connection GPU VA window** (19,456 MiB default shared memory budget on 24 GB units, adjustable via `machdep.piano_gpu_memory_limit_mib`), per-connection **GPU compute hold leases** (`NativeAdrenoMethodComputeHold`, lifting burst compute throughput after idle from `2.8–9.5` to **`33.7–34.6 GB/s`**), unprivileged **DRAM/LLCC peak hold leases** (`machdep.piano_dram_hold_ms`) and `simdgroup_matrix` 8×8 lowering; verified on 24 GB hardware running 14.5 GiB `Qwen4-35B-A3B` (`-ngl 99` full GPU offload) with zero refusals, alongside CPU + GPU + NPU hybrid inference in [DirectInfer](https://github.com/lenzhang/DirectInfer). |
 
-**Graphics and thermal notes:** Explicit `imageblock` / general tile shaders and render-stage raytracing remain disabled to avoid unsupported hardware paths (compute raytracing is active). Sustained heavy 3D or LLM workloads warm the tablet chassis noticeably. [Earlier issues](docs/known-issues.md)
+**Graphics and thermal notes:** Explicit `imageblock` / general tile shaders and render-stage raytracing remain disabled to avoid unsupported hardware paths (compute raytracing is active). Sustained heavy 3D or LLM workloads warm the tablet chassis noticeably. [Known issues](docs/known-issues.md)
 
 ## Screenshots
 

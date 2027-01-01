@@ -4,7 +4,7 @@ Origin: yzddmr6/onepluspad-2pro-macos docs/FAQ.en.md at 8ba1bacd308cd8c9f370867f
 Piano adaptation. See upstream/NOTICE-full-guide-1227.md and ../LICENSES/BSD-2-Clause-Patent.txt. -->
 # Piano installation questions
 
-[简体中文](FAQ.md) · [Installation and recovery](INSTALL.en.md) · [Computer steps](BUILD.en.md) · [Earlier desktop notes](FAQ.md#things-you-will-notice)
+[简体中文](FAQ.md) · [Installation and recovery](INSTALL.en.md) · [Computer steps](BUILD.en.md) · [Known issues](known-issues.md)
 
 ## Slot A
 

@@ -5,7 +5,7 @@
 Both disk boots of **v13.1y12q** resumed and verified the owner's 200 GiB Data store on `linux_data`. M4 concurrent mode
 was active during the second boot and is enabled by default after Data mounts. M5 stays opt-in on `main` with
 `data-store-write-back=0` and `data-store-queue=0`.
-[November 27 results](results-2026-11-27.md) · [Support status](STATUS.md#known-gaps) · [27.3 line](k273-line.md#current-line-2026-11-27)
+[November 27 results](results-2026-11-27.md) · [Support status](STATUS.md) · [27.3 line](k273-line.md#current-line-2026-11-27)
 
 The installed system's Data volume is `package/NativeRamBlock`: a RAM **seed** (the payload's `scratch-data.img`) plus a persistent
 **store** of the pages the system changed, in a 200 GiB window over `linux_data` served by `package/NativeUfs`
