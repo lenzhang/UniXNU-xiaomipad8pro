@@ -5,6 +5,7 @@
 // Floating mini drag bar, two-finger pinch and top-corner key flick legends adapted from
 // GuangYiDing/OPPO-Pad-Mini-macOS-Release c35cf89582a94cb484649b448839ea98672d941d (NOTICE).
 #import "TouchBoard.h"
+#import "AppKit27.h"
 #import <QuartzCore/QuartzCore.h>
 
 typedef struct { CGFloat r, g, b, a; } Paint;

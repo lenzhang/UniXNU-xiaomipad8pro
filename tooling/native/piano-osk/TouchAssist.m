@@ -4,6 +4,7 @@
 // (tools/tablet/OPDTouchControl/TouchEnhancements/ and OPDInteractionCore.swift, BSD-2-Clause-Patent,
 // Copyright (c) 2026, UniXNU contributors and OPPO Pad Mini (OPD2515) Native macOS Port contributors).
 #import "TouchAssistObjc.h"
+#import "AppKit27.h"
 #include "TouchSwipe.h"
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
