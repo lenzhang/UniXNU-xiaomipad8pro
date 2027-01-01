@@ -331,7 +331,8 @@ class PianoPower : public IOService {
   bool mippsEligibleNow(uint64_t) const {return false;}
   bool cpMcaAuthCurrent() const {return false;}
   bool cpMcaAuthPending(uint64_t) const {return false;}
-  bool cpStandardCurrent(uint64_t, bool * = nullptr, bool = false) const {return false;}
+  bool cpStandardCurrent(uint64_t, bool * = nullptr, bool = false, bool = false) const {return false;}
+  bool buckStandardCurrent(uint64_t) const {return false;}
   void applyChargeRequest(uint64_t) {}
   void sampleSafety(uint64_t now) {fSafetyMs = now;}
   bool boardTemps(piano_board_temps &b, uint64_t)

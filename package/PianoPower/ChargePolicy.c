@@ -1229,7 +1229,7 @@ static void ask_fixed_current(const PianoChargeConfig *c, const PianoChargeInput
 {
     const uint32_t ma = budget / 50 * 50;
     if (!stock_pd(c) || ma <= HV_PD_ROW_MA || ma / 50 <= s->fixed_ma_asked || in->contract_ma >= ma || in->type != PIANO_CHG_T_PD ||
-        !(in->valid & PIANO_CHG_IN_TYPE) || !(in->valid & PIANO_CHG_IN_PDOS) || (in->valid & PIANO_CHG_IN_PDO_UCSI) ||
+        !(in->valid & PIANO_CHG_IN_TYPE) || !(in->valid & PIANO_CHG_IN_PDOS) ||
         !s->hv_on_ms || now < s->hv_on_ms + HV_FIXED_MORE_MS || s->volt_set_prop != PIANO_CHG_PD_FIXED || s->volt_set_value != HV_MV ||
         (s->pending & (1u << PIANO_CHG_S_VOLT)) || !piano_charge_listed_object(in, 0, HV_MV, ma)) return;
     plan_write(c, s, p, now, PIANO_CHG_S_FIXED_MA, PIANO_CHG_PPS, piano_charge_fixed_ma_word(ma), 4);
@@ -1341,6 +1341,15 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
     if (pps_active && (!piano_charge_pps_enabled(c) || requested_ma > pps_cap)) {
         strict_fallback(in, s, p, PIANO_CHG_FALLBACK_SAFETY);
         return 0;
+    }
+    /* W-525: the firmware refused the raise and then the 5 V request as well (a list of its own without these objects, adsp.b19
+     * 0x60028170-0x60028314). It never took a raise, and the contract and the bus read 5 V: nothing is left to withdraw. Without this
+     * the reduced current of the withdrawal stood until the cable was pulled. */
+    const int volt_refused = at5 && s->volt_want_prop == PIANO_CHG_PD_FIXED && !s->volt_set_prop && s->tries[PIANO_CHG_S_VOLT] >= TRIES &&
+                             s->want[PIANO_CHG_S_VOLT] == s->volt_want_value && !(s->pending & (1u << PIANO_CHG_S_VOLT));
+    if (volt_refused && s->volt_want_value == 5000) {
+        s->volt_want_prop = s->volt_want_value = 0;
+        s->contract_transition = 0;
     }
     /* A withdrawn voltage must reach5V before any re-adoption of HV. Otherwise a recovered safety input could cancel the
      * barrier while an older5V request is still pending, raising current immediately before that request executes. */
@@ -1469,8 +1478,12 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
         return pd_buck ? s->hv_ma : umin(s->hv_ma, PIANO_CHG_ICL_CAP);
     }
     if (s->hv == PIANO_CHG_HV_ASKED) {
-        if (now < s->hv_asked_ms + HV_SETTLE_MS) return 0;
+        if (!volt_refused && now < s->hv_asked_ms + HV_SETTLE_MS) return 0;
         buck_request_failed(c, in, s, p, PIANO_CHG_FALLBACK_TIMEOUT);
+        if (volt_refused) {   /* refused three times with an error, never taken: nothing to wait for, and nothing to withdraw */
+            s->volt_want_prop = s->volt_want_value = 0;
+            s->contract_transition = 0;
+        }
         return 0;
     }
     if (!at5 || s->hv == PIANO_CHG_HV_ON) {

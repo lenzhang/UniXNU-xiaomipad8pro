@@ -6,6 +6,7 @@
 // that capability, the charger firmware's decoded list (0x21011 triplets) offered
 // per MCA cycle, ChargeLink and the production policy. The model answers queries;
 // it never assigns contract-valid bits.
+#include "../ChargePumpMca.h"
 #include "ChargeContract.h"
 #include "ChargeLink.h"
 #include "GaugeAlerts.h"
@@ -54,6 +55,21 @@ struct Bench {
   bool wrongPps = false;          // ... as a PPS RDO
   int flipRdoAfterStatus = -1;    // change the RDO after this many status reads (Verify disagreement)
   std::vector<PianoChargeWrite> writes;
+  // W-525: PianoPower's gate for a 9 V request without an authentication (buckStandardCurrent)
+  enum {GateOff, GateStrict, Gate} gate = GateOff;   // GateStrict: as before W-525, the pump's proof alone
+  bool refusesVolt = false;       // 0x21018 and 0x21017 are answered with an error
+  uint64_t authDoneMs = 0;        // the end of this attachment's failed MiPPS exchange
+  CpMcaObservation observation;
+
+  // What PianoPower::start configures on an installed system (args-governed-defaults.txt).
+  void installed() {
+    LinkOptions o; o.strictContract = o.sourceMax = o.writes = true;
+    o.hv = 1; o.rp = o.ramp = true; o.rpMax = 3000; o.health = false; o.kick = true;
+    o.hvOrder = o.hvCaps = o.qc = o.fvHot = o.stockTable = o.hvParity = o.awake = true;
+    o.mippsRequired = true;
+    link.configure(m, o);
+    gate = Gate;
+  }
 
   explicit Bench(bool fallback, unsigned hv = 1, bool rp = false, bool caps = false) {
     piano_contract_init(&contract);
@@ -85,6 +101,15 @@ struct Bench {
     v.contract = &contract; v.safetyFresh = true; v.cpOff = true; v.dtpt = alerts.active();
     v.packs = packs; v.packsFresh = true; v.packsMs = now; v.board = &board;
     v.mippsPending = mippsPending; v.cpFirst = cpFirst;
+    if (gate != GateOff) {
+      observation.capture(m, now, link.st.attach_ms, now);
+      const bool holding = link.st.hv == PIANO_CHG_HV_ASKED || link.st.hv == PIANO_CHG_HV_ON;
+      v.mippsBusy = verify != 0;
+      v.mippsFailed = !mippsPending &&
+          (observation.standardCurrent(m, contract, now, link.st.attach_ms, authDoneMs, link.st.attached, v.mippsBusy, holding) ||
+           (gate == Gate && observation.ownListCurrent(m, contract, now, link.st.attach_ms, authDoneMs, link.st.attached,
+                                                       v.mippsBusy, holding)));
+    }
     ChargeLink::fill(link.in, m, v);
   }
   void decide() {
@@ -104,6 +129,10 @@ struct Bench {
         ++voltageRequests;
       }
       writes.push_back(w);
+      if (refusesVolt && (w.property == PIANO_CHG_PD_FIXED || w.property == PIANO_CHG_PPS)) {
+        piano_charge_ack(&link.st, w.property, w.value, -1);
+        continue;
+      }
       switch (w.property) {
       case PIANO_CHG_ICL: icl = w.value; break;
       case PIANO_CHG_FCC: fcc = w.value; break;
@@ -119,7 +148,9 @@ struct Bench {
         rdo = wrongPps && bus == 9000 ? ppsRdo(obj) : fixedRdo(obj, bus == 9000 ? fixed9RdoMa : 3000) | 0x03000000u;
         break;
       }
-      case PIANO_CHG_PPS: bus = (w.value >> 16) * 20; rdo = ppsRdo(wrongObject ? wrongObject : 3, (w.value & 0xffff) * 50); break;
+      case PIANO_CHG_PPS:
+        if (const uint32_t ma = piano_charge_fixed_ma(w.value)) {rdo = (rdo & 0x7f000000u) | ma / 10 << 10 | ma / 10; break;}
+        bus = (w.value >> 16) * 20; rdo = ppsRdo(wrongObject ? wrongObject : 3, (w.value & 0xffff) * 50); break;
       default: CHECK(false);
       }
       piano_charge_ack(&link.st, w.property, w.value, 0);
@@ -769,8 +800,82 @@ static void emptyListsPpsSource() {
   CHECK(!o.pdoQueries && !o.contract.valid && !o.voltageRequests);
 }
 
+// W-525, a user's report (v1.3.7, a Xiaomi USB-A charger with its own cable), and two more with the same four objects: type PD,
+// 0x2100d = 1, 0x21011 read empty, RDO 0x1304b12c, and UCSI's list. They stood at 5 V, 2990 mA (14.3 W) for good: `gate=auth`.
+static Bench usbABench() {
+  Bench b(true, 1, true, true);
+  b.installed();
+  b.rdo = 0x1304b12cu; b.type = PIANO_CHG_T_PD; b.mcaPdos = true; b.fwN = 0; b.fwReady = false;
+  b.own = {0x0a01912cu, 0x0002d12cu, 0x0004b12cu, 0x00064145u};
+  b.fixed9RdoMa = 1600;   // what the firmware asks for after 0x21018 (charging-policy.md 33.2)
+  return b;
+}
+static void usbAWithoutFirmwareList() {
+  const auto five = [](const Bench &b) {return b.bus == 5000 && b.icl == 3000 && b.link.in.type == PIANO_CHG_T_PD;};
+  Bench was = usbABench(); was.gate = Bench::GateStrict;
+  for (unsigned i = 0; i < 60; ++i) was.tick();
+  CHECK(five(was) && !was.voltageRequests && was.link.plan.fallback == PIANO_CHG_FALLBACK_AUTH);   // the reports
+  CHECK(was.m.value[McaPdState] == 1 && !was.m.pdos && was.contract.pdos == 4 && was.contract.pdo_ask == PIANO_CONTRACT_ASK_YES);
+  // 9 V is asked once and stands, then the 3 A the charger declares for it (W-492)
+  Bench b = usbABench();
+  unsigned to9 = 0;
+  for (; to9 < 20 && b.link.st.hv != PIANO_CHG_HV_ON; ++to9) b.tick();
+  CHECK(to9 < 10 && b.bus == 9000 && b.voltageRequests == 1 && b.wrote(PIANO_CHG_PD_FIXED, 9000) && b.contract.object == 2);
+  for (unsigned i = 0; i < 60; ++i) b.tick();
+  CHECK(b.voltageRequests == 1 && b.bus == 9000 && b.link.st.hv == PIANO_CHG_HV_ON && b.icl == 3000 && b.contract.ma == 3000);
+  CHECK(b.count(PIANO_CHG_PPS) == 1 && b.wrote(PIANO_CHG_PPS, piano_charge_fixed_ma_word(3000)));
+  // a notification of our own status poll in flight takes nothing away; a connector event, an exchange and a lost cycle do
+  const auto proof = [](Bench &x, bool holding) {
+    return x.observation.ownListCurrent(x.m, x.contract, x.now, x.link.st.attach_ms, x.authDoneMs, true, false, holding);
+  };
+  CHECK(proof(b, true) && proof(b, false));
+  Bench n = b; n.contract.notify_pending = 1; n.contract.notify_ms = n.now; CHECK(proof(n, true) && !proof(n, false));
+  n = b; n.contract.connector_event = 1; CHECK(!proof(n, true));
+  n = b; n.m.value[McaVerify] = 1; CHECK(!proof(n, true));
+  n = b; n.m.valid &= ~(1u << McaVerify); CHECK(!proof(n, true));
+  n = b; n.m.valid &= ~(1u << McaPdos); CHECK(!proof(n, true));
+  n = b; n.m.pdos = 2; CHECK(!proof(n, true));   // the firmware has a list: the strict proof decides
+  n = b; n.now += CpMcaObservation::kFreshMs + 1; CHECK(!proof(n, true));
+  n = b; n.contract.valid = 0; CHECK(!proof(n, true));
+  n = b; n.contract.pdo_origin = PIANO_CONTRACT_PDO_FIRMWARE; CHECK(!proof(n, true));
+  n = b; n.authDoneMs = n.now; CHECK(!proof(n, true));
+  n = b; n.m.links++; CHECK(!proof(n, true));
+  CHECK(!b.observation.standardCurrent(b.m, b.contract, b.now, b.link.st.attach_ms, 0, true, false, true));   // the pump stays out
+  // the request is taken and nothing follows, or the firmware answers it with an error (its own copy of the list has no 9 V,
+  // adsp.b19 0x60028170): 5 V at the full 3 A in between, and at most one short try in eight minutes in the end
+  for (const bool refused : {false, true}) {
+    Bench g = usbABench(); (refused ? g.refusesVolt : g.ignores9) = true;
+    unsigned full[2] = {}, tries[2] = {};
+    uint64_t asked = 0;
+    for (unsigned i = 0; i < 720; ++i) {   // two half hours
+      g.tick();
+      full[i / 360] += five(g);
+      tries[i / 360] += g.link.st.hv_asked_ms != asked;
+      asked = g.link.st.hv_asked_ms;
+    }
+    CHECK(tries[0] >= 4 && tries[0] <= 9 && tries[1] >= 1 && tries[1] <= 4 && g.bus == 5000);
+    CHECK(g.voltageRequests <= (tries[0] + tries[1]) * (refused ? 3 : 1) && (!refused || !g.wrote(PIANO_CHG_PD_FIXED, 5000)));
+    CHECK(full[0] >= 310 && full[1] >= 340);
+    std::printf("usb-a, 9 V %s: 5 V 3 A in %u and %u of 360 decisions, %u and %u tries a half hour\n", refused ? "refused" : "ignored",
+                full[0], full[1], tries[0], tries[1]);
+  }
+  // a key is there and the source is eligible: MiPPS goes first; after a failure 9 V needs a cycle read after its end
+  Bench k = usbABench(); k.mippsPending = true;
+  for (unsigned i = 0; i < 6; ++i) k.tick();
+  CHECK(!k.voltageRequests && k.bus == 5000);
+  k.mippsPending = false; k.verify = 1;
+  for (unsigned i = 0; i < 6; ++i) k.tick();
+  CHECK(!k.voltageRequests && k.bus == 5000);
+  k.verify = 0; k.authDoneMs = k.now + 5000;   // ends while the next cycle runs
+  k.tick();
+  CHECK(!k.voltageRequests);
+  for (unsigned i = 0; i < 12 && k.link.st.hv != PIANO_CHG_HV_ON; ++i) k.tick();
+  CHECK(k.voltageRequests == 1 && k.bus == 9000);
+}
+
 int main() {
   emptyListsPpsSource();
+  usbAWithoutFirmwareList();
   ladderOrder();
   mippsVendorObject();
   cpFirst2Replay();

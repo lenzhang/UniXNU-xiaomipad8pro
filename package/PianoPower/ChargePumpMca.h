@@ -71,6 +71,21 @@ struct CpMcaObservation {
            (holding ? piano_contract_status_held(&c, now) : piano_contract_status_fresh(&c, now));
   }
 
+  // W-525: the buck's proof, and only the buck's, for a PD source whose list the firmware read as empty while UCSI gave the source's
+  // own (ChargeContract.h, pdo_ask). Three users' reports stood at 5 V for good: this firmware side also gives no PD state for such
+  // a source (0x2100d reads 1, as with no cable), so standardCurrent never stood. Here the validated UCSI contract proves the PD
+  // session, and the same whole cycle proves an idle VERIFY_PROCESS and an empty list. The pump needs the firmware's own list.
+  bool ownListCurrent(const PianoMca &m, const PianoChargeContract &c, uint64_t now,
+                      uint64_t attach, uint64_t after, bool attached, bool busy, bool holding = false) const
+  {
+    return attached && !busy && link == m.links && attachMs == attach &&
+           busMs > attach && busMs > after && sampledMs >= busMs && now >= sampledMs && now - busMs <= kFreshMs &&
+           piano_mca_has(&m, McaVerify) && !m.value[McaVerify] && piano_mca_has(&m, McaPdos) && !m.pdos &&
+           !c.connector_event && c.connected && c.sink && c.pd &&
+           c.pdo_origin == PIANO_CONTRACT_PDO_UCSI && c.pdo_ask == PIANO_CONTRACT_ASK_YES &&
+           (holding ? piano_contract_held(&c, now) : piano_contract_fresh(&c, now));
+  }
+
   // VERIFY_PROCESS: idle, busy (an exchange of the firmware's own), or not read (neither).
   static void verifyState(PianoCpSys &sys, const PianoMca &m)
   {

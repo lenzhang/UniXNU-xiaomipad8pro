@@ -853,7 +853,8 @@ class PianoPower : public IOService {
   bool cpAnswered(uint64_t now);
   void filterCpWrites(uint64_t now);
   bool cpMcaAuthCurrent() const;
-  bool cpStandardCurrent(uint64_t now, bool *unavailable = nullptr, bool holding = false) const;
+  bool cpStandardCurrent(uint64_t now, bool *unavailable = nullptr, bool holding = false, bool buck = false) const;
+  bool buckStandardCurrent(uint64_t now) const;
   bool cpMcaAuthPending(uint64_t now) const;
   void probeCp();
   GaugeAlerts fAlerts;
@@ -2827,7 +2828,7 @@ bool PianoPower::cpMcaAuthCurrent() const
 
 // Never reinterpret a stale, detached or still running attempt as a
 // skipped exchange. A mapped 9 V source may already be beyond discovery.
-bool PianoPower::cpStandardCurrent(uint64_t now, bool *unavailable, bool holding) const
+bool PianoPower::cpStandardCurrent(uint64_t now, bool *unavailable, bool holding, bool buck) const
 {
   if (unavailable) *unavailable = false;
   if (!gCpSess || !fWasUp || !fLink.st.attached || fLink.st.generation != fMca.links || mippsExchangeCurrent()) return false;
@@ -2836,11 +2837,20 @@ bool PianoPower::cpStandardCurrent(uint64_t now, bool *unavailable, bool holding
   if (!skipped && (!mippsFailedCurrent() || gMippsDoneMs <= gCpSess->revokedAuthMs)) return false;
   uint32_t ups = 0;
   if (piano_qrtr_charger_pd(&ups) != SERVREG_STATE_UP || ups != fPdUpsLinked) return false;
-  const bool ok = gCpSess->mca.standardCurrent(fMca, fContract, now, fLink.st.attach_ms,
-      skipped ? gCpSess->revokedAuthMs : gMippsDoneMs, fLink.st.attached,
-      gMippsActive || piano_mipps_cleanup_pending(&gMipps), holding);
+  const uint64_t after = skipped ? gCpSess->revokedAuthMs : gMippsDoneMs;
+  const bool busy = gMippsActive || piano_mipps_cleanup_pending(&gMipps);
+  const bool ok = gCpSess->mca.standardCurrent(fMca, fContract, now, fLink.st.attach_ms, after, fLink.st.attached, busy, holding) ||
+                  (buck && gCpSess->mca.ownListCurrent(fMca, fContract, now, fLink.st.attach_ms, after, fLink.st.attached, busy, holding));
   if (unavailable) *unavailable = ok && skipped;
   return ok;
+}
+
+// The buck's 9 V without an authentication: none was possible, or this attachment's failed. The snapshot of a 9 V in force counts
+// through our own poll's notification, as the contract it stands on does (ChargeLink::fill).
+bool PianoPower::buckStandardCurrent(uint64_t now) const
+{
+  return gCpSess ? cpStandardCurrent(now, nullptr, fLink.st.hv == PIANO_CHG_HV_ASKED || fLink.st.hv == PIANO_CHG_HV_ON, true)
+                 : mippsFailedCurrent();
 }
 
 void PianoPower::filterCpWrites(uint64_t now)
@@ -3802,7 +3812,7 @@ void PianoPower::pumpCharger(uint64_t now)
     if (fLink.checkOwnBus(fMca, &fContract, &port, sendNow)) stepPolicy(sendNow);
   }
   if (portHeld()) fLink.cancelQueued(fMca);
-  if (!(gCpSess && gCpSess->plan.owns_volt) && fLink.checkPdAuth(fMca, mippsExchangeCurrent(), gCpSess ? cpStandardCurrent(sendNow) : mippsFailedCurrent())) stepPolicy(sendNow);
+  if (!(gCpSess && gCpSess->plan.owns_volt) && fLink.checkPdAuth(fMca, mippsExchangeCurrent(), buckStandardCurrent(sendNow))) stepPolicy(sendNow);
   filterCpWrites(sendNow);
   const uint32_t n = piano_mca_next(&fMca, out);
   if (!n) return;
@@ -4938,7 +4948,7 @@ void PianoPower::stepPolicy(uint64_t now)
   v.contract = &fContract;
   v.mippsBusy = gMippsActive || piano_mipps_cleanup_pending(&gMipps);
   v.mippsCurrent = mippsExchangeCurrent();
-  v.mippsFailed = gCpSess ? cpStandardCurrent(now) : mippsFailedCurrent();
+  v.mippsFailed = buckStandardCurrent(now);
   // The pump can take the 5 V session first.
   v.cpFirst = gCpFirst && gCpSess && gCpHook;
   v.cpReserve = gCpSess && gCpHook && gCpSess->plan.reserve;

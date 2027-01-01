@@ -235,7 +235,8 @@ class PianoPower {
   bool mippsExchangeCurrent() const {return authenticated;}
   bool mippsFailedCurrent() const {return false;}
   bool cpMcaAuthCurrent() const {return authenticated;}
-  bool cpStandardCurrent(uint64_t, bool * = nullptr, bool = false) const {return standard;}
+  bool cpStandardCurrent(uint64_t, bool * = nullptr, bool = false, bool = false) const {return standard;}
+  bool buckStandardCurrent(uint64_t) const {return standard;}
 };
 #ifndef PORTCHARGE_PEN
 bool pianopen::penPowerDirty() {return false;}
