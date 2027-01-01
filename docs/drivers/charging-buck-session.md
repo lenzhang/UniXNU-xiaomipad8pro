@@ -148,25 +148,38 @@ the feedback bundle) tells the cases apart: `list=0` with `ask=1/N/0` and
 the firmware's PD state, `volt` the voltage request wanted and the one taken.
 `list` and `offers` count the firmware's list only; `used` is the list decided with.
 
-The two voltage requests look in different stores (read in `adsp.b19`, not measured
-on a tablet whose 0x21011 is empty). 0x21018 (fixed) is searched in the firmware's
-copy behind 0x21011 (`0x60028170`): with that copy empty every one is an error
-(0x202), the 5 V request of a withdrawal too. 0x21017 (PPS) is searched in the PD
-stack's own store (`0x600ae040`), the one GET_PDOS shows: it can raise the bus
-although 0x21011 is empty, and it is acknowledged and dropped when that store is
-empty. So a withdrawal from 9 V may have no request that the firmware takes. With
-the contract and the bus at 5 V it ends when the 5 V request was refused three times
-and no raise was taken in the last 15 s (`volt_refused` in `strict_hv`), and a PPS
-contract at 5 V counts as 5 V (`returned5`). Before that the input stayed at the
-withdrawal's 500 mA, or 9 V was not tried again, until the cable was pulled (W-525).
+Both voltage requests end in one function that first looks at the firmware's copy of
+the list, the one behind 0x21011 (read in `adsp.b19`, `0x60027570`; not measured on a
+tablet whose 0x21011 is empty). With that copy empty 0x21018 (fixed) is an error
+(0x202, `0x60028170`), the 5 V request of a withdrawal too, and 0x21017 (PPS) is
+**acknowledged and nothing is done**. So by that firmware no request of ours raises
+such a source, whoever makes it, and the tablet stays at 5 V. What does not fit: a
+full list for GET_PDOS should fill that copy as well, and the report has one without
+the other. Why is not known; a request that is tried is what will show it.
+
+The rules for such a source (W-525), each bounded:
+
+- The buck and the pump take the list UCSI gives with the checks of any other source
+  (`CpMcaObservation::ownList`). An unauthenticated pump session stays at 4.1 A, has
+  eleven tries an attachment, and the buck's 9 V follows.
+- A voltage asked by PPS is given back by PPS: 0x21017 with 5 V goes out where the
+  policy asks 0x21018 = 5000 (`piano_mca_5v_as_pps`). 0x21018 would be refused and a
+  raise that the firmware keeps alive would stay, at 500 mA.
+- When the 5 V request is refused three times, the contract and the bus read 5 V and
+  the last raise is 15 s old, the withdrawal or the pump's hand-back is over
+  (`volt_refused` in `strict_hv`). A PPS contract at 5 V counts as 5 V (`returned5`).
+- The 100 ms watch on the firmware's list starts only from a list the firmware has; an
+  empty one would read as an offer withdrawn.
 
 Report 636833aa (v1.3.7): a PPS charger of another make, connected before the start,
 seven objects by GET_PDOS only, `pd=1`, RDO `0x7301f43c`. v1.3.7 wanted the
 firmware's list and `pd=2` as the proof of an ordinary charger and stayed at 5 V
-(`fallback=9`, 4684 mV x 1200 mA). The buck's proof now takes the GET_PDOS list and
-it asks for PPS 9 V; the pump still wants the firmware's own list and stays at
-`gate=auth`. Its `icl=1400` is not what limited it: the input gave 1200 mA under any
-limit at that bus voltage. Host replay: `tests/mipps_attach_host.cpp`, case `pps`.
+(`fallback=9`, `gate=auth`, 4684 mV x 1200 mA). Now the pump and then the buck ask for
+a PPS voltage. On the bench, if the firmware passes it on: the pump 21 W, the buck's
+9 V 23 W at the input (3 A is all the charger declares, so the pump gains nothing
+there); if it ignores it: 5 V as before. Its `icl=1400` is not what limited it: the input gave 1200 mA under any
+limit at that bus voltage. Host replay: `tests/mipps_attach_host.cpp`, cases `pps` and
+`pump`.
 
 `left=why/status/enable/ms` is the last raised voltage that was given up: the reason
 (`PIANO_CHG_FALLBACK_*`), the charger status (`0x2001`) and the enable bit (`0x2003`)
