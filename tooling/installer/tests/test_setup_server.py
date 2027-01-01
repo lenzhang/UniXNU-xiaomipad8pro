@@ -434,13 +434,13 @@ class Protocol(Case):
         self.assertEqual((json.loads(sent[-1])['screen'], server.mode, calls), ('wifi', 'check-update', []))
         self.act(server, dict(action='wifi_connect', ssid='home', psk='right', proxy=''))
         self.assertTrue(seen.wait(5))
-        for _ in range(200):
-            if server.checking is None:
+        for _ in range(500):   # the answer is sent after `checking` is cleared
+            shown = [line for line in map(self.check, list(sent)) if line['screen'] == 'welcome']
+            if shown and shown[-1]['update_check']['state'] != 'checking':
                 break
             time.sleep(0.01)
         self.assertEqual(calls, [1])
-        shown = [self.check(line) for line in sent if self.check(line)['screen'] == 'welcome'][-1]
-        self.assertEqual(shown['update_check']['state'], 'up_to_date')
+        self.assertEqual(shown[-1]['update_check']['state'], 'up_to_date')
 
     def test_a_low_battery_stops_before_anything_is_written(self):
         t = self.tablet()
