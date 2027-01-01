@@ -24,6 +24,25 @@ typedef struct {
     int sampled;
 } PianoOutputClock;
 
+/* The DSP played silence while nobody refilled it, so its clock is late by that much for good; the HAL writes on along the published
+ * line. The correction below takes 250 us a wrap: from a lag of more than the ring's spare room the reader would meet the HAL's
+ * writes on the way, seconds of torn sound. So past the four queued periods (a late doorbell alone never shows more) whole periods
+ * nobody will hear are passed over, back to four, and the wraps passed are published on the same line. Returns the frames passed. */
+static inline uint32_t piano_output_catch_up(PianoOutputClock *clock, uint32_t frames, uint32_t depth, uint64_t host,
+                                             uint32_t wrap, uint64_t wrap_ticks, uint64_t (*absolute)(uint64_t))
+{
+    const int64_t late = (int64_t)(host - (clock->anchor_host + absolute(clock->done + frames - clock->anchor_sample)));
+    const int64_t period = (int64_t)absolute(frames);
+    if (late <= (int64_t)(depth + 1u) * period) return 0;
+    const uint32_t passed = (uint32_t)(late / period - depth) * frames;
+    clock->done += passed;
+    const uint64_t wraps = clock->done / wrap - clock->anchor_sample / wrap;
+    clock->anchor_sample += wraps * wrap;
+    clock->anchor_host += wraps * wrap_ticks;
+    clock->sampled = 0;
+    return passed;
+}
+
 /* Minimum latency over the wrap rejects delayed doorbells. Correct a
  * quarter of the offset, at most the donor's 250 us per ring wrap. */
 #define PIANO_OUTPUT_STEP_NS 250000u

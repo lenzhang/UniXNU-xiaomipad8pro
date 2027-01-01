@@ -364,6 +364,10 @@ typedef struct {
     int16_t quad[AUDIO_PERIOD_FRAMES * 4];
     int32_t peak;
     uint32_t spk_starts, spk_stops, periods, sound_periods, underruns, skipped, drops, repeats;
+    uint32_t pulled;                     /* periods asked of the device in this start: never more than the DSP took */
+    /* since boot (audio_live_play_text): the DSP's queue found empty, or with one period left, by a refill; the longest time between
+     * two refills; stops by reason; samples the ceiling cut in the starts before this one */
+    uint32_t dry, dry_ms, low, refill_gap_ms, faults[AudioGuardQuiet + 1], clamped;
     /* ---- speaker protection (AudioSpkProt.h) */
     AudioLiveSpk *spk;                   /* the private files as parsed at init, this start's plan (cfg.spk_state) */
     MicNsState *nst;                     /* mic-ns1's state (cfg.mic_ns_state) */
@@ -497,6 +501,10 @@ void audio_live_spk_status(const AudioLive *l, AudioLiveSpkStatus *status);
 /* spk-probe1: the probe's state and the last live data per amplifier as one line, relative values only (r0 in permille of that
  * amplifier's Re25, f0 Hz, Q, coil temperature in 0.1 C, the read's age in ms at now, a plausibility word): never the calibration
  * itself. Returns the length written (always terminated when cap > 0). */
+/* machdep.piano_audio_play: what built-in playback met since boot, counters only. device: the HAL's side of it; lag_max_us: its
+ * lag_max_ticks. Each number that grows while a noise is heard names its side: dsp-empty or one-left the owner's refill, hal-late the
+ * HAL or its app, dsp-clock-gaps without dsp-empty the DSP, stops the amplifiers or the DSP, ceiling-cut the level. */
+unsigned audio_live_play_text(const AudioLive *l, const PianoOutputCounts *device, uint32_t lag_max_us, uint32_t now, char *buf, unsigned cap);
 unsigned audio_live_spk_live_text(const AudioLiveSpkStatus *status, uint32_t now, char *buf, unsigned cap);
 #define AUDIO_SPK_LIVE_OK_MIN 700u       /* permille of Re25 */
 #define AUDIO_SPK_LIVE_OK_MAX 1500u

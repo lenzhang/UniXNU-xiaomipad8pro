@@ -69,6 +69,7 @@ extern "C" {
 volatile uint32_t piano_audio_dev_out_running, piano_audio_dev_in_running, piano_audio_dev_clients;
 volatile uint64_t piano_audio_dev_periods, piano_audio_dev_late, piano_audio_dev_played, piano_audio_dev_captured;
 volatile uint64_t piano_audio_dev_last_selector, piano_audio_dev_selectors, piano_audio_dev_bad_selectors, piano_audio_dev_maps;
+PianoOutputCounts piano_audio_dev_output;
 volatile int piano_audio_dev_family_status = -1, piano_audio_dev_hog_owner = -1, piano_audio_dev_stage = 0;
 }
 
@@ -176,6 +177,7 @@ public:
     PianoAudioIoClient *starting = nullptr;
     int startResult = 0;
     PianoOutputClock paced{};
+    int64_t lag = 0;      // the DSP's lag behind the published line over the last wrap, before its correction
     uint64_t wrapTicks = 0, stepTicks = 0;
     void outputReady(uint32_t epoch, uint64_t host);
     void outputStopped(uint32_t epoch);
@@ -613,6 +615,7 @@ void PianoAudioDevice::outputReady(uint32_t epoch, uint64_t host)
         (running || (starting && startResult == 0))) {
         bzero(ring->getBytesNoCopy(), ring->getLength());
         paced = {};
+        lag = 0;
         paced.anchor_host = host;
         EngineStatus *s = status();
         s->sampleTime = 0; s->hostTime = host; s->writeEnd = 0;
@@ -645,14 +648,33 @@ uint32_t PianoAudioDevice::pullOutput(uint32_t epoch, int16_t *stereo, uint32_t 
     }
     const TimingProfile &tp = timingProfile(timingMode);
     auto *buffer = static_cast<int16_t *>(ring->getBytesNoCopy());
+    PianoOutputCounts &counts = piano_audio_dev_output;
+    if (paced.done >= count) {   // the period before this one was left zero 10 ms ago
+        const uint32_t late = piano_audio_late_frames(buffer, tp.ringFrames, paced.done - count, count, OutputChannels);
+        counts.hal_late_periods += late != 0;
+        counts.hal_late_frames += late;
+    }
+    const uint32_t passed = piano_output_catch_up(&paced, count, PIANO_AUDIO_IN_FLIGHT, host, tp.zeroTimePeriod, wrapTicks, absolute);
+    if (passed) {
+        ++counts.catch_ups;
+        counts.passed_frames += passed;
+        lag = 0;
+    }
     piano_audio_copy_from_ring(stereo, buffer, tp.ringFrames, paced.done, count, OutputChannels);
     piano_audio_zero_ring(buffer, tp.ringFrames, paced.done, count, OutputChannels);
-    if (piano_output_advance(&paced, count, host, tp.zeroTimePeriod, wrapTicks, stepTicks, absolute)) {
+    const bool wrapped = piano_output_advance(&paced, count, host, tp.zeroTimePeriod, wrapTicks, stepTicks, absolute);
+    if (wrapped || passed) {
         EngineStatus *s = status();
         s->hostTime = paced.anchor_host;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         s->sampleTime = paced.anchor_sample;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+    if (wrapped) {
+        // The best of a wrap's 16 returns later by 2 ms than the wrap before: the DSP's output itself stopped for a while.
+        counts.clock_gaps += paced.min_offset - lag > int64_t(8 * stepTicks);
+        lag = paced.min_offset;
+        if (lag > counts.lag_max_ticks) counts.lag_max_ticks = lag;
     }
     piano_audio_dev_periods = piano_audio_dev_periods + 1;
     piano_audio_dev_played = piano_audio_dev_played + count;

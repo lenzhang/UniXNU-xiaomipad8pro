@@ -943,6 +943,29 @@ void publishAmps()
     piano_audio_set_property("piano-audio-amps", line);
 }
 
+// machdep.piano_audio_play (read only): AudioLive.h audio_live_play_text. Monitor's diagnostics carry it, the owner's and the amplifiers'.
+struct sysctl_oid gPlayOid;
+int playStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr) return EPERM;
+    if (!gLive) return ENXIO;
+    const PianoOutputCounts device = piano_audio_dev_output;
+    uint64_t lag = 0;
+    if (device.lag_max_ticks > 0) absolutetime_to_nanoseconds(uint64_t(device.lag_max_ticks), &lag);
+    char line[640];
+    const unsigned n = audio_live_play_text(gLive, &device, uint32_t(lag / 1000u), nowMs(), line, sizeof line);
+    return SYSCTL_OUT(req, line, size_t(n) + 1);
+}
+void registerPlay()
+{
+    gPlayOid.oid_parent = &sysctl__machdep_children; gPlayOid.oid_number = OID_AUTO;
+    gPlayOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gPlayOid.oid_name = "piano_audio_play"; gPlayOid.oid_handler = playStats;
+    gPlayOid.oid_fmt = "A"; gPlayOid.oid_descr = "Built-in playback since boot: empty DSP queue, late HAL writes, clock gaps, stops, samples cut";
+    gPlayOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gPlayOid);
+}
+
 struct sysctl_oid gOwnerOid;
 
 int ownerStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -1017,6 +1040,7 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
     else piano_audio_log("sleep-contract1: no memory for the diagnostic ledger");
     if (lc.level >= 9) registerGain();
     registerOwnerStats();
+    registerPlay();
     registerFloor();
     registerSpk();
     if (lc.mic && lc.mic_ns == MicNsFluence && gLive->ns_ready) pianoaudio::boardRequestFluence();

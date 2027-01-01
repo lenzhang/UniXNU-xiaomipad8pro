@@ -36,6 +36,14 @@ typedef struct PianoPcmTransport {
     const uint32_t *(*bind_output)(void *context, const PianoOutputSink *sink);
 } PianoPcmTransport;
 
+/* PianoAudioDevice.cpp, built-in playback since boot (machdep.piano_audio_play). The HAL wrote after its frames were due; the DSP's
+ * clock lost more than 2 ms within a wrap; whole periods passed over after a long stall. */
+typedef struct {
+    uint32_t hal_late_periods, hal_late_frames, clock_gaps, catch_ups, passed_frames;
+    int64_t lag_max_ticks;
+} PianoOutputCounts;
+extern PianoOutputCounts piano_audio_dev_output;
+
 typedef struct {
     uint64_t played, captured;
     uint32_t output_starts, input_starts;

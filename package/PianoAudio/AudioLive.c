@@ -622,6 +622,29 @@ unsigned audio_live_spk_live_text(const AudioLiveSpkStatus *status, uint32_t now
     return t.n;
 }
 
+unsigned audio_live_play_text(const AudioLive *l, const PianoOutputCounts *device, uint32_t lag_max_us, uint32_t now, char *buf, unsigned cap)
+{
+    if (!cap) return 0;
+    LiveText t = {buf, 0, cap};
+    buf[0] = 0;
+    const struct {const char *name; uint32_t value;} counts[] = {
+        {" starts ", l->spk_starts}, {" periods ", l->periods}, {" with-sound ", l->sound_periods},
+        {"; dsp-empty ", l->dry}, {" ms-ago ", l->dry ? now - l->dry_ms : 0}, {" one-left ", l->low},
+        {" refill-gap-max-ms ", l->refill_gap_ms}, {" send-refused ", l->queue_full}, {" not-given ", l->underruns},
+        {"; hal-late ", device->hal_late_periods}, {" frames ", device->hal_late_frames},
+        {"; dsp-clock-gaps ", device->clock_gaps}, {" lag-max-us ", lag_max_us},
+        {" catch-ups ", device->catch_ups}, {" frames ", device->passed_frames},
+        {"; stops dsp ", l->faults[AudioGuardDsp]}, {" late ", l->faults[AudioGuardLate]},
+        {" amplifier ", l->faults[AudioGuardAmplifier]}, {" quiet ", l->faults[AudioGuardQuiet]},
+        {"; ceiling-cut ", l->clamped + l->chain.clamped}, {" peak ", (uint32_t)l->peak},
+        {" volume-q15 ", (uint32_t)__atomic_load_n(&l->sh->volume_q15, __ATOMIC_ACQUIRE)}, {" muted ", (uint32_t)load(&l->sh->muted)},
+    };
+    lt_s(&t, "speaker "); lt_s(&t, audio_live_state(l->spk_state));
+    lt_s(&t, l->unmuted ? " playing" : " quiet");
+    for (unsigned i = 0; i < sizeof counts / sizeof counts[0]; ++i) {lt_s(&t, counts[i].name); lt_u(&t, counts[i].value);}
+    return t.n;
+}
+
 const char *audio_live_state(int state)
 {
     switch (state) {
@@ -1542,6 +1565,8 @@ static void stream_begin(AudioLive *l, uint32_t now)
         l->dsp_error = 1;
     }
     l->pump.token_base += (l->spk_starts - 1u) << 16;
+    l->pulled = 0;
+    l->clamped += l->chain.clamped;
     (void)audio_chain_init(&l->chain, 4);
     (void)audio_chain_set_ceiling(&l->chain, l->cfg.ceiling);
     l->gain_now = l->cfg.level >= 9 ? __atomic_load_n(&l->sh->volume_q15, __ATOMIC_ACQUIRE) : AUDIO_Q15_ONE;
@@ -1614,8 +1639,11 @@ static void fill_period(AudioLive *l, uint32_t slot, uint32_t burst)
     if (l->cfg.output.pull && !l->probe_only) {
         const PianoOutputSink *sink = &l->cfg.output;
         uint32_t n = 0;
-        if (l->pump.returned > AUDIO_LIVE_DEPTH && spk_same_epoch(l) && l->amp_epoch == l->ledger_epoch &&
+        /* One period for each one the DSP took after the anchor. A refill of several at the start would otherwise read ahead of the
+         * HAL's writes, torn sound until the clock has crept back. */
+        if (l->pump.returned > AUDIO_LIVE_DEPTH && l->pulled < l->pump.returned - AUDIO_LIVE_DEPTH && spk_same_epoch(l) && l->amp_epoch == l->ledger_epoch &&
             load(&l->sh->want_out) && !l->sleeping) {
+            l->pulled++;
             n = sink->pull(sink->context, l->amp_epoch, l->stereo, AUDIO_PERIOD_FRAMES, l->clock.last_done);
             full = n == AUDIO_PERIOD_FRAMES;
             l->sh->offered += AUDIO_PERIOD_FRAMES;
@@ -1748,6 +1776,7 @@ static void stream_fault(AudioLive *l, int reason, uint32_t now)
     else dma_zero(l, l->spk_dma_offset, l->speaker.buffer_bytes);
     audio_guard_trip(&l->sguard, reason);
     l->spk_reason = reason;
+    if (reason > 0 && reason <= AudioGuardQuiet) l->faults[reason]++;
     l->unmuted = 0;
     LOG(l, "live: speaker: STOPPED: %s after %u ms (%u periods sent, %u returned, %u late, %u errors, last status %#x); "
         "amplifier shutdown requested; undoing the plan", audio_guard_reason(reason), now - l->stream_at, l->pump.sent, l->pump.returned, l->pump.late,
@@ -1955,6 +1984,8 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         l->dx_mic_ticks += l->mic_state == LiveRunning;
         l->dx_starved += depth == 0;
         l->dx_low += depth <= 1;
+        l->low += depth == 1;
+        if (!depth) {l->dry++; l->dry_ms = now;}
     }
     const int burst_playing = spk_lpi(l) && l->spk_mode == SpkPlaying;
     if (burst_playing && lpi_lead(l, now) <= AUDIO_LPI_MARGIN_MS) l->lpi_refilling = 1;
@@ -1989,6 +2020,7 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         ledger(l, AlLead, lead_before, audio_ring_fill(&l->sh->out), 0, 0, 0);
     if (l->pump.sent != sent_before) {   /* duplex-obs1: the cadence of WRITE sends */
         if (l->dx_last_send && l->unmuted && now - l->dx_last_send > l->dx_gap_max) l->dx_gap_max = now - l->dx_last_send;
+        if (l->dx_gap_max > l->refill_gap_ms) l->refill_gap_ms = l->dx_gap_max;
         l->dx_last_send = now;
     }
     if (l->dx_ticks && now - l->dx_last_log >= 2000u) dx_report(l, now, l->mic_state == LiveRunning ? "window, Mic up" : "window");

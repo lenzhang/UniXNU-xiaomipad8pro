@@ -60,7 +60,7 @@ See [the driver guide](../../docs/drivers/audio.md) for hardware details, bring-
 | `AudioPins.h`, `AudioBoard.{h,cpp}` | the pin values (TDM, reset lines, the bus) and the LPASS loads; the kext's hardware for levels 4-6 |
 | `GeniI2c.h` | amplifier bus clocks, FIFO commands and ACK handling on hub SE0 |
 | `SmmuStream.h` | the SMMU bypass of a stream, copied from PianoDwc3 |
-| `AudioDataSource.h`, `AudioPeriod.h` | fixed selector dictionaries and playback timestamps |
+| `AudioDataSource.h`, `AudioPeriod.h` | fixed selector dictionaries; playback timestamps, their slow correction and the catch-up after a long stall |
 | `AudioPcm.{h,c}`, `PianoAudioDevice.cpp` | the PCM transport interface and the null transport (the dsp transport is in `AudioDsp.cpp`); the IOAudio2Device classes (provenance: `UPSTREAM`) |
 | `tests/` | `audio_host.cpp`, `gpr_host.c`, `audioreach_host.c`, `sequence_host.c`, `fs19xx_host.c`, `amps_host.c`, `amp_bus_host.cpp`, `pcm_host.c`, `dsplink_host.c`, `session_host.c`, `live_host.c`, `va_host.c`, `preset_host.c`; `synthetic_fsm.h` (a made-up preset container) |
 

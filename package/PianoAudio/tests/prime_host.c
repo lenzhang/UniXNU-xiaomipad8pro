@@ -126,4 +126,39 @@ static void stale(void)
         CHECK(audio_ring_fill(&shared.out)==960 && !live.underruns && !live.spk_drift.samples);
     }
 }
-int main(void) {boundaries(); replay(); stale(); printf("PASS prime: %u checks\n",checks); return 0;}
+static unsigned asked;
+static uint32_t give(void *ctx, uint32_t epoch, int16_t *b, uint32_t n, uint64_t host)
+{
+    (void)ctx; (void)epoch; (void)host;
+    for (uint32_t i=0;i<2*n;++i) b[i]=1000;
+    ++asked;
+    return n;
+}
+/* The owner away while the first periods play: their answers come together. The device is asked once per period after the anchor's. */
+static void first_answers(void)
+{
+    for (unsigned from=1;from<=4;++from) for (unsigned got=1;got<=4;++got) {
+        init(); asked=0;
+        live.cfg.output.pull=give; live.amp_epoch=shared.epoch; shared.want_out=1; live.pulled=0;
+        for (unsigned returned=1;returned<=from;++returned) {live.pump.returned=returned; fill_period(&live,0,1);}
+        CHECK(!asked);
+        live.pump.returned=from+got;
+        for (unsigned n=got;n;--n) fill_period(&live,0,n);
+        for (unsigned n=1;n<=20;++n) {live.pump.returned++; fill_period(&live,0,1);}
+        CHECK(live.pump.returned==from+got+20 && asked==live.pump.returned-AUDIO_LIVE_DEPTH && !live.underruns);
+    }
+}
+static void play_text(void)
+{
+    init();
+    live.dry=2; live.dry_ms=500; live.low=3; live.refill_gap_ms=57; live.faults[AudioGuardAmplifier]=1; live.clamped=10; live.chain.clamped=5;
+    const PianoOutputCounts d={4,77,6,1,960,0};
+    char b[640], small[40];
+    const unsigned n=audio_live_play_text(&live,&d,1234,1500,b,sizeof b);
+    CHECK(n==strlen(b) && n<400);
+    CHECK(strstr(b,"speaker down quiet starts 0 ") && strstr(b,"; dsp-empty 2 ms-ago 1000 one-left 3 refill-gap-max-ms 57 "));
+    CHECK(strstr(b,"; hal-late 4 frames 77; dsp-clock-gaps 6 lag-max-us 1234 catch-ups 1 frames 960; stops dsp 0 late 0 amplifier 1 quiet 0"));
+    CHECK(strstr(b,"; ceiling-cut 15 "));
+    CHECK(audio_live_play_text(&live,&d,0,0,small,sizeof small)==sizeof small-1);
+}
+int main(void) {boundaries(); replay(); stale(); first_answers(); play_text(); printf("PASS prime: %u checks\n",checks); return 0;}

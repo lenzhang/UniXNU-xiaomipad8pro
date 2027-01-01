@@ -80,6 +80,20 @@ static inline void piano_audio_copy_from_ring(int16_t *dst, const int16_t *ring,
     }
 }
 
+/* Frames with sound where the reader left zeros: the HAL wrote them after they were due. */
+static inline uint32_t piano_audio_late_frames(const int16_t *ring, uint32_t ring_frames, uint64_t frame,
+                                               uint32_t count, uint32_t channels)
+{
+    uint32_t late = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const int16_t *f = ring + (uint32_t)((frame + i) % ring_frames) * channels;
+        int any = 0;
+        for (uint32_t c = 0; c < channels; ++c) any |= f[c];
+        late += any != 0;
+    }
+    return late;
+}
+
 static inline void piano_audio_zero_ring(int16_t *ring, uint32_t ring_frames, uint64_t frame,
                                          uint32_t count, uint32_t channels)
 {
