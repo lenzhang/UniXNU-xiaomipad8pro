@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""k27 0205-0209 and 0228 on a model of the tablet: osfmk/arm64/piano_pm.c as the series leaves it, compiled as it is and run through
+"""k27 0205-0209, 0228 and 0229 on a model of the tablet: osfmk/arm64/piano_pm.c as the series leaves it, compiled as it is and run through
 piano_s2idle_enter() (tooling/k27/piano-suspend/suspend_host.c has the model and the scenarios).
 
   1. every scenario passes on the whole series (0228: cpu0-5 use CPU_SUSPEND in a system sleep, so every source wakes and CX goes
@@ -100,8 +100,9 @@ MUTANTS = [         # what is taken out, file, the text, its replacement, the sc
      'keyboard-closed'),
     ('cpu0-5 left in WFI (0214)', PM, 'pc->disabled[1] = pc->gicr == NULL;', 'pc->disabled[1] = !prime || pc->gicr == NULL;', 'every-cpu'),
     ('cpu0-5 in CPU_SUSPEND while awake', PM, 'pc->sleep_only ? 0 : piano_cpuidle_level()', 'piano_cpuidle_level()', 'awake-wfi'),
-    ('the system state with a device still on', PM, 'const int may = piano_sleep_votes_level(&v, level);', 'const int may = level;', 'devices'),
-    ('the same with the display', PM, 'const int may = piano_sleep_votes_level(&v, level);', 'const int may = level;', 'display'),
+    ('the system state with a device still on', PM, 'int may = piano_sleep_votes_level(&v, level);', 'int may = level;', 'devices'),
+    ('the same with the display', PM, 'int may = piano_sleep_votes_level(&v, level);', 'int may = level;', 'display'),
+    ('the first sleeps of a trial with the system state (0229)', PM, 'if (may > 2 && n <= piano_sleep_shallow) {', 'if (false) {', 'shallow'),
     ('a display nobody can read taken as off', PM, 'if (!seen || (gdsc', 'if ((gdsc', 'display-unread'),
     ('a collapse vote read the wrong way round', 'osfmk/arm64/piano_sleep_votes.h', 'r->off_is_set ? ~word : word', 'word', 'residency'),
     ('a serial engine as a bar', 'osfmk/arm64/piano_sleep_votes.h', '\tPIANO_SLEEP_BARS,\n', '\tPIANO_SLEEP_BARS = 11,\n', 'devices'),

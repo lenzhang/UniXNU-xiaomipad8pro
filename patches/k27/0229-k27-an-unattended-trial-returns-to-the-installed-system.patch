@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Fri, 01 Jan 2027 12:00:00 +0800
+Subject: [PATCH] k27 0229: two words for a trial nobody watches
+
+SPDX-License-Identifier: APSL-2.0
+
+A trial of a kernel on a tablet with nobody beside it has to end by itself. Two words
+for the image of such a trial; without them nothing changes.
+
+- piano-reset-to=system, with piano-reset-after=N: the PMIC's restart reason is
+  written normal at EARLY_BOOT, so the timed reset, a panic and a watchdog bite all
+  start the installed system. The boot loader arms the same watchdog with the reason
+  at bootloader and hands both over to a kernel with piano-reset-after; without this
+  word each of those resets stops in ABL fastboot.
+- piano-sleep-shallow=N: this boot's first N suspends stay at cl5 even if nothing
+  bars the system state, so that the parked CPUs and the display without power are
+  seen to work before CX goes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1535,6 +1535,15 @@ piano_reset_init(void)
+ 		if (err != 0) {
+ 			printf("piano-reset-to: SDAM write failed (%d); resets return to the installed OS\n", err);
+ 		}
++	} else if (strcmp(to, "system") == 0) {
++		/*
++		 * k27 0229: the boot loader of this project holds the same watchdog until here with the reason at bootloader, and leaves
++		 * both to a kernel whose line has piano-reset-after. From here on every reset of a trial boots the installed system by itself.
++		 */
++		int err = piano_set_restart_reason(0, "piano-reset-to");
++		if (err != 0) {
++			printf("piano-reset-to: SDAM write failed (%d); a reset may stop in ABL fastboot\n", err);
++		}
+ 	}
+ 	bool wdt = piano_watchdog_hold(PIANO_WDT_RESET_AFTER);
+ 	printf("piano-reset-after: reset at %u s, Gunyah watchdog %s\n", secs, wdt ? "armed (32 s bite)" : "not available");
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -2095,6 +2095,7 @@ static uint32_t piano_sleep_test_s, piano_sleep_test_c
+ static uint32_t piano_sleep_cur_max_s;            /* k27 0082: this suspend's (piano-sleep-max, or once piano_sleep_max_next) */
+ static uint32_t piano_sleep_wdt = 1;              /* piano-sleep-wdt */
+ static uint32_t piano_sleep_test_s, piano_sleep_test_count = 1;
++static uint32_t piano_sleep_shallow;              /* k27 0229: piano-sleep-shallow: this boot's first N suspends stay at cl5 */
+ 
+ static volatile uint32_t *piano_spmi_core, *piano_spmi_cnfg, *piano_spmi_obsv, *piano_spmi_intr, *piano_spmi_chnls;
+ static uint32_t piano_spmi_count;
+@@ -3635,8 +3636,12 @@ piano_sleep_votes_entry(uint32_t n, int level)
+ 	if (piano_sleep_state >= 3 && level < 3) {
+ 		piano_sleep_vote_up(&v, PIANO_SLEEP_UP_ISLAND, 0, 0);
+ 	}
+-	const int may = piano_sleep_votes_level(&v, level);
++	int may = piano_sleep_votes_level(&v, level);
+ 	piano_sleep_up = v;
++	if (may > 2 && n <= piano_sleep_shallow) {
++		printf("piano-sleep: suspend %u: cl5 at most, CX stays on (piano-sleep-shallow=%u)\n", n, piano_sleep_shallow);
++		may = 2;
++	}
+ 	if (level > 2 && may < 3) {
+ 		for (unsigned i = 0; i < PIANO_SLEEP_BARS; i++) {
+ 			if ((v.up & 1u << i) != 0u) {
+@@ -4730,6 +4735,7 @@ piano_sleep_init(void)
+ 	(void)piano_pm_irq_allow_parse(&piano_sleep_irq_allow, wake_irq);
+ 	PE_parse_boot_argn("piano-sleep-max", &piano_sleep_max_s, sizeof(piano_sleep_max_s));
+ 	PE_parse_boot_argn("piano-sleep-wdt", &piano_sleep_wdt, sizeof(piano_sleep_wdt));
++	PE_parse_boot_argn("piano-sleep-shallow", &piano_sleep_shallow, sizeof(piano_sleep_shallow));              /* k27 0229 */
+ 	PE_parse_boot_argn("piano-sleep-test", &piano_sleep_test_s, sizeof(piano_sleep_test_s));
+ 	PE_parse_boot_argn("piano-sleep-test-count", &piano_sleep_test_count, sizeof(piano_sleep_test_count));
+ 	PE_parse_boot_argn("piano-sleep-cancel-test", &piano_sleep_cancel_test, sizeof(piano_sleep_cancel_test));

@@ -2686,6 +2686,22 @@ s_no_record(void)
 	says("record cannot be written");
 }
 
+/* k27 0229, a trial's first sleeps: the cluster state, then the system state as always. */
+static void
+s_shallow(void)
+{
+	eight();
+	arg("piano-sleep-shallow", 2);
+	boot();
+	votes();
+	sleep_for(30);
+	sleep_for(30);
+	check(ss3_entries == 0 && denials == 0 && cl5_entries != 0, "the first two sleeps stay at the cluster state");
+	check(strstr(readout(), "!") == NULL, "and nothing is named as a bar");
+	sleep_for(60);
+	check(ss3_entries != 0, "the third has the system state");
+}
+
 /* The boot before never came back from a sleep with the system state: cl5 for this one, and the next may again. */
 static void
 s_lost_sleep(void)
@@ -2776,7 +2792,7 @@ static const struct { const char *name; void (*fn)(void); } scenarios_0228[] = {
 	{ "first-lost-prime", s_first_lost_prime }, { "first-lost-boot-cpu", s_first_lost_boot_cpu }, { "after-prime-lost", s_after_prime_lost },
 	{ "after-prime-lost-idle", s_after_prime_lost_idle }, { "late-cpu", s_late_cpu }, { "threadless-cpu", s_threadless_cpu },
 	{ "offline-cpu", s_offline_cpu }, { "stuck-in-park", s_stuck_in_park },
-	{ "first-again", s_first_again }, { "no-record", s_no_record }, { "lost-sleep", s_lost_sleep }, { "display", s_display },
+	{ "first-again", s_first_again }, { "no-record", s_no_record }, { "lost-sleep", s_lost_sleep }, { "shallow", s_shallow }, { "display", s_display },
 	{ "display-unread", s_display_unread }, { "devices", s_devices }, { "awake-wfi", s_awake_wfi },
 };
 
