@@ -522,6 +522,28 @@ static void testLevelChange()
   CHECK(onlyFlash(a));
 }
 
+static void testSleepChanges()
+{
+  Arbiter a;
+  piano(a);
+  Port p(false);
+  const Survey before = survey(p.bus);
+  char line[160];
+  formatChanges(before, survey(p.bus), line, sizeof line);
+  CHECK(!std::strcmp(line, "none"));
+  a.r(kPpid, 0x4f) = 0x02;
+  a.r(kPpid, kRegTorchClamp) = 0x27;
+  formatChanges(before, survey(p.bus), line, sizeof line);
+  CHECK(!std::strcmp(line, "4f 00>02 ed 00>27"));
+  for (unsigned i = 0x50; i < 0xa0; ++i) a.r(kPpid, uint8_t(i)) ^= 0xff;
+  for (const unsigned size : {1u, 9u, 10u, 160u}) {   // never past the end, never half a register
+    std::memset(line, '#', sizeof line);
+    formatChanges(before, survey(p.bus), line, size);
+    const size_t length = std::strlen(line);
+    CHECK(length < size && (size < 10 || length % 9 == 8));
+  }
+}
+
 static void testGuardRegressions()
 {
   Arbiter a;
@@ -687,6 +709,7 @@ int main()
   testFailures();
   testGuard();
   testLevelChange();
+  testSleepChanges();
   testGuardRegressions();
   testPartialGuardSample();
   testActivationSpmiFaults();

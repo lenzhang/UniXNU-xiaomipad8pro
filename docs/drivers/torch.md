@@ -210,6 +210,11 @@ NO-RAMP-UP`. It is told, not acted on: nobody has read a dark lamp's value yet, 
 channels went off and on again. Without bit 4 the whole sequence still runs: on 2027-01-01 the owner found the tile working again after a
 level change (tablet 1, after a deep sleep, charger at 9 V). Whether the lamp was dark before it is not recorded.
 
+**After a system sleep** nothing this driver needs can be stale: every on writes every register it uses again (strobe, clamp, targets,
+steps, timers, enables), and neither stock driver has a suspend or resume step for this module. Whether a sleep changes one of the
+registers nobody writes is not known: the first on after a sleep logs `registers after the sleep against the start (reg old>new)`. Three
+of them are this driver's own once the lamp was lit: 3e and 3f (`93>00`) and 49 (`00>03`); 06-10 are live status.
+
 **From macOS (chosen: the least invasive, nothing else changes).** `setProperties` accepts `piano-torch-set` (mA, 0 = off, or a
 boolean) and `piano-torch-seconds` from an administrator only (`IOUserClient::clientHasPrivilege`, as PianoBacklight). The tool
 `tooling/native/piano-torch/piano-torch.c` (IOKit.framework, built on the Mac like `pianousb-shell`; installed as

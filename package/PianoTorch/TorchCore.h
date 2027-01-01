@@ -124,6 +124,18 @@ inline Survey survey(const Bus &bus)
   return s;
 }
 
+// The registers that read differently in two surveys, "reg old>new" each ("none" when there is none): what a system sleep changed.
+inline void formatChanges(const Survey &before, const Survey &now, char *out, unsigned size)
+{
+  if (!out || !size) return;
+  snprintf(out, size, "none");
+  unsigned at = 0;
+  for (unsigned i = 0; i < 256 && at + 9 < size; ++i) {
+    if (!before.valid[i] || !now.valid[i] || before.reg[i] == now.reg[i]) continue;
+    at += unsigned(snprintf(out + at, size - at, "%s%02x %02x>%02x", at ? " " : "", i, before.reg[i], now.reg[i]));
+  }
+}
+
 // Why level 2 must not write, or nullptr. ownerEe: the owner of the flash APID (cnfg); the arbiter drops another EE's writes.
 inline const char *writeRefusal(const Survey &s, int apid, uint32_t ownerEe)
 {

@@ -122,7 +122,7 @@ const ChnlIo gChnlIo = {nullptr, chRd, chWr, ioDelay};
 SpmiPort gPort;
 pianopower::Arbiter gArbiter;
 pianopower::Apid gApid;
-Survey gSurvey;
+Survey gSurvey, gAfterSleep;
 
 // ------------------------------------------------------------------------------------------------------ the control state
 struct Request {
@@ -144,6 +144,7 @@ void releaseTask(task_t &task)
 Torch gTorch;          // under gLock
 bool gReady;           // level 2 control is up (under gLock)
 bool gPowerJoined;
+bool gSlept;           // a system sleep since the last request (under gLock)
 bool gWorker, gStopping;
 unsigned gPublishedMa;  // under gLock
 char gState[128] = "starting";
@@ -352,6 +353,7 @@ bool PianoTorch::start(IOService *provider)
   gStopping = false;
   gTorch = {};
   gReq = {};
+  gSlept = false;
   gPublishedMa = 0;
   gPort = {};
   gNextLookupMs = 0;
@@ -529,7 +531,13 @@ void PianoTorch::serve()
     if (r.console && callerPrivilege(r.console) != CallerPrivilege::Console) r.pending = false;
     Torch::Outcome o;
     bool acted = false, polled = false;
+    char changes[160] = "";
     if (r.pending && gTorch.operational()) {
+      if (gSlept && r.ma) {   // before the first write after a sleep: the module as the sleep left it
+        gSlept = false;
+        gAfterSleep = survey(portBus(gPort));
+        formatChanges(gSurvey, gAfterSleep, changes, sizeof changes);
+      }
       o = gTorch.request(now, r.ma, r.seconds);
       releaseTask(gOwner);
       if (o.lit) {
@@ -551,6 +559,7 @@ void PianoTorch::serve()
     strlcpy(state, gState, sizeof state);
     IOLockUnlock(gLock);
 
+    if (changes[0]) note("registers after the sleep against the start (reg old>new): %s", changes);
     if (acted) {
       char what[96];
       snprintf(what, sizeof what, "%s, %u mA %u s", r.source, r.ma, r.seconds);
@@ -608,6 +617,7 @@ IOReturn PianoTorch::setPowerState(unsigned long state, IOService *)
   if (state == pianopower::kOff) offNow(Reason::sleep, "system sleep");
   else if (state == pianopower::kOn && gLock) {
     IOLockLock(gLock);
+    gSlept = gSlept || !gTorch.operational();
     gTorch.resume();
     IOLockWakeup(gLock, &gReq, false);
     IOLockUnlock(gLock);
