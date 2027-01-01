@@ -91,8 +91,10 @@ class StepTable(unittest.TestCase):
         other = row('piano-top', '/usr/local/bin/piano-top')
         current = row('gpu-nativeadrenometal6', '/private/var/ngpu/addons/NativeAdrenoMetal6.bundle/Contents/Info.plist')
         base = '/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal6.bundle'
-        kept = stager.carried_without_current_gpu([old, other, current], base)
-        self.assertEqual(kept, [old, other])
+        links = '/private/var/ngpu/app-library/FrameworksInOS/'
+        old_link, link = row('gpu-nativeadrenometal', links + 'NativeAdrenoMetal.bundle'), row('gpu-nativeadrenometal6', links + 'NativeAdrenoMetal6.bundle')
+        kept = stager.carried_without_current_gpu([old, old_link, other, current, link], base)
+        self.assertEqual(kept, [old, old_link, other])
         bench = row('piano-direct-metal', '/usr/local/libexec/piano-direct-metal/dm-130')
         kept_tip = stager.carried_without_current_gpu([old, other, current, bench], base,
                                                       replace_stager_owned=True)
@@ -162,7 +164,7 @@ class PreEsp(unittest.TestCase):
     def test_correct_push_passes_without_revert_or_esp_write(self):
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('9 staged rows', result.stdout)
+        self.assertIn('10 staged rows', result.stdout)
         self.assertFalse(self.revert_log.exists())
         self.assertFalse(self.esp_log.exists())
 
@@ -206,6 +208,20 @@ class PreEsp(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn('required staged rows are absent', result.stderr)
                 manifest.write_text(original)
+
+    def test_link_into_the_os_cryptex_is_required_and_read(self):
+        dest = '/private/var/ngpu/app-library/FrameworksInOS/NativeAdrenoMetal6.bundle'
+        target = self.root / dest.lstrip('/')
+        target.unlink()
+        target.symlink_to('/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/NativeAdrenoMetal6.bundle')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('link target differs', result.stderr)
+        manifest = self.staging / 'manifest.tsv'
+        manifest.write_text(''.join(line for line in manifest.read_text().splitlines(keepends=True) if dest not in line))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('required staged rows are absent', result.stderr)
 
     def test_shader_library_and_app_seal_are_required(self):
         manifest = self.staging / 'manifest.tsv'

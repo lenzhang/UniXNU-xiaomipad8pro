@@ -919,7 +919,7 @@ def dylib_build(path):
 def carried_without_current_gpu(rows, base, replace_stager_owned=False):
     """Keep the previous ABI's app2 unit: it is the previous ESP's rollback plugin.
 
-    Only the newly staged bundle's two app2 prefixes are replaced. In particular,
+    Only the newly staged bundle's two app2 prefixes and its link into the OS cryptex are replaced. In particular,
     NativeAdrenoMetal.bundle is not a prefix-match casualty of staging
     NativeAdrenoMetal6.bundle; retirement is a later, explicit --drop-unit.
     With replace_stager_owned (compose-93u's --userland-tip), also drop every
@@ -927,7 +927,8 @@ def carried_without_current_gpu(rows, base, replace_stager_owned=False):
     retaining the previous gpu-nativeadrenometal rollback unit.
     """
     prefixes = (base + '/', f'{stage.GPU_ADDONS}/{BUNDLE}/')
-    return [row for row in rows if not row[8].startswith(prefixes)
+    os_link = f'{stage.GPU_APP_LIBRARY}/{stage.GPU_OS_LINKS}/{BUNDLE}'
+    return [row for row in rows if not row[8].startswith(prefixes) and row[8] != os_link
             and not (replace_stager_owned and row[0] in STAGER_OWNED)]
 
 

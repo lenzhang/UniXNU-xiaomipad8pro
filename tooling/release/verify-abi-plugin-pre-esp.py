@@ -33,6 +33,7 @@ MACHO = b'\xcf\xfa\xed\xfe'
 FAT_MAGICS = {b'\xca\xfe\xba\xbe': '>', b'\xbe\xba\xfe\xca': '<'}
 GPU_APP_BASE = '/private/var/ngpu/app-library/Frameworks'
 GPU_ADDONS = '/private/var/ngpu/addons'
+GPU_OS_LINKS = '/private/var/ngpu/app-library/FrameworksInOS'    # tooling/userland/stage.py
 GPU_APP_POINT = '/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks'
 SUM = re.compile(r'([0-9a-f]{64})  (.+)')
 
@@ -129,10 +130,11 @@ def bundle_rows(staging, kc):
     bundle = name + '.bundle'
     base = f'{GPU_APP_BASE}/{bundle}'
     prefixes = (base + '/', f'{GPU_ADDONS}/{bundle}/')
+    os_link = f'{GPU_OS_LINKS}/{bundle}'
     selected = []
     for fields, sums in manifest_rows(staging):
         unit, kind, on, mode, user, group, digest, staged, dest, label = fields
-        if not dest.startswith(prefixes):
+        if not dest.startswith(prefixes) and dest != os_link:
             continue
         if kind not in ('file', 'link') or not re.fullmatch(r'[0-9a-f]{64}', digest) or not safe_relative(staged):
             raise ValueError(f'{dest}: malformed staged plugin row')
@@ -154,6 +156,7 @@ def bundle_rows(staging, kc):
         f'{addons}/Contents/MacOS/NativeAdrenoMetal': 'link',
         f'{addons}/Contents/MacOS/libpiano_a830_direct.dylib': 'link',
         f'{addons}/Contents/Resources/gpu_bvh.metallib': 'file',
+        os_link: 'link',
     }
     present = {fields[8]: fields[1] for fields, _ in selected}
     missing = sorted(set(required) - set(present))
