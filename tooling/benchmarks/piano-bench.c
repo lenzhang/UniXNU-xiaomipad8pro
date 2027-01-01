@@ -1543,9 +1543,6 @@ static int cmd_faults(void) {
         {"first touch of a new page", "us", 1}, {"getppid", "us", 1}, {"fork + exit + wait", "ms", 1e-3},
         {"posix_spawn /usr/bin/true", "ms", 1e-3},
     };
-    int fill;
-    size_t len = sizeof fill;
-    if (!sysctlbyname("vm.piano_user_page_fill", &fill, &len, NULL, 0)) printf("vm.piano_user_page_fill %d\n", fill);
     for (int row = 0; row < 4; row++) {
         double t[FAULT_ROUNDS];
         for (int i = 0; i < FAULT_ROUNDS; i++) {
