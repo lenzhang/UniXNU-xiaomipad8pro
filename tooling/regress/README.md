@@ -62,6 +62,14 @@ one programs see, and which files WindowServer has mapped, and compares them wit
 three rows are `PASS`. Between the two starts of an update, or after `install.sh --live` without a restart, `view` says `WAIT`: the
 whole driver before. `FAIL view: a mixture` must never appear. It also prints the start times ([startup-jobs.md](../../docs/startup-jobs.md)).
 
+## The graphics driver's place
+
+`tooling/regress/gpu-view-os.sh pad1 [APP]` (or `pad2`, or `here` as root on the tablet) says whether the driver comes from the OS
+cryptex's folder, whether every path to it ends at one file, and whether all running programs have it from one place. With `APP` (a path
+on the tablet) it opens that app and looks whether it is still there after 10 seconds: the installer of the Doubao input method is the
+app that was not (W-581). About 20 seconds. Run it once on the kernel before (v1.3.7) as the control: there `place` and `app` must
+`FAIL` and `agree` must `PASS`. With the new kernel and files every row passes.
+
 ## Add a row
 
 One tab-separated line, nine columns, no tab or newline inside a field:
