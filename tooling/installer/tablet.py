@@ -42,6 +42,7 @@ import boot_slot
 import device_tree
 import environment
 from environment import DIR, Environment
+import fingerprint
 import identity
 from layout import ALIGN, CFG, ESP_NAME, GIB, LAYOUT_SYSTEMS, LINUX_NAME, MACOS_NAME, MIB, NVRAM_NAME, SECTOR, SHARED_NAME, \
     TYPES, WINDOWS_NAME, Partition, Refusal, Table, commands, mkfs_esp, need, note, parse, plan, plan_merge_shared, pool, shares, show, \
@@ -1440,6 +1441,7 @@ class TabletInstaller(Environment):
             self.room(root, files)
         except ValueError:
             shutil.rmtree(root / ESP_CACHE, ignore_errors=True)   # copies of downloads: only a next update is slower without them
+            shutil.rmtree(root / fingerprint.FOLDER, ignore_errors=True)   # macOS has its own copy, and it is read again below
             self.room(root, files)
 
     def put_files(self, root, files):
@@ -1459,6 +1461,26 @@ class TabletInstaller(Environment):
         self.channel.run('sync')
         self.drop_payloads(root)
         self.put_menu_keyboard(root)
+        self.put_fingerprint(root)
+
+    def put_fingerprint(self, root):
+        """The fingerprint sensor's files, from this tablet's Android, for macOS to take at its next start: last, and nothing that goes wrong
+        with them stops an installation. Their list goes first and comes last, so that macOS never takes a mixture."""
+        folder = root / fingerprint.FOLDER
+        try:
+            files = fingerprint.build(self.channel, self.work / 'fingerprint')
+            sums = files.pop(fingerprint.SUMS, None)
+            if sums is None or (folder / fingerprint.SUMS).is_file() and (folder / fingerprint.SUMS).read_bytes() == sums.read_bytes():
+                return
+            shutil.rmtree(folder, ignore_errors=True)
+            self.room(root, [*files.values(), sums])
+            for name, path in files.items():
+                self.put(root, f'{fingerprint.FOLDER}/{name}', path)
+            self.channel.run('sync')
+            self.put(root, f'{fingerprint.FOLDER}/{fingerprint.SUMS}', sums)
+        except (OSError, RuntimeError, ValueError) as error:
+            note('fingerprint', taken='none', step='esp', error=type(error).__name__)
+            shutil.rmtree(folder, ignore_errors=True)
 
     def put_menu_keyboard(self, root):
         """The keyboard cover's controller image, from this tablet's Android, where the start menu reads it. It comes last, when the version

@@ -189,6 +189,49 @@ class Healthy(Case):
                     self.assertTrue(t.boot().startswith(b'hook selector uefi0.3.0 |'))
                     self.assertFalse([name for name in t.files() if 'MCU_Upgrade' in name])
 
+    def test_the_fingerprint_sensors_files_come_last_and_stop_nothing(self):
+        fp, found = tablet.fingerprint, [b'1']
+
+        def build(shell, target):
+            target.mkdir(parents=True, exist_ok=True)
+            files = {name: target / name for name in (fp.APPLICATION, *fp.MODELS, fp.SUMS) if found}
+            for name, path in files.items():
+                path.write_bytes(name.encode() + found[0])
+            return files
+
+        def there(t):
+            return {name.rsplit('/', 1)[1]: data[-1:] for name, data in t.files().items() if name.startswith(fp.FOLDER + '/')}
+        names, order, put = {fp.APPLICATION, *fp.MODELS, fp.SUMS}, [], tablet.TabletInstaller.put
+
+        def watched(app, root, rel, source):
+            order.append(rel)
+            return put(app, root, rel, source)
+
+        def broken(app, root, rel, source):
+            if rel.endswith(list(fp.MODELS)[1]):
+                raise OSError(28, 'No space left on device')
+            return put(app, root, rel, source)
+        t = self.installed('android-macos')   # as one of v1.3.7: none there
+        self.assertEqual(there(t), {})
+        with mock.patch.object(fp, 'build', build):
+            with mock.patch.object(tablet.TabletInstaller, 'put', watched):
+                self.app(t, 'update', release=Release(t, version='0.3.0')).run()
+            self.assertEqual(there(t), dict.fromkeys(names, b'1'))
+            self.assertLess(order.index(tablet.MENU), order.index(f'{fp.FOLDER}/{fp.APPLICATION}'))
+            self.assertEqual([rel for rel in order if rel.startswith(fp.FOLDER)][-1], f'{fp.FOLDER}/{fp.SUMS}')
+            found[0] = b'2'   # a later HyperOS
+            self.app(t, 'update', release=Release(t, version='0.4.0')).run()
+            self.assertEqual(there(t), dict.fromkeys(names, b'2'))
+            found[0] = b'3'
+            with mock.patch.object(tablet.TabletInstaller, 'put', broken):
+                self.app(t, 'update', release=Release(t, version='0.5.0')).run()
+            self.assertTrue(t.boot().startswith(b'hook selector uefi0.5.0 |'))
+            self.assertEqual(there(t), {})   # never a mixture: macOS has its own copy
+            self.app(t, 'update', release=Release(t, version='0.6.0')).run()
+            found.clear()   # HyperOS is gone: what is there stays
+            self.app(t, 'update', release=Release(t, version='0.7.0')).run()
+            self.assertEqual(there(t), dict.fromkeys(names, b'3'))
+
     def test_a_partition_of_android_that_stays_busy_does_not_stop_what_was_read(self):
         shell = types.SimpleNamespace(run=mock.Mock(side_effect=RuntimeError('umount: busy')), path=lambda name: name)
         reader = stock_firmware.Stock(shell)

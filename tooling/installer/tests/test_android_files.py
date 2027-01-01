@@ -530,6 +530,69 @@ class Android(unittest.TestCase):
         with mock.patch.object(speakers, '_tool', side_effect=AttributeError('not foreseen')):
             self.assertEqual(build(), (None, 'taken=none step=tuning error=AttributeError'))   # an installation never stops here
 
+    def test_the_fingerprint_sensors_files_come_from_this_tablets_hyperos(self):
+        """The application in one file and the two models out of the library, with their digests; nothing, and no stop, where one is missing or of
+        another form. Both partitions are only read, and no digest is said."""
+        import fingerprint
+        target = self.root / 'work/fingerprint'
+        segment = b'made-up code of the application'
+        head = b'\x7fELF\x02' + bytes(27) + struct.pack('<Q', 64) + bytes(14) + struct.pack('<HH', 56, 2) + bytes(6)
+        mdt = head + struct.pack('<II6Q', 0, 0, 0, 0, 0, 176, 0, 0) + struct.pack('<II6Q', 1, 5, 4096, 0, 0, len(segment), len(segment), 0)
+        models = {name: hashlib.sha256(name.encode()).digest() * (size // 32) for name, size in fingerprint.MODELS.values()}
+        models = {name: data + bytes(size - len(data)) for (name, data), (_, size) in zip(models.items(), fingerprint.MODELS.values())}
+
+        def library(names=tuple(models), short=0):
+            """One loaded segment: program headers, dynamic table, symbols, strings, data; addresses are file offsets."""
+            strings = b'\0' + b''.join(name.encode() + b'\0' for name in names)
+            dynamic, symbols = 64 + 2 * 56, 64 + 2 * 56 + 4 * 16
+            text = symbols + 24 * (len(names) + 1)
+            at, rows, label = text + len(strings), bytes(24), 1
+            for name in names:
+                rows += struct.pack('<IBBHQQ', label, 17, 0, 5, at, len(models[name]) - short)
+                label, at = label + len(name) + 1, at + len(models[name])
+            table = struct.pack('<8Q', 5, text, 6, symbols, 10, len(strings), 0, 0)
+            whole = table + rows + strings + b''.join(models[name] for name in names)
+            total = dynamic + len(whole)
+            return (b'\x7fELF\x02' + bytes(27) + struct.pack('<Q', 64) + bytes(14) + struct.pack('<HH', 56, 2) + bytes(6)
+                    + struct.pack('<II6Q', 1, 4, 0, 0, 0, total, total, 0) + struct.pack('<II6Q', 2, 4, dynamic, dynamic, 0, 64, 64, 0) + whole)
+
+        def build():
+            with mock.patch('builtins.print') as said:
+                files = fingerprint.build(self.shell, target)
+            self.assertEqual(said.call_count, 1)
+            return files, said.call_args.args[0].removeprefix('CHECK note fingerprint ')
+
+        self.assertEqual(build(), ({}, 'taken=none step=application error=FileNotFoundError'))
+        self.put('modem_a/image/gfpia.mdt', mdt)
+        self.assertEqual(build(), ({}, 'taken=none step=application error=FileNotFoundError'))   # its code is in a file of its own
+        self.put('modem_a/image/gfpia.b01', segment)
+        self.assertEqual(build(), ({}, 'taken=none step=models error=FileNotFoundError'))
+        for bad in (b'', b'not a library', library()[:3000], library(names=tuple(models)[:1]), library(short=1)):
+            self.put('odm_a/lib64/libgf_hal.so', bad)
+            files, line = build()
+            self.assertEqual(files, {})
+            self.assertRegex(line, r'^taken=none step=models error=\w+$')
+        self.assertFalse(target.exists())
+        self.put('odm_a/lib64/libgf_hal.so', library())
+        before = {path: path.read_bytes() for path in (self.root / 'files').rglob('*') if path.is_file()}
+        self.shell.commands.clear()
+        files, line = build()
+        self.assertEqual(line, 'taken=all')
+        self.assertEqual(list(files), [fingerprint.APPLICATION, *fingerprint.MODELS, fingerprint.SUMS])
+        self.assertEqual(files[fingerprint.APPLICATION].read_bytes(), mdt + bytes(4096 - len(mdt)) + segment)
+        for name, (label, _) in fingerprint.MODELS.items():
+            self.assertEqual(files[name].read_bytes(), models[label])
+        listed = dict(reversed(line.split('  ')) for line in files[fingerprint.SUMS].read_text().splitlines())
+        self.assertEqual(listed, {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in files.items() if name != fingerprint.SUMS})
+        mounts = [c for c in self.shell.commands if 'mount -t' in c]
+        self.assertEqual(len(mounts), 2)
+        self.assertTrue(all('-o ro' in part for c in mounts for part in c.split(';')[1].split('||')), mounts)
+        self.assertEqual(before, {path: path.read_bytes() for path in (self.root / 'files').rglob('*') if path.is_file()})
+        # What macOS's boot task asks for, by the same names in the same place.
+        script = (stock_firmware.REPO / 'tooling/native/piano-touchid/piano-touchid.sh').read_text()
+        self.assertIn(f'on_esp={fingerprint.FOLDER}\n', script)
+        self.assertIn('for name in ' + ' '.join([fingerprint.APPLICATION, *fingerprint.MODELS]) + '; do', script)
+
     def test_the_speakers_tuning_of_an_android_in_slot_b(self):
         import speaker_tuning as speakers
         (self.root / stock_firmware.SUPER.lstrip('/')).write_bytes(super_image({'odm_a': [], 'odm_b': [(8, 2048)]}))
