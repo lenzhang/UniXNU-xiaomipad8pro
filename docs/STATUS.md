@@ -25,7 +25,7 @@ Older builds and their tables are in Git's history and in the `results-*.md` pag
 | ✅ | Display off and on | 80 of 80 (tablet 1, 12-31); no failure in users' reports | |
 | 🟡 | Display sizes | sizes from 5/8 to 9/8 | some are less smooth than the default |
 | ✅ | GPU (DirectMetal) | 1100 MHz kept after 7.5 hours of sleep and after 94 °C; no GPU recovery in any of 23 users' reports | explicit `imageblock` / tile shaders and ray tracing in render passes are off |
-| ❌ | Computing with OpenCL | the test program is not compiled, error -11 (tablet 2, 01-01) | use the CPU or Metal setting if the program has one |
+| ❌ | Computing with OpenCL | the test program is not compiled, error -11 (tablet 2, v1.3.7, 01-01) | use the CPU or Metal setting if the program has one; the fix (`W-549`) is not yet checked on a tablet |
 | 🟡 | External display (USB-C) | picture, touch and extended desktop | frame timing at 60 Hz |
 | ✅ | Brightness, automatic brightness, rotation | confirmed by hand (12-31) | |
 
