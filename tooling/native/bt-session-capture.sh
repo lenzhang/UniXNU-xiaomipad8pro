@@ -104,7 +104,7 @@ printf '%s\n' '@@ profiler'
 /usr/sbin/system_profiler -timeout 12 SPBluetoothDataType
 printf '%s\n' '@@ lemask-log'
 /usr/bin/log show --last boot --style compact --info --no-pager \
-    --predicate 'process == "kernel" AND eventMessage CONTAINS "bt-lemask1: LE event mask"'
+    --predicate 'processID == 0 AND eventMessage CONTAINS "bt-lemask1: LE event mask"'
 printf '%s\n' '@@ trace'
 /usr/bin/defaults read com.apple.MobileBluetooth.debug
 /bin/ls -lt /private/var/root/Library/Logs/Bluetooth/
@@ -316,7 +316,7 @@ case "$1" in
         if [[ $start_epoch =~ ^[0-9]{10}$ && $end_epoch =~ ^[0-9]{10}$ && $end_epoch -ge $start_epoch ]]; then
             start_time=$(date -u -r "$start_epoch" '+%Y-%m-%d %H:%M:%S+0000')
             end_time=$(date -u -r "$((end_epoch + 1))" '+%Y-%m-%d %H:%M:%S+0000')
-            predicate='process == "bluetoothd" OR process == "BlueTool" OR (process == "kernel" AND eventMessage CONTAINS "PianoBluetooth:")'
+            predicate='process == "bluetoothd" OR process == "BlueTool" OR (processID == 0 AND eventMessage CONTAINS "PianoBluetooth:")'
             save_text bluetoothd.log 55 "/usr/bin/log show --style compact --info --debug --no-pager --timezone UTC --start '$start_time' --end '$end_time' --predicate '$predicate'" || :
             capture_hci
         else

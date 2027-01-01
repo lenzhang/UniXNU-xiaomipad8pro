@@ -58,7 +58,7 @@ def mock_reads(counter, daemon):
             "          Network: synthetic-network"
         ),
         '/usr/bin/log show --last boot --style compact --info --no-pager --predicate '
-        'process == "kernel" AND eventMessage CONTAINS "bt-lemask1: LE event mask"': MASK_LINE,
+        'processID == 0 AND eventMessage CONTAINS "bt-lemask1: LE event mask"': MASK_LINE,
         "/usr/bin/defaults read com.apple.MobileBluetooth.debug": "{\n    HCIFileTraces = 0;\n}",
         f"/bin/ls -lt {TRACE_DIR}/": "total 0",
     }

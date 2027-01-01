@@ -23,7 +23,7 @@ if [ "${1:-}" = --observe ]; then
     echo "preference $k: $v (not a negotiation result)"
   done
   /usr/sbin/sysctl -n machdep.piano_video_vt_state 2> /dev/null | /usr/bin/grep '^encoder_' || echo 'encoder inputs since boot: unknown'
-  if ! t=$(/usr/bin/log show --last "${m}m" --style compact --predicate 'process == "kernel" AND eventMessage CONTAINS "PianoVideoVT encoder"'); then
+  if ! t=$(/usr/bin/log show --last "${m}m" --style compact --predicate 'processID == 0 AND eventMessage CONTAINS "PianoVideoVT encoder"'); then
     echo 'negotiated chroma: unknown (the kernel log cannot be read)'
     exit 1
   fi

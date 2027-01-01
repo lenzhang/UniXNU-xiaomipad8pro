@@ -309,7 +309,7 @@ those crossings records the threshold behaviour as unexercised. Configuration/ho
 Stream the kernel log over Wi-Fi before removing USB; capture retained CDC replay after recovery as a second source:
 
 ```sh
-log stream --style syslog --level debug --predicate 'process == "kernel"'
+log stream --style syslog --level debug --predicate 'processID == 0'
 ```
 
 Require console `domain READY owner PianoDwc3`, `fault_bits 00000000`, fresh shared observations tagged

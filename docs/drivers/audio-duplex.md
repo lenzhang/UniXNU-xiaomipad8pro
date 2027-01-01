@@ -718,7 +718,7 @@ it at the session deadline:
 
 ```sh
 /usr/bin/log stream --style compact --level info --predicate \
-  '(process == "kernel" AND (eventMessage CONTAINS "PianoAudio:" OR eventMessage CONTAINS "PianoPower:")) OR process == "coreaudiod" OR process == "audiomxd" OR subsystem == "com.unixnu.piano.micns"'
+  '(processID == 0 AND (eventMessage CONTAINS "PianoAudio:" OR eventMessage CONTAINS "PianoPower:")) OR process == "coreaudiod" OR process == "audiomxd" OR subsystem == "com.unixnu.piano.micns"'
 ```
 
 Retain the existing kernel-console source if IOLog is absent from unified

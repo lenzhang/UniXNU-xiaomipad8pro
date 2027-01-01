@@ -36,7 +36,7 @@ rsudo '
 rsudo '/usr/sbin/sysctl -n machdep.piano_dpu_snapshot' > "$prefix.after" \
     2> "$prefix.after.stderr" || snapshot_rc=1
 rsudo "/usr/bin/log show --style syslog --start '$log_start' --predicate \
-    'process == \"kernel\" AND (eventMessage CONTAINS \"PianoDpu: cadence \" OR \
+    'processID == 0 AND (eventMessage CONTAINS \"PianoDpu: cadence \" OR \
     eventMessage CONTAINS \"PianoDpu: flips: \" OR eventMessage CONTAINS \"NativeGopDisplay: period \")'" \
     > "$prefix.kernel.log" 2> "$prefix.kernel.stderr" || log_rc=$?
 
