@@ -9709,6 +9709,7 @@ int level7(IOService *owner)
              : gSta.disconnect == kStaDiscProbeTimeout ? kEndProbeTimeout
              : gSta.disconnect == kStaDiscSaQuery    ? kEndSaQuery
              : gSta.disconnect == kStaDiscGroupKey   ? kEndGroupKey
+             : why && !stopping                      ? kEndRadio
              : !associated                           ? kEndNoAnswer
                                                      : kEndOurs;
     r.verdict = uint8_t(verdict);

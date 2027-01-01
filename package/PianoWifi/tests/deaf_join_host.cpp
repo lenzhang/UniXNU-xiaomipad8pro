@@ -177,6 +177,15 @@ void testFormat()
   assert(strstr(line, "deaf 1 restarts 1 limited 0 kickouts-kept 2 last-kickout-reason 1"));
   assert(strstr(line, "; t 374 bmiss reason 0 up 307622 rx 173863 ch 40 auth gen 1"));
   assert(strstr(line, "noauth gen 3 heard nothing"));
+  // a firmware that died is not an end of ours
+  EndHistory d;
+  EndRecord dead;
+  dead.kind = kEndRadio;
+  dead.channel = 48;
+  dead.authorized = 1;
+  d.add(dead);
+  d.format(line, sizeof line, 1);
+  assert(strstr(line, "ends 1 ours 0 ") && strstr(line, " radio 1 deaf 0 ") && strstr(line, "; t 0 radio reason 0 "));
   // the ring keeps the last kEndRecords, oldest first
   EndHistory r;
   for (uint32_t i = 0; i < 20; ++i) {

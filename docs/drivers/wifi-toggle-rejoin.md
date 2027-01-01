@@ -130,9 +130,10 @@ is the existing failure restart (first back-off 1 s). The fresh pass posts drive
 a fresh SET20, as after a wake. With N=2, `machdep.piano_wifi_link_drop=2` drives the whole recovery path on demand.
 
 `machdep.piano_wifi_ends` (read-only string) keeps how the associations of this boot ended. It holds counts by kind (ours,
-deauth, disassoc, kickout, bmiss, noassoc, vdev-stop, probe-timeout), the deaf joins, the restarts taken and refused by the gap, the kickouts kept with
+deauth, disassoc, kickout, bmiss, noassoc, vdev-stop, probe-timeout, sa-query, group-key, radio), the deaf joins, the restarts taken and refused by the gap, the kickouts kept with
 the last kickout reason, and the last eight ends with uptime, reason, time up, data-path entries, channel, authorization,
-SET20 generation and verdict. It carries no network name or address. PianoWifi's own lines reach only the USB console on the
+SET20 generation and verdict. `radio` is an association nobody ended: the firmware died or the link to it stopped, and the
+radio restarts (up to v1.3.7 these counted as `ours reason 0`). It carries no network name or address. PianoWifi's own lines reach only the USB console on the
 installed boot. This sysctl therefore lets a natural loss be read after the fact. Host test: `tests/deaf_join_host.cpp`.
 
 ## Connection monitoring
