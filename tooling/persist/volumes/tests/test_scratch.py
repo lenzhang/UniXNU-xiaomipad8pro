@@ -200,7 +200,7 @@ class Cryptexes(unittest.TestCase):
         self.copy(change)
         self.assertEqual(self.jobs, ['cryptex', 'cryptex-verify'] + ['cryptex-again', 'cryptex-verify'] * 2)
         self.assertRegex(self.printed.getvalue(), r'CRYPTEX \./OS/usr/lib/a b\.dylib .*differ')
-        self.assertIn('AGAIN Cryptexes: 1 of 2 pieces read back wrong', self.printed.getvalue())
+        self.assertIn('AGAIN Cryptexes: 1 pieces read back wrong', self.printed.getvalue())
 
     def test_a_file_that_stays_wrong_ends_it(self):
         def change(volume):

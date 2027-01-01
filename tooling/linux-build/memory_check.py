@@ -107,7 +107,7 @@ def converge(name, todo, write, wrong):
         still = still + 1 if len(left) == len(todo) else 0
         if still == ROUNDS:
             raise ValueError(unreliable(name))
-        again(f'{name}: {len(left)} of {len(todo)} pieces read back wrong')
+        again(f'{name}: {len(left)} pieces read back wrong')
         todo = left
         write(todo)
 

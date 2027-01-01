@@ -303,7 +303,7 @@ class DoneAgain(unittest.TestCase):
             with open(disk, 'r+b', buffering=0) as out, mock.patch.object(memory_check, 'forget_pages', spoil):
                 memory_check.written('store', out.fileno(), iter([(5, b'five'), (20, b'twenty')]))
             self.assertEqual(disk.read_bytes(), bytes(5) + b'five' + bytes(11) + b'twenty' + bytes(4))
-            self.assertEqual(self.said.getvalue().count('AGAIN store: 1 of'), 3)
+            self.assertEqual(self.said.getvalue().count('AGAIN store: 1 pieces'), 3)
             for source in (disk, b'bytes'):
                 copy, left = shutil.copyfileobj, [True]
 
@@ -312,7 +312,7 @@ class DoneAgain(unittest.TestCase):
                 with mock.patch.object(shutil, 'copyfileobj', torn):
                     memory_check.copied(source, file)
                 self.assertEqual(file.read_bytes(), source if isinstance(source, bytes) else disk.read_bytes())
-            self.assertEqual(self.said.getvalue().count('AGAIN boot: 1 of 1 pieces read back wrong'), 2)
+            self.assertEqual(self.said.getvalue().count('AGAIN boot: 1 pieces read back wrong'), 2)
 
     def test_the_words_fit_the_page(self):
         self.assertLess(len(memory_check.unreliable('x' * 24)), 420)   # setup_server.MAX_ERROR_DETAIL
