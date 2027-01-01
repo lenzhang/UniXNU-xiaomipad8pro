@@ -2,7 +2,7 @@
 
 Goal #12 is to scan out the original fullscreen app IOSurface when Core Animation detaches it. The fullscreen desktop handoff
 is enabled by default on the fixed internal flip profile. The existing `piano-dpu-direct-scanout=0` argument serves as the A/B control. The display publishes
-`MaxNumLayers=1`. [NativeGopDisplay](native-gop-display.md) · [PianoDpu](dpu.md)
+`MaxNumLayers=1` (and its pointer plane through `IOMFBSupportsGPLite`). [NativeGopDisplay](native-gop-display.md) · [PianoDpu](dpu.md)
 
 ## Fullscreen desktop handoff
 

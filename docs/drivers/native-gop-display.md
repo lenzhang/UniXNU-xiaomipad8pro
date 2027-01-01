@@ -728,16 +728,27 @@ from AppleParavirtDisplay's code in the collection the same way as the earlier o
 ### Layer contract and the cursor layer (pending tablet qualification)
 
 QuartzCore 27.3 reads `IOMFBNumLayers.MaxNumLayers` once, in `CA::WindowServer::AppleDisplay::update_display_limits`, and only
-as "greater than 1". That comparison sets the display's supports-detaching bit (`reset_supports_detaching`). Its users include
-`IOMFBDisplay::set_cursor_surface` and `finish_update`, which give the pointer its own swap layer. With `MaxNumLayers=1` (since
-17415d1a) WindowServer never sent a layer-1 swap (r4/r5 `plane_swaps=0`) and redrew the desktop for every pointer move. The
-count is otherwise unused, so 2 behaves like an absent dictionary.
+as "greater than 1". That comparison sets the display's supports-detaching bit (`reset_supports_detaching`): CoreAnimation may take
+a layer out of the desktop and hand it over in a swap slot of its own. Every display publishes a 32-bit `MaxNumLayers=1`, because
+no plane here shows such an RGB layer. An absent dictionary behaves like 2.
 
-The built-in flip path with DMA4 cursor enabled publishes a 32-bit `MaxNumLayers=2` and `IOMFBSupportsGPLite=true` before
-registering the service. QuartzCore 27.3's `AppleDisplay` constructor reads GPLite for `dedicated_cursor_plane`. In dedicated
-mode SkyLight can send the pointer as its own layer of the desktop swap. The `IOMFBRGBSupportsCursorOnSCLregionKey` property
+**Why 1 (W-560, report 5e99cf96).** v1.3.7 published 2 to get the pointer its own layer. In full screen
+CoreAnimation handed Tencent Video's picture over in slot 0 with the desktop in slot 1 (`layers=07 kinds=ob--`). Slot 0 is where it
+puts a detached RGB layer, so the app draws the movie itself (inferred: the report does not name the surface's format). The driver has
+no plane for it, and the desktop below is black. Most swaps that followed changed slot 0 only, and none of those reached the panel. In
+a window the same picture stays in the desktop. What decides, read from QuartzCore 27.3 (26C91)
+`AppleDisplay::detachable_layer_impl`: with the bit, a layer that does not have the screen to itself is refused for RGB (reason 0x21,
+"avoid detaching rgb") unless the display has a dedicated cursor plane. We published both, so the refusal was skipped. Without the bit
+every such layer is refused (reason 0x22), RGB and NV12, and WindowServer draws it into the desktop on the GPU. A layer that has the
+screen to itself can be handed over in both cases.
+
+The pointer does not need the bit: each pointer path in QuartzCore that reads it asks `dedicated_cursor_plane` first (read from the
+binary, **not yet seen on a tablet with 1**). Before GPLite was published, 1 did cost the pointer its layer (r4/r5 `plane_swaps=0`).
+
+The built-in flip path with DMA4 cursor enabled publishes `IOMFBSupportsGPLite=true` before registering the service.
+QuartzCore 27.3's `AppleDisplay` constructor reads GPLite for `dedicated_cursor_plane`. In dedicated mode SkyLight can send the pointer as its own layer of the desktop swap. The `IOMFBRGBSupportsCursorOnSCLregionKey` property
 is absent. QuartzCore's separate SCL connection is gated by chip and device identity and the generic AppleDisplay SCL probe
-only logs. Single-plane displays omit GPLite, and a start that loses flip mode withdraws it before registration.
+only logs. Displays without a pointer plane omit GPLite, and a start that loses flip mode withdraws it before registration.
 `tests/test_gop_cursor_gplite.py` covers publication and withdrawal.
 
 The cursor arrives through `swap_submit` and `program_hardware_gated`. `plane_swaps` counts successful DMA4 flushes.
@@ -745,13 +756,15 @@ The cursor arrives through `swap_submit` and `program_hardware_gated`. `plane_sw
 submitted alone or with a desktop frame. A new glyph, changed seed, show or hide can therefore use DMA4 with zero moves.
 Check successful plane swaps and the flip and copy deltas while the pointer moves.
 
-With detaching on, CA picks the slots. Swap 1952 of 20261117-flash2242 cleared slot 0, put the fullscreen `&BGA` desktop on
-slot 1 and `420v` video on slot 2. `GopLayerRoles.h` maps every swap back to roles before the pipeline sees it:
+CA picks the slots: for a detached layer, slot 0 when it is RGB and slot 2 when it is NV12, with the desktop in slot 1. Swap 1952
+of 20261117-flash2242 cleared slot 0, put the fullscreen `&BGA` desktop on slot 1 and `420v` video on slot 2. `GopLayerRoles.h`
+maps every swap back to roles before the pipeline sees it:
 
 - Slot 0, when it holds a surface, is the desktop (layer 0). Otherwise the first slot holding a panel-sized RGB surface
   (`BGRA`, `&BGA`, `RGhA`, `b3a8`) is the desktop, composed whole.
 - Slot 1 is the cursor only while it holds a `BGRA` glyph. Any other surface there (detached video) is not drawn.
-- Slots 2 and 3 pass through and are not composited. Detached video in them is not shown.
+- NV12 in slot 2 or 3 is composed under the desktop (`SlotKind::video`). Any other layer is kept, but not shown (`SlotKind::other`, `o`
+  in the flip trace).
 - If the desktop moves to a slot that the swap did not touch, the last frame stays on the panel. Layer 0 turns off only when
   its slot is cleared and no slot holds a desktop.
 
@@ -759,7 +772,8 @@ Direct scanout judges the same role view: its slot masks, ready bits and sources
 layout is composed instead of being refused and dropped. A desktop from another slot, or one with a detached video in slot 2
 or 3, is never handed off directly. The tablet check pairs the registry
 values with increasing `plane_moves` during pointer movement. It also needs a visible desktop and the video during fullscreen
-playback.
+playback. For a black full-screen picture, `tooling/native/piano-fullscreen-picture/fullscreen-picture.sh` (root, read only, 20 s, run
+while it is black) names the step that loses it, and says whether the pointer still moves on its own plane.
 
 ## 9. Native still capture for the Showcase
 
