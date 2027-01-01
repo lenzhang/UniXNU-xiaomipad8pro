@@ -200,21 +200,33 @@ Piano Monitor's tile puts the state in one line 1.5 s after a press. A chip of a
 and a missing APID read "not supported on this tablet yet": no restart helps. `on ...; the module reports OPEN` reads "on, but the chip
 finds no lamp connected".
 
-**Lit by its registers, dark to the eye (W-555).** The enables, the targets and STATUS1-3 read the same on a lit and on a dark lamp. What
-speaks of the current itself is INT_RT_STS bit 4, "all channels ramped up": 0 right after an on, and `rt 30` on every lit lamp measured
-(tablet 1 on 2026-12-31 at 100 mA, tablet 2 on 2027-01-01 at 400 mA, where the flash thermistor rose from 28.5 to 44.2 °C in 30 s). The
-guard's first look, one second after an on, now logs it (`lit: ... rt ..`), and without bit 4 the state ends in `the module reports
-NO-RAMP-UP`. It is told, not acted on: nobody has read a dark lamp's value yet, so a second attempt by the driver would be a guess.
+**Dark with every setting right: the supply (W-555).** The enables, the targets and STATUS1-3 read the same on a lit and on a dark lamp.
+INT_RT_STS tells them apart. Lit: bit 4, all channels ramped up (`rt 30` or `31`). Dark: `rt 49`, bit 3, all ramped down. A trace of the
+on (tablet 1, 2027-01-01) shows the channels taken back at the first step, 150 µs after they start, and they stay so.
+
+What decides is the battery's voltage above BOB1's set point, with a lamp of 28 to 29 °C:
+
+| On (400 mA) | Battery | BOB1 | Above | Lamp |
+|---|---|---|---|---|
+| released driver, charging | 4.31 to 4.35 V | 3.484 V | 0.82 to 0.87 V | dark, every time |
+| released driver, under load | 4.23 to 4.24 V | 3.484 V | 0.74 to 0.75 V | dark or lit |
+| BOB1 voted 3.328 V, pass (stock's first vote) or auto | 4.35 V | 3.484 V | 0.86 V | dark |
+| BOB1 voted 3.600 V, auto | 4.35 V | 3.600 V | 0.75 V | lit, one on |
+| BOB1 voted 3.960 V | 4.35 V | 3.960 V | 0.39 V | lit, one on at 400 mA and one at 100 mA |
+
+A lamp that is already warm (30 °C and more) lights at 0.82 V too. Our OTST step and a wait of 5 ms between module and channels made no
+difference. 12.5 mA steps instead of 5 lit once at 0.86 V; the stock device tree uses 5 mA for the torch, so they stay. Why the module
+compares these two voltages is not known: no driver names the registers that show it (0a-0d, 69, 6a), and the stock torch path does not
+touch the supply. Without our vote others keep BOB1 at 3484 mV.
+
+So an on first votes BOB1 to 3960 mV, the highest value piano's stock device tree allows, and a confirmed off puts the vote back to
+3328 mV, that tree's first one, which is below what the others ask for. A full battery (4480 mV) is then 0.52 V above. Only the set
+point is voted, not the mode or the enable. Asleep the kernel withdraws every vote (docs/power.md). A vote that fails is logged
+(`supply: BOB1 ...`), and the lamp is tried all the same. Without bit 4 one second after an on, the state ends in `the module reports
+NO-RAMP-UP`; the log then has every register that differs from the start (`registers while on, ...`).
 
 **Another level while lit** writes IRESOLUTION and the two targets only (3 writes), as the factory's driver does; before, module and
-channels went off and on again. Without bit 4 the whole sequence still runs: on 2027-01-01 the owner found the tile working again after a
-level change (tablet 1, after a deep sleep, charger at 9 V). Whether the lamp was dark before it is not recorded.
-
-**What the named registers do not say.** Every on writes every register this driver uses again, so nothing it needs can be stale, and
-neither stock driver has a suspend or resume step for this module. Yet on 2027-01-01 (tablet 1, 18:55) three ons of 400 mA, 4.2 s in all,
-read right and left the flash thermistor at 26.4 °C; 8.7 s at 400 mA on the same tablet had warmed it by 6.6 °C (2026-12-31, 18:26). The
-guard's first look therefore reads all 256 bytes once and logs `registers while on, against the start (reg old>new)`. Expected on a lit
-lamp: 10, 3e, 3f, 42, 43, 46, 49, 4e. A line from a dark lamp beside one from a lit lamp is what is missing.
+channels went off and on again. Without bit 4 the lamp is dark, and the whole sequence runs again.
 
 **From macOS (chosen: the least invasive, nothing else changes).** `setProperties` accepts `piano-torch-set` (mA, 0 = off, or a
 boolean) and `piano-torch-seconds` from an administrator only (`IOUserClient::clientHasPrivilege`, as PianoBacklight). The tool

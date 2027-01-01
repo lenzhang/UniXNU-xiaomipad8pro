@@ -48,6 +48,7 @@ struct Bus {
   void *ctx = nullptr;
   bool (*read)(void *ctx, uint8_t reg, uint8_t *value, unsigned bytes) = nullptr;
   bool (*write)(void *ctx, uint8_t reg, uint8_t value) = nullptr;
+  bool (*supply)(void *ctx, bool lit) = nullptr;   // BOB1's set point for a lit or a dark lamp (FlashHw.h); null: not ours to vote
 };
 
 // ------------------------------------------------------------------------------------------------------- level 1: survey
@@ -326,6 +327,14 @@ class Controller {
     return restored;
   }
 
+  // The supply up before an on, back once the lamp is known to be off. A vote that failed may still have taken effect, so an
+  // on that asked for it always asks for the other one later. The lamp is tried without it too: a lower battery lights it.
+  void supply(bool lit)
+  {
+    if (!bus_.supply || lit == raised_) return;
+    if (bus_.supply(bus_.ctx, lit) || lit) raised_ = lit;
+  }
+
   // Torch off: channels, module, current to the lowest step. Every step is tried even after a failure.
   StepResult off(uint8_t mask = kPianoChannelMask)
   {
@@ -397,6 +406,7 @@ class Controller {
     return false;
   }
   Bus bus_;
+  bool raised_ = false;   // the supply was asked for a lit lamp
   uint8_t cache_[256] = {};
   bool known_[256] = {};
 };
@@ -527,8 +537,8 @@ class Torch {
       return o;
     }
     o.ceilingMa = maxMa_;
-    // A lamp whose current the module says is up only gets another target. On by its enables but without that word, it is set up
-    // from the start: after such a level change the owner found the light working again (W-555, docs/drivers/torch.md section 5).
+    // A lamp whose current the module says is up only gets another target. On by its enables but without that word, it is dark and is
+    // set up from the start (W-555, docs/drivers/torch.md section 5).
     const bool steady = lit_ && (o.live.rt & kRtRampUpDone);
     StepResult derate;
     if (!steady && !ctl_.thermalCeiling(revision_, o.ceilingMa, derate)) {
@@ -544,6 +554,7 @@ class Torch {
     }
     const uint8_t itarget = itargetForMa(clampMa(ma, o.ceilingMa));
     mask_ = kPianoChannelMask;
+    if (!steady) ctl_.supply(true);
     o.steps = steady ? ctl_.level(itarget) : ctl_.on(itarget, clampForMa(maxMa_));
     o.steps.writes += derate.writes;
     o.steps.readbacks += derate.readbacks;
@@ -611,7 +622,10 @@ class Torch {
       o.steps.writes += first.writes;
       o.steps.readbacks += first.readbacks;
     }
-    if (o.steps.ok) mask_ = 0;
+    if (o.steps.ok) {
+      mask_ = 0;
+      ctl_.supply(false);
+    }
     lit_ = false;
     ma_ = 0;
     lastReason_ = why == Reason::user && !o.steps.ok ? Reason::writeFailed : why;

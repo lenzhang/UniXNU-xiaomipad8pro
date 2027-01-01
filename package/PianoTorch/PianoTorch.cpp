@@ -18,7 +18,9 @@
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <PianoPowerContract.h>
+#include <PianoRpmhVote.h>
 #include "TorchSpmi.h"
+#include "../PianoKeyboard/CmdDb.h"
 #include "PianoTorchClient.h"
 
 using namespace pianotorch;
@@ -118,6 +120,39 @@ const pianopower::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
 uint32_t chRd(void *, uint32_t offset) { return rd32(gChnl.va + offset); }
 void chWr(void *, uint32_t offset, uint32_t value) { wr32(gChnl.va + offset, value); }
 const ChnlIo gChnlIo = {nullptr, chRd, chWr, ioDelay};
+
+// The lamp's supply: BOB1's set point through the kernel's RPMh transport (FlashHw.h says why). The mode and the enable are others'.
+// Asleep the kernel withdraws every vote itself.
+uint32_t gBob1;   // its address from cmd-db; 0: not found, no vote
+bool findBob1()
+{
+  constexpr uint64_t kCmdDb = 0x81c60000;
+  constexpr uint32_t kCmdDbBytes = 0x20000;
+  Region db = {};
+  uint8_t *copy = static_cast<uint8_t *>(IOMallocData(kCmdDbBytes));
+  int rc = -1;
+  if (copy && mapRegion(db, kCmdDb, kCmdDbBytes)) {
+    for (uint32_t i = 0; i < kCmdDbBytes; i += 4) {
+      const uint32_t w = rd32(db.va + i);
+      memcpy(copy + i, &w, 4);
+    }
+    rc = pianokeyboard::cmdDbFind(copy, kCmdDbBytes, "bobb1", &gBob1);
+  }
+  unmapRegion(db);
+  if (copy) IOFreeData(copy, kCmdDbBytes);
+  if (rc) gBob1 = 0;
+  note("supply: BOB1 %s (%d) %#x", rc ? "NOT FOUND in cmd-db: a cool lamp may stay dark on a full battery" : "in cmd-db", rc, gBob1);
+  return gBob1 != 0;
+}
+bool setSupply(void *, bool lit)
+{
+  const unsigned mv = lit ? kBob1LitMv : kBob1RestMv;
+  const piano_rpmh_cmd cmd = {gBob1, mv, 1};
+  const int rc = pianoRpmhVote(&cmd, 1);
+  note("supply: BOB1 at least %u mV: %s (%d)", mv, pianoRpmhResult(rc), rc);
+  if (lit && !rc) IOSleep(5);   // no on was measured sooner after the vote than this
+  return rc == 0;
+}
 
 SpmiPort gPort;
 pianopower::Arbiter gArbiter;
@@ -477,12 +512,15 @@ void PianoTorch::run()
     return;
   }
   gPort.chnl = &gChnlIo;
+  const bool bob1 = findBob1();
   IOLockLock(gLock);
   if (gStopping) {
     IOLockUnlock(gLock);
     return;
   }
-  gTorch.configure(portBus(gPort));
+  Bus bus = portBus(gPort);
+  if (bob1) bus.supply = setSupply;
+  gTorch.configure(bus);
   gReady = true;
   const Torch::Outcome o = gTorch.checkBootState(nowMs(), gSurvey);
   gTorch.describe(nowMs(), gState, sizeof gState);

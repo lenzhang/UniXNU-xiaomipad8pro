@@ -460,6 +460,84 @@ static void testGuard()
 
 // W-555: a level change of a lamp that is up writes the steps and the targets only, as the vendor's driver does. A lamp the
 // module does not call up is set up from the start, and the guard says so.
+// The lamp's supply (W-555). The model is what tablet 1 showed on 2027-01-01 with a cool lamp: 0.75 V or more between the battery
+// and BOB1's set point, and the ramp is taken back at its first step (rt 49, no bit 4), at every current.
+static std::vector<unsigned> gBob1Votes;
+static bool gBob1Refuses;
+static size_t gWritesAtVote;
+static Arbiter *gLamp;
+static bool voteBob1(void *, bool lit)
+{
+  gBob1Votes.push_back(lit ? kBob1LitMv : kBob1RestMv);
+  gWritesAtVote = gLamp->writes.size();
+  return !gBob1Refuses;
+}
+static void testSupply()
+{
+  constexpr unsigned kOthersMv = 3484;
+  for (bool vote : {false, true}) {
+    for (unsigned batteryMv : {3700u, 4200u, 4240u, 4350u, 4480u}) {
+      for (unsigned ma : {10u, 100u, 200u, 400u}) {
+        Arbiter a;
+        piano(a);
+        gLamp = &a;
+        gBob1Votes.clear();
+        Port p(true);
+        Bus bus = p.bus;
+        if (vote) bus.supply = voteBob1;
+        Torch t(bus, 400);
+        CHECK(t.request(0, ma, 0).lit);
+        const unsigned bob1 = gBob1Votes.empty() ? kOthersMv : std::max(kOthersMv, gBob1Votes.back());
+        a.r(kPpid, kRegIntRtSts) = batteryMv >= bob1 + 750 ? 0x49 : kRtLit;
+        CHECK(t.poll(1000).lit);
+        char line[160];
+        t.describe(1000, line, sizeof line);
+        CHECK(!std::strstr(line, "NO-RAMP-UP") == (vote || batteryMv < kOthersMv + 750));
+      }
+    }
+  }
+
+  Arbiter a;
+  piano(a);
+  gLamp = &a;
+  gBob1Votes.clear();
+  Port p(true);
+  Bus bus = p.bus;
+  bus.supply = voteBob1;
+  Torch t(bus, 400);
+  using Votes = std::vector<unsigned>;
+  const Votes up = {kBob1LitMv}, both = {kBob1LitMv, kBob1RestMv};
+  CHECK(!t.checkBootState(0, survey(bus)).steps.writes && gBob1Votes.empty());   // nothing before the first on
+  // up before the 12 writes that set the lamp on, once; a level change and the guard leave it; back after the off's writes
+  CHECK(t.request(0, 400, 0).lit && gBob1Votes == up && gWritesAtVote + 12 == a.writes.size());
+  a.r(kPpid, kRegIntRtSts) = kRtLit;
+  CHECK(t.request(1000, 100, 0).lit && t.poll(2000).lit && gBob1Votes == up);
+  const size_t lit = a.writes.size();
+  CHECK(t.request(3000, 0, 0).steps.ok && gBob1Votes == both && gWritesAtVote == lit + 4);
+  CHECK(t.request(3500, 0, 0).steps.ok && gBob1Votes == both);   // off again: nothing to take back
+  // the time limit, a fault and a sleep take it back too
+  gBob1Votes.clear();
+  CHECK(t.request(4000, 400, 1).lit && !t.poll(5000).lit && gBob1Votes == both);
+  gBob1Votes.clear();
+  a.r(kPpid, kRegIntRtSts) = 0;
+  CHECK(t.request(6000, 400, 0).lit);
+  CHECK(t.quiesce(6500, Reason::sleep).steps.ok && gBob1Votes == both);
+  t.resume();
+  // a vote that fails: the lamp is tried all the same, and the rest vote still follows
+  gBob1Votes.clear();
+  gBob1Refuses = true;
+  CHECK(t.request(7000, 400, 0).lit && t.request(8000, 0, 0).steps.ok && gBob1Votes == both);
+  gBob1Refuses = false;
+  CHECK(t.request(8500, 0, 0).steps.ok && gBob1Votes == (Votes{kBob1LitMv, kBob1RestMv, kBob1RestMv}));   // tried again
+  // an off that is not confirmed: the lamp may still be lit, so the supply stays until one is
+  gBob1Votes.clear();
+  CHECK(t.request(9000, 400, 0).lit);
+  a.ignoresWrites[uint32_t(kPpid) << 8 | kRegChanEn] = true;
+  CHECK(!t.request(9500, 0, 0).steps.ok && t.needsOff() && gBob1Votes == up);
+  a.ignoresWrites[uint32_t(kPpid) << 8 | kRegChanEn] = false;
+  CHECK(t.poll(10000).steps.ok && !t.needsOff() && gBob1Votes == both);
+}
+
 static void testLevelChange()
 {
   Arbiter a;
@@ -708,6 +786,7 @@ int main()
   testOnOff();
   testFailures();
   testGuard();
+  testSupply();
   testLevelChange();
   testRegisterChanges();
   testGuardRegressions();

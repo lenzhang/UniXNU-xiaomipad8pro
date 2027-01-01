@@ -57,6 +57,9 @@ W-504, behaviour only: in leds-qti-flash.c (MiCode piano-w-oss) those two limits
 W-555, behaviour only: in leds-qti-flash.c (MiCode piano-w-oss) a torch that is on gets another brightness by IRESOLUTION and ITARGET
   alone (qti_flash_led_enable); INT_RT_STS bit 4 is "all ramp up done" (qti_flash_led_irq_handler, which only logs it). Neither that
   driver nor leds-qcom-flash.c has a suspend or resume step, or a wait between the module's enable and the channels'.
+  The stock device tree (vendor_boot.img, sun v2; dtbo.img, piano): the torch channels use 5 mA steps (qcom,ires-ua), BOB1 is
+  PPID 0x1e4 (regulator-ocp-notifier), 3008 to 3960 mV, first vote 3328 mV in mode pass. Values only; no text copied. The vote goes
+  through package/include/PianoRpmhVote.h, the address lookup is package/PianoKeyboard/CmdDb.h (this repository's, BSD-2-Clause-Patent).
 Not read and not used for anything else: any Qualcomm or Xiaomi binary, any Apple binary.
 
 Foreground production port, superseding the historical host-only comparison above:

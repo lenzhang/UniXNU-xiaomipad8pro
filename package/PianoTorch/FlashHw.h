@@ -93,6 +93,13 @@ constexpr unsigned kUbuntuTorchMaxMa = 100;          // led-max-microamp 100000 
 constexpr unsigned kFactoryTorchMaxMa = 400;         // 2 x 200 mA, factory-safe range approved by the owner 2026-11-27
 constexpr unsigned kTorchMinMa = kPianoChannels * kTorchStepUa / 1000;   // 10: one step on each channel
 
+// BOB1's set point (W-555, docs/drivers/torch.md section 5). The module takes the ramp back at its first step when the battery is
+// about 0.75 V or more above it and the lamp is cool. Others keep it at 3484 mV, so a battery from about 4.23 V on left the lamp dark.
+// Lit: the highest value piano's stock device tree allows, 0.52 V under a full battery (4480 mV). Dark again: that tree's first vote.
+constexpr unsigned kBob1MinMv = 3008, kBob1MaxMv = 3960;
+constexpr unsigned kBob1LitMv = 3960, kBob1RestMv = 3328;
+static_assert(kBob1LitMv <= kBob1MaxMv && kBob1RestMv >= kBob1MinMv && kBob1RestMv < kBob1LitMv);
+
 // The two other channels' bits of a register that holds one bit per channel.
 constexpr uint8_t kOtherChannelMask = 0x0f & uint8_t(~kPianoChannelMask);
 
