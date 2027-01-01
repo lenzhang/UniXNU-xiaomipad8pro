@@ -37,6 +37,7 @@
 #include "AudioPins.h"
 #include "AudioPreset.h"
 #include "AudioSha256.h"
+#include "AudioSpkOwn.h"
 #include "AudioSurvey.h"
 #include "AudioTxMacro.h"
 #include "AudioVa.h"
@@ -871,6 +872,8 @@ struct PrivateFile {
 };
 
 PrivateFile gParams, gRe25, gDolby, gNs, gModule;
+PianoFirmware gOwn;      // spk-own.bin (AudioSpkOwn.h), in place of the first three where no pin names them
+bool gOwnWanted;
 AudioCalibration gLate;
 unsigned gStopReader, gReader;
 
@@ -890,9 +893,49 @@ bool loadFile(PrivateFile &f)
   return false;
 }
 
+// The mark of this tablet, from the serial number its bootloader gave (/chosen piano-hw-serial); false where the device tree has none.
+bool audioUnitMark(uint8_t mark[16])
+{
+  IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+  if (!chosen) return false;
+  OSData *value = OSDynamicCast(OSData, chosen->getProperty("piano-hw-serial"));
+  const bool known = value && spk_own_mark(static_cast<const char *>(value->getBytesNoCopy()), value->getLength(), mark);
+  chosen->release();
+  return known;
+}
+
+// The speakers' files of this tablet's own, which the installer took from its HyperOS. What only a new installation can change (no file, a
+// damaged one, another tablet's) also counts as delivered, with the reason in place of the data: the reader does not come back for it, and the
+// speaker keeps the passthrough graph with its lower gain cap. Storage that is not up yet is asked again.
+unsigned loadOwn(AudioSessionOps &ops)
+{
+  if (paused()) return 0;
+  const int rc = piano_fw_read_esp(SPK_OWN_PATH, SPK_OWN_MAX, 0, &gOwn);
+  if (rc == PIANO_FW_NO_ESP || rc == PIANO_FW_READ || rc == PIANO_FW_NO_MEMORY) return 0;
+  gOwnWanted = false;
+  SpkOwn own = {};
+  const char *why = rc == PIANO_FW_NOT_FOUND ? "no speaker tuning and calibration of this tablet on the EFI partition"
+                                             : "this tablet's speaker file cannot be read";
+  uint8_t mark[16];
+  if (rc == PIANO_FW_OK && spk_own_parse(&own, gOwn.data, gOwn.size, audioUnitMark(mark) ? mark : nullptr, &why)) piano_fw_release(&gOwn);
+  ops.spk_params = own.params;
+  ops.spk_params_bytes = own.params_bytes;
+  ops.spk_re25 = own.re25;
+  ops.spk_re25_bytes = own.re25_bytes;
+  ops.spk_why = own.params ? nullptr : why;
+  ops.spk_dolby = own.dolby;
+  ops.spk_dolby_bytes = own.dolby_bytes;
+  ops.spk_dolby_why = own.dolby ? nullptr : own.params ? "no Dolby tuning in this tablet's speaker file" : why;
+  piano_audio_log("calibration: %s", own.params ? own.dolby ? "this tablet's own speaker tuning, Re25 and Dolby" :
+                  "this tablet's own speaker tuning and Re25" : why);
+  return AudioProtectionFiles | AudioDolbyFile;
+}
+
 unsigned loadPrivate(AudioSessionOps &ops, unsigned missing)
 {
-  unsigned done = 0;
+  unsigned done = gOwnWanted ? loadOwn(ops) : 0;
+  missing &= ~done;
+  if (gOwnWanted) missing &= ~(AudioProtectionFiles | AudioDolbyFile);
   if (missing & AudioProtectionFiles) {
     const bool params = loadFile(gParams);
     const bool re25 = loadFile(gRe25);
@@ -939,6 +982,7 @@ void calibrationSetup(AudioSessionOps &ops)
     gLate.missing |= AudioProtectionFiles;
     ops.spk_why = "waiting for matching tuning and Re25";
   } else ops.spk_why = "speaker protection needs this unit's tuning and Re25 pins";
+  gOwnWanted = !gParams.pin.size && !gRe25.pin.size;   // every published build: the files of a private one are named by their pins
 
   audioUnitPin("piano-spk-dolby-pin", "PianoAudio/spk-dolby.bin", 0, gDolby.pin);
 #if PIANO_AUDIO_DOLBY_FILE
@@ -948,6 +992,10 @@ void calibrationSetup(AudioSessionOps &ops)
     gLate.missing |= AudioDolbyFile;
     ops.spk_dolby_why = "waiting for matching MIPLAY data";
   } else ops.spk_dolby_why = "no MIPLAY pin in this unit pack";
+  if (gOwnWanted) {
+    gLate.missing |= AudioProtectionFiles | AudioDolbyFile;
+    ops.spk_why = ops.spk_dolby_why = "waiting for the EFI partition";
+  }
 
 #if PIANO_AUDIO_MIC_NS_FILE
   if (gArgs.level >= 10) {
@@ -994,7 +1042,7 @@ void readMissing()
     }
   }
   gLate.delivered |= loadPrivate(gLate.files, gLate.missing);
-  if (gLate.delivered) piano_audio_log("calibration: loaded late %#x (1 FS19xx, 2 protection/Re25, 4 Dolby, 8 PMNS, 16 PD)", gLate.delivered);
+  if (gLate.delivered) piano_audio_log("calibration: settled late %#x (1 FS19xx, 2 protection/Re25, 4 Dolby, 8 PMNS, 16 PD)", gLate.delivered);
 }
 
 void calibrationReader(void *, wait_result_t)
@@ -1044,6 +1092,7 @@ void calibrationTeardown()
   piano_fw_release(&gParams.fw);
   piano_fw_release(&gRe25.fw);
   piano_fw_release(&gDolby.fw);
+  piano_fw_release(&gOwn);
   piano_fw_release(&gNs.fw);
   // The FastRPC listener can still be serving gModule after audio teardown.
 }

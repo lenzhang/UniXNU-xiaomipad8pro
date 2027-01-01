@@ -117,6 +117,9 @@ for test in amp_bus_host duplex_timing_model_host audio_glink_spkprot_stress_hos
   "$build_dir/$test"
 done
 
+# The private files that come late, and the speaker file of the tablet's own (AudioSpkOwn.h).
+bash "$P/tests/lateaudio_host.sh"
+
 # Match build-esp.py's FAT32 image with 4096-byte sectors, one per cluster.
 "${C[@]}" -I "$P/../PianoPower" "$P/tests/preset_host.c" "$P/AudioPreset.c" "${amps[@]}" "$P/../PianoPower/FatVolume.c" -o "$build_dir/preset_host"
 if command -v mformat >/dev/null && command -v mmd >/dev/null && command -v mcopy >/dev/null; then

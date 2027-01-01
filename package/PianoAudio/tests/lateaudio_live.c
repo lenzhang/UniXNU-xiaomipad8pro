@@ -205,6 +205,41 @@ static void external_module(uint32_t t)
     }
 }
 
+// Storage answers, and has no data for this tablet: the reason is kept, nothing is read again, and the speaker plays on the passthrough
+// graph under its lower cap for as long as it is asked to, whatever gain is requested.
+static void nothing(uint32_t t)
+{
+    play(1, 0);
+    if (!stage && t >= 2500) {
+        check_output(15, 0, 0);
+        late.files.spk_why = late.files.spk_dolby_why = "nothing of this tablet";
+        late.delivered = AudioProtectionFiles | AudioDolbyFile;
+        __atomic_store_n(&late.state, AudioDelivered, __ATOMIC_RELEASE);
+        w.out_running = 1;
+        w.wake = 1;
+        stage++;
+    }
+    if (stage == 1 && t >= 6000) {
+        device(0, 0);
+        w.sound_on = 0;
+        stage++;
+    }
+    if (stage == 2 && t < 9000) {device(0, 0); w.sound_on = 0;}
+    if (stage == 2 && t >= 12000) {
+        check_output(15, 0, 0);
+        CHECK(live.spk_starts == 2 && !live.prot_starts && !live.mip_starts && !live.prot_ready && !live.mip_ready);
+        CHECK(!strcmp(live.prot_why, "nothing of this tablet") && !strcmp(live.mip_why, "nothing of this tablet"));
+        tries = loads;
+        CHECK(!audio_live_gain_select(&sh, FS19XX_GAIN_CAP_PROTECTED));
+        stage++;
+    }
+    if (stage == 3 && t >= 140000) {
+        check_output(15, 0, 0);
+        CHECK(loads == tries && !live.ops.late);
+        stage++;
+    }
+}
+
 static void exercise(unsigned end, void (*hook)(uint32_t), unsigned expected)
 {
     const struct Scenario sc = {10, 243, 1, 600, end, AudioPortsUbuntu, 1, hook};
@@ -227,6 +262,8 @@ int main(void)
     exercise(41000, duplex, 6);
     setup(AudioProtectionFiles | AudioNsFile);
     exercise(4000, external_module, 3);
+    setup(AudioProtectionFiles | AudioDolbyFile);
+    exercise(141000, nothing, 4);
     printf("PASS lateaudio live: %u checks\n", checks);
     return 0;
 }

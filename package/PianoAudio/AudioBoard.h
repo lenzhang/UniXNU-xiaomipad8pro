@@ -22,9 +22,9 @@ static inline void audio_board_refresh(AudioLive *l, int input)
   if (l->spk_state == LiveDown && !l->amp_transition.phase && !l->amps->started) {
     audio_calibration_attach(c, l->amps);
     if (c->pending & AudioProtectionFiles) {
-      const char *why = 0;
+      const char *why = f->spk_why;   // the loader's, when it has no data to give
       if (l->spk && !l->prot_ready) {
-        const int ok = !spk_params_parse(&l->spk->prot, f->spk_params, f->spk_params_bytes, &why) &&
+        const int ok = f->spk_params && !spk_params_parse(&l->spk->prot, f->spk_params, f->spk_params_bytes, &why) &&
                        !spk_re25_parse(&l->spk->prot, f->spk_re25, f->spk_re25_bytes, &why);
         __atomic_store_n(&l->prot_why, why, __ATOMIC_RELEASE);
         __atomic_store_n(&l->prot_ready, ok, __ATOMIC_RELEASE);
@@ -32,9 +32,9 @@ static inline void audio_board_refresh(AudioLive *l, int input)
       c->pending &= ~AudioProtectionFiles;
     }
     if (c->pending & AudioDolbyFile) {
-      const char *why = 0;
+      const char *why = f->spk_dolby_why;
       if (l->spk && !l->mip_ready) {
-        const int ok = !spk_mip_parse(&l->spk->mip, f->spk_dolby, f->spk_dolby_bytes, &why);
+        const int ok = f->spk_dolby && !spk_mip_parse(&l->spk->mip, f->spk_dolby, f->spk_dolby_bytes, &why);
         __atomic_store_n(&l->mip_why, why, __ATOMIC_RELEASE);
         __atomic_store_n(&l->mip_ready, ok, __ATOMIC_RELEASE);
       }
