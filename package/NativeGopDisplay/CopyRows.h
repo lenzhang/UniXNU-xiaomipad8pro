@@ -47,16 +47,18 @@ struct Schedule {
     }
 
     // A failed start leaves the band assignment with the caller. Join before
-    // reading results or releasing any sources and work items.
+    // reading results or releasing any sources and work items. apart: the caller's own bands are started, too, as it has something
+    // else to do meanwhile.
     template <class Start, class Copy, class Join>
-    void runWorkers(Start start, Copy copy, Join join) const
+    void runWorkers(Start start, Copy copy, Join join, bool apart = false) const
     {
         if (!workers)
             return;
-        for (unsigned i = 1; i < workers; ++i)
+        for (unsigned i = apart ? 0 : 1; i < workers; ++i)
             if (!start(i))
                 copy(i);
-        copy(0);
+        if (!apart)
+            copy(0);
         join();
     }
 };

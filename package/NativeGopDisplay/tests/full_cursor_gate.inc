@@ -228,7 +228,7 @@ static void movesDuringAcquire()
   assert(d.completeInFlight() && d.completed.back() == 38 && d.state.flight.empty());
 }
 
-// The bands of a frame read its glyph while the pointer goes on. All of it is one write for a shot.
+// The copy thread looks at the pointer while other threads copy the frame's rows. All of it is one write for a shot.
 static void movesDuringComposition()
 {
   Scene s;
@@ -244,21 +244,21 @@ static void movesDuringComposition()
   d.fTimedVblankStamp = now.absolute;
   d.fRelbufInfoLatch = 77;
   d.fCapture.beginWrite();   // the copy thread's, around the job: the fixture stops a second one inside
-  pointer.begin(true);
+  pointer.active = true;
+  uint64_t at = 0;
   for (unsigned id = 2; id <= 40; ++id) {
     auto move = s.move(id, 1200 + int(id) * 40);
     d.submit(move, true);
     d.drainSwaps_gated(0);
-    if (!pointer.at) d.cursorWaitSlice(pointer.at);
-    assert(pointer.at > now.absolute && !pointer.due(now.absolute));
-    now = {pointer.at, pointer.at};
-    assert(pointer.due(now.absolute));
-    d.cursorWaitSlice(pointer.at);
+    if (!at) d.cursorWaitSlice(at);
+    assert(at > now.absolute);
+    now = {at, at};
+    d.cursorWaitSlice(at);
     assert(d.completeInFlight() && d.completed.back() == id && d.state.current.x1 == move.destination[3].x);
     assert(d.fCapture.active && d.fRelbufInfoLatch == 77 && d.state.current.overlay == &s.glyph && pointer.moves == id - 1);
     assert(d.state.isOutstanding(1));
   }
-  // Another picture would let go of the glyph the bands read. It waits, ready or not, and the frame's own job keeps it.
+  // To read another picture can cost the bands the mapping they read. It waits, ready or not, and the frame's own job keeps its glyph.
   IOSurface replacement{64, 64};
   auto change = s.move(41);
   change.surface[3] = &replacement;
@@ -294,7 +294,7 @@ static void refusedDuringComposition()
     d.submit(move, true);
     d.drainSwaps_gated(0);
     const int x = d.state.current.x1;
-    pointer.begin(true);
+    pointer.active = true;
     d.fRelbufInfoLatch = 77;
     d.fCapture.beginWrite();
     if (test == 0) d.latch = false;
@@ -305,20 +305,6 @@ static void refusedDuringComposition()
     assert(!d.completeInFlight() && d.fSlot.busy && d.state.current.x1 == x && !pointer.moves && !d.presented);
     assert(d.fCapture.active && d.fRelbufInfoLatch == 77 && !d.lock.held);
   }
-  // Looks end at the limit, and for good once there is no plane to move.
-  ComposeCursor p;
-  p.begin(true);
-  assert(p.due(0));
-  p.at = 10;
-  p.looked(true, 5, 8);
-  assert(p.active && !p.due(9) && p.due(10));
-  p.looked(true, 4, 8);
-  assert(p.at == ComposeCursor::kNever && !p.due(UINT64_MAX - 1));
-  p.begin(true);
-  p.looked(false, 0, 8);
-  assert(p.at == ComposeCursor::kNever);
-  p.begin(false);
-  assert(!p.due(1));
 }
 
 int main()

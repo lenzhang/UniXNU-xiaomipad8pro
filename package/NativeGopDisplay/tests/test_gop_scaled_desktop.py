@@ -21,8 +21,7 @@ METHODS = ['bool NativeGopDisplay::runJob(', 'NativeGopDisplay::ScaledResult Nat
            'bool __attribute__((noinline)) NativeGopDisplay::restoreScaled(', 'bool NativeGopDisplay::drawJob(',
            'bool NativeGopDisplay::finishDraw(', 'bool NativeGopDisplay::runNativeRecovery(',
            'void NativeGopDisplay::composeBands(', 'void NativeGopDisplay::copyBandThreadMain(', 'bool NativeGopDisplay::compose(',
-           'void __attribute__((noinline)) NativeGopDisplay::pollComposeCursor(',
-           'gopdirect::ShadowResult __attribute__((noinline)) NativeGopDisplay::redrawMovedCursor(']
+           'void __attribute__((noinline)) NativeGopDisplay::joinBands(']
 OPTIONAL = ['bool __attribute__((noinline)) NativeGopDisplay::flipOnceWhole(']
 parser = ArgumentParser(description=__doc__)
 parser.add_argument('--driver', type=Path, default=TESTS.parent / 'NativeGopDisplay.cpp', help='read NativeGopDisplay.cpp from this file')

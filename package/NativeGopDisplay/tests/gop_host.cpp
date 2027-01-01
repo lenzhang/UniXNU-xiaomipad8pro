@@ -25,6 +25,7 @@
 //     0x04444444, 24 Hz 0x0aaaaaaa), 120 Hz min = max = 0x02222222 and 8333333 ns, the accepted range, and the VBL tick's absolute
 //     deadlines (phase kept across mid-period re-arms, missed ticks skipped without a burst, a fresh grid after a long stall).
 //   c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -I.. gop_host.cpp -o /tmp/gop_host && /tmp/gop_host
+#include <bit>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -302,7 +303,8 @@ static void testParallelRows()
   for (uint32_t y = 0; y < height; y++)
     composeRow(serial.data() + size_t(y) * width, scratch.data(), int32_t(y), 0, int32_t(width), &baseRows, &cursorRows, overlay, on,
                tables);
-  auto copyPlan = [&](const gopcopy::Schedule &schedule, std::vector<unsigned> &visits, unsigned failedStarts = 0) {
+  auto copyPlan = [&](const gopcopy::Schedule &schedule, std::vector<unsigned> &visits, unsigned failedStarts = 0,
+                      bool apart = false) {
     auto copyWorker = [&](unsigned i, std::vector<uint32_t> &line, std::vector<uint8_t> &workerScratch) {
       CHECK(schedule.copyWorker(i, [&](const Rect &band) {
         for (int32_t y = band.y; y < band.bottom(); y++) {
@@ -332,7 +334,10 @@ static void testParallelRows()
         std::vector<uint8_t> workerScratch(width * 8);
         copyWorker(*i, line, workerScratch);
       }
-    });
+      // apart: the caller has only the bands that could not be started, and joins for every other one.
+      const unsigned all = (1u << schedule.workers) - 1, failed = failedStarts & all;
+      CHECK(pending.size() == size_t(std::popcount(all & ~failed & ~(apart ? 0u : 1u))));
+    }, apart);
   };
   Plan full;
   addRect(full, whole);
@@ -344,6 +349,13 @@ static void testParallelRows()
     copyPlan(schedule, visits);
     CHECK(sliced == serial);
     CHECK(std::all_of(visits.begin(), visits.end(), [](unsigned n) { return n == 1; }));
+    for (unsigned failedStarts : {0u, 1u, 0x2au, ~0u}) {
+      std::fill(sliced.begin(), sliced.end(), 0xdeadbeefu);
+      std::fill(visits.begin(), visits.end(), 0);
+      copyPlan(schedule, visits, failedStarts, true);
+      CHECK(sliced == serial);
+      CHECK(std::all_of(visits.begin(), visits.end(), [](unsigned n) { return n == 1; }));
+    }
   }
 
   // The production sampler runs after all row bands join and reads complete scanout rows.
