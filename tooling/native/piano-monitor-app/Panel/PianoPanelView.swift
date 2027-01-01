@@ -153,8 +153,12 @@ struct PianoPanelView: View {
   private var rateState: String {
     if store.refreshWish != nil { return PianoL10n.s(en: "Changing…", zh: "正在切换…") }
     if let problem = store.refreshProblem { return problem }
-    if store.loweredForPen { return PianoL10n.s(en: "120 Hz while the pen is in use", zh: "用触控笔时为 120 Hz") }
-    return String(format: "%.0f Hz", store.measuredRefreshHz)
+    let now = String(format: "%.0f Hz", store.measuredRefreshHz)
+    switch store.rateLowered {
+    case .pen: return PianoL10n.s(en: "\(now) while the pen is in use", zh: "用触控笔时为 \(now)")
+    case .size: return PianoL10n.s(en: "\(now) at this display size", zh: "当前显示大小下为 \(now)")
+    case nil: return now
+    }
   }
 
   private var torch: some View {

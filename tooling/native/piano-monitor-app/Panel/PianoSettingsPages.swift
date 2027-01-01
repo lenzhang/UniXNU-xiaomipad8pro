@@ -63,9 +63,15 @@ struct PianoDisplayPage: View {
         PianoChoiceRow(id: "settings.rate.\(p.rawValue)", title: "\(p.rawValue) Hz", note: p.plainNote, chosen: store.refreshPreset == p) { store.selectRefreshPreset(p) }
       }
     }
-    if store.loweredForPen {
+    switch store.rateLowered {
+    case .pen:
       PianoNote(text: PianoL10n.s(en: "120 Hz while the pen is in use: at 144 Hz the screen does not find it. 144 Hz comes back when the pen is put away",
                                   zh: "用触控笔时为 120 Hz：144 Hz 下屏幕感应不到笔。把笔收好后恢复 144 Hz"))
+    case .size:
+      let now = Int(store.measuredRefreshHz.rounded()), chosen = store.refreshPreset.rawValue
+      PianoNote(text: PianoL10n.s(en: "\(now) Hz at this display size: it has too many pixels for \(chosen) Hz. \(chosen) Hz comes back when you choose a size with less space",
+                                  zh: "当前显示大小下为 \(now) Hz：像素太多，跑不到 \(chosen) Hz。改选空间小一些的显示大小后恢复 \(chosen) Hz"))
+    case nil: EmptyView()
     }
     if let problem = store.refreshProblem { PianoNote(text: problem, symbol: "exclamationmark.triangle.fill", color: PianoPanelColor.warning) }
     PianoGroup {

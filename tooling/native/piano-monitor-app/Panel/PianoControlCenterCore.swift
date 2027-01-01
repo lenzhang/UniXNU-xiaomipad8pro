@@ -606,6 +606,16 @@ public struct PianoDisplayModeCandidate: Equatable, Sendable {
   }
 }
 
+/// Why the panel runs at less than the rate chosen: the desktop's size, which the display core cannot scale that often, or the pen.
+public enum PianoRateReason: Equatable, Sendable {
+  case size, pen
+}
+
+public struct PianoLoweredRate: Equatable, Sendable {
+  public let chosen: PianoRefreshPreset
+  public let reason: PianoRateReason
+}
+
 public enum PianoProMotionCore {
   public static func nearestPreset(forRefreshHz hz: Double) -> PianoRefreshPreset {
     if hz <= 0 { return .balanced120 }
@@ -615,9 +625,13 @@ public enum PianoProMotionCore {
     return .max144
   }
 
-  /// The rate chosen, when the pen alone is why the panel runs at 120 Hz.
-  public static func rateBeforePen(inUse: Bool, measuredHz: Double, chosenHz: Int?) -> PianoRefreshPreset? {
-    inUse && chosenHz == PianoRefreshPreset.max144.rawValue && nearestPreset(forRefreshHz: measuredHz) == .balanced120 ? .max144 : nil
+  /// The rate chosen and what keeps the panel below it, as piano-panel-rate decides it. mostRows: what the driver scales at the rate
+  /// chosen (nil: it does not say). The size comes first: with the pen put away it would still hold.
+  public static func lowered(measuredHz: Double, chosenHz: Int?, rows: Int, mostRows: Double?, penInUse: Bool) -> PianoLoweredRate? {
+    let measured = nearestPreset(forRefreshHz: measuredHz)
+    guard let chosen = chosenHz.flatMap(PianoRefreshPreset.init), chosen.rawValue > measured.rawValue else { return nil }
+    if let mostRows, Double(rows) > mostRows { return PianoLoweredRate(chosen: chosen, reason: .size) }
+    return penInUse && chosen == .max144 && measured == .balanced120 ? PianoLoweredRate(chosen: chosen, reason: .pen) : nil
   }
 
   /// The rates a button may stand for: those macOS has at the current size.
@@ -736,11 +750,16 @@ public enum PianoProMotionBridge {
 
   private static let rateAgent = "com.unixnu.piano-panel-rate" as CFString, chosenRate = "PreferredRefreshRate" as CFString
 
-  /// The user's rate while piano-panel-rate has the panel at 120 Hz for the pen, which the touch screen does not find at 144 Hz; else nil.
-  public static func rateBeforePen(measuredHz: Double) -> PianoRefreshPreset? {
+  /// The user's rate while piano-panel-rate has the panel at a lower one, and why; else nil.
+  public static func lowered(measuredHz: Double) -> PianoLoweredRate? {
     CFPreferencesAppSynchronize(rateAgent)
     let chosen = CFPreferencesCopyAppValue(chosenRate, rateAgent) as? Int
-    return PianoProMotionCore.rateBeforePen(inUse: driverNumber("PianoTouch", "PianoPenInUse") == 1, measuredHz: measuredHz, chosenHz: chosen)
+    let mode = CGDisplayCopyDisplayMode(resolveBuiltinDisplayID())
+    return PianoProMotionCore.lowered(
+      measuredHz: measuredHz, chosenHz: chosen,
+      rows: mode.map { min($0.pixelWidth, $0.pixelHeight) } ?? 0,   // a turned display swaps them
+      mostRows: chosen.flatMap { driverNumber("PianoDpu", "piano-dpu-scale-rows-\($0)") },
+      penInUse: driverNumber("PianoTouch", "PianoPenInUse") == 1)
   }
 
   /// Asks macOS for the rate at the current size. macOS keeps the choice and piano-panel-rate notes it for displays not met before, as
@@ -750,7 +769,7 @@ public enum PianoProMotionBridge {
     guard let (panel, cur, modes, candidates) = modesOfPanel() else {
       return false
     }
-    let lowered = rateBeforePen(measuredHz: cur.refreshRate) != nil
+    let lowered = lowered(measuredHz: cur.refreshRate) != nil
     if !lowered, abs(cur.refreshRate - Double(preset.rawValue)) < 1.0 { return true }
     guard let idx = PianoProMotionCore.selectModeIndex(
       candidates: candidates,

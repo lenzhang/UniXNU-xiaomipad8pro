@@ -66,7 +66,7 @@ final class Host: NSObject, @preconcurrency PianoPanelHost {
 @MainActor
 final class Tablet {
   var touch = PianoTouchMode.direct, touchAnswers = true
-  var osk = PianoOskLayoutMode.docked, rotate = true, hz = 120.0, refuses: Int?, wanted = 120, penInUse = false
+  var osk = PianoOskLayoutMode.docked, rotate = true, hz = 120.0, refuses: Int?, wanted = 120, penInUse = false, largest = false
   var settings = PowerSettingsSnapshot(ok: true, kernelOk: true)
   var sample = Sample(), power = ErhaiPowerSample(), thermal = ProcessInfo.ThermalState.nominal
   var lock: [String: Any] = ["authdbEnabled": false, "pinEnabled": false, "patternEnabled": false]
@@ -112,7 +112,9 @@ final class Tablet {
     store.readAutoRotate = { [unowned self] in rotate }
     store.writeAutoRotate = { [unowned self] in rotate = $0 }
     store.readRate = { [unowned self] _ in hz }
-    store.readRateBeforePen = { [unowned self] hz in penInUse && hz == 120 ? .max144 : nil }
+    store.readLowered = { [unowned self] hz in
+      PianoProMotionCore.lowered(measuredHz: hz, chosenHz: 144, rows: largest ? 2403 : 2136, mostRows: 2307, penInUse: penInUse)
+    }
     store.readRates = { [.power60, .smooth90, .balanced120, .max144] }
     store.applyRate = { [unowned self] p in wanted = p.rawValue; if refuses != p.rawValue { hz = Double(p.rawValue) }; return true }
     store.rateRefused = { [unowned self] p in refuses == p.rawValue }
@@ -319,7 +321,24 @@ struct PanelUITests {
     (t.hz, t.penInUse) = (144, false)
     store.refreshLocalControls()
     s.settle()
-    check(s.node("tile.rate").label.contains("144 Hz") && !store.loweredForPen, "the pen is put away: " + s.node("tile.rate").label)
+    check(s.node("tile.rate").label.contains("144 Hz") && store.rateLowered == nil, "the pen is put away: " + s.node("tile.rate").label)
+    // The largest size has it at 120: the tile never says 144, and says the size, with the pen in use too
+    for pen in [false, true] {
+      (t.hz, t.largest, t.penInUse) = (120, true, pen)
+      store.refreshLocalControls()
+      s.settle()
+      let says = s.node("tile.rate").label
+      check(says.contains("当前显示大小下为 120 Hz") && !says.contains("144") && store.refreshPreset == .max144, "the size: " + says)
+    }
+    s.press("tile.rate")
+    t.wanted = 0
+    s.press("rate.144")
+    s.settle(0.2)
+    check(t.wanted == 0 && t.hz == 120, "the size: 144 is chosen already")
+    (t.hz, t.largest, t.penInUse) = (144, false, false)
+    store.refreshLocalControls()
+    s.settle()
+    check(s.node("tile.rate").label.contains("144 Hz") && store.rateLowered == nil, "another size: " + s.node("tile.rate").label)
 
     // The other tiles; the panel stays open for all of them
     s.press("tile.autoRotate")
@@ -401,6 +420,13 @@ struct PanelUITests {
     t.store.toggleTorch()
     s.press("torch.200"); check(t.store.torchLevelMa == 200 && s.node("torch.200").on, "a light that is on follows the level")
     s.press("settings.rate.90"); s.settle(0.2); check(t.hz == 90 && s.node("settings.rate.90").on, "rate row")
+    // Why the panel runs at 120: the size before the pen, and nothing once neither holds
+    for (largest, pen, says) in [(true, true, "当前显示大小下为 120 Hz"), (false, true, "用触控笔时为 120 Hz"), (false, false, "")] {
+      (t.hz, t.largest, t.penInUse) = (120, largest, pen)
+      t.store.refreshLocalControls(); s.settle()
+      let notes = s.nodes().map { ($0.element.accessibilityValue() as? String) ?? $0.label }.filter { $0.contains("下为 120 Hz") || $0.contains("时为 120 Hz") }
+      check(says.isEmpty ? notes.isEmpty && s.node("settings.rate.120").on : notes.count == 1 && notes[0].hasPrefix(says) && s.node("settings.rate.144").on, "why 120: \(notes)")
+    }
     page.section = .energy; s.settle()
     var copied = ""
     page.copy = { copied = $0 }
@@ -707,6 +733,11 @@ struct Pictures {
       t.sample.skinMC = 45400; t.sample.clusters[1].limitMhz = 2400
       panel(t, "panel-hot-battery-refused-\(l)")
       panel(t, "panel-hot-dark-\(l)", dark)
+
+      t = Tablet()
+      t.largest = true; t.store.refreshLocalControls()
+      panel(t, "panel-size-\(l)")
+      section(t, .display); window(t, "settings-display-size-\(l)")
 
       t = Tablet()
       for i in 0..<60 {   // five minutes of history

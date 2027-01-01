@@ -183,11 +183,19 @@ struct OnboardingAndControlCenterTests {
     precondition(PianoProMotionCore.nearestPreset(forRefreshHz: 90.02) == .smooth90)
     precondition(PianoProMotionCore.nearestPreset(forRefreshHz: 119.98) == .balanced120)
     precondition(PianoProMotionCore.nearestPreset(forRefreshHz: 144.0) == .max144)
-    // The pen alone is why a panel set to 144 runs at 120
-    precondition(PianoProMotionCore.rateBeforePen(inUse: true, measuredHz: 119.98, chosenHz: 144) == .max144)
-    for (inUse, hz, chosen) in [(false, 119.98, 144), (true, 119.98, 120), (true, 119.98, nil), (true, 143.9, 144), (true, 60.0, 144)] as [(Bool, Double, Int?)] {
-      precondition(PianoProMotionCore.rateBeforePen(inUse: inUse, measuredHz: hz, chosenHz: chosen) == nil)
+    // Why a panel runs at less than the rate chosen: the pen, the size (2307 rows at 144 Hz, 2403 at "More Space"), or neither
+    func why(_ hz: Double, _ chosen: Int?, _ rows: Int = 2136, _ most: Double? = 2307, pen: Bool = false) -> PianoRateReason? {
+      let l = PianoProMotionCore.lowered(measuredHz: hz, chosenHz: chosen, rows: rows, mostRows: most, penInUse: pen)
+      precondition(l == nil || l?.chosen.rawValue == chosen)
+      return l?.reason
     }
+    precondition(why(119.98, 144, pen: true) == .pen && why(119.98, 144, 2136, nil, pen: true) == .pen)
+    for (inUse, hz, chosen) in [(false, 119.98, 144), (true, 119.98, 120), (true, 119.98, nil), (true, 143.9, 144), (true, 60.0, 144), (true, 119.98, 75)] as [(Bool, Double, Int?)] {
+      precondition(why(hz, chosen, pen: inUse) == nil)
+    }
+    precondition(why(119.98, 144, 2403) == .size && why(119.98, 144, 2403, pen: true) == .size && why(90, 120, 2403, 2300) == .size)
+    precondition(why(119.98, 144, 2307) == nil && why(119.98, 144, 2308) == .size)
+    precondition(why(143.9, 144, 2403) == nil && why(119.98, 120, 2403) == nil && why(119.98, nil, 2403) == nil && why(119.98, 144, 2403, nil) == nil)
 
     let modes: [PianoDisplayModeCandidate] = [
       // 1600x1068 HiDPI (2.0x of 3200x2136)
