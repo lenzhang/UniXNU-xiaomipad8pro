@@ -805,6 +805,7 @@ static void madv()
   };
   const auto resetAll = [&]() {
     p.reset();
+    p.endpoint.forgetHost();   // the daemon closed its file
     c = Ctl{};
     p.endpoint.setMadvEnabled(true);
     p.endpoint.setNowMs(t);
@@ -828,6 +829,14 @@ static void madv()
   CHECK(data(b, 6u) == 0u);
   serve();
   CHECK(c.starts == starts6);
+
+  // A system sleep turns the controller off and keeps the daemon's file open: the daemon goes on with the instance numbers it has
+  // and creates none again. What was on air is on air again with no host command, and every number is still known.
+  p.reset();
+  c = Ctl{};
+  tick(50u);
+  CHECK(c.on && c.air[5] == 6u && c.airInt == 0x30u && c.haveAddr && c.starts == 1u);
+  CHECK(params(b, 0x30u, 3u) == 0u && data(a, 9u) == 0u && data(d, 3u) == 0u && c.starts == 1u);
 
   // Two instances take turns; both intervals fit a dwell.
   CHECK(params(a, 0x122u, 0u) == 0u && data(a, 9u) == 0u && enable(a, 1u) == 0u);

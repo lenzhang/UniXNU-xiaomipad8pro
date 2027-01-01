@@ -21,8 +21,9 @@ namespace pianobt {
 
 class StockH4 {
  public:
-  // A cold controller. What it said about itself (LE features, codecs) and the host's random address stay: over a system sleep the
-  // host keeps its file and does not ask or set them again (BtHostConfig.h).
+  // A cold controller. What it said about itself (LE features, codecs), the host's random address and its advertising instances
+  // stay: over a system sleep the host keeps its file and does not ask or set them again (BtHostConfig.h). An instance that was
+  // enabled goes on air again. Without them the daemon got 0x12 for every instance it still knew and tried again without a pause.
   // Keep this object next to the UART staging area, outside the kernel stack and OSObject.
   void reset()
   {
@@ -30,6 +31,8 @@ class StockH4 {
     header_ = buffered_ = delivered_ = payload_ = local_ = 0;
     restart();
   }
+  // The daemon closed its file, or the file was retired: its instances must not reach the next one.
+  void forgetHost() { for (auto &in : madv_) in = MadvInst{}; }
   // Six random bytes for the address of a scan that starts before the host has set one.
   void seed(const uint8_t *bytes)
   {
@@ -762,9 +765,8 @@ class StockH4 {
       madvHostAdv_ = false;
     }
   }
-  void madvReset()
+  void madvReset()   // the controller's side: nothing is on air
   {
-    for (auto &in : madv_) in = MadvInst{};
     madvCur_ = 0;
     madvOnAir_ = madvHostAdv_ = madvSlowNonconn_ = false;
     madvRetryMs_ = madvStepMs_ = madvSwitchMs_ = 0;
@@ -907,6 +909,7 @@ class StockH4 {
     if (complete && !status) {
       switch (op) {
       case 0x0c03:
+        forgetHost();
         restart();
         addressKnown_ = false;
         return;

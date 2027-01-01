@@ -1029,6 +1029,7 @@ class PianoBluetooth : public IOService {
   void transportResult();
   void replayHost(unsigned commandMs);
   void resetTransportStream();
+  void forgetHost();
   bool stopController(PowerOff reason);
   int flushRx();
   void transportFault(int error);
@@ -1281,7 +1282,7 @@ int PianoBluetooth::transportPower(void *context, bool enabled)
   PianoBluetooth *self = static_cast<PianoBluetooth *>(context);
   IOLockLock(self->fLock);
   if (!enabled) {
-    self->fHostConfig.clear();
+    self->forgetHost();
     // A PM transition may have acquired fLock while the TTY was closing.
     const bool stopped = self->fSuspended
         ? !gB.power.touched && !gB.power.railsHeld && !gB.uart.added
@@ -1317,6 +1318,13 @@ size_t gSplitHave = 0;
 // The TX bytes after the synchronous set-up filter (a converted command is longer than the host's) and ch6 LE scan clamp.
 uint8_t gTransportTxOut[H4SyncEnhancer::outCap(sizeof gTransportTx)];
 uint8_t gTransportTxClamp[H4LeScanClamp::outCap(sizeof gTransportTxOut)];
+}
+
+// What a daemon set up and expects to find again after a sleep: gone with its file.
+void PianoBluetooth::forgetHost()
+{
+  fHostConfig.clear();
+  gStock.forgetHost();
 }
 
 void PianoBluetooth::resetTransportStream()
@@ -1610,7 +1618,7 @@ void PianoBluetooth::transportFault(int error)
     case Fault::none: break;
     }
   }
-  fHostConfig.clear();   // the retired file's configuration must not reach a fresh open
+  forgetHost();   // the retired file's configuration must not reach a fresh open
   const bool stopped = stopController(PowerOff::runtime);
   fBootError = EIO;
   setProperty("piano-bt-state", stopped ? "transport fault: off until the next open" : "transport fault: teardown incomplete");
@@ -1914,7 +1922,7 @@ void PianoBluetooth::levels(int firmwareStatus)
   if (!rc) stage(int32_t(level * 100 + 99), "the ladder reached its level");
   fBootError = !rc && level == 4 && gB.setup.step == kStepLocalVersion ? 0 : EIO;
   if (fTransport) {
-    if (!qbt_transport_attached()) fHostConfig.clear();
+    if (!qbt_transport_attached()) forgetHost();
     if (!fBootError) replayHost(o.setup.commandMs);   // a wake climb: the host's configuration before its held writes
     if (fBootError) safeOff(gB, gHw, bringupOptions(4, false));
     transportResult();
