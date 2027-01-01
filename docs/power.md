@@ -58,7 +58,7 @@ and driver state at the time.
 | CPU DVFS + thermal | the cores no longer at the clocks UEFI left; the Balanced caps | PianoThermal | merged, needs-boot | `drivers/thermal.md` |
 | **CPU idle states** (here, §2) | idle cores in C4 retention instead of WFI clock gating, a cluster in CL5, the CPU subsystem in SS3: 0.1-0.3 W at idle with eight cores | k27 0061 | built | this page |
 | **Suspend-to-idle** (here, §3) | no thread runs, no poll fires; CPUs parked in their deepest state; every driver taken to its off state | k27 0062 + every driver (§4) | built | this page |
-| RPMh votes dropped → CX collapse, DDR self-refresh | the floor of a suspended SoC: from hundreds of mW (rails at active votes) to tens (Ubuntu since v0.8.0) | every driver (§4), then a kernel RSC flush | the GPU's votes and the LLCC island built (PianoA830); the other drivers' kOff and the SLEEP set not started | §3.6, §4 |
+| RPMh votes dropped → CX collapse, DDR self-refresh | the floor of a suspended SoC: from hundreds of mW (rails at active votes) to tens (Ubuntu since v0.8.0) | every driver (§4), then a kernel RSC flush | votes, sleep and wake sets built (0205), the system state asked for since 0228; not run on a tablet | §3.6, §3.8 |
 | Charging control | not a saving: the battery has to fill | PianoPower | level 2 in progress | `drivers/charging.md` |
 | Panel sleep (DCS), zero-copy scanout, 60/120 Hz | the panel and the CPU copy (~39 ms a frame) | display work (B1) | design | `BACKLOG-hardware.md` |
 
@@ -244,10 +244,12 @@ Fixes and defaults:
   level write is preserved. CPU readiness polling and the prime-only exception end here. OSI needs
   FEATURES bit 0 and SET_SUSPEND_MODE support. A refusal or `piano-cpuidle-pc=1` leaves platform coordination.
   Both clusters may report P. MPIDR selects 560/129 µs or 686/130 µs minimum residency/exit (see §2.1).
-- **The first cluster stays in WFI (0196, 2026-12-27).** cpu0-5 never enter a PSCI state, awake, in the sleep park or in the
-  boot CPU's sleep loop, at any level: every CPU this tablet lost in `ret` was one of them (CPU 3 on 2026-12-10 to 13, CPU 5 in
-  the park of a system sleep on 2026-12-27). So `cl5` of that cluster and `ss3` are never completed either. The prime cores keep
-  `ret`. The cause of the loss is not proven. `machdep.piano_cpuidle` shows `ret off` for cpu0-5.
+- **The first cluster: WFI while awake, every state in system sleep (0227, 0228, 2027-01-01).** Every CPU this tablet lost in
+  `ret` was one of cpu0-5 (CPU 3 on 2026-12-10 to 13 and 2026-12-28, CPU 5 on 2026-12-27), so 0196 and 0214 kept them in WFI, awake
+  and asleep. That also kept `cl5` of that cluster and `ss3` from ever being asked for (§3.8). onepluspad-2pro-macos found the cause
+  on this SoC: CPUs that are powered on in parallel, as XNU does, can be left without their wake. 0227 starts them one at a time;
+  it is not proven on this tablet, so awake cpu0-5 still wait in WFI, and each of them makes its first CPU_SUSPEND before launchd
+  (§3.5). `machdep.piano_cpuidle` shows `awake WFI only` for them, `ret off` when they are barred from it in a sleep too.
 - **Power-down states:** none on this platform (Gunyah hides any physical collapse; the guest's context survives). For the test of
   XNU's path anyway, `piano-cpuidle-pd=1` asks for `ret` with the power-down bit: Gunyah then restarts the vCPU at the reset vector,
   which takes `resume_idle_cpu → start_cpu → arm_init_idle_cpu → cpu_idle_exit(TRUE)` (XNU's power-gated idle path), where
@@ -278,7 +280,7 @@ Fixes and defaults:
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `piano-cpuidle=N` | 0 | cpu6-7 only since 0196: 0 WFI as before; 1 `ret`; 2 + `cl5`; 3 + `ss3` (refused at boot unless the LLCC island is reserved; with `piano-llcc-island-live=1` accepted, and ss3 waits for the slice) |
+| `piano-cpuidle=N` | 0 | cpu6-7 only (cpu0-5 wait in WFI while awake): 0 WFI as before; 1 `ret`; 2 + `cl5`; 3 + `ss3` (refused at boot unless the LLCC island is reserved; with `piano-llcc-island-live=1` accepted, and ss3 waits for the slice) |
 | `piano-cpuidle-period=S` | 60 | the console summary's period; 0 none (the daily profile: 0 or 600) |
 | `piano-cpuidle-pc=1` | 0 | no OS-initiated mode (domain states as platform-coordinated votes) |
 | `piano-cpuidle-pd=1` | 0 | experimental: `ret` as a power-down, the reset-vector path. **Off on the daily line (pinned `=0`) since 2026-12-07**: that return path intermittently left CPU 4 without interrupts at <=2 s uptime on both pads (`REA-early-boot-freeze`); the token stays explicit so the A/B reads off the ESP |
@@ -409,6 +411,14 @@ is stamped (recount and the scheduler's snapshots all lie before it).
   OSI system suspend (spec), so in ret/cl5 it counts: pinged it must be.
 - A CPU that does not park in 1 s, or does not stop taking interrupts in 100 ms: the suspend is aborted (a normal wake follows).
   A CPU that does not come back from the park in 0.5 s: panic, so the watchdog reboots.
+- **The first CPU_SUSPEND of each CPU is made at boot (0228).** Every CPU lost so far was lost in its first system sleep. Before
+  launchd, cpu1 to cpu7 each enter `ret` alone, one after the other, ended by their own 2 ms timer; after 100 ms an IPI, after 1 s a
+  panic, so the cost is one restart at boot and not a session. The PMIC's record (§3.8 item 6) is marked before and restored after.
+  A boot that finds the mark leaves cpu0-5 in WFI for good: sleep then works as with 0214, and CX stays on. cpu0 is not tried: the
+  boot loader started it. `piano-sleep-rehearse=0` leaves cpu0-5 in WFI without trying, `2` tries again in spite of the mark.
+- **A sleep that was lost with the system state allowed (0228)** makes the next boot sleep in `cl5` at most, for as long as that
+  boot lasts. Its first sleep that ends well clears the record, so the boot after it asks for the system state again.
+  `machdep.piano_sleep` names it `lost-last-boot!`.
 - `piano-sleep-wdt=0` disables the watchdog part (not for daily use).
 - Since k27 0063 the watchdog has one owner (`machine_routines.c` `piano_watchdog_*`): this path is a holder from the entry to the
   end of the wake window, as 0056 and the boot guard (`boot-guard.md`) are for the whole boot; the end of the window disables it
@@ -493,7 +503,8 @@ frozen)` (the first 16 of a boot, then every 64th). `machdep.piano_sleep`:
 
 #### 3.8 The APPS RPMh votes, the PDC and the timed wake (k27 0205-0208)
 
-Built and host-tested on 2026-12-27, not run on a tablet. Adapted from
+0205 to 0208 (2026-12-27) are in the daily line; the system state itself was first asked for in 0228 (2027-01-01), which has run on no
+tablet. Adapted from
 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) (`patches/k27/NOTICE.md`). It replaces 0086 / 0087's
 table, in which each driver had to register each vote for each suspend, and the arguments `piano-sleep-rpmh`, `piano-gpu-sleep-ddr`,
 `piano-sleep-cancel`, `piano-sleep-usb` and `piano-rsc-irq`. Nothing here has a switch: `piano-sleep-state=3` with the LLCC island
@@ -508,9 +519,8 @@ reserved is the whole condition.
    them back, arms the wake set first, wakes one parked CPU of every other cluster so that it asks for its cluster again, and asks for
    `ss3`. An ACTIVE transfer in flight, a set that does not read back, or no reserved island: nothing is armed, `cl5` at most, and the
    wake says why. After the wake both sets are disarmed before anything else.
-   **While 0196 stands, the kernel does not get this far**: cpu0, which runs the suspend's loop, stays in WFI, so `ss3` is not asked for
-   and CX and DDR stay up. The wake sources, the watchdog's feed, the cancel and the record below work all the same (host-tested both ways);
-   the battery gain of CX off waits for 0196's end.
+   From 0214 to 0228 the kernel did not get this far: cpu0, which runs the suspend's loop, stayed in WFI, so `ss3` was not asked for
+   and CX and DDR stayed up. A user's night on v1.3.5 shows it: 33 sleeps, 33 sets written, `ss3 asked 0`, 21 % of the battery in 7.6 h.
 3. **The wake sources (0206, `piano_pdc.h`).** The GIC is off with CX, so a sampled level or a CPU timer wakes nothing. The PDC stays:
    the power key and volume-down (PON), the charger (USBIN) and the RTC alarm come through the SPMI arbiter's line (PDC pin 1), the
    cover on pin 122 (gpio80), the keyboard on pin 128 (gpio95). Each is latched in the PMIC or the PDC, so a plug or press shorter
@@ -522,12 +532,25 @@ reserved is the whole condition.
    hold the CPUs up; PianoAdsp reads the mailboxes after the wake (`piano_adsp_wake_drain`), so nothing it said is lost.
 6. **The record.** Elapsed seconds, returns, the interrupt, the reason and whether CX, DDR and AOSS went off are kept in the PMIC's SDAM
    (0x68..0x6f), which a reset does not clear. After a sleep that ended in a reset, `tooling/k27/read-sleep-forensics.py` reads it from the
-   pad's Linux.
+   pad's Linux. Flags of 0228: 0x40 the system state was allowed in that sleep, 0x80 a CPU was lost in its first CPU_SUSPEND (§3.5).
 7. **The devices.** The kernel now withdraws the buses a device's clocks need, so a clock left on stalls the AOP until the hardware
    watchdog. UFS gates its nine GCC clocks in Hibern8, USB30 its clocks, PCIe0 goes to L2 and off, the video core
    collapses, and the GPU's CX/MX votes go to 0 once the panel has stopped. **These drivers and this kernel go together: neither half is
-   safe with the other's old one.**
+   safe with the other's old one.** So 0228 reads the clocks and GDSCs at every sleep's entry. While the **display** (MDSS GDSC), **UFS**,
+   **USB** or **PCIe0** is up, the kernel does not ask for `ss3`: `cl5` at most, CX stays on, and the console says which register it was. The
+   display goes down because PianoDpu now takes the MDSS's power in a system sleep (`piano-dpu-cold`, default 1): CX off takes MMCX with
+   it. What is only reported: the LLCC island, sets that were not written, the SoCCP outside D3, MMCX, the serial engines (QUP).
 8. **The clock (0208).** `settimeofday` also writes the RTC's offset cell (SDAM 0x72), so the time is right at the next boot.
+
+**Which vote was up.** `machdep.piano_sleep` (any user) ends with it since 0228, and the console has the same after each sleep:
+
+```
+first CPU_SUSPENDs: done (CPUs 0xfe back); up at the last entry: display!(0xaf09000:0x80000000) qup(0x52008:0x400);
+up in 31 sleeps: display 31 qup 31; of the last sleep: aosd 0.0% (0) cxsd 0.0% (0) ddr 0.0% (0); of all sleep: aosd ... cxsd ... ddr ...
+```
+
+`!` kept the system state out of that sleep. In brackets: the register and the bits that were on. `none` up, `ss3 entered` above 0 and
+`cxsd` still 0 %: another master's vote holds CX, and `machdep.piano_rpmh_subsys` is the next place to look.
 
 `machdep.piano_rpmh_tcs` (root, read only) shows the TCSes, the table with both values and the last suspend's verdict;
 `machdep.piano_rpmh_subsys` (PianoPower) the sleep statistics the subsystems publish. The proof of CX collapse is the AOP's `cxsd` count and time
@@ -690,7 +713,8 @@ Boot arguments of 0062:
 | Argument | Default | Meaning |
 |---|---|---|
 | `piano-sleep=1` | 0 | system sleep is suspend-to-idle; overrides the ADT's sleep-disabled |
-| `piano-sleep-state=N` | 1 | the deepest level while suspended, for cpu6-7 (cpu0-5 park in WFI since 0196, which also keeps ss3 out): 0 WFI, 1 ret, 2 cl5, 3 ss3 (LLCC island required) |
+| `piano-sleep-state=N` | 1 | the deepest level while suspended, for every CPU (cpu0-5 since 0228): 0 WFI, 1 ret, 2 cl5, 3 ss3 (LLCC island required) |
+| `piano-sleep-rehearse=N` (0228) | 1 | 1 the first CPU_SUSPEND of cpu1-7 at boot (§3.5); 0 not, and cpu0-5 stay in WFI; 2 also after a boot lost one |
 | `piano-sleep-poll=MS` | 100 | the wake sources' poll period (20..1000) |
 | `piano-sleep-wake=MASK` | 1 | 1 power key, 2 cover open, 4 USB-C, 8 volume-down, 16 keyboard |
 | `piano-sleep-max=S` | 0 (30 with a test) | automatic wake after S s |
@@ -831,6 +855,9 @@ of L2 and charges or supplies):
 3. **Suspended**: `measure`: the lines stop during the suspend; the average current asleep is the remaining-capacity difference of
    the last line before and the first after, divided by the time asleep (`woke after S s`): `ΔmAh × 3600 / S` mA. 30 min at
    300 mA is 150 mAh, well above the gauge's resolution; with CX collapse (§3.6) a longer window is needed.
+   **Percent an hour without the percentage:** `sysctl -n machdep.piano_power_charge` before the sleep and about 30 s after the wake (the
+   gauge's reading has to be newer than the sleep); R is the first number of `R/F mAh`: `(R1 - R2) / F / hours × 100`. The percentage
+   has steps of about 84 mAh: over an hour one step is a whole percent an hour; the charge counter's 1 mAh is 0.01.
 
 Expected (inferred; to be replaced by the numbers): idle with the display on, `idle2` 5-15 % below `base` (more once DVFS and the
 interrupt work cut the wake-ups); display off another 0.5-1.5 W; suspended, a fraction of the display-off idle (no thread wakes,

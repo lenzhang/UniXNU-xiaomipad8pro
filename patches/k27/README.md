@@ -579,7 +579,8 @@ These need each other in this order, and the drivers of the same date: with thes
 sleep stalls the SoC until its watchdog. No boot argument and no switch. See [power.md](../../docs/power.md) §3.8 and
 [NOTICE-full-suspend-1227](NOTICE-full-suspend-1227.md) for attribution. Host-tested with `tooling/k27/test-piano-suspend.py` and
 `tooling/k27/test-piano-rtc-set.py`. Tablet tests are pending. With 0196 alone in the series cpu0 waits in WFI in a system sleep too, so `ss3` is
-not asked for and CX stays up: the wakes, the cancel and the clock are what these patches give; 0209 gives cpu0-5 `ret` back (host model: CX off).
+not asked for and CX stays up: the wakes, the cancel and the clock are what these patches give. 0209 gave cpu0-5 `ret` back, 0214 took it away
+again, 0228 gives it back in system sleep (host model: CX off).
 
 - [0205](0205-k27-piano-rpmh-one-owner-sleep-and-wake-sets.patch): the kernel owns every vote the CPUs' side sends to RPMh and writes
   the sleep and wake sets at each suspend. It removes the table and the argument of 0086 and 0087.
@@ -695,7 +696,7 @@ The next one shows them in the console and `machdep.piano_last_console_tail`. Ke
 [0214](0214-k27-piano-first-cluster-stays-in-wfi-again.patch) takes cpu0-5 out of `ret` again, which 0209 had given back. On pad1
 (2026-12-28, 0209 in the kernel, `GICD_CTLR 0xd0`: DS set) cpu3 did not come back from the park after a 12 s sleep, so 0209 is not
 the cure for 0196's fault. cpu6-7 keep `ret` with 0209's steps. Contained, cause not proven; more power in a sleep than with `ret`.
-Host-tested with `tooling/k27/piano-pm/test-piano-first-cluster-wfi.py` (fails without 0214).
+Host-tested with `tooling/k27/piano-pm/test-piano-first-cluster-wfi.py`. 0228 ends it for system sleep.
 
 ### 16 KiB pages for 64-bit processes (0215 to 0223)
 
@@ -733,3 +734,16 @@ every process from launchd on. Sources: [NOTICE-16k-pages-1228.md](NOTICE-16k-pa
 [0224](0224-k27-rpmh-proxy-votes.patch) keeps the SoCCP rail floors in effect across kernel and direct GPU writes.
 Use it with the matching PianoA830 driver. Both writers retain the underlying vote across late completions so a release
 restores the latest level. `tooling/k27/test-piano-suspend.py` exercises both writers under each idle policy.
+
+### Every CPU down in a system sleep (0227, 0228): RAM boot first
+
+With 0214 no sleep ever asked for the CPU subsystem's system state, and the APPS RSC replays its sleep set nowhere else: CX, the AOSS and
+DDR stayed up all night, whatever the drivers had given back. Not run on a tablet.
+
+- [0227](0227-k27-cpus-start-one-at-a-time.patch): XNU waits for each CPU it starts before it starts the next. Two at once can leave one
+  without its wake from CPU_SUSPEND (found by onepluspad-2pro-macos on this SoC; it fits cpu3 and cpu5 here, not proven).
+  `tooling/k27/piano-pm/test-piano-cpus-one-at-a-time.py`.
+- [0228](0228-k27-piano-sleep-every-cpu-down-and-what-bars-the-system-state.patch): cpu0-5 use CPU_SUSPEND in system sleep, WFI while awake;
+  the first one of each CPU is made at boot; a device that is still on keeps the system state out; `machdep.piano_sleep` names what was
+  up. Needs the PianoDpu of the same date (`piano-dpu-cold` 1), or every sleep ends at `cl5` with `display!`.
+  `tooling/k27/test-piano-suspend.py`, `tooling/k27/piano-pm/test-piano-first-cluster-wfi.py`. See [power.md](../../docs/power.md) §3.5, §3.8.
