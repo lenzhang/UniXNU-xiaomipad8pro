@@ -64,7 +64,7 @@ class BootTask(unittest.TestCase):
         for directory in (self.state / 'jobs', self.state / 'leaving', self.state / 'esp', self.enrolled.parent, self.top / 'bin'):
             directory.mkdir(parents=True)
         self.write(self.root / f'System/Library/LaunchDaemons/{APPLE}.plist', '')
-        self.write(self.root / f'usr/local/libexec/{OURS}.plist', '')
+        self.write(self.root / f'usr/local/share/piano-touchid/{OURS}.plist', '')
         self.program(self.root / 'usr/local/libexec/piano-biometrickitd', DAEMON)
         self.program(self.root / 'usr/local/libexec/piano-update/piano-esp-fat', FAT)
         self.program(self.top / 'bin/launchctl', LAUNCHCTL)
@@ -137,7 +137,7 @@ class BootTask(unittest.TestCase):
         self.enrolled.touch()
         ours = OURS.replace('.', '_').replace('-', '_')
         for name in (f'FAIL_bootstrap_{ours}', f'FAIL_kickstart_{ours}'):
-            self.assertEqual(self.run_script(**{name: '1'})[0], 1, name)
+            self.assertEqual(self.run_script(**{name: '1'})[0], 0, name)   # else PianoHelper tries again and again
             self.assertEqual(self.jobs(), [APPLE], name)
         self.assertEqual(self.run_script(FAIL_bootout_com_apple_biometrickitd='1')[0], 0)
         self.assertEqual(self.jobs(), [APPLE])
@@ -179,8 +179,8 @@ class BootTask(unittest.TestCase):
     def test_unit_task_and_job(self):
         unit, = [u for u in tomllib.loads((REPO / 'configs/userland.toml').read_text())['unit'] if u['name'] == 'piano-touchid']
         places = {f['dest']: f.get('source') or f['output'] for f in unit['file']}
-        self.assertEqual(sorted(places), [f'/usr/local/libexec/{OURS}.plist', '/usr/local/libexec/piano-biometrickitd',
-                                          '/usr/local/libexec/piano-touchid'])
+        self.assertEqual(sorted(places), ['/usr/local/libexec/piano-biometrickitd', '/usr/local/libexec/piano-touchid',
+                                          f'/usr/local/share/piano-touchid/{OURS}.plist'])
         job = plistlib.loads((HERE / f'{OURS}.plist').read_bytes())
         self.assertEqual((job['Label'], job['ProgramArguments'], job['MachServices']),
                          (OURS, ['/usr/local/libexec/piano-biometrickitd'], {APPLE: True}))

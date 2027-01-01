@@ -4,8 +4,8 @@
 # piano-touchid: who answers macOS when it asks for a fingerprint (docs/drivers/fingerprint-touchid.md).
 #   boot     a task of PianoHelper, once per boot: our service takes the place of Apple's, which finds no sensor on this tablet, when the
 #            driver is there, the sensor's own files are (from this tablet's Android, put on the ESP by the installer), and this macOS is
-#            one the service knows. Anything else leaves, or brings back, Apple's service: then there is no Touch ID, and nothing else
-#            is different.
+#            one the service knows. Anything else leaves, or brings back, Apple's service until the next start: then there is no Touch ID,
+#            and nothing else is different. No failure to PianoHelper, which would try again and take Apple's service away each time.
 #   back     Apple's service again, until the next start
 #   off, on  the same for every start, and back. Enrolled fingers stay.
 # The service itself runs when macOS asks it something, or here when a finger is enrolled. Lines go to the system log.
@@ -15,7 +15,7 @@ R=${PIANO_TOUCHID_ROOT:-}
 apple=com.apple.biometrickitd
 ours=com.unixnu.piano-touchid
 apple_job="$R/System/Library/LaunchDaemons/$apple.plist"
-our_job="$R/usr/local/libexec/$ours.plist"
+our_job="$R/usr/local/share/piano-touchid/$ours.plist"   # launchd of 27.3.1 loads no job from /usr/local/lib*: error 5 (tablet, 01-02)
 daemon="$R/usr/local/libexec/piano-biometrickitd"
 fat="$R/usr/local/libexec/piano-update/piano-esp-fat"
 firmware="$R/Library/Application Support/PianoFingerprint/firmware"
@@ -87,9 +87,9 @@ boot() {
   if ! loaded "$ours"; then
     unload "$apple" || { say "Apple's service does not stop: nothing changed"; return 0; }
     launchctl bootstrap system "$our_job" > /dev/null 2>&1
-    loaded "$ours" || { back; return 1; }
+    loaded "$ours" || { say "launchd does not take our service"; back; return 0; }
   fi
-  [ ! -e "$enrolled" ] || launchctl kickstart "system/$ours" > /dev/null 2>&1 || { back; return 1; }
+  [ ! -e "$enrolled" ] || launchctl kickstart "system/$ours" > /dev/null 2>&1 || { say "our service does not start"; back; return 0; }
   say 'Touch ID is there'
 }
 
