@@ -27,9 +27,11 @@
 
 @interface Services : NSObject
 @property CGFloat room;
+@property unsigned screenChanges;
 @end
 @implementation Services
 - (void)fitPanel:(CGFloat)available { self.room = available; }
+- (void)screenChanged { self.screenChanges++; }
 - (BOOL)sampling { return NO; }
 @end
 
@@ -103,7 +105,9 @@ int main(void) {
 
         // Another press closes it; opened while the item is behind "«" it is at the right end, and stays there when the item is back.
         [app togglePopover:nil];
-        assert(!shown);
+        assert(!shown && services.screenChanges == 4);
+        [app onScreenParametersChange:nil];   // the settings window is told also while the panel is closed
+        assert(!shown && shows == 1 && services.screenChanges == 5);
         [app togglePopover:nil];
         assert(shown && shows == 2 && NSMaxX(below) <= NSMaxX(s) && NSMinX(below) > NSMaxX(s) - 50 && NSMinY(below) >= NSMaxY(screen.visibleFrame) - 50);
         const NSRect end = hangsOn.frame;

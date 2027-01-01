@@ -144,8 +144,8 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   var panelController: NSViewController { hosting }
   func fitPanel(_ available: CGFloat) {
     if store.panelRoom != available { store.panelRoom = available }
-    settings.screenChanged()
   }
+  func screenChanged() { settings.screenChanged() }
 
   private func openTorch() {
     guard torchService == 0 else { return }

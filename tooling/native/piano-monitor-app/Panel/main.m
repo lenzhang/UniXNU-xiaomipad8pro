@@ -225,6 +225,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
 - (void)onScreenParametersChange:(NSNotification *)notification {
     (void)notification;
+    [self.services screenChanged];
     [self keepPanelOnScreen];
     if ([self isSuspended]) return;
     [self updateStatusBarImage];

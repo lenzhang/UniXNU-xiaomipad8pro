@@ -76,6 +76,7 @@ typedef struct {
 - (nullable NSString *)loginEnabled:(BOOL)enabled;
 @property (nonatomic, readonly) NSViewController *panelController;
 - (void)fitPanel:(CGFloat)available;                  // the height below the menu bar
+- (void)screenChanged;                                // for the settings window, whether the panel is open or not
 // The clocks and the temperature as one text, for the flags of PREFS, and the widest it gets.
 - (NSString *)barTextWithClock:(BOOL)clock gpu:(BOOL)gpu skin:(BOOL)skin;
 - (NSString *)barWidthsWithClock:(BOOL)clock gpu:(BOOL)gpu skin:(BOOL)skin;
