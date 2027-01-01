@@ -6,6 +6,7 @@
 reads."""
 import json
 import os
+import shutil
 import threading
 import time
 from unittest import mock
@@ -530,6 +531,8 @@ class Protocol(Case):
             memory_check.suspect()
             seen.append(json.loads(sent[-1])['detail']['en'])
             memory_check.suspect()
+            memory_check.again('a piece')
+            seen.append(json.loads(sent[-1])['detail']['en'])
             return assemble(**options)
         release.assemble = suspects
         server, sent = self.server(t, release=release)
@@ -537,9 +540,9 @@ class Protocol(Case):
         with mock.patch.object(memory_check, 'test', lambda: seen.append(json.loads(sent[-1])['detail']['en'])):
             self.act(server, dict(action='mode', value='install'), dict(action='layout', id='macos', region='en_GB'),
                      dict(action='default_account'), dict(action='confirm'))
-        self.assertEqual([self.check(line)['screen'] for line in sent][-1], 'done')
-        self.assertEqual(seen, ['This tablet returned wrong data; testing its free memory, about half a minute',
-                                'Fetching and verifying system files · 2 / 4'])
+        self.assertEqual({key: self.check(sent[-1])[key] for key in ('screen', 'note', 'reboot_in')}, dict(screen='done', note='memory', reboot_in=0))
+        self.assertEqual(seen, ['This tablet returned wrong data; testing its free memory and slowing it down, about a minute',
+                                'Fetching and verifying system files · 2 / 4', 'Data went wrong on this tablet; doing the wrong parts again'])
 
     def interrupt_download(self, cleanup_error=False):
         t = self.tablet()
@@ -678,11 +681,12 @@ class Protocol(Case):
             if failure == 'power':
                 t.power(1, False)
             with mock.patch.object(os, 'fsync', side_effect=OSError('disk full') if failure == 'fsync' else None), \
-                    mock.patch.object(tablet, 'digest', side_effect=['expected', 'wrong'] if failure == 'readback' else tablet.digest):
+                    mock.patch.object(shutil, 'copyfileobj', (lambda src, out, size: out.write(b'wrong')) if failure == 'readback' else
+                                      shutil.copyfileobj):
                 self.act(server, dict(action='default_system', value='android'))
             error = self.check(sent[-1])
             self.assertEqual(error['screen'], 'error')
-            self.assertIn({'power': 'Battery', 'fsync': 'disk full', 'readback': 'reads back differently'}[failure], error['detail'])
+            self.assertIn({'power': 'Battery', 'fsync': 'disk full', 'readback': 'keeps returning wrong data (unixnu.toml.tmp)'}[failure], error['detail'])
             self.assertEqual(t.files()[tablet.MENU], before)
             self.assertFalse(server.probe.channel.writable)
             self.act(server, dict(action='retry'))

@@ -7,7 +7,9 @@ import contextlib
 import ctypes
 import io
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -59,6 +61,7 @@ class Libc:
 
 class FreeMemory(unittest.TestCase):
     def check(self, cells=lambda block, turn: {}, blocks=3, **options):
+        """One test, where nothing sets the gear of the DDR: as on a computer."""
         libc, room = Libc(cells, **options), iter([memory_check.SPARE + 1] * blocks)
         said = io.StringIO()
         with mock.patch.multiple(memory_check, BLOCK=BLOCK, SECONDS=0, available=lambda: next(room, memory_check.SPARE),
@@ -72,8 +75,9 @@ class FreeMemory(unittest.TestCase):
     def test_right_memory_is_given_back_whole(self):
         libc, said = self.check()
         self.assertEqual((sorted(libc.freed), libc.offline), (sorted(libc.mapped), []))
-        self.assertRegex(said, r'^MEMORY 3 MiB of free memory tested with 2 patterns in \d+ s: 0 bad pages of 4 KiB in 0 ranges, 0 blocks kept; '
-                               r'0 times a block was wrong once and right when read again\n$')
+        self.assertRegex(said, r'^MEMORY 3 MiB of free memory tested with 2 patterns in \d+ s, DDR asked for 4761 MHz and seen at no gear: 0 wrong '
+                               r'lines of 64 bytes, 0.00 per GB written\nMEMORY ECC errors counted by the LLCC: not read: .*\n'
+                               r'MEMORY DDR not set to 4224 MHz: .*\n$')
         self.assertEqual(set(libc.turns.values()), {1})
 
     def test_bad_cells_are_described_and_their_pages_taken_out_of_use(self):
@@ -83,10 +87,27 @@ class FreeMemory(unittest.TestCase):
         self.assertEqual(sorted(libc.offline), sorted((page, PAGE, 101) for page in (one, two, two + PAGE)))
         self.assertEqual(sorted(libc.freed), sorted(libc.mapped))
         self.assertIn('3 bad pages of 4 KiB in 2 ranges, 0 blocks kept', said)
+        self.assertIn(': 5 wrong lines of 64 bytes, 794.73 per GB written\n', said)
         self.assertIn(f'MEMORY {one:#x} to {one + PAGE - 1:#x}: 1 bytes in 1 lines of 64, wrong in 1 patterns; bits that read 1 for 0: 0x04, '
                       '0 for 1: 0x00\n', said)
         self.assertIn(f'MEMORY {two:#x} to {two + 2 * PAGE - 1:#x}: 128 bytes in 2 lines of 64, wrong in 2 patterns; bits that read 1 for 0: '
                       '0xff, 0 for 1: 0xff\n', said)
+
+    def test_the_report_tells_the_kinds_of_error_apart(self):
+        """Two lines that kept what was there, a half of one, one of another block, and a cell."""
+        def cells(block, turn):
+            if not block or not turn:
+                return {}
+            keep, other = (lambda byte: byte ^ 0xff), (lambda byte: byte ^ 0xa5)   # before the second pattern of a pair was its inverse
+            return {**{at: keep for at in (*range(64, 192), *range(5000, 5032))}, **{at: other for at in range(8192, 8256)}, 9000: lambda byte: byte ^ 8}
+        said = self.check(cells, blocks=2)[1]
+        self.assertIn('the wrong lines held: the old content 2, old and new content 1, another pattern 1, something else 1; 0 came otherwise', said)
+        self.assertIn(': 5 wrong lines of 64 bytes, 1192.09 per GB written\n', said)
+        self.assertRegex(said, r'pages in each GiB of addresses: \d+: 3\n')
+
+    def test_new_memory_held_zeros(self):
+        said = self.check(lambda block, turn: {at: lambda byte: 0 for at in range(64)} if (block, turn) == (0, 0) else {})[1]
+        self.assertIn('the wrong lines held: the old content 1; 0 came', said)
 
     def test_a_write_that_went_astray_shows(self):
         """A whole block has another one's pattern, the same in each of its pages."""
@@ -131,7 +152,170 @@ class FreeMemory(unittest.TestCase):
             memory_check.begin(lambda test: tested.append(test))
             memory_check.suspect()
             memory_check.suspect()
-        self.assertEqual(tested, [memory_check.test] * 2)
+        self.assertEqual(tested, [memory_check.settle] * 2)
+
+
+class Gears(unittest.TestCase):
+    """After wrong data the DDR runs slower (W-532). FOUND: the wrong lines at each gear. The tablet's files are in a folder."""
+
+    def run_at(self, found, mark=b'', knob=True):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        self.said, order, tests = io.StringIO(), folder / 'order', []
+        if knob:
+            order.write_text('')
+        if mark is not None:
+            (folder / 'mem').write_bytes(mark + bytes(5000))
+
+        def test():
+            tests.append((memory_check.gear, order.read_text() if knob else None))
+            return found[memory_check.gear]
+        with mock.patch.multiple(memory_check, test=test, gear=4761, MARK=folder / 'mem', SLOWER=order if knob else folder / 'no/order'), \
+                contextlib.redirect_stdout(self.said):
+            self.addCleanup(memory_check.begin, None)
+            memory_check.begin(lambda test: test())
+            self.addCleanup(memory_check.waiting.clear)
+            self.start = memory_check.gear
+            memory_check.suspect()
+            return memory_check.gear, order.read_text() if knob else None, tests
+
+    def test_slower_until_the_memory_is_right(self):
+        self.assertEqual(self.run_at({4761: 80, 4224: 0}), (4224, '4224', [(4761, ''), (4224, '4224')]))
+        self.assertEqual(self.run_at({4761: 80, 4224: 7, 3187: 0})[:2], (3187, '3187'))
+
+    def test_one_gear_slower_also_where_the_test_finds_nothing(self):
+        """A few wrong lines in an hour are not there in every quarter of a minute."""
+        self.assertEqual(self.run_at({4761: 0, 4224: 0})[:2], (4224, '4224'))
+
+    def test_where_no_gear_is_right_the_best_one_stays(self):
+        self.assertEqual(self.run_at({4761: 80, 4224: 9, 3187: 4, 2092: 6})[:2], (3187, '3187'))
+        self.assertEqual(self.run_at({4761: 5, 4224: 5, 3187: 5, 2092: 5})[:2], (4761, '4761'))
+
+    def test_without_the_knob_the_memory_is_tested_all_the_same(self):
+        self.assertEqual(self.run_at({4761: 80}, knob=False), (4761, None, [(4761, None)]))
+        self.assertIn('MEMORY DDR not set to 4224 MHz: ', self.said.getvalue())
+
+    def test_the_gear_android_leaves_out_is_not_used_from_the_start(self):
+        """abl of OS4.0.5: the 8 bytes after ddr_freq=, in kHz as in the table."""
+        self.assertEqual(self.run_at({4224: 0, 3187: 0}, b'ddr_freq=4761000')[2], [(4224, '4224'), (3187, '3187')])
+        self.assertEqual(self.start, 4224)
+        self.assertIn('leaves out on this tablet: 4761\n', self.said.getvalue())
+        self.assertEqual(self.run_at({4761: 0, 4224: 0}, b'ddr_freq=3686000')[2][0], (4761, ''))   # the top one is no other than before
+        self.run_at({4761: 0, 4224: 0})
+        self.assertIn('leaves out on this tablet: none\n', self.said.getvalue())
+        self.run_at({4761: 0, 4224: 0}, None)
+        self.assertNotIn('leaves out', self.said.getvalue())
+
+
+class DoneAgain(unittest.TestCase):
+    """What came out wrong is done again until it is right (W-532)."""
+
+    def setUp(self):
+        self.repaired, self.said = [], io.StringIO()
+        for context in (contextlib.redirect_stdout(self.said), mock.patch.object(memory_check, 'test', lambda: None),
+                        mock.patch.object(memory_check, 'forget_pages', lambda fd=None: self.repaired.append('forget'))):
+            context.__enter__()
+            self.addCleanup(context.__exit__, None, None, None)
+        memory_check.begin(lambda test: test(), lambda: self.repaired.append('again'))
+        self.addCleanup(memory_check.waiting.clear)
+        self.addCleanup(memory_check.begin, None)
+
+    def step(self, *outcomes):
+        """A step with these OUTCOMES one after the other; an exception is raised. self.made: how many it has had."""
+        left, self.made = iter(outcomes), 0
+
+        def make():
+            self.made += 1
+            result = next(left)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+        return make
+
+    def test_a_right_tablet_does_each_step_once_and_hears_of_every_failure(self):
+        self.assertEqual(memory_check.until_right('x', self.step('one'), same=str), 'one')
+        with self.assertRaisesRegex(OSError, 'full'):
+            memory_check.until_right('x', self.step(OSError('disk full'), 'two'))
+        self.assertEqual((self.made, self.repaired, self.said.getvalue()), (1, [], ''))
+
+    def test_without_a_run_nothing_is_doubtful(self):
+        memory_check.waiting.clear()
+        memory_check.suspect()
+        self.assertFalse(memory_check.doubtful)
+
+    def test_after_wrong_data_a_step_that_fails_is_made_again(self):
+        memory_check.suspect()
+        self.assertEqual(memory_check.until_right('volumes', self.step(OSError('no'), SystemExit('checksum mismatch at block 7'), 'three')), 'three')
+        self.assertEqual(self.repaired, ['again', 'forget'] * 2)
+        self.assertIn('AGAIN volumes: SystemExit: checksum mismatch at block 7\n', self.said.getvalue())
+        with self.assertRaisesRegex(ValueError, '（volumes）.*keeps returning wrong data') as caught:
+            memory_check.until_right('volumes', self.step(*[OSError('no')] * 20))
+        self.assertEqual((self.made, str(caught.exception.__cause__)), (memory_check.TRIES, 'no'))
+        for end in (InterruptedError('network change'), KeyboardInterrupt()):
+            with self.assertRaises(type(end)):
+                memory_check.until_right('volumes', self.step(end, 'two'))
+
+    def test_a_result_nothing_can_check_must_come_out_twice(self):
+        memory_check.suspect()
+        for outcomes, made in ((('a', 'a'), 2), (('b', 'a', 'a'), 3), (('a', 'b', OSError('no'), 'c', 'b'), 5)):
+            self.assertEqual(memory_check.until_right('kernel', self.step(*outcomes), same=str.upper), outcomes[-1])
+            self.assertEqual(self.made, made)
+        # A salt in the result: that must not stop an installation.
+        self.assertEqual((memory_check.until_right('kernel', self.step(*'abcdefgh'), same=str.upper), self.made), ('d', 4))
+        self.assertIn('AGAIN kernel: came out in 4 ways\n', self.said.getvalue())
+        self.assertEqual(memory_check.until_right('kernel', self.step('a', *[OSError('no')] * 4, 'b'), same=str.upper), 'b')
+
+    def test_a_step_in_which_the_first_wrong_data_shows_is_made_twice(self):
+        outcomes = self.step('a', 'b', 'b')
+        self.assertEqual(memory_check.until_right('kernel', lambda: memory_check.suspect() or outcomes(), same=str.upper), 'b')
+        self.assertEqual(self.made, 3)
+
+    def converge(self, *wrong):
+        left, self.wrote = iter(wrong), []
+        memory_check.converge('m', [1, 2, 3], lambda some: self.wrote.append(list(some)), lambda some: next(left, []))
+
+    def test_only_what_is_wrong_is_written_again(self):
+        self.converge()
+        self.assertEqual((self.wrote, memory_check.doubtful, self.repaired), ([[1, 2, 3]], False, []))
+        self.converge([1, 3], [3])
+        self.assertEqual((self.wrote, memory_check.doubtful, self.repaired), ([[1, 2, 3], [1, 3], [3]], True, ['again'] * 2))
+
+    def test_it_is_given_up_where_nothing_gets_better(self):
+        rounds = memory_check.ROUNDS
+        self.converge(*[[1, 2, 3]] * (rounds - 1), *[[1, 2]] * rounds, *[[2]] * rounds)
+        self.assertEqual(len(self.wrote), 3 * rounds)
+        with self.assertRaisesRegex(ValueError, 'keeps returning wrong data'):
+            self.converge([1, 2], *[[2]] * (rounds + 1))
+        self.assertEqual(len(self.wrote), rounds + 2)
+
+    def test_pieces_on_a_disk_and_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            disk, file = Path(folder, 'disk'), Path(folder, 'boot.NEW')
+            disk.write_bytes(bytes(30))
+            left = [3]
+
+            def spoil(fd=None):
+                if left[0]:
+                    left[0] -= 1
+                    with open(disk, 'r+b') as out:
+                        out.seek(21)
+                        out.write(b'?')
+            with open(disk, 'r+b', buffering=0) as out, mock.patch.object(memory_check, 'forget_pages', spoil):
+                memory_check.written('store', out.fileno(), iter([(5, b'five'), (20, b'twenty')]))
+            self.assertEqual(disk.read_bytes(), bytes(5) + b'five' + bytes(11) + b'twenty' + bytes(4))
+            self.assertEqual(self.said.getvalue().count('AGAIN store: 1 of'), 3)
+            for source in (disk, b'bytes'):
+                copy, left = shutil.copyfileobj, [True]
+
+                def torn(src, out, size):
+                    copy(src, out, size) if not left else out.write(b'torn') and left.pop()
+                with mock.patch.object(shutil, 'copyfileobj', torn):
+                    memory_check.copied(source, file)
+                self.assertEqual(file.read_bytes(), source if isinstance(source, bytes) else disk.read_bytes())
+            self.assertEqual(self.said.getvalue().count('AGAIN boot: 1 of 1 pieces read back wrong'), 2)
+
+    def test_the_words_fit_the_page(self):
+        self.assertLess(len(memory_check.unreliable('x' * 24)), 420)   # setup_server.MAX_ERROR_DETAIL
 
 
 if __name__ == '__main__':

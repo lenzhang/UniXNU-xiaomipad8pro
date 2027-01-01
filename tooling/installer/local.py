@@ -15,6 +15,8 @@ import stat
 import subprocess
 
 from layout import Refusal, note
+import transfer  # noqa: F401 - puts the folder of the next one on the path
+import memory_check
 
 ABL_CMDLINE = '/run/piano/abl-cmdline'   # init keeps it: this kernel's own, or the copy the boot menu puts in the device tree
 ESP_RO = '/run/piano/esp-ro'
@@ -44,31 +46,34 @@ def cmdline_words(text):
 
 
 def write_image(path, device, status=None):
-    """Write the partition image PATH to DEVICE from its start and read it back from the disk. Returns the bytes written."""
+    """Write the partition image PATH to DEVICE from its start, and again what the disk does not give back. Returns its size."""
     size = Path(path).stat().st_size
+    status = status or (lambda *args: None)
     with Path(path).open('rb') as image, open(device, 'r+b', buffering=0) as disk:
         if disk.seek(0, os.SEEK_END) < size:
             raise ValueError(f'{path} ({size} B) does not fit {device}')
-        disk.seek(0)
-        if status:
+
+        def write(places):
             status('write', 0, size, 'bytes')
-        while data := image.read(CHUNK):
-            if disk.write(data) != len(data):
-                raise OSError(f'short write to {device}')
-            if status:
-                status('write', image.tell(), size, 'bytes')
-        os.fsync(disk.fileno())
-        if stat.S_ISBLK(os.fstat(disk.fileno()).st_mode):
-            fcntl.ioctl(disk, BLKFLSBUF)   # what is read back comes from the disk, not from this write
-        image.seek(0)
-        disk.seek(0)
-        if status:
+            for at in places:
+                data = os.pread(image.fileno(), CHUNK, at)
+                if os.pwrite(disk.fileno(), data, at) != len(data):
+                    raise OSError(f'short write to {device}')
+                status('write', at + len(data), size, 'bytes')
+
+        def wrong(places):
+            os.fsync(disk.fileno())
+            if stat.S_ISBLK(os.fstat(disk.fileno()).st_mode):
+                fcntl.ioctl(disk, BLKFLSBUF)   # what is read back comes from the disk, not from this write
             status('verify', 0, size, 'bytes')
-        while data := image.read(CHUNK):
-            if disk.read(len(data)) != data:
-                raise ValueError(f'{device} reads back differently')
-            if status:
-                status('verify', image.tell(), size, 'bytes')
+            found = []
+            for at in places:
+                data = os.pread(image.fileno(), CHUNK, at)
+                if os.pread(disk.fileno(), len(data), at) != data:
+                    found.append(at)
+                status('verify', at + len(data), size, 'bytes')
+            return found
+        memory_check.converge(Path(device).name, list(range(0, size, CHUNK)), write, wrong)
     return size
 
 

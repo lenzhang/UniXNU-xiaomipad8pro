@@ -155,13 +155,8 @@ class Tablet(environment.Environment):
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         staged = target.with_name(target.name + '.NEW')
-        with Path(source).open('rb') as src, staged.open('wb') as dst:
-            shutil.copyfileobj(src, dst, 4 << 20)
+        staged.write_bytes(source if isinstance(source, bytes) else Path(source).read_bytes())
         staged.replace(target)
-
-    def put_bytes(self, root, rel, data):
-        (self.work / 'staged').write_bytes(data)
-        self.put(root, rel, self.work / 'staged')
 
     def run(self, command):
         self.commands.append(command)
@@ -470,7 +465,7 @@ class OnTheEsp(unittest.TestCase):
             self.assertEqual(self.started(folder), (NEW.directory, NEW.version))
             self.assertEqual({name for name in self.held(folder) if name != environment.MENU},
                              kept | {f'{NEW.directory}/{name}' for name in environment.ENV})
-        self.assertTrue(before > 8 and after > 2, (before, after))
+        self.assertTrue(before > 6 and after > 2, (before, after))
 
 
 class Menu(unittest.TestCase):

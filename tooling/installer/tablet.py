@@ -48,6 +48,7 @@ from layout import ALIGN, CFG, ESP_NAME, GIB, LAYOUT_SYSTEMS, LINUX_NAME, MACOS_
     stock, unknown_parts, validate, with_nvram
 from local import LocalFastboot, LocalSerial, kernel_name, read_uevent
 import macos_release
+import memory_check
 import menu_config
 from network import parse_version
 import off_charge
@@ -189,8 +190,6 @@ GPT_CHANGED = ('分区表在检查之后变了（安装程序还没有改分区�
 GPT_WRITTEN_WRONG = ('写入的分区表读回后与计划不一致，安装已停止：请不要拔线，直接重新运行安装程序；仍然出现时，用官方完整线刷包恢复澎湃 OS（切勿选择 lock） / '
                      'The partition table that was written reads back differently, and the installation stopped: start the installer again; '
                      'if this comes back, flash the official full HyperOS package (never "lock")')
-READS_BACK = ('写入 EFI 分区的 {0} 读回后不一致，安装已停止：请重新启动安装程序再试 / {0} reads back differently, and the installation stopped: start '
-              'the installer again and retry')
 NO_BACKUP = ('EFI 分区里没有原始安卓的备份（未写入任何数据）：请刷官方完整包恢复澎湃 OS（切勿选择 lock） / The ESP holds no backup of the original '
              'Android (nothing was written): flash the official full HyperOS package (never "lock")')
 NOT_FROM_BACKUP = ('{0}（未写入任何数据）：请刷官方完整包恢复澎湃 OS（切勿选择 lock） / {1} (nothing was written): flash the official full HyperOS '
@@ -478,7 +477,6 @@ class TabletInstaller(Environment):
 
     @staticmethod
     def write_record(root, data):
-        """Not put_bytes(): its staged file in WORK is the transaction's."""
         target = root / LOG
         if not target.parent.is_dir():
             return False
@@ -729,7 +727,7 @@ class TabletInstaller(Environment):
         if isinstance(record.get('main'), dict):
             record['main'] = dict(record['main'], offset=main[0], size=main[1])
         with self.esp(write=True) as root:
-            self.put_bytes(root, SCAN + '/disk.json', (json.dumps(record, indent=2) + '\n').encode())
+            self.put(root, SCAN + '/disk.json', (json.dumps(record, indent=2) + '\n').encode())
 
     def resize_linux_after_merge(self, merge_info):
         """Grow ext4 linux_rootfs online/offline when shared_data was merged into linux_rootfs."""
@@ -820,9 +818,9 @@ class TabletInstaller(Environment):
         with self.maintenance_esp() as root:
             menu = root / MENU
             updated = menu_config.set_default_system(menu_config.adopt(menu.read_bytes().decode()), system)
-            # put_bytes verifies its destination. Keep the live menu until that check passes.
+            # put() verifies its destination. Keep the live menu until that check passes.
             candidate = MENU + '.tmp'
-            self.put_bytes(root, candidate, updated.encode())
+            self.put(root, candidate, updated.encode())
             (root / candidate).replace(menu)
 
     def consume_auto_update(self):
@@ -927,45 +925,19 @@ class TabletInstaller(Environment):
     # Files on the ESP and on Shared.
 
     def put(self, root, rel, source):
-        """Copy SOURCE to REL on the mounted volume beside the target, then rename it over the target, and read it back. A target
-        that already holds SOURCE stays: a file both versions read never changes under the one installed."""
+        """Copy SOURCE, a file or its bytes, to REL on the mounted volume beside the target, and once the storage has it right rename it
+        over the target. A target that already holds SOURCE stays: a file both versions read never changes under the one installed."""
         target = root / rel
-        want = digest(source)
+        want = hashlib.sha256(source).hexdigest() if isinstance(source, bytes) else digest(source)
         if target.is_file() and digest(target) == want:
             return
         target.parent.mkdir(parents=True, exist_ok=True)
         staged = target.with_name(target.name + '.NEW')
-        with Path(source).open('rb') as src, staged.open('wb') as dst:
-            shutil.copyfileobj(src, dst, 4 << 20)
-            dst.flush()
-            os.fsync(dst.fileno())
+        memory_check.copied(source, staged)
         staged.replace(target)
-        need(digest(target) == want, READS_BACK.format(rel), 'esp-file', file=rel)
-
-    def put_bytes(self, root, rel, data):
-        if self.work.is_dir():
-            source = self.work / 'staged'
-            source.write_bytes(data)
-            try:
-                self.put(root, rel, source)
-            finally:
-                source.unlink(missing_ok=True)
-            return
-        target = root / rel
-        want = hashlib.sha256(data).hexdigest()
-        if target.is_file() and digest(target) == want:
-            return
-        target.parent.mkdir(parents=True, exist_ok=True)
-        staged = target.with_name(target.name + '.NEW')
-        with staged.open('wb') as dst:
-            dst.write(data)
-            dst.flush()
-            os.fsync(dst.fileno())
-        staged.replace(target)
-        need(digest(target) == want, READS_BACK.format(rel), 'esp-file', file=rel)
 
     def put_state(self, root):
-        self.put_bytes(root, STATE, json.dumps(self.state, indent=2).encode() + b'\n')
+        self.put(root, STATE, json.dumps(self.state, indent=2).encode() + b'\n')
 
     def save_state(self):
         if self.state.get('esp'):
@@ -1507,7 +1479,7 @@ class TabletInstaller(Environment):
         place.mkdir(parents=True, exist_ok=True)
         state = dict(default=dict(version=version, subject='', stage=made['userland']['stage']), rollback=None,
                      result=dict(ok=True, text=''))
-        self.put_bytes(root, rel_dir + '/state.json', json.dumps(state, indent=1).encode() + b'\n')
+        self.put(root, rel_dir + '/state.json', json.dumps(state, indent=1).encode() + b'\n')
         for old in place.iterdir():   # the programs of the version before: there is no way back to it
             if old.is_dir() and old.name != version and (old / Path(made['userland']['apply']).name).is_file():
                 shutil.rmtree(old)

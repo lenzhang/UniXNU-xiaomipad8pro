@@ -21,6 +21,7 @@
 {"screen":"done","mode":"install","reboot_in":10,"reserved":["windows","linux"],"note":null}
 {"screen":"done","mode":"install","reboot_in":0,"reserved":["linux"],"note":"unmarked"}
 {"screen":"done","mode":"install","reboot_in":0,"reserved":["linux"],"note":"inactive"}
+{"screen":"done","mode":"install","reboot_in":0,"reserved":[],"note":"memory"}
 {"screen":"confirm","mode":"reinstall-macos","erase":["macos_data"],"keep":["android_data","android_system","linux_data","shared_data"],"sizes":[["macos",389],["shared",4],["android",64]],"minutes":35,"reserved":[],"change":null,"target_version":null}
 {"screen":"confirm","mode":"update","erase":[],"keep":["android_data","android_system","macos_data","shared_data"],"sizes":[["macos",389],["shared",4],["android",64]],"minutes":20,"reserved":[],"change":{"from":null,"to":"27.3.1 (26C91)","gib":24},"target_version":null}
 {"screen":"confirm","mode":"restore-android","erase":["all"],"keep":["android_system"],"sizes":[],"minutes":1,"reserved":[],"change":null,"target_version":null}

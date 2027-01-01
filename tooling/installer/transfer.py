@@ -6,6 +6,7 @@
 """The transfers of an installation on the tablet: a release's files over several connections, Apple's members through fetch-inputs.py.
 Every one of them goes on where an earlier attempt or a lost connection stopped, is checked against its pinned SHA-256 and only then
 gets its name. The HTTP proxy of the session (network.Network.use_proxy) and the system's certificates hold for all of them."""
+import contextlib
 import errno
 import hashlib
 import json
@@ -87,7 +88,7 @@ def _have(path, size, sha256, keep=False):
     if not path.is_file():
         return False
     sized = size is None or path.stat().st_size == size
-    if sized and digest(path) == sha256:
+    if sized and (digest(path) if keep else found(path, sha256)) == sha256:
         return True
     if not (keep and sized):
         path.unlink()
@@ -99,6 +100,19 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def found(path, sha256):
+    """The digest of PATH. Before a file goes because it is not SHA256, what the storage has is read: the first bytes may have been wrong in
+    memory only."""
+    first = digest(path)
+    if sha256 in (None, first):
+        return first
+    with open(path, 'rb') as stream:
+        with contextlib.suppress(OSError):   # Windows flushes only what is open for writing
+            os.fsync(stream.fileno())
+        apple_aea.forget_pages(stream.fileno())
+    return digest(path)
+
+
 def get(url, destination, progress, sha256=None):
     """URL (or a local path) into DESTINATION, checked against SHA256."""
     if re.match(r'https?://', str(url)):
@@ -108,8 +122,8 @@ def get(url, destination, progress, sha256=None):
         check.sha256 = sha256
         return download(url, destination, progress, check)
     if _same(url, destination):
-        if sha256 and (found := digest(url)) != sha256:   # the only copy: it stays
-            raise ValueError(f'{url}: SHA-256 {found}, expected {sha256}')
+        if sha256 and (actual := found(url, sha256)) != sha256:   # the only copy: it stays
+            raise ValueError(f'{url}: SHA-256 {actual}, expected {sha256}')
         if progress.add(os.path.getsize(url)) is False:
             raise InterruptedError('download interrupted')
         return destination
@@ -129,9 +143,9 @@ def _same(source, destination):
 
 
 def _check(url, path, sha256):
-    if sha256 and (found := digest(path)) != sha256:
+    if sha256 and (actual := found(path, sha256)) != sha256:
         Path(path).unlink()
-        raise ValueError(f'{url}: SHA-256 {found}, expected {sha256}')
+        raise ValueError(f'{url}: SHA-256 {actual}, expected {sha256}')
 
 
 def _has_proxy():

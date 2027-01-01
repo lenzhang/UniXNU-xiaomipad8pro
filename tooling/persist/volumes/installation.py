@@ -13,11 +13,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import struct
 
 from . import system_disk as sd
 from .build_volumes import UUID
+from .system_disk import memory_check
 
 PAGE = sd.PAGE
 SCAN = Path('EFI/UniXNU/scan/disk.json')
@@ -86,13 +86,26 @@ class Window:
         return system
 
     def publish(self, fd, update, progress=None):
-        """Pages, bitmap, readback, checkpoint, then its block-zero copy."""
+        """Pages, bitmap, readback, checkpoint, then its block-zero copy. The pages are some 20 GB: all is compared with where it came from
+        only once this run has seen wrong data."""
+        def write(parts):
+            for block, data in parts:
+                self.write(fd, block, data())
+
+        def wrong(parts):
+            os.fsync(fd)
+            memory_check.forget_pages(fd)
+            return [(block, data) for block, data in parts
+                    if (right := data()) != os.pread(fd, len(right), self.position(block, len(right)))]
+
         for step in update.STEPS:
             for block, data in update.blocks(step):
                 self.write(fd, block, data)
                 if progress and step == 'pages':
                     progress(len(data) // PAGE)
             os.fsync(fd)
+            if memory_check.doubtful:
+                memory_check.converge('macOS', wrong(update.parts(step)), write, wrong)
             if step == 'bitmap':
                 blocks, expected = update.check
                 actual = hashlib.sha256(b''.join(self.read(fd, blocks).values())).hexdigest()
@@ -196,13 +209,7 @@ def stage(esp, record, files):
         if not dest.resolve().is_relative_to(esp.resolve()):
             raise ValueError('staged file outside the ESP')
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with open(source, 'rb') as src, dest.open('wb') as out:
-            shutil.copyfileobj(src, out)
-            out.flush()
-            os.fsync(out.fileno())
-        with open(source, 'rb') as src, dest.open('rb') as saved:
-            if hashlib.file_digest(src, 'sha256').digest() != hashlib.file_digest(saved, 'sha256').digest():
-                raise OSError(f'ESP readback mismatch for {rel}')
+        memory_check.copied(source, dest)
         _sync_dir(dest.parent)
     temp = marker.with_suffix('.tmp')
     with temp.open('w') as out:

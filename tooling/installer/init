@@ -10,6 +10,8 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 # The last boot's console (XNU's too: it writes the ramoops console zone), as Linux recovered it.
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || :
+# The gears of the DDR (tooling/linux-build/memory_check.py).
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || :
 mkdir -p /run /sys/kernel/config /dev/disk/by-partlabel /dev/shm
 mount -t tmpfs tmpfs /run
 mount -t tmpfs tmpfs /tmp

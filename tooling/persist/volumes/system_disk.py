@@ -16,18 +16,23 @@ writes only the header. An installation stopped before the second leaves no vali
 """
 import bisect
 from contextlib import contextmanager
+import functools
 import hashlib
 import importlib.util
 import os
 from pathlib import Path
 import stat
 import struct
+import sys
 import tempfile
 import uuid
 import zlib
 
 HERE = Path(__file__).resolve().parent
 from .packed_ramdisk import data_ranges, logical_hash
+
+sys.path.append(str(HERE.parents[1] / 'linux-build'))
+import memory_check  # noqa: E402
 
 PAGE = 4096
 SECTOR = 512
@@ -171,11 +176,8 @@ def assemble(os_image, disk, logical, uuids, mkapfs, container=None, scratch=Non
         with open(disk, 'xb') as handle:
             handle.truncate(logical)
     end = main[0] + container if container else logical
-    with open(disk, 'r+b') as handle:
-        for offset, data in gpt(logical):
-            if offset < end:
-                handle.seek(offset)
-                handle.write(data)
+    with open(disk, 'r+b', buffering=0) as handle:
+        memory_check.written('GPT', handle.fileno(), [piece for piece in gpt(logical) if piece[0] < end])
     with tempfile.TemporaryDirectory(dir=scratch or Path(disk).parent) as folder:
         isc_path = Path(folder) / 'isc.img'
         isc_container(tools, mkapfs, isc_path, uuids)
@@ -208,14 +210,12 @@ def finish(disk, mkapfs):
     tools = volume_tools(mkapfs)
     with mapped(tools, disk, main[0], main[1]) as image:
         tools.grow.grow_container(image, main[1] // PAGE)
+        pages = {main[0] // PAGE + block: image.map[block * PAGE:(block + 1) * PAGE] for block in image.changed}
         image.map.flush()
-    written = {main[0] // PAGE + block for block in image.changed}
-    pages = gpt_pages(logical, main[0] + main[1])
-    with open(disk, 'r+b') as handle:
-        for page, data in pages.items():
-            os.pwrite(handle.fileno(), data, page * PAGE)
-        os.fsync(handle.fileno())
-    return written | set(pages)
+    pages.update(gpt_pages(logical, main[0] + main[1]))
+    with open(disk, 'r+b', buffering=0) as handle:
+        memory_check.written('APFS', handle.fileno(), [(page * PAGE, bytes(data)) for page, data in pages.items()])
+    return set(pages)
 
 
 def volumes(disk, mkapfs):
@@ -536,19 +536,20 @@ class StoreUpdate:
         check = {**self.bitmap, **{store.block(first + b): data for b, data in metadata.items()}}
         self.check = sorted(check), hashlib.sha256(b''.join(check[block] for block in sorted(check))).hexdigest()
 
-    def blocks(self, step):
-        """What STEP writes: (first partition block, data of up to RUN blocks), in block order."""
+    def parts(self, step):
+        """What STEP writes: [(first partition block, a function that gives the data of up to RUN blocks)], in block order."""
         if step == 'pages':
-            for target, count, source, data in self.segments:
-                for at in range(0, count, RUN):
-                    yield (self.store.block(self.first + target + at),
-                           data if source is None else source.data(data + at, min(RUN, count - at)))
-        elif step == 'bitmap':
-            yield from sorted(self.bitmap.items())
-        else:
-            for block, data in self.commit.items():
-                if (step == 'copy') == (block == 0):
-                    yield self.store.block(self.first + block), data
+            return [(self.store.block(self.first + target + at),
+                     functools.partial(bytes, data) if source is None else functools.partial(source.data, data + at, min(RUN, count - at)))
+                    for target, count, source, data in self.segments for at in range(0, count, RUN)]
+        if step == 'bitmap':
+            return [(block, functools.partial(bytes, data)) for block, data in sorted(self.bitmap.items())]
+        return [(self.store.block(self.first + block), functools.partial(bytes, data)) for block, data in self.commit.items()
+                if (step == 'copy') == (block == 0)]
+
+    def blocks(self, step):
+        """The same one after another: (first partition block, its data)."""
+        return ((block, data()) for block, data in self.parts(step))
 
     def image(self, step, path, partition_bytes):
         """The Android sparse image PATH of what STEP writes, for a partition of PARTITION_BYTES."""

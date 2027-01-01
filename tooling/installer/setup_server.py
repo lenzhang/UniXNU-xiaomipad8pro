@@ -671,7 +671,7 @@ class Server(tablet.Events, Network):
         try:
             with self.log_turn, installer.esp(write=True) as root:
                 if (root / tablet.DIR).is_dir():
-                    installer.put_bytes(root, tablet.LOG, self.log_file(in_transaction and not self.over.is_set()))
+                    installer.put(root, tablet.LOG, self.log_file(in_transaction and not self.over.is_set()))
                     self.esp_ready = True
         except Exception as error:
             self.report(f'Log not copied to the ESP: {error}')
@@ -710,7 +710,7 @@ class Server(tablet.Events, Network):
                         options['auto_continue'] = handoff
                 self.installer = self.make(self.mode, **options)
                 self.over, self.recorded = threading.Event(), set()
-                memory_check.begin(self.testing_memory)
+                memory_check.begin(self.testing_memory, lambda: self.status('repair'))
                 threading.Thread(target=self.keep_record, args=(self.over,), daemon=True).start()
                 try:
                     self.installer.run()
@@ -740,7 +740,7 @@ class Server(tablet.Events, Network):
         if self.mode == 'restore-android' and self.installer.android == 'b':
             note = 'slot-b'
         else:
-            note = self.installer.boot_note
+            note = self.installer.boot_note or ('memory' if memory_check.doubtful else None)
         # The interface sends reboot when its countdown ends or the button is pressed; no countdown over a note to read.
         reboot_delay = 0 if note else (3 if self.mode == 'update-installer' else REBOOT_SECONDS)
         self.send(dict(screen='done', mode=self.mode, reboot_in=reboot_delay,

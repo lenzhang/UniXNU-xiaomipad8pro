@@ -17,6 +17,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import struct
@@ -42,6 +43,8 @@ for folder in ('', 'tooling/linux-build', 'tooling/persist', 'tooling/k273', 'to
     sys.path.insert(0, str(REPO / folder))
 import account_seed  # noqa: E402
 import firmware as run_time_firmware  # noqa: E402
+import memory_check  # noqa: E402
+from memory_check import until_right  # noqa: E402
 import trust_gate  # noqa: E402
 from tooling.adt import boot_args  # noqa: E402
 from tooling.persist.volumes import apfs_vm, boot, build_volumes, direct, system_disk  # noqa: E402
@@ -555,54 +558,65 @@ class Making:
         self.kept.mkdir(parents=True, exist_ok=True)
         self.result = None
 
-    def members(self, directory, disk, offset, room):
-        """direct.py make_system: every file from the network, then Apple's system image decrypted straight into its place."""
+    def fetch(self, directory):
+        """direct.py: every file from the network."""
         release = self.release
         fetched = transfer.started(release.progress, self.pins.values(), release.source, release.names, release.archive_sizes)
-        cache = directory / 'prebuilt'
-        archives(release, cache, fetched, release.status)
-        prefetch_uefi(release, cache, fetched)
-        images, encrypted = transfer.apple_images(self.source, self.pins, directory / 'apple', fetched, release.mirror, release.status)
+        self.cache = directory / 'prebuilt'
+        archives(release, self.cache, fetched, release.status)
+        prefetch_uefi(release, self.cache, fetched)
+        self.images, self.encrypted = transfer.apple_images(self.source, self.pins, directory / 'apple', fetched, release.mirror, release.status)
+
+    def members(self, directory, disk, offset, room):
+        """direct.py make_system: what fetch() got, Apple's system image decrypted straight into its place."""
+        release, images = self.release, self.images
 
         def report(step, done, total):
             release.status('decrypt', done, total, 'bytes')
 
-        written = Progress(report, 'assemble', sum(member['plain_bytes'] for member, *_ in encrypted))
-        for member, archive, key, plain in encrypted:
-            if plain:
-                decrypt(self.source, member, archive, key, plain, 0, written)
-                archive.unlink()
+        written = Progress(report, 'assemble', sum(member['plain_bytes'] for member, *_ in self.encrypted))
+        for member, archive, key, plain in self.encrypted:
+            if plain:   # its archive stays too: were the image found wrong, it would have to be downloaded again
+                decrypt(self.source, member, archive, key, plain, 0, written, kept=plain.is_file())
             else:
                 if member['plain_bytes'] > room:
                     raise ValueError(f'{member["plain"]} does not fit the new system disk')
                 decrypt(self.source, member, archive, key, disk, offset, written)
-        self.output = unpacked(release, cache, self.kept)
-        self.apple = apple_trust(images)
-        self.kernelcache = shutil.copyfile(images['KernelCache'], self.kept / 'kernelcache')
+        self.output = until_right('kernel', lambda: unpacked(release, self.cache, self.kept), contents)
+        self.apple = until_right('trust caches', lambda: apple_trust(images), bytes)
+        self.kernelcache = self.kept / 'kernelcache'
+        memory_check.copied(images['KernelCache'], self.kernelcache)
         if self.settings is not None:
             release.status('overlay')
-            tools, archive = apfs_vm.Local(directory, release.module, release.programs), directory / 'originals.tar'
-            with archive.open('wb') as out:
-                out.truncate(account_seed.ORIGINALS_SIZE)
-            size = self.pins['OS']['plain_bytes']
-            apfs_vm.job(tools, 'originals', account_seed.originals_script(), [(disk, False), (archive, True)],
-                        directory / 'originals.log', ranges={0: (offset, size)})
-            overlay = directory / 'overlay.tar'
-            overlay.unlink(missing_ok=True)
-            account_seed.overlay(overlay, self.settings, archive)
-            userland_seed.add(overlay, userland_seed.read(self.output / 'setup' / userland_seed.PACKAGE))
-            self.recipe['overlay'] = overlay
+            self.recipe['overlay'] = until_right('Data', lambda: self.overlay(directory, disk, offset), overlay_contents)
         release.status('volumes')
         return images
+
+    def overlay(self, directory, disk, offset):
+        release = self.release
+        tools, archive = apfs_vm.Local(directory, release.module, release.programs), directory / 'originals.tar'
+        with archive.open('wb') as out:
+            out.truncate(account_seed.ORIGINALS_SIZE)
+        apfs_vm.job(tools, 'originals', account_seed.originals_script(), [(disk, False), (archive, True)],
+                    directory / 'originals.log', ranges={0: (offset, self.pins['OS']['plain_bytes'])})
+        overlay = directory / 'overlay.tar'
+        overlay.unlink(missing_ok=True)
+        account_seed.overlay(overlay, self.settings, archive)
+        userland_seed.add(overlay, userland_seed.read(self.output / 'setup' / userland_seed.PACKAGE))
+        return overlay
 
     def prepare(self, tools, disk, record, seed):
         """direct.py, with the volumes made and checked: their code scanned, and the boot files that trust it."""
         self.release.status('inventory')
         stream = self.kept / 'inventory.bin'
-        build_volumes.inventory(tools, disk, record, Path(self.release.programs) / 'macho-inventory', stream)
-        roots = trust_gate.inventory_records(stream)
+
+        def scan():
+            build_volumes.inventory(tools, disk, record, Path(self.release.programs) / 'macho-inventory', stream)
+            return trust_gate.inventory_records(stream)
+        roots = until_right('inventory', scan, lambda roots: transfer.digest(stream))
         stream.unlink()
-        self.result = boot_tree(self.release, self.output, self.kept, record, seed, roots, self.apple, self.kernelcache, self.before)
+        self.result = until_right('kernel', lambda: boot_tree(self.release, self.output, self.kept, record, seed, roots, self.apple,
+                                                              self.kernelcache, self.before), boot_contents)
         return esp_files(self.result['esp'])
 
     before = ()
@@ -621,22 +635,43 @@ class Making:
         return self.result
 
 
-def decrypt(source, member, archive, key, target, offset, progress):
-    """An Apple Encrypted Archive member into TARGET at OFFSET (a file, or the system disk itself), checked against its pin. Where the
-    archive reads wrong, it is read again, or fetched again from SOURCE, there alone."""
-    reported = 0
+def contents(*paths):
+    """{file: its SHA-256} of PATHS and of what is in the folders among them."""
+    return {str(file): transfer.digest(file) for path in paths for file in (sorted(path.rglob('*')) if path.is_dir() else [path])
+            if file.is_file()}
+
+
+def overlay_contents(overlay):
+    """What is in the tar OVERLAY, but for the account's records and identifier, which are new in each (account_seed.files)."""
+    with tarfile.open(overlay) as tar:
+        return [(re.sub(r'[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}', '', entry.name), entry.mode, entry.linkname, hashlib.sha256(tar.extractfile(entry).read()).digest() if entry.isfile() else None)
+                for entry in tar if '/dslocal/' not in entry.name]
+
+
+def boot_contents(result):
+    """Those of boot_tree(), but for the device tree: each has random numbers of its own."""
+    found = contents(result['esp'], *result['files'].values(), result['userland']['package'], result['userland']['apply'])
+    return {name: digest for name, digest in found.items() if not name.endswith('.adt')}
+
+
+def decrypt(source, member, archive, key, target, offset, progress, kept=False):
+    """An Apple Encrypted Archive member into TARGET at OFFSET (a file, or the system disk itself), where KEPT may have it from before. Where
+    the archive reads wrong, it is read again, or fetched again from SOURCE, there alone; where TARGET does, it is written again there."""
+    reported, fetch = 0, transfer._fetch_inputs()
 
     def report(done, total):
         nonlocal reported
         progress.add(done - reported)
         reported = done
 
-    size, digest = transfer.apple_aea.decrypt(
+    def differs(at, found, right):
+        print(f'WRITTEN {member["plain"]} {at}: wrong; from the storage {fetch["difference"](found, right)}', flush=True)
+
+    size = transfer.apple_aea.decrypt(
         archive, target, key, offset=offset, progress=report, workers=min(4, os.cpu_count() or 1),
-        reread=functools.partial(transfer._fetch_inputs()['reread'], source, member, archive.parent))
-    if (size, digest) != (member['plain_bytes'], member['plain_sha256']):
-        print(f'{member["plain"]}: {size} bytes, SHA-256 {digest}; pinned {member["plain_bytes"]}, {member["plain_sha256"]}', flush=True)
-        raise ValueError(build_volumes.unreliable(member['plain']))
+        reread=functools.partial(fetch['reread'], source, member, archive.parent), differs=differs, kept=kept)
+    if size != member['plain_bytes']:
+        raise ValueError(f'{member["plain"]}: {size} bytes, pinned {member["plain_bytes"]}')
 
 
 def assemble(device, window, recipe, downloads, release):
@@ -646,7 +681,7 @@ def assemble(device, window, recipe, downloads, release):
     making = Making(release, account_seed.load(recipe))
     release.status('scratch')
     record = direct.assemble(device, window, downloads, macos_release.build(), release.module, release.programs,
-                             making.members, making.recipe, making.prepare, making.clearing)
+                             making.members, making.recipe, making.prepare, making.clearing, making.fetch)
     (making.result['esp'] / SCAN / 'disk.json').write_text(json.dumps(record, indent=2) + '\n')
     return making.done()
 
@@ -659,7 +694,7 @@ def assemble_beside(device, window, downloads, release, esp, installed):
     making.before = program_records(esp, installed)
     release.status('scratch')
     direct.assemble_beside(device, window, downloads, macos_release.build(), release.module, release.programs,
-                           making.members, making.recipe, making.prepare, esp, making.copied, making.clearing)
+                           making.members, making.recipe, making.prepare, esp, making.copied, making.clearing, making.fetch)
     return making.done()
 
 
@@ -700,17 +735,17 @@ def update(esp, installed, downloads, release):
         prefetch_uefi(release, cache, fetched)
         release.status('apple')
         archive = transfer.download_member(source, kernelcache, downloads, fetched, release.mirror)
-        output = unpacked(release, cache, work)
+        output = until_right('kernel', lambda: unpacked(release, cache, work), contents)
         if system:
             # Its Data store is bound to this seed.
-            return boot_tree(release, output, work, None, esp / installed / menu_config.SEED, (), apple, archive,
-                             adopted=system)
+            return until_right('kernel', lambda: boot_tree(release, output, work, None, esp / installed / menu_config.SEED, (), apple,
+                                                           archive, adopted=system), boot_contents)
         record = json.loads((esp / SCAN / 'disk.json').read_text())
         roots = json.loads((esp / SCAN / 'root-inventory.json').read_text())['records']
         seed = work / 'seed.img'
         system_disk.empty_seed(seed, record['store']['pages'] * PAGE)
-        result = boot_tree(release, output, work, record, seed, roots, (esp / SCAN / 'apple.trustcache').read_bytes(), archive,
-                           program_records(esp, installed))
+        result = until_right('kernel', lambda: boot_tree(release, output, work, record, seed, roots, (esp / SCAN / 'apple.trustcache').read_bytes(),
+                                                         archive, program_records(esp, installed)), boot_contents)
         shutil.rmtree(result['esp'] / SCAN)   # the system stays, and so does what was recorded of it
         return result
     finally:

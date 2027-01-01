@@ -19,6 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 from tooling.persist.volumes import apfs_vm, build_volumes, direct  # noqa: E402
+import memory_check  # noqa: E402
 
 
 class ScratchReuse(unittest.TestCase):
@@ -157,7 +158,8 @@ class Cryptexes(unittest.TestCase):
              'OS/System/Library/dyld/dyld_shared_cache_x86_64': b'not copied'}
 
     def copy(self, storage):
-        """STORAGE(the volume): what the storage makes of the copy, seen once memory is dropped. self.printed: what was printed."""
+        """STORAGE(the volume): what the storage makes of the copy, seen once memory is dropped. self.printed: what was printed; self.jobs."""
+        self.jobs = []
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             for name, data in self.FILES.items():
@@ -174,24 +176,40 @@ class Cryptexes(unittest.TestCase):
                 if run.returncode:
                     raise apfs_vm.Failed(name)
             self.printed = io.StringIO()
-            with mock.patch.multiple(build_volumes, volume_job=job, forget_pages=lambda fd: storage(root / 'm')), \
-                    contextlib.redirect_stdout(self.printed):
+            with mock.patch.object(build_volumes, 'volume_job', lambda *args, **options: self.jobs.append(args[1]) or job(*args, **options)), \
+                    mock.patch.object(memory_check, 'forget_pages', lambda fd: storage(root / 'm')), contextlib.redirect_stdout(self.printed):
                 build_volumes.cryptexes(mock.Mock(work=root / 'tools'), (root / 'disk', 0, 1), root / 'os.dmg', root / 'app.dmg')
+            for name, data in self.FILES.items():
+                if 'x86_64' not in name:
+                    self.assertEqual((root / 'm/Cryptexes' / name).read_bytes(), data)
+                    self.assertEqual((root / 'm/Cryptexes' / name).stat().st_mtime, (root / 'in' / name).stat().st_mtime)
             self.assertEqual({str(p.relative_to(root / 'm/Cryptexes')) for p in (root / 'm').rglob('*') if p.is_file()},
                              {name for name in self.FILES if 'x86_64' not in name})
 
     def test_a_right_copy_passes_without_the_files_left_out(self):
         self.copy(lambda volume: None)
-        self.assertEqual(self.printed.getvalue(), '')
+        self.assertEqual((self.jobs, self.printed.getvalue()), (['cryptex', 'cryptex-verify'], ''))
 
-    def test_a_file_the_storage_gives_back_wrong_fails_with_its_name(self):
+    def test_the_files_the_storage_gives_back_wrong_are_written_again_alone(self):
+        faults = iter([('OS/usr/lib/a b.dylib', 'App/Applications/x'), ('OS/usr/lib/a b.dylib',)])
+
         def change(volume):
-            path = volume / 'Cryptexes/OS/usr/lib/a b.dylib'
-            path.write_bytes(path.read_bytes()[:4096] + b'?' + path.read_bytes()[4097:])
-        with self.assertRaisesRegex(ValueError, r'内存或存储.*（a b\.dylib）.*重试.* / .*memory or storage.*\(a b\.dylib\)') as caught:
+            for name in next(faults, ()):
+                path = volume / 'Cryptexes' / name
+                path.write_bytes(path.read_bytes()[:-1] + b'?')
+        self.copy(change)
+        self.assertEqual(self.jobs, ['cryptex', 'cryptex-verify'] + ['cryptex-again', 'cryptex-verify'] * 2)
+        self.assertRegex(self.printed.getvalue(), r'CRYPTEX \./OS/usr/lib/a b\.dylib .*differ')
+        self.assertIn('AGAIN Cryptexes: 1 of 2 pieces read back wrong', self.printed.getvalue())
+
+    def test_a_file_that_stays_wrong_ends_it(self):
+        def change(volume):
+            path = volume / 'Cryptexes/App/Applications/x'
+            path.write_bytes(b'bad')
+        with self.assertRaisesRegex(ValueError, r'内存或存储.*（Cryptexes）.*重试.* / .*memory or storage.*\(Cryptexes\)') as caught:
             self.copy(change)
         self.assertLess(len(str(caught.exception)), 420)   # setup_server.MAX_ERROR_DETAIL
-        self.assertRegex(self.printed.getvalue(), r'\ACRYPTEX \./OS/usr/lib/a b\.dylib .*differ')
+        self.assertEqual(self.jobs.count('cryptex-again'), memory_check.ROUNDS - 1)
 
 
 if __name__ == '__main__':

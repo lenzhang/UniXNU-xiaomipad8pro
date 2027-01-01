@@ -6,7 +6,7 @@
 # command line, since this board's UniXNU has no args_file. The files it started before are the updater's maintenance system: they stay.
 """The installation environment the boot menu starts, on the ESP: this release's, fetched before an assembly, or a newer one in its
 place ("update-installer"). environment.Environment is a base of the installer on the tablet (tablet.TabletInstaller), which has the
-disk (esp, put, put_bytes, path, channel, fb), the battery check, the events and the transfers (assembly: transfer.py's names)."""
+disk (esp, put, path, channel, fb), the battery check, the events and the transfers (assembly: transfer.py's names)."""
 import json
 import lzma
 import os
@@ -216,7 +216,7 @@ class Environment:
             self.channel.run('sync')
         if used != directory and text is not None:
             self.events.status('menu')
-            self.put_bytes(root, MENU, set_installer(text, directory, args).encode())
+            self.put(root, MENU, set_installer(text, directory, args).encode())
             self.channel.run('sync')
         self.drop_envs(root, directory)
         self.environment = directory, args
@@ -272,7 +272,7 @@ class Environment:
                         if inner != outer:   # the environment goes by its own list, and by the release's where that fails (assembly.archives())
                             note('archives-other-build', files='+'.join(sorted(k for k in {*inner, *outer} if inner.get(k) != outer.get(k))))
             if self.auto_continue:
-                self.put_bytes(root, AUTO_UPDATE, json.dumps(self.auto_continue, indent=2).encode() + b'\n')
+                self.put(root, AUTO_UPDATE, json.dumps(self.auto_continue, indent=2).encode() + b'\n')
                 self.channel.run('sync')
             self.events.status('finish')
         self.channel.run('installer-device set-next-boot maintenance')

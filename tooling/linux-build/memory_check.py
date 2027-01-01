@@ -1,13 +1,20 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
-"""The tablet's free memory, tested once in a run of the installer after data came out wrong, and its bad pages taken out of use (W-523).
+"""A tablet whose memory or storage returns wrong data: what was written wrong is written again until it is right, the free memory is tested,
+its bad pages taken out of use (W-523), and the DDR runs slower from then on (W-532).
 
 setup_server.py begins a run; whoever finds wrong data calls suspect(). Nothing is tested where no run was begun (a tool on a computer) or
-where no data was wrong."""
+where no data was wrong. converge() is for what can be checked piece by piece, until_right() for a step that only works as a whole."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import hashlib
+import io
 import mmap
 import os
+import re
+import shutil
+import subprocess
 import time
 
 BLOCK, PAGE, LINE = 32 << 20, 4096, 64
@@ -18,24 +25,208 @@ SHOWN = 32
 # madvise(2) on Linux. Single pages come from the scattered free ones first, where the files were that read wrong; huge ones would leave
 # just those untested. SOFT_OFFLINE (root): what the page holds moves to another one, and the kernel never hands the page out again.
 NO_HUGE_PAGES, SOFT_OFFLINE = 15, 101
+# In a row, that bring nothing forward: then it is given up, and never for the number of wrong pieces. A piece that fails every other time
+# is wrong 20 times in a row once in a million; a step as a whole takes minutes, and fails less often.
+ROUNDS, TRIES = 20, 6
+# So many results of one step, all different, are not all wrong by chance: then it has something random in it, and the last one is taken.
+ALIKE = 4
+# MHz: gears of the DDR (ddr-freq-table in Xiaomi's device tree), from the top one down. Linux asks for all the bandwidth there is until every
+# device of the tree has its driver (icc_sync_state), which here is never: the DDR runs at the top all the time.
+GEARS = 4761, 4224, 3187, 2092
+SLOWER = '/sys/kernel/debug/qcom_aoss/ddr_frequency_mhz'   # asks the always-on processor for one fixed gear, until the next start
+RUNNING = '/sys/kernel/debug/qcom_stats/ddr_stats'
+# "ddr_freq=KHZ" in Android's partition mem names the gear which that very tablet must not use: Xiaomi's service ddr_freq writes it, the
+# bootloader hands it on (/memory, dis_ddr_freq), and Android's qcom-dcvs takes the gear out of its table.
+MARK = '/dev/disk/by-partlabel/mem'
+# The LLCC's banks, and in each the count of ECC errors in its tags and in its data (llcc_v6_edac_reg_offset, *_ecc_error_status1).
+BANKS, ERRORS = (0x24800000, 0x25800000, 0x24c00000, 0x25c00000), (0x47450, 0x820f8)
+gear = GEARS[0]
 waiting = []   # how this run shows its test, until the test is made
+doubtful = False   # data came out wrong in this run
+repairing = None   # tells the user that something is done again
 
 
-def begin(show):
-    """A new run. SHOW(test) calls TEST and tells the user meanwhile."""
-    waiting[:] = [show]
+def begin(show, repair=lambda: None):
+    """A new run. SHOW(test) calls TEST and tells the user meanwhile; REPAIR() tells them that something is done again."""
+    global doubtful, repairing
+    waiting[:], doubtful, repairing = [show], False, repair
+    left_out = marked()
+    if left_out is not None:
+        print(f'MEMORY DDR gear which Android leaves out on this tablet: {left_out or "none"}', flush=True)
+    if left_out == gear:
+        slower(next(mhz for mhz in GEARS if mhz < gear))
 
 
 def suspect():
-    """Data came out wrong. The first time in a run the free memory is tested; that never ends the run."""
+    """Data came out wrong. The first time in a run the free memory is tested, and the DDR runs slower; that never ends the run."""
+    global doubtful
     try:
         show = waiting.pop()
     except IndexError:
         return
+    doubtful = True
     try:
-        show(test)
+        show(settle)
     except Exception as error:
         print(f'MEMORY not tested: {type(error).__name__}: {error}', flush=True)
+
+
+def forget_pages(fd=None):
+    """What is read next, of the written file or disk FD too, comes from the storage, not from memory. FD's own pages are dropped, but on the
+    tablet that is not enough: the filesystem is on a loop device, which reads the partition through a cache of its own (loop.c without
+    direct I/O). Only the kernel's switch for all clean pages reaches that one (Linux, root)."""
+    if fd is not None and hasattr(os, 'posix_fadvise'):
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    for value in '41':   # 4: no line in the kernel's log for each 1
+        try:
+            with open('/proc/sys/vm/drop_caches', 'w') as switch:
+                switch.write(value)
+        except OSError:
+            return
+
+
+def unreliable(name):
+    """What the user is told once doing NAME again and again did not help."""
+    return (f'这台平板的内存或存储不断返回错误的数据（{name}）：出错的部分已反复重做，仍然不对。已下载的都保留：点“重试”会接着修复，'
+            f"不会重新下载。 / This tablet's memory or storage keeps returning wrong data ({name}): what was wrong was done again many times and "
+            'is still not right. The downloads are kept: Try again goes on with the repair and does not download again')
+
+
+def again(what):
+    print(f'AGAIN {what}', flush=True)
+    if doubtful:
+        repairing()
+
+
+def converge(name, todo, write, wrong):
+    """WRITE(TODO), a list, and then again and again what WRONG(those just written) finds, read from the storage, until it finds none."""
+    still = 0
+    write(todo)
+    while left := wrong(todo):
+        suspect()
+        still = still + 1 if len(left) == len(todo) else 0
+        if still == ROUNDS:
+            raise ValueError(unreliable(name))
+        again(f'{name}: {len(left)} of {len(todo)} pieces read back wrong')
+        todo = left
+        write(todo)
+
+
+def written(name, fd, pieces):
+    """PIECES, [(byte offset, data)], on the disk FD, and again those which its storage does not give back."""
+    def write(some):
+        for at, data in some:
+            if os.pwrite(fd, data, at) != len(data):
+                raise OSError(f'{name}: short write at {at}')
+
+    def wrong(some):
+        os.fsync(fd)
+        forget_pages(fd)
+        return [piece for piece in some if os.pread(fd, len(piece[1]), piece[0]) != piece[1]]
+    converge(name, list(pieces), write, wrong)
+
+
+def copied(source, target):
+    """SOURCE, a file or its bytes, as the file TARGET, on its storage."""
+    def opened():
+        return io.BytesIO(source) if isinstance(source, bytes) else open(source, 'rb')
+
+    def write(_):
+        with opened() as data, open(target, 'wb') as out:
+            shutil.copyfileobj(data, out, 4 << 20)
+            out.flush()
+            os.fsync(out.fileno())
+
+    def wrong(files):
+        with opened() as data, open(target, 'rb') as out:
+            if hasattr(os, 'posix_fadvise'):   # enough here, and the log is written this way all the time: no loop device lies under the ESP
+                os.posix_fadvise(out.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            same = hashlib.file_digest(data, 'sha256').digest() == hashlib.file_digest(out, 'sha256').digest()
+        return [] if same else files
+    converge(os.path.basename(target).removesuffix('.NEW'), [target], write, wrong)
+
+
+def until_right(name, make, same=None, tries=TRIES):
+    """MAKE(). Once data has come out wrong in this run, a MAKE that fails is made again. Where nothing would show that its result is wrong,
+    SAME(result) says what must come out alike in two of them; otherwise the first one that does not fail is taken."""
+    seen = []
+    for left in reversed(range(tries)):
+        try:
+            result = make()
+            mark = same(result) if same and doubtful else None
+        except InterruptedError:
+            raise
+        except (Exception, SystemExit) as error:   # the APFS tools end with the latter
+            if not doubtful:
+                raise
+            if not left:
+                raise ValueError(unreliable(name)) from error
+            again(f'{name}: {type(error).__name__}: {" ".join(str(error).split())[-200:]}')
+            forget_pages()   # what it read may have been right on the storage
+            continue
+        if mark is None or mark in seen:
+            return result
+        seen.append(mark)
+        if len(seen) > 1:
+            again(f'{name}: came out in {len(seen)} ways')
+        if len(seen) == ALIKE or not left:
+            return result
+
+
+def marked():
+    """The gear in MHz that Android leaves out on this tablet, 0: none, None: not a tablet."""
+    try:
+        with open(MARK, 'rb') as text:
+            found = re.search(rb'ddr_freq=(\d+)', text.read(PAGE))
+    except OSError:
+        return None
+    return int(found[1]) // 1000 if found else 0
+
+
+def slower(mhz):
+    global gear
+    try:
+        with open(SLOWER, 'w') as order:
+            order.write(str(mhz))
+    except OSError as error:
+        print(f'MEMORY DDR not set to {mhz} MHz: {error}', flush=True)
+        return False
+    gear = mhz
+    return True
+
+
+def settle():
+    """TEST; then the DDR one gear slower, and again one while TEST finds wrong lines there too. Without one that is right: that with the
+    fewest."""
+    found = {gear: test()}
+    for mhz in [mhz for mhz in GEARS if mhz < gear]:
+        if not slower(mhz):
+            return
+        found[mhz] = test()
+        if not found[mhz]:
+            return
+    slower(min(found, key=found.get))
+
+
+def ran():
+    """{MHz: seconds} at each gear of the DDR since the start, as the always-on processor counted them."""
+    try:
+        with open(RUNNING) as lines:
+            return {int(mhz): int(ticks) / 19.2e6 for mhz, ticks in re.findall(r'DDR Freq (\d+)Mhz:.*Duration \(ticks\):(\d+)', lines.read())}
+    except OSError:
+        return {}
+
+
+def cache_errors():
+    """The ECC errors which the banks of the last cache before the DDR have counted, in tags and in data, as in their registers. Another
+    process reads them: a register that the firmware keeps to itself would end this one."""
+    def read(place):
+        done = subprocess.run(['/bin/busybox', 'devmem', hex(place), '32'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        return done.stdout.strip() if not done.returncode else f'({done.returncode})'
+    try:
+        return '; '.join(f'{name} {" ".join(read(bank + at) for bank in BANKS)}' for name, at in zip(('tags', 'data'), ERRORS))
+    except OSError as error:
+        return f'not read: {error}'
 
 
 def available():
@@ -50,13 +241,13 @@ def physical(address):
 
 def test():
     """Patterns in pairs, the second the inverse of the first, each written everywhere before it is read. A block's pattern is one
-    byte, another than its neighbour's, so that a write which went astray shows too."""
+    byte, another than its neighbour's, so that a write which went astray shows too. Returns how many wrong lines were read."""
     libc = ctypes.CDLL(None, use_errno=True)
     libc.mmap.restype, libc.mmap.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_size_t, *[ctypes.c_int] * 3, ctypes.c_long]
     libc.memset.argtypes, libc.memcmp.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t], [ctypes.c_void_p] * 2 + [ctypes.c_size_t]
     libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    began, blocks, bad, once = time.monotonic(), [], {}, []
+    began, before, blocks, bad, once, lines, kinds = time.monotonic(), ran(), [], {}, [], [], []
 
     def value(block, turn):
         return ((block // BLOCK + turn // 2) * 37 ^ turn % 2 * 0xff) & 0xff
@@ -75,26 +266,36 @@ def test():
 
     def check(block, turn):
         right = value(block, turn)
-        good, found = bytes([right]) * PAGE, False
+        old = value(block, turn - 1) if turn else 0   # new memory is all zeros
+        good, found = bytes([right]) * PAGE, Counter()
         if ctypes.string_at(block, PAGE) == good and not libc.memcmp(block, block + PAGE, BLOCK - PAGE):
             return
         for page in range(block, block + BLOCK, PAGE):
             data = ctypes.string_at(page, PAGE)
             if data == good:
                 continue
-            found = True
-            if page in bad or len(bad) < MOST:
-                fault = bad.setdefault(page, dict(block=block, turns=0, places=set(), ones=0, zeros=0))
+            fault = bad.setdefault(page, dict(block=block, turns=0, places=set(), ones=0, zeros=0)) if page in bad or len(bad) < MOST else None
+            if fault:
                 fault['turns'] += 1
-                for at in range(PAGE):
-                    if data[at] != right:
-                        fault['places'].add(at)
-                        fault['ones'] |= data[at] & ~right
-                        fault['zeros'] |= right & ~data[at]
+            for start in range(0, PAGE, LINE):
+                line = data[start:start + LINE]
+                if line == good[:LINE]:
+                    continue
+                has = set(line)
+                found['the old content' if has == {old} else 'another pattern' if len(has) == 1 else 'old and new content' if has == {old, right}
+                      else 'something else'] += 1
+                if fault:
+                    lines.append((turn, page + start, line))
+                    for at, byte in enumerate(line, start):
+                        if byte != right:
+                            fault['places'].add(at)
+                            fault['ones'] |= byte & ~right
+                            fault['zeros'] |= right & ~byte
+        kinds.append(found)
         if not found:
             once.append(block)
 
-    ranges, kept, turn = [], set(), 0
+    ranges, kept, turn, moved, where = [], set(), 0, 0, Counter()
     try:
         with ThreadPoolExecutor(os.cpu_count()) as pool:
             list(pool.map(take, range(os.cpu_count())))
@@ -102,9 +303,12 @@ def test():
                 if turn:
                     list(pool.map(fill, blocks, [turn] * len(blocks)))
                 list(pool.map(check, blocks, [turn] * len(blocks)))
+                # By now the caches have held other blocks: a line that is the same again is so in the DDR.
+                moved += sum(ctypes.string_at(place, LINE) != line for when, place, line in lines if when == turn)
                 turn += 1
         for place, page in sorted((physical(page), page) for page in bad):
             fault = bad[page]
+            where[place >> 30] += 1
             if libc.madvise(page, PAGE, SOFT_OFFLINE):
                 kept.add(fault['block'])   # stays ours, which keeps it from others too
             if not ranges or ranges[-1]['end'] != place:
@@ -117,9 +321,19 @@ def test():
         for block in blocks:
             if block not in kept:
                 libc.munmap(block, BLOCK)
-    print(f'MEMORY {len(blocks) * BLOCK >> 20} MiB of free memory tested with {turn} patterns in {time.monotonic() - began:.0f} s: {len(bad)} bad '
-          f'pages of 4 KiB in {len(ranges)} ranges, {len(kept)} blocks kept; {len(once)} times a block was wrong once and right when read again',
-          flush=True)
+    seen = {mhz: seconds - before.get(mhz, 0) for mhz, seconds in ran().items()}
+    kinds = sum(kinds, Counter())
+    total, written = sum(kinds.values()) + len(once), len(blocks) * BLOCK * turn / 1e9
+    print(f'MEMORY {len(blocks) * BLOCK >> 20} MiB of free memory tested with {turn} patterns in {time.monotonic() - began:.0f} s, DDR asked for '
+          f'{gear} MHz and seen at {", ".join(f"{mhz} for {seconds:.0f} s" for mhz, seconds in seen.items() if seconds > .5) or "no gear"}: '
+          f'{total} wrong lines of {LINE} bytes, {total / (written or 1):.2f} per GB written', flush=True)
+    print(f'MEMORY ECC errors counted by the LLCC: {cache_errors()}', flush=True)
+    if not total:
+        return 0
+    print(f'MEMORY the wrong lines held: {", ".join(f"{kind} {count}" for kind, count in kinds.most_common())}; {moved} came otherwise when read '
+          f'again later, and {len(once)} more were right at once. {len(bad)} bad pages of 4 KiB in {len(ranges)} ranges, {len(kept)} blocks kept; '
+          f'pages in each GiB of addresses: {", ".join(f"{gib}: {count}" for gib, count in where.items())}', flush=True)
     for last in ranges[:SHOWN]:
         print(f'MEMORY {last["start"]:#x} to {last["end"] - 1:#x}: {last["bytes"]} bytes in {last["lines"]} lines of 64, wrong in '
               f'{last["turns"]} patterns; bits that read 1 for 0: {last["ones"]:#04x}, 0 for 1: {last["zeros"]:#04x}', flush=True)
+    return total

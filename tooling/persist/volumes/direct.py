@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 
 from . import apfs_vm, build_volumes, system_disk
+from .system_disk import memory_check
 
 PAGE, MIB, GIB = 4096, 1 << 20, 1 << 30
 # The pages the system disk fills before finish(): macOS 27.3.1's (26C91) with the default account ends 22.2 GiB into the disk.
@@ -125,10 +126,8 @@ def store_commit(window, fd, prefix, extra):
     for page in [*range(prefix // 8 * 8, prefix), *extra]:
         bitmap[page >> 3] |= 1 << (page & 7)
     present = sum(b.bit_count() for b in bitmap)
-    window.write(fd, 1, bitmap)
-    os.fsync(fd)
-    window.write(fd, 0, system_disk.store_header(window.pages, present, window.bound_lba))
-    os.fsync(fd)
+    for block, data in ((1, bytes(bitmap)), (0, system_disk.store_header(window.pages, present, window.bound_lba))):   # the header last
+        memory_check.written('store', fd, [(window.position(block, len(data)), data)])
     return present
 
 
@@ -151,8 +150,9 @@ def make_system(disk, size, grown, directory, tools, members, recipe):
         return build_volumes.system(tools, Path(disk), size, images.get, recipe, tmp=Path(tmp), grown=grown)
 
 
-def assemble(device, window, downloads, build, module, programs, members, recipe, prepare, clearing=None):
-    """Fresh install. prepare scans the finished volumes and stages the matching boot set outside scratch. CLEARING: zero()'s progress."""
+def assemble(device, window, downloads, build, module, programs, members, recipe, prepare, clearing=None, fetch=lambda directory: None):
+    """Fresh install. prepare scans the finished volumes and stages the matching boot set outside scratch. CLEARING: zero()'s progress.
+    FETCH(the scratch directory) downloads: once, while all after it is done again where wrong data spoils it."""
     logical = window.pages * PAGE
     first, workspace = workspace_of(window.size, window.pages)
     _, main = system_disk.geometry(logical)
@@ -166,12 +166,17 @@ def assemble(device, window, downloads, build, module, programs, members, recipe
             raise ValueError('partition shorter than the store window')
         window.write(dest.fileno(), 0, bytes(PAGE))
         os.fsync(dest.fileno())
-        zero(device, start, workspace * PAGE, clearing)
         disk = loop(device, start, logical)
         try:
             with scratch_filesystem(device, start + workspace*PAGE, tail, Path(downloads), dict(macos=build)):
                 tools = apfs_vm.Local(downloads, module, programs)
-                make_system(disk, logical, grown, Path(downloads), tools, members, recipe)
+                fetch(Path(downloads))
+
+                def make():
+                    build_volumes.from_storage(disk)   # nothing of an attempt before may be written after this
+                    zero(device, start, workspace * PAGE, clearing)
+                    make_system(disk, logical, grown, Path(downloads), tools, members, recipe)
+                memory_check.until_right('macOS', make)
             with tempfile.TemporaryDirectory() as folder:
                 tools = apfs_vm.Local(folder, module, programs)
                 written = system_disk.finish(disk, tools.mkapfs())
@@ -188,7 +193,7 @@ def assemble(device, window, downloads, build, module, programs, members, recipe
 
 
 def assemble_beside(device, window, downloads, build, module, programs, members, recipe, prepare, esp, progress=None,
-                    clearing=None):
+                    clearing=None, fetch=lambda directory: None):
     """Reserve two runs in the current checkpoint. Release downloads before relocation and hold the source disk."""
     from .installation import resume
     with open(device, 'r+b', buffering=0) as dest:
@@ -203,11 +208,16 @@ def assemble_beside(device, window, downloads, build, module, programs, members,
         offset, size = window.position(first, blocks*PAGE), blocks*PAGE
         key = dict(macos=build, checkpoint=system.xid)
         with scratch_filesystem(device, window.position(scratch, length*PAGE), length*PAGE, Path(downloads), key):
-            zero(device, offset, size, clearing)
+            fetch(Path(downloads))
             disk = loop(device, offset, size)
             try:
                 tools = apfs_vm.Local(downloads, module, programs)
-                record = make_system(disk, size, None, Path(downloads), tools, members, recipe)
+
+                def make():
+                    build_volumes.from_storage(disk)   # nothing of an attempt before may be written after this
+                    zero(device, offset, size, clearing)
+                    return make_system(disk, size, None, Path(downloads), tools, members, recipe)
+                record = memory_check.until_right('macOS', make)
                 record.update(boot=build_volumes.boot_properties(record), store=vars(window))
                 seed = Path(downloads)/'scratch-disk.img'
                 system_disk.empty_seed(seed, window.pages * PAGE)

@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """The screen moves on work reported by the installer, including its real file and link callbacks."""
+import io
 import json
 from pathlib import Path
 import sys
+import tarfile
 import tempfile
 import types
 import unittest
@@ -60,18 +62,13 @@ class Substeps(unittest.TestCase):
             self.assertGreater(p.message()['fraction'], previous)
             self.assertLess(p.message()['fraction'], 1)
 
-    def test_write_and_readback_only_count_matching_chunks(self):
+    def test_write_and_readback_are_counted(self):
         source, dest = self.root / 'source', self.root / 'dest'
         source.write_bytes(b'123456')
         dest.write_bytes(bytes(6))
         with mock.patch.object(local, 'CHUNK', 4):
             local.write_image(source, dest, self.report)
         self.assertEqual(self.events, [(phase, count, 6, 'bytes') for phase in ('write', 'verify') for count in (0, 4, 6)])
-        self.events.clear()
-        with mock.patch.object(local.os, 'fsync', lambda fd: dest.write_bytes(b'bad!!!')):
-            with self.assertRaisesRegex(ValueError, 'reads back differently'):
-                local.write_image(source, dest, self.report)
-        self.assertEqual(self.events[-1], ('verify', 0, 6, 'bytes'))
 
     def test_each_extraction_is_reported_before_it_runs(self):
         release = types.SimpleNamespace(status=self.report, programs=self.root)
@@ -94,6 +91,36 @@ class Substeps(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'link failed'):
             assembly.link_collection(link, self.root, self.root, board, {}, self.report)
         self.assertEqual(self.events, [('link', 0, 2), ('link', 2, 2)])
+
+    def test_after_wrong_data_the_scan_of_the_code_must_come_out_twice(self):
+        scans = iter((b'a', b'b', b'b'))
+        making = object.__new__(assembly.Making)
+        making.release, making.kept = types.SimpleNamespace(status=self.report, programs=self.root), self.root
+        making.output = making.apple = making.kernelcache = None
+        with mock.patch.object(assembly.build_volumes, 'inventory', lambda *args: args[-1].write_bytes(next(scans))), \
+                mock.patch.object(assembly.trust_gate, 'inventory_records', lambda stream: stream.read_bytes()), \
+                mock.patch.object(assembly, 'boot_tree', lambda *args: dict(esp=None, roots=args[5])), \
+                mock.patch.object(assembly, 'boot_contents', str), mock.patch.object(assembly, 'esp_files'), \
+                mock.patch.multiple(assembly.memory_check, doubtful=True, repairing=lambda: None):
+            making.prepare(None, None, None, None)
+        self.assertEqual((making.result['roots'], next(scans, None)), (b'b', None))
+
+    def test_two_overlays_of_one_account_compare_equal(self):
+        """Each has a salt and an identifier of its own; what came out of the system image must be alike."""
+        found = []
+        for count, word in enumerate((b'one', b'one', b'two')):
+            originals, overlay = self.root / 'originals.tar', self.root / f'{count}.tar'
+            with tarfile.open(originals, 'w') as tar:
+                pass
+            assembly.account_seed.overlay(overlay, dict(user='local', password='word word'), originals)
+            with tarfile.open(overlay, 'a') as tar:
+                entry = tarfile.TarInfo('usr/local/program')
+                entry.size = 3
+                tar.addfile(entry, io.BytesIO(word))
+            found.append((assembly.transfer.digest(overlay), assembly.overlay_contents(overlay)))
+        self.assertNotEqual(found[0][0], found[1][0])
+        self.assertEqual(found[0][1], found[1][1])
+        self.assertNotEqual(found[1][1], found[2][1])
 
     def test_relocation_counts_pages_without_guessing_a_total(self):
         making = assembly.Making.__new__(assembly.Making)

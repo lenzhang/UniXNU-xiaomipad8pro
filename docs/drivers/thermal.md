@@ -897,7 +897,8 @@ polled path. The Android comparison mode retains its own governor.
 ### The clusters' memory vote
 
 Each cluster needs the DRAM rate that stock's `qcom,memlat` maps its clock to (`Sm8750ClusterMemoryKbps`, from 547 MHz up to 4761 MHz
-at the last step), and the higher of the two is voted (`PianoCpuIcc.cpp` over `Sm8750BandwidthVotes.h`). The scheduler's callbacks,
+at the last step), and the higher of the two is voted (`PianoCpuIcc.cpp` over `Sm8750BandwidthVotes.h`). The gear that Xiaomi may
+have barred on a tablet is not respected yet ([DDR gears](ddr-gears.md)). The scheduler's callbacks,
 the storage clock floor, the stall watch and the end of each pass of the thermal thread say when a clock moved. A higher need counts
 once it lasted 8 ms, so a burst that ends sooner moves nothing. A lower one counts after 64 ms without more, by the most needed in
 that time. Two thread calls send it; the thermal thread never waits for the RSC. A vote the RSC did not take is sent again after 64 ms.

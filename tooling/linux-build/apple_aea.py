@@ -29,6 +29,7 @@ import http.client
 import json
 import os
 import plistlib
+import stat
 import struct
 import threading
 import time
@@ -37,6 +38,9 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
+
+from memory_check import converge, forget_pages
 
 PROFILE_SYMMETRIC = 1
 CHECKSUM_BYTES = {0: 0, 1: 8, 2: 32}
@@ -242,86 +246,101 @@ def archive_key(values, pem):
                      base64.b64decode(response["wrapped-key"]))
 
 
-def _zero(out, at, length):
+def _put(fd, data, at):
+    if os.pwrite(fd, data, at) != len(data):
+        raise OSError(f"short write at {at}")
+
+
+def _zero(fd, at, length):
     """Zero a window of the output (hole-punching where the OS supports it, else writing zeros): a
     reused output file must never keep stale bytes under an all-zero plaintext block."""
     if hasattr(os, "FALLOC_FL_PUNCH_HOLE"):
         try:
-            os.fallocate(out.fileno(), os.FALLOC_FL_PUNCH_HOLE | os.FALLOC_FL_KEEP_SIZE, at, length)
+            os.fallocate(fd, os.FALLOC_FL_PUNCH_HOLE | os.FALLOC_FL_KEEP_SIZE, at, length)
             return
         except OSError:
             pass
-    out.seek(at)
-    out.write(b"\0" * length)
+    _put(fd, bytes(length), at)
 
 
-def forget_pages(fd):
-    """What is read of the written file or disk FD next comes from the storage, not from memory. Its own pages are dropped, but on the tablet
-    that is not enough: the filesystem is on a loop device, which reads the partition through a cache of its own (loop.c without
-    direct I/O). Only the kernel's switch for all clean pages reaches that one (Linux, root)."""
-    if hasattr(os, 'posix_fadvise'):
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    for value in '41':   # 4: no line in the kernel's log for each 1
-        try:
-            with open('/proc/sys/vm/drop_caches', 'w') as switch:
-                switch.write(value)
-        except OSError:
-            return
-
-
-def _window_digest(out, offset, size):
-    """The digest of the actually written file window, read back from TARGET: a stale byte or a skipped
-    block can never yield a "correct" digest over corrupted output, nor a page that is right in memory only.
-    What was read is dropped again, so that all of it passes through the same little memory."""
-    digest = hashlib.sha256()
-    out.seek(offset)
-    remaining = size
-    while remaining:
-        forget_pages(out.fileno())
-        want = min(READ_BACK, remaining)
-        chunk = out.read(want)
-        if len(chunk) != want:
-            raise Invalid("AEA output window readback is short")
-        digest.update(chunk)
-        remaining -= want
-    return digest
+def _write(fd, plain, at):
+    """Write a segment's plaintext: nonzero blocks are written, all-zero blocks are explicitly zeroed
+    (never skipped over stale bytes of a reused output file)."""
+    view = memoryview(plain)
+    for start in range(0, len(plain), ZERO_BLOCK):
+        end = min(start + ZERO_BLOCK, len(plain))
+        if plain.count(0, start, end) != end - start:
+            _put(fd, view[start:end], at + start)
+        else:
+            _zero(fd, at + start, end - start)
 
 
 def _open_output(target):
-    """The output fd: read-write (O_WRONLY would break the digest readback with EBADF), no truncation,
+    """The output fd: read-write (O_WRONLY would break the readback with EBADF), no truncation,
     so a sparse file can receive the payload in a window."""
     return os.fdopen(os.open(target, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644), "r+b")
 
 
-def decrypt(source, target, key, offset=0, progress=None, workers=None, reread=None):
-    """Write the plain archive into TARGET at OFFSET; return (size, sha256 of the written window).
+class _Segment(NamedTuple):
+    at: int         # in the plain archive
+    size: int
+    stored_at: int  # in the encrypted one
+    packed: int
+    index: int      # in its cluster
+    prk: bytes      # the cluster's
+    mac: bytes
+    checksum: bytes
 
-    TARGET is opened without truncation, so a sparse file can receive the
-    payload in a window. All-zero blocks are explicitly zeroed (hole-punched
-    where supported), so a reused window never keeps stale bytes. The
-    returned digest is read back from TARGET after the writes land.
-    REREAD(at, data) gives the archive's bytes from AT once more, in place of
-    DATA which did not authenticate, until it raises.
+
+def decrypt(source, target, key, offset=0, progress=None, workers=None, reread=None, differs=None, kept=False):
+    """Write the plain archive into TARGET at OFFSET, and every segment of it that does not come back from
+    the storage right once more, until all do; return its size. What a segment must be is Apple's own
+    SHA-256 of it, out of the authenticated archive, so a right result never rests on memory staying right.
+
+    TARGET is opened without truncation, so a sparse file can receive the payload in a window. All-zero
+    blocks are explicitly zeroed (hole-punched where supported), so a reused window never keeps stale
+    bytes. KEPT: TARGET may have it already, and only what it has not is written.
+    REREAD(at, data) gives the archive's bytes from AT once more, in place of DATA which did not
+    authenticate, until it raises. DIFFERS(at, found, right) hears of a segment that came back wrong,
+    before it is written again.
     """
-    profile, auth, values = metadata(source)
+    profile, auth, _ = metadata(source)
     if profile & 0xFFFFFF != PROFILE_SYMMETRIC:
         raise Invalid("unsupported AEA profile")
     lzfse = _Lzfse()
     total_in = os.path.getsize(source)
     workers = workers or min(4, os.cpu_count() or 1)
-    with open(source, "rb") as stream, _open_output(target) as out:
-        stream.seek(12 + len(auth))
-        salt = stream.read(32)
-        main = _hkdf(key, salt, b"AEA_AMK" + struct.pack("<I", profile), 32)
-        root_mac, root_data, cluster_mac = stream.read(32), stream.read(48), stream.read(32)
-        rk = _hkdf(main, b"", b"AEA_RHEK", 80)
-        mac = hmac.new(rk[:32], cluster_mac, hashlib.sha256)
-        mac.update(auth)
-        mac.update(root_data)
-        mac.update(struct.pack("<Q", 32 + len(auth)))
-        if not hmac.compare_digest(mac.digest(), root_mac):
-            raise Invalid("AEA root header authentication failed (wrong key?)")
-        root = _ctr(rk[32:64], rk[64:80], root_data)
+    with open(source, "rb") as stream, _open_output(target) as out, ThreadPoolExecutor(workers) as pool:
+        fd = out.fileno()
+
+        def read(at, length, opened):
+            """OPENED(the archive's LENGTH bytes at AT), which raises Invalid for what does not authenticate."""
+            data = os.pread(stream.fileno(), length, at)
+            if len(data) != length:
+                raise Invalid("truncated AEA archive")
+            while True:
+                try:
+                    return opened(data)
+                except Invalid:
+                    if not reread:
+                        raise
+                    data = reread(at, data)
+
+        def opened_root(data):
+            auth, data = data[12:-144], data[-144:]
+            salt, root_mac, root_data, cluster_mac = data[:32], data[32:64], data[64:112], data[112:]
+            main = _hkdf(key, salt, b"AEA_AMK" + struct.pack("<I", profile), 32)
+            rk = _hkdf(main, b"", b"AEA_RHEK", 80)
+            mac = hmac.new(rk[:32], cluster_mac, hashlib.sha256)
+            mac.update(auth)
+            mac.update(root_data)
+            mac.update(struct.pack("<Q", 32 + len(auth)))
+            if not hmac.compare_digest(mac.digest(), root_mac):
+                raise Invalid("AEA root header authentication failed (wrong key?)")
+            return main, cluster_mac, _ctr(rk[32:64], rk[64:80], root_data)
+
+        stored = 12 + len(auth) + 144
+        main, cluster_mac, root = read(0, stored, opened_root)
         size, encrypted, segment, per_cluster, compression, checksum = struct.unpack_from("<QQIIBB", root)
         if encrypted != total_in:
             raise Invalid("AEA archive is incomplete")
@@ -330,102 +349,104 @@ def decrypt(source, target, key, offset=0, progress=None, workers=None, reread=N
             raise Invalid("unsupported AEA layout")
         entry = 8 + CHECKSUM_BYTES[checksum]
 
-        def segment_job(at, data, *segment):
-            while True:
-                try:
-                    return opened(data, *segment)
-                except Invalid:
-                    if not reread:
-                        raise
-                    data = reread(at, data)
+        segments, at, cluster = [], 0, 0
+        while at < size:
+            ck = _hkdf(main, b"", b"AEA_CK" + struct.pack("<I", cluster), 32)
+            material = _hkdf(ck, b"", b"AEA_CHEK", 80)
 
-        def opened(data, prk, index, plain_size, expected_mac, expected_sum):
-            k = _expand(prk, b"AEA_SK" + struct.pack("<I", index), 80)
-            if not hmac.compare_digest(_mac(k[:32], data), expected_mac):
-                raise Invalid(f"AEA segment {index} authentication failed")
-            plain = _ctr(k[32:64], k[64:80], data)
-            if len(data) != plain_size:
-                if compression != ord("e"):
-                    raise Invalid("AEA segment compression mismatch")
-                plain = lzfse(plain, plain_size)
-            if checksum == 2 and hashlib.sha256(plain).digest() != expected_sum:
-                raise Invalid(f"AEA segment {index} checksum mismatch")
-            return plain
-
-        done = 0
-        with ThreadPoolExecutor(workers) as pool:
-            cluster = 0
-            while done < size:
-                ck = _hkdf(main, b"", b"AEA_CK" + struct.pack("<I", cluster), 32)
-                material = _hkdf(ck, b"", b"AEA_CHEK", 80)
-                headers = stream.read(entry * per_cluster)
-                macs = stream.read(32 + 32 * per_cluster)
-                if len(macs) != 32 + 32 * per_cluster:
-                    raise Invalid("truncated AEA cluster")
+            def opened_cluster(data):
+                headers, macs = data[:entry * per_cluster], data[entry * per_cluster:]
                 if not hmac.compare_digest(_mac(material[:32], headers, macs), cluster_mac):
                     raise Invalid(f"AEA cluster {cluster} authentication failed")
-                cluster_mac = macs[:32]
-                headers = _ctr(material[32:64], material[64:80], headers)
-                prk = _extract(b"", ck)
-                jobs, queued = [], done
-                for index in range(per_cluster):
-                    plain_size, packed = struct.unpack_from("<II", headers, index * entry)
-                    expected = min(segment, size - queued)
-                    if plain_size != expected:
-                        raise Invalid("AEA segment size mismatch")
-                    if expected == 0:
-                        if packed:
-                            raise Invalid("nonempty unused AEA segment")
-                        continue
-                    if not 0 < packed <= segment:
-                        raise Invalid("invalid AEA segment size")
-                    at = stream.tell()
-                    data = stream.read(packed)
-                    if len(data) != packed:
-                        raise Invalid("truncated AEA segment")
-                    checksum_bytes = headers[index * entry + 8:(index + 1) * entry]
-                    future = pool.submit(segment_job, at, data, prk, index, plain_size,
-                                         macs[32 + 32 * index:64 + 32 * index], checksum_bytes)
-                    jobs.append((future, plain_size))
-                    queued += plain_size
-                    # Bound memory to a few segments per worker.
-                    if len(jobs) >= workers * 2:
-                        done = _drain(jobs[:1], out, offset, done)
-                        jobs = jobs[1:]
-                done = _drain(jobs, out, offset, done)
-                if progress:
-                    progress(done, size)
-                cluster += 1
-            padding = stream.read()
+                return _ctr(material[32:64], material[64:80], headers), macs
+
+            length = (entry + 32) * per_cluster + 32
+            headers, macs = read(stored, length, opened_cluster)
+            stored += length
+            cluster_mac = macs[:32]
+            prk = _extract(b"", ck)
+            for index in range(per_cluster):
+                plain_size, packed = struct.unpack_from("<II", headers, index * entry)
+                if plain_size != min(segment, size - at):
+                    raise Invalid("AEA segment size mismatch")
+                if plain_size == 0:
+                    if packed:
+                        raise Invalid("nonempty unused AEA segment")
+                    continue
+                if not 0 < packed <= segment:
+                    raise Invalid("invalid AEA segment size")
+                segments.append(_Segment(at, plain_size, stored, packed, index, prk, macs[32 + 32 * index:64 + 32 * index],
+                                         headers[index * entry + 8:(index + 1) * entry]))
+                at += plain_size
+                stored += packed
+            cluster += 1
+
+        def opened_padding(data):
             pad_key = _hkdf(main, b"", b"AEA_PAK", 80)
-            if not hmac.compare_digest(hmac.new(pad_key[:32], padding, hashlib.sha256).digest(),
-                                       cluster_mac):
+            if not hmac.compare_digest(hmac.new(pad_key[:32], data, hashlib.sha256).digest(), cluster_mac):
                 raise Invalid("AEA padding authentication failed")
-        end = offset + size
-        out.seek(0, os.SEEK_END)
-        if out.tell() < end:
-            out.truncate(end)
-        out.flush()
-        os.fsync(out.fileno())
-        digest = _window_digest(out, offset, size)
-    return size, digest.hexdigest()
 
+        read(stored, total_in - stored, opened_padding)
 
-def _drain(jobs, out, offset, done):
-    """Write the segments' plaintext into the output window: nonzero blocks are written, all-zero
-    blocks are explicitly zeroed (never skipped over stale bytes of a reused output file)."""
-    for future, plain_size in jobs:
-        plain = future.result()
-        view = memoryview(plain)
-        for at in range(0, len(plain), ZERO_BLOCK):
-            end = min(at + ZERO_BLOCK, len(plain))
-            if plain.count(0, at, end) != end - at:
-                out.seek(offset + done + at)
-                out.write(view[at:end])
-            else:
-                _zero(out, offset + done + at, end - at)
-        done += plain_size
-    return done
+        def plain_of(one):
+            k = _expand(one.prk, b"AEA_SK" + struct.pack("<I", one.index), 80)
+
+            def opened(data):
+                if not hmac.compare_digest(_mac(k[:32], data), one.mac):
+                    raise Invalid(f"AEA segment at {one.at} authentication failed")
+                plain = _ctr(k[32:64], k[64:80], data)
+                if len(data) != one.size:
+                    if compression != ord("e"):
+                        raise Invalid("AEA segment compression mismatch")
+                    plain = lzfse(plain, one.size)
+                if checksum == 2 and hashlib.sha256(plain).digest() != one.checksum:
+                    raise Invalid(f"AEA segment at {one.at} checksum mismatch")
+                return plain
+            return read(one.stored_at, one.packed, opened)
+
+        def right(one):
+            found = os.pread(fd, one.size, offset + one.at)
+            if checksum == 2:
+                return hashlib.sha256(found).digest() == one.checksum
+            return found == plain_of(one)
+
+        def wrong(some):
+            """Those of SOME which the storage gives back wrong. What was read is dropped again and again, so that
+            all of it passes through the same little memory."""
+            os.fsync(fd)
+            found, batch = [], max(1, READ_BACK // segment)
+            for first in range(0, len(some), batch):
+                forget_pages(fd)
+                part = some[first:first + batch]
+                found += [one for one, good in zip(part, pool.map(right, part)) if not good]
+            return found
+
+        rounds = 0
+
+        def put(one):
+            plain = plain_of(one)
+            if rounds and differs:
+                differs(one.at, os.pread(fd, one.size, offset + one.at), plain)
+            _write(fd, plain, offset + one.at)
+            return one.size
+
+        def write(some):
+            nonlocal rounds
+            done = told = size - sum(one.size for one in some)
+            for count in pool.map(put, some):
+                done += count
+                if progress and not rounds and (done - told >= READ_BACK or done == size):
+                    told = done
+                    progress(done, size)
+            rounds += 1
+
+        if os.fstat(fd).st_size < offset + size and stat.S_ISREG(os.fstat(fd).st_mode):
+            out.truncate(offset + size)
+        todo = wrong(segments) if kept else segments
+        if progress and not todo:
+            progress(size, size)
+        converge(Path(source).stem, todo, write, wrong)
+    return size
 
 
 def koly(path):
@@ -490,8 +511,8 @@ def main():
             pem = args.fcs_pem.read_bytes()
         else:
             pem = fcs_key_pem(values)
-        size, sha = decrypt(args.source, args.target, archive_key(values, pem), offset=args.offset)
-        print(f"{args.target}: {size} bytes, sha256 {sha}")
+        size = decrypt(args.source, args.target, archive_key(values, pem), offset=args.offset)
+        print(f"{args.target}: {size} bytes, read back right")
 
 
 if __name__ == "__main__":

@@ -5,16 +5,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 from tooling.adt import boot_args
 from tooling.persist.volumes import apfs_vm, boot, build_volumes as build, direct, installation as inst, system_disk as sd
+from tooling.persist.volumes.system_disk import memory_check
 from tooling.persist.volumes.tests.checkpoint import container, tools, P
 
 
@@ -199,6 +201,13 @@ class Files(unittest.TestCase):
         self.assertEqual(self.target.read_bytes()[-P:], b'K'*P)
 
     def test_direct_beside(self):
+        self.beside([])
+
+    def test_direct_beside_makes_the_volumes_again_after_wrong_data(self):
+        self.beside([apfs_vm.Failed('Data'), SystemExit('checksum mismatch')])
+
+    def beside(self, failures):
+        attempts, fetched = 1 + len(failures), []
         # Shrink the two scratch runs and inner GPT prefix for this tiny allocation map.
         with patch.object(sd, 'main_window', return_value=1), patch.multiple(direct, BESIDE=96*P, SCRATCH=80*P):
             # Keep the live main container separate from the ISC at page 256.
@@ -212,6 +221,8 @@ class Files(unittest.TestCase):
                 return first
             def make(disk, size, grown, tmp, *unused):
                 self.assertIsNone(grown)
+                if failures:
+                    raise failures.pop()
                 for i, block in self.new.items():
                     os.pwrite(self.fd, block, disk+(1+i)*P)
                 return record(self.new)
@@ -225,10 +236,12 @@ class Files(unittest.TestCase):
                 return self.files
             with patch.object(direct, 'scratch_filesystem', scratch), patch.object(direct, 'zero') as zero, \
                     patch.object(direct, 'loop', source), patch.object(direct, 'detach') as detach, \
-                    patch.object(direct, 'make_system', make):
+                    patch.object(direct, 'make_system', make), patch.object(build, 'from_storage'), \
+                    patch.object(memory_check, 'doubtful', bool(failures)), patch.object(memory_check, 'repairing', lambda: None):
                 plan = direct.assemble_beside(self.target, self.window, downloads, '27.3.1', 'apfs', self.root,
-                                              None, {}, prepare, self.esp)
-            zero.assert_called_once_with(self.target, self.window.position(runs[0][0], 96*P), 96*P, None)
+                                              None, {}, prepare, self.esp, fetch=fetched.append)
+            self.assertEqual(fetched, [downloads])
+            self.assertEqual(zero.call_args_list, [call(self.target, self.window.position(runs[0][0], 96*P), 96*P, None)] * attempts)
             detach.assert_called_once()
             self.assertEqual(plan['xid'], (1, 2))
             self.assertEqual(self.state()[1][1::2], hashes[1::2])
@@ -266,7 +279,7 @@ class Files(unittest.TestCase):
             yield
         with patch.object(direct, 'scratch_filesystem', scratch), patch.object(direct, 'zero') as zero, \
                 patch.object(direct, 'loop', return_value='loop') as loop, patch.object(direct, 'detach') as detach, \
-                patch.object(sd, 'finish', return_value={w.pages-1}), patch.object(build, 'check'), \
+                patch.object(sd, 'finish', return_value={w.pages-1}), patch.object(build, 'check'), patch.object(build, 'from_storage'), \
                 patch.object(sd, 'volumes', return_value=record(self.new)), patch.object(build, 'system') as system:
             direct.assemble(self.target, w, downloads, '27.3.1', 'apfs', self.root, members, {}, prepare)
             zero.assert_called_once_with(self.target, begin, 24 << 30, None)
@@ -280,6 +293,85 @@ class Files(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '24 GiB'):
                 direct.assemble(self.target, self.window, downloads, 'old', 'apfs', self.root, members, {}, prepare)
             zero.assert_called_once()
+
+    def test_wrong_data_makes_the_volumes_again_and_downloads_nothing(self):
+        w = inst.Window('macos_data', P, (48 << 30)//P, 12345)
+        with self.target.open('wb') as out:
+            out.truncate(w.offset+w.size)
+        done = []
+        def system(tools, disk, size, image, recipe, tmp, grown):
+            done.append('system')
+            if done.count('system') < 3:
+                raise apfs_vm.Failed('Data')
+        @contextmanager
+        def scratch(*args):
+            yield
+            done.append('downloads gone')
+        for doubtful in (False, True):
+            done.clear()
+            with patch.object(direct, 'scratch_filesystem', scratch), patch.object(direct, 'loop', return_value='loop'), \
+                    patch.object(direct, 'zero', lambda *args: done.append('zero')), patch.object(direct, 'detach'), \
+                    patch.object(sd, 'finish', return_value={w.pages-1}), patch.object(sd, 'volumes', return_value=record(self.new)), \
+                    patch.object(build, 'from_storage', lambda disk: done.append('flush')), patch.object(build, 'check'), \
+                    patch.object(build, 'system', system), patch.object(memory_check, 'doubtful', doubtful), \
+                    patch.object(memory_check, 'repairing', lambda: None):
+                def install():
+                    direct.assemble(self.target, w, self.root/'scratch', '27.3.1', 'apfs', self.root,
+                                    lambda *args: done.append('members') or {'OS': None}, {}, lambda *args: done.append('boot files'),
+                                    fetch=lambda directory: done.append('fetch'))
+                attempt = ['flush', 'zero', 'members', 'system']
+                if doubtful:
+                    install()
+                    self.assertEqual(done, ['fetch', *attempt*3, 'downloads gone', 'boot files'])
+                else:
+                    with self.assertRaises(apfs_vm.Failed):
+                        install()
+                    self.assertEqual(done, ['fetch', *attempt])
+
+    def test_a_doubtful_disk_is_checked_while_the_downloads_are_there(self):
+        layout = {'isc': dict(offset=1, size=2), 'main': dict(offset=5, size=30)}
+        for doubtful in (False, True):
+            with patch.object(sd, 'assemble', return_value=layout), patch.object(build, 'cryptexes'), \
+                    patch.object(build, 'stage_data', side_effect=[apfs_vm.Failed('Data')] * doubtful + [None]) as data, \
+                    patch.object(build, 'check') as check, patch.object(memory_check, 'doubtful', doubtful), \
+                    patch.object(memory_check, 'repairing', lambda: None):
+                tools = apfs_vm.Local(self.root, 'module', self.root)
+                self.assertEqual(build.system(tools, self.target, 24 << 30, lambda c: c, {}, grown=25), layout)
+            self.assertEqual(data.call_count, 1 + doubtful)
+            self.assertEqual([call.args for call in check.call_args_list],
+                             [(tools, self.target, dict(layout, main=dict(offset=5, size=25)))] * doubtful)
+
+    def test_apfsck_looks_twice_before_a_disk_is_wrong(self):
+        layout, tools = {'isc': dict(offset=1, size=2), 'main': dict(offset=5, size=30)}, apfs_vm.Local(self.root, 'module', self.root)
+        for outcomes, looks in (('0', 1), ('10', 2), ('110', 2)):
+            left, seen = iter(outcomes), []
+            def job(*args, **kw):
+                seen.append(storage.call_count)
+                return f'apfsck isc: 0\napfsck main: {next(left)}\n'
+            memory_check.begin(lambda test: None)
+            self.addCleanup(memory_check.waiting.clear)
+            self.addCleanup(memory_check.begin, None)
+            with patch.object(build, 'job', job), patch.object(build, 'from_storage') as storage:
+                if outcomes == '110':
+                    with self.assertRaisesRegex(ValueError, r'\(APFS\)'):
+                        build.check(tools, self.target, layout)
+                else:
+                    build.check(tools, self.target, layout)
+            self.assertEqual(seen, list(range(1, looks+1)))
+
+    def test_a_relocated_page_that_reads_back_wrong_is_written_again(self):
+        self.populate()
+        real, spoilt = inst.Window.write, []
+        def lost(w, fd, block, data):
+            """The first write of each page does not arrive."""
+            real(w, fd, block, data if block in spoilt else b'old'.ljust(len(data), b'?'))
+            spoilt.append(block)
+        with patch.object(inst.Window, 'write', lost), patch.object(memory_check, 'doubtful', True), \
+                patch.object(memory_check, 'repairing', lambda: None):
+            self.window.update(self.target, self.bundle(self.new), self.esp, self.files, 'unused')
+        self.assertLessEqual({spoilt.count(block) for block in spoilt}, {2, 3})   # a new superblock's place is made blank before
+        self.assertEqual(self.window.installed(self.fd).xid, 2)
+        self.assertEqual((self.esp/'boot').read_bytes(), b'27.3.1')
 
     def test_same_uuid_new_code(self):
         self.populate()
@@ -342,8 +434,8 @@ class Files(unittest.TestCase):
 
     def test_bad_esp_readback_precedes_checkpoint(self):
         self.populate()
-        with patch.object(inst.shutil, 'copyfileobj', side_effect=lambda src, out: out.write(b'bad')), \
-                self.assertRaisesRegex(OSError, 'ESP readback'):
+        with patch.object(shutil, 'copyfileobj', side_effect=lambda src, out, size: out.write(b'bad')), \
+                self.assertRaisesRegex(ValueError, 'keeps returning wrong data'):
             self.window.update(self.target, self.bundle(self.new), self.esp, self.files, 'unused')
         self.assertEqual(self.state()[0].xid, 1)
 
@@ -370,9 +462,10 @@ class Files(unittest.TestCase):
                 self.assertIn('org.unixnu.piano.data-template.plist', script)
                 self.assertFalse(disks[-1][1])
                 seen.append(Path(disks[-1][0]).read_bytes())
-        with patch.object(apfs_vm, 'job', capture):
+        with patch.object(apfs_vm, 'job', capture), patch.object(build, 'from_storage') as storage:
             build.stage_data(None, (self.target, P, 8*P), None, self.root, {'data_seed': packed})
         self.assertEqual(seen, [bytes(2*P)+b'X'*P+bytes(5*P)])
+        storage.assert_called_once_with(self.target)   # before what was written is compared
         self.assertEqual(packed.read_bytes()[:8], b'DBRDISK1')
 
     def test_placement_and_boot(self):
@@ -380,6 +473,7 @@ class Files(unittest.TestCase):
         jobs = []
         def collect(tools, name, script, disks, log, **kw):
             jobs.append((name, script, disks, kw))
+            log.write_text('')
         layout = record(self.new)
         self.target.touch()
         with patch.object(apfs_vm, 'job', collect), patch.object(sd, 'assemble', return_value={'main': dict(offset=5, size=30)}):

@@ -6,7 +6,6 @@ no tablet and no build output are needed; run them with unittest from the reposi
 
     python3 -m unittest tooling/linux-build/tests/test_linux_build_phase1.py -v
 """
-import concurrent.futures
 import hashlib
 import json
 import os
@@ -259,57 +258,19 @@ class AppleAeaTests(unittest.TestCase):
         target = self.write(b'\xff' * (offset + window))
         zero_block = bytes(apple_aea.ZERO_BLOCK)
         plain = zero_block + b'\xab' * apple_aea.ZERO_BLOCK
-        future = concurrent.futures.Future()
-        future.set_result(plain)
         with open(target, 'r+b') as out:
-            done = apple_aea._drain([(future, len(plain))], out, offset, 0)
-        self.assertEqual(done, len(plain))
+            apple_aea._write(out.fileno(), plain, offset)
         raw = target.read_bytes()
         self.assertEqual(raw[:offset], b'\xff' * offset)      # outside the window untouched
         self.assertEqual(raw[offset:], zero_block + plain[apple_aea.ZERO_BLOCK:])
-        # The same replay with the old skip-the-zero-block drain kept the stale 0xff block.
 
-    def test_reported_digest_is_of_the_actual_file_window(self):
-        """Regression (weekly review #8): the digest must be read back from the written file window,
-        so it matches the file bytes even when stale data was overwritten."""
-        window = 4096
-        offset = 1024
-        data = bytes(range(256)) * 16
-        target = self.write(b'\xee' * (offset + window))
-        with open(target, 'r+b') as out:
-            out.seek(offset)
-            out.write(data)
-            out.flush()
-            digest = apple_aea._window_digest(out, offset, window)
-        self.assertEqual(digest.hexdigest(), hashlib.sha256(data).hexdigest())
-        with open(target, 'rb') as stream:
-            stream.seek(offset)
-            self.assertEqual(hashlib.sha256(stream.read(window)).hexdigest(), digest.hexdigest())
-
-    def test_a_page_that_is_right_in_memory_only_shows_in_the_digest(self):
-        """forget_pages stands for a storage that holds another page than the memory does (W-517)."""
-        data = bytes(range(256)) * 64
-        target = self.write(data)
-        with open(target, 'r+b') as out, mock.patch.multiple(
-                apple_aea, READ_BACK=4096, forget_pages=lambda fd: os.pwrite(fd, b'\xff' * 4096, 8192)):
-            digest = apple_aea._window_digest(out, 0, len(data))
-        self.assertEqual(digest.hexdigest(), hashlib.sha256(data[:8192] + b'\xff' * 4096 + data[12288:]).hexdigest())
-
-    def test_window_digest_refuses_a_short_window(self):
-        target = self.write(b'\x01' * 16)
-        with open(target, 'r+b') as out:
-            with self.assertRaises(apple_aea.Invalid):
-                apple_aea._window_digest(out, 0, 32)
-
-    def test_output_open_allows_the_digest_readback(self):
-        """Regression (weekly review #8 follow-up): decrypt's output fd must be read-write — the digest
-        readback reads the written window through the same fd (an O_WRONLY open dies with EBADF)."""
+    def test_the_output_opens_for_writing_and_reading_back(self):
+        """Regression (weekly review #8 follow-up): an O_WRONLY open dies with EBADF once the written window is read."""
         target = self.write(b'payload')
         with apple_aea._open_output(target) as out:
             self.assertEqual(out.read(7), b'payload')
-            out.seek(0)
-            self.assertEqual(apple_aea._window_digest(out, 0, 7).hexdigest(),
-                             hashlib.sha256(b'payload').hexdigest())
+            self.assertEqual(os.pwrite(out.fileno(), b'P', 0), 1)
+        self.assertEqual(target.read_bytes(), b'Payload')
 
     def test_koly_trailer(self):
         xml = (b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'

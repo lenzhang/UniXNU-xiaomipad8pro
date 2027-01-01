@@ -156,17 +156,28 @@ class Partitions(unittest.TestCase):
             self.fastboot.flash('boot_a', image)
         self.assertEqual((self.root / 'dev/sdc12').read_bytes(), b'\xee' * 8192)
 
-    def test_a_partition_that_reads_back_differently_is_an_error(self):
+    def test_what_a_partition_gives_back_wrong_is_written_again(self):
         image, disk = self.root / 'image', self.root / 'dev/sdc12'
-        image.write_bytes(b'boot')
-        fsync = local.os.fsync
+        image.write_bytes(b'a boot image')
+        fsync, pwrite = local.os.fsync, local.os.pwrite
+        for times in (0, 1, 3, 1000):
+            faults, written = iter(range(times)), []
 
-        def spoil(fd):
-            fsync(fd)
-            with disk.open('r+b') as other:
-                other.write(b'bad!')
-        with mock.patch.object(local.os, 'fsync', spoil), self.assertRaisesRegex(ValueError, 'reads back differently'):
-            self.fastboot.flash('boot_a', image)
+            def spoil(fd):
+                fsync(fd)
+                if next(faults, None) is not None:
+                    with disk.open('r+b') as other:
+                        other.seek(4)
+                        other.write(b'bad!')
+            with self.subTest(times=times), mock.patch.object(local, 'CHUNK', 4), mock.patch.object(local.os, 'fsync', spoil), \
+                    mock.patch.object(local.os, 'pwrite', lambda fd, data, at: written.append(at) or pwrite(fd, data, at)):
+                if times < 1000:
+                    self.fastboot.flash('boot_a', image)
+                    self.assertEqual(disk.read_bytes()[:12], b'a boot image')
+                    self.assertEqual(written, [0, 4, 8] + [4] * times)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'keeps returning wrong data'):
+                        self.fastboot.flash('boot_a', image)
 
     def test_erasing_discards_the_partition_alone(self):
         self.fastboot.erase('esp')

@@ -73,7 +73,7 @@ enum {
     S_ETA_TOTAL_STAGE, S_ETA_TOTAL_ONLY, S_ETA_ESTIMATING_STAGE, S_STEP_EST_MIN, S_STEP_EST_LESS, S_STEP_ELAPSED, S_STEP_LEFT, S_STEP_DONE_TOOK,
     S_CHANGE_NETWORK, S_STOPPING_DOWNLOAD,
     S_ETA_LESS, S_PROGRESS_USB_OK, S_PROGRESS_USB_LOW, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
-    S_REBOOT_CHARGE_ANDROID, S_REBOOT_HYPEROS, S_REBOOT_MENU, S_START_MENU, S_REPAIR, S_REBOOT_IN, S_UNMARKED, S_INACTIVE, S_SLOT_B, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
+    S_REBOOT_CHARGE_ANDROID, S_REBOOT_HYPEROS, S_REBOOT_MENU, S_START_MENU, S_REPAIR, S_REBOOT_IN, S_UNMARKED, S_INACTIVE, S_SLOT_B, S_REPAIRED, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
     S_ERR_HELP_LOG, S_ERR_HELP, S_VIEW_LOG, S_HIDE_LOG, S_FEEDBACK, S_FEEDBACK_HELP,
     S_FEEDBACK_SENDING, S_FEEDBACK_SENT, S_FEEDBACK_FAILED, S_RETRY, S_STOPPED_TITLE, S_FEEDBACK_WIFI, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_USB, S_HOST_BUSY_NOTE,
     S_NO_TOUCH, S_COUNT
@@ -220,6 +220,10 @@ static const char *const STR[S_COUNT][2] = {
                      "fastboot --set-active=a\nfastboot reboot",
                      "Slot A could not be marked as started successfully. The tablet starts as usual; if it later stops "
                      "in fastboot, run on a computer:\nfastboot --set-active=a\nfastboot reboot" },
+    [S_REPAIRED] = { "安装途中，这台平板的内存或存储返回过错误的数据；出错的部分都已重做并核对。\n"
+                     "在 macOS 里也可能因此出现应用闪退或重启，重要的文件请留备份。",
+                     "This tablet's memory or storage returned wrong data; the wrong parts were done again and checked.\n"
+                     "macOS may be affected too: apps that quit, or a restart. Keep copies of important files." },
     [S_INACTIVE] = { "安装内容已全部写入，但没能把 A 槽设为启动槽。重启后平板停在 fastboot，在电脑上运行：\n"
                      "fastboot --set-active=a\nfastboot reboot",
                      "Everything is written, but slot A could not be made the slot that starts. The tablet restarts into "
@@ -2269,9 +2273,9 @@ static void build_done(const cJSON *m)
     const char *note = jstr(m, "note");
     if (!note && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "unmarked")))
         note = "unmarked";
-    int slot_b = note && !strcmp(note, "slot-b"), inactive = note && !strcmp(note, "inactive");
+    int slot_b = note && !strcmp(note, "slot-b"), inactive = note && !strcmp(note, "inactive"), memory = note && !strcmp(note, "memory");
     if (note) {
-        lv_obj_t *l = text(col, T(slot_b ? S_SLOT_B : inactive ? S_INACTIVE : S_UNMARKED), F44, C_AMBER, 2400);
+        lv_obj_t *l = text(col, T(slot_b ? S_SLOT_B : inactive ? S_INACTIVE : memory ? S_REPAIRED : S_UNMARKED), F44, C_AMBER, 2400);
         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     }
     box(col, 0, 0, 1, 60, -1, -1, 0, 0);

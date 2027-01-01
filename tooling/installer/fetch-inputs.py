@@ -49,7 +49,7 @@ CHUNK = 32 << 20
 READ = 256 << 10   # match transfer.py
 SMALL = 64 << 20
 PAGE = 4096
-CHECKS = 5   # obtain(): of the whole member in one run, with the wrong chunks fetched again after each that fails; reread(): of one place
+CHECKS = 5   # of a whole member in one run
 REREAD = threading.Lock()
 _DEFAULT_OPENER = OPENER = urllib.request.build_opener(apple_aea.AppleRedirect()).open
 
@@ -293,15 +293,14 @@ def difference(wrong, right):
             f'{blank} blank')
 
 
-def stored_blocks(path):
-    """The chunks of the file PATH from the storage. Each passes through the same little memory: where some of 24 GB is bad, a file of 10
-    GiB that stays cached, twice, meets it every time."""
+def stored_blocks(path, chunks=None):
+    """The chunks of the file PATH, or those CHUNKS names, from the storage. Each passes through the same little memory: where some of 24 GB
+    is bad, a file of 10 GiB that stays cached, twice, meets it every time."""
     with open(path, 'rb') as stream:
         os.fsync(stream.fileno())
-        apple_aea.forget_pages(stream.fileno())
-        while block := stream.read(CHUNK):
-            yield block
+        for index in range(-(-os.path.getsize(path) // CHUNK)) if chunks is None else chunks:
             apple_aea.forget_pages(stream.fileno())
+            yield os.pread(stream.fileno(), CHUNK, index * CHUNK)
 
 
 def cached_blocks(path):
@@ -310,13 +309,13 @@ def cached_blocks(path):
             yield block
 
 
-def read_back(member, part, stop=None):
-    """The chunks of PART which the storage gives back wrong."""
-    wrong = []
-    for index, (pinned, chunk) in enumerate(zip(chunk_digests(member), stored_blocks(part), strict=True)):
+def read_back(member, part, chunks, stop=None):
+    """Those of the CHUNKS of PART which the storage gives back wrong."""
+    wrong, pinned = [], chunk_digests(member)
+    for index, chunk in zip(chunks, stored_blocks(part, chunks), strict=True):
         if stop and stop.is_set():
             raise Failed('download interrupted')
-        if digest128(chunk) != pinned:
+        if digest128(chunk) != pinned[index]:
             wrong.append(index)
     return wrong
 
@@ -330,10 +329,7 @@ def write_state(path, state):
 def unreliable(member):
     """What the user is told once fetching again did not help."""
     memory_check.suspect()
-    count = member['wrong']
-    return Failed(f'这台平板的内存或存储已 {count} 次返回错误的数据（{member["file"]}），重新下载出错的部分后仍然如此。正确的部分都已保留：'
-                  f'点“重试”会从这里继续，不会从头下载。 / This tablet\'s memory or storage returned wrong data {count} times '
-                  f'({member["file"]}), also after the wrong parts were downloaded again. What is right is kept: Try again goes on from here')
+    return Failed(memory_check.unreliable(member['file']))
 
 
 def download(source, member, directory, jobs, progress=None, stop=None):
@@ -374,8 +370,6 @@ def download(source, member, directory, jobs, progress=None, stop=None):
             if digest128(data) != digests[index]:
                 arrivals.append(data)
                 del arrivals[1:]   # the first is described
-                with lock:
-                    member['wrong'] = member.get('wrong', 0) + 1
                 print(f'PIECE {name} {index}: wrong on arrival', flush=True)
                 raise WrongChunk(f'chunk {index} arrived wrong')
 
@@ -491,9 +485,20 @@ def finish(member, part, final, blocks=cached_blocks):
 
 def obtain(source, member, directory, final, jobs, progress=None, stop=None, again=None):
     """download() and finish(). Where the pin knows the chunks and the whole does not match, the chunks are read back from the storage and
-    only the wrong ones are fetched again, CHECKS times at the most; what is right stays for the next run too. AGAIN(bytes) hears of
-    what will be fetched again."""
+    only the wrong ones are fetched again, until each came back right once; what is right stays for the next run too. AGAIN(bytes) hears
+    of what will be fetched again."""
     state_path, blocks = directory / (member['file'] + '.part.json'), cached_blocks
+
+    def fetch_again(wrong):
+        for index in wrong:
+            print(f'PIECE {member["file"]} {index}: wrong when read back from the storage', flush=True)
+        if wrong:
+            state = json.loads(state_path.read_text())
+            write_state(state_path, dict(state, done=sorted(set(state['done']) - set(wrong)), wrong=wrong))
+            if again:
+                again(sum(min(CHUNK, member['compressed'] - index * CHUNK) for index in wrong))
+            download(source, member, directory, jobs, progress, stop)
+
     for _ in range(CHECKS):
         part = download(source, member, directory, jobs, progress, stop)
         try:
@@ -501,18 +506,13 @@ def obtain(source, member, directory, final, jobs, progress=None, stop=None, aga
         except Damaged as error:
             print(error, flush=True)
         blocks = stored_blocks
-        wrong = read_back(member, part, stop)
+        wrong = read_back(member, part, range(len(chunk_digests(member))), stop)
         memory_check.suspect()
-        member['wrong'] = member.get('wrong', 0) + max(1, len(wrong))
         if not wrong:
             print(f'PIECE {member["file"]}: all right on the storage, the wrong bytes were in memory only', flush=True)
-            continue
-        for index in wrong:
-            print(f'PIECE {member["file"]} {index}: wrong when read back from the storage', flush=True)
-        state = json.loads(state_path.read_text())
-        write_state(state_path, dict(state, done=sorted(set(state['done']) - set(wrong)), wrong=wrong))
-        if again:
-            again(sum(min(CHUNK, member['compressed'] - index * CHUNK) for index in wrong))
+        memory_check.converge(member['file'], wrong, fetch_again, lambda chunks: read_back(member, part, chunks, stop))
+        if member['method'] == 0:   # so the whole is right, and need not pass once more through a memory that spoils a byte in a GB
+            return part, member['sha256']
     raise unreliable(member)
 
 
@@ -527,13 +527,12 @@ def reopen(member, directory, wrong=()):
 
 def reread(source, member, directory, at, wrong):
     """The bytes at AT of the finished member in DIRECTORY, of which a reader got WRONG: once more from the storage. Where that did not help,
-    the chunks they are in are checked and the wrong ones fetched again. CHECKS times at the most for one place."""
+    the chunks they are in are checked and the wrong ones fetched again. It is given up where one place stays wrong."""
     final, name = directory / member['file'], member['file']
     with REREAD:
-        member['wrong'] = member.get('wrong', 0) + 1
         tries = member.setdefault('tries', {})
         tries[at] = tries.get(at, 0) + 1
-        if tries[at] == CHECKS:
+        if tries[at] == memory_check.ROUNDS:
             raise unreliable(member)
         with open(final, 'rb') as stream:   # fetching again renames the file, and it stays the same one
             fd = stream.fileno()
@@ -604,7 +603,8 @@ def decrypt_member(member, archive, directory, verify):
     partial = plain.with_name(plain.name + '.part')
     partial.unlink(missing_ok=True)
     began = time.monotonic()
-    size, digest = apple_aea.decrypt(archive, partial, key, workers=min(8, os.cpu_count() or 1))
+    size = apple_aea.decrypt(archive, partial, key, workers=min(8, os.cpu_count() or 1))
+    digest = sha256_file(partial)
     if digest != member['plain_sha256']:
         partial.unlink()
         raise Failed(f'{member["plain"]}: sha256 {digest}, pinned {member["plain_sha256"]}')

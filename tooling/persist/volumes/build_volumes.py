@@ -5,15 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
-import sys
 import tempfile
 
 from . import packed_ramdisk, system_disk
 from .apfs_vm import HERE, Failed, Local, job, q, volume_job
-
-sys.path.append(str(HERE.parents[1] / 'linux-build'))
-from apple_aea import forget_pages  # noqa: E402
-import memory_check  # noqa: E402
+from .system_disk import memory_check
 
 UUID = {'Data': '8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6', 'Preboot': '0BAB6062-B9B4-4F63-BA6D-B774C1509568',
         'VM': '94D9A681-30FD-4E05-A25B-CCC880E223F4', 'xART': 'BEAD0774-B5B1-4340-AA3E-281CFF2E0EF1',
@@ -70,37 +66,48 @@ def stage_data(tools, container, os_image, tmp, recipe):
 test -d private/var/db/dslocal/nodes/Default/users
 ls -ld Library/Apple Users Volumes private/var
 '''
-    volume_job(tools, 'Data-verify', container, VOLUME['Data'], verify, work/'Data-verify.log',
-               inputs={k: v for k, v in inputs.items() if k == 'overlay'}, writable=False)
+    from_storage(container[0])
+    try:
+        volume_job(tools, 'Data-verify', container, VOLUME['Data'], verify, work/'Data-verify.log',
+                   inputs={k: v for k, v in inputs.items() if k == 'overlay'}, writable=False)
+    except Failed:
+        memory_check.suspect()
+        raise
 
 
-def unreliable(name):
-    """What the user is told when NAME, written from a download that was right, does not come back as it was."""
-    memory_check.suspect()
-    return (f'这台平板的内存或存储返回了错误的数据（{name}）：写入后读出来不一样。已下载的都保留：点“重试”会重新写入，不会重新下载。 / '
-            f"This tablet's memory or storage returned wrong data ({name}): it reads back differently from what was written. "
-            'The downloads are kept: Try again writes it again and does not download it again')
+def from_storage(disk):
+    """What is read of DISK next is what its storage has."""
+    with open(disk, 'rb') as handle:
+        os.fsync(handle.fileno())   # goes down through every loop device; what is not written yet would stay in memory
+        memory_check.forget_pages(handle.fileno())
 
 
 def cryptexes(tools, container, system_cryptex, app_cryptex):
-    """The cryptexes' files into Preboot; then each file there is compared with the cryptex's, both read from the storage."""
-    script = ARCHIVE_OPTIONS + (HERE / 'system-cryptex.sh').read_text()
+    """The cryptexes' files into Preboot; then each file there is compared with the cryptex's, both read from the storage, and those that
+    differ are written again in place."""
     inputs = {'App': (app_cryptex, 'apfs'), 'OS': (system_cryptex, 'apfs')}
-    volume_job(tools, 'cryptex', container, VOLUME['Preboot'], script, tools.work.parent/'cryptex.log', inputs=inputs)
-    with open(container[0], 'rb') as disk:
-        os.fsync(disk.fileno())   # goes down through every loop device; what is not written yet would stay in memory
-        forget_pages(disk.fileno())
-    # Four at a time: Apple's files are compressed, and one processor takes most of a minute to unpack them.
-    verify = 'cd Cryptexes\nfind . -type f -print0 | xargs -0 -P 4 -I{} /bin/busybox cmp {} /in/{}\n'
-    log = tools.work.parent/'cryptex-verify.log'
-    try:
-        volume_job(tools, 'cryptex-verify', container, VOLUME['Preboot'], verify, log, inputs=inputs, writable=False)
-    except Failed as error:
-        first = re.search(r'\./(.*?) /in/.*', log.read_text(errors='replace'))   # "./PATH /in/./PATH differ: char N, line N"
-        if not first:
-            raise
-        print(f'CRYPTEX {first[0]}', flush=True)
-        raise ValueError(unreliable(Path(first[1]).name)) from error
+
+    def run(name, script, **options):
+        log = tools.work.parent/f'{name}.log'
+        volume_job(tools, name, container, VOLUME['Preboot'], script, log, inputs=inputs, **options)
+        return log.read_text(errors='replace')
+
+    def write(files):
+        if files == ['.']:
+            run('cryptex', ARCHIVE_OPTIONS + (HERE / 'system-cryptex.sh').read_text())
+        elif files:
+            run('cryptex-again', 'cd Cryptexes\n' + ''.join(f'cat {q("/in/" + name)} > {q(name)}\ntouch -r {q("/in/" + name)} {q(name)}\n'
+                                                            for name in files))
+
+    def wrong(files):
+        from_storage(container[0])
+        # Four at a time: Apple's files are compressed, and one processor takes most of a minute to unpack them.
+        said = run('cryptex-verify', f'cd Cryptexes\nfind {" ".join(map(q, files))} -type f -print0 | xargs -0 -P 4 -n 1 /bin/busybox sh -c '
+                                     '\'/bin/busybox cmp "$0" "/in/$0" || echo "WRONG $0"\'\n', writable=False)
+        for line in re.findall('.* differ: .*', said)[:8]:
+            print(f'CRYPTEX {line}', flush=True)
+        return re.findall('^WRONG (.*)$', said, re.M)
+    memory_check.converge('Cryptexes', ['.'], write, wrong)
 
 
 def check(tools, disk, layout, work=None):
@@ -110,10 +117,15 @@ def check(tools, disk, layout, work=None):
     script = ''.join(f'status=0; {q(apfsck)} {device} || status=$?; echo "apfsck {name}: $status"\n'
                      for device, name in (('/dev/vda', 'isc'), ('/dev/vdb', 'main')))
     windows = {i: (layout[name]['offset'], layout[name]['size']) for i, name in enumerate(('isc', 'main'))}
-    text = job(tools, 'apfsck', script, [(disk, False), (disk, False)], work/'apfsck.log', ranges=windows,
-               binaries={str(apfsck): apfsck})
-    if re.findall(r'apfsck (isc|main): (\d+)', text) != [('isc', '0'), ('main', '0')]:
-        raise RuntimeError(f'apfsck found errors in the system disk (log {work / "apfsck.log"})')
+
+    def once():
+        from_storage(disk)
+        text = job(tools, 'apfsck', script, [(disk, False), (disk, False)], work/'apfsck.log', ranges=windows,
+                   binaries={str(apfsck): apfsck})
+        if re.findall(r'apfsck (isc|main): (\d+)', text) != [('isc', '0'), ('main', '0')]:
+            memory_check.suspect()
+            raise RuntimeError(f'apfsck found errors in the system disk (log {work / "apfsck.log"})')
+    memory_check.until_right('APFS', once, tries=2)   # what it read may have been wrong, not the disk
 
 
 def system(tools, disk, size, image, recipe, tmp=None, grown=None):
@@ -124,8 +136,10 @@ def system(tools, disk, size, image, recipe, tmp=None, grown=None):
     layout = system_disk.assemble(image('OS'), disk, size, UUID, tools.mkapfs(), grown, tmp)
     container = (disk, layout['main']['offset'], grown or layout['main']['size'])
     cryptexes(tools, container, image('Cryptex1,SystemOS'), image('Cryptex1,AppOS'))
-    stage_data(tools, container, image('OS'), tmp, recipe)
+    memory_check.until_right('Data', lambda: stage_data(tools, container, image('OS'), tmp, recipe))
     if grown:
+        if memory_check.doubtful:   # finish() ends the downloads, and nothing could be made again without them
+            check(tools, disk, dict(layout, main=dict(layout['main'], size=grown)))
         return layout
     check(tools, disk, layout)
     layout = system_disk.volumes(disk, tools.mkapfs())
@@ -181,6 +195,7 @@ sync
 """
     if isinstance(tools, Local):
         script = script.replace('/macho_inventory', q(Path(scanner).resolve()))
+    from_storage(disk)
     with open(stream, 'wb') as out:
         out.truncate(256 * system_disk.MIB)  # tooling/linux-build/apfs_vm.py plan_inventory
     return job(tools, 'inventory', script, [(disk, False), (stream, True)], tools.work.parent/'inventory.log',
