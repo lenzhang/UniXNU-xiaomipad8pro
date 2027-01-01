@@ -143,6 +143,7 @@ inline uint64_t available[2];
 inline unsigned searched[2], missed[2];
 inline bool misplaced;                               // pieces that are not aligned as asked
 inline uint64_t pieceBytes, pieceBytesHigh;          // the pieces' kernel mappings, now and at most
+inline uint64_t pieceSlots;                          // kernel addresses given to pieces so far
 inline std::map<uint64_t, unsigned> dirty;           // pages zeroed through the CPU's cache -> lines still in it
 inline uint64_t now = 1000000;                       // the uptime in microseconds
 inline unsigned live;                                // live descriptors of every kind
@@ -377,6 +378,7 @@ class IOBufferMemoryDescriptor : public IOMemoryDescriptor {
     uint64_t length = 0;
 public:
     std::shared_ptr<PieceObject> piece;              // a contiguous one
+    uint64_t kernelAddress = 0;                      // ... and where the kernel maps it
     IOBufferMemoryDescriptor() {dmashim::objects.insert(this);}
     ~IOBufferMemoryDescriptor() override {dmashim::objects.erase(this);}
     bool pageable() const override {return isPageable;}
@@ -402,7 +404,10 @@ public:
         piece->wire();
         for (uint64_t o = 0; o < bytes; o += 4096) dirty[piece->pa + o] = 64;
         length = bytes;
-        view.assign(1, 0);                           // an address of its own
+        // Side by side in chunks of eight slots, in no order, as XNU's guard objects put them. Never used again.
+        static constexpr uint64_t order[8] = {2, 3, 0, 7, 6, 4, 5, 1};
+        const uint64_t slot = pieceSlots++;
+        kernelAddress = 0xfffffff000000000ull + (size ? 0 : 1ull << 35) + (slot / 8 * 8 + order[slot % 8]) * bytes;
         pieceBytesHigh = std::max(pieceBytesHigh, pieceBytes += bytes);
         return true;
     }
@@ -446,7 +451,10 @@ public:
         return pages[n] + offset % 4096;
     }
     virtual vm_size_t getCapacity() const {return length;}
-    virtual void *getBytesNoCopy() {return view.empty() ? nullptr : view.data();}
+    virtual void *getBytesNoCopy() {
+        if (piece) return reinterpret_cast<void *>(kernelAddress);
+        return view.empty() ? nullptr : view.data();
+    }
     // The physical page behind a word of the kernel's mapping, for cleanTable().
     bool publish(const uint64_t *entries, uint64_t bytes) {
         if (view.empty() || entries < view.data() || entries >= view.data() + view.size()) return false;
@@ -498,6 +506,10 @@ public:
 inline IOMemoryDescriptor *IOMemoryDescriptor::withAddressRanges(IOAddressRange *ranges, UInt32 count, IOOptionBits options, task_t task) {
     dmashim::rule(count && task == kernel_task && (options & kIOMemoryPersistent) && (options & 3) == 3, "bad kernel ranges");
     if (dmashim::fails()) return nullptr;
+    // memoryReferenceCreate() joins ranges whose addresses follow each other and asks for one memory entry over them. XNU's map
+    // lock panics when that covers two slots of a guard object chunk (!vmrl_is_kernel_pmap, vm_map_lock.c).
+    for (UInt32 i = 1; i < count; ++i)
+        dmashim::rule(ranges[i - 1].address + ranges[i - 1].length != ranges[i].address, "panic: a joined range over two allocations");
     auto *md = new KernelRanges;
     for (UInt32 i = 0; i < count; ++i)
         for (IOBufferMemoryDescriptor *from : dmashim::objects)

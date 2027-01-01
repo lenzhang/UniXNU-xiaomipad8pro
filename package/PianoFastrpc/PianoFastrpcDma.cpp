@@ -614,11 +614,16 @@ __attribute__((noinline)) bool PfBufferMemory::addRun(PfBatch *batch, unsigned s
     const uint64_t piece = kPieceBytes[size];
     unsigned count = 0;
     bool missed = false;
-    while (count < want && count < PfBatch::kPieces && !missed) {
+    while (count < want && count < PfBatch::kPieces) {
         IOBufferMemoryDescriptor *const got = IOBufferMemoryDescriptor::inTaskWithOptions(
             kernel_task, kWired | IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMapWriteCombineCache), piece, piece);
-        if (got) batch->piece[count++] = got;
-        else missed = true;
+        missed = !got;
+        if (missed) break;
+        // Highest kernel address first. IOKit joins ranges that follow each other into one memory entry, and XNU panics when an
+        // entry of the kernel map covers two guard object slots. 64 KiB pieces are such slots, often side by side.
+        unsigned at = count++;
+        for (; at && batch->piece[at - 1]->getBytesNoCopy() < got->getBytesNoCopy(); --at) batch->piece[at] = batch->piece[at - 1];
+        batch->piece[at] = got;
     }
     noteSearches(size, count + missed, missed);
     const bool kept = count && keepRun(batch, count, piece);
