@@ -26,9 +26,28 @@ W-452 a rate change went back to it without one, and the panel showed the pictur
 | A frame that gets no lease, while its pixels are whole and readable | The CPU's copy of it in the boot framebuffer, about 20 ms later. While the rows are copied the pointer moves on its own plane, and it stays there; the copy has none. A frame that brings another image of the pointer, or a swap that sets both layers at once, is copied with the pointer drawn in it, and the pointer stands still meanwhile |
 | The same surface drawn again in place | The surface, shown again as an ordinary flip |
 | A new frame whose tiles did not decode (`res=fault`) | The frame before it, put back by PianoDpu. If a job that writes the surface came after the fence the frame was judged finished by, the frame is offered again once that job is done; its swap stays open until then. Else it is composed at once |
-| A swap that completes without its picture (late GPU, changed or unreadable layer) | A copy of the last frame in the boot framebuffer, stretched by the CPU when it was a scaled desktop: the producer may draw the old surface again. Black if it cannot be read |
+| A swap that completes without its picture (late GPU, changed or unreadable layer) | A copy of the last frame in the boot framebuffer, stretched by the CPU when it was a scaled desktop: the producer may draw the old surface again. The GPU decodes the tiles for that copy. While it does not, the surface itself stays on the panel and the swap stays open, so its producer does not get it back (W-568) |
 | A flush without an answer | Black: which window the pipes read is unknown, so there is no frame known to be whole to keep or to copy |
 | Display off, driver stop | Black: a wake must not show the desktop of before |
+
+**A busy GPU never makes the panel black (W-568).** On tablet 1 (2027-01-01) Maps had GPU jobs of about 1 s. The next frame's fence had not
+passed after 1000 ms, its swap was to complete without a picture, and the copy of the last one failed after 50 ms (`error 16`), because the
+decoder needs the same GPU. The boot framebuffer was cleared and shown, at 20:30:29 and at 20:35:36, until the GPU was done. The job now
+keeps its swap and runs again every 16 ms, with a fence wait of up to 1000 ms each time. It ends by showing its own frame, or by the copy if
+that frame was written again or given up. PianoDpu's window holds a reference to the surface and its wired memory, so an app or a WindowServer
+that ends cannot free what the pipes read. WindowServer's last close ends the open swap, and the next one's first frame replaces the window.
+
+Every other way to a cleared boot framebuffer, and what a busy GPU does there (read from the code):
+
+| Path | Black with a busy GPU |
+|---|---|
+| Rate change, a lease lost while idle, the 30 Hz still | No: the same window goes on |
+| A frame composed by the CPU, a desktop of another size, a movie under the desktop | No: the old frame stays until all rows are there |
+| A frame after a packed scaled one; WindowServer's first frame | No: cleared only after the new surface latched |
+| USB-C display | No: the frame before stays, the new one is offered again at each vsync. Black while the link trains |
+| Wake | Black until the first new frame, as before: the desktop of before must not show. The backlight waits for that frame (`piano-wake-framesync`) |
+| Display off, driver stop | Black, at once, also while a swap is held |
+| A DPU flush without an answer, an SMMU fault, a rate that no check verifies | Black is possible, a busy GPU does not cause them |
 
 The picture of the start is cleared once WindowServer's first frame is on the panel and the boot cover is over, so PianoDpu's own
 reverts to the boot framebuffer cannot show it either. Autonomous `piano-dpu-refresh=auto` uses the shadow
