@@ -134,6 +134,24 @@ int main(int argc, char **argv)
     if (data) op_release(NULL, data, p.size);
     CHECK(live_blocks == 0 && live_bytes == 0);
 
+    // the unpinned read (the public build's key file, checked by its own format): the same file with no pin, bounded by max_bytes
+    uint32_t usize = 0;
+    CHECK(pfw_from_fat_unpinned(&v, "PianoTest/good.bin", &ops, PIANO_FW_MAX_BYTES, &data, &usize) == PIANO_FW_OK && data &&
+          usize == piano_fw_pianotest_good_pin.size && !memcmp(data, piano_fw_pianotest_good, usize));
+    if (data) op_release(NULL, data, usize);
+    CHECK(pfw_from_fat_unpinned(&v, "PIANOTEST/GOOD.BIN", &ops, PIANO_FW_MAX_BYTES, &data, &usize) == PIANO_FW_OK && data);   // FAT: any case
+    if (data) op_release(NULL, data, usize);
+    CHECK(pfw_from_fat_unpinned(&v, "PianoTest/good.bin", &ops, piano_fw_pianotest_good_pin.size - 1, &data, &usize) == PIANO_FW_SIZE && !data && !usize);
+    CHECK(pfw_from_fat_unpinned(&v, "PianoTest/missing.bin", &ops, PIANO_FW_MAX_BYTES, &data, &usize) == PIANO_FW_NOT_FOUND && !data);
+    CHECK(pfw_from_fat_unpinned(&v, "PianoTest/dir", &ops, PIANO_FW_MAX_BYTES, &data, &usize) == PIANO_FW_NOT_FOUND && !data);
+    CHECK(pfw_from_fat_unpinned(&v, "PianoTest", &ops, PIANO_FW_MAX_BYTES, &data, &usize) == PIANO_FW_NOT_FOUND && !data);
+    const char *bad[] = {"../PianoTest/good.bin", "PianoTest/../../x", "/PianoTest/good.bin", "PianoTest//good.bin", "PianoTest/good.bin/",
+                         "PianoTest/good bin", "PianoTest/good\\bin", ""};
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; ++i)
+        CHECK(pfw_from_fat_unpinned(&v, bad[i], &ops, PIANO_FW_MAX_BYTES, &data, &usize) == PIANO_FW_BAD_PIN && !data && !usize);
+    CHECK(pfw_from_fat_unpinned(&v, "PianoTest/sub.dir/deep.bin", &ops, PIANO_FW_MAX_BYTES, &data, &usize) >= 0);   // a nested path is well formed
+    CHECK(live_blocks == 0 && live_bytes == 0);
+
     // the embedded path: the same check over the bytes in the kext
     CHECK(pfw_check(&piano_fw_pianotest_good_pin, piano_fw_pianotest_good, piano_fw_pianotest_good_size, &ops) == PIANO_FW_OK);
     CHECK(pfw_check(&piano_fw_pianotest_good_pin, piano_fw_pianotest_good, piano_fw_pianotest_good_size - 1, &ops) == PIANO_FW_SIZE);

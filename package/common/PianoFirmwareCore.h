@@ -46,6 +46,11 @@ size_t pfw_full_path(const PianoFirmwarePin *pin, char *out, size_t cap);
 int pfw_check(const PianoFirmwarePin *pin, const uint8_t *data, uint64_t bytes, const PianoFwOps *ops);
 /* The pin's file from the mounted volume, at PIANO_FW_DIR/path: *data = allocated, checked bytes (pin->size of them). */
 int pfw_from_fat(FatVolume *v, const PianoFirmwarePin *pin, const PianoFwOps *ops, uint8_t **data);
+/* A file from the mounted volume at PIANO_FW_DIR/SUBPATH with NO pin: *data = allocated bytes, *size = how many (1..max_bytes). For data
+ * whose own format carries its integrity (the MiPPS key file's trailing SHA-256), taken on the user's own tablet, where the repository
+ * pins no hash. SUBPATH is checked like a pin path ([A-Za-z0-9._-] and '/', no ".."). Nothing is returned above max_bytes or of zero
+ * length. The caller validates the bytes. */
+int pfw_from_fat_unpinned(FatVolume *v, const char *subpath, const PianoFwOps *ops, uint32_t max_bytes, uint8_t **data, uint32_t *size);
 /* The addon entry named PATH (exactly, case included). PIANO_FW_OK, PIANO_FW_NOT_FOUND or PIANO_FW_DAMAGED (the whole container is
  * walked with bounds checks first, and *entry is set only on success). */
 int pfw_addon_find(const uint8_t *addon, uint64_t bytes, const char *path, PfwAddonEntry *entry);

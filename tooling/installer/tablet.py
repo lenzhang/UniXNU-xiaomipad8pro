@@ -51,6 +51,7 @@ import macos_release
 import menu_config
 from network import parse_version
 import off_charge
+import mipps_keys
 import panel_numbers
 import sensors
 import slots
@@ -1965,8 +1966,9 @@ class TabletInstaller(Environment):
         pack = self.work / 'sensors/piano-sensors.pack'
         numbers = panel_numbers.build(self.channel, self.work / 'piano-touch.numbers')
         charge = off_charge.build(self.channel, self.work / 'off-charge')
+        keys = mipps_keys.build(self.channel, self.work / 'mipps-keys.bin')   # the charge pump's auth, from this tablet's own HyperOS
         return {identity.FILE: self.identity_file(), off_charge.PATH: charge, **({sensors.PACK: pack} if pack.is_file() else {}),
-                **({panel_numbers.PATH: numbers} if numbers else {})}
+                **({panel_numbers.PATH: numbers} if numbers else {}), **({mipps_keys.PATH: keys} if keys else {})}
 
     def installed_window(self):
         """The store of the installed system, as its record on the ESP has it: one the computer laid out can be smaller than the largest

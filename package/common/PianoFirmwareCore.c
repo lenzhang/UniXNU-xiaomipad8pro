@@ -84,6 +84,54 @@ int pfw_from_fat(FatVolume *v, const PianoFirmwarePin *pin, const PianoFwOps *op
     return PIANO_FW_OK;
 }
 
+/* PIANO_FW_DIR "/" SUBPATH into out, with the same character rule as a pin path; 0 when it is malformed or does not fit. */
+static size_t full_subpath(const char *subpath, char *out, size_t cap)
+{
+    if (!subpath) return 0;
+    size_t n = 0;
+    const char dir[] = PIANO_FW_DIR "/";
+    for (; n + 1 < cap && dir[n]; ++n) out[n] = dir[n];
+    if (dir[n]) return 0;
+    int start = 1;
+    for (size_t i = 0; subpath[i]; ++i) {
+        const char c = subpath[i];
+        const int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                       c == '.' || c == '_' || c == '-' || c == '/';
+        if (!ok) return 0;
+        if (c == '.' && start && subpath[i + 1] == '.' && (subpath[i + 2] == '/' || !subpath[i + 2])) return 0;
+        if (c == '/' && start) return 0;   /* no empty component, no leading '/' */
+        start = c == '/';
+        if (n + 1 >= cap) return 0;
+        out[n++] = c;
+    }
+    if (start || n + 1 >= cap) return 0;   /* a trailing '/' or no room for the NUL */
+    out[n] = 0;
+    return n;
+}
+
+int pfw_from_fat_unpinned(FatVolume *v, const char *subpath, const PianoFwOps *ops, uint32_t max_bytes, uint8_t **data, uint32_t *size)
+{
+    char path[sizeof PIANO_FW_DIR + PIANO_FW_PATH_BYTES + 1];
+    FatFile f;
+    *data = 0;
+    *size = 0;
+    if (!full_subpath(subpath, path, sizeof path)) return PIANO_FW_BAD_PIN;
+    const int rc = fat_open(v, path, &f);
+    if (rc == FatNotFound || rc == FatNotDirectory || (!rc && f.directory)) return PIANO_FW_NOT_FOUND;
+    if (rc) return rc == FatReadError ? PIANO_FW_READ : PIANO_FW_DAMAGED;
+    if (!f.size || f.size > max_bytes) return PIANO_FW_SIZE;
+    uint8_t *buf = ops->alloc(ops->context, f.size);
+    if (!buf) return PIANO_FW_NO_MEMORY;
+    const int read = fat_read(v, &f, 0, buf, f.size);
+    if (read) {
+        ops->release(ops->context, buf, f.size);
+        return read == FatReadError ? PIANO_FW_READ : PIANO_FW_DAMAGED;
+    }
+    *data = buf;
+    *size = f.size;
+    return PIANO_FW_OK;
+}
+
 int pfw_addon_find(const uint8_t *addon, uint64_t bytes, const char *path, PfwAddonEntry *entry)
 {
     if (!addon || bytes < PFW_ADDON_HEADER || bytes > PIANO_FW_ADDON_MAX_BYTES || !same(addon, PFW_ADDON_MAGIC, 8) ||

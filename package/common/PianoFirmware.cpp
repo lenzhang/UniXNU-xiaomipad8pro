@@ -95,6 +95,16 @@ bool bootAddon(const uint8_t **data, uint64_t *bytes)
   return *data != nullptr;
 }
 
+int fromEspAt(FatVolume *volume, Partition *part, uint32_t lun, uint64_t first, uint64_t blocks,
+              const PianoFirmwarePin *pin, const char *subpath, uint32_t maxBytes, const PianoFwOps *ops, uint8_t **data, uint32_t *size)
+{
+  part->lun = lun;
+  part->first = first;
+  part->cached = ~0ull;
+  if (fat_mount(volume, blocks * 4096, partitionRead, part)) return PIANO_FW_NO_ESP;
+  return subpath ? pfw_from_fat_unpinned(volume, subpath, ops, maxBytes, data, size) : pfw_from_fat(volume, pin, ops, data);
+}
+
 int fromEsp(const PianoFirmwarePin *pin, uint32_t waitS, const PianoFwOps *ops, uint8_t **data)
 {
   uint32_t lun = 0;
@@ -105,13 +115,28 @@ int fromEsp(const PianoFirmwarePin *pin, uint32_t waitS, const PianoFwOps *ops, 
   }
   Partition *part = IOMallocType(Partition);
   FatVolume *volume = IOMallocType(FatVolume);
+  uint32_t size = 0;
   int rc = PIANO_FW_NO_MEMORY;
-  if (part && volume) {
-    part->lun = lun;
-    part->first = first;
-    part->cached = ~0ull;
-    rc = fat_mount(volume, blocks * 4096, partitionRead, part) ? PIANO_FW_NO_ESP : pfw_from_fat(volume, pin, ops, data);
+  if (part && volume)
+    rc = fromEspAt(volume, part, lun, first, blocks, pin, nullptr, 0, ops, data, &size);
+  if (part) IOFreeType(part, Partition);
+  if (volume) IOFreeType(volume, FatVolume);
+  return rc;
+}
+
+int readEsp(const char *subpath, uint32_t maxBytes, uint32_t waitS, const PianoFwOps *ops, uint8_t **data, uint32_t *size)
+{
+  uint32_t lun = 0;
+  uint64_t first = 0, blocks = 0;
+  for (uint32_t waited = 0; !native_ufs_part_find(kEsp, &lun, &first, &blocks); ++waited) {
+    if (waited >= waitS) return PIANO_FW_NO_ESP;
+    IOSleep(1000);
   }
+  Partition *part = IOMallocType(Partition);
+  FatVolume *volume = IOMallocType(FatVolume);
+  int rc = PIANO_FW_NO_MEMORY;
+  if (part && volume)
+    rc = fromEspAt(volume, part, lun, first, blocks, nullptr, subpath, maxBytes, ops, data, size);
   if (part) IOFreeType(part, Partition);
   if (volume) IOFreeType(volume, FatVolume);
   return rc;
@@ -182,6 +207,32 @@ extern "C" int piano_fw_load(const PianoFirmwarePin *pin, const uint8_t *embedde
   IOLog("PianoFirmware: %s/%.*s: %s, %u bytes (%s)\n", PIANO_FW_DIR, int(PIANO_FW_PATH_BYTES), pin->path,
         out->data ? piano_fw_source(out->source) : piano_fw_error(last), out->size, out->trail[0] ? out->trail : "no source tried");
   return last;
+}
+
+extern "C" int piano_fw_read_esp(const char *subpath, uint32_t maxBytes, uint32_t waitS, PianoFirmware *out)
+{
+  bzero(out, sizeof *out);
+  uint32_t sources = kFromEmbedded | kFromAddon | kFromEsp;
+  PE_parse_boot_argn("piano-fw-sources", &sources, sizeof sources);
+  if (!(sources & kFromEsp)) {
+    trail(out, "esp: left out by piano-fw-sources");
+    return PIANO_FW_NO_ESP;
+  }
+  PianoFwOps ops = {nullptr, opAlloc, opRelease, opSha256, pfw_zlib_inflate};
+  ops.context = &ops;
+  uint8_t *data = nullptr;
+  uint32_t size = 0;
+  const int rc = readEsp(subpath, maxBytes, waitS, &ops, &data, &size);
+  trail(out, "esp: %s", piano_fw_error(rc));
+  if (!rc) {
+    out->data = data;
+    out->size = size;
+    out->owned = 1;
+    out->source = PIANO_FW_FROM_ESP;
+  }
+  IOLog("PianoFirmware: %s/%s: %s, %u bytes\n", PIANO_FW_DIR, subpath ? subpath : "(null)",
+        out->data ? piano_fw_source(out->source) : piano_fw_error(rc), out->size);
+  return rc;
 }
 
 extern "C" void piano_fw_release(PianoFirmware *fw)

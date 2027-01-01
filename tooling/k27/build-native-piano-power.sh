@@ -175,6 +175,11 @@ if [ ! -f "$MIPPS_KEYS" ] && [ "${PIANO_POWER_MIPPS:-1}" != 0 ]; then
     echo "Error: PIANO_POWER_MIPPS=require and no key file at $MIPPS_KEYS (set PIANO_POWER_MIPPS_KEYS)" >&2; exit 1
   fi
 fi
+# The firmware loader (<PianoFirmware.h>) is always linked: the public build reads the user's own key file unpinned from the ESP
+# (PianoPower.cpp mippsLoadKeys, tooling/installer/mipps_keys.py). The embedded pin source and PIANO_POWER_MIPPS_FILE=1 are added only
+# when this build carries a key of its own (a private, single-unit kext).
+MIPPS_SRC=("$D/package/common/PianoFirmware.cpp" "$D/package/common/PianoFirmwareCore.c" "$D/package/common/PianoFirmwareZlib.c" \
+           -I "$D/package/common")
 if [ "${PIANO_POWER_MIPPS:-1}" != 0 ] && [ -f "$MIPPS_KEYS" ]; then
   rm -rf "${O:?}/mipps"; mkdir -p "$O/mipps"
   cp "$MIPPS_KEYS" "$O/mipps/mipps-keys.bin"; chmod 600 "$O/mipps/mipps-keys.bin"
@@ -182,13 +187,12 @@ if [ "${PIANO_POWER_MIPPS:-1}" != 0 ] && [ -f "$MIPPS_KEYS" ]; then
     --source "$O/gen/PianoPowerFirmware.c" "$O/mipps/mipps-keys.bin"
   rm -rf "${O:?}/mipps"
   printf '#pragma once\n#define PIANO_POWER_MIPPS_FILE 1\n' > "$O/gen/PianoPowerMippsFile.h"
-  MIPPS_SRC=("$D/package/common/PianoFirmware.cpp" "$D/package/common/PianoFirmwareCore.c" "$D/package/common/PianoFirmwareZlib.c" \
-             "$O/gen/PianoPowerFirmware.c" -I "$D/package/common")
+  MIPPS_SRC+=("$O/gen/PianoPowerFirmware.c")
   echo "PianoPower: MiPPS's private key file pinned and staged (private: this unit's kext, never published)" >&2
 else
   printf '#pragma once\n#define PIANO_POWER_MIPPS_FILE 0\n' > "$O/gen/PianoPowerMippsFile.h"
   rm -f "$D/out/firmware/PianoPower/mipps-keys.bin"
-  echo "PianoPower: no MiPPS key file ($(basename "$MIPPS_KEYS")): built without it (no adapter can be authenticated: eligible third-party PPS can still use the pump)" >&2
+  echo "PianoPower: no embedded MiPPS key: the public build reads the user's own key file from the ESP if present (else standard PPS only)" >&2
 fi
 k27_hidevent_headers
 python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P/PianoAdsp.cpp" "$P/PianoBattery.cpp" "$P/PenCharger/PenPower.cpp" \

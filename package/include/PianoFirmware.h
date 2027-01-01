@@ -82,6 +82,10 @@ const char *piano_fw_source(int source);
  * boot's addon, then the ESP, waiting up to wait_s seconds for NativeUfs to publish it (0: no wait). Thread context only: it reads
  * UFS and may sleep. A failure of one source is noted in out->trail and the next one tried; the result is the last failure. */
 int piano_fw_load(const PianoFirmwarePin *pin, const uint8_t *embedded, uint64_t embedded_size, uint32_t wait_s, PianoFirmware *out);
+/* Kernel only. A file at PIANO_FW_DIR/SUBPATH on the ESP with NO pin, at most MAX_BYTES, waiting up to WAIT_S for NativeUfs. For data
+ * whose own format carries its integrity, taken on the user's own tablet (the MiPPS key file): the repository pins no hash of it. The
+ * caller validates and, for secret material, wipes out->data before piano_fw_release. out->source is PIANO_FW_FROM_ESP on success. */
+int piano_fw_read_esp(const char *subpath, uint32_t max_bytes, uint32_t wait_s, PianoFirmware *out);
 /* Frees what piano_fw_load allocated (nothing for embedded bytes) and clears *fw. */
 void piano_fw_release(PianoFirmware *fw);
 
