@@ -181,6 +181,12 @@ inline bool loadVault(piano_unlock::VaultEnvelope &out) {
     return ok;
 }
 
+// No PIN and no pattern was ever set here: a vault that is there and cannot be read, or whose folder cannot, is not "never".
+inline bool vaultNeverWritten() {
+    struct stat st = {};
+    return lstat(kVaultPath, &st) != 0 && errno == ENOENT;
+}
+
 inline bool saveVault(const piano_unlock::VaultEnvelope &v) {
     return writeTextFileAtomic(kVaultPath, piano_unlock::serializeVaultJson(v), 0600);
 }

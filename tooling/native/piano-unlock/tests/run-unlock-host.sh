@@ -9,6 +9,7 @@
 #      (run-unlock-host.sh PICTURE.png also writes the pad with a half drawn line)
 #   3. Hermetic < 1s emergency recovery test of restore_authdb.sh (pristine backup + synthesized fallback)
 #   1d. The page's word to piano-osk, held through starts, ends and crashes
+#   1e. The service's own request handler: who may set the first PIN or pattern without typing the Mac password
 #   1c. Face unlock: decisions, limits, callers, storage and the service with a fake camera (ASan/UBSan and TSan), the camera's picture formats
 #   4. Full arm64e build + strict codesign verification + symbol & policy audit
 
@@ -51,6 +52,14 @@ xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 -g -Wall -Wextra -Werror -m
   "$TESTS_DIR/plugin_host_test.mm" "$UNLOCK_DIR/Plugin/PianoUnlockMechanism.mm" \
   -framework Cocoa -framework Security -o "$TMP/plugin_host_test"
 "$TMP/plugin_host_test"
+
+# 1e. The service's own request handler, with the system's answers played; the password it calls public is the installer's
+xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -fno-sanitize-recover=all -I"$UNLOCK_DIR" "$TESTS_DIR/service_host_test.mm" -lbsm -framework Foundation -framework OpenDirectory \
+  -framework IOKit -framework Security -framework SystemConfiguration -o "$TMP/service_host_test"
+"$TMP/service_host_test"
+PUBLIC="$(sed -n 's/^constexpr char kPublicPassword\[\] = "\(.*\)";$/\1/p' "$UNLOCK_DIR/PianoUnlockCore.h")"
+grep -q "^DEFAULT_USER, DEFAULT_PASSWORD = '[a-z]*', '$PUBLIC'$" "$UNLOCK_DIR/../../installer/account_recipe.py"
 
 # 1d. The page's word to piano-osk
 xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \

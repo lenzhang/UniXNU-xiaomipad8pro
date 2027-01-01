@@ -1305,6 +1305,18 @@ inline bool mayConfigureVault(const PeerRights &r, bool passwordOk) {
     return passwordOk && (r.root || r.pianoMonitor);
 }
 
+// The first PIN or pattern of a tablet that logs in by itself: Piano Monitor may ask for it without a typed password, for the very
+// account of its own user, and the service takes the password macOS keeps for that login. Once a vault was written, never again.
+inline bool mayEnrollWithAutoLogin(const PeerRights &r, bool isConsoleUser, const std::string &peerAccount,
+                                   const std::string &user, const std::string &autoLoginUser, bool vaultNeverWritten) {
+    return vaultNeverWritten && r.pianoMonitor && !r.root && isConsoleUser && !user.empty() && user == peerAccount &&
+           user == autoLoginUser;
+}
+
+// The password of an account nobody typed one for. It is public: the installer shows it (DEFAULT_PASSWORD in
+// tooling/installer/account_recipe.py; the host test compares the two).
+constexpr char kPublicPassword[] = "piano";
+
 inline bool mayDisableAuthDb(const PeerRights &r, bool passwordOk) {
     return r.root || (r.pianoMonitor && passwordOk);
 }

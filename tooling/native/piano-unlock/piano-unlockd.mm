@@ -284,6 +284,15 @@ std::string credentialJson(const std::string &username, std::string &password, b
     return resp;
 }
 
+// The automatic login's password, for the first PIN or pattern of its own user (mayEnrollWithAutoLogin). The caller checks it against
+// OpenDirectory like a typed one, and wipes it.
+bool takeAutoLoginPassword(const PeerInfo &peer, const std::string &user, std::string &pass) {
+    std::string autoUser;
+    return getAutoLoginUser(autoUser) &&
+           mayEnrollWithAutoLogin(peer.may, peer.isConsoleUser, accountName(peer.uid), user, autoUser, vaultNeverWritten()) &&
+           readKcPasswordFile(pass);
+}
+
 std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     std::string cmd;
     if (!json_detail::findJsonString(req, "cmd", cmd) &&
@@ -550,12 +559,16 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!json_detail::findJsonString(req, "username", user) || user.empty()) {
             user = defaultConsoleUsername();
         }
-        if (!json_detail::findJsonString(req, "password", pass) ||
-            (!json_detail::findJsonString(req, "secret", secret) &&
-             !json_detail::findJsonString(req, isPinCmd ? "pin" : "pattern", secret))) {
+        const bool typed = json_detail::findJsonString(req, "password", pass);
+        if (!json_detail::findJsonString(req, "secret", secret) &&
+            !json_detail::findJsonString(req, isPinCmd ? "pin" : "pattern", secret)) {
             secureZeroString(pass);
             secureZeroString(secret);
             return errJson("bad_request");
+        }
+        if (!typed && !takeAutoLoginPassword(peer, user, pass)) {
+            secureZeroString(secret);
+            return errJson("invalid_macos_password");   // the window asks for it
         }
         const bool passOk = verifyMacOSPassword(user, pass);
         const bool canEnroll = passOk && (peer.may.root || peer.may.pianoMonitor || peer.isConsoleUser);
@@ -616,6 +629,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             encOk = encryptSlot(canonical, pass, user, hwUuid, "pattern", salt, iv, iters, env.patternSlot);
             secureZeroString(canonical);
         }
+        const bool publicPassword = pass == kPublicPassword;
         secureZeroString(pass);
         secureZeroString(secret);
 
@@ -637,8 +651,11 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         }
         watchPluginDir();
         (void)notify_post(kChangedNotifyName);
-        os_log(OS_LOG_DEFAULT, "[piano-unlockd] %{public}s saved for user=%{public}s", cmd.c_str(), user.c_str());
-        return buildStatusJson();
+        os_log(OS_LOG_DEFAULT, "[piano-unlockd] %{public}s saved for user=%{public}s (password typed=%d)", cmd.c_str(), user.c_str(), (int)typed);
+        // Only to whoever had the right password or is logged in by it: that it is still the one the installer shows.
+        std::string resp = buildStatusJson();
+        resp.insert(resp.size() - 1u, ",\"publicPassword\":" + jsonBool(publicPassword));
+        return resp;
     }
 
     if (cmd == "set_prefs") {
