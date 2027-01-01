@@ -850,6 +850,7 @@ def _audit_install_cmd(raw_bytes):
         for m in re.finditer(r'\b(?:goto|call)\s+:([A-Za-z_][A-Za-z0-9_]*)', stripped, re.I):
             if m[1].lower() != 'eof':
                 targets.add(m[1].lower())
+        stripped = re.sub(r'%\w+:"=[^"%]*%', '%VALUE%', stripped)   # %NAME:"=% removes every quote from a value: none of the line's own
         if stripped.count('"') % 2 != 0:
             problems.append(f'install.cmd line {lineno}: unbalanced double quotes')
         in_quote = False
