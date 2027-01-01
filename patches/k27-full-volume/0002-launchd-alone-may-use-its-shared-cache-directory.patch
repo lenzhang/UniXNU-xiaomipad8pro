@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Fri, 1 Jan 2027 12:30:00 +0800
+Subject: [PATCH] k27-full-volume 0002: launchd alone may use its shared cache
+ directory
+
+SPDX-License-Identifier: APSL-2.0
+
+0001 gives launchd DYLD_SHARED_CACHE_DIR, because the shared cache is on Preboot
+and nothing else is mounted for it. dyld asks AMFI which DYLD_ variables count
+(__mac_syscall "AMFI" 0x5a). launchd of macOS 27.3 has the entitlement
+com.apple.developer.hardened-process, and for such a program AMFI answers "none",
+except on an Apple-internal system that also has amfi_unrestrict_task_for_pid=1.
+Since 2026-12-29 the device tree made the tablet such a system (lp-sip0 0x13 and
+internal-use-only-unit), for this one answer.
+
+All of user space saw it: csrutil said "Apple Internal", and macOS asked Apple's
+internal servers for everything it loads on demand (W-530).
+
+The kernel now adds the one flag "custom shared cache" to AMFI's answer, for
+process 1 and only when this kernel put the variable into its environment. The
+other flags stay AMFI's. It is not limited to the first start: launchd starts
+itself again at a userspace reboot and needs the directory again.
+
+Needs no marker and no order of events. Should a later dyld ask in another way,
+launchd starts without the directory, as it does without this patch.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8158,6 +8158,7 @@
+ }
+ 
+ static int native_owner_preboot;
++int native_owner_cache_in_environment = 0;      /* full-volume 0002: set once launchd has DYLD_SHARED_CACHE_DIR from here */
+ static int
+ native_owner_preboot_volume_uuid(uuid_string_t text)
+ {
+@@ -8285,6 +8286,7 @@
+ 		if ((error = copyout(cache, vector[0], strlen(cache) + 1)) != 0 ||
+ 		    (error = copyout(vector, scratch + 0xd00, sizeof(vector))) != 0) goto done;
+ 		*envp = scratch + 0xd00;
++		native_owner_cache_in_environment = 1;
+ 	} else {
+ #if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
+ 	if ((error = copyout(environment, environment_vector[0], strlen(environment) + 1)) != 0 ||
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -1548,7 +1548,41 @@
+ 	return error;
+ }
+ 
++#if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
+ /*
++ * k27-full-volume 0002: launchd's dyld may use the DYLD_SHARED_CACHE_DIR this kernel put into launchd's first environment
++ * (native_owner_cache_prepare). dyld asks AMFI once per start, before it loads anything, which DYLD_ variables count. launchd of
++ * macOS 27.3 has com.apple.developer.hardened-process, so AMFI answers "none" on every system but an Apple-internal one, and dyld
++ * drops the variable. Here launchd, and no other process, gets the one flag for the directory; every other flag is AMFI's own.
++ * So the system need not be Apple-internal (CSR_ALLOW_APPLE_INTERNAL), which all of user space would see.
++ */
++#define AMFI_CHECK_DYLD_POLICY_SELF                     0x5a    /* amfi_check_dyld_policy_self() */
++#define AMFI_DYLD_OUTPUT_ALLOW_CUSTOM_SHARED_CACHE      0x4ULL
++
++extern int native_owner_cache_in_environment;
++
++static int
++native_owner_allow_cache_dir(proc_t p, const char *policy, int call, user_addr_t arg)
++{
++	uint64_t request[2] = {0};      /* what dyld knows of the program; where the answer goes */
++	uint64_t answer = 0;
++	int error;
++
++	if (proc_getpid(p) != 1 || !native_owner_cache_in_environment ||
++	    call != AMFI_CHECK_DYLD_POLICY_SELF || strcmp(policy, "AMFI") != 0) {
++		return 0;
++	}
++	if ((error = copyin(arg, request, sizeof(request))) != 0 ||
++	    (error = copyin((user_addr_t)request[1], &answer, sizeof(answer))) != 0) {
++		return error;
++	}
++	printf("k27: launchd's dyld policy 0x%llx, with the shared cache directory\n", answer);
++	answer |= AMFI_DYLD_OUTPUT_ALLOW_CUSTOM_SHARED_CACHE;
++	return copyout(&answer, (user_addr_t)request[1], sizeof(answer));
++}
++#endif /* XNU_OWNER_CACHE_MOUNT */
++
++/*
+  * __mac_syscall: Perform a MAC policy system call
+  *
+  * Parameters:    p                       Process calling this routine
+@@ -1617,6 +1651,11 @@
+ 	}
+ 
+ done:
++#if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
++	if (error == 0) {
++		error = native_owner_allow_cache_dir(p, target, uap->call, uap->arg);
++	}
++#endif
+ 	return error;
+ }
+ 

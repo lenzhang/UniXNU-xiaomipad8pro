@@ -7,6 +7,11 @@ One tracked patch is not in the daily kernel series: [HELD](HELD) names it with 
 built from 0073). The standalone driver and the legacy 27.3 relink apply it with the series and take it out
 again last; `PIANO_K27_HELD_PATCHES=1` keeps it in the kernel.
 
+The 27.3 line applies [`patches/k27-full-volume`](../k27-full-volume) after this folder: 0001 mounts Preboot before launchd and gives
+launchd `DYLD_SHARED_CACHE_DIR`; 0002 makes AMFI's answer to launchd's dyld, and to nobody else's, allow that one variable, so the system
+need not be Apple-internal (`lp-sip0` is 3, W-530). A device tree without the internal bit needs a kernel with 0002: its first use logs
+`k27: launchd's dyld policy`. Host test: `tooling/k27/test-launchd-cache-dir.py`.
+
 | Patch | What |
 | --- | --- |
 | 0053 | One kernel for the VM and the HLOS: the PSCI conduit comes from the ADT's `/psci` method; `XNU_VM_GUEST=0` (K27_VARIANT=native) only changes the fallback to SMC |
