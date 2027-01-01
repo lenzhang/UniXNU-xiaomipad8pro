@@ -17,7 +17,8 @@
  * After a pause nothing is known of the load, and the first window measures little of it: an animation begins with a light frame or two
  * and waits between them, and a frame begun before the clock came up counts for no clock. So for ResumeWindows windows, long enough to
  * fill the history with the load itself, work has ResumeKhz. A window without a submission ends it, so that a caret or a clock's hand
- * pays for one, and the next submission brings it back (resume). */
+ * pays for one, and the next submission brings it back (resume). When nothing is in flight either, such a window ends all that was asked
+ * for in the same way: what a desktop redraws once a second in one go asks for 832 MHz and more, and had it until the pause, 64 ms on. */
 class A830Governor {
 public:
     enum : uint32_t {
@@ -34,9 +35,10 @@ public:
     static constexpr uint64_t GiveUpNs=1000000000;
     static constexpr uint64_t AloneNs=70000000;        /* no frame done for this long: longer than from one to the next at 15 a second */
 
-    /* A window closed. worked: something was submitted in it. */
-    void window(uint64_t now,uint32_t khz,uint32_t busy_permille,bool worked=false)
+    /* A window closed. worked: something was submitted in it. over: nothing was, and nothing is in flight. */
+    void window(uint64_t now,uint32_t khz,uint32_t busy_permille,bool worked=false,bool over=false)
     {
+        over_=over && !worked;
         if(resuming_)onset_=ResumeWindows;
         if(onset_)--onset_;
         resuming_=false;
@@ -91,7 +93,7 @@ public:
         if(resuming_)asks_[next_++%Windows]={0,0};
         resuming_=true;
         onset_=0;
-        held_=false;
+        held_=over_=false;
         __atomic_store_n(&late_,0u,__ATOMIC_RELEASE);
         __atomic_store_n(&tried_,false,__ATOMIC_RELEASE);
     }
@@ -100,6 +102,7 @@ public:
     void resume() {held_=onset_!=0;}
     uint32_t khz() const
     {
+        if(over_ && waits())return 0;
         uint32_t most=0;
         for(const Ask &ask:asks_)most=ask.work>most?ask.work:most,most=ask.frame>most?ask.frame:most;
         return !resuming_ && !held_?most:most>ResumeKhz?most:ResumeKhz;
@@ -110,6 +113,7 @@ private:
     uint32_t next_=0;
     bool resuming_=false;                              /* since the pause no window closed */
     bool held_=false;                                  /* the last window had work, or this one has: ResumeKhz holds */
+    bool over_=false;                                  /* the last window had no work and left none */
     uint32_t onset_=0;                                 /* windows it can still hold for */
     uint32_t frame_=0;                                 /* the most a frame asked for since the last window */
     uint32_t late_=0;                                  /* frames in a row that a higher clock was to bring in time and that were late */

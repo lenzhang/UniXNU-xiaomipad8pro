@@ -282,6 +282,55 @@ static void testWindowOpens()
     CHECK(held({1,1,0,0,1,1,1,1,1,1})==7);
 }
 
+/* A still desktop that redraws something once a second in one go (a reading in the menu bar: an app's drawing, the blur, the composition):
+ * the clock the work asked for, 832 MHz and more, goes with the first window that has none and not with the pause 64 ms on. */
+static void testOnceASecond()
+{
+    for(const double kcycles:{2000.,3000.,4000.,6000.}) {
+        GovernedDesk g(A830PowerConfig{},[] {A830DcvsConfig c;c.minMhz=342;return c;}());
+        g.desk.run(nullptr,1500);
+        double up=0,longest=0;
+        const Desk::Load shown={.kcycles=kcycles,.startMs=0,.ahead=1};
+        for(unsigned i=0;i<20;++i) {
+            for(unsigned j=0;j<2;++j)g.desk.submit(kcycles,0);
+            g.desk.run(&shown,8);
+            double at=8,last=0;
+            for(;at<900;at+=0.5) {
+                g.desk.run(nullptr,0.5);
+                if(!g.desk.gpu.empty())last=at;
+                if(g.khz()>342000)up=at;
+            }
+            if(up-last>longest)longest=up-last;
+        }
+        CHECK(longest<33);                     // two windows after the last work at most, 64 ms and a window before
+        CHECK(g.dcvs.isIdle() && g.khz()==342000);
+    }
+    // One long job: no submission in the windows it takes, and the clock stays for it.
+    {
+        GovernedDesk g(A830PowerConfig{},[] {A830DcvsConfig c;c.minMhz=342;return c;}());
+        g.desk.run(nullptr,1500);
+        g.desk.submit(60000,0);
+        g.desk.run(nullptr,24);
+        for(unsigned i=0;i<20 && !g.desk.gpu.empty();++i) {CHECK(g.khz()>=A830Governor::ResumeKhz);g.desk.run(nullptr,1);}
+    }
+    // The rule alone: given up only in the windows after a pause, whole, and back with the next submission.
+    A830Governor governor;
+    uint64_t now=1000000000;
+    governor.pause();
+    governor.window(now+=16*Ms,734000,950,true);
+    CHECK(governor.khz()==1468000);
+    governor.window(now+=16*Ms,1100000,300,false,false);   // still at it
+    CHECK(governor.khz()==1468000 && governor.waits());
+    governor.window(now+=16*Ms,1100000,0,false,true);
+    CHECK(governor.khz()==0 && governor.waits());
+    governor.resume();
+    CHECK(governor.khz()==1468000);
+    for(unsigned i=0;i<A830Governor::ResumeWindows;++i)governor.window(now+=16*Ms,1100000,400,true,true);
+    const uint32_t load=governor.khz();
+    governor.window(now+=16*Ms,1100000,0,false,true);      // a video's gap: not in the windows after a pause
+    CHECK(load>0 && governor.khz()==load && !governor.waits());
+}
+
 /* Films and videos on the 120 Hz panel: every frame at its time, and no clock for hurrying it. */
 static void testVideo()
 {
@@ -618,6 +667,7 @@ int main()
     testWaitedWork();
     testFirstDrag();
     testWindowOpens();
+    testOnceASecond();
     testVideo();
     testRefreshChange();
     testCompute();
@@ -632,7 +682,7 @@ int main()
     testTwoClocks();
     testNoPrematureDeafAndDailyFloor342();
     std::printf("PASS: the GPU's clock for a desk on Piano's bin 2, from the display's reports and the fence accountant's record: 12 loads at "
-                "the frames they can show and the clock they need, six against the lowest clock that shows them, a drag's first frame, a window's opening, "
+                "the frames they can show and the clock they need, six against the lowest clock that shows them, a drag's first frame, a window's opening, what is drawn once a second, "
                 "24, 30 and 60 frames a second, 120 to 60 Hz and back, compute alone and beside the desk, frames only a cool GPU makes, idle, "
                 "resume and their race, the table to 1100 MHz, Low Power, refused and unanswered votes, touch, reports that say nothing, "
                 "come late, early, twice or out of order (%u checks)\n",gChecks);

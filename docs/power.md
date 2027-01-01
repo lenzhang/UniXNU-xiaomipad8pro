@@ -33,6 +33,20 @@ or device that wakes a thread on another idle CPU costs one interrupt between CP
 Gain (inferred, at 0.1 to 0.2 mJ a wakeup with the gating that WFI gives): 25 to 50 mW where the 259/s were still there, 100 to 200 mW with a
 quiet Bluetooth mouse or headset, nothing for a tablet that has neither.
 
+### Why the GPU was seen at 900 MHz on a still desktop
+
+`piano-energy` looks at the clock once a second: 18 to 22 % are 8 of 40 looks, so anything from 10 to 35 %. In the model of the driver's own
+governor, a desktop that redraws something once a second in one go (a reading in the menu bar: an app's drawing, the blur, the composition,
+together about 10 ms of work) asks for 832 to 1100 MHz after the pause and kept that until 64 ms without work had passed, plus a window.
+The source of the redraw is not known: the flip trace of a still minute would name it.
+
+Now the first 16 ms window without work, with nothing in flight, gives the clock back; the next job brings it back at once. Only in the
+128 ms after a pause, so a video or an animation that runs is not touched. Model: 900 MHz and more 8.2 -> 3.2 % of the time and 5.2 -> 2.1 %
+for two such loads; of 12,096 beginnings of an animation at 60, 120 and 144 Hz none worse in sum (late pictures 5583 -> 5578, shown 282,095 -> 282,114).
+
+What it costs: not the GPU's core, which is off between frames in any case, but the votes for memory (16.5 GB/s at 900 MHz, 5.3 at 342) and
+the CX rail that stay with the clock. Gain 20 to 45 mW (inferred).
+
 ## Status as of 2026-11-27
 
 **System sleep is partial.** Installed v13.1y12q arms the cover and power-key policy. The November 26 v13.1y12m checks

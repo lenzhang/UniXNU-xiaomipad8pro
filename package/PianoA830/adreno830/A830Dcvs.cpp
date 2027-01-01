@@ -703,7 +703,8 @@ void A830Dcvs::window(uint64_t now)
     sampleThermal(now);
     if(idle_)return;
     const uint64_t submitted=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
-    if(!power_->inFlight() && now>submitted && now-submitted>=ms(config_.idleMs)) {
+    const bool flying=power_->inFlight();
+    if(!flying && now>submitted && now-submitted>=ms(config_.idleMs)) {
         governor_.pause();
         __atomic_store_n(&waits_,false,__ATOMIC_RELEASE);
         updateWakeTargets();
@@ -712,7 +713,7 @@ void A830Dcvs::window(uint64_t now)
     }
     takeFrames();
     const uint32_t submits=__atomic_load_n(&submits_,__ATOMIC_ACQUIRE);
-    governor_.window(now,clock,lastBusyPermille_,submits!=windowSubmits_);
+    governor_.window(now,clock,lastBusyPermille_,submits!=windowSubmits_,!flying);
     windowSubmits_=submits;
     __atomic_store_n(&waits_,governor_.waits(),__ATOMIC_SEQ_CST);
 }

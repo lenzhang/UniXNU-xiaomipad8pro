@@ -174,7 +174,9 @@ After 64 ms without work the clock drops to 160 MHz (`activeIdleMin`) and the ti
 before dispatch and starts at its last ask and at least 700 MHz (734 MHz on piano's table), holding that for its first eight windows
 (128 ms). A window without a
 submission ends it, so a caret or a clock's hand pays for one window as before; within the 128 ms the next submission wakes the thread
-and has it back. Every ceiling bounds it. Until 2026-12-30 it was one window; a window's opening whose first frame or two were light then
+and has it back. When nothing is in flight either, such a window gives back every other ask too, down to the active floor, until the next
+submission: what a still desktop redraws once a second in one go asks for 832 MHz and more, and kept it for the 64 ms (W-497,
+`testOnceASecond`; host tests only, not run on a tablet). Every ceiling bounds it. Until 2026-12-30 it was one window; a window's opening whose first frame or two were light then
 went on at 222 MHz and missed refreshes (`testWindowOpens`). The active demand floor under work is 342 MHz (`piano-gpu-dcvs-min`, GMU level 3,
 keeping >1 ms margin across every 120 Hz latch phase), dropping to 160 MHz (GMU level 1) while an idle desktop
 has nothing to show. A vote the GMU refuses is asked again by a later window, one it does not answer goes to the recovery. Every ceiling

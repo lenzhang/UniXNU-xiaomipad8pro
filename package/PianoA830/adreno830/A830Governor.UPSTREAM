@@ -4,7 +4,7 @@ Upstream  yzddmr6/onepluspad-2pro-macos, Copyright (c) 2026 yzddMr6 and contribu
 Tree      8ed68e31 (v1.1.0; originally ported at 8ba1bacd308cd8c9f370867ffa0f331450a854c4)
 
 Piano file                   Upstream path                                              Licence                Taken
-A830Governor.h               drivers/soc/gpu/Sm8750Gpu/adreno830/A830Governor.h         MIT                    adapted (pause/khz non-doubling resume, held for ResumeWindows)
+A830Governor.h               drivers/soc/gpu/Sm8750Gpu/adreno830/A830Governor.h         MIT                    adapted (pause/khz non-doubling resume, held for ResumeWindows; given back whole by a window without work)
 A830Dcvs.h, A830Dcvs.cpp     drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.{h,cpp}       MIT                    adapted
 A830Fence.h, A830Fence.cpp   drivers/soc/gpu/Sm8750Gpu/core/GpuScheduler.cpp           MIT                    adapted: ran(), the run of a completion
 tests/GpuDesk.h              drivers/soc/gpu/tests/GpuDesk.h                            BSD-2-Clause-Patent    adapted
