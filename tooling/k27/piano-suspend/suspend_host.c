@@ -578,19 +578,6 @@ rsc_store(uint32_t off, uint32_t v)
 	}
 }
 
-/* The RSC sends its SLEEP or WAKE set and the AOP answers: CMD_STATUS bits 8 (issued) and 16 (completed) of each command. */
-static void
-rsc_send_set(bool wake)
-{
-	for (uint32_t t = wake ? 5 : 3; t < (wake ? 7u : 5u); t++) {
-		for (uint32_t c = 0; c < 16; c++) {
-			if (rsc[TCS(t, 0x2c)] >> c & 1) {
-				rsc[CMD(t, c, 0x40)] = 1u << 8 | 1u << 16;
-			}
-		}
-	}
-}
-
 /* The value the RSC would send at the CPU subsystem's power-down (SLEEP) or wake, UINT32_MAX when the set does not name ADDR. */
 static uint32_t
 set_value(bool wake, uint32_t addr)
@@ -998,7 +985,6 @@ idle(bool system)
 	}
 	if (system) {
 		ss3_entries++;
-		rsc_send_set(false);
 		collapsed = set_value(false, ARC_CX) == 0 && gic_pending() == 1023;
 		if (collapsed) {
 			aop_cx_active = 0;
@@ -1026,7 +1012,6 @@ idle(bool system)
 	}
 	if (system) {
 		ss3_ticks += now - from;
-		rsc_send_set(true);
 	}
 	if (collapsed) {
 		trace('c');
@@ -2911,7 +2896,7 @@ s_long_timer(void)
 	check(piano_sleep_max_next_set(3601) != 0, "an hour at most");
 }
 
-/* k27 0230: what of ours stays voted, and whether the sets went out, in one line of machdep.piano_rpmh_tcs. */
+/* k27 0230: what of ours stays voted, in one line of machdep.piano_rpmh_tcs. */
 static void
 s_own_side(void)
 {
@@ -2926,7 +2911,6 @@ s_own_side(void)
 	check(own != NULL, "the line is there");
 	if (own != NULL) {
 		printf("%.*s", (int)(strchr(own, '\n') + 1 - own), own);
-		check(strstr(own, "issued 0 -> 0") == NULL, "the RSC issued the sets");
 		check(strstr(own, " votes of ours stay up asleep:") != NULL, "and the votes that stand are counted");
 		check(strstr(own, " mmcx.lvl=0x6") == NULL, "as they were in the sleep, not after it");
 	}

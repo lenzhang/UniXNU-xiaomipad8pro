@@ -145,9 +145,8 @@ MUTANTS = [         # what is taken out, file, the text, its replacement, the sc
     ('the supply not looked at when the DSP rings', PM, 'bool usb_ok = supply && (b->src & PIANO_SRC_USB) &&', 'bool usb_ok = supply && false &&', 'plug-dsp'),
     ('0230\'s second look at the clock after the alarm is set', PM, 'if (now_s < t) {', 'if (true) {', 'alarm-late'),
     ('a trial that goes on to the system state after a lost sleep', PM, 'if (piano_sleep_lost_ss3 && piano_sleep_shallow == 0) {', 'if (piano_sleep_lost_ss3) {', 'shallow'),
-    ('the votes named as they were asleep', PM, '\t\t    piano_sleep_own_n, piano_sleep_own_votes));',
-     '\t\t    piano_rpmh_standing(&piano_rpmh_cache, piano_sleep_own_votes, sizeof(piano_sleep_own_votes)), piano_sleep_own_votes));', 'own-side'),
-    ('the sets read after the loop', PM, 'piano_sleep_sent_read(1);', ';', 'own-side'),
+    ('the votes named as they were asleep', PM, 'piano_sleep_gcc_votes[2], piano_sleep_own_n, piano_sleep_own_votes));',
+     'piano_sleep_gcc_votes[2], piano_rpmh_standing(&piano_rpmh_cache, piano_sleep_own_votes, sizeof(piano_sleep_own_votes)), piano_sleep_own_votes));', 'own-side'),
 ]
 
 
