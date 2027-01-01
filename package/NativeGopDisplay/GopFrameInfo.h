@@ -31,7 +31,13 @@ inline constexpr const char *kNames[kCount] = {
     "Presentation_time", "Presentation_delta", "Requested_presentation", "Flags", "CA_mode", "Min_FrameTime",
 };
 enum : uint32_t { kOff = 0, kContinuous = 1, kAbsolute = 2 };   // the clock of the reported time
-constexpr int32_t kPhaseDefaultUs = 500, kPhaseMinUs = -4000, kPhaseMaxUs = 4000;
+constexpr int32_t kPhaseDefaultUs = 0, kPhaseMinUs = -4000, kPhaseMaxUs = 4000;   // 0: the rate's own, ratePhaseUs
+
+// The phase decides how long before a latch WindowServer's beat comes, and so whether a picture is ready for the next refresh. Measured
+// with injected touches, touch to picture (W-494): at 120 Hz with 500 an app's picture was 1.8 ms too late for the next refresh and
+// waited for the one after it, 20 ms; with -3000 15 to 17 ms, windows and animations as before. At 60 Hz -3000 is worse (29 ms, 25 with
+// 500), at 144 Hz both are the same.
+constexpr int32_t ratePhaseUs(int32_t set, uint32_t hz) { return set ? set : hz == 120 ? -3000 : 500; }
 
 constexpr bool validMode(uint32_t mode) { return mode <= kAbsolute; }
 // machdep.native_gop_frame_info_send (root, 0|1; boot arg native-gop-display-frame-info-send, default 1), the same-boot control and

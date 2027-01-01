@@ -2380,7 +2380,7 @@ bool NativeGopDisplay::startOnce(IOService *provider)
         oid.oid_name = "native_gop_frame_info_phase_us";
         oid.oid_handler = frameInfoPhaseSysctl;
         oid.oid_fmt = "I";
-        oid.oid_descr = "NativeGopDisplay frame info: reported time = latch + this many microseconds (-4000..4000; > 0: one period back)";
+        oid.oid_descr = "NativeGopDisplay frame info: reported time = latch + this many microseconds (-4000..4000; > 0: one period back; 0: the refresh rate's own)";
         oid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&oid);
         auto &send = fFrameInfoSendOid;
@@ -6203,7 +6203,7 @@ bool NativeGopDisplay::completeInFlight()
             uint64_t period = 0, micro = 0;
             nanoseconds_to_absolutetime(goprefresh::periodNs(fRefreshHz), &period);
             nanoseconds_to_absolutetime(1000, &micro);
-            const int32_t phaseUs = __atomic_load_n(&fFrameInfoPhaseUs, __ATOMIC_ACQUIRE);
+            const int32_t phaseUs = gopframeinfo::ratePhaseUs(__atomic_load_n(&fFrameInfoPhaseUs, __ATOMIC_ACQUIRE), fRefreshHz);
             const int64_t phase = int64_t(phaseUs) * int64_t(micro ? micro : 1);
             const bool send = __atomic_load_n(&fFrameInfoSend, __ATOMIC_ACQUIRE) != 0;
             if (!send && e.result.time)

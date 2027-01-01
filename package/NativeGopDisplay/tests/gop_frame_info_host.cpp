@@ -16,6 +16,9 @@ using namespace gopframeinfo;
 static void testSchema()
 {
     CHECK(validMode(0) && validMode(1) && validMode(2) && !validMode(3));
+    CHECK(validPhaseUs(kPhaseDefaultUs) && ratePhaseUs(kPhaseDefaultUs, 120) == -3000);   // W-494: the beat comes earlier at 120 Hz alone
+    for (uint32_t hz : {60u, 90u, 144u}) CHECK(ratePhaseUs(kPhaseDefaultUs, hz) == 500);
+    for (uint32_t hz : {60u, 120u}) CHECK(ratePhaseUs(500, hz) == 500 && ratePhaseUs(-4000, hz) == -4000);   // what root sets counts
     CHECK(validPhaseUs(0) && validPhaseUs(500) && validPhaseUs(-4000) && validPhaseUs(4000) && !validPhaseUs(4001) && !validPhaseUs(-4001));
     CHECK(enabled(1, 2, true, 120, 120, true, true, true, false) && enabled(2, 2, true, 120, 120, true, true, true, false));
     CHECK(!enabled(0, 2, true, 120, 120, true, true, true, false));    // off
