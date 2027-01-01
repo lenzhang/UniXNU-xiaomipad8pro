@@ -10,7 +10,7 @@ retries a failed submission automatically.
   to the Desktop, falling back to `~/Library/Logs/PianoMonitor` if needed. The result names the folder and file.
 - The same server names the users' QQ group, so that a full group is replaced without a new version: `GET /v1/community` answers
   `{"group":{"kind":"qq","name":"…","number":"…","link":"https://…"}}`, or 404 when none is set. The app asks when its page
-  更新与帮助 opens, at most once in 10 minutes, without a cookie or anything about the tablet. It keeps the last good answer, ignores
+  帮助与关于 opens, at most once in 10 minutes, without a cookie or anything about the tablet. It keeps the last good answer, ignores
   any other, and draws the QR code from the link itself. Before the first answer it shows the group built into
   `PianoCommunity.swift`. The owner changes the group with `admin/piano-feedback group NUMBER LINK [--name NAME]` of the Worker.
 - `pii-vectors.json` contains synthetic values that must disappear and diagnostics that must survive. Both clients run

@@ -75,7 +75,7 @@ sysctl machdep.piano_boot_guard
 
 先核对当前和目标版本、可用空间、电量（不插电需 ≥ 30%）、网络和备份。`v1.2.1`（及 `v1.2.0+` 系列）正式版提供以下升级路径：
 
-1. **`v1.2.0+` 平板端单流程无线一键升级（推荐，如 `v1.2.0 → v1.2.1`）。** 菜单栏 `Piano Monitor` 检测到 GitHub Release 新版后（右上角蓝点 / `有新版本…`），直接点击 **`Piano Monitor → 安装与更新`**（或执行 `sudo piano-update stage-system --restart`）：系统会在当前已联网的 macOS 后台自动自检隐藏 `ESP` 分区（`fsck_msdos -y`）、将升级包预下载并校验进隐藏 `ESP`、原地更新驻留维护环境并写入单次续跑意图，仅重启一次即可离线自动完成内核、驱动与用户态更新并删除暂存包，保留全部用户数据与账号。**注意：** 初版 `v1.0.0` 用户因旧版驻留维护环境存在 UEFI 直启缺 `androidboot.serialno` 的已知缺陷，升级 `v1.2.1` 时请将平板按 **电源键 + 音量下** 进 Fastboot，在电脑运行 `UniXNU-piano-1.2.1-{windows,macos,linux}.zip` 内的 `install.cmd` / `./install.sh`，在触屏点 **「更新到 1.2.1」** 即可一步无损升完并永久修复后续无线 OTA；`v0.2.x` 早期双卷预览版用户首次迁移请选择 **「重装 macOS」**。
+1. **`v1.2.0+` 平板端单流程无线一键升级（推荐，如 `v1.2.0 → v1.2.1`）。** 菜单栏 `Piano Monitor` 检测到 GitHub Release 新版后（右上角蓝点 / `有新版本…`），直接点击 **`Piano Monitor → 所有设置 → 更新 → 安装与更新`**（或执行 `sudo piano-update stage-system --restart`）：系统会在当前已联网的 macOS 后台自动自检隐藏 `ESP` 分区（`fsck_msdos -y`）、将升级包预下载并校验进隐藏 `ESP`、原地更新驻留维护环境并写入单次续跑意图，仅重启一次即可离线自动完成内核、驱动与用户态更新并删除暂存包，保留全部用户数据与账号。**注意：** 初版 `v1.0.0` 用户因旧版驻留维护环境存在 UEFI 直启缺 `androidboot.serialno` 的已知缺陷，升级 `v1.2.1` 时请将平板按 **电源键 + 音量下** 进 Fastboot，在电脑运行 `UniXNU-piano-1.2.1-{windows,macos,linux}.zip` 内的 `install.cmd` / `./install.sh`，在触屏点 **「更新到 1.2.1」** 即可一步无损升完并永久修复后续无线 OTA；`v0.2.x` 早期双卷预览版用户首次迁移请选择 **「重装 macOS」**。
 2. **图形驱动包（`DirectMetal`）。** 新版驱动随上面的整套升级提供。`sudo piano-update install --pack directmetal --from <目录>` 只装平板启动时已信任的包，其他包会被拒绝且不改动文件；装好后请重启。`v1.3.1` 及更早版本没有这项检查，请勿执行；重启后没有桌面时见[修复方法](directmetal-directinfer.md#no-desktop-after-a-pack)。
 3. **局域网发布端一键「重启并更新」（`Restart and Update`）。** 若配合电脑端 `tooling/pipeline/serve` 完成一次 `sudo /usr/local/bin/piano-update setup <UNIT> <URL>` 配对，`Piano Monitor` 面板内会直接出现 **「重启并更新 / Restart and Update」** 按钮；点击确认即自动重启进维护系统下载验签并回桌面（含 180 秒桌面启动保护自动回退，详见[平板自更新](tablet-update.md)）。
 
@@ -91,7 +91,7 @@ sysctl machdep.piano_boot_guard
 
 ## 切换系统
 
-在[启动菜单](switch-apple-ui.md)里用音量键、键盘套的方向键或直接点按来选已检测到的系统：按键选好后按电源键或回车键确认，点按图标立即启动。「选项」里有安装与修复、重启和关机：「安装与修复」打开平板上的安装器，可以更新或修复并保留数据、只重装 macOS，或回到启动菜单，不需要电脑；它本身不改动任何数据，清空之前会再确认一次。只装了 macOS 的平板平时不显示启动菜单，直接启动 macOS；这时从 `Piano Monitor → 安装与更新` 打开安装器，macOS 连续两次启动失败时菜单会自己出现。键盘套要在 `v1.3.3` 之后的版本安装或更新一次才能用。选择器先于菜单运行。[启动磁盘与启动标记](boot-flag.md)区分仅下一次和永久默认，都不会选择 Android B 槽。从 `v1.3.3` 起，默认设为 HyperOS 时仍先显示启动菜单并预选 HyperOS，3 秒内可改选 macOS；更早版本会直接进 HyperOS，回到 macOS 的办法见[常见问题](FAQ.md#a-槽)。缺少条目时，先核查分区、文件和配置。恢复时不要依赖触摸或键盘：按住「音量减 + 电源」进入 Fastboot 始终可用。
+在[启动菜单](switch-apple-ui.md)里用音量键、键盘套的方向键或直接点按来选已检测到的系统：按键选好后按电源键或回车键确认，点按图标立即启动。「选项」里有安装与修复、重启和关机：「安装与修复」打开平板上的安装器，可以更新或修复并保留数据、只重装 macOS，或回到启动菜单，不需要电脑；它本身不改动任何数据，清空之前会再确认一次。只装了 macOS 的平板平时不显示启动菜单，直接启动 macOS；这时从 `Piano Monitor → 所有设置 → 更新 → 安装与更新` 打开安装器，macOS 连续两次启动失败时菜单会自己出现。键盘套要在 `v1.3.3` 之后的版本安装或更新一次才能用。选择器先于菜单运行。[启动磁盘与启动标记](boot-flag.md)区分仅下一次和永久默认，都不会选择 Android B 槽。从 `v1.3.3` 起，默认设为 HyperOS 时仍先显示启动菜单并预选 HyperOS，3 秒内可改选 macOS；更早版本会直接进 HyperOS，回到 macOS 的办法见[常见问题](FAQ.md#a-槽)。缺少条目时，先核查分区、文件和配置。恢复时不要依赖触摸或键盘：按住「音量减 + 电源」进入 Fastboot 始终可用。
 
 ## 恢复
 

@@ -97,4 +97,4 @@ macOS 丢失后先恢复能启动的 Piano 系统及匹配的启动链，再尝�
 
 ## 用起来有问题
 
-先看[支持状态](STATUS.zh-CN.md)最后一节和[已知问题（英文）](known-issues.md)。没有列出的，请用 `Piano Monitor → 所有设置 → 更新与帮助 → 反馈问题`；安装失败时，点错误页上的“提交反馈”。
+先看[支持状态](STATUS.zh-CN.md)最后一节和[已知问题（英文）](known-issues.md)。没有列出的，请用 `Piano Monitor → 反馈问题`；安装失败时，点错误页上的“提交反馈”。

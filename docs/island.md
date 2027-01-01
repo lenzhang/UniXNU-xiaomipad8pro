@@ -22,7 +22,7 @@ the cover and a wave; a tap opens the player's controls.
 
 ## 2. The switch
 
-Piano Monitor > Settings > Display > "Dynamic Island". It counts from the next restart, and the panel says so. On the command line:
+Piano Monitor > All Settings > Display & Flashlight > "Dynamic Island". It counts from the next restart, and the panel says so. On the command line:
 
 ```sh
 sudo piano-update island          # how it is now, and from the next restart on

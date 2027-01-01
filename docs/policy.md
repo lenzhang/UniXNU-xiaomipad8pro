@@ -605,7 +605,7 @@ changes them once in System Settings if they are not what they want. `piano-powe
 nor the domain nor its two keys) and section 4 (a start, a login, four applies and a key press with uid 501 logged in and the key on
 displayOff: pmset alone, no Lock Screen line in the daemon's log).
 
-**The settings moved into Piano Monitor (W-445).** Open **Piano Monitor > 所有设置 > 合盖、电源键与电池** (English: **All Settings > Cover & Power Key**). Apple's legacy preference-pane host showed the old page the first time and left it blank on a return visit, so the pane and its fallback app are retired. The `piano-power-settings` daemon and its Mach service are unchanged.
+**The settings moved into Piano Monitor (W-445).** Open **Piano Monitor > 所有设置 > 合盖与电源键** (English: **All Settings > Cover & Power Key**); since W-565 the 80% limit and the sleep after the display goes off stand under **电池与性能** (**Battery & Speed**), the automatic brightness under **显示与手电筒** (**Display & Flashlight**). Apple's legacy preference-pane host showed the old page the first time and left it blank on a return visit, so the pane and its fallback app are retired. The `piano-power-settings` daemon and its Mach service are unchanged.
 
 ### 14. Scheduled wakes: the PM settings controller (2026-11-29, `piano-sleep-sched=1`; host-tested, not run on the tablet)
 
