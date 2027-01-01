@@ -1,7 +1,7 @@
 {
   "comment": "check-driver-memory.py baseline: contiguous sites without a PIANOMEM-CONTIG reason, per file; accidental-contiguity waivers name the gap that removes them (POLICY-system-memory.md section 4)",
   "contiguous_counts": {
-    "package/NativeUfs/NativeUfs.cpp": 6,
+    "package/NativeUfs/NativeUfs.cpp": 4,
     "package/PianoA830/adreno830/NativeAdrenoMemory.cpp": 1,
     "package/PianoCamera/PianoCamera.cpp": 1,
     "package/PianoDpu/DpuFlip.cpp": 1,

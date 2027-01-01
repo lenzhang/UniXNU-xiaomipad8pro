@@ -617,6 +617,7 @@ __attribute__((noinline)) bool PfBufferMemory::addRun(PfBatch *batch, uint64_t w
     unsigned count = 0;
     while (count < want && count < PfBatch::kPieces && uptimeUs() - batch->start < kLargeUs) {
         ++batch->searches;
+        // PIANOMEM-CONTIG: one 2 MiB page each, which the SMMU maps as a single block; the search ends after kLargeUs, then 16 KiB pages.
         IOBufferMemoryDescriptor *const got = IOBufferMemoryDescriptor::inTaskWithOptions(
             kernel_task, kWired | IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMapWriteCombineCache),
             PF_IOVA_BLOCK, PF_IOVA_BLOCK);
