@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <noreply@unixnu-piano.invalid>
+Date: Tue, 29 Dec 2026 12:00:00 +0800
+Subject: [PATCH] k27 0227: the CPUs start one at a time
+
+SPDX-License-Identifier: APSL-2.0
+
+XNU starts the secondary CPUs in parallel: processor_boot() powers one on and goes
+on to the next. On SM8750 a CPU that is powered on while the firmware still powers
+on another one can be left without its wake: it runs, and never comes back from its
+first CPU_SUSPEND. Linux starts them one at a time. Wait for each CPU here.
+
+The change is that of yzddmr6/onepluspad-2pro-macos, patches/local/
+arm64-start-the-CPUs-one-at-a-time.patch, commit
+d6047cebe0b1a6c67625f7049b8ea8469be66189 (APSL-2.0), which found the cause on the
+same SoC. It fits the CPUs this tablet lost (cpu3, cpu5, each in the first system
+sleep of a boot); it is not proven here.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -1341,27 +1341,31 @@ processor_boot(
+ 
+ 		assert(processor->state == PROCESSOR_RUNNING);
+ 		processor_update_offline_state(processor, PROCESSOR_OFFLINE_RUNNING);
+ 
+ 		thread_bind(prev);
+ 	} else {
+ 		processor->last_startup_reason = REASON_SYSTEM;
+ 
+-		/*
+-		 * We don't wait for startup to finish, so all CPUs can start
+-		 * in parallel.
+-		 */
+ 		processor_dostartup(processor, true);
+ 	}
+ 
+ 	processor->processor_booted = true;
+ 
+ 	lck_mtx_unlock(&processor_updown_lock);
+ 	lck_mtx_unlock(&cluster_powerdown_lock);
++
++	/*
++	 * k27 0227 (SM8750): one CPU at a time, as Linux starts them. A CPU powered on while the firmware still powers on another
++	 * one may never wake from its first CPU_SUSPEND.
++	 */
++	if (processor != master_processor) {
++		processor_wait_for_start(processor, PROCESSOR_FIRST_BOOT);
++	}
+ }
+ 
+ /*
+  * Wake a previously booted processor from a temporarily powered off state.
+  */
+ void
+ processor_wake(
+ 	processor_t                     processor)

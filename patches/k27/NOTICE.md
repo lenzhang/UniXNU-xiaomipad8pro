@@ -114,6 +114,7 @@ POSSIBILITY OF SUCH DAMAGE.
 - 0210 Naturally align large anonymous `PROT_NONE` mappings. sqlsec/Snapdragon-Hackintosh PR #124 at [`5b9550c`](https://github.com/sqlsec/Snapdragon-Hackintosh/commit/5b9550c9cf16b5802c860c9fe8bde666c0acac55), `patches/xnu-x1e/0047-x1e-large-anon-mmap-natural-align.patch` and `tools/stage1-kc/test_x1e_mmap_align.c` (MIT, 2026 sqlsec and the Snapdragon Hackintosh contributors).
 - 0211 Resolve virtual member function thunks in `OSMemberFunctionCast`. yzddmr6/onepluspad-2pro-macos [`5c7882b`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/5c7882b42bf1229ce285d9f3b685d128a2216b25), `kernel/patches/xnu-12377.121.6/local/libkern-resolve-virtual-thunks-in-OSMetaClassBase-_ptmf2ptf.patch` (APSL-2.0, 2026 yzddmr6 and contributors).
 - 0215 to 0221 and 0223, 16 KiB pages for 64-bit processes. yzddmr6/onepluspad-2pro-macos `6b9e2943`, `f30a19bc`, `039621fc`, `79329200`, `8b334281`, `8b97e744` and `e6a31a8b` (APSL-2.0, 2026 yzddmr6 and contributors). One row per file in [NOTICE-16k-pages-1228.md](NOTICE-16k-pages-1228.md).
+- 0227 The CPUs start one at a time. yzddmr6/onepluspad-2pro-macos [`d6047ce`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/d6047cebe0b1a6c67625f7049b8ea8469be66189), `patches/local/arm64-start-the-CPUs-one-at-a-time.patch` (APSL-2.0, 2026 yzddmr6 and contributors); the comment is ours.
 
 yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
 
