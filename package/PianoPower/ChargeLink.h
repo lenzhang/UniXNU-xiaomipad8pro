@@ -279,6 +279,20 @@ class ChargeLink {
     }
   }
 
+  // The live source lists an object above 5 V: in the firmware's list, or in UCSI's own while the firmware's was read and is empty
+  // (fill's ownList). The policy's input holds the same only from the next decision on.
+  static bool listsAbove5(const PianoMca &m, const PianoChargeContract &c)
+  {
+    if (!piano_mca_has(&m, McaPdos)) return false;
+    for (unsigned i = 0; i < m.pdos && i < 7; ++i) if (m.pdo[i][1] > 5000) return true;
+    if (m.pdos || !c.valid || c.pdo_origin != PIANO_CONTRACT_PDO_UCSI || !c.pdo_ask) return false;
+    for (unsigned i = 0; i < c.pdos && i < 7; ++i) {
+      const uint32_t raw = c.source_pdo[i];
+      if (!(raw >> 30) ? ((raw >> 10) & 1023) * 50 > 5000 : (raw >> 28) == 12 && ((raw >> 17) & 255) * 100 > 5000) return true;
+    }
+    return false;
+  }
+
   static void fill(PianoChargeInput &x, const PianoMca &m, const LinkView &v, bool ownBusGuard = false,
                    bool limitPpsRange = false)
   {

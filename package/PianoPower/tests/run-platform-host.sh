@@ -58,6 +58,7 @@ run port_events_host.cpp PortEvents PianoMca PianoFwSets
 run ports_host.cpp QrtrPorts QcomQrtr PianoMca PianoFwSets QcomGlink
 run power_host.cpp PianoMca PianoFwSets ChargePolicy QcomQrtr
 "$P/tests/charge_source.sh"
+"$P/tests/mipps_attach.sh"
 run trace_host.cpp
 run usbc_host.cpp UsbcRelay PianoMca PianoFwSets
 run arbiter_host.cpp

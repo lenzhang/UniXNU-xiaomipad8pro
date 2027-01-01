@@ -140,7 +140,7 @@ void piano_mipps_keys_wipe(PianoMippsKeys *keys)
 enum {
     P_VERIFY1 = 1, P_VDM1, P_VERSION, P_UNVERIFY0, P_VDM2, P_VDM3, P_VDM4_SEED, P_VDM5_CHALLENGE, P_READ_AUTH, P_READ_ID,
     P_DIGEST, P_VDM7_OK, P_VDM6_OK, P_VBUS_FINAL, P_VERIFIED1, P_CONFIRM,
-    F_UNVERIFY0, F_VDM7_FAIL, F_CLEAR, F_DONE,
+    F_UNVERIFY0, F_VDM7_FAIL, F_CLEAR, F_DONE, F_CLEAR_READ,
 };
 /* VDM sub-states */
 enum { V_WRITE = 0, V_SETTLE, V_VBUS, V_STATE, V_PAUSE };
@@ -174,6 +174,7 @@ static void vdm_begin(PianoMipps *m, uint32_t step, uint32_t cmd, uint32_t flag)
 static void goto_finish(PianoMipps *m, int32_t error)
 {
     if (m->pending_error == PIANO_MIPPS_OK) m->pending_error = error;
+    if (error != PIANO_MIPPS_OK && !m->failed_step) m->failed_step = m->step;
     m->error = m->pending_error;
     m->state = PIANO_MIPPS_CLEANUP;
     m->step = (m->error != PIANO_MIPPS_OK && m->discovered) ? F_UNVERIFY0 : F_CLEAR;
@@ -182,6 +183,7 @@ static void goto_finish(PianoMipps *m, int32_t error)
 
 static void advance(PianoMipps *m)
 {
+    if (m->step < PIANO_MIPPS_STEPS) m->step_ms[m->step] = m->now_ms > m->start_ms ? (uint32_t)(m->now_ms - m->start_ms) : 1u;
     switch (m->step) {
     case P_VERIFY1: vdm_begin(m, P_VDM1, 1, 0); break;
     case P_VDM1: m->step = P_VERSION; m->sub = V_WRITE; break;
@@ -201,7 +203,7 @@ static void advance(PianoMipps *m)
     case P_CONFIRM: m->verified = 1; goto_finish(m, PIANO_MIPPS_OK); break;
     case F_UNVERIFY0: vdm_begin(m, F_VDM7_FAIL, 7, 0); break;
     case F_VDM7_FAIL: m->step = F_CLEAR; m->sub = V_WRITE; break;
-    case F_CLEAR: m->cleared = 1; m->step = F_DONE; m->state = PIANO_MIPPS_DONE; break;
+    case F_CLEAR: case F_CLEAR_READ: m->cleared = 1; m->step = F_DONE; m->state = PIANO_MIPPS_DONE; break;
     default: break;
     }
 }
@@ -224,6 +226,16 @@ int piano_mipps_rearm(unsigned attempts_this_attach, uint64_t now_ms, uint64_t l
     return !last_result_ms || now_ms >= last_result_ms + backoff;
 }
 
+int piano_mipps_again(int error, unsigned attempts_this_attach, unsigned gone)
+{
+    if (gone >= PIANO_MIPPS_MAX_GONE) return 0;
+    switch (error) {
+    case PIANO_MIPPS_E_GONE: case PIANO_MIPPS_E_BUSY: return attempts_this_attach < PIANO_MIPPS_MAX_TRIES_PER_ATTACH;
+    case PIANO_MIPPS_E_TIMEOUT: case PIANO_MIPPS_E_IO: case PIANO_MIPPS_E_REJECTED: return attempts_this_attach < 2;
+    default: return 0;
+    }
+}
+
 int piano_mipps_start(PianoMipps *m, const PianoMippsKeys *keys, uint32_t key_index, const uint8_t challenge[16], uint64_t now_ms)
 {
     if (!m) return PIANO_MIPPS_E_FORMAT;
@@ -236,7 +248,7 @@ int piano_mipps_start(PianoMipps *m, const PianoMippsKeys *keys, uint32_t key_in
     m->state = PIANO_MIPPS_RUNNING;
     m->step = P_VERIFY1;
     m->sub = V_WRITE;
-    m->wait_until_ms = now_ms;
+    m->wait_until_ms = m->start_ms = m->now_ms = now_ms;
     return PIANO_MIPPS_OK;
 }
 
@@ -262,6 +274,7 @@ static void req_read(PianoMippsRequest *r, uint32_t prop, uint32_t len) { r->kin
 void piano_mipps_next(PianoMipps *m, uint64_t now_ms, int attach_current, int service_current, PianoMippsRequest *req)
 {
     memset(req, 0, sizeof *req);
+    m->now_ms = now_ms;
     if (m->state != PIANO_MIPPS_RUNNING && m->state != PIANO_MIPPS_CLEANUP) return;   /* idle or done: wait_until 0 */
     if (m->awaiting) { req->wait_until_ms = now_ms + PIANO_MIPPS_POLL_MS; return; }   /* a reply is owed */
     if (!service_current) {
@@ -270,6 +283,7 @@ void piano_mipps_next(PianoMipps *m, uint64_t now_ms, int attach_current, int se
         m->adapter_id = 0;
         m->error = PIANO_MIPPS_E_GONE;
         m->pending_error = PIANO_MIPPS_E_GONE;
+        if (!m->failed_step) m->failed_step = m->step;
         m->cleared = 0;
         m->state = PIANO_MIPPS_DONE;
         m->step = F_DONE;
@@ -308,6 +322,7 @@ void piano_mipps_next(PianoMipps *m, uint64_t now_ms, int attach_current, int se
     case P_VBUS_FINAL: req_read(req, PIANO_MIPPS_PROP_VBUS, 4); break;
     case P_VERIFIED1: req_write_u32(req, PIANO_MIPPS_PROP_PD_VERIFIED, 1); break;
     case F_CLEAR: req_write_u32(req, PIANO_MIPPS_PROP_VERIFY_PROCESS, 0); break;
+    case F_CLEAR_READ: req_read(req, PIANO_MIPPS_PROP_VERIFY_PROCESS, 4); break;
     case P_CONFIRM:
         if (attach_current) advance(m);
         else { m->verified = 0; goto_finish(m, PIANO_MIPPS_E_GONE); }
@@ -339,7 +354,7 @@ void piano_mipps_reply(PianoMipps *m, uint64_t now_ms, int status, const uint8_t
 {
     if (!m->awaiting) return;   /* nothing was asked */
     m->awaiting = 0;
-    m->wait_until_ms = now_ms;
+    m->wait_until_ms = m->now_ms = now_ms;
     if (vdm_step(m->step)) {
         if (status) {
             if (!failed_hard(m)) { m->step = F_CLEAR; m->sub = V_WRITE; }   /* the failure branch's command 7: skip to the clear */
@@ -363,6 +378,7 @@ void piano_mipps_reply(PianoMipps *m, uint64_t now_ms, int status, const uint8_t
         }
         case V_STATE: {
             const uint32_t st = (data && len >= 4) ? le32(data) : 0;
+            m->uvdm_state = st;
             if (st == m->cmd) { advance(m); return; }
             if (now_ms < m->deadline_ms) { m->sub = V_PAUSE; m->wait_until_ms = now_ms + PIANO_MIPPS_POLL_MS; return; }
             if (++m->attempt < 2) { m->sub = V_WRITE; return; }   /* one resend */
@@ -411,8 +427,15 @@ void piano_mipps_reply(PianoMipps *m, uint64_t now_ms, int status, const uint8_t
         advance(m);   /* best effort: on to command 7 with flag 0 */
         return;
     case F_CLEAR:
-        if (status) { m->wait_until_ms = now_ms + 1000u; return; }   /* owed: retried every second while the service is the same */
+        if (status) { m->step = F_CLEAR_READ; return; }
         advance(m);
+        return;
+    case F_CLEAR_READ:
+        /* A refused clear is owed only while the property still reads 1: a firmware that refused the start as well has nothing to
+         * clear, and a source is not kept at 5 V for it (W-525). Else retried every second while the service is the same. */
+        if (!status && data && len >= 4 && !le32(data)) { advance(m); return; }
+        m->step = F_CLEAR;
+        m->wait_until_ms = now_ms + 1000u;
         return;
     default: return;
     }
@@ -427,6 +450,16 @@ uint32_t piano_mipps_budget_ma(const PianoMipps *m)
 {
     return m && m->state == PIANO_MIPPS_DONE && m->verified && m->error == PIANO_MIPPS_OK ? PIANO_MIPPS_BUDGET_VERIFIED_MA
                                                                                          : PIANO_MIPPS_BUDGET_STANDARD_MA;
+}
+
+const char *piano_mipps_step_name(uint32_t step)
+{
+    static const char *const names[] = {
+        "none", "verify-start", "cmd1-version", "read-version", "clear-verified", "cmd2", "cmd3", "cmd4-seed", "cmd5-challenge",
+        "read-answer", "read-adapter", "check-answer", "cmd7-accept", "cmd6-accept", "bus-check", "set-verified", "confirm",
+        "fail-clear-verified", "fail-cmd7", "verify-end", "done", "verify-end-read",
+    };
+    return step < sizeof names / sizeof names[0] ? names[step] : "?";
 }
 
 const char *piano_mipps_error_name(int error)

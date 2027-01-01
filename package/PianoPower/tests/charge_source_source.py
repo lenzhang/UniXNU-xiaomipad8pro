@@ -10,7 +10,7 @@ source, out = pathlib.Path(sys.argv[1]).read_text(), pathlib.Path(sys.argv[2])
 
 
 def function(name, optional=False):
-    found = re.search(r"^[\w :*]+ PianoPower::" + name + r"\([^;{]*\)(?: const)?\n\{", source, re.M)
+    found = re.search(r"^[\w :*]+[ *]PianoPower::" + name + r"\([^;{]*\)(?: const)?\n\{", source, re.M)
     if not found:
         if optional:
             return ""
@@ -22,3 +22,7 @@ awake = re.search(r"^static IOPMDriverAssertionID gAwakeId;.*?^\}\n", source, re
 (out / "charge_source_code.inc").write_text((awake.group() + "#define KEEP_AWAKE 1\n" if awake else "") + "".join(
     [function("recordCharge"), function("setHold"), function("stepPolicy"), function("publishBattery"),
      function("debounceExternal")]))
+# mipps_attach_host.cpp's: the authentication's whole way from the attach to ordinary PD
+(out / "mipps_attach_code.inc").write_text("".join(function(n, True) for n in (
+    "mippsWait", "mippsEligibleNow", "mippsFirstTurn", "mippsResultCurrent", "mippsExchangeCurrent", "mippsFailedCurrent", "serviceMipps",
+    "mippsText", "cpMcaAuthPending", "cpMcaAuthCurrent", "cpStandardCurrent", "buckStandardCurrent", "offerFirmwarePdos")))

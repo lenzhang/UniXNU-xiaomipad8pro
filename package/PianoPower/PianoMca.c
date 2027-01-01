@@ -211,7 +211,9 @@ static int wanted(const PianoMca *m, unsigned field)
     if (!mca_wire(kFields[field].property)) return 0;   /* the set does not know this property: no read */
     if (field == McaPenBoost) return m->source_reads;
     if (field == McaPdVerified)
-        return (m->pump || m->pd_mipps) && piano_mca_has(m, McaPdState) && m->value[McaPdState] == 2;
+        /* read for a PD type too: a source can stand on its contract with 0x2100d at 1 all the while (report 2d5e5570, W-525) */
+        return (m->pump || m->pd_mipps) && ((piano_mca_has(m, McaPdState) && m->value[McaPdState] == 2) ||
+                                            (piano_mca_has(m, McaType) && is_pd(m->value[McaType])));
     if (!kFields[field].pd || m->external) return 1;
     return piano_mca_has(m, McaType) && is_pd(m->value[McaType]);
 }
@@ -312,7 +314,8 @@ int piano_mca_aux_allowed(int write, uint32_t property, const uint8_t *data, uin
         }
     }
     switch (property) {
-    case 0x20002u: case 0x21003u: case 0x2100eu: case 0x21012u: return len == 4;   /* VBUS, version, adapter ID, UVDM state */
+    /* VBUS, VERIFY_PROCESS, version, adapter ID, UVDM state */
+    case 0x20002u: case 0x21002u: case 0x21003u: case 0x2100eu: case 0x21012u: return len == 4;
     case 0x21007u: return len == 16;                                                 /* the adapter's answer */
     default: return 0;
     }

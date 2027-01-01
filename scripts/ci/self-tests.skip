@@ -71,6 +71,7 @@ package/PianoPower/tests/charge_controls_host.cpp    # SUITE: package/PianoPower
 package/PianoPower/tests/charge_requests_host.cpp    # SUITE: package/PianoPower/tests/run-platform-host.sh (charge-controls.sh)
 package/PianoPower/tests/portcharge_host.cpp         # SUITE: package/PianoPower/tests/run-platform-host.sh (portcharge.sh)
 package/PianoPower/tests/charge_source_host.cpp      # SUITE: package/PianoPower/tests/run-platform-host.sh (charge_source.sh)
+package/PianoPower/tests/mipps_attach_host.cpp       # SUITE: package/PianoPower/tests/run-platform-host.sh (mipps_attach.sh)
 package/PianoPower/PenCharger/tests/pen_charger.cpp    # SUITE: package/PianoPower/PenCharger/tests/run-pen-host.sh
 package/PianoPower/PenCharger/tests/pen_worker_host.cpp # SUITE: package/PianoPower/PenCharger/tests/run-pen-host.sh
 package/PianoPower/PenCharger/tests/pin_wake_host.cpp  # SUITE: package/PianoPower/PenCharger/tests/run-pen-host.sh

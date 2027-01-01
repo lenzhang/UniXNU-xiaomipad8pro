@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026-2027 Leo Zhang.
+// The MiPPS authentication as the charger worker runs it, from the plug to the 9 V after a failure: serviceMca, stepPolicy, serviceMipps
+// and the two proofs of ordinary PD cut from PianoPower.cpp, on charge_source_host.cpp's wire, with a charger that answers the vendor
+// messages for one TEST key. The pump's driver is absent (gCpHook), so a passed exchange is followed here up to its proof. The
+// chargers are reports 2d5e5570 (only UCSI gives the four objects, 0x2100d = 1) and the capture of 2026-12-13 (the firmware's list).
+//   mipps_attach.sh [tree [case]]
+#define MIPPS_ATTACH 1
+#include "charge_source_host.cpp"
+
+namespace {
+CpSession gSession;
+
+struct Adapter {
+  // the charger
+  bool ucsiOnly = false;       // the firmware reads its list as empty and 0x2100d as 1
+  bool answers = true;         // it knows the vendor messages
+  uint32_t silentAt = 0;       // no answer from this command on
+  uint32_t resetAt = 0;        // it resets the connection at this command
+  uint32_t resets = ~0u;       // ... this many times
+  uint32_t raiseAt = 0;        // the bus is at 9 V from this command on
+  uint32_t dipAt = 0;          // one low bus reading after this command, without a detach
+  uint32_t version = 0x20;
+  bool wrongKey = false, listsAfter = true;
+  uint32_t failWrite = 0, failRead = 0;   // this property is answered with an error
+  uint32_t clearErrors = 0;    // 0x21002 = 0 fails this often
+  uint32_t ignores9 = 0;       // the 9 V request is taken and nothing follows
+  uint32_t latency = 120;      // ms from a command to its answer
+  // what happened
+  uint32_t verify = 0, verified = 0, pending = 0, state = 0, exchanges = 0, reset = 0, asked9 = 0;
+  uint64_t due = 0, listAt = 0, backAt = 0;
+  uint8_t challenge[16] = {}, seed[16] = {};
+  std::vector<uint32_t> commands;
+};
+Adapter gA;
+PianoMippsKeys gTest;
+
+void testKeys()
+{
+  gTest = {};
+  gTest.count = 3;
+  for (unsigned k = 0; k < 3; ++k) {
+    for (unsigned i = 0; i < 16; ++i) gTest.k[k].seed[i] = uint8_t(0x10 * k + i);
+    for (unsigned i = 0; i < 32; ++i) gTest.k[k].key[i] = uint8_t(0xa5 ^ (7 * i + k));
+  }
+}
+
+struct Plug : Bench {
+  uint64_t at = 0, nine = 0, start = 0, end = 0;
+  bool nineInExchange = false, twoAtOnce = false;
+
+  explicit Plug(const Adapter &a, bool keys = true)
+  {
+    gA = a;
+    gSession = {};
+    gCpSess = &gSession;
+    gMippsKeys = {};
+    if (keys) gMippsKeys = gTest;
+    gArgs.mipps = true;
+    gMippsWasAttached = false; gMippsExhausted = 0;
+    gMippsAttachSeq = gMippsTriedSeq = gMippsUps = gMippsLink = gMippsReenters = gMippsAttempts = gMippsGone = gMippsTurnSeq = gMippsRuns =
+        gMippsResultSeen = gMippsLastError = gMippsLastVerified = gMippsLastAdapter = 0;
+    gMippsAttachMs = gMippsDoneMs = gMippsWakeMs = gMippsSourceMs = gMippsTurnMs = gMippsStartMs = 0;
+    LinkOptions o;   // startCharger's, with a key
+    o.strictContract = o.sourceMax = o.rp = o.hvOrder = o.hvCaps = o.qc = o.fvHot = o.ownBus = o.stockTable = o.hvParity = o.awake = true;
+    o.hv = 1;
+    o.rpMax = 3000;
+    o.mippsRequired = true;
+    p.fLink.configure(p.fMca, o);
+    gFw.hook = [this](bool write, uint32_t property, const uint8_t *in, uint8_t *out, uint32_t *error) {return answer(write, property, in, out, error);};
+    source();
+  }
+  void source()
+  {
+    gFw.pd = true;
+    gFw.busUv = 5000000;
+    gFw.rdo = 0x1304b12cu;
+    gA.verified = gA.pending = gA.state = 0; gA.listAt = 0;
+    if (gA.ucsiOnly) {gFw.own = {0x0a01912cu, 0x0002d12cu, 0x0004b12cu, 0x00064145u}; gFw.list = {}; gFw.pdState = 1;}
+    else {gFw.own = {}; gFw.list = {{5000, 5000, 3000}, {9000, 9000, 3000}}; gFw.pdState = 2;}
+  }
+  bool answer(bool write, uint32_t property, const uint8_t *in, uint8_t *out, uint32_t *error)
+  {
+    const uint32_t word = write ? get32(in) : 0;
+    if (!gFw.plugged) return false;
+    if ((write && property == gA.failWrite) || (!write && property == gA.failRead)) {*error = 5; return true;}
+    if (write && property >= 0x21003 && property <= 0x2100a) {
+      const uint32_t cmd = property - 0x21002;
+      gA.commands.push_back(cmd);
+      twoAtOnce |= gA.pending != 0 && gNow < gA.due && cmd != gA.pending;
+      if (cmd == 4) std::memcpy(gA.seed, in, 16);
+      if (cmd == 5) std::memcpy(gA.challenge, in, 16);
+      if (cmd == gA.raiseAt) gFw.busUv = 9000000;
+      dip = cmd == gA.dipAt;
+      if (cmd == gA.resetAt && gA.reset < gA.resets) {++gA.reset; gA.backAt = gNow + 900; return true;}
+      if (gA.answers && !(gA.silentAt && cmd >= gA.silentAt)) {gA.pending = cmd; gA.due = gNow + gA.latency;}
+      return true;
+    }
+    if (gA.pending && gNow >= gA.due) {gA.state = gA.pending; gA.pending = 0;}
+    switch (property) {
+    case 0x21002:
+      if (!write) {put32(out, gA.verify); return true;}
+      if (!word && gA.clearErrors) {--gA.clearErrors; *error = 5; return true;}
+      if (word && !gA.verify) {++gA.exchanges; gA.state = 0; if (!start) start = gNow;}
+      if (!word && gA.verify) end = gNow;
+      gA.verify = word;
+      return true;
+    case 0x21010:
+      if (write) {gA.verified = word; if (word && gA.listsAfter) gA.listAt = gNow + 400;}
+      else put32(out, gA.verified);
+      return true;
+    case PIANO_MCA_BUS_VOLTAGE:
+      if (write || !dip || !gA.verify) return false;
+      dip = false;
+      put32(out, 3600000);
+      return true;
+    case 0x21012: put32(out, gA.state); return true;
+    case 0x21003: put32(out, gA.version); return true;
+    case 0x2100e: put32(out, 0x1234); return true;
+    case 0x21007: {
+      uint8_t m[20] = {}, d[32];
+      unsigned k = 0;
+      for (unsigned i = 0; i < gTest.count; ++i) {
+        bool same = true;
+        for (unsigned j = 0; j < 16; ++j) same &= gTest.k[i].seed[j] == gA.seed[(j & ~3u) + 3 - (j & 3)];
+        if (same) k = i;
+      }
+      for (unsigned j = 0; j < 16; ++j) m[j] = gA.challenge[(j & ~3u) + 3 - (j & 3)];
+      put32(&m[16], 0x34120000u);
+      piano_mipps_hmac_sha256(gTest.k[k].key, 32, m, 20, d);
+      if (gA.wrongKey) for (auto &b : d) b ^= 0x5a;
+      for (unsigned j = 0; j < 16; ++j) out[j] = d[(j & ~3u) + 3 - (j & 3)];
+      return true;
+    }
+    case PIANO_MCA_PD_FIXED:
+      if (!write) return false;
+      nineInExchange |= word == 9000 && gA.verify;
+      gA.asked9 += word == 9000;
+      if (word == 9000 && gA.ignores9) return true;
+      gFw.busUv = word * 1000;
+      gFw.rdo = word == 9000 ? 0x230280a0u : 0x1304b12cu;
+      change = true;
+      return true;
+    case PIANO_MCA_PPS:
+      if (!write) return false;
+      if (const uint32_t ma = piano_charge_fixed_ma(word)) {gFw.rdo = (gFw.rdo & 0x7f000000u) | ma / 10 << 10 | ma / 10; change = true;}
+      return true;
+    }
+    return false;
+  }
+  bool change = false, dip = false;
+  void plugIn() {at = gNow; plug(PIANO_CHG_T_PD, 3000, 2); gFw.capableMa = 3000;}
+  // The charger's own side of time, 10 ms at a time.
+  void go(uint64_t ms)
+  {
+    for (uint64_t t = 0; t < ms; t += 10) {
+      run(10);
+      if (change) {change = false; connectorChange(false); notify();}
+      if (gA.backAt && gFw.plugged && gNow + 800 < gA.backAt + 10) {unplug();}
+      if (gA.backAt && gNow >= gA.backAt) {gA.backAt = 0; gA.verify = 0; source(); plugIn();}
+      if (gA.listAt && gNow >= gA.listAt) {
+        gA.listAt = 0;
+        gFw.type = PIANO_CHG_T_PPS; gFw.pdState = 2; gFw.rdo = 0x7301f441u; gFw.own = {};
+        gFw.list = {{3600, 10000, 5000}, {3600, 11000, 5000}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+        change = true;
+      }
+      if (gFw.busUv > 8000000 && !nine) nine = gNow;
+    }
+  }
+  std::string text()
+  {
+    char b[400];
+    p.mippsText(b, sizeof b, gNow);
+    return b;
+  }
+  bool shows(const char *what) {return text().find(what) != std::string::npos;}
+};
+
+// What both chargers give without any key: the floor every failure has to come back to.
+struct Floor {uint32_t icl; uint32_t busUv;};
+Floor ordinary(bool ucsiOnly)
+{
+  Adapter a;
+  a.ucsiOnly = ucsiOnly;
+  Plug b(a, false);
+  b.plugIn();
+  b.go(60000);
+  CHECK(gFw.busUv == 9000000 && !gA.exchanges && b.icl() >= 1600 && b.shows("wait=no-key") && b.shows("ordinary_pd=1"));
+  return {b.icl(), gFw.busUv};
+}
+
+void passes()
+{
+  for (const bool ucsiOnly : {false, true}) {
+    gCase = ucsiOnly ? "passes, only UCSI gives the list" : "passes, the firmware gives the list";
+    Adapter a;
+    a.ucsiOnly = ucsiOnly;
+    Plug b(a);
+    b.plugIn();
+    b.go(20000);
+    std::printf("  %s: started %llu ms after the plug, took %llu ms\n    %s\n", gCase.c_str(), (unsigned long long)(b.start - b.at),
+                (unsigned long long)(b.end - b.start), b.text().c_str());
+    CHECK(gA.exchanges == 1 && gA.verified == 1 && !b.nineInExchange && !b.twoAtOnce);
+    CHECK((gA.commands == std::vector<uint32_t>{1, 2, 3, 4, 5, 7, 6}));
+    CHECK(b.start - b.at <= 3000 && b.end - b.start < 2000);
+    CHECK(b.p.mippsExchangeCurrent() && b.p.cpMcaAuthCurrent() && ChargeLink::pdAuthenticated(b.p.fMca, true));
+    CHECK(b.shows("this_attach=verified") && b.shows("pd_verified=1") && b.shows("cleared=1"));
+    CHECK(gMipps.step_ms[1] && gMipps.step_ms[16] >= gMipps.step_ms[13] && gMipps.step_ms[13] > gMipps.step_ms[2]);
+    b.unplug();
+    b.go(2000);
+    CHECK(!b.p.mippsExchangeCurrent() && b.shows("this_attach=not-run") && b.shows("wait=no-source"));
+  }
+  // UCSI gives the list late, once ordinary PD's own proof stands: the exchange still goes first (W-525)
+  for (const uint32_t ppm : {100u, 250u, 400u, 700u}) {
+    gCase = "passes, UCSI answers after " + std::to_string(ppm) + " ms";
+    Adapter a;
+    a.ucsiOnly = true;
+    Plug b(a);
+    gFw.ppmMs = ppm;
+    b.plugIn();
+    b.go(40000);
+    CHECK(gA.exchanges == 1 && gA.verified == 1 && !b.nineInExchange && b.nine > b.end);
+  }
+  // the firmware still reads 0x2100d = 1 and no list after the exchange: the proof stands all the same
+  gCase = "passes, and the PD state stays 1";
+  Adapter a;
+  a.ucsiOnly = true;
+  a.listsAfter = false;
+  Plug b(a);
+  b.plugIn();
+  b.go(40000);
+  CHECK(gA.verified == 1 && ChargeLink::pdAuthenticated(b.p.fMca, b.p.mippsExchangeCurrent()) && gFw.busUv == 9000000 && b.icl() >= 1600);
+}
+
+struct Failure {
+  const char *name;
+  const char *step, *error;
+  uint32_t exchanges, resets;
+  uint32_t within;              // 9 V this many ms after the plug
+  void (*set)(Adapter &);
+};
+const Failure kFailures[] = {
+  {"the start is refused", "verify-start", "firmware transport failed", 2, 0, 12000, [](Adapter &a) {a.failWrite = 0x21002;}},
+  {"no vendor messages (any other PD charger)", "cmd1-version", "command not answered", 2, 0, 12000, [](Adapter &a) {a.answers = false;}},
+  {"version 0", "read-version", "not a MiPPS adapter", 1, 0, 9000, [](Adapter &a) {a.version = 0;}},
+  {"0x21010 = 0 is refused", "clear-verified", "firmware transport failed", 2, 0, 12000, [](Adapter &a) {a.failWrite = 0x21010;}},
+  {"no answer from command 2 on", "cmd2", "command not answered", 2, 0, 16000, [](Adapter &a) {a.silentAt = 2;}},
+  {"no answer from command 3 on", "cmd3", "command not answered", 2, 0, 22000, [](Adapter &a) {a.silentAt = 3;}},
+  {"no answer to the seed", "cmd4-seed", "command not answered", 2, 0, 22000, [](Adapter &a) {a.silentAt = 4;}},
+  {"no answer to the challenge", "cmd5-challenge", "command not answered", 2, 0, 27000, [](Adapter &a) {a.silentAt = 5;}},
+  {"the answer cannot be read", "read-answer", "firmware transport failed", 2, 0, 16000, [](Adapter &a) {a.failRead = 0x21007;}},
+  {"the adapter ID cannot be read", "read-adapter", "firmware transport failed", 2, 0, 16000, [](Adapter &a) {a.failRead = 0x2100e;}},
+  {"another key's answer", "check-answer", "answer matches no adapter ID", 2, 0, 16000, [](Adapter &a) {a.wrongKey = true;}},
+  {"no answer to command 7", "cmd7-accept", "command not answered", 2, 0, 24000, [](Adapter &a) {a.silentAt = 7;}},
+  {"the charger resets at command 1", "cmd1-version", "source gone", 2, 2, 20000, [](Adapter &a) {a.resetAt = 1;}},
+  {"the charger resets at the challenge", "cmd5-challenge", "source gone", 2, 2, 20000, [](Adapter &a) {a.resetAt = 5;}},
+  {"a low bus reading at the challenge, no detach", "cmd5-challenge", "source gone", 2, 0, 16000, [](Adapter &a) {a.dipAt = 5;}},
+  {"the end is refused three times", "cmd1-version", "command not answered", 2, 0, 20000, [](Adapter &a) {a.answers = false; a.clearErrors = 3;}},
+};
+
+void fails()
+{
+  for (const bool ucsiOnly : {false, true}) {
+    const Floor floor = ordinary(ucsiOnly);
+    for (const Failure &f : kFailures) {
+      gCase = std::string(f.name) + (ucsiOnly ? ", only UCSI gives the list" : ", the firmware gives the list");
+      Adapter a;
+      a.ucsiOnly = ucsiOnly;
+      f.set(a);
+      Plug b(a);
+      const uint64_t plugged = gNow;
+      b.plugIn();
+      b.go(90000);
+      // never less than without the exchange, and as soon as it is over
+      CHECK(gFw.busUv == floor.busUv && b.icl() == floor.icl);
+      CHECK(b.nine && b.nine - plugged <= f.within && !b.nineInExchange);
+      // a bounded number of exchanges and of the charger's resets
+      CHECK((f.exchanges == gA.exchanges || gA.failWrite == 0x21002) && gMippsRuns == f.exchanges && gA.reset == f.resets);
+      const std::string shown = std::string("step=") + f.step;
+      CHECK(b.shows(shown.c_str()) && b.shows(f.error) && b.shows("ordinary_pd=1"));
+      CHECK(!gA.verify && !gA.verified);
+      if (!ucsiOnly) {
+        std::printf("  %-44s %-15s %u exchange(s), %u reset(s), 9 V %5.1f s after the plug\n", f.name, f.step, gMippsRuns, gA.reset,
+                    double(b.nine - plugged) / 1000);
+      }
+      if (b.nine == 0) std::printf("    %s\n", b.text().c_str());
+      // the next plug starts afresh
+      b.unplug();
+      b.go(6000);
+      gA = {};
+      gA.ucsiOnly = ucsiOnly;
+      b.source();
+      b.plugIn();
+      b.go(15000);
+      CHECK(gA.exchanges == 1 && gA.verified == 1);
+    }
+  }
+}
+
+// One reset, then it answers: the second attach gets its exchange. And a bus that is at 9 V in the middle is no source gone for good.
+void recovers()
+{
+  gCase = "one reset, then it answers";
+  Adapter a;
+  a.resetAt = 3; a.resets = 1;
+  Plug b(a);
+  b.plugIn();
+  b.go(30000);
+  CHECK(gA.exchanges == 2 && gA.verified == 1 && gA.reset == 1 && !gMippsGone && b.shows("this_attach=verified"));
+  gCase = "the bus is raised in the middle";
+  a = {};
+  a.raiseAt = 2;
+  Plug c(a);
+  c.plugIn();
+  c.go(60000);
+  CHECK(gMippsRuns <= PIANO_MIPPS_MAX_TRIES_PER_ATTACH && c.shows("source gone") && c.shows("ordinary_pd=1") && gFw.busUv == 9000000 && c.icl() >= 1600);
+  std::printf("  %s: %u mA at 9 V\n    %s\n", gCase.c_str(), c.icl(), c.text().c_str());
+}
+
+// Pure helpers.
+void table()
+{
+  gCase = "another try";
+  CHECK(piano_mipps_again(PIANO_MIPPS_E_TIMEOUT, 1, 0) && !piano_mipps_again(PIANO_MIPPS_E_TIMEOUT, 2, 0));
+  CHECK(piano_mipps_again(PIANO_MIPPS_E_GONE, 2, 1) && !piano_mipps_again(PIANO_MIPPS_E_GONE, 3, 1) && !piano_mipps_again(PIANO_MIPPS_E_GONE, 1, 2));
+  CHECK(!piano_mipps_again(PIANO_MIPPS_E_NOADAPTER, 1, 0) && !piano_mipps_again(PIANO_MIPPS_E_NOKEY, 0, 0) && !piano_mipps_again(PIANO_MIPPS_OK, 1, 0));
+  for (uint32_t i = 0; i < 22; ++i) CHECK(std::strcmp(piano_mipps_step_name(i), "?"));
+  CHECK(!std::strcmp(piano_mipps_step_name(22), "?"));
+}
+}  // namespace
+
+int main(int argc, char **argv)
+{
+  testKeys();
+  const struct {const char *name; void (*run)();} cases[] = {{"passes", passes}, {"fails", fails}, {"recovers", recovers}, {"table", table}};
+  bool ran = false;
+  for (const auto &c : cases) {
+    if (argc > 1 && std::strcmp(argv[1], c.name)) continue;
+    ran = true;
+    c.run();
+  }
+  std::printf("mipps_attach_host: %u checks, %u failure(s)\n", gChecks, gFailed);
+  return !ran || gFailed ? 1 : 0;
+}

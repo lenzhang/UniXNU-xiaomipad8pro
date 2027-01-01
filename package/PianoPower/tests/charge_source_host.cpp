@@ -117,12 +117,23 @@ struct Args {
   bool psGuard = true, psFields = true, psHealth = true, psAcSync = true, psAcDebounce = true;
 } gArgs;
 [[maybe_unused]] char gMippsText[200];
-PianoMippsKeys gMippsKeys;
+[[maybe_unused]] PianoMippsKeys gMippsKeys;
 PianoMipps gMipps;
 bool gMippsActive, gCpFirst;
 uint64_t gMippsDoneMs;
 [[maybe_unused]] uint64_t gMippsAttachMs;
-uint32_t gMippsTriedSeq, gMippsAttachSeq;
+[[maybe_unused]] uint32_t gMippsTriedSeq, gMippsAttachSeq;
+#ifdef MIPPS_ATTACH
+bool gMippsWasAttached;
+uint8_t gMippsExhausted;
+uint32_t gMippsUps, gMippsLink, gMippsReenters, gMippsAttempts, gMippsGone, gMippsTurnSeq, gMippsRuns, gMippsResultSeen, gMippsLastError,
+         gMippsLastVerified, gMippsLastAdapter;
+uint64_t gMippsWakeMs, gMippsSourceMs, gMippsTurnMs, gMippsStartMs;
+constexpr uint64_t kMippsTurnMs = 10000;
+int gPdoCanon = 1;
+PianoMcaAux gMippsAux;
+void read_random(void *p, size_t n) {for (size_t i = 0; i < n; ++i) static_cast<uint8_t *>(p)[i] = uint8_t(rand());}
+#endif
 Sc8541 *gCpHook;
 void *gIo;
 IOLock gLock, *gChargeLogLock;
@@ -147,6 +158,12 @@ struct Firmware {
   uint32_t capableMa = 500;                // what the source gives before its voltage drops: AICL settles there
   uint64_t control = 0;
   bool connectChange = false;
+  // A PD source beyond the plain 5 V object (mipps_attach_host.cpp); unset, the model is as above.
+  std::vector<std::vector<uint32_t>> list;   // 0x21011's triplets
+  std::vector<uint32_t> own;                 // the source's own words, as UCSI gives them (GET_PDOS)
+  int pdState = -1;                          // 0x2100d
+  uint32_t busUv = 4950000, rdo = 0, changed = 0;   // changed: more UCSI status change bits (6: a new PD contract)
+  std::function<bool(bool write, uint32_t property, const uint8_t *in, uint8_t *out, uint32_t *error)> hook;   // true: answered here
 
   uint32_t limit() const
   {
@@ -159,10 +176,10 @@ struct Firmware {
     switch (property) {
     case PIANO_MCA_USB_TYPE: return plugged;
     case PIANO_MCA_REAL_TYPE: return plugged ? uint32_t(type) : 0;
-    case PIANO_MCA_BUS_VOLTAGE: return plugged ? 4950000 : 0;
+    case PIANO_MCA_BUS_VOLTAGE: return plugged ? busUv : 0;
     case PIANO_MCA_BUS_CURRENT: return plugged ? limit() * 1000 : 0;
     case PIANO_MCA_AICL_STATUS: return limit();
-    case PIANO_MCA_PD_STATE: return pd ? 2 : 1;
+    case PIANO_MCA_PD_STATE: return pdState >= 0 ? uint32_t(pdState) : pd ? 2 : 1;
     case PIANO_MCA_TERM_VOLT: {const auto it = value.find(property); return it == value.end() ? 5200 : 2 * it->second - 3600;}
     case PIANO_MCA_CHARGE_ENABLE: {const auto it = value.find(property); return it == value.end() ? 1 : it->second;}
     case PIANO_MCA_ICL: {const auto it = value.find(property); return it == value.end() ? 100 : it->second;}
@@ -193,9 +210,14 @@ struct Firmware {
         else if (command == 0x12) {
           cci |= 9u << 8;
           put32(msg, plugged ? partner << 29 | (display ? 1u << 22 : 0) | 1u << 21 | 1u << 19 | (pd ? 3u : mode) << 16 |
-                               (connectChange ? 1u << 14 : 0) : 0);
-          put32(msg + 4, pd && plugged ? 1u << 28 | 300u << 10 | 300u : 0);
+                               (connectChange ? 1u << 14 : 0) | changed : 0);
+          put32(msg + 4, !pd || !plugged ? 0 : rdo ? rdo : 1u << 28 | 300u << 10 | 300u);
           connectChange = false;
+          changed = 0;
+        } else if (command == 0x10 && plugged && !own.empty()) {
+          const unsigned from = (control >> 24) & 255, n = from >= own.size() ? 0 : std::min<unsigned>(unsigned(own.size()) - from, ((control >> 32) & 3) + 1);
+          cci |= 4 * n << 8;
+          for (unsigned i = 0; i < n; ++i) put32(msg + 4 * i, own[from + i]);
         }
         put32(&r[16], cci);
       }
@@ -205,11 +227,15 @@ struct Firmware {
       std::memcpy(r.data(), p, 16);
       std::memcpy(&r[20], p + 16, 4);
       const uint32_t property = get32(p + 12), word = get32(p + 20);
-      if (op == PIANO_MCA_OP_WRITE) {
+      uint32_t error = 0;
+      if (hook && hook(op == PIANO_MCA_OP_WRITE, property, p + 20, &r[24], &error)) {
+        put32(&r[16], error);
+      } else if (op == PIANO_MCA_OP_WRITE) {
         value[property] = word;
         writes.push_back({gNow, property, word});
       } else if (property == PIANO_MCA_PDOS) {
-        if (pd) for (unsigned k = 0; k < 3; ++k) put32(&r[24 + 4 * k], k < 2 ? 5000 : 3000);
+        for (size_t i = 0; i < list.size(); ++i) for (unsigned k = 0; k < 3; ++k) put32(&r[24 + 12 * i + 4 * k], list[i][k]);
+        if (pd && list.empty() && own.empty()) for (unsigned k = 0; k < 3; ++k) put32(&r[24 + 4 * k], k < 2 ? 5000 : 3000);
       } else put32(&r[24], read(property));
       answer(op == PIANO_MCA_OP_WRITE ? 60 : 20, r);
     }
@@ -322,17 +348,37 @@ class PianoPower : public IOService {
   void logMcaEvents() {fMca.events = 0;}
   void logMcaNotification(const uint8_t *, uint32_t) {}
   void logFirmwareContract() {}
+#ifdef MIPPS_ATTACH
+  void offerFirmwarePdos(bool cycleComplete);
+  uint8_t fPdoOfferLoggedN = 0, fPdoOfferLogs = 0;
+#else
   void offerFirmwarePdos(bool ready) {piano_contract_sample_pdos(&fContract, fMca.pdo, fMca.pdos, ready, 1);}
+#endif
   void mcaLine(char *line, size_t) {*line = 0;}
   void diagLine(char *line, size_t) {*line = 0;}
   void diagPortLine(char *line, size_t, bool) {*line = 0;}
+#ifdef MIPPS_ATTACH   // mipps_attach_host.cpp runs the shipping ones
+  const char *mippsWait(uint64_t now) const;
+  bool mippsEligibleNow(uint64_t now) const;
+  bool mippsFirstTurn(uint64_t now) const;
+  void mippsText(char *buf, size_t cap, uint64_t now) const;
+  bool mippsResultCurrent() const;
+  bool mippsExchangeCurrent() const;
+  bool mippsFailedCurrent() const;
+  void serviceMipps(uint64_t now);
+  bool cpMcaAuthCurrent() const;
+  bool cpMcaAuthPending(uint64_t now) const;
+  bool cpStandardCurrent(uint64_t now, bool *unavailable = nullptr, bool holding = false, bool buck = false) const;
+  bool buckStandardCurrent(uint64_t now) const;
+#else
   bool mippsExchangeCurrent() const {return false;}
   bool mippsFailedCurrent() const {return false;}
-  bool mippsEligibleNow(uint64_t) const {return false;}
+  bool mippsFirstTurn(uint64_t) const {return false;}
   bool cpMcaAuthCurrent() const {return false;}
   bool cpMcaAuthPending(uint64_t) const {return false;}
   bool cpStandardCurrent(uint64_t, bool * = nullptr, bool = false, bool = false) const {return false;}
   bool buckStandardCurrent(uint64_t) const {return false;}
+#endif
   void applyChargeRequest(uint64_t) {}
   void sampleSafety(uint64_t now) {fSafetyMs = now;}
   bool boardTemps(piano_board_temps &b, uint64_t)
@@ -353,6 +399,9 @@ class PianoPower : public IOService {
 };
 #include "portcharge_code.inc"
 #include "charge_source_code.inc"
+#ifdef MIPPS_ATTACH
+#include "mipps_attach_code.inc"
+#endif
 
 namespace {
 // ---- the tablet as a USB device: the shipping gadget core, and the computer that enumerates it
@@ -460,11 +509,12 @@ struct Bench {
     put32(m.data(), PIANO_MCA_OWNER); put32(&m[4], PIANO_MCA_TYPE_NOTIFY);
     deliver(m);
   }
-  void connectorChange()
+  void connectorChange(bool connect = true)
   {
     std::vector<uint8_t> m(24);
     put32(m.data(), PIANO_CONTRACT_OWNER); put32(&m[4], 2); put32(&m[8], PIANO_CONTRACT_NOTIFY);
-    gFw.connectChange = true;
+    gFw.connectChange = connect;
+    gFw.changed = connect ? 0 : 1u << 6;
     deliver(m);
   }
   uint64_t deadline()
@@ -485,7 +535,15 @@ struct Bench {
     p.fPackMs = p.fPackContinuousMs = gNow;
     gPackCalendarSec = 1800000000 + uint32_t(gNow / 1000);
     p.serviceMca(gNow);
+#ifdef MIPPS_ATTACH
+    p.serviceMipps(gNow);
+    if (gCpSess && p.fWasUp && piano_contract_status_fresh(&p.fContract, gNow) && (!p.fContract.connected || !p.fContract.sink))
+      gCpSess->revokedAuthMs = gNow;       // runCpSession's, without its pump
+#endif
     next = deadline();
+#ifdef MIPPS_ATTACH
+    if (gMippsWakeMs && gMippsWakeMs < next) next = gMippsWakeMs;
+#endif
     const auto seen = piano_usbc_observe(&p.fContract, 1, 1, gNow);
     arbiter.ucsi(seen, gNow);
     const bool known = piano_contract_status_fresh(&p.fContract, gNow);
@@ -738,6 +796,7 @@ void resumed()
 }
 }  // namespace
 
+#ifndef MIPPS_ATTACH
 int main(int argc, char **argv)
 {
   const struct {const char *name; std::function<void()> run;} cases[] = {
@@ -757,3 +816,4 @@ int main(int argc, char **argv)
   std::printf("charge_source_host: %u checks, %u failure(s)\n", gChecks, gFailed);
   return !ran || gFailed ? 1 : 0;
 }
+#endif

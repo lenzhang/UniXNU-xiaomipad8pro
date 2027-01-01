@@ -167,7 +167,13 @@ bool gMippsActive = false, gMippsWasAttached = false;
 uint32_t gMippsAttachSeq = 0, gMippsTriedSeq = 0, gMippsUps = 0;
 uint32_t gMippsLink = 0, gMippsReenters = 0;
 uint32_t gMippsAttempts = 0;      // authentications started this attach (RCA A6: at most PIANO_MIPPS_MAX_TRIES_PER_ATTACH)
-uint8_t gMippsExhausted = 0;      // the budget is spent: no more attempts until the next detach/re-attach
+uint8_t gMippsExhausted = 0;      // no further exchange on this attach (piano_mipps_again)
+uint32_t gMippsGone = 0;          // exchanges in a row that ended with the source gone; 5 s without a source start the count again
+uint64_t gMippsSourceMs = 0;      // a source was last seen
+uint32_t gMippsTurnSeq = 0;       // the attach whose exchange has its turn before ordinary PD, and since when (mippsFirstTurn)
+uint64_t gMippsTurnMs = 0;
+constexpr uint64_t kMippsTurnMs = 10000;
+uint64_t gMippsStartMs = 0;       // the last exchange's start
 uint64_t gMippsAttachMs = 0;
 uint64_t gMippsWakeMs = 0;
 uint32_t gPdosLineHash = 0, gPdosLines = 0;
@@ -183,6 +189,20 @@ uint32_t gMippsRuns = 0, gMippsResultSeen = 0, gMippsLastError = 0, gMippsLastVe
 uint64_t gMippsDoneMs = 0;
 uint32_t gLadderRefusedPps = 0;   // charge/mipps2: pump PPS words refused for naming no advertised APDO
 uint8_t gLadderLogged = 0xff, gLadderRefusedLogged = 0;   // the last ladder stage and refusal count logged   // charge/mipps2: the last logged 0x21011 list (logMcaEvents)
+
+// A 0x21011 list as text: "5000/3000,3600-11000/5000" (mV/mA), "-" when empty.
+void pdosText(char *buf, size_t cap, const uint32_t (*pdo)[3], uint32_t count)
+{
+  size_t used = 0;
+  strlcpy(buf, "-", cap);
+  for (uint32_t i = 0; i < count && i < 7 && used < cap; ++i) {
+    const char *const comma = i ? "," : "";
+    const int n = pdo[i][0] == pdo[i][1] ? snprintf(buf + used, cap - used, "%s%u/%u", comma, pdo[i][1], pdo[i][2]) :
+                                           snprintf(buf + used, cap - used, "%s%u-%u/%u", comma, pdo[i][0], pdo[i][1], pdo[i][2]);
+    if (n <= 0) break;
+    used += size_t(n);
+  }
+}
 
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
@@ -846,7 +866,10 @@ class PianoPower : public IOService {
   void runCpSession(uint64_t now, I2cBus &bus);
   void pumpText(char *buf, size_t cap) const;
   void serviceMipps(uint64_t now);
+  const char *mippsWait(uint64_t now) const;
   bool mippsEligibleNow(uint64_t now) const;
+  bool mippsFirstTurn(uint64_t now) const;
+  void mippsText(char *buf, size_t cap, uint64_t now) const;
   bool mippsResultCurrent() const;
   bool mippsExchangeCurrent() const;
   bool mippsFailedCurrent() const;
@@ -1702,6 +1725,24 @@ void PianoPower::publishCharge(uint64_t now, const piano_board_temps *board)
     pumpText(text, sizeof text);
     line(false, "%s", text);
   }
+  {
+    char text[400];
+    mippsText(text, sizeof text, now);
+    line(false, "%s", text);
+    if (gMippsRuns) {
+      // when each step was done, in ms after the start: the stock tablet needs 1270 for all of it
+      size_t used = strlcpy(text, "mipps-steps:", sizeof text);
+      for (uint32_t i = 1; i < PIANO_MIPPS_STEPS && used < sizeof text; ++i)
+        if (gMipps.step_ms[i]) used += size_t(snprintf(text + used, sizeof text - used, " %s=%u", piano_mipps_step_name(i), gMipps.step_ms[i]));
+      line(false, "%s", text);
+    }
+    // the firmware's list now held and the one before it: what an authentication added
+    char last[7 * 18 + 1] = "", before[7 * 18 + 1] = "";
+    pdosText(last, sizeof last, gPdoLast, gPdoLastN);
+    pdosText(before, sizeof before, gPdoPrev, gPdoPrevN);
+    line(false, "source-lists: now=%s before=%s lists=%u age_ms=%u this_attach=%u", last, before, gPdoLists,
+         gPdoLastMs ? uint32_t(now - gPdoLastMs) : 0, gPdoLastAttach == gMippsAttachSeq);
+  }
   if (gChargeLogLock) {
     IOLockLock(gChargeLogLock);
     gBuckPublished ^= 1;
@@ -2347,27 +2388,47 @@ void PianoPower::serviceCp(uint64_t now)
   if (f) {gCpFaults |= f; note("cp: faults %#x (lost %u, switching %u)", f, fCp.lost(), fCp.switching());}
 }
 
-// MiPPS authenticates an eligible PD attachment at 5 V before the buck or pump raises PD voltage.
-bool PianoPower::mippsEligibleNow(uint64_t now) const
+// MiPPS authenticates an eligible PD attachment at 5 V before the buck or pump raises PD voltage. Null: it may start now; else what
+// it waits for, as machdep.piano_power_charge shows it.
+const char *PianoPower::mippsWait(uint64_t now) const
 {
-  if (!gArgs.mipps || !gMippsKeys.count || !fLink.st.attached || fLink.st.generation != fMca.links) return false;
+  if (!gArgs.mipps || !gMippsKeys.count) return "no-key";
+  if (!fLink.st.attached || fLink.st.generation != fMca.links) return "no-source";
+  if (gMippsGone >= PIANO_MIPPS_MAX_GONE) return "the-charger-resets";
+  if (gMippsTriedSeq == gMippsAttachSeq) return "tried";
   // MiPPS is an authentication over PD unstructured VDMs: it needs a live PD session. A fresh UCSI status of a
   // connected PD sink is that evidence; the firmware's 0x2000c alone is a cached classification and can say PD_PPS for
   // a plain 5 V source (2026-12-02 RCA A6): with PD=0 no attempt is started (the exchange can never be answered) and
-  // the ordinary non-PD policy handles the source.
-  if (!(piano_contract_status_fresh(&fContract, now) && fContract.connected && fContract.sink && fContract.pd) ||
-      !piano_mca_has(&fMca, McaVerify) || fMca.value[McaVerify] != 0)
-    return false;
+  // the ordinary non-PD policy handles the source. 0x2100d is no condition: it can read 1 under a valid contract (W-525).
+  if (!(piano_contract_status_fresh(&fContract, now) && fContract.connected && fContract.sink && fContract.pd)) return "ucsi-pd-sink";
+  if (!piano_mca_has(&fMca, McaVerify) || fMca.value[McaVerify] != 0) return "verify-process";
+  if (fLink.st.hv != PIANO_CHG_HV_OFF || fLink.st.contract_transition) return "voltage-in-force";
+  if (!piano_mca_has(&fMca, McaBusVoltage) || fMca.value[McaBusVoltage] < 4000000 || fMca.value[McaBusVoltage] >= 6000000)
+    return "bus-not-5v";
+  if (!(fLink.in.safety & PIANO_CHG_SAFE_CP_OFF) || (gCpHook && (gCpHook->switching() || gCpHook->stopPending())) ||
+      (gCpSess && gCpSess->st.state != PIANO_CPS_IDLE)) return "pump";
   uint32_t maxmv[7] = {};
   const unsigned n = fLink.in.pdos < 7 ? fLink.in.pdos : 7;
   for (unsigned i = 0; i < n; ++i) maxmv[i] = fLink.in.pdo[i][1];
-  const bool hvOff = fLink.st.hv == PIANO_CHG_HV_OFF && !fLink.st.contract_transition &&
-                     piano_mca_has(&fMca, McaBusVoltage) &&
-                     fMca.value[McaBusVoltage] >= 4000000 && fMca.value[McaBusVoltage] < 6000000;
-  const bool cpOff = (fLink.in.safety & PIANO_CHG_SAFE_CP_OFF) &&
-                     !(gCpHook && (gCpHook->switching() || gCpHook->stopPending())) &&
-                     (!gCpSess || gCpSess->st.state == PIANO_CPS_IDLE);
-  return piano_mipps_eligible(1, &gMippsKeys, fLink.in.type, maxmv, n, hvOff, cpOff, gMippsTriedSeq == gMippsAttachSeq, 1) != 0;
+  return piano_mipps_eligible(1, &gMippsKeys, fLink.in.type, maxmv, n, 1, 1, 0, 1) ? nullptr : "pd-list-above-5v";
+}
+
+bool PianoPower::mippsEligibleNow(uint64_t now) const
+{
+  return !mippsWait(now);
+}
+
+// The exchange still has its turn on this attach: a PD source at 5 V that lists more, seen live. Ordinary PD waits for it, for at most
+// kMippsTurnMs, also in the pass the list arrives in, when the policy's own input is still the decision's before: a list that only
+// UCSI gives would otherwise prove ordinary PD first, and a 9 V asked for ends the exchange's chance (W-525).
+bool PianoPower::mippsFirstTurn(uint64_t now) const
+{
+  if (!gArgs.mipps || !gMippsKeys.count || !fLink.st.attached || fLink.st.generation != fMca.links ||
+      gMippsGone >= PIANO_MIPPS_MAX_GONE || gMippsTriedSeq == gMippsAttachSeq) return false;
+  if (gMippsTurnSeq == gMippsAttachSeq && now - gMippsTurnMs > kMippsTurnMs) return false;
+  return piano_contract_status_held(&fContract, now) && fContract.connected && fContract.sink && fContract.pd &&
+         ChargeLink::listsAbove5(fMca, fContract) && fLink.st.hv == PIANO_CHG_HV_OFF &&
+         !(piano_mca_has(&fMca, McaBusVoltage) && fMca.value[McaBusVoltage] >= 6000000);
 }
 
 bool PianoPower::mippsResultCurrent() const
@@ -2386,9 +2447,8 @@ bool PianoPower::mippsExchangeCurrent() const
 
 bool PianoPower::mippsFailedCurrent() const
 {
-  return !gMipps.verified && gMipps.error != PIANO_MIPPS_OK && gMipps.error != PIANO_MIPPS_E_GONE &&
-         gMipps.error != PIANO_MIPPS_E_BUSY &&
-         mippsResultCurrent();
+  return !gMipps.verified && gMipps.error != PIANO_MIPPS_OK && mippsResultCurrent() &&
+         !piano_mipps_again(gMipps.error, gMippsAttempts, gMippsGone);
 }
 
 void PianoPower::serviceMipps(uint64_t now)
@@ -2406,22 +2466,29 @@ void PianoPower::serviceMipps(uint64_t now)
     if (fCycleDue > now + 500) fCycleDue = now + 500;
   }
   gMippsWasAttached = attached;
+  if (attached) gMippsSourceMs = now;
+  else if (!gMippsActive && now - gMippsSourceMs >= 5000) gMippsGone = 0;
+  if (gMippsTurnSeq != gMippsAttachSeq && mippsFirstTurn(now)) {
+    gMippsTurnSeq = gMippsAttachSeq;
+    gMippsTurnMs = now;
+  }
   // OWNER-0450's re-probe, generalized to the v1.6.5 parity behaviour (xiaomi_mca.c: "Re-enter on the next normal policy pass,
   // never dismantling a working fallback"): while the last attempt on this attach ended cleanly (the 0x21002 = 0 acknowledged),
   // the adapter is still unverified and the source is an unauthenticated PD at <= 5 V with hv/cp off (mippsEligibleNow's own
-  // gates), the attempt re-arms for the next worker pass — at most PIANO_MIPPS_MAX_TRIES_PER_ATTACH attempts per attach
-  // (2026-12-02 RCA A6: the unbounded loop ran 36+ times on a non-Xiaomi adapter), with a backoff between attempts and
-  // ordinary PD/PPS buck fallback after a cleaned-up failure on the stock pump profile.
+  // gates), the attempt re-arms after a backoff while piano_mipps_again allows one (2026-12-02 RCA A6: the unbounded loop ran 36+
+  // times on a non-Xiaomi adapter). Without a further attempt the source is ordinary PD, whatever the exchange ended with.
   if (!gMippsActive && attached && gMippsTriedSeq == gMippsAttachSeq && !gMipps.verified &&
       !piano_mipps_cleanup_pending(&gMipps) && !portHeld() && !fHandover.active() && !fShutdownSeen) {
-    if (gMippsAttempts >= PIANO_MIPPS_MAX_TRIES_PER_ATTACH) {
+    if (!piano_mipps_again(gMipps.error, gMippsAttempts, gMippsGone)) {
       if (!gMippsExhausted) {
         gMippsExhausted = 1;
-        note("MiPPS: %u attempts without verification; MiPPS retry budget exhausted",
-             gMippsAttempts);
+        note("MiPPS: %u attempts without verification (%u in a row ended with the source gone): no further one on this attach",
+             gMippsAttempts, gMippsGone);
       }
-    } else if (!(fLink.cfg.mipps_required && mippsFailedCurrent()) && piano_mipps_rearm(gMippsAttempts, now, gMippsDoneMs)) {
+    } else if (piano_mipps_rearm(gMippsAttempts, now, gMippsDoneMs)) {
       gMippsTriedSeq = 0;
+      gMippsTurnSeq = gMippsAttachSeq;
+      gMippsTurnMs = now;
       gMippsReenters++;
       if (gMippsReenters == 1 || gMippsReenters % 12 == 0)
         note("MiPPS: re-entering on the next pass (re-entry %u, attempt %u of %u since attach)", gMippsReenters,
@@ -2442,9 +2509,10 @@ void PianoPower::serviceMipps(uint64_t now)
     // 3 s at most, and only the start waits: eligibility itself, which the pump session reads, is unchanged).
     if (!fLink.authMayStart(fMca, now)) return;
     uint8_t challenge[16];
-    uint32_t pick = 0;
+    static uint32_t pick = 0;   // a second attempt takes the next key
     read_random(challenge, sizeof challenge);
-    read_random(&pick, sizeof pick);
+    if (gMippsAttempts) pick++;
+    else read_random(&pick, sizeof pick);
     gMippsTriedSeq = gMippsAttachSeq;
     const int r = piano_mipps_start(&gMipps, &gMippsKeys, pick % gMippsKeys.count, challenge, now);
     if (r) {note("MiPPS: not started (%s): standard PPS requires fresh source proof", piano_mipps_error_name(r)); return;}
@@ -2452,6 +2520,7 @@ void PianoPower::serviceMipps(uint64_t now)
     gMippsLink = fMca.links;
     gMippsAttachMs = fLink.st.attach_ms;
     gMippsActive = true;
+    gMippsStartMs = now;
     gMippsAttempts++;
     gMippsRuns++;
     piano_mca_allow_mipps(&fMca, &gMippsAux);
@@ -2480,14 +2549,40 @@ void PianoPower::serviceMipps(uint64_t now)
     piano_mca_allow_mipps(&fMca, nullptr);
     gMippsResultSeen++; gMippsLastError = uint32_t(gMipps.error); gMippsLastVerified = gMipps.verified;
     gMippsLastAdapter = gMipps.adapter_id; gMippsDoneMs = now;
+    if (gMipps.error != PIANO_MIPPS_E_GONE) gMippsGone = 0;
+    else if (pdUp && ups == gMippsUps && !fHandover.active() && !fShutdownSeen) gMippsGone++;
     if (fCycleDue > now + 500) fCycleDue = now + 500;
+    if (!gMipps.verified)
+      note("MiPPS: authentication failed at %s (%s; last command %u, UVDM state %u, attempt %u, %u ms)",
+           piano_mipps_step_name(gMipps.failed_step), piano_mipps_error_name(gMipps.error), gMipps.last_cmd, gMipps.uvdm_state,
+           gMippsAttempts, uint32_t(now - gMippsStartMs));
     if (mippsFailedCurrent()) {
-      note("MiPPS: authentication failed (%s), using standard PD/PPS", piano_mipps_error_name(gMipps.error));
+      note("MiPPS: using standard PD/PPS on this attach");
       fLink.requestDecision();
     }
     note("MiPPS: %s (adapter %#x): the pump budget %u mA", gMipps.verified ? "verified" : piano_mipps_error_name(gMipps.error),
          gMipps.adapter_id, gMipps.verified ? PIANO_CP_BUDGET_VERIFIED_MA : PIANO_CP_THIRD_IBUS_MA);
   }
+}
+
+// The authentication as one line: whether it ran on this attach, and of the last one that ran (this attach's or an earlier one's, a
+// charger that resets makes a new attach) the step it is at or stopped at. What it waits for. No adapter ID: a user's feedback holds
+// this text.
+void PianoPower::mippsText(char *buf, size_t cap, uint64_t now) const
+{
+  const bool ran = gMippsRuns != 0;
+  const bool mine = ran && gMippsLink == fMca.links && gMippsAttachMs == fLink.st.attach_ms && fLink.st.attached;
+  const char *const wait = gMippsActive || (mine && gMipps.verified) ? nullptr : mippsWait(now);
+  char pdv[12] = "-";
+  if (piano_mca_has(&fMca, McaPdVerified)) snprintf(pdv, sizeof pdv, "%d", fMca.value[McaPdVerified]);
+  snprintf(buf, cap, "mipps: keys=%u this_attach=%s wait=%s ordinary_pd=%u first_turn=%u runs=%u tries=%u gone=%u "
+           "last: step=%s error=%d (%s) cmd=%u uvdm=%u start_ms=%u took_ms=%u version=%#x cleared=%u pd_verified=%s",
+           gMippsKeys.count, gMippsActive ? "running" : !mine ? "not-run" : gMipps.verified ? "verified" : "failed",
+           wait ? wait : "-", buckStandardCurrent(now), mippsFirstTurn(now), gMippsRuns, mine ? gMippsAttempts : 0, gMippsGone,
+           piano_mipps_step_name(gMipps.failed_step ? gMipps.failed_step : gMipps.step), int(gMipps.error),
+           gMippsActive ? "running" : ran ? piano_mipps_error_name(gMipps.error) : "-", gMipps.last_cmd, gMipps.uvdm_state,
+           ran ? uint32_t(gMippsStartMs - gMippsAttachMs) : 0,
+           ran ? uint32_t((gMippsActive ? now : gMippsDoneMs) - gMippsStartMs) : 0, gMipps.version, gMipps.cleared, pdv);
 }
 
 // The pump line (ChargePumpStatus.h) from the last step's own readings.
@@ -2659,7 +2754,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   }
   y.pd_authenticated = ChargeLink::pdAuthenticated(fMca, mippsExchangeCurrent());
   const bool tried = gMippsTriedSeq == gMippsAttachSeq && gMippsAttachSeq;
-  const bool willRun = mippsOn && (gMippsActive || (tried && gMipps.state == PIANO_MIPPS_DONE) || (!tried && mippsEligibleNow(now)));
+  const bool willRun = mippsOn && (gMippsActive || (tried && gMipps.state == PIANO_MIPPS_DONE) || (!tried && mippsFirstTurn(now)));
   piano_mipps_fill_cp_in(&gMipps, willRun ? 1 : 0, &S.drv);
   S.drv.mipps_verified = cpMcaAuthCurrent() && S.mca.current(y, fMca.links, fLink.st.attach_ms);
   // chgalign B2: the 6 A budget needs a fresh PD_VERIFIED re-read completed after this session's start, on top of the
@@ -2833,7 +2928,7 @@ bool PianoPower::cpStandardCurrent(uint64_t now, bool *unavailable, bool holding
   if (unavailable) *unavailable = false;
   if (!gCpSess || !fWasUp || !fLink.st.attached || fLink.st.generation != fMca.links || mippsExchangeCurrent()) return false;
   const bool tried = gMippsAttachSeq && gMippsTriedSeq == gMippsAttachSeq;
-  const bool skipped = !gArgs.mipps || !gMippsKeys.count || (!tried && !mippsEligibleNow(now));
+  const bool skipped = !gArgs.mipps || !gMippsKeys.count || (!tried && !mippsFirstTurn(now));
   if (!skipped && (!mippsFailedCurrent() || gMippsDoneMs <= gCpSess->revokedAuthMs)) return false;
   uint32_t ups = 0;
   if (piano_qrtr_charger_pd(&ups) != SERVREG_STATE_UP || ups != fPdUpsLinked) return false;
@@ -4966,9 +5061,7 @@ void PianoPower::stepPolicy(uint64_t now)
     v.cpBuckIclMa = uint16_t(gCpSess->plan.out.buck_icl_ma);
     v.cpBuckFccMa = uint16_t(gCpSess->plan.out.buck_fcc_ma);
   }
-  v.mippsPending = cpMcaAuthPending(now) ||
-                   (gArgs.mipps && gMippsKeys.count && !(gMippsTriedSeq == gMippsAttachSeq && gMippsAttachSeq) &&
-                    mippsEligibleNow(now));
+  v.mippsPending = cpMcaAuthPending(now) || mippsFirstTurn(now);
   PortState port;
   piano_board_temps board;
   piano_skin_temps skin{};

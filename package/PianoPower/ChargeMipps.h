@@ -97,6 +97,7 @@ enum {
     PIANO_MIPPS_E_BUSY = -8,      /* started while running */
 };
 
+#define PIANO_MIPPS_STEPS 17u    /* the exchange's steps 1..16 (piano_mipps_step_name), without the failure branch */
 /* Where the engine is (for the log and the registry). */
 enum {
     PIANO_MIPPS_IDLE = 0, PIANO_MIPPS_RUNNING = 1, PIANO_MIPPS_CLEANUP = 2, PIANO_MIPPS_DONE = 3,
@@ -113,6 +114,10 @@ typedef struct {
     uint32_t last_cmd;           /* the last command sent */
     uint32_t cleared;            /* 1: 0x21002 = 0 acknowledged */
     uint32_t sent8;              /* always 0: command 8 is never sent (a test checks it) */
+    uint32_t failed_step;        /* the step that ended it (piano_mipps_step_name); 0: none failed */
+    uint32_t uvdm_state;         /* 0x21012 as last read: the command the firmware has an answer for */
+    uint32_t step_ms[PIANO_MIPPS_STEPS];   /* when each step of the exchange was done, in ms after the start (0: it was not) */
+    uint64_t start_ms, now_ms;
     /* the engine's own state */
     uint32_t step, sub, attempt, cmd, flag, key_index;
     uint32_t id_next, awaiting;   /* awaiting: a request was given and its reply is owed */
@@ -132,6 +137,12 @@ int piano_mipps_eligible(int enabled, const PianoMippsKeys *keys, int real_type,
  * this attach) stays exhausted; between attempts a backoff of twice the attempts so far (at most 30 s) waits from the
  * last result (0: none yet — the first attempt of an attach may start at once). */
 int piano_mipps_rearm(unsigned attempts_this_attach, uint64_t now_ms, uint64_t last_result_ms);
+/* Whether an exchange that ended with ERROR gets another one on this attach. No answer, a failed transport or a refused proof: one
+ * more (the next key); a source that left in the middle: up to PIANO_MIPPS_MAX_TRIES_PER_ATTACH. None once PIANO_MIPPS_MAX_GONE
+ * exchanges in a row ended with the source gone (GONE: a charger that resets on the exchange would do so without end, each reset a
+ * new attach). No further one means ordinary PD at once. */
+#define PIANO_MIPPS_MAX_GONE 2u
+int piano_mipps_again(int error, unsigned attempts_this_attach, unsigned gone);
 
 /* Starts one authentication: key_index (the caller's random choice below keys->count) and challenge (16 fresh random bytes). */
 int piano_mipps_start(PianoMipps *m, const PianoMippsKeys *keys, uint32_t key_index, const uint8_t challenge[16], uint64_t now_ms);
@@ -145,6 +156,8 @@ int piano_mipps_cleanup_pending(const PianoMipps *m);
 /* The pump's source budget this result allows (PIANO_MIPPS_BUDGET_*). */
 uint32_t piano_mipps_budget_ma(const PianoMipps *m);
 const char *piano_mipps_error_name(int error);
+/* The name of a step (failed_step, or step while it runs): one word, for the log and machdep.piano_power_charge. */
+const char *piano_mipps_step_name(uint32_t step);
 /* The session's MiPPS fields of struct piano_cp_in (ChargePump.h): will_run 0 (not eligible: no key, MiPPS off, no PD source with an
  * object above 5 V) gives done 1, not verified, 4100 mA; else done once the engine is DONE, verified, and its budget. */
 void piano_mipps_fill_cp_in(const PianoMipps *m, int will_run, struct piano_cp_in *in);
