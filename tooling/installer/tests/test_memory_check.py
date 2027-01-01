@@ -66,7 +66,8 @@ class FreeMemory(unittest.TestCase):
         said = io.StringIO()
         with mock.patch.multiple(memory_check, BLOCK=BLOCK, SECONDS=0, available=lambda: next(room, memory_check.SPARE),
                                  physical=lambda address: address), \
-                mock.patch.object(ctypes, 'CDLL', lambda *args, **more: libc), contextlib.redirect_stdout(said):
+                mock.patch.object(ctypes, 'CDLL', lambda *args, **more: libc), contextlib.redirect_stdout(said), \
+                mock.patch.object(memory_check.subprocess, 'run', side_effect=FileNotFoundError('/bin/busybox')):   # a computer may have one
             memory_check.begin(lambda test: test())
             memory_check.suspect()
         self.assertEqual((len(libc.mapped), sorted(libc.small)), (blocks, sorted(libc.mapped)))

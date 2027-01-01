@@ -223,6 +223,8 @@ struct Bt {{
     struct {{ bool live() const {{ return true; }} }} fRxLine;
     uint32_t fRxIrqs = 1, fRxProofAt = 0;
     uint64_t fPublishedTraffic = 0, fNextStats = 0;
+    struct {{ bool madvBusy() const {{ return false; }} }} gStock;   // one advertising instance at most
+    const bool coex = false;
     uint64_t traffic() const {{ return 0; }}
     bool armRxWake() {{ return true; }}
     void disarmRxWake() {{}}

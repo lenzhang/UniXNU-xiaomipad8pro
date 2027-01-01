@@ -305,7 +305,8 @@ class PatchGuards(unittest.TestCase):
         # Round 2 upstream ports are numbered from 0120 (patches/k27/NOTICE.md). Nothing here has ever existed and gone missing.
         # 0173 (sleep/wake interrupts without polling, W-068) is numbered on another line and is not in this composition: its sleep
         # proof failed. Its arrival makes this test fail until it leaves the list.
-        gaps = (72, 84, 96) + tuple(range(106, 120)) + (173,)
+        # 0225 and 0226 (cost of a page fault, W-456) are numbered on another line and not in this composition; the same holds for them.
+        gaps = (72, 84, 96) + tuple(range(106, 120)) + (173, 225, 226)
         self.assertGreaterEqual(max(numbers, default=0), 77)
         self.assertEqual(numbers, [n for n in range(53, max(numbers) + 1) if n not in gaps])
         result = subprocess.run(['git', 'apply', '--numstat', *map(str, patches)], env=GIT_ENV, cwd=ROOT,
