@@ -157,7 +157,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
   /// 1 MiB was 15 s of an unlock with everything it starts: the first 7 s of a 22 s recording were cut (W-510). It packs to a tenth.
   private static let maxReproLog = 4 * 1024 * 1024
 
-  /// Read-only text states: GPU, its clocks and fences, CPU and heat, display, video, storage, Wi-Fi, Bluetooth, the cover's authentication, sleep. Named one by one:
+  /// Read-only text states: GPU, its clocks and fences, CPU and heat, display, video, storage, Wi-Fi, Bluetooth, playback, the cover's authentication, sleep. Named one by one:
   /// some machdep.piano_* reads touch registers (piano_dpu_snapshot, piano_sdam_survey) or tell of networks (piano_wifi_join*).
   static let sysctls = [
     "piano_gpu_state", "piano_gpu_limits", "piano_gpu_recovery", "piano_gpu_refusals", "piano_gpu_busy", "piano_gpu_ifpc",
@@ -170,7 +170,7 @@ final class PianoLogRecorder: @unchecked Sendable {   // every member below is u
     "piano_data_io",
     "piano_wifi_ends", "piano_wifi_conn_monitor", "piano_wifi_sae_state", "piano_wifi_aspm_state", "piano_wifi_reg_11d_state",
     "piano_bt_poll_state", "piano_bt_firmware",
-    "piano_audio_spk_state", "piano_audio_mic_route_state", "piano_power_crit_state",
+    "piano_audio_play", "piano_audio_owner_stats", "piano_audio_amps", "piano_audio_spk_state", "piano_audio_mic_route_state", "piano_power_crit_state",
     "piano_power_charge", "piano_keyboard_auth",
     "piano_touch_pen",
     "piano_sleep", "piano_sleep_sched", "piano_boot_guard", "piano_last_halt", "piano_mem",

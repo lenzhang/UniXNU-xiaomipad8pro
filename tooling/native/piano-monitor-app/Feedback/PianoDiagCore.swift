@@ -33,6 +33,7 @@ enum PianoDiagCore {
         return "eventType == logEvent AND ("
             + "messageType >= 16 OR senderImagePath CONTAINS \"kernel\" "
             + "OR eventMessage CONTAINS \"NativeAdrenoMetal\" OR eventMessage CONTAINS \"DirectMetal\" "
+            + "OR eventMessage BEGINSWITH \"PianoAudio: duplex-obs1\" OR eventMessage BEGINSWITH \"PianoAudio: live: \" "
             + "OR eventMessage BEGINSWITH \"NativeGopDisplay\" OR eventMessage BEGINSWITH \"PianoDpu\" OR eventMessage BEGINSWITH \"PianoBacklight\""
             + ") AND NOT ("
             + "process == \"WindowServer\" AND eventMessage CONTAINS \"hid_event_callback: Invalid event type\""
