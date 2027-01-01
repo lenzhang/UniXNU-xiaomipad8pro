@@ -367,7 +367,8 @@ periph_write(struct periph *p, uint8_t reg, uint8_t v)
 	default: p->reg[reg] = v; break;
 	}
 	if (p == &per[P_ALARM] && reg == 0x43 && alarm_late_in != 0 && --alarm_late_in == 0) {
-		go_to((uint64_t)(alarm_at() + 1 - rtc_base) * rtc_second - rtc_phase);
+		go_to((uint64_t)(alarm_at() - rtc_base) * rtc_second - rtc_phase + MS(1));
+		alarm_done_at = alarm_at();     /* the worse of the two: a second that has begun does not ring any more */
 	}
 }
 
