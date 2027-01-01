@@ -110,6 +110,10 @@ struct VtStats {
   uint64_t lastRefusedIdleMs=0;
   uint32_t lastRefusedPending=0, lastDeclinedWidth=0, lastDeclinedHeight=0;
   int lastNativeBusy=0;
+  // last-rejected: what the newest rejected-format was, so that a report names it. rejection is a literal.
+  const char *rejection="none";
+  uint32_t lastRejectedCodec=0, lastRejectedWidth=0, lastRejectedHeight=0;
+  int lastRejectedPid=0;
 } gVt;
 constexpr int kBadData = -12909, kUnsupported = -12910, kBadState = -12903, kDecodeError = -12911, kNoMemory = -12904;
 struct DecodeStats {
@@ -1935,7 +1939,14 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
       ++gVt.declined;
       gVt.lastDeclinedWidth = r.width;
       gVt.lastDeclinedHeight = r.height;
-    } else ++gVt.rejected;
+    } else {
+      ++gVt.rejected;
+      gVt.rejection = r.decision;
+      gVt.lastRejectedCodec = s->selectedCodec;
+      gVt.lastRejectedWidth = r.width;
+      gVt.lastRejectedHeight = r.height;
+      gVt.lastRejectedPid = s->client->pid;
+    }
     // A well-formed stream may exceed the hardware budget. VT can then try
     // its next decoder at session creation. Malformed input keeps its old status.
     return startError(s,h,webKitFallback(s) && r.declinedEnvelope ? kDecoderUnavailable : kUnsupported);
@@ -2295,6 +2306,12 @@ void piano_video_vt_report(char *text,unsigned long size){
     const unsigned long used=strlen(text);
     if(used+1<size)snprintf(text+used,size-used,"vp09-asked %llu av01-asked %llu\n",
       (unsigned long long)v.vp09Asked,(unsigned long long)v.av01Asked);
+  }
+  if (v.rejected) {
+    const unsigned long used=strlen(text);
+    const uint32_t f=v.lastRejectedCodec;
+    if(used+1<size)snprintf(text+used,size-used,"last-rejected %c%c%c%c %ux%u decision %s pid %d\n",
+      char(f>>24),char((f>>16)&255),char((f>>8)&255),char(f&255),v.lastRejectedWidth,v.lastRejectedHeight,v.rejection,v.lastRejectedPid);
   }
   DecodeStats *codecs[] = {&avcStats, &hevcStats, &vp9Stats};
   for (auto *stats : codecs) {

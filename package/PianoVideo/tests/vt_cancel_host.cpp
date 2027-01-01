@@ -2104,6 +2104,9 @@ static void vp9NativeCases(){
     const unsigned declined=gVt.declined,rejected=gVt.rejected;
     assert(!h.startStub(cc("vp09"),1280,720));
     assert(!native.opens&&gVt.declined==declined&&gVt.rejected==rejected+1);
+    {char text[4096],line[160];piano_video_vt_report(text,sizeof text);
+     std::snprintf(line,sizeof line,"\nlast-rejected vp09 1280x720 decision vpcC-missing-or-duplicate pid %d\n",h.client->pid);
+     assert(std::strstr(text,line));}
     h.messages.clear();h.requestType(cc("-dec"),38);assert(!h.session());
     // The decs entry is the native candidate's; the switch alone changes nothing at mask 0.
     piano_video_codecs_mask=0;
