@@ -558,6 +558,24 @@ struct CursorSnapshot {
   overlay::BlendStage base[2], cursor[2];
 };
 
+// The tallest desktop the pipes' scaler brings to the panel at this rate. A pipe puts out its half of the panel on every line of the
+// frame, blank ones too, and takes proportionally more source rows a line when it shrinks the desktop: that is the core clock it needs
+// (Linux dpu_plane.c _dpu_plane_calc_clk, whose atomic check refuses what the clock cannot carry). 144 Hz runs the core at 575 MHz, every
+// other rate at 532 (DpuMdpClock.h). DpuFlip.cpp publishes it as piano-dpu-scale-rows-<Hz>, which piano-panel-rate and Piano Monitor
+// read: the sizes a rate cannot carry are listed nowhere else.
+constexpr uint32_t scaleRows(const Mode &m)
+{
+  const uint64_t have = m.hz == modes::kHighModeHz ? mdpclock::kHighMdpHz : mdpclock::kInheritedMdpHz;
+  return uint32_t(have * kPanelHeight / (uint64_t(overlay::kSeam) * modeVtotal(m) * m.hz));
+}
+constexpr bool scalesPanelRows()
+{
+  for (const Mode &m : modes::kPanelModes)
+    if (scaleRows(m) < kPanelHeight) return false;
+  return true;
+}
+static_assert(scalesPanelRows(), "a desktop shorter than the panel still fills the panel's lines: the height alone would not decide");
+
 template <class Hw>
 class Flipper {
   bool presentationQuarantined = false;
@@ -2640,16 +2658,8 @@ class Flipper {
     const Mode family = modes::familyMode(hz);   // the idle refresh's
     return family.hz ? family : kModes[1];
   }
-  // A pipe puts out its half of the panel on every line of the frame, blank ones too, and takes proportionally more source rows a line
-  // when it shrinks the desktop: that is the core clock it needs (Linux dpu_plane.c _dpu_plane_calc_clk, whose atomic check refuses
-  // what the clock cannot carry). 144 Hz runs the core at 575 MHz, every other rate at 532 (DpuMdpClock.h).
-  bool scaleClockOk(overlay::BaseSize size) const
-  {
-    const Mode m = modeNow();
-    const uint64_t have = m.hz == modes::kHighModeHz ? mdpclock::kHighMdpHz : mdpclock::kInheritedMdpHz;
-    const uint32_t rows = size.height > kPanelHeight ? size.height : kPanelHeight;
-    return uint64_t(overlay::kSeam) * modeVtotal(m) * m.hz * rows <= have * kPanelHeight;
-  }
+  // What the clock of the rate in force cannot carry is refused (kPianoDpuFlipScale) and composed by the CPU.
+  bool scaleClockOk(overlay::BaseSize size) const { return size.height <= scaleRows(modeNow()); }
   // What a frame fetches beyond the base vote (DpuBandwidth.h scanoutAvgKBps: a panel line at the line rate, 20 % margin): a scaled
   // desktop its own longer lines and further rows, a video both its planes.
   uint32_t fetchKBps(const Target &t) const

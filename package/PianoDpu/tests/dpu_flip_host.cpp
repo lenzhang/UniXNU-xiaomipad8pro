@@ -7286,7 +7286,7 @@ static void testScaledDirectRates()
       const bool fits = clk <= (mode.hz == 144 ? 575000000ull : 532000000ull);
       const auto writes = r.dpu.writes.size();
       const uint32_t got = r.f.requestDirect(qa);
-      CHECK(got == (fits ? kPianoDpuFlipShown : kPianoDpuFlipScale));
+      CHECK(got == (fits ? kPianoDpuFlipShown : kPianoDpuFlipScale) && fits == (size.height <= scaleRows(mode)));
       if (!fits) {
         ++composed;
         CHECK(size.width == 3600 && mode.hz == 144 && clk / 1000000 == 598 && r.dpu.writes.size() == writes && gVotes.empty() && !a.refs);
@@ -7300,6 +7300,18 @@ static void testScaledDirectRates()
       CHECK(voted + 1 >= want && (size.width < 3200 ? !r.f.videoVotedKBps : voted <= want + 1));
     }
   CHECK(shown == 27 && composed == 1);
+  // The rows published for piano-panel-rate are where the refusal begins, at any size.
+  CHECK(scaleRows(kModes[0]) == 2307 && scaleRows(kModes[1]) == 2562 && scaleRows(kModes[2]) == 3416 && scaleRows(kModes[3]) == 2562);
+  for (const Mode &mode : {kModes[0], kModes[1], kModes[3]})
+    for (const uint32_t past : {0u, 1u}) {
+      Rig r;
+      scaledRig(r);
+      r.f.framePeriodUs = (1000000 + mode.hz / 2) / mode.hz;
+      const overlay::BaseSize size{3600, scaleRows(mode) + past};
+      FakeSurface a(0x8c3000000ull, desktopBytes(size));
+      auto qa = scaledRequest(r, &a, size);
+      CHECK(r.f.requestDirect(qa) == (past ? kPianoDpuFlipScale : kPianoDpuFlipShown));
+    }
 
   // A rate chosen with a scaled desktop on the panel: its lease ends and it stays (keepDirect), the links change, the next one is shown
   // at the new rate; the 9/8 one is composed at 144 Hz, and scanned out again after it.

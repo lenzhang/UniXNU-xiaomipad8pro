@@ -1600,6 +1600,11 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   }
   stage(8, "B1b: serving");
   owner->setProperty("piano-dpu-scaler", cfg.scaler ? 1ULL : 0ULL, 32);
+  for (const Mode &m : kModes) {   // without the scaler every rate composes a desktop of another size: nothing to choose by
+    char key[32];
+    snprintf(key, sizeof key, "piano-dpu-scale-rows-%u", m.hz);
+    if (cfg.scaler) owner->setProperty(key, flip::scaleRows(m), 32);
+  }
   if (cfg.latch2Stage) owner->setProperty("piano-dpu-latch-2stage", 1ULL, 32);
   registerPresentTimingSysctl();
   __atomic_store_n(&gServing, true, __ATOMIC_RELEASE);
