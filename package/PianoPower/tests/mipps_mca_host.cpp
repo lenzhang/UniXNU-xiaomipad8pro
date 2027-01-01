@@ -150,7 +150,7 @@ static void test_end_to_end(uint32_t bus_uv)
         CHECK(piano_mca_aux_take(&mca, &rc, data, &len) == 1, "answer taken");
         piano_mipps_reply(&e, now, rc, data, len);
     }
-    const bool verified = bus_uv < 6000000;
+    const bool verified = bus_uv >= 4000000;
     // the reference's exchange polls every 10 ms and ends in about a second; 28 s was our own request timer (2026-12-27)
     CHECK(now < 3000, "the exchange took %llu ms: an auxiliary answer must end its request", (unsigned long long)now);
     CHECK(e.state == PIANO_MIPPS_DONE && bool(e.verified) == verified && e.adapter_id == (verified ? 0x2468u : 0u) && e.cleared,
@@ -159,7 +159,7 @@ static void test_end_to_end(uint32_t bus_uv)
     const std::vector<uint32_t> expected = verified ? std::vector<uint32_t>{1, 2, 3, 4, 5, 7, 6} :
                                                      std::vector<uint32_t>{1};
     CHECK(fw.commands == expected, "stock VDM command order and failure cleanup");
-    CHECK(piano_mipps_budget_ma(&e) == (verified ? 6000u : 4100u), "budget follows 5 V verification");
+    CHECK(piano_mipps_budget_ma(&e) == (verified ? 6000u : 4100u), "budget follows the verification");
     std::printf("end to end: %llu ms of firmware time, %u aux requests\n", (unsigned long long)now, aux.sent);
 }
 
@@ -168,7 +168,8 @@ int main()
     test_allowlist();
     test_channel();
     test_end_to_end(5000000);
-    test_end_to_end(6000000);
+    test_end_to_end(8969000);   // stock's bus while it authenticated (logcat of 2026-11-20)
+    test_end_to_end(3900000);   // no source
     std::printf("mipps_mca_host: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

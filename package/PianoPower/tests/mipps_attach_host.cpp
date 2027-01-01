@@ -47,7 +47,7 @@ void testKeys()
 
 struct Plug : Bench {
   uint64_t at = 0, nine = 0, start = 0, end = 0;
-  bool nineInExchange = false, twoAtOnce = false;
+  bool nineInExchange = false, askedInExchange = false, twoAtOnce = false;
 
   explicit Plug(const Adapter &a, bool keys = true)
   {
@@ -90,7 +90,7 @@ struct Plug : Bench {
       twoAtOnce |= gA.pending != 0 && gNow < gA.due && cmd != gA.pending;
       if (cmd == 4) std::memcpy(gA.seed, in, 16);
       if (cmd == 5) std::memcpy(gA.challenge, in, 16);
-      if (cmd == gA.raiseAt) gFw.busUv = 9000000;
+      if (cmd == gA.raiseAt) {gFw.busUv = 8969000; gFw.rdo = 0x230280a0u; change = true;}
       dip = cmd == gA.dipAt;
       if (cmd == gA.resetAt && gA.reset < gA.resets) {++gA.reset; gA.backAt = gNow + 900; return true;}
       if (gA.answers && !(gA.silentAt && cmd >= gA.silentAt)) {gA.pending = cmd; gA.due = gNow + gA.latency;}
@@ -135,6 +135,8 @@ struct Plug : Bench {
     case PIANO_MCA_PD_FIXED:
       if (!write) return false;
       nineInExchange |= word == 9000 && gA.verify;
+      askedInExchange |= gA.verify != 0;
+      gFw.writes.push_back({gNow, property, word});
       gA.asked9 += word == 9000;
       if (word == 9000 && gA.ignores9) return true;
       gFw.busUv = word * 1000;
@@ -307,14 +309,16 @@ void recovers()
   b.plugIn();
   b.go(30000);
   CHECK(gA.exchanges == 2 && gA.verified == 1 && gA.reset == 1 && !gMippsGone && b.shows("this_attach=verified"));
-  gCase = "the bus is raised in the middle";
-  a = {};
-  a.raiseAt = 2;
-  Plug c(a);
-  c.plugIn();
-  c.go(60000);
-  CHECK(gMippsRuns <= PIANO_MIPPS_MAX_TRIES_PER_ATTACH && c.shows("source gone") && c.shows("ordinary_pd=1") && gFw.busUv == 9000000 && c.icl() >= 1600);
-  std::printf("  %s: %u mA at 9 V\n    %s\n", gCase.c_str(), c.icl(), c.text().c_str());
+  // the firmware raises the bus by itself, as on stock's capture: no reason to give up, and nothing is asked of the source meanwhile
+  for (const uint32_t at : {1u, 5u}) {
+    gCase = "the bus is at 9 V from command " + std::to_string(at) + " on";
+    a = {};
+    a.raiseAt = at;
+    Plug c(a);
+    c.plugIn();
+    c.go(20000);
+    CHECK(gA.exchanges == 1 && gA.verified == 1 && c.shows("this_attach=verified") && !c.askedInExchange);
+  }
 }
 
 // Pure helpers.

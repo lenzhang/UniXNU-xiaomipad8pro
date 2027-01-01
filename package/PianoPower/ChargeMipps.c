@@ -368,7 +368,7 @@ void piano_mipps_reply(PianoMipps *m, uint64_t now_ms, int status, const uint8_t
             return;
         case V_VBUS: {
             const uint32_t uv = (data && len >= 4) ? le32(data) : 0;
-            if (uv < PIANO_MIPPS_VBUS_ONLINE_UV || (uv >= 6000000u && m->state == PIANO_MIPPS_RUNNING)) {
+            if (uv < PIANO_MIPPS_VBUS_ONLINE_UV) {   /* no upper limit: stock authenticated with the bus at 8.97 V, and the Linux port has none */
                 if (m->state == PIANO_MIPPS_RUNNING) { m->verified = 0; goto_finish(m, PIANO_MIPPS_E_GONE); }
                 else { m->step = F_CLEAR; m->sub = V_WRITE; }
                 return;
@@ -415,7 +415,7 @@ void piano_mipps_reply(PianoMipps *m, uint64_t now_ms, int status, const uint8_t
         return;
     case P_VBUS_FINAL: {
         if (status || !data || len < 4) { failed_hard(m); return; }
-        if (le32(data) < PIANO_MIPPS_VBUS_ONLINE_UV || le32(data) >= 6000000u) {
+        if (le32(data) < PIANO_MIPPS_VBUS_ONLINE_UV) {
             m->verified = 0;
             goto_finish(m, PIANO_MIPPS_E_GONE);
             return;

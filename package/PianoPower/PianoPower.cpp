@@ -2529,8 +2529,7 @@ void PianoPower::serviceMipps(uint64_t now)
   // again at once while the engine asks for no wait (the ID search: one 256-ID chunk per call), at most 512 calls a pass; a sleep, a
   // shutdown or a detach ends the attempt (the engine still writes its 0x21002 = 0 cleanup)
   const int current = attached && gMippsAttachSeq == gMippsTriedSeq && !fHandover.active() && !fShutdownSeen &&
-                      gMippsLink == fMca.links && gMippsAttachMs == fLink.st.attach_ms &&
-                      (!piano_mca_has(&fMca, McaBusVoltage) || fMca.value[McaBusVoltage] < 6000000);
+                      gMippsLink == fMca.links && gMippsAttachMs == fLink.st.attach_ms;
   for (unsigned i = 0; i < 512; ++i) {
     PianoMippsRequest req{};
     piano_mipps_next(&gMipps, now, current, pdUp && ups == gMippsUps, &req);
