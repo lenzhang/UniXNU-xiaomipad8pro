@@ -4,7 +4,7 @@
 """W-563: an update never shows a mixture of two graphics drivers, and the next start has the whole new one.
 
 The real install.sh on a scratch root. The kernel's view is a stand-in for `stat`: it stays with the folder it was mounted from, by inode,
-as bindfs does. INSTALLER=FILE tests another install.sh (the one before W-563 fails here)."""
+as bindfs does, and the folder at its place has a number of its own (W-581). INSTALLER=FILE tests another install.sh (the one before W-563 fails here)."""
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import os
@@ -28,7 +28,10 @@ OTHER = '/usr/local/libexec/piano-other'
 WAITS = 'starts with the next restart'
 
 STAT = r'''#!/bin/sh
-case "$*" in *"/Cryptexes/App/System/Library/Frameworks") cat "$LAUNCHD/view" 2>/dev/null; exit ;; esac
+case "$*" in
+  *"/Cryptexes/App/System/Library/Frameworks") echo 2; exit ;;
+  *"/Cryptexes/App/System/Library/Frameworks/NativeAdrenoMetal6.bundle") cat "$LAUNCHD/view" 2>/dev/null; exit ;;
+esac
 exec /usr/bin/stat "$@"
 '''
 # Before every command that changes files, and around the exchange: a copy of what a power cut there leaves.
@@ -53,17 +56,18 @@ install() { cut_here; command install "$@"; }
 '''
 
 
-def driver(version, *more):
+def driver(version, *more, link=True):
     files = [('Contents/Info.plist', f'<plist>{version}</plist>\n'.encode()), ('Contents/Resources/gpu_bvh.metallib', f'bvh {version}'.encode())]
     files += [(f'Contents/MacOS/{name}', b'\xcf\xfa\xed\xfe' + f'{name} {version}'.encode() * 9)
               for name in ('NativeAdrenoMetal', 'libpiano_a830_compiler.dylib', 'libpiano_a830_direct.dylib')]
-    return stage.gpu_app2_layer(UNIT, NAME, files + list(more))
+    rows = stage.gpu_app2_layer(UNIT, NAME, files + list(more))
+    return rows if link else [row for row in rows if f'/{stage.GPU_OS_LINKS}/' not in row[0]['dest']]    # a release before W-581
 
 
 def tree(folder):
     """{path: bytes or link target} of the driver in one copy of the folder; nothing of a copy that is not there."""
     return {p.relative_to(folder).as_posix(): os.readlink(p) if p.is_symlink() else p.read_bytes()
-            for part in ('app-library/Frameworks', 'addons') for p in (folder / part).rglob('*') if p.is_symlink() or p.is_file()}
+            for part in ('app-library/Frameworks', 'app-library/FrameworksInOS', 'addons') for p in (folder / part).rglob('*') if p.is_symlink() or p.is_file()}
 
 
 def whole(rows):
@@ -88,7 +92,8 @@ class Tablet:
     def start(self):
         """The kernel mounts the view from the folder that has the name now."""
         self.view = (self.folder / 'app-library/Frameworks').stat().st_ino
-        (self.rig.tmp / 'launchd/view').write_text(f'{self.view}\n')
+        bundle = self.folder / f'app-library/Frameworks/{NAME}.bundle'
+        (self.rig.tmp / 'launchd/view').write_text(f'{bundle.stat().st_ino}\n' if bundle.exists() else '')
 
     def desktop(self):
         """The driver that everything in the running system finds."""
@@ -187,6 +192,18 @@ class DriverExchange(unittest.TestCase):
         t.start()
         self.assertEqual(t.run('--boot')[0], 0)
         self.assertEqual((t.desktop(), t.copies()), (whole(self.old), []))
+
+    def test_the_link_into_the_os_cryptex_goes_with_the_driver(self):
+        t = self.tablet
+        for rows, shown in ((driver('old', link=False), self.old), (driver('old'), driver('old', link=False))):    # to a release before it, and back
+            t.stage(rows)
+            code, out = t.run('--live')
+            self.assertEqual(code, 0, out)
+            self.assertEqual(t.desktop(), whole(shown), 'the running system keeps the place it has')
+            self.assertEqual(tree(t.folder), whole(rows))
+            self.assertIn(WAITS, out)
+            t.start()
+            self.assertEqual((t.run('--boot')[0], t.desktop(), t.copies()), (0, whole(rows), []))
 
     def test_a_damaged_file_leaves_the_whole_old_driver(self):
         t = self.tablet

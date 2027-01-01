@@ -831,8 +831,9 @@ def add_npu_runtime(plan, root):
 # built by per-release tools and are not all reproducible from this checkout. A routine live update built without them made
 # install.sh --live prune them (v10-daily, 2026-11-28: restored by hand from userland.prev). --carry takes them from the installed
 # staging directory itself, so the next layer installs the same rows and the same bytes (install.sh: unchanged file, no write).
-CARRY_DEST = re.compile(r'/private/var/ngpu/(?:addons|app-library/Frameworks)/[A-Za-z0-9_-]+\.bundle/Contents/'
-                        r'(?:Info\.plist|(?:MacOS|Resources)/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)')
+CARRY_DEST = re.compile(r'/private/var/ngpu/(?:(?:addons|app-library/Frameworks)/[A-Za-z0-9_-]+\.bundle/Contents/'
+                        r'(?:Info\.plist|(?:MacOS|Resources)/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)|'
+                        r'app-library/FrameworksInOS/[A-Za-z0-9_-]+\.bundle)')
 CARRY_KINDS = ('file', 'link', 'daemon', 'agent')
 SUM_LINE = re.compile(r'([0-9a-f]{64})  (\S+)')
 
@@ -1673,6 +1674,13 @@ GPU_ADDON_NAME = re.compile(r'[A-Za-z0-9_-]+')
 # kind link) to that file's App-cryptex path (what dyld maps: both browsers' GPU sandboxes allow file-map-executable there, judged on the
 # view's mount path). Needs a 0074 kernel and sheng-gpu-addon=1: without the App view the links dangle (no Metal device).
 GPU_LINK_DIR = 'links'
+# The driver's one place (W-581): the OS cryptex's Frameworks. Kernel 0074 (from 1.3.8) shows GPU_APP_LIBRARY/GPU_APP_DIR there and, over
+# GPU_APP_POINT/GPU_APP_DIR, the folder GPU_OS_LINKS, whose link <name>.bundle leads to it. So every path that ends in the App view, the
+# links in GPU_ADDONS too, leads on to the OS cryptex. An older kernel does not know GPU_OS_LINKS and shows the files in the App cryptex,
+# and the new kernel does the same with files that have no such link: each start agrees with itself, in an update (new kernel, old files)
+# and in a rollback (old kernel, new files).
+GPU_OS_LINKS = 'FrameworksInOS'
+GPU_OS_POINT = '/System/Volumes/Preboot/Cryptexes/OS/System/Library'
 
 
 def gpu_app2_layer(unit, name, files):
@@ -1680,7 +1688,7 @@ def gpu_app2_layer(unit, name, files):
     rows [(f, data)] for staging_tree: first every file real at GPU_APP_LIBRARY/GPU_APP_DIR/<name>.bundle/<path> (staged
     files/<unit>/<path>, root:wheel, 0755 for a Mach-O, 0644 otherwise), then at GPU_ADDONS/<name>.bundle/<path> the same staged file
     for a non-Mach-O and, for a Mach-O, a link to GPU_APP_POINT/GPU_APP_DIR/<name>.bundle/<path> (kind link, staged
-    files/<unit>/links/<path> holding the target, its sha256 the target's)."""
+    files/<unit>/links/<path> holding the target, its sha256 the target's), and last the bundle's link into the OS cryptex."""
     if not GPU_ADDON_NAME.fullmatch(name):
         raise SystemExit(f'gpu_app2_layer: bundle name {name!r}')
     real, links = [], []
@@ -1702,6 +1710,10 @@ def gpu_app2_layer(unit, name, files):
                            'dest': f'{GPU_ADDONS}/{name}.bundle/{inside}'}, data))
     if not any(f['kind'] == 'link' for f, _ in links):
         raise SystemExit(f'gpu_app2_layer: {name}.bundle has no Mach-O')
+    target = f'{GPU_OS_POINT}/{GPU_APP_DIR}/{name}.bundle'.encode()
+    links.append(({'unit': unit, 'name': f'{name}.bundle', 'owner': 'root:wheel', 'on': True, 'label': '-', 'kind': 'link', 'mode': '0755',
+                   'staged': f'files/{unit}/{GPU_LINK_DIR}/{name}.bundle', 'sha256': sha(target),
+                   'dest': f'{GPU_APP_LIBRARY}/{GPU_OS_LINKS}/{name}.bundle'}, target))
     return real + links
 
 

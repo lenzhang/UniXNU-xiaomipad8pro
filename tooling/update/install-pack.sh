@@ -247,8 +247,12 @@ end_compiler() {
 }
 
 shown() {       # shown FOLDER: the running system shows the driver of this copy of $ngpu
-    view=$(stat -f %i "$R/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks" 2>/dev/null) &&
-        [ "$(stat -f %i "$1/app-library/Frameworks" 2>/dev/null)" = "$view" ]
+    # by a bundle in it, as install.sh's driver_shown
+    for copy_bundle in "$1"/app-library/Frameworks/*.bundle; do
+        view=$(stat -L -f %i "$R/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/${copy_bundle##*/}" 2>/dev/null) || continue
+        [ "$(stat -f %i "$copy_bundle" 2>/dev/null)" != "$view" ] || return 0
+    done
+    return 1
 }
 
 clean_copies() {

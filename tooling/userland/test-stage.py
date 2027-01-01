@@ -1135,15 +1135,18 @@ def link_tests(tmp):
                'mode': '0755' if d[:4] == b'\xcf\xfa\xed\xfe' else '0644', 'staged': f'files/{unit}/{i}', 'sha256': sha(d),
                'dest': f'{base}/{i}'}, d) for i, d in files]
     app2 = stage.gpu_app2_layer(unit, 'NativeAdrenoMetal', files)
-    check([f['kind'] for f, _ in app2] == ['file'] * 3 + ['file', 'link', 'link'] and
+    os_link = f'{stage.GPU_APP_LIBRARY}/FrameworksInOS/NativeAdrenoMetal.bundle'
+    os_target = '/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/NativeAdrenoMetal.bundle'
+    check([f['kind'] for f, _ in app2] == ['file'] * 3 + ['file', 'link', 'link', 'link'] and app2[-1][0]['dest'] == os_link and
           [f['dest'] for f, _ in app2][:3] == [f'{app}/{i}' for i, _ in files] and
           [d for f, d in app2 if f['kind'] == 'link'] == [f'{view}/Contents/MacOS/NativeAdrenoMetal'.encode(),
-                                                          f'{view}/Contents/MacOS/libvulkan_freedreno.dylib'.encode()],
-          'gpu_app2_layer: the real bundle under app-library first, then the addons Info.plist real and both Mach-Os links into the App view')
+                                                          f'{view}/Contents/MacOS/libvulkan_freedreno.dylib'.encode(), os_target.encode()],
+          'gpu_app2_layer: the real bundle under app-library first, then the addons Info.plist real and both Mach-Os links into the App '
+          'view, last the bundle\'s link into the OS cryptex')
     tree = stage.staging_tree({'staging': '/private/var/piano/userland'}, app2)
     check(tree[f'files/{unit}/links/Contents/MacOS/NativeAdrenoMetal'][0] == f'{view}/Contents/MacOS/NativeAdrenoMetal'.encode() and
-          sum(1 for n in tree if n.startswith(f'files/{unit}/')) == 5,
-          'the staging: the three bundle files once (shared by both trees) and the two link targets')
+          sum(1 for n in tree if n.startswith(f'files/{unit}/')) == 6,
+          'the staging: the three bundle files once (shared by both trees) and the three link targets')
     refused(stage.gpu_app2_layer, unit, 'NativeAdrenoMetal', [('Contents/Info.plist', info)], match='no Mach-O')
     no_vk = [(f, d) for f, d in app2 if not f['dest'].endswith('/libvulkan_freedreno.dylib')]
     without_vk = stage.staging_tree({'staging': '/private/var/piano/userland'}, no_vk)
@@ -1189,7 +1192,8 @@ def link_tests(tmp):
               f'{tag}: app2: no temporary link left, nothing kept in prev/ (the replaced files were the installer\'s own)')
         rows = [l.split('\t') for l in receipt.read_text().splitlines()]
         check(sorted((r[1], r[8]) for r in rows) == sorted((f['kind'], f['dest']) for f, _ in app2),
-              f'{tag}: app2: the receipt lists the six rows with their kinds')
+              f'{tag}: app2: the receipt lists the seven rows with their kinds')
+        check(os.readlink(rig.root(os_link)) == os_target, f'{tag}: app2: the bundle\'s link into the OS cryptex')
         code, out = rig.run('--check')
         check(code == 0, f'{tag}: app2: --check passes\n{out}')
         code, out = rig.run('--boot')
@@ -1232,7 +1236,7 @@ def link_tests(tmp):
               rig.root(f'{base}/Contents/MacOS/libvulkan_freedreno.dylib').read_bytes() == vk,
               f'{tag}: back to the y12j rows: the links replaced by the files (not adopted through the link)\n{out}')
         check(not rig.root(f'{app}/Contents/MacOS/NativeAdrenoMetal').exists() and
-              not rig.root(f'{app}/Contents/Info.plist').exists(),
+              not rig.root(f'{app}/Contents/Info.plist').exists() and not os.path.lexists(rig.root(os_link)),
               f'{tag}: back to the y12j rows: the app-library files removed (no longer in the manifest)')
         code, out = rig.run('--check')
         check(code == 0, f'{tag}: back to the y12j rows: --check passes\n{out}')
@@ -2175,7 +2179,7 @@ def carry_tests(tmp):
           'every carried staged file byte for byte, the link target included')
     report = json.loads((tmp / 'o/a/live.json').read_text())
     carried = {f['dest']: f for f in report['files'] if f.get('carried')}
-    check(len(carried) == 6 and report['carry']['carried'] == ['gpu-t', 'audio-t', 'diag-t'] and report['carry']['dropped'] == ['stale']
+    check(len(carried) == 7 and report['carry']['carried'] == ['gpu-t', 'audio-t', 'diag-t'] and report['carry']['dropped'] == ['stale']
           and sorted(report['carry']['new_units']) == ['cli', 'helper', 'tool'], 'live.json: the carried rows and units, the drop, the new units')
     check(sorted(report['carry']['untrusted_as_installed']) == ['/private/var/ngpu/app-library/Frameworks/T.bundle/Contents/MacOS/T',
                                                                 '/usr/local/libexec/piano-diag-t'] and

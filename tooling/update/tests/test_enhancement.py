@@ -219,22 +219,23 @@ class Standalone(unittest.TestCase):
         self.install('directmetal')
 
     def test_the_running_system_keeps_its_whole_driver_until_the_next_start(self):
-        """The view stays with the folder it was mounted from, as bindfs does (W-563)."""
+        """The view stays with the folder it was mounted from, as bindfs does (W-563); its own number is not the folder's (W-581)."""
         folder, view = self.root / 'private/var/ngpu', self.root / 'commands/view'
         (self.root / 'commands/stat').write_text(
-            f'#!/bin/sh\ncase "$*" in *"/Cryptexes/App/System/Library/Frameworks") cat "{view}" 2>/dev/null; exit ;; esac\n'
+            '#!/bin/sh\ncase "$*" in *"/Cryptexes/App/System/Library/Frameworks") echo 2; exit ;;\n'
+            f'*"/Cryptexes/App/System/Library/Frameworks/{BUNDLE}") cat "{view}" 2>/dev/null; exit ;; esac\n'
             'exec /usr/bin/stat "$@"\n')
         (self.root / 'commands/stat').chmod(0o755)
         self.install('directmetal')
         old = folder / 'app-library/Frameworks'
-        view.write_text(f'{old.stat().st_ino}\n')
+        view.write_text(f'{(old / BUNDLE).stat().st_ino}\n')
         content = {p.relative_to(old): p.read_bytes() for p in old.rglob('*') if p.is_file()}
         for version in ('v2', 'v1', 'v2'):
             said = self.install('directmetal', source=self.base / version).stdout
             self.assertIn('It starts with the next restart', said)
             self.assertEqual(self.version_of(self.root / METAL), version)
             shown = folder.with_name('ngpu.shown') / 'app-library/Frameworks'
-            self.assertEqual(f'{shown.stat().st_ino}\n', view.read_text())
+            self.assertEqual(f'{(shown / BUNDLE).stat().st_ino}\n', view.read_text())
             self.assertEqual({p.relative_to(shown): p.read_bytes() for p in shown.rglob('*') if p.is_file()}, content)
             self.assertFalse(folder.with_name('ngpu.next').exists())
 

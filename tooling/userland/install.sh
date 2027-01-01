@@ -92,7 +92,8 @@ UNLOCK_KEEP=0
 VIEW=/private/var/ngpu/app-library
 VIEW_POINT=/System/Volumes/Preboot/Cryptexes/App/System/Library
 VIEW_ALIAS=/System/Cryptexes/App/System/Library
-# The graphics driver is in two folders of NGPU, addons and VIEW/Frameworks. The kernel shows both to macOS from before launchd starts.
+# The graphics driver is in two folders of NGPU, addons and VIEW/Frameworks, and VIEW/FrameworksInOS has the link that tells the kernel
+# its place is the OS cryptex (stage.py GPU_OS_LINKS). The kernel shows them to macOS from before launchd starts.
 NGPU=/private/var/ngpu
 DRIVER_NEXT=$NGPU.next      # the copy being changed
 DRIVER_SHOWN=$NGPU.shown    # what the running system shows, when that is no longer NGPU
@@ -249,14 +250,18 @@ console_uid() {
 # that runs keeps the whole old driver, programs started later included, and the next start has the whole new one. Files replaced in
 # place are another matter: bindfs goes on showing those it has shown before, next to new ones.
 driver_file() {   # driver_file DEST
-  case "$1" in "$NGPU"/addons/*|"$VIEW"/Frameworks/*) return 0 ;; esac
+  case "$1" in "$NGPU"/addons/*|"$VIEW"/Frameworks/*|"$VIEW"/FrameworksInOS/*) return 0 ;; esac
   return 1
 }
 
 driver_shown() {   # driver_shown FOLDER: the running system shows the driver of this copy of NGPU
-  local shown
-  shown=$(stat -f %i "$R$VIEW_POINT/Frameworks" 2> /dev/null) || return 1
-  [ "$(stat -f %i "$1/app-library/Frameworks" 2> /dev/null)" = "$shown" ]
+  # A bundle in it, not the folder: a kernel may mount a view at the folder itself, and the root of a view has a number of its own.
+  local bundle shown
+  for bundle in "$1"/app-library/Frameworks/*.bundle; do
+    shown=$(stat -L -f %i "$R$VIEW_POINT/Frameworks/${bundle##*/}" 2> /dev/null) || continue
+    [ "$(stat -f %i "$bundle" 2> /dev/null)" != "$shown" ] || return 0
+  done
+  return 1
 }
 
 driver_waits() {   # the next start has another driver than this one
