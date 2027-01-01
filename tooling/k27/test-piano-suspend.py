@@ -144,7 +144,6 @@ MUTANTS = [         # what is taken out, file, the text, its replacement, the sc
      'concurrent-plug'),
     ('the supply not looked at when the DSP rings', PM, 'bool usb_ok = supply && (b->src & PIANO_SRC_USB) &&', 'bool usb_ok = supply && false &&', 'plug-dsp'),
     ('0230\'s second look at the clock after the alarm is set', PM, 'if (now_s < t) {', 'if (true) {', 'alarm-late'),
-    ('the CPU\'s timer behind the alarm', PM, 'piano_wake_rtc.armed ? 2 * frq : 0;', '0;', 'feed-apart'),
     ('a trial that goes on to the system state after a lost sleep', PM, 'if (piano_sleep_lost_ss3 && piano_sleep_shallow == 0) {', 'if (piano_sleep_lost_ss3) {', 'shallow'),
     ('the sets read after the loop', PM, 'piano_sleep_sent_read(1);', ';', 'own-side'),
 ]

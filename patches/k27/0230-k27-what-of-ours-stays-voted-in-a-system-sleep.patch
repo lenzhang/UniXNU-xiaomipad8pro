@@ -19,16 +19,9 @@ after the wake and as the line "own:" of machdep.piano_rpmh_tcs:
 machdep.piano_sleep_max_next takes up to 3600 s (600 before): the fuel gauge counts
 1 mAh per pack, and a sleep has to be long enough for it.
 
-The RTC's alarm is read back against the clock: one set for a second that went by
-while it was written is set again two seconds on. Asked for the last second of a timed
-sleep, it might never fire, and in ss3 nothing else ends the sleep.
-
-The CPU's timer stands 2 s behind that alarm. Both were due 10 s after the last feed,
-the timer came first by about a millisecond, and the system state was asked for again
-with the alarm about to fire: an interrupt in the middle of the way down, every 10 s.
-pad1 lost a 600 s sleep on 2027-01-01 after 68 good entries; that this was the cause
-is an inference. A return without an interrupt to see is followed by one poll at the
-cluster state, not by ss3.
+The clock is read again after the RTC's alarm is set: one written for a second that
+went by meanwhile is set again two seconds on. Found by reading and on the host model;
+no tablet has shown it.
 
 A sleep lost with the system state keeps the next boot in cl5 (0228). Not with
 piano-sleep-shallow=N (0229): a trial's first N sleeps are cl5 in any case, and one
@@ -84,8 +77,8 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  
 +/*
 + * The next feed or the timed wake, whichever is first; false: none is armed. The clock is read again after the alarm is set (k27 0230):
-+ * it may have reached that second while the arbiter wrote, and an alarm for a second that has gone by need never fire. In ss3 nothing
-+ * else would end the sleep, and the watchdog may stand still there.
++ * it may have reached that second while the arbiter wrote, and an alarm for a second that has gone by need not fire. With CX off nothing
++ * else brings the feed.
 + */
 +static bool
 +piano_rtc_alarm_next(void)
@@ -110,41 +103,7 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  static void
  piano_rtc_alarm_off(void)
  {
-@@ -3477,6 +3498,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t 
- 	uint64_t pinged = start;
- 	uint8_t came_back = 0;
- 	bool supply = true;          /* read the supply at this look; false for the one after its line dropped, until it has settled */
-+	bool coming = false;         /* k27 0230: the state ended and no interrupt was there to see: whatever ended it is on its way */
- 	uint32_t irq = 0;
- 	int reason = 0;
- 	piano_rpmh_read_counts(rpmh0);
-@@ -3500,8 +3522,15 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t 
- 			piano_sleep_record(rpmh0, (now - start) / frq, 0, 0, came_back);
- 		}
- 		/* A cover or a supply that is settling is looked at again in one poll, by the CPU's timer: that needs CX. */
--		const bool latched = piano_wake_latched(b) && supply && (!b->closing || b->cover_closed) && b->open_samples == 0;
--		uint64_t step = latched ? feed - (now - pinged) : poll, step_abs = 0;
-+		const bool latched = piano_wake_latched(b) && supply && (!b->closing || b->cover_closed) && b->open_samples == 0 && !coming;
-+		/*
-+		 * k27 0230: the RTC's alarm feeds the watchdog, and the CPU's timer, 2 s behind it, only when that did not come. Both at 10 s
-+		 * (the PMIC's second is some 0.1 ms longer than ours), the timer ended ss3 a millisecond before the alarm was due, so that
-+		 * the alarm met the next ss3 on its way down, at every feed (2 entries each, pad1 2027-01-01).
-+		 */
-+		const uint64_t behind = piano_wake_rtc.armed ? 2 * frq : 0;
-+		uint64_t step = latched ? feed + behind - (now - pinged) : poll, step_abs = 0;
-+		coming = false;
- 		if (limit != 0 && now - start + step > limit) {
- 			step = limit - (now - start);
- 		}
-@@ -3525,6 +3554,7 @@ piano_s2idle_loop(struct piano_pm_wake *b, cpu_data_t 
- 			piano_sleep_last_polls++;
- 		} else if (id >= 1020) {
- 			piano_sleep_last_spurious++;
-+			coming = true;
- 		} else if (piano_intid_ipi(id)) {
- 			piano_sleep_last_ipis++;
- 		} else if (id == piano_wake_hall.intid && piano_wake_hall.armed) {
-@@ -3769,13 +3799,16 @@ piano_sleep_votes_entry(uint32_t n, int level)
+@@ -3769,13 +3790,16 @@ piano_sleep_votes_entry(uint32_t n, int level)
  		printf("piano-sleep: suspend %u: a driver left its latency hold of %u us: not obeyed asleep\n", n, held);
  	}
  	piano_sleep_votes_read(&v, piano_gcc_sleep != NULL ? piano_gcc_sleep_rd32 : NULL, NULL);
@@ -162,7 +121,7 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  		piano_sleep_vote_up(&v, PIANO_SLEEP_UP_LOST, 0, 0);
  	}
  	if (!os_atomic_load(&piano_first_cluster_may, relaxed)) {
-@@ -4016,7 +4049,7 @@ piano_cancel_end(void)
+@@ -4016,7 +4040,7 @@ piano_cancel_end(void)
  
  /*
   * ==== k27 0082: machdep.piano_sleep_max_next, a one-shot timer wake for the next suspend (arm64/piano_sleep_next_policy.h) ====
@@ -171,7 +130,7 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
   * and nothing stays armed after it; 0 clears; an arm no suspend took within PIANO_SLEEP_NEXT_TTL_S of the write is dropped.
   * Refused (EINVAL, ENOTSUP without piano-sleep=1) it changes nothing. Unset, every suspend has piano-sleep-max's timer as before.
   */
-@@ -4383,9 +4416,45 @@ piano_rpmh_emit_text(void *ctx, const char *line)
+@@ -4383,8 +4407,44 @@ piano_rpmh_emit_text(void *ctx, const char *line)
  	struct piano_text *t = ctx;
  	if (t->n < t->len) {
  		piano_append_fmt(&t->n, t->len, snprintf(t->buf + t->n, t->len - t->n, "%s\n", line));
@@ -191,8 +150,8 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  	}
 +	piano_sleep_sent[after] = piano_rpmh_sets_sent(&io, PIANO_RPMH_SLEEP_TCS_BASE, PIANO_RPMH_SLEEP_TCS_CNT, piano_rpmh_ncpt);
 +	piano_sleep_sent[2 + after] = piano_rpmh_sets_sent(&io, PIANO_RPMH_WAKE_TCS_BASE, PIANO_RPMH_WAKE_TCS_CNT, piano_rpmh_ncpt);
- }
- 
++}
++
 +static size_t __attribute__((noinline))
 +piano_sleep_own_line(char *buf, size_t len)
 +{
@@ -211,13 +170,12 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
 +	char line[640];
 +	(void)piano_sleep_own_line(line, sizeof(line));
 +	printf("piano-sleep: suspend %u: %s\n", n, line);
-+}
+ }
 +/* ==== k27 0230 end ==== */
-+
+ 
  /* machdep.piano_rpmh_tcs: the transport's counters, and the sets, the cache and DISP RSC of the last suspend's freeze. */
  size_t
- piano_rpmh_tcs_format(char *buf, size_t len)
-@@ -4398,6 +4467,11 @@ piano_rpmh_tcs_format(char *buf, size_t len)
+@@ -4398,6 +4458,11 @@ piano_rpmh_tcs_format(char *buf, size_t len)
  	piano_rpmh_format_tcs_snap(&piano_rpmh_cache, &piano_rpmh_snap, piano_sleep_count, piano_rpmh_emit_text, &t);
  	piano_disp_rsc_format_snap(&piano_rpmh_cache, &piano_disp_rsc_snap, piano_sleep_count, piano_rpmh_emit_text, &t);
  	piano_ddr_stats_format_delta(&piano_ddr_stats_entry, &piano_ddr_stats_wake, piano_sleep_count, piano_rpmh_emit_text, &t);
@@ -229,7 +187,7 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  	return t.n;
  }
  /* ==== k27 0205 end ==== */
-@@ -4656,10 +4730,12 @@ piano_s2idle_enter(void (*quiesce)(void), void (*activ
+@@ -4656,10 +4721,12 @@ piano_s2idle_enter(void (*quiesce)(void), void (*activ
  	bool ipi = false;
  	struct piano_aop_time aop0[3], aop1[3];   /* k27 0228 */
  	piano_aop_read(aop0);
@@ -242,7 +200,7 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  	/* k27 0088: the loop's timer was a scheduled wake: reason rtc, its kind for IOPMrootDomain's WakeType */
  	const uint32_t woke_kind = piano_sched_after(reason);
  	if (woke_kind != PIANO_SCHED_NONE) {
-@@ -4752,6 +4828,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*activ
+@@ -4752,6 +4819,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*activ
  	piano_rpmh_log_tcs_snap(n);
  	piano_sleep_votes_wake(flushed, aop0, aop1, cnt1 - cnt0);   /* k27 0228 */
  	piano_sleep_votes_log(n);

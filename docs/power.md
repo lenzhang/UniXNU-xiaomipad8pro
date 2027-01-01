@@ -411,16 +411,17 @@ is stamped (recount and the scheduler's snapshots all lie before it).
   thread call for 240 s after the wake (past IOPMrootDomain's own 180 s wake watchdog, whose panic then becomes a reset), then
   turned off again unless `piano-reset-after` owns it (test images: 0056's pings resume after the wake). A hang anywhere in
   entry, loop or wake resets the tablet; RAM test images land in ABL fastboot (0057), or start the installed system with
-  `piano-reset-to=system` (0229). In ret/cl5 it counts, so it must be pinged. In `ss3` the two sources disagree: Gunyah's
-  documentation has it frozen for an OSI system suspend, and onepluspad-2pro-macos saw it reset the same SoC in CX off when nobody
-  fed it. The kernel feeds it in every state (§3.8 item 4). Tablet 1, 2027-01-01, CX still up: after 68 good entries into `ss3` a sleep
-  of 600 s did not end, and no reset came within half an hour either: there the watchdog seems to stand still. Only the power key held
-  for 15 s brings such a tablet back.
-- **No `ss3` with the alarm about to fire (0230).** The CPU's own timer and the RTC's alarm were both due 10 s after the last feed. The
-  timer came about a millisecond early (the PMIC's 32.764 kHz counted as 32.768), and the next entry met the alarm on its way down, at
-  every feed: two entries for each 10 s in the trial. The timer now stands 2 s behind the alarm, and after a return without an
-  interrupt to see the kernel polls once in `cl5` before it asks for `ss3` again. That this lost the sleep above is an inference. An
-  alarm whose second went by while it was written is set again.
+  `piano-reset-to=system` (0229). In ret/cl5 it counts, so it must be pinged. In `ss3` the kernel leaves it on and feeds it every 10 s by
+  the RTC's alarm (§3.8 item 4). Stock leaves it on as well: this tablet's own `qcom_wdt_core.ko` feeds it once at suspend and does not
+  turn it off (`wakeup_irq_enable` is 1), and the vendor Kconfig says that the counter then freezes and unfreezes by itself. Mainline's
+  `gunyah_wdt` turns it off instead. Whether the counter runs in `ss3` here is not measured, because every `ss3` sleep so far was fed:
+  if it runs, a sleep that hangs ends in a reset after 32 s; if it is frozen, only a long press of the power key ends it.
+- **Long sleeps are several suspends.** macOS wakes the tablet for its own maintenance (reason `rtc`, a dark wake of about 10 s, §3.9) and
+  puts it back to sleep. On tablet 1 (2027-01-01) a sleep asked for with `machdep.piano_sleep_max_next=600` ran as 229, 104, 470 and
+  145 s, each with a good wake. The one-shot timer covers the first of them only, so a test that wants S seconds has to set it again after
+  each wake and add the parts up. `pmset -g log` has every sleep and the reason of each wake.
+- The clock is read again after the RTC's alarm is set (0230): one written for a second that went by meanwhile is set again. Found by
+  reading and on the host model; no tablet has shown it.
 - A CPU that does not park in 1 s, or does not stop taking interrupts in 100 ms: the suspend is aborted (a normal wake follows).
   A CPU that does not come back from the park in 0.5 s: panic, so the watchdog reboots.
 - **The first CPU_SUSPEND of each CPU is made at boot (0228).** Every CPU lost so far was lost in its first system sleep. Before
