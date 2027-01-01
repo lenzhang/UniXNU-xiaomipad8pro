@@ -746,9 +746,10 @@ The touch part of the driver contract (`package/include/PianoPowerContract.h`, `
   bit stays clear) and parks; `setPowerState` waits for that at most 600 ms and acknowledges (`kIOPMAckImplied`, within the
   contract's 1 s). The facts give the NT36532E no sleep command of its own (the host commands known are 0x19 and 0x01), so off is
   "stop reading frames": no SPI traffic, no DMA, nothing of the driver runs; Ubuntu stopped the touch transfers before the SPI bus
-  suspended (`../ubuntu-history/kernel.md`, K:e98efd360100). PianoTouch holds no RPMh or bandwidth vote and no GDSC; its GCC
-  branch votes for QUP1 SE2 (0x52008 bits 18-21 and 24) stay set in off, as they are only ever set (the register is shared under
-  PianoA830's lock word): dropping them belongs to the CX-collapse work (`../power.md` §3.6), with the other drivers' votes.
+  suspended (`../ubuntu-history/kernel.md`, K:e98efd360100). PianoTouch holds no RPMh or bandwidth vote and no GDSC. Its GCC branch
+  votes for QUP1 SE2 (0x52008 bits 18-21 and 24) go off once the thread has parked and come back before its first access
+  (2027-01-01, `tests/bus_clocks_host.cpp`; not run). The wrapper's bits 18-21 serve the USB-C switch too: each bit has one count,
+  kept under PianoA830's lock word (`package/include/PianoGccBranches.h`), and goes off with its last user.
 - **On**: returns at once; the thread restarts asynchronously (Ubuntu: touch restarting asynchronously made the screen wake ~0.3 s
   faster). It probes the controller by reads only (`Nt36532.h` `probeState`: the firmware info valid with the version and counts
   `start()` saw, the reset state in 0xa0..0xaf; a probe whose read fails sets the GENI engine up again once, clocks and loopback

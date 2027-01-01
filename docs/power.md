@@ -413,8 +413,14 @@ is stamped (recount and the scheduler's snapshots all lie before it).
   entry, loop or wake resets the tablet; RAM test images land in ABL fastboot (0057), or start the installed system with
   `piano-reset-to=system` (0229). In ret/cl5 it counts, so it must be pinged. In `ss3` the two sources disagree: Gunyah's
   documentation has it frozen for an OSI system suspend, and onepluspad-2pro-macos saw it reset the same SoC in CX off when nobody
-  fed it. The kernel feeds it in every state (§3.8 item 4). Not measured here; should it be frozen and the RTC's wake be lost, only
-  the power key held for 15 s brings the tablet back.
+  fed it. The kernel feeds it in every state (§3.8 item 4). Tablet 1, 2027-01-01, CX still up: after 68 good entries into `ss3` a sleep
+  of 600 s did not end, and no reset came within half an hour either: there the watchdog seems to stand still. Only the power key held
+  for 15 s brings such a tablet back.
+- **No `ss3` with the alarm about to fire (0230).** The CPU's own timer and the RTC's alarm were both due 10 s after the last feed. The
+  timer came about a millisecond early (the PMIC's 32.764 kHz counted as 32.768), and the next entry met the alarm on its way down, at
+  every feed: two entries for each 10 s in the trial. The timer now stands 2 s behind the alarm, and after a return without an
+  interrupt to see the kernel polls once in `cl5` before it asks for `ss3` again. That this lost the sleep above is an inference. An
+  alarm whose second went by while it was written is set again.
 - A CPU that does not park in 1 s, or does not stop taking interrupts in 100 ms: the suspend is aborted (a normal wake follows).
   A CPU that does not come back from the park in 0.5 s: panic, so the watchdog reboots.
 - **The first CPU_SUSPEND of each CPU is made at boot (0228).** Every CPU lost so far was lost in its first system sleep. Before
@@ -528,8 +534,8 @@ frozen)` (the first 16 of a boot, then every 64th). `machdep.piano_sleep`:
 
 #### 3.8 The APPS RPMh votes, the PDC and the timed wake (k27 0205-0208)
 
-0205 to 0208 (2026-12-27) are in the daily line; the system state itself was first asked for in 0228 (2027-01-01), which has run on no
-tablet. Adapted from
+0205 to 0208 (2026-12-27) are in the daily line; the system state itself was first asked for in 0228. On tablet 1
+(2027-01-01) it was entered in every sleep that asked, 30 to 300 s long, and CX stayed up in all of them. Adapted from
 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) (`patches/k27/NOTICE.md`). It replaces 0086 / 0087's
 table, in which each driver had to register each vote for each suspend, and the arguments `piano-sleep-rpmh`, `piano-gpu-sleep-ddr`,
 `piano-sleep-cancel`, `piano-sleep-usb` and `piano-rsc-irq`. Nothing here has a switch: `piano-sleep-state=3` with the LLCC island
@@ -577,6 +583,21 @@ up in 31 sleeps: display 31 qup 31; of the last sleep: aosd 0.0% (0) cxsd 0.0% (
 
 `!` kept the system state out of that sleep. In brackets: the register and the bits that were on. `none` up, `ss3 entered` above 0 and
 `cxsd` still 0 %: another master's vote holds CX, and `machdep.piano_rpmh_subsys` is the next place to look.
+
+**Who holds CX, when it is not us.** Two readouts, both also one console line per sleep:
+
+- `own:`, the last line of `machdep.piano_rpmh_tcs` (root, 0230): the GCC's three branch vote words at the entry; how many commands of
+  the sleep and wake sets the RSC issued and the AOP took, before and after the sleep; and each vote of ours that is not 0 asleep, by
+  name. `issued 17 -> 17` alone says little (a second sleep finds the first one's marks); `0 -> 0` says the sets never went out.
+- `machdep.piano_cx_monitor=1` (root, off by default, PianoPower), then a sleep, then `machdep.piano_cx_holders` (root): once a second
+  the AOP writes down which processor or power client holds CX, `tz`, `hyp`, `apps`, `adsp`, `cdsp`, `gpu`, `display`, `pcie0-cesta` and so
+  on: `cx: the AOP's log of this sleep: 25 lines of 1000 ms, CX off in 0, held by: ...`. It is the stock kernel's own tool for a
+  sleep without CX collapse. It wakes the AOP for each line: off for a measurement of the battery. Not run on a tablet yet.
+
+The serial engines: PianoTouch, PianoAudio (the speaker amplifiers) and PianoUsbHost (the USB-C switch) give their clock votes in
+0x52008 back for a sleep; a clock that two of them use has one count (`package/include/PianoGccBranches.h`). Bits 13 and 27 stay on, as
+the boot chain left them: the engines of the backlight's and the gauge's I2C, whose pins are driven by hand. A branch vote is not a vote
+on CX (an inference from Linux, where CX goes off by RPMh votes alone); it costs the clock's own power.
 
 `machdep.piano_rpmh_tcs` (root, read only) shows the TCSes, the table with both values and the last suspend's verdict;
 `machdep.piano_rpmh_subsys` (PianoPower) the sleep statistics the subsystems publish. The proof of CX collapse is the AOP's `cxsd` count and time
@@ -749,7 +770,8 @@ Boot arguments of 0062:
 | `piano-sleep-test=S` | 0 | kIOPMSleepNow S s after boot completed and after each wake ... |
 | `piano-sleep-test-count=N` | 1 | ... N times |
 | `piano-sleep-cancel-test=N` (0064) | 0 | the kernel's test caller asks to cancel suspend N at its PreSleep (as a driver would) |
-| `machdep.piano_sleep_max_next` (0082, sysctl, root read-write) | 0 | a one-shot timer for the next suspend only: root writes S (10..600) and the next suspend attempt wakes after S s by `timer`, in place of `piano-sleep-max` for that suspend; the attempt uses it up whatever its outcome (woken, aborted, cancelled), 0 clears it, an arm no suspend took within 600 s is dropped; out of bounds EINVAL, without `piano-sleep=1` ENOTSUP (nothing changes); the read gives the seconds armed (0 none). Unset, every suspend has `piano-sleep-max`'s timer as before and `machdep.piano_sleep` reads as before (its `max` stays the boot argument's). The installed profile (`piano-sleep-max=0`) gets unattended sleep tests with it |
+| `machdep.piano_sleep_max_next` (0082, sysctl, root read-write) | 0 | a one-shot timer for the next suspend only: root writes S (10..3600 since 0230, 10..600 before) and the next suspend attempt wakes after S s by `timer`, in place of `piano-sleep-max` for that suspend; the attempt uses it up whatever its outcome (woken, aborted, cancelled), 0 clears it, an arm no suspend took within 600 s is dropped; out of bounds EINVAL, without `piano-sleep=1` ENOTSUP (nothing changes); the read gives the seconds armed (0 none). Unset, every suspend has `piano-sleep-max`'s timer as before and `machdep.piano_sleep` reads as before (its `max` stays the boot argument's). The installed profile (`piano-sleep-max=0`) gets unattended sleep tests with it |
+| `machdep.piano_cx_monitor` (PianoPower, sysctl, root read-write) | 0 | 1: the AOP records who holds CX in each system sleep, once a second; `machdep.piano_cx_holders` (root) has the last one (§3.8) |
 
 Lines (0062): `piano-sleep: system sleep is suspend-to-idle: CPUs down to ret while suspended (OS-initiated), wake mask 0x1 (...),
 poll 100 ms`; at boot completion `piano-sleep: the ADT's sleep-disabled is overridden (piano-sleep=1): system sleep is
