@@ -71,6 +71,7 @@ enum PianoDiagCore {
         struct Group {
             let procName: String
             let isPanic: Bool
+            let isNote: Bool
             var count: Int
             let latestFileName: String
             let excSummary: String
@@ -79,9 +80,17 @@ enum PianoDiagCore {
 
         var panicEntries: [PianoDiagReportInput] = []
         var userEntries: [PianoDiagReportInput] = []
+        // Jetsam events and notes come after the crashes: nearly every tablet has some, and as the newest files they used to
+        // take the first line of a report.
+        var jetsamEntries: [PianoDiagReportInput] = []
+        var noteEntries: [PianoDiagReportInput] = []
         for e in entries {
             if isKernelPanicFile(fileName: e.fileName, content: e.content) {
                 panicEntries.append(e)
+            } else if isNote(e.content) {
+                noteEntries.append(e)
+            } else if e.fileName.hasPrefix("JetsamEvent") {
+                jetsamEntries.append(e)
             } else {
                 userEntries.append(e)
             }
@@ -106,6 +115,7 @@ enum PianoDiagCore {
             groups[key] = Group(
                 procName: "KERNEL_PANIC",
                 isPanic: true,
+                isNote: false,
                 count: 1,
                 latestFileName: entry.fileName,
                 excSummary: parsed.excSummary,
@@ -114,19 +124,22 @@ enum PianoDiagCore {
         }
 
         var rawUserCount = 0
-        for entry in userEntries {
+        for entry in userEntries + jetsamEntries + noteEntries {
+            let note = isNote(entry.content)
             let parsed = parseSingleIps(fileName: entry.fileName, text: entry.content, maxFrames: maxFramesPerReport)
-            if var existing = groups[parsed.procName] {
+            let key = (note ? "NOTE::" : "") + parsed.procName
+            if var existing = groups[key] {
                 existing.count += 1
-                groups[parsed.procName] = existing
+                groups[key] = existing
             } else {
-                order.append(parsed.procName)
-                groups[parsed.procName] = Group(
+                order.append(key)
+                groups[key] = Group(
                     procName: parsed.procName,
                     isPanic: false,
+                    isNote: note,
                     count: 1,
                     latestFileName: entry.fileName,
-                    excSummary: parsed.excSummary,
+                    excSummary: note ? "\(parsed.excSummary), a note: the process went on" : parsed.excSummary,
                     detailBlock: parsed.detailBlock
                 )
                 if rawUserCount < maxRawUserCrashes {
@@ -144,6 +157,7 @@ enum PianoDiagCore {
             let countTag = g.count > 1 ? " ×\(g.count)" : ""
             out += String(format: "  - %-28s count=%-3d latest=%@ (%@)\n",
                           (g.procName as NSString).utf8String!, g.count, g.latestFileName, g.excSummary)
+            if g.isNote { continue }
             titles.append("\(g.procName) · \(g.excSummary)\(countTag)")
             headlines.append("`\(g.procName)`\(countTag) — latest `\(g.latestFileName)` (\(g.excSummary))")
         }
@@ -187,6 +201,11 @@ enum PianoDiagCore {
         return content.prefix(512).contains("\"bug_type\":\"210\"") || content.prefix(512).contains("\"bug_type\" : \"210\"")
     }
 
+    /// macOS writes such a report when a program notes a fault of its own (os_fault_with_payload) and goes on.
+    private static func isNote(_ content: String) -> Bool {
+        content.prefix(1024).prefix { $0 != "\n" }.contains("\"is_simulated\":1")
+    }
+
     private static func parsePanicIps(fileName: String, text: String) -> ParsedIps {
         let lines = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
         let bodyStr = lines.count == 2 ? String(lines[1]) : text
@@ -226,6 +245,11 @@ enum PianoDiagCore {
                 excSummary: "non-json",
                 detailBlock: "=== \(fileName) ===\n\(text.prefix(2048))\n"
             )
+        }
+        if fileName.hasPrefix("JetsamEvent"), let processes = obj["processes"] as? [[String: Any]],
+           let killed = processes.first(where: { $0["reason"] is String }), let name = killed["name"] as? String {
+            let reason = "jetsam \(killed["reason"] as? String ?? "?")"
+            return ParsedIps(procName: name, excSummary: reason, detailBlock: "=== \(fileName) ===\nkilled=\(name) \(reason) pages=\(killed["rpages"] ?? "?")\n")
         }
         let proc = (obj["procName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackProc
         let pid = obj["pid"] as? Int

@@ -118,6 +118,21 @@ struct FeedbackTests {
     check(summary.titles.count == 3, "three causes: \(summary.titles)")
     check(summary.titles.filter { $0.contains("SMMU fault on CB0") }.count == 1, "one title for the panic: \(summary.titles)")
     check(summary.selectedRawFiles.filter { $0.hasPrefix("photolibraryd") }.count < 12, "not every duplicate goes along")
+    // What nearly every report of 1.3.x led with: a note a program files about itself while it goes on, and a daemon of
+    // Apple's over its own memory limit. Neither may stand before the crash the user reports, nor take its place in reports/.
+    let notes = (1...6).map {
+      PianoDiagReportInput(fileName: "ExcUserFault_agent\($0)-2026-12-21-0700.ips",
+                           content: "{\"is_simulated\":1,\"bug_type\":\"309\"}\n" + makeIps(proc: "agent\($0)", type: "EXC_GUARD", signal: "", image: "WebKitLegacy", symbol: "initialize").split(separator: "\n", maxSplits: 1)[1])
+    }
+    let jetsam = PianoDiagReportInput(fileName: "JetsamEvent-2026-12-21-0701.ips", content: """
+      {"bug_type":"298"}
+      {"processes":[{"name":"WindowServer","rpages":9},{"name":"visualintelligenced","rpages":2,"reason":"per-process-limit"}]}
+      """)
+    let mixed = PianoDiagCore.summarizeIpsReports(notes + [jetsam, inputs[12]])
+    check(mixed.titles == ["WeChat · EXC_CRASH SIGABRT", "visualintelligenced · jetsam per-process-limit"], "the crash leads, notes are no crash: \(mixed.titles)")
+    check(mixed.selectedRawFiles.first == "WeChat-2026-12-21-0609.ips", "the crash goes along whole: \(mixed.selectedRawFiles)")
+    check(mixed.summaryText.contains("agent1") && mixed.summaryText.contains("the process went on"), "notes stay readable")
+    check(PianoDiagCore.summarizeIpsReports(notes).titles.isEmpty, "notes alone are no crash")
     let console = PianoLogRecorder.panicReport(fromConsole: "== PANIC of the previous boot, 532 ms after its start ==\npanic(cpu 1 caller 0x1): SMMU fault on CB0\n== end ==\nother\n")
     check(console != nil && PianoDiagCore.summarizeIpsReports([console!]).panicCount == 1, "a panic from the kept console")
     check(PianoLogRecorder.panicReport(fromConsole: "== the previous boot's last lines ==\npanic is only a word\n") == nil, "a console without one")
