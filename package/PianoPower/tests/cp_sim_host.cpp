@@ -319,12 +319,72 @@ static void plant_tests() {
   CHECK(!q.write_violations.empty(), "VAC OVP write recorded");
 }
 
+// Tablet 1's packs and its 6 A source after the handshake.
+static void tablet1(Run &r, double soc, double ocv_add_mv) {
+  Plant &p = r.p;
+  const Sens x{"tablet 1", {}};
+  test_key(p.cfg.host_seed, p.cfg.host_key); p.cfg.host_has_key = true;
+  std::memcpy(p.src.seed, p.cfg.host_seed, 16); std::memcpy(p.src.key, p.cfg.host_key, 32);
+  p.src.mipps = Mipps::ok; p.src.apdo_max_ma = 6000; p.src.apdo_min_mv = 3600;
+  p.cfg.health_policy = false; p.cfg.sys_mw = 4300;
+  p.sense_ohm = 0.0165;
+  for (auto &k : p.pk) {k.soc = soc; k.r_ohm = 0.050; k.ocv_add_mv = ocv_add_mv; k.temp_c = 38;}
+  apply(r, &x);
+}
+
+// Tablet 1 with a Xiaomi charger after the handshake (2027-01-01 11:32:52-11:35:12, 76 to 80 %, cells 4350-4390 mV, 6 A source):
+// the row is 9.04 A and 6.7 A went in, because the buck, at its 4480 mV float by its own terminals, tapered and then ended.
+static void buck_beside_pump() {
+  for (const bool one_float : {true, false}) {
+    Run r;
+    Plant &p = r.p;
+    tablet1(r, 0.765, 160);
+    r.real->rc.one_float = one_float;
+    double ma = 0, buck = 0, pump = 0, lo = 1e9, hi = 0;
+    unsigned n = 0, below = 0, moves = 0;
+    uint32_t icl = 0, top_fv = 0, last_fv = 0;
+    int dir = 0;
+    uint32_t ask = 0;
+    r.events = [&](Run &, uint64_t t) {
+      if (t == 1000) p.attach();
+      top_fv = std::max(top_fv, p.fv_mv); last_fv = p.fv_mv;
+      const uint32_t mv = r.real->st.req_mv;
+      if (t >= 40000 && t < 140000 && mv != ask) {const int d = mv > ask ? 1 : -1; if (dir && d != dir) ++moves; dir = d;}
+      ask = mv;
+      if (t < 40000 || t >= 140000) return;
+      const double i = p.ipk_ma[0] + p.ipk_ma[1];
+      ma += i; buck += p.buck_in_ma; pump += p.cp_ibus_ma; lo = std::min(lo, i); hi = std::max(hi, i); ++n;
+      below += p.buck_in_ma < 1000;
+      icl = p.icl_ma;
+    };
+    const Stats s = r.go(140000);
+    ma /= n; buck /= n; pump /= n;
+    std::printf("  the buck beside the pump, float %u: %4.0f mA into the cells (%.0f to %.0f), pump %4.0f buck %4.0f, %u %% of the time under 1 A, "
+                "%u turns of the request, cells %.0f mV, limit %s%s\n", top_fv, ma, lo, hi, pump, buck, 100 * below / n, moves, p.vnode_mv,
+                piano_cp_limit_name(r.real->st.limit), p.ended ? ", the charger chip ended its share" : "");
+    CHECK(!s.violations, "%s", s.v.empty() ? "" : s.v[0].c_str());
+    CHECK(r.real->st.limit == PIANO_CPS_LIMIT_ROW && r.real->st.ibat_target_ma == 9040, "limit %u target %u", r.real->st.limit, r.real->st.ibat_target_ma);
+    if (one_float) CHECK(top_fv == PIANO_CHG_FV_FULL && p.ended && ma > 5800 && ma < 7300, "the record is not reproduced: %.0f mA", ma);
+    else {
+      CHECK(top_fv == PIANO_CHG_FV_PUMP && !p.ended && !below && icl == 2000, "buck %.0f mA, limit %u", buck, icl);
+      CHECK(ma >= 8100 && hi <= 9300 && hi - lo < 900, "%.0f mA (%.0f to %.0f)", ma, lo, hi);
+      // the share ends with the cells at 4480 mV and with the session: the normal float first thing
+      for (auto &k : p.pk) k.ocv_add_mv += 120;
+      r.events = nullptr;
+      (void)r.go(150000);
+      CHECK(r.real->st.parallel_done && p.fv_mv == PIANO_CHG_FV_FULL && !p.icl_ma, "float %u, buck limit %u, cells %.0f", p.fv_mv, p.icl_ma, p.vnode_mv);
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   unsigned fuzz_n = argc > 1 ? unsigned(std::atoi(argv[1])) : 10000;
   PianoMca codec{};
   piano_mca_init(&codec, 1, 1);  // resolve wire IDs before starting threads
   plant_tests();
   line_bus_tests();
+  buck_beside_pump();
+  if (std::getenv("CPSIM_BESIDE")) return failures != 0;
   const auto list = scenarios();
   unsigned pass = 0;
   const char *only = std::getenv("CPSIM_ONLY");

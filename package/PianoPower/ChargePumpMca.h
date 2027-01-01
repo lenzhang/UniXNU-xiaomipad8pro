@@ -4,6 +4,7 @@
 
 #include "ChargeContract.h"
 #include "ChargePumpSession.h"
+#include "Gauge.h"
 #include "PianoBoardTemps.h"
 #include "PianoMca.h"
 
@@ -23,6 +24,21 @@ struct CpMcaObservation {
     const uint32_t maxAge = board.period_ms >= 1000u && board.period_ms <= 10000u ?
                             board.period_ms + 2500u : 1500u;
     return uint64_t(board.age_ms[i]) + boardAge <= maxAge;
+  }
+  // This pass's own gauge pair replaces the policy's, which is up to one 5 s codec cycle old. The higher of the two was used for the
+  // cells until 2027-01-01: near full every step down was followed by more for the seconds the old reading lived, 260 to 280 mV off
+  // the request where one step of 75 mV was due (W-526). The Linux port reads the cells once per pass.
+  static void packs(PianoCpSys &y, const GaugeReading (&p)[2])
+  {
+    const bool b = p[1].voltageMv > p[0].voltageMv, warm = p[1].tempDeciC > p[0].tempDeciC;
+    y.vbat_min_mv = p[!b].voltageMv;
+    y.vbat_max_mv = p[b].voltageMv;
+    y.pack_temps_valid = 1;
+    for (unsigned i = 0; i < 2; ++i) y.pack_dc[i] = p[i].tempDeciC;
+    y.ibat_a_ma = p[0].currentMa;
+    y.ibat_b_ma = p[1].currentMa;
+    y.t_cool_dc = p[!warm].tempDeciC;
+    y.t_warm_dc = p[warm].tempDeciC;
   }
   uint32_t cycle = 0, link = 0;
   uint32_t pdo[7][3] = {};

@@ -20,6 +20,7 @@ struct PumpStatus {
   const char *rung;                // the buck's path name while the pump does not hold the source
   int battMa, cellMaxMv, cellMinMv, battWarmDc, connDc, skinDc;
   int buckMa;                      // the buck's own share of the bus while the pump runs
+  int chgrState;                   // the charger chip's state (0x2001: 3 full-on, 4 taper, 5 ended; -1 not read)
 };
 
 // buf is always terminated; the text never exceeds cap - 1 characters.
@@ -38,6 +39,7 @@ inline void pumpStatusText(char *buf, size_t cap, const PumpStatus &v, const Pia
       v.authenticated ? "yes" : "no", owns ? "pump" : v.rung);
   put(" ask=%umV/%umA bus=%dmV/%dmA buck=%dmA", s.req_mv, s.req_ma, adc ? d.adc.vbus_mv : y.vbus_mv, adc ? d.adc.ibus_ma : 0,
       v.buckMa);
+  if (owns) put(" want=%umA/%umA by=%s chgr=%d", s.ibat_target_ma, s.ibus_target_ma, piano_cp_limit_name(s.limit), v.chgrState);
   put(" batt=%dmA cell=%d-%dmV tbat=%d tconn=%d tskin=%d tdie=%d", v.battMa, v.cellMinMv, v.cellMaxMv, v.battWarmDc, v.connDc,
       v.skinDc, adc ? d.adc.tdie_dc : 0);
   put(" sessions=%u carried=%u errors=%u last=%s exits=", s.sessions, s.carried, s.total_errors, piano_cp_exit_name(s.exit_reason));

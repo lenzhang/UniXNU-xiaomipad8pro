@@ -25,6 +25,7 @@ struct Adapter {
   uint32_t failWrite = 0, failRead = 0;   // this property is answered with an error
   uint32_t clearErrors = 0;    // 0x21002 = 0 fails this often
   uint32_t ignores9 = 0;       // the 9 V request is taken and nothing follows
+  uint32_t idleFor = 0;        // the charger chip's state still reads 7 (idle) this long after the plug, as before it
   uint32_t latency = 120;      // ms from a command to its answer
   // what happened
   uint32_t verify = 0, verified = 0, pending = 0, state = 0, exchanges = 0, reset = 0, asked9 = 0;
@@ -113,6 +114,10 @@ struct Plug : Bench {
       if (write || !dip || !gA.verify) return false;
       dip = false;
       put32(out, 3600000);
+      return true;
+    case PIANO_MCA_STATUS:
+      if (write || gNow >= at + gA.idleFor) return false;
+      put32(out, 7);
       return true;
     case 0x21012: put32(out, gA.state); return true;
     case 0x21003: put32(out, gA.version); return true;
@@ -321,6 +326,39 @@ void recovers()
   }
 }
 
+// The charger chip's state is the one from before the plug for the first readings (tablet 1, 2027-01-01 11:32:42: "charging restart 1
+// of 3" 0.3 s after the plug). Charging was off for 6 s, which held the pump's gate at "safety" after the exchange, so 9 V was asked and
+// taken back. Idle that stays is still restarted.
+void idle()
+{
+  for (const uint32_t ms : {600u, 3000u, 8000u}) {
+    gCase = "the charger chip reads idle for " + std::to_string(ms) + " ms after the plug";
+    Adapter a;
+    a.idleFor = ms;
+    Plug b(a);
+    b.plugIn();
+    bool stopped = false;
+    for (unsigned i = 0; i < 2000; ++i) {
+      b.go(10);
+      PianoCpSys y{};
+      piano_charge_cp_sys(&b.p.fLink.cfg, &b.p.fLink.in, &b.p.fLink.st, &y);
+      if (b.end && !b.nine) stopped |= y.safety_stop != 0;       // the pump's start from 5 V, between the exchange and the 9 V
+    }
+    unsigned off = 0;
+    for (const auto &w : gFw.writes) off += w.at >= b.at && w.property == PIANO_MCA_CHARGE_ENABLE && !w.value;
+    CHECK(!off && !stopped && !b.p.fLink.st.kick_count && gA.verified == 1 && b.nine);
+  }
+  gCase = "the charger chip stays idle";
+  Adapter a;
+  a.idleFor = 10000000;
+  Plug b(a);
+  b.plugIn();
+  b.go(40000);
+  uint64_t first = 0;
+  for (const auto &w : gFw.writes) if (!first && w.at >= b.at && w.property == PIANO_MCA_CHARGE_ENABLE && !w.value) first = w.at;
+  CHECK(first >= b.at + PIANO_CHG_PMIC_IDLE_MS && first <= b.at + 20000);
+}
+
 // Pure helpers.
 void table()
 {
@@ -336,7 +374,7 @@ void table()
 int main(int argc, char **argv)
 {
   testKeys();
-  const struct {const char *name; void (*run)();} cases[] = {{"passes", passes}, {"fails", fails}, {"recovers", recovers}, {"table", table}};
+  const struct {const char *name; void (*run)();} cases[] = {{"passes", passes}, {"fails", fails}, {"recovers", recovers}, {"idle", idle}, {"table", table}};
   bool ran = false;
   for (const auto &c : cases) {
     if (argc > 1 && std::strcmp(argv[1], c.name)) continue;

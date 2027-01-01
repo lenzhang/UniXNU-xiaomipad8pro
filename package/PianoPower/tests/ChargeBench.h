@@ -94,7 +94,8 @@ struct Bench {
   bool connected = true, fwReady = true, ignoreFixed5 = false, cpOff = true, packsFresh = true;
   bool hub = false, provider = false, sleeping = false;
   bool pumpOwns = false, pumpReserve = false, pumpFirst = false;   // the pump session's side of PianoPower's LinkView
-  uint16_t pumpIclMa = 0, pumpFccMa = 0;
+  uint16_t pumpIclMa = 0, pumpFccMa = 0, pumpFvMv = 0;
+  uint32_t fvCeil = 9999;               // the firmware answers a higher float and holds this one
   uint32_t wakes = 0;
   int measuredIbusMa = 0, hwAicl = -1;
   unsigned overridePpsMa = 0, overridePpsMv = 0;
@@ -127,7 +128,7 @@ struct Bench {
     auto put = [&](int field, int32_t value) {m.valid |= 1u << field; m.value[field] = value;};
     put(McaBusVoltage, int32_t(bus * 1000)); put(McaBusCurrent, measuredIbusMa * 1000);
     put(McaType, ch.type); put(McaIcl, int32_t(icl)); put(McaChargeEnable, int32_t(enable));
-    put(McaTermVolt, int32_t(2 * fv - 3600)); put(McaVerify, 0); put(McaTbat, packs[0].tempDeciC / 10);
+    put(McaTermVolt, int32_t(2 * std::min(fv, fvCeil) - 3600)); put(McaVerify, 0); put(McaTbat, packs[0].tempDeciC / 10);
     put(McaPdState, fwReady && ch.pd ? 2 : 1); put(McaLpd, 0);
     if (hwAicl >= 0) put(McaAiclEnable, hwAicl);
     if (opt.installed && fwReady && ch.pd) {   // ChargeLink also reads the cycle's own 0x21011 list, as on the tablet
@@ -139,7 +140,7 @@ struct Bench {
     v.packs = packs; v.packsFresh = packsFresh; v.packsMs = now; v.board = &board; v.skin = &skin;
     if (opt.installed) v.port = &port;
     m.cp_buck_owned = pumpOwns;
-    v.cpBuckOwned = pumpOwns; v.cpBuckIclMa = pumpIclMa; v.cpBuckFccMa = pumpFccMa; v.cpReserve = pumpReserve; v.cpFirst = pumpFirst;
+    v.cpBuckOwned = pumpOwns; v.cpBuckIclMa = pumpIclMa; v.cpBuckFccMa = pumpFccMa; v.cpBuckFvMv = pumpFvMv; v.cpReserve = pumpReserve; v.cpFirst = pumpFirst;
     return v;
   }
   bool raise(const PianoChargeWrite &w) const {
@@ -196,6 +197,7 @@ struct Bench {
       }
       if (w.property != mute) piano_charge_ack(&link.st, w.property, w.value, 0);
     }
+    CHECK(fv != PIANO_CHG_FV_PUMP || refuse.count(key(PIANO_CHG_FV, PIANO_CHG_FV_FULL)) || (pumpOwns && pumpFvMv == PIANO_CHG_FV_PUMP && icl));
     if (ch.sagsTo && bus > 8000 && icl > ch.sagsAbove) bus = ch.sagsTo;   // a source that cannot hold what it lists
     if (opt.installed) {CHECK(icl <= 3000 && fcc <= 4000 && (bus < 6000 || opt.caps)); return;}   // the 9 V rows' bounds
     if (bus < 6000) CHECK(icl <= 3000 && fcc <= std::max(3000u, icl));

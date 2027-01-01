@@ -3,6 +3,7 @@
 // authenticated adapter, every gate, every exit (the pump off first, the source handed back only once CHG_EN reads clear), what is
 // tried again and what waits for a replug, the temperature and voltage stops, the taper, a replug in every state, the sleep
 // handover, the hand-back through the strict buck session's barrier, and the status line.
+#include "ChargePumpMca.h"
 #include "ChargePumpSession.h"
 #include "ChargePumpStatus.h"
 #include <algorithm>
@@ -719,7 +720,7 @@ static void packShare() {
     b.tick();
     CHECK(b.handbacks == 1 && !b.handbackWhileOn && !b.p.sleep_ready);
     b.ticks(600);   // past its slot: a slot is not spent on a gate that is closed
-    CHECK(b.s.sessions == 1 && b.s.gate == PIANO_CPS_GATE_GAUGES && !b.s.route.recovery);
+    CHECK(b.s.sessions == 1 && b.s.gate == PIANO_CPS_GATE_GAUGES && !b.s.route.reserved && !b.s.route.attempts);
     b.pumpObeys = true;
     b.y.cells_valid = 1;
     b.fault = nullptr;
@@ -826,9 +827,67 @@ static void requestsBounded() {
   CHECK(held || b.s.state != PIANO_CPS_CC);
 }
 
+// The cells near the last row: this pass's pair decides, not the policy's reading of up to 5 s ago (W-526 table 3 row 8). The cells
+// came back under the limit, and the older reading alone kept the request going down.
+static void freshCells() {
+  uint32_t cut[2] = {};
+  for (const bool old : {true, false}) {
+    Bench b;
+    b.y.vbat_max_mv = 4500; b.y.vbat_min_mv = 4495;
+    CHECK(b.toCC());
+    b.ticks(50);
+    const uint32_t at = b.s.req_mv;
+    pianopower::GaugeReading now[2];
+    for (auto &g : now) {g.ok = true; g.tempDeciC = 300;}
+    now[0].voltageMv = 4528; now[1].voltageMv = 4532; now[1].tempDeciC = 310;
+    b.fault = [&](Bench &x) {
+      for (auto &g : now) g.currentMa = 1900;
+      PianoCpSys &y = x.y;
+      y.vbat_max_mv = 4548;                              // piano_charge_cp_sys: the policy's
+      pianopower::CpMcaObservation::packs(y, now);
+      CHECK(y.vbat_max_mv == 4532 && y.vbat_min_mv == 4528 && y.t_warm_dc == 310 && y.t_cool_dc == 300 && y.ibat_a_ma == 1900);
+      if (old) y.vbat_max_mv = 4548;
+    };
+    b.ticks(50);
+    CHECK(b.s.state == PIANO_CPS_CC || b.s.state == PIANO_CPS_CV);
+    cut[old] = at - std::min(at, b.s.req_mv);
+  }
+  std::printf("  near full for 5 s: the request goes down %u mV; with the old reading %u mV\n", cut[0], cut[1]);
+  CHECK(cut[0] <= 20 && cut[1] >= 200);
+}
+
+// Which limit is in force, by name, and the buck's float: only in the fast rows and only with the buck's share.
+static void limits() {
+  struct Row {const char *name; void (*f)(Bench &);};
+  static const Row rows[] = {
+    {"row", [](Bench &b) {b.y.vbat_max_mv = 4380; b.y.vbat_min_mv = 4375;}},
+    {"skin", [](Bench &b) {b.y.t_skin_dc = 430;}},
+    {"third", [](Bench &b) {unverified(b);}},
+  };
+  for (const auto &row : rows) {
+    Bench b;
+    row.f(b);
+    CHECK(b.toCC());
+    b.ticks(100);
+    const bool same = !std::strcmp(piano_cp_limit_name(b.s.limit), row.name);
+    if (!same) std::printf("  limit %s, expected %s\n", piano_cp_limit_name(b.s.limit), row.name);
+    CHECK(same);
+    CHECK(b.p.out.buck_fv_mv == (b.s.buck_step ? PIANO_CHG_FV_PUMP : 0u));
+  }
+  Bench b;
+  b.tick();
+  CHECK(!b.p.out.buck_fv_mv);
+  CHECK(b.toCC());
+  b.ticks(100);
+  CHECK(b.s.buck_step && b.p.out.buck_fv_mv == PIANO_CHG_FV_PUMP);
+  b.y.t_cool_dc = 140; b.ticks(20);                      // the cool row: the normal float, with or without the share
+  CHECK(b.s.state == PIANO_CPS_CC && !b.p.out.buck_fv_mv);
+  CHECK(!std::strcmp(piano_cp_limit_name(PIANO_CPS_LIMITS), "?") && !std::strcmp(piano_cp_limit_name(-1), "?"));
+}
+
 static void statusLine() {
   Bench b;
-  pianopower::PumpStatus v{"PPS", true, "9 V", 600, 3900, 3890, 260, 300, 310, 0};
+  pianopower::PumpStatus v{"PPS", true, "9 V", 600, 3900, 3890, 260, 300, 310, 0, 3};
   char text[704];
   b.tick();
   pianopower::pumpStatusText(text, sizeof text, v, b.s, b.p, b.y, b.d);
@@ -841,9 +900,19 @@ static void statusLine() {
   char ask[48];
   std::snprintf(ask, sizeof ask, " ask=%umV/%umA bus=%dmV/%dmA", b.s.req_mv, b.s.req_ma, b.d.adc.vbus_mv, b.d.adc.ibus_ma);
   CHECK(std::strstr(text, ask));
+  // what the session wants, what sets it, and the charger chip's state: 6.7 A went in on tablet 1 and no line said why (W-525)
+  std::snprintf(ask, sizeof ask, " want=%umA/%umA by=source chgr=3 batt=", b.s.ibat_target_ma, b.s.ibus_target_ma);
+  CHECK(std::strstr(text, ask));
   b.y.t_warm_dc = 550; b.ticks(10); b.s.exits[PIANO_CPS_EXIT_STALL] = 2;
   pianopower::pumpStatusText(text, sizeof text, v, b.s, b.p, b.y, b.d);
   CHECK(std::strstr(text, "last=tbat exits=tbat:1,stall:2"));
+  {   // ... while it holds the source, with every reason once: the longest line a tablet can show
+    Bench c;
+    CHECK(c.toCC());
+    for (auto &n : c.s.exits) n = 99;
+    pianopower::pumpStatusText(text, sizeof text, v, c.s, c.p, c.y, c.d);
+    CHECK(std::strlen(text) < sizeof text - 1 && std::strstr(text, " by=") && std::strstr(text, "cell-low:99"));
+  }
   // every reason at its widest fits what PianoPower gives it, and a short buffer is cut, not overrun
   for (auto &n : b.s.exits) n = 65535;
   pianopower::pumpStatusText(text, sizeof text, v, b.s, b.p, b.y, b.d);
@@ -1071,6 +1140,8 @@ int main() {
   allowlist();
   sleepHandover();
   requestsBounded();
+  freshCells();
+  limits();
   statusLine();
   buckHandback();
   glue();

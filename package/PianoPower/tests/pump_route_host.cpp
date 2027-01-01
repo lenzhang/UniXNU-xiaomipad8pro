@@ -27,6 +27,7 @@ struct Rig : Bench {
   int32_t lossMv = 60, stuckMv = 0, sourceMa = 6000, warmDc = 300, coolDc = 300, connDc = 300, cellMv = 3900, socPct = 40;
   uint32_t wordMv = 0, wordMa = 0, attach = 1, taken = 0;
   uint64_t ackMs = 0, stopMs = 0, attachedAt = 0, askedMs = 0, buckAt = 0;
+  bool share = false;                                 // the buck's own current is read: it may charge beside the pump
   bool pending = false, wantBuck = false, rootReserve = false;
   unsigned starts = 0, enables = 0, handbacks = 0;
   uint64_t startedAt = 0, endedAt = 0;
@@ -84,6 +85,7 @@ struct Rig : Bench {
     y.cells_valid = y.gauges_valid = 1; y.conn_valid = 1; y.t_conn_dc = connDc;
     y.buck_icl_set_ma = link.st.icl_set; y.buck_fcc_set_ma = link.st.fcc_set; y.buck_readback = link.st.icl_set == icl;
     y.volt_pending |= pending;
+    y.ffc_eligible |= share; y.buck_ibus_valid = share; y.buck_ibus_ma = share ? int32_t(icl) : 0;
     CpMcaObservation o;
     o.link = 1; o.attachMs = link.st.attach_ms; o.sampledMs = o.busMs = now; o.busMv = busNow(); o.verified = o.ready = plugged && ch.pd;
     o.count = o.ready ? ch.n : 0;
@@ -94,7 +96,7 @@ struct Rig : Bench {
     y.pps_taken_word = taken; y.pps_ack_ms = ackMs; y.pps_bus_ms = now > ackMs ? now : 0;
     if (fault) fault(*this);
     const bool owned = p.owns_volt, reserved = p.reserve;
-    const uint32_t icl0 = p.out.buck_icl_ma, fcc0 = p.out.buck_fcc_ma;
+    const uint32_t icl0 = p.out.buck_icl_ma, fcc0 = p.out.buck_fcc_ma, fv0 = p.out.buck_fv_mv;
     // the pump goes before the buck's 9 V: gCpFirst and policyView()'s settle
     pumpFirst = (link.st.hv == PIANO_CHG_HV_OFF && piano_cp_goes_first(piano_cp_start_gate(&y, &d, &s), now - attachedAt)) ||
                 (s.state == PIANO_CPS_IDLE && !piano_cp_waits(&s) && now < s.awake_since_ms + PIANO_CPS_WAKE_SETTLE_MS);
@@ -128,10 +130,13 @@ struct Rig : Bench {
       wordMv = wordMa = taken = 0; ackMs = 0;
     }
     pumpOwns = (p.out.req_valid & PIANO_CP_REQ_BUCK) != 0;
-    pumpIclMa = uint16_t(p.out.buck_icl_ma); pumpFccMa = uint16_t(p.out.buck_fcc_ma);
+    pumpIclMa = uint16_t(p.out.buck_icl_ma); pumpFccMa = uint16_t(p.out.buck_fcc_ma); pumpFvMv = uint16_t(p.out.buck_fv_mv);
     pumpReserve = p.reserve;
     cpOff = !p.owns_volt && !p.handback && !d.switching && d.stop_proven;
-    wantBuck |= owned != bool(p.owns_volt) || p.handback || reserved != bool(p.reserve) || icl0 != p.out.buck_icl_ma || fcc0 != p.out.buck_fcc_ma;
+    wantBuck |= owned != bool(p.owns_volt) || p.handback || reserved != bool(p.reserve) || icl0 != p.out.buck_icl_ma || fcc0 != p.out.buck_fcc_ma || fv0 != p.out.buck_fv_mv;
+  }
+  size_t floats(uint32_t mv) const {
+    return size_t(std::count_if(writes.begin(), writes.end(), [&](const PianoChargeWrite &w) {return w.property == PIANO_CHG_FV && w.value == mv;}));
   }
   void limits() {
     CHECK(d.adc.ibus_ma < int32_t(PIANO_CP_BUSOCP_MAX_MA));
@@ -214,6 +219,89 @@ static void droop() {
     if (how == 2) CHECK(r.count(PIANO_CHG_PPS, from) >= 1 && r.count(PIANO_CHG_PD_FIXED, from) == 1 && !r.barrierFails);
     r.run(70000);
     CHECK(r.s.state == PIANO_CPS_CC && r.starts == 4 && !r.s.route.quick);   // a steady minute starts the quick tries over
+  }
+}
+
+// A charger that carries the pump and drops its bus 4 s later, every time. And one that carried it and then fails try after try (W-526
+// table 3 row 6: 30, 120, 480 s of 9 V between them): eight tries 30 s apart, then every 480 s; one that carries starts over.
+static void droopsForever() {
+  scene = "a charger that drops again and again";
+  Rig r(xiaomi67());
+  uint64_t lost = 0, longest = 0;
+  for (unsigned n = 1; n <= 12; ++n) {
+    CHECK(r.toCC(60000) && r.starts == n);
+    if (lost) longest = std::max(longest, r.startedAt - lost);
+    r.run(4000);
+    r.dropped = true; r.step(); r.dropped = false;
+    lost = r.now;
+    CHECK(r.idle());
+  }
+  CHECK(longest >= 20000 && longest <= 36000);
+  scene = "a charger that delivered, then fails";
+  Rig f(xiaomi67());
+  CHECK(f.toCC());
+  f.run(70000);
+  f.pumpEnables = false;
+  f.dropped = true; f.step(); f.dropped = false;
+  std::vector<uint64_t> at;
+  unsigned seen = f.starts;
+  for (const uint64_t end = f.now + 1500000; f.now < end;) {
+    f.step();
+    if (f.starts != seen) {seen = f.starts; at.push_back(f.now);}
+  }
+  CHECK(at.size() >= 11);
+  for (size_t i = 1; i < at.size(); ++i) CHECK(i < 10 ? at[i] - at[i - 1] <= 48000 : at[i] - at[i - 1] >= 440000);
+  f.pumpEnables = true;
+  CHECK(f.toCC(600000));
+}
+
+// The buck's float beside the pump (tablet 1, 2027-01-01: at 4480 the charger chip ended its share with the cells at 4350 to 4390 mV).
+// 4650 only while the pump's fast rows plan that share; the normal float is back with the end of the share, of the session, of the row.
+static void sharedFloat() {
+  const auto shared = [](Rig &r) {
+    r.share = true;
+    CHECK(r.toCC() && r.until([&] {return r.pumpIclMa >= 500 && r.fv == PIANO_CHG_FV_PUMP;}, 20000));
+    CHECK(r.link.plan.fv_why == PIANO_CHG_FV_WHY_PUMP && r.floats(PIANO_CHG_FV_PUMP) == 1);
+  };
+  scene = "the buck's float beside the pump";
+  {
+    Rig r(xiaomi67());
+    r.fvCeil = 4590;                                     // what the Linux port read back
+    shared(r);
+    r.run(60000);
+    CHECK(r.fv == PIANO_CHG_FV_PUMP && r.floats(PIANO_CHG_FV_PUMP) == 1);          // taken once, not sent again
+    r.cellMv = 4480; r.run(3000);
+    CHECK(r.s.parallel_done && r.fv == PIANO_CHG_FV_FULL && !r.icl && r.s.state == PIANO_CPS_CC);
+  }
+  for (const int how : {0, 1, 2, 3, 4}) {
+    Rig r(xiaomi67());
+    shared(r);
+    if (how == 0) {r.sleeping = true; r.step(); r.run(8000);}
+    if (how == 1) {r.link.cfg.pause = 1; r.wantBuck = true; r.run(3000);}
+    if (how == 2) {r.dropped = true; r.step(); r.dropped = false; CHECK(r.until([&] {return r.s.state == PIANO_CPS_STOPPING || r.s.state == PIANO_CPS_IDLE;}, 2000)); r.run(1100);}
+    if (how == 3) {r.warmDc = 485; r.run(3000);}
+    if (how == 4) {r.coolDc = 140; r.run(3000);}
+    CHECK(r.fv != PIANO_CHG_FV_PUMP && r.fv <= (how == 4 ? PIANO_CHG_FV_COLD : PIANO_CHG_FV_FULL));
+    CHECK(how != 3 || r.fv == PIANO_CHG_FV_HOT);
+  }
+  {
+    scene = "the raised float refused";
+    Rig r(xiaomi67());
+    r.share = true;
+    r.refuse.insert(key(PIANO_CHG_FV, PIANO_CHG_FV_PUMP));
+    CHECK(r.toCC());
+    r.run(60000);
+    CHECK(r.s.state == PIANO_CPS_CC && r.fv == PIANO_CHG_FV_FULL && r.icl >= 500 && r.d.switching && r.starts == 1);
+    std::printf("  the raised float refused: asked %zu times in a minute\n", r.floats(PIANO_CHG_FV_PUMP));
+  }
+  {
+    scene = "another maker's charger";                  // no share beside the pump, no raised float
+    Rig r(xiaomi67());
+    r.share = true;
+    r.fault = [](Rig &x) {x.d.mipps_verified = x.d.post_start_verified = 0; x.y.pd_authenticated = 0; x.y.pd_auth_failed = 1;};
+    CHECK(r.toCC());
+    r.run(60000);
+    CHECK(!r.floats(PIANO_CHG_FV_PUMP));
   }
 }
 
@@ -429,6 +517,8 @@ static void lid() {
 
 int main() {
   droop();
+  droopsForever();
+  sharedFloat();
   unplug();
   warm();
   recharge();

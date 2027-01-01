@@ -146,6 +146,7 @@ struct piano_cp_out {
     uint32_t req_valid;          /* PIANO_CP_REQ_* */
     uint32_t pps_mv, pps_ma;     /* PPS request word (0x21017) */
     uint32_t buck_icl_ma, buck_fcc_ma;   /* the buck's share while the pump runs (held at 500 in the opening) */
+    uint32_t buck_fv_mv;         /* the buck's float for that share (0: the policy's own) */
 };
 #define PIANO_CP_REQ_PPS  1u
 #define PIANO_CP_REQ_BUCK 2u

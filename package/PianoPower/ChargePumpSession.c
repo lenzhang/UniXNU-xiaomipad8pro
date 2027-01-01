@@ -113,6 +113,9 @@ static const char *const kExits[PIANO_CPS_EXIT_REASONS] = {
     "source-lost", "entry-exhausted", "cell-low"};
 const char *piano_cp_exit_name(int reason) {return reason >= 0 && reason < PIANO_CPS_EXIT_REASONS ? kExits[reason] : "?";}
 
+static const char *const kLimits[PIANO_CPS_LIMITS] = {"none", "row", "source", "skin", "pack-temp", "pack", "third"};
+const char *piano_cp_limit_name(int limit) {return limit >= 0 && limit < PIANO_CPS_LIMITS ? kLimits[limit] : "?";}
+
 static const char *const kGates[PIANO_CPS_GATES] = {
     "open", "running", "latched", "retry", "pump", "detached", "settle", "loan", "health", "safety", "auth", "source", "pending",
     "gauges", "soc", "cell-volts", "battery-temp", "connector", "die-temp", "cell-current", "target",
@@ -176,6 +179,13 @@ static int32_t cell_fv_mv(const PianoCpState *s)
     return s->curve.profile == PIANO_CHG_CP_FFC ? 4550 : 4480;
 }
 
+static void limited(PianoCpState *s, uint32_t *target, uint32_t limit, uint8_t why)
+{
+    if (limit >= *target) return;
+    *target = limit;
+    s->limit = why;
+}
+
 uint32_t piano_cp_ibat_target(const PianoCpSys *sys, const struct piano_cp_in *drv, PianoCpState *s,
                               int run, uint32_t vbus_mv)
 {
@@ -191,17 +201,21 @@ uint32_t piano_cp_ibat_target(const PianoCpSys *sys, const struct piano_cp_in *d
     ci.cell_ma_max = iabs(sys->ibat_a_ma) > iabs(sys->ibat_b_ma) ? sys->ibat_a_ma : sys->ibat_b_ma;
     ci.apdo_ma = source_ibus_budget(sys, drv, vbus_mv);
     ci.vbus_mv = vbus_mv;
-    uint32_t target = umin(piano_charge_cp_ibat_ma(&ci, &s->curve), thermal_limit(sys, s));
+    uint32_t target = piano_charge_cp_ibat_ma(&ci, &s->curve);
+    s->limit = target && target >= 2 * ci.apdo_ma ? PIANO_CPS_LIMIT_SOURCE : PIANO_CPS_LIMIT_ROW;
+    limited(s, &target, thermal_limit(sys, s), PIANO_CPS_LIMIT_SKIN);
     /* J15-18. Project each pack's own JEITA current through its measured
      * share. The absolute per-cell hardware guard remains independent. */
     if (sys->pack_temps_valid && ci.ibat_ma > 0) {
         for (int i = 0; i < 2; ++i) {
             const int32_t dc = sys->pack_dc[i], ma = i ? sys->ibat_b_ma : sys->ibat_a_ma;
             const uint32_t limit = dc < 130 || dc >= 480 ? 2260 : dc < 180 ? 3616 : PIANO_CPS_CELL_OCP_MA;
-            if (ma > 0) target = umin(target, limit * (uint32_t)ci.ibat_ma / (uint32_t)ma);
+            if (ma > 0) limited(s, &target, limit * (uint32_t)ci.ibat_ma / (uint32_t)ma,
+                                limit == PIANO_CPS_CELL_OCP_MA ? PIANO_CPS_LIMIT_PACK : PIANO_CPS_LIMIT_PACK_TEMP);
         }
     }
-    return drv->mipps_verified ? target : umin(target, PIANO_CP_THIRD_IBAT_MA);
+    if (!drv->mipps_verified) limited(s, &target, PIANO_CP_THIRD_IBAT_MA, PIANO_CPS_LIMIT_THIRD);
+    return target;
 }
 
 int piano_cp_write_allowed(uint32_t property, uint32_t value, uint8_t bytes)
@@ -686,7 +700,7 @@ static int regulate(Ctx *x, int cv)
     const struct piano_cp_in *d = x->drv;
     derate(x);
     uint32_t target = piano_cp_ibat_target(y, d, s, 1, s->req_mv);
-    target = umin(target, pack_budget(y));
+    limited(s, &target, pack_budget(y), PIANO_CPS_LIMIT_PACK);
     int last;
     const int32_t row = piano_charge_cp_cv(&s->curve, &last);
     const int32_t room = (last ? cv_mv(s) : row) - y->vbat_max_mv;
@@ -1059,6 +1073,8 @@ held:
         const unsigned gear = s->state == PIANO_CPS_CC ? s->buck_step : 0;
         p->out.buck_icl_ma = s->state == PIANO_CPS_STOPPING ? stop_buck_icl(s, now) : kBuckIcl[gear];
         p->out.buck_fcc_ma = kBuckFcc[gear];
+        /* its share runs to cells at 4480 mV (parallel_done), above what the normal float lets through at this current */
+        if (gear && s->curve.profile == PIANO_CHG_CP_FFC) p->out.buck_fv_mv = PIANO_CHG_FV_PUMP;
     }
     if (!p->ibat_target_ma) {p->ibat_target_ma = s->ibat_target_ma; p->ibus_target_ma = s->ibus_target_ma;}
     p->exit_reason = s->exit_reason;

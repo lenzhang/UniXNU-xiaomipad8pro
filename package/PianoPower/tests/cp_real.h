@@ -20,6 +20,7 @@ struct RealCfg {
   uint32_t step_latency_ms = 60;  // a PPS word taken this long after it is planned
   bool invert_sign = false;       // the packs' current sign inverted (+ = discharging) in the system view
   bool mipps = true;
+  bool one_float = false;         // the buck beside the pump at its normal float (the code of 2027-01-01)
 };
 
 struct RealController final : Controller {
@@ -211,7 +212,11 @@ struct RealController final : Controller {
       if (!piano_cp_write_allowed(prop::PPS_WORD, plan.pps_word, 4)) ++refused_writes;
       else q.push_back({now + rc.step_latency_ms, prop::PPS_WORD, plan.pps_word});
     }
-    if (plan.out.req_valid & PIANO_CP_REQ_BUCK) {fw.set(prop::ICL, plan.out.buck_icl_ma); fw.set(prop::FCC, plan.out.buck_fcc_ma);}
+    if (plan.out.req_valid & PIANO_CP_REQ_BUCK) {
+      fw.set(prop::ICL, plan.out.buck_icl_ma); fw.set(prop::FCC, plan.out.buck_fcc_ma);
+      const uint32_t own = p.sense_ohm > 0 ? PIANO_CHG_FV_FULL : 4400, fv = plan.out.buck_fv_mv && !rc.one_float ? plan.out.buck_fv_mv : own;
+      if (p.fv_mv != fv) fw.set(prop::FV, fv);   // ChargePolicy's plan_fv
+    }
     if (plan.handback && in.stop_proven) drv.idleAdc(bus);
     if (plan.handback) {   // the buck session takes the source back to vSafe5V through its barrier
       fw.set(prop::ICL, 500); fw.set(prop::FCC, 500);

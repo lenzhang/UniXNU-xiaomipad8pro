@@ -419,7 +419,8 @@ int piano_charge_write_allowed(const PianoChargeConfig *c, uint32_t property, ui
                               (c->full_charge && !c->strict_contract && (value == PIANO_CHG_FV_FULL || value == PIANO_CHG_FV_HOT)) ||
                               (warm_float(c) && value == PIANO_CHG_FV_HOT) ||
                               (c->stock_table && value == PIANO_CHG_FV_COLD) ||
-                              (piano_charge_pd_buck(c) && value == PIANO_CHG_FV_FULL));
+                              (piano_charge_pd_buck(c) && value == PIANO_CHG_FV_FULL) ||
+                              (piano_charge_pump(c) && value == PIANO_CHG_FV_PUMP));
     case PIANO_CHG_PD_FIXED: return bytes == 4 && (value == 5000 || (c->hv && value == HV_MV));
     case PIANO_CHG_QC_VOLT: return bytes == 4 && (c->qc3 || (c->qc && c->strict_contract)) && (value == 5000 || value == HV_MV);
     case PIANO_CHG_PPS: {
@@ -1985,12 +1986,33 @@ static int direct_supply(const PianoChargeConfig *c, const PianoChargeInput *in,
            !s->fv_hold && !warm_fv_unproved(c, in, s) && input_sound(c, in, s);
 }
 
+static void hold_fv(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p,
+                    uint64_t now, uint32_t target)
+{
+    const int valid = (in->valid & PIANO_CHG_IN_FV) != 0;
+    /* the raised one also as the firmware rounds it (the Linux port saw 4590 read back after 4690) */
+    const int agrees = valid && (in->fv_raw == piano_charge_fv_raw(target) ||
+                                 (target == PIANO_CHG_FV_PUMP && in->fv_raw > piano_charge_fv_raw(PIANO_CHG_FV_COLD)));
+    if (agrees && s->fv_set != target) {
+        /* already in force (the firmware kept it across a wake): nothing to send */
+        s->fv_set = target;
+        if (target != PIANO_CHG_FV_DEFAULT) s->touched |= 1u << PIANO_CHG_S_FV;
+        else s->touched &= (uint8_t)~(1u << PIANO_CHG_S_FV);
+    }
+    if (s->fv_set == target) {
+        if (still_taken(s, p, PIANO_CHG_S_FV, valid, agrees)) return;
+        s->fv_set = 0;
+    }
+    plan_write(c, s, p, now, PIANO_CHG_S_FV, PIANO_CHG_FV, target, 4);
+}
+
 static void plan_fv(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p,
                     uint64_t now, const Temps *t)
 {
     uint32_t target = 0;
-    /* Stock's normal float, 4480 mV, on every source and at every voltage, beside the pump too (X: one target for all of them; with the
-     * firmware's 4400 the gauges stay short of Full: 4371 mV rest, 2026-12-07 at 94 %, 2026-12-08 at 89 %). The cells' own
+    /* Stock's normal float, 4480 mV, on every source and at every voltage (X: one target for all of them; with the
+     * firmware's 4400 the gauges stay short of Full: 4371 mV rest, 2026-12-07 at 94 %, 2026-12-08 at 89 %). Only the buck's share
+     * beside the pump in the fast rows has a higher one (PIANO_CHG_FV_PUMP), and only while that share is planned. The cells' own
      * temperature picks the warm and the cold float below; without a fresh gauge reading or a temperature, and with no source, the
      * firmware's own is restored. The first false term is plan.fv_why (the buck-fast line's fv_why).
      * In direct supply the float stays too: with the charge off it is what the buck holds the system at, and at 4400 the fuller cells
@@ -2015,24 +2037,15 @@ static void plan_fv(const PianoChargeConfig *c, const PianoChargeInput *in, Pian
         fv_why = PIANO_CHG_FV_WHY_COLD_FLOAT;
     } else if (!target && ((s->touched & (1u << PIANO_CHG_S_FV)) ||
                            (c->hv_caps && !cp_buck_owns(in) && (in->valid & PIANO_CHG_IN_FV) &&
-                            in->fv_raw == piano_charge_fv_raw(PIANO_CHG_FV_FULL))))
+                            in->fv_raw >= piano_charge_fv_raw(PIANO_CHG_FV_FULL))))
         target = PIANO_CHG_FV_DEFAULT;   /* restore the firmware's float after HV, including across a reset */
+    if (target == PIANO_CHG_FV_FULL && in->cp_buck_owned && in->cp_buck_fv_mv == PIANO_CHG_FV_PUMP) {
+        target = PIANO_CHG_FV_PUMP;
+        fv_why = PIANO_CHG_FV_WHY_PUMP;
+    }
     p->fv_mv = target;
     p->fv_why = fv_why;   /* under a restored 4400: the term that kept the stock float off */
-    if (!target) return;
-    const int valid = (in->valid & PIANO_CHG_IN_FV) != 0;
-    const int agrees = valid && in->fv_raw == piano_charge_fv_raw(target);
-    if (agrees && s->fv_set != target) {
-        /* already in force (the firmware kept it across a wake): nothing to send */
-        s->fv_set = target;
-        if (target != PIANO_CHG_FV_DEFAULT) s->touched |= 1u << PIANO_CHG_S_FV;
-        else s->touched &= (uint8_t)~(1u << PIANO_CHG_S_FV);
-    }
-    if (s->fv_set == target) {
-        if (still_taken(s, p, PIANO_CHG_S_FV, valid, agrees)) return;
-        s->fv_set = 0;
-    }
-    plan_write(c, s, p, now, PIANO_CHG_S_FV, PIANO_CHG_FV, target, 4);
+    if (target) hold_fv(c, in, s, p, now, target);
 }
 
 static void expire_pending(PianoChargeState *s, uint64_t now)
@@ -2500,6 +2513,8 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
          * powers the system at them), the pump is withdrawn by the owner. A detach restores the firmware's own limits as
          * always (detached()); the pause itself lives in the config and survives it. */
         if (!p->own_bus) plan_enable(c, in, s, p, now, 0);
+        /* only the float of the buck's share beside the pump does not stay */
+        if (s->fv_set == PIANO_CHG_FV_PUMP) hold_fv(c, in, s, p, now, PIANO_CHG_FV_FULL);
         p->charge = 0;
         p->icl_ma = s->icl_set ? s->icl_set : PIANO_CHG_ICL_DEFAULT;
         /* The system still draws through the input. A QC source reclassified during the pause carries its own row at the high
@@ -2728,9 +2743,13 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
      * Let the normal return barrier prove 5 V before toggling enable. */
     if ((in->valid & PIANO_CHG_IN_STATUS) && ((in->chgr_status >= 1 && in->chgr_status <= 5) ||
         in->chgr_status == 8)) s->recover_5v = 0;
-    if (c->strict_contract && charge_ok && status_idle(in) && gauge_fresh(in, now) &&
-        (in->valid & PIANO_CHG_IN_ENABLE) && in->enable == 1 && (in->safety & PIANO_CHG_SAFE_CP_OFF))
-        s->recover_5v = 1;
+    /* Idle only counts once it lasts: right after a plug, or an enable, the last reading is still the one from before it. A restart on
+     * that reading turned the charging off for 6 s and cost the pump its start from 5 V (tablet 1, 2027-01-01 11:32:42-49). */
+    const int pmic_idle = c->strict_contract && charge_ok && status_idle(in) && gauge_fresh(in, now) &&
+                          (in->valid & PIANO_CHG_IN_ENABLE) && in->enable == 1 && (in->safety & PIANO_CHG_SAFE_CP_OFF);
+    if (!pmic_idle) s->pmic_idle_ms = 0;
+    else if (!s->pmic_idle_ms || s->pmic_idle_ms < s->attach_ms) s->pmic_idle_ms = now ? now : 1;
+    else if (now >= s->pmic_idle_ms + PIANO_CHG_PMIC_IDLE_MS) s->recover_5v = 1;
     const int allow_hv = input_hv_ok && !s->recover_5v;
     const uint32_t hv_ma = !c->strict_contract ? hv_step(c, in, s, p, now, cls, input_hv_ok) :
                            qc_session(c, s) ? strict_qc(c, in, s, p, &t, now, allow_hv) :
@@ -2990,7 +3009,7 @@ const char *piano_charge_path_name(int path)
 const char *piano_charge_fv_why_name(int why)
 {
     static const char *const names[] = {"NONE", "FULL", "NO_PD_BUCK", "NO_CHARGE", "NO_BUS", "SLEEPING", "GAUGE_STALE",
-                                        "TEMP_INVALID", "TERM_HOT", "FULL_PATH", "WARM_FLOAT", "COLD_FLOAT"};
+                                        "TEMP_INVALID", "TERM_HOT", "FULL_PATH", "WARM_FLOAT", "COLD_FLOAT", "PUMP"};
     _Static_assert(sizeof names / sizeof *names == PIANO_CHG_FV_WHY_COUNT, "one buck-fast fv_why name per PIANO_CHG_FV_WHY_*");
     return why >= 0 && why < PIANO_CHG_FV_WHY_COUNT ? names[why] : "?";
 }

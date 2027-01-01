@@ -91,7 +91,12 @@ enum {
 #define PIANO_CHG_FV_DEFAULT 4400u    /* the firmware's own float voltage (reads 5200) */
 #define PIANO_CHG_FV_FULL 4480u       /* stock normal float voltage */
 #define PIANO_CHG_FV_HOT 4060u        /* from 48 degC */
-#define PIANO_CHG_FV_FFC 4540u        /* fast-charge float, only within a direct-charging session (not planned by decide) */
+/* The buck's float while it charges beside the pump in the fast rows: stock's quickchg single_cp_pmic (X2761-2769; stock adds 40-45
+ * to it, which the buck's share, over at 4480 mV per cell, does not need). The buck measures the voltage at its own terminals,
+ * which is the cells' plus 14-17 mOhm x the whole battery current: at 7 A and 4480 it tapers from cells at 4350 mV and then ends
+ * its share altogether (tablet 1, 2027-01-01 11:33: charger state 4, then 5). The cells' own ceilings are the gauges' as before. */
+#define PIANO_CHG_FV_PUMP 4650u
+#define PIANO_CHG_PMIC_IDLE_MS 10000u   /* ... idle this long with charging on: stuck, restarted */
 
 typedef struct {
     uint8_t writes;        /* 0: plan nothing (piano-power-write=0); the 5 V decisions are still made, for the log (9 V never) */
@@ -217,6 +222,7 @@ typedef struct {
     uint8_t cp_reserve;     /* a pump retry is due: a 9 V taken from the firmware's list goes back to 5 V for it, and no 9 V is asked */
     uint8_t cp_buck_owned;
     uint16_t cp_buck_icl_ma, cp_buck_fcc_ma; /* charge pump's reduced-current request while it owns the source */
+    uint16_t cp_buck_fv_mv; /* the float for the buck's share beside it (0: this policy's own) */
     /* the charger firmware (PianoMca's last cycle) */
     int32_t bus_mv;         /* 0x20002 / 1000 */
     int32_t ibus_ma;        /* 0x20004 / 1000 (PIANO_CHG_IN_IBUS; it reads 0 once the firmware considers charging done) */
@@ -374,6 +380,7 @@ typedef struct {
     /* the charging restart (cfg.kick): the stage (PIANO_CHG_KICK_*), restarts since the attach, when the last began, since when
      * (the gauge reading's time) the packs read 0 mA with everything else in place, when the resume was taken, what judged it */
     uint8_t kick_stage, kick_count, kick_result, recover_5v;
+    uint64_t pmic_idle_ms;    /* the charger chip has read idle (0x2001 = 6, 7) since here, in this attachment (0: it has not) */
     uint64_t kick_ms, kick_idle_ms, kick_resumed_ms;
     int32_t kick_ibat_ma;
     /* Why the last raised voltage was given up: PIANO_CHG_FALLBACK_* of the decision that did it, with the charger status and the
@@ -455,6 +462,7 @@ enum {PIANO_CHG_FV_WHY_NONE = 0,
       PIANO_CHG_FV_WHY_FULL_PATH,          /* cfg.full_charge without the strict contract: its own float table */
       PIANO_CHG_FV_WHY_WARM_FLOAT,         /* 4060 from 48 degC */
       PIANO_CHG_FV_WHY_COLD_FLOAT,         /* 4500, the stock cold row */
+      PIANO_CHG_FV_WHY_PUMP,               /* 4650, the buck's share beside the pump in the fast rows */
       PIANO_CHG_FV_WHY_COUNT};
 const char *piano_charge_fv_why_name(int why);
 

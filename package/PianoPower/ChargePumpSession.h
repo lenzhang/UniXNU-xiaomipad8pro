@@ -26,6 +26,11 @@
 extern "C" {
 #endif
 
+/* What sets the battery current the session targets: the cells' voltage and temperature row, the source's power, stock's skin level, a
+ * pack's own temperature row, one pack's 7 A, the limit for another maker's source. */
+enum {PIANO_CPS_LIMIT_NONE = 0, PIANO_CPS_LIMIT_ROW, PIANO_CPS_LIMIT_SOURCE, PIANO_CPS_LIMIT_SKIN, PIANO_CPS_LIMIT_PACK_TEMP,
+      PIANO_CPS_LIMIT_PACK, PIANO_CPS_LIMIT_THIRD, PIANO_CPS_LIMITS};
+
 /* the source the pump runs from */
 enum {PIANO_CPS_SRC_NONE = 0, PIANO_CPS_SRC_PPS = 1};
 
@@ -166,6 +171,7 @@ typedef struct {
     uint8_t cell_zone, cell_zone_valid, cold_fv;
     PianoSkinStage skin_stage;
     uint8_t parallel_done;
+    uint8_t limit;           /* PIANO_CPS_LIMIT_*: what sets ibat_target_ma now */
     uint64_t boost_ms, decrease_ms;
     uint8_t hot_hold;        /* 55 degC reached: no pump until below 53, as stock's charging stop */
     uint8_t warm_full;       /* the cells are at the warm row's 4060 mV: no pump until that row ends (below 46 degC) */
@@ -238,6 +244,7 @@ int piano_cp_write_allowed(uint32_t property, uint32_t value, uint8_t bytes);
 /* The battery current the session targets: the voltage table of the profile in force (normal, FFC, cold, cool, warm), stock's skin
  * rows, and the source: twice min(APDO, the budget 6000 verified-and-re-read-after-the-start / 5000 awaiting re-read / 4100 third-party) within 67 W. */
 uint32_t piano_cp_ibat_target(const PianoCpSys *sys, const struct piano_cp_in *drv, PianoCpState *s, int running, uint32_t vbus_mv);
+const char *piano_cp_limit_name(int limit);
 const char *piano_cp_state_name(int state);
 const char *piano_cp_exit_name(int reason);
 const char *piano_cp_gate_name(int gate);

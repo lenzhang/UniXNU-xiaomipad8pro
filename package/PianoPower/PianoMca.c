@@ -286,7 +286,8 @@ int piano_mca_write_allowed_for(const PianoMca *m, uint32_t property, uint32_t v
     case PIANO_MCA_TERM_VOLT:
         return bytes == 4 && ((m->fv_hot && (value == PIANO_MCA_FV_DEFAULT || value == PIANO_MCA_FV_HOT)) ||
                (m->fv_cold && value == PIANO_CHG_FV_COLD) ||
-               (m->pd_buck && value == PIANO_CHG_FV_FULL) || (m->fcc_fast && value == PIANO_MCA_FV_DEFAULT));
+               (m->pd_buck && value == PIANO_CHG_FV_FULL) || (m->cp_buck_owned && value == PIANO_CHG_FV_PUMP) ||
+               (m->fcc_fast && value == PIANO_MCA_FV_DEFAULT));
     case PIANO_MCA_AICL_ENABLE:
     case PIANO_MCA_RERUN_AICL: return m->source_aicl && bytes == 1 && value == 1;
     case PIANO_MCA_RESTART_AICL: return m->pump && bytes == 1 && value == 1;

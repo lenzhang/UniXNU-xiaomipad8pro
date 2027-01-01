@@ -6,10 +6,11 @@
 // when it is decoded, so only the firmware-list 9 V is taken down for a retry. The values are the donor's unless marked.
 //
 // A session that failed is tried again at once, as stock and the Linux port do on their next pass (xiaomi_mca.c: no timer in the
-// failure budget). Only after PUMP_ROUTE_QUICK short sessions in a row does the fixed contract take the input, and the pump comes
-// back from it 30, 120 and then every 480 s after it became stable: at 9 V a source the pump cannot use charges faster than at the
-// 5 V the tries need. Without a delivery the tries end at the Linux port's budget of eleven for the attachment; with one there is no
-// quota. A session that ended full waits for a recharge. A withdrawal (sleep, the health limit, a source loan) and a battery
+// failure budget). Only after PUMP_ROUTE_QUICK short sessions in a row does the fixed contract take the input. On a source that has
+// carried the pump the next try comes 30 s later, and every 480 s only once eight in a row carried nothing (the donor waits 30, 120, 480
+// s there too; the Linux port has no timer and ends at eleven failures, Android has none, W-526). On one that never has, the pump comes back from the
+// fixed contract 30, 120 and then every 480 s after it became stable: at 9 V a source the pump cannot use charges faster than at the
+// 5 V the tries need. Those tries end at the Linux port's budget of eleven for the attachment. A session that ended full waits for a recharge. A withdrawal (sleep, the health limit, a source loan) and a battery
 // outside its temperature row are none of these: the gate itself opens again.
 #ifndef PIANO_CHARGE_PUMP_ROUTE_H
 #define PIANO_CHARGE_PUMP_ROUTE_H
@@ -25,7 +26,7 @@
 #define PUMP_ROUTE_RECHARGE_PCT 3       /* Piano: the stock recharge starts at 97 %, three points under full */
 
 typedef struct {
-    uint8_t delivered, attempts, recovery;   /* RetrySlots */
+    uint8_t delivered, attempts, recovery;   /* RetrySlots; recovery: tries since the pump last carried current */
     uint8_t stable_seen;
     uint8_t fell_back;       /* the last session failed: the fixed contract goes first */
     uint8_t reserved;        /* a slot was taken: a session may start; the list's 9 V is taken down for it */
@@ -40,7 +41,8 @@ typedef struct {
 static inline void pump_route_delivered(PianoPumpRoute *r, uint64_t now, int steady)
 {
     r->delivered = 1;
-    if (steady) r->recovery = r->quick = 0;
+    r->recovery = 0;
+    if (steady) r->quick = 0;
     r->next_ms = now + PUMP_ROUTE_FIRST_MS;
 }
 
@@ -51,8 +53,8 @@ static inline int pump_route_take(PianoPumpRoute *r, uint64_t now)
     const unsigned last = sizeof slots / sizeof slots[0] - 1u;
     if (r->delivered) {
         if (now < r->next_ms) return 0;
-        r->next_ms = now + slots[r->recovery];
-        if (r->recovery < last) r->recovery++;
+        if (r->recovery < PUMP_ROUTE_ATTEMPTS) r->recovery++;
+        r->next_ms = now + (r->recovery < PUMP_ROUTE_ATTEMPTS ? PUMP_ROUTE_FIRST_MS : slots[last]);
         return 1;
     }
     if (r->attempts >= PUMP_ROUTE_ATTEMPTS) return 0;

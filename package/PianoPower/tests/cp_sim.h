@@ -11,6 +11,7 @@
 // 6 VBUS low, 7 VBUS high (read clears).
 #pragma once
 #include "ChargePump.h"
+#include "ChargePolicy.h"
 #include "ChargeMipps.h"
 #include "Gauge.h"
 #include <algorithm>
@@ -148,7 +149,7 @@ struct SourceSpec {
 };
 
 struct Pack {
-  double soc = 0.4, cap_mah = 5025, r_ohm = 0.025, temp_c = 28;
+  double soc = 0.4, cap_mah = 5025, r_ohm = 0.025, temp_c = 28, ocv_add_mv = 0;
   static double ocv_mv(double soc) {
     static const double s[] = {0, .05, .10, .20, .40, .60, .80, .90, 1.0};
     static const double v[] = {3300, 3550, 3650, 3700, 3780, 3900, 4050, 4150, 4400};
@@ -229,6 +230,11 @@ struct Plant final : Bus, Firmware {
   // buck as the firmware holds it
   uint32_t icl_ma = 1500, fcc_ma = 3000, fv_mv = 4400;
   bool chg_stop = false;
+  // The charger chip measures its float at its own terminals, this far from the cells, and ends the charge at the float under 250 mA
+  // (0: the older scenarios, the cells' own voltage and no end).
+  double sense_ohm = 0;
+  bool ended = false;
+  uint64_t low_since = 0;
   // the chip
   uint8_t r[0x42] = {};
   bool active = false, en_req = false;
@@ -303,7 +309,9 @@ struct Plant final : Bus, Firmware {
     switch (p) {
     case prop::ICL: icl_ma = std::min<uint32_t>(v, 3000); return 0;
     case prop::FCC: fcc_ma = std::min<uint32_t>(v, 8000); return 0;
-    case prop::FV: if (v != 4400 && v != 4060) return -22; fv_mv = v; return 0;
+    case prop::FV:
+      if (v != 4400 && v != 4060 && v != PIANO_CHG_FV_FULL && v != PIANO_CHG_FV_PUMP) return -22;
+      fv_mv = v; return 0;
     case prop::CHG_STOP: chg_stop = v == 0; return 0;
     case prop::FIXED_MV:
       if (v == 5000) {request(Mode::fixed5, 5000, 3000, 80); return 0;}
@@ -483,7 +491,7 @@ struct Plant final : Bus, Firmware {
     if (pend && now >= pend_at && powered()) {pend = false; set_mv = pend_mv; lim_ma = pend_ma; mode = pend_mode;}
     const bool on = powered();
     const double vs = on ? std::max(0.0, set_mv + overshoot_mv - sag_mv) : 0;
-    const double o0 = Pack::ocv_mv(pk[0].soc), o1 = Pack::ocv_mv(pk[1].soc);
+    const double o0 = Pack::ocv_mv(pk[0].soc) + pk[0].ocv_add_mv, o1 = Pack::ocv_mv(pk[1].soc) + pk[1].ocv_add_mv;
     const double g0 = 1 / pk[0].r_ohm, g1 = 1 / pk[1].r_ohm, rth = 1 / (g0 + g1), vth = (o0 * g0 + o1 * g1) * rth;
     const double isys = cfg.sys_mw / std::max(vth, 3000.0) * 1000;
     const double rcab = src.cable_mohm / 1000, rcp = 0.012, eta = 0.97;
@@ -491,10 +499,19 @@ struct Plant final : Bus, Firmware {
     buck_out_ma = buck_in_ma = 0;
     const double vb_est = vbus_mv > 0 ? vbus_mv : vs;
     if (on && vb_est >= 4400) {
-      double out = std::min<double>(fcc_ma, icl_ma * vb_est * 0.9 / std::max(vth, 3000.0));
+      // the charge current is the battery's share: the system's comes on top of it (tablet 1: 1994 mA in at 9157 mV and FCC 3000)
+      double out = std::min<double>(fcc_ma + (sense_ohm > 0 ? isys : 0), icl_ma * vb_est * 0.9 / std::max(vth, 3000.0));
       if (chg_stop) out = std::min(out, isys);
-      const double cv = (fv_mv - vth) / rth + isys - iout_ma;
+      const double cv = (fv_mv - vth) / (rth + sense_ohm) + isys - iout_ma;
       out = std::max(0.0, std::min(out, cv));
+      if (sense_ohm > 0) {
+        const double terminal = vnode_mv + sense_ohm * (ipk_ma[0] + ipk_ma[1]);
+        if (!(out <= cv + 1 && cv - isys < 250)) low_since = 0;
+        else if (!low_since) low_since = now;
+        if (low_since && now - low_since >= 1000) ended = true;
+        if (terminal < fv_mv - 150) ended = false;   // it charges again well below the float
+        if (ended) out = std::min(out, isys);
+      }
       buck_out_ma = out; buck_in_ma = out * std::max(vth, 3000.0) / (vb_est * 0.9);
     }
     // CHG_EN latency and the start window (VBUS against 2 x VOUT)

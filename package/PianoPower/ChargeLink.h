@@ -82,6 +82,7 @@ struct LinkView {
   bool mippsCurrent = false;                  // this attachment completed the 5 V exchange and cleanup
   bool cpBuckOwned = false;
   uint16_t cpBuckIclMa = 0, cpBuckFccMa = 0;    // PIANO_CP_REQ_BUCK, while the pump session owns voltage
+  uint16_t cpBuckFvMv = 0;                      // ... and the float for that share (0: the policy's own)
   bool displayDark = false;                   // the display is known to be dark (stock's skin rows have a column for it)
 };
 
@@ -317,6 +318,7 @@ class ChargeLink {
     x.cp_reserve = v.cpReserve ? 1 : 0;
     x.cp_buck_owned = v.cpBuckOwned;
     x.cp_buck_icl_ma = v.cpBuckIclMa;
+    x.cp_buck_fv_mv = v.cpBuckFvMv;
     x.usb_online = piano_mca_usb_online(&m);
     x.input_suspended = has(McaInputSuspend) && m.value[McaInputSuspend] != 0;
     if (has(McaStatus)) {x.valid |= PIANO_CHG_IN_STATUS; x.chgr_status = m.value[McaStatus];}

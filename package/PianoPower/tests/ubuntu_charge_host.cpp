@@ -463,6 +463,10 @@ void buckModes()
   pps.tick();  // AICL enable read-back
   CHECK(pps.plan.icl_ma == 2500 && pps.plan.fcc_ma == 3500);
   pps.in.chgr_status = 7;
+  for (unsigned i = 0; i < 20; ++i) {   // idle for less than 10 s: nothing yet
+    pps.tick();
+    CHECK(!pps.writes(PIANO_CHG_PD_FIXED, 5000) && !pps.writes(PIANO_CHG_ENABLE, 0));
+  }
   bool withdrew = false;
   for (unsigned i = 0; i < 6; ++i) {
     pps.tick();
@@ -583,7 +587,9 @@ int main()
     CHECK(!b.writes(PIANO_CHG_ENABLE, 0));
     b.in.input_suspended = 0; b.in.both_full = 1; b.tick();
     CHECK(!b.writes(PIANO_CHG_ENABLE, 0));
-    b.in.both_full = 0; b.tick();
+    b.in.both_full = 0;
+    for (int i = 0; i < 10; ++i) {b.tick(1000); CHECK(!b.writes(PIANO_CHG_ENABLE, 0));}
+    b.tick(1000);
     CHECK(b.writes(PIANO_CHG_ENABLE, 0) == (status != 5));
     if (status != 5) {
       b.tick(5000);

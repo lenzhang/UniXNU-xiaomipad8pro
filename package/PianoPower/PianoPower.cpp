@@ -2596,6 +2596,7 @@ void PianoPower::pumpText(char *buf, size_t cap) const
   v.cellMaxMv = S.sys.vbat_max_mv; v.cellMinMv = S.sys.vbat_min_mv;
   v.battWarmDc = S.sys.t_warm_dc; v.connDc = S.sys.t_conn_dc; v.skinDc = S.sys.t_skin_dc;
   v.buckMa = S.sys.buck_ibus_valid ? S.sys.buck_ibus_ma : 0;
+  v.chgrState = piano_mca_has(&fMca, McaStatus) ? fMca.value[McaStatus] : -1;
   pumpStatusText(buf, cap, v, S.st, S.plan, S.sys, S.drv);
 }
 
@@ -2637,16 +2638,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   const bool packsOk = S.packs[0].ok && S.packs[1].ok && now - S.packsMs <= (pumping ? 1500u : 10000u);
   y.cells_valid = packsOk ? 1 : 0;
   if (packsOk) {
-    y.vbat_min_mv = S.packs[0].voltageMv < S.packs[1].voltageMv ? S.packs[0].voltageMv : S.packs[1].voltageMv;
-    const int vmax = S.packs[0].voltageMv > S.packs[1].voltageMv ? S.packs[0].voltageMv : S.packs[1].voltageMv;
-    if (vmax > y.vbat_max_mv) y.vbat_max_mv = vmax;   // the fresher, higher reading
-    y.pack_temps_valid = 1;
-    y.pack_dc[0] = S.packs[0].tempDeciC;
-    y.pack_dc[1] = S.packs[1].tempDeciC;
-    y.ibat_a_ma = S.packs[0].currentMa;
-    y.ibat_b_ma = S.packs[1].currentMa;
-    y.t_cool_dc = S.packs[0].tempDeciC < S.packs[1].tempDeciC ? S.packs[0].tempDeciC : S.packs[1].tempDeciC;
-    y.t_warm_dc = S.packs[0].tempDeciC > S.packs[1].tempDeciC ? S.packs[0].tempDeciC : S.packs[1].tempDeciC;
+    pianopower::CpMcaObservation::packs(y, S.packs);
     // the health hold from the packs' charge of now (the policy's own hold stays in force from piano_charge_cp_sys)
     const int soc = S.packs[0].socPct > S.packs[1].socPct ? S.packs[0].socPct : S.packs[1].socPct;
     y.soc_high_pct = soc;
@@ -4888,7 +4880,11 @@ void PianoPower::logPolicy(const LinkOutcome &o, uint64_t now)
   }
   // the charging restart (ChargePolicy.c kick(), charging-policy.md §17)
   const uint32_t k = o.decided ? pl.kick_events : 0;   // a decision's own (the plan stays until the next one)
-  if (k & PIANO_CHG_KICK_EV_START)
+  if ((k & PIANO_CHG_KICK_EV_START) && fLink.st.recover_5v)
+    note("policy: charging restart %u of 3: the charger chip reads idle (0x2001 = %d) for %u s with charging on (bus %d mV %d mA, both "
+         "packs %d mA): 0x2003 = 0, then 1", pl.kick_count, in.chgr_status, PIANO_CHG_PMIC_IDLE_MS / 1000, in.bus_mv, in.ibus_ma,
+         pl.kick_ibat_ma);
+  else if (k & PIANO_CHG_KICK_EV_START)
     note("policy: charging restart %u of 3: both packs at %d mA for 20 s or more while the input has %d mA to spare (bus %d mV %d mA, "
          "limit %d, 0x2029 %d), %d %%, %d mV, %d.%d C: 0x2003 = 0, then 1", pl.kick_count, pl.kick_ibat_ma, pl.kick_spare_ma, in.bus_mv,
          in.ibus_ma, in.icl_ma, (in.valid & PIANO_CHG_IN_AICL) ? in.aicl_ma : -1, in.soc_max_pct, in.vbat_max_mv, in.t_warm_dc / 10,
@@ -5059,6 +5055,7 @@ void PianoPower::stepPolicy(uint64_t now)
     v.cpBuckOwned = true;
     v.cpBuckIclMa = uint16_t(gCpSess->plan.out.buck_icl_ma);
     v.cpBuckFccMa = uint16_t(gCpSess->plan.out.buck_fcc_ma);
+    v.cpBuckFvMv = uint16_t(gCpSess->plan.out.buck_fv_mv);
   }
   v.mippsPending = cpMcaAuthPending(now) || mippsFirstTurn(now);
   PortState port;

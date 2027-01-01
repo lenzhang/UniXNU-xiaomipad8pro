@@ -94,6 +94,18 @@ static void idleRecovery() {
         b.sample();
         CHECK(b.enable && !b.link.st.recover_5v);
         b.field(McaInputSuspend, 0);
+        // the reading from before a plug or an enable is no stuck charger: idle counts after 10 s of it
+        for (int i = 0; i < 10; ++i) {
+            b.sample();
+            CHECK(b.enable && !b.link.st.recover_5v);
+        }
+        b.field(McaStatus, 3);
+        b.sample();
+        b.field(McaStatus, status);
+        for (int i = 0; i < 10; ++i) {
+            b.sample();
+            CHECK(b.enable && !b.link.st.recover_5v);
+        }
         b.sample();
         CHECK(!b.enable && b.link.st.recover_5v && !b.sys.done);
         b.sample(5000);
