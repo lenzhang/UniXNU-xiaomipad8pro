@@ -31,7 +31,7 @@
 //   piano-dpu-panel-test=N               standalone level-1 DCS test, 5 s asleep and 5 s awake each
 //   piano-dpu-idle-refresh=N             bit 0 selects the dark transaction. The lit still frames have their own word.
 //   piano-dpu-still=1                    lit still frames at 30 Hz (default 0); live: machdep.piano_dpu_still
-//   piano-dpu-cold=1                     system sleep takes the panel's and the MDSS's power (default 0: the panel's sleep commands only)
+//   piano-dpu-cold=0                     system sleep leaves the MDSS on, the panel gets its sleep commands only (default 1: both lose their power)
 //   piano-dpu-idle-dark-hz=HZ, -idle-ms=MS   dark rate and wake-key hold (30, 1100)
 // Platform functions (IOService::callPlatformFunction on the PianoDpu service, registered when a slice is on; no link dependency):
 //   "PianoDpuSwap"          no parameters: a frame was shown (also the idle refresh's frame event)

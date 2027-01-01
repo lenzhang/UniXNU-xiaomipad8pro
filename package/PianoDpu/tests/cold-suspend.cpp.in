@@ -248,7 +248,7 @@ pcc::PanelColour gNightShiftBase, gNightShiftLast;
 bool gPccBroken;
 unsigned gPccApplies, gPccFailures;
 const auto noBootArg = [](const char *, void *, unsigned) { return false; };
-auto gA = slices::readStartupArgs(noBootArg, noBootArg);   // piano-dpu-cold is 0 here, the scenarios turn it on
+auto gA = slices::readStartupArgs(noBootArg, noBootArg);   // piano-dpu-cold is on without a word
 bool gPanelUnsafe, gAsleep, gEnginesStopped, gPanelBroken, gDisplayOff, gNightShiftVerified;
 pcc::Replay gNightShiftReplay;
 void note(const char *, ...) {}
@@ -392,9 +392,10 @@ void scenario(Fault f, bool csot)
   m.failDsiPll = f == linkPll;
   r.hz = gHz;
   CHECK(gA.panel && !gA.panelEngines && gA.nightShift && gA.idle.darkHz == gHz);
+  CHECK(slices::readStartupArgs(noBootArg, noBootArg).cold == 1);
   gA.cold = 0;
   install(&dpu);
-  CHECK(r.actions == 0);   // without the word system sleep keeps the panel's sleep commands only
+  CHECK(r.actions == 0);   // with piano-dpu-cold=0 system sleep keeps the panel's sleep commands only
   gA.cold = 1;
   install(&dpu);
   CHECK(r.actions == 2);

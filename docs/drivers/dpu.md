@@ -453,7 +453,7 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-refresh-idle=MS`, `-burst=N`, `-window=MS`, `-dwell=MS` | 1000, 2, 250, 200 | the policy |
 | `piano-dpu-idle-refresh=N` | 1 with the built-in presentation pair, otherwise 0 | §4.8 idle refresh under `piano-dpu-modes=120`: bit 0 display off → `dark_hz`, bit 1 lit static → `idle_hz`, bit 2 burst rule, bit 3 content rate (60 Hz at <= 60 swaps/s); live through `machdep.piano_dpu_idle_refresh` |
 | `piano-dpu-still=1` | 0 | lit still frames: the panel scans at 30 Hz after twelve quiet frames (`DpuStill.h`), live through `machdep.piano_dpu_still`; exits and their first line readings are in `machdep.piano_dpu_idle_state` |
-| `piano-dpu-cold=1` | 0 | system sleep takes the panel's and the MDSS's power (`DpuCold.h`); 0: the panel's sleep commands only |
+| `piano-dpu-cold=0` | 1 | 1: system sleep takes the panel's and the MDSS's power (`DpuCold.h`). 0: the panel's sleep commands only, and the kernel then never asks for the system state (k27 0228, [power.md](../power.md) §3.8) |
 | `piano-dpu-idle-hz=HZ`, `-idle-dark-hz=HZ`, `-idle-ms=MS`, `-idle-deep-ms=MS` | 60, 30, 1100, 0 | its parameters (a 120 Hz VFP-family rate 10..120; 100..600000 ms; 0..600000 ms), live through the matching `machdep.piano_dpu_idle_*` |
 | `piano-dpu-pcc=1` | 0 | B1d: the PCC as found written once (`swap_set_color_matrix` is only logged by NativeGopDisplay, the ICC blocks are declined) |
 | `native-gop-display-night-shift=1` | 0 | M4 location-9 matrix and brightness correction on DSPP0/1 (§4.4.1) |
