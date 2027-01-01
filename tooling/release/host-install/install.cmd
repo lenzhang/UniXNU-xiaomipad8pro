@@ -5,6 +5,24 @@ rem for Xiaomi Pad 8 Pro (piano) macOS Maintenance Linux.
 chcp 65001 >nul
 setlocal EnableExtensions DisableDelayedExpansion
 
+rem A double click in Explorer runs "cmd /c" and closes the window with the last line, so an error was never seen. Then the work runs in
+rem a second cmd and this one waits for a key, whatever ended it. Started with options, or from an open command window: as before.
+if defined PIANO_INSTALL_CHILD goto :main
+if not "%~1"=="" goto :main
+set "STARTED_BY=%CMDCMDLINE:"=%"
+if /i "%STARTED_BY:/c=%"=="%STARTED_BY%" goto :main
+set "PIANO_INSTALL_CHILD=1"
+cmd.exe /d /c ""%~f0""
+set "EXIT_CODE=%ERRORLEVEL%"
+echo.
+if not "%EXIT_CODE%"=="0" echo [未完成] 请看上面的提示；需要帮助时，把这个窗口拍照发来。
+if not "%EXIT_CODE%"=="0" echo          Not finished: see the message above. If you need help, send a photo of this window.
+echo 按任意键关闭窗口... Press any key to close this window.
+pause >nul
+endlocal & exit /b %EXIT_CODE%
+
+:main
+
 set "SCRIPT_DIR=%~dp0"
 set "IMAGE=%SCRIPT_DIR%installer.img"
 set "CACHE_DIR="
@@ -185,8 +203,11 @@ goto :cleanup
 rem [1/5] fastboot check
 echo.
 echo [1/5] 检查 fastboot 工具...
+if not exist "%IMAGE%" call :say_no_image
+if not exist "%IMAGE%" goto :cleanup
 for /f "delims=" %%F in ('where fastboot.exe 2^>nul') do if not defined FASTBOOT set "FASTBOOT=%%F"
 if not defined FASTBOOT if exist "%SCRIPT_DIR%platform-tools\fastboot.exe" set "FASTBOOT=%SCRIPT_DIR%platform-tools\fastboot.exe"
+if not defined FASTBOOT call :fetch_fastboot
 if not defined FASTBOOT (
     echo [错误] 未找到 fastboot.exe 工具。
     echo        fastboot was not found. Nothing was written to the tablet: install Android platform-tools, or unpack them next to this script, and run this again.
@@ -403,15 +424,29 @@ echo        维护环境仅在内存中启动，不改写分区；平板亮屏�
 echo        在平板上完成后续安装或更新（可保留数据线充电或拔线）。
 goto :cleanup
 
+rem Started inside the zip, Explorer gives this script a folder of its own without the other files. Said first, before anything is fetched.
+:say_no_image
+for %%P in ("%IMAGE%") do echo [错误] 未找到启动镜像: %%~P
+echo        installer.img was not found. Nothing was written to the tablet: unpack the whole download and start this script from its folder.
+echo        请先把下载的压缩包完整解压（右键，全部解压缩），再运行解压后文件夹里的 install.cmd，不要在压缩包里直接双击。
+echo        镜像在别处时，用 --image PATH 指定。
+set "EXIT_CODE=1"
+goto :eof
+
+rem Google's own package, next to this script. Not fetched or not complete: the message with the two ways by hand follows.
+:fetch_fastboot
+where powershell.exe >nul 2>nul
+if errorlevel 1 goto :eof
+echo       这台电脑没有 fastboot，正在从 Google 官方下载（约 8 MB）...
+echo       No fastboot on this computer: fetching Google's platform-tools, about 8 MB.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; $d = $env:SCRIPT_DIR; $z = Join-Path $d 'platform-tools.part.zip'; try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri 'https://dl.google.com/android/repository/platform-tools-latest-windows.zip' -OutFile $z; Expand-Archive -LiteralPath $z -DestinationPath $d -Force; exit 0 } catch { Write-Host ('      ' + $_.Exception.Message); exit 1 } finally { Remove-Item -LiteralPath $z -ErrorAction SilentlyContinue }"
+if errorlevel 1 goto :eof
+if exist "%SCRIPT_DIR%platform-tools\fastboot.exe" set "FASTBOOT=%SCRIPT_DIR%platform-tools\fastboot.exe"
+goto :eof
+
 :check_installer_image
-if not exist "%IMAGE%" (
-    rem A folder such as "UniXNU ^(1^)" would close this block: the path stays in quotes until the line runs.
-    for %%P in ("%IMAGE%") do echo [错误] 未找到启动镜像: %%~P
-    echo        installer.img was not found. Nothing was written to the tablet: unpack the whole download and start this script from its folder.
-    echo        请确认 installer.img 与本脚本在同一目录，或通过 --image PATH 指定。
-    set "EXIT_CODE=1"
-    goto :eof
-)
+if not exist "%IMAGE%" call :say_no_image
+if not exist "%IMAGE%" goto :eof
 for %%I in ("%IMAGE%") do set "IMG_DIR=%%~dpI"
 for %%I in ("%IMAGE%") do set "IMAGE=%%~fI"
 if not defined CACHE_DIR set "CACHE_DIR=%IMG_DIR%cache"

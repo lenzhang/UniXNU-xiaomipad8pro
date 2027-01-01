@@ -445,7 +445,8 @@ class HostInstallTest(unittest.TestCase):
                 target = m[1].lower()
                 if target != 'eof':
                     targets.add(target)
-            # Check balanced double quotes outside `%` expansion artifacts.
+            # Check balanced double quotes outside `%` expansion artifacts (`%NAME:"=%` takes the quotes out of NAME).
+            stripped = stripped.replace(':"=%', ':=%')
             self.assertEqual(stripped.count('"') % 2, 0, f'unbalanced quotes on line {lineno}: {line}')
             # Track unquoted, unescaped parentheses for batch block sanity.
             in_quote = False
@@ -468,6 +469,21 @@ class HostInstallTest(unittest.TestCase):
                 i += 1
         self.assertEqual(paren_depth, 0, 'unbalanced parentheses in install.cmd')
         self.assertEqual(sorted(targets - labels), [], 'undefined goto/call label targets in install.cmd')
+
+    def test_11a_install_cmd_keeps_the_window_of_a_double_click_open(self):
+        # A user's report: "install.cmd flashes and is gone". The window of a double click closed with the error in it.
+        text = INSTALL_CMD.read_text('utf-8')
+        head, main = text.split('\n:main\n', 1)
+        start = head.index('if defined PIANO_INSTALL_CHILD goto :main')
+        for part in ('if not "%~1"=="" goto :main', 'set "STARTED_BY=%CMDCMDLINE:"=%"', 'set "PIANO_INSTALL_CHILD=1"',
+                     'cmd.exe /d /c ""%~f0""', 'set "EXIT_CODE=%ERRORLEVEL%"', 'pause >nul', 'endlocal & exit /b %EXIT_CODE%'):
+            self.assertGreater(head.index(part, start), start, part)
+            start = head.index(part, start)
+        self.assertNotIn('pause', main)
+        # The files missing beside a script started inside the zip are named before anything is looked for or fetched.
+        self.assertLess(main.index('call :say_no_image'), main.index("'where fastboot.exe"))
+        self.assertLess(main.index("'where fastboot.exe"), main.index('call :fetch_fastboot'))
+        self.assertIn('https://dl.google.com/android/repository/platform-tools-latest-windows.zip', main)
 
     def test_11b_no_bare_path_in_a_block_of_install_cmd(self):
         # cmd puts a variable's text in before it looks for the closing bracket: "...\\UniXNU (1)\\installer.img" ended the block there.
