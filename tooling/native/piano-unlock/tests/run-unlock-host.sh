@@ -47,7 +47,7 @@ PIN_PAD=$!
 SOCK_DIR="$(mktemp -d /tmp/piano-unlock-sock.XXXXXX)"
 trap 'find "$TMP" "$SOCK_DIR" -depth -delete' EXIT
 xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 -g -Wall -Wextra -Werror -mmacosx-version-min=26.0 \
-  -DPIANO_UNLOCK_SOCKET_DIR="\"$SOCK_DIR\"" -I"$UNLOCK_DIR" -I"$UNLOCK_DIR/Plugin" \
+  -DPIANO_UNLOCK_SOCKET_DIR="\"$SOCK_DIR\"" -DPIANO_ISLAND_HOST_TEST -I"$UNLOCK_DIR" -I"$UNLOCK_DIR/Plugin" -I"$UNLOCK_DIR/../piano-island" \
   "$TESTS_DIR/plugin_host_test.mm" "$UNLOCK_DIR/Plugin/PianoUnlockMechanism.mm" \
   -framework Cocoa -framework Security -o "$TMP/plugin_host_test"
 "$TMP/plugin_host_test"

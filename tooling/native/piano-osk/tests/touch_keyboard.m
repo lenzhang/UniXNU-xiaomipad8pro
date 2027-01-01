@@ -171,6 +171,7 @@ static CFArrayRef hostCopyWindowInfo(CGWindowListOption option, CGWindowID relat
 #define main keyboardMain
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wreturn-type"  // its main is one no more
+bool piano_island_host_shown;   // macOS's Dynamic Island
 #ifndef PROGRAM
 #define PROGRAM "../TouchKeyboard.m"
 #endif
@@ -605,6 +606,16 @@ static void testScreenChanges(TestKeyboard *k) {
         [k setTestCaret:NSMakeRect(NSMidX(s.frame), NSMinY(s.frame) + 10, 0, 18)];
         assert(k.isAtTop && NSMaxY(k.window.frame) == NSMaxY(s.visibleFrame));
         if (halves) assert(NSMaxY(k.allWindows[1].frame) == NSMaxY(s.visibleFrame));
+        // Behind the lock screen, where no menu bar is, macOS's Dynamic Island keeps its strip; a menu bar over the strip is enough.
+        const CGFloat strip = ceil(45 * MAX(NSWidth(s.frame), NSHeight(s.frame)) / 1600);
+        piano_island_host_shown = true;
+        [k screenChanged];
+        assert(k.isAtTop && NSMaxY(k.window.frame) == NSMaxY(s.frame) - strip);
+        if (halves) assert(NSMaxY(k.allWindows[1].frame) == NSMaxY(s.frame) - strip);
+        s.visibleFrame = NSMakeRect(NSMinX(s.frame), NSMinY(s.frame), NSWidth(s.frame), NSHeight(s.frame) - strip - 3);
+        [k screenChanged];
+        assert(NSMaxY(k.window.frame) == NSMaxY(s.visibleFrame));
+        piano_island_host_shown = false;
         s.visibleFrame = NSMakeRect(NSMinX(s.frame), NSMinY(s.frame), NSWidth(s.frame), NSHeight(s.frame) - 1);
         [k screenChanged];
         assert(NSMaxY(k.window.frame) == NSMaxY(s.visibleFrame));

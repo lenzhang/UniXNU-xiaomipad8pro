@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <notify.h>
+#include "IslandStrip.h"
 #include "OskPolicy.h"
 #import "ScreenshotKeys.h"
 #import "TouchAssistObjc.h"
@@ -882,7 +883,8 @@ static void place(NSPanel *panel, NSRect at) {
             // Not over the password, which is in the lower half. A caret may have no width, and then intersects nothing.
             atTop = rise.mode == OSK_ALWAYS ||
                     (!NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), at));
-            if (atTop) at.origin.y = NSMaxY(screen.visibleFrame) - at.size.height;
+            // Under the menu bar, and behind the lock screen, where there is none, under macOS's Dynamic Island.
+            if (atTop) at.origin.y = MIN(NSMaxY(screen.visibleFrame), NSMaxY(screen.frame) - piano_island_below(0, 0, across, tall)) - at.size.height;
             boards[0].part = halves ? kTouchLeftHalf : kTouchWhole;
             boards[1].part = kTouchRightHalf;
             if (halves) at.size.width = tall * kTouchPartQuarters[kTouchLeftHalf] / kTouchRowQuarters;

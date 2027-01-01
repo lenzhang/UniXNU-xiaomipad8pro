@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "IslandStrip.h"
 #include "PianoUnlockClient.h"
 #include "PianoUnlockCore.h"
 #include "PianoUnlockBridge.h"
@@ -238,6 +239,12 @@ NSRect currentBuiltinDisplayFrame(void) {
     }
     NSScreen *scr = [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
     return scr ? scr.frame : NSMakeRect(0, 0, 1600, 1068);
+}
+
+// The face unlock hint: in the middle at the top of the page, below macOS's Dynamic Island when there is one.
+NSRect hudFrame(NSSize hud, NSSize page) {
+    const CGFloat top = piano_island_below(12, 6, page.width, page.height);
+    return NSMakeRect(round((page.width - hud.width) / 2), page.height - hud.height - top, hud.width, hud.height);
 }
 
 } // namespace
@@ -708,8 +715,7 @@ static OSStatus pianoMechInvoke(AuthorizationMechanismRef inMechanism) {
         NSView *hud = PianoCreateFaceHud(^{
             if (auto face = looker.lock()) face->look();
         });
-        hud.frame = NSMakeRect(round((scrFrame.size.width - hud.frame.size.width) / 2),
-                               scrFrame.size.height - hud.frame.size.height - 12, hud.frame.size.width, hud.frame.size.height);
+        hud.frame = hudFrame(hud.frame.size, scrFrame.size);
         hud.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMinYMargin;
         [content addSubview:hud];
         m->face = PianoFaceWait::start(^(int32_t state) { PianoSetFaceHud(hud, state); },

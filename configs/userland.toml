@@ -561,7 +561,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor"
 mode = "0755"
@@ -585,7 +585,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/PkgInfo"
 mode = "0644"
@@ -604,7 +604,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/_CodeSignature/CodeResources"
 mode = "0644"
@@ -671,7 +671,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/Resources/VERSION"
 staged = "files/piano-monitor-app/Resources/VERSION"
@@ -691,7 +691,7 @@ inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano
           "tooling/native/piano-monitor-app/TouchLock/PianoTouchLock*", "tooling/native/piano-unlock/PianoUnlockClient.h",
           "tooling/native/piano-unlock/PianoUnlockCore.h", "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/NOTICE",
           "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
-          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h", "tooling/native/piano-pen-pair/PenPair.h", "tooling/native/piano-island/IslandStrip.h",
           "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/Resources/NOTICE"
 staged = "files/piano-monitor-app/Resources/NOTICE"
@@ -853,7 +853,7 @@ default_on = true
 build = "script"
 command = ["bash", "tooling/native/piano-osk/build.sh", "out/piano-osk"]
 output = "out/piano-osk/piano-osk"
-inputs = ["tooling/native/piano-osk/build.sh", "tooling/native/piano-osk/*.m", "tooling/native/piano-osk/*.h",
+inputs = ["tooling/native/piano-osk/build.sh", "tooling/native/piano-osk/*.m", "tooling/native/piano-osk/*.h", "tooling/native/piano-island/IslandStrip.h",
           "tooling/native/piano-osk/Info.plist", "tooling/native/piano-osk/*.lproj/InfoPlist.strings"]
 dest = "/usr/local/libexec/piano-osk"
 mode = "0755"
@@ -862,7 +862,7 @@ mode = "0755"
 build = "script"
 command = ["bash", "tooling/native/piano-osk/build.sh", "out/piano-osk"]
 output = "out/piano-osk/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard"
-inputs = ["tooling/native/piano-osk/build.sh", "tooling/native/piano-osk/*.m", "tooling/native/piano-osk/*.h",
+inputs = ["tooling/native/piano-osk/build.sh", "tooling/native/piano-osk/*.m", "tooling/native/piano-osk/*.h", "tooling/native/piano-island/IslandStrip.h",
           "tooling/native/piano-osk/Info.plist", "tooling/native/piano-osk/*.lproj/InfoPlist.strings"]
 dest = "/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard"
 mode = "0755"
@@ -872,7 +872,7 @@ staged = "files/piano-osk/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboa
 build = "script"
 command = ["bash", "tooling/native/piano-osk/build.sh", "out/piano-osk"]
 output = "out/piano-osk/PianoTouchKeyboard.app/Contents/_CodeSignature/CodeResources"
-inputs = ["tooling/native/piano-osk/build.sh", "tooling/native/piano-osk/*.m", "tooling/native/piano-osk/*.h",
+inputs = ["tooling/native/piano-osk/build.sh", "tooling/native/piano-osk/*.m", "tooling/native/piano-osk/*.h", "tooling/native/piano-island/IslandStrip.h",
           "tooling/native/piano-osk/Info.plist", "tooling/native/piano-osk/*.lproj/InfoPlist.strings"]
 dest = "/Library/Input Methods/PianoTouchKeyboard.app/Contents/_CodeSignature/CodeResources"
 mode = "0644"
@@ -1401,7 +1401,7 @@ inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*
           "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
           "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist",
           "tooling/native/piano-unlock/Face/*.*", "tooling/camera/CameraLiveIsp.h", "tooling/native/piano-sleepd/SleepPolicy.h",
-          "package/PianoCamera/PianoCameraABI.h", "package/PianoCamera/CameraIsp.h"]
+          "tooling/native/piano-island/IslandStrip.h", "package/PianoCamera/PianoCameraABI.h", "package/PianoCamera/CameraIsp.h"]
 dest = "/usr/local/bin/piano-unlock-ctl"
 mode = "0755"
 
@@ -1414,7 +1414,7 @@ inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*
           "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
           "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist",
           "tooling/native/piano-unlock/Face/*.*", "tooling/camera/CameraLiveIsp.h", "tooling/native/piano-sleepd/SleepPolicy.h",
-          "package/PianoCamera/PianoCameraABI.h", "package/PianoCamera/CameraIsp.h"]
+          "tooling/native/piano-island/IslandStrip.h", "package/PianoCamera/PianoCameraABI.h", "package/PianoCamera/CameraIsp.h"]
 dest = "/usr/local/libexec/piano-unlockd"
 mode = "0755"
 
@@ -1427,7 +1427,7 @@ inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*
           "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
           "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist",
           "tooling/native/piano-unlock/Face/*.*", "tooling/camera/CameraLiveIsp.h", "tooling/native/piano-sleepd/SleepPolicy.h",
-          "package/PianoCamera/PianoCameraABI.h", "package/PianoCamera/CameraIsp.h"]
+          "tooling/native/piano-island/IslandStrip.h", "package/PianoCamera/PianoCameraABI.h", "package/PianoCamera/CameraIsp.h"]
 dest = "/usr/local/libexec/piano-unlock/piano-facecam"
 mode = "0755"
 
@@ -1440,7 +1440,7 @@ inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*
           "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
           "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist",
           "tooling/native/piano-unlock/Face/*.*", "tooling/camera/CameraLiveIsp.h", "tooling/native/piano-sleepd/SleepPolicy.h",
-          "package/PianoCamera/PianoCameraABI.h", "package/PianoCamera/CameraIsp.h"]
+          "tooling/native/piano-island/IslandStrip.h", "package/PianoCamera/PianoCameraABI.h", "package/PianoCamera/CameraIsp.h"]
 dest = "/usr/local/libexec/piano-unlock/face.model"
 mode = "0644"
 trust = false
@@ -1466,7 +1466,7 @@ inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*
           "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
           "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist",
           "tooling/native/piano-unlock/Face/*.*", "tooling/camera/CameraLiveIsp.h", "tooling/native/piano-sleepd/SleepPolicy.h",
-          "package/PianoCamera/PianoCameraABI.h", "package/PianoCamera/CameraIsp.h"]
+          "tooling/native/piano-island/IslandStrip.h", "package/PianoCamera/PianoCameraABI.h", "package/PianoCamera/CameraIsp.h"]
 dest = "/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/MacOS/PianoUnlock"
 staged = "files/piano-unlock/PianoUnlock.bundle/Contents/MacOS/PianoUnlock"
 mode = "0755"
@@ -1487,7 +1487,7 @@ inputs = ["tooling/native/piano-unlock/build.sh", "tooling/native/piano-unlock/*
           "tooling/native/piano-unlock/Plugin/*.h", "tooling/native/piano-unlock/Plugin/*.mm",
           "tooling/native/piano-unlock/Plugin/*.swift", "tooling/native/piano-unlock/Plugin/Info.plist",
           "tooling/native/piano-unlock/Face/*.*", "tooling/camera/CameraLiveIsp.h", "tooling/native/piano-sleepd/SleepPolicy.h",
-          "package/PianoCamera/PianoCameraABI.h", "package/PianoCamera/CameraIsp.h"]
+          "tooling/native/piano-island/IslandStrip.h", "package/PianoCamera/PianoCameraABI.h", "package/PianoCamera/CameraIsp.h"]
 dest = "/Library/Security/SecurityAgentPlugins/PianoUnlock.bundle/Contents/_CodeSignature/CodeResources"
 staged = "files/piano-unlock/PianoUnlock.bundle/Contents/_CodeSignature/CodeResources"
 mode = "0644"

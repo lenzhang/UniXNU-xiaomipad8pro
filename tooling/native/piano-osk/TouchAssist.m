@@ -12,6 +12,7 @@
 #import <IOKit/hid/IOHIDUsageTables.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
+#include "IslandStrip.h"
 #include <dlfcn.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -1669,8 +1670,9 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
 
     const CGFloat pillW = 244.0, pillH = 38.0;
     const CGFloat drop = touch_fs_rubber_band(dy);
+    const CGFloat top = piano_island_below(20.0, 8.0, NSWidth(screenFrame), NSHeight(screenFrame));
     const NSRect target = NSMakeRect(round(NSMidX(screenFrame) - pillW * 0.5),
-                                     round(NSMaxY(screenFrame) - pillH - 20.0 - drop),
+                                     round(NSMaxY(screenFrame) - pillH - top - drop),
                                      pillW, pillH);
     if (!NSEqualSizes(_fsPanel.frame.size, target.size)) {
         NSView *newHost = nil;
@@ -1691,8 +1693,9 @@ typedef NS_ENUM(NSInteger, PianoAXHandleKind) {
     _fsPulling = NO;
     _fsExpanded = YES;
     const CGFloat cardW = 264.0, cardH = 134.0;
+    const CGFloat top = piano_island_below(36.0, 8.0, NSWidth(screenFrame), NSHeight(screenFrame));
     const NSRect target = NSMakeRect(round(NSMidX(screenFrame) - cardW * 0.5),
-                                     round(NSMaxY(screenFrame) - cardH - 36.0),
+                                     round(NSMaxY(screenFrame) - cardH - top),
                                      cardW, cardH);
     NSView *newHost = nil;
     NSView *newGlass = pianoMakeLiquidGlassView(NSMakeRect(0, 0, cardW, cardH), 20.0, &newHost);

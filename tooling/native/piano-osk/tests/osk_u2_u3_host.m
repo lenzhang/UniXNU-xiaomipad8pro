@@ -347,6 +347,37 @@ static void testSelectionHandlesActionBarAndAutoHide(void) {
     assert(!assist.isSelectionBarVisible && !assist.areHandlesVisible);
 }
 
+bool piano_island_host_shown;   // macOS's Dynamic Island
+
+// What the three fingers bring up is under the island's strip (45 points at 1600 x 1068), and where it always was without one.
+static void testFullScreenPullIsClearOfTheIsland(void) {
+    const NSRect screen = NSMakeRect(0, 0, 1600, 1068);
+    for (int island = 0; island < 2; ++island) {
+        piano_island_host_shown = island;
+        PianoTouchAssist *assist = [[PianoTouchAssist alloc] initWithLiveMonitors:NO];
+        [assist setMockFullScreen:YES nativeAX:YES pid:7777 screenFrame:screen visibleFrame:screen];
+        uint8_t pkt[kTouchHidScreenReportBytes];
+        RawSlotSpec three[3];
+        for (unsigned i = 0; i < 3; ++i) three[i] = (RawSlotSpec){kTouchHidSlotTip, i + 1, toRawX(660 + 140 * i, screen), toRawY(1010, screen)};
+        buildScreenReport(pkt, three, 3);
+        [assist injectScreenReport:pkt length:sizeof(pkt) screenFrame:screen now:300.0];
+        for (unsigned i = 0; i < 3; ++i) three[i].ry = toRawY(964, screen);
+        buildScreenReport(pkt, three, 3);
+        [assist injectScreenReport:pkt length:sizeof(pkt) screenFrame:screen now:300.1];
+        assert(assist.isFullScreenPullVisible);
+        const CGFloat pulled = NSMaxY(screen) - NSMaxY(assist.fullScreenPanel.frame);
+        buildScreenReport(pkt, NULL, 0);
+        [assist injectScreenReport:pkt length:sizeof(pkt) screenFrame:screen now:300.2];
+        assert(assist.isFullScreenCardExpanded);
+        const CGFloat card = NSMaxY(screen) - NSMaxY(assist.fullScreenPanel.frame);
+        static CGFloat before;
+        if (island) assert(pulled == before + 33 && card == 53);   // both begin 8 points under the strip
+        else before = pulled, assert(pulled >= 20 && card == 36);
+        [assist dismissOverlays];
+    }
+    piano_island_host_shown = false;
+}
+
 static void testThreeFingerFullScreenPull(void) {
     PianoTouchAssist *assist = [[PianoTouchAssist alloc] initWithLiveMonitors:NO];
     const NSRect screen = NSMakeRect(0, 0, 1600, 1068);
@@ -454,6 +485,7 @@ int main(void) {
         testLiftWhileDraggingHandle();
         testSelectionHandlesActionBarAndAutoHide();
         testThreeFingerFullScreenPull();
+        testFullScreenPullIsClearOfTheIsland();
         puts("osk u2/u3 host PASS");
     }
     return 0;

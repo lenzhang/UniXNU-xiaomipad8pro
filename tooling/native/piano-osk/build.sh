@@ -28,7 +28,7 @@ link() {   # link "SOURCE..." OUTPUT FRAMEWORK...
   shift 2
   for framework in Carbon CoreFoundation CoreGraphics Foundation IOKit AppKit "$@"; do args+=(-framework "$framework"); done
   xcrun --sdk macosx clang -arch arm64e -mmacosx-version-min=14.0 -fobjc-arc -O2 -Wall -Wextra -Werror \
-    -F"$sdk/System/Library/PrivateFrameworks" \
+    -F"$sdk/System/Library/PrivateFrameworks" -I"$H/../piano-island" \
     -DTOUCH_KEYBOARD_ID="\"$id\"" -DTOUCH_KEYBOARD_PRODUCT='"PianoTouchKeyboard"' \
     -DTOUCH_KEYBOARD_APP='"/Library/Input Methods/PianoTouchKeyboard.app"' "${sources[@]}" "${args[@]}" -o "$output"
 }

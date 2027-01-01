@@ -43,10 +43,16 @@ NSView *PianoCreateUnlockRootView(NSString *status, void (^pin)(NSString *, Pian
 
 static std::vector<int32_t> gFace;   // what the pill was told
 static void (^gLook)(void);
+bool piano_island_host_shown;        // macOS's Dynamic Island
+static __weak NSView *gHud;
 NSView *PianoCreateFaceHud(void (^look)(void)) {
     gLook = look;
-    return [[NSView alloc] init];
+    NSView *hud = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 160, 44)];   // PianoFaceHudView.size
+    gHud = hud;
+    return hud;
 }
+// How far its top is below the page's.
+static CGFloat hudTop() { return NSHeight(gHud.superview.bounds) - NSMaxY(gHud.frame); }
 void PianoSetFaceHud(NSView *, int32_t state) { gFace.push_back(state); }
 
 // The fake daemon
@@ -277,6 +283,24 @@ int main() {
         CHECK(pump(5, ^{ return pageWords() == "pspsg"; }), "a page that is taken away says so");
         CHECK(pump(5, ^{ return gDeactivated == 1; }), "DidDeactivate");
         gDeactivated = 0;
+
+        // 4c. The face unlock hint: where it always was without macOS's Dynamic Island, clear of its strip with one, also after a turn
+        for (bool island : {false, true}) {
+            const int views = gViews;
+            piano_island_host_shown = island;
+            (void)invoke();
+            CHECK(pump(5, ^{ return gViews == views + 1 && gHud.superview; }), "UI");
+            NSView *content = gHud.superview;
+            const NSSize s = content.bounds.size;
+            const CGFloat top = island ? ceil(45 * fmax(s.width, s.height) / 1600) + 6 : 12;
+            CHECK(hudTop() == top && fabs(NSMidX(gHud.frame) - NSMidX(content.bounds)) <= 1, "the hint is in the middle, below the island's strip");
+            [content setFrameSize:NSMakeSize(s.height, s.width)];
+            CHECK(hudTop() == top && fabs(NSMidX(gHud.frame) - NSMidX(content.bounds)) <= 1, "and after a turn");
+            gPlugin->MechanismDeactivate(gMech);
+            CHECK(pump(5, ^{ return gDeactivated == 1; }), "DidDeactivate");
+            gDeactivated = 0;
+        }
+        piano_island_host_shown = false;
 
         // 5. Only "wrong_password" holds a system password back
         for (const char *err : {"unauthorized", "verify_unavailable", "wrong_password"}) {

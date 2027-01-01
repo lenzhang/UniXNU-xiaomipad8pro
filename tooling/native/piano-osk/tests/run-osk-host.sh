@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-flags=(-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all)
+flags=(-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I../../piano-island -DPIANO_ISLAND_HOST_TEST)
 for test in osk_policy touch_keys; do
   xcrun clang++ -std=c++17 "${flags[@]}" "$test.cpp" -o "$out/$test"
   "$out/$test"

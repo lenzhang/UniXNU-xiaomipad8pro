@@ -719,8 +719,9 @@ struct PianoUnlockRootView: View {
     @ViewBuilder
     private func portraitLayout(geo: GeometryProxy) -> some View {
         VStack(spacing: 0) {
+            // Below the face unlock hint, which ends 86 points down at the largest text and 95 at the normal one (IslandStrip.h).
             clockHeader(compact: false)
-                .padding(.top, max(48, geo.size.height * 0.06))
+                .padding(.top, max(88, geo.size.height * 0.06))
 
             Spacer(minLength: 16)
 

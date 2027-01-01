@@ -94,6 +94,7 @@ CXX_FLAGS=(
   -Werror
   -I"$SRC_DIR"
   -I"$SRC_DIR/Plugin"
+  -I"$SRC_DIR/../piano-island"
 )
 
 # 1. Build piano-unlock-ctl (arm64e)
