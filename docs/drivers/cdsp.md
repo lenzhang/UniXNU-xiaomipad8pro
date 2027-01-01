@@ -124,8 +124,10 @@ regression boot, B2 PAS and GLINK, and B3 calculator round trip require a tablet
 
 For an inference program that runs a model file through the NPU in blocks. The program maps the file read-only and imports all of
 it once. Then it maps two or three blocks at a time into its 3.5 GiB of DSP addresses, without a copy. Importing wires the pages
-and builds their tables. Mapping a block only writes level-2 entries: 260 of them for 520 MiB. Nothing here is measured on a
-tablet yet; the program for that is at the end of this section.
+and builds their tables. Mapping a block only writes level-2 entries: 260 of them for 520 MiB. Unmapping clears them, invalidates the
+bank's TLB and polls the SMMU for its confirmation every microsecond. Neither sleeps, logs or looks at the pages. Neither is
+measured on a tablet yet; the program for that is at the end of this section. The DSP's own MEM_MAP and MEM_UNMAP take 0.20 ms
+each, the same for 16 to 1024 MiB (DirectInfer, tablet 2, an rpcmem buffer). Map and unmap must stay in that order too.
 
 The library calls are in `fastrpc_import.h` (installed in `/usr/local/include/piano-fastrpc/`):
 
@@ -162,6 +164,7 @@ older driver answers the new selectors `kIOReturnUnsupported`, and the library `
 | `ENOMEM` / `kIOReturnNoMemory` | over the memory budget, or all 64 places are taken |
 | `ENOSPC` / `kIOReturnNoSpace` | no free run of DSP addresses for the window |
 | `EBUSY` / `kIOReturnBusy` | import: all 10 compute banks are in use. Release: the import has a window. Free: the window is registered |
+| `ENOTSUP` / `kIOReturnUnsupportedMode` | a part of the range is copy-on-write: the file is mapped with `MAP_PRIVATE` (below) |
 | `EPERM` / `kIOReturnNotPermitted` | `IMPORT_READ` from another process than the one that opened the connection |
 
 ### What holds for the memory
@@ -179,7 +182,12 @@ older driver answers the new selectors `kIOReturnUnsupported`, and the library `
 - **A write to the file** during the import changes the same wired pages. The DSP may then read old bytes, new bytes or both,
   because the CPU's caches are not cleaned again. **A truncate** does not free the wired pages: the DSP goes on reading them, with
   zeros after the new end in the last page that remains. Neither can make the DSP read another program's memory. (From XNU's
-  source: `ubc_setsize` and `memory_object_lock_page` leave wired pages.) Use `MAP_SHARED`; `MAP_PRIVATE` has not been examined.
+  source: `ubc_setsize` and `memory_object_lock_page` leave wired pages.)
+- **`MAP_PRIVATE` is refused** with `ENOTSUP`, before anything is wired. Such a mapping is copy-on-write, and XNU wires a
+  copy-on-write page by copying it first, also for reading (`vm_object_iopl_request`). The DSP would read the right bytes, but the
+  import would take the file's size in memory a second time without a word. Map the file with `MAP_SHARED`; `PROT_READ` is enough.
+  The driver asks XNU for each region's share mode (`mach_vm_region`, which looks at no page). Memory of the program itself is
+  refused only while it is copy-on-write, which it can be after a `fork`.
 - **`munmap` by the program** does not end an import. The import holds the pages itself.
 
 ### Lifetimes
@@ -200,6 +208,24 @@ every other buffer.
 | level-2 entries, ready to copy | 72 KB |
 | IOKit's own page lists, 8 bytes per page (not in the driver's budget) | about 36 MB |
 
+**Together with `mlock`.** The counters and limits below are from XNU's source, which the tablet's kernel is built from; the 80 %
+is from the kernel binary.
+
+- A page has one wire counter of 16 bits (`vmp_wire_count`). `mlock` adds one and the import adds one, so a page of the model is at
+  2. A window, MEM_MAP and a call add nothing. One more import of the same page adds one; with 64 imports for each of the 10
+  compute banks that is at most 640 for a file that is mapped once.
+- At 65,536 the kernel stops with the panic `vm_page_wire: wire_count overflow`. Only a range that maps the same page tens of
+  thousands of times gets there, and `mlock` alone does the same with such a range. The driver does not check for it.
+- The system's count of wired memory counts a page once, however often it is wired. So the import of a file that is under `mlock`
+  adds only the tables and lists above.
+- XNU limits `mlock` to 80 % of the RAM, per process (`vm.user_wire_limit`) and for everything wired in the system
+  (`vm.global_user_wire_limit`): about 19.8 GB on a 24 GB tablet. Over the limit `mlock` fails with `EAGAIN`. An import is the
+  kernel's wiring and is not checked against it; only the driver's budget limits it, with `ENOMEM` before anything is wired.
+- **The order matters: `mlock` first, then the import.** The system-wide check adds the size of the new `mlock` to everything
+  that is wired already, also when those are the same pages. After an import of 18.6 GB, `mlock` of the same file fails with
+  `EAGAIN`. Without `mlock` the import alone also keeps the pages in memory, until its release.
+- While 18.6 GB are wired, about 1 GB is left below the limit for the kernel and every other program. Check what `mlock` returns.
+
 The budget for ordinary buffers and writable imports is unchanged: 3/4 of the RAM, and at least 4 GiB less than all of it.
 Read-only imports may also use what is between that and the RAM minus 4 GiB, because 18.6 GB do not fit 3/4 of 24 GB. Both share
 the RAM minus 4 GiB. So a 24 GB tablet takes an 18.6 GB file, and **a 16 GB tablet takes at most 12 GiB**; there the
@@ -215,7 +241,7 @@ on the tablet:
 
 ```sh
 piano-fastrpc-import                                       # 520 MiB of a temporary file, 100 rounds
-piano-fastrpc-import --import 17600 --held 2 model.gguf    # steps through a model with two more windows in use
+piano-fastrpc-import --window 434 --import 17600 --held 2 model.gguf   # blocks of 455 MB of a model, three mapped at once
 ```
 
 It prints microseconds for the wiring, and the minimum, median, mean and maximum of map, MEM_MAP, MEM_UNMAP and unmap. The start
