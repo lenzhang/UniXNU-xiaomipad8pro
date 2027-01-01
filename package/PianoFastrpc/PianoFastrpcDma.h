@@ -77,8 +77,8 @@ class PfBufferMemory : public IOBufferMemoryDescriptor {
     uint64_t sourceOffset = 0;
     uint64_t payload = 0;                  // mapped bytes only, excluding tables and any import stub
     bool wired = false;                    // the pages are this descriptor's own
-    // A buffer of 2 MiB or more, as far as contiguous memory was there: runs of 2 MiB pieces, then runs of 64 KiB pieces, then
-    // the rest in pages. The base is then an empty stub. A run has no kernel address.
+    // A buffer of 2 MiB or more, as far as contiguous memory was there in time: runs of 2 MiB pieces, then the rest in pages. The
+    // base is then an empty stub. A run has no kernel address.
     struct Run {
         Run *next;
         IOMemoryDescriptor *pages;         // retained and prepared
@@ -90,11 +90,11 @@ class PfBufferMemory : public IOBufferMemoryDescriptor {
     uint64_t hinted = 0;                   // the bytes behind level-3 entries with the contiguous bit
     uint32_t large = 0;                    // the first blocks, which are level-2 block entries and have no table
     void takeRuns(uint64_t bytes, PfBatch *batch);
-    bool addRun(PfBatch *batch, unsigned size, uint64_t want);
-    bool keepRun(PfBatch *batch, unsigned count, uint64_t piece);
+    bool addRun(PfBatch *batch, uint64_t want);
+    bool keepRun(PfBatch *batch, unsigned count);
     bool takePages(uint64_t bytes, bool kernelView);
     bool fillTables(uint64_t bytes);
-    bool fillLeaves(IOMemoryDescriptor *pages, uint64_t bytes, uint64_t *leaves, uint64_t index);
+    bool fillLeaves(IOMemoryDescriptor *pages, uint64_t bytes, uint64_t *leaves);
     uint64_t ownSegment(uint64_t offset, IOByteCount *length);
     void maintain(uint64_t bytes, PfCacheOp op);
     bool initDma(uint64_t bytes, bool kernelView);

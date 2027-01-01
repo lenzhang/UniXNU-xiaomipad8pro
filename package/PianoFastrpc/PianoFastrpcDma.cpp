@@ -107,7 +107,7 @@ uint64_t *gRoots[PF_CLIENTS];               // each bank walks its root table fr
 IOBufferMemoryDescriptor *gRootMem[PF_CLIENTS];
 uint64_t gRootPa[PF_CLIENTS];               // each root table's physical address (off the start's stack frame)
 unsigned gBanksUp;                          // banks installed and translating
-uint64_t gMissed[2];                        // when a search for a piece of each size last failed (uptime, us; 0: never)
+uint64_t gMissed;                           // when a search for a contiguous piece last failed (uptime, us; 0: never)
 PfDmaFacts gFacts;                          // the counters and the last fault; pf_dma_facts() fills in the rest
 
 uint64_t pagePa(IOBufferMemoryDescriptor *memory, uint64_t offset, IOByteCount *run = nullptr) {
@@ -270,7 +270,7 @@ bool pf_dma_init(uint64_t ram) {
     }
     __atomic_store_n(&gBanksUp, 0u, __ATOMIC_RELEASE);
     gFacts = {};
-    gMissed[0] = gMissed[1] = 0;
+    gMissed = 0;
     pf_dma_budget_init(&gBudget, ram);
     gLock = IOLockAlloc();                  // last: the state text can be read from here on
     return gLock != nullptr;
@@ -560,77 +560,74 @@ PfBufferMemory *PfBufferMemory::make(uint64_t requested, bool kernelView, unsign
 }
 
 // ---- a buffer's memory ----
-// The DSP's large buffers want few TLB entries: one covers 2 MiB behind a level-2 block entry, 64 KiB behind sixteen level-3
-// entries with the contiguous bit, else 4 KiB. So a buffer of 2 MiB or more asks for contiguous 2 MiB pieces, then for 64 KiB
-// ones, and the VM's pages from anywhere fill the rest.
+// The DSP's large buffers want few TLB entries: one covers 2 MiB behind a level-2 block entry, else 4 KiB. So a buffer of 2 MiB or
+// more asks for contiguous 2 MiB pieces, and the VM's pages from anywhere fill the rest.
 //
-// A search for contiguous memory that fails takes about 0.24 s and holds up the whole system (measured; PianoA830 has the same
-// rule). So the first miss ends the asking for that size: at most two failed searches for a buffer, however large. After a miss
-// no buffer asks for that size or a larger one for 5 s. Searches that succeed go on where the last one ended, so all of them
-// together pass over the memory about once.
-constexpr uint64_t kPieceBytes[2] = {PF_IOVA_BLOCK, fastrpcsmmu::kContiguousBytes};
-constexpr uint64_t kMissPauseUs = 5000000;
+// XNU has no list of contiguous memory: a search reads page after page, with a 10 us sleep after every 1000, and copies pages in
+// use out of the way. Then every piece costs its own mapping, TLB flushes and release. So a buffer stops asking after 20 ms. By
+// the 0.24 s that a failed search takes (three passes over 16 GB, measured), XNU looks at about 4 GB in that time: memory with so
+// few free pieces is too fragmented to go on. A search under way cannot be cut short. So a failed one, which holds up the whole
+// system, ends the asking, and for 5 s no buffer asks (PianoA830 has the same rule).
+constexpr uint64_t kLargeUs = 20000, kMissPauseUs = 5000000;
 constexpr IOOptionBits kWired = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone);
 constexpr IOOptionBits kPageable = kWired | IOOptionBits(kIOMemoryPageable) | IOOptionBits(kIOMapWriteCombineCache);
 
 // The work space of one make(), too large for a kernel stack.
 struct PfBatch {
     static constexpr unsigned kPieces = 64;             // at most 128 MiB of kernel addresses, for a moment
+    uint64_t start;                                     // uptime, us
+    unsigned searches;
+    bool missed;
     IOBufferMemoryDescriptor *piece[kPieces];
     IOAddressRange range[kPieces];
     uint64_t block[PF_IOVA_BLOCKS];                     // the buffer's level-2 block entries
 };
 
-static bool maySearch(unsigned size) {
-    const uint64_t now = uptimeUs();
+void PfBufferMemory::takeRuns(uint64_t bytes, PfBatch *batch) {
+    batch->start = uptimeUs();
     IOLockLock(gLock);
-    const bool may = !gMissed[size] || now - gMissed[size] >= kMissPauseUs;
+    const bool may = !gMissed || batch->start - gMissed >= kMissPauseUs;
     if (!may) ++gFacts.paused;
     IOLockUnlock(gLock);
-    return may;
-}
-static void noteSearches(unsigned size, unsigned searches, bool missed) {
+    if (!may) return;
+    while (bytes - runBytes >= PF_IOVA_BLOCK && addRun(batch, (bytes - runBytes) / PF_IOVA_BLOCK)) {}
+    // A piece was zeroed through the CPU's cache, before its pages became write-combined: nothing may write those lines back
+    // over the program's data, and the DSP does not see them.
+    maintain(runBytes, PfCacheOp::CleanInvalidate);
     const uint64_t now = uptimeUs();
     IOLockLock(gLock);
-    gFacts.searches += searches;
-    if (missed) {
+    gFacts.searches += batch->searches;
+    if (batch->missed) {
         ++gFacts.misses;
-        for (unsigned larger = 0; larger <= size; ++larger) gMissed[larger] = now;
+        gMissed = now;
     }
     IOLockUnlock(gLock);
 }
-
-void PfBufferMemory::takeRuns(uint64_t bytes, PfBatch *batch) {
-    for (unsigned size = 0; size < 2; ++size) {
-        const auto want = [&] {return (bytes - runBytes) / kPieceBytes[size];};
-        if (want() && maySearch(size)) while (want() && addRun(batch, size, want())) {}
-    }
-}
-// Up to kPieces pieces as one run. False: no more of this size.
+// Up to kPieces pieces as one run. False: no more.
 // Each piece comes with a kernel mapping. All of a program's buffers together would fill the kernel's address range that the
 // GPU's buffers need too, so the run gets a descriptor of its own over the same VM objects (kIOMemoryPersistent), wires the
 // pages through it, and the pieces go back: that ends their mappings and their wiring, not the pages.
-__attribute__((noinline)) bool PfBufferMemory::addRun(PfBatch *batch, unsigned size, uint64_t want) {
-    const uint64_t piece = kPieceBytes[size];
+__attribute__((noinline)) bool PfBufferMemory::addRun(PfBatch *batch, uint64_t want) {
     unsigned count = 0;
-    bool missed = false;
-    while (count < want && count < PfBatch::kPieces) {
+    while (count < want && count < PfBatch::kPieces && uptimeUs() - batch->start < kLargeUs) {
+        ++batch->searches;
         IOBufferMemoryDescriptor *const got = IOBufferMemoryDescriptor::inTaskWithOptions(
-            kernel_task, kWired | IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMapWriteCombineCache), piece, piece);
-        missed = !got;
-        if (missed) break;
+            kernel_task, kWired | IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMapWriteCombineCache),
+            PF_IOVA_BLOCK, PF_IOVA_BLOCK);
+        batch->missed = !got;
+        if (!got) break;
         // Highest kernel address first. IOKit joins ranges that follow each other into one memory entry, and XNU panics when an
-        // entry of the kernel map covers two guard object slots. 64 KiB pieces are such slots, often side by side.
+        // entry of the kernel map covers two of its guard object slots, as pieces of up to 256 KiB are.
         unsigned at = count++;
         for (; at && batch->piece[at - 1]->getBytesNoCopy() < got->getBytesNoCopy(); --at) batch->piece[at] = batch->piece[at - 1];
         batch->piece[at] = got;
     }
-    noteSearches(size, count + missed, missed);
-    const bool kept = count && keepRun(batch, count, piece);
+    const bool kept = count && keepRun(batch, count);
     for (unsigned i = 0; i < count; ++i) batch->piece[i]->release();
-    return kept && !missed;
+    return kept && !batch->missed;
 }
-__attribute__((noinline)) bool PfBufferMemory::keepRun(PfBatch *batch, unsigned count, uint64_t piece) {
+__attribute__((noinline)) bool PfBufferMemory::keepRun(PfBatch *batch, unsigned count) {
+    constexpr uint64_t piece = PF_IOVA_BLOCK;
     for (unsigned i = 0; i < count; ++i) {
         batch->range[i].address = reinterpret_cast<uintptr_t>(batch->piece[i]->getBytesNoCopy());
         batch->range[i].length = piece;
@@ -648,7 +645,7 @@ __attribute__((noinline)) bool PfBufferMemory::keepRun(PfBatch *batch, unsigned 
         const uint64_t pa = run->pages->getPhysicalSegment(at, &segment, kIOMemoryMapperNone);
         ok = pa && !(pa & (piece - 1)) && segment >= piece;
         for (uint64_t page = 0; ok && page < piece; page += kPage) ok = pianoram::linearMapped(pa + page);
-        if (ok && piece == PF_IOVA_BLOCK) batch->block[large + at / piece] = fastrpcsmmu::blockOf(fastrpcsmmu::pageEntry(pa));
+        if (ok) batch->block[large + at / piece] = fastrpcsmmu::blockOf(fastrpcsmmu::pageEntry(pa));
     }
     if (!ok) {
         if (prepared) run->pages->complete(kIODirectionInOut);
@@ -660,7 +657,7 @@ __attribute__((noinline)) bool PfBufferMemory::keepRun(PfBatch *batch, unsigned 
     while (*end) end = &(*end)->next;
     *end = run;
     runBytes += run->bytes;
-    if (piece == PF_IOVA_BLOCK) large += count;
+    large += count;
     return true;
 }
 
@@ -681,10 +678,11 @@ __attribute__((noinline)) bool PfBufferMemory::takePages(uint64_t bytes, bool ke
     return false;
 }
 
-// Level-3 entries for all of pages, from entry `index` of the tables on. Where 64 KiB are contiguous and aligned they get the
+// Level-3 entries for all of pages. Where 64 KiB are contiguous and aligned they get the
 // contiguous bit: a table covers an aligned 2 MiB of the DSP's addresses, so every sixteenth entry starts an aligned 64 KiB.
-__attribute__((noinline)) bool PfBufferMemory::fillLeaves(IOMemoryDescriptor *pages, uint64_t bytes, uint64_t *leaves, uint64_t index) {
+__attribute__((noinline)) bool PfBufferMemory::fillLeaves(IOMemoryDescriptor *pages, uint64_t bytes, uint64_t *leaves) {
     using namespace fastrpcsmmu;
+    uint64_t index = 0;
     for (uint64_t offset = 0; offset < bytes;) {
         IOByteCount run = 0;
         uint64_t pa = pages->getPhysicalSegment(offset, &run, kIOMemoryMapperNone);
@@ -708,14 +706,7 @@ bool PfBufferMemory::fillTables(uint64_t bytes) {
     tables = tablePages(count);
     if (!tables) return false;
     uint64_t *const leaves = static_cast<uint64_t *>(tables->getBytesNoCopy());
-    uint64_t index = 0, skip = large;
-    for (const Run *run = runs; run; run = run->next) {
-        // A run is all 2 MiB pieces or all 64 KiB ones.
-        if (skip) {skip -= run->bytes / PF_IOVA_BLOCK; continue;}
-        if (!fillLeaves(run->pages, run->bytes, leaves, index)) return false;
-        index += run->bytes / kPage;
-    }
-    if ((rest || !runs) && !fillLeaves(rest ? rest : this, bytes - runBytes, leaves, index)) return false;
+    if (!fillLeaves(rest ? rest : this, bytes - runBytes, leaves)) return false;
     cleanTable(leaves, count * kPage);
     return true;
 }
@@ -726,12 +717,7 @@ bool PfBufferMemory::initDma(uint64_t bytes, bool kernelView) {
     if (bytes >= PF_IOVA_BLOCK && !kernelView) batch = static_cast<PfBatch *>(IOMallocType(PfBatch));
     if (batch) takeRuns(bytes, batch);
     const bool ready = takePages(bytes, kernelView) && fillTables(bytes);
-    if (ready) {
-        // A piece was zeroed through the CPU's cache, before its pages became write-combined: nothing may write those lines back
-        // over the program's data, and the DSP does not see them.
-        maintain(runBytes, PfCacheOp::CleanInvalidate);
-        iova = mapBlocks(bank, bytes, tables, batch ? batch->block : nullptr, large);
-    }
+    if (ready) iova = mapBlocks(bank, bytes, tables, batch ? batch->block : nullptr, large);
     if (batch) IOFreeType(batch, PfBatch);
     if (!iova) return false;
     payload = bytes;                        // from here on free() returns the charge

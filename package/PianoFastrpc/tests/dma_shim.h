@@ -138,9 +138,10 @@ inline bool isWired(uint64_t pa) {
 // after a 2 MiB boundary; or all in one aligned piece.
 enum class Layout {Scattered, Mixed, Misaligned, Contiguous};
 inline Layout layout;
-// Contiguous memory: how many pieces of 2 MiB and of 64 KiB the system has, and what the driver's searches cost.
-inline uint64_t available[2];
-inline unsigned searched[2], missed[2];
+// Contiguous memory: how many pieces of 2 MiB the system has, the driver's searches, and how long each takes (us).
+inline uint64_t available;
+inline unsigned searched, missed;
+inline uint64_t searchTakes;
 inline bool misplaced;                               // pieces that are not aligned as asked
 inline uint64_t pieceBytes, pieceBytesHigh;          // the pieces' kernel mappings, now and at most
 inline uint64_t pieceSlots;                          // kernel addresses given to pieces so far
@@ -391,23 +392,23 @@ public:
     }
     bool initContiguous(task_t task, IOOptionBits options, uint64_t bytes, uint64_t align) {
         using namespace dmashim;
-        const unsigned size = bytes == 2 << 20 ? 0 : 1;
-        rule(task == kernel_task && !lockHeld && align == bytes && (!size || bytes == 64 << 10) && (options & kIOMapWriteCombineCache) &&
+        rule(task == kernel_task && !lockHeld && align == bytes && bytes == 2 << 20 && (options & kIOMapWriteCombineCache) &&
              !(options & kIOMemoryPageable), "a strange contiguous piece");
-        ++searched[size];
+        ++searched;
+        now += searchTakes;
         const bool failed = fails();
-        if (failed || !available[size]) {++missed[size]; return false;}
-        --available[size];
-        if (!size) nextLarge = (nextLarge + bytes - 1) & ~(bytes - 1);
+        if (failed || !available) {++missed; return false;}
+        --available;
+        nextLarge = (nextLarge + bytes - 1) & ~(bytes - 1);
         piece = std::make_shared<PieceObject>(PieceObject{nextLarge + (misplaced ? 4096 : 0), bytes});
         nextLarge += 3 * bytes;                      // no two pieces adjoin
         piece->wire();
         for (uint64_t o = 0; o < bytes; o += 4096) dirty[piece->pa + o] = 64;
         length = bytes;
-        // Side by side in chunks of eight slots, in no order, as XNU's guard objects put them. Never used again.
+        // Side by side in chunks of eight slots, in no order, as XNU's guard objects put small pieces. Never used again.
         static constexpr uint64_t order[8] = {2, 3, 0, 7, 6, 4, 5, 1};
         const uint64_t slot = pieceSlots++;
-        kernelAddress = 0xfffffff000000000ull + (size ? 0 : 1ull << 35) + (slot / 8 * 8 + order[slot % 8]) * bytes;
+        kernelAddress = 0xfffffff000000000ull + (slot / 8 * 8 + order[slot % 8]) * bytes;
         pieceBytesHigh = std::max(pieceBytesHigh, pieceBytes += bytes);
         return true;
     }
