@@ -35,7 +35,7 @@ steps() {
 if [ "${1:-}" = --log ]; then steps "${2:?--log FILE}"; exit; fi
 [ $# = 0 ] || { sed -n '3,7p' "$0" | cut -c3-; exit 64; }
 [ "$(id -u)" = 0 ] || { echo "run it as root"; exit 64; }
-IF=$(networksetup -listallhardwareports | awk '/^Hardware Port: Wi-Fi$/ { w = 1; next } w && /^Device: / { print $2; exit }')
+IF=$(networksetup -listallhardwareports | awk '/^Hardware Port: Wi-Fi$/ { w = 1; next } w && /^Device: en/ { print $2; exit }')
 IF=${IF:-en0}
 ROUTER=$(ipconfig getoption "$IF" router 2>/dev/null)
 [ -n "$ROUTER" ] || { echo "VOID: $IF has no address and router: join a Wi-Fi network first"; exit 2; }
