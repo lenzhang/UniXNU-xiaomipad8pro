@@ -33,7 +33,11 @@
 #define PPS_WITHDRAW_RETRY_MS 2000u
 #define NOTIFY_HOLD_MS 3000u      /* T-14b: a UCSI notification in flight younger than this holds the limits in force, */
 #define NOTIFY_HOLD_MAX 3u        /* for at most this many decisions in a row; then the contract counts as lost */
-#define HV_PD_ROW_MA 1600u       /* stock in_pd: a fixed 9 V PD source's input row */
+#define HV_PD_ROW_MA 1600u       /* stock in_pd, and the most the firmware requests for a fixed 9 V by voltage (0x21018) */
+#define HV_FIXED_MORE_MS 10000u  /* a fixed 9 V stands this long before more current is asked: two charger cycles read its list anew */
+#define RECHARGE_BP 9900         /* after full, what a load above the charger took is put back from here (X: 9700) */
+#define HV_CUT_STEP_MA 500u      /* a 9 V that sags gives this much less the next time, never below 1600, */
+#define HV_CUT_MS 480000u        /* and the whole current is tried again after this */
 #define FCC_TBAT_MIN 15
 #define FCC_DERATE_FROM 48
 #define FCC_DERATE_STEP 300u
@@ -419,6 +423,8 @@ int piano_charge_write_allowed(const PianoChargeConfig *c, uint32_t property, ui
     case PIANO_CHG_QC_VOLT: return bytes == 4 && (c->qc3 || (c->qc && c->strict_contract)) && (value == 5000 || value == HV_MV);
     case PIANO_CHG_PPS: {
         const uint32_t mv = (value >> 16) * 20, ma = (value & 0xffffu) * 50;
+        if (piano_charge_fixed_ma(value))
+            return bytes == 4 && stock_pd(c) && c->strict_contract && c->hv && ma > HV_PD_ROW_MA && ma <= PIANO_CHG_ICL_ABS_MAX;
         return bytes == 4 && piano_charge_pps_enabled(c) && mv == HV_MV &&
                ma >= HV_PPS_MIN_MA && ma <= (piano_charge_pd_buck(c) ? PIANO_CHG_PD_REQUEST_MAX_MA : HV_PPS_MAX_MA);
     }
@@ -444,6 +450,11 @@ int piano_charge_write_slot(uint32_t property)
 static void reset_tries(PianoChargeState *s)
 {
     for (unsigned i = 0; i < PIANO_CHG_SLOTS; ++i) s->tries[i] = s->mismatch[i] = s->rewrites[i] = 0;
+}
+
+int piano_charge_slot(uint32_t property, uint32_t value)
+{
+    return property == PIANO_CHG_PPS && piano_charge_fixed_ma(value) ? PIANO_CHG_S_FIXED_MA : piano_charge_write_slot(property);
 }
 
 /* A new step (or none): what was seen at the old one does not count for it. */
@@ -489,7 +500,7 @@ static void forget(const PianoChargeConfig *c, PianoChargeState *s, uint64_t now
     s->touched = s->pending = 0;
     reset_tries(s);
     s->hv = PIANO_CHG_HV_OFF;
-    s->hv_pps = s->pps_acked = s->pps_failed = s->pps_buck_refused = 0;
+    s->hv_pps = s->pps_acked = s->pps_failed = s->pps_buck_refused = s->fixed_ma_asked = 0;
     s->hv_qc = 0;
     s->hv_list = 0;
     s->hv_ma = 0;
@@ -517,8 +528,13 @@ void piano_charge_init(PianoChargeState *s)
 
 void piano_charge_ack(PianoChargeState *s, uint32_t property, uint32_t value, int32_t retcode)
 {
-    const int slot = piano_charge_write_slot(property);
+    const int slot = piano_charge_slot(property, value);
     if (slot < 0) return;
+    if (slot == PIANO_CHG_S_FIXED_MA) {   /* the answer says nothing: the request the source accepted does (strict_hv) */
+        s->pending &= (uint8_t)~(1u << slot);
+        s->fixed_ma_asked = (uint8_t)(value & 0xffu);
+        return;
+    }
     if (property == PIANO_CHG_PPS && s->volt_want_prop == property && s->volt_want_value == value &&
         (s->pending & (1u << slot))) {
         if (retcode) s->pps_failed = 1;
@@ -1203,6 +1219,44 @@ static int hv_waiting(const PianoChargeState *s, uint64_t now, int parity)
     return now < s->hv_backoff_until_ms || (!parity && now < s->hv_retry_ms);
 }
 
+/* More current from the fixed 9 V in force (docs/drivers/charging-policy.md 33.2). 0x21018 names a voltage and the firmware requests
+ * at most 1600 mA for it. For a plain PD source (type 10) it takes 0x21017 as two steps: that voltage's fixed object at 1600 mA at
+ * most, then the current of the word for the voltage in force, up to the object's own. The word here names no voltage a source has,
+ * so the first step does nothing. The input limit stays where it is: only a new request read back from UCSI raises it, so a source
+ * or a firmware that refuses leaves the 1600 mA and is not asked for the same again on this attach. */
+static void ask_fixed_current(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p,
+                              uint64_t now, uint32_t budget)
+{
+    const uint32_t ma = budget / 50 * 50;
+    if (!stock_pd(c) || ma <= HV_PD_ROW_MA || ma / 50 <= s->fixed_ma_asked || in->contract_ma >= ma || in->type != PIANO_CHG_T_PD ||
+        !(in->valid & PIANO_CHG_IN_TYPE) || !(in->valid & PIANO_CHG_IN_PDOS) || (in->valid & PIANO_CHG_IN_PDO_UCSI) ||
+        !s->hv_on_ms || now < s->hv_on_ms + HV_FIXED_MORE_MS || s->volt_set_prop != PIANO_CHG_PD_FIXED || s->volt_set_value != HV_MV ||
+        (s->pending & (1u << PIANO_CHG_S_VOLT)) || !piano_charge_listed_object(in, 0, HV_MV, ma)) return;
+    plan_write(c, s, p, now, PIANO_CHG_S_FIXED_MA, PIANO_CHG_PPS, piano_charge_fixed_ma_word(ma), 4);
+}
+
+/* A 9 V that sagged under more than 1600 mA: the next session asks and draws HV_CUT_STEP_MA less, and after HV_CUT_MS the whole. */
+static uint32_t hv_cut(const PianoChargeState *s, uint64_t now, uint32_t ma)
+{
+    return s->hv_cut_ma && now - s->hv_cut_ms < HV_CUT_MS ? umin(ma, s->hv_cut_ma) : ma;
+}
+
+/* What a PPS request is drawn at: above stock's row not to the last milliampere (PIANO_CHG_PPS_BAND_MA). */
+static uint32_t pps_draw(uint32_t ma)
+{
+    return ma > PIANO_CHG_PPS_ROW_MA ? umax(ma - PIANO_CHG_PPS_BAND_MA, PIANO_CHG_PPS_ROW_MA) : ma;
+}
+
+static void hv_sagged(PianoChargeState *s, uint64_t now)
+{
+    if (!s->pd_hv_sag && s->icl_set > HV_PD_ROW_MA) {
+        s->hv_cut_ma = (uint16_t)umax(s->icl_set - umin(s->icl_set, HV_CUT_STEP_MA), HV_PD_ROW_MA);
+        s->hv_cut_ms = now;
+        s->fixed_ma_asked = 0;
+    }
+    s->pd_hv_sag = 1;
+}
+
 /* Bounded buck session. A voltage transition is only planned after the reduced currents are ACKed and ICL is read back;
  * the actual new RDO plus VBUS, not that voltage request's ACK, authorizes the larger input current. */
 static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p,
@@ -1350,19 +1404,23 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
         strict_fallback(in, s, p, PIANO_CHG_FALLBACK_SAFETY); return 0;
     }
     const int source = (in->valid & PIANO_CHG_IN_SOURCE) != 0;
-    const uint32_t fixed9_cap = stock_pd(c) ? HV_PD_ROW_MA : pd_buck ? PIANO_CHG_ICL_ABS_MAX : 5000u;
-    const uint32_t fixed9 = source ? umin(in->fixed9_ma, fixed9_cap) : 0;
+    const uint32_t fixed9_cap = pd_buck ? PIANO_CHG_ICL_ABS_MAX : 5000u;
+    const uint32_t fixed9 = source ? hv_cut(s, now, umin(in->fixed9_ma, fixed9_cap)) : 0;
     const uint32_t max_pps = stock_pd(c) ? umin(pps_cap, PIANO_CHG_ICL_ABS_MAX) : pps_cap;
     const int pps_tried = s->pps_buck_refused && fixed9 >= HV_FIXED_MIN_MA;
     int pps = c->hv == 2 && !pps_tried;
     const uint32_t apdo9 = source && !pps_tried && piano_charge_pps_enabled(c) ?
-                           umin(in->pps9_ma, max_pps) / 50 * 50 : 0;
+                           hv_cut(s, now, umin(in->pps9_ma, max_pps)) / 50 * 50 : 0;
     if (c->hv_order) {
         /* the Ubuntu port's order: the mode's own object, else the other one this source offers at 9 V; an object once asked
          * for stays the one judged (a change of offer ends it below, as the budget goes to 0) */
         if (s->hv == PIANO_CHG_HV_ASKED || s->hv == PIANO_CHG_HV_ON) pps = s->hv_pps;
         else if (pps && apdo9 < HV_PPS_MIN_MA && fixed9 >= HV_FIXED_MIN_MA) pps = 0;
-        else if (!pps && fixed9 < HV_FIXED_MIN_MA && apdo9 >= HV_PPS_MIN_MA) pps = 1;
+        else if (!pps && apdo9 >= HV_PPS_MIN_MA &&
+                 (fixed9 < HV_FIXED_MIN_MA ||
+                  /* a PPS source (type 11, 12) gets 1600 mA at most for its fixed 9 V (0x21018) and no word for more */
+                  (stock_pd(c) && (in->valid & PIANO_CHG_IN_TYPE) && in->type >= PIANO_CHG_T_PPS &&
+                   in->type <= PIANO_CHG_T_PD_VERIFY && apdo9 > umin(fixed9, HV_PD_ROW_MA)))) pps = 1;
     }
     const uint32_t budget = pps ? apdo9 : fixed9;
     if (pps && at9 && in->contract_protocol == 2 && (!pps_active || in->contract_mv != HV_MV ||
@@ -1403,6 +1461,11 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
         s->hv = PIANO_CHG_HV_ON;
         s->hv_pps = (uint8_t)pps;
         s->hv_ma = umin(in->contract_ma, budget);
+        if (!pps) ask_fixed_current(c, in, s, p, now, budget);
+        else if (stock_pd(c)) {
+            s->hv_ma = pps_draw(s->hv_ma);
+            if (s->hv_cut_ma && budget > requested_ma) want_volt(s, PIANO_CHG_PPS, piano_charge_pps_word(HV_MV, budget));
+        }
         return pd_buck ? s->hv_ma : umin(s->hv_ma, PIANO_CHG_ICL_CAP);
     }
     if (s->hv == PIANO_CHG_HV_ASKED) {
@@ -1472,6 +1535,28 @@ static uint32_t list_fixed9_ma(const PianoChargeInput *in)
     return ma;
 }
 
+/* A PPS source's own 9 V range in the firmware's list, for a list that is no table of wire objects (APDO first, as the Xiaomi
+ * charger's after MiPPS: PIANO_CHG_IN_PDO_CANON keeps its fixed objects only, and before our first request nothing decodes at all). Its
+ * fixed 9 V would give 1600 mA (0x21018). 0: nothing beyond that to ask, or it was refused on this attach. */
+static uint32_t list_pps9_ma(const PianoChargeConfig *c, const PianoChargeInput *in, const PianoChargeState *s, uint64_t now)
+{
+    uint32_t ma = 0;
+    if (!stock_pd(c) || !piano_charge_pps_enabled(c) || s->pps_buck_refused || !(in->valid & PIANO_CHG_IN_TYPE) ||
+        in->type < PIANO_CHG_T_PPS || in->type > PIANO_CHG_T_PD_VERIFY) return 0;
+    for (unsigned i = 0; (in->valid & PIANO_CHG_IN_PDOS) && i < in->pdos && i < 7; ++i)
+        if (in->pdo[i][0] >= 3300 && in->pdo[i][0] < in->pdo[i][1] && in->pdo[i][0] <= HV_MV && in->pdo[i][1] >= HV_MV &&
+            in->pdo[i][1] <= 11000 && in->pdo[i][2] <= 5000) ma = umax(ma, in->pdo[i][2]);
+    ma = hv_cut(s, now, umin(ma, pps_request_max(c))) / 50 * 50;
+    return ma > HV_PD_ROW_MA ? ma : 0;
+}
+
+/* The request in force read as a PPS one for 9 V, though no table names its object: USB PD's programmable RDO, 20 mV and 50 mA. The
+ * captured 0x7301f441 reads 5000 mV 3250 mA this way. */
+static uint32_t rdo_pps9_ma(const PianoChargeInput *in)
+{
+    return (in->valid & PIANO_CHG_IN_PD_UNMAPPED) && (in->pd_rdo >> 9 & 0x7ffu) * 20 == HV_MV ? (in->pd_rdo & 0x7fu) * 50 : 0;
+}
+
 /* The fixed 5 V object's current of the firmware's list, 0 when it names none. */
 static uint32_t list_5v_ma(const PianoChargeInput *in)
 {
@@ -1482,7 +1567,9 @@ static int list_session(const PianoChargeConfig *c, const PianoChargeInput *in, 
 {
     if (!c->strict_contract || c->hv != 1 || !piano_charge_pd_buck(c) || !stock_pd(c)) return 0;
     if (s->hv_list) return 1;
-    return pd_unmapped_5v(in) && s->hv == PIANO_CHG_HV_OFF && !volt_raised(s) && !s->contract_transition &&
+    const int pps_unnamed = strict_contract(in) && (in->valid & PIANO_CHG_IN_PDO_CANON) && in->contract_mv < HV_5V_MAX_MV &&
+                            !in->pps9_ma && list_pps9_ma(c, in, s, in->now_ms);
+    return (pd_unmapped_5v(in) || pps_unnamed) && s->hv == PIANO_CHG_HV_OFF && !volt_raised(s) && !s->contract_transition &&
            !s->contract_mode_change && s->contract_mode == c->hv && !(s->pending & (1u << PIANO_CHG_S_VOLT));
 }
 
@@ -1510,7 +1597,10 @@ static uint32_t strict_list(const PianoChargeConfig *c, const PianoChargeInput *
      * for "undecodable, or fixed 9 V, or a notification in flight" called that gap a loss and sent the source back to 5 V.
      * Only a decoded request for another voltage contradicts the session. */
     const int other = strict_contract(in) && in->contract_mv != HV_MV;
-    const uint32_t ma9 = list_fixed9_ma(in);
+    const uint32_t apdo9 = list_pps9_ma(c, in, s, now);
+    const int raised = s->hv == PIANO_CHG_HV_ON || s->hv == PIANO_CHG_HV_ASKED;
+    const int pps = raised ? s->hv_pps : apdo9 != 0;
+    const uint32_t ma9 = pps ? apdo9 : list_fixed9_ma(in);
     const int auth = !c->mipps_required || (in->valid & (PIANO_CHG_IN_PD_AUTH | PIANO_CHG_IN_PD_STANDARD));
     const int healthy = gauge_fresh(in, now) && t->valid && (in->safety & PIANO_CHG_SAFE_ALL) == PIANO_CHG_SAFE_ALL &&
                         !in->faults && !s->contact_trip &&
@@ -1520,8 +1610,32 @@ static uint32_t strict_list(const PianoChargeConfig *c, const PianoChargeInput *
     const uint8_t why = !charge_ok ? PIANO_CHG_FALLBACK_HEALTH : !wanted ? PIANO_CHG_FALLBACK_MODE :
                         !auth ? PIANO_CHG_FALLBACK_AUTH : !healthy ? PIANO_CHG_FALLBACK_SAFETY :
                         ma9 < HV_FIXED_MIN_MA && typed && unmapped ? PIANO_CHG_FALLBACK_SOURCE : PIANO_CHG_FALLBACK_NO_CONTRACT;
-    if (s->hv == PIANO_CHG_HV_ON || s->hv == PIANO_CHG_HV_ASKED) {
-        if (wanted && healthy && auth && typed && ma9 >= HV_FIXED_MIN_MA) {
+    if (raised) {
+        const uint32_t asked = pps ? (s->volt_want_value & 0xffffu) * 50 : 0;
+        /* no request for 9 V read back in the time of two cycles: not the PPS object's, and the pump could not start from it */
+        const int unnamed = s->hv == PIANO_CHG_HV_ON && s->ladder_obj == 0xffu && s->hv_on_ms && now >= s->hv_on_ms + HV_FIXED_MORE_MS;
+        const int refused = pps && (s->pps_failed || piano_charge_pps_expired(s, now) || unnamed);
+        if (pps && wanted && healthy && auth && typed && !refused && asked <= ma9) {
+            /* The answer to the request and the bus carry this session, as they do the pump's (pps_measured). The input passes the
+             * 1600 mA of any 9 V request only once the request read back names 9 V and the current. */
+            if (at9 && !other && s->pps_acked) {
+                if (s->hv == PIANO_CHG_HV_ASKED) {p->events |= PIANO_CHG_EV_HV_ON; s->hv_ma = umin(asked, HV_PD_ROW_MA);}
+                const uint32_t named = strict_contract(in) ? (in->contract_protocol == 2 ? in->contract_ma : 0) : rdo_pps9_ma(in);
+                if (named) {
+                    s->hv_ma = pps_draw(umin(named, asked));
+                    s->ladder_obj = strict_contract(in) ? in->contract_object : in->rdo_object;
+                } else if (unmapped || strict_contract(in)) s->hv_ma = umin(asked, HV_PD_ROW_MA);
+                s->hv = PIANO_CHG_HV_ON;
+                s->contract_transition = 0;
+                if (s->hv_cut_ma && ma9 > asked) want_volt(s, PIANO_CHG_PPS, piano_charge_pps_word(HV_MV, ma9));
+                return s->hv_ma;
+            }
+            if (s->hv == PIANO_CHG_HV_ASKED && now < s->hv_asked_ms + HV_SETTLE_MS) {
+                s->contract_transition = 1;
+                return 0;
+            }
+        }
+        if (!pps && wanted && healthy && auth && typed && ma9 >= HV_FIXED_MIN_MA) {
             if (at9 && !other && !(s->pending & (1u << PIANO_CHG_S_VOLT)) && s->volt_set_prop == PIANO_CHG_PD_FIXED &&
                 s->volt_set_value == HV_MV) {
                 if (s->hv == PIANO_CHG_HV_ASKED) p->events |= PIANO_CHG_EV_HV_ON;
@@ -1540,7 +1654,8 @@ static uint32_t strict_list(const PianoChargeConfig *c, const PianoChargeInput *
          * followed, or a 9 V that was reached and left (the bus out of the window, the list or the type changed, another request
          * decoded), is a transition of the source's: asked again as hv_failed says. */
         const int gate = !(wanted && healthy && auth);
-        const int timeout = s->hv == PIANO_CHG_HV_ASKED && now >= s->hv_asked_ms + HV_SETTLE_MS;
+        const int timeout = refused || (s->hv == PIANO_CHG_HV_ASKED && now >= s->hv_asked_ms + HV_SETTLE_MS);
+        if (pps && timeout) s->pps_buck_refused = 1;   /* the fixed 9 V goes first from now on */
         p->fallback = timeout ? PIANO_CHG_FALLBACK_TIMEOUT : gate ? why : PIANO_CHG_FALLBACK_READBACK;
         s->hv = PIANO_CHG_HV_OFF;
         s->hv_ma = 0;
@@ -1559,7 +1674,7 @@ static uint32_t strict_list(const PianoChargeConfig *c, const PianoChargeInput *
         p->fallback = PIANO_CHG_FALLBACK_READBACK;
         return 0;
     }
-    if (!(wanted && healthy && auth && typed && unmapped && ma9 >= HV_FIXED_MIN_MA && at5) ||
+    if (!(wanted && healthy && auth && typed && (unmapped || (pps && strict_contract(in))) && ma9 >= HV_FIXED_MIN_MA && at5) ||
         s->hv != PIANO_CHG_HV_OFF || hv_waiting(s, now, 0) || in->cp_first) {
         /* at 5 V and nothing to ask: the session ends here (the 5 V row of the unmapped state is the decision's) */
         if (in->cp_first && s->hv == PIANO_CHG_HV_OFF) p->ladder_refusal = PIANO_CHG_LREF_ORDER;
@@ -1573,11 +1688,12 @@ static uint32_t strict_list(const PianoChargeConfig *c, const PianoChargeInput *
     s->transition_ma = barrier_ma(in, umin(ma9, umax(list_5v_ma(in), 500)));
     if (!strict_barrier(in, s)) {p->fallback = PIANO_CHG_FALLBACK_READBACK; return 0;}
     s->hv = PIANO_CHG_HV_ASKED;
-    s->hv_pps = s->hv_qc = 0;
+    s->hv_pps = (uint8_t)pps;
+    s->hv_qc = s->pps_acked = s->pps_failed = 0;
     s->hv_ma = umin(ma9, HV_PD_ROW_MA);
     s->hv_asked_ms = now;
     s->ladder_obj = 0xffu;   /* the list's entry, not a wire position: nothing to compare a later request's object with */
-    want_volt(s, PIANO_CHG_PD_FIXED, HV_MV);
+    want_volt(s, pps ? PIANO_CHG_PPS : PIANO_CHG_PD_FIXED, pps ? piano_charge_pps_word(HV_MV, ma9) : HV_MV);
     p->events |= PIANO_CHG_EV_HV_ASKED;
     return 0;
 }
@@ -1824,6 +1940,29 @@ static void plan_enable(const PianoChargeConfig *c, const PianoChargeInput *in, 
     plan_write(c, s, p, now, PIANO_CHG_S_ENABLE, PIANO_CHG_ENABLE, value, 1);
 }
 
+static int limit_on(const PianoChargeConfig *c) {return c->limit && c->stop_pct < 100;}
+
+/* Without the gauges the charge limit cannot be watched: with it on, charging stops after a minute. Without a limit it goes on at
+ * the 500 mA of an unknown battery on the firmware's own float (X: three missed readings, then 500 mA). */
+static int stale_soc_stop(const PianoChargeConfig *c, const PianoChargeInput *in, const PianoChargeState *s)
+{
+    return limit_on(c) && s->soc_failures >= SOC_FAILURES_STOP &&
+           (in->now_ms < s->soc_lost_ms || in->now_ms - s->soc_lost_ms >= SOC_5V_HEALTH_GRACE_MS);
+}
+
+/* The battery has what it should have (the user's limit, full, or a cell at its ceiling) and nothing else stops the charge: the
+ * charger runs the tablet and the battery rests (docs/drivers/charging-policy.md 33.8). A stop for a protection is none of these. */
+static int input_sound(const PianoChargeConfig *c, const PianoChargeInput *in, const PianoChargeState *s)
+{
+    return !s->contact_trip && !c->pause && !s->hot && !s->cold && !c->admin_stop && !in->faults && !stale_soc_stop(c, in, s) &&
+           !(c->strict_contract && s->fw_block) && gauge_fresh(in, in->now_ms);
+}
+static int direct_supply(const PianoChargeConfig *c, const PianoChargeInput *in, const PianoChargeState *s, const PianoChargePlan *p)
+{
+    return (p->why_off == PIANO_CHG_OFF_LIMIT || p->why_off == PIANO_CHG_OFF_FULL || p->why_off == PIANO_CHG_OFF_CELL_FV) &&
+           !s->fv_hold && !warm_fv_unproved(c, in, s) && input_sound(c, in, s);
+}
+
 static void plan_fv(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p,
                     uint64_t now, const Temps *t)
 {
@@ -1831,10 +1970,12 @@ static void plan_fv(const PianoChargeConfig *c, const PianoChargeInput *in, Pian
     /* Stock's normal float, 4480 mV, on every source and at every voltage, beside the pump too (X: one target for all of them; with the
      * firmware's 4400 the gauges stay short of Full: 4371 mV rest, 2026-12-07 at 94 %, 2026-12-08 at 89 %). The cells' own
      * temperature picks the warm and the cold float below; without a fresh gauge reading or a temperature, and with no source, the
-     * firmware's own is restored. The first false term is plan.fv_why (the buck-fast line's fv_why). */
+     * firmware's own is restored. The first false term is plan.fv_why (the buck-fast line's fv_why).
+     * In direct supply the float stays too: with the charge off it is what the buck holds the system at, and at 4400 the fuller cells
+     * run the tablet while the charger idles (measured 2027-01-01 at 99 %: 1.1-1.3 A out of the battery, 0-34 mA through the buck). */
     uint8_t fv_why = PIANO_CHG_FV_WHY_NONE;
     if (!piano_charge_pd_buck(c)) fv_why = PIANO_CHG_FV_WHY_NO_PD_BUCK;
-    else if (!p->charge) fv_why = PIANO_CHG_FV_WHY_NO_CHARGE;
+    else if (!p->charge && !direct_supply(c, in, s, p)) fv_why = PIANO_CHG_FV_WHY_NO_CHARGE;
     else if (!s->attached || !(in->valid & PIANO_CHG_IN_BUS) || in->bus_mv < ONLINE_MV) fv_why = PIANO_CHG_FV_WHY_NO_BUS;
     else if (s->sleeping) fv_why = PIANO_CHG_FV_WHY_SLEEPING;
     else if (!gauge_fresh(in, now)) fv_why = PIANO_CHG_FV_WHY_GAUGE_STALE;
@@ -1879,16 +2020,6 @@ static void expire_pending(PianoChargeState *s, uint64_t now)
             s->pending &= (uint8_t)~(1u << i);
             if (s->sleeping) s->handover_fault = 1;
         }
-}
-
-static int limit_on(const PianoChargeConfig *c) {return c->limit && c->stop_pct < 100;}
-
-/* Without the gauges the charge limit cannot be watched: with it on, charging stops after a minute. Without a limit it goes on at
- * the 500 mA of an unknown battery on the firmware's own float (X: three missed readings, then 500 mA). */
-static int stale_soc_stop(const PianoChargeConfig *c, const PianoChargeInput *in, const PianoChargeState *s)
-{
-    return limit_on(c) && s->soc_failures >= SOC_FAILURES_STOP &&
-           (in->now_ms < s->soc_lost_ms || in->now_ms - s->soc_lost_ms >= SOC_5V_HEALTH_GRACE_MS);
 }
 
 /* cfg.awake (v1.6.5's wake source, xiaomi_mca.c): a hold while any charger that is not an SDP/CDP computer port is attached,
@@ -1964,7 +2095,7 @@ static int protection(const PianoChargeConfig *c, const PianoChargeInput *in, Pi
         if (!full && (in->valid & PIANO_CHG_IN_STATUS)) s->recharged = 0;
         if (full && !s->recharged && (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= ONLINE_MV)
             s->charging_done = 1;
-        if (s->charging_done && (in->valid & PIANO_CHG_IN_RAW_SOC) && in->raw_soc_bp <= 9700) {
+        if (s->charging_done && (in->valid & PIANO_CHG_IN_RAW_SOC) && in->raw_soc_bp <= RECHARGE_BP) {
             s->charging_done = 0;
             s->recharged = 1;
         }
@@ -2077,7 +2208,10 @@ static void detached(const PianoChargeConfig *c, const PianoChargeInput *in, Pia
      * Captured 2026-12-26: replugged after 9.5 s, 9 V and MiPPS stayed blocked for the whole connection. */
     if (!p->own_bus) {
         if (!s->pd_detach_since_ms) s->pd_detach_since_ms = now ? now : 1;
-        if (cc_detached(in) || now >= s->pd_detach_since_ms + BUS_GONE_MS) s->pd_hv_sag = s->pd_5v_sag = 0;
+        if (cc_detached(in) || now >= s->pd_detach_since_ms + BUS_GONE_MS) {
+            s->pd_hv_sag = s->pd_5v_sag = 0;
+            s->hv_cut_ma = 0;
+        }
     }
     if (s->attached) {
         p->events |= PIANO_CHG_EV_DETACH;
@@ -2109,7 +2243,7 @@ static void detached(const PianoChargeConfig *c, const PianoChargeInput *in, Pia
     }
     s->type = -1;
     s->hv = PIANO_CHG_HV_OFF;
-    s->hv_pps = s->pps_acked = s->pps_failed = s->pps_buck_refused = 0;
+    s->hv_pps = s->pps_acked = s->pps_failed = s->pps_buck_refused = s->fixed_ma_asked = 0;
     s->hv_qc = 0;
     s->hv_list = 0;
     s->hv_renegs = 0;
@@ -2385,7 +2519,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
         if (pd_buck && !cc_detached(in) && !cp_buck_owns(in)) {
             if (s->hv == PIANO_CHG_HV_ON && !s->hv_qc && s->volt_want_value != 5000 &&
                 (in->bus_mv < HV_MIN_MV || in->bus_mv > HV_MAX_MV))
-                s->pd_hv_sag = 1;
+                hv_sagged(s, now);
             if (s->pd_5v_high && in->bus_mv < RP_SAG_MV) s->pd_5v_sag = 1;
         }
     } else if (!in->physical_detach) s->pd_detach_since_ms = 0;
@@ -2512,13 +2646,9 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
             reset_tries(s);
         }
     }
-    /* The voltage stays up for the system while the health limit, or the warm float (its write not read back yet, or the cells at
-     * it), holds only the charge. */
-    const int hv_bypass_ok = ((s->hold && p->why_off == PIANO_CHG_OFF_LIMIT && !s->fv_hold && !warm_fv_unproved(c, in, s)) ||
-                              p->why_off == PIANO_CHG_OFF_WARM_FV) &&
-                             !s->contact_trip && !c->pause && !s->hot && !s->cold && !s->cell_hold &&
-                             !c->admin_stop && !in->faults && !stale_soc_stop(c, in, s) &&
-                             !(c->strict_contract && s->fw_block) && gauge_fresh(in, now);
+    /* The voltage stays up for the system in direct supply, and while the warm float (its write not read back yet, or the cells at
+     * it) holds only the charge. 5 V x 3 A does not carry this tablet under load. */
+    const int hv_bypass_ok = direct_supply(c, in, s, p) || (p->why_off == PIANO_CHG_OFF_WARM_FV && input_sound(c, in, s));
     const int input_hv_ok = charge_ok || hv_bypass_ok;
     if (notify_hold(c, in, s, &t, now, input_hv_ok)) {
         /* T-14b: the limits in force stay; only a board hold may act in this decision. The burst's start is latched as strict_hv
@@ -2599,11 +2729,9 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     if (!charge_ok && p->why_off != PIANO_CHG_OFF_FIRMWARE) plan_enable(c, in, s, p, now, 0);
     uint32_t icl;
     if (hv_on) {
-        /* B4,12,33-34. The confirmed protocol selects the vote. A
-         * PPS-capable partner may still be on a fixed 9 V contract. */
-        const int protocol = stock_pd(c) && pd_hv ? (s->hv_pps ? PIANO_CHG_C_PD_PPS : PIANO_CHG_C_PD) : cls;
-        const uint32_t row = s->hv_qc ? piano_charge_icl_qc3_9v(hv_ma) : piano_charge_icl_9v(protocol, hv_ma);
-        icl = pd_hv ? umin(stock_pd(c) && !s->hv_list ? row : hv_ma, PIANO_CHG_ICL_ABS_MAX) :
+        /* A PD session's current is what the request in force names, up to PIANO_CHG_ICL_ABS_MAX (33.2; stock: 1600 and 2500). */
+        const uint32_t row = s->hv_qc ? piano_charge_icl_qc3_9v(hv_ma) : piano_charge_icl_9v(cls, hv_ma);
+        icl = pd_hv ? umin(hv_ma, PIANO_CHG_ICL_ABS_MAX) :
                       umin(row, hv_caps(c) ? PIANO_CHG_ICL_ABS_MAX : icl_cap(c));
         p->icl_why = PIANO_CHG_ICL_9V;
         p->rp_ma = 0;
@@ -2698,8 +2826,9 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     if (!hv_on && ramped(c) && p->icl_why == PIANO_CHG_ICL_RP) full = umax(full, piano_charge_fcc_full(PIANO_CHG_C_DCP, 0));
     /* ICL/AICL limits source draw. The PMIC allocates the remaining power after system load to battery CC/CV. */
     const int fast = hv_on && hv_caps(c);
-    /* B4, B33-34: stock's battery current at 9 V, 3000 mA fixed and 3500 mA PPS (X allows 4000); the input limit governs the power. */
-    const uint32_t pd_fcc = stock_pd(c) ? umin(s->hv_pps ? 3500u : 3000u, 2 * icl) : c->source_max ? 4000u : umin(4000u, 2 * icl);
+    /* B33-34: stock's battery current at 9 V is 3000 mA at 1600 in and 3500 on PPS. With more input than that row it is 4000, stock's
+     * own most for this buck (beside the pump, X4330-42) and the Linux port's for PD. The temperature rows act on it below. */
+    const uint32_t pd_fcc = stock_pd(c) ? umin(icl > (s->hv_pps ? PIANO_CHG_PPS_ROW_MA : HV_PD_ROW_MA) ? 4000u : s->hv_pps ? 3500u : 3000u, 2 * icl) : c->source_max ? 4000u : umin(4000u, 2 * icl);
     if (fast && s->hv_qc) full = piano_charge_qc_fcc_9v(s->type);
     if (pd_hv) full = pd_fcc;
     const int battery_5v = c->source_max && !hv_on &&
@@ -2753,7 +2882,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     const int new_hv_write = s->volt_want_prop == PIANO_CHG_PPS ||
                              (s->volt_want_prop == PIANO_CHG_PD_FIXED && s->volt_want_value != 5000);
     if (strict_voltage_ready(c, in, s) && (!c->strict_contract || !s->voltage_observe_hold) &&
-        (!c->strict_contract || !new_hv_write || strict_contract(in) || (s->hv_list && pd_unmapped_5v(in)))) plan_volt(c, s, p, now);
+        (!c->strict_contract || !new_hv_write || strict_contract(in) || (s->hv_list && (pd_unmapped_5v(in) || s->hv == PIANO_CHG_HV_ON)))) plan_volt(c, s, p, now);
     if (charge_ok) {
         if (s->disabled && !kick_holding(s, now)) {
             if (!c->strict_contract || gauge_fresh(in, now)) plan_enable(c, in, s, p, now, 1);
@@ -2984,9 +3113,11 @@ void piano_charge_cp_sys(const PianoChargeConfig *c, const PianoChargeInput *in,
                              (in->safety & cp_safety) != cp_safety || ((in->valid & PIANO_CHG_IN_ENABLE) && in->enable != 1));
     /* the source's PPS object is the codec's own observation (CpMcaObservation::fill): after MiPPS the firmware sits on an object no
      * contract describes. A validated contract only says the object list is the one the policy uses too. */
-    y->contract_valid = (uint8_t)(c->strict_contract && strict_contract(in));
+    y->contract_valid = (uint8_t)(c->strict_contract && (strict_contract(in) ||
+                        /* the buck's own PPS 9 V, read back though no table names its object (strict_list): the pump starts from it */
+                        (s->hv == PIANO_CHG_HV_ON && s->hv_list && s->hv_pps && rdo_pps9_ma(in))));
     y->raised = s->hv == PIANO_CHG_HV_ON && !s->contract_transition;
-    y->raised_list = y->raised && s->hv_list && !strict_contract(in);
+    y->raised_list = y->raised && s->hv_list && !y->contract_valid;
     y->bus_valid = (in->valid & PIANO_CHG_IN_BUS) != 0;
     y->vbus_mv = in->bus_mv;
     y->ibus_ma = (in->valid & PIANO_CHG_IN_IBUS) ? in->ibus_ma : 0;

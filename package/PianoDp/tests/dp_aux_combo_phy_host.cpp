@@ -1855,13 +1855,14 @@ void chargerSwaps()
   setCable(charge, true, wall);
   CHECK(charge.untilOn() && charge.bus == 9000 && charge.contract.mv == 9000);
   // the 9 V row at once: the policy no longer waits for the AICL enable to read back (8dec3d7680)
-  CHECK(charge.wrote(PIANO_CHG_FCC, 3000) && charge.wrote(PIANO_CHG_AICL_ENABLE, 1) && charge.icl == 1600);
+  // what the charger lists, 3 A, and the stock row's battery current for it, min(2 * ICL, 4000) (W-492)
+  CHECK(charge.wrote(PIANO_CHG_FCC, 4000) && charge.wrote(PIANO_CHG_AICL_ENABLE, 1) && charge.icl == 3000);
   charge.hwAicl = 1;
   charge.ticks(4);
-  CHECK(charge.icl == 1600 && charge.fcc == 3000);
+  CHECK(charge.icl == 3000 && charge.fcc == 4000);
   for (auto &gauge : charge.packs) gauge.tempDeciC = 460;
   charge.ticks(6);
-  CHECK(charge.bus == 9000 && charge.icl == 1600 && charge.enable == 1);   // 46 C: no band of ours (W-485)
+  CHECK(charge.bus == 9000 && charge.icl == 3000 && charge.enable == 1);   // 46 C: no band of ours (W-485)
   for (auto &gauge : charge.packs) gauge.tempDeciC = 560;
   charge.ticks(6);
   CHECK(charge.bus == 5000 && charge.enable == 0);   // the hot stop at 55 C withdraws 9 V
@@ -1880,7 +1881,7 @@ void chargerSwaps()
   const size_t ppsStart = charge.writes.size();
   setCable(charge, true, ppsBank());
   CHECK(charge.untilOn() && charge.contract.protocol == PIANO_CONTRACT_PPS && charge.bus == 9000);
-  CHECK(charge.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, 2500), ppsStart));
+  CHECK(charge.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, 3000), ppsStart));   // the whole current it lists, up to 3 A (W-492)
   setCable(charge, false);
   const unsigned raises = charge.raises;
   setCable(charge, true, qc(PIANO_CHG_T_SDP));
@@ -2011,7 +2012,7 @@ void hubSequence(unsigned pin, bool flip, bool unplugMonitorFirst)
   CHECK(port.pan(pin) == DpDiscoveryStatus::Trained && port.discovery.training.link.lanes == 2);
   port.connect(148500000);
   CHECK(port.usbBoard.usb3Up() && port.usbBoard.phyResets == resets && port.charging.bus == 9000);   // the display joined a running link
-  CHECK(port.charging.icl == 1600 && port.charging.fcc == 3000);
+  CHECK(port.charging.icl == 2000 && port.charging.fcc == 4000);   // this charger lists 2 A (W-492)
 
   if (unplugMonitorFirst) {
     CHECK(port.pan(pin, false) == DpDiscoveryStatus::Disconnected);

@@ -77,7 +77,9 @@ enum {
 /* The bounds (mA, mV). */
 #define PIANO_CHG_ICL_DEFAULT 100u    /* the firmware's power-on input limit; put back on detach */
 #define PIANO_CHG_FCC_DEFAULT 500u    /* the fallback charge current; put back on detach */
-#define PIANO_CHG_ICL_ABS_MAX 2500u   /* stock and Ubuntu buck input ceiling at 9 V */
+#define PIANO_CHG_ICL_ABS_MAX 3000u   /* the buck's input at 9 V: a fixed 9 V object names 3 A at most without a 5 A cable (stock 2500; the PMIC's own range is 5000) */
+#define PIANO_CHG_PPS_ROW_MA 2500u    /* stock's PPS buck input; above it PIANO_CHG_PPS_BAND_MA of the request stay unused, */
+#define PIANO_CHG_PPS_BAND_MA 200u    /* because a PPS source at its limit lowers its voltage */
 #define PIANO_CHG_PD_REQUEST_MAX_MA 3000u /* PPS request ceiling, within the selected APDO */
 #define PIANO_CHG_FCC_ABS_MAX 3500u   /* stock chg_pps */
 #define PIANO_CHG_FCC_HV_MAX 3600u    /* stock MCA_FCC_MAX_MA: the 9 V FCC ceiling under cfg.hv_caps (QC3's row) */
@@ -260,6 +262,7 @@ typedef struct {
     uint8_t pps_contract_revoked; /* mode 2 saw a revocation before this decision, even if UCSI has since resolved it */
     uint8_t contract_protocol;    /* 1=fixed, 2=PPS; decoded using the selected raw PDO */
     uint8_t rdo_object;           /* PIANO_CHG_IN_PD_UNMAPPED: the RDO's object position (1-7) */
+    uint32_t pd_rdo;              /* the same: the RDO itself */
     uint32_t safety;              /* SAFE_*: valid and safe, not absence of a driver */
     uint32_t faults;              /* nonzero confirmed prohibited state (wet/ISC/SOA), not missing data */
 } PianoChargeInput;
@@ -275,7 +278,8 @@ static inline int piano_contact_hot(int32_t mc, int board_valid, int32_t board_m
 }
 
 /* the write slots */
-enum {PIANO_CHG_S_ENABLE = 0, PIANO_CHG_S_FCC, PIANO_CHG_S_ICL, PIANO_CHG_S_VOLT, PIANO_CHG_S_FV, PIANO_CHG_S_AICL, PIANO_CHG_S_AICL_RUN, PIANO_CHG_SLOTS};
+enum {PIANO_CHG_S_ENABLE = 0, PIANO_CHG_S_FCC, PIANO_CHG_S_ICL, PIANO_CHG_S_VOLT, PIANO_CHG_S_FV, PIANO_CHG_S_AICL, PIANO_CHG_S_AICL_RUN,
+      PIANO_CHG_S_FIXED_MA, PIANO_CHG_SLOTS};
 enum {PIANO_CHG_HV_OFF = 0, PIANO_CHG_HV_ASKED, PIANO_CHG_HV_ON, PIANO_CHG_HV_BLOCKED};
 
 typedef struct {
@@ -309,6 +313,9 @@ typedef struct {
     uint32_t hv_ma;
     uint8_t pps_acked, pps_failed;
     uint8_t pps_buck_refused; /* after a PPS refusal a source's fixed 9 V goes first on this attach */
+    uint8_t fixed_ma_asked;   /* the largest current asked of the fixed 9 V object on this attach, in 50 mA, whatever came of it */
+    uint16_t hv_cut_ma;       /* a 9 V that sagged above 1600 mA: no more than this is asked and drawn until hv_cut_ms + HV_CUT_MS */
+    uint64_t hv_cut_ms;
     uint8_t pd_5v_high, pd_5v_sag, pd_hv_sag;
     uint8_t hv_fails;         /* raised voltages lost or not reached in a row (strict session): the next try's delay follows it */
     uint64_t hv_on_ms, pd_detach_since_ms;
@@ -548,6 +555,7 @@ static inline void piano_wired_buck(unsigned level, int hv, uint32_t *icl, uint3
 
 void piano_charge_init(PianoChargeState *s);
 int piano_charge_write_slot(uint32_t property);
+int piano_charge_slot(uint32_t property, uint32_t value);   /* the same, and the current-only word of 0x21017 its own slot */
 int piano_charge_pps_enabled(const PianoChargeConfig *c);
 int piano_charge_pps_due(const PianoChargeState *s, uint64_t now_ms);
 int piano_charge_pps_expired(const PianoChargeState *s, uint64_t now_ms);
@@ -601,6 +609,10 @@ uint32_t piano_charge_pdo_5v_ma(const uint32_t pdo[][3], unsigned n);
  * *pps = 1; 0 when the source offers no 9 V. */
 uint32_t piano_charge_pdo_9v_ma(const uint32_t pdo[][3], unsigned n, int allow_pps, int *pps);
 uint32_t piano_charge_pps_word(uint32_t mv, uint32_t ma);
+/* 0x21017 for a plain PD source, the current alone (docs/drivers/charging-policy.md 33.2): the firmware first looks for a fixed object of
+ * the word's voltage and caps that object at 1600 mA, then requests the word's current at the voltage in force. 20 mV is no object. */
+static inline uint32_t piano_charge_fixed_ma_word(uint32_t ma) {return 1u << 16 | ma / 50;}
+static inline uint32_t piano_charge_fixed_ma(uint32_t word) {return word >> 16 == 1 ? (word & 0xffffu) * 50 : 0;}   /* 0: another word */
 int piano_charge_is_qc3(int32_t type);
 /* The float voltage target; *term_hot is the hysteresis (no temperature counts as hot). */
 uint32_t piano_charge_fv_target(uint8_t *term_hot, int t_valid, int32_t t_warm_c);

@@ -171,12 +171,15 @@ int main() {
     for (auto &p : packs) p.remainingMah -= 45;
     publish(15201); CHECK(gBattery->statusUpdates == before + 3);
     for (auto &p : packs) p.currentMa = p.averageMa = -500;
-    publish(15202); CHECK(gBattery->statusUpdates == before + 4);
+    // a load above the charger's power: "charging" stands for a minute, then the battery is seen to run down (33.8)
+    publish(15202); CHECK(gBattery->isCharging());
+    publish(75200); CHECK(gBattery->isCharging());
+    publish(75201); CHECK(!gBattery->isCharging());
     set(McaBusCurrent, -1000);
-    publish(16202); checkPower(4971, 0, 0, -4000, 4000);
+    publish(76202); checkPower(4971, 0, 0, -4000, 4000);
     CHECK(value(dict("BatteryData"), "AvgTimeToEmpty", 100) && gBattery->remaining == -1);
     port.sourceSeen = false;
-    publish(16203);
+    publish(76203);
     CHECK(!gBattery->IOPMPowerSource::external && gBattery->remaining == 100);
     CHECK(raw() && raw()->getCount() == 0 && dict("AdapterDetails")->getCount() == 0);
     checkReason(0);
@@ -184,14 +187,14 @@ int main() {
     checkBank(38, 81);
     const auto stale = gBattery->statusUpdates;
     for (auto &p : packs) p.ok = false;
-    publish(16204);
+    publish(76204);
     CHECK(flag("TelemetryValid", false) && gBattery->capacity == 81);
     CHECK(owner.getProperty("TelemetryValid") == kOSBooleanFalse && !owner.getProperty("LastValidSampleUptimeMS"));
     CHECK(dict("PowerTelemetryData") && dict("PowerTelemetryData")->getCount() == 0);
     CHECK(gBattery->statusUpdates == stale + 1);
-    publish(16205); CHECK(gBattery->statusUpdates == stale + 1);
+    publish(76205); CHECK(gBattery->statusUpdates == stale + 1);
     for (auto &p : packs) p.ok = true;
-    publish(16206);
+    publish(76206);
     CHECK(flag("TelemetryValid", true) && gBattery->statusUpdates == stale + 2);
     port.sourceSeen = true;
     for (auto &p : packs) p.currentMa = 500;

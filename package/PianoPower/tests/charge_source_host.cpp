@@ -96,6 +96,7 @@ extern "C" const char *piano_s2idle_reason_name(int) {return gWakeReason;}
 namespace {
 uint64_t gNow = 1000;
 pianopower::GaugeOwner gGaugeOwner;
+pianopower::ChargingShown gChargingShown;
 pianopower::GaugeShown gGaugeShown;
 uint32_t gPackCalendarSec;
 uint64_t nowMs() {return gNow;}
@@ -403,7 +404,7 @@ struct Bench {
   {
     gNow = 1000; gFw = {}; gArgs = {}; gSourcePower = {}; gOffer = {}; gCpSess = nullptr; gPort = {}; gPortReads = true;
     gMipps = {}; gMippsActive = false; gRoot = {}; gShown = {}; gWakeReason = "power-key";
-    gGaugeOwner = {}; gGaugeShown = GaugeShown::complete;
+    gGaugeOwner = {}; gChargingShown = {}; gGaugeShown = GaugeShown::complete;
     gOfferLock = &gLock;
 #ifdef KEEP_AWAKE
     gAwakeId = 0; gAwakeOn = false;

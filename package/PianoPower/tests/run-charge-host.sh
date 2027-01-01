@@ -31,7 +31,7 @@ compile_and_run() {
 
 run_charge_test() {
   case $1 in
-    qc_buck_host|contract_link_host|pdo_firmware_host|fastcharge_host|log_quiet_host|fw_source_host|xiaomi_orig_replay_host|session-stock-buck)
+    qc_buck_host|direct_supply_host|contract_link_host|pdo_firmware_host|fastcharge_host|log_quiet_host|fw_source_host|xiaomi_orig_replay_host|session-stock-buck)
       compile_and_run "$1" -I "$D/package/include" "$T/ChargePolicy.o" "$T/PianoMca.o" "$T/PianoFwSets.o"
       ;;
     power_buck_health_stress_host)
@@ -110,7 +110,7 @@ run_charge_sim() {
   CPSIM_REAL_FUZZ=1000 "$T/cp_sim_host" 1000
 }
 
-tests=(qc_buck_host qc_direct_host log_quiet_host power_host_san policy_host contract_link_host xiaomi_orig_replay_host pdo_firmware_host fastcharge_host contract_host contract_init_host
+tests=(qc_buck_host direct_supply_host qc_direct_host log_quiet_host power_host_san policy_host contract_link_host xiaomi_orig_replay_host pdo_firmware_host fastcharge_host contract_host contract_init_host
        cp_driver_host cp_driver_host_san cp_session_host cp_session_host_san loan_settle_host pump_route_host charge_parity_host battery_host
        session-stock session-stock-buck
        charge_state_host power_buck_health_stress_host fwset_mca_host pps_buck_hv2_audit_host fw_source_host chargerdata_acsync_host_san)

@@ -453,7 +453,7 @@ void buckModes()
   pps.pd(false);
   CHECK(piano_charge_pps_enabled(&pps.link.cfg));
   for (unsigned tries = 0; tries < 8 && pps.link.st.hv != PIANO_CHG_HV_ASKED; ++tries) pps.tick();
-  CHECK(pps.writes(PIANO_CHG_PPS, ppsWord(9000, 2500)) && pps.in.now_ms < 15000);   // the stock in_pps row
+  CHECK(pps.writes(PIANO_CHG_PPS, ppsWord(9000, 3000)) && pps.in.now_ms < 15000);   // the stock in_pps row
   pps.in.contract_protocol = 2;
   pps.in.contract_object = 3;
   pps.in.contract_ma = 2500;
@@ -488,7 +488,7 @@ void buckModes()
   fixed.in.type = PIANO_CHG_T_PPS;
   fixed.tick();
   fixed.tick();
-  CHECK(fixed.plan.icl_ma == 1600 && fixed.plan.fcc_ma == 3000);
+  CHECK(fixed.plan.icl_ma == 3000 && fixed.plan.fcc_ma == 4000);   // the request's current up to the 3000 mA ceiling (33.2)
 
   // The explicit PPS preference with a weak fixed PDO, and the normal
   // fallback with only 5 V fixed. Both still need the new RDO.
@@ -501,7 +501,7 @@ void buckModes()
     }
     CHECK(!piano_charge_config_limit(&b.link.cfg, 1, 85, 79));
     for (unsigned i = 0; i < 10 && b.link.st.hv != PIANO_CHG_HV_ASKED; ++i) b.tick();
-    CHECK(b.writes(PIANO_CHG_PPS, ppsWord(9000, 2500)));
+    CHECK(b.writes(PIANO_CHG_PPS, ppsWord(9000, 3000)));
     CHECK(b.plan.icl_ma <= 1600);
     b.in.contract_protocol = 2; b.in.contract_object = 3;
     b.in.contract_ma = 2000; b.in.contract_mv = b.in.bus_mv = 9000;
@@ -626,10 +626,10 @@ int main()
     b.in.both_full = gauge;
     b.tick();
     CHECK(b.link.st.charging_done && !b.in.enable);
-    b.in.raw_soc_bp = 9701; b.tick();
+    b.in.raw_soc_bp = 9901; b.tick();
     CHECK(!b.in.enable);
     b.in.valid &= ~PIANO_CHG_IN_RAW_SOC;
-    b.in.raw_soc_bp = 9700; b.tick();
+    b.in.raw_soc_bp = 9900; b.tick();
     CHECK(!b.in.enable);
     b.in.valid |= PIANO_CHG_IN_RAW_SOC;
     b.in.vbat_max_mv = 4481; b.tick();

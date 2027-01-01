@@ -74,13 +74,36 @@ static void pdSelection()
 {
     // W-249 reports 9 V/3 A plus 5-11 V/5 A. The weak combinations
     // below are synthetic. The pump is idle for this buck decision.
-    for (auto c : {fixedOnly(), mixed(3000, 1600, 5000), mixed(900, 700, 3000), mixed(3000, 700, 3000)}) {
+    // Fixed 9 V is the mode's own object, unless the source is a PPS source whose range gives more than the 1600 mA the
+    // firmware can ask of its fixed object (33.2).
+    for (auto c : {fixedOnly(), mixed(3000, 1600, 1600), mixed(900, 700, 900), mixed(3000, 700, 1500)}) {
         Bench b(c, buck());
         CHECK(b.untilOn() && b.path() == PIANO_CHG_PATH_PD_9V);
         CHECK(b.link.in.fixed9_ma == c.fw[1][2] && b.link.in.pps9_ma == c.fw[2][2]);
         CHECK(b.link.in.contract_object == 2 && b.link.in.contract_ma == c.fixed9RdoMa);
-        CHECK(b.icl == std::min(1600u, c.fixed9RdoMa) && b.fcc == std::min(3000u, 2 * b.icl));
+        CHECK(b.icl == c.fixed9RdoMa && b.fcc == (b.icl > 1600 ? 4000u : std::min(3000u, 2 * b.icl)));
         CHECK(b.raises == 1 && !b.count(PIANO_CHG_PPS));
+    }
+    // The PPS object is asked for what it lists, 3000 at most, and drawn 200 below that above stock's 2500 row.
+    struct Row {Charger c; unsigned ask, draw, fcc;};
+    for (const Row &row : {Row{mixed(3000, 1600, 5000), 3000, 2800, 4000}, Row{mixed(3000, 1600, 3000), 3000, 2800, 4000},
+                           Row{mixed(3000, 1600, 2600), 2600, 2500, 3500}, Row{mixed(900, 700, 2220), 2200, 2200, 3500},
+                           Row{mixed(3000, 1600, 1700), 1700, 1700, 3400}}) {
+        Bench b(row.c, buck());
+        CHECK(b.untilOn() && b.path() == PIANO_CHG_PATH_PPS_9V && b.link.in.contract_object == 3);
+        b.ticks(20);
+        CHECK(b.icl == row.draw && b.fcc == row.fcc && b.link.in.contract_ma == row.ask && b.raises == 1);
+        CHECK(!b.wrote(PIANO_CHG_PD_FIXED, 9000) && b.count(PIANO_CHG_PPS) >= 20);   // the keep-alive
+        for (const auto &w : b.writes) if (w.property == PIANO_CHG_PPS) CHECK(w.value == piano_charge_pps_word(9000, row.ask));
+    }
+    // It refuses, or the source drops the PPS request: 5 V, then the fixed object at 1600.
+    {
+        Bench b(mixed(3000, 1600, 3000), buck());
+        b.refuse.insert(key(PIANO_CHG_PPS, piano_charge_pps_word(9000, 3000)));
+        b.ticks(40);
+        CHECK(b.path() == PIANO_CHG_PATH_PD_9V && b.bus == 9000 && b.icl == 1600 && b.fcc == 3000 && b.enable);
+        b.ticks(60);
+        CHECK(b.path() == PIANO_CHG_PATH_PD_9V && b.icl == 1600);
     }
 
     auto c = mixed(900, 700, 3000);
@@ -92,12 +115,12 @@ static void pdSelection()
     CHECK(b.icl == 1750 && b.fcc == 3500 && !b.wrote(PIANO_CHG_PD_FIXED, 9000));
     const auto start = b.writes.size();
     b.tick();
-    CHECK(b.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, 2500), start));
+    CHECK(b.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, 3000), start));
     CHECK(b.icl == 1750 && b.fcc == 3500);  // renewal alone grants nothing
     const auto renewed = b.writes.size();
     b.ch.fw[2][2] = 1800; // still covers the RDO, no longer covers the request
     b.ticks(2);
-    CHECK(!b.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, 2500), renewed) && b.wrote(PIANO_CHG_PD_FIXED, 5000, renewed));
+    CHECK(!b.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, 3000), renewed) && b.wrote(PIANO_CHG_PD_FIXED, 5000, renewed));
     CHECK(b.bus == 5000 && b.link.st.hv != PIANO_CHG_HV_ON);
 
     // Losing the 9 V range entirely leaves only fixed 9 V.
@@ -114,7 +137,7 @@ static void pdSelection()
     only.sleeping = true;
     only.ticks(3);
     CHECK(only.bus == 5000 && only.wrote(PIANO_CHG_PD_FIXED, 5000, beforeSleep));
-    only.ch = mixed(900, 700, 3000);
+    only.ch = mixed(900, 700, 800);
     ++only.wakes;
     only.sleeping = false;
     only.tick();
@@ -122,9 +145,29 @@ static void pdSelection()
     CHECK(only.untilOn() && only.icl == 700 && !only.count(PIANO_CHG_PPS, beforeSleep));
 }
 
+// The pump takes the bus from the buck's 9 V and gives it back: alike from either object, without a word of the buck's meanwhile.
+static void pumpHandover()
+{
+    for (unsigned ppsMa : {1500u, 5000u}) {
+        Bench b(mixed(3000, 1600, ppsMa), buck());
+        CHECK(b.untilOn());
+        b.ticks(4);
+        const int path = ppsMa > 1600 ? PIANO_CHG_PATH_PPS_9V : PIANO_CHG_PATH_PD_9V;
+        CHECK(b.path() == path);
+        auto start = b.writes.size();
+        b.pumpOwns = true; b.cpOff = false; b.pumpIclMa = 100; b.pumpFccMa = 500; b.bus = 8900;
+        for (unsigned i = 0; i < 30; ++i) b.tick(1000);
+        CHECK(b.icl == 100 && !b.count(PIANO_CHG_PPS, start) && !b.count(PIANO_CHG_PD_FIXED, start) && !b.link.st.pps_buck_refused);
+        start = b.writes.size();
+        b.pumpOwns = false; b.cpOff = true; b.pumpIclMa = b.pumpFccMa = 0; b.bus = 5000; b.rdo = fixedRdo(1, 3000);
+        for (unsigned i = 0; i < 30; ++i) b.tick(1000);
+        CHECK(b.path() == path && b.bus == 9000 && b.icl == (ppsMa > 1600 ? 2800u : 1600u) && b.wrote(PIANO_CHG_PD_FIXED, 5000, start));
+    }
+}
+
 static void aicl()
 {
-    Bench b(mixed(900, 700, 3000), buck());
+    Bench b(mixed(900, 700, 800), buck());
     b.link.cfg.source_max = 1;
     b.link.syncPpsOption(b.m);
     b.hwAicl = 0;
@@ -147,6 +190,93 @@ static void aicl()
     b.tick();
     CHECK(b.link.in.aicl_ma == 550 && b.icl == 700 && b.fcc == 1400);
     CHECK(b.count(PIANO_CHG_RERUN_AICL, start) == 1 && !b.count(PIANO_CHG_PPS));
+}
+
+// 33.2: more than 1600 mA from a fixed 9 V object. The firmware's request by voltage is 1600 mA; the current alone is asked once.
+static void fixedMoreCurrent()
+{
+    auto source = [](unsigned ma) {Charger c = fixedOnly(); c.fw[1][2] = ma; c.fixed9RdoMa = std::min(1600u, ma); return c;};
+    auto on = [](Bench &b) {
+        CHECK(b.untilOn() && b.icl == std::min(1600u, b.ch.fw[1][2]) && !b.count(PIANO_CHG_PPS));
+        b.ticks(6);
+        CHECK(b.bus == 9000 || b.ch.sagsTo);
+    };
+    // up to what the source lists, and to 3000 mA; the battery current goes from stock's 3000 mA row to 4000
+    for (unsigned ma : {1650u, 2000u, 2220u, 2500u, 3000u, 5000u}) {
+        Bench b(source(ma), buck());
+        on(b);
+        const unsigned want = std::min(3000u, ma / 50 * 50);
+        CHECK(b.icl == want && b.link.in.contract_ma == want && b.fcc == std::min(4000u, 2 * want) && b.enable);
+        CHECK(b.count(PIANO_CHG_PPS) == 1 && b.wrote(PIANO_CHG_PPS, piano_charge_fixed_ma_word(want)) && b.raises == 1);
+        // a warm skin: stock's lower input for the 9 V buck holds with the larger request too
+        b.skin.virtual_milli_c = 44000;
+        b.ticks(2);
+        CHECK(b.icl <= 1800 && b.fcc <= 3600);
+    }
+    // nothing to ask for: the source has no more, or it is a PPS source (the firmware handles its word differently)
+    for (unsigned ma : {900u, 1600u}) {Bench b(source(ma), buck()); on(b); CHECK(b.icl == ma && !b.count(PIANO_CHG_PPS));}
+    {Bench b(mixed(3000, 1600, 1500), buck()); on(b); CHECK(b.icl == 1600 && !b.count(PIANO_CHG_PPS));}
+    // the source or the firmware does not follow, or refuses the word: 1600 mA stays, and it is not asked again on this attach
+    for (bool refused : {false, true}) {
+        Charger c = source(3000);
+        c.moreCurrent = false;
+        Bench b(c, buck());
+        if (refused) b.refuse.insert(key(PIANO_CHG_PPS, piano_charge_fixed_ma_word(3000)));
+        on(b);
+        b.ticks(60);
+        CHECK(b.bus == 9000 && b.icl == 1600 && b.fcc == 3000 && b.count(PIANO_CHG_PPS) == 1 && b.raises == 1 && b.enable);
+        // a replug asks again
+        b.connected = false; b.port.attached = b.port.sourceSeen = false; b.ch.type = 0; b.bus = 0; b.ch.pd = false;
+        b.ticks(4);
+        b.connected = true; b.port.attached = b.port.sourceSeen = true; b.ch = source(3000); b.bus = 5000; b.rdo = fixedRdo(1, 3000);
+        b.refuse.clear();
+        b.ticks(2);
+        CHECK(b.untilOn());
+        b.ticks(6);
+        CHECK(b.count(PIANO_CHG_PPS) == 2 && b.icl == 3000);
+    }
+    // a source that cannot hold what it lists: 5 V, then 500 mA less each time; after 8 minutes the whole current is tried again
+    for (unsigned holds : {2500u, 2000u, 1600u}) {
+        Charger c = source(3000);
+        c.sagsTo = 7000; c.sagsAbove = holds;
+        Bench b(c, buck());
+        on(b);
+        CHECK(b.wrote(PIANO_CHG_PD_FIXED, 5000));
+        b.ticks(60);
+        CHECK(b.link.st.hv == PIANO_CHG_HV_ON && b.bus == 9000 && b.icl == holds && b.enable);
+        const auto start = b.writes.size();
+        b.ticks(100);   // 8 minutes and a little: the cut has run out
+        CHECK(b.wrote(PIANO_CHG_PPS, piano_charge_fixed_ma_word(3000), start) && b.count(PIANO_CHG_PPS, start) <= 4);
+        b.ch.sagsTo = 0;
+        b.ticks(200);
+        CHECK(b.bus == 9000 && b.icl == 3000);   // the source carries it now
+    }
+    // the same with a PPS source, whose requests name the lower current
+    {
+        Charger c = mixed(3000, 1600, 3000);
+        c.sagsTo = 7000; c.sagsAbove = 2500;
+        Bench b(c, buck());
+        CHECK(b.untilOn());
+        b.ticks(60);
+        CHECK(b.path() == PIANO_CHG_PATH_PPS_9V && b.bus == 9000 && b.link.in.contract_ma == 2300 && b.icl == 2300);
+        b.ch.sagsTo = 0;
+        const auto raises = b.raises;
+        // renewed in place, without a way through 5 V; the input goes down for the change of request and up again
+        for (unsigned i = 0; i < 550; ++i) b.tick(1000);
+        CHECK(b.path() == PIANO_CHG_PATH_PPS_9V && b.link.in.contract_ma == 3000 && b.icl == 2800 && b.raises == raises);
+    }
+    // the codec's own bounds
+    {
+        Bench b(source(3000), buck());
+        on(b);
+        auto allowed = [&](uint32_t ma) {return piano_mca_write_allowed_for(&b.m, PIANO_MCA_PPS, piano_charge_fixed_ma_word(ma), 4) &&
+                                                piano_charge_write_allowed(&b.link.cfg, PIANO_CHG_PPS, piano_charge_fixed_ma_word(ma), 4);};
+        CHECK(allowed(1650) && allowed(3000) && !allowed(1600) && !allowed(3050) && !allowed(0));
+        b.m.value[McaVerify] = 1; CHECK(!allowed(2500)); b.m.value[McaVerify] = 0;
+        for (int type : {0, int(PIANO_CHG_T_PPS), 12}) {b.m.value[McaType] = type; CHECK(!allowed(2500));}
+        b.m.value[McaType] = PIANO_CHG_T_PD; CHECK(allowed(2500));
+        b.m.hv_allowed = 0; CHECK(!allowed(2500));
+    }
 }
 
 // REVIEW-p4-qc-1227 (HOLD on 1395597da). A session negotiated as QC2 takes 1600 mA once the type reads 3.0, and must come back
@@ -248,7 +378,9 @@ int main()
     qcRefusedReduction();
     qcRows();
     pdSelection();
+    pumpHandover();
     aicl();
+    fixedMoreCurrent();
     // A wake can leave an already-high bus without a session owned by this policy.
     Bench high(qc(PIANO_CHG_T_HVDCP), buck());
     high.bus = 9000;

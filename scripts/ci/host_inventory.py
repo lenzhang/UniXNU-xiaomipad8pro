@@ -110,7 +110,7 @@ for stem in ('async-snapshot', 'batch', 'concurrent', 'daily', 'dataio', 'depth'
              'log-quiet', 'persist', 'pipeline', 'power', 'seeddisk', 'serial-parity', 'sparse', 'split',
              'stagepool', 'staging-lifetime', 'volatile-pool', 'volatile-stress', 'volatile'):
     SUITES[f'package/NativeRamBlock/Test/{stem}.cpp'] = ('package/NativeRamBlock/Test/run-tests.sh', stem)
-for stem in ('pump_route_host', 'qc_buck_host', 'qc_direct_host', 'session-stock-buck', 'session-stock'):
+for stem in ('pump_route_host', 'qc_buck_host', 'direct_supply_host', 'qc_direct_host', 'session-stock-buck', 'session-stock'):
     SUITES[f'package/PianoPower/tests/{stem}.cpp'] = ('package/PianoPower/tests/run-charge-host.sh', stem)
 for stem in ('data-unmap', 'persist_system', 'persist_writeback', 'unmap-suspend'):
     SUITES[f'package/NativeRamBlock/tests/{stem}.cpp'] = ('tooling/persist/volumes/tests/test_driver.py', stem)
