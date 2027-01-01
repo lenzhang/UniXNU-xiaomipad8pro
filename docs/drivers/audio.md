@@ -1101,7 +1101,46 @@ the pregain's meaning (an indication or a gain); the rotation value against the 
 
 #### Shared KC with per-unit speaker pins
 
-A provisioned ADT can supply `piano-spk-prot-pin`, `piano-spk-re25-pin` and `piano-spk-dolby-pin` in `/chosen`. Each property carries a little-endian 32-bit length and the 32-byte SHA-256 of the corresponding file on that unit's ESP. The existing loader checks both before the graph can use the file. Speaker protection needs both the tuning and the unit's own 16-byte Re25. MIPLAY also needs its tuning file. Existing local builds may still supply embedded pins.
+A provisioned ADT can supply `piano-spk-prot-pin`, `piano-spk-re25-pin` and `piano-spk-dolby-pin` in `/chosen`. Each property carries a little-endian 32-bit length and the 32-byte SHA-256 of the corresponding file on that unit's ESP. The existing loader checks both before the graph can use the file. A build without these pins uses the tablet's own file (12.2). Speaker protection needs both the tuning and the unit's own 16-byte Re25. MIPLAY also needs its tuning file. Existing local builds may still supply embedded pins.
+
+#### 12.2 The tablet's own file: what a published build uses (`W-537`; host-tested, not yet on a tablet)
+
+A published kext carries no pin and no private file. Up to v1.3.7 that meant the passthrough graph on every user's tablet: gain cap 231
+(-9 dB) where Android uses 243 (-4.5 dB), no speaker protection, no MIPLAY. The values are on each tablet, so the installer takes them there.
+
+**The installer** (`tooling/installer/speaker_tuning.py`, one of the `device_files()` of `tablet.py`) runs at an installation, a
+reinstallation and an update; an update from v1.3.7 fetches the new installer environment first, so it is covered. It mounts `odm` and
+`persist` read-only (`persist` is also set read-only as a block device, and its journal is not replayed), takes the speaker protection's
+parameters from `etc/acdbdata/Mi/Mi_acdb_cal.acdb` and Re25 from `audio/fsalgo_rdc.bin`, checks both with the tools of section 12, and writes
+one file to the EFI partition, read back after the write. If anything is missing or has another form, the installation goes on, a file from
+an earlier installation stays, and the log has one line, `speaker-tuning taken=none step=... error=...`. No content is ever logged.
+
+**`EFI/UniXNU/firmware/PianoAudio/spk-own.bin`** (`AudioSpkOwn.h`), 256 KiB at most, little-endian:
+
+| Offset | Content |
+|---|---|
+| 0 | `PSPKOWN1` |
+| 8 | u32 sizes: protection parameters, Re25 (16), MIPLAY (0 = none); u32 0 |
+| 24 | 16 bytes that mark the tablet: the start of SHA-256 over `piano-speaker-1:` and the lower-case hardware serial |
+| 40 | the files, one after the other, each as in section 12 |
+| end | SHA-256 of everything before it |
+
+**The driver** reads it only where no protection pin exists, and checks the digest, the sizes, the tablet's mark against `/chosen`
+`piano-hw-serial` (not compared where the device tree has none) and then each file's own format. A pin in the device tree was not used for it:
+it would show a digest of 16 guessable bytes to every program, and would bind the file to one version's device tree.
+
+**The gain cap.** Nothing about the order changed. The amplifiers are powered last, after the DSP accepted the start of the protection
+graphs; 243 applies only while that pair is the running graph. Without the file, with a refused one, and after any fallback, the cap is 231.
+243 is the value Android itself writes; nothing goes above it. To read: `machdep.piano_audio_spk_state`, `machdep.piano_audio_gain`,
+`machdep.piano_audio_spk_live`, and `calibration: ...` in the driver's log.
+
+**No Dolby for users yet.** MIPLAY's file is built from the tablet's own Dolby XML with the private map of section 12.1, which is not in this
+repository or in any published image. The installer adds MIPLAY only when it finds `tooling/audio/dolby-map.txt`; otherwise it logs
+`no_dolby=table`, and the speaker plays on the protection graph alone.
+
+Host tests: `tooling/installer/tests/test_android_files.py` and `test_tablet.py` (new installation, update, missing, damaged),
+`package/PianoAudio/tests/lateaudio_host.sh` (format, damage, another tablet, the low cap without the file) and `spk_own_file_test.py` (the
+installer's file read by the driver's own parsers). All use made-up data.
 
 ### 13. Duplex: the Mic's PRM votes while the speaker plays (duplex-hold1, 2026-11-21; host-tested, not yet on the tablet)
 

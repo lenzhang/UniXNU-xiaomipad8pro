@@ -1,51 +1,79 @@
 # Known issues
 
-What you can run into with `v1.3.7`, and what is already changed for the next version. Checked on 2027-01-01 against the code, our two
+What you can run into with `v1.3.8`, and what has changed since `v1.3.7`. Checked on 2027-01-02 against the code, our two
 tablets and the reports users sent. Older entries are in Git's history. What works: [Support status](STATUS.md).
 
-"Next version" means: the change is written and tested on a computer, and has not yet run on a tablet unless it says so.
+"Since v1.3.8" means: the change is in that version and tested on a computer. It has run on a tablet only where it says "verified".
 
 ## Installation
 
-- **The installation can stop at "assemble system files"** because a file that was written reads back differently. It happened on one
-  24 GB / 1 TB tablet; worn or faulty memory is the likely cause. Choose "Try again"; if it stops again, please send the report from the error page.
+- **Memory that loses writes** (seen on two 24 GB / 1 TB tablets, one of them with replaced chips): `v1.3.7` stops at "assemble system
+  files", or its page stays still for good. Since v1.3.8 the installer does only the wrong parts again, slows the memory down, takes no more
+  memory for its test than there is, and starts again by itself when it was ended, with a page that says so; not verified on a tablet yet. macOS can still be affected on
+  such a tablet: apps that quit, a restart, a damaged file. Keep copies of important files.
 - **8 GB / 128 GB tablets**: the storage errors of earlier installers are addressed in `v1.3.7`, but nobody has told us yet that an
   installation on this model succeeded.
 - **Touch may not react on the installer's pages.** Choose with the volume keys and hold the power key for 2 seconds; a USB mouse works too.
+  Since v1.3.8 touch comes back by itself when its program stops, verified on a tablet (`W-529`).
 
 ## Battery, sleep and charging
 
-- **The battery falls by about 2 to 3 % an hour while the tablet sleeps.** The processors stop, but the chip does not reach its deepest
-  sleep yet. Being worked on.
-- **After a sleep, AirDrop, Handoff and Find My may no longer see the tablet, and Bluetooth uses power for nothing**, until you restart.
-  Next version.
+- **The battery falls by about 2 to 3 % an hour while the tablet sleeps** up to v1.3.7. Since v1.3.8 the chip's main supply is off for
+  94.3 % of the time asleep, verified on a tablet in sleeps of 30 to 710 seconds; a whole night is not measured yet (`W-522`).
+- **After a sleep, AirDrop, Handoff and Find My may no longer see the tablet, and Bluetooth uses power for nothing**, until you restart,
+  up to v1.3.7. Changed since v1.3.8, verified on tablet 2 (`W-534`).
 - **Connecting USB does not wake a sleeping tablet.** Press the power key or a key on the keyboard.
-- **After a sleep Wi-Fi needs about 7 seconds to connect again.**
-- **Near 100 %, or at the 80 % limit, the percentage can fall a little and "charging" can flip.** Next version.
-- **A tablet that is switched off starts macOS when a charger is connected** instead of charging. Next version.
+- **After a sleep Wi-Fi needs about 4 seconds to connect again** up to v1.3.7. Since v1.3.8 it is 2.26 to 2.43 seconds, verified on a
+  tablet with 5 wakes (`W-020`).
+- **Near 100 %, or at the 80 % limit, the percentage can fall a little and "charging" can flip** up to v1.3.7. Changed since v1.3.8
+  (`W-495`); not verified on a tablet yet.
+- **A tablet that is switched off starts macOS when a charger is connected** instead of charging, up to v1.3.7. Changed since v1.3.8
+  (`W-516`; it needs a complete HyperOS and one update with the installer); not verified on a tablet yet.
 - **Some Xiaomi chargers with a USB-A to C cable charge at only 15 W.** Being worked on.
+- **Some PD and PPS chargers charge at 5 V only (about 5 W)** up to v1.3.7, so the battery can fall while the tablet is in use. Most likely these tablets have a newer HyperOS 4 charger firmware (seen in 4.0.6), which numbers part of its values differently; macOS read the wrong ones. Plugging in again does not help. Since v1.3.8 macOS recognizes that firmware; the numbering is verified on both tablets (`W-525`).
+- **Some third-party PPS chargers need about 20 s before fast charging begins**, and may fall back to 5 V for some seconds, up to v1.3.7. Since v1.3.8 it should begin after about 5 s (`W-556`); not verified on a tablet yet.
 - **The tablet gets warm under long heavy load** (3D, large language models, some animated backgrounds such as Weather). It lowers its
   speed while it is hot and returns to full speed by itself.
 
 ## Sound, video and apps
 
 - **Apple Music and other protected (FairPlay) content does not play.** It needs keys that only Apple's hardware has. Not planned.
-- **The speakers are quieter than in HyperOS**, without its Dolby processing: they need values that differ from tablet to tablet, which
-  the installer does not read from HyperOS yet.
-- **GoodNotes closes when a PDF is opened.** Being worked on.
-- **The wallpaper cannot be changed or downloaded, and dictation and voices do not download.** Next version.
+- **The speakers are 4.5 dB quieter than in HyperOS** up to v1.3.7. Since v1.3.8 the installer reads this tablet's own speaker values from its
+  HyperOS, and the driver plays as loud with speaker protection on ([Audio §12.2](drivers/audio.md)); not verified on a tablet yet.
+- **There is no Dolby processing**, so the speakers still sound different from HyperOS.
+- **GoodNotes closes when a PDF is opened** up to v1.3.7. Changed since v1.3.8 (`W-531`); not tried with GoodNotes itself yet.
+- **The wallpaper cannot be changed or downloaded, and dictation and voices do not download** up to v1.3.7. Changed since v1.3.8,
+  verified on a tablet with a 605 MB wallpaper (`W-530`).
 - **Large apps such as WPS Office and System Settings take about 1 to 1.7 seconds to open again.**
 - **Microphone during a Bluetooth call, and left and right in Bluetooth headphones**, were wrong in November and were not measured
   again. Tell us what you hear.
-
-- **Not checked lately**: USB sticks with exFAT or FAT, Blender's 3D view, VLC, Telegram, Zoom, fast zoom in Maps, rain and snow in Weather,
+- **USB sticks are not recognised** up to v1.3.7 when the tablet was started or woken with nothing in its USB-C port: no power reaches the
+  stick. Unplugging a computer or charger right before plugging the stick in may help. Changed since v1.3.8 (`W-585`); not
+  verified on a tablet yet.
+- **USB sticks and disks with exFAT or FAT do not open** ("no mountable file systems") up to v1.3.7: the part of macOS that reads
+  these two formats was off in this port. Found with disk images of both formats on tablet 2 (2027-01-01). Changed since
+  v1.3.8 (`W-548`), verified on tablet 2 with disk images of both formats.
+- **NTFS disks do not open.** macOS 27 itself has no driver for them, on any Mac.
+- **A disk that macOS cannot read at all shows no window.** Open Disk Utility to see it or to erase it.
+- **Programs that compute with OpenCL fail** up to v1.3.7 (error -11). Changed since v1.3.8, verified on tablet 2 with our check program
+  (`W-549`); its speed is not measured.
+- **A part of DaVinci Resolve's window, such as the timeline, stays black** up to v1.3.7. Since v1.3.8 the kind of shader
+  that failed there works, verified on tablet 1; DaVinci Resolve itself has not been tried (`W-574`).
+- **The installer of the Doubao input method vanishes right after it opens** up to v1.3.7. It refuses the folder our graphics driver
+  was in. Changed since v1.3.8, verified on tablet 1 (`W-581`).
+- **Chess closes right after it starts** up to v1.3.7. Changed since v1.3.8, verified on tablet 2 (`W-550`).
+- **Not checked lately**: Blender's 3D view, VLC, Telegram, Zoom, fast zoom in Maps, rain and snow in Weather,
   and VP9 / AV1 video after hours of use. They had faults in December; changes for some of them are in, but nobody has looked again.
 
 ## Display, touch and pen
 
 - **With some display sizes ("More Space" and others) moving windows is less smooth** than with the default size. Being worked on.
-- **An external display at 60 Hz may show fewer than 60 pictures a second.** Being worked on.
-- **On the password page the on-screen keyboard covers part of the clock.** Being worked on.
+- **An external display at 60 Hz may show fewer than 60 pictures a second** up to v1.3.7. Changed since v1.3.8 (`W-511`); not verified on
+  a tablet yet.
+- **On the split on-screen keyboard, letters are lost when one thumb comes down before the other is up** (`W-580`). The change in v1.3.8 had
+  no effect on the tablet; open. The whole keyboard is right.
+- **On the password page the on-screen keyboard covers part of the clock** up to v1.3.7. Changed since v1.3.8 (`W-489`); not verified on a
+  tablet yet.
 - **Xiaomi Focus Pen**: since `v1.3.7` it should write. We have no such pen and wait for a user's word.
 - **The display may flicker a few times after unlocking** (one user). Record it once with `Report a Problem`; `v1.3.7` keeps what we need.
 
@@ -59,10 +87,10 @@ tablets and the reports users sent. Older entries are in Git's history. What wor
 ## Not a fault
 
 - **A report lists `softwareupdated`, `iconservicesd` or `AppleIDSettings` with `EXC_GUARD`**: the program wrote a note about itself and
-  went on. An ordinary Mac writes the same kind of note. The next version no longer lists it as a crash.
+  went on. An ordinary Mac writes the same kind of note. Since v1.3.8 a report no longer lists it as a crash (`W-534`); not verified on a tablet yet.
 - **`visualintelligenced` is ended now and then**: macOS ends it at its own memory limit, and starts it again when needed.
 - **An app cannot reach other devices at home**: allow it in System Settings → Privacy & Security → Local Network.
 
 ## Report a problem
 
-`Piano Monitor → All Settings → Updates & Help → Report a Problem`. When an installation fails, tap "Submit feedback" on the error page.
+`Piano Monitor → Report a Problem`. When an installation fails, tap "Submit feedback" on the error page.
