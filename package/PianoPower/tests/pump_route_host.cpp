@@ -96,7 +96,7 @@ struct Rig : Bench {
     y.pps_taken_word = taken; y.pps_ack_ms = ackMs; y.pps_bus_ms = now > ackMs ? now : 0;
     if (fault) fault(*this);
     const bool owned = p.owns_volt, reserved = p.reserve;
-    const uint32_t icl0 = p.out.buck_icl_ma, fcc0 = p.out.buck_fcc_ma, fv0 = p.out.buck_fv_mv;
+    const piano_cp_out before = p.out;
     // the pump goes before the buck's 9 V: gCpFirst and policyView()'s settle
     pumpFirst = (link.st.hv == PIANO_CHG_HV_OFF && piano_cp_goes_first(piano_cp_start_gate(&y, &d, &s), now - attachedAt)) ||
                 (s.state == PIANO_CPS_IDLE && !piano_cp_waits(&s) && now < s.awake_since_ms + PIANO_CPS_WAKE_SETTLE_MS);
@@ -133,7 +133,7 @@ struct Rig : Bench {
     pumpIclMa = uint16_t(p.out.buck_icl_ma); pumpFccMa = uint16_t(p.out.buck_fcc_ma); pumpFvMv = uint16_t(p.out.buck_fv_mv);
     pumpReserve = p.reserve;
     cpOff = !p.owns_volt && !p.handback && !d.switching && d.stop_proven;
-    wantBuck |= owned != bool(p.owns_volt) || p.handback || reserved != bool(p.reserve) || icl0 != p.out.buck_icl_ma || fcc0 != p.out.buck_fcc_ma || fv0 != p.out.buck_fv_mv;
+    wantBuck |= owned != bool(p.owns_volt) || p.handback || reserved != bool(p.reserve) || piano_cp_buck_changed(&before, &p.out);
   }
   size_t floats(uint32_t mv) const {
     return size_t(std::count_if(writes.begin(), writes.end(), [&](const PianoChargeWrite &w) {return w.property == PIANO_CHG_FV && w.value == mv;}));
@@ -302,6 +302,70 @@ static void sharedFloat() {
     CHECK(r.toCC());
     r.run(60000);
     CHECK(!r.floats(PIANO_CHG_FV_PUMP));
+  }
+}
+
+// The raised float never outlives its use: not in a reading above it, a pause that meets a lost answer, direct supply, or a row that
+// takes it away and leaves the buck's currents as they are.
+static void raisedFloatEnds() {
+  const auto shared = [](Rig &r) {
+    r.share = true;
+    CHECK(r.toCC() && r.until([&] {return r.pumpIclMa >= 500 && r.fv == PIANO_CHG_FV_PUMP;}, 20000));
+  };
+  {
+    scene = "a float above the raised one";
+    Rig r(xiaomi67());
+    shared(r);
+    r.run(5000);
+    r.fv = 4700;
+    const size_t asked = r.floats(PIANO_CHG_FV_PUMP);
+    r.run(5000);
+    CHECK(r.fv == PIANO_CHG_FV_PUMP && r.floats(PIANO_CHG_FV_PUMP) == asked + 1);
+  }
+  // 0: the answer to 4650 is lost; 1: and the 4480 after it never arrives; 2: the answer comes during the pause; 3: as 0, no reading
+  for (const int how : {0, 1, 2, 3}) {
+    scene = how == 0 ? "pause, 4650 not answered" : how == 1 ? "pause, 4650 not answered, 4480 lost" :
+            how == 2 ? "pause, 4650 answered late" : "pause, 4650 not answered, no reading";
+    Rig r(xiaomi67());
+    r.share = r.floatLate = true;
+    CHECK(r.toCC() && r.link.st.fv_set == PIANO_CHG_FV_FULL);
+    r.mute = PIANO_CHG_FV;
+    CHECK(r.until([&] {return r.fv == PIANO_CHG_FV_PUMP;}, 20000) && r.link.st.fv_set != PIANO_CHG_FV_PUMP);
+    r.mute = 0;
+    r.fvUnread = how == 3;
+    if (how == 1) r.vanish.insert(key(PIANO_CHG_FV, PIANO_CHG_FV_FULL));
+    r.link.cfg.pause = 1;
+    r.wantBuck = true;
+    r.run(2000);
+    if (how == 2) piano_charge_ack(&r.link.st, PIANO_CHG_FV, PIANO_CHG_FV_PUMP, 0);
+    r.run(how == 1 ? 26000 : how == 2 ? 2000 : 14000);
+    CHECK(r.fv == PIANO_CHG_FV_FULL && r.link.st.fv_set == PIANO_CHG_FV_FULL && r.vanish.empty() && !r.enable);
+    const size_t asked = r.count(PIANO_CHG_FV);
+    r.run(30000);
+    CHECK(r.fv == PIANO_CHG_FV_FULL && r.count(PIANO_CHG_FV) == asked);   // and then nothing more
+  }
+  for (const int how : {0, 1, 2}) {
+    scene = how == 0 ? "the health limit beside the pump" : how == 1 ? "full beside the pump" : "a cell at its ceiling beside the pump";
+    Rig r(xiaomi67());
+    shared(r);
+    if (how == 0) {r.link.cfg.limit = 1; r.link.cfg.stop_pct = 80; r.link.cfg.resume_pct = 75; for (auto &g : r.packs) g.socPct = 85;}
+    if (how == 1) r.link.st.charging_done = 1;
+    if (how == 2) r.link.st.cell_hold = 1;
+    r.now += 100;
+    r.buck();                                              // the policy decides first: the session has not heard of it yet
+    CHECK(!r.link.plan.charge && r.pumpOwns && r.pumpFvMv == PIANO_CHG_FV_PUMP);
+    CHECK(r.link.plan.fv_why == PIANO_CHG_FV_WHY_FULL && r.fv == PIANO_CHG_FV_FULL);
+  }
+  {
+    scene = "the row takes the float and leaves the currents";
+    Rig r(xiaomi67());
+    shared(r);
+    r.run(5000);
+    piano_cp_out last = r.p.out;
+    r.coolDc = 140;
+    CHECK(r.until([&] {const bool gone = !r.p.out.buck_fv_mv; if (!gone) last = r.p.out; return gone;}, 20000));
+    CHECK(last.buck_icl_ma == r.p.out.buck_icl_ma && last.buck_fcc_ma == r.p.out.buck_fcc_ma);
+    CHECK(r.fv != PIANO_CHG_FV_PUMP);                      // the same pass, not the policy's next sample
   }
 }
 
@@ -519,6 +583,7 @@ int main() {
   droop();
   droopsForever();
   sharedFloat();
+  raisedFloatEnds();
   unplug();
   warm();
   recharge();

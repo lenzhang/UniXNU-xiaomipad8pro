@@ -1986,13 +1986,19 @@ static int direct_supply(const PianoChargeConfig *c, const PianoChargeInput *in,
            !s->fv_hold && !warm_fv_unproved(c, in, s) && input_sound(c, in, s);
 }
 
+/* The float reads as the one beside the pump, as asked or rounded down: no other float of ours is above the cold one. */
+static int fv_raised(const PianoChargeInput *in)
+{
+    return (in->valid & PIANO_CHG_IN_FV) && in->fv_raw > piano_charge_fv_raw(PIANO_CHG_FV_COLD) &&
+           in->fv_raw <= piano_charge_fv_raw(PIANO_CHG_FV_PUMP);
+}
+
 static void hold_fv(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p,
                     uint64_t now, uint32_t target)
 {
     const int valid = (in->valid & PIANO_CHG_IN_FV) != 0;
-    /* the raised one also as the firmware rounds it (the Linux port saw 4590 read back after 4690) */
-    const int agrees = valid && (in->fv_raw == piano_charge_fv_raw(target) ||
-                                 (target == PIANO_CHG_FV_PUMP && in->fv_raw > piano_charge_fv_raw(PIANO_CHG_FV_COLD)));
+    /* the raised one also as the firmware rounds it down (the Linux port saw 4590 read back after 4690), never above the request */
+    const int agrees = valid && (in->fv_raw == piano_charge_fv_raw(target) || (target == PIANO_CHG_FV_PUMP && fv_raised(in)));
     if (agrees && s->fv_set != target) {
         /* already in force (the firmware kept it across a wake): nothing to send */
         s->fv_set = target;
@@ -2039,7 +2045,7 @@ static void plan_fv(const PianoChargeConfig *c, const PianoChargeInput *in, Pian
                            (c->hv_caps && !cp_buck_owns(in) && (in->valid & PIANO_CHG_IN_FV) &&
                             in->fv_raw >= piano_charge_fv_raw(PIANO_CHG_FV_FULL))))
         target = PIANO_CHG_FV_DEFAULT;   /* restore the firmware's float after HV, including across a reset */
-    if (target == PIANO_CHG_FV_FULL && in->cp_buck_owned && in->cp_buck_fv_mv == PIANO_CHG_FV_PUMP) {
+    if (p->charge && target == PIANO_CHG_FV_FULL && in->cp_buck_owned && in->cp_buck_fv_mv == PIANO_CHG_FV_PUMP) {
         target = PIANO_CHG_FV_PUMP;
         fv_why = PIANO_CHG_FV_WHY_PUMP;
     }
@@ -2054,6 +2060,8 @@ static void expire_pending(PianoChargeState *s, uint64_t now)
         if ((s->pending & (1u << i)) && now >= s->pending_ms[i] + PENDING_MS) {
             s->pending &= (uint8_t)~(1u << i);
             if (s->sleeping) s->handover_fault = 1;
+            /* the float may be the one asked for or the one before it: known again from its reading or the next answer */
+            if (i == PIANO_CHG_S_FV && s->want[i] != s->fv_set) s->fv_set = 0;
         }
 }
 
@@ -2513,8 +2521,11 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
          * powers the system at them), the pump is withdrawn by the owner. A detach restores the firmware's own limits as
          * always (detached()); the pause itself lives in the config and survives it. */
         if (!p->own_bus) plan_enable(c, in, s, p, now, 0);
-        /* only the float of the buck's share beside the pump does not stay */
-        if (s->fv_set == PIANO_CHG_FV_PUMP) hold_fv(c, in, s, p, now, PIANO_CHG_FV_FULL);
+        /* Only the float of the buck's share beside the pump does not stay, nor one whose answer was lost or is still to come: it is
+         * the value last asked for until 4480 is, and after that what the float reads. */
+        if (s->fv_set == PIANO_CHG_FV_PUMP || s->want[PIANO_CHG_S_FV] == PIANO_CHG_FV_PUMP ||
+            (piano_charge_pump(c) && (in->valid & PIANO_CHG_IN_FV) && in->fv_raw > piano_charge_fv_raw(PIANO_CHG_FV_COLD)))
+            hold_fv(c, in, s, p, now, PIANO_CHG_FV_FULL);
         p->charge = 0;
         p->icl_ma = s->icl_set ? s->icl_set : PIANO_CHG_ICL_DEFAULT;
         /* The system still draws through the input. A QC source reclassified during the pause carries its own row at the high

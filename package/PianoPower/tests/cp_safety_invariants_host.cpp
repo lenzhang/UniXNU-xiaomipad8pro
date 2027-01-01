@@ -288,6 +288,9 @@ static void defaults() {
          "o.pump = gCpSess && gCpHook;",
          "o.mippsRequired = gArgs.mipps;",
        }) CHECK(code.find(setting) != std::string::npos);
+  // a changed share of the buck beside the pump, its float too, is decided in the same pass
+  for (const char *glue : {"const piano_cp_out before = S.plan.out;", "(p.owns_volt && piano_cp_buck_changed(&before, &p.out))"})
+    CHECK(code.find(glue) != std::string::npos);
   // the pump and MiPPS have no switch
   for (const char *gone : {"piano-power-cp", "piano-power-mipps", "piano_power_cp_arm"}) CHECK(code.find(gone) == std::string::npos);
 

@@ -185,9 +185,11 @@ USB 5 V session without PD as well (`plan_fv`, §21 and §29); a PD source at 5 
 buck's float is 4650 mV (`PIANO_CHG_FV_PUMP`, stock's `single_cp_pmic`), set only while the session plans that share (`fv_why`
 = PUMP). The charger chip senses its float at its own terminals — the cells' voltage plus 14–17 mΩ × the whole battery current —
 so at 4480 mV and 7–8 A it tapered and then ended its share with the cells near 4.35 V (0x2001 = 4, then 5; tablet 1 took 6.7 A
-where the row allows 9 A). The raised float reads back as the firmware rounds it (4690 → 4590 on the Ubuntu port), which the
-policy accepts. It returns to 4480 with the end of the share (cells at 4480 mV, `parallel_done`), of the session, of the fast row,
-and in a pause. The cells' own per-row ceilings are unchanged.
+where the row allows 9 A). The raised float reads back as the firmware rounds it down (4690 → 4590 on the Ubuntu port): a reading
+above 4500 and not above 4650 is accepted, a higher one is written again. It returns to 4480 with the end of the share (cells at
+4480 mV, `parallel_done`), of the session and of the fast row, in the same pass; it is never the float while the charger runs the
+tablet and the battery rests (the health limit, full, a cell at its ceiling, §33.8). In a pause it is taken back too when its answer
+was lost or is still to come. The cells' own per-row ceilings are unchanged.
 
 ### 5. Preserve Battery Health (opt-in)
 

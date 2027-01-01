@@ -37,7 +37,10 @@ typedef struct {
     uint64_t next_ms, ended_ms, stable_ms, reserve_ms;
 } PianoPumpRoute;
 
-/* steady: the session has run PUMP_ROUTE_STEADY_MS. A pump that opens and fails within seconds must not come back forever. */
+/* Called on every pass on which the pump carries PUMP_ROUTE_DELIVER_MA or more, however short the session: the next slot is 30 s after the
+ * last such pass, and the count of tries that carried nothing starts again at zero. So a pump that carries and fails within seconds is
+ * tried every 30 s for as long as the source stays. steady: the session has run PUMP_ROUTE_STEADY_MS; only then are the
+ * PUMP_ROUTE_QUICK tries at once given back. */
 static inline void pump_route_delivered(PianoPumpRoute *r, uint64_t now, int steady)
 {
     r->delivered = 1;

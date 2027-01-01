@@ -2788,7 +2788,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   gCpFirst = (S.drv.mipps_verified || (standard && CpMcaObservation::offersPps(fMca))) && fLink.st.hv == PIANO_CHG_HV_OFF && now >= gMippsDoneMs &&
              piano_cp_goes_first(piano_cp_start_gate(&y, &S.drv, &S.st), now - goesFirstFrom);
   const bool held = S.plan.owns_volt || S.plan.handback || cp.stopPending(), reserved = S.plan.reserve != 0;
-  const uint32_t prevIcl = S.plan.out.buck_icl_ma, prevFcc = S.plan.out.buck_fcc_ma;
+  const piano_cp_out before = S.plan.out;
   IOLockLock(gOfferLock);
   if (gOffer.folded) y.mca_ready = 0;  // normal contract exit, including off proof
   IOLockUnlock(gOfferLock);
@@ -2867,7 +2867,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
     S.ppsTaken = 0;
   }
   if (reserved != (p.reserve != 0) || held != (p.owns_volt || p.handback || cp.stopPending()) ||
-      (p.owns_volt && (prevIcl != p.out.buck_icl_ma || prevFcc != p.out.buck_fcc_ma)))
+      (p.owns_volt && piano_cp_buck_changed(&before, &p.out)))
     fLink.requestDecision();
   // one line per state change, and while the pump carries current one every 10 s: what the tablet itself keeps of a session
   const bool changed = S.st.state != was || (p.events & PIANO_CPS_EV_STUCK);

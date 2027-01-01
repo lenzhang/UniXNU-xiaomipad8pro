@@ -382,6 +382,12 @@ class Android(unittest.TestCase):
             self.put('vendor_a/bin/batterysecret', bad)
             self.assertIsNone(mipps_keys.build(self.shell, target))   # charging as today
             self.assertFalse(target.exists())
+        target.unlink(missing_ok=True)
+        self.put('vendor_a/bin/batterysecret', batterysecret_elf(12))
+        for error in (ValueError('vendor_a is not on this tablet'), RuntimeError('mount failed'), OSError(5, 'Input/output error')):
+            with mock.patch.object(stock_firmware.Stock, 'root', side_effect=error):   # a partition that cannot be read stops nothing
+                self.assertIsNone(mipps_keys.build(self.shell, target))
+            self.assertFalse(target.exists())
         for n in (1, mipps_keys.MAX_ENTRIES):   # the whole accepted range
             self.put('vendor_a/bin/batterysecret', batterysecret_elf(n))
             self.assertEqual(mipps_keys.build(self.shell, target), target)

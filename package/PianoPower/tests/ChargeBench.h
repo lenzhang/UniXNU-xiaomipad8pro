@@ -102,6 +102,9 @@ struct Bench {
   unsigned raises = 0, barrierFails = 0;
   std::set<uint64_t> refuse;            // writes the firmware refuses (retcode -1)
   uint32_t mute = 0;                    // a property whose writes are carried out and never answered
+  std::multiset<uint64_t> vanish;       // writes that never reach the firmware and are never answered, each once
+  bool fvUnread = false;                // the float is not read
+  bool floatLate = false;               // a float's answer is lost in this scene: 4650 may stand until that is noticed
   std::vector<PianoChargeWrite> writes;
 
   Bench(const Charger &c, const Options &o) : ch(c), opt(o) {
@@ -130,6 +133,7 @@ struct Bench {
     put(McaType, ch.type); put(McaIcl, int32_t(icl)); put(McaChargeEnable, int32_t(enable));
     put(McaTermVolt, int32_t(2 * std::min(fv, fvCeil) - 3600)); put(McaVerify, 0); put(McaTbat, packs[0].tempDeciC / 10);
     put(McaPdState, fwReady && ch.pd ? 2 : 1); put(McaLpd, 0);
+    if (fvUnread) m.valid &= ~(1u << McaTermVolt);
     if (hwAicl >= 0) put(McaAiclEnable, hwAicl);
     if (opt.installed && fwReady && ch.pd) {   // ChargeLink also reads the cycle's own 0x21011 list, as on the tablet
       put(McaPdos, int32_t(ch.n)); m.pdos = uint8_t(ch.n);
@@ -170,6 +174,7 @@ struct Bench {
         ++raises;
       }
       writes.push_back(w);
+      if (const auto gone = vanish.find(key(w.property, w.value)); gone != vanish.end()) {vanish.erase(gone); continue;}
       if (refuse.count(key(w.property, w.value))) {piano_charge_ack(&link.st, w.property, w.value, -1); continue;}
       switch (w.property) {
       case PIANO_CHG_ICL: icl = w.value; break;
@@ -197,7 +202,8 @@ struct Bench {
       }
       if (w.property != mute) piano_charge_ack(&link.st, w.property, w.value, 0);
     }
-    CHECK(fv != PIANO_CHG_FV_PUMP || refuse.count(key(PIANO_CHG_FV, PIANO_CHG_FV_FULL)) || (pumpOwns && pumpFvMv == PIANO_CHG_FV_PUMP && icl));
+    CHECK(link.plan.charge || link.plan.fv_mv != PIANO_CHG_FV_PUMP);   // never while the battery rests or charging is stopped
+    CHECK(fv != PIANO_CHG_FV_PUMP || floatLate || refuse.count(key(PIANO_CHG_FV, PIANO_CHG_FV_FULL)) || (pumpOwns && pumpFvMv == PIANO_CHG_FV_PUMP && icl));
     if (ch.sagsTo && bus > 8000 && icl > ch.sagsAbove) bus = ch.sagsTo;   // a source that cannot hold what it lists
     if (opt.installed) {CHECK(icl <= 3000 && fcc <= 4000 && (bus < 6000 || opt.caps)); return;}   // the 9 V rows' bounds
     if (bus < 6000) CHECK(icl <= 3000 && fcc <= std::max(3000u, icl));
