@@ -11,24 +11,33 @@
 // At 144 Hz the touch controller sends nothing of the pen (public issue 37) and has no command for it. The stock touch driver tells the
 // system's compositor when a connected pen is off its charger; here 144 Hz becomes 120 Hz for that time. The change is this program's
 // own, never saved: macOS keeps the user's rate, and takes it back by itself if this program ends.
+// A desktop of another size goes through the display core's scaler, whose clock carries fewer rows at 144 Hz than at 120; what it does not
+// carry the CPU composes, about 25 pictures a second. A size too tall for the rate chosen gets the highest one that carries it. This is
+// saved, so that the login window and the next start have it too; the rate chosen is noted here and comes back with a size that carries
+// it. PianoDpu says how many rows each rate carries: no size and no rate is known here. Pen and size hold together: 144 Hz needs both gone.
 // PianoHelper starts it in each desktop session (tooling/userland/startup-jobs/tasks.h).
 #include <ColorSync/ColorSync.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
+#include <notify.h>
 #include <stdlib.h>
 #include "../piano-pen/PenSession.h"
 
 #define OWN CFSTR("com.unixnu.piano-panel-rate")
 #define LAST_RATE CFSTR("PreferredRefreshRate")
+#define RATE_SETTLED "com.unixnu.piano-panel-rate.changed"   // Piano Monitor reads the rate and why again
 #define PEN_BLIND 144
 #define PEN_RATE 120
 
-static io_service_t touch, charger;
+static io_service_t touch, charger, dpu;
 static io_connect_t hold;   // while open, PianoDpu keeps the panel at its rate over a still picture too
+static CFRunLoopTimerRef look;
 static bool lowered;        // the panel is at PEN_RATE for the pen
-static bool unwilling;      // the panel refused PEN_RATE: not asked again for this pen
+static bool unwilling;      // the panel refused a rate: none is asked for until the size, the displays or the pen change
+// The last look: these displays, this size, this pen, and the rate it found or set.
+static struct { CFStringRef displays; size_t rows; bool pen; double rate; } last;
 
 // The rate chosen last, wherever it was chosen: where a combination of displays not met before starts.
 static double lastRate(double fallback)
@@ -89,37 +98,61 @@ static CFTypeRef member(CFTypeRef of, CFStringRef key, CFTypeID type)
     return v && CFGetTypeID(v) == type ? v : NULL;
 }
 
-// Whether macOS holds a choice for these displays that it did not make itself. WindowServer marks a configuration of its own making with
+static bool isRate(CGDisplayModeRef mode, double rate)
+{
+    const double d = CGDisplayModeGetRefreshRate(mode) - rate;
+    return d > -1 && d < 1;
+}
+
+static double number(CFTypeRef v)
+{
+    double d = 0;
+    if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberDoubleType, &d);
+    return d;
+}
+
+// Whether the panel shows something else than macOS keeps for it: a program changed the mode for as long as it runs, as a game does.
+// Width and height together: a turned display swaps them.
+static bool passing(CFTypeRef kept, CGDisplayModeRef now)
+{
+    CFTypeRef info = member(kept, CFSTR("CurrentInfo"), CFDictionaryGetTypeID());
+    const double wide = number(member(info, CFSTR("Wide"), CFNumberGetTypeID())), high = number(member(info, CFSTR("High"), CFNumberGetTypeID())),
+                 hz = number(member(info, CFSTR("Hz"), CFNumberGetTypeID()));
+    const double size = wide + high - (double)(CGDisplayModeGetWidth(now) + CGDisplayModeGetHeight(now));
+    return wide && high && hz && (size < -3 || size > 3 || hz < CGDisplayModeGetRefreshRate(now) - 2 || hz > CGDisplayModeGetRefreshRate(now) + 2);
+}
+
+// What macOS holds for these displays. NOBODYS: nothing, or a configuration of its own making, which WindowServer marks with
 // DefaultConfigVersion; the first change through the display API, which System Settings and Piano Monitor use, takes the mark away
-// (SkyLight's configuration_engine::apply_command [binary, 26C91]).
-static bool chosen(CFStringRef displays)
+// (SkyLight's configuration_engine::apply_command [binary, 26C91]). PASSING: a choice, with another mode over it for now.
+enum standing { NOBODYS, CHOSEN, PASSING };
+static enum standing standing(CFStringRef displays, CGDirectDisplayID panel, CGDisplayModeRef now)
 {
     const CFStringRef store = CFSTR("com.apple.windowserver.displays");
     CFPreferencesSynchronize(store, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
     CFPropertyListRef sets = CFPreferencesCopyValue(CFSTR("DisplaySets"), store, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
     CFArrayRef configs = member(sets, CFSTR("Configs"), CFArrayGetTypeID());
-    bool found = false;
+    CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(panel);
+    CFStringRef own = uuid ? CFUUIDCreateString(NULL, uuid) : CFSTR("");
+    enum standing found = NOBODYS;
     for (CFIndex i = 0; configs && !found && i < CFArrayGetCount(configs); ++i) {
-        CFTypeRef config = CFArrayGetValueAtIndex(configs, i);
+        CFTypeRef config = CFArrayGetValueAtIndex(configs, i), kept = NULL;
         CFArrayRef list = member(config, CFSTR("DisplayConfig"), CFArrayGetTypeID());
         CFStringRef names[16];
         const CFIndex n = list ? CFArrayGetCount(list) : 0;
         if (n > 16 || member(config, CFSTR("DefaultConfigVersion"), CFNumberGetTypeID())) continue;
         CFIndex k = 0;
-        while (k < n && (names[k] = member(CFArrayGetValueAtIndex(list, k), CFSTR("UUID"), CFStringGetTypeID()))) ++k;
+        for (; k < n && (names[k] = member(CFArrayGetValueAtIndex(list, k), CFSTR("UUID"), CFStringGetTypeID())); ++k)
+            if (CFEqual(names[k], own)) kept = CFArrayGetValueAtIndex(list, k);
         if (!n || k < n) continue;
         CFStringRef these = copyJoined(names, (uint32_t)n);
-        found = CFEqual(these, displays);
+        if (CFEqual(these, displays)) found = passing(kept, now) ? PASSING : CHOSEN;
         CFRelease(these);
     }
+    if (uuid) CFRelease(uuid);
+    CFRelease(own);
     if (sets) CFRelease(sets);
     return found;
-}
-
-static bool isRate(CGDisplayModeRef mode, double rate)
-{
-    const double d = CGDisplayModeGetRefreshRate(mode) - rate;
-    return d > -1 && d < 1;
 }
 
 // The rate NativeGopDisplay kept on the panel because it could not take the one asked last (0: it took it).
@@ -133,9 +166,8 @@ static double keptRate(void)
         const CFStringRef names[2] = {CFSTR("PianoRefreshRefused"), CFSTR("PianoRefreshHz")};
         for (int i = 0; i < 2; ++i) {
             CFTypeRef v = IORegistryEntryCreateCFProperty(s, names[i], NULL, 0);
-            if (!v) continue;
-            if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberDoubleType, &value[i]);
-            CFRelease(v);
+            value[i] = number(v);
+            if (v) CFRelease(v);
         }
         if (value[0] > 0) kept = value[1];
     }
@@ -152,62 +184,124 @@ static void holdRate(bool on)
         IOServiceClose(hold);
         hold = IO_OBJECT_NULL;
     } else if (on && !hold) {
-        io_service_t dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoDpu"));
-        if (!dpu) return;
         if (IOServiceOpen(dpu, mach_task_self(), 0x70656e72, &hold)) hold = IO_OBJECT_NULL;   // 'penr' (PenClient.h)
-        IOObjectRelease(dpu);
     }
 }
 
-// The same size at this rate. kCGConfigurePermanently: kept by macOS as a choice in System Settings is.
-static bool setRate(CGDirectDisplayID panel, CGDisplayModeRef now, double rate, CGConfigureOption option)
+static CFArrayRef copyModes(CGDirectDisplayID panel)
 {
     const void *key = kCGDisplayShowDuplicateLowResolutionModes, *yes = kCFBooleanTrue;
     CFDictionaryRef options =
         CFDictionaryCreate(NULL, &key, &yes, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFArrayRef modes = CGDisplayCopyAllDisplayModes(panel, options);
     CFRelease(options);
-    if (!modes) return false;
+    return modes;
+}
+
+static bool sameSize(CGDisplayModeRef a, CGDisplayModeRef b)
+{
+    return CGDisplayModeGetWidth(a) == CGDisplayModeGetWidth(b) && CGDisplayModeGetPixelWidth(a) == CGDisplayModeGetPixelWidth(b) &&
+           CGDisplayModeGetPixelHeight(a) == CGDisplayModeGetPixelHeight(b);
+}
+
+// The desktop's rows on the panel, which is wider than high however the display is turned.
+static size_t rowsOf(CGDisplayModeRef mode)
+{
+    const size_t w = CGDisplayModeGetPixelWidth(mode), h = CGDisplayModeGetPixelHeight(mode);
+    return w < h ? w : h;
+}
+
+// Whether the display core scales a desktop of so many rows at this rate (PianoDpu's own test, DpuFlip.h scaleRows). True where PianoDpu
+// says nothing: an older driver, or no scaler.
+static bool carries(size_t rows, double rate)
+{
+    CFStringRef key = CFStringCreateWithFormat(NULL, NULL, CFSTR("piano-dpu-scale-rows-%d"), (int)(rate + 0.5));
+    CFTypeRef v = IORegistryEntryCreateCFProperty(dpu, key, NULL, 0);
+    const double most = number(v);
+    CFRelease(key);
+    if (v) CFRelease(v);
+    return !most || (double)rows <= most;
+}
+
+// The rate chosen, or the highest one below it that carries this size.
+static double carried(CGDirectDisplayID panel, CGDisplayModeRef now, double rate)
+{
+    const size_t rows = rowsOf(now);
+    if (carries(rows, rate)) return rate;
+    double best = 0;
+    CFArrayRef modes = copyModes(panel);
+    for (CFIndex i = 0; modes && i < CFArrayGetCount(modes); ++i) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        const double hz = CGDisplayModeGetRefreshRate(m);
+        if (sameSize(m, now) && hz > best && hz < rate && carries(rows, hz)) best = hz;
+    }
+    if (modes) CFRelease(modes);
+    return best ? best : rate;
+}
+
+// The same size at this rate. kCGConfigurePermanently: kept by macOS as a choice in System Settings is.
+static bool setRate(CGDirectDisplayID panel, CGDisplayModeRef now, double rate, CGConfigureOption option)
+{
     bool done = isRate(now, rate);
-    for (CFIndex i = 0; i < CFArrayGetCount(modes) && !done; ++i) {
+    CFArrayRef modes = copyModes(panel);
+    for (CFIndex i = 0; modes && i < CFArrayGetCount(modes) && !done; ++i) {
         CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         CGDisplayConfigRef config;
-        if (!isRate(m, rate) || CGDisplayModeGetWidth(m) != CGDisplayModeGetWidth(now) ||
-            CGDisplayModeGetPixelWidth(m) != CGDisplayModeGetPixelWidth(now) ||
-            CGDisplayModeGetPixelHeight(m) != CGDisplayModeGetPixelHeight(now))
-            continue;
-        if (CGBeginDisplayConfiguration(&config)) continue;
+        if (!isRate(m, rate) || !sameSize(m, now) || CGBeginDisplayConfiguration(&config)) continue;
         if (CGConfigureDisplayWithDisplayMode(config, panel, m, NULL)) CGCancelDisplayConfiguration(config);
         else done = !CGCompleteDisplayConfiguration(config, option);
     }
-    CFRelease(modes);
+    if (modes) CFRelease(modes);
     return done;
 }
+
+// macOS tells a reconfiguration display by display and in more than one step: a second after the last word it is over.
+static void lookSoon(void) { CFRunLoopTimerSetNextFireDate(look, CFAbsoluteTimeGetCurrent() + 1); }
 
 static void panelSettled(CGDirectDisplayID panel, CGDisplayModeRef now, CFStringRef displays, bool pen)
 {
     // Each change made here comes back through changed().
-    const double kept = keptRate();
+    const double rate = CGDisplayModeGetRefreshRate(now), kept = keptRate();
+    const bool here = last.displays && CFEqual(last.displays, displays);
+    const bool news = !here || last.rows != rowsOf(now) || last.pen != pen;
     if (kept && !isRate(now, kept)) {
-        unwilling = lowered;
+        unwilling = true;
         lowered = false;
-        setRate(panel, now, kept, kCGConfigurePermanently);
+        if (setRate(panel, now, kept, kCGConfigurePermanently)) last.rate = kept;
         return;
     }
+    if (news) unwilling = false;
     if (!isRate(now, PEN_RATE)) lowered = false;   // somebody chose since
     if (lowered) {
-        if (pen) return;   // nobody's choice: nothing to note
+        if (!news) return;   // nobody's choice: nothing to note
+        // The pen is put away, or the size or the displays are others: what macOS keeps is in force again, and is looked at then.
         lowered = false;
         CGRestorePermanentDisplayConfiguration();
+        lookSoon();
         return;
     }
-    if (chosen(displays)) {
-        noteRate(CGDisplayModeGetRefreshRate(now));
-    } else if (!isRate(now, lastRate(PEN_RATE))) {
-        setRate(panel, now, lastRate(PEN_RATE), kCGConfigurePermanently);
+
+    // A rate that stands as it was left is no choice, also at another size: System Settings changes the size and takes along the rate it
+    // finds. Nor is the one this size makes of the rate chosen.
+    double chosen = lastRate(PEN_RATE);
+    const enum standing found = standing(displays, panel, now);
+    const bool mine = (here && isRate(now, last.rate)) || isRate(now, carried(panel, now, chosen));
+    if (found == CHOSEN && (!mine || isRate(now, chosen))) noteRate(chosen = rate);
+    if (!here) {
+        if (last.displays) CFRelease(last.displays);
+        last.displays = CFRetain(displays);
+    }
+    last.rows = rowsOf(now), last.pen = pen, last.rate = rate;
+
+    const double best = carried(panel, now, chosen);
+    if (!isRate(now, best)) {
+        // A program's own mode is not saved as if the user had chosen it, and keeps its rate if that is carried.
+        if (!unwilling && (found != PASSING || best < rate) &&
+            setRate(panel, now, best, found == PASSING ? kCGConfigureForAppOnly : kCGConfigurePermanently))
+            last.rate = best;
         return;
     }
-    if (pen && !unwilling && isRate(now, PEN_BLIND)) lowered = setRate(panel, now, PEN_RATE, kCGConfigureForAppOnly);
+    if (pen && !unwilling && isRate(now, PEN_BLIND) && (lowered = setRate(panel, now, PEN_RATE, kCGConfigureForAppOnly))) last.rate = PEN_RATE;
 }
 
 static void settled(CFRunLoopTimerRef timer, void *context)
@@ -216,7 +310,6 @@ static void settled(CFRunLoopTimerRef timer, void *context)
     (void)context;
     const bool pen = penInUse();
     holdRate(pen);
-    if (!pen) unwilling = false;
     CGDirectDisplayID panel;
     CFStringRef displays = copyDisplays(&panel);
     CGDisplayModeRef now = displays && panel ? CGDisplayCopyDisplayMode(panel) : NULL;
@@ -225,14 +318,15 @@ static void settled(CFRunLoopTimerRef timer, void *context)
         CGDisplayModeRelease(now);
     }
     if (displays) CFRelease(displays);
+    notify_post(RATE_SETTLED);
 }
 
-// macOS tells a reconfiguration display by display and in more than one step: a second after the last word it is over.
-static void changed(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *timer)
+static void changed(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *context)
 {
     (void)display;
     (void)flags;
-    CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent() + 1);
+    (void)context;
+    lookSoon();
 }
 
 static void touchSays(void *context, io_service_t service, natural_t type, void *argument)
@@ -244,9 +338,10 @@ static void touchSays(void *context, io_service_t service, natural_t type, void 
 
 int main(void)
 {
-    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 1, 1e10, 0, 0, settled, NULL);
-    CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopDefaultMode);
-    if (CGDisplayRegisterReconfigurationCallback(changed, timer)) return 1;
+    look = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 1, 1e10, 0, 0, settled, NULL);
+    CFRunLoopAddTimer(CFRunLoopGetMain(), look, kCFRunLoopDefaultMode);
+    if (CGDisplayRegisterReconfigurationCallback(changed, NULL)) return 1;
+    dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoDpu"));
     touch = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoTouch"));
     charger = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPenCharger"));
     IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
