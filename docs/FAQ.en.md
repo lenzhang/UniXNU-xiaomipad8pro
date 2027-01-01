@@ -88,3 +88,9 @@ Tap a text field with a finger or the pen and the on-screen keyboard (`PianoTouc
 Press the power key and the volume-down key beside it together, briefly, for a picture of the whole screen, as ⇧⌘3 does.
 
 The system's own Accessibility Keyboard is up to you: on the desktop in System Settings → Accessibility → Keyboard, at the login window in its accessibility menu.
+
+## Text looks a little blurry
+
+- Choose "1600 × 1068" (the default) in System Settings → Displays. Only at this size is one pixel of the picture one point of the panel, which is the sharpest. Every other size is scaled and a little softer, as on a real Mac.
+- With "Show all resolutions" on, the entries marked "(low resolution)" are clearly blurry. Do not choose them.
+- Only one app is blurry: in an iPad app, choose Settings → General → Window Size → "Larger (default)"; set a remote desktop to this tablet's own size or turn Retina/HiDPI on; put a web page back to 100 % (Command-0). A very old app has no sharp picture of its own until it is updated.
