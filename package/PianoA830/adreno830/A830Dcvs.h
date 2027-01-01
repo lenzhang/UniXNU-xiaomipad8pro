@@ -408,6 +408,9 @@ int adreno830_dcvs_busy(uint64_t out[5]);
 /* The frames: line of machdep.piano_gpu_busy: frames timed for the display and those the GPU finished late, windows, votes, votes the
  * GMU did not acknowledge, resumes from idle, touch boosts. -1 before the DCVS runs (out zeroed). */
 int adreno830_dcvs_frames(uint64_t out[7]);
+/* The levels_ms line of machdep.piano_gpu_busy: how long each level 1..Adreno830LevelMax was voted since boot and its clock; the time in
+ * slumber is in none. Returns how many levels the table has, -1 before the DCVS runs. */
+int adreno830_dcvs_levels(uint64_t ms[Adreno830LevelMax],uint32_t mhz[Adreno830LevelMax]);
 /* UniXNU-piano (2026-12-13, REA-a830-submit-timing-1213): machdep.piano_gpu_cp_timing. The line of the CP-side timing's window
  * (A830CpTiming.h: submit-to-start, cp-exec, fence-drain and signal over the last 256 framed submissions, with the counter's
  * relation to mach time): NUL-terminated in out, its length without the NUL; 0 before the fence started or when it does not fit.

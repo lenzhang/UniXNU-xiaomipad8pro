@@ -58,6 +58,16 @@ class Row(Case):
         self.assertIn('skin 29.5 C, battery 31.5 C', t)
         self.assertNotIn('app start', t)
 
+    def test_the_idle_state_of_each_cluster(self):
+        for level, first, said in (('1', None, 'ret (cpu6-7), WFI (cpu0-5)'), ('1', '1', 'ret (cpu6-7), ret (cpu0-5)'), ('2', '1', 'cl5 (cpu6-7), ret (cpu0-5)')):
+            text = scene().replace('K B cpuidle 0', f'K B cpuidle {level}' + (f'\nK B cpuidle05 {first}' if first else ''))
+            self.assertIn('idle down to ' + said, self.row(text))
+
+    def test_the_gpus_time_at_each_clock_goes_before_the_looks(self):
+        t = self.row(scene() + 'R A 2 160:1000,342:50,900:7\nR B 2 160:52000,342:6050,900:3007\n')
+        self.assertIn('GPU 160 MHz 85 %, 342 MHz 10 %, 900 MHz 5 %, busy 10 %', t)
+        self.assertIn('GPU 160 MHz 75 %, 222 MHz 25 %', self.row(scene() + 'R A 2 160:1000,342:50\n'))
+
     def test_the_error_is_students(self):
         # Scatter of 400 mW around 3200, n = 12: sd 417.8, t(11) 2.201, so 265.
         t = self.row(scene([-700, -900] * 6))

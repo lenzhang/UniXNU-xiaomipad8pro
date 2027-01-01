@@ -609,6 +609,16 @@ static void testTwoClocks()
     uint64_t out[7];
     CHECK(adreno830_dcvs_frames(out)==0 && out[0]==1 && out[1]==0);
     CHECK(out[2]==r.dcvs.stats().windows && out[3]==r.dcvs.stats().votes && out[4]==0);
+    uint64_t ms[Adreno830LevelMax];
+    uint32_t mhz[Adreno830LevelMax];
+    const int levels=adreno830_dcvs_levels(ms,mhz);
+    CHECK(levels>1 && levels<=int(Adreno830LevelMax) && mhz[0]==160 && mhz[levels-1]==1100);
+    uint64_t sum=0;
+    for(int i=0;i<levels;++i) {
+        CHECK(ms[i]==r.dcvs.stats().residencyTotalNs[i+1]/1000000 && (!i || mhz[i]>mhz[i-1]));
+        sum+=ms[i];
+    }
+    CHECK(sum>=9*17);
 }
 
 /* W-409: >8 consecutive late frames at low/climbing clocks while top_khz can still make due (soonest <= due) must never trigger

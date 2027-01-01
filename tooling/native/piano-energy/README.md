@@ -44,7 +44,7 @@ Each settles for 20 s and is then read for 60 s, at one brightness (`--brightnes
 - `--against` puts both errors together (the root of the squares) and says when the change is not more than that.
 
 Behind the number: how long the clusters' CPUs were idle and at which clocks (from the driver), the idle state in use (with
-`piano-cpuidle=0` it is WFI on every CPU, so idle time is WFI time), the GPU's level seen once a second, its busy time and how long it was off,
+`piano-cpuidle=0` it is WFI on every CPU, so idle time is WFI time), the GPU's time at each clock (with a driver from before 2027-01-01: its level seen once a second), its busy time and how long it was off,
 the panel's rate and pictures a second (the flip trace), interrupts a second (timer, between CPUs, devices; Wi-Fi's and touch's own counters),
 the five processes with the most wakeups and with the most CPU, skin and battery temperature. A process that ended in the scene is not there.
 

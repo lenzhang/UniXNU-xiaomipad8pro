@@ -146,6 +146,10 @@ static void numbers(FILE *f, char side)
                 fprintf(f, "R %c %d %.*s\n", side, c, (int)strcspn(at, " \n"), at);
             }
         }
+        if (!strcmp(kNumbers[i].name, "gpu_busy_us")) {   // the GPU's, if the driver gives them (W-497)
+            const char *at = strstr(text, "levels_ms ");
+            if (at) fprintf(f, "R %c 2 %.*s\n", side, (int)strcspn(at + 10, " \n"), at + 10);
+        }
     }
     free(text);
 }
@@ -262,7 +266,7 @@ enum { MAX_CLOCKS = 40, MAX_CPUS = 16, MAX_PROCESSES = 4096, MAX_READINGS = 4096
 typedef struct { int pid; double us, wakes; char name[64]; } Proc;
 typedef struct {
     double t[2], number[sizeof kNumbers / sizeof *kNumbers][2];
-    char clocks[2][2][1200];
+    char clocks[3][2][1200];            // cpu0-5, cpu6-7, the GPU
     double cpu[MAX_CPUS][2][5];            // interrupts, IPIs, timer, busy and idle ticks
     Proc proc[2][MAX_PROCESSES];
     int procs[2], cpus, gauges, looks;
@@ -288,7 +292,7 @@ static int readScene(const char *path, Scene *s)
         if (sscanf(line, "T %c %lf", &side, &v[0]) == 2) s->t[b] = v[0];
         else if (sscanf(line, "K %c %63s %lf", &side, name, &v[0]) == 3) {
             for (size_t i = 0; i < sizeof kNumbers / sizeof *kNumbers; i++) if (!strcmp(name, kNumbers[i].name)) s->number[i][b] = v[0];
-        } else if (sscanf(line, "R %c %d", &side, &c) == 2 && c >= 0 && c < 2) snprintf(s->clocks[c][b], sizeof s->clocks[c][b], "%s", line + 6);
+        } else if (sscanf(line, "R %c %d", &side, &c) == 2 && c >= 0 && c < 3) snprintf(s->clocks[c][b], sizeof s->clocks[c][b], "%s", line + 6);
         else if (sscanf(line, "I %c %d %lf %lf %lf %lf %lf", &side, &c, &v[0], &v[1], &v[2], &v[3], &v[4]) == 7 && c >= 0 && c < MAX_CPUS) {
             memcpy(s->cpu[c][b], v, sizeof s->cpu[c][b]);
             if (c >= s->cpus) s->cpus = c + 1;
@@ -331,22 +335,28 @@ static void shares(Share *v, int n, double all)
     if (!shown) printf(" clocks unknown");
 }
 
-static void clocks(const Scene *s, int c, int from, int to)
+static int spent(const Scene *s, int c, Share *v, double *all)
 {
-    Share v[MAX_CLOCKS];
     int n = 0;
-    double all = 0, busy = 0, idle = 0;
     const char *a = s->clocks[c][0], *b = s->clocks[c][1];
-    for (int i = from; i <= to && i < s->cpus; i++) { busy += s->cpu[i][1][3] - s->cpu[i][0][3]; idle += s->cpu[i][1][4] - s->cpu[i][0][4]; }
     while (n < MAX_CLOCKS && *a && *b) {
         int la = 0, lb = 0;
         double ma, mb, ta, tb;
         if (sscanf(a, "%lf:%lf%n", &ma, &ta, &la) != 2 || sscanf(b, "%lf:%lf%n", &mb, &tb, &lb) != 2 || ma != mb) break;
         v[n++] = (Share){ma, tb - ta};
-        all += tb - ta;
+        *all += tb - ta;
         a += la + (a[la] == ',');
         b += lb + (b[lb] == ',');
     }
+    return n;
+}
+
+static void clocks(const Scene *s, int c, int from, int to)
+{
+    Share v[MAX_CLOCKS];
+    double all = 0, busy = 0, idle = 0;
+    const int n = spent(s, c, v, &all);
+    for (int i = from; i <= to && i < s->cpus; i++) { busy += s->cpu[i][1][3] - s->cpu[i][0][3]; idle += s->cpu[i][1][4] - s->cpu[i][0][4]; }
     printf(" | cpu%d-%d", from, to);
     if (busy + idle > 0) printf(" idle %.0f %%,", idle / (busy + idle) * 100);
     shares(v, n, all);
@@ -408,15 +418,18 @@ static int row(const char *name, const char *path, double least)
     const double level = last(&s, "cpuidle");
     if (!isnan(level)) printf(" | idle state %s", level > 0 ? "ret (cpu6-7), WFI (cpu0-5)" : "WFI on all");
     Share v[MAX_CLOCKS];
-    int levels = 0;
-    for (int i = 0; i < s.looks; i++) {
+    double all = 0;
+    int levels = spent(&s, 2, v, &all);
+    if (all <= 0) levels = 0;
+    const int looked = levels == 0;        // an older driver: one look a second, which beats with what is drawn once a second
+    for (int i = 0; looked && i < s.looks; i++) {
         int k = 0;
         while (k < levels && v[k].value != s.mhz[i]) k++;
         if (k == levels) { if (levels == MAX_CLOCKS) continue; v[levels++] = (Share){s.mhz[i], 0}; }
         v[k].share++;
     }
     printf(" | GPU");
-    shares(v, levels, s.looks);
+    shares(v, levels, looked ? s.looks : all);
     const double busy = moved(&s, "gpu_busy_us"), ifpc = moved(&s, "gpu_ifpc_ms"), slept = moved(&s, "gpu_slept_ms"), submits = moved(&s, "gpu_submits");
     if (busy >= 0) printf(", busy %.0f %%", busy / seconds / 1e4);
     if (ifpc >= 0) printf(", off between frames %.0f %%", ifpc / seconds / 10);

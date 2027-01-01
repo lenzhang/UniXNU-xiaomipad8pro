@@ -1223,6 +1223,18 @@ extern "C" int adreno830_dcvs_frames(uint64_t out[7])
     return 0;
 }
 
+extern "C" int adreno830_dcvs_levels(uint64_t ms[Adreno830LevelMax],uint32_t mhz[Adreno830LevelMax])
+{
+    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
+    if(!dcvs)return -1;
+    int levels=0;
+    for(;levels<int(Adreno830LevelMax) && dcvs->khz(uint8_t(levels+1));++levels) {
+        ms[levels]=__atomic_load_n(&dcvs->stats().residencyTotalNs[levels+1],__ATOMIC_RELAXED)/1000000;
+        mhz[levels]=dcvs->khz(uint8_t(levels+1))/1000;
+    }
+    return levels;
+}
+
 #ifdef ADRENO830_MACOS
 /* PianoThermal reads one snapshot even if several DCVS windows closed since its last poll. */
 extern "C" uint64_t adreno830_dcvs_load()

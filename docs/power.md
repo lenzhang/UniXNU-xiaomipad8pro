@@ -39,6 +39,7 @@ quiet Bluetooth mouse or headset, nothing for a tablet that has neither.
 governor, a desktop that redraws something once a second in one go (a reading in the menu bar: an app's drawing, the blur, the composition,
 together about 10 ms of work) asks for 832 to 1100 MHz after the pause and kept that until 64 ms without work had passed, plus a window.
 The source of the redraw is not known: the flip trace of a still minute would name it.
+The driver now gives the exact time at each clock (`levels_ms` in `machdep.piano_gpu_busy`), and `piano-energy` uses it in place of the looks.
 
 Now the first 16 ms window without work, with nothing in flight, gives the clock back; the next job brings it back at once. Only in the
 128 ms after a pause, so a video or an animation that runs is not touched. Model: 900 MHz and more 8.2 -> 3.2 % of the time and 5.2 -> 2.1 %
@@ -46,6 +47,31 @@ for two such loads; of 12,096 beginnings of an animation at 60, 120 and 144 Hz n
 
 What it costs: not the GPU's core, which is off between frames in any case, but the votes for memory (16.5 GB/s at 900 MHz, 5.3 at 342) and
 the CX rail that stay with the clock. Gain 20 to 45 mW (inferred).
+
+### Tablet rows for W-497
+
+With the new kernel collection and graphics driver, charger out, 120 Hz, as root, each under 2 minutes. None has been run. The one for the idle states
+is [above](#deeper-idle-states-for-the-awake-system-one-experiment).
+
+```sh
+E="bash piano-energy.sh --only desktop --seconds 60 --settle 20"; S=/private/var/tmp/w497
+# 1a what the still picture is worth: the second line must be lower by more than both errors (3659 against 4231 mW before)
+sysctl machdep.piano_dpu_still=0; $E --keep $S-still0
+sysctl machdep.piano_dpu_still=1; $E --keep $S-still1 --against $S-still0
+# 1b its end: tap the desktop 15 times, 4 s apart, between the two readings
+#    pass: still_exits grew by about 15, still_lost=0, still_max_us <= 31000
+sysctl -n machdep.piano_dpu_idle_state; sleep 70; sysctl -n machdep.piano_dpu_idle_state
+# 1c by eye, at 60, 90, 120 and 144 Hz, at a low and a high brightness, on a BOE and a CSOT panel: leave the desktop alone for 5 s, then touch.
+#    pass: no flicker, no step in brightness; then the power key after 5 s of a still picture: the panel sleeps and comes back
+# 3  a Bluetooth mouse connected and at rest: turns/s about 20 with idle=uart (1000 before); then move it: the pointer must not hesitate,
+#    and 10 s of music after 10 s of silence must begin without a gap
+sysctl -n machdep.piano_bt_poll_state; sleep 30; sysctl -n machdep.piano_bt_poll_state
+# 4a the GPU's time at each clock on a still desktop (the driver's own count): 832 MHz and more well below 18 %
+sysctl -n machdep.piano_gpu_busy | grep levels_ms; sleep 60; sysctl -n machdep.piano_gpu_busy | grep levels_ms
+# 4b nothing slower: the scenes of everyday use against a run of the version before (its folder $S-ux-old, made the same way), two at a time
+bash piano-ux-goals.sh --trust --only touch,scroll --keep $S-ux --against $S-ux-old
+bash piano-ux-goals.sh --trust --only animations,menus --keep $S-ux2 --against $S-ux2-old
+```
 
 ## Status as of 2026-11-27
 

@@ -1633,6 +1633,19 @@ __attribute__((noinline)) int sysctlGpuFramesLine(struct sysctl_req *req,char *l
   if(n<=0)return EIO;
   return SYSCTL_OUT(req,line,size_t(n)<size?size_t(n):size-1);
 }
+/* How long each clock was voted since boot, a fifth line: "levels_ms 160:N,222:N,...". piano_gpu_state has the clock of one moment a second. */
+__attribute__((noinline)) int sysctlGpuLevelsLine(struct sysctl_req *req,char *line,size_t size)
+{
+  uint64_t ms[Adreno830LevelMax];
+  uint32_t mhz[Adreno830LevelMax];
+  const int levels=adreno830_dcvs_levels(ms,mhz);
+  for(int i=0;i<levels;++i) {
+    const int n=snprintf(line,size,"%s%u:%llu%s",i?",":"levels_ms ",mhz[i],(unsigned long long)ms[i],i+1<levels?"":"\n");
+    if(n<=0)return EIO;
+    if(const int e=SYSCTL_OUT(req,line,size_t(n)<size?size_t(n):size-1))return e;
+  }
+  return 0;
+}
 int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
@@ -1681,6 +1694,7 @@ int sysctlGpuBusy(struct sysctl_oid *,void *,int,struct sysctl_req *req)
    * gap, waitsplit, frames and surface-fence lines were readable only with `sysctl -b` (the Step 81 runner read "busy:no-fields"). */
   /* The frames: line in its own function (the kext's 384-byte cap on a frame). */
   if(const int be=sysctlGpuFramesLine(req,line,sizeof line))return be;
+  if(const int ve=sysctlGpuLevelsLine(req,line,sizeof line))return ve;
   const int ln=snprintf(line,sizeof line,"lease pages: known %llu compared %llu\n",
                         (unsigned long long)__atomic_load_n(&native_adreno_lease_pages[0],__ATOMIC_RELAXED),
                         (unsigned long long)__atomic_load_n(&native_adreno_lease_pages[1],__ATOMIC_RELAXED));
