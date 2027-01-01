@@ -550,7 +550,8 @@ flip in flight is enough for a picture at every refresh, because the wait now en
 later. `machdep.piano_dpu_present_timing` counts how the waits end: `edge_at_once`, `edge_another` (waited for a second interrupt),
 `edge_late_flush` (written too close to the fetch start or behind it), and the looks that said no with the reason: `lines` (no lines
 to go by), `unarmed`, `left` and `right` (that link is not past its start), `pair` (the links are not in phase).
-`edge_last_no_line` and `edge_last_no_step` hold both links' line and counter step at the last no.
+`edge_last_no_line` and `edge_last_no_step` hold both links' line and counter step at the last no. The `halves_` counters are in
+[The middle of the panel](#the-middle-of-the-panel).
 
 An ordinary flip always completed at the acceptance. What is checked after the wait (translation faults, underruns, UBWC errors) is
 therefore seen for the first microseconds of the new frame's fetch only; the rest of that frame is checked with the next flip or by the watch.
@@ -1086,7 +1087,8 @@ The first distance includes the shift of the zero start phase, which is not soft
 these sizes as sharp as 1:1, Lanczos-3 neither: the desktop is drawn with other pixels than the panel has.
 
 **The sampling.** `axis()` puts both pipes on one grid, centred on the panel. Each pipe keeps its half of the source and gets the
-neighbours it needs from the other half through the pixel extension (`0x100`–`0x128`), so there is no step at the middle of the panel.
+neighbours it needs from the other half through the pixel extension (`0x100`–`0x128`), so there is no step at the middle of the panel
+([next section](#the-middle-of-the-panel)).
 
 **When the words are written.** With each change to a scaled size, in the same flush as the other registers, and never for a frame of
 the same size. The memory loses its words with the display's power: `cold::Run::dpuOn` writes them again after a sleep. The log line
@@ -1095,6 +1097,46 @@ this memory can be read.
 
 **Not done.** The video's program (`scaler::yuv`) stays bilinear. The scaler's detail enhancer stays off, as its transfer function is
 not documented. The clock and memory votes are unchanged: Linux's formula for them does not depend on the filter.
+
+## The middle of the panel
+
+W-572. A user of v1.3.7 at "looks like 1400×935" (a 2800×1869 surface, `lease-last-width`) saw "a transparent line" in the exact middle,
+with the parts on it slightly offset, most in text and in slow drags. Host tested and modelled only; the tablet row is
+`tooling/native/piano-middle-line`.
+
+**The cause: the right half's scaler started in the wrong place.** The words of VIG1 (the right half) for that surface:
+
+| Register of VIG1 | v1.3.7 | Now (W-559) | Meaning |
+|---|---|---|---|
+| `SRC_SIZE`, `SRC_XY` x | 1400, 1400 | 1400, 1400 | its own half |
+| `0x100` extension left / right | 0 / 0 | 6 / 0 | columns of the left half that the filter reads |
+| `0x108`, `0xa40` required width | 1400 | 1406 | its own and the extension's |
+| `0xa10` step | `1c0000` | `1c0000` | 7/8 of a column for each panel pixel |
+| `0xa90` start phase | 0 | `1e4000` | the grid centred on the panel |
+| `0xa20` preload across | 4 | 12 | columns in the filter before the first pixel |
+
+The preload places the first pixel. The stock library counts columns up to the far edge of a window of 12, so 7 puts the filter's middle on
+the first column fetched (read from that library by yzddmr6/onepluspad-2pro-macos). With 4, which Linux writes too, each pipe starts three
+columns early. Before the panel's left edge nobody sees that: the first column is repeated. In the middle the left half ends three
+columns short, and the right half has no columns before its own first one, so it repeats that. Two or three columns are missing and the
+next one is 3.6 to 6.1 panel pixels wide, in all four scaled sizes. The strip stands still, and everything that moves through it is cut.
+The column that v1.3.7 added to the left pipe for the filter does not change this. The same project saw a repeated column at the joints of a
+OnePlus tablet with the same program (its commit 48a2484e63), then seams with stock weights and Linux's preload (99dd20d1b7).
+
+**What cures it** is the sampling of W-559: one grid, the extension, and the preload that belongs to it. `dpu_scaler_host.cpp` `middle()`
+reads both pipes' words and compares every panel pixel's place with one pipe for the whole panel: equal for each width the scaler takes.
+What a window shows at any place on the desktop follows from that. The program of v1.3.7 is kept in the test and fails it.
+
+**What it is not.** At the panel's own size nothing is scaled and the two halves meet pixel on pixel. The DSC slices end at 800, 1600 and
+2400, so a slice edge would show three lines, and at every size. Nor do the halves take a new picture in different refreshes: the words of both pipes are
+written first, then one store to `CTL_FLUSH` of CTL0 names VIG0, VIG1, LM0, LM1 and the CTL (`000200c3` in the flip trace), and CTL0
+drives both links with INTF1 as their master (`CTL_INTF_MASTER`). In the report 5,454 pictures waited at the edge and no look found one
+link behind the other (`edge_no_lines/unarmed/left/right/pair`, the last three 0). `machdep.piano_dpu_present_timing` now also counts it at the pipes:
+`halves_together/left_late/right_late/unknown`, from the address each pipe names as its current one (SSPP + `0xa4`) right after the
+acceptance. The two in the middle are to stay 0. Whether SM8750 still has that register is not known; if not, every picture is `unknown`.
+
+**Not changed:** the full-screen video's program (`scaler::yuv`) still has Linux's start and no extension. It is used only for a 4:2:0
+picture that covers the whole 3:2 panel, which a 16:9 film does not. It uses the bilinear mode, whose preload nobody has measured here.
 
 ## 11. Licence note
 

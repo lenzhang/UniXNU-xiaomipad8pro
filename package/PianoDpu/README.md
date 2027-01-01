@@ -58,9 +58,9 @@ its entire source surface and targets the entire 3200×2136 panel. The surface i
 as a native desktop is (`requestDirect` with a source size): linear 8-bit BGRA or UBWC tiles, its own pitch, the cursor on DMA4 in panel
 coordinates. A picture that cannot be scanned out (`dpu-scale` and the other refusals in `machdep.piano_dpu_direct_scanout`) goes the
 older way: NativeGopDisplay composes the source and cursor into the reserved splash buffer using source coordinates, then presents
-that copy through the same scaler. The left pipe takes `floor(width / 2)` pixels. The right pipe takes the remainder. The left pipe
-reads one more column where the filter's last sample lies between its half and the right one's (5/8, 6/8 and 7/8 of the panel), so
-the middle has no seam; its phase step is that of its half. Both pipes keep their inherited panel output rectangles. PianoDpu validates the crossbar, both
+that copy through the same scaler. The left pipe takes `floor(width / 2)` pixels. The right pipe takes the remainder. Each pipe
+reads the columns of the other half that its filter needs, and both sample one grid, so the middle has no seam
+(docs/drivers/dpu.md, "The middle of the panel"). Both pipes keep their inherited panel output rectangles. PianoDpu validates the crossbar, both
 half widths and ratios, the pitch, and the reserved backing size before programming either pipe. An unqualified swap uses the
 legacy presentation path. A transition back to native restores the captured firmware words at the latch. Firmware that left the
 scaler on at 1:1 is taken, its words put back as found. Routine native flips
