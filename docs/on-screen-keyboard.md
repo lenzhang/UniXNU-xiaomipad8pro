@@ -92,6 +92,15 @@ and no physical keyboard is, the page shows its own.
 watch-session` goes to the login window as soon as a password is asked for: a new login window session, with its own `piano-osk` and
 `PianoTouchKeyboard` and the page.
 
+**From a wake to that page** (W-553). The switch takes 1.6 s and never runs while the display is dark, because it can stop a system sleep.
+So `watch-session` puts a cover above Apple's lock screen and above the keyboard (`LockCover.h`, a SkyLight space at level 401) while the
+display is dark: a picture of the page, faint where it takes no touch yet, once a password is due; black when the system goes to sleep
+before that, since only the wake tells. `NativeGopDisplay`'s power message, sent just before the backlight, takes a black cover away
+(inside the password delay, the desktop is next) or starts the switch under the page's picture. The cover never comes up over a lit display.
+It goes when the login window is there, at an unlock, and 4 s after the display is lit at the latest: then Apple's lock screen is there. If
+the program hangs, it ends itself a second later, and its windows with it. `log show --predicate 'eventMessage CONTAINS
+"piano-unlock-session"'` has each step with its time. Tests: `tests/watch_session_host_test.mm`, `tests/lock_cover_host_test.mm`.
+
 **Settings.** `piano-osk` adds none of the system's input sources and removes none: Pinyin is there where the user has added it in
 System Settings, Keyboard. Up to v1.3 it turned the system's Accessibility Keyboard on when ours did not show, and could leave it on.
 It turns that switch (`com.apple.universalaccess` `virtualKeyboardOnOff`) off once for each account, root's at the login window among
