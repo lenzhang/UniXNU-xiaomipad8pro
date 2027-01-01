@@ -50,6 +50,13 @@ ends the guard's watch ([boot-guard.md](boot-guard.md)). If it does not come, th
 `macos-rollback` by itself. There `piano-update boot` puts the previous userland back and restarts through the maintenance system,
 which makes that version the default again.
 
+- **Back to the version before.** macOS keeps its programs in `/private/var/piano/userland.prev` and takes them from there, whether the
+  way back is an update, `piano-update previous` or the guard. It waits for the install lock, which the boot job holds at each start
+  (up to 1.3.8 it did not wait, and the tablet kept the kernel and the programs of two versions, W-586; there `sudo piano-update boot`
+  in a running desktop completes it). If that copy is damaged, the archive on the boot partition is taken, when there is one.
+- **When the programs cannot be installed**, `piano-update status` says why, `/private/var/db/piano-userland/live.log` has all of it, and
+  the next start tries again. Their archive stays in `EFI/UniXNU/Update/<version>` until then. `stage-system` removes the folders
+  there that belong neither to the running version, nor to the one it stages, nor to the one `state.json` still has to install.
 - A **kernel panic** in the first 180 s stops in fastboot instead of restarting; "Start" there goes on.
 - **boot_a** exists once. If the power goes while it is being written, the tablet needs fastboot and the Mac. That is why an update
   wants 30 % battery or the charger. At every other moment a power cut leaves a version that starts.

@@ -86,6 +86,7 @@ tooling/pool/test-pool-live.sh  # Apple's toolchain (xcrun, arm64 Mach-O)
 tooling/pool/test-pool-recovery-invariants.py  # cp -c
 tooling/regress/tests/test_gpu_driver_whole.py  # BSD's stat -f
 tooling/regress/tests/test_gpu_view_os.py  # BSD's stat -f
+tooling/regress/tests/test_update_whole.py  # plutil
 tooling/release/test-abi-plugin-steps.py  # xattr
 tooling/release/test-compose-esp-firmware.py  # /sbin/fsck_msdos
 tooling/release/test-stage-step36p16-fresh.py  # an old commit's file: the build machine has only the job's tree

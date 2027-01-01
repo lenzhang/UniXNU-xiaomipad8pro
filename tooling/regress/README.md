@@ -62,6 +62,13 @@ one programs see, and which files WindowServer has mapped, and compares them wit
 three rows are `PASS`. Between the two starts of an update, or after `install.sh --live` without a restart, `view` says `WAIT`: the
 whole driver before. `FAIL view: a mixture` must never appear. It also prints the start times ([startup-jobs.md](../../docs/startup-jobs.md)).
 
+## One whole update
+
+`tooling/regress/update-whole.sh pad1` (or `pad2`, or `here` as root on the tablet) says whether the last update arrived: the running
+kernel, the programs' stage and every installed file are of the version the update was to, `piano-update status` has no failure, and
+the boot partition keeps none of its programs. Update to A, to B and back to A, and run it after each; all five rows are `PASS`
+([tablet-update.md](../../docs/tablet-update.md#when-the-new-version-does-not-work)).
+
 ## The graphics driver's place
 
 `tooling/regress/gpu-view-os.sh pad1 [APP]` (or `pad2`, or `here` as root on the tablet) says whether the driver comes from the OS
