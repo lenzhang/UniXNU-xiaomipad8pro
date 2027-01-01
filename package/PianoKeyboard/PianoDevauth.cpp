@@ -562,3 +562,18 @@ bool take(uint32_t *round, bool *ok, uint8_t token[16])
 }
 
 }  // namespace pianodevauth
+
+// Shared read-only accessor so PianoFingerprint can serve QTEE's single 0x2000 RPMB listener
+// callbacks during its own SMCInvoke calls when PianoKeyboard has already registered 0x2000.
+extern "C" int piano_devauth_rpmb_buffer(uint8_t **va, uint64_t *pa, uint32_t *size)
+{
+  using namespace pianodevauth;
+  if (!va || !pa || !size) return -1;
+  if (!gWork || !gWork->shared[kRpmb].va || !gWork->shared[kRpmb].pa || !gWork->shared[kRpmb].bytes)
+    return -1;
+  if (gWork->session.stage < DevauthListener) return -1;
+  *va = gWork->shared[kRpmb].va;
+  *pa = gWork->shared[kRpmb].pa;
+  *size = gWork->shared[kRpmb].bytes;
+  return 0;
+}

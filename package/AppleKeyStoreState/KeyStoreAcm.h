@@ -16,12 +16,13 @@
 namespace pianoaks {
 constexpr size_t kUuidBytes = 16, kAcmHandleBytes = 16;     // sizeof(ACMHandle)
 constexpr uint32_t kAcmMagic = 0x53435244;                  // "DRCS"
-constexpr uint8_t kAcmAddCredential = 5, kAcmProtocol = 2;  // kACMCommandAddCredential; header byte 7
+constexpr uint8_t kAcmContainsCredential = 4, kAcmAddCredential = 5, kAcmProtocol = 2;  // header byte 7
 constexpr uint8_t kAcmGetData = 0x29;                       // kCmdContextGetData; open to the kernel in software mode
 constexpr uint32_t kAcmPasswordData[] = {7, 5};             // where LocalAuthentication stores one: extractable, else "securely"
 constexpr uint32_t kAcmMaxDataBytes = 256;                  // the size of both places
 constexpr size_t kAcmGetDataBytes = 33;                     // header 8, handle 16, type 4, size only 1, parameter count 4
-constexpr uint32_t kAcmPassphrase = 1, kAcmFileVault = 10;  // credential types
+constexpr size_t kAcmContainsBytes = 32;                    // header 8, handle 16, type 4, purpose 4
+constexpr uint32_t kAcmPassphrase = 1, kAcmBiometryMatched = 3, kAcmFileVault = 10;  // credential types
 constexpr uint32_t kAcmPassphraseBytes = 28, kAcmFileVaultBytes = 52;
 constexpr uint32_t kAcmPassphraseValidated = 1u << 1;       // _findValidCredential requires bit 1
 constexpr uint32_t kAcmFileVaultFlags = 1u << 4 | 1u << 3;  // BootPolicy and SecureToken
@@ -130,5 +131,23 @@ inline IOReturn acmReadPassword(const uint8_t handle[kAcmHandleBytes], uint8_t *
         if (n) break;
     }
     return kIOReturnSuccess;
+}
+// Returns true iff the ACM context HANDLE currently holds a verified credential of TYPE (e.g. kAcmBiometryMatched = 3).
+inline bool acmHasCredential(const uint8_t handle[kAcmHandleBytes], uint32_t type) {
+    const AcmService acm;
+    Wiped<kAcmContainsBytes> cmd;
+    putLe32(cmd.bytes, kAcmMagic);
+    cmd.bytes[4] = kAcmContainsCredential;
+    cmd.bytes[7] = kAcmProtocol;
+    memcpy(cmd.bytes + 8, handle, kAcmHandleBytes);
+    putLe32(cmd.bytes + 24, type);
+    putLe32(cmd.bytes + 28, 0);   // purpose = any
+    uint8_t reply[8] = {};
+    uint32_t n = sizeof(reply);
+    if (acm.send(cmd.bytes, sizeof cmd.bytes, reply, &n) != kIOReturnSuccess || n < 4)
+        return false;
+    uint32_t found = 0;
+    memcpy(&found, reply, sizeof(found));
+    return found != 0;
 }
 }  // namespace pianoaks

@@ -1,0 +1,46 @@
+{
+  "name": "PianoFingerprint",
+  "bundle": "com.unixnu.driver.PianoFingerprint",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/PianoFingerprint/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.driver.AppleCredentialManager": "1.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "com.unixnu.driver.AppleKeyStoreState": "1.0.0",
+    "com.unixnu.driver.NativeUfs": "1.0.0",
+    "com.unixnu.driver.PianoA830": "1.0.0",
+    "com.unixnu.driver.PianoKeyboard": "1.0.0"
+  },
+  "personalities": {
+    "PianoFingerprint": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoFingerprint",
+      "IOClass": "PianoFingerprint",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "PianoFingerprint"
+    }
+  },
+  "vtable": {
+    "class": "PianoFingerprint",
+    "base": "IOService",
+    "base_kext": "com.apple.kernel",
+    "slots": 272,
+    "check_pac": true
+  },
+  "extra_vtables": [
+    {
+      "class": "PianoFingerprintUserClient",
+      "base": "IOUserClient",
+      "base_kext": "com.apple.kernel",
+      "slots": 306,
+      "check_pac": true
+    }
+  ]
+}

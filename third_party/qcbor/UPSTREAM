@@ -1,0 +1,16 @@
+Vendored minimal QCBOR (RFC 8949 CBOR encoder/decoder) used by `third_party/piano-goodix`.
+
+repo:    https://github.com/laurencelundblade/QCBOR
+version: 1.6.0 (commit d38b27141766c17f1a2e85747277d5c9af578452, 2026-12-15)
+licence: BSD-3-Clause (`LICENSE`)
+
+What was copied (unmodified):
+  inc/*.h
+  inc/qcbor/*.h
+  src/UsefulBuf.c
+  src/qcbor_encode.c
+  src/qcbor_decode.c
+  src/qcbor_err_to_str.c
+  src/ieee754.c
+  src/ieee754.h
+  LICENSE

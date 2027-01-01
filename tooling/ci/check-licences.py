@@ -88,6 +88,7 @@ PATH_IDS = {
     'tooling/persist/volumes/installation.py': 'GPL-2.0-only',
     'tooling/installer/layout.py': 'GPL-2.0-only',
     'tooling/installer/sensors.py': 'GPL-2.0-only',
+    'third_party/piano-goodix/piano-goodix-storage-protocol.h': 'BSD-3-Clause-Clear',
 }
 HEAD_BYTES = 4096
 NOTICE_NAME = 'NOTICE.md'

@@ -1,0 +1,17 @@
+Vendored portable Goodix GF3656 QTEE client library (`piano-goodix`).
+
+repo:    https://github.com/FFT-infra/piano-fedora
+commit:  fada1c9109d86dc38d6eeb522543ab0e2fb81dd2 (2026-12-23)
+licence: BSD-3-Clause (`BSD-3-Clause.txt` / `LICENSE`) and BSD-3-Clause-Clear (`BSD-3-Clause-Clear.txt` for `piano-goodix-storage-protocol.h`)
+
+What was copied:
+  Portable Goodix QTEE protocol, Gatekeeper HAT synthesis, GPFS storage listener,
+  event loop, operation state machine, and CLI (`piano-goodix*.{c,h}`).
+
+Changes for macOS (`UniXNU-piano`):
+  - `piano-goodix.c`, `piano-goodix-storage.c`, `piano-goodix-rpmb.h`: small portability
+    hooks to plug in the macOS `PianoFingerprint` IOUserClient transport
+    (`tooling/native/piano-touchid/piano-goodix-{tee,rpmb,controller}-macos.c`) and
+    cancel/progress callbacks for `piano-biometrickitd`.
+  - Original SPDX headers (`BSD-3-Clause`, `BSD-3-Clause-Clear`) and copyright notices
+    are preserved verbatim.
