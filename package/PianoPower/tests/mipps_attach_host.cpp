@@ -3,7 +3,8 @@
 // The MiPPS authentication as the charger worker runs it, from the plug to the 9 V after a failure: serviceMca, stepPolicy, serviceMipps
 // and the two proofs of ordinary PD cut from PianoPower.cpp, on charge_source_host.cpp's wire, with a charger that answers the vendor
 // messages for one TEST key. The pump's driver is absent (gCpHook), so a passed exchange is followed here up to its proof. The
-// chargers are reports 2d5e5570 (only UCSI gives the four objects, 0x2100d = 1) and the capture of 2026-12-13 (the firmware's list).
+// chargers are reports 2d5e5570 (only UCSI gives the four objects, 0x2100d = 1), 636833aa (the same with PPS, and no Xiaomi charger) and the
+// capture of 2026-12-13 (the firmware's list).
 //   mipps_attach.sh [tree [case]]
 #define MIPPS_ATTACH 1
 #include "charge_source_host.cpp"
@@ -359,6 +360,114 @@ void idle()
   CHECK(first >= b.at + PIANO_CHG_PMIC_IDLE_MS && first <= b.at + 20000);
 }
 
+// Report 636833aa (v1.3.7, no key in the build): a PPS charger that is no Xiaomi one, in before the system starts. Type 11, the firmware on
+// its own PPS request for 5 V (object 7), 0x2100d = 1, 0x21011 empty, seven objects that only UCSI gives. It stood at 5 V for good:
+// icl=1400, 4684 mV x 1200 mA, fallback=9 (AUTH). The way from the charger loses what those two readings say, and the PMIC's own regulation
+// draws no more than keeps the bus at 4684 mV. The firmware is adsp.b19's: 0x21018 is searched in its copy of the list (0x60028170),
+// which is empty, so an error; 0x21017 in the PD stack's (0x600ae040), the one UCSI shows.
+struct PpsPlug : Plug {
+  enum Answer {Takes, Ignores, Refuses} nine = Takes;
+  enum Back {BackRefused, BackFixed, BackPps} back = BackRefused;   // 0x21018 = 5000: an error, or taken and the contract is then 5 V fixed or PPS
+  static constexpr uint32_t kOwnRdo = 0x7301f43cu, kVreg = 4684;
+  double ohm = 0.263;
+  uint32_t source = 5000, dipMs = 0;
+  uint64_t dipAt = 0, asked = 0;
+  unsigned words = 0, raises = 0, ended = 0;
+
+  PpsPlug() : Plug(Adapter{}, false)
+  {
+    gFw.pd = true; gFw.list = {}; gFw.pdState = 1; gFw.rdo = kOwnRdo;
+    gFw.own = {0x0a01912cu, 0x0002d12cu, 0x0003c12cu, 0x0004b12cu, 0x0006412cu, 0xc8dc323cu, 0xc990323cu};
+    gFw.hook = [this](bool write, uint32_t property, const uint8_t *in, uint8_t *out, uint32_t *error) {return ppsAnswer(write, property, in, out, error);};
+  }
+  double amps() const {return std::min(icl() / 1000.0, source == 5000 ? (5000 - kVreg) / 1000.0 / ohm : 5.0);}
+  double busMv() const {return source - amps() * ohm * 1000;}
+  double watts() const {return busMv() * amps() / 1000;}
+  bool ppsAnswer(bool write, uint32_t property, const uint8_t *in, uint8_t *out, uint32_t *error)
+  {
+    const uint32_t word = write ? get32(in) : 0;
+    if (!gFw.plugged) return false;
+    if (write) {
+      if (property == PIANO_MCA_ICL && word > 1900 && dipMs && !dipAt) dipAt = gNow;
+      if (property == PIANO_MCA_PD_FIXED) {
+        if (word != 5000 || back == BackRefused) {*error = 0x202; return true;}
+        source = 5000;
+        gFw.rdo = back == BackPps ? kOwnRdo : 0x1304b12cu;
+        change = true;
+        return true;
+      }
+      if (property != PIANO_MCA_PPS) return false;
+      const uint32_t mv = (word >> 16) * 20, ma = (word & 0xffff) * 50;
+      CHECK(mv == 9000 && ma <= 3000);
+      ++words;
+      asked = gNow;
+      if (nine == Refuses) *error = 0x202;
+      if (nine != Takes) return true;
+      const uint32_t rdo = 0x63000000u | mv / 20 << 9 | ma / 50;   // object 6, 5-11 V 3 A, is the first that holds it
+      if (rdo != gFw.rdo) {gFw.rdo = rdo; change = true;}
+      raises += source == 5000;
+      source = mv;
+      return true;
+    }
+    switch (property) {
+    case PIANO_MCA_BUS_VOLTAGE: put32(out, dipAt && gNow < dipAt + dipMs ? 4300000 : uint32_t(busMv() * 1000)); return true;
+    case PIANO_MCA_BUS_CURRENT: put32(out, uint32_t(amps() * 1e6)); return true;
+    case PIANO_MCA_AICL_STATUS: put32(out, uint32_t(amps() * 1000)); return true;
+    }
+    return false;
+  }
+  void start() {plugIn(); gFw.type = PIANO_CHG_T_PPS; gFw.connectChange = false;}   // the cable was in: no change to announce
+  void live(uint64_t ms)
+  {
+    for (uint64_t t = 0; t < ms; t += 100) {
+      go(100);
+      // a PPS source that is not asked again goes back to 5 V by itself, and the firmware makes its own request again
+      if (source > 6000 && gNow > asked + 12000) {source = 5000; gFw.rdo = kOwnRdo; change = true; ++ended;}
+    }
+  }
+};
+
+void ppsOfUcsiOnly()
+{
+  // 9 V from its own range, in seconds and for good, also after the bus dipped under the first 3 A
+  for (const uint32_t dip : {0u, 3000u}) {
+    gCase = dip ? "a PPS charger only UCSI lists, a dip at the start" : "a PPS charger only UCSI lists";
+    PpsPlug b;
+    b.dipMs = dip;
+    b.start();
+    b.live(20000);
+    CHECK(b.p.fLink.st.hv == PIANO_CHG_HV_ON && b.p.fLink.st.hv_pps && b.icl() == 2800 && b.busMv() > 8200 && b.watts() > 22);
+    b.live(600000);
+    CHECK(b.p.fLink.st.hv == PIANO_CHG_HV_ON && b.icl() == 2800 && b.raises == 1 && !b.ended);
+    std::printf("  %s: %.0f mV x %u mA, %.1f W\n", gCase.c_str(), b.busMv(), b.icl(), b.watts());
+  }
+  // The firmware takes the 9 V word and nothing follows, or answers it with an error, and its 5 V request is refused, or taken with its own
+  // PPS contract after it: the 5 V current stands again within half a minute, and 9 V is tried now and then. Never less than that.
+  for (const auto nine : {PpsPlug::Ignores, PpsPlug::Refuses}) {
+    for (const auto back : {PpsPlug::BackRefused, PpsPlug::BackFixed, PpsPlug::BackPps}) {
+      gCase = std::string("9 V ") + (nine == PpsPlug::Ignores ? "ignored" : "refused") + ", 5 V " +
+              (back == PpsPlug::BackRefused ? "refused" : back == PpsPlug::BackFixed ? "fixed" : "PPS");
+      PpsPlug b;
+      b.nine = nine; b.back = back;
+      b.start();
+      b.live(600000);
+      unsigned full = 0;
+      for (unsigned i = 0; i < 1800; ++i) {b.live(1000); full += b.icl() == 3000;}
+      std::printf("  %s: %u of 1800 s at the 5 V current\n", gCase.c_str(), full);
+      CHECK(b.source == 5000 && full >= 1650);
+    }
+  }
+  // 9 V sags on a cable twice as bad: back to 5 V, and 9 V again with 500 mA less, whatever the firmware says to the 5 V request.
+  for (const auto back : {PpsPlug::BackRefused, PpsPlug::BackFixed, PpsPlug::BackPps}) {
+    gCase = std::string("9 V sags, 5 V ") + (back == PpsPlug::BackRefused ? "refused" : back == PpsPlug::BackFixed ? "fixed" : "PPS");
+    PpsPlug b;
+    b.back = back; b.ohm = 0.55;
+    b.start();
+    b.live(60000);
+    CHECK(b.p.fLink.st.hv == PIANO_CHG_HV_ON && b.icl() == 2300 && b.raises == 2 && b.ended == (back == PpsPlug::BackRefused));
+  }
+}
+
 // Pure helpers.
 void table()
 {
@@ -374,7 +483,8 @@ void table()
 int main(int argc, char **argv)
 {
   testKeys();
-  const struct {const char *name; void (*run)();} cases[] = {{"passes", passes}, {"fails", fails}, {"recovers", recovers}, {"idle", idle}, {"table", table}};
+  const struct {const char *name; void (*run)();} cases[] = {{"passes", passes}, {"fails", fails}, {"recovers", recovers}, {"idle", idle},
+                                                           {"pps", ppsOfUcsiOnly}, {"table", table}};
   bool ran = false;
   for (const auto &c : cases) {
     if (argc > 1 && std::strcmp(argv[1], c.name)) continue;

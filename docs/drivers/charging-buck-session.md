@@ -146,6 +146,27 @@ the source then stays at 5 V. `buck-source` in `machdep.piano_power_charge` (in
 the feedback bundle) tells the cases apart: `list=0` with `ask=1/N/0` and
 `buck-pdo` lines is a list only UCSI had; `ask=1/N/N` is an empty store; `pd` is
 the firmware's PD state, `volt` the voltage request wanted and the one taken.
+`list` and `offers` count the firmware's list only; `used` is the list decided with.
+
+The two voltage requests look in different stores (read in `adsp.b19`, not measured
+on a tablet whose 0x21011 is empty). 0x21018 (fixed) is searched in the firmware's
+copy behind 0x21011 (`0x60028170`): with that copy empty every one is an error
+(0x202), the 5 V request of a withdrawal too. 0x21017 (PPS) is searched in the PD
+stack's own store (`0x600ae040`), the one GET_PDOS shows: it can raise the bus
+although 0x21011 is empty, and it is acknowledged and dropped when that store is
+empty. So a withdrawal from 9 V may have no request that the firmware takes. With
+the contract and the bus at 5 V it ends when the 5 V request was refused three times
+and no raise was taken in the last 15 s (`volt_refused` in `strict_hv`), and a PPS
+contract at 5 V counts as 5 V (`returned5`). Before that the input stayed at the
+withdrawal's 500 mA, or 9 V was not tried again, until the cable was pulled (W-525).
+
+Report 636833aa (v1.3.7): a PPS charger of another make, connected before the start,
+seven objects by GET_PDOS only, `pd=1`, RDO `0x7301f43c`. v1.3.7 wanted the
+firmware's list and `pd=2` as the proof of an ordinary charger and stayed at 5 V
+(`fallback=9`, 4684 mV x 1200 mA). The buck's proof now takes the GET_PDOS list and
+it asks for PPS 9 V; the pump still wants the firmware's own list and stays at
+`gate=auth`. Its `icl=1400` is not what limited it: the input gave 1200 mA under any
+limit at that bus voltage. Host replay: `tests/mipps_attach_host.cpp`, case `pps`.
 
 `left=why/status/enable/ms` is the last raised voltage that was given up: the reason
 (`PIANO_CHG_FALLBACK_*`), the charger status (`0x2001`) and the enable bit (`0x2003`)

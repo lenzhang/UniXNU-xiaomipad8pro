@@ -1279,9 +1279,10 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
                     (!pd_buck || in->bus_mv >= RP_SAG_MV) &&
                     (in->contract_protocol == 1 ||
                      (in->contract_protocol == 2 && piano_charge_listed_object(in, 1, in->contract_mv, in->contract_ma)));
-    /* With no PD contract, a fresh measured5V plus our explicit5V ACK can finish withdrawal; it never authorizes a new HV. */
+    /* With no PD contract, a fresh measured5V plus our explicit5V ACK can finish withdrawal; it never authorizes a new HV. W-525: for a
+     * PPS source the firmware's own 5 V request may be a PPS one (at5): that is 5 V as well. */
     const int returned5 = (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= ONLINE_MV && in->bus_mv < HV_5V_MAX_MV &&
-                          (!contract || (in->contract_protocol == 1 && in->contract_mv < HV_5V_MAX_MV));
+                          (!contract || at5 || (in->contract_protocol == 1 && in->contract_mv < HV_5V_MAX_MV));
     const int at9 = contract && in->contract_mv >= HV_MIN_MV && in->contract_mv <= HV_MAX_MV &&
                     (!pd_buck || in->contract_mv == HV_MV) &&
                     (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= HV_MIN_MV && in->bus_mv <= HV_MAX_MV;
@@ -1345,13 +1346,16 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
         strict_fallback(in, s, p, PIANO_CHG_FALLBACK_SAFETY);
         return 0;
     }
-    /* W-525: the firmware refused the raise and then the 5 V request as well (a list of its own without these objects, adsp.b19
-     * 0x60028170-0x60028314). It never took a raise, and the contract and the bus read 5 V: nothing is left to withdraw. Without this
-     * the reduced current of the withdrawal stood until the cable was pulled. */
-    const int volt_refused = at5 && s->volt_want_prop == PIANO_CHG_PD_FIXED && !s->volt_set_prop && s->tries[PIANO_CHG_S_VOLT] >= TRIES &&
+    /* W-525: the firmware refuses the 5 V request (its own copy of the list is empty or has no such object, adsp.b19 0x60028170-
+     * 0x60028314), and the contract and the bus read 5 V. Nothing is left to withdraw when it never took a raise, or when the last one it
+     * took is older than any raise needs to arrive: a PPS word goes past that copy, so it can be taken, and then ignored or ended by the
+     * source, where 0x21018 is not. Without this the reduced current of the withdrawal stood until the cable was pulled. */
+    const int volt_refused = at5 && s->volt_want_prop == PIANO_CHG_PD_FIXED && s->tries[PIANO_CHG_S_VOLT] >= TRIES &&
+                             (!s->volt_set_prop || (s->volt_want_value == 5000 && now >= s->hv_asked_ms + HV_SETTLE_MS)) &&
                              s->want[PIANO_CHG_S_VOLT] == s->volt_want_value && !(s->pending & (1u << PIANO_CHG_S_VOLT));
     if (volt_refused && s->volt_want_value == 5000) {
         s->volt_want_prop = s->volt_want_value = 0;
+        s->volt_set_prop = s->volt_set_value = 0;
         s->contract_transition = 0;
     }
     /* A withdrawn voltage must reach5V before any re-adoption of HV. Otherwise a recovered safety input could cancel the
