@@ -218,14 +218,35 @@ class Standalone(unittest.TestCase):
         self.menu(args='piano-version=A data-persist=2')
         self.install('directmetal')
 
-    def test_an_old_compiler_service_ends_with_its_compiler(self):
+    def test_the_running_system_keeps_its_whole_driver_until_the_next_start(self):
+        """The view stays with the folder it was mounted from, as bindfs does (W-563)."""
+        folder, view = self.root / 'private/var/ngpu', self.root / 'commands/view'
+        (self.root / 'commands/stat').write_text(
+            f'#!/bin/sh\ncase "$*" in *"/Cryptexes/App/System/Library/Frameworks") cat "{view}" 2>/dev/null; exit ;; esac\n'
+            'exec /usr/bin/stat "$@"\n')
+        (self.root / 'commands/stat').chmod(0o755)
+        self.install('directmetal')
+        old = folder / 'app-library/Frameworks'
+        view.write_text(f'{old.stat().st_ino}\n')
+        content = {p.relative_to(old): p.read_bytes() for p in old.rglob('*') if p.is_file()}
+        for version in ('v2', 'v1', 'v2'):
+            said = self.install('directmetal', source=self.base / version).stdout
+            self.assertIn('It starts with the next restart', said)
+            self.assertEqual(self.version_of(self.root / METAL), version)
+            shown = folder.with_name('ngpu.shown') / 'app-library/Frameworks'
+            self.assertEqual(f'{shown.stat().st_ino}\n', view.read_text())
+            self.assertEqual({p.relative_to(shown): p.read_bytes() for p in shown.rglob('*') if p.is_file()}, content)
+            self.assertFalse(folder.with_name('ngpu.next').exists())
+
+    def test_an_old_compiler_service_ends_with_its_compiler_where_the_driver_is_replaced_in_place(self):
+        (self.root / 'Library/GPUBundles' / BUNDLE).mkdir(parents=True)
         self.install('directmetal')
         services = [subprocess.Popen(argv) for argv in (['/bin/sleep', '60'], ['/bin/sh', '-c', 'trap "" TERM; while :; do /bin/sleep 1; done'])]
         self.addCleanup(lambda: [s.kill() for s in services])
         (self.root / 'services').write_text(''.join(f'{s.pid}\n' for s in services))
         self.install('directmetal', source=self.base / 'v2')            # the same compiler
         self.assertEqual([s.poll() for s in services], [None, None])
-        (self.root / COMPILER).write_bytes(b'another build')
+        (self.root / 'Library/GPUBundles' / COMPILER.split('Frameworks/')[1]).write_bytes(b'another build')
         self.install('directmetal', source=self.base / 'v2')
         self.assertEqual([s.wait(10) for s in services], [-signal.SIGTERM, -signal.SIGKILL])
 

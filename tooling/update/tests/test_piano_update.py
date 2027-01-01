@@ -27,6 +27,7 @@ FAKES = {
     'id': 'echo 0',
     'sysctl': '''case "$*" in
       "-n kern.bootargs") cat "$PAD/bootargs" ;;
+      "-n kern.bootsessionuuid") cat "$PAD/session" 2>/dev/null ;;
       "-w machdep.piano_bootflag=11") [ -e "$PAD/old" ] || echo 176 > "$PAD/flag" ;;
       "-n machdep.piano_bootflag") cat "$PAD/flag" ;;
       "-w machdep.piano_bootguard_clear=1") echo 0 > "$PAD/guard" ;;
@@ -414,12 +415,30 @@ class Round(unittest.TestCase):
         self.assertFalse(self.macos())
         self.assertTrue((self.home / 'healthy').read_text().startswith('C '))
 
+    def test_a_driver_completed_under_the_desktop_gets_one_more_start(self):
+        """install.sh --boot names the start in which it had to complete a driver (W-563)."""
+        self.publish('B')
+        self.assertEqual(self.tool('install')[0], 0)
+        self.linux()
+        self.assertTrue(self.macos())
+        mark = self.mac / 'private/var/db/piano-userland/driver-restart'
+        mark.write_text('')
+        self.assertFalse(self.macos())                                  # no name on either side is no match
+        (self.root / 'session').write_text('START-2\n')
+        mark.write_text('START-1\n')
+        self.assertFalse(self.macos())                                  # of an earlier start
+        mark.write_text('START-2\n')
+        self.assertTrue(self.macos())
+        self.assertTrue((self.home / 'healthy').read_text().startswith('B '))
+        self.assertFalse(self.macos())                                  # once for each userland, whatever install.sh says
+
 
 class Serve(Round):
     test_update_confirm_and_back = test_a_version_that_hangs = test_a_version_that_hangs_after_its_userland = None
     test_a_userland_changed_on_shared_is_not_installed = test_nothing_to_do_and_no_way_to_ask = None
     test_the_programs_of_a_release_the_installer_put_in_place = None
     test_early_boot_apply_skips_second_restart_unless_metal_bundle_changed = None
+    test_a_driver_completed_under_the_desktop_gets_one_more_start = None
 
     def get(self, path):
         with socket.create_connection(self.server.server_address) as s:
