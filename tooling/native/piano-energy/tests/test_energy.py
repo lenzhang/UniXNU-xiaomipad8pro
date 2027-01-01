@@ -96,7 +96,7 @@ class Sample(Case):
 
         def put(name, text):
             (s / 'new').write_text(text)
-            os.replace(s / 'new', s / name)
+            os.replace(s / 'new', s / f'{name}.txt')
 
         def tablet():
             # Ten pictures a second by the clock: a computer may hold the waits of background work back.

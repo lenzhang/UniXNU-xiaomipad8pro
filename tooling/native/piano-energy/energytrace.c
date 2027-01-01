@@ -40,7 +40,7 @@ static char *readText(const char *name)
     char *text;
     if (stubs) {
         char path[1024];
-        snprintf(path, sizeof path, "%s/%s", stubs, name);
+        snprintf(path, sizeof path, "%s/%s.txt", stubs, name);
         FILE *f = fopen(path, "r");
         if (!f) return NULL;
         text = calloc(1, 1 << 20);
