@@ -280,7 +280,7 @@ data-persist|C|2|-|-|NativeUfs/NativeRamBlock occurrence-counted store mode
 piano-boot-guard|C|180|-|-|early per-entry k27 0063 watchdog timeout
 piano-bootguard-clear|C|1|-|-|PianoDwc3 USB watchdog rescue
 piano-reset-after|C|-|-|-|hardware reset timer in timed-reset and ABL entries
-piano-reset-to|C|bootloader|-|-|PMIC restart reason for timed-reset and ABL entries
+piano-reset-to|C|bootloader|-|-|PMIC restart reason for timed-reset and ABL entries (system: a trial nobody watches, k27 0229)
 piano-input-sim|C|1|-|-|simulated input harness
 piano-keyboard-hall-sim|C|1|-|-|simulated hall sensor harness
 piano-usb-shell|C|1|-|-|USB rescue shell and userland raw reader

@@ -735,7 +735,7 @@ every process from launchd on. Sources: [NOTICE-16k-pages-1228.md](NOTICE-16k-pa
 Use it with the matching PianoA830 driver. Both writers retain the underlying vote across late completions so a release
 restores the latest level. `tooling/k27/test-piano-suspend.py` exercises both writers under each idle policy.
 
-### Every CPU down in a system sleep (0227, 0228): RAM boot first
+### Every CPU down in a system sleep (0227, 0228, 0229): RAM boot first
 
 With 0214 no sleep ever asked for the CPU subsystem's system state, and the APPS RSC replays its sleep set nowhere else: CX, the AOSS and
 DDR stayed up all night, whatever the drivers had given back. Not run on a tablet.
@@ -744,6 +744,9 @@ DDR stayed up all night, whatever the drivers had given back. Not run on a table
   without its wake from CPU_SUSPEND (found by onepluspad-2pro-macos on this SoC; it fits cpu3 and cpu5 here, not proven).
   `tooling/k27/piano-pm/test-piano-cpus-one-at-a-time.py`.
 - [0228](0228-k27-piano-sleep-every-cpu-down-and-what-bars-the-system-state.patch): cpu0-5 use CPU_SUSPEND in system sleep, WFI while awake;
-  the first one of each CPU is made at boot; a device that is still on keeps the system state out; `machdep.piano_sleep` names what was
-  up. Needs the PianoDpu of the same date (`piano-dpu-cold` 1), or every sleep ends at `cl5` with `display!`.
+  the first one of each CPU is made at boot, and a boot that lost one there makes the next use none; a device that is still on keeps the
+  system state out; `machdep.piano_sleep` names what was up. Needs the PianoDpu of the same date (`piano-dpu-cold` 1), or every sleep ends at `cl5` with `display!`.
   `tooling/k27/test-piano-suspend.py`, `tooling/k27/piano-pm/test-piano-first-cluster-wfi.py`. See [power.md](../../docs/power.md) §3.5, §3.8.
+- [0229](0229-k27-an-unattended-trial-returns-to-the-installed-system.patch): two words for the image of a trial with nobody at the tablet, nothing without them.
+  `piano-reset-to=system` (with `piano-reset-after=N`) makes every reset start the installed system; `piano-sleep-shallow=N` keeps the
+  first N sleeps at `cl5`.

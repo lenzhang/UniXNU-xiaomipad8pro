@@ -103,6 +103,7 @@ What each event lands in:
 | `piano-boot-guard-test=hang-at=N` | — | test: at N s of uptime every CPU masks interrupts and spins (`cpu_broadcast_xcall`), refused while the watchdog is off |
 | `piano-reset-after=N` (0056) | — | N > 0: the guard stays off (`deferred`) |
 | `piano-reset-to=bootloader` (0057) | — | without `piano-reset-after`: the guard keeps the reason at bootloader when healthy |
+| `piano-reset-to=system` (0229) | — | only with `piano-reset-after`: the reason is normal from EARLY_BOOT, so every reset of a RAM run starts the installed system |
 | `piano-sleep-wdt=0` (0062) | 1 | 0062 takes no hold of its own; its loop still pings whatever another holder armed |
 
 ### 5. Lines and `sysctl machdep.piano_boot_guard`
@@ -390,6 +391,7 @@ to the 0x4A cell and the sequence becomes the pre-XNU guard's primary -> rollbac
 | The count cell foreign or unreadable, a write that fails | parks, never a retry forever |
 | A RAM image (`data-persist != 2`), `piano-boot-guard-retry=0` | today's course exactly: no line, no write |
 | `piano-reset-after` (deferred), `piano-reset-to=bootloader` | their promises stand; no retry |
+| `piano-reset-after` with `piano-reset-to=system` (0229) | the installed system starts, after a panic, a bite or the timer |
 | Android (the 0x49 switch byte) | untouched: a retried macOS reset leaves reason 0, so a pending Android switch boots Android; the rollback pair is not written |
 
 **The tablet gate** (none of it run): the `machdep.piano_sdam_survey` read above; `out/ram-guard-hang` and `out/ram-guard-retry`

@@ -249,7 +249,8 @@ Fixes and defaults:
   and asleep. That also kept `cl5` of that cluster and `ss3` from ever being asked for (§3.8). onepluspad-2pro-macos found the cause
   on this SoC: CPUs that are powered on in parallel, as XNU does, can be left without their wake. 0227 starts them one at a time;
   it is not proven on this tablet, so awake cpu0-5 still wait in WFI, and each of them makes its first CPU_SUSPEND before launchd
-  (§3.5). `machdep.piano_cpuidle` shows `awake WFI only` for them, `ret off` when they are barred from it in a sleep too.
+  (§3.5). Only when all six are back from it do they use it in a sleep. `machdep.piano_cpuidle` shows `awake WFI only` for them,
+  `ret off` when they are barred from it in a sleep too; after a boot that lost a CPU `ret off` is on every CPU's line.
 - **Power-down states:** none on this platform (Gunyah hides any physical collapse; the guest's context survives). For the test of
   XNU's path anyway, `piano-cpuidle-pd=1` asks for `ret` with the power-down bit: Gunyah then restarts the vCPU at the reset vector,
   which takes `resume_idle_cpu → start_cpu → arm_init_idle_cpu → cpu_idle_exit(TRUE)` (XNU's power-gated idle path), where
@@ -407,18 +408,31 @@ is stamped (recount and the scheduler's snapshots all lie before it).
 - The Gunyah watchdog (SMCCC vendor-hypervisor calls, as 0056) is armed at entry, pinged by the loop every 5 s, and pinged by a
   thread call for 240 s after the wake (past IOPMrootDomain's own 180 s wake watchdog, whose panic then becomes a reset), then
   turned off again unless `piano-reset-after` owns it (test images: 0056's pings resume after the wake). A hang anywhere in
-  entry, loop or wake resets the tablet; RAM test images land in ABL fastboot (0057). Gunyah freezes this watchdog only for an
-  OSI system suspend (spec), so in ret/cl5 it counts: pinged it must be.
+  entry, loop or wake resets the tablet; RAM test images land in ABL fastboot (0057), or start the installed system with
+  `piano-reset-to=system` (0229). In ret/cl5 it counts, so it must be pinged. In `ss3` the two sources disagree: Gunyah's
+  documentation has it frozen for an OSI system suspend, and onepluspad-2pro-macos saw it reset the same SoC in CX off when nobody
+  fed it. The kernel feeds it in every state (§3.8 item 4). Not measured here; should it be frozen and the RTC's wake be lost, only
+  the power key held for 15 s brings the tablet back.
 - A CPU that does not park in 1 s, or does not stop taking interrupts in 100 ms: the suspend is aborted (a normal wake follows).
   A CPU that does not come back from the park in 0.5 s: panic, so the watchdog reboots.
 - **The first CPU_SUSPEND of each CPU is made at boot (0228).** Every CPU lost so far was lost in its first system sleep. Before
-  launchd, cpu1 to cpu7 each enter `ret` alone, one after the other, ended by their own 2 ms timer; after 100 ms an IPI, after 1 s a
-  panic, so the cost is one restart at boot and not a session. The PMIC's record (§3.8 item 6) is marked before and restored after.
-  A boot that finds the mark leaves cpu0-5 in WFI for good: sleep then works as with 0214, and CX stays on. cpu0 is not tried: the
-  boot loader started it. `piano-sleep-rehearse=0` leaves cpu0-5 in WFI without trying, `2` tries again in spite of the mark.
+  launchd each CPU enters `ret` alone, one after the other, ended by its own 2 ms timer; after 100 ms an IPI, after 1 s a panic, so
+  the cost is one restart at boot and not a session. cpu0, which the boot loader started, is the last, with a CPU that is already
+  back watching it, and only if the others of its cluster are all back. cpu6 and cpu7 would make theirs in ordinary idle moments
+  later anyway. One that returns in under 1 ms has not been asleep and tries again, 8 times at most.
+- **cpu0-5 use CPU_SUSPEND in a sleep only if all six are back.** One that did not get to it (offline, or its thread did not run)
+  keeps the whole cluster in WFI, and with it `ss3` out. The boot's line names them: `piano-sleep: CPUs 0xff came back from their
+  first CPU_SUSPEND (N ms), CPUs 0 did not get to one: cpu0-5 use it in system sleep`, or `: cpu0-5 stay in WFI, no ss3`.
+  `machdep.piano_sleep` ends with the same: `first CPU_SUSPENDs: done (CPUs 0xff back, 0 not)`.
+- **A CPU lost there costs one restart, not a loop.** The PMIC's record (§3.8 item 6) is marked before the first one and restored
+  after the last. A loss writes the restart reason normal, so the installed system starts by itself although the boot guard has not
+  decided yet. A boot that finds the mark uses CPU_SUSPEND on no CPU, awake or asleep: sleep then is WFI, CX stays on. The mark stays
+  until a boot with `piano-sleep-rehearse=2` gets every CPU back. `piano-sleep-rehearse=0` leaves cpu0-5 in WFI without trying.
 - **A sleep that was lost with the system state allowed (0228)** makes the next boot sleep in `cl5` at most, for as long as that
   boot lasts. Its first sleep that ends well clears the record, so the boot after it asks for the system state again.
-  `machdep.piano_sleep` names it `lost-last-boot!`.
+  `machdep.piano_sleep` names it `lost-last-boot!`. A sleep counts as ended only when every CPU is back from the park: one that hangs
+  or panics before that is a lost one. Not covered: a CPU lost in a `cl5` sleep that was not its first (one restart each time, as
+  before 0228), and a driver that hangs after the CPUs are back.
 - `piano-sleep-wdt=0` disables the watchdog part (not for daily use).
 - Since k27 0063 the watchdog has one owner (`machine_routines.c` `piano_watchdog_*`): this path is a holder from the entry to the
   end of the wake window, as 0056 and the boot guard (`boot-guard.md`) are for the whole boot; the end of the window disables it
@@ -532,7 +546,8 @@ reserved is the whole condition.
    hold the CPUs up; PianoAdsp reads the mailboxes after the wake (`piano_adsp_wake_drain`), so nothing it said is lost.
 6. **The record.** Elapsed seconds, returns, the interrupt, the reason and whether CX, DDR and AOSS went off are kept in the PMIC's SDAM
    (0x68..0x6f), which a reset does not clear. After a sleep that ended in a reset, `tooling/k27/read-sleep-forensics.py` reads it from the
-   pad's Linux. Flags of 0228: 0x40 the system state was allowed in that sleep, 0x80 a CPU was lost in its first CPU_SUSPEND (§3.5).
+   pad's Linux. Flags: 0x08 every CPU came back from that sleep, 0x40 the system state was allowed in it, 0x80 a CPU was lost in its
+   first CPU_SUSPEND (the last two 0228, §3.5).
 7. **The devices.** The kernel now withdraws the buses a device's clocks need, so a clock left on stalls the AOP until the hardware
    watchdog. UFS gates its nine GCC clocks in Hibern8, USB30 its clocks, PCIe0 goes to L2 and off, the video core
    collapses, and the GPU's CX/MX votes go to 0 once the panel has stopped. **These drivers and this kernel go together: neither half is
@@ -714,7 +729,8 @@ Boot arguments of 0062:
 |---|---|---|
 | `piano-sleep=1` | 0 | system sleep is suspend-to-idle; overrides the ADT's sleep-disabled |
 | `piano-sleep-state=N` | 1 | the deepest level while suspended, for every CPU (cpu0-5 since 0228): 0 WFI, 1 ret, 2 cl5, 3 ss3 (LLCC island required) |
-| `piano-sleep-rehearse=N` (0228) | 1 | 1 the first CPU_SUSPEND of cpu1-7 at boot (§3.5); 0 not, and cpu0-5 stay in WFI; 2 also after a boot lost one |
+| `piano-sleep-rehearse=N` (0228) | 1 | 1 the first CPU_SUSPEND of every CPU at boot (§3.5); 0 not, and cpu0-5 stay in WFI; 2 also after a boot lost one, which otherwise leaves every CPU in WFI |
+| `piano-sleep-shallow=N` (0229) | 0 | a trial's word: this boot's first N suspends stay at `cl5` whatever the state allows |
 | `piano-sleep-poll=MS` | 100 | the wake sources' poll period (20..1000) |
 | `piano-sleep-wake=MASK` | 1 | 1 power key, 2 cover open, 4 USB-C, 8 volume-down, 16 keyboard |
 | `piano-sleep-max=S` | 0 (30 with a test) | automatic wake after S s |
