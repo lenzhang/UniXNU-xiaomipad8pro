@@ -21,6 +21,7 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
+#include <dlfcn.h>
 #include <notify.h>
 #include <stdlib.h>
 #include "../piano-pen/PenSession.h"
@@ -293,12 +294,10 @@ static void panelSettled(CGDirectDisplayID panel, CGDisplayModeRef now, CFString
     }
     last.rows = rowsOf(now), last.pen = pen, last.rate = rate;
 
-    const double best = carried(panel, now, chosen);
+    // A program's own mode is not saved as if the user had chosen it, and keeps its rate if that is carried.
+    const double best = carried(panel, now, found == PASSING ? rate : chosen);
     if (!isRate(now, best)) {
-        // A program's own mode is not saved as if the user had chosen it, and keeps its rate if that is carried.
-        if (!unwilling && (found != PASSING || best < rate) &&
-            setRate(panel, now, best, found == PASSING ? kCGConfigureForAppOnly : kCGConfigurePermanently))
-            last.rate = best;
+        if (!unwilling && setRate(panel, now, best, found == PASSING ? kCGConfigureForAppOnly : kCGConfigurePermanently)) last.rate = best;
         return;
     }
     if (pen && !unwilling && isRate(now, PEN_BLIND) && (lowered = setRate(panel, now, PEN_RATE, kCGConfigureForAppOnly))) last.rate = PEN_RATE;
@@ -329,6 +328,31 @@ static void changed(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags
     lookSoon();
 }
 
+// WindowServer's word of a change waits among the events of this program's connection until somebody takes them, which AppKit does in an
+// app. Here nobody did, and changed() was never called [tablet 1, 26C91]. SkyLight's calls; without them only the login is looked at.
+static int (*connection)(void);
+static CGEventRef (*nextEvent)(int);
+
+static void takeEvents(CFMachPortRef port, void *message, CFIndex size, void *context)
+{
+    (void)port;
+    (void)message;
+    (void)size;
+    (void)context;
+    for (CGEventRef event; (event = nextEvent(connection()));) CFRelease(event);
+}
+
+static void listen(void)
+{
+    CGError (*eventPort)(int, mach_port_t *) = dlsym(RTLD_DEFAULT, "SLSGetEventPort");
+    connection = dlsym(RTLD_DEFAULT, "SLSMainConnectionID");
+    nextEvent = dlsym(RTLD_DEFAULT, "SLEventCreateNextEvent");
+    mach_port_t port = MACH_PORT_NULL;
+    if (!eventPort || !connection || !nextEvent || eventPort(connection(), &port) || !port) return;
+    CFMachPortRef events = CFMachPortCreateWithPort(NULL, port, takeEvents, NULL, NULL);
+    CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(NULL, events, 0), kCFRunLoopDefaultMode);
+}
+
 static void touchSays(void *context, io_service_t service, natural_t type, void *argument)
 {
     (void)service;
@@ -341,6 +365,7 @@ int main(void)
     look = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 1, 1e10, 0, 0, settled, NULL);
     CFRunLoopAddTimer(CFRunLoopGetMain(), look, kCFRunLoopDefaultMode);
     if (CGDisplayRegisterReconfigurationCallback(changed, NULL)) return 1;
+    listen();
     dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoDpu"));
     touch = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoTouch"));
     charger = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPenCharger"));

@@ -8,6 +8,7 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
+#include <dlfcn.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -99,11 +100,37 @@ static CGError t_configure(CGDisplayConfigRef c, CGDirectDisplayID id, CGDisplay
     return id != PANEL || refuse;
 }
 static CGError t_cancel(CGDisplayConfigRef c) { (void)c; --open_; return 0; }
+// As WindowServer does: its word waits with the connection's events, and the callback is called while the program takes them.
+static CFMachPortCallBack wakes;
+static int waiting;
 static void told(void)   // the driver gets the mode in force; macOS tells its clients
 {
     if (stays) panelHz = stays, refusedHz = current->rate == stays ? 0 : (int)current->rate;
-    if (callback) callback(PANEL, kCGDisplaySetModeFlag, callbackContext);
+    ++waiting;
+    if (callback && wakes) wakes(NULL, NULL, 0, NULL);
 }
+static int t_connection(void) { return 7; }
+static CGError t_port(int cid, mach_port_t *port) { *port = 9; return cid != 7; }
+static CGEventRef t_event(int cid)
+{
+    if (cid != 7 || !waiting) return NULL;
+    --waiting;
+    callback(PANEL, kCGDisplaySetModeFlag, callbackContext);
+    return (CGEventRef)CFRetain(CFSTR("an event"));
+}
+static void *t_symbol(void *of, const char *name)
+{
+    (void)of;
+    return !strcmp(name, "SLSMainConnectionID") ? (void *)t_connection : !strcmp(name, "SLSGetEventPort") ? (void *)t_port :
+           !strcmp(name, "SLEventCreateNextEvent") ? (void *)t_event : NULL;
+}
+static CFMachPortRef t_listen(CFAllocatorRef a, mach_port_t port, CFMachPortCallBack cb, CFMachPortContext *c, Boolean *freed)
+{
+    (void)a, (void)c, (void)freed;
+    if (port == 9) wakes = cb;
+    return NULL;
+}
+static CFRunLoopSourceRef t_portSource(CFAllocatorRef a, CFMachPortRef p, CFIndex order) { (void)a, (void)p, (void)order; return NULL; }
 static CGError t_complete(CGDisplayConfigRef c, CGConfigureOption o)
 {
     (void)c;
@@ -298,6 +325,9 @@ static void t_source(CFRunLoopRef l, CFRunLoopSourceRef s, CFRunLoopMode m) { (v
 #define CFRunLoopAddSource t_source
 #define CGRestorePermanentDisplayConfiguration t_restore
 #define notify_post t_post
+#define dlsym t_symbol
+#define CFMachPortCreateWithPort t_listen
+#define CFMachPortCreateRunLoopSource t_portSource
 #define main agent_main
 #include "../piano-panel-rate.c"
 #undef main
@@ -772,20 +802,21 @@ static void games(void)
     // a program's own mode is not taken for the user's: not noted, not saved; only a picture the scaler cannot carry gets its lower rate
     limits = today;
     const size_t homes[] = {LARGE, NORMAL};
+    for (int c = 0; c < 4; ++c)
     for (int h = 0; h < 2; ++h)
         for (int i = 0; i < 5; ++i)
             for (int r = 0; r < 4; ++r) {
-                const double rate = today[r].hz;
-                begin(144);
+                const double rate = today[r].hz, chosen = today[c].hz;
+                begin(chosen);
                 resize(homes[h]);
                 quiet();
                 plays(sizes[i], rate);
                 quiet();
                 CHECK(current == sized(sizes[i], due(sizes[i], rate, false)));
-                CHECK(slot()->width == homes[h] && slot()->rate == due(homes[h], 144, false) && noted() == 144);
+                CHECK(slot()->width == homes[h] && slot()->rate == due(homes[h], chosen, false) && noted() == (int)chosen);
                 t_restore();
                 quiet();
-                STANDS(homes[h], 144, false);
+                STANDS(homes[h], chosen, false);
             }
 }
 
