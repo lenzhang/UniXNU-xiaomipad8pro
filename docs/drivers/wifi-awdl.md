@@ -54,6 +54,16 @@ Disable, the radio off, the end of level 7 and sleep take the device down in ord
 bounded. A step the firmware does not answer is latched, and its DMA is not used again before the radio restarts. Within a stop all of it stays inside
 `stopRadio`'s 2500 ms.
 
+Action frames are still on their way when Apple's family switches AWDL off (`AWDL_SYNC_ENABLED` 0, which also stops the radio).
+`takeActionRx` drops and counts them (`late=` in the property `PianoAwdlDatapath`) on the work loop, before they reach the family or name a peer.
+
+The family's AWDL manager turns down an Action frame when AWDL is off, when its queue is full or when the frame is malformed, and hands it to
+`sendToBpfTap`. That copies it into the one packet `allocBpfResources` took from the interface's `getTxPacketPool`, and never
+prepares this packet. An `IOSkywalkPacketBufferPool` packet has no buffer before `prepareWithQueue`, so the first such frame was a kernel
+data abort in `IOSkywalkPacket::getDataVirtualAddress` while the interface gave the family a pool (until v1.3.7, W-579). `PianoAwdlInterface`
+therefore keeps Apple's `getTxPacketPool` and `getRxPacketPool`, which answer null, and the tap returns; `awdl-abi.py` refuses an override.
+The data queues are not part of this: a disabled one takes no packets, and `PianoAwdlQueues` gives back what it holds.
+
 ## The Apple Account
 
 Two devices of one Apple Account recognize each other by the account's certificate over `awdl0`. macOS 27's pairing codes
@@ -87,8 +97,8 @@ new one is made. The entry in `NetworkInterfaces.plist` only holds the name and 
 
 ## Building
 
-`tooling/k27/build-native-piano-awdl.sh` runs the gate's self-test, `awdl_state_host`, checks the collection against the pinned manifest
-and refuses another one, builds, and checks vtables and imports of the objects. `build-native-piano-wifi.sh` runs `awdl_bridge_host`,
+`tooling/k27/build-native-piano-awdl.sh` runs the gate's self-test, `awdl_state_host`, `awdl_teardown_host` (every order of frames, packets and the steps of a
+teardown against a model of Apple's families), checks the collection against the pinned manifest and refuses another one, builds, and checks vtables and imports of the objects. `build-native-piano-wifi.sh` runs `awdl_bridge_host`,
 `awdl_radio_host` and `awdl_transfer_host` (files both ways with two devices beside a station transfer, across a sleep). A new macOS collection needs its own manifest (`package/PianoWifi/PianoAwdl/abi/README.md`).
 
 ## For the tablet
@@ -102,4 +112,5 @@ and refuses another one, builds, and checks vtables and imports of the objects. 
 | Another account's device, both ways | listed, asks, the file's SHA-256 is the same | en0 ends, or the hash differs |
 | The same account's device, both ways | listed as one's own | not listed: read `defaults read /Library/Preferences/com.apple.Sharing PINPairingAirDrop` |
 | en0 transfer during an AirDrop | goes on; exception links returned equals consumed | the counters part |
+| AWDL off and on 50 times beside a device with AirDrop open | no panic; in `PianoAwdlDatapath` `late=` has grown, and `inj=` grows again after each on | a panic, or `inj=` stays after an on |
 | Sleep during a transfer, then wake | sleep within its usual time; en0 rejoins; AirDrop works again | `awdl` teardown timeout, or a watchdog |
