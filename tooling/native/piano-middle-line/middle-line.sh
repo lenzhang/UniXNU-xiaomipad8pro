@@ -12,20 +12,12 @@ user=$(stat -f %Su /dev/console); id=$(id -u "$user")
 hz=$(sysctl -n machdep.piano_dpu_idle_state | tr ' ' '\n' | sed -n 's/^selected_hz=//p')
 counts() {
   { sysctl -n machdep.piano_dpu_present_timing; echo; sysctl -n machdep.piano_dpu_direct_scanout; } | tr -d '\0' | tr ' ' '\n' |
-    grep -E '^(halves_|edge_late_flush|edge_no_lines|latch_timeouts|hits=|fallbacks=|dpu-scale=|dpu-underrun=)'
+    grep -E '^(edge_late_flush|edge_no_lines|latch_timeouts|hits=|fallbacks=|dpu-scale=|dpu-underrun=)'
 }
 echo "$(sysctl -n kern.bootargs | tr ' ' '\n' | grep '^piano-version=') $w x $h at $hz Hz"
 before=$(counts)
 launchctl asuser "$id" sudo -n -u "$user" "$here/middle-line" "$w" "$h" "$hz" || { echo "VOID: no picture"; exit 1; }
 after=$(counts)
 echo "--- before"; echo "$before"; echo "--- after"; echo "$after"
-echo "--- halves"
-paste -d ' ' <(echo "$before" | sed -n 's/^halves_[^=]*=//p' | tr '/' '\n') <(echo "$after" | sed -n 's/^halves_[^=]*=//p' | tr '/' '\n') |
-  awk 'NF == 2 { n[NR] = $2 - $1 } END {
-    if (!(4 in n)) print "NOT COUNTED: this kernel is older than W-572"
-    else if (n[2] + n[3]) printf "APART: left late %d, right late %d, together %d\n", n[2], n[3], n[1]
-    else if (n[1]) printf "TOGETHER: %d pictures, %d without an answer\n", n[1], n[4]
-    else if (n[4]) printf "NO ANSWER: this display processor does not name the address it reads (%d pictures): the film decides\n", n[4]
-    else print "NO PICTURES went straight to the panel" }'
 echo "--- kernel log"
 dmesg | grep -E 'RGB scaler|underrun' | tail -6 | cut -c1-230

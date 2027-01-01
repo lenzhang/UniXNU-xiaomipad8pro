@@ -550,8 +550,7 @@ flip in flight is enough for a picture at every refresh, because the wait now en
 later. `machdep.piano_dpu_present_timing` counts how the waits end: `edge_at_once`, `edge_another` (waited for a second interrupt),
 `edge_late_flush` (written too close to the fetch start or behind it), and the looks that said no with the reason: `lines` (no lines
 to go by), `unarmed`, `left` and `right` (that link is not past its start), `pair` (the links are not in phase).
-`edge_last_no_line` and `edge_last_no_step` hold both links' line and counter step at the last no. The `halves_` counters are in
-[The middle of the panel](#the-middle-of-the-panel).
+`edge_last_no_line` and `edge_last_no_step` hold both links' line and counter step at the last no.
 
 An ordinary flip always completed at the acceptance. What is checked after the wait (translation faults, underruns, UBWC errors) is
 therefore seen for the first microseconds of the new frame's fetch only; the rest of that frame is checked with the next flip or by the watch.
@@ -1131,9 +1130,7 @@ What a window shows at any place on the desktop follows from that. The program o
 2400, so a slice edge would show three lines, and at every size. Nor do the halves take a new picture in different refreshes: the words of both pipes are
 written first, then one store to `CTL_FLUSH` of CTL0 names VIG0, VIG1, LM0, LM1 and the CTL (`000200c3` in the flip trace), and CTL0
 drives both links with INTF1 as their master (`CTL_INTF_MASTER`). In the report 5,454 pictures waited at the edge and no look found one
-link behind the other (`edge_no_lines/unarmed/left/right/pair`, the last three 0). `machdep.piano_dpu_present_timing` now also counts it at the pipes:
-`halves_together/left_late/right_late/unknown`, from the address each pipe names as its current one (SSPP + `0xa4`) right after the
-acceptance. The two in the middle are to stay 0. Whether SM8750 still has that register is not known; if not, every picture is `unknown`.
+link behind the other (`edge_no_lines/unarmed/left/right/pair`, the last three 0).
 
 **Not changed:** the full-screen video's program (`scaler::yuv`) still has Linux's start and no extension. It is used only for a 4:2:0
 picture that covers the whole 3:2 panel, which a 16:9 film does not. It uses the bilinear mode, whose preload nobody has measured here.

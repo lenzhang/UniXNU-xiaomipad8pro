@@ -22,5 +22,3 @@ films all three parts; 60 pictures a second or more for the last one.
 
 At the panel's own size the first column is expected with every version. A line at rest between columns 799 and 800 or 2399 and 2400 as well
 would be the edges of the DSC slices instead.
-
-`TOGETHER` counts the pictures whose address both pipes named right after the flush; `APART` would be a tear in the middle.
