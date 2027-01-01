@@ -232,6 +232,7 @@ piano-dpu-panel|A|1|package/PianoDpu/DpuSliceArgs.h|uint32_t panelArg = (1);|lig
 piano-dpu-panel|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp|unsigned dpuPanel = (1);
 piano-dpu-flip|A|4|package/NativeGopDisplay/NativeGopDisplay.cpp|dpuFlip = (4);
 piano-dpu-flip|A|4|package/include/PianoDpDisplay.h|arg\("piano-dpu-flip", (4)\)
+piano-fp|A|1|package/PianoFingerprint/PianoFingerprint.cpp|uint32_t enableArg = (1)u;|the fingerprint sensor (W-448); 0 leaves the driver out
 piano-ir|A|2|package/PianoIR/PianoIR.cpp|if \(!PE_parse_boot_argn\("piano-ir", &level, sizeof level\)\) level = (2);|driver level
 piano-usb-handoff|A|1|package/PianoDwc3/PianoDwc3.cpp|gArgs\.handoff = bootArg\("piano-usb-handoff", (1)\)|diagnostic default=0; also selects the default piano-usb-smmu (2 identity when on)
 data-store-large-io|A|1|package/NativeRamBlock/NativeRamBlock.cpp|uint32_t large = (1);\n  PE_parse_boot_argn\("data-store-large-io", &large, sizeof large\);\n  const bool largeIO = large == 1;

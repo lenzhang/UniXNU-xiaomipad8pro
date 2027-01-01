@@ -66,7 +66,7 @@ yet, so its file manifest is not pinned: the `systemos` step prints the digest a
 
 ## Kernel collection and staged userland
 
-The default collection lists **30 native kexts**, including `PianoIR`. Wrapper scripts compile the sources under `package/`
+The default collection lists **33 native kexts**, including `PianoIR`. Wrapper scripts compile the sources under `package/`
 into `out/native-kexts/`. The image recipe resolves `@OUT@` in the descriptors and passes them to
 `tooling/kc/build-kc-k27.sh KERNEL OUTPUT.bin`. The 27.3 wrapper selects the matching `KC_BASE` and
 `KC_LINE=k273` and enables `__LINKEDIT` compaction by default.

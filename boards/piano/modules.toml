@@ -251,3 +251,8 @@ builder = "tooling/k27/build-native-software-aes.sh"
 [group.keystore]
 modules = ["AppleKeyStoreState"]
 builder = "tooling/k27/build-native-apple-keystore-state.sh"
+
+[group.fingerprint]
+modules = ["PianoFingerprint"]
+builder = "tooling/k27/build-native-piano-fingerprint.sh"
+uses = ["AppleKeyStoreState", "NativeUfs", "PianoA830", "PianoKeyboard", "PianoPower"]
