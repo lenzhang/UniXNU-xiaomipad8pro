@@ -44,6 +44,23 @@ This guide describes the reference unit. Installing on any other unit is **not s
 tooling is pinned to the reference unit's geometry and identity records and refuses any other tablet on purpose.
 The human path for a new unit is [quick-start.md](quick-start.md).
 
+### The first start and the lock screen / 第一次启动与锁屏
+
+A newly installed tablet logs in by itself once and opens the welcome guide. Its second page sets the lock screen's pattern (or a PIN), and that
+ends the automatic login; **Later** leaves everything as it is. No Mac password is typed there: `piano-unlockd` takes the one macOS keeps for the
+automatic login (`/etc/kcpassword`, root only), checks it against Open Directory and stores it encrypted under the pattern or PIN. It does so only
+for Piano Monitor, at the screen, for the very user the tablet logs in by itself, and only while no PIN and no pattern was ever set; in every other
+case the password is asked. Somebody who finished the guide does not see it again after an update.
+
+A Mac password changed later does not lock anybody out: the right pattern or PIN is recognised, counts as no wrong try, and the lock screen asks for
+the new Mac password. Set the pattern or PIN again in Piano Monitor › Touch Lock afterwards.
+
+新装好的平板第一次会自动登录，并打开欢迎引导；第二页设置锁屏手势（或 PIN），设好后自动登录随之关闭，选“以后再说”则什么都不改变。这里不用输入
+Mac 密码：`piano-unlockd` 使用 macOS 为自动登录保存的密码（`/etc/kcpassword`，仅 root 可读），向 Open Directory 核对后，用手势或 PIN 加密保存。只有
+Piano Monitor、在屏幕前、为自动登录的那个用户、并且从未设置过 PIN 或手势时才会这样；其他情况都要输入密码。已经看完引导的人，更新后不会再看到它。
+
+以后更改 Mac 密码不会把人锁在外面：手势或 PIN 仍能认出，不计入错误次数，锁屏会要求输入新的 Mac 密码。之后在 Piano Monitor 的“触控锁屏”里重新设置一次即可。
+
 ## 3. From the Mac
 
 | Task | Command |

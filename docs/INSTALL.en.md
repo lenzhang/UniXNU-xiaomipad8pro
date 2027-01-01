@@ -67,6 +67,8 @@ sysctl machdep.piano_boot_guard
 
 The [daily ESP](../tooling/persist/build-esp.py) normally arms the [boot guard](boot-guard.md) for a decision after 180 seconds **awake**. `armed` is pending. `healthy` normally means `launchd` ran and the CPU checks passed. A failed decision can reset to ABL. A timed RAM test can show `deferred`. Neither a countdown nor a healthy guard proves a usable desktop or a committed update.
 
+The welcome guide opens on the first desktop, and its second page sets the lock screen: draw an unlock pattern and draw it again, choose a PIN of 4 to 8 digits instead, or tap **Later**. Setting one ends the automatic login: the lock screen and every restart then show this page first, and the Mac password keeps working. **Later** changes nothing; `Piano Monitor` › **Touch Lock** offers the same at any time. If you change the Mac password in System Settings afterwards, the lock screen says so and asks for the new password; then set the pattern or PIN again under **Touch Lock**.
+
 Confirm the memory plan, expected pool and persistent Data (resumed state 2), correct owner, login window and responsive desktop. Check a saved file after a cold start, touch, [cover and shortcuts](FAQ.en.md#cover-keys), Wi-Fi, sound, charging and any installed companion systems. Use the account supplied with the private seed. Change any shared initial password locally and verify a working administrator before removing an account.
 
 ## Upgrade
