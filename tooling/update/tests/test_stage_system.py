@@ -658,6 +658,44 @@ class StageSystemTest(unittest.TestCase):
         self.assertEqual(sha256_bytes(esp_img.read_bytes()), before)
         self.assertFalse(list((mac / 'private/var/piano').glob('.esp-mount.*')))
 
+    def test_05c_the_boot_partition_is_not_mounted_where_piano_esp_fat_is_installed(self):
+        """W-548: mount_msdos works now. The boot files still go through piano-esp-fat's ordered writes."""
+        mac = self.root / 'mac-no-mount'
+        fat_bin = self._compile_esp_fat_tool(self.root / 'bin-no-mount-tool/piano-esp-fat')
+        esp_img = self._make_4k_esp_image(self.root / 'esp-no-mount-4k.img', size_mib=264)
+        for idx, (rel, body) in enumerate({
+                'EFI/UniXNU/unixnu.toml': (self.esp / 'EFI/UniXNU/unixnu.toml').read_bytes(),
+                'EFI/UniXNU/Update/state.json': b'{"default": {"version": "1.2.1"}, "result": {"ok": true, "text": ""}}'}.items()):
+            f = self.root / f'no-mount-seed-{idx}'
+            f.write_bytes(body)
+            subprocess.run([str(fat_bin), 'put', str(esp_img), str(f), rel], check=True)
+        mac.mkdir()
+        bin_dir = self.root / 'bin-no-mount'
+        bin_dir.mkdir()
+        mounts = self.root / 'mounts'
+        for name, body in {
+                'id': 'echo 0', 'diskutil': 'exit 1', 'sysctl': 'exit 1', 'lockf': 'exit 0', 'logger': 'exit 0',
+                # as a real mount: what it shows then has the boot files
+                'mount_msdos': f'echo "$*" >> "{mounts}"; for last; do :; done; mkdir -p "$last/EFI/UniXNU/Update"',
+                # the tool on a partition that is a file here
+                'esp-fat': f'for a; do shift; [ "$a" = /dev/rdisk977s1 ] && a={esp_img}; set -- "$@" "$a"; done; exec {fat_bin} "$@"',
+        }.items():
+            (bin_dir / name).write_text('#!/bin/sh\n' + body + '\n')
+            (bin_dir / name).chmod(0o755)
+        env = {**os.environ, 'PATH': f'{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin', 'PIANO_USERLAND_ROOT': str(mac),
+               'PIANO_ESP_DEVICE': 'disk977s1', 'PIANO_ESP_FAT': str(bin_dir / 'esp-fat')}
+        res = subprocess.run(['sh', str(TOOL), 'status'], env=env, capture_output=True, text=True)
+        self.assertIn('last update: done', res.stdout, res.stdout + res.stderr)
+        self.assertFalse(mounts.exists(), 'mounted')
+
+        with mock.patch.dict(os.environ, {'PIANO_ESP_FAT': str(fat_bin)}, clear=False), \
+                mock.patch.object(stage_system, '_find_macos_esp_device', return_value=['disk977s1']), \
+                mock.patch.object(stage_system, '_raw_esp_device_path', return_value=str(esp_img)), \
+                mock.patch.object(stage_system, '_mount_esp_nobrowse', return_value=True) as mount:
+            with stage_system.open_hidden_esp() as mnt:
+                self.assertTrue((mnt / 'EFI/UniXNU/unixnu.toml').is_file())
+        mount.assert_not_called()
+
     def test_06_raw_fat32_4k_stage_system_open_hidden_esp_writes_cache_installer_menu_and_passes_fsck(self):
         """W-402: stage_system.open_hidden_esp() falls back to piano-esp-fat when _mount_esp_nobrowse fails,
         enforces real ESP free_bytes, leaves ESP untouched on exception, and commits EFI/UniXNU/Cache/*,

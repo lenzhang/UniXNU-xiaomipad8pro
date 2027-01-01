@@ -1045,7 +1045,7 @@ def relabel_fat32_volume(device_path, new_label='PIANOESP'):
 def _mount_esp_nobrowse(ident, mount_dir):
     """Mount /dev/IDENT privately with -o nobrowse so no external drive icon ever appears on the macOS Desktop.
     Run fsck_msdos -y on the raw slice first: a dirty FAT32 bit left by UEFI boot_slot writes makes a mount refuse.
-    Where the kernel has no FAT driver (27.3.1) this fails and the caller works on the raw partition."""
+    Only for a system without piano-esp-fat (open_hidden_esp); it fails where the kernel has no lifs (up to v1.3.7)."""
     fsck = Path('/sbin/fsck_msdos')
     if fsck.is_file():
         try:
@@ -1197,8 +1197,8 @@ def _replay_raw_esp_changes(fat_tool, raw_dev, mnt, before_files, before_dirs):
 
 @contextmanager
 def open_hidden_esp(esp_root=None, userland_root=''):
-    """Yield a writable ESP root directory mounted privately (-o nobrowse), or backed by sector-aligned
-    piano-esp-fat raw FAT32 staging on macOS 27.3.1 where msdosfs.kext is absent from the Boot KC."""
+    """Yield a writable ESP root directory: piano-esp-fat's raw FAT32 staging (ordered writes) wherever the tool is installed,
+    or the partition mounted privately (-o nobrowse) where it is not. mount_msdos works since W-548, so the order matters."""
     if esp_root is not None:
         yield Path(esp_root)
         return
@@ -1224,7 +1224,7 @@ def open_hidden_esp(esp_root=None, userland_root=''):
         raw_mode = False
         try:
             is_image_file = Path(str(ident)).is_file()
-            if not is_image_file:
+            if fat_tool is None and not is_image_file:
                 mounted = _mount_esp_nobrowse(ident, mnt)
                 if mounted and (mnt / MENU_REL).is_file():
                     yield mnt

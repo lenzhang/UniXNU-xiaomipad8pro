@@ -187,7 +187,9 @@ mount_hidden_esp() {
     esac
     # Under piano-esp-fat's own lock: a repair in the middle of its write would take the new clusters for lost ones.
     [ -x /sbin/fsck_msdos ] && lockf -k /private/var/run/piano-esp-fat.lock /sbin/fsck_msdos -y "$raw_dev" >/dev/null 2>&1 || :
-    if [ ! -f "$blk_dev" ] && mount_msdos -o nobrowse "$blk_dev" "$OWN_ESP_MNT" >/dev/null 2>&1; then
+    # The boot files go through piano-esp-fat (ordered writes, a power cut leaves the old or the new file) wherever it is installed.
+    # Since W-548 mount_msdos works too, through FSKit: only for a system without the tool.
+    if [ -z "$fat_tool" ] && [ ! -f "$blk_dev" ] && mount_msdos -o nobrowse "$blk_dev" "$OWN_ESP_MNT" >/dev/null 2>&1; then
       if [ -d "$OWN_ESP_MNT/EFI/UniXNU" ]; then
         ESP_MNT=$OWN_ESP_MNT
         OWN_ESP_RAW=''
