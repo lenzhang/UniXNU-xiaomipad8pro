@@ -240,6 +240,19 @@ WindowServer end there), and WindowServer then starts over with the panel's high
 NativeGopDisplay say what happened, `piano-panel-rate` puts macOS back to the rate the panel runs, Piano Monitor tells the user. An unverified
 scanout still answers `kIOReturnOffline`.
 
+**A size a rate cannot carry.** A desktop larger than the panel is shrunk by the pipes, which then take more rows a line: the core clock has
+to rise with it. The core runs at 575 MHz at 144 Hz and at 532 MHz at the other rates, so each rate has a tallest desktop (`DpuFlip.h`
+`scaleRows`): 2307 rows at 144 Hz, 2562 at 120 and 60 Hz, 3416 at 90 Hz. Of the sizes offered only 3600×2403 ("More Space", 1800×1202
+points) is above one of them: it needs 598 MHz at 144 Hz. Refused (`res=scale`), each picture is composed by the CPU, about 25 a second (tablet 1,
+2027-01-01).
+
+PianoDpu publishes the numbers as `piano-dpu-scale-rows-<Hz>` while its scaler is on; nobody else has a list of sizes. `piano-panel-rate`
+compares them with the desktop's rows and sets the highest rate up to the one chosen that carries it, here 120 Hz. This is saved by macOS
+at that size, so System Settings shows it and the next start has it. The rate chosen stays in `PreferredRefreshRate` and is set again with a size that
+carries it. Piano Monitor says why the panel runs less. The pen's 120 Hz ([stylus.md](stylus.md)) goes on top of it: a change of the running system
+only. External displays have no part in this. Not offering 144 Hz at that size was the other way: macOS itself multiplies sizes and
+timings, so the driver cannot leave one pair out, and the user would be left at 120 Hz after going back to a smaller size.
+
 **Asleep.** A choice made with the panel off is kept and applied at the wake before the backlight. The wake itself comes back at the rate the
 panel had. At each display-on WindowServer first asks for the mode in force: `IOMobileFramebufferGetDigitalOutMode` is `get_block`
 (selector 0x4f, slot 333) with type 0x41 and 44 bytes, of which it reads the colour id at +4 and the timing id at +8 [binary, 26C91].

@@ -36,7 +36,8 @@ PianoTouch's registry entry carries `PianoPenScan` (writable by root and the con
 **The pen needs 120 Hz or less.** With the panel at 144 Hz the controller sends no type-29 packet at all; back at 120 Hz it does, without
 a restart (#37: CSOT panel, Focus Pen M80p). No command found in Xiaomi's driver sets a pen scan rate, so `piano-panel-rate` runs the panel
 at 120 Hz while a pen is in use and 144 Hz was chosen. The change is for the running system only: macOS keeps the user's rate, which comes
-back when the pen is on its charger or gone, or when the program ends. 60, 90 and 120 Hz stay as they are.
+back when the pen is on its charger or gone, or when the program ends. 60, 90 and 120 Hz stay as they are. A desktop size that 144 Hz
+cannot carry holds it at 120 Hz as well ([dpu-m3.md](dpu-m3.md), "A size a rate cannot carry"): 144 Hz comes back when neither holds.
 Without the panel's numbers for a pen there is no pen: the log says so, `piano-pen status` shows `numbers MISSING`, and Piano Monitor says it in the row "Stylus". **So it was on every tablet installed from our packages up to v1.3.6**: the published driver had no numbers and nothing delivered them. The driver takes the pen's Bluetooth reports from its start on, so its side buttons are never keys.
 
 Taken from the OnePlus Pad 2 Pro port (`yzddmr6/onepluspad-2pro-macos`), which has the events, the arbitration and the session; its
@@ -62,7 +63,7 @@ In this order; stop at the first line that fails.
 | Log | `calibration: this tablet's own numbers taken (... panel): fingers and pen` | `fingers` only: this Android's file has no numbers for the pen; no line: see [touch.md](touch.md) §7 |
 | No USB cable, the pen on the edge; Piano Monitor, Touch & Keyboard, "Stylus", "Pair" ([piano-pen-pair](../../tooling/native/piano-pen-pair/README.md)) | the row says "Connected"; lifted: `bluetooth connected`, `scan on`; the log has `pen: scan on taken` | the row names the step; `piano-pen-pair status` shows it from a shell |
 | Hover, then tap the same corner with a finger and the pen | both in the same corner | mirrored: the orientation rule above is wrong for this panel |
-| 144 Hz chosen, then lift the pen | after about a second the panel runs 120 Hz and the pen writes; on the charger again: 144 Hz, and no change while it lies there | `piano-panel-rate` is not running, or `Docked` in PianoPenCharger is wrong |
+| 144 Hz chosen, then lift the pen | after about a second the panel runs 120 Hz and the pen writes; on the charger again: 144 Hz, and no change while it lies there | `piano-panel-rate` is not running, or `Docked` in PianoPenCharger is wrong. At "More Space" it stays at 120 Hz with the pen put away: that is the size's |
 | Lean the pen right, then towards you, in a drawing app | the brush leans with it, in all four rotations | exchanged axes: the tilt rule above is wrong |
 | Press lightly, then hard | a thin, then a thick line | `penframes` counts but no press: no force report arrives |
 | Write with the hand on the glass | no touch, no scroll | note whether the finger frames go on during the pen's |

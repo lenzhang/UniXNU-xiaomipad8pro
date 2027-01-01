@@ -902,7 +902,7 @@ mode = "0644"
 
 [[unit]]
 name = "piano-panel-rate"
-about = "the built-in panel's refresh rate where macOS has no choice of the user's: WindowServer starts every new combination of displays at the panel's highest rate (144 Hz), this agent starts it at 120 Hz or at the rate the panel had when a display came or went, once per combination; a rate picked in System Settings stays, one the panel refused goes back to the rate it runs; 144 Hz is 120 Hz while the Focus Pen is in use, for the running system only (from the sister tablet port, tooling/native/piano-panel-rate/UPSTREAM)"
+about = "the built-in panel's refresh rate where macOS has no choice of the user's: WindowServer starts every new combination of displays at the panel's highest rate (144 Hz), this agent starts it at 120 Hz or at the rate the panel had when a display came or went, once per combination; a rate picked in System Settings stays, one the panel refused goes back to the rate it runs; 144 Hz is 120 Hz while the Focus Pen is in use, for the running system only, and at a desktop size the display core cannot scale 144 times a second (from the sister tablet port, tooling/native/piano-panel-rate/UPSTREAM)"
 default_on = true
 
 [[unit.file]]

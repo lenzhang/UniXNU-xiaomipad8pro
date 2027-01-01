@@ -46,6 +46,7 @@ vblank, the same behaviour at a rate change. What differs:
 - The pointer stays on DMA4 in panel coordinates, its picture scaled in software as on a native desktop.
 - The first frame after a packed one clears the boot framebuffer: a revert reads it in the panel's own rows.
 - The core clock and the MM0 vote are checked for the source before any register is written. A refusal is `dpu-scale`.
+  The clock refuses 3600×2403 at 144 Hz, so the panel runs 120 Hz at that size ([dpu-m3.md](dpu-m3.md), "A size a rate cannot carry").
 - After the flip that changes the size, the scaler words are read back. A difference turns the scaler off for this boot.
 
 Host tested, tablet pending.
