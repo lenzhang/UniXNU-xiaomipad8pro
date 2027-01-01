@@ -138,7 +138,7 @@ struct PianoPanelView: View {
         }
         torch
       }
-      settings
+      ways
     }
   }
 
@@ -184,24 +184,33 @@ struct PianoPanelView: View {
     .pianoCard(on: on).opacity(store.torchAvailable || store.torchProblem != nil ? 1 : 0.5)
   }
 
-  private var settings: some View {
-    Button { store.openSettings(store.newVersion == nil ? nil : .help) } label: {
-      HStack(spacing: 10) {
-        Image(systemName: "gearshape.fill").font(.system(size: 19))
-        Text(PianoL10n.s(en: "All Settings", zh: "所有设置")).font(.system(size: 17, weight: .semibold)).fixedSize()
-        Spacer(minLength: 8)
-        if let version = store.newVersion {
-          Circle().fill(.red).frame(width: 10, height: 10)
-          Text(PianoL10n.s(en: "New version \(version)", zh: "有新版本 \(version)")).font(.system(size: 14, weight: .medium)).lineLimit(1)
-        } else {
-          Text(PianoL10n.s(en: "Touch lock, systems, updates…", zh: "触控锁屏、启动系统、更新…")).font(.system(size: 14)).foregroundStyle(.secondary).lineLimit(1)
+  /// The last row: everything else, and the way to tell us that something is wrong.
+  private var ways: some View {
+    HStack(spacing: 12) {
+      way("panel.settings", "gearshape.fill", PianoL10n.s(en: "All Settings", zh: "所有设置"),
+          store.newVersion.map { PianoL10n.s(en: "New version \($0)", zh: "有新版本 \($0)") } ?? PianoL10n.s(en: "Touch, lock screen, updates…", zh: "触控、锁屏、更新…"),
+          new: store.newVersion != nil) { store.openSettings(store.newVersion == nil ? nil : .help) }
+      way("panel.feedback", "exclamationmark.bubble.fill", PianoL10n.s(en: "Report a Problem", zh: "反馈问题"),
+          PianoL10n.s(en: "Tell us what went wrong", zh: "哪里不对，告诉我们")) { store.openFeedback() }
+    }
+  }
+
+  private func way(_ id: String, _ symbol: String, _ title: String, _ note: String, new: Bool = false, act: @escaping () -> Void) -> some View {
+    Button(action: act) {
+      HStack(spacing: 11) {
+        Image(systemName: symbol).font(.system(size: 19)).frame(width: 26)
+          .overlay(alignment: .topTrailing) { if new { Circle().fill(.red).frame(width: 10, height: 10).offset(x: 4, y: -3) } }
+        VStack(alignment: .leading, spacing: 1) {
+          Text(title).font(.system(size: 16.5, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
+          Text(note).font(.system(size: 14, weight: new ? .medium : .regular)).foregroundStyle(new ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+            .lineLimit(1).minimumScaleFactor(0.8)
         }
-        Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold)).foregroundStyle(.tertiary)
+        Spacer(minLength: 0)
       }
-      .padding(.horizontal, 18).frame(maxWidth: .infinity, minHeight: 64).pianoCard()
+      .padding(.horizontal, 16).frame(maxWidth: .infinity, minHeight: 64).pianoCard()
     }
     .buttonStyle(PianoPressStyle(radius: 22))
-    .accessibilityIdentifier("panel.settings")
+    .accessibilityIdentifier(id)
   }
 
   // MARK: The choices of one tile
