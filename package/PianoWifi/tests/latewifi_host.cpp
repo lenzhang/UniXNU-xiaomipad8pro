@@ -242,6 +242,7 @@ static void IOLockUnlock(IOLock *) {}
 static WifiRestart gRestart;
 static uint32_t gRestartRun, gRestarts, gRestartsWake, gRestartsCrash, gRestartsFail;
 static uint64_t gRestartBegan;
+static uint32_t gRejoinScanCause;
 static const char *gRestartWhy = "";
 static WifiScanRecovery gBgScanRecovery;
 static WifiUserControl gUserControl;
@@ -484,6 +485,7 @@ static void begin()
   gSta = {};
   gRestart = WifiRestart{};
   gRestartRun = gRestarts = gRestartsWake = gRestartsCrash = gRestartsFail = 0;
+  gRejoinScanCause = 0;
   gRestartWake = gMsixWake = pianoirq::Waiter{};
   gSleepWatch = SleepWatch{};
   gMsiReceiver = MsiReceiver{};
@@ -854,6 +856,21 @@ static void toggleDuringBluetooth()
   machine.btEnHigh = false;
   piano_wcn_rails_put_checked(&bluetooth, PIANO_WCN_BT | PIANO_WCN_RELEASE, wcnReleaseSafe);
   CHECK(railsUp() && machine.railCuts == 0);
+}
+
+// W-020: level 6 looks for the access point after a wake, so level 7 does not scan again for an end before the sleep. Every other
+// restart keeps the cause.
+static void wakeDropsRejoinScan()
+{
+  gRejoinScanCause = 3;
+  pass(5, true);
+  CHECK(restart() >= 1000 && gRejoinScanCause == 3);
+  pass(8, false);
+  gPass.opened = true;
+  systemSleep();
+  at(clockMs + 20000, systemWake);
+  restart();
+  CHECK(gPass.woke && gRejoinScanCause == 0);
 }
 
 static void sleepDuringBackoff()
@@ -1240,6 +1257,7 @@ int main()
     {"level 2 failed with both pins low: the owner bit goes", ownerDroppedWhenOff},
     {"OFF and ON during Bluetooth", toggleDuringBluetooth},
     {"sleep and wake during a back-off, Personal and Enterprise", sleepDuringBackoff},
+    {"a wake drops the scan of a rejoin", wakeDropsRejoinScan},
     {"a new join during a back-off", joinDuringBackoff},
     {"an idle scan engine that stays stuck", idleScanStuck},
     {"a normal end, no profile, a shutdown", normalEnds},

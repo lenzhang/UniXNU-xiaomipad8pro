@@ -95,6 +95,37 @@ Also new with the address: the DHCP lease (the client identifier is the address)
 source 1 … shared constant 0`, `ifconfig en0` not `02:50:49:41:4e:01`, and no `KEY LOST` line while another tablet is on the
 same network.
 
+## Wi-Fi after a wake (`W-020`, 2027-01-01, host-tested only)
+
+Every sleep powers the radio down and every wake starts it from nothing. The time from the restart (about 20 ms after the kernel's wake) to
+the open port was 6.4-7.4 s in November, with a scan of every channel. Since the scan of the last channel alone it is 3,868 ms (**measured**
+once: tablet 2, 2026-12-28, pipeline run `pad2-c0aea2550`, gate `r94`). Where that went, and what a wake does now:
+
+| Step | Measured | Of it | Now (**inferred** until the tablet row ran) |
+|---|---|---|---|
+| Rails, WLAN_EN, PCIe link | 349 ms | 150 ms WLAN_EN held low | the time it was low in the park counts; PERST# keeps its 100 ms |
+| MHI, `amss20.bin` into the chip | 603 ms | 29 ms read and copied, 363 ms the chip fetches it | unchanged: the time is the chip's |
+| QMI, memory, board data, microcode | 557 ms | 447 ms the saved calibration (4 MiB) copied byte by byte into write-combined memory | one `memcpy` |
+| Hardware mode, parameters, channel list, device, rings | 774 ms | 150 ms pace, 100 ms and 300 ms settle times | none of the three waits; the transport's credits order the commands |
+| Scan of the last channel | 188 ms | waits for a beacon | unchanged; an access point not heard there still gets the scan of every channel |
+| Our own join, cut short | 574 ms | a second scan, because an earlier association had ended by the access point; `airportd` left and asked again meanwhile | no second scan after a wake |
+| Join: parameters, peer, 17 queues, start | 622 ms | 27 commands 20 ms apart | no pause between them |
+| Authentication, association, keys | 201 ms | | unchanged |
+
+The sum without them is about 1.8 s (**inferred**). The address (DHCP) is macOS's and was not timed. All changes but the copy and the
+WLAN_EN count apply to a pass that follows a sleep (`gPass.woke`), so the first start keeps its waits. `airportd` acts about 490 ms after the driver
+says it is available; our join should be done by then. Whether `airportd` then leaves the finished link alone is **not known**: the tablet
+row prints it.
+
+**Why the firmware is not kept in the chip.** Linux 6.18 (`ath12k/core.c` `ath12k_core_continue_suspend_resume`, `supports_suspend` for
+WCN7850; our port sets it for WCN7860) keeps it (WoW, MHI M3) only while the interface is up, which needs Wake-on-WLAN set up. Without that
+mac80211 stops the interface first, and `ath12k_core_suspend_late` powers the chip down and `resume_early` loads the firmware again: what we
+do. Keeping it means a chip that hears beacons all night and a PCIe controller that may not be simply off, while the kernel asks for the
+deepest sleep only with PCIe off (`W-522`). No source gives the milliwatts for this chip. A first try to keep it (`1414097e5`) was taken out
+after a sleep that did not come back; its cause was never proven.
+
+Tablet row: `sudo bash tooling/native/piano-wifi-wake.sh` (one sleep of 20 s, about a minute).
+
 ## B4 driver audit (2026-11-28)
 
 The level 8 worker owns the WCN7860, the PCIe link and DMA throughout a physical transition. System sleep with

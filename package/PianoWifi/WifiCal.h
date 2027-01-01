@@ -33,8 +33,7 @@ struct WifiCalDb {
 inline bool wifiCalRestore(WifiCalDb &db, const void *saved, uint32_t bytes)
 {
   if (!db.va || !db.bytes || !saved || bytes < db.bytes) return false;
-  const auto *src = static_cast<const uint8_t *>(saved);
-  for (uint32_t i = 0; i < db.bytes; ++i) db.va[i] = src[i];
+  __builtin_memcpy(db.va, saved, db.bytes);   // the window is write-combined: this step took 447 ms of a wake with byte stores (W-020)
   return true;
 }
 

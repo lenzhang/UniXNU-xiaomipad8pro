@@ -302,6 +302,41 @@ static void checkVotesOnlyAdd(const Model &m, const uint16_t before[kRailCount])
   }
 }
 
+// W-020: the time WLAN_EN was already low since this driver's own power-down counts towards its 150 ms; the PMU's time never shrinks.
+static void testWlanEnHold()
+{
+  const uint32_t io = kPins[kPinWlanEn].gpio * kTlmmStride + 4;
+  const struct { bool powerDown; uint64_t lowMs; bool raised; uint64_t least, most; } cases[] = {
+      {false, 0, false, 150, 160},       // the first start: the whole hold
+      {true, 40, false, 150, 160},       // off and on at once: the rest of it
+      {true, 430, false, 430, 440},      // a wake: low since the park
+      {true, 430, true, 150, 160},       // somebody raised the pad meanwhile: the whole hold again
+  };
+  for (const auto &c : cases) {
+    Model m;
+    const Hw hw = hwOf(m);
+    PowerState p;
+    fillState(p);
+    if (c.powerDown) safeOff(hw, p, Options{});
+    uint64_t lowSince = m.ms;
+    m.ms += c.lowMs;
+    if (c.raised) {
+      hw.write(hw.ctx, kWinTlmm, io, 3, "raised");
+      lowSince = m.ms;
+    }
+    const size_t from = m.writes.size();
+    CHECK(powerUp(p, hw, Options{}) == kErrNone);
+    uint64_t high = 0;
+    for (size_t i = from; i < m.writes.size(); ++i)
+      if (m.writes[i].win == kWinTlmm && m.writes[i].off == io && m.writes[i].value == 2) high = m.writes[i].ms;
+    CHECK(high && high - lowSince >= c.least && high - lowSince <= c.most);
+    CHECK(m.ms - high >= kPmuPowerUpMs);
+    CHECK(p.wlanEnLowMs == 0);   // high: the next power-down starts the count
+    LinkState l;
+    CHECK(linkUp(l, p, hw, Options{}) == kErrNone && l.perstLowMs >= 100);   // PERST#'s own 100 ms stand
+  }
+}
+
 // ----------------------------------------------------------------------------------------------------------------- level 2
 static void testPowerUp()
 {
@@ -1904,6 +1939,7 @@ static void testContextsAtReady()
 int main()
 {
   testPowerUp();
+  testWlanEnHold();
   testPowerFaults();
   testLink();
   testGdscPowerUpComplete();

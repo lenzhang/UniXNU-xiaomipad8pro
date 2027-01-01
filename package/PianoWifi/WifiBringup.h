@@ -141,6 +141,7 @@ struct PowerState {
   RailVote rails[kRailCount];
   uint32_t wlanEnCfg = 0, wlanEnIo = 0, perstCfg = 0, perstIo = 0, clkreqCfg = 0, clkreqIo = 0, swCtrlIo = 0;
   uint64_t perstAssertedMs = 0;
+  uint64_t wlanEnLowMs = 0;             // when safeOff took WLAN_EN low (0: not by this driver)
   unsigned voted = 0, kept = 0;
   int step = 0, error = 0;
 };
@@ -395,6 +396,7 @@ inline void safeOff(const Hw &hw, PowerState &p, const Options &opt)
   setPin(hw, kPins[kPinPerst].gpio, pinConfig(-1, 0, 2, true), 0, "PERST# asserted (safe state)");
   hw.msleep(hw.ctx, kPerstDelayMs);
   setPin(hw, kPins[kPinWlanEn].gpio, pinConfig(-1, 0, 2, true), 0, "WLAN_EN low (safe state)");
+  p.wlanEnLowMs = hw.now_ms(hw.ctx);
   if (!opt.release || !hw.vrm) return;
   for (unsigned i = 0; i < kVotedRails; ++i) {
     RailVote &r = p.rails[i];
@@ -749,11 +751,14 @@ inline int powerUp(PowerState &p, const Hw &hw, const Options &opt)
   if (opt.stopAfter == kStepPerst) return p.error = kErrStopped, kErrStopped;
 
   // WLAN_EN: low long enough for an earlier start to have stopped, then high, then the PMU's power-up time. SW_CTRL is the chip's
-  // answer; it is reported, not required (no boot has shown yet what it reads on piano).
+  // answer; it is reported, not required (no boot has shown yet what it reads on piano). The time it was low since this driver's
+  // own power-down counts (W-020: a wake finds it low since the park); a pad that is not low now starts the whole hold.
   announce(hw, kStepWlanEn, "WLAN_EN low, then high; the PMU's power-up time; SW_CTRL read");
   const uint32_t wlanEn = kPins[kPinWlanEn].gpio * kTlmmStride;
+  const uint64_t lowFor = p.wlanEnLowMs && wifiOffPins(hw) ? hw.now_ms(hw.ctx) - p.wlanEnLowMs : 0;
+  p.wlanEnLowMs = 0;
   setPin(hw, kPins[kPinWlanEn].gpio, pinConfig(-1, 0, 2, true), 0, "WLAN_EN low");
-  hw.msleep(hw.ctx, opt.wlanEnLowMs);
+  if (lowFor < opt.wlanEnLowMs) hw.msleep(hw.ctx, opt.wlanEnLowMs - unsigned(lowFor));
   // Apply Android's wlan_en_active bias and drive before the rising edge. The output latch is already low.
   const uint32_t active = pinConfig(1, 0, 16, true);
   wr(hw, kWinTlmm, wlanEn, active, "WLAN_EN active pad");

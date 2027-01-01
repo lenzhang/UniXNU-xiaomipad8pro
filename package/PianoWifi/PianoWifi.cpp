@@ -3910,6 +3910,9 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   options.regWaitMs = gArgs.l6regwait;
   options.paceMs = gArgs.l6pace;
   options.holdMs = gArgs.l6hold;
+  // W-020: on a wake the commands follow one another as the transport's credits allow, as the chip's Linux driver sends them. The
+  // waits between them only name the last command before a death in a log, and the first start keeps them.
+  if (gPass.woke) options.paceMs = options.settleMs = options.ringSettleMs = 0;
   options.sbs = gArgs.sbs;
   options.htt = gHttPlanned ? &htt : nullptr;
   // Level 7 joins on this level's virtual device: the ladder keeps it after the last scan and hands its transport over. A
@@ -9322,6 +9325,7 @@ int level7(IOService *owner)
   o.holdMs = gArgs.l7hold;
   o.rescans = gArgs.l7scans;
   o.scanWaitMs = gArgs.scanWaitMs;
+  if (gPass.woke) o.paceMs = 0;   // W-020: as level 6's
   auto &env = gTransport->joinEnv;
   renew(env);
   env.ownMac = gLink.vdevMac;
@@ -11043,6 +11047,9 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
     ++gRestartsWake;
     gRestart.fresh();   // a wake and the user's power on are a fresh start: the back-off begins again
     gRestartWhy = userRestart ? "Wi-Fi user power on" : "the wake from a system sleep";
+    // W-020: level 6 looks for the access point on this pass (its channel, else every channel). A second scan in level 7, for an
+    // association that ended before the sleep, kept our join unfinished until airportd replaced it.
+    if (woke) gRejoinScanCause = 0;
     // airportd owns managed rejoin and policy. For Personal and open
     // a wake re-opens the retained menu profile's generation, so the new pass
     // joins by itself instead of idling until airportd issues a fresh SET20

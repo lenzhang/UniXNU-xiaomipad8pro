@@ -2934,6 +2934,37 @@ static void testWakeScan()
   CHECK(scanFinishRefresh(list, false, nullptr, keep, false, kBssRetentionNs + 3) == 0 && list.count == 2);
 }
 
+// W-020: a wake's level 6 without its own waits sends the same commands in the same order, and hears the target.
+static void testWakeWithoutWaits()
+{
+  std::vector<uint32_t> order[2];
+  uint64_t took[2] = {};
+  for (unsigned quick = 0; quick < 2; ++quick) {
+    Host h;
+    CHECK(h.start());
+    LinkOptions options;
+    options.handOff = true;
+    options.pre = kPreDefault;
+    options.scanTimeNs = []() -> uint64_t { return 42; };
+    options.wakeScan.freq = 2437;
+    const uint8_t ap[] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    std::memcpy(options.wakeScan.bssid, ap, sizeof ap);
+    const char name[] = "piano-test";
+    options.wakeScan.ssidLength = sizeof name - 1;
+    std::memcpy(options.wakeScan.ssid, name, sizeof name - 1);
+    if (quick) options.paceMs = options.settleMs = options.ringSettleMs = 0;
+    h.begin(options);
+    h.firmware.sendReady();
+    const uint64_t from = h.now;
+    CHECK(h.run(1200) == kLinkHandOff);
+    took[quick] = h.now - from;
+    order[quick] = h.firmware.commandOrder;
+    CHECK(h.firmware.wakeScansSeen == 1 && h.firmware.scansSeen == 1 && h.link.scan.count == 1);
+  }
+  CHECK(!order[0].empty() && order[0] == order[1]);
+  CHECK(took[0] >= took[1] + 400 && took[1] <= 300);
+}
+
 static void testAwdlWmiPrimitives()
 {
   // en0's device create (vdev 0, type STA, subtype NONE).
@@ -3037,6 +3068,7 @@ int main()
   testScanAddRenameAndHidden();
   testHeNestedCapsAndResend();
   testWakeScan();
+  testWakeWithoutWaits();
   testAwdlWmiPrimitives();
   std::printf(failures ? "wmi_host: %d check(s) failed\n" : "wmi_host: all passed\n", failures);
   return failures ? 1 : 0;

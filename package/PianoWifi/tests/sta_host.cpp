@@ -975,6 +975,16 @@ static void testJoinWpa2()
                      kWmiCmdPeerDelete, kWmiCmdVdevStop})
     want.push_back(c);
   CHECK(m.commands == want);
+  {   // W-020: a wake's join without the pause between commands: the same ones in the same order
+    Model quick;
+    quick.networks();
+    quick.deauthAfterUpMs = 1500;
+    quick.notSendTurns = 1;
+    StaOptions o = fastOptions();
+    o.paceMs = 0;
+    quick.begin(o);
+    CHECK(quick.run() == kStaDone && quick.sta.error == kStaErrNone && quick.commands == want);
+  }
   // the parameters: 802.3 both ways, two streams, wake on receive, wake on every transmit, no PS-Poll limit, power save off
   CHECK(m.vdevParams.size() == 3 && m.vdevParams[0] == std::make_pair(kWmiVdevParamTxEncapType, kWmiTxRxEthernet));
   CHECK(m.vdevParams[1] == std::make_pair(kWmiVdevParamRxDecapType, kWmiTxRxEthernet));
