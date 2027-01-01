@@ -5,6 +5,7 @@
 #import <IOKit/ps/IOPowerSources.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ServiceManagement/ServiceManagement.h>
+#import "BarPlace.h"
 #import "PianoPanel.h"
 #import "Controls.h"
 #import "MenuBarRenderer.h"
@@ -43,6 +44,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     NSString *_lastBarSignature;
     CALayer *_barContentLayer;
     ErhaiBarLayerState _barState;
+    PianoBarPlace _barPlace;
+    uint64_t _barMovedTick;      // when its width or what macOS shows of it changed last; 0: not since the start, a lock or sleep
     NSAppearanceName _lastAppearanceName;
     NSStatusBarButton *_observedButton;
 
@@ -106,6 +109,10 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(onScreenParametersChange:)
                                                  name:NSApplicationDidChangeScreenParametersNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onOcclusionChange:)
+                                                 name:NSWindowDidChangeOcclusionStateNotification
                                                object:nil];
 
     // MonitorModel owns the only clock, including its pause on lock, sleep and session changes.
@@ -235,7 +242,42 @@ static NSString *barWidths(id<PianoPanelServices> services, ErhaiPrefs prefs) {
     return [services barWidthsWithClock:prefs.flags[PianoBarClock] gpu:prefs.flags[PianoBarGPU] skin:prefs.flags[PianoBarSkin]];
 }
 
-// The readings that have room beside macOS's Dynamic Island; what it covers macOS hides, and then the whole item. The island is on
+// macOS needs a moment to place the item anew after a change; until then its window tells the old place.
+static const uint64_t kBarSettleNs = NSEC_PER_SEC;
+
+- (void)barMoved {
+    _barMovedTick = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)kBarSettleNs + NSEC_PER_MSEC * 50), dispatch_get_main_queue(), ^{
+        ErhaiStatusApp *strongSelf = weakSelf;
+        if (strongSelf && ![strongSelf isSuspended]) [strongSelf updateStatusBarImage];
+    });
+}
+
+- (void)onOcclusionChange:(NSNotification *)notification {
+    if (notification.object && notification.object == self.statusItem.button.window) [self barMoved];
+}
+
+// Whether macOS keeps the item behind "«". Of what AppKit tells only the occlusion state says so: isVisible stays YES and the frame may
+// stay the old one. The state is also lost under another window or without a menu bar, which is no lack of room.
+static BOOL barItemPutAway(NSWindow *window, CGDirectDisplayID display) {
+    if (!window || (window.occlusionState & NSWindowOcclusionStateVisible)) return NO;
+    if (NSApp.currentSystemPresentationOptions & (NSApplicationPresentationHideMenuBar | NSApplicationPresentationAutoHideMenuBar |
+                                                  NSApplicationPresentationFullScreen)) return NO;
+    const CGRect screen = CGDisplayBounds(display);
+    BOOL menuBar = NO;
+    NSArray<NSDictionary *> *shown = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
+    for (NSDictionary *each in shown) {
+        CGRect frame;
+        if ([each[(id)kCGWindowNumber] integerValue] == window.windowNumber) return NO;   // covered
+        if ([each[(id)kCGWindowLayer] intValue] != CGWindowLevelForKey(kCGMainMenuWindowLevelKey) ||
+            !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)each[(id)kCGWindowBounds], &frame)) continue;
+        if (CGPointEqualToPoint(frame.origin, screen.origin) && CGRectGetWidth(frame) == CGRectGetWidth(screen)) menuBar = YES;
+    }
+    return menuBar;
+}
+
+// The readings that have room beside macOS's Dynamic Island; what does not fit macOS hides, and then the whole item. The island is on
 // the built-in screen only, and the item has one width for all screens.
 - (ErhaiPrefs)barPrefs {
     ErhaiPrefs prefs = _store.prefs;
@@ -244,10 +286,15 @@ static NSString *barWidths(id<PianoPanelServices> services, ErhaiPrefs prefs) {
         NSNumber *number = screen.deviceDescription[@"NSScreenNumber"];
         if (!number || !CGDisplayIsBuiltin(number.unsignedIntValue)) continue;
         NSWindow *window = self.statusItem.button.window;
-        CGFloat right = window.screen == screen ? NSMaxX(window.frame) - NSMinX(screen.frame) : 0.0;
+        CGFloat right = 0.0, putAway = 0.0;
+        if (_barMovedTick && (!window.screen || window.screen == screen) &&
+            clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - _barMovedTick >= kBarSettleNs) {
+            if (barItemPutAway(window, number.unsignedIntValue)) putAway = self.statusItem.length + kPianoBarPadding;
+            else if (window.screen && (window.occlusionState & NSWindowOcclusionStateVisible)) right = NSMaxX(window.frame) - NSMinX(screen.frame);
+        }
         id<PianoPanelServices> services = self.services;
         return [_barRenderer fitPrefs:prefs power:_samples.power
-                                 room:piano_island_bar_room(NSWidth(screen.frame), NSHeight(screen.frame), right)
+                                 room:piano_bar_room(&_barPlace, NSWidth(screen.frame), NSHeight(screen.frame), right, putAway)
                           pianoWidths:^NSString *(ErhaiPrefs p) { return barWidths(services, p); }];
     }
     return prefs;
@@ -291,6 +338,7 @@ static NSString *barWidths(id<PianoPanelServices> services, ErhaiPrefs prefs) {
 
     if (erhai_bar_commit_needs_resize(&_barState, newWidth, scale)) {
         self.statusItem.length = newWidth;
+        [self barMoved];
     }
 
     [CATransaction begin];
@@ -377,10 +425,13 @@ static NSString *barWidths(id<PianoPanelServices> services, ErhaiPrefs prefs) {
 - (void)sampleTick {
     if ([self isSuspended]) {
         [self detachLimitedPowerSource];
+        piano_bar_forget(&_barPlace);
+        _barMovedTick = 0;
         if (self.popover.shown) [self.popover performClose:nil];
         return;
     }
     [self attachLimitedPowerSource];
+    if (!_barMovedTick) [self barMoved];
     if (self.services.watching) [self sampleAll];
     else [self sampleForBar];
     [self updateStatusBarImage];

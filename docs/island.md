@@ -65,13 +65,18 @@ Readings of the menu bar item at the widths macOS 27.3 gives (host, both languag
 
 | Scaling, landscape | Room | What shows beside the gauge |
 |---|---|---|
-| Default, 1600 x 1068 | 260 to 290 | CPU load, temperature, network, power |
-| More Space, 1800 x 1202 | 381 | the same and memory |
-| Larger Text, 1280 x 854 | 199 | CPU load, temperature, power |
-| portrait | 0 to 24 | the gauge alone |
+| Default, 1600 x 1068 | 244 to 317 | CPU load, temperature, power; network too from 258 |
+| More Space, 1800 x 1202 | 365 | the same and memory |
+| Larger Text, 1280 x 854 | 183 | CPU load, temperature, power |
+| portrait | 0 to 8 | the gauge alone |
 
-The room is taken from the item's own place once it is known. The right edge measured was 1180 in Chinese; 1150 is assumed for
-English (I).
+The room is taken from the item's own place once it is known. The right edge measured was 1180 and 1223 in Chinese; 1150 is assumed for
+English (I). macOS makes the item's window 16 points wider than the length the app asks for (M), and the room is less by that.
+
+When macOS has put the item behind "«" all the same, the item leaves out one reading after the other, about one a second, until macOS
+shows it. It gets wider when other menu bar items make room, on another screen size, and for one new try after the screen was locked or
+asleep. The rule, and why it does not swing between two widths, is in `tooling/native/piano-monitor-app/Panel/BarPlace.h` (W-583).
+An item behind "«" has lost only `NSWindowOcclusionStateVisible`: `isVisible` stays true and its window's frame can stay the old one (measured on macOS 27.2).
 
 ## 4. The black strip in full screen
 

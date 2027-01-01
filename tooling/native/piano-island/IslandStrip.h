@@ -42,14 +42,4 @@ static inline double piano_island_below(double as_before, double gap, double wid
   return piano_island_shown() ? fmax(as_before, piano_island_strip(width, height) + gap) : as_before;
 }
 
-// The room for our menu bar item between the island, as wide as it gets with something playing, and macOS's own items on the right.
-// ITEM_RIGHT: the item's right edge, from the screen's left one, or 0 while it is not known. Our item's width does not move that edge.
-static inline double piano_island_bar_room(double width, double height, double item_right)
-{
-  const double start = width / 2.0 + piano_island_scaled(73.5, width, height) + 16.0;
-  // Battery, Wi-Fi, control centre and clock take 300 points at the least; 420 were measured in Chinese, and an English clock is longer.
-  const double right = item_right > start && item_right <= width ? fmin(item_right, width - 300.0) : width - 450.0;
-  return fmax(0.0, right - start);
-}
-
 #endif
