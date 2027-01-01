@@ -23,17 +23,20 @@ void audio_dc_init(AudioDcBlocker *d)
     for (unsigned i = 0; i < AUDIO_MAX_CHANNELS; ++i) {d->x1[i] = 0; d->y1[i] = 0;}
 }
 
+/* One sample, not limited to 16 bits: a high-pass turns a loud master's flat tops into peaks up to twice full scale. */
+static int64_t dc_step(AudioDcBlocker *d, unsigned c, int32_t x)
+{
+    const int64_t acc = (int64_t)(x - d->x1[c]) * 32768 + ((d->y1[c] * DC_POLE) >> 15);   /* a product: no shift of a negative */
+    d->x1[c] = x;
+    d->y1[c] = acc;
+    return (acc + (1 << 14)) >> 15;
+}
+
 void audio_dc_run(AudioDcBlocker *d, int16_t *frames, uint32_t count, unsigned channels)
 {
     if (channels > AUDIO_MAX_CHANNELS) return;
     for (uint32_t i = 0; i < count; ++i)
-        for (unsigned c = 0; c < channels; ++c) {
-            const int32_t x = frames[i * channels + c];
-            const int64_t acc = (int64_t)(x - d->x1[c]) * 32768 + ((d->y1[c] * DC_POLE) >> 15);   /* a product: no shift of a negative */
-            d->x1[c] = x;
-            d->y1[c] = acc;
-            frames[i * channels + c] = sat16((acc + (1 << 14)) >> 15);
-        }
+        for (unsigned c = 0; c < channels; ++c) frames[i * channels + c] = sat16(dc_step(d, c, frames[i * channels + c]));
 }
 
 int audio_chain_init(AudioChain *c, unsigned channels)
@@ -73,15 +76,15 @@ int audio_chain_silent(const AudioChain *c) {return c->fade_pos == 0 && c->fade 
 
 void audio_chain_run(AudioChain *c, int16_t *frames, uint32_t count)
 {
-    audio_dc_run(&c->dc, frames, count, c->channels);
     for (uint32_t i = 0; i < count; ++i) {
         for (unsigned ch = 0; ch < c->channels; ++ch) {
             /* Round both signs to the nearest PCM step before the fade and safety clamp. */
             /* Live gain tops out at the symmetric ceiling. Map the extra negative code to that endpoint
              * so rounding -32768 never drives this path one step into the safety clamp. */
-            int32_t sample = frames[i * c->channels + ch];
+            int64_t sample = dc_step(&c->dc, ch, frames[i * c->channels + ch]);
             if (sample == INT16_MIN && c->gain_q15 == c->ceiling) sample = -AUDIO_Q15_ONE;
-            const int32_t product = sample * c->gain_q15;
+            /* The only limit is the ceiling below: what the DC blocker adds to a peak is cut there, after the volume, and counted. */
+            const int64_t product = sample * c->gain_q15;
             const int32_t half = AUDIO_Q15_ONE / 2;
             int64_t s = (product + (product < 0 ? -half : half)) / AUDIO_Q15_ONE;
             s = s * (int64_t)c->fade_pos / (int64_t)c->fade_frames;

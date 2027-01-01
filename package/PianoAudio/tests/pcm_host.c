@@ -81,6 +81,26 @@ static void testChain(void)
     int16_t full[] = {32767, -32768, 0, -32767};
     audio_chain_run(&c, full, 1);
     CHECK(full[0] == c.ceiling && full[1] == -c.ceiling && !full[2] && full[3] == -c.ceiling && !c.clamped);
+    // a loud master's flat tops leave the DC blocker above full scale: at a low volume they pass whole, at full volume the ceiling
+    // cuts them and counts
+    for (int loud = 0; loud < 2; ++loud) {
+        audio_chain_init(&c, 1);
+        audio_chain_set_ceiling(&c, AUDIO_CEILING_MAX);
+        audio_chain_set_gain(&c, loud ? AUDIO_CEILING_MAX : 8000);
+        c.fade_pos = c.fade_frames;
+        double x1 = 0, y = 0, worst = 0, top = 0;
+        for (uint32_t i = 0; i < 48000; ++i) {
+            buf[i] = (i / 400) & 1 ? 32767 : -32767;   // 60 Hz square
+            y = buf[i] - x1 + y * 32604 / 32768.0;
+            x1 = buf[i];
+            const double want = y * c.gain_q15 / 32767;
+            int16_t out = buf[i];
+            audio_chain_run(&c, &out, 1);
+            if (fabs(want) > top) top = fabs(want);
+            if (!loud && fabs(out - want) > worst) worst = fabs(out - want);
+        }
+        CHECK(top > 1.5 * c.gain_q15 && (loud ? c.clamped > 10000 : !c.clamped && worst < 1.6));
+    }
     // whatever comes in, nothing above the ceiling goes out (random full-scale noise, one second, at every ceiling tried)
     const int32_t ceilings[4] = {AUDIO_CEILING_TEST, 12000, AUDIO_CEILING_MAX, 99999};
     uint32_t seed = 12345;

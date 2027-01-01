@@ -496,11 +496,14 @@ void burst_sleep(uint32_t t)
     }
 }
 
+// Loud, with the DC blocker's 0.25 % to spare: the ceiling has nothing to cut. Above that it cuts and counts (pcm_host.c).
+constexpr int16_t kLoud = 32000;
+
 void fault_during_playback(uint32_t t)
 {
     if (!phase) {
         w.sound_on = 1;
-        w.amplitude = 32767;
+        w.amplitude = kLoud;
         device(1, 1);
         phase = 1;
     }
@@ -575,7 +578,7 @@ void fallback(uint32_t t)
 {
     if (!phase) {
         w.sound_on = 1;
-        w.amplitude = 32767;
+        w.amplitude = kLoud;
         device(1, 1);
         phase = 1;
     }
