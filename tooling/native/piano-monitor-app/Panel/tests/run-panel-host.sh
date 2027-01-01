@@ -28,6 +28,9 @@ frameworks=(-lc++ -framework AppKit -framework CoreServices -framework QuartzCor
 nice -n 19 xcrun clang -target arm64e-apple-macos26.0 -fmodules -fobjc-arc -fblocks -I. tests/panel_events.m "${objects[@]}" \
   "${frameworks[@]}" -o "$work/events"
 nice -n 19 "$work/events"
+nice -n 19 xcrun clang -target arm64e-apple-macos26.0 -fmodules -fobjc-arc -fblocks -Wall -Wextra -I. tests/bar_width.m "$app.objects/MenuBarRenderer.o" "$app.objects/Registry.o" \
+  "${frameworks[@]}" -o "$work/bar_width"
+for language in zh-Hans en; do nice -n 19 "$work/bar_width" -AppleLanguages "($language)"; done
 news="$work/News.app/Contents"   # a bundle: the list and the question have their texts from it
 mkdir -p "$news/MacOS"
 cp -R "$app/Contents/Resources" "$news/"

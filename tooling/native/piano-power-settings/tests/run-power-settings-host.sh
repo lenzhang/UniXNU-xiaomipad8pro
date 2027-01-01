@@ -19,6 +19,9 @@
 #      nothing, even against a boot default with other thresholds; "on" sends the 6-key transaction once (the revision read, the stub
 #      stores revision+1 as applied), waits while PianoPower is absent, is brought back by the retry and by a new daemon (a boot);
 #      "off" sends enabled=0 once; a diverged kext is a --check MISMATCH.
+#   7. the Dynamic Island (a stand-in for piano-update and a file for what this boot shows): a choice goes to the boot menu first and into
+#      the plist only then, a refusal comes back with piano-update's own words and leaves the plist alone; a start that does not follow
+#      the choice writes the menu again, one that does (or has no choice) writes nothing.
 set -euo pipefail
 # A value is searched with a here-string, never through a pipe: grep -q leaves at its first match, and with pipefail a printf that
 # still writes then (Broken pipe) turns the match into a failure.
@@ -51,7 +54,7 @@ if probe_match "host-test hooks" grep -E 'PIANO_PS_|pps-host' "$out/installed-st
 for s in machdep.piano_policy_lid_sleep_batt machdep.piano_policy_powerkey_action \
          machdep.piano_policy_display_sleep_served piano-policy-display-sleep-requests /usr/bin/pmset com.unixnu.piano.power-settings \
          /Library/Preferences/com.unixnu.piano.plist /bin/launchctl AppleARMBacklight piano-backlight-auto piano-backlight-auto-requested \
-         AutomaticBrightness AutoDeepSleepOnDisplayOff \
+         AutomaticBrightness AutoDeepSleepOnDisplayOff DynamicIsland partially-occluded-display /usr/local/bin/piano-update \
          ChargeLimit PianoPower PianoCharge ChargeLimitEnabled ChargeConfigRevision ChargeTestInhibitSeconds HealthEnabled ConfigRevision \
          machdep.piano_bootflag piano-bootflag-write=1 bootflag-set "reserved for the Windows tile (once-/default-Windows), not offered yet"; do
   grep -qxF "$s" "$out/installed-strings" || fail "the installed build lacks $s"
@@ -524,5 +527,57 @@ sleep 0.6
 [ "$(chcalls)" = $((n + 1)) ] || fail 'the new daemon kept writing after PianoPower agreed'
 echo '  ok    a boot with the kext back at its default: the choice is applied once at start, then quiet'
 stop_daemon "$L11"
+
+# the Dynamic Island -----------------------------------------------------------------------------------------------------------------
+echo '8. the Dynamic Island (DynamicIsland on|off -> piano-update island: the boot menu, then the plist)'
+ISL=$out/island.shown UPD=$out/piano-update UPC=$out/piano-update.calls
+printf '#!/bin/sh\necho "$*" >> %s\nif [ -e %s.refuse ]; then echo first; echo "piano-update: an update is being prepared: try again afterwards" >&2; exit 1; fi\necho "the Dynamic Island is on; $2 from the next restart on"\n' "$UPC" "$UPD" > "$UPD"
+chmod 755 "$UPD"
+upcalls() { if [ -f "$UPC" ]; then wc -l < "$UPC" | tr -d ' '; else echo 0; fi; }
+rm -f "$PL"; : > "$LOG"; echo 1 > "$ISL"
+EXTRA_ENV="<key>PIANO_PS_ISLAND_FILE</key><string>$ISL</string><key>PIANO_PS_UPDATE</key><string>$UPD</string>"
+L12=com.unixnu.test.pps12.$$
+start_daemon "$L12" "$SERVICE.isl" 80 "$out/pmset"
+SERVICE=$SERVICE.isl
+wait_for 'the island daemon answers' client get
+grep -qxF 'DynamicIsland=on' <<< "$(client get)" || fail 'get: DynamicIsland is not on by default'
+client set DynamicIsland off > "$out/set12" || { cat "$out/set12"; fail 'set DynamicIsland off'; }
+grep -qxF 'DynamicIsland=off' "$out/set12" || { cat "$out/set12"; fail 'set: the reply does not show off'; }
+[ "$(cat "$UPC")" = 'island off' ] || { cat "$UPC"; fail 'off: piano-update island off not run once'; }
+[ "$(/usr/libexec/PlistBuddy -c 'Print :DynamicIsland' "$PL")" = off ] || fail 'off: the plist value'
+client set LidCloseOnBattery displayOff > /dev/null || fail 'set'
+sleep 0.5
+[ "$(upcalls)" = 1 ] || fail 'another setting wrote the boot menu again'
+echo '  ok    off: the boot menu once, then the plist; other settings leave the menu alone'
+touch "$UPD.refuse"; before=$(shasum "$PL")
+res=$(client set DynamicIsland on || true)
+grep -qxF 'ok=0' <<< "$res" && grep -qxF 'error=piano-update: an update is being prepared: try again afterwards' <<< "$res" || { printf '%s\n' "$res"; fail 'a refusal is not told'; }
+[ "$(shasum "$PL")" = "$before" ] || fail 'a refusal changed the plist'
+grep -qxF 'DynamicIsland=off' <<< "$(client get)" || fail 'a refusal changed the answer'
+rm -f "$UPD.refuse"
+echo '  ok    a refusal: its reason in the answer, the choice stays'
+stop_daemon "$L12"
+wait_for 'the L12 daemon is gone' bash -c "! launchctl print gui/$UID_/$L12 > /dev/null 2>&1 && ! launchctl print user/$UID_/$L12 > /dev/null 2>&1"
+rm -f "$UPC"   # the next boot still has the island: macOS was installed anew
+L13=com.unixnu.test.pps13.$$
+start_daemon "$L13" "$SERVICE.2" 80 "$out/pmset"
+SERVICE=$SERVICE.2
+wait_for 'a start that does not follow the choice: the menu is written again' bash -c "[ \"\$(cat $UPC)\" = 'island off' ]"
+stop_daemon "$L13"
+wait_for 'the L13 daemon is gone' bash -c "! launchctl print gui/$UID_/$L13 > /dev/null 2>&1 && ! launchctl print user/$UID_/$L13 > /dev/null 2>&1"
+rm -f "$UPC"; echo 0 > "$ISL"
+L14=com.unixnu.test.pps14.$$
+start_daemon "$L14" "$SERVICE.3" 80 "$out/pmset"
+SERVICE=$SERVICE.3
+wait_for 'the daemon of a boot without the island answers' client get
+sleep 0.5
+[ "$(upcalls)" = 0 ] || fail 'a boot that follows the choice wrote the menu'
+echo '  ok    a boot that follows the choice: nothing written'
+stop_daemon "$L14"
+PIANO_PS_UPDATE=$UPD PIANO_PS_ISLAND_FILE=$ISL cli --set DynamicIsland on > "$out/cli12" || { cat "$out/cli12"; fail 'cli --set DynamicIsland on'; }
+[ "$(cat "$UPC")" = 'island on' ] && grep -qxF 'DynamicIsland=on' "$out/cli12" || { cat "$UPC" "$out/cli12"; fail 'cli --set DynamicIsland'; }
+PIANO_PS_ISLAND_FILE=$ISL cli --check > "$out/check12" || true
+grep -qxF 'island.shown=off' "$out/check12" || { cat "$out/check12"; fail '--check: no island line'; }
+echo '  ok    --set DynamicIsland: the menu and the plist; --check tells what this boot has'
 
 echo 'run-power-settings-host: ok'

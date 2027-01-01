@@ -6,8 +6,12 @@
 // beside the device tree. Here the device tree carries both since the identity file (docs/identity.md section 10) and NVRAM cannot
 // keep them across boots (package/include/PianoUnitIdentity.h says why), so this service copies them in once per boot, before any
 // daemon asks. It publishes verdicts only: the two registry properties below and one console line, never a value.
+//
+// The same moment serves the user's "no" to macOS's Dynamic Island (docs/island.md, package/include/PianoIsland.h): two values of the
+// device tree, before the first program asks libMobileGestalt for them.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include "PianoIsland.h"
 #include "PianoUnitIdentity.h"
 
 class PianoNvramIdentityStandIn : public IOService {
@@ -21,6 +25,9 @@ OSDefineMetaClassAndStructors(PianoNvramIdentityStandIn, IOService)
 bool PianoNvramIdentityStandIn::start(IOService *provider)
 {
     if (!IOService::start(provider)) return false;
+    const char *const island = pianoisland::verdictWord(pianoisland::applyFromBootLine());
+    setProperty("PianoIsland", island);
+    IOLog("ARMPlatformStandIn: Dynamic Island %s\n", island);
     // The device tree and IODTNVRAM are static by now: the platform expert published both before any matching began.
     const pianounitidentity::Report report = pianounitidentity::publishFromDeviceTree();
     setProperty("PianoNvramIdentityMLB", pianounitidentity::verdictWord(report.mlb));

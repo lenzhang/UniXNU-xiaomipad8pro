@@ -20,7 +20,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   let monitor: MonitorModel
   private let boot = PanelBoot(probe: InstalledBootTargetProbe(), request: BootFlagClient.request)
   private let tabletUpdate = TabletUpdate()
-  private var clocks = MenuLabel.fallback
+  private var barSample: Sample?
   private var torchService: io_service_t = 0
   private var torchLevelMa: Int32 = -1
   private var torchNews: IONotificationPortRef?
@@ -68,6 +68,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     store.onSetAutoDeepSleep = { [weak self] on in self?.change { $0.setAutoDeepSleep(on) } }
     store.onSetAutoBrightness = { [weak self] on in self?.change { $0.setAutoBrightness(on) } }
     store.onSetLidSleep = { [weak self] on in self?.change { $0.setLidSleepOnBattery(on) } }
+    store.onSetIsland = { [weak self] on in self?.setIsland(on) }
     store.onSetPowerKeyDisplayOff = { [weak self] on in self?.change { $0.setPowerKeyDisplayOff(on) } }
     store.onSetTorchLevel = { [weak self] ma in self?.setTorchLevel(ma) }
     store.onDismissPopover = { [weak self] in self?.host?.closePanel() }
@@ -91,6 +92,19 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     page.openFeedback = { [weak self] in self?.presentFeedback() }
   }
 
+  private func setIsland(_ on: Bool) {
+    guard !store.islandBusy else { return }
+    store.islandBusy = true
+    store.islandProblem = nil
+    Task { [weak self] in
+      guard let self else { return }
+      let problem = await monitor.setDynamicIsland(on)
+      store.islandBusy = false
+      store.islandProblem = problem.map(PianoIslandAnswer.problem)
+      changed()
+    }
+  }
+
   /// The daemon's answer sets what the rows show.
   private func change(_ setting: (MonitorModel) -> Void) {
     setting(monitor)
@@ -107,8 +121,14 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     if let torchNews { IONotificationPortDestroy(torchNews) }
   }
 
-  var barText: String { clocks.text }
-  var barWidthSample: String { clocks.widthSample }
+  func barText(withClock clock: Bool, gpu: Bool, skin: Bool) -> String { barLabel(clock, gpu, skin).text }
+  func barWidths(withClock clock: Bool, gpu: Bool, skin: Bool) -> String { barLabel(clock, gpu, skin).widthSample }
+  private func barLabel(_ clock: Bool, _ gpu: Bool, _ skin: Bool) -> MenuLabel {
+    guard let s = barSample else { return .fallback }
+    let shown = ["showCPU": clock, "showGPU": gpu, "showTemp": skin]
+    return MenuLabel.reading(sample: s, cpuMhz: s.clusters.compactMap(\.nowMhz).max(), includePower: false) { shown[$0] ?? false }
+  }
+  var islandShown: Bool { store.islandShown }
   var sampling: Bool { monitor.samplingInterval != nil }
   var watching: Bool { panelOpen || settings.model.seen && settings.model.section == .energy }
   var updateOffered: Bool { tabletUpdate.state.available != nil }
@@ -282,7 +302,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
   func update(_ samples: UnsafeMutablePointer<PianoSamples>) {
     let s = monitor.sample
     recorder.record(s)
-    clocks = MenuLabel.reading(sample: s, cpuMhz: s.clusters.compactMap(\.nowMhz).max(), defaults: .standard, includePower: false)
+    barSample = s
     Self.merge(s.battery, into: &samples.pointee.power)
     guard panelOpen || settings.model.seen else { return }
     if torchService != 0 { refreshTorchLevel() }
@@ -307,6 +327,7 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     set(\.powerKeyDisplayOff, p.powerKeyDisplayOff)
     set(\.autoBrightnessOn, p.autoBrightness)
     set(\.autoDeepSleepOn, p.autoDeepSleep)
+    set(\.islandOn, p.dynamicIsland)
     set(\.torchAvailable, torchService != 0 && torchLevelMa >= 0)
     set(\.torchLevelMa, max(0, torchLevelMa))
     set(\.updateAvailableVersion, tabletUpdate.state.available)
@@ -328,6 +349,16 @@ final class PianoServices: NSObject, @preconcurrency PianoPanelServices {
     if let system = b.sysWatts { power.loadW = system }
     if let v = b.vbusMv { power.inputMv = UInt32(clamping: Int(v)) }
     if let a = b.ibusMa { power.inputMa = UInt32(clamping: Int(a)) }
+  }
+}
+
+/// Why the choice of the Dynamic Island was not kept. ANSWER is piano-update's own line.
+enum PianoIslandAnswer {
+  static func problem(_ answer: String) -> String {
+    if answer.contains("an update is being prepared") {
+      return PianoL10n.s(en: "An update is being prepared. Change this afterwards", zh: "正在准备更新，请等它完成后再改")
+    }
+    return PianoL10n.s(en: "Not changed: the start menu could not be written. Try again, or send feedback", zh: "没有改成：启动菜单没能写入。请再试一次，或提交反馈")
   }
 }
 

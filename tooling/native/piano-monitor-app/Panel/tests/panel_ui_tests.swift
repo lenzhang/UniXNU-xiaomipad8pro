@@ -67,7 +67,8 @@ final class Host: NSObject, @preconcurrency PianoPanelHost {
 final class Tablet {
   var touch = PianoTouchMode.direct, touchAnswers = true
   var osk = PianoOskLayoutMode.docked, rotate = true, hz = 120.0, refuses: Int?, wanted = 120, penInUse = false, largest = false
-  var settings = PowerSettingsSnapshot(ok: true, kernelOk: true)
+  var settings = PowerSettingsSnapshot(ok: true, kernelOk: true, dynamicIsland: true)
+  var menuProblem: String?   // piano-update's answer when it cannot write the start menu
   var sample = Sample(), power = ErhaiPowerSample(), thermal = ProcessInfo.ThermalState.nominal
   var lock: [String: Any] = ["authdbEnabled": false, "pinEnabled": false, "patternEnabled": false]
   var native = false
@@ -91,6 +92,10 @@ final class Tablet {
     monitor = MonitorModel(readSample: { MainActor.assumeIsolated { me?.sample ?? Sample() } },
                            readSettings: { MainActor.assumeIsolated { me?.settings ?? PowerSettingsSnapshot() } },
                            writeSetting: { key, value in MainActor.assumeIsolated { me.write(key, value) } },
+                           writeSlowly: { key, value in
+                             try? await Task.sleep(for: .milliseconds(250))
+                             return await MainActor.run { me.menuProblem.map { PowerSettingsSnapshot(error: $0) } ?? me.write(key, value) }
+                           },
                            session: MonitorSession(), workspace: NotificationCenter(), lockNotifications: NotificationCenter())
     services = PianoServices(monitor: monitor, store: store)
     page = PianoSettingsModel(store: store, monitor: monitor, lock: PianoTouchLockModel(send: { _ in
@@ -139,6 +144,7 @@ final class Tablet {
     case "PowerKeyShortPress": settings.powerKeyDisplayOff = value == "displayOff"
     case "AutomaticBrightness": settings.autoBrightness = value == "on"
     case "ChargeLimit": settings.chargeLimit = value == "on"
+    case "DynamicIsland": settings.dynamicIsland = value == "on"
     default: settings.autoDeepSleep = value == "on"
     }
     return settings
@@ -394,7 +400,7 @@ struct PanelUITests {
     var closed = 0
     let s = Stage(PianoSettingsView(model: page, store: t.store) { closed += 1 }, PianoSettingsView.size)
     // How many controls each page has; the list at the left has 8 and the close button is one more.
-    let own: [PianoSettingsSection: Int] = [.touch: 8, .display: 9, .energy: 2, .cover: 8, .boot: 4, .help: 9, .bar: 21]
+    let own: [PianoSettingsSection: Int] = [.touch: 8, .display: 10, .energy: 2, .cover: 8, .boot: 4, .help: 9, .bar: 21]
     for section in PianoSettingsSection.allCases where section != .lock {
       s.press("settings.tab.\(section.rawValue)")
       check(page.section == section && s.node("settings.tab.\(section.rawValue)").on, "\(section)")
@@ -427,6 +433,27 @@ struct PanelUITests {
       let notes = s.nodes().map { ($0.element.accessibilityValue() as? String) ?? $0.label }.filter { $0.contains("下为 120 Hz") || $0.contains("时为 120 Hz") }
       check(says.isEmpty ? notes.isEmpty && s.node("settings.rate.120").on : notes.count == 1 && notes[0].hasPrefix(says) && s.node("settings.rate.144").on, "why 120: \(notes)")
     }
+    // The Dynamic Island: kept for the next start; the row waits while the start menu is written, and says what comes or why not.
+    func says(_ text: String) -> Bool { s.nodes().contains { (($0.element.accessibilityValue() as? String) ?? $0.label).contains(text) } }
+    t.store.islandShown = true; s.settle()
+    check(s.node("settings.island").on && s.node("settings.island").enabled && says("下次重启后生效") && !says("重启平板后"), "on, as this start has it")
+    s.press("settings.island")
+    check(t.store.islandBusy && !s.node("settings.island").enabled && t.settings.dynamicIsland == true, "the start menu is being written")
+    s.settle(0.5)
+    check(t.settings.dynamicIsland == false && !s.node("settings.island").on && s.node("settings.island").enabled && says("已关闭，重启平板后灵动岛消失"), "off from the next start on")
+    s.press("settings.island"); s.settle(0.5)
+    check(s.node("settings.island").on && !says("重启平板后"), "back to what this start has: nothing to restart for")
+    for (answer, why) in [("piano-update: an update is being prepared: try again afterwards", "正在准备更新"), ("piano-update: the boot menu could not be written", "启动菜单没能写入")] {
+      t.menuProblem = answer
+      s.press("settings.island"); s.settle(0.5)
+      check(t.settings.dynamicIsland == true && s.node("settings.island").on && says(why), "not kept: \(why)")
+    }
+    t.menuProblem = nil
+    t.store.islandOn = nil; s.settle()
+    check(!s.node("settings.island").enabled, "no service, or an older one: greyed out")
+    t.store.islandOn = true
+    page.section = .bar; s.settle()
+    check(says("灵动岛旁边放不下"), "what goes first is said")
     page.section = .energy; s.settle()
     var copied = ""
     page.copy = { copied = $0 }

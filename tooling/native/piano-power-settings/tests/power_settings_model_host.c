@@ -33,12 +33,12 @@ static int entries(const char *dir)
 int main(void)
 {
   // keys, values, defaults
-  CHECK(PS_NKEYS == 5 && PS_NPOLICY == 2 && PS_NVALUES == 2 && PS_AUTO_BRIGHTNESS == PS_NPOLICY &&
-        PS_CHARGE_LIMIT == PS_NPOLICY + 1 && PS_AUTO_DEEP_SLEEP == PS_NPOLICY + 2);
+  CHECK(PS_NKEYS == 6 && PS_NPOLICY == 2 && PS_NVALUES == 2 && PS_AUTO_BRIGHTNESS == PS_NPOLICY &&
+        PS_CHARGE_LIMIT == PS_NPOLICY + 1 && PS_AUTO_DEEP_SLEEP == PS_NPOLICY + 2 && PS_ISLAND == PS_NPOLICY + 3);
   CHECK(!strcmp(ps_key_names[PS_LID_BATTERY], "LidCloseOnBattery") && ps_key_index("LidCloseOnPower") < 0 &&
         !strcmp(ps_key_names[PS_POWER_KEY], "PowerKeyShortPress") && !strcmp(ps_key_names[PS_AUTO_BRIGHTNESS], "AutomaticBrightness") &&
         !strcmp(ps_key_names[PS_CHARGE_LIMIT], "ChargeLimit") &&
-        !strcmp(ps_key_names[PS_AUTO_DEEP_SLEEP], "AutoDeepSleepOnDisplayOff"));
+        !strcmp(ps_key_names[PS_AUTO_DEEP_SLEEP], "AutoDeepSleepOnDisplayOff") && !strcmp(ps_key_names[PS_ISLAND], "DynamicIsland"));
   CHECK(ps_key_index("AutomaticBrightness") == PS_AUTO_BRIGHTNESS && ps_key_index("ChargeLimit") == PS_CHARGE_LIMIT &&
         ps_key_index("AutoDeepSleepOnDisplayOff") == PS_AUTO_DEEP_SLEEP &&
         ps_key_index("chargelimit") < 0 && ps_key_index("automaticbrightness") < 0);
@@ -66,6 +66,15 @@ int main(void)
   CHECK(d.v[PS_LID_BATTERY] == PS_SLEEP && d.v[PS_POWER_KEY] == PS_DISPLAY_OFF &&
         d.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_ON && d.v[PS_CHARGE_LIMIT] == PS_CHG_OFF &&
         d.v[PS_AUTO_DEEP_SLEEP] == PS_AUTO_ON);   // a missing key charges to 100 % and auto-sleeps on screen off
+  // the Dynamic Island: on unless chosen otherwise; the menu is written again only for a choice that this boot does not follow
+  CHECK(d.v[PS_ISLAND] == PS_AUTO_ON && !strcmp(ps_value_name(PS_ISLAND, PS_AUTO_ON), "on") && ps_value_parse_for(PS_ISLAND, "off") == PS_AUTO_OFF &&
+        ps_value_parse_for(PS_ISLAND, "sleep") < 0);
+  struct ps_settings isl = d;
+  CHECK(!ps_island_again(&isl, 0) && !ps_island_again(&isl, 1));   // no choice made: a tablet whose release has no island stays as it is
+  isl.given = 1u << PS_ISLAND;
+  CHECK(ps_island_again(&isl, 0) && !ps_island_again(&isl, 1) && !ps_island_again(&isl, -1));
+  isl.v[PS_ISLAND] = PS_AUTO_OFF;
+  CHECK(!ps_island_again(&isl, 0) && ps_island_again(&isl, 1) && !ps_island_again(&isl, -1));
   // PianoBacklight: on with automatic mode requested (every boot) writes nothing; off is written, also after a boot (requested 1 again);
   // without automatic mode only "off" waits (a retry), "on" is the driver's own default anyway
   CHECK(ps_backlight_decide(PS_AUTO_ON, 1) == PS_BL_NONE && ps_backlight_decide(PS_AUTO_OFF, 0) == PS_BL_NONE);

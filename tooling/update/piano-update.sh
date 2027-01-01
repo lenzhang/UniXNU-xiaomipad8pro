@@ -13,6 +13,7 @@
 #   sudo piano-update setup UNIT URL        once per tablet, the line tooling/pipeline/serve prints; asks for the Wi-Fi's name and password
 #   piano-update status                     what runs, and how the last update ended
 #   piano-update boot                       the startup job (com.unixnu.piano-update)
+#   sudo piano-update island [on|off]       macOS's Dynamic Island from the next restart on; without a word: how it is now
 #
 # install and previous take --no-restart: the update then happens at the next restart.
 # Installed as /usr/local/bin/piano-update. Host tests (tooling/update/tests/test_piano_update.py): PIANO_USERLAND_ROOT stands for /.
@@ -21,6 +22,7 @@ umask 077
 R=${PIANO_USERLAND_ROOT:-}
 P=$R/private/var/piano
 ESP_MNT=${PIANO_ESP_ROOT:-}
+ESP_BARE=''         # not empty: the EFI volume without a copy of the staged update (up to 1 GB)
 OWN_ESP_MNT=''
 OWN_ESP_RAW=''
 OWN_ESP_FAT=''
@@ -183,7 +185,8 @@ mount_hidden_esp() {
         raw_dev=/dev/r$esp_ident
         ;;
     esac
-    [ -x /sbin/fsck_msdos ] && /sbin/fsck_msdos -y "$raw_dev" >/dev/null 2>&1 || :
+    # Under piano-esp-fat's own lock: a repair in the middle of its write would take the new clusters for lost ones.
+    [ -x /sbin/fsck_msdos ] && lockf -k /private/var/run/piano-esp-fat.lock /sbin/fsck_msdos -y "$raw_dev" >/dev/null 2>&1 || :
     if [ ! -f "$blk_dev" ] && mount_msdos -o nobrowse "$blk_dev" "$OWN_ESP_MNT" >/dev/null 2>&1; then
       if [ -d "$OWN_ESP_MNT/EFI/UniXNU" ]; then
         ESP_MNT=$OWN_ESP_MNT
@@ -194,8 +197,10 @@ mount_hidden_esp() {
     fi
     if [ -n "$fat_tool" ] && "$fat_tool" exists "$raw_dev" EFI/UniXNU >/dev/null 2>&1; then
       mkdir -p "$OWN_ESP_MNT/EFI/UniXNU" || break
-      "$fat_tool" extract --if-exists "$raw_dev" EFI/UniXNU/Update "$OWN_ESP_MNT/EFI/UniXNU/Update" >/dev/null 2>&1 || :
-      "$fat_tool" extract --if-exists "$raw_dev" piano-update "$OWN_ESP_MNT/piano-update" >/dev/null 2>&1 || :
+      if [ -z "$ESP_BARE" ]; then
+        "$fat_tool" extract --if-exists "$raw_dev" EFI/UniXNU/Update "$OWN_ESP_MNT/EFI/UniXNU/Update" >/dev/null 2>&1 || :
+        "$fat_tool" extract --if-exists "$raw_dev" piano-update "$OWN_ESP_MNT/piano-update" >/dev/null 2>&1 || :
+      fi
       ESP_MNT=$OWN_ESP_MNT
       OWN_ESP_RAW=$raw_dev
       OWN_ESP_FAT=$fat_tool
@@ -209,6 +214,11 @@ mount_hidden_esp() {
 
 esp_get() {     # esp_get PATH FILE: a copy of one file of the EFI volume mount_hidden_esp found
   if [ -n "$OWN_ESP_RAW" ]; then "$OWN_ESP_FAT" get "$OWN_ESP_RAW" "$1" "$2"; else cp "$ESP_MNT/$1" "$2"; fi
+}
+
+esp_put() {     # esp_put FILE PATH: FILE in the place of that one of the EFI volume, whole or not at all
+  if [ -n "$OWN_ESP_RAW" ]; then "$OWN_ESP_FAT" put "$OWN_ESP_RAW" "$1" "$2"
+  else cp "$1" "$ESP_MNT/$2.new" && sync && mv -f "$ESP_MNT/$2.new" "$ESP_MNT/$2" && sync; fi
 }
 
 boot_trust() {  # boot_trust FILE: the trust cache the next start of macOS gets, the one beside the kernel its menu entry names
@@ -243,6 +253,73 @@ boot_trust() {  # boot_trust FILE: the trust cache the next start of macOS gets,
   # another version's entry: an update or a way back is under way, or this is a USB stick's EFI volume
   [ -z "$now" ] || [ -z "$version" ] || [ "$now" = "$version" ] || return 1
   esp_get "$kernel.trustcache" "$1"
+}
+
+# macOS's own Dynamic Island (docs/island.md). On is what the device tree of a release says. Off is one word more in the boot menu's macOS
+# entry, which ARMPlatformStandIn reads at the next start (package/include/PianoIsland.h); an update carries what a user added there.
+ISLAND_OFF=piano-island=0
+MENU=EFI/UniXNU/unixnu.toml
+LINE_BYTES=1008     # tooling/adt/boot_args.py LONG_LINE_MAX; DarwinBoot takes 1023
+
+# island_menu FILE [on|off]: the menu with that choice; without one, the choice it has. Fails on a menu it cannot change safely.
+island_menu() {
+  LC_ALL=C awk -v word="$ISLAND_OFF" -v want="${2:-}" -v most="$LINE_BYTES" '
+    function string(line) {      # the basic string after "key =": sets before, value, after
+      if (!match(line, /^[ \t]*[a-z]+[ \t]*=[ \t]*["\047]/)) return 0
+      before = substr(line, 1, RLENGTH); value = substr(line, RLENGTH + 1)
+      end = index(value, substr(before, RLENGTH))
+      if (!end) return 0
+      after = substr(value, end); value = substr(value, 1, end - 1)
+      return 1
+    }
+    FNR == 1 { pass++; section = ""; n = 0 }
+    /^[ \t]*\[/ {
+      section = ""
+      if ($0 ~ /^[ \t]*\[\[[ \t]*entry[ \t]*\]\]/) { section = "entry"; n++ }
+      if ($0 ~ /^[ \t]*\[[ \t]*boot[ \t]*\]/) section = "boot"
+    }
+    pass == 1 && section != "" && /^[ \t]*(default|id|type)[ \t]*=/ && string($0) {
+      if (section == "boot" && before ~ /default/) first = value
+      if (section == "entry" && before ~ /id/) at[value] = n
+      if (section == "entry" && before ~ /type/) type[n] = value
+    }
+    pass == 2 && FNR == 1 {
+      mine = (first in at) ? at[first] : 0
+      if (type[mine] != "xnu") mine = ("macos" in at) ? at["macos"] : 0      # another system starts by itself
+      if (type[mine] != "xnu") { bad = 1; exit }
+    }
+    pass == 2 && section == "entry" && n == mine && /^[ \t]*args[ \t]*=/ {
+      if (!string($0) || value == "" || value ~ /\\/) { bad = 1; exit }
+      count = split(value, words, " "); kept = ""; off = 0
+      for (i = 1; i <= count; i++) {
+        if (words[i] ~ /^piano-island(=|$)/) off = (words[i] == word)
+        else kept = kept (kept == "" ? "" : " ") words[i]
+      }
+      found++
+      if (want == "off" && !off) { kept = kept " " word; if (length(kept) > most) { bad = 1; exit } $0 = before kept after }
+      if (want == "on" && off) $0 = before kept after
+    }
+    pass == 2 && want != "" { print }
+    END { if (bad || found != 1) exit 1; if (want == "") print (off ? "off" : "on") }' "$1" "$1"
+}
+
+island() {      # island [on|off]
+  root island
+  case ${1:-} in on|off|'') ;; *) die 'usage: piano-update island [on|off]' ;; esac
+  # What prepares an update holds a copy of the menu and would write it back without the choice.
+  if [ -n "${1:-}" ] && pgrep -f stage_system.py >/dev/null 2>&1; then die 'an update is being prepared: try again afterwards'; fi
+  tmp=$(mktemp -d) || die 'no room for a temporary folder'
+  trap 'rm -rf "$tmp"; cleanup_mounts' EXIT
+  ESP_BARE=1
+  mount_hidden_esp && esp_get "$MENU" "$tmp/menu" && was=$(island_menu "$tmp/menu") || die 'the boot menu cannot be read'
+  now=on
+  [ "$(argument piano-island)" != 0 ] || now=off
+  if [ -n "${1:-}" ] && [ "$1" != "$was" ]; then
+    island_menu "$tmp/menu" "$1" > "$tmp/new" && [ "$(island_menu "$tmp/new")" = "$1" ] || die 'the boot menu has no room for the choice'
+    esp_put "$tmp/new" "$MENU" && esp_get "$MENU" "$tmp/back" && cmp -s "$tmp/new" "$tmp/back" || die 'the boot menu could not be written'
+    was=$1
+  fi
+  if [ "$was" = "$now" ]; then echo "the Dynamic Island is $now"; else echo "the Dynamic Island is $now; $was from the next restart on"; fi
 }
 
 stage_helper_path() {
@@ -684,9 +761,10 @@ stage_system() { # stage_system [--version TAG] [--from DIR|URL] [--apple] [--no
 case ${1:-} in
   check|status|boot) "$1" ;;
   housekeeping) shift; housekeeping "$@" ;;
+  island) shift; island "$@" ;;
   stage-system) shift; stage_system "$@" ;;
   install|previous) request "$@" ;;
   setup) shift; setup "$@" ;;
   change) root change; change "$2" "$3"; [ $? != 1 ] ;;
-  *) sed -n '6,19s/^# \{0,1\}//p' "$0"; exit 2 ;;
+  *) sed -n '6,20s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

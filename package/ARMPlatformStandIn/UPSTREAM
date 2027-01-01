@@ -12,7 +12,7 @@ section 9). Class names and the property name from 27.3's userland strings and k
 NvramIdentityStandIn.cpp: UniXNU-piano's own (GPL-2.0-or-later), 2026-12-13: PianoNvramIdentityStandIn, one IOService matched on
 IOResources that copies the unit's MLB and ROM from the device tree into NVRAM once per boot (docs/identity.md section 11; the
 decision logic is package/include/PianoUnitIdentity.h). The NVRAM variable names come from the public EFI variable GUID and the two
-names Apple's userland reads; no Apple code.
+names Apple's userland reads; no Apple code. 2027-01-01: also the user's "no" to the Dynamic Island (package/include/PianoIsland.h).
 WifiVendorStandIn.cpp: UniXNU-piano's own (GPL-2.0-or-later), 2026-12-27: AppleOLYHAL, one object matched on IOResources with the string
 "vendor-id" in its personality. The class, the property and the 5 s wait are described by yzddmr6/onepluspad-2pro-macos
 6a4503b5241d30cc0fa5321d2936b6439d7a6fcf (drivers/common/platform/WifiModuleVendor.cpp, BSD-2-Clause-Patent); no source copied.

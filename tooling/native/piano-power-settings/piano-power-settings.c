@@ -14,6 +14,10 @@
 //                                                                            PianoCharge state differs: on = the 80 % hold, the adapter
 //                                                                            powering the system (resume at 75); off = charge to 100 %
 //                                                                            (the default; a boot default never costs a transaction)
+//   the Dynamic Island       on | off                DynamicIsland        -> "piano-update island on|off": a word of the boot menu, which
+//                                                                            the next start reads (docs/island.md). The plist takes the
+//                                                                            choice once the menu has it; at a start of the daemon that
+//                                                                            does not follow the plist the menu is written again
 // A root task of Piano's system service (com.unixnu.piano-power-settings in tooling/userland/startup-jobs/tasks.h: started at boot,
 // always restarted). launchd gives the Mach service com.unixnu.piano.power-settings to the service itself, which passes the requests on
 // (tooling/userland/startup-jobs/relay.h):
@@ -43,7 +47,7 @@
 //
 //   piano-power-settings --run            the daemon (its job's arguments)
 //   piano-power-settings --check          read only: the plist, the effective settings, the kernel's values, the counters
-//   piano-power-settings --get            the four settings, one KEY=VALUE per line
+//   piano-power-settings --get            the settings, one KEY=VALUE per line
 //   piano-power-settings --set KEY VALUE  (root) write the plist and apply it now; the daemon notices the plist as well
 // Log: log show --last 1h --predicate 'process == "piano-power-settings"'
 #include "PowerSettingsModel.h"
@@ -80,6 +84,8 @@ static const char *gBacklightFile;      // host tests: PianoBacklight's piano-ba
 static int gBacklightPending;           // the brightness choice is off and PianoBacklight (with automatic mode) is not there yet
 static const char *gChargeFile;         // host tests: PianoPower's PianoCharge state in a file (absent = no service)
 static int gChargePending;              // the charge-limit choice is not applied yet (PianoPower absent, or a failed transaction)
+static const char *gUpdate = "/usr/local/bin/piano-update";
+static const char *gIslandFile;         // host tests: whether this boot has the Dynamic Island, in a file (absent = cannot be told)
 static int gCli;                        // the command line modes print to stdout, the daemon logs
 #ifdef PIANO_PS_HOST_TEST
 static const char *gLogFile;
@@ -109,6 +115,8 @@ static void host_config(void)
   if ((v = getenv("PIANO_PS_CONSOLE_UID_FILE"))) gConsoleUidFile = v;
   if ((v = getenv("PIANO_PS_BACKLIGHT_FILE"))) gBacklightFile = v;
   if ((v = getenv("PIANO_PS_CHARGE_FILE"))) gChargeFile = v;
+  if ((v = getenv("PIANO_PS_UPDATE"))) gUpdate = v;
+  if ((v = getenv("PIANO_PS_ISLAND_FILE"))) gIslandFile = v;
   if ((v = getenv("PIANO_PS_ADMIN_GID"))) gAdminGid = (gid_t)atoi(v);
   if ((v = getenv("PIANO_PS_RETRY_MS")) && atoi(v) > 0) gRetryMs = (unsigned)atoi(v);
 }
@@ -772,6 +780,35 @@ static int restart_now(int fastboot)
   return err;
 }
 
+// Runs piano-update with ARGV and waits: whether it did it, and its last line.
+static bool update_tool(char *const argv[], char *line, size_t size)
+{
+  int pfd[2];
+  if (pipe(pfd)) return false;
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addclose(&fa, pfd[0]);
+  posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+  posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
+  posix_spawn_file_actions_addclose(&fa, pfd[1]);
+  pid_t pid = -1;
+  const int err = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
+  posix_spawn_file_actions_destroy(&fa);
+  close(pfd[1]);
+  FILE *out = err ? NULL : fdopen(pfd[0], "r");
+  if (!out) close(pfd[0]);
+  char next[256];
+  while (out && fgets(next, sizeof next, out)) {
+    next[strcspn(next, "\r\n")] = 0;
+    if (next[0]) strlcpy(line, next, size);
+  }
+  if (out) fclose(out);
+  if (err) return false;
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 // "piano-update stage-system" off the queue (pre-downloads release into hidden ESP and updates ESP before bootflag=11).
 static void run_stage_update(xpc_connection_t peer, xpc_object_t reply, const char *version, int keep_shared)
 {
@@ -780,47 +817,14 @@ static void run_stage_update(xpc_connection_t peer, xpc_object_t reply, const ch
   xpc_retain(peer);
   xpc_retain(reply);
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    char line[256] = "piano-update stage-system could not be started", next[256];
-    bool ok = false;
-    int pfd[2] = {-1, -1};
-    if (!gSysctlDir && pipe(pfd) == 0) {
-      posix_spawn_file_actions_t fa;
-      posix_spawn_file_actions_init(&fa);
-      posix_spawn_file_actions_addclose(&fa, pfd[0]);
-      posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
-      posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
-      posix_spawn_file_actions_addclose(&fa, pfd[1]);
-      char prog[] = "/usr/local/bin/piano-update";
-      char sub[] = "stage-system";
-      char flag_ver[] = "--version";
-      char flag_keep[] = "--keep-shared";
-      char flag_merge[] = "--merge-shared";
-      char vbuf[48];
-      strlcpy(vbuf, req_box.v, sizeof vbuf);
-      char *argv[6] = {prog, sub, NULL, NULL, NULL, NULL};
-      int ac = 2;
-      if (vbuf[0]) { argv[ac++] = flag_ver; argv[ac++] = vbuf; }
-      if (req_box.keep_shared == 1) argv[ac++] = flag_keep;
-      else if (req_box.keep_shared == 0) argv[ac++] = flag_merge;
-      pid_t pid = -1;
-      int serr = posix_spawn(&pid, prog, &fa, NULL, argv, environ);
-      posix_spawn_file_actions_destroy(&fa);
-      close(pfd[1]);
-      FILE *out = fdopen(pfd[0], "r");
-      if (serr == 0 && out) {
-        while (fgets(next, sizeof next, out)) {
-          next[strcspn(next, "\r\n")] = 0;
-          if (next[0]) strlcpy(line, next, sizeof line);
-        }
-        fclose(out);
-        int status = 0;
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-      } else {
-        if (out) fclose(out);
-        else close(pfd[0]);
-      }
-    }
+    char line[256] = "piano-update stage-system could not be started", vbuf[48];
+    strlcpy(vbuf, req_box.v, sizeof vbuf);
+    char *argv[6] = {(char *)gUpdate, (char *)"stage-system", NULL, NULL, NULL, NULL};
+    int ac = 2;
+    if (vbuf[0]) { argv[ac++] = (char *)"--version"; argv[ac++] = vbuf; }
+    if (req_box.keep_shared == 1) argv[ac++] = (char *)"--keep-shared";
+    else if (req_box.keep_shared == 0) argv[ac++] = (char *)"--merge-shared";
+    const bool ok = !gSysctlDir && update_tool(argv, line, sizeof line);
     xpc_dictionary_set_bool(reply, "ok", ok);
     if (!ok) xpc_dictionary_set_string(reply, "error", line);
     xpc_connection_send_message(peer, reply);
@@ -850,6 +854,94 @@ static void run_update(xpc_connection_t peer, xpc_object_t reply)
   });
 }
 
+// --------------------------------------------------------------------------------------------------------- the Dynamic Island
+// Whether this boot has it: the device tree's word, as MobileGestalt reads it (1, 0; -1: no such node).
+static int island_shown(void)
+{
+  if (gIslandFile) {
+    FILE *f = fopen(gIslandFile, "r");
+    int shown = -1;
+    if (f && fscanf(f, "%d", &shown) != 1) shown = -1;
+    if (f) fclose(f);
+    return shown;
+  }
+  if (gSysctlDir) return -1;
+  const io_registry_entry_t node = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product");
+  if (!node) return -1;
+  CFTypeRef word = IORegistryEntryCreateCFProperty(node, CFSTR("partially-occluded-display"), kCFAllocatorDefault, 0);
+  IOObjectRelease(node);
+  if (word) CFRelease(word);
+  return word != NULL;
+}
+
+// The boot menu gets the choice: 0, or -1 with the reason in LINE.
+static int island_write(const char *why, int value, char *line, size_t size)
+{
+  strlcpy(line, "piano-update island could not be started", size);
+  char *const argv[] = {(char *)gUpdate, (char *)"island", (char *)ps_value_name(PS_ISLAND, value), NULL};
+  const bool ok = update_tool(argv, line, size);
+  say("%s: DynamicIsland = %s: %s%s", why, ps_value_name(PS_ISLAND, value), ok ? "" : "FAILED: ", line);
+  return ok ? 0 : -1;
+}
+
+static dispatch_queue_t island_queue(void)
+{
+  static dispatch_queue_t q;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ q = dispatch_queue_create("com.unixnu.piano-power-settings.island", DISPATCH_QUEUE_SERIAL); });
+  return q;
+}
+
+static void finish_set(xpc_connection_t peer, xpc_object_t reply, int key, int value, uid_t euid);
+
+// A choice of the user: the menu first, which takes a second or more, so off the queue; then the plist, and the answer.
+static void run_island(xpc_connection_t peer, xpc_object_t reply, int value, uid_t euid)
+{
+  xpc_retain(peer);
+  xpc_retain(reply);
+  dispatch_async(island_queue(), ^{
+    char line[256];
+    const int err = island_write("set", value, line, sizeof line);
+    if (err) {
+      xpc_dictionary_set_bool(reply, "ok", false);
+      xpc_dictionary_set_string(reply, "error", line);
+      xpc_connection_send_message(peer, reply);
+    } else dispatch_sync(gQ, ^{ finish_set(peer, reply, PS_ISLAND, value, euid); });
+    xpc_release(reply);
+    xpc_release(peer);
+  });
+}
+
+// At the start of the daemon, once a boot as a rule.
+static void island_follow(void)
+{
+  const int value = gSettings.v[PS_ISLAND];
+  if (!ps_island_again(&gSettings, island_shown())) return;
+  dispatch_async(island_queue(), ^{
+    char line[256];
+    island_write("start: not as chosen", value, line, sizeof line);
+  });
+}
+
+static void finish_set(xpc_connection_t peer, xpc_object_t reply, int key, int value, uid_t euid)
+{
+  const int err = ps_plist_set(gPlist, key, value);   // the file's other values stay as they are
+  if (err) {
+    xpc_dictionary_set_bool(reply, "ok", false);
+    xpc_dictionary_set_string(reply, "error", strerror(-err));
+    say("set %s=%s from uid %u: the plist could not be written (%s)", ps_key_names[key], ps_value_name(key, value), (unsigned)euid,
+        strerror(-err));
+  } else {
+    say("set %s=%s from uid %u", ps_key_names[key], ps_value_name(key, value), (unsigned)euid);
+    apply("set");
+    watch_plist();   // a plist that did not exist before is watched now
+    notify_post(PS_NOTIFY_CHANGED);
+    xpc_dictionary_set_bool(reply, "ok", true);
+    fill_state(reply);
+  }
+  xpc_connection_send_message(peer, reply);
+}
+
 static void handle(xpc_connection_t peer, xpc_object_t msg, uid_t euid)
 {
   if (xpc_get_type(msg) != XPC_TYPE_DICTIONARY) return;
@@ -866,19 +958,9 @@ static void handle(xpc_connection_t peer, xpc_object_t msg, uid_t euid)
     if (st != PS_REQ_OK) say("request from uid %u refused: %s", (unsigned)euid, ps_status_text(st));
   }
   if (st == PS_REQ_OK && r.op == PS_OP_SET) {
-    const int err = ps_plist_set(gPlist, r.key, r.value);   // the file's other values stay as they are
-    if (err) {
-      xpc_dictionary_set_bool(reply, "ok", false);
-      xpc_dictionary_set_string(reply, "error", strerror(-err));
-      say("set %s=%s from uid %u: the plist could not be written (%s)", ps_key_names[r.key], ps_value_name(r.key, r.value), (unsigned)euid,
-          strerror(-err));
-      xpc_connection_send_message(peer, reply);
-      return;
-    }
-    say("set %s=%s from uid %u", ps_key_names[r.key], ps_value_name(r.key, r.value), (unsigned)euid);
-    apply("set");
-    watch_plist();   // a plist that did not exist before is watched now
-    notify_post(PS_NOTIFY_CHANGED);
+    if (r.key == PS_ISLAND) run_island(peer, reply, r.value, euid);
+    else finish_set(peer, reply, r.key, r.value, euid);
+    return;
   }
   if (st == PS_REQ_OK && r.op == PS_OP_BF_SET) {   // the OS switch: the whitelist first, then the sysctl write as root
     const enum ps_bootflag_status bs = r.value < 0 ? PS_BF_BAD_REQUEST : ps_bootflag_request_check(r.value);
@@ -1052,6 +1134,10 @@ static int cmd_check(void)
     if (!c || c[strlen(c) - 1] != '\n') printf("\n");
   }
   printf("console_uid=%d\n", console_uid());   // information only: not part of the exit status (the Lock Screen setting is the owner's and is not read)
+  {   // from the next start on, so a difference is not a mismatch
+    const int shown = island_shown();
+    printf("island.shown=%s\n", shown < 0 ? "unknown" : shown ? "on" : "off");
+  }
   printf("consistent=%s\n", !absent && !mismatch ? "yes" : "no");
   return absent || mismatch ? 1 : 0;
 }
@@ -1072,6 +1158,8 @@ static int cmd_set(const char *key, const char *value)
     fprintf(stderr, "%s\n", ps_status_text(st));
     return 64;
   }
+  char line[256];
+  if (r.key == PS_ISLAND && island_write("--set", r.value, line, sizeof line)) return 1;
   const int err = ps_plist_set(gPlist, r.key, r.value);
   if (err) {
     fprintf(stderr, "the plist could not be written: %s\n", strerror(-err));
@@ -1100,7 +1188,7 @@ int main(int argc, char **argv)
     }
     if (argc != 4) {
       fprintf(stderr, "usage: piano-power-settings --set KEY VALUE (KEY: LidCloseOnBattery, PowerKeyShortPress; VALUE: sleep, "
-                      "displayOff | KEY: AutomaticBrightness, ChargeLimit or AutoDeepSleepOnDisplayOff; VALUE: on, off)\n");
+                      "displayOff | KEY: AutomaticBrightness, ChargeLimit, AutoDeepSleepOnDisplayOff or DynamicIsland; VALUE: on, off)\n");
       return 64;
     }
     return cmd_set(argv[2], argv[3]);
@@ -1121,6 +1209,7 @@ int main(int argc, char **argv)
   dispatch_async(gQ, ^{
     say("start: plist %s, service %s", gPlist, gService);
     apply("start");
+    island_follow();
     watch_plist();
     arm_retry();
     start_requests();

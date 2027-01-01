@@ -320,6 +320,50 @@ class Round(unittest.TestCase):
         self.assertEqual(number, '77')
         self.assertIn('the storage driver refused it', said)
 
+    def test_the_dynamic_island_is_a_word_of_the_boot_menus_macos_entry(self):
+        menu = self.mac / 'Volumes/ESP/EFI/UniXNU/unixnu.toml'
+        menu.parent.mkdir(parents=True)
+        (self.root / 'bin/pgrep').write_text('#!/bin/sh\n[ -e "$PAD/staging" ]\n')
+        menu.write_text(fixture.MENU)
+        self.assertEqual(self.tool('island'), (0, 'the Dynamic Island is on\n'))
+        self.assertEqual(self.tool('island', 'on'), (0, 'the Dynamic Island is on\n'))
+        self.assertEqual(menu.read_text(), fixture.MENU)                    # nothing to change: not written
+        self.assertEqual(self.tool('island', 'off'), (0, 'the Dynamic Island is on; off from the next restart on\n'))
+        args = 'args = "data-persist=2 piano-boot-guard=180'
+        self.assertEqual(menu.read_text(), fixture.MENU.replace(args, args + ' piano-island=0'))    # one word of one entry, byte for byte
+        self.assertFalse(menu.with_name('unixnu.toml.new').exists())
+        self.assertEqual(self.tool('island', 'off')[0], 0)                  # once is enough
+        self.assertEqual(menu.read_text().count('piano-island'), 1)
+        (self.root / 'bootargs').write_text('data-persist=2 piano-boot-guard=180 piano-island=0')
+        self.assertEqual(self.tool('island'), (0, 'the Dynamic Island is off\n'))
+        self.assertEqual(self.tool('island', 'on'), (0, 'the Dynamic Island is off; on from the next restart on\n'))
+        self.assertEqual(menu.read_text(), fixture.MENU)
+
+        # Another system starts by itself: macOS's entry all the same.
+        other = fixture.MENU.replace('default = "macos-27.3"', 'default = "ubuntu"').replace('id = "macos-27.3"\n', 'id = "macos"\n')
+        menu.write_text(other)
+        self.assertEqual(self.tool('island', 'off')[0], 0)
+        self.assertEqual(menu.read_text(), other.replace(args, args + ' piano-island=0'))
+
+        # What it cannot change safely stays as it is.
+        full = args + ' ' + 'x' * (1008 - len('data-persist=2 piano-boot-guard=180') - 1 - len(' piano-island=0') + 1)
+        for text, why in ((fixture.MENU.replace(args, full), 'no room'), (fixture.MENU.replace(args, args + r' a=\"b\"'), 'cannot be read'),
+                          (fixture.MENU.replace('default = "macos-27.3"', 'default = "ubuntu"'), 'cannot be read'),
+                          (fixture.MENU.replace(args + '"', 'args = ""'), 'cannot be read')):
+            self.assertNotEqual(text, fixture.MENU)
+            menu.write_text(text)
+            rc, said = self.tool('island', 'off')
+            self.assertEqual((rc, menu.read_text()), (1, text), said)
+            self.assertIn(why, said)
+        menu.write_text(fixture.MENU.replace(args, full[:-1]))
+        self.assertEqual(self.tool('island', 'off')[0], 0)                  # exactly full
+        menu.write_text(fixture.MENU)
+        (self.root / 'staging').touch()                                     # an update is being prepared, from a copy of the menu
+        rc, said = self.tool('island', 'off')
+        self.assertEqual((rc, menu.read_text()), (1, fixture.MENU))
+        self.assertIn('try again', said)
+        self.assertEqual(self.tool('island', 'maybe')[0], 1)
+
     def test_early_boot_apply_skips_second_restart_unless_metal_bundle_changed(self):
         pgrep = self.root / 'bin/pgrep'
         pgrep.write_text(

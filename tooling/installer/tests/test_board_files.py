@@ -53,6 +53,15 @@ class Menu(unittest.TestCase):
     def test_what_the_user_changed_of_the_arguments_stays(self):
         self.assertEqual(menu_config.carry_args('a=1 b c=3', 'a=9 c=3 mine=1', 'a=2 b c=4 d'), 'a=9 c=4 d mine=1')
 
+    def test_the_dynamic_island_stays_off_over_an_update(self):
+        # piano-update's "island off" adds the word; were it moved to the device tree with the other piano- words, "island on" could not
+        # take it out again, and the next update would not know it for the user's.
+        shipped = 'data-persist=2 piano-gpu=1'
+        line = menu_config.carry_args(shipped, shipped + ' piano-island=0', 'data-persist=2 piano-gpu=1 piano-dpu=2')
+        kept, tail = device_tree.boot_args.fit(line.split(), menu_config.MACOS, force=True)
+        self.assertEqual((kept, tail), (['data-persist=2', 'piano-island=0', 'piano-boot-args=macos'], ['piano-gpu=1', 'piano-dpu=2']))
+        self.assertNotIn('piano-island', menu_config.carry_args(shipped, shipped, 'data-persist=2'))
+
 
 class Identity(unittest.TestCase):
     def test_each_tablet_has_its_own_and_an_update_reads_it_back(self):

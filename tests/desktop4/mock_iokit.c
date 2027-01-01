@@ -94,6 +94,12 @@ kern_return_t IORegistryEntrySetCFProperties(io_registry_entry_t entry, CFTypeRe
 }
 
 // piano-power-settings only: the tests keep its driver states in files, so no service is ever found.
+io_registry_entry_t IORegistryEntryFromPath(mach_port_t port, const io_string_t path)
+{
+  (void)port;
+  (void)path;
+  return 0;
+}
 io_service_t IOServiceGetMatchingService(mach_port_t port, CFDictionaryRef matching)
 {
   (void)port;

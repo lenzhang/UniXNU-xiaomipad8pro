@@ -40,7 +40,7 @@ ANSWERS = {'touch_mode': 'machdep.piano_touch_mode', 'panel_hz': 'machdep.piano_
            'keep_awake': "pmset -g assertions 'PianoMonitor Keep Awake'", 'monitor_pid': 'pgrep PianoMonitor', 'smooth': 'com.apple.universalaccess reduceTransparency',
            'reports': '~/Desktop/piano-feedback-*.tar.gz', 'clip': 'the clipboard', 'front': 'the frontmost app'}
 DEFAULTS = {'system.LidCloseOnBattery': 'sleep', 'system.PowerKeyShortPress': 'displayOff', 'system.AutomaticBrightness': 'on', 'system.ChargeLimit': 'off',
-            'system.AutoDeepSleepOnDisplayOff': 'on', 'osk.LayoutMode': 'docked', 'rotated.Locked': False, 'smooth': '0',
+            'system.AutoDeepSleepOnDisplayOff': 'on', 'system.DynamicIsland': 'on', 'osk.LayoutMode': 'docked', 'rotated.Locked': False, 'smooth': '0',
             'pref.BarNetDualStacked': False, 'pref.closedPollIntervalSeconds': 5.0, 'pref.TorchLevel': 100, 'piano.preferNativeAquaLockScreen': False}
 DOMAINS = {'com.unixnu.piano': 'piano', 'com.unixnu.piano-monitor': 'pref', 'com.unixnu.piano.TouchKeyboard': 'osk',
            'com.unixnu.piano-panel-rate': 'rate', 'com.unixnu.piano-rotated': 'rotated', 'system': 'system'}
@@ -159,6 +159,7 @@ CONTROLS = [
     *[choose(f'settings.rate.{hz}', 'settings.display', 'panel_hz', str(hz), RATE) for hz in RATES],
     toggle('tile.autoRotate.row', 'settings.display', 'rotated.Locked'),
     toggle('tile.smoothFirst', 'settings.display', 'smooth'),
+    toggle('settings.island', 'settings.display', 'system.DynamicIsland'),   # the boot menu, twice; this boot stays as it is
     *[choose(f'torch.{ma}', 'settings.lit', 'torch_ma', str(ma)) for ma in (100, 200, 400)],
 
     # Battery and speed

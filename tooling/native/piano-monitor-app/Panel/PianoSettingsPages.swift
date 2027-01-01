@@ -81,6 +81,18 @@ struct PianoDisplayPage: View {
       PianoSwitchRow(id: "tile.smoothFirst", title: PianoL10n.s(en: "Smoothness first", zh: "流畅优先"),
                      note: PianoL10n.s(en: "Windows lose their see-through effect; moving them gets smoother", zh: "关掉窗口的透明效果，拖动和切换更流畅"), isOn: store.smoothFirstOn) { _ in store.toggleSmoothFirst() }
     }
+    PianoGroup(footer: PianoL10n.s(en: "Takes effect at the next restart. With the island on, full-screen apps leave a black strip at the top of the screen.",
+                                   zh: "下次重启后生效。打开灵动岛时，全屏应用在屏幕顶部会留一条黑边。")) {
+      PianoSwitchRow(id: "settings.island", title: PianoL10n.s(en: "Dynamic Island", zh: "灵动岛"),
+                     note: PianoL10n.s(en: "The black pill at the top of the screen: it shows what is playing, tap it for the controls", zh: "屏幕顶部的黑色胶囊：显示正在播放的内容，点一下就能控制播放"),
+                     isOn: store.islandOn ?? store.islandShown, enabled: store.islandOn != nil && !store.islandBusy) { store.onSetIsland?($0) }
+    }
+    if let problem = store.islandProblem {
+      PianoNote(text: problem, symbol: "exclamationmark.triangle.fill", color: PianoPanelColor.warning)
+    } else if let on = store.islandOn, on != store.islandShown, !store.islandBusy {
+      PianoNote(text: on ? PianoL10n.s(en: "The Dynamic Island comes with the next restart", zh: "已打开，重启平板后出现灵动岛")
+                         : PianoL10n.s(en: "The Dynamic Island goes with the next restart", zh: "已关闭，重启平板后灵动岛消失"), symbol: "arrow.clockwise.circle")
+    }
     PianoGroup(header: PianoL10n.s(en: "Flashlight brightness", zh: "手电筒打开时的亮度"),
                footer: PianoL10n.s(en: "A light that is on changes at once.", zh: "手电筒亮着时，选了就变。")) {
       PianoChoiceRow(id: "torch.100", title: PianoL10n.s(en: "Low", zh: "弱光"), chosen: store.torchChoiceMa == 100) { store.chooseTorchLevel(100) }
@@ -395,7 +407,10 @@ struct PianoBarPage: View {
   let model: PianoSettingsModel
 
   var body: some View {
-    PianoGroup(header: PianoL10n.s(en: "Shown in the menu bar", zh: "菜单栏上显示")) {
+    PianoGroup(header: PianoL10n.s(en: "Shown in the menu bar", zh: "菜单栏上显示"),
+               footer: model.store.islandShown ? PianoL10n.s(
+                 en: "Beside the Dynamic Island there is room for some of them only. These are left out first: GPU clock, CPU clock, memory, network speed, temperature, CPU load.",
+                 zh: "灵动岛旁边放不下全部内容，会依次省去：GPU 频率、CPU 频率、内存占用、实时网速、机身温度、CPU 占用。") : nil) {
       flag("cust.bar.cpu", .ErhaiFlagBarCpu, PianoL10n.s(en: "CPU load", zh: "CPU 占用"))
       PianoLine()
       flag("cust.bar.clock", .PianoBarClock, PianoL10n.s(en: "CPU clock", zh: "CPU 频率"))

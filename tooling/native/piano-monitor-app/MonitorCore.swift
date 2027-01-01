@@ -383,9 +383,10 @@ struct MenuLabel: Equatable {
   }
 
   static func reading(sample: Sample, cpuMhz: Double?, defaults: UserDefaults, includePower: Bool = true) -> MenuLabel {
-    func show(_ key: String) -> Bool {
-      defaults.object(forKey: key) == nil || defaults.bool(forKey: key)
-    }
+    reading(sample: sample, cpuMhz: cpuMhz, includePower: includePower) { defaults.object(forKey: $0) == nil || defaults.bool(forKey: $0) }
+  }
+
+  static func reading(sample: Sample, cpuMhz: Double?, includePower: Bool, show: (String) -> Bool) -> MenuLabel {
     var parts: [String] = [], widths: [String] = []
     func append(_ part: String, reserving width: String) {
       parts.append(part)
@@ -449,6 +450,7 @@ final class MonitorModel {
   private let readSample: () -> Sample
   private let readSettings: () -> PowerSettingsSnapshot
   private let writeSetting: (String, String) -> PowerSettingsSnapshot
+  private let writeSlowly: (String, String) async -> PowerSettingsSnapshot
   @ObservationIgnored private var closedInterval: TimeInterval
   @ObservationIgnored var onSample: (() -> Void)?
 
@@ -466,12 +468,16 @@ final class MonitorModel {
   init(defaults: UserDefaults = .standard, readSample: @escaping () -> Sample = MonitorRead.sample,
        readSettings: @escaping () -> PowerSettingsSnapshot = BootFlagClient.readPowerSettings,
        writeSetting: @escaping (String, String) -> PowerSettingsSnapshot = BootFlagClient.setPowerSetting,
+       writeSlowly: @escaping (String, String) async -> PowerSettingsSnapshot = { key, value in
+         await Task.detached { BootFlagClient.setPowerSetting(key: key, value: value) }.value
+       },
        session: MonitorSession = .current, workspace: NotificationCenter = NSWorkspace.shared.notificationCenter,
        lockNotifications: NotificationCenter = DistributedNotificationCenter.default()) {
     self.defaults = defaults
     self.readSample = readSample
     self.readSettings = readSettings
     self.writeSetting = writeSetting
+    self.writeSlowly = writeSlowly
     self.session = session
     let configured = defaults.double(forKey: "closedPollIntervalSeconds")
     closedInterval = configured.isFinite && configured >= 1 ? configured : 5
@@ -562,6 +568,14 @@ final class MonitorModel {
     applyPowerSetting(key: "AutoDeepSleepOnDisplayOff", value: enabled ? "on" : "off")
   }
 
+  /// The boot menu is written for it, which takes a second or more: nil, or why it was not.
+  func setDynamicIsland(_ on: Bool) async -> String? {
+    let reply = await writeSlowly("DynamicIsland", on ? "on" : "off")
+    guard reply.ok else { return reply.error }
+    powerSettings = reply
+    return nil
+  }
+
   private func applyPowerSetting(key: String, value: String) {
     let reply = writeSetting(key, value)
     if reply.ok {
@@ -601,6 +615,7 @@ struct PowerSettingsSnapshot: Equatable, Sendable {
   var autoBrightness = true
   var chargeLimit = false
   var autoDeepSleep = true
+  var dynamicIsland: Bool?        // nil: a daemon without it
   var backlightRequested: Int = -1
   var displayOffRequests: UInt64 = 0
   var displayOffServed: Int64 = -1
@@ -675,6 +690,7 @@ enum BootFlagClient {
         if let v = xpc_dictionary_get_string(a, "AutoDeepSleepOnDisplayOff") {
           s.autoDeepSleep = String(cString: v) != "off"
         }
+        s.dynamicIsland = xpc_dictionary_get_string(a, "DynamicIsland").map { String(cString: $0) != "off" }
         s.backlightRequested = xpc_dictionary_get_value(a, "backlight") != nil
           ? Int(xpc_dictionary_get_int64(a, "backlight")) : -1
         s.displayOffRequests = xpc_dictionary_get_uint64(a, "requests")

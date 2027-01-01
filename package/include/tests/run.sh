@@ -10,6 +10,7 @@
 # PianoCamera, PianoBluetooth and PianoWifi run it before their own tests (one full image build runs it several times already).
 # PianoUnitMac.h's sibling PianoUnitIdentity.h (the unit's MLB and ROM into NVRAM from the device tree, docs/identity.md section 11)
 # is unit_identity_host. PianoSmmuLeaf.h (the stage-1 leaf and the ASID of every translating bank) is smmu_leaf_host.
+# PianoIsland.h (piano-island=0: the device tree without the Dynamic Island's two values, docs/island.md) is island_host.
 # PianoCallerPrivilege.h (root, the console user or neither: who sets the charge and audio controls) is caller_privilege_host.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -21,7 +22,7 @@ flags=(-Wall -Wextra -Werror)
 if [[ ${1:-} == --sanitize ]]; then
   flags+=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
 fi
-for t in scm_lock_host wcn_rails_host mm_votes_host spmi_lock_host gpu_preset_host piano_ram_host piano_mem_host poll_backoff_host dark_idle_host unit_mac_host if_self_name_host unit_identity_host smmu_leaf_host; do
+for t in scm_lock_host wcn_rails_host mm_votes_host spmi_lock_host gpu_preset_host piano_ram_host piano_mem_host poll_backoff_host dark_idle_host unit_mac_host if_self_name_host unit_identity_host island_host smmu_leaf_host; do
   "${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$P" "$P/tests/$t.cpp" -o "$T/$t"
   "$T/$t"
 done

@@ -68,6 +68,10 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     return self;
 }
 
+const ErhaiFlag PianoBarGivesWay[kPianoBarGivesWayCount] = {
+    PianoBarGPU, PianoBarClock, ErhaiFlagBarMemory, ErhaiFlagBarNetwork, PianoBarSkin, ErhaiFlagBarCpu, ErhaiFlagBarPower,
+};
+
 static BOOL showsPower(ErhaiPrefs prefs, ErhaiPowerSample power) {
     return prefs.flags[ErhaiFlagBarPower] && (power.online || prefs.flags[ErhaiFlagBarPowerOnBattery]);
 }
@@ -94,6 +98,34 @@ static BOOL showsPower(ErhaiPrefs prefs, ErhaiPowerSample power) {
             showMem, showMem && mem.valid ? ErhaiPercent(mem.usedPercent) : @"",
             showNet, txDominant, rxBuf, txBuf,
             showPwr, showPwr && power.fastCharging, showPwr ? barPower(power) : @""];
+}
+
+- (CGFloat)reservedWidthForPrefs:(ErhaiPrefs)prefs power:(ErhaiPowerSample)power pianoWidths:(NSString *)pianoWidths {
+    CGFloat width = 2.0 * kOuterMarginX;
+    unsigned columns = 0;
+    const struct { BOOL shown; CGFloat width; } slots[] = {
+        { prefs.flags[ErhaiFlagBarCpu], ceil(_cpuIcon.size.width) + kIconTextGapX + _pctW },
+        { prefs.flags[ErhaiFlagBarMemory], ceil(_memIcon.size.width) + kIconTextGapX + _pctW },
+        { prefs.flags[ErhaiFlagBarNetwork], prefs.flags[ErhaiFlagBarNetDualStacked] ? kNetDualColWidth
+              : MAX(ceil(_netDownIcon.size.width), ceil(_netUpIcon.size.width)) + 3.0 + _netW },
+        { showsPower(prefs, power), MAX(ceil(_boltIcon.size.width), ceil(_boltFastIcon.size.width)) + kIconTextGapX + _powerW },
+        { pianoWidths.length > 0, ceil([pianoWidths sizeWithAttributes:@{ NSFontAttributeName: _barFont }].width) },
+    };
+    for (size_t i = 0; i < sizeof slots / sizeof *slots; ++i) {
+        if (slots[i].shown) width += slots[i].width + (columns++ ? kItemGapX : 0.0);
+    }
+    return columns ? ceil(width) : width + ceil(_gaugeIcon.size.width);
+}
+
+- (ErhaiPrefs)fitPrefs:(ErhaiPrefs)prefs
+                 power:(ErhaiPowerSample)power
+                  room:(CGFloat)room
+           pianoWidths:(NSString * (^)(ErhaiPrefs prefs))pianoWidths {
+    for (size_t i = 0; i < kPianoBarGivesWayCount; ++i) {
+        if ([self reservedWidthForPrefs:prefs power:power pianoWidths:pianoWidths(prefs)] <= room) break;
+        prefs.flags[PianoBarGivesWay[i]] = NO;
+    }
+    return prefs;
 }
 
 static void drawTintedIcon(CGContextRef cgCtx, NSImage *icon, CGRect rect, CGColorRef fgColor) {

@@ -558,6 +558,7 @@ closing and opening and the charger coming and going.
 |---|---|---|---|
 | cover close on battery (`LidCloseOnBattery`) | `sleep` (default) / `displayOff` | `machdep.piano_policy_lid_sleep_batt` 1 / 0 (1) | `view()`: battery with 0 gives `Close::lock` ("on battery: display off only"): the lock-only sequence (DisableClamshell, ClamshellClosed), the agent's `pmset displaysleepnow` |
 | power key short press (`PowerKeyShortPress`) | `displayOff` (default in the plist) / `sleep` | `machdep.piano_policy_powerkey_action` 1 / 0 (0) | `Engine::powerKey`: `Key::displayOff` with `Kind::displaySleep` |
+| macOS's Dynamic Island (`DynamicIsland`, 2027-01-01; host-tested) | `on` (default) / `off` | no sysctl: the word `piano-island=0` in the boot menu, for the next restart | none; the daemon runs `piano-update island` and keeps the choice only when the menu was written ([island.md](island.md)) |
 
 A display-off press bumps the property `piano-policy-display-sleep-requests` on the PianoPolicy service (with a
 `kIOMessageServicePropertyChange` named after it); piano-power-settings sees the counter rise, runs `/usr/bin/pmset displaysleepnow`

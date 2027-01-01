@@ -227,13 +227,35 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [self updateStatusBarImage];
 }
 
+static NSString *barWidths(id<PianoPanelServices> services, ErhaiPrefs prefs) {
+    return [services barWidthsWithClock:prefs.flags[PianoBarClock] gpu:prefs.flags[PianoBarGPU] skin:prefs.flags[PianoBarSkin]];
+}
+
+// The readings that have room beside macOS's Dynamic Island; what it covers macOS hides, and then the whole item. The island is on
+// the built-in screen only, and the item has one width for all screens.
+- (ErhaiPrefs)barPrefs {
+    ErhaiPrefs prefs = _store.prefs;
+    if (!self.services.islandShown) return prefs;
+    for (NSScreen *screen in NSScreen.screens) {
+        NSNumber *number = screen.deviceDescription[@"NSScreenNumber"];
+        if (!number || !CGDisplayIsBuiltin(number.unsignedIntValue)) continue;
+        NSWindow *window = self.statusItem.button.window;
+        CGFloat right = window.screen == screen ? NSMaxX(window.frame) - NSMinX(screen.frame) : 0.0;
+        id<PianoPanelServices> services = self.services;
+        return [_barRenderer fitPrefs:prefs power:_samples.power
+                                 room:piano_island_bar_room(NSWidth(screen.frame), NSHeight(screen.frame), right)
+                          pianoWidths:^NSString *(ErhaiPrefs p) { return barWidths(services, p); }];
+    }
+    return prefs;
+}
+
 - (void)updateStatusBarImage {
     NSStatusBarButton *btn = self.statusItem.button;
     if (!btn || !_barContentLayer) return;
 
-    ErhaiPrefs prefs = _store.prefs;
-    _barRenderer.pianoText = self.services.barText;
-    _barRenderer.pianoWidthSample = self.services.barWidthSample;
+    ErhaiPrefs prefs = [self barPrefs];
+    _barRenderer.pianoText = [self.services barTextWithClock:prefs.flags[PianoBarClock] gpu:prefs.flags[PianoBarGPU] skin:prefs.flags[PianoBarSkin]];
+    _barRenderer.pianoWidthSample = barWidths(self.services, prefs);
     NSString *sig = [_barRenderer signatureForPrefs:prefs cpu:_samples.cpu memory:_samples.memory network:_samples.network power:_samples.power];
     NSAppearance *appearance = btn.effectiveAppearance ?: [NSAppearance currentDrawingAppearance];
     NSAppearanceName appearanceName = appearance.name ?: @"";
@@ -259,7 +281,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
                                                      outWidth:&newWidth];
     if (!cgImg) return;
 
-    btn.accessibilityLabel = self.services.barText.length ? self.services.barText : NSProcessInfo.processInfo.processName;
+    btn.accessibilityLabel = _barRenderer.pianoText.length ? _barRenderer.pianoText : NSProcessInfo.processInfo.processName;
     _lastBarSignature = sig;
     _lastAppearanceName = [appearanceName copy];
 

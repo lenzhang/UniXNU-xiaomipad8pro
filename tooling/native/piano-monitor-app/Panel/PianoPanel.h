@@ -11,6 +11,7 @@
 #import "../../piano-torch/piano-torch-client.h"
 #import "../TouchLock/PianoTouchLockClient.h"
 #import "../../piano-pen-pair/PenPair.h"
+#import "../../piano-island/IslandStrip.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -75,8 +76,10 @@ typedef struct {
 - (nullable NSString *)loginEnabled:(BOOL)enabled;
 @property (nonatomic, readonly) NSViewController *panelController;
 - (void)fitPanel:(CGFloat)available;                  // the height below the menu bar
-@property (nonatomic, readonly) NSString *barText;
-@property (nonatomic, readonly) NSString *barWidthSample;
+// The clocks and the temperature as one text, for the flags of PREFS, and the widest it gets.
+- (NSString *)barTextWithClock:(BOOL)clock gpu:(BOOL)gpu skin:(BOOL)skin;
+- (NSString *)barWidthsWithClock:(BOOL)clock gpu:(BOOL)gpu skin:(BOOL)skin;
+@property (nonatomic, readonly) BOOL islandShown;     // macOS has its Dynamic Island in this boot
 @property (nonatomic, readonly) BOOL sampling;
 @property (nonatomic, readonly) BOOL watching;        // the panel, or the window's page of readings, is on the screen
 - (void)startSampling:(void (^)(void))tick;

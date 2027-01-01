@@ -180,6 +180,10 @@ final class PianoControlCenterStore: ObservableObject {
   @Published var autoBrightnessOn: Bool = true
   @Published var autoRotateOn: Bool = true
   @Published var smoothFirstOn: Bool = false
+  @Published var islandOn: Bool?              // the choice for the next start; nil: piano-power-settings does not answer
+  @Published var islandBusy = false           // the start menu is being written
+  @Published var islandProblem: String?       // why the last choice was not kept
+  @Published var islandShown = piano_island_shown()   // what this boot has
 
   @Published var torchAvailable: Bool = false
   @Published var torchLevelMa: Int32 = 0
@@ -200,6 +204,7 @@ final class PianoControlCenterStore: ObservableObject {
   var onSetTorchLevel: ((Int32) -> Void)?
   var onSetLidSleep: ((Bool) -> Void)?
   var onSetPowerKeyDisplayOff: ((Bool) -> Void)?
+  var onSetIsland: ((Bool) -> Void)?
   var onCheckWirelessOTA: (() -> Void)?
   var onOpenTouchLock: ((String?) -> Void)?   // "pin" or "pattern": straight to its setup
   var onOpenSettings: ((PianoSettingsSection?) -> Void)?   // nil: the page shown last
