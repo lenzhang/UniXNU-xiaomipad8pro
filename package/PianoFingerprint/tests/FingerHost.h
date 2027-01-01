@@ -101,12 +101,13 @@ struct IOSubMemoryDescriptor : IOMemoryDescriptor {
 };
 typedef IOReturn (*IOWorkLoopAction)(OSObject *, void *, void *, void *, void *);
 struct IOWorkLoop { IOReturn runAction(IOWorkLoopAction f, OSObject *t, void *a) { return f(t, a, nullptr, nullptr, nullptr); } };
+inline bool gMemoryHeld;   // what ioreg shows
 struct IOService : OSObject {
     virtual bool start(IOService *) { return true; }
     virtual void stop(IOService *) {}
     void registerService() {}
     void setProperty(const char *, const char *) {}
-    void setProperty(const char *, bool) {}
+    void setProperty(const char *name, bool v) { if (!strcmp(name, "memory-held")) gMemoryHeld = v; }
     void setProperty(const char *, unsigned long long, unsigned) {}
     IOWorkLoop *getWorkLoop() { static IOWorkLoop w; return &w; }
     static OSDictionary *serviceMatching(const char *) { return new OSDictionary; }

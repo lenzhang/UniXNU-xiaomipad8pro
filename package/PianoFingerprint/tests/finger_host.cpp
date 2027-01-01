@@ -8,16 +8,29 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 extern "C" volatile uint32_t sm8750_scm_bridged;
 volatile uint32_t sm8750_scm_bridged = 1;
 static std::set<uint64_t> gBridges;
-static int piano_scm_bridge_enable(Sm8750Scm *, volatile uint32_t *, Sm8750SmcResult *) { return 1; }
-static int piano_scm_bridge_begin(Sm8750Scm *, const volatile uint32_t *, uint64_t pa, uint64_t, uint64_t *h) { gBridges.insert(pa); *h = pa; return 0; }
+static int gBridgesOn = 1, gBeginFails;   // 0: this secure world has no bridges
+static bool gNoHandle;
+static int piano_scm_bridge_enable(Sm8750Scm *, volatile uint32_t *, Sm8750SmcResult *) { return gBridgesOn; }
+static int piano_scm_bridge_begin(Sm8750Scm *, const volatile uint32_t *, uint64_t pa, uint64_t, uint64_t *h)
+{
+    *h = 0;
+    if (!gBridgesOn) return 0;
+    if (gBeginFails) return -1;
+    gBridges.insert(pa);
+    if (!gNoHandle) *h = pa;
+    return 0;
+}
 static int piano_scm_bridge_end(Sm8750Scm *, uint64_t h) { return gBridges.erase(h) ? 0 : -5; }
 
+#define private public   // to release, as QTEE does, outside a call
 #include "../PianoFingerprint.cpp"
+#undef private
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 
@@ -54,7 +67,9 @@ static std::function<void(uint8_t *)> gSensor;              // what the applicat
 static int32_t gSensorStatus;
 static bool gAsk;                                            // the application asks the storage listener in the middle
 static uint32_t gListenerAnswer, gMapped, gCommands;
-static std::vector<uint32_t> gReleases;                      // what QTEE still has to release
+static std::map<uint32_t, int> gMaps;                        // the mappings QTEE holds, by id: none of them may be given out again
+static bool gKeepsMap, gTakesTwice, gRefused;                // it does not release one; it takes one reference more; it got none
+static Sm8750ScmStatus gEnd;                                 // how the next call to the application ends, when not in order
 struct Step { int at; uint32_t object, op; uint8_t *buffer; } gStep;
 
 static uint8_t *at(uint64_t pa)
@@ -100,7 +115,12 @@ static Sm8750ScmStatus work(Sm8750SmcResult *r)
         return done(r, 0);
     }
     if (object == kListener) return done(r, 0);
-    if (object == kLoader) { wr(slot(ib + ob + io), kApp); ++gHeld[kApp]; return done(r, 0); }
+    if (object == kLoader) {   // it is through with the image
+        memset(out, 0, gTeeWork->outBuf.bytes);
+        wr(out, 1u << 16); wr(out + 4, QTEE_OP_RELEASE); wr(out + 8, 1); wr(out + 12, rd(slot(ib + ob)));
+        wr(slot(ib + ob + io), kApp); ++gHeld[kApp];
+        return done(r, 0);
+    }
     CHECK(object == kApp);
     const uint32_t shm = rd(slot(ib + ob));
     if (gStep.at == 0) {
@@ -109,11 +129,21 @@ static Sm8750ScmStatus work(Sm8750SmcResult *r)
         return ask(r, QTEE_OBJ_LOCAL, 0, 1u << 4 | 1u << 8 | 1u << 12, {40, 20, shm, 0, 0, 0});
     }
     if (gStep.at == 1) {
-        CHECK(rd(out) == 0);
+        if ((gRefused = rd(out) != 0)) {   // no mapping: the call fails, and the buffer is released
+            memset(out, 0, gTeeWork->outBuf.bytes);
+            wr(out, 1u << 16); wr(out + 4, QTEE_OP_RELEASE); wr(out + 8, 1); wr(out + 12, shm);
+            return done(r, QTEE_ERR_UNAVAIL);
+        }
         uint64_t pa; memcpy(&pa, out + 40, 8);
         gMapped = rd(out + 16 + 16);
+        CHECK(!gMaps.count(gMapped));
+        gMaps[gMapped] = 1;
         gStep.buffer = at(pa);
         CHECK(gStep.buffer);
+        gStep.at = 4;
+        if (gTakesTwice) { ++gMaps[gMapped]; return ask(r, gMapped, QTEE_OP_RETAIN, 0, {}); }
+    }
+    if (gStep.at == 4) {
         gStep.at = 2;
         if (gAsk) return ask(r, PIANO_FP_OBJ_USER_BASE, 0, 0, {});
     }
@@ -125,7 +155,8 @@ static Sm8750ScmStatus work(Sm8750SmcResult *r)
     memcpy(in + rd(slot(ib + 1)), status, 8);
     // Both references go with the answer, as one asynchronous message.
     memset(out, 0, gTeeWork->outBuf.bytes);
-    wr(out, 1u << 16); wr(out + 4, QTEE_OP_RELEASE); wr(out + 8, 2); wr(out + 12, gMapped); wr(out + 16, shm);
+    wr(out, 1u << 16); wr(out + 4, QTEE_OP_RELEASE); wr(out + 8, gKeepsMap ? 1 : 2); wr(out + 12, shm); wr(out + 16, gMapped);
+    if (!gKeepsMap && !--gMaps[gMapped]) gMaps.erase(gMapped);
     return done(r, 0);
 }
 
@@ -139,6 +170,7 @@ Sm8750ScmStatus Sm8750ScmCall(Sm8750Scm *, uint32_t fid, uint32_t, const uint64_
 {
     *r = {};
     if (!a[0]) return Sm8750ScmOk;
+    if (gEnd && gStep.at == 2) return std::exchange(gEnd, Sm8750ScmOk);
     if (fid == 0x72000602u) gStep = {};
     return work(r);
 }
@@ -220,12 +252,45 @@ static void match(uint8_t *b, uint32_t uid)
     wr(b + 0x6c, 1u << 7); wr(b + 0x70, 1); wr(b + 0x80, 0x40000000 | uid); wr(b + 0x84, 0x1234);
     b[0x2ac] = 0; wr(b + 0x2b5, 99); wr(b + 0x2c9, 5); wr(b + 0x2d1, 77);
 }
-static void clean()
+// Releases that come later: one reference on each of these mappings.
+static void letGo(std::vector<uint32_t> ids)
 {
-    for (auto &h : gHeld) CHECK(h.second == 0);
+    TeeWork *w = gTeeWork;
+    IOLockLock(gDriver->fTeeLock);
+    for (uint32_t id : ids) {
+        uint8_t m[16] = {};
+        uint32_t none[PIANO_FP_TEE_MAX_RELEASES], n = 0;
+        wr(m, 1u << 16); wr(m + 4, QTEE_OP_RELEASE); wr(m + 8, 1); wr(m + 12, id);
+        drainAsyncReleases(w, m, sizeof m, 0, none, &n);
+        if (!--gMaps[id]) gMaps.erase(id);
+    }
+    gDriver->tidyTee();
+    IOLockUnlock(gDriver->fTeeLock);
+}
+static uint32_t waiting()
+{
     PianoFpStatus s;
     gDriver->fillStatus(&s);
-    CHECK(s.tee_objects == 0 && s.shm_buffers == 0 && s.shm_waiting == 0);
+    return s.shm_waiting;
+}
+// What a restart does. The old state stays reachable, so that a leak checker sees only real leaks.
+static void restart()
+{
+    static std::vector<TeeWork *> old;
+    old.push_back(std::exchange(gTeeWork, nullptr));
+    for (BootSlab &s : gBootSlabs) s = {};
+    gHeld.clear(); gBridges.clear(); gMaps.clear(); gLog.clear(); gEnd = Sm8750ScmOk;
+}
+static void clean(int line = __builtin_LINE())
+{
+    PianoFpStatus s;
+    gDriver->fillStatus(&s);
+    bool held = false;
+    for (auto &h : gHeld) held |= h.second != 0;
+    if (held || s.tee_objects || s.shm_buffers) {
+        fprintf(stderr, "%s:%d: QTEE or the driver still holds something (%u objects, %u buffers)\n", __FILE__, line, s.tee_objects, s.shm_buffers);
+        exit(1);
+    }
 }
 
 int main()
@@ -382,6 +447,124 @@ int main()
         for (int i = 0; i < 200; ++i) { Program q; q.open(); q.command(1010, 0x80); q.die(); }
         clean();
     }
+    CHECK(gLog.empty());
+    // A program gives memory back while QTEE still has it: with and without bridges it goes when QTEE releases it, not before.
+    for (int bridges : {1, 0}) {
+        restart();
+        gBridgesOn = bridges;
+        Program p;
+        p.open();
+        gKeepsMap = true;
+        p.command(1010, 0x80);
+        gKeepsMap = false;
+        const uint32_t held = gMapped;
+        const long memories = gMemories;
+        p.call(kPianoFpSelTeeFreeShm, {p.handle}, 0);
+        CHECK(waiting() == 1 && gMemories == memories);
+        p.call(kPianoFpSelTeeFreeShm, {p.handle}, 0, kIOReturnNotFound);
+        letGo({held});
+        CHECK(waiting() == 0 && gMemories == memories - 2);   // the buffer and the program's copy
+        // And in the middle of a call.
+        p.memory(4096, true);
+        const uint32_t idle = p.handle;
+        p.memory(0xd134, false);
+        gAsk = true;
+        p.command(1010, 0x80);
+        CHECK(p.reply.state == kPianoFpTeeNeedCallback);
+        p.call(kPianoFpSelTeeFreeShm, {idle}, 0);
+        p.call(kPianoFpSelTeeFreeShm, {p.handle}, 0);
+        CHECK(waiting() == 2);
+        PianoFpTeeCbReply answer = {};
+        CHECK(!p.send(kPianoFpSelTeeCallbackReply, &answer, sizeof answer) && p.reply.state == kPianoFpTeeDone);
+        gAsk = false;
+        CHECK(waiting() == 0);
+        p.die();
+        clean();
+    }
+    // QTEE takes a second reference on a mapping and releases one: the id is not free, and the memory stays.
+    {
+        restart();
+        gBridgesOn = 1;
+        Program p;
+        p.open();
+        gTakesTwice = true;
+        p.command(1010, 0x80);
+        gTakesTwice = false;
+        const uint32_t held = gMapped;
+        for (uint32_t i = 0; i < kMapIds + 8; ++i) p.command(1010, 0x80);   // the mock QTEE checks each id it gets
+        CHECK(gMaps.size() == 1);
+        p.call(kPianoFpSelTeeFreeShm, {p.handle}, 0);
+        CHECK(waiting() == 1);
+        letGo({held});
+        CHECK(waiting() == 0);
+        p.die();
+        clean();
+    }
+    // It holds every id: no mapping is made, also not with the ids of memory that is gone, until it releases some.
+    {
+        restart();
+        Program p;
+        p.open();
+        gKeepsMap = true;
+        for (uint32_t i = 0; i < kMapIds; ++i) p.command(1010, 0x80);
+        CHECK(!gRefused && gMaps.size() == kMapIds);
+        gTeeWork->shm[p.handle].refs = 0;   // QTEE's count and ours do not agree
+        p.call(kPianoFpSelTeeFreeShm, {p.handle}, 0);
+        p.memory(0xd134, false);
+        p.command(1010, 0x80);
+        CHECK(gRefused && p.reply.qtee_result != 0);
+        gKeepsMap = false;
+        letGo({PIANO_FP_OBJ_MAP_BASE + 5});
+        CHECK(gTeeWork->shm[p.handle].refs == 0);
+        p.command(1010, 0x80);
+        CHECK(!gRefused && gMapped == PIANO_FP_OBJ_MAP_BASE + 5);
+        p.die();
+        gMaps.clear();
+        clean();
+    }
+    // A call without a certain end: no memory goes back any more, with and without bridges, whoever gives it or dies.
+    for (int bridges : {1, 0}) for (Sm8750ScmStatus end : {Sm8750ScmTimeout, Sm8750ScmWaitqError, Sm8750ScmIoError}) {
+        restart();
+        gBridgesOn = bridges;
+        Program p;
+        p.open();
+        p.memory(4096, true);
+        const uint32_t idle = p.handle;
+        p.memory(0xd134, false);
+        gAsk = true;
+        p.command(1010, 0x80);
+        gAsk = false;
+        gEnd = end;
+        PianoFpTeeCbReply answer = {};
+        CHECK(!p.send(kPianoFpSelTeeCallbackReply, &answer, sizeof answer) && p.reply.state == kPianoFpTeeError);
+        const long memories = gMemories;
+        p.call(kPianoFpSelTeeFreeShm, {idle}, 0);
+        p.call(kPianoFpSelTeeFreeShm, {p.handle}, 0);
+        CHECK(p.invoke(1, 2, {}) == kIOReturnNotOpen);
+        p.call(kPianoFpSelTeeAllocShm, {4096, 1}, 3, kIOReturnNotOpen);
+        p.die();
+        CHECK(gMemories == memories && waiting() == 3 && gTeeWork->failed);
+    }
+    // No bridge came, or one without a handle: the secure world may have it all the same.
+    {
+        restart();
+        gBridgesOn = 1;
+        Program p;
+        long memories = gMemories;
+        gNoHandle = true;
+        p.memory(4096, true);
+        gNoHandle = false;
+        p.call(kPianoFpSelTeeFreeShm, {p.handle}, 0);
+        CHECK(waiting() == 1 && gMemories == memories + 1);
+        gBeginFails = 1;
+        p.call(kPianoFpSelTeeAllocShm, {4096, 1}, 3, kIOReturnNotPermitted);
+        gBeginFails = 0;
+        CHECK(waiting() == 2 && gMemories == memories + 2);
+        p.call(kPianoFpSelTeeAllocShm, {4096, 1}, 3, kIOReturnNotOpen);
+        p.die();
+        CHECK(gMemories == memories + 2);
+        restart();
+    }
     // Nothing that does not fit.
     {
         Program p;
@@ -404,7 +587,17 @@ int main()
         p.call(kPianoFpSelTeeReserve, {0}, 0);
         CHECK(gMemories == idle + 2);
         p.die();
-        CHECK(gMemories == idle);
+        CHECK(gMemories == idle && !gMemoryHeld);
+        // QTEE keeps the application's image: ioreg shows it.
+        Program q;
+        q.memory(12 * 1024 * 1024, true);
+        ++gTeeWork->shm[q.handle].refs;
+        q.memory(1028 * 1024, true);
+        q.die();
+        CHECK(gMemoryHeld && gMemories == idle + 2);
+        for (ContigBuf &b : gTeeWork->shm) b.refs = 0;
+        Program().die();
+        CHECK(!gMemoryHeld && gMemories == idle);
     }
     // The sensor: the old user's late close does not turn it off for the new one.
     {
@@ -422,7 +615,6 @@ int main()
         b.die();
         CHECK(!gRail);
     }
-    CHECK(gLog.empty());
-    puts("PianoFingerprint: matches, lies, misses, deaths, ids, memory and the sensor's owner pass");
+    puts("PianoFingerprint: matches, lies, misses, deaths, ids, memory QTEE keeps, and the sensor's owner pass");
     return 0;
 }

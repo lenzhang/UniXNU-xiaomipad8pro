@@ -10,4 +10,4 @@ credential manager and key store hear of a matching finger. Contributed in
 - It never writes RPMB. It takes no memory, rail or interrupt before the sensor is used.
 
 On by default; `piano-fp=0` leaves it out. Everything else: [docs/drivers/fingerprint-touchid.md](../../docs/drivers/fingerprint-touchid.md).
-Tests: `python3 package/PianoFingerprint/tests/test_finger.py` (`--mutants` breaks the driver in 31 ways and expects each to be found).
+Tests: `python3 package/PianoFingerprint/tests/test_finger.py` (`--mutants` breaks the driver in 40 ways and expects each to be found).

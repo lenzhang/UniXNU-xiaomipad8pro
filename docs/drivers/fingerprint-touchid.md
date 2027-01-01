@@ -39,6 +39,11 @@ Cost: without an enrolled finger there is no process of its own (macOS starts th
 memory, no rail, no interrupt. With one, the driver holds 15 MiB ready, because `gfpia` needs them in one piece. The sensor has power only
 while macOS waits for a finger, and it is off before the tablet sleeps.
 
+Memory shared with the secure world goes back only when QTEE has released every reference on it and, where bridges are on, its bridge.
+After a call without a certain end nothing goes back and nothing more is asked until the next start; then there is no Touch ID. One use
+of the sensor shares at most 1170 pages (18.3 MiB, copies included). The driver never holds more than 63 such buffers: a QTEE that
+released none would end Touch ID after about ten uses and cost about 11,800 pages (184 MiB) until the next start.
+
 ## 3. Who can say "matched"
 
 Only `gfpia`:
@@ -54,6 +59,8 @@ Only `gfpia`:
 
 - **After a start the password (or PIN, pattern or face, which use it) comes first.** A finger opens an account only after its password
   did since the start, as on a Mac.
+- **Any lock ends what a match allowed**: of the screen, at once or after a delay, and of the account's keys. The next unlock needs a new
+  touch.
 - **Five wrong fingers in a row** and the password is needed. Losing the sensor or a retry counts as no try.
 - Password, PIN, pattern, face unlock and the keyboard cover do not go through any of this.
 - `sudo`: macOS's own way, `auth sufficient pam_tid.so` in `/etc/pam.d/sudo_local`. Nothing here changes that file.
@@ -94,6 +101,7 @@ Without a finger:
 | `ioreg -rc PianoFingerprint`, start time, password, PIN, pattern, face, cover | `memory-held` and `sensor-powered` are No or missing, everything as in the version before |
 | `piano-touchid off`, restart; `on` | Apple's service, no Touch ID in System Settings; back again |
 | files removed from the ESP and the folder, restart | the same as off |
+| System Settings > Touch ID & Password > add, password, cancel without a touch | `memory-held` is No again: QTEE let go of the 12 MiB image |
 | `kill -9` of the service four times within a minute | Apple's service is back, password works |
 
 With a finger:

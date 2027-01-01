@@ -236,7 +236,7 @@ struct ContigBuf {
     int8_t   slabIndex;        // >= 0 when lent from gBootSlabs[]
     bool fromLowPool;
     bool inUse;
-    bool dead;                 // its client is gone; freed when QTEE lets go
+    bool dead;                 // its client is gone or gave it back; freed when QTEE lets go
     void *owner;
 };
 
@@ -514,6 +514,7 @@ struct TeeWork {
     ContigBuf outBuf;
     ContigBuf shm[PIANO_FP_OBJ_SHM_MAX + 1];  // 1-indexed handles 1..63
     uint8_t mapOwner[kMapIds];                // mapping id - PIANO_FP_OBJ_MAP_BASE -> shm handle, 0 free, kStaleMap
+    uint8_t mapRefs[kMapIds];                 // references QTEE holds on that id; one that reaches 255 is never free again
     uint32_t nextMap;
     uint32_t nextSlot;
     struct Remote { uint32_t id; bool orphan; void *owner; } remotes[kRemotes];   // objects of QTEE the clients hold
@@ -567,18 +568,18 @@ static uint32_t findShmHandleForObj(const TeeWork *w, uint32_t objId)
     return 0u;
 }
 
-// A new id for a mapping of shm handle H. An id is free again when QTEE releases it; 3584 of them would otherwise last some 500 uses.
+// A new id for a mapping of shm handle H. An id is free again when QTEE released all it holds of it; 3584 of them would otherwise last
+// some 500 uses. None while QTEE holds them all.
 static uint32_t newMapId(TeeWork *w, uint32_t h)
 {
-    for (int stale = 0; stale < 2; ++stale) {
-        for (uint32_t i = 0; i < kMapIds; ++i) {
-            const uint32_t at = (w->nextMap + i) % kMapIds;
-            if (w->mapOwner[at] != (stale ? kStaleMap : 0u))
-                continue;
-            w->mapOwner[at] = static_cast<uint8_t>(h);
-            w->nextMap = at + 1u;
-            return PIANO_FP_OBJ_MAP_BASE + at;
-        }
+    for (uint32_t i = 0; i < kMapIds; ++i) {
+        const uint32_t at = (w->nextMap + i) % kMapIds;
+        if (w->mapOwner[at])
+            continue;
+        w->mapOwner[at] = static_cast<uint8_t>(h);
+        w->mapRefs[at] = 1u;
+        w->nextMap = at + 1u;
+        return PIANO_FP_OBJ_MAP_BASE + at;
     }
     return 0u;
 }
@@ -587,8 +588,15 @@ static uint32_t newMapId(TeeWork *w, uint32_t h)
 static void shmHeld(TeeWork *w, uint32_t objId, bool taken)
 {
     const uint32_t h = findShmHandleForObj(w, objId);
-    if (!taken && objId >= PIANO_FP_OBJ_MAP_BASE && objId < PIANO_FP_OBJ_MAP_END)
-        w->mapOwner[objId - PIANO_FP_OBJ_MAP_BASE] = 0u;
+    if (objId >= PIANO_FP_OBJ_MAP_BASE && objId < PIANO_FP_OBJ_MAP_END) {
+        const uint32_t at = objId - PIANO_FP_OBJ_MAP_BASE;
+        uint8_t &n = w->mapRefs[at];
+        if (n && n < 255u) {
+            n = static_cast<uint8_t>(taken ? n + 1u : n - 1u);
+            if (!n)
+                w->mapOwner[at] = 0u;
+        }
+    }
     if (!h)
         return;
     if (taken)
@@ -725,7 +733,7 @@ private:
     void noteResult();
     void tidyTee();
     void publish();
-    bool freeShm(ContigBuf &b);
+    void freeShm(ContigBuf &b);
 
     IOLock *fSensorLock = nullptr;
     IOLock *fTeeLock = nullptr;
@@ -900,7 +908,7 @@ void PianoFingerprint::stop(IOService *provider)
 void PianoFingerprint::publish()
 {
     setProperty("sensor-powered", fPowered);
-    setProperty("memory-held", gBootSlabs[0].va != nullptr);
+    setProperty("memory-held", gBootSlabs[0].mem || gBootSlabs[1].mem || gBootSlabs[2].mem);
     setProperty("rpmb-reads", fRpmbReads, 32);
     setProperty("rpmb-writes-refused", fRpmbWritesRefused, 32);
 }
@@ -1179,10 +1187,11 @@ IOReturn PianoFingerprint::teeOpen(int32_t *outBridges, uint32_t *outQueues)
     return kIOReturnSuccess;
 }
 
-// Give a buffer back; false when QTEE keeps its bridge, and the pages stay wired. With fTeeLock held, like the next two.
-bool PianoFingerprint::freeShm(ContigBuf &b)
+// Give a buffer back that QTEE holds nothing of (tidyTee). When it keeps the bridge, the pages and the slot stay taken until the next
+// start. With fTeeLock held, like the next two.
+void PianoFingerprint::freeShm(ContigBuf &b)
 {
-    int kept = 0;
+    int kept = gTeeWork->bridges && !b.bridgeHandle;   // a bridge without a handle cannot be deleted
     if (b.bridgeHandle) {
         piano_scm_kernel_take(&gScmLock);
         kept = piano_scm_bridge_end(&gTeeWork->scm, b.bridgeHandle);
@@ -1193,14 +1202,15 @@ bool PianoFingerprint::freeShm(ContigBuf &b)
         if (m == h)
             m = kStaleMap;
     if (kept) {
+        IOLog("PianoFingerprint: QTEE keeps buffer %u; its pages stay wired\n", h);
         b.inUse = false;
-        return false;
+        return;
     }
     releaseContig(b);
-    return true;
 }
 
-// Release what dead clients held in QTEE, newest first, then the memory QTEE let go of.
+// Release what dead clients held in QTEE, newest first, then the memory QTEE let go of. The one place that gives shared memory back:
+// never while a call is unfinished or after one without a certain end, and never a buffer QTEE holds a reference on.
 void PianoFingerprint::tidyTee()
 {
     TeeWork *w = gTeeWork;
@@ -1329,7 +1339,10 @@ IOReturn PianoFingerprint::teeAllocShm(void *owner, uint32_t reqBytes, bool dire
     piano_scm_kernel_give(&gScmLock);
     if (brErr) {
         IOLog("PianoFingerprint: no bridge to QTEE for %u bytes (%d)\n", buf.bytes, brErr);
-        releaseContig(buf);
+        // As in teeOpen: the bridge may be there, or still be made. The pages stay, and nothing more is asked of QTEE.
+        buf.inUse = false;
+        gTeeWork->shm[slot] = buf;
+        gTeeWork->failed = true;
         IOLockUnlock(fTeeLock);
         return kIOReturnNotPermitted;
     }
@@ -1353,8 +1366,9 @@ IOReturn PianoFingerprint::teeFreeShm(void *owner, uint32_t handle)
         IOLockUnlock(fTeeLock);
         return kIOReturnNotFound;
     }
-    if (!freeShm(gTeeWork->shm[handle]))
-        IOLog("PianoFingerprint: QTEE keeps buffer %u; its pages stay wired\n", handle);
+    gTeeWork->shm[handle].dead = true;
+    gTeeWork->shm[handle].owner = nullptr;
+    tidyTee();
     IOLockUnlock(fTeeLock);
     return kIOReturnSuccess;
 }
@@ -1401,10 +1415,10 @@ int PianoFingerprint::teeSmcExchange(bool callbackResponse, uint64_t *type, int6
             toPoc(w->shm[h].va, w->shm[h].bytes);
     }
 
-    if (st == Sm8750ScmTimeout) {
+    if (st == Sm8750ScmTimeout || st == Sm8750ScmWaitqError || st == Sm8750ScmIoError) {   // QTEE may still work on it
         w->failed = true;
-        IOLog("PianoFingerprint: QTEE SMC timed out (calls=%u waitq=%u x0=%lld)\n",
-              r.calls, r.waitq, static_cast<long long>(r.x0));
+        IOLog("PianoFingerprint: QTEE SMC without an end (%d calls=%u waitq=%u x0=%lld)\n",
+              int(st), r.calls, r.waitq, static_cast<long long>(r.x0));
         return -ETIMEDOUT;
     }
     if (st != Sm8750ScmOk)
