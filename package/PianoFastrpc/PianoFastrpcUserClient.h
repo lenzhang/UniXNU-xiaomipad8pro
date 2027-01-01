@@ -30,6 +30,9 @@ private:
     static IOReturn methodInvoke(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
     static IOReturn methodAlloc(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
     static IOReturn methodImport(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
+    static IOReturn methodImportRead(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
+    static IOReturn methodImportRelease(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
+    static IOReturn methodWindowMap(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
     static IOReturn methodFree(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
     static IOReturn methodMmap(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
     static IOReturn methodMunmap(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);

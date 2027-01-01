@@ -22,6 +22,10 @@ static_assert(PF_UC_SEL_INVOKE == 0 && PF_UC_SEL_ALLOC == 1 && PF_UC_SEL_FREE ==
               PF_UC_SEL_MMAP == 3 && PF_UC_SEL_MUNMAP == 4 && PF_UC_SEL_SET_OPTION == 5 && PF_UC_SEL_GET_INFO == 6 &&
               PF_UC_SEL_MEM_MAP == 8 && PF_UC_SEL_MEM_UNMAP == 9 && PF_UC_SEL_END_PROCESS == 10 &&
               PF_UC_SEL_IMPORT == 11 && sizeof(PfDspInvokeIndirect) == 16 && sizeof(PfDspImportIn) == 16);
+// Read-only imports: new numbers after the old table's end, which stays as it was.
+static_assert(PF_UC_SEL_IMPORT_READ == 12 && PF_UC_SEL_IMPORT_RELEASE == 13 && PF_UC_SEL_WINDOW_MAP == 14 &&
+              PF_UC_METHOD_COUNT == 15 && sizeof(PfDspImportReadIn) == 24 && sizeof(PfDspImportReadOut) == 16 &&
+              sizeof(PfDspWindowMapIn) == 24 && sizeof(PfDspWindowMapOut) == 16 && offsetof(PfDspWindowMapOut, dsp) == 8);
 #include "../PianoFastrpcWire.h"
 #include "../PianoFastrpcPool.h"
 #include "../PianoFastrpcFiles.h"
@@ -877,7 +881,7 @@ static void invoke_option(void)
 static void dispatch_table(void)
 {
     struct Entry { int id; };
-    const Entry table[PF_UC_METHOD_COUNT] = {{0}, {1}, {2}, {3}, {4}, {5}, {6}, {-7}, {8}, {9}, {10}, {11}};
+    const Entry table[PF_UC_METHOD_COUNT] = {{0}, {1}, {2}, {3}, {4}, {5}, {6}, {-7}, {8}, {9}, {10}, {11}, {12}, {13}, {14}};
     for (uint32_t sel = 0; sel < PF_UC_METHOD_COUNT; ++sel) {
         const Entry *e = pf_uc_dispatch_entry(table, PF_UC_METHOD_COUNT, sel);
         if (sel == PF_UC_SEL_RESERVED7) { CHECK_EQ(e == nullptr, true); continue; }

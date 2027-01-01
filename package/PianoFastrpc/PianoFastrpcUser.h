@@ -29,7 +29,10 @@
 #define PF_UC_SEL_MEM_UNMAP 9u
 #define PF_UC_SEL_END_PROCESS 10u
 #define PF_UC_SEL_IMPORT 11u
-#define PF_UC_METHOD_COUNT 12u
+#define PF_UC_SEL_IMPORT_READ 12u
+#define PF_UC_SEL_IMPORT_RELEASE 13u
+#define PF_UC_SEL_WINDOW_MAP 14u
+#define PF_UC_METHOD_COUNT 15u
 /* The table entry for a selector, or -1 (out of range, or the reserved 7): kIOReturnUnsupported. */
 static inline int pf_uc_method_index(uint32_t selector)
 {
@@ -38,6 +41,8 @@ static inline int pf_uc_method_index(uint32_t selector)
 #define PF_UC_INVOKE_MS 10000u        /* an ordinary invoke's wait: the unsigned shell's close teardown holds its
                                       * control thread for seconds without answering (ANA-fn-fastrpc-e0201) */
 #define PF_UC_BUFFERS 64u             /* buffers per client: handles 1..64, which are also the DSP's fd numbers */
+#define PF_UC_IMPORTS 64u             /* read-only imports per client: one bit each in PfClient::importing */
+#define PF_UC_IMPORT_BASE 0x10000     /* the first import's id. No id is a buffer handle, so a mix-up is EINVAL */
 
 #ifdef __cplusplus
 class IOMemoryDescriptor;
@@ -67,8 +72,21 @@ int pf_uc_alloc_buffer(PfClient *client, uint32_t bytes, uint32_t flags, int32_t
  * access through MEM_MAP, declared in bit (handle - 1) of indirect). After a timeout wait for completion or
  * confirmed process end before CPU access. */
 int pf_uc_import_buffer(PfClient *client, void *task, uint64_t address, uint64_t bytes, int32_t *handle);
+/* A read-only import: the caller's range, wired for reading, with its tables built. It takes no DSP addresses, so its size is
+ * limited by the driver's memory budget only. The DSP reaches it through windows. The CPU must not change the pages until the
+ * import is released: the driver cleans the CPU's caches once, here, and never again. Runs without the client's lock, so the
+ * client's calls go on meanwhile. EFAULT: the range is not readable memory. EINTR: the caller is exiting. */
+int pf_uc_import_read(PfClient *client, void *task, uint64_t address, uint64_t bytes, int32_t *id, uint32_t *large,
+                      uint32_t *tables);
+/* EBUSY while the client has a window of it. The pages stay wired until the DSP has answered the last call that uses one. */
+int pf_uc_import_release(PfClient *client, int32_t id);
+/* A window: [offset, offset + bytes) of an import (whole 4 KiB pages) as a buffer handle, in the client's 3.5 GiB. It serves as
+ * an input argument and for MEM_MAP. pf_uc_free_buffer unmaps it, under the rules of every buffer: EBUSY while the DSP process has
+ * it registered; the addresses and the pages stay until the last call that uses it is answered. ENOSPC: no run of addresses. */
+int pf_uc_window_map(PfClient *client, int32_t id, uint64_t offset, uint64_t bytes, int32_t *handle, uint64_t *dsp);
 int pf_uc_free_buffer(PfClient *client, int32_t handle);
-/* A mapped invoke arg: length must fit the buffer; memory receives the descriptor retained. */
+/* A mapped invoke arg: length must fit the buffer; memory receives the descriptor retained. A window as an output is EACCES
+ * (pf_uc_invoke), and pf_uc_buffer_memory has none for a window: no CPU mapping comes out of a read-only import. */
 int pf_uc_buffer_pin(PfClient *client, int32_t handle, uint64_t length, uint64_t *dsp, IOMemoryDescriptor **memory);
 IOMemoryDescriptor *pf_uc_buffer_memory(PfClient *client, int32_t handle);
 int pf_uc_mmap(PfClient *client, uint32_t flags, uint64_t vaddrin, uint64_t bytes, int32_t *handle, uint64_t *dsp);

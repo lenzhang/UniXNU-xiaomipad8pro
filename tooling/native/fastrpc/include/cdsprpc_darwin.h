@@ -29,6 +29,9 @@ extern "C" {
 #define PF_UC_SEL_MEM_UNMAP 9u       /* FASTRPC_IOCTL_MEM_UNMAP */
 #define PF_UC_SEL_END_PROCESS 10u    /* only success fences DSP access and pending cache invalidations */
 #define PF_UC_SEL_IMPORT 11u         /* zero-copy import of the caller's wired pages; returns a buffer handle */
+#define PF_UC_SEL_IMPORT_READ 12u    /* wires a range for reading and builds its tables; returns an import id, takes no DSP addresses */
+#define PF_UC_SEL_IMPORT_RELEASE 13u /* ends an import (PfDspFreeIn with its id); busy while it has a window */
+#define PF_UC_SEL_WINDOW_MAP 14u     /* maps a span of an import into the DSP's space; returns a buffer handle, FREE unmaps it */
 #define PF_UC_MAX_ARGS 32u
 
 struct PfDspArg {            /* one invoke arg: inline (fd 0) or a DMA buffer (fd = the handle) */
@@ -55,6 +58,15 @@ struct PfDspAllocIn { uint32_t size; uint32_t flags; };          /* flags must b
 /* The whole range is DSP-owned during a call using this handle or its registered DSP VA. Wait for a reply
  * or confirmed process teardown before CPU access, including after timeout. */
 struct PfDspImportIn { uint64_t address; uint64_t bytes; };      /* 4 KiB aligned range of the calling task */
+struct PfDspImportReadIn { uint64_t address; uint64_t bytes; uint64_t flags; };   /* whole 4 KiB pages; flags 0 */
+struct PfDspImportReadOut {
+    int32_t import;          /* the id: 0x10000 and up, never a buffer handle */
+    uint32_t large;          /* 2 MiB blocks that are one entry each: contiguous and aligned in memory */
+    uint32_t tables;         /* level-3 tables of the others, 4 KiB each */
+    uint32_t pad;
+};
+struct PfDspWindowMapIn { int32_t import; uint32_t flags; uint64_t offset; uint64_t length; };   /* whole 4 KiB pages; flags 0 */
+struct PfDspWindowMapOut { int32_t fd; uint32_t pad; uint64_t dsp; };
 struct PfDspAllocOut { int32_t fd; uint32_t pad; };
 struct PfDspFreeIn { int32_t fd; uint32_t pad; };
 struct PfDspSimpleIn { uint32_t a, b; };
@@ -90,6 +102,10 @@ typedef struct PfTransport {
     int (*invoke_wait)(struct PfTransport *, const struct PfDspInvokeIn *, uint32_t timeout_ms,
                        struct PfDspInvokeOut *);
     int (*end_process)(struct PfTransport *);        /* the END_PROCESS selector */
+    /* Read-only imports (fastrpc_import.h). Also EFAULT (the range cannot be read) and ENOSPC (no DSP addresses). */
+    int (*import_read)(struct PfTransport *, const struct PfDspImportReadIn *, struct PfDspImportReadOut *);
+    int (*import_release)(struct PfTransport *, int32_t import);
+    int (*window_map)(struct PfTransport *, const struct PfDspWindowMapIn *, struct PfDspWindowMapOut *);
 } PfTransport;
 
 /* Opens the PianoFastrpc user client (the real transport). NULL when the driver is absent — the caller

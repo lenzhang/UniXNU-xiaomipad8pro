@@ -19,7 +19,7 @@ done
 for j in "${jobs[@]}"; do wait "$j" || exit 2; done
 "${CXX:-c++}" "$@" "$T"/{Plan,Wire,Pool,Files,host}.o -o "$T/process_host" || exit 2
 
-groups=("lifecycle capabilities buffers importBuffers lateFence together deaths directCopies pendingMap transportGraph" "cycles" "frozenRun replaced unconfirmed wedged"
+groups=("lifecycle capabilities buffers importBuffers readImports readImportEnds lateFence together deaths directCopies pendingMap transportGraph" "cycles" "frozenRun replaced unconfirmed wedged"
         "lateCreate lateAnswers fullTable lateNotice restarts restartBeforeSend noAddress unconfirmedMemory" "shortages" "storm"
         "manyQueries busyTable ownCalls siege" "wireShape fullDriver unsent sameId oldLibrary")
 [ -n "${CASES:-}" ] && groups=("$CASES")

@@ -678,6 +678,203 @@ static void importBuffers() {
     CHECK_EQ(pf_uc_import_buffer(a.uc, &a.task, reinterpret_cast<uintptr_t>(in), sizeof in, &fd), ENOTCONN);
 }
 
+// Read-only imports: wired once, with windows that the DSP gets and gives back.
+alignas(4096) static uint8_t gFile[6 * 4096];
+struct ReadClient : Client {
+    int32_t file = 0;
+    ReadClient() {
+        for (size_t i = 0; i < sizeof gFile; ++i) gFile[i] = (uint8_t)(i / 4096 * 16 + i);
+        CHECK_EQ(import(file), 0);
+    }
+    int import(int32_t &out, uint64_t bytes = sizeof gFile) {
+        Entry entry(*this);
+        uint32_t large = 9, tables = 0;
+        const int rc = pf_uc_import_read(uc, &task, reinterpret_cast<uintptr_t>(gFile), bytes, &out, &large, &tables);
+        if (!rc) CHECK(large == 0 && tables == 1);
+        return rc;
+    }
+    // A window of whole pages of the file, registered with the DSP process when va is asked for.
+    int32_t window(unsigned page, unsigned pages, uint64_t *va = nullptr) {
+        int32_t fd = 0, status = 0;
+        uint64_t at = 0;
+        if (pf_uc_window_map(uc, file, page * 4096ull, pages * 4096ull, &fd, &at)) return 0;
+        CHECK_EQ(at >> 32, pf_compute_cb((unsigned)uc->bank)->reg);
+        if (va) CHECK_EQ(pf_uc_memmap(uc, fd, 2, 0, pages * 4096ull, va, &status), 0);
+        return fd;
+    }
+    // The DSP reads the window's first page and answers each byte plus one.
+    int first(int module, int32_t fd) {
+        uint8_t out[4096] = {};
+        int32_t status = 0;
+        const int rc = invoke((uint32_t)module, dsp::ECHO, {{nullptr, 4096, false, fd}, {out, sizeof out, true}}, &status);
+        for (size_t i = 1; !rc && !status && i < sizeof out; ++i) if (out[i] != (uint8_t)(out[0] + i)) return -2;
+        return rc ? -1 : status ? -3 : (uint8_t)(out[0] - 1);
+    }
+};
+static void readImports() {
+    CHECK_EQ(procshim::readImports, 0);
+    ReadClient a;
+    int32_t fd = 0, status = 0;
+    uint64_t va = 0, at = 0;
+    CHECK(a.file >= PF_UC_IMPORT_BASE && a.id() == 0);      // no DSP process for it
+    CHECK_EQ(procshim::readImports, 1);
+    // An id is no buffer handle, and a handle no id.
+    CHECK_EQ(pf_uc_free_buffer(a.uc, a.file), EINVAL);
+    CHECK_EQ(pf_uc_memmap(a.uc, a.file, 2, 0, 4096, &va, &status), EINVAL);
+    for (const int32_t id : {0, 1, -1, PF_UC_IMPORT_BASE - 1, PF_UC_IMPORT_BASE + 1, PF_UC_IMPORT_BASE + 64, INT32_MAX, INT32_MIN}) {
+        CHECK_EQ(pf_uc_window_map(a.uc, id, 0, 4096, &fd, &at), EINVAL);
+        CHECK_EQ(pf_uc_import_release(a.uc, id), EINVAL);
+    }
+    CHECK_EQ(pf_uc_window_map(a.uc, a.file, 0, sizeof gFile + 4096, &fd, &at), EINVAL);
+    CHECK_EQ(pf_uc_window_map(a.uc, a.file, sizeof gFile, 4096, &fd, &at), EINVAL);
+
+    const int module = a.open("echo");
+    CHECK(module > 0);
+    for (unsigned round = 0; round < 30; ++round) {         // blocks go through, as a model's do
+        const unsigned page = round % 5;
+        const int32_t w = a.window(page, 2, &va);
+        CHECK(w > 0);
+        CHECK_EQ(a.first(module, w), page * 16);
+        CHECK_EQ(pf_uc_free_buffer(a.uc, w), EBUSY);        // the DSP process still has it
+        CHECK_EQ(pf_uc_import_release(a.uc, a.file), EBUSY);
+        CHECK_EQ(pf_uc_memunmap(a.uc, w, va, &status), 0);
+        CHECK_EQ(pf_uc_import_release(a.uc, a.file), EBUSY);
+        CHECK_EQ(pf_uc_free_buffer(a.uc, w), 0);
+        CHECK_EQ(pf_uc_free_buffer(a.uc, w), EINVAL);
+    }
+    // Registered, and named only inside the call's bytes.
+    const int32_t w = a.window(3, 1, &va);
+    uint8_t word[8], echo[8];
+    pf_put64(word, va);
+    CHECK_EQ(a.invoke(module, dsp::ECHO, {{word, 8, false}, {echo, 8, true}}, &status, kPatience, 1ull << (w - 1)), 0);
+    // No way to write it: not as an output, and no CPU mapping from the handle.
+    const unsigned faults = procshim::memory.faults;
+    CHECK_EQ(a.invoke(module, dsp::ECHO, {{word, 8, false}, {nullptr, 8, true, w}}, &status), EACCES);
+    CHECK(!pf_uc_buffer_memory(a.uc, w));
+    CHECK_EQ(procshim::memory.faults, faults);
+    // The driver cleans once, at the import: no call takes ownership of these pages.
+    gFile[3 * 4096] = 0x99;
+    CHECK_EQ(a.invoke(module, dsp::ECHO, {{nullptr, 1, false, w}, {echo, 1, true}}, &status), 0);
+    CHECK_EQ(echo[0], 3 * 16 + 1);
+    CHECK_EQ(gFile[3 * 4096], 0x99);
+    CHECK_EQ(a.uc->process->handoffs, 0);
+    // Another client has its own ids.
+    Client b;
+    CHECK_EQ(pf_uc_window_map(b.uc, a.file, 0, 4096, &fd, &at), EINVAL);
+    CHECK_EQ(pf_uc_import_release(b.uc, a.file), EINVAL);
+    // Every place for a handle, and for an import. Then all of it back.
+    std::vector<int32_t> windows, imports;
+    while (const int32_t each = windows.size() < 99 ? a.window(0, 1) : 0) windows.push_back(each);
+    CHECK_EQ(windows.size(), PF_UC_BUFFERS - 1);
+    CHECK_EQ(pf_uc_window_map(a.uc, a.file, 0, 4096, &fd, &at), ENOMEM);
+    for (const int32_t each : windows) CHECK_EQ(pf_uc_free_buffer(a.uc, each), 0);
+    for (int32_t id = 0; imports.size() < 99 && !a.import(id);) imports.push_back(id);
+    CHECK_EQ(imports.size(), PF_UC_IMPORTS - 1);
+    CHECK_EQ(a.import(fd), ENOMEM);
+    CHECK_EQ(a.import(fd, 4097), ENOMEM);
+    for (const int32_t each : imports) CHECK_EQ(pf_uc_import_release(a.uc, each), 0);
+    CHECK_EQ(a.import(fd, 4097), EINVAL);
+    CHECK_EQ(a.uc->importing, 0);
+    procshim::noMemory = true;
+    CHECK_EQ(a.import(fd), ENOMEM);
+    CHECK_EQ(pf_uc_window_map(a.uc, a.file, 0, 4096, &fd, &at), ENOMEM);
+    procshim::noMemory = false;
+    CHECK_EQ(a.uc->importing, 0);
+    CHECK_EQ(procshim::readImports, 1);
+    {   // no compute bank, no wired memory: as for every buffer
+        procshim::banks = 1;
+        Client none;
+        Client::Entry entry(none);
+        uint32_t large, tables;
+        CHECK_EQ(pf_uc_import_read(none.uc, &none.task, reinterpret_cast<uintptr_t>(gFile), 4096, &fd, &large, &tables), EBUSY);
+        procshim::banks = PF_CLIENTS;
+    }
+    // The process ends and a new one starts: the import and the window are the client's.
+    CHECK_EQ(pf_uc_end_process(a.uc), 0);
+    const int again = a.open("echo");
+    CHECK_EQ(a.first(again, w), 3 * 16);
+    CHECK_EQ(pf_uc_free_buffer(a.uc, w), 0);
+    CHECK_EQ(pf_uc_import_release(a.uc, a.file), 0);
+    CHECK_EQ(pf_uc_import_release(a.uc, a.file), EINVAL);
+    CHECK_EQ(procshim::readImports, 0);
+    a.close();
+    CHECK_EQ(a.import(fd), ENOTCONN);
+    CHECK_EQ(pf_uc_window_map(a.uc, a.file, 0, 4096, &fd, &at), ENOTCONN);
+    CHECK_EQ(pf_uc_import_release(a.uc, a.file), ENOTCONN);
+}
+// The pages stay wired exactly as long as the DSP can reach them.
+static void readImportEnds() {
+    int32_t fd = 0, status = 0;
+    uint64_t va = 0;
+    uint8_t out[4];
+    {   // the caller gives up on a call, and lets the window and the import go: both stay until the answer
+        ReadClient a;
+        const int module = a.open("echo");
+        const int32_t w = a.window(2, 1);
+        cdsp->slowHeld = 1;
+        CHECK_EQ(a.invoke(module, dsp::SLOW, {{nullptr, 4, false, w}, {out, 4, true}}, &status, 100), ETIMEDOUT);
+        CHECK_EQ(pf_uc_free_buffer(a.uc, w), 0);
+        CHECK_EQ(pf_uc_import_release(a.uc, a.file), 0);
+        CHECK_EQ(procshim::readImports, 1);
+        CHECK_EQ(procshim::memoryBytes(), idleBytes + PF_POOL_BYTES + 4096);
+        cdsp->sync([] {cdsp->heldSlow();});
+        CHECK(eventually([] {return !procshim::readImports;}));
+        CHECK_EQ(procshim::memoryBytes(), idleBytes + PF_POOL_BYTES);
+    }
+    IDLE();
+    for (const bool confirmed : {true, false}) {
+        // The client is killed with a window registered and a call running in it. Without the DSP's word that the process is
+        // gone, the pages stay.
+        ReadClient a;
+        const int module = a.open("echo");
+        CHECK(a.window(1, 2, &va) > 0);
+        const int32_t w = a.window(4, 1);
+        cdsp->slowHeld = 1;
+        std::thread call([&] {
+            const int rc = a.invoke(module, dsp::SLOW, {{nullptr, 4, false, w}, {out, 4, true}}, &status);
+            // The DSP can answer the call as it ends the process, before this thread's wait sees the kill.
+            CHECK(rc == EINTR || rc == ECONNRESET || (!rc && status == (int32_t)PF_DSP_EXITING));
+        });
+        CHECK(eventually([] {return !cdsp->slowHeld;}));
+        cdsp->releaseSilent = !confirmed;
+        a.kill();
+        call.join();
+        if (!confirmed) {
+            CHECK_EQ(procshim::readImports, 1);
+            cdsp->sync([] {cdsp->heldRelease();});
+        }
+        CHECK(eventually([] {return !procshim::readImports;}));
+    }
+    IDLE();
+    {   // wiring many GB takes seconds: the client's calls go on, and its close or death ends it with nothing left
+        ReadClient a;
+        const int module = a.open("echo");
+        for (const int how : {0, 1, 2}) {
+            std::atomic<bool> inside{false}, go{false};
+            {
+                std::lock_guard<std::mutex> guard(procshim::importLock);
+                procshim::atImport = [&] {inside = true; while (!go) std::this_thread::yield();};
+            }
+            std::atomic<int> result{-1};
+            std::thread import([&] {result = a.import(fd);});
+            CHECK(eventually([&] {return inside.load();}));
+            CHECK_EQ(a.echo(module), 0);
+            const int32_t w = a.window(0, 1);
+            CHECK(w > 0 && pf_uc_free_buffer(a.uc, w) == 0);
+            if (how == 1) a.abort();
+            if (how == 2) a.close();
+            go = true;
+            import.join();
+            CHECK_EQ(result, how == 0 ? 0 : how == 1 ? EINTR : ENOTCONN);
+            CHECK_EQ(a.uc->importing, 0);
+            if (!how) CHECK_EQ(pf_uc_import_release(a.uc, fd), 0);
+            if (how == 1) a.task.exiting = false;            // the next round needs living threads
+            CHECK_EQ(procshim::readImports, how == 2 ? 0 : 1);
+        }
+    }
+    CHECK_EQ(procshim::readImports, 0);
+}
+
 // Hold the worker after dequeue, then queue a second reply behind it. END must drain both.
 static void lateFence() {
     Client a;
@@ -1753,7 +1950,8 @@ int main(int argc, char **argv) {
     idleRoot = gRoot->zones.payloads.used_bytes;
     const struct {const char *name; void (*run)();} cases[] = {
         {"wireShape", wireShape},                      // first: it pins sequence numbers, handles and addresses
-        {"lifecycle", lifecycle}, {"capabilities", capabilities}, {"buffers", buffers}, {"importBuffers", importBuffers}, {"together", together}, {"deaths", deaths}, {"frozenRun", frozenRun},
+        {"lifecycle", lifecycle}, {"capabilities", capabilities}, {"buffers", buffers}, {"importBuffers", importBuffers},
+        {"readImports", readImports}, {"readImportEnds", readImportEnds}, {"together", together}, {"deaths", deaths}, {"frozenRun", frozenRun},
         {"cycles", cycles}, {"replaced", replaced}, {"unconfirmed", unconfirmed}, {"wedged", wedged}, {"lateCreate", lateCreate},
         {"lateAnswers", lateAnswers}, {"fullTable", fullTable}, {"manyQueries", manyQueries}, {"fullDriver", fullDriver},
         {"siege", siege}, {"busyTable", busyTable}, {"ownCalls", ownCalls}, {"unsent", unsent}, {"sameId", sameId}, {"oldLibrary", oldLibrary}, {"lateNotice", lateNotice}, {"restarts", restarts},

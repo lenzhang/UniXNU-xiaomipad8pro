@@ -205,7 +205,7 @@ private:
         if (noticeHeld.exchange(0)) heldNotice = send;
         else later(noticeDelay.exchange(0), send);
     }
-    static bool touch(Arg a) {return procshim::dspAccess(a.at, a.bytes, [](uint8_t *) {});}
+    static bool touch(Arg a) {return procshim::dspAccess(a.at, a.bytes, false, [](uint8_t *) {});}
     static Bytes fetch(Arg a) {
         Bytes bytes(a.bytes);
         procshim::dspRead(a.at, bytes.data(), a.bytes);

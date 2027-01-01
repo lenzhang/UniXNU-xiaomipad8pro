@@ -24,7 +24,8 @@ struct PfUcScratch {
 };
 
 // The method structures (selector order): Invoke, AllocDmaBuf, FreeDmaBuf, Mmap, Munmap, SetOption, GetInfo,
-// MemMap, MemUnmap, EndProcess. Each selector reads its defined structure prefix; the invoke's trailer is its wait option.
+// MemMap, MemUnmap, EndProcess, Import, ImportRead, ImportRelease, WindowMap. Each selector reads its defined structure prefix;
+// the invoke's trailer is its wait option.
 
 struct PfUcArg {uint64_t ptr; uint64_t length; int32_t fd; uint32_t attr;};
 struct PfUcInvokeIn {          // struct fastrpc_invoke + the args array, flattened
@@ -42,6 +43,10 @@ struct PfUcInvokeOpt {         // right after the n args: present exactly when t
 struct PfUcInvokeOut {int32_t retval; uint32_t pad;};
 struct PfUcAllocIn {uint32_t size; uint32_t flags;};
 struct PfUcImportIn {uint64_t address; uint64_t bytes;};
+struct PfUcImportReadIn {uint64_t address; uint64_t bytes; uint64_t flags;};       // flags: 0
+struct PfUcImportReadOut {int32_t import; uint32_t large; uint32_t tables; uint32_t pad;};
+struct PfUcWindowMapIn {int32_t import; uint32_t flags; uint64_t offset; uint64_t length;};   // flags: 0
+struct PfUcWindowMapOut {int32_t fd; uint32_t pad; uint64_t dsp;};
 struct PfUcAllocOut {int32_t fd; uint32_t pad;};
 struct PfUcFreeIn {int32_t fd; uint32_t pad;};
 struct PfUcMmapIn {int32_t fd; uint32_t flags; uint64_t vaddrin; uint64_t size;};
@@ -67,6 +72,15 @@ static IOReturn ioReturn(int rc) {
     default: return kIOReturnError;
     }
 }
+// The selectors from IMPORT_READ on also name these. The older ones keep answering kIOReturnError for them.
+static IOReturn importReturn(int rc) {
+    switch (rc) {
+    case EINVAL: return kIOReturnBadArgument;
+    case EFAULT: return kIOReturnVMError;
+    case ENOSPC: return kIOReturnNoSpace;
+    default: return ioReturn(rc);
+    }
+}
 static IOReturn reply(IOExternalMethodArguments *args, const void *out, size_t bytes, int rc) {
     if (args->structureOutput && args->structureOutputSize >= bytes) memcpy(args->structureOutput, out, bytes);
     return ioReturn(rc);
@@ -78,7 +92,9 @@ static IOReturn simpleReply(IOExternalMethodArguments *args, int rc, uint32_t va
 
 static_assert(offsetof(PfUcInvokeIn, args) == PF_INVOKE_HEADER_BYTES && sizeof(PfUcArg) == PF_INVOKE_ARG_BYTES &&
               offsetof(PfUcInvokeOpt, indirect) == 8 && sizeof(PfUcInvokeOpt) == 16 && sizeof(PfUcMemMapIn) == 24 && sizeof(PfUcMemMapOut) == 16 &&
-              sizeof(PfUcMemUnmapIn) == 24 && sizeof(PfUcImportIn) == 16,
+              sizeof(PfUcMemUnmapIn) == 24 && sizeof(PfUcImportIn) == 16 &&
+              sizeof(PfUcImportReadIn) == 24 && sizeof(PfUcImportReadOut) == 16 &&
+              sizeof(PfUcWindowMapIn) == 24 && sizeof(PfUcWindowMapOut) == 16,
               "the user client's structures: the sizes cdsprpc_darwin.h mirrors");
 
 // The invoke's input: the header, its n args, and the wait option only when the structure's size is exactly
@@ -157,6 +173,36 @@ IOReturn PianoFastrpcUserClient::methodImport(PianoFastrpcUserClient *self, void
     return reply(args, &out, sizeof out, rc);
 }
 
+// Read-only imports and their windows.
+IOReturn PianoFastrpcUserClient::methodImportRead(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
+    if (!args->structureInput || args->structureInputSize != sizeof(PfUcImportReadIn)) return kIOReturnBadArgument;
+    const PfUcImportReadIn *in = static_cast<const PfUcImportReadIn *>(args->structureInput);
+    if (in->flags) return kIOReturnBadArgument;
+    // The pages are fTask's, which nothing keeps alive during a call from another task that was given the connection.
+    if (self->fTask != current_task()) return kIOReturnNotPermitted;
+    PfUcImportReadOut out = {-1, 0, 0, 0};
+    const int rc = pf_uc_import_read(self->fClient, self->fTask, in->address, in->bytes, &out.import, &out.large, &out.tables);
+    reply(args, &out, sizeof out, rc);
+    return importReturn(rc);
+}
+
+IOReturn PianoFastrpcUserClient::methodImportRelease(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
+    if (!args->structureInput || args->structureInputSize != sizeof(PfUcFreeIn)) return kIOReturnBadArgument;
+    const int rc = pf_uc_import_release(self->fClient, static_cast<const PfUcFreeIn *>(args->structureInput)->fd);
+    simpleReply(args, rc);
+    return importReturn(rc);
+}
+
+IOReturn PianoFastrpcUserClient::methodWindowMap(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
+    if (!args->structureInput || args->structureInputSize != sizeof(PfUcWindowMapIn)) return kIOReturnBadArgument;
+    const PfUcWindowMapIn *in = static_cast<const PfUcWindowMapIn *>(args->structureInput);
+    if (in->flags) return kIOReturnBadArgument;
+    PfUcWindowMapOut out = {-1, 0, 0};
+    const int rc = pf_uc_window_map(self->fClient, in->import, in->offset, in->length, &out.fd, &out.dsp);
+    reply(args, &out, sizeof out, rc);
+    return importReturn(rc);
+}
+
 IOReturn PianoFastrpcUserClient::methodFree(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
     if (!args->structureInput || args->structureInputSize < sizeof(PfUcFreeIn)) return kIOReturnBadArgument;
     const PfUcFreeIn *in = static_cast<const PfUcFreeIn *>(args->structureInput);
@@ -229,6 +275,9 @@ const IOExternalMethodDispatch PianoFastrpcUserClient::sMethods[PF_UC_METHOD_COU
     {reinterpret_cast<IOExternalMethodAction>(&methodMemUnmap), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcSimpleOut)},
     {reinterpret_cast<IOExternalMethodAction>(&methodEndProcess), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcSimpleOut)},
     {reinterpret_cast<IOExternalMethodAction>(&methodImport), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcAllocOut)},
+    {reinterpret_cast<IOExternalMethodAction>(&methodImportRead), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcImportReadOut)},
+    {reinterpret_cast<IOExternalMethodAction>(&methodImportRelease), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcSimpleOut)},
+    {reinterpret_cast<IOExternalMethodAction>(&methodWindowMap), 0, kIOUCVariableStructureSize, 0, sizeof(PfUcWindowMapOut)},
 };
 
 PianoFastrpcUserClient *PianoFastrpcUserClient::withTask(task_t task) {

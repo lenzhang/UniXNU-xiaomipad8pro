@@ -19,6 +19,8 @@
 #include <string.h>
 #include <string>
 #include <thread>
+#include <vector>
+#include <sys/errno.h>
 #include "../PianoFastrpcPool.h"
 #include "../PianoFastrpcPlan.h"
 
@@ -272,8 +274,47 @@ inline int bankOfSid(uint32_t sid) {
 }  // namespace procshim
 inline unsigned pf_dma_bank_count() {return procshim::banks;}
 void pf_dma_unconfirmed();
+namespace procshim {
+inline std::atomic<int> readImports;                 // live ones: their pages are wired
+inline std::mutex importLock;
+inline std::function<void()> atImport;               // called while the next import is being wired
+}
+// A caller's range that the DSP may only read: what it sees is what the one clean at the import published.
+class PfReadImport {
+    std::atomic<int> references{1};
+public:
+    uint8_t *host = nullptr;
+    std::vector<uint8_t> dram;
+    static int make(task_t task, uint64_t address, uint64_t bytes, bool (*stop)(), PfReadImport **out) {
+        procshim::rule(procshim::held.empty(), "wires an import with a lock held");
+        if (!task || !address || (address & 0xfff) || !bytes || (bytes & 0xfff)) return EINVAL;
+        std::function<void()> hook;
+        {std::lock_guard<std::mutex> guard(procshim::importLock); hook.swap(procshim::atImport);}
+        if (hook) hook();
+        if (stop()) return EINTR;
+        if (procshim::fails()) return ENOMEM;
+        auto *import = new PfReadImport;
+        import->host = reinterpret_cast<uint8_t *>(address);
+        import->dram.assign(import->host, import->host + bytes);
+        ++procshim::readImports;
+        *out = import;
+        return 0;
+    }
+    uint64_t bytes() const {return dram.size();}
+    uint32_t largeBlocks() const {return 0;}
+    uint32_t tablePages() const {return pf_iova_blocks(dram.size());}
+    void retain() {procshim::rule(references++ > 0, "a dead import is retained");}
+    void release() {
+        procshim::mayBlock("unwires an import under the innermost lock");
+        if (--references) return;
+        --procshim::readImports;
+        delete this;
+    }
+};
 class PfBufferMemory : public IOMemoryDescriptor {
     uint64_t size = 0;
+    PfReadImport *source = nullptr;                  // a window of it
+    uint64_t sourceOffset = 0;
     bool viewed = false;
     bool ownsHost = true;
     std::vector<uint8_t> dram;  // a non-coherent DSP sees only what cleanForDsp published
@@ -281,7 +322,8 @@ public:
     std::atomic<bool> holdInvalidate{false}, invalidating{false};
     std::atomic<unsigned> cleans{0}, invalidations{0};
     bool isImport() const {return !ownsHost;}
-    uint8_t *device() {return ownsHost ? host : dram.data();}
+    const PfReadImport *shows() const {return source;}
+    uint8_t *device() {return source ? source->dram.data() + sourceOffset : ownsHost ? host : dram.data();}
     void cleanForDsp() {
         if (ownsHost) return;
         procshim::mayBlock("clean under process lock");
@@ -354,6 +396,25 @@ public:
         if (procshim::memory.bytes > procshim::memory.high) procshim::memory.high = procshim::memory.bytes;
         return m;
     }
+    static int window(PfReadImport *from, uint64_t offset, uint64_t bytes, unsigned bank, PfBufferMemory **out) {
+        procshim::mayBlock("maps a window under the innermost lock");
+        if (!bytes || ((offset | bytes) & 0xfff) || offset > from->bytes() || bytes > from->bytes() - offset) return EINVAL;
+        if (procshim::fails()) return ENOMEM;
+        std::lock_guard<std::mutex> guard(procshim::memory.mutex);
+        const uint64_t iova = pf_iova_alloc(&procshim::memory.spaces[bank], bytes);
+        if (!iova) {++procshim::memory.noAddress; return ENOSPC;}
+        auto *m = new PfBufferMemory;
+        from->retain();
+        m->source = from;
+        m->sourceOffset = offset;
+        m->iova = iova;
+        m->bank = bank;
+        m->size = bytes;
+        procshim::memory.at[bank][iova] = m;
+        procshim::memory.bytes += bytes;
+        *out = m;
+        return 0;
+    }
     ~PfBufferMemory() override {
         {
             std::lock_guard<std::mutex> guard(procshim::memory.mutex);
@@ -361,7 +422,8 @@ public:
             pf_iova_free(&procshim::memory.spaces[bank], iova, size);
             procshim::memory.bytes -= size;
         }
-        if (ownsHost) free(host);
+        if (source) source->release();                  // after the addresses are gone
+        else if (ownsHost) free(host);
         if (procshim::memory.unconfirmed.exchange(false)) pf_dma_unconfirmed();
     }
 };
@@ -374,7 +436,7 @@ inline uint64_t memoryBytes() {
     return memory.bytes;
 }
 // One access of the DSP. False, and a fault, when a byte of it is not mapped.
-template<class Copy> bool dspAccess(uint64_t address, uint64_t bytes, Copy copy) {
+template<class Copy> bool dspAccess(uint64_t address, uint64_t bytes, bool store, Copy copy) {
     if (!bytes) return true;
     const uint64_t iova = address & 0xffffffffu;
     const int bank = bankOfSid((uint32_t)(address >> 32));
@@ -383,7 +445,7 @@ template<class Copy> bool dspAccess(uint64_t address, uint64_t bytes, Copy copy)
     auto &at = memory.at[bank];
     auto it = at.upper_bound(iova);
     if (it == at.begin() || (--it, iova - it->first >= it->second->bytes()) ||
-        bytes > it->second->bytes() - (iova - it->first)) {
+        bytes > it->second->bytes() - (iova - it->first) || (store && it->second->shows())) {
         ++memory.faults;
         return false;
     }
@@ -391,10 +453,10 @@ template<class Copy> bool dspAccess(uint64_t address, uint64_t bytes, Copy copy)
     return true;
 }
 inline bool dspRead(uint64_t address, void *to, uint64_t bytes) {
-    return dspAccess(address, bytes, [&](uint8_t *host) {memcpy(to, host, bytes);});
+    return dspAccess(address, bytes, false, [&](uint8_t *host) {memcpy(to, host, bytes);});
 }
 inline bool dspWrite(uint64_t address, const void *from, uint64_t bytes) {
-    return dspAccess(address, bytes, [&](uint8_t *host) {memcpy(host, from, bytes);});
+    return dspAccess(address, bytes, true, [&](uint8_t *host) {memcpy(host, from, bytes);});
 }
 }  // namespace procshim
 #endif
