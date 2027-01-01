@@ -183,6 +183,12 @@ int piano_cdsp_retry_after_teardown(PianoCdspRetryState *state, int teardown_com
  * boot; a restart after a stop and the one retry after a complete tear-down are not subject to the guard (it exists
  * for a DSP started before us at first boot). slave_bits is gSlaveBits (-1: unknown). */
 int piano_cdsp_already_running(int first_boot, int32_t slave_bits);
+/* What a system sleep does with the CDSP: 1 = it stays loaded and running, 0 = the whole stop (PAS shutdown).
+ * Linux's remoteproc and PAS drivers have no suspend step: the CDSP stays up, and an idle one takes its own CX and DDR votes back
+ * and collapses by itself. One that is shut down leaves the votes of that moment in the AOP: with the stop before every sleep, CX
+ * was held by "cdsp" and "ddr-aux" through all of the sleep, and by no "cdsp" awake with an idle CDSP (tablet 1, 2027-01-01, W-522).
+ * Only a CDSP that is up, handed over (its votes are its own, our proxies are gone) and healthy may stay. */
+int piano_cdsp_sleeps_running(int up, int handed_over, int fatal, int glink_broken);
 
 /* The SCM baseline/stall lines' GICv3 snapshot (PianoCdsp.cpp scmGicLog): the distributor GICD (0x10000 bytes) and the calling
  * CPU's redistributor frame in GICR (0x40000 bytes each, 8 CPUs), read through callbacks so the host tests model the

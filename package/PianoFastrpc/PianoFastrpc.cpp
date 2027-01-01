@@ -243,7 +243,7 @@ namespace {
 bool waitForDsp() {
     for (unsigned waited = 0; !piano_cdsp_glink_up(); ++waited) {
         if (stopping()) return false;
-        if (waited == 120) fail(PF_WAIT_DSP, ETIMEDOUT);     // and goes on: the tablet's sleep can stop the DSP for hours
+        if (waited == 120) fail(PF_WAIT_DSP, ETIMEDOUT);     // and goes on: a sleep during the DSP's start can stop it for hours
         IOSleep(1000);
     }
     return !stopping();
@@ -265,7 +265,7 @@ void runWorker() {
     if (const int rc = pf_process_start()) {fail(PF_POOL, rc); return;}
     stage(PF_POOL);
 
-    // Once per start of the DSP: the tablet's sleep stops it, and a new start knows nothing of the old processes.
+    // Once per start of the DSP: a new start knows nothing of the old processes. The tablet's sleep leaves a running DSP up (W-522).
     if (beginStage(PF_CHANNEL)) while (waitForDsp()) {
         if (const int rc = pf_channel_open()) {
             fail(PF_CHANNEL, rc);

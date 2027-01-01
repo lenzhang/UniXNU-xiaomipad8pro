@@ -1203,9 +1203,28 @@ static void already_running_guard()
     CHECK_EQ(piano_cdsp_already_running(0, -1), 0);
 }
 
+// A system sleep leaves only a CDSP up that is up, handed over and healthy; the run loop asks before it stops one.
+static void sleeps_running()
+{
+    for (int i = 0; i < 16; ++i)
+        CHECK_EQ(piano_cdsp_sleeps_running(i & 1, i & 2, i & 4, i & 8), i == 3);
+
+    std::string path = __FILE__;
+    path.resize(path.find_last_of('/') + 1);
+    std::ifstream stream(path + "../PianoCdsp.cpp");
+    const std::string src((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    const size_t loop = src.find("void runCdsp()"), ask = src.find("&& !sleepWithCdspUp()) break;", loop);
+    CHECK(loop != std::string::npos && ask != std::string::npos && src.find("stopHandshake();", loop) > ask);
+    // Inside: our votes go before kOff is acknowledged, and come back after kOn.
+    const size_t body = src.find("bool sleepWithCdspUp()"), ddr = src.find("gDdr.pause(", body), off = src.find("voteBcm(false)", body),
+                 hold = src.find("holdUntilRestart(", body), on = src.find("voteBcm(true)", body), read = src.find("service(kEvSend)", body);
+    CHECK(body != std::string::npos && body < ddr && ddr < off && off < hold && hold < on && on < read && read < loop);
+}
+
 int main()
 {
     gate();
+    sleeps_running();
     doorbells();
     images_and_scm_words();
     global_sync();

@@ -32,6 +32,20 @@ struct PianoCdspStopWait {
             port.sleepUntil(*this, deadline);
         return !active();
     }
+
+    // The worker's side of a system sleep that leaves the CDSP up: report its work done (kOff is acknowledged), then wait for kOn.
+    // The worker must have left nothing of its own running before. A second kOff that cancelled the restart is done at once: nothing
+    // was put back yet. False: the service stops, and the stop is still the caller's to run.
+    template <typename Port>
+    bool holdUntilRestart(Port &port) {
+        while (!port.stopping()) {
+            if (active()) port.finish(*this);
+            port.clearStop();
+            if (takeRestart()) return true;
+            port.wait();
+        }
+        return false;
+    }
 };
 
 // One ONCE call handles both acknowledgement and PMstop. The producer that
@@ -134,6 +148,13 @@ struct PianoCdspDdr {
         if (tick(io, 0, true, 0, false)) return false;
         bcms.valid = 0;
         return true;
+    }
+
+    // A system sleep with the CDSP up: the vote goes, the BCMs stay for the next tick after the wake.
+    template <typename Sleep>
+    bool pause(const Sm8750RpmhIo &io, Sleep sleep) {
+        for (unsigned i = 0; tick(io, 0, true, 0, false) && i < 3; ++i) sleep(10u);
+        return !installed;
     }
 
     // The first attempt precedes PAS shutdown. Bound inline retries even if

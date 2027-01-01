@@ -184,6 +184,11 @@ int piano_cdsp_already_running(int first_boot, int32_t slave_bits)
     return first_boot && slave_bits >= 0 && ((uint32_t)slave_bits & PIANO_CDSP_SLAVE_READY) != 0;
 }
 
+int piano_cdsp_sleeps_running(int up, int handed_over, int fatal, int glink_broken)
+{
+    return up && handed_over && !fatal && !glink_broken;
+}
+
 void piano_cdsp_gic_cpu(PianoCdspGicRead32 read32, void *cookie, unsigned cpu, int have_gicr, PianoCdspGicSnapshot *out)
 {
     if (!out) return;

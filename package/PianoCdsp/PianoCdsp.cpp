@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // piano's compute DSP (CDSP, Hexagon HTP): a PIL bring-up on the ADSP driver's proven path, run-time firmware from the
-// tablet's own firmware partition, the GLINK edge, the RPMh votes, and a stop before system sleep.
+// tablet's own firmware partition, the GLINK edge, the RPMh votes, and our votes off in a system sleep.
 // PianoCdsp builds the shared protocol sources from PianoPower and imports the firmware reader.
 //
 // On by default (S47+): piano-cdsp=0 turns it off, and then the personality refuses to match and piano_cdsp_start
@@ -22,8 +22,10 @@
 // The bring-up order is the ADSP's: firmware, our SMP2P item, the IPCC doorbells, the AOSS load_state, the votes, the
 // DTB image (PAS 0x25) and then the DSP image (PAS 18), "ready" on SMP2P, then the GLINK edge; at handover the proxy
 // votes go off (the nsp_noc vote stays). The stop is the reverse: master-kernel stop bit, wait stop-ack, PAS shutdown
-// of 18 then 0x25, the BCM vote dropped. setPowerState(kOff) runs that stop before the system sleeps and acknowledges
-// on completion or at a bounded deadline. kOn queues a restart after withdrawal.
+// of 18 then 0x25, the BCM vote dropped.
+// System sleep (setPowerState(kOff)) leaves a CDSP that is up and handed over running, as Linux does, and takes only our
+// votes for it back (DDR, nsp_noc); kOn puts them back. Any other state gets the whole stop, and kOn queues a restart
+// after the withdrawal. Both are acknowledged on completion or at a bounded deadline.
 //
 // Boot arguments (read once): piano-cdsp=1 (the gate), piano-cdsp-delay=S (default 15), piano-cdsp-stop=N,
 // piano-cdsp-qmp=0, piano-cdsp-rpmh=0, piano-cdsp-trace=0, piano-cdsp-map=N (0 write-combined, 1 Device-nGnRE,
@@ -126,7 +128,7 @@ void wr(const Window &w, uint64_t at, uint32_t value) {*reinterpret_cast<volatil
 
 // ---- status for the sysctl and the console ----
 volatile int32_t gStage, gError, gSlaveBits = -1;
-volatile uint32_t gReadyMs, gRestarts, gStops;
+volatile uint32_t gReadyMs, gRestarts, gStops, gSleepsUp;
 int64_t gScmX0;
 uint64_t gScmX1;
 volatile uint32_t gUp, gEdgeUp, gBringingUp, gStopRequested, gHandedOver, gStarted;
@@ -1385,6 +1387,35 @@ void stopHandshake() {
     }
 }
 
+// A system sleep with the CDSP up (piano_cdsp_sleeps_running has the why): our votes for it go, it stays loaded, and its edge, its
+// FastRPC processes and their memory with it. An idle CDSP has withdrawn its own votes. The kernel clears its doorbells while the
+// tablet sleeps (k27 0206), so the edge is read once at the wake. False: the whole stop is due.
+struct SleepPort {
+    bool stopping() const { return __atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE); }
+    void finish(PianoCdspStopWait &event) const { kStopClock.finish(event); }
+    void clearStop() const { __atomic_store_n(&gStopRequested, 0u, __ATOMIC_RELEASE); }
+    void wait() const { waitEvents(0); }
+};
+bool sleepWithCdspUp() {
+    SleepPort port;
+    if (port.stopping() || !piano_cdsp_sleeps_running(__atomic_load_n(&gUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE),
+                                                      (gSmp2pEvents & kFatal) != 0, gGlink->broken))
+        return false;
+    const bool co0 = gBcmHeld;
+    const bool ddrOff = gDdr.pause(kRscIo, [](unsigned ms) { IOSleep(ms); });
+    const bool co0Off = !co0 || !voteBcm(false);
+    gSleepsUp = gSleepsUp + 1;
+    say("sleep %u: the CDSP stays up; our votes for it: DDR %s, CO0 %s", gSleepsUp, ddrOff ? "off" : "NOT CONFIRMED off",
+        co0Off ? "off" : "NOT CONFIRMED off");
+    if (!gActive.holdUntilRestart(port)) {
+        __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);  // a wait of the sleep may have cleared the service's own request
+        return false;
+    }
+    if (co0) voteBcm(true);
+    service(kEvSend);
+    return true;
+}
+
 void runCdsp() {
     thread_set_thread_name(current_thread(), "piano-cdsp");
     if (!gStage) {
@@ -1448,7 +1479,7 @@ void runCdsp() {
         while (__atomic_load_n(&gUp, __ATOMIC_ACQUIRE)) {
             service(waitEvents(1000));
             ddrTick();
-            if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) break;
+            if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) && !sleepWithCdspUp()) break;
             if ((gSmp2pEvents & kFatal) || gGlink->broken) {
                 fail((gSmp2pEvents & kFatal) ? PIANO_CDSP_READY : PIANO_CDSP_GLINK, -EIO);
                 tearDown();
@@ -1562,9 +1593,9 @@ __attribute__((noinline)) void statusDetails(pianoobserve::Text &text) {
 }
 
 void statusText(pianoobserve::Text &text) {
-    text.add("piano-cdsp version=1 enabled=%u stage=%d (%s) error=%d up=%u bringing_up=%u handed_over=%u stops=%u\n",
+    text.add("piano-cdsp version=1 enabled=%u stage=%d (%s) error=%d up=%u bringing_up=%u handed_over=%u stops=%u sleeps_up=%u\n",
              gKnobs.enabled, (int)gStage, piano_cdsp_stage_name((int)gStage), (int)gError, __atomic_load_n(&gUp, __ATOMIC_ACQUIRE),
-             __atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE), gStops);
+             __atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE), gStops, gSleepsUp);
     text.add("slave=%d ready_ms=%u fatal_reports=%u glink agreed=%u broken=%u rx=%u tx=%u unknown_opens=%u late_opens=%u\n",
              __atomic_load_n(&gSlaveBits, __ATOMIC_ACQUIRE), gReadyMs, gRestarts,
              __atomic_load_n(&gGlinkStatus.agreed, __ATOMIC_RELAXED), __atomic_load_n(&gGlinkStatus.broken, __ATOMIC_RELAXED),
@@ -1684,7 +1715,7 @@ bool PianoCdsp::start(IOService *provider)
     piano_cdsp_start();
     static struct sysctl_oid stateOid;
     pianoobserve::registerReadOnly(stateOid, "piano_cdsp_state", 0, sysctlCdspState);
-    if (pianopower::join(this) != kIOReturnSuccess) say("power tree join failed; the stop still runs at a kOff");
+    if (pianopower::join(this) != kIOReturnSuccess) say("power tree join failed: our votes for the CDSP stay in a system sleep");
     registerService();
     return true;
 }

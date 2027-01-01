@@ -667,6 +667,81 @@ void restartAndSuspend()
     }
 }
 
+// A system sleep with the CDSP up: the worker withdraws our DDR vote, holds, and goes on with everything still there.
+void sleepWithCdspUp()
+{
+    for (bool late : {false, true}) {
+        Rsc m(1);
+        const auto io = m.io();
+        PianoCdspDdr d = {};
+        d.bcms = {0x50008, 0x50004, 0x50000, 1000000, 1000000, 3, 0, 0, 16, 4, 1};
+        CHECK(!d.tick(io, 1, false, 42000, true) && d.installed == PIANO_CDSP_DDR_HELD);
+        m.holdWrite = late;   // the RSC does not answer: bounded, still owned, and said so
+        unsigned slept = 0;
+        CHECK(d.pause(io, [&](unsigned ms) { slept += ms; }) == !late);
+        CHECK(slept == (late ? 30u : 0u) && !!d.installed == late);
+        if (late) {
+            m.completeLate();
+            m.holdWrite = false;
+        }
+        // The wake: the BCMs are still known, so a live session gets its vote back (stop() would have forgotten them).
+        CHECK(d.bcms.valid);
+        for (unsigned i = 0; i < 2; ++i) d.tick(io, 1, false, 42000, true);
+        CHECK(d.installed == PIANO_CDSP_DDR_HELD);
+        CHECK(d.stop(io) && !d.bcms.valid);
+    }
+
+    // What the run loop sees of the power changes. kOff as setPowerState does it: suspend(), then the request.
+    struct Port {
+        PianoCdspStopWait event = {};
+        std::vector<std::function<void()>> script;   // what happens while the worker waits, one step per wait
+        unsigned finished = 0, requested = 1, waits = 0;
+        bool stops = false;
+        bool stopping() const { return stops; }
+        void finish(PianoCdspStopWait &e) { ++finished; e.finish(); }
+        void clearStop() { requested = 0; }
+        void wait() {
+            CHECK(waits < script.size() && !event.active());   // acknowledged before the worker parks, and never parked for good
+            if (waits < script.size()) script[waits++]();
+            else stops = true;
+        }
+        void off() { CHECK(event.suspend()); requested = 1; }
+        void on() { event.requestRestart(); }
+    };
+    {
+        Port p;
+        p.event.begin();
+        p.off();
+        p.script = {[] {}, [&] { p.on(); }};   // a stray doorbell first
+        CHECK(p.event.holdUntilRestart(p) && p.event.active() && p.finished == 1 && p.waits == 2 && !p.requested);
+        p.off();   // the next sleep is seen as a new one
+        p.script.push_back([&] { p.on(); });
+        CHECK(p.event.holdUntilRestart(p) && p.event.active() && p.finished == 2);
+    }
+    {
+        Port p;   // kOn before the worker got as far as the hold
+        p.event.begin();
+        p.off();
+        p.on();
+        CHECK(p.event.holdUntilRestart(p) && p.event.active() && !p.waits && !p.requested);
+    }
+    {
+        Port p;   // kOn and the next kOff before the worker ran: it stays in the sleep
+        p.event.begin();
+        p.off();
+        p.script = {[&] { p.on(); p.off(); }, [&] { p.on(); }};
+        CHECK(p.event.holdUntilRestart(p) && p.waits == 2 && !p.requested);
+    }
+    for (bool before : {false, true}) {
+        Port p;   // the service stops, before the hold or in it
+        p.event.begin();
+        p.off();
+        p.stops = before;
+        p.script = {[&] { p.stops = true; }};
+        CHECK(!p.event.holdUntilRestart(p) && p.finished == !before);
+    }
+}
+
 void firstSiliconRegression()
 {
     // The original one-command MXC sequence on TCS 1 could complete without
@@ -713,6 +788,7 @@ int main()
     concurrentStopDeadlines();
     threaded::contention();
     restartAndSuspend();
+    sleepWithCdspUp();
     std::printf("PianoCdsp RPMh host tests: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }
