@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""k27 0205-0209 on a model of the tablet: osfmk/arm64/piano_pm.c as the series leaves it, compiled as it is and run through
+"""k27 0205-0209 and 0228 on a model of the tablet: osfmk/arm64/piano_pm.c as the series leaves it, compiled as it is and run through
 piano_s2idle_enter() (tooling/k27/piano-suspend/suspend_host.c has the model and the scenarios).
 
-  1. every scenario passes on the whole series (0196 + 0209): 0209 gives cpu0-5 `ret` back with the GIC sleep handshake
-     (GICD_CTLR.DS set), so every source wakes and CX goes off; the series to 0208 (0196, no 0209) keeps CX up; the series
-     without 0196 gives the same CX off;
-  2. those in REGRESSIONS fail on the series up to 0204 (without 0196), with the message named there;
+  1. every scenario passes on the whole series (0228: cpu0-5 use CPU_SUSPEND in a system sleep, so every source wakes and CX goes
+     off), and its own ones with it (`suspend 0228`: all eight CPUs, what bars the system state, a CPU or a sleep that was lost); on
+     the series to 0209 and on the one to 0208 without 0196 CX goes off too; the series to 0208 (0196) keeps it up;
+  2. those in REGRESSIONS fail on the series up to 0204 (without 0196), with the message named there, and those in
+     REGRESSIONS_0228 on the whole series without 0228;
   3. the tests of piano_rpmh.h, piano_pdc.h (this tree's own) and piano_ipcc.h (the donor's) pass (piano-suspend/test_*.c);
   4. every change in MUTANTS (one rule of the kernel taken out, on the whole series) makes its scenario fail.
 
 macOS on Apple silicon: the model answers the kernel's own arm64 loads, stores and SMCs.   test-piano-suspend.py [-v] [PART]
-PART: series (1 and 3), old (2) or mutants=I/N (the I-th of N shares of 4), to run them side by side; all of it without one."""
+PART: series (1 and 3; before: the older series of 1), old (2) or mutants=I/N (the I-th of N shares of 4), to run them side by side; all of it without one."""
 import concurrent.futures
 import glob
 import os
@@ -42,6 +43,14 @@ REGRESSIONS = {     # scenario: what the kernel before 0205 does wrong
     'record': 'the reason',
     'driver-votes': 'the kernel has a transport',
     'cancel': 'the cancel is taken',
+}
+
+REGRESSIONS_0228 = {        # and what the one before 0228 does wrong
+    'every-cpu': 'each CPU has made its first CPU_SUSPEND before the first sleep',
+    'first-again': 'CX was off',
+    'lost-sleep': 'the cluster state at most',
+    'display': 'machdep.piano_sleep does not say "display!',
+    'devices': 'machdep.piano_sleep does not say " ufs!',
 }
 
 MUTANTS = [         # what is taken out, file, the text, its replacement, the scenario that must fail
@@ -89,6 +98,21 @@ MUTANTS = [         # what is taken out, file, the text, its replacement, the sc
     ('the keyboard\'s edge judged by the pin alone', PM, 'reason = PIANO_WAKE_KEYBOARD;', 'continue;', 'keyboard'),
     ('the keyboard kept under a closed cover', PM, 'if ((b->src & PIANO_SRC_KEYBOARD) != 0u) {\n\t\t\t\treason', 'if (true) {\n\t\t\t\treason',
      'keyboard-closed'),
+    ('cpu0-5 left in WFI (0214)', PM, 'pc->disabled[1] = pc->gicr == NULL;', 'pc->disabled[1] = !prime || pc->gicr == NULL;', 'every-cpu'),
+    ('cpu0-5 in CPU_SUSPEND while awake', PM, 'pc->sleep_only ? 0 : piano_cpuidle_level()', 'piano_cpuidle_level()', 'awake-wfi'),
+    ('the system state with a device still on', PM, 'const int may = piano_sleep_votes_level(&v, level);', 'const int may = level;', 'devices'),
+    ('the same with the display', PM, 'const int may = piano_sleep_votes_level(&v, level);', 'const int may = level;', 'display'),
+    ('a display nobody can read taken as off', PM, 'if (!seen || (gdsc', 'if ((gdsc', 'display-unread'),
+    ('a collapse vote read the wrong way round', 'osfmk/arm64/piano_sleep_votes.h', 'r->off_is_set ? ~word : word', 'word', 'residency'),
+    ('a serial engine as a bar', 'osfmk/arm64/piano_sleep_votes.h', '\tPIANO_SLEEP_BARS,\n', '\tPIANO_SLEEP_BARS = 11,\n', 'devices'),
+    ('no mark before the first CPU_SUSPENDs', PM, 'mark[7] = PIANO_SLEEP_REC_LAYOUT | PIANO_SLEEP_REC_FIRST;', 'mark[7] = PIANO_SLEEP_REC_LAYOUT;', 'first-lost'),
+    ('the mark not looked at', PM, 'const bool lost_cpu = piano_sleep_rec_lost_cpu(was[7]) && how != 2;', 'const bool lost_cpu = false;', 'after-first-lost'),
+    ('the mark lost by the next sleep', PM, 'piano_sleep_rec_flags = PIANO_SLEEP_REC_FIRST;', 'piano_sleep_rec_flags = 0;', 'after-first-lost'),
+    ('the record not given back', PM, '!piano_sleep_record_io(was, true); i++)', 'i < 0; i++)', 'every-cpu'),
+    ('a lost sleep forgotten', PM, '\t\tpiano_sleep_lost_ss3 = true;\n', '', 'lost-sleep'),
+    ('a sleep not marked as one with the system state', PM, 'loop_level == 3 ? PIANO_SLEEP_REC_SS3 : 0u', '0u', 'every-cpu'),
+    ('the first CPU_SUSPEND left to the first sleep', PM, '\t\t\t(void)piano_idle_do(cdp, pc, level, param, piano_counter(), false, true);\n\t\t\t__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);',
+     '\t\t\t__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);', 'every-cpu'),
     ('the system state without a flushed set', PM, 'level > 2 && !flushed ? 2 : level', 'level', 'busy-tcs'),
     ('a driver\'s own votes not told', PM, 'PIANO_RPMH_STATE_ACTIVE, cmds[c].addr, cmds[c].data);\n\t}\n}', 'PIANO_RPMH_STATE_ACTIVE, 0, cmds[c].data);\n\t}\n}', 'driver-votes'),
     ('an address in flight written again', 'osfmk/arm64/piano_rpmh.h', 'if (cmds[i].addr == addr && cmds[i].data != data) {', 'if (cmds[i].addr == ~addr && cmds[i].data != data) {', 'driver-votes'),
@@ -167,14 +191,15 @@ def main():
     verbose = '-v' in sys.argv
     part = next((a for a in sys.argv[1:] if a != '-v'), '')
     share = re.fullmatch(r'mutants=([1-9])/([1-9])', part)
-    if part not in ('', 'series', 'old') and not share:
+    if part not in ('', 'series', 'before', 'old') and not share:
         sys.exit(__doc__)
     if sys.platform != 'darwin' or os.uname().machine != 'arm64':
         sys.exit('test-piano-suspend: needs macOS on Apple silicon')
     with tempfile.TemporaryDirectory(prefix='piano-suspend.') as t, concurrent.futures.ThreadPoolExecutor(1 if part else JOBS) as pool:
-        all_trees = {'old': (204, False), 'no0196': (208, False), 'wfi': (208, True), 'whole': (209, True)}
-        use = (['old'] if part == 'old' else list(all_trees) if not part else
-               ['whole'] if share else ['no0196', 'wfi', 'whole'])
+        all_trees = {'old': (204, False), 'no0196': (208, False), 'wfi': (208, True), 'gic': (209, True), 'last': (227, True),
+                     'whole': (9999, True)}
+        use = (['old', 'last'] if part == 'old' else list(all_trees) if not part else
+               ['whole'] if share or part == 'series' else ['no0196', 'wfi', 'gic'])
         trees = {k: all_trees[k] for k in use}
         list(pool.map(lambda k: series(os.path.join(t, k), trees[k][0], trees[k][1]), trees))
         exes = {}
@@ -193,14 +218,9 @@ def main():
                     fail('%s: %s' % (name, (r.stdout + r.stderr)[-2000:]))
                 print(r.stdout.strip().splitlines()[-1])
             names = run(exes['whole']).stdout.split()
-            for n, (ok, text) in zip(names, pool.map(lambda n: scenario(exes['wfi'], n, 'wfi'), names)):
-                if verbose:
-                    print(text)
-                if not ok:
-                    fail('on the series to 0208 (0196, no 0209): ' + failures(text))
-            done.append('%d scenarios pass without 0209 (0196: WFI, CX up)' % len(names))
-            results = dict(zip(names, pool.map(lambda n: scenario(exes['whole'], n), names)))
-            for n in names:
+            own = run(exes['whole'], '0228').stdout.split()
+            results = dict(zip(names + own, pool.map(lambda n: scenario(exes['whole'], n), names + own)))
+            for n in names + own:
                 if verbose:
                     print(results[n][1])
                 if not results[n][0]:
@@ -208,16 +228,19 @@ def main():
                 print(results[n][1].splitlines()[-1])
             whole_residency = next(x for x in results['residency'][1].splitlines() if x.startswith('residency: '))[11:]
             print('residency:', whole_residency)
-            done.append('%d scenarios pass on the whole series (0196 + 0209: CX off, %s)' % (len(names), whole_residency.split(',')[0]))
-            results = dict(zip(names, pool.map(lambda n: scenario(exes['no0196'], n), names)))
-            for n in names:
-                if verbose:
-                    print(results[n][1])
-                if not results[n][0]:
-                    fail('on the series without 0196: ' + failures(results[n][1]))
-                print(results[n][1].splitlines()[-1])
-            print('residency without 0196:', next(x for x in results['residency'][1].splitlines() if x.startswith('residency: '))[11:])
-            done.append('%d pass without 0196 (CX off)' % len(names))
+            done.append('%d scenarios and 0228\'s %d pass on the whole series (CX off, %s)' % (len(names), len(own),
+                                                                                         whole_residency.split(',')[0]))
+
+        if part in ('', 'before'):
+            names = run(exes['gic']).stdout.split()
+            for tree, mode, what in (('wfi', ('wfi',), 'the series to 0208 (0196: WFI, CX up)'), ('gic', (), 'the series to 0209 (CX off)'),
+                                     ('no0196', (), 'the series to 0208 without 0196 (CX off)')):
+                for n, (ok, text) in zip(names, pool.map(lambda n: scenario(exes[tree], n, *mode), names)):
+                    if verbose:
+                        print(text)
+                    if not ok:
+                        fail('on %s: %s' % (what, failures(text)))
+                done.append('%d scenarios pass on %s' % (len(names), what))
 
         if part in ('', 'old'):
             for n, (ok, text) in zip(REGRESSIONS, pool.map(lambda n: scenario(exes['old'], n), REGRESSIONS)):
@@ -225,6 +248,11 @@ def main():
                     fail('%s was to fail on the series to 0204 with "%s":\n%s' % (n, REGRESSIONS[n], failures(text) or 'it passed'))
                 print('before 0205, %s: %s' % (n, failures(text).splitlines()[0][5:]))
             done.append('%d scenarios fail before 0205' % len(REGRESSIONS))
+            for n, (ok, text) in zip(REGRESSIONS_0228, pool.map(lambda n: scenario(exes['last'], n), REGRESSIONS_0228)):
+                if ok or REGRESSIONS_0228[n] not in failures(text):
+                    fail('%s was to fail on the series without 0228 with "%s":\n%s' % (n, REGRESSIONS_0228[n], failures(text) or 'it passed'))
+                print('before 0228, %s: %s' % (n, failures(text).splitlines()[0][5:][:160]))
+            done.append('%d scenarios fail before 0228' % len(REGRESSIONS_0228))
 
         if not part or share:
             mine = range(len(MUTANTS))[int(share[1]) - 1::int(share[2])] if share else range(len(MUTANTS))

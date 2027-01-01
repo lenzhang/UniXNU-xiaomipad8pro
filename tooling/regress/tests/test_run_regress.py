@@ -81,13 +81,13 @@ VT = ("park-ms 500 created 30 refused-client-busy 0 refused-other 0 started 0 de
       "pending 0 last-declined 3840x2160 last-native-busy pid 0 rc 0 au-cap 4194304 largest-au 0")
 DIRECT = "mode 0 wide {wide} sessions 0 direct 0 copied 0 no-destination 0 installs 0 reuses 0"
 CPU = ("cpu{i} state wfi entries 145{i}967 residency 23.1%, state ret entries {ret} residency 22.9% "
-       "(denied 0, rejected 0, last error 0, in system sleep {slept})")
+       "(denied 0, rejected 0, last error 0, in system sleep {slept}{awake})")
 
 
 def cpuidle(ret=(0, 0, 0, 0, 0, 0, 2051, 1327), slept=0, prime=1, others=0, mode="OS-initiated"):
-    """machdep.piano_cpuidle: RET entries per CPU outside system sleep, SLEPT more of each prime core in it (cpu0-5 park in WFI)."""
+    """machdep.piano_cpuidle: RET entries per CPU outside system sleep, SLEPT more of each in it (k27 0228: cpu0-5 use it there only)."""
     return "\n".join([CPUIDLE.format(prime=prime, others=others, mode=mode),
-                      *(CPU.format(i=i, ret=n + (slept if i > 5 else 0), slept=slept if i > 5 else 0) for i, n in enumerate(ret))])
+                      *(CPU.format(i=i, ret=n + slept, slept=slept, awake="" if i > 5 else ", awake WFI only") for i, n in enumerate(ret))])
 
 
 CPUIDLE = "level 1 of 1 (prime cores {prime}, others {others}), {mode} mode, latency limit 44 us; psci version 0x10001, CPU_SUSPEND features 3"
@@ -1022,7 +1022,7 @@ esac''',
                     self.assertIsNone(clause.pattern.search(predicate), f"{check.id}: {clause.text} is spelled in its predicate")
 
     def test_cpuidle_reads_the_counters_of_every_cpu(self):
-        # k27 0196: ret on the prime cores only, awake and in system sleep. The level line alone is not enough: the counters must agree with it.
+        # k27 0228: ret on the prime cores only while awake, on all in system sleep. The level line alone is not enough: the counters must agree with it.
         check = next(c for c in regress.load_checks(CHECKS) if c.id == "cpuidle-8-cpus-idle")
         prime = (0,) * 6
         for want, name, text in (
@@ -1032,8 +1032,8 @@ esac''',
                 ("FAIL", "duplicate in place of cpu3", cpuidle().replace("cpu3 ", "cpu2 ")),
                 ("FAIL", "disabled cpu6", cpuidle().replace("sleep 0)", "sleep 0, ret off)")),
                 ("PASS", "any count above 0", cpuidle(ret=prime + (1, 10 ** 12))),
-                ("PASS", "after a system sleep, which parks the prime cores in ret", cpuidle(slept=57)),
-                ("FAIL", "cpu5 parked in ret in system sleep", cpuidle(slept=57).replace(CPU.format(i=5, ret=0, slept=0), CPU.format(i=5, ret=57, slept=57))),
+                ("PASS", "after a system sleep, which parks every CPU in ret", cpuidle(slept=57)),
+                ("FAIL", "cpu0-5 kept out of it (k27 0214, or a CPU lost at an earlier boot)", cpuidle().replace("awake WFI only", "ret off")),
                 ("FAIL", "ret on every CPU", cpuidle(ret=(999,) * 8)),
                 ("FAIL", "one entry on cpu3", cpuidle(ret=(0, 0, 0, 1, 0, 0, 2051, 1327))),
                 ("FAIL", "one entry on cpu3 beside the ones in sleep", cpuidle(ret=(0, 0, 0, 1, 0, 0, 2051, 1327), slept=57)),

@@ -92,13 +92,15 @@ def decode_sdam2(data: bytes, poll_offset: int, reboot_offset: int) -> dict:
     raw = data[poll_offset:poll_offset + 8]
     raw_hex = raw.hex()
     elapsed_s, poll_count, wake_irq, wake_reason, flags = struct.unpack_from("<HHHBB", raw, 0)
-    if (flags & 0xD0) == 0x10:  # v1 tag; bit 5: the loop came back from its first idle
+    if flags & 0x10:  # v1 tag; bit 5: the loop came back from its first idle; k27 0228: bit 6 ss3 was allowed, bit 7 see below
         format_version = 1
         cxsd_inc = bool(flags & 0x01)
         ddr_inc = bool(flags & 0x02)
         aosd_inc = bool(flags & 0x04)
         exited = bool(flags & 0x08)
         came_back = bool(flags & 0x20)
+        ss3_allowed = bool(flags & 0x40)
+        first_suspend_lost = bool(flags & 0x80)  # a CPU never came back from its first CPU_SUSPEND at boot
         wake_reason_name = WAKE_REASON_NAMES.get(wake_reason, f"unknown-{wake_reason}")
     else:
         format_version = 0
@@ -106,7 +108,7 @@ def decode_sdam2(data: bytes, poll_offset: int, reboot_offset: int) -> dict:
         wake_irq = 0
         wake_reason = 0
         wake_reason_name = "none" if raw == b"\x00" * 8 else "legacy"
-        cxsd_inc = ddr_inc = aosd_inc = exited = came_back = False
+        cxsd_inc = ddr_inc = aosd_inc = exited = came_back = ss3_allowed = first_suspend_lost = False
     reboot_reason = data[reboot_offset] if len(data) > reboot_offset else None
     return {
         "poll_offset": poll_offset,
@@ -121,6 +123,8 @@ def decode_sdam2(data: bytes, poll_offset: int, reboot_offset: int) -> dict:
         "aosd_inc": aosd_inc,
         "exited": exited,
         "came_back": came_back,
+        "ss3_allowed": ss3_allowed,
+        "first_suspend_lost": first_suspend_lost,
         "flags": flags,
         "raw_hex": raw_hex,
         "reboot_reason_offset": reboot_offset,

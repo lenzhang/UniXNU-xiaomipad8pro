@@ -138,6 +138,13 @@ class ReadSleepForensicsTest(unittest.TestCase):
         info_back = MOD.decode_sdam2(bytes(back), 0x68, 0x48)
         self.assertEqual((info_back["format_version"], info_back["came_back"], info_back["cxsd_inc"]), (1, True, True))
 
+    def test_the_marks_of_k27_0228_keep_the_format(self) -> None:
+        for flags, want in ((0x10 | 0x20 | 0x40, (1, True, False)), (0x10 | 0x80, (1, False, True)), (0x10, (1, False, False))):
+            rec = bytearray(0x80)
+            struct.pack_into("<HHHBB", rec, 0x68, 20, 2, 0, 0, flags)
+            info = MOD.decode_sdam2(bytes(rec), 0x68, 0x48)
+            self.assertEqual((info["format_version"], info["ss3_allowed"], info["first_suspend_lost"]), want)
+
     def test_rejects_short_sdam_image(self) -> None:
         with self.assertRaises(ValueError):
             MOD.decode_sdam2(b"\x00" * 0x6A, 0x68, 0x48)

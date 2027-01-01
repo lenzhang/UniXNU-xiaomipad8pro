@@ -1,0 +1,778 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Fri, 01 Jan 2027 10:30:00 +0800
+Subject: [PATCH] k27 0228: every CPU down in a system sleep, and what bars the system state
+
+SPDX-License-Identifier: APSL-2.0
+
+The chip reaches its low-power state (CXPC, AOSS sleep) only when the last CPU asks
+for the CPU subsystem's system state, as the APPS RSC replays its sleep set there
+and nowhere else. Since 0214 cpu0-5 stay in WFI, so it was never asked for: a user's
+night had 33 sleeps, 33 flushed sleep sets and "ss3 asked 0".
+
+- cpu0-5 use CPU_SUSPEND again, in system sleep only; awake they stay in WFI.
+- Before launchd each CPU makes its first CPU_SUSPEND, one after the other, ended by
+  its own timer. One that does not come back costs a restart at boot, not a session;
+  the PMIC's record then keeps the first cluster in WFI (piano-sleep-rehearse).
+- At a suspend's entry the registers say what is still on. While the display, UFS,
+  USB or PCIe0 is up the system state is not asked for: cl5 at most, and the name is
+  printed. Serial engines, the SoCCP, MMCX, the island and the sets are only named.
+- A boot that was lost in a sleep with the system state sleeps in cl5 the next time.
+- machdep.piano_sleep: what was up at the last entry, how often each over the boot,
+  and the share of the time asleep that aosd, cxsd and ddr were down. The line is longer now: a
+  reader with a short buffer (PianoPolicy) gets its start, not ENOMEM.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -580,9 +580,21 @@ sysctl_piano_sleep SYSCTL_HANDLER_ARGS
+ sysctl_piano_sleep SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(arg1, arg2, oidp)
+-	char buf[1024];   /* k27 0086: its line grew by the DRV2 sleep / wake sets and ss3 */
+-	size_t n = piano_sleep_format(buf, sizeof(buf));
+-	return SYSCTL_OUT(req, buf, n + 1);
++	/* k27 0228: what was up at the last sleep's entry came to the line; off the stack */
++	const size_t len = 3072;
++	char *buf = kalloc_data(len, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	size_t n = piano_sleep_format(buf, len) + 1;
++	/* A reader with less room (PianoPolicy at its start: 639 bytes) gets the line's start. ENOMEM it takes for "no system sleep". */
++	if (req->oldptr != USER_ADDR_NULL && req->oldlen > 0 && n > req->oldlen) {
++		n = req->oldlen;
++		buf[n - 1] = 0;
++	}
++	int error = SYSCTL_OUT(req, buf, n);
++	kfree_data(buf, len);
++	return error;
+ }
+ 
+ SYSCTL_PROC(_machdep, OID_AUTO, piano_sleep,
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -142,6 +142,7 @@ struct piano_idle_cpu {
+ 	uint64_t icc_pmr, icc_bpr1, icc_ctlr, icc_sre;
+ 	volatile uint32_t *gicr;                /* k27 0209: this CPU's redistributor (NULL: none found, no CPU_SUSPEND) */
+ 	uint64_t gicr_late;                     /* k27 0209: ChildrenAsleep that did not follow ProcessorSleep in time */
++	bool     sleep_only;                    /* k27 0228: the first cluster: CPU_SUSPEND in a system sleep, WFI while awake */
+ 	bool     ready;
+ } __attribute__((aligned(128)));
+ 
+@@ -189,6 +190,7 @@ static uint32_t piano_all_mask;
+ static _Atomic uint32_t piano_idle_mask;
+ static uint64_t piano_idle_until[MAX_CPUS];
+ static uint32_t piano_all_mask;
++static _Atomic bool piano_first_cluster_may;       /* k27 0228: its CPUs may use CPU_SUSPEND in this boot's system sleeps */
+ static _Atomic bool piano_osi;                     /* OS-initiated mode in force */
+ static int piano_osi_result = 1;           /* PSCI_SET_SUSPEND_MODE's answer (1: not asked) */
+ 
+@@ -1367,8 +1369,13 @@ piano_idle_cpu_setup(cpu_data_t *cdp, struct piano_idl
+ 	const bool prime = piano_is_prime_affinity(cdp->cpu_phys_id);
+ 	pc->table = prime ? piano_pm_states_p : piano_pm_states_e;
+ 	pc->gicr = piano_gicr_of(cdp->cpu_phys_id);
+-	/* k27 0214: with 0209's GIC steps too CPU_SUSPEND lost cpu3 in a system sleep: the first cluster only does WFI (0196) */
+-	pc->disabled[1] = !prime || pc->gicr == NULL;
++	/*
++	 * k27 0228: 0196 and 0214 kept the first cluster in WFI, as cpu3 and cpu5 did not come back from a CPU_SUSPEND. The system
++	 * state needs every CPU down, so they use it again, in system sleep only (piano_cpuidle_enter), now that the CPUs start one
++	 * at a time (0227) and each has come back from its first one before launchd (piano_sleep_rehearse).
++	 */
++	pc->sleep_only = !prime;
++	pc->disabled[1] = pc->gicr == NULL;
+ 	for (int l = 0; l < PIANO_IDLE_LEVELS; l++) {
+ 		nanoseconds_to_absolutetime((uint64_t)pc->table[l].residency_us * NSEC_PER_USEC, &pc->residency_abs[l]);
+ 	}
+@@ -1404,7 +1411,8 @@ piano_idle_pick(struct piano_idle_cpu *pc, int cpu, in
+ piano_idle_pick(struct piano_idle_cpu *pc, int cpu, int max, uint64_t now, uint64_t until, uint32_t *param)
+ {
+ 	/* The sleep path also calls here. Never race a transition to OS-initiated mode. */
+-	if (!os_atomic_load(&piano_idle_ready, acquire)) {
++	if (!os_atomic_load(&piano_idle_ready, acquire) ||
++	    (pc->sleep_only && !os_atomic_load(&piano_first_cluster_may, acquire))) {   /* k27 0228 */
+ 		return 0;
+ 	}
+ 	struct piano_pm_pick p = {
+@@ -1533,7 +1541,7 @@ piano_cpuidle_enter(cpu_data_t *cdp)
+ 	struct piano_iw_cpu *w = &piano_iw[cpu];
+ 	const uint32_t mode = os_atomic_load(&piano_iw_mode_cur, relaxed);
+ 	const uint64_t idle_from = mach_absolute_time();
+-	const int cur = piano_cpuidle_level();
++	const int cur = pc->sleep_only ? 0 : piano_cpuidle_level();   /* k27 0228 */
+ 	int max = piano_iw_max_level(cur, mode, piano_iw_bursty(&w->history, os_atomic_load(&piano_iw_burst_cur, relaxed)));
+ 	if (piano_rpmh_disarm_failed && max > 2) {
+ 		max = 2;   /* k27 0205: a disarm that did not read back leaves the sets armed: no ss3 over the awake votes */
+@@ -1686,7 +1694,8 @@ piano_cpuidle_line(char *buf, size_t len, unsigned cpu
+ 		denied += pc->denied[l];
+ 	}
+ 	n += (size_t)snprintf(buf + n, len > n ? len - n : 0, " (denied %llu, rejected %llu, last error %lld, in system sleep "
+-	    "%llu%s%s%s", denied, rejected, pc->last_error, slept, pc->disabled[1] ? ", ret off" : "", pc->disabled[2] ? ", cl5 off" : "", pc->disabled[3] ? ", ss3 off" : "");
++	    "%llu%s%s%s", denied, rejected, pc->last_error, slept, pc->disabled[1] || (pc->sleep_only && !os_atomic_load(&piano_first_cluster_may, relaxed)) ?
++	    ", ret off" : pc->sleep_only ? ", awake WFI only" : "", pc->disabled[2] ? ", cl5 off" : "", pc->disabled[3] ? ", ss3 off" : "");
+ 	if (pc->reset_resumes) {
+ 		n += (size_t)snprintf(buf + n, len > n ? len - n : 0, ", %llu through the reset vector", pc->reset_resumes);
+ 	}
+@@ -1919,10 +1928,13 @@ piano_idle_start_mode(void)
+  * during CPU_ON. Keep both idle and system sleep in WFI through the mode call.
+  * Sleep can request OSI even when ordinary idle is off.
+  */
++static void piano_sleep_rehearse(void);
++
+ void
+ piano_cpuidle_start(void)
+ {
+ 	piano_idle_start_mode();
++	piano_sleep_rehearse();   /* k27 0228: before any idle loop may use CPU_SUSPEND */
+ 	simple_lock(&piano_idle_level_lock, LCK_GRP_NULL);
+ 	const int level = os_atomic_load(&piano_cpuidle_by_sysctl, relaxed) ? piano_idle_wanted : piano_cpuidle_max;
+ 	os_atomic_store(&piano_idle_ready, true, release);
+@@ -2053,6 +2065,8 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_cpuidle_i
+ #include <arm/commpage/commpage.h>
+ #include <arm64/piano_guard_policy.h>
+ 
++#include <arm64/piano_sleep_votes.h>     /* k27 0228 */
++
+ #define ICC_IAR1_EL1            "S3_0_C12_C12_0"
+ #define ICC_EOIR1_EL1           "S3_0_C12_C12_1"
+ #define ICC_HPPIR1_EL1          "S3_0_C12_C12_2"
+@@ -2125,6 +2139,21 @@ static uint64_t piano_park_windows[MAX_CPUS], piano_pa
+ static volatile uint32_t piano_park_frozen;
+ static int piano_park_level;
+ static uint64_t piano_park_windows[MAX_CPUS], piano_park_swallowed[MAX_CPUS];
++
++/* k27 0228: each CPU's first CPU_SUSPEND before launchd, and what was still up at a suspend's entry */
++static volatile bool piano_rehearsing;            /* the park threads run their first CPU_SUSPEND, not a park */
++static _Atomic uint32_t piano_rehearse_in, piano_rehearse_out;   /* the CPUs that went into it, and came back */
++static uint32_t piano_rehearse_ok, piano_rehearse_left;          /* came back; never got to it */
++static const char *piano_rehearse_why = "not yet";
++static bool piano_sleep_lost_ss3;                 /* the boot before went down in a suspend that was allowed ss3 */
++static uint8_t piano_sleep_rec_flags;             /* PIANO_SLEEP_REC_SS3 / _FIRST, in every record of this suspend */
++static volatile uint8_t *piano_gcc_sleep;         /* the GCC from PIANO_GCC_SLEEP_OFF */
++static struct piano_sleep_votes piano_sleep_up;   /* the last entry */
++static uint32_t piano_sleep_up_times[PIANO_SLEEP_UP_COUNT];      /* entries that found it up */
++static uint32_t piano_sleep_up_entries;
++struct piano_aop_time { uint32_t count; uint64_t ticks; };
++static struct piano_aop_time piano_aop_last[3], piano_aop_total[3];
++static uint64_t piano_aop_last_asleep, piano_aop_total_asleep;   /* counter ticks in the loops the above is measured over */
+ 
+ static uint32_t piano_sleep_count, piano_sleep_aborts, piano_sleep_last_irq = 1023;
+ static int piano_sleep_last_reason;
+@@ -2426,20 +2455,13 @@ piano_pdc_wr32(uint32_t off, uint32_t val)
+ 	__builtin_arm_dsb(DSB_SY);
+ }
+ 
+-static void
+-piano_sleep_hw_setup(void)
++/* The arbiter's windows and the record's place (k27 0228: also before launchd, where no wake line may be attached yet: a driver's
++ * handler comes first). */
++static void
++piano_sleep_spmi_setup(void)
+ {
+-	if (piano_sleep_hw_ready) {
++	if (piano_spmi_core != NULL) {
+ 		return;
+-	}
+-	piano_sleep_hw_ready = true;
+-	piano_pdc_base = (volatile uint8_t *)ml_io_map(PIANO_PDC_BASE_PA, PIANO_PDC_SIZE);
+-	piano_pdc_spicfg = (volatile uint32_t *)ml_io_map(PIANO_PDC_SPI_CFG_PAGE_PA, 0x1000);
+-	piano_ipcc = (volatile uint32_t *)ml_io_map(PIANO_IPCC_PHYS, PIANO_IPCC_SIZE);
+-	if (piano_pdc_base != NULL) {
+-		piano_pdc_version = piano_pdc_rd32(PIANO_PDC_VERSION_REG);
+-		piano_pdc_ok = piano_pdc_version != 0xffffffffu && piano_pdc_version >= PIANO_PDC_MIN_VERSION &&
+-		    piano_pdc_spicfg != NULL && piano_gicd != NULL;
+ 	}
+ 	piano_spmi_core = (volatile uint32_t *)ml_io_map(SPMI_ARB_CORE, 0x3000);
+ 	piano_spmi_cnfg = (volatile uint32_t *)ml_io_map(SPMI_ARB_CNFG, 0x1000);
+@@ -2450,19 +2472,40 @@ piano_sleep_hw_setup(void)
+ 		uint32_t version = piano_spmi_core[0], count = piano_spmi_core[1] & 0x7ff;
+ 		if ((version >> 28) == 7 && count != 0 && count <= PIANO_SPMI_MAX_APIDS) {
+ 			piano_spmi_count = count;
+-			piano_pon_apid = piano_spmi_apid(PIANO_PON_PPID);
+-			piano_rtc_read_apid = piano_spmi_apid(PIANO_RTC_PPID);
+-			piano_rtc_alarm_apid = piano_spmi_apid(PIANO_PPID_RTC_ALARM);
+ 			piano_sdam_apid = piano_spmi_apid(PIANO_SLEEP_SDAM_PPID);
+-			boolean_t istate;
+-			if ((piano_sleep_wake & PIANO_SRC_USB) && piano_spmi_bus_take(&istate)) {
+-				piano_typec_apid = piano_typec_find();
+-				piano_spmi_bus_give(istate);
+-			}
+ 		} else {
+ 			printf("piano-sleep: SPMI arbiter version %#x, %u APIDs: not v7, no power key wake\n", version, count);
+ 		}
+ 	}
++}
++
++static void
++piano_sleep_hw_setup(void)
++{
++	if (piano_sleep_hw_ready) {
++		return;
++	}
++	piano_sleep_hw_ready = true;
++	piano_gcc_sleep = (volatile uint8_t *)ml_io_map(PIANO_GCC_SLEEP_PA, PIANO_GCC_SLEEP_SIZE);   /* k27 0228 */
++	piano_pdc_base = (volatile uint8_t *)ml_io_map(PIANO_PDC_BASE_PA, PIANO_PDC_SIZE);
++	piano_pdc_spicfg = (volatile uint32_t *)ml_io_map(PIANO_PDC_SPI_CFG_PAGE_PA, 0x1000);
++	piano_ipcc = (volatile uint32_t *)ml_io_map(PIANO_IPCC_PHYS, PIANO_IPCC_SIZE);
++	if (piano_pdc_base != NULL) {
++		piano_pdc_version = piano_pdc_rd32(PIANO_PDC_VERSION_REG);
++		piano_pdc_ok = piano_pdc_version != 0xffffffffu && piano_pdc_version >= PIANO_PDC_MIN_VERSION &&
++		    piano_pdc_spicfg != NULL && piano_gicd != NULL;
++	}
++	piano_sleep_spmi_setup();
++	if (piano_spmi_count != 0) {
++		piano_pon_apid = piano_spmi_apid(PIANO_PON_PPID);
++		piano_rtc_read_apid = piano_spmi_apid(PIANO_RTC_PPID);
++		piano_rtc_alarm_apid = piano_spmi_apid(PIANO_PPID_RTC_ALARM);
++		boolean_t istate;
++		if ((piano_sleep_wake & PIANO_SRC_USB) && piano_spmi_bus_take(&istate)) {
++			piano_typec_apid = piano_typec_find();
++			piano_spmi_bus_give(istate);
++		}
++	}
+ 	piano_hall = (volatile uint32_t *)ml_io_map(PIANO_TLMM + PIANO_GPIO_HALL * 0x1000ULL, 0x1000);
+ 	piano_kbd_status = (volatile uint32_t *)ml_io_map(PIANO_TLMM + PIANO_GPIO_KBD_STATUS * 0x1000ULL, 0x1000);
+ 	if (piano_pdc_ok) {
+@@ -2886,6 +2929,47 @@ piano_park_here(int cpu)
+ 	}
+ }
+ 
++static inline void piano_timer_in(uint64_t ticks);
++
++/*
++ * k27 0228: this CPU's first CPU_SUSPEND(ret), ended by its own timer after 2 ms. An interrupt that was already there ends it at
++ * once, so up to four, until one has lasted a millisecond.
++ */
++static void
++piano_rehearse_here(int cpu)
++{
++	cpu_data_t *cdp = getCpuDatap();
++	struct piano_idle_cpu *pc = &piano_idle[cpu];
++	if (!pc->ready) {
++		piano_idle_cpu_setup(cdp, pc);
++	}
++	const uint64_t ms = __builtin_arm_rsr64("CNTFRQ_EL0") / 1000;
++	for (int i = 0; i < 4; i++) {
++		disable_preemption();
++		boolean_t istate = ml_set_interrupts_enabled(FALSE);
++		const uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0"), from = pc->ticks[1];
++		uint32_t param = 0;
++		const int level = piano_idle_pick(pc, cpu, 1, mach_absolute_time(), UINT64_MAX, &param);
++		if (level == 1) {
++			os_atomic_or(&piano_rehearse_in, 1u << cpu, release);
++			piano_timer_in(2 * ms);
++			(void)piano_idle_do(cdp, pc, level, param, piano_counter(), false, true);
++			__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
++			__builtin_arm_isb(ISB_SY);
++			ClearIdlePop(FALSE);
++		}
++		const bool slept = pc->ticks[1] - from >= ms;
++		piano_masked_forget();
++		abandon_preemption_disable_measurement();
++		ml_set_interrupts_enabled(istate);
++		enable_preemption();
++		if (level != 1 || slept) {
++			break;
++		}
++	}
++	os_atomic_or(&piano_rehearse_out, 1u << cpu, release);
++}
++
+ __attribute__((noreturn))
+ static void
+ piano_park_main(void *arg, wait_result_t wr __unused)
+@@ -2907,7 +2991,11 @@ piano_park_main(void *arg, wait_result_t wr __unused)
+ 		}
+ 		seen = gen;
+ 		if ((piano_park_want & (1u << cpu)) != 0 && cpu_number() == cpu) {
+-			piano_park_here(cpu);
++			if (piano_rehearsing) {
++				piano_rehearse_here(cpu);   /* k27 0228 */
++			} else {
++				piano_park_here(cpu);
++			}
+ 		}
+ 	}
+ }
+@@ -3159,17 +3247,33 @@ piano_rpmh_read_counts(uint32_t out[3])
+ 	}
+ }
+ 
++/* k27 0228: and the time each has been down, 19.2 MHz ticks (piano_rpmh_stats: +6 words, 64 bits) */
++static void
++piano_aop_read(struct piano_aop_time out[3])
++{
++	static const uint32_t names[3] = { 0x64736f61u, 0x64737863u, 0x00726464u };     /* "aosd", "cxsd", "ddr" */
++	for (int i = 0; i < 3; i++) {
++		out[i] = (struct piano_aop_time){ 0, 0 };
++		for (int r = 0; piano_rpmh_stats != NULL && r < 3; r++) {
++			volatile uint32_t *rec = piano_rpmh_stats + (PIANO_RPMH_RECORDS + 32 * r) / 4;
++			if ((i == 2 ? rec[0] & 0x00ffffffu : rec[0]) == names[i]) {
++				out[i] = (struct piano_aop_time){ rec[1], piano_rd64(rec + 6) };
++			}
++		}
++	}
++}
++
+ /*
+  * Eight bytes (v1): elapsed s, polls, the interrupt (16 bits each, little endian), the reason, and flags: 0x01 cxsd, 0x02 ddr, 0x04
+- * aosd entered since the suspend began, 0x08 the loop ended, 0x10 the layout, 0x20 the first idle came back. After a reset out of a
+- * suspend they say how far it got.
++ * aosd entered since the suspend began, 0x08 the loop ended, 0x10 the layout, 0x20 the first idle came back, k27 0228: 0x40 ss3
++ * was allowed, 0x80 a CPU did not come back from its first CPU_SUSPEND. After a reset out of a suspend they say how far it got.
+  */
+ static void
+ piano_sleep_record(const uint32_t rpmh0[3], uint64_t elapsed_s, uint32_t irq, int reason, uint8_t flags)
+ {
+ 	uint32_t rpmh[3];
+ 	piano_rpmh_read_counts(rpmh);
+-	flags |= 0x10u | (rpmh[1] > rpmh0[1] ? 0x01u : 0u) | (rpmh[2] > rpmh0[2] ? 0x02u : 0u) | (rpmh[0] > rpmh0[0] ? 0x04u : 0u);
++	flags |= piano_sleep_rec_flags | 0x10u | (rpmh[1] > rpmh0[1] ? 0x01u : 0u) | (rpmh[2] > rpmh0[2] ? 0x02u : 0u) | (rpmh[0] > rpmh0[0] ? 0x04u : 0u);
+ 	const uint16_t e = elapsed_s > 0xffffu ? 0xffffu : (uint16_t)elapsed_s;
+ 	const uint16_t p = piano_sleep_last_polls > 0xffffu ? 0xffffu : (uint16_t)piano_sleep_last_polls;
+ 	const uint8_t buf[8] = { (uint8_t)e, (uint8_t)(e >> 8), (uint8_t)p, (uint8_t)(p >> 8), (uint8_t)irq, (uint8_t)(irq >> 8),
+@@ -3310,6 +3414,253 @@ piano_wait_power_release(bool *ipi)
+ 	}
+ }
+ 
++/* ==== k27 0228 begin: every CPU down in a system sleep, and what still bars the system state ==== */
++
++/* The record as the last boot left it, or as this one wrote it. */
++static bool
++piano_sleep_record_io(uint8_t rec[8], bool store)
++{
++	boolean_t istate;
++	if (piano_sdam_apid < 0 || !piano_spmi_bus_take(&istate)) {
++		return false;
++	}
++	const int r = store ? piano_spmi_write(piano_sdam_apid, PIANO_SLEEP_SDAM_OFFSET, rec, 8) :
++	    piano_spmi_read(piano_sdam_apid, PIANO_SLEEP_SDAM_OFFSET, rec, 8);
++	piano_spmi_bus_give(istate);
++	return r == 0;
++}
++
++/*
++ * bsdinit_task, before launchd: each CPU's first CPU_SUSPEND, one CPU after the other, while nothing can be lost yet.
++ *
++ * 0196 and 0214 kept the first cluster in WFI because cpu3 or cpu5 did not come back from a CPU_SUSPEND, each time the first one
++ * of that CPU, in the first system sleep: the CPUs had been started in parallel, and the firmware can leave one that is powered on
++ * while another still is without its wake (0227, which starts them one at a time). A CPU that is lost here costs a restart at
++ * boot and not a session; the restart finds the mark in the PMIC's record and leaves the first cluster in WFI, so it happens
++ * once. Without that place to write there is no rehearsal, and the first cluster stays in WFI too.
++ * piano-sleep-rehearse: 1 (the default), 0 never (WFI, as with 0214), 2 once more in spite of the mark.
++ */
++static void
++piano_sleep_rehearse(void)
++{
++	if (!piano_sleep_on || piano_sleep_state == 0 || piano_psci_suspend_features < 0) {
++		piano_rehearse_why = "no CPU_SUSPEND in system sleep";
++		return;
++	}
++	uint32_t how = 1;
++	PE_parse_boot_argn("piano-sleep-rehearse", &how, sizeof(how));
++	piano_sleep_spmi_setup();
++	uint8_t was[8] = { 0 }, mark[8] = { 0 };
++	if (!piano_sleep_record_io(was, false)) {
++		piano_rehearse_why = "the PMIC's record cannot be read";
++		printf("piano-sleep: %s: cpu0-5 stay in WFI, no ss3\n", piano_rehearse_why);
++		return;
++	}
++	if (piano_sleep_rec_lost_ss3(was[7])) {
++		piano_sleep_lost_ss3 = true;
++		printf("piano-sleep: the last boot did not come back from a sleep with the system state (record: %u s, flags %#x): cl5 at "
++		    "most until the next boot\n", was[0] | was[1] << 8, was[7]);
++	}
++	const bool lost_cpu = piano_sleep_rec_lost_cpu(was[7]) && how != 2;
++	if (lost_cpu) {
++		piano_sleep_rec_flags = PIANO_SLEEP_REC_FIRST;   /* every later record keeps the mark */
++	}
++	if (how == 0) {
++		piano_rehearse_why = "piano-sleep-rehearse=0";
++		return;
++	}
++	if (lost_cpu) {
++		piano_rehearse_why = "a CPU did not come back from its first CPU_SUSPEND on an earlier boot";
++		printf("piano-sleep: %s: cpu0-5 stay in WFI, no ss3 (piano-sleep-rehearse=2 tries again)\n", piano_rehearse_why);
++		return;
++	}
++	mark[7] = PIANO_SLEEP_REC_LAYOUT | PIANO_SLEEP_REC_FIRST;
++	uint8_t back[8] = { 0 };
++	if (!piano_sleep_record_io(mark, true) || !piano_sleep_record_io(back, false) || back[7] != mark[7]) {
++		(void)piano_sleep_record_io(was, true);
++		piano_rehearse_why = "the PMIC's record cannot be written";
++		printf("piano-sleep: %s: cpu0-5 stay in WFI, no ss3\n", piano_rehearse_why);
++		return;
++	}
++	piano_park_setup();
++	os_atomic_store(&piano_first_cluster_may, true, release);
++	os_atomic_store(&piano_idle_ready, true, release);   /* piano_idle_pick; the idle loops' level is still 0 */
++	processor_t prev = thread_bind(master_processor);
++	thread_block(THREAD_CONTINUE_NULL);
++	const int boot = cpu_number();
++	const uint64_t from = mach_absolute_time();
++	piano_rehearsing = true;
++	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++		if (cpu == boot || piano_park_thread[cpu] == THREAD_NULL || cpu_to_processor(cpu) == PROCESSOR_NULL ||
++		    cpu_to_processor(cpu)->state == PROCESSOR_OFF_LINE) {
++			continue;
++		}
++		const uint32_t bit = 1u << cpu;
++		piano_park_want = bit;
++		os_atomic_inc(&piano_park_gen, release);
++		thread_wakeup((event_t)&piano_park_gen);
++		int waited = 0;
++		for (; (os_atomic_load(&piano_rehearse_out, acquire) & bit) == 0 && waited < 20000; waited++) {
++			if (waited == 2000) {
++				(void)cpu_signal(cpu_datap(cpu), SIGPnop, NULL, NULL);   /* after 100 ms: an interrupt besides its timer */
++			}
++			delay(50);
++		}
++		piano_park_want = 0;
++		if ((os_atomic_load(&piano_rehearse_out, acquire) & bit) != 0) {
++			piano_rehearse_ok |= bit;
++		} else if ((os_atomic_load(&piano_rehearse_in, acquire) & bit) != 0) {
++			panic("piano-sleep: cpu%d did not come back from its first CPU_SUSPEND: the next boot leaves cpu0-5 in WFI", cpu);
++		} else {
++			piano_rehearse_left |= bit;
++		}
++	}
++	piano_rehearsing = false;
++	thread_bind(prev);
++	thread_block(THREAD_CONTINUE_NULL);
++	was[7] &= (uint8_t)~PIANO_SLEEP_REC_FIRST;
++	for (int i = 0; i < 3 && !piano_sleep_record_io(was, true); i++) {
++	}
++	piano_rehearse_why = "done";
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - from, &ns);
++	printf("piano-sleep: CPUs %#x came back from their first CPU_SUSPEND (%llu ms)%s: cpu0-5 use it in system sleep\n", piano_rehearse_ok,
++	    ns / NSEC_PER_MSEC, piano_rehearse_left != 0 ? ", others did not get to it" : "");
++}
++
++static uint32_t
++piano_gcc_sleep_rd32(void *ctx __unused, uint32_t off)
++{
++	return *(const volatile uint32_t *)(const volatile void *)(piano_gcc_sleep + (off - PIANO_GCC_SLEEP_OFF));
++}
++
++/* A suspend's entry, the drivers down and the other CPUs still up: what is still on. The level it may use. */
++static int
++piano_sleep_votes_entry(uint32_t n, int level)
++{
++	struct piano_sleep_votes v = { .up = 0 };
++	piano_sleep_votes_read(&v, piano_gcc_sleep != NULL ? piano_gcc_sleep_rd32 : NULL, NULL);
++	const uint32_t ahb = piano_gcc_disp_ahb != NULL ? piano_gcc_disp_ahb_rd32(NULL, PIANO_GCC_DISP_AHB_OFF) : 1u << 31;
++	const bool seen = piano_dispcc_gate != NULL && piano_clk_branch_accessible(ahb);
++	const uint32_t gdsc = seen ? piano_dispcc_gate_rd32(NULL, PIANO_DISPCC_MDSS_GDSC_OFF) : 0;
++	if (!seen || (gdsc & PIANO_GDSC_PWR_ON) != 0u) {   /* unread: nothing says it is off */
++		piano_sleep_vote_up(&v, PIANO_SLEEP_UP_DISPLAY, (uint32_t)(PIANO_DISPCC_GATE_PA + PIANO_DISPCC_MDSS_GDSC_OFF), gdsc);
++	}
++	if (piano_sleep_lost_ss3) {
++		piano_sleep_vote_up(&v, PIANO_SLEEP_UP_LOST, 0, 0);
++	}
++	if (!os_atomic_load(&piano_first_cluster_may, relaxed)) {
++		piano_sleep_vote_up(&v, PIANO_SLEEP_UP_CPUS, 0, 0);
++	}
++	if (piano_sleep_state >= 3 && level < 3) {
++		piano_sleep_vote_up(&v, PIANO_SLEEP_UP_ISLAND, 0, 0);
++	}
++	const int may = piano_sleep_votes_level(&v, level);
++	piano_sleep_up = v;
++	if (level > 2 && may < 3) {
++		for (unsigned i = 0; i < PIANO_SLEEP_BARS; i++) {
++			if ((v.up & 1u << i) != 0u) {
++				printf("piano-sleep: suspend %u: no ss3, %s is up (%#x: %#x): cl5 at most, CX stays on\n", n, piano_sleep_up_names[i],
++				    v.reg[i], v.val[i]);
++			}
++		}
++	}
++	return may;
++}
++
++/* After the wake: what the flush and the SoCCP's gate found, and the counts. SETS: the sleep and wake sets were written. */
++static void
++piano_sleep_votes_wake(bool sets, const struct piano_aop_time aop0[3], const struct piano_aop_time aop1[3], uint64_t asleep)
++{
++	struct piano_sleep_votes *const v = &piano_sleep_up;
++	if (!sets) {
++		piano_sleep_vote_up(v, PIANO_SLEEP_UP_SETS, 0, 0);
++	}
++	if (!piano_rpmh_cache.soccp_parked) {
++		piano_sleep_vote_up(v, PIANO_SLEEP_UP_SOCCP, (uint32_t)PIANO_SOCCP_DSTATE_PA, piano_soccp_dstate());
++	}
++	for (uint32_t i = 0; i < piano_rpmh_cache.count; i++) {
++		const struct piano_rpmh_cache_entry *e = &piano_rpmh_cache.entries[i];
++		if (piano_rpmh_cache.mmcx_addr != 0u && e->addr == piano_rpmh_cache.mmcx_addr && e->wake_val != 0u &&
++		    piano_rpmh_entry_sleep_val(&piano_rpmh_cache, e) != 0u) {
++			piano_sleep_vote_up(v, PIANO_SLEEP_UP_MMCX, e->addr, e->wake_val);
++		}
++	}
++	piano_sleep_up_entries++;
++	for (unsigned i = 0; i < PIANO_SLEEP_UP_COUNT; i++) {
++		piano_sleep_up_times[i] += v->up >> i & 1u;
++	}
++	for (int i = 0; i < 3; i++) {
++		piano_aop_last[i] = (struct piano_aop_time){ aop1[i].count - aop0[i].count, aop1[i].ticks - aop0[i].ticks };
++		piano_aop_total[i].count += piano_aop_last[i].count;
++		piano_aop_total[i].ticks += piano_aop_last[i].ticks;
++	}
++	piano_aop_last_asleep = asleep;
++	piano_aop_total_asleep += asleep;
++}
++
++static size_t
++piano_aop_line(char *buf, size_t len, const struct piano_aop_time t[3], uint64_t asleep)
++{
++	static const char *const names[3] = { "aosd", "cxsd", "ddr" };
++	size_t n = 0;
++	for (int i = 0; i < 3 && n < len; i++) {
++		const uint64_t permille = asleep != 0 ? t[i].ticks * 1000 / asleep : 0;
++		n += (size_t)snprintf(buf + n, len - n, "%s%s %llu.%llu%% (%u)", i ? " " : "", names[i], permille / 10, permille % 10,
++		    t[i].count);
++	}
++	return n;
++}
++
++/* machdep.piano_sleep: why the chip did not go down, in one clause. No "suspends N" and no "N entries" here: readers take those words. */
++static size_t
++piano_sleep_votes_line(char *buf, size_t len)
++{
++	size_t n = (size_t)snprintf(buf, len, "; first CPU_SUSPENDs: %s (CPUs %#x back)", piano_rehearse_why, piano_rehearse_ok);
++	if (piano_sleep_up_entries == 0) {
++		return n + (n < len ? (size_t)snprintf(buf + n, len - n, "; no sleep yet") : 0);
++	}
++	if (n < len) {
++		n += (size_t)snprintf(buf + n, len - n, "; up at the last entry:%s", piano_sleep_up.up == 0u ? " none" : "");
++	}
++	for (unsigned i = 0; i < PIANO_SLEEP_UP_COUNT && n < len; i++) {
++		if ((piano_sleep_up.up >> i & 1u) != 0u) {
++			n += (size_t)snprintf(buf + n, len - n, piano_sleep_up.reg[i] != 0u ? " %s%s(%#x:%#x)" : " %s%s", piano_sleep_up_names[i],
++			    i < PIANO_SLEEP_BARS ? "!" : "", piano_sleep_up.reg[i], piano_sleep_up.val[i]);
++		}
++	}
++	if (n < len) {
++		n += (size_t)snprintf(buf + n, len - n, "; up in %u sleeps:", piano_sleep_up_entries);
++	}
++	for (unsigned i = 0; i < PIANO_SLEEP_UP_COUNT && n < len; i++) {
++		if (piano_sleep_up_times[i] != 0u) {
++			n += (size_t)snprintf(buf + n, len - n, " %s %u", piano_sleep_up_names[i], piano_sleep_up_times[i]);
++		}
++	}
++	if (n < len) {
++		n += (size_t)snprintf(buf + n, len - n, "; of the last sleep: ");
++	}
++	if (n < len) {
++		n += piano_aop_line(buf + n, len - n, piano_aop_last, piano_aop_last_asleep);
++	}
++	if (n < len) {
++		n += (size_t)snprintf(buf + n, len - n, "; of all sleep: ");
++	}
++	if (n < len) {
++		n += piano_aop_line(buf + n, len - n, piano_aop_total, piano_aop_total_asleep);
++	}
++	return n;
++}
++
++static void __attribute__((noinline))
++piano_sleep_votes_log(uint32_t n)
++{
++	char line[768];
++	(void)piano_sleep_votes_line(line, sizeof(line));
++	printf("piano-sleep: suspend %u%s\n", n, line);
++}
++/* ==== k27 0228 end ==== */
++
+ /* ==== k27 0064 begin: a driver's cancel of the suspend in progress ==== */
+ /*
+  * A driver that cannot take part in this sleep (its hardware would not go down, or not come back) asks
+@@ -3901,7 +4252,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*activ
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 		return PIANO_WAKE_CANCELLED;
+ 	}
+-	const int level = (int)piano_sleep_level();
++	int level = (int)piano_sleep_level();
+ 	if (piano_llcc_live) {
+ 		/* k27 0064: the island as this suspend found it (read for its level with piano-sleep-state=3, else read now) */
+ 		if (piano_sleep_state < 3) {
+@@ -3916,6 +4267,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*activ
+ 		    piano_llcc_island ? "reserved" : "NOT reserved");
+ 		piano_llcc_live_log("piano-sleep");
+ 	}
++	level = piano_sleep_votes_entry(n, level);   /* k27 0228 */
+ 	struct piano_pm_wake base;
+ 	piano_wake_baseline(&base);
+ 	/* A charger arriving after the driver's last sample is already
+@@ -4065,8 +4417,12 @@ piano_s2idle_enter(void (*quiesce)(void), void (*activ
+ 
+ 	/* 3. the loop */
+ 	bool ipi = false;
++	struct piano_aop_time aop0[3], aop1[3];   /* k27 0228 */
++	piano_aop_read(aop0);
++	piano_sleep_rec_flags = (uint8_t)((piano_sleep_rec_flags & PIANO_SLEEP_REC_FIRST) | (loop_level == 3 ? PIANO_SLEEP_REC_SS3 : 0u));
+ 	int reason = piano_s2idle_loop(&base, cdp, pc, loop_level, cnt0, &ipi);
+ 	const uint64_t cnt1 = piano_counter();
++	piano_aop_read(aop1);
+ 	/* k27 0088: the loop's timer was a scheduled wake: reason rtc, its kind for IOPMrootDomain's WakeType */
+ 	const uint32_t woke_kind = piano_sched_after(reason);
+ 	if (woke_kind != PIANO_SCHED_NONE) {
+@@ -4154,6 +4510,8 @@ piano_s2idle_enter(void (*quiesce)(void), void (*activ
+ 	    piano_wake_kbd.irqs, piano_sleep_last_feeds, piano_sleep_last_ipcc, piano_spmi_foreign);
+ 	piano_rpmh_log("wake", n);
+ 	piano_rpmh_log_tcs_snap(n);
++	piano_sleep_votes_wake(flushed, aop0, aop1, cnt1 - cnt0);   /* k27 0228 */
++	piano_sleep_votes_log(n);
+ 	const uint32_t soccp = piano_soccp_dstate();
+ 	printf("piano-sleep: suspend %u wake: SoCCP %s (TCSR %#x)\n", n, piano_soccp_dstate_name(soccp), soccp);
+ 	piano_ss3_asked += piano_sleep_last_ss3_asked;
+@@ -4257,6 +4615,9 @@ piano_sleep_format(char *buf, size_t len)
+ 	if (n < len) {   /* k27 0205 */
+ 		n += piano_rpmh_tx_line(buf + n, len - n);
+ 	}
++	if (n < len) {   /* k27 0228 */
++		n += piano_sleep_votes_line(buf + n, len - n);
++	}
+ 	if (n < len) {
+ 		n += (size_t)snprintf(buf + n, len - n, "\n");
+ 	}
+diff --git a/osfmk/arm64/piano_sleep_votes.h b/osfmk/arm64/piano_sleep_votes.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/piano_sleep_votes.h
+@@ -0,0 +1,134 @@
++/*
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * k27 0228: what still holds a clock or a power domain when the system goes to sleep, as registers say it.
++ *
++ * In the CPU subsystem's system state (ss3) the APPS RSC replays the sleep set: the votes for CX, MX and the buses go, whatever a
++ * device's own clock controller still has on. A controller left running then loses its rail or its bus in the middle of its work
++ * (SM8750: a UFS, USB or PCIe clock left on stalls the always-on processor until the watchdog). So the registers below are read
++ * once the drivers are down, and ss3 is asked for only when those marked as a bar are off. The others are named for the readout.
++ *
++ * Offsets and bits: Linux drivers/clk/qcom/gcc-sm8750.c (branch CBCRs bit 0, the vote registers 0x52000/8/10, the GDSC collapse
++ * votes 0x5214c) and dispcc-sm8750.c (MDSS GDSC 0xaf09000). Pure: the reads go through a callback; tooling/k27/piano-suspend.
++ */
++#ifndef _ARM64_PIANO_SLEEP_VOTES_H_
++#define _ARM64_PIANO_SLEEP_VOTES_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* The part of the GCC (0x100000) the table below reads, mapped once. */
++#define PIANO_GCC_SLEEP_PA              0x00139000ULL
++#define PIANO_GCC_SLEEP_OFF             0x39000u
++#define PIANO_GCC_SLEEP_SIZE            0x3f000u       /* .. 0x77fff */
++#define PIANO_GDSC_PWR_ON               (1u << 31)
++
++enum {
++	/* a bar: ss3 is not asked for while one of these is up */
++	PIANO_SLEEP_UP_DISPLAY = 0,             /* MDSS powered: it scans from memory, or its rail would go under it */
++	PIANO_SLEEP_UP_UFS,
++	PIANO_SLEEP_UP_USB,
++	PIANO_SLEEP_UP_PCIE,
++	PIANO_SLEEP_UP_LOST,                    /* the boot before did not come back from ss3: cl5 for this one */
++	PIANO_SLEEP_BARS,
++	/* said, no bar */
++	PIANO_SLEEP_UP_CPUS = PIANO_SLEEP_BARS, /* the first cluster stays in WFI: ss3 cannot be asked for at all */
++	PIANO_SLEEP_UP_ISLAND,                  /* the LLCC's island ways are not reserved */
++	PIANO_SLEEP_UP_SETS,                    /* the sleep and wake sets were not written */
++	PIANO_SLEEP_UP_SOCCP,                   /* the SoCCP did not read D3: its bus votes stand, CX stays up */
++	PIANO_SLEEP_UP_MMCX,                    /* MMCX has no sleep vote of 0 */
++	PIANO_SLEEP_UP_QUP,                     /* a serial engine's clock (touch, keyboard, Bluetooth, sensors) is voted */
++	PIANO_SLEEP_UP_COUNT
++};
++#define PIANO_SLEEP_BAR_MASK    ((1u << PIANO_SLEEP_BARS) - 1u)
++
++static const char *const piano_sleep_up_names[PIANO_SLEEP_UP_COUNT] = {
++	"display", "ufs", "usb", "pcie", "lost-last-boot", "cpu0-5", "llcc-island", "rpmh-sets", "soccp", "mmcx", "qup",
++};
++
++struct piano_sleep_reg {
++	uint8_t  who;
++	bool     off_is_set;    /* a collapse vote: the domain is down while the bits are set */
++	uint32_t off;           /* from the GCC's base */
++	uint32_t bits;
++};
++
++static const struct piano_sleep_reg piano_sleep_regs[] = {
++	{ PIANO_SLEEP_UP_UFS, false, 0x77018, 1 }, { PIANO_SLEEP_UP_UFS, false, 0x77028, 1 },           /* axi, ahb */
++	{ PIANO_SLEEP_UP_UFS, false, 0x7702c, 1 }, { PIANO_SLEEP_UP_UFS, false, 0x77030, 1 },           /* tx 0, rx 0 symbols */
++	{ PIANO_SLEEP_UP_UFS, false, 0x770d8, 1 }, { PIANO_SLEEP_UP_UFS, false, 0x7706c, 1 },           /* rx 1 symbol, unipro */
++	{ PIANO_SLEEP_UP_UFS, false, 0x7707c, 1 }, { PIANO_SLEEP_UP_UFS, false, 0x770bc, 1 },           /* ice, phy aux */
++	{ PIANO_SLEEP_UP_UFS, false, 0x770f0, 1 },                                                      /* aggre axi */
++	{ PIANO_SLEEP_UP_USB, false, 0x39018, 1 }, { PIANO_SLEEP_UP_USB, false, 0x39028, 1 },           /* master, sleep */
++	{ PIANO_SLEEP_UP_USB, false, 0x3902c, 1 }, { PIANO_SLEEP_UP_USB, false, 0x39064, 1 },           /* mock utmi, phy aux */
++	{ PIANO_SLEEP_UP_USB, false, 0x39068, 1 }, { PIANO_SLEEP_UP_USB, false, 0x3906c, 1 },           /* phy com aux, pipe */
++	{ PIANO_SLEEP_UP_USB, false, 0x3908c, 1 }, { PIANO_SLEEP_UP_USB, false, 0x39090, 1 },           /* cfg noc, aggre axi */
++	{ PIANO_SLEEP_UP_PCIE, false, 0x52008, 0x7f },                                                  /* PCIe0's branches */
++	{ PIANO_SLEEP_UP_PCIE, false, 0x52000, 1u << 11 | 1u << 12 | 1u << 19 | 1u << 20 | 1u << 22 },  /* its NoC's, rchng */
++	{ PIANO_SLEEP_UP_PCIE, true, 0x5214c, 1u << 0 | 1u << 2 },                                      /* PCIe0 and its PHY */
++	{ PIANO_SLEEP_UP_QUP, false, 0x52008, 0x1fffff80u & ~(1u << 9) },                               /* wrapper 1, I2C */
++	{ PIANO_SLEEP_UP_QUP, false, 0x52010, 0x3e03c7ffu },                                            /* wrapper 2, I2C 8/9 */
++};
++#define PIANO_SLEEP_REGS        (sizeof(piano_sleep_regs) / sizeof(piano_sleep_regs[0]))
++
++struct piano_sleep_votes {
++	uint32_t up;                                    /* a bit per PIANO_SLEEP_UP_* */
++	uint32_t reg[PIANO_SLEEP_UP_COUNT];             /* the first register that said so, from the GCC's base (0: none) */
++	uint32_t val[PIANO_SLEEP_UP_COUNT];             /* and the bits that were up */
++};
++
++static inline void
++piano_sleep_vote_up(struct piano_sleep_votes *v, unsigned who, uint32_t reg, uint32_t val)
++{
++	if ((v->up & 1u << who) == 0u) {
++		v->up |= 1u << who;
++		v->reg[who] = reg;
++		v->val[who] = val;
++	}
++}
++
++/* GCC_RD reads the GCC (always clocked); NULL counts every device as up: what cannot be seen is no reason to go on. */
++static inline void
++piano_sleep_votes_read(struct piano_sleep_votes *v, uint32_t (*gcc_rd)(void *ctx, uint32_t off), void *ctx)
++{
++	for (unsigned i = 0; i < PIANO_SLEEP_REGS; i++) {
++		const struct piano_sleep_reg *r = &piano_sleep_regs[i];
++		if (gcc_rd == NULL) {
++			piano_sleep_vote_up(v, r->who, 0, 0);
++			continue;
++		}
++		const uint32_t word = gcc_rd(ctx, r->off), up = (r->off_is_set ? ~word : word) & r->bits;
++		if (up != 0u) {
++			piano_sleep_vote_up(v, r->who, r->off, up);
++		}
++	}
++}
++
++/* The state a suspend may ask for: LEVEL, or the cluster state while a bar is up. */
++static inline int
++piano_sleep_votes_level(const struct piano_sleep_votes *v, int level)
++{
++	return level > 2 && (v->up & PIANO_SLEEP_BAR_MASK) != 0u ? 2 : level;
++}
++
++/* ---- the record in the PMIC (piano_pm.c piano_sleep_record) as the next boot reads it: byte 7 ---- */
++
++#define PIANO_SLEEP_REC_ENDED   0x08u           /* the loop came to its end */
++#define PIANO_SLEEP_REC_LAYOUT  0x10u
++#define PIANO_SLEEP_REC_SS3     0x40u           /* the system state was allowed in that suspend */
++#define PIANO_SLEEP_REC_FIRST   0x80u           /* a CPU's first CPU_SUSPEND did not come back; kept until it is tried again */
++
++/* The boot before went down in a suspend that was allowed ss3. */
++static inline bool
++piano_sleep_rec_lost_ss3(uint8_t flags)
++{
++	return (flags & PIANO_SLEEP_REC_LAYOUT) != 0u && (flags & PIANO_SLEEP_REC_SS3) != 0u && (flags & PIANO_SLEEP_REC_ENDED) == 0u;
++}
++
++static inline bool
++piano_sleep_rec_lost_cpu(uint8_t flags)
++{
++	return (flags & PIANO_SLEEP_REC_LAYOUT) != 0u && (flags & PIANO_SLEEP_REC_FIRST) != 0u;
++}
++
++#endif /* _ARM64_PIANO_SLEEP_VOTES_H_ */

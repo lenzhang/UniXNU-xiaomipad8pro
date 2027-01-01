@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""k27 0196 and 0214: cpu0-5 never enter a PSCI state, in the idle loop, in the park or in the boot CPU's sleep loop; cpu6-7 keep ret.
+"""k27 0228: cpu0-5 enter a PSCI state in a system sleep (the park, the boot CPU's sleep loop) and only once each CPU's first one has
+come back at boot; awake (the idle loop) they stay in WFI, as with 0196 and 0214. cpu6-7 keep ret.
 
 Applies the series' piano PM files to a scratch directory and compiles the kernel's own setup and picker. --without N leaves
-patch N out: --without 0214 must fail (0209 took 0196 back)."""
+patch N out: --without 0228 must fail (0214: WFI in system sleep too)."""
 import argparse
 import os
 from pathlib import Path
@@ -32,7 +33,8 @@ with tempfile.TemporaryDirectory(prefix='first-cluster-') as tmp:
     # The park and the sleep loop choose their state with the same picker.
     for caller in ('piano_cpuidle_enter', 'piano_park_here', 'piano_s2idle_loop'):
         assert 'piano_idle_pick(' in re.search(r'^' + caller + r'\(.*?^}', pm, re.M | re.S)[0], caller
-    parts = [pm[pm.index('struct piano_idle_cpu {'):pm.index('static struct piano_idle_cpu piano_idle[')]]
+    awake = re.search(r'const int cur = ([^;]+);', re.search(r'^piano_cpuidle_enter\(.*?^}', pm, re.M | re.S)[0])[1]
+    parts = ['#define AWAKE_LEVEL(pc) (%s)\n' % awake, pm[pm.index('struct piano_idle_cpu {'):pm.index('static struct piano_idle_cpu piano_idle[')]]
     parts += [re.search(r'^[^\n]+\n' + name + r'\(.*?^}', pm, re.M | re.S)[0]
               for name in ('piano_idle_cpu_setup', 'piano_domain_until', 'piano_idle_pick')]
     (work / 'staged.inc').write_text('\n'.join(parts))

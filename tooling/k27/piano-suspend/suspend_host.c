@@ -9,8 +9,10 @@
  *
  * What the model takes for granted (from Linux's drivers and the donor's device runs, not from this tablet): once the system state
  * is entered with the sleep set taking CX away, the CPU's timer, the GIC and TLMM's latches are off, and only the PDC wakes the SoC.
- * One CPU: the park and the freeze of the others are not modelled. All data here is synthetic.
+ * One CPU by default; the scenarios of k27 0228 have all eight (other_*): each runs the kernel's own park thread, one at a time, and
+ * the PSCI firmware grants the system state only while every other CPU is in a state that allows it. All data here is synthetic.
  */
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -622,6 +624,9 @@ llcc_access(uint64_t pa, bool store, uint32_t v)
 	return llcc_or[i];
 }
 
+static uint32_t disp_ahb = 1, mdss_gdsc;        /* the display: its AHB clock runs, its power domain is off */
+static uint32_t gcc_up_off, gcc_up_val;         /* a GCC register a scenario leaves on (PCIe0's collapse votes are set otherwise) */
+
 static uint32_t
 mmio(uint64_t pa, bool store, uint32_t v)
 {
@@ -749,7 +754,21 @@ mmio(uint64_t pa, bool store, uint32_t v)
 		return soccp;
 	}
 	if (pa == 0x00127004) {
-		return 0x80000000;      /* the display's AHB clock is off: nothing behind it may be read */
+		return disp_ahb;
+	}
+	if (pa >= 0x0AF08000 && pa < 0x0AF0D000) {
+		if (store || (disp_ahb & 1u << 31) != 0) {
+			broken("a DISPCC access while its AHB clock is off, or a store", pa);
+		}
+		const uint32_t off = (uint32_t)(pa - 0x0AF08000);
+		return off == 0x1000 ? mdss_gdsc : off == 0x4000 ? 1 : 0x80000000;      /* the display's own RSC is in reset */
+	}
+	if (pa >= 0x00139000 && pa < 0x00178000) {      /* k27 0228: the GCC, each device's clocks as its driver left them */
+		if (store) {
+			broken("a store to the GCC", pa);
+		}
+		const uint32_t off = (uint32_t)(pa - 0x00100000);
+		return off == gcc_up_off ? gcc_up_val : off == 0x5214c ? 0x5 : 0;
 	}
 	broken(store ? "a store nobody modelled" : "a load nobody modelled", pa);
 }
@@ -807,9 +826,120 @@ on_fault(int sig, siginfo_t *info, void *context)
 	uc->uc_mcontext->__ss.__pc = pc + 4;
 }
 
+/* ---- the other CPUs (k27 0228): a host thread each, and one baton, so that exactly one runs ---- */
+
+static _Thread_local int me;                    /* this host thread's CPU */
+static unsigned ncpus = 1;
+static pthread_mutex_t baton_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t baton_cond[MAX_CPUS];
+static int baton;
+static struct other {
+	pthread_t thread;
+	void     (*fn)(void *, wait_result_t);
+	void     *arg;
+	bool     started, waiting, ipi;
+	uint32_t state;                         /* 0 running, 1 WFI, else the power_state of its CPU_SUSPEND */
+	uint32_t ctl, group;
+	uint64_t cval;
+	unsigned suspends, suspends_early;      /* its CPU_SUSPENDs; of these before the first sleep */
+} other[MAX_CPUS];
+static int lost_cpu;                            /* never comes back from its first CPU_SUSPEND */
+static unsigned first_at_once;                  /* the most CPUs in their first CPU_SUSPEND at a time */
+static const char *expect_panic;                /* this panic is what the scenario is for */
+
+static void
+give(int cpu)
+{
+	pthread_mutex_lock(&baton_lock);
+	baton = cpu;
+	pthread_cond_signal(&baton_cond[cpu]);
+	while (baton != me) {
+		pthread_cond_wait(&baton_cond[me], &baton_lock);
+	}
+	pthread_mutex_unlock(&baton_lock);
+}
+
+static bool
+other_timer_due(const struct other *o)
+{
+	return (o->ctl & 3) == 1 && now >= o->cval;
+}
+
+/* On the boot CPU, wherever its code waits: every other CPU that has something to do runs until it waits. */
+static void
+others_run(void)
+{
+	static bool running;
+	if (me != 0 || running) {
+		return;
+	}
+	running = true;
+	for (unsigned cpu = 1; cpu < ncpus; cpu++) {
+		const struct other *const o = &other[cpu];
+		if (o->started && !o->waiting && (o->state == 0 || o->ipi || other_timer_due(o))) {
+			give((int)cpu);
+		}
+	}
+	running = false;
+}
+
+/* A CPU of the others idles in STATE until its timer or an IPI. */
+static void
+other_idle(uint32_t state)
+{
+	struct other *const o = &other[me];
+	o->state = state;
+	if (state != 1 && ++o->suspends == 1 && me == lost_cpu) {
+		for (;;) {
+			o->ipi = false;
+			o->ctl = 0;
+			give(0);
+		}
+	}
+	o->suspends_early += state != 1 && ss3_ticks == 0 && !suspended;
+	unsigned in = 0;
+	for (unsigned cpu = 1; cpu < ncpus; cpu++) {
+		in += other[cpu].state > 1;
+	}
+	if (!suspended && in > first_at_once) {
+		first_at_once = in;
+	}
+	while (!o->ipi && !other_timer_due(o)) {
+		give(0);
+	}
+	o->state = 0;
+}
+
+static void *
+other_main(void *arg)
+{
+	me = (int)(uintptr_t)arg;
+	pthread_mutex_lock(&baton_lock);
+	while (baton != me) {
+		pthread_cond_wait(&baton_cond[me], &baton_lock);
+	}
+	pthread_mutex_unlock(&baton_lock);
+	other[me].fn(other[me].arg, 0);
+	return NULL;
+}
+
+/* PSCI, OS-initiated: the system state needs every other CPU in CPU_SUSPEND, and the other cluster's own state asked for. */
+static bool
+others_allow_system(void)
+{
+	bool cluster = ncpus <= 6;
+	for (unsigned cpu = 1; cpu < ncpus; cpu++) {
+		if (other[cpu].state < 2) {
+			return false;
+		}
+		cluster |= cpu >= 6 && other[cpu].state == 0x01000054;
+	}
+	return cluster;
+}
+
 /* ---- the CPU: idle states, registers, PSCI ---- */
 
-static unsigned ss3_entries, denials, idles;
+static unsigned ss3_entries, denials, idles, cl5_entries, boot_cpu_suspends;
 static uint32_t mmcx_wake;
 static bool deny_ss3;
 
@@ -856,6 +986,10 @@ idle(bool system)
 	if (collapsed) {
 		trace('c');
 		collapsed = false;
+		uint64_t down;
+		memcpy(&down, &stats[(0x48 + 32) / 4 + 6], sizeof(down));
+		down += now - from;
+		memcpy(&stats[(0x48 + 32) / 4 + 6], &down, sizeof(down));
 		if (set_value(true, ARC_CX) == UINT32_MAX) {
 			broken("the wake set does not bring CX back", 0);
 		}
@@ -874,10 +1008,16 @@ host_smc(uint64_t fn, uint64_t a1)
 	case 0x8400000A: return a1 == 0xC4000001 ? 3 : a1 == 0xC400000E ? (uint64_t)-1 : 0;
 	case 0x8400000F: return 0;
 	case 0xC4000001:
-		if (a1 == 0x0200c354 && deny_ss3) {
+		if (me != 0) {
+			other_idle((uint32_t)a1);
+			return 0;
+		}
+		if (a1 == 0x0200c354 && (deny_ss3 || !others_allow_system())) {
 			denials++;
 			return (uint64_t)-3;
 		}
+		boot_cpu_suspends++;
+		cl5_entries += a1 == 0x01000054;
 		idle(a1 == 0x0200c354);
 		return 0;
 	default: broken("an SMC nobody modelled", fn);
@@ -887,6 +1027,10 @@ host_smc(uint64_t fn, uint64_t a1)
 void
 host_wfi(void)
 {
+	if (me != 0) {
+		other_idle(1);
+		return;
+	}
 	idle(false);
 }
 
@@ -895,10 +1039,29 @@ host_rsr(const char *reg)
 {
 	if (strcmp(reg, "CNTVCT_EL0") == 0) {
 		go_to(now + 1);
+		others_run();
 		return now;
 	}
 	if (strcmp(reg, "CNTFRQ_EL0") == 0) {
 		return FRQ;
+	}
+	if (me != 0) {
+		struct other *const o = &other[me];
+		const uint32_t id = o->ipi ? 1008 + (uint32_t)me : other_timer_due(o) ? 27 : 1023;
+		if (strcmp(reg, "CNTV_CTL_EL0") == 0) {
+			return o->ctl;
+		}
+		if (strcmp(reg, "ISR_EL1") == 0) {
+			return id != 1023 ? 0x80 : 0;
+		}
+		if (strcmp(reg, "S3_0_C12_C12_7") == 0) {
+			return o->group;
+		}
+		if (strcmp(reg, "S3_0_C12_C12_0") == 0) {
+			o->ipi = id == 27 && o->ipi;
+			return id;
+		}
+		broken(reg, (uint64_t)me);
 	}
 	if (strcmp(reg, "CNTV_CTL_EL0") == 0) {
 		return cntv_ctl;
@@ -929,6 +1092,19 @@ host_rsr(const char *reg)
 void
 host_wsr(const char *reg, uint64_t v)
 {
+	if (me != 0) {
+		struct other *const o = &other[me];
+		if (strcmp(reg, "CNTV_CTL_EL0") == 0) {
+			o->ctl = (uint32_t)v;
+		} else if (strcmp(reg, "CNTV_TVAL_EL0") == 0) {
+			o->cval = now + (uint32_t)v;
+		} else if (strcmp(reg, "S3_0_C12_C12_7") == 0) {
+			o->group = (uint32_t)v;
+		} else if (strcmp(reg, "S3_0_C12_C12_1") != 0) {
+			broken(reg, v);
+		}
+		return;
+	}
 	if (strcmp(reg, "CNTV_CTL_EL0") == 0) {
 		cntv_ctl = (uint32_t)v;
 	} else if (strcmp(reg, "CNTV_TVAL_EL0") == 0) {
@@ -954,14 +1130,15 @@ host_wsr(const char *reg, uint64_t v)
 /* ---- XNU ---- */
 
 cpu_data_t host_cpu[MAX_CPUS] = { [0] = { .cpu_flags = 0x5000, .cpu_cluster_type = CLUSTER_TYPE_E } };
-static struct processor boot_processor = { PROCESSOR_IDLE };
-processor_t master_processor = &boot_processor;
+static struct processor processors[MAX_CPUS] = { { PROCESSOR_IDLE }, { PROCESSOR_IDLE }, { PROCESSOR_IDLE }, { PROCESSOR_IDLE },
+	{ PROCESSOR_IDLE }, { PROCESSOR_IDLE }, { PROCESSOR_IDLE }, { PROCESSOR_IDLE } };
+processor_t master_processor = &processors[0];
 uint64_t rtclock_base_abstime;
 uint32_t ml_psci_conduit = 2;                   /* SMC */
 char LowResetVectorBase[4];
 struct { volatile uint32_t owner, depth; volatile uint64_t holder; volatile uint32_t c[8]; volatile uint64_t w; } piano_spmi_words;
-static ml_topology_cpu_t topo_cpu = { 0, 0, 0, CLUSTER_TYPE_E };
-static ml_topology_info_t topo = { 1, &topo_cpu };
+static ml_topology_cpu_t topo_cpu[MAX_CPUS] = { { 0, 0, 0, CLUSTER_TYPE_E } };
+static ml_topology_info_t topo = { 1, topo_cpu };
 static struct host_call calls[8];
 static struct { thread_call_t call; uint64_t at; } timed[8];
 static unsigned ncalls;
@@ -969,16 +1146,26 @@ static bool interrupts = true;
 static struct { const char *name; uint32_t value; } args[16];
 static unsigned nargs;
 
-cpu_data_t *getCpuDatap(void) { return &host_cpu[0]; }
-cpu_data_t *cpu_datap(int cpu) { return cpu == 0 ? &host_cpu[0] : NULL; }
-int cpu_number(void) { return 0; }
-processor_t cpu_to_processor(int cpu) { return cpu == 0 ? &boot_processor : PROCESSOR_NULL; }
-processor_t current_processor(void) { return &boot_processor; }
-int cpu_signal(cpu_data_t *t, unsigned s, void *a, void *b) { (void)t; (void)s; (void)a; (void)b; return 0; }
+cpu_data_t *getCpuDatap(void) { return &host_cpu[me]; }
+cpu_data_t *cpu_datap(int cpu) { return cpu >= 0 && cpu < (int)ncpus ? &host_cpu[cpu] : NULL; }
+int cpu_number(void) { return me; }
+processor_t cpu_to_processor(int cpu) { return cpu >= 0 && cpu < (int)ncpus ? &processors[cpu] : PROCESSOR_NULL; }
+processor_t current_processor(void) { return &processors[me]; }
+
+int
+cpu_signal(cpu_data_t *t, unsigned s, void *a, void *b)
+{
+	(void)s; (void)a; (void)b;
+	if (t != NULL && t->cpu_number != 0) {
+		other[t->cpu_number].ipi = true;
+	}
+	return 0;
+}
 void cpu_idle_exit(boolean_t r) { (void)r; abort(); }
 const ml_topology_info_t *ml_get_topology_info(void) { return &topo; }
 int ml_get_boot_cpu_number(void) { return 0; }
-int ml_get_max_cpu_number(void) { return 0; }
+static int prime_boot_cpu;                      /* 6: the one CPU has the first prime core's affinity and redistributor */
+int ml_get_max_cpu_number(void) { return (int)ncpus - 1 + prime_boot_cpu; }
 uint64_t ml_get_hwclock(void) { return now; }
 void ml_set_decrementer(uint32_t v) { (void)v; }
 uint64_t ml_static_vtop(vm_offset_t va) { return va; }
@@ -992,13 +1179,53 @@ void ClearIdlePop(boolean_t b) { (void)b; }
 void disable_preemption(void) {}
 void enable_preemption(void) {}
 void abandon_preemption_disable_measurement(void) {}
-wait_result_t thread_block(void *c) { (void)c; return 0; }
 processor_t thread_bind(processor_t p) { (void)p; return PROCESSOR_NULL; }
 thread_t current_thread(void) { return THREAD_NULL; }
-int assert_wait(event_t e, int h) { (void)e; (void)h; return 0; }
-int clear_wait(thread_t t, int r) { (void)t; (void)r; return 0; }
-int thread_wakeup(event_t e) { (void)e; return 0; }
-kern_return_t kernel_thread_start_priority(void (*f)(void *, wait_result_t), void *a, int p, thread_t *t) { (void)f; (void)a; (void)p; (void)t; return KERN_FAILURE; }
+int assert_wait(event_t e, int h) { (void)e; (void)h; other[me].waiting = true; return 0; }
+int clear_wait(thread_t t, int r) { (void)t; (void)r; other[me].waiting = false; return 0; }
+
+wait_result_t
+thread_block(void *c)
+{
+	(void)c;
+	if (me == 0) {
+		others_run();
+	}
+	while (me != 0 && other[me].waiting) {
+		give(0);
+	}
+	return 0;
+}
+
+int
+thread_wakeup(event_t e)
+{
+	(void)e;
+	for (unsigned cpu = 1; cpu < ncpus; cpu++) {
+		other[cpu].waiting = false;
+	}
+	return 0;
+}
+
+/* The park threads (the only ones this kernel file starts), where the scenario has the other CPUs. */
+kern_return_t
+kernel_thread_start_priority(void (*f)(void *, wait_result_t), void *a, int p, thread_t *t)
+{
+	(void)p;
+	const int cpu = (int)(uintptr_t)a;
+	if (ncpus == 1) {
+		return KERN_FAILURE;
+	}
+	other[cpu].fn = f;
+	other[cpu].arg = a;
+	other[cpu].group = 1;
+	if (pthread_create(&other[cpu].thread, NULL, other_main, (void *)(uintptr_t)cpu) != 0) {
+		broken("pthread_create", (uint64_t)cpu);
+	}
+	other[cpu].started = true;
+	*t = (thread_t)(void *)&other[cpu];
+	return KERN_SUCCESS;
+}
 void thread_set_thread_name(thread_t t, const char *n) { (void)t; (void)n; }
 
 #define UTC0    1767400000ull
@@ -1019,11 +1246,21 @@ delay(int us)
 		*holder = 0;
 		holder = NULL;
 	}
+	others_run();
 }
 
 boolean_t
 ml_set_interrupts_enabled(boolean_t on)
 {
+	if (me != 0) {
+		static bool others_interrupts[MAX_CPUS];
+		const bool before_it = others_interrupts[me];
+		others_interrupts[me] = on;
+		if (on) {
+			other[me].ipi = false;          /* taken */
+		}
+		return before_it;
+	}
 	const bool was = interrupts;
 	interrupts = on;
 	return was;
@@ -1032,6 +1269,13 @@ ml_set_interrupts_enabled(boolean_t on)
 void
 panic(const char *fmt, ...)
 {
+	if (expect_panic != NULL && strstr(fmt, expect_panic) != NULL) {
+		const uint8_t flags = per[P_SDAM].reg[0x6f];
+		check((flags & 0x90) == 0x90, "the PMIC's record keeps the mark for the next boot");
+		printf("%s %s: %d checks, %d failed; the panic it is for\n", failures ? "FAILED" : "ok", scenario, checks, failures);
+		fflush(stdout);
+		_exit(failures != 0);
+	}
 	broken(fmt, 0);
 }
 
@@ -2175,6 +2419,10 @@ static void
 s_disarm_ss3(void)
 {
 	cpu_idle3 = true;
+	if (!cx_stays) {
+		prime_boot_cpu = 6;                     /* since k27 0228 only the prime cores idle below WFI while awake */
+		host_cpu[0].cpu_phys_id = 0x10000;
+	}
 	boot();
 	votes();
 	at(now + SEC(15), e_disarm_lag, 0);
@@ -2186,7 +2434,7 @@ s_disarm_ss3(void)
 	unsigned before = ss3_entries;
 	host_cpu[0].rtcPop = mach_absolute_time() + 10 * FRQ;
 	host_cpu[0].cpu_idle_pop = 0;
-	boot_processor.state = PROCESSOR_IDLE;
+	processors[0].state = PROCESSOR_IDLE;
 	(void)armcpu_spi_mask(778, false);
 	pdc_cfg[1] |= 8u;
 	at(now + MS(50), e_power, 1);
@@ -2207,6 +2455,229 @@ s_pdc_open_fail(void)
 	woke("power-key", SEC(14), SEC(16));
 	spi_mask_fail_intid = -1;
 }
+
+/* ---- k27 0228: every CPU down in a system sleep, and what bars the system state ---- */
+
+static void
+eight(void)
+{
+	ncpus = topo.num_cpus = 8;
+	for (unsigned i = 0; i < 8; i++) {
+		pthread_cond_init(&baton_cond[i], NULL);
+		const uint32_t affinity = i < 6 ? i << 8 : 0x10000u + ((i - 6) << 8);
+		topo_cpu[i] = (ml_topology_cpu_t){ i, affinity, i >= 6, i < 6 ? CLUSTER_TYPE_E : CLUSTER_TYPE_P };
+		host_cpu[i] = (cpu_data_t){ .cpu_number = (int)i, .cpu_cluster_id = i >= 6, .cpu_phys_id = affinity, .cpu_flags = 0x5000,
+			                    .cpu_cluster_type = i < 6 ? CLUSTER_TYPE_E : CLUSTER_TYPE_P };
+	}
+}
+
+static const char *
+readout(void)
+{
+	static char text[8192];
+	memset(text, 0, sizeof(text));
+	check(piano_sleep_format(text, sizeof(text)) < 3072, "machdep.piano_sleep fits its buffer");
+	return text;
+}
+
+static void
+says(const char *what)
+{
+	if (strstr(readout(), what) == NULL) {
+		failures++;
+		printf("FAIL %s: machdep.piano_sleep does not say \"%s\": %s", scenario, what, readout());
+	}
+	checks++;
+}
+
+static void
+sleep_for(unsigned s)
+{
+	at(now + SEC(s), e_power, 1);
+	at(now + SEC(s) + MS(100), e_power, 0);
+	sleep_now();
+	woke("power-key", SEC(s) - MS(500), SEC(s) + SEC(1));
+	awake(SEC(1));
+}
+
+static uint8_t record_asleep;
+static void e_look_at_record(uint64_t v) { (void)v; record_asleep = per[P_SDAM].reg[0x6f]; }
+
+/* All eight: each has made its first CPU_SUSPEND alone before launchd, and with all of them down CX goes. */
+static void
+s_every_cpu(void)
+{
+	eight();
+	per[P_SDAM].reg[0x6f] = 0x39;                   /* the last boot's record: a sleep that ended */
+	boot();
+	for (unsigned i = 1; i < 8; i++) {
+		check(other[i].suspends != 0, "each CPU has made its first CPU_SUSPEND before the first sleep");
+	}
+	check(first_at_once == 1, "one at a time");
+	check(per[P_SDAM].reg[0x6f] == 0x39, "the PMIC's record is as it was found");
+	votes();
+	at(now + SEC(60), e_look_at_record, 0);
+	sleep_for(120);
+	check(collapsed_ticks > slept / 100 * 95, "CX was off for 95 % of the sleep");
+	check((record_asleep & 0x48) == 0x40, "the record says that this sleep was allowed the system state");
+	check((per[P_SDAM].reg[0x6f] & 0xc8) == 0x48, "and that it ended");
+	says("first CPU_SUSPENDs: done (CPUs 0xfe back)");
+	says("cxsd 99.");
+	check(strstr(readout(), "!") == NULL, "nothing barred the system state");
+	sleep_for(20);
+	check(denials == 0, "the firmware never had to refuse it");
+}
+
+/* A CPU that does not come back from its first one: the restart is at boot, and the next boot knows. */
+static void
+s_first_lost(void)
+{
+	eight();
+	lost_cpu = 3;
+	expect_panic = "did not come back from its first CPU_SUSPEND";
+	boot();
+	check(false, "the boot stops at the lost CPU");
+}
+
+static void
+s_after_first_lost(void)
+{
+	eight();
+	per[P_SDAM].reg[0x6f] = 0x90;
+	lost_cpu = 3;                                   /* it would be lost again */
+	boot();
+	votes();
+	sleep_for(60);
+	for (unsigned i = 0; i < 6; i++) {
+		check(i == 0 ? boot_cpu_suspends == 0 : other[i].suspends == 0, "the first cluster stays in WFI");
+	}
+	check(ss3_entries == 0, "no system state");
+	check((per[P_SDAM].reg[0x6f] & 0x88) == 0x88, "the record of a sleep keeps the mark");
+	says("on an earlier boot");
+	says("cpu0-5");
+}
+
+static void
+s_first_again(void)
+{
+	eight();
+	per[P_SDAM].reg[0x6f] = 0x90;
+	arg("piano-sleep-rehearse", 2);
+	boot();
+	votes();
+	check((per[P_SDAM].reg[0x6f] & 0x80) == 0, "the mark is gone once every CPU came back");
+	sleep_for(60);
+	check(collapsed_ticks > slept / 100 * 90, "CX was off");
+}
+
+/* No place to remember a lost CPU: none is risked. */
+static void
+s_no_record(void)
+{
+	eight();
+	per[P_SDAM].owner = 3;
+	boot();
+	votes();
+	sleep_for(60);
+	check(ss3_entries == 0 && other[3].suspends == 0 && boot_cpu_suspends == 0, "the first cluster stays in WFI");
+	says("record cannot be written");
+}
+
+/* The boot before never came back from a sleep with the system state: cl5 for this one, and the next may again. */
+static void
+s_lost_sleep(void)
+{
+	eight();
+	per[P_SDAM].reg[0x6f] = 0x71;
+	boot();
+	votes();
+	sleep_for(60);
+	check(ss3_entries == 0 && denials == 0 && cl5_entries != 0, "the cluster state at most");
+	check((per[P_SDAM].reg[0x6f] & 0xc8) == 0x08, "the next boot is free again");
+	says("lost-last-boot!");
+}
+
+static void
+s_display(void)
+{
+	eight();
+	mdss_gdsc = 1u << 31;
+	boot();
+	votes();
+	sleep_for(60);
+	check(ss3_entries == 0 && denials == 0 && cl5_entries != 0, "the cluster state at most while the display has power");
+	says("display!(0xaf09000:0x80000000)");
+	mdss_gdsc = 0;
+	sleep_for(60);
+	check(collapsed_ticks > slept / 100 * 90, "CX was off once it had none");
+	says("up in 2 sleeps: display 1");
+}
+
+static void
+s_display_unread(void)
+{
+	disp_ahb = 1u << 31;
+	boot();
+	votes();
+	sleep_for(60);
+	check(ss3_entries == 0 && cl5_entries != 0, "a display nobody can read counts as on");
+	says("display!");
+}
+
+/* Each register of a device that CX or the buses must not leave: one that is on keeps the system state away and is named. */
+static void
+s_devices(void)
+{
+	static const struct { uint32_t off, val; const char *who; } up[] = {
+		{ 0x77018, 1, "ufs" }, { 0x77028, 1, "ufs" }, { 0x7702c, 1, "ufs" }, { 0x77030, 1, "ufs" }, { 0x770d8, 1, "ufs" },
+		{ 0x7706c, 1, "ufs" }, { 0x7707c, 1, "ufs" }, { 0x770bc, 1, "ufs" }, { 0x770f0, 1, "ufs" },
+		{ 0x39018, 1, "usb" }, { 0x39028, 1, "usb" }, { 0x3902c, 1, "usb" }, { 0x39064, 1, "usb" }, { 0x39068, 1, "usb" },
+		{ 0x3906c, 1, "usb" }, { 0x3908c, 1, "usb" }, { 0x39090, 1, "usb" },
+		{ 0x52008, 1u << 4, "pcie" }, { 0x52000, 1u << 22, "pcie" }, { 0x5214c, 0x4, "pcie" }, { 0x5214c, 0x1, "pcie" },
+	};
+	boot();
+	votes();
+	for (unsigned i = 0; i < sizeof(up) / sizeof(up[0]); i++) {
+		char name[64];
+		gcc_up_off = up[i].off;
+		gcc_up_val = up[i].val;
+		sleep_for(5);
+		check(ss3_entries == 0, "no system state with a device's clock on");
+		snprintf(name, sizeof(name), " %s!(%#x:%#x)", up[i].who, up[i].off, up[i].off == 0x5214c ? up[i].val ^ 5u : up[i].val);
+		says(name);
+	}
+	gcc_up_off = 0x52008;
+	gcc_up_val = 1u << 22;                          /* a serial engine: said, no bar */
+	sleep_for(30);
+	check(ss3_entries != 0, "the system state once they are off");
+	says(" qup(0x52008:0x400000)");
+	says("up in 22 sleeps: ufs 9 usb 8 pcie 4");
+}
+
+/* Awake, the first cluster does WFI only, whatever the idle level. */
+static void
+s_awake_wfi(void)
+{
+	cpu_idle3 = true;
+	boot();
+	for (int i = 0; i < 20; i++) {
+		cntv_cval = now + MS(50);
+		cntv_ctl = 1;
+		host_cpu[0].rtcPop = mach_absolute_time() + MS(50);
+		piano_cpuidle_enter(&host_cpu[0]);
+		cntv_ctl = 0;
+	}
+	check(boot_cpu_suspends == 0, "no CPU_SUSPEND of cpu0-5 while awake");
+	votes();
+	sleep_for(60);
+	check(collapsed_ticks > slept / 100 * 90, "and CX is off asleep");
+}
+
+static const struct { const char *name; void (*fn)(void); } scenarios_0228[] = {
+	{ "every-cpu", s_every_cpu }, { "first-lost", s_first_lost }, { "after-first-lost", s_after_first_lost },
+	{ "first-again", s_first_again }, { "no-record", s_no_record }, { "lost-sleep", s_lost_sleep }, { "display", s_display },
+	{ "display-unread", s_display_unread }, { "devices", s_devices }, { "awake-wfi", s_awake_wfi },
+};
 
 static const struct { const char *name; void (*fn)(void); } scenarios[] = {
 	{ "residency", s_residency }, { "short-plug", s_short_plug }, { "short-plug-at-entry", s_short_plug_at_entry },
@@ -2233,6 +2704,16 @@ main(int argc, char **argv)
 	cx_stays = argc > 2 && strcmp(argv[2], "wfi") == 0;
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	setrlimit(RLIMIT_CPU, &(struct rlimit){ 20, 20 });      /* a run takes well under a second */
+	for (unsigned i = 0; i < sizeof(scenarios_0228) / sizeof(scenarios_0228[0]); i++) {     /* `0228` lists these */
+		if (argc == 2 && strcmp(argv[1], "0228") == 0) {
+			puts(scenarios_0228[i].name);
+		} else if (argc > 1 && strcmp(argv[1], scenarios_0228[i].name) == 0) {
+			scenario = scenarios_0228[i].name;
+			scenarios_0228[i].fn();
+			printf("%s %s: %d checks, %d failed\n", failures ? "FAILED" : "ok", scenario, checks, failures);
+			return failures != 0;
+		}
+	}
 	for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
 		if (argc < 2) {
 			puts(scenarios[i].name);
@@ -2243,5 +2724,5 @@ main(int argc, char **argv)
 			return failures != 0;
 		}
 	}
-	return argc < 2 ? 0 : 2;
+	return argc < 2 || strcmp(argv[1], "0228") == 0 ? 0 : 2;
 }

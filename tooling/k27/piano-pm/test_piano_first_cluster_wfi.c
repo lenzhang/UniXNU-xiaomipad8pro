@@ -22,6 +22,9 @@ typedef struct { int cpu_cluster_id; uint32_t cpu_phys_id; } cpu_data_t;
 
 static ml_topology_info_t topology;
 static bool piano_idle_ready = true, piano_llcc_live;
+__attribute__((unused)) static bool piano_first_cluster_may;
+static int piano_cpuidle_max;
+__attribute__((unused)) static int piano_cpuidle_level(void) { return piano_cpuidle_max; }
 static int piano_llcc_island = 1, piano_llcc_override;
 static uint32_t piano_latency_us = UINT32_MAX, piano_all_mask = 0xff, piano_idle_mask;
 static uint64_t piano_idle_until[MAX_CPUS];
@@ -44,24 +47,30 @@ main(void)
 		cpu_data_t cdp = {i >= 6, i < 6 ? (uint32_t)i << 8 : 0x10000u + ((uint32_t)(i - 6) << 8)};
 		piano_idle_cpu_setup(&cdp, &idle[i]);
 	}
-	/* the park (no deadline) and the poll and idle loops (100 ms), for every level a boot argument can ask for */
+	/* the park (no deadline) and the poll and idle loops (100 ms), for every level a boot argument can ask for; before and after
+	 * the CPUs' first CPU_SUSPENDs came back; AWAKE: the level as the idle loop asks for it */
 	const uint64_t until[] = {UINT64_MAX, 100000000};
-	for (int max = 0; max <= 3; max++) {
-		for (int u = 0; u < 2; u++) {
-			piano_idle_mask = 0;
-			for (int i = 0; i < MAX_CPUS; i++) {
-				uint32_t param = 0;
-				const int level = piano_idle_pick(&idle[i], i, max, 0, until[u], &param);
-				const bool ok = i < 6 ? level == 0 && param == 0 && (piano_idle_mask & (1u << i)) == 0 :
-				    max == 0 ? level == 0 : level >= 1 && level <= 2 && param != 0;
-				checks++;
-				if (!ok) {
-					failures++;
-					printf("FAIL cpu%d max %d until %d: level %d param %#x\n", i, max, u, level, param);
-				}
+	for (int n = 0; n < 4 * 2 * 2 * 2; n++) {
+		const int max = n & 3, u = n >> 2 & 1;
+		const bool may = (n & 8) != 0, awake = (n & 16) != 0;
+		piano_first_cluster_may = may;
+		piano_cpuidle_max = max;
+		piano_idle_mask = 0;
+		for (int i = 0; i < MAX_CPUS; i++) {
+			struct piano_idle_cpu *const pc = &idle[i];
+			uint32_t param = 0;
+			const int level = piano_idle_pick(pc, i, awake ? AWAKE_LEVEL(pc) : max, 0, until[u], &param);
+			const bool down = max != 0 && (i >= 6 || (may && !awake));
+			const bool ok = down ? level >= 1 && level <= 3 && param != 0 :
+			    level == 0 && param == 0 && (piano_idle_mask & (1u << i)) == 0;
+			checks++;
+			if (!ok) {
+				failures++;
+				printf("FAIL cpu%d max %d until %d, %s, %s: level %d param %#x\n", i, max, u, may ? "first ones back" : "not yet",
+				    awake ? "awake" : "asleep", level, param);
 			}
 		}
 	}
-	printf("0196 + 0214: %u checks, %u failures\n", checks, failures);
+	printf("0228: %u checks, %u failures\n", checks, failures);
 	return failures != 0;
 }
