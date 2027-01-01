@@ -71,7 +71,7 @@ $(OBJ_DIR)/piano-biometrickitd.o: piano-biometrickitd.mm $(KEXT_DIR)/PianoFinger
 
 $(BIN_DIR)/piano-biometrickitd: $(OBJ_DIR)/piano-biometrickitd.o $(DAEMON_LIB_OBJS) | $(BIN_DIR)
 	$(CXX) -arch $(ARCH) $(OBJ_DIR)/piano-biometrickitd.o $(DAEMON_LIB_OBJS) \
-	  -framework Foundation -framework IOKit -framework CoreFoundation -lpthread -o $@
+	  -framework Foundation -framework IOKit -framework CoreFoundation -framework SystemConfiguration -lpthread -o $@
 	codesign -s - -f $@
 
 clean:

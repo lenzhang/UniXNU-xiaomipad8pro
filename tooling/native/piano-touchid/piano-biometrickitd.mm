@@ -15,21 +15,28 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
+#import <IOKit/IOMessage.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
 #import <notify.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
+#import <os/log.h>
 #import <signal.h>
 #import <stdarg.h>
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
 #import <sys/stat.h>
+#import <fcntl.h>
 #import <unistd.h>
+#import <xpc/xpc.h>
 
 #include <atomic>
+#include <mutex>
 
 extern "C" {
 #include "PianoFingerprintABI.h"
@@ -38,35 +45,18 @@ extern "C" {
 
 // ---- Logging ----
 
-static FILE *gLogFile = nullptr;
-static os_unfair_lock gLogLock = OS_UNFAIR_LOCK_INIT;
+// The unified log. Never an option dictionary, a context, a UUID, a name or an account number: they are not ours to keep.
 
 static void bklog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void bklog(const char *fmt, ...)
 {
+    static os_log_t log = os_log_create("com.unixnu.piano-touchid", "daemon");
     va_list ap;
-    char msg[2048];
+    char msg[512];
     va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
-
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    struct tm tm;
-    localtime_r(&ts.tv_sec, &tm);
-    char tbuf[32];
-    strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm);
-
-    os_unfair_lock_lock(&gLogLock);
-    if (!gLogFile) {
-        gLogFile = fopen("/var/log/piano-biometrickitd.log", "a");
-        if (gLogFile)
-            setvbuf(gLogFile, nullptr, _IOLBF, 0);
-    }
-    if (gLogFile)
-        fprintf(gLogFile, "[%s.%03ld] %s\n", tbuf, ts.tv_nsec / 1000000L, msg);
-    fprintf(stderr, "[piano-biometrickitd] %s\n", msg);
-    os_unfair_lock_unlock(&gLogLock);
+    os_log(log, "%{public}s", msg);
 }
 
 // ---- Kernel ACM bridge (via PianoFingerprint IOUserClient) ----
@@ -97,7 +87,8 @@ static kern_return_t acmSetBiometry(uint8_t builtinType, uint8_t availMask)
     uint64_t in[2] = {builtinType, availMask};
     kr = IOConnectCallScalarMethod(conn, kPianoFpSelAcmSetBiometry, in, 2, nullptr, nullptr);
     IOServiceClose(conn);
-    bklog("acmSetBiometry(builtin=%u, avail=0x%x) -> 0x%x", builtinType, availMask, kr);
+    if (kr != KERN_SUCCESS)
+        bklog("acmSetBiometry failed 0x%x", kr);
     return kr;
 }
 
@@ -111,12 +102,36 @@ static kern_return_t acmInjectBiometryMatch(const PianoFpAcmMatchReq *req)
     }
     kr = IOConnectCallStructMethod(conn, kPianoFpSelAcmInjectMatch, req, sizeof(*req), nullptr, nullptr);
     IOServiceClose(conn);
-    bklog("acmInjectBiometryMatch(scope=%u, flags=0x%x) -> 0x%x", req->scope, req->flags, kr);
+    if (kr != KERN_SUCCESS)
+        bklog("the kernel did not take the match: 0x%x", kr);
     return kr;
 }
 
+static uint64_t kernelScalar(uint32_t selector, uint64_t value, uint64_t failed)
+{
+    io_connect_t conn = IO_OBJECT_NULL;
+    if (acmOpenService(&conn) != KERN_SUCCESS)
+        return failed;
+    uint64_t out = 0;
+    uint32_t outs = selector == kPianoFpSelFingerState ? 1 : 0;
+    const kern_return_t kr = IOConnectCallScalarMethod(conn, selector, &value, 1, outs ? &out : nullptr, outs ? &outs : nullptr);
+    IOServiceClose(conn);
+    return kr == KERN_SUCCESS ? out : failed;
+}
+
+// What Apple's own daemon calls the device's lockout state. bit 3: unlock token; 9: a match may count; 2: too many fingers;
+// 4: before the first password since the start. BKDevice turns them into "unlocked", "locked out" and "password needed".
+static int64_t lockoutState(uint32_t uid)
+{
+    const uint64_t state = kernelScalar(kPianoFpSelFingerState, uid, PIANO_FP_FINGER_NEEDS_PASSWORD);
+    if (state & PIANO_FP_FINGER_NEEDS_PASSWORD)
+        return 0x210;
+    return state & PIANO_FP_FINGER_LOCKED_OUT ? 0x20c : 0x208;
+}
+static bool fingerMayCount(uint32_t uid) { return lockoutState(uid) == 0x208; }
+
 // ---- Persistent Touch ID Metadata Store ----
-// Syncs /private/var/db/piano-goodix/touchid.json with real TrustZone templates
+// Names, UUIDs and dates of the fingers. A template of the trusted application that is not in this list opens nothing.
 
 static NSString *const kStorePath = @"/private/var/db/piano-goodix/touchid.json";
 static constexpr int kMaxTemplatesPerUser = 5;
@@ -147,7 +162,7 @@ static NSMutableDictionary *defaultUserConfig(void)
         @"unlock": @1,
         @"identification": @1,
         @"login": @1,
-        @"applePay": @1,
+        @"applePay": @0,
     } mutableCopy];
 }
 
@@ -159,7 +174,7 @@ static void saveStoreLocked(void)
                                                    options:NSJSONWritingPrettyPrinted
                                                      error:&err];
     if (!data) {
-        bklog("saveStoreLocked: JSON encode failed: %s", [[err description] UTF8String]);
+        bklog("the list of fingers could not be written");
         return;
     }
     NSString *tmp = [kStorePath stringByAppendingString:@".tmp"];
@@ -233,63 +248,29 @@ static NSString *nextFingerNameLocked(NSArray *identities)
     return @"Finger";
 }
 
-// Sync one user's metadata with real TrustZone template list from piano_goodix_list()
-static void syncUserTemplates(uint32_t uid)
+// A finger more or less: the boot task starts this daemon only when the mark is there, and the driver holds its memory ready only then.
+static const char *const kEnrolledMark = "/private/var/db/piano-goodix/enrolled";
+static void fingersChanged(void)
 {
-    unsigned int fingers[10] = {0};
-    size_t count = 0;
-    int rc = piano_goodix_list(uid, fingers, &count);
-    if (rc != 0) {
-        bklog("syncUserTemplates(uid=%u): piano_goodix_list rc=%d", uid, rc);
-        return;
-    }
-
-    NSMutableSet<NSNumber *> *liveSet = [NSMutableSet set];
-    for (size_t i = 0; i < count && i < 10; i++)
-        [liveSet addObject:@(fingers[i])];
-
+    NSUInteger count = 0;
     os_unfair_lock_lock(&gStoreLock);
-    NSMutableDictionary *rec = userRecordLocked(uid);
-    NSMutableArray *idents = rec[@"identities"];
-    BOOL changed = NO;
-
-    // Remove entries no longer present in TrustZone
-    NSMutableArray *kept = [NSMutableArray array];
-    NSMutableSet<NSNumber *> *knownFingers = [NSMutableSet set];
-    for (NSMutableDictionary *entry in idents) {
-        NSNumber *f = entry[@"finger"];
-        if (f && [liveSet containsObject:f] && ![knownFingers containsObject:f]) {
-            [kept addObject:entry];
-            [knownFingers addObject:f];
-        } else {
-            changed = YES;
-        }
-    }
-
-    // Add newly discovered real TrustZone templates
-    for (size_t i = 0; i < count && i < 10; i++) {
-        NSNumber *f = @(fingers[i]);
-        if (![knownFingers containsObject:f]) {
-            NSMutableDictionary *entry = [@{
-                @"finger": f,
-                @"uuid": [[NSUUID UUID] UUIDString],
-                @"name": nextFingerNameLocked(kept),
-                @"creationTime": @([[NSDate date] timeIntervalSince1970]),
-            } mutableCopy];
-            [kept addObject:entry];
-            [knownFingers addObject:f];
-            changed = YES;
-            bklog("syncUserTemplates(uid=%u): adopted TZ finger=%u as '%s' uuid=%s",
-                  uid, fingers[i], [entry[@"name"] UTF8String], [entry[@"uuid"] UTF8String]);
-        }
-    }
-
-    if (changed) {
-        rec[@"identities"] = kept;
-        saveStoreLocked();
-    }
+    loadStoreLocked();
+    for (NSString *k in gStore[@"users"])
+        count += [gStore[@"users"][k][@"identities"] count];
     os_unfair_lock_unlock(&gStoreLock);
+    if (count) {
+        const int fd = open(kEnrolledMark, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0)
+            close(fd);
+    } else {
+        unlink(kEnrolledMark);
+    }
+    kernelScalar(kPianoFpSelTeeReserve, count ? 1 : 0, 0);
 }
+
+// One program at a time uses the sensor; sleep waits for it.
+static std::mutex gSensorUse;
+static std::atomic<bool> gAsleep{false};
 
 static id pianoAccessory(void)
 {
@@ -398,8 +379,17 @@ static NSArray *bkIdentitiesForUser(uint32_t uid)
     return out;
 }
 
+// A request without an account means the one at the screen; at the login window, the one that has fingers.
 static uint32_t defaultActiveUID(void)
 {
+    uid_t console = 0;
+    CFStringRef name = SCDynamicStoreCopyConsoleUser(nullptr, &console, nullptr);
+    if (name) {
+        const bool person = console >= 500 && !CFEqual(name, CFSTR("loginwindow"));
+        CFRelease(name);
+        if (person)
+            return console;
+    }
     os_unfair_lock_lock(&gStoreLock);
     loadStoreLocked();
     NSDictionary *users = gStore[@"users"];
@@ -423,6 +413,9 @@ static uint32_t extractUIDFromFilterOrOptions(id filter, NSDictionary *options)
             return u;
     }
     if ([filter isKindOfClass:[NSDictionary class]]) {
+        id user = filter[@"BKFilterUserID"];
+        if ([user isKindOfClass:[NSNumber class]] && [user unsignedIntValue] && [user unsignedIntValue] != 0xffffffffu)
+            return [user unsignedIntValue];
         for (NSString *k in (NSDictionary *)filter) {
             id v = filter[k];
             if ([v isKindOfClass:[NSNumber class]] &&
@@ -451,30 +444,9 @@ static NSData *extractAcmContextFromOptions(NSDictionary *options)
 {
     if (![options isKindOfClass:[NSDictionary class]])
         return nil;
-    // Known Apple BiometricKit option keys for ACM externalized context (16-byte ACMHandle)
-    NSArray<NSString *> *preferredKeys = @[
-        @"BKOptionMatchCredentialSet",
-        @"BKMatchOptionCredentialSet",
-        @"BKOptionCredentialSet",
-        @"BKOptionACMContext",
-        @"BKMatchOptionACMContext",
-        @"ACMContext",
-    ];
-    for (NSString *k in preferredKeys) {
-        id v = options[k];
-        if ([v isKindOfClass:[NSData class]] && [(NSData *)v length] == 16) {
-            bklog("extractAcmContext: found 16B handle under key '%s'", [k UTF8String]);
-            return v;
-        }
-    }
-    // Fallback: look for any 16-byte NSData whose key mentions Credential/ACM/Context
-    for (NSString *k in options) {
-        id v = options[k];
-        if ([v isKindOfClass:[NSData class]] && [(NSData *)v length] == 16) {
-            bklog("extractAcmContext: found 16B NSData under key '%s'", [k UTF8String]);
-            return v;
-        }
-    }
+    id v = options[@"BKOptionMatchForCredentialSet"];   // the 16-byte handle of the caller's context
+    if ([v isKindOfClass:[NSData class]] && [(NSData *)v length] == 16)
+        return v;
     return nil;
 }
 
@@ -504,10 +476,41 @@ struct GoodixOpCtx {
     bool isEnroll;
 };
 
-static int opShouldCancel(void *ctx)
+static bool opIsOver(void *ctx)
 {
     auto *c = static_cast<GoodixOpCtx *>(ctx);
-    return (gCancelRequested.load() || gOpGeneration.load() != c->gen) ? 1 : 0;
+    return gCancelRequested.load() || gOpGeneration.load() != c->gen;
+}
+static int opShouldCancel(void *ctx) { return opIsOver(ctx) || gAsleep.load(); }
+
+// Work is going on: launchd may not end the daemon under memory pressure.
+struct Transaction {
+    Transaction() { xpc_transaction_begin(); }
+    ~Transaction() { xpc_transaction_end(); }
+};
+
+// Before sleep the running try ends, the sensor is off, and only then the tablet may sleep. A try that waited at the lock screen goes
+// on after the wake.
+static io_connect_t gPower;
+static void powerChanged(void *, io_service_t, natural_t message, void *argument)
+{
+    if (message == kIOMessageSystemWillSleep) {
+        gAsleep.store(true);
+        { std::lock_guard<std::mutex> use(gSensorUse); }
+        IOAllowPowerChange(gPower, (long)argument);
+    } else if (message == kIOMessageCanSystemSleep) {
+        IOAllowPowerChange(gPower, (long)argument);
+    } else if (message == kIOMessageSystemWillNotSleep || message == kIOMessageSystemHasPoweredOn) {
+        gAsleep.store(false);
+    }
+}
+static void watchPower(void)
+{
+    IONotificationPortRef port = nullptr;
+    io_object_t notifier = IO_OBJECT_NULL;
+    gPower = IORegisterForSystemPower(nullptr, &port, powerChanged, &notifier);
+    if (gPower != IO_OBJECT_NULL)
+        IONotificationPortSetDispatchQueue(port, dispatch_queue_create("com.unixnu.piano-touchid.power", DISPATCH_QUEUE_SERIAL));
 }
 
 static void sendClientStatus(id client, uint32_t msg)
@@ -520,7 +523,7 @@ static void sendClientStatus(id client, uint32_t msg)
             ((void (*)(id, SEL, uint32_t))objc_msgSend)(client, s, msg);
         }
     } @catch (NSException *ex) {
-        bklog("sendClientStatus(%u) exception: %s", msg, [[ex description] UTF8String]);
+        bklog("a client did not take status %u", msg);
     }
 }
 
@@ -534,12 +537,10 @@ static void opProgressCallback(enum piano_goodix_progress event, unsigned int re
     switch (event) {
     case PIANO_GOODIX_FINGER_DOWN:
         gFingerOn.store(true);
-        bklog("goodix event: FINGER_DOWN (remaining=%u)", remaining);
         sendClientStatus(client, 63);  // BKStatusFingerOn
         break;
     case PIANO_GOODIX_FINGER_UP:
         gFingerOn.store(false);
-        bklog("goodix event: FINGER_UP");
         sendClientStatus(client, 64);  // BKStatusFingerOff
         break;
     case PIANO_GOODIX_ENROLL_PROGRESS: {
@@ -554,23 +555,18 @@ static void opProgressCallback(enum piano_goodix_progress event, unsigned int re
         int raw255 = (done * 255) / total;
         if (raw255 < 10) raw255 = 10;
         if (raw255 > 252) raw255 = 252;
-        int pct = (raw255 * 100) / 255;
-        bklog("goodix event: ENROLL_PROGRESS remaining=%u -> %d%% (status=%u)",
-              remaining, pct, 100u + (uint32_t)raw255);
         sendClientStatus(client, 100u + (uint32_t)raw255);
         break;
     }
     case PIANO_GOODIX_RETRY:
-        bklog("goodix event: RETRY (remaining=%u, isEnroll=%d) - continuing capture", remaining, c->isEnroll);
         // Do NOT send statusMessage:51 during enrollment — 51 is BKStatusEnrollFailed (fatal abort)!
         break;
     case PIANO_GOODIX_NOT_MATCH:
-        bklog("goodix event: NOT_MATCH");
         break;
     }
 }
 
-static bool cancelActiveOp(const char *reason, id requestingClient)
+static bool cancelActiveOp(id requestingClient)
 {
     uintptr_t reqPtr = (uintptr_t)(__bridge void *)requestingClient;
     uintptr_t curOwner = gActiveOpOwner.load();
@@ -578,11 +574,9 @@ static bool cancelActiveOp(const char *reason, id requestingClient)
         // Ignore cancel from unrelated clients (e.g. temporary BKDevice instances polling listAccessories/identities)
         return false;
     }
-    uint64_t gen = gOpGeneration.fetch_add(1) + 1;
+    gOpGeneration.fetch_add(1);
     gCancelRequested.store(true);
     gActiveOpOwner.store(0);
-    bklog("cancelActiveOp(%s, ownerMatch=%d) -> gen=%llu",
-          reason, requestingClient == nil ? -1 : 1, (unsigned long long)gen);
     return true;
 }
 
@@ -604,11 +598,9 @@ static BOOL imp_templatesExistAtBoot(id self, SEL _cmd)
 
 static BOOL imp_listenerShouldAccept(id self, SEL _cmd, NSXPCListener *listener, NSXPCConnection *conn)
 {
-    bklog("XPC incoming connection from pid=%d uid=%u", conn.processIdentifier, conn.effectiveUserIdentifier);
     struct objc_super sup = {self, class_getSuperclass(object_getClass(self))};
     BOOL ok = ((BOOL (*)(struct objc_super *, SEL, id, id))objc_msgSendSuper)(
         &sup, _cmd, listener, conn);
-    bklog("XPC connection pid=%d accepted=%d", conn.processIdentifier, ok);
     return ok;
 }
 
@@ -616,9 +608,6 @@ static NSArray *imp_identities(id self, SEL _cmd, id filter, id client)
 {
     uint32_t uid = extractUIDFromFilterOrOptions(filter, nil);
     NSArray *ids = bkIdentitiesForUser(uid);
-    bklog("identities(filter=%s) uid=%u -> %lu templates",
-          filter ? [[filter description] UTF8String] : "nil",
-          uid, (unsigned long)ids.count);
     return ids;
 }
 
@@ -649,7 +638,6 @@ static NSUUID *imp_getIdentitiesDatabaseUUID(id self, SEL _cmd, uint32_t uid, id
     if (uid == 0 || uid == 0xffffffffu)
         uid = defaultActiveUID();
     NSUUID *u = catacombUUIDForUser(uid);
-    bklog("getIdentitiesDatabaseUUIDForUser(%u) -> %s", uid, [[u UUIDString] UTF8String]);
     return u;
 }
 
@@ -658,7 +646,6 @@ static NSData *imp_getIdentitiesDatabaseHash(id self, SEL _cmd, uint32_t uid, id
     if (uid == 0 || uid == 0xffffffffu)
         uid = defaultActiveUID();
     NSData *h = databaseHashForUser(uid);
-    bklog("getIdentitiesDatabaseHashForUser(%u) -> %lu bytes", uid, (unsigned long)h.length);
     return h;
 }
 
@@ -690,20 +677,16 @@ static int imp_getBiometryAvailability(id self, SEL _cmd, int64_t *outAvail,
     // BKBiometryAvailability: 1 = built-in Touch ID available
     if (outAvail)
         *outAvail = 1;
-    bklog("getBiometryAvailability(uid=%u) -> avail=1", uid);
     return 0;
 }
 
 static int imp_getBioLockoutState(id self, SEL _cmd, int64_t *outState,
                                   uint32_t uid, id client)
 {
-    // Raw device lockout bitmask:
-    //   bit 3 (0x008) = unlock token valid (clears extended bit 0x10)
-    //   bit 9 (0x200) = bio match valid    (clears extended bit 0x20)
-    // -> BKDevice lockoutState = 1 (Unlocked), extendedBioLockoutState = 0 (Unlocked)
+    if (uid == 0 || uid == 0xffffffffu)
+        uid = defaultActiveUID();
     if (outState)
-        *outState = 0x208;
-    bklog("getBioLockoutState(uid=%u) -> raw=0x208 (Unlocked + UnlockTokenValid)", uid);
+        *outState = lockoutState(uid);
     return 0;
 }
 
@@ -736,7 +719,6 @@ static NSDictionary *imp_getSensorInfo(id self, SEL _cmd, id client)
 
 static int imp_getDeviceProperties(id self, SEL _cmd, NSDictionary *__autoreleasing *outProps, id client)
 {
-    bklog("getDeviceProperties called");
     if (outProps)
         *outProps = @{};
     return 0;
@@ -746,8 +728,6 @@ static int imp_listAccessories(id self, SEL _cmd, NSArray *__autoreleasing *outA
 {
     id acc = pianoAccessory();
     NSArray *arr = acc ? @[acc] : @[];
-    bklog("listAccessories -> %lu accessory(ies): %s",
-          (unsigned long)arr.count, [[arr description] UTF8String]);
     if (outAccs)
         *outAccs = arr;
     return 0;
@@ -757,57 +737,6 @@ static NSSet *imp_accessorySet(id self, SEL _cmd)
 {
     id acc = pianoAccessory();
     return acc ? [NSSet setWithObject:acc] : [NSSet set];
-}
-
-static NSDictionary *imp_getProtectedConfig(id self, SEL _cmd, uint32_t uid, id client)
-{
-    if (uid == 0 || uid == 0xffffffffu)
-        uid = defaultActiveUID();
-    os_unfair_lock_lock(&gStoreLock);
-    NSMutableDictionary *rec = userRecordLocked(uid);
-    NSDictionary *uc = [rec[@"userConfig"] copy];
-    os_unfair_lock_unlock(&gStoreLock);
-
-    NSNumber *unlock = uc[@"unlock"] ?: @1;
-    NSNumber *ident = uc[@"identification"] ?: @1;
-    NSNumber *login = uc[@"login"] ?: @1;
-    NSNumber *pay = uc[@"applePay"] ?: @1;
-
-    NSDictionary *cfg = @{
-        @"BKUserCfgTouchIDUnlockEnabled": unlock,
-        @"BKUserCfgTouchIDIdentificationEnabled": ident,
-        @"BKUserCfgTouchIDLoginEnabled": login,
-        @"BKUserCfgTouchIDApplePayEnabled": pay,
-        @"BKUserCfgEffectiveTouchIDUnlockEnabled": unlock,
-        @"BKUserCfgEffectiveTouchIDIdentificationEnabled": ident,
-        @"BKUserCfgEffectiveTouchIDLoginEnabled": login,
-        @"BKUserCfgEffectiveTouchIDApplePayEnabled": pay,
-    };
-    bklog("getProtectedConfigurationForUser(%u) -> unlock=%d ident=%d login=%d pay=%d",
-          uid, [unlock intValue], [ident intValue], [login intValue], [pay intValue]);
-    return cfg;
-}
-
-static int imp_setProtectedConfig(id self, SEL _cmd, NSDictionary *cfg, uint32_t uid,
-                                  NSDictionary *opts, id client)
-{
-    if (uid == 0 || uid == 0xffffffffu)
-        uid = defaultActiveUID();
-    bklog("setProtectedConfigurationForUser(%u): %s", uid, [[cfg description] UTF8String]);
-    os_unfair_lock_lock(&gStoreLock);
-    NSMutableDictionary *rec = userRecordLocked(uid);
-    NSMutableDictionary *uc = rec[@"userConfig"];
-    if (cfg[@"BKUserCfgTouchIDUnlockEnabled"])
-        uc[@"unlock"] = cfg[@"BKUserCfgTouchIDUnlockEnabled"];
-    if (cfg[@"BKUserCfgTouchIDIdentificationEnabled"])
-        uc[@"identification"] = cfg[@"BKUserCfgTouchIDIdentificationEnabled"];
-    if (cfg[@"BKUserCfgTouchIDLoginEnabled"])
-        uc[@"login"] = cfg[@"BKUserCfgTouchIDLoginEnabled"];
-    if (cfg[@"BKUserCfgTouchIDApplePayEnabled"])
-        uc[@"applePay"] = cfg[@"BKUserCfgTouchIDApplePayEnabled"];
-    saveStoreLocked();
-    os_unfair_lock_unlock(&gStoreLock);
-    return 0;
 }
 
 static NSDictionary *imp_getSystemProtectedConfig(id self, SEL _cmd, id client)
@@ -825,10 +754,58 @@ static NSDictionary *imp_getSystemProtectedConfig(id self, SEL _cmd, id client)
     };
 }
 
+static NSDictionary *imp_getProtectedConfig(id self, SEL _cmd, uint32_t uid, id client)
+{
+    if (uid == 0 || uid == 0xffffffffu)
+        uid = defaultActiveUID();
+    os_unfair_lock_lock(&gStoreLock);
+    NSMutableDictionary *rec = userRecordLocked(uid);
+    NSDictionary *uc = [rec[@"userConfig"] copy];
+    os_unfair_lock_unlock(&gStoreLock);
+
+    NSDictionary *system = imp_getSystemProtectedConfig(self, _cmd, client);
+    NSNumber *unlock = uc[@"unlock"] ?: @1;
+    NSNumber *ident = uc[@"identification"] ?: @1;
+    NSNumber *login = uc[@"login"] ?: @1;
+    const BOOL on = [system[@"BKSysCfgTouchIDEnabled"] boolValue];
+    // Apple Pay needs Apple's secure element: never on.
+    NSDictionary *cfg = @{
+        @"BKUserCfgTouchIDUnlockEnabled": unlock,
+        @"BKUserCfgTouchIDIdentificationEnabled": ident,
+        @"BKUserCfgTouchIDLoginEnabled": login,
+        @"BKUserCfgTouchIDApplePayEnabled": @0,
+        @"BKUserCfgEffectiveTouchIDUnlockEnabled": @(on && [unlock boolValue] && [system[@"BKSysCfgTouchIDUnlockEnabled"] boolValue]),
+        @"BKUserCfgEffectiveTouchIDIdentificationEnabled": @(on && [ident boolValue] && [system[@"BKSysCfgTouchIDIdentificationEnabled"] boolValue]),
+        @"BKUserCfgEffectiveTouchIDLoginEnabled": @(on && [login boolValue] && [system[@"BKSysCfgTouchIDLoginEnabled"] boolValue]),
+        @"BKUserCfgEffectiveTouchIDApplePayEnabled": @0,
+    };
+    return cfg;
+}
+
+static int imp_setProtectedConfig(id self, SEL _cmd, NSDictionary *cfg, uint32_t uid,
+                                  NSDictionary *opts, id client)
+{
+    if (uid == 0 || uid == 0xffffffffu)
+        uid = defaultActiveUID();
+    os_unfair_lock_lock(&gStoreLock);
+    NSMutableDictionary *rec = userRecordLocked(uid);
+    NSMutableDictionary *uc = rec[@"userConfig"];
+    if (cfg[@"BKUserCfgTouchIDUnlockEnabled"])
+        uc[@"unlock"] = cfg[@"BKUserCfgTouchIDUnlockEnabled"];
+    if (cfg[@"BKUserCfgTouchIDIdentificationEnabled"])
+        uc[@"identification"] = cfg[@"BKUserCfgTouchIDIdentificationEnabled"];
+    if (cfg[@"BKUserCfgTouchIDLoginEnabled"])
+        uc[@"login"] = cfg[@"BKUserCfgTouchIDLoginEnabled"];
+    if (cfg[@"BKUserCfgTouchIDApplePayEnabled"])
+        uc[@"applePay"] = cfg[@"BKUserCfgTouchIDApplePayEnabled"];
+    saveStoreLocked();
+    os_unfair_lock_unlock(&gStoreLock);
+    return 0;
+}
+
 static int imp_setSystemProtectedConfig(id self, SEL _cmd, NSDictionary *cfg,
                                         NSDictionary *opts, id client)
 {
-    bklog("setSystemProtectedConfiguration: %s", [[cfg description] UTF8String]);
     os_unfair_lock_lock(&gStoreLock);
     loadStoreLocked();
     NSMutableDictionary *sc = gStore[@"systemConfig"];
@@ -847,13 +824,12 @@ static int imp_setSystemProtectedConfig(id self, SEL _cmd, NSDictionary *cfg,
 
 static int imp_cancelWithClient(id self, SEL _cmd, id client)
 {
-    if (cancelActiveOp("cancelWithClient", client) && client) {
+    if (cancelActiveOp(client) && client) {
         // BKOperation::statusMessage:client: maps 0x63 (99) -> operationEndsWithReason:2
         // (BKOperationEndReasonCancelled), which BKUIFingerprintEnrollViewController requires
         // in operation:finishedWithReason: to invoke _finishEnrollmentPhaseTwo and show "Done"!
         id retainedClient = client;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            bklog("cancelWithClient: delivering statusMessage:99 (BKOperationEndReasonCancelled)");
             sendClientStatus(retainedClient, 99u);
         });
     }
@@ -862,26 +838,42 @@ static int imp_cancelWithClient(id self, SEL _cmd, id client)
 
 static void imp_disconnectingClient(id self, SEL _cmd, id client)
 {
-    bklog("disconnectingClient: %s", [[client description] UTF8String]);
-    cancelActiveOp("disconnectingClient", client);
+    cancelActiveOp(client);
     struct objc_super sup = {self, class_getSuperclass(object_getClass(self))};
     ((void (*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&sup, _cmd, client);
 }
 
 static int imp_detectPresence(id self, SEL _cmd, NSDictionary *opts, id client)
 {
-    bklog("detectPresenceWithOptions: %s", opts ? [[opts description] UTF8String] : "nil");
     return 0;
+}
+
+// A finger that opens nothing, with the state in which the client finds the account.
+static void sendNoMatch(id client, uint32_t uid)
+{
+    @try {
+        SEL mrSel = sel_registerName("matchResult:details:");
+        if ([client respondsToSelector:mrSel]) {
+            NSDictionary *details = @{
+                @"BKMatchDetailNoMatchReason": @1,
+                @"BKMatchDetailLockoutState": @(lockoutState(uid)),
+            };
+            ((void (*)(id, SEL, id, id))objc_msgSend)(client, mrSel, nil, details);
+        }
+    } @catch (NSException *ex) {
+        bklog("a client did not take a refusal");
+    }
+    if (gFingerOn.exchange(false))
+        sendClientStatus(client, 64);  // BKStatusFingerOff
 }
 
 static int imp_match(id self, SEL _cmd, id filter, NSDictionary *opts, id client)
 {
     uint32_t uid = extractUIDFromFilterOrOptions(filter, opts);
     NSData *acmCtx = extractAcmContextFromOptions(opts);
-    bklog("match START: uid=%u acmCtxLen=%lu filter=%s opts=%s",
-          uid, (unsigned long)acmCtx.length,
-          filter ? [[filter description] UTF8String] : "nil",
-          opts ? [[opts description] UTF8String] : "nil");
+    NSDictionary *allowed = imp_getProtectedConfig(self, _cmd, uid, client);
+    if ([opts[@"BKOptionMatchForUnlock"] boolValue] && ![allowed[@"BKUserCfgEffectiveTouchIDUnlockEnabled"] boolValue])
+        return kIOReturnNotPermitted;
 
     uint64_t myGen = gOpGeneration.fetch_add(1) + 1;
     gCancelRequested.store(false);
@@ -894,7 +886,6 @@ static int imp_match(id self, SEL _cmd, id filter, NSDictionary *opts, id client
     if ([self respondsToSelector:kbSel]) {
         keybagUUID = ((id (*)(id, SEL, uint32_t))objc_msgSend)(self, kbSel, uid);
     }
-    bklog("match: uid=%u keybagUUID=%s", uid, keybagUUID ? [[keybagUUID UUIDString] UTF8String] : "nil");
 
     BOOL isExtendEnroll = [opts[@"BKOptionMatchForExtendEnrollment"] boolValue];
     BOOL stopOnSuccess = opts[@"BKOptionMatchStopOnSuccess"]
@@ -915,10 +906,9 @@ static int imp_match(id self, SEL _cmd, id filter, NSDictionary *opts, id client
     dispatch_async(gGoodixQueue, ^{
         @autoreleasepool {
             OpRunningGuard guard{myGen};
-            if (gOpGeneration.load() != myGen || gCancelRequested.load()) {
-                bklog("match(gen=%llu): cancelled before start", (unsigned long long)myGen);
+            Transaction working;
+            if (gOpGeneration.load() != myGen || gCancelRequested.load())
                 return;
-            }
 
             GoodixOpCtx ctx = {myGen, client, 0, false};
             struct piano_goodix_options gopts;
@@ -932,46 +922,42 @@ static int imp_match(id self, SEL _cmd, id filter, NSDictionary *opts, id client
             int extendUpdates = 0;
 
             for (int attempt = 1; attempt <= maxIterations; attempt++) {
-                if (opShouldCancel(&ctx)) {
-                    bklog("match(gen=%llu): ended due to cancel", (unsigned long long)myGen);
+                while (gAsleep.load() && !opIsOver(&ctx))
+                    usleep(100000);
+                if (opIsOver(&ctx))
+                    return;
+                if (!isExtendEnroll && !fingerMayCount(uid)) {
+                    sendNoMatch(client, uid);
+                    sendClientStatus(client, 51);
                     return;
                 }
                 unsigned int matchedFinger = 0;
-                int rc = piano_goodix_verify(uid, 0, &matchedFinger, &gopts);
-                bklog("match(gen=%llu) attempt=%d (stopOnSuccess=%d extend=%d): piano_goodix_verify rc=%d finger=%u",
-                      (unsigned long long)myGen, attempt, stopOnSuccess, isExtendEnroll, rc, matchedFinger);
-
-                if (opShouldCancel(&ctx) || rc == -ECANCELED) {
-                    bklog("match(gen=%llu): ended due to cancel", (unsigned long long)myGen);
+                int rc;
+                {
+                    std::lock_guard<std::mutex> use(gSensorUse);
+                    rc = piano_goodix_verify(uid, 0, &matchedFinger, &gopts);
+                }
+                if (opIsOver(&ctx))
                     return;
+                if (rc == -ECANCELED) {   // the tablet went to sleep: this was no try
+                    attempt--;
+                    usleep(100000);
+                    continue;
                 }
 
                 if (rc != 0 || matchedFinger == 0) {
-                    if (rc == -ETIMEDOUT) {
-                        bklog("match(gen=%llu): timed out", (unsigned long long)myGen);
+                    if (rc == -ETIMEDOUT || rc == -ENOENT) {   // or no finger is enrolled
                         sendClientStatus(client, 51);
                         return;
                     }
-                    // Non-match: inform client and allow retry
-                    @try {
-                        SEL mrSel = sel_registerName("matchResult:details:");
-                        if ([client respondsToSelector:mrSel]) {
-                            NSDictionary *noMatchDetails = @{
-                                @"BKMatchDetailNoMatchReason": @1,
-                                @"BKMatchDetailLockoutState": @(0x208),
-                            };
-                            ((void (*)(id, SEL, id, id))objc_msgSend)(client, mrSel, nil, noMatchDetails);
-                        }
-                    } @catch (NSException *ex) {
-                        bklog("noMatch exception: %s", [[ex description] UTF8String]);
-                    }
-                    if (gFingerOn.exchange(false))
-                        sendClientStatus(client, 64);  // BKStatusFingerOff
+                    if (rc != 0 && rc != -EACCES)
+                        bklog("the sensor did not work: %d", rc);
+                    sendNoMatch(client, uid);
                     usleep(200000);
                     continue;
                 }
 
-                // Look up (or sync) the matched identity
+                // The finger's entry in the list
                 NSDictionary *foundEntry = nil;
                 os_unfair_lock_lock(&gStoreLock);
                 NSMutableDictionary *rec = userRecordLocked(uid);
@@ -983,92 +969,56 @@ static int imp_match(id self, SEL _cmd, id filter, NSDictionary *opts, id client
                 }
                 os_unfair_lock_unlock(&gStoreLock);
 
-                if (!foundEntry) {
-                    syncUserTemplates(uid);
-                    os_unfair_lock_lock(&gStoreLock);
-                    rec = userRecordLocked(uid);
-                    for (NSDictionary *d in rec[@"identities"]) {
-                        if ([d[@"finger"] unsignedIntValue] == matchedFinger) {
-                            foundEntry = [d copy];
-                            break;
-                        }
-                    }
-                    os_unfair_lock_unlock(&gStoreLock);
-                }
-
                 id bkIdent = foundEntry ? makeBKIdentity(uid, foundEntry) : nil;
                 if (!bkIdent) {
-                    bklog("match(gen=%llu): could not construct BiometricKitIdentity", (unsigned long long)myGen);
-                    if (stopOnSuccess) return;
+                    bklog("a template without an entry in the list");
+                    sendNoMatch(client, uid);
+                    usleep(200000);
                     continue;
                 }
 
                 // Enforce BKFilterIdentity (e.g. Stage 2 extend-enroll must match the finger being enrolled)
                 if (filterIdentUUID && ![filterIdentUUID isEqualToString:foundEntry[@"uuid"]]) {
-                    bklog("match(gen=%llu): matched finger=%u uuid=%s != filter uuid=%s -> delivering non-match",
-                          (unsigned long long)myGen, matchedFinger,
-                          [foundEntry[@"uuid"] UTF8String], [filterIdentUUID UTF8String]);
-                    @try {
-                        SEL mrSel = sel_registerName("matchResult:details:");
-                        if ([client respondsToSelector:mrSel]) {
-                            NSDictionary *noMatchDetails = @{
-                                @"BKMatchDetailNoMatchReason": @1,
-                                @"BKMatchDetailLockoutState": @(0x208),
-                            };
-                            ((void (*)(id, SEL, id, id))objc_msgSend)(client, mrSel, nil, noMatchDetails);
-                        }
-                    } @catch (NSException *ex) {
-                        bklog("filterMismatch exception: %s", [[ex description] UTF8String]);
-                    }
-                    if (gFingerOn.exchange(false))
-                        sendClientStatus(client, 64);
+                    sendNoMatch(client, uid);
                     usleep(200000);
                     continue;
                 }
 
                 BOOL credAdded = NO;
                 if (!isExtendEnroll) {
-                    // Inject kACMCredentialTypeBiometryMatched into AppleCredentialManager!
-                    NSUUID *catUUID = catacombUUIDForUser(uid);
-                    NSData *dbHash = databaseHashForUser(uid);
-                    NSUUID *identUUID = ((id (*)(id, SEL))objc_msgSend)(bkIdent, sel_registerName("uuid"));
-
-                    struct PianoFpAcmMatchReq areq;
-                    memset(&areq, 0, sizeof(areq));
-                    if (acmCtx && acmCtx.length == 16) {
+                    // The credential goes to the caller's context, and only when the kernel saw gfpia say so itself.
+                    if (acmCtx) {
+                        NSUUID *catUUID = catacombUUIDForUser(uid);
+                        NSData *dbHash = databaseHashForUser(uid);
+                        NSUUID *identUUID = ((id (*)(id, SEL))objc_msgSend)(bkIdent, sel_registerName("uuid"));
+                        struct PianoFpAcmMatchReq areq;
+                        memset(&areq, 0, sizeof(areq));
                         memcpy(areq.acm_handle, acmCtx.bytes, 16);
-                        areq.scope = 1;  // context scope
-                    } else {
-                        areq.scope = 2;  // global scope
+                        [keybagUUID ?: catUUID getUUIDBytes:areq.keybag_uuid];
+                        [catUUID getUUIDBytes:areq.catacomb_uuid];
+                        if (dbHash.length == 32)
+                            memcpy(areq.db_hash, dbHash.bytes, 32);
+                        [identUUID getUUIDBytes:areq.template_uuid];
+                        [identUUID getUUIDBytes:areq.identity_uuid];
+                        areq.uid = uid;
+                        areq.unlock = forUnlock ? 1 : 0;
+                        credAdded = acmInjectBiometryMatch(&areq) == KERN_SUCCESS;
                     }
-                    if (keybagUUID) {
-                        [keybagUUID getUUIDBytes:areq.keybag_uuid];
-                    } else {
-                        [catUUID getUUIDBytes:areq.keybag_uuid];
+                    if (!credAdded && (acmCtx || forUnlock)) {
+                        sendNoMatch(client, uid);
+                        usleep(200000);
+                        continue;
                     }
-                    [catUUID getUUIDBytes:areq.catacomb_uuid];
-                    if (dbHash.length == 32)
-                        memcpy(areq.db_hash, dbHash.bytes, 32);
-                    [identUUID getUUIDBytes:areq.template_uuid];
-                    [identUUID getUUIDBytes:areq.identity_uuid];
-                    areq.flags = 0x4u;  // Touch ID
-                    if (forUnlock)
-                        areq.unlock_uid = uid;
-
-                    kern_return_t acmKr = acmInjectBiometryMatch(&areq);
-                    credAdded = (acmKr == KERN_SUCCESS);
                 } else {
                     extendUpdates++;
                     ((void (*)(id, SEL, int64_t))objc_msgSend)(
                         bkIdent, sel_registerName("setUpdateCount:"), (int64_t)extendUpdates);
                 }
 
-                // BKMatchDetailLockoutState=0x208 -> BKMatchResultInfo.lockoutState=1 (Unlocked),
-                // preventing TouchIDLockoutError="Unknown lockout state" in loginwindow!
                 NSDictionary *details = @{
                     @"BKMatchDetailUnlocked": @YES,
                     @"BKMatchDetailCredentialAdded": @(credAdded),
-                    @"BKMatchDetailLockoutState": @(0x208),
+                    @"BKMatchDetailLockoutState": @(lockoutState(uid)),
                 };
 
                 // Stage 1 already captured 26 full Goodix samples; in Stage 2 (extend-enroll),
@@ -1077,23 +1027,19 @@ static int imp_match(id self, SEL _cmd, id filter, NSDictionary *opts, id client
                 for (int r = 0; r < repeatDeliver; r++) {
                     if (r > 0) {
                         usleep(120000);
-                        if (opShouldCancel(&ctx))
+                        if (opIsOver(&ctx))
                             return;
                         extendUpdates++;
                         ((void (*)(id, SEL, int64_t))objc_msgSend)(
                             bkIdent, sel_registerName("setUpdateCount:"), (int64_t)extendUpdates);
                     }
-                    bklog("match(gen=%llu): DELIVERING matchResult identity='%s' finger=%u credAdded=%d extend=%d(%d)",
-                          (unsigned long long)myGen,
-                          [foundEntry[@"name"] UTF8String], matchedFinger, credAdded,
-                          isExtendEnroll, extendUpdates);
                     @try {
                         SEL mrSel = sel_registerName("matchResult:details:");
                         if ([client respondsToSelector:mrSel]) {
                             ((void (*)(id, SEL, id, id))objc_msgSend)(client, mrSel, bkIdent, details);
                         }
                     } @catch (NSException *ex) {
-                        bklog("matchResult exception: %s", [[ex description] UTF8String]);
+                        bklog("a client did not take a match");
                     }
                 }
 
@@ -1106,10 +1052,8 @@ static int imp_match(id self, SEL _cmd, id filter, NSDictionary *opts, id client
                 usleep(250000);
             }
 
-            if (!opShouldCancel(&ctx) && stopOnSuccess) {
-                bklog("match(gen=%llu): failed / exhausted attempts", (unsigned long long)myGen);
+            if (!opIsOver(&ctx) && stopOnSuccess)
                 sendClientStatus(client, 51);
-            }
         }
     });
 
@@ -1120,8 +1064,6 @@ static int imp_enroll(id self, SEL _cmd, int type, uint32_t uid, NSDictionary *o
 {
     if (uid == 0 || uid == 0xffffffffu)
         uid = defaultActiveUID();
-    bklog("enroll START: type=%d uid=%u opts=%s",
-          type, uid, opts ? [[opts description] UTF8String] : "nil");
 
     // Pick an available finger slot
     unsigned int slot = 0;
@@ -1130,7 +1072,6 @@ static int imp_enroll(id self, SEL _cmd, int type, uint32_t uid, NSDictionary *o
     NSArray *idents = rec[@"identities"];
     if ((int)idents.count >= kMaxTemplatesPerUser) {
         os_unfair_lock_unlock(&gStoreLock);
-        bklog("enroll: max templates (%d) reached for uid=%u", kMaxTemplatesPerUser, uid);
         return -ENOSPC;
     }
     NSMutableSet<NSNumber *> *usedFingers = [NSMutableSet set];
@@ -1160,6 +1101,7 @@ static int imp_enroll(id self, SEL _cmd, int type, uint32_t uid, NSDictionary *o
             if (gOpGeneration.load() != myGen || gCancelRequested.load())
                 return;
 
+            Transaction working;
             GoodixOpCtx ctx = {myGen, client, 0, true};
             struct piano_goodix_options gopts;
             memset(&gopts, 0, sizeof(gopts));
@@ -1168,12 +1110,18 @@ static int imp_enroll(id self, SEL _cmd, int type, uint32_t uid, NSDictionary *o
             gopts.progress = opProgressCallback;
             gopts.context = &ctx;
 
-            bklog("enroll(gen=%llu): running piano_goodix_enroll(uid=%u, slot=%u)",
-                  (unsigned long long)myGen, uid, slot);
-            int rc = piano_goodix_enroll(uid, slot, &gopts);
-            bklog("enroll(gen=%llu): piano_goodix_enroll rc=%d", (unsigned long long)myGen, rc);
+            int rc;
+            {
+                std::lock_guard<std::mutex> use(gSensorUse);
+                rc = piano_goodix_enroll(uid, slot, &gopts);
+                // A template that is not in the list, left by an enrolment that was cut: nobody's finger. Make room.
+                if (rc == -EEXIST && !piano_goodix_delete(uid, slot))
+                    rc = piano_goodix_enroll(uid, slot, &gopts);
+            }
+            if (rc)
+                bklog("enrolment failed: %d", rc);
 
-            if (opShouldCancel(&ctx))
+            if (opIsOver(&ctx) && rc != 0)
                 return;
 
             if (rc != 0) {
@@ -1197,15 +1145,17 @@ static int imp_enroll(id self, SEL _cmd, int type, uint32_t uid, NSDictionary *o
             [list addObject:newEntry];
             saveStoreLocked();
             os_unfair_lock_unlock(&gStoreLock);
+            fingersChanged();
+            if (opIsOver(&ctx)) {   // cancelled after the last touch: the template is saved, so the list has it
+                notify_post("com.apple.BiometricKit.enrollmentChanged");
+                return;
+            }
 
             // Send 100% Touch ID progress via statusMessage:(100 + 255 = 355)
             // BKEnrollOperation computes ((355 - 100) * 100) / 255 == 100%
             sendClientStatus(client, 355u);
 
             id bkIdent = makeBKIdentity(uid, newEntry);
-            bklog("enroll(gen=%llu): DELIVERING enrollResult '%s' slot=%u uuid=%s",
-                  (unsigned long long)myGen,
-                  [newEntry[@"name"] UTF8String], slot, [newEntry[@"uuid"] UTF8String]);
 
             if (gOpGeneration.load() == myGen) {
                 gOpRunning.store(false);
@@ -1221,7 +1171,7 @@ static int imp_enroll(id self, SEL _cmd, int type, uint32_t uid, NSDictionary *o
                         ((void (*)(id, SEL, id))objc_msgSend)(client, er1, bkIdent);
                 }
             } @catch (NSException *ex) {
-                bklog("enrollResult exception: %s", [[ex description] UTF8String]);
+                bklog("a client did not take the enrolment");
             }
             notify_post("com.apple.BiometricKit.enrollmentChanged");
         }
@@ -1230,67 +1180,58 @@ static int imp_enroll(id self, SEL _cmd, int type, uint32_t uid, NSDictionary *o
     return 0;
 }
 
+// One finger, or all without TARGET. The template goes first: a finger that left the list but not the sensor would still be known there.
+static int removeFingers(uint32_t uid, NSString *target)
+{
+    NSMutableDictionary<NSString *, NSNumber *> *wanted = [NSMutableDictionary dictionary];
+    os_unfair_lock_lock(&gStoreLock);
+    for (NSDictionary *d in userRecordLocked(uid)[@"identities"])
+        if (d[@"uuid"] && d[@"finger"] && (!target || [d[@"uuid"] isEqualToString:target]))
+            wanted[d[@"uuid"]] = d[@"finger"];
+    os_unfair_lock_unlock(&gStoreLock);
+    if (!wanted.count)
+        return 0;
+
+    cancelActiveOp(nil);
+    __block int failed = 0;
+    dispatch_sync(gGoodixQueue, ^{
+        Transaction working;
+        std::lock_guard<std::mutex> use(gSensorUse);
+        for (NSString *uuid in wanted) {
+            const int rc = piano_goodix_delete(uid, [wanted[uuid] unsignedIntValue]);
+            if (rc && rc != -ENOENT) {
+                bklog("a template could not be deleted: %d", rc);
+                failed = rc;
+                continue;
+            }
+            os_unfair_lock_lock(&gStoreLock);
+            NSMutableArray *list = userRecordLocked(uid)[@"identities"];
+            for (NSUInteger i = list.count; i-- > 0;)
+                if ([list[i][@"uuid"] isEqualToString:uuid])
+                    [list removeObjectAtIndex:i];
+            saveStoreLocked();
+            os_unfair_lock_unlock(&gStoreLock);
+        }
+    });
+    fingersChanged();
+    notify_post("com.apple.BiometricKit.enrollmentChanged");
+    return failed;
+}
+
 static int imp_removeIdentity(id self, SEL _cmd, id ident, NSDictionary *opts, id client)
 {
     NSUUID *uuid = ident ? ((id (*)(id, SEL))objc_msgSend)(ident, sel_registerName("uuid")) : nil;
     uint32_t uid = ident ? ((uint32_t (*)(id, SEL))objc_msgSend)(ident, sel_registerName("userID")) : defaultActiveUID();
     if (uid == 0 || uid == 0xffffffffu)
         uid = defaultActiveUID();
-    NSString *target = [uuid UUIDString];
-    bklog("removeIdentity: uid=%u uuid=%s", uid, target ? [target UTF8String] : "nil");
-
-    unsigned int fingerToDelete = 0;
-    os_unfair_lock_lock(&gStoreLock);
-    NSMutableDictionary *rec = userRecordLocked(uid);
-    NSMutableArray *list = rec[@"identities"];
-    NSUInteger idxToRemove = NSNotFound;
-    for (NSUInteger i = 0; i < list.count; i++) {
-        if ([list[i][@"uuid"] isEqualToString:target]) {
-            fingerToDelete = [list[i][@"finger"] unsignedIntValue];
-            idxToRemove = i;
-            break;
-        }
-    }
-    if (idxToRemove != NSNotFound) {
-        [list removeObjectAtIndex:idxToRemove];
-        saveStoreLocked();
-    }
-    os_unfair_lock_unlock(&gStoreLock);
-
-    if (fingerToDelete != 0) {
-        dispatch_sync(gGoodixQueue, ^{
-            int rc = piano_goodix_delete(uid, fingerToDelete);
-            bklog("removeIdentity: piano_goodix_delete(uid=%u, finger=%u) rc=%d", uid, fingerToDelete, rc);
-        });
-        notify_post("com.apple.BiometricKit.enrollmentChanged");
-    }
-    return 0;
+    return removeFingers(uid, [uuid UUIDString]);
 }
 
 static int imp_removeAllIdentities(id self, SEL _cmd, uint32_t uid, NSDictionary *opts, id client)
 {
     if (uid == 0 || uid == 0xffffffffu)
         uid = defaultActiveUID();
-    bklog("removeAllIdentitiesForUser(%u)", uid);
-    NSMutableArray<NSNumber *> *toDelete = [NSMutableArray array];
-    os_unfair_lock_lock(&gStoreLock);
-    NSMutableDictionary *rec = userRecordLocked(uid);
-    for (NSDictionary *d in rec[@"identities"]) {
-        if (d[@"finger"])
-            [toDelete addObject:d[@"finger"]];
-    }
-    [rec[@"identities"] removeAllObjects];
-    saveStoreLocked();
-    os_unfair_lock_unlock(&gStoreLock);
-
-    dispatch_sync(gGoodixQueue, ^{
-        for (NSNumber *f in toDelete) {
-            int rc = piano_goodix_delete(uid, [f unsignedIntValue]);
-            bklog("removeAllIdentities: delete finger=%u rc=%d", [f unsignedIntValue], rc);
-        }
-    });
-    notify_post("com.apple.BiometricKit.enrollmentChanged");
-    return 0;
+    return removeFingers(uid, nil);
 }
 
 static int imp_updateIdentity(id self, SEL _cmd, id ident, NSDictionary *opts, id client)
@@ -1302,8 +1243,6 @@ static int imp_updateIdentity(id self, SEL _cmd, id ident, NSDictionary *opts, i
     uint32_t uid = ((uint32_t (*)(id, SEL))objc_msgSend)(ident, sel_registerName("userID"));
     if (uid == 0 || uid == 0xffffffffu)
         uid = defaultActiveUID();
-    bklog("updateIdentity: uid=%u uuid=%s newName='%s'",
-          uid, [[uuid UUIDString] UTF8String], newName ? [newName UTF8String] : "");
 
     os_unfair_lock_lock(&gStoreLock);
     NSMutableDictionary *rec = userRecordLocked(uid);
@@ -1321,12 +1260,19 @@ static int imp_updateIdentity(id self, SEL _cmd, id ident, NSDictionary *opts, i
 
 // ---- Dynamic Subclass Registration ----
 
+static int gUnknownMethods;   // what this macOS no longer has, or has in another form
+
 static void addMethod(Class cls, const char *selName, IMP imp, const char *types)
 {
     SEL s = sel_registerName(selName);
-    if (!class_addMethod(cls, s, imp, types)) {
-        bklog("WARNING: class_addMethod failed for %s", selName);
+    Method theirs = class_getInstanceMethod(class_getSuperclass(cls), s);
+    const char *encoding = theirs ? method_getTypeEncoding(theirs) : nullptr;
+    if (!encoding || strcmp(encoding, types)) {
+        bklog("%s is %s, not %s", selName, encoding ?: "missing", types);
+        fprintf(stderr, "%s is %s, not %s\n", selName, encoding ?: "missing", types);
+        gUnknownMethods++;
     }
+    class_addMethod(cls, s, imp, types);
 }
 
 static Class createPianoServerClass(void)
@@ -1414,57 +1360,65 @@ static Class createPianoServerClass(void)
     return cls;
 }
 
-static void handleSignal(int sig)
+static Class loadServerClass(void)
 {
-    bklog("received signal %d, exiting cleanly", sig);
-    cancelActiveOp("signal", nil);
-    _exit(0);
+    if (!dlopen("/System/Library/PrivateFrameworks/BiometricKit.framework/BiometricKit", RTLD_NOW) ||
+        !dlopen("/System/Library/PrivateFrameworks/BiometricSupport.framework/BiometricSupport", RTLD_NOW)) {
+        bklog("Apple's frameworks do not load");
+        return Nil;
+    }
+    Class cls = createPianoServerClass();
+    return gUnknownMethods ? Nil : cls;
+}
+
+// --check, before the boot task takes Apple's service away: this macOS has every method replaced here in the form known here, the driver
+// is ours, and the sensor's own files are on this tablet. Nothing is switched on.
+static int check(void)
+{
+    if (!loadServerClass()) {
+        fprintf(stderr, "this macOS has another BiometricKit\n");
+        return 1;
+    }
+    io_connect_t conn = IO_OBJECT_NULL;
+    PianoFpStatus status = {};
+    size_t size = sizeof status;
+    if (acmOpenService(&conn) != KERN_SUCCESS ||
+        IOConnectCallStructMethod(conn, kPianoFpSelSensorStatus, nullptr, 0, &status, &size) != KERN_SUCCESS ||
+        status.abi_version != PIANO_FP_ABI_VERSION) {
+        fprintf(stderr, "no driver, or another version of it\n");
+        return 1;
+    }
+    IOServiceClose(conn);
+    if (!piano_goodix_firmware_present()) {
+        fprintf(stderr, "the sensor's files are not here\n");
+        return 1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        signal(SIGINT, handleSignal);
-        signal(SIGTERM, handleSignal);
+        if (argc == 2 && !strcmp(argv[1], "--check"))
+            return check();
         signal(SIGPIPE, SIG_IGN);
-
-        bklog("=== piano-biometrickitd starting (pid=%d uid=%u) ===", getpid(), getuid());
-
-        gGoodixQueue = dispatch_queue_create("com.unixnu.piano-biometrickitd.goodix",
-                                             DISPATCH_QUEUE_SERIAL);
-
-        // 1. Register built-in Touch ID with AppleCredentialManager (acm_fastsim=1)
-        acmSetBiometry(1 /* Touch ID */, 1 /* Touch ID available */);
-
-        // 2. Sync existing TrustZone templates for default console user (501)
-        syncUserTemplates(501);
-
-        // 3. Load Apple BiometricKit & BiometricSupport private frameworks
-        void *hBK = dlopen("/System/Library/PrivateFrameworks/BiometricKit.framework/BiometricKit", RTLD_NOW);
-        void *hBS = dlopen("/System/Library/PrivateFrameworks/BiometricSupport.framework/BiometricSupport", RTLD_NOW);
-        if (!hBK || !hBS) {
-            bklog("FATAL: dlopen failed: BK=%p BS=%p err=%s", hBK, hBS, dlerror());
-            return 1;
-        }
-
-        // 4. Instantiate PianoBiometricKitXPCServer
-        Class serverCls = createPianoServerClass();
+        umask(077);
+        Class serverCls = loadServerClass();
         if (!serverCls)
             return 1;
-
+        gGoodixQueue = dispatch_queue_create("com.unixnu.piano-touchid.sensor", DISPATCH_QUEUE_SERIAL);
+        if (acmSetBiometry(1 /* Touch ID */, 1 /* available */) != KERN_SUCCESS)
+            return 1;
+        fingersChanged();
+        watchPower();
         id server = [[serverCls alloc] init];
         if (!server) {
-            bklog("FATAL: [[PianoBiometricKitXPCServer alloc] init] returned nil!");
+            bklog("BiometricKitXPCServer does not start");
             return 1;
         }
-        bklog("PianoBiometricKitXPCServer initialized: %s", [[server description] UTF8String]);
-
-        // 5. Claim Mach service com.apple.biometrickitd and serve XPC requests
         NSXPCListener *listener = [[NSXPCListener alloc] initWithMachServiceName:@"com.apple.biometrickitd"];
         listener.delegate = server;
         [listener resume];
-        bklog("Listening on Mach service com.apple.biometrickitd (ready for Touch ID!)");
-
         [[NSRunLoop mainRunLoop] run];
     }
     return 0;
