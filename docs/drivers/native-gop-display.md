@@ -777,8 +777,8 @@ Capture reads the backing pixels before the DPU's colour-processing stages.
 
 The Showcase uses `gop-shot` with its default format detection. CoreVideo's `CVPixelBuffer.h` defines `&BGA` as lossless
 32BGRA. The DPU scans its plane 0 as linear BGRA, and a capture reports `&BGA`. With `native_gop_flip_compressed` the panel's
-3200×2136 frame holds UBWC tiles instead, one layout from `SurfacePixels.h` for the GPU and the DPU; a capture then gets rows
-the GPU decoded and reports `BGRA`. The CLI decodes both as 8-bit BGRA.
+3200×2136 frame, and that of a scaled mode whose surface has the room (W-463), holds UBWC tiles instead, one layout from
+`SurfacePixels.h` for the GPU and the DPU; a capture then gets rows the GPU decoded and reports `BGRA`. The CLI decodes both as 8-bit BGRA.
 
 The CLI also accepts `l10r` (full-range little-endian ARGB2101010). It takes B from bits 0–9, G from 10–19 and R from
 20–29, and rounds each code to 8 bits. The current DPU flip path admits only linear BGRA and those tiles, so it produces `BGRA` and `&BGA`

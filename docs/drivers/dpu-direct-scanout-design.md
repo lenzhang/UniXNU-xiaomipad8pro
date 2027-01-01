@@ -39,9 +39,9 @@ threads' then; W-506, host tested, tablet pending).
 
 ### A desktop of another size (W-465)
 
-System Settings offers 3600×2403, 2800×1869, 2400×1602 and 2000×1335 beside the panel's own size. WindowServer draws those as linear
-BGRA rows (`SurfacePixels.h` compresses the panel's own size only). Each such swap used to be composed by the CPU into the boot
-framebuffer with a software pointer. It now takes the path above: the same lease, seed and fence checks, the same release after the
+System Settings offers 3600×2403, 2800×1869, 2400×1602 and 2000×1335 beside the panel's own size. WindowServer draws those as UBWC
+tiles where its surface has the room for them, else as linear BGRA rows (below). Each such swap used to be composed by the CPU into the
+boot framebuffer with a software pointer. It now takes the path above: the same lease, seed and fence checks, the same release after the
 vblank, the same behaviour at a rate change. What differs:
 
 - The VIG pair reads its two source halves through QSEED3-lite, bilinear, with the steps of Linux's `_dpu_plane_setup_scaler3`.
@@ -52,7 +52,31 @@ vblank, the same behaviour at a rate change. What differs:
   The clock refuses 3600×2403 at 144 Hz, so the panel runs 120 Hz at that size ([dpu-m3.md](dpu-m3.md), "A size a rate cannot carry").
 - After the flip that changes the size, the scaler words are read back. A difference turns the scaler off for this boot.
 
-Host tested, tablet pending.
+Verified on tablet 1 with rows (2026-12-31): at 120 Hz a drag cost the kernel 27 % of a core at 2800×1869 (180 % before) and 28 % at
+3600×2403 (190 %), with every picture scanned out.
+
+**Tiles at these sizes (W-463).** The pipe decodes UBWC before its scaler, so a scaled desktop can be the same tiles as a native one
+(Linux `dpu_12_0_sm8750.h`: the VIG pipes have both; `dpu_formats.c` has no rule on the size). The program is the two existing ones
+together: the decoder's formats, strides and addresses, and the scaler's words. They meet in `SSPP_SRC_OP_MODE`, which needs bit 0
+(decoder) and bit 31 (the scaler's pixel extension) at once. Clock and MM0 vote stay those of the rows, more than tiles need.
+
+`surfacePixels()` decides per surface, the same arithmetic in Metal and in the display: the flags and the tiles must fit in the
+allocation Core Animation made for Apple's own compression.
+
+| Desktop | Tiles and flags | Room in the surface (inferred) | Result |
+|---|---|---|---|
+| 3600×2403 | 35,409,920 bytes | 35,340,288 | rows |
+| 2800×1869 | 21,180,416 | 21,233,664 | tiles |
+| 2400×1602 | 15,802,368 | 15,777,792 | rows |
+| 2000×1335 | 11,055,104 | 10,895,360 | rows |
+
+The room is CoreVideo's for `&BGA` on a Mac, rounded up to 16 KiB. That gives exactly the 27,983,872 bytes seen on the tablet at the
+panel's size; the four scaled surfaces have not been read on a tablet. The kernel log gives both after a change of the size:
+`RGB scaler scans the desktop out: 2800x1869 tiles pitch 11264 in 21233664 bytes, ...`. No size is listed in the code: a surface with more room gets tiles.
+
+The Metal driver draws such tiles only when the kernel's device flag `NativeAdrenoDeviceScaledTiles` is set, and the display reads tiles
+only from a surface with the driver's mark. An older one of the two means rows. `machdep.native_gop_flip_compressed=0` turns tiles
+off at every size for the next WindowServer. Host tested, tablet pending.
 
 ### A830 producer lease
 

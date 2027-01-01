@@ -55,7 +55,7 @@ Build: `tooling/k27/build-native-piano-dpu.sh` (all host tests, the objects, the
 
 `piano-dpu-scaler=0` disables the feature for the boot. The default is `1` on the serving B1b path. A swap qualifies when layer 0 covers
 its entire source surface and targets the entire 3200×2136 panel. The surface itself is then scanned out under the producer's lease,
-as a native desktop is (`requestDirect` with a source size): linear 8-bit BGRA, its own pitch, the cursor on DMA4 in panel
+as a native desktop is (`requestDirect` with a source size): linear 8-bit BGRA or UBWC tiles, its own pitch, the cursor on DMA4 in panel
 coordinates. A picture that cannot be scanned out (`dpu-scale` and the other refusals in `machdep.piano_dpu_direct_scanout`) goes the
 older way: NativeGopDisplay composes the source and cursor into the reserved splash buffer using source coordinates, then presents
 that copy through the same scaler. The left pipe takes `floor(width / 2)` pixels. The right pipe takes the remainder. The left pipe
