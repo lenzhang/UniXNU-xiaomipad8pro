@@ -1,0 +1,12 @@
+# The kernel's small work, measured (W-552)
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Upstream  teyuu5757/Surface-X2-Hackintosh, Copyright (c) 2026-2027 teyuu5757 and the Surface X2 Hackintosh contributors
+Commit    069e8fd2950f99d469ee5ac67f26ace2b77c15e0
+
+Piano file         Upstream path                  Taken
+smallwork.c        diagnostics/smallwork.c        the kinds fork and fill, the usage line and an error for no result added
+smallwork_best.c   diagnostics/smallwork_best.c   verbatim
+pages.c            diagnostics/pages.c            page size 16 KB instead of 4 KB
+build.sh, run.sh, README.md                       ours
