@@ -1,0 +1,17 @@
+{
+  "FSKit volumes (exFAT, MS-DOS)": {
+    "entry": "com.apple.filesystems.lifs",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_lifs_kext_start"]
+  },
+  "Memory file system": {
+    "entry": "com.apple.filesystems.tmpfs",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_tmpfs_start"]
+  },
+  "Audio CD file system": {
+    "entry": "com.apple.filesystems.cddafs",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_Apple_CDDA_FS_Module_Start"]
+  }
+}

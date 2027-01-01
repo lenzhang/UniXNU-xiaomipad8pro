@@ -43,6 +43,15 @@ class KeepTests(unittest.TestCase):
         self.assertLessEqual(set(SEVEN), set(KEEP))
         self.assertFalse([name for name in KEEP if 'endpointsecurity' in name.lower()])
 
+    def test_every_file_system_of_apples_collection_is_kept_or_has_a_reason(self):
+        # com.apple.filesystems.* of the 27.3.1 mac17j collection (26C91). Its table and the reasons: tooling/kc/README.md.
+        apple = {f'com.apple.filesystems.{name}' for name in (
+            'acfs', 'acfsctl', 'apfs', 'autofs', 'cd9660', 'cddafs', 'hfs.kext', 'lifs', 'nfs', 'smbfs', 'tmpfs', 'udf', 'webdav')}
+        left_out = {'com.apple.filesystems.acfs', 'com.apple.filesystems.acfsctl'}
+        self.assertEqual(apple - set(KEEP), left_out)
+        readme = (TOOLS / 'README.md').read_text()
+        self.assertEqual([name for name in sorted(left_out) if f'`{name.rsplit(".", 1)[1]}`' not in readme], [])
+
     def test_the_former_list_links_none_of_them(self):
         kc = self.link(BEFORE)
         self.assertFalse(kc.entries.keys() & {*SEVEN, PPP})

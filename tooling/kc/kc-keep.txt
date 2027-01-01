@@ -25,6 +25,9 @@ com.apple.driver.AppleGameControllerPersonality
 com.apple.filesystems.cd9660
 com.apple.filesystems.udf
 com.apple.filesystems.webdav
+com.apple.filesystems.lifs
+com.apple.filesystems.tmpfs
+com.apple.filesystems.cddafs
 com.apple.nke.l2tp
 com.apple.nke.pppoe
 com.apple.driver.usb.realtek8153patcher
