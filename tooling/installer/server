@@ -14,13 +14,13 @@ mark() {
 }
 while IFS=' ' read -r token command; do
     case "$token" in
-        I[0-9]*)
-            mark
-            printf '\nBEGIN %s\n' "$token"
-            /bin/sh -c "$command"
-            result=$?
-            mark
-            printf '\nEND %s %s\n' "$token" "$result"
-            ;;
+        I[0-9]*) mark ;;
+        L[0-9]*) ;;   # only reads, the log for one: the page stays, and what runs on the tablet goes on
+        *) continue ;;
     esac
+    printf '\nBEGIN %s\n' "$token"
+    /bin/sh -c "$command"
+    result=$?
+    case "$token" in I*) mark ;; esac
+    printf '\nEND %s %s\n' "$token" "$result"
 done

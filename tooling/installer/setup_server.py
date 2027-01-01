@@ -24,6 +24,7 @@ import feedback
 from network import Network, parse_version
 from progress import NOMINAL_BYTES, STATUS, STEPS, Progress, nominal_rate
 import tablet
+import tablet_log
 from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, log_line, note, plan, shares, unrecognised
 
 sys.path.insert(0, str(REPO / 'tooling/userland/account-setup'))
@@ -192,6 +193,17 @@ class Server(tablet.Events, Network):
                 self.history.append(message)
             else:
                 self.history[-1] = message
+        if message['screen'] != 'progress':   # record() keeps those
+            with contextlib.suppress(Exception):
+                self.keep(self.log_file(False))
+
+    def keep(self, text):
+        """The log as it is now, for installer-log: a computer may ask at any page."""
+        shell = self.options.get('shell')
+        place = shell.path(tablet_log.LOG) if shell else Path(tablet_log.LOG)
+        staged = place.with_name(place.name + '.tmp')
+        staged.write_bytes(text)
+        staged.replace(place)
 
     def current(self):
         return self.history[-1] if self.history else None
@@ -634,7 +646,10 @@ class Server(tablet.Events, Network):
             return
         try:
             if not self.over.is_set() and self.installer is not None:
-                self.installer.record(self.log_file(True))
+                text = self.log_file(True)
+                with contextlib.suppress(OSError):
+                    self.keep(text)
+                self.installer.record(text)
         except Exception:
             pass
         finally:
@@ -675,6 +690,7 @@ class Server(tablet.Events, Network):
                 return
             self.progress = self.new_progress()
             self.show_progress()
+            self.report(self.touch_report())
             with contextlib.redirect_stdout(self.log):
                 options = dict(self.options, events=self)
                 options['layout'] = self.layout
@@ -748,7 +764,15 @@ class Server(tablet.Events, Network):
         except Exception as fault:
             return f'KERNEL not read: {fault}'
 
+    def touch_report(self):
+        """The touch screen's lines: somebody who got here with the keys may not say that it does not work."""
+        try:
+            return tablet_log.touch(self.probe.path, self.probe.channel.run('dmesg', timeout=20, quiet=True))
+        except Exception as fault:
+            return f'TOUCH not read: {fault}'
+
     def fail(self, step, error):
+        self.report(self.touch_report())
         self.report(self.kernel_report())   # before the error, which stays the end of the log the screen shows
         self.report('ERROR ' + ''.join(traceback.format_exception(error)))
         self.report(stopped_by(step, error))

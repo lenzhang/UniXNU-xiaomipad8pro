@@ -180,6 +180,16 @@ class Stock:
                 last_error = error
         raise last_error
 
+    def other(self, partition):
+        """The same partition of the slot that root() did not take; None where there is none or it does not mount."""
+        for actual, runs in self._candidates(partition):
+            if actual != self.resolved.get(partition):
+                try:
+                    return self.mounted.get(actual) or self._mount_one(actual, runs)
+                except RuntimeError:
+                    return None
+        return None
+
     def close(self):
         self.resolved.clear()
         for partition in reversed(list(self.mounted)):

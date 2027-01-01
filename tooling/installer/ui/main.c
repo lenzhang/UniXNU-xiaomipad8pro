@@ -7,7 +7,8 @@
  *
  * Without --headless it draws on /dev/fb0 and reads touch from evdev. With --headless it renders
  * into memory and also takes test lines on stdin: {"tap":[x,y]}, {"press":[x,y]}, {"move":[x,y]}, {"release":1},
- * {"tap":"label"}, {"press":"label"}, {"key":"text"}, {"keycode":N},
+ * {"tap":"label"}, {"press":"label"}, {"key":"text"}, {"keycode":N}, {"touch":[[type,code,value],...],"ms":N} (the events of a touch
+ * device whose ranges are the screen's pixels, and the time after them), {"touch_device":0|1}, {"touch_fault":N},
  * {"wait":ms} and {"shot":"file.ppm"}, points in pixels; time then advances only through them. */
 #include <errno.h>
 #include <fcntl.h>
@@ -39,8 +40,11 @@ static int headless;
 static uint32_t fake_ms;
 static lv_display_t *disp;
 static uint8_t *shot_buf;
-static lv_point_t ptr_pt;
-static int ptr_down;
+static touch_state_t touch;
+static touch_watch_t watch;
+static int touch_present, touch_fault;
+static uint32_t tablet_keys; /* presses of the tablet's own keys */
+static lv_indev_t *touch_indev;
 static uint32_t key_q[512];
 static int key_head, key_tail, key_pressed;
 static uint32_t key_cur;
@@ -99,10 +103,95 @@ static void mouse_sync_cursor(void)
 
 static void advance(uint32_t ms)
 {
-    for (uint32_t t = 0; t < ms; t += 10) {
-        fake_ms += 10;
+    for (uint32_t t = 0, step; t < ms; t += step) {
+        step = ms - t < 10 ? ms - t : 10;
+        fake_ms += step;
         lv_timer_handler();
     }
+}
+
+/* ---- the touch screen ---- */
+
+#ifdef PIANO_UI_DEVICE
+static void touch_drain(void);
+#else
+static void touch_drain(void)
+{
+}
+#endif
+
+static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    touch_point_t at;
+    int pressed, more;
+    (void)indev;
+    touch_drain();
+    touch_pull(&touch, &at, &pressed, &more);
+    data->point.x = at.x;
+    data->point.y = at.y;
+    data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    data->continue_reading = more;
+}
+
+int ui_touch_is(const lv_indev_t *indev)
+{
+    return indev && indev == touch_indev;
+}
+
+uint32_t ui_touch_contacts(void)
+{
+    touch_drain();
+    return touch.contacts;
+}
+
+uint32_t ui_touch_held(const lv_area_t *a, uint32_t after, int *down)
+{
+    touch_drain(); /* what happened while a page was drawn comes before what the clock says */
+    touch_state_t turned = touch;
+    for (int i = 0; i < TOUCH_SLOTS; i++) { /* LVGL turns the pointer by itself */
+        lv_point_t p = { turned.contact[i].from.x, turned.contact[i].from.y };
+        lv_display_rotate_point(disp, &p);
+        turned.contact[i].from.x = p.x;
+        turned.contact[i].from.y = p.y;
+    }
+    return touch_held(&turned, a->x1, a->y1, a->x2, a->y2, after, tick_ms(), down);
+}
+
+static void touch_watch_tick(lv_timer_t *timer)
+{
+    static int shown;
+    (void)timer;
+    int notice = touch_watch(&watch, tick_ms(), touch_present, touch.contacts, tablet_keys, ui_asks(), touch_fault);
+    if (notice == shown)
+        return;
+    shown = notice;
+    fprintf(stderr, "touch notice %d\n", notice);
+    ui_touch_notice(notice);
+}
+
+static void touch_init(void)
+{
+    touch_indev = lv_indev_create();
+    lv_indev_set_type(touch_indev, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(touch_indev, touch_read);
+    lv_indev_set_display(touch_indev, disp);
+    lv_timer_create(touch_watch_tick, 500, NULL);
+}
+
+/* One finger of the headless run, as the events the device would send. */
+static void finger(const lv_point_t *at)
+{
+    static int down, id;
+    if (at && !down)
+        touch_feed(&touch, EV_ABS, ABS_MT_TRACKING_ID, id++, fake_ms);
+    if (at) {
+        touch_feed(&touch, EV_ABS, ABS_MT_POSITION_X, at->x, fake_ms);
+        touch_feed(&touch, EV_ABS, ABS_MT_POSITION_Y, at->y, fake_ms);
+    } else {
+        touch_feed(&touch, EV_ABS, ABS_MT_TRACKING_ID, -1, fake_ms);
+    }
+    touch_feed(&touch, EV_SYN, SYN_REPORT, 0, fake_ms);
+    down = at != NULL;
 }
 
 static void write_shot(const char *path)
@@ -172,29 +261,43 @@ static uint32_t parse_keycode(const cJSON *v)
 static int test_line(cJSON *j)
 {
     cJSON *v;
+    lv_point_t at;
     if ((v = cJSON_GetObjectItem(j, "press")) || (v = cJSON_GetObjectItem(j, "tap"))) {
         if (cJSON_IsString(v)) {
-            if (!ui_locate(v->valuestring, &ptr_pt)) {
+            if (!ui_locate(v->valuestring, &at)) {
                 fprintf(stderr, "no label \"%s\"\n", v->valuestring);
                 exit(3);
             }
         } else {
-            ptr_pt.x = cJSON_GetArrayItem(v, 0)->valueint;
-            ptr_pt.y = cJSON_GetArrayItem(v, 1)->valueint;
+            at.x = cJSON_GetArrayItem(v, 0)->valueint;
+            at.y = cJSON_GetArrayItem(v, 1)->valueint;
         }
-        ptr_down = 1;
+        finger(&at);
         advance(100);
         if (cJSON_GetObjectItem(j, "tap")) {
-            ptr_down = 0;
+            finger(NULL);
             advance(100);
         }
     } else if ((v = cJSON_GetObjectItem(j, "move"))) {
-        ptr_pt.x = cJSON_GetArrayItem(v, 0)->valueint;
-        ptr_pt.y = cJSON_GetArrayItem(v, 1)->valueint;
+        at.x = cJSON_GetArrayItem(v, 0)->valueint;
+        at.y = cJSON_GetArrayItem(v, 1)->valueint;
+        finger(&at);
         advance(100);
     } else if (cJSON_GetObjectItem(j, "release")) {
-        ptr_down = 0;
+        finger(NULL);
         advance(100);
+    } else if (cJSON_IsArray(v = cJSON_GetObjectItem(j, "touch"))) {
+        cJSON *e, *ms = cJSON_GetObjectItem(j, "ms");
+        cJSON_ArrayForEach(e, v) if (cJSON_GetArraySize(e) == 3)
+            touch_feed(&touch, (uint16_t)cJSON_GetArrayItem(e, 0)->valueint, (uint16_t)cJSON_GetArrayItem(e, 1)->valueint,
+                       cJSON_GetArrayItem(e, 2)->valueint, fake_ms);
+        advance(ms ? (uint32_t)ms->valueint : 0);
+    } else if ((v = cJSON_GetObjectItem(j, "touch_device"))) {
+        touch_present = v->valueint;
+        if (!touch_present)
+            touch_gone(&touch);
+    } else if ((v = cJSON_GetObjectItem(j, "touch_fault"))) {
+        touch_fault = v->valueint;
     } else if ((v = cJSON_GetObjectItem(j, "key")) && cJSON_IsString(v)) {
         for (const unsigned char *p = (const unsigned char *)v->valuestring; *p; p++) {
             if (*p == '\b' || *p == 0x7f)
@@ -226,6 +329,7 @@ static int test_line(cJSON *j)
         uint16_t code = (uint16_t)cJSON_GetArrayItem(v, 0)->valueint;
         int32_t val = cJSON_GetArrayItem(v, 1)->valueint;
         btn_feed_key(&headless_btn_st, code, val, LV_KEY_PREV, LV_KEY_NEXT, LV_KEY_ENTER);
+        tablet_keys += val == 1;
         advance(80);
     } else if ((v = cJSON_GetObjectItem(j, "rel")) && cJSON_IsArray(v) && cJSON_GetArraySize(v) == 2) {
         mouse_pos_move(&mouse_pos, REL_X, cJSON_GetArrayItem(v, 0)->valueint);
@@ -265,13 +369,6 @@ static void headless_flush(lv_display_t *d, const lv_area_t *a, uint8_t *px)
     (void)a;
     (void)px;
     lv_display_flush_ready(d);
-}
-
-static void headless_read(lv_indev_t *indev, lv_indev_data_t *data)
-{
-    (void)indev;
-    data->point = ptr_pt;
-    data->state = ptr_down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 
 static void headless_key_read(lv_indev_t *indev, lv_indev_data_t *data)
@@ -323,56 +420,127 @@ static void headless_mouse_read(lv_indev_t *indev, lv_indev_data_t *data)
 }
 
 #ifdef PIANO_UI_DEVICE
+/* The touch screen's input device. piano-thp-live makes it, and it goes away with that program: with the display's start, a read error of the
+ * controller, a controller loaded again (touch.py). So the device is looked for again whenever there is none, for as long as this runs.
+ * lv_evdev would not do: it takes one device and knows one finger. */
+static struct {
+    int fd;
+    uint32_t came, before; /* when, and the fingers so far */
+} touch_dev = { .fd = -1 };
+
+#define TOUCH_STATE "/run/piano/touch-state" /* touch.py's finding: "T<n> ..." or "ok" */
+
 /* PIANO_UI_TOUCH takes "swap", "flipx" and "flipy" for a touch frame that does not match the
  * panel's scan frame; the shipped kernel already reports in the scan frame. */
-static void touch_setup(lv_indev_t *indev, const struct input_absinfo *ax, const struct input_absinfo *ay)
+static void touch_setup(const struct input_absinfo *ax, const struct input_absinfo *ay)
 {
     int x0 = ax->minimum, x1 = ax->maximum, y0 = ay->minimum, y1 = ay->maximum;
     const char *t = getenv("PIANO_UI_TOUCH");
-    if (t) {
-        if (strstr(t, "swap")) {
-            lv_evdev_set_swap_axes(indev, true);
-            int a = x0, b = x1;
-            x0 = y0, x1 = y1, y0 = a, y1 = b;
-        }
-        if (strstr(t, "flipx")) {
-            int a = x0;
-            x0 = x1, x1 = a;
-        }
-        if (strstr(t, "flipy")) {
-            int a = y0;
-            y0 = y1, y1 = a;
-        }
+    touch.swap = t && strstr(t, "swap");
+    if (touch.swap) {
+        int a = x0, b = x1;
+        x0 = y0, x1 = y1, y0 = a, y1 = b;
     }
-    /* piano-thp-live publishes ABS_MT_POSITION_X/Y without ABS_X/Y, so lv_evdev starts at 0..0. */
-    lv_evdev_set_calibration(indev, x0, y0, x1, y1);
+    if (t && strstr(t, "flipx")) {
+        int a = x0;
+        x0 = x1, x1 = a;
+    }
+    if (t && strstr(t, "flipy")) {
+        int a = y0;
+        y0 = y1, y1 = a;
+    }
+    touch_range(&touch, x0, x1, y0, y1, lv_display_get_original_horizontal_resolution(disp),
+                lv_display_get_original_vertical_resolution(disp));
 }
 
-/* The touch controller's module may load after the installer starts: look once a second. */
+static void touch_drop(void)
+{
+    fprintf(stderr, "touch gone after %u ms, %u fingers\n", tick_ms() - touch_dev.came, touch.contacts - touch_dev.before);
+    close(touch_dev.fd);
+    touch_dev.fd = -1;
+    touch_present = 0;
+    touch_gone(&touch);
+}
+
+/* The kernel dropped events because this read too late: the slots as they are now. */
+static void touch_resync(uint32_t now)
+{
+    static const uint16_t CODES[] = { ABS_MT_TRACKING_ID, ABS_MT_POSITION_X, ABS_MT_POSITION_Y };
+    for (size_t c = 0; c < sizeof CODES / sizeof CODES[0]; c++) {
+        struct { uint32_t code; int32_t values[TOUCH_SLOTS]; } slots = { .code = CODES[c] };
+        if (ioctl(touch_dev.fd, EVIOCGMTSLOTS(sizeof slots), &slots) < 0)
+            return;
+        for (int i = 0; i < TOUCH_SLOTS; i++) {
+            touch_feed(&touch, EV_ABS, ABS_MT_SLOT, i, now);
+            touch_feed(&touch, EV_ABS, CODES[c], slots.values[i], now);
+        }
+    }
+    struct input_absinfo slot = { 0 };
+    ioctl(touch_dev.fd, EVIOCGABS(ABS_MT_SLOT), &slot);
+    touch_feed(&touch, EV_ABS, ABS_MT_SLOT, slot.value, now);
+    touch_feed(&touch, EV_SYN, SYN_REPORT, 0, now);
+}
+
+static void touch_drain(void)
+{
+    static int dropped;
+    struct input_event ev;
+    ssize_t n = -1;
+    if (touch_dev.fd < 0)
+        return;
+    while ((n = read(touch_dev.fd, &ev, sizeof ev)) == (ssize_t)sizeof ev) {
+        uint32_t now = (uint32_t)(ev.input_event_sec * 1000 + ev.input_event_usec / 1000);
+        if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+            dropped = 1;
+        } else if (!dropped) {
+            touch_feed(&touch, ev.type, ev.code, ev.value, now);
+        } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+            dropped = 0;
+            touch_resync(now);
+        }
+    }
+    if (n < 0 && errno != EAGAIN && errno != EINTR) {
+        dropped = 0;
+        touch_drop();
+    }
+}
+
 static void touch_scan(lv_timer_t *timer)
 {
-    for (int i = 0; i < 32; i++) {
-        char path[32];
+    (void)timer;
+    char path[32], state[8] = "";
+    int fd = open(TOUCH_STATE, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (read(fd, state, sizeof state - 1) < 0)
+            state[0] = 0;
+        close(fd);
+    }
+    touch_fault = state[0] == 'T' ? atoi(state + 1) : 0;
+    touch_drain();
+    for (int i = 0; i < 32 && touch_dev.fd < 0; i++) {
         snprintf(path, sizeof path, "/dev/input/event%d", i);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0)
             continue;
-        unsigned long abs[(ABS_MAX + 1) / (8 * sizeof(long)) + 1] = { 0 };
+        unsigned long abs[EV_LONGS(ABS_MAX)] = { 0 }, props[EV_LONGS(INPUT_PROP_MAX)] = { 0 };
         struct input_absinfo ax, ay;
-        int ok = ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs), abs) >= 0 &&
-                 (abs[ABS_MT_POSITION_X / (8 * sizeof(long))] >> (ABS_MT_POSITION_X % (8 * sizeof(long))) & 1) &&
-                 ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) == 0 && ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) == 0;
-        close(fd);
-        if (!ok)
+        int clock = CLOCK_MONOTONIC;
+        /* INPUT_PROP_DIRECT: the keyboard cover's touchpad has fingers too, but no place on the screen. */
+        int ok = ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs), abs) >= 0 && EV_TEST_BIT(abs, ABS_MT_POSITION_X) &&
+                 ioctl(fd, EVIOCGPROP(sizeof props), props) >= 0 && EV_TEST_BIT(props, INPUT_PROP_DIRECT) &&
+                 ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) == 0 && ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) == 0 &&
+                 ioctl(fd, EVIOCSCLOCKID, &clock) == 0;
+        if (!ok) {
+            close(fd);
             continue;
-        lv_indev_t *indev = lv_evdev_create(LV_INDEV_TYPE_POINTER, path);
-        if (!indev)
-            continue;
-        lv_indev_set_display(indev, disp);
-        touch_setup(indev, &ax, &ay);
+        }
+        touch_dev.fd = fd;
+        touch_dev.came = tick_ms();
+        touch_dev.before = touch.contacts;
+        touch_present = 1;
+        touch_setup(&ax, &ay);
+        touch_resync(tick_ms());
         fprintf(stderr, "touch %s %d..%d x %d..%d\n", path, ax.minimum, ax.maximum, ay.minimum, ay.maximum);
-        lv_timer_delete(timer);
-        return;
     }
 }
 
@@ -638,8 +806,10 @@ static void btn_read(lv_indev_t *indev, lv_indev_data_t *data)
     }
     struct input_event ev;
     while (read(d->fd, &ev, sizeof ev) == (ssize_t)sizeof ev) {
-        if (ev.type == EV_KEY)
+        if (ev.type == EV_KEY) {
             btn_feed_key(&d->st, ev.code, ev.value, LV_KEY_PREV, LV_KEY_NEXT, LV_KEY_ENTER);
+            tablet_keys += ev.value == 1;
+        }
     }
     uint32_t k = 0;
     int pressed = 0, more = 0;
@@ -812,7 +982,8 @@ static void device_init(void)
     if (r)
         rot = (lv_display_rotation_t)((atoi(r) / 90) & 3);
     lv_display_set_rotation(disp, rot);
-    lv_timer_ready(lv_timer_create(touch_scan, 1000, NULL));
+    touch_init();
+    lv_timer_ready(lv_timer_create(touch_scan, 500, NULL));
     lv_timer_ready(lv_timer_create(kbd_scan, 1000, NULL));
     lv_timer_ready(lv_timer_create(btn_scan, 1000, NULL));
     lv_timer_ready(lv_timer_create(mouse_scan, 1000, NULL));
@@ -830,10 +1001,9 @@ static void headless_init(void)
     shot_buf = malloc(size);
     lv_display_set_buffers(disp, shot_buf, NULL, size, LV_DISPLAY_RENDER_MODE_DIRECT);
     lv_display_set_flush_cb(disp, headless_flush);
-    lv_indev_t *p = lv_indev_create();
-    lv_indev_set_type(p, LV_INDEV_TYPE_POINTER);
-    lv_indev_set_read_cb(p, headless_read);
-    lv_indev_set_display(p, disp);
+    touch_range(&touch, 0, SCREEN_W - 1, 0, SCREEN_H - 1, SCREEN_W, SCREEN_H);
+    touch_present = 1;
+    touch_init();
     headless_kbd = lv_indev_create();
     lv_indev_set_type(headless_kbd, LV_INDEV_TYPE_KEYPAD);
     lv_indev_set_read_cb(headless_kbd, headless_key_read);

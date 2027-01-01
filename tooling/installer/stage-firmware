@@ -104,13 +104,17 @@ def stage(shell, reader):
             for name, own in wanted.items():
                 if (place / own).is_file():
                     continue
-                if not (source / name).is_file():
+                found = source / name
+                # The touch controller's and the keyboard's are one file each, and either slot's does.
+                if not found.is_file() and partition == 'odm_a' and (other := reader.other(partition)):
+                    found = other / folder / name
+                if not found.is_file():
                     if name not in OPTIONAL:
                         missing.append(f'{partition}:{folder}/{name}')
                     continue
                 place.mkdir(parents=True, exist_ok=True)
                 part = place / (own + '.part')
-                shutil.copyfile(source / name, part)
+                shutil.copyfile(found, part)
                 part.replace(place / own)
         except (OSError, ValueError, RuntimeError) as error:
             missing.append(f'{partition}:{folder} ({error})')

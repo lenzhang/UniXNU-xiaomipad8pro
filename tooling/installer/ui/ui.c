@@ -75,7 +75,8 @@ enum {
     S_ETA_LESS, S_PROGRESS_USB_OK, S_PROGRESS_USB_LOW, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
     S_REBOOT_CHARGE_ANDROID, S_REBOOT_HYPEROS, S_REBOOT_MENU, S_START_MENU, S_REPAIR, S_REBOOT_IN, S_UNMARKED, S_INACTIVE, S_SLOT_B, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
     S_ERR_HELP_LOG, S_ERR_HELP, S_VIEW_LOG, S_HIDE_LOG, S_FEEDBACK, S_FEEDBACK_HELP,
-    S_FEEDBACK_SENDING, S_FEEDBACK_SENT, S_FEEDBACK_FAILED, S_RETRY, S_STOPPED_TITLE, S_FEEDBACK_WIFI, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_USB, S_HOST_BUSY_NOTE, S_COUNT
+    S_FEEDBACK_SENDING, S_FEEDBACK_SENT, S_FEEDBACK_FAILED, S_RETRY, S_STOPPED_TITLE, S_FEEDBACK_WIFI, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_USB, S_HOST_BUSY_NOTE,
+    S_NO_TOUCH, S_COUNT
 };
 
 static const char *const STR[S_COUNT][2] = {
@@ -252,6 +253,8 @@ static const char *const STR[S_COUNT][2] = {
                           "Do NOT unplug the USB cable, power off, or restart" },
     [S_HOST_BUSY_NOTE] = { "电脑正通过 USB 操作这台平板，请在电脑上查看进度，完成后会自动继续。",
                            "The computer is operating this tablet over USB. Follow progress on the computer until it finishes." },
+    [S_NO_TOUCH] = { "触摸没有反应？音量键移动，电源键确定（开始安装时按住 2 秒），也可插 USB 鼠标 · T%d",
+                     "No touch? Volume keys move, the power key selects (hold it 2 s to start), a USB mouse works too · T%d" },
 };
 
 struct name { const char *id, *zh, *en; };
@@ -488,10 +491,33 @@ static void draw_qr(lv_event_t *e)
     }
 }
 
+static int notice_number;
+static lv_obj_t *notice;
+
+static void draw_notice(void)
+{
+    char a[256];
+    if (notice)
+        lv_obj_delete(notice);
+    notice = NULL;
+    if (!notice_number)
+        return;
+    snprintf(a, sizeof a, T(S_NO_TOUCH), notice_number);
+    notice = text(root, a, F44, C_AMBER, 0);
+    lv_obj_align(notice, LV_ALIGN_TOP_RIGHT, -M, 38);
+}
+
+void ui_touch_notice(int number)
+{
+    notice_number = number;
+    draw_notice();
+}
+
 static void frame(int follow)
 {
     lv_obj_t *l = text(root, T(S_HEADER), F44, C_MUTED, 0);
     lv_obj_set_pos(l, M, 38);
+    draw_notice();
     box(root, 0, 138, W, 2, C_BDR, -1, 0, 0);
     l = text(root, T(S_FOOTER), follow ? F44 : F36, C_MUTED, 0);
     lv_obj_align(l, LV_ALIGN_BOTTOM_LEFT, M, follow ? -48 : -46);
@@ -536,10 +562,14 @@ static lv_obj_t *ta, *proxy_ta, *kb, *focused_field, *size_ta;
 static lv_obj_t *username, *password, *repeat_password;
 static int countdown, err_log_shown;
 static lv_timer_t *done_timer, *progress_timer;
-static uint32_t hold_start;
+/* The hold of a key or the mouse. Fingers are main.c's: of those on the glass, only one that came down on this button, and after HOLD_AFTER
+ * others (before this page, or with another text on it), counts, and it counts until it lifts. */
+static uint32_t hold_start, hold_after;
 static int hold_fired;
 static lv_indev_t *hold_indev;
 static lv_obj_t *hold_fill, *hold_label;
+#define HOLD_MS 2000
+#define HOLD_MARGIN 24
 
 static void redraw(void);
 
@@ -1752,21 +1782,33 @@ static int indev_alive(lv_indev_t *target)
     return 0;
 }
 
+static void hold_reset(void)
+{
+    hold_start = 0;
+    hold_indev = NULL;
+    hold_after = ui_touch_contacts();
+}
+
 static void hold_tick(lv_timer_t *t)
 {
     (void)t;
-    if (!hold_fill || hold_fired || !hold_start)
+    if (!hold_fill || hold_fired)
         return;
-    if (!hold_indev || !indev_alive(hold_indev)) {
+    lv_obj_t *hold = lv_obj_get_parent(hold_fill);
+    lv_area_t a;
+    int down;
+    lv_obj_get_coords(hold, &a);
+    lv_area_increase(&a, PX(HOLD_MARGIN), PX(HOLD_MARGIN));
+    uint32_t e = ui_touch_held(&a, hold_after, &down);
+    if (hold_start && (!hold_indev || !indev_alive(hold_indev) || lv_indev_get_state(hold_indev) != LV_INDEV_STATE_PRESSED))
         hold_start = 0;
-        hold_indev = NULL;
-        lv_obj_set_width(hold_fill, 0);
-        return;
+    if (hold_start) {
+        e = lv_tick_elaps(hold_start);
+        down = 1;
     }
-    uint32_t e = lv_tick_elaps(hold_start);
-    int32_t full = UNITS(lv_obj_get_width(lv_obj_get_parent(hold_fill)));
-    lv_obj_set_width(hold_fill, (int32_t)((int64_t)full * (e > 2000 ? 2000 : e) / 2000));
-    if (e >= 2000) {
+    int32_t full = UNITS(lv_obj_get_width(hold));
+    lv_obj_set_width(hold_fill, (int32_t)((int64_t)full * (e > HOLD_MS ? HOLD_MS : e) / HOLD_MS));
+    if (e >= HOLD_MS && down) {
         hold_fired = 1;
         lv_label_set_text(hold_label, T(S_STARTING));
         send_action("confirm", NULL, NULL, NULL, NULL);
@@ -1776,7 +1818,7 @@ static void hold_tick(lv_timer_t *t)
 static void on_hold(lv_event_t *e)
 {
     lv_event_code_t c = lv_event_get_code(e);
-    if (hold_fired)
+    if (hold_fired || ui_touch_is(lv_indev_active()))
         return;
     if (c == LV_EVENT_PRESSED) {
         hold_indev = lv_indev_active();
@@ -1785,8 +1827,6 @@ static void on_hold(lv_event_t *e)
             hold_start = 1;
     } else {
         hold_start = 0;
-        hold_indev = NULL;
-        lv_obj_set_width(hold_fill, 0);
     }
 }
 
@@ -2329,9 +2369,8 @@ static void draw(const cJSON *m, int entering)
         return;
     }
     drawing = 1;
-    hold_start = 0;
-    hold_indev = NULL;
     if (entering) {
+        hold_reset();
         for (lv_indev_t *in = lv_indev_get_next(NULL); in; in = lv_indev_get_next(in))
             if (lv_indev_get_state(in) == LV_INDEV_STATE_PRESSED)
                 lv_indev_wait_release(in);
@@ -2343,7 +2382,7 @@ static void draw(const cJSON *m, int entering)
     pg_live_eta_s = pg_live_step_elapsed_s = pg_live_step_eta_s = pg_live_step_est_s = -1;
     pg_active_id[0] = pg_dl_prefix[0] = 0;
     lv_obj_clean(root);
-    hold_fill = NULL;
+    hold_fill = notice = NULL;
     ta = proxy_ta = kb = focused_field = size_ta = NULL;
     username = password = repeat_password = NULL;
     frame(!strcmp(s, "welcome") || !strcmp(s, "progress") || !strcmp(s, "done"));
@@ -2401,8 +2440,9 @@ void ui_show(cJSON *m)
             typing_proxy = 0;
         } else if (!strcmp(s, "confirm")) {
             hold_fired = 0;
-            hold_start = 0;
         }
+    } else if (!cJSON_Compare(m, cur, 1)) {
+        hold_reset(); /* the page says something else now: a hold that began before it does not confirm it */
     }
     if (!strcmp(s, "error"))
         err_log_shown = 0;
@@ -2416,6 +2456,11 @@ void ui_show(cJSON *m)
     snprintf(cur_screen, sizeof cur_screen, "%s", s);
     draw(m, entering);
     cJSON_Delete(old);
+}
+
+int ui_asks(void)
+{
+    return *cur_screen && strcmp(cur_screen, "progress") && strcmp(cur_screen, "done") && strcmp(cur_screen, "host_busy");
 }
 
 static int locate(lv_obj_t *o, const char *s, lv_point_t *pt)

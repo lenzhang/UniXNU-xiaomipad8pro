@@ -954,3 +954,36 @@ digitizer's positions itself (a tap at panel (400, 1800) under 90 degrees landed
 native positions now default to the panel's axes (`piano-touch-native-axes=0`: the rotated desktop's). What AppKit makes of touches in a
 view without its own touch handling, by design: a pan is a left-mouse drag (scrolling comes from NSScrollView's touch scrolling), a
 two-finger single tap is nothing (a two-finger double tap is smart magnify; the secondary click is the long press).
+
+### 19. The installer's touch screen (W-529, 2027-01-01, host-tested, not run on a tablet)
+
+The maintenance system does not use `PianoTouch`. The Linux port's `nt36532e-thp` hands raw frames to `piano-thp-live`, which makes the
+input device "Piano THP Touchscreen"; `tooling/installer/touch.py` keeps that program running, `ui/main.c` reads the device.
+
+**What made it dead** (read in the sources; which of them a user's tablet had is not known):
+
+| Cause | Before | Now |
+|---|---|---|
+| `piano-thp-live` ends on any stream error (two SPI errors in a row, a failed start, a failed write of the charger's state) and comes back with another event node | the page looked for a touch device once: dead until the next start, without a word | the page looks for one twice a second whenever it has none |
+| The controller is silent, or in its watchdog's state (§13) | nobody noticed | `touch.py` counts the controller's interrupts and starts the program again, at most twice until a finger is seen. Every open of the driver's node resets the controller and loads its firmware, so that start is the reload |
+| The slot's `odm` has no firmware for the panel | the driver's open failed for ever | the other slot's file is used |
+| The cover's touchpad has the same axes as the screen | could be taken for the screen | the screen is the one with `INPUT_PROP_DIRECT` |
+| A palm, one lost frame or a redraw during "hold 2 s to start" | the two seconds began again | any finger that came down on the button counts until it lifts; a contact of 300 ms or more that is back within 150 ms and 120 units is the same finger |
+
+**When the controller is loaded again** (`Signs`): no interrupt for 20 s; 135 a second or more for 5 s without a finger; or, after it had
+been at rest, 50 a second or more for 10 s without a finger. The rates are those of §13, measured under macOS. In case they differ under
+Linux, two of them check themselves: a controller whose frames turn out to be valid, and one that goes quiet again after the frames of its
+start, are left alone from then on.
+
+**What the page says**: one line on every page, with the keys as the way on and a number. T1 no controller; T2 no firmware in `odm`; T3
+the program ended three times in a row; T4 silent after two reloads; T5 frames but no finger after two reloads (T1 to T5 come from
+`touch.py` through `/run/piano/touch-state`); T6 no touch device for 15 s; T7 no finger since the start, with two presses of the tablet's
+keys or a page that has waited for 60 s (T6 and T7 are the page's own, `touch_watch` in `ui/input_map.h`).
+
+**The log**: `installer-log` in the maintenance system prints the state, `touch.log`, the firmware list, the controller's interrupts and the
+kernel's touch lines, sanitized. `install.sh` and `install.cmd` fetch it over the USB serial port (after a start, or with `--log`) with an
+`L` token of `tooling/installer/server`, which leaves the page alone; the same lines are in the installer's own log.
+
+**Tests**: `tooling/installer/ui/test-touch OUTDIR` builds the page for the host with AddressSanitizer and replays made-up fingers at 60 to
+240 Hz through its own input path (55 cases); `tooling/installer/tests/test_touch.py` runs the supervisor against a made-up controller;
+`tooling/release/test-host-install-scripts.py` fetches the log with both scripts from a made-up tablet.

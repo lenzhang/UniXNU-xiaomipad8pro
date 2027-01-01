@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Fingers on the installer's pages: build the headless front end with AddressSanitizer and give it, event by event, what the touch device
+of piano-thp-live sends for made-up fingers, with what this panel really does in between (a contact that breaks off for a frame, a palm,
+the device gone and back). Checks which actions come out, and the line about a touch screen that does not work.
+
+test-touch OUTDIR [INPUTS]"""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import random
+import subprocess
+import sys
+
+UI = Path(__file__).resolve().parent
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+SLOT, X, Y, TRACKING, BTN_TOUCH = 0x2f, 0x35, 0x36, 0x39, 0x14a
+VOLUME_DOWN, POWER = 114, 116
+NOTICE = '触摸没有反应？音量键移动，电源键确定（开始安装时按住 2 秒），也可插 USB 鼠标 · T%d'
+START = [{'action': 'confirm'}]
+
+
+class Glass:
+    """UInputTouch::report of the Linux port's piano-thp, and the kernel's input core behind it, which passes on only what has changed."""
+
+    def __init__(self, hz=120):
+        self.ms, self.ids, self.next, self.last, self.slot, self.touch = 1000 / hz, {}, 0, {}, 0, 0
+        self.lines, self.time = [], 0.0
+
+    def frame(self, fingers, repeat=1):
+        """FINGERS, {slot: (x, y)}, for REPEAT frames."""
+        for _ in range(repeat):
+            events = []
+
+            def put(slot, code, value):
+                if self.last.get((slot, code)) != value:
+                    if self.slot != slot:
+                        events.append([EV_ABS, SLOT, slot])
+                        self.slot = slot
+                    events.append([EV_ABS, code, value])
+                    self.last[slot, code] = value
+
+            for slot in sorted(set(self.ids) - set(fingers)):
+                put(slot, TRACKING, -1)
+                del self.ids[slot]
+            for slot, (x, y) in sorted(fingers.items()):
+                if slot not in self.ids:
+                    self.ids[slot] = self.next
+                    self.next += 1
+                put(slot, TRACKING, self.ids[slot])
+                put(slot, X, round(x))
+                put(slot, Y, round(y))
+            if self.touch != bool(fingers):
+                self.touch = bool(fingers)
+                events.append([EV_KEY, BTN_TOUCH, int(self.touch)])
+            if events:
+                events.append([EV_SYN, 0, 0])
+            before = int(self.time)
+            self.time += self.ms
+            self.lines.append({'touch': events, 'ms': int(self.time) - before})
+        return self
+
+    def hold(self, x, y, ms, slot=0, **others):
+        return self.frame({slot: (x, y), **others}, round(ms / self.ms))
+
+    def lift(self, ms=100):
+        return self.frame({}, max(1, round(ms / self.ms)))
+
+    def say(self, line):
+        self.lines.append(line)
+        return self
+
+
+def run(command, lines):
+    result = subprocess.run(command, input='\n'.join(json.dumps(line, ensure_ascii=False) for line in lines) + '\n', text=True, capture_output=True)
+    return result.returncode, [json.loads(line) for line in result.stdout.splitlines()], result.stderr
+
+
+def cases(samples):
+    """(name, lines, the actions wanted, what the log wants or None)."""
+    first = {}
+    for message in samples:
+        first.setdefault(message['screen'], message)
+    confirm = next(m for m in samples if m['screen'] == 'confirm' and m['mode'] == 'install')
+    x, y = 2000, 1420   # on the white button
+    corner = (1690, 1365)
+
+    for hz in (60, 120, 240):
+        for amplitude in (0, 1, 3, 10, 30):
+            noise = random.Random(f'{hz} {amplitude}')
+            glass = Glass(hz)
+            for _ in range(round(2100 / glass.ms)):
+                glass.frame({0: (x + noise.randint(-amplitude, amplitude), y + noise.randint(-amplitude, amplitude))})
+            yield f'stays, {hz} Hz, moves by {amplitude}', [confirm, *glass.lift().lines], START
+        glass = Glass(hz)
+        for at in (400, 900, 1300, 1900):   # frames without the finger that stays
+            glass.hold(x, y, at - glass.time).frame({}, 2)
+        yield f'stays, {hz} Hz, two frames lost four times', [confirm, *glass.hold(x, y, 500).lift().lines], START
+    slide = Glass()
+    for i in range(260):
+        slide.frame({0: (x + i, y - i / 20)})
+    yield 'stays and slides along the button', [confirm, *slide.lift().lines], START
+    yield 'stays on the edge', [confirm, *Glass().hold(*corner, 2100).lift().lines], START
+    palm = (400, 1700)
+    yield 'a palm lands and lifts', [confirm, *Glass().hold(x, y, 700).frame({0: (x, y), 1: palm}, 60).hold(x, y, 1000).lift().lines], START
+    yield 'a palm was there first', [confirm, *Glass().hold(*palm, 500).frame({0: palm, 1: (x, y)}, 260).lift().lines], START
+    yield 'a palm takes the slot over', [confirm, *Glass().hold(x, y, 900).frame({1: (x + 8, y)}, 150).lift().lines], START
+    ghost = Glass()
+    for i in range(20):
+        ghost.hold(x, y, 80).frame({0: (x, y), 1: (300 + 100 * i, 500)}, 2)
+    yield 'contacts come and go elsewhere', [confirm, *ghost.hold(x, y, 500).lift().lines], START
+    yield 'the same page drawn again', [confirm, *Glass().hold(x, y, 1400).say(confirm).hold(x, y, 700).lift().lines], START
+
+    yield 'lifted after 1.9 s', [confirm, *Glass().hold(x, y, 1900).lift(2000).lines], []
+    yield 'two holds of 1.5 s', [confirm, *Glass().hold(x, y, 1500).lift(300).hold(x, y, 1500).lift(2000).lines], []
+    taps = Glass()
+    for _ in range(40):
+        taps.hold(x, y, 90).lift(60)
+    yield 'taps in quick succession', [confirm, *taps.lines], []
+    yield 'a finger beside the button', [confirm, *Glass().hold(1500, y, 2500).lift().lines], []
+    yield 'a finger that slides onto it', [confirm, *Glass().hold(1500, y, 200).hold(x, y, 2500).lift().lines], []
+    yield 'a finger from the page before', [first['account'], *Glass().hold(x, y, 300).say(confirm).hold(x, y, 2500).lift().lines], []
+    other = dict(confirm, erase=['all'])
+    yield 'the page says something else', [confirm, *Glass().hold(x, y, 1400).say(other).hold(x, y, 2500).lift().lines], []
+    yield 'and a new hold on it', [confirm, *Glass().hold(x, y, 1400).say(other).lift(300).hold(x, y, 2100).lift().lines], START
+    yield 'the device goes away under the finger', [confirm, *Glass().hold(x, y, 1500).say({'touch_device': 0}).lines, {'wait': 2000}], []
+    yield 'and comes back', [confirm, *Glass().hold(x, y, 1500).say({'touch_device': 0}).lines, {'wait': 900}, {'touch_device': 1},
+                             *Glass().hold(x, y, 2100).lift().lines], START
+
+    back = (1100, 1420)
+    yield 'a tap while a page is drawn', [confirm, {'touch': [[3, TRACKING, 1], [3, X, back[0]], [3, Y, back[1]], [0, 0, 0],
+                                                            [3, TRACKING, -1], [0, 0, 0]], 'ms': 200}], [{'action': 'back'}]
+    yield 'a tap with a palm on the glass', [confirm, *Glass().hold(2900, 1900, 300).frame({0: (2900, 1900), 1: back}, 10).frame(
+        {0: (2900, 1900)}, 20).lift().lines], [{'action': 'back'}]
+
+    def notice(number):   # a tap on a text that is not on the page ends the run
+        return {'tap': NOTICE % number}
+
+    for screen, message in first.items():
+        yield f'the line on {screen}', [message, {'touch_fault': 2}, {'wait': 600}, notice(2), dict(message), notice(2)], None
+    yield 'no device', [confirm, {'touch_device': 0}, {'wait': 15600}, notice(6)], []
+    yield 'a device that keeps going', [confirm, *[{'touch_device': 0}, {'wait': 2000}, {'touch_device': 1}, {'wait': 1000}] * 6, notice(6)], []
+    yield 'keys and no finger', [first['account'], {'btn_ev': [VOLUME_DOWN, 1]}, {'btn_ev': [VOLUME_DOWN, 0]}, {'btn_ev': [VOLUME_DOWN, 1]},
+                                 {'btn_ev': [VOLUME_DOWN, 0]}, {'wait': 600}, notice(7)], []
+    yield 'nobody gets past the page', [confirm, {'wait': 60600}, notice(7)], []
+    quiet = {'say': 0}
+    yield 'no line: a device gone for 10 s', [confirm, {'touch_device': 0}, {'wait': 10000}, {'touch_device': 1}, {'wait': 20000}, quiet], []
+    yield 'no line: one press of a key', [confirm, {'btn_ev': [VOLUME_DOWN, 1]}, {'btn_ev': [VOLUME_DOWN, 0]}, {'wait': 20000}, quiet], []
+    yield 'no line: a finger was seen', [confirm, *Glass().hold(300, 300, 100).lift().lines,
+                                         *[{'btn_ev': [VOLUME_DOWN, 1]}, {'btn_ev': [VOLUME_DOWN, 0]}] * 3, {'wait': 70000}, quiet], []
+    yield 'no line while it installs', [first['progress'], {'wait': 90000}, quiet], []
+    yield 'the line goes with the first finger', [confirm, {'touch_fault': 4}, {'wait': 600}, notice(4), *Glass().hold(300, 300, 100).lift().lines,
+                                                  {'wait': 600}, dict(quiet, gone=4)], []
+
+
+def main():
+    out = Path(sys.argv[1]).resolve()
+    inputs = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else out / 'inputs'
+    env = dict(os.environ, CC='cc -fsanitize=address,undefined -fno-sanitize-recover=all -g')
+    subprocess.run([UI / 'build', '--host', '--inputs', inputs, out], check=True, env=env, stdout=subprocess.DEVNULL)
+    samples = [json.loads(line) for line in (UI / 'samples.jsonl').read_text().splitlines() if line.strip()]
+    command = [out / 'host/piano-installer-ui', '--headless', '--font', inputs / 'NotoSansCJKsc-Regular.otf']
+
+    def check(case):
+        name, lines, want = case
+        quiet = next((line for line in lines if 'say' in line), None)
+        code, got, log = run(command, [line for line in lines if line is not quiet])
+        wrong = code != 0 or (want is not None and got != want)
+        if quiet:   # the log tells every line shown: none, or taken away again
+            wrong = wrong or [line for line in log.splitlines() if 'notice' in line][-1:] not in ([], ['touch notice 0'])
+            wrong = wrong or ('gone' not in quiet and 'notice' in log)
+        return f'{name}: exit {code}, {got}, not {want}\n{log[-2000:]}' if wrong else None
+
+    every = list(cases(samples))
+    with ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
+        wrong = [fault for fault in pool.map(check, every) if fault]
+    if wrong:
+        sys.exit('\n'.join(wrong) + f'\n{len(wrong)} of {len(every)} touch cases failed')
+    print(f'{len(every)} touch cases as expected')
+
+
+if __name__ == '__main__':
+    main()
