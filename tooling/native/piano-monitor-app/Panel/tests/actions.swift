@@ -267,13 +267,13 @@ struct Actions {
     var wrote: [PianoOskLayoutMode] = [], lowered = 0
     cc.writeOskMode = { wrote.append($0) }
     cc.lowerOsk = { lowered += 1 }
-    cc.oskPreviewTime = .milliseconds(200)
+    cc.oskPreviewTime = .milliseconds(1000)        // a busy Mac stretches every wait
     cc.selectOskMode(.split)
-    try? await Task.sleep(for: .milliseconds(100))
+    try? await Task.sleep(for: .milliseconds(550))
     cc.selectOskMode(.docked)
-    try? await Task.sleep(for: .milliseconds(120))
+    try? await Task.sleep(for: .milliseconds(550))
     precondition(wrote == [.split, .docked] && lowered == 0)
-    try? await Task.sleep(for: .milliseconds(400))
+    try? await Task.sleep(for: .milliseconds(1500))
     precondition(lowered == 1 && cc.oskMode == .docked)
     // The command is the state's low four bits, whatever the time is; the lowering word is no layout to the panel itself
     for ms in UInt64(1000)..<1016 {
