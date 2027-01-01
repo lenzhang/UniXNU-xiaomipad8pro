@@ -91,8 +91,8 @@ RATES = (60, 90, 120, 144)
 CATEGORIES = ('wifi', 'bluetooth', 'input', 'display', 'audio', 'power', 'crash', 'other')
 
 # The settings window's pages: the row that says which one is shown
-PAGES = {'lock': 'touchlock.setPin', 'touch': 'settings.touch.direct', 'display': 'tile.smoothFirst', 'energy': 'telemetry.copy', 'cover': 'panel.lid.sleep',
-         'boot': 'panel.boot.fastboot', 'help': 'panel.update', 'bar': 'cust.launchAtLogin'}
+PAGES = {'display': 'tile.smoothFirst', 'touch': 'settings.touch.direct', 'lock': 'touchlock.setPin', 'energy': 'telemetry.copy', 'cover': 'panel.lid.sleep',
+         'bar': 'cust.launchAtLogin', 'boot': 'panel.boot.fastboot', 'update': 'panel.update', 'help': 'panel.report'}
 
 # place: (the place it opens from, the control that opens it, what is there once it is open)
 PLACES = {
@@ -106,8 +106,8 @@ PLACES = {
     'settings.pen': ('settings.touch', 'settings.pen.pair', 'settings.pen.cancel'),
     'settings.lit': ('panel.lit', 'tile.torchLevels', 'torch.100'),
     'boot': ('settings.boot', 'panel.boot.fastboot', 'boot.cancel'),
-    'upgrade': ('settings.help', 'panel.upgrade', 'upgrade.cancel'),
-    'changelog': ('settings.help', 'menu.showChangelog', 'changelog.window'),
+    'upgrade': ('settings.update', 'panel.upgrade', 'upgrade.cancel'),
+    'changelog': ('settings.update', 'menu.showChangelog', 'changelog.window'),
     'changelog.asked': ('upgrade', 'upgrade.news', 'changelog.upgrade'),
     'feedback': ('settings.help', 'panel.report', 'feedback.window'),
     'feedback.chosen': ('feedback', 'feedback.category.other', 'enabled:feedback.preview'),
@@ -139,6 +139,7 @@ CONTROLS = [
     toggle('tile.torch', 'panel', 'torch_ma'),
     opens('tile.torchLevels', 'panel.lit', 'torch.100', 'settings.close'),
     opens('panel.settings', 'panel', 'settings.close', 'settings.close'),
+    opens('panel.feedback', 'panel', 'feedback.window', 'close:feedback.window'),
     *[choose(f'osk.{n}', 'panel.keyboard', 'osk.LayoutMode', mode) for n, mode in OSK.items()],
     *[choose(f'rate.{hz}', 'panel.rate', 'panel_hz', str(hz), RATE) for hz in RATES],
     leaves('panel.back', 'panel.keyboard'),
@@ -147,6 +148,7 @@ CONTROLS = [
     leaves('settings.close', 'settings', 'settings.window'),
     *[opens(f'settings.tab.{page}', 'settings.touch' if page == 'bar' else 'settings.bar', row, 'settings.tab.touch' if page == 'bar' else 'settings.tab.bar')
       for page, row in PAGES.items()],
+    opens('settings.author', 'settings.bar', 'community.copyNumber', 'settings.tab.bar'),
 
     # Touch and keyboard
     choose('settings.touch.direct', 'settings.touch', 'touch_mode', '0'),
@@ -159,6 +161,8 @@ CONTROLS = [
     leaves('settings.pen.cancel', 'settings.pen', 'settings.pen.cancel', 'a pen is connected'),
 
     # Display and flashlight
+    toggle('tile.autoBrightness', 'settings.display', 'system.AutomaticBrightness'),
+    front('panel.lockSettings', 'settings.display', 'com.apple.systempreferences'),
     *[choose(f'settings.rate.{hz}', 'settings.display', 'panel_hz', str(hz), RATE) for hz in RATES],
     toggle('tile.autoRotate.row', 'settings.display', 'rotated.Locked'),
     toggle('tile.smoothFirst', 'settings.display', 'smooth'),
@@ -166,25 +170,22 @@ CONTROLS = [
     *[choose(f'torch.{ma}', 'settings.lit', 'torch_ma', str(ma)) for ma in (100, 200, 400)],
 
     # Battery and speed
+    toggle('tile.chargeLimit', 'settings.energy', 'system.ChargeLimit'),
+    toggle('tile.deepSleep', 'settings.energy', 'system.AutoDeepSleepOnDisplayOff'),
     copies('telemetry.copy', 'settings.energy', 'diagnostics'),
-    opens('settings.toCover', 'settings.energy', 'panel.lid.sleep', 'settings.tab.energy'),
 
     # Cover and power key
     choose('panel.lid.sleep', 'settings.cover', 'system.LidCloseOnBattery', 'sleep'),
     choose('panel.lid.displayOff', 'settings.cover', 'system.LidCloseOnBattery', 'displayOff'),
     choose('panel.key.displayOff', 'settings.cover', 'system.PowerKeyShortPress', 'displayOff'),
     choose('panel.key.sleep', 'settings.cover', 'system.PowerKeyShortPress', 'sleep'),
-    toggle('tile.chargeLimit', 'settings.cover', 'system.ChargeLimit'),
-    toggle('tile.deepSleep', 'settings.cover', 'system.AutoDeepSleepOnDisplayOff'),
-    toggle('tile.autoBrightness', 'settings.cover', 'system.AutomaticBrightness'),
-    front('panel.lockSettings', 'settings.cover', 'com.apple.systempreferences'),
 
     # The next start: every dialog is opened and cancelled
     opens('panel.boot.android', 'settings.boot', 'boot.cancel', 'boot.cancel', 'HyperOS is not installed'),
     opens('panel.boot.ubuntu', 'settings.boot', 'boot.cancel', 'boot.cancel', 'Ubuntu is not installed'),
     opens('panel.boot.macos', 'settings.boot', 'boot.cancel', 'boot.cancel'),
     opens('panel.boot.fastboot', 'settings.boot', 'boot.cancel', 'boot.cancel'),
-    opens('panel.upgrade', 'settings.help', 'upgrade.cancel', 'upgrade.cancel'),
+    opens('panel.upgrade', 'settings.update', 'upgrade.cancel', 'upgrade.cancel'),
     leaves('boot.cancel', 'boot'),
     leaves('upgrade.cancel', 'upgrade'),
     toggle('upgrade.keepShared', 'upgrade', 'value:upgrade.keepShared'),
@@ -198,16 +199,16 @@ CONTROLS = [
     skip('stageFailed.cancel', 'shown only when the download of an upgrade failed'),
     skip('message.ok', 'shown only when an action was refused'),
 
-    # Updates and help
-    updates('panel.update', 'settings.help'),
-    opens('menu.showChangelog', 'settings.help', 'changelog.window', 'close:changelog.window'),
+    # Updates; help and about
+    updates('panel.update', 'settings.update'),
+    opens('menu.showChangelog', 'settings.update', 'changelog.window', 'close:changelog.window'),
     leaves('changelog.close', 'changelog', 'changelog.window'),
     front('changelog.releases', 'changelog'),
     opens('panel.report', 'settings.help', 'feedback.window', 'close:feedback.window'),
     opens('panel.guide', 'settings.help', 'guide.window', 'close:guide.window'),
     copies('community.copyNumber', 'settings.help', 'number'),
-    copies('packs.metal', 'settings.help', 'metal'),
-    copies('packs.inference', 'settings.help', 'inference'),
+    copies('packs.metal', 'settings.update', 'metal'),
+    copies('packs.inference', 'settings.update', 'inference'),
     front('about.project', 'settings.help'),
     front('about.notices', 'settings.help'),
 
@@ -562,7 +563,7 @@ class Run:
                     self.leave(back)
                     return 'leads to the new version'
             if 'panel.update' not in self.nodes:
-                self.goto('settings.help')
+                self.goto('settings.update')
             now = self.nodes['panel.update'].get('label')
             seen.append(now)
             if self.get(c.value) != before:

@@ -273,7 +273,7 @@ class FakePad:
         self.popover = self.dialog = self.recorded = None
         self.pairing = False
         self.quit_app = self.chosen = False
-        self.open, self.page = {}, 'touchlock'   # window: page; the settings window's last one
+        self.open, self.page = {}, 'settings.display'   # window: page; the settings window's last one
         self.typed, self.pin, self.drawn, self.clip, self.lock_log = {}, '', 0, ('other', 'sum-of-other'), []
         self.saved = self.clip
         self.pressed, self.lit_for, self.named_at, self.written, self.closed = set(), 0, 0.0, [], []
@@ -435,14 +435,14 @@ class FakePad:
             self.popover = {'tile.keyboard': 'panel.keyboard', 'tile.rate': 'panel.rate'}.get(id, 'panel')
         elif id in self.TABS:
             self.settings(self.TABS[id])
-        elif id in ('panel.settings', 'panel.status', 'tile.torchLevels', 'settings.toCover', 'guide.lockSettings'):
-            self.settings({'panel.settings': self.page, 'panel.status': 'settings.energy', 'tile.torchLevels': 'settings.display', 'settings.toCover': 'settings.cover',
+        elif id in ('panel.settings', 'panel.status', 'tile.torchLevels', 'settings.author', 'guide.lockSettings'):
+            self.settings({'panel.settings': self.page, 'panel.status': 'settings.energy', 'tile.torchLevels': 'settings.display', 'settings.author': 'settings.help',
                            'guide.lockSettings': 'touchlock'}[id])
         elif id == 'settings.close':
             del self.open['settings']
         elif id == 'panel.guide':
             self.window('guide', 'guide')
-        elif id == 'panel.report':
+        elif id in ('panel.report', 'panel.feedback'):
             self.window('feedback', 'feedback')
         elif id == 'menu.showChangelog':
             self.window('changelog', 'changelog')
