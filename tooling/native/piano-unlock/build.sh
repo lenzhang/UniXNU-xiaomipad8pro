@@ -40,6 +40,7 @@ INPUT_STAMP="$(
     printf 'sdk=%s\n' "$SDK"
     /usr/bin/shasum -a 256 \
       "$SRC_DIR/build.sh" \
+      "$SRC_DIR/LockCover.h" \
       "$SRC_DIR/PianoUnlockClient.h" \
       "$SRC_DIR/PianoUnlockCore.h" \
       "$SRC_DIR/PianoUnlockPage.h" \
@@ -108,6 +109,7 @@ xcrun --sdk macosx clang++ "${CXX_FLAGS[@]}" \
   -framework OpenDirectory \
   -framework Security \
   -framework IOKit \
+  -framework QuartzCore \
   -o "$OUT_DIR/piano-unlock-ctl"
 
 # 2. Build piano-unlockd (arm64e)
@@ -179,7 +181,19 @@ xcrun swiftc \
 install -m 0644 "$SRC_DIR/Plugin/Info.plist" "$BUNDLE_DIR/Contents/Info.plist"
 
 # 4. Ad-hoc sign & verify strict seals (stage.py reads CDHashes from staged Mach-Os)
-codesign --force --sign - --identifier com.unixnu.piano.unlock-ctl --pagesize 4096 "$OUT_DIR/piano-unlock-ctl" 2>/dev/null
+# piano-unlock-ctl: the window space above the lock screen (LockCover.h), as PianoTouchKeyboard has it. AMFI runs such a file only when its
+# CDHash is in the trust cache: the tablet does, a stock Mac does not.
+cat > "$WORK/ctl.entitlements" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.private.SkyLight.accessibility.ui</key>
+  <true/>
+</dict>
+</plist>
+EOF
+codesign --force --sign - --identifier com.unixnu.piano.unlock-ctl --pagesize 4096 --entitlements "$WORK/ctl.entitlements" "$OUT_DIR/piano-unlock-ctl" 2>/dev/null
 codesign --force --sign - --identifier com.unixnu.piano.unlockd --pagesize 4096 "$OUT_DIR/piano-unlockd" 2>/dev/null
 codesign --force --sign - --identifier com.unixnu.piano.facecam --pagesize 4096 "$OUT_DIR/piano-facecam" 2>/dev/null
 codesign --force --sign - --identifier com.unixnu.PianoUnlock --pagesize 4096 "$BUNDLE_DIR" 2>/dev/null

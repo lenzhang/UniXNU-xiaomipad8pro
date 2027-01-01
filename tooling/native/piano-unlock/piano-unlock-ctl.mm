@@ -27,10 +27,14 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOMessage.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <os/log.h>
 
+#include <atomic>
 #include <dlfcn.h>
 #include <notify.h>
+#include <pthread.h>
 #include <readpassphrase.h>
 #include <signal.h>
 #include <termios.h>
@@ -43,11 +47,25 @@
 #include <string>
 #include <vector>
 
+#include "LockCover.h"
 #include "PianoUnlockCore.h"
 #include "PianoUnlockSystem.h"
+#include "../piano-sleepd/SleepPolicy.h"
 
 using namespace piano_unlock;
 using namespace piano_unlock_sys;
+
+// A notification that AppKit must not hold back (AquaLockGraceWatcher::listen).
+@interface PianoNotificationTarget : NSObject
+@property(copy) void (^what)(void);
+- (void)tell:(NSNotification *)notification;
+@end
+@implementation PianoNotificationTarget
+- (void)tell:(NSNotification *)notification {
+    (void)notification;
+    self.what();
+}
+@end
 
 namespace {
 
@@ -126,6 +144,7 @@ bool requireRoot(const char *cmd) {
     return true;
 }
 
+#ifndef PIANO_WATCH_HOST_TEST   // tests/watch_session_host_test.mm plays these
 bool readCurrentSessionState(bool &outOnConsole, bool &outScreenLocked) {
     outOnConsole = false;
     outScreenLocked = false;
@@ -183,6 +202,7 @@ bool readPreferNativeLockPref() {
         return exists && (val != false);
     }
 }
+#endif
 
 void writePreferNativeLockPref(bool preferNative) {
     @autoreleasepool {
@@ -195,6 +215,10 @@ void writePreferNativeLockPref(bool preferNative) {
 
 // -----------------------------------------------------------------------------
 // Event-Driven Aqua Lock Screen Grace-Period Session Watcher (zero polling!)
+//
+// At a wake (W-553) AppKit told this process 1.5 s after the window server that the display is lit, and the switch takes 1.6 s more: for
+// that long Apple's lock screen was the picture. So the display driver's own message starts the switch, and a cover, up since the display
+// was dark, is the picture until our page is there (lockCover() in PianoUnlockCore.h).
 // -----------------------------------------------------------------------------
 class AquaLockGraceWatcher {
 public:
@@ -202,6 +226,7 @@ public:
         @autoreleasepool {
             [NSApplication sharedApplication];
             [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+            (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 
             // 1. Watch Darwin notify state published by piano-unlockd (0 cost when unconfigured)
             (void)notify_register_dispatch(kNotifyStateName, &stateNotifyToken_, dispatch_get_main_queue(), ^(int tok) {
@@ -213,6 +238,7 @@ public:
                 if (!this->authdbEnabled_) {
                     this->cancelGraceTimer();
                     this->deferredUntilWake_ = false;
+                    this->updateCover();
                 }
             });
             refreshInitialAuthDbState();
@@ -226,29 +252,21 @@ public:
                 this->evaluateLockedSession("keybag_lock_status");
             });
 
-            // 3. Distributed screen lock / unlock notifications
-            NSDistributedNotificationCenter *dnc = [NSDistributedNotificationCenter defaultCenter];
-            [dnc addObserverForName:@"com.apple.screenIsLocked"
-                             object:nil
-                              queue:[NSOperationQueue mainQueue]
-                         usingBlock:^(NSNotification * _Nonnull) {
-                this->onScreenLocked();
-            }];
-            [dnc addObserverForName:@"com.apple.screenIsUnlocked"
-                             object:nil
-                              queue:[NSOperationQueue mainQueue]
-                         usingBlock:^(NSNotification * _Nonnull) {
-                this->onScreenUnlocked();
-            }];
+            // 3. Distributed screen lock / unlock notifications. AppKit holds these back from an application that is not active, and
+            //    this one never is, unless they ask to be delivered at once.
+            listen(@"com.apple.screenIsLocked", ^{ this->onScreenLocked(); });
+            listen(@"com.apple.screenIsUnlocked", ^{ this->onScreenUnlocked(); });
 
-            // 4. Workspace sleep / display wake / session notifications
+            // 4. The display driver's power messages and the system's sleep, straight from the kernel
+            watchPower();
+
+            // 5. Workspace sleep / display wake / session notifications: late after a wake, and the only ones without the driver's
             NSNotificationCenter *wnc = [[NSWorkspace sharedWorkspace] notificationCenter];
             [wnc addObserverForName:NSWorkspaceWillSleepNotification
                              object:nil
                               queue:[NSOperationQueue mainQueue]
                          usingBlock:^(NSNotification * _Nonnull) {
-                this->sleepAnnouncedUptimeSec_ = monotonicSec();
-                this->sleepHoldArmed_ = true;
+                this->holdForSleep();
             }];
             [wnc addObserverForName:NSWorkspaceScreensDidSleepNotification
                              object:nil
@@ -280,21 +298,13 @@ public:
                              object:nil
                               queue:[NSOperationQueue mainQueue]
                          usingBlock:^(NSNotification * _Nonnull) {
-                // Already switched off-console to loginwindow
-                this->cancelGraceTimer();
-                this->deferredUntilWake_ = false;
+                this->onSessionAway();
             }];
             [wnc addObserverForName:NSWorkspaceSessionDidBecomeActiveNotification
                              object:nil
                               queue:[NSOperationQueue mainQueue]
                          usingBlock:^(NSNotification * _Nonnull) {
-                this->switchedThisCycle_ = false;
-                this->deferredUntilWake_ = false;
-                bool onCon = true, locked = false;
-                if (readCurrentSessionState(onCon, locked) && onCon && !locked) {
-                    this->sessionLocked_ = false;
-                    this->cancelGraceTimer();
-                }
+                this->onSessionBack();
             }];
 
             [NSApp run];
@@ -302,9 +312,118 @@ public:
         return 0;
     }
 
+    // ---- What happens. All of it on the main thread; the host test calls these. ----
+
+    void onScreenLocked() {
+        if (!hasKnownState_) refreshInitialAuthDbState();
+        sessionLocked_ = true;
+        switchedThisCycle_ = false;
+        lockedSinceSec_ = continuousSec();
+        if (!authdbEnabled_) return;
+        evaluateLockedSession("screen_is_locked");
+        updateCover();
+        letSleep(false);
+    }
+
+    void onScreenUnlocked() {
+        sessionLocked_ = false;
+        switchedThisCycle_ = false;
+        deferredUntilWake_ = false;
+        sleepHoldArmed_ = false;
+        coverGaveUp_ = false;
+        cancelGraceTimer();
+        updateCover();
+    }
+
+    // The built-in display's power, from its driver: off before the panel goes dark, on as the backlight is let on.
+    void onDisplay(bool lit) {
+        if (displayKnown_ && lit == displayLit_) return;
+        displayKnown_ = true;
+        displayLit_ = lit;
+        ++displayChanges_;
+        if (!lit) {
+            if (sessionLocked_) evaluateLockedSession("display_dark");
+            updateCover();
+            letSleep(false);
+            return;
+        }
+        const uint64_t start = uptimeNs();
+        sleepAnnounced_ = false;
+        sleepHoldArmed_ = false;
+        displaySleeping_ = false;
+        updateCover();   // the desktop or our page, before any question that another process answers
+        if (!sessionLocked_) return;
+        os_log(OS_LOG_DEFAULT, "[piano-unlock-session] display lit: cover=%{public}s %llu s after the lock", coverName(),
+               (unsigned long long)lockedElapsedSec());
+        if (cover_ != LockCover::None) limitCover();
+        evaluateLockedSession("display_lit", true);
+        os_log(OS_LOG_DEFAULT, "[piano-unlock-session] display lit: decided in %llu ms", (unsigned long long)((uptimeNs() - start) / 1000000ULL));
+    }
+
+    // The system goes to sleep: true when it may at once. Else letSleep() says so later.
+    bool onWillSleep() {
+        holdForSleep();
+        sleepAnnounced_ = true;
+        if (sessionLocked_) evaluateLockedSession("will_sleep");
+        updateCover();
+        return !displayKnown_ || !authdbEnabled_ || readPreferNativeLockPref() || (sessionLocked_ && !displayLit_);
+    }
+
+    void onSleepCalledOff() {
+        sleepAnnounced_ = false;
+        sleepHoldArmed_ = false;
+        updateCover();
+    }
+
+    // The system is awake again, the display not yet lit: our page on the cover in time, when the grace period ended in the sleep.
+    void onPoweredOn() { updateCover(); }
+
+    void onSessionAway() {
+        // Already switched off-console to loginwindow
+        cancelGraceTimer();
+        deferredUntilWake_ = false;
+        offConsole_ = true;
+        updateCover();
+    }
+
+    void onSessionBack() {
+        switchedThisCycle_ = false;
+        deferredUntilWake_ = false;
+        offConsole_ = false;
+        bool onCon = true, locked = false;
+        if (readCurrentSessionState(onCon, locked) && onCon && !locked) {
+            sessionLocked_ = false;
+            coverGaveUp_ = false;
+            cancelGraceTimer();
+        }
+        updateCover();
+    }
+
 private:
-    static uint64_t monotonicSec() {
-        return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000000ULL;
+    static uint64_t uptimeNs() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+    static uint64_t monotonicSec() { return uptimeNs() / 1000000000ULL; }
+    // Goes on in the sleep, as the grace period does.
+    static uint64_t continuousSec() { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000000ULL; }
+
+    uint64_t lockedElapsedSec() const {
+        const uint64_t now = continuousSec();
+        return now >= lockedSinceSec_ ? now - lockedSinceSec_ : 0ULL;
+    }
+
+    const char *coverName() const {
+        return cover_ == LockCover::Page ? "page" : cover_ == LockCover::Black ? "black" : "none";
+    }
+
+    static void listen(NSString *name, void (^what)(void)) {
+        static NSMutableArray *kept = [NSMutableArray new];
+        PianoNotificationTarget *target = [PianoNotificationTarget new];
+        target.what = what;
+        [kept addObject:target];
+        [NSDistributedNotificationCenter.defaultCenter addObserver:target
+                                                          selector:@selector(tell:)
+                                                              name:name
+                                                            object:nil
+                                                suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
     }
 
     void refreshInitialAuthDbState() {
@@ -326,22 +445,153 @@ private:
         }
     }
 
-    void onScreenLocked() {
-        if (!hasKnownState_) refreshInitialAuthDbState();
-        sessionLocked_ = true;
-        switchedThisCycle_ = false;
-        lockedSinceSec_ = monotonicSec();
-        if (!authdbEnabled_) return;
-        evaluateLockedSession("screen_is_locked");
+    // ---- The kernel's messages, on a queue of their own: the guard below has to work when the main thread does not ----
+
+    static bool isLit(io_service_t service) {
+        CFTypeRef value = IORegistryEntryCreateCFProperty(service, CFSTR("piano-display-power"), kCFAllocatorDefault, 0);
+        const bool lit = !value || !CFEqual(value, kCFBooleanFalse);
+        if (value) CFRelease(value);
+        return lit;
     }
 
-    void onScreenUnlocked() {
-        sessionLocked_ = false;
-        switchedThisCycle_ = false;
-        deferredUntilWake_ = false;
-        sleepHoldArmed_ = false;
-        cancelGraceTimer();
+    // As piano-sleepd finds it: not an external display's, and one that sends the messages.
+    static io_service_t builtinDisplay() {
+        io_iterator_t all = IO_OBJECT_NULL;
+        if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("NativeGopDisplay"), &all) != kIOReturnSuccess)
+            return IO_OBJECT_NULL;
+        io_service_t found = IO_OBJECT_NULL, service;
+        while ((service = IOIteratorNext(all)) != IO_OBJECT_NULL) {
+            NSString *role = CFBridgingRelease(IORegistryEntryCreateCFProperty(service, CFSTR("NativeGopDisplayRole"), kCFAllocatorDefault, 0));
+            NSNumber *tells = CFBridgingRelease(
+                IORegistryEntryCreateCFProperty(service, CFSTR("piano-display-power-messages"), kCFAllocatorDefault, 0));
+            const bool external = [role isKindOfClass:[NSString class]] && piano_sleep_is_external_gop_role(role.UTF8String);
+            if (!found && !external && [tells isKindOfClass:[NSNumber class]] && tells.boolValue) found = service;
+            else IOObjectRelease(service);
+        }
+        IOObjectRelease(all);
+        return found;
     }
+
+    void watchPower() {
+        powerQueue_ = dispatch_queue_create("com.unixnu.piano.unlock.power",
+                                            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
+        IONotificationPortSetDispatchQueue(port, powerQueue_);
+        display_ = builtinDisplay();
+        io_object_t interest = IO_OBJECT_NULL;
+        const bool lit = display_ && isLit(display_);
+        litOnPowerQueue_ = lit;
+        if (!display_ || IOServiceAddInterestNotification(port, display_, kIOGeneralInterest, displayMessage, this, &interest) != kIOReturnSuccess) {
+            os_log_error(OS_LOG_DEFAULT, "[piano-unlock-session] no power messages from the display: no cover at a wake");
+            return;
+        }
+        onDisplay(lit);
+        dispatch_async(powerQueue_, ^{ displayMessage(this, this->display_, kIOMessageServicePropertyChange, nullptr); });   // a change since
+        IONotificationPortRef rootPort = nullptr;
+        io_object_t root = IO_OBJECT_NULL;
+        powerConnect_ = IORegisterForSystemPower(this, &rootPort, sleepMessage, &root);
+        if (powerConnect_) IONotificationPortSetDispatchQueue(rootPort, powerQueue_);
+    }
+
+    static void displayMessage(void *self, io_service_t service, natural_t type, void *) {
+        if (type != kIOMessageServicePropertyChange) return;
+        auto *watcher = static_cast<AquaLockGraceWatcher *>(self);
+        const bool lit = isLit(service);
+        if (lit == watcher->litOnPowerQueue_) return;
+        watcher->litOnPowerQueue_ = lit;
+        const unsigned change = ++watcher->changesOnPowerQueue_;
+        dispatch_async(dispatch_get_main_queue(), ^{ watcher->onDisplay(lit); });
+        if (!lit) return;
+        // The main thread takes the cover away. When it hangs, the cover goes with the process, and PianoHelper starts that again.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(kLockCoverGuardMs * NSEC_PER_MSEC)), watcher->powerQueue_, ^{
+            if (change != watcher->changesOnPowerQueue_ || !watcher->coverUp_.load()) return;
+            os_log_fault(OS_LOG_DEFAULT, "[piano-unlock-session] the cover is still there %llu ms after the display was lit: ending",
+                         (unsigned long long)kLockCoverGuardMs);
+            _exit(1);
+        });
+    }
+
+    static void sleepMessage(void *self, io_service_t, natural_t type, void *argument) {
+        auto *watcher = static_cast<AquaLockGraceWatcher *>(self);
+        const long answer = reinterpret_cast<long>(argument);
+        switch (type) {
+            case kIOMessageCanSystemSleep:
+                IOAllowPowerChange(watcher->powerConnect_, answer);
+                break;
+            case kIOMessageSystemWillSleep: {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    watcher->sleepAnswer_ = answer;
+                    watcher->sleepWaits_ = true;
+                    watcher->letSleep(watcher->onWillSleep());
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(kLockCoverSleepWaitMs * NSEC_PER_MSEC)),
+                                   dispatch_get_main_queue(), ^{
+                        if (watcher->sleepAnswer_ == answer) watcher->letSleep(true);
+                    });
+                });
+                break;
+            }
+            case kIOMessageSystemWillNotSleep:
+                dispatch_async(dispatch_get_main_queue(), ^{ watcher->onSleepCalledOff(); });
+                break;
+            case kIOMessageSystemWillPowerOn:
+            case kIOMessageSystemHasPoweredOn:
+                dispatch_async(dispatch_get_main_queue(), ^{ watcher->onPoweredOn(); });
+                break;
+            default:
+                break;
+        }
+    }
+
+    // A system sleep that waits for the cover goes on once the session is locked and the display dark, or NOW.
+    void letSleep(bool now) {
+        if (!sleepWaits_ || (!now && (!sessionLocked_ || displayLit_))) return;
+        sleepWaits_ = false;
+        IOAllowPowerChange(powerConnect_, sleepAnswer_);
+    }
+
+    void holdForSleep() {
+        sleepAnnouncedUptimeSec_ = monotonicSec();
+        sleepHoldArmed_ = true;
+    }
+
+    // ---- The cover ----
+
+    void updateCover() {
+        LockGraceInput in = lastRead_;
+        in.authdbEnabled       = authdbEnabled_;
+        in.sessionScreenLocked = sessionLocked_;
+        in.onConsole           = !offConsole_ || switching_;   // it stands until the login window is there
+        in.displayAsleep       = !displayLit_;
+        in.lockedElapsedSec    = lockedElapsedSec();
+        const LockCover want = displayKnown_ && !coverGaveUp_ ? lockCover(in, sleepAnnounced_, cover_) : LockCover::None;
+        if (want == cover_) return;
+        const LockCover before = cover_;
+        // Without App Nap from here on: it has to hear of the wake at once
+        if (want != LockCover::None && !activity_)
+            activity_ = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                                                                     reason:@"the lock screen's cover"];
+        cover_ = coverWindow_.show(want) ? want : LockCover::None;
+        if (cover_ != want) coverGaveUp_ = true;
+        coverUp_.store(cover_ != LockCover::None);
+        if (cover_ == LockCover::None && activity_) {
+            [NSProcessInfo.processInfo endActivity:activity_];
+            activity_ = nil;
+        }
+        if (cover_ != before) os_log(OS_LOG_DEFAULT, "[piano-unlock-session] cover=%{public}s", coverName());
+    }
+
+    void limitCover() {
+        const unsigned change = displayChanges_;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(kLockCoverLimitMs * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (change != this->displayChanges_ || this->cover_ == LockCover::None) return;
+            os_log_error(OS_LOG_DEFAULT, "[piano-unlock-session] our page did not come in %llu ms: Apple's lock screen",
+                         (unsigned long long)kLockCoverLimitMs);
+            this->coverGaveUp_ = true;
+            this->updateCover();
+        });
+    }
+
+    // ---- The grace period and the switch ----
 
     void cancelGraceTimer() {
         if (graceTimer_) {
@@ -356,7 +606,7 @@ private:
         dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         if (!t) return;
         dispatch_source_set_timer(t,
-                                  dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(waitSec) * static_cast<int64_t>(NSEC_PER_SEC)),
+                                  dispatch_walltime(nullptr, static_cast<int64_t>(waitSec) * static_cast<int64_t>(NSEC_PER_SEC)),
                                   DISPATCH_TIME_FOREVER,
                                   100ULL * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(t, ^{
@@ -369,7 +619,8 @@ private:
         dispatch_resume(t);
     }
 
-    void evaluateLockedSession(const char *reason) {
+    // LIT: the display's driver has just said so, and the window server may not know it yet.
+    void evaluateLockedSession(const char *reason, bool lit = false) {
         if (!authdbEnabled_ || !sessionLocked_ || switchedThisCycle_) return;
 
         bool onConsole = true;
@@ -389,7 +640,8 @@ private:
         const uint64_t nowSec = monotonicSec();
         const bool sleepHoldNow = sleepHoldArmed_ && (nowSec >= sleepAnnouncedUptimeSec_) &&
                                   ((nowSec - sleepAnnouncedUptimeSec_) < 60ULL);
-        const bool panelDark = displaySleeping_ || sleepHoldNow || (CGDisplayIsAsleep(CGMainDisplayID()) != 0);
+        const bool panelDark = !lit && ((displayKnown_ && !displayLit_) || displaySleeping_ || sleepHoldNow ||
+                                        (CGDisplayIsAsleep(CGMainDisplayID()) != 0));
 
         bool askForPass = true;
         uint64_t graceSec = 0ULL;
@@ -404,7 +656,8 @@ private:
         in.keybagState               = readKeybagLockState();
         in.screensaverAskForPassword = askForPass;
         in.gracePeriodSec            = graceSec;
-        in.lockedElapsedSec          = (nowSec >= lockedSinceSec_) ? (nowSec - lockedSinceSec_) : 0ULL;
+        in.lockedElapsedSec          = lockedElapsedSec();
+        lastRead_ = in;
 
         const LockGraceDecision dec = evaluateLockGrace(in);
         switch (dec.action) {
@@ -425,9 +678,27 @@ private:
                 deferredUntilWake_ = false;
                 switchedThisCycle_ = true;
                 os_log(OS_LOG_DEFAULT, "[piano-unlock-session] Switching to PianoUnlock loginwindow (reason=%{public}s)", reason);
-                (void)invokeSwitchToLoginWindow();
+                switchToLoginWindow();
                 break;
         }
+        updateCover();
+    }
+
+    // Beside the main thread, which has the cover's limit to keep: the call returns when the login window is there.
+    void switchToLoginWindow() {
+        switching_ = true;
+        const uint64_t start = uptimeNs();
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            (void)invokeSwitchToLoginWindow();
+            const uint64_t ms = (uptimeNs() - start) / 1000000ULL;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                os_log(OS_LOG_DEFAULT, "[piano-unlock-session] the switch took %llu ms", (unsigned long long)ms);
+                this->switching_ = false;
+                bool onConsole = true, locked = true;
+                if (readCurrentSessionState(onConsole, locked) && !onConsole) this->offConsole_ = true;
+                this->updateCover();
+            });
+        });
     }
 
     int               stateNotifyToken_        = NOTIFY_TOKEN_INVALID;
@@ -442,6 +713,27 @@ private:
     bool              sleepHoldArmed_          = false;
     uint64_t          lockedSinceSec_          = 0ULL;
     uint64_t          sleepAnnouncedUptimeSec_ = 0ULL;
+
+    LockGraceInput    lastRead_;                       // what evaluateLockedSession() last learned from other processes
+    LockCoverWindow   coverWindow_;
+    LockCover         cover_                   = LockCover::None;
+    bool              coverGaveUp_             = false;   // not again before the next unlock
+    bool              displayKnown_            = false;
+    bool              displayLit_              = true;
+    unsigned          displayChanges_          = 0;
+    bool              sleepAnnounced_          = false;   // until the display is lit again, through every wake that leaves it dark
+    bool              offConsole_              = false;
+    bool              switching_               = false;
+    bool              sleepWaits_              = false;
+    long              sleepAnswer_             = 0;
+    id __strong       activity_                = nil;
+    io_connect_t      powerConnect_            = IO_OBJECT_NULL;
+    io_service_t      display_                 = IO_OBJECT_NULL;
+
+    dispatch_queue_t  powerQueue_              = nullptr;
+    bool              litOnPowerQueue_         = true;    // these two belong to that queue
+    unsigned          changesOnPowerQueue_     = 0;
+    std::atomic<bool> coverUp_{false};
 };
 
 } // namespace

@@ -131,6 +131,32 @@ struct PianoPinPadViewTest {
         window.contentView = nil
     }
 
+    // LockCover.h's picture of the page: a tap, a line and a key do nothing, it asks piano-unlockd nothing, and its clock moves when told.
+    static func testLockCover() {
+        let size = CGSize(width: 1600, height: 1068)
+        let view = PianoCreateLockCover("{\"username\":\"macos\",\"pinEnabled\":true,\"pinLength\":4}").takeRetainedValue()
+        let window = KeyableWindow(contentRect: CGRect(origin: CGPoint(x: -20000, y: -20000), size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.orderBack(nil)
+        pump(0.3)
+        for x in stride(from: 50.0, to: size.width, by: 100) { for y in stride(from: 50.0, to: size.height, by: 100) {
+            guard view.hitTest(CGPoint(x: x, y: y)) == nil else { fputs("FAIL: the cover takes a touch\n", stderr); exit(1) }
+        } }
+        func texts(_ node: AnyObject) -> [String] {
+            [(node.accessibilityValue?() as Any?) as? String ?? "", node.accessibilityLabel?() ?? ""].filter { !$0.isEmpty }
+                + (node.accessibilityChildren?() ?? []).flatMap { texts($0 as AnyObject) }
+        }
+        NotificationCenter.default.post(name: Notification.Name("PianoLockCoverClock"), object: nil)
+        pump(0.1)
+        let format = DateFormatter()
+        format.dateFormat = "HH:mm"
+        let now = [Date(), Date(timeIntervalSinceNow: -60)].map(format.string(from:))
+        guard texts(view).contains(where: now.contains) else { fputs("FAIL: the cover's clock: \(texts(view))\n", stderr); exit(1) }
+        if CommandLine.arguments.count > 1 { shoot(window, CommandLine.arguments[1] + ".cover.png") }
+        window.contentView = nil
+    }
+
     // The password page: clock, field and the way back are whole, between the strip of macOS's Dynamic Island (45 points) and
     // PianoTouchKeyboard across the bottom; also with a message, and with the page's own keyboard opened beside it (W-489).
     static func testPasswordPlace(_ size: CGSize, _ picture: String?) {
@@ -280,6 +306,7 @@ struct PianoPinPadViewTest {
         }
         guard !asked.isEmpty && !asked.contains(true) else { fputs("FAIL: the PIN page asks for no keyboard\n", stderr); exit(1) }
         testReserve()
+        testLockCover()
         if CommandLine.arguments.count > 1 {
             let screen = Screen(CGSize(width: 1600, height: 1068), ",\"patternEnabled\":true")
             let pad = screen.pad

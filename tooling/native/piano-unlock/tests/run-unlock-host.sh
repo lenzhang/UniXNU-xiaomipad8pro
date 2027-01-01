@@ -10,6 +10,7 @@
 #   3. Hermetic < 1s emergency recovery test of restore_authdb.sh (pristine backup + synthesized fallback)
 #   1d. The page's word to piano-osk, held through starts, ends and crashes
 #   1e. The service's own request handler: who may set the first PIN or pattern without typing the Mac password
+#   1f. The session watcher: what a wake shows first, and that Apple's lock screen always comes back
 #   1c. Face unlock: decisions, limits, callers, storage and the service with a fake camera (ASan/UBSan and TSan), the camera's picture formats
 #   4. Full arm64e build + strict codesign verification + symbol & policy audit
 
@@ -55,6 +56,12 @@ xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 -g -Wall -Wextra -Werror -m
   "$TESTS_DIR/plugin_host_test.mm" "$UNLOCK_DIR/Plugin/PianoUnlockMechanism.mm" \
   -framework Cocoa -framework Security -o "$TMP/plugin_host_test"
 "$TMP/plugin_host_test"
+
+# 1f. The session watcher through locks, sleeps and wakes
+xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 -g -Wall -Wextra -Werror -mmacosx-version-min=26.0 -fsanitize=address,undefined \
+  -fno-sanitize-recover=all -I"$UNLOCK_DIR" "$TESTS_DIR/watch_session_host_test.mm" -framework AppKit -framework ApplicationServices \
+  -framework IOKit -framework OpenDirectory -framework QuartzCore -framework Security -o "$TMP/watch_session_host_test"
+"$TMP/watch_session_host_test"
 
 # 1e. The service's own request handler, with the system's answers played; the password it calls public is the installer's
 xcrun --sdk macosx clang++ -std=c++17 -fobjc-arc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
@@ -258,6 +265,12 @@ codesign --verify --strict "$BUILD_OUT/piano-unlockd"
 codesign --verify --strict "$BUILD_OUT/piano-facecam"
 codesign --verify --strict "$BUILD_OUT/PianoUnlock.bundle"
 
+# The cover's window with the page of that bundle
+xcrun --sdk macosx clang++ -arch arm64e -std=c++17 -fobjc-arc -O1 -g -Wall -Wextra -Werror -mmacosx-version-min=26.0 -I"$UNLOCK_DIR" \
+  "$TESTS_DIR/lock_cover_host_test.mm" -framework AppKit -framework ApplicationServices -framework IOKit -framework OpenDirectory \
+  -framework QuartzCore -framework Security -o "$TMP/lock_cover_host_test"
+"$TMP/lock_cover_host_test" "$BUILD_OUT/PianoUnlock.bundle/Contents/MacOS/PianoUnlock"
+
 # The networks that ship, on a computed pattern and a drawn face; the camera helper does nothing by itself and needs system libraries only
 xcrun --sdk macosx clang++ -std=c++17 -O3 -Wall -Wextra -Werror -I"$UNLOCK_DIR" "$FACE/tests/face_net_probe.cpp" -o "$TMP/face_net_probe"
 python3 "$FACE/tests/face_net_test.py" "$TMP/face_net_probe" "$BUILD_OUT/face.model"
@@ -289,6 +302,9 @@ done
 
 { nm -gU "$BUILD_OUT/PianoUnlock.bundle/Contents/MacOS/PianoUnlock" || true; } | grep -q "_AuthorizationPluginCreate"
 { nm -gU "$BUILD_OUT/PianoUnlock.bundle/Contents/MacOS/PianoUnlock" || true; } | grep -q "_PianoCreateUnlockRootView"
+{ nm -gU "$BUILD_OUT/PianoUnlock.bundle/Contents/MacOS/PianoUnlock" || true; } | grep -q "_PianoCreateLockCover"
+# The window space above the lock screen
+codesign -d --entitlements - --xml "$BUILD_OUT/piano-unlock-ctl" 2>/dev/null | grep -q "com.apple.private.SkyLight.accessibility.ui"
 
 # Verify primary /var/run/piano-unlock.sock IPC endpoint is compiled into all 3 binaries
 { strings "$BUILD_OUT/piano-unlockd" || true; } | grep -q "/var/run/piano-unlock.sock"
@@ -297,6 +313,7 @@ done
 
 # Hard rule checks on runtime code & scripts (exclude NOTICE/tests meta-descriptions)
 for runtime_file in \
+  "$UNLOCK_DIR/LockCover.h" \
   "$UNLOCK_DIR/PianoUnlockClient.h" \
   "$UNLOCK_DIR/PianoUnlockCore.h" \
   "$UNLOCK_DIR/PianoUnlockPage.h" \

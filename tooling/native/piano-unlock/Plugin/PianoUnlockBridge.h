@@ -40,6 +40,9 @@ NSView *PianoCreateUnlockRootView(
     void (^onSetOskVisible)(BOOL visible, PianoUnlockOskCallback _Nullable done)
 ) NS_RETURNS_RETAINED;
 
+// A picture of that view for LockCover.h: it takes no touch and no key, and its clock moves with the notification PianoLockCoverClock.
+NSView *PianoCreateLockCover(NSString *statusJson) NS_RETURNS_RETAINED;
+
 // Face unlock's pill (PianoFaceHud.swift), retained like the view above; STATE is one of PianoFaceWait.h's. Main thread only.
 NSView *PianoCreateFaceHud(void (^onLook)(void)) NS_RETURNS_RETAINED;
 void PianoSetFaceHud(NSView *hud, int32_t state);

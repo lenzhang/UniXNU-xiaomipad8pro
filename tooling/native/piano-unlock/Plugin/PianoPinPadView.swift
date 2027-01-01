@@ -418,6 +418,7 @@ final class PianoFirstTouchHostingView<Content: View>: NSHostingView<Content> {
 
 struct PianoUnlockRootView: View {
     let initialStatus: PianoUnlockStatusModel
+    private let standIn: Bool   // LockCover.h's picture of this page: its clock moves when told, its pad is faint and takes nothing
     let onVerifyPin: (String, @escaping (Bool, String?, UInt32, UInt32, UInt32, Bool) -> Void) -> Void
     let onVerifyPattern: (String, @escaping (Bool, String?, UInt32, UInt32, UInt32, Bool) -> Void) -> Void
     let onVerifyNative: (String, String, @escaping (Bool, String?, UInt32, UInt32, UInt32, Bool) -> Void) -> Void
@@ -447,9 +448,10 @@ struct PianoUnlockRootView: View {
     @State private var oskAsked: Bool = false   // an answer is on its way
     @State private var showInlineKeyboardOverride: Bool = false
 
-    private let clockTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+    private let clockTimer: AnyPublisher<Date, Never>
 
     init(initialStatus: PianoUnlockStatusModel,
+         standIn: Bool = false,
          onVerifyPin: @escaping (String, @escaping (Bool, String?, UInt32, UInt32, UInt32, Bool) -> Void) -> Void,
          onVerifyPattern: @escaping (String, @escaping (Bool, String?, UInt32, UInt32, UInt32, Bool) -> Void) -> Void,
          onVerifyNative: @escaping (String, String, @escaping (Bool, String?, UInt32, UInt32, UInt32, Bool) -> Void) -> Void,
@@ -457,6 +459,10 @@ struct PianoUnlockRootView: View {
          onFetchStatus: @escaping (@escaping (String) -> Void) -> Void,
          onSetOskVisible: @escaping (Bool, @escaping (Bool, Bool, Bool) -> Void) -> Void) {
         self.initialStatus = initialStatus
+        self.standIn = standIn
+        clockTimer = standIn
+            ? NotificationCenter.default.publisher(for: Notification.Name("PianoLockCoverClock")).map { _ in Date() }.eraseToAnyPublisher()
+            : Timer.publish(every: 1.0, on: .main, in: .common).autoconnect().eraseToAnyPublisher()
         self.onVerifyPin = onVerifyPin
         self.onVerifyPattern = onVerifyPattern
         self.onVerifyNative = onVerifyNative
@@ -490,6 +496,8 @@ struct PianoUnlockRootView: View {
         _mode = State(initialValue: initMode)
         _bannerMessage = State(initialValue: initBanner)
     }
+
+    private var liveness: Double { standIn ? 0.45 : 1 }
 
     private var dateFormatter: DateFormatter {
         let f = DateFormatter()
@@ -700,10 +708,11 @@ struct PianoUnlockRootView: View {
         }
         .ignoresSafeArea()
         .onAppear {
-            syncOskForMode(mode)
+            if !standIn { syncOskForMode(mode) }
         }
         .onReceive(clockTimer) { t in
             now = t
+            guard !standIn else { return }
             repeatOskWord(Int(t.timeIntervalSince1970))
             if cooldownSec > 0 {
                 cooldownSec -= 1
@@ -737,6 +746,7 @@ struct PianoUnlockRootView: View {
             Spacer(minLength: 20)
 
             bottomActionBar
+                .opacity(liveness)
                 .padding(.bottom, max(30, geo.size.height * 0.038))
         }
     }
@@ -770,6 +780,7 @@ struct PianoUnlockRootView: View {
             .padding(.horizontal, 36)
             Spacer(minLength: 14)
             bottomActionBar
+                .opacity(liveness)
                 .padding(.bottom, 26)
         }
     }
@@ -793,6 +804,7 @@ struct PianoUnlockRootView: View {
             Spacer(minLength: 0)
 
             bottomActionBar
+                .opacity(liveness)
                 .padding(.bottom, keyboard > 0 ? keyboard + 12 : 26)
         }
         .padding(.horizontal, 32)
@@ -893,6 +905,7 @@ struct PianoUnlockRootView: View {
             }
         }
         .modifier(PianoShakeEffect(animatableData: shakeTrigger))
+        .opacity(liveness)
     }
 
     @ViewBuilder
@@ -1186,6 +1199,22 @@ public func PianoCreateUnlockRootView(
         }
     )
     let hv = PianoFirstTouchHostingView(rootView: root)
+    hv.appearance = NSAppearance(named: .darkAqua)
+    return Unmanaged.passRetained(hv)
+}
+
+// MARK: - C Entrypoint for LockCover.h
+
+final class PianoStandInHostingView<Content: View>: NSHostingView<Content> {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@_cdecl("PianoCreateLockCover")
+public func PianoCreateLockCover(_ statusJson: NSString) -> Unmanaged<NSView> {
+    let hv = PianoStandInHostingView(rootView: PianoUnlockRootView(
+        initialStatus: .parse(json: statusJson as String), standIn: true,
+        onVerifyPin: { _, _ in }, onVerifyPattern: { _, _ in }, onVerifyNative: { _, _, _ in },
+        onUpdatePrefs: { _, _, _ in }, onFetchStatus: { _ in }, onSetOskVisible: { _, _ in }))
     hv.appearance = NSAppearance(named: .darkAqua)
     return Unmanaged.passRetained(hv)
 }
