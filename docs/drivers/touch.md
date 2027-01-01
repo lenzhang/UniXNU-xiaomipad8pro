@@ -236,6 +236,9 @@ settings replace the defaults of our personality in them (measured: `Clicking = 
   buttons in header byte 1 are read only while bit 1 of byte 7 is clear; they reach `dispatchPointingEvent` as the device's own buttons
   (2 is the secondary one as it is), and the next report with the bit set releases them. `mtFrame` always sets it, so the cover's button
   bit still reaches nothing.
+- After a three-finger drag (Accessibility's setting) macOS holds the button for 625 ms; the first one-finger movement on the same device ends
+  that hold before the pointer moves ([keyboard.md](keyboard.md) §6a, W-539). Here every finger is this one device's, so nothing is to be
+  done; the stroke itself starts after its hold-back, as every stroke does (`touch_trackpad_host`).
 - While a drag holds the button, MultitouchHID may log `No change in device button state` for each frame (from the binary).
 
 ### 6. Boot args

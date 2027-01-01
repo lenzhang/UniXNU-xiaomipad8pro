@@ -282,6 +282,44 @@ struct TapRig {
 };
 using Presses = std::vector<uint8_t>;
 
+// W-539: macOS ends a three-finger drag (the button stays down for 625 ms after the lift) at the first movement of one finger it sees on the
+// same trackpad. Here every finger goes that way: the touch is kept back while it may be a tap, and then lands and moves on this device.
+static void testOneFingerAfterThreeFingerDrag()
+{
+  Tracker tr{};
+  initTracker(tr);
+  stepTracker(tr, {}, 100);
+  VirtualTrackpad tp;
+  TrackpadOut out;
+  for (int i = 0; i < 10; ++i) {
+    stepTracker(tr, {pt(1000 + 40 * i, 1000), pt(1400 + 40 * i, 1000), pt(1800 + 40 * i, 1000)}, 100 + 8 * i);
+    tp.frame(tr, 0, 100 + 8 * i, true, out);
+  }
+  CHECK(tp.open() == 3 && out.frameCount == 1 && out.frames[0].n == 3);
+  for (int i = 1; i <= 6; ++i) {
+    stepTracker(tr, {}, 172 + 10 * i);
+    tp.frame(tr, 0, 172 + 10 * i, true, out);
+    if (!tp.open()) break;
+  }
+  CHECK(tp.open() == 0 && out.frameCount == 3 && out.frames[0].n == 3 && out.frames[2].n == 0);
+  for (unsigned i = 0; i < 3; ++i) CHECK(out.frames[0].f[i].state == kMtStateLift && out.frames[1].f[i].state == kMtStateGone);
+
+  unsigned starts = 0, moves = 0, buttons = 0;
+  int32_t x = 0;
+  for (int i = 0; i < 30; ++i) {
+    stepTracker(tr, {pt(1200 + 20 * i, 1400)}, 300 + 8 * i);
+    tp.frame(tr, 0, 300 + 8 * i, true, out);
+    for (unsigned k = 0; k < out.frameCount; ++k) {
+      buttons += out.frames[k].button != 0;
+      CHECK(out.frames[k].n == 1);
+      if (out.frames[k].f[0].state == kMtStateStart) ++starts;
+      else if (out.frames[k].f[0].state == kMtStateTouching && out.frames[k].f[0].x > x) ++moves;
+      x = out.frames[k].f[0].x;
+    }
+  }
+  CHECK(starts == 1 && moves > 20 && buttons == 0);
+}
+
 static void testTaps()
 {
   {   // one finger, drifting as fingers do on this glass: a primary click and nothing else, so the pointer stays where it was
@@ -626,6 +664,7 @@ int main()
   testRotationsAndIsotropy();
   testVirtualTrackpadLifecycleAndRetry();
   testTaps();
+  testOneFingerAfterThreeFingerDrag();
   testFourFingerDoubleTap();
   testHumanDoubleTap();
   testTrackpadGpuBoost();

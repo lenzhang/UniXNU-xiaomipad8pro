@@ -458,13 +458,20 @@ class Keys {
 //   - physical buttons are the plain pointer's, claimed or not (a press with two fingers together is its right button):
 //     the header's left-press bit (still written, as a claimed tap's header pulse is) reaches nothing under TopCase's
 //     trackpad class, whose pointer call skips it while header byte 7 bit 1 is set and which strips the header (W-176);
-//   - one finger plus taps of a touch that was never claimed stay the plain pointer: no double cursor move.
+//   - one finger plus taps of a touch that was never claimed stay the plain pointer: no double cursor move;
+//   - except one finger that lands while macOS may still hold the button of a three-finger drag (kDragHoldMs): its strokes go out here.
 // The coordinate map (Part 2 of COVER-TRACKPAD-APPLE-MT-REA.md): the pad is X 0..3199 over 94 mm, Y 0..2135 over 42 mm;
 // the MT frame is fixed X -4067..4067, Y -2603..2603 with y UP (the pad's y points down), so per axis, centred, clamped:
 //   xUnit = (x - 1599) * 8134 / 3199  and  yUnit = (1067 - y) * 5206 / 2135;
 // the surface answers (9400 x 4200, 0.01 mm) are what the plugin converts the units back with.
 constexpr uint32_t kMtCoverLocationId = 0x504b4d00;                              // 'PKM'
 constexpr uint32_t kMtCoverSurfaceWidth = 9400, kMtCoverSurfaceHeight = 4200;    // 0.01 mm
+// Accessibility's three-finger drag (MultitouchHID of 27.3, MTTapDragManager): after the lift the button stays down for 625 ms
+// (_gTimingPrefs + 0x58), so that the hand can be set down again, looked at every 25 ms (MTChordCyclingParameters + 4). The first
+// movement of one finger on the same trackpad ends it: the button goes up before the pointer moves. A finger that macOS sees on another
+// device, our plain pointer, drags the window on until the time is over (W-539). With the 20 ms of the end sequence, and a pad report:
+constexpr uint32_t kDragHoldMs = 700;
+constexpr unsigned kDragFingers = 3;
 constexpr unsigned kCoverMtFrames = 4;   // a claimed tap's pulse and lift, then gone and empty
 constexpr unsigned kMtFrameFingers = 2 * kFingers;   // a transition frame: kFingers lifts + kFingers starts
                                                      // (MtHid.h's mtFrame takes up to 10 fingers a frame)
@@ -504,17 +511,28 @@ class CoverMt {
   bool active() const { return mode_ != Mode::idle; }
   unsigned gestures() const { return gestures_; }
   unsigned frames() const { return framesSent_; }
+  // macOS may still hold the button of a three-finger drag.
+  bool mayDrag(uint64_t ms) const { return mayDrag_ && ms - endMs_ < kDragHoldMs; }
+
+  // One finger: the plain pointer's; kept back while it may still be a tap (no device moves); or this device's.
+  enum class Lone : uint8_t { plain, wait, take };
 
   // This frame's counted contacts (ids with their pad positions, desktop orientation), the left-press bit and the
   // typing verdict: what to send into `o`. A touch the typing guard ignored claims nothing.
-  void update(const uint8_t *ids, const int32_t *xs, const int32_t *ys, unsigned fingers, bool press, bool ignored, CoverMtOut *o)
+  void update(const uint8_t *ids, const int32_t *xs, const int32_t *ys, unsigned fingers, bool press, bool ignored, Lone lone,
+              CoverMtOut *o)
   {
     o->claimed = false;
     o->frameCount = 0;
     switch (mode_) {
     case Mode::idle:
-      if (ignored || fingers < 2) return;
-      count_ = 0;
+      if (ignored || !fingers || (fingers < 2 && lone == Lone::plain)) return;
+      if (fingers < 2 && lone == Lone::wait) {
+        o->claimed = true;
+        return;
+      }
+      count_ = most_ = 0;
+      least_ = fingers < 2 ? 1 : 2;
       ++gestures_;
       mode_ = Mode::multi;
       refresh(ids, xs, ys, fingers);
@@ -526,12 +544,13 @@ class CoverMt {
       const unsigned beforeN = count_;
       for (unsigned i = 0; i < count_; ++i) before[i] = tracked_[i];
       refresh(ids, xs, ys, fingers);
-      if (count_ >= 2) {
+      if (count_ >= 2) least_ = 2;
+      if (count_ >= least_) {
         emit(o, press);
         o->claimed = true;
         return;
       }
-      // Fewer than two left: the gesture ends. The end covers what was tracked before this frame's refresh (TouchMt's
+      // Fewer than two left (none, of one finger's): the gesture ends. The end covers what was tracked before this frame's refresh (TouchMt's
       // mtEnd lifts the still-down finger too); it waits for the tap decision in finalize(), in this same touch().
       pendingN_ = beforeN;
       for (unsigned i = 0; i < beforeN; ++i) pending_[i] = before[i];
@@ -553,9 +572,12 @@ class CoverMt {
   // the hold (inert) until every finger is up. At most kCoverMtFrames frames (4: pulse, lift, gone, empty). Returns
   // whether the tap's pulse went out: false when a finger had already ended the gesture before the last one lifted
   // (the staggered lift, whose tap the plain device then sends), so the caller never double-sends a tap.
-  bool finalize(uint8_t tap, bool anyDown, CoverMtOut *o)
+  // `still`: the touch went no farther than a tap may, so if macOS held a drag's button, its time starts again.
+  bool finalize(uint8_t tap, bool anyDown, uint64_t ms, bool still, CoverMtOut *o)
   {
     if (mode_ != Mode::pending) return false;
+    mayDrag_ = most_ >= kDragFingers || (still && mayDrag_);
+    endMs_ = ms;
     unsigned at = o->frameCount;   // update() put nothing there while pending
     bool pulsed = false;
     if (tap && at < kCoverMtFrames) {
@@ -679,6 +701,7 @@ class CoverMt {
       ++nn;
     }
     count_ = nn;
+    if (nn > most_) most_ = nn;
     for (unsigned i = 0; i < nn; ++i) {
       trackedIds_[i] = nextIds[i];
       tracked_[i] = next[i];
@@ -730,6 +753,9 @@ class CoverMt {
   uint8_t trackedIds_[kFingers] = {};
   pianotouch::MtFinger tracked_[kFingers] = {}, pending_[kFingers] = {}, lifted_[kFingers] = {};
   unsigned count_ = 0, pendingN_ = 0, liftedN_ = 0;
+  unsigned least_ = 2, most_ = 0;   // the fingers that keep this gesture going; the most it has had
+  bool mayDrag_ = false;            // it ended at endMs_ in a way that macOS may hold a drag's button
+  uint64_t endMs_ = 0;
   unsigned gestures_ = 0, framesSent_ = 0;
 };
 
@@ -800,6 +826,9 @@ struct MtFrameClock {
 //     trackpad class (W-176). One finger plus unclaimed taps keep this device, a finger left over from a claimed gesture moves
 //     nothing until every finger is up (it would jump), and a claimed tap whose gesture an earlier lift already ended is the plain
 //     device's tap (never lost, never doubled). mt=0 is byte-identical legacy behavior.
+//   - one finger within kDragHoldMs of a three-finger touch (W-539) is the multitouch device's too, as on a Mac's own trackpad, once it is
+//     no tap any more (tapMs, tapTravel); until then the pointer waits, and a tap is the plain device's click, once, whatever "Tap to
+//     click" says. Pressed before that, it stays the plain pointer's.
 constexpr unsigned kPointerBytes = 7;
 constexpr int32_t kYNum = 2, kYDen = 3;
 constexpr int32_t kRestY = int32_t(kTouchYMax) * 4 / 5;   // the bottom fifth (after invertY): where a resting thumb lies
@@ -992,6 +1021,7 @@ class Pointer {
       pressed_ = pressing_ || second_;
       tapDisqualified_ = restoredThumb;
       swipeDone_ = false;
+      afterDrag_ = mt_.mayDrag(ms);
       ignored_ = cfg_.typingMs && typed_ && ms - lastKeyMs_ < cfg_.typingMs;
       claimedTouch_ = false;
       g_ = Gesture();
@@ -1002,12 +1032,18 @@ class Pointer {
     } else if (palmFollowed || replaced) {
       tapDisqualified_ = true;
     }
+    if (fingers && fingers == fingers_ && !replaced) {
+      const int32_t dx = x - x_, dy = y - y_;
+      travel_ += uint32_t((dx < 0 ? -dx : dx) + ((dy < 0 ? -dy : dy) * kYNum + kYDen / 2) / kYDen);
+    }
     // The multitouch route (piano-keyboard-mt=1) at the counted-contact stage: palms, the resting thumb and a
     // typing-ignored touch never reach it, so the 250 ms guard gates the MT frames too. A claim (two or more counted
     // fingers, through the end sequence) silences the plain engine's motion, wheel and Control+arrow swipes below (the
     // plugin scrolls, swipes and taps); its physical buttons stay (the frame header's bit reaches nothing under TopCase).
     if (cfg_.mt) {
-      mt_.update(ids, mtx, mty, fingers, (switches & 1) != 0, ignored_, &mo);
+      const CoverMt::Lone lone = !afterDrag_ || pressed_ || (switches & 3) ? CoverMt::Lone::plain
+                                 : tapStill(ms) ? CoverMt::Lone::wait : CoverMt::Lone::take;
+      mt_.update(ids, mtx, mty, fingers, (switches & 1) != 0, ignored_, lone, &mo);
       frameClaim_ = mo.claimed;
       if (frameClaim_) claimedTouch_ = true;
     }
@@ -1040,7 +1076,6 @@ class Pointer {
       swipeY0_ = y;
     } else if (fingers) {
       const int32_t dx = x - x_, dy = y - y_;
-      travel_ += uint32_t((dx < 0 ? -dx : dx) + ((dy < 0 ? -dy : dy) * kYNum + kYDen / 2) / kYDen);
       if (!ignored_ && ms >= settleUntil_) {
         if (threeSwipe) swipe(x, y);   // recognised either way; with gestures on three fingers do nothing else
         if (threeSwipe && cfg_.gestures) {
@@ -1096,7 +1131,7 @@ class Pointer {
     // gone 10 ms later, empty 20 ms later), with the remaining-finger hold kept when a finger is still counted. The
     // return says whether that pulse carried the tap - a finger lifting earlier already ended the gesture, and then
     // this tap (still within it) is the plain device's, not a lost one.
-    const bool mtTapPulsed = mt_.finalize(tapButton, fingers != 0, &mo);
+    const bool mtTapPulsed = mt_.finalize(tapButton, fingers != 0, ms, travel_ <= cfg_.tapTravel, &mo);
     if (tapButton) {
       ++taps_;
       if (!claimedTap || !mtTapPulsed) {
@@ -1153,11 +1188,15 @@ class Pointer {
   uint32_t swipes() const { return swipes_; }
 
  private:
+  // The touch so far may still be a tap.
+  bool tapStill(uint64_t ms) const
+  {
+    return cfg_.tap && !pressed_ && !ignored_ && !tapDisqualified_ && ms - downMs_ <= cfg_.tapMs && travel_ <= cfg_.tapTravel;
+  }
   uint8_t finishTouch(uint64_t ms, bool buttonsDown)
   {
     const uint64_t duration = ms - downMs_;
-    bool tapped = cfg_.tap && !buttonsDown && !pressed_ && !ignored_ && !tapDisqualified_ &&
-                  duration <= cfg_.tapMs && travel_ <= cfg_.tapTravel;
+    bool tapped = !buttonsDown && tapStill(ms);
     if (tapped && cfg_.tapVeto && cfg_.tapVeto(cfg_.tapVetoContext, uint32_t(duration))) {
       tapped = false;
       g_.vetoed = true;
@@ -1228,6 +1267,7 @@ class Pointer {
   bool touching_ = false, pressed_ = false, pressing_ = false, second_ = false, continuation_ = false, countSeen_ = false;
   bool gestureDone_ = false, ignored_ = false, typed_ = false, swipeDone_ = false, tapDisqualified_ = false;
   bool palmBlocked_ = false;
+  bool afterDrag_ = false;   // the touch began while macOS might hold a three-finger drag's button
   bool frameClaim_ = false, claimedTouch_ = false;   // this frame's MT claim; the touch has been claimed at all
   int32_t x_ = 0, y_ = 0, moveX_ = 0, moveY_ = 0, scrollX_ = 0, scrollY_ = 0, swipeX0_ = 0, swipeY0_ = 0;
   uint32_t travel_ = 0, lockX_ = 0, lockY_ = 0;

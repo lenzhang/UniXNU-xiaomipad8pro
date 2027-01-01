@@ -6,6 +6,8 @@
 // hold, the claimed tap's header pulse and press bit, the typing guard, palm and resting-thumb exclusion, the detach
 // release sequence, and the device's feature answers (the 9400 x 4200 surface) with the frame encoding.
 #include "CoverFixture.h"
+#include "CoverInject.h"
+#include <string>
 
 static const pianotouch::MtFinger &finger(const CoverMtFrame &frame, unsigned i)
 {
@@ -517,6 +519,187 @@ static void testMtFrameClockPacedCoalescedAndDecay()
   CHECK(clk.next(5) == 5);
 }
 
+// What macOS does with the cover's two devices while Accessibility's three-finger drag is on, as far as W-539 needs it, from 27.3's
+// MultitouchHID (MTTapDragManager, MTDragManagerEventQueue): three fingers that move hold the button; after their lift it stays down for
+// 625 ms, longer while a finger rests on the same trackpad; one finger of that trackpad that moves puts it up before the pointer goes.
+// The plain pointer is another device: its movement goes wherever the button is, and its click is its own.
+struct ThreeFingerDragMac {
+  static constexpr uint64_t kHoldMs = 625;
+  static constexpr int32_t kMoves = 40;   // surface units, under half a millimetre
+  bool held = false;
+  unsigned down = 0;
+  uint64_t upMs = 0;
+  int32_t x0 = 0, y0 = 0;
+  unsigned dragged = 0, lateDragged = 0, moved = 0, clicks = 0;   // pointer movements with the button, those after the lift, without it
+  uint8_t plain = 0;
+
+  void move(bool afterLift)
+  {
+    if (held) ++dragged, lateDragged += afterLift;
+    else ++moved;
+  }
+  void frame(const CoverMtFrame &fr, uint64_t ms)
+  {
+    unsigned n = 0;
+    int32_t x = 0, y = 0;
+    for (unsigned i = 0; i < fr.n; ++i)
+      if (fr.f[i].state == pianotouch::kMtStateStart || fr.f[i].state == pianotouch::kMtStateTouching) {
+        ++n;
+        x = fr.f[i].x;
+        y = fr.f[i].y;
+      }
+    if (n != down) {
+      if (down && !n) upMs = ms;
+      x0 = x;
+      y0 = y;
+      down = n;
+      return;
+    }
+    if (!n || std::abs(x - x0) + std::abs(y - y0) < kMoves) return;
+    if (n >= 3) held = true;
+    else if (held) held = false;
+    if (n != 2) move(n == 1);
+  }
+  void pass(CoverFixture &cover, size_t &frames, size_t &reports, uint64_t ms)
+  {
+    if (held && !down && ms - upMs > kHoldMs) held = false;
+    for (; reports < cover.pointer.size(); ++reports) {
+      const PointerReport &r = cover.pointer[reports];
+      if (r[0] && !plain) ++clicks;
+      plain = r[0];
+      if (r[1] || r[2] || r[3] || r[4]) move(true);
+    }
+    for (; frames < cover.mt.size(); ++frames)
+      for (unsigned i = 0; i < cover.mt[frames].frameCount; ++i)
+        frame(cover.mt[frames].frames[i], ms + cover.mt[frames].frames[i].dtMs);
+  }
+};
+
+struct Played {
+  CoverFixture cover{{.mt = true}};
+  ThreeFingerDragMac mac;
+  size_t frames = 0, reports = 0;
+  uint64_t ms = 1000;
+
+  Played() { CHECK(cover.i2cRead(packet({coverState(0x23)}), 0)); }
+  void play(const std::string &text)
+  {
+    static pianotouch::InjectScript script;
+    CHECK(coverInjectParse(text.data(), unsigned(text.size()), script) == 0);
+    for (uint32_t t = 0;; t += kInjectFrameMs, ms += kInjectFrameMs) {
+      TouchReport report;
+      coverInjectReport(script, t, report.data());
+      CHECK(cover.i2cRead(packet({report}), ms));
+      mac.pass(cover, frames, reports, ms);
+      if (t >= script.totalMs) break;
+    }
+  }
+};
+
+// Three fingers 1200 counts (35 mm) to the right, then up: the tablet row's script, docs/drivers/keyboard.md.
+static const std::string kDrag = "40:800,900;1100,800;1400,900 400:2000,900;2300,800;2600,900 ";
+
+// W-539 (user report 6b1ee9e6): after a three-finger drag the window went on with the pointer.
+static void testMtOneFingerEndsThreeFingerDrag()
+{
+  for (const char *gap : {"40:", "120:", "300:", "560:", "620:"}) {
+    Played p;
+    p.play(kDrag + gap + " 24:1600,1000 300:2200,1000 40:");
+    CHECK(p.mac.dragged > 20);        // the window moved with the three fingers
+    CHECK(p.mac.lateDragged == 0);    // and never after them
+    CHECK(!p.mac.held && p.mac.moved > 10);                // the pointer did
+    CHECK(p.mac.clicks == 0);
+  }
+  {   // later than any hold: the plain pointer's, from its first movement
+    Played p;
+    p.play(kDrag + "760: 24:1600,1000 300:2200,1000 40:");
+    CHECK(p.mac.lateDragged == 0 && p.mac.moved > 10);
+    CHECK(!p.cover.mt.back().claimed && p.cover.pointer.size() > 10);
+  }
+  {   // fingers that lift one after another, as a hand's do: the one left over moves nothing, the next touch ends the drag
+    Played p;
+    p.play(kDrag + "16:2000,900;2300,800 24:2000,900 80: 24:1600,1000 300:2200,1000 40:");
+    CHECK(p.mac.lateDragged == 0 && !p.mac.held && p.mac.moved > 10);
+  }
+  {   // one finger rests, which keeps the button down on a Mac too, lifts, and another strokes
+    Played p;
+    p.play(kDrag + "200: 500:1600,1000 300: 24:1600,1000 300:2200,1000 40:");
+    CHECK(p.mac.lateDragged == 0 && !p.mac.held && p.mac.moved > 10);
+  }
+  {   // three fingers again within the hold: the drag goes on, as on a Mac
+    Played p;
+    p.play(kDrag + "200:");
+    const unsigned before = p.mac.dragged;
+    p.play(kDrag + "40:");
+    CHECK(p.mac.dragged > before + 20 && p.mac.lateDragged == 0);
+  }
+}
+
+// What one finger's touch in that time does otherwise: a tap is one plain click and nothing for the multitouch device, which would click
+// too with "Tap to click" on; a press stays the plain pointer's; once a stroke ended the drag, the next touch is an ordinary one.
+static void testMtOneFingerAfterDragTapPressAndNext()
+{
+  {
+    Played p;
+    p.play(kDrag + "200:");
+    const size_t frames = p.cover.mt.size();
+    p.play("80:1600,1000 40:");
+    CHECK(p.mac.clicks == 1 && p.cover.pointer.size() == 2 && p.cover.pointer.back() == kPointerUp);
+    for (size_t i = frames; i < p.cover.mt.size(); ++i) CHECK(p.cover.mt[i].frameCount == 0);
+  }
+  {
+    Played p;
+    p.play(kDrag + "200:");
+    const size_t frames = p.cover.mt.size();
+    for (uint8_t pressed : {0, 1, 0}) {
+      CHECK(p.cover.i2cRead(packet({contacts(pressed, 1, {{1, 1600, 1000}})}), p.ms += 40));
+    }
+    CHECK((p.cover.pointer == std::vector<PointerReport>{{1}, {0}}));
+    CHECK(p.cover.i2cRead(packet({contacts(0, 1, {{1, 1700, 1000}})}), p.ms += 80));
+    CHECK((p.cover.pointer.back() == PointerReport{0, 100}));
+    for (size_t i = frames; i < p.cover.mt.size(); ++i) CHECK(p.cover.mt[i].frameCount == 0);
+  }
+  {
+    Played p;
+    p.play(kDrag + "100: 24:1600,1000 300:2200,1000 80:");
+    const size_t frames = p.cover.mt.size(), reports = p.cover.pointer.size();
+    CHECK(reports == 0);   // the whole stroke went one way
+    p.play("24:1600,1000 200:2000,1000 40:");
+    CHECK(p.cover.pointer.size() > reports + 10);
+    for (size_t i = frames; i < p.cover.mt.size(); ++i) CHECK(!p.cover.mt[i].claimed);
+  }
+  {   // after two fingers (a scroll) one finger is the plain pointer's at once
+    Played p;
+    p.play("40:800,900;1100,900 300:800,1500;1100,1500 100: 24:1600,1000 200:2000,1000 40:");
+    CHECK(p.cover.pointer.size() > 10 && p.mac.lateDragged == 0);
+  }
+  {   // another finger joins the stroke: two fingers' gesture, started once each, ended once
+    Played p;
+    p.play(kDrag + "100: 24:1600,1000 200:2000,1000 100:2000,1000;2300,1000 100:2000,1400;2300,1400 40:");
+    unsigned starts = 0, lifts = 0;
+    for (const CoverMtOut &o : p.cover.mt)
+      for (unsigned i = 0; i < o.frameCount; ++i)
+        for (unsigned j = 0; j < o.frames[i].n; ++j) {
+          starts += o.frames[i].f[j].state == pianotouch::kMtStateStart;
+          lifts += o.frames[i].f[j].state == pianotouch::kMtStateLift;
+        }
+    CHECK(starts == 5 && lifts == 5 && p.cover.pointer.empty());
+  }
+}
+
+static void testInjectScript()
+{
+  static pianotouch::InjectScript script;
+  const auto parse = [](const char *text) { return coverInjectParse(text, unsigned(std::string_view(text).size()), script); };
+  CHECK(parse("40:1,1;2,2;3,3;4,4") != 0 && parse("40:p100,100,5") != 0 && parse("") != 0 && parse("40:3200,0") != 0);
+  CHECK(parse("40:100,200 80:300,200 20:") == 0 && script.totalMs == 140);
+  TouchReport report;
+  coverInjectReport(script, 80, report.data());
+  CHECK((report == contacts(0, 1, {{1, 200, 200}})));
+  coverInjectReport(script, 140, report.data());
+  CHECK(report == kLift);
+}
+
 int main()
 {
   testLegacyFallbackByteIdentical();
@@ -531,6 +714,9 @@ int main()
   testMtReplacementCarriesLiftAndStart();
   testMtFeatureAnswersAndFrameEncoding();
   testMtFrameClockPacedCoalescedAndDecay();
+  testInjectScript();
+  testMtOneFingerAfterDragTapPressAndNext();
+  testMtOneFingerEndsThreeFingerDrag();
   std::puts("cover_mt_host: fallback byte-identity, split, coordinate map, lifecycle, tap pulse, typing guard, "
-            "release, claim button hold, physical buttons during a claim, staggered tap, replacement start, feature answers and paced clock passed");
+            "release, claim button hold, physical buttons during a claim, staggered tap, replacement start, feature answers, paced clock and one finger after a three-finger drag passed");
 }

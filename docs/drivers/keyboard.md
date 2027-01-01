@@ -92,7 +92,7 @@ which are unchanged.
 | `piano-keyboard-hall-pull=1\|3` | 0 | opt-in TLMM pull override for gpio80 (1 down, 3 up); 0 preserves the DT value (the cover3 probe uses 3) |
 | `piano-keyboard-hall-active-low=0` | 1 | Ubuntu DT polarity: 1 means raw low is closed and high is open; 0 inverts it |
 | `piano-keyboard-hall-trace=1` | 0 | log every gpio80 poll as raw level, logical level, edge-latch state and accepted state |
-| `piano-keyboard-hall-sim=1` | 0 | registers `machdep.piano_keyboard_hall_sim` (root writes 0 closed, 1 open, -1 the sensor): a test's cover, accepted and published like gpio80's (PianoPolicy and the clamshell see a close/open), real samples ignored while set; a system wake gives the cover back to the sensor (`HallSim.h`, `keyboard_host` `testHallSim`). Without the argument the sysctl does not exist. What only a physical close adds: the magnet, gpio80 and the kernel's cover-open wake |
+| `piano-keyboard-hall-sim=1` | 0 | registers `machdep.piano_keyboard_hall_sim` (root writes 0 closed, 1 open, -1 the sensor): a test's cover, accepted and published like gpio80's (PianoPolicy and the clamshell see a close/open), real samples ignored while set; a system wake gives the cover back to the sensor (`HallSim.h`, `keyboard_host` `testHallSim`). Also registers `machdep.piano_keyboard_touch_inject`: root writes a script of touches, played as the touchpad's reports with or without a cover (`CoverInject.h`; the row in §6a). Without the argument neither sysctl exists. What only a physical close adds: the magnet, gpio80 and the kernel's cover-open wake |
 | `piano-keyboard-hall2=1` | 0 | the cover's table hall (gpio11, `sns_oem_hall.json`'s `.table_hall`): a read-only survey — one CTL/IO/INTR_CFG line at start, every edge logged with its time next to gpio80's accepted state (the fold/unfold log records the polarity). No property, no rule: nothing but the log changes |
 | `piano-keyboard-lid=1` / `2` | 0 | tell IOPMrootDomain the hall state as a clamshell: 1 with clamshell sleep disabled first, 2 with it allowed |
 | `piano-keyboard-touchpad=V` | 1 | touchpad command value on attach (2: not sent) |
@@ -146,6 +146,41 @@ determineResolution` divides the relative X element's and the Wheel's logical ra
   line names the press's button (`pressed (left)` / `pressed (right)`), `a resting thumb left out` and `tap dropped (a finger on the
   screen)`; the alive line is two lines now (the console cut the first at ~255 characters) with the vetoed taps and the LED
   requests; every LED request from macOS (`LED request N from macOS: 0x02 (Caps Lock on)`) and every 0x2e command is logged.
+- **After a three-finger drag** (W-539, 2027-01-01; host-tested, not run on a tablet). With Accessibility's three-finger drag on, macOS keeps the
+  button down after the lift so that the hand can be set down again, and a one-finger move in that time dragged the window on
+  (*user report*: three of five one-finger starts came 390, 438 and 489 ms after the lift).
+  - *Binary* (MultitouchHID of 27.3, `MTTapDragManager`): the hold is 625 ms, looked at every 25 ms. More fingers down than at the lift
+    prolong it. The first one-finger movement **on the same trackpad** ends it: the button goes up before the pointer moves.
+  - Our lift frames are right (lift, gone 10 ms later, empty 20 ms later). But one finger has been the plain pointer's since gestures went
+    to the multitouch device (c5e38b11e6): another device, whose movement does not end the hold.
+  - Now one finger that lands within 700 ms (`kDragHoldMs`) after a touch of three fingers goes to the multitouch device too, once it is no
+    tap any more (`-tap-ms`, `-tap-travel`); until then the pointer waits. A tap is the plain device's click, once. Pressed first, it is the
+    plain pointer's. The touch after such a stroke is an ordinary one.
+  - Cost: the driver does not know the setting, so without three-finger drag too this one stroke starts up to 4.4 mm or 220 ms late and has
+    the trackpad's pointer curve.
+  - **Every finger through the multitouch device**, as on a Mac, would also stop a running scroll at a touch and give the native curve. It is
+    not done here, because it changes what everybody has: the pointer's speed (the trackpad's curve and setting, not the mouse's);
+    tap-to-click (macOS's own is off by default, and with it on a tap would click twice beside ours); every stroke would wait for the tap
+    decision, or ours would go. TopCase's class ignores our button bit, so presses would need another header (*binary*, never run). The typing
+    guard is in this driver and would stay; the login window has the same plugin (*inferred*); the start menu is before macOS.
+  - The panel's virtual trackpad has one device for every finger, so a one-finger move ends the drag there (`touch_trackpad_host`).
+  - **Tablet row.** Start with `piano-keyboard-hall-sim=1`. Switch on three-finger drag (System Settings > Accessibility > Pointer Control >
+    Trackpad Options). Put the pointer on the title bar of a window on the left half of the screen. Run `dragprobe 10`
+    (`tooling/native/piano-cursor-probe`) in the tablet's Terminal, then:
+
+    ```sh
+    sudo sysctl machdep.piano_keyboard_touch_inject="40:800,900;1100,800;1400,900 400:2000,900;2300,800;2600,900 200: 24:1600,1000 300:2200,1000 40:"
+    ```
+
+    | Read | Before | Now |
+    |---|---|---|
+    | `dragprobe` at the one finger's moves, from about 200 ms after the lift | `left=1` while x grows, `left=0` only 625 to 650 ms after the lift | `left=0` no later than the first new x |
+    | the window | goes on with the one finger | stays where the three fingers left it |
+
+    "Before" is *binary* and the user's log: a build without this change has no such sysctl. The hold itself shows on this one: the script
+    cut after `200:` leaves `left=1` for 625 to 650 ms after the lift.
+    Both need `left=1` during the three-finger part: without it the setting is off and the run says nothing. Controls: `760:` in place of
+    `200:` has `left=0` before the one finger in both; `200: 40:1600,1000 40:` at the end (a tap) gives one click, not two.
 - **Typing.** A touch that starts within 250 ms of a key going down is ignored (palm or thumb while typing); its press still clicks.
 - **Gestures.** Three fingers moving 9 mm along one axis, once per touch: up Mission Control (Control+Up), down App Exposé
   (Control+Down), left the Space to the right (Control+Right), right the Space to the left (Control+Left), sent through the

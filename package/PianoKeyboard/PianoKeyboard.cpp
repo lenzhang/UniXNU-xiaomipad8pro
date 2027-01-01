@@ -68,7 +68,8 @@
 //   piano-keyboard-hall=0       do not read gpio80 at all
 //   piano-keyboard-hall-sim=1   machdep.piano_keyboard_hall_sim (root writes 0 closed, 1 open, -1 the sensor): a test's cover
 //                               (HallSim.h), accepted and published like gpio80's; a system wake gives the cover back to the
-//                               sensor. Default 0: the sysctl does not exist
+//                               sensor. Also machdep.piano_keyboard_touch_inject (CoverInject.h): a script of touches, played as
+//                               the touchpad's reports, with or without a cover. Default 0: neither sysctl exists
 //   piano-keyboard-lid=1        tell IOPMrootDomain the hall state (kIOPMClamshellClosed/Opened), with clamshell sleep disabled
 //                               first (kIOPMDisableClamshell); =2 the same with clamshell sleep allowed (kIOPMEnableClamshell).
 //                               Default 0: nothing is sent (native sleep is untested and could hang)
@@ -120,6 +121,7 @@ extern "C" void piano_dpu_display_input(void);   // PianoDpu: input ends a still
 #include "TrackpadDelivery.h"
 #include "CmdDb.h"
 #include "HallSim.h"                                 // machdep.piano_keyboard_hall_sim (piano-keyboard-hall-sim=1)
+#include "CoverInject.h"                             // machdep.piano_keyboard_touch_inject (the same argument)
 #include "CoverPower.h"                              // the closed-cover gate, gpio95's sleep latch, the MCU following the display
 #include "CoverIrq.h"
 #include "CoverAuth.h"                                // the cover's authentication rounds
@@ -311,6 +313,56 @@ void registerHallSim()
   sysctl_register_oid(&gOidHallSim);
   note("piano-keyboard-hall-sim=1: machdep.piano_keyboard_hall_sim registered (root writes 0 closed, 1 open, -1 the sensor): a "
        "test's cover, published like gpio80's; a system wake gives the cover back to the sensor");
+}
+
+// machdep.piano_keyboard_touch_inject (piano-keyboard-hall-sim=1 only): CoverInject.h's script, parsed by the writer under the lock, taken by
+// the serving thread. A read answers with the scripts taken and whether one is being played.
+pianotouch::InjectScript gTouchScript;
+uint32_t gTouchScripts = 0;
+volatile uint32_t gTouchScriptsTaken = 0, gTouchPlaying = 0;
+IOLock *gTouchScriptLock = nullptr;
+struct sysctl_oid gOidTouchScript;
+
+int sysctlTouchScript(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  char line[64];
+  snprintf(line, sizeof line, "scripts=%u playing=%u", __atomic_load_n(&gTouchScriptsTaken, __ATOMIC_ACQUIRE),
+           __atomic_load_n(&gTouchPlaying, __ATOMIC_ACQUIRE));
+  int e = SYSCTL_OUT(req, line, strlen(line) + 1);
+  if (e || !req->newptr) return e;
+  const size_t length = req->newlen;
+  if (!length || length >= pianotouch::kInjectMaxText) return EINVAL;
+  char *text = static_cast<char *>(IOMallocZeroData(pianotouch::kInjectMaxText));
+  if (!text) return ENOMEM;
+  e = SYSCTL_IN(req, text, length);
+  unsigned error = 0;
+  if (!e) {
+    IOLockLock(gTouchScriptLock);
+    error = coverInjectParse(text, unsigned(length), gTouchScript);
+    if (error) gTouchScript.count = gTouchScript.totalMs = 0;
+    else ++gTouchScripts;
+    IOLockUnlock(gTouchScriptLock);
+    if (error) e = EINVAL;
+    else gHallWake->kick();
+  }
+  IOFreeData(text, pianotouch::kInjectMaxText);
+  if (error) note("touch inject: refused at character %u", error);
+  return e;
+}
+
+void registerTouchScript()
+{
+  gTouchScriptLock = IOLockAlloc();
+  if (!gTouchScriptLock) return;
+  gOidTouchScript.oid_parent = &sysctl__machdep_children;   // filled in at run time as gOidHallSim is
+  gOidTouchScript.oid_number = OID_AUTO;
+  gOidTouchScript.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidTouchScript.oid_name = "piano_keyboard_touch_inject";
+  gOidTouchScript.oid_handler = sysctlTouchScript;
+  gOidTouchScript.oid_fmt = "A";
+  gOidTouchScript.oid_descr = "PianoKeyboard: touchpad reports from a script (CoverInject.h; root, piano-keyboard-hall-sim=1)";
+  gOidTouchScript.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gOidTouchScript);
 }
 
 // What a report about a cover that stopped typing needs, in one line of machdep.piano_keyboard_auth: the serving thread's copy, so a
@@ -658,6 +710,9 @@ class PianoKeyboard : public IOService {
   // The table hall's survey (gpio11, piano-keyboard-hall2=1): its edge latch and the edges seen (logged, nothing published).
   bool fHall2Edge = false;
   uint32_t fHall2Edges = 0;
+  // machdep.piano_keyboard_touch_inject: the script being played (the next report's time, 0 none)
+  uint32_t fScriptSeen = 0;
+  uint64_t fScriptStartMs = 0, fScriptDueMs = 0;
   // the LED request from IOHIDFamily's side
   volatile uint32_t fLedRequests = 0, fLedWanted = 0;
   uint32_t fLedSeen = 0;
@@ -723,6 +778,7 @@ class PianoKeyboard : public IOService {
   void unblank(const char *why, bool retry = false);
   void sleepPark();
   void kickServe();
+  void playTouch(uint64_t now);
   static bool panelPublished(void *target, void *, IOService *, IONotifier *);
   static IOReturn displayInterest(void *target, void *ref, UInt32 type, IOService *provider, void *arg, vm_size_t size);
   void releaseAll();
@@ -809,6 +865,7 @@ bool PianoKeyboard::start(IOService *provider)
   if (gArgs.hallSim) {
     gHallWake = &fIrq;
     registerHallSim();
+    registerTouchScript();
   }
   registerAuthLog();
   fSleepLock = IOLockAlloc();
@@ -1764,7 +1821,7 @@ void PianoKeyboard::dispatch(const Report &r)
   }
   case kIdTouchpad: {
     ++fTouch;
-    if (!fGate.pass() || fSession.pad.userDisabled) return;
+    if (!fScriptDueMs && (!fGate.pass() || fSession.pad.userDisabled)) return;   // a test's script needs no cover
     if (!fTouchSeen) note("touchpad detected (first report 0x19): a cover with a touchpad");
     fTouchSeen = true;
     uint8_t out[2][kPointerBytes];
@@ -1887,6 +1944,7 @@ void PianoKeyboard::waitForEdge(uint32_t control, PollMode mode)
     due.add(fRounds.deadline());
   }
   due.add(fCover.deadline());
+  due.add(fScriptDueMs);
   if (fHall >= 0 && !fIrq.hall.live() && !fHallDebounce.pending()) due.add(fHallNextMs);
   if (!fIrq.status.live()) due.add(now + fPoll.config().hallMs);
   const bool recovering = fConsecutiveErrors >= 50;
@@ -1901,6 +1959,35 @@ void PianoKeyboard::waitForEdge(uint32_t control, PollMode mode)
            level(kStatus) != fStatusLevel || hallChangedOnArm();
   });
   fWaitedMs = nowMs() - now;
+}
+
+// The next report of a test's script (CoverInject.h), one every kInjectFrameMs, the last one with every finger up.
+void PianoKeyboard::playTouch(uint64_t now)
+{
+  if (!gTouchScriptLock) return;
+  IOLockLock(gTouchScriptLock);
+  if (fScriptSeen != gTouchScripts) {
+    fScriptSeen = gTouchScripts;
+    fScriptStartMs = fScriptDueMs = now;
+    __atomic_store_n(&gTouchPlaying, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTouchScriptsTaken, fScriptSeen, __ATOMIC_RELEASE);
+  }
+  if (!fScriptDueMs || now < fScriptDueMs) {
+    IOLockUnlock(gTouchScriptLock);
+    return;
+  }
+  Report r = {};
+  r.id = kIdTouchpad;
+  r.length = kTouchpadBytes;
+  const uint32_t t = uint32_t(now - fScriptStartMs);
+  uint8_t bytes[kTouchpadBytes];
+  coverInjectReport(gTouchScript, t, bytes);
+  r.bytes = bytes;
+  const bool last = t >= gTouchScript.totalMs;
+  IOLockUnlock(gTouchScriptLock);
+  dispatch(r);
+  fScriptDueMs = last ? 0 : now + kInjectFrameMs;
+  if (last) __atomic_store_n(&gTouchPlaying, 0u, __ATOMIC_RELEASE);
 }
 
 void PianoKeyboard::serve()
@@ -2014,6 +2101,7 @@ void PianoKeyboard::serve()
       sendCommand(kCmdKeyboardPower, 1, "keyboard power (every 12 s)");
       fKeepaliveMs = now + 12000;
     }
+    playTouch(nowMs());
     backlight(fBacklight.tick(nowMs()), "backlight (idle: off)");
     authTick(nowMs());
     const uint64_t elapsed = now - fStartMs;

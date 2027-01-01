@@ -197,6 +197,7 @@ struct PianoKeyboard {
   void published(const char *key){if(!strcmp(key,"piano-keyboard-hall"))test.accepted=nowMs();}
   bool policyAnswer(bool*,bool*){return false;}
   bool simHall(uint64_t,bool){return false;}
+  void playTouch(uint64_t){}   // cover_mt_host.cpp plays the scripts
   void lidNotify(bool){}
   void releaseAll(){}
   void describe(uint64_t){}
