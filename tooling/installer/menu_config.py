@@ -14,6 +14,7 @@ MENU = 'EFI/UniXNU/unixnu.toml'
 PAYLOADS = 'EFI/UniXNU/Payloads'
 KERNEL, SEED = 'kernel.macho', 'scratch-data.img'
 MACOS, ROLLBACK = 'macos', 'macos-rollback'
+DDR_GEARS = 'piano-ddr-skip', 'piano-ddr-max'
 ACTIONS = (('reset', 'Restart', 'reset'), ('shutdown', 'Power off', 'shutdown'))
 _ID = re.compile(r'''^\s*id\s*=\s*["']([^"']+)["']''', re.M)
 
@@ -123,6 +124,17 @@ def carry_args(shipped, live, new):
     changed = {key: word for key, word in now.items() if was.get(key) != word}
     words = [changed.pop(name(w), w) for w in new.split() if name(w) in now or name(w) not in was]
     return ' '.join(words + list(changed.values()))
+
+
+def ddr_gears(line, live, skip, most):
+    """LINE, macOS's arguments, with the gears of the DDR it must not use (package/include/PianoDdrGears.h): SKIP the one that Android leaves
+    out on this tablet, MOST the highest that its memory test allows, in MHz, 0: none. What an earlier run found stays: LIVE is the line
+    of before. Without any of it LINE is as it was."""
+    had = dict(word.split('=', 1) for word in live.split() if '=' in word)
+    earlier = [int(had.get(name, '')) if had.get(name, '').isdecimal() else 0 for name in DDR_GEARS]
+    found = skip or earlier[0], min(filter(None, (most, earlier[1])), default=0)
+    return ' '.join([word for word in line.split() if word.split('=', 1)[0] not in DDR_GEARS] +
+                    [f'{name}={mhz}' for name, mhz in zip(DDR_GEARS, found) if mhz])
 
 
 def set_default_system(text, system):

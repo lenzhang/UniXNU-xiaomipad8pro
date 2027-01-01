@@ -1950,6 +1950,63 @@ static void test_concurrent_ddr(void)
     free(m);
 }
 
+/* UniXNU-piano (W-540): gears of the DRAM a tablet must not use. cmd-db as the tablets have it: a field of MC0 is kB/s / 1200, so the top
+ * gears are 15870 (clusters, 4000 kB/s for each MHz) or 15498 (the GPU's table), 4224 MHz 14080 or 13750, 3686 MHz 11998, 3187 MHz 10374. */
+static void test_ddr_left_out(void)
+{
+    Sm8750RpmhResources res;
+    Spec k90 = Default;
+    k90.k90_bcm = 1;
+    load(&k90);
+    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    static const struct {
+        uint32_t skip, max, kbps, want;     /* want: MC0's peak field */
+    } rows[] = {
+        {4761, 0, 19044000, 13750}, {4761, 0, 18597656, 13750}, {4761, 0, UINT32_MAX, 13750},   /* above the highest: the next lower */
+        {4761, 0, 16896000, 13750}, {4761, 0, 16500000, 13750}, {4761, 0, 14398437, 11998}, {4761, 0, 2136718, 1780},
+        {4761, 0, 1000000, 833},
+        {3686, 0, 14744000, 13750}, {3686, 0, 14398437, 13750}, {3686, 0, 12800000, 13750},     /* in the middle: the next higher */
+        {3686, 0, 12748000, 10374}, {3686, 0, 19046400, 15498}, {3686, 0, UINT32_MAX, 15498},
+        {547, 0, 1000000, 4404},
+        {0, 3187, 19044000, 10374}, {0, 3187, 14744000, 10374}, {0, 3187, 12748800, 10374}, {0, 3187, 10687500, 8906},
+        {3187, 3686, 12449218, 11998}, {3686, 3686, 19044000, 10374}, {4761, 4224, 19044000, 13750},
+        {4224, 4224, 12449218, 10374}, {4224, 4224, 16500000, 11998},
+    };
+    for (unsigned i = 0; i < sizeof rows / sizeof *rows; i++) {
+        uint32_t skip = rows[i].skip, max = rows[i].max, now[2];
+        Sm8750RpmhRequest before[2], gmu, host;
+        uint32_t none[2] = {0, 0};
+        Sm8750RpmhDdrLeaveOut(res.mc0.addr, res.mc0.unit, res.mc0.width, &none[0], &none[1]);
+        CHECK(!Sm8750RpmhDdrLeftOut(NULL, NULL));
+        CHECK(!Sm8750RpmhGmuBwRequest(&res, rows[i].kbps, &before[0]) && !Sm8750RpmhHostDdrRequest(&res, peak(rows[i].kbps), &before[1]));
+        Sm8750RpmhDdrLeaveOut(res.mc0.addr, res.mc0.unit, res.mc0.width, &skip, &max);
+        CHECK(Sm8750RpmhDdrLeftOut(&now[0], &now[1]) && now[0] == rows[i].skip && now[1] == rows[i].max && skip == now[0] && max == now[1]);
+        CHECK(!Sm8750RpmhGmuBwRequest(&res, rows[i].kbps, &gmu) && !Sm8750RpmhHostDdrRequest(&res, peak(rows[i].kbps), &host));
+        if (gmu.cmd[1].data != (0x20000000 | rows[i].want) || host.cmd[1].data != gmu.cmd[1].data) {
+            fprintf(stderr, "row %u: GMU %#x host %#x, expected %u\n", i, gmu.cmd[1].data, host.cmd[1].data, rows[i].want);
+            exit(1);
+        }
+        /* SH0 (the LLCC) and ACV are as before; no need stays no need. */
+        CHECK(gmu.cmd[0].data == before[0].cmd[0].data && gmu.cmd[2].data == before[0].cmd[2].data && gmu.wait_mask == before[0].wait_mask);
+        CHECK(host.cmd[0].data == before[1].cmd[0].data && host.cmd[2].data == before[1].cmd[2].data);
+        CHECK(!Sm8750RpmhGmuBwRequest(&res, 0, &gmu) && !gmu.cmd[1].data);
+        CHECK(!Sm8750RpmhHostDdrRequest(&res, peak(0), &host) && host.cmd[1].data == 0x20004001);
+    }
+    /* Averages count as the peak they would add up to, on top of nobody else's. */
+    uint32_t skip = 4761, max = 0;
+    Sm8750RpmhRequest r;
+    Sm8750RpmhDdrLeaveOut(res.mc0.addr, res.mc0.unit, res.mc0.width, &skip, &max);
+    CHECK(!Sm8750RpmhHostDdrRequest(&res, (Sm8750RpmhBandwidth){4 * 18000000u, 4257792}, &r) && r.cmd[1].data == (0x20000000 | 13750));
+    /* Numbers that are no gear are ignored, each for itself. */
+    skip = 4000, max = 3187;
+    Sm8750RpmhDdrLeaveOut(res.mc0.addr, res.mc0.unit, res.mc0.width, &skip, &max);
+    CHECK(!skip && max == 3187 && Sm8750RpmhDdrLeftOut(&skip, &max) && !skip && max == 3187);
+    skip = 4762, max = 1;
+    Sm8750RpmhDdrLeaveOut(res.mc0.addr, res.mc0.unit, res.mc0.width, &skip, &max);
+    CHECK(!skip && !max && !Sm8750RpmhDdrLeftOut(&skip, &max));
+    CHECK(!Sm8750RpmhHostDdrRequest(&res, peak(19044000), &r) && r.cmd[1].data == (0x20000000 | 15870));
+}
+
 int main(void)
 {
     test_cmd_db_copy();
@@ -1990,6 +2047,7 @@ int main(void)
     test_cpu_icc();
     test_display_ddr();
     test_concurrent_ddr();
+    test_ddr_left_out();
     puts("PASS: SM8750 RPMh cmd-db lookups, DRV-2 ACTIVE TCS protocol, DRV-2 lock and host vote policy");
     return 0;
 }

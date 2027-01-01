@@ -33,6 +33,7 @@ ALIKE = 4
 # MHz: gears of the DDR (ddr-freq-table in Xiaomi's device tree), from the top one down. Linux asks for all the bandwidth there is until every
 # device of the tree has its driver (icc_sync_state), which here is never: the DDR runs at the top all the time.
 GEARS = 4761, 4224, 3187, 2092
+TABLE = 547, 1353, 1555, 1708, 2092, 2736, 3187, 3686, 4224, 4761   # the whole table: a mark that names none of them is ignored
 SLOWER = '/sys/kernel/debug/qcom_aoss/ddr_frequency_mhz'   # asks the always-on processor for one fixed gear, until the next start
 RUNNING = '/sys/kernel/debug/qcom_stats/ddr_stats'
 # "ddr_freq=KHZ" in Android's partition mem names the gear which that very tablet must not use: Xiaomi's service ddr_freq writes it, the
@@ -41,6 +42,7 @@ MARK = '/dev/disk/by-partlabel/mem'
 # The LLCC's banks, and in each the count of ECC errors in its tags and in its data (llcc_v6_edac_reg_offset, *_ecc_error_status1).
 BANKS, ERRORS = (0x24800000, 0x25800000, 0x24c00000, 0x25c00000), (0x47450, 0x820f8)
 gear = GEARS[0]
+settled = 0   # the gear that settle() went down to since the start, 0: none
 waiting = []   # how this run shows its test, until the test is made
 doubtful = False   # data came out wrong in this run
 repairing = None   # tells the user that something is done again
@@ -52,7 +54,8 @@ def begin(show, repair=lambda: None):
     waiting[:], doubtful, repairing = [show], False, repair
     left_out = marked()
     if left_out is not None:
-        print(f'MEMORY DDR gear which Android leaves out on this tablet: {left_out or "none"}', flush=True)
+        print(f'MEMORY DDR gear which Android leaves out on this tablet: {left_out or "none"}'
+              f'{"" if left_out in (0, *TABLE) else ", which is no gear of this DDR: ignored"}', flush=True)
     if left_out == gear:
         slower(next(mhz for mhz in GEARS if mhz < gear))
 
@@ -198,14 +201,26 @@ def slower(mhz):
 def settle():
     """TEST; then the DDR one gear slower, and again one while TEST finds wrong lines there too. Without one that is right: that with the
     fewest."""
+    global settled
+    began = gear
     found = {gear: test()}
     for mhz in [mhz for mhz in GEARS if mhz < gear]:
         if not slower(mhz):
-            return
+            break
         found[mhz] = test()
         if not found[mhz]:
-            return
-    slower(min(found, key=found.get))
+            break
+    else:
+        slower(min(found, key=found.get))
+    if gear < began:
+        settled = gear
+
+
+def left_out():
+    """What macOS must keep away from as well (docs/drivers/ddr-gears.md), in MHz, 0: nothing: the one gear of Android's mark, and the
+    gear above which the test found the memory wrong."""
+    mark = marked()
+    return mark if mark in TABLE else 0, settled
 
 
 def ran():

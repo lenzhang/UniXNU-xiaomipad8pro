@@ -217,4 +217,5 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P
   --library-prefix _sm8750_scm_bridged --library-prefix _sm8750_scm_waitq \
   --library-prefix _piano_spmi_words \
   --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbBcm \
-  --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhAdspIcc | cut -c1-160 >&2
+  --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhAdspIcc \
+  --library-prefix _Sm8750RpmhDdrLeaveOut | cut -c1-160 >&2

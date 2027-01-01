@@ -268,3 +268,7 @@ onepluspad-2pro-macos, drivers/soc/gpu/Sm8750Gpu/adreno830/ (MIT, adreno830/LICE
 platform/sm8750/Sm8750Rpmh.c and tests/test_sm8750_rpmh.c (MIT, adreno830/LICENSE)
 use the Piano kernel's active vote helper under the shared DRV-2 lock. Kernel source
 and terms in patches/k27/UPSTREAM.rail-1228. The driver records its own level.
+
+UniXNU-piano's own (W-540, 2027-01-01, docs/drivers/ddr-gears.md): Sm8750RpmhDdrLeaveOut, Sm8750RpmhDdrLeftOut and ddr_word in
+platform/sm8750/Sm8750Rpmh.c/.h, their call in Adreno830Start.cpp (macOS only) and the GMU's AB condition in A830Hfi.cpp: no word for MC0
+asks for a gear of the DRAM that this tablet must not use. Without the two boot arguments every word is as before.

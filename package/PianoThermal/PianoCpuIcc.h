@@ -9,6 +9,7 @@ namespace pianothermal::cpuBus {
 struct Status {
   uint32_t ready, requestedKBps, appliedKBps, changes, failures, parkFailures;
   int32_t error;
+  uint32_t ddrSkipMhz, ddrMaxMhz;   // gears of the DRAM nobody here asks for (docs/drivers/ddr-gears.md); 0: none
   struct Bcm {
     uint32_t width, unit, peak;
   } mc0{}, sh0{};

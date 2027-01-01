@@ -68,6 +68,21 @@ class Menu(unittest.TestCase):
         self.assertEqual((kept, tail), (['data-persist=2', 'piano-island=0', 'piano-boot-args=macos'], ['piano-gpu=1', 'piano-dpu=2']))
         self.assertNotIn('piano-island', menu_config.carry_args(shipped, shipped, 'data-persist=2'))
 
+    def test_the_gears_this_tablet_must_not_use_stay_over_an_update(self):
+        shipped = 'data-persist=2  piano-gpu=1'
+        self.assertEqual(menu_config.ddr_gears(shipped, '', 0, 0), 'data-persist=2 piano-gpu=1')
+        for live, skip, most, words in (
+                ('', 4761, 0, 'piano-ddr-skip=4761'), ('', 0, 4224, 'piano-ddr-max=4224'),
+                ('piano-ddr-skip=4761 piano-ddr-max=4224', 0, 0, 'piano-ddr-skip=4761 piano-ddr-max=4224'),      # an earlier run's
+                ('piano-ddr-skip=4761 piano-ddr-max=3187', 3686, 4224, 'piano-ddr-skip=3686 piano-ddr-max=3187'),   # the mark is Android's word of now
+                ('piano-ddr-max=4224', 0, 3187, 'piano-ddr-max=3187'), ('piano-ddr-max piano-ddr-skip=x', 0, 0, '')):
+            with self.subTest(live=live, skip=skip, most=most):
+                line = menu_config.ddr_gears(menu_config.carry_args('a', f'a {live}', 'a b'), live, skip, most)
+                self.assertEqual(line, f'a b {words}'.strip())
+        # As piano-island: in the device tree the next update would not find them.
+        kept, tail = device_tree.boot_args.fit('piano-ddr-max=4224 piano-gpu=1 piano-ddr-skip=4761'.split(), menu_config.MACOS, force=True)
+        self.assertEqual((kept, tail), (['piano-ddr-max=4224', 'piano-ddr-skip=4761', 'piano-boot-args=macos'], ['piano-gpu=1']))
+
 
 class Identity(unittest.TestCase):
     def test_each_tablet_has_its_own_and_an_update_reads_it_back(self):

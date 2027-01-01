@@ -5,8 +5,11 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <string>
 
 namespace host {
 inline uint64_t now = 1000000, spinning, sleeping;       // ns; the locks held
@@ -14,6 +17,26 @@ inline unsigned allocations, failAt;                     // the failAt-th alloca
 inline bool refused() { return ++allocations == failAt; }
 inline int live;                                         // what start() still holds
 void *window(uint64_t base, uint32_t bytes);             // cpu_icc_host.cpp
+}
+
+// ---- boot arguments and the log
+using boolean_t = int;
+namespace host {
+inline uint32_t ddrSkip, ddrMax;                         // piano-ddr-skip and piano-ddr-max, 0: not on the line
+inline std::string log;
+}
+extern "C" inline boolean_t PE_parse_boot_argn(const char *name, void *value, int size)
+{
+  assert(size == 4);
+  const uint32_t given = !std::strcmp(name, "piano-ddr-skip") ? host::ddrSkip : !std::strcmp(name, "piano-ddr-max") ? host::ddrMax : 0;
+  if (given) std::memcpy(value, &given, 4);
+  return given != 0;
+}
+template <class... A> [[gnu::noinline]] void IOLog(const char *format, A... a)
+{
+  char line[256];
+  std::snprintf(line, sizeof line, format, a...);
+  host::log += line;
 }
 
 // ---- memory

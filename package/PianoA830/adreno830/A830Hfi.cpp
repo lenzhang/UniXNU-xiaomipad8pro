@@ -573,7 +573,8 @@ IOReturn A830Hfi::startLocked(const A830VoteTables &tables,const A830HfiStartOpt
         A830HfiAck answer;
         result=transact(A830_HFI_H2F_GET_VALUE,query,2,&answer,StepTransport+A830HfiM7AbQuery,A830HfiM7AbQuery,true);
         if(result!=kIOReturnSuccess) {started_=false;return result;}
-        ab_=answer.v5 && !answer.error && answer.value==1;
+        /* UniXNU-piano: no average of the GMU's own beside the rows while a gear of the DRAM is left out (Sm8750RpmhDdrLeaveOut). */
+        ab_=answer.v5 && !answer.error && answer.value==1 && !Sm8750RpmhDdrLeftOut(nullptr,nullptr);
     }
     /* M8 START before the OOB (1.3 item 10), unless pagani-gpu-hfi bit1 moves it behind the OOB (sendStart). */
     if(!(options.flags&A830HfiStartDeferStart) &&

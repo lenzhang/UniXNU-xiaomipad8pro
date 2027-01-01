@@ -51,6 +51,7 @@
 #include <PianoObserveSysctl.h>
 #include <PianoIrq.h>
 #include "AdspIcc.h"
+#include "../include/PianoDdrGears.h"
 #include <PianoRam.h>
 #include "AdspAudioHeap.h"
 #include "AdspIpcc.h"
@@ -715,6 +716,10 @@ void voteAdspIcc() {
     }
     adspicc::Vote vote;
     if (!rc) rc = adspicc::build(*db, vote);
+    uint32_t address, unit;
+    uint16_t width;
+    uint8_t vcd;
+    if (!rc && !Sm8750CmdDbBcm(db, "MC0", &address, &unit, &width, &vcd)) pianoDdrGears(address, unit, width);
     if (db) IOFreeData(db, sizeof(*db));
 
     char words[128] = {};

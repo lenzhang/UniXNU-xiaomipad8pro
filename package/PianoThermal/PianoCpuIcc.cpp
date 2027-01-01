@@ -7,6 +7,7 @@
 #include <kern/thread_call.h>
 #include <sys/errno.h>
 #include "PianoCpuIcc.h"
+#include "../include/PianoDdrGears.h"
 #include "../PianoPower/CpuIcc.h"
 #include "../PianoA830/adreno830/platform/sm8750/Sm8750BandwidthVotes.h"
 
@@ -114,6 +115,19 @@ bool allocate()
   return false;
 }
 
+void leaveOutGears()
+{
+  for (const auto &bcm : gPath.resources) {
+    if (bcm.busWidth != Sm8750RpmhMc0BusWidth) continue;
+    const PianoDdrGears asked = pianoDdrGears(bcm.addr, bcm.unit, bcm.width);
+    uint32_t skip = 0, max = 0;
+    Sm8750RpmhDdrLeftOut(&skip, &max);
+    if (asked.skip || asked.max)
+      IOLog("PianoThermal: DDR gears left out: skip=%u max=%u MHz (piano-ddr-skip=%u piano-ddr-max=%u; 0: none; no gear of this DDR: ignored)\n",
+            skip, max, asked.skip, asked.max);
+  }
+}
+
 }  // namespace
 
 void start(Peak peak)
@@ -131,6 +145,7 @@ void start(Peak peak)
   if (!rc && !allocate()) rc = -ENXIO;
   __atomic_store_n(&gError, rc, __ATOMIC_RELAXED);
   if (rc) return;
+  leaveOutGears();
   gPeak = peak;
   __atomic_store_n(&gReady, 1u, __ATOMIC_RELEASE);
   if (gVotes.withdraw(Votes::NotStarted, false)) gPort.enter();
@@ -163,6 +178,7 @@ Status status()
   Status result{};
   result.ready = ready();
   result.error = __atomic_load_n(&gError, __ATOMIC_RELAXED);
+  Sm8750RpmhDdrLeftOut(&result.ddrSkipMhz, &result.ddrMaxMhz);
   // The ready publication above acquires the immutable, VCD-sorted path.
   if (!result.ready) return result;
   const auto report = gVotes.report();

@@ -349,6 +349,25 @@ class Transactions(Case):
         found.append(b'second')
         self.assertEqual(run('reinstall-macos')[speakers.PATH], b'second')
 
+    def test_the_memory_gears_this_tablet_must_not_use_reach_macos(self):
+        """W-540: two words of macOS's entry, from Android's mark and the memory test of this run; an update without either keeps them."""
+        def words(t):
+            args = menu_config.parse(t.files()[tablet.MENU].decode())['macos']['args']
+            return [word for word in args.split() if word.startswith('piano-ddr-')]
+
+        def run(t, told, *arguments, **more):
+            with mock.patch.object(tablet.memory_check, 'left_out', lambda: told):
+                self.app(t, *arguments, **more).run()
+            return words(t)
+        t = self.installed('android-macos')
+        plain = t.files()[tablet.MENU]
+        self.assertEqual(run(t, (0, 0), 'reinstall-macos'), [])
+        self.assertEqual(t.files()[tablet.MENU], plain)   # nothing found: byte for byte as ever
+        self.assertEqual(run(t, (4761, 0), 'update', release=Release(t, **NEW)), ['piano-ddr-skip=4761'])
+        self.assertEqual(run(t, (0, 0), 'update', release=Release(t, **NEW)), ['piano-ddr-skip=4761'])
+        self.assertEqual(run(t, (0, 4224), 'reinstall-macos'), ['piano-ddr-skip=4761', 'piano-ddr-max=4224'])
+        self.assertEqual(run(t, (0, 0), 'update', release=Release(t, **NEW)), ['piano-ddr-skip=4761', 'piano-ddr-max=4224'])
+
     def test_an_update_keeps_the_data_and_not_the_version_before(self):
         def prepare():
             t = self.installed('android-macos')

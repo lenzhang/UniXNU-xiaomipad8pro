@@ -180,5 +180,34 @@ int main()
     const unsigned sent=rsc.sent;
     run(1000);
     CHECK(rsc.sent==sent);
+
+    /* UniXNU-piano (W-540): a tablet that must not use 4761 MHz. Everyone again, and the ADSP's start, which asks for all there is in both
+     * numbers: MC0 never holds more than 4224 MHz (a field is kB/s / 1200 here, as on the tablets) nor an average that could add to it. */
+    uint32_t skip=4761,most=0;
+    Sm8750RpmhResources real=res;
+    real.mc0.unit=real.sh0.unit=4800000;real.mc0.width=16;real.sh0.width=64;
+    Sm8750RpmhDdrLeaveOut(MC0,4800000,16,&skip,&most);
+    Sm8750RpmhHost limited;
+    Sm8750RpmhHostInit(&limited,&io,&real);
+    auto cpu=[](uint32_t kbps) {
+        cpuicc::Path path=cpuPath();
+        for(auto &bcm:path.resources) {bcm.unit=4800000;bcm.width=bcm.busWidth==16?64:16;}
+        uint32_t mask=0;
+        const Sm8750RpmhRequest request=path.request(kbps,mask);
+        Sm8750RpmhResult result{};
+        return Sm8750RpmhCpuIcc(&io,kbps?&request:nullptr,mask,&result);
+    };
+    CHECK(!Sm8750RpmhHostDdr(&limited,18597656) && holds(0,13750) && (rsc.held[SH0]&0x3fff)==15498);
+    CHECK(!Sm8750RpmhHostDdr(&limited,0) && holds(1,1));
+    CHECK(!cpu(4761*4000) && holds(0,13750) && (rsc.held[SH0]&0x3fff)==15870);
+    limited.gpu_avg_kbps=4*9000000;
+    CHECK(!Sm8750RpmhHostDisplayDdr(&limited,{4*9000000,4257792}) && holds(0,13750));  /* 9 + 9 GB/s of each channel */
+    const Sm8750RpmhRequest adsp={{{MC0,Sm8750BcmCommand(1,1,Full,Full)}},1,1};
+    Sm8750RpmhResult result{};
+    CHECK(!Sm8750RpmhAdspIcc(&io,&adsp,0,&result) && (rsc.held[MC0]&0x1fffffff)==13750);
+    CHECK(!cpu(0) && (rsc.held[MC0]&0x1fffffff)==13750);
+    limited.gpu_avg_kbps=0;
+    CHECK(!Sm8750RpmhHostDisplayDdr(&limited,{0,0}) && (rsc.held[MC0]&0x1fffffff)==13750);
+    CHECK(!Sm8750RpmhAdspIcc(&io,nullptr,0,&result) && holds(1,1));
     std::puts("PASS: the DRAM's vote with the GPU, the display, storage, PCIe and the CPU clusters interleaved, a transfer that never ended, and all gone");
 }

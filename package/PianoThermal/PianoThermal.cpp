@@ -1351,6 +1351,7 @@ __attribute__((noinline)) int perfStateCpuBus(char *buf, size_t size, int at)
   if (bus.ready)
     at = catf(buf, size, at, " mc0_width_unit_y=%u/%u/%u sh0_width_unit_y=%u/%u/%u",
               bus.mc0.width, bus.mc0.unit, bus.mc0.peak, bus.sh0.width, bus.sh0.unit, bus.sh0.peak);
+  at = catf(buf, size, at, " ddr_skip_mhz=%u ddr_max_mhz=%u", bus.ddrSkipMhz, bus.ddrMaxMhz);
   at = catf(buf, size, at, " dram_hold_ms=%u", gDramHold.remainingMs(nowNs() / 1000000ull));
   return at;
 }

@@ -85,4 +85,5 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoThermal "$P/PianoThermal.cpp"
   --library-prefix __ZN10IOHIDEvent16temperatureEvent --library-prefix __ZN10IOHIDEvent10powerEvent \
   --library-prefix _adreno830_dcvs_park \
   --library-prefix _adreno830_dcvs_load --library-prefix _adreno830_thermal_state --library-prefix _piano_log_verbose --library-prefix _piano_spmi_words \
-  --library-prefix _Sm8750CmdDb --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhCpuIcc >&2
+  --library-prefix _Sm8750CmdDb --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhCpuIcc \
+  --library-prefix _Sm8750RpmhDdrLe >&2

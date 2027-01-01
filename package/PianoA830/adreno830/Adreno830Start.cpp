@@ -5,6 +5,9 @@
  * recovery (A830Recovery) run later: the same stage bodies, re-entered without the once-per-boot parts. The bring-up
  * profile (A830Profile.h) is set in S0; what it changes here is listed in Adreno830Start.h. */
 #include "../../include/PianoTemporary.h"
+#ifdef ADRENO830_MACOS
+#include "../../include/PianoDdrGears.h"
+#endif
 #include "Adreno830Start.h"
 #include "Adreno830Status.h"
 #include "A830Profile.h"
@@ -1478,6 +1481,9 @@ IOReturn stageInputs(Adreno830Device *d,Adreno830Failure *f)
     d->cmd_db_io={reinterpret_cast<void *>(uintptr_t(A830WinCmdDb)),rpmhRead,rpmhWrite,rpmhDelay};
     int rc=Sm8750CmdDbCopy(&d->cmd_db_io,&cmdDbSnapshot);
     if(rc==Sm8750RpmhOk)rc=Sm8750RpmhResourcesParse(&cmdDbSnapshot,&d->rpmh);
+#ifdef ADRENO830_MACOS
+    if(rc==Sm8750RpmhOk)pianoDdrGears(d->rpmh.mc0.addr,d->rpmh.mc0.unit,d->rpmh.mc0.width);   /* before the first vote and the GMU's table */
+#endif
     if(rc!=Sm8750RpmhOk)
         return refuse(f,A830S0StepCmdDb,A830ReasonCmdDb,b->cmd_db.phys,uint64_t(int64_t(rc)),d->rpmh.failed,kIOReturnNotReady);
     s.aux[0]|=A830Votes::statusAux(d->rpmh,s.aux);

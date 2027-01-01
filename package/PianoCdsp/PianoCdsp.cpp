@@ -44,6 +44,7 @@
 #include <PianoMmVotes.h>
 #include <PianoBoardTemps.h>
 #include <PianoObserveSysctl.h>
+#include <PianoDdrGears.h>
 #include <PianoRam.h>
 #include <PianoRpmhIrqOnly.h>
 #include <PianoPowerContract.h>
@@ -570,6 +571,7 @@ void readDdrBcms(const uint8_t *db) {
         rc = Sm8750RpmhCorrupt;
     if (!rc) {
         gDdr.bcms.acv_vcd = vcd;
+        pianoDdrGears(gDdr.bcms.mc0_addr, gDdr.bcms.mc0_unit, gDdr.bcms.mc0_width);
         gDdr.bcms.valid = 1;
         say("DDR vote: %s at %#x (unit %u, width %u, vcd %u), %s at %#x (unit %u, width %u, vcd %u), %s at %#x (vcd %u)",
             PIANO_CDSP_DDR_SH_NAME, gDdr.bcms.sh0_addr, gDdr.bcms.sh0_unit, gDdr.bcms.sh0_width, gDdr.bcms.sh0_vcd,

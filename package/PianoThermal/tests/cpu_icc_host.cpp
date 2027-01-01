@@ -250,6 +250,25 @@ __attribute__((noinline)) static void testModule()
     std::puts("PASS: PianoCpuIcc.cpp: start and its failures, 8 ms up, 64 ms down, heat, sleep and refusals");
 }
 
+// The boot line's gears (W-540): they are in effect before the first vote, the read-out has them, and one line of the log says so.
+__attribute__((noinline)) static void testLeftOut()
+{
+    assert(host::log.empty() && !bus::status().ddrSkipMhz && !bus::status().ddrMaxMhz && !Sm8750RpmhDdrLeftOut(nullptr, nullptr));
+    memory = fixture(4800000, 64);
+    struct { uint32_t skip, max, skipUsed, maxUsed; const char *line; } rows[] = {
+        {4761, 0, 4761, 0, "skip=4761 max=0 MHz"}, {4000, 4224, 0, 4224, "skip=0 max=4224 MHz"}, {4000, 0, 0, 0, "skip=0 max=0 MHz"}};
+    for (const auto &row : rows) {
+        host::ddrSkip = row.skip;
+        host::ddrMax = row.max;
+        host::log.clear();
+        bus::start(peakOf);
+        const auto status = bus::status();
+        assert(status.ddrSkipMhz == row.skipUsed && status.ddrMaxMhz == row.maxUsed);
+        assert(host::log.find(row.line) != std::string::npos && std::count(host::log.begin(), host::log.end(), '\n') == 1);
+    }
+    std::puts("PASS: the gears of the DRAM that the boot line leaves out");
+}
+
 int main()
 {
     testCpuPath();
@@ -257,4 +276,5 @@ int main()
     testVoteAllowed();
     testTopCoversTheGpu();
     testModule();
+    testLeftOut();
 }

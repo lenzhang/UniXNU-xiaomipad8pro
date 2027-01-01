@@ -16,8 +16,8 @@ Library (tooling/bootimg/build-ram-images.py):
   kc_has_boot_args(kc_path)                        the collection's kernel has 0066 (its console line's format)
 
 What moves: every piano-* argument but the ones the boot's safety rests on even under a kernel without 0066 (piano-reset-after,
-piano-reset-to, piano-boot-guard*, piano-extra-ram-stage, piano-efi-map-audit, and the selector itself) and the user's own
-piano-island; everything else (the k27 arguments, native-ufs-*, data-*, pstore-*,
+piano-reset-to, piano-boot-guard*, piano-extra-ram-stage, piano-efi-map-audit, and the selector itself), the tablet's own
+piano-ddr-skip and piano-ddr-max and the user's own piano-island; everything else (the k27 arguments, native-ufs-*, data-*, pstore-*,
 droidvm-*, cpus, sheng-smp, smp) stays on the line. static-if keys (validation_disables, serverperfmode, lcks, wdt) must stay on the
 line: static_if_init() reads it before the device tree is up. Order is kept within each part, and the kernel appends the tail after
 the line, so for one name the last value still wins as before.
@@ -62,6 +62,7 @@ EFI_MAP_AUDIT = 'piano-efi-map-audit'  # DarwinBoot reads this before the kernel
 EFI_MAP_AUDIT_BYTES = 32768
 KEEP = ('piano-reset-after', 'piano-reset-to', 'piano-boot-guard', 'piano-extra-ram-stage',
         EFI_MAP_AUDIT, PROP, 'piano-version', 'piano-userland',
+        'piano-ddr-skip', 'piano-ddr-max',   # this tablet's own (menu_config.ddr_gears): the next update reads them on the line
         'piano-island')     # the user's own word (piano-update island off): an update carries it on the line, where it can be taken out again
 SET_RE = re.compile(r'[A-Za-z0-9._-]{1,%d}' % SET_MAX)
 

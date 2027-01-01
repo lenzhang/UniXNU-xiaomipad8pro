@@ -282,6 +282,13 @@ static inline Sm8750RpmhBandwidth Sm8750RpmhBandwidthJoin(Sm8750RpmhBandwidth a,
  * SH0/MC0 are keepalive, so no need at all still votes x = y = 1 and never valid 0; ACV y = BIT(0) with any need, valid 0
  * without. */
 int Sm8750RpmhHostDdrRequest(const Sm8750RpmhResources *res, Sm8750RpmhBandwidth need, Sm8750RpmhRequest *out);
+/* UniXNU-piano (W-540, docs/drivers/ddr-gears.md): gears of the DRAM this very tablet must not use. From then on no word for the BCM at
+ * ADDR (MC0 with its cmd-db UNIT and WIDTH) that this engine sends or encodes, the GMU's rows too, asks for one of them. *SKIP_MHZ is one
+ * gear, which Android's qcom-dcvs takes out of its table: what would land on it gets the next higher one, above the highest the next lower
+ * one. *MAX_MHZ: none above it. 0: none; a number that is no gear becomes 0. Every voter calls it before its first vote. */
+void Sm8750RpmhDdrLeaveOut(uint32_t addr, uint32_t unit, uint16_t width, uint32_t *skip_mhz, uint32_t *max_mhz);
+/* Nonzero when gears are left out; both numbers as they are in effect (either may be null). */
+int Sm8750RpmhDdrLeftOut(uint32_t *skip_mhz, uint32_t *max_mhz);
 /* Host CN0 vote: always 0x60000001 (keepalive; 0x40000000 belongs to the GMU CNOC table). */
 int Sm8750RpmhHostCn0Request(const Sm8750RpmhResources *res, Sm8750RpmhRequest *out);
 

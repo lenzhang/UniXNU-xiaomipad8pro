@@ -170,13 +170,14 @@ class Gears(unittest.TestCase):
         def test():
             tests.append((memory_check.gear, order.read_text() if knob else None))
             return found[memory_check.gear]
-        with mock.patch.multiple(memory_check, test=test, gear=4761, MARK=folder / 'mem', SLOWER=order if knob else folder / 'no/order'), \
+        with mock.patch.multiple(memory_check, test=test, gear=4761, settled=0, MARK=folder / 'mem', SLOWER=order if knob else folder / 'no/order'), \
                 contextlib.redirect_stdout(self.said):
             self.addCleanup(memory_check.begin, None)
             memory_check.begin(lambda test: test())
             self.addCleanup(memory_check.waiting.clear)
             self.start = memory_check.gear
             memory_check.suspect()
+            self.left_out = memory_check.left_out()
             return memory_check.gear, order.read_text() if knob else None, tests
 
     def test_slower_until_the_memory_is_right(self):
@@ -205,6 +206,34 @@ class Gears(unittest.TestCase):
         self.assertIn('leaves out on this tablet: none\n', self.said.getvalue())
         self.run_at({4761: 0, 4224: 0}, None)
         self.assertNotIn('leaves out', self.said.getvalue())
+
+
+    def test_what_macos_is_told(self):
+        """(the gear of Android's mark, the gear the test settled at), 0: nothing (W-540)."""
+        right = dict.fromkeys(memory_check.GEARS, 0)
+        for found, mark, knob, told in (
+                ({**right, 4761: 80}, b'', True, (0, 4224)), ({**right, 4761: 80, 4224: 7}, b'', True, (0, 3187)),
+                ({4761: 5, 4224: 5, 3187: 5, 2092: 5}, b'', True, (0, 0)),       # no gear is better than the top one
+                ({4761: 80}, b'', False, (0, 0)),                                # it ran at the top one all the time
+                (right, b'ddr_freq=3686000', True, (3686, 4224)),
+                (right, b'ddr_freq=4761000', True, (4761, 3187)),                # already at 4224 when the data came out wrong
+                (right, b'ddr_freq=4000000', True, (0, 4224)), (right, None, True, (0, 4224))):
+            with self.subTest(found=found, mark=mark):
+                self.run_at(found, mark, knob)
+                self.assertEqual(self.left_out, told)
+        self.run_at(right, b'ddr_freq=4000000')
+        self.assertEqual(self.said.getvalue().count('4000, which is no gear of this DDR: ignored\n'), 1)
+
+    def test_a_right_tablet_tells_macos_nothing_and_a_mark_alone_is_no_test(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        self.addCleanup(memory_check.waiting.clear)
+        for mark, told in ((b'', (0, 0)), (b'ddr_freq=4761000', (4761, 0)), (b'ddr_freq=0000000', (0, 0))):
+            (folder / 'mem').write_bytes(mark + bytes(5000))
+            with mock.patch.multiple(memory_check, gear=4761, settled=0, MARK=folder / 'mem', SLOWER=folder / 'order'), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                memory_check.begin(None)
+                self.assertEqual(memory_check.left_out(), told)
 
 
 class DoneAgain(unittest.TestCase):

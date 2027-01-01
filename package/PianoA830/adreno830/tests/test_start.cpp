@@ -252,7 +252,14 @@ extern "C" void native_adreno_publish_status(const Adreno830Status *) {}
 extern "C" unsigned native_adreno_report_rows(char (*)[Adreno830StatusRowBytes]) {return 0;}
 /* kMetalPrepare's VM path parses piano-gpu-gl (the CGL publication's A/B switch, the board's bootArg default 1); the host
  * double answers absent, so the IOGLBundleName/IOGLESBundleName pair is published, the boot default. */
-extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int) {return false;}
+static uint32_t ddrMax;   /* piano-ddr-max, 0: absent */
+extern "C" boolean_t PE_parse_boot_argn(const char *name,void *value,int size)
+{
+    if(!ddrMax || std::strcmp(name,"piano-ddr-max"))return false;
+    CHECK(size==int(sizeof ddrMax));
+    std::memcpy(value,&ddrMax,sizeof ddrMax);
+    return true;
+}
 
 /* ---- Platform layer doubles (C) --------------------------------------------------------------------------------- */
 extern "C" {
@@ -270,8 +277,16 @@ int Sm8750RpmhResourcesParse(const Sm8750CmdDb *,Sm8750RpmhResources *out)
     const uint16_t vlvls[15]={0,0x10,0x30,0x40,0x80,0xc0,0x100,0x140,0x150,0x180,0x1a0,0x1c0,0x1d0,0x1e0,0x1f0};
     for(unsigned i=0;i<15;++i)out->mx.vlvl[i]=out->cx.vlvl[i]=vlvls[i];
     out->sh0.present=out->mc0.present=out->acv.present=out->cn0.present=1;
+    out->mc0.addr=0x50000;out->mc0.unit=4800000;out->mc0.width=16;
     return Sm8750RpmhOk;
 }
+#ifdef ADRENO830_MACOS
+void Sm8750RpmhDdrLeaveOut(uint32_t addr,uint32_t unit,uint16_t width,uint32_t *skip_mhz,uint32_t *max_mhz)
+{
+    CHECK(addr==0x50000 && unit==4800000 && width==16 && !*skip_mhz && *max_mhz==ddrMax);
+    hit("Sm8750RpmhDdrLeaveOut");
+}
+#endif
 Sm8750SocInfoStatus Sm8750SocInfoRead(const Sm8750SocInfoIo *,Sm8750SocInfo *info)
 {
     *info={};
@@ -2045,7 +2060,17 @@ int main()
     Adreno830Board b=board13t();
     b.knobs.status=2;
     std::memset(buffers[GpuBufferScratch]+a830cptiming::OffsetInScratch,0xff,a830cptiming::RingBytes);
+#ifdef ADRENO830_MACOS
+    CHECK(run(&b)==kIOReturnSuccess && position("Sm8750RpmhDdrLeaveOut")<0);
+    /* A gear of the DRAM that the boot line leaves out is known before the GMU's table and the first vote. */
+    std::memset(buffers[GpuBufferScratch]+a830cptiming::OffsetInScratch,0xff,a830cptiming::RingBytes);
+    ddrMax=4224;
+#endif
     CHECK(run(&b)==kIOReturnSuccess);
+#ifdef ADRENO830_MACOS
+    ddrMax=0;
+    CHECK(position("Sm8750RpmhDdrLeaveOut")>position("Sm8750RpmhResourcesParse") && position("Sm8750RpmhDdrLeaveOut")<position("A830Votes::build"));
+#endif
     CHECK(adreno830_status.stage==A830SRunning && adreno830_status.state==A830Done && adreno830_running());
     CHECK(overlay.back()[0].rfind("GPU RUN ",0)==0 && history.empty());
     const char *order[]={"Sm8750CmdDbCopy","Sm8750SocInfoRead","Sm8750SpeedBinRead","Sm8750GpuLevelsSelect","A830Votes::build",

@@ -14,6 +14,12 @@ One 24 GB tablet loses single writes of 64 bytes in our maintenance Linux, about
 | `/vendor/etc/init/ddr_training.rc` | on request, writes zeros over the partition `ddr` (LUN 3, entry 3), which makes XBL train the DDR again at the next start. ABL has a test of it for the factory (`ddr_retraining`). |
 | `bwmon`, `memlat` | raise the DDR with the load. The top gear is used for the time a load needs it. |
 
+`qcom_dcvs_update_votes` takes the largest request of all its clients and the **first gear of the table that is not lower**, or the last of the
+table when all are lower (fast path at `+0x164` to `+0x194`, slow path at `+0x590` to `+0x5cc` of the stock `vendor_boot` module). So with a gear
+in the middle taken out its requests get the next **higher** one, and with the top gear taken out the next **lower** one. Exactly one gear is
+taken out. No other kernel module of the stock images reads `dis_ddr_freq`: the GPU's votes (KGSL) do not go through this table, and Android does
+not limit them.
+
 The top gear of the firmware (`xbl_config`) is 4761.6 MHz, the same as Android's.
 
 ## What we do
@@ -24,10 +30,61 @@ The top gear of the firmware (`xbl_config`) is 4761.6 MHz, the same as Android's
   asks for one gear less, and for another one while the test still finds wrong lines
   (`tooling/linux-build/memory_check.py`; the always-on processor takes `{class: ddr, res: fixed, val: MHZ}` through
   `/sys/kernel/debug/qcom_aoss/ddr_frequency_mhz`, until the next start). `/sys/kernel/debug/qcom_stats/ddr_stats` says which gear really ran.
-* **macOS** votes up to 4761 MHz under load (`Sm8750ClusterMemoryKbps`, the GPU's bus table) and does not know `dis_ddr_freq`: **open**. On a
-  tablet with the mark it uses the gear that Android avoids.
+* **macOS** keeps away from it since W-540, see below. Host-tested only.
 
 The LLCC is set up as in Android: all 32 rows of `sun_data` in Xiaomi's `llcc-qcom.ko` and of Linux's `sm8750_data` are the same. Linux has no
 driver for its ECC errors (`CONFIG_EDAC_QCOM` is off); the installer's log has the counters after each test.
+
+## From kB/s to a gear
+
+A vote for the DRAM is three words to the always-on processor: the BCMs SH0 (the LLCC), MC0 (the DRAM) and ACV (an enable mask, no rate). MC0
+has two fields of 14 bits, the average `x = kB/s x width / 16 x 1000 / unit` (4 channels of 4 bytes) and the peak `y = kB/s x width / 4 x
+1000 / unit` (Linux `bcm-voter.c` `bcm_aggregate`, `sm8750.c` `ebi`). Measured on the tablets (`mc0_width_unit_y` in
+`machdep.piano_cpufreq_state`): width 16, unit 4800000, so `y = kB/s / 1200`. The command DB gives both numbers; the driver does not assume them.
+
+The always-on processor adds up `x` and takes the largest `y` **over all voters**, and runs the lowest gear that covers both (from Linux's
+comments and Android's use; not measured). One gear is asked for in two ways:
+
+| Gear | `y` at 4000 kB/s for each MHz (`commit_icc_freq`, our CPU clusters) | `y` at 4000/1.024 (`qcom,bus-table-ddr` of the GPU) |
+| --- | --- | --- |
+| 4761 | 15870 | 15498 |
+| 4224 | 14080 | 13750 |
+| 3686 | 12286 | 11998 |
+| 3187 | 10623 | 10374 |
+
+## How macOS keeps away from a gear (W-540)
+
+**The installer** writes up to two words into the `args` of macOS's entry in the boot menu (`EFI/UniXNU/unixnu.toml`), as the choice
+`piano-island=0` stands there (`menu_config.ddr_gears`):
+
+| Word | From | Effect |
+| --- | --- | --- |
+| `piano-ddr-skip=MHZ` | Android's mark in `mem` | this one gear is left out, as in Android: the next higher one, for the top gear the next lower one |
+| `piano-ddr-max=MHZ` | the gear at which the memory test of the installation settled, when it is lower than the one it began with | every gear above is left out |
+
+Without a mark and without wrong data there is no word, and the menu is the same byte for byte. An installation that keeps the ESP and an update
+keep the words of an earlier run; a new mark replaces the old one, and of two limits the lower one stays. They stay on the line and never move
+into the device tree, where the next update would not find them (`tooling/adt/boot_args.py` `KEEP`). A mark that names no gear of the table is
+ignored with one line in the installer's log, and the kernel ignores such a number too. An installation that was stopped after wrong data and goes
+on after a restart without any more of it does not know the test's result.
+
+**The drivers**: every voter tells the one RPMh engine before its first vote (`package/include/PianoDdrGears.h`), and the engine changes the
+word for MC0 in the two places where it makes one (`Sm8750Rpmh.c` `ddr_word`):
+
+* the word of the application processor, after all its parts are merged: the CPU clusters, the DRAM lease (`piano_dram_hold_ms`), the GPU
+  driver's host vote with the display, storage, Wi-Fi and video, the CDSP's sessions and the ADSP's start, which both ask for all there is;
+* the GMU's table of bus levels, which the GPU votes by itself. Its level 11 then has the word of 4224 MHz.
+
+While a gear is left out the word has one number only, the larger of average and peak, as its peak. Averages of several voters that each fit could
+otherwise add up to the gear that is left out. SH0 and ACV stay as they were. The GMU gets no average of its own (AB) either.
+
+`machdep.piano_cpufreq_state` has `ddr_skip_mhz=` and `ddr_max_mhz=`, the limits in effect (0: none); a problem report carries it and
+`kern.bootargs`. The fields `want_kBps`, `applied_kBps` and `mc0_width_unit_y` there are what the clusters ask for, before the limit. The kernel log
+has one line, `PianoThermal: DDR gears left out: ...`, when a word is on the line. `piano-dpu-clkread=1` ([dpu-clkread.md](dpu-clkread.md)) reads
+the MC0 word that was really sent.
+
+**What we cannot influence**: the time before the first vote of our drivers (XBL, the boot menu, the early kernel), and the votes of the other
+processors, which have words of their own: the modem, the ADSP, the CDSP's and the SoCCP's firmware. The always-on processor takes the largest.
+None of them is known to ask for the top gear while macOS runs; only its own counters (`ddr_stats`) could tell, and macOS does not read them.
 
 Not proved: that this tablet carries the mark, or that a lower gear cures it. The log of its next run says both.

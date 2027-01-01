@@ -897,16 +897,16 @@ polled path. The Android comparison mode retains its own governor.
 ### The clusters' memory vote
 
 Each cluster needs the DRAM rate that stock's `qcom,memlat` maps its clock to (`Sm8750ClusterMemoryKbps`, from 547 MHz up to 4761 MHz
-at the last step), and the higher of the two is voted (`PianoCpuIcc.cpp` over `Sm8750BandwidthVotes.h`). The gear that Xiaomi may
-have barred on a tablet is not respected yet ([DDR gears](ddr-gears.md)). The scheduler's callbacks,
+at the last step), and the higher of the two is voted (`PianoCpuIcc.cpp` over `Sm8750BandwidthVotes.h`). A gear that
+this tablet must not use is left out of what is sent ([DDR gears](ddr-gears.md)). The scheduler's callbacks,
 the storage clock floor, the stall watch and the end of each pass of the thermal thread say when a clock moved. A higher need counts
 once it lasted 8 ms, so a burst that ends sooner moves nothing. A lower one counts after 64 ms without more, by the most needed in
 that time. Two thread calls send it; the thermal thread never waits for the RSC. A vote the RSC did not take is sent again after 64 ms.
 No vote stands while the thermal thread forbids it (critical, a cut, a hot battery, an invalid sensor, an unresolved SCMI request:
 `cpuicc::voteAllowed`) or across a system sleep, which waits for the withdrawal. The vote is this client's part of the shared RPMh words
 (SH1, SH0, MC0, ACV), so the GPU's, the display's and the DSPs' stand beside it. `machdep.piano_cpufreq_state` shows it as
-`cpu_bcm=1 ready=1 want_kBps= applied_kBps= changes= failures= park_failures= error=` with the MC0 and SH0 fields and
-`dram_hold_ms=`.
+`cpu_bcm=1 ready=1 want_kBps= applied_kBps= changes= failures= park_failures= error=` with the MC0 and SH0 fields,
+`ddr_skip_mhz=`, `ddr_max_mhz=` and `dram_hold_ms=`.
 `piano-cpufreq-mem-bcm=0` leaves the clusters without a vote.
 
 An unprivileged workload whose memory bandwidth saturates LLCC and DDR even after thermal throttling lowers the CPU clocks

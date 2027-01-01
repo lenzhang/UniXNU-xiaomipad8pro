@@ -380,6 +380,79 @@ int Sm8750RpmhRailRequest(const Sm8750RpmhResources *res, uint32_t mx_hlvl, uint
     return Sm8750RpmhOk;
 }
 
+/* The gears of the DRAM in MHz: ddr-freq-table of Xiaomi's sun.dtsi. */
+static const uint16_t DdrMhz[] = {547, 1353, 1555, 1708, 2092, 2736, 3187, 3686, 4224, 4761};
+enum { DdrTop = sizeof DdrMhz / sizeof DdrMhz[0] - 1 };
+static struct {
+    uint32_t addr, unit, width, skip, max;
+    uint32_t out;                           /* bit n: DdrMhz[n] is left out. Written last; every caller writes the same */
+} DdrOut;
+
+void Sm8750RpmhDdrLeaveOut(uint32_t addr, uint32_t unit, uint16_t width, uint32_t *skip_mhz, uint32_t *max_mhz)
+{
+    uint32_t skip = 0, max = 0, out = 0;
+    for (unsigned g = 0; g <= DdrTop; g++) {
+        if (DdrMhz[g] == *skip_mhz)
+            skip = *skip_mhz;
+        if (DdrMhz[g] == *max_mhz)
+            max = *max_mhz;
+        if (DdrMhz[g] == skip || (max && DdrMhz[g] > max))
+            out |= 1u << g;
+    }
+    *skip_mhz = skip;
+    *max_mhz = max;
+    if (!unit || !width)
+        return;
+    DdrOut.addr = addr;
+    DdrOut.unit = unit;
+    DdrOut.width = width;
+    DdrOut.skip = skip;
+    DdrOut.max = max;
+    __atomic_store_n(&DdrOut.out, out, __ATOMIC_RELEASE);
+}
+
+int Sm8750RpmhDdrLeftOut(uint32_t *skip_mhz, uint32_t *max_mhz)
+{
+    const int any = __atomic_load_n(&DdrOut.out, __ATOMIC_ACQUIRE) != 0;
+    if (skip_mhz)
+        *skip_mhz = any ? DdrOut.skip : 0;
+    if (max_mhz)
+        *max_mhz = any ? DdrOut.max : 0;
+    return any;
+}
+
+static uint32_t ddr_field(uint32_t kbps)
+{
+    return Sm8750BcmPeakField(kbps, (uint16_t)DdrOut.width, Sm8750RpmhMc0BusWidth, DdrOut.unit);
+}
+
+/* WORD for the BCM at ADDR without a gear that is left out. The always-on processor runs the lowest gear that covers the largest peak and
+ * the sum of the averages over all voters. So the word gets one number, the larger of its two, as its peak: averages that each fit
+ * could add up to a gear that is left out. A gear is voted in two ways, as 4000 kB/s for each MHz (qcom-dcvs, the clusters) and as
+ * 4000/1.024 (qcom,bus-table-ddr of the GPU). The larger tells which gear a number means, the smaller is what is asked for. */
+static uint32_t ddr_word(uint32_t addr, uint32_t word)
+{
+    const uint32_t out = __atomic_load_n(&DdrOut.out, __ATOMIC_ACQUIRE);
+    if (!out || addr != DdrOut.addr || !(word & (1u << 29)))
+        return word;
+    const uint32_t x = (word >> 14) & Sm8750RpmhBcmVoteMask, y = word & Sm8750RpmhBcmVoteMask;
+    uint32_t want = x > y ? x : y;
+    if (want <= 1)                          /* the keepalive asks for no gear */
+        return word;
+    unsigned g = 0;
+    while (g < DdrTop && ddr_field((DdrMhz[g] + 1u) * 4000) < want)         /* + 1: the real one is up to 0.8 MHz more */
+        g++;
+    const int moved = (out >> g) & 1;
+    while (g < DdrTop && ((out >> g) & 1))
+        g++;
+    while (g && ((out >> g) & 1))
+        g--;
+    const uint32_t gear = ddr_field(DdrMhz[g] * 15625u / 4);
+    if (moved || want > gear)
+        want = gear;
+    return (word & (3u << 29)) | want;
+}
+
 /* {SH0, MC0, ACV} of ARCHITECTURE 4.3.2 from the two fields of each bandwidth BCM and the ACV's enable bits. `gate`: without a
  * need the BCMs go invalid (the GMU table); else SH0 and MC0 keep the minimum. */
 static int ddr_request(const Sm8750RpmhResources *res, Sm8750RpmhBandwidth need, uint32_t channels, uint32_t acv, int gate,
@@ -410,7 +483,7 @@ static int ddr_request(const Sm8750RpmhResources *res, Sm8750RpmhBandwidth need,
             data = Sm8750BcmCommand(commit, 1, x, y);
         }
         out->cmd[i].addr = bcm[i]->addr;
-        out->cmd[i].data = data;
+        out->cmd[i].data = ddr_word(bcm[i]->addr, data);
         if (commit)
             out->wait_mask |= 1u << i;
     }
@@ -746,7 +819,7 @@ static uint32_t compose_word(const IccState *state, uint32_t addr, uint32_t base
 {
     for (unsigned j = 0; j < IccClients; ++j)
         base = overlay_word(&state->client[j], addr, base);
-    return base;
+    return ddr_word(addr, base);
 }
 
 /* A late response must be consumed before another BCM write can supersede it.
