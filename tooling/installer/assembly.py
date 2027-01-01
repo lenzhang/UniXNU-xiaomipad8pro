@@ -11,6 +11,7 @@ Every function returns or stages the same things: the ESP files of one version, 
 the parts of boot_a, and this repository's programs for macOS's own updater. RELEASE says what they are made for."""
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
+import functools
 import hashlib
 import importlib.util
 import json
@@ -569,12 +570,12 @@ class Making:
         written = Progress(report, 'assemble', sum(member['plain_bytes'] for member, *_ in encrypted))
         for member, archive, key, plain in encrypted:
             if plain:
-                decrypt(member, archive, key, plain, 0, written)
+                decrypt(self.source, member, archive, key, plain, 0, written)
                 archive.unlink()
             else:
                 if member['plain_bytes'] > room:
                     raise ValueError(f'{member["plain"]} does not fit the new system disk')
-                decrypt(member, archive, key, disk, offset, written)
+                decrypt(self.source, member, archive, key, disk, offset, written)
         self.output = unpacked(release, cache, self.kept)
         self.apple = apple_trust(images)
         self.kernelcache = shutil.copyfile(images['KernelCache'], self.kept / 'kernelcache')
@@ -620,8 +621,9 @@ class Making:
         return self.result
 
 
-def decrypt(member, archive, key, target, offset, progress):
-    """An Apple Encrypted Archive member into TARGET at OFFSET (a file, or the system disk itself), checked against its pin."""
+def decrypt(source, member, archive, key, target, offset, progress):
+    """An Apple Encrypted Archive member into TARGET at OFFSET (a file, or the system disk itself), checked against its pin. Where the
+    archive reads wrong, it is read again, or fetched again from SOURCE, there alone."""
     reported = 0
 
     def report(done, total):
@@ -629,7 +631,9 @@ def decrypt(member, archive, key, target, offset, progress):
         progress.add(done - reported)
         reported = done
 
-    size, digest = transfer.apple_aea.decrypt(archive, target, key, offset=offset, progress=report, workers=min(4, os.cpu_count() or 1))
+    size, digest = transfer.apple_aea.decrypt(
+        archive, target, key, offset=offset, progress=report, workers=min(4, os.cpu_count() or 1),
+        reread=functools.partial(transfer._fetch_inputs()['reread'], source, member, archive.parent))
     if (size, digest) != (member['plain_bytes'], member['plain_sha256']):
         print(f'{member["plain"]}: {size} bytes, SHA-256 {digest}; pinned {member["plain_bytes"]}, {member["plain_sha256"]}', flush=True)
         raise ValueError(build_volumes.unreliable(member['plain']))

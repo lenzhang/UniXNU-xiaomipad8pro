@@ -48,7 +48,8 @@ CHUNK = 32 << 20
 READ = 256 << 10   # match transfer.py
 SMALL = 64 << 20
 PAGE = 4096
-CHECKS = 5   # obtain(): of the whole member in one run, with the wrong chunks fetched again after each that fails
+CHECKS = 5   # obtain(): of the whole member in one run, with the wrong chunks fetched again after each that fails; reread(): of one place
+REREAD = threading.Lock()
 _DEFAULT_OPENER = OPENER = urllib.request.build_opener(apple_aea.AppleRedirect()).open
 
 
@@ -511,13 +512,42 @@ def obtain(source, member, directory, final, jobs, progress=None, stop=None, aga
     raise unreliable(member)
 
 
-def reopen(member, directory):
-    """A finished member that has its size but no longer its pinned content is a part again with every chunk there: obtain() finds the
-    wrong ones."""
+def reopen(member, directory, wrong=()):
+    """A finished member that has its size but no longer its pinned content is a part again with every chunk there but the WRONG ones:
+    obtain() finds what else is wrong."""
     part = directory / (member['file'] + '.part')
     os.replace(directory / member['file'], part)
     write_state(part.with_name(part.name + '.json'), {'path': member['path'], 'chunk': CHUNK, 'bytes': member['bytes'],
-                                                      'done': list(range(len(member['pieces'])))})
+                                                      'done': sorted(set(range(len(member['pieces']))) - set(wrong)), 'wrong': wrong})
+
+
+def reread(source, member, directory, at, wrong):
+    """The bytes at AT of the finished member in DIRECTORY, of which a reader got WRONG: once more from the storage. Where that did not help,
+    the chunks they are in are checked and the wrong ones fetched again. CHECKS times at the most for one place."""
+    final, name = directory / member['file'], member['file']
+    with REREAD:
+        member['wrong'] = member.get('wrong', 0) + 1
+        tries = member.setdefault('tries', {})
+        tries[at] = tries.get(at, 0) + 1
+        if tries[at] == CHECKS:
+            raise unreliable(member)
+        with open(final, 'rb') as stream:   # fetching again renames the file, and it stays the same one
+            fd = stream.fileno()
+            apple_aea.forget_pages(fd)
+            if tries[at] > 1 and member.get('pieces'):
+                bad = [index for index in range(at // CHUNK, (at + len(wrong) - 1) // CHUNK + 1)
+                       if digest128(os.pread(fd, CHUNK, index * CHUNK)) != member['pieces'][index]]
+                if bad:
+                    print(f'PIECE {name} {bad}: wrong on the storage after it was right', flush=True)
+                    reopen(member, directory, bad)
+                    part = download(source, member, directory, len(bad))
+                    os.replace(part, final)
+                    part.with_name(part.name + '.json').unlink()
+                    apple_aea.forget_pages(fd)
+            data = os.pread(fd, len(wrong), at)
+        found = 'the same again' if data == wrong else difference(wrong, data)
+        print(f'READ {name} {at}: wrong; from the storage now, try {tries[at]}: {found}', flush=True)
+        return data
 
 
 def fetch_member(source, member, cache, jobs, verify):
