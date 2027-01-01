@@ -68,12 +68,12 @@ enum {
     S_ACCOUNT, S_USER, S_REPEAT, S_DEFAULT, S_PUBLIC, S_RESERVED, S_BAD_USER, S_BAD_PASSWORD,
     S_WIFI_NEED, S_SCAN, S_NO_NETWORKS, S_OPEN, S_OPEN_WIFI_NOTE, S_NETWORK, S_PICK_NETWORK, S_PASSWORD, S_SHOW, S_HIDE,
     S_PROXY, S_PROXY_HINT, S_CONNECT, S_CONNECTING, S_ERR_AUTH, S_ERR_DHCP, S_ERR_DNS, S_ERR_PROXY, S_ERR_TIMEOUT,
-    S_CONFIRM_TITLE, S_CONFIRM_RESTORE, S_CONFIRM_INSTALLER, S_ERASE, S_KEEP, S_SHARED_KEEP_BTN, S_SHARED_MERGE_BTN,
+    S_CONFIRM_TITLE, S_CONFIRM_REINSTALL, S_CONFIRM_RESTORE, S_CONFIRM_INSTALLER, S_ERASE, S_KEEP, S_SHARED_KEEP_BTN, S_SHARED_MERGE_BTN,
     S_SIZES, S_CHANGE, S_WINDOWS_LATER, S_LINUX_LATER, S_MINUTES, S_HOLD, S_STARTING, S_INSTALLING, S_UPDATING, S_RESTORING, S_ETA_MIN,
     S_ETA_TOTAL_STAGE, S_ETA_TOTAL_ONLY, S_ETA_ESTIMATING_STAGE, S_STEP_EST_MIN, S_STEP_EST_LESS, S_STEP_ELAPSED, S_STEP_LEFT, S_STEP_DONE_TOOK,
     S_CHANGE_NETWORK, S_STOPPING_DOWNLOAD,
     S_ETA_LESS, S_PROGRESS_USB_OK, S_PROGRESS_USB_LOW, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
-    S_REBOOT_CHARGE_ANDROID, S_REBOOT_HYPEROS, S_REBOOT_MENU, S_REBOOT_IN, S_UNMARKED, S_INACTIVE, S_SLOT_B, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
+    S_REBOOT_CHARGE_ANDROID, S_REBOOT_HYPEROS, S_REBOOT_MENU, S_START_MENU, S_REPAIR, S_REBOOT_IN, S_UNMARKED, S_INACTIVE, S_SLOT_B, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
     S_ERR_HELP_LOG, S_ERR_HELP, S_VIEW_LOG, S_HIDE_LOG, S_FEEDBACK, S_FEEDBACK_HELP,
     S_FEEDBACK_SENDING, S_FEEDBACK_SENT, S_FEEDBACK_FAILED, S_RETRY, S_STOPPED_TITLE, S_FEEDBACK_WIFI, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_USB, S_HOST_BUSY_NOTE, S_COUNT
 };
@@ -103,7 +103,7 @@ static const char *const STR[S_COUNT][2] = {
     [S_USB_CACHED_OK] = { "依赖已导入 · 数据线已可拔下", "Cache imported · Safe to unplug" },
     [S_USB_LOW_CHARGING] = { "可拔电脑，请保持充电", "Unplug PC OK; keep charging" },
     [S_USB_LOW_NEED_PWR] = { "低于 30%，请接充电器", "Below 30% — plug in charger" },
-    [S_MAINTAIN] = { "安装与更新", "Install and update" },
+    [S_MAINTAIN] = { "安装、更新与修复", "Install, update or repair" },
     [S_INSTALLED] = { "已安装 %s · %s", "Installed %s · %s" },
     [S_UNFINISHED] = { "上次没有装完 · %s", "Not finished last time · %s" },
     [S_THIS_RELEASE] = { "本版 %s · macOS %s", "This release %s · macOS %s" },
@@ -161,9 +161,10 @@ static const char *const STR[S_COUNT][2] = {
     [S_ERR_PROXY] = { "连不上这个 HTTP 代理，请检查地址和端口。", "Cannot reach this HTTP proxy. Check its address and port." },
     [S_ERR_TIMEOUT] = { "连接超时。", "The connection timed out." },
     [S_CONFIRM_TITLE] = { "确认安装", "Confirm installation" },
+    [S_CONFIRM_REINSTALL] = { "确认重装 macOS", "Confirm reinstalling macOS" },
     [S_CONFIRM_RESTORE] = { "确认恢复 Android", "Confirm restoring Android" },
     [S_CONFIRM_INSTALLER] = { "更新安装环境到 %s", "Update installer to %s" },
-    [S_ERASE] = { "将清空", "Will be erased" },
+    [S_ERASE] = { "将清空，无法恢复", "Will be erased and cannot be recovered" },
     [S_KEEP] = { "保留", "Kept" },
     [S_SHARED_KEEP_BTN] = { "共享分区（%d GB）：保留现有 Shared  ·  点此改为合并回系统盘",
                             "Shared (%d GB): Keep Shared  ·  Tap to merge into OS" },
@@ -207,6 +208,8 @@ static const char *const STR[S_COUNT][2] = {
     [S_REBOOT_CHARGE_ANDROID] = { "重启到 Android 充电", "Restart to Android to charge" },
     [S_REBOOT_HYPEROS] = { "重启到澎湃 OS", "Reboot to Android" },
     [S_REBOOT_MENU] = { "重启", "Restart" },
+    [S_START_MENU] = { "回到启动菜单", "Back to start menu" },
+    [S_REPAIR] = { "修复：重新安装 %s", "Repair: install %s again" },
     [S_REBOOT_IN] = { "%d 秒后自动重启", "Restarting in %d s" },
     [S_CHECK_UPDATE] = { "检查新版本", "Check for update" },
     [S_CHECKING] = { "正在检查新版本…", "Checking for a new version…" },
@@ -709,10 +712,13 @@ static void build_welcome(const cJSON *m)
             lv_obj_set_style_border_color(card, lv_color_hex(C_BDR_SEL), LV_STATE_PRESSED);
             lv_obj_add_event_cb(card, on_mode, LV_EVENT_CLICKED, it->valuestring);
             focusable(card);
-            snprintf(a, sizeof a, name_of(MODE_NAMES, it->valuestring), version);
+            int update = !strcmp(it->valuestring, "update");
+            const char *change = update ? change_text(m, b, sizeof b) : NULL;
+            const char *now = jstr(installed, "version");
+            int repair = update && !change && finished && now && !strcmp(now, version);   /* the same version again */
+            snprintf(a, sizeof a, repair ? T(S_REPAIR) : name_of(MODE_NAMES, it->valuestring), version);
             lv_obj_t *l = text(card, a, F64, C_FG, 0);
             lv_obj_set_pos(l, 56, 22);
-            const char *change = strcmp(it->valuestring, "update") ? NULL : change_text(m, b, sizeof b);
             l = text(card, change ? change : name_of(MODE_NOTES, it->valuestring), F44, C_MUTED, 0);
             lv_obj_set_pos(l, 56, 112);
         }
@@ -721,13 +727,17 @@ static void build_welcome(const cJSON *m)
         button(row, 360, 130, T(S_OTHER_LANG), 0, on_lang, NULL);
         if (finished)   /* an installation that stopped is carried on first */
             button(row, 480, 130, T(S_CHECK_UPDATE), 0, on_action, "check_update");
-        button(row, 360, 130, T(saved ? S_RESTART_NOW : S_REBOOT_MENU), 0, on_reboot, NULL);
-        if (finished || low_battery_android(dev)) {   /* the row above is full: release check network and/or low-battery Android charge */
+        int menu = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(installed, "start_menu"));   /* a restart shows it */
+        button(row, menu && !saved ? 560 : 360, 130, T(saved ? S_RESTART_NOW : menu ? S_START_MENU : S_REBOOT_MENU), 0, on_reboot, NULL);
+        int hyperos = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "can_reboot_android"));
+        if (finished || hyperos || low_battery_android(dev)) {   /* the row above is full: another network, and the way to HyperOS */
             lv_obj_t *extra = stack(left, LV_FLEX_FLOW_ROW, 32);
             if (finished)
                 button(extra, low_battery_android(dev) ? 620 : 700, 130, T(S_CHANGE_NETWORK), 0, on_action, "change_network");
             if (low_battery_android(dev))
                 amber_button(extra, 680, 130, T(S_REBOOT_CHARGE_ANDROID), on_action, "reboot_android");
+            else if (hyperos)
+                button(extra, 560, 130, T(S_REBOOT_HYPEROS), 0, on_action, "reboot_android");
         }
         const cJSON *uc = cJSON_GetObjectItemCaseSensitive(m, "update_check");
         const char *st = jstr(uc, "state");
@@ -1818,7 +1828,8 @@ static void build_confirm(const cJSON *m)
         snprintf(a, sizeof a, T(S_CONFIRM_INSTALLER), jstr(m, "target_version") ? jstr(m, "target_version") : "");
         text(card, a, F96, C_FG, 0);
     } else {
-        text(card, T(mode_is(m, "restore-android") ? S_CONFIRM_RESTORE : S_CONFIRM_TITLE), F96, C_FG, 0);
+        text(card, T(mode_is(m, "restore-android") ? S_CONFIRM_RESTORE :
+                     mode_is(m, "reinstall-macos") ? S_CONFIRM_REINSTALL : S_CONFIRM_TITLE), F96, C_FG, 0);
     }
     box(card, 0, 0, 1, 20, -1, -1, 0, 0);
     const cJSON *erase = cJSON_GetObjectItemCaseSensitive(m, "erase");

@@ -759,7 +759,8 @@ class TabletInstaller(Environment):
                 try:
                     menu = menu_config.adopt((root / MENU).read_text())
                     found['menu'] = menu_config.parse(menu)
-                    found['default'] = tomllib.loads(menu).get('boot', {}).get('default')
+                    boot = tomllib.loads(menu).get('boot', {})
+                    found['default'], found['timeout'] = boot.get('default'), boot.get('timeout')
                     folder = menu_config.folder(found['menu'].get(menu_config.MACOS))
                 except (OSError, ValueError):
                     folder = None   # none, or one edited into something the boot menu does not read either

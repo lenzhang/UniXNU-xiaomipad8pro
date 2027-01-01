@@ -418,6 +418,7 @@ class Server(tablet.Events, Network):
                       charging=charging, systems=systems)
         installed = dict(version=version, layout=layout, finished=not self.stopped) if layout else None
         if installed and not self.stopped:
+            installed['start_menu'] = self.esp.get('timeout') != 0   # without a countdown a restart goes straight to the default system
             installed['boot'] = probe.boot_choices(self.esp, systems)
             if saved and installed['boot']:
                 installed['boot']['saved'] = True
@@ -426,7 +427,7 @@ class Server(tablet.Events, Network):
                    installed=installed, modes=modes,
                    change=probe.macos_change(self.esp['version']) if 'update' in modes and self.esp.get('version') and
                    self.esp['version'].get('macos') != self.release.get('macos') else None,
-                   update_check=None)
+                   update_check=None, can_reboot_android=bool(installed and self.can_reboot_android()))
         if self.host_cache_present():
             msg['host_cached'] = True
         return msg

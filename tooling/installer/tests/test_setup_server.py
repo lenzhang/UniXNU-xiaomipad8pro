@@ -30,7 +30,7 @@ def collapse(items):
 class Protocol(Case):
     SCREENS = {
         'welcome': {'device': dict, 'version': (str, NONE), 'macos': (str, NONE), 'installed': (dict, NONE), 'modes': list,
-                    'change': (dict, NONE), 'update_check': (dict, NONE)},
+                    'change': (dict, NONE), 'update_check': (dict, NONE), 'can_reboot_android': bool},
         'layouts': {'disk_gb': int, 'options': list, 'selected': str, 'region': str, 'regions': list},
         'account': {'error': (str, NONE)},
         'wifi': {'networks': list, 'connecting': (str, NONE), 'error': (str, NONE), 'download_mib': int},
