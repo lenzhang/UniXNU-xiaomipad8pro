@@ -50,8 +50,7 @@ the CX rail that stay with the clock. Gain 20 to 45 mW (inferred).
 
 ### Tablet rows for W-497
 
-With the new kernel collection and graphics driver, charger out, 120 Hz, as root, each under 2 minutes. None has been run. The one for the idle states
-is [above](#deeper-idle-states-for-the-awake-system-one-experiment).
+With the new kernel collection and graphics driver, charger out, 120 Hz, as root, each under 2 minutes. None has been run.
 
 ```sh
 E="bash piano-energy.sh --only desktop --seconds 60 --settle 20"; S=/private/var/tmp/w497
