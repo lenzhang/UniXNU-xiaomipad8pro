@@ -1665,9 +1665,11 @@ battery (`cp_session_host`, `unverifiedLadder`; seen on tablet 2 for a few secon
 `source` gate and on the 9 V buck, 1.6 A. For a private, single-unit build with the key, use `PIANO_POWER_MIPPS=require`, stage the
 file on the ESP, and check with `tooling/k27/check-mipps-packaging.sh KC ESP_IMG`.
 **The public build (`W-525`, 2027-01-01)** carries no key and no hash of one. The installer reads the authentication table from the
-tablet's own HyperOS — `/bin/batterysecret` in the `vendor` partition, mounted read only by `stock_firmware`; its `.data` holds the
-`{seed[16], key[32]}` entries before a plaintext gear table at VA 0x10258 — and writes `mipps-keys.bin` in the driver's `PMIPKEY1`
-form to the ESP (`tooling/installer/mipps_keys.py`, at each install alongside the panel numbers). The public kext reads that file
+tablet's own HyperOS — `/bin/batterysecret` in the `vendor` partition, mounted read only by `stock_firmware` — and writes
+`mipps-keys.bin` in the driver's `PMIPKEY1` form to the ESP (`tooling/installer/mipps_keys.py`, at each install alongside the panel
+numbers). In `.data` stand N seeds of 16 bytes, then N keys of 32, then a plaintext current table; the addresses the code takes say
+where each begins, and only one N fits them. On OS3.0.303 (N = 10, VA 0x10078, 0x10118, 0x10258) the file made so is byte for byte the
+private build's; no other version has been looked at. The public kext reads that file
 unpinned (`piano_fw_read_esp`) and accepts it only by its own format and trailing SHA-256 (`piano_mipps_keys_parse`); the private
 build stays pinned. No file, or an unknown HyperOS layout: charging as today. No byte or hash of the material is ever printed, logged
 or committed; the data comes only from the user's own tablet and never ships with a release (the `mipps-keys` leak guard).

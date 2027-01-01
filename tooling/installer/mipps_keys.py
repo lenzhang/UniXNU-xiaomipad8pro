@@ -5,124 +5,89 @@ carries no such file, and the public kext has no key of its own; with this the c
 same as the stock system does, from the owner's own data. Without it (no such HyperOS, another layout) nothing is written and charging
 stays as today.
 
-The data lives in the vendor partition's /bin/batterysecret, a small ELF whose .data section is an array of {seed[16], key[32]} entries
-followed by a plaintext current/voltage gear table (the Ubuntu port's kernel comment names the table at VA 0x10258, which is where that
-gear table begins: confirmed structurally against OS3.0.303's stock dump, W-525). The table is found by its shape, not a fixed offset:
-the leading all-0x00/0xFF header, then N entries of 48 bytes, then the gear table. Android's partition is mounted read only by
-stock_firmware. No byte or hash of the key material is ever printed, logged or returned to anything but the ESP file; the file's own
-trailing SHA-256 is what the kext checks.
+The data lives in the vendor partition's /bin/batterysecret, a small ELF: in its .data stand N seeds of 16 bytes, then N keys of 32, then
+a plaintext table of (index, mA) pairs. Other secrets of the same look stand before the seeds, so bytes alone do not tell where the seeds
+begin. The code does: it takes the address of each of the three tables, and only one N fits the distances between them. Checked on
+OS3.0.303 (N = 10 at VA 0x10078, 0x10118 and 0x10258): the file made from it is, byte for byte, the key file of the private build, whose
+keys have authenticated the charger on tablet 1. Another layout gives nothing. Android's partition is mounted read only by stock_firmware.
+No byte or hash of the key material is ever printed, logged or returned to anything but the ESP file; the file's own trailing SHA-256 is
+what the kext checks.
 """
 import hashlib
 from pathlib import Path
 import struct
 
-from board import REPO  # noqa: F401  (kept for parity with the other device-file builders; REPO unused directly)
 from layout import note
 import stock_firmware
 
 PATH = 'EFI/UniXNU/firmware/PianoPower/mipps-keys.bin'   # where PianoPower (PIANO_MIPPS_KEY_FILE) reads it
 SOURCE = 'bin/batterysecret'                             # in the vendor partition
 MAGIC = b'PMIPKEY1'
-ENTRY = 48                      # seed[16] + key[32], as ChargeMipps.h stores it
-MAX_ENTRIES = 16               # PIANO_MIPPS_KEYS_MAX
-MIN_ENTRIES = 1
+SEED, KEY = 16, 32              # of one entry, as ChargeMipps.h stores them: seed, then key
+ENTRY = SEED + KEY
+MAX_ENTRIES = 16                # PIANO_MIPPS_KEYS_MAX
 
 
-def _data_section(elf):
-    """The file bytes of the ELF's .data section (its name, else the writable non-SHT_NOBITS PT_LOAD), or None. 64-bit little-endian
-    only, which this tablet's userspace is."""
-    if len(elf) < 64 or elf[:4] != b'\x7fELF' or elf[4] != 2 or elf[5] != 1:
-        return None
-    e_shoff, = struct.unpack_from('<Q', elf, 40)
-    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', elf, 58)
-    if not e_shoff or e_shnum == 0 or e_shstrndx >= e_shnum:
-        return None
-    end = e_shoff + e_shnum * e_shentsize
-    if e_shentsize < 64 or end > len(elf):
-        return None
-    sh = [struct.unpack_from('<IIQQQQIIQQ', elf, e_shoff + i * e_shentsize) for i in range(e_shnum)]
-    str_off, str_size = sh[e_shstrndx][4], sh[e_shstrndx][5]
-    if str_off + str_size > len(elf):
-        return None
-
-    def name(off):
-        if off >= str_size:
-            return ''
-        nul = elf.find(b'\x00', str_off + off, str_off + str_size)
-        return elf[str_off + off:nul].decode('latin1') if nul >= 0 else ''
-
-    SHT_PROGBITS, SHF_WRITE, SHF_ALLOC = 1, 0x1, 0x2
-    for sh_name, sh_type, sh_flags, _addr, sh_off, sh_size, *_ in sh:
-        if name(sh_name) == '.data' and sh_type == SHT_PROGBITS and sh_off + sh_size <= len(elf):
-            return bytes(elf[sh_off:sh_off + sh_size])
-    for sh_name, sh_type, sh_flags, _addr, sh_off, sh_size, *_ in sh:
-        if sh_type == SHT_PROGBITS and (sh_flags & SHF_WRITE) and (sh_flags & SHF_ALLOC) and sh_off + sh_size <= len(elf):
-            return bytes(elf[sh_off:sh_off + sh_size])
-    return None
+def sections(elf):
+    """{name: (address, bytes)} of the program sections of a 64-bit little-endian ELF; {} for anything else."""
+    if len(elf) < 64 or elf[:6] != b'\x7fELF\x02\x01':
+        return {}
+    table, = struct.unpack_from('<Q', elf, 40)
+    size, count, names = struct.unpack_from('<HHH', elf, 58)
+    if not table or size < 64 or names >= count or table + count * size > len(elf):
+        return {}
+    rows = [struct.unpack_from('<IIQQQQ', elf, table + i * size) for i in range(count)]
+    strings = elf[rows[names][4]:rows[names][4] + rows[names][5]]
+    return {strings[name:].split(b'\0', 1)[0].decode('latin1'): (address, elf[offset:offset + length])
+            for name, kind, _, address, offset, length in rows if kind == 1 and offset + length <= len(elf)}   # SHT_PROGBITS
 
 
-def _gear_table_start(seg, frm):
-    """The offset (>= frm, a multiple of 4) where the plaintext gear table begins: four or more consecutive (index, current_ma) u32
-    pairs with a small ascending-or-equal index in 1..64 and a current that is a non-zero multiple of 100 up to 6000. None if absent."""
-    frm = (frm + 3) & ~3
-    for off in range(frm, len(seg) - 32, 4):
-        ok = True
-        for k in range(4):
-            idx, cur = struct.unpack_from('<II', seg, off + 8 * k)
-            if not (1 <= idx <= 64 and cur and cur % 100 == 0 and cur <= 6000):
-                ok = False
-                break
-        if ok:
-            return off
-    return None
+def addresses(code, base):
+    """The addresses the AArch64 CODE at BASE takes: each adr, and each adrp with the add that follows it."""
+    words = struct.unpack(f'<{len(code) // 4}I', code[:len(code) & ~3])
+    taken = set()
+    for i, word in enumerate(words):
+        if word & 0x1f000000 != 0x10000000:
+            continue
+        value = (word >> 5 & 0x7ffff) << 2 | word >> 29 & 3
+        value -= (value >> 20) << 21
+        if not word >> 31:
+            taken.add(base + 4 * i + value)
+        elif i + 1 < len(words) and words[i + 1] & 0xffc00000 == 0x91000000 and words[i + 1] >> 5 & 31 == word & 31:
+            taken.add((base + 4 * i & ~0xfff) + (value << 12) + (words[i + 1] >> 10 & 0xfff))
+    return taken
 
 
-def _nontrivial(block):
-    """An entry's seed or key that is not all zero and not all 0xFF (a real secret is neither)."""
-    return any(b != 0 for b in block) and any(b != 0xFF for b in block)
+def currents(data, at):
+    """The plaintext table begins AT: four (index, mA) pairs."""
+    return at + 32 <= len(data) and all(1 <= index <= 64 and 0 < ma <= 6000 and ma % 100 == 0
+                                        for index, ma in struct.iter_unpack('<II', data[at:at + 32]))
 
 
-def locate(seg):
-    """(offset, count) of the {seed,key} table inside .data bytes SEG, by its shape; None when the shape is not the one we know. No byte
-    of the table is returned or logged here."""
-    if not seg:
-        return None
-    header = 0
-    while header < len(seg) and seg[header] in (0x00, 0xFF):
-        header += 1
-    gear = _gear_table_start(seg, header)
-    if gear is None or gear <= header:
-        return None
-    span = gear - header
-    if span % ENTRY or not (MIN_ENTRIES <= span // ENTRY <= MAX_ENTRIES):
-        return None
-    count = span // ENTRY
-    for i in range(count):
-        entry = seg[header + i * ENTRY:header + (i + 1) * ENTRY]
-        if not _nontrivial(entry[:16]) or not _nontrivial(entry[16:]):
-            return None
-    return header, count
+def locate(elf):
+    """[(seed, key)] of the batterysecret ELF; [] when it is not laid out as we know it."""
+    found = sections(elf)
+    if '.data' not in found or '.text' not in found:
+        return []
+    base, data = found['.data']
+    taken = {address - base for address in addresses(found['.text'][1], found['.text'][0])}
+    # the seeds, the keys and the table begin where the code says, and nothing else begins in between
+    fits = [(end, n) for end in taken if end >= ENTRY and currents(data, end) for n in range(1, MAX_ENTRIES + 1)
+            if {at for at in taken if end - n * ENTRY <= at <= end} == {end - n * ENTRY, end - n * KEY, end}]
+    if len(fits) != 1:
+        return []
+    end, n = fits[0]
+    seeds, keys = data[end - n * ENTRY:end - n * KEY], data[end - n * KEY:end]
+    entries = [(seeds[i * SEED:(i + 1) * SEED], keys[i * KEY:(i + 1) * KEY]) for i in range(n)]
+    # a secret is no run of one byte, and none of them stands there twice
+    parts = [part for entry in entries for part in entry]
+    return entries if len(set(parts)) == len(parts) and all(len(set(part)) > 4 for part in parts) else []
 
 
-def pack(table):
-    """The driver's key file from the raw TABLE bytes (count * 48): magic, u32 count, u32 48, the entries, SHA-256 of all before it."""
-    count = len(table) // ENTRY
-    head = MAGIC + struct.pack('<II', count, ENTRY)
-    body = head + table
+def pack(entries):
+    """The driver's key file: magic, u32 count, u32 48, the entries, SHA-256 of all before it."""
+    body = MAGIC + struct.pack('<II', len(entries), ENTRY) + b''.join(seed + key for seed, key in entries)
     return body + hashlib.sha256(body).digest()
-
-
-def from_batterysecret(elf):
-    """The packed key file from the batterysecret ELF bytes, or None with no detail (never any key byte). For the unit test and build()."""
-    seg = _data_section(elf)
-    found = locate(seg) if seg else None
-    if not found:
-        return None
-    off, count = found
-    table = seg[off:off + count * ENTRY]
-    if len(table) != count * ENTRY:
-        return None
-    return pack(table), count
 
 
 def build(shell, target):
@@ -132,21 +97,17 @@ def build(shell, target):
     try:
         with stock_firmware.stock(shell) as reader:
             elf = (reader.root('vendor_a') / SOURCE).read_bytes()
-        if not elf:
-            note('mipps-keys', taken='none', why='no batterysecret in vendor')
+        entries = locate(elf)
+        if not entries:
+            note('mipps-keys', taken='none', why='batterysecret is not laid out as we know it')
             return None
-        made = from_batterysecret(elf)
-        if not made:
-            note('mipps-keys', taken='none', why='batterysecret has no key table of the shape we know')
-            return None
-        data, count = made
         target.parent.mkdir(parents=True, exist_ok=True)
         part = target.with_name(target.name + '.part')
-        part.write_bytes(data)
+        part.write_bytes(pack(entries))
         part.chmod(0o600)
         part.replace(target)
     except Exception as error:   # a partition that is not there, a later layout, any reader fault: charging as today
         note('mipps-keys', taken='none', why=f'{type(error).__name__}: {error}'[:160])
         return None
-    note('mipps-keys', taken=f'{count} keys')
+    note('mipps-keys', taken=f'{len(entries)} keys')
     return target

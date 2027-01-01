@@ -86,29 +86,41 @@ def row(name, path, data, pin=None, **more):
     return dict(pin=pin or name, name=name, path=path, bytes=len(data), sha256=hashlib.sha256(data).hexdigest(), **more)
 
 
-def batterysecret_elf(entries, *, gear=True, trivial=False, header=24, entry_bytes=48):
-    """A made-up 64-bit ELF in batterysecret's shape: a .data section of [all-ff/00 header][ENTRIES made-up {seed,key}][gear table].
-    MADE-UP key bytes only (never the real material)."""
-    data = bytes([0xff] * 8 + [0x00] * (header - 8))
-    for i in range(entries):
-        if trivial:
-            data += bytes(entry_bytes)
-        else:
-            data += bytes(((i * 31 + j * 7 + 3) & 0xff) for j in range(entry_bytes))
-    if gear:
-        for idx, cur in ((1, 500), (2, 500), (3, 1000), (4, 1500), (5, 2500)):
-            data += struct.pack('<II', idx, cur)
-    shstr = b'\x00.data\x00.shstrtab\x00'
-    eh = 64
-    data_off = eh
-    shstr_off = data_off + len(data)
-    sh_off = shstr_off + len(shstr)
-    def sh(name, typ, flags, off, size):
-        return struct.pack('<IIQQQQIIQQ', name, typ, flags, 0, off, size, 0, 0, 1, 0)
-    sections = sh(0, 0, 0, 0, 0) + sh(1, 1, 0x3, data_off, len(data)) + sh(7, 3, 0, shstr_off, len(shstr))
-    hdr = b'\x7fELF' + bytes([2, 1, 1]) + bytes(9)
-    hdr += struct.pack('<HHIQQQIHHHHHH', 2, 183, 1, 0, 0, sh_off, 0, 64, 0, 0, 64, 3, 2)
-    return hdr + data + shstr + sections
+def made_up_entries(count):
+    """COUNT (seed, key) of made-up bytes."""
+    return [tuple(hashlib.sha256(f'made-up {part} {i}'.encode()).digest()[:size] for part, size in (('seed', 16), ('key', 32)))
+            for i in range(count)]
+
+
+def batterysecret_elf(entries, *, others=3, gear=True, seeds_taken=True, keys_taken=True, pairs=False, adrp=False):
+    """A 64-bit ELF laid out as OS3.0.303's batterysecret: .data is flags, OTHERS 32-byte secrets that are no MiPPS keys, the seeds, the
+    keys, the (index, mA) table; .text takes the address of each. pairs: seed and key in turn instead."""
+    base, code_at = 0x10000, 0x4000
+    data = bytes([0xff] * 8 + [0x00] * 16)
+    at = []
+    for i in range(others):
+        at.append(len(data))
+        data += hashlib.sha256(f'other {i}'.encode()).digest()
+    at += [len(data)] * seeds_taken
+    data += b''.join(s + k for s, k in entries) if pairs else b''.join(s for s, _ in entries)
+    if not pairs:
+        at += [len(data)] * keys_taken
+        data += b''.join(k for _, k in entries)
+    at.append(len(data))
+    data += b''.join(struct.pack('<II', *pair) for pair in ((2, 500), (3, 1000), (4, 1500), (5, 2500), (6, 1000))) if gear else bytes(40)
+    code = b''
+    for where in at:
+        pc, target = code_at + len(code), base + where
+        value = (target >> 12) - (pc >> 12) if adrp else target - pc
+        code += struct.pack('<I', adrp << 31 | 1 << 28 | (value & 3) << 29 | (value >> 2 & 0x7ffff) << 5)
+        code += struct.pack('<I', 0x91000000 | (target & 0xfff) << 10 if adrp else 0xd503201f)
+    strings = b'\0.data\0.text\0.shstrtab\0'
+    blobs = (data, code, strings)
+    offsets = [64, 64 + len(data), 64 + len(data) + len(code)]
+    rows = [(0,) * 6] + [(strings.index(name), kind, flags, address, offset, len(blob)) for name, kind, flags, address, offset, blob in
+                         zip((b'.data', b'.text', b'.shstrtab'), (1, 1, 3), (3, 6, 0), (base, code_at, 0), offsets, blobs)]
+    head = b'\x7fELF\x02\x01\x01' + bytes(9) + struct.pack('<HHIQQQIHHHHHH', 3, 183, 1, 0, 0, offsets[2] + len(strings), 0, 64, 0, 0, 64, 4, 3)
+    return head + b''.join(blobs) + b''.join(struct.pack('<IIQQQQIIQQ', *row, 0, 0, 1, 0) for row in rows)
 
 
 class Android(unittest.TestCase):
@@ -364,34 +376,36 @@ class Android(unittest.TestCase):
             self.assertEqual(cal_file.stat().st_mode & 0o777, 0o600)
 
     def test_mipps_keys_come_from_this_tablets_own_batterysecret(self):
-        """The charge pump's key table, read from the tablet's own vendor batterysecret, in the driver's PMIPKEY1 form; nothing where it
-        is absent or of another shape. No key byte is read back here; the file's own SHA-256 is checked as the kext checks it."""
+        """The charge pump's seeds and keys, each with its own, from the tablet's own vendor batterysecret, in the driver's PMIPKEY1 form;
+        nothing where it is absent, cannot be read or is laid out otherwise. Made-up keys."""
         import mipps_keys
         target = self.root / 'work/mipps-keys.bin'
         self.assertIsNone(mipps_keys.build(self.shell, target))   # no batterysecret
-        self.put('vendor_a/bin/batterysecret', batterysecret_elf(12))
-        self.assertEqual(mipps_keys.build(self.shell, target), target)
-        data = target.read_bytes()
-        count, entry = struct.unpack_from('<II', data, 8)
-        self.assertEqual((data[:8], count, entry, len(data)), (b'PMIPKEY1', 12, 48, 16 + 48 * 12 + 32))
-        self.assertEqual(hashlib.sha256(data[:16 + 48 * count]).digest(), data[16 + 48 * count:])   # self-checked, as piano_mipps_keys_parse
-        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
-        for bad in (batterysecret_elf(12, gear=False), batterysecret_elf(12, trivial=True), batterysecret_elf(0),
-                    batterysecret_elf(mipps_keys.MAX_ENTRIES + 1), b'not an elf', batterysecret_elf(12)[:80]):
+        for count, more in ((10, {}), (10, {'adrp': True}), (1, {}), (mipps_keys.MAX_ENTRIES, {}), (10, {'others': 0})):
+            with self.subTest(count=count, **more):
+                entries = made_up_entries(count)
+                self.put('vendor_a/bin/batterysecret', batterysecret_elf(entries, **more))
+                self.assertEqual(mipps_keys.build(self.shell, target), target)
+                data = target.read_bytes()
+                self.assertEqual((data[:8], *struct.unpack_from('<II', data, 8)), (b'PMIPKEY1', count, 48))
+                self.assertEqual(data[16:-32], b''.join(seed + key for seed, key in entries))   # the other secrets are none of them
+                self.assertEqual(hashlib.sha256(data[:-32]).digest(), data[-32:])   # as piano_mipps_keys_parse
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        ten = made_up_entries(10)
+        for bad in (batterysecret_elf(ten, gear=False), batterysecret_elf(ten, seeds_taken=False), batterysecret_elf(ten, keys_taken=False),
+                    batterysecret_elf(ten, pairs=True), batterysecret_elf([(bytes(16), bytes(32))] * 10), batterysecret_elf(ten[:1] * 10),
+                    batterysecret_elf([]), batterysecret_elf(made_up_entries(mipps_keys.MAX_ENTRIES + 1)), b'', b'not an elf',
+                    batterysecret_elf(ten)[:80], batterysecret_elf(ten)[:-64]):
             target.unlink(missing_ok=True)
             self.put('vendor_a/bin/batterysecret', bad)
             self.assertIsNone(mipps_keys.build(self.shell, target))   # charging as today
             self.assertFalse(target.exists())
         target.unlink(missing_ok=True)
-        self.put('vendor_a/bin/batterysecret', batterysecret_elf(12))
+        self.put('vendor_a/bin/batterysecret', batterysecret_elf(ten))
         for error in (ValueError('vendor_a is not on this tablet'), RuntimeError('mount failed'), OSError(5, 'Input/output error')):
             with mock.patch.object(stock_firmware.Stock, 'root', side_effect=error):   # a partition that cannot be read stops nothing
                 self.assertIsNone(mipps_keys.build(self.shell, target))
             self.assertFalse(target.exists())
-        for n in (1, mipps_keys.MAX_ENTRIES):   # the whole accepted range
-            self.put('vendor_a/bin/batterysecret', batterysecret_elf(n))
-            self.assertEqual(mipps_keys.build(self.shell, target), target)
-            self.assertEqual(struct.unpack_from('<I', target.read_bytes(), 8)[0], n)
 
     def test_the_panels_numbers_for_macos_come_from_this_tablets_android(self):
         """The fingers' and the pen's, checked and in the driver's form; nothing where Android has no such file or another form."""
