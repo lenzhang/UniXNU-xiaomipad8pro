@@ -45,6 +45,12 @@ class Menu(unittest.TestCase):
         entries = menu_config.parse(new)
         self.assertIn(mine, new)
         self.assertEqual((entries['macos']['path'], entries['macos']['args']), ('Payloads/v-2/kernel.macho', 'a=2'))
+        # A menu written before W-527 has a Tools entry; the start menu has no such page any more.
+        tools = '[[entry]]\nid = "tools"\ntitle = "Tools"\ntype = "action"\naction = "tools"\n'
+        before = old.replace('[[entry]]\nid = "reset"', tools + '[[entry]]\nid = "reset"')
+        self.assertIn('tools', menu_config.parse(before))
+        self.assertEqual(menu_config.set_macos(before, 'EFI/UniXNU/Payloads/v-2', 'a=2'), new)
+        self.assertNotIn('tools', entries)
         # There is no way back to the version before, also when an older tool wrote one.
         self.assertNotIn('Payloads/v-1', new)
         before = old + '[[entry]]\nid = "macos-rollback"\ntitle = "Before"\ntype = "macos"\npath = "Payloads/v-0/kernel.macho"\n'

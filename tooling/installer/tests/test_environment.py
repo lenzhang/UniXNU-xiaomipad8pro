@@ -475,7 +475,7 @@ class OnTheEsp(unittest.TestCase):
 
 class Menu(unittest.TestCase):
     def test_only_the_entry_the_picker_starts_changes(self):
-        tail = '[[entry]]\nid = "tools"\ntitle = "Tools"\ntype = "action"\naction = "tools"\n'
+        tail = '[[entry]]\nid = "ubuntu"\ntitle = "Ubuntu"\ntype = "action"\naction = "ubuntu"\n'
         for before, where in ((MENU, None), (MENU + tail, None), (MENU + MAINT + tail, 'EFI/UniXNU/Payloads/maint-1')):
             with self.subTest(before=before):
                 self.assertEqual(environment.installer_directory(before), where)

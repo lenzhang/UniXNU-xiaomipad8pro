@@ -241,7 +241,8 @@ def folder_of(entry):
 
 
 def new_menu(old, manifest, folder, rollback, maint):
-    """The menu text with MANIFEST's systems in FOLDER, the ROLLBACK entry, and everything else of the OLD menu as it was."""
+    """The menu text with MANIFEST's systems in FOLDER, the ROLLBACK entry, and everything else of the OLD menu as it was. The Tools
+    entry of a menu written before W-527 goes: the start menu has no such page any more."""
     head = re.sub(r'(?m)^(default\s*=\s*).*$', lambda m: m[1] + json.dumps(manifest['default']), old.head, count=1)
     text = head
     for entry in manifest['menu']:
@@ -250,7 +251,7 @@ def new_menu(old, manifest, folder, rollback, maint):
     if rollback:
         text += entry_text(rollback)
     for entry, block in old.entries:
-        if entry.get('type') == 'xnu':
+        if entry.get('type') == 'xnu' or (entry.get('type'), entry.get('action')) == ('action', 'tools'):
             continue
         if maint and entry.get('id') == 'maint-linux':
             block = entry_text(entry | maint)

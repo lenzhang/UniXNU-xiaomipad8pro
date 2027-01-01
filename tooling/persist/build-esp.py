@@ -529,8 +529,7 @@ def config_text(a, lines, prev, guard=0):
     text += menu['piano_candidates']()
     text += entry.format(id='fastboot', title='Reset into fastboot (ABL)', dir='', args=lines['fastboot'])
     text += ('[[entry]]\nid = "reset"\ntitle = "Restart"\ntype = "action"\naction = "reset"\n'
-             '[[entry]]\nid = "shutdown"\ntitle = "Power off"\ntype = "action"\naction = "shutdown"\n'
-             '[[entry]]\nid = "tools"\ntitle = "Tools"\ntype = "action"\naction = "tools"\n')
+             '[[entry]]\nid = "shutdown"\ntitle = "Power off"\ntype = "action"\naction = "shutdown"\n')
     parsed = common.toml_loads(text)
     ids = [e['id'] for e in parsed['entry']]
     if a.default not in ids:

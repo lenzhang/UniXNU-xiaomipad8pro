@@ -248,7 +248,7 @@ def test_builder(tmp):
     ids = [e['id'] for e in menu['entry']]
     k = next(e for e in menu['entry'] if e['id'] == 'macos-27.3')
     fb = next(e for e in menu['entry'] if e['id'] == 'fastboot')
-    check(menu['boot']['default'] == 'macos-27.3' and ids == ['macos-27.3', 'fastboot', 'linux', 'android', 'language', 'reset', 'shutdown', 'tools'],
+    check(menu['boot']['default'] == 'macos-27.3' and ids == ['macos-27.3', 'fastboot', 'linux', 'android', 'language', 'reset', 'shutdown'],
           f'the menu: default macos-27.3, {ids} (no -diag: the line is {len(k["args"])} bytes)')
     check(k['args'] == base['k273']['cmdline'] and k['path'] == 'Payloads/k273/kernel.macho', 'the 27.3 entry\'s line and path byte for byte')
     fbargs = fb['args'].split()
@@ -643,11 +643,10 @@ def make_maint_bootimg_v2(kernel, initrd, dtb, cmdline):
             initrd.ljust(align(len(initrd)), b'\0') + dtb.ljust(align(len(dtb)), b'\0'))
 
 
-def test_builder_maint_and_shell(tmp):
-    """--maint-from (bootimg v2 and dir) + --shell-efi: stages EFI/UniXNU/Payloads/maint/{Image,initrd.gz,piano.dtb}
-    and EFI/UniXNU/Tools/Shell.efi, adds id='maint-linux' in unixnu.toml (default stays macos-27.3), validates
+def test_builder_maint(tmp):
+    """--maint-from (bootimg v2 and dir): stages EFI/UniXNU/Payloads/maint/{Image,initrd.gz,piano.dtb}, adds id='maint-linux' in unixnu.toml (default stays macos-27.3), validates
     byte-for-byte read-back and refusals."""
-    print('== build-k273-esp.py --maint-from / --shell-efi')
+    print('== build-k273-esp.py --maint-from')
     out = tmp / 'maint-out'
     out.mkdir()
     base, inputs, _ = make_dual(out, 'esp-base-m', line_273())
@@ -657,25 +656,20 @@ def test_builder_maint_and_shell(tmp):
     m_cmd = 'rdinit=/init console=ttyMSM0,115200n8 log_buf_len=2M panic=15 piano.diag=maintenance piano.maint_idle=600'
     bootimg = tmp / 'boot-ram-maintenance.img'
     bootimg.write_bytes(make_maint_bootimg_v2(m_kernel, m_initrd, m_dtb, m_cmd))
-    shell_efi = tmp / 'Shell.efi'
-    shell_bytes = make_arm64_pe_fixture(4096)
-    shell_efi.write_bytes(shell_bytes)
 
-    # 1. Build from Android bootimg v2 + --shell-efi.
+    # 1. Build from Android bootimg v2.
     rc, log = build(out, 'esp-base-m', '--name', 'esp-maint-img', '--maint-from', str(bootimg),
-                    '--shell-efi', str(shell_efi), '--timeout', '7')
-    check(rc == 0 and 'maintenance Linux from boot-ram-maintenance.img (maint-linux)' in log and
-          'UEFI Shell staged at EFI/UniXNU/Tools/Shell.efi' in log,
-          f'--maint-from bootimg v2 + --shell-efi builds ({log.strip().splitlines()[-1][-90:] if log.strip() else ""})')
+                    '--timeout', '7')
+    check(rc == 0 and 'maintenance Linux from boot-ram-maintenance.img (maint-linux)' in log,
+          f'--maint-from bootimg v2 builds ({log.strip().splitlines()[-1][-90:] if log.strip() else ""})')
     rec = json.loads((out / 'esp-maint-img.json').read_text()) if rc == 0 else {}
     fat = common.fat32_read(out / 'esp-maint-img.img') if rc == 0 else {'files': {}, 'problems': ['failed']}
     files = fat['files']
     check(not fat['problems'] and
           files.get('EFI/UniXNU/Payloads/maint/Image') == m_kernel and
           files.get('EFI/UniXNU/Payloads/maint/initrd.gz') == m_initrd and
-          files.get('EFI/UniXNU/Payloads/maint/piano.dtb') == m_dtb and
-          files.get('EFI/UniXNU/Tools/Shell.efi') == shell_bytes,
-          'maint kernel, initrd, dtb and Shell.efi staged byte for byte')
+          files.get('EFI/UniXNU/Payloads/maint/piano.dtb') == m_dtb,
+          'maint kernel, initrd and dtb staged byte for byte')
     menu = common.toml_loads(files['EFI/UniXNU/unixnu.toml'].decode()) if files else {}
     m_entry = next((e for e in menu.get('entry', []) if e['id'] == 'maint-linux'), {})
     check(menu.get('boot', {}).get('default') == 'macos-27.3' and
@@ -687,11 +681,10 @@ def test_builder_maint_and_shell(tmp):
           'unixnu.toml default stays macos-27.3 and adds type=linux maint-linux entry')
     check(rec.get('timeout') == menu['boot']['timeout'] == 7, 'the ESP menu and record agree on the timeout override')
     check(common.check_esp_payloads(files, rec) == WINDOW13,
-          'common.check_esp_payloads accepts ESP with maint-linux + Shell.efi')
+          'common.check_esp_payloads accepts ESP with maint-linux')
     check(rec.get('maintenance', {}).get('source_kind') == 'bootimg-v2' and
-          rec['maintenance']['files']['kernel']['sha256'] == sha(m_kernel) and
-          rec.get('shell_efi', {}).get('sha256') == sha(shell_bytes),
-          'build record carries maintenance and shell_efi provenance + hashes')
+          rec['maintenance']['files']['kernel']['sha256'] == sha(m_kernel),
+          'build record carries maintenance provenance + hashes')
 
     # 2. Build from directory produces identical maintenance files.
     mdir = tmp / 'maint-dir'
@@ -706,7 +699,7 @@ def test_builder_maint_and_shell(tmp):
           rec_d['maintenance']['files'] == rec['maintenance']['files'],
           '--maint-from directory stages identical files')
 
-    # 3. Refusals: non-PE kernel, non-gzip initrd, non-FDT dtb, missing piano.diag=maintenance, non-PE shell.
+    # 3. Refusals: non-PE kernel, non-gzip initrd, non-FDT dtb, missing piano.diag=maintenance.
     bad_dir = tmp / 'maint-bad'
     bad_dir.mkdir()
     (bad_dir / 'Image').write_bytes(b'NOT_PE' * 200)
@@ -735,11 +728,6 @@ def test_builder_maint_and_shell(tmp):
     (bad_dir / 'cmdline.txt').write_text('rdinit=/init console=ttyMSM0,115200n8\n')
     rc, log = build(out, 'esp-base-m', '--name', 'x-badcmd', '--maint-from', str(bad_dir), expect=1)
     check(rc != 0 and 'piano.diag=maintenance' in log, 'maint cmdline without piano.diag=maintenance refused')
-
-    bad_shell = tmp / 'bad-shell.efi'
-    bad_shell.write_bytes(b'not pe')
-    rc, log = build(out, 'esp-base-m', '--name', 'x-badshell', '--shell-efi', str(bad_shell), expect=1)
-    check(rc != 0 and 'missing MZ header' in log, 'non-PE --shell-efi refused')
 
     shutil.rmtree(out, ignore_errors=True)
 
@@ -1232,7 +1220,7 @@ def main():
         test_builder_firmware_dir(tmp)
         test_builder_sensor_pack(tmp)
         test_builder_rollback_from(tmp)
-        test_builder_maint_and_shell(tmp)
+        test_builder_maint(tmp)
         (tmp / 'sh').mkdir()
         test_tablet_sh(tmp / 'sh')
         test_session(tmp, out, dual, seed273, inputs, keep=bool(a.keep))

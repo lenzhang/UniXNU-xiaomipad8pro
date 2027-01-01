@@ -76,7 +76,6 @@ TOML = ROOT + 'unixnu.toml'
 PAYLOADS = ROOT + 'Payloads/'
 MAINT_REL_DIR = 'Payloads/maint/'
 MAINT_ESP_DIR = ROOT + MAINT_REL_DIR
-SHELL_ESP_PATH = ROOT + 'Tools/Shell.efi'
 DEFAULT_MAINT_CMDLINE = 'rdinit=/init console=ttyMSM0,115200n8 log_buf_len=2M panic=15 piano.diag=maintenance piano.maint_idle=600'
 # The fastboot entry: the line without the root, the store, the console mirror and every piano-* driver, then a reset after 1 s.
 FASTBOOT_DROP = ('native-ufs-root', 'native-ufs-root-part', 'native-ufs-probe', 'native-ufs-diagnostics', 'pstore-console', 'pstore-console-size',
@@ -84,8 +83,7 @@ FASTBOOT_DROP = ('native-ufs-root', 'native-ufs-root-part', 'native-ufs-probe', 
                  'data-store-flatten', 'sheng-smp', 'smp')
 FASTBOOT_TAIL = ['data-persist=0', 'piano-reset-after=1', 'piano-reset-to=bootloader', *boot_args.SMP_ARGS]
 ACTIONS = ('[[entry]]\nid = "reset"\ntitle = "Restart"\ntype = "action"\naction = "reset"\n'
-           '[[entry]]\nid = "shutdown"\ntitle = "Power off"\ntype = "action"\naction = "shutdown"\n'
-           '[[entry]]\nid = "tools"\ntitle = "Tools"\ntype = "action"\naction = "tools"\n')
+           '[[entry]]\nid = "shutdown"\ntitle = "Power off"\ntype = "action"\naction = "shutdown"\n')
 
 # PianoTouch's boot arguments deleted with the pointer, its gestures and the multitouch trackpad (2026-12-24): no reader.
 TOUCH_RETIRED = ('piano-touch-drag-delay', 'piano-touch-gestures', 'piano-touch-hold', 'piano-touch-mt', 'piano-touch-mt-scale',
@@ -293,9 +291,7 @@ def main():
                         'for UEFI picker cover input (marked private in the build record; hash never recorded; default: the base\'s)')
     p.add_argument('--maint-from', type=Path, metavar='BOOTIMG_OR_DIR',
                    help='stage self-contained Maintenance Linux (boot-ram-maintenance.img v2 or dir with Image/initrd.gz/piano.dtb) '
-                        'at EFI/UniXNU/Payloads/maint/ and add id="maint-linux" in unixnu.toml (launched from Tools; main picker stays 3-tile)')
-    p.add_argument('--shell-efi', type=Path, metavar='FILE',
-                   help='optional AArch64 UEFI Shell.efi staged at EFI/UniXNU/Tools/Shell.efi (overrides built-in FV Shell when launched from Tools)')
+                        'at EFI/UniXNU/Payloads/maint/ and add id="maint-linux" in unixnu.toml (Options > Install or Repair)')
     p.add_argument('--sensor-pack', type=Path, metavar='PACK',
                    help="this tablet's sensor pack (make-sensor-pack.py) -> EFI/UniXNU/piano-sensors.pack (replaces the base ESP's; marked private)")
     a = p.parse_args()
@@ -323,8 +319,6 @@ def main():
         raise SystemExit(f'--pogo-fw {a.pogo_fw}: not a file')
     if a.maint_from is not None and not a.maint_from.exists():
         raise SystemExit(f'--maint-from {a.maint_from}: path does not exist')
-    if a.shell_efi is not None and not a.shell_efi.is_file():
-        raise SystemExit(f'--shell-efi {a.shell_efi}: not a file')
 
     out = a.out
     if a.base:
@@ -731,7 +725,7 @@ def build(a, base_json, base, base_img, image):
                 'files': {role: {'path': dst_path, 'sha256': h(data)} for role, (dst_path, data) in rb_staged.items()},
             }
 
-        # -- optional maintenance Linux (--maint-from) and UEFI Shell (--shell-efi) -----------------------------------------
+        # -- optional maintenance Linux (--maint-from) ----------------------------------------------------------------------
         maint_entry = None
         maint_staged = {}
         maint_meta = None
@@ -763,13 +757,6 @@ def build(a, base_json, base, base_img, image):
                 'files': {role: {'path': dst_path, 'bytes': len(data), 'sha256': h(data)}
                           for role, (dst_path, data) in maint_staged.items()},
             }
-
-        shell_efi_data = None
-        if a.shell_efi is not None:
-            shell_efi_data = a.shell_efi.read_bytes()
-            check_arm64_pe(shell_efi_data, f'--shell-efi {a.shell_efi}')
-            (stage / SHELL_ESP_PATH).parent.mkdir(parents=True, exist_ok=True)
-            (stage / SHELL_ESP_PATH).write_bytes(shell_efi_data)
 
         ubuntu = next((e for e in config['entry'] if e['id'] == 'ubuntu'), None) if phase_a or pool_only else None
         ubuntu_paths = {}
@@ -881,11 +868,7 @@ def build(a, base_json, base, base_img, image):
     for role, (m_path, m_data) in maint_staged.items():
         if new['files'].get(m_path) != m_data:
             problems.append(f'{m_path} is not the staged maintenance {role} byte for byte')
-    if shell_efi_data is not None and new['files'].get(SHELL_ESP_PATH) != shell_efi_data:
-        problems.append(f'{SHELL_ESP_PATH} is not the given --shell-efi byte for byte')
     for path in carried.values():
-        if shell_efi_data is not None and path == SHELL_ESP_PATH:
-            continue
         if sensor_pack_data is not None and path == sensor_pack_path:
             continue
         if new['files'].get(path) != files[path]:
@@ -970,8 +953,6 @@ def build(a, base_json, base, base_img, image):
         **({'rollback': rb_meta} if rb_meta is not None else {}),
         **({'maintenance': maint_meta} if maint_meta is not None else {}),
         **({'ubuntu': {'entry_id': 'ubuntu', 'files': ubuntu_paths}} if ubuntu is not None else {}),
-        **({'shell_efi': {'path': SHELL_ESP_PATH, 'bytes': len(shell_efi_data), 'sha256': h(shell_efi_data)}}
-           if shell_efi_data is not None else {}),
     }
     if phase_a or pool_only or shared_part:
         common.check_esp_payloads(new['files'], record)
@@ -985,8 +966,7 @@ def build(a, base_json, base, base_img, image):
           + ('' if not added else f'; added {len(added)} pinned firmware file(s) the base lacks from --firmware-dir '
              f'({sum(1 for path in added if pinned[path]["private"])} private)')
           + ('' if rb_meta is None else f'; rollback payload from {rb_meta["from_esp"]} (macos-rollback)')
-          + ('' if maint_meta is None else f'; maintenance Linux from {maint_meta["source"]} (maint-linux)')
-          + ('' if shell_efi_data is None else f'; UEFI Shell staged at {SHELL_ESP_PATH}'))
+          + ('' if maint_meta is None else f'; maintenance Linux from {maint_meta["source"]} (maint-linux)'))
 
 
 if __name__ == '__main__':

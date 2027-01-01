@@ -82,8 +82,10 @@ class Install(Case):
         self.assertEqual(new.head, old.head)
         blocks = dict((e['id'], b) for e, b in new.entries)
         for entry, block in old.entries:
-            if entry['type'] != 'xnu':
+            if entry['type'] != 'xnu' and entry['id'] != 'tools':
                 self.assertEqual(blocks[entry['id']], block)
+        self.assertIsNotNone(old.entry('tools'))
+        self.assertNotIn('tools', blocks)   # the start menu has no Tools page any more
 
     def test_a_version_that_never_reached_the_desktop_is_no_rollback(self):
         make_package(self.store, 'B', self.key)

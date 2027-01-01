@@ -14,7 +14,7 @@ MENU = 'EFI/UniXNU/unixnu.toml'
 PAYLOADS = 'EFI/UniXNU/Payloads'
 KERNEL, SEED = 'kernel.macho', 'scratch-data.img'
 MACOS, ROLLBACK = 'macos', 'macos-rollback'
-ACTIONS = (('reset', 'Restart', 'reset'), ('shutdown', 'Power off', 'shutdown'), ('tools', 'Tools', 'tools'))
+ACTIONS = (('reset', 'Restart', 'reset'), ('shutdown', 'Power off', 'shutdown'))
 _ID = re.compile(r'''^\s*id\s*=\s*["']([^"']+)["']''', re.M)
 
 
@@ -106,8 +106,11 @@ def relative(directory):
 
 def set_macos(text, directory, args):
     """The menu starting macOS from DIRECTORY with ARGS. There is one macOS and no earlier version to go back to: an entry another tool
-    left for one goes. The way back is to Android (tablet.py restore_android)."""
+    left for one goes. The way back is to Android (tablet.py restore_android). The Tools entry of a menu written before W-527 goes too:
+    the start menu has no such page any more."""
     text = drop_entry(text, ROLLBACK)
+    if parse(text).get('tools', {}).get('action') == 'tools':
+        text = drop_entry(text, 'tools')
     return set_entry(text, dict(id=MACOS, title='macOS', type='xnu', path=f'{relative(directory)}/{KERNEL}',
                                 initrd=f'{relative(directory)}/{SEED}', args=args), first=True)
 

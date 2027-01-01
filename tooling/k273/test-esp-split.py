@@ -374,7 +374,7 @@ def main():
         ids = [e['id'] for e in menu['entry']]
         diag = next(e for e in menu['entry'] if e['id'] == 'macos-27.3-diag')
         fb = next(e for e in menu['entry'] if e['id'] == 'fastboot')
-        check(ids == ['macos-27.3', 'macos-27.3-diag', 'fastboot', 'linux', 'android', 'language', 'reset', 'shutdown', 'tools'] and
+        check(ids == ['macos-27.3', 'macos-27.3-diag', 'fastboot', 'linux', 'android', 'language', 'reset', 'shutdown'] and
               'piano-boot-args=macos' in diag['args'].split() and 'piano-reset-after=240' in diag['args'].split(),
               f'the menu {ids}: the -diag entry keeps the selector (its tail applies at boot)')
         check(all(not dup_names(e.get('args', '')) for e in menu['entry']) and

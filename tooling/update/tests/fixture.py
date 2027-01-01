@@ -135,7 +135,7 @@ def starts(esp, boot=None, versions=('A', 'B', 'C')):
     maint = entries['maint-linux']
     assert any(all((unixnu / maint[k]).read_bytes() == content(m, n) for k, n in zip(('path', 'initrd', 'dtb'), MAINT)) for m in '12')
     assert (unixnu / entries['ubuntu']['path']).read_bytes() == b'ubuntu'
-    assert entries['tools']['action'] == 'tools' and menu['kits'] == {'autoload': False}
+    assert menu['kits'] == {'autoload': False}
     for name in FILES:
         assert any((esp / name).read_bytes() == content(v, name) for v in versions), f'{name} is torn'
     if boot:

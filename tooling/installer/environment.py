@@ -26,7 +26,7 @@ AUTO_UPDATE = DIR + '/work/auto-update.json'
 MENU = 'EFI/UniXNU/unixnu.toml'
 # The installer environment the boot menu entry starts, in a directory of its own (env_directory).
 ENV = ('Image', 'initramfs.img', 'piano.dtb', 'cmdline')
-INSTALLER = 'maint-linux'   # firmware/bootmenu/piano_tools_logic.c piano_tools_classify_entry_id()
+INSTALLER = 'maint-linux'   # firmware/bootmenu/guard/PianoEntries.h PianoPickerAction()
 ENTRY = dict(path='Image', initrd='initramfs.img', dtb='piano.dtb')
 
 
