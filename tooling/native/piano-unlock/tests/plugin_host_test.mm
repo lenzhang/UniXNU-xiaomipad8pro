@@ -69,14 +69,16 @@ static void serve() {
     addr.sun_family = AF_UNIX;
     strlcpy(addr.sun_path, piano_unlock_client::kSocketPaths[0], sizeof(addr.sun_path));
     unlink(addr.sun_path);
+    // On the listener, for every connection to inherit: a connection whose peer has already gone refuses the option, and the answer to it
+    // then ended the whole test by SIGPIPE, without a word (GitHub's busy machines).
+    int one = 1;
+    if (setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) abort();
     if (bind(s, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0 || listen(s, 16) != 0) abort();
     std::thread([s] {
         for (;;) {
             const int c = accept(s, nullptr, nullptr);
             if (c < 0) continue;
             std::thread([c] {
-                int one = 1;
-                setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
                 char buf[4096];
                 const ssize_t n = read(c, buf, sizeof(buf));
                 const std::string req(buf, n > 0 ? static_cast<size_t>(n) : 0u);
