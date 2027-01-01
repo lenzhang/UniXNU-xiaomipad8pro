@@ -535,6 +535,7 @@ class StageSystemTest(unittest.TestCase):
             'mv "$P/userland" "$P/userland.prev"\n'
             'mkdir -p "$P/userland"\n'
             'printf "1111  manifest.tsv\\n2222  files/piano-monitor/PianoMonitor\\n" > "$P/userland/SHA256SUMS"\n'
+            'echo "--live done: ok" > "$PIANO_USERLAND_ROOT/private/var/db/piano-userland/live.log"\n'
         ).encode('utf-8')
         apply_sha = sha256_bytes(apply_body)
         new_sums = b'1111  manifest.tsv\n2222  files/piano-monitor/PianoMonitor\n'
@@ -782,6 +783,60 @@ class StageSystemTest(unittest.TestCase):
         subprocess.run([mcopy, '-i', str(esp_img), '::EFI/UniXNU/Installer/work/auto-update.json', str(mcopy_auto)], check=True)
         auto_doc = json.loads(mcopy_auto.read_text())
         self.assertEqual((auto_doc['mode'], auto_doc['version']), ('update', '1.2.0'))
+
+    def test_06b_programs_of_updates_that_are_over_make_room(self):
+        """W-586: the 70 MB an update left in EFI/UniXNU/Update made the next one stop with "ESP needs ... MiB free"."""
+        fat_bin = self._compile_esp_fat_tool(self.root / 'bin-esp-fat/piano-esp-fat')
+        esp_img = self._make_4k_esp_image(self.root / 'esp-stale-4k.img', size_mib=264)
+        state = {'default': {'version': '1.3.8-waiting', 'stage': 'e' * 64}, 'rollback': None, 'result': {'ok': True, 'text': ''}}
+        keep = {
+            'EFI/UniXNU/Update/state.json': json.dumps(state).encode(),
+            'EFI/UniXNU/Update/healthy': b'1.3.8-running x\n',
+            'EFI/UniXNU/Update/shared-migrated.tar': b'files of the owner',
+            'EFI/UniXNU/Update/1.3.8-running/userland-update.tar': b'the running one',
+            'EFI/UniXNU/Update/1.3.8-waiting/userland-update.tar': b'not yet installed',
+            'EFI/UniXNU/Update/1.2.0/userland-update.tar': b'the one being staged',
+            'EFI/UniXNU/Payloads/v-1.3.8-old/kernel.macho': b'a kernel',
+            'EFI/UniXNU/k273/1.3.8-old/Image': b'another folder',
+            'EFI/ubuntu/1.3.8-old/shimaa64.efi': b'another system',
+            'piano-update/1.3.8-old/userland-update.tar': b'not in Update',
+        }
+        stale = {'EFI/UniXNU/Update/1.3.8-old/userland-update.tar': bytes(200 << 20),
+                 'EFI/UniXNU/Update/1.3.7-older/apply-update.sh': b'cut before the rest was there'}
+        for rel, body in {'EFI/UniXNU/unixnu.toml': (self.esp / stage_system.MENU_REL).read_bytes(), **keep, **stale}.items():
+            (self.root / 'item').write_bytes(body)
+            subprocess.run([str(fat_bin), 'put', str(esp_img), str(self.root / 'item'), rel], check=True)
+        sysctl = self.root / 'bin-sysctl/sysctl'
+        sysctl.parent.mkdir()
+        sysctl.write_text('#!/bin/sh\n[ "$*" = "-n kern.bootargs" ] && echo "data-persist=2 piano-version=1.3.8-running x=1"\n')
+        sysctl.chmod(0o755)
+        inspected = stage_system.inspect_installer_image(self._local_release() / 'installer.img')
+        inspected['env_files'] = dict(inspected['env_files'], Image=bytes(94 << 20))        # more than is free beside the stale folder
+        with mock.patch.dict(os.environ, {'PIANO_ESP_FAT': str(fat_bin), 'PATH': f"{sysctl.parent}:{os.environ['PATH']}"}), \
+                mock.patch.object(stage_system, '_find_macos_esp_device', return_value=[str(esp_img)]):
+            stage_system.apply_esp_update_macos('1.2.0', inspected)
+            self._assert_fsck_msdos_clean(esp_img)
+            there = self.root / 'readback-stale'
+            subprocess.run([str(fat_bin), 'extract', str(esp_img), '', str(there)], check=True)
+            self.assertEqual({rel: (there / rel).read_bytes() if (there / rel).is_file() else None for rel in keep}, keep)
+            self.assertEqual(sorted(p.name for p in (there / 'EFI/UniXNU/Update').iterdir() if p.is_dir()),
+                             ['1.2.0', '1.3.8-running', '1.3.8-waiting'])
+
+            # The whole of stage-system on a mounted partition; and without a state.json that can be read nothing goes.
+            updates = self.esp / 'EFI/UniXNU/Update'
+            for text, left in (('{', True), (json.dumps(state), False)):
+                (updates / '1.3.8-old').mkdir(parents=True, exist_ok=True)
+                (updates / 'state.json').write_text(text)
+                stage_system.main(['--from', str(self.root / 'local-release'), '--no-apple-kernel', '--esp-root', str(self.esp)])
+                self.assertEqual((updates / '1.3.8-old').exists(), left)
+
+    def _local_release(self):
+        place = self.root / 'local-release'
+        place.mkdir()
+        for name, data in {**self.top_files, 'installer.img': self.installer_bytes,
+                           'PREBUILT-SHA256SUMS': self.full_sums.encode('utf-8')}.items():
+            (place / name).write_bytes(data)
+        return place
 
     def staged_uefi(self, files, answer, **options):
         """download_verified() of FILES modules on GitHub, one after another, with ANSWER(url) for the network: bytes or an error to

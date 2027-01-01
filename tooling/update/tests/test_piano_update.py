@@ -5,8 +5,10 @@ round between it, the server and the updater: update, confirm, fail, fall back."
 import json
 import os
 import plistlib
+import shutil
 import socket
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -21,6 +23,9 @@ from fixture import keypair, make_package, make_volumes, pad1_disk, starts
 
 HERE = Path(__file__).resolve().parent
 TOOL = HERE.parent / 'piano-update.sh'
+USERLAND = HERE.parents[1] / 'userland'
+userland_stage = module_from_spec(spec_from_loader('stage', SourceFileLoader('stage', str(USERLAND / 'stage.py'))))
+userland_stage.__loader__.exec_module(userland_stage)
 # the session job as launchd starts it: what `piano-update boot` waits for
 SESSION = ' '.join(plistlib.loads((HERE.parents[1] / 'userland/startup-jobs/com.unixnu.piano-session.plist').read_bytes())['ProgramArguments']).rpartition('/')[2]
 FAKES = {
@@ -42,12 +47,17 @@ FAKES = {
 }
 # a stand-in for the kit's apply-update.sh: the archive becomes the installed stage, the one before stays as userland.prev
 APPLY = '''P=$PIANO_USERLAND_ROOT/private/var/piano; rm -rf "$P/userland.prev"; mv "$P/userland" "$P/userland.prev"; mkdir "$P/userland"
-cp "$1" "$P/userland/SHA256SUMS"; echo 'exit 0' > "$P/userland/install.sh"
+cp "$1" "$P/userland/SHA256SUMS"; echo 'echo "--live done: ok"' > "$P/userland/install.sh"
+sh "$P/userland/install.sh" > "$PIANO_USERLAND_ROOT/private/var/db/piano-userland/live.log"
 '''
 
 
 def sha(data):
     return fixture.hashlib.sha256(data).hexdigest()
+
+
+INSTALLER = 'echo "--live done: ok"\n'
+WHOLE = f'\n{sha(INSTALLER.encode())}  install.sh\n'      # what makes a stand-in stage's list one that shasum -c accepts
 
 
 class Round(unittest.TestCase):
@@ -88,17 +98,17 @@ class Round(unittest.TestCase):
 
     def stage(self, text):
         d = self.mac / 'private/var/piano/userland'
-        (d / 'SHA256SUMS').write_text(text)
-        (d / 'install.sh').write_text('exit 0\n')
+        (d / 'SHA256SUMS').write_text(text + WHOLE)
+        (d / 'install.sh').write_text(INSTALLER)
 
-    def tool(self, *args, input=''):
+    def tool(self, *args, input='', **more):
         env = {**os.environ, 'PATH': f"{self.root / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin", 'PAD': str(self.root),
-               'PIANO_USERLAND_ROOT': str(self.mac)}
+               'PIANO_USERLAND_ROOT': str(self.mac), **more}
         done = subprocess.run(['sh', TOOL, *map(str, args)], input=input, env=env, capture_output=True, text=True)
         return done.returncode, done.stdout + done.stderr
 
     def publish(self, version, sums_text=None):
-        data = (sums_text if sums_text is not None else f'stage {version}').encode()
+        data = (sums_text if sums_text is not None else f'stage {version}{WHOLE}').encode()
         old = make_package(self.store, version, self.key)
         blobs = {sha(d): d for d in (data, APPLY.encode())}
         for name, d in blobs.items():
@@ -145,7 +155,7 @@ class Round(unittest.TestCase):
         return len(path.read_text().splitlines()) if path.exists() else 0
 
     def installed(self):
-        return (self.mac / 'private/var/piano/userland/SHA256SUMS').read_text()
+        return (self.mac / 'private/var/piano/userland/SHA256SUMS').read_text().removesuffix(WHOLE)
 
     def update(self, version):
         self.publish(version)
@@ -449,8 +459,139 @@ class Round(unittest.TestCase):
         self.assertTrue((self.home / 'healthy').read_text().startswith('B '))
         self.assertFalse(self.macos())                                  # once for each userland, whatever install.sh says
 
+    def kit(self, version, program):
+        """A small kit with the real install.sh and the real apply-update.sh, as a release leaves it for macOS's first start."""
+        made = self.root / 'kits' / version
+        stage = made / 'userland'
+        (stage / 'files/fixture').mkdir(parents=True)
+        (stage / 'files/fixture/fixture').write_text(program)
+        shutil.copyfile(USERLAND / 'install.sh', stage / 'install.sh')
+        (stage / 'manifest.tsv').write_text('\t'.join(('fixture', 'file', '1', '0755', 'root', 'wheel', sha(program.encode()),
+                                                       'files/fixture/fixture', '/usr/local/bin/fixture', '-')) + '\n')
+        (stage / 'SHA256SUMS').write_text(''.join(f'{sha((stage / name).read_bytes())}  {name}\n'
+                                                  for name in ('files/fixture/fixture', 'install.sh', 'manifest.tsv')))
+        with tarfile.open(made / 'userland-update.tar', 'w') as tar:
+            tar.add(stage, 'userland')
+        (made / 'apply-update.sh').write_text(userland_stage.APPLY.format(
+            staging='/private/var/piano/userland', tar_sha=sha((made / 'userland-update.tar').read_bytes())))
+        return made
+
+    def start(self, made, archive=True, lock=0, **more):
+        """A start into the kernel of kit MADE, while the boot job (install.sh --boot) has the install lock for LOCK seconds more."""
+        home = self.home / made.name
+        if archive:
+            home.mkdir(exist_ok=True)
+            for name in ('userland-update.tar', 'apply-update.sh'):
+                shutil.copyfile(made / name, home / name)
+        default = {'version': made.name, 'stage': sha((made / 'userland/SHA256SUMS').read_bytes())}
+        state = self.home / 'state.json'
+        if not state.exists() or json.loads(state.read_text())['default'] != default:
+            state.write_text(json.dumps({'default': default, 'result': {'ok': True, 'text': ''}}))
+        (self.root / 'bootargs').write_text(f"piano-version={made.name} piano-userland={sha((made / 'apply-update.sh').read_bytes())}")
+        for name, text in {'lockf': 'exec /usr/bin/lockf "$@"', 'launchctl': 'exit 113'}.items():
+            (self.root / 'bin' / name).write_text('#!/bin/sh\n' + text + '\n')
+            (self.root / 'bin' / name).chmod(0o755)
+        job = None
+        if lock:
+            held = self.root / 'held'
+            held.unlink(missing_ok=True)
+            job = subprocess.Popen(['/usr/bin/lockf', '-k', self.db / 'install.lock', 'sh', '-c', f'touch "{held}"; sleep {lock}'])
+            while not held.exists():
+                time.sleep(0.02)
+        code, said = self.tool('boot', PIANO_USERLAND_NOCHOWN='1', **more)
+        if job:
+            job.wait()
+        self.assertEqual(code, 0, said)
+        return said
+
+    def programs(self, made):
+        """The installed stage and the installed file are both kit MADE's."""
+        self.assertEqual((self.piano / 'userland/SHA256SUMS').read_bytes(), (made / 'userland/SHA256SUMS').read_bytes())
+        self.assertEqual((self.mac / 'usr/local/bin/fixture').read_bytes(), (made / 'userland/files/fixture/fixture').read_bytes())
+
+    def text(self):
+        return self.tool('status')[1].split('last update: ')[1].strip()
+
+    @property
+    def piano(self):
+        return self.mac / 'private/var/piano'
+
+    @property
+    def db(self):
+        return self.mac / 'private/var/db/piano-userland'
+
+    def test_back_to_the_version_before_while_the_boot_job_still_installs(self):
+        """W-586: at each start install.sh --boot has the install lock just when piano-update wants it."""
+        a, b = self.kit('1.3.8-aaaaaaaa', 'A'), self.kit('1.3.8-bbbbbbbb', 'B')
+        self.start(a)
+        self.programs(a)
+        self.start(b, lock=1)
+        self.programs(b)
+        self.start(a, lock=1)                                           # A -> B -> A
+        self.programs(a)
+        self.assertEqual(self.text(), 'done')
+        self.assertFalse((self.home / a.name).exists())                 # 70 MB of the boot partition
+        self.start(b, archive=False, lock=1)                            # `previous` and the boot guard: nothing but userland.prev
+        self.programs(b)
+        self.assertEqual(self.text(), 'done')
+        self.assertIn('--live done: ok', (self.db / 'live.log').read_text())
+        self.assertEqual((self.piano / 'userland.prev/SHA256SUMS').read_bytes(), (a / 'userland/SHA256SUMS').read_bytes())
+
+    def test_a_way_back_that_was_cut_goes_on_at_the_next_start(self):
+        a, b = self.kit('A', 'A'), self.kit('B', 'B')
+        self.start(a)
+        self.start(b)
+        (self.piano / 'userland').rename(self.piano / 'userland.bad')   # the power went between two renames: there is no stage
+        self.start(a, archive=False)
+        self.programs(a)
+        self.assertEqual(self.text(), 'done')
+
+    def test_a_damaged_stage_before_this_one(self):
+        a, b = self.kit('A', 'A'), self.kit('B', 'B')
+        self.start(a)
+        self.start(b)
+        (self.piano / 'userland.prev/files/fixture/fixture').write_text('torn')
+        self.start(a, archive=False)
+        self.programs(b)                                                # nothing half installed
+        for text in (self.text(), (self.db / 'live.log').read_text()):
+            self.assertIn('userland.prev is damaged', text)
+        self.assertFalse((self.home / a.name).exists())
+        self.start(a)                                                   # the archive is whole
+        self.programs(a)
+        self.assertEqual(self.text(), 'done')
+
+    def test_a_failed_live_installation_says_why(self):
+        a, b = self.kit('A', 'A'), self.kit('B', 'B')
+        self.start(a)
+        self.start(b)
+        said = self.start(a, archive=False, lock=1, PIANO_USERLAND_LOCK_WAIT='0')
+        self.assertIn('another install', said)
+        for text in (self.text(), (self.db / 'live.log').read_text()):
+            self.assertIn('another install', text)
+        self.start(a, archive=False)                                    # the next start
+        self.assertEqual(self.text(), 'done')
+
+        (self.home / 'B').mkdir()                                       # an archive that is not what the boot line names
+        for name in ('userland-update.tar', 'apply-update.sh'):
+            (self.home / 'B' / name).write_text('x')
+        (self.piano / 'userland.prev/SHA256SUMS').write_text('another stage')
+        self.start(b, archive=False)
+        for text in (self.text(), (self.db / 'live.log').read_text()):
+            self.assertIn('not what this version names', text)
+
+        local = self.mac / 'usr/local/bin'                              # the stage is in place, one of its files cannot be
+        local.rename(local.with_name('kept'))
+        local.symlink_to('kept')
+        self.start(b)
+        self.assertEqual((self.piano / 'userland/SHA256SUMS').read_bytes(), (b / 'userland/SHA256SUMS').read_bytes())
+        self.assertIn('/usr/local/bin/fixture: symbolic link in destination directory', self.text())
+        self.start(b, archive=False)                                    # install.sh --boot has completed it
+        self.assertEqual(self.text(), 'done')
+
 
 class Serve(Round):
+    test_back_to_the_version_before_while_the_boot_job_still_installs = test_a_way_back_that_was_cut_goes_on_at_the_next_start = None
+    test_a_damaged_stage_before_this_one = test_a_failed_live_installation_says_why = None
     test_update_confirm_and_back = test_a_version_that_hangs = test_a_version_that_hangs_after_its_userland = None
     test_a_userland_changed_on_shared_is_not_installed = test_nothing_to_do_and_no_way_to_ask = None
     test_the_programs_of_a_release_the_installer_put_in_place = None

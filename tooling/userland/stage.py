@@ -2364,7 +2364,8 @@ cp "$A" "$work/update.tar"
 mkdir "$work/new"
 tar -xpf "$work/update.tar" -C "$work/new" --strip-components 1
 chmod 0755 "$work/new"
-(cd "$work/new" && shasum -a 256 -c -s SHA256SUMS)
+(cd "$work/new" && shasum -a 256 -c -s SHA256SUMS) ||
+    {{ echo "apply-update.sh: the unpacked archive is damaged" >&2; exit 1; }}
 exec 9>> "$STATE/install.lock"
 # Another install (the boot job's install.sh --boot, an earlier apply) may hold the lock: wait for it (PIANO_USERLAND_LOCK_WAIT
 # seconds, 300 by default) and name what holds it; only after the wait stop, with nothing changed.
@@ -2415,7 +2416,8 @@ PIANO_USERLAND_LOCK_HELD="$STATE/install.lock" PIANO_USERLAND_STAGE="$work/new" 
     sh "$work/new/install.sh" --check-retirements
 exec 3> "$STATE/live.log"
 if [ -d "$S" ]; then
-    (cd "$S" && shasum -a 256 -c -s SHA256SUMS)
+    (cd "$S" && shasum -a 256 -c -s SHA256SUMS) ||
+        {{ echo "apply-update.sh: the stage in place is damaged: $S" >&2; exit 1; }}
 fi
 if [ -d "$S" ] && cmp -s "$work/new/SHA256SUMS" "$S/SHA256SUMS"; then
     rm -f "$S/manifest.packs.tsv"      # a full update brings its own driver, which its kernel trusts

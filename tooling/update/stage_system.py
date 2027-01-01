@@ -70,6 +70,7 @@ INSTALLER_DIR = 'EFI/UniXNU/Installer'
 INSTALLER_KEEP = (INSTALLER_DIR + '/backup', INSTALLER_DIR + '/work')
 AUTO_UPDATE_REL = INSTALLER_DIR + '/work/auto-update.json'
 ESP_CACHE_REL = 'EFI/UniXNU/Cache'
+ESP_UPDATES_REL = 'EFI/UniXNU/Update'
 MENU_REL = 'EFI/UniXNU/unixnu.toml'
 INSTALLER_ID = 'maint-linux'
 ENV_NAMES = ('Image', 'initramfs.img', 'piano.dtb', 'cmdline')
@@ -908,6 +909,26 @@ def _drop_old_envs(root, *kept):
             shutil.rmtree(path)
 
 
+def running_version():
+    """The running version as the boot line names it (piano-update.sh running); '': installed from the Mac."""
+    line = subprocess.run(['sysctl', '-n', 'kern.bootargs'], capture_output=True, text=True).stdout
+    return ([word.partition('=')[2] for word in line.split() if word.startswith('piano-version=')] or [''])[-1]
+
+
+def drop_stale_updates(esp_root, version):
+    """Remove the programs (70 MB a version) of updates that are over from EFI/UniXNU/Update. What stays: VERSION's, which is being staged,
+    the running version's, and those of the version state.json has macOS install, which may still be waiting for their start."""
+    updates = Path(esp_root) / ESP_UPDATES_REL
+    try:
+        waiting = json.loads((updates / 'state.json').read_text(encoding='utf-8'))['default']['version']
+    except (OSError, ValueError, KeyError, TypeError):
+        return      # nothing says what still waits
+    for path in sorted(updates.iterdir()):
+        if path.is_dir() and path.name not in (version, running_version(), waiting):
+            log(f'removing {ESP_UPDATES_REL}/{path.name}, left by an earlier update')
+            shutil.rmtree(path)
+
+
 def update_esp_installer(esp_root, version, inspected, auto_update=None, esp_free_bytes=None):
     """Atomically write unpacked Image/initramfs.img/piano.dtb/cmdline to ESP and point unixnu.toml's maint-linux
     entry at it before removing the previous environment."""
@@ -915,6 +936,7 @@ def update_esp_installer(esp_root, version, inspected, auto_update=None, esp_fre
     menu_path = esp_root / MENU_REL
     if not menu_path.is_file():
         raise StageError(f'no {MENU_REL} found at {esp_root}')
+    drop_stale_updates(esp_root, version)
     directory = env_directory(version, inspected['cmdline'])
     env_files = inspected['env_files']
     menu_text = menu_path.read_text(encoding='utf-8')
@@ -1140,6 +1162,10 @@ def _open_raw_esp_staged(fat_tool, raw_dev, mnt):
                    check=True, capture_output=True, text=True, timeout=120)
     subprocess.run([str(fat_tool), 'extract', '--if-exists',
                     str(raw_dev), ESP_CACHE_REL, str(Path(mnt) / ESP_CACHE_REL)],
+                   check=True, capture_output=True, text=True, timeout=180)
+    # Whole, for drop_stale_updates: what goes from this copy counts as free and goes from the partition before anything is written.
+    subprocess.run([str(fat_tool), 'extract', '--if-exists', '--exclude', 'shared-migrated.tar', '--exclude', 'package.tar',
+                    str(raw_dev), ESP_UPDATES_REL, str(Path(mnt) / ESP_UPDATES_REL)],
                    check=True, capture_output=True, text=True, timeout=180)
     return info
 
@@ -1420,6 +1446,8 @@ def stage_release(cache_dir, version=None, source=None, esp_root=None, update_es
     target_version = manifest.get('version') or rel['version']
     if not target_version:
         raise StageError('cannot determine target release version from prebuilt-manifest.json')
+    if esp_root is not None:
+        drop_stale_updates(esp_root, target_version)
 
     inspected_box = {}
 

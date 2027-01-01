@@ -564,7 +564,7 @@ result() {      # result TEXT: for status and the menu-bar item
 
 apply() {       # apply VERSION: install the userland that came with it. Shared belongs to everybody, so nothing of it is trusted unseen.
   work=$(mktemp -d "$P/.piano-update.XXXXXXXX") || return 1
-  cp "$U/$1/userland-update.tar" "$U/$1/apply-update.sh" "$work/" && if released "$1"; then
+  if cp "$U/$1/userland-update.tar" "$U/$1/apply-update.sh" "$work/" && if released "$1"; then
     # apply-update.sh holds the digest of the archive it takes
     [ "$(shasum -a 256 "$work/apply-update.sh" | cut -d' ' -f1)" = "$(argument piano-userland)" ]
   else
@@ -575,16 +575,44 @@ apply() {       # apply VERSION: install the userland that came with it. Shared 
       [ "$(get "$work/manifest" version)" = "$1" ] &&
       [ "$(shasum -a 256 "$work/userland-update.tar" | cut -d' ' -f1)" = "$(get "$work/manifest" userland.archive.sha256)" ] &&
       [ "$(shasum -a 256 "$work/apply-update.sh" | cut -d' ' -f1)" = "$(get "$work/manifest" userland.apply.sha256)" ]
-  fi && sh "$work/apply-update.sh" "$work/userland-update.tar"
+  fi; then sh "$work/apply-update.sh" "$work/userland-update.tar"
+  else echo "$U/$1 is incomplete, or damaged, or not what this version names"; false; fi
   done=$?
   rm -rf "$work"
   return $done
 }
 
-go_back() {     # the stage before this one (docs/userland.md 7.4 step 4), with its own driver: a pack may not be trusted by this kernel
-  rm -f "$P/userland.prev/manifest.packs.tsv"
-  PIANO_USERLAND_STAGE=$P/userland.prev sh "$P/userland/install.sh" --live &&
-    mv "$P/userland" "$P/userland.bad" && mv "$P/userland.prev" "$P/userland" && mv "$P/userland.bad" "$P/userland.prev"
+# The stage before this one is still here: the way of `previous` and of the boot guard, for which the boot partition has no archive. As
+# apply-update.sh does it: wait for the install lock, which the boot job holds at each start (W-586), publish the stage whole, then install
+# it; a start after a cut completes it. The installer is that of the stage before the exchange. Fails only with nothing published.
+go_back() {
+  (
+    exec 9>> "$STATE/install.lock"
+    /usr/bin/lockf -s -t "${PIANO_USERLAND_LOCK_WAIT:-300}" 9 || { echo "another install did not give $STATE/install.lock free"; exit 1; }
+    (cd "$P/userland.prev" && shasum -a 256 -c -s SHA256SUMS) || { echo "$P/userland.prev is damaged"; exit 1; }
+    rm -f "$P/userland.prev/manifest.packs.tsv"     # a pack may not be trusted by this kernel
+    if [ -d "$P/userland" ]; then   # renameatx_np with RENAME_SWAP, as in install.sh: at no moment is there no stage
+      from=$P/userland.prev
+      /usr/bin/perl -e 'exit(syscall(488, -2, $ARGV[0], -2, $ARGV[1], 2) == 0 ? 0 : 1)' "$P/userland.prev" "$P/userland"
+    else                            # an update was cut between its two renames
+      from=$P/userland
+      mv "$P/userland.prev" "$P/userland"
+    fi || { echo "$P/userland.prev could not take the place of $P/userland"; exit 1; }
+    PIANO_USERLAND_LOCK_HELD=$STATE/install.lock PIANO_USERLAND_STAGE=$P/userland sh "$from/install.sh" --live
+    exit 0
+  ) > "$STATE/live.log" 2>&1 < /dev/null
+}
+
+why() {         # the first line of live.log that speaks of a failure, else its last one
+  line=$(sed 's/^piano-userland: //; /^--live done: /d; /^$/d' "$STATE/live.log" | LC_ALL=C awk '
+    { last = $0 }
+    tolower($0) ~ /fail|could not|cannot|missing|mismatch|refused|incomplete|another install|damaged|invalid|malformed|torn|no copy|unsafe|symbolic link in/ { print; said = 1; exit }
+    END { if (!said) print last }' | LC_ALL=C cut -c1-240)
+  echo "${line:-it gave no reason} (all of it: ${STATE#"$R"}/live.log)"
+}
+
+cured() {       # what change said of an earlier try is over
+  case $(get "$U/state.json" result.text) in 'the programs of '*) result '' ;; esac
 }
 
 reboot_sums() { # lines of SHA256SUMS whose files take effect only from the next start on (Metal bundles and @startup jobs)
@@ -603,12 +631,21 @@ live_ready() {  # both stages are full manifests, startup layout did not ask for
 
 change() {      # change VERSION STAGE [LIVE_OK]: make STAGE the installed userland; restart only when a reboot-only file changed
   trap '' TERM HUP                        # install.sh --live may refresh this task via SIGUSR1 before releasing install.lock
-  if [ "$(stage "$P/userland.prev")" = "$2" ]; then go_back; else apply "$1"; fi
+  : > "$STATE/live.log"                   # of this installation, and not of the one before
+  if [ "$(stage "$P/userland.prev")" != "$2" ] || ! go_back; then
+    said=$(apply "$1" 2>&1) || echo "${said:-apply-update.sh failed without a word}" >> "$STATE/live.log"
+    [ -z "$said" ] || echo "$said"
+  fi
   lockf -k "$STATE/install.lock" true     # the installer runs on by itself and holds this
   if [ "$(stage "$P/userland")" != "$2" ]; then
-    log "the userland of $1 could not be installed"
-    result "the programs of $1 could not be installed: $STATE/live.log"
+    log "the userland of $1 could not be installed: $(why)"
+    result "the programs of $1 could not be installed: $(why)"
     return 1
+  fi
+  if grep -q -- '--live done: ok' "$STATE/live.log"; then cured
+  else      # as after a cut: install.sh --boot completes it at the next start
+    log "the userland of $1 is in place, its live installation failed: $(why)"
+    result "the programs of $1 are in place, but not everything went well; the next start completes it: $(why)"
   fi
   if [ "${3:-0}" = 1 ] && live_ready; then
     esp_rm_path "${U:?}/$1"
@@ -732,6 +769,7 @@ boot() {
     if [ "$applied_live" = 1 ]; then
       log "$version is healthy (applied live without restart)"
     else
+      cured
       log "$version is healthy"
     fi
   fi
