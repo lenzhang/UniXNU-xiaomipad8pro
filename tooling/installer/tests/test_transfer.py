@@ -810,7 +810,7 @@ class MemberPieces(MemberDownload):
                                                                    '0 wrong as a whole, 0 blank')
         self.assertIn('read again, they were right', FETCH['difference'](right, right))
 
-    # What is wrong only when it is decrypted (W-519). On this host without the cipher, which a Mac does not have.
+    # What is wrong only when it is decrypted (W-523). On this host without the cipher, which a Mac does not have.
 
     def decrypt(self, bad=(), forget=lambda archive: None, pieces=True, plain=None):
         """assembly.decrypt() of the finished archive, which has the bytes BAD wrong. FORGET(archive) is done whenever its pages are
