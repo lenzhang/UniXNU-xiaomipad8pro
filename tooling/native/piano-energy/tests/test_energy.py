@@ -99,14 +99,16 @@ class Sample(Case):
             os.replace(s / 'new', s / name)
 
         def tablet():
-            seq = 100
+            # Ten pictures a second by the clock: a computer may hold the waits of background work back.
+            seq, at, lines = 100, now(), []
             while not stop.is_set():
                 t = now()
                 put('gauge', f'{t:.0f} -750 -740 4000 7000 0 30.1 85')
-                stamp = f'{int(t)}.{int(t) % 1000:03d}{int(t % 1 * 1000):03d}'
-                old = (s / 'machdep.native_gop_flip_trace').read_text().splitlines()[-40:] if seq > 100 else []
-                put('machdep.native_gop_flip_trace', '\n'.join(old + [f'#{seq} t={stamp} complete={stamp} swap={seq} both base=1 frame={seq} latch=100 flags=LBO']) + '\n')
-                seq += 1
+                while at <= t:
+                    stamp = f'{int(at)}.{int(at) % 1000:03d}{int(at % 1 * 1000):03d}'
+                    lines = lines[-40:] + [f'#{seq} t={stamp} complete={stamp} swap={seq} both base=1 frame={seq} latch=100 flags=LBO']
+                    seq, at = seq + 1, at + 100
+                put('machdep.native_gop_flip_trace', '\n'.join(lines) + '\n')
                 stop.wait(0.1)
         th = threading.Thread(target=tablet)
         th.start()
