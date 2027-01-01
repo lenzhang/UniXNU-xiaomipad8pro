@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 import zlib
 
@@ -192,6 +193,39 @@ class HostInstallTest(unittest.TestCase):
         present = self.run_sh(include_fastboot=False)
         self.assertEqual(present.returncode, 0, present.stdout + present.stderr)
         self.assertIn(['-s', 'TESTDEV1', 'boot', str(self.image)], self.read_log())
+
+    def test_02b_a_computer_without_fastboot_fetches_googles_own(self):
+        """W-528: curl and unzip stand in; the address is Google's, the tool lands beside the script and the run goes on with it."""
+        tools = self.root / 'fetch-bin'
+        tools.mkdir()
+        google = self.root / 'google.zip'
+        with zipfile.ZipFile(google, 'w') as z:
+            z.writestr('platform-tools/fastboot', MOCK_FASTBOOT.replace('import', 'import sys\nif sys.argv[1:] == ["--version"]:\n    sys.exit(0)\nimport', 1))
+        said = self.root / 'url.txt'
+        for name, text in (('curl', f'#!/bin/sh\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && o=$2; shift; done\nprintf %s "$1" > {said}\ncat {google} > "$o"\n'),
+                           ('uname', '#!/bin/sh\n[ "$1" = -s ] && echo Linux || echo ${FAKE_MACHINE:-x86_64}\n')):
+            (tools / name).write_text(text)
+            (tools / name).chmod(0o755)
+        for name in ('rm', 'mkdir', 'chmod', 'mv'):
+            (tools / name).symlink_to(shutil.which(name))
+        self.run_sh(include_fastboot=False)                       # makes the PATH without fastboot
+        env = {'PATH': f'{tools}:{self.root / "no-fb-bin"}'}
+        other = self.run_sh(include_fastboot=False, env_override=dict(env, FAKE_MACHINE='aarch64'))
+        self.assertNotEqual(other.returncode, 0)                  # Google has none for this machine: the advice, no download
+        self.assertFalse(said.exists())
+        self.assertIn('apt install', other.stderr)
+        run = self.run_sh(include_fastboot=False, env_override=env)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(said.read_text(), 'https://dl.google.com/android/repository/platform-tools-latest-linux.zip')
+        self.assertTrue((self.dist / 'platform-tools/fastboot').is_file())
+        self.assertFalse((self.dist / 'platform-tools.part').exists())
+        self.assertIn(['-s', 'TESTDEV1', 'boot', str(self.image)], self.read_log())
+        google.write_bytes(b'not a zip')                          # a broken download leaves nothing behind
+        shutil.rmtree(self.dist / 'platform-tools')
+        broken = self.run_sh(include_fastboot=False, env_override=env)
+        self.assertNotEqual(broken.returncode, 0)
+        self.assertIn('fastboot was not found', broken.stderr)
+        self.assertEqual([p.name for p in self.dist.glob('platform-tools*')], [])
 
     def test_03_missing_image(self):
         self.image.unlink()

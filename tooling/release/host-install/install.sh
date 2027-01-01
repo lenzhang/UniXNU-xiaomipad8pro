@@ -78,6 +78,42 @@ find_python3() {
   fi
 }
 
+# A computer without fastboot gets Google's own platform-tools beside this script (W-528); their licence lets nobody else hand them out.
+fetch_fastboot() {
+  case "$(uname -s 2>/dev/null)/$(uname -m 2>/dev/null)" in
+    Darwin/*) pt_kind=darwin ;;
+    Linux/x86_64) pt_kind=linux ;;
+    *) return 1 ;;
+  esac
+  pt_url="https://dl.google.com/android/repository/platform-tools-latest-$pt_kind.zip"
+  pt_work="$SCRIPT_DIR/platform-tools.part"
+  printf '      这台电脑没有 fastboot，正在从 Google 官方下载（约 8 到 16 MB）...\n'
+  printf '      No fastboot on this computer: fetching the platform-tools from Google, 8 to 16 MB.\n'
+  rm -rf "$pt_work"
+  mkdir "$pt_work" 2>/dev/null || return 1
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --retry 2 --connect-timeout 20 --progress-bar -o "$pt_work/pt.zip" "$pt_url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 20 -t 3 -O "$pt_work/pt.zip" "$pt_url"
+  else
+    false
+  fi || { rm -rf "$pt_work"; return 1; }
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q "$pt_work/pt.zip" -d "$pt_work" </dev/null
+  else
+    pt_python=$(find_python3)
+    [ -n "$pt_python" ] && "$pt_python" -I -m zipfile -e "$pt_work/pt.zip" "$pt_work"
+  fi || { rm -rf "$pt_work"; return 1; }
+  chmod 755 "$pt_work/platform-tools/fastboot" 2>/dev/null &&
+    "$pt_work/platform-tools/fastboot" --version >/dev/null 2>&1 || { rm -rf "$pt_work"; return 1; }
+  if [ -e "$SCRIPT_DIR/platform-tools" ]; then
+    FASTBOOT="$pt_work/platform-tools/fastboot"          # a folder without a working fastboot is the user's: it stays
+  else
+    mv "$pt_work/platform-tools" "$SCRIPT_DIR/platform-tools" && rm -rf "$pt_work" || return 1
+    FASTBOOT="$SCRIPT_DIR/platform-tools/fastboot"
+  fi
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -s|--serial)
@@ -1268,8 +1304,8 @@ if command -v fastboot >/dev/null 2>&1; then
   FASTBOOT=$(command -v fastboot)
 elif [ -x "$SCRIPT_DIR/platform-tools/fastboot" ]; then
   FASTBOOT="$SCRIPT_DIR/platform-tools/fastboot"
-else
-  die "未找到 fastboot 工具。" \
+elif ! fetch_fastboot; then
+  die "未找到 fastboot 工具，也没能从 Google 下载。" \
       "fastboot was not found. Nothing was written to the tablet: install Android platform-tools, or unpack them next to this script, and run this again." \
       "macOS: brew install android-platform-tools" \
       "Linux: 使用包管理器安装 fastboot（如 Debian/Ubuntu: sudo apt install android-tools-fastboot；Fedora: sudo dnf install android-tools）" \
