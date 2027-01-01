@@ -20,7 +20,9 @@ sed -n '/^struct Partition {/,/^\/\/ The battery.s voltage:/p' AudioBoard.cpp > 
 "${CXX:-c++}" -std=c++20 "${flags[@]}" -pthread tests/lateaudio_storage.cpp "${objects[@]}" -lm -o "$work/storage"
 "$work/storage"
 "${CXX:-c++}" -std=c++20 "${flags[@]}" -DPUBLISHED -Wno-unused-function -Wno-unused-variable -pthread tests/lateaudio_storage.cpp "${objects[@]}" -lm -o "$work/own"
+python3 -B tests/spk_own_file_test.py "$work"
 "$work/own"
+python3 -B tests/spk_own_file_test.py "$work"
 for test in lateaudio_session lateaudio_mic lateaudio_live; do
   "${CC:-cc}" -std=c11 "${flags[@]}" "tests/$test.c" "${objects[@]}" -lm -o "$work/$test"
   "$work/$test"

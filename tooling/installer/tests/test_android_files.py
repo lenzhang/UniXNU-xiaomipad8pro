@@ -440,6 +440,95 @@ class Android(unittest.TestCase):
             self.put(place, thp_configuration(vendor))
             self.assertIsNone(panel_numbers.build(self.shell, target))   # an installation never stops here
 
+    def test_the_speakers_tuning_and_calibration_come_from_this_tablets_hyperos(self):
+        """The stock protection's parameters and the coils' resistance in the driver's one file; nothing, and no stop, where HyperOS has no such
+        data or data of another form. Nothing of the data is said, and neither partition is written."""
+        import speaker_tuning as speakers
+        tool, target = speakers._tool('spk-prot-extract'), self.root / 'work/spk-own.bin'
+        acdb, coils = tool.synthetic_acdb()[0], struct.pack('<4I', 27001, 27502, 28003, 28504)
+        params = tool.pack(tool.collect(tool.Acdb(acdb)))
+        calibration, resistance = 'odm_a/' + speakers.ACDB, 'persist/' + speakers.COILS
+
+        def build(serial='0A1B2C3D'):
+            target.unlink(missing_ok=True)
+            with mock.patch('builtins.print') as said:
+                built = speakers.build(self.shell, target, serial)
+            self.assertEqual((built, target.exists()), (target, True) if built else (None, False))
+            self.assertEqual(said.call_count, 1)
+            line = said.call_args.args[0]
+            self.assertTrue(line.startswith('CHECK note speaker-tuning taken='), line)
+            return built and target.read_bytes(), line.removeprefix('CHECK note speaker-tuning ')
+
+        self.assertEqual(build(), (None, 'taken=none step=tuning error=FileNotFoundError'))
+        self.put(calibration, acdb)
+        self.assertEqual(build(), (None, 'taken=none step=calibration error=FileNotFoundError'))
+        self.put(resistance, coils)
+        before = {path: path.read_bytes() for path in (self.root / 'files').rglob('*') if path.is_file()}
+        self.shell.commands.clear()
+        data, line = build()
+        self.assertEqual(line, 'taken=protection no_dolby=table')
+        self.assertEqual(data[:8] + data[8:24], b'PSPKOWN1' + struct.pack('<4I', len(params), 16, 0, 0))
+        self.assertEqual(data[24:40], hashlib.sha256(b'piano-speaker-1:0a1b2c3d').digest()[:16])
+        self.assertEqual(data[40:-32], params + coils)
+        self.assertEqual(data[-32:], hashlib.sha256(data[:-32]).digest())
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        mounts = [c for c in self.shell.commands if 'mount -t' in c]
+        self.assertEqual(len(mounts), 2)
+        self.assertTrue(all('-o ro' in part for c in mounts for part in c.split(';')[1].split('||')), mounts)
+        self.assertTrue(all('noload' in part for c in mounts for part in c.split('||') if 'ext4' in part), mounts)
+        persist = [c for c in self.shell.commands if 'persist' in c]
+        self.assertEqual(persist[0], 'blockdev --setro /dev/disk/by-partlabel/persist')   # before it is mounted
+        self.assertEqual(before, {path: path.read_bytes() for path in (self.root / 'files').rglob('*') if path.is_file()})
+        self.assertEqual(list((self.root / 'run/stock').glob('persist')), [])   # unmounted
+
+        # Whose file it is shows in the mark alone; a tablet without a serial number gets none.
+        other = build('0a1b2c3e')[0]
+        self.assertNotEqual(other[24:40], data[24:40])
+        self.assertEqual(other[40:-32], data[40:-32])
+        self.assertEqual(build(''), (None, 'taken=none step=tablet error=ValueError'))
+
+        # Calibration that is missing in part, empty, or of no voice coil.
+        for bad in (b'', coils[:12], coils + b'\0', bytes(16), b'\xff' * 16, struct.pack('<4I', 27001, 8191, 28003, 28504),
+                    struct.pack('<4I', 27001, 27502, 65537, 28504)):
+            self.put(resistance, bad)
+            self.assertIn(build(), [(None, f'taken=none step=calibration error={name}') for name in ('ValueError', 'AcdbError')])
+        self.put(resistance, coils)
+        # The tuning of another tablet's speakers, another form of the file, a damaged one.
+        for bad in (tool.synthetic_acdb(lane_vi=2)[0], tool.synthetic_acdb(modules_override=[(0x07001015, 0x4032)])[0],
+                    tool.synthetic_acdb(keyed_only=True)[0], b'', b'something else', acdb[:len(acdb) // 2], acdb[:-4], bytes(len(acdb))):
+            self.put(calibration, bad)
+            built, line = build()
+            self.assertIsNone(built)
+            self.assertRegex(line, r'^taken=none step=tuning error=\w+$')
+        self.put(calibration, acdb)
+
+        # With the table of the Dolby parameters, which no release has: in the same file, and never in the protection's way.
+        table, sound = self.root / 'table', mock.Mock()
+        table.write_text('made up')
+        sound.build.return_value = (['entry'], 7, {}, 0, [])
+        sound.pack.return_value = b'PMIPmade up.'
+        real = speakers._tool
+        with mock.patch.object(speakers, 'DOLBY_MAP', table), \
+                mock.patch.object(speakers, '_tool', lambda name: sound if 'dolby' in name else real(name)):
+            self.assertEqual(build(), (data, 'taken=protection no_dolby=FileNotFoundError'))
+            self.put('odm_a/' + speakers.DOLBY, b'<xml/>')
+            whole, line = build()
+            self.assertEqual((whole[8:24], whole[40:-32]), (struct.pack('<4I', len(params), 16, 12, 0), params + coils + b'PMIPmade up.'))
+            self.assertEqual(line, 'taken=protection+dolby')
+            self.assertEqual(sound.build.call_args.args, (acdb, b'<xml/>', 'made up', 'Movie'))
+            sound.build.side_effect = KeyError('a value of the data')
+            self.assertEqual(build(), (data, 'taken=protection no_dolby=KeyError'))
+        with mock.patch.object(speakers, '_tool', side_effect=AttributeError('not foreseen')):
+            self.assertEqual(build(), (None, 'taken=none step=tuning error=AttributeError'))   # an installation never stops here
+
+    def test_the_speakers_tuning_of_an_android_in_slot_b(self):
+        import speaker_tuning as speakers
+        (self.root / stock_firmware.SUPER.lstrip('/')).write_bytes(super_image({'odm_a': [], 'odm_b': [(8, 2048)]}))
+        self.put('odm_b/' + speakers.ACDB, speakers._tool('spk-prot-extract').synthetic_acdb()[0])
+        self.put('persist/' + speakers.COILS, struct.pack('<4I', 27001, 27502, 28003, 28504))
+        target = self.root / 'work/spk-own.bin'
+        self.assertEqual(speakers.build(self.shell, target, '0a1b2c3d'), target)
+
     def test_slot_b_super_and_modem_extract_touch_wifi_keyboard_sensors_and_kext_firmware(self):
         """Even after fastboot --set-active=a on a Slot-B OTA tablet (where odm_a/vendor_a have 0 extents and odm_b/vendor_b/modem_b
         hold the system), touch, stage-firmware, sensors and stock_firmware extract everything from Slot B."""

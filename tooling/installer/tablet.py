@@ -56,6 +56,7 @@ import mipps_keys
 import panel_numbers
 import sensors
 import slots
+import speaker_tuning
 import stock_firmware
 
 REPO = board.REPO
@@ -63,6 +64,7 @@ TRIPLET = ('boot_a', 'init_boot_a', 'vendor_boot_a')
 BACKUP, SAVED = environment.KEEP
 STATE = DIR + '/state.json'
 LOG = DIR + '/install.log'
+GEAR = DIR + '/ddr-gear.txt'   # memory_check.settled in MHz, until an installation is finished: the next run begins with it
 RECORD_MOUNT = '/run/record-esp'   # the ESP for record(), while the transaction does not have it mounted
 MENU = menu_config.MENU
 MENU_KEYBOARD = 'EFI/UniXNU/firmware/PianoKeyboard/MCU_Upgrade.bin'   # where the start menu looks (firmware/bootmenu/pogo_uefi_platform.h)
@@ -284,6 +286,7 @@ class TabletInstaller(Environment):
         self.state = {}
         self.resumed = False
         self.esp_checked = False
+        self.finished = False
         # record() writes from another thread. ESP_TURN is held while the ESP is mounted, unmounted and written by it.
         self.esp_turn = threading.RLock()
         self.esp_root, self.esp_mounts = None, 0   # where a transaction has it mounted for writing; its mounts of any kind
@@ -354,10 +357,11 @@ class TabletInstaller(Environment):
         self.events.report(self.slots_line)
 
     def release_mounts(self, raw):
-        """RAW, `installer-device inspect`'s report, once nothing of the storage is mounted. A step that failed or ran into its time limit can
-        leave a mount of its own: those are taken away. persist is on another disk and was mounted read-only: it may stay."""
+        """RAW, `installer-device inspect`'s report, once nothing of the storage is mounted. A step that failed or ran into its time limit, or
+        an installer that was killed (init), can leave mounts of its own: those are taken away. persist is on another disk and was mounted
+        read-only: it may stay."""
         def mounted(raw):
-            return re.findall(r'^/dev/(?:sd|disk/)\S* (\S+)', raw.partition('\nMOUNTS\n')[2], re.M)
+            return re.findall(r'^/dev/(?:sd|loop|disk/)\S* (\S+)', raw.partition('\nMOUNTS\n')[2], re.M)
         if left := [point for point in mounted(raw) if point.startswith(('/run/', '/tmp/'))]:
             for point in reversed(left):
                 try:
@@ -475,17 +479,22 @@ class TabletInstaller(Environment):
             finally:
                 self.channel.run('umount ' + RECORD_MOUNT, quiet=True)   # no sync: it would wait for gigabytes of the system disk
 
-    @staticmethod
-    def write_record(root, data):
-        target = root / LOG
-        if not target.parent.is_dir():
+    def records(self, data):
+        """{path on the ESP: content} of what a run that is not finished leaves there: DATA, its log, and the gear its memory test settled at."""
+        gear = {GEAR: f'{memory_check.settled}\n'.encode()} if memory_check.settled and not self.finished else {}
+        return {LOG: data, **gear}
+
+    def write_record(self, root, data):
+        if not (root / DIR).is_dir():
             return False
-        staged = target.with_name(target.name + '.NEW')
-        with staged.open('wb') as out:
-            out.write(data)
-            out.flush()
-            os.fsync(out.fileno())
-        staged.replace(target)
+        for rel, content in self.records(data).items():
+            target = root / rel
+            staged = target.with_name(target.name + '.NEW')
+            with staged.open('wb') as out:
+                out.write(content)
+                out.flush()
+                os.fsync(out.fileno())
+            staged.replace(target)
         return True
 
     def last_log(self):
@@ -755,6 +764,8 @@ class TabletInstaller(Environment):
                                  ('auto_update', environment.AUTO_UPDATE)):
                     if (root / rel).is_file():
                         found[key] = fields(root / rel) or None
+                if (root / GEAR).is_file():
+                    found['ddr_gear'] = (root / GEAR).read_text(errors='replace')[:40]
                 try:
                     menu = menu_config.adopt((root / MENU).read_text())
                     found['menu'] = menu_config.parse(menu)
@@ -1375,10 +1386,11 @@ class TabletInstaller(Environment):
 
     def menu_for(self, text, shipped=''):
         """assembly.Release's MENU over TEXT, the menu there is. The user's changes of the macOS entry's arguments are carried: SHIPPED is
-        what the version before had there."""
+        what the version before had there. With the gears of the DDR this tablet must not use, where there are any."""
         def menu(folder, args):
             live = (menu_config.parse(text).get(menu_config.MACOS) or {}).get('args', '')
             line = menu_config.carry_args(shipped, live, args) if shipped else args
+            line = menu_config.ddr_gears(line, live, *memory_check.left_out())
 
             def render(args):
                 return environment.set_installer(menu_config.set_macos(text, folder, args), *self.environment).encode()
@@ -1665,6 +1677,8 @@ class TabletInstaller(Environment):
             self.keep_modules(root)
             if (root / ESP_CACHE).is_dir() and not any((root / ESP_CACHE).iterdir()):
                 (root / ESP_CACHE).rmdir()
+            self.finished = True   # macOS's own arguments have the gear now
+            (root / GEAR).unlink(missing_ok=True)
             (root / STATE).unlink(missing_ok=True)
         if self.table.has(SHARED_NAME):
             try:
@@ -1933,14 +1947,16 @@ class TabletInstaller(Environment):
             self.put_files(root, {**self.device_files(), **files})
 
     def device_files(self):
-        """This tablet's own ESP files: its identity, its sensor pack when one was built, its panel's numbers where Android has them, and
-        whether it may charge in HyperOS while switched off."""
+        """This tablet's own ESP files: its identity, its sensor pack when one was built, its panel's numbers and its speakers' tuning
+        where Android has them, and whether it may charge in HyperOS while switched off."""
         pack = self.work / 'sensors/piano-sensors.pack'
-        numbers = panel_numbers.build(self.channel, self.work / 'piano-touch.numbers')
+        numbers = panel_numbers.build(self.channel, self.work / 'panel-numbers')
         charge = off_charge.build(self.channel, self.work / 'off-charge')
         keys = mipps_keys.build(self.channel, self.work / 'mipps-keys.bin')   # the charge pump's auth, from this tablet's own HyperOS
+        speakers = speaker_tuning.build(self.channel, self.work / 'spk-own.bin', self.args.serial)
         return {identity.FILE: self.identity_file(), off_charge.PATH: charge, **({sensors.PACK: pack} if pack.is_file() else {}),
-                **({panel_numbers.PATH: numbers} if numbers else {}), **({mipps_keys.PATH: keys} if keys else {})}
+                **numbers, **({mipps_keys.PATH: keys} if keys else {}),
+                **({speaker_tuning.PATH: speakers} if speakers else {})}
 
     def installed_window(self):
         """The store of the installed system, as its record on the ESP has it: one the computer laid out can be smaller than the largest
