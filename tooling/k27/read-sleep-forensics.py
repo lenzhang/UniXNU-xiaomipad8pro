@@ -97,7 +97,7 @@ def decode_sdam2(data: bytes, poll_offset: int, reboot_offset: int) -> dict:
         cxsd_inc = bool(flags & 0x01)
         ddr_inc = bool(flags & 0x02)
         aosd_inc = bool(flags & 0x04)
-        exited = bool(flags & 0x08)
+        exited = bool(flags & 0x08)  # since k27 0228 only once every CPU is back from the park
         came_back = bool(flags & 0x20)
         ss3_allowed = bool(flags & 0x40)
         first_suspend_lost = bool(flags & 0x80)  # a CPU never came back from its first CPU_SUSPEND at boot

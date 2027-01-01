@@ -37,6 +37,7 @@ size_t piano_rpmh_tcs_format(char *buf, size_t len);
 size_t piano_sleep_format(char *buf, size_t len);
 void piano_cpuidle_start(void);
 void piano_cpuidle_enter(cpu_data_t *cdp);
+int piano_cpuidle_set_level(int level);
 bool piano_emergency_on_battery(void);
 void host_startup_piano_cpuidle_init(void);
 void host_startup_piano_sleep_init(void);
@@ -844,8 +845,13 @@ static struct other {
 	unsigned suspends, suspends_early;      /* its CPU_SUSPENDs; of these before the first sleep */
 } other[MAX_CPUS];
 static int lost_cpu;                            /* never comes back from its first CPU_SUSPEND */
+static bool lost_boot_cpu;
+static int late_cpu, threadless_cpu;            /* gets to no thread before LATE_UNTIL; its park thread cannot be made */
+static uint64_t late_until;
+static int stuck_cpu;                           /* from the event on it does not come back from a CPU_SUSPEND */
 static unsigned first_at_once;                  /* the most CPUs in their first CPU_SUSPEND at a time */
-static const char *expect_panic;                /* this panic is what the scenario is for */
+static const char *expect_panic;                /* this panic is what the scenario is for, and it leaves this in the record's flags */
+static uint8_t expect_mask, expect_flags;
 
 static void
 give(int cpu)
@@ -876,6 +882,9 @@ others_run(void)
 	running = true;
 	for (unsigned cpu = 1; cpu < ncpus; cpu++) {
 		const struct other *const o = &other[cpu];
+		if ((int)cpu == late_cpu && now < late_until) {
+			continue;
+		}
 		if (o->started && !o->waiting && (o->state == 0 || o->ipi || other_timer_due(o))) {
 			give((int)cpu);
 		}
@@ -905,6 +914,11 @@ other_idle(uint32_t state)
 		first_at_once = in;
 	}
 	while (!o->ipi && !other_timer_due(o)) {
+		give(0);
+	}
+	while (me == stuck_cpu) {
+		o->ipi = false;
+		o->ctl = 0;
 		give(0);
 	}
 	o->state = 0;
@@ -1017,6 +1031,10 @@ host_smc(uint64_t fn, uint64_t a1)
 			return (uint64_t)-3;
 		}
 		boot_cpu_suspends++;
+		while (lost_boot_cpu) {
+			go_to(now + US(50));
+			others_run();
+		}
 		cl5_entries += a1 == 0x01000054;
 		idle(a1 == 0x0200c354);
 		return 0;
@@ -1213,7 +1231,7 @@ kernel_thread_start_priority(void (*f)(void *, wait_result_t), void *a, int p, t
 {
 	(void)p;
 	const int cpu = (int)(uintptr_t)a;
-	if (ncpus == 1) {
+	if (ncpus == 1 || cpu == threadless_cpu) {
 		return KERN_FAILURE;
 	}
 	other[cpu].fn = f;
@@ -1247,6 +1265,9 @@ delay(int us)
 		holder = NULL;
 	}
 	others_run();
+	if (me != 0) {
+		give(0);
+	}
 }
 
 boolean_t
@@ -1270,8 +1291,8 @@ void
 panic(const char *fmt, ...)
 {
 	if (expect_panic != NULL && strstr(fmt, expect_panic) != NULL) {
-		const uint8_t flags = per[P_SDAM].reg[0x6f];
-		check((flags & 0x90) == 0x90, "the PMIC's record keeps the mark for the next boot");
+		check((per[P_SDAM].reg[0x6f] & expect_mask) == expect_flags, "the PMIC's record says it to the next boot");
+		check(expect_mask != 0x90 || per[P_SDAM].reg[0x48] == 0x01, "and that boot is the installed system's, not ABL fastboot");
 		printf("%s %s: %d checks, %d failed; the panic it is for\n", failures ? "FAILED" : "ok", scenario, checks, failures);
 		fflush(stdout);
 		_exit(failures != 0);
@@ -1613,9 +1634,12 @@ began(void)
 	wdt_pinged = now;
 }
 
+static uint8_t record_at_wake;
+
 static void
 ended(void)
 {
+	record_at_wake = per[P_SDAM].reg[0x6f];
 	slept = now - suspend_began;
 	suspended = false;
 	check(active_intid == 0, "every interrupt the suspend took was ended");
@@ -2500,6 +2524,19 @@ sleep_for(unsigned s)
 	awake(SEC(1));
 }
 
+/* The boot CPU's idle loop, N times, with 50 ms to the next timer. */
+static void
+idle_awake(int n)
+{
+	for (int i = 0; i < n; i++) {
+		cntv_cval = now + MS(50);
+		cntv_ctl = 1;
+		host_cpu[0].rtcPop = mach_absolute_time() + MS(50);
+		piano_cpuidle_enter(&host_cpu[0]);
+		cntv_ctl = 0;
+	}
+}
+
 static uint8_t record_asleep;
 static void e_look_at_record(uint64_t v) { (void)v; record_asleep = per[P_SDAM].reg[0x6f]; }
 
@@ -2513,6 +2550,7 @@ s_every_cpu(void)
 	for (unsigned i = 1; i < 8; i++) {
 		check(other[i].suspends != 0, "each CPU has made its first CPU_SUSPEND before the first sleep");
 	}
+	check(boot_cpu_suspends != 0, "the boot CPU too");
 	check(first_at_once == 1, "one at a time");
 	check(per[P_SDAM].reg[0x6f] == 0x39, "the PMIC's record is as it was found");
 	votes();
@@ -2520,41 +2558,106 @@ s_every_cpu(void)
 	sleep_for(120);
 	check(collapsed_ticks > slept / 100 * 95, "CX was off for 95 % of the sleep");
 	check((record_asleep & 0x48) == 0x40, "the record says that this sleep was allowed the system state");
-	check((per[P_SDAM].reg[0x6f] & 0xc8) == 0x48, "and that it ended");
-	says("first CPU_SUSPENDs: done (CPUs 0xfe back)");
+	check((record_at_wake & 0x48) == 0x40, "and not yet that it ended, while the other CPUs are still parked");
+	check((per[P_SDAM].reg[0x6f] & 0xc8) == 0x48, "but then");
+	says("first CPU_SUSPENDs: done (CPUs 0xff back, 0 not)");
 	says("cxsd 99.");
 	check(strstr(readout(), "!") == NULL, "nothing barred the system state");
 	sleep_for(20);
 	check(denials == 0, "the firmware never had to refuse it");
 }
 
-/* A CPU that does not come back from its first one: the restart is at boot, and the next boot knows. */
+/* A CPU that does not come back from its first one: the restart is at boot, by itself, and the next boot knows. */
 static void
-s_first_lost(void)
+first_lost(void)
 {
 	eight();
-	lost_cpu = 3;
 	expect_panic = "did not come back from its first CPU_SUSPEND";
+	expect_mask = expect_flags = 0x90;
+	per[P_SDAM].reg[0x48] = 0x05;                   /* the boot guard's: a reset before the health decision ends in ABL fastboot */
 	boot();
 	check(false, "the boot stops at the lost CPU");
 }
 
+static void s_first_lost(void) { lost_cpu = 3; first_lost(); }
+static void s_first_lost_prime(void) { lost_cpu = 7; first_lost(); }
+static void s_first_lost_boot_cpu(void) { lost_boot_cpu = true; first_lost(); }
+
+/* The next boot: no CPU enters a CPU_SUSPEND, or it would be lost again, and so on for ever. */
 static void
-s_after_first_lost(void)
+after_first_lost(int cpu)
 {
 	eight();
 	per[P_SDAM].reg[0x6f] = 0x90;
-	lost_cpu = 3;                                   /* it would be lost again */
+	lost_cpu = cpu;
 	boot();
 	votes();
 	sleep_for(60);
-	for (unsigned i = 0; i < 6; i++) {
-		check(i == 0 ? boot_cpu_suspends == 0 : other[i].suspends == 0, "the first cluster stays in WFI");
+	for (unsigned i = 0; i < 8; i++) {
+		check((i == 0 ? boot_cpu_suspends : other[i].suspends) == 0, "every CPU stays in WFI");
 	}
 	check(ss3_entries == 0, "no system state");
 	check((per[P_SDAM].reg[0x6f] & 0x88) == 0x88, "the record of a sleep keeps the mark");
 	says("on an earlier boot");
 	says("cpu0-5");
+}
+
+static void s_after_first_lost(void) { after_first_lost(3); }
+static void s_after_prime_lost(void) { after_first_lost(7); }
+
+/* The same of a prime core's ordinary idle, which has its CPU_SUSPEND moments after the boot's rehearsal, whatever that did. */
+static void
+s_after_prime_lost_idle(void)
+{
+	prime_boot_cpu = 6;
+	topo_cpu[0].phys_id = host_cpu[0].cpu_phys_id = 0x10000u;
+	per[P_SDAM].reg[0x6f] = 0x90;
+	cpu_idle3 = true;
+	boot();
+	(void)piano_cpuidle_set_level(1);
+	idle_awake(20);
+	check(boot_cpu_suspends == 0, "no CPU_SUSPEND of a prime core while awake");
+}
+
+/* A CPU that was not in one at boot (its thread came too late, it has none, or it was off line) must not have its first in a sleep. */
+static void
+not_rehearsed(unsigned cpu)
+{
+	char name[64];
+	votes();
+	now += SEC(3);
+	processors[cpu].state = PROCESSOR_RUNNING;
+	sleep_for(60);
+	check(other[cpu].suspends == 0, "the CPU that had no first CPU_SUSPEND at boot has none in the sleep");
+	for (unsigned i = 1; i < 6; i++) {
+		check(other[i].suspends <= 1, "nor does the rest of its cluster use it there");
+	}
+	check(boot_cpu_suspends == 0 && ss3_entries == 0, "nor the boot CPU");
+	check((per[P_SDAM].reg[0x6f] & 0x80) == 0, "no CPU was lost: no mark");
+	snprintf(name, sizeof(name), "cpu0-5 stay in WFI (CPUs %#x back, %#x not)", 0xfeu & ~(1u << cpu), 1u | 1u << cpu);
+	says(name);
+	says("up at the last entry: cpu0-5");
+}
+
+static void s_late_cpu(void) { eight(); late_cpu = 4; late_until = now + SEC(2); boot(); not_rehearsed(4); }
+static void s_threadless_cpu(void) { eight(); threadless_cpu = 3; boot(); not_rehearsed(3); }
+static void s_offline_cpu(void) { eight(); processors[5].state = PROCESSOR_OFF_LINE; boot(); not_rehearsed(5); }
+
+/* Back from the system state, but a CPU does not leave the park: the next boot must hear that this sleep did not end. */
+static void e_stuck(uint64_t cpu) { stuck_cpu = (int)cpu; }
+
+static void
+s_stuck_in_park(void)
+{
+	eight();
+	boot();
+	votes();
+	expect_panic = "did not come back from the park";
+	expect_mask = 0xd8;
+	expect_flags = 0x50;
+	at(now + SEC(10), e_stuck, 4);
+	sleep_for(60);
+	check(false, "the boot stops at the stuck CPU");
 }
 
 static void
@@ -2660,14 +2763,9 @@ s_awake_wfi(void)
 {
 	cpu_idle3 = true;
 	boot();
-	for (int i = 0; i < 20; i++) {
-		cntv_cval = now + MS(50);
-		cntv_ctl = 1;
-		host_cpu[0].rtcPop = mach_absolute_time() + MS(50);
-		piano_cpuidle_enter(&host_cpu[0]);
-		cntv_ctl = 0;
-	}
-	check(boot_cpu_suspends == 0, "no CPU_SUSPEND of cpu0-5 while awake");
+	const unsigned at_boot = boot_cpu_suspends;
+	idle_awake(20);
+	check(boot_cpu_suspends == at_boot, "no CPU_SUSPEND of cpu0-5 while awake");
 	votes();
 	sleep_for(60);
 	check(collapsed_ticks > slept / 100 * 90, "and CX is off asleep");
@@ -2675,6 +2773,9 @@ s_awake_wfi(void)
 
 static const struct { const char *name; void (*fn)(void); } scenarios_0228[] = {
 	{ "every-cpu", s_every_cpu }, { "first-lost", s_first_lost }, { "after-first-lost", s_after_first_lost },
+	{ "first-lost-prime", s_first_lost_prime }, { "first-lost-boot-cpu", s_first_lost_boot_cpu }, { "after-prime-lost", s_after_prime_lost },
+	{ "after-prime-lost-idle", s_after_prime_lost_idle }, { "late-cpu", s_late_cpu }, { "threadless-cpu", s_threadless_cpu },
+	{ "offline-cpu", s_offline_cpu }, { "stuck-in-park", s_stuck_in_park },
 	{ "first-again", s_first_again }, { "no-record", s_no_record }, { "lost-sleep", s_lost_sleep }, { "display", s_display },
 	{ "display-unread", s_display_unread }, { "devices", s_devices }, { "awake-wfi", s_awake_wfi },
 };
