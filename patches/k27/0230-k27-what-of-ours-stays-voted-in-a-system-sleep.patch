@@ -52,7 +52,7 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  struct piano_aop_time { uint32_t count; uint64_t ticks; };
  static struct piano_aop_time piano_aop_last[3], piano_aop_total[3];
  static uint64_t piano_aop_last_asleep, piano_aop_total_asleep;   /* counter ticks in the loops the above is measured over */
-@@ -2692,16 +2693,11 @@ piano_rtc_read(void *ctx __unused, uint8_t reg, uint8_
+@@ -2692,22 +2693,42 @@ piano_rtc_read(void *ctx __unused, uint8_t reg, uint8_
  	return piano_spmi_read(piano_rtc_read_apid, reg, value, n);
  }
  
@@ -71,10 +71,11 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  	const uint8_t le[4] = { (uint8_t)t, (uint8_t)(t >> 8), (uint8_t)(t >> 16), (uint8_t)(t >> 24) };
  	return t != 0 && piano_spmi_read(piano_wake_rtc.apid, PIANO_RTC_ALARM_CTRL_OFF, &ctrl, 1) == 0 &&
  	       piano_spmi_read(piano_wake_rtc.apid, PIANO_RTC_ALARM_CTRL2_OFF, &ctrl2, 1) == 0 &&
-@@ -2710,6 +2706,31 @@ piano_rtc_alarm_next(void)
+ 	       piano_spmi_write(piano_wake_rtc.apid, PIANO_RTC_ALARM_RW_OFF, le, 4) == 0 &&
+ 	       piano_spmi_write1(piano_wake_rtc.apid, PIANO_RTC_ALARM_CTRL2_OFF, (uint8_t)(ctrl2 & ~PIANO_RTC_ALARM_CLR_BIT)) == 0 &&
  	       piano_spmi_write1(piano_wake_rtc.apid, PIANO_RTC_ALARM_CTRL_OFF, (uint8_t)(ctrl | PIANO_RTC_ALARM_EN_BIT)) == 0;
- }
- 
++}
++
 +/*
 + * The next feed or the timed wake, whichever is first; false: none is armed. The clock is read again after the alarm is set (k27 0230):
 + * it may have reached that second while the arbiter wrote, and an alarm for a second that has gone by need not fire. With CX off nothing
@@ -98,11 +99,9 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
 +		t = now_s + 2;
 +	}
 +	return false;
-+}
-+
+ }
+ 
  static void
- piano_rtc_alarm_off(void)
- {
 @@ -3769,13 +3790,16 @@ piano_sleep_votes_entry(uint32_t n, int level)
  		printf("piano-sleep: suspend %u: a driver left its latency hold of %u us: not obeyed asleep\n", n, held);
  	}
@@ -130,7 +129,7 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
   * and nothing stays armed after it; 0 clears; an arm no suspend took within PIANO_SLEEP_NEXT_TTL_S of the write is dropped.
   * Refused (EINVAL, ENOTSUP without piano-sleep=1) it changes nothing. Unset, every suspend has piano-sleep-max's timer as before.
   */
-@@ -4383,8 +4407,44 @@ piano_rpmh_emit_text(void *ctx, const char *line)
+@@ -4383,9 +4407,50 @@ piano_rpmh_emit_text(void *ctx, const char *line)
  	struct piano_text *t = ctx;
  	if (t->n < t->len) {
  		piano_append_fmt(&t->n, t->len, snprintf(t->buf + t->n, t->len - t->n, "%s\n", line));
@@ -139,55 +138,62 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
 +
 +/* ==== k27 0230 begin: our own side of why CX stays up, once per suspend ==== */
 +static struct piano_rpmh_sent piano_sleep_sent[4]; /* the sleep set before and after the loop, the wake set before and after */
++static char piano_sleep_own_votes[800];            /* the votes that stood at the last entry, by name */
++static uint32_t piano_sleep_own_n;
 +
-+/* AFTER: the loop is over and the sets are still armed. Interrupts off. */
++/* Before the loop, and AFTER it with the sets still armed. Interrupts off. The drivers vote again on their way up, so the votes are read
++ * before the loop only. */
 +static void
 +piano_sleep_sent_read(unsigned after)
 +{
 +	const struct piano_rpmh_io io = { .rd32 = piano_rpmh_io_rd32 };
++	if (after == 0) {
++		piano_sleep_own_n = piano_rpmh_standing(&piano_rpmh_cache, piano_sleep_own_votes, sizeof(piano_sleep_own_votes));
+ 	}
 +	if (piano_rsc_drv2 == NULL) {
 +		return;
- 	}
++	}
 +	piano_sleep_sent[after] = piano_rpmh_sets_sent(&io, PIANO_RPMH_SLEEP_TCS_BASE, PIANO_RPMH_SLEEP_TCS_CNT, piano_rpmh_ncpt);
 +	piano_sleep_sent[2 + after] = piano_rpmh_sets_sent(&io, PIANO_RPMH_WAKE_TCS_BASE, PIANO_RPMH_WAKE_TCS_CNT, piano_rpmh_ncpt);
-+}
-+
+ }
+ 
 +static size_t __attribute__((noinline))
 +piano_sleep_own_line(char *buf, size_t len)
 +{
-+	char votes[384];
-+	const uint32_t n = piano_rpmh_standing(&piano_rpmh_cache, votes, sizeof(votes));
 +	const struct piano_rpmh_sent *const s = piano_sleep_sent;
 +	return (size_t)snprintf(buf, len, "GCC votes %#x %#x %#x; sleep set %u commands, issued %u -> %u, done %u -> %u; wake set %u, "
-+	    "issued %u -> %u, done %u -> %u; %u votes of ours stay up asleep:%s", piano_sleep_gcc_votes[0], piano_sleep_gcc_votes[1],
++	    "issued %u -> %u, done %u -> %u", piano_sleep_gcc_votes[0], piano_sleep_gcc_votes[1],
 +	    piano_sleep_gcc_votes[2], s[1].armed, s[0].issued, s[1].issued, s[0].done, s[1].done, s[3].armed, s[2].issued, s[3].issued,
-+	    s[2].done, s[3].done, n, votes);
++	    s[2].done, s[3].done);
 +}
 +
 +static void __attribute__((noinline))
 +piano_sleep_own_log(uint32_t n)
 +{
-+	char line[640];
++	char line[256];
 +	(void)piano_sleep_own_line(line, sizeof(line));
 +	printf("piano-sleep: suspend %u: %s\n", n, line);
- }
++	printf("piano-sleep: suspend %u: %u votes of ours stay up asleep:%s\n", n, piano_sleep_own_n, piano_sleep_own_votes);
++}
 +/* ==== k27 0230 end ==== */
- 
++
  /* machdep.piano_rpmh_tcs: the transport's counters, and the sets, the cache and DISP RSC of the last suspend's freeze. */
  size_t
-@@ -4398,6 +4458,11 @@ piano_rpmh_tcs_format(char *buf, size_t len)
+ piano_rpmh_tcs_format(char *buf, size_t len)
+@@ -4398,6 +4463,12 @@ piano_rpmh_tcs_format(char *buf, size_t len)
  	piano_rpmh_format_tcs_snap(&piano_rpmh_cache, &piano_rpmh_snap, piano_sleep_count, piano_rpmh_emit_text, &t);
  	piano_disp_rsc_format_snap(&piano_rpmh_cache, &piano_disp_rsc_snap, piano_sleep_count, piano_rpmh_emit_text, &t);
  	piano_ddr_stats_format_delta(&piano_ddr_stats_entry, &piano_ddr_stats_wake, piano_sleep_count, piano_rpmh_emit_text, &t);
 +	if (t.n < len) {   /* k27 0230 */
-+		char line[640];
++		char line[256];
 +		(void)piano_sleep_own_line(line, sizeof(line));
-+		piano_append_fmt(&t.n, len, snprintf(buf + t.n, len - t.n, "own: %s\n", line));
++		piano_append_fmt(&t.n, len, snprintf(buf + t.n, len - t.n, "own: %s; %u votes of ours stay up asleep:%s\n", line,
++		    piano_sleep_own_n, piano_sleep_own_votes));
 +	}
  	return t.n;
  }
  /* ==== k27 0205 end ==== */
-@@ -4656,10 +4721,12 @@ piano_s2idle_enter(void (*quiesce)(void), void (*activ
+@@ -4656,10 +4727,12 @@ piano_s2idle_enter(void (*quiesce)(void), void (*activ
  	bool ipi = false;
  	struct piano_aop_time aop0[3], aop1[3];   /* k27 0228 */
  	piano_aop_read(aop0);
@@ -200,7 +206,7 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
  	/* k27 0088: the loop's timer was a scheduled wake: reason rtc, its kind for IOPMrootDomain's WakeType */
  	const uint32_t woke_kind = piano_sched_after(reason);
  	if (woke_kind != PIANO_SCHED_NONE) {
-@@ -4752,6 +4819,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*activ
+@@ -4752,6 +4825,7 @@ piano_s2idle_enter(void (*quiesce)(void), void (*activ
  	piano_rpmh_log_tcs_snap(n);
  	piano_sleep_votes_wake(flushed, aop0, aop1, cnt1 - cnt0);   /* k27 0228 */
  	piano_sleep_votes_log(n);

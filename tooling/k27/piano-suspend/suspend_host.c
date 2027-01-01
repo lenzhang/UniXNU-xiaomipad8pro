@@ -2920,6 +2920,7 @@ s_own_side(void)
 	boot();
 	votes();
 	sleep_for(60);
+	vote(ARC_MMCX, 6);                              /* the display again, before anybody asks */
 	(void)piano_rpmh_tcs_format(text, sizeof(text));
 	const char *const own = strstr(text, "own: GCC votes ");
 	check(own != NULL, "the line is there");
@@ -2927,6 +2928,7 @@ s_own_side(void)
 		printf("%.*s", (int)(strchr(own, '\n') + 1 - own), own);
 		check(strstr(own, "issued 0 -> 0") == NULL, "the RSC issued the sets");
 		check(strstr(own, " votes of ours stay up asleep:") != NULL, "and the votes that stand are counted");
+		check(strstr(own, " mmcx.lvl=0x6") == NULL, "as they were in the sleep, not after it");
 	}
 }
 
