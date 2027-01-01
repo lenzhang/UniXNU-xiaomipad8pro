@@ -745,11 +745,15 @@ static Keyboard *keyboard;
                                            [client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"]);
         if (!touch_learn(&self->focus, (__bridge const void *)controller, text)) return;
         self->activeController = controller;
-        self->caret = NSZeroRect;
-        [client attributesForCharacterIndex:0 lineHeightRectangle:&self->caret];
+        [self readCaret];
         osk_focused(&self->rise, self->focus.takesText);
         [self settleAfter:self->rise.up ? 0 : kNextField];
     });
+}
+
+- (void)readCaret {
+    caret = NSZeroRect;
+    [activeController.client attributesForCharacterIndex:0 lineHeightRectangle:&caret];
 }
 
 - (void)leave:(id)controller {
@@ -869,6 +873,8 @@ static void place(NSPanel *panel, NSRect at) {
     [self syncQuickPillOnScreen:screen];
     const BOOL raise = screen && !focus.away && rise.up;
     const BOOL useFloating = floating && rise.mode != OSK_ALWAYS;
+    // Lowered, it may come up long after the focus did: the window has moved since, or was not there yet.
+    if (raise && !shown && rise.mode != OSK_ALWAYS) [self readCaret];
     if (raise) {
         if (useFloating) {
             atTop = NO;

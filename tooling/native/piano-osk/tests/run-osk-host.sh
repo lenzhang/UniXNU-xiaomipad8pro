@@ -137,6 +137,7 @@ fault 'touches taken while asleep or in another session' TouchKeyboard.m 'for (T
 fault 'the keyboard slides away over another session' TouchKeyboard.m 'for (TouchBoard *board in boards) board.deaf = YES;
     [self takeAway];' 'for (TouchBoard *board in boards) board.deaf = YES; [self letGo]; [self settleAfter:0];'
 fault 'up on waking onto a locked screen in manual mode' TouchKeyboard.m 'if (screenIsLocked() && rise.mode != OSK_ALWAYS) rise.up = false;' ''
+fault 'up where the text was when the focus came' TouchKeyboard.m 'if (raise && !shown && rise.mode != OSK_ALWAYS) [self readCaret];' ''
 fault 'holding the hide key does not split the keyboard' TouchKeyboard.m 'split = !split;' ''
 fault 'the keys drawn again each time the keyboard comes up' TouchKeyboard.m 'if (NSEqualRects(panel.frame, rounded)) return;' ''
 fault 'the keys drawn again because AppKit rounds the frame' TouchKeyboard.m 'NSEqualRects(panel.frame, rounded)' 'NSEqualRects(panel.frame, at)'

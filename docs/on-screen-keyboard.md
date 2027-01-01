@@ -23,7 +23,8 @@ it is an input method of the palette kind as well: it works beside the user's ow
 keyboard), and the text system tells it when the focus enters or leaves a text. It types as a HID keyboard made with
 `IOHIDUserDevice`, one bit for each key, so several fingers count at once, a held key repeats as the system does it, a tapped
 modifier holds for the next key, and a modifier tapped twice sends a release before its second press (so double-Control shortcuts such
-as Dictation work). When the text would be under it, and always over Apple's login window and lock screen, it stands at the top.
+as Dictation work). When the text would be under it, and always over Apple's login window and lock screen, it stands at the top;
+where the text is it asks when the focus comes and again each time it is raised.
 Tapping its hide key at the lower right lowers it; in landscape, **holding** the hide key splits the keyboard at `6|7`, `T|Y`, `G|H`
 and `B|N` into two thumb halves at the screen edges with square keys (remembered across sessions), and holding it again joins them;
 portrait always shows the whole keyboard. On the desktop, tapping inside an already-focused field (when it moves the caret or taps an

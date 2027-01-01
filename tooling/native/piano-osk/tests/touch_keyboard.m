@@ -286,13 +286,19 @@ static unsigned placed, rightPlaced;
 
 @interface FakeTextClient : NSObject <IMKTextInput>
 @property NSInteger textLength;
+@property NSRect textAt;
 @end
 @implementation FakeTextClient
+- (instancetype)init {
+    self = [super init];
+    _textAt = NSMakeRect(100, 600, 10, 20);
+    return self;
+}
 - (NSInteger)length { return self.textLength; }
 - (NSArray<NSString *> *)validAttributesForMarkedText { return @[]; }
 - (NSDictionary *)attributesForCharacterIndex:(NSUInteger)index lineHeightRectangle:(NSRect *)lineRect {
     (void)index;
-    *lineRect = NSMakeRect(100, 600, 10, 20);
+    *lineRect = self.textAt;
     return @{};
 }
 - (NSRange)selectedRange { return NSMakeRange(0, 0); }
@@ -328,6 +334,17 @@ static unsigned placed, rightPlaced;
 - (NSString *)uniqueClientIdentifierString { return @"fake"; }
 - (BOOL)supportsProperty:(TSMDocumentPropertyTag)property { (void)property; return NO; }
 - (int)validEvents { return 0; }
+@end
+
+@interface FakeController : NSObject
+@property(strong) FakeTextClient *client;
+@end
+@implementation FakeController
++ (instancetype)of:(FakeTextClient *)client {
+    FakeController *c = [self new];
+    c.client = client;
+    return c;
+}
 @end
 
 static void sendMode(enum OskMode mode) {
@@ -476,12 +493,31 @@ static void testModesFocusAndScreenshot(Keyboard *k, NSData *abc) {
                                             timestamp:30 windowNumber:0 context:nil eventNumber:1 clickCount:1 pressure:1];
     assert(hostMouseMonitor != nil && hostTouchMonitor != nil);
     hostMouseMonitor(mouseClick);
-    NSObject *controller = [NSObject new];
     FakeTextClient *field = [FakeTextClient new];
+    FakeController *controller = [FakeController of:field];
     field.textLength = 12;
     [k enter:controller client:field];
     pass(0.05);
     assert(!onScreen && !k.isShown);  // mouse focus entry alone kept it down
+    [k leave:controller];
+
+    // Beside a physical keyboard the user raises it, some time after the focus came. Where the text is then is what counts: a view
+    // that has no window yet when the focus comes says the screen's lower left corner.
+    field.textAt = NSMakeRect(0, 0, 1, 14);
+    [k enter:controller client:field];
+    pass(0.05);
+    assert(!k.isShown);
+    field.textAt = NSMakeRect(100, 600, 1, 20);
+    [k toggle];
+    assert(k.isShown && !k.isAtTop);
+    [k toggle];
+    finishSlide(k);
+    field.textAt = NSMakeRect(100, 40, 1, 20);
+    [k toggle];
+    assert(k.isShown && k.isAtTop);
+    [k toggle];
+    finishSlide(k);
+    field.textAt = NSMakeRect(100, 600, 1, 20);
     [k leave:controller];
 
     hostTouchMonitor();  // finger tap before focus enters
@@ -825,8 +861,8 @@ static void testFloatingPinchFlicksAndPill(Keyboard *k, NSData *abc) {
     if (k.quickPillNow) {
         sendMode(OSK_AUTO);
         finishSlide(k);
-        NSObject *ctrl = [NSObject new];
         FakeTextClient *field = [FakeTextClient new];
+        FakeController *ctrl = [FakeController of:field];
         field.textLength = 16;
         hostTouchMonitor();
         [k enter:ctrl client:field];
