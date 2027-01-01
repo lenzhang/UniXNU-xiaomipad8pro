@@ -301,7 +301,7 @@ the environment or `~/.config/piano/env`; no path, hash or value of it is in thi
 inside their maxima, edge band below half an axis) and writes `out/native-kexts/PianoTouch/gen/PianoTouchCalibration.h` (ignored).
 The build prints `calibration: unit file (panel BOE, sha256 xxxxxxxx), electrode maps, edge 60 px`, or `calibration: none (...):
 linear map` when the file is absent, unset (`PIANO_TOUCH_CALIBRATION=` in the environment) or invalid (with the reason). With it, a
-contact's position is piano-thp's: the electrode positions weighted by max(delta - 25, 0) over the peak's 3 x 3 nodes (widened toward a stronger neighbour, §14.2), then the
+contact's position is piano-thp's: the electrode positions weighted by max(delta - 25, 0) over the contact's nodes (§14.2), then the
 edge stretch, then the orientation, then / 10 to pixels. Without it, the linear map over node centres.
 
 **The numbers of an installed tablet.** The published driver is built without a calibration, for the vendor's file may not be in our
@@ -576,7 +576,7 @@ From 2026-11-11 to 2026-11-23, level 2 published a HID pointer (`PianoTouchHID`,
 touches into what a pointer can say: tap = click, hold = right click, drag, two-finger wheel scroll, two-finger tap = right
 click, and pinch as Command + wheel. From 2026-11-23 the native touch screen (§18) took every finger instead, and the
 pointer stayed only as a fallback and A/B mode (`piano-touch-native=0|2`). It was deleted on 2026-12-24 with the multitouch
-trackpad (§17.7): the owner sees no pointer where a touch screen should show none. The text of §14.1 and §14.3-14.5 is in
+trackpad (§17.7): the owner sees no pointer where a touch screen should show none. The text of §14.1 and the old §14.3-14.5 is in
 the history before that change (`ee980b6e0`). The contact tracking below is unchanged and feeds the native screen.
 
 #### 14.2 Contacts
@@ -586,20 +586,63 @@ the history before that change (`ee980b6e0`). The contact tracking below is unch
   at 80 % of the weaker or more) are one contact; three nodes apart (fingertips side by side) stay two.
 - **Size**: each peak's blob, the 8-connected nodes at half the threshold, gives its area (nodes), its peak count and its bounding
   box. A fingertip in the synthetic frames is 6-8 nodes, a palm 90 or more; the real values come with §15's lines.
-- **Position**: the centroid of the peak's 3 x 3 nodes, widened on each axis by one node toward the strictly stronger neighbour
-  when that node is at most half of the neighbour (this contact's own tail, not another's flank). Found by the host test: a finger
-  resting exactly between two electrodes made its peak node flicker between them with the noise, and the plain 3 x 3 window jumped
-  15 px each time (a drag ended in a 15 px shimmer); the widened window is the same in both cases, so the position stays put (the
-  test: within 3 px over 40 frames, and monotonic over a sweep). With the unit's calibration the same window weighs piano-thp's
-  electrode positions (piano-thp's domainContact is the 3 x 3).
+- **Position** (`contactNodes`, `axisPosition`; W-551): the centroid of all the contact's nodes, weighted by max(delta - 25, 0) as
+  piano-thp's domainContact does, with this unit's electrode positions when there is a calibration. The nodes are taken from the
+  peak outward; one that rises by more than a quarter, or that another peak is as near to, is another finger's. A node comes and
+  goes with no weight, so the position has no steps. At the glass's edge only the nodes up to the edge's mirror image about the
+  position count, at least two. §14.3 has the numbers, and what the 3 x 3 window of v1.3.7 did.
 - **Tracking** (`TouchTrack.h`): up to 8 contacts, IDs 1..255; each frame the pairs of a contact and a point within 400 px of where
   the contact was heading (its last motion carried on: two fingers passing each other keep their IDs), nearest first. A new contact
   counts after 2 frames (or at once from a peak of 400); it ends after 3 frames without a point, or at the first one once it was
   last seen 40 ms ago (slow frames). A shorter dropout keeps it, its ID and its place. Its position moves only past 2 px (a
-  resting finger sends nothing).
+  resting finger sends nothing), and a still finger is held (§14.3).
 - **Palms**: a blob of 48 nodes or more, or with 3 peaks or more, never starts a contact, and marks a palm zone (its box and 2
   nodes around) for 500 ms; a contact whose point turns into a palm, or that starts in a zone, is a palm until it lifts. So a palm
   that lands (small, then large) or lifts (large, then a fingertip-sized remnant) never clicks.
+
+#### 14.3 A resting finger that presses harder (W-551)
+
+Two users of v1.3.7 held a window by its title bar: it shook, more so the harder they pressed. One contact of 8.7 s in their log went
+from peak 402 to 745 and from 9 to 21 nodes, with no cancel, no palm and no error.
+
+**Cause.** Up to v1.3.7 the centroid took the 3 x 3 nodes around the peak, and one more on the stronger side when the node past it was
+at most half of that side. That is a light finger. A finger that presses gets wider, the condition ends, the window snaps back to
+3 x 3, and the contact jumps toward its peak's node. piano-thp has no such window: it takes the finger's whole domain.
+
+`tests/touch_press_host.cpp` puts a model finger with the log's two ends at 40 places between the nodes, through the whole decoder
+(mm; the worst place, in brackets the mean). No raw frame of a real finger has been recorded, so the finger is a model:
+
+| Press | Noise (sd) | v1.3.7 moves | longest step | now moves | longest step |
+|---|---|---|---|---|---|
+| the log's ends, round | 0 | 1.73 (0.93) | 1.19 | 0.17 (0.09) | 0.10 |
+| the same | 4 | 3.04 (1.48) | 3.04 | 0.33 (0.22) | 0.23 |
+| oval, 1.5 to 1 | 4 | 3.43 (1.18) | 3.39 | 0.31 (0.22) | 0.23 |
+| flat-topped | 4 | 5.19 (4.20) | 4.96 | 0.27 (0.19) | 0.17 |
+| a light touch to the log's end | 4 | 2.98 (1.55) | 2.93 | 0.47 (0.32) | 0.31 |
+| a thumb, 21 to 40 nodes | 4 | 3.74 (1.85) | 3.35 | 0.21 (0.16) | 0.17 |
+| the log's ends, 6 mm from the glass's edge | 0 | 1.26 (0.41) | 1.18 | 0.15 (0.06) | 0.07 |
+
+One pixel is 0.074 mm, a node 3.95 mm. macOS forgives about 3 points (0.44 mm at 2x) before a drag begins, and nothing after that.
+A frame takes about 13 us to decode instead of 7 on a Mac. The other cost: a second finger that lands within about 12 mm of a resting one can pull it by up to 2.4 mm for the frames in which it is
+too weak to be a finger of its own (0.8 mm before); from 14 mm on 0.6 mm (0.8 before).
+
+**The still finger** (`TouchTrack.h` `steady`). What is left is noise, and the fingertip itself: one that flattens rolls toward the palm,
+and its centre goes with it. Nothing in a frame tells that from a movement except the pressure. So a contact that stayed within 3 px
+for 250 ms is held until the finger has moved 5 px (0.37 mm), or up to 20 px more (1.5 mm) by the share its load (the sum of its nodes'
+weights) changed: a press that triples the load gets 1.0 mm. When it lets go, the touch moves at once by what is past that; the rest is
+made up over twice its distance, so nothing jumps. Both paths take the same position: the touch screen, and the virtual trackpad,
+which used the unfiltered one before.
+
+A finger that has not rested is never held: at 2 to 500 mm/s every one of 240 frames is the same with and without the hold. After a
+rest a movement shows later than without the hold: in frame 1 instead of 1 at 200 mm/s, 2 instead of 1 at 50, 7 instead of 3 at 10, 35
+instead of 13 at 2 mm/s (the 0.37 mm). The pen has its own path and no hold.
+
+Others: piano-thp holds every new contact until it leaves a radius, a wide one at first and half of it once the contact is a few frames old; libinput has a hysteresis of the
+device's fuzz, or about a quarter of a millimetre, and leaves it off until a touchpad wobbles.
+
+**On the tablet**: `tooling/native/piano-touch-press` records a contact while a person presses (`machdep.piano_touch_trace`: the last 32
+frames of the first finger with the 9 x 9 nodes around its peak; only root may read it) and says in mm how far it moved, and how far
+v1.3.7 would have moved it on the same frames. The injector gives positions, so it shows the hold and not the centroid.
 
 ### 15. Attended test list (2026-11-11, the pointer gestures; historical)
 
